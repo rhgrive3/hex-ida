@@ -5,6 +5,7 @@
  * store・worker・ビューアと、画面の枠（タイトルバー、ツールバー、状態表示）、
  * それに panels.js のシート群をつなぐ。
  */
+import { regionContainingAddress } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { scanBinaryRegionsCrypto } from './analysis/crypto-entropy.js';
 import { initHexEngineWasmAsync } from './core/hex-engine-bridge.js';
@@ -1711,7 +1712,7 @@ export class App {
     const endRow=Math.min(Number((range.end-region.vmAddr+width-1n)/width)-1, Math.max(0,Number(region.size/width)-1));
     if(endRow<startRow)return null;
     const epoch = this.backend.gen;
-    const seq = ++this._analyzeSeq;
+    const seq = this._analyzeSeq = (Number.isSafeInteger(this._analyzeSeq) ? this._analyzeSeq : 0) + 1;
     try {
       const res=await analyzeFunctionCached(this.backend,region,startRow,endRow,sym);
       if(epoch!==this.backend.gen || this.store.get('sliceIndex')<0 || this.executableRegionFor(range.start)!==region)return null;
@@ -4019,7 +4020,7 @@ export class App {
       return true;
     }
     const regions = this.store.get('regions') || [];
-    const target = regions.find((r) => !r.zerofill && r.size > 0n && addr >= r.vmAddr && addr < r.vmAddr + r.size);
+    const target = regionContainingAddress(regions, addr, (r) => !r.zerofill);
     if (target) {
       this.selectRegion(target, { silent: true });
       if (!this.viewer.goToAddress(addr)) return false;

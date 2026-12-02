@@ -11660,6 +11660,111 @@ static bool try_emit_llsc_atomic_loop(
   return false;
 }
 
+// Helpers for validating clang -O0 spilled jump-table bounds-check intervals.
+static inline bool jt_is_branch_or_call(uint32_t w) {
+  if ((w & 0x7C000000u) == 0x14000000u) return true;  // B / BL
+  if ((w & 0xFF000010u) == 0x54000000u) return true;  // B.cond
+  if ((w & 0x7E000000u) == 0x34000000u) return true;  // CBZ / CBNZ
+  if ((w & 0x7E000000u) == 0x36000000u) return true;  // TBZ / TBNZ
+  if ((w & 0xFE000000u) == 0xD6000000u) return true;  // BR / BLR / RET / PAC-branch
+  if ((w & 0xFF000000u) == 0xD4000000u) return true;  // SVC / HVC / SMC / BRK / HLT
+  return false;
+}
+
+static inline bool jt_writes_reg(uint32_t w, uint32_t reg) {
+  // Pre/post-index writeback on LDR/STR (bits[11:10] == 01 or 11)
+  if ((w & 0x3B200400u) == 0x38000400u && ((w >> 5u) & 31u) == reg) return true;
+  // Pre/post-index writeback on LDP/STP (mode == 01 or 11)
+  if ((w & 0x3A000000u) == 0x28000000u) {
+    const uint32_t mode = (w >> 23u) & 3u;
+    if ((mode == 1u || mode == 3u) && ((w >> 5u) & 31u) == reg) return true;
+  }
+  if (reg == 31u) {
+    // Only non-flag-setting ADD/SUB (imm / ext) and non-ANDS logical-imm write SP (Rd=31).
+    if ((w & 0x1F800000u) == 0x11000000u && ((w >> 29u) & 1u) == 0u && (w & 31u) == 31u) return true;
+    if ((w & 0x1FE00000u) == 0x0B200000u && ((w >> 29u) & 1u) == 0u && (w & 31u) == 31u) return true;
+    if ((w & 0x1F800000u) == 0x12000000u && ((w >> 29u) & 3u) != 3u && (w & 31u) == 31u) return true;
+    return false;
+  }
+  // Data-processing immediate (ADD/SUB/ADDS/SUBS/ADR/ADRP/MOV*/BFM/EXTR/logical-imm)
+  if ((w & 0x1C000000u) == 0x10000000u && (w & 31u) == reg) return true;
+  // Data-processing register (exclude CCMP/CCMN which do not write GPR Rd)
+  if ((w & 0x0E000000u) == 0x0A000000u && (w & 0x1FE00800u) != 0x1A400000u && (w & 31u) == reg) return true;
+  // Non-SIMD loads (unsigned/unscaled/pre/post/reg-offset; exclude stores opc==0 and PRFM)
+  if ((w & 0x3A000000u) == 0x38000000u && ((w >> 26u) & 1u) == 0u) {
+    const uint32_t size_f = (w >> 30u) & 3u;
+    const uint32_t opc = (w >> 22u) & 3u;
+    if (opc != 0u && !(size_f == 3u && opc == 2u) && (w & 31u) == reg) return true;
+  }
+  // Load literal (non-SIMD)
+  if ((w & 0x3B000000u) == 0x18000000u && ((w >> 26u) & 1u) == 0u && (w & 31u) == reg) return true;
+  // LDP / LDNP (non-SIMD, L=1)
+  if ((w & 0x3A400000u) == 0x28400000u && ((w >> 26u) & 1u) == 0u) {
+    if ((w & 31u) == reg || ((w >> 10u) & 31u) == reg) return true;
+  }
+  // Load-exclusive / LDAR / LDAPR (L=1)
+  if ((w & 0x3F400000u) == 0x08400000u && (w & 31u) == reg) return true;
+  // Store-exclusive writes status register Rs (bits[20:16])
+  if ((w & 0x3F400000u) == 0x08000000u && ((w >> 23u) & 1u) == 0u && ((w >> 16u) & 31u) == reg) return true;
+  // FP-to-GPR moves/converts (FMOV/FCVT*) and MRS
+  if ((w & 0x1F000000u) == 0x1E000000u && (w & 31u) == reg) return true;
+  if ((w & 0xFFF00000u) == 0xD5300000u && (w & 31u) == reg) return true;
+  return false;
+}
+
+static inline bool jt_may_overwrite_slot(uint32_t w, uint32_t base_reg, int64_t slot_off, uint32_t slot_width) {
+  const int64_t slot_end = slot_off + static_cast<int64_t>(slot_width);
+  auto overlaps = [&](int64_t st_off, uint32_t st_w) -> bool {
+    return st_off < slot_end && slot_off < st_off + static_cast<int64_t>(st_w);
+  };
+  // Unsigned-offset STR/STRB/STRH (GPR and SIMD)
+  if ((w & 0x3B000000u) == 0x39000000u) {
+    const uint32_t v = (w >> 26u) & 1u;
+    const uint32_t size_f = (w >> 30u) & 3u;
+    const uint32_t opc = (w >> 22u) & 3u;
+    const bool is_st = (v == 0u && opc == 0u) || (v == 1u && (opc == 0u || (size_f == 0u && opc == 2u)));
+    if (is_st && ((w >> 5u) & 31u) == base_reg) {
+      const uint32_t st_w = (v == 1u && size_f == 0u && opc == 2u) ? 16u : (1u << size_f);
+      const int64_t st_off = static_cast<int64_t>(((w >> 10u) & 0xFFFu) * st_w);
+      return overlaps(st_off, st_w);
+    }
+  }
+  // Unscaled / pre-index / post-index STUR/STR (GPR and SIMD)
+  if ((w & 0x3B200000u) == 0x38000000u) {
+    const uint32_t v = (w >> 26u) & 1u;
+    const uint32_t size_f = (w >> 30u) & 3u;
+    const uint32_t opc = (w >> 22u) & 3u;
+    const bool is_st = (v == 0u && opc == 0u) || (v == 1u && (opc == 0u || (size_f == 0u && opc == 2u)));
+    if (is_st && ((w >> 5u) & 31u) == base_reg) {
+      const uint32_t st_w = (v == 1u && size_f == 0u && opc == 2u) ? 16u : (1u << size_f);
+      const uint32_t mode = (w >> 10u) & 3u;
+      const int64_t st_off = (mode == 1u) ? 0LL : sign_extend((w >> 12u) & 0x1FFu, 9u);
+      return overlaps(st_off, st_w);
+    }
+  }
+  // Register-offset STR (GPR and SIMD) -> unknown offset, conservatively assume overlap
+  if ((w & 0x3B200C00u) == 0x38200800u) {
+    const uint32_t v = (w >> 26u) & 1u;
+    const uint32_t size_f = (w >> 30u) & 3u;
+    const uint32_t opc = (w >> 22u) & 3u;
+    const bool is_st = (v == 0u && opc == 0u) || (v == 1u && (opc == 0u || (size_f == 0u && opc == 2u)));
+    if (is_st && ((w >> 5u) & 31u) == base_reg) return true;
+  }
+  // STP / STNP (GPR and SIMD, L=0)
+  if ((w & 0x3A400000u) == 0x28000000u && ((w >> 5u) & 31u) == base_reg) {
+    const uint32_t v = (w >> 26u) & 1u;
+    const uint32_t opc = (w >> 30u) & 3u;
+    const uint32_t ew = (v == 0u) ? ((opc == 2u) ? 8u : 4u) : (4u << opc);
+    const uint32_t mode = (w >> 23u) & 3u;
+    const int64_t imm7 = sign_extend((w >> 15u) & 0x7Fu, 7u);
+    const int64_t st_off = (mode == 1u) ? 0LL : (imm7 * static_cast<int64_t>(ew));
+    return overlaps(st_off, 2u * ew);
+  }
+  // Store-exclusive / STLR (L=0) -> conservatively assume overlap if base matches
+  if ((w & 0x3F400000u) == 0x08000000u && ((w >> 5u) & 31u) == base_reg) return true;
+  return false;
+}
+
 static uint32_t scan_arm64_jumptables(
     const uint32_t* words,
     uint32_t word_count,
@@ -11873,9 +11978,113 @@ static uint32_t scan_arm64_jumptables(
               if ((cw & 0xFFFFFC1Fu) == 0xD65F0000u) break;
               if ((cw & 0x1F800000u) == 0x11000000u && ((cw >> 29u) & 3u) == 3u && (cw & 31u) == 31u) {
                 const uint8_t cmp_rn = static_cast<uint8_t>((cw >> 5u) & 31u);
+                const bool cmp_is64 = ((cw >> 31u) & 1u) != 0u;
                 const uint32_t sh = (cw >> 22u) & 1u;
                 const uint32_t imm = ((cw >> 10u) & 0xFFFu) << (sh ? 12u : 0u);
-                if (!has_load || cmp_rn == index_reg) {
+                bool idx_matches = (!has_load || cmp_rn == index_reg);
+                if (!idx_matches && has_load && index_reg < 31u && is_hi_hs && load_idx > idx + 1u) {
+                  // Match clang -O0 spilled jump-table bounds check:
+                  // `cmp_rn` stored to [sp/x29, #off] before `idx` and reloaded into `index_reg`
+                  // after `idx` (before `load_idx`), with full interval safety guards.
+                  const uint32_t cmp_idx = idx - k;
+                  int64_t reload_off = 0;
+                  uint32_t reload_base = 0xFFu;
+                  uint32_t reload_width = 0u;
+                  uint32_t reload_idx = 0u;
+                  bool found_reload = false;
+                  for (uint32_t rj = idx + 1u; rj < load_idx; ++rj) {
+                    const uint32_t rw = words[rj];
+                    if ((rw & 31u) == index_reg) {
+                      const uint32_t rrn = (rw >> 5u) & 31u;
+                      if (rrn == 31u || rrn == 29u) {
+                        const uint32_t rsize = (rw >> 30u) & 3u;
+                        const uint32_t ropc = (rw >> 22u) & 3u;
+                        const bool valid_ld =
+                            (rsize == 2u && (ropc == 1u || ropc == 2u)) ||
+                            (rsize == 3u && ropc == 1u);
+                        if (valid_ld && (rw & 0x3B000000u) == 0x39000000u && ((rw >> 26u) & 1u) == 0u) {
+                          const uint32_t sc = 1u << rsize;
+                          reload_off = static_cast<int64_t>(((rw >> 10u) & 0xFFFu) * sc);
+                          reload_base = rrn;
+                          reload_width = sc;
+                          reload_idx = rj;
+                          found_reload = true;
+                          break;
+                        } else if (valid_ld && (rw & 0x3B200C00u) == 0x38000000u && ((rw >> 26u) & 1u) == 0u) {
+                          reload_off = sign_extend((rw >> 12u) & 0x1FFu, 9u);
+                          reload_base = rrn;
+                          reload_width = 1u << rsize;
+                          reload_idx = rj;
+                          found_reload = true;
+                          break;
+                        }
+                      }
+                    }
+                  }
+                  if (found_reload) {
+                    bool post_reload_ok = true;
+                    for (uint32_t pj = reload_idx + 1u; pj < load_idx; ++pj) {
+                      const uint32_t pw = words[pj];
+                      if (jt_is_branch_or_call(pw) || jt_writes_reg(pw, index_reg)) {
+                        post_reload_ok = false;
+                        break;
+                      }
+                    }
+                    if (post_reload_ok) {
+                      const uint32_t s_lo = (idx > 12u) ? (idx - 12u) : 0u;
+                      for (uint32_t sj = idx; sj > s_lo; --sj) {
+                        const uint32_t store_idx = sj - 1u;
+                        const uint32_t sw = words[store_idx];
+                        const uint32_t srn = (sw >> 5u) & 31u;
+                        if (srn != reload_base) continue;
+                        if ((sw & 31u) != cmp_rn) continue;
+                        const uint32_t ssize = (sw >> 30u) & 3u;
+                        const uint32_t store_width = (ssize == 3u) ? 8u : ((ssize == 2u) ? 4u : 0u);
+                        if (store_width != reload_width) continue;
+                        if (!cmp_is64 && store_width != 4u) continue;
+                        int64_t soff = 0;
+                        bool is_st = false;
+                        if ((sw & 0x3B000000u) == 0x39000000u && ((sw >> 26u) & 1u) == 0u && ((sw >> 22u) & 3u) == 0u) {
+                          soff = static_cast<int64_t>(((sw >> 10u) & 0xFFFu) * store_width);
+                          is_st = true;
+                        } else if ((sw & 0x3B200C00u) == 0x38000000u && ((sw >> 26u) & 1u) == 0u && ((sw >> 22u) & 3u) == 0u) {
+                          soff = sign_extend((sw >> 12u) & 0x1FFu, 9u);
+                          is_st = true;
+                        }
+                        if (!is_st || soff != reload_off) continue;
+
+                        bool interval_ok = true;
+                        // Ensure cmp_rn was not modified between cmp_idx and store_idx
+                        const uint32_t cmp_lo = (cmp_idx < store_idx) ? cmp_idx : store_idx;
+                        const uint32_t cmp_hi = (cmp_idx < store_idx) ? store_idx : cmp_idx;
+                        for (uint32_t cj = cmp_lo + 1u; cj < cmp_hi; ++cj) {
+                          const uint32_t cw2 = words[cj];
+                          if (jt_writes_reg(cw2, cmp_rn) || jt_is_branch_or_call(cw2)) {
+                            interval_ok = false;
+                            break;
+                          }
+                        }
+                        // Validate full (store_idx, reload_idx) interval:
+                        // (b) no reload_base write, (c) no slot overwrite, (d) no branch/call (except idx),
+                        // (e) no index_reg clobber.
+                        for (uint32_t mj = store_idx + 1u; interval_ok && mj < reload_idx; ++mj) {
+                          const uint32_t mw = words[mj];
+                          if (jt_writes_reg(mw, reload_base) ||
+                              jt_may_overwrite_slot(mw, reload_base, reload_off, reload_width) ||
+                              (mj != idx && jt_is_branch_or_call(mw)) ||
+                              jt_writes_reg(mw, index_reg)) {
+                            interval_ok = false;
+                          }
+                        }
+                        if (interval_ok) {
+                          idx_matches = true;
+                          break;
+                        }
+                      }
+                    }
+                  }
+                }
+                if (idx_matches) {
                   const uint32_t ec = is_inclusive ? (imm + 1u) : imm;
                   if (ec >= 2u) {
                     if (ec > kMaxJumpTableCases) {

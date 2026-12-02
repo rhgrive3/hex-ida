@@ -1,7 +1,7 @@
 # hex-ida Unified C++/WASM Engine C ABI Specification
 
 - **ABI Version**: `HEX_ENGINE_ABI_VERSION = 0x00010000` (`hex_engine_version()`, `cpp/src/engine_runtime.hpp`)
-- **Distribution Artifact**: `wasm/hex_engine.wasm` & `js/core/hex-engine-wasm.js` (Base64-embedded freestanding `hex_engine.wasm`, **2,725,145 bytes** [2.60 MiB] / gzip **932,423 bytes** [~911 KiB / ~857 KB], **94 compiled freestanding C++20 `.cpp` units**, **288 exports** [1 linear memory + 287 functions], **0 external imports**, **10.50 MiB [168 pages]** initial linear memory, max **64 MiB [1024 pages]**, built via `node scripts/build-wasm.mjs` using `clang++ --target=wasm32 -std=c++20 -O3 -nostdlib -fno-exceptions -fno-rtti -mbulk-memory` + `wasm-opt -O3 --enable-bulk-memory`, zero Emscripten)
+- **Distribution Artifact**: `wasm/hex_engine.wasm` & `js/core/hex-engine-wasm.js` (Base64-embedded freestanding `hex_engine.wasm`, **2,787,853 bytes** [2.66 MiB] / gzip **956,072 bytes** [~934 KiB / ~857 KB], **94 compiled freestanding C++20 `.cpp` units**, **288 exports** [1 linear memory + 287 functions], **0 external imports**, **10.50 MiB [168 pages]** initial linear memory, max **64 MiB [1024 pages]**, built via `node scripts/build-wasm.mjs` using `clang++ --target=wasm32 -std=c++20 -O3 -nostdlib -fno-exceptions -fno-rtti -mbulk-memory` + `wasm-opt -O3 --enable-bulk-memory`, zero Emscripten)
 - **Host Boundary**: `js/ui/`, `js/ai/`, `js/auth/`, `js/userscript/` MUST access WASM exclusively through `js/core/hex-engine-bridge.js`. `js/core/hex-engine-wasm.js` is a bridge-internal implementation detail and MUST NOT be imported directly from Host layers (enforced by `tests/performance/wave6-release-gates.test.mjs`).
 
 ## 1. Error Codes & Decompiler Loss Flags (`cpp/include/hex_abi.hpp`)

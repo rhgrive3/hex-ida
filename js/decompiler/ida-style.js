@@ -71,6 +71,7 @@ import { structureLoops } from './ida-structure.js';
 import { annotateNames } from './ida-names.js';
 import { polishLayout } from './ida-layout.js';
 import { idaStyleCoreWasm } from './ida-style-wasm-bridge.js';
+import { rewriteTypedPointersOnLines } from './ida-ptr-array-wasm-bridge.js';
 export const IDA_STAGE_ORDER = Object.freeze(['structure', 'types', 'variables', 'names', 'layout']);
 const DEFAULT_STAGE_HOOKS = Object.freeze({
   structureLoops: (state) => structureLoops(state.recs, {
@@ -6169,9 +6170,24 @@ export function idaStyleLines(lines, options = {}) {
       segments.push({ lines: done ?? part, helper: foldHelpers && !!sigs[c] && c !== target, from });
     }
     segments.push({ lines: lines.slice(tail), helper: false, from: tail });
+    const rawEngine = options?._engine
+      ?? (typeof globalThis !== 'undefined' ? (globalThis.HEX_ENGINE ?? globalThis.__HEX_ENGINE_MODE__) : undefined)
+      ?? (typeof process !== 'undefined' && process && process.env ? process.env.HEX_ENGINE : undefined);
+    const forcedEngine = rawEngine != null ? String(rawEngine).trim().toLowerCase() : '';
+    const shouldRunPtrArray = options?.ptrArrayPass === true
+      || (forcedEngine !== 'js' && forcedEngine !== 'wasm' && options?.ptrArrayPass !== false);
+    const applyPtrArrayPass = (arr) => {
+      if (!shouldRunPtrArray) return arr;
+      const next = rewriteTypedPointersOnLines(arr, options);
+      if (next !== arr) applied = true;
+      return next;
+    };
     const joined = segments.flatMap((seg) => seg.lines);
     const finished = reexecutable ? joined : finishTranslationUnit(joined, { ...options, _foldHelpers: foldHelpers });
-    if (!foldHelpers) return { lines: finished, applied };
+    if (!foldHelpers) {
+      const finalLines = applyPtrArrayPass(finished);
+      return { lines: finalLines, applied };
+    }
     const usesObjects = lines.some((x) => x !== null && typeof x === 'object');
     const out = [];
     const helperNames = [];
@@ -6198,7 +6214,8 @@ export function idaStyleLines(lines, options = {}) {
         if (!hide) out.push(segLines[k]);
       }
     }
-    return { lines: out, applied };
+    const finalOut = applyPtrArrayPass(out);
+    return { lines: finalOut, applied };
   } catch {
     return { lines: lines.slice(), applied: false };
   }

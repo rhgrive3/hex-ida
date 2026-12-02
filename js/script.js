@@ -23,6 +23,7 @@
  * ファイルの中身も、あなたの端末から出ません。
  */
 
+import { regionContainingAddress } from './binary/region-lookup.js';
 import { decompile, decompiledText } from './decompile.js';
 import { readableName } from './rtti.js';
 import { inferTypes, recoverStruct } from './types.js';
@@ -891,7 +892,7 @@ export function makeEmulator(app, options = {}) {
   const applyPatches = options?.applyPatches !== false;
   const allRegions = app.store.get('regions') || [];
   const regions = allRegions.filter((r) => r.exec && r.size > 0n);
-  const regionAt = (addr) => regions.find((r) => addr >= r.vmAddr && addr < r.vmAddr + r.size) || null;
+  const regionAt = (addr) => regionContainingAddress(regions, addr);
   const readMemory = (addr, len) => app.backend.readAt(addr, len)
     .then((r) => {
       if (!r || !r.found || !r.bytes) return null;

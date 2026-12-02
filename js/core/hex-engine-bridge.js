@@ -7499,3 +7499,72 @@ export {
   swiftResolveVtableLabelsBatch,
   swiftInspectMetadataAccessorBatch,
 } from './bridge-swift.js';
+
+/**
+ * Runs the in-WASM typed-pointer / array-subscript / safe-cast rewrite pass
+ * (`hex_engine_rewrite_typed_pointers_c`) on a flat C text buffer.
+ *
+ * Uses non-overlapping scratch arena buffers and always resets scratch in `finally`.
+ * Never touches `g_last_text` or `g_last_linemap`.
+ *
+ * @param {string} text
+ * @param {boolean} [readableMode=false]
+ * @returns {string|null} Rewritten text when modified, or `null` when unchanged/unavailable/error.
+ */
+export function rewriteTypedPointersWasm(text, readableMode = false) {
+  if (typeof text !== 'string' || text.length === 0) return null;
+  if (getEngineMode() === 'js') return null;
+  if (!isWasmBulkMemorySupported()) return null;
+  const ex = getHexEngineExportsSafe();
+  if (
+    !ex
+    || !ex.memory
+    || typeof ex.hex_engine_rewrite_typed_pointers_c !== 'function'
+    || typeof ex.hex_engine_scratch_alloc !== 'function'
+    || typeof ex.hex_engine_scratch_reset !== 'function'
+  ) {
+    return null;
+  }
+
+  const srcBytes = textEncoder.encode(text);
+  const srcLen = srcBytes.length;
+  if (srcLen === 0 || srcLen > 512 * 1024) return null;
+  const dstCap = Math.min(Math.max(srcLen * 2 + 4096, 65536), 768 * 1024);
+
+  try {
+    ex.hex_engine_scratch_reset();
+    const srcPtr = ex.hex_engine_scratch_alloc(srcLen + 1) >>> 0;
+    const dstPtr = ex.hex_engine_scratch_alloc(dstCap) >>> 0;
+    const outLenPtr = ex.hex_engine_scratch_alloc(4) >>> 0;
+    if (!srcPtr || !dstPtr || !outLenPtr) return null;
+
+    const u8 = new Uint8Array(ex.memory.buffer);
+    u8.set(srcBytes, srcPtr);
+    u8[srcPtr + srcLen] = 0;
+    new DataView(ex.memory.buffer).setUint32(outLenPtr, 0, true);
+
+    const status = ex.hex_engine_rewrite_typed_pointers_c(
+      srcPtr,
+      srcLen,
+      dstPtr,
+      dstCap,
+      outLenPtr,
+      readableMode ? 1 : 0,
+    );
+    if (status !== 0) return null;
+
+    const outLen = new DataView(ex.memory.buffer).getUint32(outLenPtr, true);
+    recordWasmCall('ida_ptr_array');
+    if (outLen === 0 || outLen >= dstCap) return null;
+
+    return textDecoder.decode(new Uint8Array(ex.memory.buffer, dstPtr, outLen));
+  } catch {
+    return null;
+  } finally {
+    try {
+      ex.hex_engine_scratch_reset();
+    } catch {
+      // ignore scratch reset failure during cleanup
+    }
+  }
+}

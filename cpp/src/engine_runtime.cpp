@@ -16,6 +16,7 @@
 #include "decompiler/passes/arm64_global_thunk_emit.hpp"
 #include "decompiler/passes/arm64_ir_pipeline.hpp"
 #include "decompiler/passes/arm64_general_emit.hpp"
+#include "decompiler/arm64_ptr_array_pass.hpp"
 namespace hex {
 namespace decompiler {
 namespace passes {
@@ -1275,6 +1276,58 @@ HEX_WASM_EXPORT("hex_engine_decompile_clear_rodata_slice")
 void hex_engine_decompile_clear_rodata_slice(void) {
 #if defined(HEX_HAS_DECOMP_PASSES)
   hex::decompiler::passes::clear_general_rodata_slice();
+#endif
+}
+
+HEX_WASM_EXPORT("hex_engine_rewrite_typed_pointers_c")
+HexStatus hex_engine_rewrite_typed_pointers_c(
+    const char* src,
+    uint32_t src_len,
+    char* dst,
+    uint32_t dst_cap,
+    uint32_t* out_len,
+    uint32_t readable_mode) {
+  ensure_initialized();
+  if (out_len) *out_len = 0u;
+#if defined(HEX_HAS_DECOMP_PASSES)
+  if (!src || !dst || dst_cap == 0u || !out_len) {
+    return HEX_ERR_INVALID_ARG;
+  }
+  const uintptr_t s_lo = reinterpret_cast<uintptr_t>(src);
+  const uintptr_t s_hi = s_lo + static_cast<uintptr_t>(src_len);
+  const uintptr_t d_lo = reinterpret_cast<uintptr_t>(dst);
+  const uintptr_t d_hi = d_lo + static_cast<uintptr_t>(dst_cap);
+  const uintptr_t o_lo = reinterpret_cast<uintptr_t>(out_len);
+  const uintptr_t o_hi = o_lo + sizeof(uint32_t);
+  if (s_hi < s_lo || d_hi < d_lo || o_hi < o_lo ||
+      (s_lo < d_hi && d_lo < s_hi) ||
+      (o_lo < d_hi && d_lo < o_hi)) {
+    return HEX_ERR_INVALID_ARG;
+  }
+  const hex::decompiler::PtrArrayRewriteStatus st =
+      hex::decompiler::rewrite_typed_pointers_c_ex(
+          src, src_len, dst, dst_cap, out_len, readable_mode != 0u);
+  switch (st) {
+    case hex::decompiler::PtrArrayRewriteStatus::Rewritten:
+      return HEX_OK;
+    case hex::decompiler::PtrArrayRewriteStatus::Unchanged:
+      *out_len = 0u;
+      return HEX_OK;
+    case hex::decompiler::PtrArrayRewriteStatus::Overflow:
+      *out_len = 0u;
+      return HEX_ERR_RESOURCE_LIMIT;
+    case hex::decompiler::PtrArrayRewriteStatus::InvalidArg:
+    default:
+      *out_len = 0u;
+      return HEX_ERR_INVALID_ARG;
+  }
+#else
+  (void)src;
+  (void)src_len;
+  (void)dst;
+  (void)dst_cap;
+  (void)readable_mode;
+  return HEX_ERR_UNSUPPORTED;
 #endif
 }
 

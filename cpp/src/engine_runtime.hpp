@@ -72,6 +72,15 @@ uint32_t hex_engine_decompile_get_linemap_count(void);
 HEX_WASM_EXPORT("hex_engine_decompile_was_user_ctx_applied")
 uint32_t hex_engine_decompile_was_user_ctx_applied(void);
 
+HEX_WASM_EXPORT("hex_engine_rewrite_typed_pointers_c")
+HexStatus hex_engine_rewrite_typed_pointers_c(
+    const char* src,
+    uint32_t src_len,
+    char* dst,
+    uint32_t dst_cap,
+    uint32_t* out_len,
+    uint32_t readable_mode);
+
 #ifdef __cplusplus
 }  // extern "C"
 
