@@ -3505,8 +3505,9 @@ export function rewriteUniformGlobalBuffers(text, { fileBytes = null, sections =
         );
       if (isRoWritten) continue;
 
-      // Match direct typed dereferences `*(T *)(&global_HEX ...)` AND already-indexed `((T *)(&global_HEX))[idx]`
-      const tyAlt = 'uint32_t|int32_t|int64_t|uint64_t|uint64|uint16_t|int16_t|uint8_t|int8_t|unsigned\\s+char|int';
+      // Match direct typed dereferences `*(T *)(&global_HEX ...)`, already-indexed `((T *)(&global_HEX))[idx]`,
+      // and typed pointer decls/assigns `T *p = (T *)&global_HEX;` / `p = (T *)&global_HEX;`
+      const tyAlt = 'uint32_t|int32_t|int64_t|uint64_t|uint64|uint16_t|int16_t|uint8_t|int8_t|unsigned\\s+char|int|char';
       const byteCastAlt = '\\(\\s*(?:uintptr_t|uint64|uint64_t|(?:const\\s+)?(?:uint8_t|char)\\s*\\*)\\s*\\)\\s*';
       const derefRe = new RegExp(
         `\\*\\s*\\(\\s*(${tyAlt})\\s*\\*\\s*\\)\\s*(?:\\(\\s*(?:(${byteCastAlt}))?&\\s*global_${hex}\\b(?:\\s*\\+\\s*([^);,]+?))?\\s*\\)|(?:(${byteCastAlt}))?&\\s*global_${hex}\\b)`,
@@ -3524,10 +3525,10 @@ export function rewriteUniformGlobalBuffers(text, { fileBytes = null, sections =
       const recordCastType = (rawCastTy) => {
         const normRaw = rawCastTy.replace(/\s+/g, ' ').trim();
         const castTy = normRaw === 'int' ? 'int32_t' : (normRaw === 'unsigned char' ? 'uint8_t' : normRaw);
-        const normWidth = (castTy === 'uint8_t' || castTy === 'int8_t') ? 1
+        const normWidth = (castTy === 'uint8_t' || castTy === 'int8_t' || castTy === 'char') ? 1
           : (castTy === 'uint16_t' || castTy === 'int16_t') ? 2
             : (castTy === 'uint32_t' || castTy === 'int32_t') ? 4 : 8;
-        const isSigned = castTy === 'int8_t' || castTy === 'int16_t' || castTy === 'int32_t' || castTy === 'int64_t';
+        const isSigned = castTy === 'int8_t' || castTy === 'int16_t' || castTy === 'int32_t' || castTy === 'int64_t' || castTy === 'char';
         if (targetType === null) {
           targetType = castTy;
           targetWidth = normWidth;
@@ -3550,6 +3551,161 @@ export function rewriteUniformGlobalBuffers(text, { fileBytes = null, sections =
           const castTy = recordCastType(m[1]);
           if (castTy === null) { uniformOk = false; break; }
           matches.push({ start: m.index, end: m.index + m[0].length, castTy, hasByteCast: false, rawOff: null, isIndexed: true, rawIdx: m[2].trim() });
+        }
+      }
+      let emitConstBuf = false;
+      const ptrDeclRewrites = [];
+      if (uniformOk) {
+        const ptrDeclInitRe = new RegExp(
+          `^(\\s*)(const\\s+)?(${tyAlt})\\s*\\*\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*((?:\\(\\s*(?:const\\s+)?(?:${tyAlt})\\s*\\*\\s*\\)\\s*)?(?:${byteCastAlt})?&\\s*global_${hex}\\b)(\\s*;(?:\\s*//.*)?)$`,
+          'gm',
+        );
+        const ptrAssignRe = new RegExp(
+          `^(\\s*)([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(\\(\\s*(const\\s+)?(${tyAlt})\\s*\\*\\s*\\)\\s*(?:${byteCastAlt})?&\\s*global_${hex}\\b)(\\s*;(?:\\s*//.*)?)$`,
+          'gm',
+        );
+        const getEnclosingFn = (pos) => {
+          const fnStartRaw = bodyText.lastIndexOf('\n{\n', pos);
+          const fnStart = fnStartRaw >= 0 ? fnStartRaw : 0;
+          const fnEndRaw = bodyText.indexOf('\n}', pos);
+          const fnEnd = fnEndRaw >= 0 ? fnEndRaw + 2 : bodyText.length;
+          return { fnStart, fnEnd, fnSlice: bodyText.slice(fnStart, fnEnd) };
+        };
+        const trackedPtrVars = [];
+        while ((m = ptrDeclInitRe.exec(bodyText)) !== null) {
+          const isPtrConst = Boolean(m[2]);
+          const castTy = recordCastType(m[3]);
+          if (castTy === null) { uniformOk = false; break; }
+          const pName = m[4];
+          const rhsStart = m.index + m[1].length + (m[2] ? m[2].length : 0) + m[3].length;
+          const rhsExpr = m[5];
+          const rhsOff = m[0].indexOf(rhsExpr);
+          matches.push({
+            start: m.index + rhsOff,
+            end: m.index + rhsOff + rhsExpr.length,
+            castTy,
+            hasByteCast: false,
+            rawOff: null,
+            isIndexed: false,
+            rawIdx: null,
+            isPtrAddr: true,
+          });
+          const { fnStart, fnSlice } = getEnclosingFn(m.index);
+          trackedPtrVars.push({
+            pName,
+            isPtrConst,
+            declLineStart: m.index,
+            declLineEnd: m.index + m[0].length,
+            declTypeStart: m.index + m[1].length,
+            declTypeEnd: rhsStart,
+            assignLineStart: m.index,
+            assignLineEnd: m.index + m[0].length,
+            fnStart,
+            fnSlice,
+            soleDecl: true,
+            castTy,
+          });
+        }
+        if (uniformOk) {
+          while ((m = ptrAssignRe.exec(bodyText)) !== null) {
+            const pName = m[2];
+            const rhsExpr = m[3];
+            const isCastConst = Boolean(m[4]);
+            const castTy = recordCastType(m[5]);
+            if (castTy === null) { uniformOk = false; break; }
+            const { fnStart, fnSlice } = getEnclosingFn(m.index);
+            // Scope pDeclRe to the enclosing function body
+            const pDeclRe = new RegExp(`^(\\s*)(const\\s+)?(${tyAlt})\\s*\\*\\s*${pName}\\b([^;]*);`, 'm');
+            const pdm = pDeclRe.exec(fnSlice);
+            if (!pdm) { uniformOk = false; break; }
+            const declCastTy = recordCastType(pdm[3]);
+            if (declCastTy === null) { uniformOk = false; break; }
+            const isPtrConst = Boolean(pdm[2]) || isCastConst;
+            const soleDecl = !pdm[4].includes(',');
+            const rhsOff = m[0].indexOf(rhsExpr);
+            matches.push({
+              start: m.index + rhsOff,
+              end: m.index + rhsOff + rhsExpr.length,
+              castTy,
+              hasByteCast: false,
+              rawOff: null,
+              isIndexed: false,
+              rawIdx: null,
+              isPtrAddr: true,
+            });
+            trackedPtrVars.push({
+              pName,
+              isPtrConst,
+              declLineStart: fnStart + pdm.index,
+              declLineEnd: fnStart + pdm.index + pdm[0].length,
+              declTypeStart: fnStart + pdm.index + pdm[1].length,
+              declTypeEnd: fnStart + pdm.index + pdm[1].length + (pdm[2] ? pdm[2].length : 0) + pdm[3].length,
+              assignLineStart: m.index,
+              assignLineEnd: m.index + m[0].length,
+              fnStart,
+              fnSlice,
+              soleDecl,
+              castTy,
+            });
+          }
+        }
+        if (uniformOk && trackedPtrVars.length > 0) {
+          let allPtrsConstSafe = true;
+          for (const pv of trackedPtrVars) {
+            const pEsc = pv.pName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const fnSlice = pv.fnSlice;
+            const dlS = pv.declLineStart - pv.fnStart;
+            const dlE = pv.declLineEnd - pv.fnStart;
+            const alS = pv.assignLineStart - pv.fnStart;
+            const alE = pv.assignLineEnd - pv.fnStart;
+            // Blank out declaration & global-assign lines when scanning fnSlice
+            const blankSpan = (s, a, b) => (a >= 0 && b <= s.length && a <= b
+              ? s.slice(0, a) + ' '.repeat(b - a) + s.slice(b)
+              : s);
+            let fnBody = blankSpan(fnSlice, dlS, dlE);
+            if (alS !== dlS || alE !== dlE) fnBody = blankSpan(fnBody, alS, alE);
+
+            // Detect all write forms through p: *p =, *(p + ...) =, *(T *)p =, p[...] =, ((T *)p)[...] =, memcpy/memmove/memset(p, ...)
+            const pWrittenRe = new RegExp(
+              `\\*[^;=\\n]*\\b${pEsc}\\b[^;=\\n]*(?:=(?!=)|(?:[+\\-*/%&|^]|<<|>>)=)|\\b${pEsc}\\b[^;=\\n]*\\[[^\\]\\n]*\\]\\s*(?:=(?!=)|(?:[+\\-*/%&|^]|<<|>>)=)|\\b(?:memcpy|memmove|memset)\\s*\\(\\s*(?:\\([^()]*\\)\\s*)*${pEsc}\\b`,
+            );
+            const pWritten = pWrittenRe.test(fnBody);
+            if (isRoSec && pWritten) { uniformOk = false; break; }
+            if (pWritten) { allPtrsConstSafe = false; continue; }
+
+            if (!pv.isPtrConst) {
+              // Check every occurrence of p in fnBody: only allow `*p` or `p[...]` (no &p, foo(p), return p, q = p, *(T *)p)
+              let nonDerefUse = false;
+              const pUseRe = new RegExp(`\\b${pEsc}\\b`, 'g');
+              let umP;
+              while ((umP = pUseRe.exec(fnBody)) !== null) {
+                const uIdx = umP.index;
+                const before = fnBody.slice(0, uIdx).trimEnd();
+                const after = fnBody.slice(uIdx + pv.pName.length).trimStart();
+                const isDirectDeref = before.endsWith('*')
+                  && !before.endsWith('/*')
+                  && !/[A-Za-z0-9_)]$/.test(before.slice(0, -1).trimEnd());
+                const isSubscript = after.startsWith('[')
+                  && !before.endsWith('&')
+                  && !before.endsWith(')');
+                if (!isDirectDeref && !isSubscript) {
+                  nonDerefUse = true;
+                  break;
+                }
+              }
+              if (nonDerefUse) {
+                if (isRoSec) { uniformOk = false; break; }
+                allPtrsConstSafe = false;
+              } else if (isRoSec && pv.soleDecl) {
+                ptrDeclRewrites.push({ start: pv.declTypeStart, end: pv.declTypeEnd, text: `const ${pv.castTy}` });
+              } else {
+                allPtrsConstSafe = false;
+              }
+            }
+          }
+          if (uniformOk && allPtrsConstSafe && (isRoSec || trackedPtrVars.every((pv) => pv.isPtrConst))) {
+            emitConstBuf = true;
+          }
         }
       }
       matches.sort((a, b) => a.start - b.start);
@@ -3606,7 +3762,9 @@ export function rewriteUniformGlobalBuffers(text, { fileBytes = null, sections =
       // Validate and compute element index for every match
       const replacements = [];
       for (const mt of matches) {
-        if (mt.isIndexed) {
+        if (mt.isPtrAddr) {
+          replacements.push({ start: mt.start, end: mt.end, text: `global_${hex}` });
+        } else if (mt.isIndexed) {
           const rawIdx = mt.rawIdx;
           if (!rawIdx || /[;=,?]/.test(rawIdx)) { uniformOk = false; break; }
           if (/^-?(?:\d+|0[xX][0-9A-Fa-f]+)[uUlL]*$/.test(rawIdx)) {
@@ -3697,7 +3855,11 @@ export function rewriteUniformGlobalBuffers(text, { fileBytes = null, sections =
       }
 
       const alignPrefix = alignSpec ? `${alignSpec} ` : '';
-      const newDecl = `static ${alignPrefix}${targetType} __hex_global_${hex}_buf[${newCount}] = {${newInit}};`;
+      const constPrefix = emitConstBuf ? 'const ' : '';
+      const newDecl = `static ${constPrefix}${alignPrefix}${targetType} __hex_global_${hex}_buf[${newCount}] = {${newInit}};`;
+      for (const dr of ptrDeclRewrites) {
+        replacements.push(dr);
+      }
       let newPre = preText.replace(full, () => newDecl);
       newPre = newPre.replace(macroLineRe, () => `#define global_${hex} __hex_global_${hex}_buf`);
       for (const sa of standaloneAmps) {

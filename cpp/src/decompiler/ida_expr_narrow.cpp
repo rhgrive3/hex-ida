@@ -662,18 +662,42 @@ void TidyCtx::run_narrowing_passes() {
           if (rc.n > 0u && rc.p[rc.n - 1u] == '{') ++depth;
         }
         if (depth_ok && depth == 0) {
-          auto is_redef_of = [&](uint32_t ri, Str vname, uint32_t* out_rhs) -> bool {
-            if (ri >= rec_count || rec_depth[ri] != 0 || rec_indent[ri] != top_indent || prev_braceless[ri]) return false;
+          auto is_redef_of = [&](uint32_t ri, Str vname, uint32_t* out_rhs, bool* out_is_for) -> bool {
+            if (ri >= rec_count || prev_braceless[ri]) return false;
             int32_t iidx = item_idx_of_rec[ri];
             if (iidx < 0) return false;
             const Stmt& st = items[static_cast<uint32_t>(iidx)].st;
-            if (st.kind != SK_EXPR || st.e == kNoNode) return false;
-            const ExprNode& en = pool.nodes[st.e];
+            uint32_t asg_id = kNoNode;
+            bool is_for = false;
+            if (st.kind == SK_EXPR && st.e != kNoNode) {
+              asg_id = st.e;
+            } else if (st.kind == SK_FOR && st.e != kNoNode) {
+              bool braced_for = rec_code[ri].trim().ends_with_c("{");
+              if (!braced_for) {
+                for (uint32_t nk = ri + 1u; nk < rec_count; ++nk) {
+                  if ((rec_flags[nk] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
+                  if (rec_code[nk].trim().eq_c("{")) braced_for = true;
+                  break;
+                }
+              }
+              if (!braced_for) return false;
+              asg_id = st.e;
+              is_for = true;
+            } else {
+              return false;
+            }
+            const ExprNode& en = pool.nodes[asg_id];
             if (!(en.kind == NK_ASG && en.text.eq_c("=") && pool.nodes[en.a].kind == NK_ID &&
                   pool.nodes[en.a].text.eq(vname))) return false;
             if (node_contains_id(pool, en.b, vname)) return false;
             if (out_rhs) *out_rhs = en.b;
+            if (out_is_for) *out_is_for = is_for;
             return true;
+          };
+          auto is_loop_header_str = [](Str rc) -> bool {
+            return (rc.starts_with_c("for") && (rc.n == 3u || !is_word(rc.p[3]))) ||
+                   (rc.starts_with_c("while") && (rc.n == 5u || !is_word(rc.p[5]))) ||
+                   (rc.starts_with_c("do") && (rc.n == 2u || !is_word(rc.p[2])));
           };
           auto name_in_use = [&](Str cand) -> bool {
             if (find_var(cand) >= 0 || find_array(cand) >= 0) return true;
@@ -707,9 +731,10 @@ void TidyCtx::run_narrowing_passes() {
             uint32_t ri = 0u;
             while (ri < rec_count) {
               uint32_t rhs_node = kNoNode;
-              if (!is_redef_of(ri, v.name, &rhs_node)) { ++ri; continue; }
+              bool is_for_redef = false;
+              if (!is_redef_of(ri, v.name, &rhs_node, &is_for_redef)) { ++ri; continue; }
+              if (v.rec_idx < 0 || static_cast<uint32_t>(v.rec_idx) >= rec_count) { ++ri; continue; }
               const int32_t depth0 = rec_depth[ri];
-              const uint8_t indent0 = rec_indent[ri];
 
               // Require `v` to be genuinely reused (has at least one use before `ri`,
               // or non-zero initializer on decl)
@@ -721,18 +746,55 @@ void TidyCtx::run_narrowing_passes() {
               }
               if (!has_prior_use) { ++ri; continue; }
 
-              // Find end of this live range at the same (depth0, indent0):
-              // next unconditional redef of `v` or `return`, or end of function when depth0 == 0.
+              // For SK_FOR at depth0, first locate the loop's closing `}` at depth0.
+              uint32_t scan_start = ri + 1u;
+              if (is_for_redef) {
+                uint32_t body_start = ri + 1u;
+                if (!rec_code[ri].trim().ends_with_c("{")) {
+                  while (body_start < rec_count &&
+                         (rec_flags[body_start] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) {
+                    ++body_start;
+                  }
+                  if (body_start < rec_count && rec_code[body_start].trim().eq_c("{")) ++body_start;
+                }
+                bool found_for_close = false;
+                for (uint32_t k = body_start; k < rec_count; ++k) {
+                  if ((rec_flags[k] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
+                  if (rec_depth[k] == depth0 && rec_code[k].trim().starts_with_c("}")) {
+                    scan_start = k + 1u;
+                    found_for_close = true;
+                    break;
+                  }
+                  if (rec_depth[k] < depth0) break;
+                }
+                if (!found_for_close) { ++ri; continue; }
+              }
+
+              // Find end of this live range at depth0:
+              // next unconditional redef of `v`, `return`, `break;` (if depth0 > 0),
+              // closing `}` at < depth0 (if depth0 > 0), or end of function when depth0 == 0.
               uint32_t end_ri = rec_count - 1u;
               bool found_end = (depth0 == 0);
-              for (uint32_t k = ri + 1u; k < rec_count; ++k) {
+              bool stopped_at_redef = false;
+              for (uint32_t k = scan_start; k < rec_count; ++k) {
                 if ((rec_flags[k] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
                 if (rec_depth[k] < depth0) {
-                  found_end = false;
+                  if (depth0 > 0) {
+                    end_ri = k - 1u;
+                    found_end = true;
+                  } else {
+                    found_end = false;
+                  }
                   break;
                 }
-                if (rec_depth[k] == depth0 && rec_indent[k] == indent0 && !prev_braceless[k]) {
-                  if (is_redef_of(k, v.name, nullptr)) {
+                if (rec_depth[k] == depth0 && !prev_braceless[k]) {
+                  if (is_redef_of(k, v.name, nullptr, nullptr)) {
+                    end_ri = k - 1u;
+                    found_end = true;
+                    stopped_at_redef = true;
+                    break;
+                  }
+                  if (depth0 > 0 && rec_code[k].trim().eq_c("break;")) {
                     end_ri = k - 1u;
                     found_end = true;
                     break;
@@ -744,7 +806,54 @@ void TidyCtx::run_narrowing_passes() {
                   }
                 }
               }
-              if (!found_end) { ++ri; continue; }
+              if (!found_end || end_ri < ri) { ++ri; continue; }
+
+              // For depth0 > 0, if not terminated by an unconditional redef at depth0,
+              // verify `v` has zero reads after `end_ri` before a top-level redef,
+              // and is not read earlier in an enclosing loop.
+              if (depth0 > 0 && !stopped_at_redef) {
+                bool dead_after = true;
+                uint32_t redef_after_ri = rec_count;
+                for (uint32_t k = end_ri + 1u; k < rec_count; ++k) {
+                  if ((rec_flags[k] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
+                  if (rec_depth[k] == 0 && !prev_braceless[k] && is_redef_of(k, v.name, nullptr, nullptr)) {
+                    redef_after_ri = k;
+                    break;
+                  }
+                }
+                for (uint32_t ui = use_head[vid]; ui != kNoNode; ui = use_next[ui]) {
+                  const UseEntry& u = all_uses[ui];
+                  uint32_t uri = items[u.item_idx].rec_idx;
+                  if (uri > end_ri && uri < redef_after_ri) {
+                    const uint32_t* p = path_nodes.data + u.path_off;
+                    if (!is_lhs(p, u.path_len)) { dead_after = false; break; }
+                  }
+                }
+                if (dead_after) {
+                  // Check if ri is inside an enclosing loop whose earlier lines read v
+                  int32_t loop_open = -1;
+                  for (int32_t k = static_cast<int32_t>(ri) - 1; k >= 0; --k) {
+                    uint32_t uk = static_cast<uint32_t>(k);
+                    if ((rec_flags[uk] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
+                    if (rec_depth[uk] < depth0 && is_loop_header_str(rec_code[uk].trim()) &&
+                        rec_code[uk].trim().ends_with_c("{")) {
+                      loop_open = k;
+                      break;
+                    }
+                  }
+                  if (loop_open >= 0) {
+                    for (uint32_t ui = use_head[vid]; ui != kNoNode; ui = use_next[ui]) {
+                      const UseEntry& u = all_uses[ui];
+                      uint32_t uri = items[u.item_idx].rec_idx;
+                      if (uri >= static_cast<uint32_t>(loop_open) && uri < ri) {
+                        const uint32_t* p = path_nodes.data + u.path_off;
+                        if (!is_lhs(p, u.path_len)) { dead_after = false; break; }
+                      }
+                    }
+                  }
+                }
+                if (!dead_after) { ++ri; continue; }
+              }
 
               // Reject if any control-flow jump/label or unparsed record mentioning `v.name` exists in [ri, end_ri]
               bool range_ok = true;
@@ -771,7 +880,8 @@ void TidyCtx::run_narrowing_passes() {
               for (uint32_t ui = use_head[vid]; ui != kNoNode && range_ok; ui = use_next[ui]) {
                 const UseEntry& u = all_uses[ui];
                 uint32_t uri = items[u.item_idx].rec_idx;
-                if (uri <= ri || uri > end_ri) continue;
+                if (uri < ri || uri > end_ri) continue;
+                if (uri == ri && (!is_for_redef || u.part == 1u)) continue;
                 const uint32_t* p = path_nodes.data + u.path_off;
                 if (is_lhs(p, u.path_len)) {
                   if (u.path_len != 2u) { range_ok = false; break; }
@@ -779,6 +889,11 @@ void TidyCtx::run_narrowing_passes() {
                   if (parent.kind == NK_ASG && parent.text.eq_c("=")) continue;
                   if (parent.kind == NK_ASG &&
                       (is_compound_mod_op(parent.text) || parent.text.eq_c("<<="))) {
+                    has_ub_op = true;
+                    continue;
+                  }
+                  if ((parent.kind == NK_UN || parent.kind == NK_POST) &&
+                      (parent.text.eq_c("++") || parent.text.eq_c("--"))) {
                     has_ub_op = true;
                     continue;
                   }
@@ -814,6 +929,25 @@ void TidyCtx::run_narrowing_passes() {
                   Type lt = type_of(parent.a, nullptr);
                   if (is_int(lt) && lt.w <= 32u) continue;
                 }
+                if (parent.kind == NK_BIN && is_modular_bin_op(parent.text)) {
+                  bool under_cast32 = false;
+                  for (uint32_t pi2 = u.path_len - 2u; pi2 > 0u; --pi2) {
+                    const ExprNode& anc = pool.nodes[p[pi2 - 1u]];
+                    if (anc.kind == NK_CAST) {
+                      Type ct = parse_type_arena(arena, anc.text);
+                      if (is_int(ct) && ct.w <= 32u) {
+                        under_cast32 = true;
+                        ++cast32_reads;
+                        if (ct.w == 32u && ct.s) ++signed_reads;
+                        if (ct.w == 32u && !ct.s) ++unsigned_reads;
+                        has_ub_op = true;
+                      }
+                      break;
+                    }
+                    if (!(anc.kind == NK_BIN && is_modular_bin_op(anc.text))) break;
+                  }
+                  if (under_cast32) continue;
+                }
                 range_ok = false;
                 break;
               }
@@ -824,7 +958,7 @@ void TidyCtx::run_narrowing_passes() {
               }
               // Pre-verify every affected item in (ri, end_ri] can be reprinted cleanly
               bool can_reprint = true;
-              for (uint32_t k = ri + 1u; k <= end_ri && can_reprint; ++k) {
+              for (uint32_t k = (is_for_redef ? ri : ri + 1u); k <= end_ri && can_reprint; ++k) {
                 int32_t ki = item_idx_of_rec[k];
                 if (ki < 0) continue;
                 const StmtItem& kit = items[static_cast<uint32_t>(ki)];
@@ -857,37 +991,58 @@ void TidyCtx::run_narrowing_passes() {
               Str rhs_str = print_expr_str(pool, rhs_node);
               if (rhs_str.empty()) { ri = end_ri + 1u; continue; }
 
-              // Rewrite `start_ri`: `v = rhs;` -> `<type> <new_name> = <rhs>;`
-              StrBuf dsb;
-              dsb.push_c(arena, t_cstr);
-              dsb.push_ch(arena, ' ');
-              dsb.push_str(arena, new_name);
-              dsb.push_c(arena, " = ");
-              dsb.push_str(arena, rhs_str);
-              dsb.push_ch(arena, ';');
+              // Hoist `<type> <new_name>;` right after `v`'s decl at `v.rec_idx`,
+              // and rewrite `recs[ri]` in place as `v_wN = rhs;` or `for ( v_wN = rhs; ... )`.
+              uint32_t v_ridx = static_cast<uint32_t>(v.rec_idx);
+              StrBuf hsb;
+              hsb.push_str(arena, rec_code[v_ridx]);
+              hsb.push_ch(arena, '\n');
+              for (uint32_t sp_i = 0u; sp_i < static_cast<uint32_t>(rec_indent[v_ridx]) * 4u; ++sp_i) {
+                hsb.push_ch(arena, ' ');
+              }
+              hsb.push_c(arena, t_cstr);
+              hsb.push_ch(arena, ' ');
+              hsb.push_str(arena, new_name);
+              hsb.push_ch(arena, ';');
               if (arena.oom) return;
+              rec_code[v_ridx] = hsb.view();
+              rec_dirty[v_ridx] |= HEX_EXPR_EF_CODE;
 
-              uint32_t new_vid = vars.len;
               VarInfo nv;
               nv.name = new_name;
               nv.type = split_t;
               nv.live_type = split_t;
               nv.param = false;
-              nv.rec_idx = static_cast<int32_t>(ri);
-              nv.init_str = rhs_str;
-              nv.has_init = true;
+              nv.rec_idx = -1;
+              nv.init_str = Str{nullptr, 0u};
+              nv.has_init = false;
               nv.narrowed_mode = NM_NONE;
-              nv.decl_item_idx = item_idx_of_rec[ri];
+              nv.decl_item_idx = -1;
               if (!vars.push(arena, nv)) return;
 
-              rec_code[ri] = dsb.view();
-              rec_dirty[ri] |= HEX_EXPR_EF_CODE;
-              ++changed;
-              decl_vid_of_rec[ri] = static_cast<int32_t>(new_vid);
               StmtItem& start_it = items[static_cast<uint32_t>(item_idx_of_rec[ri])];
-              start_it.st.kind = SK_DECL;
-              start_it.st.e = rhs_node;
-              start_it.decl_vid = static_cast<int32_t>(new_vid);
+              if (is_for_redef) {
+                if (start_it.st.e != kNoNode) rename_id_in_node(pool, start_it.st.e, v.name, new_name);
+                if (start_it.st.b != kNoNode) rename_id_in_node(pool, start_it.st.b, v.name, new_name);
+                if (start_it.st.c != kNoNode) rename_id_in_node(pool, start_it.st.c, v.name, new_name);
+                StrBuf fsb;
+                if (print_statement(pool, start_it.st, fsb)) {
+                  rec_code[ri] = fsb.view();
+                  rec_dirty[ri] |= HEX_EXPR_EF_CODE;
+                  ++changed;
+                }
+              } else {
+                rename_id_in_node(pool, start_it.st.e, v.name, new_name);
+                StrBuf dsb;
+                dsb.push_str(arena, new_name);
+                dsb.push_c(arena, " = ");
+                dsb.push_str(arena, rhs_str);
+                dsb.push_ch(arena, ';');
+                if (arena.oom) return;
+                rec_code[ri] = dsb.view();
+                rec_dirty[ri] |= HEX_EXPR_EF_CODE;
+                ++changed;
+              }
 
               // Rename `v.name` -> `new_name` in all items in (ri, end_ri] and sync rec_code[k]
               for (uint32_t k = ri + 1u; k <= end_ri; ++k) {

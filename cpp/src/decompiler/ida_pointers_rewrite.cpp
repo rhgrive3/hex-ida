@@ -585,6 +585,118 @@ Str rewrite_derefs_and_casts_in_line(VolatileArena& a, Str code,
   return apply_edits(a, code, edits);
 }
 
+static Str unwrap_intptr_cast_rw(Str expr);
+
+static bool strip_byte_ptr_cast_rw(Str expr, Str& out_inner) {
+  Str t = strip_outer_parens(expr);
+  if (t.n < 8u || t.p[0] != '(') return false;
+  int32_t cl = match_paren(t, 0);
+  if (cl < 5 || static_cast<uint32_t>(cl) + 1u >= t.n) return false;
+  Str cty = t.slice(1u, static_cast<uint32_t>(cl)).trim();
+  if (cty.p[cty.n - 1u] != '*') return false;
+  cty = cty.slice(0u, cty.n - 1u).trim();
+  uint32_t p = 0u;
+  match_kw_ws_rw(cty, p, "const");
+  Str base = cty.slice(p, cty.n).trim();
+  if (!(base.eq_c("uint8_t") || base.eq_c("uint8") || base.eq_c("unsigned char") ||
+        base.eq_c("char") || base.eq_c("_BYTE") || base.eq_c("int8_t"))) {
+    return false;
+  }
+  Str rest = t.slice(static_cast<uint32_t>(cl) + 1u, t.n).trim();
+  if (!is_unary_expr(rest)) return false;
+  out_inner = strip_outer_parens(rest);
+  return true;
+}
+
+static bool decompose_existing_ptr_addr_rw(VolatileArena& a, Str operand, Str name,
+                                           AVec<Term>& out_off, bool& out_byte_cast) {
+  if (decompose_addr_expr(a, operand, name, out_off)) {
+    Str raw_inner = strip_outer_parens(operand);
+    AVec<Term> terms;
+    if (split_additive_terms(a, raw_inner, terms)) {
+      for (uint32_t t = 0u; t < terms.len; ++t) {
+        uint32_t ulen = 0u;
+        if (match_u64_cast_prefix(terms[t].expr.trim(), ulen) && unwrap_u64_cast(terms[t].expr).eq(name)) {
+          out_byte_cast = true;
+          break;
+        }
+      }
+    }
+    return true;
+  }
+  Str raw_inner = strip_outer_parens(operand);
+  AVec<Term> terms;
+  if (!split_additive_terms(a, raw_inner, terms)) return false;
+  int32_t found = -1;
+  for (uint32_t t = 0u; t < terms.len; ++t) {
+    Str inner;
+    if (strip_byte_ptr_cast_rw(terms[t].expr, inner)) {
+      Str un = unwrap_u64_cast(inner);
+      if (un.eq(name)) {
+        if (terms[t].sign != '+' || found >= 0) return false;
+        found = static_cast<int32_t>(t);
+        out_byte_cast = true;
+        continue;
+      }
+    }
+    if (contains_ident(terms[t].expr, name)) return false;
+  }
+  if (found < 0) return false;
+  for (uint32_t t = 0u; t < terms.len; ++t) {
+    if (static_cast<int32_t>(t) != found) out_off.push(a, terms[t]);
+  }
+  return true;
+}
+
+static Str fold_cast_subscript_existing_rw(VolatileArena& a, Str code, const AVec<ExistingPtr>& existing_ptrs) {
+  if (code.find_c("((") < 0 || code.find_char('[') < 0) return code;
+  AVec<TextEdit> edits;
+  for (uint32_t i = 0u; i + 8u < code.n; ++i) {
+    if (code.p[i] != '(' || code.p[i + 1u] != '(') continue;
+    int32_t outer_cl = match_paren(code, i);
+    if (outer_cl < 6) continue;
+    uint32_t u_ocl = static_cast<uint32_t>(outer_cl);
+    uint32_t q = u_ocl + 1u;
+    while (q < code.n && is_ws(code.p[q])) ++q;
+    if (q >= code.n || code.p[q] != '[') continue;
+    int32_t ty_cl = match_paren(code, i + 1u);
+    if (ty_cl <= static_cast<int32_t>(i) + 2 || static_cast<uint32_t>(ty_cl) >= u_ocl) continue;
+    Str cty = code.slice(i + 2u, static_cast<uint32_t>(ty_cl)).trim();
+    if (cty.n < 2u || cty.p[cty.n - 1u] != '*') continue;
+    Str cbase = cty.slice(0u, cty.n - 1u).trim();
+    uint32_t cp = 0u;
+    match_kw_ws_rw(cbase, cp, "const");
+    Str celem = elem_type(a, cbase.slice(cp, cbase.n));
+    if (elem_size_of(celem) == 0u) continue;
+    Str op_raw = code.slice(static_cast<uint32_t>(ty_cl) + 1u, u_ocl).trim();
+    Str op_name = unwrap_intptr_cast_rw(strip_outer_parens(op_raw));
+    int32_t ei = find_existing_ptr(existing_ptrs, op_name);
+    if (ei < 0) continue;
+    const ExistingPtr& ex = existing_ptrs[ei];
+    if (ex.elem.eq_c("void") || ex.elem.starts_with_c("volatile ") ||
+        (ex.is_array && elem_size_of(ex.elem) < 4u)) continue;
+    if (!same_deref_width(a, celem, ex.elem)) continue;
+    int32_t br_cl = -1;
+    int32_t bd = 0;
+    for (uint32_t k = q; k < code.n; ++k) {
+      if (code.p[k] == '[') ++bd;
+      else if (code.p[k] == ']') { --bd; if (bd == 0) { br_cl = static_cast<int32_t>(k); break; } }
+    }
+    if (br_cl < 0) continue;
+    if (ex.is_const) {
+      Str after = code.slice(static_cast<uint32_t>(br_cl) + 1u, code.n).trim_start();
+      uint32_t ap = 0u;
+      if (after.n >= 2u && ((after.p[0] == '<' && after.p[1] == '<') || (after.p[0] == '>' && after.p[1] == '>'))) ap = 2u;
+      else if (after.n >= 1u && (after.p[0] == '+' || after.p[0] == '-' || after.p[0] == '*' ||
+                                 after.p[0] == '/' || after.p[0] == '%' || after.p[0] == '&' ||
+                                 after.p[0] == '|' || after.p[0] == '^')) ap = 1u;
+      if (ap < after.n && after.p[ap] == '=' && (ap + 1u >= after.n || after.p[ap + 1u] != '=')) continue;
+    }
+    edits.push(a, {i, u_ocl + 1u, ex.name});
+  }
+  return apply_edits(a, code, edits);
+}
+
 static Str rewrite_existing_ptr_derefs_in_line_impl(VolatileArena& a, Str code,
                                         const AVec<ExistingPtr>& existing_ptrs,
                                         const AVec<VarTypeEntry>& var_types,
@@ -629,6 +741,7 @@ static Str rewrite_existing_ptr_derefs_in_line_impl(VolatileArena& a, Str code,
     }
   }
 
+  code = fold_cast_subscript_existing_rw(a, code, existing_ptrs);
   AVec<DerefCastSpan> spans;
   find_deref_and_cast_spans(a, code, spans);
   if (spans.len == 0) return code;
@@ -642,7 +755,8 @@ static Str rewrite_existing_ptr_derefs_in_line_impl(VolatileArena& a, Str code,
     bool used_byte_cast = false;
     for (uint32_t ei = 0; ei < existing_ptrs.len; ++ei) {
       const ExistingPtr& ex = existing_ptrs[ei];
-      if (ex.elem.eq_c("void") || (ex.is_array && elem_size_of(ex.elem) < 4u) || !contains_sub_rw(sp.operand, ex.name)) continue;
+      if (ex.elem.eq_c("void") || ex.elem.starts_with_c("volatile ") ||
+          (ex.is_array && elem_size_of(ex.elem) < 4u) || !contains_sub_rw(sp.operand, ex.name)) continue;
       bool match_elem = sp.is_deref ? same_deref_width(a, sp.elem, ex.elem) : same_elem_type(a, sp.elem, ex.elem);
       if (!match_elem) continue;
       if (!sp.parenthesized && sp.operand.eq(ex.name)) {
@@ -650,20 +764,9 @@ static Str rewrite_existing_ptr_derefs_in_line_impl(VolatileArena& a, Str code,
         break;
       }
       AVec<Term> off;
-      if (decompose_addr_expr(a, sp.operand, ex.name, off)) {
+      if (decompose_existing_ptr_addr_rw(a, sp.operand, ex.name, off, used_byte_cast)) {
         matched_ei = static_cast<int32_t>(ei);
         matched_off = off;
-        Str raw_inner = strip_outer_parens(sp.operand);
-        AVec<Term> terms;
-        if (split_additive_terms(a, raw_inner, terms)) {
-          for (uint32_t t = 0; t < terms.len; ++t) {
-            uint32_t ulen = 0;
-            if (match_u64_cast_prefix(terms[t].expr.trim(), ulen) && unwrap_u64_cast(terms[t].expr).eq(ex.name)) {
-              used_byte_cast = true;
-              break;
-            }
-          }
-        }
         break;
       }
     }
@@ -2214,6 +2317,311 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
   // Safe retyping of non-const `void *p` parameters (disabled in reexecutable mode to preserve C ABI)
   if (!is_reexecutable(ctx)) {
     run_void_ptr_retyping(ctx);
+    if (arena.oom) return -2;
+  }
+
+  // Round 10: Local shadow pointer (`T *s_<p> = (T *)<p>;`) for uint64 params in reexecutable mode
+  if (is_reexecutable(ctx) && body_count >= 2u) {
+    ParsedSig cur_sig_sh;
+    if (parse_signature(arena, codes[sig_idx], cur_sig_sh)) {
+      AVec<Str> shadow_decls;
+      for (uint32_t pi = 0u; pi < cur_sig_sh.param_count; ++pi) {
+        Str pname = cur_sig_sh.params[pi].name;
+        Str ptype = cur_sig_sh.params[pi].type;
+        if (!is_int64_type(ptype)) continue;
+        if (find_existing_ptr(ctx.all_ptrs, pname) >= 0) continue;
+
+        StrBuf snb;
+        snb.push_c(arena, "s_");
+        snb.push_str(arena, pname);
+        Str sname = snb.view();
+        bool name_taken = (find_existing_ptr(ctx.all_ptrs, sname) >= 0) ||
+                          !lookup_var_type(ctx.var_types, sname).empty();
+        if (!name_taken) {
+          for (uint32_t ri2 = 0u; ri2 < n; ++ri2) {
+            if (contains_ident(codes[ri2], sname)) { name_taken = true; break; }
+          }
+        }
+        if (name_taken) continue;
+
+        Str chosen_elem{nullptr, 0u};
+        uint64_t chosen_sz = 0ULL;
+        uint32_t deref_count = 0u;
+        bool has_step = false;
+        bool has_conflict = false;
+        bool all_covered = true;
+
+        for (uint32_t bi = 0u; bi < body_count && !has_conflict; ++bi) {
+          uint32_t idx = body_indices[bi];
+          Str code = codes[idx];
+          if (!contains_ident(code, pname)) continue;
+          if (has_addr_of(code, pname)) { has_conflict = true; break; }
+
+          AVec<uint32_t> pos;
+          find_ident_positions(arena, code, pname, pos);
+          if (pos.len == 0u) continue;
+          AVec<uint32_t> cov;
+
+          char step_op = 0;
+          Str step_rhs;
+          if (match_step_stmt(code, pname, step_op, step_rhs) && !contains_ident(step_rhs, pname)) {
+            has_step = true;
+            cov.push(arena, 0u);
+          } else {
+            Str rhs;
+            if (match_assign_stmt(code, pname, rhs) || match_inc_dec_stmt(code, pname)) {
+              has_conflict = true;
+              break;
+            }
+          }
+
+          if (code.find_c("((") >= 0 && code.find_char('[') >= 0) {
+            for (uint32_t k = 0u; k + 8u < code.n; ++k) {
+              if (code.p[k] != '(' || code.p[k + 1u] != '(') continue;
+              int32_t ocl = match_paren(code, k);
+              if (ocl < 6) continue;
+              uint32_t u_ocl = static_cast<uint32_t>(ocl);
+              uint32_t q = u_ocl + 1u;
+              while (q < code.n && is_ws(code.p[q])) ++q;
+              if (q >= code.n || code.p[q] != '[') continue;
+              int32_t tcl = match_paren(code, k + 1u);
+              if (tcl <= static_cast<int32_t>(k) + 2 || static_cast<uint32_t>(tcl) >= u_ocl) continue;
+              Str cty = code.slice(k + 2u, static_cast<uint32_t>(tcl)).trim();
+              if (cty.n < 2u || cty.p[cty.n - 1u] != '*') continue;
+              Str cbase = cty.slice(0u, cty.n - 1u).trim();
+              uint32_t cp2 = 0u;
+              match_kw_ws_rw(cbase, cp2, "const");
+              Str celem = elem_type(arena, cbase.slice(cp2, cbase.n));
+              uint32_t csz = elem_size_of(celem);
+              if (csz == 0u) continue;
+              Str op_raw = code.slice(static_cast<uint32_t>(tcl) + 1u, u_ocl).trim();
+              if (!unwrap_intptr_cast_rw(strip_outer_parens(op_raw)).eq(pname)) continue;
+              if (chosen_elem.empty()) { chosen_elem = celem; chosen_sz = csz; }
+              else if (!same_elem_type(arena, chosen_elem, celem)) { has_conflict = true; break; }
+              ++deref_count;
+              for (uint32_t q2 = 0u; q2 < pos.len; ++q2) {
+                if (pos[q2] > static_cast<uint32_t>(tcl) && pos[q2] < u_ocl) {
+                  cov.push(arena, pos[q2]);
+                }
+              }
+            }
+            if (has_conflict) break;
+          }
+
+          AVec<DerefCastSpan> spans;
+          find_deref_and_cast_spans(arena, code, spans);
+          for (uint32_t si = 0u; si < spans.len; ++si) {
+            const DerefCastSpan& sp = spans[si];
+            if (!contains_ident(sp.operand, pname)) continue;
+            AVec<uint32_t> ipos;
+            for (uint32_t q2 = 0u; q2 < pos.len; ++q2) {
+              if (pos[q2] >= sp.op_start && pos[q2] < sp.op_end && !has_u32_rw(cov, pos[q2])) {
+                ipos.push(arena, pos[q2]);
+              }
+            }
+            if (ipos.len != 1u) continue;
+            AVec<Term> off;
+            if (!decompose_addr_expr(arena, sp.operand, pname, off)) {
+              if (sp.is_deref) { has_conflict = true; break; }
+              continue;
+            }
+            if (sp.is_deref) {
+              uint32_t sz = elem_size_of(sp.elem);
+              if (sz == 0u) { has_conflict = true; break; }
+              if (chosen_elem.empty()) { chosen_elem = sp.elem; chosen_sz = sz; }
+              else if (!same_elem_type(arena, chosen_elem, sp.elem)) { has_conflict = true; break; }
+              ++deref_count;
+              cov.push(arena, ipos[0]);
+            } else if (!sp.elem.eq_c("void")) {
+              uint32_t sz = elem_size_of(sp.elem);
+              if (sz > 0u) {
+                if (chosen_elem.empty()) { chosen_elem = sp.elem; chosen_sz = sz; }
+                else if (!same_elem_type(arena, chosen_elem, sp.elem)) { has_conflict = true; break; }
+                cov.push(arena, ipos[0]);
+              }
+            } else {
+              cov.push(arena, ipos[0]);
+            }
+          }
+          if (has_conflict) break;
+
+          AVec<uint32_t> nc_pos;
+          collect_null_and_cond_matches(arena, code, pname, nc_pos, true);
+          for (uint32_t q2 = 0u; q2 < nc_pos.len; ++q2) {
+            if (!has_u32_rw(cov, nc_pos[q2])) cov.push(arena, nc_pos[q2]);
+          }
+          if (cov.len < pos.len) all_covered = false;
+        }
+
+        if (has_conflict || chosen_elem.empty() || chosen_sz == 0ULL || deref_count < 2u) continue;
+        if (has_step && !all_covered) continue;
+
+        bool div_ok = true;
+        for (uint32_t bi = 0u; bi < body_count && div_ok; ++bi) {
+          uint32_t idx = body_indices[bi];
+          Str code = codes[idx];
+          if (!contains_ident(code, pname)) continue;
+          char step_op = 0;
+          Str step_rhs;
+          if (match_step_stmt(code, pname, step_op, step_rhs)) {
+            AVec<Term> rhs_terms;
+            DividedOffsets dummy;
+            if (!split_additive_terms(arena, step_rhs, rhs_terms) ||
+                !divide_scaled_offsets_rw(arena, rhs_terms.data, rhs_terms.len, chosen_sz, ctx.var_types, dummy)) {
+              div_ok = false; break;
+            }
+            continue;
+          }
+          AVec<DerefCastSpan> spans;
+          find_deref_and_cast_spans(arena, code, spans);
+          for (uint32_t si = 0u; si < spans.len; ++si) {
+            const DerefCastSpan& sp = spans[si];
+            if (!contains_ident(sp.operand, pname)) continue;
+            AVec<Term> off;
+            if (!decompose_addr_expr(arena, sp.operand, pname, off)) { div_ok = false; break; }
+            if (off.len > 0u) {
+              DividedOffsets dummy;
+              if (!divide_scaled_offsets_rw(arena, off.data, off.len, chosen_sz, ctx.var_types, dummy)) {
+                div_ok = false; break;
+              }
+            }
+          }
+        }
+        if (!div_ok) continue;
+
+        Str c11_elem = c11_elem_type(chosen_elem);
+        StrBuf decl_b;
+        decl_b.push_str(arena, c11_elem);
+        decl_b.push_c(arena, " *");
+        decl_b.push_str(arena, sname);
+        decl_b.push_c(arena, " = (");
+        decl_b.push_str(arena, c11_elem);
+        decl_b.push_c(arena, " *)");
+        decl_b.push_str(arena, pname);
+        decl_b.push_ch(arena, ';');
+        shadow_decls.push(arena, decl_b.view());
+
+        for (uint32_t bi = 0u; bi < body_count; ++bi) {
+          uint32_t idx = body_indices[bi];
+          if (is_decl_rec[idx]) continue;
+          Str code = codes[idx];
+          if (!contains_ident(code, pname)) continue;
+
+          char step_op = 0;
+          Str step_rhs;
+          if (has_step && match_step_stmt(code, pname, step_op, step_rhs)) {
+            AVec<Term> rhs_terms;
+            DividedOffsets div;
+            if (split_additive_terms(arena, step_rhs, rhs_terms) &&
+                divide_scaled_offsets_rw(arena, rhs_terms.data, rhs_terms.len, chosen_sz, ctx.var_types, div)) {
+              StrBuf sb;
+              if (div.text.eq_c("1")) {
+                sb.push_c(arena, step_op == '+' ? "++" : "--");
+                sb.push_str(arena, sname);
+                sb.push_ch(arena, ';');
+              } else {
+                sb.push_str(arena, sname);
+                sb.push_ch(arena, ' ');
+                sb.push_ch(arena, step_op);
+                sb.push_c(arena, "= ");
+                sb.push_str(arena, div.text);
+                sb.push_ch(arena, ';');
+              }
+              set_rec_code(ctx, idx, sb.view());
+            }
+            continue;
+          }
+
+          Str next = code;
+          if (next.find_c("((") >= 0 && next.find_char('[') >= 0) {
+            AVec<TextEdit> sedits;
+            for (uint32_t k = 0u; k + 8u < next.n; ++k) {
+              if (next.p[k] != '(' || next.p[k + 1u] != '(') continue;
+              int32_t ocl = match_paren(next, k);
+              if (ocl < 6) continue;
+              uint32_t u_ocl = static_cast<uint32_t>(ocl);
+              uint32_t q = u_ocl + 1u;
+              while (q < next.n && is_ws(next.p[q])) ++q;
+              if (q >= next.n || next.p[q] != '[') continue;
+              int32_t tcl = match_paren(next, k + 1u);
+              if (tcl <= static_cast<int32_t>(k) + 2 || static_cast<uint32_t>(tcl) >= u_ocl) continue;
+              Str cty = next.slice(k + 2u, static_cast<uint32_t>(tcl)).trim();
+              if (cty.n < 2u || cty.p[cty.n - 1u] != '*') continue;
+              Str cbase = cty.slice(0u, cty.n - 1u).trim();
+              uint32_t cp2 = 0u;
+              match_kw_ws_rw(cbase, cp2, "const");
+              Str celem = elem_type(arena, cbase.slice(cp2, cbase.n));
+              if (!same_elem_type(arena, celem, chosen_elem)) continue;
+              Str op_raw = next.slice(static_cast<uint32_t>(tcl) + 1u, u_ocl).trim();
+              if (unwrap_intptr_cast_rw(strip_outer_parens(op_raw)).eq(pname)) {
+                sedits.push(arena, {k, u_ocl + 1u, sname});
+              }
+            }
+            if (sedits.len > 0u) next = apply_edits(arena, next, sedits);
+          }
+
+          AVec<DerefCastSpan> spans;
+          find_deref_and_cast_spans(arena, next, spans);
+          if (spans.len > 0u) {
+            AVec<TextEdit> dedits;
+            for (uint32_t si = 0u; si < spans.len; ++si) {
+              const DerefCastSpan& sp = spans[si];
+              if (!contains_ident(sp.operand, pname)) continue;
+              AVec<Term> off;
+              if (!decompose_addr_expr(arena, sp.operand, pname, off)) continue;
+              if (sp.is_deref) {
+                if (off.len == 0u) {
+                  StrBuf sb; sb.push_ch(arena, '*'); sb.push_str(arena, sname);
+                  dedits.push(arena, {sp.start, sp.end, sb.view()});
+                } else {
+                  DividedOffsets div;
+                  if (divide_scaled_offsets_rw(arena, off.data, off.len, chosen_sz, ctx.var_types, div)) {
+                    StrBuf sb;
+                    if (div.is_zero) { sb.push_ch(arena, '*'); sb.push_str(arena, sname); }
+                    else { sb.push_str(arena, sname); sb.push_ch(arena, '['); sb.push_str(arena, div.text); sb.push_ch(arena, ']'); }
+                    dedits.push(arena, {sp.start, sp.end, sb.view()});
+                  }
+                }
+              } else if (off.len == 0u && !sp.is_const &&
+                         (same_elem_type(arena, sp.elem, chosen_elem) || sp.elem.eq_c("void"))) {
+                dedits.push(arena, {sp.start, sp.end, sname});
+              } else if (off.len > 0u && !sp.is_const && same_elem_type(arena, sp.elem, chosen_elem)) {
+                DividedOffsets div;
+                if (divide_scaled_offsets_rw(arena, off.data, off.len, chosen_sz, ctx.var_types, div)) {
+                  Str addr_text = format_ptr_add(arena, sname, div);
+                  StrBuf sb; sb.push_ch(arena, '('); sb.push_str(arena, addr_text); sb.push_ch(arena, ')');
+                  dedits.push(arena, {sp.start, sp.end, sb.view()});
+                }
+              }
+            }
+            if (dedits.len > 0u) next = apply_edits(arena, next, dedits);
+          }
+
+          if (has_step) {
+            AVec<uint32_t> nc_pos;
+            collect_null_and_cond_matches(arena, next, pname, nc_pos, false);
+            if (nc_pos.len > 0u) {
+              AVec<TextEdit> nedits;
+              for (uint32_t q2 = 0u; q2 < nc_pos.len; ++q2) {
+                nedits.push(arena, {nc_pos[q2], nc_pos[q2] + pname.n, sname});
+              }
+              next = apply_edits(arena, next, nedits);
+            }
+          }
+          if (!next.eq(code)) set_rec_code(ctx, idx, next);
+        }
+        set_existing_ptr(arena, ctx.all_ptrs, sname, c11_elem, false, false);
+      }
+      if (shadow_decls.len > 0u) {
+        StrBuf fb;
+        for (uint32_t di = 0u; di < shadow_decls.len; ++di) {
+          fb.push_str(arena, shadow_decls[di]);
+          fb.push_c(arena, "\n    ");
+        }
+        fb.push_str(arena, codes[body_indices[0]]);
+        set_rec_code(ctx, body_indices[0], fb.view());
+      }
+    }
     if (arena.oom) return -2;
   }
 

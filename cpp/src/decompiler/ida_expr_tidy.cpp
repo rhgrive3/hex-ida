@@ -1239,7 +1239,7 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
       if (!is_int(t) || !is_int(et) || t.w < 32u) return side;
       if (t.w == et.w && (lit || (is_int(ot) && ot.w == t.w))) return se;
       if (t.w > et.w && et.w >= 32u && lit) return se;
-      if (t.w == 32u && !t.s && fits32_now(c, se)) {
+      if (t.w == 32u && !t.s && (is_cur_u32(c, se) || fits32_now(c, se))) {
         if ((is_int(ot) && !ot.s) ||
             (c.pool.nodes[other].kind == NK_NUM && parse_num_val(c.pool.nodes[other].text).valid &&
              !parse_num_val(c.pool.nodes[other].text).overflow_u64 &&
@@ -1998,30 +1998,61 @@ void TidyCtx::run_pass2_and_emit() {
     if (st.kind == SK_FOR) {
       reset_cur_state(*this);
       taint_if_stack();
-      // Bounded `for (v = 0; v < K / != K / <= K; ++v)` detection
+      // Bounded `for (v = 0; v < K / != K / <= K; ++v)` and `for (v = init32; (uint32_t)v < K / != K; v = (uint32_t)(v + K))` detection
       if (st.e != kNoNode && st.b != kNoNode && st.c != kNoNode) {
         const ExprNode& init_n = pool.nodes[st.e];
-        if (init_n.kind == NK_ASG && init_n.text.eq_c("=") && pool.nodes[init_n.a].kind == NK_ID &&
-            pool.nodes[init_n.b].kind == NK_NUM && is_zero_lit(pool.nodes[init_n.b].text)) {
+        if (init_n.kind == NK_ASG && init_n.text.eq_c("=") && pool.nodes[init_n.a].kind == NK_ID) {
           Str vname = pool.nodes[init_n.a].text;
           int32_t vid = find_var(vname);
-          if (vid >= 0 && !addr_taken.has(static_cast<uint32_t>(vid)) &&
+          bool init_zero = (pool.nodes[init_n.b].kind == NK_NUM && is_zero_lit(pool.nodes[init_n.b].text));
+          bool init_fits32 = init_zero || fits32_now(*this, init_n.b);
+          if (vid >= 0 && init_fits32 && !addr_taken.has(static_cast<uint32_t>(vid)) &&
               is_int(vars[static_cast<uint32_t>(vid)].live_type) &&
               vars[static_cast<uint32_t>(vid)].live_type.w == 64u &&
               !vars[static_cast<uint32_t>(vid)].live_type.s) {
             const ExprNode& step_n = pool.nodes[st.c];
-            bool step_ok = ((step_n.kind == NK_UN || step_n.kind == NK_POST) && step_n.text.eq_c("++") &&
-                            pool.nodes[step_n.a].kind == NK_ID && pool.nodes[step_n.a].text.eq(vname)) ||
-                           (step_n.kind == NK_ASG && step_n.text.eq_c("+=") &&
-                            pool.nodes[step_n.a].kind == NK_ID && pool.nodes[step_n.a].text.eq(vname) &&
-                            pool.nodes[step_n.b].kind == NK_NUM && is_one_lit(pool.nodes[step_n.b].text));
+            bool step_inc = ((step_n.kind == NK_UN || step_n.kind == NK_POST) && step_n.text.eq_c("++") &&
+                             pool.nodes[step_n.a].kind == NK_ID && pool.nodes[step_n.a].text.eq(vname)) ||
+                            (step_n.kind == NK_ASG && step_n.text.eq_c("+=") &&
+                             pool.nodes[step_n.a].kind == NK_ID && pool.nodes[step_n.a].text.eq(vname) &&
+                             pool.nodes[step_n.b].kind == NK_NUM && is_one_lit(pool.nodes[step_n.b].text));
+            bool step_u32_add = false;
+            if (!step_inc && step_n.kind == NK_ASG && step_n.text.eq_c("=") &&
+                pool.nodes[step_n.a].kind == NK_ID && pool.nodes[step_n.a].text.eq(vname) &&
+                pool.nodes[step_n.b].kind == NK_CAST) {
+              Type sct = parse_type_arena(arena, pool.nodes[step_n.b].text);
+              uint32_t sinner = pool.nodes[step_n.b].a;
+              if (is_int(sct) && sct.w == 32u && !sct.s &&
+                  pool.nodes[sinner].kind == NK_BIN && pool.nodes[sinner].text.eq_c("+")) {
+                const ExprNode& add_n = pool.nodes[sinner];
+                uint32_t kv_nid = kNoNode;
+                if (pool.nodes[add_n.a].kind == NK_ID && pool.nodes[add_n.a].text.eq(vname)) kv_nid = add_n.b;
+                else if (pool.nodes[add_n.b].kind == NK_ID && pool.nodes[add_n.b].text.eq(vname)) kv_nid = add_n.a;
+                if (kv_nid != kNoNode && pool.nodes[kv_nid].kind == NK_NUM) {
+                  NumVal skv = parse_num_val(pool.nodes[kv_nid].text);
+                  if (skv.valid && !skv.overflow_u64 && skv.val < (1ULL << 32)) step_u32_add = true;
+                }
+              }
+            }
+            bool step_ok = (init_zero && step_inc) || step_u32_add;
             const ExprNode& cond_n = pool.nodes[st.b];
             bool cond_ok = false;
             if (cond_n.kind == NK_BIN && (cond_n.text.eq_c("!=") || cond_n.text.eq_c("<") || cond_n.text.eq_c("<=")) &&
-                pool.nodes[cond_n.a].kind == NK_ID && pool.nodes[cond_n.a].text.eq(vname) &&
                 pool.nodes[cond_n.b].kind == NK_NUM) {
-              NumVal kv = parse_num_val(pool.nodes[cond_n.b].text);
-              if (kv.valid && !kv.overflow_u64 && kv.val < (1ULL << 32)) cond_ok = true;
+              bool cond_lhs_ok = (pool.nodes[cond_n.a].kind == NK_ID && pool.nodes[cond_n.a].text.eq(vname));
+              if (!cond_lhs_ok && (cond_n.text.eq_c("!=") || cond_n.text.eq_c("<")) &&
+                  pool.nodes[cond_n.a].kind == NK_CAST) {
+                Type cct = parse_type_arena(arena, pool.nodes[cond_n.a].text);
+                uint32_t cinner = pool.nodes[cond_n.a].a;
+                if (is_int(cct) && cct.w == 32u && !cct.s &&
+                    pool.nodes[cinner].kind == NK_ID && pool.nodes[cinner].text.eq(vname)) {
+                  cond_lhs_ok = true;
+                }
+              }
+              if (cond_lhs_ok) {
+                NumVal kv = parse_num_val(pool.nodes[cond_n.b].text);
+                if (kv.valid && !kv.overflow_u64 && kv.val < (1ULL << 32)) cond_ok = true;
+              }
             }
             if (step_ok && cond_ok) {
               bool mutated = false;
@@ -2234,13 +2265,17 @@ void TidyCtx::run_pass2_and_emit() {
       if (!printed.empty() && !printed.eq(dv.init_str)) {
         // Replace `= ...;` in rec_code[ri]
         Str old_c = rec_code[ri];
-        int32_t eq = old_c.find_char('=');
+        int32_t nl = old_c.find_char('\n');
+        Str head = (nl >= 0) ? old_c.slice(0u, static_cast<uint32_t>(nl)) : old_c;
+        Str tail = (nl >= 0) ? old_c.slice(static_cast<uint32_t>(nl), old_c.n) : Str{nullptr, 0u};
+        int32_t eq = head.find_char('=');
         if (eq >= 0) {
           StrBuf sb;
-          sb.push_str(arena, old_c.slice(0u, static_cast<uint32_t>(eq)));
+          sb.push_str(arena, head.slice(0u, static_cast<uint32_t>(eq)));
           sb.push_c(arena, "= ");
           sb.push_str(arena, printed);
           sb.push_ch(arena, ';');
+          if (!tail.empty()) sb.push_str(arena, tail);
           rec_code[ri] = sb.view();
           rec_dirty[ri] |= HEX_EXPR_EF_CODE;
           ++changed;
@@ -2375,7 +2410,10 @@ void TidyCtx::run_pass2_and_emit() {
       }
     } else if (v.rec_idx >= 0) {
       uint32_t ridx = static_cast<uint32_t>(v.rec_idx);
-      Str old_c = rec_code[ridx];
+      Str full_c = rec_code[ridx];
+      int32_t nl = full_c.find_char('\n');
+      Str old_c = (nl >= 0) ? full_c.slice(0u, static_cast<uint32_t>(nl)) : full_c;
+      Str tail_c = (nl >= 0) ? full_c.slice(static_cast<uint32_t>(nl), full_c.n) : Str{nullptr, 0u};
       // Find declaration name position before optional `= ...;`
       int32_t eq = -1;
       int32_t pd = 0;
@@ -2392,6 +2430,7 @@ void TidyCtx::run_pass2_and_emit() {
       sb.push_str(arena, spelled);
       if (!is_ptr) sb.push_ch(arena, ' ');
       sb.push_str(arena, old_c.slice(ns, old_c.n));
+      if (!tail_c.empty()) sb.push_str(arena, tail_c);
       rec_code[ridx] = sb.view();
       rec_dirty[ridx] |= HEX_EXPR_EF_CODE;
       if (!is_ptr && v.live_type.w == 32u) {

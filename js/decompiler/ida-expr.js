@@ -790,6 +790,11 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     return null;
   };
 
+  const isLhs = (path) => {
+    const node = path[path.length - 1];
+    const parent = path[path.length - 2];
+    return parent && ((parent.k === 'asg' && parent.l === node) || ((parent.k === 'un' || parent.k === 'post') && (parent.op === '++' || parent.op === '--')));
+  };
   /* 0. width-based live-range splitting for reused uint64 locals (1:1 with C++ ida_expr_narrow.cpp) */
   let splitChanged = 0;
   {
@@ -862,21 +867,40 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       }
       if (depthOk && depth === 0) {
         const isRedefOf = (ri, vname) => {
-          if (ri >= recs.length || recDepth[ri] !== 0 || (recs[ri].indent ?? 0) !== topIndent || prevBraceless[ri]) return null;
+          if (ri >= recs.length || prevBraceless[ri]) return null;
           const it = itemByRec0.get(recs[ri]);
-          if (!it || it.st.kind !== 'expr' || !it.st.e) return null;
-          const en = it.st.e;
+          if (!it) return null;
+          let en = null;
+          let isFor = false;
+          if (it.st.kind === 'expr' && it.st.e) {
+            en = it.st.e;
+          } else if (it.st.kind === 'for' && it.st.init) {
+            let bracedFor = (recs[ri].code ?? '').trim().endsWith('{');
+            if (!bracedFor) {
+              for (let nk = ri + 1; nk < recs.length; nk++) {
+                if (recs[nk].blank || recs[nk].removed) continue;
+                if ((recs[nk].code ?? '').trim() === '{') bracedFor = true;
+                break;
+              }
+            }
+            if (!bracedFor) return null;
+            en = it.st.init;
+            isFor = true;
+          } else {
+            return null;
+          }
           if (!(en.k === 'asg' && en.op === '=' && en.l.k === 'id' && en.l.name === vname)) return null;
           if (nodeContainsId(en.r, vname)) return null;
-          return en.r;
+          return { rhs: en.r, isFor };
         };
+        const isLoopHeaderStr = (rc) => /^(?:for|while|do)(?:\s|\(|$)/.test(rc);
         const nameInUse = (cand) => {
           if (vars.has(cand) || arrays.has(cand)) return true;
           if (globalTypes && globalTypes.has(cand)) return true;
           for (let ri = 0; ri < recs.length; ri++) {
             const r = recs[ri];
             if (r.blank || r.removed) continue;
-            if (containsWord(r.code ?? '', cand)) return true;
+            if (hasIdent(r.code ?? '', cand)) return true;
           }
           return false;
         };
@@ -888,15 +912,16 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
           if (/^(?:sp|stack_ptr|__)/.test(vname)) continue;
           const vUses = allUses.get(vname);
           if (!vUses || !vUses.length) continue;
-          if (v.rec && (containsWord(v.rec.code ?? '', 'static') || containsWord(v.rec.code ?? '', 'volatile'))) continue;
+          if (v.rec && (hasIdent(v.rec.code ?? '', 'static') || hasIdent(v.rec.code ?? '', 'volatile'))) continue;
 
           let splitSeq = 1;
           let ri = 0;
           while (ri < recs.length) {
-            const rhsNode = isRedefOf(ri, vname);
-            if (!rhsNode) { ri++; continue; }
+            const redefInfo = isRedefOf(ri, vname);
+            if (!redefInfo || !v.rec) { ri++; continue; }
+            const rhsNode = redefInfo.rhs;
+            const isForRedef = redefInfo.isFor;
             const depth0 = recDepth[ri];
-            const indent0 = recs[ri].indent ?? 0;
 
             let hasPriorUse = !!(v.init != null && !/^0[uUlL]*$|^0x0+[uUlL]*$/i.test(v.init.trim()));
             if (!hasPriorUse) {
@@ -906,16 +931,48 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
             }
             if (!hasPriorUse) { ri++; continue; }
 
+            let scanStart = ri + 1;
+            if (isForRedef) {
+              let bodyStart = ri + 1;
+              if (!(recs[ri].code ?? '').trim().endsWith('{')) {
+                while (bodyStart < recs.length && (recs[bodyStart].blank || recs[bodyStart].removed)) bodyStart++;
+                if (bodyStart < recs.length && (recs[bodyStart].code ?? '').trim() === '{') bodyStart++;
+              }
+              let foundForClose = false;
+              for (let k = bodyStart; k < recs.length; k++) {
+                if (recs[k].blank || recs[k].removed) continue;
+                if (recDepth[k] === depth0 && (recs[k].code ?? '').trim().startsWith('}')) {
+                  scanStart = k + 1;
+                  foundForClose = true;
+                  break;
+                }
+                if (recDepth[k] < depth0) break;
+              }
+              if (!foundForClose) { ri++; continue; }
+            }
+
             let endRi = recs.length - 1;
             let foundEnd = depth0 === 0;
-            for (let k = ri + 1; k < recs.length; k++) {
+            let stoppedAtRedef = false;
+            for (let k = scanStart; k < recs.length; k++) {
               if (recs[k].blank || recs[k].removed) continue;
               if (recDepth[k] < depth0) {
-                foundEnd = false;
+                if (depth0 > 0) {
+                  endRi = k - 1;
+                  foundEnd = true;
+                } else {
+                  foundEnd = false;
+                }
                 break;
               }
-              if (recDepth[k] === depth0 && (recs[k].indent ?? 0) === indent0 && !prevBraceless[k]) {
+              if (recDepth[k] === depth0 && !prevBraceless[k]) {
                 if (isRedefOf(k, vname)) {
+                  endRi = k - 1;
+                  foundEnd = true;
+                  stoppedAtRedef = true;
+                  break;
+                }
+                if (depth0 > 0 && (recs[k].code ?? '').trim() === 'break;') {
                   endRi = k - 1;
                   foundEnd = true;
                   break;
@@ -927,7 +984,47 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
                 }
               }
             }
-            if (!foundEnd) { ri++; continue; }
+            if (!foundEnd || endRi < ri) { ri++; continue; }
+
+            if (depth0 > 0 && !stoppedAtRedef) {
+              let deadAfter = true;
+              let redefAfterRi = recs.length;
+              for (let k = endRi + 1; k < recs.length; k++) {
+                if (recs[k].blank || recs[k].removed) continue;
+                if (recDepth[k] === 0 && !prevBraceless[k] && isRedefOf(k, vname)) {
+                  redefAfterRi = k;
+                  break;
+                }
+              }
+              for (const u of vUses) {
+                const uri = recIndexMap.get(u.it.r);
+                if (uri != null && uri > endRi && uri < redefAfterRi && !isLhs(u.path)) {
+                  deadAfter = false;
+                  break;
+                }
+              }
+              if (deadAfter) {
+                let loopOpen = -1;
+                for (let k = ri - 1; k >= 0; k--) {
+                  if (recs[k].blank || recs[k].removed) continue;
+                  const tc = (recs[k].code ?? '').trim();
+                  if (recDepth[k] < depth0 && isLoopHeaderStr(tc) && tc.endsWith('{')) {
+                    loopOpen = k;
+                    break;
+                  }
+                }
+                if (loopOpen >= 0) {
+                  for (const u of vUses) {
+                    const uri = recIndexMap.get(u.it.r);
+                    if (uri != null && uri >= loopOpen && uri < ri && !isLhs(u.path)) {
+                      deadAfter = false;
+                      break;
+                    }
+                  }
+                }
+              }
+              if (!deadAfter) { ri++; continue; }
+            }
 
             let rangeOk = true;
             for (let k = ri; k <= endRi; k++) {
@@ -937,7 +1034,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
                 rangeOk = false;
                 break;
               }
-              if (k > ri && !itemByRec0.has(recs[k]) && containsWord(recs[k].code ?? '', vname)) {
+              if (k > ri && !itemByRec0.has(recs[k]) && hasIdent(recs[k].code ?? '', vname)) {
                 rangeOk = false;
                 break;
               }
@@ -951,13 +1048,18 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
             let hasUbOp = false;
             for (const u of vUses) {
               const uri = recIndexMap.get(u.it.r);
-              if (uri == null || uri <= ri || uri > endRi) continue;
+              if (uri == null || uri < ri || uri > endRi) continue;
+              if (uri === ri && (!isForRedef || u.part === 'init')) continue;
               const p = u.path;
               if (isLhs(p)) {
                 if (p.length !== 2) { rangeOk = false; break; }
                 const parent = p[p.length - 2];
                 if (parent.k === 'asg' && parent.op === '=') continue;
                 if (parent.k === 'asg' && ['+=', '-=', '*=', '&=', '|=', '^=', '<<='].includes(parent.op)) {
+                  hasUbOp = true;
+                  continue;
+                }
+                if ((parent.k === 'un' || parent.k === 'post') && (parent.op === '++' || parent.op === '--')) {
                   hasUbOp = true;
                   continue;
                 }
@@ -992,13 +1094,32 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
                 const lt = typeOf(parent.l, baseEnv);
                 if (isInt(lt) && lt.w <= 32) continue;
               }
+              if (parent.k === 'bin' && MODULAR_BIN_OPS.has(parent.op)) {
+                let underCast32 = false;
+                for (let pi2 = p.length - 2; pi2 > 0; pi2--) {
+                  const anc = p[pi2 - 1];
+                  if (anc.k === 'cast') {
+                    const ct = parseType(anc.type);
+                    if (isInt(ct) && ct.w <= 32) {
+                      underCast32 = true;
+                      cast32Reads++;
+                      if (ct.w === 32 && ct.s) signedReads++;
+                      if (ct.w === 32 && !ct.s) unsignedReads++;
+                      hasUbOp = true;
+                    }
+                    break;
+                  }
+                  if (!(anc.k === 'bin' && MODULAR_BIN_OPS.has(anc.op))) break;
+                }
+                if (underCast32) continue;
+              }
               rangeOk = false;
               break;
             }
 
             if (!rangeOk || readsInRange === 0 || cast32Reads === 0) { ri = endRi + 1; continue; }
             let canReprint = true;
-            for (let k = ri + 1; k <= endRi && canReprint; k++) {
+            for (let k = (isForRedef ? ri : ri + 1); k <= endRi && canReprint; k++) {
               const kit = itemByRec0.get(recs[k]);
               if (!kit) continue;
               const touched = kit.st.kind === 'for'
@@ -1027,16 +1148,27 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
             const rhsStr = print(rhsNode);
             if (!rhsStr) { ri = endRi + 1; continue; }
 
-            const newVar = { name: newName, type: splitT, param: false, rec: recs[ri], init: rhsStr, typeText: tStr };
+            const vIndent = '    '.repeat(v.rec.indent ?? 0);
+            v.rec.code = `${v.rec.code}\n${vIndent}${tStr} ${newName};`;
+            const newVar = { name: newName, type: splitT, param: false, rec: null, init: null, typeText: tStr };
             vars.set(newName, newVar);
             baseEnv.set(newName, splitT);
-            declOf.set(recs[ri], newName);
-            recs[ri].code = `${tStr} ${newName} = ${rhsStr};`;
-            splitChanged++;
 
             const startIt = itemByRec0.get(recs[ri]);
-            startIt.st = { kind: 'decl', name: newName, e: rhsNode };
-            startIt.decl = newVar;
+            if (isForRedef) {
+              if (startIt.st.init) renameIdInNode(startIt.st.init, vname, newName);
+              if (startIt.st.cond) renameIdInNode(startIt.st.cond, vname, newName);
+              if (startIt.st.step) renameIdInNode(startIt.st.step, vname, newName);
+              const ftxt = printStatement(startIt.st);
+              if (ftxt) {
+                recs[ri].code = ftxt;
+                splitChanged++;
+              }
+            } else {
+              renameIdInNode(startIt.st.e, vname, newName);
+              recs[ri].code = `${newName} = ${rhsStr};`;
+              splitChanged++;
+            }
 
             for (let k = ri + 1; k <= endRi; k++) {
               const kit = itemByRec0.get(recs[k]);
@@ -1097,11 +1229,6 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     return env;
   };
   const addrTaken = (_uses, name) => addrTakenVars.has(name);
-  const isLhs = (path) => {
-    const node = path[path.length - 1];
-    const parent = path[path.length - 2];
-    return parent && ((parent.k === 'asg' && parent.l === node) || ((parent.k === 'un' || parent.k === 'post') && (parent.op === '++' || parent.op === '--')));
-  };
   /** Does the value computed at the ancestors of a read stay the same under `after`? */
   const readSafe = (path, it, before, after, mode) => {
     const allowFnPtr = mode === 'fitsSigned';
@@ -1475,7 +1602,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       if (narrowed.has(name) || v.param || opaque.has(name) || opaquePtr.has(name) || addrTakenVars.has(name)) continue;
       if (!(isInt(v.type) && v.type.w === 64 && !v.type.s)) continue;
       if (/^(?:sp|stack_ptr|__)/.test(name)) continue;
-      if (v.rec && (containsWord(v.rec.code ?? '', 'static') || containsWord(v.rec.code ?? '', 'volatile'))) continue;
+      if (v.rec && (hasIdent(v.rec.code ?? '', 'static') || hasIdent(v.rec.code ?? '', 'volatile'))) continue;
       const list = allUses.get(name);
       if (!list || !list.length) continue;
 
@@ -3172,7 +3299,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         if (!isInt(t) || !isInt(et) || t.w < 32) return side;
         if (t.w === et.w && (lit || (isInt(ot) && ot.w === t.w))) return side.e;
         if (t.w > et.w && et.w >= 32 && lit) return side.e;
-        if (t.w === 32 && !t.s && fits32Now(side.e) && ((isInt(ot) && !ot.s) || (numVal(other) && numVal(other).val < 2n ** 32n))) return side.e;
+        if (t.w === 32 && !t.s && (isCurU32(side.e) || fits32Now(side.e)) && ((isInt(ot) && !ot.s) || (numVal(other) && numVal(other).val < 2n ** 32n))) return side.e;
         if (t.w === 32 && !t.s && isCurI32(side.e) && other.k === 'num' && /^0[uUlL]*$/.test(other.text)) return side.e;
         if (t.w === 32 && t.s && et.s && isCurI32(side.e) && ((isInt(ot) && ot.s) || lit)) return side.e;
         return side;
@@ -3559,17 +3686,36 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (st.kind === 'for') {
       resetCurState();
       taintIfStack();
-      // Detect simple bounded `for (v = 0; v != K / v < K / v <= K; ++v)` with 0 <= K < 2^32
+      // Detect bounded `for (v = 0; v != K / < K / <= K; ++v)` and `for (v = init32; (uint32_t)v < K / != K; v = (uint32_t)(v + K))`
       let loopU32Var = null;
-      if (st.init?.k === 'asg' && st.init.op === '=' && st.init.l.k === 'id' && numVal(st.init.r)?.val === 0n) {
+      if (st.init?.k === 'asg' && st.init.op === '=' && st.init.l.k === 'id') {
         const vn = st.init.l.name;
         const vt = env.get(vn);
-        const stepOk = (st.step?.k === 'un' && st.step.op === '++' && st.step.e.k === 'id' && st.step.e.name === vn)
+        const initZero = numVal(st.init.r)?.val === 0n;
+        const initFits32 = initZero || fits32Now(st.init.r);
+        const stepInc = (st.step?.k === 'un' && st.step.op === '++' && st.step.e.k === 'id' && st.step.e.name === vn)
           || (st.step?.k === 'post' && st.step.op === '++' && st.step.e.k === 'id' && st.step.e.name === vn)
           || (st.step?.k === 'asg' && st.step.op === '+=' && st.step.l.k === 'id' && st.step.l.name === vn && numVal(st.step.r)?.val === 1n);
+        let stepU32Add = false;
+        if (!stepInc && st.step?.k === 'asg' && st.step.op === '=' && st.step.l.k === 'id' && st.step.l.name === vn && st.step.r?.k === 'cast') {
+          const sct = parseType(st.step.r.type);
+          const sinner = st.step.r.e;
+          if (isInt(sct) && sct.w === 32 && !sct.s && sinner?.k === 'bin' && sinner.op === '+') {
+            const kvNode = sinner.l?.k === 'id' && sinner.l.name === vn ? sinner.r
+              : (sinner.r?.k === 'id' && sinner.r.name === vn ? sinner.l : null);
+            const skv = kvNode ? numVal(kvNode) : null;
+            if (skv && skv.val < 2n ** 32n) stepU32Add = true;
+          }
+        }
+        const stepOk = (initZero && stepInc) || stepU32Add;
+        let condLhsOk = st.cond?.l?.k === 'id' && st.cond.l.name === vn;
+        if (!condLhsOk && (st.cond?.op === '!=' || st.cond?.op === '<') && st.cond.l?.k === 'cast') {
+          const cct = parseType(st.cond.l.type);
+          if (isInt(cct) && cct.w === 32 && !cct.s && st.cond.l.e?.k === 'id' && st.cond.l.e.name === vn) condLhsOk = true;
+        }
         const condOk = st.cond?.k === 'bin' && ['!=', '<', '<='].includes(st.cond.op)
-          && st.cond.l.k === 'id' && st.cond.l.name === vn && numVal(st.cond.r) && numVal(st.cond.r).val < 2n ** 32n;
-        if (vt && isInt(vt) && vt.w === 64 && !vt.s && !addrTakenVars.has(vn) && stepOk && condOk) {
+          && condLhsOk && numVal(st.cond.r) && numVal(st.cond.r).val < 2n ** 32n;
+        if (initFits32 && vt && isInt(vt) && vt.w === 64 && !vt.s && !addrTakenVars.has(vn) && stepOk && condOk) {
           let modifiedInBody = false;
           for (let k = ri + 1; k < recs.length; k++) {
             const br = recs[k];
@@ -3801,7 +3947,13 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     }
     if (st.kind === 'decl') {
       const text = print(e);
-      if (text !== it.decl.init) { r.code = r.code.replace(/=\s*.+;$/, `= ${text};`); changed++; }
+      if (text !== it.decl.init) {
+        const nl = r.code.indexOf('\n');
+        const head = nl >= 0 ? r.code.slice(0, nl) : r.code;
+        const tail = nl >= 0 ? r.code.slice(nl) : '';
+        r.code = head.replace(/=\s*.+;$/, `= ${text};`) + tail;
+        changed++;
+      }
       markIfModVar(st.name);
       updateCurAfterAssign(st.name, e);
       continue;
@@ -3859,7 +4011,10 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (v.param) {
       sigRec.code = sigRec.code.replace(new RegExp(String.raw`([(,]\s*)[^,()]*?\b${name}\s*(?=[,)])`), ptrText.has(name) ? `$1${spelled}${name}` : `$1${spelled} ${name}`);
     } else {
-      v.rec.code = v.rec.code.replace(/^.*?(?=\b[A-Za-z_][A-Za-z0-9_]*(?:\s*=.*)?;$)/, ptrText.has(name) ? spelled : `${spelled} `);
+      const nl = v.rec.code.indexOf('\n');
+      const head = nl >= 0 ? v.rec.code.slice(0, nl) : v.rec.code;
+      const tail = nl >= 0 ? v.rec.code.slice(nl) : '';
+      v.rec.code = head.replace(/^.*?(?=\b[A-Za-z_][A-Za-z0-9_]*(?:\s*=.*)?;$)/, ptrText.has(name) ? spelled : `${spelled} `) + tail;
       if (!ptrText.has(name) && t.w === 32 && /^\/\/ x\d+$/.test(v.rec.cmt ?? '')) v.rec.cmt = v.rec.cmt.replace('// x', '// w');
       changed++;
     }
