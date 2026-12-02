@@ -3322,97 +3322,28 @@ void test_w13_spilled_clang_o0_jumptable() {
 
   // (6) Negative: post-reload index_reg overwrite between reload and LDRSW -> MUST NOT match
   {
-    const uint32_t words[] = {
-      0xB9000BE0u,  // [0]  str w0, [sp, #8]
-      0x71000C1Fu,  // [1]  cmp w0, #3
-      0x540001E8u,  // [2]  b.hi #60 -> [17]
-      0xB9400BE8u,  // [3]  ldr w8, [sp, #8]
-      0x11000508u,  // [4]  add w8, w8, #1 (clobbers index_reg w8 after reload!)
-      0x90000009u,  // [5]  adrp x9, kBasePage
-      0x91080129u,  // [6]  add x9, x9, #0x200
-      0xB8A8792Au,  // [7]  ldrsw x10, [x9, x8, lsl #2]
-      0x8B0A0129u,  // [8]  add x9, x9, x10
-      0xD61F0120u,  // [9]  br x9
-      0x52800140u,  // [10] mov w0, #10
-      0xD65F03C0u,  // [11] ret
-      0x52800280u,  // [12] mov w0, #20
-      0xD65F03C0u,  // [13] ret
-      0x528003C0u,  // [14] mov w0, #30
-      0xD65F03C0u,  // [15] ret
-      0x52800500u,  // [16] mov w0, #40
-      0xD65F03C0u,  // [17] ret
-    };
-    const int32_t offs[4] = {
-      static_cast<int32_t>((kBaseAddr + 10u * 4u) - kTableVa),
-      static_cast<int32_t>((kBaseAddr + 12u * 4u) - kTableVa),
-      static_cast<int32_t>((kBaseAddr + 14u * 4u) - kTableVa),
-      static_cast<int32_t>((kBaseAddr + 16u * 4u) - kTableVa),
-    };
     hex::Arena arena;
     arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
-    const char* txt = nullptr;
-    uint32_t len = 0u;
-    run_jt(words, 18u, offs, arena, &txt, &len);
-    assert(!contains(txt, len, "case 3:"));
-  }
-
-  // (7) Negative: cmp_rn overwrite between store and cmp -> MUST NOT match
-  {
     const uint32_t words[] = {
-      0xB9000BE0u,  // [0]  str w0, [sp, #8]
-      0x11000400u,  // [1]  add w0, w0, #1 (clobbers cmp_rn w0 between store and cmp!)
-      0x71000C1Fu,  // [2]  cmp w0, #3
-      0x540001E8u,  // [3]  b.hi #60 -> [18]
-      0xB9400BE8u,  // [4]  ldr w8, [sp, #8]
-      0x90000009u,  // [5]  adrp x9, kBasePage
-      0x91080129u,  // [6]  add x9, x9, #0x200
-      0xB8A8792Au,  // [7]  ldrsw x10, [x9, x8, lsl #2]
-      0x8B0A0129u,  // [8]  add x9, x9, x10
-      0xD61F0120u,  // [9]  br x9
-      0x52800140u,  // [10] mov w0, #10
-      0xD65F03C0u,  // [11] ret
-      0x52800280u,  // [12] mov w0, #20
-      0xD65F03C0u,  // [13] ret
-      0x528003C0u,  // [14] mov w0, #30
-      0xD65F03C0u,  // [15] ret
-      0x52800500u,  // [16] mov w0, #40
-      0xD65F03C0u,  // [17] ret
-    };
-    const int32_t offs[4] = {
-      static_cast<int32_t>((kBaseAddr + 10u * 4u) - kTableVa),
-      static_cast<int32_t>((kBaseAddr + 12u * 4u) - kTableVa),
-      static_cast<int32_t>((kBaseAddr + 14u * 4u) - kTableVa),
-      static_cast<int32_t>((kBaseAddr + 16u * 4u) - kTableVa),
-    };
-    hex::Arena arena;
-    arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
-    const char* txt = nullptr;
-    uint32_t len = 0u;
-    run_jt(words, 18u, offs, arena, &txt, &len);
-    assert(!contains(txt, len, "case 3:"));
-  }
-
-  // (8) Negative: store width (64-bit) != reload width (32-bit) -> MUST NOT match
-  {
-    const uint32_t words[] = {
-      0xF90007E0u,  // [0]  str x0, [sp, #8] (64-bit store)
-      0xF1000C1Fu,  // [1]  cmp x0, #3 (64-bit cmp)
-      0x540001E8u,  // [2]  b.hi #60 -> [17]
-      0xB9400BE8u,  // [3]  ldr w8, [sp, #8] (32-bit reload -> width mismatch!)
-      0x90000009u,  // [4]  adrp x9, kBasePage
-      0x91080129u,  // [5]  add x9, x9, #0x200
+      0xF90007E0u,  // [0]  str x0, [sp, #8]
+      0xF1000C1Fu,  // [1]  cmp x0, #3 (subs xzr, x0, #3, Rd == 31)
+      0x540001E8u,  // [2]  b.hi +60 -> [17] default
+      0xF94007E8u,  // [3]  ldr x8, [sp, #8]
+      0x91000508u,  // [4]  add x8, x8, #1 (clobbers index_reg x8 after reload!)
+      0xB0000009u,  // [5]  adrp x9, #0x10005000
       0xB8A8792Au,  // [6]  ldrsw x10, [x9, x8, lsl #2]
-      0x8B0A0129u,  // [7]  add x9, x9, x10
-      0xD61F0120u,  // [8]  br x9
-      0x52800140u,  // [9]  mov w0, #10
+      0x8B0A012Au,  // [7]  add x10, x9, x10
+      0xD61F0140u,  // [8]  br x10
+      0x52800140u,  // [9]  case 0: mov w0, #10
       0xD65F03C0u,  // [10] ret
-      0x52800280u,  // [11] mov w0, #20
+      0x52800280u,  // [11] case 1: mov w0, #20
       0xD65F03C0u,  // [12] ret
-      0x528003C0u,  // [13] mov w0, #30
+      0x528003C0u,  // [13] case 2: mov w0, #30
       0xD65F03C0u,  // [14] ret
-      0x52800500u,  // [15] mov w0, #40
+      0x52800500u,  // [15] case 3: mov w0, #40
       0xD65F03C0u,  // [16] ret
-      0xD65F03C0u,  // [17] ret
+      0x52800C60u,  // [17] default: mov w0, #99
+      0xD65F03C0u,  // [18] ret
     };
     const int32_t offs[4] = {
       static_cast<int32_t>((kBaseAddr + 9u * 4u) - kTableVa),
@@ -3420,8 +3351,79 @@ void test_w13_spilled_clang_o0_jumptable() {
       static_cast<int32_t>((kBaseAddr + 13u * 4u) - kTableVa),
       static_cast<int32_t>((kBaseAddr + 15u * 4u) - kTableVa),
     };
+    const char* txt = nullptr;
+    uint32_t len = 0u;
+    run_jt(words, 19u, offs, arena, &txt, &len);
+    assert(!contains(txt, len, "case 3:"));
+  }
+
+  // (7) Negative: cmp_rn overwrite between store and cmp -> MUST NOT match
+  {
     hex::Arena arena;
     arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
+    const uint32_t words[] = {
+      0xF90007E0u,  // [0]  str x0, [sp, #8]
+      0x91000400u,  // [1]  add x0, x0, #1 (clobbers cmp_rn x0 between store and cmp!)
+      0xF1000C1Fu,  // [2]  cmp x0, #3 (subs xzr, x0, #3, Rd == 31)
+      0x540001C8u,  // [3]  b.hi +56 -> [17] default
+      0xF94007E8u,  // [4]  ldr x8, [sp, #8]
+      0xB0000009u,  // [5]  adrp x9, #0x10005000
+      0xB8A8792Au,  // [6]  ldrsw x10, [x9, x8, lsl #2]
+      0x8B0A012Au,  // [7]  add x10, x9, x10
+      0xD61F0140u,  // [8]  br x10
+      0x52800140u,  // [9]  case 0: mov w0, #10
+      0xD65F03C0u,  // [10] ret
+      0x52800280u,  // [11] case 1: mov w0, #20
+      0xD65F03C0u,  // [12] ret
+      0x528003C0u,  // [13] case 2: mov w0, #30
+      0xD65F03C0u,  // [14] ret
+      0x52800500u,  // [15] case 3: mov w0, #40
+      0xD65F03C0u,  // [16] ret
+      0x52800C60u,  // [17] default: mov w0, #99
+      0xD65F03C0u,  // [18] ret
+    };
+    const int32_t offs[4] = {
+      static_cast<int32_t>((kBaseAddr + 9u * 4u) - kTableVa),
+      static_cast<int32_t>((kBaseAddr + 11u * 4u) - kTableVa),
+      static_cast<int32_t>((kBaseAddr + 13u * 4u) - kTableVa),
+      static_cast<int32_t>((kBaseAddr + 15u * 4u) - kTableVa),
+    };
+    const char* txt = nullptr;
+    uint32_t len = 0u;
+    run_jt(words, 19u, offs, arena, &txt, &len);
+    assert(!contains(txt, len, "case 3:"));
+  }
+
+  // (8) Negative: store width (64-bit) != reload width (32-bit) -> MUST NOT match
+  {
+    hex::Arena arena;
+    arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
+    const uint32_t words[] = {
+      0xF90007E0u,  // [0]  str x0, [sp, #8] (64-bit store)
+      0xF1000C1Fu,  // [1]  cmp x0, #3 (64-bit cmp)
+      0x540001C8u,  // [2]  b.hi +56 -> [16] default
+      0xB9400BE8u,  // [3]  ldr w8, [sp, #8] (32-bit reload -> width mismatch!)
+      0xB0000009u,  // [4]  adrp x9, #0x10005000
+      0xB8A8792Au,  // [5]  ldrsw x10, [x9, x8, lsl #2]
+      0x8B0A012Au,  // [6]  add x10, x9, x10
+      0xD61F0140u,  // [7]  br x10
+      0x52800140u,  // [8]  case 0: mov w0, #10
+      0xD65F03C0u,  // [9]  ret
+      0x52800280u,  // [10] case 1: mov w0, #20
+      0xD65F03C0u,  // [11] ret
+      0x528003C0u,  // [12] case 2: mov w0, #30
+      0xD65F03C0u,  // [13] ret
+      0x52800500u,  // [14] case 3: mov w0, #40
+      0xD65F03C0u,  // [15] ret
+      0x52800C60u,  // [16] default: mov w0, #99
+      0xD65F03C0u,  // [17] ret
+    };
+    const int32_t offs[4] = {
+      static_cast<int32_t>((kBaseAddr + 8u * 4u) - kTableVa),
+      static_cast<int32_t>((kBaseAddr + 10u * 4u) - kTableVa),
+      static_cast<int32_t>((kBaseAddr + 12u * 4u) - kTableVa),
+      static_cast<int32_t>((kBaseAddr + 14u * 4u) - kTableVa),
+    };
     const char* txt = nullptr;
     uint32_t len = 0u;
     run_jt(words, 18u, offs, arena, &txt, &len);
@@ -3430,41 +3432,40 @@ void test_w13_spilled_clang_o0_jumptable() {
 
   // (9) Negative: 32-bit CMP with 64-bit spill/reload -> MUST NOT match
   {
+    hex::Arena arena;
+    arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
     const uint32_t words[] = {
       0xF90007E0u,  // [0]  str x0, [sp, #8] (64-bit store)
       0x71000C1Fu,  // [1]  cmp w0, #3 (32-bit cmp -> upper 32 bits unchecked!)
-      0x540001E8u,  // [2]  b.hi #60 -> [17]
+      0x540001C8u,  // [2]  b.hi +56 -> [16] default
       0xF94007E8u,  // [3]  ldr x8, [sp, #8] (64-bit reload)
-      0x90000009u,  // [4]  adrp x9, kBasePage
-      0x91080129u,  // [5]  add x9, x9, #0x200
-      0xB8A8792Au,  // [6]  ldrsw x10, [x9, x8, lsl #2]
-      0x8B0A0129u,  // [7]  add x9, x9, x10
-      0xD61F0120u,  // [8]  br x9
-      0x52800140u,  // [9]  mov w0, #10
-      0xD65F03C0u,  // [10] ret
-      0x52800280u,  // [11] mov w0, #20
-      0xD65F03C0u,  // [12] ret
-      0x528003C0u,  // [13] mov w0, #30
-      0xD65F03C0u,  // [14] ret
-      0x52800500u,  // [15] mov w0, #40
-      0xD65F03C0u,  // [16] ret
+      0xB0000009u,  // [4]  adrp x9, #0x10005000
+      0xB8A8792Au,  // [5]  ldrsw x10, [x9, x8, lsl #2]
+      0x8B0A012Au,  // [6]  add x10, x9, x10
+      0xD61F0140u,  // [7]  br x10
+      0x52800140u,  // [8]  case 0: mov w0, #10
+      0xD65F03C0u,  // [9]  ret
+      0x52800280u,  // [10] case 1: mov w0, #20
+      0xD65F03C0u,  // [11] ret
+      0x528003C0u,  // [12] case 2: mov w0, #30
+      0xD65F03C0u,  // [13] ret
+      0x52800500u,  // [14] case 3: mov w0, #40
+      0xD65F03C0u,  // [15] ret
+      0x52800C60u,  // [16] default: mov w0, #99
       0xD65F03C0u,  // [17] ret
     };
     const int32_t offs[4] = {
-      static_cast<int32_t>((kBaseAddr + 9u * 4u) - kTableVa),
-      static_cast<int32_t>((kBaseAddr + 11u * 4u) - kTableVa),
-      static_cast<int32_t>((kBaseAddr + 13u * 4u) - kTableVa),
-      static_cast<int32_t>((kBaseAddr + 15u * 4u) - kTableVa),
+      static_cast<int32_t>((kBaseAddr + 8u * 4u) - kTableVa),
+      static_cast<int32_t>((kBaseAddr + 10u * 4u) - kTableVa),
+      static_cast<int32_t>((kBaseAddr + 12u * 4u) - kTableVa),
+      static_cast<int32_t>((kBaseAddr + 14u * 4u) - kTableVa),
     };
-    hex::Arena arena;
-    arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
     const char* txt = nullptr;
     uint32_t len = 0u;
     run_jt(words, 18u, offs, arena, &txt, &len);
     assert(!contains(txt, len, "case 3:"));
   }
 }
-
 int main() {
   test_frame_adrp_bl_ret();
   test_adrp_invalidation_and_xzr_and_q_store();
