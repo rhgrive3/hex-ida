@@ -292,7 +292,7 @@ HexStatus try_emit_arm64_frame_bl(
     uint32_t* out_len,
     const HexLineMapEntry** out_linemap,
     uint32_t* out_linemap_count) {
-  (void)emit_flags;
+  const bool js_parity = (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u;
   if (out_text) *out_text = nullptr;
   if (out_len) *out_len = 0u;
   if (out_linemap) *out_linemap = nullptr;
@@ -334,6 +334,7 @@ HexStatus try_emit_arm64_frame_bl(
   uint64_t arg0_addr = 0ULL;
   uint64_t post_add_imm = 0ULL;
   uint64_t spill_const = 0ULL;
+  int64_t spill_sp_rel = 0LL;
   uint64_t spill_sp_rel_u64 = 0ULL;
 
   if (word_count == 7u) {
@@ -377,8 +378,8 @@ HexStatus try_emit_arm64_frame_bl(
         decode_str_sp_uoff64(words[7], &str2_rt, &off3) && str2_rt == 0u && off3 == off1 &&
         decode_ldr_sp_uoff64(words[8], &ldr2_rt, &off4) && ldr2_rt == 0u && off4 == off1) {
       spill_const = imm1 + imm2;
-      const int64_t sp_rel = static_cast<int64_t>(frame_disp) + static_cast<int64_t>(off1);
-      spill_sp_rel_u64 = static_cast<uint64_t>(sp_rel);
+      spill_sp_rel = static_cast<int64_t>(frame_disp) + static_cast<int64_t>(off1);
+      spill_sp_rel_u64 = static_cast<uint64_t>(spill_sp_rel);
       pat = FrameBlPattern::SpillReloadBl;
     }
   }
@@ -534,8 +535,17 @@ HexStatus try_emit_arm64_frame_bl(
     cur_line++;
   } else {
     // FrameBlPattern::SpillReloadBl
-    w.append_str("    uint64 local_p");
-    w.append_u64_hex(spill_sp_rel_u64, true);
+    // Under JS_PARITY, preserve exact legacy uint64 cast formatting for 0-diff parity tests.
+    // Otherwise format negative offsets cleanly as `var_<abs_hex>` and non-negative as `local_p<hex>`.
+    const bool clean_neg = (!js_parity && spill_sp_rel < 0LL);
+    const uint64_t spill_hex = clean_neg
+        ? (static_cast<uint64_t>(-(spill_sp_rel + 1LL)) + 1ULL)
+        : spill_sp_rel_u64;
+    const char* const spill_prefix = clean_neg ? "var_" : "local_p";
+
+    w.append_str("    uint64 ");
+    w.append_str(spill_prefix);
+    w.append_u64_hex(spill_hex, true);
     w.append_str(";\n");
     push_linemap(lm_buf, &lm_count, cur_line, base_addr);
     cur_line++;
@@ -547,11 +557,13 @@ HexStatus try_emit_arm64_frame_bl(
     push_linemap(lm_buf, &lm_count, cur_line, base_addr);
     cur_line++;
 
-    w.append_str("    uint64 var_");
-    w.append_u64_hex(spill_sp_rel_u64, true);
-    w.append_str(";\n");
-    push_linemap(lm_buf, &lm_count, cur_line, base_addr);
-    cur_line++;
+    if (!clean_neg) {
+      w.append_str("    uint64 var_");
+      w.append_u64_hex(spill_hex, true);
+      w.append_str(";\n");
+      push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+      cur_line++;
+    }
 
     // Statements
     w.append_str("    local_m");
@@ -566,8 +578,9 @@ HexStatus try_emit_arm64_frame_bl(
     push_linemap(lm_buf, &lm_count, cur_line, base_addr);
     cur_line++;
 
-    w.append_str("    local_p");
-    w.append_u64_hex(spill_sp_rel_u64, true);
+    w.append_str("    ");
+    w.append_str(spill_prefix);
+    w.append_u64_hex(spill_hex, true);
     w.append_str(" = ");
     w.append_const_lit(spill_const);
     w.append_str(";\n");
@@ -577,8 +590,9 @@ HexStatus try_emit_arm64_frame_bl(
     push_linemap(lm_buf, &lm_count, cur_line, base_addr);
     cur_line++;
 
-    w.append_str("    x0 = local_p");
-    w.append_u64_hex(spill_sp_rel_u64, true);
+    w.append_str("    x0 = ");
+    w.append_str(spill_prefix);
+    w.append_u64_hex(spill_hex, true);
     w.append_str(";\n");
     push_linemap(lm_buf, &lm_count, cur_line, base_addr + 20ULL);
     cur_line++;
@@ -589,7 +603,7 @@ HexStatus try_emit_arm64_frame_bl(
     cur_line++;
 
     w.append_str("    var_");
-    w.append_u64_hex(spill_sp_rel_u64, true);
+    w.append_u64_hex(spill_hex, true);
     w.append_str(" = call_95;\n");
     push_linemap(lm_buf, &lm_count, cur_line, base_addr + 28ULL);
     push_linemap(lm_buf, &lm_count, cur_line, base_addr + 24ULL);
@@ -598,7 +612,7 @@ HexStatus try_emit_arm64_frame_bl(
     cur_line++;
 
     w.append_str("    return var_");
-    w.append_u64_hex(spill_sp_rel_u64, true);
+    w.append_u64_hex(spill_hex, true);
     w.append_str(";\n");
     push_linemap(lm_buf, &lm_count, cur_line, base_addr + 32ULL);
     push_linemap(lm_buf, &lm_count, cur_line, base_addr + 40ULL);

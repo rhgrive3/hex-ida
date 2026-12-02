@@ -9,6 +9,7 @@
  *
  * どれも store を読んで app を呼び返すだけで、worker や Capstone には触らない。
  */
+import { regionContainingAddress } from './binary/region-lookup.js';
 import {
   Sheet, el, button, list, groupRow, kvRow, tapRow, toast, copyText, alertDialog, menu,
   heading, para, codeBlock, noteBox, bullets, termChips, block, bigValue, disclosure, userError,
@@ -5269,7 +5270,7 @@ export function showAddressInfo(app, addr) {
   const body = sheet.body;
   const regions = app.store.get('regions') || [];
   const info = app.store.get('fileInfo');
-  const hit = regions.find((r) => r.size > 0n && addr >= r.vmAddr && addr < r.vmAddr + r.size);
+  const hit = regionContainingAddress(regions, addr);
 
   body.append(bigValue(addrHex(addr), () => copyText(addrHex(addr), t('toast.copyAddress'))));
   const ul = list();

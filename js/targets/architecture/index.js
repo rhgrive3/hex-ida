@@ -169,8 +169,11 @@ const liftArm64eMachineEffects = (decoded, context = {}) => {
   if (bundle == null) return null;
   const postState = decorateArm64BtiGuardedPageEffects(decoded, bundle, context);
   const finalBundle = decorateArm64BtypeEffects(decoded, context, postState);
-  const targetArchId = context?.architectureId || 'arm64e';
-  if (finalBundle && finalBundle.architectureId && finalBundle.architectureId !== targetArchId) {
+  // Ordinary A64 instructions delegate to the single ARM64 base engine and keep
+  // its `arm64` identity. Relabel only when the caller explicitly names the
+  // target architecture (for example the arm64e Swift ABI context).
+  const targetArchId = context?.architectureId;
+  if (typeof targetArchId === 'string' && targetArchId && finalBundle?.architectureId && finalBundle.architectureId !== targetArchId) {
     return createMachineEffectBundle({ ...finalBundle, architectureId: targetArchId });
   }
   return finalBundle;

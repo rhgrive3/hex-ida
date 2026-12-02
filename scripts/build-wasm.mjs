@@ -514,6 +514,8 @@ function buildHexEngineUnified(tmpDir) {
     `-I${path.join(ROOT, 'cpp/include')}`,
     `-I${path.join(ROOT, 'cpp/src')}`,
     '-Wl,--no-entry',
+    '-Wl,--stack-first',
+    '-Wl,-z,stack-size=1048576',
     '-Wl,--max-memory=67108864',
     '-o',
     rawWasm,
