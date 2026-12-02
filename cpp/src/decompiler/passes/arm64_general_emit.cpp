@@ -9320,7 +9320,7 @@ static bool structurize_c_body(
             pos = (nl < slen) ? (nl + 1u) : slen;
           }
         }
-        const bool multi_line_ep = wrap_braces && (ep_cnt > 1u || ep_has_newline || ep_sublines > 1u);
+        const bool multi_line_ep = wrap_braces && ep_has_newline;
         const uint32_t ep_bytes = multi_line_ep
             ? (ep_raw_chars + ep_sublines * 9u)  // "\n        " before each sub-line
             : (ep_raw_chars + (ep_sublines > 0u ? (ep_sublines - 1u) : 0u));
