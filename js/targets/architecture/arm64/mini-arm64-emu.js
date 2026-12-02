@@ -301,7 +301,7 @@ function fpPackZero(sign, fmt) {
 }
 
 function fpPackInf(sign, fmt) {
-  return (sign ? (1n << fmt.signShift) : 0n) | fmt.posInf;
+  return (sign ? (1n << BigInt(fmt.signShift)) : 0n) | fmt.posInf;
 }
 
 function fpPackMaxFinite(sign, fmt) {
@@ -591,7 +591,7 @@ function fpSqrt(rawA, fmt, fpcr, exc) {
   if (((ua.exp2 - shift) & 1) !== 0) shift += 1;
   const scaled = ua.sig << BigInt(shift);
   let q = bigIntSqrt(scaled);
-  const r = scaled - q * q;
+  const r = scaled - BigInt(q) * BigInt(q);
   let qExp = (ua.exp2 - shift) / 2;
   if (r !== 0n) {
     q = (q << 1n) | 1n;
@@ -661,7 +661,7 @@ function fpMulAdd(rawA, rawN, rawM, negA, negProd, fmt, fpcr, exc) {
   }
 
   const expMin = Math.min(pExp, ua.exp2);
-  const sp = pSig << BigInt(pExp - expMin);
+  const sp = BigInt(pSig) << BigInt(pExp - expMin);
   const sa = ua.sig << BigInt(ua.exp2 - expMin);
   const sum = (pSign ? -sp : sp) + (aSign ? -sa : sa);
   if (sum === 0n) {
@@ -924,7 +924,7 @@ export class MiniArm64Emu {
     this.pc = this.cfg.entryVa;
     this.callDepth = 0;
     this.stepsUsed = 0;
-    this.stopReason = HEX_EMU_STOP_REASON.RETURN_OK;
+    this.stopReason = /** @type {number} */ (HEX_EMU_STOP_REASON.RETURN_OK);
     this.cowPages = new Map();
 
     // Initialize SP (x31 = 0x7fff0000ffc0n, matching C++ mini_arm64_emu.cpp) and LR (x30)
