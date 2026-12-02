@@ -2223,12 +2223,36 @@ function isStraightLineDceStmt(r) {
   return true;
 }
 
+function hasNonSizeofCallExpr(s) {
+  const str = String(s ?? '');
+  const re = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+  let m;
+  while ((m = re.exec(str)) !== null) {
+    if (m[1] !== 'sizeof') return true;
+  }
+  return false;
+}
+
 function extractMemCallRhs(rhs) {
   let t = String(rhs ?? '').trim();
-  while (t.startsWith('(')) {
-    const cm = /^\(\s*(?:uintptr_t|uint64(?:_t)?|int64(?:_t)?|void\s*\*)\s*\)\s*(.+)$/.exec(t);
-    if (!cm) break;
-    t = cm[1].trim();
+  for (let guard = 0; guard < 6 && t.length > 0; guard++) {
+    if (t.startsWith('(')) {
+      const cl = matchParen(t, 0);
+      if (cl < 0) return null;
+      if (cl + 1 === t.length) {
+        t = t.slice(1, cl).trim();
+        continue;
+      }
+      const castInner = t.slice(1, cl).trim();
+      if (castInner && (
+        castInner === 'uintptr_t' || castInner === 'uint64' || castInner === 'uint64_t' ||
+        castInner === 'int64_t' || castInner === 'size_t' || castInner.includes('*')
+      )) {
+        t = t.slice(cl + 1).trim();
+        continue;
+      }
+    }
+    break;
   }
   const mm = /^(?:memcpy|memmove|memset)\s*\(/.exec(t);
   if (!mm) return null;
@@ -2237,19 +2261,52 @@ function extractMemCallRhs(rhs) {
   return t;
 }
 
-function isPureOrU128LoadRhs(rhs) {
-  const t = String(rhs ?? '').trim();
-  if (!t || /__atomic_|__sync_|\+\+|--/.test(t)) return false;
-  if (isStrictPureDceRhs(t)) return true;
-  if (/^\*\(\s*(?:uint128|unsigned\s+__int128)\s*\*\s*\)\s*.+$/.test(t)) {
-    const callRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
-    let cm;
-    while ((cm = callRe.exec(t)) !== null) {
-      if (cm[1] !== 'sizeof') return false;
+function isU128DeclType(ty) {
+  const t = String(ty ?? '').trim();
+  return t === 'uint128' || t === 'unsigned __int128' || t === '__uint128_t' || t === '__int128';
+}
+
+function parseU128DerefExpr(expr) {
+  const t = String(expr ?? '').trim();
+  if (t.length < 12 || t[0] !== '*') return null;
+  let p = 1;
+  while (p < t.length && (t[p] === ' ' || t[p] === '\t')) p++;
+  if (p >= t.length || t[p] !== '(') return null;
+  const cl = matchParen(t, p);
+  if (cl < 0) return null;
+  let ty = t.slice(p + 1, cl).trim();
+  if (/^const\s+/.test(ty)) ty = ty.replace(/^const\s+/, '').trim();
+  if (!ty.endsWith('*')) return null;
+  const baseTy = ty.slice(0, -1).trim();
+  if (!isU128DeclType(baseTy)) return null;
+  const ptr = t.slice(cl + 1).trim();
+  return ptr || null;
+}
+
+function parseU128StoreStmt(code) {
+  let t = String(code ?? '').trim();
+  if (t.length < 16 || t[0] !== '*' || !t.endsWith(';')) return null;
+  t = t.slice(0, -1).trim();
+  let depth = 0;
+  let eqPos = -1;
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (c === '(' || c === '[') depth++;
+    else if (c === ')' || c === ']') { if (depth > 0) depth--; }
+    else if (c === '=' && depth === 0) {
+      if (i > 0 && '=!<>+-*/&|^'.includes(t[i - 1])) return null;
+      if (i + 1 < t.length && t[i + 1] === '=') return null;
+      eqPos = i;
+      break;
     }
-    return true;
   }
-  return false;
+  if (eqPos <= 0) return null;
+  const lhs = t.slice(0, eqPos).trim();
+  const rhs = t.slice(eqPos + 1).trim();
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(rhs)) return null;
+  const dstPtr = parseU128DerefExpr(lhs);
+  if (!dstPtr) return null;
+  return { lhsDeref: lhs, dstPtr, rhsIdent: rhs };
 }
 
 function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
@@ -2270,8 +2327,22 @@ function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
         const d = parseDecl(r.code);
         if (d && !d.isArray && d.name) {
           localScalars.add(d.name);
-          if (/^(?:uint128|unsigned\s+__int128|__int128)$/.test(String(d.type ?? '').trim())) {
-            u128Locals.add(d.name);
+          if (isU128DeclType(d.type)) u128Locals.add(d.name);
+        } else if (!r.code.includes('[') && !r.code.includes('*') && !r.code.includes('(')) {
+          // Handle comma-separated scalar decls like `uint128 t5 = 0, t6 = 0;`
+          let dc = r.code.trim();
+          if (dc.length > 2 && dc.endsWith(';')) {
+            dc = dc.slice(0, -1).trim();
+            const um = /^(?:uint128|unsigned\s+__int128|__uint128_t)\s+(.+)$/.exec(dc);
+            if (um) {
+              for (const seg of um[1].split(',')) {
+                const nm = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(seg.trim());
+                if (nm) {
+                  localScalars.add(nm[1]);
+                  u128Locals.add(nm[1]);
+                }
+              }
+            }
           }
         }
       }
@@ -2307,10 +2378,10 @@ function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
 
   let changed = false;
 
-  // Lane 2b (1:1 JS mirror): single-use `uint128` temp-copy folding
+  // Pass A (1:1 mirror of ida_style_opt.cpp): single-use `uint128` temp-copy folding
   // `t = *(uint128 *)src; ... *(uint128 *)dst = t;` -> `*(uint128 *)dst = *(uint128 *)src;`
   if (u128Locals.size > 0) {
-    for (let i = 0; i < rs.length; i++) {
+    for (let i = 0; i + 1 < rs.length; i++) {
       const r = rs[i];
       if (!isStraightLineDceStmt(r)) continue;
       let prev = null;
@@ -2328,73 +2399,86 @@ function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
       }
       const asg = parseAssign(r.code);
       if (!asg || !u128Locals.has(asg.lhs) || addrTakenSet.has(asg.lhs)) continue;
+      const srcPtr = parseU128DerefExpr(asg.rhs);
+      if (!srcPtr) continue;
       const t = asg.lhs;
-      const rhsLoad = asg.rhs.trim();
-      const loadM = /^\*\(\s*(?:uint128|unsigned\s+__int128)\s*\*\s*\)\s*(.+)$/.exec(rhsLoad);
-      if (!loadM || /\+\+|--|__atomic_|__sync_/.test(rhsLoad)) continue;
-      if (/\b(?!sizeof\b)[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(loadM[1])) continue;
-      const srcIdents = new Set();
-      const idRe = /\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
-      let im;
-      while ((im = idRe.exec(loadM[1])) !== null) srcIdents.add(im[1]);
-      if (srcIdents.has(t)) continue;
+      if (countIdent(srcPtr, t) > 0 || hasNonSizeofCallExpr(srcPtr) ||
+          srcPtr.includes('++') || srcPtr.includes('--') || srcPtr.includes('=')) {
+        continue;
+      }
 
+      let storeIdx = -1;
+      let storeLhsDeref = '';
+      let ok = true;
       for (let k = i + 1; k < rs.length; k++) {
         const n = rs[k];
         if (!n || n.removed || n.blank) continue;
-        if (n.indent !== r.indent || !isStraightLineDceStmt(n)) break;
-        const stM = /^\*\(\s*(uint128|unsigned\s+__int128)\s*\*\s*\)\s*(.+?)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*;$/.exec(n.code);
-        if (stM && stM[3] === t) {
-          if (countIdent(stM[2], t) === 0 && isDeadAfterStraightLine(k, t, r.indent)) {
-            n.code = `*(${stM[1]} *)${stM[2]} = ${rhsLoad};`;
-            r.removed = true;
-            changed = true;
-          }
+        if (n.indent !== r.indent || !isStraightLineDceStmt(n)) { ok = false; break; }
+        const st = parseU128StoreStmt(n.code);
+        if (st && st.rhsIdent === t) {
+          if (countIdent(st.dstPtr, t) > 0) { ok = false; break; }
+          storeIdx = k;
+          storeLhsDeref = st.lhsDeref;
           break;
         }
-        if (countIdent(n.code, t) > 0) break;
-        // Between load and store: allow only pure register/local assignments or independent uint128 loads
-        const na = parseAssign(n.code);
-        if (!na || srcIdents.has(na.lhs) || !isPureOrU128LoadRhs(na.rhs)) break;
+        if (countIdent(n.code, t) > 0) { ok = false; break; }
+        if (hasNonSizeofCallExpr(n.code)) { ok = false; break; }
+        const ma = parseAssign(n.code);
+        if (!ma) { ok = false; break; }
+        const dummyPtr = parseU128DerefExpr(ma.rhs);
+        const isIndepU128Load = Boolean(dummyPtr && !hasNonSizeofCallExpr(dummyPtr) &&
+          !dummyPtr.includes('++') && !dummyPtr.includes('--'));
+        if (!isStrictPureDceRhs(ma.rhs) && !isIndepU128Load) { ok = false; break; }
+        if (countIdent(srcPtr, ma.lhs) > 0) { ok = false; break; }
       }
+      if (!ok || storeIdx < 0) continue;
+      if (!isDeadAfterStraightLine(storeIdx, t, r.indent)) continue;
+
+      rs[storeIdx].code = `${storeLhsDeref} = ${asg.rhs.trim()};`;
+      r.removed = true;
+      changed = true;
     }
   }
 
+  // Pass B (1:1 mirror of ida_style_opt.cpp): straight-line dead local assignment DCE & dead memcpy/memmove/memset return stripping
   for (let i = rs.length - 1; i >= 0; i--) {
     const r = rs[i];
     if (!isStraightLineDceStmt(r)) continue;
-    let prev = null;
-    for (let pi = i - 1; pi >= 0; pi--) {
-      if (rs[pi] && !rs[pi].removed && !rs[pi].blank) { prev = rs[pi]; break; }
-    }
-    if (prev && BRACELESS_HEAD_RE.test(prev.code)) continue;
     const asg = parseAssign(r.code);
     if (!asg || !localScalars.has(asg.lhs) || addrTakenSet.has(asg.lhs)) continue;
     const v = asg.lhs;
 
-    // Lane 2a (1:1 JS mirror): strip dead return-value assignment from memcpy/memmove/memset
-    const memCall = extractMemCallRhs(asg.rhs);
-    if (memCall) {
-      if (isDeadAfterStraightLine(i, v, r.indent)) {
-        r.code = `${memCall};`;
-        changed = true;
+    const isPure = isStrictPureDceRhs(asg.rhs);
+    const memCall = !isPure ? extractMemCallRhs(asg.rhs) : null;
+    if (!isPure && !memCall) continue;
+
+    if (isPure) {
+      let prev = null;
+      for (let pi = i - 1; pi >= 0; pi--) {
+        if (rs[pi] && !rs[pi].removed && !rs[pi].blank) { prev = rs[pi]; break; }
       }
-      continue;
+      if (prev && BRACELESS_HEAD_RE.test(prev.code)) continue;
+      const afterLabel = prev && (LABEL_RE.test(prev.code) || /^(?:case\b|default\s*:)/.test(prev.code));
+      if (afterLabel) {
+        let next = null;
+        for (let ni = i + 1; ni < rs.length; ni++) {
+          if (rs[ni] && !rs[ni].removed && !rs[ni].blank) { next = rs[ni]; break; }
+        }
+        if (!next || next.code === '}') continue;
+      }
     }
 
-    const afterLabel = prev && (LABEL_RE.test(prev.code) || /^(?:case\b|default\s*:)/.test(prev.code));
-    if (afterLabel) {
-      let next = null;
-      for (let ni = i + 1; ni < rs.length; ni++) {
-        if (rs[ni] && !rs[ni].removed && !rs[ni].blank) { next = rs[ni]; break; }
-      }
-      if (!next || next.code === '}') continue;
-    }
-    if (!isStrictPureDceRhs(asg.rhs)) continue;
+    if (!isDeadAfterStraightLine(i, v, r.indent)) continue;
 
-    if (isDeadAfterStraightLine(i, v, r.indent)) {
+    if (isPure) {
       r.removed = true;
       changed = true;
+    } else {
+      const nc = `${memCall};`;
+      if (nc !== r.code) {
+        r.code = nc;
+        changed = true;
+      }
     }
   }
   return changed;
@@ -5840,6 +5924,54 @@ function idaStyleCore(lines, options) {
           });
         }
         if (next.includes('(void *)') || next.includes('(pthread_')) {
+          const postConstVars = new Set();
+          {
+            const lp = sigRec.code.indexOf('(');
+            const rp = lp >= 0 ? matchParen(sigRec.code, lp) : -1;
+            if (lp >= 0 && rp > lp + 1) {
+              for (const prm of splitTop(sigRec.code.slice(lp + 1, rp), ',')) {
+                const pt = prm.trim();
+                if (!/\bconst\b/.test(pt)) continue;
+                const pm = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*$/.exec(pt);
+                if (pm) postConstVars.add(pm[1]);
+              }
+            }
+            for (let ci = 0; ci < body.length; ci++) {
+              const br = body[ci];
+              if (br.removed || br.blank || !/\bconst\b/.test(br.code)) continue;
+              const cmtAt = br.code.indexOf('//');
+              let bs = (cmtAt >= 0 ? br.code.slice(0, cmtAt) : br.code).trim();
+              if (bs.length < 8 || !bs.endsWith(';')) continue;
+              bs = bs.slice(0, -1).trim();
+              if (/^(?:return|if|while|for|goto)\b/.test(bs)) continue;
+              for (const part of splitTop(bs, ',')) {
+                let it = part.trim();
+                let d0 = 0;
+                for (let k = 0; k < it.length; k++) {
+                  const ch = it[k];
+                  if (ch === '(' || ch === '[' || ch === '{') d0++;
+                  else if (ch === ')' || ch === ']' || ch === '}') d0--;
+                  else if (ch === '=' && d0 === 0) { it = it.slice(0, k).trim(); break; }
+                }
+                const lb = it.indexOf('[');
+                if (lb > 0) it = it.slice(0, lb).trim();
+                const nm = /([A-Za-z_][A-Za-z0-9_]*)$/.exec(it);
+                if (nm && !KEYWORDS.has(nm[1]) && !TYPE_WORDS.has(nm[1]) && nm[1] !== 'const') {
+                  postConstVars.add(nm[1]);
+                }
+              }
+            }
+          }
+          const exprUsesConstNormal = (expr) => {
+            let e = expr.trim();
+            while (e.startsWith('(') && e.endsWith(')') && matchParen(e, 0) === e.length - 1) {
+              e = e.slice(1, -1).trim();
+            }
+            if (!e) return false;
+            if (e.startsWith('&') && !e.startsWith('&&')) e = e.slice(1).trim();
+            const im = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(e);
+            return Boolean(im && postConstVars.has(im[1]));
+          };
           const callReV = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
           let cmV;
           while ((cmV = callReV.exec(next)) !== null) {
@@ -5861,7 +5993,9 @@ function idaStyleCore(lines, options) {
               }
               if (restA == null) continue;
               const unwA = restA.startsWith('(') && matchParen(restA, 0) === restA.length - 1 ? restA.slice(1, -1).trim() : restA;
+              if (exprUsesConstNormal(unwA)) continue;
               const argT = inferFinalType(unwA);
+              if (/\bconst\b/.test(argT ?? '')) continue;
               if ((argT && argT.includes('*')) || (isPthreadFn && argT && intInfo(argT)?.w === 64)) {
                 argsV[ai] = `${ai ? ' ' : ''}${unwA}`;
                 changedV = true;
@@ -6068,7 +6202,7 @@ function idaStyleCore(lines, options) {
           let q = pos;
           while (q < s.length && /\s/.test(s[q])) q++;
           if (q < s.length && s[q] === '(' && !isKeywordOrTypeWord(tok)) return false;
-          if (tok === 'float' || tok === 'double' || tok === 'NULL' || floats.has(tok)) return false;
+          if (tok === 'float' || tok === 'double' || tok === 'NULL' || tok.startsWith('__hexlit') || floats.has(tok)) return false;
           if (isKeywordOrTypeWord(tok)) continue;
           const vt = types.get(tok) ?? '';
           const at = arrTypes.get(tok) ?? '';
@@ -6084,7 +6218,7 @@ function idaStyleCore(lines, options) {
                 return false;
               }
             }
-          } else if (tok.startsWith('global_')) {
+          } else if (tok !== 'stack_ptr') {
             return false;
           }
           continue;
@@ -6126,11 +6260,12 @@ function idaStyleCore(lines, options) {
       return t;
     };
 
-    const exprUsesConstVar = (e) => {
-      for (const cv of constVars) {
-        if (e.includes(cv) && countIdent(e, cv) > 0) return true;
-      }
-      return false;
+    const exprUsesConstVar = (expr) => {
+      let e = stripAllOuterParens(expr);
+      if (!e) return false;
+      if (e.startsWith('&') && !e.startsWith('&&')) e = e.slice(1).trim();
+      const im = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(e);
+      return Boolean(im && constVars.has(im[1]));
     };
 
     const isNonConstPtrOrArrExprPost = (expr) => {
@@ -6165,6 +6300,26 @@ function idaStyleCore(lines, options) {
       return false;
     };
 
+    const isKnownVoidPtrParamPosPost = (fnName, argIdx) => {
+      if (fnName === 'memcpy' || fnName === 'memmove' || fnName === 'memcmp' || fnName === 'bsearch') {
+        return argIdx === 0 || argIdx === 1;
+      }
+      if (fnName === 'memset' || fnName === 'memchr' || fnName === 'bzero' ||
+          fnName === 'free' || fnName === 'realloc' || fnName === 'qsort' ||
+          fnName === 'fread' || fnName === 'fwrite' || fnName === 'pthread_exit' ||
+          fnName === 'munmap' || fnName === 'mprotect') {
+        return argIdx === 0;
+      }
+      if (fnName === 'read' || fnName === 'write' || fnName === 'pread' || fnName === 'pwrite' ||
+          fnName === 'send' || fnName === 'recv') {
+        return argIdx === 1;
+      }
+      if (fnName === 'pthread_create') {
+        return argIdx === 3;
+      }
+      return false;
+    };
+
     const stripReexecCallVoidPtrPost = (code) => {
       if (!code.includes('(void *)') && !code.includes('(void*)')) return code;
       let s = code;
@@ -6192,6 +6347,7 @@ function idaStyleCore(lines, options) {
               const argsV = splitTop(s.slice(q + 1, cp), ',');
               let changedV = false;
               for (let ai = 0; ai < argsV.length; ai++) {
+                if (!isKnownVoidPtrParamPosPost(fnName, ai)) continue;
                 const aTrim = argsV[ai].trim();
                 let restA = null;
                 if (aTrim.startsWith('(void *)')) restA = aTrim.slice(8).trim();

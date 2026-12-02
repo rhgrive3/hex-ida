@@ -807,16 +807,18 @@ function splitTopBinaryOp(rawExpr, op) {
 function isSafe64OrSignedExpr(expr, varTypes, depth = 0) {
   if (depth > 6) return false;
   const t = stripOuterParens(expr);
-  if (/^\(\s*(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|size_t|uintptr_t|int|int32_t|__int32)\s*\)/.test(t)) {
+  if (/^\(\s*(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|size_t|uintptr_t|ptrdiff_t|ssize_t|unsigned\s+long(?:\s+long)?|long(?:\s+long)?|signed(?:\s+int)?|int|int32_t|__int32)\s*\)/.test(t)) {
     return true;
   }
-  if (/^\*\(\s*(?:const\s+)?(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|int|int32_t|__int32|_QWORD)\s*\*\s*\)/.test(t)) {
+  if (/^\*\(\s*(?:const\s+)?(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|size_t|uintptr_t|ptrdiff_t|ssize_t|unsigned\s+long(?:\s+long)?|long(?:\s+long)?|signed(?:\s+int)?|int|int32_t|__int32|_QWORD)\s*\*\s*\)/.test(t)) {
     return true;
   }
   if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(t)) {
     const ty = varTypes.get(t);
     if (!ty) return false;
-    return INT64_TYPE_RE.test(ty) || SIGNED32_TYPE_RE.test(ty);
+    return INT64_TYPE_RE.test(ty)
+      || SIGNED32_TYPE_RE.test(ty)
+      || /^(?:signed(?:\s+int)?|long(?:\s+long)?|unsigned\s+long(?:\s+long)?|size_t|ptrdiff_t|ssize_t)$/.test(ty);
   }
   if (parseIntLiteral(t) !== null) return true;
   if (/^sizeof\s*\([^()]+\)$/.test(t)) return true;
@@ -4863,7 +4865,7 @@ export function rewritePointers(recs, options = {}) {
     const structCands = [];
     const seenStructCand = new Set();
     for (const [name, cand] of candidates) {
-      if (promoted.has(name) || addrTakenSetCheck(outRecs, bodyIndices, name)) continue;
+      if ((promoted.has(name) && !promoted.get(name).isVoid) || addrTakenSetCheck(outRecs, bodyIndices, name)) continue;
       if (name === 'sp' || name === 'stack_buf' || name.startsWith('__hex_')) continue;
       let isVoidPtr = false;
       if (cand.isParam) {
@@ -4879,7 +4881,7 @@ export function rewritePointers(recs, options = {}) {
     }
     if (!isReexec) {
       for (const p of curSigForStruct.params) {
-        if (seenStructCand.has(p.name) || promoted.has(p.name)) continue;
+        if (seenStructCand.has(p.name) || (promoted.has(p.name) && !promoted.get(p.name).isVoid)) continue;
         const isI64 = INT64_TYPE_RE.test(p.type);
         const isVp = p.type === 'void *';
         if (!isI64 && !isVp) continue;
@@ -5540,7 +5542,7 @@ function dropRedundantLibcCasts(code, allPtrs, varTypes = null, isReexec = false
             const base = stripOuterParens(t.expr);
             if (allPtrs.has(base)) {
               const cand = allPtrs.get(base);
-              if (terms.length > 1 && cand.elem === 'void') break;
+              if (terms.length > 1 && cand.elem === 'void') continue;
               ptrInfo = cand;
               break;
             }

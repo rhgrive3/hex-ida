@@ -642,44 +642,52 @@ static bool is_safe_scaled_idx_an(Str expr, const AVec<VarTypeEntry>& var_types)
   return false;
 }
 
+static bool has_lower_prec_than_mul_an(Str s) {
+  int depth = 0;
+  for (uint32_t i = 0; i < s.n; ++i) {
+    char c = s.p[i];
+    if (c == '(' || c == '[') { ++depth; continue; }
+    if (c == ')' || c == ']') { --depth; continue; }
+    if (depth != 0) continue;
+    if (c == '?' || c == ':' || c == ',' || c == '&' || c == '|' || c == '^' ||
+        c == '<' || c == '>' || c == '=') return true;
+    if ((c == '+' || c == '-') && i > 0) {
+      uint32_t q = i;
+      while (q > 0 && is_ws(s.p[q - 1])) --q;
+      if (q > 0 && (is_ident_char(s.p[q - 1]) || s.p[q - 1] == ')' || s.p[q - 1] == ']')) return true;
+    }
+  }
+  return false;
+}
+
 static bool divide_scaled_term_an(VolatileArena& a, Str raw_term, uint64_t D,
                                   const AVec<VarTypeEntry>& var_types, Str& out_expr, bool& out_is_zero) {
   if (divide_term_by_size(a, raw_term, D, var_types, out_expr, out_is_zero)) return true;
   if (D <= 1ULL) return false;
   Str term = strip_outer_parens(raw_term);
   Str lhs, rhs;
-  // 1. idx * sizeof(T) or sizeof(T) * idx
-  if (split_top_binary_op(term, "*", lhs, rhs)) {
+  if (!has_lower_prec_than_mul_an(term) && split_top_binary_op(term, "*", lhs, rhs)) {
     uint64_t rsz = parse_sizeof_elem_an(a, rhs);
-    if (rsz > 0ULL && rsz % D == 0ULL && !lhs.empty()) {
-      uint64_t q = rsz / D;
-      if (q == 1ULL) { out_expr = strip_outer_parens(lhs); out_is_zero = false; return true; }
+    if (rsz > 0ULL && rsz == D && is_safe_scaled_idx_an(lhs, var_types)) {
+      out_expr = strip_outer_parens(lhs); out_is_zero = false; return true;
     }
     uint64_t lsz = parse_sizeof_elem_an(a, lhs);
-    if (lsz > 0ULL && lsz % D == 0ULL && !rhs.empty()) {
-      uint64_t q = lsz / D;
-      if (q == 1ULL) { out_expr = strip_outer_parens(rhs); out_is_zero = false; return true; }
+    if (lsz > 0ULL && lsz == D && is_safe_scaled_idx_an(rhs, var_types)) {
+      out_expr = strip_outer_parens(rhs); out_is_zero = false; return true;
     }
     uint64_t rlit = 0ULL;
     if (parse_int_literal(rhs, rlit) && rlit == D && is_safe_scaled_idx_an(lhs, var_types)) {
-      out_expr = strip_outer_parens(lhs);
-      out_is_zero = false;
-      return true;
+      out_expr = strip_outer_parens(lhs); out_is_zero = false; return true;
     }
     uint64_t llit = 0ULL;
     if (parse_int_literal(lhs, llit) && llit == D && is_safe_scaled_idx_an(rhs, var_types)) {
-      out_expr = strip_outer_parens(rhs);
-      out_is_zero = false;
-      return true;
+      out_expr = strip_outer_parens(rhs); out_is_zero = false; return true;
     }
   }
-  // 2. (idx << log2(D))
   if (split_top_binary_op(term, "<<", lhs, rhs)) {
     uint64_t sh = 0ULL;
     if (parse_int_literal(rhs, sh) && sh > 0ULL && sh < 64ULL && (1ULL << sh) == D && is_safe_scaled_idx_an(lhs, var_types)) {
-      out_expr = strip_outer_parens(lhs);
-      out_is_zero = false;
-      return true;
+      out_expr = strip_outer_parens(lhs); out_is_zero = false; return true;
     }
   }
   return false;
