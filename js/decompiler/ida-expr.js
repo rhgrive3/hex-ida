@@ -1811,7 +1811,6 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     // (T)e -> e when C converts e to T anyway or nothing can change
     const t = parseType(n.type);
     const et = typeOf(n.e, env);
-    if (isPtrIntType(n.type)) return false;
     if (reexecutable && (isPtrIntType(n.type) || n.type.trim() === 'size_t')) return false;
     if (reexecutable && n.e.k === 'cast' && isPtrIntType(n.e.type) && !isPtrIntType(n.type)) return false;
     if (reexecutable && n.e.k === 'call' && isInt(t) && t.w <= 32 && t.s) return false;
@@ -1873,7 +1872,6 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (targetType.k === 'float' && t.k === 'float' && sameType(t, targetType) && et.k === 'float') return e.e;
     if (!isInt(targetType)) return e;
     if (isFloatWrap(e.e)) return e;
-    if (isPtrIntType(e.type)) return e;
     if (reexecutable && (isPtrIntType(e.type) || e.type.trim() === 'size_t' || (e.e.k === 'cast' && isPtrIntType(e.e.type)))) return e;
     if (isInt(t) && isBoolExpr(e.e)) return e.e;
     if (reexecutable && e.e.k === 'call' && targetType.w <= 32 && targetType.s) return e;
@@ -2160,7 +2158,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (UAC_OPS.has(op)) {
       const stripUac = (side, other, isLeft) => {
         if (side.k !== 'cast') return side;
-        if (isPtrIntType(side.type) || (reexecutable && side.type.trim() === 'size_t')) return side;
+        if (reexecutable && (isPtrIntType(side.type) || side.type.trim() === 'size_t')) return side;
         if (isLeft && op === '*' && other.k === 'num' && /^0x[0-9A-Fa-f]+ull$/i.test(other.text)) return side;
         const t = parseType(side.type);
         const et = typeOf(side.e, env);
@@ -2335,7 +2333,6 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
   const stripDirectPtrU64 = (n) => {
     if (!n || reexecutable) return n;
     if (n.k === 'cast') {
-      if (isPtrIntType(n.type)) return n;
       const ct = parseType(n.type);
       if (isInt(ct) && ct.w === 64 && !ct.s && typeOf(n.e, env).k === 'ptr') return n.e;
     }
@@ -2345,7 +2342,6 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
   const stripSinkPtrU64 = (n) => {
     if (!n || reexecutable) return n;
     if (n.k === 'cast') {
-      if (isPtrIntType(n.type)) return n;
       const ct = parseType(n.type);
       if (isInt(ct) && ct.w === 64 && !ct.s && typeOf(n.e, env).k === 'ptr' && n.e.k !== 'call') return n.e;
     }
@@ -2487,7 +2483,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       // (T)(T)e -> (T)e for any e; (T1)(T2)e -> (T1)e when T2 is at least as wide as T1
       if (inner.k === 'cast') {
         const t2 = parseType(inner.type);
-        const keepUintptr = isPtrIntType(inner.type) && !isPtrIntType(n.type);
+        const keepUintptr = reexecutable && isPtrIntType(inner.type) && !isPtrIntType(n.type);
         if (!keepUintptr && sameType(t, t2)) return tidy(inner, w);
         const et2 = typeOf(inner.e, env);
         if (!keepUintptr && !isPtrIntType(inner.type) && isInt(t) && isInt(t2) && ((isInt(et2) && t2.w >= t.w) || isBoolExpr(inner.e))) return tidy({ ...n, e: inner.e }, w);
@@ -2504,7 +2500,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       }
       if (e.k === 'cast') {
         const t2 = parseType(e.type);
-        const keepUintptr = isPtrIntType(e.type) && !isPtrIntType(n.type);
+        const keepUintptr = reexecutable && isPtrIntType(e.type) && !isPtrIntType(n.type);
         if (!keepUintptr && sameType(t, t2)) return e;
         const et2 = typeOf(e.e, env);
         if (t.k === 'float' && t.w === 32 && t2.k === 'float' && t2.w === 64 && et2.k === 'float' && et2.w === 32) {

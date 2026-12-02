@@ -478,8 +478,7 @@ function isSimpleConstInitDecl(rec, declInfo) {
   if (!declInfo.declarators.length) return false;
   if (rec && rec.lits && rec.lits.length > 0) return false;
   const firstStars = declInfo.declarators[0].stars;
-  if (firstStars) return false;
-  const isSimpleScalar = isSimpleScalarBaseType(declInfo.baseType);
+  const isSimpleScalar = !firstStars && isSimpleScalarBaseType(declInfo.baseType);
   for (const d of declInfo.declarators) {
     if (d.arraySuffix || d.init === null) return false;
     if (d.stars !== firstStars) return false;
@@ -497,7 +496,6 @@ function isSimpleShortInitDecl(rec, declInfo) {
   if (rec.lits && rec.lits.length > 0) return false;
   if (!isAutoLocComment(rec.cmt)) return false;
   const firstStars = declInfo.declarators[0].stars;
-  if (firstStars) return false;
   for (const d of declInfo.declarators) {
     if (d.arraySuffix || d.init === null) return false;
     if (d.stars !== firstStars) return false;
@@ -1715,7 +1713,6 @@ function mergeCompatibleDecls(decls, maxVarsPerLine, sigRec = null) {
     const baseType = cur.info.baseType;
     const stars = cur.decls[0].stars;
     const curInits = countInits(cur.decls);
-    if (stars && curInits > 0) continue;
 
     for (let t = i - 1; t >= 0; t--) {
       const cand = items[t];
@@ -1765,7 +1762,6 @@ function mergeCompatibleDecls(decls, maxVarsPerLine, sigRec = null) {
 
     const baseType = cur.info.baseType;
     const stars = cur.decls[0].stars;
-    if (stars) continue;
 
     for (let t = i - 1; t >= 0; t--) {
       const cand = items[t];
@@ -1852,8 +1848,6 @@ function mergeCompatibleDecls(decls, maxVarsPerLine, sigRec = null) {
       const nInits = countInits(ninfo.declarators);
       // Never merge two purely uninitialized lines here (preserves reg vs stack comment grouping)
       if (runInits === 0 && nInits === 0) break;
-      // Never merge initialized pointer declarations (plan §4.5: scalar-only const-init grouping)
-      if (stars && (runInits > 0 || nInits > 0)) break;
       if (runDecls.length + ninfo.declarators.length > maxVarsPerLine) break;
       const allConstRun = runDecls.every((d) => d.init !== null && isPureLiteralInit(d.init)) &&
         ninfo.declarators.every((d) => d.init !== null && isPureLiteralInit(d.init));

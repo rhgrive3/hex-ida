@@ -133,7 +133,6 @@ static bool same_value_cast(TidyCtx& c, uint32_t nid, uint8_t outer_w) {
   const ExprNode& n = c.pool.nodes[nid];
   Type t = parse_type_arena(c.arena, n.text);
   Type et = c.type_of(n.a, nullptr);
-  if (is_ptr_int_type(n.text)) return false;
   if (c.reexecutable && is_uintptr_or_size(n.text)) return false;
   if (c.reexecutable && c.pool.nodes[n.a].kind == NK_CAST &&
       is_uintptr_type(c.pool.nodes[n.a].text) && !is_uintptr_type(n.text)) return false;
@@ -209,7 +208,6 @@ static uint32_t strip_sink_cast(TidyCtx& c, uint32_t eid, const Type& target_typ
     return eid;
   }
   if (!is_int(target_type) || is_float_wrap(c, e.a)) return eid;
-  if (is_ptr_int_type(e.text)) return eid;
   if (c.reexecutable && (is_uintptr_or_size(e.text) ||
       (c.pool.nodes[e.a].kind == NK_CAST && is_uintptr_type(c.pool.nodes[e.a].text)))) return eid;
   if (is_int(t) && is_bool_expr(c, e.a)) return e.a;
@@ -385,7 +383,6 @@ static uint32_t strip_safe_ptr_u64(TidyCtx& c, uint32_t nid, uint32_t depth = 0u
 static uint32_t strip_direct_ptr_u64(TidyCtx& c, uint32_t nid) {
   if (nid == kNoNode || c.reexecutable) return nid;
   if (c.pool.nodes[nid].kind == NK_CAST) {
-    if (is_ptr_int_type(c.pool.nodes[nid].text)) return nid;
     Type ct = parse_type_arena(c.arena, c.pool.nodes[nid].text);
     if (is_int(ct) && ct.w == 64u && !ct.s && c.type_of(c.pool.nodes[nid].a, nullptr).k == TK_PTR) {
       return c.pool.nodes[nid].a;
@@ -397,7 +394,6 @@ static uint32_t strip_direct_ptr_u64(TidyCtx& c, uint32_t nid) {
 static uint32_t strip_sink_ptr_u64(TidyCtx& c, uint32_t nid) {
   if (nid == kNoNode || c.reexecutable) return nid;
   if (c.pool.nodes[nid].kind == NK_CAST) {
-    if (is_ptr_int_type(c.pool.nodes[nid].text)) return nid;
     uint32_t inner = c.pool.nodes[nid].a;
     Type ct = parse_type_arena(c.arena, c.pool.nodes[nid].text);
     if (is_int(ct) && ct.w == 64u && !ct.s && c.pool.nodes[inner].kind != NK_CALL &&
@@ -712,7 +708,7 @@ static uint32_t tidy_bin(TidyCtx& c, Str op, uint32_t l, uint32_t r) {
   if (is_uac_op(op)) {
     auto strip_uac = [&](uint32_t side, uint32_t other, bool is_left) -> uint32_t {
       if (c.pool.nodes[side].kind != NK_CAST) return side;
-      if (is_ptr_int_type(c.pool.nodes[side].text) || (c.reexecutable && is_uintptr_or_size(c.pool.nodes[side].text))) return side;
+      if (c.reexecutable && is_uintptr_or_size(c.pool.nodes[side].text)) return side;
       if (is_left && op.eq_c("*") && c.pool.nodes[other].kind == NK_NUM) {
         Str ot = c.pool.nodes[other].text;
         if (ot.n > 5u && ot.p[0] == '0' && (ot.p[1] == 'x' || ot.p[1] == 'X') &&
@@ -1027,7 +1023,7 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
     if (c.pool.nodes[inner].kind == NK_CAST) {
       Type t2 = parse_type_arena(c.arena, c.pool.nodes[inner].text);
       Type et2 = c.type_of(c.pool.nodes[inner].a, nullptr);
-      bool keep_uintptr = is_ptr_int_type(c.pool.nodes[inner].text) && !is_ptr_int_type(n.text);
+      bool keep_uintptr = c.reexecutable && is_ptr_int_type(c.pool.nodes[inner].text) && !is_ptr_int_type(n.text);
       if (!keep_uintptr && same_type(c.arena, t, t2)) return tidy_node(c, inner, w, depth + 1u);
       if (!keep_uintptr && !is_ptr_int_type(c.pool.nodes[inner].text) && is_int(t) && is_int(t2) &&
           ((is_int(et2) && t2.w >= t.w) || is_bool_expr(c, c.pool.nodes[inner].a))) {
@@ -1050,7 +1046,7 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
     if (c.pool.nodes[e].kind == NK_CAST) {
       Type t2 = parse_type_arena(c.arena, c.pool.nodes[e].text);
       Type et2 = c.type_of(c.pool.nodes[e].a, nullptr);
-      bool keep_uintptr = is_ptr_int_type(c.pool.nodes[e].text) && !is_ptr_int_type(n.text);
+      bool keep_uintptr = c.reexecutable && is_ptr_int_type(c.pool.nodes[e].text) && !is_ptr_int_type(n.text);
       if (!keep_uintptr && same_type(c.arena, t, t2)) return e;
       if (t.k == TK_FLOAT && t.w == 32u && t2.k == TK_FLOAT && t2.w == 64u && et2.k == TK_FLOAT && et2.w == 32u) {
         return c.pool.nodes[e].a;

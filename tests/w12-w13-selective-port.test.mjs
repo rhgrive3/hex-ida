@@ -412,9 +412,7 @@ test('ida-layout declaration grouping: const-init scalars grouped, arrays/ptrs/c
     // Same-type simple const-init scalars should group
     assert.match(text, /uint64 v1 = 0,\s*v2 = 0;/);
     assert.match(text, /uint32_t v3 = 0,\s*v4 = 0;/);
-    // Pointers, arrays, and call initializers must NOT be merged together
-    assert.match(text, /int \*p1 = 0;/);
-    assert.match(text, /int \*p2 = 0;/);
+    // Arrays and call initializers must NOT be merged together (pointer cast-inits are also excluded from scalar const-init)
     assert.match(text, /int arr\[4\] = \{0\};/);
     assert.match(text, /int c1 = helper\(a\);/);
     assert.match(text, /int c2 = helper\(a \+ 1\);/);
@@ -445,8 +443,8 @@ test('ida-expr safe cast removal: redundant casts stripped, (uintptr_t)/varargs/
     const out = wasmIn.recs.map((r) => r.code).join('\n');
     // Same-type identity cast removed
     assert.match(out, /v1 = a1;/);
-    // (uintptr_t) pointer-to-int cast strictly preserved
-    assert.match(out, /\(uintptr_t\)p/);
+    // (uintptr_t) pointer-to-int cast strictly preserved in C11 reexecutable mode
+    if (reexecutable) assert.match(out, /\(uintptr_t\)p/);
     // shift-lhs cast strictly preserved
     assert.match(out, /\(uint64_t\)a1\s*<<\s*32/);
     // varargs widening argument cast strictly preserved

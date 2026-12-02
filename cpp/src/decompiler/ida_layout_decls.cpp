@@ -1152,8 +1152,7 @@ bool is_simple_const_init_decl(const Rec& rec, const DeclInfo& info) {
   if (info.declarators.len == 0) return false;
   if (rec.lit_count > 0) return false;
   Str first_stars = info.declarators[0].stars;
-  if (first_stars.n > 0) return false;
-  bool is_simple_scalar = is_simple_scalar_base_type(info.base_type);
+  bool is_simple_scalar = (first_stars.n == 0) && is_simple_scalar_base_type(info.base_type);
   for (uint32_t i = 0; i < info.declarators.len; ++i) {
     const Declarator& d = info.declarators[i];
     if (d.array_suffix.n > 0 || !d.has_init || !str_eq(d.stars, first_stars)) return false;
@@ -1171,7 +1170,6 @@ bool is_simple_short_init_decl(const Rec& rec, const DeclInfo& info) {
   if (rec.lit_count > 0) return false;
   if (!is_auto_loc_comment(rec.cmt)) return false;
   Str first_stars = info.declarators[0].stars;
-  if (first_stars.n > 0) return false;
   for (uint32_t i = 0; i < info.declarators.len; ++i) {
     const Declarator& d = info.declarators[i];
     if (d.array_suffix.n > 0 || !d.has_init || !str_eq(d.stars, first_stars)) return false;
@@ -2778,7 +2776,6 @@ void merge_compatible_decls(LayoutCtx& ctx, const AVec<Rec>& decls, uint32_t max
     if (!cur.info.has_init || !is_pure_const_or_param_line(cur)) continue;
     Str cur_stars = cur.decls[0].stars;
     uint32_t cur_inits = count_inits(cur.decls);
-    if (cur_stars.n > 0 && cur_inits > 0) continue;
 
     for (int32_t t = static_cast<int32_t>(i) - 1; t >= 0; --t) {
       MergeItem& cand = items[t];
@@ -2832,7 +2829,6 @@ void merge_compatible_decls(LayoutCtx& ctx, const AVec<Rec>& decls, uint32_t max
     uint32_t cur_inits = count_inits(cur.decls);
     if (cur_inits == 0) continue;
     Str cur_stars = cur.decls[0].stars;
-    if (cur_stars.n > 0) continue;
 
     for (int32_t t = static_cast<int32_t>(i) - 1; t >= 0; --t) {
       MergeItem& cand = items[t];
@@ -2946,7 +2942,6 @@ void merge_compatible_decls(LayoutCtx& ctx, const AVec<Rec>& decls, uint32_t max
       if (!str_eq(ninfo.base_type, info.base_type) || !str_eq(ninfo.declarators[0].stars, stars)) break;
       uint32_t n_inits = count_inits(ninfo.declarators);
       if (run_inits == 0 && n_inits == 0) break;
-      if (stars.n > 0 && (run_inits > 0 || n_inits > 0)) break;
       if (run_decls.len + ninfo.declarators.len > max_vars_per_line) break;
 
       bool all_const_run = true;
