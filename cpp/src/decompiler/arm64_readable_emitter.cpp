@@ -3084,6 +3084,62 @@ bool structure_cfg_one_pass(
         continue;
       }
 
+      // Pattern A3 (unconditional back-edge loop): `loc_L: <body> goto loc_L;` (single-ref, same brace depth)
+      if (refs.ref_count(lbl, lbl_len) == 1u) {
+        int32_t bal3 = 0;
+        uint32_t match_end3 = nlines;
+        const uint32_t max_k3 = (i + 120u < nlines) ? (i + 120u) : nlines;
+        for (uint32_t k = i + 1u; k < max_k3; ++k) {
+          if (g_skip_line[k]) continue;
+          const char* kl = src + g_lines[k].start;
+          const uint32_t klen = g_lines[k].len;
+          uint32_t kts = 0u, ktl = 0u;
+          const uint32_t kcmt = find_line_comment(kl, klen, false);
+          trim_line(kl, kcmt, &kts, &ktl);
+          const char* ktr = kl + kts;
+          if (bal3 == 0 && ktl > 0u) {
+            const char* gt_lbl = nullptr;
+            uint32_t gt_len = 0u;
+            if (parse_goto_stmt(ktr, ktl, &gt_lbl, &gt_len) &&
+                slice_equals_slices(gt_lbl, gt_len, lbl, lbl_len) &&
+                !prev_nonblank_is_braceless_ctrl(src, g_lines, k)) {
+              match_end3 = k;
+              break;
+            }
+          }
+          int32_t kd = 0, km = 0;
+          scan_brace_delta(kl, klen, &kd, &km);
+          if (bal3 + km < 0) break;
+          bal3 += kd;
+        }
+        if (match_end3 < nlines && match_end3 > i + 1u) {
+          uint32_t body_ind = 4u;
+          for (uint32_t k = i + 1u; k < match_end3; ++k) {
+            uint32_t kts = 0u, ktl = 0u;
+            trim_line(src + g_lines[k].start, g_lines[k].len, &kts, &ktl);
+            if (ktl > 0u) { body_ind = kts; break; }
+          }
+          emit_indent(out, body_ind);
+          out.write_cstr("while (1) {\n");
+          for (uint32_t k = i + 1u; k < match_end3; ++k) {
+            if (g_skip_line[k]) continue;
+            const char* kl = src + g_lines[k].start;
+            const uint32_t klen = g_lines[k].len;
+            uint32_t kts = 0u, ktl = 0u;
+            trim_line(kl, klen, &kts, &ktl);
+            if (ktl == 0u) { out.put('\n'); continue; }
+            out.write_cstr("    ");
+            out.write(kl, klen);
+            out.put('\n');
+          }
+          emit_indent(out, body_ind);
+          out.write_cstr("}\n");
+          changed = true;
+          i = match_end3 + 1u;
+          continue;
+        }
+      }
+
       // Pattern A (do-while): `loc_L: <body> if (cond) goto loc_L;`
       const uint32_t max_j = (i + 250u < nlines) ? (i + 250u) : nlines;
       uint32_t found_j = nlines;
