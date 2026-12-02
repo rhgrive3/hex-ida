@@ -591,3 +591,67 @@ test('r3/c5: live-range separation and escape-only promotion keep non-escaped sc
   assert.match(code, /consume_ptr\s*\(/, 'escape call must be preserved');
   assertCompilesC11(code, 'r3-live-range-and-escape-only');
 });
+
+test('r5/c3: perror((const char *)(uintptr_t)(s)) with const char *s simplifies to perror(s) without ReferenceError (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdio.h>',
+    '#include <stdint.h>',
+    'void log_err(const char *s)',
+    '{',
+    '    perror((const char *)(uintptr_t)(s));',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r5-perror-const-char-uintptr');
+  assert.match(code, /\bperror\s*\(\s*s\s*\)\s*;/, 'perror should simplify to perror(s)');
+  assert.doesNotMatch(code, /\(uintptr_t\)/, 'redundant (const char *)(uintptr_t) cast should be stripped');
+  assertCompilesC11(code, 'r5-perror-const-char-uintptr');
+});
+
+test('r5/c3: ((uint128 *)stack_buf)[1] = *(uint128 *)((uintptr_t)&global_13D98 + 16) preserves (uint8_t *)&global_13D98 + 16 stride in memcpy (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    '#include <string.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef unsigned __int128 uint128;',
+    'static _Alignas(16) uint64 __hex_global_13D98_buf[8] = {0};',
+    '#define global_13D98 (__hex_global_13D98_buf[0])',
+    'void copy_global_off(void)',
+    '{',
+    '    uint8_t stack_buf[32] = {0};',
+    '    ((uint128 *)stack_buf)[1] = *(uint128 *)((uintptr_t)&global_13D98 + 16);',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r5-global-memcpy-u8-stride');
+  assert.match(
+    code,
+    /\bmemcpy\s*\(\s*&stack_buf\[16\]\s*,\s*\(uint8_t\s*\*\)\s*&global_13D98\s*\+\s*16\s*,\s*16\s*\)\s*;/,
+    'memcpy source must preserve (uint8_t *)&global_13D98 + 16 byte stride',
+  );
+  assertCompilesC11(code, 'r5-global-memcpy-u8-stride');
+});
+
+test('r5/c3+c5: uint64 t4 = 0; t4 = __builtin_alloca(t5); restores (uintptr_t)__builtin_alloca(t5) for C11 (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 alloc_u64(uint64 t5)',
+    '{',
+    '    uint64 t4 = 0;',
+    '    t4 = __builtin_alloca(t5);',
+    '    if (t5 > 8) {',
+    '        t4 = t4 + 4;',
+    '    }',
+    '    return t4;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r5-alloca-u64-uintptr-restore');
+  assert.match(
+    code,
+    /\bt4\s*=\s*\(uintptr_t\)\s*__builtin_alloca\s*\(\s*t5\s*\)\s*;/,
+    'assigning __builtin_alloca to uint64 scalar must restore (uintptr_t) cast',
+  );
+  assertCompilesC11(code, 'r5-alloca-u64-uintptr-restore');
+});

@@ -5837,22 +5837,6 @@ function rewriteExistingPtrDerefsInLine(code, existingPtrs, varTypes = new Map()
 }
 
 function rewriteLibcArgsInLine(code, promoted, varTypes) {
-  if (code.includes('perror') && code.includes('char')) {
-    const pm = /\bperror\s*\(\s*(\(\s*(?:const\s+)?char\s*\*\s*\)\s*(?:[^()]+|[A-Za-z_][A-Za-z0-9_]*|\([^)]+\)))\s*\)/.exec(code);
-    if (pm) {
-      let rest = pm[1].replace(/^\(\s*(?:const\s+)?char\s*\*\s*\)\s*/, '').trim();
-      rest = stripOuterParens(rest);
-      for (;;) {
-        const um = /^\(\s*(?:uintptr_t|intptr_t|uint64_t|uint64|unsigned\s+__int64)\s*\)\s*(.+)$/.exec(rest);
-        if (!um || !isUnaryExpr(um[1])) break;
-        rest = stripOuterParens(um[1]);
-      }
-      const pi = allPtrs.get(rest);
-      if (pi && pi.elem === 'char') {
-        code = code.slice(0, pm.index) + `perror(${rest})` + code.slice(pm.index + pm[0].length);
-      }
-    }
-  }
   const calls = findLibcCalls(code);
   if (calls.length === 0) return code;
   const edits = [];
@@ -5944,6 +5928,43 @@ function dropRedundantLibcCasts(code, allPtrs, varTypes = null, isReexec = false
         lastStartM = e.start;
       }
       code = curM;
+    }
+  }
+  if (code.includes('perror') && code.includes('char')) {
+    const fnPos = code.indexOf('perror');
+    if (fnPos >= 0 && (fnPos === 0 || !/[A-Za-z0-9_]/.test(code[fnPos - 1]))) {
+      let p = fnPos;
+      while (p < code.length && /[A-Za-z0-9_]/.test(code[p])) p++;
+      if (code.slice(fnPos, p) === 'perror') {
+        while (p < code.length && /\s/.test(code[p])) p++;
+        if (p < code.length && code[p] === '(') {
+          const cl = matchParen(code, p);
+          if (cl > p) {
+            let aStart = p + 1;
+            let aEnd = cl;
+            while (aStart < aEnd && /\s/.test(code[aStart])) aStart++;
+            while (aEnd > aStart && /\s/.test(code[aEnd - 1])) aEnd--;
+            const arg0 = code.slice(aStart, aEnd);
+            let rest = null;
+            if (arg0.startsWith('(const char *)')) rest = arg0.slice(14).trim();
+            else if (arg0.startsWith('(const char*)')) rest = arg0.slice(13).trim();
+            else if (arg0.startsWith('(char *)')) rest = arg0.slice(8).trim();
+            else if (arg0.startsWith('(char*)')) rest = arg0.slice(7).trim();
+            if (rest && isUnaryExpr(rest)) {
+              let inner = stripOuterParens(rest);
+              for (let g = 0; g < 4; g++) {
+                const um = /^\(\s*(?:uintptr_t|intptr_t|unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|size_t)\s*\)\s*(.+)$/.exec(inner);
+                if (!um || !isUnaryExpr(um[1].trim())) break;
+                inner = stripOuterParens(um[1].trim());
+              }
+              const pi = allPtrs.get(inner);
+              if (pi && pi.elem === 'char') {
+                code = code.slice(0, aStart) + inner + code.slice(aEnd);
+              }
+            }
+          }
+        }
+      }
     }
   }
   const calls = findLibcCalls(code);

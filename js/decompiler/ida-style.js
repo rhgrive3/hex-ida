@@ -7041,7 +7041,14 @@ function idaStyleCore(lines, options) {
           if (closeIdx !== tail.length - 1) return null;
           hasSubscript = true;
         }
-        if (sbase.startsWith('global_') || sbase.startsWith('__hex_global_')) return finalizeClean(true);
+        if (sbase.startsWith('global_') || sbase.startsWith('__hex_global_')) {
+          if (hadUptr && hasOff) {
+            const gty = arrTypes.get(sbase) || types.get(sbase) || '';
+            const isConstG = gty !== '' && isConstQualified(gty);
+            basePart = `${isConstG ? '(const uint8_t *)' : '(uint8_t *)'}${basePart}`;
+          }
+          return finalizeClean(true);
+        }
         const sat = arrTypes.get(sbase) ?? '';
         if (sat) {
           if (hadUptr && hasOff && knownTypeSizePost(sat) !== 1n) return null;
@@ -7249,6 +7256,20 @@ function idaStyleCore(lines, options) {
         const next = rewriteU128LvalueLoadPost(r.code);
         if (next !== r.code) r.code = next;
       }
+      if (r.code.includes('__builtin_alloca')) {
+        const am = /^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*=\s*__builtin_alloca\s*\(/.exec(r.code);
+        if (am) {
+          const openP = am[0].length - 1;
+          const closeP = matchParen(r.code, openP);
+          if (closeP > openP && r.code.slice(closeP + 1).trim() === ';') {
+            const ident = am[2];
+            const dt = (types.get(ident) ?? '').trim();
+            if (dt && !dt.includes('*') && !arrTypes.has(ident) && intInfo(stripQualPrefix(dt)) != null) {
+              r.code = `${am[1]}${ident} = (uintptr_t)__builtin_alloca${r.code.slice(openP, closeP + 1)};`;
+            }
+          }
+        }
+      }
     }
 
     // 2. Collect address-taken variables and goto/label presence across body
@@ -7307,7 +7328,20 @@ function idaStyleCore(lines, options) {
         if (!callExpr) continue;
 
         let readInLoop = false;
-        if (i > 0) {
+        if (hasGotoOrLabel) {
+          for (let li = 0; li < i; li++) {
+            const lr = body[li];
+            if (lr.removed || lr.blank) continue;
+            if (lr.kind === 'decl') {
+              const pd = parseDecl(lr.code);
+              if (pd && pd.name === v && (pd.init == null || !containsWordPost(pd.init, v))) continue;
+            }
+            if (containsWordPost(lr.code, v)) {
+              readInLoop = true;
+              break;
+            }
+          }
+        } else if (i > 0) {
           let curInd = r.indent;
           for (let bi = i - 1; bi >= 0; bi--) {
             const br = body[bi];

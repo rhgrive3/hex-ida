@@ -3673,8 +3673,14 @@ static bool validate_bulk_copy_src_ptr_post(
     }
     if (!tail_ok) return false;
     if (sbase.starts_with_c("global_") || sbase.starts_with_c("__hex_global_")) {
-      // global_XXXX / __hex_global_XXXX are uint8_t macros/buffers -> 1-byte pointer stride
       out_distinct_obj = true;
+      if (had_uptr && has_off) {
+        Str gty = arr_types.get(sbase);
+        if (gty.empty()) gty = types.get(sbase);
+        bool is_const_g = gty.n > 0u && gty.has_word(str_c("const"));
+        base_part = str_concat2(a, str_c(is_const_g ? "(const uint8_t *)" : "(uint8_t *)"), base_part);
+        if (base_part.empty()) return false;
+      }
       return finalize_clean();
     }
     Str sat = arr_types.get(sbase);
@@ -4082,9 +4088,22 @@ static void run_reexec_safe_polish(
       Str call_expr = match_mem_call_rhs(ap.rhs);
       if (call_expr.empty()) continue;
 
-      // Check enclosing loops: if inside a loop, `v` must not appear before `i` inside the loop
+      // Check enclosing loops: if inside a loop (or any goto/label CFG), `v` must not appear before `i`
       bool read_in_loop = false;
-      if (i > 0u) {
+      if (has_goto_or_label) {
+        for (uint32_t li = 0u; li < i; ++li) {
+          const StyleRec& lr = body[li];
+          if (lr.removed() || lr.blank()) continue;
+          if (lr.is_decl()) {
+            ParsedDecl pd = parse_decl(lr.code);
+            if (pd.valid && pd.name.eq(v) && (!pd.has_init || !contains_word_post(pd.init, v))) continue;
+          }
+          if (contains_word_post(lr.code, v)) {
+            read_in_loop = true;
+            break;
+          }
+        }
+      } else if (i > 0u) {
         uint8_t cur_ind = r.indent;
         for (int64_t bi = static_cast<int64_t>(i) - 1LL; bi >= 0LL; --bi) {
           const StyleRec& br = body[static_cast<uint32_t>(bi)];
@@ -4238,6 +4257,32 @@ static void run_reexec_safe_polish(
       }
     }
     if (!touched) break;
+  }
+
+  // 4. Reexecutable C11 guard: `__builtin_alloca(...)` returns `void *`; when assigned
+  //    directly to a declared non-pointer integer scalar, restore `(uintptr_t)` cast.
+  if (ctx.reexecutable()) {
+    for (uint32_t i = 0u; i < body.len; ++i) {
+      StyleRec& r = body[i];
+      if (r.removed() || r.blank() || r.is_decl()) continue;
+      if (r.code.find_c("__builtin_alloca(") < 0) continue;
+      AssignPair ap = c_parse_assign(r.code.trim());
+      if (!ap.valid || !is_ident_exact(ap.lhs) || arr_types.has(ap.lhs)) continue;
+      Str rhs = ap.rhs.trim();
+      if (!rhs.starts_with_c("__builtin_alloca(")) continue;
+      if (match_paren(rhs, 16u) != static_cast<int32_t>(rhs.n - 1u)) continue;
+      Str vt = types.get(ap.lhs);
+      if (vt.empty() || vt.find_char('*') >= 0 || vt.find_char('[') >= 0 || is_float_type(vt)) continue;
+      Str vtc = strip_qual_prefix_post(vt);
+      if (!is_64bit_int_type_post(vtc) && c_int_info(vtc) == 0u) continue;
+      StrBuf sb{};
+      if (!sb.push_str(a, ap.lhs) || !sb.push_c(a, " = (uintptr_t)") ||
+          !sb.push_str(a, rhs) || !sb.push_ch(a, ';')) {
+        ctx.oom = true;
+        return;
+      }
+      r.code = sb.view();
+    }
   }
 }
 
