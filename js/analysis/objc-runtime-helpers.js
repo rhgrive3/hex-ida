@@ -1,6 +1,6 @@
 /*
  * objc-runtime-helpers.js — Single source of truth for Objective-C runtime
- * property / weak-pointer / struct-copy / ARC-identity helper ABIs.
+ * property / weak-pointer / struct-copy / ARC-identity / ARC-release helper ABIs.
  *
  * All parameter orders and calling conventions are verified against Apple's
  * open-source objc4 runtime declarations:
@@ -11,30 +11,51 @@
  *   - runtime/objc-internal.h
  *     https://github.com/opensource-apple/objc4/blob/master/runtime/objc-internal.h
  *
+ * Integer helper IDs (`WASM_HELPER_ID` / `OBJC_HELPER_ID`) match 1-to-1 with
+ * `enum HexFieldHelperId` in `cpp/src/analysis/field_access_verifier.hpp`.
+ *
  * Pure data + lookup module: no dependency on IR, blocks, or architecture
  * backends so both legacy/semantic dataflow and WASM adapters (hex_verify_field_access_batch)
  * can import it without violating module boundaries.
  */
 
 /**
- * Integer helper IDs shared with WASM `hex_verify_field_access_batch`
- * (Lane L5 / L7 stub-VA -> helperId lookup table).
+ * Canonical WASM `HexFieldHelperId` enum constants shared 1-to-1 with
+ * `cpp/src/analysis/field_access_verifier.hpp` (`hex_verify_field_access_batch`).
+ */
+export const WASM_HELPER_ID = Object.freeze({
+  NONE: 0,                  // HEX_HELPER_NONE
+  OBJC_GET_PROPERTY: 1,     // HEX_HELPER_OBJC_GET_PROPERTY
+  OBJC_SET_PROPERTY: 2,     // HEX_HELPER_OBJC_SET_PROPERTY
+  OBJC_SET_PROPERTY4: 3,    // HEX_HELPER_OBJC_SET_PROPERTY4
+  OBJC_STORE_STRONG: 4,     // HEX_HELPER_OBJC_STORE_STRONG
+  OBJC_LOAD_WEAK: 5,        // HEX_HELPER_OBJC_LOAD_WEAK
+  OBJC_STORE_WEAK: 6,       // HEX_HELPER_OBJC_STORE_WEAK
+  OBJC_COPY_STRUCT: 7,      // HEX_HELPER_OBJC_COPY_STRUCT
+  ARC_IDENTITY: 8,          // HEX_HELPER_ARC_IDENTITY
+  ARC_RELEASE: 9,           // HEX_HELPER_ARC_RELEASE
+});
+
+/**
+ * Legacy-friendly alias table whose integer values match `WASM_HELPER_ID`
+ * (and `HexFieldHelperId` in `cpp/src/analysis/field_access_verifier.hpp`).
  */
 export const OBJC_HELPER_ID = Object.freeze({
-  NONE: 0,
-  GET_PROPERTY: 1,
-  SET_PROPERTY: 2,          // 6-arg objc_setProperty(self, _cmd, offset, newValue, atomic, shouldCopy)
-  SET_PROPERTY_4: 3,        // 4-arg objc_setProperty_{atomic,nonatomic}[_copy](self, _cmd, newValue, offset)
-  STORE_STRONG: 4,          // objc_storeStrong(id *location, id obj)
-  STORE_WEAK: 5,            // objc_storeWeak(id *location, id obj)
-  INIT_WEAK: 6,             // objc_initWeak(id *location, id obj)
-  LOAD_WEAK_RETAINED: 7,    // objc_loadWeakRetained(id *location)
-  LOAD_WEAK: 8,             // objc_loadWeak(id *location)
-  DESTROY_WEAK: 9,          // objc_destroyWeak(id *location)
-  COPY_WEAK: 10,            // objc_copyWeak(id *to, id *from)
-  MOVE_WEAK: 11,            // objc_moveWeak(id *dst, id *src)
-  COPY_STRUCT: 12,          // objc_copyStruct(void *dest, const void *src, ptrdiff_t size, BOOL atomic, BOOL hasStrong)
-  ARC_IDENTITY: 13,         // id objc_retain(id) / objc_autoreleaseReturnValue(id) / etc.
+  NONE: WASM_HELPER_ID.NONE,
+  GET_PROPERTY: WASM_HELPER_ID.OBJC_GET_PROPERTY,
+  SET_PROPERTY: WASM_HELPER_ID.OBJC_SET_PROPERTY,
+  SET_PROPERTY_4: WASM_HELPER_ID.OBJC_SET_PROPERTY4,
+  STORE_STRONG: WASM_HELPER_ID.OBJC_STORE_STRONG,
+  LOAD_WEAK: WASM_HELPER_ID.OBJC_LOAD_WEAK,
+  LOAD_WEAK_RETAINED: WASM_HELPER_ID.OBJC_LOAD_WEAK,
+  STORE_WEAK: WASM_HELPER_ID.OBJC_STORE_WEAK,
+  INIT_WEAK: WASM_HELPER_ID.OBJC_STORE_WEAK,
+  DESTROY_WEAK: WASM_HELPER_ID.OBJC_STORE_WEAK,
+  COPY_WEAK: WASM_HELPER_ID.OBJC_STORE_WEAK,
+  MOVE_WEAK: WASM_HELPER_ID.OBJC_STORE_WEAK,
+  COPY_STRUCT: WASM_HELPER_ID.OBJC_COPY_STRUCT,
+  ARC_IDENTITY: WASM_HELPER_ID.ARC_IDENTITY,
+  ARC_RELEASE: WASM_HELPER_ID.ARC_RELEASE,
 });
 
 export const OBJC_HELPER_MODE = Object.freeze({
@@ -42,6 +63,7 @@ export const OBJC_HELPER_MODE = Object.freeze({
   POINTER_SLOT: 'pointer-slot',
   STRUCT_COPY: 'struct-copy',
   ARC_IDENTITY: 'arc-identity',
+  ARC_RELEASE: 'arc-release',
 });
 
 /**
@@ -58,7 +80,7 @@ export const OBJC_HELPER_MODE = Object.freeze({
  */
 export const PROPERTY_HELPER_ABI = Object.freeze({
   getProperty: Object.freeze({
-    helperId: OBJC_HELPER_ID.GET_PROPERTY,
+    helperId: WASM_HELPER_ID.OBJC_GET_PROPERTY,
     family: 'getProperty',
     mode: OBJC_HELPER_MODE.PROPERTY_OFFSET,
     kind: 'read',
@@ -72,7 +94,7 @@ export const PROPERTY_HELPER_ABI = Object.freeze({
     source: 'objc4/runtime/objc-accessors.mm',
   }),
   setProperty: Object.freeze({
-    helperId: OBJC_HELPER_ID.SET_PROPERTY,
+    helperId: WASM_HELPER_ID.OBJC_SET_PROPERTY,
     family: 'setProperty',
     mode: OBJC_HELPER_MODE.PROPERTY_OFFSET,
     kind: 'write',
@@ -86,7 +108,7 @@ export const PROPERTY_HELPER_ABI = Object.freeze({
     source: 'objc4/runtime/objc-accessors.mm',
   }),
   setProperty4: Object.freeze({
-    helperId: OBJC_HELPER_ID.SET_PROPERTY_4,
+    helperId: WASM_HELPER_ID.OBJC_SET_PROPERTY4,
     family: 'setProperty4',
     mode: OBJC_HELPER_MODE.PROPERTY_OFFSET,
     kind: 'write',
@@ -111,7 +133,7 @@ export const PROPERTY_HELPER_ABI = Object.freeze({
  */
 export const POINTER_HELPER_ABI = Object.freeze({
   storeStrong: Object.freeze({
-    helperId: OBJC_HELPER_ID.STORE_STRONG,
+    helperId: WASM_HELPER_ID.OBJC_STORE_STRONG,
     family: 'storeStrong',
     mode: OBJC_HELPER_MODE.POINTER_SLOT,
     kind: 'write',
@@ -125,7 +147,7 @@ export const POINTER_HELPER_ABI = Object.freeze({
     source: 'objc4/runtime/NSObject.mm, runtime/objc-internal.h',
   }),
   storeWeak: Object.freeze({
-    helperId: OBJC_HELPER_ID.STORE_WEAK,
+    helperId: WASM_HELPER_ID.OBJC_STORE_WEAK,
     family: 'storeWeak',
     mode: OBJC_HELPER_MODE.POINTER_SLOT,
     kind: 'write',
@@ -139,7 +161,7 @@ export const POINTER_HELPER_ABI = Object.freeze({
     source: 'objc4/runtime/NSObject.mm, runtime/objc-internal.h',
   }),
   initWeak: Object.freeze({
-    helperId: OBJC_HELPER_ID.INIT_WEAK,
+    helperId: WASM_HELPER_ID.OBJC_STORE_WEAK,
     family: 'initWeak',
     mode: OBJC_HELPER_MODE.POINTER_SLOT,
     kind: 'write',
@@ -153,7 +175,7 @@ export const POINTER_HELPER_ABI = Object.freeze({
     source: 'objc4/runtime/NSObject.mm, runtime/objc-internal.h',
   }),
   loadWeakRetained: Object.freeze({
-    helperId: OBJC_HELPER_ID.LOAD_WEAK_RETAINED,
+    helperId: WASM_HELPER_ID.OBJC_LOAD_WEAK,
     family: 'loadWeakRetained',
     mode: OBJC_HELPER_MODE.POINTER_SLOT,
     kind: 'read',
@@ -167,7 +189,7 @@ export const POINTER_HELPER_ABI = Object.freeze({
     source: 'objc4/runtime/NSObject.mm, runtime/objc-internal.h',
   }),
   loadWeak: Object.freeze({
-    helperId: OBJC_HELPER_ID.LOAD_WEAK,
+    helperId: WASM_HELPER_ID.OBJC_LOAD_WEAK,
     family: 'loadWeak',
     mode: OBJC_HELPER_MODE.POINTER_SLOT,
     kind: 'read',
@@ -181,7 +203,7 @@ export const POINTER_HELPER_ABI = Object.freeze({
     source: 'objc4/runtime/NSObject.mm, runtime/objc-internal.h',
   }),
   destroyWeak: Object.freeze({
-    helperId: OBJC_HELPER_ID.DESTROY_WEAK,
+    helperId: WASM_HELPER_ID.OBJC_STORE_WEAK,
     family: 'destroyWeak',
     mode: OBJC_HELPER_MODE.POINTER_SLOT,
     kind: 'write',
@@ -195,7 +217,7 @@ export const POINTER_HELPER_ABI = Object.freeze({
     source: 'objc4/runtime/NSObject.mm, runtime/objc-internal.h',
   }),
   copyWeak: Object.freeze({
-    helperId: OBJC_HELPER_ID.COPY_WEAK,
+    helperId: WASM_HELPER_ID.OBJC_STORE_WEAK,
     family: 'copyWeak',
     mode: OBJC_HELPER_MODE.POINTER_SLOT,
     kind: 'write',
@@ -209,7 +231,7 @@ export const POINTER_HELPER_ABI = Object.freeze({
     source: 'objc4/runtime/NSObject.mm, runtime/objc-internal.h',
   }),
   moveWeak: Object.freeze({
-    helperId: OBJC_HELPER_ID.MOVE_WEAK,
+    helperId: WASM_HELPER_ID.OBJC_STORE_WEAK,
     family: 'moveWeak',
     mode: OBJC_HELPER_MODE.POINTER_SLOT,
     kind: 'write',
@@ -233,7 +255,7 @@ export const POINTER_HELPER_ABI = Object.freeze({
  */
 export const STRUCT_COPY_HELPER_ABI = Object.freeze({
   copyStruct: Object.freeze({
-    helperId: OBJC_HELPER_ID.COPY_STRUCT,
+    helperId: WASM_HELPER_ID.OBJC_COPY_STRUCT,
     family: 'copyStruct',
     mode: OBJC_HELPER_MODE.STRUCT_COPY,
     kind: 'copy-struct',
@@ -256,7 +278,7 @@ export const STRUCT_COPY_HELPER_ABI = Object.freeze({
  * Each takes `id obj` in arg0 (`x0`) and returns the same object pointer in `x0`.
  */
 export const ARC_IDENTITY_HELPER_ABI = Object.freeze({
-  helperId: OBJC_HELPER_ID.ARC_IDENTITY,
+  helperId: WASM_HELPER_ID.ARC_IDENTITY,
   family: 'arcIdentity',
   mode: OBJC_HELPER_MODE.ARC_IDENTITY,
   kind: 'identity',
@@ -280,8 +302,30 @@ export const ARC_IDENTITY_HELPERS = Object.freeze([
 ]);
 
 /**
+ * ARC release helper (objc4/runtime/NSObject.mm, runtime/objc-internal.h).
+ *
+ * Takes `id obj` in arg0 (`x0`) and returns void (does NOT return `arg0`).
+ */
+export const ARC_RELEASE_HELPER_ABI = Object.freeze({
+  helperId: WASM_HELPER_ID.ARC_RELEASE,
+  family: 'arcRelease',
+  mode: OBJC_HELPER_MODE.ARC_RELEASE,
+  kind: 'release',
+  valueArgIndex: 0,
+  valueReg: 'x0',
+  returnReg: null,
+  signature: 'void objc_release(id obj)',
+  source: 'objc4/runtime/NSObject.mm, runtime/objc-internal.h',
+});
+
+export const ARC_RELEASE_HELPERS = Object.freeze([
+  'objc_release',
+]);
+
+/**
  * Canonical symbol table keyed by unprefixed Objective-C runtime symbol name.
- * Lookup functions accept either `objc_*` or Mach-O `_objc_*` (exact match only).
+ * Lookup functions accept `objc_*`, Mach-O `_objc_*`, and Mach-O stub-decorated
+ * forms such as `imp___stubs___objc_*` / `imp___auth_stubs___objc_*` / `j__objc_*`.
  */
 export const OBJC_RUNTIME_HELPERS = Object.freeze({
   // Property offset helpers
@@ -315,25 +359,47 @@ export const OBJC_RUNTIME_HELPERS = Object.freeze({
   objc_unsafeClaimAutoreleasedReturnValue: ARC_IDENTITY_HELPER_ABI,
   objc_claimAutoreleasedReturnValue: ARC_IDENTITY_HELPER_ABI,
   objc_retainBlock: ARC_IDENTITY_HELPER_ABI,
+
+  // ARC release helpers
+  objc_release: ARC_RELEASE_HELPER_ABI,
 });
 
 const OBJC_HELPER_BY_CANONICAL = new Map(Object.entries(OBJC_RUNTIME_HELPERS));
 
+const MACHO_STUB_PREFIX_RE = /^(?:imp___(?:stubs|auth_stubs|objc_stubs|got|auth_got|la_symbol_ptr|nl_symbol_ptr)__|__imp_|j_|stub\.)/;
+const STUB_SUFFIX_RE = /(?:\$stub|@plt)$/;
+
 /**
  * Normalize a runtime symbol name to its canonical unprefixed form, requiring
- * a primitive string and an exact match (with at most one leading Mach-O `_`).
+ * a primitive string and an exact match after stripping optional Mach-O stub
+ * decorations (`imp___stubs__`, `imp___auth_stubs__`, `imp___objc_stubs__`,
+ * `imp___got__`, `imp___auth_got__`, `imp___la_symbol_ptr__`,
+ * `imp___nl_symbol_ptr__`, `__imp_`, `j_`, `stub.`, `$stub`, `@plt`) and at
+ * most one leading Mach-O `_`.
  * Rejects non-strings (#6116) and substring/wrapper names (#3709).
  */
 export function normalizeObjcHelperName(symbol) {
   if (typeof symbol !== 'string' || symbol.length === 0) return null;
-  const canonical = symbol.charCodeAt(0) === 95 ? symbol.slice(1) : symbol;
+  let name = symbol;
+  if (STUB_SUFFIX_RE.test(name)) {
+    name = name.replace(STUB_SUFFIX_RE, '');
+  }
+  if (MACHO_STUB_PREFIX_RE.test(name)) {
+    name = name.replace(MACHO_STUB_PREFIX_RE, '');
+  }
+  const canonical = name.charCodeAt(0) === 95 ? name.slice(1) : name;
   return OBJC_HELPER_BY_CANONICAL.has(canonical) ? canonical : null;
 }
 
-/** Look up any Objective-C runtime helper ABI entry by exact symbol name. */
+/** Look up any Objective-C runtime helper ABI entry by exact or Mach-O stub-decorated symbol name. */
 export function lookupObjcHelper(symbol) {
   const canonical = normalizeObjcHelperName(symbol);
   return canonical ? OBJC_HELPER_BY_CANONICAL.get(canonical) : null;
+}
+
+/** Alias for `lookupObjcHelper` used by WASM/runtime helper table builders. */
+export function lookupRuntimeHelperBySymbol(name) {
+  return lookupObjcHelper(name);
 }
 
 /** Look up an offset-based property helper (`objc_getProperty`, `objc_setProperty*`). */
@@ -360,8 +426,14 @@ export function isArcIdentityHelper(symbol) {
   return entry !== null && entry.mode === OBJC_HELPER_MODE.ARC_IDENTITY;
 }
 
+/** True iff `symbol` is an ARC release helper (`objc_release`). */
+export function isArcReleaseHelper(symbol) {
+  const entry = lookupObjcHelper(symbol);
+  return entry !== null && entry.mode === OBJC_HELPER_MODE.ARC_RELEASE;
+}
+
 /** Return the WASM `hex_verify_field_access_batch` helperId for `symbol` (0 if none). */
 export function wasmHelperIdForSymbol(symbol) {
   const entry = lookupObjcHelper(symbol);
-  return entry ? entry.helperId : OBJC_HELPER_ID.NONE;
+  return entry ? entry.helperId : WASM_HELPER_ID.NONE;
 }
