@@ -247,6 +247,13 @@ test('C4-03 absent, incomplete and unresolved maps stay explicit; no-match is no
   assert.equal((await createDecompilerNavigation(changed.query, changed.options).selectLine(1)).reason, 'unresolved-rendered-entity');
 });
 
+// The provenance view root is [controls, code, status, details, history] plus
+// the optional preamble fold bar that sits right above the code. Select the
+// parts by role instead of by position so that bar cannot shift them.
+function viewParts(root) {
+  return (root?.children || []).filter(node => node?.className !== 'ui-prelude-fold-bar');
+}
+
 function lookupControls(controls) {
   const stack = [...(controls?.children || [])];
   while (stack.length) {
@@ -293,7 +300,7 @@ test('C4-03 UI shows actual initial omissions through query history without auth
     assert.equal(selected.transforms[0].rule, 'omit-runtime-noise-call');
     assert.equal((await navigation.openAddress(0x1004n, () => assert.fail('no rendered navigation authority'))).reason, 'address-not-in-selection');
     const view = createDecompilerProvenanceView(f.query, f.options);
-    const [controls, code, status, details, history] = view.root.children;
+    const [controls, code, status, details, history] = viewParts(view.root);
     const originalText = code.textContent;
     lookupControls(controls)[0].value = '0x1004'; await lookupControls(controls)[1].click();
     assert.match(status.textContent, /Initial-render omission history exists/);
@@ -316,7 +323,7 @@ test('C4-03 UI labels an actual removed statement with its old position and sele
     recoverExactStackReturn(producer.result);
     const f = await queryFixture(applyPhase8Projection(producer.result, analysis()));
     const view = createDecompilerProvenanceView(f.query, f.options);
-    const [controls, code, status, details, history] = view.root.children;
+    const [controls, code, status, details, history] = viewParts(view.root);
     const originalText = code.textContent;
     lookupControls(controls)[0].value = '0x7004';
     await lookupControls(controls)[1].click();
@@ -346,7 +353,7 @@ test('C4-03 UI exposes actual elided-origin history without selecting a guessed 
     result.rewriteProof = rewritten.proof;
     const f = await queryFixture(applyPhase8Projection(result, analysis()));
     const view = createDecompilerProvenanceView(f.query, f.options);
-    const [controls, code, status, details, history] = view.root.children;
+    const [controls, code, status, details, history] = viewParts(view.root);
     const originalText = code.textContent;
     lookupControls(controls)[0].value = '0x1008';
     await lookupControls(controls)[1].click();
@@ -375,7 +382,7 @@ test('C4-03 UI connects producer-bound history to the real rows and instruction 
     const f = await queryFixture(applyPhase8Projection(producer.enhanced, analysis()));
     const opened = [];
     const view = createDecompilerProvenanceView(f.query, { ...f.options, onNavigate:address => opened.push(address) });
-    const [controls, code, status, details, history] = view.root.children;
+    const [controls, code, status, details, history] = viewParts(view.root);
     const originalText = code.textContent;
     lookupControls(controls)[0].value = '0x1004';
     await lookupControls(controls)[1].click();
@@ -402,7 +409,7 @@ test('C4-03 history paging retains records after the first sixteen without chang
     result.rewriteProof = Array.from({ length:18 }, (_, valueId) => ({ ...rewritten.proof[0], valueId }));
     const f = await queryFixture(applyPhase8Projection(result, analysis()));
     const view = createDecompilerProvenanceView(f.query, f.options);
-    const [controls, code, , , history] = view.root.children;
+    const [controls, code, , , history] = viewParts(view.root);
     const originalText = code.textContent;
     lookupControls(controls)[0].value = '0x1008';
     await lookupControls(controls)[1].click();
@@ -415,7 +422,7 @@ test('C4-03 history paging retains records after the first sixteen without chang
     f.advance();
     await history.children.find(node => node.textContent === 'Next history').click();
     assert.equal(history.children.length, 0, 'paging revalidates the query snapshot too');
-    assert.match(view.root.children[2].textContent, /(?:stale-query-snapshot|The analysis changed\. Reopen the pseudocode\.)/);
+    assert.match(viewParts(view.root)[2].textContent, /(?:stale-query-snapshot|The analysis changed\. Reopen the pseudocode\.)/);
   } finally {
     if (previous === undefined) delete globalThis.document; else globalThis.document = previous;
   }
@@ -428,7 +435,7 @@ test('C4-03 product view preserves copied text and connects address lookup, line
     const f = await queryFixture();
     const opened = [];
     const view = createDecompilerProvenanceView(f.query, { ...f.options, onNavigate:address => opened.push(address) });
-    const [controls, code, status, details] = view.root.children;
+    const [controls, code, status, details] = viewParts(view.root);
     assert.equal(view.code, code);
     assert.equal(code.textContent, f.query.value.lines.map(line => '    '.repeat(line.indent) + line.text).join('\n'));
     const [input, find] = lookupControls(controls);
@@ -465,7 +472,7 @@ test('C4-03 product navigation retains full-width addresses and disables incompl
     const f = await queryFixture(result);
     const opened = [];
     const view = createDecompilerProvenanceView(f.query, { ...f.options, onNavigate:value => opened.push(value) });
-    const [controls, code, , details] = view.root.children;
+    const [controls, code, , details] = viewParts(view.root);
     lookupControls(controls)[0].value = '0x123456789ABCDEF0';
     await lookupControls(controls)[1].click();
     assert.equal(code.children[0].classList.contains('selected'), true);
@@ -476,11 +483,11 @@ test('C4-03 product navigation retains full-width addresses and disables incompl
     const incomplete = await queryFixture({ lines: [{ kind:'stmt', indent:1, text:'return value;' }] });
     const unavailable = createDecompilerProvenanceView(incomplete.query, incomplete.options);
     assert.equal(unavailable.navigation.available, false);
-    assert.equal(lookupControls(unavailable.root.children[0])[0].disabled, true);
-    assert.equal(lookupControls(unavailable.root.children[0])[1].disabled, true);
+    assert.equal(lookupControls(viewParts(unavailable.root)[0])[0].disabled, true);
+    assert.equal(lookupControls(viewParts(unavailable.root)[0])[1].disabled, true);
     assert.equal(unavailable.code.textContent, '    return value;');
-    assert.match(unavailable.root.children[2].textContent, /(?:line-to-instruction map|Line-to-instruction link)/i);
-    assert.equal(unavailable.root.children[2].attributes['data-reason'], 'missing-render-snapshot');
+    assert.match(viewParts(unavailable.root)[2].textContent, /(?:line-to-instruction map|Line-to-instruction link)/i);
+    assert.equal(viewParts(unavailable.root)[2].attributes['data-reason'], 'missing-render-snapshot');
   } finally {
     if (previous === undefined) delete globalThis.document; else globalThis.document = previous;
   }
@@ -497,7 +504,7 @@ test('C4-03 invalidating a visible selection also cancels its pending UI navigat
       currentSnapshot:() => pause ? new Promise(resolve => { pending = resolve; }) : f.api.snapshot(),
       onNavigate:address => opened.push(address),
     });
-    const [controls, code, , details] = view.root.children;
+    const [controls, code, , details] = viewParts(view.root);
     await code.children[1].click();
     pause = true;
     const move = details.children[0].click();
@@ -521,7 +528,7 @@ test('C4-03 every origin remains reachable beyond the first address page', async
     result.renderProvenance = buildRenderProvenance({ result, snapshotId:'many-origin-map' });
     const f = await queryFixture(result), opened = [];
     const view = createDecompilerProvenanceView(f.query, { ...f.options, onNavigate:address => opened.push(address) });
-    const [, code, , details] = view.root.children;
+    const [, code, , details] = viewParts(view.root);
     await code.children[0].click();
     assert.equal(details.children.filter(node => node.textContent.startsWith('0x')).length, 64);
     await details.children.find(node => node.textContent === 'Next addresses').click();
@@ -572,7 +579,7 @@ test('C4-03 legacy sheet reuses the shared query view and navigates without a pr
     const sheet = await showDecompilerProvenanceSheet(app, 0x1000n, { SheetClass:NavigationSheet });
     assert.equal(sheet.body.classList.contains('product-ui-ready'), true);
     const [toolbar, view] = sheet.body.children;
-    const [controls, code, status, details] = view.children;
+    const [controls, code, status, details] = viewParts(view);
     lookupControls(controls)[0].value = '0x100C';
     await lookupControls(controls)[1].click();
     assert.equal(code.children.filter(row => row.classList.contains('selected')).length, 2);

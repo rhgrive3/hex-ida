@@ -33,6 +33,11 @@ to its own upstream license terms:
    Paths:    third_party/rizin-sigdb/
    Upstream: https://github.com/rizinorg/sigdb
    License:  LGPL-3.0 (see third_party/rizin-sigdb/LICENSE)
+   Note:     third_party/rizin-sigdb/*.sig files are copyleft (LGPL-3.0) and
+             are isolated / opt-in only for separate external signature pack
+             builds (dist/hexsig-hub/). They must not be bundled into
+             proprietary All-Rights-Reserved builds without LGPL-3.0
+             compliance.
 
 7. Swift Demangle
    Paths:    third_party/swift-demangle/

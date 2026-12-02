@@ -14,7 +14,6 @@ import {
 } from './semantic-ir-v2-to-v1-memory.js';
 import { isCanonicalMemorySsaProducerArtifact } from '../memoryssa/build.js';
 import { isCanonicalSemanticSsaProducerArtifact } from '../ssa/build.js';
-import { deepFreeze } from '../../core/identity/index.js';
 import { createProjectionIrObserver, PROJECTION_LIMITS } from '../../core/identity/live-data.js';
 import { observedRangeAnnotationsMatch } from './legacy-value-ranges.js';
 
@@ -1085,14 +1084,10 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
   // `values` table and is read through the canonical `defUseFor(ir)` accessor.
   // Attaching a closure here made the projection an unserializable carrier of
   // runtime state (structuredClone threw DataCloneError).
-  // Freeze read-only compat provenance/id lookup maps before observation so
-  // repeated producer-local captures certify them once instead of rescanning.
-  // Keep projected.compat and derivedComparisonCarriers mutable for callers.
-  deepFreeze(projected.compat.semanticNodeToLegacyInstructionIds);
-  deepFreeze(projected.compat.semanticValueToLegacyValueId);
-  deepFreeze(projected.compat.ssaValueToLegacyValueId);
-  deepFreeze(projected.compat.origins);
-  if (projected.compat.memoryDefinitionById) deepFreeze(projected.compat.memoryDefinitionById);
+  // Do not deep-freeze the compat lookup maps here (#9860 did, as a speed-up):
+  // later render-provenance producers extend those maps, so a frozen map made
+  // every native producer-event binding `incomplete` and disabled the verified
+  // pseudocode-line <-> instruction map in the product.
   sealMemoryOperandTransitions(projected, memoryTransitions);
   sealStateTransitions(projected, stateObserver);
   sealConstantTransitions(projected, constantObserver);

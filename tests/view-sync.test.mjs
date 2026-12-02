@@ -102,7 +102,9 @@ test('without a verified map, sourceMap enables line selection and reverse addre
     const f = await queryOf({ lines:LINES });
     const selected = [];
     const view = createDecompilerProvenanceView(f.query, { currentSnapshot:f.currentSnapshot, onSelectAddress:(a) => selected.push(a), initialAddr:0x1008n });
-    const [controls, code, status, details] = view.root.children;
+    // Skip the optional preamble fold bar (it sits above the code) so the
+    // parts are selected by role, not by position.
+    const [controls, code, status, details] = view.root.children.filter((node) => node?.className !== 'ui-prelude-fold-bar');
     // The lookup lives in the toolbar's "More" menu; the view exposes it directly.
     const { input, button:find } = view.addressLookup;
     assert.ok(controls.children.length > 0);
@@ -132,7 +134,7 @@ test('without a verified map, sourceMap enables line selection and reverse addre
     ];
     const fClean = await queryOf({ lines:cleanLines });
     const cleanView = createDecompilerProvenanceView(fClean.query, { currentSnapshot:fClean.currentSnapshot, cleanView:true });
-    const [cControls, cCode] = cleanView.root.children;
+    const [cControls, cCode] = cleanView.root.children.filter((node) => node?.className !== 'ui-prelude-fold-bar');
     assert.ok(cControls.children.length > 0);
     cleanView.addressLookup.input.value = '0x2004';
     await cleanView.addressLookup.button.click();

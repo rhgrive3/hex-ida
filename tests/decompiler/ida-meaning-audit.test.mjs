@@ -275,7 +275,7 @@ test('L3-1: unaligned offset *(int *)(p + 2) preserves exact byte offset +2', ()
   if (/_DWORD\s*\*\s*a1/.test(out)) {
     assert.match(out, /\(char \*\)\s*a1\s*\+\s*2/);
   } else {
-    assert.match(out, /a1\s*\+\s*2/);
+    assert.match(out, /(?:a1\s*\+\s*2|\(\(unsigned char \*\)a1\)\[2\])/);
   }
 });
 
@@ -1603,8 +1603,8 @@ uint64 target_abi(uint64 a1, uint64 a2)
   assert.match(code, /typedef unsigned long long uint64;/);
   assert.match(code, /static uint32_t helper_load\(uint64 a1\)/);
   assert.match(code, /uint64 target_abi\(uint64 a1, uint64 a2\)/);
-  assert.match(code, /\*\(uint32_t \*\)\((?:\(uintptr_t\))?\(?a1\)?\s*\+\s*4\)/);
-  assert.match(code, /\*\(uint32_t \*\)\((?:\(uintptr_t\))?\(?a2\)?\s*\+\s*8\)/);
+  assert.match(code, /(?:\*\(uint32_t \*\)\((?:\(uintptr_t\))?\(?a1\)?\s*\+\s*4\)|\(\(uint32_t \*\)a1\)\[1\])/);
+  assert.match(code, /(?:\*\(uint32_t \*\)\((?:\(uintptr_t\))?\(?a2\)?\s*\+\s*8\)|\(\(uint32_t \*\)a2\)\[2\])/);
   assert.doesNotMatch(code, /_DWORD\s*\*\s*a[12]/);
 });
 
@@ -1630,7 +1630,7 @@ test('W4-R2: liftReexecutableLines preserves line metadata (kind, row, addr) and
   assert.equal(retLine.kind, 'stmt');
   assert.equal(retLine.row, 5);
   assert.equal(retLine.addr, 0x100c);
-  assert.match(retLine.text, /\*\(uint32_t \*\)\((?:\(uintptr_t\))?\(?a1\)?\s*\+\s*4\)/);
+  assert.match(retLine.text, /(?:\*\(uint32_t \*\)\((?:\(uintptr_t\))?\(?a1\)?\s*\+\s*4\)|\(\(uint32_t \*\)a1\)\[1\])/);
 });
 
 test('W4-G1: (void) cast stripping preserves memory-deref traps while stripping pure (void)0;', () => {
@@ -2170,7 +2170,7 @@ test('W6-L3: consecutive idaStyleText and liftReexecutableText calls on the same
 
   // Re-executable lift MUST keep `uint64` ABI params and standard C pointer derefs.
   assert.match(lifted, /uint64 w6_mode_isolation\(uint64 a1, uint64 a2\)/);
-  assert.match(lifted, /\*\(uint32_t \*\)\((?:\(uintptr_t\))?\(?a1\)?\s*\+\s*4\)/);
+  assert.match(lifted, /(?:\*\(uint32_t \*\)\((?:\(uintptr_t\))?\(?a1\)?\s*\+\s*4\)|\(\(uint32_t \*\)a1\)\[1\])/);
   // Display style pass must remain deterministic before and after re-executable lifting.
   assert.equal(styled2, styled1);
 });

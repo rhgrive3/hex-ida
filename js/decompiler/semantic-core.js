@@ -4447,9 +4447,13 @@ function emitBlockStatements(block, out, ctx, indent) {
     } else if (inst.op === OP.CALL) {
       const c = callRecord(inst, ctx);
       if (shouldFoldRuntimeCall(c.name, { expert: ctx.opts.expert })) {
-        const foldedDst = callResultValue(inst, ctx);
+        // Test the callee name first: only retain-style calls keep a copy, and
+        // resolving the result value for every folded call (release, etc.)
+        // changed the observable symbol-resolution sequence.
+        const keepsCopy = /^_?objc_(?:retain|retainAutoreleasedReturnValue|autoreleaseReturnValue|retainAutorelease|retainAutoreleaseReturnValue|unsafeClaimAutoreleasedReturnValue)$/.test(c.name);
+        const foldedDst = keepsCopy ? callResultValue(inst, ctx) : null;
         const foldedDstName = foldedDst ? ctx.materialNames.get(foldedDst.id) : null;
-        if (foldedDstName && /^_?objc_(?:retain|retainAutoreleasedReturnValue|autoreleaseReturnValue|retainAutorelease|retainAutoreleaseReturnValue|unsafeClaimAutoreleasedReturnValue)$/.test(c.name)) {
+        if (foldedDstName) {
           const arg0Val = c.args && c.args.length > 0 ? c.args[0] : null;
           if (arg0Val) {
             const arg0Text = renderValue(arg0Val, ctx, { preferExpr: true });

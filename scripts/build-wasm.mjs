@@ -469,6 +469,7 @@ function buildHexEngineUnified(tmpDir) {
     'cpp/src/decompiler/ida_expr_narrow.cpp',
     'cpp/src/decompiler/ida_expr_tidy.cpp',
     'cpp/src/decompiler/ida_stages_wasm.cpp',
+    'cpp/src/decompiler/arm64_ptr_array_pass.cpp',
   ]) {
     const srcAbs = path.join(ROOT, rel);
     if (!fs.existsSync(srcAbs)) continue;
@@ -513,6 +514,8 @@ function buildHexEngineUnified(tmpDir) {
     `-I${path.join(ROOT, 'cpp/include')}`,
     `-I${path.join(ROOT, 'cpp/src')}`,
     '-Wl,--no-entry',
+    '-Wl,--stack-first',
+    '-Wl,-z,stack-size=1048576',
     '-Wl,--max-memory=67108864',
     '-o',
     rawWasm,

@@ -88,16 +88,23 @@ static void collect_body_float_names(VolatileArena& a, const AVec<StyleRec>& bod
 }
 
 static Str rewrite_cmt_x2w(VolatileArena& a, Str cmt) {
-  // Match JS ida-expr-wasm-bridge.js: r.cmt.replace('// x', '// w')
-  int32_t pos = cmt.find_c("// x");
-  if (pos < 0) return cmt;
-  uint32_t p = static_cast<uint32_t>(pos);
-  char* buf = a.alloc_n<char>(cmt.n + 1u);
-  if (!buf) return cmt;
-  bytes_copy(buf, cmt.p, cmt.n);
-  buf[p + 3u] = 'w';
-  buf[cmt.n] = '\0';
-  return {buf, cmt.n};
+  // Only rewrite `// x<digit>` register comments (e.g. `// x0`), never `// xref` or `// xor`.
+  uint32_t off = 0u;
+  while (off + 4u < cmt.n) {
+    int32_t rel = cmt.slice(off, cmt.n).find_c("// x");
+    if (rel < 0) return cmt;
+    uint32_t p = off + static_cast<uint32_t>(rel);
+    if (p + 4u < cmt.n && is_digit(cmt.p[p + 4u])) {
+      char* buf = a.alloc_n<char>(cmt.n + 1u);
+      if (!buf) return cmt;
+      bytes_copy(buf, cmt.p, cmt.n);
+      buf[p + 3u] = 'w';
+      buf[cmt.n] = '\0';
+      return {buf, cmt.n};
+    }
+    off = p + 4u;
+  }
+  return cmt;
 }
 
 static bool is_uint64_param_type(Str t) {

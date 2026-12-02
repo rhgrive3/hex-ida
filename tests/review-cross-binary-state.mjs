@@ -212,7 +212,7 @@ function oneFunction(name,address=0x1000n){
   assert.ok(openStart>=0 && openEpochAt>openStart && openInvalidateAt>openEpochAt && openClearAt>openInvalidateAt && openStoreAt>openClearAt);
 
   const sliceStart=source.indexOf('  async selectSlice(');
-  const sliceAutosaveAt=source.indexOf('this.workspace?.autosave();',sliceStart);
+  const sliceAutosaveAt=source.indexOf('this.workspace?.autosave(',sliceStart);
   const sliceInvalidateAt=source.indexOf('this.workspace?.invalidate();',sliceAutosaveAt);
   const sliceClearAt=source.indexOf('this.activeProject=null;',sliceInvalidateAt);
   const sliceAbortAt=source.indexOf('this.noteAttachController?.abort();',sliceClearAt);

@@ -1459,6 +1459,465 @@ bool pass_structure_if_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRe
 }
 
 // ============================================================================
+// Pass 16b (Pattern A3): unconditional back-edge `L: <body> goto L;` -> `while (1) { <body> }`
+// ============================================================================
+static bool line_has_kw_semi(Str c, const char* kw, uint32_t kw_len) {
+  uint32_t p = 0u;
+  while (p + kw_len <= c.n) {
+    int32_t at = c.find_c(kw, p);
+    if (at < 0) return false;
+    uint32_t uat = static_cast<uint32_t>(at);
+    bool lb_ok = (uat == 0u || !is_word(c.p[uat - 1u]));
+    uint32_t q = uat + kw_len;
+    bool rb_ok = (q >= c.n || !is_word(c.p[q]));
+    if (lb_ok && rb_ok) {
+      while (q < c.n && is_ws(c.p[q])) ++q;
+      if (q < c.n && c.p[q] == ';') return true;
+    }
+    p = uat + kw_len;
+  }
+  return false;
+}
+
+static bool has_unscoped_break_or_continue(const WorkRec* rs, uint32_t start, uint32_t end) {
+  struct ScopeFrame {
+    uint8_t indent;
+    bool is_switch;
+  };
+  ScopeFrame stack[128];
+  uint32_t sp = 0u;
+  uint32_t loop_depth = 0u;
+  uint32_t switch_depth = 0u;
+
+  for (uint32_t k = start; k < end; ++k) {
+    if (rs[k].blank) continue;
+    uint8_t ind = rs[k].indent;
+    Str c = rs[k].code;
+    while (sp > 0u && ind <= stack[sp - 1u].indent) {
+      if (ind == stack[sp - 1u].indent && !c.empty() && c.p[0] == '}') {
+        if (stack[sp - 1u].is_switch) --switch_depth;
+        else --loop_depth;
+        --sp;
+        break;
+      }
+      if (is_label_code(c) || is_case_or_default_line(c)) break;
+      if (stack[sp - 1u].is_switch) --switch_depth;
+      else --loop_depth;
+      --sp;
+    }
+    if (loop_depth == 0u && switch_depth == 0u && line_has_kw_semi(c, "break", 5u)) {
+      return true;
+    }
+    if (loop_depth == 0u && line_has_kw_semi(c, "continue", 8u)) {
+      return true;
+    }
+    bool opens_loop = is_loop_open(c);
+    bool opens_switch = !opens_loop && starts_with_kw(c, "switch") && c.ends_with_c("{");
+    if (!opens_loop && !opens_switch) {
+      bool is_allman_sw = false;
+      bool is_allman_hdr = false;
+      if (starts_with_kw(c, "while") || starts_with_kw(c, "for") || c.eq_c("do")) {
+        is_allman_hdr = !c.ends_with_c("{") && !c.ends_with_c(";");
+      } else if (starts_with_kw(c, "switch")) {
+        is_allman_hdr = !c.ends_with_c("{") && !c.ends_with_c(";");
+        is_allman_sw = true;
+      }
+      uint32_t allman_brace_idx = 0u;
+      if (is_allman_hdr) {
+        uint32_t nk = k + 1u;
+        while (nk < end && rs[nk].blank) ++nk;
+        if (nk < end && rs[nk].indent == ind && rs[nk].code.eq_c("{")) {
+          opens_loop = !is_allman_sw;
+          opens_switch = is_allman_sw;
+          allman_brace_idx = nk;
+        }
+      }
+      if (opens_loop || opens_switch) {
+        if (sp >= 128u) return true; // conservative bail
+        stack[sp++] = {ind, opens_switch};
+        if (opens_switch) ++switch_depth;
+        else ++loop_depth;
+        if (allman_brace_idx > k) k = allman_brace_idx;
+        continue;
+      }
+    }
+    if (opens_loop || opens_switch) {
+      if (sp >= 128u) return true; // conservative bail
+      stack[sp++] = {ind, opens_switch};
+      if (opens_switch) ++switch_depth;
+      else ++loop_depth;
+    }
+  }
+  return false;
+}
+
+bool pass_structure_backedge_while_one(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out) {
+  struct RefInfo {
+    Str label;
+    uint32_t count = 0u;
+    uint32_t pos = 0u;
+  };
+  AVec<RefInfo> refs;
+
+  auto add_ref = [&](Str lb, uint32_t idx, uint32_t inc) {
+    for (uint32_t k = 0u; k < refs.len; ++k) {
+      if (refs[k].label.eq(lb)) {
+        refs[k].count += inc;
+        refs[k].pos = idx;
+        return;
+      }
+    }
+    refs.push(ctx.arena, {lb, inc, idx});
+  };
+
+  for (uint32_t i = 0u; i < rs.len; ++i) {
+    if (rs[i].blank) continue;
+    Str c = rs[i].code;
+    if (is_label_code(c)) continue;
+    if (c.find_c("goto") >= 0) {
+      uint32_t p = 0u;
+      while (p + 4u <= c.n) {
+        int32_t at = c.find_c("goto", p);
+        if (at < 0) break;
+        uint32_t uat = static_cast<uint32_t>(at);
+        bool lb_ok = (uat == 0u || !is_word(c.p[uat - 1u]));
+        uint32_t q = uat + 4u;
+        if (lb_ok && q < c.n && is_ws(c.p[q])) {
+          while (q < c.n && is_ws(c.p[q])) ++q;
+          if (q < c.n && is_ident_start(c.p[q])) {
+            uint32_t ls = q;
+            while (q < c.n && is_word(c.p[q])) ++q;
+            uint32_t le = q;
+            while (q < c.n && is_ws(c.p[q])) ++q;
+            if (q < c.n && c.p[q] == ';') {
+              add_ref(c.slice(ls, le), i, 1u);
+            }
+          }
+        }
+        p = uat + 4u;
+      }
+    }
+    if (c.find_c("&&") >= 0) {
+      uint32_t p = 0u;
+      while (p + 2u <= c.n) {
+        int32_t at = c.find_c("&&", p);
+        if (at < 0) break;
+        uint32_t q = static_cast<uint32_t>(at) + 2u;
+        while (q < c.n && is_ws(c.p[q])) ++q;
+        if (q < c.n && is_ident_start(c.p[q])) {
+          uint32_t ls = q;
+          while (q < c.n && is_word(c.p[q])) ++q;
+          add_ref(c.slice(ls, q), i, 2u);
+        }
+        p = static_cast<uint32_t>(at) + 2u;
+      }
+    }
+  }
+
+  for (uint32_t i = 0u; i < rs.len; ++i) {
+    if (rs[i].blank) continue;
+    Str lb = label_name_of(rs[i].code);
+    if (lb.empty()) continue;
+
+    // (a) Strictly single reference (`ref_count == 1`)
+    const RefInfo* ri = nullptr;
+    for (uint32_t k = 0u; k < refs.len; ++k) {
+      if (refs[k].label.eq(lb)) { ri = &refs[k]; break; }
+    }
+    if (!ri || ri->count != 1u || ri->pos <= i) continue;
+    uint32_t g_idx = ri->pos;
+
+    Str gt_lbl;
+    if (!match_goto_stmt(rs[g_idx].code, &gt_lbl) || !gt_lbl.eq(lb)) continue;
+
+    // (b) Exact indent match between label and `goto lbl;` (also allowing top-level flush-left label at indent 0 with `goto` at `ctx.min_ind`)
+    uint8_t lbl_ind = rs[i].indent;
+    uint8_t goto_ind = rs[g_idx].indent;
+    if (!(lbl_ind == goto_ind || (lbl_ind == 0u && goto_ind == ctx.min_ind))) continue;
+    uint8_t loop_ind = goto_ind;
+
+    // (c) Neither the label `i` nor `goto lbl;` (`g_idx`) may be preceded by a braceless control statement
+    if (is_preceded_by_braceless_parent(rs.data, i)) continue;
+    {
+      int32_t prev_lbl = static_cast<int32_t>(i) - 1;
+      while (prev_lbl >= 0 && rs[static_cast<uint32_t>(prev_lbl)].blank) --prev_lbl;
+      if (prev_lbl >= 0 && is_braceless_ctrl(rs[static_cast<uint32_t>(prev_lbl)].code)) continue;
+    }
+    if (is_preceded_by_braceless_parent(rs.data, g_idx)) continue;
+    int32_t prev_nb = static_cast<int32_t>(g_idx) - 1;
+    while (prev_nb > static_cast<int32_t>(i) && rs[static_cast<uint32_t>(prev_nb)].blank) --prev_nb;
+    if (prev_nb <= static_cast<int32_t>(i)) continue; // empty body
+    if (is_braceless_ctrl(rs[static_cast<uint32_t>(prev_nb)].code)) continue;
+
+    // Verify intermediate lines: indent >= loop_ind, balanced braces (never negative even mid-line), no top-level `}` / `case` / `default` / decl
+    bool ok = true;
+    int32_t brace_depth = 0;
+    for (uint32_t k = i + 1u; k < g_idx; ++k) {
+      if (rs[k].blank) continue;
+      if (rs[k].indent < loop_ind) { ok = false; break; }
+      Str kc = rs[k].code;
+      if (rs[k].indent == loop_ind && brace_depth == 0) {
+        if ((!kc.empty() && kc.p[0] == '}') ||
+            is_case_or_default_line(kc) ||
+            is_simple_decl_code(kc)) {
+          ok = false;
+          break;
+        }
+      }
+      for (uint32_t ci = 0u; ci < kc.n; ++ci) {
+        if (kc.p[ci] == '{') {
+          ++brace_depth;
+        } else if (kc.p[ci] == '}') {
+          --brace_depth;
+          if (brace_depth < 0) { ok = false; break; }
+        }
+      }
+      if (!ok) break;
+    }
+    if (!ok || brace_depth != 0) continue;
+
+    // (d) No raw `break;` / `continue;` outside inner loop / switch
+    if (has_unscoped_break_or_continue(rs.data, i + 1u, g_idx)) continue;
+
+    out.reserve(ctx.arena, rs.len + 1u);
+    for (uint32_t k = 0u; k < i; ++k) out.push(ctx.arena, rs[k]);
+    out.push(ctx.arena, make_synth_rec(rs[i].orig_idx, loop_ind, str_c("while (1) {"), -1, HEX_STRUCT_KIND_CTRL, false));
+    for (uint32_t k = i + 1u; k < g_idx; ++k) {
+      const WorkRec& x = rs[k];
+      out.push(ctx.arena, x.blank ? x : clone_rec_indent(x, static_cast<uint8_t>(x.indent + 1u)));
+    }
+    out.push(ctx.arena, make_synth_rec(rs[g_idx].orig_idx, loop_ind, str_c("}"), -1, HEX_STRUCT_KIND_CTRL, true));
+    for (uint32_t k = g_idx + 1u; k < rs.len; ++k) out.push(ctx.arena, rs[k]);
+    return true;
+  }
+
+  return false;
+}
+
+static bool has_trailing_else_after(const WorkRec* rs, uint32_t len, uint32_t end_idx, uint8_t ind) {
+  uint32_t j = end_idx + 1u;
+  while (j < len && rs[j].blank) ++j;
+  if (j >= len || rs[j].indent != ind) return false;
+  Str c = rs[j].code;
+  if (c.starts_with_c("else") && (c.n == 4u || !is_word(c.p[4]))) return true;
+  if (c.starts_with_c("}")) {
+    Str rest = c.slice(1u, c.n).trim();
+    if (rest.starts_with_c("else") && (rest.n == 4u || !is_word(rest.p[4]))) return true;
+  }
+  return false;
+}
+
+// Pass 16c: Conditional back-edge `L: <body> if (cond) goto L;` (Form 1/2/3) -> `do { <body> } while (cond);`
+static bool pass_structure_backedge_do_while(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out) {
+  static constexpr uint32_t kMaxLoopSpan = 256u;
+  struct RefInfo {
+    Str label;
+    uint32_t count = 0u;
+    uint32_t min_pos = 0u;
+    uint32_t max_pos = 0u;
+    bool has_addr = false;
+  };
+  AVec<RefInfo> refs;
+
+  auto add_ref = [&](Str lb, uint32_t idx, uint32_t inc, bool is_addr) -> bool {
+    for (uint32_t k = 0u; k < refs.len; ++k) {
+      if (refs[k].label.eq(lb)) {
+        refs[k].count += inc;
+        if (idx < refs[k].min_pos) refs[k].min_pos = idx;
+        if (idx > refs[k].max_pos) refs[k].max_pos = idx;
+        if (is_addr) refs[k].has_addr = true;
+        return true;
+      }
+    }
+    return refs.push(ctx.arena, {lb, inc, idx, idx, is_addr});
+  };
+
+  for (uint32_t i = 0u; i < rs.len; ++i) {
+    if (rs[i].blank) continue;
+    Str c = rs[i].code;
+    if (is_label_code(c)) continue;
+    if (c.find_c("goto") >= 0) {
+      uint32_t p = 0u;
+      while (p + 4u <= c.n) {
+        int32_t at = c.find_c("goto", p);
+        if (at < 0) break;
+        uint32_t uat = static_cast<uint32_t>(at);
+        bool lb_ok = (uat == 0u || !is_word(c.p[uat - 1u]));
+        uint32_t q = uat + 4u;
+        if (lb_ok && q < c.n && is_ws(c.p[q])) {
+          while (q < c.n && is_ws(c.p[q])) ++q;
+          if (q < c.n && is_ident_start(c.p[q])) {
+            uint32_t ls = q;
+            while (q < c.n && is_word(c.p[q])) ++q;
+            uint32_t le = q;
+            while (q < c.n && is_ws(c.p[q])) ++q;
+            if (q < c.n && c.p[q] == ';') {
+              if (!add_ref(c.slice(ls, le), i, 1u, false)) return false;
+            }
+          }
+        }
+        p = uat + 4u;
+      }
+    }
+    if (c.find_c("&&") >= 0) {
+      uint32_t p = 0u;
+      while (p + 2u <= c.n) {
+        int32_t at = c.find_c("&&", p);
+        if (at < 0) break;
+        uint32_t q = static_cast<uint32_t>(at) + 2u;
+        while (q < c.n && is_ws(c.p[q])) ++q;
+        if (q < c.n && is_ident_start(c.p[q])) {
+          uint32_t ls = q;
+          while (q < c.n && is_word(c.p[q])) ++q;
+          if (!add_ref(c.slice(ls, q), i, 2u, true)) return false;
+        }
+        p = static_cast<uint32_t>(at) + 2u;
+      }
+    }
+  }
+  if (ctx.arena.oom) return false;
+
+  auto find_ref = [&](Str lb) -> const RefInfo* {
+    for (uint32_t k = 0u; k < refs.len; ++k) {
+      if (refs[k].label.eq(lb)) return &refs[k];
+    }
+    return nullptr;
+  };
+
+  for (uint32_t i = 0u; i + 1u < rs.len; ++i) {
+    if (rs[i].blank) continue;
+    Str lb = label_name_of(rs[i].code);
+    if (lb.empty()) continue;
+
+    // Strictly single reference (`refs[L].count == 1`), zero `&&L` computed-goto refs
+    const RefInfo* ri = find_ref(lb);
+    if (!ri || ri->count != 1u || ri->has_addr || ri->max_pos <= i) continue;
+    uint32_t g_idx = ri->max_pos;
+
+    // Match Form 1 (`if (cond) goto L;`), Form 2 (`if (cond)\n goto L;`), or Form 3 (`if (cond) {\n goto L;\n}`)
+    uint32_t if_idx = 0u;
+    uint32_t end_idx = 0u;
+    IfJumpMatch m{};
+    bool matched = false;
+    if (match_if_goto(rs.data, rs.len, g_idx, rs[g_idx].indent, &m) &&
+        m.target.eq(lb) && m.end_idx == g_idx) {
+      if_idx = g_idx;
+      end_idx = m.end_idx;
+      matched = true;
+    } else {
+      Str gt_lbl;
+      if (match_goto_stmt(rs[g_idx].code, &gt_lbl) && gt_lbl.eq(lb)) {
+        int32_t cand = static_cast<int32_t>(g_idx) - 1;
+        while (cand > static_cast<int32_t>(i) && rs[static_cast<uint32_t>(cand)].blank) --cand;
+        if (cand > static_cast<int32_t>(i)) {
+          uint32_t ucand = static_cast<uint32_t>(cand);
+          if (match_if_goto(rs.data, rs.len, ucand, rs[ucand].indent, &m) &&
+              m.target.eq(lb) && m.end_idx >= g_idx && m.end_idx < rs.len) {
+            if_idx = ucand;
+            end_idx = m.end_idx;
+            matched = true;
+          }
+        }
+      }
+    }
+    if (!matched || if_idx <= i || end_idx - i > kMaxLoopSpan) continue;
+
+    // Reject `if_idx` starting with `else` / `} else`
+    Str if_code = rs[if_idx].code;
+    if (if_code.starts_with_c("else") || if_code.starts_with_c("}")) continue;
+
+    // Exact indent match (also allowing flush-left label at indent 0 with `if` at `ctx.min_ind`)
+    uint8_t lbl_ind = rs[i].indent;
+    uint8_t loop_ind = rs[if_idx].indent;
+    if (!(lbl_ind == loop_ind || (lbl_ind == 0u && loop_ind == ctx.min_ind))) continue;
+
+    // Reject trailing `else` / `} else` after `end_idx` on ALL 3 forms (explicitly including Form 3)
+    if (has_trailing_else_after(rs.data, rs.len, end_idx, loop_ind)) continue;
+
+    // Reject braceless control parent on BOTH `label_idx` (`i`) and `if_idx`, and reject empty body
+    if (is_preceded_by_braceless_parent(rs.data, i)) continue;
+    {
+      int32_t prev_lbl = static_cast<int32_t>(i) - 1;
+      while (prev_lbl >= 0 && rs[static_cast<uint32_t>(prev_lbl)].blank) --prev_lbl;
+      if (prev_lbl >= 0 && is_braceless_ctrl(rs[static_cast<uint32_t>(prev_lbl)].code)) continue;
+    }
+    if (is_preceded_by_braceless_parent(rs.data, if_idx)) continue;
+    int32_t prev_nb = static_cast<int32_t>(if_idx) - 1;
+    while (prev_nb > static_cast<int32_t>(i) && rs[static_cast<uint32_t>(prev_nb)].blank) --prev_nb;
+    if (prev_nb <= static_cast<int32_t>(i)) continue; // empty body
+    if (is_braceless_ctrl(rs[static_cast<uint32_t>(prev_nb)].code)) continue;
+
+    // Verify body [i + 1, if_idx): indent >= loop_ind, mid-line brace_depth >= 0, final == 0,
+    // no top-level `}` / `case` / `default` / decl, no inner label referenced from outside [i, end_idx]
+    bool ok = true;
+    int32_t brace_depth = 0;
+    for (uint32_t k = i + 1u; k < if_idx; ++k) {
+      if (rs[k].blank) continue;
+      if (rs[k].indent < loop_ind) { ok = false; break; }
+      Str kc = rs[k].code;
+      if (rs[k].indent == loop_ind && brace_depth == 0) {
+        if ((!kc.empty() && kc.p[0] == '}') ||
+            is_case_or_default_line(kc) ||
+            is_simple_decl_code(kc)) {
+          ok = false;
+          break;
+        }
+      }
+      Str inner_lb = label_name_of(kc);
+      if (!inner_lb.empty()) {
+        const RefInfo* iri = find_ref(inner_lb);
+        if (iri && (iri->has_addr || iri->min_pos < i || iri->max_pos > end_idx)) {
+          ok = false;
+          break;
+        }
+      }
+      for (uint32_t ci = 0u; ci < kc.n; ++ci) {
+        if (kc.p[ci] == '{') {
+          ++brace_depth;
+        } else if (kc.p[ci] == '}') {
+          --brace_depth;
+          if (brace_depth < 0) { ok = false; break; }
+        }
+      }
+      if (!ok) break;
+    }
+    if (!ok || brace_depth != 0) continue;
+
+    // No raw `break;` / `continue;` outside inner loop / switch
+    if (has_unscoped_break_or_continue(rs.data, i + 1u, if_idx)) continue;
+
+    StrBuf tail_buf;
+    tail_buf.push_c(ctx.arena, "} while (");
+    tail_buf.push_str(ctx.arena, m.cond);
+    tail_buf.push_c(ctx.arena, ");");
+    if (ctx.arena.oom) return false;
+
+    if (!out.reserve(ctx.arena, rs.len + 1u)) return false;
+    for (uint32_t k = 0u; k < i; ++k) {
+      if (!out.push(ctx.arena, rs[k])) return false;
+    }
+    if (!out.push(ctx.arena, make_synth_rec(rs[i].orig_idx, loop_ind, str_c("do {"), -1, HEX_STRUCT_KIND_CTRL, false))) {
+      return false;
+    }
+    for (uint32_t k = i + 1u; k < if_idx; ++k) {
+      const WorkRec& x = rs[k];
+      if (!out.push(ctx.arena, x.blank ? x : clone_rec_indent(x, static_cast<uint8_t>(x.indent + 1u)))) {
+        return false;
+      }
+    }
+    if (!out.push(ctx.arena, make_synth_rec(rs[if_idx].orig_idx, loop_ind, tail_buf.view(), m.lits_idx, HEX_STRUCT_KIND_CTRL, false))) {
+      return false;
+    }
+    for (uint32_t k = end_idx + 1u; k < rs.len; ++k) {
+      if (!out.push(ctx.arena, rs[k])) return false;
+    }
+    return !ctx.arena.oom;
+  }
+
+  return false;
+}
+
+// ============================================================================
 // Pass 17 (3e-1): merge consecutive `if (c1) { J; } if (c2) { J; }`
 // ============================================================================
 bool pass_merge_consecutive_if_jump(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out) {
@@ -3843,6 +4302,8 @@ int32_t hex_struct_loops(struct HexStructFuncArgs* args) {
     run_pass(!ctx.skip_flatten_else && flags.has_else,                hex_struct::pass_flatten_early_return_else);
     run_pass(flags.has_goto && flags.has_label,                       hex_struct::pass_backward_goto_to_loop);
     run_pass(flags.has_goto && flags.has_label,                       hex_struct::pass_structure_if_goto);
+    run_pass(flags.has_goto && flags.has_label,                       hex_struct::pass_structure_backedge_while_one);
+    run_pass(flags.has_goto && flags.has_label && flags.has_if,       hex_struct::pass_structure_backedge_do_while);
     run_pass(flags.has_if,                                            hex_struct::pass_merge_consecutive_if_jump);
     run_pass(flags.has_goto && flags.has_label,                       hex_struct::pass_inline_return_goto);
     run_pass(flags.has_goto && flags.has_label,                       hex_struct::pass_move_single_ref_return_block);

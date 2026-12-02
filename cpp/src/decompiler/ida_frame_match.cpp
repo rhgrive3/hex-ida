@@ -1128,6 +1128,7 @@ bool matches_scaled_idx(Str expr, uint32_t w) {
 
 bool is_void_mem_fn(Str fn) {
   return fn.eq_c("memcpy") || fn.eq_c("memmove") || fn.eq_c("memset") || fn.eq_c("memcmp") ||
+         fn.eq_c("__memcpy_chk") || fn.eq_c("__memmove_chk") || fn.eq_c("__memset_chk") ||
          fn.eq_c("bzero") || fn.eq_c("bcopy") || fn.eq_c("setsockopt") || fn.eq_c("getsockopt");
 }
 
@@ -1135,8 +1136,8 @@ bool is_byte_oriented_fn(Str fn) {
   if (is_void_mem_fn(fn)) return true;
   static const char* const kFns[] = {
     "memchr",
-    "strncpy", "strcpy", "strlen", "strcmp", "strncmp", "strcat", "strncat", "strchr", "strrchr", "strstr",
-    "snprintf", "sprintf", "vsnprintf", "vsprintf", "sscanf", "fgets", "fputs", "puts",
+    "strncpy", "__strncpy_chk", "strcpy", "strlen", "strcmp", "strncmp", "strcat", "strncat", "strchr", "strrchr", "strstr",
+    "snprintf", "__snprintf_chk", "sprintf", "vsnprintf", "vsprintf", "sscanf", "fgets", "fputs", "puts",
     "read", "write", "pread", "pwrite", "fread", "fwrite",
     "printf", "__printf_chk", "fprintf",
     "stat", "lstat", "fstat", "open", "fopen",
@@ -1212,6 +1213,8 @@ static bool is_arg_idx_allowed_byte(Str fn, uint32_t a) {
   if (fn.eq_c("vsprintf")) return a == 0u || a == 1u;
   if (fn.eq_c("vsnprintf")) return a == 0u || a == 2u;
   if (fn.eq_c("fprintf")) return a == 1u;
+  if (fn.eq_c("__memcpy_chk") || fn.eq_c("__memmove_chk") || fn.eq_c("__strncpy_chk")) return a == 0u || a == 1u;
+  if (fn.eq_c("__memset_chk") || fn.eq_c("__snprintf_chk")) return a == 0u;
   return true;
 }
 
@@ -1349,6 +1352,8 @@ uint32_t get_bounded_call_arg_size(VolatileArena& /*a*/, Str fn_name, const AVec
     return 0u;
   }
   if (fn_name.eq_c("clock_gettime") && arg_idx == 1u) return 16u;
+  if (fn_name.eq_c("nanosleep") && (arg_idx == 0u || arg_idx == 1u)) return 16u;
+  if (fn_name.eq_c("posix_memalign") && arg_idx == 0u) return 8u;
   if (fn_name.eq_c("bzero") && arg_idx == 0u) return size_of(1u);
   if (fn_name.eq_c("bcopy") && (arg_idx == 0u || arg_idx == 1u)) return size_of(2u);
   if ((fn_name.eq_c("memcmp") || fn_name.eq_c("strncmp")) && (arg_idx == 0u || arg_idx == 1u)) return size_of(2u);
@@ -1356,7 +1361,7 @@ uint32_t get_bounded_call_arg_size(VolatileArena& /*a*/, Str fn_name, const AVec
        fn_name.eq_c("send") || fn_name.eq_c("recv") || fn_name.eq_c("sendto") || fn_name.eq_c("recvfrom")) && arg_idx == 1u) {
     return size_of(2u);
   }
-  if ((fn_name.eq_c("snprintf") || fn_name.eq_c("vsnprintf")) && arg_idx == 0u) return size_of(1u);
+  if ((fn_name.eq_c("snprintf") || fn_name.eq_c("vsnprintf") || fn_name.eq_c("__snprintf_chk")) && arg_idx == 0u) return size_of(1u);
   if (fn_name.eq_c("setsockopt") && arg_idx == 3u) return size_of(4u);
   if ((fn_name.eq_c("bind") || fn_name.eq_c("connect")) && arg_idx == 1u) return size_of(2u);
   if ((fn_name.eq_c("fread") || fn_name.eq_c("fwrite")) && arg_idx == 0u) {
@@ -1367,12 +1372,13 @@ uint32_t get_bounded_call_arg_size(VolatileArena& /*a*/, Str fn_name, const AVec
     }
     return 0u;
   }
-  if (fn_name.eq_c("memcpy") || fn_name.eq_c("memmove") || fn_name.eq_c("strncpy")) {
+  if (fn_name.eq_c("memcpy") || fn_name.eq_c("memmove") || fn_name.eq_c("strncpy") ||
+      fn_name.eq_c("__memcpy_chk") || fn_name.eq_c("__memmove_chk") || fn_name.eq_c("__strncpy_chk")) {
     if (arg_idx == 1u) return size_of(2u);
     if (arg_idx == 0u && ret_dead) return size_of(2u);
     return 0u;
   }
-  if (fn_name.eq_c("memset") && arg_idx == 0u && ret_dead) return size_of(2u);
+  if ((fn_name.eq_c("memset") || fn_name.eq_c("__memset_chk")) && arg_idx == 0u && ret_dead) return size_of(2u);
   if (fn_name.eq_c("fgets") && arg_idx == 0u && ret_dead) return size_of(1u);
   // Format-string driven out-params: sscanf / scanf / fscanf
   if ((fn_name.eq_c("sscanf") || fn_name.eq_c("__isoc99_sscanf") ||

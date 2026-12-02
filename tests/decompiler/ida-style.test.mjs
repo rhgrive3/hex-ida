@@ -640,7 +640,9 @@ int mix(uint64 a1, uint64 a2)
 }`);
   assert.match(out, /\(unsigned __int128\)0x100000001ULL << 64/, 'the shift must stay 128 bits wide');
   // the 64-bit product is shifted before it is cut to 32 bits
-  assert.match(out, /\(?\(unsigned __int64\)a1 \* [^;]*\)? >> 35/);
+  // (`a * b >> 35` already parses as `(a * b) >> 35`; redundant parentheses
+  // may be dropped by the noise pass.)
+  assert.match(out, /\(\(unsigned __int64\)a1 \* [^;]*\) >> 35|\(\(unsigned __int64\)a1 \* [^;>()]* >> 35\)/);
 });
 
 test('a reused register becomes one variable per value', () => {
@@ -729,7 +731,7 @@ test('liftReexecutableText merges parameter copies, renames locals, and preserve
   assert.match(code, /^\s*uint32_t v1; \/\/ x8$/m);
   // Standard C pointer casts preserved (redundant LP64 (uintptr_t) on uint64 stripped); no IDA-only types
   assert.match(code, /\*\(uint32_t \*\)(?:\(uintptr_t\))?a1/);
-  assert.match(code, /\*\(uint64 \*\)\((?:\(uintptr_t\))?a1 \+ 8\)/);
+  assert.match(code, /(?:\*\(uint64 \*\)\((?:\(uintptr_t\))?a1 \+ 8\)|\(\(uint64 \*\)a1\)\[1\])/);
   assert.doesNotMatch(code, /_DWORD|_QWORD|__int64|unsigned __int8/);
 });
 
@@ -767,7 +769,7 @@ uint64 main_fn(uint64 a1)
   assert.match(code, /^#ifndef __HEX_UNUSED$/m);
   assert.match(code, /^static uint64 global_flag = 0ULL;$/m);
   assert.match(code, /^uint64 main_fn\(uint64 a1\)$/m);
-  assert.match(code, /(?:\(uint64\))?\(uintptr_t\)malloc\(\(size_t\)a1\)/);
+  assert.match(code, /(?:\(uint64\))?\(uintptr_t\)malloc\((?:\(size_t\))?a1\)/);
   assert.doesNotMatch(code, /helper functions shown on their own pages/);
   assert.doesNotMatch(code, /vaddq_u32|vaddvq_u32/);
   assert.doesNotMatch(code, /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m);

@@ -1,0 +1,326 @@
+#!/usr/bin/env node
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CPP_SRC_DIR = path.join(ROOT, 'cpp', 'src');
+const CPP_INC_DIR = path.join(ROOT, 'cpp', 'include');
+const CPP_TESTS_DIR = path.join(ROOT, 'cpp', 'tests');
+
+function parseArgs(argv) {
+  let filter = null;
+  let jobs = Math.max(1, Math.min(os.cpus().length || 4, 8));
+  let timeoutMs = 60_000;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--filter' && argv[i + 1]) {
+      filter = argv[++i];
+    } else if (arg === '--jobs' && argv[i + 1]) {
+      const n = Number.parseInt(argv[++i], 10);
+      if (Number.isFinite(n) && n >= 1) jobs = n;
+    } else if (arg === '--timeout-ms' && argv[i + 1]) {
+      const n = Number.parseInt(argv[++i], 10);
+      if (Number.isFinite(n) && n >= 1000) timeoutMs = n;
+    }
+  }
+  return { filter, jobs, timeoutMs };
+}
+
+function resolveCompiler() {
+  const candidates = process.env.CXX ? [process.env.CXX] : ['clang++', 'g++'];
+  for (const bin of candidates) {
+    const res = spawnSync(bin, ['--version'], { stdio: 'ignore' });
+    if (!res.error && res.status === 0) return bin;
+  }
+  throw new Error(`No C++20 compiler found (tried: ${candidates.join(', ')})`);
+}
+
+function walkCppFiles(dir, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkCppFiles(full, out);
+    } else if (entry.isFile() && entry.name.endsWith('.cpp')) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function isNativeLibrarySource(filePath) {
+  const base = path.basename(filePath);
+  // Exclude WASM-only entrypoints (*_wasm.cpp) and 32-bit WASM alignas(4) IDA ABI units (ida_*.cpp).
+  if (base.endsWith('_wasm.cpp')) return false;
+  if (base.startsWith('ida_')) return false;
+  return true;
+}
+
+function createWorkDir() {
+  const runId = `run-${process.pid}-${Date.now()}`;
+  const cacheBase = path.join(ROOT, '.cache', 'cpp-native-tests');
+  try {
+    fs.mkdirSync(cacheBase, { recursive: true });
+    const dir = path.join(cacheBase, runId);
+    fs.mkdirSync(dir, { recursive: true });
+    return { dir, cacheBase, createdInCache: true };
+  } catch {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-cpp-native-'));
+    return { dir, cacheBase: null, createdInCache: false };
+  }
+}
+
+function cleanupWorkDir(work) {
+  if (!work) return;
+  try {
+    fs.rmSync(work.dir, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup errors
+  }
+  if (work.createdInCache && work.cacheBase) {
+    try {
+      const remaining = fs.readdirSync(work.cacheBase);
+      if (remaining.length === 0) fs.rmdirSync(work.cacheBase);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function execAsync(cmd, args, opts = {}) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const child = spawn(cmd, args, {
+      cwd: opts.cwd ?? ROOT,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+
+    let timer = null;
+    if (opts.timeoutMs) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        child.kill('SIGKILL');
+      }, opts.timeoutMs);
+    }
+
+    child.on('error', (err) => {
+      if (timer) clearTimeout(timer);
+      resolve({
+        code: null,
+        signal: null,
+        timedOut,
+        error: err,
+        stdout,
+        stderr,
+        durationMs: Date.now() - started,
+      });
+    });
+
+    child.on('close', (code, signal) => {
+      if (timer) clearTimeout(timer);
+      resolve({
+        code,
+        signal,
+        timedOut,
+        error: null,
+        stdout,
+        stderr,
+        durationMs: Date.now() - started,
+      });
+    });
+  });
+}
+
+async function mapPool(items, concurrency, fn) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  async function worker() {
+    while (true) {
+      const idx = nextIndex++;
+      if (idx >= items.length) return;
+      results[idx] = await fn(items[idx], idx);
+    }
+  }
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => worker());
+  await Promise.all(workers);
+  return results;
+}
+
+function formatSnippet(text, maxLines = 10) {
+  const lines = text.trim().split(/\r?\n/).filter(Boolean);
+  if (lines.length === 0) return '';
+  const shown = lines.slice(0, maxLines).map((l) => `    ${l}`);
+  if (lines.length > maxLines) {
+    shown.push(`    ... (${lines.length - maxLines} more lines)`);
+  }
+  return shown.join('\n');
+}
+
+async function main() {
+  const startedAll = Date.now();
+  const { filter, jobs, timeoutMs } = parseArgs(process.argv.slice(2));
+  const cxx = resolveCompiler();
+  const commonFlags = ['-std=c++20', '-O1', `-I${CPP_INC_DIR}`, `-I${CPP_SRC_DIR}`];
+
+  const allTests = fs.readdirSync(CPP_TESTS_DIR)
+    .filter((name) => name.endsWith('_native.cpp'))
+    .sort()
+    .map((name) => path.join(CPP_TESTS_DIR, name));
+
+  const selectedTests = filter
+    ? allTests.filter((t) => path.basename(t).includes(filter))
+    : allTests;
+
+  if (selectedTests.length === 0) {
+    console.error(`No *_native.cpp tests matched${filter ? ` filter "${filter}"` : ''}.`);
+    process.exit(1);
+  }
+
+  const libSources = walkCppFiles(CPP_SRC_DIR)
+    .filter(isNativeLibrarySource)
+    .sort();
+
+  const work = createWorkDir();
+  const onSignal = (sig) => {
+    cleanupWorkDir(work);
+    process.exit(sig === 'SIGINT' ? 130 : 143);
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+
+  try {
+    console.log(`[cpp-native] Compiler: ${cxx} | Jobs: ${jobs} | Library units: ${libSources.length} | Tests: ${selectedTests.length}`);
+
+    // 1. Compile shared native library objects in parallel.
+    const objDir = path.join(work.dir, 'obj');
+    const binDir = path.join(work.dir, 'bin');
+    fs.mkdirSync(objDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+
+    const compileResults = await mapPool(libSources, jobs, async (srcPath, idx) => {
+      const rel = path.relative(CPP_SRC_DIR, srcPath).replace(/[\\/]/g, '__');
+      const objPath = path.join(objDir, `${idx}_${rel}.o`);
+      const res = await execAsync(cxx, [...commonFlags, '-c', srcPath, '-o', objPath]);
+      return { srcPath, objPath, res };
+    });
+
+    const libFailures = compileResults.filter((r) => r.res.code !== 0);
+    if (libFailures.length > 0) {
+      console.error(`[cpp-native] Library compilation failed (${libFailures.length}/${libSources.length}):`);
+      for (const fail of libFailures) {
+        console.error(`  [LIB_FAIL] ${path.relative(ROOT, fail.srcPath)}`);
+        const snippet = formatSnippet(fail.res.stderr || fail.res.stdout);
+        if (snippet) console.error(snippet);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    // 2. Archive shared static library.
+    const libArchive = path.join(work.dir, 'libhex_native.a');
+    const objPaths = compileResults.map((r) => r.objPath);
+    const arRes = await execAsync('ar', ['rcs', libArchive, ...objPaths]);
+    if (arRes.code !== 0) {
+      console.error('[cpp-native] Failed to archive libhex_native.a:');
+      console.error(formatSnippet(arRes.stderr || arRes.stdout));
+      process.exitCode = 1;
+      return;
+    }
+
+    // 3. Build and run all native test binaries in parallel.
+    const testResults = await mapPool(selectedTests, jobs, async (testPath) => {
+      const name = path.basename(testPath, '.cpp');
+      const binPath = path.join(binDir, name);
+
+      const buildRes = await execAsync(cxx, [...commonFlags, testPath, libArchive, '-o', binPath]);
+      if (buildRes.code !== 0) {
+        return {
+          name,
+          status: 'COMPILE_FAIL',
+          detail: `exit=${buildRes.code}`,
+          durationMs: buildRes.durationMs,
+          output: buildRes.stderr || buildRes.stdout,
+        };
+      }
+
+      const runRes = await execAsync(binPath, [], { cwd: ROOT, timeoutMs });
+      if (runRes.error) {
+        return {
+          name,
+          status: 'RUN_FAIL',
+          detail: runRes.error.message,
+          durationMs: runRes.durationMs,
+          output: runRes.stderr || runRes.stdout,
+        };
+      }
+      if (runRes.timedOut) {
+        return {
+          name,
+          status: 'TIMEOUT',
+          detail: `>${timeoutMs}ms`,
+          durationMs: runRes.durationMs,
+          output: runRes.stderr || runRes.stdout,
+        };
+      }
+      if (runRes.code !== 0) {
+        const detail = runRes.signal ? `signal=${runRes.signal}` : `exit=${runRes.code}`;
+        return {
+          name,
+          status: 'RUN_FAIL',
+          detail,
+          durationMs: runRes.durationMs,
+          output: `${runRes.stderr}\n${runRes.stdout}`.trim(),
+        };
+      }
+
+      return {
+        name,
+        status: 'PASS',
+        detail: '',
+        durationMs: runRes.durationMs,
+        output: '',
+      };
+    });
+
+    // 4. Print deterministic summary.
+    let passCount = 0;
+    let failCount = 0;
+    for (const r of testResults) {
+      if (r.status === 'PASS') {
+        passCount++;
+        console.log(`  [PASS] ${r.name} (${r.durationMs}ms)`);
+      } else {
+        failCount++;
+        console.log(`  [FAIL] ${r.name} (${r.status}${r.detail ? ` ${r.detail}` : ''}, ${r.durationMs}ms)`);
+        const snippet = formatSnippet(r.output);
+        if (snippet) console.log(snippet);
+      }
+    }
+
+    const totalSec = ((Date.now() - startedAll) / 1000).toFixed(2);
+    console.log(`\n[cpp-native] Summary: ${passCount}/${testResults.length} passed, ${failCount} failed (${totalSec}s)`);
+
+    if (failCount > 0) {
+      process.exitCode = 1;
+    }
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    cleanupWorkDir(work);
+  }
+}
+
+main().catch((err) => {
+  console.error('[cpp-native] Fatal error:', err?.message ?? err);
+  process.exit(1);
+});

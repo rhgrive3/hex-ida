@@ -346,6 +346,7 @@ bool pass_push_return_into_closed_if_else(StructCtx& ctx, const AVec<WorkRec>& r
 bool pass_invert_early_exit(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out);
 bool pass_flatten_early_return_else(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out);
 bool pass_structure_if_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out);
+bool pass_structure_backedge_while_one(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out);
 bool pass_merge_consecutive_if_jump(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out);
 bool pass_inline_return_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out);
 bool pass_move_single_ref_return_block(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out);

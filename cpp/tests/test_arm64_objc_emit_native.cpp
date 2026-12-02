@@ -122,13 +122,12 @@ int main() {
         "    uint64 self;\n"
         "    uint64 local_m8;\n"
         "    uint64 a2;\n"
-        "    uint32 var_C;\n"
         "    local_m4 = self;\n"
         "    local_m8 = a2;\n"
-        "    return *(uint32_t *)(uintptr_t)(var_C + (sext(global_0)));\n"
+        "    return *(uint32_t *)(uintptr_t)(local_m4 + (sext(global_0)));\n"
         "}";
     run_positive("arm64_32-objc::-[Foo count]", w, 12u, 0x20ULL, "-[Foo count]",
-                 expected, 17u, 26u, 0x44ULL);
+                 expected, 17u, 25u, 0x44ULL);
   }
 
   // 2. arm64_32-objc::-[Foo setCount:] (exact 0-diff vs all_43_functions.json)

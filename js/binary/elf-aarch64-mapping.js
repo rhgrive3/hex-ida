@@ -106,6 +106,14 @@ export function applyAarch64MappingSymbols(image) {
     // AAELF64 mapping symbols are local STT_NOTYPE zero-sized markers.
     if (symbol.binding !== 'local' || symbol.kind !== 'type-0' || BigInt(symbol.size ?? 0) !== 0n) continue;
     const section = bySection.get(symbol.sectionIndex);
+    // AAELF64 emits `$d` for literal data in every section kind (.rodata,
+    // .eh_frame, .data.rel.ro, notes, non-alloc .comment ...). A `$d` in an
+    // existing non-executable section is ordinary toolchain output, not a
+    // malformed image, and has no effect on code/data spans, so it must not
+    // degrade the image to partial.
+    if (!section && kind === 'data'
+        && (image.sections || []).some((candidate) => candidate?.index === symbol.sectionIndex
+          && !candidate?.perms?.execute)) continue;
     if (!section || symbol.address == null) {
       markPartial(image, 'aarch64-mapping-symbol-range', `ELF AArch64 mapping symbol ${symbol.name} is not inside a mapped executable section`);
       continue;

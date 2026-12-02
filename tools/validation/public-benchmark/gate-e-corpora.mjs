@@ -364,6 +364,7 @@ export function measureAxis3StructBitfield() {
       bitfieldF1,
       idaBitfieldF1: null,
       structF1,
+      idaStructF1: null,
       falseCertaintyRate,
     },
     provenance: {

@@ -31,7 +31,7 @@ Use the following order when documents disagree:
 9. **Graded capability rather than boolean support**: Maturity levels (`A0–A7`, `F0–F6`, `M0–M6`) are cumulative; no target skips an incomplete prerequisite.
 10. **Demand-driven, cancellable, and budgeted execution**: Heavy analysis, decompilation, and scanning honor cancellation signals and resource budgets to keep browser and iPad Safari responsive.
 11. **Separation of user/project facts from derived artifacts**: `.hexproj` exchange data (`js/project/`) stays distinct from rebuildable caches and derived artifacts (`js/cache/`).
-12. **Performance work must not trade correctness for confidence**: C++/WASM (`wasm/hex_engine.wasm`) is the sole primary compute engine for heavy binary scanning, decoding, signature matching, and decompilation (WASM-first; no JS fallback and no 0-diff parity), and unsupported paths fail closed with explicit `unknown` / `partial` status.
+12. **Performance work must not trade correctness for confidence**: C++/WASM (`wasm/hex_engine.wasm`) is the primary compute engine (WASM-first) for heavy binary scanning, decoding, signature matching, and decompilation, paired with tracked JS fallback paths in `js/core/hex-engine-bridge.js` (for unsupported cases or explicit `HEX_ENGINE=js` rollback), while unsupported paths fail closed with explicit `unknown` / `partial` status.
 
 ## 3. System architecture overview
 
@@ -43,7 +43,7 @@ Host & Orchestration Layer (js/app.js, js/backend.js, js/worker.js, js/ai/, js/u
   │  Strict module boundary -> js/core/hex-engine-bridge.js (internal -> js/core/hex-engine-wasm.js)
   ▼
 Unified Analysis & Execution Engine
-  ├── Freestanding C++20/WASM Engine (wasm/hex_engine.wasm, 1.28 MiB / 1,347,082 bytes, 66 units (63 + 3), 232 exports, 0 imports, 150 initial pages / 9.375 MiB)
+  ├── Freestanding C++20/WASM Engine (wasm/hex_engine.wasm, 2.66 MiB / 2,787,853 bytes, gzip 956,072 bytes / ~934 KiB, 94 compiled .cpp units, 288 exports [1 memory + 287 funcs], 0 imports, 168 initial pages / 10.50 MiB, max 1024 pages / 64 MiB)
   │     ├── Core: Identity (FNV-1a/digest), Byte Search, Streaming SHA-256
   │     ├── Binary & Targets: ImageStore, String/ELF/Crypto Scanners, ARM64/ARM64e, x86_64, RISC-V64
   │     ├── CFG / IR / Decompiler: CFG, Loops, Resident IR/SSA, IR Optimizer, C Emitter, ARM64 Passes
