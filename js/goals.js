@@ -134,7 +134,9 @@ export const GOALS = [
     weak: [/account/i, /session/i, /user_?id/i, /アカウント/, /会員/],
     avoid: [
       /author(?:s|ed|ing|ship|itative)?/i,
-      /(?:tokeniz\w*|lexer|parser|syntax|json|xml|ast)[\s_-]*token/i,
+      // Word or camelCase start only: without it `last token` (l-AST TOKEN in
+      // `_lastTokenResponse`) was treated as a parser token and hidden.
+      /(?:\b|(?<=[a-z])(?=[A-Z]))(?:[Tt]okeniz\w*|[Ll]exer|[Pp]arser|[Ss]yntax|[Jj]son|JSON|[Xx]ml|XML|[Aa]st|AST)[\s_-]*(?:token|Token|TOKEN)/,
       /token[\s_-]*(?:izer|ize|type|kind|stream)/i,
       /(?:url|audio|capture|media|playback)[\s_-]*session/i,
       /\b(?:ar|vr|wc)[\s_-]*session/i,
@@ -576,9 +578,15 @@ export function matchField(goal, name) {
     if (norm === asked) consider(1.2, goal.text, true, true, false, 0, false, asked.length);
     else {
       let matchedSeq = false;
+      // The exact typed words outrank a plural/singular variant (stem match,
+      // since 2026-11-26): for `generic param`, `_auctionResponseGenericParam`
+      // must beat `_genericParams`. A stem-only sequence is reported as a
+      // vocabulary-strength match, not as the literal typed sequence.
+      const exactWords = (' ' + norm + ' ').includes(' ' + asked + ' ');
       for (const askedAt of wordSequenceMatches(norm, asked)) {
         if (overlaps(blocked, askedAt, asked.length)) continue;
-        consider(1.0, goal.text, false, true, true, askedAt, false, asked.length);
+        if (exactWords) consider(1.0, goal.text, false, true, true, askedAt, false, asked.length);
+        else consider(0.9, goal.text, false, false, false, askedAt, false, asked.length);
         matchedSeq = true;
         break;
       }

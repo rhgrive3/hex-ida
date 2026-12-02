@@ -184,6 +184,15 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y clang-18 lld-18 llvm-18
+          # Pin the unversioned names too. On ubuntu-26.04 runners `clang++` /
+          # `ld.lld` are a newer LLVM, so Phase 7 C++ fixtures (CLANGXX/LD_LLD)
+          # and compiler-truth tests (CLANG) were built by a different compiler
+          # than the frozen proofs expect.
+          {
+            echo "CLANG=/usr/bin/clang-18"
+            echo "CLANGXX=/usr/bin/clang++-18"
+            echo "LD_LLD=/usr/bin/ld.lld-18"
+          } >> "$GITHUB_ENV"
 
       - name: Verify MachineEffects native and historical prerequisites
         if: matrix.machineEffectsPrereqs == 'true'
