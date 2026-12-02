@@ -480,6 +480,9 @@ function tryWasmDecompile(model, opts) {
       const dwarfGlobals = opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null;
       if (dwarfGlobals) liftOpts.dwarfGlobals = dwarfGlobals;
       const binaryBytes = opts?.fileBytes ?? model?.fileBytes ?? null;
+      if (binaryBytes) liftOpts.fileBytes = binaryBytes;
+      const binarySections = opts?.sections ?? model?.sections ?? null;
+      if (binarySections) liftOpts.sections = binarySections;
       const structRegistry = getBinaryInferredStructRegistry(binaryBytes);
       const addrHex = baseAddr != null ? BigInt(baseAddr).toString(16).toLowerCase() : '';
       const knownInferred = lookupInferredParamStructs(structRegistry, addrHex, funcName);

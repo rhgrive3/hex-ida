@@ -5112,6 +5112,684 @@ static void promote_u32_signed_cast_locals_opt(
   }
 }
 
+static bool is_u64_local_type_opt(Str ty) {
+  Str t = ty.trim();
+  while (t.starts_with_c("const ") || t.starts_with_c("register ")) {
+    t = t.starts_with_c("const ") ? t.slice(6u, t.n).trim() : t.slice(9u, t.n).trim();
+  }
+  return t.eq_c("uint64") || t.eq_c("uint64_t");
+}
+
+static bool is_u64_or_uptr_type_opt(Str ty) {
+  Str t = ty.trim();
+  while (t.starts_with_c("const ") || t.starts_with_c("register ") ||
+         t.starts_with_c("static ") || t.starts_with_c("volatile ")) {
+    if (t.starts_with_c("const ")) t = t.slice(6u, t.n).trim();
+    else if (t.starts_with_c("register ")) t = t.slice(9u, t.n).trim();
+    else if (t.starts_with_c("static ")) t = t.slice(7u, t.n).trim();
+    else t = t.slice(9u, t.n).trim();
+  }
+  return t.eq_c("uint64") || t.eq_c("uint64_t") || t.eq_c("uintptr_t");
+}
+
+static bool is_cast_to_u32_or_i32_before_opt(
+    Str code, uint32_t pos, uint32_t& out_cast_start, bool& out_is_u32) {
+  uint32_t p = pos;
+  while (p > 0u && is_ws(code.p[p - 1u])) --p;
+  if (p < 5u || code.p[p - 1u] != ')') return false;
+  uint32_t lp = p - 1u;
+  int32_t d = 1;
+  while (lp > 0u && d > 0) {
+    --lp;
+    if (code.p[lp] == ')') ++d;
+    else if (code.p[lp] == '(') --d;
+  }
+  if (d != 0) return false;
+  Str inner = code.slice(lp + 1u, p - 1u).trim();
+  bool is_u32 = inner.eq_c("uint32_t");
+  if (!is_u32 && !inner.eq_c("int32_t") && !inner.eq_c("int")) return false;
+  if (lp > 0u) {
+    uint32_t q = lp;
+    while (q > 0u && is_ws(code.p[q - 1u])) --q;
+    if (q > 0u && (is_word(code.p[q - 1u]) || code.p[q - 1u] == '*')) return false;
+  }
+  out_cast_start = lp;
+  out_is_u32 = is_u32;
+  return true;
+}
+
+static bool is_strict_u32_rhs_opt(Str rhs, const StrMap& var_types) {
+  Str t = rhs.trim();
+  if (t.empty()) return false;
+  if (t.p[0] == '(') {
+    int32_t d = 0;
+    uint32_t cl = 0u;
+    bool found = false;
+    for (uint32_t i = 0u; i < t.n; ++i) {
+      if (t.p[i] == '(') ++d;
+      else if (t.p[i] == ')') {
+        --d;
+        if (d == 0) { cl = i; found = true; break; }
+      }
+    }
+    if (found && cl > 1u && cl + 1u < t.n) {
+      Str cast_ty = t.slice(1u, cl).trim();
+      if (cast_ty.eq_c("uint32_t") || cast_ty.eq_c("int32_t")) {
+        Str rest = t.slice(cl + 1u, t.n).trim();
+        if (!rest.empty()) {
+          if (rest.p[0] == '(') {
+            int32_t rd = 0;
+            uint32_t rcl = 0u;
+            bool rfound = false;
+            for (uint32_t i = 0u; i < rest.n; ++i) {
+              if (rest.p[i] == '(') ++rd;
+              else if (rest.p[i] == ')') {
+                --rd;
+                if (rd == 0) { rcl = i; rfound = true; break; }
+              }
+            }
+            if (rfound && rcl + 1u == rest.n) return true;
+          } else {
+            uint64_t dummy = 0ULL;
+            if (is_ident_exact_opt(rest) || (rest.find_char('.') < 0 && parse_u64_lit_opt(rest, dummy))) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (t.find_char('.') < 0) {
+    uint64_t lv = 0ULL;
+    if (parse_u64_lit_opt(t, lv) && lv <= 0xFFFFFFFFULL) return true;
+  }
+  if (is_ident_exact_opt(t)) {
+    return is_32_scalar_int_opt(var_types.get(t));
+  }
+  return false;
+}
+
+static Str strip_ull_lit_opt(VolatileArena& a, Str tok) {
+  Str t = tok.trim();
+  uint64_t lv = 0ULL;
+  if (t.find_char('.') >= 0 || !parse_u64_lit_opt(t, lv) || lv > 0xFFFFFFFFULL) return t;
+  uint32_t n = t.n;
+  if (n >= 3u && (t.ends_with_c("ULL") || t.ends_with_c("ull") ||
+                  t.ends_with_c("Ull") || t.ends_with_c("uLL"))) {
+    Str core = t.slice(0u, n - 3u);
+    if (lv > 0x7FFFFFFFULL) {
+      StrBuf sb{};
+      sb.push_str(a, core);
+      sb.push_ch(a, 'u');
+      return sb.view();
+    }
+    return core;
+  }
+  if (n >= 2u && (t.ends_with_c("LL") || t.ends_with_c("ll"))) {
+    return t.slice(0u, n - 2u);
+  }
+  return t;
+}
+
+static void narrow_u64_to_u32_all_32bit_opt(
+    StyleCtx& ctx, const SigInfo& sig, AVec<StyleRec>& body) {
+  VolatileArena& a = ctx.a;
+  if (ctx.check_oom()) return;
+
+  bool ret_is_32 = is_32_scalar_int_opt(sig.ret);
+  StrSet params_set{};
+  StrMap var_types{};
+  for (uint32_t i = 0u; i < sig.params.items.len; ++i) {
+    if (!params_set.add(a, sig.params.items[i].key) ||
+        !var_types.set(a, sig.params.items[i].key, sig.params.items[i].val)) {
+      ctx.oom = true; return;
+    }
+  }
+
+  struct U64Cand {
+    Str name;
+    Str orig_ty;
+    uint32_t decl_bi;
+    bool safe_init;
+  };
+  AVec<U64Cand> cands{};
+  StrSet inner_decls{};
+
+  for (uint32_t bi = 0u; bi < body.len; ++bi) {
+    const StyleRec& r = body[bi];
+    if (r.removed() || r.blank() || !r.is_decl()) continue;
+    Str rc = r.code.trim();
+    if (rc.empty() || rc.p[rc.n - 1u] != ';') continue;
+    bool has_svc = rc.has_word(str_c("static")) || rc.has_word(str_c("volatile")) ||
+                   rc.has_word(str_c("const"));
+
+    Str without_semi = rc.slice(0u, rc.n - 1u).trim();
+    AVec<Str> parts{};
+    if (!split_top(a, without_semi, ',', parts) || parts.len == 0u) {
+      if (ctx.check_oom()) return;
+      continue;
+    }
+    Str p0 = parts[0].trim();
+    int32_t eq0 = -1;
+    {
+      int32_t dp = 0;
+      for (uint32_t k = 0u; k < p0.n; ++k) {
+        if (p0.p[k] == '(' || p0.p[k] == '[') ++dp;
+        else if (p0.p[k] == ')' || p0.p[k] == ']') --dp;
+        else if (dp == 0 && p0.p[k] == '=') { eq0 = static_cast<int32_t>(k); break; }
+      }
+    }
+    Str lhs0 = (eq0 >= 0 ? p0.slice(0u, static_cast<uint32_t>(eq0)) : p0).trim();
+    Str base_ty{};
+    {
+      int32_t sp = -1;
+      for (int64_t k = static_cast<int64_t>(lhs0.n) - 1LL; k >= 0LL; --k) {
+        if (is_ws(lhs0.p[static_cast<uint32_t>(k)])) { sp = static_cast<int32_t>(k); break; }
+      }
+      if (sp > 0) base_ty = lhs0.slice(0u, static_cast<uint32_t>(sp)).trim();
+    }
+    if (base_ty.empty()) continue;
+
+    for (uint32_t pi = 0u; pi < parts.len; ++pi) {
+      Str part = parts[pi].trim();
+      Str decl_lhs{};
+      Str init_rhs{};
+      bool has_init = false;
+      int32_t eqp = -1;
+      {
+        int32_t dp = 0;
+        for (uint32_t k = 0u; k < part.n; ++k) {
+          if (part.p[k] == '(' || part.p[k] == '[') ++dp;
+          else if (part.p[k] == ')' || part.p[k] == ']') --dp;
+          else if (dp == 0 && part.p[k] == '=') { eqp = static_cast<int32_t>(k); break; }
+        }
+      }
+      if (eqp >= 0) {
+        decl_lhs = part.slice(0u, static_cast<uint32_t>(eqp)).trim();
+        init_rhs = part.slice(static_cast<uint32_t>(eqp) + 1u, part.n).trim();
+        has_init = true;
+      } else {
+        decl_lhs = part;
+      }
+      Str vname{};
+      bool is_arr_or_ptr = (decl_lhs.find_char('[') >= 0 || decl_lhs.find_char('*') >= 0 ||
+                            base_ty.find_char('*') >= 0);
+      {
+        uint32_t end = decl_lhs.n;
+        while (end > 0u && is_ws(decl_lhs.p[end - 1u])) --end;
+        uint32_t st = end;
+        while (st > 0u && is_word(decl_lhs.p[st - 1u])) --st;
+        vname = decl_lhs.slice(st, end);
+      }
+      if (!is_ident_exact_opt(vname)) continue;
+
+      if (r.indent != ctx.body_indent || var_types.has(vname)) {
+        if (!inner_decls.add(a, vname)) { ctx.oom = true; return; }
+      } else if (!is_arr_or_ptr) {
+        if (!var_types.set(a, vname, base_ty)) { ctx.oom = true; return; }
+      } else {
+        if (!var_types.set(a, vname, str_c("__ptr_or_arr__"))) { ctx.oom = true; return; }
+      }
+
+      if (r.indent == ctx.body_indent && !has_svc && !is_arr_or_ptr &&
+          !params_set.has(vname) && !inner_decls.has(vname) && is_u64_local_type_opt(base_ty)) {
+        bool safe_init = !has_init || is_strict_u32_rhs_opt(init_rhs, var_types);
+        U64Cand c{vname, base_ty, bi, safe_init};
+        if (!cands.push(a, c)) { ctx.oom = true; return; }
+      }
+    }
+  }
+
+  if (cands.len == 0u) return;
+
+  AVec<U64Cand> accepted{};
+  for (uint32_t ci = 0u; ci < cands.len; ++ci) {
+    const U64Cand& c = cands[ci];
+    if (!c.safe_init || inner_decls.has(c.name)) continue;
+
+    bool ok = true;
+    uint32_t u32_cast_cnt = 0u;
+    for (uint32_t bi = 0u; bi < body.len && ok; ++bi) {
+      const StyleRec& r = body[bi];
+      if (r.removed() || r.blank()) continue;
+      if (!contains_word_opt(r.code, c.name)) continue;
+
+      if (r.is_decl()) {
+        if (bi == c.decl_bi) continue;
+        // Other decl line: allow standalone T32 other = v; or (uint32_t)v/(int32_t)v/(int)v
+        Str s = r.code;
+        bool decl_is_32 = false;
+        Str rc = s.trim();
+        if (rc.n > 1u && rc.p[rc.n - 1u] == ';') {
+          Str ws = rc.slice(0u, rc.n - 1u).trim();
+          int32_t eqp = -1;
+          for (uint32_t k = 0u, dp = 0u; k < ws.n; ++k) {
+            if (ws.p[k] == '(' || ws.p[k] == '[') ++dp;
+            else if (ws.p[k] == ')' || ws.p[k] == ']') --dp;
+            else if (dp == 0 && ws.p[k] == '=') { eqp = static_cast<int32_t>(k); break; }
+          }
+          if (eqp > 0) {
+            Str dl = ws.slice(0u, static_cast<uint32_t>(eqp)).trim();
+            Str dr = ws.slice(static_cast<uint32_t>(eqp) + 1u, ws.n).trim();
+            if (dr.eq(c.name) && dl.find_char('*') < 0 && dl.find_char('[') < 0) {
+              int32_t sp = -1;
+              for (int64_t k = static_cast<int64_t>(dl.n) - 1LL; k >= 0LL; --k) {
+                if (is_ws(dl.p[static_cast<uint32_t>(k)])) { sp = static_cast<int32_t>(k); break; }
+              }
+              if (sp > 0 && is_32_scalar_int_opt(dl.slice(0u, static_cast<uint32_t>(sp)))) {
+                decl_is_32 = true;
+              }
+            }
+          }
+        }
+        if (decl_is_32) continue;
+        for (uint32_t pos = 0u; pos + c.name.n <= s.n; ++pos) {
+          if (s.p[pos] != c.name.p[0] || !bytes_eq(s.p + pos, c.name.p, c.name.n)) continue;
+          bool lb = (pos == 0u || !is_word(s.p[pos - 1u]));
+          bool rb = (pos + c.name.n == s.n || !is_word(s.p[pos + c.name.n]));
+          if (!lb || !rb) continue;
+          uint32_t end = pos + c.name.n;
+          uint32_t aft = end;
+          while (aft < s.n && is_ws(s.p[aft])) ++aft;
+          if (aft < s.n && (s.p[aft] == '(' || s.p[aft] == '[' || s.p[aft] == '.' ||
+                            (aft + 1u < s.n && s.p[aft] == '-' && s.p[aft + 1u] == '>') ||
+                            (aft + 1u < s.n && s.p[aft] == '+' && s.p[aft + 1u] == '+') ||
+                            (aft + 1u < s.n && s.p[aft] == '-' && s.p[aft + 1u] == '-'))) {
+            ok = false; break;
+          }
+          uint32_t cast_start = 0u;
+          bool is_u32 = false;
+          if (!is_cast_to_u32_or_i32_before_opt(s, pos, cast_start, is_u32)) {
+            ok = false; break;
+          }
+          if (is_u32) ++u32_cast_cnt;
+        }
+        continue;
+      }
+
+      Str s = r.code;
+      for (uint32_t pos = 0u; pos + c.name.n <= s.n && ok; ++pos) {
+        if (s.p[pos] != c.name.p[0] || !bytes_eq(s.p + pos, c.name.p, c.name.n)) continue;
+        bool lb = (pos == 0u || !is_word(s.p[pos - 1u]));
+        bool rb = (pos + c.name.n == s.n || !is_word(s.p[pos + c.name.n]));
+        if (!lb || !rb) continue;
+
+        uint32_t end = pos + c.name.n;
+        uint32_t aft = end;
+        while (aft < s.n && is_ws(s.p[aft])) ++aft;
+        if (aft < s.n && (s.p[aft] == '(' || s.p[aft] == '[' || s.p[aft] == '.' ||
+                          (aft + 1u < s.n && s.p[aft] == '-' && s.p[aft + 1u] == '>') ||
+                          (aft + 1u < s.n && s.p[aft] == '+' && s.p[aft + 1u] == '+') ||
+                          (aft + 1u < s.n && s.p[aft] == '-' && s.p[aft + 1u] == '-'))) {
+          ok = false; break;
+        }
+        uint32_t bef = pos;
+        while (bef > 0u && is_ws(s.p[bef - 1u])) --bef;
+        if (bef > 0u && (s.p[bef - 1u] == '&' ||
+                         (bef >= 2u && s.p[bef - 2u] == '+' && s.p[bef - 1u] == '+') ||
+                         (bef >= 2u && s.p[bef - 2u] == '-' && s.p[bef - 1u] == '-'))) {
+          ok = false; break;
+        }
+
+        // 1. Explicit (uint32_t)v / (int32_t)v / (int)v
+        uint32_t cast_start = 0u;
+        bool is_u32 = false;
+        if (is_cast_to_u32_or_i32_before_opt(s, pos, cast_start, is_u32)) {
+          if (is_u32) ++u32_cast_cnt;
+          continue;
+        }
+
+        // 2. Assignment LHS: v = rhs; (or inside for(v = rhs; ...))
+        bool is_assign_lhs = (aft < s.n && s.p[aft] == '=' &&
+                              (aft + 1u >= s.n || s.p[aft + 1u] != '='));
+        if (is_assign_lhs && (bef == 0u || s.p[bef - 1u] == ';' || s.p[bef - 1u] == '{' || s.p[bef - 1u] == '(')) {
+          uint32_t rhs_st = aft + 1u;
+          int32_t dp = 0;
+          int32_t brk = 0;
+          uint32_t rhs_end = rhs_st;
+          bool found_end = false;
+          for (; rhs_end < s.n; ++rhs_end) {
+            char ch = s.p[rhs_end];
+            if (ch == '(') ++dp;
+            else if (ch == ')') {
+              if (dp == 0 && brk == 0) { found_end = true; break; }
+              --dp;
+            } else if (ch == '[') ++brk;
+            else if (ch == ']') --brk;
+            else if (ch == ';' && dp == 0 && brk == 0) { found_end = true; break; }
+          }
+          if (!found_end || !is_strict_u32_rhs_opt(s.slice(rhs_st, rhs_end), var_types)) {
+            ok = false; break;
+          }
+          continue;
+        }
+
+        // 3. Standalone 32-bit assignment RHS: lhs32 = v;
+        if (bef > 0u && s.p[bef - 1u] == '=' &&
+            (bef < 2u || (s.p[bef - 2u] != '=' && s.p[bef - 2u] != '!' &&
+                          s.p[bef - 2u] != '<' && s.p[bef - 2u] != '>' &&
+                          s.p[bef - 2u] != '+' && s.p[bef - 2u] != '-' &&
+                          s.p[bef - 2u] != '*' && s.p[bef - 2u] != '/' &&
+                          s.p[bef - 2u] != '%' && s.p[bef - 2u] != '&' &&
+                          s.p[bef - 2u] != '|' && s.p[bef - 2u] != '^')) &&
+            aft < s.n && (s.p[aft] == ';' || s.p[aft] == ')')) {
+          uint32_t eqp = bef - 1u;
+          uint32_t l_end = eqp;
+          while (l_end > 0u && is_ws(s.p[l_end - 1u])) --l_end;
+          uint32_t l_st = l_end;
+          while (l_st > 0u && is_word(s.p[l_st - 1u])) --l_st;
+          Str lhs_ident = s.slice(l_st, l_end);
+          uint32_t lbef = l_st;
+          while (lbef > 0u && is_ws(s.p[lbef - 1u])) --lbef;
+          if ((lbef == 0u || s.p[lbef - 1u] == ';' || s.p[lbef - 1u] == '{' || s.p[lbef - 1u] == '(') &&
+              is_ident_exact_opt(lhs_ident) && is_32_scalar_int_opt(var_types.get(lhs_ident))) {
+            continue;
+          }
+        }
+
+        // 4. Standalone return v; in a 32-bit return function
+        if (ret_is_32 && bef >= 6u && bytes_eq(s.p + bef - 6u, "return", 6u) &&
+            (bef == 6u || !is_word(s.p[bef - 7u])) &&
+            aft < s.n && s.p[aft] == ';') {
+          continue;
+        }
+
+        ok = false;
+      }
+    }
+
+    if (ok && u32_cast_cnt > 0u) {
+      if (!accepted.push(a, c)) { ctx.oom = true; return; }
+    }
+  }
+
+  for (uint32_t ci = 0u; ci < accepted.len; ++ci) {
+    U64Cand& c = accepted[ci];
+    {
+      StyleRec& dr = body[c.decl_bi];
+      Str rc = dr.code.trim();
+      Str without_semi = rc.slice(0u, rc.n - 1u).trim();
+      AVec<Str> parts{};
+      if (!split_top(a, without_semi, ',', parts)) { ctx.oom = true; return; }
+      auto fix_decl_part = [&](Str part) -> Str {
+        int32_t eqp = -1;
+        for (uint32_t k = 0u, dp = 0u; k < part.n; ++k) {
+          if (part.p[k] == '(' || part.p[k] == '[') ++dp;
+          else if (part.p[k] == ')' || part.p[k] == ']') --dp;
+          else if (dp == 0 && part.p[k] == '=') { eqp = static_cast<int32_t>(k); break; }
+        }
+        if (eqp < 0) return part;
+        Str lhs = part.slice(0u, static_cast<uint32_t>(eqp)).trim();
+        Str rhs = part.slice(static_cast<uint32_t>(eqp) + 1u, part.n).trim();
+        Str fixed_rhs = strip_ull_lit_opt(a, rhs);
+        if (fixed_rhs.eq(rhs)) return part;
+        StrBuf sb{};
+        sb.push_str(a, lhs);
+        sb.push_c(a, " = ");
+        sb.push_str(a, fixed_rhs);
+        return sb.view();
+      };
+      if (parts.len == 1u) {
+        Str fixed = fix_decl_part(rc.slice(0u, rc.n - 1u));
+        int32_t ns = -1;
+        for (uint32_t fi = 0u; fi + c.orig_ty.n <= fixed.n; ++fi) {
+          if (bytes_eq(fixed.p + fi, c.orig_ty.p, c.orig_ty.n)) { ns = static_cast<int32_t>(fi); break; }
+        }
+        if (ns >= 0) {
+          StrBuf sb{};
+          sb.push_str(a, fixed.slice(0u, static_cast<uint32_t>(ns)));
+          sb.push_c(a, "uint32_t");
+          sb.push_str(a, fixed.slice(static_cast<uint32_t>(ns) + c.orig_ty.n, fixed.n));
+          sb.push_ch(a, ';');
+          if (ctx.check_oom()) return;
+          dr.code = sb.view();
+        }
+      } else if (parts.len > 1u) {
+        Str p0 = parts[0].trim();
+        int32_t eq0 = -1;
+        for (uint32_t k = 0u, dp = 0u; k < p0.n; ++k) {
+          if (p0.p[k] == '(' || p0.p[k] == '[') ++dp;
+          else if (p0.p[k] == ')' || p0.p[k] == ']') --dp;
+          else if (dp == 0 && p0.p[k] == '=') { eq0 = static_cast<int32_t>(k); break; }
+        }
+        Str lhs0 = (eq0 >= 0 ? p0.slice(0u, static_cast<uint32_t>(eq0)) : p0).trim();
+        int32_t sp = -1;
+        for (int64_t k = static_cast<int64_t>(lhs0.n) - 1LL; k >= 0LL; --k) {
+          if (is_ws(lhs0.p[static_cast<uint32_t>(k)])) { sp = static_cast<int32_t>(k); break; }
+        }
+        Str ty_prefix = sp > 0 ? lhs0.slice(0u, static_cast<uint32_t>(sp)).trim() : c.orig_ty;
+        Str p0_rest = sp > 0 ? p0.slice(static_cast<uint32_t>(sp) + 1u, p0.n).trim() : p0;
+        AVec<Str> keep_parts{};
+        Str moved_decl{};
+        for (uint32_t pi = 0u; pi < parts.len; ++pi) {
+          Str part = (pi == 0u ? p0_rest : parts[pi].trim());
+          uint32_t vn_end = 0u;
+          while (vn_end < part.n && is_word(part.p[vn_end])) ++vn_end;
+          if (part.slice(0u, vn_end).eq(c.name)) moved_decl = fix_decl_part(part);
+          else if (!keep_parts.push(a, part)) { ctx.oom = true; return; }
+        }
+        if (!moved_decl.empty()) {
+          if (keep_parts.len == 0u) {
+            StrBuf sb{};
+            sb.push_c(a, "uint32_t ");
+            sb.push_str(a, moved_decl);
+            sb.push_ch(a, ';');
+            if (ctx.check_oom()) return;
+            dr.code = sb.view();
+          } else {
+            StrBuf ksb{};
+            ksb.push_str(a, ty_prefix);
+            ksb.push_ch(a, ' ');
+            for (uint32_t ki = 0u; ki < keep_parts.len; ++ki) {
+              if (ki > 0u) ksb.push_c(a, ", ");
+              ksb.push_str(a, keep_parts[ki]);
+            }
+            ksb.push_ch(a, ';');
+            StrBuf msb{};
+            msb.push_c(a, "uint32_t ");
+            msb.push_str(a, moved_decl);
+            msb.push_ch(a, ';');
+            if (ctx.check_oom()) return;
+            dr.code = ksb.view();
+            StyleRec nr = dr;
+            nr.src_idx = -1;
+            nr.code = msb.view();
+            nr.cmt = Str{nullptr, 0u};
+            nr.lit_start = 0u;
+            nr.lit_count = 0u;
+            nr.flags = 4u | 8u;
+            nr.rec_id = ctx.next_rec_id++;
+            if (!body.push(a, nr)) { ctx.oom = true; return; }
+            for (uint32_t k = body.len - 1u; k > c.decl_bi + 1u; --k) body[k] = body[k - 1u];
+            body[c.decl_bi + 1u] = nr;
+            for (uint32_t cj = ci + 1u; cj < accepted.len; ++cj) {
+              if (accepted[cj].decl_bi > c.decl_bi) ++accepted[cj].decl_bi;
+            }
+          }
+        }
+      }
+    }
+
+    for (uint32_t bi = 0u; bi < body.len; ++bi) {
+      StyleRec& r = body[bi];
+      if (r.removed() || r.blank() || (r.is_decl() && bi == c.decl_bi)) continue;
+      if (!contains_word_opt(r.code, c.name)) continue;
+      Str s = r.code;
+      StrBuf sb{};
+      bool any_rep = false;
+      uint32_t copied = 0u;
+      for (uint32_t pos = 0u; pos + c.name.n <= s.n; ++pos) {
+        if (s.p[pos] != c.name.p[0] || !bytes_eq(s.p + pos, c.name.p, c.name.n)) continue;
+        bool lb = (pos == 0u || !is_word(s.p[pos - 1u]));
+        bool rb = (pos + c.name.n == s.n || !is_word(s.p[pos + c.name.n]));
+        if (!lb || !rb) continue;
+
+        uint32_t cast_start = 0u;
+        bool is_u32 = false;
+        if (is_cast_to_u32_or_i32_before_opt(s, pos, cast_start, is_u32) && is_u32) {
+          sb.push_str(a, s.slice(copied, cast_start));
+          sb.push_str(a, c.name);
+          copied = pos + c.name.n;
+          pos = copied - 1u;
+          any_rep = true;
+          continue;
+        }
+
+        // Strip ULL/LL suffix on v = <lit>ULL
+        if (!r.is_decl()) {
+          uint32_t end = pos + c.name.n;
+          uint32_t aft = end;
+          while (aft < s.n && is_ws(s.p[aft])) ++aft;
+          uint32_t bef = pos;
+          while (bef > 0u && is_ws(s.p[bef - 1u])) --bef;
+          if (aft < s.n && s.p[aft] == '=' && (aft + 1u >= s.n || s.p[aft + 1u] != '=') &&
+              (bef == 0u || s.p[bef - 1u] == ';' || s.p[bef - 1u] == '{' || s.p[bef - 1u] == '(')) {
+            uint32_t rhs_st = aft + 1u;
+            while (rhs_st < s.n && is_ws(s.p[rhs_st])) ++rhs_st;
+            uint32_t rhs_end = rhs_st;
+            while (rhs_end < s.n && s.p[rhs_end] != ';' && s.p[rhs_end] != ')') ++rhs_end;
+            Str rhs_raw = s.slice(rhs_st, rhs_end).trim();
+            Str fixed_lit = strip_ull_lit_opt(a, rhs_raw);
+            if (!fixed_lit.eq(rhs_raw)) {
+              uint32_t trim_end = rhs_st + rhs_raw.n;
+              sb.push_str(a, s.slice(copied, rhs_st));
+              sb.push_str(a, fixed_lit);
+              copied = trim_end;
+              pos = copied - 1u;
+              any_rep = true;
+            }
+          }
+        }
+      }
+      if (any_rep) {
+        sb.push_str(a, s.slice(copied, s.n));
+        if (ctx.check_oom()) return;
+        r.code = sb.view();
+      }
+    }
+  }
+}
+
+static void strip_redundant_uintptr_casts_opt(
+    StyleCtx& ctx, const SigInfo& sig, AVec<StyleRec>& body) {
+  VolatileArena& a = ctx.a;
+  if (ctx.check_oom()) return;
+
+  StrMap var_types{};
+  StrSet ambiguous{};
+  for (uint32_t i = 0u; i < sig.params.items.len; ++i) {
+    if (!var_types.set(a, sig.params.items[i].key, sig.params.items[i].val)) {
+      ctx.oom = true; return;
+    }
+  }
+
+  for (uint32_t bi = 0u; bi < body.len; ++bi) {
+    const StyleRec& r = body[bi];
+    if (r.removed() || r.blank() || !r.is_decl()) continue;
+    Str rc = r.code.trim();
+    if (rc.empty() || rc.p[rc.n - 1u] != ';') continue;
+    Str without_semi = rc.slice(0u, rc.n - 1u).trim();
+    AVec<Str> parts{};
+    if (!split_top(a, without_semi, ',', parts) || parts.len == 0u) {
+      if (ctx.check_oom()) return;
+      continue;
+    }
+    Str p0 = parts[0].trim();
+    int32_t eq0 = -1;
+    for (uint32_t k = 0u, dp = 0u; k < p0.n; ++k) {
+      if (p0.p[k] == '(' || p0.p[k] == '[') ++dp;
+      else if (p0.p[k] == ')' || p0.p[k] == ']') --dp;
+      else if (dp == 0 && p0.p[k] == '=') { eq0 = static_cast<int32_t>(k); break; }
+    }
+    Str lhs0 = (eq0 >= 0 ? p0.slice(0u, static_cast<uint32_t>(eq0)) : p0).trim();
+    int32_t sp = -1;
+    for (int64_t k = static_cast<int64_t>(lhs0.n) - 1LL; k >= 0LL; --k) {
+      if (is_ws(lhs0.p[static_cast<uint32_t>(k)])) { sp = static_cast<int32_t>(k); break; }
+    }
+    if (sp <= 0) continue;
+    Str base_ty = lhs0.slice(0u, static_cast<uint32_t>(sp)).trim();
+
+    for (uint32_t pi = 0u; pi < parts.len; ++pi) {
+      Str part = parts[pi].trim();
+      int32_t eqp = -1;
+      for (uint32_t k = 0u, dp = 0u; k < part.n; ++k) {
+        if (part.p[k] == '(' || part.p[k] == '[') ++dp;
+        else if (part.p[k] == ')' || part.p[k] == ']') --dp;
+        else if (dp == 0 && part.p[k] == '=') { eqp = static_cast<int32_t>(k); break; }
+      }
+      Str decl_lhs = (eqp >= 0 ? part.slice(0u, static_cast<uint32_t>(eqp)) : part).trim();
+      bool is_ptr_or_arr = (decl_lhs.find_char('[') >= 0 || decl_lhs.find_char('*') >= 0 ||
+                            base_ty.find_char('*') >= 0);
+      uint32_t end = decl_lhs.n;
+      while (end > 0u && is_ws(decl_lhs.p[end - 1u])) --end;
+      uint32_t st = end;
+      while (st > 0u && is_word(decl_lhs.p[st - 1u])) --st;
+      Str vname = decl_lhs.slice(st, end);
+      if (!is_ident_exact_opt(vname)) continue;
+
+      Str rec_ty = is_ptr_or_arr ? str_c("__ptr_or_arr__") : base_ty;
+      if (var_types.has(vname)) {
+        if (!var_types.get(vname).eq(rec_ty)) {
+          if (!ambiguous.add(a, vname)) { ctx.oom = true; return; }
+        }
+      } else {
+        if (!var_types.set(a, vname, rec_ty)) { ctx.oom = true; return; }
+      }
+    }
+  }
+
+  for (uint32_t bi = 0u; bi < body.len; ++bi) {
+    StyleRec& r = body[bi];
+    if (r.removed() || r.blank()) continue;
+    if (r.code.find_c("uintptr_t") < 0) continue;
+
+    Str s = r.code;
+    StrBuf sb{};
+    bool any_rep = false;
+    uint32_t copied = 0u;
+    for (uint32_t pos = 0u; pos + 11u <= s.n; ++pos) {
+      if (s.p[pos] != '(') continue;
+      uint32_t q = pos;
+      while (q > 0u && is_ws(s.p[q - 1u])) --q;
+      if (q > 0u && is_word(s.p[q - 1u])) continue;
+
+      uint32_t k = pos + 1u;
+      while (k < s.n && is_ws(s.p[k])) ++k;
+      if (k + 9u > s.n || !bytes_eq(s.p + k, "uintptr_t", 9u)) continue;
+      k += 9u;
+      while (k < s.n && is_ws(s.p[k])) ++k;
+      if (k >= s.n || s.p[k] != ')') continue;
+      ++k;
+      while (k < s.n && is_ws(s.p[k])) ++k;
+      if (k >= s.n || !is_word(s.p[k]) || is_digit(s.p[k])) continue;
+      uint32_t id_st = k;
+      while (k < s.n && is_word(s.p[k])) ++k;
+      Str vname = s.slice(id_st, k);
+      if (ambiguous.has(vname) || !is_u64_or_uptr_type_opt(var_types.get(vname))) continue;
+
+      uint32_t aft = k;
+      while (aft < s.n && is_ws(s.p[aft])) ++aft;
+      if (aft < s.n && (s.p[aft] == '(' || s.p[aft] == '[' || s.p[aft] == '.' ||
+                        (aft + 1u < s.n && s.p[aft] == '-' && s.p[aft + 1u] == '>') ||
+                        (aft + 1u < s.n && s.p[aft] == '+' && s.p[aft + 1u] == '+') ||
+                        (aft + 1u < s.n && s.p[aft] == '-' && s.p[aft + 1u] == '-'))) {
+        continue;
+      }
+
+      sb.push_str(a, s.slice(copied, pos));
+      sb.push_str(a, vname);
+      copied = k;
+      pos = copied - 1u;
+      any_rep = true;
+    }
+    if (any_rep) {
+      sb.push_str(a, s.slice(copied, s.n));
+      if (ctx.check_oom()) return;
+      r.code = sb.view();
+    }
+  }
+}
+
 static void fold_readonly_ptr_shadows_opt(
     StyleCtx& ctx, const SigInfo& sig, AVec<StyleRec>& body) {
   VolatileArena& a = ctx.a;
@@ -5298,6 +5976,11 @@ bool run_pre_tidy_optimization(
   if (ctx.check_oom()) return false;
   // Round 8 Lane 4: Promote uint32_t locals used strictly as signed via (int32_t)/(int) casts
   promote_u32_signed_cast_locals_opt(ctx, sig, body);
+  if (ctx.check_oom()) return false;
+  // Round 9 Lane 3: Narrow uint64/uint64_t locals to uint32_t when all uses are 32-bit, then strip redundant (uintptr_t)v
+  narrow_u64_to_u32_all_32bit_opt(ctx, sig, body);
+  if (ctx.check_oom()) return false;
+  strip_redundant_uintptr_casts_opt(ctx, sig, body);
   return !ctx.check_oom();
 }
 

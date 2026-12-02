@@ -818,11 +818,10 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       }
     };
     const isUnstructRec = (rc) => /^goto(?:$|\W)/.test(rc) || (/^[A-Za-z_][A-Za-z0-9_]*:$/.test(rc) && rc !== 'default:');
-    const hasSegmentCtrlJump = (rc, allowReturn) => {
+    const hasSegmentCtrlJump = (rc) => {
       if (!rc) return false;
       if (rc.endsWith(':')) return true;
       if (/\b(?:case|default|switch|break|continue|goto)\b/.test(rc)) return true;
-      if (!allowReturn && /\breturn\b/.test(rc)) return true;
       return false;
     };
     const isBracelessCtrl = (rc) => {
@@ -863,7 +862,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       }
       if (depthOk && depth === 0) {
         const isRedefOf = (ri, vname) => {
-          if (ri >= recs.length || prevBraceless[ri]) return null;
+          if (ri >= recs.length || recDepth[ri] !== 0 || (recs[ri].indent ?? 0) !== topIndent || prevBraceless[ri]) return null;
           const it = itemByRec0.get(recs[ri]);
           if (!it || it.st.kind !== 'expr' || !it.st.e) return null;
           const en = it.st.e;
@@ -909,7 +908,6 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
 
             let endRi = recs.length - 1;
             let foundEnd = depth0 === 0;
-            let endedAtReturn = false;
             for (let k = ri + 1; k < recs.length; k++) {
               if (recs[k].blank || recs[k].removed) continue;
               if (recDepth[k] < depth0) {
@@ -925,7 +923,6 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
                 if (itemByRec0.get(recs[k])?.st.kind === 'return') {
                   endRi = k;
                   foundEnd = true;
-                  endedAtReturn = true;
                   break;
                 }
               }
@@ -936,7 +933,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
             for (let k = ri; k <= endRi; k++) {
               if (recs[k].blank || recs[k].removed) continue;
               if (k < endRi && recDepth[k] < depth0) { rangeOk = false; break; }
-              if (hasSegmentCtrlJump((recs[k].code ?? '').trim(), endedAtReturn && k === endRi)) {
+              if (hasSegmentCtrlJump((recs[k].code ?? '').trim())) {
                 rangeOk = false;
                 break;
               }

@@ -586,7 +586,7 @@ static bool is_unstructured_rec(Str rc) {
   return false;
 }
 
-static bool has_segment_ctrl_jump(Str rc, bool allow_return) {
+static bool has_segment_ctrl_jump(Str rc) {
   if (rc.empty()) return false;
   if (rc.p[rc.n - 1u] == ':') return true;
   if (code_has_ident_word(rc, Str{"case", 4u}) ||
@@ -597,7 +597,6 @@ static bool has_segment_ctrl_jump(Str rc, bool allow_return) {
       code_has_ident_word(rc, Str{"goto", 4u})) {
     return true;
   }
-  if (!allow_return && code_has_ident_word(rc, Str{"return", 6u})) return true;
   return false;
 }
 
@@ -664,7 +663,7 @@ void TidyCtx::run_narrowing_passes() {
         }
         if (depth_ok && depth == 0) {
           auto is_redef_of = [&](uint32_t ri, Str vname, uint32_t* out_rhs) -> bool {
-            if (ri >= rec_count || prev_braceless[ri]) return false;
+            if (ri >= rec_count || rec_depth[ri] != 0 || rec_indent[ri] != top_indent || prev_braceless[ri]) return false;
             int32_t iidx = item_idx_of_rec[ri];
             if (iidx < 0) return false;
             const Stmt& st = items[static_cast<uint32_t>(iidx)].st;
@@ -726,7 +725,6 @@ void TidyCtx::run_narrowing_passes() {
               // next unconditional redef of `v` or `return`, or end of function when depth0 == 0.
               uint32_t end_ri = rec_count - 1u;
               bool found_end = (depth0 == 0);
-              bool ended_at_return = false;
               for (uint32_t k = ri + 1u; k < rec_count; ++k) {
                 if ((rec_flags[k] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
                 if (rec_depth[k] < depth0) {
@@ -742,7 +740,6 @@ void TidyCtx::run_narrowing_passes() {
                   if (item_idx_of_rec[k] >= 0 && items[static_cast<uint32_t>(item_idx_of_rec[k])].st.kind == SK_RETURN) {
                     end_ri = k;
                     found_end = true;
-                    ended_at_return = true;
                     break;
                   }
                 }
@@ -754,7 +751,7 @@ void TidyCtx::run_narrowing_passes() {
               for (uint32_t k = ri; k <= end_ri; ++k) {
                 if ((rec_flags[k] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
                 if (k < end_ri && rec_depth[k] < depth0) { range_ok = false; break; }
-                if (has_segment_ctrl_jump(rec_code[k].trim(), ended_at_return && k == end_ri)) {
+                if (has_segment_ctrl_jump(rec_code[k].trim())) {
                   range_ok = false;
                   break;
                 }

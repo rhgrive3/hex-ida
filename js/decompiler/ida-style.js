@@ -23,6 +23,7 @@
 
 import { cStringLiteral } from './string-literals.js';
 import { structureStateMachine } from './ida-structure.js';
+import { rewriteUniformGlobalBuffers } from '../core/hex-engine-bridge.js';
 import { tagStdSimplifyNegate } from './ida-structure-wasm-bridge.js';
 import { tidyExpressions } from './ida-expr.js';
 import {
@@ -6972,6 +6973,480 @@ function idaStyleCore(lines, options) {
     }
   }
 
+  // Round 9 Lane 3: Narrow uint64/uint64_t locals to uint32_t when all uses are 32-bit (1:1 with C++ ida_style_opt.cpp)
+  {
+    const isU64LocalType = (ty) => /^(?:(?:const|register)\s+)*(?:uint64|uint64_t)$/.test(String(ty ?? '').trim());
+    const isU64OrUptrType = (ty) => /^(?:(?:const|register|static|volatile)\s+)*(?:uint64|uint64_t|uintptr_t)$/.test(String(ty ?? '').trim());
+    const is32ScalarInt = (ty) => /^(?:(?:const|register)\s+)*(?:int|int32_t|int32|signed\s+int|uint32_t|uint32|unsigned\s+int)$/.test(String(ty ?? '').trim());
+    const containsWord = (s, w) => {
+      if (!w || s.length < w.length) return false;
+      let pos = 0;
+      while (pos + w.length <= s.length) {
+        const idx = s.indexOf(w, pos);
+        if (idx < 0) return false;
+        const lb = idx === 0 || !/[A-Za-z0-9_]/.test(s[idx - 1]);
+        const rb = idx + w.length === s.length || !/[A-Za-z0-9_]/.test(s[idx + w.length]);
+        if (lb && rb) return true;
+        pos = idx + 1;
+      }
+      return false;
+    };
+    const isCastToU32OrI32Before = (code, pos) => {
+      let p = pos;
+      while (p > 0 && /\s/.test(code[p - 1])) p--;
+      if (p < 5 || code[p - 1] !== ')') return null;
+      let lp = p - 1;
+      let d = 1;
+      while (lp > 0 && d > 0) {
+        lp--;
+        if (code[lp] === ')') d++;
+        else if (code[lp] === '(') d--;
+      }
+      if (d !== 0) return null;
+      const inner = code.slice(lp + 1, p - 1).trim();
+      const isU32 = inner === 'uint32_t';
+      if (!isU32 && inner !== 'int32_t' && inner !== 'int') return null;
+      let q = lp;
+      while (q > 0 && /\s/.test(code[q - 1])) q--;
+      if (q > 0 && /[A-Za-z0-9_*]/.test(code[q - 1])) return null;
+      return { castStart: lp, isU32 };
+    };
+    const parseU64Lit = (tok) => {
+      const t = tok.trim();
+      if (!t || t.includes('.')) return null;
+      const m = /^(0[xX][0-9A-Fa-f]+|[0-9]+)([uUlL]*)$/.exec(t);
+      if (!m) return null;
+      try { return BigInt(m[1]); } catch { return null; }
+    };
+    const isStrictU32Rhs = (rhs, varTypes) => {
+      const t = rhs.trim();
+      if (!t) return false;
+      if (t[0] === '(') {
+        let d = 0, cl = -1;
+        for (let i = 0; i < t.length; i++) {
+          if (t[i] === '(') d++;
+          else if (t[i] === ')') { d--; if (d === 0) { cl = i; break; } }
+        }
+        if (cl > 1 && cl + 1 < t.length) {
+          const castTy = t.slice(1, cl).trim();
+          if (castTy === 'uint32_t' || castTy === 'int32_t') {
+            const rest = t.slice(cl + 1).trim();
+            if (rest) {
+              if (rest[0] === '(') {
+                let rd = 0, rcl = -1;
+                for (let i = 0; i < rest.length; i++) {
+                  if (rest[i] === '(') rd++;
+                  else if (rest[i] === ')') { rd--; if (rd === 0) { rcl = i; break; } }
+                }
+                if (rcl + 1 === rest.length) return true;
+              } else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(rest) || parseU64Lit(rest) !== null) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+      const lv = parseU64Lit(t);
+      if (lv !== null && lv <= 0xFFFFFFFFn) return true;
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(t)) return is32ScalarInt(varTypes.get(t));
+      return false;
+    };
+    const stripUllLit = (tok) => {
+      const t = tok.trim();
+      const lv = parseU64Lit(t);
+      if (lv === null || lv > 0xFFFFFFFFn) return t;
+      if (/(?:ULL|ull|Ull|uLL)$/.test(t)) {
+        const core = t.slice(0, -3);
+        return lv > 0x7FFFFFFFn ? `${core}u` : core;
+      }
+      if (/(?:LL|ll)$/.test(t)) return t.slice(0, -2);
+      return t;
+    };
+
+    const curSigU64 = parseSignature(sigRec.code) ?? sig;
+    const retIs32 = is32ScalarInt(curSigU64.ret);
+    const paramsSet = new Set();
+    const varTypes = new Map();
+    for (const [pk, pv] of curSigU64.params) {
+      paramsSet.add(pk);
+      varTypes.set(pk, pv);
+    }
+    const cands = [];
+    const innerDecls = new Set();
+
+    for (let bi = 0; bi < body.length; bi++) {
+      const r = body[bi];
+      if (r.removed || r.blank || r.kind !== 'decl') continue;
+      const rc = r.code.trim();
+      if (!rc.endsWith(';')) continue;
+      const hasSvc = /\b(?:static|volatile|const)\b/.test(rc);
+      const withoutSemi = rc.slice(0, -1).trim();
+      const parts = splitTop(withoutSemi, ',');
+      if (!parts.length) continue;
+      const p0 = parts[0].trim();
+      let eq0 = -1;
+      for (let k = 0, dp = 0; k < p0.length; k++) {
+        if (p0[k] === '(' || p0[k] === '[') dp++;
+        else if (p0[k] === ')' || p0[k] === ']') dp--;
+        else if (dp === 0 && p0[k] === '=') { eq0 = k; break; }
+      }
+      const lhs0 = (eq0 >= 0 ? p0.slice(0, eq0) : p0).trim();
+      const lm0 = /^(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(lhs0);
+      if (!lm0) continue;
+      const baseTy = lm0[1].trim();
+
+      for (let pi = 0; pi < parts.length; pi++) {
+        const part = parts[pi].trim();
+        let eqp = -1;
+        for (let k = 0, dp = 0; k < part.length; k++) {
+          if (part[k] === '(' || part[k] === '[') dp++;
+          else if (part[k] === ')' || part[k] === ']') dp--;
+          else if (dp === 0 && part[k] === '=') { eqp = k; break; }
+        }
+        const declLhs = (eqp >= 0 ? part.slice(0, eqp) : part).trim();
+        const initRhs = eqp >= 0 ? part.slice(eqp + 1).trim() : '';
+        const hasInit = eqp >= 0;
+        const isArrOrPtr = declLhs.includes('[') || declLhs.includes('*') || baseTy.includes('*');
+        const vm = /([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(declLhs);
+        if (!vm) continue;
+        const vname = vm[1];
+
+        if (r.indent !== bodyIndent || varTypes.has(vname)) {
+          innerDecls.add(vname);
+        } else if (!isArrOrPtr) {
+          varTypes.set(vname, baseTy);
+        } else {
+          varTypes.set(vname, '__ptr_or_arr__');
+        }
+
+        if (r.indent === bodyIndent && !hasSvc && !isArrOrPtr &&
+            !paramsSet.has(vname) && !innerDecls.has(vname) && isU64LocalType(baseTy)) {
+          const safeInit = !hasInit || isStrictU32Rhs(initRhs, varTypes);
+          cands.push({ name: vname, origTy: baseTy, declBi: bi, safeInit });
+        }
+      }
+    }
+
+    if (cands.length > 0) {
+      const accepted = [];
+      for (const c of cands) {
+        if (!c.safeInit || innerDecls.has(c.name)) continue;
+        let ok = true;
+        let u32CastCnt = 0;
+        for (let bi = 0; bi < body.length && ok; bi++) {
+          const r = body[bi];
+          if (r.removed || r.blank) continue;
+          if (!containsWord(r.code, c.name)) continue;
+
+          if (r.kind === 'decl') {
+            if (bi === c.declBi) continue;
+            const s = r.code;
+            let declIs32 = false;
+            const rc = s.trim();
+            if (rc.length > 1 && rc.endsWith(';')) {
+              const ws = rc.slice(0, -1).trim();
+              let eqp = -1;
+              for (let k = 0, dp = 0; k < ws.length; k++) {
+                if (ws[k] === '(' || ws[k] === '[') dp++;
+                else if (ws[k] === ')' || ws[k] === ']') dp--;
+                else if (dp === 0 && ws[k] === '=') { eqp = k; break; }
+              }
+              if (eqp > 0) {
+                const dl = ws.slice(0, eqp).trim();
+                const dr = ws.slice(eqp + 1).trim();
+                if (dr === c.name && !dl.includes('*') && !dl.includes('[')) {
+                  const lm = /^(.+?)\s+[A-Za-z_][A-Za-z0-9_]*$/.exec(dl);
+                  if (lm && is32ScalarInt(lm[1])) declIs32 = true;
+                }
+              }
+            }
+            if (declIs32) continue;
+            for (let pos = 0; pos + c.name.length <= s.length; pos++) {
+              if (!s.startsWith(c.name, pos)) continue;
+              const lb = pos === 0 || !/[A-Za-z0-9_]/.test(s[pos - 1]);
+              const rb = pos + c.name.length === s.length || !/[A-Za-z0-9_]/.test(s[pos + c.name.length]);
+              if (!lb || !rb) continue;
+              const end = pos + c.name.length;
+              let aft = end;
+              while (aft < s.length && /\s/.test(s[aft])) aft++;
+              if (aft < s.length && (s[aft] === '(' || s[aft] === '[' || s[aft] === '.' ||
+                  s.slice(aft, aft + 2) === '->' || s.slice(aft, aft + 2) === '++' || s.slice(aft, aft + 2) === '--')) {
+                ok = false; break;
+              }
+              const ci = isCastToU32OrI32Before(s, pos);
+              if (!ci) { ok = false; break; }
+              if (ci.isU32) u32CastCnt++;
+            }
+            continue;
+          }
+
+          const s = r.code;
+          for (let pos = 0; pos + c.name.length <= s.length && ok; pos++) {
+            if (!s.startsWith(c.name, pos)) continue;
+            const lb = pos === 0 || !/[A-Za-z0-9_]/.test(s[pos - 1]);
+            const rb = pos + c.name.length === s.length || !/[A-Za-z0-9_]/.test(s[pos + c.name.length]);
+            if (!lb || !rb) continue;
+            const end = pos + c.name.length;
+            let aft = end;
+            while (aft < s.length && /\s/.test(s[aft])) aft++;
+            if (aft < s.length && (s[aft] === '(' || s[aft] === '[' || s[aft] === '.' ||
+                s.slice(aft, aft + 2) === '->' || s.slice(aft, aft + 2) === '++' || s.slice(aft, aft + 2) === '--')) {
+              ok = false; break;
+            }
+            let bef = pos;
+            while (bef > 0 && /\s/.test(s[bef - 1])) bef--;
+            if (bef > 0 && (s[bef - 1] === '&' || s.slice(bef - 2, bef) === '++' || s.slice(bef - 2, bef) === '--')) {
+              ok = false; break;
+            }
+
+            const ci = isCastToU32OrI32Before(s, pos);
+            if (ci) {
+              if (ci.isU32) u32CastCnt++;
+              continue;
+            }
+
+            const isAssignLhs = aft < s.length && s[aft] === '=' && s[aft + 1] !== '=';
+            if (isAssignLhs && (bef === 0 || ';{('.includes(s[bef - 1]))) {
+              const rhsSt = aft + 1;
+              let dp = 0, brk = 0, rhsEnd = rhsSt, foundEnd = false;
+              for (; rhsEnd < s.length; rhsEnd++) {
+                const ch = s[rhsEnd];
+                if (ch === '(') dp++;
+                else if (ch === ')') {
+                  if (dp === 0 && brk === 0) { foundEnd = true; break; }
+                  dp--;
+                } else if (ch === '[') brk++;
+                else if (ch === ']') brk--;
+                else if (ch === ';' && dp === 0 && brk === 0) { foundEnd = true; break; }
+              }
+              if (!foundEnd || !isStrictU32Rhs(s.slice(rhsSt, rhsEnd), varTypes)) {
+                ok = false; break;
+              }
+              continue;
+            }
+
+            if (bef > 0 && s[bef - 1] === '=' &&
+                (bef < 2 || !'=!<>+-*/%&|^'.includes(s[bef - 2])) &&
+                aft < s.length && (s[aft] === ';' || s[aft] === ')')) {
+              let lEnd = bef - 1;
+              while (lEnd > 0 && /\s/.test(s[lEnd - 1])) lEnd--;
+              let lSt = lEnd;
+              while (lSt > 0 && /[A-Za-z0-9_]/.test(s[lSt - 1])) lSt--;
+              const lhsIdent = s.slice(lSt, lEnd);
+              let lbef = lSt;
+              while (lbef > 0 && /\s/.test(s[lbef - 1])) lbef--;
+              if ((lbef === 0 || ';{('.includes(s[lbef - 1])) &&
+                  /^[A-Za-z_][A-Za-z0-9_]*$/.test(lhsIdent) && is32ScalarInt(varTypes.get(lhsIdent))) {
+                continue;
+              }
+            }
+
+            if (retIs32 && bef >= 6 && s.slice(bef - 6, bef) === 'return' &&
+                (bef === 6 || !/[A-Za-z0-9_]/.test(s[bef - 7])) &&
+                aft < s.length && s[aft] === ';') {
+              continue;
+            }
+
+            ok = false;
+          }
+        }
+        if (ok && u32CastCnt > 0) accepted.push(c);
+      }
+
+      for (let ci = 0; ci < accepted.length; ci++) {
+        const c = accepted[ci];
+        const dr = body[c.declBi];
+        const rc = dr.code.trim();
+        const withoutSemi = rc.slice(0, -1).trim();
+        const parts = splitTop(withoutSemi, ',');
+        const fixDeclPart = (part) => {
+          let eqp = -1;
+          for (let k = 0, dp = 0; k < part.length; k++) {
+            if (part[k] === '(' || part[k] === '[') dp++;
+            else if (part[k] === ')' || part[k] === ']') dp--;
+            else if (dp === 0 && part[k] === '=') { eqp = k; break; }
+          }
+          if (eqp < 0) return part;
+          const lhs = part.slice(0, eqp).trim();
+          const rhs = part.slice(eqp + 1).trim();
+          const fixedRhs = stripUllLit(rhs);
+          return fixedRhs === rhs ? part : `${lhs} = ${fixedRhs}`;
+        };
+        if (parts.length === 1) {
+          const fixed = fixDeclPart(rc.slice(0, -1));
+          const ns = fixed.indexOf(c.origTy);
+          if (ns >= 0) dr.code = `${fixed.slice(0, ns)}uint32_t${fixed.slice(ns + c.origTy.length)};`;
+        } else if (parts.length > 1) {
+          const p0 = parts[0].trim();
+          let eq0 = -1;
+          for (let k = 0, dp = 0; k < p0.length; k++) {
+            if (p0[k] === '(' || p0[k] === '[') dp++;
+            else if (p0[k] === ')' || p0[k] === ']') dp--;
+            else if (dp === 0 && p0[k] === '=') { eq0 = k; break; }
+          }
+          const lhs0 = (eq0 >= 0 ? p0.slice(0, eq0) : p0).trim();
+          const lm0 = /^(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(lhs0);
+          const tyPrefix = lm0 ? lm0[1].trim() : c.origTy;
+          const p0Rest = lm0 ? p0.slice(lhs0.length - lm0[2].length).trim() : p0;
+          const keepParts = [];
+          let movedDecl = '';
+          for (let pi = 0; pi < parts.length; pi++) {
+            const part = pi === 0 ? p0Rest : parts[pi].trim();
+            const vm = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
+            if (vm && vm[1] === c.name) movedDecl = fixDeclPart(part);
+            else keepParts.push(part);
+          }
+          if (movedDecl) {
+            if (keepParts.length === 0) {
+              dr.code = `uint32_t ${movedDecl};`;
+            } else {
+              dr.code = `${tyPrefix} ${keepParts.join(', ')};`;
+              body.splice(c.declBi + 1, 0, {
+                indent: dr.indent,
+                code: `uint32_t ${movedDecl};`,
+                cmt: '',
+                kind: 'decl',
+                blank: false,
+                removed: false,
+                lits: [],
+              });
+              for (let cj = ci + 1; cj < accepted.length; cj++) {
+                if (accepted[cj].declBi > c.declBi) accepted[cj].declBi++;
+              }
+            }
+          }
+        }
+
+        for (let bi = 0; bi < body.length; bi++) {
+          const r = body[bi];
+          if (r.removed || r.blank || (r.kind === 'decl' && bi === c.declBi)) continue;
+          if (!containsWord(r.code, c.name)) continue;
+          const s = r.code;
+          let outS = '', copied = 0, anyRep = false;
+          for (let pos = 0; pos + c.name.length <= s.length; pos++) {
+            if (!s.startsWith(c.name, pos)) continue;
+            const lb = pos === 0 || !/[A-Za-z0-9_]/.test(s[pos - 1]);
+            const rb = pos + c.name.length === s.length || !/[A-Za-z0-9_]/.test(s[pos + c.name.length]);
+            if (!lb || !rb) continue;
+
+            const ciCast = isCastToU32OrI32Before(s, pos);
+            if (ciCast && ciCast.isU32) {
+              outS += s.slice(copied, ciCast.castStart) + c.name;
+              copied = pos + c.name.length;
+              pos = copied - 1;
+              anyRep = true;
+              continue;
+            }
+
+            if (r.kind !== 'decl') {
+              const end = pos + c.name.length;
+              let aft = end;
+              while (aft < s.length && /\s/.test(s[aft])) aft++;
+              let bef = pos;
+              while (bef > 0 && /\s/.test(s[bef - 1])) bef--;
+              if (aft < s.length && s[aft] === '=' && s[aft + 1] !== '=' &&
+                  (bef === 0 || ';{('.includes(s[bef - 1]))) {
+                let rhsSt = aft + 1;
+                while (rhsSt < s.length && /\s/.test(s[rhsSt])) rhsSt++;
+                let rhsEnd = rhsSt;
+                while (rhsEnd < s.length && s[rhsEnd] !== ';' && s[rhsEnd] !== ')') rhsEnd++;
+                const rhsRaw = s.slice(rhsSt, rhsEnd).trim();
+                const fixedLit = stripUllLit(rhsRaw);
+                if (fixedLit !== rhsRaw) {
+                  outS += s.slice(copied, rhsSt) + fixedLit;
+                  copied = rhsSt + rhsRaw.length;
+                  pos = copied - 1;
+                  anyRep = true;
+                }
+              }
+            }
+          }
+          if (anyRep) r.code = outS + s.slice(copied);
+        }
+      }
+    }
+
+    // Strip redundant (uintptr_t)v on uint64/uint64_t/uintptr_t locals/params
+    const uptrVarTypes = new Map();
+    const ambiguousUptr = new Set();
+    for (const [pk, pv] of curSigU64.params) uptrVarTypes.set(pk, pv);
+    for (let bi = 0; bi < body.length; bi++) {
+      const r = body[bi];
+      if (r.removed || r.blank || r.kind !== 'decl') continue;
+      const rc = r.code.trim();
+      if (!rc.endsWith(';')) continue;
+      const parts = splitTop(rc.slice(0, -1).trim(), ',');
+      if (!parts.length) continue;
+      const p0 = parts[0].trim();
+      let eq0 = -1;
+      for (let k = 0, dp = 0; k < p0.length; k++) {
+        if (p0[k] === '(' || p0[k] === '[') dp++;
+        else if (p0[k] === ')' || p0[k] === ']') dp--;
+        else if (dp === 0 && p0[k] === '=') { eq0 = k; break; }
+      }
+      const lhs0 = (eq0 >= 0 ? p0.slice(0, eq0) : p0).trim();
+      const lm0 = /^(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(lhs0);
+      if (!lm0) continue;
+      const baseTy = lm0[1].trim();
+      for (const rawPart of parts) {
+        const part = rawPart.trim();
+        let eqp = -1;
+        for (let k = 0, dp = 0; k < part.length; k++) {
+          if (part[k] === '(' || part[k] === '[') dp++;
+          else if (part[k] === ')' || part[k] === ']') dp--;
+          else if (dp === 0 && part[k] === '=') { eqp = k; break; }
+        }
+        const declLhs = (eqp >= 0 ? part.slice(0, eqp) : part).trim();
+        const isPtrOrArr = declLhs.includes('[') || declLhs.includes('*') || baseTy.includes('*');
+        const vm = /([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(declLhs);
+        if (!vm) continue;
+        const vname = vm[1];
+        const recTy = isPtrOrArr ? '__ptr_or_arr__' : baseTy;
+        if (uptrVarTypes.has(vname)) {
+          if (uptrVarTypes.get(vname) !== recTy) ambiguousUptr.add(vname);
+        } else {
+          uptrVarTypes.set(vname, recTy);
+        }
+      }
+    }
+    for (let bi = 0; bi < body.length; bi++) {
+      const r = body[bi];
+      if (r.removed || r.blank || !r.code.includes('uintptr_t')) continue;
+      const s = r.code;
+      let outS = '', copied = 0, anyRep = false;
+      for (let pos = 0; pos + 11 <= s.length; pos++) {
+        if (s[pos] !== '(') continue;
+        let q = pos;
+        while (q > 0 && /\s/.test(s[q - 1])) q--;
+        if (q > 0 && /[A-Za-z0-9_]/.test(s[q - 1])) continue;
+        let k = pos + 1;
+        while (k < s.length && /\s/.test(s[k])) k++;
+        if (!s.startsWith('uintptr_t', k)) continue;
+        k += 9;
+        while (k < s.length && /\s/.test(s[k])) k++;
+        if (s[k] !== ')') continue;
+        k++;
+        while (k < s.length && /\s/.test(s[k])) k++;
+        if (k >= s.length || !/[A-Za-z_]/.test(s[k])) continue;
+        const idSt = k;
+        while (k < s.length && /[A-Za-z0-9_]/.test(s[k])) k++;
+        const vname = s.slice(idSt, k);
+        if (ambiguousUptr.has(vname) || !isU64OrUptrType(uptrVarTypes.get(vname))) continue;
+        let aft = k;
+        while (aft < s.length && /\s/.test(s[aft])) aft++;
+        if (aft < s.length && (s[aft] === '(' || s[aft] === '[' || s[aft] === '.' ||
+            s.slice(aft, aft + 2) === '->' || s.slice(aft, aft + 2) === '++' || s.slice(aft, aft + 2) === '--')) {
+          continue;
+        }
+        outS += s.slice(copied, pos) + vname;
+        copied = k;
+        pos = copied - 1;
+        anyRep = true;
+      }
+      if (anyRep) r.code = outS + s.slice(copied);
+    }
+  }
+
   // C11-safe `(T *)(uintptr_t)expr` reduction, cast cleanup & immediate single-use forward sub (both modes; 1:1 mirror of ida_style_post.cpp run_reexec_safe_polish)
   {
     const curSigPost = parseSignature(sigRec.code);
@@ -10822,7 +11297,17 @@ export function liftReexecutableLines(lines, options = {}) {
   const finalLines = pruneUnusedGlobalDefines(
     cleanupReexecutableCasts(foldDwarfPtrParamShadows(foldDeadParamAliasDecls(inlineRoStringGlobalDefines(res.lines)))),
   );
-  return { ...res, lines: ensureStringHeaderForMemset(finalLines) };
+  const withStrHdr = ensureStringHeaderForMemset(finalLines);
+  const rawText = withStrHdr.map((l) => (typeof l === 'string' ? l : (l && typeof l.text === 'string' ? l.text : ''))).join('\n');
+  const ugRes = rewriteUniformGlobalBuffers(rawText, { fileBytes: options.fileBytes ?? null, sections: options.sections ?? null });
+  if (ugRes.changed) {
+    const nextTexts = ugRes.text.split('\n');
+    if (nextTexts.length === withStrHdr.length) {
+      const mappedLines = withStrHdr.map((l, i) => (typeof l === 'string' ? nextTexts[i] : { ...l, text: nextTexts[i] }));
+      return { ...res, lines: mappedLines, applied: true };
+    }
+  }
+  return { ...res, lines: withStrHdr };
 }
 
 export function liftReexecutableText(pseudoC, options = {}) {
