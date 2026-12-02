@@ -10,7 +10,7 @@
     "lint": "node tests/check.mjs",
     "freebuff:setup": "node scripts/freebuff-setup.mjs",
     "freebuff:test": "node tests/freebuff-wrappers.mjs",
-    "check": "npm run lint && npm run invariants:test && npm run migration:test && npm run module-boundaries:test && npm run evidence-writers:test && npm run semantic-v2:test && npm run phase4:test && npm run phase5:test && npm run phase6:test && npm run effects:test && npm run phase7:test && npm run phase8:test && npm run phase9:test && npm run phase10:test && npm run phase11:test && npm run phase12:test && npm test && npm run benchmark:baseline",
+    "check": "npm run lint && npm run typecheck:test && npm run invariants:test && npm run migration:test && npm run module-boundaries:test && npm run evidence-writers:test && npm run semantic-v2:test && npm run phase4:test && npm run phase5:test && npm run phase6:test && npm run effects:test && npm run phase7:test && npm run phase8:test && npm run phase9:test && npm run phase10:test && npm run phase11:test && npm run phase12:test && npm test && npm run benchmark:baseline",
     "check:parallel": "node scripts/run-check-parallel.mjs",
     "check:one": "node scripts/run-one-check.mjs",
     "invariants:test": "node tools/validation/invariant-gates.mjs",
@@ -121,11 +121,13 @@
     "full-review:test": "node --test tests/full-review-track-01.test.mjs tests/full-review-track-02.test.mjs tests/full-review-track-03.test.mjs tests/full-review-track-04.test.mjs tests/full-review-track-05.test.mjs tests/full-review-track-06.test.mjs tests/full-review-track-07.test.mjs tests/full-review-track-08.test.mjs tests/full-review-track-09.test.mjs tests/full-review-track-10.test.mjs",
     "differentiation:test": "node --test tests/live-propagation.test.mjs tests/hexdb-session-persistence.test.mjs tests/html-report-exporter.test.mjs tests/hex-ida-mcp.test.mjs tests/differentiation-integration.test.mjs",
     "audit:bainary-test": "node scripts/bainary-test-audit.mjs",
-    "test:cpp-native": "node scripts/run-cpp-native-tests.mjs"
+    "test:cpp-native": "node scripts/run-cpp-native-tests.mjs",
+    "typecheck:test": "node tools/validation/typecheck-ratchet.mjs --run"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
     "playwright": "1.65.1",
+    "typescript": "7.0.2",
     "wrangler": "^4.168.0"
   }
 }
