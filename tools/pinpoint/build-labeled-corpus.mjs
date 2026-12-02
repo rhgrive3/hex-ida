@@ -1327,6 +1327,85 @@ export async function buildCorpus(options = {}) {
   return { jsonlBody, corpusSha256, summary, summaryBody, summarySha256 };
 }
 
+export function canonicalizeTargets(rawTargets) {
+  if (!Array.isArray(rawTargets) || rawTargets.length === 0) {
+    return DEFAULT_TARGETS.map((t) => t.id);
+  }
+  const requestedSet = new Set(rawTargets);
+  const canonical = DEFAULT_TARGETS.filter((t) => requestedSet.has(t.id)).map((t) => t.id);
+  const unknown = [...requestedSet]
+    .filter((id) => !DEFAULT_TARGETS.some((t) => t.id === id))
+    .sort(cmpStr);
+  return [...canonical, ...unknown];
+}
+
+export function verifyCorpusArtifactsOnDisk({ jsonlPath, summaryPath, expectedRun, opts }) {
+  if (!fs.existsSync(jsonlPath)) {
+    return { ok: false, reason: `corpus JSONL missing: ${jsonlPath}`, details: [] };
+  }
+  if (!fs.existsSync(summaryPath)) {
+    return { ok: false, reason: `corpus summary missing: ${summaryPath}`, details: [] };
+  }
+
+  const diskJsonlBytes = fs.readFileSync(jsonlPath);
+  const diskJsonlSha256 = sha256Hex(diskJsonlBytes);
+  const diskSummaryRaw = fs.readFileSync(summaryPath, 'utf8');
+
+  let existingMeta = null;
+  try {
+    existingMeta = JSON.parse(diskSummaryRaw);
+  } catch (err) {
+    return { ok: false, reason: `invalid JSON in ${summaryPath}: ${err?.message || err}`, details: [] };
+  }
+
+  const requestedTargets = canonicalizeTargets(opts?.targets);
+  const configMatches = Boolean(
+    existingMeta
+    && existingMeta.config
+    && existingMeta.config.sample === opts.sample
+    && existingMeta.config.maxCandidates === opts.maxCandidates
+    && existingMeta.config.verify === opts.verify
+    && JSON.stringify(existingMeta.config.targets) === JSON.stringify(requestedTargets)
+  );
+  if (!configMatches) {
+    return {
+      ok: false,
+      reason: `config mismatch against ${summaryPath}`,
+      details: [
+        `expected config: ${canonicalJson({ sample: opts.sample, maxCandidates: opts.maxCandidates, targets: requestedTargets, verify: opts.verify })}`,
+        `actual   config: ${canonicalJson(existingMeta?.config || null)}`,
+      ],
+    };
+  }
+
+  if (diskJsonlSha256 !== expectedRun.corpusSha256 || existingMeta.corpusSha256 !== expectedRun.corpusSha256) {
+    return {
+      ok: false,
+      reason: `corpus JSONL SHA-256 mismatch against ${jsonlPath}`,
+      details: [
+        `expected corpusSha256:  ${expectedRun.corpusSha256}`,
+        `disk jsonl sha256:      ${diskJsonlSha256}`,
+        `summary corpusSha256:   ${existingMeta.corpusSha256}`,
+      ],
+    };
+  }
+
+  const diskSummaryCanonical = canonicalJson(existingMeta) + '\n';
+  const diskSummarySha256 = sha256Hex(diskSummaryCanonical);
+  if (diskSummaryCanonical !== expectedRun.summaryBody || diskSummarySha256 !== expectedRun.summarySha256) {
+    return {
+      ok: false,
+      reason: `summary canonical content mismatch against ${summaryPath}`,
+      details: [
+        `expected summarySha256: ${expectedRun.summarySha256}`,
+        `actual   summarySha256: ${diskSummarySha256}`,
+      ],
+    };
+  }
+
+  return { ok: true, corpusSha256: diskJsonlSha256, summarySha256: diskSummarySha256 };
+}
+
 /* ── CLI entry point ──────────────────────────────────────────── */
 
 function parseArgs(argv) {
@@ -1388,56 +1467,52 @@ async function main() {
   const summaryPath = path.join(opts.outDir, 'pinpoint-corpus.summary.json');
 
   if (opts.check) {
-    const existingMeta = !opts.doubleRun && fs.existsSync(summaryPath)
-      ? JSON.parse(fs.readFileSync(summaryPath, 'utf8'))
-      : null;
-    const requestedTargets = (opts.targets && opts.targets.length ? opts.targets : DEFAULT_TARGETS.map((t) => t.id));
-    const configMatches = Boolean(
-      existingMeta
-      && existingMeta.config
-      && existingMeta.config.sample === opts.sample
-      && existingMeta.config.maxCandidates === opts.maxCandidates
-      && existingMeta.config.verify === opts.verify
-      && JSON.stringify(existingMeta.config.targets) === JSON.stringify(requestedTargets)
-    );
-
-    const run1 = await buildCorpus({ ...opts, log });
-
-    if (configMatches) {
-      if (run1.corpusSha256 !== existingMeta.corpusSha256) {
+    if (opts.doubleRun) {
+      const run1 = await buildCorpus({ ...opts, log });
+      log('[L8] --check --double-run: running second isolated pass to verify determinism (read-only)...');
+      const run2 = await buildCorpus({ ...opts, log });
+      if (run1.corpusSha256 !== run2.corpusSha256 || run1.summarySha256 !== run2.summarySha256) {
         process.stderr.write(
-          `[L8] FAIL: determinism mismatch against ${summaryPath}\n`
-          + `  expected: ${existingMeta.corpusSha256}\n`
-          + `  actual:   ${run1.corpusSha256}\n`
+          `[L8] FAIL: non-deterministic corpus generation\n`
+          + `  run1 corpusSha256:  ${run1.corpusSha256}\n`
+          + `  run2 corpusSha256:  ${run2.corpusSha256}\n`
+          + `  run1 summarySha256: ${run1.summarySha256}\n`
+          + `  run2 summarySha256: ${run2.summarySha256}\n`
         );
         process.exitCode = 1;
         return;
       }
-      if (opts.json) process.stdout.write(JSON.stringify({ ok: true, mode: 'compare-existing', corpusSha256: run1.corpusSha256, totalQueries: run1.summary.totalQueries }, null, 2) + '\n');
-      else process.stdout.write(`PASS: deterministic corpus SHA-256 matched existing (${run1.corpusSha256}, ${run1.summary.totalQueries} queries)\n`);
+      if (opts.json) process.stdout.write(JSON.stringify({ ok: true, mode: 'double-run', corpusSha256: run1.corpusSha256, totalQueries: run1.summary.totalQueries }, null, 2) + '\n');
+      else process.stdout.write(`PASS: deterministic corpus SHA-256 verified across 2 runs (${run1.corpusSha256}, ${run1.summary.totalQueries} queries)\n`);
       return;
     }
 
-    log('[L8] --check: running second isolated pass to verify determinism...');
-    const run2 = await buildCorpus({ ...opts, log });
-    if (run1.corpusSha256 !== run2.corpusSha256 || run1.summarySha256 !== run2.summarySha256) {
-      process.stderr.write(
-        `[L8] FAIL: non-deterministic corpus generation\n`
-        + `  run1 corpusSha256:  ${run1.corpusSha256}\n`
-        + `  run2 corpusSha256:  ${run2.corpusSha256}\n`
-        + `  run1 summarySha256: ${run1.summarySha256}\n`
-        + `  run2 summarySha256: ${run2.summarySha256}\n`
-      );
+    if (!fs.existsSync(jsonlPath) || !fs.existsSync(summaryPath)) {
+      const missingFiles = [];
+      if (!fs.existsSync(jsonlPath)) missingFiles.push(jsonlPath);
+      if (!fs.existsSync(summaryPath)) missingFiles.push(summaryPath);
+      process.stderr.write(`[L8] FAIL: corpus artifact(s) missing for --check: ${missingFiles.join(', ')}\n`);
       process.exitCode = 1;
       return;
     }
-    if (opts.write) {
-      fs.mkdirSync(opts.outDir, { recursive: true });
-      fs.writeFileSync(jsonlPath, run1.jsonlBody, 'utf8');
-      fs.writeFileSync(summaryPath, JSON.stringify(run1.summary, null, 2) + '\n', 'utf8');
+
+    const run1 = await buildCorpus({ ...opts, log });
+    const checkResult = verifyCorpusArtifactsOnDisk({
+      jsonlPath,
+      summaryPath,
+      expectedRun: run1,
+      opts,
+    });
+    if (!checkResult.ok) {
+      process.stderr.write(`[L8] FAIL: ${checkResult.reason}\n`);
+      for (const detail of checkResult.details || []) {
+        process.stderr.write(`  ${detail}\n`);
+      }
+      process.exitCode = 1;
+      return;
     }
-    if (opts.json) process.stdout.write(JSON.stringify({ ok: true, mode: 'double-run', corpusSha256: run1.corpusSha256, totalQueries: run1.summary.totalQueries }, null, 2) + '\n');
-    else process.stdout.write(`PASS: deterministic corpus SHA-256 verified across 2 runs (${run1.corpusSha256}, ${run1.summary.totalQueries} queries)\n`);
+    if (opts.json) process.stdout.write(JSON.stringify({ ok: true, mode: 'compare-existing', corpusSha256: run1.corpusSha256, summarySha256: run1.summarySha256, totalQueries: run1.summary.totalQueries }, null, 2) + '\n');
+    else process.stdout.write(`PASS: deterministic corpus and summary matched existing (${run1.corpusSha256}, ${run1.summary.totalQueries} queries)\n`);
     return;
   }
 
