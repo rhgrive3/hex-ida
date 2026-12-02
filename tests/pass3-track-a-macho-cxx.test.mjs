@@ -22,16 +22,18 @@ function setAscii(bytes, offset, text, width = text.length) {
   bytes.set(encoded.subarray(0, width), offset);
 }
 
-test('P3-S03-001: format 9 (ARM64E_KERNEL) and format 12 (ARM64E_USERLAND24) use 4-byte stride in macho-dyld and chained', () => {
+// Apple <mach-o/fixup-chains.h>: ARM64E_KERNEL = 7 (stride 4), ARM64E_USERLAND = 9
+// (stride 8), ARM64E_FIRMWARE = 10 (stride 4), ARM64E_USERLAND24 = 12 (stride 8).
+test('P3-S03-001: format 9 (ARM64E_USERLAND) and format 12 (ARM64E_USERLAND24) use 8-byte stride in macho-dyld and chained', () => {
   // Direct decodeChainedPointer stride check
   assert.equal(decodeChainedPointer(0x100n, 1, 0x1000n).stride, 8);
   assert.equal(decodeChainedPointer(0x100n, 7, 0x1000n).stride, 4);
-  assert.equal(decodeChainedPointer(0x100n, 9, 0x1000n).stride, 4);
+  assert.equal(decodeChainedPointer(0x100n, 9, 0x1000n).stride, 8);
   assert.equal(decodeChainedPointer(0x100n, 10, 0x1000n).stride, 4);
-  assert.equal(decodeChainedPointer(0x100n, 12, 0x1000n).stride, 4);
+  assert.equal(decodeChainedPointer(0x100n, 12, 0x1000n).stride, 8);
 
   // Multi-entry chain walk in parseChainedBindingSites for format 12 and format 9:
-  // Two consecutive 8-byte GOT bind slots at offsets 0 and 8 -> next = 2 (2 * 4 = 8 bytes).
+  // Two consecutive 8-byte GOT bind slots at offsets 0 and 8 -> next = 1 (1 * 8 = 8 bytes).
   for (const format of [9, 12]) {
     const bytes = new Uint8Array(0x1200);
     const view = new DataView(bytes.buffer);
@@ -46,8 +48,8 @@ test('P3-S03-001: format 9 (ARM64E_KERNEL) and format 12 (ARM64E_USERLAND24) use
     view.setUint16(56, 1, true); // page_count
     view.setUint16(58, 0, true); // page_start[0] = 0
 
-    // Slot 0 at 0x100: bind=1, next=2 (2 * 4 = 8 bytes -> 0x108), ordinal=0
-    const bind0 = (1n << 62n) | (2n << 51n) | 0n;
+    // Slot 0 at 0x100: bind=1, next=1 (1 * 8 = 8 bytes -> 0x108), ordinal=0
+    const bind0 = (1n << 62n) | (1n << 51n) | 0n;
     // Slot 1 at 0x108: bind=1, next=0 (end of chain), ordinal=1
     const bind1 = (1n << 62n) | (0n << 51n) | 1n;
     view.setBigUint64(0x100, bind0, true);
@@ -72,7 +74,7 @@ test('P3-S03-001: format 9 (ARM64E_KERNEL) and format 12 (ARM64E_USERLAND24) use
     ];
     parseChainedBindingSites(new ByteView(bytes), { offset: 0, size: 0x80 }, image, imports, [segment]);
     const sites = chainedPointerSites(image);
-    assert.equal(sites.length, 2, `format ${format} must walk both chained slots with 4-byte stride`);
+    assert.equal(sites.length, 2, `format ${format} must walk both chained slots with 8-byte stride`);
     assert.equal(imports[0].sites.length, 1);
     assert.equal(imports[0].sites[0].address, 0x2000n);
     assert.equal(imports[1].sites.length, 1);
@@ -80,7 +82,7 @@ test('P3-S03-001: format 9 (ARM64E_KERNEL) and format 12 (ARM64E_USERLAND24) use
   }
 });
 
-test('P3-S03-001: chainedImportSymbols walks format 12 chain with 4-byte stride for __stubs', async () => {
+test('P3-S03-001: chainedImportSymbols walks format 12 chain with 8-byte stride for __stubs', async () => {
   // Build a minimal 64-bit Mach-O with __TEXT (__stubs), __DATA (__got), and LC_DYLD_CHAINED_FIXUPS (format 12).
   const fileSize = 0x3000;
   const bytes = new Uint8Array(fileSize);
@@ -163,8 +165,8 @@ test('P3-S03-001: chainedImportSymbols walks format 12 chain with 4-byte stride 
   dv.setUint32(0x810, 0xf9400610, true);
   dv.setUint32(0x814, 0xd61f0200, true);
 
-  // GOT slots at fileOff 0x1000 and 0x1008 (format 12, next=2 -> 2 * 4 = 8 bytes)
-  dv.setBigUint64(0x1000, (1n << 62n) | (2n << 51n) | 0n, true);
+  // GOT slots at fileOff 0x1000 and 0x1008 (format 12, next=1 -> 1 * 8 = 8 bytes)
+  dv.setBigUint64(0x1000, (1n << 62n) | (1n << 51n) | 0n, true);
   dv.setBigUint64(0x1008, (1n << 62n) | (0n << 51n) | 1n, true);
 
   // Chained fixups header at 0x2000

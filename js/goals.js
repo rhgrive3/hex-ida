@@ -134,7 +134,9 @@ export const GOALS = [
     weak: [/account/i, /session/i, /user_?id/i, /アカウント/, /会員/],
     avoid: [
       /author(?:s|ed|ing|ship|itative)?/i,
-      /(?:tokeniz\w*|lexer|parser|syntax|json|xml|ast)[\s_-]*token/i,
+      // Word or camelCase start only: without it `last token` (l-AST TOKEN in
+      // `_lastTokenResponse`) was treated as a parser token and hidden.
+      /(?:\b|(?<=[a-z])(?=[A-Z]))(?:[Tt]okeniz\w*|[Ll]exer|[Pp]arser|[Ss]yntax|[Jj]son|JSON|[Xx]ml|XML|[Aa]st|AST)[\s_-]*(?:token|Token|TOKEN)/,
       /token[\s_-]*(?:izer|ize|type|kind|stream)/i,
       /(?:url|audio|capture|media|playback)[\s_-]*session/i,
       /\b(?:ar|vr|wc)[\s_-]*session/i,
@@ -356,20 +358,21 @@ function wordSequenceMatches(haystack, needle) {
 }
 
 /** needle の語のうち、avoid 範囲の外で何割が haystack に入っているか。 */
-function wordCoverage(haystack, needle, blocked = []) {
+function wordCoverage(haystack, needle, blocked = [], stems = true) {
   const words = needle.split(' ').filter((w) => w.length >= 2);
   if (!words.length) return 0;
   const have = new Set();
   for (const match of haystack.matchAll(/\S+/g)) {
     if (!overlaps(blocked, match.index, match[0].length)) {
       have.add(match[0]);
+      if (!stems) continue;
       const stem = singularizeToken(match[0]);
       if (stem !== match[0]) have.add(stem);
     }
   }
   let hit = 0;
   for (const w of words) {
-    if (have.has(w) || have.has(singularizeToken(w))) hit++;
+    if (have.has(w) || (stems && have.has(singularizeToken(w)))) hit++;
   }
   return hit / words.length;
 }
@@ -576,15 +579,25 @@ export function matchField(goal, name) {
     if (norm === asked) consider(1.2, goal.text, true, true, false, 0, false, asked.length);
     else {
       let matchedSeq = false;
+      // The exact typed words outrank a plural/singular variant (stem match,
+      // since 2026-11-26): for `generic param`, `_auctionResponseGenericParam`
+      // must beat `_genericParams`. A stem-only sequence is reported as a
+      // vocabulary-strength match, not as the literal typed sequence.
+      const exactWords = (' ' + norm + ' ').includes(' ' + asked + ' ');
       for (const askedAt of wordSequenceMatches(norm, asked)) {
         if (overlaps(blocked, askedAt, asked.length)) continue;
-        consider(1.0, goal.text, false, true, true, askedAt, false, asked.length);
+        if (exactWords) consider(1.0, goal.text, false, true, true, askedAt, false, asked.length);
+        else consider(0.9, goal.text, false, false, false, askedAt, false, asked.length);
         matchedSeq = true;
         break;
       }
       if (!matchedSeq) {
         const cover = wordCoverage(norm, asked, blocked);
-        if (cover >= 0.99) consider(0.95, goal.text, false, true, false, null, true);
+        // All typed words present only through a plural/singular variant
+        // (`session tasks` vs `downloadTaskSession`) is a vocabulary-strength
+        // match, not the literal typed words.
+        if (cover >= 0.99 && wordCoverage(norm, asked, blocked, false) >= 0.99) consider(0.95, goal.text, false, true, false, null, true);
+        else if (cover >= 0.99) consider(0.85, goal.text, false, false, false, null, false);
         else if (cover >= 0.6) consider(0.45 * cover, goal.text, false, true);
       }
     }

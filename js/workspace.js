@@ -1,3 +1,4 @@
+import { regionContainingAddress } from './binary/region-lookup.js';
 import { Backend } from './backend.js';
 import { SymbolIndex } from './symbols.js';
 import {
@@ -553,7 +554,7 @@ export function applyWorkspaceProject(app, project){
         // addresses stay silently skipped exactly as before (#5944).
         const regions=app.store?.get?.('regions')||[];
         const matchesAddr=(r)=>Boolean(r&&!r.zerofill&&r.size>0n&&curAddr>=r.vmAddr&&curAddr<r.vmAddr+r.size);
-        let target=regions.find(matchesAddr)||null;
+        let target=regionContainingAddress(regions,curAddr,(r)=>!r.zerofill);
         if(!target){
           const raw=app.store?.get?.('fileInfo')?.raw||null;
           if(raw&&(regions.length===0||app.store?.get?.('currentRegion')===raw)&&matchesAddr(raw))target=raw;
@@ -965,7 +966,12 @@ export class ProductWorkspace{
       result.provenance={baselineHash:baseline.hash,currentHash:this.identity?.hash||null,architecture:baseline.architecture,currentArchitecture:this.identity?.metadata?.architecture||null,baselineName:baseline.info?.name||baseline.file?.name||null,currentName:this.identity?.metadata?.name||null,complete:false,functionSetsComplete:inputsComplete,fingerprintProfile:before.evidenceProfile,evidenceSymmetric:true};
       assertCurrent();
       this.diffState=result;return result;
-    })().finally(()=>{settled=true;if(this.busy===task){this.busy=null;this._busyKey=null;this._busyJoin=null;this._busyAbortController=null;}});
+    })().catch((error)=>{
+      // Rebinding (another binary) or replacing the baseline aborts the shared
+      // signal (#9804). Report that as a stale workspace, not as a user abort.
+      if(revision!==this.bindingRevision||this.baseline!==baseline)throw staleWorkspaceError();
+      throw error;
+    }).finally(()=>{settled=true;if(this.busy===task){this.busy=null;this._busyKey=null;this._busyJoin=null;this._busyAbortController=null;}});
     task.catch(()=>{});
     this.busy=task;this._busyKey=optionsKey;this._busyJoin=(signal)=>attachWaiter(task,signal);this._busyAbortController=sharedController;
     return attachWaiter(task,options.signal);

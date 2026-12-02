@@ -1,3 +1,4 @@
+import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, editBookmarkNote, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt } from './product.js';
 import { createProductSurfaceQueries } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES } from './registry.js';
@@ -163,7 +164,7 @@ function claimTitle(claim) {
 }
 
 function inCodeRegion(app, address) {
-  const region = (app.store?.get?.('regions') || []).find((r) => r.size > 0n && address >= r.vmAddr && address < r.vmAddr + r.size);
+  const region = regionContainingAddress(app.store?.get?.('regions') || [], address);
   return !!region?.exec;
 }
 

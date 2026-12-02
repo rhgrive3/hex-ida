@@ -199,3 +199,31 @@ test('PINPOINT recall: the recall lane adds no evidence codes and preserves verd
   assert.equal(combinedRes.top.fusion.independentGroups, soloRes.top.fusion.independentGroups);
 });
 
+
+/*
+ * Cross-binary accuracy `pinpoint-partial` (BattleCats 92.5%, TsumTsum 95%)
+ * regressions, reproduced on the real BattleCats binary:
+ * - the login goal's parser-token avoid rule had no word boundary, so
+ *   `last token` (l-AST TOKEN in `_lastTokenResponse`) was hidden;
+ * - the plural/singular stem match (2026-11-26) scored exactly like the typed
+ *   words, so `_genericParams` tied with `_auctionResponseGenericParam`.
+ */
+test('partial query: typed words beat a plural variant and are not hidden inside a longer word', async () => {
+  const { parseGoal, matchField } = await import('../js/goals.js');
+  const score = (q, name) => matchField(parseGoal(q), name)?.score ?? 0;
+  assert.ok(score('token response', '_lastTokenResponse') > score('token response', '_refreshToken'));
+  assert.equal(matchField(parseGoal('token response'), '_lastTokenResponse')?.sequence, true);
+  assert.ok(score('generic param', '_auctionResponseGenericParam') > score('generic param', '_genericParams'));
+  assert.ok(score('video event', '_hasHandledVideoEvent') > score('video event', '_rewardedVideoEvents'));
+  // Reordered words found only through a plural variant stay below the typed
+  // sequence (TsumTsum: `session tasks` must pick `assetUrlSessionTasks`).
+  assert.ok(score('session tasks', 'assetUrlSessionTasks') > score('session tasks', 'downloadTaskSession'));
+  assert.notEqual(matchField(parseGoal('session tasks'), 'downloadTaskSession')?.literal, true);
+  // A stem-only match still finds the field when nothing exact exists.
+  assert.ok(score('generic param', '_genericParams') > 0);
+  // The parser-token avoid rule still applies at a real word/camel start.
+  const login = parseGoal('login');
+  assert.equal(matchField(login, 'parserToken'), null);
+  assert.equal(matchField(login, 'parseJsonToken'), null);
+  assert.ok(matchField(login, '_lastToken'));
+});
