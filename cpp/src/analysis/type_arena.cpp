@@ -286,6 +286,16 @@ HexStatus hex_type_arena_reset_slot(uint32_t slot_id) {
   return HEX_OK;
 }
 
+HEX_WASM_EXPORT("hex_type_arena_rewind_slot")
+void hex_type_arena_rewind_slot(uint32_t slot_id, uint32_t mark) {
+  ensure_initialized();
+  if (slot_id >= HEX_ARENA_SLOT_COUNT) return;
+  HexTypeArenaSlotInfo& slot = g_type_arena.slots[slot_id];
+  if (mark <= slot.used) {
+    slot.used = mark;
+  }
+}
+
 HEX_WASM_EXPORT("hex_type_arena_reset_volatile")
 void hex_type_arena_reset_volatile(void) {
   ensure_initialized();

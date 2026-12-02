@@ -327,48 +327,57 @@ static bool has_mem_write(Str code) {
 
 static bool is_stack_buf_store_only(Str code) {
   int32_t eq = code.find_char('=');
-  Str lhs = eq >= 0 ? code.slice(0u, static_cast<uint32_t>(eq)) : code;
+  Str lhs = (eq >= 0 ? code.slice(0u, static_cast<uint32_t>(eq)) : code).trim();
   if (lhs.find_c("global_") >= 0) {
-    // Check word boundary for \bglobal_
     int32_t pos = lhs.find_c("global_");
     while (pos >= 0) {
       if (pos == 0 || !is_word(lhs.p[pos - 1])) return false;
       pos = lhs.find_c("global_", static_cast<uint32_t>(pos + 1));
     }
   }
-  if (code.starts_with_c("stack_buf")) {
-    uint32_t i = 9u;
-    while (i < code.n && is_ws(code.p[i])) ++i;
-    if (i < code.n && code.p[i] == '[') return true;
+  auto is_stack_base = [](Str s) -> bool {
+    if (s.starts_with_c("stack_buf") && (s.n == 9u || !is_word(s.p[9u]))) return true;
+    if (s.starts_with_c("local_sp_")) return true;
+    if (s.n > 1u && s.p[0] == '&') {
+      uint32_t k = 1u;
+      while (k < s.n && is_ws(s.p[k])) ++k;
+      if (k < s.n && (is_alpha(s.p[k]) || s.p[k] == '_')) return true;
+    }
+    return false;
+  };
+  if (lhs.starts_with_c("stack_buf") || lhs.starts_with_c("local_sp_")) {
+    uint32_t i = 0u;
+    while (i < lhs.n && is_word(lhs.p[i])) ++i;
+    while (i < lhs.n && is_ws(lhs.p[i])) ++i;
+    if (i < lhs.n && (lhs.p[i] == '[' || lhs.p[i] == '.')) return true;
+  } else if (lhs.n > 0u && (is_alpha(lhs.p[0]) || lhs.p[0] == '_')) {
+    uint32_t i = 0u;
+    while (i < lhs.n && is_word(lhs.p[i])) ++i;
+    while (i < lhs.n && is_ws(lhs.p[i])) ++i;
+    if (i < lhs.n && lhs.p[i] == '.' && lhs.find_c("->") < 0) return true;
   }
-  if (code.n > 1u && code.p[0] == '*') {
+  if (lhs.n > 1u && lhs.p[0] == '*') {
     uint32_t i = 1u;
-    if (i < code.n && code.p[i] == '(') {
-      int32_t cl = match_paren(code, i);
+    if (i < lhs.n && lhs.p[i] == '(') {
+      int32_t cl = match_paren(lhs, i);
       if (cl > 0) {
-        Str cast_inner = code.slice(i + 1u, static_cast<uint32_t>(cl));
+        Str cast_inner = lhs.slice(i + 1u, static_cast<uint32_t>(cl));
         if (cast_inner.find_char(';') < 0) {
           uint32_t j = static_cast<uint32_t>(cl) + 1u;
-          while (j < code.n && is_ws(code.p[j])) ++j;
-          if (j < code.n && code.p[j] == '(') {
+          while (j < lhs.n && is_ws(lhs.p[j])) ++j;
+          if (j < lhs.n && lhs.p[j] == '(') {
             ++j;
-            while (j < code.n && is_ws(code.p[j])) ++j;
+            while (j < lhs.n && is_ws(lhs.p[j])) ++j;
           }
-          if (code.slice(j, code.n).has_word(str_c("stack_buf")) &&
-              code.slice(j, code.n).starts_with_c("stack_buf")) {
-            return true;
-          }
+          if (is_stack_base(lhs.slice(j, lhs.n))) return true;
         }
       }
-      // Also *(stack_buf...) without cast
       uint32_t j = 2u;
-      while (j < code.n && is_ws(code.p[j])) ++j;
-      if (code.slice(j, code.n).starts_with_c("stack_buf") &&
-          (j + 9u == code.n || !is_word(code.p[j + 9u]))) return true;
+      while (j < lhs.n && is_ws(lhs.p[j])) ++j;
+      if (is_stack_base(lhs.slice(j, lhs.n))) return true;
     } else {
-      while (i < code.n && is_ws(code.p[i])) ++i;
-      if (code.slice(i, code.n).starts_with_c("stack_buf") &&
-          (i + 9u == code.n || !is_word(code.p[i + 9u]))) return true;
+      while (i < lhs.n && is_ws(lhs.p[i])) ++i;
+      if (is_stack_base(lhs.slice(i, lhs.n))) return true;
     }
   }
   return false;

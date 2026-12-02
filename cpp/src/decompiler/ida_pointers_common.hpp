@@ -146,6 +146,12 @@ struct LocalDecl {
   Str      init;
 };
 
+struct MultiDeclItem {
+  Str  name;
+  bool has_init;
+  Str  init;
+};
+
 struct VarTypeEntry {
   Str name;
   Str type;
@@ -237,7 +243,16 @@ struct GlobalCtx {
   AVec<LibcCall>*          rec_libc;     // length rec_count
   AVec<PromotedInfo>       promoted;
   AVec<ExistingPtr>        all_ptrs;
+  uint8_t*                 is_multi_decl_rec; // length rec_count (1 if multi-declarator int64 line)
 };
+
+static inline bool is_reexecutable(const GlobalCtx& ctx) {
+  return ctx.args && (ctx.args->flags & HEX_PTR_OPT_REEXECUTABLE) != 0u;
+}
+
+static inline bool wants_infer_structs(const GlobalCtx& ctx) {
+  return ctx.args && (ctx.args->flags & HEX_PTR_OPT_INFER_STRUCTS) != 0u;
+}
 
 // ── Lookup helpers (defined in ida_pointers_parse.cpp) ──────────────────
 uint32_t elem_size_of(Str elem);
@@ -276,6 +291,8 @@ bool find_function_span(const HexPtrRewriteArgs* args, const Str* codes,
                         uint32_t& out_sig, uint32_t& out_open, uint32_t& out_close);
 bool parse_signature(VolatileArena& a, Str code, ParsedSig& out);
 bool parse_local_decl(VolatileArena& a, Str code, LocalDecl& out);
+bool parse_multi_local_decl(VolatileArena& a, Str code, Str& out_type, AVec<MultiDeclItem>& out_items);
+Str c11_elem_type(Str elem);
 
 // ── Additive expression & divisibility algebra (ida_pointers_parse.cpp) ─
 bool split_additive_terms(VolatileArena& a, Str raw_expr, AVec<Term>& out);
@@ -340,6 +357,7 @@ Str  compute_promoted_ret_elem(GlobalCtx& ctx);
 void run_pairwise_collision_guard(GlobalCtx& ctx);
 void run_fallback_struct_ptrs(GlobalCtx& ctx);
 void run_void_ptr_retyping(GlobalCtx& ctx);
+void run_inferred_struct_recovery(GlobalCtx& ctx, StrBuf& out_typedefs);
 
 // ── Rewrite helpers (ida_pointers_rewrite.cpp) ──────────────────────────
 void set_rec_code(GlobalCtx& ctx, uint32_t idx, Str new_code);
@@ -365,7 +383,8 @@ Str rewrite_libc_args_in_line(VolatileArena& a, Str code,
                               const AVec<PromotedInfo>& promoted,
                               const AVec<VarTypeEntry>& var_types);
 Str drop_redundant_libc_casts(VolatileArena& a, Str code,
-                              const AVec<ExistingPtr>& all_ptrs);
+                              const AVec<ExistingPtr>& all_ptrs,
+                              bool reexecutable = false);
 Str rewrite_recursive_calls(VolatileArena& a, Str code, const ParsedSig& sig,
                             const AVec<PromotedInfo>& promoted,
                             const AVec<VarTypeEntry>& var_types);

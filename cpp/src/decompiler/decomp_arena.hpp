@@ -136,6 +136,15 @@ struct VolatileArena {
     hex_type_arena_reset_slot(slot_id);
   }
 
+  uint32_t mark() const {
+    return hex_type_arena_slot_used(slot_id);
+  }
+
+  void rewind(uint32_t m) {
+    hex_type_arena_rewind_slot(slot_id, m);
+    oom = false;
+  }
+
   void* alloc_raw(uint32_t bytes, uint32_t align = 8u) {
     if (oom || bytes == 0u) return nullptr;
     uint8_t* p = hex_type_arena_bump_alloc(slot_id, bytes, align);

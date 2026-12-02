@@ -40,6 +40,7 @@ const DW_TAG = Object.freeze({
   class_type: 0x02,
   enumeration_type: 0x04,
   formal_parameter: 0x05,
+  lexical_block: 0x0b,
   member: 0x0d,
   pointer_type: 0x0f,
   reference_type: 0x10,
@@ -47,6 +48,7 @@ const DW_TAG = Object.freeze({
   partial_unit: 0x12,
   inheritance: 0x1c,
   inlined_subroutine: 0x1d,
+  subrange_type: 0x21,
   base_type: 0x24,
   const_type: 0x26,
   subprogram: 0x2e,
@@ -1538,7 +1540,29 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
     }
     case DW_TAG.array_type: {
       const element = describeType(referencedType(die, dies), dies, depth + 1, seen);
-      return { name: `${element.name}[]`, class: 'array', complete: false };
+      const dims = [];
+      let allDimsKnown = true;
+      for (const childOff of die.children || []) {
+        const child = dies.get(childOff);
+        if (!child || child.tag !== DW_TAG.subrange_type) continue;
+        const count = nonNegativeSafeInteger(attributeValue(child, DW_AT.count));
+        const upper = nonNegativeSafeInteger(attributeValue(child, DW_AT.upper_bound));
+        if (count != null && count > 0) dims.push(count);
+        else if (upper != null && upper >= 0) dims.push(upper + 1);
+        else allDimsKnown = false;
+      }
+      if (element.class === 'array' && Array.isArray(element.dims) && element.dims.length > 0) {
+        dims.push(...element.dims);
+      }
+      const baseElemName = element.class === 'array' && element.elementType ? element.elementType : element.name;
+      const dimSuffix = allDimsKnown && dims.length > 0 ? dims.map((d) => `[${d}]`).join('') : '[]';
+      return {
+        name: `${baseElemName}${dimSuffix}`,
+        class: 'array',
+        dims: allDimsKnown ? dims : [],
+        elementType: baseElemName,
+        complete: false,
+      };
     }
     case DW_TAG.subroutine_type:
       return { name: 'subroutine', class: 'code', complete: die.complete };
@@ -1942,6 +1966,178 @@ function normalizeSections(sections) {
     out.debug_str_offsets = sections.__debug_str_offs;
   }
   return out;
+}
+
+
+export const DW_OP = Object.freeze({
+  addr: 0x03,
+  plus_uconst: 0x23,
+  reg0: 0x50,
+  reg29: 0x6d,
+  reg31: 0x6f,
+  breg0: 0x70,
+  breg29: 0x8d,
+  breg31: 0x8f,
+  fbreg: 0x91,
+  call_frame_cfa: 0x9c,
+});
+
+function readExprUleb(bytes, pos) {
+  let result = 0n;
+  let shift = 0n;
+  let i = pos;
+  while (i < bytes.length) {
+    const b = bytes[i++];
+    result |= BigInt(b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return { value: result, next: i };
+    shift += 7n;
+    if (shift > 64n) return null;
+  }
+  return null;
+}
+
+function readExprSleb(bytes, pos) {
+  let result = 0n;
+  let shift = 0n;
+  let i = pos;
+  let b = 0;
+  while (i < bytes.length) {
+    b = bytes[i++];
+    result |= BigInt(b & 0x7f) << shift;
+    shift += 7n;
+    if ((b & 0x80) === 0) {
+      if (shift < 64n && (b & 0x40)) result -= 1n << shift;
+      return { value: result, next: i };
+    }
+    if (shift > 64n) return null;
+  }
+  return null;
+}
+
+function readExprAddress(bytes, pos, addressSize, littleEndian) {
+  if (addressSize !== 4 && addressSize !== 8) return null;
+  if (pos + addressSize > bytes.length) return null;
+  let value = 0n;
+  if (littleEndian) {
+    for (let k = 0; k < addressSize; k += 1) {
+      value |= BigInt(bytes[pos + k]) << BigInt(k * 8);
+    }
+  } else {
+    for (let k = 0; k < addressSize; k += 1) {
+      value = (value << 8n) | BigInt(bytes[pos + k]);
+    }
+  }
+  return { value, next: pos + addressSize };
+}
+
+function toSafeSignedInt32(big) {
+  if (typeof big !== 'bigint') return null;
+  if (big < -0x80000000n || big > 0x7fffffffn) return null;
+  return Number(big);
+}
+
+/**
+ * Decodes a single-expression DWARF `DW_AT_frame_base` block into a canonical
+ * frame-base descriptor `{ base: 'cfa'|'sp_post'|'fp', offset: number }` or null.
+ */
+export function decodeDwarfFrameBase(exprBytes, endian = 'little') {
+  if (!(exprBytes instanceof Uint8Array) || exprBytes.length === 0) return null;
+  const loc = decodeDwarfLocation(exprBytes, null, endian);
+  if (!loc) return null;
+  if (loc.kind === 'frame_base' || loc.kind === 'stack') {
+    return { base: loc.base, offset: loc.offset };
+  }
+  if (loc.kind === 'reg' && loc.base) {
+    return { base: loc.base, offset: 0 };
+  }
+  return null;
+}
+
+/**
+ * Decodes a single-expression DWARF location (`DW_AT_location` / `DW_AT_frame_base`).
+ * Supports `DW_OP_fbreg`, `DW_OP_breg0..31`, `DW_OP_reg0..31` (including `reg29`/`reg31`),
+ * `DW_OP_call_frame_cfa`, `DW_OP_addr`, and optional trailing `DW_OP_plus_uconst`.
+ * Fails closed (returns null) on unsupported or multi-piece expressions.
+ */
+export function decodeDwarfLocation(exprBytes, frameBaseInfo = null, endian = 'little', addressSize = 8) {
+  if (!(exprBytes instanceof Uint8Array) || exprBytes.length === 0) return null;
+  const resolvedEndian = resolveDebugEndian(endian);
+  if (resolvedEndian == null) return null;
+  const littleEndian = resolvedEndian === 'little';
+
+  const op = exprBytes[0];
+  let pos = 1;
+  let result = null;
+
+  if (op === DW_OP.call_frame_cfa) {
+    result = { kind: 'frame_base', base: 'cfa', offset: 0 };
+  } else if (op === DW_OP.addr) {
+    const addrRead = readExprAddress(exprBytes, pos, addressSize, littleEndian);
+    if (!addrRead) return null;
+    pos = addrRead.next;
+    let addr = addrRead.value;
+    if (pos < exprBytes.length && exprBytes[pos] === DW_OP.plus_uconst) {
+      const add = readExprUleb(exprBytes, pos + 1);
+      if (!add) return null;
+      addr += add.value;
+      pos = add.next;
+    }
+    if (pos !== exprBytes.length) return null;
+    return { kind: 'addr', address: addr, addrHex: addr.toString(16) };
+  } else if (op >= DW_OP.reg0 && op <= DW_OP.reg31) {
+    if (pos !== exprBytes.length) return null;
+    const reg = op - DW_OP.reg0;
+    const base = reg === 31 ? 'sp_post' : reg === 29 ? 'fp' : null;
+    return base ? { kind: 'reg', reg, base, offset: 0 } : { kind: 'reg', reg };
+  } else if (op >= DW_OP.breg0 && op <= DW_OP.breg31) {
+    const offRead = readExprSleb(exprBytes, pos);
+    if (!offRead) return null;
+    pos = offRead.next;
+    let offBig = offRead.value;
+    if (pos < exprBytes.length && exprBytes[pos] === DW_OP.plus_uconst) {
+      const add = readExprUleb(exprBytes, pos + 1);
+      if (!add) return null;
+      offBig += add.value;
+      pos = add.next;
+    }
+    if (pos !== exprBytes.length) return null;
+    const off = toSafeSignedInt32(offBig);
+    if (off == null) return null;
+    const reg = op - DW_OP.breg0;
+    if (reg === 31) return { kind: 'stack', base: 'sp_post', offset: off, reg };
+    if (reg === 29) return { kind: 'stack', base: 'fp', offset: off, reg };
+    return { kind: 'breg', reg, offset: off };
+  } else if (op === DW_OP.fbreg) {
+    const offRead = readExprSleb(exprBytes, pos);
+    if (!offRead) return null;
+    pos = offRead.next;
+    let offBig = offRead.value;
+    if (pos < exprBytes.length && exprBytes[pos] === DW_OP.plus_uconst) {
+      const add = readExprUleb(exprBytes, pos + 1);
+      if (!add) return null;
+      offBig += add.value;
+      pos = add.next;
+    }
+    if (pos !== exprBytes.length) return null;
+    const fbBase = frameBaseInfo?.base ?? 'cfa';
+    const fbOff = Number.isSafeInteger(frameBaseInfo?.offset) ? BigInt(frameBaseInfo.offset) : 0n;
+    const off = toSafeSignedInt32(fbOff + offBig);
+    if (off == null) return null;
+    return { kind: 'stack', base: fbBase, offset: off };
+  } else {
+    return null;
+  }
+
+  if (pos < exprBytes.length && exprBytes[pos] === DW_OP.plus_uconst) {
+    const add = readExprUleb(exprBytes, pos + 1);
+    if (!add) return null;
+    const off = toSafeSignedInt32(BigInt(result.offset) + add.value);
+    if (off == null) return null;
+    result.offset = off;
+    pos = add.next;
+  }
+  if (pos !== exprBytes.length) return null;
+  return result;
 }
 
 export { DEBUG_DEFAULT_BUDGET };

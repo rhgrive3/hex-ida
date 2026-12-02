@@ -121,7 +121,7 @@ void test_bcond_lslv_asrv_div_sp_prfm_ldnp_fcvtau_cas_csel() {
   assert_parens_balanced(txt, len);
   assert(!contains(txt, len, "if (!(1))") && !contains(txt, len, "if (1)"));
   assert(contains(txt, len, "x0 = (uint64)((int64_t)x0 >> (x1 & 63));"));
-  assert(contains(txt, len, "x0 = (uint32_t)(((int32_t)x0) >> (x1 & 31));"));
+  assert(contains(txt, len, "x0 = (uint32_t)((int32_t)x0 >> (x1 & 31));"));
   assert(contains(txt, len, "((uint32_t)x1 != 0 ?"));
   assert(contains(txt, len, "((int64_t)x0 / (int64_t)x1)"));
   assert(contains(txt, len, "sp = x0 + 16;"));

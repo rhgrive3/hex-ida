@@ -92,6 +92,16 @@ static bool is_ident_exact_local(Str s) {
 
 // ── Phase A: Candidate analysis & disqualification propagation ───────────
 
+static bool is_reexec_i64_param_ident(const GlobalCtx& ctx, Str expr) {
+  if (!is_reexecutable(ctx)) return false;
+  Str t = unwrap_u64_cast(expr.trim());
+  if (t.empty()) return false;
+  for (uint32_t i = 0; i < ctx.sig.param_count; ++i) {
+    if (ctx.sig.params[i].name.eq(t) && is_int64_type(ctx.sig.params[i].type)) return true;
+  }
+  return false;
+}
+
 static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
   VolatileArena& a = *ctx.a;
   const Candidate& cand = ctx.candidates[ci];
@@ -102,8 +112,11 @@ static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
   if (cand.decl_idx >= 0 && cand.has_init) {
     PtrSource src;
     if (!is_simple_pointer_source_rhs(a, cand.init, ctx.existing_ptrs, ctx.candidates, src)) {
-      ctx.disqualified[ci] = 1;
-      return;
+      if (!is_reexec_i64_param_ident(ctx, cand.init)) {
+        ctx.disqualified[ci] = 1;
+        return;
+      }
+      src.kind = PSRC_NONE;
     }
     if (src.kind == PSRC_COPY) {
       int32_t bi = find_candidate(ctx.candidates, src.base);
@@ -150,7 +163,19 @@ static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
 
     // Own declaration record
     if (static_cast<int32_t>(idx) == cand.decl_idx) {
-      if (positions.len > 1) { ctx.disqualified[ci] = 1; return; }
+      if (!ctx.is_multi_decl_rec || !ctx.is_multi_decl_rec[idx]) {
+        if (positions.len > 1) { ctx.disqualified[ci] = 1; return; }
+        continue;
+      }
+      Str mty;
+      AVec<MultiDeclItem> mitems;
+      if (!parse_multi_local_decl(a, code, mty, mitems)) { ctx.disqualified[ci] = 1; return; }
+      for (uint32_t mi = 0; mi < mitems.len; ++mi) {
+        if (mitems[mi].has_init && contains_ident(mitems[mi].init, X)) {
+          ctx.disqualified[ci] = 1;
+          return;
+        }
+      }
       continue;
     }
 
@@ -295,7 +320,12 @@ static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
     Str asg_rhs;
     if (match_assign_stmt(code, X, asg_rhs)) {
       PtrSource src;
-      if (is_simple_pointer_source_rhs(a, asg_rhs, ctx.existing_ptrs, ctx.candidates, src)) {
+      bool simple_src = is_simple_pointer_source_rhs(a, asg_rhs, ctx.existing_ptrs, ctx.candidates, src);
+      if (!simple_src && is_reexec_i64_param_ident(ctx, asg_rhs)) {
+        simple_src = true;
+        src.kind = PSRC_NONE;
+      }
+      if (simple_src) {
         add_unique_u32(a, covered, 0u);
         if (src.kind == PSRC_COPY) {
           if (src.base.eq(X)) {
@@ -697,7 +727,7 @@ void run_component_promotion(GlobalCtx& ctx) {
         continue;
       }
       has_chosen = true;
-      chosen_elem = P;
+      chosen_elem = is_reexecutable(ctx) ? c11_elem_type(P) : P;
       chosen_size = S;
       chosen_void = false;
       break;
@@ -980,7 +1010,10 @@ static bool match_fallback_ptr_cast_on(VolatileArena& a, Str text, Str target, b
     Str ty = inner.slice(tp, inner.n).trim();
     bool ok_ty = ty.eq_c("void") || ty.eq_c("_BYTE") || ty.eq_c("_WORD") || ty.eq_c("_DWORD") ||
                  ty.eq_c("_QWORD") || ty.eq_c("_OWORD") || ty.eq_c("char") || ty.eq_c("short") ||
-                 ty.eq_c("int") || ty.eq_c("long") || ty.eq_c("float") || ty.eq_c("double");
+                 ty.eq_c("int") || ty.eq_c("long") || ty.eq_c("float") || ty.eq_c("double") ||
+                 ty.eq_c("uint8_t") || ty.eq_c("uint16_t") || ty.eq_c("uint32_t") || ty.eq_c("uint64_t") ||
+                 ty.eq_c("uint64") || ty.eq_c("uint128") || ty.eq_c("int128") ||
+                 ty.eq_c("int8_t") || ty.eq_c("int16_t") || ty.eq_c("int32_t") || ty.eq_c("int64_t");
     if (!ok_ty) {
       uint32_t up = 0;
       if (match_kw_ws_local(ty, up, "unsigned") && up < ty.n) ok_ty = true;
@@ -1015,7 +1048,10 @@ static bool has_zero_offset_deref_on(Str text, Str v_name) {
     Str ty = inner.slice(tp, inner.n).trim();
     bool ok_ty = ty.eq_c("_BYTE") || ty.eq_c("_WORD") || ty.eq_c("_DWORD") ||
                  ty.eq_c("_QWORD") || ty.eq_c("_OWORD") || ty.eq_c("char") || ty.eq_c("short") ||
-                 ty.eq_c("int") || ty.eq_c("long") || ty.eq_c("float") || ty.eq_c("double");
+                 ty.eq_c("int") || ty.eq_c("long") || ty.eq_c("float") || ty.eq_c("double") ||
+                 ty.eq_c("uint8_t") || ty.eq_c("uint16_t") || ty.eq_c("uint32_t") || ty.eq_c("uint64_t") ||
+                 ty.eq_c("uint64") || ty.eq_c("uint128") || ty.eq_c("int128") ||
+                 ty.eq_c("int8_t") || ty.eq_c("int16_t") || ty.eq_c("int32_t") || ty.eq_c("int64_t");
     if (!ok_ty) {
       uint32_t up = 0;
       if (match_kw_ws_local(ty, up, "unsigned") && up < ty.n) ok_ty = true;
@@ -2795,6 +2831,545 @@ void run_void_ptr_retyping(GlobalCtx& ctx) {
       sb.push_str(a, next_sig.slice(sc, next_sig.n));
       set_rec_code(ctx, ctx.sig_idx, sb.view());
     }
+  }
+}
+
+// ── Deterministic Inferred Struct Recovery (`hex_s_<hash8>`, Prompt 4B) ──
+
+struct InferredField {
+  uint32_t offset;
+  uint32_t size;
+  char     kind; // 'u', 'i', 'f', 'p'
+};
+
+static char classify_inferred_field_kind(Str elem) {
+  if (elem.eq_c("float") || elem.eq_c("double")) return 'f';
+  if (elem.eq_c("int8_t") || elem.eq_c("signed char") || elem.eq_c("__int8") ||
+      elem.eq_c("int16_t") || elem.eq_c("short") || elem.eq_c("__int16") ||
+      elem.eq_c("int32_t") || elem.eq_c("int32") || elem.eq_c("int") || elem.eq_c("__int32") ||
+      elem.eq_c("int64_t") || elem.eq_c("long") || elem.eq_c("long long") || elem.eq_c("__int64") ||
+      elem.eq_c("int128") || elem.eq_c("int128_t") || elem.eq_c("__int128")) {
+    return 'i';
+  }
+  return 'u';
+}
+
+static const char* inferred_field_c11_type(uint32_t size, char kind) {
+  if (kind == 'f') return size == 4u ? "float" : "double";
+  if (kind == 'p') return "void *";
+  if (kind == 'i') {
+    if (size == 1u) return "int8_t";
+    if (size == 2u) return "int16_t";
+    if (size == 4u) return "int32_t";
+    if (size == 8u) return "int64_t";
+    return "uint128";
+  }
+  if (size == 1u) return "uint8_t";
+  if (size == 2u) return "uint16_t";
+  if (size == 4u) return "uint32_t";
+  if (size == 8u) return "uint64";
+  return "uint128";
+}
+
+static void push_u32_dec(VolatileArena& a, StrBuf& sb, uint32_t v) {
+  char tmp[16];
+  uint32_t n = 0;
+  if (v == 0u) {
+    sb.push_ch(a, '0');
+    return;
+  }
+  while (v > 0u) {
+    tmp[n++] = static_cast<char>('0' + (v % 10u));
+    v /= 10u;
+  }
+  while (n > 0u) sb.push_ch(a, tmp[--n]);
+}
+
+static void format_hex8(uint32_t h, bool upper, char out[8]) {
+  const char* digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+  for (int i = 7; i >= 0; --i) {
+    out[i] = digits[h & 0xFu];
+    h >>= 4;
+  }
+}
+
+static Str unwrap_byte_or_intptr_cast(Str expr) {
+  Str t = strip_outer_parens(expr);
+  for (;;) {
+    uint32_t ulen = 0;
+    if (match_u64_cast_prefix(t, ulen)) {
+      Str rest = t.slice(ulen, t.n).trim();
+      if (!is_unary_expr(rest)) break;
+      t = strip_outer_parens(rest);
+      continue;
+    }
+    if (t.n >= 6 && t.p[0] == '(') {
+      int32_t cl = match_paren(t, 0);
+      if (cl >= 4 && static_cast<uint32_t>(cl) + 1 < t.n) {
+        Str cty = t.slice(1, static_cast<uint32_t>(cl)).trim();
+        if (cty.n > 1 && cty.p[cty.n - 1] == '*') {
+          Str base = cty.slice(0, cty.n - 1).trim();
+          uint32_t cp = 0;
+          match_kw_ws_local(base, cp, "const");
+          Str elem = base.slice(cp, base.n).trim();
+          if (elem.eq_c("uint8_t") || elem.eq_c("int8_t") || elem.eq_c("char") ||
+              elem.eq_c("unsigned char") || elem.eq_c("_BYTE") || elem.eq_c("void")) {
+            Str rest = t.slice(static_cast<uint32_t>(cl) + 1, t.n).trim();
+            if (is_unary_expr(rest)) {
+              t = strip_outer_parens(rest);
+              continue;
+            }
+          }
+        }
+      }
+    }
+    break;
+  }
+  return t;
+}
+
+static bool extract_const_offset_for_base(VolatileArena& a, const DerefCastSpan& sp, Str X, uint32_t& out_off) {
+  if (!sp.is_deref) return false;
+  if (!sp.parenthesized) {
+    if (unwrap_byte_or_intptr_cast(sp.operand).eq(X)) {
+      out_off = 0u;
+      return true;
+    }
+    return false;
+  }
+  Str unwrapped = unwrap_byte_or_intptr_cast(sp.operand);
+  if (unwrapped.eq(X)) {
+    out_off = 0u;
+    return true;
+  }
+  AVec<Term> terms;
+  if (!split_additive_terms(a, unwrapped, terms)) return false;
+  bool found_base = false;
+  int64_t total_off = 0;
+  for (uint32_t i = 0; i < terms.len; ++i) {
+    Str te = unwrap_byte_or_intptr_cast(terms[i].expr);
+    if (te.eq(X)) {
+      if (terms[i].sign != '+' || found_base) return false;
+      found_base = true;
+    } else if (contains_ident(terms[i].expr, X)) {
+      return false;
+    } else {
+      uint64_t lit = 0;
+      if (!parse_int_literal(strip_outer_parens(terms[i].expr), lit)) return false;
+      if (lit > 4096ULL) return false;
+      total_off += (terms[i].sign == '-') ? -static_cast<int64_t>(lit) : static_cast<int64_t>(lit);
+    }
+  }
+  if (!found_base || total_off < 0 || total_off > 4096) return false;
+  out_off = static_cast<uint32_t>(total_off);
+  return true;
+}
+
+static bool is_safe_free_arg_pos(Str code, uint32_t pos, Str X) {
+  uint32_t p = pos;
+  while (p > 0 && (is_ws(code.p[p - 1]) || code.p[p - 1] == ')')) {
+    if (code.p[p - 1] == ')') {
+      int depth = 1;
+      --p;
+      while (p > 0 && depth > 0) {
+        --p;
+        if (code.p[p] == ')') ++depth;
+        else if (code.p[p] == '(') --depth;
+      }
+    } else {
+      --p;
+    }
+  }
+  if (p == 0 || code.p[p - 1] != '(') return false;
+  --p;
+  while (p > 0 && is_ws(code.p[p - 1])) --p;
+  if (p < 4) return false;
+  if (!bytes_eq(code.p + (p - 4), "free", 4)) return false;
+  if (p > 4 && is_ident_char(code.p[p - 5])) return false;
+  uint32_t after = pos + X.n;
+  while (after < code.n && is_ws(code.p[after])) ++after;
+  return after < code.n && code.p[after] == ')';
+}
+
+void run_inferred_struct_recovery(GlobalCtx& ctx, StrBuf& out_typedefs) {
+  if (!wants_infer_structs(ctx) || !ctx.args || !ctx.args->out_typedef_buf ||
+      ctx.args->out_typedef_cap == 0u || !ctx.args->out_typedef_len) {
+    return;
+  }
+  VolatileArena& a = *ctx.a;
+
+  ParsedSig cur_sig;
+  if (!parse_signature(a, ctx.codes[ctx.sig_idx], cur_sig)) return;
+
+  struct StructCand {
+    Str     name;
+    bool    is_param;
+    int32_t param_idx;
+    int32_t decl_idx;
+    bool    is_void_ptr;
+  };
+  AVec<StructCand> scands;
+
+  for (uint32_t i = 0; !is_reexecutable(ctx) && i < cur_sig.param_count; ++i) {
+    const SigParam& p = cur_sig.params[i];
+    if (p.name.eq_c("sp") || p.name.eq_c("stack_buf") || p.name.starts_with_c("__hex_")) continue;
+    int32_t pi = find_promoted(ctx.promoted, p.name);
+    if (pi >= 0 && !ctx.promoted[pi].is_void) continue;
+    bool is_i64 = is_int64_type(p.type);
+    bool is_vp = p.type.eq_c("void *");
+    if (!is_i64 && !is_vp) continue;
+    scands.push(a, {p.name, true, static_cast<int32_t>(i), -1, is_vp});
+  }
+
+  for (uint32_t bi = 0; bi < ctx.body_count; ++bi) {
+    uint32_t idx = ctx.body_indices[bi];
+    if (!ctx.is_decl_rec[idx]) continue;
+    if (ctx.is_multi_decl_rec && ctx.is_multi_decl_rec[idx]) continue;
+    LocalDecl d;
+    if (!parse_local_decl(a, ctx.codes[idx], d)) continue;
+    if (d.name.eq_c("sp") || d.name.eq_c("stack_buf") || d.name.starts_with_c("__hex_")) continue;
+    int32_t pi = find_promoted(ctx.promoted, d.name);
+    if (pi >= 0 && !ctx.promoted[pi].is_void) continue;
+    bool is_i64 = (d.kind == DECL_SCALAR && is_int64_type(d.type));
+    bool is_vp = (d.kind == DECL_PTR && d.type.eq_c("void *"));
+    if (!is_i64 && !is_vp) continue;
+    auto is_i64_sig_param = [&](Str nm) -> bool {
+      if (!is_reexecutable(ctx) || nm.empty()) return false;
+      for (uint32_t pi2 = 0; pi2 < cur_sig.param_count; ++pi2) {
+        if (cur_sig.params[pi2].name.eq(nm) && is_int64_type(cur_sig.params[pi2].type)) return true;
+      }
+      return false;
+    };
+    if (d.has_init) {
+      Str ri = unwrap_u64_cast(d.init);
+      bool ok_init = ri.eq_c("0") || ri.eq_c("0ULL") || ri.eq_c("NULL") || is_i64_sig_param(ri);
+      if (!ok_init) {
+        PtrSource psrc;
+        if (is_simple_pointer_source_rhs(a, d.init, ctx.existing_ptrs, ctx.candidates, psrc) &&
+            psrc.kind == PSRC_ALLOC) {
+          ok_init = true;
+        }
+      }
+      if (!ok_init) continue;
+    }
+    scands.push(a, {d.name, false, -1, static_cast<int32_t>(idx), is_vp});
+  }
+
+  if (scands.len == 0) return;
+
+  AVec<uint32_t> emitted_hashes;
+
+  for (uint32_t si = 0; si < scands.len; ++si) {
+    const StructCand& sc = scands[si];
+    Str X = sc.name;
+
+    bool addr_taken = false;
+    for (uint32_t bi = 0; bi < ctx.body_count; ++bi) {
+      Str c = ctx.codes[ctx.body_indices[bi]];
+      if (c.find_char('&') >= 0 && contains_sub(c, X) && has_addr_of(c, X)) {
+        addr_taken = true;
+        break;
+      }
+    }
+    if (addr_taken) continue;
+
+    AVec<InferredField> fields;
+    bool safe = true;
+
+    for (uint32_t bi = 0; bi < ctx.body_count && safe; ++bi) {
+      uint32_t idx = ctx.body_indices[bi];
+      if (static_cast<int32_t>(idx) == sc.decl_idx) continue;
+      Str code = ctx.codes[idx];
+      if (!contains_sub(code, X)) continue;
+      AVec<uint32_t> positions;
+      find_ident_positions(a, code, X, positions);
+      if (positions.len == 0) continue;
+
+      if (ctx.is_decl_rec[idx]) { safe = false; break; }
+
+      Str asg_rhs;
+      if (!sc.is_param && match_assign_stmt(code, X, asg_rhs) && !contains_ident(asg_rhs, X)) {
+        Str ri = unwrap_u64_cast(asg_rhs);
+        bool is_param_copy = false;
+        if (is_reexecutable(ctx)) {
+          for (uint32_t pi2 = 0; pi2 < cur_sig.param_count; ++pi2) {
+            if (cur_sig.params[pi2].name.eq(ri) && is_int64_type(cur_sig.params[pi2].type)) {
+              is_param_copy = true; break;
+            }
+          }
+        }
+        bool ok_rhs = ri.eq_c("0") || ri.eq_c("0ULL") || ri.eq_c("NULL") || is_param_copy;
+        if (!ok_rhs) {
+          PtrSource psrc;
+          if (is_simple_pointer_source_rhs(a, asg_rhs, ctx.existing_ptrs, ctx.candidates, psrc) &&
+              psrc.kind == PSRC_ALLOC) {
+            ok_rhs = true;
+          }
+        }
+        if (ok_rhs) continue;
+        safe = false;
+        break;
+      }
+
+      AVec<DerefCastSpan> spans;
+      find_deref_and_cast_spans(a, code, spans);
+      AVec<uint32_t> covered;
+
+      for (uint32_t k = 0; k < spans.len; ++k) {
+        const DerefCastSpan& sp = spans[k];
+        if (!contains_sub(sp.operand, X) || !contains_ident(sp.operand, X)) continue;
+        uint32_t f_off = 0;
+        if (!extract_const_offset_for_base(a, sp, X, f_off)) {
+          safe = false;
+          break;
+        }
+        uint32_t f_sz = elem_size_of(sp.elem);
+        if (f_sz == 0u || (f_sz != 1u && f_sz != 2u && f_sz != 4u && f_sz != 8u && f_sz != 16u)) {
+          safe = false;
+          break;
+        }
+        if ((f_off % f_sz) != 0u) {
+          safe = false;
+          break;
+        }
+        char f_kind = classify_inferred_field_kind(sp.elem);
+        fields.push(a, {f_off, f_sz, f_kind});
+        for (uint32_t p = 0; p < positions.len; ++p) {
+          if (positions[p] >= sp.start && positions[p] < sp.end) {
+            add_unique_u32(a, covered, positions[p]);
+          }
+        }
+      }
+      if (!safe) break;
+
+      AVec<uint32_t> null_pos;
+      collect_null_and_cond_matches(a, code, X, null_pos, false);
+      for (uint32_t p = 0; p < null_pos.len; ++p) {
+        add_unique_u32(a, covered, null_pos[p]);
+      }
+
+      for (uint32_t p = 0; p < positions.len; ++p) {
+        if (!has_u32(covered, positions[p]) && is_safe_free_arg_pos(code, positions[p], X)) {
+          add_unique_u32(a, covered, positions[p]);
+        }
+      }
+
+      for (uint32_t p = 0; p < positions.len; ++p) {
+        if (!has_u32(covered, positions[p])) {
+          safe = false;
+          break;
+        }
+      }
+    }
+
+    if (!safe || fields.len == 0) continue;
+
+    for (uint32_t i = 1; i < fields.len; ++i) {
+      InferredField key = fields[i];
+      uint32_t j = i;
+      while (j > 0 && fields[j - 1].offset > key.offset) {
+        fields[j] = fields[j - 1];
+        --j;
+      }
+      fields[j] = key;
+    }
+
+    AVec<InferredField> uniq;
+    bool layout_ok = true;
+    for (uint32_t i = 0; i < fields.len; ++i) {
+      const InferredField& f = fields[i];
+      if (uniq.len > 0 && uniq[uniq.len - 1].offset == f.offset) {
+        const InferredField& prev = uniq[uniq.len - 1];
+        if (prev.size != f.size || prev.kind != f.kind) { layout_ok = false; break; }
+        continue;
+      }
+      if (uniq.len > 0) {
+        const InferredField& prev = uniq[uniq.len - 1];
+        if (prev.offset + prev.size > f.offset) { layout_ok = false; break; }
+      }
+      uniq.push(a, f);
+    }
+    if (!layout_ok || uniq.len < 2) continue;
+
+    StrBuf canon;
+    for (uint32_t i = 0; i < uniq.len; ++i) {
+      push_u32_dec(a, canon, uniq[i].offset);
+      canon.push_ch(a, ':');
+      push_u32_dec(a, canon, uniq[i].size);
+      canon.push_ch(a, ':');
+      canon.push_ch(a, uniq[i].kind);
+      canon.push_ch(a, ';');
+    }
+    Str canon_s = canon.view();
+    uint32_t h = 0x811c9dc5u;
+    for (uint32_t i = 0; i < canon_s.n; ++i) {
+      h ^= static_cast<uint8_t>(canon_s.p[i]);
+      h *= 0x01000193u;
+    }
+
+    char hex_lo[8], hex_hi[8];
+    format_hex8(h, false, hex_lo);
+    format_hex8(h, true, hex_hi);
+
+    StrBuf sname_buf;
+    sname_buf.push_c(a, "hex_s_");
+    sname_buf.push_str(a, Str{hex_lo, 8});
+    Str sname = sname_buf.view();
+
+    bool already_emitted = has_u32(emitted_hashes, h);
+    if (!already_emitted) {
+      StrBuf td;
+      td.push_c(a, "#ifndef HEX_S_");
+      td.push_str(a, Str{hex_hi, 8});
+      td.push_c(a, "_DEFINED\n#define HEX_S_");
+      td.push_str(a, Str{hex_hi, 8});
+      td.push_c(a, "_DEFINED\ntypedef struct ");
+      td.push_str(a, sname);
+      td.push_c(a, " {\n");
+      uint32_t cur_off = 0u;
+      for (uint32_t i = 0; i < uniq.len; ++i) {
+        const InferredField& f = uniq[i];
+        if (f.offset > cur_off) {
+          td.push_c(a, "    uint8_t _pad");
+          push_u32_dec(a, td, cur_off);
+          td.push_ch(a, '[');
+          push_u32_dec(a, td, f.offset - cur_off);
+          td.push_c(a, "];\n");
+          cur_off = f.offset;
+        }
+        td.push_c(a, "    ");
+        td.push_c(a, inferred_field_c11_type(f.size, f.kind));
+        td.push_c(a, " f");
+        push_u32_dec(a, td, f.offset);
+        td.push_c(a, ";\n");
+        cur_off = f.offset + f.size;
+      }
+      td.push_c(a, "} ");
+      td.push_str(a, sname);
+      td.push_c(a, ";\n#endif\n");
+      Str td_s = td.view();
+
+      if (td_s.n > ctx.args->out_typedef_cap || out_typedefs.len > ctx.args->out_typedef_cap - td_s.n) {
+        continue;
+      }
+      out_typedefs.push_str(a, td_s);
+      emitted_hashes.push(a, h);
+    }
+
+    for (uint32_t bi = 0; bi < ctx.body_count; ++bi) {
+      uint32_t idx = ctx.body_indices[bi];
+      if (static_cast<int32_t>(idx) == sc.decl_idx) continue;
+      Str code = ctx.codes[idx];
+      if (!contains_sub(code, X)) continue;
+
+      if (!sc.is_param) {
+        Str asg_rhs;
+        if (match_assign_stmt(code, X, asg_rhs) && !contains_ident(asg_rhs, X)) {
+          Str ri = unwrap_u64_cast(asg_rhs);
+          StrBuf sb;
+          sb.push_str(a, X);
+          sb.push_c(a, " = ");
+          if (ri.eq_c("0") || ri.eq_c("0ULL") || ri.eq_c("NULL")) {
+            sb.push_c(a, "NULL");
+          } else {
+            bool need_uptr = false;
+            if (is_reexecutable(ctx)) {
+              for (uint32_t pi2 = 0; pi2 < cur_sig.param_count; ++pi2) {
+                if (cur_sig.params[pi2].name.eq(ri) && is_int64_type(cur_sig.params[pi2].type)) {
+                  need_uptr = true; break;
+                }
+              }
+            }
+            sb.push_ch(a, '(');
+            sb.push_str(a, sname);
+            sb.push_c(a, need_uptr ? " *)(uintptr_t)" : " *)");
+            sb.push_str(a, ri);
+          }
+          sb.push_ch(a, ';');
+          set_rec_code(ctx, idx, sb.view());
+          continue;
+        }
+      }
+
+      AVec<DerefCastSpan> spans;
+      find_deref_and_cast_spans(a, code, spans);
+      AVec<TextEdit> edits;
+      for (uint32_t k = 0; k < spans.len; ++k) {
+        const DerefCastSpan& sp = spans[k];
+        if (!contains_sub(sp.operand, X) || !contains_ident(sp.operand, X)) continue;
+        uint32_t f_off = 0;
+        if (!extract_const_offset_for_base(a, sp, X, f_off)) continue;
+        StrBuf rep;
+        rep.push_str(a, X);
+        rep.push_c(a, "->f");
+        push_u32_dec(a, rep, f_off);
+        edits.push(a, {sp.start, sp.end, rep.view()});
+      }
+      if (edits.len > 0) {
+        Str next = apply_edits(a, code, edits);
+        if (!next.eq(code)) set_rec_code(ctx, idx, next);
+      }
+    }
+
+    if (sc.is_param) {
+      Str next_sig = ctx.codes[ctx.sig_idx];
+      ParsedSig s_now;
+      uint32_t so = 0, sc_pos = 0;
+      if (parse_signature(a, next_sig, s_now) && find_sig_param_parens(next_sig, so, sc_pos) && sc_pos > so) {
+        Str inner = next_sig.slice(so + 1, sc_pos);
+        AVec<Str> parts;
+        split_top(a, inner, ',', parts);
+        StrBuf sb;
+        sb.push_str(a, next_sig.slice(0, so + 1));
+        for (uint32_t pi = 0; pi < parts.len; ++pi) {
+          if (pi > 0) sb.push_ch(a, ',');
+          if (static_cast<int32_t>(pi) == sc.param_idx && pi < s_now.param_count) {
+            uint32_t lead = 0;
+            while (lead < parts[pi].n && is_ws(parts[pi].p[lead])) ++lead;
+            sb.push_str(a, parts[pi].slice(0, lead));
+            sb.push_str(a, sname);
+            sb.push_c(a, " *");
+            sb.push_str(a, X);
+          } else {
+            sb.push_str(a, parts[pi]);
+          }
+        }
+        sb.push_str(a, next_sig.slice(sc_pos, next_sig.n));
+        set_rec_code(ctx, ctx.sig_idx, sb.view());
+      }
+    } else if (sc.decl_idx >= 0) {
+      LocalDecl ld;
+      if (parse_local_decl(a, ctx.codes[sc.decl_idx], ld)) {
+        StrBuf sb;
+        sb.push_str(a, sname);
+        sb.push_c(a, " *");
+        sb.push_str(a, X);
+        if (ld.has_init) {
+          Str ri = unwrap_u64_cast(ld.init);
+          sb.push_c(a, " = ");
+          if (ri.eq_c("0") || ri.eq_c("0ULL") || ri.eq_c("NULL")) {
+            sb.push_c(a, "NULL");
+          } else {
+            bool need_uptr = false;
+            if (is_reexecutable(ctx)) {
+              for (uint32_t pi2 = 0; pi2 < cur_sig.param_count; ++pi2) {
+                if (cur_sig.params[pi2].name.eq(ri) && is_int64_type(cur_sig.params[pi2].type)) {
+                  need_uptr = true; break;
+                }
+              }
+            }
+            sb.push_ch(a, '(');
+            sb.push_str(a, sname);
+            sb.push_c(a, need_uptr ? " *)(uintptr_t)" : " *)");
+            sb.push_str(a, ri);
+          }
+        }
+        sb.push_ch(a, ';');
+        set_rec_code(ctx, static_cast<uint32_t>(sc.decl_idx), sb.view());
+      }
+    }
+
+    set_existing_ptr(a, ctx.all_ptrs, X, sname, false, false);
   }
 }
 

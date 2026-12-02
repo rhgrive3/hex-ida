@@ -1,4 +1,4 @@
-// Phase 12: 1-shot WASM bridge for full `ida-frame.js` (`dropStackProtector` & `promoteStackSlots`).
+// Phase 12 + Prompt 3: 1-shot WASM bridge for full `ida-frame.js` (`dropStackProtector` & `promoteStackSlots`).
 // INV-005 compliant: ZERO imports from `js/targets/architecture/`.
 
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
@@ -18,11 +18,24 @@ const HEX_FRAME_EF_OMIT    = 1 << 2;
 
 const HEX_FRAME_DECL_HAS_SLOT = 1 << 0;
 
+// Prompt 3 ABI extensions (cpp/include/hex_ida_frame.hpp)
+const HEX_FRAME_OPT_REEXECUTABLE = 1 << 0;
+
+const HEX_FRAME_DWARF_BASE_CFA     = 0;
+const HEX_FRAME_DWARF_BASE_SP_POST = 1;
+const HEX_FRAME_DWARF_BASE_FP      = 2;
+
+const HEX_FRAME_DWARF_IS_ARRAY     = 1 << 0;
+const HEX_FRAME_DWARF_IS_STRUCT    = 1 << 1;
+const HEX_FRAME_DWARF_IS_SIGNED    = 1 << 2;
+const HEX_FRAME_DWARF_IS_PTR       = 1 << 3;
+
 const IN_REC_SIZE       = 12;
 const DROP_ARGS_SIZE    = 24;
 const EDIT_SIZE         = 16;
 const DECL_SIZE         = 24;
-const PROMOTE_ARGS_SIZE = 64;
+const DWARF_VAR_SIZE    = 32;
+const PROMOTE_ARGS_SIZE = 84;
 const SCRATCH_BUDGET    = 1_300_000;
 
 const textEncoder = new TextEncoder();
@@ -46,6 +59,72 @@ function getWasmExports(opts, fnName, tag) {
     return null;
   }
   return ex;
+}
+
+/**
+ * Normalize and pre-encode `opts.dwarfStackVars` into POD records + UTF-8 string pool
+ * matching `HexFrameDwarfVar` (32B, align 4).
+ */
+function encodeDwarfStackVars(rawVars) {
+  if (!Array.isArray(rawVars) || rawVars.length === 0) {
+    return { entries: [], strLen: 0 };
+  }
+  const entries = [];
+  let strLen = 0;
+  for (let i = 0; i < rawVars.length; i++) {
+    const v = rawVars[i];
+    if (!v || typeof v !== 'object') continue;
+    const offset = Number(v.offset);
+    const byteSize = Number(v.byteSize);
+    if (!Number.isFinite(offset) || !Number.isFinite(byteSize) || byteSize <= 0 || byteSize > 65536) {
+      continue;
+    }
+    const rawElem = Number(v.elemSize);
+    const elemSize = Number.isFinite(rawElem) && rawElem > 0 && rawElem <= byteSize ? rawElem : byteSize;
+
+    const baseStr = typeof v.base === 'string' ? v.base : '';
+    let baseKind = HEX_FRAME_DWARF_BASE_CFA;
+    if (v.baseKind === HEX_FRAME_DWARF_BASE_SP_POST || baseStr === 'sp_post') {
+      baseKind = HEX_FRAME_DWARF_BASE_SP_POST;
+    } else if (v.baseKind === HEX_FRAME_DWARF_BASE_FP || baseStr === 'fp') {
+      baseKind = HEX_FRAME_DWARF_BASE_FP;
+    }
+
+    let flags = 0;
+    const kind = typeof v.kind === 'string' ? v.kind : '';
+    if (kind === 'array' || v.isArray) flags |= HEX_FRAME_DWARF_IS_ARRAY;
+    if (kind === 'struct' || v.isStruct) flags |= HEX_FRAME_DWARF_IS_STRUCT;
+    if (v.isSigned) flags |= HEX_FRAME_DWARF_IS_SIGNED;
+    if (kind === 'pointer' || v.isPtr) flags |= HEX_FRAME_DWARF_IS_PTR;
+
+    const nameStr = typeof v.name === 'string' ? v.name : '';
+    const typeStr = typeof v.cType === 'string' && v.cType
+      ? v.cType
+      : (typeof v.type === 'string' ? v.type : '');
+    const nameBytes = nameStr.length > 0 ? textEncoder.encode(nameStr) : null;
+    const typeBytes = typeStr.length > 0 ? textEncoder.encode(typeStr) : null;
+    const nameOff = strLen;
+    const nameLen = nameBytes ? nameBytes.length : 0;
+    strLen += nameLen;
+    const typeOff = strLen;
+    const typeLen = typeBytes ? typeBytes.length : 0;
+    strLen += typeLen;
+
+    entries.push({
+      offset: offset | 0,
+      byteSize: byteSize >>> 0,
+      elemSize: elemSize >>> 0,
+      nameOff,
+      nameLen,
+      nameBytes,
+      typeOff,
+      typeLen,
+      typeBytes,
+      baseKind,
+      flags,
+    });
+  }
+  return { entries, strLen };
 }
 
 /**
@@ -170,7 +249,9 @@ export function dropStackProtectorWasm(body, opts = null) {
 }
 
 /**
- * 1-shot WASM execution of `promoteStackSlots(body, bodyIndent)`.
+ * 1-shot WASM execution of `promoteStackSlots(body, bodyIndent, opts)`.
+ * Packs the 84-byte `HexFramePromoteArgs` (including optional 32-byte `HexFrameDwarfVar[]`
+ * and `opt_flags`).
  * Returns:
  *   - new array on promotion (with matching in-place edits to `body` records)
  *   - `null` on no-op / clean bail (zero mutations to `body`)
@@ -208,9 +289,15 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
     }
   }
 
+  const rawDwarfVars = opts?.dwarfStackVars ?? opts?.functionDwarfTypes?.stackVars ?? null;
+  const { entries: dwarfEntries, strLen: dwarfStrLen } = encodeDwarfStackVars(rawDwarfVars);
+  const dwarfCount = dwarfEntries.length;
+  const optFlags = opts?.reexecutable ? HEX_FRAME_OPT_REEXECUTABLE : 0;
+
   const outEditsCap = Math.max(n + 16, 64);
-  const outDeclsCap = Math.max(n + 16, 64);
+  const outDeclsCap = Math.max(n + dwarfCount + 32, 96);
   const fixedNeed = PROMOTE_ARGS_SIZE + 32 + textLen + n * IN_REC_SIZE +
+                    dwarfStrLen + dwarfCount * DWARF_VAR_SIZE +
                     outEditsCap * EDIT_SIZE + outDeclsCap * DECL_SIZE + 20 + 512;
   if (fixedNeed >= SCRATCH_BUDGET) {
     recordFallback('ida_frame_promote_full:scratch_budget');
@@ -223,11 +310,14 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
     const argsPtr = ex.hex_engine_scratch_alloc(PROMOTE_ARGS_SIZE) >>> 0;
     const textPtr = textLen > 0 ? (ex.hex_engine_scratch_alloc(textLen) >>> 0) : 0;
     const recsPtr = ex.hex_engine_scratch_alloc(n * IN_REC_SIZE) >>> 0;
+    const dwarfStrPtr = dwarfStrLen > 0 ? (ex.hex_engine_scratch_alloc(dwarfStrLen) >>> 0) : 0;
+    const dwarfVarsPtr = dwarfCount > 0 ? (ex.hex_engine_scratch_alloc(dwarfCount * DWARF_VAR_SIZE) >>> 0) : 0;
     const outEditsPtr = ex.hex_engine_scratch_alloc(outEditsCap * EDIT_SIZE) >>> 0;
     const outDeclsPtr = ex.hex_engine_scratch_alloc(outDeclsCap * DECL_SIZE) >>> 0;
     const outStrPtr = ex.hex_engine_scratch_alloc(outStrCap) >>> 0;
     const scalarsPtr = ex.hex_engine_scratch_alloc(20) >>> 0;
     if (!argsPtr || (textLen > 0 && !textPtr) || !recsPtr ||
+        (dwarfStrLen > 0 && !dwarfStrPtr) || (dwarfCount > 0 && !dwarfVarsPtr) ||
         !outEditsPtr || !outDeclsPtr || !outStrPtr || !scalarsPtr) {
       recordFallback('ida_frame_promote_full:scratch_oom');
       return undefined;
@@ -259,12 +349,32 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
       dv.setUint8(base + 11, 0);
     }
 
+    // Pack optional HexFrameDwarfVar[dwarfCount] (32B each) + dwarf_str_buf
+    for (let i = 0; i < dwarfCount; i++) {
+      const e = dwarfEntries[i];
+      if (e.nameBytes) mem.set(e.nameBytes, dwarfStrPtr + e.nameOff);
+      if (e.typeBytes) mem.set(e.typeBytes, dwarfStrPtr + e.typeOff);
+      const base = dwarfVarsPtr + i * DWARF_VAR_SIZE;
+      dv.setInt32(base + 0x00, e.offset, true);
+      dv.setUint32(base + 0x04, e.byteSize, true);
+      dv.setUint32(base + 0x08, e.elemSize, true);
+      dv.setUint32(base + 0x0C, e.nameOff, true);
+      dv.setUint32(base + 0x10, e.nameLen, true);
+      dv.setUint32(base + 0x14, e.typeOff, true);
+      dv.setUint32(base + 0x18, e.typeLen, true);
+      dv.setUint8(base + 0x1C, e.baseKind);
+      dv.setUint8(base + 0x1D, e.flags);
+      dv.setUint8(base + 0x1E, 0);
+      dv.setUint8(base + 0x1F, 0);
+    }
+
     const outEditCountPtr = scalarsPtr + 0;
     const outDeclCountPtr = scalarsPtr + 4;
     const outStrLenPtr    = scalarsPtr + 8;
     const outSpAtPtr      = scalarsPtr + 12;
     const outSpLeftPtr    = scalarsPtr + 16;
 
+    // Pack HexFramePromoteArgs (84B)
     dv.setUint32(argsPtr + 0x00, textPtr, true);
     dv.setUint32(argsPtr + 0x04, textLen, true);
     dv.setUint32(argsPtr + 0x08, recsPtr, true);
@@ -281,6 +391,11 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
     dv.setUint32(argsPtr + 0x34, outStrLenPtr, true);
     dv.setUint32(argsPtr + 0x38, outSpAtPtr, true);
     dv.setUint32(argsPtr + 0x3C, outSpLeftPtr, true);
+    dv.setUint32(argsPtr + 0x40, dwarfStrPtr, true);
+    dv.setUint32(argsPtr + 0x44, dwarfStrLen >>> 0, true);
+    dv.setUint32(argsPtr + 0x48, dwarfVarsPtr, true);
+    dv.setUint32(argsPtr + 0x4C, dwarfCount >>> 0, true);
+    dv.setUint32(argsPtr + 0x50, optFlags >>> 0, true);
 
     const rc = ex.hex_frame_promote(argsPtr) | 0;
     if (rc < 0) {

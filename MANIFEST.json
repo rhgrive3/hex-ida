@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-02T00:05:25.328Z",
-  "baseCommit": "987ad6553",
+  "generatedAt": "2026-12-02T02:17:03.518Z",
+  "baseCommit": "f8cab54bf",
   "summary": {
     "totalFiles": 1169,
-    "totalLines": 524150,
-    "totalFunctions": 14751,
+    "totalLines": 527816,
+    "totalFunctions": 14783,
     "totalClasses": 310,
-    "totalConstants": 6971,
-    "totalExports": 6824,
+    "totalConstants": 6999,
+    "totalExports": 6833,
     "totalGlobals": 202,
     "parseErrors": 0,
     "byGroup": {
@@ -26,8 +26,8 @@
       },
       "root": {
         "files": 117,
-        "lines": 91891,
-        "functions": 2107,
+        "lines": 91992,
+        "functions": 2110,
         "classes": 24
       },
       "agent": {
@@ -44,8 +44,8 @@
       },
       "analysis": {
         "files": 202,
-        "lines": 94569,
-        "functions": 2210,
+        "lines": 94771,
+        "functions": 2216,
         "classes": 59
       },
       "apple": {
@@ -92,7 +92,7 @@
       },
       "core": {
         "files": 56,
-        "lines": 19935,
+        "lines": 20001,
         "functions": 520,
         "classes": 25
       },
@@ -104,8 +104,8 @@
       },
       "decompiler": {
         "files": 97,
-        "lines": 84399,
-        "functions": 2110,
+        "lines": 87495,
+        "functions": 2133,
         "classes": 10
       },
       "diff": {
@@ -158,7 +158,7 @@
       },
       "platform": {
         "files": 20,
-        "lines": 6042,
+        "lines": 6243,
         "functions": 233,
         "classes": 4
       },
@@ -7018,7 +7018,7 @@
       "path": "js/analysis/debug/dwarf.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 2027,
+      "lines": 2223,
       "dependencies": [
         "js/analysis/debug/provider.js",
         "js/analysis/status.js",
@@ -7070,6 +7070,12 @@
         "getDwarfPageBucket",
         "page",
         "normalizeSections",
+        "readExprUleb",
+        "readExprSleb",
+        "readExprAddress",
+        "toSafeSignedInt32",
+        "decodeDwarfFrameBase",
+        "decodeDwarfLocation",
         "extractFunctionPrototypes"
       ],
       "classes": [
@@ -7109,7 +7115,8 @@
         "ATTRIBUTE_BUDGET_DIAGNOSTIC",
         "ATTRIBUTE_BUDGET_ERROR_CODE",
         "MAX_INDIRECT_FORM_DEPTH",
-        "dwarfPageCache"
+        "dwarfPageCache",
+        "DW_OP"
       ],
       "exports": [
         "DWARF_PROVIDER_ID",
@@ -7120,6 +7127,9 @@
         "readDebugLink",
         "companionDebugSections",
         "DwarfDebugInfoProvider",
+        "DW_OP",
+        "decodeDwarfFrameBase",
+        "decodeDwarfLocation",
         "DEBUG_DEFAULT_BUDGET",
         "extractFunctionPrototypes"
       ],
@@ -8980,7 +8990,7 @@
       "path": "js/analysis/query/app-adapter.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 2496,
+      "lines": 2502,
       "dependencies": [
         "js/analysis/cxx/project.js",
         "js/analysis/cxx/query-recovery.js",
@@ -21138,7 +21148,7 @@
       "path": "js/core/hex-engine-bridge.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 7436,
+      "lines": 7502,
       "dependencies": [
         "js/core/bridge-hexsig.js",
         "js/core/bridge-swift.js",
@@ -22587,16 +22597,20 @@
       "path": "js/decompile.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 541,
+      "lines": 613,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/wasm-telemetry.js",
         "js/decompile-base.js",
+        "js/decompiler/ida-pointers.js",
         "js/decompiler/ida-style.js",
         "js/decompiler/pipeline.js",
         "js/decompiler/wasm-user-overlay.js"
       ],
       "functions": [
+        "getBinaryInferredStructRegistry",
+        "mergeIntoStructRegistry",
+        "lookupInferredParamStructs",
         "canonicalSnapshot",
         "detectModelArchitecture",
         "toBigIntSafe",
@@ -22608,7 +22622,9 @@
         "decompileWithProof"
       ],
       "classes": [],
-      "constants": [],
+      "constants": [
+        "INFERRED_STRUCT_REGISTRIES"
+      ],
       "exports": [
         "optimizeSemanticDecompilation",
         "* from js/decompile-base.js",
@@ -23419,7 +23435,7 @@
       "path": "js/decompiler/ida-expr-wasm-bridge.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 417,
+      "lines": 460,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/hex-engine-wasm.js"
@@ -23455,7 +23471,8 @@
         "EDIT_SIG",
         "EF_CODE",
         "EF_REMOVED",
-        "EF_CMT_X2W"
+        "EF_CMT_X2W",
+        "OPT_REEXECUTABLE"
       ],
       "exports": [
         "HEX_EXPR_ERR_PARSE",
@@ -23474,7 +23491,7 @@
       "path": "js/decompiler/ida-expr.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 2931,
+      "lines": 3155,
       "dependencies": [
         "js/decompiler/call-prototypes.js",
         "js/decompiler/ida-expr-wasm-bridge.js"
@@ -23570,13 +23587,14 @@
       "path": "js/decompiler/ida-frame-wasm-bridge.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 391,
+      "lines": 506,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/hex-engine-wasm.js"
       ],
       "functions": [
         "getWasmExports",
+        "encodeDwarfStackVars",
         "dropStackProtectorWasm",
         "promoteStackSlotsWasm"
       ],
@@ -23592,10 +23610,19 @@
         "HEX_FRAME_EF_REMOVED",
         "HEX_FRAME_EF_OMIT",
         "HEX_FRAME_DECL_HAS_SLOT",
+        "HEX_FRAME_OPT_REEXECUTABLE",
+        "HEX_FRAME_DWARF_BASE_CFA",
+        "HEX_FRAME_DWARF_BASE_SP_POST",
+        "HEX_FRAME_DWARF_BASE_FP",
+        "HEX_FRAME_DWARF_IS_ARRAY",
+        "HEX_FRAME_DWARF_IS_STRUCT",
+        "HEX_FRAME_DWARF_IS_SIGNED",
+        "HEX_FRAME_DWARF_IS_PTR",
         "IN_REC_SIZE",
         "DROP_ARGS_SIZE",
         "EDIT_SIZE",
         "DECL_SIZE",
+        "DWARF_VAR_SIZE",
         "PROMOTE_ARGS_SIZE",
         "SCRATCH_BUDGET",
         "textEncoder",
@@ -23614,7 +23641,7 @@
       "path": "js/decompiler/ida-frame.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 2602,
+      "lines": 3142,
       "dependencies": [
         "js/decompiler/ida-frame-wasm-bridge.js",
         "js/decompiler/ida-stages-wasm-bridge.js"
@@ -23624,6 +23651,7 @@
         "hex",
         "getSpRegexes",
         "collectRegCommentAliases",
+        "canOmitUintptrOnCallArg",
         "bail",
         "cachedRe",
         "identRe",
@@ -23644,6 +23672,8 @@
         "stripCastsAndParens",
         "parseConstSize",
         "resolveConstSize",
+        "resolveStringLiteralArg",
+        "parseScanfFormatArgSize",
         "getBoundedCallArgSize",
         "isRegDeadAfterInBlock",
         "hasByteCastOn",
@@ -23688,6 +23718,8 @@
         "VOID_MEM_FNS",
         "BYTE_ORIENTED_FNS",
         "BYTE_ORIENTED_ARG_IDXS",
+        "KNOWN_PTR_ARG_CALL_FNS",
+        "VOID_PTR_CALL_FNS",
         "MAX_RE_CACHE",
         "identReCache",
         "belowReCache",
@@ -24128,7 +24160,7 @@
       "path": "js/decompiler/ida-pointers-wasm-bridge.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 306,
+      "lines": 334,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/hex-engine-wasm.js"
@@ -24143,11 +24175,14 @@
         "HEX_PTR_IN_REMOVED",
         "HEX_PTR_IN_IS_SIG",
         "HEX_PTR_OPT_FALLBACK_STRUCT",
+        "HEX_PTR_OPT_REEXECUTABLE",
+        "HEX_PTR_OPT_INFER_STRUCTS",
         "IN_REC_SIZE",
         "SPAN_SIZE",
         "GLOBAL_STR_SIZE",
         "EDIT_SIZE",
         "ARGS_SIZE",
+        "TYPEDEF_CAP",
         "SCRATCH_BUDGET",
         "U64_MAX",
         "GLOBAL_REF_RE",
@@ -24166,7 +24201,7 @@
       "path": "js/decompiler/ida-pointers.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 4124,
+      "lines": 5621,
       "dependencies": [
         "js/decompiler/ida-pointers-wasm-bridge.js",
         "js/decompiler/ida-stages-wasm-bridge.js"
@@ -24213,6 +24248,16 @@
         "normalizeDwarfTypeMap",
         "lookupDwarfStruct",
         "extractStructNameFromPtrType",
+        "fnv1a32Hex",
+        "canonicalFieldKind",
+        "inferredFieldCType",
+        "buildCanonicalInferredStruct",
+        "mergeInferredStructLayouts",
+        "inferredStructToDwarfDef",
+        "computeDimStrides",
+        "decomposeConstMultiDimIndices",
+        "formatIndicesSuffix",
+        "resolveMultiDimDynamicAccess",
         "resolveDwarfFieldAtOffset",
         "unwrapDwarfAddrExpr",
         "decomposeDwarfAddrExpr",
@@ -24220,7 +24265,12 @@
         "dwarfScalarFieldCType",
         "formatDwarfFieldDecl",
         "buildDwarfStructPreludeRecs",
+        "parseMultiLocalDecls",
         "rewriteDwarfStructs",
+        "maskLineLiterals",
+        "unmaskLineLiterals",
+        "rewriteDwarfStructsOnLines",
+        "extractInferredParamStructs",
         "rewritePointers",
         "tryRewriteDirectCopyRhs",
         "wrapAssignedRhs",
@@ -24228,8 +24278,11 @@
         "rewriteDerefsAndCastsInLine",
         "rewriteExistingPtrDerefsInLine",
         "rewriteLibcArgsInLine",
+        "addrTakenSetCheck",
         "dropRedundantLibcCasts",
-        "rewriteRecursiveCalls"
+        "rewriteRecursiveCalls",
+        "classifyInferredFieldKind",
+        "inferParamStructsOnLines"
       ],
       "classes": [],
       "constants": [
@@ -24259,7 +24312,12 @@
         "BYTE_PTR_CAST_PREFIX_RE"
       ],
       "exports": [
-        "rewritePointers"
+        "buildCanonicalInferredStruct",
+        "mergeInferredStructLayouts",
+        "rewriteDwarfStructsOnLines",
+        "extractInferredParamStructs",
+        "rewritePointers",
+        "inferParamStructsOnLines"
       ],
       "globals": [],
       "migrationStatus": "pending",
@@ -24599,7 +24657,7 @@
       "path": "js/decompiler/ida-style-wasm-bridge.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 809,
+      "lines": 958,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/hex-engine-wasm.js"
@@ -24611,6 +24669,7 @@
         "rawLineText",
         "computeIndentFromLine",
         "encodeGlobalTypes",
+        "encodeDwarfStackVars",
         "buildBaseOptFlags",
         "formatFinalLine",
         "invokeStyleCoreOnce",
@@ -24625,8 +24684,17 @@
         "IN_REC_SIZE",
         "OUT_REC_SIZE",
         "OUT_META_SIZE",
+        "DWARF_VAR_SIZE",
         "ARGS_SIZE",
+        "OUT_TYPEDEF_CAP",
         "SCRATCH_BUDGET",
+        "HEX_FRAME_DWARF_BASE_CFA",
+        "HEX_FRAME_DWARF_BASE_SP_POST",
+        "HEX_FRAME_DWARF_BASE_FP",
+        "HEX_FRAME_DWARF_IS_ARRAY",
+        "HEX_FRAME_DWARF_IS_STRUCT",
+        "HEX_FRAME_DWARF_IS_SIGNED",
+        "HEX_FRAME_DWARF_IS_PTR",
         "HEX_STYLE_PHASE_PRE_NAMES",
         "HEX_STYLE_PHASE_POST_NAMES",
         "HEX_STYLE_OPT_REEXECUTABLE",
@@ -24647,6 +24715,7 @@
         "HEX_STYLE_OPT_INPUT_PREMASKED",
         "HEX_STYLE_OPT_CAN_SKIP_NAMES",
         "HEX_STYLE_OPT_HAS_WORK_BUDGET",
+        "HEX_STYLE_OPT_INFER_STRUCTS",
         "HEX_STYLE_KIND_NONE",
         "HEX_STYLE_KIND_SIG",
         "HEX_STYLE_KIND_DECL",
@@ -24676,7 +24745,7 @@
       "path": "js/decompiler/ida-style.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 6620,
+      "lines": 7120,
       "dependencies": [
         "js/decompiler/call-prototypes.js",
         "js/decompiler/ida-expr.js",
@@ -24780,6 +24849,7 @@
       ],
       "classes": [],
       "constants": [
+        "rewritePointers",
         "IDA_STAGE_ORDER",
         "DEFAULT_STAGE_HOOKS",
         "IDENT_RE",
@@ -35734,7 +35804,7 @@
       "path": "js/platform/analysis-result.js",
       "group": "platform",
       "sourceType": "module",
-      "lines": 997,
+      "lines": 1198,
       "dependencies": [
         "js/analysis/apple/objc-method-resolver.js",
         "js/analysis/debug/dwarf.js",
@@ -35787,6 +35857,7 @@
       ],
       "exports": [
         "machoSymbolTruth",
+        "extractDwarfStructTypesAndFunctions",
         "analysisFromBinaryImage",
         "emptyAnalysis"
       ],
@@ -44808,7 +44879,7 @@
       "path": "js/symbols.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1098,
+      "lines": 1127,
       "dependencies": [],
       "functions": [
         "finiteListMax",

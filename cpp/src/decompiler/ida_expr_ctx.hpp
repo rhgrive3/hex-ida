@@ -108,9 +108,29 @@ struct TidyCtx {
 
   uint32_t changed = 0u;
   uint32_t array_promoted = 0u;
+  bool     reexecutable = false;
+  uint32_t cur_rec_idx = 0u;
 
   TidyCtx(VolatileArena& a, const HexExprTidyArgs* ag)
-      : arena(a), pool(a), args(ag), text_buf{ag->text_buf, ag->text_buf_len} {}
+      : arena(a), pool(a), args(ag), text_buf{ag->text_buf, ag->text_buf_len},
+        reexecutable((ag->opt_flags & HEX_EXPR_OPT_REEXECUTABLE) != 0u) {}
+
+  Str resolve_hexlit(uint32_t ri, Str id) const {
+    if (!args || !args->lit_text_buf || !args->lits || ri >= rec_count) return {nullptr, 0u};
+    if (!is_hexlit_name(id)) return {nullptr, 0u};
+    uint32_t idx_val = 0u;
+    for (uint32_t p = 8u; p + 2u < id.n; ++p) {
+      if (!is_digit(id.p[p])) return {nullptr, 0u};
+      if (idx_val > 1000000u) return {nullptr, 0u};
+      idx_val = idx_val * 10u + static_cast<uint32_t>(id.p[p] - '0');
+    }
+    const HexExprTidyRec& r = args->recs[ri];
+    if (idx_val >= r.lit_count) return {nullptr, 0u};
+    if (r.lit_start > args->lit_count || idx_val >= args->lit_count - r.lit_start) return {nullptr, 0u};
+    const HexExprSpan& sp = args->lits[r.lit_start + idx_val];
+    if (sp.off > args->lit_text_len || sp.len > args->lit_text_len - sp.off) return {nullptr, 0u};
+    return {args->lit_text_buf + sp.off, sp.len};
+  }
 
   int32_t find_var(Str name) const {
     for (uint32_t i = 0u; i < vars.len; ++i) {
@@ -558,7 +578,7 @@ struct TidyCtx {
   bool try_narrow(uint32_t target_vid, const Type& t, NarrowMode mode) {
     const VarInfo& tv = vars[target_vid];
     if (opaque.has(target_vid) || addr_taken.has(target_vid)) return false;
-    if (tv.param && mode != NM_LOW) return false;
+    if (tv.param && (reexecutable || mode != NM_LOW)) return false;
     // GUARD 2 (L995): never vacuously narrow unused / write-only params or 'low' vars
     if ((mode == NM_LOW || tv.param) && !var_has_non_lhs[target_vid]) return false;
 
