@@ -1,0 +1,494 @@
+import {
+  classifyOmnibox,
+  COMMANDS,
+  hasExplicitSymbolPrefix,
+  hasNonAsciiText,
+  matchGoalForQuery,
+  rankSearchResults,
+  scoreSearchMatch,
+} from '../ai/interaction/omnibox.js';
+import { compileGoal } from '../goalc.js';
+
+export function isGoalCompilationUseful(compiled) {
+  if (!compiled?.goal) return false;
+  if (!compiled.goal.free) return true;
+  if (compiled.confident) return true;
+  const hasEntity = Array.isArray(compiled.entity?.terms) && compiled.entity.terms.length > 0;
+  const hasActionOrEvent = Boolean(compiled.action || compiled.event);
+  return hasEntity && hasActionOrEvent;
+}
+
+function clipNote(val) {
+  const sVal = String(val || '').replace(/\s+/g, ' ').trim();
+  return sVal.length > 44 ? sVal.slice(0, 43) + '…' : sVal;
+}
+
+function safeBigInt(val) {
+  if (val == null) return null;
+  try { return BigInt(val); } catch { return null; }
+}
+
+/**
+ * Synchronous fast-path for empty/command/explicit-ai/quoted-string queries so
+ * focus/input updates can render immediately without awaiting microtasks.
+ */
+export function buildOmniboxCandidatesSync(app, rawInput, deps = {}) {
+  const raw = String(rawInput ?? '').trim();
+  const intent = classifyOmnibox(rawInput);
+  const ja = deps.ja ? Boolean(deps.ja()) : true;
+
+  if (!raw || intent.kind === 'empty') {
+    const out = [];
+    const seen = new Set();
+    const pushUnique = (entry) => {
+      if (!entry || entry.addr == null || out.length >= 10) return;
+      const big = safeBigInt(entry.addr);
+      if (big == null) return;
+      const key = big.toString();
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ ...entry, addr: big });
+    };
+    const saved = deps.bookmarkListOf ? deps.bookmarkListOf(app) : [];
+    for (const bm of saved.slice(0, 6)) {
+      if (bm?.addr == null) continue;
+      pushUnique({
+        kind: 'saved',
+        badge: '★',
+        title: bm.name || deps.bookmarkLabel?.(app, bm.addr) || String(bm.addr),
+        note: clipNote(bm.note),
+        addr: bm.addr,
+      });
+    }
+    const recents = deps.recentNavEntries ? deps.recentNavEntries() : [];
+    for (let i = recents.length - 1; i >= 0 && out.length < 10; i--) {
+      const entry = recents[i];
+      const a = entry?.addr ?? entry?.address ?? entry;
+      const big = safeBigInt(a);
+      if (big == null) continue;
+      pushUnique({
+        kind: 'recent',
+        badge: '↺',
+        title: entry?.label || entry?.name || deps.bookmarkLabel?.(app, big) || String(big),
+        addr: big,
+      });
+    }
+    return { items: out, autoSelectFirst: false, intent, syncHandled: true };
+  }
+
+  if (intent.kind === 'command') {
+    const cq = String(intent.value || '').trim().toLowerCase();
+    const classTreeCommand = {
+      id: 'classtree',
+      ja: 'クラスツリーを開く',
+      en: 'Open class tree',
+      match: /^(class-?tree|tree|クラスツリー|ツリー)$/i,
+    };
+    const availableCommands = deps.hasVirtualTree?.() ? [...COMMANDS, classTreeCommand] : COMMANDS;
+    const cmdItems = [];
+    for (const cmd of availableCommands) {
+      if (
+        !cq
+        || cmd.id.toLowerCase().includes(cq)
+        || cmd.ja.toLowerCase().includes(cq)
+        || cmd.en.toLowerCase().includes(cq)
+        || cmd.match.test(intent.value)
+      ) {
+        cmdItems.push({
+          kind: 'command',
+          badge: '>',
+          title: ja ? cmd.ja : cmd.en,
+          subtitle: '>' + cmd.id,
+          command: cmd.id,
+        });
+      }
+    }
+    if (!cmdItems.length) {
+      cmdItems.push({
+        kind: 'unknown-command',
+        badge: '>',
+        title: ja ? `不明なコマンド: >${intent.value}` : `Unknown command: >${intent.value}`,
+        subtitle: ja ? 'コマンド' : 'Command',
+        value: intent.value,
+      });
+    }
+    return { items: cmdItems.slice(0, 10), autoSelectFirst: true, intent, syncHandled: true };
+  }
+
+  if (intent.kind === 'ai' && intent.explicit) {
+    return {
+      items: [{
+        kind: 'ai-ask',
+        badge: '?',
+        title: ja ? `AIに聞く: ${intent.value}` : `Ask AI: ${intent.value}`,
+        subtitle: ja ? 'AI' : 'AI',
+        query: intent.value,
+      }],
+      autoSelectFirst: true,
+      intent,
+      syncHandled: true,
+    };
+  }
+
+  if (intent.kind === 'string') {
+    return {
+      items: [{
+        kind: 'search-strings',
+        badge: 'Aa',
+        title: ja ? `文字列「${intent.value}」を探す` : `Find string "${intent.value}"`,
+        subtitle: ja ? '文字列' : 'Strings',
+        query: intent.value,
+      }],
+      autoSelectFirst: true,
+      intent,
+      syncHandled: true,
+    };
+  }
+
+  return { items: [], autoSelectFirst: true, intent, syncHandled: false };
+}
+
+/**
+ * Unified candidate builder shared by Dropdown, Enter, and Go button.
+ *
+ * Priority order:
+ *   1. Address
+ *   2. Unique defined (internal) function symbol (or explicit symbol prefix)
+ *   3. Preset goal (matchGoalForQuery)
+ *   4. Compiled free-text goal (compileGoal when useful)
+ *   5. Global search (functions, strings, external symbols, bookmarks)
+ *      - External symbols without explicit prefix are candidates, not auto-jump.
+ *      - Non-ASCII free text searches strings/goals rather than function literals only;
+ *        0 hits yields a next-action item instead of a dead end.
+ */
+export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
+  const syncResult = buildOmniboxCandidatesSync(app, rawInput, deps);
+  if (syncResult.syncHandled) return syncResult;
+
+  const raw = String(rawInput ?? '').trim();
+  const { intent } = syncResult;
+  const ja = deps.ja ? Boolean(deps.ja()) : true;
+  const hasFile = Boolean(app?.store?.get?.('fileInfo'));
+  const signal = deps.signal;
+
+  const out = [];
+  const seenAddr = new Set();
+  let hasPrimaryAction = false;
+
+  const pushAddrItem = (entry) => {
+    if (!entry || entry.addr == null || out.length >= 10) return false;
+    const big = safeBigInt(entry.addr);
+    if (big == null) return false;
+    const key = big.toString();
+    if (seenAddr.has(key)) return false;
+    seenAddr.add(key);
+    out.push({ ...entry, addr: big });
+    return true;
+  };
+
+  // 1. Address
+  const parsed = deps.parseAddressInput
+    ? deps.parseAddressInput(app, raw, { allowBareSymbol: false })
+    : null;
+  if (parsed != null) {
+    const label = deps.bookmarkLabel ? deps.bookmarkLabel(app, parsed) : `0x${BigInt(parsed).toString(16)}`;
+    if (pushAddrItem({ kind: 'address', badge: '→', title: label, addr: parsed })) {
+      hasPrimaryAction = true;
+    }
+  }
+
+  // 2. Unique defined (internal) function symbol (or explicit symbol prefix)
+  const explicitPrefix = hasExplicitSymbolPrefix(raw);
+  if (hasFile && parsed == null) {
+    const exactInternal = deps.resolveUniqueExactSymbol
+      ? deps.resolveUniqueExactSymbol(app, raw, { requireFunction: true, excludeExternal: true })
+      : { addr: null, ambiguous: false };
+    if (exactInternal?.addr != null) {
+      const title = deps.functionName ? deps.functionName(app, exactInternal.addr) : raw;
+      if (pushAddrItem({ kind: 'function', badge: 'ƒ', title, addr: exactInternal.addr, exactInternal: true })) {
+        hasPrimaryAction = true;
+      }
+    } else if (explicitPrefix) {
+      const exactAny = deps.resolveUniqueExactSymbol
+        ? deps.resolveUniqueExactSymbol(app, raw, { requireFunction: false, excludeExternal: false })
+        : { addr: null, ambiguous: false };
+      const symAddr = exactAny?.addr ?? (!exactAny?.ambiguous && deps.symbolAddress ? deps.symbolAddress(app, raw) : null);
+      if (symAddr != null) {
+        const title = deps.functionName ? deps.functionName(app, symAddr) : raw;
+        if (pushAddrItem({ kind: 'function', badge: 'ƒ', title, addr: symAddr, explicitSymbol: true })) {
+          hasPrimaryAction = true;
+        }
+      }
+    }
+  }
+
+  // 3. Preset goal (matchGoalForQuery)
+  let goalMatch = null;
+  if (hasFile && parsed == null) {
+    goalMatch = matchGoalForQuery(raw);
+    if (goalMatch) {
+      out.push({
+        kind: 'investigate',
+        badge: '◎',
+        title: goalMatch.actionLabel,
+        subtitle: ja ? '目的' : 'Goal',
+        query: raw,
+        goal: goalMatch.goal,
+      });
+      hasPrimaryAction = true;
+    }
+  }
+
+  // 4. Compiled free-text goal (compileGoal)
+  if (hasFile && parsed == null && !goalMatch) {
+    const compiled = compileGoal(raw);
+    if (isGoalCompilationUseful(compiled)) {
+      out.push({
+        kind: 'investigate',
+        badge: '◎',
+        title: ja ? `「${raw}」を自動解析で探す` : `Auto-investigate "${raw}"`,
+        subtitle: ja ? '自動解析' : 'Auto',
+        query: raw,
+        goal: compiled.goal,
+      });
+      hasPrimaryAction = true;
+    }
+  }
+
+  // 5. Global search across bookmarks, functions, external symbols, and strings
+  const bookmarkHits = [];
+  const ql = raw.toLowerCase();
+  const bookmarks = deps.bookmarkListOf ? deps.bookmarkListOf(app) : [];
+  for (const bm of bookmarks) {
+    if (bm?.addr == null) continue;
+    const tags = Array.isArray(bm?.tags) ? bm.tags.join(' ') : String(bm?.tag || '');
+    const addrStr = '0x' + safeBigInt(bm.addr)?.toString(16);
+    const hay = [bm?.name, bm?.note, tags, addrStr].filter(Boolean).join(' ').toLowerCase();
+    if (hay.includes(ql)) {
+      bookmarkHits.push({
+        kind: 'saved',
+        badge: '★',
+        title: bm.name || deps.bookmarkLabel?.(app, bm.addr) || addrStr,
+        note: clipNote(bm.note),
+        addr: bm.addr,
+      });
+    }
+  }
+
+  const fnHits = [];
+  const extHits = [];
+  if (hasFile && typeof deps.matchingFunctionItems === 'function') {
+    const fns = await deps.matchingFunctionItems(app, raw, { limit: 1000, signal });
+    if (signal?.aborted) return { items: [], autoSelectFirst: false, intent, syncHandled: false };
+    const len = Number(fns?.length || 0);
+    const rawFns = [];
+    for (let i = 0; i < len; i++) {
+      const item = Array.isArray(fns) ? fns[i] : fns.itemAt?.(i);
+      if (item?.addr != null) {
+        const name = item.name || deps.functionName?.(app, item.addr) || String(item.addr);
+        rawFns.push({ name, addr: item.addr, score: scoreSearchMatch(name, raw) });
+      }
+    }
+    const rankedFns = rankSearchResults(rawFns, raw, (it) => it.name);
+    const orderedFns = rankedFns.length ? rankedFns : rawFns;
+    for (const item of orderedFns) {
+      const isExt = deps.isExternalSymbolAddr ? deps.isExternalSymbolAddr(app, item.addr) : false;
+      if (isExt) {
+        extHits.push({
+          kind: 'external',
+          badge: '↗',
+          title: item.name,
+          subtitle: ja ? '外部' : 'External',
+          addr: item.addr,
+          query: raw,
+        });
+      } else {
+        fnHits.push({
+          kind: 'function',
+          badge: '',
+          title: item.name,
+          addr: item.addr,
+        });
+      }
+    }
+  }
+
+  if (hasFile && typeof deps.externalItems === 'function') {
+    const extItems = deps.externalItems(app, raw) || [];
+    for (const item of extItems.slice(0, 10)) {
+      extHits.push({
+        kind: 'external',
+        badge: '↗',
+        title: item.name,
+        subtitle: item.meta || (ja ? '外部' : 'External'),
+        addr: item.addr ?? null,
+        query: raw,
+      });
+    }
+  }
+
+  const nonAscii = hasNonAsciiText(raw);
+  let stringHits = [];
+  if (hasFile && typeof deps.queryStrings === 'function' && (nonAscii || !hasPrimaryAction)) {
+    try {
+      const strRes = await deps.queryStrings(app, raw, { limit: 10, signal });
+      if (signal?.aborted) return { items: [], autoSelectFirst: false, intent, syncHandled: false };
+      const list = Array.isArray(strRes) ? strRes : (Array.isArray(strRes?.items) ? strRes.items : []);
+      stringHits = list.slice(0, 10);
+    } catch (error) {
+      if (error?.name === 'AbortError') throw error;
+    }
+  }
+
+  if (!hasPrimaryAction) {
+    const hasAnyHit = fnHits.length > 0 || extHits.length > 0 || stringHits.length > 0 || bookmarkHits.length > 0;
+    if (nonAscii) {
+      if (!hasAnyHit) {
+        out.push({
+          kind: 'no-results-next',
+          badge: '?',
+          title: ja ? `「${raw}」は見つかりませんでした（次の行動を表示）` : `No hits for "${raw}" (show next actions)`,
+          subtitle: ja ? '次の行動' : 'Next',
+          query: raw,
+        });
+      } else if (stringHits.length > 0 && fnHits.length === 0 && extHits.length === 0) {
+        out.push({
+          kind: 'search-strings',
+          badge: 'Aa',
+          title: ja ? `「${raw}」を文字列から検索 (${stringHits.length} 件)` : `Search strings for "${raw}" (${stringHits.length})`,
+          subtitle: ja ? '文字列' : 'Strings',
+          query: raw,
+        });
+      } else {
+        out.push({
+          kind: 'search-all',
+          badge: '⌕',
+          title: ja ? `「${raw}」を全体検索` : `Search all for "${raw}"`,
+          subtitle: ja ? '全体検索' : 'Search',
+          query: raw,
+          preferScope: stringHits.length > 0 && fnHits.length === 0 ? 'strings' : 'functions',
+        });
+      }
+    } else {
+      const preferScope = (extHits.length > 0 && fnHits.length === 0)
+        ? 'external'
+        : (fnHits.length === 0 && stringHits.length > 0 ? 'strings' : 'functions');
+      out.push({
+        kind: 'search-all',
+        badge: '⌕',
+        title: ja ? `「${raw}」を全体検索` : `Search all for "${raw}"`,
+        subtitle: ja ? '全体検索' : 'Search',
+        query: raw,
+        preferScope,
+      });
+    }
+  }
+
+  for (const bm of bookmarkHits) {
+    if (out.length >= 10) break;
+    pushAddrItem(bm);
+  }
+  for (const fn of fnHits) {
+    if (out.length >= 10) break;
+    pushAddrItem(fn);
+  }
+  for (const ext of extHits) {
+    if (out.length >= 10) break;
+    if (ext.addr != null) {
+      pushAddrItem(ext);
+    } else if (!out.some((x) => x.kind === 'external' && x.title === ext.title)) {
+      out.push(ext);
+    }
+  }
+
+  return { items: out.slice(0, 10), autoSelectFirst: true, intent, syncHandled: false };
+}
+
+/**
+ * Single dispatch function for Enter, Go button, and dropdown item click.
+ */
+export function dispatchOmniboxItem(item, ctx) {
+  if (!item || !ctx) return false;
+  const { app, router } = ctx;
+  const ja = ctx.ja ? Boolean(ctx.ja()) : true;
+
+  switch (item.kind) {
+    case 'command':
+      return Boolean(ctx.runCommand?.({ kind: 'command', command: item.command, value: item.command }));
+    case 'unknown-command':
+      ctx.toast?.(ja ? `不明なコマンドです: >${item.value}` : `Unknown command: >${item.value}`);
+      return true;
+    case 'ai-ask': {
+      const assistant = ctx.getAssistant?.();
+      if (assistant) {
+        assistant.ask(item.query);
+        return true;
+      }
+      router.navigate('/investigate?q=' + encodeURIComponent(item.query));
+      return true;
+    }
+    case 'investigate':
+      ctx.rememberQuery?.(item.query, app);
+      if (item.goal) {
+        ctx.showGoalCandidates?.(app, item.goal);
+      } else {
+        ctx.runInvestigation?.(app, item.query);
+      }
+      return true;
+    case 'search-strings':
+      router.navigate('/explorer/strings?q=' + encodeURIComponent(item.query));
+      return true;
+    case 'search-all': {
+      const scope = item.preferScope || 'functions';
+      router.navigate('/explorer/' + scope + '?q=' + encodeURIComponent(item.query));
+      return true;
+    }
+    case 'no-results-next':
+      if (typeof ctx.showNoResultsNextActions === 'function') {
+        ctx.showNoResultsNextActions(item.query);
+      } else {
+        router.navigate('/investigate?q=' + encodeURIComponent(item.query));
+      }
+      return true;
+    case 'address': {
+      const addr = safeBigInt(item.addr);
+      if (addr == null) return false;
+      if (app.goToAddress?.(addr, { announce: true })) {
+        router.navigate('/code/' + addr.toString());
+        return true;
+      }
+      return false;
+    }
+    case 'recent': {
+      const addr = safeBigInt(item.addr);
+      if (addr == null) return false;
+      router.navigate('/code/' + addr.toString());
+      return true;
+    }
+    case 'saved': {
+      const addr = safeBigInt(item.addr);
+      if (addr == null) return false;
+      ctx.openAddressTarget?.(app, router, addr);
+      return true;
+    }
+    case 'function':
+    case 'external': {
+      const addr = safeBigInt(item.addr);
+      if (addr == null) {
+        router.navigate('/explorer/external?q=' + encodeURIComponent(item.title || item.query || ''));
+        return true;
+      }
+      if (ctx.toCode) {
+        if (app.goToAddress?.(addr, { announce: true })) {
+          router.navigate('/code/' + addr.toString());
+          return true;
+        }
+        return false;
+      }
+      ctx.openAddressTarget?.(app, router, addr, { preferTab: 'pseudocode' });
+      return true;
+    }
+    default:
+      return false;
+  }
+}
