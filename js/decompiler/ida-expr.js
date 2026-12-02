@@ -2601,7 +2601,11 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       const lv = numVal(l);
       const rv = numVal(r);
       const lt = typeOf(l, env);
-      if (lv && lv.val === 0n && rv && isInt(lt) && lt.w >= 32 && rv.val < BigInt(lt.w)) return l;
+      if (lv && lv.val === 0n && rv && isInt(lt) && rv.val < 64n) {
+        if (lt.w >= 32 && rv.val < BigInt(lt.w)) return l;
+        const ztxt = (!lt.s && lt.w >= 32) ? (lt.w === 64 ? '0ULL' : '0u') : '0';
+        return { k: 'num', text: ztxt };
+      }
       if (l.k === 'cast' && numVal(l.e)?.val === 0n && rv) {
         const ct0 = parseType(l.type);
         if (isInt(ct0) && ct0.w >= 32 && rv.val < BigInt(ct0.w)) return { k: 'num', text: ct0.w === 64 ? (ct0.s ? '0LL' : '0ULL') : (ct0.s ? '0' : '0u') };
@@ -3089,13 +3093,15 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     }
     return -1;
   };
+  const isZeroIntConst = (node) => {
+    if (!node || node.k !== 'num') return false;
+    if (ZERO_LIT_RE.test(node.text)) return true;
+    const nv = numVal(node);
+    return Boolean(nv && nv.val === 0n);
+  };
   const isSafePtrCastInner = (node) => {
     if (!node) return false;
-    if (node.k === 'num') {
-      if (ZERO_LIT_RE.test(node.text)) return true;
-      const nv = numVal(node);
-      if (nv && nv.val === 0n) return true;
-    }
+    if (isZeroIntConst(node)) return true;
     const iet = typeOf(node, env);
     return iet.k === 'ptr' || (isInt(iet) && iet.w === 64);
   };
@@ -3105,8 +3111,8 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (n.k === 'cast') {
       const t = parseType(n.type);
       const inner = n.e;
-      // (T *)(uintptr_t)x -> (T *)x when x is 0, pointer, or 64-bit int (never fn-ptr in reexecutable)
-      if (t.k === 'ptr' && (!reexecutable || t.to !== 'fn') && inner.k === 'cast' && isInt(parseType(inner.type)) && parseType(inner.type).w === 64) {
+      // (T *)(uintptr_t)x -> (T *)x when x is 0, pointer, or 64-bit int (fn-ptr allowed only for literal 0 in reexecutable)
+      if (t.k === 'ptr' && inner.k === 'cast' && (!reexecutable || t.to !== 'fn' || isZeroIntConst(inner.e)) && isInt(parseType(inner.type)) && parseType(inner.type).w === 64) {
         const iet = typeOf(inner.e, env);
         if (isSafePtrCastInner(inner.e) || (!reexecutable && isInt(iet) && iet.w >= 32)) {
           return tidy({ ...n, e: inner.e }, w);
@@ -3129,7 +3135,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       const innerW = isInt(t) ? Math.min(t.w, w ?? t.w) : null;
       let e = tidy(inner, isInt(t) && isInt(typeOf(inner, env)) ? innerW : null);
       if (t.k === 'ptr') {
-        if ((!reexecutable || t.to !== 'fn') && e.k === 'cast' && isInt(parseType(e.type)) && parseType(e.type).w === 64 && isSafePtrCastInner(e.e)) {
+        if (e.k === 'cast' && (!reexecutable || t.to !== 'fn' || isZeroIntConst(e.e)) && isInt(parseType(e.type)) && parseType(e.type).w === 64 && isSafePtrCastInner(e.e)) {
           e = e.e;
         } else {
           const stripped = stripSafePtrU64(e);

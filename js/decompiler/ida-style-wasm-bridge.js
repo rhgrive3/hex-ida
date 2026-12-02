@@ -714,7 +714,7 @@ function invokeStyleCoreOnce(ex, params) {
   } catch {
     return { status: 'fallback', reason: 'ida_style_full:exception' };
   } finally {
-    ex.hex_engine_scratch_reset();
+    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
   }
 }
 

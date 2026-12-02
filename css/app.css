@@ -555,7 +555,7 @@ button { font: inherit; color: inherit; }
 
 .btn-primary {
   -webkit-appearance: none; appearance: none;
-  border: none; background: var(--accent); color: #fff;
+  border: none; background: var(--accent); color: var(--on-accent);
   font-size: 16px; font-weight: 600;
   padding: 12px 22px; min-height: 46px;
   border-radius: 12px;
@@ -778,7 +778,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   padding: 7px 12px; min-height: 34px; border-radius: 17px;
   font-size: 13px; touch-action: manipulation; cursor: pointer;
 }
-.chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 
 .progress {
   position: relative;
@@ -958,12 +958,12 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   padding: 6px 11px; min-height: 34px; border-radius: 17px;
   font-size: 13px; cursor: pointer; touch-action: manipulation;
 }
-.termchip:active { background: var(--accent); color: #fff; }
+.termchip:active { background: var(--accent); color: var(--on-accent); }
 
 .trybtn {
   -webkit-appearance: none; appearance: none;
   display: block; width: 100%;
-  border: none; background: var(--accent); color: #fff;
+  border: none; background: var(--accent); color: var(--on-accent);
   padding: 13px 16px; min-height: 46px;
   border-radius: 12px; margin: 4px 0 18px;
   font-size: 15px; font-weight: 600; text-align: center;
@@ -973,14 +973,17 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .guide { padding: 22px clamp(20px, 4vw, 42px) 12px; }
 .guide-step { color: var(--accent); font: 600 11px/1 "IBM Plex Mono", monospace; letter-spacing: .12em; }
-.guide-visual { display: block; width: 132px; height: 132px; object-fit: cover; margin: 18px 0 16px; border: 1px solid var(--separator-2); border-radius: 10px; box-shadow: 0 8px 22px rgba(20,33,31,.10); }
+/* 挿絵は横長（320×120）。正方形の箱に入れていたころは左上に小さく潰れていたので、
+   横いっぱいの帯にして、絵の比率のまま中央に置く。 */
+.guide-visual { display: grid; place-items: center; width: 100%; margin: 16px 0 18px; padding: clamp(16px, 3vw, 24px) clamp(16px, 4vw, 36px); border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent); border-radius: 12px; background: var(--accent-soft); color: var(--accent); }
+.guide-visual svg { display: block; width: 100%; max-width: 420px; height: auto; aspect-ratio: 320 / 120; }
 .guide-title { margin: 6px 0 14px; font: 700 22px/1.4 "Inter", "IBM Plex Sans JP", sans-serif; letter-spacing: -.02em; }
 .guide-nav {
   display: flex; align-items: center; gap: 8px;
   padding: 10px 14px calc(12px + env(safe-area-inset-bottom));
   border-top: 0.5px solid var(--separator-2);
 }
-.chip.strong { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.chip.strong { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
 .chips.inline { padding: 0; margin-left: auto; }
 
 /* ── 命令の詳細 ────────────────────────────────────────────── */
@@ -1110,7 +1113,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   flex: 0 0 auto;
 }
 .tb-btn.pill[aria-pressed="true"] {
-  background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600;
+  background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600;
 }
 .tb-btn.pill:disabled { opacity: .45; }
 
@@ -1493,27 +1496,18 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   resize: vertical;
 }
 .field.wrap { flex-wrap: wrap; }
-.chip.on { background: var(--accent); color: #fff; }
+.chip.on { background: var(--accent); color: var(--on-accent); }
 .chip.danger, .tb-btn.danger { color: var(--danger); }
-.chip.strong { background: var(--accent); color: #fff; }
+.chip.strong { background: var(--accent); color: var(--on-accent); }
 
-/* Evidence Atlas overrides: editorial hierarchy and explicit evidence language. */
+/* Evidence Atlas overrides.
+ *
+ * One palette. The workbench (this file) and the product shell (tokens.css)
+ * used to carry two different greens, and the OS-dark media block above still
+ * resolved to the old iOS blue/black, so dark mode mixed both. Every legacy
+ * surface token now derives from the canonical `--ui-*` tokens, which already
+ * switch per theme; only the code-syntax colours stay local. */
 :root {
-  --bg: #f7f5ef;
-  --surface: #fffefa;
-  --surface-2: #f0eee7;
-  --fill: rgba(35,49,47,.075);
-  --fill-strong: rgba(35,49,47,.15);
-  --label: #14211f;
-  --label-2: rgba(20,33,31,.66);
-  --label-3: rgba(20,33,31,.40);
-  --separator: rgba(20,33,31,.20);
-  --separator-2: rgba(20,33,31,.09);
-  --accent: #0f766e;
-  --accent-soft: rgba(15,118,110,.12);
-  --danger: #b6462f;
-  --selection: rgba(15,118,110,.16);
-  --shadow: 0 14px 36px rgba(20,33,31,.13);
   --code-mn: #7c3b79;
   --code-mn-flow: #a75121;
   --code-mn-data: rgba(20,33,31,.48);
@@ -1521,24 +1515,57 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   --code-imm: #2f6095;
   --code-punct: rgba(20,33,31,.45);
   --code-cmt: #58706c;
-  --fn-accent: #0f766e;
+  --fn-accent: var(--ui-accent);
   --blk-accent: #5567a5;
   --radius: 8px;
 }
+:root,
 :root[data-theme="dark"] {
-  --bg: #101918;
-  --surface: #16211f;
-  --surface-2: #1c2b28;
-  --fill: rgba(223,238,231,.10);
-  --fill-strong: rgba(223,238,231,.18);
-  --label: #edf4ef;
-  --label-2: rgba(237,244,239,.68);
-  --label-3: rgba(237,244,239,.40);
-  --separator: rgba(237,244,239,.22);
-  --separator-2: rgba(237,244,239,.12);
-  --accent: #35b7a6;
-  --accent-soft: rgba(53,183,166,.16);
-  --selection: rgba(53,183,166,.22);
+  --bg: var(--ui-bg);
+  --surface: var(--ui-surface);
+  --surface-2: var(--ui-surface-2);
+  --fill: color-mix(in srgb, var(--ui-text) 7%, transparent);
+  --fill-strong: color-mix(in srgb, var(--ui-text) 14%, transparent);
+  --label: var(--ui-text);
+  --label-2: var(--ui-text-muted);
+  --label-3: color-mix(in srgb, var(--ui-text) 42%, transparent);
+  --separator: var(--ui-border);
+  --separator-2: color-mix(in srgb, var(--ui-border) 60%, transparent);
+  --accent: var(--ui-accent);
+  --accent-soft: color-mix(in srgb, var(--ui-accent) 13%, transparent);
+  --on-accent: var(--ui-surface);
+  --danger: var(--ui-danger);
+  --selection: color-mix(in srgb, var(--ui-accent) 18%, transparent);
+  --shadow: var(--ui-shadow);
+}
+:root[data-theme="dark"] { --fn-accent: var(--ui-accent); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: var(--ui-bg);
+    --surface: var(--ui-surface);
+    --surface-2: var(--ui-surface-2);
+    --fill: color-mix(in srgb, var(--ui-text) 9%, transparent);
+    --fill-strong: color-mix(in srgb, var(--ui-text) 17%, transparent);
+    --label: var(--ui-text);
+    --label-2: var(--ui-text-muted);
+    --label-3: color-mix(in srgb, var(--ui-text) 42%, transparent);
+    --separator: var(--ui-border);
+    --separator-2: color-mix(in srgb, var(--ui-border) 60%, transparent);
+    --accent: var(--ui-accent);
+    --accent-soft: color-mix(in srgb, var(--ui-accent) 16%, transparent);
+    --on-accent: var(--ui-surface);
+    --danger: var(--ui-danger);
+    --selection: color-mix(in srgb, var(--ui-accent) 22%, transparent);
+    --shadow: 0 12px 36px rgb(0 0 0 / .45);
+    --fn-accent: var(--ui-accent);
+  }
+}
+:root[data-theme="dark"] {
+  --fill: color-mix(in srgb, var(--ui-text) 9%, transparent);
+  --fill-strong: color-mix(in srgb, var(--ui-text) 17%, transparent);
+  --accent-soft: color-mix(in srgb, var(--ui-accent) 16%, transparent);
+  --selection: color-mix(in srgb, var(--ui-accent) 22%, transparent);
+  --shadow: 0 12px 36px rgb(0 0 0 / .45);
 }
 /*
  * Non-code typography.
@@ -1566,7 +1593,7 @@ html, body {
 .toolbar { padding: 7px 12px; }
 .workspace-nav { display: flex; align-items: center; gap: 2px; padding: 2px; background: var(--surface-2); border: 1px solid var(--separator-2); border-radius: 8px; flex: 0 0 auto; }
 .workspace-nav .tb-btn { min-width: auto; min-height: 34px; padding: 6px 11px; font-size: 13px; color: var(--label-2); }
-.workspace-nav .nav-primary { background: var(--accent); color: #fff; box-shadow: 0 2px 5px rgba(15,118,110,.22); }
+.workspace-nav .nav-primary { background: var(--accent); color: var(--on-accent); box-shadow: 0 2px 5px color-mix(in srgb, var(--accent) 22%, transparent); }
 .workspace-nav .nav-item:not(:disabled):hover { color: var(--label); background: var(--surface); }
 .compact-action { min-width: auto; min-height: 34px; padding: 6px 9px; font-size: 13px; }
 /* ツールバーに入りきらないものは、浮かせたメニューで出す（menu()）。
@@ -2182,4 +2209,13 @@ body:has(.auto-hud:not([hidden])) .toast { bottom: calc(110px + env(safe-area-in
 }
 @media (max-width: 899px) and (orientation: landscape) and (max-height: 480px) {
   body:has(.auto-hud:not([hidden])) .toast { bottom: calc(100px + env(safe-area-inset-bottom)); }
+}
+/* コード画面では最下段に状態表示（.statusbar）がある。カードがその文字
+   （アーキテクチャ・バイト数・行番号）を隠していたので、その分だけ上げる。 */
+.product-ui-ready:has(.ui-code-route) .auto-hud { --auto-hud-bottom: 40px; }
+@media (max-width: 899px) {
+  .product-ui-ready:has(.ui-code-route) .auto-hud { --auto-hud-bottom: 100px; }
+}
+@media (max-width: 899px) and (orientation: landscape) and (max-height: 480px) {
+  .product-ui-ready:has(.ui-code-route) .auto-hud { --auto-hud-bottom: 34px; }
 }

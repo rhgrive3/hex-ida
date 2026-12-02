@@ -163,7 +163,9 @@ inline void  free(void* p) { hex_demangle_detail::heap_free(p); }
 [[noreturn]] inline void abort() { __builtin_trap(); }
 
 using ::isdigit;
-inline long long abs(long long x) { return x < 0 ? -x : x; }
+inline long long abs(long long x) {
+  return x < 0 ? static_cast<long long>(0ULL - static_cast<unsigned long long>(x)) : x;
+}
 
 template <class T> struct remove_reference { using type = T; };
 template <class T> struct remove_reference<T&> { using type = T; };
@@ -694,21 +696,67 @@ bool is_itanium_nesting_safe(const char* s, uint32_t len) {
   uint32_t i = 0u;
   if (len >= 2u && s[0] == '_' && s[1] == 'Z') i = 2u;
 
+  auto is_itanium_builtin_lit_type = [](char t) -> bool {
+    return t == 'a' || t == 'b' || t == 'c' || t == 'd' || t == 'e' || t == 'f' ||
+           t == 'g' || t == 'h' || t == 'i' || t == 'j' || t == 'l' || t == 'm' ||
+           t == 'n' || t == 'o' || t == 's' || t == 't' || t == 'w' || t == 'x' ||
+           t == 'y';
+  };
+
   while (i < len) {
     const char c = s[i];
     if (c >= '1' && c <= '9') {
       uint32_t num = 0u;
+      bool overflow = false;
       while (i < len && s[i] >= '0' && s[i] <= '9') {
-        num = num * 10u + static_cast<uint32_t>(s[i] - '0');
-        if (num > len) return false;
+        if (!overflow) {
+          const uint32_t digit = static_cast<uint32_t>(s[i] - '0');
+          if (digit > len || num > (len - digit) / 10u) {
+            overflow = true;
+          } else {
+            num = num * 10u + digit;
+          }
+        }
         ++i;
       }
-      if (num > len - i) return false;
-      i += num;
+      // Only skip as a <source-name> when the length fits in the remaining input
+      // and is not immediately a delimiter (e.g. discriminator/thunk/array number).
+      if (!overflow && num <= len - i && i < len && s[i] != '_' && s[i] != 'E') {
+        i += num;
+      }
       chain = 0u;
       continue;
     }
-    if (c == 'N' || c == 'I' || c == 'F' || c == 'X' || c == 'L' || c == 'Z' || c == 'A') {
+    if (c == 'A') {
+      depth += 1u;
+      chain = 0u;
+      if (depth > hex_demangle_detail::kMaxItaniumDepth) return false;
+      ++i;
+      // Array dimension: A<digits>_<element-type>
+      if (i < len && s[i] >= '0' && s[i] <= '9') {
+        while (i < len && s[i] >= '0' && s[i] <= '9') ++i;
+        if (i < len && s[i] == '_') ++i;
+      }
+      continue;
+    }
+    if (c == 'L') {
+      depth += 1u;
+      chain = 0u;
+      if (depth > hex_demangle_detail::kMaxItaniumDepth) return false;
+      ++i;
+      // Primitive literal: L<builtin-type>[n]<digits/hex>E
+      if (i < len && is_itanium_builtin_lit_type(s[i])) {
+        uint32_t j = i + 1u;
+        if (j < len && s[j] == 'n') ++j;
+        const uint32_t dstart = j;
+        while (j < len && ((s[j] >= '0' && s[j] <= '9') || (s[j] >= 'a' && s[j] <= 'f'))) ++j;
+        if (j > dstart && j < len && s[j] == 'E') {
+          i = j;
+        }
+      }
+      continue;
+    }
+    if (c == 'N' || c == 'I' || c == 'F' || c == 'X' || c == 'Z') {
       depth += 1u;
       chain = 0u;
       if (depth > hex_demangle_detail::kMaxItaniumDepth) return false;
@@ -723,6 +771,19 @@ bool is_itanium_nesting_safe(const char* s, uint32_t len) {
       subst_refs += 1u;
       if (subst_refs > hex_demangle_detail::kMaxItaniumSubstRefs) return false;
       chain = 0u;
+      ++i;
+      if (c == 'S' && i < len && (s[i] == 't' || s[i] == 'a' || s[i] == 'b' ||
+                                  s[i] == 's' || s[i] == 'i' || s[i] == 'o' || s[i] == 'd')) {
+        ++i;
+        continue;
+      }
+      // Skip base-36 substitution/template-param index terminated by '_'
+      uint32_t j = i;
+      while (j < len && ((s[j] >= '0' && s[j] <= '9') || (s[j] >= 'A' && s[j] <= 'Z'))) ++j;
+      if (j < len && s[j] == '_') {
+        i = j + 1u;
+      }
+      continue;
     } else {
       chain = 0u;
     }
@@ -743,17 +804,25 @@ bool is_rust_v0_nesting_safe(const char* s, uint32_t len) {
 
   while (i < len) {
     const char c = s[i];
-    // Length-prefixed identifier (optionally preceded by 'u' for punycode)
+    // Length-prefixed identifier (optionally preceded by 'u' for punycode) or const literal digits
     if (c >= '0' && c <= '9') {
       uint32_t num = 0u;
+      bool overflow = false;
       while (i < len && s[i] >= '0' && s[i] <= '9') {
-        num = num * 10u + static_cast<uint32_t>(s[i] - '0');
-        if (num > len) return false;
+        if (!overflow) {
+          if (num > (len - static_cast<uint32_t>(s[i] - '0')) / 10u) {
+            overflow = true;
+          } else {
+            num = num * 10u + static_cast<uint32_t>(s[i] - '0');
+          }
+        }
         ++i;
       }
-      if (i < len && s[i] == '_') ++i;
-      if (num > len - i) return false;
-      i += num;
+      const bool had_us = (i < len && s[i] == '_');
+      if (had_us) ++i;
+      if (!overflow && num <= len - i && !(had_us && i == len)) {
+        i += num;
+      }
       prefix_chain = 0u;
       continue;
     }

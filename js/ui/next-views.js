@@ -23,32 +23,32 @@ export const FUNCTION_VIEWS = Object.freeze([
   {
     id: 'report', route: '/function/:address/overview', legacy: 'report',
     ja: '関数の概要', en: 'Function overview',
-    hintJa: 'この関数が何をしているか', hintEn: 'What this routine does',
+    hintJa: '関数の要約', hintEn: 'Routine summary',
   },
   {
     id: 'pseudocode', route: '/function/:address/pseudocode', legacy: 'decompiler', needsDisassembly: true,
-    ja: '疑似Cで読む', en: 'Read as pseudo-C',
-    hintJa: 'C 言語風に書き直した形', hintEn: 'The routine rewritten C-style',
+    ja: '疑似C', en: 'Pseudo-C',
+    hintJa: 'C 風に再構成したコード', hintEn: 'Decompiled C-style source',
   },
   {
     id: 'flow', route: '/function/:address/flow', legacy: 'cfg', needsDisassembly: true,
-    ja: '流れを図で見る', en: 'See the flow diagram',
-    hintJa: '分岐とループのつながり', hintEn: 'How branches and loops connect',
+    ja: 'フロー図', en: 'Flow graph',
+    hintJa: '分岐とループ', hintEn: 'Branches and loops',
   },
   {
     id: 'calls', route: '/function/:address/calls', legacy: 'callGraph',
-    ja: '呼び出しを見る', en: 'See the calls',
-    hintJa: 'どこから呼ばれ、何を呼ぶか', hintEn: 'Who calls it, and what it calls',
+    ja: '呼び出し関係', en: 'Call graph',
+    hintJa: '呼び出し元と呼び出し先', hintEn: 'Callers and callees',
   },
   {
     id: 'evidence', route: '/function/:address/evidence', legacy: null,
-    ja: '根拠を確かめる', en: 'Check the evidence',
-    hintJa: 'なぜそう言えるのか', hintEn: 'Why this can be claimed',
+    ja: '根拠', en: 'Evidence',
+    hintJa: '判定の裏付け', hintEn: 'Support for each claim',
   },
   {
     id: 'assembly', route: '/code/:address', legacy: 'code',
-    ja: 'アセンブリを見る', en: 'Open the assembly',
-    hintJa: '元の命令列そのもの', hintEn: 'The instructions themselves',
+    ja: '逆アセンブル', en: 'Disassembly',
+    hintJa: '命令列', hintEn: 'Instruction listing',
   },
 ].map((item) => Object.freeze(item)));
 

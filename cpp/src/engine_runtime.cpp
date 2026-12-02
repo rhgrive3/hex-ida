@@ -1,5 +1,6 @@
 #include "engine_runtime.hpp"
 #include "decompiler/user_context_apply.hpp"
+#include "decompiler/decomp_session.hpp"
 
 #if defined(HEX_HAS_DECOMP_PASSES)
 #include "decompiler/passes/arm64_simple_emit.hpp"
@@ -66,28 +67,25 @@ void reset_shared_scratch_arena() {
   g_scratch_arena.reset();
 }
 
-const char* g_last_text = nullptr;
-uint32_t g_last_text_len = 0u;
-const HexLineMapEntry* g_last_linemap = nullptr;
-uint32_t g_last_linemap_count = 0u;
-static uint32_t g_last_loss_flags = HEX_DECOMP_LOSS_NONE;
-static bool g_last_user_ctx_applied = false;
-static int32_t g_last_decomp_tier = HEX_DECOMP_TIER_NONE;
+// Default decompile session backing legacy C/WASM getter exports (Phase 1).
+// Lifetime contract: pointers in g_default_decomp_session.result remain valid
+// only until the next decompile call resets g_emit_arena or the shared user-context buffer.
+static hex::decompiler::DecompSession g_default_decomp_session{};
 
 static void maybe_apply_user_ctx_to_arm64_output() {
-  g_last_user_ctx_applied = false;
-  if (!g_last_text || g_last_text_len == 0u) return;
+  g_default_decomp_session.result.user_ctx_applied = false;
+  if (!g_default_decomp_session.result.text || g_default_decomp_session.result.text_len == 0u) return;
   const auto& uctx = hex::decompiler::active_user_decompile_context();
   if (!hex::decompiler::user_context_is_active(uctx)) return;
   char* shared_buf = hex::decompiler::user_context_shared_out_buf();
   uint32_t applied_len = 0u;
   if (hex::decompiler::apply_user_context_to_text(
-          uctx, g_last_text, g_last_text_len, g_last_linemap, g_last_linemap_count,
+          uctx, g_default_decomp_session.result.text, g_default_decomp_session.result.text_len, g_default_decomp_session.result.linemap, g_default_decomp_session.result.linemap_count,
           shared_buf, hex::decompiler::kUserContextOutBufCap,
           &applied_len) == HEX_OK) {
-    g_last_text = shared_buf;
-    g_last_text_len = applied_len;
-    g_last_user_ctx_applied = true;
+    g_default_decomp_session.result.text = shared_buf;
+    g_default_decomp_session.result.text_len = applied_len;
+    g_default_decomp_session.result.user_ctx_applied = true;
   }
 }
 
@@ -149,12 +147,12 @@ HexStatus try_specialized_arm64_passes(
         words, word_count, base_addr, func_name_utf8, func_name_len, emit_flags,
         g_emit_arena, &txt, &txt_len, &lm, &lm_cnt);
     if (st == HEX_OK && txt && txt_len > 0u) {
-      g_last_text = txt;
-      g_last_text_len = txt_len;
-      g_last_linemap = lm;
-      g_last_linemap_count = lm_cnt;
-      g_last_loss_flags = hex::decompiler::passes::get_general_loss_flags();
-      g_last_decomp_tier = static_cast<int32_t>(HEX_DECOMP_TIER_PASS_SIMPLE) + static_cast<int32_t>(i);
+      g_default_decomp_session.result.text = txt;
+      g_default_decomp_session.result.text_len = txt_len;
+      g_default_decomp_session.result.linemap = lm;
+      g_default_decomp_session.result.linemap_count = lm_cnt;
+      g_default_decomp_session.result.loss_flags = hex::decompiler::passes::get_general_loss_flags();
+      g_default_decomp_session.result.last_tier = static_cast<int32_t>(HEX_DECOMP_TIER_PASS_SIMPLE) + static_cast<int32_t>(i);
       maybe_apply_user_ctx_to_arm64_output();
       return HEX_OK;
     }
@@ -164,13 +162,13 @@ HexStatus try_specialized_arm64_passes(
 #endif
 
 void clear_last_output() {
-  g_last_text = nullptr;
-  g_last_text_len = 0u;
-  g_last_linemap = nullptr;
-  g_last_linemap_count = 0u;
-  g_last_loss_flags = HEX_DECOMP_LOSS_NONE;
-  g_last_user_ctx_applied = false;
-  g_last_decomp_tier = HEX_DECOMP_TIER_NONE;
+  g_default_decomp_session.result.text = nullptr;
+  g_default_decomp_session.result.text_len = 0u;
+  g_default_decomp_session.result.linemap = nullptr;
+  g_default_decomp_session.result.linemap_count = 0u;
+  g_default_decomp_session.result.loss_flags = HEX_DECOMP_LOSS_NONE;
+  g_default_decomp_session.result.user_ctx_applied = false;
+  g_default_decomp_session.result.last_tier = HEX_DECOMP_TIER_NONE;
 #if defined(HEX_HAS_DECOMP_PASSES)
   hex::decompiler::passes::reset_general_loss_flags();
 #endif
@@ -186,6 +184,8 @@ void bind_all_subsystems() {
   hex::loop::bind_global_arena(&g_loop_arena);
   // Dedicated fixed emit arena isolates c_emitter output/work buffers from g_scratch_arena.
   hex::decompiler::bind_arena(&g_emit_arena);
+  g_default_decomp_session.emit = &g_emit_arena;
+  g_default_decomp_session.scratch = &g_scratch_arena;
 }
 
 void ensure_initialized() {
@@ -1223,48 +1223,48 @@ HexStatus hex_engine_decompile_arm64(
     return static_cast<HexStatus>(emit_rc);
   }
 
-  g_last_text = hex_decomp_get_text_ptr();
-  g_last_text_len = hex_decomp_get_text_len();
-  g_last_linemap = hex_decomp_get_linemap_ptr();
-  g_last_linemap_count = hex_decomp_get_linemap_count();
-  g_last_decomp_tier = HEX_DECOMP_TIER_T0_RESIDENT_IR;
+  g_default_decomp_session.result.text = hex_decomp_get_text_ptr();
+  g_default_decomp_session.result.text_len = hex_decomp_get_text_len();
+  g_default_decomp_session.result.linemap = hex_decomp_get_linemap_ptr();
+  g_default_decomp_session.result.linemap_count = hex_decomp_get_linemap_count();
+  g_default_decomp_session.result.last_tier = HEX_DECOMP_TIER_T0_RESIDENT_IR;
   maybe_apply_user_ctx_to_arm64_output();
   return HEX_OK;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_get_text_ptr")
 const char* hex_engine_decompile_get_text_ptr(void) {
-  return g_last_text;
+  return g_default_decomp_session.result.text;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_get_text_len")
 uint32_t hex_engine_decompile_get_text_len(void) {
-  return g_last_text_len;
+  return g_default_decomp_session.result.text_len;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_was_user_ctx_applied")
 uint32_t hex_engine_decompile_was_user_ctx_applied(void) {
-  return g_last_user_ctx_applied ? 1u : 0u;
+  return g_default_decomp_session.result.user_ctx_applied ? 1u : 0u;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_get_linemap_ptr")
 const HexLineMapEntry* hex_engine_decompile_get_linemap_ptr(void) {
-  return g_last_linemap;
+  return g_default_decomp_session.result.linemap;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_get_linemap_count")
 uint32_t hex_engine_decompile_get_linemap_count(void) {
-  return g_last_linemap_count;
+  return g_default_decomp_session.result.linemap_count;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_get_loss_flags")
 uint32_t hex_engine_decompile_get_loss_flags(void) {
-  return g_last_loss_flags;
+  return g_default_decomp_session.result.loss_flags;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_last_tier")
 int32_t hex_engine_decompile_last_tier(void) {
-  return g_last_decomp_tier;
+  return g_default_decomp_session.result.last_tier;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_set_rodata_slice")

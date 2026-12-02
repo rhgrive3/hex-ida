@@ -4068,7 +4068,7 @@ void set_ir_pipeline_scratch_arena(hex::Arena* scratch) {
   g_ir_scratch_arena = scratch;
 }
 
-HexStatus try_emit_arm64_ir_pipeline(
+static HexStatus try_emit_arm64_ir_pipeline_impl(
     const uint32_t* words,
     uint32_t word_count,
     uint64_t base_addr,
@@ -4076,6 +4076,7 @@ HexStatus try_emit_arm64_ir_pipeline(
     uint32_t func_name_len,
     uint32_t emit_flags,
     hex::Arena& emit_arena,
+    hex::Arena* scratch_arena,
     const char** out_text,
     uint32_t* out_text_len,
     const HexLineMapEntry** out_linemap,
@@ -4092,7 +4093,7 @@ HexStatus try_emit_arm64_ir_pipeline(
     return HEX_ERR_UNSUPPORTED;
   }
 
-  hex::Arena& scratch = g_ir_scratch_arena ? *g_ir_scratch_arena : emit_arena;
+  hex::Arena& scratch = scratch_arena ? *scratch_arena : emit_arena;
   hex::ArenaScope scratch_scope(scratch);
 
   char norm_name[kMaxNormNameLen + 1u];
@@ -4385,6 +4386,51 @@ HexStatus try_emit_arm64_ir_pipeline(
   if (out_linemap) *out_linemap = out_lm;
   if (out_linemap_count) *out_linemap_count = fw.lm_count;
   return HEX_OK;
+}
+
+
+HexStatus try_emit_arm64_ir_pipeline_session(
+    hex::decompiler::DecompSession& session,
+    const uint32_t* words,
+    uint32_t word_count,
+    uint64_t base_addr,
+    const char* func_name_utf8,
+    uint32_t func_name_len) {
+  session.reset_result();
+  if (!session.emit) return HEX_ERR_INVALID_ARG;
+  const char* txt = nullptr;
+  uint32_t txt_len = 0u;
+  const HexLineMapEntry* lm = nullptr;
+  uint32_t lm_cnt = 0u;
+  const HexStatus st = try_emit_arm64_ir_pipeline_impl(
+      words, word_count, base_addr, func_name_utf8, func_name_len,
+      session.emit_flags, *session.emit, session.scratch,
+      &txt, &txt_len, &lm, &lm_cnt);
+  if (st == HEX_OK && txt && txt_len > 0u) {
+    session.result.text = txt;
+    session.result.text_len = txt_len;
+    session.result.linemap = lm;
+    session.result.linemap_count = lm_cnt;
+  }
+  return st;
+}
+
+HexStatus try_emit_arm64_ir_pipeline(
+    const uint32_t* words,
+    uint32_t word_count,
+    uint64_t base_addr,
+    const char* func_name_utf8,
+    uint32_t func_name_len,
+    uint32_t emit_flags,
+    hex::Arena& emit_arena,
+    const char** out_text,
+    uint32_t* out_text_len,
+    const HexLineMapEntry** out_linemap,
+    uint32_t* out_linemap_count) {
+  return try_emit_arm64_ir_pipeline_impl(
+      words, word_count, base_addr, func_name_utf8, func_name_len,
+      emit_flags, emit_arena, g_ir_scratch_arena,
+      out_text, out_text_len, out_linemap, out_linemap_count);
 }
 
 }  // namespace hex::decompiler::passes

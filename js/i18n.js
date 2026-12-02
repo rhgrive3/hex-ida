@@ -10,9 +10,9 @@ import { uiRoot } from './ui-root.js';
 const STRINGS = {
   ja: {
     /* ── アプリの骨格 ── */
-    'app.title': 'Hex — ARM64 読み解きツール',
+    'app.title': 'Hex',
     'app.noFile': 'ファイル未選択',
-    'app.noFileSub': 'アプリの中身（Mach-O / 生バイナリ）を開いてください',
+    'app.noFileSub': 'Mach-O / ELF / 生バイナリ',
     'btn.open': '開く',
     'btn.more': '⋯',
     'btn.done': '閉じる',
@@ -44,20 +44,18 @@ const STRINGS = {
     'btn.glossary': '用語集',
     'btn.settings': '設定',
     'btn.openFile': 'ファイルを開く…',
-    'btn.sample': 'サンプルで練習する',
+    'btn.sample': 'サンプルを開く',
     'btn.all': '全部',
     'btn.copy': 'コピー',
     'btn.clear': '解除',
 
     /* ── 空の画面 ── */
-    'empty.title': 'アプリの中身を、日本語で読む',
+    'empty.title': 'バイナリを開く',
     'empty.text':
-      'iPhone / macOS の ARM64 実行ファイル（Mach-O）を中心に、\n' +
-      'ELF・生バイナリ（プレビュー）の中身を 1 行ずつ日本語で説明します。\n' +
-      '\n' +
-      '解析は端末内で行われ、ファイル本体が自動で外部送信されることはありません。\n' +
-      '再開用に端末内へ一時保存されます（?ephemeral=1 で保存無効）。',
-    'empty.firstTime': 'はじめての方へ：まずは「サンプルで練習する」がおすすめです。',
+      'ARM64 Mach-O に対応。ELF・生バイナリはプレビュー。\n' +
+      '解析は端末内で行い、ファイルは外部に送信しません。\n' +
+      '再開用に端末内へ一時保存します（?ephemeral=1 で無効）。',
+    'empty.firstTime': '',
 
     /* ── 列見出し ── */
     'col.address': 'アドレス',
@@ -313,16 +311,16 @@ const STRINGS = {
 
     /* ── ヘルプ / ガイド ── */
     'help.title': '使い方',
-    'help.learn': '学習コース（ゼロから読めるようになる）',
-    'help.learnSub': '10 章。2進数の話から、実際のアプリを読むところまで',
+    'help.learn': 'ARM64 入門',
+    'help.learnSub': '全 10 章。2進数から実バイナリの読解まで',
     'help.glossary': '用語集',
     'help.glossarySub': '「レジスタって何？」をその場で引く',
     'help.tour': 'この画面の使い方',
-    'help.sample': 'サンプルで練習する',
-    'help.sampleSub': '練習用の小さなアプリをこの場で作って開きます',
+    'help.sample': 'サンプルを開く',
+    'help.sampleSub': '小さな ARM64 バイナリを生成して開きます',
     'help.faq': 'よくある質問',
 
-    'guide.title': 'ようこそ',
+    'guide.title': 'Hex の使い方',
     'guide.skip': 'あとで',
     'guide.start': 'はじめる',
 
@@ -404,10 +402,10 @@ const STRINGS = {
     'btn.xrefs': '参照元',
 
     /* ── クイックスタート・サンプル ── */
-    'quickstart.title': '{name} — クイックスタート',
+    'quickstart.title': '{name}',
     'quickstart.dismiss': '閉じる',
-    'quickstart.dismissAria': 'クイックスタートを閉じる',
-    'quickstart.startByGoal': '目的から探す',
+    'quickstart.dismissAria': '概要を閉じる',
+    'quickstart.startByGoal': 'よく使う調査',
     'quickstart.topClasses': '主なクラス・モジュール',
     'quickstart.frequentFunctions': 'よく呼ばれる関数',
     'sample.aboutTitle': 'サンプルの中身',
@@ -427,9 +425,9 @@ const STRINGS = {
   },
 
   en: {
-    'app.title': 'Hex — ARM64 Reader',
+    'app.title': 'Hex',
     'app.noFile': 'No file',
-    'app.noFileSub': 'Open a Mach-O executable or raw binary',
+    'app.noFileSub': 'Mach-O / ELF / raw binary',
     'btn.open': 'Open',
     'btn.more': '⋯',
     'btn.done': 'Done',
@@ -461,18 +459,17 @@ const STRINGS = {
     'btn.glossary': 'Glossary',
     'btn.settings': 'Settings',
     'btn.openFile': 'Open File…',
-    'btn.sample': 'Try the sample',
+    'btn.sample': 'Open sample',
     'btn.all': 'All',
     'btn.copy': 'Copy',
     'btn.clear': 'Clear',
 
-    'empty.title': 'Read a binary in plain language',
+    'empty.title': 'Open a binary',
     'empty.text':
-      'Focused on iOS/macOS ARM64 Mach-O executables, with preview support\n' +
-      'for ELF and raw binaries — explained instruction by instruction.\n' +
-      'Parsing runs locally on this device and files are never uploaded automatically.\n' +
-      'For resume, the file is cached locally in IndexedDB (use ?ephemeral=1 to disable).',
-    'empty.firstTime': 'New to this? Start with “Try the sample”.',
+      'ARM64 Mach-O. ELF and raw binaries in preview.\n' +
+      'Analysis runs on this device; files are never uploaded.\n' +
+      'Cached locally for resume (?ephemeral=1 to disable).',
+    'empty.firstTime': '',
 
     'col.address': 'ADDRESS',
     'col.hex': 'HEX',
@@ -712,16 +709,16 @@ const STRINGS = {
     'settings.resetGuide': 'Show the welcome guide again',
 
     'help.title': 'Help',
-    'help.learn': 'Course: from zero to reading code',
+    'help.learn': 'ARM64 primer',
     'help.learnSub': '10 chapters, from binary numbers to a real app',
     'help.glossary': 'Glossary',
     'help.glossarySub': 'Look up “what is a register?” on the spot',
     'help.tour': 'How this screen works',
-    'help.sample': 'Try the sample',
-    'help.sampleSub': 'Builds a small practice binary and opens it',
+    'help.sample': 'Open sample',
+    'help.sampleSub': 'Generates and opens a small ARM64 binary',
     'help.faq': 'Common questions',
 
-    'guide.title': 'Welcome',
+    'guide.title': 'Getting started',
     'guide.skip': 'Later',
     'guide.start': 'Start',
 
@@ -793,10 +790,10 @@ const STRINGS = {
     'xref.hint': 'Instructions that branch here, or that build this address.',
     'btn.xrefs': 'Xrefs',
 
-    'quickstart.title': '{name} — Quick Start',
+    'quickstart.title': '{name}',
     'quickstart.dismiss': 'Dismiss',
-    'quickstart.dismissAria': 'Dismiss quick start',
-    'quickstart.startByGoal': 'Start by goal',
+    'quickstart.dismissAria': 'Dismiss overview',
+    'quickstart.startByGoal': 'Common searches',
     'quickstart.topClasses': 'Top classes & modules',
     'quickstart.frequentFunctions': 'Frequently called functions',
     'sample.aboutTitle': 'About the sample',

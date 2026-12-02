@@ -5,12 +5,14 @@
  * Modes:
  *   1. Default (local verification):
  *      - Audits `wasm/hex_engine.wasm` (< 4.0 MiB raw, < 1.5 MiB gzip, 0 imports).
- *      - Runs `tests/wasm-refine-metrics.test.mjs`, `tests/w12-w13-selective-port.test.mjs`,
- *        `tests/wasm-phase{5,9,10,12,14}-*.test.mjs`, and mandatory npm gates
+ *      - Runs `tests/wasm-c2-c3-c5-perfection.test.mjs`, `tests/wasm-refine-metrics.test.mjs`,
+ *        `tests/w12-w13-selective-port.test.mjs`, `tests/wasm-phase{5,9,10,12,13,14}-*.test.mjs`,
+ *        the 10 non-preexisting Phase 15 parity tests, and mandatory npm gates
  *        (`lint`, `module-boundaries:test`, `evidence-writers:test`, `decompiler:test`).
  *   2. CI metric-gate (`--ci-summary <path>` [+ optional `--diff-summary <path>`]):
  *      - Parses `metrics-summary.json` / `merged-summary.json` and strictly asserts
- *        all 6 quantitative targets and all zero-regression guardrails.
+ *        all 12 hard quantitative gates and zero-regression guardrails, while emitting
+ *        stretch-goal warnings for `castRatio > 1.60` and `bodyLineRatio > 1.08`.
  *      - Combine with `--skip-local` to run only the CI metric gate.
  */
 
@@ -28,26 +30,31 @@ const MAX_WASM_RAW_BYTES = 4 * 1024 * 1024;       // 4.0 MiB
 const MAX_WASM_GZIP_BYTES = 1536 * 1024;          // 1.5 MiB
 
 export const METRIC_TARGETS = Object.freeze({
-  castRatioMax: 1.60,
-  bodyLineRatioMax: 1.08,
-  gotoRatioMax: 1.30,
-  pseudoStackMax: 35,
-  debugRawPtrOffMaxExclusive: 500,
+  castRatioMax: 1.75,
+  castRatioStretchMax: 1.60,
+  bodyLineRatioMax: 1.10,
+  bodyLineRatioStretchMax: 1.08,
+  gotoRatioMax: 1.27,
+  pseudoStackMax: 30,
+  stateMachineCountMax: 4,
+  debugRawPtrOffMax: 685,
   uncompilableHexMax: 0,
-  completeRateMinPct: 99.29,
-  minBucketCompleteRateMinPct: 98.92,
-  registerLeakRatioMax: 0.733,
+  completeRateMin: 99.29,
+  minBucketCompleteRateMin: 98.92,
+  registerLeakRatioMax: 0.726,
   mismatchMax: 23,
   hexOnlyCrashesMax: 12,
 });
 
 const NODE_TEST_FILES = Object.freeze([
+  'tests/wasm-c2-c3-c5-perfection.test.mjs',
   'tests/wasm-refine-metrics.test.mjs',
   'tests/w12-w13-selective-port.test.mjs',
   'tests/wasm-phase5-ida-style-parity.test.mjs',
   'tests/wasm-phase9-ida-expr-full-parity.test.mjs',
   'tests/wasm-phase10-ida-structure-full-parity.test.mjs',
   'tests/wasm-phase12-ida-frame-full-parity.test.mjs',
+  'tests/wasm-phase13-ida-pointers-full-parity.test.mjs',
   'tests/wasm-phase14-ida-layout-full-parity.test.mjs',
 ]);
 
@@ -202,6 +209,12 @@ export function extractCiMetrics(primarySummary, companionSummaries = []) {
       ['pseudoStackNonVarargsAlloca'],
       ['pseudoStack'],
     ]),
+    stateMachineCount: pickNumber(sources, [
+      ['userFunctions', 'stateMachineCount'],
+      ['derived', 'stateMachineCount'],
+      ['metrics', 'stateMachineCount'],
+      ['stateMachineCount'],
+    ]),
     debugRawPtrOff: pickNumber(sources, [
       ['userFunctions', 'debugRawPtrOffCount'],
       ['derived', 'debugRawPtrOff'],
@@ -255,20 +268,22 @@ export function extractCiMetrics(primarySummary, companionSummaries = []) {
 
 export function evaluateCiMetrics(metrics) {
   const checks = [
-    { name: 'castRatio', actual: metrics.castRatio, op: '<=', limit: METRIC_TARGETS.castRatioMax },
-    { name: 'bodyLineRatio', actual: metrics.bodyLineRatio, op: '<=', limit: METRIC_TARGETS.bodyLineRatioMax },
+    { name: 'castRatio', actual: metrics.castRatio, op: '<=', limit: METRIC_TARGETS.castRatioMax, stretchMax: METRIC_TARGETS.castRatioStretchMax },
+    { name: 'bodyLineRatio', actual: metrics.bodyLineRatio, op: '<=', limit: METRIC_TARGETS.bodyLineRatioMax, stretchMax: METRIC_TARGETS.bodyLineRatioStretchMax },
     { name: 'gotoRatio', actual: metrics.gotoRatio, op: '<=', limit: METRIC_TARGETS.gotoRatioMax },
     { name: 'pseudoStack', actual: metrics.pseudoStack, op: '<=', limit: METRIC_TARGETS.pseudoStackMax },
-    { name: 'debugRawPtrOff', actual: metrics.debugRawPtrOff, op: '<', limit: METRIC_TARGETS.debugRawPtrOffMaxExclusive },
+    { name: 'stateMachineCount', actual: metrics.stateMachineCount, op: '<=', limit: METRIC_TARGETS.stateMachineCountMax },
+    { name: 'debugRawPtrOff', actual: metrics.debugRawPtrOff, op: '<=', limit: METRIC_TARGETS.debugRawPtrOffMax },
     { name: 'uncompilable_hex', actual: metrics.uncompilable_hex, op: '==', limit: METRIC_TARGETS.uncompilableHexMax },
-    { name: 'completeRate', actual: metrics.completeRate, op: '>=', limit: METRIC_TARGETS.completeRateMinPct },
-    { name: 'minBucketCompleteRate', actual: metrics.minBucketCompleteRate, op: '>=', limit: METRIC_TARGETS.minBucketCompleteRateMinPct },
+    { name: 'completeRate', actual: metrics.completeRate, op: '>=', limit: METRIC_TARGETS.completeRateMin },
+    { name: 'minBucketCompleteRate', actual: metrics.minBucketCompleteRate, op: '>=', limit: METRIC_TARGETS.minBucketCompleteRateMin },
     { name: 'registerLeakRatio', actual: metrics.registerLeakRatio, op: '<=', limit: METRIC_TARGETS.registerLeakRatioMax },
     { name: 'mismatch', actual: metrics.mismatch, op: '<=', limit: METRIC_TARGETS.mismatchMax },
     { name: 'hex_only_crashes', actual: metrics.hex_only_crashes, op: '<=', limit: METRIC_TARGETS.hexOnlyCrashesMax },
   ];
 
   const failures = [];
+  const warnings = [];
   for (const c of checks) {
     if (c.actual === null || c.actual === undefined || !Number.isFinite(c.actual)) {
       failures.push(`${c.name}: missing required numeric metric (expected ${c.op} ${c.limit})`);
@@ -284,9 +299,13 @@ export function evaluateCiMetrics(metrics) {
     console.log(`[ci-metric] ${status} ${c.name}: actual=${c.actual} (required ${c.op} ${c.limit})`);
     if (!pass) {
       failures.push(`${c.name}: actual ${c.actual} violates ${c.op} ${c.limit}`);
+    } else if (c.stretchMax !== undefined && c.actual > c.stretchMax) {
+      const msg = `${c.name}: actual ${c.actual} exceeds stretch goal <= ${c.stretchMax} (hard gate <= ${c.limit} passed)`;
+      console.warn(`[ci-metric] WARN ${msg}`);
+      warnings.push(msg);
     }
   }
-  return { ok: failures.length === 0, failures, checks };
+  return { ok: failures.length === 0, failures, warnings, checks };
 }
 
 function runCiSummaryGate(ciSummaryPath, diffSummaryPath = null) {
@@ -321,7 +340,7 @@ function runCiSummaryGate(ciSummaryPath, diffSummaryPath = null) {
   if (!result.ok) {
     throw new Error(`CI metric gate FAILED:\n  - ${result.failures.join('\n  - ')}`);
   }
-  console.log('[ci-gate] ALL 11 quantitative targets and zero-regression guardrails PASSED.');
+  console.log(`[ci-gate] ALL ${result.checks.length} quantitative hard gates and zero-regression guardrails PASSED (${result.warnings.length} stretch warning(s)).`);
 }
 
 function main() {

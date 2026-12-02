@@ -1,6 +1,6 @@
-import { FUNCTION_TABS } from './registry.js';
+import { FUNCTION_TABS, primaryNavOwner } from './registry.js';
 import { syncRouteNavigation, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt } from './product-base.js';
-import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs } from './primitives.js';
+import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs, focusRouteHostSoon } from './primitives.js';
 import { addrHex } from '../format.js';
 import { uiRoot } from '../ui-root.js';
 
@@ -66,7 +66,7 @@ function prepareRouteShell(appRoot, routeHost, route) {
   appRoot.classList.toggle('ui-code-route', route.route.id === 'code');
   appRoot.classList.toggle('ui-screen-route', route.route.id !== 'code');
   for (const button of appRoot.querySelectorAll('.ui-bottom-nav [data-route-id]')) {
-    button.setAttribute('aria-current', button.dataset.routeId === route.route.id ? 'page' : 'false');
+    button.setAttribute('aria-current', button.dataset.routeId === primaryNavOwner(route.route.id) ? 'page' : 'false');
   }
   const landingHost = appRoot.querySelector('.ui-quickstart-host');
   if (landingHost) {
@@ -220,7 +220,7 @@ export function installCanonicalProductEvidence(app, installed) {
     routeHost.append(view.root);
     updateScreenTitle(view.root);
     syncRouteNavigation(app, router, route, meta);
-    requestAnimationFrame(() => routeHost.focus({ preventScroll:true }));
+    focusRouteHostSoon(routeHost);
     return wrapRouteView(view, routeHost);
   };
 

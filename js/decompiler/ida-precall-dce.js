@@ -134,7 +134,7 @@ function collectAddrTaken(body) {
       if (k + 1 < c.length && c[k + 1] === '&') { k++; continue; }
       if (k > 0 && c[k - 1] === '&') continue;
       let j = k + 1;
-      while (j < c.length && (c[j] === ' ' || c[j] === '\t')) j++;
+      while (j < c.length && (c[j] === ' ' || c[j] === '\t' || c[j] === '(')) j++;
       if (j < c.length && isIdentStart(c[j])) {
         const s = j;
         j++;
@@ -214,7 +214,7 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
   const ss = Array.isArray(cur)
     ? cur
     : body.filter((r) => r && !r.removed && !r.blank && !(declRecs && declRecs.has(r)) && r.kind !== 'decl');
-  if (ss.length < 2) return false;
+  if (ss.length === 0) return false;
 
   // O(N) precomputation of readSet and addrTaken across the entire function body
   const readSet = new Set();
@@ -227,20 +227,80 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
       if (eq >= 0) addReadIdents(r.code.slice(eq + 1), isLocal, readSet);
       continue;
     }
-    const a = parseSimpleAssign(r.code);
-    if (a) {
-      addReadIdents(a.rhs, isLocal, readSet);
-    } else {
-      addReadIdents(r.code, isLocal, readSet);
+    if (isSimpleStmtRec(r, declRecs)) {
+      const a = parseSimpleAssign(r.code);
+      if (a) {
+        addReadIdents(a.rhs, isLocal, readSet);
+        continue;
+      }
+    } else if (r.code.length >= 2 && r.code[0] === '{' && r.code[r.code.length - 1] === '}') {
+      const inner = r.code.slice(1, -1);
+      if (!inner.includes('{') && !inner.includes('}')) {
+        let pos = 0;
+        while (pos < inner.length) {
+          const start = pos;
+          let depth = 0;
+          while (pos < inner.length) {
+            const ch = inner[pos];
+            if (ch === '"' || ch === "'") {
+              const q = ch;
+              pos++;
+              while (pos < inner.length) {
+                if (inner[pos] === '\\' && pos + 1 < inner.length) { pos += 2; continue; }
+                if (inner[pos] === q) { pos++; break; }
+                pos++;
+              }
+              continue;
+            }
+            if (ch === '(' || ch === '[') depth++;
+            else if ((ch === ')' || ch === ']') && depth > 0) depth--;
+            else if (ch === ';' && depth === 0) { pos++; break; }
+            pos++;
+          }
+          const sub = inner.slice(start, pos).trim();
+          if (!sub) continue;
+          const sa = parseSimpleAssign(sub);
+          if (sa && !CTRL_KW_RE.test(sub)) {
+            addReadIdents(sa.rhs, isLocal, readSet);
+          } else {
+            addReadIdents(sub, isLocal, readSet);
+          }
+        }
+        continue;
+      }
     }
+    addReadIdents(r.code, isLocal, readSet);
   }
   const addrTakenSet = collectAddrTaken(body);
 
-  const MAX_LOOKBACK = 8;
-  const MAX_FORWARD = 16;
   let changed = false;
 
-  for (let cIdx = 0; cIdx < ss.length; cIdx++) {
+  // Pass A: Function-wide zero-read pure local store DCE (CFG-sound across loops/branches)
+  const bodyIdxMap = new Map();
+  for (let bi = 0; bi < body.length; bi++) {
+    if (body[bi]) bodyIdxMap.set(body[bi], bi);
+  }
+  for (let i = 0; i < ss.length; i++) {
+    const r = ss[i];
+    if (!r || r.removed) continue;
+    if (!isSimpleStmtRec(r, declRecs) || CTRL_KW_RE.test(r.code)) continue;
+    if (i > 0 && ss[i - 1] && BRACELESS_HEAD_RE.test(ss[i - 1].code)) continue;
+    const bi = bodyIdxMap.get(r);
+    if (bi !== undefined && bi > 0 && body[bi - 1] && BRACELESS_HEAD_RE.test(body[bi - 1].code)) continue;
+    const a = parseSimpleAssign(r.code);
+    if (!a) continue;
+    if (!isLocal(a.lhs) || addrTakenSet.has(a.lhs)) continue;
+    if (readSet.has(a.lhs)) continue;
+    if (!isPureExpr(a.rhs) || hasAtomicBuiltinCall(a.rhs)) continue;
+    markRemoved(r);
+    changed = true;
+  }
+
+  // Pass B: Pre-call lookback + straight-line overwrite DCE
+  const MAX_LOOKBACK = 8;
+  const MAX_FORWARD = 16;
+
+  for (let cIdx = 0; ss.length >= 2 && cIdx < ss.length; cIdx++) {
     const callRec = ss[cIdx];
     if (!isSimpleStmtRec(callRec, declRecs) || !isDirectCallStmt(callRec.code)) continue;
     const callAssign = parseSimpleAssign(callRec.code);

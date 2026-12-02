@@ -265,6 +265,7 @@ test('R4-T2-05: applyWorkspaceProject and onAutoNamedBatch call syncSymbolsStore
   const sym2 = new SymbolIndex({ funcs: [0x2000n], names: [], addrs: [], regions: [] });
   let batchSyncCalls = 0;
   const fakeApp2 = {
+    _isEphemeralMode() { return false; },
     backend: { gen: 3 },
     symbols: sym2,
     notes: null,
