@@ -672,7 +672,7 @@ export function matchField(goal, name) {
    * ただし打ち込まれた名前そのものが一致しているなら、上下しない
    * （`maxHp` を探している人に、`maxHp` を「上限だから」と下げる意味はない）。
    */
-  if (!best.literal) {
+  if (!best.literal && !(best.isPluralMatch && best.term === goal.text)) {
     const prefer = (vocab && vocab.prefer) || ['plain'];
     if (prefer.includes(best.role)) best.score *= 1;
     else if (best.role === 'max' || best.role === 'base' || best.role === 'min') best.score *= 0.45;

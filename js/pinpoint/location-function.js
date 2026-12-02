@@ -1,3 +1,4 @@
+// @ts-check
 /*
  * Pinpoint location / function 経路と共通ヘルパ（Lane L3: P7 移行モジュール）。
  *
@@ -197,7 +198,7 @@ function isRelated(fields, a, b) {
    「ここを書き換えれば変わります」と言うには十分な材料になる。 */
 
 /**
- * @param {object} opts pinpointField と同じ。加えて
+ * @param {any} opts pinpointField と同じ。加えて
  *   ranked  rank.js の候補（この中の関数を読みにいく）
  */
 export async function pinpointLocation(opts) {
@@ -536,7 +537,6 @@ export async function pinpointLocation(opts) {
    処理のときは「その処理が本当にその値を書き換えているか」になる。 */
 
 /**
- * @param {object} opts pinpointField と同じ。加えて
  *   ranked  rank.js の候補（あれば再利用する）
  *   field   決まった値（あれば、それを触っているかで決め手にする）
  */

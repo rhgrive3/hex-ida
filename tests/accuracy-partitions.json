@@ -23,13 +23,17 @@
   "pinpoint": [
     "pinpoint",
     "pinpoint-partial",
-    "pinpoint-full",
-    "pinpoint-partial-full",
     "pinpoint-exact-identity",
     "pinpoint-typeclass",
     "pinpoint-verdict",
     "pinpoint-cxx",
     "pinpoint-swift"
+  ],
+  "pinpoint-full": [
+    "pinpoint-full"
+  ],
+  "pinpoint-partial-full": [
+    "pinpoint-partial-full"
   ],
   "pseudoc-0": [
     "pseudoc"

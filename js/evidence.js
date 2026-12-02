@@ -528,7 +528,8 @@ function countAuthority(value, fallback) {
  * 証拠 1 件。
  * @param {string} code    EVIDENCE の鍵
  * @param {number} [strength] 0..1。手がかりの濃さ。尤度比を lr^strength にする。
- * @param {object} [detail] 画面に出すための材料（名前・アドレス・回数…）
+ * @param {any} [detail] 画面に出すための材料（名前・アドレス・回数…）
+ * @param {number} [lr]
  */
 export function evidence(code, strength, detail, lr) {
   const info = Object.hasOwn(EVIDENCE, code) ? EVIDENCE[code] : null;
@@ -723,7 +724,7 @@ const REGISTERED_CODE_GROUP = (() => {
  * 証拠を合成する。
  *
  * @param {Array} items    evidence() の配列
- * @param {object} opts
+ * @param {any} opts
  *   candidates  候補の総数（事前オッズをここから決める）。省略時は 200。
  *   absent      「そもそもこのバイナリに答えが無い」ぶんの重み。既定 40。
  *   prior       事前確率を直接与えたいとき（0..1）
@@ -1104,9 +1105,9 @@ function likelyGroupsGate(fusion, independent, opts) {
  * ranked リストに依存する部分（top/runnerUp の同定、maxVerdict の天井）は
  * decide() 側に残す。
  *
- * @param {object} topFusion
- * @param {object|null} runnerFusion
- * @param {object} [opts]  maxVerdict / allowTrustedTwoGroup（field 経路のみ true）
+ * @param {any} topFusion
+ * @param {any} runnerFusion
+ * @param {any} [opts]  maxVerdict / allowTrustedTwoGroup（field 経路のみ true）
  * @returns {{verdict, margin, marginRatio, independentGroups, missing:Array<string>}}
  */
 export function verdictForFusions(topFusion, runnerFusion, opts) {
@@ -1183,7 +1184,7 @@ export function verdictForFusions(topFusion, runnerFusion, opts) {
  * 並べた候補から結論を出す。
  *
  * @param {Array} ranked  [{fusion:{logOdds, probability, verified, independentGroups}, ...}] 降順
- * @param {object} [opts]
+ * @param {any} [opts]
  *   maxVerdict  これより上には行かせない。名前が読めない相手（クラス表のない
  *               バイナリの「+0x20 の値」など）を「確定」と呼ばないために使う。
  *   allowTrustedTwoGroup  P4 の 2 系統（metadata+structural）例外を許す。
@@ -1323,7 +1324,7 @@ const VALIDATED_V2_TABLES = new WeakSet();
  * L8 `tools/pinpoint/fit-evidence.mjs` が出力した v2 証拠表オブジェクトを検証する。
  * スキーマ・SHA256 形式・lrTable の権限整合・familyCaps・calibrationCurve の単調性を検査。
  *
- * @param {object} tableObj
+ * @param {any} tableObj
  * @returns {{ ok: boolean, errors: Array<string> }}
  */
 export function validateEvidenceTableV2(tableObj) {
@@ -1418,7 +1419,7 @@ export function validateEvidenceTableV2(tableObj) {
  * v2 証拠表オブジェクトを検証して immutable な実行時ハンドルとして読み込む。
  * 検証に失敗した場合は TypeError を投げる（fail-closed）。
  *
- * @param {object} tableObj
+ * @param {any} tableObj
  * @returns {object}
  */
 export function loadEvidenceTableV2(tableObj) {

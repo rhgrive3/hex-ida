@@ -1,3 +1,4 @@
+// @ts-check
 /*
  * objc-runtime-helpers.js — Single source of truth for Objective-C runtime
  * property / weak-pointer / struct-copy / ARC-identity / ARC-release helper ABIs.

@@ -1,3 +1,4 @@
+// @ts-check
 /*
  * Pinpoint 候補生成・名前一致分類・クラス文脈・レーン分離（Lane L1）。
  *
@@ -327,7 +328,7 @@ export function composeCandidateFields(fields, cxxFields, swiftInput = null, cxx
   const base = composePinpointFields(fields, cxxFields);
   const extraClasses = [];
 
-  const swiftList = Array.isArray(swiftInput) && swiftInput.__multiSource
+  const swiftList = Array.isArray(swiftInput) && /** @type {any} */ (swiftInput).__multiSource
     ? swiftInput
     : (swiftInput ? [swiftInput] : []);
   for (const src of swiftList) {
@@ -336,7 +337,7 @@ export function composeCandidateFields(fields, cxxFields, swiftInput = null, cxx
     }
   }
 
-  const cxxList = Array.isArray(cxxMembersInput) && cxxMembersInput.__multiSource
+  const cxxList = Array.isArray(cxxMembersInput) && /** @type {any} */ (cxxMembersInput).__multiSource
     ? cxxMembersInput
     : (cxxMembersInput ? [cxxMembersInput] : []);
   for (const src of cxxList) {
@@ -394,8 +395,8 @@ export function composeCandidateFields(fields, cxxFields, swiftInput = null, cxx
 /**
  * 目的の文字列を実際に参照しているクラスごとの参照回数を集計する（推測しない）。
  *
- * @param {object} goal
- * @param {{ program?: object, fields?: object, strings?: Array, matchedStrings?: Array }} opts
+ * @param {any} goal
+ * @param {{ program?: any, fields?: any, strings?: Array, matchedStrings?: Array }} opts
  * @returns {Map<string, number>}
  */
 const FIELD_TRIGRAM_INDEX_CACHE = new WeakMap();
@@ -559,7 +560,7 @@ function goalAsciiPrefilterTokens(goal) {
 
 export function classesReferencingGoalStrings(goal, opts) {
   const out = new Map();
-  const o = opts || {};
+  /** @type {any} */ const o = opts || {};
   const { program, fields, strings } = o;
   if (!program || !fields) return out;
 
@@ -681,7 +682,7 @@ export function buildClassContext(cls, goal, categoryOf, classStringHits, vendor
  *   askedSpelling > askedNormalized > (ivar 優先)
  *
  * @returns {{
- *   primaryNameHit: object|null,
+ *   primaryNameHit: any|null,
  *   primaryName: string,
  *   matchedVia: 'ivar'|'property'|null,
  *   tier: 'askedSpelling'|'askedNormalized'|'sequence'|'words'|'vocab'|null,
@@ -785,7 +786,7 @@ export function classifyFieldNameMatch(goal, iv, nameHit, propHit) {
 /**
  * クラスのメソッド表から ivar / property に対応する getter / setter 候補を名前規則で探す。
  *
- * @returns {{ getter: object|null, setter: object|null }}
+ * @returns {{ getter: any|null, setter: any|null }}
  */
 export function findAccessors(cls, iv) {
   const out = { getter: null, setter: null };
@@ -818,20 +819,20 @@ export function findAccessors(cls, iv) {
 /**
  * 統合フィールド表全体から候補レコード（生候補＋文脈＋名前一致分類＋アクセサ候補）を収集する。
  *
- * @param {object} goal
+ * @param {any} goal
  * @param {{
  *   fields?: object, cxxFields?: object, cxxMembers?: object|Array,
  *   swiftFields?: object, swiftModel?: object,
- *   program?: object, strings?: Array, matchedStrings?: Array, map?: object
+ *   program?: any, strings?: Array, matchedStrings?: Array, map?: any
  * }} opts
  * @returns {{
- *   fields: object|null,
+ *   fields: any|null,
  *   universe: number,
- *   raw: Array<object>,
+ *   raw: Array<any>,
  * }}
  */
 export function collectFieldCandidates(goal, opts) {
-  const o = opts || {};
+  /** @type {any} */ const o = opts || {};
   const swiftSources = [
     o.swiftModel,
     o.swiftFields,
@@ -839,13 +840,13 @@ export function collectFieldCandidates(goal, opts) {
     o.fields?.swiftClasses,
     o.fields?.swiftFields,
   ].filter(Boolean);
-  swiftSources.__multiSource = true;
+  /** @type {any} */ (swiftSources).__multiSource = true;
 
   const cxxMemberSources = [
     o.cxxMembers,
     o.fields?.cxxMembers,
   ].filter(Boolean);
-  cxxMemberSources.__multiSource = true;
+  /** @type {any} */ (cxxMemberSources).__multiSource = true;
 
   const fields = composeCandidateFields(
     o.fields,
@@ -952,11 +953,11 @@ export function collectFieldCandidates(goal, opts) {
  * 証拠構築済みの候補配列に対して、完全一致枠・語彙救済（MAX_LEXICAL_RESCUE）・
  * 匿名 C++ 構造候補のレーン分離（recallLane）を行う。
  *
- * @param {Array<object>} candidates
+ * @param {any[]} candidates
  * @param {number} universe
  * @param {{ maxLexicalRescue?: number }} [opts]
  * @returns {{
- *   candidates: Array<object>,
+ *   candidates: Array<any>,
  *   byNameCount: number,
  *   bySpellingCount: number,
  *   askedCount: number,
@@ -978,6 +979,18 @@ export function narrowFieldCandidates(candidates, universe, opts = {}) {
   let lexicalRescueCount = 0;
 
   if (byName.length) {
+    const hasConflict = (c) => Array.isArray(c.evidence) && c.evidence.some((e) => e && e.code === 'type-conflict');
+    const bySpellingClean = byName.filter((c) => c.askedBySpelling && !hasConflict(c));
+    if (bySpellingClean.length > 0) {
+      const byIvarSpellingClean = bySpellingClean.filter((c) => c.askedByIvarSpelling);
+      const primarySpelling = byIvarSpellingClean.length > 0 ? byIvarSpellingClean : bySpellingClean;
+      if (primarySpelling.length < byName.length) {
+        const spellingKeys = new Set(primarySpelling.map((c) => c.key));
+        for (const c of byName) {
+          if (!spellingKeys.has(c.key)) c.recallLane = true;
+        }
+      }
+    }
     const exactKeys = new Set(byName.map((c) => c.key));
     const lexical = list
       .filter((c) => !exactKeys.has(c.key) && (c.askedBySequence || c.askedByWords))

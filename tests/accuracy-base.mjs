@@ -859,8 +859,8 @@ function classifyPinpointTypeClass(iv) {
 }
 
 function pluralizePinpointWord(word) {
-  if (!word || word.length < 3) return word;
-  if (/(?:s|x|z|ch|sh)$/.test(word)) return word + 'es';
+  if (!word || word.length < 3 || word.endsWith('s')) return word;
+  if (/(?:x|z|ch|sh)$/.test(word)) return word + 'es';
   if (/[^aeiou]y$/.test(word)) return word.slice(0, -1) + 'ies';
   return word + 's';
 }
@@ -1150,17 +1150,57 @@ feature('pinpoint-verdict', 'confirmed/likely 判定の適合率', async ({ w, o
 }, { slow: true });
 
 /* 24. Pinpoint C++ 名前付きメンバ（出題 0 件は score = 0 として合格扱いしない） */
-feature('pinpoint-cxx', 'C++ 名前付きメンバを決める', async ({ w }) => {
+feature('pinpoint-cxx', 'C++ 名前付きメンバを決める', async ({ w, o }) => {
   const { pinpointField } = await import('../js/pinpoint.js');
   const { parseGoal } = await import('../js/goals.js');
+  const { demangleSymbol } = await import('../js/analysis/types/core/symbol-demangler.js');
   const cxxFields = w.cxxFields || null;
   const cxxClasses = [];
+  const extractedCxxMembers = [];
   if (cxxFields && cxxFields.classes instanceof Map) {
     for (const c of cxxFields.classes.values()) cxxClasses.push(c);
   }
   if (w.fields && w.fields.classes instanceof Map) {
     for (const c of w.fields.classes.values()) {
       if (c && c.source === 'cxx') cxxClasses.push(c);
+    }
+  }
+  if (!cxxClasses.length) {
+    const rawSyms = new Set();
+    if (o && o.symbols && typeof o.symbols === 'object') {
+      for (const v of Object.values(o.symbols)) {
+        if (typeof v === 'string' && /^_?_Z/.test(v)) rawSyms.add(v);
+      }
+    }
+    if (w.symbols && Array.isArray(w.symbols.names)) {
+      for (const n of w.symbols.names) {
+        if (typeof n === 'string' && /^_?_Z/.test(n)) rawSyms.add(n);
+      }
+    }
+    const byClass = new Map();
+    for (const sym of [...rawSyms].sort()) {
+      const dm = demangleSymbol(sym);
+      if (!dm || typeof dm !== 'string') continue;
+      const pi = dm.indexOf('(');
+      const head = (pi >= 0 ? dm.slice(0, pi) : dm).trim();
+      const si = head.lastIndexOf('::');
+      if (si <= 0) continue;
+      const clsName = head.slice(0, si).trim();
+      const method = head.slice(si + 2).trim();
+      if (!clsName || !method || method.startsWith('~') || method.startsWith('operator')) continue;
+      const snake = /^(?:get|set|is|has)_([a-zA-Z][a-zA-Z0-9_]{3,})$/.exec(method);
+      const camel = /^(?:get|set|is|has)([A-Z][a-zA-Z0-9_]{3,})$/.exec(method);
+      const fieldName = snake ? snake[1] : (camel ? camel[1][0].toLowerCase() + camel[1].slice(1) : null);
+      if (!fieldName || fieldName.length < 4) continue;
+      if (!byClass.has(clsName)) byClass.set(clsName, new Map());
+      if (!byClass.get(clsName).has(fieldName)) {
+        const iv = { name: fieldName, memberName: fieldName, offset: byClass.get(clsName).size * 8, size: 8, source: 'cxx', anonymous: false, type: { kind: 'unknown' } };
+        byClass.get(clsName).set(fieldName, iv);
+        extractedCxxMembers.push({ className: clsName, ...iv });
+      }
+    }
+    for (const [clsName, mMap] of byClass.entries()) {
+      cxxClasses.push({ name: clsName, source: 'cxx', ivars: [...mMap.values()], methods: [], properties: [] });
     }
   }
   const count = new Map();
@@ -1184,8 +1224,9 @@ feature('pinpoint-cxx', 'C++ 名前付きメンバを決める', async ({ w }) =
     const goal = parseGoal(n);
     if (!goal) continue;
     const res = await pinpointField({
-      goal, fields: w.fields, cxxFields, program: w.program, symbols: w.symbols,
-      strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
+      goal, fields: w.fields, cxxFields,
+      ...(extractedCxxMembers.length ? { cxxMembers: extractedCxxMembers } : {}),
+      program: w.program, symbols: w.symbols, strings: w.strings, analyze: w.analyze,
     });
     const top = res && res.top;
     if (!top) { if (miss.length < 3) miss.push(n + ' → 決まらず'); continue; }

@@ -27,9 +27,16 @@ test('accuracy-base.mjs declares all 7 new §3.6 pinpoint features without remov
   assert.equal(new Set(ids).size, ids.length, 'feature ids in accuracy-base.mjs must be unique');
 });
 
-test('accuracy-partitions.json pinpoint partition contains legacy 2 + new 7 features', () => {
+test('accuracy-partitions.json pinpoint partitions cover legacy 2 + new 7 features without duplicates', () => {
   const partitions = JSON.parse(fs.readFileSync(path.join(HERE, 'accuracy-partitions.json'), 'utf8'));
-  assert.deepEqual(partitions.pinpoint, ['pinpoint', 'pinpoint-partial', ...NEW_FEATURES]);
+  const pinpointFeatures = Object.entries(partitions)
+    .filter(([k]) => k === 'pinpoint' || k.startsWith('pinpoint-'))
+    .flatMap(([, list]) => list);
+  assert.equal(new Set(pinpointFeatures).size, pinpointFeatures.length, 'pinpoint partition features must be disjoint');
+  assert.deepEqual(
+    [...pinpointFeatures].sort(),
+    ['pinpoint', 'pinpoint-partial', ...NEW_FEATURES].sort(),
+  );
 });
 
 test('accuracy-gate.mjs preserves BattleCats/TsumTsum 1.0 floors and adds new floors + YWP pinpoint gates', () => {

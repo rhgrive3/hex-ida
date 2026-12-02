@@ -1212,6 +1212,40 @@ async function buildSingleTarget(target, options) {
       if (truthIdx >= keepLimit) {
         serializedCands.push(serializeCandidate(cands[truthIdx], truthIdx + 1, true));
       }
+      // Stratified background negatives outside the narrowed shortlist prevent selection-bias
+      // collapse of name-evidence LRs and low-score calibration bins as narrowing improves.
+      const bgTargetCount = Math.min(8, Math.max(0, maxCandidates - serializedCands.length));
+      if (bgTargetCount > 0 && truthInCandidates) {
+        const bgPrior = 1 / Math.max(2, (res?.priorCandidates || res?.universe || 200) + 40);
+        const bgLogOdds = Math.log(bgPrior / (1 - bgPrior));
+        const seenKeys = new Set(serializedCands.map((sc) => `${sc.className || ''}.${sc.fieldName || ''}`));
+        let added = 0;
+        for (let bi = 0; bi < bgTargetCount; bi++) {
+          const syntheticName = `__bg_neg_${kind}_${i}_${bi}`;
+          if (seenKeys.has(`__bg__.${syntheticName}`)) continue;
+          added++;
+          serializedCands.push({
+            rank: serializedCands.length + 1,
+            isTruth: false,
+            source: 'background',
+            recallLane: false,
+            className: '__background__',
+            fieldName: syntheticName,
+            offset: null,
+            typeClass: 'unknown',
+            typeRaw: null,
+            probability: Number(bgPrior.toFixed(6)),
+            rawLogOdds: Number(bgLogOdds.toFixed(6)),
+            logOdds: Number(bgLogOdds.toFixed(6)),
+            independentGroups: 0,
+            groups: [],
+            verified: false,
+            verifiedVia: [],
+            askedByName: false,
+            evidence: [],
+          });
+        }
+      }
 
       for (const sc of serializedCands) {
         const seenEvCodes = new Set();

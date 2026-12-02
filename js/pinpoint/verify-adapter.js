@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * verify-adapter.js — Pinpoint field-access verification adapter (Lane L7).
  *
@@ -45,22 +46,22 @@ const ARM64_IMM26_MAX = 33554431n;  // (1 << 25) - 1
  * Map `OBJC_HELPER_ID` (objc-runtime-helpers.js) -> WASM ABI v1 `HexFieldHelperId`
  * (`cpp/src/analysis/field_access_verifier.hpp`).
  */
-const OBJC_ID_TO_WASM_HELPER_ID = Object.freeze({
-  [OBJC_HELPER_ID.NONE]: HEX_FIELD_HELPER_ID.NONE,
-  [OBJC_HELPER_ID.GET_PROPERTY]: HEX_FIELD_HELPER_ID.OBJC_GET_PROPERTY,
-  [OBJC_HELPER_ID.SET_PROPERTY]: HEX_FIELD_HELPER_ID.OBJC_SET_PROPERTY,
-  [OBJC_HELPER_ID.SET_PROPERTY_4]: HEX_FIELD_HELPER_ID.OBJC_SET_PROPERTY4,
-  [OBJC_HELPER_ID.STORE_STRONG]: HEX_FIELD_HELPER_ID.OBJC_STORE_STRONG,
-  [OBJC_HELPER_ID.LOAD_WEAK]: HEX_FIELD_HELPER_ID.OBJC_LOAD_WEAK,
-  [OBJC_HELPER_ID.LOAD_WEAK_RETAINED]: HEX_FIELD_HELPER_ID.OBJC_LOAD_WEAK,
-  [OBJC_HELPER_ID.STORE_WEAK]: HEX_FIELD_HELPER_ID.OBJC_STORE_WEAK,
-  [OBJC_HELPER_ID.INIT_WEAK]: HEX_FIELD_HELPER_ID.OBJC_STORE_WEAK,
-  [OBJC_HELPER_ID.COPY_WEAK]: HEX_FIELD_HELPER_ID.OBJC_STORE_WEAK,
-  [OBJC_HELPER_ID.MOVE_WEAK]: HEX_FIELD_HELPER_ID.OBJC_STORE_WEAK,
-  [OBJC_HELPER_ID.COPY_STRUCT]: HEX_FIELD_HELPER_ID.OBJC_COPY_STRUCT,
-  [OBJC_HELPER_ID.ARC_IDENTITY]: HEX_FIELD_HELPER_ID.ARC_IDENTITY,
-  [OBJC_HELPER_ID.ARC_RELEASE]: HEX_FIELD_HELPER_ID.ARC_RELEASE,
-});
+const OBJC_ID_TO_WASM_HELPER_ID = Object.freeze(Object.fromEntries([
+  [OBJC_HELPER_ID.NONE, HEX_FIELD_HELPER_ID.NONE],
+  [OBJC_HELPER_ID.GET_PROPERTY, HEX_FIELD_HELPER_ID.OBJC_GET_PROPERTY],
+  [OBJC_HELPER_ID.SET_PROPERTY, HEX_FIELD_HELPER_ID.OBJC_SET_PROPERTY],
+  [OBJC_HELPER_ID.SET_PROPERTY_4, HEX_FIELD_HELPER_ID.OBJC_SET_PROPERTY4],
+  [OBJC_HELPER_ID.STORE_STRONG, HEX_FIELD_HELPER_ID.OBJC_STORE_STRONG],
+  [OBJC_HELPER_ID.LOAD_WEAK, HEX_FIELD_HELPER_ID.OBJC_LOAD_WEAK],
+  [OBJC_HELPER_ID.LOAD_WEAK_RETAINED, HEX_FIELD_HELPER_ID.OBJC_LOAD_WEAK],
+  [OBJC_HELPER_ID.STORE_WEAK, HEX_FIELD_HELPER_ID.OBJC_STORE_WEAK],
+  [OBJC_HELPER_ID.INIT_WEAK, HEX_FIELD_HELPER_ID.OBJC_STORE_WEAK],
+  [OBJC_HELPER_ID.COPY_WEAK, HEX_FIELD_HELPER_ID.OBJC_STORE_WEAK],
+  [OBJC_HELPER_ID.MOVE_WEAK, HEX_FIELD_HELPER_ID.OBJC_STORE_WEAK],
+  [OBJC_HELPER_ID.COPY_STRUCT, HEX_FIELD_HELPER_ID.OBJC_COPY_STRUCT],
+  [OBJC_HELPER_ID.ARC_IDENTITY, HEX_FIELD_HELPER_ID.ARC_IDENTITY],
+  [OBJC_HELPER_ID.ARC_RELEASE, HEX_FIELD_HELPER_ID.ARC_RELEASE],
+]));
 
 function toBigIntOrNull(value) {
   if (typeof value === 'bigint') return value;
@@ -187,9 +188,10 @@ export function buildIvarOffsetTable(ctx = {}) {
   };
 
   if (!ctx || typeof ctx !== 'object') return table;
+  /** @type {any} */ const c = ctx;
 
   // 1. FieldIndex.byOffsetVar (Map<addrKey, { className, field }>)
-  const byOffsetVar = ctx.fields?.byOffsetVar;
+  const byOffsetVar = c.fields?.byOffsetVar;
   if (byOffsetVar instanceof Map) {
     for (const [key, rec] of byOffsetVar.entries()) {
       const iv = rec?.field ?? rec;
@@ -199,7 +201,7 @@ export function buildIvarOffsetTable(ctx = {}) {
   }
 
   // 2. FieldIndex.classes (Map<className, { ivars }>)
-  const fieldClasses = ctx.fields?.classes;
+  const fieldClasses = c.fields?.classes;
   if (fieldClasses instanceof Map) {
     for (const cls of fieldClasses.values()) {
       for (const iv of cls?.ivars || []) {
@@ -211,7 +213,7 @@ export function buildIvarOffsetTable(ctx = {}) {
   }
 
   // 3. Raw objcModel.classes
-  const objcClasses = ctx.objcModel?.classes || ctx.objc?.classes;
+  const objcClasses = c.objcModel?.classes || c.objc?.classes;
   if (Array.isArray(objcClasses)) {
     for (const cls of objcClasses) {
       for (const iv of cls?.ivars || []) {
@@ -223,7 +225,7 @@ export function buildIvarOffsetTable(ctx = {}) {
   }
 
   // 4. Program metadata or explicit override table
-  const explicit = ctx.ivarOffsetTable || ctx.ivarOffsets || ctx.program?.ivarOffsets;
+  const explicit = c.ivarOffsetTable || c.ivarOffsets || c.program?.ivarOffsets;
   if (explicit instanceof Map) {
     for (const [k, v] of explicit.entries()) addEntry(k, v);
   } else if (Array.isArray(explicit)) {
@@ -530,9 +532,9 @@ async function inlineArm64TailThunk(bytes, startVa, helperTable, ctx, maxFuncByt
     const top6 = w >>> 26;
     if (top6 === 0x05 || top6 === 0x25) {
       const origImm26 = ((w & 0x03FFFFFF) << 6) >> 6;
-      const origInsnVa = thunk.startVa + BigInt(k * 4);
+      const origInsnVa = BigInt(thunk.startVa) + BigInt(k * 4);
       const origTargetVa = origInsnVa + BigInt(origImm26) * 4n;
-      const newInsnVa = startVa + BigInt((lastIdx + k) * 4);
+      const newInsnVa = BigInt(startVa) + BigInt((lastIdx + k) * 4);
       const deltaBytes = origTargetVa - newInsnVa;
       if ((deltaBytes & 3n) !== 0n) return bytes;
       const newImm26 = deltaBytes >> 2n;
@@ -595,9 +597,9 @@ function resolveCallConv(item, ctx, arch) {
  * `{ verified: false, via: 'none', completeness: 'unsupported', reason: 'wasm-unavailable', ... }`
  * without performing any JS instruction-level verification.
  *
- * @param {Array<object>} candidates
- * @param {object} [ctx]
- * @returns {Promise<object>}
+ * @param {any[]} candidates
+ * @param {any} [ctx]
+ * @returns {Promise<any>}
  */
 export async function verifyFieldAccessesBatch(candidates, ctx = {}) {
   const list = Array.isArray(candidates) ? candidates : [];

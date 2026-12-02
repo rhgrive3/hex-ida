@@ -1,3 +1,4 @@
+// @ts-check
 /*
  * Pinpoint ランキング核・停止規則モジュール（Lane L3）。
  *
@@ -75,8 +76,8 @@ export async function ensureDefaultEvidenceTableV2() {
   if (v2LoadPromise) return v2LoadPromise;
   v2LoadPromise = (async () => {
     try {
-      if (typeof process !== 'undefined' && process.versions && process.versions.node) {
-        const fsMod = await import('node:fs');
+      if (typeof globalThis !== 'undefined' && /** @type {any} */ (globalThis).process?.versions?.node) {
+        const fsMod = await import(/** @type {string} */ ('node:fs'));
         const url = new URL('./evidence-table.v2.json', import.meta.url);
         if (fsMod.existsSync(url)) {
           const parsed = JSON.parse(fsMod.readFileSync(url, 'utf8'));
@@ -795,7 +796,7 @@ export async function runFieldPinpointCore(opts = {}) {
       typeClass: builtEv.typeClass,
       anonymous: !!r.iv.anonymous,
       recallLane: false,
-      verified: builtEv.evidence.some((e) => e && (e.code === 'access-proven' || e.code === 'access-verified')),
+      verified: builtEv.evidence.some((/** @type {any} */ e) => e && (e.code === 'access-proven' || e.code === 'access-verified')),
       evidence: builtEv.evidence,
       verifications: [],
       sites: Array.isArray(r.iv.sites) ? r.iv.sites.slice() : [],

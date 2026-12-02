@@ -88,7 +88,7 @@ export function partitionFiles(root = ROOT, partition) {
     throw new Error(`accuracy cache key: required js root escapes repository: ${jsRoot}`);
   }
   walk(jsRoot, root, files, new Set(), allowedRealRoot);
-  const semanticFamily = partition.startsWith('pseudoc-') ? 'pseudoc' : partition;
+  const semanticFamily = partition.startsWith('pseudoc-') ? 'pseudoc' : (partition.startsWith('pinpoint') ? 'pinpoint' : partition);
   const selected=files.filter((relative)=>{
     if (GLOBAL_EXCLUDED_PREFIXES.some((prefix)=>relative.startsWith(prefix))) return false;
     if ((semanticFamily === 'core' || semanticFamily === 'pseudoc') && PINPOINT_ONLY_FILES.has(relative)) return false;

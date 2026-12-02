@@ -1,3 +1,4 @@
+// @ts-check
 /*
  * Pinpoint 証拠組み立てモジュール（Lane L2: 型クラス中立・言語中立）。
  *
@@ -36,7 +37,7 @@ function isLegacyPointerType(type) {
 /**
  * フィールド（または型記述オブジェクト）を型クラスに分類する。
  *
- * @param {object|null|undefined} field
+ * @param {any|null|undefined} field
  * @returns {'primitive'|'pointer'|'objc-object'|'struct'|'unknown'}
  */
 export function classifyFieldTypeClass(field) {
@@ -67,10 +68,10 @@ export function isConsistentStorageSize(size, pointerBytes = DEFAULT_POINTER_BYT
  * P3 の純リファクタ比較用として opts.legacySizeFits === true を渡した場合のみ
  * 旧来の size-fits 互換動作を行う。
  *
- * @param {object} field
- * @param {object} goal
- * @param {object} [opts]
- * @returns {object|null}
+ * @param {any} field
+ * @param {any} goal
+ * @param {any} [opts]
+ * @returns {any}
  */
 export function buildStorageConsistentEvidence(field, goal, opts = {}) {
   if (!field || typeof field !== 'object') return null;
@@ -96,11 +97,11 @@ export function buildStorageConsistentEvidence(field, goal, opts = {}) {
  * 実測幅が宣言幅と一致したときに構造証拠を measured: true（strength = 1.0）へ昇格する。
  * ポインタ（8 バイト等）にもプリミティブと完全に同一の規則を適用する（D1 修正）。
  *
- * @param {Array<object>} evidenceList
- * @param {object} field
+ * @param {any[]} evidenceList
+ * @param {any} field
  * @param {number} measuredSize
- * @param {object} goal
- * @param {object} [opts]
+ * @param {any} goal
+ * @param {any} [opts]
  * @returns {boolean}
  */
 export function upgradeMeasuredStorageEvidence(evidenceList, field, measuredSize, goal, opts = {}) {
@@ -142,9 +143,9 @@ export function upgradeMeasuredStorageEvidence(evidenceList, field, measuredSize
  * 必須契約（accessProven === true, 非空 proofId, producer/language 付き provenance,
  * loads + stores > 0, 意図一致・非匿名・非競合）を 1 つでも欠く場合は fail-closed で null を返す。
  *
- * @param {object|null|undefined} proof
- * @param {object|null|undefined} [intentContext]
- * @returns {object|null}
+ * @param {any|null|undefined} proof
+ * @param {any|null|undefined} [intentContext]
+ * @returns {any}
  */
 export function buildAccessProvenEvidence(proof, intentContext) {
   if (!proof || proof.accessProven !== true) return null;
@@ -176,10 +177,10 @@ export function buildAccessProvenEvidence(proof, intentContext) {
  * 事前証明キャッシュ（C++ CxxMemberIndex や ObjC/Swift precomputedProof）を
  * 全言語共通の ProofRecord へ正規化する。必須要素が欠ける場合は fail-closed で null。
  *
- * @param {object|null|undefined} cls
- * @param {object|null|undefined} iv
+ * @param {any|null|undefined} cls
+ * @param {any|null|undefined} iv
  * @param {boolean} [isCxx]
- * @returns {object|null}
+ * @returns {any}
  */
 export function extractPrecomputedProof(cls, iv, isCxx = false) {
   if (!iv || typeof iv !== 'object') return null;
@@ -275,9 +276,9 @@ function resolveLiteralExactCode(hit, opts) {
 /**
  * 候補レコードから型クラス中立・言語中立な証拠配列を組み立てる。
  *
- * @param {object} candidate  { cls, iv|field, match|nameHit, propHit?, fit?, ctx|context?, accessors?, proof? }
- * @param {object} goal
- * @param {object} [opts]
+ * @param {any} candidate  { cls, iv|field, match|nameHit, propHit?, fit?, ctx|context?, accessors?, proof? }
+ * @param {any} goal
+ * @param {any} [opts]
  *   - legacySizeFits: boolean (default false) — P3 純リファクタ比較用
  *   - legacyAccessVerified: boolean (default false) — P3 純リファクタ比較用
  *   - mapExactTierToAsked: boolean (default false) — D11 後方互換マッピング用
@@ -289,7 +290,7 @@ function resolveLiteralExactCode(hit, opts) {
  *   askedByWords: boolean,
  *   exactTier: 'spelling'|'normalized'|null,
  *   typeClass: 'primitive'|'pointer'|'objc-object'|'struct'|'unknown',
- *   accessors: { getter: object|null, setter: object|null }
+ *   accessors: { getter: any|null, setter: any|null }
  * }}
  */
 export function buildFieldEvidence(candidate, goal, opts = {}) {
@@ -331,7 +332,9 @@ export function buildFieldEvidence(candidate, goal, opts = {}) {
       ev.push(evidence('field-name-contains', 1, { name: primaryName, term: primaryNameHit.term }));
     } else if (!isPreset && primaryNameHit.literal && primaryNameHit.words) {
       ev.push(evidence('field-name-words', 1, { name: primaryName, term: primaryNameHit.term }));
-    } else if (primaryNameHit.exact) {
+    } else if (!isPreset && primaryNameHit.isPluralMatch && primaryNameHit.score >= 0.7 && primaryNameHit.term === goal.text) {
+      ev.push(evidence('field-name-words', primaryNameHit.score, { name: primaryName, term: primaryNameHit.term, plural: true }));
+    } else if (primaryNameHit.exact && (isPreset || primaryNameHit.score >= 0.85)) {
       ev.push(evidence('field-name-exact', primaryNameHit.score, { name: primaryName, term: primaryNameHit.term }));
     } else if (primaryNameHit.score >= 0.6) {
       ev.push(evidence('field-name-strong', primaryNameHit.score, { name: primaryName, term: primaryNameHit.term }));
@@ -342,11 +345,16 @@ export function buildFieldEvidence(candidate, goal, opts = {}) {
 
   const askedByName = !isPreset && !!(nameIsExactLiteral || propIsExactLiteral);
   const askedBySequence = !isPreset && !!((nameHit && nameHit.literal && nameHit.sequence) || (pm && pm.literal && pm.sequence));
-  const askedByWords = !isPreset && !!((nameHit && nameHit.literal && nameHit.words) || (pm && pm.literal && pm.words));
+  const isFullPluralHit = (/** @type {any} */ hit) => !!(hit && hit.isPluralMatch && hit.score >= 0.7 && hit.term === goal.text);
+  const askedByWords = !isPreset && !!(
+    (nameHit && ((nameHit.literal && nameHit.words) || isFullPluralHit(nameHit)))
+    || (pm && ((pm.literal && pm.words) || isFullPluralHit(pm)))
+  );
 
   if (prop) {
     if (pm) {
-      ev.push(evidence('property-name', pm.score, {
+      const redundantProp = !!(nameHit && !propBeatsName);
+      ev.push(evidence('property-name', redundantProp ? Math.min(0.2, pm.score) : pm.score, {
         name: prop.name,
         term: pm.term,
         ivar: iv.name,
