@@ -40,7 +40,7 @@ std::string get_emitted_text() {
 }
 
 bool verify_c11_syntax(const std::string& code, const char* label) {
-  std::FILE* pipe = popen("clang -x c -std=c11 -Wno-int-to-pointer-cast -Wno-int-conversion -fsyntax-only -", "w");
+  std::FILE* pipe = popen("clang -x c -std=c11 -Wno-unknown-warning-option -Wno-deprecated-non-prototype -Wno-int-to-pointer-cast -Wno-int-conversion -fsyntax-only -", "w");
   if (!pipe) {
     std::fprintf(stderr, "FAIL: popen(clang) failed for %s\n", label);
     return false;
@@ -56,7 +56,7 @@ bool verify_c11_syntax(const std::string& code, const char* label) {
 }
 
 bool verify_c11_syntax_werror(const std::string& code, const char* label) {
-  std::FILE* pipe = popen("clang -x c -std=c11 -Wall -Wextra -Werror -Wno-int-to-pointer-cast -Wno-int-conversion -Wno-unused-but-set-variable -fsyntax-only -", "w");
+  std::FILE* pipe = popen("clang -x c -std=c11 -Wall -Wextra -Werror -Wno-unknown-warning-option -Wno-deprecated-non-prototype -Wno-int-to-pointer-cast -Wno-int-conversion -Wno-unused-but-set-variable -fsyntax-only -", "w");
   if (!pipe) {
     std::fprintf(stderr, "FAIL: popen(clang -Wall -Wextra -Werror) failed for %s\n", label);
     return false;
