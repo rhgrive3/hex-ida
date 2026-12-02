@@ -120,7 +120,8 @@
   cursor: pointer;
 }
 .product-ui-ready .ui-chrome-back:hover { background: var(--ui-surface-2); }
-.product-ui-ready .addrbar .addr-pseudo {
+.product-ui-ready .addrbar .addr-pseudo,
+.product-ui-ready .addrbar .addr-xrefs {
   -webkit-appearance: none;
   appearance: none;
   flex: none;
@@ -137,15 +138,23 @@
   cursor: pointer;
   white-space: nowrap;
 }
+.product-ui-ready .addrbar .addr-xrefs {
+  border-color: var(--ui-border-strong, var(--ui-border));
+  background: var(--ui-surface-2);
+  color: var(--ui-ink);
+}
 .product-ui-ready .addrbar .addr-fn {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .product-ui-ready .addrbar .addr-range + .addr-pseudo { margin-left: 8px; }
+.product-ui-ready .addrbar .addr-pseudo:not([hidden]) + .addr-xrefs,
+.product-ui-ready .addrbar .addr-xrefs:not([hidden]) + .addr-search,
 .product-ui-ready .addrbar .addr-pseudo:not([hidden]) + .addr-search { margin-left: 4px; }
 @media (max-width: 899px), (pointer: coarse) {
-  .product-ui-ready .addrbar .addr-pseudo {
+  .product-ui-ready .addrbar .addr-pseudo,
+  .product-ui-ready .addrbar .addr-xrefs {
     min-height: var(--ui-touch);
     padding: 6px 12px;
   }

@@ -1,5 +1,5 @@
 import { regionContainingAddress } from '../binary/region-lookup.js';
-import { installProductUI as installBaseProductUI, editBookmarkNote, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt } from './product.js';
+import { installProductUI as installBaseProductUI, editBookmarkNote, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget } from './product.js';
 import { createProductSurfaceQueries } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner } from './registry.js';
 import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs, focusRouteHostSoon } from './primitives.js';
@@ -328,6 +328,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
         { label: text('名前を付ける', 'Rename'), action: () => showRename(app, address) },
         { label: text('メモを書く', 'Comment'), action: () => showComment(app, address) },
         { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => showPatches(app, address) },
+        { label: text('参照元を見る (Xrefs)', 'Show cross-references (Xrefs)'), action: () => import('../panels.js').then((panels) => panels.showXrefs?.(app, address)) },
         { label: text('逆アセンブル', 'Disassembly'), action: () => router.navigate(`/code/${address.toString()}`) },
       ], r.left + r.width / 2, r.bottom + 4);
     },
@@ -683,7 +684,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
           subtitle:addressText(item.addr),
           meta:item.region?.section || item.region?.name || '',
           action:rowAction,
-          onClick:bigAddr != null ? () => router.navigate(`/code/${bigAddr.toString()}`) : null,
+          onClick:bigAddr != null ? () => { void openDataOrXrefTarget(app, router, bigAddr, { region: item.region, label: item.text }); } : null,
         });
       };
       virtual = new VirtualList({ items, rowHeight:64, ariaLabel:text('文字列検索結果', 'String search results'), renderRow });

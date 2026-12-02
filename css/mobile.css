@@ -7,7 +7,8 @@
   .product-ui-ready .ui-card-grid { grid-template-columns: 1fr; }
   .product-ui-ready .ui-screen { max-width: 760px; }
   .product-ui-ready .addrbar .addr-fn { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .product-ui-ready .addrbar .addr-pseudo { min-height: var(--ui-touch); padding: 6px 12px; }
+  .product-ui-ready .addrbar .addr-pseudo,
+  .product-ui-ready .addrbar .addr-xrefs { min-height: var(--ui-touch); padding: 6px 12px; }
   .product-ui-ready .ui-command-results {
     max-height: min(45dvh, calc(var(--ui-visual-height, 100dvh) - 110px));
   }
@@ -114,9 +115,13 @@
   .product-ui-ready .ui-code-route .addr-range { display: none; }
   /* The range is hidden here, so the quick action pills take the free space. */
   .product-ui-ready .ui-code-route .addrbar .addr-fn { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .product-ui-ready .ui-code-route .addrbar .addr-pseudo { min-height: var(--ui-touch); padding: 6px 12px; }
+  .product-ui-ready .ui-code-route .addrbar .addr-pseudo,
+  .product-ui-ready .ui-code-route .addrbar .addr-xrefs { min-height: var(--ui-touch); padding: 6px 12px; }
   .product-ui-ready .ui-code-route .addrbar .addr-pseudo:not([hidden]) { margin-left: auto; }
+  .product-ui-ready .ui-code-route .addrbar .addr-xrefs:not([hidden]) { margin-left: auto; }
+  .product-ui-ready .ui-code-route .addrbar .addr-pseudo:not([hidden]) + .addr-xrefs:not([hidden]) { margin-left: 4px; }
   .product-ui-ready .ui-code-route .addrbar .addr-search { margin-left: auto; }
+  .product-ui-ready .ui-code-route .addrbar .addr-xrefs:not([hidden]) + .addr-search,
   .product-ui-ready .ui-code-route .addrbar .addr-pseudo:not([hidden]) + .addr-search { margin-left: 4px; }
   /* Only in assembly mode: Hex mode keeps its 16進 / 文字 headings. */
   .product-ui-ready .ui-code-route .colhead.mode-asm-head .c-hex,
