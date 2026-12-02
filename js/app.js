@@ -286,6 +286,7 @@ export class App {
     this.notes = EMPTY_NOTES;
     this.noteAttachController = null;
     this.notesIdb = isNotesIdbAvailable() ? new NotesIdbBackend() : null;
+    if (this._isEphemeralMode()) this.notesIdb = null;
     this._openSequence = 0;
     this._lastSaveErrorToastAt = 0;
     this._saveErrorActive = false;
@@ -2342,7 +2343,7 @@ export class App {
       && typeof location.pathname === 'string'
       && location.pathname.startsWith('/embed/');
     const hubPrefix = isEmbedRoute ? '/' : (isDevRoot ? 'dist/' : '');
-    const disableOptionalHubs = this._isEphemeralMode()
+    const disableOptionalHubs = Boolean(this._isEphemeralMode?.())
       || (isDevRoot && !(typeof globalThis !== 'undefined' && globalThis.__HEX_ENABLE_DEV_HUBS__ === true));
     return {
       isCurrent,
@@ -2593,7 +2594,7 @@ export class App {
   async persistAnalysisSession(fields = null) {
     this._syncAutoReportWasmAnalysis();
     const fileInfo = this.store.get('fileInfo');
-    if (this.sampleOpen || !fileInfo) return false;
+    if (this.sampleOpen || !fileInfo || this._isEphemeralMode()) return false;
     const epoch = this.backend?.gen;
     const sliceIndex = this.store.get('sliceIndex');
     if (!Number.isSafeInteger(sliceIndex) || sliceIndex < 0) return false;
@@ -2611,7 +2612,7 @@ export class App {
   }
 
   async restoreAnalysisSession(binaryId, sliceIndex, epoch = this.backend.gen) {
-    if (!binaryId || !Number.isSafeInteger(sliceIndex) || sliceIndex < 0) return false;
+    if (this._isEphemeralMode() || !binaryId || !Number.isSafeInteger(sliceIndex) || sliceIndex < 0) return false;
     try {
       const snapshot = await this.analysisResume.load(binaryId, sliceIndex);
       if (!snapshot || epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
@@ -2626,6 +2627,7 @@ export class App {
   }
 
   async restoreLastAnalysisFile() {
+    if (this._isEphemeralMode()) return false;
     const blocked = () => Boolean(
       this.store.get('fileInfo')
       || this.store.get('fileLoading')
@@ -3098,7 +3100,7 @@ export class App {
   }
 
   scheduleDeltaSave() {
-    if (this.sampleOpen || !this.store.get('fileInfo') || !this._isDeltaReady()) return false;
+    if (this._isEphemeralMode() || this.sampleOpen || !this.store.get('fileInfo') || !this._isDeltaReady()) return false;
     if (this._deltaSaveTimer != null) clearTimeout(this._deltaSaveTimer);
     this._deltaSaveTimer = setTimeout(() => {
       this._deltaSaveTimer = null;
@@ -3112,7 +3114,7 @@ export class App {
       clearTimeout(this._deltaSaveTimer);
       this._deltaSaveTimer = null;
     }
-    if (this.sampleOpen || !this.store.get('fileInfo') || !this._isDeltaReady()) return false;
+    if (this._isEphemeralMode() || this.sampleOpen || !this.store.get('fileInfo') || !this._isDeltaReady()) return false;
     const deltaKey = this._currentDeltaKey();
     if (!deltaKey) return false;
     try {
@@ -3123,7 +3125,7 @@ export class App {
   }
 
   async restoreDeltaSession(epoch = this.backend.gen, sliceIndex = this.store.get('sliceIndex')) {
-    if (this.sampleOpen || !this.store.get('fileInfo')) return null;
+    if (this._isEphemeralMode() || this.sampleOpen || !this.store.get('fileInfo')) return null;
     if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return null;
     if (this._isDeltaReady()) return this.lastDeltaRestore;
     const deltaKey = this._currentDeltaKey();
@@ -3394,16 +3396,18 @@ export class App {
         legacyV2NoteKeyFor(file,info,sliceIndex),
       ]);
       if (controller.signal.aborted || epoch !== this.backend.gen || this.store.get('file') !== file || this.store.get('sliceIndex') !== sliceIndex) return null;
+      const ephemeralMode = this._isEphemeralMode();
       const id=noteKeyFromBinaryId(file,info,sliceIndex,binaryId);
       // Discover an existing v3 namespace cheaply; do not re-hash the active slice
       // on every cold open merely to learn whether migration data exists.
-      const legacyV3=findLegacyV3NoteKey(file,info,sliceIndex);
-      notes=new NoteStore(id,[legacyV3,legacyV2,legacyNoteKeyForSlice(file,info,sliceIndex)],{
-        idb: this.notesIdb,
+      const legacyV3=ephemeralMode ? null : findLegacyV3NoteKey(file,info,sliceIndex);
+      notes=new NoteStore(id, ephemeralMode ? [] : [legacyV3,legacyV2,legacyNoteKeyForSlice(file,info,sliceIndex)],{
+        ...(ephemeralMode ? { storage: null, enableSync: false } : {}),
+        idb: ephemeralMode ? null : this.notesIdb,
         onSaveError: (err) => this._reportSaveError(err),
         onSaveSuccess: () => this._clearSaveError(),
       });
-      await notes.hydrateFromIdb?.();
+      if (!ephemeralMode) await notes.hydrateFromIdb?.();
       if (controller.signal.aborted || epoch !== this.backend.gen || this.store.get('file') !== file || this.store.get('sliceIndex') !== sliceIndex) {
         notes.dispose?.();
         return null;
