@@ -38,7 +38,19 @@ const MAX_LR = 1e4;
 const MAX_SCHEMA_LR = 1e6;
 const MIN_FAMILY_CAP = 2.0;
 const MAX_FAMILY_CAP = 1e5;
+const DEFAULT_PRIOR_WEIGHT = 10.0;
 const LN = Math.log;
+
+/* Inclusion hierarchy for field-name match evidence (strongest -> weakest).
+   Enforced monotonically via weighted Pool-Adjacent-Violators (PAV). */
+export const NAME_MATCH_HIERARCHY = Object.freeze([
+  'field-name-exact-spelling',
+  'field-name-exact-normalized',
+  'field-name-asked',
+  'field-name-contains',
+  'field-name-words',
+  'field-name-exact',
+]);
 
 const REQUIRED_FAMILIES = Object.freeze([
   'name',
@@ -217,7 +229,16 @@ export function estimateEvidenceLRs(records, alpha = 1.0) {
       const pGivenPos = (st.pos + alpha) / (totalPos + 2 * alpha);
       const pGivenNeg = (st.neg + alpha) / (totalNeg + 2 * alpha);
       const rawLr = pGivenNeg > 0 ? pGivenPos / pGivenNeg : MAX_LR;
-      const lr = Math.max(MIN_LR, Math.min(MAX_LR, rawLr));
+      const empLr = Math.max(MIN_LR, Math.min(MAX_LR, rawLr));
+      const priorLr = Math.max(MIN_LR, Math.min(MAX_LR, meta.lr));
+      // Empirical Bayes shrinkage in log-LR space toward prior LR (effective sample size m = 10)
+      const nObs = st.pos + st.neg;
+      const shrunkLogLr = (nObs * LN(empLr) + DEFAULT_PRIOR_WEIGHT * LN(priorLr)) / (nObs + DEFAULT_PRIOR_WEIGHT);
+      let lr = Math.max(MIN_LR, Math.min(MAX_LR, Math.exp(shrunkLogLr)));
+      // Positive corroborating verification proofs (VERIFIED family with prior >= 1) never invert to < 1.0
+      if (meta.family === 'verified' && meta.lr >= 1.0 && lr < 1.0) {
+        lr = 1.0;
+      }
       lrTable[code] = {
         lr: round6(lr),
         family: meta.family,
@@ -248,6 +269,46 @@ export function estimateEvidenceLRs(records, alpha = 1.0) {
           alpha: alphaRounded,
         },
       };
+    }
+  }
+
+  // Enforce monotone non-increasing order along NAME_MATCH_HIERARCHY via weighted PAV in log-LR space
+  // (run from weakest -> strongest so PAV enforces non-decreasing order).
+  const orderedWeakToStrong = NAME_MATCH_HIERARCHY
+    .slice()
+    .reverse()
+    .filter((code) => Object.hasOwn(lrTable, code));
+  if (orderedWeakToStrong.length >= 2) {
+    const blocks = [];
+    for (const code of orderedWeakToStrong) {
+      const entry = lrTable[code];
+      const w = Math.max(1, (entry.fit?.posCount || 0) + (entry.fit?.negCount || 0) + DEFAULT_PRIOR_WEIGHT);
+      const val = LN(Math.max(MIN_LR, entry.lr));
+      blocks.push({ codes: [code], sumWVal: val * w, sumW: w });
+      while (blocks.length >= 2) {
+        const right = blocks[blocks.length - 1];
+        const left = blocks[blocks.length - 2];
+        if (left.sumWVal / left.sumW <= right.sumWVal / right.sumW) break;
+        blocks.splice(blocks.length - 2, 2, {
+          codes: [...left.codes, ...right.codes],
+          sumWVal: left.sumWVal + right.sumWVal,
+          sumW: left.sumW + right.sumW,
+        });
+      }
+    }
+    for (const b of blocks) {
+      const isoLr = round6(Math.max(MIN_LR, Math.min(MAX_LR, Math.exp(b.sumWVal / b.sumW))));
+      for (const code of b.codes) {
+        lrTable[code].lr = isoLr;
+      }
+    }
+    // Guard against 6-decimal rounding inversions
+    for (let i = 1; i < orderedWeakToStrong.length; i++) {
+      const prevCode = orderedWeakToStrong[i - 1];
+      const currCode = orderedWeakToStrong[i];
+      if (lrTable[currCode].lr < lrTable[prevCode].lr) {
+        lrTable[currCode].lr = lrTable[prevCode].lr;
+      }
     }
   }
 
@@ -300,6 +361,18 @@ export function estimateFamilyCaps(records, lrTable) {
       familyCaps[fam] = DEFAULT_FAMILY_CAPS[fam];
     }
   }
+
+  // D5 guard: familyCaps.name must not crush the strongest name-family code LR
+  let maxNameLr = MIN_FAMILY_CAP;
+  for (const entry of Object.values(lrTable || {})) {
+    if (entry && entry.family === 'name' && typeof entry.lr === 'number' && Number.isFinite(entry.lr)) {
+      if (entry.lr > maxNameLr) maxNameLr = entry.lr;
+    }
+  }
+  if (familyCaps.name < maxNameLr) {
+    familyCaps.name = round6(Math.min(MAX_FAMILY_CAP, maxNameLr));
+  }
+
   return familyCaps;
 }
 
