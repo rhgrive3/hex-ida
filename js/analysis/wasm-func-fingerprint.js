@@ -5,6 +5,7 @@
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { classifyInsn, readU32LE } from './arm64-insn-bits.js';
+import { tryEnsureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
 
 export const SCRATCH_CHUNK_MAX = 768 * 1024; // 768 KiB (inside 1.5 MiB WASM scratch arena with output headroom)
 const DEFAULT_DB_CHUNK = 65536; // 65536 * 8B = 512 KiB per WASM chunk (+ <=512 KiB out <= 1.5 MiB arena)
@@ -61,10 +62,7 @@ function createScratchAllocator(ex) {
       const next = aligned + size;
       const memBytes = ex.memory.buffer.byteLength;
       if (next > memBytes) {
-        const needPages = Math.ceil((next - memBytes) / 65536);
-        try {
-          ex.memory.grow(needPages);
-        } catch {
+        if (!tryEnsureWasmMemoryCapacity(ex.memory, next, 'wasm-func-fingerprint')) {
           return 0;
         }
       }

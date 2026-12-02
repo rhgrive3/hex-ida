@@ -6,6 +6,7 @@
  * bounds checks (`cmp` + `b.hi`/`b.hs`), indexed table loads, relative target
  * additions, and PC-relative table virtual addresses (`adrp`+`add` / `adr`).
  */
+import { ensureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import {
@@ -118,8 +119,7 @@ function scanChunkWasm(ex, chunkBytes, chunkTextVa, chunkMaxOut) {
     outPtr = ((inPtr + chunkLen + 7) & ~7) >>> 0;
     const needed = outPtr + outBytes;
     if (needed > ex.memory.buffer.byteLength) {
-      const growPages = Math.ceil((needed - ex.memory.buffer.byteLength) / 65536);
-      ex.memory.grow(growPages);
+      ensureWasmMemoryCapacity(ex.memory, needed, 'wasm-jumptable-scanner');
     }
   }
 

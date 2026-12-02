@@ -981,12 +981,14 @@ static bool line_writes_reg(Str clean, Str reg) {
     Str tok = {clean.p + start, i - start};
     if (!is_reg_alias(tok, reg)) continue;
 
-    // Check prefix: `++`, `--`, or `&`
+    // Check prefix: `++`, `--`, or unary `&` (including `&(reg)` / `&((reg))`, excluding `&&`)
     uint32_t b = start;
     while (b > 0 && is_ws(clean.p[b - 1])) --b;
-    if (b >= 1 && clean.p[b - 1] == '&') return true;
     if (b >= 2 && ((clean.p[b - 2] == '+' && clean.p[b - 1] == '+') ||
                    (clean.p[b - 2] == '-' && clean.p[b - 1] == '-'))) return true;
+    uint32_t ab = start;
+    while (ab > 0 && (is_ws(clean.p[ab - 1]) || clean.p[ab - 1] == '(')) --ab;
+    if (ab >= 1 && clean.p[ab - 1] == '&' && (ab == 1 || clean.p[ab - 2] != '&')) return true;
 
     // Check suffix: `++`, `--`, or `[op]?=(?!=)`
     uint32_t f = i;
@@ -1407,7 +1409,7 @@ static bool ends_with_addr_prefix(Str prefix) {
     if (p > 0 && prefix.p[p - 1] == '(') { --p; continue; }
     break;
   }
-  return p > 0 && prefix.p[p - 1] == '&';
+  return p > 0 && prefix.p[p - 1] == '&' && (p == 1 || prefix.p[p - 2] != '&');
 }
 
 static bool match_type_block_head(Str s) {
@@ -1431,8 +1433,8 @@ static bool has_word_exact(Str clean, Str var_name, bool* out_addr_taken) {
       found = true;
       if (out_addr_taken) {
         uint32_t b = u;
-        while (b > 0 && is_ws(clean.p[b - 1])) --b;
-        if (b > 0 && clean.p[b - 1] == '&') *out_addr_taken = true;
+        while (b > 0 && (is_ws(clean.p[b - 1]) || clean.p[b - 1] == '(')) --b;
+        if (b > 0 && clean.p[b - 1] == '&' && (b == 1 || clean.p[b - 2] != '&')) *out_addr_taken = true;
       }
     }
     pos = u + 1;

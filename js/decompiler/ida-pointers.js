@@ -28,6 +28,24 @@ const ELEM_SIZE = new Map([
   ['_OWORD', 16], ['__int128', 16], ['unsigned __int128', 16], ['uint128', 16], ['int128', 16], ['__uint128_t', 16], ['__int128_t', 16],
 ]);
 
+const SAFE_STRUCT_CAST_INT64_TYPES = new Set([
+  'uint64', 'uint64_t', 'int64', 'int64_t',
+  'uintptr_t', 'intptr_t', 'size_t', 'ssize_t',
+  'unsigned __int64', '__int64',
+  'long', 'unsigned long', 'long long', 'unsigned long long',
+]);
+
+function isSafeStructCastSource(typeStr) {
+  if (typeof typeStr !== 'string') return false;
+  let t = typeStr.trim();
+  while (/^(?:const|volatile|restrict)\s+/.test(t)) {
+    t = t.replace(/^(?:const|volatile|restrict)\s+/, '').trim();
+  }
+  if (!t || t.includes('(')) return false;
+  if (t.includes('*')) return true;
+  return SAFE_STRUCT_CAST_INT64_TYPES.has(t);
+}
+
 const INT64_TYPE_RE = /^(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|uintptr_t)$/;
 const SIGNED32_TYPE_RE = /^(?:int|int32_t|int32|__int32)$/;
 const UNSIGNED32_TYPE_RE = /^(?:unsigned\s+int|uint32_t|uint32|unsigned\s+__int32)$/;
@@ -2132,7 +2150,7 @@ function rewriteDwarfStructs(recs, options = {}) {
   const addrTaken = new Set();
   for (const idx of bodyIndices) {
     const code = recs[idx].code;
-    for (const m of code.matchAll(/&\s*([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+    for (const m of code.matchAll(/(?<!&)&(?!&)[\s(]*([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
       addrTaken.add(m[1]);
     }
   }
@@ -2595,7 +2613,11 @@ function rewriteDwarfStructs(recs, options = {}) {
       } else if (rhsUnwrapped === '0' || rhsUnwrapped === '0ULL' || rhsUnwrapped === 'NULL') {
         newInit = 'NULL';
       } else {
-        newInit = `(${typeStr})(uintptr_t)(${ld.decl.init})`;
+        const initTrim = ld.decl.init.trim();
+        const rhsType = varTypes.get(initTrim) ?? '';
+        newInit = isSafeStructCastSource(rhsType)
+          ? `(${typeStr})${initTrim}`
+          : `(${typeStr})(uintptr_t)(${ld.decl.init})`;
       }
       setCode(svInfo.declIdx, `${typeStr}${svName} = ${newInit};`);
     } else {
@@ -2612,6 +2634,23 @@ function rewriteDwarfStructs(recs, options = {}) {
     setCode(idx, code);
   }
 
+  // When a local variable is retyped to a struct pointer (e.g., `struct Point *v1;`),
+  // strip redundant `(uintptr_t)` / `(intptr_t)` on direct void*-returning allocator
+  // assignments (`v1 = (uintptr_t)malloc(8);` -> `v1 = malloc(8);`) so GCC-14 C11
+  // `-Werror=int-conversion` never rejects integer-to-pointer assignment.
+  for (const idx of bodyIndices) {
+    const code = outRecs[idx].code;
+    const am = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*\(\s*(?:uintptr_t|intptr_t)\s*\)\s*((?:malloc|calloc|realloc|aligned_alloc)\s*\([\s\S]+\));\s*$/.exec(code);
+    if (!am) continue;
+    const callExpr = am[2];
+    const lp = callExpr.indexOf('(');
+    if (lp < 0 || matchParen(callExpr, lp) !== callExpr.length - 1) continue;
+    const svInfo = structVars.get(am[1]);
+    if (svInfo && !svInfo.isValue && !inferredParamAliases.has(am[1])) {
+      setCode(idx, `${am[1]} = ${callExpr};`);
+    }
+  }
+
   for (const [name, ld] of localDecls) {
     if (structVars.has(name) || !ld.decl.init || ld.decl.isMultiDecl) continue;
     if (!INT64_TYPE_RE.test(ld.decl.type)) continue;
@@ -2625,8 +2664,8 @@ function rewriteDwarfStructs(recs, options = {}) {
     const aliasRecs = [];
     const bodyIndent = outRecs[bodyIndices[0]]?.indent || 1;
     for (const [pName, al] of inferredParamAliases) {
-      const isVoidP = al.origType.trim().endsWith('*');
-      const initExpr = isVoidP ? `(${al.def.name} *)${pName}` : `(${al.def.name} *)(uintptr_t)${pName}`;
+      const needUptr = !isSafeStructCastSource(al.origType);
+      const initExpr = needUptr ? `(${al.def.name} *)(uintptr_t)${pName}` : `(${al.def.name} *)${pName}`;
       aliasRecs.push({
         src: null,
         indent: bodyIndent,
@@ -2977,7 +3016,7 @@ export function rewritePointers(recs, options = {}) {
       existingPtrs.set(d.name, { elem: elemType(d.type), isConst: /^const\s+/.test(d.type), isArray: true });
     } else if (d.kind === 'ptr') {
       const base = d.type.slice(0, -1).trim();
-      existingPtrs.set(d.name, { elem: elemType(base), isConst: /^const\s+/.test(base), isArray: false });
+      existingPtrs.set(d.name, { elem: elemType(base), isConst: /^const\s+/.test(base), isArray: false, declIdx: idx });
     } else if (INT64_TYPE_RE.test(d.type)) {
       // Never touch synthetic stack pointer or hex runtime helpers
       if (d.name === 'sp' || d.name.startsWith('__hex_')) continue;
@@ -2990,7 +3029,7 @@ export function rewritePointers(recs, options = {}) {
   // Disqualify any candidate whose address is taken (`&X`)
   const disqualified = new Set();
   for (const [name] of candidates) {
-    const addrOfRe = varRe('addrOf', name, (e) => new RegExp(String.raw`&\s*${e}\b`));
+    const addrOfRe = varRe('addrOf', name, (e) => new RegExp(String.raw`(?<!&)&(?!&)[\s(]*${e}\b`));
     for (const idx of bodyIndices) {
       const c = recs[idx].code;
       if (c.includes('&') && c.includes(name) && addrOfRe.test(c)) {
@@ -4745,23 +4784,30 @@ export function rewritePointers(recs, options = {}) {
     const structCands = [];
     const seenStructCand = new Set();
     for (const [name, cand] of candidates) {
+      if (isReexec && cand.isParam) continue;
       if (promoted.has(name) || addrTakenSetCheck(outRecs, bodyIndices, name)) continue;
       if (name === 'sp' || name === 'stack_buf' || name.startsWith('__hex_')) continue;
       seenStructCand.add(name);
       structCands.push({ name, isParam: cand.isParam, declIdx: cand.declIdx, isVoidPtr: false });
     }
-    for (const p of sig.params) {
-      if (seenStructCand.has(p.name) || promoted.has(p.name)) continue;
-      if (!INT64_TYPE_RE.test(p.type)) continue;
-      if (addrTakenSetCheck(outRecs, bodyIndices, p.name)) continue;
-      seenStructCand.add(p.name);
-      structCands.push({ name: p.name, isParam: true, declIdx: -1, isVoidPtr: false });
+    if (!isReexec) {
+      for (const p of sig.params) {
+        if (seenStructCand.has(p.name) || promoted.has(p.name)) continue;
+        if (!INT64_TYPE_RE.test(p.type)) continue;
+        if (addrTakenSetCheck(outRecs, bodyIndices, p.name)) continue;
+        seenStructCand.add(p.name);
+        structCands.push({ name: p.name, isParam: true, declIdx: -1, isVoidPtr: false });
+      }
     }
     for (const [name, ex] of existingPtrs) {
       if (seenStructCand.has(name)) continue;
+      const isParam = sig.params.some((p) => p.name === name);
+      if (isReexec && isParam) continue;
       if (ex.elem === 'void' && !ex.isConst && !ex.isArray) {
+        const declIdx = typeof ex.declIdx === 'number' ? ex.declIdx : -1;
+        if (!isParam && declIdx < 0) continue;
         seenStructCand.add(name);
-        structCands.push({ name, isParam: sig.params.some((p) => p.name === name), declIdx: -1, isVoidPtr: true });
+        structCands.push({ name, isParam, declIdx, isVoidPtr: true });
       }
     }
     for (const sc of structCands) {
@@ -4834,7 +4880,9 @@ export function rewritePointers(recs, options = {}) {
         }
         setRecCode(rIdx, cur);
       }
-      const initExpr = sc.isVoidPtr ? `(${layout.structName} *)${sc.name}` : `(${layout.structName} *)(uintptr_t)${sc.name}`;
+      const origType = varTypes.get(sc.name) ?? (sc.isVoidPtr ? 'void *' : '');
+      const needUptr = isReexec && !isSafeStructCastSource(origType);
+      const initExpr = needUptr ? `(${layout.structName} *)(uintptr_t)${sc.name}` : `(${layout.structName} *)${sc.name}`;
       const insertAt = sc.declIdx >= 0 ? sc.declIdx + 1 : openIdx + 1;
       pendingDeclInserts.push({
         insertAt,
@@ -5173,7 +5221,7 @@ function rewriteLibcArgsInLine(code, promoted, varTypes) {
 }
 
 function addrTakenSetCheck(recs, bodyIndices, name) {
-  const re = new RegExp(String.raw`&\s*${escapeRe(name)}\b`);
+  const re = new RegExp(String.raw`(?<!&)&(?!&)[\s(]*${escapeRe(name)}\b`);
   for (const idx of bodyIndices) {
     const c = recs[idx]?.code || '';
     if (c.includes('&') && c.includes(name) && re.test(c)) return true;
@@ -5414,7 +5462,7 @@ export function inferParamStructsOnLines(lines, options = {}) {
     if (!isInt64 && !isVoidPtr) continue;
     if (seenNames.has(p.name)) continue;
     seenNames.add(p.name);
-    segments.push({ name: p.name, defIdx: openIdx, endIdx: closeIdx, isParam: true, isVoidPtr, isArray: false, indent: 1 });
+    segments.push({ name: p.name, defIdx: openIdx, endIdx: closeIdx, isParam: true, isVoidPtr, isArray: false, origType: p.type, indent: 1 });
   }
 
   // Discover eligible local declarations
@@ -5447,6 +5495,7 @@ export function inferParamStructsOnLines(lines, options = {}) {
         isParam: false,
         isVoidPtr: false,
         isArray: true,
+        origType: `${lc.decl.type} *`,
         indent: getLineIndent(lc.declIdx),
       });
       continue;
@@ -5454,7 +5503,7 @@ export function inferParamStructsOnLines(lines, options = {}) {
 
     // Collect all lines that modify X (assignments, compound assigns, ++/--)
     const anyModRe = new RegExp(`(?:^\\s*${escX}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)|(?:\\+\\+|--)\\s*${escX}\\b|\\b${escX}\\s*(?:\\+\\+|--))`);
-    const addrRe = new RegExp(`&\\s*${escX}\\b(?!\\s*\\[)`);
+    const addrRe = new RegExp(`(?<!&)&(?!&)[\\s(]*${escX}\\b(?!\\s*\\[)`);
     const modLines = [];
     if (lc.decl.init != null && !ZERO_INIT_RE.test(lc.decl.init.trim())) {
       modLines.push(lc.declIdx);
@@ -5485,6 +5534,7 @@ export function inferParamStructsOnLines(lines, options = {}) {
         isParam: false,
         isVoidPtr: lc.isVoidPtr,
         isArray: false,
+        origType: lc.decl.type,
         indent: getLineIndent(defIdx),
       });
     }
@@ -5502,7 +5552,7 @@ export function inferParamStructsOnLines(lines, options = {}) {
 
     if (cand.isParam) {
       const reassignRe = new RegExp(`^\\s*${escX}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)`);
-      const addrRe = new RegExp(`&\\s*${escX}\\b`);
+      const addrRe = new RegExp(`(?<!&)&(?!&)[\\s(]*${escX}\\b`);
       const incDecRe = new RegExp(`(?:\\+\\+|--)\\s*${escX}\\b|\\b${escX}\\s*(?:\\+\\+|--)`);
       let unsafe = false;
       for (let i = openIdx + 1; i < closeIdx; i++) {
@@ -5584,7 +5634,8 @@ export function inferParamStructsOnLines(lines, options = {}) {
       outLines[li] = setText(outLines[li], t);
     }
 
-    const initExpr = cand.isVoidPtr ? `(${layout.structName} *)${X}` : `(${layout.structName} *)(uintptr_t)${X}`;
+    const needUptr = !isSafeStructCastSource(cand.origType);
+    const initExpr = needUptr ? `(${layout.structName} *)(uintptr_t)${X}` : `(${layout.structName} *)${X}`;
     insertions.push({
       afterIdx: cand.defIdx,
       line: makeLine(`${layout.structName} *${aliasName} = ${initExpr};`, cand.indent, 'decl'),

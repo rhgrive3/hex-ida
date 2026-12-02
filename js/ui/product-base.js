@@ -2,10 +2,12 @@ import { regionContainingAddress } from '../binary/region-lookup.js';
 import { ProductRouter, createChildTaskScope } from './router.js';
 import {
   ROUTES, PRIMARY_NAV, EXPLORER_SCOPES, FUNCTION_TABS, createActionRegistry,
+  primaryNavOwner,
 } from './registry.js';
 import {
   h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge,
-  tabs, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs } from './primitives.js';
+  tabs, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs, focusRouteHostSoon } from './primitives.js';
+import { icon as uiIcon } from './icons.js';
 import { renderSecondaryRoute } from './secondary.js';
 import * as formatMod from '../format.js';
 import { pick, t, isJa as i18nIsJa, lang as i18nLang } from '../i18n.js';
@@ -343,10 +345,86 @@ export function openAddressTarget(app, router, rawAddr, { preferTab } = {}) {
   if (isExec && isFunctionStart(app, big)) {
     const verified = app?.validatedFunctionRange?.(big);
     if (!verified || verified.ok) {
-      const tab = preferTab || app?.uiResume?.lastFunctionTab || 'overview';
-      const safeTab = FUNCTION_TABS.some((t) => t.id === tab) ? tab : 'overview';
+      const tab = preferTab || app?.uiResume?.lastFunctionTab || 'pseudocode';
+      const safeTab = FUNCTION_TABS.some((t) => t.id === tab) ? tab : 'pseudocode';
       return router.navigate('/function/' + big.toString() + '/' + safeTab);
     }
+  }
+  return router.navigate('/code/' + big.toString());
+}
+
+export function openAddressInPseudocode(app, router, rawAddr, { functionStart = null } = {}) {
+  if (rawAddr == null || !router) return false;
+  let big;
+  try { big = BigInt(rawAddr); } catch { return false; }
+  const regions = app?.store?.get?.('regions') || [];
+  const region = regionContainingAddress(regions, big);
+  const isExec = !region || !!region.exec;
+  if (isExec) {
+    let fnStart = safeBigInt(functionStart);
+    if (fnStart == null) {
+      try {
+        const sym = app?.symbols;
+        const found = sym?.functionAt?.(big)?.start ?? sym?.functionStartAt?.(big) ?? null;
+        fnStart = safeBigInt(found);
+      } catch { fnStart = null; }
+    }
+    if (fnStart == null && isFunctionStart(app, big)) fnStart = big;
+    if (fnStart != null) {
+      const verified = app?.validatedFunctionRange?.(fnStart);
+      if (!verified || verified.ok) {
+        setSyncAddress(app, fnStart, big);
+        const query = big !== fnStart ? ('?addr=' + big.toString()) : '';
+        return router.navigate('/function/' + fnStart.toString() + '/pseudocode' + query);
+      }
+    }
+  }
+  return router.navigate('/code/' + big.toString());
+}
+
+export async function openDataOrXrefTarget(app, router, rawAddr, { region = null, label = '' } = {}) {
+  if (rawAddr == null || !router) return false;
+  let big;
+  try { big = BigInt(rawAddr); } catch { return false; }
+  let rows = [];
+  let hasMore = false;
+  try {
+    const api = app?.analysisQueries;
+    if (api && typeof api.snapshot === 'function' && typeof api.xrefs === 'function') {
+      const snapshot = await api.snapshot();
+      const page = await api.xrefs(snapshot, big, { offset: 0, limit: 2 });
+      if (Array.isArray(page?.value)) rows = page.value;
+      if (page?.page?.next != null || (typeof page?.page?.total === 'number' && page.page.total > 1)) hasMore = true;
+    } else if (app?.program) {
+      const refs = app.program.refSitesTo?.(big, 1n, 2) || [];
+      const calls = app.program.callSitesTo?.(big, 2) || [];
+      rows = [
+        ...Array.from(refs).map((x) => ({ site: x.site, caller: x.caller ?? null })),
+        ...Array.from(calls).map((x) => ({ site: x.site, caller: x.caller ?? null })),
+      ];
+    }
+  } catch { rows = []; }
+
+  if (rows.length === 1 && !hasMore) {
+    const site = safeBigInt(rows[0]?.site ?? rows[0]?.addr ?? rows[0]?.address);
+    if (site != null) {
+      const callerStart = safeBigInt(rows[0]?.caller);
+      return openAddressInPseudocode(app, router, site, { functionStart: callerStart });
+    }
+  }
+  if (rows.length >= 2 || hasMore) {
+    return requireFile(app, () => showXrefs(app, big));
+  }
+  if (typeof document !== 'undefined') {
+    try {
+      toast(text(
+        label ? `「${String(label).slice(0, 32)}」への参照元が見つからないため、データ番地を開きます。` : '参照元が見つからないため、データ番地を開きます。',
+        'No code references found; opening data address.',
+      ));
+    } catch { /* ignore headless */ }
+  }
+  if (region && typeof app?.goToStringAddress === 'function') {
+    try { app.goToStringAddress(region, big); } catch { /* ignore */ }
   }
   return router.navigate('/code/' + big.toString());
 }
@@ -649,7 +727,7 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
   const render = () => {
     const steps = missionSteps(app);
     const doneCount = steps.filter((x) => x.done).length;
-    const heading = h('h3', 'ui-quickstart-heading', text(`ミッション ${doneCount} / ${steps.length}`, `Mission ${doneCount} / ${steps.length}`));
+    const heading = h('h3', 'ui-quickstart-heading', text(`進捗 ${doneCount} / ${steps.length}`, `Progress ${doneCount} / ${steps.length}`));
     const list = h('ol', 'ui-mission-steps');
     const next = steps.find((x) => !x.done) || null;
     const fn = missionFunction(app);
@@ -776,19 +854,25 @@ export function buildInitialLandingCard(app, router, { onDismiss = null } = {}) 
   const fnCount = Number(app?.symbols?.functionCount ?? app?.symbols?.funcs?.length ?? 0);
   const subtitleParts = [
     fnCount > 0 ? text(`関数 ${fnCount.toLocaleString()} 件`, `${fnCount.toLocaleString()} functions`) : null,
-    text('まずは気になる目的やクラス・関数から選んで解析を始められます。', 'Pick a goal, class, or frequently called function to get started.'),
   ].filter(Boolean);
-  const c = card(tText('quickstart.title', { name: fileName }, `${fileName} — クイックスタート`, `${fileName} — Quick Start`), {
+  const c = card(tText('quickstart.title', { name: fileName }, fileName, fileName), {
     subtitle: subtitleParts.join(' · '),
     className: 'ui-quickstart-card',
   });
   if (typeof onDismiss === 'function') {
-    const dismissBtn = uiButton(tText('quickstart.dismiss', null, '閉じる', 'Dismiss'), {
-      cls: 'ui-secondary-action ui-quickstart-dismiss',
+    /* A corner close control, like every other dismissible surface. As a full
+       button at the top of the body it read as the card's first action. */
+    const dismissBtn = uiButton(null, {
+      cls: 'ui-icon-button ui-quickstart-dismiss',
       ariaLabel: tText('quickstart.dismissAria', null, 'クイックスタートを閉じる', 'Dismiss quick start'),
       onClick: onDismiss,
     });
-    c.body.append(dismissBtn);
+    dismissBtn.title = tText('quickstart.dismiss', null, '閉じる', 'Dismiss');
+    const closeGlyph = uiIcon('close', { size: 18 });
+    if (closeGlyph) dismissBtn.append(closeGlyph);
+    else dismissBtn.textContent = '×';
+    c.root.classList.add('has-dismiss');
+    c.root.append(dismissBtn);
   }
 
   const goalsWrap = h('div', 'ui-quickstart-section ui-quickstart-goals');
@@ -971,10 +1055,10 @@ function runInvestigation(app, query) {
 }
 
 function renderInvestigate(app, router, route = null, routeContext = {}) {
-  const s = screen(text('何を知りたい？', 'What do you want to know?'), {
+  const s = screen(text('調査', 'Investigate'), {
     id: 'investigate',
-    subtitle: text('探したい処理や値を入力すると、候補関数を自動で絞り込みます。',
-      'Enter what you want to find to rank candidate routines automatically.'),
+    subtitle: text('処理や値の説明から、候補関数を順位付けします。',
+      'Rank candidate routines from a description of the behavior or value.'),
   });
   const hero = card(null, { className: 'ui-investigate-hero' });
   const form = h('form', 'ui-goal-form');
@@ -1015,7 +1099,7 @@ for (const preset of [
   }));
 }
 if (isTruncatedWithoutFunctions(app)) hero.body.append(buildTruncatedGoalWarning());
-hero.body.append(suggestions, sectionTitle(text('よくある目的', 'Common goals')), commonGoals);
+hero.body.append(suggestions, sectionTitle(text('よく使う調査', 'Common searches')), commonGoals);
 let disposed = false;
 if (!app.store?.get?.('fileInfo')) {
   s.body.append(emptyState(
@@ -1092,9 +1176,9 @@ if (app.store?.get?.('fileInfo')) {
   s.body.append(missionCard.root);
 }
 
-  const overview = card(text('自動で分かったこと', 'Automatic overview'), {
-    subtitle: text('ファイル全体の地図を作り、候補・根拠・未確認点をまとめます。',
-      'Build a map of the binary and summarize candidates, evidence and unknowns.'),
+  const overview = card(text('自動解析', 'Auto analysis'), {
+    subtitle: text('バイナリ全体を走査し、候補・根拠・未確認点を集計します。',
+      'Scans the whole binary and tallies candidates, evidence and unknowns.'),
   });
   overview.body.append(uiButton(text('概要を更新する', 'Refresh overview'), {
     cls: 'ui-secondary-action', onClick: () => requireFile(app, () => app.openOverview()),
@@ -1849,8 +1933,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const scope = EXPLORER_SCOPES.some((x) => x.id === normalizedScope) ? normalizedScope : 'functions';
   const s = screen(text('索引', 'Explorer'), {
     id: 'explorer',
-    subtitle: text('関数・文字列・型・データ・外部API・セクションを、ここでまとめて探せます。',
-      'Browse functions, strings, types, data, external APIs and sections with one search.'),
+    subtitle: text('関数・文字列・型・データ・外部API・セクション',
+      'Functions, strings, types, data, external APIs and sections'),
   });
   const controls = h('div', 'ui-explorer-controls');
   const scopes = tabs(EXPLORER_SCOPES, scope, (id) => router.navigate('/explorer/' + id + (search.value.trim() ? '?q=' + encodeURIComponent(search.value.trim()) : '')), { panelId: 'ui-explorer-panel', label: text('索引の種類', 'Explorer categories') });
@@ -2290,15 +2374,6 @@ function renderExplorer(app, router, route, routeContext = {}) {
       showRows(items, (item) => listRow({ title: item.name, subtitle: addressText(item.addr), meta: String(item.size) + ' bytes', onClick: () => { app.selectRegion(item.region, { silent: true }); router.navigate('/code/' + BigInt(item.addr).toString()); } }), text('表示できるセクションがありません。', 'No sections are available.'));
       return;
     }
-    if (scope === 'external') {
-      const items = externalItems(app, q);
-      showRows(items, (item) => listRow({
-        title: item.name,
-        subtitle: item.addr != null ? addressText(item.addr) : (item.kind === 'dylib' ? text('外部ライブラリ', 'Dynamic library') : text('外部シンボル', 'External symbol')),
-        onClick: item.addr != null ? () => router.navigate('/code/' + BigInt(item.addr).toString()) : null,
-      }), text('外部ライブラリ情報がありません。', 'No external library information is available.'));
-      return;
-    }
     const makeAddrRowAction = (rawAddr, label) => {
       if (rawAddr == null) return null;
       let big;
@@ -2320,6 +2395,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
       wrap.append(xrefBtn, star);
       return wrap;
     };
+    if (scope === 'external') {
+      const items = externalItems(app, q);
+      showRows(items, (item) => listRow({
+        title: item.name,
+        subtitle: item.addr != null ? addressText(item.addr) : (item.kind === 'dylib' ? text('外部ライブラリ', 'Dynamic library') : text('外部シンボル', 'External symbol')),
+        action: item.addr != null ? makeAddrRowAction(item.addr, item.name) : null,
+        onClick: item.addr != null ? () => { void openDataOrXrefTarget(app, router, item.addr, { label: item.name }); } : null,
+      }), text('外部ライブラリ情報がありません。', 'No external library information is available.'));
+      return;
+    }
     if (scope === 'strings') {
       virtual?.dispose(); virtual = null;
       content.replaceChildren(loadingState(text('文字列を集めています…', 'Collecting strings…')));
@@ -2330,7 +2415,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           title: item.text,
           subtitle: addressText(item.addr),
           action: makeAddrRowAction(item.addr, bookmarkLabel(app, item.addr)),
-          onClick: () => { app.goToStringAddress(item.region, item.addr); router.navigate('/code/' + BigInt(item.addr).toString()); },
+          onClick: () => { void openDataOrXrefTarget(app, router, item.addr, { region: item.region, label: item.text }); },
         }), text('文字列が見つかりません。', 'No strings were found.'));
       } catch (err) {
         if (err?.name !== 'AbortError' && current()) { virtual?.dispose(); virtual = null; content.replaceChildren(errorState(text('文字列を表示できません', 'Could not show strings'), String(err && err.message || err))); }
@@ -2370,7 +2455,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
         subtitle: item.addr != null ? addressText(item.addr) + (item.region ? ' · ' + item.region : '') : '',
         meta: item.meta || '',
         action: item.addr != null ? makeAddrRowAction(item.addr, item.name || bookmarkLabel(app, item.addr)) : null,
-        onClick: item.addr != null ? () => router.navigate('/code/' + BigInt(item.addr).toString()) : () => requireFile(app, () => showGlobals(app)),
+        onClick: item.addr != null ? () => { void openDataOrXrefTarget(app, router, item.addr, { label: item.name }); } : () => requireFile(app, () => showGlobals(app)),
       }), text('データ構造・グローバル変数情報がありません。', 'No data structures or global variables found.'));
       return;
     }
@@ -2656,7 +2741,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       { label: text('名前を付ける', 'Rename'), action: () => showRename(app, addr) },
       { label: text('メモを書く', 'Comment'), action: () => showComment(app, addr) },
       { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app, addr)) },
-      { label: text('アセンブリへ', 'Open assembly'), action: () => router.navigate('/code/' + addr.toString()) },
+      { label: text('参照元を見る (Xrefs)', 'Show cross-references (Xrefs)'), action: () => requireFile(app, () => showXrefs(app, addr)) },
+      { label: text('逆アセンブル', 'Disassembly'), action: () => router.navigate('/code/' + addr.toString()) },
     ], r.left + r.width / 2, r.bottom + 4);
   } }));
   const s = screen(functionName(app, addr), { id: 'function', subtitle: addressText(addr), actions });
@@ -2925,7 +3011,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const insnCount = res.instructions || res.model?.instructions?.length || 0;
     const fnSize = res.size || (res.model?.end != null && res.model?.start != null ? Number(res.model.end - res.model.start) : 0);
     facts.body.append(listRow({ title: text('命令数', 'Instructions'), meta: String(insnCount) }));
-    facts.body.append(listRow({ title: text('ブロック数', 'Basic blocks'), meta: formatBlockCount(res.model?.blocks?.length || 0, { instructions: insnCount, size: fnSize }) }));
+    facts.body.append(listRow({ title: text('ブロック数', 'Basic blocks'), meta: formatBlockCount((res.model?.basicBlocks || res.model?.blocks)?.length || 0, { instructions: insnCount, size: fnSize }) }));
     facts.body.append(listRow({ title: text('アドレス', 'Address'), meta: addressText(addr), mono: true }));
     facts.body.append(listRow({ title: text('アーキテクチャ', 'Architecture'), meta: architectureOf(app) }));
     grid.append(facts.root);
@@ -3001,14 +3087,14 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       grid.append(recoveredCard.root);
     }
-    const next = card(text('次に見る', 'Next steps'));
+    const next = card(text('関連ビュー', 'Related views'));
     for (const [dest, label] of [
-      ['/function/' + addr.toString() + '/pseudocode', text('疑似Cで読む', 'Read pseudocode')],
-      ['/code/' + addr.toString(), text('アセンブリへ', 'Open assembly')],
-      ['/function/' + addr.toString() + '/flow', text('分岐とループを見る', 'Inspect branches and loops')],
-      ['/function/' + addr.toString() + '/calls', text('呼び出し', 'Call graph')],
-      ['/function/' + addr.toString() + '/evidence', text('なぜそう言えるか', 'Review evidence')],
-      ['/function/' + addr.toString() + '/runtime', text('実行して確かめる', 'Verify at runtime')],
+      ['/function/' + addr.toString() + '/pseudocode', text('疑似C', 'Pseudo-C')],
+      ['/code/' + addr.toString(), text('逆アセンブル', 'Disassembly')],
+      ['/function/' + addr.toString() + '/flow', text('制御フロー', 'Control flow')],
+      ['/function/' + addr.toString() + '/calls', text('呼び出し関係', 'Call graph')],
+      ['/function/' + addr.toString() + '/evidence', text('根拠', 'Evidence')],
+      ['/function/' + addr.toString() + '/runtime', text('実行時検証', 'Runtime verification')],
     ]) next.body.append(listRow({ title: label, onClick: () => router.navigate(dest) }));
     grid.append(next.root);
     content.replaceChildren(grid);
@@ -3404,6 +3490,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       cleanToggle,
       notesToggle,
       findBtn,
+      uiButton(text('参照元', 'Xrefs'), { cls: 'ui-secondary-action', onClick: () => requireFile(app, () => showXrefs(app, addr)) }),
       asmBtn,
       hlBadge,
     );
@@ -3610,7 +3697,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         asmBtn.title = text('選んだ行のアセンブリへ (Space)', 'Open the selected line in assembly (Space)');
         // One row of actions; display toggles (Wrap / Clean View / type
         // definitions) are grouped in the provenance view's "View" menu.
-        const extraToolbarActions = [copyBtn, findBtn, asmBtn];
+        const xrefsBtn = uiButton(text('参照元', 'Xrefs'), { cls: 'ui-secondary-action', onClick: () => requireFile(app, () => showXrefs(app, addr)) });
+        xrefsBtn.title = text('この関数の参照元を見る (X)', 'Show cross-references to this function (X)');
+        const extraToolbarActions = [copyBtn, findBtn, xrefsBtn, asmBtn];
 
         // Real strings for addresses like `(const char *)0x3B8` (only bytes from read-only data).
         let stringAt = null;
@@ -4035,7 +4124,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             title: item.addr != null ? functionName(app, target) : bookmarkLabel(app, target),
             subtitle: addressText(target),
             meta: item.count > 1 ? `×${item.count}` : '',
-            onClick: () => (item.addr != null ? openAddressTarget(app, router, target) : router.navigate('/code/' + target.toString())),
+            onClick: () => (item.addr != null ? openAddressTarget(app, router, target) : openAddressInPseudocode(app, router, target)),
           }));
         }
         callersCard.body.append(list);
@@ -4871,13 +4960,27 @@ function installAddressBar(app, router, addrbar) {
   pseudo.hidden = true;
   pseudo.title = text('現在の関数を疑似Cで開く (Space)', 'Open current function as pseudocode (Space)');
 
+  const addrXrefs = uiButton(text('参照元', 'Xrefs'), {
+    cls: 'addr-xrefs',
+    ariaLabel: text('このアドレスへの参照元を見る', 'Show cross-references to this address'),
+    onClick: () => requireFile(app, () => {
+      if (curAddr == null) {
+        toast(text('対象のアドレスが選択されていません。', 'No target address selected.'));
+        return;
+      }
+      showXrefs(app, BigInt(curAddr));
+    }),
+  });
+  addrXrefs.hidden = true;
+  addrXrefs.title = text('このアドレスへの参照元を見る (X)', 'Show cross-references to this address (X)');
+
   const search = uiButton(text('バイト検索', 'Find bytes'), {
     cls: 'addr-search',
     ariaLabel: text('命令・バイト列・数値を検索（コード内）', 'Search instructions, bytes, or numbers in code'),
     onClick: () => requireFile(app, () => showSearchPanel(app)),
   });
   search.title = text('命令・バイト列・数値を検索（コード内）', 'Search instructions, bytes, or numbers in code');
-  addrbar.append(pseudo, search);
+  addrbar.append(pseudo, addrXrefs, search);
 
   const refreshLanguage = () => {
     const jumpLabel = text('アドレスへジャンプ', 'Jump to address');
@@ -4890,6 +4993,10 @@ function installAddressBar(app, router, addrbar) {
     pseudo.textContent = text('疑似C', 'Pseudo-C');
     pseudo.setAttribute('aria-label', pseudoTitle);
     pseudo.title = pseudoTitle;
+    const xrefTitle = text('このアドレスへの参照元を見る (X)', 'Show cross-references to this address (X)');
+    addrXrefs.textContent = text('参照元', 'Xrefs');
+    addrXrefs.setAttribute('aria-label', xrefTitle);
+    addrXrefs.title = xrefTitle;
     const searchTitle = text('命令・バイト列・数値を検索（コード内）', 'Search instructions, bytes, or numbers in code');
     search.textContent = text('バイト検索', 'Find bytes');
     search.setAttribute('aria-label', searchTitle);
@@ -4920,6 +5027,7 @@ function installAddressBar(app, router, addrbar) {
     }
     fnStart = start;
     syncAddrStar();
+    addrXrefs.hidden = curAddr == null;
     if (start == null) { fn.hidden = true; pseudo.hidden = true; return; }
     const offset = BigInt(addr) - BigInt(start);
     fn.textContent = functionName(app, start) + (offset > 0n ? '+0x' + offset.toString(16).toUpperCase() : '');
@@ -4951,6 +5059,7 @@ function installAddressBar(app, router, addrbar) {
     fn.remove();
     star.remove();
     pseudo.remove();
+    addrXrefs.remove();
     search.remove();
   };
   return { refreshLanguage, destroy };
@@ -5908,7 +6017,7 @@ export function installProductUI(app) {
       }
       appRoot.classList.toggle('ui-code-route', route.route.id === 'code');
       appRoot.classList.toggle('ui-screen-route', route.route.id !== 'code');
-      const activeNavId = route.route.id === 'finding' ? 'results' : route.route.id;
+      const activeNavId = primaryNavOwner(route.route.id);
       for (const b of nav.querySelectorAll('[data-route-id]')) b.setAttribute('aria-current', b.dataset.routeId === activeNavId ? 'page' : 'false');
       if (route.route.id === 'code') {
         updateScreenTitle(null);
@@ -5968,7 +6077,7 @@ export function installProductUI(app) {
       routeHost.append(view.root);
       updateScreenTitle(view.root);
       syncRouteNavigation(app, router, route, routeContext);
-      requestAnimationFrame(() => routeHost.focus({ preventScroll: true }));
+      focusRouteHostSoon(routeHost);
       const originalGet = view.getState;
       return {
         ...view,
@@ -6037,6 +6146,12 @@ export function installProductUI(app) {
       if (options?.history !== false && !routingCodeAddress && router.current && addressIsMapped(app, addr)) {
         try {
           const targetBig = BigInt(addr);
+          if (options?.preferPseudocode) {
+            if (openAddressInPseudocode(app, router, targetBig, { functionStart: options.functionStart ?? null })) {
+              if (options?.announce) this.flash?.(targetBig);
+              return true;
+            }
+          }
           if (router.navigate('/code/' + targetBig.toString(), { forcePush: true })) {
             if (options?.announce) this.flash?.(targetBig);
             return true;
@@ -6070,7 +6185,11 @@ export function installProductUI(app) {
 
   for (const item of PRIMARY_NAV) {
     const navLabel = !ja() && item.labelEn ? item.labelEn : item.label;
-    const b = uiButton(item.icon + '\n' + navLabel, { cls: 'ui-nav-item', onClick: () => router.navigate(item.route) });
+    const b = uiButton(null, { cls: 'ui-nav-item', onClick: () => router.navigate(item.route) });
+    const glyph = uiIcon(item.routeId, { size: 20, cls: 'ui-nav-icon' });
+    if (glyph) b.append(glyph);
+    else b.append(h('span', 'ui-nav-icon', item.icon));
+    b.append(h('span', 'ui-nav-label', navLabel));
     b.dataset.routeId = item.routeId;
     nav.append(b);
   }

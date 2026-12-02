@@ -1160,7 +1160,7 @@ struct OptState {
         if (k + 1u < c.n && c.p[k + 1u] == '&') { ++k; continue; }
         if (k > 0u && c.p[k - 1u] == '&') continue;
         uint32_t j = k + 1u;
-        while (j < c.n && is_ws(c.p[j])) ++j;
+        while (j < c.n && (is_ws(c.p[j]) || c.p[j] == '(')) ++j;
         if (j < c.n && is_ident_start(c.p[j])) {
           uint32_t s = j;
           ++j;
@@ -2457,7 +2457,7 @@ struct OptState {
     if (ctx.over_budget_step(body.len) || ctx.check_oom()) return false;
     AVec<uint32_t> ss{};
     collect_stmt_idxs(ss);
-    if (ctx.check_oom() || ss.len < 2u) return false;
+    if (ctx.check_oom() || ss.len == 0u) return false;
 
     // O(N) precomputation of read_set and addr_taken across the entire function body
     StrSet read_set{};
@@ -2474,21 +2474,77 @@ struct OptState {
         }
         continue;
       }
-      AssignPair a = c_parse_assign(r.code);
-      if (a.valid) {
-        if (!add_read_idents_to_set(a.rhs, read_set)) return false;
-      } else {
-        if (!add_read_idents_to_set(r.code, read_set)) return false;
+      if (is_simple_stmt(r)) {
+        AssignPair a = c_parse_assign(r.code);
+        if (a.valid) {
+          if (!add_read_idents_to_set(a.rhs, read_set)) return false;
+          continue;
+        }
+      } else if (r.code.n >= 2u && r.code.p[0] == '{' && r.code.p[r.code.n - 1u] == '}') {
+        Str inner = r.code.slice(1u, r.code.n - 1u);
+        if (inner.find_char('{') < 0 && inner.find_char('}') < 0) {
+          uint32_t pos = 0u;
+          while (pos < inner.n) {
+            uint32_t start = pos;
+            int32_t depth = 0;
+            while (pos < inner.n) {
+              char ch = inner.p[pos];
+              if (ch == '"' || ch == '\'') {
+                char q = ch;
+                ++pos;
+                while (pos < inner.n) {
+                  if (inner.p[pos] == '\\' && pos + 1u < inner.n) { pos += 2u; continue; }
+                  if (inner.p[pos] == q) { ++pos; break; }
+                  ++pos;
+                }
+                continue;
+              }
+              if (ch == '(' || ch == '[') ++depth;
+              else if ((ch == ')' || ch == ']') && depth > 0) --depth;
+              else if (ch == ';' && depth == 0) { ++pos; break; }
+              ++pos;
+            }
+            Str sub = inner.slice(start, pos).trim();
+            if (sub.n == 0u) continue;
+            AssignPair sa = c_parse_assign(sub);
+            if (sa.valid && !starts_with_ctrl_kw(sub)) {
+              if (!add_read_idents_to_set(sa.rhs, read_set)) return false;
+            } else {
+              if (!add_read_idents_to_set(sub, read_set)) return false;
+            }
+          }
+          continue;
+        }
       }
+      if (!add_read_idents_to_set(r.code, read_set)) return false;
     }
     refresh_addr_taken();
     if (ctx.check_oom()) return false;
 
-    constexpr uint32_t kMaxLookback = 8u;
-    constexpr uint32_t kMaxForward = 16u;
     bool changed = false;
 
-    for (uint32_t c_idx = 0u; c_idx < ss.len; ++c_idx) {
+    // Pass A: Function-wide zero-read pure local store DCE (CFG-sound across loops/branches)
+    for (uint32_t i = 0u; i < ss.len; ++i) {
+      if (ctx.check_oom()) return false;
+      StyleRec& r = body[ss[i]];
+      if (r.removed()) continue;
+      if (!is_simple_stmt(r) || starts_with_ctrl_kw(r.code)) continue;
+      if (i > 0u && is_braceless_head(body[ss[i - 1u]].code)) continue;
+      if (ss[i] > 0u && is_braceless_head(body[ss[i] - 1u].code)) continue;
+      AssignPair a = c_parse_assign(r.code);
+      if (!a.valid) continue;
+      if (!is_local(a.lhs) || addr_taken(a.lhs)) continue;
+      if (read_set.has(a.lhs)) continue;
+      if (!c_is_pure_expr(a.rhs) || has_atomic_builtin_call(a.rhs)) continue;
+      r.set_removed(true);
+      changed = true;
+    }
+
+    // Pass B: Pre-call lookback + straight-line overwrite DCE
+    constexpr uint32_t kMaxLookback = 8u;
+    constexpr uint32_t kMaxForward = 16u;
+
+    for (uint32_t c_idx = 0u; ss.len >= 2u && c_idx < ss.len; ++c_idx) {
       if (ctx.check_oom()) break;
       const StyleRec& call_rec = body[ss[c_idx]];
       if (call_rec.removed() || !is_simple_stmt(call_rec) || !is_direct_call_stmt(call_rec.code)) continue;

@@ -120,7 +120,8 @@
   cursor: pointer;
 }
 .product-ui-ready .ui-chrome-back:hover { background: var(--ui-surface-2); }
-.product-ui-ready .addrbar .addr-pseudo {
+.product-ui-ready .addrbar .addr-pseudo,
+.product-ui-ready .addrbar .addr-xrefs {
   -webkit-appearance: none;
   appearance: none;
   flex: none;
@@ -137,15 +138,23 @@
   cursor: pointer;
   white-space: nowrap;
 }
+.product-ui-ready .addrbar .addr-xrefs {
+  border-color: var(--ui-border-strong, var(--ui-border));
+  background: var(--ui-surface-2);
+  color: var(--ui-ink);
+}
 .product-ui-ready .addrbar .addr-fn {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .product-ui-ready .addrbar .addr-range + .addr-pseudo { margin-left: 8px; }
+.product-ui-ready .addrbar .addr-pseudo:not([hidden]) + .addr-xrefs,
+.product-ui-ready .addrbar .addr-xrefs:not([hidden]) + .addr-search,
 .product-ui-ready .addrbar .addr-pseudo:not([hidden]) + .addr-search { margin-left: 4px; }
 @media (max-width: 899px), (pointer: coarse) {
-  .product-ui-ready .addrbar .addr-pseudo {
+  .product-ui-ready .addrbar .addr-pseudo,
+  .product-ui-ready .addrbar .addr-xrefs {
     min-height: var(--ui-touch);
     padding: 6px 12px;
   }
@@ -214,11 +223,23 @@
   border-radius: var(--ui-radius-sm);
   background: transparent;
   color: var(--ui-text-muted);
-  white-space: pre-line;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
   line-height: 1.1;
   font-size: var(--ui-font-xs);
+  font-weight: 600;
+  letter-spacing: .02em;
+  transition: background-color 140ms ease, color 140ms ease;
 }
+.product-ui-ready .ui-nav-icon { flex: 0 0 auto; width: 20px; height: 20px; display: block; }
+.product-ui-ready .ui-nav-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.product-ui-ready .ui-nav-item:hover { color: var(--ui-text); }
+.product-ui-ready .ui-nav-item:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
 .product-ui-ready .ui-nav-item[aria-current="page"] { background: var(--ui-accent-soft); color: var(--ui-accent-strong); font-weight: 700; }
+@media (prefers-reduced-motion: reduce) { .product-ui-ready .ui-nav-item { transition: none; } }
 
 @media (min-width: 900px) {
   .product-ui-ready .ui-chrome-back { order: -2; }
@@ -243,11 +264,14 @@
   }
   .product-ui-ready .ui-nav-item {
     min-height: var(--ui-touch);
-    padding-inline: 10px;
-    /* The icon and label are one line here; `nowrap` folds the newline. */
+    padding-inline: 12px 14px;
+    /* The icon and label share one line here. */
+    flex-direction: row;
+    gap: 6px;
     white-space: nowrap;
     font-size: var(--ui-font-sm);
   }
+  .product-ui-ready .ui-nav-icon { width: 18px; height: 18px; }
   .product-ui-ready .ui-route-host {
     max-width: var(--ui-content);
     width: 100%;
@@ -269,3 +293,22 @@
    selection bar's last action (解除) clear of it. */
 .product-ui-ready .selbar { padding-right: calc(76px + var(--ui-safe-right)); }
 .product-ui-ready .selbar .sel-range { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+/*
+ * Boot: index.html still carries the legacy toolbar, address bar and column
+ * headings that app.js binds before js/ux.js retires or restyles them. Painted
+ * for that first frame they produced a visible flash and a layout jump. Keep
+ * them invisible until the product shell is ready. If the shell never arrives,
+ * the delayed animation reveals them so the legacy workbench stays usable.
+ */
+html:not(.product-ui-ready) .app > .toolbar,
+html:not(.product-ui-ready) .app > .addrbar,
+html:not(.product-ui-ready) .app > .colhead,
+html:not(.product-ui-ready) .app > .statusbar,
+html:not(.product-ui-ready) .app > .nav-history,
+html:not(.product-ui-ready) .titlebar #btn-help,
+html:not(.product-ui-ready) .titlebar #btn-more {
+  visibility: hidden;
+  animation: hex-boot-reveal 0s linear 4s forwards;
+}
+@keyframes hex-boot-reveal { to { visibility: visible; } }

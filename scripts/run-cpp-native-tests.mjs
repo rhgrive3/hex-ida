@@ -270,7 +270,12 @@ async function main() {
         };
       }
 
-      const runRes = await execAsync(binPath, [], { cwd: ROOT, env: runEnv, timeoutMs });
+      let runRes;
+      try {
+        runRes = await execAsync(binPath, [], { cwd: ROOT, env: runEnv, timeoutMs });
+      } finally {
+        try { fs.rmSync(binPath, { force: true }); } catch {}
+      }
       if (runRes.error) {
         return {
           name,

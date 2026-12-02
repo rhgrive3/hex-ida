@@ -4,6 +4,7 @@
  */
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
+import { ensureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
 
 export const SCRATCH_CHUNK_MAX = 1536 * 1024;
 const WASM_SAFE_CHUNK_MAX = 1216 * 1024; // inBytes (1216 KiB) + outBytes (256 KiB) = 1472 KiB < 1536 KiB scratch
@@ -217,8 +218,7 @@ function allocWasmBuffers(ex, chunkLen, outBytes) {
   const outPtr = (inPtr + chunkLen + 15) & ~15;
   const needed = outPtr + outBytes;
   if (needed > ex.memory.buffer.byteLength) {
-    const growPages = Math.ceil((needed - ex.memory.buffer.byteLength) / 65536);
-    ex.memory.grow(growPages);
+    ensureWasmMemoryCapacity(ex.memory, needed, 'wasm-const-table-scanner');
   }
   return { inPtr, outPtr };
 }

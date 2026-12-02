@@ -286,6 +286,42 @@ void test_oom_and_invalid_args() {
   std::printf("  [PASS] OOM fail-closed + invalid-arg / C ABI boundary checks\n");
 }
 
+void test_and_u32_mask_with_dirty_scratch_arena() {
+  IrHarness h;
+  // Poison scratch arena with 0xAB so any uninitialized def_inst[] read causes
+  // an immediate OOB access (ASan crash) or wrong simplification.
+  for (uint8_t& b : h.scratch_buf) b = 0xABu;
+
+  const uint32_t b0 = h.add_block();
+  const uint32_t v_in = h.alloc_val();
+  const uint32_t v_mask_in = h.alloc_val();
+  const uint32_t v_shr = h.alloc_val();
+  const uint32_t v_mask_shr = h.alloc_val();
+  const uint32_t v_sum = h.alloc_val();
+
+  // Unknown 64-bit value masked by 0xffffffffULL MUST lower to ZEXT32, not MOV.
+  const uint32_t i_mask_in = h.add_inst(
+      b0, HEX_IR_OP_BIN, HEX_IR_BIN_AND, v_mask_in, v_in, kNone, kNone, 0xffffffffULL);
+  // 64-bit LSR by 32 already has upper 32 bits zero -> & 0xffffffffULL elides to MOV.
+  const uint32_t i_shr = h.add_inst(
+      b0, HEX_IR_OP_BIN, HEX_IR_BIN_LSR, v_shr, v_in, kNone, kNone, 32ULL);
+  const uint32_t i_mask_shr = h.add_inst(
+      b0, HEX_IR_OP_BIN, HEX_IR_BIN_AND, v_mask_shr, v_shr, kNone, kNone, 0xffffffffULL);
+  const uint32_t i_sum = h.add_inst(b0, HEX_IR_OP_BIN, HEX_IR_BIN_ADD, v_sum, v_mask_in, v_mask_shr);
+  h.add_inst(b0, HEX_IR_OP_RET, 0u, kNone, v_sum);
+  h.finalize_ssa();
+
+  OptStats stats{};
+  assert(optimize_ir(h.fn, h.scratch, 16u, &stats) == HEX_OK);
+  assert(h.fn.insts[i_mask_in].op == HEX_IR_OP_UN);
+  assert((h.fn.insts[i_mask_in].flags & 0x0fu) == HEX_IR_UN_ZEXT32);
+  assert(h.fn.insts[i_shr].op == HEX_IR_OP_BIN);
+  assert(h.fn.insts[i_mask_shr].op == HEX_IR_OP_NOP);
+  assert(h.fn.inst_ssa_arg0[i_sum] == v_mask_in);
+  assert(h.fn.inst_ssa_arg1[i_sum] == v_shr);
+  std::printf("  [PASS] 64-bit & 0xffffffff with dirty scratch arena (no uninitialized def_inst read)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -295,6 +331,7 @@ int main() {
   test_cse_cmp_immediate_and_commutativity();
   test_phi_simplification_and_dce_side_effects();
   test_oom_and_invalid_args();
+  test_and_u32_mask_with_dirty_scratch_arena();
   std::printf("test_ir_optimizer_native (ASan+UBSan): ALL PASS\n");
   return 0;
 }

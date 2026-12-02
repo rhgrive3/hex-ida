@@ -719,7 +719,9 @@ export class ProductWorkspace{
     return this.project;
   }
   snapshot(){if(!this.identity)return null;this.project=snapshotWorkspace(this.app,this.identity);this.app.project=this.project;return this.project;}
+  _isEphemeral(){return Boolean(this.app?._isEphemeralMode?.());}
   async _writeIdbPayload(key,serialized,bindingRevision=this.bindingRevision){
+    if(this._isEphemeral())return false;
     if(!this.idb||typeof this.idb.saveProject!=='function')return false;
     const revision=++this._autosaveRevision;
     try{
@@ -738,6 +740,7 @@ export class ProductWorkspace{
     }
   }
   async _performIdbAutosave(expectedRevision=null){
+    if(this._isEphemeral())return false;
     if(expectedRevision!=null&&this.bindingRevision!==expectedRevision)return false;
     if(!this.identity||!this.idb||typeof this.idb.saveProject!=='function')return false;
     const bindingRevision=expectedRevision??this.bindingRevision;
@@ -758,6 +761,7 @@ export class ProductWorkspace{
     return this._writeIdbPayload(key,serialized,bindingRevision);
   }
   autosave({immediate=false}={}){
+    if(this._isEphemeral())return false;
     if(!this.identity)return false;
     if(this.idb&&typeof this.idb.saveProject==='function'){
       this._cancelAutosaveTimer();
@@ -805,6 +809,10 @@ export class ProductWorkspace{
     }
   }
   async flushAutosave(){
+    if(this._isEphemeral()){
+      this._cancelAutosaveTimer();
+      return false;
+    }
     if(this._autosaveTimer!=null){
       this._cancelAutosaveTimer();
       if(this.idb&&typeof this.idb.saveProject==='function'&&this.identity){
@@ -842,6 +850,7 @@ export class ProductWorkspace{
   }
   _localKey(identity){return LOCAL_PREFIX+identity.hash+':'+keyOf(identity.metadata?.sliceIndex)+':'+keyOf(identity.metadata?.uuid||identity.metadata?.architecture);}
   async _loadLocal(identity){
+    if(this._isEphemeral())return null;
     const keys=[this._localKey(identity)];
     if(identity?.legacyHash && identity.legacyHash!==identity.hash){
       keys.push(this._localKey({...identity,hash:identity.legacyHash}));

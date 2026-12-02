@@ -173,7 +173,7 @@ export async function swiftUnwrapArm64ThunkBatch(codeBuf, reqs, stubRanges = [],
     } catch {
       return noteFallback('wasm_exception');
     } finally {
-      ex.hex_engine_scratch_reset();
+      try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
     }
   }
 
@@ -234,7 +234,7 @@ export async function swiftResolveVtableLabelsBatch(methods) {
     } catch {
       return noteFallback('wasm_exception');
     } finally {
-      ex.hex_engine_scratch_reset();
+      try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
     }
     cursor += n;
   }
@@ -345,7 +345,7 @@ export async function swiftInspectMetadataAccessorBatch(codeBuf, reqs) {
     } catch {
       return noteFallback('wasm_exception');
     } finally {
-      ex.hex_engine_scratch_reset();
+      try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
     }
   }
 

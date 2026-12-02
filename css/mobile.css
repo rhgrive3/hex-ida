@@ -7,7 +7,8 @@
   .product-ui-ready .ui-card-grid { grid-template-columns: 1fr; }
   .product-ui-ready .ui-screen { max-width: 760px; }
   .product-ui-ready .addrbar .addr-fn { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .product-ui-ready .addrbar .addr-pseudo { min-height: var(--ui-touch); padding: 6px 12px; }
+  .product-ui-ready .addrbar .addr-pseudo,
+  .product-ui-ready .addrbar .addr-xrefs { min-height: var(--ui-touch); padding: 6px 12px; }
   .product-ui-ready .ui-command-results {
     max-height: min(45dvh, calc(var(--ui-visual-height, 100dvh) - 110px));
   }
@@ -95,7 +96,9 @@
   .product-ui-ready .ui-tab,
   .product-ui-ready .ui-scope { min-height: var(--ui-touch); }
   .product-ui-ready .ui-list-row { padding-block: 8px; }
-  .product-ui-ready .ui-list-row-tail .evidence-badge { max-width: 11ch; overflow: hidden; }
+  /* Evidence labels are a closed set of at most six characters. Clipping them at
+     11ch cut 「可能性が高い」 mid-word; let the title column wrap instead. */
+  .product-ui-ready .ui-list-row-tail .evidence-badge { flex: none; white-space: nowrap; }
   .product-ui-ready .ui-list-row-meta { max-width: 11ch; }
   .product-ui-ready .ui-virtual-list { height: min(calc(var(--ui-visual-height) - 250px), var(--ui-virtual-content, 100000px)); min-height: min(240px, var(--ui-virtual-content, 240px)); }
   .product-ui-ready .ui-pseudocode { min-height: 260px; max-height: calc(var(--ui-visual-height) - 220px); font-size: max(12px, var(--code-size)); }
@@ -112,9 +115,13 @@
   .product-ui-ready .ui-code-route .addr-range { display: none; }
   /* The range is hidden here, so the quick action pills take the free space. */
   .product-ui-ready .ui-code-route .addrbar .addr-fn { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .product-ui-ready .ui-code-route .addrbar .addr-pseudo { min-height: var(--ui-touch); padding: 6px 12px; }
+  .product-ui-ready .ui-code-route .addrbar .addr-pseudo,
+  .product-ui-ready .ui-code-route .addrbar .addr-xrefs { min-height: var(--ui-touch); padding: 6px 12px; }
   .product-ui-ready .ui-code-route .addrbar .addr-pseudo:not([hidden]) { margin-left: auto; }
+  .product-ui-ready .ui-code-route .addrbar .addr-xrefs:not([hidden]) { margin-left: auto; }
+  .product-ui-ready .ui-code-route .addrbar .addr-pseudo:not([hidden]) + .addr-xrefs:not([hidden]) { margin-left: 4px; }
   .product-ui-ready .ui-code-route .addrbar .addr-search { margin-left: auto; }
+  .product-ui-ready .ui-code-route .addrbar .addr-xrefs:not([hidden]) + .addr-search,
   .product-ui-ready .ui-code-route .addrbar .addr-pseudo:not([hidden]) + .addr-search { margin-left: 4px; }
   /* Only in assembly mode: Hex mode keeps its 16進 / 文字 headings. */
   .product-ui-ready .ui-code-route .colhead.mode-asm-head .c-hex,
@@ -176,7 +183,8 @@
     border-left: 1px solid var(--ui-border);
     padding: 3px max(3px, var(--ui-safe-right)) 3px 3px;
   }
-  .product-ui-ready .ui-nav-item { min-height: var(--ui-touch); font-size: 10px; }
+  .product-ui-ready .ui-nav-item { min-height: var(--ui-touch); font-size: 10px; padding-inline: 2px; }
+  .product-ui-ready .ui-nav-label { letter-spacing: -.01em; font-size: 9.5px; }
   .product-ui-ready .integrity-banner { padding-right: calc(72px + var(--ui-safe-right, 0px)); }
   .product-ui-ready .ui-delta-strip { padding-right: calc(72px + var(--ui-safe-right, 0px)); }
   .product-ui-ready .ui-route-host { padding-top: var(--ui-space-2); padding-right: calc(72px + var(--ui-safe-right)); padding-bottom: var(--ui-space-2); }

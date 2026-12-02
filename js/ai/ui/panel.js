@@ -106,7 +106,7 @@ export function createPanel({ session, handlers }) {
   body.setAttribute('aria-label', pick('AI との会話', 'Assistant conversation'));
 
   const empty = h('div', 'ai-empty');
-  const emptyTitle = h('p', 'ai-empty-title', pick('いま開いているコードについて聞けます。', 'Ask about the code you have open.'));
+  const emptyTitle = h('p', 'ai-empty-title', pick('表示中のコードについて質問できます。', 'Ask about the code on screen.'));
   empty.append(emptyTitle);
   const suggestions = h('div', 'ai-empty-suggestions');
   empty.append(suggestions);
@@ -352,7 +352,7 @@ export function createPanel({ session, handlers }) {
     newChat.setAttribute('aria-label', pick('新しいチャット', 'New chat'));
     close.setAttribute('aria-label', pick('閉じる', 'Close'));
     body.setAttribute('aria-label', pick('AI との会話', 'Assistant conversation'));
-    emptyTitle.textContent = pick('いま開いているコードについて聞けます。', 'Ask about the code you have open.');
+    emptyTitle.textContent = pick('表示中のコードについて質問できます。', 'Ask about the code on screen.');
     input.placeholder = pick('この画面について聞く', 'Ask about this screen');
     input.setAttribute('aria-label', pick('AI への質問', 'Question for the assistant'));
     send.setAttribute('aria-label', pick('送る', 'Send'));
