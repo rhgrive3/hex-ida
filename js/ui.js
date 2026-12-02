@@ -662,7 +662,8 @@ export function toast(text, { action = null, duration = null } = {}) {
     overlays().append(toastEl);
   }
   toastEl.textContent = text;
-  toastEl.classList.toggle('has-action', !!action);
+  if (action) toastEl.classList?.add?.('has-action');
+  else toastEl.classList?.remove?.('has-action');
   /* 「元に戻す」のような 1 つだけの操作。押したら消える。 */
   if (action && typeof action.onClick === 'function') {
     const b = button(action.label, 'toast-action', () => {
