@@ -8898,8 +8898,9 @@ static bool structurize_c_body(
     }
     if (x.kind == 4u && x.synth) {
       return starts_with(x.synth, x.synth_len, "    return", 10u) ||
-             (x.brace_delta == 0 && starts_with(x.synth, x.synth_len, "    { ", 6u) &&
-              ends_with(x.synth, x.synth_len, "; }", 3u));
+             (x.brace_delta == 0 &&
+              ((starts_with(x.synth, x.synth_len, "    { ", 6u) && ends_with(x.synth, x.synth_len, "; }", 3u)) ||
+               (starts_with(x.synth, x.synth_len, "    {\n", 6u) && ends_with(x.synth, x.synth_len, ";\n    }", 7u))));
     }
     return false;
   };
@@ -9291,35 +9292,71 @@ static bool structurize_c_body(
         }
         if (refs * ep_cnt > 320u) continue;
 
-        // Compute combined inline epilogue text (bounded <= 1800 bytes)
-        uint32_t ep_bytes = 0u;
+        // Compute combined inline epilogue text (bounded <= 2400 bytes).
+        // Emit multi-line indented statements whenever wrapping a multi-statement
+        // epilogue (or any statement with an embedded newline) so frame restores
+        // like `sp = sp + N;` sit on their own line for `compute_constant_frame_deltas`.
+        const bool wrap_braces = (ep_cnt > 1u) || has_braces || (stmts[active[a + 1u]].kind == 4u);
+        bool ep_has_newline = false;
+        uint32_t ep_sublines = 0u;
+        uint32_t ep_raw_chars = 0u;
         bool text_ok = true;
         for (uint32_t e = 0u; e < ep_cnt; ++e) {
           const SLine& se = stmts[active[a + 1u + e]];
           const char* sptr = nullptr;
           uint32_t slen = 0u;
           if (!get_stmt_text(se, &sptr, &slen)) { text_ok = false; break; }
-          const uint32_t st = strip4_ptr(sptr, slen);
-          ep_bytes += (slen - st) + (e > 0u ? 1u : 0u);
+          uint32_t pos = strip4_ptr(sptr, slen);
+          while (pos < slen) {
+            uint32_t nl = pos;
+            while (nl < slen && sptr[nl] != '\n') ++nl;
+            if (nl < slen) ep_has_newline = true;
+            uint32_t ls = pos;
+            while (ls < nl && sptr[ls] == ' ') ++ls;
+            if (ls < nl) {
+              ep_raw_chars += (nl - ls);
+              ++ep_sublines;
+            }
+            pos = (nl < slen) ? (nl + 1u) : slen;
+          }
         }
-        if (!text_ok || ep_bytes == 0u || ep_bytes > 1800u) continue;
+        const bool multi_line_ep = wrap_braces && ep_has_newline;
+        const uint32_t ep_bytes = multi_line_ep
+            ? (ep_raw_chars + ep_sublines * 9u)  // "\n        " before each sub-line
+            : (ep_raw_chars + (ep_sublines > 0u ? (ep_sublines - 1u) : 0u));
+        if (!text_ok || ep_sublines == 0u || ep_bytes == 0u || ep_bytes > 2400u) continue;
         if (r5_total_added + refs * ep_bytes > tb.cap / 4u) continue;
 
         char* ep_txt = work_arena.alloc<char>(ep_bytes + 4u);
         if (!ep_txt) continue;
         uint32_t ep_len = 0u;
+        uint32_t emitted_sub = 0u;
         for (uint32_t e = 0u; e < ep_cnt; ++e) {
-          if (e > 0u) ep_txt[ep_len++] = ' ';
           const SLine& se = stmts[active[a + 1u + e]];
           const char* ss = nullptr;
           uint32_t slen = 0u;
           get_stmt_text(se, &ss, &slen);
-          const uint32_t start = strip4_ptr(ss, slen);
-          for (uint32_t z = start; z < slen; ++z) ep_txt[ep_len++] = ss[z];
+          uint32_t pos = strip4_ptr(ss, slen);
+          while (pos < slen) {
+            uint32_t nl = pos;
+            while (nl < slen && ss[nl] != '\n') ++nl;
+            uint32_t ls = pos;
+            while (ls < nl && ss[ls] == ' ') ++ls;
+            if (ls < nl) {
+              if (multi_line_ep) {
+                ep_txt[ep_len++] = '\n';
+                for (uint32_t sp = 0u; sp < 8u; ++sp) ep_txt[ep_len++] = ' ';
+              } else if (emitted_sub > 0u) {
+                ep_txt[ep_len++] = ' ';
+              }
+              for (uint32_t z = ls; z < nl; ++z) ep_txt[ep_len++] = ss[z];
+              ++emitted_sub;
+            }
+            pos = (nl < slen) ? (nl + 1u) : slen;
+          }
         }
         ep_txt[ep_len] = '\0';
 
-        const bool wrap_braces = (ep_cnt > 1u) || has_braces || (stmts[active[a + 1u]].kind == 4u);
         uint32_t rewritten = 0u;
         for (uint32_t k = 0u; k < acount; ++k) {
           SLine& sk = stmts[active[k]];
@@ -9327,7 +9364,9 @@ static bool structurize_c_body(
             uint32_t rlen = 0u;
             const char* rtxt = (!wrap_braces)
                 ? alloc_synth(work_arena, "    ", 4u, ep_txt, ep_len, "", 0u, &rlen)
-                : alloc_synth(work_arena, "    { ", 6u, ep_txt, ep_len, " }", 2u, &rlen);
+                : (multi_line_ep
+                    ? alloc_synth(work_arena, "    {", 5u, ep_txt, ep_len, "\n    }", 6u, &rlen)
+                    : alloc_synth(work_arena, "    { ", 6u, ep_txt, ep_len, " }", 2u, &rlen));
             if (rtxt) {
               sk.kind = 4u; sk.synth = rtxt; sk.synth_len = rlen; sk.brace_delta = 0;
               r5_total_added += ep_len;
@@ -9335,7 +9374,7 @@ static bool structurize_c_body(
             }
           } else if (sk.kind == 2u && sk.label_id == sl.label_id) {
             const char* cptr = (sk.cond_off == 0xFFFFFFFFu) ? sk.synth : (tb.data + sk.cond_off);
-            const uint32_t extra = (!wrap_braces) ? 2u : 6u;
+            const uint32_t extra = (!wrap_braces) ? 2u : (multi_line_ep ? 9u : 6u);
             const uint32_t total = 8u + sk.cond_len + extra + ep_len;
             char* rtxt = work_arena.alloc<char>(total + 1u);
             if (rtxt) {
@@ -9346,6 +9385,12 @@ static bool structurize_c_body(
               if (!wrap_braces) {
                 rtxt[wp2++] = ')'; rtxt[wp2++] = ' ';
                 for (uint32_t z = 0u; z < ep_len; ++z) rtxt[wp2++] = ep_txt[z];
+              } else if (multi_line_ep) {
+                const char* mid = ") {";
+                for (uint32_t z = 0u; z < 3u; ++z) rtxt[wp2++] = mid[z];
+                for (uint32_t z = 0u; z < ep_len; ++z) rtxt[wp2++] = ep_txt[z];
+                const char* tail = "\n    }";
+                for (uint32_t z = 0u; z < 6u; ++z) rtxt[wp2++] = tail[z];
               } else {
                 const char* mid = ") { ";
                 for (uint32_t z = 0u; z < 4u; ++z) rtxt[wp2++] = mid[z];
@@ -11216,7 +11261,17 @@ static bool structurize_c_body(
                     put_u32(sid);
                     put_mem("u; break; }", 11u);
                   } else if (sl.kind == 4u) {
-                    put_mem(sl.synth, sl.synth_len);
+                    uint32_t seg = 0u;
+                    for (uint32_t p = 0u; p < sl.synth_len; ++p) {
+                      if (sl.synth[p] == '\n') {
+                        put_mem(sl.synth + seg, p - seg);
+                        put_ch('\n');
+                        ++out_line;
+                        for (uint16_t sp = 0u; sp < sl.indent + 2u; ++sp) put_mem("    ", 4u);
+                        seg = p + 1u;
+                      }
+                    }
+                    if (seg < sl.synth_len) put_mem(sl.synth + seg, sl.synth_len - seg);
                   } else {
                     put_mem(tb.data + sl.off, sl.len);
                   }
@@ -11362,7 +11417,17 @@ static bool structurize_c_body(
       for (uint16_t sp = 0u; sp < sl.indent; ++sp) put_mem("    ", 4u);
     }
     if (sl.kind == 4u) {
-      put_mem(sl.synth, sl.synth_len);
+      uint32_t seg = 0u;
+      for (uint32_t p = 0u; p < sl.synth_len; ++p) {
+        if (sl.synth[p] == '\n') {
+          put_mem(sl.synth + seg, p - seg);
+          put_ch('\n');
+          ++out_line;
+          for (uint16_t sp = 0u; sp < sl.indent; ++sp) put_mem("    ", 4u);
+          seg = p + 1u;
+        }
+      }
+      if (seg < sl.synth_len) put_mem(sl.synth + seg, sl.synth_len - seg);
     } else if (sl.kind == 2u) {
       const char* cptr = (sl.cond_off == 0xFFFFFFFFu && sl.synth) ? sl.synth : (tb.data + sl.cond_off);
       put_mem("    if (", 8u);

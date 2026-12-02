@@ -2453,6 +2453,36 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
   }
   if (accesses.len == 0u) return 0; // rollback -> no-op
 
+  // Lane 4: main_d == 0 negative-offset (sp - K) frame support.
+  // Keep delta[i] == 0 and real main_d == 0 for all key math, fp_x29, and DWARF SP_POST;
+  // use separate virtual_d = align16(max_neg) strictly for non-negative naming, frameSlot,
+  // DWARF lower-bound filtering, and alignment bounds.
+  int64_t virtual_d = main_d;
+  if (main_d == 0) {
+    constexpr int64_t kMaxNegFrameBytes = 4096;
+    int64_t max_neg = 0;
+    for (uint32_t ai = 0u; ai < accesses.len; ++ai) {
+      const Access& acc = accesses[ai];
+      const int64_t w64 = static_cast<int64_t>(acc.w);
+      if (acc.key < -kMaxNegFrameBytes || acc.key >= 0 || acc.key + w64 > 0) {
+        return 0;
+      }
+      if (-acc.key > max_neg) max_neg = -acc.key;
+    }
+    for (uint32_t ei = 0u; ei < escapes.len; ++ei) {
+      const Escape& esc = escapes[ei];
+      if (esc.key < -kMaxNegFrameBytes || esc.key >= 0) {
+        return 0;
+      }
+      if (esc.bounded && esc.hi > 0) {
+        return 0;
+      }
+      if (-esc.key > max_neg) max_neg = -esc.key;
+    }
+    if (max_neg <= 0 || max_neg > kMaxNegFrameBytes) return 0;
+    virtual_d = (max_neg + 15) & ~int64_t{15};
+  }
+
   // Check negative pointer dereference
   bool has_neg_ptr_deref = false;
   if (escapes.len > 0u) {
@@ -2631,10 +2661,10 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
     bool     valid;
   };
   AVec<NormDwarfVar> dwarf_vars{};
-  if (args->dwarf_var_count > 0u && main_d > 0) {
+  if (args->dwarf_var_count > 0u && virtual_d > 0) {
     for (uint32_t di = 0u; di < args->dwarf_var_count; ++di) {
       const HexFrameDwarfVar& dv = args->dwarf_vars[di];
-      if (dv.byte_size == 0u || dv.name_len == 0u) continue;
+      if (dv.byte_size == 0u || dv.byte_size > 65536u || dv.name_len == 0u) continue;
       int64_t dlo = kInfPos;
       if (dv.base_kind == HEX_FRAME_DWARF_BASE_CFA) {
         dlo = static_cast<int64_t>(dv.offset);
@@ -2647,7 +2677,7 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
         continue;
       }
       int64_t dhi = dlo + static_cast<int64_t>(dv.byte_size);
-      if (dlo < -main_d || dhi > 0 || dhi <= dlo) continue;
+      if (dlo < -virtual_d || dhi > 0 || dhi <= dlo) continue;
       Str dname{args->dwarf_str_buf + dv.name_off, dv.name_len};
       if (!is_plain_ident(dname)) continue;
       Str dtype = dv.type_len > 0u ? Str{args->dwarf_str_buf + dv.type_off, dv.type_len} : Str{nullptr, 0u};
@@ -3205,7 +3235,7 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
 
         int64_t lo_pad = ((region_lo % w64) + w64) % w64;
         int64_t lo_aligned = region_lo - lo_pad;
-        if (lo_pad > 0 && (main_d == 0 || lo_aligned < -main_d)) continue;
+        if (lo_pad > 0 && (virtual_d == 0 || lo_aligned < -virtual_d)) continue;
         if (lo_pad > 0) {
           bool hit_chosen = false;
           for (uint32_t ci = 0u; ci < chosen_slot_idxs.len; ++ci) {
@@ -3341,7 +3371,7 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
     if (!s.dwarf_name.empty() && !used.has(s.dwarf_name)) {
       if (!nb.push_str(a, s.dwarf_name)) return -HEX_ERR_OOM;
     } else {
-      Str hx = format_hex_off(a, s.key + main_d);
+      Str hx = format_hex_off(a, s.key + virtual_d);
       if (hx.empty()) return -HEX_ERR_OOM;
       if (!nb.push_c(a, "local_frame_") || !nb.push_str(a, hx)) return -HEX_ERR_OOM;
       while (used.has(nb.view())) {
@@ -3404,11 +3434,11 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
     if (sre.sr.from_dwarf && !sre.sr.dwarf_name.empty() && !used.has(sre.sr.dwarf_name)) {
       if (!nb.push_str(a, sre.sr.dwarf_name)) return -HEX_ERR_OOM;
     } else if (sre.sr.kind == SubRegionKind::SCALAR) {
-      Str hx = format_hex_off(a, sre.sr.lo + main_d);
+      Str hx = format_hex_off(a, sre.sr.lo + virtual_d);
       if (hx.empty() || !nb.push_c(a, "local_var_") || !nb.push_str(a, hx)) return -HEX_ERR_OOM;
       while (used.has(nb.view())) { if (!nb.push_ch(a, '_')) return -HEX_ERR_OOM; }
     } else if (sre.sr.kind == SubRegionKind::STRUCT) {
-      Str hx = format_hex_off(a, sre.sr.lo + main_d);
+      Str hx = format_hex_off(a, sre.sr.lo + virtual_d);
       if (hx.empty() || !nb.push_c(a, "local_s_") || !nb.push_str(a, hx)) return -HEX_ERR_OOM;
       while (used.has(nb.view())) { if (!nb.push_ch(a, '_')) return -HEX_ERR_OOM; }
     } else {
@@ -3722,7 +3752,7 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
   // Final decl order: subRegions[0..M-1] -> region -> chosen[0..K-1]
   for (uint32_t si = 0u; si < sub_regions.len; ++si) {
     const SubRegion& sr = sub_regions[si].sr;
-    Str hx_s = format_hex_off(a, sr.lo + main_d);
+    Str hx_s = format_hex_off(a, sr.lo + virtual_d);
     if (hx_s.empty()) return -HEX_ERR_OOM;
     StrBuf cs{}, cm{};
     if (sr.kind == SubRegionKind::SCALAR) {
@@ -3766,7 +3796,7 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
     if (!push_decl(cs.view(), cm.view(), false, 0)) return -HEX_ERR_OOM;
   }
   if (has_region) {
-    Str hx_s = format_hex_off(a, region_lo + main_d);
+    Str hx_s = format_hex_off(a, region_lo + virtual_d);
     if (hx_s.empty()) return -HEX_ERR_OOM;
     StrBuf cs{}, cm{};
     if (typed.valid) {
@@ -3789,7 +3819,7 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
     StrBuf cs{};
     if (!cs.push_str(a, decl_ty) || !cs.push_ch(a, ' ') || !cs.push_str(a, s.chosen_name) ||
         !cs.push_c(a, " = 0;")) return -HEX_ERR_OOM;
-    if (!push_decl(cs.view(), {}, true, static_cast<int32_t>(s.key + main_d))) return -HEX_ERR_OOM;
+    if (!push_decl(cs.view(), {}, true, static_cast<int32_t>(s.key + virtual_d))) return -HEX_ERR_OOM;
   }
 
   *args->out_edit_count = ec;
