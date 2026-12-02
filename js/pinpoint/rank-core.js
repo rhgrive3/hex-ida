@@ -5,6 +5,7 @@
  *   - 唯一の prior 計算（narrowedPriorCount）
  *   - 唯一のレーン比較子（byRecallLane）
  *   - 唯一の fuse / sort / decide / D12 未検証ライバル抑止（rankAndDecideFieldCandidates）
+ *   - evidence-table.v2.json の自動ロード・calibration / evidenceTable 伝播フック
  *   - §3.5 停止規則つき検証ループ（runStoppingRuleVerification）
  *     - フェーズ A: 全候補（上限 400、recallLane / C++ 含む）の安いアクセサ証明を
  *       verify-adapter.js（WASM バッチ）で 1 回実行（WASM 不在時は fail-closed）
@@ -30,6 +31,7 @@ import {
   explain,
   starsOf,
   verdictRank,
+  loadEvidenceTableV2,
 } from '../evidence.js';
 import {
   collectFieldCandidates,
@@ -42,6 +44,13 @@ import {
 import {
   verifyFieldAccessesBatch,
 } from './verify-adapter.js';
+import {
+  verifyFunctionHandlesField,
+} from '../verify.js';
+import {
+  pickMethodsToRead,
+  groupSites,
+} from '../pinpoint-legacy.js';
 
 export const MAX_CANDIDATES = 400;
 export const FIELD_LIKELY_OPTS = Object.freeze({ allowTrustedTwoGroup: true });
@@ -51,6 +60,59 @@ const CONFIRM_MARGIN_LN = Math.log(20);
 const LIKELY_MARGIN_LN = Math.log(4);
 const LIKELY_P_FLOOR = 0.85;
 const DEFAULT_MAX_DEEP_CHECKS = 48;
+
+/* ── evidence-table.v2.json オプションロードフック ───────────────────── */
+
+let cachedV2Table = undefined; // undefined = 未探索, null = 不在/無効, object = ロード済み
+
+/**
+ * js/pinpoint/evidence-table.v2.json が存在する場合は Node 環境で同期ロードし、
+ * loadEvidenceTableV2() で検証済みテーブルを返す。不在・ブラウザ環境・無効時は null。
+ */
+export function getDefaultEvidenceTableV2() {
+  if (cachedV2Table !== undefined) return cachedV2Table;
+  cachedV2Table = null;
+  try {
+    if (typeof process !== 'undefined' && process.versions && process.versions.node) {
+      // eslint-disable-next-line no-undef
+      const req = typeof require === 'function' ? require : null;
+      if (req) {
+        const fs = req('node:fs');
+        const url = new URL('./evidence-table.v2.json', import.meta.url);
+        if (fs.existsSync(url)) {
+          const parsed = JSON.parse(fs.readFileSync(url, 'utf8'));
+          cachedV2Table = loadEvidenceTableV2(parsed);
+        }
+      }
+    }
+  } catch {
+    cachedV2Table = null;
+  }
+  return cachedV2Table;
+}
+
+/** テストや非同期ブートストラップから v2 テーブルを明示登録／解除するためのフック。 */
+export function setDefaultEvidenceTableV2(tableOrNull) {
+  if (tableOrNull == null) {
+    cachedV2Table = null;
+    return null;
+  }
+  const loaded = tableOrNull && tableOrNull.lrTable && tableOrNull.familyLogCaps
+    ? tableOrNull
+    : loadEvidenceTableV2(tableOrNull);
+  cachedV2Table = loaded;
+  return loaded;
+}
+
+function resolveEffectiveEvidenceTable(opts) {
+  if (!opts || opts.evidenceTable === undefined) {
+    return getDefaultEvidenceTableV2();
+  }
+  if (opts.evidenceTable === null || opts.evidenceTable === false) {
+    return null;
+  }
+  return opts.evidenceTable;
+}
 
 /**
  * 測定（confidence replay / oracle harness）と production が同じ prior 計算を
@@ -117,6 +179,43 @@ function chargeBudget(budget, n = 1) {
   if (budget && budget.left != null) budget.left -= n;
 }
 
+function stripHeavyIrRefs(item) {
+  if (!item || typeof item !== 'object') return item;
+  const out = {};
+  for (const [k, v] of Object.entries(item)) {
+    if (k === 'insn' || k === 'ir' || k === 'block' || k === 'model') continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function readAccessGroup(groups, offset, size) {
+  if (!groups) return null;
+  const offKey = offset.toString();
+  const wanted = Number(size) || 0;
+  const compKey = wanted > 0 ? `${offKey}:${wanted}` : offKey;
+  const hasKey = (k) => (groups.has ? groups.has(k) : Object.hasOwn(groups, k));
+  const getKey = (k) => (groups.get ? groups.get(k) : groups[k]);
+  if (hasKey(compKey)) {
+    const hit = getKey(compKey);
+    return Array.isArray(hit) ? hit : null;
+  }
+  if (compKey !== offKey && hasKey(offKey)) {
+    const hit = getKey(offKey);
+    if (!Array.isArray(hit)) return null;
+    if (wanted <= 0) return hit;
+    return hit.filter((site) => site?.size == null || site.size === wanted || (wanted > 8 && site.size === 8));
+  }
+  return null;
+}
+
+async function collectChangeSites(top, o, fields) {
+  const req = [{ offset: top.offset, size: top.size || 0 }];
+  const res = o.signal ? await o.scanAccess(req, { signal: o.signal }) : await o.scanAccess(req);
+  const list = readAccessGroup(res, top.offset, top.size || 0) || [];
+  return groupSites(list, o.program, fields, top.className);
+}
+
 /**
  * 候補の NAME 系統（名前証拠）の適用済み対数オッズ合計を返す。
  * 特定フィールド名・接頭辞の分岐は一切行わない。
@@ -146,8 +245,6 @@ function isCandidateVerified(candidate) {
 
 /**
  * D12 前提条件: 名前の証拠が top 以上の候補が未検証のまま残っているか。
- * 同じレーン（または非 recallLane の主要候補）だけでなく全候補を検査し、
- * 名前証拠で top 以上の未検証ライバルがいれば true を返す。
  */
 export function hasUnverifiedNameRival(ranked) {
   if (!Array.isArray(ranked) || ranked.length < 2) return false;
@@ -201,8 +298,9 @@ export function upperBoundLogOdds(candidate, opts = {}) {
 
 function buildFuseOpts(priorCandidates, opts = {}) {
   const out = { candidates: priorCandidates };
-  if (opts.calibration) out.calibration = opts.calibration;
-  if (opts.evidenceTable) out.evidenceTable = opts.evidenceTable;
+  const table = resolveEffectiveEvidenceTable(opts);
+  if (table) out.evidenceTable = table;
+  if (opts.calibration !== undefined) out.calibration = opts.calibration;
   if (opts.absent != null) out.absent = opts.absent;
   return out;
 }
@@ -210,11 +308,6 @@ function buildFuseOpts(priorCandidates, opts = {}) {
 /**
  * 候補リストに対して単一の prior で fuse → byRecallLane ソート → decide を行い、
  * D12（未検証ライバルによる confirmed 抑止）および予算切れメタデータを適用する。
- *
- * @param {Array<object>} candidates
- * @param {number} universe
- * @param {object} [opts]
- * @returns {object}
  */
 export function rankAndDecideFieldCandidates(candidates, universe, opts = {}) {
   const o = opts || {};
@@ -261,7 +354,6 @@ export function rankAndDecideFieldCandidates(candidates, universe, opts = {}) {
   const missing = Array.isArray(decision.missing) ? decision.missing.slice() : [];
   let verdict = decision.verdict;
 
-  // D12 前提条件: evidence.js 側が未対応の場合でも確実に confirmed を抑止し missing へ記録する
   if (unverifiedRival) {
     if (!missing.includes('unverified-rival')) missing.push('unverified-rival');
     if (verdict === VERDICT.CONFIRMED) {
@@ -352,6 +444,78 @@ function applyAccessorBatchSlot(slot, goal, opts) {
   return changed;
 }
 
+function methodsOfClass(fields, cls, className) {
+  if (cls && Array.isArray(cls.methods) && cls.methods.length) return cls.methods;
+  const info = fields && typeof fields.classInfo === 'function' ? fields.classInfo(className) : null;
+  return info && Array.isArray(info.methods) ? info.methods : [];
+}
+
+/**
+ * 既定のクラスメソッド deep 走査（o.analyze 経由）。
+ * アクセサ検証の JS 再実装は行わず、クラスメソッドが該当オフセットを触るかのみを検証する。
+ */
+function makeDefaultDeepVerifier(o, fields) {
+  if (typeof o.analyze !== 'function') return null;
+  const program = o.program;
+  const endOf = (addr) => {
+    const r = program && typeof program.functionRange === 'function' ? program.functionRange(addr) : null;
+    return r ? r.end : null;
+  };
+  return async (c, { goal }) => {
+    if (!c || c.offset == null) return;
+    const offset = BigInt(c.offset);
+    const analyzedAccessors = new Set();
+    if (c.accessors?.getter?.addr != null) analyzedAccessors.add(c.accessors.getter.addr.toString());
+    if (c.accessors?.setter?.addr != null) analyzedAccessors.add(c.accessors.setter.addr.toString());
+
+    const rawMethods = (c.context?.info?.info?.methods) || methodsOfClass(fields, c.cls, c.className);
+    const methods = (rawMethods || []).filter((m) => m && m.addr != null && !analyzedAccessors.has(m.addr.toString()));
+    const pick = pickMethodsToRead(methods, goal, 3);
+    for (const m of pick) {
+      if (m.addr == null || isBudgetExhausted(o.budget)) continue;
+      if (typeof o.isCancelled === 'function' && o.isCancelled()) break;
+      chargeBudget(o.budget, 1);
+      const model = await o.analyze(m.addr, endOf(m.addr));
+      if (!model) continue;
+      const use = verifyFunctionHandlesField(model, offset);
+      if (!use || !use.touches) continue;
+      c.verified = true;
+      if (!Array.isArray(c.sites)) c.sites = [];
+      c.sites.push({
+        addr: m.addr,
+        sel: m.sel,
+        className: c.className,
+        loads: use.use.loads,
+        stores: use.use.stores,
+        rmw: (use.use.rmw || []).slice(0, 2).map(stripHeavyIrRefs),
+        compares: (use.use.compares || []).slice(0, 3),
+      });
+      c.evidence.push(evidence('access-verified', 1, {
+        sel: m.sel,
+        addr: m.addr,
+        className: c.className,
+        loads: use.use.loads,
+        stores: use.use.stores,
+      }));
+      if (use.rmw) {
+        c.rmwFound = true;
+        c.evidence.push(evidence('rmw-verified', 1, {
+          sel: m.sel,
+          addr: m.addr,
+          address: use.use.rmw[0] ? use.use.rmw[0].store.address : null,
+        }));
+      }
+      if (use.guard) {
+        c.evidence.push(evidence('guard-verified', 0.8, {
+          sel: m.sel,
+          addr: m.addr,
+          value: use.use.compares[0] ? use.use.compares[0].value : null,
+        }));
+      }
+    }
+  };
+}
+
 /**
  * 停止規則に基づき、未検証候補の中から「top と 2 位の順位・判定を覆し得る候補」
  * および「D12 の名前ライバル候補」を優先度順に抽出する。
@@ -365,7 +529,6 @@ function selectDeepContenders(ranked, deepChecked, opts) {
   const eps = 1e-9;
 
   const contenders = [];
-  // 1. top 自身が未検証なら最優先
   if (!isCandidateVerified(top) && !deepChecked.has(top.key)) {
     contenders.push({ candidate: top, priority: 0, upper: upperBoundLogOdds(top, opts) });
   }
@@ -397,9 +560,6 @@ function selectDeepContenders(ranked, deepChecked, opts) {
  *   - フェーズ B: deep 走査は「未検証候補の最良ケースで top と 2 位が覆り得る」
  *     または D12 の名前ライバルが残っている間だけ継続。予算切れは
  *     budgetExhausted: true と unverifiedContenderCount を返す。
- *
- * @param {Array<object>} candidates
- * @param {object} [opts]
  */
 export async function runStoppingRuleVerification(candidates, opts = {}) {
   const o = opts || {};
@@ -421,14 +581,14 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
   const diagnostics = [];
   let batchResult = null;
 
-  // 初期 fuse が無ければ付与
   for (const c of ranked) {
     if (!c.fusion) c.fusion = fuse(c.evidence || [], fuseOpts);
   }
   ranked.sort(byRecallLane);
 
   // ── フェーズ A: 全候補（recallLane / C++ 含む）の安いアクセサ証明を WASM バッチ 1 回で実行 ──
-  if (!isCancelled() && !isBudgetExhausted(budget) && o.skipAccessorBatch !== true) {
+  const hasAccessorInput = ranked.some((c) => c && (c.accessors?.getter || c.accessors?.setter));
+  if (!isCancelled() && !isBudgetExhausted(budget) && o.skipAccessorBatch !== true && hasAccessorInput) {
     const batchFn = typeof o.verifyAccessorsBatch === 'function'
       ? o.verifyAccessorsBatch
       : verifyFieldAccessesBatch;
@@ -462,7 +622,9 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
   // ── フェーズ B: 停止規則つき deep 検証ループ（覆り得る候補・D12 ライバルのみ継続） ──
   const deepFn = typeof o.verifyDeepCandidate === 'function'
     ? o.verifyDeepCandidate
-    : (typeof o.verifyCandidate === 'function' ? o.verifyCandidate : null);
+    : (typeof o.verifyCandidate === 'function'
+      ? o.verifyCandidate
+      : makeDefaultDeepVerifier(o, o.fields));
   const deepChecked = new Set();
   let deepChecks = 0;
 
@@ -526,16 +688,13 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
 
 /**
  * 候補生成（L1）→ 証拠組み立て（L2）→ 単一 prior & 停止規則検証（L3）→
- * 判定（D12 含む）を 1 回で完結させる唯一のフィールド Pinpoint コア。
- *
- * @param {object} opts
- * @returns {Promise<object>}
+ * 変更箇所収集 → 判定（D12 含む）を 1 回で完結させる唯一のフィールド Pinpoint コア。
  */
 export async function runFieldPinpointCore(opts = {}) {
   const o = opts || {};
   const goal = o.goal;
   const onProgress = typeof o.onProgress === 'function' ? o.onProgress : () => {};
-  const isCancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
+  const isCancelled = () => Boolean(o.signal?.aborted || (typeof o.isCancelled === 'function' && o.isCancelled()));
 
   const empty = {
     goal,
@@ -565,13 +724,19 @@ export async function runFieldPinpointCore(opts = {}) {
     return { ...empty, universe: collected.universe, missing: ['no-match'] };
   }
 
+  // v2 テーブルが有効なときは v2 証拠コード（storage-consistent / exact-spelling / exact-normalized）を既定にし、
+  // v2 テーブル未生成時は既存テスト契約（size-fits / field-name-asked）との後方互換を保つ（明示オプション優先）
+  const effectiveTable = resolveEffectiveEvidenceTable(o);
+  const useLegacySizeFits = o.legacySizeFits !== undefined ? o.legacySizeFits === true : !effectiveTable;
+  const useMapExactTierToAsked = o.mapExactTierToAsked !== undefined ? o.mapExactTierToAsked === true : !effectiveTable;
+
   // L2: 型クラス中立・言語中立の証拠構築
   const built = collected.raw.map((r) => {
     const builtEv = buildFieldEvidence(r, goal, {
       pointerBytes: o.pointerBytes,
-      legacySizeFits: o.legacySizeFits === true,
+      legacySizeFits: useLegacySizeFits,
       legacyAccessVerified: o.legacyAccessVerified === true,
-      mapExactTierToAsked: o.mapExactTierToAsked === true,
+      mapExactTierToAsked: useMapExactTierToAsked,
     });
     return {
       key: r.key,
@@ -596,7 +761,7 @@ export async function runFieldPinpointCore(opts = {}) {
       verified: builtEv.evidence.some((e) => e && (e.code === 'access-proven' || e.code === 'access-verified')),
       evidence: builtEv.evidence,
       verifications: [],
-      sites: [],
+      sites: Array.isArray(r.iv.sites) ? r.iv.sites.slice() : [],
     };
   });
 
@@ -620,6 +785,7 @@ export async function runFieldPinpointCore(opts = {}) {
     fields: collected.fields,
     universe: collected.universe,
     priorCandidates: initial.priorCandidates,
+    legacySizeFits: useLegacySizeFits,
     isCancelled,
     onProgress,
   });
@@ -635,12 +801,25 @@ export async function runFieldPinpointCore(opts = {}) {
     unverifiedContenderCount: verification.unverifiedContenderCount,
   });
 
+  // 変更箇所収集（legacy の Step 5 契約を保持）
+  let changeSites = [];
+  const top = finalDecision.top;
+  if (top && top.source !== 'cxx' && typeof o.scanAccess === 'function' && !isCancelled()) {
+    try {
+      changeSites = await collectChangeSites(top, o, collected.fields);
+    } catch {
+      changeSites = [];
+    }
+  } else if (top) {
+    changeSites = top.changeSites || top.sites || [];
+  }
+
   const limit = Number.isSafeInteger(o.limit) && o.limit >= 0 ? o.limit : 12;
   return {
     goal,
     kind: 'field',
     verdict: finalDecision.verdict,
-    top: finalDecision.top,
+    top,
     runnerUp: finalDecision.runnerUp,
     margin: finalDecision.margin,
     marginRatio: finalDecision.marginRatio,
@@ -648,7 +827,7 @@ export async function runFieldPinpointCore(opts = {}) {
     candidates: finalDecision.candidates.slice(0, limit),
     universe: collected.universe,
     checked: verification.checked,
-    changeSites: (finalDecision.top && (finalDecision.top.changeSites || finalDecision.top.sites)) || [],
+    changeSites,
     priorCandidates: finalDecision.priorCandidates,
     priorStableAcrossVerification: true,
     hasUnverifiedNameRival: finalDecision.hasUnverifiedNameRival,
