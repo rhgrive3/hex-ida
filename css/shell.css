@@ -312,3 +312,31 @@ html:not(.product-ui-ready) .titlebar #btn-more {
   animation: hex-boot-reveal 0s linear 4s forwards;
 }
 @keyframes hex-boot-reveal { to { visibility: visible; } }
+.product-ui-ready .addrbar .addr-patch,
+.product-ui-ready .addrbar .addr-patches {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: none;
+  align-self: center;
+  min-height: 28px;
+  padding: 2px 10px;
+  margin-left: 4px;
+  border: 1px solid var(--ui-border-strong, var(--ui-border));
+  border-radius: 999px;
+  background: var(--ui-surface-2);
+  color: var(--ui-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.product-ui-ready .addrbar .addr-patches {
+  border-color: #e07b00;
+  background: rgb(255 149 0 / 0.14);
+  color: #b35f00;
+}
+@media (max-width: 899px), (pointer: coarse) {
+  .product-ui-ready .addrbar .addr-patch,
+  .product-ui-ready .addrbar .addr-patches { min-height: var(--ui-touch); padding: 6px 12px; }
+}

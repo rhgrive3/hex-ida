@@ -1,4 +1,5 @@
 #include "engine_runtime.hpp"
+#include "decompiler/ir/ir_shadow.hpp"
 #include "decompiler/user_context_apply.hpp"
 #include "decompiler/decomp_session.hpp"
 
@@ -122,7 +123,7 @@ HexStatus try_specialized_arm64_passes(
     {&hex::decompiler::passes::try_emit_arm64_objc,             8u,  14u},
     {&hex::decompiler::passes::try_emit_arm64_udf_tail,         3u,  64u},
     {&hex::decompiler::passes::try_emit_arm64_global_thunk,     2u,  64u},
-    {&hex::decompiler::passes::try_emit_arm64_ir_pipeline,      1u, 512u},
+    {&hex::decompiler::passes::try_emit_arm64_ir_pipeline,      1u, HEX_ENGINE_MAX_DECOMP_WORDS},
     {&hex::decompiler::passes::try_emit_arm64_general,          1u,  HEX_ENGINE_MAX_DECOMP_WORDS},
   };
   // O(1) pre-filter: passes 0..11 all reject word_count > 64; jump straight to general.
@@ -851,8 +852,7 @@ void hex_engine_scratch_reset(void) {
   reset_shared_scratch_arena();
 }
 
-HEX_WASM_EXPORT("hex_engine_decompile_arm64")
-HexStatus hex_engine_decompile_arm64(
+static HexStatus hex_engine_decompile_arm64_core(
     const uint32_t* words,
     uint32_t word_count,
     uint64_t base_addr,
@@ -1230,6 +1230,31 @@ HexStatus hex_engine_decompile_arm64(
   g_default_decomp_session.result.last_tier = HEX_DECOMP_TIER_T0_RESIDENT_IR;
   maybe_apply_user_ctx_to_arm64_output();
   return HEX_OK;
+}
+
+HEX_WASM_EXPORT("hex_engine_decompile_arm64")
+HexStatus hex_engine_decompile_arm64(
+    const uint32_t* words,
+    uint32_t word_count,
+    uint64_t base_addr,
+    const char* func_name_utf8,
+    uint32_t func_name_len,
+    uint32_t emit_flags) {
+  const HexStatus rc = hex_engine_decompile_arm64_core(
+      words, word_count, base_addr, func_name_utf8, func_name_len, emit_flags);
+  // G8 strict isolation: run IR shadow probe on scratch ArenaScope only after
+  // adopted output / linemap / loss_flags / last_tier are finalized, without
+  // mutating emit arena or adopted result fields.
+  if (rc == HEX_OK && (emit_flags & HEX_EMIT_FLAG_IR_SHADOW) != 0u) {
+    hex::ArenaScope shadow_scope(g_scratch_arena);
+    (void)hex::decompiler::ir::run_ir_shadow_probe(
+        g_scratch_arena,
+        g_default_decomp_session.result.last_tier,
+        words,
+        word_count,
+        base_addr);
+  }
+  return rc;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_get_text_ptr")

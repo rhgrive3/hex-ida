@@ -55,6 +55,7 @@ on:
       - 'js/metadata/**'
       - 'js/objc*.js'
       - 'js/patch.js'
+      - 'js/patch-arm64-asm.js'
       - 'js/range-domain.js'
       - 'js/rtti.js'
       - 'js/swift.js'

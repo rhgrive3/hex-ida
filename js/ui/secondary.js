@@ -252,7 +252,10 @@ function renderHelp(app, router) {
     ['X', '相互参照（Xrefs）を表示', 'Show cross-references (Xrefs)'],
     ['Space', 'アセンブリと疑似Cを切り替え', 'Toggle assembly / Pseudo-C'],
     ['B', 'ブックマークを切り替え', 'Toggle bookmark'],
-    ['Ctrl/Cmd+Z', '直前の名前・メモ変更を元に戻す', 'Undo last rename or comment'],
+    ['A', '命令をアセンブルして書き換える（パッチ）', 'Assemble / patch the instruction'],
+    ['Shift+I', '条件分岐を反対にする', 'Invert the conditional branch'],
+    ['Shift+N', '命令を nop にする（決して飛ばない・呼び出しを飛ばす）', 'Convert to nop (never branch / skip call)'],
+    ['Ctrl/Cmd+Z', '直前の名前・メモ・パッチを元に戻す', 'Undo last rename, comment or patch'],
     ['Ctrl/Cmd+F', '現在の画面内を検索', 'Find in current view'],
     ['?', 'ヘルプ・ショートカット一覧を開く', 'Open Help & shortcuts'],
   ];

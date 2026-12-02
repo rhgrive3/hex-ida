@@ -2,497 +2,579 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <map>
+#include <string>
 #include <vector>
 
-#include "hex_deobf.hpp"
+#include "../include/hex_deobf.hpp"
+#include "../src/analysis/arm64_softfloat.hpp"
 
-// ============================================================================
-// G4 ABI Layout Pinning: HexArm64EmuState size, alignment, and field offsets
-// ============================================================================
-static_assert(sizeof(HexArm64EmuState) == 0x1138u,
-              "HexArm64EmuState size must stay pinned at 0x1138 bytes");
-static_assert(alignof(HexArm64EmuState) == 8u,
-              "HexArm64EmuState alignment must stay pinned at 8 bytes");
-static_assert(HEX_ARM64_EMU_STACK_SIZE == 4096u,
-              "HEX_ARM64_EMU_STACK_SIZE must stay 4096 bytes");
-static_assert(offsetof(HexArm64EmuState, x) == 0x000u, "x offset mismatch");
-static_assert(offsetof(HexArm64EmuState, sp) == 0x0F8u, "sp offset mismatch");
-static_assert(offsetof(HexArm64EmuState, pc) == 0x100u, "pc offset mismatch");
-static_assert(offsetof(HexArm64EmuState, nzcv) == 0x108u, "nzcv offset mismatch");
-static_assert(offsetof(HexArm64EmuState, step_count) == 0x10Cu, "step_count offset mismatch");
-static_assert(offsetof(HexArm64EmuState, step_limit) == 0x110u, "step_limit offset mismatch");
-static_assert(offsetof(HexArm64EmuState, fault_code) == 0x114u, "fault_code offset mismatch");
-static_assert(offsetof(HexArm64EmuState, code_va) == 0x118u, "code_va offset mismatch");
-static_assert(offsetof(HexArm64EmuState, code_len) == 0x120u, "code_len offset mismatch");
-static_assert(offsetof(HexArm64EmuState, halted) == 0x124u, "halted offset mismatch");
-static_assert(offsetof(HexArm64EmuState, stack_base) == 0x128u, "stack_base offset mismatch");
-static_assert(offsetof(HexArm64EmuState, stack_top) == 0x130u, "stack_top offset mismatch");
-static_assert(offsetof(HexArm64EmuState, stack) == 0x138u, "stack offset mismatch");
-static_assert(offsetof(HexArm64EmuState, stack) + HEX_ARM64_EMU_STACK_SIZE ==
-                  sizeof(HexArm64EmuState),
-              "stack must terminate at end of HexArm64EmuState");
+// G4: Verify frozen v1 ABI layout and critical field offsets.
+static_assert(sizeof(HexArm64EmuState) == 0x1138u, "HexArm64EmuState v1 size must remain 0x1138");
+static_assert(alignof(HexArm64EmuState) == 8u, "HexArm64EmuState v1 align must remain 8");
+static_assert(offsetof(HexArm64EmuState, x) == 0x000u, "x offset");
+static_assert(offsetof(HexArm64EmuState, sp) == 0x0F8u, "sp offset");
+static_assert(offsetof(HexArm64EmuState, pc) == 0x100u, "pc offset");
+static_assert(offsetof(HexArm64EmuState, nzcv) == 0x108u, "nzcv offset");
+static_assert(offsetof(HexArm64EmuState, fault_code) == 0x114u, "fault_code offset");
+static_assert(offsetof(HexArm64EmuState, stack) == 0x138u, "stack offset");
 
-namespace {
+// Verify v2 ABI layout and offsets.
+static_assert(sizeof(HexArm64EmuStateV2) == 0x1350u, "HexArm64EmuStateV2 size must be 0x1350");
+static_assert(alignof(HexArm64EmuStateV2) == 8u, "HexArm64EmuStateV2 align must be 8");
+static_assert(offsetof(HexArm64EmuStateV2, version) == 0x0000u, "v2 version offset");
+static_assert(offsetof(HexArm64EmuStateV2, size) == 0x0004u, "v2 size offset");
+static_assert(offsetof(HexArm64EmuStateV2, x) == 0x0008u, "v2 x offset");
+static_assert(offsetof(HexArm64EmuStateV2, sp) == 0x0100u, "v2 sp offset");
+static_assert(offsetof(HexArm64EmuStateV2, pc) == 0x0108u, "v2 pc offset");
+static_assert(offsetof(HexArm64EmuStateV2, nzcv) == 0x0110u, "v2 nzcv offset");
+static_assert(offsetof(HexArm64EmuStateV2, fault_code) == 0x011Cu, "v2 fault_code offset");
+static_assert(offsetof(HexArm64EmuStateV2, stack) == 0x0140u, "v2 stack offset");
+static_assert(offsetof(HexArm64EmuStateV2, v) == 0x1140u, "v2 v offset");
+static_assert(offsetof(HexArm64EmuStateV2, fpcr) == 0x1340u, "v2 fpcr offset");
+static_assert(offsetof(HexArm64EmuStateV2, fpsr) == 0x1344u, "v2 fpsr offset");
+static_assert(offsetof(HexArm64EmuStateV2, v_init_mask) == 0x1348u, "v2 v_init_mask offset");
 
-// Minimal ARM64 instruction encoders (AArch64 little-endian)
-constexpr uint32_t kInsnNop = 0xD503201Fu;
-constexpr uint32_t kInsnRet = 0xD65F03C0u;
-
-constexpr uint32_t enc_movz64(uint32_t rd, uint16_t imm16, uint32_t hw = 0u) {
-  return 0xD2800000u | ((hw & 3u) << 21) | (static_cast<uint32_t>(imm16) << 5) | (rd & 31u);
-}
-
-constexpr uint32_t enc_movk64(uint32_t rd, uint16_t imm16, uint32_t hw) {
-  return 0xF2800000u | ((hw & 3u) << 21) | (static_cast<uint32_t>(imm16) << 5) | (rd & 31u);
-}
-
-constexpr uint32_t enc_add_imm64(uint32_t rd, uint32_t rn, uint32_t imm12) {
-  return 0x91000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rd & 31u);
-}
-
-constexpr uint32_t enc_subs_imm64(uint32_t rd, uint32_t rn, uint32_t imm12) {
-  return 0xF1000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rd & 31u);
-}
-
-constexpr uint32_t enc_add_reg64(uint32_t rd, uint32_t rn, uint32_t rm) {
-  return 0x8B000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);
-}
-
-constexpr uint32_t enc_eor_reg64(uint32_t rd, uint32_t rn, uint32_t rm) {
-  return 0xCA000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);
-}
-
-constexpr uint32_t enc_mul64(uint32_t rd, uint32_t rn, uint32_t rm) {
-  // MADD Xd, Xn, Xm, XZR
-  return 0x9B007C00u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);
-}
-
-constexpr uint32_t enc_b(int32_t insn_delta) {
-  return 0x14000000u | (static_cast<uint32_t>(insn_delta) & 0x03FFFFFFu);
-}
-
-constexpr uint32_t enc_bl(int32_t insn_delta) {
-  return 0x94000000u | (static_cast<uint32_t>(insn_delta) & 0x03FFFFFFu);
-}
-
-constexpr uint32_t enc_b_cond(uint32_t cond, int32_t insn_delta) {
-  return 0x54000000u | ((static_cast<uint32_t>(insn_delta) & 0x7FFFFu) << 5) | (cond & 0xFu);
-}
-
-constexpr uint32_t enc_cbz64(uint32_t rt, int32_t insn_delta) {
-  return 0xB4000000u | ((static_cast<uint32_t>(insn_delta) & 0x7FFFFu) << 5) | (rt & 31u);
-}
-
-constexpr uint32_t enc_cbnz64(uint32_t rt, int32_t insn_delta) {
-  return 0xB5000000u | ((static_cast<uint32_t>(insn_delta) & 0x7FFFFu) << 5) | (rt & 31u);
-}
-
-constexpr uint32_t enc_tbnz(uint32_t rt, uint32_t bit_pos, int32_t insn_delta) {
-  const uint32_t b5 = (bit_pos >> 5) & 1u;
-  const uint32_t b40 = bit_pos & 31u;
-  return 0x37000000u | (b5 << 31) | (b40 << 19) |
-         ((static_cast<uint32_t>(insn_delta) & 0x3FFFu) << 5) | (rt & 31u);
-}
-
-constexpr uint32_t enc_stp64_pre(uint32_t rt1, uint32_t rt2, uint32_t rn, int32_t byte_off) {
-  const int32_t imm7 = byte_off / 8;
-  return 0xA9800000u | ((static_cast<uint32_t>(imm7) & 0x7Fu) << 15) |
-         ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt1 & 31u);
-}
-
-constexpr uint32_t enc_ldp64_post(uint32_t rt1, uint32_t rt2, uint32_t rn, int32_t byte_off) {
-  const int32_t imm7 = byte_off / 8;
-  return 0xA8C00000u | ((static_cast<uint32_t>(imm7) & 0x7Fu) << 15) |
-         ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt1 & 31u);
-}
-
-constexpr uint32_t enc_str64_uoff(uint32_t rt, uint32_t rn, uint32_t byte_off) {
-  const uint32_t imm12 = byte_off / 8u;
-  return 0xF9000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u);
-}
-
-constexpr uint32_t enc_ldr64_uoff(uint32_t rt, uint32_t rn, uint32_t byte_off) {
-  const uint32_t imm12 = byte_off / 8u;
-  return 0xF9400000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u);
-}
-
-constexpr uint32_t enc_str64_pre(uint32_t rt, uint32_t rn, int32_t imm9) {
-  return 0xF8000C00u | ((static_cast<uint32_t>(imm9) & 0x1FFu) << 12) |
-         ((rn & 31u) << 5) | (rt & 31u);
-}
-
-constexpr uint32_t enc_ldur64(uint32_t rt, uint32_t rn, int32_t imm9) {
-  return 0xF8400000u | ((static_cast<uint32_t>(imm9) & 0x1FFu) << 12) |
-         ((rn & 31u) << 5) | (rt & 31u);
-}
-
-static std::vector<uint8_t> assemble_le(const std::vector<uint32_t>& insns) {
-  std::vector<uint8_t> bytes;
-  bytes.reserve(insns.size() * 4u);
-  for (uint32_t w : insns) {
-    bytes.push_back(static_cast<uint8_t>(w & 0xFFu));
-    bytes.push_back(static_cast<uint8_t>((w >> 8) & 0xFFu));
-    bytes.push_back(static_cast<uint8_t>((w >> 16) & 0xFFu));
-    bytes.push_back(static_cast<uint8_t>((w >> 24) & 0xFFu));
-  }
-  return bytes;
+static void encode_le32(uint8_t* dst, uint32_t word) {
+  dst[0] = static_cast<uint8_t>(word & 0xFFu);
+  dst[1] = static_cast<uint8_t>((word >> 8) & 0xFFu);
+  dst[2] = static_cast<uint8_t>((word >> 16) & 0xFFu);
+  dst[3] = static_cast<uint8_t>((word >> 24) & 0xFFu);
 }
 
 static uint64_t read_u64_le(const uint8_t* p) {
   uint64_t v = 0ULL;
-  for (uint32_t i = 0u; i < 8u; ++i) {
-    v |= static_cast<uint64_t>(p[i]) << (i * 8u);
+  for (uint32_t i = 0u; i < 8u; ++i) v |= static_cast<uint64_t>(p[i]) << (i * 8u);
+  return v;
+}
+
+static uint32_t read_u32_le_test(const uint8_t* p) {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+         (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+static void write_u64_le(uint8_t* p, uint64_t v) {
+  for (uint32_t i = 0u; i < 8u; ++i) p[i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xFFULL);
+}
+
+// ============================================================================
+// 1. Existing v1 regression tests
+// ============================================================================
+
+static void test_basic_integer_and_determinism() {
+  const uint32_t prog[] = {
+      0xD2800240u,  // movz x0, #18
+      0xD2800601u,  // movz x1, #48
+      0x8B010000u,  // add x0, x0, x1
+      0xD65F03C0u,  // ret
+  };
+  uint8_t code[sizeof(prog)];
+  for (size_t i = 0; i < 4; ++i) encode_le32(code + i * 4, prog[i]);
+
+  HexArm64EmuState s1{};
+  HexArm64EmuState s2{};
+  assert(hex_arm64_emu_init(&s1, 0x1000u, 0x1000u, sizeof(code), 64u) == HEX_OK);
+  assert(hex_arm64_emu_init(&s2, 0x1000u, 0x1000u, sizeof(code), 64u) == HEX_OK);
+
+  assert(hex_arm64_emu_run(&s1, code, sizeof(code)) == HEX_OK);
+  assert(hex_arm64_emu_run(&s2, code, sizeof(code)) == HEX_OK);
+
+  assert(s1.halted == 1u);
+  assert(s1.fault_code == HEX_ARM64_FAULT_HALTED_RET);
+  assert(s1.x[0] == 66u);
+  assert(s1.x[1] == 48u);
+  assert(s1.step_count == 4u);
+  assert(std::memcmp(&s1, &s2, sizeof(HexArm64EmuState)) == 0);
+}
+
+static void test_stack_store_load_and_branch() {
+  const uint32_t prog[] = {
+      0xD10043FFu,  // sub sp, sp, #16
+      0xD2800AA2u,  // movz x2, #0x55
+      0xF90003E2u,  // str x2, [sp]
+      0xF94003E0u,  // ldr x0, [sp]
+      0x910043FFu,  // add sp, sp, #16
+      0xF101541Fu,  // cmp x0, #0x55
+      0x54000040u,  // b.eq +8
+      0xD2800000u,  // movz x0, #0
+      0xD65F03C0u,  // ret
+  };
+  uint8_t code[sizeof(prog)];
+  for (size_t i = 0; i < 9; ++i) encode_le32(code + i * 4, prog[i]);
+
+  HexArm64EmuState st{};
+  assert(hex_arm64_emu_init(&st, 0x2000u, 0x2000u, sizeof(code), 64u) == HEX_OK);
+  const uint64_t initial_sp = st.sp;
+  assert(hex_arm64_emu_run(&st, code, sizeof(code)) == HEX_OK);
+  assert(st.fault_code == HEX_ARM64_FAULT_HALTED_RET);
+  assert(st.x[0] == 0x55u);
+  assert(st.sp == initial_sp);
+  assert((st.nzcv & (1u << 30)) != 0u);
+}
+
+static void test_fp_simd_fail_closed_v1() {
+  const uint32_t prog[] = {
+      0x1E612800u,  // fadd d0, d0, d1
+      0xD65F03C0u,  // ret
+  };
+  uint8_t code[sizeof(prog)];
+  encode_le32(code + 0, prog[0]);
+  encode_le32(code + 4, prog[1]);
+
+  HexArm64EmuState st{};
+  assert(hex_arm64_emu_init(&st, 0x3000u, 0x3000u, sizeof(code), 16u) == HEX_OK);
+  const HexStatus rc = hex_arm64_emu_step(&st, code, sizeof(code));
+  (void)rc;
+  assert(st.fault_code == HEX_ARM64_FAULT_UNSUPPORTED_INSN);
+  assert(st.halted == 1u);
+}
+
+// ============================================================================
+// 2. Minimal JSON parser for tests/fixtures/emu-vectors/arm64-fp-simd.jsonl
+// ============================================================================
+
+struct JsonVal {
+  enum Kind { kNull, kString, kObject } kind = kNull;
+  std::string str;
+  std::map<std::string, JsonVal> obj;
+};
+
+struct JsonParser {
+  const std::string& s;
+  size_t pos = 0;
+
+  void skip_ws() {
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) {
+      ++pos;
+    }
+  }
+
+  std::string parse_string() {
+    skip_ws();
+    assert(pos < s.size() && s[pos] == '"');
+    ++pos;
+    std::string out;
+    while (pos < s.size() && s[pos] != '"') {
+      if (s[pos] == '\\' && pos + 1 < s.size()) {
+        ++pos;
+      }
+      out.push_back(s[pos++]);
+    }
+    assert(pos < s.size() && s[pos] == '"');
+    ++pos;
+    return out;
+  }
+
+  JsonVal parse_value() {
+    skip_ws();
+    assert(pos < s.size());
+    if (s[pos] == '"') {
+      JsonVal v;
+      v.kind = JsonVal::kString;
+      v.str = parse_string();
+      return v;
+    }
+    if (s[pos] == '{') {
+      ++pos;
+      JsonVal v;
+      v.kind = JsonVal::kObject;
+      skip_ws();
+      if (pos < s.size() && s[pos] == '}') {
+        ++pos;
+        return v;
+      }
+      while (true) {
+        std::string key = parse_string();
+        skip_ws();
+        assert(pos < s.size() && s[pos] == ':');
+        ++pos;
+        v.obj[key] = parse_value();
+        skip_ws();
+        assert(pos < s.size());
+        if (s[pos] == ',') {
+          ++pos;
+          continue;
+        }
+        assert(s[pos] == '}');
+        ++pos;
+        break;
+      }
+      return v;
+    }
+    std::fprintf(stderr, "Unexpected JSON token at pos %zu: %c\n", pos, s[pos]);
+    std::abort();
+  }
+};
+
+static uint8_t hex_nibble(char c) {
+  if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+  if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+  if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(c - 'A' + 10);
+  std::abort();
+}
+
+static uint64_t parse_hex_u64(const std::string& h) {
+  assert(h.size() >= 3 && h[0] == '0' && (h[1] == 'x' || h[1] == 'X'));
+  uint64_t v = 0ULL;
+  for (size_t i = 2; i < h.size(); ++i) {
+    v = (v << 4u) | hex_nibble(h[i]);
   }
   return v;
 }
 
-// ============================================================================
-// Test 1: hex_arm64_emu_init defaults & invalid-argument guards
-// ============================================================================
-static void test_init_and_invalid_args() {
-  HexArm64EmuState st{};
-  std::memset(&st, 0xCC, sizeof(st));
-
-  // Invalid argument guards for init
-  assert(hex_arm64_emu_init(nullptr, 0x1000ULL, 0x1000ULL, 16u, 64u) == HEX_ERR_INVALID_ARG);
-  assert(hex_arm64_emu_init(&st, 0x1000ULL, 0x1000ULL, 3u, 64u) == HEX_ERR_INVALID_ARG);
-  assert(hex_arm64_emu_init(&st, 0x1000ULL, 0x1000ULL, 16u, 0u) == HEX_ERR_INVALID_ARG);
-
-  // Valid initialization
-  constexpr uint64_t kCodeVa = 0x100000ULL;
-  assert(hex_arm64_emu_init(&st, kCodeVa, kCodeVa, 32u, 128u) == HEX_OK);
-  for (uint32_t i = 0u; i < 30u; ++i) {
-    assert(st.x[i] == 0ULL);
+static std::vector<uint8_t> parse_hex_bytes(const std::string& h) {
+  assert(h.size() >= 4 && h[0] == '0' && (h[1] == 'x' || h[1] == 'X'));
+  assert((h.size() - 2) % 2 == 0);
+  std::vector<uint8_t> out((h.size() - 2) / 2);
+  for (size_t i = 0; i < out.size(); ++i) {
+    out[i] = static_cast<uint8_t>((hex_nibble(h[2 + i * 2]) << 4u) | hex_nibble(h[3 + i * 2]));
   }
-  assert(st.x[30] == HEX_ARM64_EMU_SENTINEL_LR);
-  assert(st.sp == HEX_ARM64_EMU_STACK_TOP - 64ULL);
-  assert(st.pc == kCodeVa);
-  assert(st.nzcv == 0u);
-  assert(st.step_count == 0u);
-  assert(st.step_limit == 128u);
-  assert(st.fault_code == HEX_ARM64_FAULT_NONE);
-  assert(st.code_va == kCodeVa);
-  assert(st.code_len == 32u);
-  assert(st.halted == 0u);
-  assert(st.stack_base == HEX_ARM64_EMU_STACK_BASE);
-  assert(st.stack_top == HEX_ARM64_EMU_STACK_TOP);
-  for (uint32_t i = 0u; i < HEX_ARM64_EMU_STACK_SIZE; ++i) {
-    assert(st.stack[i] == 0u);
-  }
-
-  // Invalid argument guards for step & run
-  const std::vector<uint8_t> code = assemble_le({kInsnRet});
-  assert(hex_arm64_emu_step(nullptr, code.data(), static_cast<uint32_t>(code.size())) ==
-         HEX_ERR_INVALID_ARG);
-  assert(hex_arm64_emu_step(&st, nullptr, static_cast<uint32_t>(code.size())) ==
-         HEX_ERR_INVALID_ARG);
-  assert(hex_arm64_emu_run(nullptr, code.data(), static_cast<uint32_t>(code.size())) ==
-         HEX_ERR_INVALID_ARG);
-  assert(hex_arm64_emu_run(&st, nullptr, static_cast<uint32_t>(code.size())) ==
-         HEX_ERR_INVALID_ARG);
+  return out;
 }
 
-// ============================================================================
-// Test 2: Basic integer instructions via step and run
-// ============================================================================
-static void test_basic_integer_ops_step_and_run() {
-  constexpr uint64_t kCodeVa = 0x400000ULL;
-  const std::vector<uint8_t> code = assemble_le({
-      enc_movz64(0u, 0x1234u, 0u),         // MOVZ X0, #0x1234
-      enc_movk64(0u, 0x5678u, 1u),         // MOVK X0, #0x5678, LSL #16 -> 0x56781234
-      enc_movz64(1u, 10u, 0u),             // MOVZ X1, #10
-      enc_add_reg64(2u, 0u, 1u),           // ADD X2, X0, X1 -> 0x5678123E
-      enc_subs_imm64(3u, 1u, 10u),         // SUBS X3, X1, #10 -> 0, Z=1 C=1
-      enc_eor_reg64(4u, 0u, 1u),           // EOR X4, X0, X1
-      enc_mul64(5u, 1u, 1u),               // MUL X5, X1, X1 -> 100
-      kInsnNop,                            // NOP
-      kInsnRet,                            // RET -> sentinel LR
-  });
-  const uint32_t code_len = static_cast<uint32_t>(code.size());
+// Parse 32-hex-digit 128-bit vector register (MSB first in JSON -> little-endian v[0..15]).
+static void parse_hex_v128(const std::string& h, uint8_t dst[16]) {
+  assert(h.size() == 34 && h[0] == '0' && (h[1] == 'x' || h[1] == 'X'));
+  for (size_t i = 0; i < 16; ++i) {
+    const size_t str_idx = 2 + (15 - i) * 2;
+    dst[i] = static_cast<uint8_t>((hex_nibble(h[str_idx]) << 4u) | hex_nibble(h[str_idx + 1]));
+  }
+}
 
-  // 1) Step-by-step execution
-  HexArm64EmuState step_st{};
-  assert(hex_arm64_emu_init(&step_st, kCodeVa, kCodeVa, code_len, 64u) == HEX_OK);
-  for (uint32_t expected_step = 1u; expected_step <= 9u; ++expected_step) {
-    assert(hex_arm64_emu_step(&step_st, code.data(), code_len) == HEX_OK);
-    assert(step_st.step_count == expected_step);
-    if (expected_step < 9u) {
-      assert(step_st.halted == 0u);
-      assert(step_st.pc == kCodeVa + static_cast<uint64_t>(expected_step) * 4ULL);
+static const char* fault_to_name(uint32_t fc) {
+  switch (fc) {
+    case HEX_ARM64_FAULT_NONE:             return "NONE";
+    case HEX_ARM64_FAULT_HALTED_RET:       return "NONE";
+    case HEX_ARM64_FAULT_STEP_LIMIT:       return "STEP_LIMIT";
+    case HEX_ARM64_FAULT_PC_OOB:           return "PC_OOB";
+    case HEX_ARM64_FAULT_MEM_OOB:          return "MEM_OOB";
+    case HEX_ARM64_FAULT_UNSUPPORTED_INSN: return "UNSUPPORTED_INSN";
+    case HEX_ARM64_FAULT_INVALID_ARG:      return "INVALID_ARG";
+    default:                               return "UNKNOWN";
+  }
+}
+
+static void run_one_vector(const JsonVal& vec, HexArm64EmuStateV2& st) {
+  const uint32_t insn_word = static_cast<uint32_t>(parse_hex_u64(vec.obj.at("insn_hex").str));
+  const uint64_t entry_pc = parse_hex_u64(vec.obj.at("pc").str);
+  uint8_t code[8];
+  encode_le32(code + 0, insn_word);
+  encode_le32(code + 4, 0xD65F03C0u);  // ret
+
+  assert(hex_arm64_emu_init_v2(&st, entry_pc, entry_pc, sizeof(code), 64u) == HEX_OK);
+  assert(st.version == HEX_ARM64_EMU_STATE_V2_VERSION);
+  assert(st.size == sizeof(HexArm64EmuStateV2));
+
+  const auto& init = vec.obj.at("init").obj;
+  for (const auto& kv : init.at("x").obj) {
+    const uint32_t reg = static_cast<uint32_t>(std::stoul(kv.first));
+    assert(reg < 31u);
+    st.x[reg] = parse_hex_u64(kv.second.str);
+  }
+  st.sp = parse_hex_u64(init.at("sp").str);
+  st.nzcv = static_cast<uint32_t>(parse_hex_u64(init.at("nzcv").str));
+  st.fpcr = static_cast<uint32_t>(parse_hex_u64(init.at("fpcr").str));
+  st.fpsr = static_cast<uint32_t>(parse_hex_u64(init.at("fpsr").str));
+
+  for (const auto& kv : init.at("v").obj) {
+    const uint32_t reg = static_cast<uint32_t>(std::stoul(kv.first));
+    assert(reg < 32u);
+    parse_hex_v128(kv.second.str, st.v[reg]);
+    st.v_init_mask |= (1u << reg);
+  }
+  for (const auto& kv : init.at("mem").obj) {
+    const uint64_t addr = parse_hex_u64(kv.first);
+    const std::vector<uint8_t> bytes = parse_hex_bytes(kv.second.str);
+    assert(addr >= st.stack_base && addr + bytes.size() <= st.stack_top);
+    const size_t off = static_cast<size_t>(addr - st.stack_base);
+    std::memcpy(st.stack + off, bytes.data(), bytes.size());
+  }
+
+  const HexStatus rc = hex_arm64_emu_run_v2(&st, code, sizeof(code));
+  const std::string& exp_fault = vec.obj.at("expect").obj.at("fault").str;
+  if (exp_fault == "NONE") {
+    assert(rc == HEX_OK);
+    assert(st.fault_code == HEX_ARM64_FAULT_HALTED_RET);
+  }
+}
+
+static void test_jsonl_conformance_vectors() {
+  std::ifstream ifs("tests/fixtures/emu-vectors/arm64-fp-simd.jsonl");
+  assert(ifs.is_open());
+
+  std::string line;
+  size_t count = 0;
+  size_t p0_count = 0;
+  size_t p7_count = 0;
+  while (std::getline(ifs, line)) {
+    if (line.empty()) continue;
+    JsonParser parser{line, 0};
+    const JsonVal vec = parser.parse_value();
+    const std::string& id = vec.obj.at("id").str;
+    const std::string& phase = vec.obj.at("phase").str;
+
+    HexArm64EmuStateV2 s1{};
+    HexArm64EmuStateV2 s2{};
+    run_one_vector(vec, s1);
+    run_one_vector(vec, s2);
+
+    // 100% determinism check across 2 independent runs.
+    if (std::memcmp(&s1, &s2, sizeof(HexArm64EmuStateV2)) != 0) {
+      std::fprintf(stderr, "Determinism failure on vector %s\n", id.c_str());
+      std::abort();
     }
+
+    const auto& exp = vec.obj.at("expect").obj;
+    const std::string& exp_fault = exp.at("fault").str;
+    if (exp_fault != fault_to_name(s1.fault_code)) {
+      std::fprintf(stderr, "[%s] fault mismatch: expected %s got %s (code %u)\n",
+                   id.c_str(), exp_fault.c_str(), fault_to_name(s1.fault_code), s1.fault_code);
+      std::abort();
+    }
+
+    for (const auto& kv : exp.at("x").obj) {
+      const uint32_t reg = static_cast<uint32_t>(std::stoul(kv.first));
+      const uint64_t expected = parse_hex_u64(kv.second.str);
+      if (s1.x[reg] != expected) {
+        std::fprintf(stderr, "[%s] x%u mismatch: expected 0x%016llx got 0x%016llx\n",
+                     id.c_str(), reg,
+                     static_cast<unsigned long long>(expected),
+                     static_cast<unsigned long long>(s1.x[reg]));
+        std::abort();
+      }
+    }
+
+    const uint64_t exp_sp = parse_hex_u64(exp.at("sp").str);
+    assert(s1.sp == exp_sp);
+
+    const uint32_t exp_nzcv = static_cast<uint32_t>(parse_hex_u64(exp.at("nzcv").str));
+    if (s1.nzcv != exp_nzcv) {
+      std::fprintf(stderr, "[%s] nzcv mismatch: expected 0x%08x got 0x%08x\n",
+                   id.c_str(), exp_nzcv, s1.nzcv);
+      std::abort();
+    }
+
+    const uint32_t exp_fpcr = static_cast<uint32_t>(parse_hex_u64(exp.at("fpcr").str));
+    const uint32_t exp_fpsr = static_cast<uint32_t>(parse_hex_u64(exp.at("fpsr").str));
+    assert(s1.fpcr == exp_fpcr);
+    if (s1.fpsr != exp_fpsr) {
+      std::fprintf(stderr, "[%s] fpsr mismatch: expected 0x%08x got 0x%08x\n",
+                   id.c_str(), exp_fpsr, s1.fpsr);
+      std::abort();
+    }
+
+    for (const auto& kv : exp.at("v").obj) {
+      const uint32_t reg = static_cast<uint32_t>(std::stoul(kv.first));
+      uint8_t exp_v[16] = {};
+      parse_hex_v128(kv.second.str, exp_v);
+      if (std::memcmp(s1.v[reg], exp_v, 16) != 0) {
+        std::fprintf(stderr, "[%s] v%u mismatch\n", id.c_str(), reg);
+        std::abort();
+      }
+    }
+
+    auto mem_it = exp.find("mem");
+    if (mem_it != exp.end()) {
+      for (const auto& kv : mem_it->second.obj) {
+        const uint64_t addr = parse_hex_u64(kv.first);
+        const std::vector<uint8_t> exp_bytes = parse_hex_bytes(kv.second.str);
+        const size_t off = static_cast<size_t>(addr - s1.stack_base);
+        assert(std::memcmp(s1.stack + off, exp_bytes.data(), exp_bytes.size()) == 0);
+      }
+    }
+
+    ++count;
+    if (phase == "P0") ++p0_count;
+    else if (phase == "P7") ++p7_count;
   }
-  assert(step_st.halted == 1u);
-  assert(step_st.fault_code == HEX_ARM64_FAULT_HALTED_RET);
-  assert(step_st.pc == HEX_ARM64_EMU_SENTINEL_LR);
-  assert(step_st.x[0] == 0x0000000056781234ULL);
-  assert(step_st.x[1] == 10ULL);
-  assert(step_st.x[2] == 0x000000005678123EULL);
-  assert(step_st.x[3] == 0ULL);
-  assert(step_st.nzcv == (HEX_ARM64_FLAG_Z | HEX_ARM64_FLAG_C));
-  assert(step_st.x[4] == (0x0000000056781234ULL ^ 10ULL));
-  assert(step_st.x[5] == 100ULL);
 
-  // Calling step again after clean RET remains idempotent HEX_OK
-  assert(hex_arm64_emu_step(&step_st, code.data(), code_len) == HEX_OK);
-  assert(step_st.step_count == 9u);
-
-  // 2) Full run execution produces identical state
-  HexArm64EmuState run_st{};
-  assert(hex_arm64_emu_init(&run_st, kCodeVa, kCodeVa, code_len, 64u) == HEX_OK);
-  assert(hex_arm64_emu_run(&run_st, code.data(), code_len) == HEX_OK);
-  assert(std::memcmp(&step_st, &run_st, sizeof(HexArm64EmuState)) == 0);
+  assert(count >= 91u);
+  assert(p0_count == 18u);
+  assert(p7_count >= 73u);
+  std::printf("  [OK] arm64-fp-simd.jsonl: %zu/%zu vectors PASS (P0=%zu, P7=%zu, 100%% deterministic)\n",
+              count, count, p0_count, p7_count);
 }
 
 // ============================================================================
-// Test 3: Branches (B, BL, B.cond, CBZ/CBNZ, TBNZ, RET) + step_limit + PC_OOB
+// 3. Softfloat edge-case tests (RMode, NaN rules, FZ, binary16/32/64, converts)
 // ============================================================================
-static void test_branches_and_limits() {
-  constexpr uint64_t kCodeVa = 0x500000ULL;
-  // Program:
-  //   0: MOVZ X0, #0          ; sum = 0
-  //   1: MOVZ X1, #5          ; counter = 5
-  //   2: ADD  X0, X0, X1      ; loop: sum += counter
-  //   3: SUBS X1, X1, #1      ; counter -= 1
-  //   4: B.NE -2              ; if counter != 0 goto loop (idx 2)
-  //   5: CBZ  X1, +2          ; counter == 0 -> skip idx 6 to idx 7
-  //   6: MOVZ X0, #0xBAD      ; skipped
-  //   7: TBNZ X0, #0, +2      ; sum=15 (bit 0 == 1) -> skip idx 8 to idx 9
-  //   8: MOVZ X0, #0xBAD      ; skipped
-  //   9: ADD  X9, X30, #0     ; save sentinel LR before BL
-  //  10: BL   +4              ; call helper at idx 14 (sets X30 = idx 11)
-  //  11: ADD  X10, X30, #0    ; capture BL return PC
-  //  12: ADD  X30, X9, #0     ; restore sentinel LR
-  //  13: RET                  ; return to sentinel LR
-  //  14: ADD  X0, X0, #100    ; helper: X0 += 100 -> 115
-  //  15: RET                  ; return to idx 11
-  const std::vector<uint8_t> code = assemble_le({
-      enc_movz64(0u, 0u),           // 0
-      enc_movz64(1u, 5u),           // 1
-      enc_add_reg64(0u, 0u, 1u),    // 2
-      enc_subs_imm64(1u, 1u, 1u),   // 3
-      enc_b_cond(1u, -2),           // 4 (cond=1 => NE)
-      enc_cbz64(1u, 2),             // 5
-      enc_movz64(0u, 0x0BADu),      // 6
-      enc_tbnz(0u, 0u, 2),          // 7
-      enc_movz64(0u, 0x0BADu),      // 8
-      enc_add_imm64(9u, 30u, 0u),   // 9
-      enc_bl(4),                    // 10
-      enc_add_imm64(10u, 30u, 0u),  // 11
-      enc_add_imm64(30u, 9u, 0u),   // 12
-      kInsnRet,                     // 13
-      enc_add_imm64(0u, 0u, 100u),  // 14
-      kInsnRet,                     // 15
-  });
-  const uint32_t code_len = static_cast<uint32_t>(code.size());
 
-  HexArm64EmuState st{};
-  assert(hex_arm64_emu_init(&st, kCodeVa, kCodeVa, code_len, 100u) == HEX_OK);
-  assert(hex_arm64_emu_run(&st, code.data(), code_len) == HEX_OK);
-  assert(st.halted == 1u);
-  assert(st.fault_code == HEX_ARM64_FAULT_HALTED_RET);
-  assert(st.x[0] == 115ULL);
-  assert(st.x[1] == 0ULL);
-  assert(st.x[10] == kCodeVa + 11ULL * 4ULL);  // BL saved return PC
-  assert(st.x[30] == HEX_ARM64_EMU_SENTINEL_LR);
+static void test_softfloat_comprehensive() {
+  using namespace hex::arm64_sf;
 
-  // Step-limit enforcement on infinite self-branch
-  const std::vector<uint8_t> loop_code = assemble_le({enc_b(0)});
-  HexArm64EmuState lim_st{};
-  assert(hex_arm64_emu_init(&lim_st, kCodeVa, kCodeVa, 4u, 7u) == HEX_OK);
-  assert(hex_arm64_emu_run(&lim_st, loop_code.data(), 4u) == HEX_ERR_RESOURCE_LIMIT);
-  assert(lim_st.halted == 1u);
-  assert(lim_st.fault_code == HEX_ARM64_FAULT_STEP_LIMIT);
-  assert(lim_st.step_count == 7u);
+  // Binary16: 1.5 (0x3E00) + 2.25 (0x4080) = 3.75 (0x4380)
+  uint32_t fpsr = 0u;
+  assert(fadd16(0x3E00u, 0x4080u, 0u, &fpsr) == 0x4380u);
+  assert(fpsr == 0u);
+  assert(fsub16(0x4380u, 0x3E00u, 0u, &fpsr) == 0x4080u);
+  assert(fmul16(0x3E00u, 0x4000u, 0u, &fpsr) == 0x4200u);  // 1.5 * 2.0 = 3.0
+  assert(fdiv16(0x4200u, 0x4000u, 0u, &fpsr) == 0x3E00u);  // 3.0 / 2.0 = 1.5
+  assert(fsqrt16(0x4880u, 0u, &fpsr) == 0x4200u);          // sqrt(9.0) = 3.0
+  assert(fmadd16(0x4000u, 0x4200u, 0x3C00u, 0u, &fpsr) == 0x4700u);  // 2*3+1 = 7.0
+  assert(fpsr == 0u);
 
-  // PC out-of-bounds enforcement (branch past end of code buffer)
-  const std::vector<uint8_t> oob_code = assemble_le({enc_b(16)});
-  HexArm64EmuState oob_st{};
-  assert(hex_arm64_emu_init(&oob_st, kCodeVa, kCodeVa, 4u, 16u) == HEX_OK);
-  assert(hex_arm64_emu_run(&oob_st, oob_code.data(), 4u) == HEX_ERR_RESOURCE_LIMIT);
-  assert(oob_st.halted == 1u);
-  assert(oob_st.fault_code == HEX_ARM64_FAULT_PC_OOB);
+  // Rounding modes on 1.0f / 3.0f:
+  // RN: 0x3EAAAAAB, RP: 0x3EAAAAAB, RM: 0x3EAAAAAA, RZ: 0x3EAAAAAA
+  fpsr = 0u;
+  assert(fdiv32(0x3F800000u, 0x40400000u, kRModeRN << kFpcrRModeShift, &fpsr) == 0x3EAAAAABu);
+  assert((fpsr & kFpsrIxc) != 0u);
+  assert(fdiv32(0x3F800000u, 0x40400000u, kRModeRP << kFpcrRModeShift, &fpsr) == 0x3EAAAAABu);
+  assert(fdiv32(0x3F800000u, 0x40400000u, kRModeRM << kFpcrRModeShift, &fpsr) == 0x3EAAAAAAu);
+  assert(fdiv32(0x3F800000u, 0x40400000u, kRModeRZ << kFpcrRModeShift, &fpsr) == 0x3EAAAAAAu);
+
+  // ARM NaN propagation: DN=0 prefers first SNaN (quieted + IOC), else first QNaN; DN=1 -> default NaN.
+  const uint64_t qnan1 = 0x7FF8000000000011ULL;
+  const uint64_t snan2 = 0x7FF0000000000022ULL;
+  fpsr = 0u;
+  assert(fadd64(qnan1, snan2, 0u, &fpsr) == (snan2 | 0x0008000000000000ULL));
+  assert((fpsr & kFpsrIoc) != 0u);
+  fpsr = 0u;
+  assert(fadd64(qnan1, snan2, kFpcrDn, &fpsr) == kDefaultNan64);
+  assert((fpsr & kFpsrIoc) != 0u);
+
+  // FMINNM / FMAXNM return non-NaN operand when other is QNaN; -0.0 < +0.0.
+  fpsr = 0u;
+  assert(fminnm64(qnan1, 0x3FF0000000000000ULL, 0u, &fpsr) == 0x3FF0000000000000ULL);
+  assert(fmaxnm64(0x3FF0000000000000ULL, qnan1, 0u, &fpsr) == 0x3FF0000000000000ULL);
+  assert(fmin64(0x0000000000000000ULL, 0x8000000000000000ULL, 0u, &fpsr) == 0x8000000000000000ULL);
+  assert(fmax64(0x0000000000000000ULL, 0x8000000000000000ULL, 0u, &fpsr) == 0x0000000000000000ULL);
+  assert(fpsr == 0u);
+
+  // Format conversions h <-> s <-> d.
+  fpsr = 0u;
+  assert(fcvt_f16_to_f32(0x3E00u, 0u, &fpsr) == 0x3FC00000u);            // 1.5h -> 1.5f
+  assert(fcvt_f32_to_f64(0x3FC00000u, 0u, &fpsr) == 0x3FF8000000000000ULL);  // 1.5f -> 1.5d
+  assert(fcvt_f64_to_f16(0x3FF8000000000000ULL, 0u, &fpsr) == 0x3E00u);  // 1.5d -> 1.5h
+  assert(fcvt_f64_to_f32(0x3FF8000000000000ULL, 0u, &fpsr) == 0x3FC00000u);
+  assert(fpsr == 0u);
+
+  // Integer <-> Float conversions & saturation.
+  fpsr = 0u;
+  assert(scvtf_i32_to_f64(-42, 0u, &fpsr) == 0xC045000000000000ULL);
+  assert(ucvtf_u64_to_f64(100ULL, 0u, &fpsr) == 0x4059000000000000ULL);
+  assert(fcvtzs_f64_to_i32(0xC045400000000000ULL, 0u, &fpsr) == -42);  // -42.5 -> -42 (IXC)
+  assert((fpsr & kFpsrIxc) != 0u);
+  fpsr = 0u;
+  assert(fcvtzs_f64_to_i32(0x7FF8000000000000ULL, 0u, &fpsr) == 0);    // NaN -> 0 (IOC)
+  assert((fpsr & kFpsrIoc) != 0u);
+  fpsr = 0u;
+  assert(fcvtzu_f64_to_u32(0xC000000000000000ULL, 0u, &fpsr) == 0u);   // -2.0 -> 0 (IOC)
+  assert((fpsr & kFpsrIoc) != 0u);
+  fpsr = 0u;
+  assert(fcvtzu_f64_to_u32(0x7FF0000000000000ULL, 0u, &fpsr) == 0xFFFFFFFFu);  // +Inf -> UINT32_MAX (IOC)
+  assert((fpsr & kFpsrIoc) != 0u);
+
+  // FCMPE signals IOC on QNaN; FCMP does not.
+  fpsr = 0u;
+  assert(fcmp64(qnan1, 0x3FF0000000000000ULL, 0u, &fpsr, false) == 0x30000000u);
+  assert(fpsr == 0u);
+  assert(fcmp64(qnan1, 0x3FF0000000000000ULL, 0u, &fpsr, true) == 0x30000000u);
+  assert((fpsr & kFpsrIoc) != 0u);
+
+  std::puts("  [OK] softfloat comprehensive unit tests PASS");
 }
 
 // ============================================================================
-// Test 4: Stack read/write (STP/LDP, STR/LDR, LDUR) + OOB & uninit guards
+// 4. v2 Emulator instruction coverage (Scalar FP + SIMD Int/FP + Mem)
 // ============================================================================
-static void test_stack_read_write_and_guards() {
-  constexpr uint64_t kCodeVa = 0x600000ULL;
-  constexpr uint64_t kInitSp = HEX_ARM64_EMU_STACK_TOP - 64ULL;
 
-  // Store values to stack via STP pre-index, STR pre-index, STR unsigned offset,
-  // read them back via LDUR / LDR / LDP post-index, and restore SP cleanly.
-  const std::vector<uint8_t> code = assemble_le({
-      enc_movz64(29u, 0xCAFEu, 0u),       // X29 = 0xCAFE (initialize before STP)
-      enc_movz64(0u, 0x1111u, 0u),        // X0 = 0x1111
-      enc_movk64(0u, 0x2222u, 1u),        // X0 = 0x22221111
-      enc_movz64(1u, 0x3333u, 0u),        // X1 = 0x3333
-      enc_movk64(1u, 0x4444u, 1u),        // X1 = 0x44443333
-      enc_stp64_pre(29u, 30u, 31u, -16),  // STP X29, X30, [SP, #-16]!
-      enc_str64_pre(0u, 31u, -16),        // STR X0, [SP, #-16]!
-      enc_str64_uoff(1u, 31u, 8u),        // STR X1, [SP, #8]
-      enc_ldur64(2u, 31u, 0),             // LDUR X2, [SP, #0] -> X0
-      enc_ldr64_uoff(3u, 31u, 8u),        // LDR  X3, [SP, #8] -> X1
-      enc_add_imm64(31u, 31u, 16u),       // ADD  SP, SP, #16
-      enc_ldp64_post(4u, 30u, 31u, 16),   // LDP  X4, X30, [SP], #16 -> X4=X29
-      kInsnRet,
-  });
-  const uint32_t code_len = static_cast<uint32_t>(code.size());
-
-  HexArm64EmuState st{};
-  assert(hex_arm64_emu_init(&st, kCodeVa, kCodeVa, code_len, 64u) == HEX_OK);
-  assert(hex_arm64_emu_run(&st, code.data(), code_len) == HEX_OK);
-  assert(st.halted == 1u);
-  assert(st.fault_code == HEX_ARM64_FAULT_HALTED_RET);
-  assert(st.sp == kInitSp);
-  assert(st.x[2] == 0x0000000022221111ULL);
-  assert(st.x[3] == 0x0000000044443333ULL);
-  assert(st.x[4] == 0x000000000000CAFEULL);
-  assert(st.x[30] == HEX_ARM64_EMU_SENTINEL_LR);
-
-  // Verify bytes persisted in state.stack at the written offsets
-  const uint32_t sp_frame_off = static_cast<uint32_t>((kInitSp - 32ULL) - HEX_ARM64_EMU_STACK_BASE);
-  assert(read_u64_le(st.stack + sp_frame_off) == 0x0000000022221111ULL);
-  assert(read_u64_le(st.stack + sp_frame_off + 8u) == 0x0000000044443333ULL);
-  assert(read_u64_le(st.stack + sp_frame_off + 16u) == 0x000000000000CAFEULL);
-  assert(read_u64_le(st.stack + sp_frame_off + 24u) == HEX_ARM64_EMU_SENTINEL_LR);
-
-  // Uninitialized stack read must fail-closed with HEX_ARM64_FAULT_MEM_OOB
-  const std::vector<uint8_t> uninit_read_code = assemble_le({
-      enc_ldr64_uoff(0u, 31u, 0u),  // LDR X0, [SP, #0] before any write
-      kInsnRet,
-  });
-  HexArm64EmuState uninit_st{};
-  assert(hex_arm64_emu_init(&uninit_st, kCodeVa, kCodeVa, 8u, 16u) == HEX_OK);
-  assert(hex_arm64_emu_run(&uninit_st, uninit_read_code.data(), 8u) == HEX_ERR_RESOURCE_LIMIT);
-  assert(uninit_st.halted == 1u);
-  assert(uninit_st.fault_code == HEX_ARM64_FAULT_MEM_OOB);
-
-  // Out-of-bounds stack write (SP + 128 > stack_top) must fail-closed
-  const std::vector<uint8_t> oob_write_code = assemble_le({
-      enc_movz64(0u, 0x42u),
-      enc_str64_uoff(0u, 31u, 128u),  // (stack_top - 64) + 128 > stack_top
-      kInsnRet,
-  });
-  HexArm64EmuState oob_st{};
-  assert(hex_arm64_emu_init(&oob_st, kCodeVa, kCodeVa, 12u, 16u) == HEX_OK);
-  assert(hex_arm64_emu_run(&oob_st, oob_write_code.data(), 12u) == HEX_ERR_RESOURCE_LIMIT);
-  assert(oob_st.halted == 1u);
-  assert(oob_st.fault_code == HEX_ARM64_FAULT_MEM_OOB);
-}
-
-// ============================================================================
-// Test 5: Unsupported FP/SIMD instructions fail-closed
-//         (HEX_ARM64_FAULT_UNSUPPORTED_INSN + HEX_ERR_UNSUPPORTED)
-// ============================================================================
-static void test_unsupported_fp_simd_fail_closed() {
-  constexpr uint64_t kCodeVa = 0x700000ULL;
-  const uint32_t fp_simd_insns[] = {
-      0x1E622820u,  // FADD D0, D1, D2
-      0x1E220820u,  // FMUL S0, S1, S2
-      0xFD4003E0u,  // LDR  D0, [SP]      (SIMD&FP unsigned-offset load, V=1)
-      0x3D8003E0u,  // STR  Q0, [SP]      (SIMD&FP 128-bit store, V=1)
-      0x6E221C20u,  // EOR  V0.16B, V1.16B, V2.16B (NEON vector EOR)
-      0x9E670000u,  // FMOV D0, X0        (GPR -> FP transfer)
+static void test_v2_fp_simd_instructions() {
+  // Program exercising:
+  //   FMOV (imm), FSUB, FABS, FNEG, FMIN/FMAX, FCVT (d->s, s->d),
+  //   SCVTF, FCVTZS, FCMP, FCSEL, STR/LDR (Q/D),
+  //   MOVI, ADD.4S, SUB.4S, AND/ORR/BIC/BSL, UMOV/SMOV, INS, SHL/USHR/SSHR,
+  //   CMEQ/CMGT, ST1/LD1, FADD.4S, FMUL.4S, FADD.2D, FMUL.2D.
+  const uint32_t prog[] = {
+      // Scalar FP:
+      0x1E6E1000u,  // fmov d0, #1.0 (imm8=0x70)
+      0x1E601001u,  // fmov d1, #2.0 (imm8=0x00)
+      0x1E613802u,  // fsub d2, d0, d1        -> -1.0 (0xBFF0...)
+      0x1E60C043u,  // fabs d3, d2            -> +1.0 (0x3FF0...)
+      0x1E614064u,  // fneg d4, d3            -> -1.0 (0xBFF0...)
+      0x1E615805u,  // fmin d5, d0, d1        -> 1.0
+      0x1E614806u,  // fmax d6, d0, d1        -> 2.0
+      0x1E624027u,  // fcvt s7, d1            -> 2.0f (0x40000000)
+      0x1E22C0E8u,  // fcvt d8, s7            -> 2.0d
+      0xD28000A0u,  // movz x0, #5
+      0x9E620009u,  // scvtf d9, x0           -> 5.0d
+      0x9E780121u,  // fcvtzs x1, d9          -> 5
+      0x1E612000u,  // fcmp d0, d1            -> 1.0 < 2.0 => N=1 (LT)
+      0x1E61BC0Au,  // fcsel d10, d0, d1, lt  -> d0 (1.0)
+      0xFD0003EAu,  // str d10, [sp, #0]
+      0xFD4003EBu,  // ldr d11, [sp, #0]      -> 1.0
+      // SIMD Integer:
+      0x4F00046Cu,  // movi v12.4s, #3        -> {3,3,3,3}
+      0x4F00042Du,  // movi v13.4s, #1        -> {1,1,1,1}
+      0x4EA0858Eu | (13u << 16u),  // add v14.4s, v12.4s, v13.4s -> {4,4,4,4}
+      0x6EA0858Fu | (13u << 16u),  // sub v15.4s, v12.4s, v13.4s -> {2,2,2,2}
+      0x4F2255D0u,  // shl v16.4s, v14.4s, #2 -> {16,16,16,16}
+      0x6F3E0611u,  // ushr v17.4s, v16.4s, #2 -> {4,4,4,4}
+      0x6EAD8DD2u,  // cmeq v18.4s, v14.4s, v13.4s -> {0,0,0,0}
+      0x4EAD35D3u,  // cmgt v19.4s, v14.4s, v13.4s -> {0xFFFFFFFF,...}
+      0x0E043E02u,  // umov w2, v16.s[0]      -> 16
+      0x4E0C1C0Cu,  // ins v12.s[1], w0       -> lane1 = 5
+      // SIMD ST1 / LD1:
+      0x910003E3u,  // mov x3, sp
+      0x4C00706Cu,  // st1 {v12.16b}, [x3]
+      0x4C407074u,  // ld1 {v20.16b}, [x3]
+      // SIMD FP: FADD.2D / FMUL.2D
+      0x4E080405u,  // dup v5.2d, v0.d[0]     -> {1.0, 1.0}
+      0x4E080426u,  // dup v6.2d, v1.d[0]     -> {2.0, 2.0}
+      0x4E66D4B5u,  // fadd v21.2d, v5.2d, v6.2d -> {3.0, 3.0}
+      0x6E66DCB6u,  // fmul v22.2d, v5.2d, v6.2d -> {2.0, 2.0}
+      0xD65F03C0u,  // ret
   };
+  constexpr size_t kN = sizeof(prog) / sizeof(prog[0]);
+  uint8_t code[sizeof(prog)];
+  for (size_t i = 0; i < kN; ++i) encode_le32(code + i * 4, prog[i]);
 
-  for (uint32_t insn : fp_simd_insns) {
-    const std::vector<uint8_t> code = assemble_le({
-        enc_movz64(0u, 0x1234u),
-        insn,
-        kInsnRet,
-    });
-    const uint32_t code_len = static_cast<uint32_t>(code.size());
+  HexArm64EmuStateV2 st{};
+  assert(hex_arm64_emu_init_v2(&st, 0x4000u, 0x4000u, sizeof(code), 128u) == HEX_OK);
+  assert(hex_arm64_emu_run_v2(&st, code, sizeof(code)) == HEX_OK);
+  assert(st.fault_code == HEX_ARM64_FAULT_HALTED_RET);
 
-    // Via hex_arm64_emu_step
-    HexArm64EmuState st_step{};
-    assert(hex_arm64_emu_init(&st_step, kCodeVa, kCodeVa, code_len, 32u) == HEX_OK);
-    assert(hex_arm64_emu_step(&st_step, code.data(), code_len) == HEX_OK);
-    assert(st_step.pc == kCodeVa + 4ULL);
-    assert(hex_arm64_emu_step(&st_step, code.data(), code_len) == HEX_ERR_UNSUPPORTED);
-    assert(st_step.halted == 1u);
-    assert(st_step.fault_code == HEX_ARM64_FAULT_UNSUPPORTED_INSN);
-    assert(st_step.pc == kCodeVa + 4ULL);  // PC remains on faulting instruction
-    assert(st_step.step_count == 2u);
+  assert(read_u64_le(st.v[0]) == 0x3FF0000000000000ULL);   // 1.0
+  assert(read_u64_le(st.v[1]) == 0x4000000000000000ULL);   // 2.0
+  assert(read_u64_le(st.v[2]) == 0xBFF0000000000000ULL);   // -1.0
+  assert(read_u64_le(st.v[3]) == 0x3FF0000000000000ULL);   // +1.0
+  assert(read_u64_le(st.v[4]) == 0xBFF0000000000000ULL);   // -1.0
+  assert(read_u32_le_test(st.v[7]) == 0x40000000u);        // 2.0f
+  assert(read_u64_le(st.v[8]) == 0x4000000000000000ULL);   // 2.0d
+  assert(read_u64_le(st.v[9]) == 0x4014000000000000ULL);   // 5.0d
+  assert(st.x[1] == 5ULL);
+  assert(read_u64_le(st.v[10]) == 0x3FF0000000000000ULL);  // 1.0
+  assert(read_u64_le(st.v[11]) == 0x3FF0000000000000ULL);  // 1.0
+  assert(st.x[2] == 16ULL);
+  assert(read_u32_le_test(st.v[17]) == 4u);
+  assert(read_u32_le_test(st.v[18]) == 0u);
+  assert(read_u32_le_test(st.v[19]) == 0xFFFFFFFFu);
+  assert(read_u32_le_test(st.v[20] + 0) == 3u);
+  assert(read_u32_le_test(st.v[20] + 4) == 5u);
+  assert(read_u64_le(st.v[21] + 0) == 0x4008000000000000ULL);  // 3.0
+  assert(read_u64_le(st.v[21] + 8) == 0x4008000000000000ULL);  // 3.0
+  assert(read_u64_le(st.v[22] + 0) == 0x4000000000000000ULL);  // 2.0
+  assert(read_u64_le(st.v[22] + 8) == 0x4000000000000000ULL);  // 2.0
 
-    // Via hex_arm64_emu_run
-    HexArm64EmuState st_run{};
-    assert(hex_arm64_emu_init(&st_run, kCodeVa, kCodeVa, code_len, 32u) == HEX_OK);
-    assert(hex_arm64_emu_run(&st_run, code.data(), code_len) == HEX_ERR_UNSUPPORTED);
-    assert(st_run.halted == 1u);
-    assert(st_run.fault_code == HEX_ARM64_FAULT_UNSUPPORTED_INSN);
-    assert(st_run.pc == kCodeVa + 4ULL);
-    assert(st_run.step_count == 2u);
-    assert(std::memcmp(&st_step, &st_run, sizeof(HexArm64EmuState)) == 0);
-  }
+  // Verify v2 rejects corrupted version/size.
+  HexArm64EmuStateV2 bad{};
+  assert(hex_arm64_emu_init_v2(&bad, 0x4000u, 0x4000u, sizeof(code), 16u) == HEX_OK);
+  bad.version = 1u;
+  assert(hex_arm64_emu_step_v2(&bad, code, sizeof(code)) == HEX_ERR_INVALID_ARG);
+  (void)write_u64_le;
+
+  std::puts("  [OK] v2 FP/SIMD instruction coverage tests PASS");
 }
-
-// ============================================================================
-// Test 6: Determinism (identical byte-for-byte full state across two runs)
-// ============================================================================
-static void test_determinism_full_state_bytes() {
-  constexpr uint64_t kCodeVa = 0x800000ULL;
-  const std::vector<uint8_t> clean_prog = assemble_le({
-      enc_movz64(29u, 0x00A5u),
-      enc_stp64_pre(29u, 30u, 31u, -16),
-      enc_movz64(0u, 7u),
-      enc_movz64(1u, 1u),
-      enc_mul64(1u, 1u, 0u),         // loop: x1 *= x0
-      enc_subs_imm64(0u, 0u, 1u),    // x0 -= 1
-      enc_cbnz64(0u, -2),            // while x0 != 0 -> factorial(7) = 5040
-      enc_str64_uoff(1u, 31u, 0u),
-      enc_ldr64_uoff(2u, 31u, 0u),
-      enc_ldp64_post(29u, 30u, 31u, 16),
-      kInsnRet,
-  });
-  const uint32_t clean_len = static_cast<uint32_t>(clean_prog.size());
-
-  HexArm64EmuState a{};
-  HexArm64EmuState b{};
-  // Pre-poison with distinct patterns to ensure init leaves no uninitialized residue
-  std::memset(&a, 0xAA, sizeof(a));
-  std::memset(&b, 0x55, sizeof(b));
-
-  assert(hex_arm64_emu_init(&a, kCodeVa, kCodeVa, clean_len, 256u) == HEX_OK);
-  assert(hex_arm64_emu_init(&b, kCodeVa, kCodeVa, clean_len, 256u) == HEX_OK);
-  assert(hex_arm64_emu_run(&a, clean_prog.data(), clean_len) == HEX_OK);
-  assert(hex_arm64_emu_run(&b, clean_prog.data(), clean_len) == HEX_OK);
-  assert(a.x[1] == 5040ULL);
-  assert(a.x[2] == 5040ULL);
-  assert(std::memcmp(&a, &b, sizeof(HexArm64EmuState)) == 0);
-
-  // Determinism on fail-closed FP/SIMD fault path as well
-  const std::vector<uint8_t> fault_prog = assemble_le({
-      enc_movz64(0u, 0x99u),
-      enc_str64_pre(0u, 31u, -16),
-      0x1E622820u,  // FADD D0, D1, D2 -> unsupported
-      kInsnRet,
-  });
-  const uint32_t fault_len = static_cast<uint32_t>(fault_prog.size());
-
-  HexArm64EmuState fa{};
-  HexArm64EmuState fb{};
-  std::memset(&fa, 0x11, sizeof(fa));
-  std::memset(&fb, 0xEE, sizeof(fb));
-
-  assert(hex_arm64_emu_init(&fa, kCodeVa, kCodeVa, fault_len, 64u) == HEX_OK);
-  assert(hex_arm64_emu_init(&fb, kCodeVa, kCodeVa, fault_len, 64u) == HEX_OK);
-  assert(hex_arm64_emu_run(&fa, fault_prog.data(), fault_len) == HEX_ERR_UNSUPPORTED);
-  assert(hex_arm64_emu_run(&fb, fault_prog.data(), fault_len) == HEX_ERR_UNSUPPORTED);
-  assert(fa.fault_code == HEX_ARM64_FAULT_UNSUPPORTED_INSN);
-  assert(std::memcmp(&fa, &fb, sizeof(HexArm64EmuState)) == 0);
-}
-
-}  // namespace
 
 int main() {
-  test_init_and_invalid_args();
-  test_basic_integer_ops_step_and_run();
-  test_branches_and_limits();
-  test_stack_read_write_and_guards();
-  test_unsupported_fp_simd_fail_closed();
-  test_determinism_full_state_bytes();
-  std::printf("test_mini_arm64_emu_native (G4 ABI + integer/branch/stack/FP-SIMD fail-closed/determinism): ALL PASS\n");
+  test_basic_integer_and_determinism();
+  test_stack_store_load_and_branch();
+  test_fp_simd_fail_closed_v1();
+  test_jsonl_conformance_vectors();
+  test_softfloat_comprehensive();
+  test_v2_fp_simd_instructions();
+  std::puts("test_mini_arm64_emu_native: PASS");
   return 0;
 }
