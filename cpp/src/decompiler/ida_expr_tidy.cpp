@@ -197,9 +197,15 @@ static uint32_t strip_sink_cast(TidyCtx& c, uint32_t eid, const Type& target_typ
     if (t.k == TK_PTR) {
       if (target_type.str.eq_c("void") && t.str.eq_c("void") && et.k == TK_PTR) return e.a;
       if (!target_type.str.eq_c("fn") && same_type(c.arena, t, target_type) &&
-          (et.k == TK_PTR || (c.pool.nodes[e.a].kind == NK_NUM && is_zero_lit(c.pool.nodes[e.a].text)))) {
+          ((et.k == TK_PTR && (!c.reexecutable || same_type(c.arena, et, target_type) ||
+                               et.str.eq_c("void") || target_type.str.eq_c("void"))) ||
+           (c.pool.nodes[e.a].kind == NK_NUM && is_zero_lit(c.pool.nodes[e.a].text)))) {
         return e.a;
       }
+    }
+    if (is_ptr_int_type(e.text) && et.k == TK_PTR && !target_type.str.eq_c("fn") &&
+        (same_type(c.arena, et, target_type) || et.str.eq_c("void") || target_type.str.eq_c("void"))) {
+      return e.a;
     }
     return eid;
   }
@@ -450,15 +456,21 @@ static uint32_t tidy_bin(TidyCtx& c, Str op, uint32_t l, uint32_t r) {
     NumVal rv = (c.pool.nodes[r].kind == NK_NUM) ? parse_num_val(c.pool.nodes[r].text) : NumVal{};
     Type lt = c.type_of(l, nullptr);
     if (lv.valid && !lv.overflow_u64 && lv.val == 0ULL && rv.valid && !rv.overflow_u64 &&
-        is_int(lt) && lt.w >= 32u && rv.val < lt.w) {
-      return l;
+        is_int(lt) && rv.val < 64ULL) {
+      if (lt.w >= 32u && rv.val < lt.w) return l;
+      const char* ztxt = (!lt.s && lt.w >= 32u) ? (lt.w == 64u ? "0ULL" : "0u") : "0";
+      uint32_t znode = c.pool.make_num(str_c(ztxt));
+      if (c.arena.oom) return l;
+      return znode;
     }
     if (c.pool.nodes[l].kind == NK_CAST && c.pool.nodes[c.pool.nodes[l].a].kind == NK_NUM &&
         rv.valid && !rv.overflow_u64) {
       NumVal ilv = parse_num_val(c.pool.nodes[c.pool.nodes[l].a].text);
       Type ct0 = parse_type_arena(c.arena, c.pool.nodes[l].text);
       if (ilv.valid && !ilv.overflow_u64 && ilv.val == 0ULL && is_int(ct0) && ct0.w >= 32u && rv.val < ct0.w) {
-        return c.pool.make_num(str_c(ct0.w == 64u ? (ct0.s ? "0LL" : "0ULL") : (ct0.s ? "0" : "0u")));
+        uint32_t znode = c.pool.make_num(str_c(ct0.w == 64u ? (ct0.s ? "0LL" : "0ULL") : (ct0.s ? "0" : "0u")));
+        if (c.arena.oom) return l;
+        return znode;
       }
     }
     if (rv.valid && !rv.overflow_u64 && rv.val == 0ULL && is_int(lt) && lt.w >= 32u) return l;
@@ -1002,43 +1014,74 @@ static int8_t eval_const_bool(TidyCtx& c, uint32_t nid, uint32_t depth = 0u) {
   return -1;
 }
 
+static bool is_zero_int_const(TidyCtx& c, uint32_t nid) {
+  if (nid == kNoNode || c.pool.nodes[nid].kind != NK_NUM) return false;
+  if (is_zero_lit(c.pool.nodes[nid].text)) return true;
+  NumVal nv = parse_num_val(c.pool.nodes[nid].text);
+  return nv.valid && !nv.overflow_u64 && nv.val == 0ULL;
+}
+
+static bool is_safe_ptr_cast_inner(TidyCtx& c, uint32_t nid) {
+  if (nid == kNoNode) return false;
+  if (is_zero_int_const(c, nid)) return true;
+  Type iet = c.type_of(nid, nullptr);
+  return iet.k == TK_PTR || (is_int(iet) && iet.w == 64u);
+}
+
 static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 0u) {
-  if (nid == kNoNode || depth > kMaxDepth) return nid;
+  if (nid == kNoNode || depth > kMaxDepth || c.arena.oom) return nid;
   const ExprNode n = c.pool.nodes[nid]; // copy by value (pool may grow)
 
   if (n.kind == NK_CAST) {
     Type t = parse_type_arena(c.arena, n.text);
     uint32_t inner = n.a;
     if (t.k == TK_PTR && c.pool.nodes[inner].kind == NK_CAST) {
-      Type it = parse_type_arena(c.arena, c.pool.nodes[inner].text);
-      Type iet = c.type_of(c.pool.nodes[inner].a, nullptr);
-      if (is_int(it) && it.w == 64u && (iet.k == TK_PTR || (!c.reexecutable && is_int(iet) && iet.w >= 32u))) {
-        return tidy_node(c, c.pool.make_cast(n.text, c.pool.nodes[inner].a), w, depth + 1u);
+      uint32_t inner_a = c.pool.nodes[inner].a;
+      if (!c.reexecutable || !t.str.eq_c("fn") || is_zero_int_const(c, inner_a)) {
+        Type it = parse_type_arena(c.arena, c.pool.nodes[inner].text);
+        if (is_int(it) && it.w == 64u) {
+          Type iet = c.type_of(inner_a, nullptr);
+          if (is_safe_ptr_cast_inner(c, inner_a) || (!c.reexecutable && is_int(iet) && iet.w >= 32u)) {
+            uint32_t next_cast = c.pool.make_cast(n.text, inner_a);
+            if (c.arena.oom) return nid;
+            return tidy_node(c, next_cast, w, depth + 1u);
+          }
+        }
       }
     }
     if (!c.reexecutable && t.k == TK_PTR) {
       uint32_t stripped = strip_safe_ptr_u64(c, inner);
-      if (stripped != inner) return tidy_node(c, c.pool.make_cast(n.text, stripped), w, depth + 1u);
+      if (stripped != inner) {
+        uint32_t next_cast = c.pool.make_cast(n.text, stripped);
+        if (c.arena.oom) return nid;
+        return tidy_node(c, next_cast, w, depth + 1u);
+      }
     }
     if (c.pool.nodes[inner].kind == NK_CAST) {
       Type t2 = parse_type_arena(c.arena, c.pool.nodes[inner].text);
       Type et2 = c.type_of(c.pool.nodes[inner].a, nullptr);
       bool keep_uintptr = c.reexecutable && is_ptr_int_type(c.pool.nodes[inner].text) && !is_ptr_int_type(n.text);
-      if (!keep_uintptr && same_type(c.arena, t, t2)) return tidy_node(c, inner, w, depth + 1u);
+      if (same_type(c.arena, t, t2)) return tidy_node(c, inner, w, depth + 1u);
       if (!keep_uintptr && !(c.reexecutable && is_ptr_int_type(c.pool.nodes[inner].text)) && is_int(t) && is_int(t2) &&
           ((is_int(et2) && t2.w >= t.w) || is_bool_expr(c, c.pool.nodes[inner].a))) {
-        return tidy_node(c, c.pool.make_cast(n.text, c.pool.nodes[inner].a), w, depth + 1u);
+        uint32_t next_cast = c.pool.make_cast(n.text, c.pool.nodes[inner].a);
+        if (c.arena.oom) return nid;
+        return tidy_node(c, next_cast, w, depth + 1u);
       }
     }
     uint8_t inner_w = is_int(t) ? ((w != 0u && w < t.w) ? w : t.w) : 0u;
     uint32_t e = tidy_node(c, inner, (is_int(t) && is_int(c.type_of(inner, nullptr))) ? inner_w : 0u, depth + 1u);
+    if (c.arena.oom) return nid;
     if (t.k == TK_PTR) {
       bool did_direct = false;
       if (c.pool.nodes[e].kind == NK_CAST) {
-        Type et2 = parse_type_arena(c.arena, c.pool.nodes[e].text);
-        if (is_int(et2) && et2.w == 64u && c.type_of(c.pool.nodes[e].a, nullptr).k == TK_PTR) {
-          e = c.pool.nodes[e].a;
-          did_direct = true;
+        uint32_t ea = c.pool.nodes[e].a;
+        if (!c.reexecutable || !t.str.eq_c("fn") || is_zero_int_const(c, ea)) {
+          Type et2 = parse_type_arena(c.arena, c.pool.nodes[e].text);
+          if (is_int(et2) && et2.w == 64u && is_safe_ptr_cast_inner(c, ea)) {
+            e = ea;
+            did_direct = true;
+          }
         }
       }
       if (!did_direct) e = strip_safe_ptr_u64(c, e);
@@ -1047,7 +1090,7 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
       Type t2 = parse_type_arena(c.arena, c.pool.nodes[e].text);
       Type et2 = c.type_of(c.pool.nodes[e].a, nullptr);
       bool keep_uintptr = c.reexecutable && is_ptr_int_type(c.pool.nodes[e].text) && !is_ptr_int_type(n.text);
-      if (!keep_uintptr && same_type(c.arena, t, t2)) return e;
+      if (same_type(c.arena, t, t2)) return e;
       if (t.k == TK_FLOAT && t.w == 32u && t2.k == TK_FLOAT && t2.w == 64u && et2.k == TK_FLOAT && et2.w == 32u) {
         return c.pool.nodes[e].a;
       }

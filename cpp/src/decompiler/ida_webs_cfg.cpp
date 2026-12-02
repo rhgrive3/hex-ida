@@ -1081,11 +1081,11 @@ static bool scan_opaque_impl(Str s, Str v, bool check_assign) {
         return true;
       }
     }
-    // 2. Addr-of: &\s*v\b(?!\s*[&=])
+    // 2. Addr-of: (?<!&)&(?!&)[\s(]*v\b(?!\s*[&=])
     {
       uint32_t q = i;
-      while (q > 0u && is_ws(s.p[q - 1u])) --q;
-      if (q >= 1u && s.p[q - 1u] == '&') {
+      while (q > 0u && (is_ws(s.p[q - 1u]) || s.p[q - 1u] == '(')) --q;
+      if (q >= 1u && s.p[q - 1u] == '&' && (q == 1u || s.p[q - 2u] != '&')) {
         uint32_t r = end;
         while (r < s.n && is_ws(s.p[r])) ++r;
         if (r >= s.n || (s.p[r] != '&' && s.p[r] != '=')) {
@@ -1143,8 +1143,8 @@ bool has_addr_of(Str s, Str v) {
     uint32_t end = i + v.n;
     if ((i > 0u && is_ident_char(s.p[i - 1u])) || (end < s.n && is_ident_char(s.p[end]))) continue;
     uint32_t q = i;
-    while (q > 0u && is_ws(s.p[q - 1u])) --q;
-    if (q >= 1u && s.p[q - 1u] == '&') {
+    while (q > 0u && (is_ws(s.p[q - 1u]) || s.p[q - 1u] == '(')) --q;
+    if (q >= 1u && s.p[q - 1u] == '&' && (q == 1u || s.p[q - 2u] != '&')) {
       uint32_t r = end;
       while (r < s.n && is_ws(s.p[r])) ++r;
       if (r >= s.n || (s.p[r] != '&' && s.p[r] != '=')) return true;

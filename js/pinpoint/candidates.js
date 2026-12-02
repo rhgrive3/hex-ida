@@ -398,6 +398,56 @@ export function composeCandidateFields(fields, cxxFields, swiftInput = null, cxx
  * @param {{ program?: object, fields?: object, strings?: Array, matchedStrings?: Array }} opts
  * @returns {Map<string, number>}
  */
+const STRING_SEARCH_CACHE = new WeakMap();
+
+function getPreparedStrings(strings) {
+  let prepared = STRING_SEARCH_CACHE.get(strings);
+  if (prepared) return prepared;
+  prepared = [];
+  for (let i = 0; i < strings.length; i++) {
+    const item = strings[i];
+    if (!item || typeof item.text !== 'string' || item.text.length < 2) continue;
+    prepared.push({ s: item, lower: item.text.toLowerCase() });
+  }
+  STRING_SEARCH_CACHE.set(strings, prepared);
+  return prepared;
+}
+
+function goalAsciiPrefilterTokens(goal) {
+  if (!goal) return null;
+  const toks = new Set();
+  const addFrom = (str) => {
+    if (typeof str !== 'string') return;
+    const norm = normalizeFieldName(str);
+    for (const w of norm.split(' ')) {
+      if (w.length >= 2 && /^[a-z0-9]+$/.test(w)) toks.add(w);
+    }
+  };
+  if (goal.text) addFrom(goal.text);
+  if (Array.isArray(goal.words)) {
+    for (const w of goal.words) {
+      const lw = String(w || '').toLowerCase();
+      if (lw.length >= 2 && /^[a-z0-9]+$/.test(lw)) toks.add(lw);
+      else return null; // non-ASCII term: do not prefilter
+    }
+  }
+  if (Array.isArray(goal.terms)) {
+    for (const t of goal.terms) {
+      const lw = String(t?.word || t || '').toLowerCase();
+      if (lw.length >= 2 && /^[a-z0-9]+$/.test(lw)) toks.add(lw);
+      else if (lw.length > 0 && /[^a-z0-9 _-]/.test(lw)) return null;
+    }
+  }
+  if (Array.isArray(goal.extraTerms)) {
+    for (const t of goal.extraTerms) {
+      const lw = String(t?.word || t || '').toLowerCase();
+      if (lw.length >= 2 && /^[a-z0-9]+$/.test(lw)) toks.add(lw);
+      else if (lw.length > 0 && /[^a-z0-9 _-]/.test(lw)) return null;
+    }
+  }
+  return toks.size > 0 && toks.size <= 12 ? [...toks] : null;
+}
+
 export function classesReferencingGoalStrings(goal, opts) {
   const out = new Map();
   const o = opts || {};
@@ -412,9 +462,25 @@ export function classesReferencingGoalStrings(goal, opts) {
     }
   } else {
     if (!strings || !strings.length) return out;
-    for (const s of strings) {
-      const m = matchText(goal, s.text);
-      if (m && m.score >= 0.5) matched.push({ s, m });
+    const preTokens = goalAsciiPrefilterTokens(goal);
+    if (preTokens) {
+      const prepared = getPreparedStrings(strings);
+      const tLen = preTokens.length;
+      for (let i = 0; i < prepared.length; i++) {
+        const entry = prepared[i];
+        let hit = false;
+        for (let j = 0; j < tLen; j++) {
+          if (entry.lower.includes(preTokens[j])) { hit = true; break; }
+        }
+        if (!hit) continue;
+        const m = matchText(goal, entry.s.text);
+        if (m && m.score >= 0.5) matched.push({ s: entry.s, m });
+      }
+    } else {
+      for (const s of strings) {
+        const m = matchText(goal, s.text);
+        if (m && m.score >= 0.5) matched.push({ s, m });
+      }
     }
   }
   matched.sort((a, b) => b.m.score - a.m.score);
@@ -687,6 +753,15 @@ export function collectFieldCandidates(goal, opts) {
       perIvar[i] = { nameHit, propHit };
     }
 
+    if (!clsCxx && siblings === 0) {
+      const info = categoryOf ? categoryOf.get(cls.name) || null : null;
+      const wanted = goal && Object.hasOwn(GOAL_TO_CATEGORY, goal.id) ? GOAL_TO_CATEGORY[goal.id] : [];
+      const catHit = !!(info && wanted.includes(info.category));
+      if (!catHit && !matchText(goal, cls.name)) {
+        universe += ivars.length;
+        continue;
+      }
+    }
     const ctx = buildClassContext(cls, goal, categoryOf, classStringHits, vendors, siblings);
     for (let i = 0; i < ivars.length; i++) {
       const iv = ivars[i];

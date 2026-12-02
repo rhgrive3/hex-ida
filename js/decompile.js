@@ -472,19 +472,11 @@ function tryWasmDecompile(model, opts) {
       const inputLines = Array.isArray(wasmRes.lines) && wasmRes.lines.length > 0
         ? wasmRes.lines
         : wasmRes.pseudocode.split('\n');
-      const liftOpts = {};
-      if (isArm64Ilp32) liftOpts.pointerSizeBytes = 4;
-      if (opts?.dwarfTypes) liftOpts.dwarfTypes = opts.dwarfTypes;
-      if (opts?.functionDwarfTypes) liftOpts.functionDwarfTypes = opts.functionDwarfTypes;
-      if (opts?.functionPrototype) liftOpts.functionPrototype = opts.functionPrototype;
-      const dwarfGlobals = opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null;
-      if (dwarfGlobals) liftOpts.dwarfGlobals = dwarfGlobals;
-      const binaryBytes = opts?.fileBytes ?? model?.fileBytes ?? null;
-      const structRegistry = getBinaryInferredStructRegistry(binaryBytes);
-      const addrHex = baseAddr != null ? BigInt(baseAddr).toString(16).toLowerCase() : '';
-      const knownInferred = lookupInferredParamStructs(structRegistry, addrHex, funcName);
-      if (knownInferred) liftOpts.inferredParamStructs = knownInferred;
-      liftOpts._outInferredTypedefs = [];
+      const { liftOpts, structRegistry, addrHex } = buildReexecutableLiftOpts(model, opts, {
+        isArm64Ilp32,
+        baseAddr,
+        funcName,
+      });
       const normalizedLines = normalizeStackSlotAliases(inputLines);
       const lifted = liftReexecutableLines(normalizedLines, liftOpts);
       if (lifted?.applied && Array.isArray(lifted.lines) && lifted.lines.length > 0) {
@@ -513,31 +505,7 @@ function tryWasmDecompile(model, opts) {
         if (rendered.trim()) {
           finalPseudocode = rendered;
           finalLines = lifted.lines;
-          if (Array.isArray(wasmRes.sourceMap)) {
-            const rebuilt = [];
-            let seenSig = false;
-            let lineNo = 0;
-            for (const line of lifted.lines) {
-              if (!line || typeof line !== 'object') continue;
-              const kind = line.kind || 'stmt';
-              if (kind === 'sig') seenSig = true;
-              if (!seenSig) continue;
-              lineNo += 1;
-              const addresses = Array.isArray(line.source?.addresses)
-                ? line.source.addresses.slice()
-                : (line.addr != null ? [line.addr] : []);
-              const rows = Array.isArray(line.source?.rows)
-                ? line.source.rows.slice()
-                : (line.row != null ? [line.row] : []);
-              rebuilt.push({
-                outputStartLine: lineNo,
-                outputEndLine: lineNo,
-                source: { addresses, rows, ir: [], ssaDefs: [], ssaUses: [], evidence: [] },
-                kind,
-              });
-            }
-            if (rebuilt.length > 0) finalSourceMap = rebuilt;
-          }
+          finalSourceMap = rebuildLiftedSourceMap(lifted.lines, wasmRes.sourceMap);
         }
       }
     } catch {
@@ -572,6 +540,133 @@ function tryWasmDecompile(model, opts) {
   return wasmRes.userContextApplied ? { ...baseOut, nativeWasmUserContext: true } : baseOut;
 }
 
+function buildReexecutableLiftOpts(model, opts, { isArm64Ilp32 = false, baseAddr = null, funcName = '' } = {}) {
+  const liftOpts = { reexecutable: true };
+  if (isArm64Ilp32) liftOpts.pointerSizeBytes = 4;
+  if (opts?.dwarfTypes) liftOpts.dwarfTypes = opts.dwarfTypes;
+  if (opts?.functionDwarfTypes) liftOpts.functionDwarfTypes = opts.functionDwarfTypes;
+  if (opts?.functionPrototype) liftOpts.functionPrototype = opts.functionPrototype;
+  const dwarfGlobals = opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null;
+  if (dwarfGlobals) liftOpts.dwarfGlobals = dwarfGlobals;
+  const binaryBytes = opts?.fileBytes ?? model?.fileBytes ?? null;
+  const structRegistry = getBinaryInferredStructRegistry(binaryBytes);
+  const addrHex = baseAddr != null ? BigInt(baseAddr).toString(16).toLowerCase() : '';
+  const knownInferred = lookupInferredParamStructs(structRegistry, addrHex, funcName);
+  if (knownInferred) liftOpts.inferredParamStructs = knownInferred;
+  liftOpts._outInferredTypedefs = [];
+  return { liftOpts, structRegistry, addrHex };
+}
+
+function renderLiftedLines(lines) {
+  return lines.map((line) => {
+    if (typeof line === 'string') return line;
+    if (!line || line.kind === 'blank') return '';
+    return '    '.repeat(Math.max(0, line.indent || 0)) + String(line.text ?? '');
+  }).join('\n');
+}
+
+function rebuildLiftedSourceMap(liftedLines, origSourceMap) {
+  if (!Array.isArray(origSourceMap)) return origSourceMap;
+  const rebuilt = [];
+  let seenSig = false;
+  let lineNo = 0;
+  for (const line of liftedLines) {
+    if (!line || typeof line !== 'object') continue;
+    const kind = line.kind || 'stmt';
+    if (kind === 'sig') seenSig = true;
+    if (!seenSig) continue;
+    lineNo += 1;
+    const addresses = Array.isArray(line.source?.addresses)
+      ? line.source.addresses.slice()
+      : (line.addr != null ? [line.addr] : []);
+    const rows = Array.isArray(line.source?.rows)
+      ? line.source.rows.slice()
+      : (line.row != null ? [line.row] : []);
+    const ir = Array.isArray(line.source?.ir) ? line.source.ir.slice() : [];
+    const ssaDefs = Array.isArray(line.source?.ssaDefs) ? line.source.ssaDefs.slice() : [];
+    const ssaUses = Array.isArray(line.source?.ssaUses) ? line.source.ssaUses.slice() : [];
+    const evidence = Array.isArray(line.source?.evidence) ? line.source.evidence.slice() : [];
+    rebuilt.push({
+      outputStartLine: lineNo,
+      outputEndLine: lineNo,
+      source: { addresses, rows, ir, ssaDefs, ssaUses, evidence },
+      kind,
+    });
+  }
+  return rebuilt.length > 0 ? rebuilt : origSourceMap;
+}
+
+function applyFallbackStackFrameLift(res, model, opts) {
+  if (!res || typeof res !== 'object') return res;
+  if (
+    opts?.preserveRegisterLevel === true
+    || opts?.phase8PrepareProof === true
+    || opts?.phase8ProofOnlyRewrites === true
+    || opts?.forceLegacyDecompiler === true
+    || opts?.semanticIR === false
+  ) {
+    return res;
+  }
+  const arch = detectModelArchitecture(model, opts);
+  const isArm64Ilp32 = arch === 'arm64_32';
+  const isArm64 = arch === 'arm64' || arch === 'aarch64' || isArm64Ilp32 || arch === 'arm64e';
+  const isX86_64 = arch === 'x86_64' || arch === 'amd64';
+  if (!isArm64 && !isX86_64) return res;
+  if (!Array.isArray(res.lines) || res.lines.length === 0) return res;
+  const hasPseudoStackFrame = res.lines.some((line) => {
+    const text = typeof line === 'string' ? line : (line && typeof line === 'object' ? String(line.text ?? '') : '');
+    return /\b__hex_stack_frame\b/.test(text);
+  });
+  if (!hasPseudoStackFrame) return res;
+
+  try {
+    const insns = model?.instructions;
+    let baseAddr = null;
+    if (opts?.addr != null) {
+      baseAddr = toBigIntSafe(opts.addr);
+    } else if (insns?.[0]?.address != null) {
+      baseAddr = toBigIntSafe(insns[0].address);
+    }
+    const funcName = String(opts?.name ?? model?.name ?? '');
+    const { liftOpts, structRegistry, addrHex } = buildReexecutableLiftOpts(model, opts, {
+      isArm64Ilp32,
+      baseAddr,
+      funcName,
+    });
+    const normalizedLines = normalizeStackSlotAliases(res.lines);
+    const lifted = liftReexecutableLines(normalizedLines, liftOpts);
+    if (!lifted?.applied || !Array.isArray(lifted.lines) || lifted.lines.length === 0) {
+      return res;
+    }
+    try {
+      const extracted = extractInferredParamStructs(lifted.lines, liftOpts._outInferredTypedefs);
+      for (const entry of extracted) {
+        if (addrHex) mergeIntoStructRegistry(structRegistry, `addr:${addrHex}`, entry.paramIdx, entry);
+        if (funcName) mergeIntoStructRegistry(structRegistry, `name:${funcName}`, entry.paramIdx, entry);
+      }
+      if (Array.isArray(extracted.calleeArgs)) {
+        for (const ca of extracted.calleeArgs) {
+          if (ca.calleeAddrHex) mergeIntoStructRegistry(structRegistry, `addr:${ca.calleeAddrHex}`, ca.argIdx, ca);
+          if (ca.calleeName) mergeIntoStructRegistry(structRegistry, `name:${ca.calleeName}`, ca.argIdx, ca);
+        }
+      }
+    } catch {
+      // Fail-closed: cross-function struct propagation is best-effort.
+    }
+    const rendered = renderLiftedLines(lifted.lines);
+    if (!rendered.trim()) return res;
+    const rebuiltSourceMap = rebuildLiftedSourceMap(lifted.lines, res.sourceMap);
+    return {
+      ...res,
+      pseudocode: rendered,
+      lines: lifted.lines,
+      sourceMap: rebuiltSourceMap,
+    };
+  } catch {
+    return res;
+  }
+}
+
 // Final-result engine provenance (telemetry only, never published in the DTO):
 // `decompile_result_wasm` counts results produced by the unified WASM engine,
 // `decompile_result:js` / `decompile_result:canonical` count the other routes.
@@ -593,7 +688,7 @@ export function decompile(model, opts = {}) {
     const prevMode = globalThis.__HEX_ENGINE_MODE__;
     globalThis.__HEX_ENGINE_MODE__ = 'js';
     try {
-      return baseDecompile(model, opts);
+      return applyFallbackStackFrameLift(baseDecompile(model, opts), model, opts);
     } finally {
       if (prevMode === undefined) {
         delete globalThis.__HEX_ENGINE_MODE__;
@@ -602,7 +697,7 @@ export function decompile(model, opts = {}) {
       }
     }
   }
-  return baseDecompile(model, opts);
+  return applyFallbackStackFrameLift(baseDecompile(model, opts), model, opts);
 }
 
 /** Explicit asynchronous optimization; the default decompile stays synchronous. */

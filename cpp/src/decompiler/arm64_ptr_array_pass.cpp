@@ -199,6 +199,26 @@ static bool parse_elem_type(const char* src, Slice raw, ElemTypeInfo* out) {
       s = trim_slice(src, s.off + 6u, s.off + s.len);
       continue;
     }
+    if (s.len > 9u && slice_starts_with(src, s, "_Alignas")) {
+      uint32_t pos = s.off + 8u;
+      const uint32_t send = s.off + s.len;
+      while (pos < send && is_ws(src[pos])) ++pos;
+      if (pos < send && src[pos] == '(') {
+        int32_t depth = 0;
+        uint32_t close = send;
+        for (uint32_t j = pos; j < send; ++j) {
+          if (src[j] == '(') ++depth;
+          else if (src[j] == ')') {
+            --depth;
+            if (depth == 0) { close = j; break; }
+          }
+        }
+        if (close < send && close + 1u < send) {
+          s = trim_slice(src, close + 1u, send);
+          continue;
+        }
+      }
+    }
     break;
   }
   if (s.len == 0u) return false;
@@ -1428,7 +1448,9 @@ static bool try_parse_deref_at(
     while (after < end_pos && is_space(src[after])) ++after;
     if (after < end_pos &&
         (src[after] == '[' || src[after] == '(' || src[after] == '.' ||
-         (src[after] == '-' && after + 1u < end_pos && src[after + 1u] == '>'))) {
+         (src[after] == '-' && after + 1u < end_pos && src[after + 1u] == '>') ||
+         (src[after] == '+' && after + 1u < end_pos && src[after + 1u] == '+') ||
+         (src[after] == '-' && after + 1u < end_pos && src[after + 1u] == '-'))) {
       return false;
     }
     op_end = c + 1u;
@@ -1443,7 +1465,9 @@ static bool try_parse_deref_at(
     while (after < end_pos && is_space(src[after])) ++after;
     if (after < end_pos &&
         (src[after] == '[' || src[after] == '(' || src[after] == '.' ||
-         (src[after] == '-' && after + 1u < end_pos && src[after + 1u] == '>'))) {
+         (src[after] == '-' && after + 1u < end_pos && src[after + 1u] == '>') ||
+         (src[after] == '+' && after + 1u < end_pos && src[after + 1u] == '+') ||
+         (src[after] == '-' && after + 1u < end_pos && src[after + 1u] == '-'))) {
       return false;
     }
   } else if (is_alpha(src[op_start])) {
@@ -1522,16 +1546,59 @@ static bool try_parse_deref_at(
     EditKind kind = EditKind::DEREF_ZERO;
     uint64_t num_val = 0ULL;
     Slice idx_expr{0u, 0u};
-    if (!match_offset_expr(src, off_expr, elem.size, byte_unit, readable_mode, v.is_typed_array && is_addr_of, is_sub_op, &kind, &num_val, &idx_expr)) {
+    if (!match_offset_expr(src, off_expr, elem.size, byte_unit, readable_mode, v.is_typed_array, is_sub_op, &kind, &num_val, &idx_expr)) {
       return false;
     }
 
     // Determine whether this variable can use bare `v[idx]` or needs `((T *)v)[idx]`
-    const bool direct_typed = v.is_typed_ptr && (readable_mode
+    const bool const_ok = !(v.is_const && !elem.is_const);
+    const bool direct_typed = v.is_typed_ptr && const_ok && (readable_mode
         ? (v.elem_size == elem.size && v.elem_is_float == elem.is_float)
         : (v.elem_size == elem.size && v.elem_is_float == elem.is_float && v.elem_sign_kind == elem.sign_kind));
-    const bool can_cast_ptr = !direct_typed && !v.is_typed_array && byte_unit &&
-                              (v.is_u64_int || v.is_void_ptr || (v.is_typed_ptr && v.elem_size == 1u));
+
+    // Local typed array `T stack_buf[N]` indexing across power-of-2 elem_size in {1, 2, 4, 8, 16} (strict C11 safe)
+    const uint8_t v_shift = log2_size(v.elem_size);
+    const bool is_pow2_local_array = v.is_typed_array && v_shift != 255u && const_ok;
+    if (v.is_typed_array && (kind == EditKind::CAST_PTR_UNALIGNED_IDX || is_sub_op)) {
+      return false;
+    }
+    bool can_cast_array = false;
+    if (!direct_typed && is_pow2_local_array) {
+      const uint8_t t_shift = log2_size(elem.size);
+      if (elem.size == 0u || t_shift == 255u) return false;
+      if (!byte_unit) {
+        // `*(T *)(stack_buf + K)`: non-negative constant literal K only, shift-only overflow/alignment/scaling
+        if (kind != EditKind::DEREF_CONST_IDX) return false;
+        if (v_shift > 0u && (num_val >> (64u - v_shift)) != 0ULL) return false;
+        const uint64_t byte_off = num_val << v_shift;
+        if (t_shift > 0u && (byte_off & ((1ULL << t_shift) - 1ULL)) != 0ULL) return false;
+        num_val = byte_off >> t_shift;
+        can_cast_array = true;
+      } else {
+        // `*(T *)((uintptr_t)stack_buf + B)` or `+ (idx << S)` / `+ idx * sizeof(T)`
+        // Note: `match_offset_expr` already scales `num_val = B / elem.size` for `DEREF_CONST_IDX`.
+        // Reject bare narrow (< 64-bit) integer cast on shift/mul index operand to avoid 32-bit wraparound divergence
+        if (kind == EditKind::DEREF_EXPR_IDX || kind == EditKind::DEREF_SHIFT_IDX || kind == EditKind::DEREF_MUL_IDX) {
+          Slice ix = strip_outer_parens(src, idx_expr);
+          if (ix.len >= 3u && src[ix.off] == '(') {
+            uint32_t close = ix.off + 1u;
+            const uint32_t ix_end = ix.off + ix.len;
+            while (close < ix_end && src[close] != ')' && src[close] != '(') ++close;
+            if (close < ix_end && src[close] == ')') {
+              ElemTypeInfo ct{};
+              if (parse_elem_type(src, trim_slice(src, ix.off + 1u, close), &ct) && !ct.is_float && ct.size < 8u) {
+                return false;
+              }
+            }
+          }
+        }
+        can_cast_array = true;
+      }
+    }
+
+    const bool can_cast_ptr = (!direct_typed && !v.is_typed_array && byte_unit &&
+                               (v.is_u64_int || v.is_void_ptr || (v.is_typed_ptr && v.elem_size == 1u))) ||
+                              can_cast_array;
 
     if (!direct_typed && !v.is_u64_candidate && !can_cast_ptr) return false;
 
@@ -2998,7 +3065,7 @@ static PtrArrayRewriteStatus rewrite_ptr_array_pass_a(
             derefs[deref_count++] = dm;
           }
         } else if (v.is_typed_ptr || v.is_void_ptr) {
-          const bool type_matches = v.is_typed_ptr && (readable_mode
+          const bool type_matches = v.is_typed_ptr && !(v.is_const && !dm.elem.is_const) && (readable_mode
               ? (v.elem_size == dm.elem.size && v.elem_is_float == dm.elem.is_float)
               : (v.elem_size == dm.elem.size && v.elem_is_float == dm.elem.is_float &&
                  v.elem_sign_kind == dm.elem.sign_kind));
@@ -3285,7 +3352,13 @@ static PtrArrayRewriteStatus rewrite_ptr_array_pass_a(
       case EditKind::CAST_PTR_SHIFT_IDX:
         emit_cast_ptr_base();
         out.put_ch('[');
-        out.put_bytes(src + e.expr.off, e.expr.len);
+        if (!is_simple_ident(src, e.expr)) {
+          out.put_ch('(');
+          out.put_bytes(src + e.expr.off, e.expr.len);
+          out.put_ch(')');
+        } else {
+          out.put_bytes(src + e.expr.off, e.expr.len);
+        }
         out.put_cstr(" << ");
         out.put_u64(e.num_val);
         out.put_ch(']');
@@ -3293,7 +3366,13 @@ static PtrArrayRewriteStatus rewrite_ptr_array_pass_a(
       case EditKind::CAST_PTR_MUL_IDX:
         emit_cast_ptr_base();
         out.put_ch('[');
-        out.put_bytes(src + e.expr.off, e.expr.len);
+        if (!is_simple_ident(src, e.expr)) {
+          out.put_ch('(');
+          out.put_bytes(src + e.expr.off, e.expr.len);
+          out.put_ch(')');
+        } else {
+          out.put_bytes(src + e.expr.off, e.expr.len);
+        }
         out.put_cstr(" * ");
         out.put_u64(e.num_val);
         out.put_ch(']');
@@ -3353,7 +3432,13 @@ static PtrArrayRewriteStatus rewrite_ptr_array_pass_a(
       case EditKind::DEREF_SHIFT_IDX:
         out.put_bytes(src + e.var_name.off, e.var_name.len);
         out.put_ch('[');
-        out.put_bytes(src + e.expr.off, e.expr.len);
+        if (!is_simple_ident(src, e.expr)) {
+          out.put_ch('(');
+          out.put_bytes(src + e.expr.off, e.expr.len);
+          out.put_ch(')');
+        } else {
+          out.put_bytes(src + e.expr.off, e.expr.len);
+        }
         out.put_cstr(" << ");
         out.put_u64(e.num_val);
         out.put_ch(']');
@@ -3361,7 +3446,13 @@ static PtrArrayRewriteStatus rewrite_ptr_array_pass_a(
       case EditKind::DEREF_MUL_IDX:
         out.put_bytes(src + e.var_name.off, e.var_name.len);
         out.put_ch('[');
-        out.put_bytes(src + e.expr.off, e.expr.len);
+        if (!is_simple_ident(src, e.expr)) {
+          out.put_ch('(');
+          out.put_bytes(src + e.expr.off, e.expr.len);
+          out.put_ch(')');
+        } else {
+          out.put_bytes(src + e.expr.off, e.expr.len);
+        }
         out.put_cstr(" * ");
         out.put_u64(e.num_val);
         out.put_ch(']');

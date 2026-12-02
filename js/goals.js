@@ -306,8 +306,22 @@ export function stripLeadingUnderscores(name) {
 }
 
 /** `_currentHP` → `current hp`。当てはめはすべてこの形に対してやる。 */
+const NORMALIZE_FIELD_NAME_CACHE = new Map();
+const NORMALIZE_FIELD_NAME_CACHE_MAX = 65536;
+
 export function normalizeFieldName(name) {
   if (typeof name !== 'string') return '';
+  const cached = NORMALIZE_FIELD_NAME_CACHE.get(name);
+  if (cached !== undefined) return cached;
+  const result = normalizeFieldNameUncached(name);
+  if (NORMALIZE_FIELD_NAME_CACHE.size >= NORMALIZE_FIELD_NAME_CACHE_MAX) {
+    NORMALIZE_FIELD_NAME_CACHE.clear();
+  }
+  NORMALIZE_FIELD_NAME_CACHE.set(name, result);
+  return result;
+}
+
+function normalizeFieldNameUncached(name) {
   let s = name;
   s = s.replace(/^_+/, '').replace(/^m_/i, '').replace(/^s_/i, '').replace(/^g_/i, '');
   // camelCase / PascalCase を分ける。HPValue → HP Value のように連続大文字も守る。

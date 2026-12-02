@@ -304,6 +304,21 @@ static void test_wave9_review_regressions() {
     assert(tiny_arena.used() == tiny_before);
     assert(text == nullptr && len == 0u && lm == nullptr && lm_cnt == 0u);
   }
+
+  // R5: Contradictory UXTW (unsigned 32-bit) and SXTW (signed 32-bit) indexing on the same param rejected
+  {
+    const uint32_t mixed_ext_seq[4] = {
+        0xb8615800u,  // ldr w0, [x0, w1, uxtw #2]
+        0xb861d842u,  // ldr w2, [x2, w1, sxtw #2]
+        0x0b020000u,  // add w0, w0, w2
+        0xd65f03c0u,  // ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_memory(
+               mixed_ext_seq, 4, 0x1000, "mixed_ext_idx", 13, HEX_EMIT_FLAG_NONE,
+               arena, &text, &len, &lm, &lm_cnt) == HEX_ERR_UNSUPPORTED);
+    assert(arena.used() == before_used);
+    assert(text == nullptr && len == 0u && lm == nullptr && lm_cnt == 0u);
+  }
 }
 
 }  // namespace

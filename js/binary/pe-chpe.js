@@ -139,8 +139,9 @@ export function parseCHPELoadConfig(
     }
 
     const arch = archMap[type];
-    const startAddress = image.imageBase + BigInt(startRva);
-    const endAddress = image.imageBase + BigInt(endRva);
+    const imageBase = image.imageBase ?? 0n;
+    const startAddress = imageBase + BigInt(startRva);
+    const endAddress = imageBase + BigInt(endRva);
 
     codeMapEntries.push({
       startRva,

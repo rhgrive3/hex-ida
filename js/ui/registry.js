@@ -27,6 +27,17 @@ export const PRIMARY_NAV = Object.freeze([
   Object.freeze({ route: '/results', routeId: 'results', label: '結果', labelEn: 'Results', icon: '✓' }),
 ]);
 
+/* Which persistent destination owns a route. A finding belongs to Results and a
+   function workspace is reading code, so their tab stays lit instead of the
+   navigation going blank. Secondary screens (settings, help, …) own none. */
+const NAV_OWNER = Object.freeze({ finding: 'results', function: 'code' });
+
+export function primaryNavOwner(routeId) {
+  if (typeof routeId !== 'string') return null;
+  if (PRIMARY_NAV.some((item) => item.routeId === routeId)) return routeId;
+  return Object.prototype.hasOwnProperty.call(NAV_OWNER, routeId) ? NAV_OWNER[routeId] : null;
+}
+
 export const EXPLORER_SCOPES = Object.freeze([
   Object.freeze({ id: 'functions', label: '関数', labelEn: 'Functions', beginner: true }),
   Object.freeze({ id: 'strings', label: '文字列', labelEn: 'Strings', beginner: true }),

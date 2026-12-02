@@ -1,3 +1,4 @@
+import { demangleSymbol } from '../analysis/types/core/symbol-demangler.js';
 const stringCache = new WeakMap();
 const functionSearchCache = new WeakMap();
 const YIELD_EVERY = 4096;
@@ -91,10 +92,18 @@ function getFunctionSearchIndex(symbols) {
       end = funcEnds[i];
     }
     const size = end != null && end > addr ? end - addr : null;
+    let demangledLower = '';
+    if (name.startsWith('_Z') || name.startsWith('__Z') || name.startsWith('_$s') || name.startsWith('$s') || name.startsWith('_R')) {
+      try {
+        const dm = demangleSymbol(name);
+        if (dm && dm !== name) demangledLower = String(dm).toLowerCase();
+      } catch {}
+    }
     entries[i] = {
       addr,
       name,
       nameLower: name.toLowerCase(),
+      demangledLower,
       hexLower,
       size,
     };
@@ -215,7 +224,11 @@ export async function queryFunctionsFast(
       if (filterSet && !setHasAddr(filterSet, entry.addr)) continue;
       if (excludeSet && setHasAddr(excludeSet, entry.addr)) continue;
       if (q) {
-        const rank = matchRank(entry.nameLower, entry.hexLower, q, hexQuery);
+        let rank = matchRank(entry.nameLower, entry.hexLower, q, hexQuery);
+        if (entry.demangledLower) {
+          const dmRank = matchRank(entry.demangledLower, entry.hexLower, q, hexQuery);
+          if (dmRank >= 0 && (rank < 0 || dmRank < rank)) rank = dmRank;
+        }
         if (rank < 0) continue;
         matched.push({ ...entry, rank });
       } else {

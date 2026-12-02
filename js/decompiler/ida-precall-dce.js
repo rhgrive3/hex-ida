@@ -1,0 +1,380 @@
+/**
+ * O(N) sound dead pre-call argument register store elimination.
+ *
+ * Exact 1:1 JS mirror of `OptDriver::eliminate_dead_pre_call_stores` in
+ * `cpp/src/decompiler/ida_style_opt.cpp`.
+ *
+ * INV-005 compliant: ZERO imports from `js/targets/architecture/` (zero external imports).
+ */
+
+const BRACELESS_HEAD_RE = /^(?:\}\s*)?(?:else\s+if|if|while|for)\s*\(.*\)$|^(?:\}\s*)?else$/;
+const LABEL_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*)\s*:$/;
+const CONTROL_KW_RE = /^(?:goto|break|continue|case|default)\b/;
+const RETURN_KW_RE = /^return\b/;
+const CALL_SKIP_KWS = new Set([
+  'if', 'else', 'while', 'for', 'switch', 'return', 'sizeof', 'typeof', '_Alignof',
+]);
+const IDENT_SCAN_RE = /[A-Za-z_][A-Za-z0-9_]*/g;
+const SIMPLE_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=][\s\S]*);\s*$/;
+const ATOMIC_BUILTIN_RE = /\b__atomic_[A-Za-z0-9_]*\s*\(/;
+const CALL_IN_EXPR_RE = /\b[A-Za-z_][A-Za-z0-9_]*\s*\(/;
+const INDIRECT_CALL_RE = /\)\s*\(/;
+
+function isWordChar(ch) {
+  const c = ch.charCodeAt(0);
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+function isIdentStart(ch) {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+function countIdent(code, name) {
+  if (!code || !name) return 0;
+  let count = 0;
+  let pos = 0;
+  const nlen = name.length;
+  while (pos <= code.length - nlen) {
+    const at = code.indexOf(name, pos);
+    if (at < 0) break;
+    const lb = at === 0 || !isWordChar(code[at - 1]);
+    const rb = at + nlen >= code.length || !isWordChar(code[at + nlen]);
+    if (lb && rb) count++;
+    pos = at + nlen;
+  }
+  return count;
+}
+
+function parseSimpleAssign(code) {
+  if (!code) return null;
+  const m = SIMPLE_ASSIGN_RE.exec(code.trim());
+  if (!m) return null;
+  return { lhs: m[1], rhs: m[2].trim() };
+}
+
+function hasAtomicBuiltinCall(expr) {
+  return Boolean(expr) && ATOMIC_BUILTIN_RE.test(expr);
+}
+
+function isPureExprFallback(expr) {
+  if (!expr) return false;
+  if (CALL_IN_EXPR_RE.test(expr) || INDIRECT_CALL_RE.test(expr)) return false;
+  if (expr.includes('++') || expr.includes('--') || expr.includes(',')) return false;
+  if (/\b(?:volatile|asm|__asm__|__asm)\b/.test(expr)) return false;
+  // Reject any embedded assignment operator (`=` not part of `==`, `!=`, `<=`, `>=`)
+  for (let i = 0; i < expr.length; i++) {
+    if (expr[i] !== '=') continue;
+    const prev = i > 0 ? expr[i - 1] : '';
+    const next = i + 1 < expr.length ? expr[i + 1] : '';
+    if (next === '=') { i++; continue; }
+    if (prev === '!' || prev === '<' || prev === '>') continue;
+    return false;
+  }
+  return true;
+}
+
+function isDirectCallExpr(expr) {
+  if (!expr) return false;
+  const s = expr.trim();
+  if (!s || !isIdentStart(s[0])) return false;
+  let p = 1;
+  while (p < s.length && isWordChar(s[p])) p++;
+  const callee = s.slice(0, p);
+  if (CALL_SKIP_KWS.has(callee)) return false;
+  while (p < s.length && (s[p] === ' ' || s[p] === '\t')) p++;
+  if (p >= s.length || s[p] !== '(') return false;
+  let depth = 0;
+  for (let i = p; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i === s.length - 1;
+    }
+  }
+  return false;
+}
+
+function isDirectCallStmt(code) {
+  if (!code) return false;
+  const a = parseSimpleAssign(code);
+  if (a) return isDirectCallExpr(a.rhs);
+  const trimmed = code.trim();
+  if (!trimmed.endsWith(';')) return false;
+  return isDirectCallExpr(trimmed.slice(0, -1));
+}
+
+function stmtReadsIdent(code, name) {
+  const a = parseSimpleAssign(code);
+  if (a) return countIdent(a.rhs, name) > 0;
+  return countIdent(code, name) > 0;
+}
+
+function isSimpleStmtRec(r, declRecs) {
+  if (!r || r.removed || r.blank) return false;
+  if (declRecs && declRecs.has(r)) return false;
+  if (r.kind === 'decl') return false;
+  const c = r.code;
+  if (!c) return false;
+  const len = c.length;
+  if (c.charCodeAt(len - 1) !== 59) return false; // ';'
+  if (c.indexOf(';') !== len - 1 || c.includes('{') || c.includes('}')) return false;
+  return !LABEL_RE.test(c) && !BRACELESS_HEAD_RE.test(c) && !CONTROL_KW_RE.test(c);
+}
+
+function collectAddrTaken(body) {
+  const taken = new Set();
+  for (let i = 0; i < body.length; i++) {
+    const r = body[i];
+    if (!r || r.removed || r.blank || !r.code || !r.code.includes('&')) continue;
+    const c = r.code;
+    for (let k = 0; k < c.length; k++) {
+      if (c[k] !== '&') continue;
+      if (k + 1 < c.length && c[k + 1] === '&') { k++; continue; }
+      if (k > 0 && c[k - 1] === '&') continue;
+      let j = k + 1;
+      while (j < c.length && (c[j] === ' ' || c[j] === '\t' || c[j] === '(')) j++;
+      if (j < c.length && isIdentStart(c[j])) {
+        const s = j;
+        j++;
+        while (j < c.length && isWordChar(c[j])) j++;
+        let after = j;
+        while (after < c.length && (c[after] === ' ' || c[after] === '\t')) after++;
+        if (after < c.length && (c[after] === '&' || c[after] === '=')) continue;
+        taken.add(c.slice(s, j));
+      }
+    }
+  }
+  return taken;
+}
+
+function addReadIdents(expr, isLocal, readSet) {
+  if (!expr) return;
+  IDENT_SCAN_RE.lastIndex = 0;
+  let m;
+  while ((m = IDENT_SCAN_RE.exec(expr)) !== null) {
+    const tok = m[0];
+    if (isLocal(tok)) readSet.add(tok);
+  }
+}
+
+/**
+ * Eliminates dead pre-call argument register stores in O(N) time with sound CFG liveness.
+ *
+ * @param {Array<object>} body - Full function body records (including decls/blanks).
+ * @param {Array<object>|null} cur - Live statement records (filtered in-place when removed).
+ * @param {Set<string>|Map<string, object>|object} locals - Local variable set, decls Map, or ctx object.
+ * @returns {boolean} True if at least one dead pre-call store was removed.
+ */
+export function eliminateDeadPreCallStores(body, cur, locals) {
+  if (!Array.isArray(body) || body.length === 0) return false;
+
+  let declRecs = null;
+  let isLocal;
+  let markRemoved = (r) => { r.removed = true; };
+  let isPureExpr = isPureExprFallback;
+  let overBudgetStep = null;
+
+  if (locals instanceof Set) {
+    isLocal = (name) => locals.has(name);
+  } else if (locals instanceof Map) {
+    declRecs = new Set();
+    for (const d of locals.values()) {
+      if (d && d.rec) declRecs.add(d.rec);
+    }
+    isLocal = (name) => locals.has(name) && !locals.get(name)?.removed;
+  } else if (locals && typeof locals === 'object') {
+    if (locals.declRecs instanceof Set) {
+      declRecs = locals.declRecs;
+    } else if (locals.decls instanceof Map) {
+      declRecs = new Set();
+      for (const d of locals.decls.values()) {
+        if (d && d.rec) declRecs.add(d.rec);
+      }
+    }
+    if (typeof locals.isLocal === 'function') {
+      isLocal = locals.isLocal;
+    } else if (locals.decls instanceof Map) {
+      isLocal = (name) => locals.decls.has(name) && !locals.decls.get(name)?.removed;
+    } else if (locals.locals instanceof Set) {
+      isLocal = (name) => locals.locals.has(name);
+    } else {
+      return false;
+    }
+    if (typeof locals.markRecRemoved === 'function') markRemoved = locals.markRecRemoved;
+    if (typeof locals.isPureExpr === 'function') isPureExpr = locals.isPureExpr;
+    if (typeof locals.overBudgetStep === 'function') overBudgetStep = locals.overBudgetStep;
+  } else {
+    return false;
+  }
+
+  if (overBudgetStep && overBudgetStep()) return false;
+  const CTRL_KW_RE = /^(?:if|else|while|for|do|switch|return)\b/;
+  const ss = Array.isArray(cur)
+    ? cur
+    : body.filter((r) => r && !r.removed && !r.blank && !(declRecs && declRecs.has(r)) && r.kind !== 'decl');
+  if (ss.length === 0) return false;
+
+  // O(N) precomputation of readSet and addrTaken across the entire function body
+  const readSet = new Set();
+  for (let bi = 0; bi < body.length; bi++) {
+    const r = body[bi];
+    if (!r || r.removed || r.blank || !r.code) continue;
+    const isDecl = (declRecs && declRecs.has(r)) || r.kind === 'decl';
+    if (isDecl) {
+      const eq = r.code.indexOf('=');
+      if (eq >= 0) addReadIdents(r.code.slice(eq + 1), isLocal, readSet);
+      continue;
+    }
+    if (isSimpleStmtRec(r, declRecs)) {
+      const a = parseSimpleAssign(r.code);
+      if (a) {
+        addReadIdents(a.rhs, isLocal, readSet);
+        continue;
+      }
+    } else if (r.code.length >= 2 && r.code[0] === '{' && r.code[r.code.length - 1] === '}') {
+      const inner = r.code.slice(1, -1);
+      if (!inner.includes('{') && !inner.includes('}')) {
+        let pos = 0;
+        while (pos < inner.length) {
+          const start = pos;
+          let depth = 0;
+          while (pos < inner.length) {
+            const ch = inner[pos];
+            if (ch === '"' || ch === "'") {
+              const q = ch;
+              pos++;
+              while (pos < inner.length) {
+                if (inner[pos] === '\\' && pos + 1 < inner.length) { pos += 2; continue; }
+                if (inner[pos] === q) { pos++; break; }
+                pos++;
+              }
+              continue;
+            }
+            if (ch === '(' || ch === '[') depth++;
+            else if ((ch === ')' || ch === ']') && depth > 0) depth--;
+            else if (ch === ';' && depth === 0) { pos++; break; }
+            pos++;
+          }
+          const sub = inner.slice(start, pos).trim();
+          if (!sub) continue;
+          const sa = parseSimpleAssign(sub);
+          if (sa && !CTRL_KW_RE.test(sub)) {
+            addReadIdents(sa.rhs, isLocal, readSet);
+          } else {
+            addReadIdents(sub, isLocal, readSet);
+          }
+        }
+        continue;
+      }
+    }
+    addReadIdents(r.code, isLocal, readSet);
+  }
+  const addrTakenSet = collectAddrTaken(body);
+
+  let changed = false;
+
+  // Pass A: Function-wide zero-read pure local store DCE (CFG-sound across loops/branches)
+  const bodyIdxMap = new Map();
+  for (let bi = 0; bi < body.length; bi++) {
+    if (body[bi]) bodyIdxMap.set(body[bi], bi);
+  }
+  for (let i = 0; i < ss.length; i++) {
+    const r = ss[i];
+    if (!r || r.removed) continue;
+    if (!isSimpleStmtRec(r, declRecs) || CTRL_KW_RE.test(r.code)) continue;
+    if (i > 0 && ss[i - 1] && BRACELESS_HEAD_RE.test(ss[i - 1].code)) continue;
+    const bi = bodyIdxMap.get(r);
+    if (bi !== undefined && bi > 0 && body[bi - 1] && BRACELESS_HEAD_RE.test(body[bi - 1].code)) continue;
+    const a = parseSimpleAssign(r.code);
+    if (!a) continue;
+    if (!isLocal(a.lhs) || addrTakenSet.has(a.lhs)) continue;
+    if (readSet.has(a.lhs)) continue;
+    if (!isPureExpr(a.rhs) || hasAtomicBuiltinCall(a.rhs)) continue;
+    markRemoved(r);
+    changed = true;
+  }
+
+  // Pass B: Pre-call lookback + straight-line overwrite DCE
+  const MAX_LOOKBACK = 8;
+  const MAX_FORWARD = 16;
+
+  for (let cIdx = 0; ss.length >= 2 && cIdx < ss.length; cIdx++) {
+    const callRec = ss[cIdx];
+    if (!isSimpleStmtRec(callRec, declRecs) || !isDirectCallStmt(callRec.code)) continue;
+    const callAssign = parseSimpleAssign(callRec.code);
+    const callReadExpr = callAssign ? callAssign.rhs : callRec.code;
+    const callIndent = callRec.indent;
+
+    for (let k = 1; k <= MAX_LOOKBACK && k <= cIdx; k++) {
+      const i = cIdx - k;
+      const r = ss[i];
+      if (!r || r.removed) continue;
+      if (r.indent !== callIndent) break;
+      if (!isSimpleStmtRec(r, declRecs) || CTRL_KW_RE.test(r.code)) break;
+
+      const a = parseSimpleAssign(r.code);
+      if (!a) break;
+
+      // Mandatory safety guards
+      if (i > 0 && ss[i - 1] && BRACELESS_HEAD_RE.test(ss[i - 1].code)) continue;
+      if (!isLocal(a.lhs) || addrTakenSet.has(a.lhs)) continue;
+      if (!isPureExpr(a.rhs) || hasAtomicBuiltinCall(a.rhs)) continue;
+
+      // Must not be read in any intervening statement or in the call statement itself
+      let readBeforeOrAtCall = countIdent(callReadExpr, a.lhs) > 0;
+      for (let m = i + 1; m < cIdx && !readBeforeOrAtCall; m++) {
+        if (!ss[m] || ss[m].removed) continue;
+        if (stmtReadsIdent(ss[m].code, a.lhs)) readBeforeOrAtCall = true;
+      }
+      if (readBeforeOrAtCall) continue;
+
+      // Sound deadness proof:
+      // (a) Zero reads across the ENTIRE function
+      let isDead = !readSet.has(a.lhs);
+
+      // (b) Unconditional overwrite at the call itself (`lhs = fn(...)`) or within <= 16
+      //     straight-line same-indent statements after the call before any read/control-flow
+      if (!isDead) {
+        if (callAssign && callAssign.lhs === a.lhs) {
+          isDead = true;
+        } else {
+          const fwdEnd = Math.min(ss.length, cIdx + 1 + MAX_FORWARD);
+          for (let f = cIdx + 1; f < fwdEnd; f++) {
+            const fr = ss[f];
+            if (!fr || fr.removed) continue;
+            if (fr.indent !== callIndent) break;
+            if (!isSimpleStmtRec(fr, declRecs) || CTRL_KW_RE.test(fr.code)) break;
+            const fa = parseSimpleAssign(fr.code);
+            if (fa && fa.lhs === a.lhs) {
+              if (countIdent(fa.rhs, a.lhs) === 0) isDead = true;
+              break;
+            }
+            if (fa) {
+              if (countIdent(fa.rhs, a.lhs) > 0) break;
+            } else if (countIdent(fr.code, a.lhs) > 0) {
+              break;
+            }
+          }
+        }
+      }
+
+      if (isDead) {
+        markRemoved(r);
+        changed = true;
+      }
+    }
+  }
+
+  // Filter `cur` in-place cleanly if a separate statement array was provided
+  if (changed && Array.isArray(cur) && cur !== body) {
+    let w = 0;
+    for (let i = 0; i < cur.length; i++) {
+      if (cur[i] && !cur[i].removed) cur[w++] = cur[i];
+    }
+    cur.length = w;
+  }
+
+  return changed;
+}

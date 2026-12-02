@@ -790,7 +790,7 @@ function validateMappedRange(label, address, size, fileOffset, fileSize, image) 
 
 function validateSectionRange(label, saddr, ssize, fileOffset, fileSize, seg, image, zeroFill, sflags = 0) {
   if (saddr < seg.address || saddr > seg.address + seg.size || ssize > seg.address + seg.size - saddr) throw new Error(`${label} VM range escapes parent segment`);
-  if (!zeroFill) {
+  if (!zeroFill && fileSize > 0n) {
     if (fileOffset < seg.fileOffset || fileOffset > seg.fileOffset + seg.fileSize || fileSize > seg.fileOffset + seg.fileSize - fileOffset) throw new Error(`${label} file range escapes parent segment`);
     // #8962 — Parent-segment byte provenance is authoritative for ordinary
     // file-backed sections. A section in a file-backed parent segment must

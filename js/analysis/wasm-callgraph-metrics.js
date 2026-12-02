@@ -5,6 +5,7 @@
  */
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
+import { tryEnsureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
 
 const SCRATCH_BUDGET_BYTES = 1_500_000; // stay inside 1.5 MiB (1,572,864 B) static WASM scratch arena; route larger graphs to memory.grow
 const DEFAULT_MAX_DYNAMIC_WASM_BYTES = 64 * 1024 * 1024;
@@ -416,14 +417,7 @@ export function analyzeCallGraphMetrics(numNodes, edgeSrc, edgeDst, opts = {}) {
           } else {
             let growOk = true;
             if (endPtr > ex.memory.buffer.byteLength) {
-              const deltaPages = Math.ceil((endPtr - ex.memory.buffer.byteLength) / WASM_PAGE_BYTES);
-              try {
-                const prev = ex.memory.grow(deltaPages);
-                if (prev < 0 || ex.memory.buffer.byteLength < endPtr) {
-                  recordFallback('callgraph:grow_failed');
-                  growOk = false;
-                }
-              } catch {
+              if (!tryEnsureWasmMemoryCapacity(ex.memory, endPtr, 'wasm-callgraph-metrics')) {
                 recordFallback('callgraph:grow_failed');
                 growOk = false;
               }

@@ -248,14 +248,24 @@ export function fieldUse(model, offset, opts) {
   }
   if (!out.sites.length) return out;
 
-  for (const u of findValueUpdates(model)) {
-    if (u.kind !== 'read-modify-write' || !u.location || u.location.stack || u.location.disp !== want) continue;
-    if (selfOnly && !u.location.self) continue;
-    out.rmw.push(stripHeavyIrRefs(u));
+  if (out.loads > 0 && out.stores > 0) {
+    for (const u of findValueUpdates(model)) {
+      if (u.kind !== 'read-modify-write' || !u.location || u.location.stack || u.location.disp !== want) continue;
+      if (selfOnly && !u.location.self) continue;
+      out.rmw.push(stripHeavyIrRefs(u));
+    }
   }
 
+  if (out.loads === 0) return out;
+
   const byRow = new Map(insns.map((i) => [i.row, i]));
-  const comparisonByRow = new Map(constantComparisons(model, { allowUnscopedPropagated: true }).map((c) => [c.row, c]));
+  let comparisonByRow = null;
+  const getComparisonByRow = () => {
+    if (!comparisonByRow) {
+      comparisonByRow = new Map(constantComparisons(model, { allowUnscopedPropagated: true }).map((c) => [c.row, c]));
+    }
+    return comparisonByRow;
+  };
   for (const site of out.sites) {
     if (site.kind !== 'load') continue;
     const insn = byRow.get(site.row);
@@ -269,7 +279,7 @@ export function fieldUse(model, offset, opts) {
       // Check fused compare-and-branch instructions before breaking at controlBoundary.
       if (/^(cbz|cbnz|tbz|tbnz)$/.test(mn)) {
         if ((next.reads || []).includes(reg) || regKeyOf(next.ops?.[0]) === reg) {
-          const fact = comparisonByRow.get(next.row) || null;
+          const fact = getComparisonByRow().get(next.row) || null;
           const ssaFact = fact && fact.register === reg ? fact : null;
           const isZeroBranch = mn === 'cbz' || mn === 'cbnz';
           const bitOp = !isZeroBranch ? next.ops?.[1] : null;
@@ -302,7 +312,7 @@ export function fieldUse(model, offset, opts) {
         continue;
       }
       const imm = next.ops.find((op) => op.k === 'imm' && (op.value != null || op.float != null));
-      const fact = comparisonByRow.get(next.row) || null;
+      const fact = getComparisonByRow().get(next.row) || null;
       const ssaFact = fact && fact.register === reg ? fact : null;
       out.compares.push({
         row: next.row, address: next.address, mnemonic: mn,

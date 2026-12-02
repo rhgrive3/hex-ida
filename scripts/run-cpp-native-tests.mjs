@@ -14,6 +14,7 @@ function parseArgs(argv) {
   let filter = null;
   let jobs = Math.max(1, Math.min(os.cpus().length || 4, 8));
   let timeoutMs = 60_000;
+  let sanitize = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--filter' && argv[i + 1]) {
@@ -24,9 +25,11 @@ function parseArgs(argv) {
     } else if (arg === '--timeout-ms' && argv[i + 1]) {
       const n = Number.parseInt(argv[++i], 10);
       if (Number.isFinite(n) && n >= 1000) timeoutMs = n;
+    } else if (arg === '--sanitize') {
+      sanitize = true;
     }
   }
-  return { filter, jobs, timeoutMs };
+  return { filter, jobs, timeoutMs, sanitize };
 }
 
 function resolveCompiler() {
@@ -94,6 +97,7 @@ function execAsync(cmd, args, opts = {}) {
     const started = Date.now();
     const child = spawn(cmd, args, {
       cwd: opts.cwd ?? ROOT,
+      env: opts.env ?? process.env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -168,9 +172,22 @@ function formatSnippet(text, maxLines = 10) {
 
 async function main() {
   const startedAll = Date.now();
-  const { filter, jobs, timeoutMs } = parseArgs(process.argv.slice(2));
+  const { filter, jobs, timeoutMs, sanitize } = parseArgs(process.argv.slice(2));
   const cxx = resolveCompiler();
-  const commonFlags = ['-std=c++20', '-O1', `-I${CPP_INC_DIR}`, `-I${CPP_SRC_DIR}`];
+  const commonFlags = [
+    '-std=c++20',
+    '-O1',
+    ...(sanitize ? ['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] : []),
+    `-I${CPP_INC_DIR}`,
+    `-I${CPP_SRC_DIR}`,
+  ];
+  const runEnv = sanitize
+    ? {
+        ...process.env,
+        ASAN_OPTIONS: process.env.ASAN_OPTIONS || 'detect_leaks=0:halt_on_error=1',
+        UBSAN_OPTIONS: process.env.UBSAN_OPTIONS || 'print_stacktrace=1:halt_on_error=1',
+      }
+    : process.env;
 
   const allTests = fs.readdirSync(CPP_TESTS_DIR)
     .filter((name) => name.endsWith('_native.cpp'))
@@ -199,7 +216,7 @@ async function main() {
   process.once('SIGTERM', onSignal);
 
   try {
-    console.log(`[cpp-native] Compiler: ${cxx} | Jobs: ${jobs} | Library units: ${libSources.length} | Tests: ${selectedTests.length}`);
+    console.log(`[cpp-native] Compiler: ${cxx}${sanitize ? ' (ASan+UBSan)' : ''} | Jobs: ${jobs} | Library units: ${libSources.length} | Tests: ${selectedTests.length}`);
 
     // 1. Compile shared native library objects in parallel.
     const objDir = path.join(work.dir, 'obj');
@@ -253,7 +270,12 @@ async function main() {
         };
       }
 
-      const runRes = await execAsync(binPath, [], { cwd: ROOT, timeoutMs });
+      let runRes;
+      try {
+        runRes = await execAsync(binPath, [], { cwd: ROOT, env: runEnv, timeoutMs });
+      } finally {
+        try { fs.rmSync(binPath, { force: true }); } catch {}
+      }
       if (runRes.error) {
         return {
           name,
