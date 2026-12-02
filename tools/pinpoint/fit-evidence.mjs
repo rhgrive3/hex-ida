@@ -53,6 +53,8 @@ export const NAME_MATCH_HIERARCHY = Object.freeze([
   'field-name-exact',
   'field-name-contains',
   'field-name-words',
+  'field-name-strong',
+  'field-name-weak',
 ]);
 
 /* Strict name-match inclusion chain (must satisfy strict > ordering). */
@@ -645,9 +647,23 @@ export function fitIsotonicCalibration(samples, binCount = 10) {
   }
 
   const count = Math.max(2, Math.min(100, binCount));
-  const bins = Array.from({ length: count }, () => ({ n: 0, conf: 0, hits: 0, minP: 1, maxP: 0 }));
+  const edges = [];
+  for (let i = 1; i < count; i++) edges.push(i / count);
+  if (count <= 20) {
+    if (!edges.includes(0.95)) edges.push(0.95);
+    if (!edges.includes(0.99)) edges.push(0.99);
+    edges.sort((a, b) => a - b);
+  }
+  const numBins = edges.length + 1;
+  const bins = Array.from({ length: numBins }, () => ({ n: 0, conf: 0, hits: 0, minP: 1, maxP: 0 }));
   for (const s of valid) {
-    const idx = Math.min(count - 1, Math.floor(s.p * count));
+    let idx = numBins - 1;
+    for (let e = 0; e < edges.length; e++) {
+      if (s.p < edges[e]) {
+        idx = e;
+        break;
+      }
+    }
     const b = bins[idx];
     b.n++;
     b.conf += s.p;
@@ -865,8 +881,9 @@ export function fitEvidenceModel(records, corpusSha256, opts = {}) {
   // Collect per-query top-1 raw probabilities on truth-present queries for isotonic calibration
   // (decide() applies calibrated probability to the top-1 candidate; fallback to all candidates if <2).
   const collectCalibrationSamples = (recs, lrTbl, capsObj) => {
-    const top1 = [];
+    const decisive = [];
     const all = [];
+    const marginGate = LN(4);
     for (const rec of recs) {
       const cands = rec.candidates || [];
       const prior = rec.priorCandidates || rec.universe || 200;
@@ -877,13 +894,19 @@ export function fitEvidenceModel(records, corpusSha256, opts = {}) {
       for (const s of scored) all.push({ probability: s.probability, correct: s.correct });
       if (scored.length > 0 && scored.some((s) => s.correct)) {
         scored.sort((a, b) => b.logOdds - a.logOdds);
-        const margin = scored.length > 1 ? scored[0].logOdds - scored[1].logOdds : Infinity;
-        if (margin > 1e-6) {
-          top1.push({ probability: scored[0].probability, correct: scored[0].correct });
+        const topLog = scored[0].logOdds;
+        const margin = scored.length > 1 ? topLog - scored[1].logOdds : Infinity;
+        if (margin >= marginGate) {
+          decisive.push({ probability: scored[0].probability, correct: scored[0].correct });
+        }
+        for (let i = 1; i < scored.length; i++) {
+          if (topLog - scored[i].logOdds >= marginGate) {
+            decisive.push({ probability: scored[i].probability, correct: scored[i].correct });
+          }
         }
       }
     }
-    return top1.length >= 2 ? top1 : all;
+    return decisive.length >= 2 ? decisive : all;
   };
   const calibrationCurve = fitIsotonicCalibration(
     collectCalibrationSamples(records, fullEst.lrTable, fullCaps),

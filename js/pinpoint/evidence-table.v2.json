@@ -1,8 +1,8 @@
 {
   "schemaVersion": "hex.pinpoint.evidence-table.v2",
   "corpusSha256": "70432bf4851617d3fe9b1fd0281f642d5bd7ae0c8b1dce66687ad97460c2cecf",
-  "contentSha256": "d44134484d8beedde702e89ea38d82d24d76ec5007be39e9cf9775cb8c455484",
-  "tableSha256": "81dfa183fcd4c3de6ba0e81638f998a13c6451c258083df6357ccff0dbc7001c",
+  "contentSha256": "7c0415b29485f194f322a05fca325b7471ef7f7148c534b5a2b22ab6b45816f2",
+  "tableSha256": "45e31d7994eca039440df1ce6b846cf222a8b0278a73bc6cdf089e4374615cc6",
   "lrTable": {
     "access-proven": {
       "lr": 40,
@@ -173,7 +173,7 @@
       }
     },
     "field-name-strong": {
-      "lr": 1.719707,
+      "lr": 1.777974,
       "family": "name",
       "kind": "fact",
       "id": true,
@@ -187,7 +187,7 @@
       }
     },
     "field-name-weak": {
-      "lr": 3,
+      "lr": 1.777974,
       "family": "name",
       "kind": "fact",
       "id": true,
@@ -1346,10 +1346,17 @@
   },
   "calibrationCurve": [
     {
-      "score": 0.046096,
-      "observed": 0.428739,
-      "n": 26,
-      "fromScore": 0.000134,
+      "score": 0.001036,
+      "observed": 0.03186,
+      "n": 775,
+      "fromScore": 0.000001,
+      "toScore": 0.095148
+    },
+    {
+      "score": 0.135777,
+      "observed": 0.3921,
+      "n": 6,
+      "fromScore": 0.102204,
       "toScore": 0.214146
     },
     {
@@ -1360,18 +1367,11 @@
       "toScore": 0.391451
     },
     {
-      "score": 0.462663,
-      "observed": 0.674736,
-      "n": 11,
+      "score": 0.522532,
+      "observed": 0.664305,
+      "n": 17,
       "fromScore": 0.40972,
-      "toScore": 0.560808
-    },
-    {
-      "score": 0.625802,
-      "observed": 0.732716,
-      "n": 4,
-      "fromScore": 0.620109,
-      "toScore": 0.642881
+      "toScore": 0.658932
     },
     {
       "score": 0.72281,
@@ -1388,26 +1388,40 @@
       "toScore": 0.887228
     },
     {
-      "score": 0.981289,
-      "observed": 0.995202,
-      "n": 29,
+      "score": 0.934222,
+      "observed": 0.949402,
+      "n": 3,
       "fromScore": 0.919237,
+      "toScore": 0.946728
+    },
+    {
+      "score": 0.977251,
+      "observed": 0.988625,
+      "n": 10,
+      "fromScore": 0.955242,
+      "toScore": 0.989934
+    },
+    {
+      "score": 0.992606,
+      "observed": 0.996919,
+      "n": 14,
+      "fromScore": 0.99014,
       "toScore": 0.998119
     }
   ],
   "leaveOneBinaryOutMetrics": {
     "aggregate": {
       "sampleCount": 106,
-      "brierBefore": 0.059061,
-      "brierAfter": 0.159037,
-      "eceBefore": 0.054292,
-      "eceAfter": 0.33329,
+      "brierBefore": 0.059059,
+      "brierAfter": 0.057196,
+      "eceBefore": 0.054455,
+      "eceAfter": 0.048977,
       "top1Accuracy": 0.716981,
-      "confirmedCount": 19,
-      "confirmedPrecision": 0.947368,
+      "confirmedCount": 18,
+      "confirmedPrecision": 0.944444,
       "falseConfidentCount": 1,
-      "likelyCount": 12,
-      "likelyPrecision": 0.916667
+      "likelyCount": 8,
+      "likelyPrecision": 1
     },
     "folds": [
       {
@@ -1415,24 +1429,24 @@
         "heldOutBinarySha256": "b722a2a9c5162eb1a9972e8636ea94f00ba7cb5674c3352ab3247a2ec79431b8",
         "sampleCount": 36,
         "brierBefore": 0.042563,
-        "brierAfter": 0.155752,
+        "brierAfter": 0.043263,
         "eceBefore": 0.036216,
-        "eceAfter": 0.342536,
+        "eceAfter": 0.044663,
         "top1Accuracy": 0.75,
-        "confirmedCount": 5,
+        "confirmedCount": 4,
         "confirmedPrecision": 1,
         "falseConfidentCount": 0,
-        "likelyCount": 5,
+        "likelyCount": 4,
         "likelyPrecision": 1
       },
       {
         "heldOutBinaryId": "YWP",
         "heldOutBinarySha256": "cd1c72a30ba29f423a670f9e534c8865689ca09890769a95822869c162d240a6",
         "sampleCount": 36,
-        "brierBefore": 0.078186,
-        "brierAfter": 0.150273,
-        "eceBefore": 0.076268,
-        "eceAfter": 0.314142,
+        "brierBefore": 0.078179,
+        "brierAfter": 0.077333,
+        "eceBefore": 0.076737,
+        "eceAfter": 0.074438,
         "top1Accuracy": 0.666667,
         "confirmedCount": 10,
         "confirmedPrecision": 0.9,
@@ -1444,16 +1458,16 @@
         "heldOutBinaryId": "battlecats",
         "heldOutBinarySha256": "567234909b2a33d62548257c4148290d9215d7edf414fa17c6b06fcf8c7cdf13",
         "sampleCount": 34,
-        "brierBefore": 0.060244,
-        "brierAfter": 0.171549,
-        "eceBefore": 0.061551,
-        "eceAfter": 0.352802,
+        "brierBefore": 0.060243,
+        "brierAfter": 0.054303,
+        "eceBefore": 0.061613,
+        "eceAfter": 0.043101,
         "top1Accuracy": 0.735294,
         "confirmedCount": 4,
         "confirmedPrecision": 1,
         "falseConfidentCount": 0,
-        "likelyCount": 5,
-        "likelyPrecision": 0.8
+        "likelyCount": 2,
+        "likelyPrecision": 1
       }
     ]
   }

@@ -965,7 +965,7 @@ feature('pinpoint-exact-identity', '大小文字・接頭辞違いがある完�
     }
   }
   cases.sort((a, b) => a.exact.localeCompare(b.exact));
-  if (!cases.length) return { score: null, detail: '0/0（対象衝突なし）' };
+  if (!cases.length) return { score: 0, detail: '0/0（対象衝突なし）' };
   let hit = 0;
   const miss = [];
   for (const tc of cases) {
@@ -1117,10 +1117,10 @@ feature('pinpoint-verdict', 'confirmed/likely 判定の適合率', async ({ w, o
   }
   const confirmedTotal = confirmedHit + confirmedWrong;
   const likelyTotal = likelyHit + likelyWrong;
-  const confirmedPrec = confirmedTotal ? confirmedHit / confirmedTotal : 1;
-  const likelyPrec = likelyTotal ? likelyHit / likelyTotal : 1;
+  const confirmedPrec = confirmedTotal > 0 ? confirmedHit / confirmedTotal : 0;
+  const likelyPrec = likelyTotal > 0 ? likelyHit / likelyTotal : 0;
   return {
-    score: confirmedWrong > 0 ? confirmedPrec : 1,
+    score: confirmedTotal === 0 ? 0 : (confirmedWrong > 0 ? confirmedPrec : 1),
     detail: `confirmed ${confirmedHit}/${confirmedTotal} (false-confident=${confirmedWrong}) / likely ${likelyHit}/${likelyTotal} (${pct(likelyPrec)})`
       + (falseConfident.length ? ' 例: ' + falseConfident[0] : ''),
   };
