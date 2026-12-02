@@ -371,6 +371,9 @@ export const EVIDENCE = deepFreeze({
   'fn-too-large':       { lr: 0.45, family: FAMILY.USAGE,    kind: 'inference' },
   'fn-caller-match':    { lr: 2.6,  family: FAMILY.CONTEXT,  kind: 'fact', id: true },
   'fn-callee-match':    { lr: 2.8,  family: FAMILY.CONTEXT,  kind: 'fact', id: true },
+  'fn-funcptr-ref':     { lr: 2.4,  family: FAMILY.CONTEXT,  kind: 'fact', id: true },
+  'fn-cg-neighbor':     { lr: 1.9,  family: FAMILY.CONTEXT,  kind: 'inference', id: true },
+  'fn-shared-data-writer': { lr: 2.6, family: FAMILY.CONTEXT, kind: 'inference', id: true },
 
   /* ── 関数の「役割」を名指しするための証拠（role.js） ──────
    *

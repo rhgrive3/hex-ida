@@ -476,7 +476,9 @@ export class ProgramIndex {
       seen.set(key, { ...item, via: 'call' });
     }
     let queryLimited = direct.queryLimited === true;
+    let checkedRefs = false;
     if (seen.size < limit && this.refTo.length > 0 && this.functionStartOf(target) === target) {
+      checkedRefs = true;
       const refs = this.functionsReferencing(target, 1n, limit);
       if (refs.queryLimited === true) queryLimited = true;
       for (let i = 0; i < refs.length; i++) {
@@ -490,7 +492,7 @@ export class ProgramIndex {
     }
     return completeness(
       Array.from(seen.values()),
-      this.callsCapped,
+      this.callsCapped || (checkedRefs && this.refsCapped),
       'calls',
       queryLimited,
       this.queryIncompleteReason,

@@ -18,7 +18,6 @@
 
 const ASSET_PATH_RE = /(?:^|[\s"'(\[])(?:[\w.%/-]+\/)?[\w.%-]+\.(?:png|jpe?g|webp|gif|svg|bmp|tga|dds|pvr|astc|ktx|mp3|wav|ogg|m4a|aac|mp4|mov|json|xml|plist|yaml|yml|ini|cfg|csv|tsv|txt|bin|dat|ttf|otf|woff2?|fnt|shader|glsl|metal|hlsl|html?|css)(?:$|\b|[\s"')\]:])/i;
 const LOG_OR_FMT_RE = /^(?:\s*(?:\[[^\]]{1,40}\]\s*|<[A-Za-z0-9_.:-]{1,32}>\s*|(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|FATAL|LOG|ASSERT(?:ION)?)\s*[:\[])|[^A-Za-z]*%[0-9.#+-]*[diouxXeEfFgGaAcspn%]+[^A-Za-z]*$)/i;
-const UI_OR_WIRE_SEGMENT_RE = /(?:^|::)(?:Layer|UI|View|Dialog|Window|Popup|Modal|Widget|HUD|Label|Button|Panel|Toast|Banner|Cell|Row|List|Menu|Screen|Overlay|Request|Response|Packet|Proto|Logger|Analytics|Tracker|Telemetry|Render|Renderer|Sprite|Effect|Particle)/i;
 
 const TRIVIAL_FN_MAX_BYTES = 24;
 const SHARED_DATA_MIN_USERS = 2;
@@ -83,16 +82,20 @@ export function classifyDisplayOrLogLeaf(strings, rmwCount = 0) {
  */
 export function buildRmwCountByFunction(wasmAnalysis) {
   const map = new Map();
-  const hits = Array.isArray(wasmAnalysis?.rmw?.hits)
-    ? wasmAnalysis.rmw.hits
-    : (Array.isArray(wasmAnalysis?.rmw) ? wasmAnalysis.rmw : null);
-  if (!hits) return map;
-  for (let i = 0; i < hits.length; i++) {
-    const h = hits[i];
-    if (!h || typeof h !== 'object') continue;
-    const va = toBigIntAddr(h.fnVa ?? h.funcVa ?? h.funcAddr ?? h.functionStart);
-    if (va == null) continue;
-    map.set(va, (map.get(va) || 0) + 1);
+  const sources = [
+    Array.isArray(wasmAnalysis?.rmw?.hits) ? wasmAnalysis.rmw.hits : (Array.isArray(wasmAnalysis?.rmw) ? wasmAnalysis.rmw : null),
+    Array.isArray(wasmAnalysis?.x86Rmw?.hits) ? wasmAnalysis.x86Rmw.hits : (Array.isArray(wasmAnalysis?.x86Rmw) ? wasmAnalysis.x86Rmw : null),
+  ];
+  for (let si = 0; si < sources.length; si++) {
+    const hits = sources[si];
+    if (!hits) continue;
+    for (let i = 0; i < hits.length; i++) {
+      const h = hits[i];
+      if (!h || typeof h !== 'object') continue;
+      const va = toBigIntAddr(h.fnVa ?? h.funcVa ?? h.funcAddr ?? h.functionStart);
+      if (va == null) continue;
+      map.set(va, (map.get(va) || 0) + 1);
+    }
   }
   return map;
 }
@@ -189,7 +192,6 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
     if (!hit || !(hit.score > 0)) continue;
 
     const isLambda = cls.className.includes('$_') || cls.className.includes('::lambda');
-    const isUiClass = UI_OR_WIRE_SEGMENT_RE.test(cls.className);
     const vendorHit = vendorOfFn ? vendorOfFn(cls.className) : null;
     const isThirdPartyVendor = Boolean(vendorHit && vendorHit.confidence !== 'low');
     const hasVendorConflict = Boolean(isThirdPartyVendor && vendorConflictsFn && vendorConflictsFn(goal.id, vendorHit));
@@ -197,10 +199,9 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
     let classRank = hit.score;
     if (hasVendorConflict) classRank *= 0.25;
     else if (isThirdPartyVendor) classRank *= 0.45;
-    if (isUiClass) classRank *= (prefersStore ? 0.45 : 0.65);
     if (isLambda) classRank *= 0.65;
 
-    matchedClasses.push({ cls, hit, classRank, isUiClass, isLambda, isThirdPartyVendor });
+    matchedClasses.push({ cls, hit, classRank, isLambda, isThirdPartyVendor });
   }
 
   if (matchedClasses.length === 0) return [];
@@ -212,7 +213,7 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
   const topClasses = matchedClasses.slice(0, 12);
 
   for (let ci = 0; ci < topClasses.length; ci++) {
-    const { cls, hit, classRank, isUiClass, isLambda } = topClasses[ci];
+    const { cls, hit, classRank, isLambda } = topClasses[ci];
     const methods = cls.methods;
     const scoredMethods = [];
 
@@ -258,7 +259,6 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
         slotIndex: typeof m === 'object' && Number.isInteger(m.slotIndex) ? m.slotIndex : mi,
         matchScore: hit.score,
         rankScore: methodScore,
-        isUiClass,
         isLambda,
         isDisplayLeaf: leafInfo.isDisplayLeaf,
         rmwCount,

@@ -216,3 +216,57 @@ function mockSymbols(starts, defaultSize = 0x100n) {
 }
 
 console.log('func-context-propagation.test.mjs: ALL PASS');
+
+// 8. fuse() preserves differentiation between display leaf and non-display RMW logic in same RTTI class
+import { buildRmwCountByFunction } from '../js/analysis/func-context-propagation.js';
+import { roleProofText } from '../js/narrate.js';
+import { evidence } from '../js/evidence.js';
+{
+  const goal = parseGoal('coin');
+  const cxxRtti = {
+    classes: [
+      {
+        className: 'App::CoinService',
+        baseClassNames: [],
+        methods: [
+          { fnVa: 0x7100n, slotIndex: 0 }, // display leaf (.png)
+          { fnVa: 0x7200n, slotIndex: 1 }, // non-display RMW logic
+        ],
+      },
+    ],
+    byFunction: new Map([
+      [0x7100n, { primaryOwner: 'App::CoinService', slotIndex: 0 }],
+      [0x7200n, { primaryOwner: 'App::CoinService', slotIndex: 1 }],
+    ]),
+  };
+  const stringsByFunc = new Map([
+    [0x7100n, ['ui/coin_icon.png', 'ui/coin_icon.plist']],
+    [0x7200n, []],
+  ]);
+  const res = await pinpointFunction({
+    goal,
+    ranked: [],
+    cxxRtti,
+    stringsByFunc,
+    wasmAnalysis: { cxxRtti, rmw: { hits: [{ fnVa: 0x7200n, offset: 0x10 }] } },
+    functionCount: 1000,
+  });
+  const cLeaf = res.candidates.find((c) => c.addr === 0x7100n);
+  const cLogic = res.candidates.find((c) => c.addr === 0x7200n);
+  assert.ok(cLeaf && cLogic, 'both candidates should be present');
+  assert.ok(cLogic.fusion.logOdds > cLeaf.fusion.logOdds, 'RMW logic method must strictly outrank display leaf after fuse()');
+
+  // Verify x86Rmw ingestion
+  const x86Map = buildRmwCountByFunction({ x86Rmw: { hits: [{ fnVa: 0x8100n }] } });
+  assert.equal(x86Map.get(0x8100n), 1, 'buildRmwCountByFunction must include x86Rmw hits');
+
+  // Verify honest narration for all 3 new evidence codes
+  for (const code of ['fn-funcptr-ref', 'fn-cg-neighbor', 'fn-shared-data-writer']) {
+    const ev = evidence(code, 0.7, {});
+    const txt = roleProofText ? roleProofText(ev) : null;
+    if (typeof roleProofText === 'function') {
+      assert.ok(txt && txt.length > 0, `roleProofText should render ${code}`);
+    }
+  }
+}
+console.log('func-context-propagation.test.mjs (extended): ALL PASS');

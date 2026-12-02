@@ -2166,6 +2166,15 @@ export function proofText(item) {
       return pick('目的に合う名前の処理から呼ばれている', 'it is called by a matching function');
     case 'fn-callee-match':
       return pick('目的に合う名前の処理を呼んでいる', 'it calls a matching function');
+    case 'fn-funcptr-ref':
+      return pick('関連する処理の関数アドレスを間接参照（コールバック等）している',
+        'it takes the address of a related function (e.g. callback or closure)');
+    case 'fn-cg-neighbor':
+      return pick('呼び出しグラフの近傍で関連する処理と繋がっている',
+        'it is connected to a related function in the call-graph neighborhood');
+    case 'fn-shared-data-writer':
+      return pick('関連する処理と同じ共有データ・フィールドを参照し、書き換えている',
+        'it shares a data reference or field with a related function and performs a write');
     default: return '';
   }
 }

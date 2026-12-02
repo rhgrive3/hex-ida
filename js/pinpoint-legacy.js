@@ -1333,11 +1333,25 @@ export async function pinpointFunction(opts) {
   }
 
   // Attach C++ RTTI class/vtable seeds (generic stripped C++ support).
+  // Smooth monotonic compression preserves relative differentiation inside fuse()
+  // instead of clamping all scores >= 1.0 into a flat tie.
+  const normalizeSeedStrength = (raw) => {
+    const s = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0.25;
+    return Math.max(0.15, Math.min(0.96, s / (s + 0.65)));
+  };
+  const upsertCxxOwnerEvidence = (cand, evOwner) => {
+    const idx = cand.evidence.findIndex((e) => e.code === 'fn-owner-class' && e.detail?.via === 'cxx-rtti');
+    if (idx >= 0) {
+      cand.evidence[idx] = evOwner;
+    } else if (!cand.evidence.some((e) => e.code === 'fn-owner-class' && e.detail?.className === evOwner.detail?.className)) {
+      cand.evidence.push(evOwner);
+    }
+  };
   const matchedRttiClasses = new Set();
   for (const seed of rttiSeeds) {
     matchedRttiClasses.add(seed.className);
     const key = seed.addr.toString();
-    const classStrength = Math.max(0.25, Math.min(1, seed.rankScore));
+    const classStrength = normalizeSeedStrength(seed.rankScore);
     const evOwner = evidence('fn-owner-class', classStrength, {
       className: seed.className,
       slotIndex: seed.slotIndex,
@@ -1345,9 +1359,7 @@ export async function pinpointFunction(opts) {
     });
     const existing = candByKey.get(key);
     if (existing) {
-      if (!existing.evidence.some((e) => e.code === 'fn-owner-class' && e.detail?.className === seed.className)) {
-        existing.evidence.push(evOwner);
-      }
+      upsertCxxOwnerEvidence(existing, evOwner);
       if (seed.rmwCount > 0 && !existing.evidence.some((e) => e.code === 'fn-field-rmw' || e.code === 'fn-field-rmw-clamped')) {
         existing.evidence.push(evidence('fn-field-rmw', Math.min(1, 0.55 + 0.15 * seed.rmwCount), {
           count: seed.rmwCount, via: 'wasm-rmw',
@@ -1357,9 +1369,7 @@ export async function pinpointFunction(opts) {
       const name = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(seed.addr) || null) : null;
       const fnStrs = stringsByFunc ? (stringsByFunc.get(seed.addr) || []).map((text) => ({ text })) : [];
       const cand = buildFunctionCandidate({ addr: seed.addr, name, reasons: [], strings: fnStrs }, goal, o);
-      if (!cand.evidence.some((e) => e.code === 'fn-owner-class' && e.detail?.className === seed.className)) {
-        cand.evidence.push(evOwner);
-      }
+      upsertCxxOwnerEvidence(cand, evOwner);
       if (seed.rmwCount > 0) {
         cand.evidence.push(evidence('fn-field-rmw', Math.min(1, 0.55 + 0.15 * seed.rmwCount), {
           count: seed.rmwCount, via: 'wasm-rmw',
@@ -1377,6 +1387,7 @@ export async function pinpointFunction(opts) {
       wasmAnalysis: o.wasmAnalysis,
       maxSeeds: 12,
     });
+    const rttiByFn = cxxRtti?.byFunction instanceof Map ? cxxRtti.byFunction : null;
     for (const rw of rwSeeds) {
       const key = rw.addr.toString();
       const existing = candByKey.get(key);
@@ -1390,7 +1401,12 @@ export async function pinpointFunction(opts) {
       } else {
         const name = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(rw.addr) || null) : null;
         const cand = buildFunctionCandidate({ addr: rw.addr, name, reasons: [], strings: [] }, goal, o);
-        cand.evidence.push(evidence('fn-owner-class', 0.65, { className: rw.className, via: rw.via }));
+        const isTrueOwner = rttiByFn?.get(rw.addr)?.primaryOwner === rw.className;
+        if (isTrueOwner) {
+          upsertCxxOwnerEvidence(cand, evidence('fn-owner-class', 0.65, { className: rw.className, via: 'cxx-rtti' }));
+        } else {
+          cand.evidence.push(evidence('fn-shared-data-writer', 0.65, { className: rw.className, offset: rw.offset, via: rw.via }));
+        }
         cand.evidence.push(evRmw);
         candidates.push(cand);
         candByKey.set(key, cand);
@@ -1418,8 +1434,8 @@ export async function pinpointFunction(opts) {
       if (candByKey.has(key)) continue;
       const name = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(sw.addr) || null) : null;
       const cand = buildFunctionCandidate({ addr: sw.addr, name, reasons: [], strings: [] }, goal, o);
-      cand.evidence.push(evidence('fn-callee-match', Math.max(0.3, Math.min(0.7, sw.score)), {
-        to: sw.anchorAddr, toName: sw.anchorName, dataAddr: sw.dataAddr, sharedUsers: sw.sharedUsers, via: sw.via,
+      cand.evidence.push(evidence('fn-shared-data-writer', normalizeSeedStrength(sw.score), {
+        anchor: sw.anchorAddr, anchorName: sw.anchorName, dataAddr: sw.dataAddr, sharedUsers: sw.sharedUsers, via: sw.via,
       }));
       cand.evidence.push(evidence('fn-field-rmw', Math.min(1, 0.55 + 0.15 * sw.rmwCount), {
         count: sw.rmwCount, via: 'wasm-rmw',
@@ -1435,7 +1451,14 @@ export async function pinpointFunction(opts) {
 
   // Indirect caller + multi-hop call-graph context propagation (direct calls + ADRP+ADD func-ptr refs).
   const expandedCallers = [];
-  if (o.analyze && o.program && typeof o.program.callersOf === 'function' && goal.expects?.store) {
+  const hasCallGraph = Boolean(
+    o.program && (
+      typeof o.program.indirectCallersOf === 'function'
+      || typeof o.program.callersOf === 'function'
+      || typeof o.program.calleesOf === 'function'
+    ),
+  );
+  if (hasCallGraph) {
     const anchors = candidates
       .filter((c) => (c.strings || []).length > 0 || c.evidence.some((e) => e.code === 'fn-owner-class'))
       .slice(0, 6)
@@ -1454,9 +1477,12 @@ export async function pinpointFunction(opts) {
       if (candByKey.has(callerKey)) continue;
       const callerName = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(prop.addr) || null) : null;
       const cand = buildFunctionCandidate({ addr: prop.addr, name: callerName, reasons: [], strings: [] }, goal, o);
-      const evCode = prop.via === 'cg-propagate-down' ? 'fn-caller-match' : 'fn-callee-match';
-      cand.evidence.push(evidence(evCode, Math.max(0.3, Math.min(0.75, prop.rankScore)), {
-        to: prop.anchorAddr, toName: prop.anchorName || null, site: prop.site ?? null, via: prop.via, hops: prop.hops,
+      let evCode = 'fn-cg-neighbor';
+      if (prop.via === 'func-ptr-up' && prop.hops === 1) evCode = 'fn-funcptr-ref';
+      else if (prop.hops === 1 && prop.via === 'cg-propagate-up' && prop.anchorName) evCode = 'fn-callee-match';
+      else if (prop.hops === 1 && prop.via === 'cg-propagate-down' && prop.anchorName) evCode = 'fn-caller-match';
+      cand.evidence.push(evidence(evCode, normalizeSeedStrength(prop.rankScore), {
+        anchor: prop.anchorAddr, anchorName: prop.anchorName || null, site: prop.site ?? null, via: prop.via, hops: prop.hops,
       }));
       if (prop.rmwCount > 0) {
         cand.evidence.push(evidence('fn-field-rmw', Math.min(1, 0.55 + 0.15 * prop.rmwCount), {
@@ -2344,7 +2370,7 @@ export async function pinpoint(opts) {
   }
 
   let fn = null;
-  if (!cancelled() && ((o.ranked && o.ranked.length) || (o.shapes && o.shapes.size) || o.shapesByGoal)) {
+  if (!cancelled() && ((o.ranked && o.ranked.length) || (o.shapes && o.shapes.size) || o.shapesByGoal || Boolean(o.cxxRtti?.classes?.length || o.wasmAnalysis?.cxxRtti?.classes?.length))) {
     fn = await pinpointFunction(Object.assign({}, o, {
       // Offset-only function verification cannot establish a C++ owner.
       field: field.top && field.top.source !== 'cxx' ? {
