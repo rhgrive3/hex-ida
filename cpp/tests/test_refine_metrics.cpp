@@ -413,7 +413,11 @@ void test_lane1_and_lane6_style_core() {
     std::string out;
     const int32_t rc = run_style_core(lines, flags, 0u, &out);
     assert(rc > 0);
-    // 32-bit int and void * arithmetic and standalone ptr->int MUST keep (uintptr_t)
+    // Positive: literal 0 and 64-bit uint64 MUST strip redundant (uintptr_t)
+    assert(!contains(out, "(int *)(uintptr_t)0"));
+    assert(!contains(out, "(int *)(uintptr_t)a0"));
+    assert(contains(out, "(int *)a0"));
+    // Negative: 32-bit int and void * arithmetic and standalone ptr->int MUST keep (uintptr_t)
     assert(contains(out, "(uintptr_t)a1"));
     assert(contains(out, "(uintptr_t)p"));
     assert(!contains(out, "(int *)(vp + 8)"));
@@ -799,6 +803,24 @@ void test_resource_safety_oom_and_budget() {
     a.out_meta = &meta;
     const int32_t rc_style = hex_ida_style_core(&a);
     assert(rc_style < 0);
+  }
+  // 1b. Scratch-arena exhaustion (16B cap): verify hex_engine_scratch_alloc OOM returns nullptr
+  //     and passes using static BSS arenas (hex_ida_style_core / hex_struct_loops / hex_frame_promote)
+  //     remain crash-free when scratch returns nullptr.
+  {
+    reset_native_scratch(16u);
+    assert(hex_engine_scratch_alloc(32u) == nullptr);
+    std::string out;
+    const std::vector<std::string> lines = {
+        "uint64 oom_style(uint64 a0)",
+        "{",
+        "    uint64 x = a0 + 1;",
+        "    return x;",
+        "}",
+    };
+    const int32_t rc_oom_style = run_style_core(lines, HEX_STYLE_OPT_REEXECUTABLE, 0u, &out);
+    assert(rc_oom_style == -HEX_ERR_OOM || rc_oom_style > 0);
+    reset_native_scratch();
   }
   // 2. Large-function work-budget cap enforcement in `hex_ida_style_core`
   {

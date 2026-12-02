@@ -203,6 +203,10 @@ static uint32_t strip_sink_cast(TidyCtx& c, uint32_t eid, const Type& target_typ
         return e.a;
       }
     }
+    if (is_ptr_int_type(e.text) && et.k == TK_PTR && !target_type.str.eq_c("fn") &&
+        (same_type(c.arena, et, target_type) || et.str.eq_c("void") || target_type.str.eq_c("void"))) {
+      return e.a;
+    }
     return eid;
   }
   if (target_type.k == TK_FLOAT) {

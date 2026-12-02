@@ -3694,7 +3694,9 @@ static bool eval_uniform_byte_rhs(Str rhs, uint32_t width_bytes, const StrMap& c
   return true;
 }
 
-static bool split_base_and_offset(Str expr, Str& out_base, int64_t& out_off) {
+static bool split_base_and_offset(Str expr, Str& out_base, int64_t& out_off,
+                                  bool* out_had_byte_cast = nullptr) {
+  if (out_had_byte_cast) *out_had_byte_cast = false;
   Str t = expr.trim();
   while (t.n >= 2u && t.p[0] == '(' && match_paren(t, 0u) == static_cast<int32_t>(t.n - 1u)) {
     t = t.slice(1u, t.n - 1u).trim();
@@ -3721,6 +3723,7 @@ static bool split_base_and_offset(Str expr, Str& out_base, int64_t& out_off) {
   }
   Str base = t.slice(0u, static_cast<uint32_t>(split_at)).trim();
   Str off_s = t.slice(static_cast<uint32_t>(split_at + 1), t.n).trim();
+  bool had_byte_cast = false;
   for (uint32_t g = 0u; g < 3u; ++g) {
     base = strip_all_outer_parens(base);
     if (base.n < 4u || base.p[0] != '(') break;
@@ -3733,6 +3736,7 @@ static bool split_base_and_offset(Str expr, Str& out_base, int64_t& out_off) {
                         ct.eq_c("uint8_t *") || ct.eq_c("const uint8_t *") || ct.eq_c("uint8 *") ||
                         ct.eq_c("_BYTE *") || ct.eq_c("void *") || ct.eq_c("const void *");
     if (!is_byte_cast) break;
+    had_byte_cast = true;
     base = strip_all_outer_parens(base.slice(static_cast<uint32_t>(cl + 1), base.n).trim());
   }
   if (base.find_char('(') >= 0 || base.find_char('*') >= 0) return false;
@@ -3740,6 +3744,7 @@ static bool split_base_and_offset(Str expr, Str& out_base, int64_t& out_off) {
   if (!parse_i64_offset_lit(off_s, off)) return false;
   out_base = base;
   out_off = (split_op == '-') ? -off : off;
+  if (out_had_byte_cast) *out_had_byte_cast = had_byte_cast;
   return true;
 }
 
@@ -4253,8 +4258,22 @@ void coalesce_const_mem_stores(
     Str addr_expr = rest.slice(static_cast<uint32_t>(tcl + 1), rest.n).trim();
     Str base{};
     int64_t off = 0;
-    if (!split_base_and_offset(addr_expr, base, off)) return false;
-    out_ref = MemRef{base, off, w};
+    bool had_byte_cast = false;
+    if (!split_base_and_offset(addr_expr, base, off, &had_byte_cast)) return false;
+    int64_t byte_off = off;
+    if (off != 0 && !had_byte_cast) {
+      Str btype = var_types.get(base);
+      bool base_is_int = base.eq_c("stack_ptr") || is_integer_type_str(btype);
+      if (!base_is_int) {
+        if (!is_ident_exact(base)) return false;
+        uint32_t esz = lookup_elem_size(base);
+        if (esz == 0u) return false;
+        int64_t abs_off = off < 0 ? -off : off;
+        if (static_cast<uint64_t>(abs_off) > 0x7FFFFFFFULL / esz) return false;
+        byte_off = off * static_cast<int64_t>(esz);
+      }
+    }
+    out_ref = MemRef{base, byte_off, w};
     return true;
   };
 
@@ -4357,16 +4376,22 @@ void coalesce_const_mem_stores(
     int64_t min_src = copy_run[0].src_off;
     uint64_t total_bytes = 0ULL;
     bool contiguous = true;
+    constexpr int64_t kI64Max = 0x7FFFFFFFFFFFFFFFLL;
     for (uint32_t k = 0u; k < copy_run.len; ++k) {
       if (total_bytes > 0x7FFFFFFFULL) { contiguous = false; break; }
-      if (copy_run[k].dst_off != min_dst + static_cast<int64_t>(total_bytes) ||
-          copy_run[k].src_off != min_src + static_cast<int64_t>(total_bytes)) {
+      int64_t tb_i64 = static_cast<int64_t>(total_bytes);
+      if (min_dst > kI64Max - tb_i64 || min_src > kI64Max - tb_i64) {
+        contiguous = false;
+        break;
+      }
+      if (copy_run[k].dst_off != min_dst + tb_i64 ||
+          copy_run[k].src_off != min_src + tb_i64) {
         contiguous = false;
         break;
       }
       total_bytes += static_cast<uint64_t>(copy_run[k].width_bytes);
     }
-    if (!contiguous || total_bytes < 16ULL) {
+    if (!contiguous || total_bytes < 16ULL || total_bytes > 0x7FFFFFFFULL) {
       copy_run.len = 0u;
       return;
     }
@@ -4377,9 +4402,12 @@ void coalesce_const_mem_stores(
     BaseKind sk = classify_base(src_base);
     bool provably_disjoint = false;
     if (dst_base.eq(src_base)) {
-      int64_t dst_end = min_dst + static_cast<int64_t>(total_bytes);
-      int64_t src_end = min_src + static_cast<int64_t>(total_bytes);
-      provably_disjoint = (dst_end <= min_src || src_end <= min_dst);
+      int64_t tb_i64 = static_cast<int64_t>(total_bytes);
+      if (min_dst <= kI64Max - tb_i64 && min_src <= kI64Max - tb_i64) {
+        int64_t dst_end = min_dst + tb_i64;
+        int64_t src_end = min_src + tb_i64;
+        provably_disjoint = (dst_end <= min_src || src_end <= min_dst);
+      }
     } else if (base_root_ident(dst_base).eq(base_root_ident(src_base))) {
       provably_disjoint = false;
     } else if ((dk == BaseKind::LocalArr || dk == BaseKind::LocalAddr) &&

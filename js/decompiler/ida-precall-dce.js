@@ -209,6 +209,8 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
     return false;
   }
 
+  if (overBudgetStep && overBudgetStep()) return false;
+  const CTRL_KW_RE = /^(?:if|else|while|for|do|switch|return)\b/;
   const ss = Array.isArray(cur)
     ? cur
     : body.filter((r) => r && !r.removed && !r.blank && !(declRecs && declRecs.has(r)) && r.kind !== 'decl');
@@ -239,7 +241,6 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
   let changed = false;
 
   for (let cIdx = 0; cIdx < ss.length; cIdx++) {
-    if (overBudgetStep && overBudgetStep()) break;
     const callRec = ss[cIdx];
     if (!isSimpleStmtRec(callRec, declRecs) || !isDirectCallStmt(callRec.code)) continue;
     const callAssign = parseSimpleAssign(callRec.code);
@@ -251,7 +252,7 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
       const r = ss[i];
       if (!r || r.removed) continue;
       if (r.indent !== callIndent) break;
-      if (!isSimpleStmtRec(r, declRecs) || RETURN_KW_RE.test(r.code)) break;
+      if (!isSimpleStmtRec(r, declRecs) || CTRL_KW_RE.test(r.code)) break;
 
       const a = parseSimpleAssign(r.code);
       if (!a) break;
@@ -284,7 +285,7 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
             const fr = ss[f];
             if (!fr || fr.removed) continue;
             if (fr.indent !== callIndent) break;
-            if (!isSimpleStmtRec(fr, declRecs) || RETURN_KW_RE.test(fr.code)) break;
+            if (!isSimpleStmtRec(fr, declRecs) || CTRL_KW_RE.test(fr.code)) break;
             const fa = parseSimpleAssign(fr.code);
             if (fa && fa.lhs === a.lhs) {
               if (countIdent(fa.rhs, a.lhs) === 0) isDead = true;

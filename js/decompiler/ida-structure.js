@@ -2598,10 +2598,17 @@ function matchIfGoto(rs, idx) {
       }
     }
   }
-  if (rest === '{' && rs[idx + 1] && !rs[idx + 1].blank && rs[idx + 1].indent === ind + 1
-      && rs[idx + 2] && !rs[idx + 2].blank && rs[idx + 2].indent === ind && rs[idx + 2].code === '}') {
-    gm = GOTO_RE.exec(rs[idx + 1].code);
-    if (gm) return { cond, label: gm[1], endIdx: idx + 2, lits: r.lits ?? [], rec: r };
+  if (rest === '{') {
+    let j = idx + 1;
+    while (j < rs.length && rs[j].blank) j++;
+    if (j < rs.length && rs[j].indent === ind + 1) {
+      let k = j + 1;
+      while (k < rs.length && rs[k].blank) k++;
+      if (k < rs.length && rs[k].indent === ind && rs[k].code === '}') {
+        gm = GOTO_RE.exec(rs[j].code);
+        if (gm) return { cond, label: gm[1], endIdx: k, lits: r.lits ?? [], rec: r };
+      }
+    }
   }
   return null;
 }

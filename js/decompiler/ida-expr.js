@@ -1865,9 +1865,15 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (e.k !== 'cast') return e;
     const t = parseType(e.type);
     const et = typeOf(e.e, env);
-    if (targetType.k === 'ptr' && t.k === 'ptr') {
-      if (targetType.to === 'void' && t.to === 'void' && et.k === 'ptr') return e.e;
-      if (targetType.to !== 'fn' && sameType(t, targetType) && ((et.k === 'ptr' && (!reexecutable || sameType(et, targetType) || et.to === 'void' || targetType.to === 'void')) || (e.e.k === 'num' && ZERO_LIT_RE.test(e.e.text)))) return e.e;
+    if (targetType.k === 'ptr') {
+      if (t.k === 'ptr') {
+        if (targetType.to === 'void' && t.to === 'void' && et.k === 'ptr') return e.e;
+        if (targetType.to !== 'fn' && sameType(t, targetType) && ((et.k === 'ptr' && (!reexecutable || sameType(et, targetType) || et.to === 'void' || targetType.to === 'void')) || (e.e.k === 'num' && ZERO_LIT_RE.test(e.e.text)))) return e.e;
+      }
+      if (isPtrIntType(e.type) && et.k === 'ptr' && targetType.to !== 'fn' &&
+          (sameType(et, targetType) || et.to === 'void' || targetType.to === 'void')) {
+        return e.e;
+      }
     }
     if (targetType.k === 'float' && t.k === 'float' && sameType(t, targetType) && et.k === 'float') return e.e;
     if (!isInt(targetType)) return e;

@@ -240,6 +240,23 @@ test('Lane 1: (T *)(uintptr_t)x stripping positive & negative cases with C++/JS 
     label: 'lane1_uintptr_neg',
     code: `#include <stdint.h>\n${negText}`,
   });
+
+  // Explicit guard verification for invalid-C11 void* arithmetic and float/double rhs (must keep (uintptr_t))
+  const guardLines = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 lane1_uintptr_void_float_guard(void *vp, const void *cvp, uint64 u64, double d)',
+    '{',
+    '    int *g0 = (int *)(uintptr_t)(vp + 8);',
+    '    int *g1 = (int *)(uintptr_t)(cvp + 8);',
+    '    int *g2 = (int *)(uintptr_t)(u64 + d);',
+    '    return (uintptr_t)g0 ^ (uintptr_t)g1 ^ (uintptr_t)g2;',
+    '}',
+  ];
+  const guardOut = assertStyleParity('lane1_uintptr_void_float_guard', guardLines, { reexecutable: true, tidyExpressions: false });
+  const guardText = guardOut.lines.join('\n');
+  assert.match(guardText, /\(int \*\)\(uintptr_t\)\(vp \+ 8\)/, 'void * + 8 MUST keep (uintptr_t)');
+  assert.match(guardText, /\(int \*\)\(uintptr_t\)\(cvp \+ 8\)/, 'const void * + 8 MUST keep (uintptr_t)');
+  assert.match(guardText, /\(int \*\)\(uintptr_t\)\(u64 \+ d\)/, 'float/double rhs MUST keep (uintptr_t)');
 });
 
 test('Lane 1: contiguous struct-copy memcpy coalescing positive & negative cases with <string.h> auto-include', () => {
@@ -309,6 +326,39 @@ test('Lane 1: contiguous struct-copy memcpy coalescing positive & negative cases
   ];
   const smallOut = assertStyleParity('lane1_memcpy_small_neg', smallLines, { reexecutable: true });
   assert.doesNotMatch(smallOut.lines.join('\n'), /\bmemcpy\s*\(/, '< 16B copy must NOT coalesce to memcpy');
+
+  // Negative 4: typed pointer arithmetic stride (dst_buf + 8 is +64 bytes, NOT +8 bytes -> must NOT coalesce)
+  const strideLines = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'extern void sink_buf(void *);',
+    'void lane1_memcpy_stride_neg(const uint64 *src)',
+    '{',
+    '    uint64 dst_buf[16];',
+    '    *(uint64 *)(dst_buf + 0) = *(uint64 *)(src + 0);',
+    '    *(uint64 *)(dst_buf + 8) = *(uint64 *)(src + 8);',
+    '    sink_buf(dst_buf);',
+    '}',
+  ];
+  const strideOut = assertStyleParity('lane1_memcpy_stride_neg', strideLines, { reexecutable: true });
+  assert.doesNotMatch(strideOut.lines.join('\n'), /\bmemcpy\s*\(/, 'non-contiguous typed stride (+0 and +8*8=64) must NOT coalesce to memcpy');
+
+  // Ensure #include <string.h> is inserted when only memset has an extern prototype and memcpy is introduced
+  const memsetOnlyLines = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINT8_TYPE__ uint8_t;',
+    'extern void *memset(void *, int, unsigned long);',
+    'extern void sink_buf(void *);',
+    'void lane1_memcpy_header_check(const uint8_t *src)',
+    '{',
+    '    uint64 stack_buf[4];',
+    '    *(uint64 *)((uintptr_t)stack_buf + 0) = *(uint64 *)((uintptr_t)src + 0);',
+    '    *(uint64 *)((uintptr_t)stack_buf + 8) = *(uint64 *)((uintptr_t)src + 8);',
+    '    sink_buf(stack_buf);',
+    '}',
+  ];
+  const liftedHeader = liftReexecutableText(memsetOnlyLines.join('\n'));
+  assert.match(liftedHeader.code, /\bmemcpy\s*\(/, 'expected memcpy coalescing');
+  assert.match(liftedHeader.code, /#\s*include\s*<string\.h>/, 'must insert #include <string.h> even when extern memset prototype exists');
 });
 
 // ---------------------------------------------------------------------------
@@ -429,6 +479,16 @@ test('Lane 3: Pass 16c conditional back-edge do-while structuring (Forms 1/2/3 +
     '    return x;',
   ]);
   assert.ok(negBraceless === null || /\bgoto L_c\b/.test(negBraceless), 'braceless parent on if must NOT fold');
+
+  // Negative 3b: braceless parent directly before label L_c2
+  const negBracelessLbl = assertStructParity('lane3_neg_braceless_lbl', [
+    '    if (flag)',
+    'L_c2:',
+    '    x = x + 1;',
+    '    if (x < 10) goto L_c2;',
+    '    return x;',
+  ]);
+  assert.ok(negBracelessLbl === null || /\bgoto L_c2\b/.test(negBracelessLbl), 'braceless parent on label must NOT fold');
 
   // Negative 4: mid-line brace_depth < 0
   const negBrace = assertStructParity('lane3_neg_brace_neg', [
@@ -563,7 +623,8 @@ test('Lane 5: arm64_ptr_array_pass stack_buf[N] element-typed indexing positive 
     '    uint32_t v3 = *(uint32_t *)((uintptr_t)stack_buf + 12);',
     '    uint32_t v4 = *(uint32_t *)((uintptr_t)stack_buf + (idx << 2));',
     '    uint64 v5 = *(uint64 *)((uintptr_t)stack_buf + ((a & 7) << 3));',
-    '    return (uint64)v0 + v1 + (uint64)v2 + (uint64)v3 + (uint64)v4 + v5;',
+    '    uint32_t v6 = *(uint32_t *)((uintptr_t)stack_buf + ((a & 7) << 3));',
+    '    return (uint64)v0 + v1 + (uint64)v2 + (uint64)v3 + (uint64)v4 + v5 + (uint64)v6;',
     '}',
   ].join('\n');
 
@@ -575,6 +636,7 @@ test('Lane 5: arm64_ptr_array_pass stack_buf[N] element-typed indexing positive 
   assert.match(outPos, /\(\(uint32_t \*\)stack_buf\)\[3\]/, '*(uint32_t *)((uintptr_t)stack_buf + 12) -> ((uint32_t *)stack_buf)[3]');
   assert.match(outPos, /\(\(uint32_t \*\)stack_buf\)\[idx\]/, '*(uint32_t *)((uintptr_t)stack_buf + (idx << 2)) -> ((uint32_t *)stack_buf)[idx]');
   assert.match(outPos, /stack_buf\[\(a & 7\)\]|stack_buf\[a & 7\]/, '((a & 7) << 3) must preserve operator precedence');
+  assert.match(outPos, /\(\(uint32_t \*\)stack_buf\)\[\(a & 7\) << 1\]/, 'rem=1 shift MUST parenthesize (a & 7) << 1');
   compiledSnippets.push({
     label: 'lane5_pos',
     code: `#include <stdint.h>\ntypedef uint64_t uint64;\n${outPos}`,
@@ -647,22 +709,31 @@ test('Lane 6: dead pre-call store elimination positive & negative cases with C++
     '        live_loop = 9;',
     '        sink_call(i);',
     '    }',
-    '    read_mid = 5;',
+    '    read_mid = (uint64)n;',
     '    acc += (int)read_mid;',
+    '    acc ^= (int)read_mid;',
     '    sink_call(acc);',
     '    addr_v = 7;',
     '    take_ptr(&addr_v);',
     '    if (flag)',
     '        braceless_v = 3;',
     '    sink_call(flag);',
-    '    return acc + (int)braceless_v;',
+    '    uint64 cf_v = 0;',
+    '    cf_v = (uint64)n + 1;',
+    '    sink_call(n);',
+    '    if (flag) goto L_use;',
+    '    cf_v = 2;',
+    'L_use:',
+    '    return acc + (int)braceless_v + (int)cf_v;',
     '}',
   ];
   const negOut = assertStyleParity('lane6_neg', negLines, { reexecutable: true });
   const negText = negOut.lines.join('\n');
   assert.match(negText, /live_loop\s*=\s*9\s*;/, 'store live across loop back-edge must NOT be eliminated');
+  assert.match(negText, /\bread_mid\s*=\s*(?:\(uint64\))?n\s*;/, 'store read before call must NOT be eliminated');
   assert.match(negText, /addr_v\s*=\s*7\s*;/, 'address-taken local store must NOT be eliminated');
   assert.match(negText, /braceless_v\s*=\s*3\s*;/, 'store under braceless if must NOT be eliminated');
+  assert.match(negText, /cf_v\s*=\s*\(uint64\)n \+ 1\s*;/, 'store live across single-line if-goto must NOT be eliminated');
   compiledSnippets.push({
     label: 'lane6_neg',
     code: `#include <stdint.h>\n${negText}`,
@@ -673,42 +744,37 @@ test('Lane 6: dead pre-call store elimination positive & negative cases with C++
 // Lane 7: Multi-line conditional tail-call epilogue emission
 // ---------------------------------------------------------------------------
 test('Lane 7: conditional tail-call epilogue emits sp restore on its own line and allows frame promotion', () => {
-  // ARM64 function with frame allocation, conditional early tail-call epilogue, and normal epilogue:
-  //   0x1000: sub sp, sp, #48          (0xD100C3FF)
-  //   0x1004: stp x29, x30, [sp, #32]  (0xA9027BFD)
-  //   0x1008: str x0, [sp, #16]        (0xF9000BE0)
-  //   0x100C: cbz x0, #16 -> 0x101C    (0xB4000080)
-  //   0x1010: ldr x0, [sp, #16]        (0xF9400BE0)
-  //   0x1014: ldp x29, x30, [sp, #32]  (0xA9427BFD)
-  //   0x1018: add sp, sp, #48          (0x9100C3FF)
-  //   0x101C: b #0x100 -> 0x111C       (0x14000040)  -- tail call
-  //   0x1020: ldp x29, x30, [sp, #32]  (0xA9427BFD)
-  //   0x1024: add sp, sp, #48          (0x9100C3FF)
-  //   0x1028: ret                      (0xD65F03C0)
+  // ARM64 function hitting arm64_general_emit try_rule5 with __hex_stack_frame + conditional tail-call epilogue:
   const baseAddr = 0x1000n;
-  const tailAddr = 0x111Cn;
   const words = [
-    0xD100C3FF,
-    0xA9027BFD,
-    0xF9000BE0,
-    0xB40000A0, // cbz x0, +20 -> 0x1020
-    0xF9400BE0,
-    0xA9427BFD,
-    0x9100C3FF,
-    0x14000040, // b +0x100 -> 0x111C (tail call)
-    0xA9427BFD,
-    0x9100C3FF,
-    0xD65F03C0,
+    0xD100C3FF, // 0x1000: sub sp, sp, #48
+    0xA9027BFD, // 0x1004: stp x29, x30, [sp, #32]
+    0xF9000BE0, // 0x1008: str x0, [sp, #16]
+    0x910043E0, // 0x100C: add x0, sp, #16
+    0x94000040, // 0x1010: bl +0x100 -> 0x1110 (helper_fn)
+    0xB40000A0, // 0x1014: cbz x0, +20 -> 0x1028
+    0xF9400BE0, // 0x1018: ldr x0, [sp, #16]
+    0xA9427BFD, // 0x101C: ldp x29, x30, [sp, #32]
+    0x9100C3FF, // 0x1020: add sp, sp, #48
+    0xD65F03C0, // 0x1024: ret
+    0xD2800020, // 0x1028: mov x0, #1
+    0xA9427BFD, // 0x102C: ldp x29, x30, [sp, #32]
+    0x9100C3FF, // 0x1030: add sp, sp, #48
+    0x14000040, // 0x1034: b +0x100 -> 0x1134 (tail_target)
   ];
   const res = wasmDecompileArm64Function({
     words,
     baseAddr,
     funcName: 'lane7_cond_tail_epilogue',
-    symbolFor: (addr) => (addr === tailAddr ? 'tail_target' : null),
+    symbolFor: (addr) => (addr === 0x1110n ? 'helper_fn' : addr === 0x1134n ? 'tail_target' : null),
   });
   assert.ok(res && typeof res.pseudocode === 'string', 'expected WASM decompile output');
   const rawLines = res.pseudocode.split('\n');
-  // Must NOT glue `sp = sp + 48;` onto an `if (...) {` line
+  assert.match(res.pseudocode, /__hex_stack_frame/, 'raw emitter output must exercise __hex_stack_frame');
+  assert.ok(
+    rawLines.some((l) => /^\s*sp\s*=\s*sp\s*\+\s*48\s*;\s*$/.test(l)),
+    'raw emitter output must place sp = sp + 48; on its own line',
+  );
   for (const line of rawLines) {
     assert.doesNotMatch(
       line,
@@ -716,10 +782,48 @@ test('Lane 7: conditional tail-call epilogue emits sp restore on its own line an
       `sp restore must not be glued onto if-header line: ${line}`,
     );
   }
-  const styled = idaStyleLines(rawLines, { reexecutable: true });
+  const styled = assertStyleParity('lane7_cond_tail_epilogue', rawLines, { reexecutable: true });
   const styledText = styled.lines.join('\n');
   assert.doesNotMatch(styledText, /\blocal_buf\b/, 'never disguise stack buffer as local_buf');
   assert.doesNotMatch(styledText, /__hex_stack_frame/, 'multi-line epilogue should allow full frame promotion');
+
+  // State-machine switch (__hex_state) case 0u / case 6u conditional tail-call epilogue promotion (test_heap_memory shape)
+  const smLines = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINT8_TYPE__ uint8_t;',
+    'typedef __UINT32_TYPE__ uint32_t;',
+    'extern void perror(const char *);',
+    'uint64 lane7_sm_heap_shape(uint64 a1)',
+    '{',
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    uint64 x0 = a1;',
+    '    uint32_t __hex_state = 0u;',
+    '    while (1) {',
+    '        switch (__hex_state) {',
+    '        case 0u:',
+    '            sp = sp - 48;',
+    '            *(uint64 *)((uintptr_t)(sp) + 16) = x0;',
+    '            __hex_state = 6u;',
+    '            break;',
+    '        case 6u:',
+    '            if (x0 == 0) {',
+    '                sp = sp + 48;',
+    '                perror("err");',
+    '                return 0;',
+    '            }',
+    '            x0 = *(uint64 *)((uintptr_t)(sp) + 16);',
+    '            sp = sp + 48;',
+    '            return x0;',
+    '        default:',
+    '            return 0;',
+    '        }',
+    '    }',
+    '}',
+  ];
+  const smStyled = assertStyleParity('lane7_sm_heap_shape', smLines, { reexecutable: true });
+  const smText = smStyled.lines.join('\n');
+  assert.doesNotMatch(smText, /__hex_stack_frame/, 'state-machine multi-line conditional tail-call epilogue must promote frame');
 });
 
 // ---------------------------------------------------------------------------

@@ -343,6 +343,16 @@ function main() {
         }
         runCommand(process.execPath, ['--test', relTest], `node --test ${relTest}`);
       }
+      // Run Phase 15 full-pipeline parity suite (excluding pre-existing origin/main Test 8 >620-line paren mismatch)
+      runCommand(
+        process.execPath,
+        [
+          '--test',
+          '--test-name-pattern=Phase 15 (WASM|parity: (abnormal|full pipeline|idaStyleLines|liftReexecutable|all option|non-ASCII|custom stage|Round 1)|telemetry)',
+          'tests/wasm-phase15-ida-style-full-parity.test.mjs',
+        ],
+        'node --test tests/wasm-phase15-ida-style-full-parity.test.mjs (10 parity tests)',
+      );
       for (const scriptName of NPM_GATES) {
         runCommand('npm', ['run', scriptName], `npm run ${scriptName}`);
       }

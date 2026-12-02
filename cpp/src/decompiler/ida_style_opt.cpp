@@ -2446,7 +2446,15 @@ struct OptState {
     return true;
   }
 
+  static bool starts_with_ctrl_kw(Str code) {
+    return starts_with_word_c(code, "if") || starts_with_word_c(code, "else") ||
+           starts_with_word_c(code, "while") || starts_with_word_c(code, "for") ||
+           starts_with_word_c(code, "do") || starts_with_word_c(code, "switch") ||
+           starts_with_word_c(code, "return");
+  }
+
   bool eliminate_dead_pre_call_stores() {
+    if (ctx.over_budget_step(body.len) || ctx.check_oom()) return false;
     AVec<uint32_t> ss{};
     collect_stmt_idxs(ss);
     if (ctx.check_oom() || ss.len < 2u) return false;
@@ -2454,7 +2462,7 @@ struct OptState {
     // O(N) precomputation of read_set and addr_taken across the entire function body
     StrSet read_set{};
     for (uint32_t bi = 0u; bi < body.len; ++bi) {
-      if (ctx.over_budget_step(body.len) || ctx.check_oom()) return false;
+      if (ctx.check_oom()) return false;
       const StyleRec& r = body[bi];
       if (r.removed() || r.blank() || r.code.n == 0u) continue;
       if (is_decl_rec_id(r.rec_id)) {
@@ -2481,7 +2489,7 @@ struct OptState {
     bool changed = false;
 
     for (uint32_t c_idx = 0u; c_idx < ss.len; ++c_idx) {
-      if (ctx.over_budget_step(body.len) || ctx.check_oom()) break;
+      if (ctx.check_oom()) break;
       const StyleRec& call_rec = body[ss[c_idx]];
       if (call_rec.removed() || !is_simple_stmt(call_rec) || !is_direct_call_stmt(call_rec.code)) continue;
       AssignPair call_assign = c_parse_assign(call_rec.code);
@@ -2493,7 +2501,7 @@ struct OptState {
         StyleRec& r = body[ss[i]];
         if (r.removed()) continue;
         if (r.indent != call_indent) break;
-        if (!is_simple_stmt(r) || starts_with_word_c(r.code, "return")) break;
+        if (!is_simple_stmt(r) || starts_with_ctrl_kw(r.code)) break;
 
         AssignPair a = c_parse_assign(r.code);
         if (!a.valid) break;
@@ -2526,7 +2534,7 @@ struct OptState {
               const StyleRec& fr = body[ss[f]];
               if (fr.removed()) continue;
               if (fr.indent != call_indent) break;
-              if (!is_simple_stmt(fr) || starts_with_word_c(fr.code, "return")) break;
+              if (!is_simple_stmt(fr) || starts_with_ctrl_kw(fr.code)) break;
               AssignPair fa = c_parse_assign(fr.code);
               if (fa.valid && fa.lhs.eq(a.lhs)) {
                 if (c_count_ident(fa.rhs, a.lhs) == 0u) is_dead = true;
