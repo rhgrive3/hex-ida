@@ -64,31 +64,44 @@ const DEFAULT_MAX_DEEP_CHECKS = 48;
 /* ── evidence-table.v2.json オプションロードフック ───────────────────── */
 
 let cachedV2Table = undefined; // undefined = 未探索, null = 不在/無効, object = ロード済み
+let v2LoadPromise = null;
 
 /**
- * js/pinpoint/evidence-table.v2.json が存在する場合は Node 環境で同期ロードし、
- * loadEvidenceTableV2() で検証済みテーブルを返す。不在・ブラウザ環境・無効時は null。
+ * js/pinpoint/evidence-table.v2.json が存在する場合は非同期ロードし、
+ * loadEvidenceTableV2() で検証済みテーブルを返す。不在・無効時は null。
  */
-export function getDefaultEvidenceTableV2() {
+export async function ensureDefaultEvidenceTableV2() {
   if (cachedV2Table !== undefined) return cachedV2Table;
-  cachedV2Table = null;
-  try {
-    if (typeof process !== 'undefined' && process.versions && process.versions.node) {
-      // eslint-disable-next-line no-undef
-      const req = typeof require === 'function' ? require : null;
-      if (req) {
-        const fs = req('node:fs');
+  if (v2LoadPromise) return v2LoadPromise;
+  v2LoadPromise = (async () => {
+    try {
+      if (typeof process !== 'undefined' && process.versions && process.versions.node) {
+        const fsMod = await import('node:fs');
         const url = new URL('./evidence-table.v2.json', import.meta.url);
-        if (fs.existsSync(url)) {
-          const parsed = JSON.parse(fs.readFileSync(url, 'utf8'));
+        if (fsMod.existsSync(url)) {
+          const parsed = JSON.parse(fsMod.readFileSync(url, 'utf8'));
           cachedV2Table = loadEvidenceTableV2(parsed);
+          return cachedV2Table;
+        }
+      } else if (typeof fetch === 'function') {
+        const resp = await fetch(new URL('./evidence-table.v2.json', import.meta.url));
+        if (resp && resp.ok) {
+          const parsed = await resp.json();
+          cachedV2Table = loadEvidenceTableV2(parsed);
+          return cachedV2Table;
         }
       }
+    } catch {
+      cachedV2Table = null;
     }
-  } catch {
-    cachedV2Table = null;
-  }
-  return cachedV2Table;
+    if (cachedV2Table === undefined) cachedV2Table = null;
+    return cachedV2Table;
+  })();
+  return v2LoadPromise;
+}
+
+export function getDefaultEvidenceTableV2() {
+  return cachedV2Table !== undefined ? cachedV2Table : null;
 }
 
 /** テストや非同期ブートストラップから v2 テーブルを明示登録／解除するためのフック。 */
@@ -692,6 +705,7 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
  */
 export async function runFieldPinpointCore(opts = {}) {
   const o = opts || {};
+  if (o.evidenceTable === undefined) { await ensureDefaultEvidenceTableV2(); }
   const goal = o.goal;
   const onProgress = typeof o.onProgress === 'function' ? o.onProgress : () => {};
   const isCancelled = () => Boolean(o.signal?.aborted || (typeof o.isCancelled === 'function' && o.isCancelled()));
