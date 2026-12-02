@@ -748,6 +748,474 @@ feature('pseudoc', '逆コンパイルで訳せない命令が残らない', asy
   };
 }, { slow: true });
 
+/* ── Pinpoint 拡張評価（§3.6: 既存 pinpoint / pinpoint-partial には一切触れない） ── */
+
+function collectPinpointClasses(w, o) {
+  const fieldClasses = w.fields && w.fields.classes instanceof Map ? w.fields.classes : new Map();
+  if (o && Array.isArray(o.objcClasses) && o.objcClasses.length > 0) {
+    return o.objcClasses.map((c) => {
+      const fc = fieldClasses.get(c.name);
+      const byName = new Map((fc && Array.isArray(fc.ivars) ? fc.ivars : []).map((iv) => [iv.name, iv]));
+      return {
+        name: c.name,
+        source: (fc && fc.source) || 'objc',
+        ivars: (c.ivars || []).map((iv) => {
+          const live = byName.get(iv.name);
+          return {
+            name: iv.name,
+            offset: iv.offset,
+            type: (live && live.type) || null,
+            declaredType: (live && live.declaredType) || null,
+            encoding: iv.type || (live && live.encoding) || '',
+          };
+        }),
+      };
+    });
+  }
+  const out = [];
+  for (const c of fieldClasses.values()) {
+    out.push({
+      name: c.name,
+      source: c.source || 'objc',
+      ivars: (c.ivars || []).map((iv) => ({
+        name: iv.name,
+        offset: iv.offset,
+        type: iv.type || null,
+        declaredType: iv.declaredType || null,
+        encoding: iv.encoding || '',
+      })),
+    });
+  }
+  return out;
+}
+
+function classifyPinpointTypeClass(iv) {
+  const t = (iv && iv.type && iv.type.kind !== 'unknown' ? iv.type : null)
+    || (iv && iv.declaredType && iv.declaredType.kind !== 'unknown' ? iv.declaredType : null);
+  const kind = t && t.kind ? t.kind : '';
+  const enc = String((iv && iv.encoding) || '');
+  if (kind === 'object' || enc.startsWith('@')) return 'objc-object';
+  if (kind === 'pointer' || enc.startsWith('^') || enc.startsWith('*')) return 'pointer';
+  if (kind === 'int' || kind === 'uint' || kind === 'float' || kind === 'double' || kind === 'bool'
+    || /^[cCsSiIlLqQfdB]$/.test(enc)) return 'primitive';
+  return null;
+}
+
+function pluralizePinpointWord(word) {
+  if (!word || word.length < 3) return word;
+  if (/(?:s|x|z|ch|sh)$/.test(word)) return word + 'es';
+  if (/[^aeiou]y$/.test(word)) return word.slice(0, -1) + 'ies';
+  return word + 's';
+}
+
+function isSwiftFieldClass(name, cls) {
+  if (cls && (cls.source === 'swift' || cls.isSwift === true)) return true;
+  return /^_?Tt/.test(String(name || ''));
+}
+
+/* 19. Pinpoint 全数一致（stride なし、YWP では w.fields から抽出） */
+feature('pinpoint-full', '目的から場所を全数で決める', async ({ w, o }) => {
+  const { pinpointField } = await import('../js/pinpoint.js');
+  const { parseGoal } = await import('../js/goals.js');
+  const classes = collectPinpointClasses(w, o);
+  const count = new Map();
+  const owner = new Map();
+  for (const c of classes) {
+    for (const iv of c.ivars) {
+      const n = (iv.name || '').replace(/^_+/, '');
+      if (n.length < 4) continue;
+      count.set(n, (count.get(n) || 0) + 1);
+      owner.set(n, [c.name, iv.name]);
+    }
+  }
+  const unique = [...count.entries()].filter(([, n]) => n === 1).map(([n]) => n).sort();
+  if (!unique.length) return { score: 0, detail: '0/0（出題 0 件）' };
+  let hit = 0, decided = 0;
+  const miss = [];
+  for (const n of unique) {
+    const [cls, ivName] = owner.get(n);
+    const goal = parseGoal(n);
+    if (!goal) continue;
+    const res = await pinpointField({
+      goal, fields: w.fields, program: w.program, symbols: w.symbols,
+      strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
+    });
+    const top = res && res.top;
+    if (!top) { if (miss.length < 3) miss.push(n + ' → 決まらず'); continue; }
+    decided++;
+    if (top.className === cls && (top.field && top.field.name) === ivName) hit++;
+    else if (miss.length < 3) miss.push(`${n} → ${top.className}.${top.field && top.field.name}`);
+  }
+  return {
+    score: hit / unique.length,
+    detail: `${hit}/${unique.length} 正解（決着 ${decided}）` + (miss.length ? ' 例: ' + miss[0] : ''),
+  };
+}, { slow: true });
+
+/* 20. Pinpoint 部分一致全数（末尾 2 語・先頭 2 語・語順逆転・複数形） */
+feature('pinpoint-partial-full', '部分一致・語順逆転・複数形を全数で決める', async ({ w, o }) => {
+  const { pinpointField } = await import('../js/pinpoint.js');
+  const { parseGoal, normalizeFieldName } = await import('../js/goals.js');
+  const classes = collectPinpointClasses(w, o);
+  const all = [];
+  const tails = new Map();
+  const heads = new Map();
+  for (const c of classes) {
+    for (const iv of c.ivars) {
+      const norm = normalizeFieldName(iv.name);
+      const words = norm.split(' ').filter(Boolean);
+      all.push([' ' + norm + ' ', new Set(words), c.name, iv.name]);
+      if (words.length < 3) continue;
+      const last = words.slice(-2);
+      if (last.every((x) => x.length >= 3)) {
+        const tail = last.join(' ');
+        if (!tails.has(tail)) tails.set(tail, [c.name, iv.name, last]);
+      }
+      const first = words.slice(0, 2);
+      if (first.every((x) => x.length >= 3)) {
+        const head = first.join(' ');
+        if (!heads.has(head)) heads.set(head, [c.name, iv.name, first]);
+      }
+    }
+  }
+  const cases = [];
+  for (const [tail, [cls, ivName, last]] of [...tails.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const needle = ' ' + tail + ' ';
+    let seqCount = 0;
+    for (const [norm] of all) { if (norm.includes(needle) && ++seqCount > 1) break; }
+    if (seqCount !== 1) continue;
+    cases.push({ kind: 'tail', query: tail, cls, ivName });
+    let bagCount = 0;
+    for (const [, wordSet] of all) {
+      if (wordSet.has(last[0]) && wordSet.has(last[1]) && ++bagCount > 1) break;
+    }
+    if (bagCount === 1 && last[0] !== last[1]) {
+      cases.push({ kind: 'reversed', query: `${last[1]} ${last[0]}`, cls, ivName });
+    }
+    const pl = pluralizePinpointWord(last[1]);
+    if (pl !== last[1]) {
+      cases.push({ kind: 'plural', query: `${last[0]} ${pl}`, cls, ivName });
+    }
+  }
+  for (const [head, [cls, ivName]] of [...heads.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const needle = ' ' + head + ' ';
+    let seqCount = 0;
+    for (const [norm] of all) { if (norm.includes(needle) && ++seqCount > 1) break; }
+    if (seqCount === 1) cases.push({ kind: 'head', query: head, cls, ivName });
+  }
+  if (!cases.length) return { score: 0, detail: '0/0（出題 0 件）' };
+  const stats = {
+    tail: { hit: 0, total: 0 },
+    head: { hit: 0, total: 0 },
+    reversed: { hit: 0, total: 0 },
+    plural: { hit: 0, total: 0 },
+  };
+  let hit = 0;
+  const miss = [];
+  for (const tc of cases) {
+    stats[tc.kind].total++;
+    const goal = parseGoal(tc.query);
+    if (!goal) continue;
+    const res = await pinpointField({
+      goal, fields: w.fields, program: w.program, symbols: w.symbols,
+      strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
+    });
+    const top = res && res.top;
+    if (top && top.className === tc.cls && top.field && top.field.name === tc.ivName) {
+      hit++;
+      stats[tc.kind].hit++;
+    } else if (miss.length < 3) {
+      miss.push(`[${tc.kind}] ${tc.query} → ${top ? `${top.className}.${top.field && top.field.name}` : '決まらず'}`);
+    }
+  }
+  const breakdown = Object.entries(stats)
+    .map(([k, v]) => `${k}:${v.hit}/${v.total}`)
+    .join(' ');
+  return {
+    score: hit / cases.length,
+    detail: `${hit}/${cases.length} 正解（${breakdown}）` + (miss.length ? ' 例: ' + miss[0] : ''),
+  };
+}, { slow: true });
+
+/* 21. Pinpoint 完全一致アイデンティティ（大文字小文字・m_/s_/g_ 接頭辞違い D11） */
+feature('pinpoint-exact-identity', '大小文字・接頭辞違いがある完全一致', async ({ w, o }) => {
+  const { pinpointField } = await import('../js/pinpoint.js');
+  const { parseGoal, normalizeFieldName } = await import('../js/goals.js');
+  const classes = collectPinpointClasses(w, o);
+  const byNorm = new Map();
+  const exactCount = new Map();
+  for (const c of classes) {
+    for (const iv of c.ivars) {
+      const exact = (iv.name || '').replace(/^_+/, '');
+      if (exact.length < 4) continue;
+      exactCount.set(exact, (exactCount.get(exact) || 0) + 1);
+      const norm = normalizeFieldName(iv.name);
+      if (!norm) continue;
+      if (!byNorm.has(norm)) byNorm.set(norm, []);
+      byNorm.get(norm).push({ cls: c.name, ivName: iv.name, exact });
+    }
+  }
+  const cases = [];
+  for (const group of byNorm.values()) {
+    if (group.length < 2) continue;
+    for (const item of group) {
+      if (exactCount.get(item.exact) !== 1) continue;
+      const hasRival = group.some((other) => other.exact !== item.exact);
+      if (hasRival) cases.push(item);
+    }
+  }
+  cases.sort((a, b) => a.exact.localeCompare(b.exact));
+  if (!cases.length) return { score: null, detail: '0/0（対象衝突なし）' };
+  let hit = 0;
+  const miss = [];
+  for (const tc of cases) {
+    const goal = parseGoal(tc.exact);
+    if (!goal) continue;
+    const res = await pinpointField({
+      goal, fields: w.fields, program: w.program, symbols: w.symbols,
+      strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
+    });
+    const top = res && res.top;
+    if (top && top.className === tc.cls && top.field && top.field.name === tc.ivName) {
+      hit++;
+    } else if (miss.length < 3) {
+      miss.push(`${tc.exact} → ${top ? `${top.className}.${top.field && top.field.name}` : '決まらず'}`);
+    }
+  }
+  return {
+    score: hit / cases.length,
+    detail: `${hit}/${cases.length} 正解` + (miss.length ? ' 例: ' + miss[0] : ''),
+  };
+}, { slow: true });
+
+/* 22. Pinpoint 型クラス層別（primitive / pointer / objc-object の正解率と層間差 D1） */
+feature('pinpoint-typeclass', '型クラス別の正解率と層間差', async ({ w, o }) => {
+  const { pinpointField } = await import('../js/pinpoint.js');
+  const { parseGoal } = await import('../js/goals.js');
+  const classes = collectPinpointClasses(w, o);
+  const count = new Map();
+  const owner = new Map();
+  for (const c of classes) {
+    for (const iv of c.ivars) {
+      const n = (iv.name || '').replace(/^_+/, '');
+      if (n.length < 4) continue;
+      count.set(n, (count.get(n) || 0) + 1);
+      owner.set(n, [c.name, iv.name, classifyPinpointTypeClass(iv)]);
+    }
+  }
+  const buckets = { primitive: [], pointer: [], 'objc-object': [] };
+  for (const [n, c] of count.entries()) {
+    if (c !== 1) continue;
+    const [cls, ivName, tc] = owner.get(n);
+    if (tc && buckets[tc]) buckets[tc].push({ query: n, cls, ivName });
+  }
+  for (const k of Object.keys(buckets)) {
+    buckets[k].sort((a, b) => a.query.localeCompare(b.query));
+    buckets[k] = stride(buckets[k], 60);
+  }
+  const rates = [];
+  const parts = [];
+  let totalAsked = 0;
+  for (const [tc, list] of Object.entries(buckets)) {
+    if (!list.length) {
+      parts.push(`${tc}:0/0`);
+      continue;
+    }
+    let hit = 0;
+    for (const item of list) {
+      totalAsked++;
+      const goal = parseGoal(item.query);
+      if (!goal) continue;
+      const res = await pinpointField({
+        goal, fields: w.fields, program: w.program, symbols: w.symbols,
+        strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
+      });
+      const top = res && res.top;
+      if (top && top.className === item.cls && top.field && top.field.name === item.ivName) hit++;
+    }
+    const acc = hit / list.length;
+    rates.push(acc);
+    parts.push(`${tc}:${hit}/${list.length}(${pct(acc)})`);
+  }
+  if (!totalAsked) return { score: 0, detail: '0/0（出題 0 件）' };
+  const minAcc = Math.min(...rates);
+  const maxAcc = Math.max(...rates);
+  const gap = rates.length >= 2 ? maxAcc - minAcc : 0;
+  const score = Math.max(0, Math.min(minAcc, 1 - gap));
+  return {
+    score,
+    detail: `${parts.join(' ')} 層間差 ${pct(gap)}`,
+  };
+}, { slow: true });
+
+/* 23. Pinpoint Verdict 精度（confirmed precision = 1.0, false-confident = 0 D12） */
+feature('pinpoint-verdict', 'confirmed/likely 判定の適合率', async ({ w, o }) => {
+  const { pinpointField } = await import('../js/pinpoint.js');
+  const { parseGoal, normalizeFieldName } = await import('../js/goals.js');
+  const classes = collectPinpointClasses(w, o);
+  const exactCount = new Map();
+  const exactOwner = new Map();
+  const all = [];
+  const tails = new Map();
+  for (const c of classes) {
+    for (const iv of c.ivars) {
+      const n = (iv.name || '').replace(/^_+/, '');
+      if (n.length >= 4) {
+        exactCount.set(n, (exactCount.get(n) || 0) + 1);
+        exactOwner.set(n, [c.name, iv.name]);
+      }
+      const norm = normalizeFieldName(iv.name);
+      all.push([' ' + norm + ' ', c.name, iv.name]);
+      const words = norm.split(' ').filter(Boolean);
+      if (words.length >= 3) {
+        const last = words.slice(-2);
+        if (last.every((x) => x.length >= 3)) {
+          const tail = last.join(' ');
+          if (!tails.has(tail)) tails.set(tail, [c.name, iv.name]);
+        }
+      }
+    }
+  }
+  const exactSamples = stride(
+    [...exactCount.entries()].filter(([, c]) => c === 1).map(([n]) => n).sort(),
+    150,
+  ).map((n) => ({ query: n, cls: exactOwner.get(n)[0], ivName: exactOwner.get(n)[1] }));
+  const uniqueTails = [];
+  for (const [tail, who] of tails) {
+    const needle = ' ' + tail + ' ';
+    let c = 0;
+    for (const [norm] of all) { if (norm.includes(needle) && ++c > 1) break; }
+    if (c === 1) uniqueTails.push({ query: tail, cls: who[0], ivName: who[1] });
+  }
+  uniqueTails.sort((a, b) => a.query.localeCompare(b.query));
+  const samples = [...exactSamples, ...stride(uniqueTails, 150)];
+  if (!samples.length) return { score: 0, detail: '0/0（出題 0 件）' };
+  let confirmedHit = 0, confirmedWrong = 0;
+  let likelyHit = 0, likelyWrong = 0;
+  const falseConfident = [];
+  for (const s of samples) {
+    const goal = parseGoal(s.query);
+    if (!goal) continue;
+    const res = await pinpointField({
+      goal, fields: w.fields, program: w.program, symbols: w.symbols,
+      strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
+    });
+    const top = res && res.top;
+    const ok = Boolean(top && top.className === s.cls && top.field && top.field.name === s.ivName);
+    if (res && res.verdict === 'confirmed') {
+      if (ok) confirmedHit++;
+      else {
+        confirmedWrong++;
+        if (falseConfident.length < 3) {
+          falseConfident.push(`${s.query} → ${top ? `${top.className}.${top.field && top.field.name}` : 'null'}`);
+        }
+      }
+    } else if (res && res.verdict === 'likely') {
+      if (ok) likelyHit++;
+      else likelyWrong++;
+    }
+  }
+  const confirmedTotal = confirmedHit + confirmedWrong;
+  const likelyTotal = likelyHit + likelyWrong;
+  const confirmedPrec = confirmedTotal ? confirmedHit / confirmedTotal : 1;
+  const likelyPrec = likelyTotal ? likelyHit / likelyTotal : 1;
+  return {
+    score: confirmedWrong > 0 ? confirmedPrec : 1,
+    detail: `confirmed ${confirmedHit}/${confirmedTotal} (false-confident=${confirmedWrong}) / likely ${likelyHit}/${likelyTotal} (${pct(likelyPrec)})`
+      + (falseConfident.length ? ' 例: ' + falseConfident[0] : ''),
+  };
+}, { slow: true });
+
+/* 24. Pinpoint C++ 名前付きメンバ（出題 0 件は score = 0 として合格扱いしない） */
+feature('pinpoint-cxx', 'C++ 名前付きメンバを決める', async ({ w }) => {
+  const { pinpointField } = await import('../js/pinpoint.js');
+  const { parseGoal } = await import('../js/goals.js');
+  const cxxFields = w.cxxFields || null;
+  const cxxClasses = [];
+  if (cxxFields && cxxFields.classes instanceof Map) {
+    for (const c of cxxFields.classes.values()) cxxClasses.push(c);
+  }
+  if (w.fields && w.fields.classes instanceof Map) {
+    for (const c of w.fields.classes.values()) {
+      if (c && c.source === 'cxx') cxxClasses.push(c);
+    }
+  }
+  const count = new Map();
+  const owner = new Map();
+  for (const c of cxxClasses) {
+    for (const iv of c.ivars || []) {
+      const raw = String((iv && iv.name) || '');
+      if (!raw || /^member_0x[0-9a-f]+$/i.test(raw)) continue;
+      const n = raw.replace(/^_+/, '');
+      if (n.length < 3) continue;
+      count.set(n, (count.get(n) || 0) + 1);
+      owner.set(n, [c.name, raw]);
+    }
+  }
+  const unique = [...count.entries()].filter(([, n]) => n === 1).map(([n]) => n).sort();
+  if (!unique.length) return { score: 0, detail: '0/0（C++ 名前付きメンバ出題 0 件 = 不合格）' };
+  let hit = 0, decided = 0;
+  const miss = [];
+  for (const n of unique) {
+    const [cls, ivName] = owner.get(n);
+    const goal = parseGoal(n);
+    if (!goal) continue;
+    const res = await pinpointField({
+      goal, fields: w.fields, cxxFields, program: w.program, symbols: w.symbols,
+      strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
+    });
+    const top = res && res.top;
+    if (!top) { if (miss.length < 3) miss.push(n + ' → 決まらず'); continue; }
+    decided++;
+    if (top.className === cls && (top.field && top.field.name) === ivName) hit++;
+    else if (miss.length < 3) miss.push(`${n} → ${top.className}.${top.field && top.field.name}`);
+  }
+  return {
+    score: hit / unique.length,
+    detail: `${hit}/${unique.length} 正解（決着 ${decided}）` + (miss.length ? ' 例: ' + miss[0] : ''),
+  };
+}, { slow: true });
+
+/* 25. Pinpoint Swift stored property（YWP ゲート対象、出題 0 件は score = 0 として合格扱いしない） */
+feature('pinpoint-swift', 'Swift stored property を決める', async ({ w }) => {
+  const { pinpointField } = await import('../js/pinpoint.js');
+  const { parseGoal } = await import('../js/goals.js');
+  const fieldClasses = w.fields && w.fields.classes instanceof Map ? w.fields.classes : new Map();
+  const globalCount = new Map();
+  const swiftOwner = new Map();
+  for (const c of fieldClasses.values()) {
+    const swift = isSwiftFieldClass(c.name, c);
+    for (const iv of c.ivars || []) {
+      const n = String((iv && iv.name) || '').replace(/^_+/, '');
+      if (n.length < 4) continue;
+      globalCount.set(n, (globalCount.get(n) || 0) + 1);
+      if (swift) swiftOwner.set(n, [c.name, iv.name]);
+    }
+  }
+  const unique = [...swiftOwner.keys()].filter((n) => globalCount.get(n) === 1).sort();
+  if (!unique.length) return { score: 0, detail: '0/0（Swift stored property 出題 0 件 = 不合格）' };
+  let hit = 0, decided = 0;
+  const miss = [];
+  for (const n of unique) {
+    const [cls, ivName] = swiftOwner.get(n);
+    const goal = parseGoal(n);
+    if (!goal) continue;
+    const res = await pinpointField({
+      goal, fields: w.fields, program: w.program, symbols: w.symbols,
+      strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
+    });
+    const top = res && res.top;
+    if (!top) { if (miss.length < 3) miss.push(n + ' → 決まらず'); continue; }
+    decided++;
+    if (top.className === cls && (top.field && top.field.name) === ivName) hit++;
+    else if (miss.length < 3) miss.push(`${n} → ${top.className}.${top.field && top.field.name}`);
+  }
+  return {
+    score: hit / unique.length,
+    detail: `${hit}/${unique.length} 正解（決着 ${decided}）` + (miss.length ? ' 例: ' + miss[0] : ''),
+  };
+}, { slow: true });
+
 /* ── 実行 ───────────────────────────────────────────────────── */
 
 async function main() {
