@@ -39,16 +39,20 @@
 | 11 | 解析の表示が出ない（テストでは毎回） | phase7 のテスト 2 件 | `_analyzeSeq` が未初期化だと `NaN` になる | 未初期化でも 1 から数える |
 | 12 | CI のテストがブラウザなしで落ちる | `effects:test` の 11 ファイル。**main が 3 か月赤い主な原因** | `invariant-gates.yml` が Playwright のブラウザを入れていない | chromium と webkit を入れる手順を追加 |
 | 13 | phase8 の UI テストが部品の順番で選んでいた | 10 件 | プロンプト 5 のたたむボタンで順番がずれた | テストを「種類で選ぶ」形にした（製品の Tab 順は変えない） |
-| 14 | **実際のゲームで「うろ覚えの名前で探す」精度が下がった**（BattleCats 92.5%、TsumTsum 95%、目標 100%） | 11/22 から main の `Cross-binary accuracy` が赤 | (a) ログインの除外ルール `(…\|ast)token` に単語の区切りがなく、`last token`（l**ast token**）を隠していた（#9698）。(b) 11/26 に足した複数形の一致が、打った語そのものと同じ強さだった | (a) 単語か camelCase の始まりだけにする。(b) 複数形だけの一致は 1 段弱い一致にする。BattleCats でローカル計測：37/40 → **40/40** |
+| 14 | **実際のゲームで「うろ覚えの名前で探す」精度が下がった**（BattleCats 92.5%、TsumTsum 95%、目標 100%） | 11/22 から main の `Cross-binary accuracy` が赤 | (a) ログインの除外ルール `(…\|ast)token` に単語の区切りがなく、`last token`（l**ast token**）を隠していた（#9698）。(b) 11/26 に足した複数形の一致が、打った語そのものと同じ強さだった（語の順番が逆でも） | (a) 単語か camelCase の始まりだけにする。(b) 複数形だけの一致は 1 段弱い一致にする。ローカル計測：BattleCats 37/40 → **40/40**、TsumTsum 38/40 → 39/40（残りの 1 件は最後に緑だったコミットでもローカルでは外れる。正解表の環境差） |
 | 15 | phase8 の 1 件（記号の解決の順番） | `semantic-suppression` テスト | #9847 が、ARC の呼び出しを畳むたびに戻り値を先に調べていた | 名前の条件を先に調べる（意味は同じ） |
 | 16 | CI の C++ テスト用バイナリが別のコンパイラで作られる | phase7 の C++ テスト約 25 件（CI だけ） | Ubuntu 26.04 の runner では `clang++` が LLVM 18 ではない | CI で `CLANG`/`CLANGXX`/`LD_LLD` を 18 に固定 |
 | 17 | デプロイのテストが `dist/` に依存していた | `npm test` が最初で止まり、その先が CI で一度も実行されていなかった | テストが前回のビルドの `dist/` を前提にしていた | テストが自分で設定と `dist/` を用意する |
+| 18 | 別のバイナリを開いたとき、古い比較（diff）が「中止」で終わる | ワークスペース | #9804 で、開き直すと比較を中止するようにした | 開き直しや比較元の差しかえで止まったときは「STALE（古い）」を返す |
+| 19 | プロジェクトを開き直したとき、前の位置が `.debug_*` に戻る | デバッグ情報つきの ELF | #1 と同じ探し方 | #1 と同じ関数を使う |
+| 20 | 2 つのテストが逆の決まりを求めていた | `audit-track-4` と phase9 | 11/23 のテストが、9/07 の phase9 の決まり（明示的な `undefined` の予算はエラー）と逆 | phase9 の決まりに合わせた |
+| 21 | テストが文字列や順番に依存していた | `view-sync`、`review-cross-binary-state`、`ida-style` | プロンプト 5 の変更（たたむボタン、かっこの削除）など | 種類で選ぶ、同じ意味の書き方も受け入れる |
 
 回帰テスト（同じバグが戻ったら落ちるテスト）を足しました。
 
 - `tests/phase4/binary/elf-unmapped-section-navigation.test.mjs`（1, 2, 3）
 - `tests/phase4/binary/macho-arm64e-userland-chain-stride.test.mjs`（4）
-- `tests/pinpoint-partial-query-recall.test.mjs` に 1 件追加（14）
+- `tests/pinpoint-partial-query-recall.test.mjs` に 1 件追加（14。直す前のコードでは落ちることを確かめた）
 
 ## 4. まだ直していないこと（エンジン）
 
@@ -60,6 +64,7 @@
 | 低 | `UREM → SREM`、`ASR → SHR`、`SEXT32 → ZEXT` の対応がまちがい（今は通らない道） | `cpp/src/engine_runtime.cpp:197` | 同上。今は害がない |
 | 中 | x86-64 のまとめて読む処理が、読めない命令で止まっても「成功」を返す | `hex-engine-bridge.js:529` | ARM64 が先。x86-64 は Experimental |
 | 中 | Mach-O の大きさ 0 のセクションで、残りのセクションが落ちる可能性 | `js/binary/macho-core.js:791` | 本物のバイナリで再現できていない |
+| 中 | 実ゲーム TsumTsum の `touch timestamp` で、語が続いていない名前（`_lastTouchStartTimestamp`, double）が、続いている名前（`_lastTouchTimestamp`, NSDate *）に勝つ（pinpoint-partial 39/40） | `js/pinpoint-legacy.js` | 外れのほうだけ getter/setter を実際に確かめた証拠が付く（深く確かめるのは上位 4 件だけ）。名前の証拠の強さを 45 → 20 にしても直らなかったので、戻した。確かめる対象の選び方を変える必要がある |
 
 ## 5. まだ直していないこと（使い勝手）
 
@@ -76,8 +81,40 @@
 - 一番大きい原因は、ブラウザを使うテストのためのブラウザが CI に入っていないことでした（#12）。
 - そのほかの失敗は、#4〜#11 と #13 です。
 - 負荷が高いときだけ落ちるテストがあります（`core:test`、`tests/scpa/trial-continuation.test.mjs`）。単体では通ります。
-- `tests/swift-abi-ir.test.mjs` は失敗しますが、どのゲートからも実行されていません（孤立したテスト）。
+- どのゲートからも実行されていない、失敗しているテストがあります（孤立したテスト）：`tests/swift-abi-ir.test.mjs`、`tests/fe-sweep-r4-track-02.test.mjs`。
+- `npm test` は `&&` でつながっているので、最初の失敗で止まります。そのため、CI では #17 より後のテストが**長いあいだ一度も実行されていませんでした**。#18〜#21 はそこに隠れていた失敗です。
+- `Cross-binary accuracy` を手で実行すると、最後に `npm test` も実行します。その中の userscript のビルドのテストが、ブラウザや生成物がない環境で落ちます（main への push では実行されない道です）。
 
-## 7. 計測（このブランチ）
+## 7. 計測（ブランチ `ccr-f02e61e1-j57lbp`）
 
-（Run ID と結果は第 8 章に書きます）
+### Invariant Gates（`npm run check` を 4 つの lane に分けたもの）
+
+| lane | main `a12b433`（Run 46785742877） | このブランチ `831764b`（Run 46803176018） |
+|---|---|---|
+| check-repo-regression（effects / phase6 / phase7 / npm test ほか） | failure | **success** |
+| check-analysis-proof（invariants / semantic-v2 / baseline） | failure | **success** |
+| check-phase8 | failure | **success** |
+| check-phase45 | failure | 1 回目は runner の `apt-get` が遅く 45 分で時間切れ（同じ内容の前の Run 46801010011 では 4 分で success）。流し直し中 |
+
+### Cross-binary accuracy（実際のゲーム）
+
+| | main `a12b433`（Run 46785742258） | このブランチ `bb69f66`（Run 46804347377） |
+|---|---|---|
+| BattleCats pinpoint / partial | 100% / **92.5%** | 100% / **100%** |
+| TsumTsum pinpoint / partial | 100% / **95.0%** | 100% / **97.5%** |
+| そのほかの項目（sections, funcs, disasm, xrefs, pseudoc など） | PASS | PASS |
+
+### ローカル
+
+- `npm test`：PASS（238 秒。LLVM 18、Playwright の chromium/webkit）
+- `npm run invariants:test`：PASS
+- `npm run effects:test`、`phase4:test`、`phase6:test`：PASS
+- 新しい回帰テストは、直す前のコードで落ち、直したあとで通ることを確かめた
+
+## 8. 次にすること（おすすめの順）
+
+1. このブランチを main に入れる。main の CI が緑に戻るので、これから壊れたらすぐ気づける。
+2. 第 4 章の「WASM のトラップのあとに戻す」を、プロンプト 1〜4 の WASM の作業と同じ担当で入れる。
+3. TsumTsum の `touch timestamp`（確かめる対象の選び方）を直す。
+4. 第 5 章の使い勝手（初めのタブ、デマングルした名前での検索）。
+5. 孤立したテスト（どのゲートからも実行されないテスト）を、ゲートに入れるか消す。
