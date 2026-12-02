@@ -466,6 +466,36 @@ export class ProgramIndex {
     }
     return completeness(Array.from(seen.values()), this.callsCapped, 'calls', queryLimited, this.queryIncompleteReason);
   }
+  indirectCallersOf(target, limit = 200) {
+    limit = queryLimit(limit, 200);
+    const direct = this.callersOf(target, limit);
+    const seen = new Map();
+    for (let i = 0; i < direct.length; i++) {
+      const item = direct[i];
+      const key = item.addr != null ? item.addr.toString() : 's' + item.site.toString();
+      seen.set(key, { ...item, via: 'call' });
+    }
+    let queryLimited = direct.queryLimited === true;
+    if (seen.size < limit && this.refTo.length > 0) {
+      const refs = this.functionsReferencing(target, 1n, limit);
+      if (refs.queryLimited === true) queryLimited = true;
+      for (let i = 0; i < refs.length; i++) {
+        const r = refs[i];
+        if (!r || r.addr === target) continue;
+        const key = r.addr != null ? r.addr.toString() : 's' + r.site.toString();
+        if (seen.has(key)) continue;
+        if (seen.size >= limit) { queryLimited = true; break; }
+        seen.set(key, { addr: r.addr, site: r.site, count: r.count, via: 'func-ptr' });
+      }
+    }
+    return completeness(
+      Array.from(seen.values()),
+      this.callsCapped || this.refsCapped,
+      'calls',
+      queryLimited,
+      this.queryIncompleteReason,
+    );
+  }
   calleesOf(start, end, limit = 200) {
     limit = queryLimit(limit, 200);
     const out = new Map(); let i = lowerBoundDirect(this.callFrom, start), queryLimited = false;

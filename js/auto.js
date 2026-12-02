@@ -735,6 +735,8 @@ export async function autoAnalyze(opts) {
         goal, fields, program, symbols, strings, region, map: report.map,
         matchedStrings: entry ? entry.ranked.matchedStrings : null,
         cxxFields: o.cxxFields || null,
+        wasmAnalysis: report.wasmAnalysis || null,
+        cxxRtti: report.wasmAnalysis?.cxxRtti || null,
         binaryContextPreference: true,
         shapes: o.shapes || null, analyze: memo, scanAccess: o.scanAccess || null,
         isCancelled: cancelled, limit: 12,
@@ -764,7 +766,7 @@ export async function autoAnalyze(opts) {
         if (beatsPin(locPin, best)) best = locPin;
       }
 
-      const canFindFunction = memo && (ranked.length || (common.shapes && common.shapes.size));
+      const canFindFunction = memo && (ranked.length || (common.shapes && common.shapes.size) || Boolean(common.cxxRtti?.classes?.length));
       if (canFindFunction && !(best && best.verdict === VERDICT.CONFIRMED && best.kind === 'field')) {
         let fieldHint = null;
         const named = alternatives.find((p) => p && p.kind === 'field' && p.top && p.top.source !== 'cxx' && settledPin(p));

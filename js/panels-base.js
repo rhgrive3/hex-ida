@@ -1918,6 +1918,8 @@ async function pinnedFor(app, goal, ctx) {
       goal,
       fields: app.fields,
       cxxFields,
+      wasmAnalysis: app.v6Workbench?.getWasmAnalysis?.() ?? report?.wasmAnalysis ?? null,
+      cxxRtti: app.v6Workbench?.getCxxRtti?.() ?? report?.wasmAnalysis?.cxxRtti ?? null,
       shapes: ctx.shapes || app.shapes || null,
       program: ctx.program,
       symbols: app.symbols,
@@ -1955,7 +1957,7 @@ async function pinnedFor(app, goal, ctx) {
           const loc = await attempt(() => pinpointLocation(Object.assign({}, common, { ranked: ctx.ranked || [] })));
           if (beats(loc, pin)) pin = loc;
         }
-        if (undecided(pin) && ctx.ranked && ctx.ranked.length) {
+        if (undecided(pin) && ((ctx.ranked && ctx.ranked.length) || common.cxxRtti?.classes?.length)) {
           const fn = await attempt(() => pinpointFunction(Object.assign({}, common, { ranked: ctx.ranked })));
           if (beats(fn, pin)) pin = fn;
         }

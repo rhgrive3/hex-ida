@@ -43,6 +43,14 @@ import { composePinpointFields } from './pinpoint-fields.js';
 import { vendorsOf, vendorOf, vendorConflicts } from './vendors.js';
 import { evidenceFor as shapeEvidenceFor, byGoal as shapesByGoal } from './shapes.js';
 import { describePurpose, changeAt } from './purpose.js';
+import {
+  buildRmwCountByFunction,
+  classifyDisplayOrLogLeaf,
+  collectCxxRttiGoalSeeds,
+  collectIndirectCallers,
+  collectReaderToWriterSeeds,
+  propagateCallGraphContext,
+} from './analysis/func-context-propagation.js';
 
 /* 目的 → 地図の部品。クラスの担当が目的と合っているかを見るために使う。 */
 const GOAL_TO_CATEGORY = {
@@ -1265,7 +1273,24 @@ export async function pinpointFunction(opts) {
   const cancelled = o.isCancelled || (() => false);
 
   const shapeSeeds = goal ? collectShapeSeedFunctions(o, goal) : new Map();
-  if (!goal || (!ranked.length && !shapeSeeds.size)) {
+  const cxxRtti = o.cxxRtti || o.wasmAnalysis?.cxxRtti || null;
+  const rmwByFunc = buildRmwCountByFunction(o.wasmAnalysis);
+  const stringsByFunc = o.stringsByFunc instanceof Map
+    ? o.stringsByFunc
+    : (o.program && typeof o.program.collectStringsByFunction === 'function' && Array.isArray(o.strings) && o.strings.length > 0
+      ? o.program.collectStringsByFunction(o.strings)
+      : null);
+  const rttiSeeds = goal && cxxRtti
+    ? collectCxxRttiGoalSeeds(goal, {
+      cxxRtti,
+      wasmAnalysis: o.wasmAnalysis,
+      matchText,
+      rmwByFunc,
+      stringsByFunc,
+      maxSeeds: 24,
+    })
+    : [];
+  if (!goal || (!ranked.length && !shapeSeeds.size && !rttiSeeds.length)) {
     return { goal, kind: 'function', verdict: VERDICT.NONE, top: null, candidates: [], checked: 0 };
   }
 
@@ -1293,39 +1318,121 @@ export async function pinpointFunction(opts) {
     }
   }
 
+  // Attach C++ RTTI class/vtable seeds (generic stripped C++ support).
+  const matchedRttiClasses = new Set();
+  for (const seed of rttiSeeds) {
+    matchedRttiClasses.add(seed.className);
+    const key = seed.addr.toString();
+    const classStrength = Math.max(0.25, Math.min(1, seed.rankScore));
+    const evOwner = evidence('fn-owner-class', classStrength, {
+      className: seed.className,
+      slotIndex: seed.slotIndex,
+      via: seed.via,
+    });
+    const existing = candByKey.get(key);
+    if (existing) {
+      if (!existing.evidence.some((e) => e.code === 'fn-owner-class' && e.detail?.className === seed.className)) {
+        existing.evidence.push(evOwner);
+      }
+      if (seed.rmwCount > 0 && !existing.evidence.some((e) => e.code === 'fn-field-rmw' || e.code === 'fn-field-rmw-clamped')) {
+        existing.evidence.push(evidence('fn-field-rmw', Math.min(1, 0.55 + 0.15 * seed.rmwCount), {
+          count: seed.rmwCount, via: 'wasm-rmw',
+        }));
+      }
+    } else {
+      const name = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(seed.addr) || null) : null;
+      const fnStrs = stringsByFunc ? (stringsByFunc.get(seed.addr) || []).map((text) => ({ text })) : [];
+      const cand = buildFunctionCandidate({ addr: seed.addr, name, reasons: [], strings: fnStrs }, goal, o);
+      if (!cand.evidence.some((e) => e.code === 'fn-owner-class' && e.detail?.className === seed.className)) {
+        cand.evidence.push(evOwner);
+      }
+      if (seed.rmwCount > 0) {
+        cand.evidence.push(evidence('fn-field-rmw', Math.min(1, 0.55 + 0.15 * seed.rmwCount), {
+          count: seed.rmwCount, via: 'wasm-rmw',
+        }));
+      }
+      candidates.push(cand);
+      candByKey.set(key, cand);
+    }
+  }
+
+  // Reader -> Writer field-offset correlation via aggregated C++ class fields.
+  if (matchedRttiClasses.size > 0 && goal.expects?.store) {
+    const rwSeeds = collectReaderToWriterSeeds(matchedRttiClasses, {
+      classFields: o.classFields,
+      wasmAnalysis: o.wasmAnalysis,
+      maxSeeds: 12,
+    });
+    for (const rw of rwSeeds) {
+      const key = rw.addr.toString();
+      const existing = candByKey.get(key);
+      const evRmw = evidence('fn-field-rmw', Math.min(1, 0.6 + 0.12 * rw.rmwCount), {
+        className: rw.className, offset: rw.offset, count: rw.rmwCount, via: rw.via,
+      });
+      if (existing) {
+        if (!existing.evidence.some((e) => e.code === 'fn-field-rmw' || e.code === 'fn-field-rmw-clamped')) {
+          existing.evidence.push(evRmw);
+        }
+      } else {
+        const name = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(rw.addr) || null) : null;
+        const cand = buildFunctionCandidate({ addr: rw.addr, name, reasons: [], strings: [] }, goal, o);
+        cand.evidence.push(evidence('fn-owner-class', 0.65, { className: rw.className, via: rw.via }));
+        cand.evidence.push(evRmw);
+        candidates.push(cand);
+        candByKey.set(key, cand);
+      }
+    }
+  }
+
+  // Demote pure display/asset/log leaf functions when seeking state-mutating logic.
+  if (goal.expects?.store) {
+    for (const c of candidates) {
+      const rmwCount = rmwByFunc.get(c.addr) || 0;
+      const leaf = classifyDisplayOrLogLeaf(c.strings, rmwCount);
+      if (leaf.isDisplayLeaf && !c.evidence.some((e) => e.code === 'fn-field-rmw' || e.code === 'fn-field-rmw-clamped' || e.code === 'fn-writes-field')) {
+        c.evidence.push(evidence('fn-too-large', 0.6, { via: 'display-or-log-leaf', assetCount: leaf.assetCount, logCount: leaf.logCount }));
+      }
+    }
+  }
+
   for (const c of candidates) c.fusion = fuse(c.evidence, { candidates: universe });
   candidates.sort((a, b) => b.fusion.logOdds - a.fusion.logOdds);
   let result = decide(candidates);
 
-  // 1-hop stripped caller RMW expansion for top string-seeded candidates (max 2/seed, max 6 total).
+  // Indirect caller + multi-hop call-graph context propagation (direct calls + ADRP+ADD func-ptr refs).
   const expandedCallers = [];
   if (o.analyze && o.program && typeof o.program.callersOf === 'function' && goal.expects?.store) {
-    const stringSeeds = candidates.filter((c) => (c.strings || []).length > 0).slice(0, 4);
-    for (const seed of stringSeeds) {
-      if (expandedCallers.length >= 6) break;
-      let addedForSeed = 0;
-      const callers = o.program.callersOf(seed.addr, 8) || [];
-      for (const caller of callers) {
-        if (addedForSeed >= 2 || expandedCallers.length >= 6) break;
-        const rawAddr = typeof caller === 'object' && caller != null ? caller.addr : caller;
-        if (rawAddr == null) continue;
-        let callerAddr;
-        try { callerAddr = typeof rawAddr === 'bigint' ? rawAddr : BigInt(rawAddr); } catch { continue; }
-        if (callerAddr === seed.addr) continue;
-        const callerKey = callerAddr.toString();
-        if (candByKey.has(callerKey)) continue;
-        const callerName = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(callerAddr) || null) : null;
-        if (callerName) continue;
-        const cand = buildFunctionCandidate({ addr: callerAddr, name: null, reasons: [], strings: [] }, goal, o);
-        cand.evidence.push(evidence('fn-callee-match', 0.45, {
-          to: seed.addr, toName: seed.name || null, site: caller?.site ?? null, via: '1-hop-caller',
+    const anchors = candidates
+      .filter((c) => (c.strings || []).length > 0 || c.evidence.some((e) => e.code === 'fn-owner-class'))
+      .slice(0, 6)
+      .map((c) => ({ addr: c.addr, name: c.name || c.owner?.className || null, score: 0.75 }));
+    const propagated = propagateCallGraphContext(anchors, {
+      program: o.program,
+      wasmAnalysis: o.wasmAnalysis,
+      rmwByFunc,
+      stringsByFunc,
+      excludeKeys: new Set(candByKey.keys()),
+      maxHops: 2,
+      maxOut: 8,
+    });
+    for (const prop of propagated) {
+      const callerKey = prop.addr.toString();
+      if (candByKey.has(callerKey)) continue;
+      const callerName = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(prop.addr) || null) : null;
+      const cand = buildFunctionCandidate({ addr: prop.addr, name: callerName, reasons: [], strings: [] }, goal, o);
+      const evCode = prop.via === 'cg-propagate-down' ? 'fn-caller-match' : 'fn-callee-match';
+      cand.evidence.push(evidence(evCode, Math.max(0.3, Math.min(0.75, prop.rankScore)), {
+        to: prop.anchorAddr, toName: prop.anchorName || null, site: prop.site ?? null, via: prop.via, hops: prop.hops,
+      }));
+      if (prop.rmwCount > 0) {
+        cand.evidence.push(evidence('fn-field-rmw', Math.min(1, 0.55 + 0.15 * prop.rmwCount), {
+          count: prop.rmwCount, via: 'wasm-rmw',
         }));
-        cand.fusion = fuse(cand.evidence, { candidates: universe });
-        candidates.push(cand);
-        candByKey.set(callerKey, cand);
-        expandedCallers.push(cand);
-        addedForSeed++;
       }
+      cand.fusion = fuse(cand.evidence, { candidates: universe });
+      candidates.push(cand);
+      candByKey.set(callerKey, cand);
+      expandedCallers.push(cand);
     }
     if (expandedCallers.length) {
       candidates.sort((a, b) => b.fusion.logOdds - a.fusion.logOdds);
@@ -1655,6 +1762,13 @@ function buildFunctionCandidate(c, goal, o) {
     if (m) ev.push(evidence('fn-selector', m.score, { sel: owner.sel, className: owner.className }));
     const cm = matchText(goal, owner.className);
     if (cm) ev.push(evidence('fn-owner-class', cm.score, { className: owner.className }));
+  } else {
+    const rttiMap = o.cxxRtti?.byFunction || o.wasmAnalysis?.cxxRtti?.byFunction || null;
+    const rttiOwner = rttiMap && typeof rttiMap.get === 'function' ? rttiMap.get(c.addr) : null;
+    if (rttiOwner?.primaryOwner) {
+      const cm = matchText(goal, rttiOwner.primaryOwner);
+      if (cm) ev.push(evidence('fn-owner-class', cm.score, { className: rttiOwner.primaryOwner, via: 'cxx-rtti' }));
+    }
   }
   if (c.name) {
     const leaf = extractCallableLeaf(c.name).leaf;
