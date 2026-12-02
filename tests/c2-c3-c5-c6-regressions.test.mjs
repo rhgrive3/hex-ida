@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { idaStyleText, liftReexecutableText } from '../js/decompiler/ida-style.js';
 import { structureLoops } from '../js/decompiler/ida-structure.js';
 import { rewritePointers } from '../js/decompiler/ida-pointers.js';
-import { postprocessWasmGeneralC } from '../js/core/hex-engine-bridge.js';
+import { postprocessWasmGeneralC, wasmDecompileArm64Function } from '../js/core/hex-engine-bridge.js';
 import { isStandaloneGlobalPreludeDeclaration } from '../js/decompiler/c-output-closure.js';
 
 function assertCompilesC11(code, label = 'snippet') {
@@ -1089,4 +1089,149 @@ test('r15/c3: Pass B supports comma-separated 0-write with init and 1-write befo
 
   const { code } = liftWithParity(src, 'r15-pass-b');
   assertCompilesC11(code, 'r15-pass-b');
+});
+
+
+// ---------------------------------------------------------------------------
+// Round 16: C3 cast reduction tests (Components 1-4: zero-cast shadows +
+// same-scalar decl init strip, Pass B *(T*)(v+off) + stack_buf, Pass A
+// void*/const char*, Pass H multi-decl splitting)
+// ---------------------------------------------------------------------------
+test('r16/c3: zero-cast 32-bit param shadows (independent u32/i32) and safe same-scalar decl init strip (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    'typedef uint64_t uint64;',
+    'extern uint32_t ext_mix(uint32_t, int32_t);',
+    'int r16_shadows_and_scalar(uint64 a1, uint32_t a, uint32_t b, void *ptr)',
+    '{',
+    '    uint32_t x = (uint32_t)(a + b);',
+    '    uint32_t y = (uint32_t)(a * b);',
+    '    uint64_t z = (uint64_t)ptr;',
+    '    uint32_t r = 0;',
+    '    r = ext_mix((uint32_t)a1, (int32_t)a1) + x;',
+    '    if ((uint32_t)a1 > 3u && (int32_t)a1 > 0 && (int32_t)a1 < 100) {',
+    '        r += (uint32_t)a1;',
+    '    }',
+    '    return (int)(r + y + (uint32_t)z);',
+    '}',
+  ].join('\n');
+  const { code: out } = liftWithParity(input, 'r16-shadows-scalar');
+  assert.match(out, /\ba1_u32 = a1\b/, 'expected zero-cast u32 shadow');
+  assert.match(out, /\ba1_i32 = a1\b/, 'expected independent zero-cast i32 shadow');
+  assert.doesNotMatch(out, /a1_u32 = \(uint32_t\)a1;/, 'u32 shadow must have 0 casts');
+  assert.doesNotMatch(out, /a1_i32 = \(int32_t\)a1;/, 'i32 shadow must have 0 casts');
+  assert.match(out, /\bx = a \+ b\b/, 'expected same-scalar decl init cast stripped');
+  assert.match(out, /\(uint64_t\)ptr/, 'must NOT strip integer cast on pointer initializer');
+  assertCompilesC11(out, 'r16-shadows-scalar');
+});
+
+test('r16/c3: Pass B *(T*)(v+off) byte/const/scaled indexing, *((T*)stack_buf+k), and non-byte-stride/precedence guards (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    'typedef uint64_t uint64;',
+    'uint32_t r16_pass_b_off(uint64 p, uint32_t *wp, uint32_t idx, uint32_t a, uint32_t b)',
+    '{',
+    '    uint64 stack_buf[8] = {0};',
+    '    *((uint32_t *)stack_buf + 1) = 11;',
+    '    *((uint32_t *)stack_buf + 2) = 22;',
+    '    uint32_t s = *(uint32_t *)(p + 8) + *(uint32_t *)(p + idx * 4);',
+    '    uint32_t bad_prec = *(uint32_t *)(p + a + b * 4);',
+    '    uint32_t bad_stride = *(uint32_t *)(wp + 4) + *(uint32_t *)(wp + 8);',
+    '    uint32_t bad_byte = *(uint8_t *)(p + a - b) + *(uint8_t *)(p + a - b);',
+    '    uint32_t sz = (uint32_t)sizeof(*(uint32_t *)(p + 4));',
+    '    return s + bad_prec + bad_stride + bad_byte + sz + *((uint32_t *)stack_buf + 1);',
+    '}',
+  ].join('\n');
+  const { code: out } = liftWithParity(input, 'r16-pass-b-off');
+  assert.match(out, /p_p2\[2\]/, 'expected *(uint32_t *)(p + 8) -> p_p2[2]');
+  assert.match(out, /p_p2\[idx\]/, 'expected *(uint32_t *)(p + idx * 4) -> p_p2[idx]');
+  assert.match(out, /stack_buf_p3\[1\] = 11;/, 'expected *((uint32_t *)stack_buf + 1) -> stack_buf_p3[1]');
+  assert.match(out, /\*\(uint32_t \*\)\(p \+ a \+ b \* 4\)/, 'must NOT misparse multi-term off');
+  assert.doesNotMatch(out, /\bwp_p\d+\b/, 'must NOT alias non-byte-stride pointer wp');
+  assert.match(out, /\*\(uint8_t \*\)\(p \+ a - b\)/, 'must NOT mis-associate *(uint8_t *)(p + a - b)');
+  assert.match(out, /sizeof\(\*\(uint32_t \*\)\(p \+ 4\)\)/, 'must NOT rewrite inside sizeof');
+  assertCompilesC11(out, 'r16-pass-b-off');
+});
+
+test('r16/c3: Pass A void* single-call and const char* string-literal promotion with const-sink guards (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    '#include <stdlib.h>',
+    '#include <string.h>',
+    'typedef uint64_t uint64;',
+    'extern size_t take_cvoid(const void *);',
+    'size_t r16_pass_a_cchar(int cond)',
+    '{',
+    '    uint64 s = (uintptr_t)"hello";',
+    '    uint64 bad = (uintptr_t)"world";',
+    '    uint64 buf = (uintptr_t)malloc(16);',
+    '    size_t n = strlen((const char *)s) + take_cvoid((const void *)s);',
+    '    if (cond) free((void *)bad);',
+    '    if (buf != 0ULL) free((void *)buf);',
+    '    return n;',
+    '}',
+  ].join('\n');
+  const { code: out } = liftWithParity(input, 'r16-pass-a-cchar');
+  assert.match(out, /strlen\(s\)/, 'expected (const char *) stripped on strlen(s)');
+  assert.match(out, /free\(buf\)/, 'expected (void *) stripped on free(buf)');
+  assert.doesNotMatch(out, /const char \*bad/, 'must NOT promote bad to const char * when passed to free((void *)bad)');
+  assertCompilesC11(out, 'r16-pass-a-cchar');
+});
+
+test('r16/c3: Pass H multi-decl splitting promotes multiple 32-bit locals and respects sibling guard (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    'typedef uint64_t uint64;',
+    'uint32_t r16_pass_h_multi(uint64 a, uint64 b)',
+    '{',
+    '    uint64 keep = a, u1 = 0ULL, u2 = 0u;',
+    '    uint64 sib_a = 0ULL, sib_b = sib_a + 1;',
+    '    u1 = (uint32_t)(a + 1);',
+    '    u2 = (uint32_t)(b + 2);',
+    '    sib_a = (uint32_t)(a + 5);',
+    '    if ((uint32_t)u1 > 5u) u1 = (uint32_t)(u1 + 3);',
+    '    if ((uint32_t)u2 > 5u) u2 = (uint32_t)(u2 + 4);',
+    '    if ((uint32_t)sib_a > 5u) sib_a = (uint32_t)(sib_a + 1);',
+    '    return (uint32_t)u1 + (uint32_t)u2 + (uint32_t)sib_a + (uint32_t)(keep >> 32) + (uint32_t)(sib_b >> 32);',
+    '}',
+  ].join('\n');
+  const { code: out } = liftWithParity(input, 'r16-pass-h-multi');
+  assert.match(out, /uint32_t\s+u1\b/, 'expected u1 promoted to uint32_t');
+  assert.match(out, /\bu2\s*=/, 'expected u2 promoted to uint32_t');
+  assert.doesNotMatch(out, /\(uint32_t\)u1/, 'expected (uint32_t)u1 casts eliminated');
+  assert.doesNotMatch(out, /\(uint32_t\)u2/, 'expected (uint32_t)u2 casts eliminated');
+  assert.doesNotMatch(out, /uint32_t\s+sib_a\b/, 'must NOT promote sib_a when referenced by sibling sib_b');
+  assertCompilesC11(out, 'r16-pass-h-multi');
+});
+
+test('r16/c3: Component 5 NEON USHLL/UADDW/USUBW cast cleanup preserves signed and <32-bit guards and compiles C11', () => {
+  // ARM64 encodings:
+  // ushll v0.8h, v1.8b, #0  (0x2f08a420) -> zero-cast __a & (uint128)__a << (__k << 4)
+  // ushll v2.8h, v1.8b, #3  (0x2f0ba422) -> keeps (uint16_t) wrap for sh > 0
+  // sshll v3.8h, v1.8b, #0  (0x0f08a423) -> keeps signed casts
+  // uaddw v0.4s, v0.4s, v1.4h (0x2e611000) -> drops redundant (uint32_t) on __a + __b
+  // usubw v0.4s, v0.4s, v1.4h (0x2e613000) -> drops redundant (uint32_t) on __a - __b
+  // uaddw v2.8h, v2.8h, v1.8b (0x2e211042) -> keeps (uint16_t) wrap for dst_esize < 32
+  // saddw v3.4s, v3.4s, v1.4h (0x0e611063) -> keeps signed casts
+  // ret (0xd65f03c0)
+  const words = new Uint32Array([
+    0x2f08a420,
+    0x2f0ba422,
+    0x0f08a423,
+    0x2e611000,
+    0x2e613000,
+    0x2e211042,
+    0x0e611063,
+    0xd65f03c0,
+  ]);
+  const res = wasmDecompileArm64Function({ words, baseAddr: 0x1000n, funcName: 'r16_neon_widen' });
+  const text = res?.pseudocode ?? '';
+  assert.ok(text.length > 0, 'expected non-empty NEON decompilation');
+  assert.match(text, /__vr \|= \(uint128\)__a << \(__k << 4\);/, 'expected clean USHLL sh==0 emit');
+  assert.match(text, /__vr \|= \(uint128\)\(__a \+ __b\) << \(__k << 5\);/, 'expected clean UADDW 32-bit emit');
+  assert.match(text, /__vr \|= \(uint128\)\(__a - __b\) << \(__k << 5\);/, 'expected clean USUBW 32-bit emit');
+  assert.match(text, /__vr \|= \(uint128\)\(uint16_t\)\(__a \+ __b\) << \(__k << 4\);/, 'must keep (uint16_t) wrap on 16-bit UADDW');
+  assert.match(text, /__vr \|= \(uint128\)\(uint16_t\)\(\(\(uint16_t\)\(uint16_t\)__a\) << 3\)/, 'must keep (uint16_t) wrap on USHLL sh>0');
+  assert.match(text, /__vr \|= \(uint128\)\(uint32_t\)\(__a \+ __b\) << \(__k << 5\);/, 'must keep (uint32_t) wrap on signed SADDW');
+  assertCompilesC11(text, 'r16-neon-widen');
 });

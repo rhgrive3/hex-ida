@@ -5873,12 +5873,24 @@ static void process_insn(
       const char* sct = is_unsigned ? sut : neon_stype(esize);
       const char* dut = neon_utype(dst_esize);
       const char* dct = is_unsigned ? dut : neon_stype(dst_esize);
+      const uint32_t src_lsh = (esize == 8u) ? 3u : (esize == 16u ? 4u : 5u);
+      const uint32_t dst_lsh = (dst_esize == 16u) ? 4u : (dst_esize == 32u ? 5u : 6u);
       tb->put_str("    { uint128 __vr = 0; for (int __k = 0; __k < ");
       tb->put_u64_dec(lanes);
-      tb->put_str("; ++__k) { "); tb->put_str(sct); tb->put_str(" __a = ("); tb->put_str(sct); tb->put_str(")("); tb->put_str(sut); tb->put_str(")(");
-      tb->put_reg_q(rn); tb->put_str(" >> ("); tb->put_u64_dec(base_bit); tb->put_str(" + __k * "); tb->put_u64_dec(esize);
-      tb->put_str(")); __vr |= (uint128)("); tb->put_str(dut); tb->put_str(")((("); tb->put_str(dut); tb->put_str(")("); tb->put_str(dct); tb->put_str(")__a) << ");
-      tb->put_u64_dec(sh); tb->put_str(") << (__k * "); tb->put_u64_dec(dst_esize); tb->put_str("); } ");
+      tb->put_str("; ++__k) { "); tb->put_str(sct); tb->put_str(" __a = ");
+      if (!is_unsigned) {
+        tb->put_str("("); tb->put_str(sct); tb->put_str(")("); tb->put_str(sut); tb->put_str(")");
+      }
+      tb->put_str("(");
+      tb->put_reg_q(rn); tb->put_str(" >> (");
+      if (base_bit != 0u) { tb->put_u64_dec(base_bit); tb->put_str(" + "); }
+      tb->put_str("(__k << "); tb->put_u64_dec(src_lsh);
+      if (is_unsigned && sh == 0u) {
+        tb->put_str("))); __vr |= (uint128)__a << (__k << "); tb->put_u64_dec(dst_lsh); tb->put_str("); } ");
+      } else {
+        tb->put_str("))); __vr |= (uint128)("); tb->put_str(dut); tb->put_str(")((("); tb->put_str(dut); tb->put_str(")("); tb->put_str(dct); tb->put_str(")__a) << ");
+        tb->put_u64_dec(sh); tb->put_str(") << (__k << "); tb->put_u64_dec(dst_lsh); tb->put_str("); } ");
+      }
       tb->put_reg_q(rd); tb->put_str(" = __vr; }\n");
       emit_sync_q_to_d(tb, ctx, rd);
     }
@@ -6283,14 +6295,31 @@ static void process_insn(
         const char* sct = is_unsigned ? sut : neon_stype(esize);
         const char* dut = neon_utype(dst_esize);
         const char* dct = is_unsigned ? dut : neon_stype(dst_esize);
+        const uint32_t src_lsh = (esize == 8u) ? 3u : (esize == 16u ? 4u : 5u);
+        const uint32_t dst_lsh = (dst_esize == 16u) ? 4u : (dst_esize == 32u ? 5u : 6u);
         tb->put_str("    { uint128 __vr = 0; for (int __k = 0; __k < ");
         tb->put_u64_dec(lanes);
-        tb->put_str("; ++__k) { "); tb->put_str(dct); tb->put_str(" __a = ("); tb->put_str(dct); tb->put_str(")("); tb->put_str(dut); tb->put_str(")(");
-        tb->put_reg_q(rn); tb->put_str(" >> (__k * "); tb->put_u64_dec(dst_esize);
-        tb->put_str(")), __b = ("); tb->put_str(dct); tb->put_str(")("); tb->put_str(sct); tb->put_str(")("); tb->put_str(sut); tb->put_str(")(");
-        tb->put_reg_q(rm); tb->put_str(" >> ("); tb->put_u64_dec(base_bit); tb->put_str(" + __k * "); tb->put_u64_dec(esize);
-        tb->put_str(")); __vr |= (uint128)("); tb->put_str(dut); tb->put_str(")(__a ");
-        tb->put_str(is_sub ? "- " : "+ "); tb->put_str("__b) << (__k * "); tb->put_u64_dec(dst_esize); tb->put_str("); } ");
+        tb->put_str("; ++__k) { "); tb->put_str(dct); tb->put_str(" __a = ");
+        if (!is_unsigned) {
+          tb->put_str("("); tb->put_str(dct); tb->put_str(")("); tb->put_str(dut); tb->put_str(")");
+        }
+        tb->put_str("(");
+        tb->put_reg_q(rn); tb->put_str(" >> (__k << "); tb->put_u64_dec(dst_lsh);
+        tb->put_str(")), __b = ");
+        if (is_unsigned) {
+          tb->put_str("("); tb->put_str(sut); tb->put_str(")(");
+        } else {
+          tb->put_str("("); tb->put_str(dct); tb->put_str(")("); tb->put_str(sct); tb->put_str(")("); tb->put_str(sut); tb->put_str(")(");
+        }
+        tb->put_reg_q(rm); tb->put_str(" >> (");
+        if (base_bit != 0u) { tb->put_u64_dec(base_bit); tb->put_str(" + "); }
+        tb->put_str("(__k << "); tb->put_u64_dec(src_lsh);
+        if (is_unsigned && dst_esize >= 32u) {
+          tb->put_str("))); __vr |= (uint128)(__a ");
+        } else {
+          tb->put_str("))); __vr |= (uint128)("); tb->put_str(dut); tb->put_str(")(__a ");
+        }
+        tb->put_str(is_sub ? "- " : "+ "); tb->put_str("__b) << (__k << "); tb->put_u64_dec(dst_lsh); tb->put_str("); } ");
         tb->put_reg_q(rd); tb->put_str(" = __vr; }\n");
         emit_sync_q_to_d(tb, ctx, rd);
       }
