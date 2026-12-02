@@ -1947,6 +1947,11 @@ static bool is_safe_uintptr_strip_operand(Str after, const StrMap& post_types) {
     if (has_postfix_after(after, static_cast<uint32_t>(acl) + 1u)) return false;
     Str inner = after.slice(1u, static_cast<uint32_t>(acl)).trim();
     if (inner.n == 0u) return false;
+    // 4a. Parenthesized single identifier `(ident)` in post_types (64-bit int or non-fn ptr)
+    if (is_ident_exact(inner) && !inner.starts_with_c("global_")) {
+      Str ty = post_types.get(inner);
+      return ty.n > 0u && (is_64bit_int_type_exact(ty) || is_non_fn_ptr_type_exact(ty));
+    }
     int32_t depth = 0;
     int32_t op_pos = -1;
     for (uint32_t k = 0u; k < inner.n; ++k) {
@@ -1982,16 +1987,57 @@ static bool is_safe_uintptr_strip_operand(Str after, const StrMap& post_types) {
   return false;
 }
 
-// RE_W7_CHAINED_PTR_U64 (extended for C11-safe (T *)(uintptr_t)x / (T *)(intptr_t)x)
+static bool is_fn_ptr_cast_inside(Str inside) {
+  int32_t lp = inside.find_char('(');
+  if (lp <= 0) return false;
+  uint32_t p = static_cast<uint32_t>(lp) + 1u;
+  while (p < inside.n && is_ws(inside.p[p])) ++p;
+  if (p >= inside.n || inside.p[p] != '*') return false;
+  int32_t rp = match_paren(inside, static_cast<uint32_t>(lp));
+  if (rp < 0) return false;
+  uint32_t q = static_cast<uint32_t>(rp) + 1u;
+  while (q < inside.n && is_ws(inside.p[q])) ++q;
+  if (q >= inside.n || inside.p[q] != '(') return false;
+  int32_t arg_rp = match_paren(inside, q);
+  return arg_rp >= 0 && static_cast<uint32_t>(arg_rp) + 1u == inside.n;
+}
+
+// RE_W7_CHAINED_PTR_U64 (extended for C11-safe (T *)(uintptr_t)x / fn-ptr 0 / (uint64)(uintptr_t)x)
 static Str apply_w7_chained_ptr_u64(VolatileArena& a, Str s, const StrMap& post_types) {
   StrBuf out{};
   bool changed = false;
   uint32_t i = 0u;
   while (i < s.n) {
     if (s.p[i] == '(') {
-      int32_t cl = s.find_char(')', i + 1u);
+      int32_t cl = match_paren(s, i);
       if (cl > static_cast<int32_t>(i) + 1) {
         Str inside = s.slice(i + 1u, static_cast<uint32_t>(cl)).trim();
+        if (inside.eq_c("uint64") || inside.eq_c("uint64_t")) {
+          uint32_t p = static_cast<uint32_t>(cl) + 1u;
+          while (p < s.n && is_ws(s.p[p])) ++p;
+          if (s.slice(p, s.n).starts_with_c("(uintptr_t)")) {
+            i = p;
+            changed = true;
+            continue;
+          }
+        }
+        if (inside.find_char('(') >= 0 && is_fn_ptr_cast_inside(inside)) {
+          uint32_t p = static_cast<uint32_t>(cl) + 1u;
+          while (p < s.n && is_ws(s.p[p])) ++p;
+          Str tail = s.slice(p, s.n);
+          if (tail.starts_with_c("(uintptr_t)") || tail.starts_with_c("(intptr_t)")) {
+            uint32_t cast_len = tail.starts_with_c("(uintptr_t)") ? 11u : 10u;
+            uint32_t after_pos = p + cast_len;
+            while (after_pos < s.n && is_ws(s.p[after_pos])) ++after_pos;
+            Str after = s.slice(after_pos, s.n);
+            if (is_zero_int_lit_prefix(after)) {
+              if (!out.push_str(a, s.slice(i, static_cast<uint32_t>(cl) + 1u))) return s;
+              i = after_pos;
+              changed = true;
+              continue;
+            }
+          }
+        }
         if (inside.find_char('(') < 0 && inside.n > 1u && inside.p[inside.n - 1u] == '*') {
           // Verify qualifiers + ident + optional int/long/char/short/__intN + *+
           uint32_t q = 0u;
@@ -2206,6 +2252,210 @@ static Str strip_call_void_ptr_casts(VolatileArena& a, Str next,
 // ============================================================================
 // Main Entry: run_post_tidy_polish (js/decompiler/ida-style.js L3744-5105)
 // ============================================================================
+
+static bool post_has_atomic_builtin_call(Str expr) {
+  int32_t at = expr.find_c("__atomic_");
+  if (at < 0) return false;
+  uint32_t pos = static_cast<uint32_t>(at);
+  while (pos < expr.n) {
+    int32_t hit = expr.find_c("__atomic_", pos);
+    if (hit < 0) return false;
+    uint32_t u = static_cast<uint32_t>(hit);
+    if (u == 0u || !is_word(expr.p[u - 1u])) {
+      uint32_t q = u + 9u;
+      while (q < expr.n && is_word(expr.p[q])) ++q;
+      while (q < expr.n && is_ws(expr.p[q])) ++q;
+      if (q < expr.n && expr.p[q] == '(') return true;
+    }
+    pos = u + 9u;
+  }
+  return false;
+}
+
+static bool post_starts_with_ctrl_kw(Str code) {
+  return starts_with_kw(code, "if") || starts_with_kw(code, "else") ||
+         starts_with_kw(code, "while") || starts_with_kw(code, "for") ||
+         starts_with_kw(code, "do") || starts_with_kw(code, "switch") ||
+         starts_with_kw(code, "return");
+}
+
+static bool post_is_simple_stmt(const StyleRec& r) {
+  if (r.removed() || r.blank() || r.is_decl()) return false;
+  Str c = r.code;
+  if (c.n == 0u || c.p[c.n - 1u] != ';') return false;
+  if (c.find_char(';') != static_cast<int32_t>(c.n - 1u)) return false;
+  if (c.find_char('{') >= 0 || c.find_char('}') >= 0) return false;
+  if (is_label_code(c) || is_braceless_head(c)) return false;
+  if (starts_with_kw(c, "goto") || starts_with_kw(c, "break") ||
+      starts_with_kw(c, "continue") || starts_with_kw(c, "case") ||
+      starts_with_kw(c, "default")) {
+    return false;
+  }
+  return true;
+}
+
+static bool post_add_read_idents(VolatileArena& a, Str expr, const StrSet& local_set, StrSet& read_set) {
+  uint32_t i = 0u;
+  while (i < expr.n) {
+    if (is_ident_start(expr.p[i])) {
+      uint32_t s = i++;
+      while (i < expr.n && is_word(expr.p[i])) ++i;
+      Str tok = expr.slice(s, i);
+      if (local_set.has(tok)) {
+        if (!read_set.add(a, tok)) return false;
+      }
+    } else {
+      ++i;
+    }
+  }
+  return true;
+}
+
+// Self-contained O(N) post-tidy zero-read pure local store cleanup (1:1 mirror of JS eliminatePostTidyDeadStores)
+static void eliminate_post_tidy_dead_stores(
+    StyleCtx& ctx,
+    const SigInfo& active_sig,
+    AVec<StyleRec>& body,
+    const AVec<DeclEntry>& post_decls) {
+  if (ctx.over_budget_step(body.len) || ctx.check_oom()) return;
+  VolatileArena& a = ctx.a;
+
+  StrSet param_set{};
+  for (uint32_t i = 0u; i < active_sig.params.items.len; ++i) {
+    if (!param_set.add(a, active_sig.params.items[i].key)) { ctx.oom = true; return; }
+  }
+
+  StrSet local_set{};
+  for (uint32_t i = 0u; i < post_decls.len; ++i) {
+    const DeclEntry& de = post_decls[i];
+    if (de.removed || de.name.n == 0u) continue;
+    bool rec_removed = false;
+    for (uint32_t bi = 0u; bi < body.len; ++bi) {
+      if (body[bi].rec_id == de.rec_id) {
+        rec_removed = body[bi].removed();
+        break;
+      }
+    }
+    if (rec_removed) continue;
+    if (de.name.starts_with_c("global_") || param_set.has(de.name)) continue;
+    if (de.type.trim().starts_with_c("hex_s_")) continue;
+    if (!local_set.add(a, de.name)) { ctx.oom = true; return; }
+  }
+  if (local_set.items.len == 0u) return;
+
+  // Recompute addr_taken (including &(v)) and read_set over full post-rewritePointers body
+  StrSet addr_taken{};
+  StrSet read_set{};
+  for (uint32_t bi = 0u; bi < body.len; ++bi) {
+    if (ctx.check_oom()) return;
+    const StyleRec& r = body[bi];
+    if (r.removed() || r.blank() || r.code.n == 0u) continue;
+    Str c = r.code;
+    if (c.find_char('&') >= 0) {
+      for (uint32_t k = 0u; k < c.n; ++k) {
+        if (c.p[k] != '&') continue;
+        if (k + 1u < c.n && c.p[k + 1u] == '&') { ++k; continue; }
+        if (k > 0u && c.p[k - 1u] == '&') continue;
+        uint32_t j = k + 1u;
+        while (j < c.n && is_ws(c.p[j])) ++j;
+        bool had_lp = false;
+        if (j < c.n && c.p[j] == '(') {
+          had_lp = true;
+          ++j;
+          while (j < c.n && is_ws(c.p[j])) ++j;
+        }
+        if (j < c.n && is_ident_start(c.p[j])) {
+          uint32_t s = j++;
+          while (j < c.n && is_word(c.p[j])) ++j;
+          uint32_t after = j;
+          while (after < c.n && is_ws(c.p[after])) ++after;
+          if (had_lp) {
+            if (after >= c.n || c.p[after] != ')') continue;
+            ++after;
+            while (after < c.n && is_ws(c.p[after])) ++after;
+          }
+          if (after < c.n && (c.p[after] == '&' || c.p[after] == '=')) continue;
+          if (!addr_taken.add(a, c.slice(s, j))) { ctx.oom = true; return; }
+        }
+      }
+    }
+    if (r.is_decl()) {
+      int32_t eq = c.find_char('=');
+      if (eq >= 0) {
+        if (!post_add_read_idents(a, c.slice(static_cast<uint32_t>(eq) + 1u, c.n), local_set, read_set)) {
+          ctx.oom = true; return;
+        }
+      }
+      continue;
+    }
+    if (post_is_simple_stmt(r)) {
+      AssignPair ap = c_parse_assign(c);
+      if (ap.valid) {
+        if (!post_add_read_idents(a, ap.rhs, local_set, read_set)) { ctx.oom = true; return; }
+        continue;
+      }
+    } else if (c.n >= 2u && c.p[0] == '{' && c.p[c.n - 1u] == '}') {
+      Str inner = c.slice(1u, c.n - 1u);
+      if (inner.find_char('{') < 0 && inner.find_char('}') < 0) {
+        uint32_t pos = 0u;
+        while (pos < inner.n) {
+          uint32_t start = pos;
+          int32_t depth = 0;
+          while (pos < inner.n) {
+            char ch = inner.p[pos];
+            if (ch == '"' || ch == '\'') {
+              char q = ch;
+              ++pos;
+              while (pos < inner.n) {
+                if (inner.p[pos] == '\\' && pos + 1u < inner.n) { pos += 2u; continue; }
+                if (inner.p[pos] == q) { ++pos; break; }
+                ++pos;
+              }
+              continue;
+            }
+            if (ch == '(' || ch == '[') ++depth;
+            else if ((ch == ')' || ch == ']') && depth > 0) --depth;
+            else if (ch == ';' && depth == 0) { ++pos; break; }
+            ++pos;
+          }
+          Str sub = inner.slice(start, pos).trim();
+          if (sub.n == 0u) continue;
+          AssignPair sa = c_parse_assign(sub);
+          if (sa.valid && !post_starts_with_ctrl_kw(sub)) {
+            if (!post_add_read_idents(a, sa.rhs, local_set, read_set)) { ctx.oom = true; return; }
+          } else {
+            if (!post_add_read_idents(a, sub, local_set, read_set)) { ctx.oom = true; return; }
+          }
+        }
+        continue;
+      }
+    }
+    if (!post_add_read_idents(a, c, local_set, read_set)) { ctx.oom = true; return; }
+  }
+
+  // Single O(N) pass removing zero-read pure local stores
+  Str prev_code{nullptr, 0u};
+  for (uint32_t bi = 0u; bi < body.len; ++bi) {
+    if (ctx.check_oom()) return;
+    StyleRec& r = body[bi];
+    if (r.removed() || r.blank()) continue;
+    Str cur_code = r.code;
+    bool prev_braceless = (prev_code.n > 0u && is_braceless_head(prev_code));
+    if (!prev_braceless && post_is_simple_stmt(r) && !post_starts_with_ctrl_kw(cur_code)) {
+      AssignPair ap = c_parse_assign(cur_code);
+      if (ap.valid &&
+          local_set.has(ap.lhs) &&
+          !addr_taken.has(ap.lhs) &&
+          !read_set.has(ap.lhs) &&
+          c_is_pure_expr(ap.rhs) &&
+          !post_has_atomic_builtin_call(ap.rhs)) {
+        r.set_removed(true);
+        continue;
+      }
+    }
+    prev_code = cur_code;
+  }
+}
 
 void run_post_tidy_polish(
     StyleCtx& ctx,
@@ -3414,6 +3664,10 @@ void run_post_tidy_polish(
       }
     }
 
+    // Self-contained post-tidy zero-read pure local store cleanup
+    if (!ctx.check_oom()) {
+      eliminate_post_tidy_dead_stores(ctx, active_sig, body, post_decls);
+    }
     // L5042: dropDefinitelyAssignedInits(live(), postDecls, { skipEarlyExit: true })
     if (!ctx.check_oom()) {
       drop_definitely_assigned_inits(ctx, body, post_decls, true);

@@ -9298,6 +9298,8 @@ static bool structurize_c_body(
         // like `sp = sp + N;` sit on their own line for `compute_constant_frame_deltas`.
         const bool wrap_braces = (ep_cnt > 1u) || has_braces || (stmts[active[a + 1u]].kind == 4u);
         bool ep_has_newline = false;
+        bool ep_has_sp_restore = false;
+        bool ep_has_tail_call = false;
         uint32_t ep_sublines = 0u;
         uint32_t ep_raw_chars = 0u;
         bool text_ok = true;
@@ -9314,13 +9316,21 @@ static bool structurize_c_body(
             uint32_t ls = pos;
             while (ls < nl && sptr[ls] == ' ') ++ls;
             if (ls < nl) {
-              ep_raw_chars += (nl - ls);
+              const char* sub_p = sptr + ls;
+              const uint32_t sub_l = nl - ls;
+              if (starts_with(sub_p, sub_l, "sp = sp + ", 10u) ||
+                  starts_with(sub_p, sub_l, "sp += ", 6u)) {
+                ep_has_sp_restore = true;
+              }
+              ep_has_tail_call = starts_with(sub_p, sub_l, "return sub_", 11u);
+              ep_raw_chars += sub_l;
               ++ep_sublines;
             }
             pos = (nl < slen) ? (nl + 1u) : slen;
           }
         }
-        const bool multi_line_ep = wrap_braces && ep_has_newline;
+        const bool multi_line_ep =
+            wrap_braces && (ep_has_newline || (ep_has_sp_restore && ep_has_tail_call));
         const uint32_t ep_bytes = multi_line_ep
             ? (ep_raw_chars + ep_sublines * 9u)  // "\n        " before each sub-line
             : (ep_raw_chars + (ep_sublines > 0u ? (ep_sublines - 1u) : 0u));
