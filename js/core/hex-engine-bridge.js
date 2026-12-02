@@ -4908,34 +4908,80 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           );
         if (isRoWritten) continue;
 
-        // Match direct typed dereferences: *(uint32_t *)&global_HEX, *(uint32_t *)(&global_HEX + off), etc.
+        // Match direct typed dereferences: *(uint32_t *)&global_HEX, *(int32_t *)(&global_HEX + off), etc.
         const derefRe = new RegExp(
-          `\\*\\s*\\(\\s*(uint32_t|uint64_t|uint64)\\s*\\*\\s*\\)\\s*(?:\\(\\s*(?:(\\(\\s*(?:uintptr_t|uint64|uint64_t|(?:const\\s+)?(?:uint8_t|char)\\s*\\*)\\s*\\)\\s*))?&\\s*global_${hex}\\b(?:\\s*\\+\\s*([^);,]+?))?\\s*\\)|(?:(\\(\\s*(?:uintptr_t|uint64|uint64_t|(?:const\\s+)?(?:uint8_t|char)\\s*\\*)\\s*\\)\\s*))?&\\s*global_${hex}\\b)`,
+          `\\*\\s*\\(\\s*(uint32_t|int32_t|int64_t|int|uint64_t|uint64)\\s*\\*\\s*\\)\\s*(?:\\(\\s*(?:(\\(\\s*(?:uintptr_t|uint64|uint64_t|(?:const\\s+)?(?:uint8_t|char)\\s*\\*)\\s*\\)\\s*))?&\\s*global_${hex}\\b(?:\\s*\\+\\s*([^);,]+?))?\\s*\\)|(?:(\\(\\s*(?:uintptr_t|uint64|uint64_t|(?:const\\s+)?(?:uint8_t|char)\\s*\\*)\\s*\\)\\s*))?&\\s*global_${hex}\\b)`,
           'g',
         );
         const matches = [];
         let targetType = null;
+        let targetWidth = 0;
+        let targetSigned = false;
         let uniformOk = true;
         let m;
         while ((m = derefRe.exec(bodyText)) !== null) {
-          const castTy = m[1];
-          const normWidth = castTy === 'uint32_t' ? 4 : 8;
+          const rawCastTy = m[1];
+          const castTy = rawCastTy === 'int' ? 'int32_t' : rawCastTy;
+          const normWidth = (castTy === 'uint32_t' || castTy === 'int32_t') ? 4 : 8;
+          const isSigned = castTy === 'int32_t' || castTy === 'int64_t';
           if (targetType === null) {
             targetType = castTy;
-          } else {
-            const prevWidth = targetType === 'uint32_t' ? 4 : 8;
-            if (prevWidth !== normWidth) {
-              uniformOk = false;
-              break;
-            }
+            targetWidth = normWidth;
+            targetSigned = isSigned;
+          } else if (targetWidth !== normWidth || targetSigned !== isSigned) {
+            uniformOk = false;
+            break;
           }
           const hasByteCast = Boolean(m[2] || m[4]);
           const rawOff = m[3] ? m[3].trim() : null;
           matches.push({ start: m.index, end: m.index + m[0].length, castTy, hasByteCast, rawOff });
         }
-        if (!uniformOk || matches.length !== totalUses || !targetType) continue;
+        // Allow standalone `&global_HEX` address arguments (e.g. memcpy/memcmp/func(&global_HEX))
+        // as long as no non-deref occurrence is `&global_HEX +/- off`, bare `global_HEX`, or an unmatched deref.
+        let standaloneAddrOk = true;
+        const standaloneAmps = [];
+        if (uniformOk && targetType !== null && matches.length !== totalUses) {
+          const allUseRe = new RegExp(`\\bglobal_${hex}\\b`, 'g');
+          let um2;
+          while ((um2 = allUseRe.exec(bodyText)) !== null) {
+            const uStart = um2.index;
+            const uEnd = uStart + um2[0].length;
+            if (matches.some((mt) => uStart >= mt.start && uEnd <= mt.end)) continue;
+            let p = uStart - 1;
+            while (p >= 0 && (bodyText[p] === ' ' || bodyText[p] === '\t')) p -= 1;
+            if (p < 0 || bodyText[p] !== '&' || (p > 0 && bodyText[p - 1] === '&')) {
+              standaloneAddrOk = false;
+              break;
+            }
+            const ampIdx = p;
+            const beforeAmp = bodyText.slice(Math.max(0, ampIdx - 64), ampIdx);
+            if (/\*\s*(?:\([^()]*\*\s*\)\s*)*(?:\(\s*)?$/.test(beforeAmp)) {
+              standaloneAddrOk = false;
+              break;
+            }
+            let q = uEnd;
+            while (q < bodyText.length && (bodyText[q] === ' ' || bodyText[q] === '\t')) q += 1;
+            const nextCh = bodyText[q] || '';
+            if (nextCh === '+' || nextCh === '-' || nextCh === '[') {
+              standaloneAddrOk = false;
+              break;
+            }
+            let bp = ampIdx - 1;
+            while (bp >= 0 && (bodyText[bp] === ' ' || bodyText[bp] === '\t')) bp -= 1;
+            if (bp >= 0 && bodyText[bp] === '(' && nextCh === ')') {
+              let aq = q + 1;
+              while (aq < bodyText.length && (bodyText[aq] === ' ' || bodyText[aq] === '\t')) aq += 1;
+              if (bodyText[aq] === '+' || bodyText[aq] === '-') {
+                standaloneAddrOk = false;
+                break;
+              }
+            }
+            standaloneAmps.push({ start: ampIdx, end: uEnd });
+          }
+        }
+        if (!uniformOk || !standaloneAddrOk || !targetType) continue;
 
-        const stride = targetType === 'uint32_t' ? 4 : 8;
+        const stride = targetWidth;
         const totalBytes = elemType === 'uint8_t' ? count : count * 8;
         if (totalBytes <= 0 || (totalBytes % stride) !== 0) continue;
         const newCount = totalBytes / stride;
@@ -4985,8 +5031,18 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           const elemLits = new Array(newCount);
           for (let ei = 0; ei < newCount; ei += 1) {
             if (stride === 4) {
-              const v = dv.getUint32(ei * 4, true);
-              elemLits[ei] = v === 0 ? '0U' : `0x${v.toString(16)}U`;
+              if (targetSigned) {
+                const v = dv.getInt32(ei * 4, true);
+                elemLits[ei] = v === -2147483648 ? '(-2147483647 - 1)' : String(v);
+              } else {
+                const v = dv.getUint32(ei * 4, true);
+                elemLits[ei] = v === 0 ? '0U' : `0x${v.toString(16)}U`;
+              }
+            } else if (targetSigned) {
+              const v = dv.getBigInt64(ei * 8, true);
+              elemLits[ei] = v === -9223372036854775808n
+                ? '(-9223372036854775807LL - 1)'
+                : `${v.toString()}LL`;
             } else {
               const v = dv.getBigUint64(ei * 8, true);
               elemLits[ei] = v === 0n ? '0ULL' : `0x${v.toString(16)}ULL`;
@@ -5003,6 +5059,10 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         const newDecl = `static ${alignPrefix}${targetType} __hex_global_${hex}_buf[${newCount}] = {${newInit}};`;
         let newPre = preText.replace(full, () => newDecl);
         newPre = newPre.replace(macroLineRe, () => `#define global_${hex} __hex_global_${hex}_buf`);
+        for (const sa of standaloneAmps) {
+          replacements.push({ start: sa.start, end: sa.end, text: `global_${hex}` });
+        }
+        replacements.sort((a, b) => a.start - b.start);
         // Rewrite body accesses back-to-front so offsets remain valid
         for (let ri = replacements.length - 1; ri >= 0; ri -= 1) {
           const rep = replacements[ri];

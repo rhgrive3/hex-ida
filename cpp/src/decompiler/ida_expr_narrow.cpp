@@ -683,7 +683,7 @@ void TidyCtx::run_narrowing_passes() {
           bool any_split = false;
           for (uint32_t vid = 0u; vid < orig_vlen; ++vid) {
             const VarInfo v = vars[vid];
-            if (v.param || opaque.has(vid) || opaque_ptr.has(vid) || addr_taken.has(vid)) continue;
+            if (v.param || opaque.has(vid) || addr_taken.has(vid)) continue;
             if (!(is_int(v.type) && v.type.w == 64u && !v.type.s)) continue;
             if (is_sp_or_dunder(v.name) || use_head[vid] == kNoNode) continue;
             if (v.rec_idx >= 0 && static_cast<uint32_t>(v.rec_idx) < rec_count) {

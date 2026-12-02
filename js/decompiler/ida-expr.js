@@ -877,7 +877,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         const origEntries = [...vars.entries()];
         let anySplit = false;
         for (const [vname, v] of origEntries) {
-          if (v.param || opaque.has(vname) || opaquePtr.has(vname) || addrTakenVars.has(vname)) continue;
+          if (v.param || opaque.has(vname) || addrTakenVars.has(vname)) continue;
           if (!(isInt(v.type) && v.type.w === 64 && !v.type.s)) continue;
           if (/^(?:sp|stack_ptr|__)/.test(vname)) continue;
           const vUses = allUses.get(vname);
