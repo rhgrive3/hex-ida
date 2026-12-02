@@ -92,6 +92,12 @@ const HEX_ENGINE_CPP_SRCS = [
   'cpp/src/decompiler/ir_optimizer.cpp',
   'cpp/src/decompiler/c_emitter.cpp',
   'cpp/src/decompiler/ir/arm64_decode.cpp',
+  'cpp/src/decompiler/ir/ir_structurer.cpp',
+  'cpp/src/decompiler/ir/c_printer.cpp',
+  'cpp/src/decompiler/ir/ir_expr_simplify.cpp',
+  'cpp/src/decompiler/ir/ir_naming.cpp',
+  'cpp/src/decompiler/ir/ir_objc_swift.cpp',
+  'cpp/src/decompiler/ir/ir_c_backend.cpp',
   'cpp/src/decompiler/passes/arm64_ir_pipeline.cpp',
 ];
 
