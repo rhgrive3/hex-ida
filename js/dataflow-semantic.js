@@ -665,6 +665,11 @@ function propertyHelperUpdates(model, ir) {
       const slotValue = valueBefore(ir, inst, ptrAbi.slotReg);
       const location = pointerSlotLocation(ir, callMeta, slotValue);
       if (location) out.push(makeHelperUpdate(inst, name, ptrAbi.kind, location, ptrAbi.valueReg));
+      if (ptrAbi.srcSlotReg) {
+        const srcSlotValue = valueBefore(ir, inst, ptrAbi.srcSlotReg);
+        const srcLocation = pointerSlotLocation(ir, callMeta, srcSlotValue);
+        if (srcLocation) out.push(makeHelperUpdate(inst, name, 'read', srcLocation, ptrAbi.slotReg));
+      }
       continue;
     }
 

@@ -646,8 +646,14 @@ function propertyHelperUpdates(model, insns, self) {
     const ptr = lookupPointerHelper(c.name);
     if (ptr) {
       const at2 = insns.findIndex((i) => i.row === c.row);
-      const where = at2 < 0 ? null : selfOffsetIn(model, insns, at2, self, ptr.slotReg);
-      if (where) out.push(helperUpdate(ptr.kind, where, c, ptr.valueReg));
+      if (at2 >= 0) {
+        const where = selfOffsetIn(model, insns, at2, self, ptr.slotReg);
+        if (where) out.push(helperUpdate(ptr.kind, where, c, ptr.valueReg));
+        if (ptr.srcSlotReg) {
+          const srcWhere = selfOffsetIn(model, insns, at2, self, ptr.srcSlotReg);
+          if (srcWhere) out.push(helperUpdate('read', srcWhere, c, ptr.slotReg));
+        }
+      }
       continue;
     }
     const structCopy = lookupStructCopyHelper(c.name);
@@ -737,6 +743,7 @@ function delegatedAccessor(model, insns) {
   const tailHelper = tailCall ? lookupPropertyHelper(tailCall.name) : null;
   let kind = takesValue ? 'write' : 'read';
   if (tailHelper) kind = tailHelper.kind;
+  const reg = tailHelper?.valueReg ?? (kind === 'write' ? 'x2' : 'x0');
   return {
     kind,
     location: {
@@ -745,8 +752,8 @@ function delegatedAccessor(model, insns) {
     },
     from: null,
     steps: [],
-    store: { row: tail.row, address: tail.address, reg: kind === 'write' ? 'x2' : 'x0' },
-    register: kind === 'write' ? 'x2' : 'x0',
+    store: { row: tail.row, address: tail.address, reg },
+    register: reg,
     delegated: true,
     confidence: SCORE.high,
     level: levelOf(SCORE.high),
