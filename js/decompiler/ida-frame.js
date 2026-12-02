@@ -1163,6 +1163,23 @@ export function promoteStackSlots(body, bodyIndent, opts = null) {
  * `case 0u:` in a state machine that is never re-entered, and every `sp += C`
  * immediately precedes a `return`).
  */
+function isInlineScopedStmt(code) {
+  const tr = code.trim();
+  if (tr.length < 2 || tr[0] !== '{' || tr[tr.length - 1] !== '}') return false;
+  let depth = 0;
+  for (let p = 0; p < tr.length; p++) {
+    if (tr[p] === '{') depth++;
+    else if (tr[p] === '}') {
+      depth--;
+      if (depth < 0) return false;
+      if (depth === 0 && p + 1 < tr.length) return false;
+    }
+  }
+  if (depth !== 0) return false;
+  if (/\b(?:if|else|for|while|do|switch|case|default|goto|break|continue|return)\b/.test(tr)) return false;
+  return true;
+}
+
 function isCleanTailEpilogue(recs, from, bodyIndent, remD, spName, spRe) {
   if (remD < 0) return false;
   const ind = recs[from].indent;
@@ -1171,7 +1188,7 @@ function isCleanTailEpilogue(recs, from, bodyIndent, remD, spName, spRe) {
     const n = recs[k];
     if (n.indent !== ind) return false;
     if (/^[A-Za-z_]\w*:|^case\b|^default:|^goto\b/.test(n.code)) return false;
-    if (/[{}]/.test(n.code)) return false;
+    if (/[{}]/.test(n.code) && !isInlineScopedStmt(n.code)) return false;
     if (n.code.includes(spName) && spRe.word.test(n.code)) {
       if (!spRe.reload.test(n.code) && !spRe.pop.test(n.code)) return false;
     }
@@ -1179,7 +1196,7 @@ function isCleanTailEpilogue(recs, from, bodyIndent, remD, spName, spRe) {
   return true;
 }
 
-function matchInlineSpEpilogue(code, expectedD, spName, spRe) {
+function matchInlineSpEpilogue(code, expectedD, spName, spRe, nextCode = null) {
   const tr = code.trim();
   if (tr.length < 12) return null;
   let scan = 0;
@@ -1192,7 +1209,6 @@ function matchInlineSpEpilogue(code, expectedD, spName, spRe) {
     }
   }
   if (!(tr.slice(scan, scan + 2) === 'if' && (scan + 2 === tr.length || /[\s(]/.test(tr[scan + 2])))) return null;
-  if (tr[tr.length - 1] !== '}') return null;
 
   let depth = 0;
   let openPos = -1;
@@ -1207,10 +1223,30 @@ function matchInlineSpEpilogue(code, expectedD, spName, spRe) {
       if (depth === 0) closePos = p;
     }
   }
-  if (depth !== 0 || openPos < 0 || closePos !== tr.length - 1) return null;
+
+  let twoLine = false;
+  let nextTr = '';
+  if (tr[tr.length - 1] === '}') {
+    if (depth !== 0 || openPos < 0 || closePos !== tr.length - 1) return null;
+  } else {
+    if (depth !== 1 || openPos < 0 || closePos >= 0 || !nextCode) return null;
+    nextTr = nextCode.trim();
+    if (!nextTr || nextTr[nextTr.length - 1] !== '}') return null;
+    let nd = 1;
+    for (let p = 0; p < nextTr.length; p++) {
+      if (nextTr[p] === '{') nd++;
+      else if (nextTr[p] === '}') {
+        nd--;
+        if (nd < 0) return null;
+        if (nd === 0 && p + 1 < nextTr.length) return null;
+      }
+    }
+    if (nd !== 0) return null;
+    twoLine = true;
+  }
 
   const bodyLo = openPos + 1;
-  const bodyHi = closePos;
+  const bodyHi = twoLine ? tr.length : closePos;
   let spStmtLo = -1;
   let spStmtHi = -1;
   let spStmtIdx = 0;
@@ -1259,12 +1295,40 @@ function matchInlineSpEpilogue(code, expectedD, spName, spRe) {
     stStart = stEnd;
   }
 
-  if (spStmtLo < 0 || !hasTailAfter) return null;
+  if (spStmtLo < 0) return null;
+  if (twoLine) {
+    const nHi = nextTr.length - 1;
+    let nStart = 0;
+    let npd = 0;
+    let nbd = 0;
+    for (let p = 0; p <= nHi; p++) {
+      if (p < nHi) {
+        const ch = nextTr[p];
+        if (ch === '(') { npd++; continue; }
+        if (ch === ')') { npd--; if (npd < 0) return null; continue; }
+        if (ch === '{') { nbd++; continue; }
+        if (ch === '}') { nbd--; if (nbd < 0) return null; continue; }
+        if (ch !== ';' || npd !== 0 || nbd !== 0) continue;
+      } else {
+        if (nextTr.slice(nStart, nHi).trim()) return null;
+        break;
+      }
+      const nEnd = p + 1;
+      const stmt = nextTr.slice(nStart, nEnd).trim();
+      if (stmt) {
+        if (stmt.includes(spName) && spRe.word.test(stmt)) return null;
+        hasTailAfter = true;
+        lastAfter = stmt;
+      }
+      nStart = nEnd;
+    }
+  }
+  if (!hasTailAfter) return null;
   if (!/(?:^|;\s*)return\b/.test(lastAfter) && !/[A-Za-z_]\w*\s*\(/.test(lastAfter)) return null;
   const lead = code.indexOf(tr);
   const spStmt = tr.slice(spStmtLo, spStmtHi);
   const stripped = code.slice(0, lead + spStmtLo) + code.slice(lead + spStmtHi);
-  return { c: spC, stripped, stmtIdx: spStmtIdx, spStmt };
+  return { c: spC, stripped, stmtIdx: spStmtIdx, spStmt, consumedNext: twoLine };
 }
 
 function reinsertInlineSpStmt(code, stmtIdx, spStmt) {
@@ -1381,7 +1445,10 @@ function computeConstantFrameDeltas(recs, bodyIndent, endsWithReturn, spName, sp
     const rm = spRe.restoreReg.exec(r.code);
     if (rm && (rm[1] === 'x29' || fpAliasNames.has(rm[1])) && endsWithReturn(i)) continue;
     if (spRe.mut.test(r.code.replace(spRe.deref, ' ')) && !spRe.adj.test(r.code)) {
-      if (!matchInlineSpEpilogue(r.code, -1, spName, spRe)) bail();
+      const nextCode = i + 1 < recs.length ? recs[i + 1].code : null;
+      const inl = matchInlineSpEpilogue(r.code, -1, spName, spRe, nextCode);
+      if (!inl) bail();
+      if (inl.consumedNext) i++;
     }
   }
   if (!subIndices.length) {
@@ -1472,11 +1539,6 @@ function computeConstantFrameDeltas(recs, bodyIndent, endsWithReturn, spName, sp
         r._frameAdjust = true;
         continue;
       }
-      if (spRe.mut.test(r.code.replace(spRe.deref, ' ')) && !spRe.adj.test(r.code)) {
-        const inl = matchInlineSpEpilogue(r.code, curD, spName, spRe);
-        if (!inl) bail();
-        if (inlineSpStrips) inlineSpStrips.set(r, inl);
-      }
       const rm = spRe.restoreReg.exec(r.code);
       if (rm) {
         if (!fpDelta.has(rm[1]) || !endsWithReturn(i)) bail();
@@ -1484,6 +1546,18 @@ function computeConstantFrameDeltas(recs, bodyIndent, endsWithReturn, spName, sp
         curD = fpDelta.get(rm[1]);
         r._frameAdjust = true;
         continue;
+      }
+      if (spRe.mut.test(r.code.replace(spRe.deref, ' ')) && !spRe.adj.test(r.code)) {
+        const nextCode = i + 1 < recs.length ? recs[i + 1].code : null;
+        const inl = matchInlineSpEpilogue(r.code, curD, spName, spRe, nextCode);
+        if (!inl) bail();
+        if (inlineSpStrips) inlineSpStrips.set(r, inl);
+        if (inl.consumedNext) {
+          delta.set(r, curD);
+          delta.set(recs[i + 1], curD);
+          i++;
+          continue;
+        }
       }
       const fm = spRe.fpDef.exec(r.code);
       if (fm && (fm[1] === 'x29' || fpAliasNames.has(fm[1])) && !fpDelta.has(fm[1])) {
@@ -2112,7 +2186,7 @@ function run(body, bodyIndent, opts = null) {
   const recs = body.filter((r, i) => !r.blank && !r.removed && i !== frameAt && i !== spAt);
   if (recs.some((r) => r.code.includes('__hex_stack_frame'))) return null;
   const declStmtRe = /^(?:(?:const|unsigned|signed|struct|static|register|volatile)\s+)*(?:uint(?:8|16|32|64|128)(?:_t)?|int(?:8|16|32|64)(?:_t)?|__int(?:8|16|32|64)|uintptr_t|intptr_t|size_t|ssize_t|char|short|int|long|float|double|bool|_Bool|void)\b(?:\s+\*+|\s+[A-Za-z_])/;
-  const isDecl = (r) => r.indent === bodyIndent && (r.kind === 'decl' || (!r.kind && declStmtRe.test(r.code))) && !r.code.includes('*(') && !(r.code.includes(spName) && spRe.word.test(r.code));
+  const isDecl = (r) => r.indent === bodyIndent && (r.kind === 'decl' || ((!r.kind || r.kind === 'stmt') && declStmtRe.test(r.code))) && !r.code.includes('*(') && !(r.code.includes(spName) && spRe.word.test(r.code));
   const { fpAliasNames, calleeSavedAliases } = collectRegCommentAliases(recs, isDecl);
   const isCalleeSaved = (name) => CALLEE_SAVED_RE.test(name) || calleeSavedAliases.has(name);
   const hasUnstructured = recs.some((r) => /^[A-Za-z_]\w*:$|^goto\b|\bswitch\s*\(|^case\b/.test(r.code));
@@ -2126,7 +2200,7 @@ function run(body, bodyIndent, opts = null) {
       if (/^[A-Za-z_]\w*:$|^case\b|^default:|^goto\b/.test(n.code)) return false;
       if (n.code.includes(spName) && spRe.word.test(n.code) && !spRe.reload.test(n.code) && !spRe.pop.test(n.code)) return false;
       if (/(?:^|;\s*)return\b/.test(n.code)) return true;
-      if (/[{}]/.test(n.code)) return false;
+      if (/[{}]/.test(n.code) && !isInlineScopedStmt(n.code)) return false;
     }
     return ind === bodyIndent;
   };
@@ -2189,9 +2263,14 @@ function run(body, bodyIndent, opts = null) {
           }
         }
         if (spRe.mut.test(r.code.replace(spRe.deref, ' ')) && !spRe.adj.test(r.code)) {
-          const inl = matchInlineSpEpilogue(r.code, D, spName, spRe);
+          const nextCode = i + 1 < recs.length ? recs[i + 1].code : null;
+          const inl = matchInlineSpEpilogue(r.code, D, spName, spRe, nextCode);
           if (!inl) bail();
           inlineSpStrips.set(r, inl);
+          if (inl.consumedNext) {
+            delta.set(recs[i + 1], D);
+            i++;
+          }
           continue;
         }
         const sm = spRe.saveReg.exec(r.code);
@@ -2360,6 +2439,7 @@ function run(body, bodyIndent, opts = null) {
         while ((m = b.addr.exec(rest)) !== null) {
           if (b.fp && r === b.fp.def) continue;
           if (b.fp && b.restore.test(r.code)) continue;
+          if (b.fp && inlineSpStrips.has(r) && /^\s*=(?!=)/.test(rest.slice(m.index + m[0].length))) continue;
           if (b.fp && b.entrySave.test(r.code)) continue;
           if (!b.fp && fpDefs.has(r)) continue;
           const c = sumOffsetChain(m[1]);
@@ -3334,6 +3414,7 @@ function run(body, bodyIndent, opts = null) {
           const amStart = tail[tail.length - 2];
           const fullStr = tail[tail.length - 1];
           const amEnd = amStart + allMatch.length;
+          if (b.fp && inlineSpStrips.has(r) && /^\s*=(?!=)/.test(fullStr.slice(amEnd))) return allMatch;
           const c = sumOffsetChain(chain);
           const key = b.fp ? b.fp.key + c : c - delta.get(r);
           for (const sr of subRegions) {
@@ -3391,7 +3472,14 @@ function run(body, bodyIndent, opts = null) {
     for (const x of recs) {
       if (x === fp.def || isDecl(x) || x.removed) continue;
       if (!x.code.includes(name) || !wRe.test(x.code)) continue;
-      if (!rRe.test(x.code) && !sRe.test(x.code)) return false;
+      if (!rRe.test(x.code) && !sRe.test(x.code)) {
+        if (inlineSpStrips.has(x)) {
+          const allLhs = [...x.code.matchAll(new RegExp(String.raw`\b${name}\b`, 'g'))]
+            .every((mm) => /^\s*=(?!=)/.test(x.code.slice(mm.index + mm[0].length)));
+          if (allLhs) continue;
+        }
+        return false;
+      }
     }
     return true;
   };

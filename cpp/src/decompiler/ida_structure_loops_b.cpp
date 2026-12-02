@@ -453,6 +453,38 @@ static bool is_decl_ptr_or_float_var(const StructCtx& ctx, const WorkRec* rs, ui
   return false;
 }
 
+static bool is_decl_32bit_int_var(const WorkRec* rs, uint32_t n, Str var) {
+  for (uint32_t i = 0u; i < n; ++i) {
+    if (rs[i].blank) continue;
+    Str c = rs[i].code;
+    if (is_ctrl_kw_line(c)) break;
+    if (!is_simple_decl_code(c)) continue;
+    if (c.find_c("*") >= 0 || c.find_c("[") >= 0) continue;
+    if (!line_has_ident_token(c, var)) continue;
+    if (starts_with_kw(c, "uint32_t") || starts_with_kw(c, "uint32") ||
+        starts_with_kw(c, "int32_t") || starts_with_kw(c, "int32") ||
+        starts_with_kw(c, "int") || c.starts_with_c("unsigned int ")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool is_u32_zero_ext_init_before(const WorkRec* rs, uint32_t idx, Str var) {
+  if (idx == 0u || var.empty()) return false;
+  int32_t p = static_cast<int32_t>(idx) - 1;
+  while (p >= 0 && rs[p].blank) --p;
+  if (p < 0) return false;
+  Str c = rs[p].code.trim();
+  if (c.n <= var.n || !c.slice(0u, var.n).eq(var)) return false;
+  uint32_t q = var.n;
+  while (q < c.n && is_ws(c.p[q])) ++q;
+  if (q >= c.n || c.p[q] != '=' || (q + 1u < c.n && c.p[q + 1u] == '=')) return false;
+  ++q;
+  while (q < c.n && is_ws(c.p[q])) ++q;
+  return c.slice(q, c.n).starts_with_c("(uint32_t)");
+}
+
 // Parse single-var integer comparison: `<ctrl_expr> <op> <int_const>`
 // Returns op code: 0=invalid, 1=(==), 2=(!=), 3=(>), 4=(>=), 5=(<), 6=(<=)
 static uint8_t parse_scalar_int_cmp(
@@ -1634,7 +1666,7 @@ bool pass_inline_return_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
     uint32_t ep_len = 0u;
     uint32_t non_restore = 0u;
     while (nxt < rs.len && ep_len < 8u) {
-      if (rs[nxt].blank) { ++nxt; continue; }
+      if (rs[nxt].blank || is_label_code(rs[nxt].code)) { ++nxt; continue; }
       const WorkRec& nr = rs[nxt];
       if (nr.has_lits) break;
       if (is_simple_return_line(nr.code)) break;
@@ -1653,10 +1685,10 @@ bool pass_inline_return_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
       }
       break;
     }
-    while (nxt < rs.len && rs[nxt].blank) ++nxt;
+    while (nxt < rs.len && (rs[nxt].blank || is_label_code(rs[nxt].code))) ++nxt;
     if (nxt < rs.len) {
       const WorkRec& nr = rs[nxt];
-      if (!nr.has_lits && nr.code.n <= 72u && is_simple_return_line(nr.code)) {
+      if (!nr.has_lits && nr.code.n <= 240u && is_simple_return_line(nr.code)) {
         RetTarget rt;
         rt.label = lb;
         for (uint32_t e = 0u; e < ep_len; ++e) rt.codes[rt.count++] = epilogue[e];
@@ -1728,6 +1760,14 @@ bool pass_inline_return_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
             changed = true;
             continue;
           }
+        }
+        if (rt && rt->count >= 2u) {
+          out.push(ctx.arena, clone_rec_code(r, cprefix.trim()));
+          for (uint32_t c = 0u; c < rt->count; ++c) {
+            out.push(ctx.arena, make_synth_rec(r.orig_idx, static_cast<uint8_t>(r.indent + 1u), rt->codes[c], -1, HEX_STRUCT_KIND_STMT, false));
+          }
+          changed = true;
+          continue;
         }
       }
       Str gl;
@@ -2535,12 +2575,13 @@ bool pass_if_chain_to_switch(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
     int64_t val = 0LL;
   };
 
-  auto try_match_chain = [&](uint32_t start, uint32_t limit, uint8_t ind, bool wrapped,
+  auto try_match_chain = [&](uint32_t start, uint32_t limit, uint8_t ind, bool wrapped, uint32_t entry_idx,
                              Str outer_base, int64_t outer_val, uint8_t outer_cast_kind, bool outer_has_u32_init,
                              Str* out_ctrl, AVec<CaseArm>& out_cases, Str* out_default, uint32_t* out_end) -> bool {
     Str ctrl_expr;
     Str base_var = outer_base;
     uint8_t eq_cast_kind = 0u;
+    bool var_is_u32_safe = outer_has_u32_init;
     AVec<RangeGuard> rguards;
     Str range_stmt;
     uint32_t k = start;
@@ -2577,15 +2618,30 @@ bool pass_if_chain_to_switch(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
       uint8_t opk = parse_scalar_int_cmp(cond, &ce, &bv, &ckind, &val);
       if (opk == 0u || opk == 2u) break;
       if (is_decl_ptr_or_float_var(ctx, rs.data, rs.len, bv)) break;
-      if (base_var.empty()) base_var = bv;
-      else if (!base_var.eq(bv)) break;
+      if (base_var.empty()) {
+        base_var = bv;
+        if (!var_is_u32_safe) {
+          var_is_u32_safe = is_u32_zero_ext_init_before(rs.data, entry_idx, bv) ||
+                            is_decl_32bit_int_var(rs.data, rs.len, bv);
+        }
+      } else if (!base_var.eq(bv)) {
+        break;
+      }
 
       if (opk == 1u) {
         if (ctrl_expr.empty()) {
           ctrl_expr = ce;
           eq_cast_kind = ckind;
         } else if (!ctrl_expr.eq(ce)) {
-          break;
+          if (var_is_u32_safe &&
+              ((eq_cast_kind == 0u && ckind == 2u) || (eq_cast_kind == 2u && ckind == 0u))) {
+            if (ckind == 2u) {
+              ctrl_expr = ce;
+              eq_cast_kind = 2u;
+            }
+          } else {
+            break;
+          }
         }
         bool dup = (wrapped && val == outer_val);
         for (uint32_t c = 0u; !dup && c < out_cases.len; ++c) {
@@ -2611,7 +2667,9 @@ bool pass_if_chain_to_switch(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
     if (out_cases.len < min_cases || ctrl_expr.empty()) return false;
     if (wrapped) {
       const bool exact_width_match = (outer_cast_kind == eq_cast_kind);
-      const bool u32_init_ok = (outer_cast_kind == 0u && outer_has_u32_init && eq_cast_kind == 2u);
+      const bool u32_init_ok = var_is_u32_safe &&
+                               ((outer_cast_kind == 0u && eq_cast_kind == 2u) ||
+                                (outer_cast_kind == 2u && eq_cast_kind == 0u));
       if (!exact_width_match && !u32_init_ok) return false;
     }
 
@@ -2657,19 +2715,12 @@ bool pass_if_chain_to_switch(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
             while (after_close < rs.len && rs[after_close].blank) ++after_close;
             if (rs[uclose].code.eq_c("}") &&
                 (after_close >= rs.len || !starts_with_kw(rs[after_close].code, "else"))) {
-              bool has_u32_init = false;
-              if (ock == 0u && i > 0u) {
-                int32_t p = static_cast<int32_t>(i) - 1;
-                while (p >= 0 && rs[p].blank) --p;
-                if (p >= 0 && rs[p].code.n > obv.n && rs[p].code.slice(0u, obv.n).eq(obv) &&
-                    rs[p].code.find_c("= (uint32_t)") >= 0) {
-                  has_u32_init = true;
-                }
-              }
+              bool has_u32_init = is_u32_zero_ext_init_before(rs.data, i, obv) ||
+                                  is_decl_32bit_int_var(rs.data, rs.len, obv);
               Str ctrl_expr, def_stmt;
               AVec<CaseArm> cases;
               uint32_t end_k = 0u;
-              if (try_match_chain(i + 1u, uclose, static_cast<uint8_t>(ind + 1u), true,
+              if (try_match_chain(i + 1u, uclose, static_cast<uint8_t>(ind + 1u), true, i,
                                   obv, oval, ock, has_u32_init, &ctrl_expr, cases, &def_stmt, &end_k)) {
                 out.reserve(ctx.arena, rs.len + cases.len + 4u);
                 for (uint32_t t = 0u; t < i; ++t) out.push(ctx.arena, rs[t]);
@@ -2714,7 +2765,7 @@ bool pass_if_chain_to_switch(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
     Str ctrl_expr, def_stmt;
     AVec<CaseArm> cases;
     uint32_t end_k = 0u;
-    if (try_match_chain(i, rs.len, ind, false, {nullptr, 0u}, 0LL, 0u, false, &ctrl_expr, cases, &def_stmt, &end_k)) {
+    if (try_match_chain(i, rs.len, ind, false, i, {nullptr, 0u}, 0LL, 0u, false, &ctrl_expr, cases, &def_stmt, &end_k)) {
       out.reserve(ctx.arena, rs.len + cases.len + 4u);
       for (uint32_t t = 0u; t < i; ++t) out.push(ctx.arena, rs[t]);
       StrBuf sh;

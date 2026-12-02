@@ -2043,7 +2043,7 @@ void TidyCtx::run_pass2_and_emit() {
           if ((rec_flags[ck] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
           if (rec_indent[ck] < r_indent ||
               (rec_indent[ck] == r_indent && rec_code[ck].n > 0u && rec_code[ck].p[0] == '}')) break;
-          if (rec_indent[ck] != r_indent + 1u) continue;
+          if (rec_indent[ck] != r_indent && rec_indent[ck] != r_indent + 1u) continue;
           Str cc = rec_code[ck];
           if (cc.starts_with_c("case") && cc.n > 5u && is_ws(cc.p[4])) {
             int32_t colon = cc.find_char(':');

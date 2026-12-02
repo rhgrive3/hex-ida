@@ -3433,7 +3433,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
   if (isObjcContext) {
     preText = resolveObjcIvarGlobals(preText, symbolFor);
   }
-  const isGeneral = preText.includes('/* arguments unknown */') || preText.includes('__hex_global_') || preText.includes('static uint64 global_') || (typeof symbolFor === 'function' && preText.includes('uint64 x0 = '));
+  const isGeneral = preText.includes('/* arguments unknown */') || preText.includes('__hex_global_') || preText.includes('static uint64 global_') || preText.includes('static inline __HEX_UNUSED ') || (typeof symbolFor === 'function' && preText.includes('uint64 x0 = '));
   if (!isGeneral) {
     let earlyOut = preText;
     if (allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+['))) {
@@ -3649,7 +3649,25 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
   };
   const HEX_UNUSED_GUARD_RE = /#ifndef __HEX_UNUSED\n#if defined\(__GNUC__\) \|\| defined\(__clang__\)\n#define __HEX_UNUSED __attribute__\(\(unused\)\)\n#else\n#define __HEX_UNUSED\n#endif\n#endif\n?/g;
   const HEX_ANY_ARGS_GUARD_RE = /#ifndef __HEX_ANY_ARGS\n#if defined\(__STDC_VERSION__\) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS \.\.\.\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\n?/g;
-  const HEX_INLINE_HELPER_LINE_RE = /^static inline (?:__HEX_UNUSED\s+)?(?:float|double|uint32_t|uint64_t|int32_t|int64_t|uint64|int)\s+(__hex_[A-Za-z0-9_]+)\s*\(/;
+  const HEX_INLINE_HELPER_LINE_RE = /^static inline (?:__HEX_UNUSED\s+)?(?:float|double|uint128|uint32_t|uint64_t|int32_t|int64_t|uint64|int)\s+(__hex_[A-Za-z0-9_]+)\s*\(/;
+  const HEX_CLEAN_INLINE_HELPER_DEFS = Object.freeze(new Map([
+    ['__hex_vadd', 'static inline __HEX_UNUSED uint128 __hex_vadd(uint128 a, uint128 b, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (((a >> s) + (b >> s)) & m) << s; } return r; }'],
+    ['__hex_vsub', 'static inline __HEX_UNUSED uint128 __hex_vsub(uint128 a, uint128 b, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (((a >> s) - (b >> s)) & m) << s; } return r; }'],
+    ['__hex_vmul', 'static inline __HEX_UNUSED uint128 __hex_vmul(uint128 a, uint128 b, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (((a >> s) * (b >> s)) & m) << s; } return r; }'],
+    ['__hex_vmla', 'static inline __HEX_UNUSED uint128 __hex_vmla(uint128 c, uint128 a, uint128 b, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (((c >> s) + (a >> s) * (b >> s)) & m) << s; } return r; }'],
+    ['__hex_vmls', 'static inline __HEX_UNUSED uint128 __hex_vmls(uint128 c, uint128 a, uint128 b, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (((c >> s) - (a >> s) * (b >> s)) & m) << s; } return r; }'],
+    ['__hex_vshl', 'static inline __HEX_UNUSED uint128 __hex_vshl(uint128 a, int sh, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (((a >> s) << sh) & m) << s; } return r; }'],
+    ['__hex_vshr_u', 'static inline __HEX_UNUSED uint128 __hex_vshr_u(uint128 a, int sh, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; uint128 v = sh >= w ? 0 : (((a >> s) & m) >> sh); r |= v << s; } return r; }'],
+    ['__hex_vshr_s', 'static inline __HEX_UNUSED uint128 __hex_vshr_s(uint128 a, int sh, int n, int w) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; uint64_t u = (a >> s) & m; int64_t sv = u << (64 - w); if (w < 64) sv >>= (64 - w); uint128 v = sh >= w ? (sv < 0 ? m : 0ULL) : ((sv >> sh) & m); r |= v << s; } return r; }'],
+    ['__hex_vaddv', 'static inline __HEX_UNUSED uint32_t __hex_vaddv(uint128 a, int n, int w) { uint64_t r = 0, m = (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { uint64_t u = a >> (k * w); r = (r + (u & m)) & m; } return r; }'],
+    ['__hex_vaddlv', 'static inline __HEX_UNUSED uint64_t __hex_vaddlv(uint128 a, int n, int w) { uint64_t r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { uint64_t u = a >> (k * w); r += u & m; } return r; }'],
+    ['__hex_vminmaxv', 'static inline __HEX_UNUSED uint32_t __hex_vminmaxv(uint128 a, int n, int w, int uns, int is_min) { uint64_t m = (1ULL << w) - 1ULL, acc = a & m; for (int k = 1; k < n; ++k) { uint64_t u = (a >> (k * w)) & m; int take; if (uns) { take = is_min ? (u < acc) : (u > acc); } else { int64_t sa = acc << (64 - w), su = u << (64 - w); sa >>= (64 - w); su >>= (64 - w); take = is_min ? (su < sa) : (su > sa); } if (take) acc = u; } return acc; }'],
+    ['__hex_vabsneg', 'static inline __HEX_UNUSED uint128 __hex_vabsneg(uint128 a, int n, int w, int is_neg) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; uint64_t u = (a >> s) & m; int64_t sv = u << (64 - w); if (w < 64) sv >>= (64 - w); uint128 res = (is_neg || sv < 0) ? ((0ULL - u) & m) : u; r |= res << s; } return r; }'],
+    ['__hex_vcmp', 'static inline __HEX_UNUSED uint128 __hex_vcmp(uint128 a, uint128 b, int n, int w, int mode) { uint128 r = 0, m128 = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; uint64_t m = m128; for (int k = 0; k < n; ++k) { int s = k * w; uint64_t ua = (a >> s) & m, ub = (b >> s) & m; int64_t sa = ua << (64 - w), sb = ub << (64 - w); if (w < 64) { sa >>= (64 - w); sb >>= (64 - w); } int hit = mode == 0 ? (ua == ub) : mode == 1 ? (sa > sb) : mode == 2 ? (sa >= sb) : mode == 3 ? (ua > ub) : mode == 4 ? (ua >= ub) : mode == 5 ? ((ua & ub) != 0) : mode == 6 ? (sa < 0) : (sa <= 0); if (hit) r |= m128 << s; } return r; }'],
+    ['__hex_vminmax', 'static inline __HEX_UNUSED uint128 __hex_vminmax(uint128 a, uint128 b, int n, int w, int uns, int is_min) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; uint64_t ua = (a >> s) & m, ub = (b >> s) & m; int take; if (uns) { take = is_min ? (ua < ub) : (ua > ub); } else { int64_t sa = ua << (64 - w), sb = ub << (64 - w); if (w < 64) { sa >>= (64 - w); sb >>= (64 - w); } take = is_min ? (sa < sb) : (sa > sb); } uint128 pick = take ? ua : ub; r |= pick << s; } return r; }'],
+    ['__hex_vdup', 'static inline __HEX_UNUSED uint128 __hex_vdup(uint64_t el, int n, int w) { uint128 r = 0, v = el & (w == 64 ? ~0ULL : (1ULL << w) - 1ULL); for (int k = 0; k < n; ++k) r |= v << (k * w); return r; }'],
+    ['__hex_vxtn', 'static inline __HEX_UNUSED uint128 __hex_vxtn(uint128 dst, uint128 src, int n, int w, int hi) { uint128 r = hi ? (dst & ~0ULL) : 0, m = (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) r |= ((src >> (k * w * 2)) & m) << ((hi ? 64 : 0) + k * w); return r; }'],
+  ]));
   const dedupeHexPreambleBlocks = (codeStr) => {
     let seenUnused = false;
     let seenAnyArgs = false;
@@ -3663,15 +3681,39 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       seenAnyArgs = true;
       return m;
     });
+    // Split multiple single-line static inline __hex_* helpers emitted on the same line
+    res = res.replace(/\}\s+(?=static inline (?:__HEX_UNUSED\s+)?(?:float|double|uint128|uint32_t|uint64_t|int32_t|int64_t|uint64|int)\s+__hex_)/g, '}\n');
+    const lines = res.split('\n');
+    const nonHelperLines = [];
+    const helperLineNames = new Array(lines.length).fill(null);
+    for (let i = 0; i < lines.length; i += 1) {
+      const m = lines[i].match(HEX_INLINE_HELPER_LINE_RE);
+      if (m) {
+        helperLineNames[i] = m[1];
+      } else {
+        nonHelperLines.push(lines[i]);
+      }
+    }
+    const bodyRefSource = nonHelperLines.join('\n');
     const seenInlineFns = new Set();
-    res = res.split('\n').filter((line) => {
-      const m = line.match(HEX_INLINE_HELPER_LINE_RE);
-      if (!m) return true;
-      if (seenInlineFns.has(m[1])) return false;
-      seenInlineFns.add(m[1]);
-      return true;
-    }).join('\n');
-    return res;
+    const keptLines = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      const fnName = helperLineNames[i];
+      if (!fnName) {
+        keptLines.push(lines[i]);
+        continue;
+      }
+      if (seenInlineFns.has(fnName)) continue;
+      const isZeroCastFpBitcast = fnName === '__hex_u32_to_f32'
+        || fnName === '__hex_u64_to_f64'
+        || fnName === '__hex_f32_to_u32'
+        || fnName === '__hex_f64_to_u64';
+      if (!isZeroCastFpBitcast && !new RegExp(`\\b${fnName}\\b`).test(bodyRefSource)) continue;
+      seenInlineFns.add(fnName);
+      const cleanDef = HEX_CLEAN_INLINE_HELPER_DEFS.get(fnName);
+      keptLines.push(cleanDef || lines[i]);
+    }
+    return keptLines.join('\n');
   };
   let seenHexUnusedGuard = out.includes('#ifndef __HEX_UNUSED');
   let seenHexAnyArgsGuard = out.includes('#ifndef __HEX_ANY_ARGS');
@@ -4776,7 +4818,196 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     }
   }
 
-  // Prune unreferenced `#define global_XXXX ((uintptr_t)&...)` prelude macros when unused anywhere in the TU
+  // 2c. Promote uniform-access static global buffers (100% aligned uint32_t or uint64 accesses, no escapes) to typed arrays
+  if (out.includes('__hex_global_')) {
+    const bodyStartIdx = out.indexOf('\n{\n');
+    if (bodyStartIdx >= 0) {
+      const parseIntConst = (rawTok) => {
+        const cleaned = rawTok.trim().replace(/[uUlL]+$/, '');
+        if (/^0[xX][0-9A-Fa-f]+$/.test(cleaned)) return Number.parseInt(cleaned, 16);
+        if (/^\d+$/.test(cleaned)) return Number.parseInt(cleaned, 10);
+        return NaN;
+      };
+      const parseScaledOffset = (rawOff, stride, maxElems) => {
+        const s = rawOff.trim();
+        const cVal = parseIntConst(s);
+        if (Number.isSafeInteger(cVal) && cVal >= 0 && (cVal % stride) === 0) {
+          const idx = cVal / stride;
+          if (idx >= 0 && idx < maxElems) return String(idx);
+          return null;
+        }
+        const mulLeft = new RegExp(`^${stride}[uUlL]*\\s*\\*\\s*([A-Za-z_][A-Za-z0-9_]*|\\([^()]+\\))$`).exec(s);
+        if (mulLeft) return mulLeft[1];
+        const mulRight = new RegExp(`^([A-Za-z_][A-Za-z0-9_]*|\\([^()]+\\))\\s*\\*\\s*${stride}[uUlL]*$`).exec(s);
+        if (mulRight) return mulRight[1];
+        const shAmt = stride === 4 ? 2 : 3;
+        const shMatch = new RegExp(`^([A-Za-z_][A-Za-z0-9_]*|\\([^()]+\\))\\s*<<\\s*${shAmt}[uUlL]*$`).exec(s);
+        if (shMatch) return shMatch[1];
+        return null;
+      };
+      const uniformBufDeclRe = /^static\s+(?:(_Alignas\(\d+\))\s+)?(uint8_t|uint64)\s+__hex_global_([0-9A-Fa-f]+)_buf\[(\d+)\]\s*=\s*\{([^\n}]*)\};$/gm;
+      const declMatches = [];
+      let um;
+      while ((um = uniformBufDeclRe.exec(out)) !== null) {
+        declMatches.push({
+          full: um[0],
+          alignSpec: um[1] || '',
+          elemType: um[2],
+          hex: um[3],
+          count: Number(um[4]),
+          initRaw: um[5].trim(),
+        });
+      }
+      for (const dm of declMatches) {
+        const { full, alignSpec, elemType, hex, count, initRaw } = dm;
+        const macroLineRe = new RegExp(`^#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'm');
+        if (!macroLineRe.test(out)) continue;
+        // Skip clustered buffers that have multiple global aliases referencing the same backing buffer
+        const bufRefCount = (out.match(new RegExp(`\\b__hex_global_${hex}_buf\\b`, 'g')) || []).length;
+        if (bufRefCount !== 2) continue;
+        const curBodyStart = out.indexOf('\n{\n');
+        if (curBodyStart < 0) break;
+        const preText = out.slice(0, curBodyStart);
+        let bodyText = out.slice(curBodyStart);
+        const totalUses = (bodyText.match(new RegExp(`\\bglobal_${hex}\\b`, 'g')) || []).length;
+        if (totalUses === 0) continue;
+
+        // Preserve read-only globals that are written to (e.g. legacy rodata-write byte-array tests)
+        let gAddr = 0n;
+        try { gAddr = BigInt(`0x${hex}`); } catch { continue; }
+        let isRoSec = false;
+        if (elfInfoShared) {
+          for (const sec of elfInfoShared.secs) {
+            if (sec.size > 0n && sec.addr > 0n && gAddr >= sec.addr && gAddr < sec.addr + sec.size) {
+              isRoSec = (sec.flags & 0x1n) === 0n && (sec.flags & 0x4n) === 0n;
+              break;
+            }
+          }
+        } else if (Array.isArray(sections)) {
+          for (const sec of sections) {
+            if (!sec) continue;
+            let st, sz;
+            try { st = BigInt(sec.address ?? sec.vmAddr ?? sec.addr ?? 0); sz = BigInt(sec.size ?? 0); } catch { continue; }
+            if (sz > 0n && gAddr >= st && gAddr < st + sz) {
+              isRoSec = sec.writable === false || sec.isWritable === false || String(sec.name ?? '').startsWith('.rodata');
+              break;
+            }
+          }
+        }
+        const isRoWritten = isRoSec
+          && (
+            new RegExp(`\\bglobal_${hex}\\b\\s*=(?!=)`).test(bodyText)
+            || new RegExp(`\\*[^;\n]*&\\s*global_${hex}\\b[^;\n]*=(?!=)`).test(bodyText)
+          );
+        if (isRoWritten) continue;
+
+        // Match direct typed dereferences: *(uint32_t *)&global_HEX, *(uint32_t *)(&global_HEX + off), etc.
+        const derefRe = new RegExp(
+          `\\*\\s*\\(\\s*(uint32_t|uint64_t|uint64)\\s*\\*\\s*\\)\\s*(?:\\(\\s*(?:(\\(\\s*(?:uintptr_t|uint64|uint64_t|(?:const\\s+)?(?:uint8_t|char)\\s*\\*)\\s*\\)\\s*))?&\\s*global_${hex}\\b(?:\\s*\\+\\s*([^);,]+?))?\\s*\\)|(?:(\\(\\s*(?:uintptr_t|uint64|uint64_t|(?:const\\s+)?(?:uint8_t|char)\\s*\\*)\\s*\\)\\s*))?&\\s*global_${hex}\\b)`,
+          'g',
+        );
+        const matches = [];
+        let targetType = null;
+        let uniformOk = true;
+        let m;
+        while ((m = derefRe.exec(bodyText)) !== null) {
+          const castTy = m[1];
+          const normWidth = castTy === 'uint32_t' ? 4 : 8;
+          if (targetType === null) {
+            targetType = castTy;
+          } else {
+            const prevWidth = targetType === 'uint32_t' ? 4 : 8;
+            if (prevWidth !== normWidth) {
+              uniformOk = false;
+              break;
+            }
+          }
+          const hasByteCast = Boolean(m[2] || m[4]);
+          const rawOff = m[3] ? m[3].trim() : null;
+          matches.push({ start: m.index, end: m.index + m[0].length, castTy, hasByteCast, rawOff });
+        }
+        if (!uniformOk || matches.length !== totalUses || !targetType) continue;
+
+        const stride = targetType === 'uint32_t' ? 4 : 8;
+        const totalBytes = elemType === 'uint8_t' ? count : count * 8;
+        if (totalBytes <= 0 || (totalBytes % stride) !== 0) continue;
+        const newCount = totalBytes / stride;
+
+        // Validate and compute element index for every match
+        const replacements = [];
+        for (const mt of matches) {
+          if (mt.rawOff === null) {
+            replacements.push({ start: mt.start, end: mt.end, text: `global_${hex}[0]` });
+          } else if (elemType === 'uint8_t' || mt.hasByteCast) {
+            const idxExpr = parseScaledOffset(mt.rawOff, stride, newCount);
+            if (idxExpr === null) { uniformOk = false; break; }
+            replacements.push({ start: mt.start, end: mt.end, text: `global_${hex}[${idxExpr}]` });
+          } else if (elemType === 'uint64' && stride === 8) {
+            const cVal = parseIntConst(mt.rawOff);
+            if (Number.isSafeInteger(cVal) && cVal >= 0 && cVal < newCount) {
+              replacements.push({ start: mt.start, end: mt.end, text: `global_${hex}[${cVal}]` });
+            } else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(mt.rawOff)) {
+              replacements.push({ start: mt.start, end: mt.end, text: `global_${hex}[${mt.rawOff}]` });
+            } else {
+              uniformOk = false;
+              break;
+            }
+          } else {
+            uniformOk = false;
+            break;
+          }
+        }
+        if (!uniformOk) continue;
+
+        // Convert initializer bytes/words into target typed-array initializer
+        let newInit = null;
+        if (/^0+$/.test(initRaw)) {
+          newInit = '0';
+        } else if (elemType === 'uint8_t') {
+          const byteParts = initRaw.split(',').map((p) => p.trim()).filter(Boolean);
+          if (byteParts.length === 0 || byteParts.length > totalBytes) continue;
+          const rawBuf = new Uint8Array(totalBytes);
+          let bytesOk = true;
+          for (let bi = 0; bi < byteParts.length; bi += 1) {
+            const bv = parseIntConst(byteParts[bi]);
+            if (!Number.isSafeInteger(bv) || bv < 0 || bv > 255) { bytesOk = false; break; }
+            rawBuf[bi] = bv;
+          }
+          if (!bytesOk) continue;
+          const dv = new DataView(rawBuf.buffer);
+          const elemLits = new Array(newCount);
+          for (let ei = 0; ei < newCount; ei += 1) {
+            if (stride === 4) {
+              const v = dv.getUint32(ei * 4, true);
+              elemLits[ei] = v === 0 ? '0U' : `0x${v.toString(16)}U`;
+            } else {
+              const v = dv.getBigUint64(ei * 8, true);
+              elemLits[ei] = v === 0n ? '0ULL' : `0x${v.toString(16)}ULL`;
+            }
+          }
+          newInit = ` ${elemLits.join(', ')} `;
+        } else if (elemType === 'uint64' && stride === 8) {
+          newInit = ` ${initRaw} `;
+        } else {
+          continue;
+        }
+
+        const alignPrefix = alignSpec ? `${alignSpec} ` : '';
+        const newDecl = `static ${alignPrefix}${targetType} __hex_global_${hex}_buf[${newCount}] = {${newInit}};`;
+        let newPre = preText.replace(full, () => newDecl);
+        newPre = newPre.replace(macroLineRe, () => `#define global_${hex} __hex_global_${hex}_buf`);
+        // Rewrite body accesses back-to-front so offsets remain valid
+        for (let ri = replacements.length - 1; ri >= 0; ri -= 1) {
+          const rep = replacements[ri];
+          bodyText = bodyText.slice(0, rep.start) + rep.text + bodyText.slice(rep.end);
+        }
+        out = newPre + bodyText;
+        changed = true;
+      }
+    }
+  }
+
+    // Prune unreferenced `#define global_XXXX ((uintptr_t)&...)` prelude macros when unused anywhere in the TU
   if (out.includes('#define global_')) {
     const undefCandRe = /^#define\s+(global_[0-9A-Fa-f]+)\s+\(\((?:uint64\)\(\()?uintptr_t\)&[^\n]+$/gm;
     const toRemove = [];
@@ -4804,6 +5035,14 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     headers.add('<stdbool.h>');
     headers.add('<stddef.h>');
     changed = true;
+  }
+
+  if (out.includes('static inline ') || out.includes('#ifndef __HEX_')) {
+    const deduped = dedupeHexPreambleBlocks(out);
+    if (deduped !== out) {
+      out = deduped;
+      changed = true;
+    }
   }
 
   if (!changed) {
@@ -4976,7 +5215,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       out = outLinesForH.join('\n');
     }
   }
-  if (inlinedHelpers.length > 0 || out.includes('#ifndef __HEX_') || out.includes('__hex_u32_to_f32')) {
+  if (inlinedHelpers.length > 0 || out.includes('#ifndef __HEX_') || out.includes('__hex_u32_to_f32') || out.includes('static inline ')) {
     out = dedupeHexPreambleBlocks(out);
   }
   let finalText = prefix + out;
@@ -4999,7 +5238,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       // Skip string literal #defines (already inlined) and extern symbols
       if (new RegExp(`^#define\\s+global_${hex}\\s+\\("`, 'm').test(finalText)) continue;
       // Only rename globals that have a self-contained static or #define declaration in this unit
-      const hasLocalDecl = new RegExp(`^(?:static\\s+[^;]*\\bglobal_${hex}\\b|#define\\s+global_${hex}\\s+\\([^\n]*__hex_global_)`, 'm').test(finalText);
+      const hasLocalDecl = new RegExp(`^(?:static\\s+[^;]*\\bglobal_${hex}\\b|#define\\s+global_${hex}\\s+\\(?[^\n]*__hex_global_)`, 'm').test(finalText);
       if (!hasLocalDecl) continue;
       // Avoid collision with any existing identifier in finalText
       if (new RegExp(`\\b${symName}\\b`).test(finalText)) continue;

@@ -295,6 +295,14 @@ static bool divide_scaled_term_rw(VolatileArena& a, Str raw_term, uint64_t D,
   if (divide_term_by_size(a, raw_term, D, var_types, out_expr, out_is_zero)) return true;
   if (D <= 1ULL) return false;
   Str term = strip_outer_parens(raw_term);
+  uint64_t solo_sz = parse_sizeof_elem_rw(a, term);
+  if (solo_sz > 0ULL && solo_sz % D == 0ULL) {
+    StrBuf nb;
+    nb.push_u64(a, solo_sz / D);
+    out_expr = nb.view();
+    out_is_zero = false;
+    return true;
+  }
   Str lhs, rhs;
   if (!has_lower_prec_than_mul_rw(term) && split_top_binary_op(term, "*", lhs, rhs)) {
     uint64_t rsz = parse_sizeof_elem_rw(a, rhs);
@@ -763,6 +771,44 @@ static Str unwrap_intptr_cast_rw(Str expr) {
 }
 
 Str drop_redundant_libc_casts(VolatileArena& a, Str code, const AVec<ExistingPtr>& all_ptrs, bool reexecutable) {
+  if (code.find_c("pthread_mutex_") >= 0 && code.find_c("(pthread_mutex_t") >= 0) {
+    AVec<TextEdit> medits;
+    static const char* kMutexFns[4] = {
+        "pthread_mutex_lock", "pthread_mutex_unlock",
+        "pthread_mutex_init", "pthread_mutex_destroy"
+    };
+    for (uint32_t fi = 0u; fi < 4u; ++fi) {
+      int32_t fn_pos = code.find_c(kMutexFns[fi]);
+      if (fn_pos < 0) continue;
+      uint32_t p = static_cast<uint32_t>(fn_pos);
+      while (p < code.n && is_ident_char(code.p[p])) ++p;
+      while (p < code.n && is_ws(code.p[p])) ++p;
+      if (p >= code.n || code.p[p] != '(') continue;
+      int32_t cl = match_paren(code, p);
+      if (cl <= static_cast<int32_t>(p)) continue;
+      uint32_t a_start = p + 1u;
+      uint32_t a_end = static_cast<uint32_t>(cl);
+      int32_t dp = 0;
+      for (uint32_t k = a_start; k < static_cast<uint32_t>(cl); ++k) {
+        if (code.p[k] == '(') ++dp;
+        else if (code.p[k] == ')') --dp;
+        else if (code.p[k] == ',' && dp == 0) { a_end = k; break; }
+      }
+      while (a_start < a_end && is_ws(code.p[a_start])) ++a_start;
+      while (a_end > a_start && is_ws(code.p[a_end - 1u])) --a_end;
+      Str arg0 = code.slice(a_start, a_end);
+      Str rest{nullptr, 0u};
+      if (arg0.starts_with_c("(pthread_mutex_t *)")) rest = arg0.slice(19u, arg0.n).trim();
+      else if (arg0.starts_with_c("(pthread_mutex_t*)")) rest = arg0.slice(18u, arg0.n).trim();
+      else continue;
+      Str inner = unwrap_intptr_cast_rw(strip_outer_parens(rest));
+      int32_t ei = find_existing_ptr(all_ptrs, inner);
+      if (ei >= 0 && all_ptrs[ei].elem.eq_c("pthread_mutex_t") && !all_ptrs[ei].is_const) {
+        medits.push(a, {a_start, a_end, inner});
+      }
+    }
+    if (medits.len > 0u) code = apply_edits(a, code, medits);
+  }
   AVec<LibcCall> calls;
   find_libc_calls(a, code, nullptr, 0, calls);
   if (calls.len == 0) return code;
@@ -1868,7 +1914,7 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
           AVec<Term> rhs_terms;
           DividedOffsets div;
           if (split_additive_terms(arena, srhs, rhs_terms) &&
-              divide_offsets_by_size(arena, rhs_terms.data, rhs_terms.len, P.size, ctx.var_types, div)) {
+              divide_scaled_offsets_rw(arena, rhs_terms.data, rhs_terms.len, P.size, ctx.var_types, div)) {
             if (div.is_zero) {
               // no-op
             } else if (div.text.eq_c("1")) {
@@ -1995,8 +2041,25 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
   // Final cleanup: simplify redundant derefs/casts on existingPtrs and drop redundant libc casts
   for (uint32_t bi = 0; bi < body_count; ++bi) {
     uint32_t idx = body_indices[bi];
-    if (is_decl_rec[idx]) continue;
     Str cur_code = codes[idx];
+    if (is_decl_rec[idx]) {
+      if (ctx.existing_ptrs.len > 0 && !ctx.is_multi_decl_rec[idx] && cur_code.find_char('*') >= 0) {
+        int32_t eq = cur_code.find_char('=');
+        if (eq > 0 && static_cast<uint32_t>(eq) + 1u < cur_code.n && cur_code.p[eq + 1] != '=') {
+          Str rhs = cur_code.slice(static_cast<uint32_t>(eq) + 1u, cur_code.n);
+          if (rhs.find_char('*') >= 0) {
+            Str next_rhs = rewrite_existing_ptr_derefs_in_line_impl(arena, rhs, ctx.existing_ptrs, ctx.var_types, is_reexecutable(ctx));
+            if (!next_rhs.eq(rhs)) {
+              StrBuf sb;
+              sb.push_str(arena, cur_code.slice(0u, static_cast<uint32_t>(eq) + 1u));
+              sb.push_str(arena, next_rhs);
+              set_rec_code(ctx, idx, sb.view());
+            }
+          }
+        }
+      }
+      continue;
+    }
     if (ctx.existing_ptrs.len > 0 && cur_code.find_char('*') >= 0) {
       cur_code = rewrite_existing_ptr_derefs_in_line_impl(arena, cur_code, ctx.existing_ptrs, ctx.var_types, is_reexecutable(ctx));
     }

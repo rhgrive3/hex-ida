@@ -8,6 +8,8 @@ import { join } from 'node:path';
 import { idaStyleText, liftReexecutableText } from '../js/decompiler/ida-style.js';
 import { structureLoops } from '../js/decompiler/ida-structure.js';
 import { rewritePointers } from '../js/decompiler/ida-pointers.js';
+import { postprocessWasmGeneralC } from '../js/core/hex-engine-bridge.js';
+import { isStandaloneGlobalPreludeDeclaration } from '../js/decompiler/c-output-closure.js';
 
 function assertCompilesC11(code, label = 'snippet') {
   const dir = mkdtempSync(join(tmpdir(), 'hex-c11-reg-'));
@@ -122,7 +124,8 @@ test('c3: cleanupReexecutableCasts strips safe (T *)(uintptr_t) and bytePtr/int6
     '    uint32_t a = *(uint32_t *)((uintptr_t)addr + 4);',
     '    uint32_t b = *(uint32_t *)((uintptr_t)bp + 4);',
     '    uint32_t c = *(uint32_t *)((uintptr_t)wp + 4);',
-    '    return (int)(u + (uintptr_t)p1 + (uintptr_t)p2 + (uintptr_t)p3 + (uintptr_t)p4 + a + b + c);',
+    '    uint8_t c_unaligned = *(uint8_t *)((uintptr_t)wp + 5);',
+    '    return (int)(u + (uintptr_t)p1 + (uintptr_t)p2 + (uintptr_t)p3 + (uintptr_t)p4 + a + b + c + c_unaligned);',
     '}',
   ].join('\n');
 
@@ -130,7 +133,8 @@ test('c3: cleanupReexecutableCasts strips safe (T *)(uintptr_t) and bytePtr/int6
   assert.doesNotMatch(code, /\(uint64\)\s*\(uintptr_t\)/, 'outer (uint64) before (uintptr_t) should be stripped');
   assert.match(code, /\(void\s*\*\)\s*\(uintptr_t\)\s*d\b/, 'double cast must preserve (uintptr_t)');
   assert.match(code, /\(void\s*\*\)\s*\(uintptr_t\)\s*narrow\b/, '32-bit int cast must preserve (uintptr_t)');
-  assert.match(code, /\(\(uintptr_t\)\s*wp\s*\+\s*4\)/, 'multi-byte uint32_t * must keep (uintptr_t) before + 4');
+  assert.match(code, /\(\(uintptr_t\)\s*wp\s*\+\s*5\)/, 'unaligned byte offset on multi-byte uint32_t * must keep (uintptr_t) before + 5');
+  assert.match(code, /\bwp\[1\]/, 'aligned *(uint32_t *)((uintptr_t)wp + 4) should fold cleanly to wp[1]');
   assertCompilesC11(code, 'c3-uintptr-safety');
 });
 
@@ -143,13 +147,15 @@ test('c3: bytePtrVars top-level comma split ignores call args in `uint8_t *p = f
     '    uint8_t *p = foo(a, wp);',
     '    uint8_t *q = p, b = 1;',
     '    uint32_t v1 = *(uint32_t *)((uintptr_t)wp + 4);',
+    '    uint8_t v1_unaligned = *(uint8_t *)((uintptr_t)wp + 5);',
     '    uint32_t v2 = *(uint32_t *)((uintptr_t)q + 4);',
-    '    return v1 + v2 + b;',
+    '    return v1 + v1_unaligned + v2 + b;',
     '}',
   ].join('\n');
 
   const { code } = liftWithParity(src, 'c3-byteptr-top-comma');
-  assert.match(code, /\(\(uintptr_t\)\s*wp\s*\+\s*4\)/, 'wp from foo(a, wp) must NOT be misclassified as bytePtrVars');
+  assert.match(code, /\(\(uintptr_t\)\s*wp\s*\+\s*5\)/, 'wp from foo(a, wp) must NOT be misclassified as bytePtrVars');
+  assert.match(code, /\bwp\[1\]/, 'aligned *(uint32_t *)((uintptr_t)wp + 4) should fold cleanly to wp[1]');
   assertCompilesC11(code, 'c3-byteptr-top-comma');
 });
 
@@ -414,4 +420,174 @@ test('r2/c3: strips redundant (uint32_t)/(void *)/(int32_t) casts while preservi
   assert.match(code, /\btake_mut\s*\(\s*\(void\s*\*\)\s*cptr\b/, 'const T * must keep (void *) cast to avoid -Wdiscarded-qualifiers');
   assert.match(code, /\bprintf\s*\([^;]*\(void\s*\*\)\s*buf\b/, 'variadic printf must preserve (void *) cast');
   assertCompilesC11(code, 'r2-cast-cleanup-guards');
+});
+
+test('r3/c3: prunes unused NEON static inline helpers and simplifies used NEON helpers to 0-cast C11', () => {
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINT64_TYPE__ uint64_t;',
+    'typedef __INT64_TYPE__ int64_t;',
+    'typedef __UINT32_TYPE__ uint32_t;',
+    'typedef unsigned __int128 uint128;',
+    '#ifndef __HEX_UNUSED',
+    '#if defined(__GNUC__) || defined(__clang__)',
+    '#define __HEX_UNUSED __attribute__((unused))',
+    '#else',
+    '#define __HEX_UNUSED',
+    '#endif',
+    '#endif',
+    'static inline __HEX_UNUSED uint128 __hex_vadd(uint128 a, uint128 b, int n, int w) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (uint128)((((uint64_t)(a >> s) + (uint64_t)(b >> s)) & m)) << s; } return r; }',
+    'static inline __HEX_UNUSED uint128 __hex_vsub(uint128 a, uint128 b, int n, int w) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (uint128)((((uint64_t)(a >> s) - (uint64_t)(b >> s)) & m)) << s; } return r; }',
+    'static inline __HEX_UNUSED uint128 __hex_vdup(uint64_t el, int n, int w) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; uint64_t v = el & m; for (int k = 0; k < n; ++k) r |= (uint128)v << (k * w); return r; }',
+    'static inline __HEX_UNUSED uint128 __hex_vcmp(uint128 a, uint128 b, int n, int w, int mode) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; uint64_t ua = (uint64_t)(a >> s) & m, ub = (uint64_t)(b >> s) & m; int64_t sa = w == 64 ? (int64_t)ua : ((int64_t)(ua << (64 - w)) >> (64 - w)), sb = w == 64 ? (int64_t)ub : ((int64_t)(ub << (64 - w)) >> (64 - w)); int hit = mode == 0 ? (ua == ub) : mode == 1 ? (sa > sb) : mode == 2 ? (sa >= sb) : mode == 3 ? (ua > ub) : mode == 4 ? (ua >= ub) : mode == 5 ? ((ua & ub) != 0) : mode == 6 ? (sa < 0) : (sa <= 0); if (hit) r |= (uint128)m << s; } return r; }',
+    'uint64 neon_sum(uint64 a1, uint64 a2)',
+    '{',
+    '    uint128 v0 = __hex_vdup(a1, 4, 32);',
+    '    uint128 v1 = __hex_vdup(a2, 4, 32);',
+    '    uint128 v2 = __hex_vadd(v0, v1, 4, 32);',
+    '    uint128 v3 = __hex_vcmp(v2, v0, 4, 32, 1);',
+    '    return (uint64)(v2 ^ v3);',
+    '}',
+  ].join('\n');
+
+  const res = postprocessWasmGeneralC(raw);
+  assert.doesNotMatch(res.text, /__hex_vsub/, 'unused __hex_vsub helper must be pruned');
+  assert.match(res.text, /static inline __HEX_UNUSED uint128 __hex_vadd\(/, 'used __hex_vadd helper must remain');
+  assert.match(res.text, /static inline __HEX_UNUSED uint128 __hex_vdup\(/, 'used __hex_vdup helper must remain');
+  assert.match(res.text, /static inline __HEX_UNUSED uint128 __hex_vcmp\(/, 'used __hex_vcmp helper must remain');
+  const helperLines = res.text.split('\n').filter((l) => l.startsWith('static inline '));
+  assert.equal(helperLines.length, 3, 'exactly 3 used NEON helpers should remain');
+  for (const hl of helperLines) {
+    assert.doesNotMatch(hl, /\((?:uint128|uint64_t|int64_t|uint32_t|int32_t)\)/, `helper line should have 0 redundant casts: ${hl}`);
+  }
+  assertCompilesC11(res.text, 'r3-neon-helper-prune-and-clean');
+});
+
+test('r3/c3: promotes uniform-access static global buffers to typed arrays while guarding mixed-width and escaped globals', () => {
+  const roBuf = new Uint8Array(16);
+  const dv = new DataView(roBuf.buffer);
+  dv.setUint32(0, 0x11223344, true);
+  dv.setUint32(4, 0x55667788, true);
+  dv.setUint32(8, 0x99aabbcc, true);
+  dv.setUint32(12, 0xddeeff00, true);
+  const sections = [
+    { name: '.rodata', address: 0x4000n, size: 16n, offset: 0, writable: false },
+  ];
+  const rawUniform = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINT32_TYPE__ uint32_t;',
+    'typedef __UINTPTR_TYPE__ uintptr_t;',
+    'static _Alignas(16) uint64 __hex_global_4000_buf[512] = {0};',
+    '#define global_4000 (__hex_global_4000_buf[0])',
+    'uint32_t sum_ro_u32(uint64 idx)',
+    '{',
+    '    uint32_t a = *(uint32_t *)&global_4000;',
+    '    uint32_t b = *(uint32_t *)(&global_4000 + 4);',
+    '    uint32_t c = *(uint32_t *)(&global_4000 + 4 * idx);',
+    '    return a + b + c;',
+    '}',
+  ].join('\n');
+
+  const resUniform = postprocessWasmGeneralC(rawUniform, { fileBytes: roBuf, sections });
+  assert.match(resUniform.text, /static _Alignas\(16\) uint32_t __hex_global_4000_buf\[4\] = \{ 0x11223344U, 0x55667788U, 0x99aabbccU, 0xddeeff00U \};/);
+  assert.match(resUniform.text, /^#define global_4000 __hex_global_4000_buf$/m);
+  assert.match(resUniform.text, /global_4000\[0\]/);
+  assert.match(resUniform.text, /global_4000\[1\]/);
+  assert.match(resUniform.text, /global_4000\[idx\]/);
+  assert.doesNotMatch(resUniform.text, /\*\(uint32_t \*\)/);
+  assert.equal(isStandaloneGlobalPreludeDeclaration('#define global_4000 __hex_global_4000_buf'), true);
+  assert.equal(isStandaloneGlobalPreludeDeclaration('static _Alignas(16) uint32_t __hex_global_4000_buf[4] = { 0x11223344U, 0x55667788U, 0x99aabbccU, 0xddeeff00U };'), true);
+  assertCompilesC11(resUniform.text, 'r3-uniform-typed-global-u32');
+
+  // Guard: mixed-width access or bare &global_4000 escape must remain uint8_t buffer
+  const rawMixed = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINT32_TYPE__ uint32_t;',
+    'typedef __UINT8_TYPE__ uint8_t;',
+    'typedef __UINTPTR_TYPE__ uintptr_t;',
+    'static _Alignas(16) uint64 __hex_global_4000_buf[512] = {0};',
+    '#define global_4000 (__hex_global_4000_buf[0])',
+    'uint32_t mixed_ro(void)',
+    '{',
+    '    uint32_t a = *(uint32_t *)&global_4000;',
+    '    uint8_t b = *(uint8_t *)(&global_4000 + 4);',
+    '    return a + b;',
+    '}',
+  ].join('\n');
+  const resMixed = postprocessWasmGeneralC(rawMixed, { fileBytes: roBuf, sections });
+  assert.match(resMixed.text, /static _Alignas\(16\) uint8_t __hex_global_4000_buf\[16\]/);
+  assertCompilesC11(resMixed.text, 'r3-mixed-width-global-stays-u8');
+});
+
+test('r3/c3+c6: mixed cast/uncast switch dispatch and case-goto-return structuring (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    'int dispatch_mixed(uint64 t3)',
+    '{',
+    '    int ret = 0;',
+    '    if (t3 == 6) goto L_CASE6;',
+    '    if ((uint32_t)t3 == 5) goto L_CASE5;',
+    '    if ((uint32_t)t3 == 4) goto L_CASE4;',
+    '    if (t3 == 3) goto L_CASE3;',
+    '    return -1;',
+    'L_CASE6:',
+    '    ret = 60;',
+    '    goto L_RET;',
+    'L_CASE5:',
+    '    ret = 50;',
+    '    goto L_RET;',
+    'L_CASE4:',
+    '    ret = 40;',
+    '    goto L_RET;',
+    'L_CASE3:',
+    '    ret = 30;',
+    'L_RET:',
+    '    return ret;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r3-mixed-switch-and-return-inline');
+  assert.match(code, /return\s+(?:60|50|40|30|ret)\s*;/, 'case return values should be preserved');
+  assertCompilesC11(code, 'r3-mixed-switch-and-return-inline');
+});
+
+test('r3/c3+c5: aligned stack_buf typed offset and negative pointer subscript t1[-1] (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint32_t indexed_access(uint32_t *t1, uint32_t v)',
+    '{',
+    '    uint8_t stack_buf[16] = {0};',
+    '    *(uint32_t *)(stack_buf + 4) = v;',
+    '    uint32_t prev = *(uint32_t *)((uintptr_t)t1 - 4);',
+    '    return *(uint32_t *)(stack_buf + 4) + prev;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r3-aligned-stack-and-neg-subscript');
+  assert.doesNotMatch(code, /\(uintptr_t\)t1\s*-\s*4/, 'negative byte offset on uint32_t * should fold cleanly');
+  assertCompilesC11(code, 'r3-aligned-stack-and-neg-subscript');
+});
+
+test('r3/c5: live-range separation and escape-only promotion keep non-escaped scalars clean (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    'extern void consume_ptr(void *p);',
+    'uint64 split_and_escape(uint64 a1, uint64 a2)',
+    '{',
+    '    uint8_t __hex_stack_frame[128] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    uint64 t1 = a1 + 1;',
+    '    *(uint64 *)(sp - 16) = t1;',
+    '    consume_ptr((void *)(sp - 16));',
+    '    t1 = a2 * 3;',
+    '    return t1 + *(uint64 *)(sp - 16);',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r3-live-range-and-escape-only');
+  assert.match(code, /consume_ptr\s*\(/, 'escape call must be preserved');
+  assertCompilesC11(code, 'r3-live-range-and-escape-only');
 });

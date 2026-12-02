@@ -389,6 +389,33 @@ bool call_stage_structure_loops(StyleCtx& ctx, const SigInfo& sig, AVec<StyleRec
   return run_structure_adapter(ctx, &sig, body, true);
 }
 
+static bool body_has_goto_and_label(const AVec<StyleRec>& body) {
+  bool has_goto = false;
+  bool has_label = false;
+  for (uint32_t i = 0u; i < body.len; ++i) {
+    const StyleRec& r = body[i];
+    if (r.blank() || r.removed() || r.code.n == 0u) continue;
+    Str c = r.code.trim();
+    if (c.n == 0u) continue;
+    if (!has_goto && c.find_c("goto ") >= 0) {
+      has_goto = true;
+    }
+    if (!has_label) {
+      if (r.kind == HEX_STYLE_KIND_LABEL) {
+        has_label = true;
+      } else if (c.find_char(':') >= 0) {
+        if (c.ends_with_c(":") && !c.starts_with_c("case ") && !c.eq_c("default:")) {
+          has_label = true;
+        } else if (c.find_c("LABEL_") >= 0 || c.find_c("loc_") >= 0) {
+          has_label = true;
+        }
+      }
+    }
+    if (has_goto && has_label) return true;
+  }
+  return false;
+}
+
 bool call_stage_frame_drop(StyleCtx& ctx, AVec<StyleRec>& body) {
   if (ctx.oom || body.len == 0u) return false;
   VolatileArena& a = ctx.a;
@@ -1709,7 +1736,7 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
       return -HEX_ERR_OOM;
     }
 
-    // 4. Frame stages: dropStackProtector (also enabled in reexecutable mode) + post-drop structureLoops + promoteStackSlots
+    // 4. Frame stages: dropStackProtector (also enabled in reexecutable mode) + post-drop structureLoops + promoteStackSlots + post-promote structureLoops
     if (ctx.opt_promote_frame()) {
       refresh_decl_flags(body, ctx.body_indent);
       bool frame_dropped = call_stage_frame_drop(ctx, body);
@@ -1723,8 +1750,22 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
         if (ctx.check_oom()) return -HEX_ERR_OOM;
         refresh_decl_flags(body, ctx.body_indent);
       }
-      call_stage_frame_promote(ctx, body);
+      bool frame_promoted = call_stage_frame_promote(ctx, body);
       if (ctx.check_oom()) return -HEX_ERR_OOM;
+      if (frame_promoted && ctx.opt_structure() && body.len <= 2000u &&
+          body_has_goto_and_label(body) && !ctx.over_budget(body.len)) {
+        if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
+                                   all_input_recs, sig, renamed_float_names)) {
+          return -HEX_ERR_OOM;
+        }
+        if (call_stage_structure_loops(ctx, sig, body)) {
+          AVec<StyleRec> tmp{};
+          if (!expand_one_liners(ctx, body, tmp)) return -HEX_ERR_OOM;
+          body = tmp;
+        }
+        if (ctx.check_oom()) return -HEX_ERR_OOM;
+        refresh_decl_flags(body, ctx.body_indent);
+      }
     }
     if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
                                all_input_recs, sig, renamed_float_names)) {
