@@ -655,3 +655,61 @@ test('r5/c3+c5: uint64 t4 = 0; t4 = __builtin_alloca(t5); restores (uintptr_t)__
   );
   assertCompilesC11(code, 'r5-alloca-u64-uintptr-restore');
 });
+
+test('r12/c3: stack_buf[N] typed access repromotes *(T *)stack_buf and *(T *)(stack_buf + idx) (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'uint32_t read_sb(uint32_t idx)',
+    '{',
+    '    _Alignas(16) uint8_t stack_buf[64] = {0};',
+    '    *(uint32_t *)stack_buf = 7;',
+    '    if (idx < 15) {',
+    '        *(uint32_t *)(stack_buf + idx * 4) = idx;',
+    '    }',
+    '    return *(uint32_t *)stack_buf + *(uint32_t *)(stack_buf + 4);',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r12-stack-buf-typed-access');
+  assert.doesNotMatch(code, /\*\(uint32_t \*\)stack_buf\b/, 'direct *(uint32_t *)stack_buf cast should be repromoted');
+  assert.match(code, /\bstack_buf_u32\[0\]\s*=\s*7\b/, 'should repromote to typed stack_buf_u32[0]');
+  assert.match(code, /\bstack_buf_u32\[0\]\s*\+\s*stack_buf_u32\[1\]/, 'should repromote both Form 2 and Form 1');
+  assertCompilesC11(code, 'r12-stack-buf-typed-access');
+});
+
+test('r12/c3: multi-decl __cin = (uint64_t)(a < b) strips redundant (uint64_t) and dead (uintptr_t)&global store (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    'static uint64 global_1000 = 0;',
+    'uint64 cmp_and_dead(uint64 a, uint64 b)',
+    '{',
+    '    uint64 dead_g = 0;',
+    '    dead_g = (uintptr_t)&global_1000;',
+    '    uint64 r = 0;',
+    '    { uint64 __ca = a, __cin = (uint64)(a < b); r = __ca + __cin; }',
+    '    return r;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r12-cin-u64-and-dead-uptr-global');
+  assert.doesNotMatch(code, /__cin\s*=\s*\(uint64(?:_t)?\)/, 'redundant (uint64_t) on comparison in __cin multi-decl should be stripped');
+  assert.doesNotMatch(code, /\bdead_g\b/, 'dead (uintptr_t)&global_1000 store should be eliminated');
+  assertCompilesC11(code, 'r12-cin-u64-and-dead-uptr-global');
+});
+
+test('r12/c3: (void *)((uintptr_t)&g) strips (uintptr_t) and preserves arithmetic postfix (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'extern void take_ptr(void *p);',
+    'static uint64_t global_2000 = 0;',
+    'void call_with_global(void)',
+    '{',
+    '    take_ptr((void *)((uintptr_t)&global_2000));',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r12-void-uptr-global');
+  assert.doesNotMatch(code, /\(uintptr_t\)/, 'redundant (uintptr_t) in (void *)((uintptr_t)&global_2000) should be stripped');
+  assertCompilesC11(code, 'r12-void-uptr-global');
+});

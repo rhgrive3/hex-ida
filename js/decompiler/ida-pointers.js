@@ -3282,6 +3282,8 @@ export function rewritePointers(recs, options = {}) {
       hasReturn: false,
       hasMemLoadAssign: false,
       hasByteSub: false,
+      hasConstSource: false,
+      stackBufSources: new Set(),
       totalUses: 0,
     });
   }
@@ -3296,9 +3298,46 @@ export function rewritePointers(recs, options = {}) {
 
   // Analyze every candidate's occurrences across the function
   const copyToRe = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+);$/;
+  const recordSrcPtrSafety = (st, rawRhs, src) => {
+    const t = String(rawRhs ?? '').trim();
+    const cm = SIMPLE_PTR_CAST_RE.exec(t);
+    if (cm && /\bconst\b/.test(cm[1])) st.hasConstSource = true;
+    if (src.kind === 'copy' && existingPtrs.has(src.base)) {
+      const exInfo = existingPtrs.get(src.base);
+      if (exInfo.isConst) st.hasConstSource = true;
+      if (exInfo.isArray && src.base.startsWith('stack_buf')) st.stackBufSources.add(exInfo.elem);
+    } else if (src.kind === 'addr') {
+      const un = stripOuterParens(unwrapU64Cast(t));
+      const terms = splitAdditiveTerms(un);
+      if (terms) {
+        for (const tm of terms) {
+          if (tm.sign !== '+') continue;
+          const base = stripOuterParens(unwrapU64Cast(tm.expr));
+          const arrM = /^&\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(base);
+          const exArr = arrM ? existingPtrs.get(arrM[1]) : null;
+          if (exArr && exArr.isArray) {
+            if (exArr.isConst) st.hasConstSource = true;
+            if (arrM[1].startsWith('stack_buf')) st.stackBufSources.add(exArr.elem);
+          }
+        }
+      }
+    }
+  };
+  const hasSizeofVar = (code, X) => {
+    if (!code.includes('sizeof')) return false;
+    const esc = X.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`\\bsizeof\\b\\s*(?:\\(\\s*${esc}\\s*\\)|${esc}\\b)`).test(code);
+  };
   const analyzeCandidate = (X) => {
     const st = info.get(X);
     const cand = candidates.get(X);
+    if (!cand.isParam && cand.declIdx != null && cand.declIdx >= 0) {
+      const dcode = recs[cand.declIdx].code;
+      if (/\b(?:static|volatile)\b/.test(dcode)) {
+        disqualified.add(X);
+        return;
+      }
+    }
     const stepRe = varRe('step', X, (e) => new RegExp(String.raw`^${e}\s*([-+])=\s*(.+);$`));
     const incDecRe = varRe('incDec', X, (e) => new RegExp(String.raw`^(?:(?:\+\+|--)\s*${e}|${e}\s*(?:\+\+|--));$`));
     const assignRe = varRe('assign', X, (e) => new RegExp(String.raw`^${e}\s*=(?!=)\s*(.+);$`));
@@ -3410,6 +3449,7 @@ export function rewritePointers(recs, options = {}) {
       } else if (src.kind === 'alloc' && isReexec) {
         st.libcTypes.set('void', (st.libcTypes.get('void') ?? 0) + 1);
       }
+      recordSrcPtrSafety(st, cand.init, src);
     }
 
     for (const idx of bodyIndices) {
@@ -3417,6 +3457,10 @@ export function rewritePointers(recs, options = {}) {
       if (!code.includes(X)) continue;
       const positions = findIdentPositions(code, X);
       if (positions.length === 0) continue;
+      if (hasSizeofVar(code, X)) {
+        disqualified.add(X);
+        return;
+      }
 
       // Handle own declaration record
       if (idx === cand.declIdx) {
@@ -3426,6 +3470,7 @@ export function rewritePointers(recs, options = {}) {
       }
 
       // Handle another local's declaration record `TYPE Y = X + off;` or `T *Y = (T *)(X + off);`
+      let isOtherDecl = false;
       if (declIdxSet.has(idx)) {
         const d = parseLocalDecl(code);
         if (d && d.init && containsIdent(d.init, X)) {
@@ -3458,9 +3503,11 @@ export function rewritePointers(recs, options = {}) {
               }
             }
           }
+          isOtherDecl = true;
+        } else {
+          disqualified.add(X);
+          return;
         }
-        disqualified.add(X);
-        return;
       }
 
       st.totalUses += positions.length;
@@ -3585,6 +3632,14 @@ export function rewritePointers(recs, options = {}) {
         }
       }
 
+      if (isOtherDecl) {
+        if (covered.size !== positions.length) {
+          disqualified.add(X);
+          return;
+        }
+        continue;
+      }
+
       // 3. Step statement: `X += offset;` / `X -= offset;` / `++X;` / `--X;` / `X++;` / `X--;`
       const stepM = stepRe.exec(code);
       if (stepM) {
@@ -3646,6 +3701,7 @@ export function rewritePointers(recs, options = {}) {
           } else if (src.kind === 'alloc' && isReexec) {
             st.libcTypes.set('void', (st.libcTypes.get('void') ?? 0) + 1);
           }
+          recordSrcPtrSafety(st, asgM[1], src);
         }
       }
 
@@ -3695,7 +3751,9 @@ export function rewritePointers(recs, options = {}) {
             st.disqBackLinks.add(other);
             info.get(other).disqBackLinks.add(X);
           } else {
-            st.existingLinks.add(existingPtrs.get(other).elem);
+            const exOther = existingPtrs.get(other);
+            st.existingLinks.add(exOther.elem);
+            if (exOther.isConst) st.hasConstSource = true;
           }
         }
       }
@@ -3709,7 +3767,9 @@ export function rewritePointers(recs, options = {}) {
             st.disqBackLinks.add(other);
             info.get(other).disqBackLinks.add(X);
           } else {
-            st.existingLinks.add(existingPtrs.get(other).elem);
+            const exOther = existingPtrs.get(other);
+            st.existingLinks.add(exOther.elem);
+            if (exOther.isConst) st.hasConstSource = true;
           }
         }
       }
@@ -4068,6 +4128,8 @@ export function rewritePointers(recs, options = {}) {
     let hasNonZeroOffset = false;
     let hasByteSub = false;
     let hasReturn = false;
+    let hasConstSource = false;
+    const stackBufSources = new Set();
     let totalUses = 0;
     for (const v of comp) {
       const st = info.get(v);
@@ -4077,6 +4139,8 @@ export function rewritePointers(recs, options = {}) {
       if (st.hasNonZeroOffset) hasNonZeroOffset = true;
       if (st.hasByteSub) hasByteSub = true;
       if (st.hasReturn) hasReturn = true;
+      if (st.hasConstSource) hasConstSource = true;
+      for (const sbe of st.stackBufSources) stackBufSources.add(sbe);
       for (const [t, c] of st.derefTypes) derefTypes.set(t, (derefTypes.get(t) ?? 0) + c);
       for (const [t, c] of st.castTypes) castTypes.set(t, (castTypes.get(t) ?? 0) + c);
       for (const [t, c] of st.libcTypes) libcTypes.set(t, (libcTypes.get(t) ?? 0) + c);
@@ -4123,7 +4187,7 @@ export function rewritePointers(recs, options = {}) {
     for (const [t] of sortedCasts) addTry(t);
 
     const hasParamInComp = comp.some((v) => candidates.get(v).isParam);
-    const canTryVoid = !hasDeref && !hasStep && !hasNonZeroOffset && !hasByteSub
+    const canTryVoid = !hasConstSource && !hasDeref && !hasStep && !hasNonZeroOffset && !hasByteSub
         && !derefTypes.has('_BYTE') && !derefTypes.has('char') && !castTypes.has('char')
         && (libcTypes.has('void') || castTypes.has('void') || (hasReturn && sigRetIsVoidPtr));
     if (canTryVoid) addTry('void');
@@ -4253,10 +4317,12 @@ export function rewritePointers(recs, options = {}) {
     for (const P of tryTypes) {
       if (chosen) break;
       if (P === 'void') {
-        if (hasDeref || hasStep || hasNonZeroOffset || hasByteSub) continue;
+        if (hasConstSource || hasDeref || hasStep || hasNonZeroOffset || hasByteSub) continue;
         chosen = { elem: 'void', size: 0n, isVoid: true };
         break;
       }
+      if (hasConstSource) continue;
+      if (stackBufSources.size > 0 && [...stackBufSources].some((sbe) => !sameElemType(sbe, P))) continue;
       if (P === 'pthread_mutex_t') {
         if (hasParamInComp || hasDeref || hasStep || hasNonZeroOffset || hasByteSub
             || libcTypes.has('char') || libcTypes.has('void') || castTypes.size !== 1) continue;

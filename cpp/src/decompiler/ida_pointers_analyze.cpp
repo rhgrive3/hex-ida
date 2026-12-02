@@ -183,11 +183,112 @@ static bool is_ext_ptr_source_an(VolatileArena& a, Str rhs, PtrSource& out) {
   return false;
 }
 
+static bool has_ident_word_an(Str s, const char* word) {
+  uint32_t wlen = 0u;
+  while (word && word[wlen]) ++wlen;
+  if (wlen == 0u || s.n < wlen) return false;
+  for (uint32_t i = 0u; i + wlen <= s.n; ++i) {
+    if (s.p[i] == word[0] && bytes_eq(s.p + i, word, wlen)) {
+      bool lb = (i == 0u || !is_ident_char(s.p[i - 1u]));
+      bool rb = (i + wlen == s.n || !is_ident_char(s.p[i + wlen]));
+      if (lb && rb) return true;
+    }
+  }
+  return false;
+}
+
+static bool has_sizeof_var_an(Str code, Str X) {
+  if (X.empty() || code.n < 6u + X.n) return false;
+  for (uint32_t i = 0u; i + 6u <= code.n; ++i) {
+    if (!bytes_eq(code.p + i, "sizeof", 6u)) continue;
+    if (i > 0u && is_ident_char(code.p[i - 1u])) continue;
+    if (i + 6u < code.n && is_ident_char(code.p[i + 6u])) continue;
+    uint32_t p = i + 6u;
+    while (p < code.n && is_ws(code.p[p])) ++p;
+    if (p < code.n && code.p[p] == '(') {
+      ++p;
+      while (p < code.n && is_ws(code.p[p])) ++p;
+      if (p + X.n <= code.n && bytes_eq(code.p + p, X.p, X.n) &&
+          (p + X.n == code.n || !is_ident_char(code.p[p + X.n]))) {
+        uint32_t q = p + X.n;
+        while (q < code.n && is_ws(code.p[q])) ++q;
+        if (q < code.n && code.p[q] == ')') return true;
+      }
+    } else if (p + X.n <= code.n && bytes_eq(code.p + p, X.p, X.n) &&
+               (p + X.n == code.n || !is_ident_char(code.p[p + X.n]))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool cast_type_is_const_an(Str cast_ty) {
+  return has_ident_word_an(cast_ty, "const");
+}
+
+static void inspect_rhs_ptr_safety_an(
+    VolatileArena& a, Str rhs, const AVec<ExistingPtr>& existing_ptrs,
+    const AVec<Candidate>& candidates,
+    bool& out_has_const_src, AVec<Str>& out_addr_elems) {
+  Str t = rhs.trim();
+  if (t.empty()) return;
+  Str cast_ty, cast_rhs;
+  if (match_simple_ptr_cast(t, cast_ty, cast_rhs)) {
+    if (cast_type_is_const_an(cast_ty)) out_has_const_src = true;
+  }
+  PtrSource src{};
+  bool is_simple = is_simple_pointer_source_rhs(a, t, existing_ptrs, candidates, src);
+  if (!is_simple) is_ext_ptr_source_an(a, t, src);
+  if (src.kind == PSRC_COPY && !src.base.empty()) {
+    int32_t ex = find_existing_ptr(existing_ptrs, src.base);
+    if (ex >= 0) {
+      if (existing_ptrs[ex].is_const) out_has_const_src = true;
+      if (existing_ptrs[ex].is_array && src.base.starts_with_c("stack_buf") &&
+          !existing_ptrs[ex].elem.empty()) {
+        add_unique_str(a, out_addr_elems, existing_ptrs[ex].elem);
+      }
+    }
+  } else if (src.kind == PSRC_ADDR) {
+    Str un = strip_outer_parens(unwrap_u64_cast(t));
+    AVec<Term> terms;
+    if (split_additive_terms(a, un, terms)) {
+      for (uint32_t ti = 0u; ti < terms.len; ++ti) {
+        if (terms[ti].sign != '+') continue;
+        Str base = strip_outer_parens(unwrap_u64_cast(terms[ti].expr));
+        if (base.n > 1u && base.p[0] == '&') {
+          Str target = base.slice(1u, base.n).trim();
+          uint32_t p = 0u;
+          while (p < target.n && is_ident_char(target.p[p])) ++p;
+          if (p > 0u) {
+            Str arr_name = target.slice(0u, p);
+            int32_t ex = find_existing_ptr(existing_ptrs, arr_name);
+            if (ex >= 0 && existing_ptrs[ex].is_array) {
+              if (existing_ptrs[ex].is_const) out_has_const_src = true;
+              if (arr_name.starts_with_c("stack_buf") && !existing_ptrs[ex].elem.empty()) {
+                add_unique_str(a, out_addr_elems, existing_ptrs[ex].elem);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
   VolatileArena& a = *ctx.a;
   const Candidate& cand = ctx.candidates[ci];
   CandInfo& st = ctx.infos[ci];
   Str X = cand.name;
+
+  // Disqualify static/volatile local declarations
+  if (!cand.is_param && cand.decl_idx >= 0) {
+    Str dcode = ctx.codes[static_cast<uint32_t>(cand.decl_idx)];
+    if (has_ident_word_an(dcode, "static") || has_ident_word_an(dcode, "volatile")) {
+      ctx.disqualified[ci] = 1;
+      return;
+    }
+  }
 
   // Declaration initializer check
   if (cand.decl_idx >= 0 && cand.has_init) {
@@ -246,6 +347,11 @@ static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
     find_ident_positions(a, code, X, positions);
     if (positions.len == 0) continue;
 
+    if (code.find_c("sizeof") >= 0 && has_sizeof_var_an(code, X)) {
+      ctx.disqualified[ci] = 1;
+      return;
+    }
+
     // Own declaration record
     if (static_cast<int32_t>(idx) == cand.decl_idx) {
       if (!ctx.is_multi_decl_rec || !ctx.is_multi_decl_rec[idx]) {
@@ -265,6 +371,7 @@ static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
     }
 
     // Another local's declaration record
+    bool is_other_decl = false;
     if (ctx.is_decl_rec[idx]) {
       LocalDecl d;
       if (parse_local_decl(a, code, d) && d.has_init && contains_ident(d.init, X)) {
@@ -298,9 +405,11 @@ static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
             }
           }
         }
+        is_other_decl = true;
+      } else {
+        ctx.disqualified[ci] = 1;
+        return;
       }
-      ctx.disqualified[ci] = 1;
-      return;
     }
 
     st.total_uses += positions.len;
@@ -460,6 +569,14 @@ static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
           }
         }
       }
+    }
+
+    if (is_other_decl) {
+      if (covered.len != positions.len) {
+        ctx.disqualified[ci] = 1;
+        return;
+      }
+      continue;
     }
 
     // 3. Step statement
@@ -1221,7 +1338,35 @@ void run_component_promotion(GlobalCtx& ctx) {
   uint32_t nc = ctx.candidates.len;
   if (nc == 0) return;
   uint8_t* visited = a.alloc_zero<uint8_t>(nc);
-  if (!visited) return;
+  uint8_t* cand_const_src = a.alloc_zero<uint8_t>(nc);
+  AVec<Str>* cand_addr_elems = a.alloc_zero<AVec<Str>>(nc);
+  if (!visited || !cand_const_src || !cand_addr_elems) return;
+  for (uint32_t ci = 0u; ci < nc; ++ci) {
+    if (ctx.disqualified[ci]) continue;
+    const Candidate& c = ctx.candidates[ci];
+    bool has_cs = false;
+    if (c.decl_idx >= 0 && c.has_init) {
+      inspect_rhs_ptr_safety_an(a, c.init, ctx.existing_ptrs, ctx.candidates, has_cs, cand_addr_elems[ci]);
+    }
+    for (uint32_t bi = 0u; bi < ctx.body_count; ++bi) {
+      uint32_t idx = ctx.body_indices[bi];
+      if (static_cast<int32_t>(idx) == c.decl_idx) continue;
+      Str code = ctx.codes[idx];
+      if (!contains_sub(code, c.name)) continue;
+      Str asg_rhs;
+      if (match_assign_stmt(code, c.name, asg_rhs)) {
+        inspect_rhs_ptr_safety_an(a, asg_rhs, ctx.existing_ptrs, ctx.candidates, has_cs, cand_addr_elems[ci]);
+      }
+      AVec<uint32_t> cmp_at;
+      AVec<Str> cmp_other;
+      collect_ptr_cmp_matches(a, code, c.name, cmp_at, cmp_other);
+      for (uint32_t k = 0u; k < cmp_other.len; ++k) {
+        int32_t oe = find_existing_ptr(ctx.existing_ptrs, cmp_other[k]);
+        if (oe >= 0 && ctx.existing_ptrs[oe].is_const) has_cs = true;
+      }
+    }
+    if (has_cs) cand_const_src[ci] = 1u;
+  }
   uint32_t comp_id = 0;
 
   for (uint32_t i = 0; i < nc; ++i) {
@@ -1255,10 +1400,17 @@ void run_component_promotion(GlobalCtx& ctx) {
     bool has_non_zero_offset = false;
     bool has_byte_sub = false;
     bool has_return = false;
+    bool comp_has_const_src = false;
+    AVec<Str> comp_addr_elems;
     uint32_t total_uses = 0;
 
     for (uint32_t k = 0; k < comp.len; ++k) {
-      const CandInfo& st = ctx.infos[comp[k]];
+      uint32_t mci = comp[k];
+      if (cand_const_src[mci]) comp_has_const_src = true;
+      for (uint32_t j = 0u; j < cand_addr_elems[mci].len; ++j) {
+        add_unique_str(a, comp_addr_elems, cand_addr_elems[mci][j]);
+      }
+      const CandInfo& st = ctx.infos[mci];
       total_uses += st.total_uses;
       if (st.has_deref) has_deref = true;
       if (st.has_step) has_step = true;
@@ -1318,7 +1470,8 @@ void run_component_promotion(GlobalCtx& ctx) {
     sort_str_counts_desc(sorted_casts);
     for (uint32_t j = 0; j < sorted_casts.len; ++j) add_try(sorted_casts[j].key);
 
-    bool can_try_void = !has_deref && !has_step && !has_non_zero_offset && !has_byte_sub &&
+    bool can_try_void = !comp_has_const_src &&
+                        !has_deref && !has_step && !has_non_zero_offset && !has_byte_sub &&
                         !has_str_count(deref_types, str_c("_BYTE")) && !has_str_count(deref_types, str_c("char")) &&
                         !has_str_count(cast_types, str_c("char")) &&
                         (libc_void > 0 || has_str_count(cast_types, str_c("void")) || (has_return && sig_ret_is_void_ptr));
@@ -1501,13 +1654,19 @@ void run_component_promotion(GlobalCtx& ctx) {
     for (uint32_t ti = 0; !has_chosen && ti < try_types.len; ++ti) {
       Str P = try_types[ti];
       if (P.eq_c("void")) {
-        if (has_deref || has_step || has_non_zero_offset || has_byte_sub) continue;
+        if (comp_has_const_src || has_deref || has_step || has_non_zero_offset || has_byte_sub) continue;
         has_chosen = true;
         chosen_elem = P;
         chosen_size = 0;
         chosen_void = true;
         break;
       }
+      if (comp_has_const_src) continue;
+      bool addr_elem_ok = true;
+      for (uint32_t ai = 0u; ai < comp_addr_elems.len; ++ai) {
+        if (!same_elem_type(a, comp_addr_elems[ai], P)) { addr_elem_ok = false; break; }
+      }
+      if (!addr_elem_ok) continue;
       if (P.eq_c("pthread_mutex_t")) {
         if (has_param_in_comp || has_deref || has_step || has_non_zero_offset || has_byte_sub ||
             libc_char > 0 || libc_void > 0 || cast_types.len != 1u) continue;
