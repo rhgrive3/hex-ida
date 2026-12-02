@@ -1,0 +1,616 @@
+#include "decompiler/ir/ir_objc_swift.hpp"
+
+namespace hex::decompiler::ir {
+
+namespace {
+
+static inline uint32_t cstr_len(const char* s) {
+  if (!s) return 0u;
+  uint32_t n = 0u;
+  while (s[n] != '\0') ++n;
+  return n;
+}
+
+static inline bool str_eq_c(const char* a, uint32_t alen, const char* b) {
+  const uint32_t blen = cstr_len(b);
+  if (alen != blen) return false;
+  for (uint32_t i = 0u; i < alen; ++i) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
+static inline bool starts_with_c(const char* a, uint32_t alen, const char* pfx) {
+  const uint32_t plen = cstr_len(pfx);
+  if (alen < plen) return false;
+  for (uint32_t i = 0u; i < plen; ++i) {
+    if (a[i] != pfx[i]) return false;
+  }
+  return true;
+}
+
+static inline uint32_t copy_str(char* dst, uint32_t cap, const char* src, uint32_t len) {
+  if (!dst || cap == 0u) return 0u;
+  if (!src) {
+    dst[0] = '\0';
+    return 0u;
+  }
+  const uint32_t n = (len >= cap) ? (cap - 1u) : len;
+  for (uint32_t i = 0u; i < n; ++i) dst[i] = src[i];
+  dst[n] = '\0';
+  return n;
+}
+
+static inline void append_str(char* dst, uint32_t cap, uint32_t& pos, const char* s, uint32_t len) {
+  if (!dst || !s || cap == 0u) return;
+  for (uint32_t i = 0u; i < len && pos + 1u < cap; ++i) {
+    dst[pos++] = s[i];
+  }
+  dst[pos] = '\0';
+}
+
+static inline void append_cstr(char* dst, uint32_t cap, uint32_t& pos, const char* s) {
+  append_str(dst, cap, pos, s, cstr_len(s));
+}
+
+static inline void append_char(char* dst, uint32_t cap, uint32_t& pos, char c) {
+  if (!dst || cap == 0u || pos + 1u >= cap) return;
+  dst[pos++] = c;
+  dst[pos] = '\0';
+}
+
+static inline void append_u32_dec(char* dst, uint32_t cap, uint32_t& pos, uint32_t val) {
+  char tmp[16];
+  uint32_t n = 0u;
+  if (val == 0u) {
+    tmp[n++] = '0';
+  } else {
+    while (val > 0u && n < sizeof(tmp)) {
+      tmp[n++] = static_cast<char>('0' + (val % 10u));
+      val /= 10u;
+    }
+  }
+  while (n > 0u) append_char(dst, cap, pos, tmp[--n]);
+}
+
+// Strip single leading underscore (Darwin Mach-O C symbol prefix).
+static inline void strip_leading_underscore(const char*& s, uint32_t& len) {
+  if (s && len > 0u && s[0] == '_') {
+    ++s;
+    --len;
+  }
+}
+
+static inline uint32_t resolve_copy_local(const IrInst* insts, uint32_t inst_count, uint32_t id) {
+  for (uint32_t step = 0u; step < 16u; ++step) {
+    if (id == kNoVal || id >= inst_count) return kNoVal;
+    const IrInst& ins = insts[id];
+    if (ins.op == OP_COPY && ins.src0 != kNoVal && ins.src0 < inst_count && ins.src0 != id) {
+      id = ins.src0;
+      continue;
+    }
+    break;
+  }
+  return id;
+}
+
+static uint32_t collect_call_args(
+    const IrInst& call_ins,
+    const PhiArg* call_args,
+    uint32_t call_arg_count,
+    uint32_t out_args[16]) {
+  uint32_t n = 0u;
+  if (call_args && call_ins.phi_cnt > 0u) {
+    const uint32_t end = call_ins.phi_off + static_cast<uint32_t>(call_ins.phi_cnt);
+    if (end <= call_arg_count) {
+      for (uint32_t k = 0u; k < call_ins.phi_cnt && n < 16u; ++k) {
+        out_args[n++] = call_args[call_ins.phi_off + k].val;
+      }
+      return n;
+    }
+  }
+  if (call_ins.src0 != kNoVal) out_args[n++] = call_ins.src0;
+  if (call_ins.src1 != kNoVal) out_args[n++] = call_ins.src1;
+  if (call_ins.src2 != kNoVal) out_args[n++] = call_ins.src2;
+  return n;
+}
+
+static const char* lookup_selector_by_addr(
+    const ObjcSelectorTable* sel_table, uint64_t addr, uint32_t* out_len) {
+  if (!sel_table || !sel_table->entries || sel_table->entry_count == 0u || addr == 0ULL) {
+    return nullptr;
+  }
+  for (uint32_t i = 0u; i < sel_table->entry_count; ++i) {
+    const ObjcSelectorEntry& e = sel_table->entries[i];
+    if (e.addr == addr && e.selector && e.selector_len > 0u) {
+      if (out_len) *out_len = e.selector_len;
+      return e.selector;
+    }
+  }
+  return nullptr;
+}
+
+// Trace an IR value (typically x1) back through OP_COPY / OP_MEM_LOAD / OP_LOAD / OP_ADDR_GLOBAL / OP_CONST
+// to find a selector address in `sel_table`.
+static bool resolve_selector_from_val(
+    const IrInst* insts,
+    uint32_t inst_count,
+    uint32_t sel_val,
+    const ObjcSelectorTable* sel_table,
+    char* out_sel,
+    uint32_t out_cap,
+    uint16_t* out_len) {
+  if (!insts || !sel_table || sel_val == kNoVal) return false;
+  uint32_t cur = sel_val;
+  for (uint32_t depth = 0u; depth < 8u; ++depth) {
+    cur = resolve_copy_local(insts, inst_count, cur);
+    if (cur == kNoVal || cur >= inst_count) return false;
+    const IrInst& ins = insts[cur];
+    if (ins.op == OP_ADDR_GLOBAL || ins.op == OP_CONST) {
+      uint32_t slen = 0u;
+      const char* s = lookup_selector_by_addr(sel_table, ins.imm, &slen);
+      if (s && slen > 0u) {
+        *out_len = static_cast<uint16_t>(copy_str(out_sel, out_cap, s, slen));
+        return (*out_len > 0u);
+      }
+      return false;
+    }
+    if (ins.op == OP_MEM_LOAD || ins.op == OP_LOAD) {
+      // Load from selref pointer (e.g. ldr x1, [adrp+off]).
+      cur = ins.src0;
+      continue;
+    }
+    if (ins.op == OP_ADD) {
+      // Base + const offset (e.g. adrp + lo12)
+      uint32_t s0 = resolve_copy_local(insts, inst_count, ins.src0);
+      uint32_t s1 = resolve_copy_local(insts, inst_count, ins.src1);
+      if (s0 != kNoVal && s1 != kNoVal &&
+          (insts[s0].op == OP_ADDR_GLOBAL || insts[s0].op == OP_CONST) &&
+          insts[s1].op == OP_CONST) {
+        const uint64_t addr = insts[s0].imm + insts[s1].imm;
+        uint32_t slen = 0u;
+        const char* s = lookup_selector_by_addr(sel_table, addr, &slen);
+        if (s && slen > 0u) {
+          *out_len = static_cast<uint16_t>(copy_str(out_sel, out_cap, s, slen));
+          return (*out_len > 0u);
+        }
+      }
+      return false;
+    }
+    break;
+  }
+  return false;
+}
+
+static uint8_t count_selector_colons(const char* sel, uint32_t len) {
+  uint8_t cnt = 0u;
+  for (uint32_t i = 0u; i < len; ++i) {
+    if (sel[i] == ':' && cnt < kMaxObjcMsgArgs) ++cnt;
+  }
+  return cnt;
+}
+
+static const char* resolve_call_target_name(
+    uint32_t inst_idx,
+    uint64_t addr,
+    const IrNameTable* name_table,
+    const hex::decompiler::UserDecompileContext* user_ctx,
+    const TilSymbolTable* til_syms,
+    uint32_t* out_len) {
+  if (name_table) {
+    const IrCallSymbolEntry* ce = name_table->find_call_by_inst(inst_idx);
+    if (ce && ce->name_len > 0u) {
+      *out_len = ce->name_len;
+      return ce->name;
+    }
+  }
+  if (user_ctx && addr != 0ULL) {
+    const char* un = user_ctx->lookup_name(addr);
+    if (un && un[0] != '\0') {
+      *out_len = cstr_len(un);
+      return un;
+    }
+  }
+  if (til_syms && til_syms->addr_syms && addr != 0ULL) {
+    for (uint32_t i = 0u; i < til_syms->addr_sym_count; ++i) {
+      const TilAddrSymbol& e = til_syms->addr_syms[i];
+      if (e.addr == addr && e.name && e.name_len > 0u) {
+        *out_len = e.name_len;
+        return e.name;
+      }
+    }
+  }
+  *out_len = 0u;
+  return nullptr;
+}
+
+static void append_val_name(
+    uint32_t val,
+    const IrNameTable* name_table,
+    char* out_buf,
+    uint32_t out_cap,
+    uint32_t& pos) {
+  if (val == kNoVal) {
+    append_cstr(out_buf, out_cap, pos, "0");
+    return;
+  }
+  if (name_table) {
+    const IrVarNameEntry* ve = name_table->find_var_by_inst(val);
+    if (ve && ve->final_name_len > 0u) {
+      append_str(out_buf, out_cap, pos, ve->final_name, ve->final_name_len);
+      return;
+    }
+  }
+  append_char(out_buf, out_cap, pos, 'v');
+  append_u32_dec(out_buf, out_cap, pos, val);
+}
+
+}  // namespace
+
+// =============================================================================
+// Public API Implementations
+// =============================================================================
+
+bool is_swift_mangled_name(const char* name, uint32_t len) {
+  if (!name || len < 3u) return false;
+  if (name[0] == '$' && (name[1] == 's' || name[1] == 'S')) return true;
+  if (len >= 4u && name[0] == '_' && name[1] == '$' && (name[2] == 's' || name[2] == 'S')) return true;
+  if (name[0] == '_' && name[1] == 'T' && (name[2] == '0' || name[2] == 'F')) return true;
+  return false;
+}
+
+ObjcSwiftCallKind classify_objc_swift_symbol(
+    const char* name,
+    uint32_t name_len,
+    bool* out_is_super2,
+    bool* out_is_stret,
+    char* out_stub_sel,
+    uint32_t out_stub_sel_cap,
+    uint16_t* out_stub_sel_len) {
+  if (out_is_super2) *out_is_super2 = false;
+  if (out_is_stret) *out_is_stret = false;
+  if (out_stub_sel && out_stub_sel_cap > 0u) out_stub_sel[0] = '\0';
+  if (out_stub_sel_len) *out_stub_sel_len = 0u;
+  if (!name || name_len == 0u) return CALL_KIND_NORMAL;
+
+  const char* s = name;
+  uint32_t n = name_len;
+  strip_leading_underscore(s, n);
+
+  // Modern Apple arm64 direct-selector stub: objc_msgSend$<selector>
+  if (starts_with_c(s, n, "objc_msgSend$") && n > 13u) {
+    const char* sel_ptr = s + 13u;
+    const uint32_t sel_len = n - 13u;
+    if (out_stub_sel && out_stub_sel_cap > 0u) {
+      const uint32_t copied = copy_str(out_stub_sel, out_stub_sel_cap, sel_ptr, sel_len);
+      if (out_stub_sel_len) *out_stub_sel_len = static_cast<uint16_t>(copied);
+    }
+    return CALL_KIND_OBJC_MSG_SEND_STUB;
+  }
+
+  // objc_msgSendSuper / objc_msgSendSuper2 family
+  if (str_eq_c(s, n, "objc_msgSendSuper2")) {
+    if (out_is_super2) *out_is_super2 = true;
+    return CALL_KIND_OBJC_MSG_SEND_SUPER;
+  }
+  if (str_eq_c(s, n, "objc_msgSendSuper2_stret")) {
+    if (out_is_super2) *out_is_super2 = true;
+    if (out_is_stret) *out_is_stret = true;
+    return CALL_KIND_OBJC_MSG_SEND_SUPER;
+  }
+  if (str_eq_c(s, n, "objc_msgSendSuper")) {
+    return CALL_KIND_OBJC_MSG_SEND_SUPER;
+  }
+  if (str_eq_c(s, n, "objc_msgSendSuper_stret")) {
+    if (out_is_stret) *out_is_stret = true;
+    return CALL_KIND_OBJC_MSG_SEND_SUPER;
+  }
+
+  // objc_msgSend family
+  if (str_eq_c(s, n, "objc_msgSend") ||
+      str_eq_c(s, n, "objc_msgSend_fpret") ||
+      str_eq_c(s, n, "objc_msgSend_fp2ret")) {
+    return CALL_KIND_OBJC_MSG_SEND;
+  }
+  if (str_eq_c(s, n, "objc_msgSend_stret")) {
+    if (out_is_stret) *out_is_stret = true;
+    return CALL_KIND_OBJC_MSG_SEND;
+  }
+
+  // ObjC ARC runtime calls
+  if (str_eq_c(s, n, "objc_retain") ||
+      str_eq_c(s, n, "objc_retainAutoreleasedReturnValue") ||
+      str_eq_c(s, n, "objc_retainAutorelease") ||
+      str_eq_c(s, n, "objc_retainAutoreleaseReturnValue") ||
+      str_eq_c(s, n, "objc_loadWeakRetained") ||
+      str_eq_c(s, n, "objc_unsafeClaimAutoreleasedReturnValue")) {
+    return CALL_KIND_OBJC_ARC_RETAIN;
+  }
+  if (str_eq_c(s, n, "objc_release") ||
+      str_eq_c(s, n, "objc_autorelease") ||
+      str_eq_c(s, n, "objc_autoreleaseReturnValue") ||
+      str_eq_c(s, n, "objc_destroyWeak")) {
+    return CALL_KIND_OBJC_ARC_RELEASE;
+  }
+  if (str_eq_c(s, n, "objc_storeStrong")) {
+    return CALL_KIND_OBJC_ARC_STORE_STRONG;
+  }
+
+  // Swift ARC retain family
+  if (str_eq_c(s, n, "swift_retain") ||
+      str_eq_c(s, n, "swift_retain_n") ||
+      str_eq_c(s, n, "swift_bridgeObjectRetain") ||
+      str_eq_c(s, n, "swift_bridgeObjectRetain_n") ||
+      str_eq_c(s, n, "swift_unknownObjectRetain") ||
+      str_eq_c(s, n, "swift_unknownObjectRetain_n") ||
+      str_eq_c(s, n, "swift_weakRetain") ||
+      str_eq_c(s, n, "swift_unownedRetain") ||
+      str_eq_c(s, n, "swift_errorRetain")) {
+    return CALL_KIND_SWIFT_ARC_RETAIN;
+  }
+
+  // Swift ARC release family
+  if (str_eq_c(s, n, "swift_release") ||
+      str_eq_c(s, n, "swift_release_n") ||
+      str_eq_c(s, n, "swift_bridgeObjectRelease") ||
+      str_eq_c(s, n, "swift_bridgeObjectRelease_n") ||
+      str_eq_c(s, n, "swift_unknownObjectRelease") ||
+      str_eq_c(s, n, "swift_unknownObjectRelease_n") ||
+      str_eq_c(s, n, "swift_weakRelease") ||
+      str_eq_c(s, n, "swift_unownedRelease") ||
+      str_eq_c(s, n, "swift_errorRelease")) {
+    return CALL_KIND_SWIFT_ARC_RELEASE;
+  }
+
+  // Swift object allocation / deallocation & error throwing
+  if (str_eq_c(s, n, "swift_allocObject") ||
+      str_eq_c(s, n, "swift_deallocObject") ||
+      str_eq_c(s, n, "swift_deallocClassInstance")) {
+    return CALL_KIND_SWIFT_ALLOC_DEALLOC;
+  }
+  if (str_eq_c(s, n, "swift_willThrow") ||
+      str_eq_c(s, n, "swift_allocError") ||
+      str_eq_c(s, n, "swift_errorInMain")) {
+    return CALL_KIND_SWIFT_WILL_THROW;
+  }
+
+  return CALL_KIND_NORMAL;
+}
+
+void lower_objc_swift_ir(
+    IrInst* insts,
+    uint32_t inst_count,
+    const PhiArg* call_args,
+    uint32_t call_arg_count,
+    const IrNameTable* name_table,
+    const hex::decompiler::UserDecompileContext* user_ctx,
+    const TilSymbolTable* til_syms,
+    const ObjcSelectorTable* sel_table,
+    const ObjcSwiftConfig* config,
+    LoweredCallInfo* out_calls,
+    uint32_t out_call_cap,
+    uint32_t* out_call_count,
+    SwiftAbiSummary* out_summary) {
+  SwiftAbiSummary summary{};
+  if (out_call_count) *out_call_count = 0u;
+  if (!insts || inst_count == 0u) {
+    if (out_summary) *out_summary = summary;
+    return;
+  }
+
+  const ObjcSwiftConfig cfg = config ? *config : ObjcSwiftConfig{};
+  bool is_swift = cfg.force_swift_abi;
+  if (!is_swift && cfg.func_name && cfg.func_name_len > 0u) {
+    is_swift = is_swift_mangled_name(cfg.func_name, cfg.func_name_len);
+  }
+  if (!is_swift && name_table && name_table->func_name_len > 0u) {
+    is_swift = is_swift_mangled_name(name_table->func_name, name_table->func_name_len);
+  }
+  summary.is_swift_abi = is_swift;
+
+  // 1. Swift ABI special register recognition & promotion (x20=self, x21=error, x22=async).
+  if (is_swift) {
+    for (uint32_t i = 0u; i < inst_count; ++i) {
+      IrInst& ins = insts[i];
+      if (ins.dead) continue;
+      if (ins.op != OP_PARAM && ins.op != OP_CALLEE_SAVED) continue;
+      if (ins.slot == kSlotX0 + 20u) {
+        ins.op = OP_PARAM;
+        summary.uses_swift_self = true;
+        if (summary.swift_self_inst == kNoVal) summary.swift_self_inst = i;
+      } else if (ins.slot == kSlotX0 + 21u) {
+        ins.op = OP_PARAM;
+        summary.uses_swift_error = true;
+        if (summary.swift_error_inst == kNoVal) summary.swift_error_inst = i;
+      } else if (ins.slot == kSlotX0 + 22u) {
+        ins.op = OP_PARAM;
+        summary.uses_swift_async = true;
+        if (summary.swift_async_inst == kNoVal) summary.swift_async_inst = i;
+      }
+    }
+  }
+
+  // 2. Classify and lower OP_CALL / OP_TAILCALL instructions.
+  uint32_t emitted = 0u;
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    const IrInst& ins = insts[i];
+    if (ins.dead) continue;
+    if (ins.op != OP_CALL && ins.op != OP_TAILCALL) continue;
+
+    uint32_t sym_len = 0u;
+    const char* sym_name = resolve_call_target_name(i, ins.imm, name_table, user_ctx, til_syms, &sym_len);
+    if (!sym_name || sym_len == 0u) continue;
+
+    bool is_super2 = false;
+    bool is_stret = false;
+    char stub_sel[kObjcSelectorCap];
+    uint16_t stub_sel_len = 0u;
+    const ObjcSwiftCallKind kind = classify_objc_swift_symbol(
+        sym_name, sym_len, &is_super2, &is_stret, stub_sel, kObjcSelectorCap, &stub_sel_len);
+    if (kind == CALL_KIND_NORMAL) continue;
+
+    LoweredCallInfo info{};
+    info.inst_idx = i;
+    info.kind = kind;
+    info.is_super = (kind == CALL_KIND_OBJC_MSG_SEND_SUPER) ? 1u : 0u;
+    info.is_super2 = is_super2 ? 1u : 0u;
+    info.is_stret = is_stret ? 1u : 0u;
+    for (uint32_t k = 0u; k < kMaxObjcMsgArgs; ++k) info.msg_args[k] = kNoVal;
+    info.selector[0] = '\0';
+
+    uint32_t raw_args[16];
+    const uint32_t raw_argc = collect_call_args(ins, call_args, call_arg_count, raw_args);
+
+    if (kind == CALL_KIND_OBJC_MSG_SEND ||
+        kind == CALL_KIND_OBJC_MSG_SEND_SUPER ||
+        kind == CALL_KIND_OBJC_MSG_SEND_STUB) {
+      summary.objc_msgsend_count++;
+
+      // For `_stret`, x0 is the hidden return buffer, so receiver starts at arg 1 (on x86/old ABI);
+      // on ARM64 AAPCS64 indirect return uses x8 so x0 is still receiver, unless stret shifted.
+      const uint32_t recv_pos = 0u;
+      if (raw_argc > recv_pos) info.receiver_val = raw_args[recv_pos];
+
+      uint32_t first_msg_arg = 2u;
+      if (kind == CALL_KIND_OBJC_MSG_SEND_STUB) {
+        info.selector_len = static_cast<uint16_t>(
+            copy_str(info.selector, kObjcSelectorCap, stub_sel, stub_sel_len));
+        info.selector_resolved = (info.selector_len > 0u) ? 1u : 0u;
+        info.selector_val = kNoVal;
+        first_msg_arg = 1u;  // objc_msgSend$sel takes receiver in x0 and msg args starting in x1
+      } else {
+        if (raw_argc > 1u) {
+          info.selector_val = raw_args[1u];
+          if (resolve_selector_from_val(
+                  insts, inst_count, info.selector_val, sel_table,
+                  info.selector, kObjcSelectorCap, &info.selector_len)) {
+            info.selector_resolved = 1u;
+          }
+        }
+        first_msg_arg = 2u;
+      }
+
+      uint8_t expected_args = 0u;
+      if (info.selector_resolved) {
+        expected_args = count_selector_colons(info.selector, info.selector_len);
+      } else if (raw_argc > first_msg_arg) {
+        const uint32_t avail = raw_argc - first_msg_arg;
+        expected_args = static_cast<uint8_t>(avail > kMaxObjcMsgArgs ? kMaxObjcMsgArgs : avail);
+      }
+
+      uint8_t bound = 0u;
+      for (uint8_t a = 0u; a < expected_args && (first_msg_arg + a) < raw_argc && bound < kMaxObjcMsgArgs; ++a) {
+        info.msg_args[bound++] = raw_args[first_msg_arg + a];
+      }
+      info.msg_arg_count = bound;
+    } else if (kind == CALL_KIND_OBJC_ARC_RETAIN ||
+               kind == CALL_KIND_OBJC_ARC_RELEASE ||
+               kind == CALL_KIND_OBJC_ARC_STORE_STRONG) {
+      info.is_arc_op = 1u;
+      summary.objc_arc_count++;
+      if (raw_argc > 0u) info.receiver_val = raw_args[0u];
+      if (kind == CALL_KIND_OBJC_ARC_STORE_STRONG && raw_argc > 1u) {
+        info.msg_args[0] = raw_args[1u];
+        info.msg_arg_count = 1u;
+      }
+    } else if (kind == CALL_KIND_SWIFT_ARC_RETAIN) {
+      info.is_arc_op = 1u;
+      summary.swift_retain_count++;
+      if (raw_argc > 0u) info.receiver_val = raw_args[0u];
+    } else if (kind == CALL_KIND_SWIFT_ARC_RELEASE) {
+      info.is_arc_op = 1u;
+      summary.swift_release_count++;
+      if (raw_argc > 0u) info.receiver_val = raw_args[0u];
+    } else {
+      if (raw_argc > 0u) info.receiver_val = raw_args[0u];
+    }
+
+    if (out_calls && emitted < out_call_cap) {
+      out_calls[emitted] = info;
+    }
+    ++emitted;
+  }
+
+  if (out_call_count) *out_call_count = (out_calls && emitted > out_call_cap) ? out_call_cap : emitted;
+  if (out_summary) *out_summary = summary;
+}
+
+uint32_t format_lowered_objc_call(
+    const LoweredCallInfo& info,
+    const IrNameTable* name_table,
+    bool objc_c_syntax,
+    char* out_buf,
+    uint32_t out_cap) {
+  if (!out_buf || out_cap == 0u) return 0u;
+  out_buf[0] = '\0';
+  if (info.kind != CALL_KIND_OBJC_MSG_SEND &&
+      info.kind != CALL_KIND_OBJC_MSG_SEND_SUPER &&
+      info.kind != CALL_KIND_OBJC_MSG_SEND_STUB) {
+    return 0u;
+  }
+
+  uint32_t pos = 0u;
+
+  if (objc_c_syntax || !info.selector_resolved) {
+    if (info.is_super2) {
+      append_cstr(out_buf, out_cap, pos, "objc_msgSendSuper2(");
+    } else if (info.is_super) {
+      append_cstr(out_buf, out_cap, pos, "objc_msgSendSuper(");
+    } else {
+      append_cstr(out_buf, out_cap, pos, "objc_msgSend(");
+    }
+    append_val_name(info.receiver_val, name_table, out_buf, out_cap, pos);
+    append_cstr(out_buf, out_cap, pos, ", ");
+    if (info.selector_resolved) {
+      append_char(out_buf, out_cap, pos, '"');
+      append_str(out_buf, out_cap, pos, info.selector, info.selector_len);
+      append_char(out_buf, out_cap, pos, '"');
+    } else {
+      append_val_name(info.selector_val, name_table, out_buf, out_cap, pos);
+    }
+    for (uint8_t i = 0u; i < info.msg_arg_count; ++i) {
+      append_cstr(out_buf, out_cap, pos, ", ");
+      append_val_name(info.msg_args[i], name_table, out_buf, out_cap, pos);
+    }
+    append_char(out_buf, out_cap, pos, ')');
+    return pos;
+  }
+
+  // Objective-C bracket syntax: [receiver sel] or [receiver part0:arg0 part1:arg1]
+  append_char(out_buf, out_cap, pos, '[');
+  if (info.is_super) {
+    append_cstr(out_buf, out_cap, pos, "super");
+  } else {
+    append_val_name(info.receiver_val, name_table, out_buf, out_cap, pos);
+  }
+  append_char(out_buf, out_cap, pos, ' ');
+
+  const uint8_t colons = count_selector_colons(info.selector, info.selector_len);
+  if (colons == 0u) {
+    append_str(out_buf, out_cap, pos, info.selector, info.selector_len);
+  } else {
+    uint32_t part_start = 0u;
+    uint8_t arg_idx = 0u;
+    for (uint32_t i = 0u; i < info.selector_len; ++i) {
+      if (info.selector[i] == ':') {
+        if (arg_idx > 0u) append_char(out_buf, out_cap, pos, ' ');
+        append_str(out_buf, out_cap, pos, info.selector + part_start, (i - part_start) + 1u);
+        if (arg_idx < info.msg_arg_count) {
+          append_val_name(info.msg_args[arg_idx], name_table, out_buf, out_cap, pos);
+        } else {
+          append_cstr(out_buf, out_cap, pos, "0");
+        }
+        ++arg_idx;
+        part_start = i + 1u;
+      }
+    }
+    if (part_start < info.selector_len) {
+      append_str(out_buf, out_cap, pos, info.selector + part_start, info.selector_len - part_start);
+    }
+  }
+
+  append_char(out_buf, out_cap, pos, ']');
+  return pos;
+}
+
+}  // namespace hex::decompiler::ir
