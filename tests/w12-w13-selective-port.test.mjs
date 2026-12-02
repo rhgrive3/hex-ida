@@ -194,6 +194,8 @@ test('rewriteTypedPointersWasm: typed pointer indexing and C11 safety guards', (
   assert.match(out, /\(\(uint64_t\)a\)\s*<<\s*32/);
   // void * must not be turned into void pointer arithmetic `vp[...]`
   assert.doesNotMatch(out, /\bvp\[/);
+  // varargs argument cast must be strictly preserved
+  assert.match(out, /printf\("%d %llu",\s*\(int\)a,\s*\(unsigned long long\)hi\);/);
 
   // Unchanged clean function must return null
   const clean = [
@@ -243,6 +245,14 @@ test('rewriteTypedPointersOnLines: string arrays, object metadata preservation, 
 
   // Disabled via option returns original array
   assert.equal(rewriteTypedPointersOnLines(objLines, { ptrArrayPass: false }), objLines);
+
+  // Line-count-mismatch fallback: if rewritten text splits to a different line count
+  // (e.g., an input element contains an embedded newline), return original array reference unchanged
+  const multiLineElem = [
+    { text: 'int load_idx(int *p) {\n    return *(int *)((char *)p + 8);', addr: 0x3000n, kind: 'stmt', row: 0 },
+    { text: '}', addr: 0x3004n, kind: 'close', row: 1 },
+  ];
+  assert.equal(rewriteTypedPointersOnLines(multiLineElem), multiLineElem);
 
   // Empty array returns safely
   const empty = [];
@@ -338,7 +348,58 @@ test('Pattern A3 while(1) structuring: C++/JS 1:1 parity and safety guards', () 
     '    if (v1 > 0)',
     '        goto L_braceless;',
   ];
-  assertLoopParity('a3-guard-braceless-if', bracelessIf);
+  const outBraceless = assertLoopParity('a3-guard-braceless-if', bracelessIf);
+  if (outBraceless !== null) {
+    assert.match(outBraceless, /\bgoto\s+L_braceless;/);
+  }
+
+  // Negative 3b: braceless if immediately before label must NOT wrap label..goto into while(1)
+  const labelBracelessIf = [
+    '    if (cond)',
+    '        L_lbl_braceless:',
+    '        v1 = step(v1);',
+    '        goto L_lbl_braceless;',
+  ];
+  const outLblBraceless = assertLoopParity('a3-guard-label-braceless-if', labelBracelessIf);
+  if (outLblBraceless !== null) {
+    assert.match(outLblBraceless, /\bgoto\s+L_lbl_braceless;/);
+  }
+
+  // Negative 3c: continue inside inner switch targets enclosing loop -> must NOT be wrapped
+  const innerSwitchCont = [
+    '    while (outer_cond) {',
+    '        L_sw_cont:',
+    '        switch (v1) {',
+    '        case 1:',
+    '            continue;',
+    '        default:',
+    '            return v1;',
+    '        }',
+    '        goto L_sw_cont;',
+    '    }',
+  ];
+  const outSwCont = assertLoopParity('a3-guard-inner-switch-continue', innerSwitchCont);
+  if (outSwCont !== null) {
+    assert.match(outSwCont, /\bgoto\s+L_sw_cont;/);
+  }
+
+  // Positive with Allman-style inner switch: break inside Allman switch does NOT target outer loop
+  const allmanInnerSwitch = [
+    '    L_allman_sw:',
+    '    switch (v1)',
+    '    {',
+    '    case 1:',
+    '        v1 = 2;',
+    '        break;',
+    '    default:',
+    '        return v1;',
+    '    }',
+    '    goto L_allman_sw;',
+  ];
+  const outAllmanSw = assertLoopParity('a3-allman-inner-switch-break-allowed', allmanInnerSwitch);
+  assert.ok(outAllmanSw !== null);
+  assert.match(outAllmanSw, /\bwhile\s*\(/);
+  assert.doesNotMatch(outAllmanSw, /\bgoto\s+L_allman_sw;/);
 
   // Positive with nested switch: break inside inner switch does NOT target outer loop
   const innerSwitch = [
@@ -374,7 +435,7 @@ test('Pattern A3 while(1) structuring: C++/JS 1:1 parity and safety guards', () 
 // ---------------------------------------------------------------------------
 // 4. Declaration grouping expansion (ida_layout_decls / ida-layout.js parity)
 // ---------------------------------------------------------------------------
-test('ida-layout declaration grouping: const-init scalars grouped, arrays/ptrs/calls excluded, C++/JS parity', () => {
+test('ida-layout declaration grouping: const-init scalars grouped, pointer * preserved, arrays/calls excluded, C++/JS parity', () => {
   const assertLayoutParity = (label, lines, opts = {}) => {
     const recs = makeLayoutRecs(lines);
     const jsRes = polishLayout(recs, { ...opts, _engine: 'js' });
@@ -412,7 +473,10 @@ test('ida-layout declaration grouping: const-init scalars grouped, arrays/ptrs/c
     // Same-type simple const-init scalars should group
     assert.match(text, /uint64 v1 = 0,\s*v2 = 0;/);
     assert.match(text, /uint32_t v3 = 0,\s*v4 = 0;/);
-    // Arrays and call initializers must NOT be merged together (pointer cast-inits are also excluded from scalar const-init)
+    // Pointer declarations, if grouped, must preserve `*` on every declarator (never `int *p1 = 0, p2 = 0;`)
+    assert.doesNotMatch(text, /int \*p1 = 0,\s*p2 = 0;/);
+    assert.match(text, /int \*p1 = 0,(?:\s*\*p2 = 0;|\n\s*int \*p2 = 0;)|int \*p1 = 0;\n\s*int \*p2 = 0;/);
+    // Arrays and call initializers must NOT be merged together
     assert.match(text, /int arr\[4\] = \{0\};/);
     assert.match(text, /int c1 = helper\(a\);/);
     assert.match(text, /int c2 = helper\(a \+ 1\);/);
@@ -560,23 +624,56 @@ test('ida-frame bounded-escape 7 functions: partial stack promotion and C++/JS 1
     assert.deepStrictEqual(normFrameRecs(rWasm), normFrameRecs(rJs), `${tc.name}: WASM diverged from JS`);
     assert.ok(Array.isArray(rWasm), `${tc.name}: expected stack frame promotion`);
     const outText = rWasm.map((r) => r.code).join('\n');
-    // Non-overlapping scalar slot should be promoted (no raw sp + 40 / sp + 32 access remaining)
-    assert.doesNotMatch(outText, /\*\(uint32_t \*\)\(sp \+ (?:32|40)\)/, `${tc.name}: expected scalar slot promotion`);
+    // Non-overlapping scalar slot must actually be promoted (no raw ((uintptr_t)(sp) + 32|40) remaining)
+    assert.doesNotMatch(outText, /\(\(uintptr_t\)\(sp\)\s*\+\s*(?:32|40)\)/, `${tc.name}: expected scalar slot promotion`);
+    assert.match(outText, /\blocal_(?:frame|var)_(?:20|28)\b/, `${tc.name}: expected promoted scalar local variable`);
+    if (tc.name === 'posix_memalign') {
+      assert.match(outText, /&local_var_10\b/, 'posix_memalign: expected touching.length===0 BYREF scalar promotion');
+      assert.doesNotMatch(outText, /\bstack_buf\b/, 'posix_memalign: expected no stack_buf fallback');
+    }
     // Never disguise stack buffer as local_buf
     assert.doesNotMatch(outText, /\blocal_buf\b/);
   }
 
   // ret_dead guard: when return value of __memcpy_chk is live (escapes), arg 0 must NOT be treated as bounded-only
+  // so high-offset scalar slot sp + 40 stays inside stack_buf instead of promoting to local_frame_28
   const liveRetLines = [
-    'uint8_t __hex_stack_frame[64];',
-    'uint64 sp = (uint64)(uintptr_t)__hex_stack_frame;',
-    'void *retp = __memcpy_chk((void *)(uintptr_t)(sp + 16), (const void *)(uintptr_t)a0, 16, 16);',
-    'return (uint64)(uintptr_t)retp;',
+    'uint8_t __hex_stack_frame[4096] = {0};',
+    'uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    'sp = sp - 64;',
+    '*(uint32_t *)((uintptr_t)(sp) + 40) = 0x99u;',
+    'x0 = __memcpy_chk((void *)(uintptr_t)(sp + 16), (const void *)(uintptr_t)a0, 16, 16);',
+    'x8 = *(uint32_t *)((uintptr_t)(sp) + 40);',
+    'sp = sp + 64;',
+    'return x0 + x8;',
   ];
   const liveJs = promoteStackSlots(makeFrameBody(liveRetLines), 1, { _engine: 'js', reexecutable: true });
   resetAllTelemetry();
   const liveWasm = promoteStackSlots(makeFrameBody(liveRetLines), 1, { _engine: 'wasm', reexecutable: true });
+  assert.ok(Array.isArray(liveWasm), '__memcpy_chk live-ret: expected non-null frame promotion result');
   assert.deepStrictEqual(normFrameRecs(liveWasm), normFrameRecs(liveJs), '__memcpy_chk live-ret parity');
+  const liveText = liveWasm.map((r) => r.code).join('\n');
+  assert.match(liveText, /\bstack_buf\b/, '__memcpy_chk live-ret: expected stack_buf retention');
+  assert.doesNotMatch(liveText, /\blocal_frame_28\b/, '__memcpy_chk live-ret: sp+40 must NOT promote when arg 0 escapes via live return');
+
+  // arg_idx == 1 (source buffer) is bounded even when return value is live
+  const srcArgLiveRetLines = [
+    'uint8_t __hex_stack_frame[4096] = {0};',
+    'uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    'sp = sp - 64;',
+    '*(uint32_t *)((uintptr_t)(sp) + 40) = 0xAAu;',
+    'x0 = __memcpy_chk((void *)(uintptr_t)a0, (const void *)(uintptr_t)(sp + 16), 16, 16);',
+    'x8 = *(uint32_t *)((uintptr_t)(sp) + 40);',
+    'sp = sp + 64;',
+    'return x0 + x8;',
+  ];
+  const srcArgJs = promoteStackSlots(makeFrameBody(srcArgLiveRetLines), 1, { _engine: 'js', reexecutable: true });
+  resetAllTelemetry();
+  const srcArgWasm = promoteStackSlots(makeFrameBody(srcArgLiveRetLines), 1, { _engine: 'wasm', reexecutable: true });
+  assert.ok(Array.isArray(srcArgWasm), '__memcpy_chk arg1 live-ret: expected non-null frame promotion result');
+  assert.deepStrictEqual(normFrameRecs(srcArgWasm), normFrameRecs(srcArgJs), '__memcpy_chk arg1 live-ret parity');
+  const srcArgText = srcArgWasm.map((r) => r.code).join('\n');
+  assert.match(srcArgText, /\blocal_(?:frame|var)_28\b/, '__memcpy_chk arg1 live-ret: sp+40 should promote when stack slot is only source arg 1');
 });
 
 // ---------------------------------------------------------------------------

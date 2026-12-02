@@ -6170,11 +6170,12 @@ export function idaStyleLines(lines, options = {}) {
       segments.push({ lines: done ?? part, helper: foldHelpers && !!sigs[c] && c !== target, from });
     }
     segments.push({ lines: lines.slice(tail), helper: false, from: tail });
-    const rawEngine = options?._engine ?? (typeof globalThis !== 'undefined' ? globalThis.HEX_ENGINE : undefined);
+    const rawEngine = options?._engine
+      ?? (typeof globalThis !== 'undefined' ? (globalThis.HEX_ENGINE ?? globalThis.__HEX_ENGINE_MODE__) : undefined)
+      ?? (typeof process !== 'undefined' && process && process.env ? process.env.HEX_ENGINE : undefined);
     const forcedEngine = rawEngine != null ? String(rawEngine).trim().toLowerCase() : '';
-    const shouldRunPtrArray = forcedEngine !== 'js'
-      && forcedEngine !== 'wasm'
-      && options?.ptrArrayPass !== false;
+    const shouldRunPtrArray = options?.ptrArrayPass === true
+      || (forcedEngine !== 'js' && forcedEngine !== 'wasm' && options?.ptrArrayPass !== false);
     const applyPtrArrayPass = (arr) => {
       if (!shouldRunPtrArray) return arr;
       const next = rewriteTypedPointersOnLines(arr, options);

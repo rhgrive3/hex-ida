@@ -3135,61 +3135,67 @@ static PtrArrayRewriteStatus rewrite_ptr_array_pass_a(
     }
   }
 
-    // Pass 3: Collect final non-overlapping edits for this function.
-    for (uint32_t i = 0u; i < var_count; ++i) {
-      if (!vars[i].promoted) continue;
+    // Pass 3: Collect final non-overlapping edits for this function atomically.
+    // If kMaxEdits is exceeded mid-function, roll back all edits for this function
+    // so partial promotion (e.g. RETYPE_VAR without STRIP_ALLOC_CAST) can never occur.
+    const uint32_t fn_start_edits = edit_count;
+    bool fn_overflow = false;
+    auto push_fn_edit = [&](const Edit& e) {
       if (edit_count < kMaxEdits) {
-        Edit e{};
-        e.start = vars[i].type_span.off;
-        e.end = vars[i].name.off;
-        e.kind = EditKind::RETYPE_VAR;
-        e.var_idx = static_cast<uint16_t>(i);
-        e.var_name = vars[i].name;
-        e.inferred_type = vars[i].inferred_type;
         edits[edit_count++] = e;
+      } else {
+        fn_overflow = true;
       }
-      if (vars[i].alloc_init_span.len > 0u && vars[i].alloc_call_span.len > 0u && edit_count < kMaxEdits) {
-        Edit e{};
-        e.start = vars[i].alloc_init_span.off;
-        e.end = vars[i].alloc_init_span.off + vars[i].alloc_init_span.len;
-        e.kind = EditKind::STRIP_ALLOC_CAST;
-        e.var_idx = static_cast<uint16_t>(i);
-        e.var_name = vars[i].name;
-        e.expr = vars[i].alloc_call_span;
-        edits[edit_count++] = e;
+    };
+
+    for (uint32_t i = 0u; i < var_count && !fn_overflow; ++i) {
+      if (!vars[i].promoted) continue;
+      Edit e{};
+      e.start = vars[i].type_span.off;
+      e.end = vars[i].name.off;
+      e.kind = EditKind::RETYPE_VAR;
+      e.var_idx = static_cast<uint16_t>(i);
+      e.var_name = vars[i].name;
+      e.inferred_type = vars[i].inferred_type;
+      push_fn_edit(e);
+      if (vars[i].alloc_init_span.len > 0u && vars[i].alloc_call_span.len > 0u && !fn_overflow) {
+        Edit ae{};
+        ae.start = vars[i].alloc_init_span.off;
+        ae.end = vars[i].alloc_init_span.off + vars[i].alloc_init_span.len;
+        ae.kind = EditKind::STRIP_ALLOC_CAST;
+        ae.var_idx = static_cast<uint16_t>(i);
+        ae.var_name = vars[i].name;
+        ae.expr = vars[i].alloc_call_span;
+        push_fn_edit(ae);
       }
     }
 
-    for (uint32_t a = 0u; a < alloc_rewrite_count; ++a) {
+    for (uint32_t a = 0u; a < alloc_rewrite_count && !fn_overflow; ++a) {
       const AllocRewrite& ar = alloc_rewrites[a];
       if (!vars[ar.var_idx].promoted) continue;
-      if (edit_count < kMaxEdits) {
-        Edit e{};
-        e.start = ar.rhs_span.off;
-        e.end = ar.rhs_span.off + ar.rhs_span.len;
-        e.kind = EditKind::STRIP_ALLOC_CAST;
-        e.var_idx = ar.var_idx;
-        e.var_name = vars[ar.var_idx].name;
-        e.expr = ar.call_span;
-        edits[edit_count++] = e;
-      }
+      Edit e{};
+      e.start = ar.rhs_span.off;
+      e.end = ar.rhs_span.off + ar.rhs_span.len;
+      e.kind = EditKind::STRIP_ALLOC_CAST;
+      e.var_idx = ar.var_idx;
+      e.var_name = vars[ar.var_idx].name;
+      e.expr = ar.call_span;
+      push_fn_edit(e);
     }
 
-    for (uint32_t f = 0u; f < free_rewrite_count; ++f) {
+    for (uint32_t f = 0u; f < free_rewrite_count && !fn_overflow; ++f) {
       const FreeCastRewrite& fr = free_rewrites[f];
       if (!vars[fr.var_idx].promoted) continue;
-      if (edit_count < kMaxEdits) {
-        Edit e{};
-        e.start = fr.arg_span.off;
-        e.end = fr.arg_span.off + fr.arg_span.len;
-        e.kind = EditKind::SIMPLIFY_FREE;
-        e.var_idx = fr.var_idx;
-        e.var_name = vars[fr.var_idx].name;
-        edits[edit_count++] = e;
-      }
+      Edit e{};
+      e.start = fr.arg_span.off;
+      e.end = fr.arg_span.off + fr.arg_span.len;
+      e.kind = EditKind::SIMPLIFY_FREE;
+      e.var_idx = fr.var_idx;
+      e.var_name = vars[fr.var_idx].name;
+      push_fn_edit(e);
     }
 
-    for (uint32_t d = 0u; d < deref_count; ++d) {
+    for (uint32_t d = 0u; d < deref_count && !fn_overflow; ++d) {
       const DerefMatch& dm = derefs[d];
       const bool promoted = (dm.var_idx != 0xFFFFu && vars[dm.var_idx].promoted);
       const bool is_cast_ptr = dm.is_cast_ptr && !promoted;
@@ -3197,30 +3203,32 @@ static PtrArrayRewriteStatus rewrite_ptr_array_pass_a(
         const VarEntry& v = vars[dm.var_idx];
         if (!v.is_typed_ptr && !v.is_void_ptr && !v.promoted && !is_cast_ptr) continue;
       }
-      if (edit_count < kMaxEdits) {
-        Edit e{};
-        e.start = dm.span_start;
-        e.end = dm.span_end;
-        e.kind = dm.kind;
-        e.var_idx = dm.var_idx;
-        e.var_name = (dm.var_idx != 0xFFFFu) ? vars[dm.var_idx].name : Slice{0u, 0u};
-        e.num_val = dm.num_val;
-        e.is_neg = dm.is_neg;
-        e.base_is_byte_ptr = dm.base_is_byte_ptr;
-        e.base_expr = dm.base_expr;
-        e.cast_type_span = dm.cast_type_span;
-        if (is_cast_ptr) {
-          if (dm.kind == EditKind::DEREF_ZERO) e.kind = EditKind::CAST_PTR_ZERO;
-          else if (dm.kind == EditKind::DEREF_CONST_IDX) e.kind = EditKind::CAST_PTR_CONST_IDX;
-          else if (dm.kind == EditKind::DEREF_EXPR_IDX) e.kind = EditKind::CAST_PTR_EXPR_IDX;
-          else if (dm.kind == EditKind::DEREF_SHIFT_IDX) e.kind = EditKind::CAST_PTR_SHIFT_IDX;
-          else if (dm.kind == EditKind::DEREF_MUL_IDX) e.kind = EditKind::CAST_PTR_MUL_IDX;
-        }
-        e.expr = (dm.kind == EditKind::SIMPLIFY_ZERO_OFF_DEREF)
-                     ? Slice{dm.span_start, dm.cast_close_pos - dm.span_start + 1u}
-                     : dm.expr;
-        edits[edit_count++] = e;
+      Edit e{};
+      e.start = dm.span_start;
+      e.end = dm.span_end;
+      e.kind = dm.kind;
+      e.var_idx = dm.var_idx;
+      e.var_name = (dm.var_idx != 0xFFFFu) ? vars[dm.var_idx].name : Slice{0u, 0u};
+      e.num_val = dm.num_val;
+      e.is_neg = dm.is_neg;
+      e.base_is_byte_ptr = dm.base_is_byte_ptr;
+      e.base_expr = dm.base_expr;
+      e.cast_type_span = dm.cast_type_span;
+      if (is_cast_ptr) {
+        if (dm.kind == EditKind::DEREF_ZERO) e.kind = EditKind::CAST_PTR_ZERO;
+        else if (dm.kind == EditKind::DEREF_CONST_IDX) e.kind = EditKind::CAST_PTR_CONST_IDX;
+        else if (dm.kind == EditKind::DEREF_EXPR_IDX) e.kind = EditKind::CAST_PTR_EXPR_IDX;
+        else if (dm.kind == EditKind::DEREF_SHIFT_IDX) e.kind = EditKind::CAST_PTR_SHIFT_IDX;
+        else if (dm.kind == EditKind::DEREF_MUL_IDX) e.kind = EditKind::CAST_PTR_MUL_IDX;
       }
+      e.expr = (dm.kind == EditKind::SIMPLIFY_ZERO_OFF_DEREF)
+                   ? Slice{dm.span_start, dm.cast_close_pos - dm.span_start + 1u}
+                   : dm.expr;
+      push_fn_edit(e);
+    }
+
+    if (fn_overflow) {
+      edit_count = fn_start_edits;
     }
   }
 

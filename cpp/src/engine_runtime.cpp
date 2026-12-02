@@ -1182,16 +1182,21 @@ HexStatus hex_engine_rewrite_typed_pointers_c(
     uint32_t dst_cap,
     uint32_t* out_len,
     uint32_t readable_mode) {
+  ensure_initialized();
   if (out_len) *out_len = 0u;
 #if defined(HEX_HAS_DECOMP_PASSES)
-  if (!src || src_len == 0u || !dst || dst_cap == 0u || !out_len) {
+  if (!src || !dst || dst_cap == 0u || !out_len) {
     return HEX_ERR_INVALID_ARG;
   }
   const uintptr_t s_lo = reinterpret_cast<uintptr_t>(src);
   const uintptr_t s_hi = s_lo + static_cast<uintptr_t>(src_len);
   const uintptr_t d_lo = reinterpret_cast<uintptr_t>(dst);
   const uintptr_t d_hi = d_lo + static_cast<uintptr_t>(dst_cap);
-  if (s_hi < s_lo || d_hi < d_lo || (s_lo < d_hi && d_lo < s_hi)) {
+  const uintptr_t o_lo = reinterpret_cast<uintptr_t>(out_len);
+  const uintptr_t o_hi = o_lo + sizeof(uint32_t);
+  if (s_hi < s_lo || d_hi < d_lo || o_hi < o_lo ||
+      (s_lo < d_hi && d_lo < s_hi) ||
+      (o_lo < d_hi && d_lo < o_hi)) {
     return HEX_ERR_INVALID_ARG;
   }
   const hex::decompiler::PtrArrayRewriteStatus st =

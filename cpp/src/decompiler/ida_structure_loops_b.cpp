@@ -921,13 +921,23 @@ static bool has_unscoped_break_or_continue(const WorkRec* rs, uint32_t start, ui
         is_allman_hdr = !c.ends_with_c("{") && !c.ends_with_c(";");
         is_allman_sw = true;
       }
+      uint32_t allman_brace_idx = 0u;
       if (is_allman_hdr) {
         uint32_t nk = k + 1u;
         while (nk < end && rs[nk].blank) ++nk;
         if (nk < end && rs[nk].indent == ind && rs[nk].code.eq_c("{")) {
           opens_loop = !is_allman_sw;
           opens_switch = is_allman_sw;
+          allman_brace_idx = nk;
         }
+      }
+      if (opens_loop || opens_switch) {
+        if (sp >= 128u) return true; // conservative bail
+        stack[sp++] = {ind, opens_switch};
+        if (opens_switch) ++switch_depth;
+        else ++loop_depth;
+        if (allman_brace_idx > k) k = allman_brace_idx;
+        continue;
       }
     }
     if (opens_loop || opens_switch) {
@@ -1025,14 +1035,20 @@ bool pass_structure_backedge_while_one(StructCtx& ctx, const AVec<WorkRec>& rs, 
     if (!(lbl_ind == goto_ind || (lbl_ind == 0u && goto_ind == ctx.min_ind))) continue;
     uint8_t loop_ind = goto_ind;
 
-    // (c) `goto lbl;` must not be preceded by a braceless control statement
+    // (c) Neither the label `i` nor `goto lbl;` (`g_idx`) may be preceded by a braceless control statement
+    if (is_preceded_by_braceless_parent(rs.data, i)) continue;
+    {
+      int32_t prev_lbl = static_cast<int32_t>(i) - 1;
+      while (prev_lbl >= 0 && rs[static_cast<uint32_t>(prev_lbl)].blank) --prev_lbl;
+      if (prev_lbl >= 0 && is_braceless_ctrl(rs[static_cast<uint32_t>(prev_lbl)].code)) continue;
+    }
     if (is_preceded_by_braceless_parent(rs.data, g_idx)) continue;
     int32_t prev_nb = static_cast<int32_t>(g_idx) - 1;
     while (prev_nb > static_cast<int32_t>(i) && rs[static_cast<uint32_t>(prev_nb)].blank) --prev_nb;
     if (prev_nb <= static_cast<int32_t>(i)) continue; // empty body
     if (is_braceless_ctrl(rs[static_cast<uint32_t>(prev_nb)].code)) continue;
 
-    // Verify intermediate lines: indent >= loop_ind, balanced braces (never negative), no top-level `}` / `case` / `default` / decl
+    // Verify intermediate lines: indent >= loop_ind, balanced braces (never negative even mid-line), no top-level `}` / `case` / `default` / decl
     bool ok = true;
     int32_t brace_depth = 0;
     for (uint32_t k = i + 1u; k < g_idx; ++k) {
@@ -1048,10 +1064,14 @@ bool pass_structure_backedge_while_one(StructCtx& ctx, const AVec<WorkRec>& rs, 
         }
       }
       for (uint32_t ci = 0u; ci < kc.n; ++ci) {
-        if (kc.p[ci] == '{') ++brace_depth;
-        else if (kc.p[ci] == '}') --brace_depth;
+        if (kc.p[ci] == '{') {
+          ++brace_depth;
+        } else if (kc.p[ci] == '}') {
+          --brace_depth;
+          if (brace_depth < 0) { ok = false; break; }
+        }
       }
-      if (brace_depth < 0) { ok = false; break; }
+      if (!ok) break;
     }
     if (!ok || brace_depth != 0) continue;
 

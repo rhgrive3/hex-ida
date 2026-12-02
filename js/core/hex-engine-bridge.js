@@ -7520,10 +7520,10 @@ export function rewriteTypedPointersWasm(text, readableMode = false) {
   const srcBytes = textEncoder.encode(text);
   const srcLen = srcBytes.length;
   if (srcLen === 0 || srcLen > 512 * 1024) return null;
-  const dstCap = Math.min(Math.max(srcLen * 2 + 4096, 65536), 512 * 1024);
+  const dstCap = Math.min(Math.max(srcLen * 2 + 4096, 65536), 768 * 1024);
 
-  ex.hex_engine_scratch_reset();
   try {
+    ex.hex_engine_scratch_reset();
     const srcPtr = ex.hex_engine_scratch_alloc(srcLen + 1) >>> 0;
     const dstPtr = ex.hex_engine_scratch_alloc(dstCap) >>> 0;
     const outLenPtr = ex.hex_engine_scratch_alloc(4) >>> 0;
@@ -7545,6 +7545,7 @@ export function rewriteTypedPointersWasm(text, readableMode = false) {
     if (status !== 0) return null;
 
     const outLen = new DataView(ex.memory.buffer).getUint32(outLenPtr, true);
+    recordWasmCall('ida_ptr_array');
     if (outLen === 0 || outLen >= dstCap) return null;
 
     return textDecoder.decode(new Uint8Array(ex.memory.buffer, dstPtr, outLen));

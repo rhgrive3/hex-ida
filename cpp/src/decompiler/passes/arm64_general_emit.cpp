@@ -11924,6 +11924,7 @@ static uint32_t scan_arm64_jumptables(
               if ((cw & 0xFFFFFC1Fu) == 0xD65F0000u) break;
               if ((cw & 0x1F800000u) == 0x11000000u && ((cw >> 29u) & 3u) == 3u && (cw & 31u) == 31u) {
                 const uint8_t cmp_rn = static_cast<uint8_t>((cw >> 5u) & 31u);
+                const bool cmp_is64 = ((cw >> 31u) & 1u) != 0u;
                 const uint32_t sh = (cw >> 22u) & 1u;
                 const uint32_t imm = ((cw >> 10u) & 0xFFFu) << (sh ? 12u : 0u);
                 bool idx_matches = (!has_load || cmp_rn == index_reg);
@@ -11986,6 +11987,7 @@ static uint32_t scan_arm64_jumptables(
                         const uint32_t ssize = (sw >> 30u) & 3u;
                         const uint32_t store_width = (ssize == 3u) ? 8u : ((ssize == 2u) ? 4u : 0u);
                         if (store_width != reload_width) continue;
+                        if (!cmp_is64 && store_width != 4u) continue;
                         int64_t soff = 0;
                         bool is_st = false;
                         if ((sw & 0x3B000000u) == 0x39000000u && ((sw >> 26u) & 1u) == 0u && ((sw >> 22u) & 3u) == 0u) {

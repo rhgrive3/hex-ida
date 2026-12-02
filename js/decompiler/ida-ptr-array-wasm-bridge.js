@@ -29,7 +29,8 @@ export function rewriteTypedPointersOnLines(lines, options = {}) {
   const flatText = lines.map(getLineText).join('\n');
   if (!flatText) return lines;
 
-  const rewritten = rewriteTypedPointersWasm(flatText, Boolean(options?.readableMode));
+  // Always run in C11-safe mode (readableMode = false) per Plan Section 1.1 / 3.1.
+  const rewritten = rewriteTypedPointersWasm(flatText, false);
   if (typeof rewritten !== 'string' || rewritten === flatText) return lines;
 
   const nextTexts = rewritten.split('\n');

@@ -5426,7 +5426,6 @@ function passStructureIfGoto(rs, ctx) {
   return null;
 }
 
-/** Pass 5e: move a single-ref, non-fallthrough, return-terminated label block to its sole `goto L;` site. */
 /** True if `rs[start..end)` contains a `break;` outside inner loops/switches or a `continue;` outside inner loops. */
 function hasUnscopedBreakOrContinue(rs, start, end) {
   const stack = [];
@@ -5466,13 +5465,23 @@ function hasUnscopedBreakOrContinue(rs, start, end) {
         isAllmanHdr = !c.endsWith('{') && !c.endsWith(';');
         isAllmanSw = true;
       }
+      let allmanBraceIdx = 0;
       if (isAllmanHdr) {
         let nk = k + 1;
         while (nk < end && rs[nk].blank) nk++;
         if (nk < end && rs[nk].indent === ind && rs[nk].code === '{') {
           opensLoop = !isAllmanSw;
           opensSwitch = isAllmanSw;
+          allmanBraceIdx = nk;
         }
+      }
+      if (opensLoop || opensSwitch) {
+        if (stack.length >= 128) return true;
+        stack.push({ indent: ind, isSwitch: opensSwitch });
+        if (opensSwitch) switchDepth++;
+        else loopDepth++;
+        if (allmanBraceIdx > k) k = allmanBraceIdx;
+        continue;
       }
     }
     if (opensLoop || opensSwitch) {
@@ -5530,14 +5539,18 @@ function passStructureBackedgeWhileOne(rs, ctx) {
     if (!(lblInd === gotoInd || (lblInd === 0 && gotoInd === ctx.minInd))) continue;
     const loopInd = gotoInd;
 
-    // (c) `goto lbl;` must not be preceded by a braceless control statement
+    // (c) Neither the label `i` nor `goto lbl;` (`gIdx`) may be preceded by a braceless control statement
+    if (isPrecededByBracelessParent(rs, i)) continue;
+    let prevLbl = i - 1;
+    while (prevLbl >= 0 && rs[prevLbl].blank) prevLbl--;
+    if (prevLbl >= 0 && BRACELESS_CTRL_RE.test(rs[prevLbl].code)) continue;
     if (isPrecededByBracelessParent(rs, gIdx)) continue;
     let prevNb = gIdx - 1;
     while (prevNb > i && rs[prevNb].blank) prevNb--;
     if (prevNb <= i) continue; // empty body
     if (BRACELESS_CTRL_RE.test(rs[prevNb].code)) continue;
 
-    // Verify intermediate lines: indent >= loopInd, balanced braces (never negative), no top-level `}` / `case` / `default` / decl
+    // Verify intermediate lines: indent >= loopInd, balanced braces (never negative even mid-line), no top-level `}` / `case` / `default` / decl
     let ok = true;
     let braceDepth = 0;
     for (let k = i + 1; k < gIdx; k++) {
@@ -5552,10 +5565,14 @@ function passStructureBackedgeWhileOne(rs, ctx) {
       }
       for (let ci = 0; ci < kc.length; ci++) {
         const ch = kc.charCodeAt(ci);
-        if (ch === 123) braceDepth++;
-        else if (ch === 125) braceDepth--;
+        if (ch === 123) {
+          braceDepth++;
+        } else if (ch === 125) {
+          braceDepth--;
+          if (braceDepth < 0) { ok = false; break; }
+        }
       }
-      if (braceDepth < 0) { ok = false; break; }
+      if (!ok) break;
     }
     if (!ok || braceDepth !== 0) continue;
 
@@ -5576,6 +5593,7 @@ function passStructureBackedgeWhileOne(rs, ctx) {
   return null;
 }
 
+/** Pass 5e: move a single-ref, non-fallthrough, return-terminated label block to its sole `goto L;` site. */
 function passMoveSingleRefReturnBlock(rs) {
   const gotoCounts = new Map();
   const gotoPos = new Map();
