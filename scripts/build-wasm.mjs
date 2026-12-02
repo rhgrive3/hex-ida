@@ -814,6 +814,14 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
   return cachedExports;
 }
 
+export function recoverHexEngineAfterTrap() {
+  cachedExports = null;
+  cachedInitFailed = false;
+  lastInitError = null;
+  initPromise = null;
+  initGeneration += 1;
+}
+
 export function resetHexEngineForTest() {
   initGeneration += 1;
   cachedBytes = null;

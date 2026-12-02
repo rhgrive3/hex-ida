@@ -12395,7 +12395,7 @@ static void detect_stack_canary_insns(
         const uint64_t page = (pc0 & ~0xFFFULL) + static_cast<uint64_t>(page_off);
         const uint64_t lo12 = static_cast<uint64_t>((w1 >> 10u) & 0xFFFu) * 8ULL;
         const uint64_t va = page + lo12;
-        if (g_rodata_ptr && va >= g_rodata_va && va < g_rodata_va + g_rodata_len) return false;
+        if (g_rodata_ptr && va >= g_rodata_va && (va - g_rodata_va) < static_cast<uint64_t>(g_rodata_len)) return false;
         *out_reg = rd1;
         *out_gid = va;
         *out_end = idx + 1u;

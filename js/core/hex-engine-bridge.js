@@ -55,6 +55,9 @@ const textDecoder = new TextDecoder();
 import * as wasmModuleApi from './hex-engine-wasm.js';
 
 function noteFallback(domain, reason) {
+  if (reason === 'wasm_exception' && typeof wasmModuleApi.recoverHexEngineAfterTrap === 'function') {
+    wasmModuleApi.recoverHexEngineAfterTrap();
+  }
   recordFallback(`${domain}:${reason}`);
   return null;
 }

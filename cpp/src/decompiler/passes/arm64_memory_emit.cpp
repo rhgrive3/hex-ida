@@ -434,6 +434,7 @@ HexStatus try_emit_arm64_memory(
   CleanPtrInfo ptr_info{};
   uint8_t param_int_bits[8];
   bool param_int_unsigned[8];
+  bool param_int_signedness_set[8];
   bool param_has_u32_off0[8];
   bool param_has_other_u32[8];
   bool param_has_nonzero_disp[8];
@@ -463,6 +464,7 @@ HexStatus try_emit_arm64_memory(
     param_is_ptr64[p] = false;
     param_int_bits[p] = 64u;
     param_int_unsigned[p] = false;
+    param_int_signedness_set[p] = false;
     param_has_u32_off0[p] = false;
     param_has_other_u32[p] = false;
     param_has_nonzero_disp[p] = false;
@@ -856,8 +858,15 @@ HexStatus try_emit_arm64_memory(
       used_clean_ptr_feature = true;
       ptr_info.depth[bp] = 1u;
       ptr_info.elem_bits[bp] = bits;
-      param_int_bits[ip] = (opt == 2u || opt == 6u) ? 32u : 64u;
-      param_int_unsigned[ip] = (opt == 2u);  // UXTW requires unsigned 32-bit index
+      const uint8_t req_bits = (opt == 2u || opt == 6u) ? 32u : 64u;
+      const bool req_unsigned = (opt == 2u);  // UXTW requires unsigned 32-bit index
+      if (param_int_signedness_set[ip] &&
+          (param_int_bits[ip] != req_bits || param_int_unsigned[ip] != req_unsigned)) {
+        return HEX_ERR_UNSUPPORTED;
+      }
+      param_int_bits[ip] = req_bits;
+      param_int_unsigned[ip] = req_unsigned;
+      param_int_signedness_set[ip] = true;
 
       ExprNode ln{};
       ln.kind = ExprKind::LoadIndexed;
