@@ -85,6 +85,34 @@ facade 側（`js/pinpoint.js:929-972`）は legacy の結果を受けて `narrow
 - CI: `.github/workflows/cross-binary-accuracy.yml` の `pinpoint` パーティション（`tests/accuracy-partitions.json`）。実バイナリは `npm run fixtures:large`（`tests/fixtures/real-binaries.json`、SHA-256 固定）。
 - ユニットテスト: `npm test` に入っているのは `pinpoint-partial-query-recall`、`pinpoint-generic-ranking-hygiene`、`pinpoint-p4-field-2group-likely`、`pinpoint-jev-shortlist`、`pinpoint-cxx-query-recovery-browser`、`pinpoint-jev-eligibility`、`pinpoint-false-likely-confidence`、`evidence-verdict`。**`pinpoint-legacy-hygiene.test.mjs`、`pinpoint-precision-tempo.test.mjs`、`pinpoint-rmw-structural.test.mjs`、`issue-5109-pinpoint-cancel-unexamined.mjs`、`ir-exact-constant-memo-and-pinpoint-budget.test.mjs` は `package.json` のどのスクリプトからも呼ばれていない**（2026-12-02 時点でローカル実行はすべて pass）。
 
+### 1.8 実バイナリでの実測ベースライン（main @ 6ec8109, 2026-12-02）
+
+取得: `npm run fixtures:large`（3 本とも Git blob SHA 一致）→ `python3 tests/oracle.py` + `tests/oracle-cfg-normalize.py` で oracle 生成。
+
+**(a) 既存ゲートそのまま**（`node tests/accuracy.mjs --only=pinpoint,pinpoint-partial`）
+
+| バイナリ | `pinpoint` | `pinpoint-partial` |
+|---|---|---|
+| BattleCats | 1.000（40/40） | 1.000（40/40） |
+| TsumTsum | 1.000（40/40） | **0.975（39/40）← ゲート 1.0 に不合格**。`touch timestamp → FBAdWebKitContentContainer._lastTouchStartTimestamp` |
+| YWP | N/A（0/0） | N/A（0/0） |
+
+**(b) 層別の拡張計測**（同じ正解定義。完全一致 / 末尾 2 語 / 先頭 2 語 / 末尾 2 語の語順逆転、各 150 問を全体から等間隔抽出。母集団: BattleCats 4462/1090/1025/1090、TsumTsum 4572/1115/1023/1115）
+
+| バイナリ | exact | tail | head | rev | confirmed の誤り | likely の誤り |
+|---|---|---|---|---|---|---|
+| BattleCats | 100.0% | 98.0% | 95.3% | 95.3% | **1 / 102** | 1 |
+| TsumTsum | 98.0% | 95.3% | 94.0% | 95.3% | **4 / 114** | 0 |
+
+- 正解候補は全問で候補リストに入っていた（`truthMissing = 0`）。**外れはすべて順位付けと判定の問題**で、候補生成の問題ではない。
+- **型クラスによる confirmed の偏り**: primitive は BattleCats 99/215、TsumTsum 111/215 が confirmed。object は BattleCats 1/274、TsumTsum 1/266 だけ。（D1 の定量化）
+- **正解フィールドのアクセサ検証率**: BattleCats 258/396（65%）、TsumTsum 257/376（68%）。検証できなかったアクセサの命令パターン（BattleCats）: レジスタ添字 ivar を含む 61、`objc_setProperty*` 25、`objc_storeStrong` 20、weak 系 12、`objc_getProperty` 9、40 命令超 6、未分類 39。TsumTsum も同じ傾向（未分類 47、レジスタ添字 27、weak 16 …）。（D2 の定量化）
+- **confirmed の誤りの実例**（すべて false-confident）:
+  - `touch timestamp`（TsumTsum, tail）: 正解 `GADTouchGestureRecognizer._lastTouchTimestamp`（NSDate、`field-name-contains`）の getter は `adrp x8; ldrsw x8,[x8,#0x39c]; ldr x0,[x0,x8]; ret`。`verify.js:49` が `indexed` を skip するため未検証。勝者は `field-name-words`（より弱い名前一致）だが `ldr d0,[x0,#imm]` で getter/setter とも検証され ×40×40。
+  - `current progress`（BattleCats, head）: 正解 `FBAdVideoProgressBar._currentProgressLabel`（UILabel、`contains`）の getter 4 命令 / setter 14 命令が未検証。words 一致の double が検証済みで **confirmed**。
+  - `shouldUseIDFV`（TsumTsum, exact）: 正解 `ISApplicationSettings._shouldUseIDFV` に対し、`SSESKAdNetworkService._shouldUseIdfv`（大文字小文字だけ違う）も `field-name-asked` になり、setter まで検証された方が **confirmed**。
+  - `m_Callback`（TsumTsum, exact）: `normalizeFieldName` が `m_` を除くため `ImageSaver.callback` / `USRVNativeCallback._callback` / `MoviePlayer.m_Callback` の 3 つが全部 `field-name-asked`。アクセサの無い正解（struct）は検証されず、メソッド走査で検証された別クラスが **confirmed**。
+
 ---
 
 ## §2. 構造的欠陥（クラス単位の根本原因）
@@ -132,6 +160,16 @@ facade 側（`js/pinpoint.js:929-972`）は legacy の結果を受けて `narrow
 - 原因: §1.7 の 5 本が canonical runner から外れている（EP-005 相当）。
 - 直す単位: `pinpoint:test` スクリプトに集約し `npm test` から呼ぶ。配線漏れを検出するテストを足す。
 
+**D11. 「完全一致」の同値類が広すぎる**
+- 症状: §1.8 の `shouldUseIDFV` / `m_Callback` で confirmed の誤り。
+- 原因: `normalizeFieldName`（`goals.js:303`）が先頭 `_`・`m_`・`s_`・`g_` を除き、小文字化してから比べる。そのため、綴りが本当に同じもの・大文字小文字だけ違うもの・接頭辞だけ違うものが、全部同じ `field-name-asked`（LR 400、NAME 上限 120 まで）になる。打ち込まれた綴りそのものとの一致を区別する段が無い。
+- 直す単位: 名前一致を段で分ける。「綴りが完全に同じ（先頭 `_` だけ無視）」＞「大文字小文字・`m_` 等の接頭辞だけ違う」＞「語並び」＞「語の被覆」。各段は別の証拠コードにして、LR は §3.4 で推定する。特定の接頭辞や名前で分岐しない。
+
+**D12. 検証の有無が confirmed を決め、正解が検証できない形だと誤った候補が confirmed になる**
+- 症状: §1.8 の confirmed 誤り 5 件はすべて「正解が未検証、勝者が検証済み」。
+- 原因: D2（検証できない形）と D6（検証枠）と、`decide` が「top が検証済み」かだけを見て「2 位以下に未検証の有力候補が残っていないか」を見ないこと。
+- 直す単位: confirmed の条件に「名前の証拠で top 以上の候補が未検証のまま残っていない」を加える（§3.5 の停止規則と同じ判定を使う）。新しい例外分岐ではなく、判定の前提条件として入れる。
+
 ---
 
 ## §3. 目標アーキテクチャ
@@ -178,13 +216,15 @@ JS に残すもの: 目的の解釈、名前一致、証拠の組み立て、LR 
 - 全候補（上限 400）の安いアクセサ証明を WASM バッチで 1 回実行（関数数で予算化）。
 - その後の deep（クラスメソッド走査）は「top と 2 位の判定が、未検証候補の最良ケースで覆り得る」間だけ続ける。覆り得ない候補は検証しない。予算切れは `missing: ['verification-budget']` と未検証候補数を返す（無言で止めない）。
 - recall lane と C++ も同じ規則で検証対象になる。
+- confirmed の前提条件（D12）: 「名前の証拠が top 以上の候補が、未検証のまま残っていない」。残っていれば、検証を続けるか、confirmed を出さず `missing: ['unverified-rival']` を返す。
 
 ### 3.6 評価の拡張（既存は弱めない）
 
 - 既存 `pinpoint` / `pinpoint-partial`（40 サンプル、BattleCats/TsumTsum = 1.0）は**そのまま**。
 - 追加 feature（`tests/accuracy-base.mjs` に追記、`tests/accuracy-partitions.json` の `pinpoint` パーティションに追加）:
   - `pinpoint-full`: 一意な名前の全数（stride なし）。
-  - `pinpoint-partial-full`: 末尾 2 語・先頭 2 語・語順入れ替え・複数形の全数。
+  - `pinpoint-partial-full`: 末尾 2 語・先頭 2 語・語順逆転・複数形の全数（§1.8(b) の計測と同じ出題規則。現状 94.0–98.0%）。
+  - `pinpoint-exact-identity`: 大文字小文字だけ違う・`m_` 等の接頭辞だけ違う同名フィールドがあるときの完全一致（D11）。
   - `pinpoint-typeclass`: プリミティブ / ポインタ / ObjC オブジェクトで層別した正解率（層間の差がゲート）。
   - `pinpoint-verdict`: confirmed の precision = 1.0、likely の precision、false-confident 件数 = 0。
   - `pinpoint-cxx` / `pinpoint-swift`: C++ 名前付きメンバ・Swift stored property（YWP をここでゲート）。
@@ -198,7 +238,7 @@ JS に残すもの: 目的の解釈、名前一致、証拠の組み立て、LR 
 
 | Phase | 内容 | 依存 |
 |---|---|---|
-| P0 | ベースライン: 現行の全 pinpoint テストと accuracy の結果を記録。§1.7 の未配線 5 本を `pinpoint:test` に集約。ラベル付きコーパス生成器（3.4）を作り、D1/D2/D6 の影響を数で出す（型クラス別正解率、アクセサ検証の失敗理由別件数、検証枠外で正解だった件数） | なし |
+| P0 | ベースライン: §1.8 の実測を正式なツールで再現して記録（現状 TsumTsum `pinpoint-partial` は 0.975 で不合格）。現行の全 pinpoint テストと accuracy の結果を記録。§1.7 の未配線 5 本を `pinpoint:test` に集約。ラベル付きコーパス生成器（3.4）を作り、D1/D2/D6 の影響を数で出す（型クラス別正解率、アクセサ検証の失敗理由別件数、検証枠外で正解だった件数） | なし |
 | P1 | ヘルパ ABI 表の単一化（`objc-runtime-helpers.js`）。`dataflow-legacy` / `dataflow-semantic` が同じ表を読む。semantic に pointer helper を追加 | P0 |
 | P2 | WASM `hex_verify_field_access_batch`（3.3）＋ネイティブテスト＋ JS アダプタ。JS `verifyAccessor` との差分をコーパスで出し、WASM が上位互換であることを示す | P1 |
 | P3 | ランキング核の単一化（3.1 `rank-core.js`）。facade の再 fuse を削除。出力が P0 と同一であることを確認してから次へ（純粋なリファクタ） | P0 |
@@ -226,7 +266,7 @@ JS に残すもの: 目的の解釈、名前一致、証拠の組み立て、LR 
 
 ### 4.3 各レーンの受入条件
 
-- L1: 語順入れ替え・複数形・略語境界・プロパティ名の単体テスト。`matchField` の出力スキーマ不変。
+- L1: 語順入れ替え・複数形・略語境界・プロパティ名の単体テスト。名前一致の段（D11: 綴り完全一致 ＞ 大文字小文字・接頭辞違い ＞ 語並び ＞ 被覆）が別の証拠コードで出ること。`matchField` の既存フィールドは維持し、段は追加フィールドで返す。
 - L2: 同一の目的・同一の宣言幅で、プリミティブとポインタの構造証拠の LR が等しいことのテスト。
 - L3: P3 時点で全テスト・accuracy 出力がベースラインと完全一致。重複定義（`byRecallLane`/`pinpoint`/`bestVerdict`）が 0。
 - L4: 表は L8 ツールの出力からのみ生成されることを検査するテスト（手編集検出）。`calibrated:true` 経路のテスト。
@@ -256,7 +296,7 @@ JS に残すもの: 目的の解釈、名前一致、証拠の組み立て、LR 
 
 <goal>
 Pinpoint（候補生成・名前一致・スコア・判定・検証・WASM/JS 境界）を、クラス単位の根本原因から直す。
-対象の欠陥は設計書 §2 の D1–D10:
+対象の欠陥は設計書 §2 の D1–D12:
  D1 ポインタ/プリミティブで構造証拠・検証証拠が非対称
  D2 objc_getProperty / objc_setProperty* / objc_storeStrong / objc_loadWeakRetained / 非脆弱 ivar /
     Swift self(x20) / C++ this / x86-64 のアクセサが検証できない
@@ -268,6 +308,15 @@ Pinpoint（候補生成・名前一致・スコア・判定・検証・WASM/JS �
  D8 LR が手設定で未校正（fuse の calibration が本番で未使用）
  D9 評価が 40 サンプル・ObjC のみ・top 一致のみで、YWP は pinpoint 未ゲート
  D10 pinpoint 系テスト 5 本が npm test に配線されていない
+ D11 「完全一致」が大文字小文字・m_ 等の接頭辞違いまで同じ field-name-asked になる
+ D12 正解が未検証の形だと、検証済みの別候補が confirmed になる（false-confident）
+
+現状（main @ 6ec8109、設計書 §1.8 の実測）:
+ - TsumTsum の既存ゲート pinpoint-partial は 0.975（39/40）で不合格。YWP は pinpoint 系が出題 0 件（N/A）。
+ - 層別 150 問×4 種: 正解率 94.0–100%、confirmed の誤りが BattleCats 1/102・TsumTsum 4/114。
+ - 外れはすべて「正解は候補リストにあるが順位か判定が誤り」。候補生成の取りこぼしは 0。
+ - confirmed は primitive に偏る（object は 1/274・1/266 だけ）。正解のアクセサの約 1/3 が未検証
+   （レジスタ添字 ivar、objc_setProperty*、objc_storeStrong、weak 系、objc_getProperty、40 命令超）。
 </goal>
 
 <completion_gates>
@@ -277,7 +326,7 @@ Pinpoint（候補生成・名前一致・スコア・判定・検証・WASM/JS �
 2. 実バイナリ: BattleCats / TsumTsum / YWP の 3 本で
    - 既存 feature `pinpoint` と `pinpoint-partial` が 100%（YWP は現在 N/A。YWP で出題できる
      C++/Swift フィールドの問いを追加し、そこで 100% を示す。出題 0 件を合格扱いしない）。
-   - 追加 feature（設計書 §3.6）: pinpoint-full / pinpoint-partial-full / pinpoint-typeclass /
+   - 追加 feature（設計書 §3.6）: pinpoint-full / pinpoint-partial-full / pinpoint-exact-identity / pinpoint-typeclass /
      pinpoint-verdict / pinpoint-cxx / pinpoint-swift の floor を満たす。
      confirmed の precision は 1.0、false-confident は 0 件、型クラス間の正解率差は floor 以内。
 3. Invariant Gates: tools/validation/invariant-gates.mjs を含む既存ゲートが全緑。WASM は 0-import、
@@ -329,7 +378,7 @@ Pinpoint（候補生成・名前一致・スコア・判定・検証・WASM/JS �
 
 <phases>
 設計書 §4.1 の順に進める。前フェーズの完了条件が exact SHA で真になるまで次を統合しない（先行実装は可）。
- P0 ベースライン記録・未配線テスト集約・コーパス生成器・D1/D2/D6 の影響を数で出す
+ P0 ベースライン記録（§1.8 を正式ツールで再現）・未配線テスト集約・コーパス生成器・D1/D2/D6/D11/D12 の影響を数で出す
  P1 ヘルパ ABI 表の単一化（dataflow 2 系統も同じ表を読む）
  P2 WASM 検証器 + ネイティブテスト + JS アダプタ（JS verifyAccessor の上位互換をコーパスで示す）
  P3 ランキング核の単一化（純リファクタ。出力がベースラインと完全一致することを確認）
