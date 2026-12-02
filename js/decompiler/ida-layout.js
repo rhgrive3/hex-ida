@@ -66,7 +66,7 @@ const PURE_LITERAL_RE = /^(?:[+-]?\s*(?:0[xX][0-9A-Fa-f]+|0[bB][01]+|\d+(?:\.\d*
 const DECL_MAX_LINE_LEN = 80;
 const SIMPLE_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=].*);\s*$/;
 const LHS_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/;
-const ADDR_OF_RE = /(?:^|[^0-9A-Za-z_)\]&])&(?!&)\s*\(?\s*([A-Za-z_][A-Za-z0-9_]*)/g;
+const ADDR_OF_RE = /(?:^|[^0-9A-Za-z_)\]&])&(?!&)[\s(]*([A-Za-z_][A-Za-z0-9_]*)/g;
 const GOTO_RE = /\bgoto\b/;
 const CALL_RE = /[A-Za-z_][A-Za-z0-9_]*\s*\(/;
 const CAST_PREFIX_RE = /\(\s*(?:(?:const|volatile|unsigned|signed|short|long|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+)?\s*\)/g;

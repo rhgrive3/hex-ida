@@ -133,7 +133,7 @@ const nonAssignOpaqueCache = new Map();
 function opaqueWriteRe(v) {
   let re = opaqueWriteCache.get(v);
   if (!re) {
-    re = new RegExp(String.raw`(?<![0-9A-Za-z_.>*)])(?<!\*\s)${v}\s*(?:<<|>>|[-+*/%&|^])?=(?!=)|(?:\+\+|--)\s*${v}\b|(?<![0-9A-Za-z_.>])${v}\s*(?:\+\+|--)|&\s*${v}\b(?!\s*[&=])`);
+    re = new RegExp(String.raw`(?<![0-9A-Za-z_.>*)])(?<!\*\s)${v}\s*(?:<<|>>|[-+*/%&|^])?=(?!=)|(?:\+\+|--)\s*${v}\b|(?<![0-9A-Za-z_.>])${v}\s*(?:\+\+|--)|(?<!&)&(?!&)[\s(]*${v}\b(?!\s*[&=])`);
     if (opaqueWriteCache.size > 4096) opaqueWriteCache.clear();
     opaqueWriteCache.set(v, re);
   }
@@ -143,7 +143,7 @@ function opaqueWriteRe(v) {
 function nonAssignOpaqueRe(v) {
   let re = nonAssignOpaqueCache.get(v);
   if (!re) {
-    re = new RegExp(String.raw`(?:\+\+|--)\s*${v}\b|(?<![0-9A-Za-z_.>])${v}\s*(?:\+\+|--)|&\s*${v}\b(?!\s*[&=])`);
+    re = new RegExp(String.raw`(?:\+\+|--)\s*${v}\b|(?<![0-9A-Za-z_.>])${v}\s*(?:\+\+|--)|(?<!&)&(?!&)[\s(]*${v}\b(?!\s*[&=])`);
     if (nonAssignOpaqueCache.size > 4096) nonAssignOpaqueCache.clear();
     nonAssignOpaqueCache.set(v, re);
   }
@@ -591,7 +591,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
     const writtenInLoop = [];
     for (const v of seenTracked) {
       const re = opaqueWriteRe(v);
-      const addrRe = new RegExp(String.raw`&\s*${v}\b(?!\s*[&=])`);
+      const addrRe = new RegExp(String.raw`(?<!&)&(?!&)[\s(]*${v}\b(?!\s*[&=])`);
       if (addrRe.test(initNoAnd) || addrRe.test(condNoAnd) || addrRe.test(stepNoAnd) || re.test(condNoAnd)) {
         tracked.delete(v);
         splitVars.delete(v);

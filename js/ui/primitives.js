@@ -203,6 +203,21 @@ export function h(tag, cls, text) {
   return node;
 }
 
+/* After a route renders, move focus to the route host on the next frame so
+   screen readers announce the new screen. Skip it when focus has already been
+   placed inside the new screen (a restored control, a user's Tab or click):
+   taking it back to the host one frame later dropped keyboard users out of
+   the control they were on, e.g. a settings radio group mid-arrow-key. */
+export function focusRouteHostSoon(routeHost) {
+  if (!routeHost || typeof requestAnimationFrame !== 'function') return;
+  requestAnimationFrame(() => {
+    if (!routeHost.isConnected) return;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (active && active !== routeHost && routeHost.contains?.(active)) return;
+    routeHost.focus({ preventScroll: true });
+  });
+}
+
 export function uiButton(label, { cls = '', ariaLabel, pressed, onClick } = {}) {
   const node = h('button', cls, label);
   node.type = 'button';

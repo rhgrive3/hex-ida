@@ -92,7 +92,7 @@ const SSA_CALLEE_RESTORE_RE = /^\s*(local_(?:x(?:19|2[0-9]|30)|fp|lr|d(?:[89]|1[
 const SIMPLE_LOCAL_DECL_NAME_RE = /^\s*(?!return\b|goto\b|break\b|continue\b|case\b|else\b|typedef\b|delete\b|struct\b|union\b|enum\b)(?:(?:const|register|static|unsigned|signed|long|short)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+\s*|\s+)([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$/;
 const LABEL_LINE_RE = /^[A-Za-z_][A-Za-z0-9_]*:$/;
 const BLOCK_COMMENT_ONLY_RE = /^\/\*[\s\S]*\*\/$/;
-const ADDR_PREFIX_RE = /&\s*(?:\(\s*)*$/;
+const ADDR_PREFIX_RE = /(?<!&)&(?!&)\s*(?:\(\s*)*$/;
 const LEADING_WS_RE = /^(\s*)/;
 const X_W_REG_RE = /^[xw](19|2[0-8])$/;
 const SIMD_REG_RE = /^[dsvqhb](8|9|1[0-5])$/;
@@ -283,7 +283,7 @@ function lineWritesReg(cleanCode, reg) {
   if (!writeRe) {
     const alt = getRegAliases(reg).join('|');
     writeRe = new RegExp(
-      `(?:\\b(?:${alt})\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)|(?:\\+\\+|--)\\s*\\b(?:${alt})\\b|\\b(?:${alt})\\b\\s*(?:\\+\\+|--)|&\\s*\\b(?:${alt})\\b)`
+      `(?:\\b(?:${alt})\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)|(?:\\+\\+|--)\\s*\\b(?:${alt})\\b|\\b(?:${alt})\\b\\s*(?:\\+\\+|--)|(?<!&)&(?!&)[\\s(]*\\b(?:${alt})\\b)`
     );
     setBoundedCache(REG_WRITE_RE_CACHE, reg, writeRe);
   }
@@ -312,7 +312,7 @@ function getSsaVarMatchers(varName) {
   if (!matchers) {
     matchers = {
       tokenRe: new RegExp(`\\b${varName}\\b`),
-      addrRe: new RegExp(`&\\s*${varName}\\b`),
+      addrRe: new RegExp(`(?<!&)&(?!&)[\\s(]*${varName}\\b`),
     };
     setBoundedCache(SSA_VAR_RE_CACHE, varName, matchers);
   }
