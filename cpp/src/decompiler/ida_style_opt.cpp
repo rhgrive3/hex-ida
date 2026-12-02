@@ -3974,6 +3974,50 @@ static bool is_zero_or_null_tok_opt(Str tok) {
   return false;
 }
 
+// Verify `expr` (e.g. RHS of `lhs = expr;` or argument of `(T)(expr)`) uses only
+// width-preserving ring/bitwise ops (`+`, `-`, `&`, `|`, `^`, `~`, parens, `[...]`)
+// and contains NO sign-sensitive ops (`/`, `%`, `<`, `>`, `=`, `?`, `:`, `!`, `,`),
+// NO function calls, and NO inner casts (outside `[...]`).
+static bool is_ring_expr_safe_opt(Str expr) {
+  int brk = 0;
+  for (uint32_t i = 0u; i < expr.n; ++i) {
+    char c = expr.p[i];
+    if (c == '"' || c == '\'') return false;
+    if (c == '[') { ++brk; continue; }
+    if (c == ']') {
+      if (brk == 0) return false;
+      --brk;
+      continue;
+    }
+    if (brk > 0) continue;
+    if (c == '/' || c == '%' || c == '<' || c == '>' || c == '=' ||
+        c == '?' || c == ':' || c == '!' || c == ',' || c == ';') {
+      return false;
+    }
+    if (c == '(') {
+      // Reject function calls `ident(`
+      int32_t p = static_cast<int32_t>(i) - 1;
+      while (p >= 0 && is_ws(expr.p[p])) --p;
+      if (p >= 0 && is_word(expr.p[p])) return false;
+      // Reject inner C casts `(type)expr`: if matching `)` is followed by a word, unary `*`/`-`/`~`/`+`, or `(`
+      int d = 1;
+      uint32_t k = i + 1u;
+      while (k < expr.n && d > 0) {
+        if (expr.p[k] == '(') ++d;
+        else if (expr.p[k] == ')') --d;
+        ++k;
+      }
+      if (d != 0) return false;
+      uint32_t a = k;
+      while (a < expr.n && is_ws(expr.p[a])) ++a;
+      if (a < expr.n && (is_word(expr.p[a]) || expr.p[a] == '(' || expr.p[a] == '~')) {
+        return false;
+      }
+    }
+  }
+  return brk == 0;
+}
+
 // Verify every use of `name` is strictly a dereference (`*name` or `name[idx]`) or NULL test,
 // and that changing element signedness between `dst_signed` and `src_signed` (same width `elem_w`)
 // cannot alter C11 semantics (no widening sign/zero-extension mismatch, no sign-sensitive ops,
@@ -4125,7 +4169,8 @@ static bool same_width_ptr_uses_safe_opt(
           }
         }
 
-        // 2b. Immediately wrapped by an explicit integer cast of width <= elem_w: `(int32_t)name[i]`, `(uint32_t)*name`
+        // 2b. Immediately wrapped by an explicit integer cast of width <= elem_w: `(int32_t)name[i]`, `(uint32_t)*name`,
+        //     OR inside a cast-wrapped ring expression `(uint32_t)(v1 + name[i])`.
         if (dp >= 0 && s.p[dp] == ')') {
           int d = 1;
           int32_t lp = dp - 1;
@@ -4143,18 +4188,94 @@ static bool same_width_ptr_uses_safe_opt(
             }
           }
         }
+        {
+          // Check enclosing `(T)( ... *name ... )`
+          int d_back = 0;
+          int32_t enc_l = static_cast<int32_t>(d_start) - 1;
+          while (enc_l >= 0) {
+            if (s.p[enc_l] == ')') ++d_back;
+            else if (s.p[enc_l] == '(') {
+              if (d_back == 0) break;
+              --d_back;
+            }
+            --enc_l;
+          }
+          if (enc_l >= 2) {
+            int32_t cp = enc_l - 1;
+            while (cp >= 0 && is_ws(s.p[cp])) --cp;
+            if (cp >= 0 && s.p[cp] == ')') {
+              int cd = 1;
+              int32_t clp = cp - 1;
+              while (clp >= 0 && cd > 0) {
+                if (s.p[clp] == ')') ++cd;
+                else if (s.p[clp] == '(') --cd;
+                --clp;
+              }
+              if (cd == 0) {
+                Str cty = s.slice(static_cast<uint32_t>(clp + 2), static_cast<uint32_t>(cp)).trim();
+                uint8_t cw = scalar_int_width_opt(cty);
+                if (cw > 0u && cw <= elem_w) {
+                  int d_fwd = 1;
+                  uint32_t enc_r = static_cast<uint32_t>(enc_l) + 1u;
+                  while (enc_r < s.n && d_fwd > 0) {
+                    if (s.p[enc_r] == '(') ++d_fwd;
+                    else if (s.p[enc_r] == ')') --d_fwd;
+                    ++enc_r;
+                  }
+                  if (d_fwd == 0 && enc_r >= d_end &&
+                      is_ring_expr_safe_opt(s.slice(static_cast<uint32_t>(enc_l) + 1u, enc_r - 1u))) {
+                    pos += name.n;
+                    continue;
+                  }
+                }
+              }
+            }
+          }
+        }
 
-        // 2c. Standalone RHS of plain assignment `lhs = *name;` where `lhs` is scalar int of width <= elem_w
-        if (da < s.n && s.p[da] == ';' && dp >= 0 && s.p[dp] == '=' &&
-            (dp == 0 || (s.p[dp - 1] != '=' && s.p[dp - 1] != '!' && s.p[dp - 1] != '<' && s.p[dp - 1] != '>' &&
-                         s.p[dp - 1] != '+' && s.p[dp - 1] != '-' && s.p[dp - 1] != '*' && s.p[dp - 1] != '/' &&
-                         s.p[dp - 1] != '%' && s.p[dp - 1] != '&' && s.p[dp - 1] != '|' && s.p[dp - 1] != '^'))) {
-          Str lhs_part = s.slice(0u, static_cast<uint32_t>(dp)).trim();
-          if (is_ident_exact_opt(lhs_part)) {
-            uint8_t lw = scalar_int_width_opt(scalar_types.get(lhs_part));
-            if (lw > 0u && lw <= elem_w) {
-              pos += name.n;
-              continue;
+        // 2c. RHS of `lhs = <ring_expr>;` or `lhs OP= <ring_expr>;` (`+=`, `-=`, `&=`, `|=`, `^=`)
+        //     where `lhs` is a scalar int of width <= elem_w and `<ring_expr>` has no sign-sensitive ops.
+        {
+          int32_t eq_pos = -1;
+          int32_t lhs_end = -1;
+          int depth = 0;
+          int brk = 0;
+          for (int32_t k = static_cast<int32_t>(d_start) - 1; k >= 0; --k) {
+            char c = s.p[k];
+            if (c == ')') ++depth;
+            else if (c == '(') { if (depth > 0) --depth; else break; }
+            else if (c == ']') ++brk;
+            else if (c == '[') { if (brk > 0) --brk; else break; }
+            else if (depth == 0 && brk == 0 && c == '=') {
+              if (k > 0 && (s.p[k - 1] == '=' || s.p[k - 1] == '!' || s.p[k - 1] == '<' || s.p[k - 1] == '>')) {
+                break;
+              }
+              if (k > 0 && (s.p[k - 1] == '+' || s.p[k - 1] == '-' || s.p[k - 1] == '&' ||
+                            s.p[k - 1] == '|' || s.p[k - 1] == '^')) {
+                eq_pos = k;
+                lhs_end = k - 1;
+              } else if (k == 0 || (s.p[k - 1] != '*' && s.p[k - 1] != '/' && s.p[k - 1] != '%')) {
+                eq_pos = k;
+                lhs_end = k;
+              }
+              break;
+            }
+          }
+          if (eq_pos > 0 && lhs_end > 0) {
+            int32_t semi = -1;
+            for (uint32_t k = d_end; k < s.n; ++k) {
+              if (s.p[k] == ';') { semi = static_cast<int32_t>(k); break; }
+            }
+            if (semi > eq_pos) {
+              Str lhs_part = s.slice(0u, static_cast<uint32_t>(lhs_end)).trim();
+              if (is_ident_exact_opt(lhs_part)) {
+                uint8_t lw = scalar_int_width_opt(scalar_types.get(lhs_part));
+                if (lw > 0u && lw <= elem_w &&
+                    is_ring_expr_safe_opt(s.slice(static_cast<uint32_t>(eq_pos) + 1u, static_cast<uint32_t>(semi)))) {
+                  pos += name.n;
+                  continue;
+                }
+              }
             }
           }
         }
@@ -4168,7 +4289,7 @@ static bool same_width_ptr_uses_safe_opt(
           }
         }
 
-        // 2e. Standalone `== 0` / `!= 0` (must be bounded on both LHS and RHS)
+        // 2e. Standalone `== 0` / `!= 0`, or `== var` / `!= var` for 32/64-bit same-width scalar `var`
         if (is_expr_start_before_opt(dp) && da + 1u < s.n &&
             ((s.p[da] == '=' && s.p[da + 1u] == '=') || (s.p[da] == '!' && s.p[da + 1u] == '='))) {
           uint32_t rp = da + 2u;
@@ -4177,9 +4298,31 @@ static bool same_width_ptr_uses_safe_opt(
           while (re < s.n && is_word(s.p[re])) ++re;
           uint32_t ra = re;
           while (ra < s.n && is_ws(s.p[ra])) ++ra;
-          if (re > rp && is_zero_or_null_tok_opt(s.slice(rp, re)) && is_expr_end_after_opt(ra)) {
-            pos += name.n;
-            continue;
+          if (re > rp && is_expr_end_after_opt(ra)) {
+            Str rtok = s.slice(rp, re);
+            if (is_zero_or_null_tok_opt(rtok) ||
+                ((elem_w == 32u || elem_w == 64u) && is_ident_exact_opt(rtok) &&
+                 scalar_int_width_opt(scalar_types.get(rtok)) == elem_w)) {
+              pos += name.n;
+              continue;
+            }
+          }
+        }
+        if (is_expr_end_after_opt(da) && dp >= 1 && s.p[dp] == '=' &&
+            (s.p[dp - 1] == '=' || s.p[dp - 1] == '!') &&
+            (elem_w == 32u || elem_w == 64u)) {
+          int32_t le = dp - 1;
+          while (le > 0 && is_ws(s.p[le - 1])) --le;
+          int32_t ls = le;
+          while (ls > 0 && is_word(s.p[ls - 1])) --ls;
+          int32_t lp = ls - 1;
+          while (lp >= 0 && is_ws(s.p[lp])) --lp;
+          if (le > ls && is_expr_start_before_opt(lp)) {
+            Str ltok = s.slice(static_cast<uint32_t>(ls), static_cast<uint32_t>(le));
+            if (is_ident_exact_opt(ltok) && scalar_int_width_opt(scalar_types.get(ltok)) == elem_w) {
+              pos += name.n;
+              continue;
+            }
           }
         }
 
@@ -4215,7 +4358,18 @@ static void fold_readonly_ptr_shadows_opt(
       scalar_types.set(a, d.name, norm_decl_type_str(a, d.type));
     }
   }
-  for (uint32_t i = 0u; i < body.len; ++i) {
+  for (uint32_t pass = 0u; pass < 4u; ++pass) {
+    bool any_folded = false;
+    if (pass > 0u) {
+      ptr_types = StrMap{};
+      for (uint32_t pi = 0u; pi < sig.params.items.len; ++pi) {
+        Str pty = norm_decl_type_str(a, sig.params.items[pi].val);
+        if (pty.find_char('*') >= 0 && pty.find_c("(*)") < 0) {
+          ptr_types.set(a, sig.params.items[pi].key, pty);
+        }
+      }
+    }
+    for (uint32_t i = 0u; i < body.len; ++i) {
     StyleRec& r = body[i];
     if (r.removed() || r.blank() || r.indent != ctx.body_indent || !is_decl_rec(r)) continue;
     if (r.code.has_word(str_c("static")) || r.code.has_word(str_c("volatile"))) continue;
@@ -4281,6 +4435,7 @@ static void fold_readonly_ptr_shadows_opt(
             }
             r.set_removed(true);
             folded = true;
+            any_folded = true;
           }
         }
       }
@@ -4288,6 +4443,8 @@ static void fold_readonly_ptr_shadows_opt(
     if (!folded) {
       ptr_types.set(a, d.name, dty);
     }
+    }
+    if (!any_folded) break;
   }
 }
 
