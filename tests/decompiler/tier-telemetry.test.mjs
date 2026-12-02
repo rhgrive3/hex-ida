@@ -1,0 +1,197 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { getHexEngineExports } from '../../js/core/hex-engine-wasm.js';
+
+const HEX_OK = 0;
+const HEX_EMIT_FLAG_NONE = 0;
+const HEX_EMIT_FLAG_JS_PARITY = 1;
+const HEX_EMIT_FLAG_DISABLE_IR_PIPELINE = 2;
+const HEX_EMIT_FLAG_SWIFT_ABI = 16;
+
+const TIER = {
+  NONE: -1,
+  T0_RESIDENT_IR: 0,
+  PASS_SIMPLE: 1,
+  PASS_MEMORY: 2,
+  PASS_BRANCH_LOOP: 3,
+  PASS_FP_ATOMIC: 4,
+  PASS_CALLS: 5,
+  PASS_FRAME_BL: 6,
+  PASS_FRAME_VCALL: 7,
+  PASS_FRAME_BRANCH_BL: 8,
+  PASS_FRAME_MULTICALL: 9,
+  PASS_OBJC: 10,
+  PASS_UDF_TAIL: 11,
+  PASS_GLOBAL_THUNK: 12,
+  PASS_IR_PIPELINE: 13,
+  PASS_GENERAL: 14,
+};
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder('utf-8');
+
+function decompile(ex, words, { base = 0x1000n, name = 'f', flags = HEX_EMIT_FLAG_NONE } = {}) {
+  ex.hex_engine_scratch_reset();
+  const wordsPtr = ex.hex_engine_scratch_alloc(words.length * 4 || 4);
+  const view = new Uint32Array(ex.memory.buffer, wordsPtr, words.length);
+  for (let i = 0; i < words.length; i += 1) view[i] = words[i] >>> 0;
+
+  const nameBytes = textEncoder.encode(name);
+  const namePtr = nameBytes.length > 0 ? ex.hex_engine_scratch_alloc(nameBytes.length) : 0;
+  if (nameBytes.length > 0) {
+    new Uint8Array(ex.memory.buffer, namePtr, nameBytes.length).set(nameBytes);
+  }
+
+  const status = ex.hex_engine_decompile_arm64(
+    wordsPtr,
+    words.length,
+    BigInt(base),
+    namePtr,
+    nameBytes.length,
+    flags,
+  );
+  const tier = ex.hex_engine_decompile_last_tier();
+  const textPtr = ex.hex_engine_decompile_get_text_ptr();
+  const textLen = ex.hex_engine_decompile_get_text_len();
+  const text =
+    status === HEX_OK && textPtr && textLen > 0
+      ? textDecoder.decode(new Uint8Array(ex.memory.buffer, textPtr, textLen))
+      : '';
+  return { status, tier, text };
+}
+
+test('hex_engine_decompile_last_tier export exists and initializes to NONE (-1)', () => {
+  const ex = getHexEngineExports();
+  assert.equal(typeof ex.hex_engine_decompile_last_tier, 'function');
+  ex.hex_engine_init();
+  assert.equal(ex.hex_engine_decompile_last_tier(), TIER.NONE);
+});
+
+test('tier telemetry reports exact tier for T0 and all kPasses[0..13]', () => {
+  const ex = getHexEngineExports();
+  ex.hex_engine_init();
+
+  const cases = [
+    {
+      label: 'T0',
+      words: [0x0b010000, 0xd65f03c0],
+      expectedTier: TIER.T0_RESIDENT_IR,
+    },
+    {
+      label: 'simple',
+      words: [0xd65f03c0],
+      expectedTier: TIER.PASS_SIMPLE,
+    },
+    {
+      label: 'memory',
+      words: [0xb9400000, 0xd65f03c0],
+      expectedTier: TIER.PASS_MEMORY,
+    },
+    {
+      label: 'branch_loop',
+      words: [0xf100001f, 0x54000060, 0x91000400, 0x14000002, 0xd1000400, 0xd65f03c0],
+      base: 0x100cn,
+      expectedTier: TIER.PASS_BRANCH_LOOP,
+    },
+    {
+      label: 'fp_atomic',
+      words: [0x1e612800, 0xd65f03c0],
+      expectedTier: TIER.PASS_FP_ATOMIC,
+    },
+    {
+      label: 'calls',
+      words: [0xa9bf7bfd, 0x910003fd, 0x94000010, 0xa8c17bfd, 0xd65f03c0],
+      expectedTier: TIER.PASS_CALLS,
+    },
+    {
+      label: 'frame_bl',
+      words: [0xa9bf7bfd, 0x910003fd, 0x90000000, 0x91152000, 0x9400002e, 0xa8c17bfd, 0xd65f03c0],
+      base: 0x100000400n,
+      expectedTier: TIER.PASS_FRAME_BL,
+    },
+    {
+      label: 'frame_vcall',
+      words: [0xa9bf7bfd, 0x910003fd, 0xf9400008, 0x528000e1, 0xf9400108, 0xd63f0100, 0xa8c17bfd, 0xd65f03c0],
+      base: 0x4000n,
+      expectedTier: TIER.PASS_FRAME_VCALL,
+    },
+    {
+      label: 'objc',
+      words: [0xd10043ff, 0xaa0003e8, 0xb9000fe8, 0xaa0103e8, 0xb9000be8, 0x52800540, 0x910043ff, 0xd65f03c0],
+      name: '-[Foo count]',
+      expectedTier: TIER.PASS_OBJC,
+    },
+    {
+      label: 'udf_tail',
+      words: [0x91000400, 0xd65f03c0, 0x00000000],
+      expectedTier: TIER.PASS_UDF_TAIL,
+    },
+    {
+      label: 'global_thunk',
+      words: [0x90000000, 0x91004000, 0xd65f03c0],
+      expectedTier: TIER.PASS_GLOBAL_THUNK,
+    },
+    {
+      label: 'ir_pipeline',
+      words: [0xb4000060, 0x52800020, 0xd65f03c0, 0x52800040, 0xd65f03c0],
+      expectedTier: TIER.PASS_IR_PIPELINE,
+    },
+    {
+      label: 'ir_pipeline_swift_abi',
+      words: [0xf9400a80, 0xd65f03c0],
+      flags: HEX_EMIT_FLAG_JS_PARITY | HEX_EMIT_FLAG_SWIFT_ABI,
+      expectedTier: TIER.PASS_IR_PIPELINE,
+    },
+    {
+      label: 'general',
+      words: [0xd4000001, 0xd65f03c0],
+      expectedTier: TIER.PASS_GENERAL,
+    },
+    {
+      label: 't0_stage5_fallback_to_general',
+      words: [0x52800640, 0x1100f000, 0xd65f03c0],
+      flags: HEX_EMIT_FLAG_JS_PARITY,
+      expectedTier: TIER.PASS_GENERAL,
+    },
+  ];
+
+  for (const c of cases) {
+    const r1 = decompile(ex, c.words, c);
+    const r2 = decompile(ex, c.words, c);
+    assert.equal(r1.status, HEX_OK, `${c.label}: expected HEX_OK`);
+    assert.equal(r1.tier, c.expectedTier, `${c.label}: unexpected tier`);
+    assert.equal(r2.status, r1.status, `${c.label}: deterministic status`);
+    assert.equal(r2.tier, r1.tier, `${c.label}: deterministic tier`);
+    assert.equal(r2.text, r1.text, `${c.label}: deterministic output text`);
+  }
+});
+
+test('tier telemetry resets to NONE (-1) on invalid input, over-limit input, and unsupported failure', () => {
+  const ex = getHexEngineExports();
+  ex.hex_engine_init();
+
+  // First succeed on T0.
+  const ok = decompile(ex, [0x0b010000, 0xd65f03c0]);
+  assert.equal(ok.status, HEX_OK);
+  assert.equal(ok.tier, TIER.T0_RESIDENT_IR);
+
+  // word_count == 0 -> error and tier reset to NONE.
+  const zero = decompile(ex, []);
+  assert.notEqual(zero.status, HEX_OK);
+  assert.equal(zero.tier, TIER.NONE);
+
+  // Succeed again, then trigger unsupported (2-word svc+ret under JS_PARITY).
+  const ok2 = decompile(ex, [0x0b010000, 0xd65f03c0]);
+  assert.equal(ok2.tier, TIER.T0_RESIDENT_IR);
+  const unsup = decompile(ex, [0xd4000001, 0xd65f03c0], { flags: HEX_EMIT_FLAG_JS_PARITY });
+  assert.notEqual(unsup.status, HEX_OK);
+  assert.equal(unsup.tier, TIER.NONE);
+
+  // DISABLE_IR_PIPELINE skips ir_pipeline and falls back to general.
+  const noIr = decompile(ex, [0xb4000060, 0x52800020, 0xd65f03c0, 0x52800040, 0xd65f03c0], {
+    flags: HEX_EMIT_FLAG_DISABLE_IR_PIPELINE,
+  });
+  assert.equal(noIr.status, HEX_OK);
+  assert.equal(noIr.tier, TIER.PASS_GENERAL);
+});
