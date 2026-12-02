@@ -104,6 +104,7 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/core/byte_search.cpp',
   'cpp/src/core/sha256.cpp',
   'cpp/src/analysis/rmw_field_scanner.cpp',
+  'cpp/src/analysis/field_access_verifier.cpp',
   'cpp/src/analysis/vtable_rtti_scanner.cpp',
   'cpp/src/analysis/vtable_ref_scanner.cpp',
   'cpp/src/analysis/arm64_program_scan.cpp',
