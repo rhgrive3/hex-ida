@@ -19,9 +19,33 @@
 const ASSET_PATH_RE = /(?:^|[\s"'(\[])(?:[\w.%/-]+\/)?[\w.%-]+\.(?:png|jpe?g|webp|gif|svg|bmp|tga|dds|pvr|astc|ktx|mp3|wav|ogg|m4a|aac|mp4|mov|json|xml|plist|yaml|yml|ini|cfg|csv|tsv|txt|bin|dat|ttf|otf|woff2?|fnt|shader|glsl|metal|hlsl|html?|css)(?:$|\b|[\s"')\]:])/i;
 const LOG_OR_FMT_RE = /^(?:\s*(?:\[[^\]]{1,40}\]\s*|<[A-Za-z0-9_.:-]{1,32}>\s*|(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|FATAL|LOG|ASSERT(?:ION)?)\s*[:\[])|[^A-Za-z]*%[0-9.#+-]*[diouxXeEfFgGaAcspn%]+[^A-Za-z]*$)/i;
 
-const TRIVIAL_FN_MAX_BYTES = 24;
+const TRIVIAL_FN_MAX_BYTES_FIXED4 = 24;
+const TRIVIAL_FN_MAX_BYTES_VARLEN = 8;
 const SHARED_DATA_MIN_USERS = 2;
 const SHARED_DATA_MAX_USERS = 24;
+const RMW_COUNT_CACHE = new WeakMap();
+const STRING_ADDR_SET_CACHE = new WeakMap();
+
+function trivialMaxBytesFor(program) {
+  const arch = String(program?.architecture || '').toLowerCase();
+  if (arch.includes('x86') || arch.includes('amd64') || arch.includes('i386')) {
+    return TRIVIAL_FN_MAX_BYTES_VARLEN;
+  }
+  return TRIVIAL_FN_MAX_BYTES_FIXED4;
+}
+
+function getCachedStringAddrSet(strings) {
+  if (!Array.isArray(strings) || strings.length === 0) return null;
+  const hit = STRING_ADDR_SET_CACHE.get(strings);
+  if (hit && hit.length === strings.length) return hit.set;
+  const set = new Set();
+  for (let i = 0; i < strings.length; i++) {
+    const a = toBigIntAddr(strings[i]?.addr);
+    if (a != null) set.add(a);
+  }
+  STRING_ADDR_SET_CACHE.set(strings, { length: strings.length, set });
+  return set;
+}
 
 function toBigIntAddr(v) {
   if (typeof v === 'bigint') return v >= 0n ? v : null;
@@ -80,8 +104,15 @@ export function classifyDisplayOrLogLeaf(strings, rmwCount = 0) {
  * Build a fast Map<bigint, number> of RMW hit counts per function address from
  * `wasmAnalysis.rmw` (when available).
  */
-export function buildRmwCountByFunction(wasmAnalysis) {
+export function buildRmwCountByFunction(wasmAnalysis, opts = {}) {
+  if (!wasmAnalysis || typeof wasmAnalysis !== 'object') return new Map();
+  const program = opts?.program || null;
+  const cached = RMW_COUNT_CACHE.get(wasmAnalysis);
+  if (cached && cached.program === program) return cached.map;
+
   const map = new Map();
+  const textVa = toBigIntAddr(opts?.textVa ?? wasmAnalysis?.textVa ?? program?.vmAddr);
+  const canResolveOff = Boolean(textVa != null && program && typeof program.functionStartOf === 'function');
   const sources = [
     Array.isArray(wasmAnalysis?.rmw?.hits) ? wasmAnalysis.rmw.hits : (Array.isArray(wasmAnalysis?.rmw) ? wasmAnalysis.rmw : null),
     Array.isArray(wasmAnalysis?.x86Rmw?.hits) ? wasmAnalysis.x86Rmw.hits : (Array.isArray(wasmAnalysis?.x86Rmw) ? wasmAnalysis.x86Rmw : null),
@@ -92,11 +123,19 @@ export function buildRmwCountByFunction(wasmAnalysis) {
     for (let i = 0; i < hits.length; i++) {
       const h = hits[i];
       if (!h || typeof h !== 'object') continue;
-      const va = toBigIntAddr(h.fnVa ?? h.funcVa ?? h.funcAddr ?? h.functionStart);
+      let va = toBigIntAddr(h.fnVa ?? h.funcVa ?? h.funcAddr ?? h.functionStart);
+      if (va == null && canResolveOff) {
+        const rawOff = h.loadOff ?? h.storeOff ?? h.arithOff ?? h.pcOff ?? h.offset;
+        const offBig = toBigIntAddr(rawOff);
+        if (offBig != null) {
+          va = toBigIntAddr(program.functionStartOf(textVa + offBig));
+        }
+      }
       if (va == null) continue;
       map.set(va, (map.get(va) || 0) + 1);
     }
   }
+  RMW_COUNT_CACHE.set(wasmAnalysis, { program, map });
   return map;
 }
 
@@ -175,7 +214,7 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
   const program = opts.program || null;
   const vendorOfFn = typeof opts.vendorOf === 'function' ? opts.vendorOf : null;
   const vendorConflictsFn = typeof opts.vendorConflicts === 'function' ? opts.vendorConflicts : null;
-  const rmwByFunc = opts.rmwByFunc instanceof Map ? opts.rmwByFunc : buildRmwCountByFunction(opts.wasmAnalysis);
+  const rmwByFunc = opts.rmwByFunc instanceof Map ? opts.rmwByFunc : buildRmwCountByFunction(opts.wasmAnalysis, { program, textVa: opts.textVa });
   const stringsByFunc = opts.stringsByFunc instanceof Map ? opts.stringsByFunc : null;
   const tinyByAddr = opts.tinyFunctions?.byAddress instanceof Map
     ? opts.tinyFunctions.byAddress
@@ -223,8 +262,9 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
       if (fnVa == null) continue;
       if (tinyByAddr && tinyByAddr.has(fnVa)) continue;
 
+      const rmwCount = rmwByFunc.get(fnVa) || 0;
       const fnSize = getFunctionByteSize(program, fnVa);
-      if (fnSize != null && fnSize <= TRIVIAL_FN_MAX_BYTES) continue;
+      if (rmwCount === 0 && fnSize != null && fnSize <= trivialMaxBytesFor(program)) continue;
 
       // Skip inherited framework/base-class virtual methods whose primaryOwner
       // is an unrelated class that does not match the query.
@@ -233,8 +273,6 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
         const ownerHit = matchText(goal, ownerInfo.primaryOwner);
         if (!ownerHit || !(ownerHit.score > 0)) continue;
       }
-
-      const rmwCount = rmwByFunc.get(fnVa) || 0;
       const fnStrings = stringsByFunc ? (stringsByFunc.get(fnVa) || []) : [];
       const leafInfo = classifyDisplayOrLogLeaf(fnStrings, rmwCount);
 
@@ -345,18 +383,11 @@ export function collectSharedDataWriterSeeds(readerAnchors, opts = {}) {
   if (!Array.isArray(readerAnchors) || readerAnchors.length === 0) return [];
 
   const maxSeeds = Number.isSafeInteger(opts.maxSeeds) && opts.maxSeeds > 0 ? opts.maxSeeds : 12;
-  const rmwByFunc = opts.rmwByFunc instanceof Map ? opts.rmwByFunc : buildRmwCountByFunction(opts.wasmAnalysis);
+  const rmwByFunc = opts.rmwByFunc instanceof Map ? opts.rmwByFunc : buildRmwCountByFunction(opts.wasmAnalysis, { program, textVa: opts.textVa });
   const stringsByFunc = opts.stringsByFunc instanceof Map ? opts.stringsByFunc : null;
   const excludeSet = opts.excludeKeys instanceof Set ? opts.excludeKeys : new Set();
 
-  // Build quick string-address exclusion set if strings are supplied
-  const stringAddrs = new Set();
-  if (Array.isArray(opts.strings)) {
-    for (let i = 0; i < opts.strings.length; i++) {
-      const a = toBigIntAddr(opts.strings[i]?.addr);
-      if (a != null) stringAddrs.add(a);
-    }
-  }
+  const stringAddrs = getCachedStringAddrSet(opts.strings);
 
   const candidateMap = new Map();
   const checkedDataAddrs = new Set();
@@ -371,7 +402,7 @@ export function collectSharedDataWriterSeeds(readerAnchors, opts = {}) {
     const refs = program.refsFrom(range.start, range.end, 64) || [];
     for (let ri = 0; ri < refs.length; ri++) {
       const target = toBigIntAddr(refs[ri]?.target ?? refs[ri]?.to);
-      if (target == null || checkedDataAddrs.has(target) || stringAddrs.has(target)) continue;
+      if (target == null || checkedDataAddrs.has(target) || (stringAddrs && stringAddrs.has(target))) continue;
       // Skip references into code/function entries (handled by call-graph propagation)
       if (typeof program.functionStartOf === 'function' && program.functionStartOf(target) != null) continue;
       checkedDataAddrs.add(target);
@@ -430,7 +461,7 @@ export function propagateCallGraphContext(anchors, opts = {}) {
   const maxOut = Number.isSafeInteger(opts.maxOut) && opts.maxOut > 0 ? opts.maxOut : 16;
   const maxPerNode = Number.isSafeInteger(opts.maxPerNode) && opts.maxPerNode > 0 ? opts.maxPerNode : 6;
   const decay = typeof opts.decay === 'number' && opts.decay > 0 && opts.decay < 1 ? opts.decay : 0.65;
-  const rmwByFunc = opts.rmwByFunc instanceof Map ? opts.rmwByFunc : buildRmwCountByFunction(opts.wasmAnalysis);
+  const rmwByFunc = opts.rmwByFunc instanceof Map ? opts.rmwByFunc : buildRmwCountByFunction(opts.wasmAnalysis, { program, textVa: opts.textVa });
   const stringsByFunc = opts.stringsByFunc instanceof Map ? opts.stringsByFunc : null;
   const excludeSet = opts.excludeKeys instanceof Set ? opts.excludeKeys : new Set();
 
@@ -519,9 +550,9 @@ export function propagateCallGraphContext(anchors, opts = {}) {
   const results = [];
   for (const [key, entry] of bestByKey.entries()) {
     if (anchorKeys.has(key) || excludeSet.has(key)) continue;
-    const fnSize = getFunctionByteSize(program, entry.addr);
-    if (fnSize != null && fnSize <= TRIVIAL_FN_MAX_BYTES) continue;
     const rmwCount = rmwByFunc.get(entry.addr) || 0;
+    const fnSize = getFunctionByteSize(program, entry.addr);
+    if (rmwCount === 0 && fnSize != null && fnSize <= trivialMaxBytesFor(program)) continue;
     const fnStrings = stringsByFunc ? (stringsByFunc.get(entry.addr) || []) : [];
     const leafInfo = classifyDisplayOrLogLeaf(fnStrings, rmwCount);
     let rankScore = entry.score;

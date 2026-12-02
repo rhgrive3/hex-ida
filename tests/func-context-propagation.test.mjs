@@ -270,3 +270,29 @@ import { evidence } from '../js/evidence.js';
   }
 }
 console.log('func-context-propagation.test.mjs (extended): ALL PASS');
+
+// 9. Raw scanner RMW { loadOff } resolution via textVa + program.functionStartOf & numeric target in indirectCallersOf
+{
+  const prog = new ProgramIndex({
+    vmAddr: 0x1000n,
+    architecture: 'x86_64',
+    refFrom: new BigUint64Array([0x1308n]),
+    refTo: new BigUint64Array([0x1200n]),
+    refKind: new Uint8Array([1]),
+    words: 256,
+    kinds: new Uint8Array(256),
+  }, mockSymbols([0x1100n, 0x1200n, 0x1300n]));
+
+  // Numeric target should still match BigInt functionStartOf
+  const numCallers = prog.indirectCallersOf(0x1200);
+  assert.equal(numCallers.length, 1, 'indirectCallersOf should accept numeric target and find func-ptr caller');
+  assert.equal(numCallers[0].via, 'func-ptr');
+
+  // Raw { loadOff } hits (as emitted by scanArm64RmwFields / wasm-suite.js) resolve to containing function
+  const rawRmwMap = buildRmwCountByFunction(
+    { textVa: 0x1000n, rmw: { hits: [{ loadOff: 0x210 }, { storeOff: 0x220 }] } },
+    { program: prog },
+  );
+  assert.equal(rawRmwMap.get(0x1200n), 2, 'buildRmwCountByFunction must resolve raw loadOff/storeOff via textVa + program.functionStartOf');
+}
+console.log('func-context-propagation.test.mjs (round 3): ALL PASS');

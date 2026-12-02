@@ -59,9 +59,9 @@ function getCachedStringsByFunction(program, strings) {
     return null;
   }
   const hit = STRINGS_BY_FN_CACHE.get(program);
-  if (hit && hit.stringsRef === strings) return hit.map;
+  if (hit && hit.stringsRef === strings && hit.stringsLen === strings.length) return hit.map;
   const map = program.collectStringsByFunction(strings);
-  STRINGS_BY_FN_CACHE.set(program, { stringsRef: strings, map });
+  STRINGS_BY_FN_CACHE.set(program, { stringsRef: strings, stringsLen: strings.length, map });
   return map;
 }
 
@@ -1285,13 +1285,19 @@ export async function pinpointFunction(opts) {
   const progress = o.onProgress || (() => {});
   const cancelled = o.isCancelled || (() => false);
 
-  const shapeSeeds = goal ? collectShapeSeedFunctions(o, goal) : new Map();
+  if (!goal) {
+    return { goal, kind: 'function', verdict: VERDICT.NONE, top: null, candidates: [], checked: 0 };
+  }
+  const shapeSeeds = collectShapeSeedFunctions(o, goal);
   const cxxRtti = o.cxxRtti || o.wasmAnalysis?.cxxRtti || null;
-  const rmwByFunc = buildRmwCountByFunction(o.wasmAnalysis);
+  if (!ranked.length && !shapeSeeds.size && !cxxRtti?.classes?.length) {
+    return { goal, kind: 'function', verdict: VERDICT.NONE, top: null, candidates: [], checked: 0 };
+  }
+  const rmwByFunc = buildRmwCountByFunction(o.wasmAnalysis, { program: o.program });
   const stringsByFunc = o.stringsByFunc instanceof Map
     ? o.stringsByFunc
     : getCachedStringsByFunction(o.program, o.strings);
-  const rttiSeeds = goal && cxxRtti
+  const rttiSeeds = cxxRtti
     ? collectCxxRttiGoalSeeds(goal, {
       cxxRtti,
       wasmAnalysis: o.wasmAnalysis,
@@ -1304,7 +1310,7 @@ export async function pinpointFunction(opts) {
       maxSeeds: 24,
     })
     : [];
-  if (!goal || (!ranked.length && !shapeSeeds.size && !rttiSeeds.length)) {
+  if (!ranked.length && !shapeSeeds.size && !rttiSeeds.length) {
     return { goal, kind: 'function', verdict: VERDICT.NONE, top: null, candidates: [], checked: 0 };
   }
 
