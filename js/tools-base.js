@@ -1896,16 +1896,15 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   const atFunctionStart = !fnRange || fnRange.start == null || BigInt(fnRange.start) === BigInt(addr);
   const arch = String(app?.store?.get?.('architecture') || app?.store?.get?.('fileInfo')?.arch || '').toLowerCase();
 
-  /* 1. ワンタップの書き換え（Binary Ninja の Never / Always / Invert と同じ考え方） */
+  /* ワンタップの書き換え（Never / Always / Invert branch など）。表示はエディタの下。 */
   const quick = patchQuickActions(insn, { addr, availableBytes, atFunctionStart, arch });
   const l = list();
   l.append(groupRow(pick('よく使う書き換え（1 タップで登録）', 'Quick patches (one tap)')));
   for (const s of quick) {
     l.append(tapRow(s.label, { sub: s.detail === s.text ? '→ ' + s.text : s.detail + '\n→ ' + s.text, mono: false, onTap: () => (s.hex ? applyRawHex(s.text) : apply(s.text)) }));
   }
-  sheet.body.append(l);
 
-  /* 2. 自分で書く — 打つそばから組み立てて、前 → 後 を見せる */
+  /* 自分で書く — 打つそばから組み立てて、前 → 後 を見せる */
   sheet.body.append(heading(pick('自分で書く（その場で組み立て）', 'Assemble (live)')));
   let mode = activePatch && typeof activePatch.text === 'string' && isHexBytes(activePatch.text) && !activePatch.source ? 'hex' : 'asm';
   const modeBar = el('div', 'chips patch-mode');
@@ -1934,6 +1933,9 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   const totalPatches = app.patches?.totalSize ?? app.patches?.size ?? 0;
   if (totalPatches > 0) actions.append(button(pick(`すべてのパッチ（${totalPatches}）`, `All patches (${totalPatches})`), 'chip', () => showPatches(app, addr)));
   sheet.body.append(actions);
+  // One-tap list sits right under the editor: the live preview stays in view
+  // for typing, and the common edits are one scroll away for beginners.
+  sheet.body.append(l);
   sheet.body.append(el('div', 'hint', pick(
     'Enter で登録、Shift+Enter で改行。「;」で区切っても複数命令を書けます。// から後ろはメモとして無視します。\n' +
     '飛び先は 0x… のアドレスか、関数名（例: bl _strlen）で書けます。大きな値の mov は自動で movz + movk に分けます。',

@@ -1803,4 +1803,5 @@
 @media (max-width: 520px) {
   .patch-studio .patch-row { grid-template-columns: auto 1fr; }
   .patch-studio .patch-row .patch-before, .patch-studio .patch-row .patch-hex { grid-column: 2; }
+  .patch-studio .patch-row-head { display: none; }
 }
