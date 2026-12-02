@@ -1,5 +1,6 @@
 #include "engine_runtime.hpp"
 #include "decompiler/user_context_apply.hpp"
+#include "decompiler/decomp_session.hpp"
 
 #if defined(HEX_HAS_DECOMP_PASSES)
 #include "decompiler/passes/arm64_simple_emit.hpp"
@@ -66,27 +67,25 @@ void reset_shared_scratch_arena() {
   g_scratch_arena.reset();
 }
 
-const char* g_last_text = nullptr;
-uint32_t g_last_text_len = 0u;
-const HexLineMapEntry* g_last_linemap = nullptr;
-uint32_t g_last_linemap_count = 0u;
-static uint32_t g_last_loss_flags = HEX_DECOMP_LOSS_NONE;
-static bool g_last_user_ctx_applied = false;
+// Default decompile session backing legacy C/WASM getter exports (Phase 1).
+// Lifetime contract: pointers in g_default_decomp_session.result remain valid
+// only until the next decompile call resets g_emit_arena or the shared user-context buffer.
+static hex::decompiler::DecompSession g_default_decomp_session{};
 
 static void maybe_apply_user_ctx_to_arm64_output() {
-  g_last_user_ctx_applied = false;
-  if (!g_last_text || g_last_text_len == 0u) return;
+  g_default_decomp_session.result.user_ctx_applied = false;
+  if (!g_default_decomp_session.result.text || g_default_decomp_session.result.text_len == 0u) return;
   const auto& uctx = hex::decompiler::active_user_decompile_context();
   if (!hex::decompiler::user_context_is_active(uctx)) return;
   char* shared_buf = hex::decompiler::user_context_shared_out_buf();
   uint32_t applied_len = 0u;
   if (hex::decompiler::apply_user_context_to_text(
-          uctx, g_last_text, g_last_text_len, g_last_linemap, g_last_linemap_count,
+          uctx, g_default_decomp_session.result.text, g_default_decomp_session.result.text_len, g_default_decomp_session.result.linemap, g_default_decomp_session.result.linemap_count,
           shared_buf, hex::decompiler::kUserContextOutBufCap,
           &applied_len) == HEX_OK) {
-    g_last_text = shared_buf;
-    g_last_text_len = applied_len;
-    g_last_user_ctx_applied = true;
+    g_default_decomp_session.result.text = shared_buf;
+    g_default_decomp_session.result.text_len = applied_len;
+    g_default_decomp_session.result.user_ctx_applied = true;
   }
 }
 
@@ -148,11 +147,12 @@ HexStatus try_specialized_arm64_passes(
         words, word_count, base_addr, func_name_utf8, func_name_len, emit_flags,
         g_emit_arena, &txt, &txt_len, &lm, &lm_cnt);
     if (st == HEX_OK && txt && txt_len > 0u) {
-      g_last_text = txt;
-      g_last_text_len = txt_len;
-      g_last_linemap = lm;
-      g_last_linemap_count = lm_cnt;
-      g_last_loss_flags = hex::decompiler::passes::get_general_loss_flags();
+      g_default_decomp_session.result.text = txt;
+      g_default_decomp_session.result.text_len = txt_len;
+      g_default_decomp_session.result.linemap = lm;
+      g_default_decomp_session.result.linemap_count = lm_cnt;
+      g_default_decomp_session.result.loss_flags = hex::decompiler::passes::get_general_loss_flags();
+      g_default_decomp_session.result.last_tier = static_cast<int32_t>(HEX_DECOMP_TIER_PASS_SIMPLE) + static_cast<int32_t>(i);
       maybe_apply_user_ctx_to_arm64_output();
       return HEX_OK;
     }
@@ -162,12 +162,13 @@ HexStatus try_specialized_arm64_passes(
 #endif
 
 void clear_last_output() {
-  g_last_text = nullptr;
-  g_last_text_len = 0u;
-  g_last_linemap = nullptr;
-  g_last_linemap_count = 0u;
-  g_last_loss_flags = HEX_DECOMP_LOSS_NONE;
-  g_last_user_ctx_applied = false;
+  g_default_decomp_session.result.text = nullptr;
+  g_default_decomp_session.result.text_len = 0u;
+  g_default_decomp_session.result.linemap = nullptr;
+  g_default_decomp_session.result.linemap_count = 0u;
+  g_default_decomp_session.result.loss_flags = HEX_DECOMP_LOSS_NONE;
+  g_default_decomp_session.result.user_ctx_applied = false;
+  g_default_decomp_session.result.last_tier = HEX_DECOMP_TIER_NONE;
 #if defined(HEX_HAS_DECOMP_PASSES)
   hex::decompiler::passes::reset_general_loss_flags();
 #endif
@@ -183,6 +184,8 @@ void bind_all_subsystems() {
   hex::loop::bind_global_arena(&g_loop_arena);
   // Dedicated fixed emit arena isolates c_emitter output/work buffers from g_scratch_arena.
   hex::decompiler::bind_arena(&g_emit_arena);
+  g_default_decomp_session.emit = &g_emit_arena;
+  g_default_decomp_session.scratch = &g_scratch_arena;
 }
 
 void ensure_initialized() {
@@ -191,46 +194,51 @@ void ensure_initialized() {
   }
 }
 
-uint8_t map_bin_subop(uint16_t flags) {
+bool try_map_bin_subop(uint16_t flags, uint8_t* out_subop) {
   switch (flags & HEX_IR_SUBOP_MASK) {
-    case HEX_IR_BIN_ADD: return CEMIT_BIN_ADD;
-    case HEX_IR_BIN_SUB: return CEMIT_BIN_SUB;
-    case HEX_IR_BIN_MUL: return CEMIT_BIN_MUL;
-    case HEX_IR_BIN_AND: return CEMIT_BIN_AND;
-    case HEX_IR_BIN_OR:  return CEMIT_BIN_OR;
-    case HEX_IR_BIN_XOR: return CEMIT_BIN_XOR;
-    case HEX_IR_BIN_SHL: return CEMIT_BIN_SHL;
-    case HEX_IR_BIN_LSR: return CEMIT_BIN_SHR;
-    case HEX_IR_BIN_ASR: return CEMIT_BIN_SHR;
-    case HEX_IR_BIN_UDIV: return CEMIT_BIN_UDIV;
-    case HEX_IR_BIN_UREM: return CEMIT_BIN_SREM;
-    default: return CEMIT_BIN_ADD;
+    case HEX_IR_BIN_ADD:  *out_subop = CEMIT_BIN_ADD;  return true;
+    case HEX_IR_BIN_SUB:  *out_subop = CEMIT_BIN_SUB;  return true;
+    case HEX_IR_BIN_MUL:  *out_subop = CEMIT_BIN_MUL;  return true;
+    case HEX_IR_BIN_AND:  *out_subop = CEMIT_BIN_AND;  return true;
+    case HEX_IR_BIN_OR:   *out_subop = CEMIT_BIN_OR;   return true;
+    case HEX_IR_BIN_XOR:  *out_subop = CEMIT_BIN_XOR;  return true;
+    case HEX_IR_BIN_SHL:  *out_subop = CEMIT_BIN_SHL;  return true;
+    case HEX_IR_BIN_LSR:  *out_subop = CEMIT_BIN_SHR;  return true;
+    case HEX_IR_BIN_UDIV: *out_subop = CEMIT_BIN_UDIV; return true;
+    case HEX_IR_BIN_ASR:
+    case HEX_IR_BIN_UREM:
+    default:
+      return false;
   }
 }
 
-uint8_t map_un_subop(uint16_t flags) {
+bool try_map_un_subop(uint16_t flags, uint8_t* out_subop) {
   switch (flags & HEX_IR_SUBOP_MASK) {
-    case HEX_IR_UN_NEG: return CEMIT_UN_NEG;
-    case HEX_IR_UN_NOT: return CEMIT_UN_NOT;
-    case HEX_IR_UN_ZEXT32: return CEMIT_UN_ZEXT;
-    case HEX_IR_UN_SEXT32: return CEMIT_UN_ZEXT;
-    default: return CEMIT_UN_NEG;
+    case HEX_IR_UN_NEG:    *out_subop = CEMIT_UN_NEG;  return true;
+    case HEX_IR_UN_NOT:    *out_subop = CEMIT_UN_NOT;  return true;
+    case HEX_IR_UN_ZEXT32: *out_subop = CEMIT_UN_ZEXT; return true;
+    case HEX_IR_UN_SEXT32:
+    default:
+      return false;
   }
 }
 
-uint8_t map_arm64_cond_to_cemit_cmp(uint32_t cond) {
+bool try_map_arm64_cond_to_cemit_cmp(uint32_t cond, uint8_t* out_cmp) {
   switch (cond & 0x0fu) {
-    case 0x0u: return CEMIT_CMP_EQ;
-    case 0x1u: return CEMIT_CMP_NE;
-    case 0x2u: return CEMIT_CMP_UGE;
-    case 0x3u: return CEMIT_CMP_ULT;
-    case 0x8u: return CEMIT_CMP_UGT;
-    case 0x9u: return CEMIT_CMP_ULE;
-    case 0xau: return CEMIT_CMP_SGE;
-    case 0xbu: return CEMIT_CMP_SLT;
-    case 0xcu: return CEMIT_CMP_SGT;
-    case 0xdu: return CEMIT_CMP_SLE;
-    default:   return CEMIT_CMP_NE;
+    case 0x0u: *out_cmp = CEMIT_CMP_EQ;  return true;
+    case 0x1u: *out_cmp = CEMIT_CMP_NE;  return true;
+    case 0x2u: *out_cmp = CEMIT_CMP_UGE; return true;
+    case 0x3u: *out_cmp = CEMIT_CMP_ULT; return true;
+    case 0x8u: *out_cmp = CEMIT_CMP_UGT; return true;
+    case 0x9u: *out_cmp = CEMIT_CMP_ULE; return true;
+    case 0xau: *out_cmp = CEMIT_CMP_SGE; return true;
+    case 0xbu: *out_cmp = CEMIT_CMP_SLT; return true;
+    case 0xcu: *out_cmp = CEMIT_CMP_SGT; return true;
+    case 0xdu: *out_cmp = CEMIT_CMP_SLE; return true;
+    // Flag-only conditions MI (0x4), PL (0x5), VS (0x6), VC (0x7),
+    // unconditional AL (0xe, handled separately as BR), and reserved NV (0xf).
+    default:
+      return false;
   }
 }
 
@@ -302,14 +310,34 @@ bool is_runtime_arm64_word_supported(uint32_t w, bool js_parity_mode) {
     if (rn == rm) return false;
   }
 
-  // Unconditionally reject unallocated 32-bit MOVZ/MOVN (sf == 0 && hw >= 2),
+  // Reject flag-only B.cond conditions (MI/PL/VS/VC) and reserved NV at the gate
+  // so they fall through cleanly to the general emitter. AL (0xe) is handled unconditionally.
+  if (kind == HEX_ARM64_KIND_CONDBR && (w & 0xff000010u) == 0x54000000u) {
+    const uint32_t cond = w & 0x0fu;
+    uint8_t dummy_cmp = 0u;
+    if (cond != 0xeu && !try_map_arm64_cond_to_cemit_cmp(cond, &dummy_cmp)) {
+      return false;
+    }
+  }
+
+  // Only plain MUL (op31 == 0, o0 == 0, Ra == 31) is accepted by the straight-line parity gate.
+  if (kind == HEX_ARM64_KIND_MUL) {
+    if ((w & 0x1f000000u) != 0x1b000000u) return false;
+    const uint32_t op31 = (w >> 21) & 7u;
+    const uint32_t o0 = (w >> 15) & 1u;
+    const uint32_t ra = (w >> 10) & 0x1fu;
+    if (op31 != 0u || o0 != 0u || ra != 31u) return false;
+  }
+
+  // Unconditionally reject non-MOVZ/MOVN (e.g. MOVK, logical/FP movimm) and unallocated 32-bit hw >= 2,
   // and enforce JS decimal/hex literal threshold parity on MOVZ/MOVN constants.
   if (kind == HEX_ARM64_KIND_MOVIMM) {
+    if ((w & 0x1f800000u) != 0x12800000u) return false;
+    const uint32_t opc = (w >> 29) & 3u;
     const uint32_t sf = (w >> 31) & 1u;
     const uint32_t hw = (w >> 21) & 3u;
-    if (sf == 0u && hw >= 2u) return false;
+    if ((opc != 0u && opc != 2u) || (sf == 0u && hw >= 2u)) return false;
     if (js_parity_mode) {
-      const uint32_t opc = (w >> 29) & 3u;
       const uint64_t imm16 = static_cast<uint64_t>((w >> 5) & 0xffffu);
       uint64_t val = imm16 << (hw * 16u);
       if (opc == 0u) val = ~val;
@@ -499,6 +527,7 @@ HexStatus lift_arm64_insn(
     HexIrHandle ir_handle,
     uint32_t block_id,
     const HexArm64Decoded& d,
+    bool js_parity_mode,
     uint32_t& next_temp_var,
     bool& wrote_x0,
     uint8_t& ret_width) {
@@ -519,19 +548,41 @@ HexStatus lift_arm64_insn(
       return store.add_inst(ir_handle, block_id, HEX_IR_OP_NOP, 0u, kNone, kNone, kNone, kNone, 0u, nullptr);
 
     case HEX_ARM64_KIND_MOVIMM: {
+      if ((w & 0x1f800000u) != 0x12800000u) return HEX_ERR_UNSUPPORTED;
       const uint32_t opc = (w >> 29) & 3u;
       const uint32_t hw = (w >> 21) & 3u;
+      if (opc == 1u || (is32 && hw >= 2u)) return HEX_ERR_UNSUPPORTED;
       const uint64_t imm16 = static_cast<uint64_t>((w >> 5) & 0xffffu);
+      if (d.rd >= 31u) return HEX_OK;
+      if (opc == 3u) {  // MOVK: preserve non-target 16-bit lanes of Rd
+        const uint32_t shift = hw * 16u;
+        const uint64_t lane_mask = ~(0xffffULL << shift) & (is32 ? 0xffffffffULL : ~0ULL);
+        const uint64_t lane_val = imm16 << shift;
+        const uint32_t tmp_mask = next_temp_var++;
+        HexStatus st = store.add_inst(
+            ir_handle, block_id, HEX_IR_OP_CONST, wflag, tmp_mask, kNone, kNone, kNone, lane_mask, nullptr);
+        if (st != HEX_OK) return st;
+        const uint32_t tmp_masked = next_temp_var++;
+        st = store.add_inst(
+            ir_handle, block_id, HEX_IR_OP_BIN, static_cast<uint16_t>(HEX_IR_BIN_AND | wflag),
+            tmp_masked, d.rd, tmp_mask, kNone, 0u, nullptr);
+        if (st != HEX_OK) return st;
+        const uint32_t tmp_ins = next_temp_var++;
+        st = store.add_inst(
+            ir_handle, block_id, HEX_IR_OP_CONST, wflag, tmp_ins, kNone, kNone, kNone, lane_val, nullptr);
+        if (st != HEX_OK) return st;
+        track_ret(d.rd);
+        return store.add_inst(
+            ir_handle, block_id, HEX_IR_OP_BIN, static_cast<uint16_t>(HEX_IR_BIN_OR | wflag),
+            d.rd, tmp_masked, tmp_ins, kNone, 0u, nullptr);
+      }
       uint64_t val = imm16 << (hw * 16u);
       if (opc == 0u) {  // MOVN
         val = ~val;
       }
       if (is32) val &= 0xffffffffULL;
-      if (d.rd < 31u) {
-        track_ret(d.rd);
-        return store.add_inst(ir_handle, block_id, HEX_IR_OP_CONST, wflag, d.rd, kNone, kNone, kNone, val, nullptr);
-      }
-      return HEX_OK;
+      track_ret(d.rd);
+      return store.add_inst(ir_handle, block_id, HEX_IR_OP_CONST, wflag, d.rd, kNone, kNone, kNone, val, nullptr);
     }
 
     case HEX_ARM64_KIND_MOVREG: {
@@ -540,10 +591,12 @@ HexStatus lift_arm64_insn(
       if (d.rm == 31u) {
         return store.add_inst(ir_handle, block_id, HEX_IR_OP_CONST, wflag, d.rd, kNone, kNone, kNone, 0u, nullptr);
       }
-      if (wflag == HEX_IR_FLAG_WIDTH32) {
-        return store.add_inst(ir_handle, block_id, HEX_IR_OP_UN, HEX_IR_UN_ZEXT32, d.rd, d.rm, kNone, kNone, 0u, nullptr);
+      if (wflag == HEX_IR_FLAG_WIDTH32 && !js_parity_mode) {
+        return store.add_inst(
+            ir_handle, block_id, HEX_IR_OP_UN, static_cast<uint16_t>(HEX_IR_UN_ZEXT32 | wflag),
+            d.rd, d.rm, kNone, kNone, 0u, nullptr);
       }
-      return store.add_inst(ir_handle, block_id, HEX_IR_OP_MOV, wflag, d.rd, d.rm, kNone, kNone, 0u, nullptr);
+      return store.add_inst(ir_handle, block_id, HEX_IR_OP_MOV, 0u, d.rd, d.rm, kNone, kNone, 0u, nullptr);
     }
 
     case HEX_ARM64_KIND_ARITH: {
@@ -568,31 +621,75 @@ HexStatus lift_arm64_insn(
     }
 
     case HEX_ARM64_KIND_MUL: {
+      if ((w & 0x1f000000u) != 0x1b000000u) return HEX_ERR_UNSUPPORTED;
+      const uint32_t op31 = (w >> 21) & 7u;
+      if (op31 != 0u) return HEX_ERR_UNSUPPORTED;  // Reject widening/high multiplies
       if (d.rd >= 31u) return HEX_OK;
+      const uint32_t ra = (w >> 10) & 0x1fu;
+      const bool is_msub = ((w >> 15) & 1u) != 0u;
       track_ret(d.rd);
-      return store.add_inst(
+      if (ra == 31u && !is_msub) {
+        return store.add_inst(
+            ir_handle, block_id, HEX_IR_OP_BIN, static_cast<uint16_t>(HEX_IR_BIN_MUL | wflag),
+            d.rd, d.rn, d.rm, kNone, 0u, nullptr);
+      }
+      const uint32_t tmp_prod = next_temp_var++;
+      HexStatus st = store.add_inst(
           ir_handle, block_id, HEX_IR_OP_BIN, static_cast<uint16_t>(HEX_IR_BIN_MUL | wflag),
-          d.rd, d.rn, d.rm, kNone, 0u, nullptr);
+          tmp_prod, d.rn, d.rm, kNone, 0u, nullptr);
+      if (st != HEX_OK) return st;
+      if (ra == 31u) {  // MNEG: -(Rn * Rm)
+        return store.add_inst(
+            ir_handle, block_id, HEX_IR_OP_UN, static_cast<uint16_t>(HEX_IR_UN_NEG | wflag),
+            d.rd, tmp_prod, kNone, kNone, 0u, nullptr);
+      }
+      const uint16_t acc_op = is_msub ? HEX_IR_BIN_SUB : HEX_IR_BIN_ADD;
+      return store.add_inst(
+          ir_handle, block_id, HEX_IR_OP_BIN, static_cast<uint16_t>(acc_op | wflag),
+          d.rd, ra, tmp_prod, kNone, 0u, nullptr);
     }
 
     case HEX_ARM64_KIND_LOGIC: {
-      if (d.rd >= 31u) return HEX_OK;
+      if ((w & 0x1f000000u) != 0x0a000000u) return HEX_ERR_UNSUPPORTED;
+      const uint32_t imm6 = (w >> 10) & 0x3fu;
       const uint32_t opc = (w >> 29) & 3u;
+      if (imm6 != 0u || opc == 3u) return HEX_ERR_UNSUPPORTED;  // Shifted or flag-setting ANDS/BICS
+      if (d.rd >= 31u) return HEX_OK;
+      const bool n_bit = ((w >> 21) & 1u) != 0u;
+      if (d.rn >= 31u) {
+        if (opc == 1u && n_bit && d.rm < 31u) {  // MVN Rd, Rm (ORN Rd, XZR, Rm)
+          track_ret(d.rd);
+          return store.add_inst(
+              ir_handle, block_id, HEX_IR_OP_UN, static_cast<uint16_t>(HEX_IR_UN_NOT | wflag),
+              d.rd, d.rm, kNone, kNone, 0u, nullptr);
+        }
+        return HEX_ERR_UNSUPPORTED;
+      }
+      if (d.rm >= 31u) return HEX_ERR_UNSUPPORTED;
+      uint32_t rhs = d.rm;
+      if (n_bit) {  // BIC / ORN / EON: invert Rm first
+        const uint32_t tmp_not = next_temp_var++;
+        HexStatus st = store.add_inst(
+            ir_handle, block_id, HEX_IR_OP_UN, static_cast<uint16_t>(HEX_IR_UN_NOT | wflag),
+            tmp_not, d.rm, kNone, kNone, 0u, nullptr);
+        if (st != HEX_OK) return st;
+        rhs = tmp_not;
+      }
       uint16_t subop = HEX_IR_BIN_AND;
       if (opc == 1u) subop = HEX_IR_BIN_OR;
       else if (opc == 2u) subop = HEX_IR_BIN_XOR;
       track_ret(d.rd);
       return store.add_inst(
           ir_handle, block_id, HEX_IR_OP_BIN, static_cast<uint16_t>(subop | wflag),
-          d.rd, d.rn, d.rm, kNone, 0u, nullptr);
+          d.rd, d.rn, rhs, kNone, 0u, nullptr);
     }
 
     case HEX_ARM64_KIND_SHIFT: {
-      if (d.rd >= 31u) return HEX_OK;
+      if ((w & 0x5fe0f000u) != 0x1ac02000u) return HEX_ERR_UNSUPPORTED;
       const uint32_t op2 = (w >> 10) & 3u;
-      uint16_t subop = HEX_IR_BIN_SHL;
-      if (op2 == 1u) subop = HEX_IR_BIN_LSR;
-      else if (op2 == 2u) subop = HEX_IR_BIN_ASR;
+      if (op2 >= 2u) return HEX_ERR_UNSUPPORTED;  // Reject ASRV (2) & RORV (3)
+      if (d.rd >= 31u) return HEX_OK;
+      const uint16_t subop = (op2 == 1u) ? HEX_IR_BIN_LSR : HEX_IR_BIN_SHL;
       track_ret(d.rd);
       const uint64_t sh_mask = is32 ? 31ULL : 63ULL;
       const uint32_t tmp_mask = next_temp_var++;
@@ -627,7 +724,16 @@ HexStatus lift_arm64_insn(
     case HEX_ARM64_KIND_CONDBR: {
       const bool is_bcond = (w & 0xff000010u) == 0x54000000u;
       if (is_bcond) {
-        const uint8_t cemit_cmp = map_arm64_cond_to_cemit_cmp(w & 0x0fu);
+        const uint32_t cond = w & 0x0fu;
+        if (cond == 0xeu) {
+          // B.AL is an unconditional branch.
+          return store.add_inst(
+              ir_handle, block_id, HEX_IR_OP_BR, 0u, kNone, kNone, kNone, kNone, d.target, nullptr);
+        }
+        uint8_t cemit_cmp = 0u;
+        if (!try_map_arm64_cond_to_cemit_cmp(cond, &cemit_cmp)) {
+          return HEX_ERR_UNSUPPORTED;
+        }
         return store.add_inst(
             ir_handle, block_id, HEX_IR_OP_CBR, static_cast<uint16_t>(cemit_cmp),
             kNone, kFlagVarId, kNone, kNone, d.target, nullptr);
@@ -878,7 +984,8 @@ HexStatus hex_engine_decompile_arm64(
     const hex::ir::IrFunction* fn_before = store.lookup(ir_handle);
     const size_t prev_count = fn_before ? fn_before->insts.size() : 0u;
 
-    st = lift_arm64_insn(store, ir_handle, blk, decoded[i], next_temp_var, wrote_x0, ret_width);
+    st = lift_arm64_insn(store, ir_handle, blk, decoded[i], js_parity_mode, next_temp_var, wrote_x0, ret_width);
+    if (st == HEX_ERR_UNSUPPORTED) return fallback_to_specialized(ir_handle);
     if (st != HEX_OK) return fail_cleanup(st);
 
     const hex::ir::IrFunction* fn_after = store.lookup(ir_handle);
@@ -897,12 +1004,13 @@ HexStatus hex_engine_decompile_arm64(
           if (st != HEX_OK) return fail_cleanup(st);
         }
       } else if (d.kind == HEX_ARM64_KIND_CONDBR) {
+        const bool is_b_al = (d.word & 0xff00001fu) == 0x5400000eu;
         if (d.has_target && d.target >= base_addr && (d.target - base_addr) < code_bytes && ((d.target - base_addr) & 3ULL) == 0ULL) {
           const uint32_t t_idx = static_cast<uint32_t>((d.target - base_addr) / 4ULL);
           st = store.add_edge(ir_handle, blk, insn_to_block[t_idx]);
           if (st != HEX_OK) return fail_cleanup(st);
         }
-        if (i + 1u < word_count) {
+        if (!is_b_al && i + 1u < word_count) {
           st = store.add_edge(ir_handle, blk, insn_to_block[i + 1u]);
           if (st != HEX_OK) return fail_cleanup(st);
         }
@@ -1039,21 +1147,21 @@ HexStatus hex_engine_decompile_arm64(
           ei.flags = 0u;
           break;
         case HEX_IR_OP_BIN: {
-          const uint16_t sub = static_cast<uint16_t>(ins.flags & HEX_IR_SUBOP_MASK);
-          if (sub == HEX_IR_BIN_ASR || sub == HEX_IR_BIN_UREM) {
+          uint8_t mapped_sub = 0u;
+          if (!try_map_bin_subop(ins.flags, &mapped_sub)) {
             return fallback_to_specialized(ir_handle);
           }
           ei.op = CEMIT_IR_BINOP;
-          ei.flags = map_bin_subop(ins.flags);
+          ei.flags = mapped_sub;
           break;
         }
         case HEX_IR_OP_UN: {
-          const uint16_t sub = static_cast<uint16_t>(ins.flags & HEX_IR_SUBOP_MASK);
-          if (sub == HEX_IR_UN_SEXT32) {
+          uint8_t mapped_sub = 0u;
+          if (!try_map_un_subop(ins.flags, &mapped_sub)) {
             return fallback_to_specialized(ir_handle);
           }
           ei.op = CEMIT_IR_UNOP;
-          ei.flags = map_un_subop(ins.flags);
+          ei.flags = mapped_sub;
           break;
         }
         case HEX_IR_OP_CMP:
@@ -1115,42 +1223,48 @@ HexStatus hex_engine_decompile_arm64(
     return static_cast<HexStatus>(emit_rc);
   }
 
-  g_last_text = hex_decomp_get_text_ptr();
-  g_last_text_len = hex_decomp_get_text_len();
-  g_last_linemap = hex_decomp_get_linemap_ptr();
-  g_last_linemap_count = hex_decomp_get_linemap_count();
+  g_default_decomp_session.result.text = hex_decomp_get_text_ptr();
+  g_default_decomp_session.result.text_len = hex_decomp_get_text_len();
+  g_default_decomp_session.result.linemap = hex_decomp_get_linemap_ptr();
+  g_default_decomp_session.result.linemap_count = hex_decomp_get_linemap_count();
+  g_default_decomp_session.result.last_tier = HEX_DECOMP_TIER_T0_RESIDENT_IR;
   maybe_apply_user_ctx_to_arm64_output();
   return HEX_OK;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_get_text_ptr")
 const char* hex_engine_decompile_get_text_ptr(void) {
-  return g_last_text;
+  return g_default_decomp_session.result.text;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_get_text_len")
 uint32_t hex_engine_decompile_get_text_len(void) {
-  return g_last_text_len;
+  return g_default_decomp_session.result.text_len;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_was_user_ctx_applied")
 uint32_t hex_engine_decompile_was_user_ctx_applied(void) {
-  return g_last_user_ctx_applied ? 1u : 0u;
+  return g_default_decomp_session.result.user_ctx_applied ? 1u : 0u;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_get_linemap_ptr")
 const HexLineMapEntry* hex_engine_decompile_get_linemap_ptr(void) {
-  return g_last_linemap;
+  return g_default_decomp_session.result.linemap;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_get_linemap_count")
 uint32_t hex_engine_decompile_get_linemap_count(void) {
-  return g_last_linemap_count;
+  return g_default_decomp_session.result.linemap_count;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_get_loss_flags")
 uint32_t hex_engine_decompile_get_loss_flags(void) {
-  return g_last_loss_flags;
+  return g_default_decomp_session.result.loss_flags;
+}
+
+HEX_WASM_EXPORT("hex_engine_decompile_last_tier")
+int32_t hex_engine_decompile_last_tier(void) {
+  return g_default_decomp_session.result.last_tier;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_set_rodata_slice")

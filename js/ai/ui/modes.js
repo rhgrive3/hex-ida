@@ -14,8 +14,8 @@ export const MODE_ITEMS = Object.freeze([
 ]);
 
 export const STYLE_ITEMS = Object.freeze([
-  { id: 'beginner', ja: 'やさしく', en: 'Beginner', hintJa: '結論から、専門用語は説明つき', hintEn: 'Conclusion first, terms explained' },
-  { id: 'analyst', ja: '解析者', en: 'Analyst', hintJa: 'アドレスと事実を密に', hintEn: 'Dense addresses and facts' },
+  { id: 'beginner', ja: '簡潔', en: 'Brief', hintJa: '結論から。用語に注釈', hintEn: 'Conclusion first, terms explained' },
+  { id: 'analyst', ja: '詳細', en: 'Detailed', hintJa: 'アドレスと事実を網羅', hintEn: 'Dense addresses and facts' },
 ]);
 
 export const SCOPE_ITEMS = Object.freeze([

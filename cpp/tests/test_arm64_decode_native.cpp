@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "../src/targets/arm64_decode.hpp"
+#include "../include/arm64_insn_bits.hpp"
 
 namespace {
 
@@ -425,11 +426,103 @@ static void test_arm64e_pac_recognition_and_gate() {
 
 }  // namespace
 
+static void test_audit_isa_decoder_and_reg_usage_fixes() {
+  // 1. New instruction classifications in arm64_decode.cpp & arm64_insn_bits.hpp
+  assert(hex_arm64_classify_word(0xf8a0c020U) == HEX_ARM64_KIND_ATOMIC);  // ldapr x0, [x1]
+  assert(hex_arm64_classify_word(0xd9408020U) == HEX_ARM64_KIND_ATOMIC);  // ldapur x0, [x1, #8]
+  assert(hex_arm64_classify_word(0xd9008020U) == HEX_ARM64_KIND_ATOMIC);  // stlur x0, [x1, #8]
+  assert(hex_arm64_classify_word(0xf8200420U) == HEX_ARM64_KIND_LOAD);    // ldraa x0, [x1]
+  assert(hex_arm64_classify_word(0xf8a00c20U) == HEX_ARM64_KIND_LOAD);    // ldrab x0, [x1]!
+  assert(hex_arm64_classify_word(0x93c21020U) == HEX_ARM64_KIND_SHIFT);   // extr x0, x1, x2, #4
+  assert(hex_arm64_classify_word(0x9a020020U) == HEX_ARM64_KIND_ARITH);   // adc x0, x1, x2
+  assert(hex_arm64_classify_word(0xda020020U) == HEX_ARM64_KIND_ARITH);   // sbc x0, x1, x2
+  assert(hex_arm64_classify_word(0xd4001001U) == HEX_ARM64_KIND_SYS);     // svc #0x80
+  assert(hex_arm64_classify_word(0x4c407020U) == HEX_ARM64_KIND_LOAD);    // ld1 {v0.16b}, [x1]
+  assert(hex_arm64_classify_word(0x4c007020U) == HEX_ARM64_KIND_STORE);   // st1 {v0.16b}, [x1]
+
+  assert(hex::arm64::classify_insn(0xf8a0c020U) == hex::arm64::InsnClass::LOAD);
+  assert(hex::arm64::classify_insn(0xd9408020U) == hex::arm64::InsnClass::LOAD);
+  assert(hex::arm64::classify_insn(0xd9008020U) == hex::arm64::InsnClass::STORE);
+  assert(hex::arm64::classify_insn(0xf8200420U) == hex::arm64::InsnClass::LOAD);
+  assert(hex::arm64::classify_insn(0x93c21020U) == hex::arm64::InsnClass::BITWISE);
+  assert(hex::arm64::classify_insn(0x9a020020U) == hex::arm64::InsnClass::ARITH);
+  assert(hex::arm64::classify_insn(0xd4001001U) == hex::arm64::InsnClass::CRYPTO_SYS);
+  assert(hex::arm64::classify_insn(0x4c407020U) == hex::arm64::InsnClass::LOAD);
+  assert(hex::arm64::classify_insn(0x4c007020U) == hex::arm64::InsnClass::STORE);
+
+  // 2. PACIA / AUTIA / XPACI must NOT be misclassified as SHIFT
+  assert(hex_arm64_classify_word(0xdac10020U) == HEX_ARM64_KIND_SYS);  // pacia x0, x1
+  assert(hex_arm64_classify_word(0xdac11020U) == HEX_ARM64_KIND_SYS);  // autia x0, x1
+  assert(hex_arm64_classify_word(0xdac143e0U) == HEX_ARM64_KIND_SYS);  // xpaci x0
+  assert(hex_arm64_classify_word(0x9ac23020U) == HEX_ARM64_KIND_SYS);  // pacga x0, x1, x2
+
+  // 3. BRAA* in is_br_reg & decode_reg_usage
+  {
+    uint8_t rn = 0xffu;
+    assert(hex::arm64::is_br_reg(0xd61f083fU, rn) && rn == 1u);  // braaz x1
+    assert(hex::arm64::is_br_reg(0xd71f0843U, rn) && rn == 2u);  // braa x2, x3
+    const auto u = hex::arm64::decode_reg_usage(0xd71f0843U);
+    assert(u.is_branch && (u.gp_read & (1u << 2u)) != 0u && (u.gp_read & (1u << 3u)) != 0u);
+  }
+
+  // 4. signed_ext / sign_extend_to on single LDRSB/LDRSH/LDRSW + Rm/shift on register-indexed
+  {
+    HexArm64MemAccess m{};
+    // ldrsw x0, [x1, #8] -> size=2, opc=2, unsigned offset imm12=2
+    assert(hex_arm64_memory_access(0xb9800820U, &m) == 1);
+    assert(m.load == 1 && m.size == 4 && m.signed_ext == 1 && m.sign_extend_to == 8 && m.disp == 8);
+    // ldrsb w0, [x1, #1] -> size=0, opc=3
+    assert(hex_arm64_memory_access(0x39c00420U, &m) == 1);
+    assert(m.load == 1 && m.size == 1 && m.signed_ext == 1 && m.sign_extend_to == 4 && m.disp == 1);
+    // ldrsw x0, [x1, x2, lsl #2] -> register-indexed
+    assert(hex_arm64_memory_access(0xb8a27820U, &m) == 1);
+    assert(m.load == 1 && m.indexed == 1 && m.has_reg2 == 1 && m.reg2 == 2 && m.disp == 2 &&
+           m.signed_ext == 1 && m.sign_extend_to == 8);
+  }
+
+  // 5. decode_reg_usage: MADD/MSUB Ra, FCVT dst width, LDRSW 64-bit dest, pre/post-index
+  {
+    // madd x0, x1, x2, x3 -> reads x1, x2, x3; writes x0
+    const auto u_madd = hex::arm64::decode_reg_usage(0x9b020c20U);
+    assert((u_madd.gp_read & ((1u << 1) | (1u << 2) | (1u << 3))) == ((1u << 1) | (1u << 2) | (1u << 3)));
+    assert((u_madd.gp_write & 1u) != 0u);
+
+    // fcvt d0, s1 (ftype=0, opc=1 -> 0x1e22c020) -> 64-bit FP dest (ret_write_kind == 4)
+    const auto u_fcvt_d = hex::arm64::decode_reg_usage(0x1e22c020U);
+    assert((u_fcvt_d.fp_read & (1u << 1)) != 0u && (u_fcvt_d.fp_write & 1u) != 0u && u_fcvt_d.ret_write_kind == 4u);
+
+    // fcvt s0, d1 (ftype=1, opc=0 -> 0x1e624020) -> 32-bit FP dest (ret_write_kind == 3)
+    const auto u_fcvt_s = hex::arm64::decode_reg_usage(0x1e624020U);
+    assert((u_fcvt_s.fp_read & (1u << 1)) != 0u && (u_fcvt_s.fp_write & 1u) != 0u && u_fcvt_s.ret_write_kind == 3u);
+
+    // ldrsw x0, [x1, #8] -> 64-bit GP dest (ret_write_kind == 2)
+    const auto u_ldrsw = hex::arm64::decode_reg_usage(0xb9800820U);
+    assert(u_ldrsw.ret_write_kind == 2u);
+
+    // ldr x0, [x1], #8 (post-index) & ldr x0, [x1, #8]! (pre-index)
+    const auto m_post = hex::arm64::decode_imm_mem(0xf8408420U);
+    assert(m_post.valid && !m_post.is_store && m_post.rt == 0 && m_post.rn == 1 && m_post.disp == 8);
+    const auto m_pre = hex::arm64::decode_imm_mem(0xf8408c20U);
+    assert(m_pre.valid && !m_pre.is_store && m_pre.rt == 0 && m_pre.rn == 1 && m_pre.disp == 8);
+    const auto u_pre = hex::arm64::decode_reg_usage(0xf8408c20U);
+    assert((u_pre.gp_write & (1u << 0)) != 0u && (u_pre.gp_write & (1u << 1)) != 0u);
+  }
+
+  // 6. hex_arm64_looks_like_end
+  assert(hex_arm64_looks_like_end(0xd65f03c0U) == 1u);  // ret
+  assert(hex_arm64_looks_like_end(0x14000002U) == 1u);  // b
+  assert(hex_arm64_looks_like_end(0xd61f0100U) == 1u);  // br x8
+  assert(hex_arm64_looks_like_end(0xd69f03e0U) == 1u);  // eret
+  assert(hex_arm64_looks_like_end(0xd4200000U) == 1u);  // brk #0
+  assert(hex_arm64_looks_like_end(0x91000400U) == 0u);  // add
+}
+
 int main() {
   test_real_elf_binaries_oracle_parity();
   test_capability_table_and_decompiler_gate();
   test_issue_regressions_and_formatting();
   test_arm64e_pac_recognition_and_gate();
-  std::printf("test_arm64_decode_native (86 real ELF words + capability gate + regressions + arm64e PAC, ASan+UBSan): ALL PASS\n");
+  test_audit_isa_decoder_and_reg_usage_fixes();
+  std::printf("test_arm64_decode_native (86 real ELF words + capability gate + regressions + arm64e PAC + audit fixes, ASan+UBSan): ALL PASS\n");
   return 0;
 }

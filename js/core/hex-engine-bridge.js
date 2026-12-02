@@ -43,10 +43,9 @@ const HEX_IR_NONE = 0xffffffff;
 // Known ARM64 regression guards kept explicitly blocked in JS before WASM
 // invocation; all other instructions are delegated directly to C++'s strict
 // 0-diff gate (`hex_engine_decompile_arm64` -> HEX_OK vs HEX_ERR_UNSUPPORTED).
-const EXPLICIT_UNSUPPORTED_ARM64_MNEMONICS = Object.freeze(new Set([
-  'mneg',
-  'smull',
-]));
+// Both `mneg` and `smull` are supported by the WASM general emitter (`arm64_general_emit.cpp`);
+// tiny JS-parity functions are gated directly by C++ (`HEX_ERR_UNSUPPORTED`).
+export const EXPLICIT_UNSUPPORTED_ARM64_MNEMONICS = Object.freeze(new Set([]));
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -55,8 +54,11 @@ const textDecoder = new TextDecoder();
 import * as wasmModuleApi from './hex-engine-wasm.js';
 
 function noteFallback(domain, reason) {
-  if (reason === 'wasm_exception' && typeof wasmModuleApi.recoverHexEngineAfterTrap === 'function') {
-    wasmModuleApi.recoverHexEngineAfterTrap();
+  if (reason === 'wasm_exception') {
+    activeProgramScanGeneration = 0;
+    if (wasmModuleApi && typeof wasmModuleApi.invalidateHexEngineInstanceOnTrap === 'function') {
+      wasmModuleApi.invalidateHexEngineInstanceOnTrap();
+    }
   }
   recordFallback(`${domain}:${reason}`);
   return null;
@@ -585,13 +587,7 @@ function classifyUnsupportedArm64Insn(word, insn, wordCount = 0) {
   if (isNonAliasOrrRegister(w, mn, ops) || isOrrImmediate(w)) {
     return 'unsupported_insn:orr';
   }
-  // Bit-level fallback guards for MNEG and SMULL when mnemonic metadata is omitted (FMOV imm is handled natively in WASM).
-  if (((w & 0x7fe0fc00) >>> 0) === 0x1b00fc00) {
-    return 'unsupported_insn:mneg';
-  }
-  if (((w & 0xffe0fc00) >>> 0) === 0x9b207c00) {
-    return 'unsupported_insn:smull';
-  }
+  // MNEG and SMULL are delegated directly to C++ (general emitter supports both).
   if (wordCount === 2 && ((w & 0x7f800000) >>> 0) === 0x12800000) {
     return 'unsupported_insn:movn';
   }
@@ -3429,14 +3425,27 @@ function replaceVoidTailReturnJs(text, oldCall, newCall, tailRetStmt) {
   });
 }
 
-export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false } = {}) {
+export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false, isGeneralOutput = null, emitterKind = null, emitMeta = null } = {}) {
   const isObjcContext = (allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')))
     || text.includes('typedef void * SEL;');
   let preText = text;
   if (isObjcContext) {
     preText = resolveObjcIvarGlobals(preText, symbolFor);
   }
-  const isGeneral = preText.includes('/* arguments unknown */') || preText.includes('__hex_global_') || preText.includes('static uint64 global_') || (typeof symbolFor === 'function' && preText.includes('uint64 x0 = '));
+  const explicitIsGeneral = typeof isGeneralOutput === 'boolean'
+    ? isGeneralOutput
+    : (typeof emitterKind === 'string' && emitterKind.trim().length > 0
+      ? emitterKind.trim().toLowerCase() === 'general'
+      : (typeof emitMeta?.isGeneral === 'boolean'
+        ? emitMeta.isGeneral
+        : (typeof emitMeta?.emitterKind === 'string' && emitMeta.emitterKind.trim().length > 0
+          ? emitMeta.emitterKind.trim().toLowerCase() === 'general'
+          : null)));
+  const inferredIsGeneral = preText.includes('/* arguments unknown */')
+    || preText.includes('__hex_global_')
+    || preText.includes('static uint64 global_')
+    || (typeof symbolFor === 'function' && preText.includes('uint64 x0 = '));
+  const isGeneral = explicitIsGeneral !== null ? explicitIsGeneral : inferredIsGeneral;
   if (!isGeneral) {
     let earlyOut = preText;
     if (allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+['))) {
@@ -5391,7 +5400,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
     throw err;
   }
 }
-export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false } = {}) {
+export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false } = {}) {
   if (getEngineMode() === 'js') return noteFallback('decompile', 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
   const hasTextPtr = Boolean(
@@ -5608,7 +5617,10 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     }
 
     const rawHadUnknownArgs = rawPseudocode.includes('/* arguments unknown */');
-    const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed) });
+    const wasmEmitterKind = typeof ex.hex_engine_decompile_get_emitter_kind === 'function'
+      ? (ex.hex_engine_decompile_get_emitter_kind() === 1 ? 'general' : 'simple')
+      : null;
+    const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind });
     const pseudocode = post.text;
     if (!allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')) && !pseudocode.includes('typedef void * id;')) {
       return noteFallback('decompile', 'unsupported_objc_name');

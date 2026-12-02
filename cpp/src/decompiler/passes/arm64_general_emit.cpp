@@ -539,6 +539,8 @@ struct AnalysisCtx {
   bool returns_value;
   bool last_ret_is_fp;
   bool x0_read_since_write;
+  bool x1_read_since_write;
+  bool x1_def_before_ret;
   bool d0_read_since_write;
   bool d0_compared;
   bool d0_stored_since_write;
@@ -558,6 +560,7 @@ struct AnalysisCtx {
   uint32_t int_param_count;
   uint32_t fp_param_count;
   bool is_swift_abi;
+  bool has_sret_x8;
   bool has_swift_self;
   bool has_swift_error;
   bool has_swift_async;
@@ -565,6 +568,7 @@ struct AnalysisCtx {
   uint32_t jt_count;
   const uint8_t* call_argc;
   const uint8_t* call_ret_dead;
+  uint8_t* ret_x1_live;
   const SpPromoState* sp_promo;
   uint32_t cur_insn_idx;
   const uint32_t* words;
@@ -595,6 +599,10 @@ struct AnalysisCtx {
       gpr_read_before_write |= bit;
     }
     if (r == 0u) x0_read_since_write = true;
+    if (r == 1u) {
+      x1_read_since_write = true;
+      x1_def_before_ret = false;
+    }
   }
 
   void mark_gpr_signed32(uint32_t r) {
@@ -680,6 +688,9 @@ struct AnalysisCtx {
       last_x0_is32 = !is64;
       if (is64) x0_written_64 = true;
       else x0_written_32 = true;
+    } else if (r == 1u) {
+      x1_read_since_write = false;
+      x1_def_before_ret = true;
     }
   }
 
@@ -2100,7 +2111,23 @@ static void process_insn(
   // MRS/MSR for FPCR (0xD53B4400/0xD51B4400), FPSR (0xD53B4420/0xD51B4420), and MRS TPIDR_EL0 (0xD53BD040)
   {
     const uint32_t sys_op = w & 0xFFFFFFE0u;
-    if (sys_op == 0xD53B4400u || sys_op == 0xD53B4420u || sys_op == 0xD53BD040u) {
+    if (sys_op == 0xD53BD040u) {
+      const uint32_t rt = w & 31u;
+      if (!emit) {
+        if (rt < 31u) {
+          ctx.mark_gpr_write(rt, true);
+          ctx.uses_uintptr = true;
+        }
+      } else if (tb && rt < 31u) {
+        rec();
+        tb->put_str("    ");
+        tb->put_reg_x(rt);
+        tb->put_str(" = (uint64)(uintptr_t)__builtin_thread_pointer(); /* mrs tpidr_el0 */\n");
+        ctx.clear_adrp(rt);
+      }
+      return;
+    }
+    if (sys_op == 0xD53B4400u || sys_op == 0xD53B4420u) {
       const uint32_t rt = w & 31u;
       if (!emit) {
         if (rt < 31u) ctx.mark_gpr_write(rt, true);
@@ -2153,6 +2180,9 @@ static void process_insn(
   if ((w & 0xFFFFFC1Fu) == 0xD65F0000u || w == 0xD65F0BFFu || w == 0xD65F0FFFu) {
     if (!emit) {
       ctx.has_ret = true;
+      if (ctx.ret_x1_live && ctx.x1_def_before_ret && !ctx.x1_read_since_write) {
+        ctx.ret_x1_live[ctx.cur_insn_idx] = 1u;
+      }
       const bool fp_w = (ctx.fp_written & 1u) != 0u && (ctx.fp_used & 1u) != 0u && (((ctx.fp_single_mask | ctx.fp_double_mask) & 1u) != 0u);
       const bool gpr_written_any = (ctx.gpr_written & 1u) != 0u && (ctx.gpr_used & 1u) != 0u;
       const bool x0_is_bare_adrp = ctx.adrp_valid[0] || (ctx.saved_adrp_valid[0] && !ctx.adrp_consumed[0]);
@@ -2209,6 +2239,9 @@ static void process_insn(
       } else if (ctx.returns_int32) {
         tb->put_str("    return x0;\n");
       } else if (ctx.returns_value) {
+        if (ctx.ret_x1_live && ctx.ret_x1_live[ctx.cur_insn_idx] != 0u && ((ctx.gpr_used & (1u << 1u)) != 0u)) {
+          tb->put_str("    (void)x1; /* ret_pair: (x0, x1) */\n");
+        }
         tb->put_str("    return x0;\n");
       } else {
         tb->put_str("    return;\n");
@@ -2291,6 +2324,11 @@ static void process_insn(
             tb->put_str("fa");
             tb->put_u64_dec(r + 1u);
           }
+          first = false;
+        }
+        if (ctx.has_sret_x8) {
+          if (!first) tb->put_str(", ");
+          tb->put_str(((ctx.gpr_used & (1u << 8u)) != 0u) ? "(void *)(uintptr_t)x8" : "sret");
           first = false;
         }
         if (ctx.has_swift_self) {
@@ -2550,11 +2588,17 @@ static void process_insn(
       uint32_t tidx = 0u;
       if (is_internal_target(target, base_addr, word_count, &tidx)) {
         rec();
-        tb->put_str("    if ");
-        emit_cond_expr(*tb, cond, cmp, &ctx);
-        tb->put_str(" goto loc_");
-        tb->put_u64_hex(target, true);
-        tb->put_str(";\n");
+        if (cond == 0xEu || cond == 0xFu) {
+          tb->put_str("    goto loc_");
+          tb->put_u64_hex(target, true);
+          tb->put_str(";\n");
+        } else {
+          tb->put_str("    if ");
+          emit_cond_expr(*tb, cond, cmp, &ctx);
+          tb->put_str(" goto loc_");
+          tb->put_u64_hex(target, true);
+          tb->put_str(";\n");
+        }
       }
     }
     return;
@@ -8124,12 +8168,22 @@ static void process_insn(
 
   // Fallback for any other valid ARM64 instruction: emit valid C11 statement + comment
   // (safe directly after a label before '}' under -std=c11, and carries a valid linemap stmt).
-  if (emit && tb) {
-    rec();
-    g_general_loss_flags |= kLossUnsupportedInsn;
-    tb->put_str("    (void)0; /* arm64 insn 0x");
-    tb->put_u64_hex(w, true);
-    tb->put_str(" */\n");
+  // Conservatively invalidate ADRP tracking, mark low-5-bit Rd clobbered, and reset cmp/NZCV
+  // so stale values do not propagate past unknown instructions.
+  {
+    const uint32_t rd = w & 31u;
+    for (uint32_t r = 0u; r < 31u; ++r) ctx.clear_adrp(r);
+    ctx.clear_adrp_slots();
+    cmp = ctx.uses_nzcv ? make_nzcv_cmp(false) : CmpState{};
+    if (!emit) {
+      if (rd < 31u) ctx.mark_gpr_write(rd, true);
+    } else if (tb) {
+      rec();
+      g_general_loss_flags |= kLossUnsupportedInsn;
+      tb->put_str("    (void)0; /* arm64 insn 0x");
+      tb->put_u64_hex(w, true);
+      tb->put_str(" */\n");
+    }
   }
 }
 
@@ -8844,8 +8898,9 @@ static bool structurize_c_body(
     }
     if (x.kind == 4u && x.synth) {
       return starts_with(x.synth, x.synth_len, "    return", 10u) ||
-             (x.brace_delta == 0 && starts_with(x.synth, x.synth_len, "    { ", 6u) &&
-              ends_with(x.synth, x.synth_len, "; }", 3u));
+             (x.brace_delta == 0 &&
+              ((starts_with(x.synth, x.synth_len, "    { ", 6u) && ends_with(x.synth, x.synth_len, "; }", 3u)) ||
+               (starts_with(x.synth, x.synth_len, "    {\n", 6u) && ends_with(x.synth, x.synth_len, ";\n    }", 7u))));
     }
     return false;
   };
@@ -9237,35 +9292,71 @@ static bool structurize_c_body(
         }
         if (refs * ep_cnt > 320u) continue;
 
-        // Compute combined inline epilogue text (bounded <= 1800 bytes)
-        uint32_t ep_bytes = 0u;
+        // Compute combined inline epilogue text (bounded <= 2400 bytes).
+        // Emit multi-line indented statements whenever wrapping a multi-statement
+        // epilogue (or any statement with an embedded newline) so frame restores
+        // like `sp = sp + N;` sit on their own line for `compute_constant_frame_deltas`.
+        const bool wrap_braces = (ep_cnt > 1u) || has_braces || (stmts[active[a + 1u]].kind == 4u);
+        bool ep_has_newline = false;
+        uint32_t ep_sublines = 0u;
+        uint32_t ep_raw_chars = 0u;
         bool text_ok = true;
         for (uint32_t e = 0u; e < ep_cnt; ++e) {
           const SLine& se = stmts[active[a + 1u + e]];
           const char* sptr = nullptr;
           uint32_t slen = 0u;
           if (!get_stmt_text(se, &sptr, &slen)) { text_ok = false; break; }
-          const uint32_t st = strip4_ptr(sptr, slen);
-          ep_bytes += (slen - st) + (e > 0u ? 1u : 0u);
+          uint32_t pos = strip4_ptr(sptr, slen);
+          while (pos < slen) {
+            uint32_t nl = pos;
+            while (nl < slen && sptr[nl] != '\n') ++nl;
+            if (nl < slen) ep_has_newline = true;
+            uint32_t ls = pos;
+            while (ls < nl && sptr[ls] == ' ') ++ls;
+            if (ls < nl) {
+              ep_raw_chars += (nl - ls);
+              ++ep_sublines;
+            }
+            pos = (nl < slen) ? (nl + 1u) : slen;
+          }
         }
-        if (!text_ok || ep_bytes == 0u || ep_bytes > 1800u) continue;
+        const bool multi_line_ep = wrap_braces && ep_has_newline;
+        const uint32_t ep_bytes = multi_line_ep
+            ? (ep_raw_chars + ep_sublines * 9u)  // "\n        " before each sub-line
+            : (ep_raw_chars + (ep_sublines > 0u ? (ep_sublines - 1u) : 0u));
+        if (!text_ok || ep_sublines == 0u || ep_bytes == 0u || ep_bytes > 2400u) continue;
         if (r5_total_added + refs * ep_bytes > tb.cap / 4u) continue;
 
         char* ep_txt = work_arena.alloc<char>(ep_bytes + 4u);
         if (!ep_txt) continue;
         uint32_t ep_len = 0u;
+        uint32_t emitted_sub = 0u;
         for (uint32_t e = 0u; e < ep_cnt; ++e) {
-          if (e > 0u) ep_txt[ep_len++] = ' ';
           const SLine& se = stmts[active[a + 1u + e]];
           const char* ss = nullptr;
           uint32_t slen = 0u;
           get_stmt_text(se, &ss, &slen);
-          const uint32_t start = strip4_ptr(ss, slen);
-          for (uint32_t z = start; z < slen; ++z) ep_txt[ep_len++] = ss[z];
+          uint32_t pos = strip4_ptr(ss, slen);
+          while (pos < slen) {
+            uint32_t nl = pos;
+            while (nl < slen && ss[nl] != '\n') ++nl;
+            uint32_t ls = pos;
+            while (ls < nl && ss[ls] == ' ') ++ls;
+            if (ls < nl) {
+              if (multi_line_ep) {
+                ep_txt[ep_len++] = '\n';
+                for (uint32_t sp = 0u; sp < 8u; ++sp) ep_txt[ep_len++] = ' ';
+              } else if (emitted_sub > 0u) {
+                ep_txt[ep_len++] = ' ';
+              }
+              for (uint32_t z = ls; z < nl; ++z) ep_txt[ep_len++] = ss[z];
+              ++emitted_sub;
+            }
+            pos = (nl < slen) ? (nl + 1u) : slen;
+          }
         }
         ep_txt[ep_len] = '\0';
 
-        const bool wrap_braces = (ep_cnt > 1u) || has_braces || (stmts[active[a + 1u]].kind == 4u);
         uint32_t rewritten = 0u;
         for (uint32_t k = 0u; k < acount; ++k) {
           SLine& sk = stmts[active[k]];
@@ -9273,7 +9364,9 @@ static bool structurize_c_body(
             uint32_t rlen = 0u;
             const char* rtxt = (!wrap_braces)
                 ? alloc_synth(work_arena, "    ", 4u, ep_txt, ep_len, "", 0u, &rlen)
-                : alloc_synth(work_arena, "    { ", 6u, ep_txt, ep_len, " }", 2u, &rlen);
+                : (multi_line_ep
+                    ? alloc_synth(work_arena, "    {", 5u, ep_txt, ep_len, "\n    }", 6u, &rlen)
+                    : alloc_synth(work_arena, "    { ", 6u, ep_txt, ep_len, " }", 2u, &rlen));
             if (rtxt) {
               sk.kind = 4u; sk.synth = rtxt; sk.synth_len = rlen; sk.brace_delta = 0;
               r5_total_added += ep_len;
@@ -9281,7 +9374,7 @@ static bool structurize_c_body(
             }
           } else if (sk.kind == 2u && sk.label_id == sl.label_id) {
             const char* cptr = (sk.cond_off == 0xFFFFFFFFu) ? sk.synth : (tb.data + sk.cond_off);
-            const uint32_t extra = (!wrap_braces) ? 2u : 6u;
+            const uint32_t extra = (!wrap_braces) ? 2u : (multi_line_ep ? 9u : 6u);
             const uint32_t total = 8u + sk.cond_len + extra + ep_len;
             char* rtxt = work_arena.alloc<char>(total + 1u);
             if (rtxt) {
@@ -9292,6 +9385,12 @@ static bool structurize_c_body(
               if (!wrap_braces) {
                 rtxt[wp2++] = ')'; rtxt[wp2++] = ' ';
                 for (uint32_t z = 0u; z < ep_len; ++z) rtxt[wp2++] = ep_txt[z];
+              } else if (multi_line_ep) {
+                const char* mid = ") {";
+                for (uint32_t z = 0u; z < 3u; ++z) rtxt[wp2++] = mid[z];
+                for (uint32_t z = 0u; z < ep_len; ++z) rtxt[wp2++] = ep_txt[z];
+                const char* tail = "\n    }";
+                for (uint32_t z = 0u; z < 6u; ++z) rtxt[wp2++] = tail[z];
               } else {
                 const char* mid = ") { ";
                 for (uint32_t z = 0u; z < 4u; ++z) rtxt[wp2++] = mid[z];
@@ -11162,7 +11261,17 @@ static bool structurize_c_body(
                     put_u32(sid);
                     put_mem("u; break; }", 11u);
                   } else if (sl.kind == 4u) {
-                    put_mem(sl.synth, sl.synth_len);
+                    uint32_t seg = 0u;
+                    for (uint32_t p = 0u; p < sl.synth_len; ++p) {
+                      if (sl.synth[p] == '\n') {
+                        put_mem(sl.synth + seg, p - seg);
+                        put_ch('\n');
+                        ++out_line;
+                        for (uint16_t sp = 0u; sp < sl.indent + 2u; ++sp) put_mem("    ", 4u);
+                        seg = p + 1u;
+                      }
+                    }
+                    if (seg < sl.synth_len) put_mem(sl.synth + seg, sl.synth_len - seg);
                   } else {
                     put_mem(tb.data + sl.off, sl.len);
                   }
@@ -11308,7 +11417,17 @@ static bool structurize_c_body(
       for (uint16_t sp = 0u; sp < sl.indent; ++sp) put_mem("    ", 4u);
     }
     if (sl.kind == 4u) {
-      put_mem(sl.synth, sl.synth_len);
+      uint32_t seg = 0u;
+      for (uint32_t p = 0u; p < sl.synth_len; ++p) {
+        if (sl.synth[p] == '\n') {
+          put_mem(sl.synth + seg, p - seg);
+          put_ch('\n');
+          ++out_line;
+          for (uint16_t sp = 0u; sp < sl.indent; ++sp) put_mem("    ", 4u);
+          seg = p + 1u;
+        }
+      }
+      if (seg < sl.synth_len) put_mem(sl.synth + seg, sl.synth_len - seg);
     } else if (sl.kind == 2u) {
       const char* cptr = (sl.cond_off == 0xFFFFFFFFu && sl.synth) ? sl.synth : (tb.data + sl.cond_off);
       put_mem("    if (", 8u);
@@ -12032,9 +12151,14 @@ static uint32_t scan_arm64_jumptables(
                 }
                 if (idx_matches) {
                   const uint32_t ec = is_inclusive ? (imm + 1u) : imm;
-                  if (ec >= 2u && ec <= kMaxJumpTableCases) {
+                  if (ec >= 2u) {
+                    if (ec > kMaxJumpTableCases) {
+                      g_general_loss_flags |= kLossUnsupportedInsn;
+                      entry_count = kMaxJumpTableCases;
+                    } else {
+                      entry_count = ec;
+                    }
                     has_bounds = true;
-                    entry_count = ec;
                     has_default = true;
                     default_target = def_tgt;
                     if (index_reg == 0xFFu) index_reg = cmp_rn;
@@ -12123,6 +12247,17 @@ static uint32_t scan_arm64_jumptables(
         const uint64_t byte_off = static_cast<uint64_t>(c) * static_cast<uint64_t>(elem_width);
         if (byte_off > UINT64_MAX - table_va) { all_ok = false; break; }
         const uint64_t eva = table_va + byte_off;
+        if (!has_bounds && c > 0u) {
+          uint32_t eidx = 0u;
+          if (is_internal_target(eva, base_addr, word_count, &eidx)) {
+            const uint32_t ew = words[eidx];
+            if (is_label[eidx] != 0u || ew == 0xD503201Fu || ew == 0x00000000u ||
+                ew == 0xD503233Fu || ew == 0xD503237Fu || (ew & 0xFFC07FFFu) == 0xA9807BFDu) {
+              all_ok = (resolved_n >= 2u);
+              break;
+            }
+          }
+        }
         int64_t sval = 0;
         uint64_t uval = 0ULL;
         bool ok = false;
@@ -12144,10 +12279,18 @@ static uint32_t scan_arm64_jumptables(
             ? static_cast<uint64_t>(static_cast<uint64_t>(sval) << add_shift)
             : (uval << add_shift);
         const uint64_t tgt = base_va + delta;
-        if (!is_internal_target(tgt, base_addr, word_count, nullptr)) {
+        uint32_t tidx_chk = 0u;
+        if (!is_internal_target(tgt, base_addr, word_count, &tidx_chk)) {
           if (!has_bounds && resolved_n >= 2u) { all_ok = true; break; }
           all_ok = false;
           break;
+        }
+        if (!has_bounds && c > 0u) {
+          const uint32_t tw = words[tidx_chk];
+          if (tidx_chk == 0u || tw == 0xD503233Fu || tw == 0xD503237Fu || (tw & 0xFFC07FFFu) == 0xA9807BFDu) {
+            all_ok = (resolved_n >= 2u);
+            break;
+          }
         }
         tmp_targets[resolved_n++] = tgt;
       }
@@ -12187,12 +12330,31 @@ static uint32_t scan_arm64_jumptables(
             break;
           }
           const uint64_t eva = table_va + byte_off;
+          if (c > 0u) {
+            uint32_t eidx = 0u;
+            if (is_internal_target(eva, base_addr, word_count, &eidx)) {
+              const uint32_t ew = words[eidx];
+              if (is_label[eidx] != 0u || ew == 0xD503201Fu || ew == 0x00000000u ||
+                  ew == 0xD503233Fu || ew == 0xD503237Fu || (ew & 0xFFC07FFFu) == 0xA9807BFDu) {
+                all_ok = (resolved_n >= 2u);
+                break;
+              }
+            }
+          }
           uint64_t tgt = 0ULL;
+          uint32_t tidx_chk = 0u;
           if (!read_rodata_u64(eva, words, word_count, base_addr, &tgt) ||
-              !is_internal_target(tgt, base_addr, word_count, nullptr)) {
+              !is_internal_target(tgt, base_addr, word_count, &tidx_chk)) {
             if (resolved_n >= 2u) { all_ok = true; break; }
             all_ok = false;
             break;
+          }
+          if (c > 0u) {
+            const uint32_t tw = words[tidx_chk];
+            if (tidx_chk == 0u || tw == 0xD503233Fu || tw == 0xD503237Fu || (tw & 0xFFC07FFFu) == 0xA9807BFDu) {
+              all_ok = (resolved_n >= 2u);
+              break;
+            }
           }
           tmp_targets[resolved_n++] = tgt;
         }
@@ -14292,11 +14454,18 @@ HexStatus try_emit_arm64_general(
     return HEX_ERR_UNSUPPORTED;
   }
   // In JS-parity mode, tiny 2-word `op; ret` stubs not matched by simple/IR emitters
-  // fall back to JS to preserve 0-diff parity (e.g. mov x0, x1; ret / add x0, x0, x9; ret).
+  // fall back to JS to preserve 0-diff parity (e.g. mov x0, x1; ret / add x0, x0, x9; ret),
+  // except 2-word Advanced SIMD three-same ADD stubs which arm64_fp_atomic_emit explicitly
+  // delegates here for full lane-wise SIMD emission (`__hex_vadd`).
+  const bool is_simd_vec_add_w0 =
+      (word_count == 2u) &&
+      ((words[0] & 0xBF20FC00u) == 0x0E208400u) &&
+      !(((words[0] >> 30u) & 1u) == 0u && ((words[0] >> 22u) & 3u) == 3u);
   if ((emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u &&
       (emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) == 0u &&
       word_count == 2u && words[1] == 0xD65F03C0u &&
-      (words[0] & 0x7FE0F000u) != 0x1AC02000u) {
+      (words[0] & 0x7FE0F000u) != 0x1AC02000u &&
+      !is_simd_vec_add_w0) {
     return HEX_ERR_UNSUPPORTED;
   }
   // Preserve exact JS lines/sourceMap parity on 5-word synthetic framed single-ALU stubs
@@ -14411,16 +14580,20 @@ HexStatus try_emit_arm64_general(
   uint8_t* raw_arg_mask = work_arena.alloc<uint8_t>(word_count);
   uint8_t* pre_call_flag = work_arena.alloc<uint8_t>(word_count);
   uint8_t* call_argc = work_arena.alloc<uint8_t>(word_count);
-  if (!raw_arg_mask || !pre_call_flag || !call_argc) return HEX_ERR_OOM;
+  uint8_t* ret_x1_live = work_arena.alloc<uint8_t>(word_count);
+  if (!raw_arg_mask || !pre_call_flag || !call_argc || !ret_x1_live) return HEX_ERR_OOM;
   __builtin_memset(raw_arg_mask, 0, word_count);
   __builtin_memset(pre_call_flag, 0, word_count);
   __builtin_memset(call_argc, 0, word_count);
+  __builtin_memset(ret_x1_live, 0, word_count);
+  ctx.ret_x1_live = ret_x1_live;
   uint32_t running_arg_mask = 0u;
   uint32_t call_arg_used_mask = 0u;
   bool seen_any_call = false;
   CmpState cmp{};
   for (uint32_t i = 0u; i < word_count; ++i) {
     if (is_label[i] != 0u) {
+      ctx.x1_def_before_ret = false;
       const uint32_t pw = (i > 0u) ? words[i - 1u] : 0u;
       const bool after_term = (i > 0u) && (((pw & 0xFFFFFC1Fu) == 0xD65F0000u) || pw == 0xD65F0BFFu || pw == 0xD65F0FFFu || ((pw & 0xFC000000u) == 0x14000000u));
       for (uint32_t r = 0u; r < 31u; ++r) {
@@ -14433,10 +14606,9 @@ HexStatus try_emit_arm64_general(
           ctx.adrp_valid[r] = true;
           ctx.adrp_page[r] = ctx.saved_adrp_page[r];
           ctx.adrp_consumed[r] = false;
-        } else if (r < 19u || r > 28u ||
-                   (min_pred_idx[i] != 0xFFFFFFFFu && ctx.adrp_def_idx[r] >= min_pred_idx[i])) {
+        } else {
           ctx.adrp_valid[r] = false;
-          if (min_pred_idx[i] != 0xFFFFFFFFu && ctx.adrp_def_idx[r] >= min_pred_idx[i]) {
+          if (has_back_edge[i] || min_pred_idx[i] == 0xFFFFFFFFu || ctx.adrp_def_idx[r] >= min_pred_idx[i]) {
             ctx.saved_adrp_valid[r] = false;
           }
         }
@@ -14468,6 +14640,7 @@ HexStatus try_emit_arm64_general(
     if (is_bl || is_blr) {
       call_arg_used_mask |= (running_arg_mask & 0xFFu);
       seen_any_call = true;
+      ctx.x1_def_before_ret = false;
       running_arg_mask = 1u;  // x0 holds call return value; x1..x7 clobbered
     } else if (is_uncond_term) {
       running_arg_mask = 0u;
@@ -14485,7 +14658,7 @@ HexStatus try_emit_arm64_general(
 
   // Exact CFG backward liveness over basic blocks to prevent out-of-order loop bodies from creating phantom parameters
   // and to soundly fuse adjacent single-use cmp/cmn/tst/fcmp + b.cc/csel/fcsel/ccmp/fccmp pairs.
-  uint32_t live_in_gpr0 = ctx.gpr_read_before_write & 0xFFu;
+  uint32_t live_in_gpr0 = ctx.gpr_read_before_write & 0x1FFu;
   uint32_t live_in_fp0 = ctx.fp_read_before_write & 0xFFu;
   uint8_t* fuse_cmp_dist = work_arena.alloc<uint8_t>(word_count);
   uint8_t* fuse_ccmp = work_arena.alloc<uint8_t>(word_count);
@@ -14683,15 +14856,15 @@ HexStatus try_emit_arm64_general(
               unread_f_def = 0u;
               seen_call_in_blk = true;
             } else {
-              b_def_nc_g[b] |= (bctx.gpr_written_insn & 0xFFu);
+              b_def_nc_g[b] |= (bctx.gpr_written_insn & 0x1FFu);
               unread_g_def = (unread_g_def & ~(bctx.gpr_read_insn & 0xFFu)) | (bctx.gpr_written_insn & 0xFFu);
               unread_f_def = (unread_f_def & ~(bctx.fp_read_insn & 0xFFu)) | (bctx.fp_written_insn & 0xFFu);
             }
             last_i = i;
             ++i;
           }
-          b_use_g[b] = bctx.gpr_read_before_write & 0xFFu;
-          b_def_g[b] = bctx.gpr_written & 0xFFu;
+          b_use_g[b] = bctx.gpr_read_before_write & 0x1FFu;
+          b_def_g[b] = bctx.gpr_written & 0x1FFu;
           b_use_f[b] = bctx.fp_read_before_write & 0xFFu;
           b_def_f[b] = (bctx.fp_written | bctx.q_written) & 0xFFu;
           const uint32_t lw = words[last_i];
@@ -14795,7 +14968,7 @@ HexStatus try_emit_arm64_general(
             }
             if (!ch2) break;
           }
-          for (uint32_t r = 4u; r < 8u; ++r) {
+          for (uint32_t r = 4u; r < 9u; ++r) {
             const uint32_t bit = 1u << r;
             if ((b_in_g[0] & bit) == 0u || (b_use_g[0] & bit) != 0u) continue;
             bool has_any_use = false;
@@ -15135,9 +15308,12 @@ HexStatus try_emit_arm64_general(
   uint32_t int_param_count = 0u;
   for (uint32_t r = 0u; r < 8u; ++r) {
     if ((live_in_gpr0 & (1u << r)) != 0u) {
-      if (r >= 4u && (live_in_gpr0 & (1u << (r - 1u))) == 0u) break;
       int_param_count = r + 1u;
     }
+  }
+  ctx.has_sret_x8 = ((live_in_gpr0 & (1u << 8u)) != 0u);
+  if (ctx.has_sret_x8) {
+    ctx.uses_uintptr = true;
   }
   uint32_t fp_param_count = 0u;
   for (uint32_t r = 0u; r < 8u; ++r) {
@@ -15218,6 +15394,7 @@ HexStatus try_emit_arm64_general(
           }
         }
       }
+      bool converged = false;
       for (uint32_t iter = 0u; iter < 64u; ++iter) {
         bool ch = false;
         for (int32_t b = static_cast<int32_t>(cfg_num_blks) - 1; b >= 0; --b) {
@@ -15250,7 +15427,13 @@ HexStatus try_emit_arm64_general(
             ch = true;
           }
         }
-        if (!ch) break;
+        if (!ch) { converged = true; break; }
+      }
+      if (!converged) {
+        for (uint32_t b = 0u; b < cfg_num_blks; ++b) {
+          r_in_g[b] = 1u;
+          r_in_f[b] = 1u;
+        }
       }
       // Check liveness of x0 and d0 immediately after each external BL instruction.
       for (uint32_t i = 0u; i < word_count; ++i) {
@@ -15820,7 +16003,7 @@ HexStatus try_emit_arm64_general(
   else tb.put_str("void ");
   tb.put_bytes(norm_name, norm_len);
   tb.put_char('(');
-  if (int_param_count == 0u && stack_arg_count == 0u && fp_param_count == 0u && !ctx.has_swift_self && !ctx.has_swift_error && !ctx.has_swift_async) {
+  if (int_param_count == 0u && stack_arg_count == 0u && fp_param_count == 0u && !ctx.has_sret_x8 && !ctx.has_swift_self && !ctx.has_swift_error && !ctx.has_swift_async) {
     tb.put_str("void");
   } else {
     bool first = true;
@@ -15841,6 +16024,11 @@ HexStatus try_emit_arm64_general(
       const bool is_s = ((orig_fp_param_single_mask & (1u << r)) != 0u);
       tb.put_str(is_s ? "float fa" : "double fa");
       tb.put_u64_dec(r + 1u);
+      first = false;
+    }
+    if (ctx.has_sret_x8) {
+      if (!first) tb.put_str(", ");
+      tb.put_str("void *sret");
       first = false;
     }
     if (ctx.has_swift_self) {
@@ -15973,6 +16161,7 @@ HexStatus try_emit_arm64_general(
   const uint32_t orig_gpr_narrow_i32 = ctx.gpr_narrow_i32;
   const uint32_t orig_fp_used = ctx.fp_used;
   const uint32_t orig_q_used = ctx.q_used;
+  const bool orig_has_sret_x8 = ctx.has_sret_x8;
   const bool orig_has_swift_self = ctx.has_swift_self;
   const bool orig_has_swift_error = ctx.has_swift_error;
   const bool orig_has_swift_async = ctx.has_swift_async;
@@ -16102,7 +16291,8 @@ HexStatus try_emit_arm64_general(
           if (grp == 0u) dst.put_str(type_pfx);
           else dst.put_str(", x");
           dst.put_u64_dec(r);
-          if (r == 20u && orig_has_swift_self) dst.put_str(" = swift_self");
+          if (r == 8u && orig_has_sret_x8) dst.put_str(" = (uintptr_t)sret");
+          else if (r == 20u && orig_has_swift_self) dst.put_str(" = swift_self");
           else if (r == 21u && orig_has_swift_error) dst.put_str(" = swift_error");
           else if (r == 22u && orig_has_swift_async) dst.put_str(" = swift_async");
           else dst.put_str(" = 0");
@@ -16159,6 +16349,8 @@ HexStatus try_emit_arm64_general(
   const uint32_t body_start_off = tb.len;
   const uint32_t body_start_line = tb.line_no;
   for (uint32_t r = 0u; r < 31u; ++r) { ctx.adrp_valid[r] = false; ctx.saved_adrp_valid[r] = false; ctx.adrp_consumed[r] = false; ctx.adrp_def_idx[r] = 0u; ctx.adrp_consume_idx[r] = 0u; }
+  ctx.x1_read_since_write = false;
+  ctx.x1_def_before_ret = false;
   ctx.clear_adrp_slots();
   ctx.fp_reg_is_f32 = orig_fp_param_single_mask;
   cmp = ctx.uses_nzcv ? make_nzcv_cmp(false) : CmpState{};
@@ -16173,6 +16365,7 @@ HexStatus try_emit_arm64_general(
     if (is_label[i] != 0u) {
       has_pending_cmp = false;
       ccmp_depth = 0u;
+      ctx.x1_def_before_ret = false;
       const uint32_t pw = (i > 0u) ? words[i - 1u] : 0u;
       const bool after_term = (i > 0u) && (((pw & 0xFFFFFC1Fu) == 0xD65F0000u) || pw == 0xD65F0BFFu || pw == 0xD65F0FFFu || ((pw & 0xFC000000u) == 0x14000000u));
       for (uint32_t r = 0u; r < 31u; ++r) {
@@ -16185,10 +16378,9 @@ HexStatus try_emit_arm64_general(
           ctx.adrp_valid[r] = true;
           ctx.adrp_page[r] = ctx.saved_adrp_page[r];
           ctx.adrp_consumed[r] = false;
-        } else if (r < 19u || r > 28u ||
-                   (min_pred_idx[i] != 0xFFFFFFFFu && ctx.adrp_def_idx[r] >= min_pred_idx[i])) {
+        } else {
           ctx.adrp_valid[r] = false;
-          if (min_pred_idx[i] != 0xFFFFFFFFu && ctx.adrp_def_idx[r] >= min_pred_idx[i]) {
+          if (has_back_edge[i] || min_pred_idx[i] == 0xFFFFFFFFu || ctx.adrp_def_idx[r] >= min_pred_idx[i]) {
             ctx.saved_adrp_valid[r] = false;
           }
         }
@@ -16667,7 +16859,7 @@ HexStatus try_emit_arm64_general(
       }
     }
     const bool keep_nzcv = orig_uses_nzcv && body_uses_nzcv;
-    const uint32_t param_gpr_mask = (int_param_count > 0u) ? ((1u << int_param_count) - 1u) : 0u;
+    const uint32_t param_gpr_mask = ((int_param_count > 0u) ? ((1u << int_param_count) - 1u) : 0u) | (orig_has_sret_x8 ? (1u << 8u) : 0u);
     const uint32_t param_fp_mask = (fp_param_count > 0u) ? ((1u << fp_param_count) - 1u) : 0u;
     const uint32_t keep_gpr = orig_gpr_used & (body_gpr_used | param_gpr_mask);
     const uint32_t keep_fp = orig_fp_used & (body_fp_used | param_fp_mask);

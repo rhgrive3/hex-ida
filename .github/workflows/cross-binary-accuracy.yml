@@ -32,6 +32,9 @@ on:
       - 'package.json'
       - '.github/workflows/cross-binary-accuracy.yml'
 
+permissions:
+  contents: read
+
 concurrency:
   group: cross-binary-accuracy-${{ github.ref }}
   cancel-in-progress: true

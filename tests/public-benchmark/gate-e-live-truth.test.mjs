@@ -54,8 +54,8 @@ test('live Gate E measures all 9 local corpus axes with provenance and never cla
   const report = evaluateGateEScorecard(measured);
   assert.equal(report.verdict, 'UNMEASURED');
   assert.equal(report.passed, false);
-  assert.equal(report.summary.axesPassed, 9);
-  assert.equal(report.summary.axesUnmeasured, 1);
+  assert.equal(report.summary.axesPassed, 7);
+  assert.equal(report.summary.axesUnmeasured, 3);
   assert.equal(report.summary.axesFailed, 0);
   assert.equal(report.summary.disqualifiers, 0);
 });
@@ -66,6 +66,19 @@ test('live Gate E takes humanEvalExecPassRate only from validated re-executabili
   const measured = await measureAllAxes({ reexec });
   assert.equal(measured['type-sig-propagation'].humanEvalExecPassRate, 1.0);
   assert.equal(measured.meta.reexec.cleanWasmPass, 656);
+  // Without external IDA competitor baselines, verdict must remain UNMEASURED (never fake-pass)
+  const reportWithoutIda = evaluateGateEScorecard(measured);
+  assert.equal(reportWithoutIda.verdict, 'UNMEASURED');
+  assert.equal(reportWithoutIda.passed, false);
+  assert.equal(reportWithoutIda.summary.axesPassed, 8);
+  assert.equal(reportWithoutIda.summary.axesUnmeasured, 2);
+
+  // Supplying measured IDA competitor baselines alongside validated reexec reaches BEYOND_IDA_TOTAL_PASS
+  measured['struct-bitfield-union'].idaMacroF1 = 0.85;
+  measured['struct-bitfield-union'].idaBitfieldF1 = 0.75;
+  measured['struct-bitfield-union'].idaStructF1 = 0.85;
+  measured['hexsig-delta-porting'].idaSameOptF1 = 0.90;
+  measured['hexsig-delta-porting'].idaCrossOptF1 = 0.55;
   const report = evaluateGateEScorecard(measured);
   assert.equal(report.verdict, 'BEYOND_IDA_TOTAL_PASS');
   assert.equal(report.passed, true);

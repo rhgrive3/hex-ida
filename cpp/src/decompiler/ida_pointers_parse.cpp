@@ -41,15 +41,21 @@ struct StrCanon {
   CanonElem   v;
 };
 
+static constexpr CanonElem kCanonS8  = static_cast<CanonElem>(9u);
+static constexpr CanonElem kCanonF32 = static_cast<CanonElem>(10u);
+static constexpr CanonElem kCanonF64 = static_cast<CanonElem>(11u);
+
 static const StrCanon kCanonElem[] = {
   {"_BYTE", CANON_U8}, {"unsigned __int8", CANON_U8}, {"uint8_t", CANON_U8}, {"uint8", CANON_U8}, {"unsigned char", CANON_U8},
   {"_WORD", CANON_U16}, {"unsigned __int16", CANON_U16}, {"uint16_t", CANON_U16}, {"uint16", CANON_U16}, {"unsigned short", CANON_U16},
   {"_DWORD", CANON_U32}, {"unsigned __int32", CANON_U32}, {"uint32_t", CANON_U32}, {"uint32", CANON_U32}, {"unsigned int", CANON_U32},
   {"_QWORD", CANON_U64}, {"unsigned __int64", CANON_U64}, {"uint64_t", CANON_U64}, {"uint64", CANON_U64}, {"uintptr_t", CANON_U64}, {"size_t", CANON_U64},
   {"_OWORD", CANON_U128}, {"unsigned __int128", CANON_U128}, {"uint128", CANON_U128}, {"uint128_t", CANON_U128},
+  {"__int8", kCanonS8}, {"int8_t", kCanonS8}, {"char", kCanonS8}, {"signed char", kCanonS8},
   {"__int32", CANON_S32}, {"int32_t", CANON_S32}, {"int32", CANON_S32}, {"int", CANON_S32},
   {"__int64", CANON_S64}, {"int64_t", CANON_S64}, {"long", CANON_S64}, {"long long", CANON_S64},
   {"__int16", CANON_S16}, {"int16_t", CANON_S16}, {"short", CANON_S16},
+  {"float", kCanonF32}, {"double", kCanonF64},
 };
 
 CanonElem canon_elem_of(Str elem) {
@@ -74,6 +80,7 @@ bool is_keyword(Str s) {
 static const char* const kAllocFuncs[] = {
   "malloc", "calloc", "realloc", "aligned_alloc", "mmap", "mmap64",
   "shmat", "_Znwm", "_Znam", "Znwm", "Znam",
+  "objc_alloc", "objc_alloc_init", "swift_allocObject",
 };
 
 bool is_alloc_func(Str s) {
@@ -2791,11 +2798,13 @@ void collect_char_call_sub_matches(VolatileArena& a, Str code, Str X, AVec<uint3
 }
 
 bool has_addr_of(Str code, Str name) {
-  // &\s*name\b
+  // (?<!&)&(?!&)[\s(]*name\b
   for (uint32_t i = 0; i < code.n; ++i) {
     if (code.p[i] != '&') continue;
+    if (i + 1 < code.n && code.p[i + 1] == '&') { ++i; continue; }
+    if (i > 0 && code.p[i - 1] == '&') continue;
     uint32_t q = i + 1;
-    while (q < code.n && is_ws(code.p[q])) ++q;
+    while (q < code.n && (is_ws(code.p[q]) || code.p[q] == '(')) ++q;
     if (q + name.n <= code.n && bytes_eq(code.p + q, name.p, name.n) &&
         (q + name.n == code.n || !is_word(code.p[q + name.n]))) {
       return true;

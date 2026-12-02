@@ -203,7 +203,7 @@ void test_ir_pipeline_swift_registers_and_mangled_names() {
                &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
     assert(contains(txt, len, "(uint64 swift_self)"));
-    assert(contains(txt, len, "*(const uint64*)((const uint8_t*)(swift_self) + 16)"));
+    assert(contains(txt, len, "*(const uint64*)((const uint8_t*)swift_self + 16)"));
     assert(!contains(txt, len, "swift_error"));
     assert(!contains(txt, len, "swift_async"));
   }
@@ -411,6 +411,7 @@ void test_general_emit_swift_bl_and_stripped_throw() {
   std::printf("  [PASS] General emitter Swift ABI (bl + x20=swift_self, stripped throw x21=swift_error, x22=swift_async)\n");
 }
 
+#if defined(HEX_HAS_DECOMP_PASSES)
 void test_engine_runtime_e2e_swift_abi() {
   assert(hex_engine_init() == HEX_OK);
   const uint32_t kSwiftFlags = HEX_EMIT_FLAG_JS_PARITY | HEX_EMIT_FLAG_SWIFT_ABI;
@@ -545,6 +546,7 @@ void test_engine_runtime_e2e_swift_abi() {
 
   std::printf("  [PASS] hex_engine_decompile_arm64 E2E (JS_PARITY | SWIFT_ABI, stripped throw, non-Swift control)\n");
 }
+#endif
 
 }  // namespace
 
@@ -553,7 +555,9 @@ int main() {
   test_ir_pipeline_swift_registers_and_mangled_names();
   test_non_swift_zero_false_positives();
   test_general_emit_swift_bl_and_stripped_throw();
+#if defined(HEX_HAS_DECOMP_PASSES)
   test_engine_runtime_e2e_swift_abi();
+#endif
   std::printf("test_arm64_swift_abi_native: ALL PASS\n");
   return 0;
 }

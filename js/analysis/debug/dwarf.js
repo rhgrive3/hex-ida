@@ -17,6 +17,7 @@
  */
 
 import { parseELF as parseELFImage } from '../../binary/elf.js';
+import { parseMachO as parseMachOImage } from '../../binary/macho-core.js';
 import { createAnalysisStatus } from '../status.js';
 import {
   DEBUG_DEFAULT_BUDGET,
@@ -42,8 +43,11 @@ const DW_TAG = Object.freeze({
   lexical_block: 0x0b,
   member: 0x0d,
   pointer_type: 0x0f,
+  reference_type: 0x10,
   compile_unit: 0x11,
   partial_unit: 0x12,
+  inheritance: 0x1c,
+  inlined_subroutine: 0x1d,
   subrange_type: 0x21,
   base_type: 0x24,
   const_type: 0x26,
@@ -1470,7 +1474,10 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
         complete: widthBits != null && encodingClass !== 'unknown' && die.complete,
       };
     }
-    case DW_TAG.pointer_type: {
+    case DW_TAG.pointer_type:
+    case DW_TAG.reference_type: {
+      const isRef = die.tag === DW_TAG.reference_type;
+      const suffix = isRef ? '&' : '*';
       const specificationComplete = specificationResolved(die, dies);
       const effectiveType = effectiveAttribute(die, DW_AT.type, dies);
       const explicitWidthBits = byteSizeToWidthBits(byteSize);
@@ -1483,7 +1490,7 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
       // a legal void pointee (#4657).
       if (!effectiveType) {
         return {
-          name: specificationComplete ? 'void *' : 'unknown *',
+          name: specificationComplete ? `void ${suffix}` : `unknown ${suffix}`,
           widthBits,
           class: 'pointer',
           complete: die.complete && specificationComplete && byteSizeValid,
@@ -1493,7 +1500,7 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
       const targetDie = currentDebugInfoReferenceTarget(effectiveType.entry, effectiveType.owner, dies);
       const target = describeType(targetDie, dies, depth + 1, seen);
       return {
-        name: `${target.name} *`,
+        name: `${target.name} ${suffix}`,
         widthBits,
         class: 'pointer',
         complete: die.complete && specificationComplete && byteSizeValid && target.complete,
@@ -1645,22 +1652,52 @@ export function readDebugLink(section, { endian = null } = {}) {
  * parse source or the split-debug configuration loses every symbol/type
  * (#5461). Anything that is not a readable ELF simply yields no sections.
  */
-function companionDebugSections(companion) {
-  if (!(companion instanceof Uint8Array) || companion.length < 64) return null;
-  if (companion[0] !== 0x7f || companion[1] !== 0x45 || companion[2] !== 0x4c || companion[3] !== 0x46) return null;
+export function companionDebugSections(companion) {
+  if (!(companion instanceof Uint8Array) || companion.length < 28) return null;
+
+  // ELF split-debug companion (.debug_*)
+  if (companion.length >= 64 && companion[0] === 0x7f && companion[1] === 0x45 && companion[2] === 0x4c && companion[3] === 0x46) {
+    let parsed;
+    try {
+      parsed = parseELFImage(companion);
+    } catch {
+      return null;
+    }
+    const out = {};
+    for (const section of parsed.sections) {
+      if (!section.name?.startsWith('.debug_') || section.type === 8) continue;
+      const start = Number(section.fileOffset);
+      const size = Number(section.fileSize);
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(size) || size <= 0 || start < 0 || start + size > companion.length) continue;
+      out[section.name] = companion.slice(start, start + size);
+    }
+    return Object.keys(out).length ? out : null;
+  }
+
+  // Mach-O / .dSYM companion (__DWARF segment, __debug_* sections)
+  const magic = ((companion[0] | (companion[1] << 8) | (companion[2] << 16) | (companion[3] << 24)) >>> 0);
+  const isMachO = magic === 0xfeedface || magic === 0xcefaedfe
+    || magic === 0xfeedfacf || magic === 0xcffaedfe
+    || magic === 0xcafebabe || magic === 0xbebafeca
+    || magic === 0xcafebabf || magic === 0xbfbafeca;
+  if (!isMachO) return null;
+
   let parsed;
   try {
-    parsed = parseELFImage(companion);
+    parsed = parseMachOImage(companion);
   } catch {
     return null;
   }
   const out = {};
-  for (const section of parsed.sections) {
-    if (!section.name?.startsWith('.debug_') || section.type === 8) continue;
+  for (const section of parsed?.sections || []) {
+    if (section.segment !== '__DWARF' || typeof section.name !== 'string' || !section.name.startsWith('__debug_')) continue;
     const start = Number(section.fileOffset);
-    const size = Number(section.fileSize);
+    const size = Number(section.fileSize ?? section.size);
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(size) || size <= 0 || start < 0 || start + size > companion.length) continue;
-    out[section.name] = companion.slice(start, start + size);
+    const canonicalName = section.name === '__debug_str_offs'
+      ? '.debug_str_offsets'
+      : `.${section.name.slice(2)}`;
+    out[canonicalName] = companion.slice(start, start + size);
   }
   return Object.keys(out).length ? out : null;
 }
@@ -1773,7 +1810,7 @@ export class DwarfDebugInfoProvider extends DebugInfoProvider {
       }
     }
 
-    if (!parseSource.debug_info && !parseSource['.debug_info']) {
+    if (!parseSource.debug_info && !parseSource['.debug_info'] && !parseSource.__debug_info) {
       diagnostics.push('no .debug_info section');
     }
 
@@ -1919,11 +1956,14 @@ function page(items, cursor, pageSize, map) {
   });
 }
 
-/** Accepts both `.debug_info` and `debug_info` spellings for section keys. */
+/** Accepts `.debug_info`, `__debug_info` (Mach-O/dSYM), and `debug_info` spellings for section keys. */
 function normalizeSections(sections) {
   const out = {};
-  for (const key of ['debug_info', 'debug_abbrev', 'debug_str', 'debug_line_str', 'debug_str_offsets', 'debug_line', 'debug_addr', 'debug_rnglists']) {
-    out[key] = sections[key] ?? sections[`.${key}`] ?? null;
+  for (const key of ['debug_info', 'debug_abbrev', 'debug_str', 'debug_line_str', 'debug_str_offsets', 'debug_line', 'debug_addr', 'debug_rnglists', 'debug_loclists']) {
+    out[key] = sections[key] ?? sections[`.${key}`] ?? sections[`__${key}`] ?? null;
+  }
+  if (out.debug_str_offsets == null && sections.__debug_str_offs != null) {
+    out.debug_str_offsets = sections.__debug_str_offs;
   }
   return out;
 }

@@ -1320,6 +1320,8 @@ export function instructionMenu(app, row, x, y) {
     }] : []),
     { label: pick('疑似Cを開く (Space)', 'Open Pseudo-C (Space)'), disabled: !hasAddr,
       action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'pseudocode'); } },
+    { label: pick('関数の概要を開く', 'Open function overview'), disabled: !hasAddr,
+      action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'report'); } },
     { label: pick('相互参照 (X)', 'Xrefs (X)'), disabled: !hasAddr,
       action: () => { if (hasAddr) showXrefs(app, d.address); } },
     { label: pick('名前を付ける (N)', 'Rename (N)'), disabled: !hasAddr,
@@ -5373,37 +5375,36 @@ const FAQ = [
 
 const GUIDE_PAGES = [
   {
-    title: ['答えに近づく道筋を、根拠つきで読む', 'Follow the evidence, not just the code'],
+    title: ['命令・根拠・結論', 'Instructions, evidence, conclusions'],
     body: [
-      'iPhone や Mac のアプリは、人間の書いたコードが「機械語」という数字の列に翻訳されたものです。',
-      'Hex は、その数字を日本語に訳すだけでなく、「何を調べたいか」から関係する値・処理・根拠まで案内します。',
+      'Hex は Mach-O / ARM64 を逆アセンブルし、関数・相互参照・疑似C を復元します。',
+      '各結論には根拠と判定（確認済み・推定・未確認）が付きます。',
     ],
     bodyEn: [
-      'An app is human-written code translated into machine numbers.',
-      'Hex guides you from a question to the related value, routine, and supporting evidence.',
+      'Hex disassembles Mach-O / ARM64 and recovers functions, cross-references and pseudo-C.',
+      'Every conclusion carries its evidence and a verdict: confirmed, likely or unverified.',
     ],
   },
   {
-    title: ['まずは、調べたいことから入る', 'Start with a question'],
+    title: ['調査', 'Investigate'],
     body: [
-      'ファイルを開いたら、最初に「調べる」を選んでください。HP・課金・通信のような目的から、関係する処理を絞り込みます。',
-      '見つかった結果には、検証済みの事実・推測・まだ決められないことが別々に表示されます。',
+      '「調べる」に処理や値の説明（HP・課金・通信など）を入れると、候補関数を順位付けします。',
+      '結果では、確認済みの事実・推定・未確定を分けて表示します。',
     ],
     bodyEn: [
-      'After opening a file, start with Find. Pick a goal such as HP, payment, or network to narrow the relevant routines.',
-      'Results distinguish verified facts, inferences, and what is still unknown.',
+      'Describe a behavior or value (HP, payments, networking) under Investigate to rank candidate routines.',
+      'Results separate confirmed facts, inferences and open questions.',
     ],
   },
   {
-    title: ['関係図から、命令まで降りる', 'Use the map, then inspect the instruction'],
+    title: ['関数ワークスペース', 'Function workspace'],
     body: [
-      '関数の詳細では、誰が呼び、何を呼ぶかを関係図で見渡せます。箱を選ぶと、その処理の根拠と命令へ進めます。',
-      '命令の意味が気になったら「解説」をオンにしてください。右上の「？」には、ゼロから読める学習コースがあります。',
-      'まずはサンプルで、この流れを試してみましょう。',
+      '関数ごとに概要・疑似C・制御フロー・呼び出し関係・根拠を切り替えて確認できます。',
+      '「解説」をオンにすると、各命令の下に注釈を表示します。ARM64 入門はメニューの「学ぶ」から開けます。',
     ],
     bodyEn: [
-      'Function details show a relationship map of callers and callees. Select a box to move into its evidence and instructions.',
-      'Turn on Explain for a plain-language line under each instruction. The ? button holds a course from first principles.',
+      'Each function has overview, pseudo-C, control flow, call graph and evidence views.',
+      'Turn on Explain to annotate each instruction. The ARM64 primer is under Learn in the menu.',
     ],
   },
 ];

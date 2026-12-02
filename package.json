@@ -10,7 +10,7 @@
     "lint": "node tests/check.mjs",
     "freebuff:setup": "node scripts/freebuff-setup.mjs",
     "freebuff:test": "node tests/freebuff-wrappers.mjs",
-    "check": "npm run lint && npm run invariants:test && npm run migration:test && npm run module-boundaries:test && npm run evidence-writers:test && npm run semantic-v2:test && npm run phase4:test && npm run phase5:test && npm run phase6:test && npm run effects:test && npm run phase7:test && npm run phase8:test && npm run phase9:test && npm run phase10:test && npm run phase11:test && npm run phase12:test && npm test && npm run benchmark:baseline",
+    "check": "npm run lint && npm run typecheck:test && npm run wasm-memory:test && npm run invariants:test && npm run migration:test && npm run module-boundaries:test && npm run evidence-writers:test && npm run semantic-v2:test && npm run phase4:test && npm run phase5:test && npm run phase6:test && npm run effects:test && npm run phase7:test && npm run phase8:test && npm run phase9:test && npm run phase10:test && npm run phase11:test && npm run phase12:test && npm test && npm run benchmark:baseline",
     "check:parallel": "node scripts/run-check-parallel.mjs",
     "check:one": "node scripts/run-one-check.mjs",
     "invariants:test": "node tools/validation/invariant-gates.mjs",
@@ -110,7 +110,7 @@
     "codefuse:functionality:test": "node --test tests/codefuse-functionality/*.test.mjs",
     "auth:migrate:remote": "wrangler d1 migrations apply hex-auth --remote",
     "hubs:build": "node scripts/build-til-hub.mjs && node scripts/import-rizin-sigdb.mjs",
-    "resilience:test": "node --test tests/notes-idb.test.mjs tests/names-multitab-sync.test.mjs tests/symbols-batch-rename-perf.test.mjs tests/project-validation-hardening.test.mjs tests/workspace-resilience.test.mjs tests/backend-hash-and-truncation.test.mjs tests/openjev-relay-cors.test.mjs tests/macho-truncated-and-reloc.test.mjs tests/ui-resilience-errors-and-locks.test.mjs tests/index-csp-and-fonts.test.mjs",
+    "resilience:test": "node --test tests/notes-idb.test.mjs tests/names-multitab-sync.test.mjs tests/symbols-batch-rename-perf.test.mjs tests/project-validation-hardening.test.mjs tests/workspace-resilience.test.mjs tests/backend-hash-and-truncation.test.mjs tests/openjev-relay-cors.test.mjs tests/macho-truncated-and-reloc.test.mjs tests/ui-resilience-errors-and-locks.test.mjs tests/index-csp-and-fonts.test.mjs tests/audit-review-bugfixes.test.mjs",
     "rtti:test": "node --test tests/bainary-test-rtti-e2e.test.mjs tests/class-field-aggregator.test.mjs tests/rank-class-owner-context.test.mjs tests/semantic-namer.test.mjs tests/stripped-rtti-resolver.test.mjs tests/ui-class-tree.test.mjs tests/unified-metadata-normalizer.test.mjs tests/v6-rtti-tree-integration.test.mjs tests/virtual-tree.test.mjs tests/wasm-rtti-xref-pipeline.test.mjs",
     "wave1:test": "node --test tests/cache/wave1-cache-runtime-hardening.test.mjs",
     "wave2:test": "node --test tests/wave2-auto-goals-rank.test.mjs tests/wave2-binary-strings-chained-program.test.mjs tests/wave2-cxx-objc-symbols.test.mjs tests/wave2-pinpoint-narrate-queue.test.mjs",
@@ -120,11 +120,15 @@
     "wiring:test": "node --test tests/browser-rtti-wiring.test.mjs tests/ui-wiring-completeness.test.mjs tests/dwarf-and-rename-wiring.test.mjs tests/cross-pr-wiring-consistency.test.mjs",
     "full-review:test": "node --test tests/full-review-track-01.test.mjs tests/full-review-track-02.test.mjs tests/full-review-track-03.test.mjs tests/full-review-track-04.test.mjs tests/full-review-track-05.test.mjs tests/full-review-track-06.test.mjs tests/full-review-track-07.test.mjs tests/full-review-track-08.test.mjs tests/full-review-track-09.test.mjs tests/full-review-track-10.test.mjs",
     "differentiation:test": "node --test tests/live-propagation.test.mjs tests/hexdb-session-persistence.test.mjs tests/html-report-exporter.test.mjs tests/hex-ida-mcp.test.mjs tests/differentiation-integration.test.mjs",
-    "audit:bainary-test": "node scripts/bainary-test-audit.mjs"
+    "audit:bainary-test": "node scripts/bainary-test-audit.mjs",
+    "test:cpp-native": "node scripts/run-cpp-native-tests.mjs",
+    "typecheck:test": "node tools/validation/typecheck-ratchet.mjs --run",
+    "wasm-memory:test": "node tools/validation/wasm-memory-access.mjs && node --test tests/wasm-page-broker.test.mjs"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
     "playwright": "1.65.1",
+    "typescript": "7.0.2",
     "wrangler": "^4.168.0"
   }
 }

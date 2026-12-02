@@ -1,6 +1,6 @@
 import { ProductRouter } from './router.js';
 import { installProductUI as installBaseProductUI, syncRouteNavigation } from './product-base.js';
-import { updateScreenTitle } from './primitives.js';
+import { updateScreenTitle, focusRouteHostSoon } from './primitives.js';
 import { renderProductResultsRoute } from './product-results.js';
 
 export * from './product-base.js';
@@ -32,7 +32,7 @@ function renderCanonicalProductRoute(app, router, route, routeContext = {}) {
   routeHost.append(view.root);
   updateScreenTitle(view.root);
   syncRouteNavigation(app, router, route, routeContext);
-  requestAnimationFrame(() => routeHost.focus({ preventScroll: true }));
+  focusRouteHostSoon(routeHost);
 
   const originalGet = view.getState;
   return {

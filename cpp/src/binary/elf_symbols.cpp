@@ -78,11 +78,13 @@ HexStatus hex_elf_extract_symbols(
       (xindex_bytes != nullptr) &&
       (static_cast<uint64_t>(count) * 4ULL <= static_cast<uint64_t>(xindex_bytes_len));
 
-  // Small stack-allocated ring cache of known-unterminated name offsets to prevent
-  // quadratic O(N * M) rescans on adversarial ELF tables (0 extra BSS, 0-diff parity).
-  uint32_t unterm_cache[16];
-  uint32_t unterm_count = 0u;
-  uint32_t unterm_next = 0u;
+  // Track the minimum offset known to have no NUL byte through str_bytes_len so any
+  // offset >= first_unterminated_off rejects in O(1) without rescanning the strtab,
+  // plus the longest known NUL-free interior span [non_nul_lo, non_nul_hi) to avoid
+  // quadratic rescans when strtab > kMaxNameScanBytes.
+  uint32_t first_unterminated_off = str_bytes_len;
+  uint32_t non_nul_lo = 0u;
+  uint32_t non_nul_hi = 0u;
 
   for (uint32_t i = 0u; i < count; ++i) {
     const uint8_t* entry = sym_bytes + static_cast<size_t>(i) * static_cast<size_t>(ent_size);
@@ -122,28 +124,37 @@ HexStatus hex_elf_extract_symbols(
     } else {
       const uint32_t rem = str_bytes_len - name_off;
       const uint32_t scan_limit = (rem < kMaxNameScanBytes) ? rem : kMaxNameScanBytes;
-      bool known_unterm = false;
-      for (uint32_t c = 0u; c < unterm_count; ++c) {
-        if (unterm_cache[c] == name_off) {
-          known_unterm = true;
-          break;
-        }
-      }
-      if (known_unterm) {
+      if (name_off >= first_unterminated_off) {
         name_len = scan_limit;
         rec_flags |= HEX_ELF_REC_NAME_UNTERMINATED;
       } else {
         const uint8_t* s = str_bytes + name_off;
         uint32_t len = 0u;
+        if (name_off >= non_nul_lo && name_off < non_nul_hi) {
+          const uint32_t known = non_nul_hi - name_off;
+          len = (known < scan_limit) ? known : scan_limit;
+        }
         while (len < scan_limit && s[len] != 0u) {
           ++len;
         }
         name_len = len;
+        const uint32_t end_off = name_off + len;
+        if (end_off == str_bytes_len) {
+          if (name_off < first_unterminated_off) {
+            first_unterminated_off = name_off;
+          }
+        }
+        if (len > 0u) {
+          if (name_off <= non_nul_hi && end_off >= non_nul_lo) {
+            if (name_off < non_nul_lo) non_nul_lo = name_off;
+            if (end_off > non_nul_hi) non_nul_hi = end_off;
+          } else if (len > (non_nul_hi - non_nul_lo)) {
+            non_nul_lo = name_off;
+            non_nul_hi = end_off;
+          }
+        }
         if (len == scan_limit) {
           rec_flags |= HEX_ELF_REC_NAME_UNTERMINATED;
-          unterm_cache[unterm_next] = name_off;
-          unterm_next = (unterm_next + 1u) & 15u;
-          if (unterm_count < 16u) ++unterm_count;
         }
       }
     }

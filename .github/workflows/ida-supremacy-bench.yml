@@ -38,9 +38,10 @@ jobs:
           node tools/validation/public-benchmark/run.mjs \
             --manifest "$RUNNER_TEMP/shards/shard-${{ matrix.shard }}/manifest.json" \
             --output "$RUNNER_TEMP/out/shard-${{ matrix.shard }}" \
-            --timeout-ms 120000 || true
+            --timeout-ms 120000
 
       - name: Upload shard output
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: codefuse-shard-${{ matrix.shard }}
@@ -76,18 +77,14 @@ jobs:
 
       - name: Run IDA differential gate
         run: |
-          set +e
+          cp "$RUNNER_TEMP/merged/summary.json" "$RUNNER_TEMP/results/merged-summary.json"
           python3 -I tools/validation/public-benchmark/ida-differential.py \
             "$RUNNER_TEMP/merged" \
             "$RUNNER_TEMP/results/diff.json" \
             --gate
-          DIFF_EXIT=$?
-          echo "$DIFF_EXIT" > "$RUNNER_TEMP/results/diff-exit-code.txt"
-          echo "ida-differential exit code: $DIFF_EXIT"
-          cp "$RUNNER_TEMP/merged/summary.json" "$RUNNER_TEMP/results/merged-summary.json"
-          exit 0
 
       - name: Upload merged results & diff.json
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ida-supremacy-codefuse-results

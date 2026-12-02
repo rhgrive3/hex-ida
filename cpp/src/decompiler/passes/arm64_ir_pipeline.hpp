@@ -4,10 +4,22 @@
 #include "hex_abi.hpp"
 #include "hex_core/arena.hpp"
 #include "decompiler/c_emitter.hpp"
+#include "decompiler/decomp_session.hpp"
 
 namespace hex::decompiler::passes {
 
 void set_ir_pipeline_scratch_arena(hex::Arena* scratch);
+
+// Session-contextualized ARM64 IR pipeline entrypoint (Phase 1).
+// Uses session.emit, session.scratch (falls back to session.emit if null), and
+// session.emit_flags; writes outputs into session.result.
+HexStatus try_emit_arm64_ir_pipeline_session(
+    hex::decompiler::DecompSession& session,
+    const uint32_t* words,
+    uint32_t word_count,
+    uint64_t base_addr,
+    const char* func_name_utf8,
+    uint32_t func_name_len);
 
 // True ARM64 -> SSA-IR -> IR Optimizer -> CFG Structurizer -> C Emitter pipeline.
 // Strictly fail-closed (returns HEX_ERR_UNSUPPORTED on any unsupported instruction,

@@ -493,48 +493,25 @@ def evaluate_function(case_id: str, addr: int, ida_fn: dict, hex_fn: dict, workd
             "detail": hex_rstatus,
         }
 
-    # Exact 64-bit comparison first.
-    first_exact_diff = None
-    for idx, (iv, hv) in enumerate(zip(ida_vals, hex_vals)):
-        if iv != hv:
-            first_exact_diff = (idx, vectors[idx], iv, hv)
-            break
-
-    if first_exact_diff is None:
+    status, w32_norm, w32_checked, first_diff = compare_return_values(
+        ida_vals, hex_vals, vectors, ida_sig, hex_sig
+    )
+    if status == "match":
         return {
             "address": addr_hex,
             "name": name,
             "status": "match",
-            "width32Normalized": False,
+            "width32Normalized": w32_norm,
             "tests": len(vectors),
         }
 
-    # Honest 32-bit width normalization ONLY when one side has a 32-bit return type and the other has 64-bit.
-    mixed_width = ida_sig["retWidth"] != hex_sig["retWidth"]
-    if mixed_width:
-        first_32_diff = None
-        for idx, (iv, hv) in enumerate(zip(ida_vals, hex_vals)):
-            if (iv & 0xFFFFFFFF) != (hv & 0xFFFFFFFF):
-                first_32_diff = (idx, vectors[idx], iv, hv)
-                break
-        if first_32_diff is None:
-            return {
-                "address": addr_hex,
-                "name": name,
-                "status": "match",
-                "width32Normalized": True,
-                "tests": len(vectors),
-            }
-        diff_idx, diff_in, diff_ida, diff_hex = first_32_diff
-    else:
-        diff_idx, diff_in, diff_ida, diff_hex = first_exact_diff
-
+    diff_idx, diff_in, diff_ida, diff_hex = first_diff
     return {
         "address": addr_hex,
         "name": name,
         "status": "mismatch",
         "width32Normalized": False,
-        "width32Checked": mixed_width,
+        "width32Checked": w32_checked,
         "caseId": case_id,
         "idaSignature": ida_sig["raw"],
         "hexSignature": hex_sig["raw"],
@@ -543,6 +520,65 @@ def evaluate_function(case_id: str, addr: int, ida_fn: dict, hex_fn: dict, workd
         "idaResult": f"0x{diff_ida:016x}",
         "hexResult": f"0x{diff_hex:016x}",
     }
+
+
+def _is_valid_32bit_extension(val: int, lo32: int) -> bool:
+    """Return True iff val is strictly a zero- or sign-extension of lo32."""
+    if val == lo32:
+        return True
+    if (lo32 & 0x80000000) and val == (lo32 | 0xFFFFFFFF00000000):
+        return True
+    return False
+
+
+def compare_return_values(
+    ida_vals: list,
+    hex_vals: list,
+    vectors: list,
+    ida_sig: dict,
+    hex_sig: dict,
+    *,
+    upper_bits_verified_junk: bool = False,
+):
+    """Compare captured 64-bit return values between IDA and Hex.
+
+    NEVER masks an upper-32-bit return value divergence (e.g., 0x100000001 vs 0x1)
+    as status='match'. 32-bit normalization is permitted ONLY when the authoritative
+    IDA return type is strictly 32-bit AND either upper_bits_verified_junk is True
+    or both values are strictly valid 32-bit zero/sign-extensions of the same low32.
+    """
+    first_exact_diff = None
+    for idx, (iv, hv) in enumerate(zip(ida_vals, hex_vals)):
+        if iv != hv:
+            first_exact_diff = (idx, vectors[idx], iv, hv)
+            break
+
+    if first_exact_diff is None:
+        return "match", False, False, None
+
+    ida_is_32 = ida_sig.get("retWidth") == "int32"
+    mixed_width = ida_sig.get("retWidth") != hex_sig.get("retWidth")
+    allow_32_check = ida_is_32 and mixed_width
+
+    if allow_32_check:
+        first_32_diff = None
+        for idx, (iv, hv) in enumerate(zip(ida_vals, hex_vals)):
+            if iv == hv:
+                continue
+            lo_i = iv & 0xFFFFFFFF
+            lo_h = hv & 0xFFFFFFFF
+            if lo_i != lo_h:
+                first_32_diff = (idx, vectors[idx], iv, hv)
+                break
+            if not upper_bits_verified_junk:
+                if not (_is_valid_32bit_extension(iv, lo_i) and _is_valid_32bit_extension(hv, lo_h)):
+                    first_32_diff = (idx, vectors[idx], iv, hv)
+                    break
+        if first_32_diff is None:
+            return "match", True, True, None
+        return "mismatch", False, True, first_32_diff
+
+    return "mismatch", False, False, first_exact_diff
 
 
 def main(argv=None) -> int:
@@ -554,6 +590,7 @@ def main(argv=None) -> int:
     parser.add_argument("case_filter", nargs="?", default=None, help="Optional case ID substring filter")
     parser.add_argument("--gate", action="store_true", help="Enable CI gate exit code")
     parser.add_argument("--max-mismatches", type=int, default=0, help="Max allowed mismatches in --gate mode")
+    parser.add_argument("--min-coverage", type=float, default=1.0, help="Minimum Hex function coverage ratio in --gate mode")
     parser.add_argument("--manifest", default=None, help="Override path to manifest.json")
     args = parser.parse_intermixed_args(argv)
 
@@ -573,6 +610,7 @@ def main(argv=None) -> int:
         "match": 0,
         "matchWidth32Normalized": 0,
         "mismatch": 0,
+        "missing_in_hex": 0,
         "crash_or_timeout": 0,
         "hex_only_crashes": 0,
         "uncompilable_ida": 0,
@@ -583,6 +621,7 @@ def main(argv=None) -> int:
     mismatches = []
     case_reports = []
     total_functions = 0
+    matched_functions = 0
 
     exec_base = None
     for cand in (tempfile.gettempdir(), str(out_json.parent), str(REPO_ROOT)):
@@ -641,8 +680,11 @@ def main(argv=None) -> int:
             case_counts = {k: 0 for k in counts}
             case_funcs = []
             shared_addrs = sorted(set(ida_funcs.keys()) & set(hex_by_addr.keys()))
+            missing_in_hex = sorted(set(ida_funcs.keys()) - set(hex_by_addr.keys()))
+            total_functions += len(ida_funcs)
+            matched_functions += len(shared_addrs)
+
             for addr in shared_addrs:
-                total_functions += 1
                 res = evaluate_function(case_id, addr, ida_funcs[addr], hex_by_addr[addr], workdir)
                 st = res["status"]
                 counts[st] = counts.get(st, 0) + 1
@@ -657,16 +699,34 @@ def main(argv=None) -> int:
                     mismatches.append(res)
                 case_funcs.append(res)
 
+            for addr in missing_in_hex:
+                counts["missing_in_hex"] += 1
+                case_counts["missing_in_hex"] += 1
+                case_funcs.append({
+                    "address": f"0x{addr:x}",
+                    "name": ida_funcs[addr].get("name") or f"sub_{addr:x}",
+                    "status": "missing_in_hex",
+                })
+
             case_reports.append({
                 "caseId": case_id,
+                "idaFunctionCount": len(ida_funcs),
                 "matchedAddresses": len(shared_addrs),
+                "missingInHexCount": len(missing_in_hex),
+                "missingInHexAddresses": [f"0x{a:x}" for a in missing_in_hex],
+                "coverage": (len(shared_addrs) / len(ida_funcs)) if ida_funcs else 1.0,
                 "counts": case_counts,
                 "functions": case_funcs,
             })
 
+    coverage = (matched_functions / total_functions) if total_functions > 0 else 0.0
     gate_reasons = []
     if counts["mismatch"] > args.max_mismatches:
         gate_reasons.append(f"mismatch_count ({counts['mismatch']}) > max_mismatches ({args.max_mismatches})")
+    if counts["missing_in_hex"] > 0:
+        gate_reasons.append(f"missing_in_hex ({counts['missing_in_hex']}) > 0")
+    if total_functions > 0 and coverage < args.min_coverage:
+        gate_reasons.append(f"coverage ({coverage:.4f}) < min_coverage ({args.min_coverage:.4f})")
     if counts["hex_only_crashes"] > 0:
         gate_reasons.append(f"hex_only_crashes ({counts['hex_only_crashes']}) > 0")
     if counts["uncompilable_hex"] > 5:
@@ -681,10 +741,15 @@ def main(argv=None) -> int:
         "caseFilter": args.case_filter,
         "casesProcessed": len(case_reports),
         "totalFunctions": total_functions,
+        "matchedFunctions": matched_functions,
+        "coverage": coverage,
         "counts": counts,
         "gate": {
             "enabled": bool(args.gate),
             "maxMismatches": args.max_mismatches,
+            "minCoverage": args.min_coverage,
+            "missing_in_hex": counts["missing_in_hex"],
+            "coverage": coverage,
             "hex_only_crashes": counts["hex_only_crashes"],
             "passed": gate_passed,
             "reasons": gate_reasons,
@@ -697,8 +762,10 @@ def main(argv=None) -> int:
     out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     print(
-        f"[ida-differential] cases={len(case_reports)} match={counts['match']} "
-        f"(w32={counts['matchWidth32Normalized']}) mismatch={counts['mismatch']} "
+        f"[ida-differential] cases={len(case_reports)} total={total_functions} "
+        f"match={counts['match']} (w32={counts['matchWidth32Normalized']}) "
+        f"mismatch={counts['mismatch']} missing_in_hex={counts['missing_in_hex']} "
+        f"coverage={coverage:.4f} "
         f"crash_or_timeout={counts['crash_or_timeout']} "
         f"hex_only_crashes={counts['hex_only_crashes']} "
         f"uncompilable_hex={counts['uncompilable_hex']} "

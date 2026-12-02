@@ -461,24 +461,8 @@ void test_wave8_shifts_and_mov_alias_0diff() {
         "    return a1 >> (a2 & 63);\n"
         "}");
 
-    const uint32_t asr_w[2] = {0x1ac12800u, 0xd65f03c0u};  // asr w0, w0, w1; ret
-    expect_exact(asr_w, 2u, "asr_w",
-        "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
-        "typedef __INT32_TYPE__ int32;\n"
-        "typedef __UINT64_TYPE__ uint64;\n"
-        "int32 asr_w(uint64 a1, uint64 a2)\n"
-        "{\n"
-        "    return a1 >> (a2 & 31);\n"
-        "}");
-
-    const uint32_t asr_x[2] = {0x9ac12800u, 0xd65f03c0u};  // asr x0, x0, x1; ret
-    expect_exact(asr_x, 2u, "asr_x",
-        "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
-        "typedef __UINT64_TYPE__ uint64;\n"
-        "uint64 asr_x(uint64 a1, uint64 a2)\n"
-        "{\n"
-        "    return a1 >> (a2 & 63);\n"
-        "}");
+    // ASRV (asr w0/x0, ...) is intentionally rejected by straight-line Resident IR
+    // so arm64_general_emit emits a signed arithmetic shift; verified in section 3 below.
 
     // Shift into temp register followed by add: (a1 << (a2 & 31)) + a2
     const uint32_t lsl_temp_add[3] = {0x1ac12002u, 0x0b010040u, 0xd65f03c0u};
@@ -558,9 +542,28 @@ void test_wave8_shifts_and_mov_alias_0diff() {
   const uint32_t lsl_same[2] = {0x1ac02000u, 0xd65f03c0u};
   assert(hex_engine_decompile_arm64(lsl_same, 2u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
 
-  // (b) RORV (op2=0x0b)
+  // (b) ASRV (op2=2) and RORV (op2=3)
+  const uint32_t asr_w[2] = {0x1ac12800u, 0xd65f03c0u};  // asr w0, w0, w1; ret
+  const uint32_t asr_x[2] = {0x9ac12800u, 0xd65f03c0u};  // asr x0, x0, x1; ret
   const uint32_t ror_w[2] = {0x1ac12c00u, 0xd65f03c0u};
+  assert(hex_engine_decompile_arm64(asr_w, 2u, 0x1000ULL, "asr_w", 5u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
+  assert(hex_engine_decompile_arm64(asr_x, 2u, 0x1000ULL, "asr_x", 5u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
   assert(hex_engine_decompile_arm64(ror_w, 2u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
+
+  // (b2) Audit regression: MOVK, MADD/MSUB, ORN, and unsupported B.cond (MI/PL/VS/VC/NV)
+  // must never silently emit wrong ops in straight-line Resident IR.
+  const uint32_t movk_x[3] = {0xd2800020u, 0xf2a00040u, 0xd65f03c0u};  // movz x0,#1; movk x0,#2,lsl#16; ret
+  const uint32_t madd_x[2] = {0x9b010800u, 0xd65f03c0u};               // madd x0, x0, x1, x2; ret
+  const uint32_t msub_x[2] = {0x9b018800u, 0xd65f03c0u};               // msub x0, x0, x1, x2; ret
+  const uint32_t orn_x[2]  = {0xaa210000u, 0xd65f03c0u};               // orn x0, x0, x1; ret
+  const uint32_t bmi_fn[3] = {0x54000044u, 0xd2800020u, 0xd65f03c0u};  // b.mi +8; movz x0,#1; ret
+  const uint32_t bnv_fn[3] = {0x5400004fu, 0xd2800020u, 0xd65f03c0u};  // b.nv +8; movz x0,#1; ret
+  assert(hex_engine_decompile_arm64(movk_x, 3u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
+  assert(hex_engine_decompile_arm64(madd_x, 2u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
+  assert(hex_engine_decompile_arm64(msub_x, 2u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
+  assert(hex_engine_decompile_arm64(orn_x,  2u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
+  assert(hex_engine_decompile_arm64(bmi_fn, 3u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
+  assert(hex_engine_decompile_arm64(bnv_fn, 3u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
 
   // (c) Shift with computed LHS under JS_PARITY
   const uint32_t add_then_lsl[3] = {0x0b010000u, 0x1ac22000u, 0xd65f03c0u};

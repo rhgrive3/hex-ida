@@ -215,6 +215,16 @@ export class MiniArm64Emu {
     this.vec = Array.from({ length: 32 }, () => new Uint8Array(16));
     this.vecInitMask = 0;
     this.flags = { N: 0, Z: 0, C: 0, V: 0 };
+    this.flagsKnown = false;
+    if (cfg.initialFlags && typeof cfg.initialFlags === 'object') {
+      this.flags = {
+        N: cfg.initialFlags.N ? 1 : 0,
+        Z: cfg.initialFlags.Z ? 1 : 0,
+        C: cfg.initialFlags.C ? 1 : 0,
+        V: cfg.initialFlags.V ? 1 : 0,
+      };
+      this.flagsKnown = true;
+    }
     this.pc = this.cfg.entryVa;
     this.callDepth = 0;
     this.stepsUsed = 0;
@@ -332,7 +342,9 @@ export class MiniArm64Emu {
       }
     }
 
-    page = { data, initBitmap, dirtyBitmap, writerInsnOff: 0 };
+    const writerInsnOffs = new Int32Array(HEX_EMU_PAGE_SIZE);
+    writerInsnOffs.fill(-1);
+    page = { data, initBitmap, dirtyBitmap, writerInsnOffs };
     this.cowPages.set(pageBase, page);
     return page;
   }
@@ -373,7 +385,7 @@ export class MiniArm64Emu {
     cow.data[off] = byteVal & 0xff;
     cow.initBitmap[off >> 3] |= 1 << (off & 7);
     cow.dirtyBitmap[off >> 3] |= 1 << (off & 7);
-    cow.writerInsnOff = writerInsnOff >>> 0;
+    cow.writerInsnOffs[off] = writerInsnOff | 0;
     return true;
   }
 
@@ -433,11 +445,19 @@ export class MiniArm64Emu {
 
     if (kind === HEX_EMU_STUB_KIND.STRLEN) {
       let len = 0;
+      let foundNul = false;
       while (len < HEX_EMU_MAX_STUB_LEN) {
         const b = this.readByte((x0 + BigInt(len)) & MASK64);
         if (b === null) return false;
-        if (b === 0) break;
+        if (b === 0) {
+          foundNul = true;
+          break;
+        }
         len++;
+      }
+      if (!foundNul) {
+        this.stopReason = HEX_EMU_STOP_REASON.STEP_LIMIT;
+        return false;
       }
       this.setGpr(0, BigInt(len));
       return true;
@@ -596,6 +616,10 @@ export class MiniArm64Emu {
       // B.cond #imm19
       if (((w & 0xff000010) >>> 0) === 0x54000000) {
         const cond = w & 0xf;
+        if (cond < 0xe && !this.flagsKnown) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNINIT_READ;
+          break;
+        }
         const imm19 = signExtend((w >>> 5) & 0x7ffff, 19);
         this.pc = evalCond(cond, this.flags) ? ((this.pc + BigInt(imm19 * 4)) & MASK64) : nextPc;
         continue;
@@ -695,6 +719,7 @@ export class MiniArm64Emu {
           this.flags = isSub
             ? computeSubFlagsArm64(a, imm12, res, is64)
             : computeAddFlagsArm64(a, imm12, res, is64);
+          this.flagsKnown = true;
         }
         this.pc = nextPc;
         continue;
@@ -726,6 +751,7 @@ export class MiniArm64Emu {
           this.flags = isSub
             ? computeSubFlagsArm64(av, bv, res, is64)
             : computeAddFlagsArm64(av, bv, res, is64);
+          this.flagsKnown = true;
         }
         this.pc = nextPc;
         continue;
@@ -760,6 +786,7 @@ export class MiniArm64Emu {
         if (opc === 3) {
           const signBit = is64 ? (1n << 63n) : (1n << 31n);
           this.flags = { N: (res & signBit) !== 0n ? 1 : 0, Z: res === 0n ? 1 : 0, C: 0, V: 0 };
+          this.flagsKnown = true;
         }
         this.pc = nextPc;
         continue;
@@ -790,6 +817,7 @@ export class MiniArm64Emu {
         if (opc === 3) {
           const signBit = is64 ? (1n << 63n) : (1n << 31n);
           this.flags = { N: (res & signBit) !== 0n ? 1 : 0, Z: res === 0n ? 1 : 0, C: 0, V: 0 };
+          this.flagsKnown = true;
         }
         this.setGpr(rd, res & wMask, opc !== 3);
         this.pc = nextPc;
@@ -825,6 +853,10 @@ export class MiniArm64Emu {
         const o2 = Boolean((w >>> 10) & 1);
         const rn = (w >>> 5) & 0x1f;
         const rd = w & 0x1f;
+        if (cond < 0xe && !this.flagsKnown) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNINIT_READ;
+          break;
+        }
         const wMask = is64 ? MASK64 : MASK32;
         let res = 0n;
         if (evalCond(cond, this.flags)) {
@@ -1303,17 +1335,17 @@ export class MiniArm64Emu {
         }
         const segVa = pageBase + BigInt(start);
         const chunk = page.data.slice(start, off);
+        const spanWriter = page.writerInsnOffs[start] >= 0 ? (page.writerInsnOffs[start] >>> 0) : 0;
         const prev = merged.length > 0 ? merged[merged.length - 1] : null;
         if (prev && (prev.va + BigInt(prev.totalLen)) === segVa) {
           prev.chunks.push(chunk);
           prev.totalLen += chunk.length;
-          prev.writerInsnOff = page.writerInsnOff;
         } else {
           merged.push({
             va: segVa,
             chunks: [chunk],
             totalLen: chunk.length,
-            writerInsnOff: page.writerInsnOff,
+            writerInsnOff: spanWriter,
           });
         }
       }
@@ -1456,11 +1488,13 @@ export function runMiniArm64EmuWasm(codeBytes, cfg = {}) {
 export function runMiniArm64Emu(segs, stubs, cfg = {}) {
   const seg0 = segs[0];
   const seg0MemSize = seg0?.memsz ?? seg0?.size ?? seg0?.bytes?.length ?? 0;
+  const seg0Prot = seg0?.prot ?? (HEX_EMU_PROT.R | HEX_EMU_PROT.X);
   if (
     cfg.preferWasm
     && segs.length === 1
     && (!stubs || stubs.length === 0)
     && seg0?.bytes
+    && (seg0Prot & HEX_EMU_PROT.X)
     && !(seg0MemSize > seg0.bytes.length)
   ) {
     const wasmRes = runMiniArm64EmuWasm(seg0.bytes, { ...cfg, codeVa: seg0.va });

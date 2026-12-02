@@ -27,6 +27,15 @@ export function installDevBootstrapHost({ host, runtimeIdentity, authorize = nul
     void Promise.resolve().then(() => authorize()).then(() => handleMessage(event)).catch(() => {}).finally(() => { authorizationPending = false; });
   }
 
+  function postToOpaqueSandbox(targetWindow, payload) {
+    if (!payload.generation || !payload.sandboxToken) return;
+    // Security boundary: dev bootstrap targets the opaque 'null'-origin sandboxed iframe
+    // (verified via event.origin === 'null' and event.source === current.iframe.contentWindow).
+    // Per HTML spec, postMessage to an opaque origin requires targetOrigin '*'; every reply is
+    // authenticated with the verified generation and per-iframe sandboxToken.
+    targetWindow.postMessage(payload, '*');
+  }
+
   function handleMessage(event) {
     if (closed || event?.origin !== 'null') return;
     const current = currentFrameIdentity();
@@ -34,17 +43,17 @@ export function installDevBootstrapHost({ host, runtimeIdentity, authorize = nul
     const data = event.data;
     if (!isRecord(data) || data.protocol !== PROTOCOL) return;
     if (!current.generation || String(data.generation || '') !== current.generation) return;
-    if (!current.sandboxToken || String(data.sandboxToken || '').toLowerCase() !== current.sandboxToken) return;
+    if (!current.sandboxToken || !constantTimeEqual(String(data.sandboxToken || '').toLowerCase(), current.sandboxToken)) return;
 
     if (data.type === 'hex.dev.bootstrap.handoff-request') {
-      current.iframe.contentWindow.postMessage({
+      postToOpaqueSandbox(current.iframe.contentWindow, {
         protocol: PROTOCOL,
         type: 'hex.dev.bootstrap.handoff-response',
         generation: current.generation,
         sandboxToken: current.sandboxToken,
         handoff,
         runtimeIdentity: identity,
-      }, '*');
+      });
       return;
     }
 
@@ -58,12 +67,12 @@ export function installDevBootstrapHost({ host, runtimeIdentity, authorize = nul
         generation: current.generation,
         sandboxToken: current.sandboxToken,
       };
-      current.iframe.contentWindow.postMessage({
+      postToOpaqueSandbox(current.iframe.contentWindow, {
         protocol: PROTOCOL,
         type: 'hex.dev.bootstrap.reload-accepted',
         generation: attempt.generation,
         sandboxToken: attempt.sandboxToken,
-      }, '*');
+      });
       setTimeout(() => {
         if (!closed) startReload(attempt);
       }, 0);
@@ -88,14 +97,14 @@ export function installDevBootstrapHost({ host, runtimeIdentity, authorize = nul
     if (closed || succeeded || !reloadAccepted) return;
     reloadAccepted = false;
     const current = currentFrameIdentity();
-    if (!current || current.iframe !== attempt.frame || current.generation !== attempt.generation || current.sandboxToken !== attempt.sandboxToken) return;
+    if (!current || current.iframe !== attempt.frame || current.generation !== attempt.generation || !constantTimeEqual(current.sandboxToken, attempt.sandboxToken)) return;
     try {
-      attempt.frame.contentWindow.postMessage({
+      postToOpaqueSandbox(attempt.frame.contentWindow, {
         protocol: PROTOCOL,
         type: 'hex.dev.bootstrap.reload-failed',
         generation: attempt.generation,
         sandboxToken: attempt.sandboxToken,
-      }, '*');
+      });
     } catch {}
   }
 
@@ -134,6 +143,13 @@ function isRecord(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
+}
+
+function constantTimeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length || a.length === 0) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
 }
 
 function deepFreeze(value) {

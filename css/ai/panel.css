@@ -152,6 +152,13 @@ html.ai-docked .ai-launcher { right: calc(var(--ai-panel-width) + var(--ui-space
   scrollbar-width: none;
 }
 .ai-context-bar::-webkit-scrollbar { display: none; }
+/* The bar scrolls sideways; a hard cut through the last chip read as a layout
+   bug. Fade the trailing edge so the overflow reads as "more this way". */
+.ai-context-bar {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  padding-right: 28px;
+}
 .ai-context-chip { max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .ai-chip {
