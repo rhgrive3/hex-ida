@@ -94,7 +94,8 @@
 | check-repo-regression（effects / phase6 / phase7 / npm test ほか） | failure | **success** |
 | check-analysis-proof（invariants / semantic-v2 / baseline） | failure | **success** |
 | check-phase8 | failure | **success** |
-| check-phase45 | failure | 1 回目は runner の `apt-get` が遅く 45 分で時間切れ（同じ内容の前の Run 46801010011 では 4 分で success）。流し直し中 |
+| check-phase45 | failure | **success**（1 回目は runner の `apt-get` が遅く時間切れ。失敗したジョブだけ流し直して success） |
+| 全体（invariant-gates） | failure | **success**（2026-09-05 以来はじめて） |
 
 ### Cross-binary accuracy（実際のゲーム）
 
