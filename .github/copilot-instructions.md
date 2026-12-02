@@ -11,5 +11,5 @@
   - `graft/INDEX.md` — local node index when built.
   - After big code changes, refresh the local cache with `graft build` (deterministic, no API key, $0).
   - If a returned span is truncated ("+N more lines"), open the file at that exact range before finalizing.
-- **When `graft/` or the `graft` CLI is absent (default in fresh clones / CI):** do **not** install, invoke, emulate, or block on Graft. Use normal repository inspection and search tools instead (consistent with `AGENTS.md` and `GEMINI.md`).
+- **When `graft/` or the `graft` CLI is absent (default in fresh clones / CI):** do **not** install, invoke, emulate, or block on Graft. Use normal repository inspection and search tools instead (consistent with `GEMINI.md`).
 <!-- graft:end -->

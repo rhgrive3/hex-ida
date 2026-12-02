@@ -9,7 +9,8 @@
 - [`../PLAN.md`](../PLAN.md) — C++20/WASM 統合エンジン設計・運用方針
 - [`../PROGRESS.md`](../PROGRESS.md) — 現在の開発進捗・到達ステータス
 - [`../RESEARCH.md`](../RESEARCH.md) — Freestanding C++20/WASM 採用根拠と技術調査
-- [`../AGENTS.md`](../AGENTS.md) / [`../CLAUDE.md`](../CLAUDE.md) / [`../GEMINI.md`](../GEMINI.md) — エージェント運用・低トークンテスト実行ガイド
+- [`../GEMINI.md`](../GEMINI.md) — エージェント運用・低トークンテスト実行ガイド
+- [`lanes/bainary-test-remediation-prompts.md`](lanes/bainary-test-remediation-prompts.md) — bainary-test 起点の並列修正レーン・実行プロンプト集
 
 ## アーキテクチャ・能力真実性
 
