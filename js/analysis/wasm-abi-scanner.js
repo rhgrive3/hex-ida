@@ -2,6 +2,7 @@
  * ARM64 ABI argument, return-type, and stack-frame inference engine.
  * WASM-accelerated via `hex_infer_arm64_abi` with 1:1 parity JS fallback.
  */
+import { tryEnsureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import {
@@ -119,11 +120,7 @@ function allocWasmBuffers(ex, codeLen) {
     const outPtr = ((inPtr + codeLen + 7) & ~7) >>> 0;
     const needed = outPtr + OUT_STRUCT_BYTES;
     if (needed > ex.memory.buffer.byteLength) {
-      const diff = needed - ex.memory.buffer.byteLength;
-      const pages = Math.ceil(diff / 65536);
-      try {
-        ex.memory.grow(pages);
-      } catch {
+      if (!tryEnsureWasmMemoryCapacity(ex.memory, needed, 'wasm-abi-scanner')) {
         return null;
       }
     }
