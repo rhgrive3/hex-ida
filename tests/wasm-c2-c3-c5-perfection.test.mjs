@@ -232,6 +232,45 @@ test('Lane 1: hex_s_<hash> *s_X & s_X_1 omit (uintptr_t) for 64-bit int/non-fn p
       code: `#include <stdint.h>\ntypedef uint64_t uint64;\n${negText}`,
     });
   }
+
+  // Positive & Negative: DWARF struct pointer local retyped by rewriteDwarfStructs:
+  // `v1 = (uintptr_t)malloc(8);` strips `(uintptr_t)` -> `v1 = malloc(8);` (fixes heap_struct C11 -Werror=int-conversion),
+  // whereas compound RHS `v2 = (uintptr_t)malloc(8) + offset_fn(1);` MUST preserve `(uintptr_t)` (balanced paren check).
+  const dwarfAllocLines = [
+    'int lane1_dwarf_alloc(int x)',
+    '{',
+    '    uint64 v1;',
+    '    uint64 v2;',
+    '    v1 = (uintptr_t)malloc(8);',
+    '    v2 = (uintptr_t)malloc(8) + offset_fn(1);',
+    '    *(int32_t *)((uintptr_t)v1 + 0) = x;',
+    '    *(int32_t *)((uintptr_t)v1 + 4) = x;',
+    '    *(int32_t *)((uintptr_t)v2 + 0) = x;',
+    '    *(int32_t *)((uintptr_t)v2 + 4) = x;',
+    '    return *(int32_t *)((uintptr_t)v1 + 0) + *(int32_t *)((uintptr_t)v2 + 4);',
+    '}',
+  ];
+  const dwarfTypes = new Map([
+    ['Point', {
+      kind: 'struct',
+      name: 'Point',
+      size: 8,
+      fields: [
+        { name: 'x', offset: 0, size: 4, type: 'int32_t' },
+        { name: 'y', offset: 4, size: 4, type: 'int32_t' },
+      ],
+    }],
+  ]);
+  const dwarfAllocRes = rewritePointers(makePtrRecs(dwarfAllocLines), {
+    _engine: 'js',
+    reexecutable: true,
+    dwarfTypes,
+  });
+  assert.ok(Array.isArray(dwarfAllocRes), 'expected DWARF struct rewrite for allocator test');
+  const dwarfAllocText = fmtPtrRecs(dwarfAllocRes);
+  assert.match(dwarfAllocText, /\bv1 = malloc\(8\);/, 'direct allocator assignment must strip (uintptr_t)');
+  assert.doesNotMatch(dwarfAllocText, /\bv1 = \(uintptr_t\)malloc\(8\);/, 'direct allocator assignment must not keep (uintptr_t)');
+  assert.match(dwarfAllocText, /\bv2 = \(uintptr_t\)malloc\(8\) \+ offset_fn\(1\);/, 'compound RHS after malloc() must preserve (uintptr_t)');
 });
 
 // ---------------------------------------------------------------------------
@@ -429,6 +468,27 @@ test('Lane 4 & 5: zero-read DCE in loops, single-stmt DCE, post-tidy DCE, (ident
     label: 'lane45_neg',
     code: `#include <stdint.h>\n${negText}`,
   });
+
+  // Positive (C++/JS 1:1 parity): inline `{ ...; t4 = __hex_u32_to_f32(__acc); }` block does NOT
+  // falsely mark `t4` as read, so zero-read FP shadow stores inside the loop are eliminated.
+  const neonBlockLines = [
+    'uint32_t lane45_inline_neon_dce(uint32_t n)',
+    '{',
+    '    uint32_t i = 0;',
+    '    uint32_t t5 = 0;',
+    '    double t4 = 0.0;',
+    '    do {',
+    '        t5 = t5 + i;',
+    '        t4 = __hex_u32_to_f32(t5);',
+    '        i = i + 1;',
+    '    } while (i < n);',
+    '    { uint32_t __acc = __hex_vaddv(t5, 4, 32); t5 = __acc; t4 = __hex_u32_to_f32(__acc); }',
+    '    return t5;',
+    '}',
+  ];
+  const neonStyled = assertStyleParity('lane45_inline_neon_dce', neonBlockLines, { reexecutable: true });
+  const neonText = neonStyled.lines.join('\n');
+  assert.doesNotMatch(neonText, /^\s*t4 = __hex_u32_to_f32\(t5\);$/m, 'dead FP shadow store in loop must be eliminated despite inline block write');
 });
 
 // ---------------------------------------------------------------------------

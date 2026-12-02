@@ -2489,6 +2489,16 @@ struct OptState {
             int32_t depth = 0;
             while (pos < inner.n) {
               char ch = inner.p[pos];
+              if (ch == '"' || ch == '\'') {
+                char q = ch;
+                ++pos;
+                while (pos < inner.n) {
+                  if (inner.p[pos] == '\\' && pos + 1u < inner.n) { pos += 2u; continue; }
+                  if (inner.p[pos] == q) { ++pos; break; }
+                  ++pos;
+                }
+                continue;
+              }
               if (ch == '(' || ch == '[') ++depth;
               else if ((ch == ')' || ch == ']') && depth > 0) --depth;
               else if (ch == ';' && depth == 0) { ++pos; break; }

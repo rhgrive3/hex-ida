@@ -2642,9 +2642,12 @@ function rewriteDwarfStructs(recs, options = {}) {
     const code = outRecs[idx].code;
     const am = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*\(\s*(?:uintptr_t|intptr_t)\s*\)\s*((?:malloc|calloc|realloc|aligned_alloc)\s*\([\s\S]+\));\s*$/.exec(code);
     if (!am) continue;
+    const callExpr = am[2];
+    const lp = callExpr.indexOf('(');
+    if (lp < 0 || matchParen(callExpr, lp) !== callExpr.length - 1) continue;
     const svInfo = structVars.get(am[1]);
     if (svInfo && !svInfo.isValue && !inferredParamAliases.has(am[1])) {
-      setCode(idx, `${am[1]} = ${am[2]};`);
+      setCode(idx, `${am[1]} = ${callExpr};`);
     }
   }
 

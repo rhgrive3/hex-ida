@@ -242,6 +242,16 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
           let depth = 0;
           while (pos < inner.length) {
             const ch = inner[pos];
+            if (ch === '"' || ch === "'") {
+              const q = ch;
+              pos++;
+              while (pos < inner.length) {
+                if (inner[pos] === '\\' && pos + 1 < inner.length) { pos += 2; continue; }
+                if (inner[pos] === q) { pos++; break; }
+                pos++;
+              }
+              continue;
+            }
             if (ch === '(' || ch === '[') depth++;
             else if ((ch === ')' || ch === ']') && depth > 0) depth--;
             else if (ch === ';' && depth === 0) { pos++; break; }

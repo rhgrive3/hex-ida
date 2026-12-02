@@ -42,6 +42,10 @@
 #include "decompiler/arm64_ptr_array_pass.hpp"
 #include "decompiler/passes/arm64_general_emit.hpp"
 
+namespace hex::decompiler::passes {
+void set_general_scratch_arena(hex::Arena* scratch);
+}
+
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -586,12 +590,16 @@ void test_lane4_and_lane5_style_core() {
 // ===========================================================================
 void test_lane7_arm64_general_tail_call_epilogue() {
   static uint8_t emit_buf[262144];
+  static uint8_t scratch_buf[262144];
+  hex::Arena work_arena;
 
   // Positive: escaped stack frame + conditional epilogue with `sp = sp + 48` + external tail branch `b +0x100`
   // must emit `sp = sp + 48;` on its own line inside a multi-line block (hitting try_rule5)
   {
     hex::Arena arena;
     arena.init_fixed(emit_buf, sizeof(emit_buf));
+    work_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+    hex::decompiler::passes::set_general_scratch_arena(&work_arena);
     const uint32_t words[] = {
         0xD100C3FFu,  // [0] sub sp, sp, #48
         0xA9027BFDu,  // [1] stp x29, x30, [sp, #32]
@@ -626,6 +634,8 @@ void test_lane7_arm64_general_tail_call_epilogue() {
   {
     hex::Arena arena;
     arena.init_fixed(emit_buf, sizeof(emit_buf));
+    work_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+    hex::decompiler::passes::set_general_scratch_arena(&work_arena);
     const uint32_t words[] = {
         0xD100C3FFu,  // [0] sub sp, sp, #48
         0xA9027BFDu,  // [1] stp x29, x30, [sp, #32]
@@ -653,6 +663,7 @@ void test_lane7_arm64_general_tail_call_epilogue() {
     assert(contains_buf(txt, len, "__hex_stack_frame"));
     assert(contains_buf(txt, len, "sp = sp + 48; return x0; }"));
   }
+  hex::decompiler::passes::set_general_scratch_arena(nullptr);
 }
 
 // ===========================================================================
