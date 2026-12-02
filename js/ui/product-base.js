@@ -345,8 +345,8 @@ export function openAddressTarget(app, router, rawAddr, { preferTab } = {}) {
   if (isExec && isFunctionStart(app, big)) {
     const verified = app?.validatedFunctionRange?.(big);
     if (!verified || verified.ok) {
-      const tab = preferTab || app?.uiResume?.lastFunctionTab || 'overview';
-      const safeTab = FUNCTION_TABS.some((t) => t.id === tab) ? tab : 'overview';
+      const tab = preferTab || app?.uiResume?.lastFunctionTab || 'pseudocode';
+      const safeTab = FUNCTION_TABS.some((t) => t.id === tab) ? tab : 'pseudocode';
       return router.navigate('/function/' + big.toString() + '/' + safeTab);
     }
   }

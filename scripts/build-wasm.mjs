@@ -824,6 +824,7 @@ export function invalidateHexEngineInstanceOnTrap() {
   initPromise = null;
 }
 registerWasmTrapObserver(invalidateHexEngineInstanceOnTrap);
+export const recoverHexEngineAfterTrap = invalidateHexEngineInstanceOnTrap;
 
 export function resetHexEngineForTest() {
   initGeneration += 1;
