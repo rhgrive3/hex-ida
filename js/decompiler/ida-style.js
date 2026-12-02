@@ -92,7 +92,7 @@ const DEFAULT_STAGE_HOOKS = Object.freeze({
     let openIdx = res.indexOf(state.openRec);
     if (openIdx < 1) openIdx = res.findIndex((r, idx) => idx >= 1 && r.indent === 0 && r.code === '{');
     if (openIdx < 1) openIdx = 1;
-    if (openIdx > 1 && Array.isArray(state.prelude)) {
+    if (openIdx > 1 && Array.isArray(state.prelude) && state.options?.inferStructs !== false && !state.options?.skipPreludePush) {
       state.prelude.push(...res.slice(0, openIdx - 1));
     }
     state.sigRec.code = res[openIdx - 1].code;
@@ -5237,6 +5237,7 @@ function idaStyleCore(lines, options) {
     const nowAfterTidy = parseSignature(sigRec.code) ?? sig;
     retypePointers(sigRec, live(), [...decls.values()].filter((d) => !d.removed).map((d) => d.rec), nowAfterTidy, true);
   }
+  const prePostSnap = reexecutable ? body.map((r) => `${r.removed ? 1 : 0}:${r.code}`) : null;
   // Post-tidyExpressions polish: fold compound assigns, `v = e; return v;`, and newly dead locals
   if (!reexecutable) {
     const postSig = parseSignature(sigRec.code);
@@ -7448,9 +7449,10 @@ function idaStyleCore(lines, options) {
   }
 
   // C11-safe `(T *)(uintptr_t)expr` reduction, cast cleanup & immediate single-use forward sub (both modes; 1:1 mirror of ida_style_post.cpp run_reexec_safe_polish)
+  let runPostPtrCastCleanupFn = null;
   {
     const curSigPost = parseSignature(sigRec.code);
-    const activeSig = curSigPost ?? sig;
+    let activeSig = curSigPost ?? sig;
     const types = new Map();
     const arrTypes = new Map();
     const arrCounts = new Map();
@@ -7459,6 +7461,7 @@ function idaStyleCore(lines, options) {
     const constVars = new Set();
     const paramVars = new Set();
     const staticVolatileVars = new Set();
+    const ambiguousVars = new Set();
 
     const stripQualPrefix = (t) => String(t ?? '').trim().replace(/^(?:(?:const|volatile|register|static)\s+)+/, '').trim();
     const parseNonnegU64LitPost = (s) => {
@@ -7492,6 +7495,12 @@ function idaStyleCore(lines, options) {
     const isKeywordOrTypeWord = (tok) => (
       /^(?:if|else|for|while|do|switch|case|default|break|continue|return|goto|sizeof|typeof|_Alignof|const|volatile|restrict|static|extern|register|auto|inline|typedef|struct|union|enum|void|char|short|int|long|float|double|signed|unsigned|bool|_Bool|int8_t|uint8_t|int16_t|uint16_t|int32_t|uint32_t|int64_t|uint64_t|intptr_t|uintptr_t|size_t|ssize_t|ptrdiff_t|__int8|__int16|__int32|__int64|uint64|uint32|uint128)$/.test(tok)
     );
+    const tuFnNames = new Set();
+    for (const r0 of recs) {
+      if (!r0 || r0.blank || r0.removed || r0.indent !== 0) continue;
+      const pm = /^\s*(?:static\s+|extern\s+)?(?:[A-Za-z_][A-Za-z0-9_\s*]+?)\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(r0.code);
+      if (pm && !isKeywordOrTypeWord(pm[1])) tuFnNames.add(pm[1]);
+    }
     const collectConstVarsFromSig = (sigCode) => {
       const openP = sigCode.indexOf('(');
       const closeP = openP >= 0 ? matchParen(sigCode, openP) : -1;
@@ -7584,6 +7593,7 @@ function idaStyleCore(lines, options) {
       if (r.kind === 'decl') {
         const d = parseDecl(r.code);
         if (d) {
+          if (types.has(d.name) && normType(types.get(d.name)) !== normType(d.type)) ambiguousVars.add(d.name);
           types.set(d.name, d.type);
           localVars.add(d.name);
           if (/\b(?:static|volatile)\b/.test(r.code)) staticVolatileVars.add(d.name);
@@ -7836,6 +7846,143 @@ function idaStyleCore(lines, options) {
       return s;
     };
 
+    const stripReturnVoidPtrPost = (code) => {
+      if (!code.includes('return') || (!code.includes('(void *)') && !code.includes('(void*)'))) return code;
+      const retT = activeSig?.ret ? normType(activeSig.ret) : '';
+      if (retT !== 'void *' && retT !== 'const void *') return code;
+      const retConst = retT === 'const void *';
+      const rm = /^return\s+\(\s*void\s*\*\s*\)\s*(.+);$/.exec(code.trim());
+      if (!rm) return code;
+      const p = stripAllOuterParens(rm[1]);
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(p) || ambiguousVars.has(p)) return code;
+      if (!retConst && constVars.has(p)) return code;
+      const pt = types.get(p) ?? '';
+      if (!pt || !pt.includes('*') || pt.includes('(*)')) return code;
+      return `return ${p};`;
+    };
+
+    const stripRedundantU32I32CastsPost = (code) => {
+      if (!code.includes('(uint32_t)') && !code.includes('(uint32)') && !code.includes('(unsigned int)') &&
+          !code.includes('(int32_t)') && !code.includes('(int32)') && !code.includes('(int)')) {
+        return code;
+      }
+      const isU32T = (t) => {
+        const q = stripQualPrefix(t);
+        return q === 'uint32_t' || q === 'uint32' || q === 'unsigned int' || q === 'unsigned __int32';
+      };
+      const isI32T = (t) => {
+        const q = stripQualPrefix(t);
+        return q === 'int32_t' || q === 'int32' || q === 'int' || q === 'signed int' || q === '__int32';
+      };
+      let s = code;
+      const ap = parseAssign(s.trim());
+      if (ap && /^[A-Za-z_][A-Za-z0-9_]*$/.test(ap.lhs) && !ambiguousVars.has(ap.lhs)) {
+        const lt = types.get(ap.lhs) ?? '';
+        const lu = isU32T(lt), li = !lu && isI32T(lt);
+        if (lu || li) {
+          const rhs = ap.rhs.trim();
+          if (rhs.length > 5 && rhs[0] === '(') {
+            const cCp = matchParen(rhs, 0);
+            if (cCp > 1 && cCp + 1 < rhs.length) {
+              const cty = rhs.slice(1, cCp).trim();
+              const matchCast = lu
+                ? (cty === 'uint32_t' || cty === 'uint32' || cty === 'unsigned int')
+                : (cty === 'int32_t' || cty === 'int32' || cty === 'int');
+              if (matchCast) {
+                const rest = rhs.slice(cCp + 1).trim();
+                if (rest.length >= 3 && rest[0] === '(' && matchParen(rest, 0) === rest.length - 1) {
+                  const inner = rest.slice(1, -1).trim();
+                  if (inner && !/(?:ULL|LL|<<|[?:,])/.test(inner) && isPureIntRhsForU32AssignPost(inner)) {
+                    s = `${ap.lhs} = ${inner};`;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      let outS = '', any = false, pos = 0;
+      const callStack = [];
+      while (pos < s.length) {
+        if (s[pos] === '"' || s[pos] === "'") {
+          const st = pos, qch = s[pos++];
+          while (pos < s.length) {
+            if (s[pos] === '\\') { pos += 2; continue; }
+            if (s[pos] === qch) { pos++; break; }
+            pos++;
+          }
+          outS += s.slice(st, pos);
+          continue;
+        }
+        if (s[pos] === '(') {
+          let b = pos;
+          while (b > 0 && /\s/.test(s[b - 1])) b--;
+          let fn = '';
+          if (b > 0 && /[A-Za-z0-9_]/.test(s[b - 1])) {
+            let fs = b;
+            while (fs > 0 && /[A-Za-z0-9_]/.test(s[fs - 1])) fs--;
+            const cand = s.slice(fs, b);
+            if (!isKeywordOrTypeWord(cand)) fn = cand;
+          }
+          const inVariadic = callStack.some((f) => f && VARIADIC_POST_FNS.has(f));
+          if (!fn && !inVariadic) {
+            const cp = matchParen(s, pos);
+            if (cp > pos + 1) {
+              const cty = s.slice(pos + 1, cp).trim();
+              const castIsU = cty === 'uint32_t' || cty === 'uint32' || cty === 'unsigned int';
+              const castIsI = !castIsU && (cty === 'int32_t' || cty === 'int32' || cty === 'int');
+              if (castIsU || castIsI) {
+                let prev = pos - 1;
+                while (prev >= 0 && /\s/.test(s[prev])) prev--;
+                let badPrev = false;
+                if (prev >= 0) {
+                  const pc = s[prev];
+                  if (pc === '*' || pc === '&' || /[A-Za-z0-9_]/.test(pc)) badPrev = true;
+                  let sp = prev;
+                  if (pc === '(') { sp--; while (sp >= 0 && /\s/.test(s[sp])) sp--; }
+                  if (sp >= 5 && s.slice(sp - 5, sp + 1) === 'sizeof' && (sp === 5 || !/[A-Za-z0-9_]/.test(s[sp - 6]))) {
+                    badPrev = true;
+                  }
+                }
+                if (!badPrev) {
+                  let q = cp + 1;
+                  while (q < s.length && /\s/.test(s[q])) q++;
+                  if (q < s.length && /[A-Za-z_]/.test(s[q])) {
+                    const ns = q;
+                    while (q < s.length && /[A-Za-z0-9_]/.test(s[q])) q++;
+                    const ident = s.slice(ns, q);
+                    let aft = q;
+                    while (aft < s.length && /\s/.test(s[aft])) aft++;
+                    const badAft = aft < s.length && (
+                      s[aft] === '(' || s[aft] === '[' || s[aft] === '.' ||
+                      s.slice(aft, aft + 2) === '->' || s.slice(aft, aft + 2) === '++' ||
+                      s.slice(aft, aft + 2) === '--' || s.slice(aft, aft + 2) === '<<' ||
+                      s.slice(aft, aft + 2) === '>>'
+                    );
+                    const vt = !ambiguousVars.has(ident) ? (types.get(ident) ?? '') : '';
+                    const sameExact = (castIsU && isU32T(vt)) || (castIsI && isI32T(vt));
+                    if (!badAft && sameExact) {
+                      outS += ident;
+                      pos = q;
+                      any = true;
+                      continue;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          callStack.push(fn);
+          outS += '(';
+          pos++;
+          continue;
+        }
+        if (s[pos] === ')' && callStack.length > 0) callStack.pop();
+        outS += s[pos++];
+      }
+      return any ? outS : s;
+    };
+
     const stripRedundantI32VarCastPost = (code) => {
       if (!code.includes('(int32_t)') && !code.includes('(int)')) return code;
       let outS = '';
@@ -8018,11 +8165,66 @@ function idaStyleCore(lines, options) {
         }
         return false;
       };
+      const matchFnPtrCastEnd = (pre) => {
+        let end = pre.length;
+        while (end > 0 && /\s/.test(pre[end - 1])) end--;
+        if (end < 8 || pre[end - 1] !== ')') return false;
+        let open = end - 1, d = 1;
+        while (open > 0 && d > 0) {
+          open--;
+          if (pre[open] === ')') d++;
+          else if (pre[open] === '(') d--;
+        }
+        if (d !== 0) return false;
+        let bef = open;
+        while (bef > 0 && /\s/.test(pre[bef - 1])) bef--;
+        if (bef > 0 && (/[A-Za-z0-9_)\].]/.test(pre[bef - 1]) || pre.slice(bef - 2, bef) === '->')) return false;
+        const inner = pre.slice(open + 1, end - 1);
+        if (/[;={}]/.test(inner)) return false;
+        return /\(\s*\*\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*\)\s*\(/.test(inner);
+      };
+      const isSafeFnPtrOperand = (raw) => {
+        const inner = stripOuterParensLocal(raw);
+        if (!inner) return false;
+        if (/^(?:0[uUlL]*|NULL)$/.test(inner)) return true;
+        const am = /^&\s*([A-Za-z_][A-Za-z0-9_]*)$/.exec(inner);
+        if (am) {
+          const fn = am[1];
+          if (/^(?:global_|g_|stack_buf)/.test(fn)) return false;
+          if (types.has(fn) || arrTypes.has(fn) || floats.has(fn)) return false;
+          return /^sub_[0-9A-Fa-f]+$/.test(fn) || tuFnNames.has(fn);
+        }
+        return false;
+      };
       let outS = '';
       let changed = false;
       let i = 0;
       while (i < code.length) {
-        if (code.startsWith('(uintptr_t)', i) && /\(\s*(?:(?:const|volatile|restrict)\s+)*(?:(?:struct|union|enum)\s+)?[A-Za-z_][A-Za-z0-9_\s]*\*\s*(?:(?:const|volatile|restrict)\s*)*\)\s*$/.test(outS)) {
+        const isObjPtrCast = /\(\s*(?:(?:const|volatile|restrict)\s+)*(?:(?:struct|union|enum)\s+)?[A-Za-z_][A-Za-z0-9_\s]*\*\s*(?:(?:const|volatile|restrict)\s*)*\)\s*$/.test(outS);
+        const isFnPtrCast = !isObjPtrCast && matchFnPtrCastEnd(outS);
+        if (code.startsWith('(uintptr_t)', i) && (isObjPtrCast || isFnPtrCast)) {
+          if (isFnPtrCast) {
+            let p = i + 11;
+            while (p < code.length && /\s/.test(code[p])) p++;
+            let canStripFn = false;
+            if (p < code.length && code[p] === '(') {
+              const cp = matchParen(code, p);
+              if (cp > p && !hasPostfixOrArithAfter(code, cp + 1) && isSafeFnPtrOperand(code.slice(p + 1, cp))) canStripFn = true;
+            } else if (p < code.length && code[p] === '&' && code[p + 1] !== '&') {
+              const am = /^&\s*[A-Za-z_][A-Za-z0-9_]*/.exec(code.slice(p));
+              if (am && !hasPostfixOrArithAfter(code, p + am[0].length) && isSafeFnPtrOperand(am[0])) canStripFn = true;
+            } else if (p < code.length && (code[p] === '0' || code.startsWith('NULL', p))) {
+              const lm = /^(?:0[uUlL]*|NULL)\b/.exec(code.slice(p));
+              if (lm && !hasPostfixOrArithAfter(code, p + lm[0].length)) canStripFn = true;
+            }
+            if (canStripFn) {
+              i = p;
+              changed = true;
+              continue;
+            }
+            outS += code[i++];
+            continue;
+          }
           let p = i + 11;
           while (p < code.length && /\s/.test(code[p])) p++;
           let canStrip = false;
@@ -8662,6 +8864,14 @@ function idaStyleCore(lines, options) {
       }
       if (r.code.includes('(void *)') || r.code.includes('(void*)')) {
         const next = stripReexecCallVoidPtrPost(r.code);
+        if (next !== r.code) r.code = next;
+      }
+      if (r.code.includes('return') && (r.code.includes('(void *)') || r.code.includes('(void*)'))) {
+        const next = stripReturnVoidPtrPost(r.code);
+        if (next !== r.code) r.code = next;
+      }
+      if (r.code.includes('(uint32_t)') || r.code.includes('(uint32)') || r.code.includes('(int32_t)') || r.code.includes('(int)')) {
+        const next = stripRedundantU32I32CastsPost(r.code);
         if (next !== r.code) r.code = next;
       }
       if (r.code.includes('(int32_t)') || r.code.includes('(int)')) {
@@ -9365,31 +9575,46 @@ function idaStyleCore(lines, options) {
           if (d?.name) staticVolatile26.add(d.name);
         }
       }
-      for (let i = 0; i < body.length; i++) {
-        const r = body[i];
-        if (r.removed || r.blank || r.kind === 'decl') continue;
-        const tr = r.code.trim();
-        if (!tr.includes('(uintptr_t)')) continue;
-        if (tr.includes('{') || tr.includes('}') || LABEL_RE.test(tr) || /^(?:case\b|default\s*:)/.test(tr)) continue;
-        const ap = parseAssign(tr);
-        if (!ap) continue;
-        const v = ap.lhs;
-        if (!localVars.has(v) || paramVars26.has(v) || staticVolatile26.has(v) || addrTaken.has(v)) continue;
-        if (v.startsWith('global_') || v.startsWith('g_') || v === 'sp' || v.startsWith('__')) continue;
-        const um = /^\(\s*uintptr_t\s*\)\s*(.+)$/.exec(ap.rhs.trim());
-        if (!um) continue;
+      const isDeadConstAddrRhs = (r, rhsStr) => {
+        const um = /^\(\s*uintptr_t\s*\)\s*(.+)$/.exec(String(rhsStr ?? '').trim());
+        if (!um) return false;
         const rest = um[1].trim();
-        let isDeadConstAddr = false;
         const hm = /^__hexlit(\d+)__$/.exec(rest);
         if (hm) {
           const litIdx = Number(hm[1]);
-          if (Array.isArray(r.lits) && litIdx < r.lits.length && String(r.lits[litIdx] ?? '').startsWith('"')) {
-            isDeadConstAddr = true;
-          }
-        } else if (/^&\s*global_[0-9A-Fa-f]+$/.test(rest)) {
-          isDeadConstAddr = true;
+          return Array.isArray(r.lits) && litIdx < r.lits.length && String(r.lits[litIdx] ?? '').startsWith('"');
         }
-        if (!isDeadConstAddr) continue;
+        return /^&\s*global_[0-9A-Fa-f]+$/.test(rest);
+      };
+      for (let i = 0; i < body.length; i++) {
+        const r = body[i];
+        if (r.removed || r.blank) continue;
+        const tr = r.code.trim();
+        if (!tr.includes('(uintptr_t)') || /^for\b/.test(tr)) continue;
+        if (tr.includes('{') || tr.includes('}') || LABEL_RE.test(tr) || /^(?:case\b|default\s*:)/.test(tr)) continue;
+
+        let v = '';
+        let isDeclInit = false;
+        let declHead = '';
+        let declTailCmt = '';
+        const pd26 = (r.kind === 'decl' || (!tr.includes(',') && parseDecl(tr) != null));
+        if (pd26) {
+          if (r.indent !== bodyIndent || tr.includes(',') || /\b(?:const|static|volatile)\b/.test(tr)) continue;
+          const dm = /^(.+?\b([A-Za-z_][A-Za-z0-9_]*))\s*=\s*([^;]+);(\s*(?:\/\/.*)?)?$/.exec(tr);
+          if (!dm) continue;
+          v = dm[2];
+          if (!isDeadConstAddrRhs(r, dm[3])) continue;
+          isDeclInit = true;
+          declHead = dm[1].trimEnd();
+          declTailCmt = dm[4] ?? '';
+        } else {
+          const ap = parseAssign(tr);
+          if (!ap) continue;
+          v = ap.lhs;
+          if (!isDeadConstAddrRhs(r, ap.rhs)) continue;
+        }
+        if (!localVars.has(v) || paramVars26.has(v) || staticVolatile26.has(v) || addrTaken.has(v)) continue;
+        if (v.startsWith('global_') || v.startsWith('g_') || v === 'sp' || v.startsWith('__')) continue;
 
         let prevLive = null;
         for (let pi = i - 1; pi >= 0; pi--) {
@@ -9411,8 +9636,24 @@ function idaStyleCore(lines, options) {
           if (nr.removed || nr.blank) continue;
           if (nr.indent !== r.indent) break;
           const nt = nr.code.trim();
+          if (nr.kind === 'decl') {
+            if (countIdent(nt, v) > 0) break;
+            continue;
+          }
+          if (/^for\s*\(/.test(nt)) {
+            const lp = nt.indexOf('(');
+            const semi = nt.indexOf(';', lp + 1);
+            if (semi > lp + 1) {
+              const initClause = nt.slice(lp + 1, semi).trim();
+              if (!initClause.includes(',') && !initClause.includes('++') && !initClause.includes('--') && !parseDecl(initClause + ';')) {
+                const fap = parseAssign(initClause + ';');
+                if (fap && fap.lhs === v && countIdent(fap.rhs, v) === 0) dead = true;
+              }
+            }
+            break;
+          }
           if (nt.includes('{') || nt.includes('}') || LABEL_RE.test(nt) ||
-              /^(?:case|default|if|else|for|while|do|switch|goto|return|break|continue)\b/.test(nt)) {
+              /^(?:case|default|if|else|while|do|switch|goto|return|break|continue|try|catch|__try|__except|__finally|setjmp|longjmp)\b/.test(nt)) {
             break;
           }
           const nap = parseAssign(nt);
@@ -9424,7 +9665,10 @@ function idaStyleCore(lines, options) {
           }
           if (countIdent(nt, v) > 0) break;
         }
-        if (dead) r.removed = true;
+        if (dead) {
+          if (isDeclInit) r.code = `${declHead};${declTailCmt}`;
+          else r.removed = true;
+        }
       }
     }
 
@@ -10195,7 +10439,7 @@ function idaStyleCore(lines, options) {
       }
     }
     // 3b. Strip redundant (uint64_t)/(uint64) in `uint64_t x = (uint64_t)<ident_or_bool>;` and `(uint64_t)(u64_a op u64_b)`
-    {
+    const runRedundantU64CastsPost = () => {
       const { varTypes, ambiguous } = collectVarTypes();
       const isU64ExactType = (ty) => /^(?:(?:const|register)\s+)*(?:uint64|uint64_t)$/.test(String(ty ?? '').trim());
       const isScalarIntOrBool = (ty) => {
@@ -10394,7 +10638,8 @@ function idaStyleCore(lines, options) {
         }
         if (anyRep) r.code = outS + s.slice(copied);
       }
-    }
+    };
+    runRedundantU64CastsPost();
 
     // 4. uint64 parameter 32-bit local shadow (reexecutable mode)
     if (reexecutable) {
@@ -10530,6 +10775,126 @@ function idaStyleCore(lines, options) {
           lits: [],
         });
         insBi++;
+      }
+    }
+    runPostPtrCastCleanupFn = (cleanSig) => {
+      activeSig = cleanSig ?? activeSig;
+      types.clear();
+      arrTypes.clear();
+      arrCounts.clear();
+      floats.clear();
+      for (const fn of renamedFloatNames) floats.add(fn);
+      localVars.clear();
+      constVars.clear();
+      paramVars.clear();
+      staticVolatileVars.clear();
+      ambiguousVars.clear();
+      collectConstVarsFromSig(sigRec.code);
+      if (activeSig?.params) {
+        for (const [k, v] of activeSig.params) {
+          types.set(k, v);
+          localVars.add(k);
+          paramVars.add(k);
+          if (FLOAT_TYPES.has(v)) floats.add(k);
+          if (isConstQualified(v)) constVars.add(k);
+        }
+      }
+      for (let i = 0; i < body.length; i++) {
+        const r = body[i];
+        if (r.removed || r.blank) continue;
+        if (r.kind === 'decl') {
+          const d = parseDecl(r.code);
+          if (d) {
+            if (types.has(d.name) && normType(types.get(d.name)) !== normType(d.type)) ambiguousVars.add(d.name);
+            types.set(d.name, d.type);
+            localVars.add(d.name);
+            if (/\b(?:static|volatile)\b/.test(r.code)) staticVolatileVars.add(d.name);
+            if (FLOAT_TYPES.has(d.type)) floats.add(d.name);
+            if (isConstQualified(d.type)) constVars.add(d.name);
+            continue;
+          }
+        }
+        const arrDeclCode = r.code.trim().replace(/^_Alignas\(\s*\d+\s*\)\s+/, '');
+        const am = /^([A-Za-z_][A-Za-z0-9_\s]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[([^\]]+)\]\s*(?:=[^;]*)?;/.exec(arrDeclCode);
+        if (am && !/^(?:return|goto|if|while|for|switch|else|do|break|continue|case|default)\b/.test(am[1].trim())) {
+          arrTypes.set(am[2], normType(am[1].trim()));
+          if (isConstQualified(am[1])) constVars.add(am[2]);
+          const cntVal = parseNonnegU64LitPost(am[3].trim());
+          if (cntVal !== null && cntVal > 0n) arrCounts.set(am[2], cntVal);
+          continue;
+        }
+        collectDeclLineTypesPost(r.code);
+      }
+      for (let i = 0; i < body.length; i++) {
+        const r = body[i];
+        if (r.removed || r.blank || r.kind === 'decl') continue;
+        if (r.code.includes('(uintptr_t)')) {
+          const next = stripPtrCastUintptrPost(r.code);
+          if (next !== r.code) r.code = next;
+        }
+      }
+      runRedundantU64CastsPost();
+      for (let i = 0; i < body.length; i++) {
+        const r = body[i];
+        if (r.removed || r.blank || r.kind === 'decl') continue;
+        if (r.code.includes('(uint32_t)') || r.code.includes('(uint32)') || r.code.includes('(unsigned int)') ||
+            r.code.includes('(int32_t)') || r.code.includes('(int32)') || r.code.includes('(int)')) {
+          const next = stripRedundantU32I32CastsPost(r.code);
+          if (next !== r.code) r.code = next;
+        }
+        if (r.code.includes('(void *)') || r.code.includes('(void*)')) {
+          let next = stripReexecCallVoidPtrPost(r.code);
+          if (next !== r.code) r.code = next;
+          next = stripReturnVoidPtrPost(r.code);
+          if (next !== r.code) r.code = next;
+        }
+      }
+    };
+  }
+
+  // Round 13 Item 1: If post_tidy modified body in reexecutable mode, re-run rewritePointers once (inferStructs: false) + runPostPtrCastCleanup
+  if (reexecutable && prePostSnap && body.length <= 1500 && !overBudget()) {
+    let postTidyModified = body.length !== prePostSnap.length;
+    if (!postTidyModified) {
+      for (let i = 0; i < body.length; i++) {
+        if (`${body[i].removed ? 1 : 0}:${body[i].code}` !== prePostSnap[i]) {
+          postTidyModified = true;
+          break;
+        }
+      }
+    }
+    if (postTidyModified) {
+      const nowSigPost = parseSignature(sigRec.code) ?? sig;
+      const ptrRes2 = runStageHook(options, 'rewritePointers', {
+        recs: live(),
+        declRecs: [...decls.values()].filter((d) => !d.removed).map((d) => d.rec),
+        sig: nowSigPost,
+        sigRec,
+        prelude,
+        openRec: recs[open],
+        closeRec: recs[close],
+        bodyIndent,
+        options: {
+          ...options,
+          reexecutable,
+          inferStructs: false,
+          skipPreludePush: true,
+          ...(dwarfStackVars ? { dwarfStackVars } : {}),
+        },
+        makeRec,
+      }, null);
+      if (Array.isArray(ptrRes2) && ptrRes2.length > 0) {
+        body = ptrRes2;
+        declRecs.clear();
+        for (const r of body) {
+          if (!r.blank && !r.removed && r.indent === bodyIndent && (r.kind === 'decl' || parseDecl(r.code) != null) && !/^return\b/.test(r.code)) {
+            declRecs.add(r);
+          }
+        }
+        const reparsedSig2 = parseSignature(sigRec.code);
+        if (reparsedSig2) sig = reparsedSig2;
+
+        if (runPostPtrCastCleanupFn) runPostPtrCastCleanupFn(parseSignature(sigRec.code) ?? sig);
       }
     }
   }

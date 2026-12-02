@@ -908,7 +908,8 @@ bool call_stage_expr_tidy(StyleCtx& ctx, StyleRec& sig_rec, const StyleRec& open
 }
 
 bool call_stage_pointers_rewrite(StyleCtx& ctx, StyleRec& sig_rec, const StyleRec& open_rec,
-                                 const StyleRec& close_rec, AVec<StyleRec>& body) {
+                                 const StyleRec& close_rec, AVec<StyleRec>& body,
+                                 bool allow_infer_structs) {
   if (ctx.oom || body.len == 0u) return false;
   VolatileArena& a = ctx.a;
   const uint32_t slot_cap = hex_type_arena_slot_cap(a.slot_id);
@@ -917,7 +918,7 @@ bool call_stage_pointers_rewrite(StyleCtx& ctx, StyleRec& sig_rec, const StyleRe
   auto skip_on_oom = [&]() -> bool {
     a.rewind(arena_mark);
     hex_type_arena_reset_slot(HEX_ARENA_SLOT_VOLATILE_A);
-    if (ctx.out_typedef_len) *ctx.out_typedef_len = 0u;
+    if (allow_infer_structs && ctx.out_typedef_len) *ctx.out_typedef_len = 0u;
     return false;
   };
 
@@ -978,7 +979,7 @@ bool call_stage_pointers_rewrite(StyleCtx& ctx, StyleRec& sig_rec, const StyleRe
 
   uint32_t ptr_flags = HEX_PTR_OPT_FALLBACK_STRUCT;
   if (ctx.reexecutable()) ptr_flags |= HEX_PTR_OPT_REEXECUTABLE;
-  if (ctx.opt_infer_structs()) ptr_flags |= HEX_PTR_OPT_INFER_STRUCTS;
+  if (allow_infer_structs && ctx.opt_infer_structs()) ptr_flags |= HEX_PTR_OPT_INFER_STRUCTS;
 
   HexPtrRewriteArgs pa{};
   pa.text_buf = text_buf.data ? text_buf.data : "";
@@ -998,9 +999,9 @@ bool call_stage_pointers_rewrite(StyleCtx& ctx, StyleRec& sig_rec, const StyleRe
   pa.out_str_cap = str_cap;
   pa.out_edit_count = &edit_count;
   pa.out_str_len = &str_len;
-  pa.out_typedef_buf = ctx.out_typedef_buf;
-  pa.out_typedef_cap = ctx.out_typedef_cap;
-  pa.out_typedef_len = ctx.out_typedef_len;
+  pa.out_typedef_buf = allow_infer_structs ? ctx.out_typedef_buf : nullptr;
+  pa.out_typedef_cap = allow_infer_structs ? ctx.out_typedef_cap : 0u;
+  pa.out_typedef_len = allow_infer_structs ? ctx.out_typedef_len : nullptr;
 
   int32_t rc = hex_pointers_rewrite(&pa);
   if (rc == 0) {
@@ -1847,8 +1848,47 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
     }
 
     // 9. Post-tidy polish (forward subst, copy prop, final cast polish, while(1) rewrite)
+    AVec<Str> pre_post_codes{};
+    AVec<uint8_t> pre_post_flags{};
+    if (ctx.reexecutable() && body.len <= 1500u && !ctx.over_budget(body.len)) {
+      if (!pre_post_codes.reserve(arena, body.len) || !pre_post_flags.reserve(arena, body.len)) {
+        return -HEX_ERR_OOM;
+      }
+      for (uint32_t bi = 0u; bi < body.len; ++bi) {
+        pre_post_codes.push(arena, body[bi].code);
+        pre_post_flags.push(arena, body[bi].flags);
+      }
+    }
     run_post_tidy_polish(ctx, all_input_recs, sig_rec, sig, body, renamed_float_names);
     if (ctx.check_oom()) return -HEX_ERR_OOM;
+
+    // 9a. Round 13: Re-run rewritePointers (infer_structs disabled, typedefs preserved) + post-ptr cast cleanup
+    if (ctx.reexecutable() && pre_post_codes.len > 0u && body.len <= 1500u && !ctx.over_budget(body.len)) {
+      bool post_tidy_changed = (body.len != pre_post_codes.len);
+      if (!post_tidy_changed) {
+        for (uint32_t bi = 0u; bi < body.len; ++bi) {
+          if (body[bi].flags != pre_post_flags[bi] || !body[bi].code.eq(pre_post_codes[bi])) {
+            post_tidy_changed = true;
+            break;
+          }
+        }
+      }
+      if (post_tidy_changed) {
+        if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
+                                   all_input_recs, sig, renamed_float_names)) {
+          return -HEX_ERR_OOM;
+        }
+        bool ptr2_changed = call_stage_pointers_rewrite(ctx, sig_rec, open_rec, close_rec, body, false);
+        if (ctx.check_oom()) return -HEX_ERR_OOM;
+        if (ptr2_changed) {
+          SigInfo reparsed = parse_signature(arena, sig_rec.code);
+          if (ctx.check_oom()) return -HEX_ERR_OOM;
+          if (reparsed.valid) sig = reparsed;
+          run_post_ptr_cast_cleanup(ctx, all_input_recs, sig_rec, sig, body, renamed_float_names);
+          if (ctx.check_oom()) return -HEX_ERR_OOM;
+        }
+      }
+    }
 
     // 9b. P5-3 NEON 0-clear / uniform-byte constant store coalescing & P5-1 final paren cleanup
     if (!ctx.over_budget(body.len)) {

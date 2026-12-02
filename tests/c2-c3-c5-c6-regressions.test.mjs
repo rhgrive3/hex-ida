@@ -713,3 +713,101 @@ test('r12/c3: (void *)((uintptr_t)&g) strips (uintptr_t) and preserves arithmeti
   assert.doesNotMatch(code, /\(uintptr_t\)/, 'redundant (uintptr_t) in (void *)((uintptr_t)&global_2000) should be stripped');
   assertCompilesC11(code, 'r12-void-uptr-global');
 });
+
+test('r13/c3: post-tidy pointer re-promotion cleans casts after forward substitution (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef uint64_t uint64;',
+    'uint64 post_ptr_sum(uint64 a0, uint64 a1)',
+    '{',
+    '    uint64 t0 = a0;',
+    '    uint64 v0 = *(uint32_t *)((uintptr_t)(t0) + (a1 << 2));',
+    '    return v0;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r13-post-ptr-repromote');
+  assert.doesNotMatch(code, /\(uintptr_t\)/, 'post-tidy pointer re-promotion should eliminate (uintptr_t)');
+  assertCompilesC11(code, 'r13-post-ptr-repromote');
+});
+
+test('r13/c3: strict fn-ptr (uintptr_t) elision strips safe &sub_XXXX and 0/NULL (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef uint64_t uint64;',
+    'extern int sub_1000(int x);',
+    'extern void take_cb(int (*cb)(int), void (*cb2)(void));',
+    'void fnptr_cast_elide(void)',
+    '{',
+    '    take_cb((int (*)(int))(uintptr_t)&sub_1000, (void (*)(void))(uintptr_t)0);',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r13-fnptr-uptr');
+  assert.doesNotMatch(code, /\(uintptr_t\)/, 'safe fn-ptr (uintptr_t)&sub_1000 and (uintptr_t)0 should be stripped');
+  assertCompilesC11(code, 'r13-fnptr-uptr');
+});
+
+test('r13/c3: Step 2.6 decl-init dead (uintptr_t)&global_XXXX and for-init overwrite (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef uint64_t uint64;',
+    'static uint64 global_3000 = 0;',
+    'uint64 step26_decl_and_for(uint64 n)',
+    '{',
+    '    uint64 x8 = (uintptr_t)&global_3000;',
+    '    int sum = 0;',
+    '    for (x8 = 0; x8 < n; x8 = x8 + 1) {',
+    '        sum = sum + x8;',
+    '    }',
+    '    return sum;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r13-step26-decl-for');
+  assert.doesNotMatch(code, /\(uintptr_t\)&global_3000/, 'dead decl-init (uintptr_t)&global_3000 overwritten by for-init should be stripped');
+  assertCompilesC11(code, 'r13-step26-decl-for');
+});
+
+test('r13/c3: (void *) return cast and same-signedness 32-bit cast elision with safety guards (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'void *ret_void_ptr(uint32_t *p)',
+    '{',
+    '    return (void *)p;',
+    '}',
+    'uint32_t same_sign_u32(uint32_t a, uint32_t b, int32_t c)',
+    '{',
+    '    uint32_t x = (uint32_t)(a + b);',
+    '    int32_t y = (int32_t)c;',
+    '    return (uint32_t)x + (uint32_t)(y + 1);',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r13-void-ret-u32-i32');
+  assert.doesNotMatch(code, /return\s+\(\s*void\s*\*\s*\)\s*p/, 'redundant (void *) on return of uint32_t * should be stripped');
+  assert.doesNotMatch(code, /\(int32_t\)\s*c\b/, 'redundant (int32_t) on int32_t c should be stripped');
+  assertCompilesC11(code, 'r13-void-ret-u32-i32');
+});
+
+test('r13/c3: memcmp/free/memset (void *) elision and negative safety guards (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    '#include <stdlib.h>',
+    '#include <string.h>',
+    'int libc_void_ptr_guards(uint32_t *buf, const char *cs, uint64_t u64_val, uint32_t u32_val)',
+    '{',
+    '    int cmp = memcmp((void *)cs, (void *)buf, 4);',
+    '    memset((void *)buf, 0, 4);',
+    '    free((void *)buf);',
+    '    return cmp + ((int32_t)u32_val < 0 ? 1 : 0) + (int)(u64_val & 1);',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r13-libc-void-neg-guards');
+  assert.doesNotMatch(code, /memcmp\s*\(\s*\(\s*void\s*\*\s*\)/, 'const char * in memcmp((void *)cs, ...) should strip (void *)');
+  assert.doesNotMatch(code, /memset\s*\(\s*\(\s*void\s*\*\s*\)/, 'uint32_t * in memset((void *)buf, ...) should strip (void *)');
+  assert.doesNotMatch(code, /free\s*\(\s*\(\s*void\s*\*\s*\)/, 'uint32_t * in free((void *)buf) should strip (void *)');
+  assert.match(code, /\(int32_t\)\s*u32_val/, 'cross-signedness (int32_t)u32_val must be preserved');
+  assertCompilesC11(code, 'r13-libc-void-neg-guards');
+});
