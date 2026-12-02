@@ -75,7 +75,7 @@ export const CROSS_LANE_ROUTES = Object.freeze({
     "js/narrate.js",
     "js/panels-base.js",
     "js/pinpoint-fields.js",
-    "js/pinpoint-legacy.js",
+    "js/pinpoint/rank-core.js",
     "js/pinpoint.js",
     "scripts/ablate-candidate-representations.mjs",
     "scripts/audit-jev-realgame-gold.mjs",

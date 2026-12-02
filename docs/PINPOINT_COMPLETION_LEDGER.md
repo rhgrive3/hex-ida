@@ -44,3 +44,23 @@ Fixtures verified via `npm run fixtures:large` (exact SHA-256 match):
 | P5 | PENDING | — | — | — | — |
 | P6 | PENDING | — | — | — | — |
 | P7 | PENDING | — | — | — | — |
+
+### P6 / P7 完了記録 (2026-12-02)
+- **P6 (`tools/pinpoint/fit-evidence.mjs` + `js/pinpoint/evidence-table.v2.json`)**:
+  - `corpusSha256`: `70432bf4851617d3fe9b1fd0281f642d5bd7ae0c8b1dce66687ad97460c2cecf` (115 real-binary queries across BattleCats / TsumTsum / YWP)
+  - `tableSha256`: `81dfa183fcd4c3de6ba0e81638f998a13c6451c258083df6357ccff0dbc7001c`
+  - `contentSha256`: `d44134484d8beedde702e89ea38d82d24d76ec5007be39e9cf9775cb8c455484`
+  - `fit-evidence.mjs --check`: PASS; `calibrated: true` active in production via `js/pinpoint/rank-core.js`
+- **P7 (旧実装削除・境界契約・§3.6 7 feature 追記)**:
+  - `js/pinpoint-legacy.js` 削除（0 references）
+  - `js/narrate.js` に v2 証拠コード（`field-name-exact-spelling`, `field-name-exact-normalized`, `storage-consistent`, `access-proven`）および `unverified-rival` / `verification-budget` を追加
+  - `js/pinpoint/rank-core.js` に `kind: 'field'`, `role`, Phase A `budget` 制御を追加
+  - `tests/accuracy-base.mjs` / `tests/accuracy-gate.mjs` / `tests/accuracy-partitions.json` / `tests/accuracy.mjs` に §3.6 の 7 feature を追記（既存 feature / floor / 分母は変更なし）
+- **ローカル検証**:
+  - `npm run lint`: PASS (`6318 files ok`)
+  - `npm run test:cpp-native`: PASS (`38/38`)
+  - `npm run semantic:test`: PASS (`12/12`)
+  - `tests/run.js`: PASS (`197/197`)
+  - `tests/pinpoint-*.test.mjs`: PASS (`78/78`)
+  - `tests/pinpoint-p4-field-2group-likely.mjs`: PASS (`19/19`)
+  - `npm run module-boundaries:test`, `evidence-writers:test`, `migration:test`: ALL PASS

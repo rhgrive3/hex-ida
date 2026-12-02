@@ -10,7 +10,7 @@ import {
 } from '../js/analysis/crypto-entropy.js';
 import { autoAnalyze } from '../js/auto.js';
 import { rankCandidates } from '../js/rank.js';
-import { pinpointFunction } from '../js/pinpoint-legacy.js';
+import { pinpointFunction } from '../js/pinpoint.js';
 import { compileGoal } from '../js/goalc.js';
 
 function makeHighEntropyBytes(len) {

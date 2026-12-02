@@ -1,8 +1,8 @@
 {
   "schemaVersion": "hex.pinpoint.evidence-table.v2",
   "corpusSha256": "70432bf4851617d3fe9b1fd0281f642d5bd7ae0c8b1dce66687ad97460c2cecf",
-  "contentSha256": "f2bf78f307856b415cea29c88c4f142d45a93c9a78bc18a58c6e88ed0c73b527",
-  "tableSha256": "88edef44640c39b4cac22da568d332596186d43fe322c7ea610f643d9cbb4b24",
+  "contentSha256": "d44134484d8beedde702e89ea38d82d24d76ec5007be39e9cf9775cb8c455484",
+  "tableSha256": "81dfa183fcd4c3de6ba0e81638f998a13c6451c258083df6357ccff0dbc7001c",
   "lrTable": {
     "access-proven": {
       "lr": 40,
@@ -61,7 +61,7 @@
       }
     },
     "class-name": {
-      "lr": 0.556417,
+      "lr": 1.870829,
       "family": "context",
       "kind": "fact",
       "id": true,
@@ -75,7 +75,7 @@
       }
     },
     "class-string": {
-      "lr": 0.500143,
+      "lr": 1.549193,
       "family": "context",
       "kind": "fact",
       "id": true,
@@ -103,7 +103,7 @@
       }
     },
     "field-name-asked": {
-      "lr": 50.559798,
+      "lr": 54.006253,
       "family": "name",
       "kind": "fact",
       "id": true,
@@ -131,35 +131,35 @@
       }
     },
     "field-name-exact": {
-      "lr": 1.05,
+      "lr": 54.006253,
       "family": "name",
       "kind": "fact",
       "id": true,
       "fit": {
-        "method": "empirical-laplace",
+        "method": "retained-prior",
         "posCount": 0,
-        "negCount": 49,
+        "negCount": 0,
         "totalPos": 90,
         "totalNeg": 1128,
         "alpha": 1
       }
     },
     "field-name-exact-normalized": {
-      "lr": 50.559798,
+      "lr": 54.006253,
       "family": "name",
       "kind": "fact",
       "id": true,
       "fit": {
-        "method": "empirical-laplace",
+        "method": "retained-prior",
         "posCount": 0,
-        "negCount": 2,
+        "negCount": 0,
         "totalPos": 90,
         "totalNeg": 1128,
         "alpha": 1
       }
     },
     "field-name-exact-spelling": {
-      "lr": 53.087788,
+      "lr": 56.706566,
       "family": "name",
       "kind": "fact",
       "id": true,
@@ -187,14 +187,14 @@
       }
     },
     "field-name-weak": {
-      "lr": 1.05,
+      "lr": 3,
       "family": "name",
       "kind": "fact",
       "id": true,
       "fit": {
-        "method": "empirical-laplace",
+        "method": "retained-prior",
         "posCount": 0,
-        "negCount": 741,
+        "negCount": 0,
         "totalPos": 90,
         "totalNeg": 1128,
         "alpha": 1
@@ -509,7 +509,7 @@
       }
     },
     "getter-verified": {
-      "lr": 1.05,
+      "lr": 6.324555,
       "family": "verified",
       "kind": "verified",
       "id": false,
@@ -523,14 +523,14 @@
       }
     },
     "guard-verified": {
-      "lr": 11.990471,
+      "lr": 9,
       "family": "verified",
       "kind": "verified",
       "id": false,
       "fit": {
-        "method": "empirical-laplace",
-        "posCount": 3,
-        "negCount": 1,
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
         "totalPos": 90,
         "totalNeg": 1128,
         "alpha": 1
@@ -1167,7 +1167,7 @@
       }
     },
     "selector-match": {
-      "lr": 1.319945,
+      "lr": 1.732051,
       "family": "context",
       "kind": "fact",
       "id": true,
@@ -1181,7 +1181,7 @@
       }
     },
     "setter-verified": {
-      "lr": 1.05,
+      "lr": 6.324555,
       "family": "verified",
       "kind": "verified",
       "id": false,
@@ -1195,7 +1195,7 @@
       }
     },
     "sibling-fields": {
-      "lr": 1.110112,
+      "lr": 1.612452,
       "family": "context",
       "kind": "inference",
       "id": false,
@@ -1223,7 +1223,7 @@
       }
     },
     "storage-consistent": {
-      "lr": 1.05,
+      "lr": 1.264911,
       "family": "struct",
       "kind": "fact",
       "id": false,
@@ -1237,14 +1237,14 @@
       }
     },
     "third-party-class": {
-      "lr": 0.807134,
+      "lr": 0.01,
       "family": "context",
       "kind": "fact",
       "id": false,
       "fit": {
-        "method": "empirical-laplace",
-        "posCount": 51,
-        "negCount": 748,
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
         "totalPos": 90,
         "totalNeg": 1128,
         "alpha": 1
@@ -1346,100 +1346,114 @@
   },
   "calibrationCurve": [
     {
-      "score": 0.00013,
-      "observed": 0.013749,
-      "n": 1091,
-      "fromScore": 0.000031,
-      "toScore": 0.011555
+      "score": 0.046096,
+      "observed": 0.428739,
+      "n": 26,
+      "fromScore": 0.000134,
+      "toScore": 0.214146
     },
     {
-      "score": 0.450863,
-      "observed": 0.539326,
-      "n": 89,
-      "fromScore": 0.299172,
-      "toScore": 0.596448
+      "score": 0.332297,
+      "observed": 0.648578,
+      "n": 9,
+      "fromScore": 0.312791,
+      "toScore": 0.391451
     },
     {
-      "score": 0.662021,
-      "observed": 0.676471,
-      "n": 34,
-      "fromScore": 0.602238,
-      "toScore": 0.698626
+      "score": 0.462663,
+      "observed": 0.674736,
+      "n": 11,
+      "fromScore": 0.40972,
+      "toScore": 0.560808
     },
     {
-      "score": 0.837171,
-      "observed": 1,
-      "n": 1,
-      "fromScore": 0.837171,
-      "toScore": 0.837171
+      "score": 0.625802,
+      "observed": 0.732716,
+      "n": 4,
+      "fromScore": 0.620109,
+      "toScore": 0.642881
     },
     {
-      "score": 0.975761,
-      "observed": 1,
+      "score": 0.72281,
+      "observed": 0.786777,
       "n": 3,
-      "fromScore": 0.939092,
-      "toScore": 0.997754
+      "fromScore": 0.721878,
+      "toScore": 0.724674
+    },
+    {
+      "score": 0.887228,
+      "observed": 0.89748,
+      "n": 1,
+      "fromScore": 0.887228,
+      "toScore": 0.887228
+    },
+    {
+      "score": 0.981289,
+      "observed": 0.995202,
+      "n": 29,
+      "fromScore": 0.919237,
+      "toScore": 0.998119
     }
   ],
   "leaveOneBinaryOutMetrics": {
     "aggregate": {
       "sampleCount": 106,
-      "brierBefore": 0.041576,
-      "brierAfter": 0.041374,
-      "eceBefore": 0.037097,
-      "eceAfter": 0.025774,
-      "top1Accuracy": 0.773585,
-      "confirmedCount": 2,
-      "confirmedPrecision": 1,
-      "falseConfidentCount": 0,
-      "likelyCount": 2,
-      "likelyPrecision": 1
+      "brierBefore": 0.059061,
+      "brierAfter": 0.159037,
+      "eceBefore": 0.054292,
+      "eceAfter": 0.33329,
+      "top1Accuracy": 0.716981,
+      "confirmedCount": 19,
+      "confirmedPrecision": 0.947368,
+      "falseConfidentCount": 1,
+      "likelyCount": 12,
+      "likelyPrecision": 0.916667
     },
     "folds": [
       {
         "heldOutBinaryId": "TsumTsum",
         "heldOutBinarySha256": "b722a2a9c5162eb1a9972e8636ea94f00ba7cb5674c3352ab3247a2ec79431b8",
         "sampleCount": 36,
-        "brierBefore": 0.03059,
-        "brierAfter": 0.028187,
-        "eceBefore": 0.028304,
-        "eceAfter": 0.017103,
-        "top1Accuracy": 0.805556,
-        "confirmedCount": 1,
+        "brierBefore": 0.042563,
+        "brierAfter": 0.155752,
+        "eceBefore": 0.036216,
+        "eceAfter": 0.342536,
+        "top1Accuracy": 0.75,
+        "confirmedCount": 5,
         "confirmedPrecision": 1,
         "falseConfidentCount": 0,
-        "likelyCount": 1,
+        "likelyCount": 5,
         "likelyPrecision": 1
       },
       {
         "heldOutBinaryId": "YWP",
         "heldOutBinarySha256": "cd1c72a30ba29f423a670f9e534c8865689ca09890769a95822869c162d240a6",
         "sampleCount": 36,
-        "brierBefore": 0.052047,
-        "brierAfter": 0.055645,
-        "eceBefore": 0.046254,
-        "eceAfter": 0.034512,
-        "top1Accuracy": 0.722222,
-        "confirmedCount": 0,
-        "confirmedPrecision": null,
-        "falseConfidentCount": 0,
-        "likelyCount": 0,
-        "likelyPrecision": null
+        "brierBefore": 0.078186,
+        "brierAfter": 0.150273,
+        "eceBefore": 0.076268,
+        "eceAfter": 0.314142,
+        "top1Accuracy": 0.666667,
+        "confirmedCount": 10,
+        "confirmedPrecision": 0.9,
+        "falseConfidentCount": 1,
+        "likelyCount": 2,
+        "likelyPrecision": 1
       },
       {
         "heldOutBinaryId": "battlecats",
         "heldOutBinarySha256": "567234909b2a33d62548257c4148290d9215d7edf414fa17c6b06fcf8c7cdf13",
         "sampleCount": 34,
-        "brierBefore": 0.044576,
-        "brierAfter": 0.043311,
-        "eceBefore": 0.047059,
-        "eceAfter": 0.038923,
-        "top1Accuracy": 0.794118,
-        "confirmedCount": 1,
+        "brierBefore": 0.060244,
+        "brierAfter": 0.171549,
+        "eceBefore": 0.061551,
+        "eceAfter": 0.352802,
+        "top1Accuracy": 0.735294,
+        "confirmedCount": 4,
         "confirmedPrecision": 1,
         "falseConfidentCount": 0,
-        "likelyCount": 1,
-        "likelyPrecision": 1
+        "likelyCount": 5,
+        "likelyPrecision": 0.8
       }
     ]
   }

@@ -50,9 +50,9 @@ export const NAME_MATCH_HIERARCHY = Object.freeze([
   'field-name-exact-spelling',
   'field-name-exact-normalized',
   'field-name-asked',
+  'field-name-exact',
   'field-name-contains',
   'field-name-words',
-  'field-name-exact',
 ]);
 
 /* Strict name-match inclusion chain (must satisfy strict > ordering). */
@@ -75,6 +75,7 @@ const POSITIVE_SUPPORT_CODES = new Set([
 ]);
 
 function isPositiveSupportCode(code, meta) {
+  if (meta && Number.isFinite(meta.lr) && meta.lr > 1) return true;
   if (code.startsWith('field-name-')) return true;
   if (POSITIVE_SUPPORT_CODES.has(code)) return true;
   if (meta && meta.family === 'verified' && meta.lr >= 1.0) return true;
@@ -221,13 +222,20 @@ export function loadCorpusJsonl(filePath) {
 export function estimateEvidenceLRs(records, alpha = 1.0) {
   let totalPos = 0;
   let totalNeg = 0;
+  let totalNegUniverse = 0;
   const codeStats = new Map(); // code -> { pos, neg, sampleEv }
 
   for (const rec of records) {
-    for (const cand of rec.candidates || []) {
+    const cands = rec.candidates || [];
+    let posInRec = 0;
+    for (const cand of cands) {
       const isPos = cand.isTruth === true;
-      if (isPos) totalPos++;
-      else totalNeg++;
+      if (isPos) {
+        totalPos++;
+        posInRec++;
+      } else {
+        totalNeg++;
+      }
 
       // Count each evidence code once per candidate (presence/absence)
       const seenCodes = new Set();
@@ -243,6 +251,8 @@ export function estimateEvidenceLRs(records, alpha = 1.0) {
         else st.neg++;
       }
     }
+    const univ = Math.max(cands.length, Number(rec.priorCandidates || rec.universe || cands.length));
+    totalNegUniverse += Math.max(0, univ - posInRec);
   }
 
   const allCodes = new Set([...Object.keys(EVIDENCE), ...codeStats.keys()]);
@@ -252,9 +262,9 @@ export function estimateEvidenceLRs(records, alpha = 1.0) {
   for (const code of [...allCodes].sort(cmpStr)) {
     const st = codeStats.get(code) || null;
     const meta = resolveCodeMeta(code, st?.sampleEv || null);
-    const observed = st !== null && (st.pos > 0 || st.neg > 0);
+    const observed = st !== null && st.pos >= 1 && (st.pos + st.neg >= 5);
 
-    if (observed) {
+    if (observed && !(Number.isFinite(meta.lr) && meta.lr < 1)) {
       const pGivenPos = (st.pos + alpha) / (totalPos + 2 * alpha);
       const pGivenNeg = (st.neg + alpha) / (totalNeg + 2 * alpha);
       const rawLr = pGivenNeg > 0 ? pGivenPos / pGivenNeg : MAX_LR;
@@ -264,9 +274,13 @@ export function estimateEvidenceLRs(records, alpha = 1.0) {
       const nObs = st.pos + st.neg;
       const shrunkLogLr = (nObs * LN(empLr) + DEFAULT_PRIOR_WEIGHT * LN(priorLr)) / (nObs + DEFAULT_PRIOR_WEIGHT);
       let lr = Math.max(MIN_LR, Math.min(MAX_LR, Math.exp(shrunkLogLr)));
-      // Positive support & corroborating proof codes never invert below 1.05 due to candidate-set conditioning bias
-      if (isPositiveSupportCode(code, meta) && lr < POSITIVE_SUPPORT_LR_FLOOR) {
-        lr = POSITIVE_SUPPORT_LR_FLOOR;
+      // Positive support & corroborating proof codes: shortlist-conditioned H0 inflates P(E|H0)
+      // for non-name features; prevent conditioning bias from inverting or collapsing below prior floor.
+      if (isPositiveSupportCode(code, meta)) {
+        const floor = meta.family === 'name'
+          ? POSITIVE_SUPPORT_LR_FLOOR
+          : Math.max(POSITIVE_SUPPORT_LR_FLOOR, Math.sqrt(priorLr));
+        if (lr < floor) lr = floor;
       }
       lrTable[code] = {
         lr: round6(lr),
@@ -642,15 +656,20 @@ export function fitIsotonicCalibration(samples, binCount = 10) {
     if (s.p > b.maxP) b.maxP = s.p;
   }
 
+  const ebPrior = DEFAULT_PRIOR_WEIGHT;
   const points = bins
     .filter((b) => b.n >= 1)
-    .map((b) => ({
-      score: b.conf / b.n,
-      observed: b.hits / b.n,
-      n: b.n,
-      fromScore: b.minP,
-      toScore: b.maxP,
-    }))
+    .map((b) => {
+      const meanScore = b.conf / b.n;
+      const shrunkObs = (b.hits + ebPrior * meanScore) / (b.n + ebPrior);
+      return {
+        score: meanScore,
+        observed: shrunkObs,
+        n: b.n,
+        fromScore: b.minP,
+        toScore: b.maxP,
+      };
+    })
     .sort((a, b) => a.score - b.score);
 
   if (points.length < 2) {
@@ -843,15 +862,33 @@ export function fitEvidenceModel(records, corpusSha256, opts = {}) {
   const fullEst = estimateEvidenceLRs(records, alpha);
   const fullCaps = estimateFamilyCaps(records, fullEst.lrTable);
 
-  // Collect raw probabilities on full corpus for isotonic calibration
-  const allSamples = [];
-  for (const rec of records) {
-    for (const c of rec.candidates || []) {
-      const s = scoreCandidateWithTable(c, rec.priorCandidates || rec.universe || 200, fullEst.lrTable, fullCaps);
-      allSamples.push({ probability: s.probability, correct: c.isTruth === true });
+  // Collect per-query top-1 raw probabilities on truth-present queries for isotonic calibration
+  // (decide() applies calibrated probability to the top-1 candidate; fallback to all candidates if <2).
+  const collectCalibrationSamples = (recs, lrTbl, capsObj) => {
+    const top1 = [];
+    const all = [];
+    for (const rec of recs) {
+      const cands = rec.candidates || [];
+      const prior = rec.priorCandidates || rec.universe || 200;
+      const scored = cands.map((c) => ({
+        ...scoreCandidateWithTable(c, prior, lrTbl, capsObj),
+        correct: c.isTruth === true,
+      }));
+      for (const s of scored) all.push({ probability: s.probability, correct: s.correct });
+      if (scored.length > 0 && scored.some((s) => s.correct)) {
+        scored.sort((a, b) => b.logOdds - a.logOdds);
+        const margin = scored.length > 1 ? scored[0].logOdds - scored[1].logOdds : Infinity;
+        if (margin > 1e-6) {
+          top1.push({ probability: scored[0].probability, correct: scored[0].correct });
+        }
+      }
     }
-  }
-  const calibrationCurve = fitIsotonicCalibration(allSamples, binCount);
+    return top1.length >= 2 ? top1 : all;
+  };
+  const calibrationCurve = fitIsotonicCalibration(
+    collectCalibrationSamples(records, fullEst.lrTable, fullCaps),
+    binCount
+  );
 
   // Leave-One-Binary-Out (LOBO) cross-validation
   const folds = [];
@@ -862,14 +899,10 @@ export function fitEvidenceModel(records, corpusSha256, opts = {}) {
       const test = records.filter((r) => r.binary === heldOut);
       const foldEst = estimateEvidenceLRs(train, alpha);
       const foldCaps = estimateFamilyCaps(train, foldEst.lrTable);
-      const trainSamples = [];
-      for (const rec of train) {
-        for (const c of rec.candidates || []) {
-          const s = scoreCandidateWithTable(c, rec.priorCandidates || rec.universe || 200, foldEst.lrTable, foldCaps);
-          trainSamples.push({ probability: s.probability, correct: c.isTruth === true });
-        }
-      }
-      const foldCurve = fitIsotonicCalibration(trainSamples, binCount);
+      const foldCurve = fitIsotonicCalibration(
+        collectCalibrationSamples(train, foldEst.lrTable, foldCaps),
+        binCount
+      );
       const state = evaluateRecordsState(test, foldEst.lrTable, foldCaps, foldCurve);
       foldStates.push(state);
       folds.push({

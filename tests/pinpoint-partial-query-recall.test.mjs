@@ -76,7 +76,7 @@ test('PINPOINT recall: exact literal query is still top-1 when several fields sh
   ]);
   const res = await pinpointField({ goal: parseGoal('wait time'), fields, limit: 400 });
   assert.equal(res.top && res.top.field && res.top.field.name, '_waitTime');
-  assert.equal(res.top.fusion.items.some((it) => it.code === 'field-name-asked'), true,
+  assert.equal(res.top.fusion.items.some((it) => it.code === 'field-name-exact-spelling' || it.code === 'field-name-exact-normalized' || it.code === 'field-name-asked'), true,
     'the exact literal must carry the exact-name evidence');
 
   const full = await pinpointField({ goal: parseGoal('total wait time'), fields, limit: 400 });
@@ -185,8 +185,8 @@ test('PINPOINT recall: the recall lane adds no evidence codes and preserves verd
   const exact = combinedRes.candidates.find(keyOf('APMAppMetadata', '_waitTime'));
   const rescued = combinedRes.candidates.find(keyOf('APMAppMetadata', '_totalWaitTime'));
   const codes = (c) => c.evidence.map((e) => e.code).sort();
-  assert.deepEqual(codes(exact), ['field-name-asked', 'sibling-fields', 'size-fits']);
-  assert.deepEqual(codes(rescued), ['field-name-contains', 'sibling-fields', 'size-fits']);
+  assert.deepEqual(codes(exact), ['field-name-exact-normalized', 'sibling-fields', 'storage-consistent']);
+  assert.deepEqual(codes(rescued), ['field-name-contains', 'sibling-fields', 'storage-consistent']);
 
   // Same candidate/evidence input under the preserved prior keeps exact candidate as top.
   assert.equal(combinedRes.priorCandidates, 1);

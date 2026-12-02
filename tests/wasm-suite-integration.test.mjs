@@ -6,7 +6,7 @@ import {
   CALLGRAPH_ROLE,
 } from '../js/analysis/wasm-suite.js';
 import { autoAnalyze } from '../js/auto.js';
-import { pinpointFunction } from '../js/pinpoint-legacy.js';
+import { pinpointFunction } from '../js/pinpoint.js';
 import { pinpoint } from '../js/pinpoint.js';
 import { SymbolIndex } from '../js/symbols.js';
 import { ProgramIndex } from '../js/program.js';

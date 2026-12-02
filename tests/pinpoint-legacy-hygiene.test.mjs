@@ -6,7 +6,7 @@ import {
   pinpointLocation,
   pinpoint,
   pickMethodsToRead,
-} from '../js/pinpoint-legacy.js';
+} from '../js/pinpoint.js';
 import { goalFromPreset, parseGoal } from '../js/goals.js';
 import { buildSemanticModel } from '../js/blocks.js';
 import { AMOUNT, SHAPE, foldShapes } from '../js/shapes.js';
@@ -18,15 +18,25 @@ const PTR8 = { kind: 'pointer', bytes: 8 };
 const BOOL1 = { kind: 'bool', bytes: 1 };
 const BASE = 0x100000000n;
 
+const MOCK_ARM64_WORDS = Object.freeze({
+  'ret': 0xd65f03c0,
+  'ldr w0, [x0, #0x20]': 0xb9402000,
+  'ldr w8, [x0, #0x20]': 0xb9402008,
+  'sub w8, w8, w2': 0x4b020108,
+  'str w8, [x0, #0x20]': 0xb9002008,
+});
+
 function modelOf(lines, base = BASE) {
   const rows = lines.map((line, i) => {
     const s = line.trim();
     const p = s.indexOf(' ');
+    const word = MOCK_ARM64_WORDS[s];
     return {
       row: i,
       address: base + BigInt(i * 4),
       mn: p < 0 ? s : s.slice(0, p),
       ops: p < 0 ? '' : s.slice(p + 1),
+      ...(word !== undefined ? { word } : {}),
     };
   });
   const rowOfAddress = (addr) => {
@@ -349,7 +359,7 @@ test('pinpointField: propHit propagates to name evidence, askedByName, and sibli
   const res = await pinpointField({ goal, fields });
   assert.equal(res.top.field.name, '_a1');
   assert.equal(res.top.askedByName, true);
-  assert.ok(res.top.evidence.some((e) => e.code === 'field-name-asked'));
+  assert.ok(res.top.evidence.some((e) => e.code === 'field-name-exact-spelling' || e.code === 'field-name-exact-normalized' || e.code === 'field-name-asked'));
   assert.ok(res.top.evidence.some((e) => e.code === 'sibling-fields'));
   // universe = 50, narrowed to 1 exact match -> priorCandidates = 1 -> prior = 1 / (1 + 40) = 1/41 (not 1/90)
   assert.ok(Math.abs(res.top.fusion.prior - (1 / 41)) < 1e-6, `expected narrowed prior 1/41, got ${res.top.fusion.prior}`);
@@ -401,9 +411,9 @@ test('pinpointField: no size-fits on conflict/pointer types and no unconditional
   const hpFlag = res.candidates.find((c) => c.field.name === '_hpFlag');
   const cxxCand = res.candidates.find((c) => c.source === 'cxx');
 
-  assert.ok(hpInt.evidence.some((e) => e.code === 'size-fits'));
-  assert.ok(!hpPtr.evidence.some((e) => e.code === 'size-fits'));
-  assert.ok(!hpFlag.evidence.some((e) => e.code === 'size-fits'));
+  assert.ok(hpInt.evidence.some((e) => e.code === 'storage-consistent' || e.code === 'size-fits'));
+  assert.ok(!hpPtr.evidence.some((e) => e.code === 'storage-consistent' || e.code === 'size-fits'));
+  assert.ok(!hpFlag.evidence.some((e) => e.code === 'storage-consistent' || e.code === 'size-fits'));
   assert.ok(cxxCand && cxxCand.anonymous);
   assert.ok(!cxxCand.evidence.some((e) => e.code === 'access-verified'));
 });
@@ -463,7 +473,7 @@ test('findAccessors & verifyCandidate: explicit getter/setter priority, step 2 e
   assert.equal(analyzed.filter((a) => a === getterAddr).length, 1);
 
   // No duplicate size-fits (upgraded to measured: true)
-  const sizeFits = res.top.evidence.filter((e) => e.code === 'size-fits');
+  const sizeFits = res.top.evidence.filter((e) => e.code === 'storage-consistent' || e.code === 'size-fits');
   assert.equal(sizeFits.length, 1);
   assert.equal(sizeFits[0].detail.measured, true);
 

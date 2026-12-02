@@ -66,15 +66,40 @@ function has(haystack, needle, msg) {
 const BASE = 0x100000000n;
 
 /** "mov x1, x19" の並びを、逆アセンブル結果の形に変える。 */
+function encodeMockArm64Word(s) {
+  if (s === 'ret') return 0xd65f03c0;
+  let m = /^(ldr|str)\s+([wx])(\d+),\s*\[x(\d+),\s*#(0x[0-9a-fA-F]+|\d+)\]$/.exec(s);
+  if (m) {
+    const isLoad = m[1] === 'ldr';
+    const is64 = m[2] === 'x';
+    const rt = Number(m[3]);
+    const rn = Number(m[4]);
+    const imm = Number(m[5]);
+    const scale = is64 ? 8 : 4;
+    if (rt < 32 && rn < 32 && imm >= 0 && imm % scale === 0 && (imm / scale) < 4096) {
+      const base = is64 ? (isLoad ? 0xf9400000 : 0xf9000000) : (isLoad ? 0xb9400000 : 0xb9000000);
+      return (base | (((imm / scale) & 0xfff) << 10) | ((rn & 0x1f) << 5) | (rt & 0x1f)) >>> 0;
+    }
+  }
+  m = /^mov\s+x(\d+),\s*x(\d+)$/.exec(s);
+  if (m) {
+    const rd = Number(m[1]), rm = Number(m[2]);
+    if (rd < 32 && rm < 32) return (0xaa0003e0 | ((rm & 0x1f) << 16) | (rd & 0x1f)) >>> 0;
+  }
+  return undefined;
+}
+
 function asm(lines, base = BASE) {
   return lines.map((line, i) => {
     const s = String(line).trim();
     const sp = s.indexOf(' ');
+    const word = encodeMockArm64Word(s);
     return {
       row: i,
       address: base + BigInt(i) * 4n,
       mn: sp < 0 ? s : s.slice(0, sp),
       ops: sp < 0 ? '' : s.slice(sp + 1).trim(),
+      ...(word !== undefined ? { word } : {}),
     };
   });
 }

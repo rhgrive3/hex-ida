@@ -606,7 +606,22 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
       ? o.verifyAccessorsBatch
       : verifyFieldAccessesBatch;
     try {
-      batchResult = await batchFn(ranked, o.verifyCtx || o);
+      const baseCtx = o.verifyCtx || o;
+      const rawAnalyze = typeof baseCtx?.analyze === 'function' ? baseCtx.analyze : null;
+      const batchCtx = (rawAnalyze && budget && budget.left != null)
+        ? {
+          ...baseCtx,
+          analyze: async (addr, ...rest) => {
+            if (isBudgetExhausted(budget)) {
+              budgetExhausted = true;
+              return null;
+            }
+            chargeBudget(budget, 1);
+            return rawAnalyze(addr, ...rest);
+          },
+        }
+        : baseCtx;
+      batchResult = await batchFn(ranked, batchCtx);
       if (batchResult && !batchResult.failClosed && Array.isArray(batchResult.byCandidate)) {
         const dirty = [];
         for (const slot of batchResult.byCandidate) {
@@ -753,6 +768,7 @@ export async function runFieldPinpointCore(opts = {}) {
       mapExactTierToAsked: useMapExactTierToAsked,
     });
     return {
+      kind: 'field',
       key: r.key,
       source: r.source,
       className: r.cls.name,
@@ -760,6 +776,7 @@ export async function runFieldPinpointCore(opts = {}) {
       size: r.iv.size,
       type: r.iv.type,
       plain: r.plain,
+      role: r.role,
       field: r.iv,
       cls: r.cls,
       context: r.ctx,
@@ -846,6 +863,7 @@ export async function runFieldPinpointCore(opts = {}) {
     priorStableAcrossVerification: true,
     hasUnverifiedNameRival: finalDecision.hasUnverifiedNameRival,
     unverifiedContenderCount: finalDecision.unverifiedContenderCount,
+    ...(verification.aborted ? { cancelled: true } : {}),
     ...(verification.diagnostics.length ? { diagnostics: verification.diagnostics } : {}),
   };
 }

@@ -149,14 +149,14 @@ test('evidence & narrate: fn-crypto-const, fn-numeric fallback, and per-function
 });
 
 test('pinpoint-legacy: GOAL_TO_CATEGORY maps speed/cooldown/crypto to real appmap categories and REASON_TO_EVIDENCE maps crypto-const', async () => {
-  const legacySrc = fs.readFileSync(new URL('../js/pinpoint-legacy.js', import.meta.url), 'utf8');
+  const legacySrc = fs.readFileSync(new URL('../js/pinpoint/candidates.js', import.meta.url), 'utf8') + '\n' + fs.readFileSync(new URL('../js/pinpoint/location-function.js', import.meta.url), 'utf8');
   const appmapSrc = fs.readFileSync(new URL('../js/appmap.js', import.meta.url), 'utf8');
   const realCategories = new Set([...appmapSrc.matchAll(/\{\s*id:\s*'([^']+)'/g)].map((m) => m[1]));
 
-  const blockMatch = legacySrc.match(/const GOAL_TO_CATEGORY = \{([\s\S]*?)\};/);
+  const blockMatch = legacySrc.match(/const GOAL_TO_CATEGORY = (?:Object\.freeze\()?\{([\s\S]*?)\}\)?;/);
   assert.ok(blockMatch, 'GOAL_TO_CATEGORY must exist');
   for (const goalId of ['speed', 'cooldown', 'crypto']) {
-    const rowMatch = blockMatch[1].match(new RegExp(`\\b${goalId}:\\s*\\[([^\\]]+)\\]`));
+    const rowMatch = blockMatch[1].match(new RegExp(`\\b${goalId}:\\s*(?:Object\\.freeze\\()?\\[([^\\]]+)\\]\\)?`));
     assert.ok(rowMatch, `GOAL_TO_CATEGORY must define ${goalId}`);
     const cats = [...rowMatch[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
     assert.ok(cats.length > 0);
