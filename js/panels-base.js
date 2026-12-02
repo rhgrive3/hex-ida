@@ -69,6 +69,7 @@ import {
   showRename, showComment, showPatchEditor, showStructRecover, prettyName,
   quickPatchAt, revertPatchAt,
 } from './tools.js';
+import { inlinePatchRow } from './ui/inline-patch-entry.js';
 import { purposeText, changeText } from './narrate.js';
 import { comprehensionHeadline, stepNote, sinkText } from './narrate.js';
 import { stepText } from './comprehend.js';
@@ -1056,9 +1057,13 @@ function renderDetail(app, sheet, root, d, row, region) {
         'So you can remember what you worked out'),
       onTap: () => showComment(app, d.address),
     }));
-    l.append(tapRow(pick('この命令を書き換える（パッチ）', 'Patch this instruction'), {
-      sub: pick('元のファイルには書き込みません', 'The original file is never modified'),
-      onTap: () => showPatchEditor(app, d.address, { mnemonic: mn, operands: ops, address: d.address }),
+    l.append(tapRow(d.patched ? pick('この行のパッチを書き直す', 'Re-edit this patch') : pick('この命令を書き換える（パッチ）', 'Patch this instruction'), {
+      sub: pick('コードの行の上でそのまま書けます。元のファイルには書き込みません', 'Edit right on the code line. The original file is never modified'),
+      onTap: () => {
+        const arch = String(app.store.get('architecture') || '').toLowerCase();
+        if (canAsm && (arch === 'arm64' || arch === 'arm64e')) { sheet.close(); inlinePatchRow(app, row); return; }
+        showPatchEditor(app, d.address, { mnemonic: mn, operands: ops, address: d.address });
+      },
     }));
     root.append(l);
   }
@@ -1297,7 +1302,7 @@ function editInstructionBookmarkNote(app, addr) {
  * plus the one-tap edits that fit this instruction (Never / Always / Invert
  * branch, skip call, nop), or Edit / Revert when the row is already patched.
  */
-function patchMenuItems(app, d, hasAddr) {
+function patchMenuItems(app, d, hasAddr, row = null) {
   const arch = String(app?.store?.get?.('architecture') || '').toLowerCase();
   if (!hasAddr || (arch !== 'arm64' && arch !== 'arm64e')) {
     return [{ label: pick('この命令を書き換える（パッチ）', 'Patch this instruction'), disabled: !hasAddr,
@@ -1308,8 +1313,9 @@ function patchMenuItems(app, d, hasAddr) {
   if (d.patched) {
     return [
       '-',
-      { label: pick('パッチを編集… (A)', 'Edit patch… (A)'), action: () => showPatchEditor(app, d.address, null) },
+      { label: pick('ここで書き直す (A)', 'Re-edit here (A)'), action: () => (row != null ? inlinePatchRow(app, row) : showPatchEditor(app, d.address, null)) },
       { label: pick('パッチを元に戻す', 'Revert patch'), action: () => revertPatchAt(app, d.address) },
+      { label: pick('詳しい編集画面…', 'Full patch editor…'), action: () => showPatchEditor(app, d.address, null) },
     ];
   }
   const mn = String(orig.mnemonic || '').toLowerCase();
@@ -1318,7 +1324,7 @@ function patchMenuItems(app, d, hasAddr) {
   const quick = (id, label) => ({ label, action: () => quickPatchAt(app, d.address, id, insn) });
   return [
     '-',
-    { label: pick('アセンブルして書き換える… (A)', 'Assemble / patch… (A)'), action: () => showPatchEditor(app, d.address, insn) },
+    { label: pick('ここで書き換える (A)', 'Assemble here (A)'), action: () => (row != null ? inlinePatchRow(app, row) : showPatchEditor(app, d.address, insn)) },
     ...(cond ? [
       quick('invert', pick('分岐: 条件を反対にする (Shift+I)', 'Branch: invert (Shift+I)')),
       quick('always', pick('分岐: いつも飛ぶ', 'Branch: always')),
@@ -1330,6 +1336,7 @@ function patchMenuItems(app, d, hasAddr) {
     ] : [
       quick('nop', pick('nop にする (Shift+N)', 'Convert to nop (Shift+N)')),
     ]),
+    { label: pick('詳しい編集画面…', 'Full patch editor…'), action: () => showPatchEditor(app, d.address, insn) },
   ];
 }
 
@@ -1411,7 +1418,7 @@ export function instructionMenu(app, row, x, y) {
     { label: pick('引数と戻り値を調べる', 'Show arguments and return value'), disabled: !hasAddr,
       action: () => { if (hasAddr) showTypes(app, functionStartOf(app, d.address)); } },
     { label: pick('アドレスの対応を見る', 'Show address mapping'), disabled: !hasAddr, action: () => { if (hasAddr) showAddressInfo(app, d.address); } },
-    ...patchMenuItems(app, d, hasAddr),
+    ...patchMenuItems(app, d, hasAddr, row),
     { label: pick('ここから実行してみる', 'Run from here'), disabled: !hasAddr,
       action: () => { if (hasAddr) showDebugger(app, functionStartOf(app, d.address)); } },
     '-',

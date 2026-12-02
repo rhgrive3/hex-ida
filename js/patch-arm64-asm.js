@@ -691,3 +691,82 @@ export const ARM64_PATCH_MNEMONICS = Object.freeze([
   'ldr', 'str', 'ldrb', 'strb', 'ldrh', 'strh', 'ldrsb', 'ldrsh', 'ldrsw', 'ldur', 'stur', 'ldp', 'stp', 'ldpsw',
   'adr', 'adrp', 'svc', 'udf', 'dmb', 'dsb', 'isb', 'paciasp', 'pacibsp', 'autiasp', 'autibsp', 'retaa', 'retab', '.inst',
 ]);
+
+/*
+ * 書き方の見本（入力中に出すヒント）。左が形、右がひとことの説明。
+ * Syntax hints shown while typing: [form, ja, en].
+ */
+export const ARM64_SYNTAX = Object.freeze({
+  nop: [['nop', '何もしない', 'do nothing']],
+  ret: [['ret', '関数から戻る', 'return from the function']],
+  mov: [['mov Xd, #値', 'レジスタに値を入れる（大きな値も可）', 'put a constant in a register (any size)'], ['mov Xd, Xn', 'レジスタをコピー', 'copy a register']],
+  movz: [['movz Xd, #0〜65535{, lsl #16}', '16bit の値を入れる', 'move a 16-bit value']],
+  movn: [['movn Xd, #0〜65535', '値を反転して入れる', 'move inverted 16-bit value']],
+  movk: [['movk Xd, #0〜65535, lsl #16', '16bit 分だけ差し替える', 'replace 16 bits, keep the rest']],
+  b: [['b 0x飛び先', 'いつも飛ぶ', 'branch always'], ['b _関数名', '名前で飛ぶ', 'branch to a symbol']],
+  bl: [['bl 0x飛び先', '関数を呼ぶ', 'call a function'], ['bl _関数名', '名前で呼ぶ', 'call by name']],
+  br: [['br Xn', 'レジスタの番地へ飛ぶ', 'branch to register']],
+  blr: [['blr Xn', 'レジスタの番地を呼ぶ', 'call register']],
+  cbz: [['cbz Wn, 0x飛び先', '0 なら飛ぶ', 'branch if zero']],
+  cbnz: [['cbnz Wn, 0x飛び先', '0 でなければ飛ぶ', 'branch if not zero']],
+  tbz: [['tbz Xn, #ビット, 0x飛び先', 'ビットが 0 なら飛ぶ', 'branch if bit is 0']],
+  tbnz: [['tbnz Xn, #ビット, 0x飛び先', 'ビットが 1 なら飛ぶ', 'branch if bit is 1']],
+  'b.': [['b.eq / b.ne / b.lt / b.ge / b.gt / b.le / b.hi / b.lo 0x飛び先', '条件が合えば飛ぶ', 'conditional branch']],
+  add: [['add Xd, Xn, #0〜4095', '足し算（即値）', 'add immediate'], ['add Xd, Xn, Xm{, lsl #n}', '足し算（レジスタ）', 'add register']],
+  sub: [['sub Xd, Xn, #0〜4095', '引き算（即値）', 'subtract immediate'], ['sub Xd, Xn, Xm', '引き算（レジスタ）', 'subtract register']],
+  adds: [['adds Xd, Xn, #値', '足し算して比べた結果も残す', 'add and set flags']],
+  subs: [['subs Xd, Xn, #値', '引き算して比べた結果も残す', 'subtract and set flags']],
+  cmp: [['cmp Wn, #0〜4095', '値と比べる', 'compare with a value'], ['cmp Xn, Xm', '2 つのレジスタを比べる', 'compare registers']],
+  cmn: [['cmn Xn, #値', '足して比べる', 'compare negative']],
+  tst: [['tst Xn, #ビットマスク', 'ビットが立っているか調べる', 'test bits']],
+  neg: [['neg Xd, Xm', '符号を反対にする', 'negate']],
+  and: [['and Xd, Xn, #ビットマスク', 'ビットの AND', 'bitwise AND']],
+  orr: [['orr Xd, Xn, #ビットマスク', 'ビットの OR', 'bitwise OR']],
+  eor: [['eor Xd, Xn, Xm', 'ビットの XOR', 'bitwise XOR']],
+  mvn: [['mvn Xd, Xm', 'ビットを全部反転', 'bitwise NOT']],
+  lsl: [['lsl Xd, Xn, #n', '左へずらす（×2ⁿ）', 'shift left']],
+  lsr: [['lsr Xd, Xn, #n', '右へずらす（符号なし）', 'logical shift right']],
+  asr: [['asr Xd, Xn, #n', '右へずらす（符号あり）', 'arithmetic shift right']],
+  csel: [['csel Xd, Xn, Xm, eq', '条件で Xn か Xm を選ぶ', 'select by condition']],
+  cset: [['cset Wd, eq', '条件が合えば 1、違えば 0', '1 if condition else 0']],
+  cinc: [['cinc Xd, Xn, eq', '条件が合えば +1', 'increment if condition']],
+  mul: [['mul Xd, Xn, Xm', 'かけ算', 'multiply']],
+  sdiv: [['sdiv Xd, Xn, Xm', 'わり算（符号あり）', 'signed divide']],
+  udiv: [['udiv Xd, Xn, Xm', 'わり算（符号なし）', 'unsigned divide']],
+  ldr: [['ldr Xt, [Xn, #8]', 'メモリから読む', 'load from memory'], ['ldr Xt, [Xn, #8]!', '先に足してから読む', 'pre-index load'], ['ldr Xt, [Xn], #8', '読んでから足す', 'post-index load'], ['ldr Xt, 0x番地', '近くの定数を読む', 'load literal']],
+  str: [['str Xt, [Xn, #8]', 'メモリへ書く', 'store to memory'], ['str Xt, [sp, #-16]!', '先に足してから書く', 'pre-index store']],
+  ldrb: [['ldrb Wt, [Xn, #1]', '1 バイト読む', 'load byte']],
+  strb: [['strb Wt, [Xn, #1]', '1 バイト書く', 'store byte']],
+  ldrh: [['ldrh Wt, [Xn, #2]', '2 バイト読む', 'load halfword']],
+  strh: [['strh Wt, [Xn, #2]', '2 バイト書く', 'store halfword']],
+  ldp: [['ldp X1, X2, [sp], #16', '2 つまとめて読む', 'load pair']],
+  stp: [['stp x29, x30, [sp, #-16]!', '2 つまとめて書く', 'store pair']],
+  adr: [['adr Xd, 0x番地', '近くの番地を入れる（±1MB）', 'address of a label (±1 MB)']],
+  adrp: [['adrp Xd, 0x番地', '4KB ページの番地を入れる', 'page address (±4 GB)']],
+  brk: [['brk #0', 'ここで止める', 'breakpoint trap']],
+  svc: [['svc #0x80', 'システムコール', 'system call']],
+  '.inst': [['.inst 0xD503201F', '32bit の命令語をそのまま書く', 'raw instruction word']],
+});
+
+/* よく使う順（候補の並び）。 */
+const COMMON_FIRST = Object.freeze(['mov', 'ret', 'nop', 'b', 'bl', 'cmp', 'cset', 'csel', 'cbz', 'cbnz', 'tbz', 'tbnz', 'add', 'sub', 'ldr', 'str', 'ldp', 'stp', 'adrp', 'adr', 'and', 'orr', 'eor', 'tst', 'lsl', 'lsr', 'asr', 'mul', 'movk', 'movz', 'movn', 'br', 'blr', 'brk', 'svc', 'ldrb', 'strb', 'cinc', 'neg', 'mvn']);
+const SYNTAX_KEYS = Object.freeze([...new Set([...Object.keys(ARM64_SYNTAX), ...ARM64_PATCH_MNEMONICS.filter((m) => !m.includes('<'))])].sort());
+
+/**
+ * 入力中の 1 行から「書き方の見本」と「続きの候補」を返す。
+ * @param {string} line
+ * @returns {{ mnemonic: string, forms: Array<[string,string,string]>, completions: string[] }}
+ */
+export function arm64SyntaxHelp(line) {
+  const text = String(line || '').replace(/\/\/.*$/, '').trimStart().toLowerCase();
+  const sp = text.search(/\s/);
+  const mn = sp < 0 ? text : text.slice(0, sp);
+  const typingMnemonic = sp < 0;
+  const key = /^b\.\w*$/.test(mn) ? 'b.' : mn;
+  const forms = ARM64_SYNTAX[key] ? ARM64_SYNTAX[key].map((f) => /** @type {[string,string,string]} */ (f)) : [];
+  const rank = (k) => { const i = COMMON_FIRST.indexOf(k); return i < 0 ? COMMON_FIRST.length : i; };
+  const completions = typingMnemonic && mn
+    ? SYNTAX_KEYS.filter((k) => k.startsWith(mn) && k !== mn && k !== 'b.').sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1)).slice(0, 8)
+    : [];
+  return { mnemonic: mn, forms, completions };
+}

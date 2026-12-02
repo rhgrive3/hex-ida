@@ -15,8 +15,8 @@
 
 import { assemble, parseHexBytes, isHexBytes, hexOf, decodeArm64PatchWord, patchSourceStatements } from '../patch.js';
 import { invertedConditionName } from '../patch-arm64-asm.js';
-import { parseOperands } from '../arm64.js';
-import { pick } from '../i18n.js';
+import { parseOperands, brief } from '../arm64.js';
+import { pick, lang } from '../i18n.js';
 
 const PAC_MNEMONICS = new Set(['paciasp', 'pacibsp', 'autiasp', 'autibsp', 'paciaz', 'pacibz', 'autiaz', 'autibz', 'retaa', 'retab', 'braa', 'brab', 'blraa', 'blrab', 'braaz', 'brabz', 'blraaz', 'blrabz', 'eretaa', 'eretab', 'pacia', 'pacib', 'autia', 'autib', 'xpaclri']);
 
@@ -169,7 +169,9 @@ export function planPatchPreview({ addr, bytes, lines, originals = [], available
     const at = base + BigInt(k * 4);
     const orig = originals[k] || null;
     const slice = bytes.subarray(k * 4, k * 4 + 4);
+    const afterText = lines?.[k] || null;
     rows.push({
+      explain: afterText ? explainPatchLine(afterText, at) : '',
       address: at,
       before: orig ? `${orig.mnemonic || '?'}${orig.operands ? ' ' + orig.operands : ''}` : '…',
       after: lines?.[k] || `.inst 0x${(((slice[0] | (slice[1] << 8) | (slice[2] << 16) | (slice[3] << 24)) >>> 0)).toString(16).padStart(8, '0')}`,
@@ -193,4 +195,25 @@ export function planPatchPreview({ addr, bytes, lines, originals = [], available
     warnings.push({ level: 'info', text: pick('元の命令と同じバイトです（変化なし）。', 'Same bytes as the original (no change).') });
   }
   return { rows, warnings };
+}
+
+/** 1 命令の意味を、いまの言語で 1 行にする（分からなければ空）。 */
+export function explainPatchLine(line, address = null) {
+  const text = String(line || '').trim();
+  if (!text || text.startsWith('.inst')) return '';
+  const sp = text.indexOf(' ');
+  const mn = sp < 0 ? text : text.slice(0, sp);
+  const ops = sp < 0 ? '' : text.slice(sp + 1).trim();
+  try { return String(brief(mn, ops, lang(), address != null ? { address: BigInt(address) } : undefined) || ''); } catch { return ''; }
+}
+
+/**
+ * 入力が 16 進のバイト列に見えるか（行内エディタは自動で切り替える）。
+ * "1F2003D5", "1F 20 03 D5", "0x1F,0x20,0x03,0xD5" は 16 進。"add" や "bead" は命令扱い。
+ */
+export function looksLikeHexInput(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return false;
+  if (/^(?:0x)?[0-9a-f]{8}(?:[\s,]+(?:0x)?[0-9a-f]{8})*$/i.test(raw)) return true;
+  return /^(?:0x)?[0-9a-f]{2}(?:[\s,]+(?:0x)?[0-9a-f]{2}){3,}$/i.test(raw);
 }

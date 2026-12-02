@@ -413,6 +413,13 @@ export class App {
       onTopChange: (row, addr) => this.onTopChange(row, addr),
       onSelect: (row) => this.onSelectRow(row),
       onLongPress: (row, x, y) => instructionMenu(this, row, x, y),
+      onEditRow: (row) => {
+        // ダブルクリック: 待っている「この 1 行の意味」は出さずに、行の上で書き換える
+        clearTimeout(this._detailTimer);
+        this._detailTimer = 0;
+        closeAllSheets();
+        import('./ui/inline-patch-entry.js').then((m) => m.inlinePatchRow(this, row)).catch(() => {});
+      },
       onRangeChange: () => this.updateSelectionBar(),
       onJumpTarget: (addr) => this.goToAddress(addr, { announce: true, label: this.symbols?.nameAt?.(addr) || null }),
       onVariableBoundaryNotice: ({ status }) => toast(pick(`前の命令境界を確定できませんでした（${status}）`, `Could not determine previous instruction boundary (${status})`)),
@@ -1069,6 +1076,12 @@ export class App {
 
   onSelectRow(row) {
     this.store.set({ selectedRow: row });
+    clearTimeout(this._detailTimer);
+    // マウスのときは少しだけ待つ。ダブルクリック（その場で書き換え）なら説明画面は出さない。
+    if (this.viewer?.lastPointerType === 'mouse') {
+      this._detailTimer = setTimeout(() => { this._detailTimer = 0; showDetail(this, row); }, 260);
+      return;
+    }
     showDetail(this, row);
   }
 

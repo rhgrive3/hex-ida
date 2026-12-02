@@ -504,6 +504,11 @@ export async function quickPatchAt(app, ...args) {
   return base.quickPatchAt(app, ...args);
 }
 
+export async function stagePatchText(app, ...args) {
+  const base = await loadToolsBase();
+  return base.stagePatchText(app, ...args);
+}
+
 export async function revertPatchAt(app, ...args) {
   const base = await loadToolsBase();
   return base.revertPatchAt(app, ...args);

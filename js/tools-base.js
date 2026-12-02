@@ -37,9 +37,9 @@ import { inferTypes, recoverStruct, TypeStore, structToC, BASIC_TYPES, typeJa } 
 import { readableName, shortName, isMangled, findCxxClasses, readVtable, rttiPointerContextForSlice } from './rtti.js';
 import { importList, importsByFramework, exportList, findGlobals } from './linkage.js';
 import { assemble, parseHexBytes, isHexBytes, hexOf, validatePatchRange, validateMultiInstructionPatchRange, instructionPatchArchitectureSupported } from './patch.js';
-import { ARM64_PATCH_MNEMONICS } from './patch-arm64-asm.js';
+import { ARM64_PATCH_MNEMONICS, arm64SyntaxHelp } from './patch-arm64-asm.js';
 import { serializePatchFile, parsePatchFile, formatPatchList } from './patch-files.js';
-import { patchQuickActions, buildPatchInput, editorSeedText, planPatchPreview } from './ui/patch-studio-model.js';
+import { patchQuickActions, buildPatchInput, editorSeedText, planPatchPreview, looksLikeHexInput } from './ui/patch-studio-model.js';
 import { runScript, SAMPLES, makeEmulator } from './script.js';
 import { EXAMPLE_PLUGIN, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
 import { parseMetadataAuto, looksLikeUnity, bindMethodAddresses, MAX_IL2CPP_METADATA_BYTES } from './il2cpp.js';
@@ -1913,15 +1913,18 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   modeBar.append(asmModeBtn, hexModeBtn);
   sheet.body.append(modeBar);
 
-  const seed = editorSeedText(insn, activePatch);
+  const seed = typeof options?.seedText === 'string' && options.seedText.trim()
+    ? options.seedText.split(';').map((x) => x.trim()).filter(Boolean).join('\n')
+    : editorSeedText(insn, activePatch);
   const src = textArea(mode === 'hex' ? (activePatch ? hexOf(activePatch.after) : '') : seed, 3);
   src.classList.add('patch-src');
   src.setAttribute('aria-label', pick('書き換える命令', 'Patch source'));
   sheet.body.append(src);
+  const syntaxBox = el('div', 'patch-syntax');
   const status = el('div', 'patch-status hint');
   const preview = el('div', 'patch-preview mono');
   const warnBox = el('div', 'patch-warnings');
-  sheet.body.append(status, preview, warnBox);
+  sheet.body.append(syntaxBox, status, preview, warnBox);
 
   const actions = el('div', 'chips patch-actions');
   const applyBtn = button(pick('適用する（Enter）', 'Apply (Enter)'), 'chip strong', () => applyEditor());
@@ -1942,7 +1945,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
     'Enter stages the patch, Shift+Enter adds a line. Separate instructions with ";" or new lines; text after // is ignored.\n' +
     'Branch targets may be 0x… addresses or symbol names (e.g. bl _strlen). Large mov constants expand to movz + movk automatically.',
   )));
-  sheet.body.append(disclosure(pick('書ける命令の一覧', 'Supported instructions'), {
+  sheet.body.append(disclosure(pick('書ける命令の一覧', 'Supported instructions'), /** @type {any} */ ({
     build: (body) => {
       body.append(para(ARM64_PATCH_MNEMONICS.join('  '), 'mono'));
       const ex = list();
@@ -1951,18 +1954,9 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
       }
       body.append(ex);
     },
-  }));
+  })));
 
-  let symbolMap = null;
-  const resolveSymbol = (name) => {
-    if (!symbolMap) {
-      symbolMap = new Map();
-      const idx = app.symbols;
-      const names = idx?.names || [];
-      for (let i = 0; i < names.length; i++) if (!symbolMap.has(names[i])) symbolMap.set(names[i], idx.addrs[i]);
-    }
-    return symbolMap.has(name) ? symbolMap.get(name) : null;
-  };
+  const resolveSymbol = symbolResolver(app);
 
   const originals = [];
   let originalsFetching = false;
@@ -1995,6 +1989,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
     hexModeBtn.setAttribute('aria-pressed', String(mode === 'hex'));
     src.placeholder = mode === 'hex' ? '1F 20 03 D5' : pick('例: mov w0, #1 ⏎ ret', 'e.g. mov w0, #1 ⏎ ret');
     candidate = buildPatchInput(mode, src.value, addr, { resolveSymbol });
+    renderSyntax();
     preview.replaceChildren();
     warnBox.replaceChildren();
     if (!candidate.ok) {
@@ -2015,11 +2010,43 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
     for (const row of plan.rows) {
       const r = el('div', 'patch-row' + (row.unchanged ? ' same' : ''));
       r.append(el('span', 'patch-addr', addrHex(row.address)), el('span', 'patch-before', row.before), el('span', 'patch-after', row.after), el('span', 'patch-hex', row.hex));
+      if (row.explain) r.append(el('span', 'patch-explain', row.explain));
       preview.append(r);
     }
     for (const w of plan.warnings) warnBox.append(el('div', 'patch-warn ' + w.level, w.text));
   }
+  /* いま書いている行の「書き方の見本」と、命令名の候補（タップで入る） */
+  function currentLine() {
+    const v = src.value;
+    const pos = typeof src.selectionStart === 'number' ? src.selectionStart : v.length;
+    const start = v.lastIndexOf('\n', pos - 1) + 1;
+    const end = v.indexOf('\n', pos);
+    return { text: v.slice(start, end < 0 ? v.length : end), start, end: end < 0 ? v.length : end };
+  }
+  function renderSyntax() {
+    syntaxBox.replaceChildren();
+    if (mode !== 'asm') return;
+    const line = currentLine();
+    const help = arm64SyntaxHelp(line.text.split(';').pop());
+    for (const word of help.completions) {
+      syntaxBox.append(button(word, 'chip patch-complete', () => {
+        const v = src.value;
+        const before = v.slice(0, line.start) + line.text.replace(/[^\s;]*$/, word + ' ');
+        src.value = before + v.slice(line.end);
+        try { src.setSelectionRange(before.length, before.length); } catch { /* old engines */ }
+        src.focus?.();
+        refresh();
+      }));
+    }
+    for (const [form, ja, en] of help.forms) {
+      const f = el('div', 'patch-form');
+      f.append(el('span', 'mono', form), el('span', 'patch-form-note', pick(ja, en)));
+      syntaxBox.append(f);
+    }
+  }
   src.addEventListener('input', () => refresh());
+  src.addEventListener('keyup', (e) => { if (e.key && e.key.startsWith('Arrow')) renderSyntax(); });
+  src.addEventListener('click', () => renderSyntax());
   src.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && !e.shiftKey && !e.altKey) { e.preventDefault(); applyEditor(); }
@@ -2132,8 +2159,60 @@ export async function quickPatchAt(app, addr, actionId, insnArg = null) {
   const staged = await stageInstructionPatch(app, { addr: a, region, bytes: built.bytes, text: action.hex ? action.text : built.lines.join('; '), rawHex: !!action.hex, lines: built.lines, snap });
   if (staged.stale) return false;
   if (!staged.ok) { alertDialog(pick('登録できません', 'Cannot stage patch'), staged.error); return false; }
-  toast(pick(`${action.label} — 登録しました（⌘Z / Ctrl+Z で戻せます）`, `${action.label} — staged (⌘Z / Ctrl+Z to undo)`));
+  undoToast(app, pick(`${action.label} — 登録しました`, `${action.label} — staged`));
   return true;
+}
+
+/** 「元に戻す」ボタン付きのお知らせ。⌘Z / Ctrl+Z と同じ動き。 */
+function undoToast(app, message) {
+  toast(message, typeof app?.undoEdit === 'function'
+    ? { action: { label: pick('元に戻す', 'Undo'), onClick: () => app.undoEdit() } }
+    : {});
+}
+
+/**
+ * 行内エディタ用: アセンブリか 16 進を 1 つ受け取って、その場で登録する。
+ * いまの位置にあるパッチは置き換える。
+ * Returns { ok:true, bytes, lines } | { ok:false, error } | { stale:true }.
+ */
+export async function stagePatchText(app, addr, text, { hex = null } = {}) {
+  const capability = instructionPatchCapability(app);
+  if (capability.supported !== true) return { ok: false, error: capability.reason };
+  let a;
+  try { a = BigInt(addr); } catch { return { ok: false, error: pick('アドレスが不正です。', 'Invalid address.') }; }
+  const region = patchRegionForAddress(app, a);
+  if (!region) return { ok: false, error: pick('コードのセクションが見つかりません。', 'Code section not found.') };
+  const snap = captureAppEpoch(app);
+  const mode = hex === true || (hex == null && looksLikeHexInput(text)) ? 'hex' : 'asm';
+  const built = buildPatchInput(mode, text, a, { resolveSymbol: symbolResolver(app) });
+  if (!built.ok) return { ok: false, error: built.error };
+  const file = app.store.get('file');
+  const range = validatePatchRange(region, a, 4, file && file.size, true);
+  const replacing = !range.error ? (app.patches?.at?.(range.fileOffset) || null) : null;
+  const staged = await stageInstructionPatch(app, {
+    addr: a, region, bytes: built.bytes,
+    text: mode === 'hex' ? hexOf(built.bytes) : built.lines.join('; '),
+    lines: mode === 'asm' ? built.lines : null,
+    source: mode === 'asm' ? String(text).trim() : null,
+    replacing, snap,
+  });
+  if (staged.stale) return staged;
+  if (!staged.ok) return staged;
+  undoToast(app, pick(`書き換えました（${built.bytes.length / 4} 命令）`, `Patched (${built.bytes.length / 4} instruction${built.bytes.length === 4 ? '' : 's'})`));
+  return { ok: true, bytes: built.bytes, lines: built.lines };
+}
+
+/** 関数名 → アドレス（bl _strlen などのため）。初回だけ表を作る。 */
+function symbolResolver(app) {
+  let map = null;
+  return (name) => {
+    if (!map) {
+      map = new Map();
+      const names = app.symbols?.names || [];
+      for (let i = 0; i < names.length; i++) if (!map.has(names[i])) map.set(names[i], app.symbols.addrs[i]);
+    }
+    return map.has(name) ? map.get(name) : null;
+  };
 }
 
 /** Remove the active patch covering `addr` (menu "Revert patch"). */

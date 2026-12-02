@@ -76,6 +76,7 @@ export class CodeViewer {
     this.bookmarks = null;
     this.commentFor = null;
     this.patchFor = null;
+    this.onEditRow = opts.onEditRow || null;
     this.highlightedReg = null;
     this._onDocKeyDown = null;
     this.blockOverlay = null;
@@ -981,7 +982,8 @@ export class CodeViewer {
 
   _paintBase(el,row,top,address,bytes,mn,ops,fixedCtx) {
     const patch=address!=null&&this.patchFor?this.patchFor(address):null;
-    if(patch){if(patch.bytes)bytes=patch.bytes;if(this.mode==='asm'){mn=patch.mn;ops=patch.ops;}fixedCtx=null;}
+    let patchWas='';
+    if(patch){if(this.mode==='asm'&&mn&&mn!=='…'&&mn!=='???')patchWas=(lang()==='ja'?'// 元: ':'// was: ')+(mn+(ops?' '+ops:''));if(patch.bytes)bytes=patch.bytes;if(this.mode==='asm'){mn=patch.mn;ops=patch.ops;}fixedCtx=null;}
     if(el.style.display==='none')el.style.display='';if(el._top!==top){el.style.top=top+'px';el._top=top;}el._row=row;
     const addr=address==null?'':addrText(address);if(el._addr!==addr){el._a.textContent=addr;el._addr=addr;}
     let hex=null,ascii=null;if(bytes?.length){hex=bytesHex(bytes,0,bytes.length,!this.hexJoined);if(this.mode==='hex')ascii=bytesAscii(bytes,0,bytes.length);}
@@ -992,7 +994,7 @@ export class CodeViewer {
     if(this.mode==='asm'){if(el._mn!==mn){el._m.textContent=mn;el._mn=mn;}this._setOps(el,ops,mn);}else if(el._mn!==''){el._m.textContent='';el._mn='';this._setOps(el,'','');}
     const isFnStart=address!=null&&this.symbols.functionCount>0&&this.symbols.isFunctionStart(address);const blk=this.mode==='asm'&&row>=0?this.blockAt(row):null;
     const rawComment=address!=null&&this.commentFor?this.commentFor(address):null;
-    const userComment=typeof rawComment==='string'&&rawComment.trim()?'// '+rawComment.trim():'';
+    const userComment=(typeof rawComment==='string'&&rawComment.trim()?'// '+rawComment.trim():'')+(patchWas?(rawComment&&String(rawComment).trim()?'  ':'')+patchWas:'');
     if(this.showNotes&&this.mode==='asm'){
       const fnName=isFnStart?(this.symbols.nameAt(address)||''):'';if(el._fn!==fnName){el._f.textContent=fnName?'▼ '+fnName:'';el._fn=fnName;}
       const blkName=blk?.title||'';if(el._sblkName!==blkName){el._bt.textContent=blkName?'▼ '+blkName:'';el._sblkName=blkName;}
@@ -1159,6 +1161,7 @@ export class CodeViewer {
     }, passiveOpts);
 
     this.vp.addEventListener('pointerup', (e) => {
+      this.lastPointerType = e.pointerType || null;
       if (!gesture || e.pointerId !== gesture.pointerId) return;
       const active = gesture;
       clearTimer();
@@ -1238,6 +1241,15 @@ export class CodeViewer {
     this.vp.addEventListener('pointercancel', () => {
       suppressTargetJumpUntil = Date.now() + 450;
       reset();
+    }, plainOpts);
+    // ダブルクリックで、その行をその場で書き換える（行内エディタ）
+    this.vp.addEventListener('dblclick', (e) => {
+      if (typeof this.onEditRow !== 'function' || this.mode !== 'asm') return;
+      if (e.target?.closest?.('.inline-patch, .inline-patch-hint')) return;
+      const row = rowFrom(e.target);
+      if (row < 0) return;
+      e.preventDefault();
+      this.onEditRow(row);
     }, plainOpts);
     this.vp.addEventListener('contextmenu', (e) => {
       const row = rowFrom(e.target);

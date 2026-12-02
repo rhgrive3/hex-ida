@@ -1805,3 +1805,44 @@
   .patch-studio .patch-row .patch-before, .patch-studio .patch-row .patch-hex { grid-column: 2; }
   .patch-studio .patch-row-head { display: none; }
 }
+
+/* ── 行内エディタ（コードの行の上でそのまま書き換える） ───────── */
+.rows > .row.inline-editing .c-mn, .rows > .row.inline-editing .c-ops { visibility: hidden; }
+.rows .inline-patch {
+  position: absolute; z-index: 6; right: 8px;
+  display: flex; align-items: center; gap: 8px;
+  background: var(--surface); border-radius: 6px;
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.rows .inline-patch-input {
+  flex: 1 1 auto; min-width: 0; height: 100%;
+  border: 0; outline: 0; background: transparent; color: var(--label);
+  padding: 0 8px; font-size: max(16px, var(--code-size));
+}
+.rows .inline-patch-status { flex: 0 0 auto; padding-right: 8px; font-size: 12px; white-space: nowrap; }
+.rows .inline-patch-status.ok { color: #1f8a3b; }
+.rows .inline-patch-status.bad { color: var(--danger); font-weight: 700; }
+.rows .inline-patch-hint {
+  position: absolute; z-index: 7; right: 8px; max-width: 760px;
+  padding: 8px 10px; border-radius: 10px;
+  background: var(--surface); color: var(--label);
+  box-shadow: var(--shadow); border: 0.5px solid var(--separator);
+  font-size: 12.5px; line-height: 1.5; display: grid; gap: 4px;
+}
+.rows .inline-patch-hint:empty { display: none; }
+.rows .inline-patch-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.rows .inline-patch-chip { padding: 2px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.rows .inline-patch-form .mono, .patch-studio .patch-form .mono { color: var(--code-mn); margin-right: 8px; }
+.rows .inline-patch-note, .patch-studio .patch-form-note { color: var(--label-2); }
+.rows .inline-patch-explain .mono { color: var(--code-mn); font-weight: 600; }
+.rows .inline-patch-warn { color: #c96f00; }
+.rows .inline-patch-error { color: var(--danger); font-weight: 600; white-space: pre-wrap; }
+.rows .inline-patch-keys { color: var(--label-3); font-size: 11px; }
+.patch-studio .patch-syntax { margin: 0 16px 4px; display: grid; gap: 3px; font-size: 12.5px; }
+.patch-studio .patch-syntax:empty { display: none; }
+.patch-studio .patch-complete { margin: 0 6px 0 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.patch-studio .patch-explain { grid-column: 2 / -1; color: var(--label-2); font-family: -apple-system, system-ui, sans-serif; white-space: normal; font-size: 12px; }
+.toast.has-action { pointer-events: auto; display: flex; align-items: center; gap: 12px; }
+.toast .toast-action {
+  border: 0; background: transparent; color: #64d2ff; font-weight: 700; font-size: 13px; padding: 0; cursor: pointer;
+}

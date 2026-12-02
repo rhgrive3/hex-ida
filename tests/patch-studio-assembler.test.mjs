@@ -395,3 +395,21 @@ test('editor model: live build, hex mode alignment, preview rows and warnings', 
     setLang('ja');
   }
 });
+
+test('syntax help: completions (common first), forms, hex detection and Japanese explanations', async () => {
+  const { arm64SyntaxHelp } = await import('../js/patch-arm64-asm.js');
+  const { looksLikeHexInput, explainPatchLine } = await import('../js/ui/patch-studio-model.js');
+  assert.deepEqual(arm64SyntaxHelp('cs').completions.slice(0, 2), ['cset', 'csel']);
+  assert.deepEqual(arm64SyntaxHelp('ad').completions, ['add', 'adrp', 'adr', 'adds']);
+  assert.equal(arm64SyntaxHelp('ldr x0').forms[0][0], 'ldr Xt, [Xn, #8]');
+  assert.equal(arm64SyntaxHelp('b.e').forms.length, 1);
+  assert.deepEqual(arm64SyntaxHelp('mov x0, #1 // c').completions, []);
+  assert.equal(looksLikeHexInput('1F2003D5'), true);
+  assert.equal(looksLikeHexInput('1f 20 03 d5'), true);
+  assert.equal(looksLikeHexInput('0x1F,0x20,0x03,0xD5'), true);
+  assert.equal(looksLikeHexInput('bead'), false);
+  assert.equal(looksLikeHexInput('add'), false);
+  setLang('ja');
+  assert.match(explainPatchLine('cset w0, eq'), /等しいとき/);
+  assert.equal(explainPatchLine('.inst 0x1'), '');
+});

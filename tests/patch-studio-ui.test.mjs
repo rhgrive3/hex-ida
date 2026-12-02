@@ -282,3 +282,81 @@ test('menu / shortcut helpers: quickPatchAt and revertPatchAt', async () => {
     assert.equal(await quickPatchAt(app, 0x1004n, 'nop'), false, 'unsupported architectures fail closed');
   } finally { setLang('ja'); env.restore(); }
 });
+
+test('inline editor: type on the row, Enter stages and moves to the next row, Esc closes', async () => {
+  const env = installDom();
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
+  setLang('ja');
+  try {
+    const { openInlinePatch, inlinePatchOpen } = await import('../js/ui/inline-patch.js');
+    const { stagePatchText } = await import('../js/tools-base.js');
+    const { app } = makeApp();
+    const rows = [0x1000n, 0x1004n, 0x1008n, 0x100cn];
+    const rowsEl = new Node('div');
+    const vp = new Node('div');
+    globalThis.document.body.append(vp);
+    vp.append(rowsEl);
+    const pool = rows.map((_, i) => { const r = new Node('div'); r._row = i; r._top = i * 24; r._m = { offsetLeft: 120 }; rowsEl.append(r); return r; });
+    const program = { 0: ['b.eq', '#0x1010'], 1: ['bl', '#0x2000'], 2: ['mov', 'w0, #0'], 3: ['ret', ''] };
+    app.viewer = {
+      mode: 'asm', rowH: 24, rowsEl, vp, pool,
+      rowData: (row) => (rows[row] == null ? null : { address: rows[row], mnemonic: program[row][0], operands: program[row][1] }),
+      select() {}, revealRow() {}, invalidate() {},
+    };
+    const hooks = { stage: (a, addr, text) => stagePatchText(a, addr, text), fallback: () => { throw new Error('fallback not expected'); } };
+    assert.equal(await openInlinePatch(app, 2, hooks), true);
+    let input = rowsEl.querySelector('.inline-patch-input');
+    assert.equal(input.value, 'mov w0, #0', 'seeded with the current instruction');
+    input.value = 'cs';
+    input.dispatchEvent({ type: 'input' });
+    let hint = rowsEl.querySelector('.inline-patch-hint');
+    assert.deepEqual(hint.querySelectorAll('button').map((b) => b.textContent).slice(0, 2), ['cset', 'csel'], 'common mnemonics first');
+    input.dispatchEvent({ type: 'keydown', key: 'Tab' });
+    assert.equal(input.value, 'cset ');
+    input.value = 'cset w0, eq';
+    input.dispatchEvent({ type: 'input' });
+    assert.match(rowsEl.querySelector('.inline-patch-status').textContent, /✓ E0 17 9F 1A/);
+    assert.match(rowsEl.querySelector('.inline-patch-hint').textContent, /等しいとき/, 'explains the new instruction in Japanese');
+    input.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    await tick(30);
+    assert.equal(app.patches.size, 1);
+    assert.deepEqual(app.patches.list()[0].lines, ['cset w0, eq']);
+    input = rowsEl.querySelector('.inline-patch-input');
+    assert.equal(input.value, 'ret', 'Enter moves to the next row');
+    input.value = 'add x0, x1, #0x1001';
+    input.dispatchEvent({ type: 'input' });
+    assert.equal(rowsEl.querySelector('.inline-patch-status').textContent, '✗');
+    input.dispatchEvent({ type: 'keydown', key: 'Escape' });
+    assert.equal(inlinePatchOpen(), false);
+    assert.equal(rowsEl.querySelector('.inline-patch'), null);
+    assert.equal(app.patches.size, 1, 'Esc never stages');
+    // ARM64 only: other architectures fall back to the full editor
+    app.store.set({ architecture: 'x86_64' });
+    let fellBack = null;
+    assert.equal(await openInlinePatch(app, 0, { fallback: (a) => { fellBack = a; } }), false);
+    assert.equal(fellBack, 0x1000n);
+  } finally { globalThis.requestAnimationFrame = prevRaf; env.restore(); }
+});
+
+test('stagePatchText detects hex, replaces the patch at the same address, and offers undo in the toast', async () => {
+  const env = installDom();
+  setLang('ja');
+  try {
+    const { stagePatchText } = await import('../js/tools-base.js');
+    const { app } = makeApp();
+    let undone = 0;
+    app.undoEdit = () => { undone++; };
+    assert.equal((await stagePatchText(app, 0x1008n, '1F2003D5')).ok, true);
+    assert.equal(app.patches.list()[0].text, '1F 20 03 D5');
+    assert.equal((await stagePatchText(app, 0x1008n, 'mov w0, #1; ret')).ok, true);
+    assert.equal(app.patches.size, 1, 'same address is replaced');
+    assert.equal(app.patches.list()[0].after.length, 8);
+    const action = env.overlays.querySelector('.toast-action') || globalThis.document.body.querySelector('.toast-action');
+    assert.ok(action, 'toast has an undo button');
+    assert.equal(action.textContent, '元に戻す');
+    action.click();
+    assert.equal(undone, 1);
+    assert.equal((await stagePatchText(app, 0x1008n, 'frob x0')).ok, false);
+  } finally { env.restore(); }
+});
