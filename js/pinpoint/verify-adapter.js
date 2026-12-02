@@ -37,6 +37,9 @@ export {
 
 const DEFAULT_MAX_FUNC_BYTES = 4096;
 const DEFAULT_MAX_INSNS = 64;
+const MAX_OUTLINER_THUNK_INSNS = 8;
+const ARM64_IMM26_MIN = -33554432n; // -(1 << 25)
+const ARM64_IMM26_MAX = 33554431n;  // (1 << 25) - 1
 
 /**
  * Map `OBJC_HELPER_ID` (objc-runtime-helpers.js) -> WASM ABI v1 `HexFieldHelperId`
@@ -334,7 +337,7 @@ function extractBytesFromInstructions(instructions, maxFuncBytes) {
   return { bytes, inferredArch };
 }
 
-async function resolveFunctionBytes(fn, va, ctx, maxFuncBytes, byteCache) {
+async function resolveFunctionBytes(fn, va, ctx, maxFuncBytes, byteCache, helperTable = null, thunkCache = null) {
   const explicitBytes = fn?.bytes;
   if (explicitBytes instanceof Uint8Array) {
     return { bytes: explicitBytes, startVa: va ?? 0n, inferredArch: null };
@@ -408,9 +411,146 @@ async function resolveFunctionBytes(fn, va, ctx, maxFuncBytes, byteCache) {
     }
   }
 
+  const archHint = resolveArch(fn, ctx, inferredArch);
+  if (
+    bytes
+    && bytes.length >= 4
+    && (bytes.length & 3) === 0
+    && (archHint === HEX_FIELD_ARCH.ARM64 || archHint === HEX_FIELD_ARCH.ARM64E)
+  ) {
+    bytes = await inlineArm64TailThunk(
+      bytes,
+      startVa,
+      helperTable,
+      ctx,
+      maxFuncBytes,
+      thunkCache,
+    );
+  }
+
   const out = { bytes, startVa, inferredArch };
   byteCache.set(cacheKey, out);
   return out;
+}
+
+function isArm64UncondTerminator(word) {
+  // RET (0xD65F03C0), RETAA (0xD65F0BFF), RETAB (0xD65F0FFF), or unconditional B (op >> 26 === 0x05)
+  const w = word >>> 0;
+  return w === 0xD65F03C0
+    || w === 0xD65F0BFF
+    || w === 0xD65F0FFF
+    || (w >>> 26) === 0x05;
+}
+
+async function fetchArm64ThunkWords(targetVa, ctx, thunkCache) {
+  if (thunkCache && thunkCache.has(targetVa)) {
+    return thunkCache.get(targetVa);
+  }
+  let result = null;
+  if (typeof ctx.analyze === 'function') {
+    let analyzed = null;
+    try {
+      const range = ctx.program && typeof ctx.program.functionRange === 'function'
+        ? ctx.program.functionRange(targetVa)
+        : null;
+      const endVa = toBigIntOrNull(range?.end);
+      analyzed = await ctx.analyze(targetVa, endVa ?? undefined);
+    } catch {
+      analyzed = null;
+    }
+    const insns = analyzed?.instructions;
+    if (Array.isArray(insns) && insns.length > 0) {
+      const words = [];
+      let terminated = false;
+      const limit = Math.min(insns.length, MAX_OUTLINER_THUNK_INSNS);
+      for (let i = 0; i < limit; i++) {
+        const insn = insns[i];
+        if (!insn || typeof insn.word !== 'number') {
+          words.length = 0;
+          break;
+        }
+        const w = insn.word >>> 0;
+        words.push(w);
+        if (isArm64UncondTerminator(w)) {
+          terminated = true;
+          break;
+        }
+      }
+      if (words.length > 0 && (terminated || insns.length <= MAX_OUTLINER_THUNK_INSNS)) {
+        const thunkStartVa = toBigIntOrNull(analyzed.startAddress ?? insns[0]?.address) ?? targetVa;
+        result = { words, startVa: thunkStartVa };
+      }
+    }
+  }
+  if (thunkCache) thunkCache.set(targetVa, result);
+  return result;
+}
+
+/**
+ * 1-hop LLVM MachineOutliner tail-call thunk inlining for ARM64/ARM64E.
+ *
+ * If `bytes` ends with an unconditional branch `b <targetVa>` (op >> 26 === 0x05)
+ * whose target is not a known runtime helper stub, fetch the thunk via `ctx.analyze`
+ * and—if it is a short outlined thunk (<= 8 instructions)—replace the trailing branch
+ * with the thunk's instructions, relocating any PC-relative `b`/`bl` targets inside
+ * the thunk to their new VA. Max 1 hop; returns original `bytes` if out of range.
+ */
+async function inlineArm64TailThunk(bytes, startVa, helperTable, ctx, maxFuncBytes, thunkCache) {
+  if (!bytes || bytes.length < 4 || (bytes.length & 3) !== 0 || startVa == null) return bytes;
+  const wordCount = bytes.length >>> 2;
+  const lastIdx = wordCount - 1;
+  const srcDv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const lastWord = srcDv.getUint32(lastIdx * 4, true);
+
+  // Only unconditional direct branch: B <imm26> (top 6 bits === 0b000101 === 0x05)
+  if ((lastWord >>> 26) !== 0x05) return bytes;
+
+  const imm26 = ((lastWord & 0x03FFFFFF) << 6) >> 6;
+  const lastInsnVa = startVa + BigInt(lastIdx * 4);
+  const targetVa = lastInsnVa + BigInt(imm26) * 4n;
+
+  // Do not inline self-loops or runtime helper stubs.
+  if (targetVa === startVa || (helperTable && helperTable.has(targetVa))) {
+    return bytes;
+  }
+
+  const thunk = await fetchArm64ThunkWords(targetVa, ctx, thunkCache);
+  if (!thunk || thunk.words.length === 0 || thunk.words.length > MAX_OUTLINER_THUNK_INSNS) {
+    return bytes;
+  }
+
+  const combinedWords = lastIdx + thunk.words.length;
+  if (combinedWords * 4 > maxFuncBytes) return bytes;
+
+  // Relocate PC-relative B (0x05) and BL (0x25) instructions inside the thunk.
+  const relocatedThunk = new Uint32Array(thunk.words.length);
+  for (let k = 0; k < thunk.words.length; k++) {
+    const w = thunk.words[k] >>> 0;
+    const top6 = w >>> 26;
+    if (top6 === 0x05 || top6 === 0x25) {
+      const origImm26 = ((w & 0x03FFFFFF) << 6) >> 6;
+      const origInsnVa = thunk.startVa + BigInt(k * 4);
+      const origTargetVa = origInsnVa + BigInt(origImm26) * 4n;
+      const newInsnVa = startVa + BigInt((lastIdx + k) * 4);
+      const deltaBytes = origTargetVa - newInsnVa;
+      if ((deltaBytes & 3n) !== 0n) return bytes;
+      const newImm26 = deltaBytes >> 2n;
+      if (newImm26 < ARM64_IMM26_MIN || newImm26 > ARM64_IMM26_MAX) {
+        return bytes;
+      }
+      relocatedThunk[k] = ((top6 << 26) | (Number(newImm26) & 0x03FFFFFF)) >>> 0;
+    } else {
+      relocatedThunk[k] = w;
+    }
+  }
+
+  const combined = new Uint8Array(combinedWords * 4);
+  combined.set(bytes.subarray(0, lastIdx * 4), 0);
+  const dstDv = new DataView(combined.buffer);
+  for (let k = 0; k < relocatedThunk.length; k++) {
+    dstDv.setUint32((lastIdx + k) * 4, relocatedThunk[k], true);
+  }
+  return combined;
 }
 
 function resolveArch(item, ctx, inferredArch = null) {
@@ -474,6 +614,7 @@ export async function verifyFieldAccessesBatch(candidates, ctx = {}) {
   const tasks = [];
   const taskMeta = [];
   const byteCache = new Map();
+  const thunkCache = new Map();
 
   for (let ci = 0; ci < list.length; ci++) {
     const cand = list[ci];
@@ -509,6 +650,8 @@ export async function verifyFieldAccessesBatch(candidates, ctx = {}) {
         context,
         maxFuncBytes,
         byteCache,
+        helperTable,
+        thunkCache,
       );
       const funcVa = resolved.startVa ?? rawVa ?? 0n;
       const bytes = resolved.bytes;
