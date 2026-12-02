@@ -767,9 +767,32 @@ export function createDecompilerProvenanceView(query, options = {}) {
   viewMenuPanel.hidden = true;
   viewMenuPanel.setAttribute('role', 'group');
   viewMenuPanel.setAttribute('aria-label', text('表示の切り替え', 'Display options'));
+  /* Keep the dropdown inside the visible viewport. On a landscape phone the
+     panel opened below the toolbar and ran ~55px past the bottom edge, so its
+     last toggles could not be reached. Open on whichever side has more room
+     and scroll inside the panel when neither side fits it whole. */
+  const fitViewMenuPanel = () => {
+    if (typeof window === 'undefined' || typeof viewMenuButton.getBoundingClientRect !== 'function') return;
+    const style = viewMenuPanel.style;
+    if (!style) return;
+    style.maxHeight = '';
+    viewMenuPanel.classList?.remove?.('opens-up');
+    const viewportHeight = window.visualViewport?.height || window.innerHeight || 0;
+    if (!(viewportHeight > 0)) return;
+    const anchor = viewMenuButton.getBoundingClientRect();
+    const margin = 8;
+    const below = viewportHeight - anchor.bottom - margin - 4;
+    const above = anchor.top - margin - 4;
+    const needed = viewMenuPanel.scrollHeight || 0;
+    const up = needed > below && above > below;
+    viewMenuPanel.classList?.toggle?.('opens-up', up);
+    const room = Math.max(120, Math.floor(up ? above : below));
+    if (needed > room) style.maxHeight = room + 'px';
+  };
   const setViewMenuOpen = (open) => {
     viewMenuPanel.hidden = !open;
     viewMenuButton.setAttribute('aria-expanded', String(open));
+    if (open) fitViewMenuPanel();
   };
   viewMenuButton.addEventListener('click', () => setViewMenuOpen(viewMenuPanel.hidden));
   viewMenu.addEventListener?.('keydown', (event) => {

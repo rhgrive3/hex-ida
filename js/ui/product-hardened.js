@@ -1,6 +1,6 @@
 import { installProductUI as installBaseProductUI, editBookmarkNote, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt } from './product.js';
 import { createProductSurfaceQueries } from '../analysis/query/product-surface.js';
-import { FUNCTION_TABS, EXPLORER_SCOPES } from './registry.js';
+import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner } from './registry.js';
 import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs } from './primitives.js';
 import { addrHex } from '../format.js';
 import { menu } from '../ui.js';
@@ -285,7 +285,7 @@ function wrapRouteView(view, routeHost) {
 function prepareRouteShell(appRoot, routeHost, route) {
   appRoot.classList.toggle('ui-code-route', route.route.id === 'code');
   appRoot.classList.toggle('ui-screen-route', route.route.id !== 'code');
-  const activeNavId = route.route.id === 'finding' ? 'results' : route.route.id;
+  const activeNavId = primaryNavOwner(route.route.id);
   for (const button of appRoot.querySelectorAll('.ui-bottom-nav [data-route-id]')) {
     button.setAttribute('aria-current', button.dataset.routeId === activeNavId ? 'page' : 'false');
   }
@@ -327,7 +327,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
         { label: text('名前を付ける', 'Rename'), action: () => showRename(app, address) },
         { label: text('メモを書く', 'Comment'), action: () => showComment(app, address) },
         { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => showPatches(app, address) },
-        { label: text('アセンブリへ', 'Open assembly'), action: () => router.navigate(`/code/${address.toString()}`) },
+        { label: text('逆アセンブル', 'Disassembly'), action: () => router.navigate(`/code/${address.toString()}`) },
       ], r.left + r.width / 2, r.bottom + 4);
     },
   }));
@@ -391,7 +391,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       const value = result.value || {};
       const grid = h('div', 'ui-card-grid');
       const identity = card(text('コードの分類', 'Code identity'), {
-        subtitle:text('見つかった手がかりから、この関数がどんな種類のコードかを推定します。', 'Uses the same classification authority as Explorer, with explicit semantic refinement after function analysis.'),
+        subtitle:text('シグネチャと意味解析による推定分類。', 'Uses the same classification authority as Explorer, with explicit semantic refinement after function analysis.'),
       });
       identity.body.append(listRow({
         title:classificationLabel(value.classification),
@@ -443,14 +443,14 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       facts.body.append(listRow({ title:text('解析状態', 'Analysis status'), badge:unifiedStatus.badge }));
       grid.append(facts.root);
 
-      const next = card(text('次に見る', 'Next steps'));
+      const next = card(text('関連ビュー', 'Related views'));
       for (const [dest, label] of [
-        [`/function/${address.toString()}/pseudocode`, text('疑似Cで読む', 'Read pseudocode')],
-        [`/code/${address.toString()}`, text('アセンブリへ', 'Open assembly')],
-        [`/function/${address.toString()}/flow`, text('分岐とループを見る', 'Inspect branches and loops')],
-        [`/function/${address.toString()}/calls`, text('呼び出し', 'Call graph')],
-        [`/function/${address.toString()}/evidence`, text('なぜそう言えるか', 'Review evidence')],
-        [`/function/${address.toString()}/runtime`, text('実行して確かめる', 'Verify at runtime')],
+        [`/function/${address.toString()}/pseudocode`, text('疑似C', 'Pseudo-C')],
+        [`/code/${address.toString()}`, text('逆アセンブル', 'Disassembly')],
+        [`/function/${address.toString()}/flow`, text('制御フロー', 'Control flow')],
+        [`/function/${address.toString()}/calls`, text('呼び出し関係', 'Call graph')],
+        [`/function/${address.toString()}/evidence`, text('根拠', 'Evidence')],
+        [`/function/${address.toString()}/runtime`, text('実行時検証', 'Runtime verification')],
       ]) next.body.append(listRow({ title:label, onClick:() => router.navigate(dest) }));
       grid.append(next.root);
       content.replaceChildren(grid);
@@ -484,7 +484,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
   const detailId = route.route.id === 'finding' || route.params?.id != null ? String(route.params.id || '') : null;
   const s = screen(detailId ? text('結果の詳細', 'Finding Detail') : text('結果', 'Results'), {
     id:detailId ? 'finding' : 'results',
-    subtitle:detailId ? text('見つかった結果と、その根拠の状態です。', 'Shows the canonical claim and evidence verdict.') : text('自動解析で見つかった結果です。状態は解析エンジンの判定をそのまま表示します。', 'Shows analysed claims using canonical verdicts without UI confidence thresholds.'),
+    subtitle:detailId ? text('検出結果と根拠の判定。', 'Claim and evidence verdict.') : text('自動解析の検出結果。判定は解析エンジンの出力そのまま。', 'Analysed claims with canonical verdicts.'),
   });
   const host = h('div', 'ui-stack');
   if (detailId && !app.store?.get?.('fileInfo')) {

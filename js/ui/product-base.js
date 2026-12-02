@@ -1,10 +1,12 @@
 import { ProductRouter, createChildTaskScope } from './router.js';
 import {
   ROUTES, PRIMARY_NAV, EXPLORER_SCOPES, FUNCTION_TABS, createActionRegistry,
+  primaryNavOwner,
 } from './registry.js';
 import {
   h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge,
   tabs, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs } from './primitives.js';
+import { icon as uiIcon } from './icons.js';
 import { renderSecondaryRoute } from './secondary.js';
 import * as formatMod from '../format.js';
 import { pick, t, isJa as i18nIsJa, lang as i18nLang } from '../i18n.js';
@@ -648,7 +650,7 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
   const render = () => {
     const steps = missionSteps(app);
     const doneCount = steps.filter((x) => x.done).length;
-    const heading = h('h3', 'ui-quickstart-heading', text(`ミッション ${doneCount} / ${steps.length}`, `Mission ${doneCount} / ${steps.length}`));
+    const heading = h('h3', 'ui-quickstart-heading', text(`進捗 ${doneCount} / ${steps.length}`, `Progress ${doneCount} / ${steps.length}`));
     const list = h('ol', 'ui-mission-steps');
     const next = steps.find((x) => !x.done) || null;
     const fn = missionFunction(app);
@@ -775,19 +777,25 @@ export function buildInitialLandingCard(app, router, { onDismiss = null } = {}) 
   const fnCount = Number(app?.symbols?.functionCount ?? app?.symbols?.funcs?.length ?? 0);
   const subtitleParts = [
     fnCount > 0 ? text(`関数 ${fnCount.toLocaleString()} 件`, `${fnCount.toLocaleString()} functions`) : null,
-    text('まずは気になる目的やクラス・関数から選んで解析を始められます。', 'Pick a goal, class, or frequently called function to get started.'),
   ].filter(Boolean);
-  const c = card(tText('quickstart.title', { name: fileName }, `${fileName} — クイックスタート`, `${fileName} — Quick Start`), {
+  const c = card(tText('quickstart.title', { name: fileName }, fileName, fileName), {
     subtitle: subtitleParts.join(' · '),
     className: 'ui-quickstart-card',
   });
   if (typeof onDismiss === 'function') {
-    const dismissBtn = uiButton(tText('quickstart.dismiss', null, '閉じる', 'Dismiss'), {
-      cls: 'ui-secondary-action ui-quickstart-dismiss',
+    /* A corner close control, like every other dismissible surface. As a full
+       button at the top of the body it read as the card's first action. */
+    const dismissBtn = uiButton(null, {
+      cls: 'ui-icon-button ui-quickstart-dismiss',
       ariaLabel: tText('quickstart.dismissAria', null, 'クイックスタートを閉じる', 'Dismiss quick start'),
       onClick: onDismiss,
     });
-    c.body.append(dismissBtn);
+    dismissBtn.title = tText('quickstart.dismiss', null, '閉じる', 'Dismiss');
+    const closeGlyph = uiIcon('close', { size: 18 });
+    if (closeGlyph) dismissBtn.append(closeGlyph);
+    else dismissBtn.textContent = '×';
+    c.root.classList.add('has-dismiss');
+    c.root.append(dismissBtn);
   }
 
   const goalsWrap = h('div', 'ui-quickstart-section ui-quickstart-goals');
@@ -970,10 +978,10 @@ function runInvestigation(app, query) {
 }
 
 function renderInvestigate(app, router, route = null, routeContext = {}) {
-  const s = screen(text('何を知りたい？', 'What do you want to know?'), {
+  const s = screen(text('調査', 'Investigate'), {
     id: 'investigate',
-    subtitle: text('探したい処理や値を入力すると、候補関数を自動で絞り込みます。',
-      'Enter what you want to find to rank candidate routines automatically.'),
+    subtitle: text('処理や値の説明から、候補関数を順位付けします。',
+      'Rank candidate routines from a description of the behavior or value.'),
   });
   const hero = card(null, { className: 'ui-investigate-hero' });
   const form = h('form', 'ui-goal-form');
@@ -1014,7 +1022,7 @@ for (const preset of [
   }));
 }
 if (isTruncatedWithoutFunctions(app)) hero.body.append(buildTruncatedGoalWarning());
-hero.body.append(suggestions, sectionTitle(text('よくある目的', 'Common goals')), commonGoals);
+hero.body.append(suggestions, sectionTitle(text('よく使う調査', 'Common searches')), commonGoals);
 let disposed = false;
 if (!app.store?.get?.('fileInfo')) {
   s.body.append(emptyState(
@@ -1091,9 +1099,9 @@ if (app.store?.get?.('fileInfo')) {
   s.body.append(missionCard.root);
 }
 
-  const overview = card(text('自動で分かったこと', 'Automatic overview'), {
-    subtitle: text('ファイル全体の地図を作り、候補・根拠・未確認点をまとめます。',
-      'Build a map of the binary and summarize candidates, evidence and unknowns.'),
+  const overview = card(text('自動解析', 'Auto analysis'), {
+    subtitle: text('バイナリ全体を走査し、候補・根拠・未確認点を集計します。',
+      'Scans the whole binary and tallies candidates, evidence and unknowns.'),
   });
   overview.body.append(uiButton(text('概要を更新する', 'Refresh overview'), {
     cls: 'ui-secondary-action', onClick: () => requireFile(app, () => app.openOverview()),
@@ -1848,8 +1856,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const scope = EXPLORER_SCOPES.some((x) => x.id === normalizedScope) ? normalizedScope : 'functions';
   const s = screen(text('索引', 'Explorer'), {
     id: 'explorer',
-    subtitle: text('関数・文字列・型・データ・外部API・セクションを、ここでまとめて探せます。',
-      'Browse functions, strings, types, data, external APIs and sections with one search.'),
+    subtitle: text('関数・文字列・型・データ・外部API・セクション',
+      'Functions, strings, types, data, external APIs and sections'),
   });
   const controls = h('div', 'ui-explorer-controls');
   const scopes = tabs(EXPLORER_SCOPES, scope, (id) => router.navigate('/explorer/' + id + (search.value.trim() ? '?q=' + encodeURIComponent(search.value.trim()) : '')), { panelId: 'ui-explorer-panel', label: text('索引の種類', 'Explorer categories') });
@@ -2653,7 +2661,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       { label: text('名前を付ける', 'Rename'), action: () => showRename(app, addr) },
       { label: text('メモを書く', 'Comment'), action: () => showComment(app, addr) },
       { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app, addr)) },
-      { label: text('アセンブリへ', 'Open assembly'), action: () => router.navigate('/code/' + addr.toString()) },
+      { label: text('逆アセンブル', 'Disassembly'), action: () => router.navigate('/code/' + addr.toString()) },
     ], r.left + r.width / 2, r.bottom + 4);
   } }));
   const s = screen(functionName(app, addr), { id: 'function', subtitle: addressText(addr), actions });
@@ -2922,7 +2930,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const insnCount = res.instructions || res.model?.instructions?.length || 0;
     const fnSize = res.size || (res.model?.end != null && res.model?.start != null ? Number(res.model.end - res.model.start) : 0);
     facts.body.append(listRow({ title: text('命令数', 'Instructions'), meta: String(insnCount) }));
-    facts.body.append(listRow({ title: text('ブロック数', 'Basic blocks'), meta: formatBlockCount(res.model?.blocks?.length || 0, { instructions: insnCount, size: fnSize }) }));
+    facts.body.append(listRow({ title: text('ブロック数', 'Basic blocks'), meta: formatBlockCount((res.model?.basicBlocks || res.model?.blocks)?.length || 0, { instructions: insnCount, size: fnSize }) }));
     facts.body.append(listRow({ title: text('アドレス', 'Address'), meta: addressText(addr), mono: true }));
     facts.body.append(listRow({ title: text('アーキテクチャ', 'Architecture'), meta: architectureOf(app) }));
     grid.append(facts.root);
@@ -2998,14 +3006,14 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       grid.append(recoveredCard.root);
     }
-    const next = card(text('次に見る', 'Next steps'));
+    const next = card(text('関連ビュー', 'Related views'));
     for (const [dest, label] of [
-      ['/function/' + addr.toString() + '/pseudocode', text('疑似Cで読む', 'Read pseudocode')],
-      ['/code/' + addr.toString(), text('アセンブリへ', 'Open assembly')],
-      ['/function/' + addr.toString() + '/flow', text('分岐とループを見る', 'Inspect branches and loops')],
-      ['/function/' + addr.toString() + '/calls', text('呼び出し', 'Call graph')],
-      ['/function/' + addr.toString() + '/evidence', text('なぜそう言えるか', 'Review evidence')],
-      ['/function/' + addr.toString() + '/runtime', text('実行して確かめる', 'Verify at runtime')],
+      ['/function/' + addr.toString() + '/pseudocode', text('疑似C', 'Pseudo-C')],
+      ['/code/' + addr.toString(), text('逆アセンブル', 'Disassembly')],
+      ['/function/' + addr.toString() + '/flow', text('制御フロー', 'Control flow')],
+      ['/function/' + addr.toString() + '/calls', text('呼び出し関係', 'Call graph')],
+      ['/function/' + addr.toString() + '/evidence', text('根拠', 'Evidence')],
+      ['/function/' + addr.toString() + '/runtime', text('実行時検証', 'Runtime verification')],
     ]) next.body.append(listRow({ title: label, onClick: () => router.navigate(dest) }));
     grid.append(next.root);
     content.replaceChildren(grid);
@@ -5857,7 +5865,7 @@ export function installProductUI(app) {
       }
       appRoot.classList.toggle('ui-code-route', route.route.id === 'code');
       appRoot.classList.toggle('ui-screen-route', route.route.id !== 'code');
-      const activeNavId = route.route.id === 'finding' ? 'results' : route.route.id;
+      const activeNavId = primaryNavOwner(route.route.id);
       for (const b of nav.querySelectorAll('[data-route-id]')) b.setAttribute('aria-current', b.dataset.routeId === activeNavId ? 'page' : 'false');
       if (route.route.id === 'code') {
         updateScreenTitle(null);
@@ -6019,7 +6027,11 @@ export function installProductUI(app) {
 
   for (const item of PRIMARY_NAV) {
     const navLabel = !ja() && item.labelEn ? item.labelEn : item.label;
-    const b = uiButton(item.icon + '\n' + navLabel, { cls: 'ui-nav-item', onClick: () => router.navigate(item.route) });
+    const b = uiButton(null, { cls: 'ui-nav-item', onClick: () => router.navigate(item.route) });
+    const glyph = uiIcon(item.routeId, { size: 20, cls: 'ui-nav-icon' });
+    if (glyph) b.append(glyph);
+    else b.append(h('span', 'ui-nav-icon', item.icon));
+    b.append(h('span', 'ui-nav-label', navLabel));
     b.dataset.routeId = item.routeId;
     nav.append(b);
   }
