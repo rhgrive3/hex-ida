@@ -493,7 +493,8 @@ export function showStrings(app) {
             sub:addrHex(row.addr),
             onTap:() => {
               sheet.close();
-              if (typeof app.goToStringAddress === 'function') app.goToStringAddress(active, row.addr);
+              if (app?.analysisQueries) showXrefs(app, row.addr);
+              else if (typeof app.goToStringAddress === 'function') app.goToStringAddress(active, row.addr);
               else app.goToAddress(row.addr, { announce:true });
             },
           }));
@@ -596,7 +597,15 @@ export function showXrefs(app, target) {
   let totalTrusted = true;
   let loading = false;
   const more = tapRow(t('search.more'), { onTap:() => { void loadNext(); } });
-  sheet.body.append(el('div', 'hint', `${addrHex(target)}\n${t('xref.hint')}`), status, results);
+  const openTargetBtn = button(
+    pick('参照先アドレスを見る (Code / Hex)', 'Open target address (Code / Hex)'),
+    'chip',
+    () => {
+      sheet.close();
+      try { app.goToAddress?.(BigInt(target), { announce:true, preferPseudocode:false }); } catch { /* ignore */ }
+    },
+  );
+  sheet.body.append(el('div', 'hint', `${addrHex(target)}\n${t('xref.hint')}`), openTargetBtn, status, results);
 
   const updateStatus = () => {
     const state = completeness || 'unknown';
@@ -628,12 +637,18 @@ export function showXrefs(app, target) {
       let site;
       try { site = BigInt(siteRaw); } catch { continue; }
       const fn = app.symbols?.functionAt?.(site) ?? null;
-      const owner = fn ? (app.symbols?.nameAt?.(fn.start) || addrHex(fn.start)) : addrHex(site);
+      let callerStart = fn?.start ?? null;
+      if (callerStart == null && row?.caller != null) {
+        try { callerStart = BigInt(row.caller); } catch { callerStart = null; }
+      }
+      const owner = callerStart != null
+        ? (app.symbols?.nameAt?.(callerStart) || addrHex(callerStart))
+        : addrHex(site);
       frag.append(tapRow(owner, {
         sub:`${addrHex(site)} · ${String(row.kind || row.refKind || 'reference')}`,
         onTap:() => {
           sheet.close();
-          app.goToAddress(site, { announce:true });
+          app.goToAddress(site, { announce:true, preferPseudocode:true, functionStart:callerStart });
         },
       }));
     }
