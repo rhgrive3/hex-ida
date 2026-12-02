@@ -783,6 +783,171 @@ void test_batch_mixed_arches() {
 
 }  // namespace
 
+void test_l10_wave2_regressions() {
+  // [H-1] x86-64 SIB index multiply must not trigger signed integer overflow UB
+  {
+    // mov rax, 0x4000000000000000; mov rax, [rdi + rax*4]; ret
+    // 0x4000000000000000ULL * 4ULL wraps cleanly to 0 in 64-bit unsigned arithmetic.
+    std::vector<uint8_t> code;
+    push_bytes(code, {
+        0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
+        0x48, 0x8B, 0x04, 0x87,
+        0xC3,
+    });
+    HexFieldVerifyReq req{0x300000ULL, 0u, 0u, 0x18, 8u, HEX_FIELD_ARCH_X86_64,
+                          HEX_FIELD_CC_SYSV_X86_64, HEX_FIELD_REG_DEFAULT, HEX_FIELD_MODE_ANY, 0u, 0u};
+    const auto r = run_single(code, req);
+    assert(r.getter == 0u && r.setter == 0u && r.other_offsets == 1u);
+    assert(r.completeness == HEX_COMPLETENESS_EXACT);
+  }
+
+  // [H-2] ARM64 PRFM / PRFUM must be skipped as NOP (must not false-positive as LDR or clobber x0)
+  {
+    // prfm pldl1keep, [x0, #0x20]; ret  -> must NOT be a getter
+    std::vector<uint8_t> code;
+    push_u32(code, 0xF9801000u);  // prfm pldl1keep, [x0, #0x20]
+    push_u32(code, kArm64Ret);
+    HexFieldVerifyReq req{0x300100ULL, 0u, 0u, 0x20, 8u, HEX_FIELD_ARCH_ARM64,
+                          HEX_FIELD_CC_DARWIN_ARM64, HEX_FIELD_REG_DEFAULT, HEX_FIELD_MODE_ANY, 0u, 0u};
+    const auto r = run_single(code, req);
+    assert(r.getter == 0u && r.setter == 0u && r.other_offsets == 0u && r.via == HEX_VIA_NONE);
+  }
+  {
+    // prfm pldl1keep, [x0, #0x40] followed by real ldr x0, [x0, #0x20]; ret
+    // PRFM must neither clobber x0 (self) nor count as other_offsets.
+    std::vector<uint8_t> code;
+    push_u32(code, 0xF9802000u);  // prfm pldl1keep, [x0, #0x40]
+    push_u32(code, arm64_ldr_x_uimm(0u, 0u, 0x20u));
+    push_u32(code, kArm64Ret);
+    HexFieldVerifyReq req{0x300140ULL, 0u, 0u, 0x20, 8u, HEX_FIELD_ARCH_ARM64,
+                          HEX_FIELD_CC_DARWIN_ARM64, HEX_FIELD_REG_DEFAULT, HEX_FIELD_MODE_ANY, 0u, 0u};
+    const auto r = run_single(code, req);
+    assert(r.getter == 1u && r.exclusive == 1u && r.other_offsets == 0u && r.via == HEX_VIA_DIRECT);
+  }
+
+  // [H-3] ARM64 ADD (shifted register) LSR/ASR and ADD (extended register) option
+  {
+    // movz x9, #0x80; add x8, x0, x9, lsr #2 (=> self + 0x20); ldr x0, [x8, #0]; ret
+    std::vector<uint8_t> code;
+    push_u32(code, arm64_movz_x(9u, 0x80u));
+    push_u32(code, 0x8B490808u);  // add x8, x0, x9, lsr #2
+    push_u32(code, arm64_ldr_x_uimm(0u, 8u, 0u));
+    push_u32(code, kArm64Ret);
+    HexFieldVerifyReq req20{0x300200ULL, 0u, 0u, 0x20, 8u, HEX_FIELD_ARCH_ARM64,
+                            HEX_FIELD_CC_DARWIN_ARM64, HEX_FIELD_REG_DEFAULT, HEX_FIELD_MODE_ANY, 0u, 0u};
+    const auto r20 = run_single(code, req20);
+    assert(r20.getter == 1u && r20.exclusive == 1u && r20.via == HEX_VIA_DIRECT);
+
+    // Must NOT match 0x200 (old buggy LSL #2 calculation)
+    HexFieldVerifyReq req200 = req20;
+    req200.target_offset = 0x200;
+    const auto r200 = run_single(code, req200);
+    assert(r200.getter == 0u);
+  }
+  {
+    // ADD (extended register) UXTB: movz x9, #0x120; add x8, x0, w9, uxtb #0 (=> self + 0x20); ldr x0, [x8]; ret
+    // 0x8B290008: sf=1, op=0, S=0, 01011, opt=00, 1, rm=9, option=000(UXTB), imm3=0, rn=0, rd=8
+    std::vector<uint8_t> code;
+    push_u32(code, arm64_movz_x(9u, 0x0120u));
+    push_u32(code, 0x8B290008u);
+    push_u32(code, arm64_ldr_x_uimm(0u, 8u, 0u));
+    push_u32(code, kArm64Ret);
+    HexFieldVerifyReq req{0x300240ULL, 0u, 0u, 0x20, 8u, HEX_FIELD_ARCH_ARM64,
+                          HEX_FIELD_CC_DARWIN_ARM64, HEX_FIELD_REG_DEFAULT, HEX_FIELD_MODE_ANY, 0u, 0u};
+    const auto r = run_single(code, req);
+    assert(r.getter == 1u && r.exclusive == 1u);
+  }
+
+  // [M-1] x86-64 SUB (0x29/0x2B), ADD mem (0x03), 0x83 /4 (AND), 0xFF /0 (INC) must clobber dst reg
+  {
+    // mov rax, [rdi + 0x18]; sub rax, rdx; ret  -> NOT a pure getter
+    std::vector<uint8_t> code;
+    push_bytes(code, {0x48, 0x8B, 0x47, 0x18, 0x48, 0x29, 0xD0, 0xC3});
+    HexFieldVerifyReq req{0x300300ULL, 0u, 0u, 0x18, 8u, HEX_FIELD_ARCH_X86_64,
+                          HEX_FIELD_CC_SYSV_X86_64, HEX_FIELD_REG_DEFAULT, HEX_FIELD_MODE_ANY, 0u, 0u};
+    const auto r = run_single(code, req);
+    assert(r.getter == 0u);
+  }
+  {
+    // mov rax, [rdi + 0x18]; and rax, 0x7 (48 83 E0 07); ret -> NOT a pure getter
+    std::vector<uint8_t> code;
+    push_bytes(code, {0x48, 0x8B, 0x47, 0x18, 0x48, 0x83, 0xE0, 0x07, 0xC3});
+    HexFieldVerifyReq req{0x300320ULL, 0u, 0u, 0x18, 8u, HEX_FIELD_ARCH_X86_64,
+                          HEX_FIELD_CC_SYSV_X86_64, HEX_FIELD_REG_DEFAULT, HEX_FIELD_MODE_ANY, 0u, 0u};
+    const auto r = run_single(code, req);
+    assert(r.getter == 0u);
+  }
+  {
+    // mov rax, [rdi + 0x18]; inc rax (48 FF C0); ret -> NOT a pure getter
+    std::vector<uint8_t> code;
+    push_bytes(code, {0x48, 0x8B, 0x47, 0x18, 0x48, 0xFF, 0xC0, 0xC3});
+    HexFieldVerifyReq req{0x300340ULL, 0u, 0u, 0x18, 8u, HEX_FIELD_ARCH_X86_64,
+                          HEX_FIELD_CC_SYSV_X86_64, HEX_FIELD_REG_DEFAULT, HEX_FIELD_MODE_ANY, 0u, 0u};
+    const auto r = run_single(code, req);
+    assert(r.getter == 0u);
+  }
+  {
+    // mov rax, [rdi + 0x18]; add rax, [rsi] (48 03 06); ret -> NOT a pure getter
+    std::vector<uint8_t> code;
+    push_bytes(code, {0x48, 0x8B, 0x47, 0x18, 0x48, 0x03, 0x06, 0xC3});
+    HexFieldVerifyReq req{0x300360ULL, 0u, 0u, 0x18, 8u, HEX_FIELD_ARCH_X86_64,
+                          HEX_FIELD_CC_SYSV_X86_64, HEX_FIELD_REG_DEFAULT, HEX_FIELD_MODE_ANY, 0u, 0u};
+    const auto r = run_single(code, req);
+    assert(r.getter == 0u);
+  }
+
+  // [M-2] x86-64 MOV r32, imm32 zero-extension & MOV r8, imm8 (B0..B7) partial-reg clobber
+  {
+    // mov edx, 0x80000010; jmp objc_getProperty  -> offset must be +0x80000010 (zero-extended, NOT negative)
+    const uint64_t fva = 0x300400ULL;
+    const uint64_t stub_va = 0x500000ULL;
+    const std::vector<HexFieldHelperEntry> helpers = {
+        {stub_va, HEX_HELPER_OBJC_GET_PROPERTY, 0u, 0u},
+    };
+    std::vector<uint8_t> code;
+    push_bytes(code, {0xBA, 0x10, 0x00, 0x00, 0x80});  // mov edx, 0x80000010
+    push_x86_rel32_call_or_jmp(code, 0xE9u, fva, stub_va);
+    HexFieldVerifyReq req{fva, 0u, 0u, 0x80000010LL, 8u, HEX_FIELD_ARCH_X86_64,
+                          HEX_FIELD_CC_SYSV_X86_64, HEX_FIELD_REG_DEFAULT, HEX_FIELD_MODE_ANY, 0u, 0u};
+    const auto r = run_single(code, req, helpers);
+    assert(r.getter == 1u && r.via == HEX_VIA_GET_PROPERTY);
+  }
+  {
+    // mov rax, [rdi + 0x18]; mov ah, 1 (B4 01); ret -> ah clobbers rax (NOT rsp), so getter == 0
+    std::vector<uint8_t> code;
+    push_bytes(code, {0x48, 0x8B, 0x47, 0x18, 0xB4, 0x01, 0xC3});
+    HexFieldVerifyReq req{0x300440ULL, 0u, 0u, 0x18, 8u, HEX_FIELD_ARCH_X86_64,
+                          HEX_FIELD_CC_SYSV_X86_64, HEX_FIELD_REG_DEFAULT, HEX_FIELD_MODE_ANY, 0u, 0u};
+    const auto r = run_single(code, req);
+    assert(r.getter == 0u);
+  }
+
+  // [L-1] sign_extend exercised safely via extreme negative ARM64 B26 / LDUR displacements
+  {
+    // ldur x0, [x0, #-8]; ret  -> negative 9-bit sign_extend, no UB
+    std::vector<uint8_t> code;
+    push_u32(code, 0xF85F8000u);  // ldur x0, [x0, #-8]
+    push_u32(code, kArm64Ret);
+    HexFieldVerifyReq req{0x300500ULL, 0u, 0u, -8, 8u, HEX_FIELD_ARCH_ARM64,
+                          HEX_FIELD_CC_DARWIN_ARM64, HEX_FIELD_REG_DEFAULT, HEX_FIELD_MODE_ANY, 0u, 0u};
+    const auto r = run_single(code, req);
+    assert(r.getter == 1u && r.exclusive == 1u && r.measured_size == 8u);
+  }
+
+  // [L-2] ARM64 32-bit MOV Wd, Wm (sf == 0) must NOT propagate kSelfPlusOff
+  {
+    // mov w8, w0 (0x2A0003E8); ldr x0, [x8, #0x20]; ret -> w8 truncated self, must NOT be getter
+    std::vector<uint8_t> code;
+    push_u32(code, 0x2A0003E8u);  // mov w8, w0 (orr w8, wzr, w0)
+    push_u32(code, arm64_ldr_x_uimm(0u, 8u, 0x20u));
+    push_u32(code, kArm64Ret);
+    HexFieldVerifyReq req{0x300600ULL, 0u, 0u, 0x20, 8u, HEX_FIELD_ARCH_ARM64,
+                          HEX_FIELD_CC_DARWIN_ARM64, HEX_FIELD_REG_DEFAULT, HEX_FIELD_MODE_ANY, 0u, 0u};
+    const auto r = run_single(code, req);
+    assert(r.getter == 0u && r.setter == 0u && r.via == HEX_VIA_NONE);
+  }
+}
+
 int main() {
   test_abi_and_boundaries();
   test_direct_all_arches();
@@ -790,6 +955,7 @@ int main() {
   test_property_helpers_all_arches();
   test_swift_and_cxx_all_arches();
   test_batch_mixed_arches();
+  test_l10_wave2_regressions();
   std::printf("[PASS] test_field_access_verifier_native: all suites passed\n");
   return 0;
 }

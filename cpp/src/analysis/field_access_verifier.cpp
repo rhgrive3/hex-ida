@@ -26,7 +26,9 @@ inline uint64_t read_u64_le(const uint8_t* p) {
 }
 
 inline int64_t sign_extend(uint64_t val, uint32_t bits) {
-  const uint64_t mask = (bits >= 64u) ? ~0ULL : ((1ULL << bits) - 1ULL);
+  if (bits == 0u) return 0;
+  if (bits >= 64u) return static_cast<int64_t>(val);
+  const uint64_t mask = (1ULL << bits) - 1ULL;
   const uint64_t v = val & mask;
   const uint64_t sign_bit = 1ULL << (bits - 1u);
   if ((v & sign_bit) != 0ULL) {
@@ -710,6 +712,7 @@ HexFieldVerifyRes verify_arm64(
 
     // 8. ORR (shifted register): MOV rd, rm when rn == 31, shift == 0, imm6 == 0
     if ((w & 0x7F200000u) == 0x2A000000u) {
+      const uint8_t sf = static_cast<uint8_t>((w >> 31) & 1u);
       const uint8_t shift_type = static_cast<uint8_t>((w >> 22) & 3u);
       const uint8_t rm = static_cast<uint8_t>((w >> 16) & 31u);
       const uint8_t imm6 = static_cast<uint8_t>((w >> 10) & 63u);
@@ -717,7 +720,13 @@ HexFieldVerifyRes verify_arm64(
       const uint8_t rd = static_cast<uint8_t>(w & 31u);
       if (rd < 31u) {
         if (rn == 31u && shift_type == 0u && imm6 == 0u) {
-          gp[rd] = (rm == 31u) ? make_const(0) : gp[rm];
+          if (rm == 31u) {
+            gp[rd] = make_const(0);
+          } else if (sf == 0u && gp[rm].kind == ValKind::kSelfPlusOff) {
+            gp[rd] = make_unknown();
+          } else {
+            gp[rd] = gp[rm];
+          }
         } else {
           gp[rd] = make_unknown();
         }
@@ -757,23 +766,80 @@ HexFieldVerifyRes verify_arm64(
 
     // 10. ADD (shifted register) or ADD (extended register)
     if ((w & 0x7F200000u) == 0x0B000000u || (w & 0x7FE00000u) == 0x0B200000u) {
+      const uint8_t sf = static_cast<uint8_t>((w >> 31) & 1u);
       const bool is_ext = ((w & 0x00200000u) != 0u);
       const uint8_t rm = static_cast<uint8_t>((w >> 16) & 31u);
       const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
       const uint8_t rd = static_cast<uint8_t>(w & 31u);
       const uint8_t sh = is_ext ? static_cast<uint8_t>((w >> 10) & 7u)
                                 : static_cast<uint8_t>((w >> 10) & 63u);
+      const uint8_t shift_type = static_cast<uint8_t>((w >> 22) & 3u);
+      const uint8_t option = static_cast<uint8_t>((w >> 13) & 7u);
       if (rd < 31u) {
         const RegVal lhs = (rn < 31u) ? gp[rn] : make_unknown();
         const RegVal rhs = (rm < 31u) ? gp[rm] : make_const(0);
-        if (lhs.kind == ValKind::kSelfPlusOff && rhs.kind == ValKind::kConstImm && sh < 63u) {
-          const int64_t scaled = static_cast<int64_t>(static_cast<uint64_t>(rhs.val) << sh);
+
+        auto eval_rhs_const = [&](int64_t raw_val, int64_t& out_scaled) -> bool {
+          if (is_ext) {
+            if (sh > 4u) return false;
+            uint64_t ext_u64 = 0ULL;
+            const uint64_t u = static_cast<uint64_t>(raw_val);
+            switch (option) {
+              case 0u: ext_u64 = u & 0xFFULL; break;                                   // UXTB
+              case 1u: ext_u64 = u & 0xFFFFULL; break;                                 // UXTH
+              case 2u: ext_u64 = u & 0xFFFFFFFFULL; break;                             // UXTW
+              case 3u: ext_u64 = u; break;                                             // UXTX
+              case 4u: ext_u64 = static_cast<uint64_t>(sign_extend(u, 8u)); break;     // SXTB
+              case 5u: ext_u64 = static_cast<uint64_t>(sign_extend(u, 16u)); break;    // SXTH
+              case 6u: ext_u64 = static_cast<uint64_t>(sign_extend(u, 32u)); break;    // SXTW
+              case 7u: ext_u64 = u; break;                                             // SXTX
+              default: return false;
+            }
+            const uint64_t shifted = ext_u64 << sh;
+            out_scaled = static_cast<int64_t>(sf != 0u ? shifted : (shifted & 0xFFFFFFFFULL));
+            return true;
+          }
+          if (shift_type == 3u) return false;
+          if (sf == 0u) {
+            if (sh >= 32u) return false;
+            const uint32_t u32 = static_cast<uint32_t>(raw_val);
+            uint32_t res = 0u;
+            if (shift_type == 0u) {
+              res = u32 << sh;
+            } else if (shift_type == 1u) {
+              res = u32 >> sh;
+            } else {
+              res = (u32 >> sh) | (((u32 & 0x80000000u) != 0u && sh > 0u) ? (~0u << (32u - sh)) : 0u);
+            }
+            out_scaled = static_cast<int64_t>(res);
+            return true;
+          }
+          if (sh >= 64u) return false;
+          const uint64_t u64 = static_cast<uint64_t>(raw_val);
+          uint64_t res = 0ULL;
+          if (shift_type == 0u) {
+            res = u64 << sh;
+          } else if (shift_type == 1u) {
+            res = u64 >> sh;
+          } else {
+            res = (u64 >> sh) | (((u64 & (1ULL << 63)) != 0ULL && sh > 0u) ? (~0ULL << (64u - sh)) : 0ULL);
+          }
+          out_scaled = static_cast<int64_t>(res);
+          return true;
+        };
+
+        int64_t scaled = 0;
+        if (sf != 0u && lhs.kind == ValKind::kSelfPlusOff && rhs.kind == ValKind::kConstImm &&
+            eval_rhs_const(rhs.val, scaled)) {
           gp[rd] = make_self(wrapping_add_i64(lhs.val, scaled), lhs.from_ivar | rhs.from_ivar);
-        } else if (rhs.kind == ValKind::kSelfPlusOff && lhs.kind == ValKind::kConstImm && sh == 0u) {
+        } else if (sf != 0u && rhs.kind == ValKind::kSelfPlusOff && lhs.kind == ValKind::kConstImm &&
+                   sh == 0u && (!is_ext || option == 3u || option == 7u)) {
           gp[rd] = make_self(wrapping_add_i64(rhs.val, lhs.val), lhs.from_ivar | rhs.from_ivar);
-        } else if (lhs.kind == ValKind::kConstImm && rhs.kind == ValKind::kConstImm && sh < 63u) {
-          const int64_t scaled = static_cast<int64_t>(static_cast<uint64_t>(rhs.val) << sh);
-          gp[rd] = make_const(wrapping_add_i64(lhs.val, scaled), lhs.from_ivar | rhs.from_ivar);
+        } else if (lhs.kind == ValKind::kConstImm && rhs.kind == ValKind::kConstImm &&
+                   eval_rhs_const(rhs.val, scaled)) {
+          int64_t sum = wrapping_add_i64(lhs.val, scaled);
+          if (sf == 0u) sum = static_cast<int64_t>(static_cast<uint64_t>(sum) & 0xFFFFFFFFULL);
+          gp[rd] = make_const(sum, lhs.from_ivar | rhs.from_ivar);
         } else {
           gp[rd] = make_unknown();
         }
@@ -799,6 +865,11 @@ HexFieldVerifyRes verify_arm64(
       const uint8_t opc = static_cast<uint8_t>((w >> 22) & 3u);
       const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
       const uint8_t rt = static_cast<uint8_t>(w & 31u);
+
+      // PRFM / PRFUM (prefetch): is_fp == 0, size_bits == 3, opc == 2 -> NOP
+      if (is_fp == 0u && size_bits == 3u && opc == 2u) {
+        continue;
+      }
 
       bool is_store = false;
       uint32_t scale = size_bits;
@@ -1032,6 +1103,7 @@ struct X86Decoded {
   bool has_66 = false;
   bool has_rep = false;    // 0xF3
   bool has_repne = false;  // 0xF2
+  bool has_rex = false;
   uint8_t rex_w = 0u;
   uint8_t rex_r = 0u;
   uint8_t rex_x = 0u;
@@ -1079,6 +1151,7 @@ X86Decoded decode_x86_64(const uint8_t* code, uint32_t code_len, uint32_t pos) {
 
   if (cur < max_end && (code[cur] & 0xF0u) == 0x40u) {
     const uint8_t rex = code[cur++];
+    d.has_rex = true;
     d.rex_w = (rex >> 3) & 1u;
     d.rex_r = (rex >> 2) & 1u;
     d.rex_x = (rex >> 1) & 1u;
@@ -1414,8 +1487,26 @@ HexFieldVerifyRes verify_x86_64(
 
     // 6. MOV reg, imm (B0..BF)
     if (d.map == 0u && d.opcode >= 0xB0u && d.opcode <= 0xBFu) {
-      const uint8_t reg = static_cast<uint8_t>((d.rex_b << 3) | (d.opcode & 7u));
-      gp[reg] = make_const(d.imm);
+      if (d.opcode <= 0xB7u) {
+        // MOV r8, imm8: partial 8-bit register write -> clobber enclosing GP reg.
+        uint8_t reg = static_cast<uint8_t>((d.rex_b << 3) | (d.opcode & 7u));
+        if (!d.has_rex && d.opcode >= 0xB4u) {
+          reg = static_cast<uint8_t>(d.opcode - 0xB4u);  // ah/ch/dh/bh -> rax..rbx
+        }
+        if (reg != kX86Rsp) gp[reg] = make_unknown();
+      } else {
+        const uint8_t reg = static_cast<uint8_t>((d.rex_b << 3) | (d.opcode & 7u));
+        if (d.has_66 && !d.rex_w) {
+          // MOV r16, imm16: partial 16-bit write -> clobber.
+          if (reg != kX86Rsp) gp[reg] = make_unknown();
+        } else if (!d.rex_w) {
+          // MOV r32, imm32: zero-extends 32-bit immediate to 64-bit register.
+          const uint64_t zext = static_cast<uint64_t>(static_cast<uint32_t>(d.imm));
+          gp[reg] = make_const(static_cast<int64_t>(zext));
+        } else {
+          gp[reg] = make_const(d.imm);
+        }
+      }
       continue;
     }
 
@@ -1452,7 +1543,8 @@ HexFieldVerifyRes verify_x86_64(
         uint8_t iv = gp[d.base_reg].from_ivar;
         if (d.has_index) {
           if (gp[d.index_reg].kind != ValKind::kConstImm) return;
-          const int64_t scaled = gp[d.index_reg].val * static_cast<int64_t>(d.scale);
+          const int64_t scaled = static_cast<int64_t>(
+              static_cast<uint64_t>(gp[d.index_reg].val) * static_cast<uint64_t>(d.scale));
           off = wrapping_add_i64(off, scaled);
           iv |= gp[d.index_reg].from_ivar;
         }
@@ -1493,7 +1585,7 @@ HexFieldVerifyRes verify_x86_64(
       continue;
     }
 
-    // 10. ADD / SUB reg, imm (81 /0, 81 /5, 83 /0, 83 /5)
+    // 10. ALU reg, imm (81 /0..7, 83 /0..7)
     if (d.map == 0u && (d.opcode == 0x81u || d.opcode == 0x83u) && d.mod == 3u) {
       if (d.rm_reg == kX86Rsp) continue;  // stack frame adjust
       if (d.reg_field == 0u || d.reg_field == 5u) {
@@ -1505,6 +1597,9 @@ HexFieldVerifyRes verify_x86_64(
         } else {
           gp[d.rm_reg] = make_unknown();
         }
+      } else if (d.reg_field != 7u) {
+        // /1=OR, /2=ADC, /3=SBB, /4=AND, /6=XOR modify dst register; /7=CMP only sets flags.
+        gp[d.rm_reg] = make_unknown();
       }
       continue;
     }
@@ -1663,6 +1758,23 @@ HexFieldVerifyRes verify_x86_64(
         }
       }
       continue;
+    }
+
+    // 15. Fallback clobber for remaining decoded ALU/unary instructions that write a GP register.
+    if (d.map == 0u) {
+      if ((d.opcode == 0x29u || d.opcode == 0x01u || d.opcode == 0x31u) && d.mod == 3u) {
+        if (d.rm_reg != kX86Rsp) gp[d.rm_reg] = make_unknown();
+      } else if (d.opcode == 0x2Bu || d.opcode == 0x03u || d.opcode == 0x33u) {
+        if (d.reg_num != kX86Rsp) gp[d.reg_num] = make_unknown();
+      } else if (d.opcode == 0x80u && d.mod == 3u && d.reg_field != 7u) {
+        uint8_t dst = d.rm_reg;
+        if (!d.has_rex && dst >= 4u && dst <= 7u) {
+          dst = static_cast<uint8_t>(dst - 4u);
+        }
+        if (dst != kX86Rsp) gp[dst] = make_unknown();
+      } else if (d.opcode == 0xFFu && d.mod == 3u && (d.reg_field == 0u || d.reg_field == 1u)) {
+        if (d.rm_reg != kX86Rsp) gp[d.rm_reg] = make_unknown();
+      }
     }
   }
 
