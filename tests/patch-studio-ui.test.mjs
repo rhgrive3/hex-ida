@@ -1,0 +1,284 @@
+// Patch Studio UI — editor live preview, one-tap actions, re-editing a patch,
+// hex mode, the patch manager (enable / disable) and menu / shortcut helpers.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { PatchSet, patchedInstructionDisplay } from '../js/patch.js';
+import { setLang } from '../js/i18n.js';
+
+class ClassList {
+  constructor(owner) { this.owner = owner; this.set = new Set(); }
+  add(...xs) { for (const x of xs) if (x) this.set.add(x); }
+  remove(...xs) { for (const x of xs) this.set.delete(x); }
+  contains(x) { return this.set.has(x); }
+  toggle(x, force) { const on = force === undefined ? !this.set.has(x) : !!force; if (on) this.set.add(x); else this.set.delete(x); return on; }
+}
+
+class Node {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.children = [];
+    this.parentNode = null;
+    this.classList = new ClassList(this);
+    this.attributes = new Map();
+    this.dataset = {};
+    this.style = {};
+    this.listeners = new Map();
+    this._text = '';
+    this.value = '';
+    this.disabled = false;
+  }
+  get className() { return [...this.classList.set].join(' '); }
+  set className(v) { this.classList = new ClassList(this); for (const p of String(v || '').split(/\s+/).filter(Boolean)) this.classList.add(p); }
+  get textContent() { return this._text + this.children.map((c) => c.textContent).join(''); }
+  set textContent(v) { this._text = v == null ? '' : String(v); for (const c of this.children) c.parentNode = null; this.children = []; }
+  get isConnected() { let n = this; while (n) { if (n === globalThis.document?.body) return true; n = n.parentNode; } return false; }
+  get firstChild() { return this.children[0] || null; }
+  get childNodes() { return this.children; }
+  get childElementCount() { return this.children.length; }
+  append(...nodes) { for (const n of nodes) { if (n == null) continue; if (typeof n === 'string') { const t = new Node('#text'); t._text = n; this.append(t); continue; } if (n.parentNode) n.remove(); n.parentNode = this; this.children.push(n); } }
+  appendChild(n) { this.append(n); return n; }
+  prepend(...nodes) { for (const n of nodes.reverse()) { if (n.parentNode) n.remove(); n.parentNode = this; this.children.unshift(n); } }
+  replaceChildren(...nodes) { for (const c of this.children) c.parentNode = null; this.children = []; this._text = ''; this.append(...nodes); }
+  remove() { if (!this.parentNode) return; const i = this.parentNode.children.indexOf(this); if (i >= 0) this.parentNode.children.splice(i, 1); this.parentNode = null; }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+  removeAttribute(k) { this.attributes.delete(k); }
+  addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn); }
+  removeEventListener(type, fn) { const l = this.listeners.get(type) || []; const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); }
+  dispatchEvent(ev) { const e = { preventDefault() {}, stopPropagation() {}, target: this, currentTarget: this, ...ev }; for (const fn of [...(this.listeners.get(e.type) || [])]) fn(e); return true; }
+  click() { this.dispatchEvent({ type: 'click' }); }
+  focus() {} blur() {} select() {}
+  matches(sel) {
+    if (sel.startsWith('.')) return sel.slice(1).split('.').every((c) => this.classList.contains(c));
+    return this.tagName.toLowerCase() === sel.toLowerCase();
+  }
+  closest(sel) { let n = this; while (n && n.matches) { if (n.matches(sel)) return n; n = n.parentNode; } return null; }
+  querySelectorAll(sel) {
+    const plain = sel.split(':')[0].split(',')[0].trim();
+    const out = [];
+    const walk = (n) => { for (const c of n.children) { if (c.matches(plain)) out.push(c); walk(c); } };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 20, right: 100, bottom: 20 }; }
+}
+
+function installDom() {
+  const prev = { document: globalThis.document, window: globalThis.window, raf: globalThis.requestAnimationFrame };
+  const html = new Node('html');
+  const body = new Node('body');
+  const overlays = new Node('div'); overlays.id = 'overlays';
+  const toasts = new Node('div'); toasts.id = 'toasts';
+  body.append(overlays, toasts);
+  html.append(body);
+  globalThis.document = {
+    documentElement: html, body, activeElement: null,
+    createElement: (t) => new Node(t),
+    createTextNode: (t) => { const n = new Node('#text'); n._text = String(t); return n; },
+    createDocumentFragment: () => new Node('#fragment'),
+    getElementById: (id) => (id === 'overlays' ? overlays : id === 'toasts' ? toasts : null),
+    querySelector: (s) => html.querySelector(s),
+    querySelectorAll: (s) => html.querySelectorAll(s),
+    addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; },
+  };
+  globalThis.window = { innerWidth: 1024, innerHeight: 768, addEventListener() {}, removeEventListener() {}, visualViewport: null };
+  globalThis.requestAnimationFrame = () => 0;
+  return { overlays, restore() { globalThis.document = prev.document; globalThis.window = prev.window; globalThis.requestAnimationFrame = prev.raf; } };
+}
+
+const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+
+function makeApp() {
+  // __text at 0x1000 (file +0x1000), 0x40 bytes
+  const region = { id: 'text', name: '__text', vmAddr: 0x1000n, size: 0x40n, fileOffset: 0x1000n, exec: true };
+  const program = new Map([
+    [0x1000n, ['b.eq', '#0x1010', [0x40, 0x00, 0x00, 0x54]]],
+    [0x1004n, ['bl', '#0x2000', [0xff, 0x03, 0x00, 0x94]]],
+    [0x1008n, ['mov', 'w0, #0', [0x00, 0x00, 0x80, 0x52]]],
+    [0x100cn, ['ret', '', [0xc0, 0x03, 0x5f, 0xd6]]],
+  ]);
+  const byteAt = (a) => { const base = a & ~3n; const e = program.get(base); return e ? e[2][Number(a - base)] : 0; };
+  const state = { architecture: 'arm64', sliceIndex: 0, file: { size: 0x4000, name: 'App' }, patches: 0 };
+  const undo = [];
+  const app = {
+    backend: {
+      gen: 1,
+      readAt: async (addr, len) => ({ found: true, bytes: Uint8Array.from({ length: len }, (_, i) => byteAt(BigInt(addr) + BigInt(i))) }),
+      disassembleAt: async (addr) => {
+        const e = program.get(BigInt(addr));
+        return { instructions: e ? [{ address: BigInt(addr), mnemonic: e[0], opStr: e[1] }] : [] };
+      },
+    },
+    store: { get: (k) => state[k], set: (p) => Object.assign(state, p) },
+    executableRegionFor: (a) => (a >= region.vmAddr && a < region.vmAddr + region.size ? region : null),
+    patches: new PatchSet(),
+    symbols: { functionAt: () => ({ start: 0x1000n, end: 0x1010n }), label: () => '_check', names: ['_check'], addrs: [0x1000n] },
+    recordUndo: (e) => { undo.push(e); return true; },
+  };
+  return { app, state, undo };
+}
+
+const sheetsText = () => globalThis.document.body.textContent;
+const visibleSheet = (overlays) => overlays.querySelectorAll('.sheet').at(-1);
+
+test('editor: one-tap Invert branch stages the inverted condition with display lines', async () => {
+  const env = installDom();
+  setLang('en');
+  try {
+    const { showPatchEditor } = await import('../js/tools-base.js');
+    const { app, undo } = makeApp();
+    await showPatchEditor(app, 0x1000n, { mnemonic: 'b.eq', operands: '#0x1010', address: 0x1000n });
+    const sheet = visibleSheet(env.overlays);
+    const rows = sheet.querySelectorAll('.tappable');
+    assert.match(rows[0].textContent, /Invert branch.*b\.ne 0x1010/s);
+    assert.match(rows[1].textContent, /Always branch/);
+    assert.match(rows[2].textContent, /Never branch \(nop\)/);
+    rows[0].click();
+    await tick(5);
+    assert.equal(app.patches.size, 1);
+    const p = app.patches.list()[0];
+    assert.equal(p.offset, 0x1000n);
+    assert.deepEqual([...p.before], [0x40, 0x00, 0x00, 0x54]);
+    assert.deepEqual(p.lines, ['b.ne 0x1010']);
+    assert.equal(patchedInstructionDisplay(app.patches, 0x1000n).mn, 'b.ne');
+    assert.equal(undo.at(-1).type, 'patch');
+  } finally { setLang('ja'); env.restore(); }
+});
+
+test('editor: typing shows a live before → after preview; Enter stages multi-line source', async () => {
+  const env = installDom();
+  setLang('en');
+  try {
+    const { showPatchEditor } = await import('../js/tools-base.js');
+    const { app } = makeApp();
+    await showPatchEditor(app, 0x1008n, { mnemonic: 'mov', operands: 'w0, #0', address: 0x1008n });
+    const sheet = visibleSheet(env.overlays);
+    const src = sheet.querySelector('textarea');
+    assert.equal(src.value, 'mov w0, #0', 'editor is seeded with the current instruction');
+    src.value = 'mov w0, #1 // force success\nret';
+    src.dispatchEvent({ type: 'input' });
+    await tick(5);
+    const status = sheet.querySelector('.patch-status');
+    assert.match(status.textContent, /2 instructions · 8 bytes/);
+    const rows = sheet.querySelectorAll('.patch-row');
+    assert.equal(rows.length, 3, 'header + 2 rows');
+    assert.match(rows[1].textContent, /mov w0, #0.*mov w0, #1.*20 00 80 52/s);
+    assert.match(rows[2].textContent, /ret.*ret.*C0 03 5F D6/s);
+    // an error is shown inline and disables Apply
+    src.value = 'mov w0, #1\nadd x0, x1, #0x1001';
+    src.dispatchEvent({ type: 'input' });
+    assert.match(sheet.querySelector('.patch-status').textContent, /^Instruction 2/);
+    const apply = sheet.querySelectorAll('button').find((b) => /^Apply/.test(b.textContent));
+    assert.equal(apply.disabled, true);
+    src.value = 'mov w0, #1 // force success\nret';
+    src.dispatchEvent({ type: 'input' });
+    assert.equal(apply.disabled, false);
+    src.dispatchEvent({ type: 'keydown', key: 'Enter', shiftKey: false });
+    await tick(5);
+    assert.equal(app.patches.size, 1);
+    const p = app.patches.list()[0];
+    assert.deepEqual(p.lines, ['mov w0, #1', 'ret']);
+    assert.equal(p.text, 'mov w0, #1; ret');
+    assert.equal(p.source, 'mov w0, #1 // force success\nret');
+    assert.deepEqual([...p.before], [0x00, 0x00, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6]);
+  } finally { setLang('ja'); env.restore(); }
+});
+
+test('editor: re-editing a patched address starts from its source and replaces it', async () => {
+  const env = installDom();
+  setLang('en');
+  try {
+    const { showPatchEditor } = await import('../js/tools-base.js');
+    const { app } = makeApp();
+    await showPatchEditor(app, 0x1008n, null);
+    let sheet = visibleSheet(env.overlays);
+    let src = sheet.querySelector('textarea');
+    src.value = 'mov w0, #1\nret';
+    src.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    await tick(5);
+    assert.equal(app.patches.size, 1);
+
+    await showPatchEditor(app, 0x1008n, { mnemonic: 'mov', operands: 'w0, #1', address: 0x1008n });
+    sheet = visibleSheet(env.overlays);
+    assert.match(sheet.textContent, /Active patch/);
+    assert.match(sheet.textContent, /Current instruction.*mov w0, #0/s, 'current instruction is the original, not the patched text');
+    src = sheet.querySelector('textarea');
+    assert.equal(src.value, 'mov w0, #1\nret');
+    src.value = 'mov w0, #2';
+    src.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    await tick(5);
+    assert.equal(app.patches.size, 1, 'the old patch is replaced, not rejected as overlapping');
+    const p = app.patches.list()[0];
+    assert.equal(p.after.length, 4);
+    assert.deepEqual([...p.before], [0x00, 0x00, 0x80, 0x52], 'before stays the original file bytes');
+  } finally { setLang('ja'); env.restore(); }
+});
+
+test('editor: hex mode converts the current candidate and accepts word-grouped bytes', async () => {
+  const env = installDom();
+  setLang('en');
+  try {
+    const { showPatchEditor } = await import('../js/tools-base.js');
+    const { app } = makeApp();
+    await showPatchEditor(app, 0x1008n, { mnemonic: 'mov', operands: 'w0, #0', address: 0x1008n });
+    const sheet = visibleSheet(env.overlays);
+    const src = sheet.querySelector('textarea');
+    src.value = 'nop';
+    src.dispatchEvent({ type: 'input' });
+    sheet.querySelectorAll('button').find((b) => b.textContent === 'Hex').click();
+    assert.equal(src.value, '1F 20 03 D5');
+    src.value = '1F2003D5 C0035FD6';
+    src.dispatchEvent({ type: 'input' });
+    assert.match(sheet.querySelector('.patch-status').textContent, /2 instructions/);
+    assert.match(sheet.querySelectorAll('.patch-row')[2].textContent, /ret/);
+    src.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    await tick(5);
+    assert.deepEqual([...app.patches.list()[0].after], [0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6]);
+  } finally { setLang('ja'); env.restore(); }
+});
+
+test('manager: disable all / enable all keeps patches and changes what is active', async () => {
+  const env = installDom();
+  setLang('en');
+  try {
+    const { showPatches } = await import('../js/tools-base.js');
+    const { app } = makeApp();
+    app.patches.add(0x1008n, [0, 0, 0x80, 0x52], [0x1f, 0x20, 0x03, 0xd5], { addr: 0x1008n, text: 'nop' });
+    showPatches(app, 0x1008n);
+    let sheet = visibleSheet(env.overlays);
+    assert.match(sheet.textContent, /Patches \(1, 1 enabled\)/);
+    const buttons = () => visibleSheet(env.overlays).querySelectorAll('button').map((b) => b.textContent);
+    assert.ok(buttons().indexOf('Patch here (0x00001008)') < buttons().indexOf('Export patched file (1)'), 'primary actions are grouped at the top');
+    for (const label of ['Save patch file', 'Copy offset list', 'Load patch file', 'Clear all']) assert.ok(buttons().includes(label), label);
+    visibleSheet(env.overlays).querySelectorAll('button').find((b) => b.textContent === 'Disable all (test original)').click();
+    assert.equal(app.patches.size, 0);
+    assert.equal(app.patches.totalSize, 1);
+    sheet = visibleSheet(env.overlays);
+    assert.match(sheet.textContent, /Patches \(1, 0 enabled\)/);
+    assert.ok(!buttons().some((b) => /^Export patched file/.test(b)), 'nothing to export while all are off');
+    sheet.querySelectorAll('button').find((b) => b.textContent === 'Enable all').click();
+    assert.equal(app.patches.size, 1);
+  } finally { setLang('ja'); env.restore(); }
+});
+
+test('menu / shortcut helpers: quickPatchAt and revertPatchAt', async () => {
+  const env = installDom();
+  setLang('en');
+  try {
+    const { quickPatchAt, revertPatchAt } = await import('../js/tools-base.js');
+    const { app } = makeApp();
+    assert.equal(await quickPatchAt(app, 0x1008n, 'invert'), false, 'invert refuses a non-branch');
+    assert.equal(app.patches.size, 0);
+    assert.equal(await quickPatchAt(app, 0x1000n, 'always'), true);
+    assert.deepEqual(app.patches.list()[0].lines, ['b 0x1010']);
+    assert.equal(await quickPatchAt(app, 0x1004n, 'nop'), true);
+    assert.equal(app.patches.size, 2);
+    assert.equal(revertPatchAt(app, 0x1000n), true);
+    assert.equal(app.patches.size, 1);
+    assert.equal(revertPatchAt(app, 0x1000n), false);
+    app.store.set({ architecture: 'x86_64' });
+    assert.equal(await quickPatchAt(app, 0x1004n, 'nop'), false, 'unsupported architectures fail closed');
+  } finally { setLang('ja'); env.restore(); }
+});

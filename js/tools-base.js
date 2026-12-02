@@ -36,7 +36,10 @@ import { cfgGraph, callGraph, renderGraph, graphLegend } from './graphview.js';
 import { inferTypes, recoverStruct, TypeStore, structToC, BASIC_TYPES, typeJa } from './types.js';
 import { readableName, shortName, isMangled, findCxxClasses, readVtable, rttiPointerContextForSlice } from './rtti.js';
 import { importList, importsByFramework, exportList, findGlobals } from './linkage.js';
-import { assemble, suggestPatches, parseHexBytes, hexOf, validatePatchRange, validateMultiInstructionPatchRange, instructionPatchArchitectureSupported } from './patch.js';
+import { assemble, parseHexBytes, isHexBytes, hexOf, validatePatchRange, validateMultiInstructionPatchRange, instructionPatchArchitectureSupported } from './patch.js';
+import { ARM64_PATCH_MNEMONICS } from './patch-arm64-asm.js';
+import { serializePatchFile, parsePatchFile, formatPatchList } from './patch-files.js';
+import { patchQuickActions, buildPatchInput, editorSeedText, planPatchPreview } from './ui/patch-studio-model.js';
 import { runScript, SAMPLES, makeEmulator } from './script.js';
 import { EXAMPLE_PLUGIN, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
 import { parseMetadataAuto, looksLikeUnity, bindMethodAddresses, MAX_IL2CPP_METADATA_BYTES } from './il2cpp.js';
@@ -1586,48 +1589,29 @@ function patchRegionForAddress(app, addr) {
 }
 
 export function showPatches(app, targetAddr = null) {
-  const sheet = new Sheet(pick('パッチ', 'Patches'));
+  const sheet = new Sheet(pick('パッチ', 'Patches'), { size: 'wide' });
+  sheet.root.classList.add('patch-manager');
   sheet.body.append(el('div', 'hint', pick(
-    '命令を書き換えて「こうしたらどうなるか」を試す道具です。\n' +
-    '元のファイルには書き込みません。保存を選んだときだけ、新しいファイルを作ります。',
-    'Rewrite instructions to test what-if changes.\n' +
-    'The original file is never modified; a new file is created only when you export.'
-  )));
-  sheet.body.append(noteBox(pick(
-    'iOS の実行ファイルは署名されています。書き換えたものをそのまま実機で動かすことはできません。\n' +
-    '（このツールは解析と実験のためのものです。）',
-    'iOS executables are code-signed; modified binaries cannot run directly on stock devices.\n' +
-    '(This tool is intended for analysis and experimentation.)'
+    '命令を書き換えて「こうしたらどうなるか」を試す道具です。元のファイルには書き込みません。\n' +
+    'スイッチで一時的にオフにでき、オフのものは保存にもエミュレータにも入りません。',
+    'Rewrite instructions to test what-if changes. The original file is never modified.\n' +
+    'Use the switch to park a patch: parked patches are left out of export and emulation.'
   )));
 
+  const body = el('div');
   const render = () => {
     body.replaceChildren();
-    const items = app.patches.list();
-    const l = list();
-    l.append(groupRow(pick('書き換えの一覧（' + items.length + '）', 'Staged patches (' + items.length + ')')));
-    if (!items.length) l.append(tapRow(pick('まだありません', 'None yet'), { disabled: true, sub: pick('命令を長押しして「書き換える」から作れます。', 'Long-press an instruction and choose Patch to add one.') }));
-    for (const it of items) {
-      const row = tapRow((it.addr != null ? addrHex(it.addr) : '+' + it.offset) + '  ' + (it.text || ''), {
-        sub: hexOf(it.before) + '  →  ' + hexOf(it.after),
-        onTap: () => {
-          const rect = row.getBoundingClientRect?.();
-          const mx = rect ? Math.round(rect.left + rect.width / 2) : window.innerWidth / 2;
-          const my = rect ? Math.round(rect.bottom + 4) : 200;
-          menu([
-            { label: pick('この場所へ移動', 'Jump to location'), action: () => { sheet.close(); if (it.addr != null) app.goToAddress(it.addr, { announce: true }); } },
-            { label: pick('この書き換えを取り消す', 'Undo this patch'), action: () => { app.patches.remove(it.offset); app.recordUndo?.({ type: 'patch', action: 'remove', offset: it.offset, before: it, after: null, meta: { addr: it.addr, text: it.text } }); app.store?.set?.({ patches: app.patches.size }); render(); toast(pick('取り消しました', 'Undone')); } },
-          ], mx, my);
-        },
-      });
-      l.append(row);
-    }
-    body.append(l);
-
-    const chips = el('div', 'chips');
     const capability = instructionPatchCapability(app);
+    const all = typeof app.patches.listAll === 'function'
+      ? app.patches.listAll()
+      : app.patches.list().map((it) => Object.assign(Object.create(null), it, { enabled: true }));
+    const activeCount = app.patches.size;
+
+    /* いちばん使う操作を上にまとめる（散らばっていたボタンを 1 か所に） */
+    const chips = el('div', 'chips patch-toolbar');
     if (capability.supported === true) {
       if (targetAddr != null) {
-        chips.append(button(pick(`この関数を書き換える (${addrHex(targetAddr)})`, `Patch this function (${addrHex(targetAddr)})`), 'chip strong', () => {
+        chips.append(button(pick(`この場所を書き換える (${addrHex(targetAddr)})`, `Patch here (${addrHex(targetAddr)})`), 'chip strong', () => {
           showPatchEditor(app, targetAddr, null, { onChange: render });
         }));
       }
@@ -1652,12 +1636,58 @@ export function showPatches(app, targetAddr = null) {
     } else {
       body.append(noteBox(capability.reason));
     }
-    if (items.length) {
-      chips.append(button(pick('書き換えたファイルを保存', 'Export patched file'), 'chip strong', () => savePatched(app)));
-      chips.append(button(pick('全部取り消す', 'Clear all'), 'chip danger', () => {
+    if (activeCount) chips.append(button(pick(`書き換えたファイルを保存（${activeCount} 件）`, `Export patched file (${activeCount})`), 'chip strong', () => savePatched(app)));
+    body.append(chips);
+
+    const l = list();
+    l.append(groupRow(pick(`書き換えの一覧（${all.length} 件・有効 ${activeCount}）`, `Patches (${all.length}, ${activeCount} enabled)`)));
+    if (!all.length) l.append(tapRow(pick('まだありません', 'None yet'), { disabled: true, sub: pick('命令を長押し（右クリック）して「書き換える」から作れます。', 'Long-press (or right-click) an instruction and choose Patch.') }));
+    for (const it of all) {
+      const where = it.addr != null ? addrHex(it.addr) : '+0x' + it.offset.toString(16);
+      const fn = it.addr != null ? (app.symbols?.label?.(BigInt(it.addr)) || '') : '';
+      const row = tapRow(where + '  ' + (it.text || hexOf(it.after)), {
+        mono: true,
+        sub: (fn ? fn + '\n' : '') + hexOf(it.before) + '  →  ' + hexOf(it.after),
+        tag: it.enabled ? pick('有効', 'On') : pick('オフ', 'Off'),
+        tagClass: it.enabled ? 'patch-on' : 'patch-off',
+        onTap: () => {
+          const rect = row.getBoundingClientRect?.();
+          const mx = rect ? Math.round(rect.left + rect.width / 2) : window.innerWidth / 2;
+          const my = rect ? Math.round(rect.bottom + 4) : 200;
+          menu([
+            { label: it.enabled ? pick('一時的にオフにする', 'Disable (keep it)') : pick('有効に戻す', 'Enable'), action: () => toggle(it) },
+            { label: pick('この場所へ移動', 'Jump to location'), disabled: it.addr == null, action: () => { sheet.close(); if (it.addr != null) app.goToAddress(it.addr, { announce: true }); } },
+            { label: pick('書き換え直す', 'Edit patch'), disabled: it.addr == null || !it.enabled, action: () => { if (it.addr != null) showPatchEditor(app, BigInt(it.addr), null, { onChange: render }); } },
+            { label: pick('この書き換えを取り消す', 'Undo this patch'), action: () => { app.patches.remove(it.offset); app.recordUndo?.({ type: 'patch', action: 'remove', offset: it.offset, before: it, after: null, meta: { addr: it.addr, text: it.text } }); app.store?.set?.({ patches: app.patches.size }); render(); toast(pick('取り消しました', 'Undone')); } },
+          ], mx, my);
+        },
+      });
+      if (!it.enabled) row.classList.add('patch-parked');
+      l.append(row);
+    }
+    body.append(l);
+
+    const more = el('div', 'chips patch-toolbar');
+    if (all.length) {
+      const anyOff = all.some((it) => !it.enabled);
+      if (typeof app.patches.setEnabled === 'function') {
+        more.append(button(anyOff ? pick('全部有効にする', 'Enable all') : pick('全部オフにする（元の動きで試す）', 'Disable all (test original)'), 'chip', () => {
+          let failed = 0;
+          for (const it of all) { try { app.patches.setEnabled(it.offset, anyOff); } catch { failed++; } }
+          app.store?.set?.({ patches: app.patches.size });
+          render();
+          if (failed) toast(pick(`${failed} 件は他のパッチと重なるため有効にできませんでした`, `${failed} patch(es) overlap another patch and stayed off`));
+        }));
+      }
+      more.append(button(pick('パッチファイルとして保存', 'Save patch file'), 'chip', () => savePatchFile(app, all)));
+      more.append(button(pick('オフセット一覧をコピー', 'Copy offset list'), 'chip', () => copyText(formatPatchList(all, { imageBase: patchImageBase(app) }), pick('オフセット一覧', 'Offset list'))));
+    }
+    more.append(button(pick('パッチファイルを読み込む', 'Load patch file'), 'chip', () => loadPatchFile(app, render)));
+    if (all.length) {
+      more.append(button(pick('全部取り消す', 'Clear all'), 'chip danger', () => {
         alertDialog(
           pick('すべてのパッチを取り消しますか？', 'Clear all patches?'),
-          pick(`${items.length} 件の書き換えをすべて取り消します。元に戻せません。`, `Remove all ${items.length} staged patches? This cannot be undone.`),
+          pick(`${all.length} 件の書き換えをすべて取り消します。元に戻せません。`, `Remove all ${all.length} patches? This cannot be undone.`),
           {
             confirmLabel: pick('全部取り消す', 'Clear all'),
             onConfirm: () => {
@@ -1671,11 +1701,101 @@ export function showPatches(app, targetAddr = null) {
         );
       }));
     }
-    body.append(chips);
+    body.append(more);
+    body.append(noteBox(pick(
+      'iOS の実行ファイルは署名されています。書き換えたものをそのまま実機で動かすには再署名が必要です。\n（このツールは解析と実験のためのものです。）',
+      'iOS executables are code-signed; a patched binary must be re-signed before it can run on a device.\n(This tool is intended for analysis and experimentation.)'
+    )));
   };
-  const body = el('div');
+
+  function toggle(it) {
+    try {
+      app.patches.setEnabled(it.offset, !it.enabled);
+    } catch (err) {
+      alertDialog(pick('有効にできません', 'Cannot enable'), userError(err, pick('有効な別のパッチと重なっています。', 'It overlaps another enabled patch.')));
+      return;
+    }
+    app.store?.set?.({ patches: app.patches.size });
+    render();
+    toast(it.enabled ? pick('オフにしました（一覧には残ります）', 'Disabled (kept in the list)') : pick('有効にしました', 'Enabled'));
+  }
+
   sheet.body.append(body);
   render();
+}
+
+function patchImageBase(app) {
+  try {
+    const textVM = app.currentSlice?.()?.info?.textVM;
+    return textVM != null ? BigInt(textVM) : null;
+  } catch { return null; }
+}
+
+function downloadBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function savePatchFile(app, entries) {
+  const file = app.store.get('file');
+  const text = serializePatchFile(entries, { fileName: file?.name || null, fileSize: file?.size ?? null, architecture: app.store.get('architecture') || null });
+  try {
+    downloadBlob(new Blob([text], { type: 'application/json' }), (file?.name || 'binary') + '.hexpatch.json');
+    toast(pick('パッチファイルを保存しました', 'Patch file saved'));
+  } catch (err) {
+    alertDialog(pick('保存できません', 'Cannot save'), userError(err, pick('ブラウザの保存設定を確認してください。', 'Check your browser download settings.')));
+  }
+}
+
+function loadPatchFile(app, render) {
+  const picker = document.createElement('input');
+  picker.type = 'file';
+  picker.accept = '.json,application/json';
+  picker.addEventListener('change', async () => {
+    const chosen = picker.files && picker.files[0];
+    if (!chosen) return;
+    const snap = captureAppEpoch(app);
+    let parsed;
+    try { parsed = parsePatchFile(await chosen.text()); } catch { parsed = { ok: false, error: 'read-failed' }; }
+    if (!isAppEpochCurrent(app, snap)) return;
+    if (!parsed.ok) { alertDialog(pick('読み込めません', 'Cannot load'), pick('Hex のパッチファイルではないか、壊れています。', 'Not a Hex patch file, or it is damaged.') + '\n(' + parsed.error + ')'); return; }
+    const file = app.store.get('file');
+    let added = 0;
+    const skipped = [];
+    for (const entry of parsed.entries) {
+      const at = Number(entry.offset);
+      try {
+        if (!file || !Number.isSafeInteger(at) || at + entry.before.length > file.size) throw new Error('range');
+        const actual = new Uint8Array(await file.slice(at, at + entry.before.length).arrayBuffer());
+        if (!isAppEpochCurrent(app, snap)) return;
+        if (actual.length !== entry.before.length || actual.some((b, i) => b !== entry.before[i])) throw new Error('mismatch');
+        const meta = { addr: entry.addr, text: entry.text };
+        if (entry.source) meta.source = entry.source;
+        if (entry.enabled === false && typeof app.patches.addDisabled === 'function') app.patches.addDisabled(entry.offset, entry.before, entry.after, meta);
+        else app.patches.add(entry.offset, entry.before, entry.after, meta);
+        added++;
+      } catch {
+        skipped.push('+0x' + entry.offset.toString(16));
+      }
+    }
+    app.store?.set?.({ patches: app.patches.size });
+    render();
+    if (skipped.length) {
+      alertDialog(pick('一部を読み込めませんでした', 'Some patches were skipped'), pick(
+        `${added} 件を読み込みました。${skipped.length} 件は元のバイトが違う・範囲外・重なりのため入れていません:\n${skipped.slice(0, 20).join(', ')}`,
+        `Loaded ${added}. Skipped ${skipped.length} because the original bytes differ, the offset is out of range, or it overlaps:\n${skipped.slice(0, 20).join(', ')}`,
+      ));
+    } else {
+      toast(pick(`${added} 件のパッチを読み込みました`, `Loaded ${added} patches`));
+    }
+  });
+  picker.click();
 }
 
 async function instructionAt(app, addr) {
@@ -1703,7 +1823,8 @@ async function instructionAt(app, addr) {
 export async function showPatchEditor(app, addr, insnArg, options = {}) {
   const snap = captureAppEpoch(app);
   const onChange = typeof options?.onChange === 'function' ? options.onChange : null;
-  const sheet = new Sheet(pick('命令を書き換える', 'Patch instruction'));
+  const sheet = new Sheet(pick('命令を書き換える', 'Patch instruction'), { size: 'wide' });
+  sheet.root.classList.add('patch-studio');
   const capability = instructionPatchCapability(app);
   if (capability.supported !== true) {
     sheet.body.append(noteBox(capability.reason));
@@ -1722,16 +1843,25 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
     return;
   }
   addr = normalizedAddr;
-  const insn = insnArg || await instructionAt(app, addr);
-  if (!isAppEpochCurrent(app, snap, sheet)) return;
   const region = patchRegionForAddress(app, addr);
   if (!region) { sheet.body.append(noteBox(pick('コードのセクションが見つかりません。', 'Code section not found.'))); return; }
   const file = app.store.get('file');
   const range = validatePatchRange(region, addr, 4, file && file.size, true);
   if (range.error) { sheet.body.append(noteBox(range.error)); return; }
   const fileOffset = range.fileOffset;
+  const activePatch = app.patches?.at?.(fileOffset)
+    || app.patches?.byAddress?.(addr)
+    || (app.patches?.list?.() || []).find((it) => fileOffset >= it.offset && fileOffset < it.offset + BigInt(it.after.length))
+    || null;
+  // The viewer shows patched text on patched rows; the editor always starts
+  // from the original instruction so "before" stays truthful.
+  const safeInstructionAt = (at) => instructionAt(app, at).catch(() => null);
+  const insn = (activePatch ? await safeInstructionAt(addr) : null) || insnArg || await safeInstructionAt(addr);
+  if (!isAppEpochCurrent(app, snap, sheet)) return;
 
-  sheet.body.append(el('div', 'hint', addrHex(addr) + pick('  ·  ファイルの中では +0x', '  ·  file +0x') + fileOffset.toString(16)));
+  const fnRange = app.symbols?.functionAt?.(addr);
+  const fnLabel = app.symbols?.label?.(addr) || null;
+  sheet.body.append(el('div', 'hint patch-where', addrHex(addr) + (fnLabel ? '  ·  ' + fnLabel : '') + pick('  ·  ファイルの中では +0x', '  ·  file +0x') + fileOffset.toString(16)));
   if (insn) {
     const b = block(pick('いまの命令', 'Current instruction'));
     b.append(el('div', 'bigval mono', (insn.mnemonic + ' ' + insn.operands).trim()));
@@ -1741,13 +1871,9 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
     sheet.body.append(b);
   }
 
-  const activePatch = app.patches?.at?.(fileOffset)
-    || app.patches?.byAddress?.(addr)
-    || (app.patches?.list?.() || []).find((it) => fileOffset >= it.offset && fileOffset < it.offset + BigInt(it.after.length))
-    || null;
   if (activePatch) {
     const activeBlock = block(pick('適用中のパッチ', 'Active patch'));
-    activeBlock.append(el('div', 'bigval mono', activePatch.text || hexOf(activePatch.after)));
+    activeBlock.append(el('div', 'bigval mono patch-active-text', activePatch.text || hexOf(activePatch.after)));
     activeBlock.append(el('div', 'hint mono', hexOf(activePatch.before) + '  →  ' + hexOf(activePatch.after)));
     const undoBar = el('div', 'chips');
     undoBar.append(button(pick('元に戻す (Undo)', 'Undo patch'), 'chip danger', () => {
@@ -1764,48 +1890,147 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
 
   const regionRem = Number(region.size - (addr - region.vmAddr));
   const fileRem = file && Number.isFinite(Number(file.size)) ? Number(BigInt(file.size) - fileOffset) : regionRem;
-  const fnRange = app.symbols?.functionAt?.(addr);
   const fnRem = fnRange && fnRange.end != null && BigInt(fnRange.end) > addr ? Number(BigInt(fnRange.end) - addr) : regionRem;
   const availableBytes = Math.max(0, Math.min(regionRem, fileRem, fnRem));
 
   const atFunctionStart = !fnRange || fnRange.start == null || BigInt(fnRange.start) === BigInt(addr);
   const arch = String(app?.store?.get?.('architecture') || app?.store?.get?.('fileInfo')?.arch || '').toLowerCase();
-  const suggestions = suggestPatches(insn ? insn.mnemonic : '', insn ? insn.operands : '', addr, { availableBytes, atFunctionStart, arch });
+
+  /* 1. ワンタップの書き換え（Binary Ninja の Never / Always / Invert と同じ考え方） */
+  const quick = patchQuickActions(insn, { addr, availableBytes, atFunctionStart, arch });
   const l = list();
-  l.append(groupRow(pick('よく使う書き換え', 'Common patches')));
-  for (const s of suggestions) {
-    l.append(tapRow(s.label, { sub: s.why + '\n→ ' + s.text, onTap: () => (s.hex ? applyRawHex(s.text) : apply(s.text)) }));
+  l.append(groupRow(pick('よく使う書き換え（1 タップで登録）', 'Quick patches (one tap)')));
+  for (const s of quick) {
+    l.append(tapRow(s.label, { sub: s.detail === s.text ? '→ ' + s.text : s.detail + '\n→ ' + s.text, mono: false, onTap: () => (s.hex ? applyRawHex(s.text) : apply(s.text)) }));
   }
   sheet.body.append(l);
 
-  sheet.body.append(heading(pick('自分で書く', 'Custom patch')));
-  const asm = input(pick('例: mov w0, #1 または mov w0, #1; ret', 'e.g. mov w0, #1 or mov w0, #1; ret'));
-  asm.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Enter') { e.preventDefault(); apply(asm.value); }
-  });
-  sheet.body.append(field(asm, pick('書き換える', 'Patch'), () => apply(asm.value)));
-  sheet.body.append(el('div', 'hint', pick(
-    '使えるのは nop / ret / brk / mov / movz / movn / b / bl / b.条件 / cbz / cbnz / tbz / tbnz です（; 区切りで複数命令も可）。\n' +
-    'それ以外は 16 進で直接どうぞ（例: 1F 20 03 D5）。',
-    'Supports nop / ret / brk / mov / movz / movn / b / bl / b.<cond> / cbz / cbnz / tbz / tbnz (separate multiple instructions with ;).\n' +
-    'For other instructions, enter raw hex bytes below (e.g. 1F 20 03 D5).',
-  )));
+  /* 2. 自分で書く — 打つそばから組み立てて、前 → 後 を見せる */
+  sheet.body.append(heading(pick('自分で書く（その場で組み立て）', 'Assemble (live)')));
+  let mode = activePatch && typeof activePatch.text === 'string' && isHexBytes(activePatch.text) && !activePatch.source ? 'hex' : 'asm';
+  const modeBar = el('div', 'chips patch-mode');
+  const asmModeBtn = button(pick('アセンブリ', 'Assembly'), 'chip', () => setMode('asm'));
+  const hexModeBtn = button(pick('16 進', 'Hex'), 'chip', () => setMode('hex'));
+  modeBar.append(asmModeBtn, hexModeBtn);
+  sheet.body.append(modeBar);
 
-  const hex = input('1F 20 03 D5');
-  const applyHex = () => {
-    const bytes = parseHexBytes(hex.value);
-    if (!bytes || bytes.length < 4 || bytes.length % 4 !== 0) {
-      toast(pick('4 バイト単位（8 桁の倍数）で指定してください', 'Specify a multiple of 4 bytes (8 hex digits).'));
+  const seed = editorSeedText(insn, activePatch);
+  const src = textArea(mode === 'hex' ? (activePatch ? hexOf(activePatch.after) : '') : seed, 3);
+  src.classList.add('patch-src');
+  src.setAttribute('aria-label', pick('書き換える命令', 'Patch source'));
+  sheet.body.append(src);
+  const status = el('div', 'patch-status hint');
+  const preview = el('div', 'patch-preview mono');
+  const warnBox = el('div', 'patch-warnings');
+  sheet.body.append(status, preview, warnBox);
+
+  const actions = el('div', 'chips patch-actions');
+  const applyBtn = button(pick('適用する（Enter）', 'Apply (Enter)'), 'chip strong', () => applyEditor());
+  const resetBtn = button(pick('元の命令に戻す', 'Reset to original'), 'chip', () => {
+    src.value = mode === 'hex' ? '' : editorSeedText(insn, null);
+    refresh();
+  });
+  actions.append(applyBtn, resetBtn);
+  const totalPatches = app.patches?.totalSize ?? app.patches?.size ?? 0;
+  if (totalPatches > 0) actions.append(button(pick(`すべてのパッチ（${totalPatches}）`, `All patches (${totalPatches})`), 'chip', () => showPatches(app, addr)));
+  sheet.body.append(actions);
+  sheet.body.append(el('div', 'hint', pick(
+    'Enter で登録、Shift+Enter で改行。「;」で区切っても複数命令を書けます。// から後ろはメモとして無視します。\n' +
+    '飛び先は 0x… のアドレスか、関数名（例: bl _strlen）で書けます。大きな値の mov は自動で movz + movk に分けます。',
+    'Enter stages the patch, Shift+Enter adds a line. Separate instructions with ";" or new lines; text after // is ignored.\n' +
+    'Branch targets may be 0x… addresses or symbol names (e.g. bl _strlen). Large mov constants expand to movz + movk automatically.',
+  )));
+  sheet.body.append(disclosure(pick('書ける命令の一覧', 'Supported instructions'), {
+    build: (body) => {
+      body.append(para(ARM64_PATCH_MNEMONICS.join('  '), 'mono'));
+      const ex = list();
+      for (const sample of ['mov w0, #1\nret', 'cmp w0, #0\ncset w0, eq', 'ldr x0, [sp, #8]', 'stp x29, x30, [sp, #-16]!', 'bl 0x' + addr.toString(16)]) {
+        ex.append(tapRow(sample.replace(/\n/g, '; '), { mono: true, onTap: () => { setMode('asm'); src.value = sample; refresh(); src.focus?.(); } }));
+      }
+      body.append(ex);
+    },
+  }));
+
+  let symbolMap = null;
+  const resolveSymbol = (name) => {
+    if (!symbolMap) {
+      symbolMap = new Map();
+      const idx = app.symbols;
+      const names = idx?.names || [];
+      for (let i = 0; i < names.length; i++) if (!symbolMap.has(names[i])) symbolMap.set(names[i], idx.addrs[i]);
+    }
+    return symbolMap.has(name) ? symbolMap.get(name) : null;
+  };
+
+  const originals = [];
+  let originalsFetching = false;
+  const ensureOriginals = async (count) => {
+    if (originalsFetching || originals.length >= count) return;
+    originalsFetching = true;
+    try {
+      if (!originals.length && insn) originals.push({ mnemonic: insn.mnemonic, operands: insn.operands });
+      while (originals.length < count && originals.length < 64) {
+        const at = addr + BigInt(originals.length * 4);
+        const next = await safeInstructionAt(at);
+        if (!isAppEpochCurrent(app, snap, sheet)) return;
+        originals.push(next ? { mnemonic: next.mnemonic, operands: next.operands } : null);
+      }
+    } finally {
+      originalsFetching = false;
+    }
+    refresh();
+  };
+
+  let candidate = null;
+  function setMode(next) {
+    if (next === mode) return;
+    if (candidate?.ok) src.value = next === 'hex' ? hexOf(candidate.bytes) : (candidate.lines || []).filter(Boolean).join('\n');
+    mode = next;
+    refresh();
+  }
+  function refresh() {
+    asmModeBtn.setAttribute('aria-pressed', String(mode === 'asm'));
+    hexModeBtn.setAttribute('aria-pressed', String(mode === 'hex'));
+    src.placeholder = mode === 'hex' ? '1F 20 03 D5' : pick('例: mov w0, #1 ⏎ ret', 'e.g. mov w0, #1 ⏎ ret');
+    candidate = buildPatchInput(mode, src.value, addr, { resolveSymbol });
+    preview.replaceChildren();
+    warnBox.replaceChildren();
+    if (!candidate.ok) {
+      status.className = 'patch-status ' + (candidate.empty ? 'hint' : 'patch-error');
+      status.textContent = candidate.error;
+      applyBtn.disabled = true;
       return;
     }
-    commit(bytes, hex.value);
-  };
-  hex.addEventListener('keydown', (e) => {
+    applyBtn.disabled = false;
+    const n = candidate.bytes.length / 4;
+    status.className = 'patch-status patch-ok';
+    status.textContent = pick(`${n} 命令 · ${candidate.bytes.length} バイト`, `${n} instruction${n === 1 ? '' : 's'} · ${candidate.bytes.length} bytes`);
+    if (originals.length < n) ensureOriginals(n);
+    const plan = planPatchPreview({ addr, bytes: candidate.bytes, lines: candidate.lines, originals, availableBytes, functionEnd: fnRange?.end ?? null });
+    const head = el('div', 'patch-row patch-row-head');
+    head.append(el('span', 'patch-addr', pick('アドレス', 'Address')), el('span', 'patch-before', pick('前', 'Before')), el('span', 'patch-after', pick('後', 'After')), el('span', 'patch-hex', pick('バイト', 'Bytes')));
+    preview.append(head);
+    for (const row of plan.rows) {
+      const r = el('div', 'patch-row' + (row.unchanged ? ' same' : ''));
+      r.append(el('span', 'patch-addr', addrHex(row.address)), el('span', 'patch-before', row.before), el('span', 'patch-after', row.after), el('span', 'patch-hex', row.hex));
+      preview.append(r);
+    }
+    for (const w of plan.warnings) warnBox.append(el('div', 'patch-warn ' + w.level, w.text));
+  }
+  src.addEventListener('input', () => refresh());
+  src.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Enter') { e.preventDefault(); applyHex(); }
+    if (e.key === 'Enter' && !e.shiftKey && !e.altKey) { e.preventDefault(); applyEditor(); }
   });
-  sheet.body.append(field(hex, pick('16 進で書き換える', 'Patch hex'), applyHex));
+  refresh();
+
+  function applyEditor() {
+    candidate = buildPatchInput(mode, src.value, addr, { resolveSymbol });
+    if (!candidate.ok) { refresh(); toast(candidate.error); return; }
+    const kind = candidate.kind;
+    const text = kind === 'hex' ? hexOf(candidate.bytes) : candidate.lines.join('; ');
+    commit(candidate.bytes, text, { rawHex: false, lines: kind === 'asm' ? candidate.lines : null, source: kind === 'asm' ? src.value.trim() : null });
+  }
 
   function applyRawHex(text) {
     const bytes = parseHexBytes(text);
@@ -1815,37 +2040,18 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
 
   async function apply(text) {
     const built = assemble(text, addr);
-    if (built.error) { alertDialog(pick('組み立てられません', 'Assembly error'), built.error); return; }
-    commit(built.bytes, text);
+    if (built.error) { alertDialog(pick('組み立てられません', 'Assembly error'), pick(built.error, built.errorEn || built.error)); return; }
+    commit(built.bytes, built.lines.join('; '), { lines: built.lines });
   }
 
   let committing = false;
-  async function commit(bytes, text, { rawHex = false } = {}) {
+  async function commit(bytes, text, { rawHex = false, lines = null, source = null } = {}) {
     if (committing) return;
     committing = true;
     try {
-      const valid = rawHex
-        ? validatePatchRange(region, addr, bytes.length, file && file.size, false)
-        : (bytes.length === 4
-          ? validatePatchRange(region, addr, bytes.length, file && file.size, true)
-          : validateMultiInstructionPatchRange(region, addr, bytes.length, file && file.size));
-      if (valid.error) { alertDialog(pick('登録できません', 'Cannot stage patch'), valid.error); return; }
-      const before = await app.backend.readAt(addr, bytes.length)
-        .then((r) => (r && r.found ? r.bytes : null)).catch(() => null);
-      if (!isAppEpochCurrent(app, snap, sheet)) return;
-      if (!before || before.length !== bytes.length) {
-        alertDialog(pick('登録できません', 'Cannot stage patch'), pick('元のバイトを読み取れませんでした。', 'Could not read original bytes.'));
-        return;
-      }
-      const prevPatch = app.patches?.at?.(valid.fileOffset) || null;
-      try {
-        app.patches.add(valid.fileOffset, before, bytes, { addr, text });
-        app.recordUndo?.({ type: 'patch', action: 'add', offset: valid.fileOffset, before, after: bytes, prevPatch, meta: { addr, text } });
-        app.store?.set?.({ patches: app.patches.size });
-      } catch (err) {
-        alertDialog(pick('登録できません', 'Cannot stage patch'), userError(err, pick('既存のパッチと重なっています。先のパッチを元に戻してからお試しください。', 'Overlaps an existing patch. Undo the previous patch first.')));
-        return;
-      }
+      const staged = await stageInstructionPatch(app, { addr, region, bytes, text, rawHex, lines, source, replacing: activePatch, snap, sheet });
+      if (staged.stale) return;
+      if (!staged.ok) { alertDialog(pick('登録できません', 'Cannot stage patch'), staged.error); return; }
       onChange?.();
       closeChildSheet(sheet);
       toast(pick('書き換えを登録しました（エミュレータでそのまま試せます）', 'Patch staged (ready to test in the emulator)'));
@@ -1855,23 +2061,105 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   }
 }
 
+/**
+ * Validate, read the original bytes, and stage one patch (with undo record).
+ * Shared by the editor, one-tap menu actions and keyboard shortcuts.
+ * Returns { ok:true, offset } | { ok:false, error } | { stale:true }.
+ */
+async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = false, lines = null, source = null, replacing = null, snap = null, sheet = null }) {
+  const file = app.store.get('file');
+  const valid = rawHex
+    ? validatePatchRange(region, addr, bytes.length, file && file.size, false)
+    : (bytes.length === 4
+      ? validatePatchRange(region, addr, bytes.length, file && file.size, true)
+      : validateMultiInstructionPatchRange(region, addr, bytes.length, file && file.size));
+  if (valid.error) return { ok: false, error: valid.error };
+  const prevPatch = app.patches?.at?.(valid.fileOffset) || null;
+  // Replacing our own patch at the same start: drop it first so "before"
+  // stays the original file bytes and the new patch may change length.
+  const replaced = replacing && replacing.offset === valid.fileOffset ? replacing : (prevPatch || null);
+  const before = await app.backend.readAt(addr, bytes.length)
+    .then((r) => (r && r.found ? r.bytes : null)).catch(() => null);
+  if (snap && !isAppEpochCurrent(app, snap, sheet)) return { stale: true };
+  if (!before || before.length !== bytes.length) return { ok: false, error: pick('元のバイトを読み取れませんでした。', 'Could not read original bytes.') };
+  const meta = { addr, text };
+  if (Array.isArray(lines) && lines.every((x) => typeof x === 'string')) meta.lines = lines.slice();
+  if (source) meta.source = source;
+  try {
+    if (replaced) app.patches.remove(replaced.offset);
+    try {
+      app.patches.add(valid.fileOffset, before, bytes, meta);
+    } catch (err) {
+      if (replaced) app.patches.add(replaced.offset, replaced.before, replaced.after, replaced);
+      throw err;
+    }
+    app.recordUndo?.({ type: 'patch', action: 'add', offset: valid.fileOffset, before, after: bytes, prevPatch: replaced, meta });
+    app.store?.set?.({ patches: app.patches.size });
+  } catch (err) {
+    return { ok: false, error: userError(err, pick('既存のパッチと重なっています。先のパッチを元に戻してからお試しください。', 'Overlaps an existing patch. Undo the previous patch first.')) };
+  }
+  return { ok: true, offset: valid.fileOffset };
+}
+
+/**
+ * One-tap patch from a menu or shortcut: `actionId` is a patchQuickActions id
+ * ('nop', 'invert', 'always', 'ret0', …). No sheet; a toast says what changed
+ * and that ⌘Z / Ctrl+Z undoes it.
+ */
+export async function quickPatchAt(app, addr, actionId, insnArg = null) {
+  const capability = instructionPatchCapability(app);
+  if (capability.supported !== true) { toast(capability.reason); return false; }
+  let a;
+  try { a = BigInt(addr); } catch { toast(pick('アドレスが不正です。', 'Invalid address.')); return false; }
+  const region = patchRegionForAddress(app, a);
+  if (!region) { toast(pick('コードのセクションが見つかりません。', 'Code section not found.')); return false; }
+  const snap = captureAppEpoch(app);
+  const insn = await instructionAt(app, a).catch(() => null) || insnArg;
+  if (!isAppEpochCurrent(app, snap)) return false;
+  const fnRange = app.symbols?.functionAt?.(a);
+  const atFunctionStart = !fnRange || fnRange.start == null || BigInt(fnRange.start) === a;
+  const action = patchQuickActions(insn, { addr: a, availableBytes: 8, atFunctionStart, arch: capability.architecture }).find((x) => x.id === actionId);
+  if (!action) {
+    toast(actionId === 'invert'
+      ? pick('この命令は条件分岐ではありません。', 'This instruction is not a conditional branch.')
+      : pick('この命令にはその書き換えを使えません。', 'That patch does not apply to this instruction.'));
+    return false;
+  }
+  const built = action.hex ? { bytes: parseHexBytes(action.text), lines: null } : assemble(action.text, a);
+  if (built.error || !built.bytes) { toast(pick(built.error || '組み立てられません', built.errorEn || 'Assembly error')); return false; }
+  const staged = await stageInstructionPatch(app, { addr: a, region, bytes: built.bytes, text: action.hex ? action.text : built.lines.join('; '), rawHex: !!action.hex, lines: built.lines, snap });
+  if (staged.stale) return false;
+  if (!staged.ok) { alertDialog(pick('登録できません', 'Cannot stage patch'), staged.error); return false; }
+  toast(pick(`${action.label} — 登録しました（⌘Z / Ctrl+Z で戻せます）`, `${action.label} — staged (⌘Z / Ctrl+Z to undo)`));
+  return true;
+}
+
+/** Remove the active patch covering `addr` (menu "Revert patch"). */
+export function revertPatchAt(app, addr) {
+  let a;
+  try { a = BigInt(addr); } catch { return false; }
+  const region = patchRegionForAddress(app, a);
+  const file = app.store?.get?.('file');
+  const range = region ? validatePatchRange(region, a, 1, file && file.size, false) : null;
+  const it = (range && !range.error ? app.patches?.covering?.(range.fileOffset) : null) || app.patches?.byAddress?.(a) || null;
+  if (!it) { toast(pick('ここにはパッチがありません。', 'No patch here.')); return false; }
+  app.patches.remove(it.offset);
+  app.recordUndo?.({ type: 'patch', action: 'remove', offset: it.offset, before: it, after: null, meta: { addr: it.addr, text: it.text } });
+  app.store?.set?.({ patches: app.patches.size });
+  toast(pick('パッチを元に戻しました', 'Patch reverted'));
+  return true;
+}
+
 async function savePatched(app) {
   const file = app.store.get('file');
-  if (!file) { toast('ファイルが開かれていません'); return; }
-  toast('書き出しています…');
+  if (!file) { toast(pick('ファイルが開かれていません', 'No file is open')); return; }
+  toast(pick('書き出しています…', 'Exporting…'));
   try {
     const blob = await app.patches.apply(file);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = (file.name || 'patched') + '.patched';
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
-    toast('保存しました');
+    downloadBlob(blob, (file.name || 'patched') + '.patched');
+    toast(pick('保存しました', 'Saved'));
   } catch (err) {
-    alertDialog('保存できません', userError(err, 'ブラウザの保存設定を確認して、もう一度お試しください。'));
+    alertDialog(pick('保存できません', 'Cannot save'), userError(err, pick('ブラウザの保存設定を確認して、もう一度お試しください。', 'Check your browser download settings and try again.')));
   }
 }
 

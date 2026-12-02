@@ -67,6 +67,7 @@ import { describePurpose } from './purpose.js';
 import {
   showTools, showDecompiler, showCfg, showCallGraphPanel, showTypes, showDebugger,
   showRename, showComment, showPatchEditor, showStructRecover, prettyName,
+  quickPatchAt, revertPatchAt,
 } from './tools.js';
 import { purposeText, changeText } from './narrate.js';
 import { comprehensionHeadline, stepNote, sinkText } from './narrate.js';
@@ -1291,6 +1292,47 @@ function editInstructionBookmarkNote(app, addr) {
   setTimeout(() => { input.focus(); input.select?.(); }, 50);
 }
 
+/**
+ * Patch entries for the instruction menu, grouped in one place: the editor
+ * plus the one-tap edits that fit this instruction (Never / Always / Invert
+ * branch, skip call, nop), or Edit / Revert when the row is already patched.
+ */
+function patchMenuItems(app, d, hasAddr) {
+  const arch = String(app?.store?.get?.('architecture') || '').toLowerCase();
+  if (!hasAddr || (arch !== 'arm64' && arch !== 'arm64e')) {
+    return [{ label: pick('この命令を書き換える（パッチ）', 'Patch this instruction'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showPatchEditor(app, d.address, { mnemonic: d.mnemonic, operands: d.operands, address: d.address }); } }];
+  }
+  const orig = d.patched && d.original ? d.original : d;
+  const insn = { mnemonic: orig.mnemonic, operands: orig.operands, address: d.address };
+  if (d.patched) {
+    return [
+      '-',
+      { label: pick('パッチを編集… (A)', 'Edit patch… (A)'), action: () => showPatchEditor(app, d.address, null) },
+      { label: pick('パッチを元に戻す', 'Revert patch'), action: () => revertPatchAt(app, d.address) },
+    ];
+  }
+  const mn = String(orig.mnemonic || '').toLowerCase();
+  const cond = /^b\.\w+$/.test(mn) || mn === 'cbz' || mn === 'cbnz' || mn === 'tbz' || mn === 'tbnz';
+  const call = mn === 'bl' || mn === 'blr' || /^blra/.test(mn);
+  const quick = (id, label) => ({ label, action: () => quickPatchAt(app, d.address, id, insn) });
+  return [
+    '-',
+    { label: pick('アセンブルして書き換える… (A)', 'Assemble / patch… (A)'), action: () => showPatchEditor(app, d.address, insn) },
+    ...(cond ? [
+      quick('invert', pick('分岐: 条件を反対にする (Shift+I)', 'Branch: invert (Shift+I)')),
+      quick('always', pick('分岐: いつも飛ぶ', 'Branch: always')),
+      quick('nop', pick('分岐: 決して飛ばない (Shift+N)', 'Branch: never (Shift+N)')),
+    ] : call ? [
+      quick('nop', pick('呼び出しを飛ばす（nop） (Shift+N)', 'Skip call (nop) (Shift+N)')),
+      quick('ret0', pick('呼び出しをやめて 0 を返す', 'Skip call, result 0')),
+      quick('ret1', pick('呼び出しをやめて 1 を返す', 'Skip call, result 1')),
+    ] : [
+      quick('nop', pick('nop にする (Shift+N)', 'Convert to nop (Shift+N)')),
+    ]),
+  ];
+}
+
 export function instructionMenu(app, row, x, y) {
   const sel = app.viewer.rangeMode ? app.viewer.selectionRange() : null;
   if (sel) { rangeCopyMenu(app, x, y); return; }
@@ -1369,8 +1411,7 @@ export function instructionMenu(app, row, x, y) {
     { label: pick('引数と戻り値を調べる', 'Show arguments and return value'), disabled: !hasAddr,
       action: () => { if (hasAddr) showTypes(app, functionStartOf(app, d.address)); } },
     { label: pick('アドレスの対応を見る', 'Show address mapping'), disabled: !hasAddr, action: () => { if (hasAddr) showAddressInfo(app, d.address); } },
-    { label: pick('この命令を書き換える（パッチ）', 'Patch this instruction'), disabled: !hasAddr,
-      action: () => { if (hasAddr) showPatchEditor(app, d.address, { mnemonic: d.mnemonic, operands: d.operands, address: d.address }); } },
+    ...patchMenuItems(app, d, hasAddr),
     { label: pick('ここから実行してみる', 'Run from here'), disabled: !hasAddr,
       action: () => { if (hasAddr) showDebugger(app, functionStartOf(app, d.address)); } },
     '-',

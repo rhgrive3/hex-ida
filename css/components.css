@@ -1749,3 +1749,58 @@
   .analysis-steps { gap: 6px 10px; }
   .analysis-progress-foot { flex-direction: column; gap: 4px; }
 }
+
+/* ── Patch Studio: patched rows in the listing + the patch editor ─────────── */
+.rows .row.patched { background: rgb(255 149 0 / 0.13); }
+.rows .row.patched .c-hex { color: #c96f00; font-weight: 600; }
+.rows .row.patched-first .c-addr::after {
+  content: " ✎";
+  color: #e07b00;
+}
+@media (prefers-color-scheme: dark) {
+  .rows .row.patched .c-hex { color: #ffb340; }
+}
+.patch-studio .patch-where { word-break: break-all; }
+.patch-studio .patch-mode { margin-top: 4px; }
+.patch-studio .patch-src { min-height: 4.8em; font-size: 14px; }
+.patch-studio .patch-status { margin: 2px 16px 6px; font-size: 12.5px; }
+.patch-studio .patch-status.patch-ok { color: var(--label-2); }
+.patch-studio .patch-status.patch-error { color: var(--danger); font-weight: 600; white-space: pre-wrap; }
+.patch-studio .patch-preview {
+  margin: 0 16px 8px;
+  border: 0.5px solid var(--separator);
+  border-radius: 10px;
+  overflow-x: auto;
+  font-size: 12.5px;
+  background: var(--surface);
+}
+.patch-studio .patch-preview:empty { display: none; }
+.patch-studio .patch-row {
+  display: grid;
+  grid-template-columns: minmax(7.5em, auto) minmax(8em, 1fr) minmax(8em, 1fr) auto;
+  gap: 10px;
+  padding: 5px 10px;
+  border-top: 0.5px solid var(--separator-2);
+  white-space: nowrap;
+}
+.patch-studio .patch-row:first-child { border-top: 0; }
+.patch-studio .patch-row-head { color: var(--label-2); font-size: 11px; font-family: inherit; }
+.patch-studio .patch-addr { color: var(--code-addr); }
+.patch-studio .patch-before { color: var(--label-2); text-decoration: line-through; text-decoration-color: var(--label-3); }
+.patch-studio .patch-row-head .patch-before { text-decoration: none; }
+.patch-studio .patch-after { color: var(--code-mn); font-weight: 600; }
+.patch-studio .patch-row.same .patch-before { text-decoration: none; }
+.patch-studio .patch-hex { color: #c96f00; }
+.patch-studio .patch-warnings { margin: 0 16px; display: grid; gap: 6px; }
+.patch-studio .patch-warn { padding: 7px 10px; border-radius: 8px; font-size: 12.5px; white-space: pre-wrap; background: var(--fill); }
+.patch-studio .patch-warn.warn { background: rgb(255 149 0 / 0.16); }
+.patch-studio .patch-warn.danger { background: rgb(255 59 48 / 0.16); color: var(--danger); font-weight: 600; }
+.patch-studio .patch-actions { margin-top: 8px; }
+.patch-studio .chip[disabled] { opacity: .45; }
+.patch-manager .tag.patch-on { color: #1f8a3b; }
+.patch-manager .tag.patch-off { color: var(--label-2); }
+.patch-manager li.patch-parked > div { opacity: .55; }
+@media (max-width: 520px) {
+  .patch-studio .patch-row { grid-template-columns: auto 1fr; }
+  .patch-studio .patch-row .patch-before, .patch-studio .patch-row .patch-hex { grid-column: 2; }
+}

@@ -1,0 +1,196 @@
+// @ts-check
+/*
+ * Patch Studio model — the pure part of the instruction patch editor.
+ *
+ * The editor UI (tools-base.js showPatchEditor) shows three things, all
+ * computed here so they can be tested without a DOM:
+ *
+ *   1. one-tap actions for the instruction under the cursor
+ *      (Binary Ninja-style Never / Always / Invert branch, skip call,
+ *      return 0 / 1 / -1, NOP …),
+ *   2. a live build of what the user types (assembly or hex) into bytes,
+ *   3. a before → after preview with warnings (instructions overwritten,
+ *      function end crossed, PAC instructions removed …).
+ */
+
+import { assemble, parseHexBytes, isHexBytes, hexOf, decodeArm64PatchWord, patchSourceStatements } from '../patch.js';
+import { invertedConditionName } from '../patch-arm64-asm.js';
+import { parseOperands } from '../arm64.js';
+import { pick } from '../i18n.js';
+
+const PAC_MNEMONICS = new Set(['paciasp', 'pacibsp', 'autiasp', 'autibsp', 'paciaz', 'pacibz', 'autiaz', 'autibz', 'retaa', 'retab', 'braa', 'brab', 'blraa', 'blrab', 'braaz', 'brabz', 'blraaz', 'blrabz', 'eretaa', 'eretab', 'pacia', 'pacib', 'autia', 'autib', 'xpaclri']);
+
+function hexAddr(v) { return '0x' + BigInt(v).toString(16); }
+function targetOfOperand(op) {
+  if (!op) return null;
+  if (op.k === 'imm') return op.value;
+  const m = /^#?(0x[0-9a-f]+)$/i.exec(String(op.text || ''));
+  return m ? BigInt(m[1]) : null;
+}
+
+/** Instruction kind used to pick quick actions. */
+export function instructionKind(mnemonic) {
+  const mn = String(mnemonic || '').toLowerCase();
+  if (/^b\.\w+$/.test(mn)) return 'cond-branch';
+  if (mn === 'cbz' || mn === 'cbnz' || mn === 'tbz' || mn === 'tbnz') return 'cond-branch';
+  if (mn === 'bl' || mn === 'blr' || /^blra/.test(mn)) return 'call';
+  if (mn === 'b' || mn === 'br' || /^bra/.test(mn)) return 'jump';
+  if (mn === 'ret' || mn === 'retaa' || mn === 'retab') return 'return';
+  if (mn === 'nop') return 'nop';
+  return 'other';
+}
+
+/**
+ * Bilingual one-tap actions for the instruction at `addr`.
+ * @param {{mnemonic?:string, operands?:string}|null} insn
+ * @param {{addr?:bigint|null, availableBytes?:number, atFunctionStart?:boolean, arch?:string}} [options]
+ * Each action: { id, label, detail, text, hex?, group, bytes }.
+ * Order: the most common choice for that instruction comes first, and
+ * "nop" is always offered.
+ */
+export function patchQuickActions(insn, { addr = null, availableBytes = 4, atFunctionStart = false, arch = 'arm64' } = {}) {
+  const a = String(arch || '').toLowerCase();
+  const out = [];
+  if (a === 'x86_64' || a === 'x64' || a === 'amd64') {
+    out.push({ id: 'nop', group: 'basic', label: pick('何もしない（nop）', 'NOP'), detail: '90', text: '90', hex: true });
+    if (atFunctionStart) {
+      out.push({ id: 'always_false', group: 'return', label: pick('常に 0 を返す', 'Always return 0'), detail: 'xor eax, eax; ret', text: '31 C0 C3', hex: true });
+      out.push({ id: 'always_true', group: 'return', label: pick('常に 1 を返す', 'Always return 1'), detail: 'mov eax, 1; ret', text: 'B8 01 00 00 00 C3', hex: true });
+    }
+    return out;
+  }
+  const mn = String(insn?.mnemonic || '').toLowerCase();
+  const opsText = String(insn?.operands || '');
+  const ops = parseOperands(opsText.toLowerCase());
+  const kind = instructionKind(mn);
+  const nopLabel = kind === 'cond-branch'
+    ? pick('決して飛ばない（nop）', 'Never branch (nop)')
+    : kind === 'call'
+      ? pick('この呼び出しを飛ばす（nop）', 'Skip this call (nop)')
+      : pick('この命令を何もしない（nop）にする', 'Replace with nop');
+  const nopDetail = kind === 'cond-branch'
+    ? pick('条件に関係なく、いつも次の行へ進みます。', 'Always falls through to the next instruction.')
+    : kind === 'call'
+      ? pick('関数を呼ばずに先へ進みます（戻り値 x0 はそのまま）。', 'Continues without calling (x0 keeps its old value).')
+      : pick('この 1 命令だけを消します。', 'Removes just this one instruction.');
+  const nop = { id: 'nop', group: 'basic', label: nopLabel, detail: nopDetail, text: 'nop' };
+
+  if (kind === 'cond-branch') {
+    let invertText = null;
+    let target = null;
+    const bc = /^b\.(\w+)$/.exec(mn);
+    if (bc) {
+      target = targetOfOperand(ops[0]);
+      const inv = invertedConditionName(bc[1]);
+      if (inv && target != null) invertText = `b.${inv} ${hexAddr(target)}`;
+    } else if (mn === 'cbz' || mn === 'cbnz') {
+      target = targetOfOperand(ops[1]);
+      if (ops[0]?.k === 'reg' && target != null) invertText = `${mn === 'cbz' ? 'cbnz' : 'cbz'} ${ops[0].text}, ${hexAddr(target)}`;
+    } else {
+      target = targetOfOperand(ops[2]);
+      const bit = ops[1]?.k === 'imm' ? ops[1].value : null;
+      if (ops[0]?.k === 'reg' && bit != null && target != null) invertText = `${mn === 'tbz' ? 'tbnz' : 'tbz'} ${ops[0].text}, #${bit}, ${hexAddr(target)}`;
+    }
+    if (invertText) out.push({ id: 'invert', group: 'branch', label: pick('条件を反対にする', 'Invert branch'), detail: invertText, text: invertText });
+    if (target != null) out.push({ id: 'always', group: 'branch', label: pick('いつも飛ぶ', 'Always branch'), detail: `b ${hexAddr(target)}`, text: `b ${hexAddr(target)}` });
+    out.push(nop);
+  } else {
+    out.push(nop);
+  }
+  if (kind === 'call') {
+    out.push({ id: 'ret0', group: 'call', label: pick('呼び出しをやめて 0 を返す', 'Skip call, result 0'), detail: 'mov w0, #0', text: 'mov w0, #0' });
+    out.push({ id: 'ret1', group: 'call', label: pick('呼び出しをやめて 1 を返す', 'Skip call, result 1'), detail: 'mov w0, #1', text: 'mov w0, #1' });
+    out.push({ id: 'retNeg1', group: 'call', label: pick('呼び出しをやめて -1 を返す', 'Skip call, result -1'), detail: 'mov x0, #-1', text: 'mov x0, #-1' });
+  }
+  if (kind === 'return') out.push({ id: 'brk', group: 'debug', label: pick('ここで止める（brk #0）', 'Trap here (brk #0)'), detail: pick('通ったか確かめる印です。', 'A marker to see whether execution reaches here.'), text: 'brk #0' });
+  if (availableBytes >= 8 && atFunctionStart) {
+    out.push({ id: 'always_true', group: 'return', label: pick('関数を常に true (1) で終わらせる', 'Function always returns true (1)'), detail: 'mov w0, #1; ret', text: 'mov w0, #1; ret', bytes: 8 });
+    out.push({ id: 'always_false', group: 'return', label: pick('関数を常に false (0) で終わらせる', 'Function always returns false (0)'), detail: 'mov w0, #0; ret', text: 'mov w0, #0; ret', bytes: 8 });
+    out.push({ id: 'always_neg1', group: 'return', label: pick('関数を常に -1 で終わらせる', 'Function always returns -1'), detail: 'mov x0, #-1; ret', text: 'mov x0, #-1; ret', bytes: 8 });
+    out.push({ id: 'always_void', group: 'return', label: pick('関数をすぐ終わらせる（ret）', 'Return immediately (ret)'), detail: 'ret', text: 'ret' });
+  }
+  void addr;
+  return out;
+}
+
+/**
+ * Build bytes from editor input.
+ * mode 'asm' → assemble; mode 'hex' → raw bytes (multiple of 4 for ARM64).
+ * Returns { ok:true, bytes, lines, kind } or { ok:false, error, line? }.
+ */
+export function buildPatchInput(mode, text, addr, { resolveSymbol = null, alignment = 4 } = {}) {
+  const raw = String(text ?? '');
+  if (!raw.trim()) return { ok: false, empty: true, error: pick('命令を入力してください。', 'Type an instruction.') };
+  if (mode === 'hex') {
+    // Accept "1F 20 03 D5", "1F2003D5 C0035FD6", "0x1F,0x20,…": bytes in file order.
+    const compact = raw.replace(/0x/gi, '').replace(/[\s,]+/g, '');
+    if (!/^[0-9a-f]+$/i.test(compact) || compact.length % 2 || !isHexBytes(compact)) return { ok: false, error: pick('16 進のバイト列として読めません（例: 1F 20 03 D5）。', 'Not valid hex bytes (e.g. 1F 20 03 D5).') };
+    const bytes = parseHexBytes(compact);
+    if (!bytes || !bytes.length) return { ok: false, error: pick('16 進のバイト列として読めません。', 'Not valid hex bytes.') };
+    if (alignment > 1 && bytes.length % alignment !== 0) {
+      return { ok: false, error: pick(`${alignment} バイト単位（${alignment * 2} 桁の倍数）で入力してください。いま ${bytes.length} バイトです。`, `Enter a multiple of ${alignment} bytes (${alignment * 2} hex digits). You have ${bytes.length}.`) };
+    }
+    const lines = [];
+    for (let k = 0; k + 4 <= bytes.length; k += 4) {
+      const w = (bytes[k] | (bytes[k + 1] << 8) | (bytes[k + 2] << 16) | (bytes[k + 3] << 24)) >>> 0;
+      const dec = decodeArm64PatchWord(w, BigInt(addr) + BigInt(k));
+      lines.push(dec ? `${dec.mn}${dec.ops ? ' ' + dec.ops : ''}` : null);
+    }
+    return { ok: true, bytes, lines, kind: 'hex' };
+  }
+  const built = assemble(raw, addr, resolveSymbol ? { resolveSymbol } : {});
+  if (built.error) return { ok: false, error: pick(built.error, built.errorEn || built.error), line: built.line ?? null };
+  return { ok: true, bytes: built.bytes, lines: built.lines, sources: built.sources, kind: 'asm' };
+}
+
+/** Text to prefill the editor with for an instruction or an existing patch. */
+export function editorSeedText(insn, activePatch) {
+  if (activePatch) {
+    if (typeof activePatch.source === 'string' && activePatch.source.trim()) return activePatch.source;
+    if (Array.isArray(activePatch.lines) && activePatch.lines.length) return activePatch.lines.join('\n');
+    if (typeof activePatch.text === 'string' && activePatch.text.trim()) {
+      return isHexBytes(activePatch.text) ? activePatch.text : patchSourceStatements(activePatch.text).join('\n');
+    }
+  }
+  if (!insn || !insn.mnemonic) return '';
+  return (insn.mnemonic + (insn.operands ? ' ' + insn.operands : '')).trim();
+}
+
+/**
+ * Before → after rows and warnings for a candidate.
+ * originals: [{ address, mnemonic, operands }] for addr, addr+4, … (may be shorter).
+ */
+export function planPatchPreview({ addr, bytes, lines, originals = [], availableBytes = Infinity, functionEnd = null }) {
+  const rows = [];
+  const warnings = [];
+  const n = Math.ceil((bytes?.length || 0) / 4);
+  const base = BigInt(addr);
+  for (let k = 0; k < n; k++) {
+    const at = base + BigInt(k * 4);
+    const orig = originals[k] || null;
+    const slice = bytes.subarray(k * 4, k * 4 + 4);
+    rows.push({
+      address: at,
+      before: orig ? `${orig.mnemonic || '?'}${orig.operands ? ' ' + orig.operands : ''}` : '…',
+      after: lines?.[k] || `.inst 0x${(((slice[0] | (slice[1] << 8) | (slice[2] << 16) | (slice[3] << 24)) >>> 0)).toString(16).padStart(8, '0')}`,
+      hex: hexOf(slice),
+      unchanged: !!(orig && orig.bytes && hexOf(orig.bytes) === hexOf(slice)),
+    });
+  }
+  if (n > 1) {
+    warnings.push({ level: 'info', text: pick(`この場所から ${n} 命令（${n * 4} バイト）を上書きします。下の「前」の列が消える命令です。`, `Overwrites ${n} instructions (${n * 4} bytes) starting here. The "Before" column shows what is replaced.`) });
+  }
+  if (bytes.length > availableBytes) {
+    warnings.push({ level: 'danger', text: pick(`関数（またはセクション）の終わりを ${bytes.length - availableBytes} バイト越えます。隣の関数まで壊れます。`, `Runs ${bytes.length - availableBytes} bytes past the end of the function (or section) and corrupts the next one.`) });
+  } else if (functionEnd != null && base + BigInt(bytes.length) === BigInt(functionEnd) && n > 1) {
+    warnings.push({ level: 'info', text: pick('関数の最後の命令まで書き換えます。', 'Patches up to the last instruction of the function.') });
+  }
+  const removedPac = originals.slice(0, n).filter((o) => o && PAC_MNEMONICS.has(String(o.mnemonic || '').toLowerCase())).map((o) => o.mnemonic);
+  if (removedPac.length) {
+    warnings.push({ level: 'warn', text: pick(`署名（PAC）の命令 ${removedPac.join(', ')} を消します。対になる命令も合わせないと arm64e では落ちます。`, `Removes pointer-authentication instruction(s) ${removedPac.join(', ')}. On arm64e the matching sign/auth pair must change too or the app will crash.`) });
+  }
+  if (rows.length && rows.every((r) => r.unchanged)) {
+    warnings.push({ level: 'info', text: pick('元の命令と同じバイトです（変化なし）。', 'Same bytes as the original (no change).') });
+  }
+  return { rows, warnings };
+}

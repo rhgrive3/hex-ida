@@ -15,6 +15,7 @@ import { formatProjectError } from '../project/errors.js';
 import { menu, copyText, toast, closeTopSheet, closeAllSheets, closeMenu, Sheet, el, button, alertDialog } from '../ui.js';
 import {
   currentFunctionAddr, showTools, showRename, showComment, showDebugger, showGlobals, showPatches, prettyName,
+  showPatchEditor, quickPatchAt,
 } from '../tools.js';
 import { findGlobals, importList } from '../linkage.js';
 import { findCxxClasses } from '../rtti.js';
@@ -6380,6 +6381,18 @@ export function installProductUI(app) {
         const a = activeLineAddr();
         if (a != null) showComment(app, a);
         else toast(text('対象の行または関数が見つかりません。', 'No target line or function selected.'));
+      });
+      return;
+    }
+    // Patching on the listing: A = assemble / patch editor, Shift+I = invert
+    // branch, Shift+N = nop (never branch / skip call). ⌘Z / Ctrl+Z undoes.
+    if (routeId === 'code' && ((key === 'a' && !event.shiftKey) || (event.shiftKey && (key === 'i' || key === 'n')))) {
+      event.preventDefault();
+      requireFile(app, () => {
+        const lineAddr = activeLineAddr();
+        if (lineAddr == null) { toast(text('対象の命令が見つかりません。', 'No instruction selected.')); return; }
+        if (key === 'a') showPatchEditor(app, lineAddr, null);
+        else quickPatchAt(app, lineAddr, key === 'i' ? 'invert' : 'nop');
       });
       return;
     }
