@@ -610,10 +610,170 @@ static bool is_straight_line_dce_stmt(const StyleRec& r) {
   return true;
 }
 
+static bool has_non_sizeof_call_expr(Str s) {
+  for (uint32_t i = 0u; i < s.n; ++i) {
+    if (s.p[i] == '(' && i > 0u) {
+      int32_t j = static_cast<int32_t>(i) - 1;
+      while (j >= 0 && (s.p[j] == ' ' || s.p[j] == '\t')) --j;
+      if (j >= 0 && is_word(s.p[j])) {
+        int32_t end = j + 1;
+        while (j >= 0 && is_word(s.p[j])) --j;
+        Str kw = s.slice(static_cast<uint32_t>(j + 1), static_cast<uint32_t>(end));
+        if (!kw.eq_c("sizeof")) return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool extract_dead_mem_call_rhs(Str rhs, Str& out_call) {
+  Str t = rhs.trim();
+  for (uint32_t guard = 0u; guard < 6u && t.n > 0u; ++guard) {
+    if (t.p[0] == '(') {
+      int32_t cl = match_paren(t, 0u);
+      if (cl < 0) return false;
+      uint32_t ucl = static_cast<uint32_t>(cl);
+      if (ucl + 1u == t.n) {
+        t = t.slice(1u, ucl).trim();
+        continue;
+      }
+      Str cast_inner = t.slice(1u, ucl).trim();
+      if (cast_inner.n > 0u &&
+          (cast_inner.eq_c("uintptr_t") || cast_inner.eq_c("uint64") || cast_inner.eq_c("uint64_t") ||
+           cast_inner.eq_c("int64_t") || cast_inner.eq_c("size_t") || cast_inner.find_char('*') >= 0)) {
+        t = t.slice(ucl + 1u, t.n).trim();
+        continue;
+      }
+    }
+    break;
+  }
+  uint32_t fn_len = 0u;
+  if (starts_with_word_c(t, "memcpy")) fn_len = 6u;
+  else if (starts_with_word_c(t, "memmove")) fn_len = 7u;
+  else if (starts_with_word_c(t, "memset")) fn_len = 6u;
+  else return false;
+  uint32_t p = fn_len;
+  while (p < t.n && (t.p[p] == ' ' || t.p[p] == '\t')) ++p;
+  if (p >= t.n || t.p[p] != '(') return false;
+  int32_t cl = match_paren(t, p);
+  if (cl < 0 || static_cast<uint32_t>(cl) + 1u != t.n) return false;
+  out_call = t;
+  return true;
+}
+
+static bool parse_u128_deref_expr(Str expr, Str& out_ptr) {
+  Str t = expr.trim();
+  if (t.n < 12u || t.p[0] != '*') return false;
+  uint32_t p = 1u;
+  while (p < t.n && (t.p[p] == ' ' || t.p[p] == '\t')) ++p;
+  if (p >= t.n || t.p[p] != '(') return false;
+  int32_t cl = match_paren(t, p);
+  if (cl < 0) return false;
+  uint32_t ucl = static_cast<uint32_t>(cl);
+  Str ty = t.slice(p + 1u, ucl).trim();
+  if (ty.starts_with_c("const") && ty.n > 5u && is_ws(ty.p[5])) {
+    ty = ty.slice(6u, ty.n).trim();
+  }
+  if (!ty.ends_with_c("*")) return false;
+  Str base_ty = ty.slice(0u, ty.n - 1u).trim();
+  if (!base_ty.eq_c("uint128") && !base_ty.eq_c("unsigned __int128") &&
+      !base_ty.eq_c("__uint128_t") && !base_ty.eq_c("__int128")) {
+    return false;
+  }
+  Str ptr = t.slice(ucl + 1u, t.n).trim();
+  if (ptr.n == 0u) return false;
+  out_ptr = ptr;
+  return true;
+}
+
+static bool is_u128_decl_type(Str ty) {
+  Str t = ty.trim();
+  return t.eq_c("uint128") || t.eq_c("unsigned __int128") ||
+         t.eq_c("__uint128_t") || t.eq_c("__int128");
+}
+
+static bool parse_u128_store_stmt(Str code, Str& out_lhs_deref, Str& out_dst_ptr, Str& out_rhs_ident) {
+  Str t = code.trim();
+  if (t.n < 16u || t.p[0] != '*' || t.p[t.n - 1u] != ';') return false;
+  t = t.slice(0u, t.n - 1u).trim();
+  int32_t depth = 0;
+  int32_t eq_pos = -1;
+  for (uint32_t i = 0u; i < t.n; ++i) {
+    char c = t.p[i];
+    if (c == '(' || c == '[') ++depth;
+    else if (c == ')' || c == ']') { if (depth > 0) --depth; }
+    else if (c == '=' && depth == 0) {
+      if (i > 0u && (t.p[i - 1u] == '=' || t.p[i - 1u] == '!' || t.p[i - 1u] == '<' ||
+                     t.p[i - 1u] == '>' || t.p[i - 1u] == '+' || t.p[i - 1u] == '-' ||
+                     t.p[i - 1u] == '*' || t.p[i - 1u] == '/' || t.p[i - 1u] == '&' ||
+                     t.p[i - 1u] == '|' || t.p[i - 1u] == '^')) {
+        return false;
+      }
+      if (i + 1u < t.n && t.p[i + 1u] == '=') return false;
+      eq_pos = static_cast<int32_t>(i);
+      break;
+    }
+  }
+  if (eq_pos <= 0) return false;
+  Str lhs = t.slice(0u, static_cast<uint32_t>(eq_pos)).trim();
+  Str rhs = t.slice(static_cast<uint32_t>(eq_pos) + 1u, t.n).trim();
+  if (!is_ident_only(rhs)) return false;
+  Str dst_ptr{};
+  if (!parse_u128_deref_expr(lhs, dst_ptr)) return false;
+  out_lhs_deref = lhs;
+  out_dst_ptr = dst_ptr;
+  out_rhs_ident = rhs;
+  return true;
+}
+
+static bool is_dead_in_straight_line_after(const StyleCtx& ctx, const AVec<StyleRec>& body,
+                                           const AVec<uint32_t>& idxs, uint32_t start_idx,
+                                           int32_t indent, Str v) {
+  bool dead = false;
+  bool stopped = false;
+  for (uint32_t k = start_idx + 1u; k < idxs.len; ++k) {
+    const StyleRec& n = body[idxs[k]];
+    if (n.removed() || n.blank()) continue;
+    if (n.indent != indent) { stopped = true; break; }
+    if (is_label_code(n.code) || is_case_or_default(n.code) || is_braceless_head(n.code)) {
+      stopped = true;
+      break;
+    }
+    if (n.code.find_char('{') >= 0 || n.code.find_char('}') >= 0) {
+      stopped = true;
+      break;
+    }
+    if (starts_with_word_c(n.code, "return")) {
+      dead = (c_count_ident(n.code, v) == 0u);
+      stopped = true;
+      break;
+    }
+    if (!is_straight_line_dce_stmt(n)) {
+      stopped = true;
+      break;
+    }
+    AssignPair na = c_parse_assign(n.code);
+    if (na.valid && na.lhs.eq(v)) {
+      dead = (c_count_ident(na.rhs, v) == 0u);
+      stopped = true;
+      break;
+    }
+    if (c_count_ident(n.code, v) > 0u) {
+      stopped = true;
+      break;
+    }
+  }
+  if (!stopped && indent == ctx.body_indent) {
+    dead = true;
+  }
+  return dead;
+}
+
 static bool eliminate_straight_line_dead_local_assigns(StyleCtx& ctx, AVec<StyleRec>& body,
                                                        const AVec<uint32_t>& idxs) {
   if (idxs.len < 2u) return false;
   StrSet local_scalars{};
+  StrSet u128_locals{};
   StrSet addr_taken_set{};
   for (uint32_t bi = 0u; bi < body.len; ++bi) {
     const StyleRec& r = body[bi];
@@ -624,6 +784,46 @@ static bool eliminate_straight_line_dead_local_assigns(StyleCtx& ctx, AVec<Style
         ParsedDecl d = parse_decl(r.code);
         if (d.valid && !d.is_array && d.name.n > 0u) {
           if (!local_scalars.add(ctx.a, d.name)) { ctx.oom = true; return false; }
+          if (is_u128_decl_type(d.type)) {
+            if (!u128_locals.add(ctx.a, d.name)) { ctx.oom = true; return false; }
+          }
+        } else if (r.code.find_char('[') < 0 && r.code.find_char('*') < 0 && r.code.find_char('(') < 0) {
+          // Handle comma-separated scalar decls like `uint128 t5 = 0, t6 = 0;`
+          Str dc = r.code.trim();
+          if (dc.n > 2u && dc.p[dc.n - 1u] == ';') {
+            dc = dc.slice(0u, dc.n - 1u).trim();
+            Str rest{};
+            bool is_u128 = false;
+            if (starts_with_word_c(dc, "uint128")) {
+              is_u128 = true;
+              rest = dc.slice(7u, dc.n).trim();
+            } else if (dc.starts_with_c("unsigned __int128") && dc.n > 17u && is_ws(dc.p[17])) {
+              is_u128 = true;
+              rest = dc.slice(18u, dc.n).trim();
+            } else if (starts_with_word_c(dc, "__uint128_t")) {
+              is_u128 = true;
+              rest = dc.slice(11u, dc.n).trim();
+            }
+            if (is_u128 && rest.n > 0u) {
+              uint32_t pos = 0u;
+              while (pos < rest.n) {
+                int32_t comma = rest.find_char(',', pos);
+                Str seg = (comma >= 0) ? rest.slice(pos, static_cast<uint32_t>(comma)).trim()
+                                       : rest.slice(pos, rest.n).trim();
+                uint32_t nend = 0u;
+                if (seg.n > 0u && is_ident_start(seg.p[0])) {
+                  while (nend < seg.n && is_word(seg.p[nend])) ++nend;
+                  Str vname = seg.slice(0u, nend);
+                  if (!local_scalars.add(ctx.a, vname) || !u128_locals.add(ctx.a, vname)) {
+                    ctx.oom = true;
+                    return false;
+                  }
+                }
+                if (comma < 0) break;
+                pos = static_cast<uint32_t>(comma) + 1u;
+              }
+            }
+          }
         }
       }
     }
@@ -644,74 +844,128 @@ static bool eliminate_straight_line_dead_local_assigns(StyleCtx& ctx, AVec<Style
   if (local_scalars.items.len == 0u) return false;
 
   bool changed = false;
+
+  // Pass A: Single-use uint128 temp-copy folding
+  // `t = *(uint128 *)src; ... *(uint128 *)dst = t;` -> `*(uint128 *)dst = *(uint128 *)src;`
+  if (u128_locals.items.len > 0u) {
+    for (uint32_t i = 0u; i + 1u < idxs.len; ++i) {
+      if (ctx.check_oom()) return changed;
+      StyleRec& r = body[idxs[i]];
+      if (!is_straight_line_dce_stmt(r)) continue;
+
+      const StyleRec* prev = nullptr;
+      for (int32_t pi = static_cast<int32_t>(i) - 1; pi >= 0; --pi) {
+        const StyleRec& cand = body[idxs[static_cast<uint32_t>(pi)]];
+        if (!cand.removed() && !cand.blank()) { prev = &cand; break; }
+      }
+      if (prev && is_braceless_head(prev->code)) continue;
+      bool after_label = prev && (is_label_code(prev->code) || is_case_or_default(prev->code));
+      if (after_label) {
+        const StyleRec* next = nullptr;
+        for (uint32_t ni = i + 1u; ni < idxs.len; ++ni) {
+          const StyleRec& cand = body[idxs[ni]];
+          if (!cand.removed() && !cand.blank()) { next = &cand; break; }
+        }
+        if (!next || next->code.eq_c("}")) continue;
+      }
+
+      AssignPair asg = c_parse_assign(r.code);
+      if (!asg.valid || !u128_locals.has(asg.lhs) || addr_taken_set.has(asg.lhs)) continue;
+      Str src_ptr{};
+      if (!parse_u128_deref_expr(asg.rhs, src_ptr)) continue;
+      Str t = asg.lhs;
+      if (c_count_ident(src_ptr, t) > 0u || has_non_sizeof_call_expr(src_ptr) ||
+          src_ptr.find_c("++") >= 0 || src_ptr.find_c("--") >= 0 || src_ptr.find_char('=') >= 0) {
+        continue;
+      }
+
+      int32_t store_idx = -1;
+      Str store_lhs_deref{};
+      bool ok = true;
+      for (uint32_t k = i + 1u; k < idxs.len; ++k) {
+        const StyleRec& n = body[idxs[k]];
+        if (n.removed() || n.blank()) continue;
+        if (n.indent != r.indent || !is_straight_line_dce_stmt(n)) { ok = false; break; }
+        Str lhs_d{}, dst_p{}, rhs_id{};
+        if (parse_u128_store_stmt(n.code, lhs_d, dst_p, rhs_id) && rhs_id.eq(t)) {
+          if (c_count_ident(dst_p, t) > 0u) { ok = false; break; }
+          store_idx = static_cast<int32_t>(k);
+          store_lhs_deref = lhs_d;
+          break;
+        }
+        if (c_count_ident(n.code, t) > 0u) { ok = false; break; }
+        if (has_non_sizeof_call_expr(n.code)) { ok = false; break; }
+        // Intervening statement must be a pure local assignment or independent *(uint128 *) load
+        AssignPair ma = c_parse_assign(n.code);
+        if (!ma.valid) { ok = false; break; }
+        Str dummy_ptr{};
+        bool is_indep_u128_load = parse_u128_deref_expr(ma.rhs, dummy_ptr) &&
+                                  !has_non_sizeof_call_expr(dummy_ptr) &&
+                                  dummy_ptr.find_c("++") < 0 && dummy_ptr.find_c("--") < 0;
+        if (!is_strict_pure_dce_rhs(ma.rhs) && !is_indep_u128_load) { ok = false; break; }
+        if (c_count_ident(src_ptr, ma.lhs) > 0u) { ok = false; break; }
+      }
+      if (!ok || store_idx < 0) continue;
+      uint32_t ustore = static_cast<uint32_t>(store_idx);
+      if (!is_dead_in_straight_line_after(ctx, body, idxs, ustore, r.indent, t)) continue;
+
+      StrBuf nb{};
+      if (!nb.push_str(ctx.a, store_lhs_deref) || !nb.push_c(ctx.a, " = ") ||
+          !nb.push_str(ctx.a, asg.rhs.trim()) || !nb.push_ch(ctx.a, ';')) {
+        ctx.oom = true;
+        return changed;
+      }
+      body[idxs[ustore]].code = nb.view();
+      r.set_removed(true);
+      changed = true;
+    }
+  }
+
+  // Pass B: Straight-line dead local assignment DCE & dead memcpy/memmove/memset return stripping
   for (int32_t ii = static_cast<int32_t>(idxs.len) - 1; ii >= 0; --ii) {
     if (ctx.check_oom()) return changed;
     uint32_t i = static_cast<uint32_t>(ii);
     StyleRec& r = body[idxs[i]];
     if (!is_straight_line_dce_stmt(r)) continue;
 
-    // Guard !after_braceless and !label_before_end using live neighbors
-    const StyleRec* prev = nullptr;
-    for (int32_t pi = ii - 1; pi >= 0; --pi) {
-      const StyleRec& cand = body[idxs[static_cast<uint32_t>(pi)]];
-      if (!cand.removed() && !cand.blank()) { prev = &cand; break; }
-    }
-    if (prev && is_braceless_head(prev->code)) continue;
-    bool after_label = prev && (is_label_code(prev->code) || is_case_or_default(prev->code));
-    if (after_label) {
-      const StyleRec* next = nullptr;
-      for (uint32_t ni = i + 1u; ni < idxs.len; ++ni) {
-        const StyleRec& cand = body[idxs[ni]];
-        if (!cand.removed() && !cand.blank()) { next = &cand; break; }
-      }
-      if (!next || next->code.eq_c("}")) continue;
-    }
-
     AssignPair asg = c_parse_assign(r.code);
     if (!asg.valid || !local_scalars.has(asg.lhs) || addr_taken_set.has(asg.lhs)) continue;
-    if (!is_strict_pure_dce_rhs(asg.rhs)) continue;
 
-    Str v = asg.lhs;
-    bool dead = false;
-    bool stopped = false;
-    for (uint32_t k = i + 1u; k < idxs.len; ++k) {
-      const StyleRec& n = body[idxs[k]];
-      if (n.removed() || n.blank()) continue;
-      if (n.indent != r.indent) { stopped = true; break; }
-      if (is_label_code(n.code) || is_case_or_default(n.code) || is_braceless_head(n.code)) {
-        stopped = true;
-        break;
+    Str mem_call{};
+    bool is_pure = is_strict_pure_dce_rhs(asg.rhs);
+    bool is_mem_call = !is_pure && extract_dead_mem_call_rhs(asg.rhs, mem_call);
+    if (!is_pure && !is_mem_call) continue;
+
+    if (is_pure) {
+      // Guard !after_braceless and !label_before_end using live neighbors when removing stmt
+      const StyleRec* prev = nullptr;
+      for (int32_t pi = ii - 1; pi >= 0; --pi) {
+        const StyleRec& cand = body[idxs[static_cast<uint32_t>(pi)]];
+        if (!cand.removed() && !cand.blank()) { prev = &cand; break; }
       }
-      if (n.code.find_char('{') >= 0 || n.code.find_char('}') >= 0) {
-        stopped = true;
-        break;
-      }
-      if (starts_with_word_c(n.code, "return")) {
-        dead = (c_count_ident(n.code, v) == 0u);
-        stopped = true;
-        break;
-      }
-      if (!is_straight_line_dce_stmt(n)) {
-        stopped = true;
-        break;
-      }
-      AssignPair na = c_parse_assign(n.code);
-      if (na.valid && na.lhs.eq(v)) {
-        dead = (c_count_ident(na.rhs, v) == 0u);
-        stopped = true;
-        break;
-      }
-      if (c_count_ident(n.code, v) > 0u) {
-        stopped = true;
-        break;
+      if (prev && is_braceless_head(prev->code)) continue;
+      bool after_label = prev && (is_label_code(prev->code) || is_case_or_default(prev->code));
+      if (after_label) {
+        const StyleRec* next = nullptr;
+        for (uint32_t ni = i + 1u; ni < idxs.len; ++ni) {
+          const StyleRec& cand = body[idxs[ni]];
+          if (!cand.removed() && !cand.blank()) { next = &cand; break; }
+        }
+        if (!next || next->code.eq_c("}")) continue;
       }
     }
-    if (!stopped && r.indent == ctx.body_indent) {
-      dead = true;
-    }
-    if (dead) {
+
+    if (!is_dead_in_straight_line_after(ctx, body, idxs, i, r.indent, asg.lhs)) continue;
+
+    if (is_pure) {
       r.set_removed(true);
       changed = true;
+    } else {
+      Str nc = build_stmt_semi(ctx.a, mem_call);
+      if (nc.n > 0u && !nc.eq(r.code)) {
+        r.code = nc;
+        changed = true;
+      }
     }
   }
   return changed;

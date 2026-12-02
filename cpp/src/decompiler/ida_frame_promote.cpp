@@ -522,7 +522,7 @@ static bool compute_constant_frame_deltas(VolatileArena& a, AVec<WorkRec>& recs,
       }
       continue;
     }
-    if (has_sp_mut_outside_deref(a, code) && !is_sp_self_add_sub(code)) {
+    if (has_sp_mut_outside_deref(a, code)) {
       if (!match_inline_sp_epilogue(a, code, -1, nullptr, nullptr, nullptr, nullptr, out_oom)) return false;
       if (*out_oom) return false;
     }
@@ -615,7 +615,7 @@ static bool compute_constant_frame_deltas(VolatileArena& a, AVec<WorkRec>& recs,
       r.frame_adjust = 1u;
       continue;
     }
-    if (contains_cstr(r.code, "sp", 2u) && has_sp_mut_outside_deref(a, r.code) && !is_sp_self_add_sub(r.code)) {
+    if (contains_cstr(r.code, "sp", 2u) && has_sp_mut_outside_deref(a, r.code)) {
       Str stripped{}, sp_stmt{};
       uint32_t stmt_idx = 0u;
       if (!match_inline_sp_epilogue(a, r.code, cur_d, nullptr, &stripped, &stmt_idx, &sp_stmt, out_oom)) return false;
@@ -706,6 +706,41 @@ static bool rewrite_derefs_for_alias(VolatileArena& a, Str code, Str reg, Str ba
   return true;
 }
 
+static bool is_loop_header_code(Str code) {
+  Str tr = str_trim(code);
+  if (tr.n >= 5u && bytes_eq(tr.p, "while", 5u) && (tr.n == 5u || is_ws(tr.p[5]) || tr.p[5] == '(')) return true;
+  if (tr.n >= 3u && bytes_eq(tr.p, "for", 3u) && (tr.n == 3u || is_ws(tr.p[3]) || tr.p[3] == '(')) return true;
+  if (tr.n >= 2u && bytes_eq(tr.p, "do", 2u) && (tr.n == 2u || is_ws(tr.p[2]) || tr.p[2] == '{')) return true;
+  return false;
+}
+
+// Pre-scan a loop header + body (up to matching closing `}` at loop_ind) to see if `var`
+// is mutated (`=`, `+=`, `-=`, `*=`, `++`, `--`, etc.) anywhere in the loop.
+static bool loop_body_mutates_var(const AVec<WorkRec>& recs, uint32_t loop_idx, Str var) {
+  const WorkRec& hdr = recs[loop_idx];
+  if (contains_substr(hdr.code, var) && (is_def_re(hdr.code, var) || has_mut_re(hdr.code, var))) {
+    return true;
+  }
+  const uint16_t loop_ind = hdr.indent;
+  for (uint32_t k = loop_idx + 1u; k < recs.len; ++k) {
+    const WorkRec& x = recs[k];
+    if (x.removed) continue;
+    if (x.indent < loop_ind) break;
+    if (x.indent == loop_ind) {
+      if (x.code.n > 0u && x.code.p[0] == '}') {
+        if (contains_substr(x.code, var) && (is_def_re(x.code, var) || has_mut_re(x.code, var))) {
+          return true;
+        }
+      }
+      break;
+    }
+    if (contains_substr(x.code, var) && (is_def_re(x.code, var) || has_mut_re(x.code, var))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool resolve_local_frame_aliases(VolatileArena& a, AVec<WorkRec>& recs, const FpInfo& fp_x29,
                                         const AVec<int64_t>& delta, uint32_t body_indent, bool* out_oom) {
   auto is_decl = [&](const WorkRec& r) { return r.is_decl_flag != 0u && r.indent == body_indent; };
@@ -742,6 +777,11 @@ static bool resolve_local_frame_aliases(VolatileArena& a, AVec<WorkRec>& recs, c
         break;
       }
       if (is_unstructured(x.code)) { allow_partial = false; ok = false; break; }
+      if (is_loop_header_code(x.code) && loop_body_mutates_var(recs, j, reg)) {
+        allow_partial = false;
+        ok = false;
+        break;
+      }
       if (is_sp_base && delta[j] != delta[i]) { allow_partial = false; }
       if (x.indent == r.indent && is_return_prefix(x.code)) {
         if (!has_ident_word(x.code, reg)) { killed = true; break; }
@@ -2219,7 +2259,7 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
           r.frame_adjust = 1u;
           continue;
         }
-        if (has_sp_mut_outside_deref(a, r.code) && !is_sp_self_add_sub(r.code)) {
+        if (has_sp_mut_outside_deref(a, r.code)) {
           Str stripped{}, sp_stmt{};
           uint32_t stmt_idx = 0u;
           if (!match_inline_sp_epilogue(a, r.code, D, nullptr, &stripped, &stmt_idx, &sp_stmt, &oom)) {
@@ -2524,6 +2564,13 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
             if (!hit_any) continue;
             Str x_dst{}, x_rhs{};
             bool is_x_assign = match_assign_stmt(x.code, &x_dst, &x_rhs);
+            if (!is_x_assign) {
+              bool mut_held = false;
+              for (uint32_t hi = 0u; hi < b_holding.len; ++hi) {
+                if (has_mut_re(x.code, b_holding[hi])) { mut_held = true; break; }
+              }
+              if (mut_held) { all_bounded = false; break; }
+            }
             if (is_x_assign) {
               Str rhs_tr = str_trim(x_rhs);
               Str copy_src{};
@@ -2617,7 +2664,7 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
                 if (!contains_substr(used_code, v) || !has_ident_word(used_code, v)) continue;
                 hit_holding = true;
                 if (has_below_expr(used_code, v)) {
-                  if (!is_fp || (is_x_assign && !is_pure_deref_expr(x_rhs)) ||
+                  if (v.eq_c("sp") || (is_x_assign && !is_pure_deref_expr(x_rhs)) ||
                       !check_inframe_const_neg_offsets(used_code, v, key, main_d, &neg_shift_k)) {
                     return 0; // bail
                   }
@@ -2673,7 +2720,19 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
                   }
                 }
               }
-              if (!is_x_assign) continue;
+              if (!is_x_assign) {
+                // Remove variables mutated via compound assign / ++ / -- (e.g. `sum += 4;`) from `holding`
+                for (uint32_t hi = holding.len; hi > 0u; --hi) {
+                  Str hv = holding[hi - 1u];
+                  if (contains_substr(x.code, hv) && has_mut_re(x.code, hv)) {
+                    vec_erase_str(holding, hv);
+                    if (pass == 0) {
+                      if (!vec_add_unique_str(a, derived, hv)) return -HEX_ERR_OOM;
+                    }
+                  }
+                }
+                continue;
+              }
               Str rhs_tr = str_trim(x_rhs);
               Str cm_src{};
               if (match_simple_copy(rhs_tr, &cm_src) && vec_has_str(holding, cm_src)) {

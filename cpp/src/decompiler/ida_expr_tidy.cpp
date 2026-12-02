@@ -198,7 +198,7 @@ static uint32_t strip_sink_cast(TidyCtx& c, uint32_t eid, const Type& target_typ
       if (is_int(et) ||
           (et.k == TK_UNKNOWN &&
            ((c.pool.nodes[e.a].kind == NK_CALL && (same_type(c.arena, t, target_type) || is_sub_call(c, e.a))) ||
-            (same_type(c.arena, t, target_type) && is_int_or_call_modular(c, e.a))))) {
+            ((same_type(c.arena, t, target_type) || t.w == target_type.w) && is_int_or_call_modular(c, e.a))))) {
         return e.a;
       }
     } else if (target_type.w == 64u && t.w == 64u) {
@@ -1562,16 +1562,84 @@ static uint32_t strip_same_width_eq_casts(TidyCtx& c, uint32_t nid, uint32_t dep
   }
 }
 
+static uint32_t strip_redundant_int32_casts(TidyCtx& c, uint32_t nid, uint32_t depth = 0u) {
+  if (nid == kNoNode || depth > kMaxDepth) return nid;
+  const ExprNode n = c.pool.nodes[nid];
+  switch (n.kind) {
+    case NK_CAST: {
+      uint32_t na = strip_redundant_int32_casts(c, n.a, depth + 1u);
+      uint32_t cur = (na != n.a) ? c.pool.make_cast(n.text, na) : nid;
+      if (c.reexecutable && is_uintptr_or_size(n.text)) return cur;
+      if (c.reexecutable && c.pool.nodes[na].kind == NK_CAST && is_uintptr_type(c.pool.nodes[na].text)) return cur;
+      if (is_float_wrap(c, na)) return cur;
+      Type ct = parse_type_arena(c.arena, n.text);
+      Type it = c.type_of(na, nullptr);
+      if (!is_int(ct) || !is_int(it) || ct.w != 32u || it.w != 32u) return cur;
+      if (!ct.s && !it.s) return na;
+      if (ct.s && it.s) {
+        if (c.reexecutable && c.pool.nodes[na].kind == NK_CALL) return cur;
+        if (c.pool.nodes[na].kind == NK_NUM) {
+          NumVal nv = parse_num_val(c.pool.nodes[na].text);
+          if (nv.valid && !nv.overflow_u64 && nv.val > (1ULL << 31) && nv.val < (1ULL << 32)) return cur;
+        }
+        return na;
+      }
+      return cur;
+    }
+    case NK_UN:
+    case NK_POST:
+    case NK_MEM: {
+      uint32_t na = strip_redundant_int32_casts(c, n.a, depth + 1u);
+      return (na != n.a) ? c.pool.clone_with_a(nid, na) : nid;
+    }
+    case NK_BIN:
+    case NK_ASG:
+    case NK_IDX: {
+      uint32_t na = strip_redundant_int32_casts(c, n.a, depth + 1u);
+      uint32_t nb = strip_redundant_int32_casts(c, n.b, depth + 1u);
+      return (na != n.a || nb != n.b) ? c.pool.clone_with_ab(nid, na, nb) : nid;
+    }
+    case NK_TERN: {
+      uint32_t na = strip_redundant_int32_casts(c, n.a, depth + 1u);
+      uint32_t nb = strip_redundant_int32_casts(c, n.b, depth + 1u);
+      uint32_t nc = strip_redundant_int32_casts(c, n.c, depth + 1u);
+      return (na != n.a || nb != n.b || nc != n.c) ? c.pool.make_tern(na, nb, nc) : nid;
+    }
+    case NK_CALL: {
+      uint32_t nf = strip_redundant_int32_casts(c, n.a, depth + 1u);
+      bool ch = (nf != n.a);
+      AVec<uint32_t> av;
+      for (uint32_t k = 0u; k < n.c; ++k) {
+        uint32_t oa = c.pool.call_args[n.b + k];
+        uint32_t na = strip_redundant_int32_casts(c, oa, depth + 1u);
+        if (na != oa) ch = true;
+        av.push(c.arena, na);
+      }
+      if (!ch) return nid;
+      uint32_t aoff = c.pool.call_args.len;
+      for (uint32_t k = 0u; k < av.len; ++k) c.pool.call_args.push(c.arena, av[k]);
+      ExprNode nn = n;
+      nn.a = nf; nn.b = aoff; nn.c = av.len;
+      return c.pool.add(nn);
+    }
+    default:
+      return nid;
+  }
+}
+
 static uint32_t strip_outer_int_cast(TidyCtx& c, uint32_t eid, const Type& target_t) {
   if (eid == kNoNode || c.pool.nodes[eid].kind != NK_CAST || !is_int(target_t)) return eid;
   Type ct = parse_type_arena(c.arena, c.pool.nodes[eid].text);
   if (!is_int(ct)) return eid;
   uint32_t inner = c.pool.nodes[eid].a;
   if (c.pool.nodes[inner].kind == NK_CAST && !is_int(c.type_of(c.pool.nodes[inner].a, nullptr))) return eid;
+  if (c.reexecutable && c.pool.nodes[inner].kind == NK_CALL && target_t.w <= 32u && target_t.s) return eid;
   Type rt = c.type_of(inner, nullptr);
   bool sub = is_sub_call(c, inner);
-  bool inner_ok = is_int(rt) || (rt.k == TK_UNKNOWN && c.pool.nodes[inner].kind == NK_CALL &&
-                                 (same_type(c.arena, target_t, ct) || sub));
+  bool inner_ok = is_int(rt) ||
+                  (rt.k == TK_UNKNOWN &&
+                   ((c.pool.nodes[inner].kind == NK_CALL && (same_type(c.arena, target_t, ct) || sub)) ||
+                    (target_t.w == 32u && ct.w == 32u && is_int_or_call_modular(c, inner))));
   if (!inner_ok) return eid;
   if ((target_t.w == ct.w || (sub && ct.w >= target_t.w)) &&
       (target_t.w == 32u || (target_t.w == 64u && (rt.w == 64u || rt.k == TK_UNKNOWN)))) {
@@ -1994,7 +2062,7 @@ void TidyCtx::run_pass2_and_emit() {
       }
     }
 
-    e = strip_same_width_eq_casts(*this, rewrite_lit_casts(*this, e));
+    e = strip_redundant_int32_casts(*this, strip_same_width_eq_casts(*this, rewrite_lit_casts(*this, e)));
 
     if (st.kind == SK_EXPR && pool.nodes[e].kind == NK_ASG && pool.nodes[e].text.eq_c("=")) {
       uint32_t rb = pool.nodes[e].b;

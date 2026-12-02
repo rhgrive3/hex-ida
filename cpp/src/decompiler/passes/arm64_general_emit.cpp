@@ -189,6 +189,8 @@ struct SpPromoState {
   bool has_dynamic_sp;
   bool alloca_split_active;
   bool sp_used_after_alloca;
+  bool escaped_const_frame;
+  uint32_t escaped_frame_size;
   int64_t x29_canon_off;
   int64_t min_sp_off;
   int64_t* insn_sp_off;
@@ -2812,6 +2814,25 @@ static void process_insn(
           ctx.sp_promo->elide_sp_restore && ctx.sp_promo->elide_sp_restore[ctx.cur_insn_idx] != 0u) return;
       if (ctx.sp_promo && ctx.sp_promo->alloca_split_active && rn == 31u && rd == 31u) return;
       if (ctx.sp_promo && ctx.sp_promo->alloca_split_active && rn == 29u && rd == 31u && !is_sub && imm == 0ULL) return;
+      if (ctx.sp_promo && ctx.sp_promo->escaped_const_frame && is64 && !is_sub && !sets_flags &&
+          rn == 31u && rd < 31u && ctx.sp_promo->insn_sp_off &&
+          ctx.sp_promo->insn_sp_off[ctx.cur_insn_idx] != SpPromoState::kUnvisited) {
+        const int64_t rel = ctx.sp_promo->insn_sp_off[ctx.cur_insn_idx] + static_cast<int64_t>(imm) - ctx.sp_promo->min_sp_off;
+        if (rel >= 0LL && rel < static_cast<int64_t>(ctx.sp_promo->escaped_frame_size)) {
+          tb->put_str("    ");
+          tb->put_reg_x(rd);
+          tb->put_str(" = (uintptr_t)(");
+          if (rel == 0LL) {
+            tb->put_str("stack_buf");
+          } else {
+            tb->put_str("stack_buf + ");
+            tb->put_u64_dec(static_cast<uint64_t>(rel));
+          }
+          tb->put_str(");\n");
+          ctx.clear_adrp(rd);
+          return;
+        }
+      }
       const bool elide_u32 = (!is64 && rd < 31u && rn < 31u &&
                               ((imm == 0ULL && (ctx.is_gpr_narrow32(rd) || ctx.is_gpr_u32(rn))) ||
                                ctx.is_gpr_u32(rd) ||
@@ -12462,6 +12483,8 @@ static void analyze_sp_promotion(
   }
 
   bool converged = false;
+  bool has_dyn_sp_sub_to_gpr = false;
+  bool sp_stays_constant = false;
   for (uint32_t iter = 0u; iter < 128u; ++iter) {
     bool changed = false;
     for (uint32_t i = 0u; i < word_count; ++i) {
@@ -12574,11 +12597,15 @@ static void analyze_sp_promotion(
             resolve_const_reg_before(words, i, rm, &cval, ctx.is_label) && cval <= 0x100000ULL) {
           next_off += is_sub ? -static_cast<int64_t>(cval) : static_cast<int64_t>(cval);
         } else {
-          if (frame_util::is_dynamic_sp_mutation(w) || (!sets_flags && is_sub && rn == 31u && rd < 31u)) {
+          if (!sets_flags && is_sub && rn == 31u && rd < 31u) {
+            has_dyn_sp_sub_to_gpr = true;
+            if (gpr_sp) cur_gpr[rd] = kGprBad;
+          } else if (frame_util::is_dynamic_sp_mutation(w)) {
             out->has_dynamic_sp = true;
             goto check_alloca_split;
+          } else {
+            return;  // extended reg add/sub touching sp
           }
-          return;  // extended reg add/sub touching sp
         }
       } else if ((w & 0x3A000000u) == 0x28000000u) {
         const uint32_t mode = (w >> 23u) & 3u;
@@ -12692,8 +12719,9 @@ static void analyze_sp_promotion(
     }
   }
   out->elide_sp_restore = elide_sp_restore;
-  if (!converged) {
-    out->has_dynamic_sp = true;
+  if (!converged || has_dyn_sp_sub_to_gpr) {
+    sp_stays_constant = converged && !out->has_dynamic_sp;
+    if (!sp_stays_constant) out->has_dynamic_sp = true;
   check_alloca_split:
     // Dynamic SP split-promotion (VLA / alloca / stack-clash-protection):
     int64_t x29_off = 0LL;
@@ -12725,8 +12753,8 @@ static void analyze_sp_promotion(
       }
     }
 
-    // 2. Detect GCC -fstack-clash-protection probe loops and emit unconditionally at loop entry.
-    if (found_x29_init && !dyn_bad) {
+    // 2. Detect GCC -fstack-clash-protection probe loops (4 KiB #0x1000 & 64 KiB #0x10000) even without mov x29, sp.
+    if (!dyn_bad) {
       for (uint32_t i = 0u; i + 4u < word_count && out->probe_alloca_count < SpPromoState::kMaxProbeAllocas; ++i) {
         if ((skip_insn && skip_insn[i] != 0u) || local_skip[i] != 0u) continue;
         const uint32_t w0 = words[i];
@@ -12780,11 +12808,12 @@ static void analyze_sp_promotion(
         uint32_t end_skip = probe_bne_idx;
         for (uint32_t k = probe_bne_idx + 1u; k < word_count && k <= probe_bne_idx + 8u; ++k) {
           const uint32_t wk = words[k];
-          // Optional `and x_rem, reg_total, #0xFFFF` (64-bit logical AND imm)
-          if ((wk & 0xFF800000u) == 0x92000000u && !has_rem) {
+          // Optional `and x_rem, reg_total, #0xFFFF` (64-bit or 32-bit logical AND imm)
+          if (((wk & 0xFF800000u) == 0x92000000u || (wk & 0xFF800000u) == 0x12000000u) && !has_rem) {
+            const bool is64_and = ((wk >> 31u) & 1u) != 0u;
             uint64_t bimm = 0ULL;
-            if (decode_bitmask_imm((wk >> 22u) & 1u, (wk >> 10u) & 0x3Fu, (wk >> 16u) & 0x3Fu, true, &bimm) &&
-                bimm == 0xFFFFULL) {
+            if (decode_bitmask_imm(is64_and ? ((wk >> 22u) & 1u) : 0u, (wk >> 10u) & 0x3Fu, (wk >> 16u) & 0x3Fu, is64_and, &bimm) &&
+                (bimm == 0xFFFFULL || bimm == 0xFFFull)) {
               rem_reg = wk & 31u;
               total_reg = (wk >> 5u) & 31u;
               end_skip = k;
@@ -13063,7 +13092,7 @@ static void analyze_sp_promotion(
           out->active = true;
           out->alloca_split_active = true;
           out->x29_fixed_valid = found_x29_init;
-          out->sp_used_after_alloca = sp_read_after_dyn;
+          out->sp_used_after_alloca = sp_read_after_dyn && !sp_stays_constant;
           out->omit_x29_sp_mov = found_x29_init;
           out->x29_canon_off = x29_off;
           out->min_sp_off = a_min_off;
@@ -13633,6 +13662,56 @@ static void analyze_sp_promotion(
       }
     }
   }
+  // Escaped-only constant stack frame promotion: when SP is constant across the CFG,
+  // all direct slots (if any) are promoted (e.g. callee-saved spills), unpromoted_count == 0,
+  // stack_arg_count == 0, and every remaining SP use is strictly an in-frame `add xD, sp, #imm`.
+  if (converged && !out->has_dynamic_sp && unpromoted_sp_access && has_sp_escape &&
+      conflicted_count == 0u && unpromoted_count == 0u && out->stack_arg_count == 0u &&
+      !x29_has_unpromoted_use) {
+    int64_t frame_min_sp = 0LL;
+    for (uint32_t i = 0u; i < word_count; ++i) {
+      if (sp_off[i] != kUnvisited && sp_off[i] < frame_min_sp) frame_min_sp = sp_off[i];
+    }
+    const int64_t frame_bytes = -frame_min_sp;
+    if (frame_bytes >= 16LL && frame_bytes <= 65536LL) {
+      bool all_escapes_in_frame = true;
+      for (uint32_t i = 0u; i < word_count && all_escapes_in_frame; ++i) {
+        if (sp_off[i] == kUnvisited || (skip_insn && skip_insn[i] != 0u)) continue;
+        const uint32_t w = words[i];
+        // Check any instruction referencing rn == 31 that isn't a constant SP add/sub or promoted slot access
+        if ((w & 0x1F800000u) == 0x11000000u) {
+          const bool is64 = ((w >> 31u) & 1u) != 0u;
+          const bool is_sub = ((w >> 30u) & 1u) != 0u;
+          const bool sets_flags = ((w >> 29u) & 1u) != 0u;
+          const uint32_t rn = (w >> 5u) & 31u;
+          const uint32_t rd = w & 31u;
+          if (rn == 31u && rd < 31u) {
+            if (!is64 || is_sub || sets_flags) { all_escapes_in_frame = false; break; }
+            if (rd == 29u && out->omit_x29_sp_mov) continue;
+            const uint32_t sh = (w >> 22u) & 1u;
+            const int64_t imm = static_cast<int64_t>(static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u));
+            const int64_t rel = sp_off[i] + imm - frame_min_sp;
+            if (rel < 0LL || rel >= frame_bytes) { all_escapes_in_frame = false; break; }
+          }
+        } else if ((w & 0x1F200000u) == 0x0B200000u && (((w >> 5u) & 31u) == 31u)) {
+          all_escapes_in_frame = false;
+        }
+      }
+      if (all_escapes_in_frame) {
+        out->active = true;
+        out->escaped_const_frame = true;
+        out->escaped_frame_size = static_cast<uint32_t>(frame_bytes);
+        out->min_sp_off = frame_min_sp;
+        out->insn_sp_off = sp_off;
+        out->all_sp_promoted = true;
+        ctx.uses_sp = false;
+        ctx.uses_uint8 = true;
+        ctx.uses_uintptr = true;
+        return;
+      }
+    }
+  }
+
   if (promoted_count == 0u) return;
 
   out->active = true;
@@ -16221,7 +16300,11 @@ HexStatus try_emit_arm64_general(
     if (orig_uses_sw_idx) {
       dst.put_str("    uint64_t __hex_sw_idx = 0;\n");
     }
-    if (orig_uses_sp && sp_promo.alloca_split_active) {
+    if (sp_promo.escaped_const_frame) {
+      dst.put_str("    uint8_t stack_buf[");
+      dst.put_u64_dec(sp_promo.escaped_frame_size);
+      dst.put_str("] = {0};\n");
+    } else if (orig_uses_sp && sp_promo.alloca_split_active) {
       dst.put_str("    uint64 sp = 0;\n");
     } else if (orig_uses_sp) {
       const uint64_t stack_arg_bytes = (stack_arg_count > 0u)

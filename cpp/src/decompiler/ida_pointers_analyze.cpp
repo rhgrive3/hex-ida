@@ -587,6 +587,136 @@ static void sort_str_counts_desc(AVec<StrCount>& v) {
   }
 }
 
+static uint64_t parse_sizeof_elem_an(VolatileArena& a, Str expr) {
+  Str t = strip_outer_parens(expr);
+  if (!t.starts_with_c("sizeof")) return 0ULL;
+  uint32_t p = 6u;
+  while (p < t.n && is_ws(t.p[p])) ++p;
+  if (p >= t.n || t.p[p] != '(') return 0ULL;
+  int32_t cl = match_paren(t, p);
+  if (cl < 0 || static_cast<uint32_t>(cl) + 1u != t.n) return 0ULL;
+  Str inner = t.slice(p + 1u, static_cast<uint32_t>(cl)).trim();
+  if (inner.empty() || inner.p[inner.n - 1u] == '*') return 0ULL;
+  return elem_size_of(elem_type(a, inner));
+}
+
+static bool is_safe_scaled_var_type_an(Str vt) {
+  if (vt.empty()) return false;
+  if (is_int64_type(vt)) return true;
+  return vt.eq_c("int") || vt.eq_c("int32_t") || vt.eq_c("int32") || vt.eq_c("__int32") ||
+         vt.eq_c("signed") || vt.eq_c("signed int") ||
+         vt.eq_c("long") || vt.eq_c("long long") || vt.eq_c("unsigned long") ||
+         vt.eq_c("unsigned long long") || vt.eq_c("size_t") || vt.eq_c("ptrdiff_t") ||
+         vt.eq_c("ssize_t");
+}
+
+static bool is_safe_scaled_idx_an(Str expr, const AVec<VarTypeEntry>& var_types) {
+  Str t = strip_outer_parens(expr);
+  if (t.empty()) return false;
+  bool has_safe_cast = false;
+  while (t.n >= 5u && t.p[0] == '(') {
+    int32_t cl = match_paren(t, 0);
+    if (cl < 2 || static_cast<uint32_t>(cl) + 1u >= t.n) break;
+    Str cty = t.slice(1u, static_cast<uint32_t>(cl)).trim();
+    if (!(cty.eq_c("int64_t") || cty.eq_c("uint64_t") || cty.eq_c("uint64") ||
+          cty.eq_c("size_t") || cty.eq_c("uintptr_t") || cty.eq_c("ptrdiff_t") ||
+          cty.eq_c("long") || cty.eq_c("long long") || cty.eq_c("unsigned long") ||
+          cty.eq_c("unsigned long long") || cty.eq_c("int") || cty.eq_c("int32_t"))) {
+      return false;
+    }
+    has_safe_cast = true;
+    t = strip_outer_parens(t.slice(static_cast<uint32_t>(cl) + 1u, t.n));
+  }
+  if (t.empty()) return false;
+  if (is_ident_start(t.p[0])) {
+    uint32_t p = 1u;
+    while (p < t.n && is_ident_char(t.p[p])) ++p;
+    if (p == t.n) {
+      if (has_safe_cast) return true;
+      for (uint32_t i = 0; i < var_types.len; ++i) {
+        if (var_types[i].name.eq(t)) return is_safe_scaled_var_type_an(var_types[i].type);
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+static bool divide_scaled_term_an(VolatileArena& a, Str raw_term, uint64_t D,
+                                  const AVec<VarTypeEntry>& var_types, Str& out_expr, bool& out_is_zero) {
+  if (divide_term_by_size(a, raw_term, D, var_types, out_expr, out_is_zero)) return true;
+  if (D <= 1ULL) return false;
+  Str term = strip_outer_parens(raw_term);
+  Str lhs, rhs;
+  // 1. idx * sizeof(T) or sizeof(T) * idx
+  if (split_top_binary_op(term, "*", lhs, rhs)) {
+    uint64_t rsz = parse_sizeof_elem_an(a, rhs);
+    if (rsz > 0ULL && rsz % D == 0ULL && !lhs.empty()) {
+      uint64_t q = rsz / D;
+      if (q == 1ULL) { out_expr = strip_outer_parens(lhs); out_is_zero = false; return true; }
+    }
+    uint64_t lsz = parse_sizeof_elem_an(a, lhs);
+    if (lsz > 0ULL && lsz % D == 0ULL && !rhs.empty()) {
+      uint64_t q = lsz / D;
+      if (q == 1ULL) { out_expr = strip_outer_parens(rhs); out_is_zero = false; return true; }
+    }
+    uint64_t rlit = 0ULL;
+    if (parse_int_literal(rhs, rlit) && rlit == D && is_safe_scaled_idx_an(lhs, var_types)) {
+      out_expr = strip_outer_parens(lhs);
+      out_is_zero = false;
+      return true;
+    }
+    uint64_t llit = 0ULL;
+    if (parse_int_literal(lhs, llit) && llit == D && is_safe_scaled_idx_an(rhs, var_types)) {
+      out_expr = strip_outer_parens(rhs);
+      out_is_zero = false;
+      return true;
+    }
+  }
+  // 2. (idx << log2(D))
+  if (split_top_binary_op(term, "<<", lhs, rhs)) {
+    uint64_t sh = 0ULL;
+    if (parse_int_literal(rhs, sh) && sh > 0ULL && sh < 64ULL && (1ULL << sh) == D && is_safe_scaled_idx_an(lhs, var_types)) {
+      out_expr = strip_outer_parens(lhs);
+      out_is_zero = false;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool divide_scaled_offsets_an(VolatileArena& a, const Term* terms, uint32_t count, uint64_t D,
+                                     const AVec<VarTypeEntry>& var_types, DividedOffsets& out) {
+  if (divide_offsets_by_size(a, terms, count, D, var_types, out)) return true;
+  if (D <= 1ULL || count == 0u) return false;
+  for (uint32_t i = 0; i < count; ++i) {
+    Str ex;
+    bool iz = false;
+    if (!divide_scaled_term_an(a, terms[i].expr, D, var_types, ex, iz)) return false;
+  }
+  return true;
+}
+
+static bool has_scaled_index_deref_an(VolatileArena& a, const CandInfo& st, uint64_t elem_sz,
+                                      const AVec<VarTypeEntry>& var_types) {
+  if (elem_sz <= 1ULL || st.has_byte_sub) return false;
+  for (uint32_t oi = 0; oi < st.offsets.len; ++oi) {
+    const OffsetEntry& off = st.offsets[oi];
+    if (off.kind != OFF_DEREF || off.term_count == 0u) continue;
+    if (elem_size_of(off.deref_elem) != elem_sz) continue;
+    for (uint32_t ti = 0; ti < off.term_count; ++ti) {
+      uint64_t lit = 0ULL;
+      if (parse_int_literal(strip_outer_parens(off.terms[ti].expr), lit)) continue;
+      Str ex;
+      bool iz = false;
+      if (divide_scaled_term_an(a, off.terms[ti].expr, elem_sz, var_types, ex, iz) && !iz) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 void run_component_promotion(GlobalCtx& ctx) {
   VolatileArena& a = *ctx.a;
   uint32_t nc = ctx.candidates.len;
@@ -729,7 +859,7 @@ void run_component_promotion(GlobalCtx& ctx) {
         if (off.kind == OFF_DEREF) {
           uint64_t deref_sz = elem_size_of(off.deref_elem);
           if (same_elem_type(a, off.deref_elem, P)) {
-            if (!divide_offsets_by_size(a, off.terms, off.term_count, S, ctx.var_types, dummy)) { valid = false; break; }
+            if (!divide_scaled_offsets_an(a, off.terms, off.term_count, S, ctx.var_types, dummy)) { valid = false; break; }
           } else if (S == 1ULL) {
             // valid unchanged
           } else {
@@ -784,6 +914,10 @@ static int64_t comp_score_of(const GlobalCtx& ctx, uint32_t cid) {
     const CandInfo& st = ctx.infos[ci];
     const Candidate& c = ctx.candidates[ci];
     if (st.has_step) s += 100;
+    if (st.has_deref && !st.has_byte_sub && ctx.promoted[i].size > 1ULL &&
+        has_scaled_index_deref_an(*ctx.a, st, ctx.promoted[i].size, ctx.var_types)) {
+      s += 80;
+    }
     if (st.has_mem_load_assign) s += 50;
     if (st.libc_char_count > 0 || st.libc_void_count > 0) s += 40;
     if (st.cast_types.len > 0) s += 30;

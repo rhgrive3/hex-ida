@@ -819,6 +819,7 @@ function isSafe64OrSignedExpr(expr, varTypes, depth = 0) {
     return INT64_TYPE_RE.test(ty) || SIGNED32_TYPE_RE.test(ty);
   }
   if (parseIntLiteral(t) !== null) return true;
+  if (/^sizeof\s*\([^()]+\)$/.test(t)) return true;
   const addTerms = splitAdditiveTerms(t);
   if (addTerms && addTerms.length > 1) {
     return addTerms.every((term) => isSafe64OrSignedExpr(term.expr, varTypes, depth + 1));
@@ -888,6 +889,23 @@ function needsParensInAdd(expr) {
  * Divides a single byte-offset term by `D` (BigInt, element size in bytes).
  * Returns `{ expr, isZero }` on exact semantic divisibility, or `null` if not provably divisible.
  */
+function parseScaleConstOrSizeof(rawExpr) {
+  const t = stripOuterParens(rawExpr);
+  const lit = parseIntLiteral(t);
+  if (lit !== null) {
+    return { val: lit, is64: LIT_64_SUFFIX_RE.test(t) };
+  }
+  const sm = /^sizeof\s*\(\s*([^()]+)\s*\)$/.exec(t);
+  if (sm) {
+    const inner = sm[1].trim().replace(/\s+/g, ' ');
+    if (!inner || inner.endsWith('*')) return null;
+    const elem = elemType(inner);
+    const sz = ELEM_SIZE.get(elem) ?? ELEM_SIZE.get(inner);
+    if (sz) return { val: BigInt(sz), is64: true };
+  }
+  return null;
+}
+
 function divideTermBySize(rawTerm, D, varTypes) {
   const term = stripOuterParens(rawTerm);
   if (D === 1n) {
@@ -896,11 +914,11 @@ function divideTermBySize(rawTerm, D, varTypes) {
     return { expr: term, isZero: false };
   }
 
-  // 1. Constant literal
-  const lit = parseIntLiteral(term);
-  if (lit !== null) {
-    if (lit % D !== 0n) return null;
-    const q = lit / D;
+  // 1. Constant literal or `sizeof(T)`
+  const cVal = parseScaleConstOrSizeof(term);
+  if (cVal !== null) {
+    if (cVal.val % D !== 0n) return null;
+    const q = cVal.val / D;
     return { expr: q.toString(), isZero: q === 0n };
   }
 
@@ -922,28 +940,26 @@ function divideTermBySize(rawTerm, D, varTypes) {
     }
   }
 
-  // 3. Product: `E * K` or `K * E` (only if no lower-precedence op)
+  // 3. Product: `E * K`, `K * E`, `E * sizeof(T)`, or `sizeof(T) * E` (only if no lower-precedence op)
   if (!hasLowerPrecThanMul(term)) {
     const mul = splitTopBinaryOp(term, '*');
     if (mul) {
       const [lhs, rhs] = mul;
-      const rhsLit = parseIntLiteral(rhs);
-      const rhsIs64 = LIT_64_SUFFIX_RE.test(rhs.trim());
-      if (rhsLit !== null && rhsLit > 0n && rhsLit % D === 0n
-          && (isSafe64OrSignedExpr(lhs, varTypes) || (rhsIs64 && isSafeAnyIntExpr(lhs, varTypes)))) {
-        const q = rhsLit / D;
+      const rhsC = parseScaleConstOrSizeof(rhs);
+      if (rhsC !== null && rhsC.val > 0n && rhsC.val % D === 0n
+          && (isSafe64OrSignedExpr(lhs, varTypes) || (rhsC.is64 && isSafeAnyIntExpr(lhs, varTypes)))) {
+        const q = rhsC.val / D;
         if (q === 1n) return { expr: stripRedundantU64Cast(lhs, varTypes), isZero: false };
         const lhsStr = isUnaryExpr(lhs) ? lhs : `(${lhs})`;
-        return { expr: `${lhsStr} * ${rhsIs64 ? `${q}ULL` : q}`, isZero: false };
+        return { expr: `${lhsStr} * ${rhsC.is64 ? `${q}ULL` : q}`, isZero: false };
       }
-      const lhsLit = parseIntLiteral(lhs);
-      const lhsIs64 = LIT_64_SUFFIX_RE.test(lhs.trim());
-      if (lhsLit !== null && lhsLit > 0n && lhsLit % D === 0n
-          && (isSafe64OrSignedExpr(rhs, varTypes) || (lhsIs64 && isSafeAnyIntExpr(rhs, varTypes)))) {
-        const q = lhsLit / D;
+      const lhsC = parseScaleConstOrSizeof(lhs);
+      if (lhsC !== null && lhsC.val > 0n && lhsC.val % D === 0n
+          && (isSafe64OrSignedExpr(rhs, varTypes) || (lhsC.is64 && isSafeAnyIntExpr(rhs, varTypes)))) {
+        const q = lhsC.val / D;
         if (q === 1n) return { expr: stripRedundantU64Cast(rhs, varTypes), isZero: false };
         const rhsStr = isUnaryExpr(rhs) ? rhs : `(${rhs})`;
-        return { expr: `${rhsStr} * ${lhsIs64 ? `${q}ULL` : q}`, isZero: false };
+        return { expr: `${rhsStr} * ${lhsC.is64 ? `${q}ULL` : q}`, isZero: false };
       }
     }
   }
@@ -1010,6 +1026,22 @@ function formatPtrAdd(base, divided) {
  * Returns `{ offsetTerms, basePos }` if `X` appears ONCE at top-level with `+` sign
  * and does NOT appear inside any other term; otherwise `null`.
  */
+function c11ElemType(elem) {
+  if (elem === '_BYTE' || elem === 'unsigned __int8' || elem === 'uint8' || elem === 'unsigned char') return 'uint8_t';
+  if (elem === '__int8' || elem === 'signed char') return 'int8_t';
+  if (elem === '_WORD' || elem === 'unsigned __int16' || elem === 'uint16' || elem === 'unsigned short') return 'uint16_t';
+  if (elem === '__int16' || elem === 'short') return 'int16_t';
+  if (elem === '_DWORD' || elem === 'unsigned __int32' || elem === 'uint32' || elem === 'unsigned int') return 'uint32_t';
+  if (elem === '__int32' || elem === 'int32' || elem === 'int') return 'int32_t';
+  if (elem === '_QWORD' || elem === 'unsigned __int64' || elem === 'uint64_t'
+      || elem === 'unsigned long' || elem === 'unsigned long long'
+      || elem === 'uintptr_t' || elem === 'size_t') return 'uint64';
+  if (elem === '__int64' || elem === 'long' || elem === 'long long') return 'int64_t';
+  if (elem === '_OWORD' || elem === 'unsigned __int128' || elem === '__int128'
+      || elem === 'uint128_t' || elem === 'int128' || elem === 'int128_t') return 'uint128';
+  return elem;
+}
+
 function unwrapU64Cast(expr) {
   let t = stripOuterParens(expr);
   for (;;) {
@@ -1044,7 +1076,7 @@ function decomposeAddrExpr(addrExpr, X) {
 /* ── occurrence scanner for a single record ─────────────────────────── */
 
 function findDerefAndCastSpans(code) {
-  const wasmSpans = ptrScanSpansWasm(code, elemType);
+  const wasmSpans = code.includes('128') ? null : ptrScanSpansWasm(code, elemType);
   if (wasmSpans !== null) return wasmSpans;
   const spans = [];
   // Match `*(TYPE *)` and `(TYPE *)` (not preceded by another identifier char)
@@ -3078,12 +3110,25 @@ export function rewritePointers(recs, options = {}) {
     const ptrSubR = varRe('ptrSubR', X, (e) => new RegExp(String.raw`((?:^|[(?:,!+]|&&|\|\||(?<![=!<>])=)\s*([A-Za-z_][A-Za-z0-9_]*)\s*-\s*)${e}\b(?=\s*(?:[),?:;+]|&&|\|\||$))`, 'g'));
     const charCallSub = varRe('charCallSub', X, (e) => new RegExp(String.raw`((?:\(\s*unsigned\s+__int64\s*\)\s*)?(?:stpcpy|stpncpy|strchr|strrchr|strstr|strpbrk|memchr|memrchr)\s*\([^;]*\)\s*-\s*)${e}\b(?=\s*(?:[),?:;+]|&&|\|\||$))`, 'g'));
 
+    const isReexecI64ParamIdent = (expr) => {
+      if (!isReexec) return false;
+      const t = unwrapU64Cast(String(expr || '').trim());
+      if (!t) return false;
+      for (const p of sig.params) {
+        if (p.name === t && INT64_TYPE_RE.test(p.type)) return true;
+      }
+      return false;
+    };
+
     // Check declaration initializer if any
     if (cand.declIdx >= 0 && cand.init !== null && cand.init !== undefined) {
-      const src = isSimplePointerSourceRhs(cand.init, existingPtrs, candidates);
+      let src = isSimplePointerSourceRhs(cand.init, existingPtrs, candidates);
       if (!src) {
-        disqualified.add(X);
-        return;
+        if (!isReexecI64ParamIdent(cand.init)) {
+          disqualified.add(X);
+          return;
+        }
+        src = { kind: 'none' };
       }
       if (src.kind === 'copy') {
         if (candidates.has(src.base)) {
@@ -3248,7 +3293,10 @@ export function rewritePointers(recs, options = {}) {
       // 4. Assignment to X: `X = rhs;`
       const asgM = assignRe.exec(code);
       if (asgM) {
-        const src = isSimplePointerSourceRhs(asgM[1], existingPtrs, candidates);
+        let src = isSimplePointerSourceRhs(asgM[1], existingPtrs, candidates);
+        if (!src && isReexecI64ParamIdent(asgM[1])) {
+          src = { kind: 'none' };
+        }
         if (src) {
           covered.add(0);
           if (src.kind === 'copy') {
@@ -3612,7 +3660,7 @@ export function rewritePointers(recs, options = {}) {
         continue;
       }
 
-      chosen = { elem: P, size: S, isVoid: false };
+      chosen = { elem: isReexec ? c11ElemType(P) : P, size: S, isVoid: false };
       break;
     }
 
@@ -3640,13 +3688,30 @@ export function rewritePointers(recs, options = {}) {
   // and both A and B were promoted (e.g. `*(_BYTE *)(i + a1)`), only one can be the pointer
   // base; the index must stay an integer.
   if (promoted.size > 1) {
+    const hasScaledIndexDeref = (st, elemSz) => {
+      if (elemSz <= 1n || st.hasByteSub) return false;
+      for (const off of st.offsets) {
+        if (off.kind !== 'deref' || off.offsetTerms.length === 0) continue;
+        if (BigInt(ELEM_SIZE.get(off.derefElem) ?? 0) !== elemSz) continue;
+        for (const term of off.offsetTerms) {
+          if (parseIntLiteral(stripOuterParens(term.expr)) !== null) continue;
+          const div = divideTermBySize(term.expr, elemSz, varTypes);
+          if (div && !div.isZero) return true;
+        }
+      }
+      return false;
+    };
     const compScore = (comp) => {
       let s = 0;
       let minParam = 9999;
       for (const v of comp) {
         const st = info.get(v);
         const c = candidates.get(v);
+        const pr = promoted.get(v);
         if (st.hasStep) s += 100;
+        if (st.hasDeref && !st.hasByteSub && pr && pr.size > 1n && hasScaledIndexDeref(st, pr.size)) {
+          s += 80;
+        }
         if (st.hasMemLoadAssign) s += 50;
         if (st.libcTypes.size > 0) s += 40;
         if (st.castTypes.size > 0) s += 30;
@@ -3868,13 +3933,13 @@ export function rewritePointers(recs, options = {}) {
         // 6. Return statement `return X;` when function returns integer
         const retM = /^return\s+([A-Za-z_][A-Za-z0-9_]*);$/.exec(code);
         if (retM && promoted.has(retM[1]) && retIsInt && !promotedRetElem) {
-          code = `return (unsigned __int64)${retM[1]};`;
+          code = `return (${isReexec ? 'uintptr_t' : 'unsigned __int64'})${retM[1]};`;
         }
 
         // 6b. Store of promoted pointer into 64-bit integer slot: `*slot = X;` -> `*slot = (unsigned __int64)X;`
         const memStoreW = /^(\*\(\s*(?:_QWORD|unsigned\s+__int64|__int64|uint64_t|uint64|uintptr_t)\s*\*\s*\)[^=]+|\*[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*\[[^\]]+\])\s*=(?!=)\s*([A-Za-z_][A-Za-z0-9_]*);$/.exec(code);
         if (memStoreW && promoted.has(memStoreW[2])) {
-          code = `${memStoreW[1].trim()} = (unsigned __int64)${memStoreW[2]};`;
+          code = `${memStoreW[1].trim()} = (${isReexec ? 'uintptr_t' : 'unsigned __int64'})${memStoreW[2]};`;
         }
 
         // 7. Recursive calls to sig.name(...)
@@ -3917,10 +3982,13 @@ export function rewritePointers(recs, options = {}) {
   for (const idx of bodyIndices) {
     if (!declIdxSet.has(idx)) continue;
     const declCode = outRecs[idx].code;
-    const arrM = /^(unsigned\s+__int8|_BYTE)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\](\s*=\s*\{0\})?;$/.exec(declCode);
+    const arrM = isReexec
+      ? /^(_Alignas\(\d+\)\s+)?(unsigned\s+__int8|_BYTE|uint8_t)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\](\s*=\s*\{0\})?;$/.exec(declCode)
+      : /^()(unsigned\s+__int8|_BYTE)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\](\s*=\s*\{0\})?;$/.exec(declCode);
     if (!arrM) continue;
-    const arrName = arrM[2];
-    const byteLen = Number(arrM[3]);
+    const alignPfx = arrM[1] || '';
+    const arrName = arrM[3];
+    const byteLen = Number(arrM[4]);
     if (!Number.isFinite(byteLen) || byteLen <= 0) continue;
 
     const arrDerefCounts = new Map(); // elem -> count
@@ -4002,7 +4070,7 @@ export function rewritePointers(recs, options = {}) {
           const rhsPos = pos.filter((p) => p > eqPos && !covered.has(p));
           if (rhsPos.length === 1) {
             covered.add(rhsPos[0]);
-            copyFixupLines.push({ bIdx, lhs, castType: lhsEx ? `${lhsEx.elem} *` : 'unsigned __int64' });
+            copyFixupLines.push({ bIdx, lhs, castType: lhsEx ? `${lhsEx.elem} *` : (isReexec ? 'uintptr_t' : 'unsigned __int64') });
           }
         }
       }
@@ -4043,12 +4111,13 @@ export function rewritePointers(recs, options = {}) {
       }
     }
     if (!uniformElem) continue;
+    if (isReexec) uniformElem = c11ElemType(uniformElem);
     const S = BigInt(elemSz);
     const elemCount = byteLen / elemSz;
-    const initSuffix = arrM[4] || '';
+    const initSuffix = arrM[5] || '';
 
     // Rewrite declaration and all deref/cast sites for arrName
-    setRecCode(idx, `${uniformElem} ${arrName}[${elemCount}]${initSuffix};`);
+    setRecCode(idx, `${alignPfx}${uniformElem} ${arrName}[${elemCount}]${initSuffix};`);
     existingPtrs.set(arrName, { elem: uniformElem, isConst: false, isArray: true });
     allPtrs.set(arrName, { elem: uniformElem, isConst: false, isArray: true });
     const arrMap = new Map([[arrName, { elem: uniformElem, size: S, isVoid: false }]]);
@@ -4086,7 +4155,7 @@ export function rewritePointers(recs, options = {}) {
       curCode = rewriteExistingPtrDerefsInLine(curCode, existingPtrs, varTypes);
     }
     curCode = rewriteUint128CopyInLine(curCode, allPtrs, isReexec);
-    curCode = dropRedundantLibcCasts(curCode, allPtrs, varTypes);
+    curCode = dropRedundantLibcCasts(curCode, allPtrs, varTypes, isReexec);
     if (curCode !== outRecs[idx].code) {
       setRecCode(idx, curCode);
     }
@@ -4789,26 +4858,43 @@ export function rewritePointers(recs, options = {}) {
     const inferredTypedefs = [];
     const inferredSeenHashes = new Set();
     const pendingDeclInserts = [];
+    const curSigForStruct = parseSignature(outRecs[sigIdx].code) ?? sig;
+    const curParamTypeMap = new Map(curSigForStruct.params.map((p) => [p.name, p.type]));
     const structCands = [];
     const seenStructCand = new Set();
     for (const [name, cand] of candidates) {
       if (promoted.has(name) || addrTakenSetCheck(outRecs, bodyIndices, name)) continue;
       if (name === 'sp' || name === 'stack_buf' || name.startsWith('__hex_')) continue;
+      let isVoidPtr = false;
+      if (cand.isParam) {
+        if (isReexec) continue;
+        const curPt = curParamTypeMap.get(name) || '';
+        const isI64 = INT64_TYPE_RE.test(curPt);
+        const isVp = curPt === 'void *';
+        if (!isI64 && !isVp) continue;
+        isVoidPtr = isVp;
+      }
       seenStructCand.add(name);
-      structCands.push({ name, isParam: cand.isParam, declIdx: cand.declIdx, isVoidPtr: false });
+      structCands.push({ name, isParam: cand.isParam, declIdx: cand.declIdx, isVoidPtr });
     }
-    for (const p of sig.params) {
-      if (seenStructCand.has(p.name) || promoted.has(p.name)) continue;
-      if (!INT64_TYPE_RE.test(p.type)) continue;
-      if (addrTakenSetCheck(outRecs, bodyIndices, p.name)) continue;
-      seenStructCand.add(p.name);
-      structCands.push({ name: p.name, isParam: true, declIdx: -1, isVoidPtr: false });
+    if (!isReexec) {
+      for (const p of curSigForStruct.params) {
+        if (seenStructCand.has(p.name) || promoted.has(p.name)) continue;
+        const isI64 = INT64_TYPE_RE.test(p.type);
+        const isVp = p.type === 'void *';
+        if (!isI64 && !isVp) continue;
+        if (addrTakenSetCheck(outRecs, bodyIndices, p.name)) continue;
+        seenStructCand.add(p.name);
+        structCands.push({ name: p.name, isParam: true, declIdx: -1, isVoidPtr: isVp });
+      }
     }
     for (const [name, ex] of existingPtrs) {
       if (seenStructCand.has(name)) continue;
+      const isParam = sig.params.some((p) => p.name === name);
+      if (isParam && isReexec) continue;
       if (ex.elem === 'void' && !ex.isConst && !ex.isArray) {
         seenStructCand.add(name);
-        structCands.push({ name, isParam: sig.params.some((p) => p.name === name), declIdx: -1, isVoidPtr: true });
+        structCands.push({ name, isParam, declIdx: -1, isVoidPtr: true });
       }
     }
     for (const sc of structCands) {
@@ -5394,7 +5480,7 @@ function addrTakenSetCheck(recs, bodyIndices, name) {
   return false;
 }
 
-function dropRedundantLibcCasts(code, allPtrs, varTypes = null) {
+function dropRedundantLibcCasts(code, allPtrs, varTypes = null, isReexec = false) {
   const calls = findLibcCalls(code);
   if (calls.length === 0) return code;
   const edits = [];
@@ -5402,18 +5488,33 @@ function dropRedundantLibcCasts(code, allPtrs, varTypes = null) {
     for (const arg of call.args) {
       const argKind = call.spec[arg.index];
       if (!argKind) continue;
-      const m = /^\(\s*(const\s+)?(void|char)\s*\*\s*\)\s*(.+)$/.exec(arg.text);
-      if (!m) continue;
-      const castIsConst = Boolean(m[1]);
-      const castBase = m[2];
+      let isIntptrOnly = false;
+      let castIsConst = false;
+      let castBase = '';
+      let afterCast = '';
+      const ptrCastM = /^\(\s*(const\s+)?(void|char)\s*\*\s*\)\s*(.+)$/.exec(arg.text);
+      if (ptrCastM) {
+        castIsConst = Boolean(ptrCastM[1]);
+        castBase = ptrCastM[2];
+        afterCast = ptrCastM[3];
+      } else if (isReexec) {
+        const intptrM = /^\(\s*(?:uintptr_t|intptr_t)\s*\)\s*(.+)$/.exec(arg.text);
+        if (!intptrM) continue;
+        isIntptrOnly = true;
+        afterCast = intptrM[1];
+      } else {
+        continue;
+      }
       // Require unary operand after the outer cast (never rewrite `(char *)p + 4` -> `p + 4`)
-      if (!isUnaryExpr(m[3])) continue;
-      // Unwrap optional `(uintptr_t)` wrapper ONLY when its operand is unary (never `(uintptr_t)p + 4` -> `p + 4`)
+      if (!isUnaryExpr(afterCast)) continue;
+      // Unwrap optional `(uintptr_t|intptr_t|uint64|uint64_t|unsigned __int64)` wrappers ONLY when unary
       // and statically proven to be a C11 object pointer
-      let rawInner = stripOuterParens(m[3]);
-      const uptrM = /^\(\s*uintptr_t\s*\)\s*(.+)$/.exec(rawInner);
-      if (uptrM && !isUnaryExpr(uptrM[1])) continue;
-      const inner = uptrM ? stripOuterParens(uptrM[1]) : rawInner;
+      let inner = stripOuterParens(afterCast);
+      for (;;) {
+        const uptrM = /^\(\s*(?:uintptr_t|intptr_t|uint64_t|uint64|unsigned\s+__int64)\s*\)\s*(.+)$/.exec(inner);
+        if (!uptrM || !isUnaryExpr(uptrM[1])) break;
+        inner = stripOuterParens(uptrM[1]);
+      }
 
       // Check if `inner` is a known pointer, pointer + offset, `&lvalue`, or string literal
       let ptrInfo = null;
@@ -5424,6 +5525,7 @@ function dropRedundantLibcCasts(code, allPtrs, varTypes = null) {
         const basePtr = allPtrs.get(baseName);
         const baseVarTy = varTypes?.get(baseName) || '';
         const isConst = baseName.startsWith('global_')
+          || baseName.startsWith('__hex_global_')
           || Boolean(basePtr?.isConst)
           || /\bconst\b/.test(baseVarTy)
           || (hasSuffix && !basePtr && !baseVarTy);
@@ -5437,7 +5539,9 @@ function dropRedundantLibcCasts(code, allPtrs, varTypes = null) {
             if (t.sign !== '+') continue;
             const base = stripOuterParens(t.expr);
             if (allPtrs.has(base)) {
-              ptrInfo = allPtrs.get(base);
+              const cand = allPtrs.get(base);
+              if (terms.length > 1 && cand.elem === 'void') break;
+              ptrInfo = cand;
               break;
             }
           }
@@ -5445,7 +5549,13 @@ function dropRedundantLibcCasts(code, allPtrs, varTypes = null) {
       }
       if (!ptrInfo) continue;
 
-      if (castBase === 'void') {
+      if (isIntptrOnly) {
+        if (argKind === 'cvoid'
+            || (argKind === 'void' && !ptrInfo.isConst)
+            || (argKind === 'char' && ptrInfo.elem === 'char' && !ptrInfo.isConst)) {
+          edits.push({ start: arg.start, end: arg.end, text: inner });
+        }
+      } else if (castBase === 'void') {
         // Any non-const object pointer converts implicitly to `void *`, and any object pointer converts to `const void *`
         if (argKind === 'cvoid' || (argKind === 'void' && !ptrInfo.isConst && !castIsConst)) {
           edits.push({ start: arg.start, end: arg.end, text: inner });

@@ -1518,6 +1518,30 @@ function formatDeref(type, base, off) {
 const aliasDefReCache = new Map();
 const getAliasDefRe = (basePat) => cachedRe(aliasDefReCache, basePat, (p) => new RegExp(String.raw`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(${p})(${OFF_CHAIN})?;$`));
 
+function isLoopHeaderCode(code) {
+  const tr = code.trim();
+  return /^(?:while|for)(?:$|[\s(])|^do(?:$|[\s{])/.test(tr);
+}
+
+function loopBodyMutatesVar(recs, loopIdx, varName, dRe, mRe) {
+  const hdr = recs[loopIdx];
+  if (hdr.code.includes(varName) && (dRe.test(hdr.code) || mRe.test(hdr.code))) return true;
+  const loopInd = hdr.indent;
+  for (let k = loopIdx + 1; k < recs.length; k++) {
+    const x = recs[k];
+    if (x.removed) continue;
+    if (x.indent < loopInd) break;
+    if (x.indent === loopInd) {
+      if (x.code.startsWith('}') && x.code.includes(varName) && (dRe.test(x.code) || mRe.test(x.code))) {
+        return true;
+      }
+      break;
+    }
+    if (x.code.includes(varName) && (dRe.test(x.code) || mRe.test(x.code))) return true;
+  }
+  return false;
+}
+
 function resolveLocalFrameAliases(recs, fps, delta, isDecl, foldedRemoved, bodyIndent, spName = 'sp') {
   const baseNames = [spName, ...fps.keys()];
   const basePat = baseNames.join('|');
@@ -1563,6 +1587,11 @@ function resolveLocalFrameAliases(recs, fps, delta, isDecl, foldedRemoved, bodyI
         break;
       }
       if (UNSTRUCTURED_RE.test(x.code)) {
+        allowPartial = false;
+        ok = false;
+        break;
+      }
+      if (isLoopHeaderCode(x.code) && loopBodyMutatesVar(recs, j, reg, dRe, regMutRe)) {
         allowPartial = false;
         ok = false;
         break;
@@ -2426,6 +2455,13 @@ function run(body, bodyIndent, opts = null) {
               }
               if (!hitAny) continue;
               const xAssign = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)(.*);$/.exec(x.code);
+              if (!xAssign) {
+                let mutHeld = false;
+                for (const hv of bHolding) {
+                  if (mutRe(hv).test(x.code)) { mutHeld = true; break; }
+                }
+                if (mutHeld) { allBounded = false; break; }
+              }
               if (xAssign) {
                 const dst = xAssign[1];
                 const rhs = xAssign[2].trim();
@@ -2542,7 +2578,7 @@ function run(body, bodyIndent, opts = null) {
                   if (!usedCode.includes(v) || !countName(usedCode, v)) continue;
                   hitHolding = true;
                   if (belowRe(v).test(usedCode)) {
-                    if (!b.fp || (xAssign && !isPureDerefExpr(xRhs))) bail();
+                    if (v === spName || (xAssign && !isPureDerefExpr(xRhs))) bail();
                     const mk = checkInframeConstNegOffsets(usedCode, v, key, mainD);
                     if (mk == null) bail();
                     if (mk > negShiftK) negShiftK = mk;
@@ -2589,7 +2625,15 @@ function run(body, bodyIndent, opts = null) {
                     }
                   }
                 }
-                if (!xAssign) continue;
+                if (!xAssign) {
+                  for (const hv of [...holding]) {
+                    if (x.code.includes(hv) && mutRe(hv).test(x.code)) {
+                      holding.delete(hv);
+                      if (pass === 0) derived.add(hv);
+                    }
+                  }
+                  continue;
+                }
                 const rhs = xAssign[2].trim();
                 const cm = SIMPLE_COPY_RE.exec(rhs);
                 if (cm && holding.has(cm[1])) {

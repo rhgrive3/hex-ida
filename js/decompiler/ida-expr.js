@@ -1365,6 +1365,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     }
 
     // Pass 1b-ubsafe (1:1 with C++ ida_expr_narrow.cpp)
+    const env0 = envWith([]);
     const isUbsafeU32Read = (path, it, signedReadsRef) => {
       if (path.length < 2) {
         const { st } = it;
@@ -1961,7 +1962,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         const nv = numVal(e.e);
         if (nv && nv.val < 2n ** BigInt(targetType.w)) return { k: 'num', text: nv.raw };
       }
-      if (targetType.w <= 32 && (isInt(et) || (et.k === 'unknown' && ((e.e.k === 'call' && (sameType(t, targetType) || isSubCall(e.e))) || (sameType(t, targetType) && isIntOrCallModular(e.e)))))) return e.e;
+      if (targetType.w <= 32 && (isInt(et) || (et.k === 'unknown' && ((e.e.k === 'call' && (sameType(t, targetType) || isSubCall(e.e))) || ((sameType(t, targetType) || t.w === targetType.w) && isIntOrCallModular(e.e)))))) return e.e;
       if (targetType.w === 64 && t.w === 64 && ((isInt(et) && (et.w === 64 || sameType(t, targetType))) || (et.k === 'unknown' && e.e.k === 'call' && (sameType(t, targetType) || isSubCall(e.e))))) return e.e;
     }
     if (isInt(t) && t.w === 32 && !t.s && targetType.w >= 32 && fits32Now(e.e)) return e.e;
@@ -3164,12 +3165,73 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     e = rewriteLitCasts(e);
     // Recursively strip same-width sign-only casts in ==/!=
     e = stripSameWidthEqCasts(e);
+    // Recursively strip redundant (uint32_t)(u32_expr) and (int32_t)/(int)(i32_expr) casts (1:1 with C++ strip_redundant_int32_casts)
+    const stripRedundantInt32Casts = (node) => {
+      if (!node) return node;
+      switch (node.k) {
+        case 'cast': {
+          const inner = stripRedundantInt32Casts(node.e);
+          const cur = inner === node.e ? node : { ...node, e: inner };
+          const tn = cur.type.trim();
+          if (reexecutable && (tn === 'uintptr_t' || tn === 'size_t')) return cur;
+          if (reexecutable && inner.k === 'cast' && inner.type.trim() === 'uintptr_t') return cur;
+          if (isFloatWrap(inner)) return cur;
+          const ct = parseType(cur.type);
+          const it = typeOf(inner, env);
+          if (!isInt(ct) || !isInt(it) || ct.w !== 32 || it.w !== 32) return cur;
+          if (!ct.s && !it.s) return inner;
+          if (ct.s && it.s) {
+            if (reexecutable && inner.k === 'call') return cur;
+            if (inner.k === 'num') {
+              const nv = numVal(inner);
+              if (nv && nv.val > 2n ** 31n && nv.val < 2n ** 32n) return cur;
+            }
+            return inner;
+          }
+          return cur;
+        }
+        case 'un': case 'post': case 'mem': {
+          const ne = stripRedundantInt32Casts(node.e);
+          return ne === node.e ? node : { ...node, e: ne };
+        }
+        case 'bin': case 'asg': {
+          const nl = stripRedundantInt32Casts(node.l);
+          const nr = stripRedundantInt32Casts(node.r);
+          return (nl === node.l && nr === node.r) ? node : { ...node, l: nl, r: nr };
+        }
+        case 'idx': {
+          const ne = stripRedundantInt32Casts(node.e);
+          const ni = stripRedundantInt32Casts(node.i);
+          return (ne === node.e && ni === node.i) ? node : { ...node, e: ne, i: ni };
+        }
+        case 'tern': {
+          const nc = stripRedundantInt32Casts(node.c);
+          const na = stripRedundantInt32Casts(node.a);
+          const nb = stripRedundantInt32Casts(node.b);
+          return (nc === node.c && na === node.a && nb === node.b) ? node : { ...node, c: nc, a: na, b: nb };
+        }
+        case 'call': {
+          const nf = stripRedundantInt32Casts(node.f);
+          let ch = nf !== node.f;
+          const nargs = node.args.map((a) => {
+            const na = stripRedundantInt32Casts(a);
+            if (na !== a) ch = true;
+            return na;
+          });
+          return ch ? { ...node, f: nf, args: nargs } : node;
+        }
+        default: return node;
+      }
+    };
+    e = stripRedundantInt32Casts(e);
     // Outermost redundant integer cast on assignment to same-width 32/64-bit integer variable
     if (st.kind === 'expr' && e.k === 'asg' && e.op === '=' && e.r.k === 'cast' && !(reexecutable && e.r.e.k === 'cast' && e.r.e.type.trim() === 'uintptr_t')) {
       const lt = typeOf(e.l, env);
       const ct = parseType(e.r.type);
       const rt = typeOf(e.r.e, env);
-      if (isInt(lt) && isInt(ct) && (isInt(rt) || (rt.k === 'unknown' && e.r.e.k === 'call' && (sameType(lt, ct) || isSubCall(e.r.e)))) && !(e.r.e.k === 'cast' && !isInt(typeOf(e.r.e.e, env))) && (lt.w === ct.w || (isSubCall(e.r.e) && ct.w >= lt.w)) && (lt.w === 32 || (lt.w === 64 && (rt.w === 64 || rt.k === 'unknown')))) {
+      const callGuard = !(reexecutable && e.r.e.k === 'call' && lt.w <= 32 && lt.s);
+      const innerOk = isInt(rt) || (rt.k === 'unknown' && ((e.r.e.k === 'call' && (sameType(lt, ct) || isSubCall(e.r.e))) || (lt.w === 32 && ct.w === 32 && isIntOrCallModular(e.r.e))));
+      if (isInt(lt) && isInt(ct) && callGuard && innerOk && !(e.r.e.k === 'cast' && !isInt(typeOf(e.r.e.e, env))) && (lt.w === ct.w || (isSubCall(e.r.e) && ct.w >= lt.w)) && (lt.w === 32 || (lt.w === 64 && (rt.w === 64 || rt.k === 'unknown')))) {
         e = { ...e, r: e.r.e };
       }
     }
@@ -3177,7 +3239,9 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if ((st.kind === 'return' || st.kind === 'case-return') && e.k === 'cast' && retType && isInt(retType)) {
       const ct = parseType(e.type);
       const rt = typeOf(e.e, env);
-      if (isInt(ct) && (isInt(rt) || (rt.k === 'unknown' && e.e.k === 'call' && (sameType(retType, ct) || isSubCall(e.e)))) && !(e.e.k === 'cast' && !isInt(typeOf(e.e.e, env))) && (retType.w === ct.w || (isSubCall(e.e) && ct.w >= retType.w)) && (retType.w === 32 || (retType.w === 64 && (rt.w === 64 || rt.k === 'unknown')))) {
+      const callGuard = !(reexecutable && e.e.k === 'call' && retType.w <= 32 && retType.s);
+      const innerOk = isInt(rt) || (rt.k === 'unknown' && ((e.e.k === 'call' && (sameType(retType, ct) || isSubCall(e.e))) || (retType.w === 32 && ct.w === 32 && isIntOrCallModular(e.e))));
+      if (isInt(ct) && callGuard && innerOk && !(e.e.k === 'cast' && !isInt(typeOf(e.e.e, env))) && (retType.w === ct.w || (isSubCall(e.e) && ct.w >= retType.w)) && (retType.w === 32 || (retType.w === 64 && (rt.w === 64 || rt.k === 'unknown')))) {
         e = e.e;
       }
     }

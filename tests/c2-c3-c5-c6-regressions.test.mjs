@@ -247,3 +247,171 @@ test('parity: idaStyleText JS vs WASM 1:1 parity on mixed control flow', () => {
   assert.equal(wasmRes.code, jsRes.code, 'mixed: idaStyleText WASM diverged from JS');
   assertCompilesC11(wasmRes.code, 'parity-mixed-wasm');
 });
+
+test('r2/c5: loop-carried pointer induction variable on stack_buf is never mis-folded to stack_buf[0] (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint32_t scan_stack_words(uint32_t a, uint32_t b, uint32_t c, uint32_t d, int n)',
+    '{',
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    uint64 sum = 0;',
+    '    uint32_t t1 = 0;',
+    '    uint32_t acc = 0;',
+    '    int cnt = n;',
+    '    sp = sp - 32;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 0) = a;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 4) = b;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 8) = c;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 12) = d;',
+    '    sum = sp;',
+    '    while (1) {',
+    '        if (cnt <= 0) {',
+    '            break;',
+    '        }',
+    '        t1 = *(uint32_t *)(uintptr_t)sum;',
+    '        acc = acc + t1;',
+    '        sum += 4;',
+    '        cnt = cnt - 1;',
+    '    }',
+    '    sp = sp + 32;',
+    '    return acc;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r2-loop-ptr-induction');
+  assert.doesNotMatch(code, /__hex_stack_frame/, 'constant stack frame should promote to stack_buf');
+  assert.match(
+    code,
+    /(?:\+\+[A-Za-z_][A-Za-z0-9_]*\s*;|[A-Za-z_][A-Za-z0-9_]*\+\+\s*;|[A-Za-z_][A-Za-z0-9_]*\s*\+=\s*(?:1|4)\s*;)/,
+    'loop pointer induction advance (`++sum` / `sum += 1` / `sum += 4`) must be preserved',
+  );
+  assert.doesNotMatch(code, /\b(?:acc\s*\+=|t1\s*=)\s*stack_buf\[0\]/, 'loop deref must NOT be erroneously folded to stack_buf[0]');
+  assert.doesNotMatch(code, /(?:while|for|do)\b[^{]*\{[^}]*stack_buf\[0\]/, 'loop body must NOT read constant stack_buf[0]');
+  assert.match(
+    code,
+    /(?:\*\(uint32_t \*\)(?:\(uintptr_t\))?[A-Za-z_][A-Za-z0-9_]*|\*(?:sum|v\d+)\b)/,
+    'loop deref through stepped pointer must remain intact',
+  );
+  assertCompilesC11(code, 'r2-loop-ptr-induction');
+});
+
+test('r2/c5: general escaped stack pointer with in-frame negative offset promotes to stack_buf without frame[] (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    'extern void consume_ptr(void *);',
+    'uint32_t neg_off_escape(uint32_t sum)',
+    '{',
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    uint64 acc = 0;',
+    '    sp = sp - 32;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 0) = 0;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 4) = 1;',
+    '    acc = sp + 4;',
+    '    *(uint32_t *)((uintptr_t)(acc) - 4) = sum;',
+    '    consume_ptr((void *)(uintptr_t)acc);',
+    '    uint32_t out = *(uint32_t *)((uintptr_t)(sp) + 0);',
+    '    sp = sp + 32;',
+    '    return out;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r2-inframe-neg-offset');
+  assert.doesNotMatch(code, /__hex_stack_frame/, 'in-frame negative offset should promote out of __hex_stack_frame');
+  assert.doesNotMatch(code, /\bframe\[/, 'no legacy frame[...] pseudo-stack array should remain');
+  assert.match(code, /stack_buf/, 'escaped stack region should promote to stack_buf');
+  assertCompilesC11(code, 'r2-inframe-neg-offset');
+});
+
+test('r2/c6: large forward `if (cond) goto L; do { ... } while (...); L:` folds into `if (!cond) { ... }` (WASM)', () => {
+  const recs = [
+    { src: 0, indent: 1, code: 'int acc = 0;', lits: [], cmt: '', kind: 'decl', blank: false, removed: false },
+    { src: 1, indent: 1, code: 'int i = 0;', lits: [], cmt: '', kind: 'decl', blank: false, removed: false },
+    { src: 2, indent: 1, code: 'if (n <= 0)', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+    { src: 3, indent: 2, code: 'goto L_DONE;', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+    { src: 4, indent: 1, code: 'do {', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+  ];
+  let sid = 5;
+  for (let k = 0; k < 28; k++) {
+    recs.push({ src: sid++, indent: 2, code: `acc += i + ${k};`, lits: [], cmt: '', kind: 'stmt', blank: false, removed: false });
+  }
+  recs.push(
+    { src: sid++, indent: 2, code: 'if (acc > 1000) {', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+    { src: sid++, indent: 3, code: 'acc -= 100;', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+    { src: sid++, indent: 2, code: '}', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+    { src: sid++, indent: 2, code: '++i;', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+    { src: sid++, indent: 1, code: '} while (i < n);', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+    { src: sid++, indent: 1, code: 'L_DONE:', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+    { src: sid++, indent: 1, code: 'return acc;', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+  );
+
+  const out = structureLoops(recs, { _engine: 'wasm' });
+  assert.ok(Array.isArray(out), 'WASM structureLoops should fold large forward if-goto over do-while');
+  const joined = out.filter((r) => !r.removed).map((r) => r.code).join('\n');
+  assert.doesNotMatch(joined, /\bgoto\s+L_DONE\b/, 'forward goto L_DONE should be eliminated');
+  assert.doesNotMatch(joined, /\bL_DONE:/, 'single-ref label L_DONE: should be eliminated');
+  assert.match(joined, /\bif\s*\([^)]*\)\s*\{/, 'should fold into structured if (!cond) { ... }');
+  assertCompilesC11(`int f(int n) {\n${joined}\n}`, 'r2-large-forward-if-goto-do-while');
+});
+
+test('r2/c2+c3: dead memcpy return assign removal and single-use uint128 temp-copy folding (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    '#include <stddef.h>',
+    '#include <string.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef unsigned __int128 uint128;',
+    'int copy_helpers(void *dst, const void *src, size_t n)',
+    '{',
+    '    uint64 dead_ret = 0;',
+    '    uint128 tmp128 = 0;',
+    '    dead_ret = (uintptr_t)memcpy(dst, src, n);',
+    '    tmp128 = *(uint128 *)src;',
+    '    *(uint128 *)dst = tmp128;',
+    '    return 0;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r2-dead-memcpy-and-u128-fold');
+  assert.match(code, /\bmemcpy\s*\(/, 'memcpy side-effecting call must be preserved');
+  assert.doesNotMatch(code, /=\s*\(uintptr_t\)\s*memcpy\s*\(/, 'dead `(uintptr_t)memcpy(...)` LHS assignment should be stripped');
+  assert.doesNotMatch(code, /\btmp128\b/, 'single-use uint128 temp variable should be folded away');
+  assertCompilesC11(code, 'r2-dead-memcpy-and-u128-fold');
+});
+
+test('r2/c3: strips redundant (uint32_t)/(void *)/(int32_t) casts while preserving float/double, const T *, and variadic printf (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    '#include <stddef.h>',
+    '#include <stdlib.h>',
+    '#include <stdio.h>',
+    '#include <string.h>',
+    'extern void take_mut(void *);',
+    'int cast_cleanup_guards(uint32_t a, uint32_t b, int si, double d, float fl, uint32_t *buf, const uint32_t *cptr)',
+    '{',
+    '    uint32_t u = 0;',
+    '    uint32_t uf = 0;',
+    '    int s_out = 0;',
+    '    u = (uint32_t)(a + b);',
+    '    uf = (uint32_t)(d + (double)fl);',
+    '    s_out = (int32_t)si + 1;',
+    '    memset((void *)buf, 0, 16);',
+    '    take_mut((void *)cptr);',
+    '    printf("%p\\n", (void *)buf);',
+    '    free((void *)buf);',
+    '    return (int)(u + uf) + s_out;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r2-cast-cleanup-guards');
+  assert.doesNotMatch(code, /\bu\s*=\s*\(uint32_t\)\s*\(\s*a\s*\+\s*b\s*\)/, 'redundant outer (uint32_t) on uint32_t LHS should be stripped');
+  assert.doesNotMatch(code, /\bmemset\s*\(\s*\(void\s*\*\)\s*buf\b/, 'redundant (void *) on non-const pointer arg to memset should be stripped');
+  assert.doesNotMatch(code, /\bfree\s*\(\s*\(void\s*\*\)\s*buf\b/, 'redundant (void *) on non-const pointer arg to free should be stripped');
+  assert.doesNotMatch(code, /\(int32_t\)\s*si\b/, 'redundant (int32_t) on declared int var should be stripped');
+  assert.match(code, /\btake_mut\s*\(\s*\(void\s*\*\)\s*cptr\b/, 'const T * must keep (void *) cast to avoid -Wdiscarded-qualifiers');
+  assert.match(code, /\bprintf\s*\([^;]*\(void\s*\*\)\s*buf\b/, 'variadic printf must preserve (void *) cast');
+  assertCompilesC11(code, 'r2-cast-cleanup-guards');
+});

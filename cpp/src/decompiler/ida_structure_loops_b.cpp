@@ -1124,7 +1124,43 @@ bool pass_structure_if_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRe
     return true;
   }
 
-  // 5b. Invert `if (c) goto L; <middle>; L:` (including consecutive guards to same L)
+  // Collect goto + `&&label` reference counts once for 5b/5c internal-label safety checks
+  AVec<LabelRefCount> refs;
+  collect_goto_ref_counts(ctx.arena, rs, refs);
+
+  auto is_internal_label_safe = [&](Str lb, uint32_t region_start, uint32_t region_end) -> bool {
+    uint32_t total_refs = lookup_goto_ref_count(refs, lb);
+    if (total_refs == 0u) return true;
+    uint32_t inner_gotos = 0u;
+    for (uint32_t m = region_start; m < region_end; ++m) {
+      if (rs[m].blank) continue;
+      Str mc = rs[m].code;
+      if (mc.find_c("goto") < 0) continue;
+      uint32_t p = 0u;
+      while (p + 4u <= mc.n) {
+        int32_t at = mc.find_c("goto", p);
+        if (at < 0) break;
+        uint32_t uat = static_cast<uint32_t>(at);
+        bool lb_ok = (uat == 0u || !is_word(mc.p[uat - 1u]));
+        uint32_t q = uat + 4u;
+        if (lb_ok && q < mc.n && is_ws(mc.p[q])) {
+          while (q < mc.n && is_ws(mc.p[q])) ++q;
+          if (q < mc.n && is_ident_start(mc.p[q])) {
+            uint32_t ls = q;
+            while (q < mc.n && is_word(mc.p[q])) ++q;
+            uint32_t le = q;
+            while (q < mc.n && is_ws(mc.p[q])) ++q;
+            if (q < mc.n && mc.p[q] == ';' && mc.slice(ls, le).eq(lb)) ++inner_gotos;
+          }
+        }
+        p = uat + 4u;
+      }
+    }
+    return inner_gotos == total_refs;
+  };
+
+  // 5b. Invert `if (c) goto L; <middle>; L:` (including consecutive guards to same L & balanced nested blocks up to 160 lines)
+  static constexpr uint32_t kMaxForwardSkipLines = 160u;
   for (uint32_t i = 0u; i < rs.len; ++i) {
     IfJumpMatch first;
     if (!match_if_goto(rs.data, rs.len, i, rs[i].indent, &first)) continue;
@@ -1147,17 +1183,24 @@ bool pass_structure_if_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRe
     int32_t label_idx = -1;
     bool safe_middle = true;
     int32_t brace_depth = 0;
+    uint32_t non_blank_mid = 0u;
+    AVec<Str> inner_labels;
     for (uint32_t j = cursor; j < rs.len; ++j) {
       if (rs[j].blank) continue;
       Str lb = label_name_of(rs[j].code);
       if (!lb.empty()) {
         if (lb.eq(target_label) && brace_depth == 0) { label_idx = static_cast<int32_t>(j); break; }
-        safe_middle = false;
-        break;
+        inner_labels.push(ctx.arena, lb);
+        ++non_blank_mid;
+        if (non_blank_mid > kMaxForwardSkipLines) { safe_middle = false; break; }
+        continue;
       }
+      ++non_blank_mid;
+      if (non_blank_mid > kMaxForwardSkipLines) { safe_middle = false; break; }
       if (rs[j].indent < ind) { safe_middle = false; break; }
-      if (rs[j].indent == ind && brace_depth == 0) {
+      if (brace_depth == 0) {
         if ((!rs[j].code.empty() && rs[j].code.p[0] == '}') ||
+            starts_with_kw(rs[j].code, "else") ||
             is_case_or_default_line(rs[j].code) ||
             is_simple_decl_code(rs[j].code)) {
           safe_middle = false;
@@ -1170,13 +1213,14 @@ bool pass_structure_if_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRe
       }
       if (brace_depth < 0) { safe_middle = false; break; }
     }
-    if (!safe_middle || label_idx < 0) continue;
+    if (!safe_middle || label_idx < 0 || brace_depth != 0) continue;
     uint32_t uli = static_cast<uint32_t>(label_idx);
-    bool has_mid = false;
-    for (uint32_t j = cursor; j < uli; ++j) {
-      if (!rs[j].blank) { has_mid = true; break; }
+    if (non_blank_mid == 0u) continue;
+    bool inner_ok = true;
+    for (uint32_t li = 0u; li < inner_labels.len; ++li) {
+      if (!is_internal_label_safe(inner_labels[li], cursor, uli)) { inner_ok = false; break; }
     }
-    if (!has_mid) continue;
+    if (!inner_ok) continue;
     if (guards.len > 1u) {
       bool any_lit = false;
       for (uint32_t g = 0u; g < guards.len; ++g) {
@@ -1246,31 +1290,45 @@ bool pass_structure_if_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRe
 
     int32_t label_idx = -1;
     bool safe_middle = true;
+    int32_t brace_depth = 0;
+    uint32_t non_blank_mid = 0u;
+    AVec<Str> inner_labels;
     for (uint32_t j = uclose + 1u; j < rs.len; ++j) {
       if (rs[j].blank) continue;
       Str lb = label_name_of(rs[j].code);
       if (!lb.empty()) {
-        if (lb.eq(target_label)) { label_idx = static_cast<int32_t>(j); break; }
-        safe_middle = false;
-        break;
+        if (lb.eq(target_label) && brace_depth == 0) { label_idx = static_cast<int32_t>(j); break; }
+        inner_labels.push(ctx.arena, lb);
+        ++non_blank_mid;
+        if (non_blank_mid > kMaxForwardSkipLines) { safe_middle = false; break; }
+        continue;
       }
+      ++non_blank_mid;
+      if (non_blank_mid > kMaxForwardSkipLines) { safe_middle = false; break; }
       if (rs[j].indent < ind) { safe_middle = false; break; }
-      if (rs[j].indent == ind) {
+      if (brace_depth == 0) {
         if ((!rs[j].code.empty() && rs[j].code.p[0] == '}') ||
+            starts_with_kw(rs[j].code, "else") ||
             is_case_or_default_line(rs[j].code) ||
             is_simple_decl_code(rs[j].code)) {
           safe_middle = false;
           break;
         }
       }
+      for (uint32_t k = 0u; k < rs[j].code.n; ++k) {
+        if (rs[j].code.p[k] == '{') ++brace_depth;
+        else if (rs[j].code.p[k] == '}') --brace_depth;
+      }
+      if (brace_depth < 0) { safe_middle = false; break; }
     }
-    if (!safe_middle || label_idx < 0) continue;
+    if (!safe_middle || label_idx < 0 || brace_depth != 0) continue;
     uint32_t uli = static_cast<uint32_t>(label_idx);
-    bool has_mid = false;
-    for (uint32_t j = uclose + 1u; j < uli; ++j) {
-      if (!rs[j].blank) { has_mid = true; break; }
+    if (non_blank_mid == 0u) continue;
+    bool inner_ok = true;
+    for (uint32_t li = 0u; li < inner_labels.len; ++li) {
+      if (!is_internal_label_safe(inner_labels[li], uclose + 1u, uli)) { inner_ok = false; break; }
     }
-    if (!has_mid) continue;
+    if (!inner_ok) continue;
 
     out.reserve(ctx.arena, rs.len + 2u);
     for (uint32_t k = 0u; k < static_cast<uint32_t>(last_in_then); ++k) out.push(ctx.arena, rs[k]);

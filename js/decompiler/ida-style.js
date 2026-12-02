@@ -2223,10 +2223,40 @@ function isStraightLineDceStmt(r) {
   return true;
 }
 
+function extractMemCallRhs(rhs) {
+  let t = String(rhs ?? '').trim();
+  while (t.startsWith('(')) {
+    const cm = /^\(\s*(?:uintptr_t|uint64(?:_t)?|int64(?:_t)?|void\s*\*)\s*\)\s*(.+)$/.exec(t);
+    if (!cm) break;
+    t = cm[1].trim();
+  }
+  const mm = /^(?:memcpy|memmove|memset)\s*\(/.exec(t);
+  if (!mm) return null;
+  const openPos = t.indexOf('(');
+  if (openPos < 0 || matchParen(t, openPos) !== t.length - 1) return null;
+  return t;
+}
+
+function isPureOrU128LoadRhs(rhs) {
+  const t = String(rhs ?? '').trim();
+  if (!t || /__atomic_|__sync_|\+\+|--/.test(t)) return false;
+  if (isStrictPureDceRhs(t)) return true;
+  if (/^\*\(\s*(?:uint128|unsigned\s+__int128)\s*\*\s*\)\s*.+$/.test(t)) {
+    const callRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+    let cm;
+    while ((cm = callRe.exec(t)) !== null) {
+      if (cm[1] !== 'sizeof') return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
   if (!Array.isArray(rs) || rs.length < 2) return false;
   const src = Array.isArray(declSource) ? declSource : rs;
   const localScalars = new Set();
+  const u128Locals = new Set();
   const addrTakenSet = new Set();
   const minIndent = bodyIndent != null
     ? bodyIndent
@@ -2238,7 +2268,12 @@ function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
     if (r.indent === minIndent && r.kind === 'decl') {
       if (!/\b(?:static|extern|volatile)\b/.test(r.code)) {
         const d = parseDecl(r.code);
-        if (d && !d.isArray && d.name) localScalars.add(d.name);
+        if (d && !d.isArray && d.name) {
+          localScalars.add(d.name);
+          if (/^(?:uint128|unsigned\s+__int128|__int128)$/.test(String(d.type ?? '').trim())) {
+            u128Locals.add(d.name);
+          }
+        }
       }
     }
     const c = r.code;
@@ -2254,7 +2289,77 @@ function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
   }
   if (localScalars.size === 0) return false;
 
+  const isDeadAfterStraightLine = (fromIdx, varName, ind) => {
+    for (let k = fromIdx + 1; k < rs.length; k++) {
+      const n = rs[k];
+      if (!n || n.removed || n.blank) continue;
+      if (n.indent !== ind) return false;
+      if (LABEL_RE.test(n.code) || /^(?:case\b|default\s*:)/.test(n.code) || BRACELESS_HEAD_RE.test(n.code)) return false;
+      if (n.code.includes('{') || n.code.includes('}')) return false;
+      if (/^return\b/.test(n.code)) return countIdent(n.code, varName) === 0;
+      if (!isStraightLineDceStmt(n)) return false;
+      const na = parseAssign(n.code);
+      if (na && na.lhs === varName) return countIdent(na.rhs, varName) === 0;
+      if (countIdent(n.code, varName) > 0) return false;
+    }
+    return ind === minIndent;
+  };
+
   let changed = false;
+
+  // Lane 2b (1:1 JS mirror): single-use `uint128` temp-copy folding
+  // `t = *(uint128 *)src; ... *(uint128 *)dst = t;` -> `*(uint128 *)dst = *(uint128 *)src;`
+  if (u128Locals.size > 0) {
+    for (let i = 0; i < rs.length; i++) {
+      const r = rs[i];
+      if (!isStraightLineDceStmt(r)) continue;
+      let prev = null;
+      for (let pi = i - 1; pi >= 0; pi--) {
+        if (rs[pi] && !rs[pi].removed && !rs[pi].blank) { prev = rs[pi]; break; }
+      }
+      if (prev && BRACELESS_HEAD_RE.test(prev.code)) continue;
+      const afterLabel = prev && (LABEL_RE.test(prev.code) || /^(?:case\b|default\s*:)/.test(prev.code));
+      if (afterLabel) {
+        let next = null;
+        for (let ni = i + 1; ni < rs.length; ni++) {
+          if (rs[ni] && !rs[ni].removed && !rs[ni].blank) { next = rs[ni]; break; }
+        }
+        if (!next || next.code === '}') continue;
+      }
+      const asg = parseAssign(r.code);
+      if (!asg || !u128Locals.has(asg.lhs) || addrTakenSet.has(asg.lhs)) continue;
+      const t = asg.lhs;
+      const rhsLoad = asg.rhs.trim();
+      const loadM = /^\*\(\s*(?:uint128|unsigned\s+__int128)\s*\*\s*\)\s*(.+)$/.exec(rhsLoad);
+      if (!loadM || /\+\+|--|__atomic_|__sync_/.test(rhsLoad)) continue;
+      if (/\b(?!sizeof\b)[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(loadM[1])) continue;
+      const srcIdents = new Set();
+      const idRe = /\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+      let im;
+      while ((im = idRe.exec(loadM[1])) !== null) srcIdents.add(im[1]);
+      if (srcIdents.has(t)) continue;
+
+      for (let k = i + 1; k < rs.length; k++) {
+        const n = rs[k];
+        if (!n || n.removed || n.blank) continue;
+        if (n.indent !== r.indent || !isStraightLineDceStmt(n)) break;
+        const stM = /^\*\(\s*(uint128|unsigned\s+__int128)\s*\*\s*\)\s*(.+?)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*;$/.exec(n.code);
+        if (stM && stM[3] === t) {
+          if (countIdent(stM[2], t) === 0 && isDeadAfterStraightLine(k, t, r.indent)) {
+            n.code = `*(${stM[1]} *)${stM[2]} = ${rhsLoad};`;
+            r.removed = true;
+            changed = true;
+          }
+          break;
+        }
+        if (countIdent(n.code, t) > 0) break;
+        // Between load and store: allow only pure register/local assignments or independent uint128 loads
+        const na = parseAssign(n.code);
+        if (!na || srcIdents.has(na.lhs) || !isPureOrU128LoadRhs(na.rhs)) break;
+      }
+    }
+  }
+
   for (let i = rs.length - 1; i >= 0; i--) {
     const r = rs[i];
     if (!isStraightLineDceStmt(r)) continue;
@@ -2263,6 +2368,20 @@ function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
       if (rs[pi] && !rs[pi].removed && !rs[pi].blank) { prev = rs[pi]; break; }
     }
     if (prev && BRACELESS_HEAD_RE.test(prev.code)) continue;
+    const asg = parseAssign(r.code);
+    if (!asg || !localScalars.has(asg.lhs) || addrTakenSet.has(asg.lhs)) continue;
+    const v = asg.lhs;
+
+    // Lane 2a (1:1 JS mirror): strip dead return-value assignment from memcpy/memmove/memset
+    const memCall = extractMemCallRhs(asg.rhs);
+    if (memCall) {
+      if (isDeadAfterStraightLine(i, v, r.indent)) {
+        r.code = `${memCall};`;
+        changed = true;
+      }
+      continue;
+    }
+
     const afterLabel = prev && (LABEL_RE.test(prev.code) || /^(?:case\b|default\s*:)/.test(prev.code));
     if (afterLabel) {
       let next = null;
@@ -2271,38 +2390,9 @@ function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
       }
       if (!next || next.code === '}') continue;
     }
-    const asg = parseAssign(r.code);
-    if (!asg || !localScalars.has(asg.lhs) || addrTakenSet.has(asg.lhs)) continue;
     if (!isStrictPureDceRhs(asg.rhs)) continue;
 
-    const v = asg.lhs;
-    let dead = false;
-    let stopped = false;
-    for (let k = i + 1; k < rs.length; k++) {
-      const n = rs[k];
-      if (!n || n.removed || n.blank) continue;
-      if (n.indent !== r.indent) { stopped = true; break; }
-      if (LABEL_RE.test(n.code) || /^(?:case\b|default\s*:)/.test(n.code) || BRACELESS_HEAD_RE.test(n.code)) {
-        stopped = true;
-        break;
-      }
-      if (n.code.includes('{') || n.code.includes('}')) { stopped = true; break; }
-      if (/^return\b/.test(n.code)) {
-        dead = countIdent(n.code, v) === 0;
-        stopped = true;
-        break;
-      }
-      if (!isStraightLineDceStmt(n)) { stopped = true; break; }
-      const na = parseAssign(n.code);
-      if (na && na.lhs === v) {
-        dead = countIdent(na.rhs, v) === 0;
-        stopped = true;
-        break;
-      }
-      if (countIdent(n.code, v) > 0) { stopped = true; break; }
-    }
-    if (!stopped && r.indent === minIndent) dead = true;
-    if (dead) {
+    if (isDeadAfterStraightLine(i, v, r.indent)) {
       r.removed = true;
       changed = true;
     }
@@ -4950,99 +5040,6 @@ function idaStyleCore(lines, options) {
         return sameType(vt, rt);
       };
       if (eliminateDeadAndNops(cur, { stripVoid: true, body, bodyIndent })) touched = true;
-      // Safe immediate single-use forward substitution (Lane 3 1:1 JS mirror)
-      {
-        const postAddrTaken = new Set();
-        for (let ai = 0; ai < cur.length; ai++) {
-          const rc = cur[ai];
-          if (!rc || rc.removed || rc.blank) continue;
-          const cc = rc.code;
-          for (let p = 0; p < cc.length; p++) {
-            if (cc.charCodeAt(p) !== 38) continue;
-            if (p + 1 < cc.length && cc.charCodeAt(p + 1) === 38) { p++; continue; }
-            if (p > 0 && cc.charCodeAt(p - 1) === 38) continue;
-            let q = p + 1;
-            while (q < cc.length && (cc[q] === ' ' || cc[q] === '\t' || cc[q] === '(')) q++;
-            const im = /^[A-Za-z_][A-Za-z0-9_]*/.exec(cc.slice(q));
-            if (im) postAddrTaken.add(im[0]);
-          }
-        }
-        const isDeadAfterInStraightLine = (startIdx, varName, ind) => {
-          for (let k = startIdx + 1; k < cur.length; k++) {
-            const nk = cur[k];
-            if (!nk || nk.removed || nk.blank) continue;
-            if (nk.indent !== ind) return false;
-            if (LABEL_RE.test(nk.code) || /^(?:case\b|default\s*:)/.test(nk.code) || BRACELESS_HEAD_RE.test(nk.code)) return false;
-            if (nk.code.includes('{') || nk.code.includes('}')) return false;
-            if (/^return\b/.test(nk.code)) return countIdent(nk.code, varName) === 0;
-            if (!isStraightLineDceStmt(nk)) return false;
-            const na = parseAssign(nk.code);
-            if (na && na.lhs === varName) return countIdent(na.rhs, varName) === 0;
-            if (countIdent(nk.code, varName) > 0) return false;
-          }
-          return ind === bodyIndent;
-        };
-        const isUnsignedIntTy = (ty) => /^(?:unsigned\s+(?:char|short|int|long(?:\s+long)?)|uint(?:8|16|32|64)(?:_t)?|size_t|uintptr_t)$/.test(String(ty ?? '').trim());
-        const immFitsType = (immStr, ty) => {
-          const t = String(ty ?? '').trim();
-          const m = /^(-?)(?:0[xX]([0-9A-Fa-f]+)|([0-9]+))[uUlL]*$/.exec(immStr.trim());
-          if (!m) return false;
-          const neg = m[1] === '-';
-          const val = BigInt(m[2] ? `0x${m[2]}` : m[3]) * (neg ? -1n : 1n);
-          if (t === 'int' || t === 'int32_t' || t === 'int32') return val >= -2147483648n && val <= 2147483647n;
-          if (t === 'unsigned int' || t === 'uint32_t' || t === 'uint32') return val >= 0n && val <= 0xFFFFFFFFn;
-          if (t === 'int64_t' || t === 'int64' || t === 'long' || t === 'long long') return val >= -9223372036854775808n && val <= 9223372036854775807n;
-          if (t === 'uint64' || t === 'uint64_t' || t === 'unsigned long' || t === 'unsigned long long' || t === 'uintptr_t' || t === 'size_t') return val >= 0n && val <= 0xFFFFFFFFFFFFFFFFn;
-          return false;
-        };
-        for (let i = 0; i + 1 < cur.length; i++) {
-          const r1 = cur[i];
-          if (!isStraightLineDceStmt(r1)) continue;
-          if (i > 0 && cur[i - 1] && !cur[i - 1].removed && BRACELESS_HEAD_RE.test(cur[i - 1].code)) continue;
-          const r2 = cur[i + 1];
-          if (!r2 || r2.removed || r2.blank || r2.indent !== r1.indent) continue;
-          if (LABEL_RE.test(r2.code) || /^(?:case\b|default\s*:)/.test(r2.code)) continue;
-          const a1 = parseAssign(r1.code);
-          if (!a1 || !postTypes.has(a1.lhs) || postAddrTaken.has(a1.lhs)) continue;
-          const v = a1.lhs;
-          // (a) `v = pure_expr; return v;` -> `return pure_expr;`
-          if (r2.code === `return ${v};` && isStrictPureDceRhs(a1.rhs)) {
-            r2.code = `return ${a1.rhs};`;
-            r1.removed = true;
-            touched = true;
-            continue;
-          }
-          // (b) `t = x + 1u; x = t;` -> `++x;` (same unsigned int type, t dead after)
-          const incM = /^([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*1[uU]?$/.exec(a1.rhs.trim());
-          if (incM && r2.code === `${incM[1]} = ${v};` && !postAddrTaken.has(incM[1])) {
-            const x = incM[1];
-            const vt = postTypes.get(v);
-            const xt = postTypes.get(x);
-            if (vt && xt && sameType(vt, xt) && isUnsignedIntTy(vt) && isDeadAfterInStraightLine(i + 1, v, r1.indent)) {
-              r2.code = `++${x};`;
-              r1.removed = true;
-              touched = true;
-              continue;
-            }
-          }
-          // (c) `v = IMM; if (a == v) ...` -> `if (a == IMM) ...` (IMM fits v's type, v dead after)
-          if (immFitsType(a1.rhs, postTypes.get(v)) && /^if\s*\(/.test(r2.code) && !r2.code.includes('{') && !r2.code.includes('}')) {
-            const ifM = /^if\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*(==|!=)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)(.*)$/.exec(r2.code);
-            if (ifM && ifM[3] === v && ifM[1] !== v && isDeadAfterInStraightLine(i + 1, v, r1.indent)) {
-              r2.code = `if (${ifM[1]} ${ifM[2]} ${a1.rhs.trim()})${ifM[4]}`;
-              r1.removed = true;
-              touched = true;
-              continue;
-            }
-          }
-        }
-      }
-      for (let i = 0; i < cur.length; i++) {
-        const r = cur[i];
-        if (r.removed || r.blank) continue;
-        const sc = simplifyAddrDerefCasts(r.code);
-        if (sc !== r.code) { r.code = sc; touched = true; }
-      }
       for (let i = 0; i < cur.length; i++) {
         const r = cur[i];
         if (r.removed || !isSimpleStmt(r)) continue;
@@ -5882,6 +5879,770 @@ function idaStyleCore(lines, options) {
     dropDefinitelyAssignedInits(live(), postDecls, { skipEarlyExit: true });
   }
 
+  // C11-safe `(T *)(uintptr_t)expr` reduction, cast cleanup & immediate single-use forward sub (both modes; 1:1 mirror of ida_style_post.cpp run_reexec_safe_polish)
+  {
+    const curSigPost = parseSignature(sigRec.code);
+    const activeSig = curSigPost ?? sig;
+    const types = new Map();
+    const arrTypes = new Map();
+    const floats = new Set(renamedFloatNames);
+    const localVars = new Set();
+    const constVars = new Set();
+
+    const stripQualPrefix = (t) => String(t ?? '').trim().replace(/^(?:(?:const|volatile|register|static)\s+)+/, '').trim();
+    const isConstQualified = (t) => /\bconst\b/.test(String(t ?? ''));
+    const isNonConstObjPtrType = (t) => {
+      const s = String(t ?? '');
+      if (!s || !s.includes('*')) return false;
+      if (s.includes('(*)') || s.includes('(* ')) return false;
+      return !isConstQualified(s);
+    };
+    const isI32TypePost = (t) => {
+      const q = stripQualPrefix(t);
+      return q === 'int' || q === 'int32_t' || q === 'signed int';
+    };
+    const isAny32BitIntTypePost = (t) => {
+      const q = stripQualPrefix(t);
+      return q === 'uint32_t' || q === 'uint32' || q === 'unsigned int' || q === 'int32_t' || q === 'int' || q === 'signed int';
+    };
+    const VARIADIC_POST_FNS = new Set([
+      'printf', 'fprintf', 'sprintf', 'snprintf', 'vprintf', 'vfprintf', 'vsprintf', 'vsnprintf',
+      '__printf_chk', '__fprintf_chk', '__sprintf_chk', '__snprintf_chk',
+      'scanf', 'fscanf', 'sscanf', 'open', 'fcntl', 'ioctl', 'syslog', 'execl', 'execlp', 'execle',
+    ]);
+    const isKeywordOrTypeWord = (tok) => (
+      /^(?:if|else|for|while|do|switch|case|default|break|continue|return|goto|sizeof|typeof|_Alignof|const|volatile|restrict|static|extern|register|auto|inline|typedef|struct|union|enum|void|char|short|int|long|float|double|signed|unsigned|bool|_Bool|int8_t|uint8_t|int16_t|uint16_t|int32_t|uint32_t|int64_t|uint64_t|intptr_t|uintptr_t|size_t|ssize_t|ptrdiff_t|__int8|__int16|__int32|__int64|uint64|uint32|uint128)$/.test(tok)
+    );
+    const collectConstVarsFromSig = (sigCode) => {
+      const openP = sigCode.indexOf('(');
+      const closeP = openP >= 0 ? matchParen(sigCode, openP) : -1;
+      if (openP < 0 || closeP < 0) return;
+      for (const p of splitTop(sigCode.slice(openP + 1, closeP), ',')) {
+        const pt = p.trim();
+        if (!/\bconst\b/.test(pt)) continue;
+        const m = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*$/.exec(pt);
+        if (m) constVars.add(m[1]);
+      }
+    };
+    collectConstVarsFromSig(sigRec.code);
+
+    const collectDeclLineTypesPost = (code) => {
+      const cmtAt = code.indexOf('//');
+      let s = (cmtAt >= 0 ? code.slice(0, cmtAt) : code).trim();
+      if (s.length < 3 || !s.endsWith(';')) return;
+      s = s.slice(0, -1).trim();
+      if (/^(?:return|goto|if|while|for|switch|else|do|break|continue|case|default)\b/.test(s)) return;
+      let pos = 0;
+      let typeEnd = 0;
+      let tokCnt = 0;
+      let sawStruct = false;
+      while (pos < s.length) {
+        while (pos < s.length && /\s/.test(s[pos])) pos++;
+        if (pos >= s.length || !/[A-Za-z_]/.test(s[pos])) break;
+        const ts = pos;
+        while (pos < s.length && /[A-Za-z0-9_]/.test(s[pos])) pos++;
+        const tok = s.slice(ts, pos);
+        let isTy = isKeywordOrTypeWord(tok) || tok.startsWith('hex_s_');
+        if (sawStruct) { isTy = true; sawStruct = false; }
+        else if (tok === 'struct' || tok === 'union' || tok === 'enum') { sawStruct = true; }
+        if (!isTy) { pos = ts; break; }
+        typeEnd = pos;
+        tokCnt++;
+      }
+      if (tokCnt === 0 || typeEnd >= s.length) return;
+      const baseT = s.slice(0, typeEnd).trim();
+      const rest = s.slice(typeEnd).trim();
+      if (!rest) return;
+      const baseConst = isConstQualified(baseT);
+      for (const rawItem of splitTop(rest, ',')) {
+        let item = rawItem.trim();
+        if (!item) continue;
+        let depth = 0;
+        for (let k = 0; k < item.length; k++) {
+          const ch = item[k];
+          if (ch === '(' || ch === '[' || ch === '{') depth++;
+          else if (ch === ')' || ch === ']' || ch === '}') depth--;
+          else if (ch === '=' && depth === 0) { item = item.slice(0, k).trim(); break; }
+        }
+        let stars = 0;
+        let q = 0;
+        while (q < item.length) {
+          while (q < item.length && /\s/.test(item[q])) q++;
+          if (q < item.length && item[q] === '*') { stars++; q++; continue; }
+          if (item.slice(q).startsWith('const') && (q + 5 === item.length || !/[A-Za-z0-9_]/.test(item[q + 5]))) { q += 5; continue; }
+          break;
+        }
+        if (q >= item.length || !/[A-Za-z_]/.test(item[q])) continue;
+        const ns = q;
+        while (q < item.length && /[A-Za-z0-9_]/.test(item[q])) q++;
+        const name = item.slice(ns, q);
+        while (q < item.length && /\s/.test(item[q])) q++;
+        const isArr = q < item.length && item[q] === '[';
+        const fullT = stars > 0 ? `${baseT} ${'*'.repeat(stars)}` : baseT;
+        if (baseConst) constVars.add(name);
+        if (isArr) {
+          if (!arrTypes.has(name)) arrTypes.set(name, fullT);
+        } else {
+          if (!types.has(name)) types.set(name, fullT);
+          localVars.add(name);
+          if (stars === 0 && FLOAT_TYPES.has(fullT)) floats.add(name);
+        }
+      }
+    };
+
+    if (activeSig?.params) {
+      for (const [k, v] of activeSig.params) {
+        types.set(k, v);
+        localVars.add(k);
+        if (FLOAT_TYPES.has(v)) floats.add(k);
+        if (isConstQualified(v)) constVars.add(k);
+      }
+    }
+    for (let i = 0; i < body.length; i++) {
+      const r = body[i];
+      if (r.removed || r.blank) continue;
+      if (r.kind === 'decl') {
+        const d = parseDecl(r.code);
+        if (d) {
+          types.set(d.name, d.type);
+          localVars.add(d.name);
+          if (FLOAT_TYPES.has(d.type)) floats.add(d.name);
+          if (isConstQualified(d.type)) constVars.add(d.name);
+          continue;
+        }
+      }
+      const am = /^([A-Za-z_][A-Za-z0-9_\s]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[[^\]]+\]\s*(?:=[^;]*)?;/.exec(r.code.trim());
+      if (am && !/^(?:return|goto|if|while|for|switch|else|do|break|continue|case|default)\b/.test(am[1].trim())) {
+        arrTypes.set(am[2], normType(am[1].trim()));
+        if (isConstQualified(am[1])) constVars.add(am[2]);
+        continue;
+      }
+      collectDeclLineTypesPost(r.code);
+    }
+
+    const isPureIntRhsForU32AssignPost = (expr) => {
+      const s = expr.trim();
+      if (!s) return false;
+      for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (ch === '"' || ch === "'" || ch === '.') return false;
+        if (ch === '-' && i + 1 < s.length && s[i + 1] === '>') return false;
+        if (ch === '&') {
+          if (i + 1 < s.length && s[i + 1] === '&') { i++; continue; }
+          let prev = i - 1;
+          while (prev >= 0 && /\s/.test(s[prev])) prev--;
+          if (prev < 0 || (!/[A-Za-z0-9_]/.test(s[prev]) && s[prev] !== ')' && s[prev] !== ']')) return false;
+        }
+      }
+      let pos = 0;
+      while (pos < s.length) {
+        if (s[pos] === '(') {
+          const cp = matchParen(s, pos);
+          if (cp < 0) return false;
+          const inside = s.slice(pos + 1, cp).trim();
+          if (inside.includes('*')) {
+            let prev = pos - 1;
+            while (prev >= 0 && /\s/.test(s[prev])) prev--;
+            if (prev < 0 || s[prev] !== '*') return false;
+            if (inside.includes('**') || inside.includes('float') || inside.includes('double') || inside.includes('void')) return false;
+            let after = cp + 1;
+            while (after < s.length && /\s/.test(s[after])) after++;
+            if (after < s.length && s[after] === '(') {
+              const acp = matchParen(s, after);
+              if (acp < 0) return false;
+              pos = acp + 1;
+              continue;
+            }
+            while (after < s.length && /[A-Za-z0-9_]/.test(s[after])) after++;
+            pos = after;
+            continue;
+          }
+          if (inside === 'float' || inside === 'double') return false;
+          pos++;
+          continue;
+        }
+        if (/[A-Za-z_]/.test(s[pos])) {
+          const ns = pos;
+          while (pos < s.length && /[A-Za-z0-9_]/.test(s[pos])) pos++;
+          const tok = s.slice(ns, pos);
+          let q = pos;
+          while (q < s.length && /\s/.test(s[q])) q++;
+          if (q < s.length && s[q] === '(' && !isKeywordOrTypeWord(tok)) return false;
+          if (tok === 'float' || tok === 'double' || tok === 'NULL' || floats.has(tok)) return false;
+          if (isKeywordOrTypeWord(tok)) continue;
+          const vt = types.get(tok) ?? '';
+          const at = arrTypes.get(tok) ?? '';
+          if (at) {
+            if (q >= s.length || s[q] !== '[') return false;
+            if (FLOAT_TYPES.has(at) || at.includes('*')) return false;
+          } else if (vt) {
+            if (FLOAT_TYPES.has(vt)) return false;
+            if (vt.includes('*')) {
+              if (q < s.length && s[q] === '[') {
+                if (vt.includes('**') || vt.includes('float') || vt.includes('double') || vt.includes('void')) return false;
+              } else {
+                return false;
+              }
+            }
+          } else if (tok.startsWith('global_')) {
+            return false;
+          }
+          continue;
+        }
+        pos++;
+      }
+      return true;
+    };
+
+    const stripAssignU32CastPost = (code) => {
+      if (!code.includes('(uint32_t)')) return code;
+      const s = code.trim();
+      if (s.length < 14 || !s.endsWith(';')) return code;
+      const am = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*\(uint32_t\)\s*(.+);$/.exec(s);
+      if (!am) return code;
+      const lhs = am[1];
+      if (isKeywordOrTypeWord(lhs) || !isAny32BitIntTypePost(types.get(lhs))) return code;
+      const after = am[2].trim();
+      if (!after) return code;
+      let inner = '';
+      if (after.startsWith('(')) {
+        const cp = matchParen(after, 0);
+        if (cp !== after.length - 1) return code;
+        inner = after.slice(1, -1).trim();
+      } else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(after) || LITERAL_RE.test(after)) {
+        inner = after;
+      } else {
+        return code;
+      }
+      if (!isPureIntRhsForU32AssignPost(inner)) return code;
+      return `${lhs} = ${inner};`;
+    };
+
+    const stripAllOuterParens = (s) => {
+      let t = s.trim();
+      while (t.startsWith('(') && t.endsWith(')') && matchParen(t, 0) === t.length - 1) {
+        t = t.slice(1, -1).trim();
+      }
+      return t;
+    };
+
+    const exprUsesConstVar = (e) => {
+      for (const cv of constVars) {
+        if (e.includes(cv) && countIdent(e, cv) > 0) return true;
+      }
+      return false;
+    };
+
+    const isNonConstPtrOrArrExprPost = (expr) => {
+      const e = stripAllOuterParens(expr);
+      if (!e || exprUsesConstVar(e)) return false;
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(e)) {
+        const at = arrTypes.get(e);
+        if (at) return !isConstQualified(at);
+        const vt = types.get(e);
+        if (vt) return isNonConstObjPtrType(vt);
+        return false;
+      }
+      if (e.startsWith('&') && !e.startsWith('&&')) {
+        const sub = e.slice(1).trim();
+        const bm = /^([A-Za-z_][A-Za-z0-9_]*)\s*(\[[^\]]*\])?$/.exec(sub);
+        if (!bm) return false;
+        const base = bm[1];
+        const at = arrTypes.get(base);
+        if (at) return !isConstQualified(at);
+        const vt = types.get(base);
+        if (vt) return !isConstQualified(vt);
+        return false;
+      }
+      const pm = /^([A-Za-z_][A-Za-z0-9_]*)\s*([+-])(?!\2)/.exec(e);
+      if (pm) {
+        const base = pm[1];
+        const at = arrTypes.get(base);
+        if (at && !isConstQualified(at)) return true;
+        const vt = types.get(base);
+        if (vt && isNonConstObjPtrType(vt)) return true;
+      }
+      return false;
+    };
+
+    const stripReexecCallVoidPtrPost = (code) => {
+      if (!code.includes('(void *)') && !code.includes('(void*)')) return code;
+      let s = code;
+      let pos = 0;
+      while (pos < s.length) {
+        if (s[pos] === '"' || s[pos] === "'") {
+          const qch = s[pos++];
+          while (pos < s.length) {
+            if (s[pos] === '\\') { pos += 2; continue; }
+            if (s[pos] === qch) { pos++; break; }
+            pos++;
+          }
+          continue;
+        }
+        if (/[A-Za-z_]/.test(s[pos]) && (pos === 0 || !/[A-Za-z0-9_]/.test(s[pos - 1]))) {
+          const ns = pos;
+          let p = pos + 1;
+          while (p < s.length && /[A-Za-z0-9_]/.test(s[p])) p++;
+          const fnName = s.slice(ns, p);
+          let q = p;
+          while (q < s.length && /\s/.test(s[q])) q++;
+          if (q < s.length && s[q] === '(' && !isKeywordOrTypeWord(fnName) && !VARIADIC_POST_FNS.has(fnName)) {
+            const cp = matchParen(s, q);
+            if (cp > q) {
+              const argsV = splitTop(s.slice(q + 1, cp), ',');
+              let changedV = false;
+              for (let ai = 0; ai < argsV.length; ai++) {
+                const aTrim = argsV[ai].trim();
+                let restA = null;
+                if (aTrim.startsWith('(void *)')) restA = aTrim.slice(8).trim();
+                else if (aTrim.startsWith('(void*)')) restA = aTrim.slice(7).trim();
+                else continue;
+                const unwA = (restA.startsWith('(') && restA.endsWith(')') && matchParen(restA, 0) === restA.length - 1)
+                  ? restA.slice(1, -1).trim()
+                  : restA;
+                if (isNonConstPtrOrArrExprPost(unwA)) {
+                  argsV[ai] = ai > 0 ? ` ${unwA}` : unwA;
+                  changedV = true;
+                }
+              }
+              if (changedV) {
+                s = s.slice(0, q + 1) + argsV.join(',') + s.slice(cp);
+                pos = q + 1;
+                continue;
+              }
+            }
+          }
+          pos = p;
+          continue;
+        }
+        pos++;
+      }
+      return s;
+    };
+
+    const stripRedundantI32VarCastPost = (code) => {
+      if (!code.includes('(int32_t)') && !code.includes('(int)')) return code;
+      let outS = '';
+      let any = false;
+      let pos = 0;
+      while (pos < code.length) {
+        if (code[pos] === '"' || code[pos] === "'") {
+          const st = pos;
+          const qch = code[pos++];
+          while (pos < code.length) {
+            if (code[pos] === '\\') { pos += 2; continue; }
+            if (code[pos] === qch) { pos++; break; }
+            pos++;
+          }
+          outS += code.slice(st, pos);
+          continue;
+        }
+        let castLen = 0;
+        if (code.startsWith('(int32_t)', pos)) castLen = 9;
+        else if (code.startsWith('(int)', pos)) castLen = 5;
+        if (castLen > 0) {
+          let prev = pos - 1;
+          while (prev >= 0 && /\s/.test(code[prev])) prev--;
+          let badPrev = false;
+          if (prev >= 0) {
+            const pc = code[prev];
+            if (pc === '*' || pc === '&') badPrev = true;
+            let sp = prev;
+            if (pc === '(') {
+              sp--;
+              while (sp >= 0 && /\s/.test(code[sp])) sp--;
+            }
+            if (sp >= 5 && code.slice(sp - 5, sp + 1) === 'sizeof') badPrev = true;
+          }
+          if (!badPrev) {
+            let q = pos + castLen;
+            while (q < code.length && /\s/.test(code[q])) q++;
+            if (q < code.length && /[A-Za-z_]/.test(code[q])) {
+              const ns = q;
+              while (q < code.length && /[A-Za-z0-9_]/.test(code[q])) q++;
+              const ident = code.slice(ns, q);
+              let after = q;
+              while (after < code.length && /\s/.test(code[after])) after++;
+              const badAfter = after < code.length && (
+                code[after] === '(' || code[after] === '[' || code[after] === '.' ||
+                (code[after] === '-' && after + 1 < code.length && code[after + 1] === '>')
+              );
+              let ptrArith = false;
+              if (!badAfter && prev >= 0 && (code[prev] === '+' || code[prev] === '-')) {
+                let lp = prev - 1;
+                while (lp >= 0 && /\s/.test(code[lp])) lp--;
+                if (lp >= 0 && /[A-Za-z0-9_]/.test(code[lp])) {
+                  const le = lp + 1;
+                  while (lp >= 0 && /[A-Za-z0-9_]/.test(code[lp])) lp--;
+                  const ltok = code.slice(lp + 1, le);
+                  if (arrTypes.has(ltok) || (types.get(ltok) ?? '').includes('*')) ptrArith = true;
+                }
+              }
+              if (!badAfter && !ptrArith && isI32TypePost(types.get(ident))) {
+                if (pos > 0 && /[A-Za-z0-9_]/.test(code[pos - 1])) outS += ' ';
+                outS += ident;
+                pos = q;
+                any = true;
+                continue;
+              }
+            }
+          }
+        }
+        outS += code[pos++];
+      }
+      return any ? outS : code;
+    };
+
+    const stripPtrCastUintptrPost = (code) => {
+      if (!code.includes('(uintptr_t)')) return code;
+      const isSafeIdent = (id) => {
+        if (floats.has(id)) return false;
+        if (arrTypes.has(id)) return true;
+        const t = types.get(id) ?? '';
+        if (!t) return false;
+        if (FLOAT_TYPES.has(t)) return false;
+        if (t.includes('*')) return true;
+        const ii = intInfo(stripQualPrefix(t));
+        return Boolean(ii && ii.w === 64);
+      };
+      const isAnyIntOrPtrIdent = (id) => {
+        if (floats.has(id)) return false;
+        if (arrTypes.has(id)) return true;
+        const t = types.get(id) ?? '';
+        if (!t || FLOAT_TYPES.has(t)) return false;
+        return t.includes('*') || intInfo(stripQualPrefix(t)) != null;
+      };
+      const isSafeParenExpr = (inner, depthRec = 0) => {
+        if (depthRec > 4) return false;
+        const s = inner.trim();
+        if (!s) return false;
+        if (/[.,?:;"']|->/.test(s)) return false;
+        let has64 = false;
+        let depth = 0;
+        let pos = 0;
+        while (pos < s.length) {
+          const ch = s[pos];
+          if (/\s/.test(ch)) { pos++; continue; }
+          if (ch === '(') {
+            const cp = matchParen(s, pos);
+            if (cp < 0) return false;
+            const sub = s.slice(pos + 1, cp).trim();
+            if (/^(?:const\s+)?(?:uint64|uint64_t|int64_t|uintptr_t|size_t|unsigned\s+long(?:\s+long)?|long\s+long)$/.test(sub) || sub.includes('*')) {
+              if (depth === 0) has64 = true;
+              pos = cp + 1;
+              continue;
+            }
+            if (sub === 'float' || sub === 'double') return false;
+            if (depth === 0 && isSafeParenExpr(sub, depthRec + 1)) has64 = true;
+            depth++;
+            pos++;
+            continue;
+          }
+          if (ch === ')') { depth--; pos++; continue; }
+          if (/[A-Za-z_]/.test(ch)) {
+            const ns = pos;
+            while (pos < s.length && /[A-Za-z0-9_]/.test(s[pos])) pos++;
+            const id = s.slice(ns, pos);
+            let q = pos;
+            while (q < s.length && /\s/.test(s[q])) q++;
+            if (q < s.length && s[q] === '(') return false;
+            if (isKeywordOrTypeWord(id)) return false;
+            if (!isAnyIntOrPtrIdent(id)) return false;
+            if (depth === 0 && isSafeIdent(id)) has64 = true;
+            continue;
+          }
+          if (/[0-9]/.test(ch)) {
+            const ns = pos;
+            while (pos < s.length && /[A-Za-z0-9_]/.test(s[pos])) pos++;
+            const lit = s.slice(ns, pos);
+            const isHex = /^0[xX]/.test(lit);
+            if (!isHex && /[eEfF]/.test(lit)) return false;
+            if (isHex && /[pP]/.test(lit)) return false;
+            if (depth === 0 && /[lL]{2}$/.test(lit)) has64 = true;
+            continue;
+          }
+          pos++;
+        }
+        return depth === 0 && has64;
+      };
+      let outS = '';
+      let changed = false;
+      let i = 0;
+      while (i < code.length) {
+        if (code.startsWith('(uintptr_t)', i) && /\(\s*(?:(?:const|volatile|restrict)\s+)*(?:(?:struct|union|enum)\s+)?[A-Za-z_][A-Za-z0-9_\s]*\*\s*(?:(?:const|volatile|restrict)\s*)*\)\s*$/.test(outS)) {
+          let p = i + 11;
+          while (p < code.length && /\s/.test(code[p])) p++;
+          let canStrip = false;
+          if (p < code.length && code[p] === '(') {
+            const cp = matchParen(code, p);
+            if (cp > p) {
+              let after = cp + 1;
+              while (after < code.length && /\s/.test(code[after])) after++;
+              const hasPostfix = after < code.length && (code[after] === '[' || code[after] === '(' || code[after] === '.' || (code[after] === '-' && code[after + 1] === '>'));
+              if (!hasPostfix && isSafeParenExpr(code.slice(p + 1, cp))) canStrip = true;
+            }
+          } else if (p < code.length && code[p] === '&' && code[p + 1] !== '&') {
+            if (/^&\s*[A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^\]]*\])?(?!\s*(?:\(|\[|\.|->))/.test(code.slice(p))) canStrip = true;
+          } else if (p < code.length && /[A-Za-z_]/.test(code[p])) {
+            let ae = p;
+            while (ae < code.length && /[A-Za-z0-9_]/.test(code[ae])) ae++;
+            let after = ae;
+            while (after < code.length && /\s/.test(code[after])) after++;
+            const hasPostfix = after < code.length && (code[after] === '[' || code[after] === '(' || code[after] === '.' || (code[after] === '-' && code[after + 1] === '>'));
+            if (!hasPostfix && isSafeIdent(code.slice(p, ae))) canStrip = true;
+          }
+          if (canStrip) {
+            i = p;
+            changed = true;
+            continue;
+          }
+        }
+        outS += code[i++];
+      }
+      return changed ? outS : code;
+    };
+
+    // 1. Strip redundant casts on all live non-decl lines
+    for (let i = 0; i < body.length; i++) {
+      const r = body[i];
+      if (r.removed || r.blank || r.kind === 'decl') continue;
+      if (r.code.includes('(uintptr_t)')) {
+        const next = stripPtrCastUintptrPost(r.code);
+        if (next !== r.code) r.code = next;
+      }
+      if (r.code.includes('(uint32_t)')) {
+        const next = stripAssignU32CastPost(r.code);
+        if (next !== r.code) r.code = next;
+      }
+      if (r.code.includes('(void *)') || r.code.includes('(void*)')) {
+        const next = stripReexecCallVoidPtrPost(r.code);
+        if (next !== r.code) r.code = next;
+      }
+      if (r.code.includes('(int32_t)') || r.code.includes('(int)')) {
+        const next = stripRedundantI32VarCastPost(r.code);
+        if (next !== r.code) r.code = next;
+      }
+    }
+
+    // 2. Collect address-taken variables and goto/label presence across body
+    const addrTaken = new Set();
+    let hasGotoOrLabel = false;
+    for (let i = 0; i < body.length; i++) {
+      const r = body[i];
+      if (r.removed || r.blank) continue;
+      const c = r.code;
+      if (r.kind !== 'decl' && (LABEL_RE.test(c) || /^goto\b/.test(c))) hasGotoOrLabel = true;
+      if (!c.includes('&')) continue;
+      for (let k = 0; k < c.length; k++) {
+        if (c[k] !== '&') continue;
+        if (k + 1 < c.length && c[k + 1] === '&') { k++; continue; }
+        let q = k + 1;
+        while (q < c.length && (/\s/.test(c[q]) || c[q] === '(')) q++;
+        if (q < c.length && /[A-Za-z_]/.test(c[q])) {
+          const ns = q;
+          while (q < c.length && /[A-Za-z0-9_]/.test(c[q])) q++;
+          let a2 = q;
+          while (a2 < c.length && /\s/.test(c[a2])) a2++;
+          if (a2 >= c.length || (c[a2] !== '&' && c[a2] !== '=')) addrTaken.add(c.slice(ns, q));
+        }
+      }
+    }
+
+    const isDeadAfterLoopSafe = (curIdxList, defCurIdx, useCurIdx, name) => {
+      const defBi = curIdxList[defCurIdx];
+      const useBi = curIdxList[useCurIdx];
+      let mentionedElsewhere = false;
+      let mentionedAfter = false;
+      for (let bi = 0; bi < body.length; bi++) {
+        const r = body[bi];
+        if (r.removed || r.blank) continue;
+        if (bi === defBi || bi === useBi) continue;
+        if (r.kind === 'decl') {
+          const d = parseDecl(r.code);
+          if (d && d.name === name) {
+            if (d.init != null && countIdent(d.init, name) > 0) mentionedElsewhere = true;
+            continue;
+          }
+          if (countIdent(r.code, name) > 0) mentionedElsewhere = true;
+          continue;
+        }
+        if (countIdent(r.code, name) > 0) {
+          mentionedElsewhere = true;
+          if (bi > useBi) mentionedAfter = true;
+        }
+      }
+      if (!mentionedElsewhere) return true;
+      const ind = body[useBi].indent;
+      if (!hasGotoOrLabel && ind === bodyIndent && !mentionedAfter) return true;
+      for (let k = useCurIdx + 1; k < curIdxList.length; k++) {
+        const n = body[curIdxList[k]];
+        if (n.removed || n.blank) continue;
+        if (n.indent !== ind) return false;
+        if (LABEL_RE.test(n.code) || /^(?:case\b|default\s*:)/.test(n.code)) return false;
+        if (n.code.includes('{') || n.code.includes('}')) return false;
+        if (/^return\b/.test(n.code)) return countIdent(n.code, name) === 0;
+        if (!isSimpleStmt(n)) return false;
+        const ap = parseAssign(n.code);
+        if (ap && ap.lhs === name) return countIdent(ap.rhs, name) === 0;
+        if (countIdent(n.code, name) > 0) return false;
+      }
+      return !hasGotoOrLabel && ind === bodyIndent;
+    };
+
+    const immFitsTypePost = (rhsStr, vt) => {
+      const vi = intInfo(stripQualPrefix(vt));
+      if (!vi) return false;
+      const m = /^(-?)(?:0[xX]([0-9A-Fa-f]+)|([0-9]+))([uUlL]*)$/.exec(rhsStr.trim());
+      if (!m) return false;
+      const neg = m[1] === '-';
+      const suf = m[4] || '';
+      const sufUnsigned = suf.includes('u') || suf.includes('U');
+      if (neg && !vi.s) return false;
+      if (neg && sufUnsigned) return false;
+      const val = BigInt(m[2] ? `0x${m[2]}` : m[3]);
+      if (val > 0xFFFFFFFFFFFFFFFFn) return false;
+      if (!vi.s) {
+        if (vi.w === 8 && val > 0xFFn) return false;
+        if (vi.w === 16 && val > 0xFFFFn) return false;
+        if (vi.w === 32 && val > 0xFFFFFFFFn) return false;
+        if (val > 2147483647n && !sufUnsigned) return false;
+        if (vi.w === 64 && val >= 0x80000000n && !suf.includes('ll') && !suf.includes('LL')) return false;
+        if (vi.w === 32 && (suf.includes('ll') || suf.includes('LL'))) return false;
+      } else {
+        if (!neg) {
+          if (vi.w === 8 && val > 127n) return false;
+          if (vi.w === 16 && val > 32767n) return false;
+          if (vi.w === 32 && val > 2147483647n) return false;
+          if (vi.w === 64 && val > 9223372036854775807n) return false;
+        } else {
+          if (vi.w === 8 && val > 128n) return false;
+          if (vi.w === 16 && val > 32768n) return false;
+          if (vi.w === 32 && val > 2147483648n) return false;
+          if (vi.w === 64 && val > 9223372036854775807n) return false;
+        }
+      }
+      return true;
+    };
+
+    const matchSimpleIfEqV = (code, v) => {
+      if (!/^if\b/.test(code)) return null;
+      let p = 2;
+      while (p < code.length && /\s/.test(code[p])) p++;
+      if (p >= code.length || code[p] !== '(') return null;
+      const cp = matchParen(code, p);
+      if (cp < 0) return null;
+      const condS = p + 1;
+      const condE = cp;
+      const cond = code.slice(condS, condE);
+      if (countIdent(cond, v) !== 1) return null;
+      if (cond.includes('&&') || cond.includes('||') || cond.includes('?') || cond.includes(',')) return null;
+      let opPos = -1;
+      let cd = 0;
+      for (let k = 0; k + 1 < cond.length; k++) {
+        if (cond[k] === '(') cd++;
+        else if (cond[k] === ')') cd--;
+        else if (cd === 0 && (cond[k] === '=' || cond[k] === '!') && cond[k + 1] === '=') {
+          if (opPos >= 0) return null;
+          opPos = k;
+          k++;
+        }
+      }
+      if (opPos < 0) return null;
+      const lhs = cond.slice(0, opPos).trim();
+      const rhs = cond.slice(opPos + 2).trim();
+      if (rhs === v && lhs) {
+        let rs = condS + opPos + 2;
+        while (rs < condE && /\s/.test(code[rs])) rs++;
+        return { prefix: code.slice(0, rs), suffix: code.slice(rs + v.length) };
+      }
+      if (lhs === v && rhs) {
+        let ls = condS;
+        while (ls < condE && /\s/.test(code[ls])) ls++;
+        return { prefix: code.slice(0, ls), suffix: code.slice(ls + v.length) };
+      }
+      return null;
+    };
+
+    // 3. Safe immediate single-use forward substitution (up to 2 passes)
+    const retNorm = activeSig?.ret ? normType(activeSig.ret) : '';
+    for (let pass = 0; pass < 2; pass++) {
+      let touched = false;
+      const curIdxList = [];
+      for (let i = 0; i < body.length; i++) {
+        if (!body[i].removed && !body[i].blank && body[i].kind !== 'decl') curIdxList.push(i);
+      }
+      for (let i = 0; i + 1 < curIdxList.length; i++) {
+        const r1 = body[curIdxList[i]];
+        const r2 = body[curIdxList[i + 1]];
+        if (r1.removed || r2.removed) continue;
+        if (r1.indent !== r2.indent) continue;
+        if (i > 0 && BRACELESS_HEAD_RE.test(body[curIdxList[i - 1]].code)) continue;
+        if (LABEL_RE.test(r1.code) || /^(?:case\b|default\s*:)/.test(r1.code)) continue;
+        if (r1.code.includes('{') || r1.code.includes('}')) continue;
+
+        const ap = parseAssign(r1.code);
+        if (!ap) continue;
+        const v = ap.lhs;
+        if (!localVars.has(v) || addrTaken.has(v)) continue;
+        if (v.startsWith('global_') || v.startsWith('g_') || v === 'sp' || v.startsWith('__')) continue;
+
+        // Pattern A: `v = pure_expr; return v;` -> `return pure_expr;`
+        const retM = /^return\s+(.+);$/.exec(r2.code);
+        if (retM && retM[1].trim() === v && isPureExpr(ap.rhs)) {
+          const vt = types.get(v) ?? '';
+          const retTypeOk = Boolean(vt && retNorm && sameType(normType(vt), retNorm));
+          if (retTypeOk && splitTop(ap.rhs, ',').length === 1) {
+            const r1Lits = Array.isArray(r1.lits) ? r1.lits : [];
+            const r2Lits = Array.isArray(r2.lits) ? r2.lits : [];
+            const rhsS = (r1Lits.length > 0 && r2Lits.length > 0)
+              ? ap.rhs.replace(/__hexlit(\d+)__/g, (_, idx) => `__hexlit${Number(idx) + r2Lits.length}__`)
+              : ap.rhs;
+            r2.code = `return ${rhsS};`;
+            if (r1Lits.length > 0) r2.lits = [...r2Lits, ...r1Lits];
+            r1.removed = true;
+            touched = true;
+            continue;
+          }
+        }
+
+        // Pattern B: `t = x + 1u; x = t;` -> `++x;`
+        if (!(Array.isArray(r1.lits) && r1.lits.length > 0) && isSimpleStmt(r2)) {
+          const ap2 = parseAssign(r2.code);
+          if (ap2 && ap2.rhs === v && ap2.lhs !== v) {
+            const x = ap2.lhs;
+            const rhsT = ap.rhs.trim();
+            const isXPlusOne = new RegExp(`^(?:${x}\\s*\\+\\s*1[uU]?|1[uU]?\\s*\\+\\s*${x})$`).test(rhsT);
+            if (isXPlusOne) {
+              const vi = intInfo(stripQualPrefix(types.get(v)));
+              const xi = intInfo(stripQualPrefix(types.get(x)));
+              if (vi && xi && !vi.s && !xi.s && vi.w === xi.w && countIdent(ap.rhs, v) === 0 &&
+                  isDeadAfterLoopSafe(curIdxList, i, i + 1, v)) {
+                r2.code = `++${x};`;
+                r1.removed = true;
+                touched = true;
+                continue;
+              }
+            }
+          }
+        }
+
+        // Pattern C: `v = IMM; if (a == v)` -> `if (a == IMM)`
+        if (!(Array.isArray(r1.lits) && r1.lits.length > 0) && /^if\b/.test(r2.code)) {
+          if (immFitsTypePost(ap.rhs, types.get(v))) {
+            const im = matchSimpleIfEqV(r2.code, v);
+            if (im && isDeadAfterLoopSafe(curIdxList, i, i + 1, v)) {
+              r2.code = `${im.prefix}${ap.rhs.trim()}${im.suffix}`;
+              r1.removed = true;
+              touched = true;
+              continue;
+            }
+          }
+        }
+      }
+      if (!touched) break;
+    }
+  }
+
   // `while (1) { if (c) break; ... }` -> `while (!c) { ... }`; a test at the end -> `do ... while`
   {
     const floats = new Set();
@@ -6613,11 +7374,17 @@ function foldDwarfPtrParamShadows(lines) {
             }
           }
         }
-        // C11-safe void* / const void* elision: never drop const when targeting non-const void *.
-        if (info.isConst) {
-          nj = nj.replace(new RegExp(`\\(const\\s+void\\s*\\*\\)\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?${p}\\b`, 'g'), p);
-        } else {
-          nj = nj.replace(new RegExp(`\\((?:const\\s+)?void\\s*\\*\\)\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?${p}\\b`, 'g'), p);
+        // C11-safe void* / const void* elision: never drop const when targeting non-const void *,
+        // and preserve `(void *)` inside variadic calls (e.g. `printf("%p", (void *)buf)`).
+        const prevLine = i > sigIdx + 2 ? getText(out[i - 1]) : '';
+        const variadicRe = /\b(?:printf|fprintf|sprintf|snprintf|vprintf|vfprintf|vsprintf|vsnprintf|__printf_chk|__fprintf_chk|__sprintf_chk|__snprintf_chk|scanf|fscanf|sscanf|syslog|open|fcntl|ioctl|execl|execlp|execle)\s*\(/;
+        const hasVariadicCall = variadicRe.test(nj) || (variadicRe.test(prevLine) && !prevLine.trim().endsWith(';'));
+        if (!hasVariadicCall) {
+          if (info.isConst) {
+            nj = nj.replace(new RegExp(`\\(const\\s+void\\s*\\*\\)\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?${p}\\b`, 'g'), p);
+          } else {
+            nj = nj.replace(new RegExp(`\\((?:const\\s+)?void\\s*\\*\\)\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?${p}\\b`, 'g'), p);
+          }
         }
       }
       if (nj !== tj) out[i] = setText(out[i], nj);
@@ -6645,6 +7412,9 @@ function cleanupReexecutableCasts(lines) {
   // Collect file-wide global metadata plus per-function scoped type tables
   // so multi-function TUs never leak local/param types across functions.
   const globalTypedArrWidth = new Map(); // name -> { elemType, width }
+  const globalNonConstArrs = new Set();
+  const globalConstVars = new Set();
+  const externNonConstVoidParams = new Map(); // fnName -> Set<paramIdx>
   const byteGlobalMacros = new Set(); // global_XXXX backed by uint8_t __hex_global_XXXX_buf[...]
   const byteBufIds = new Set();
   const elemWidthMap = new Map([
@@ -6660,6 +7430,9 @@ function cleanupReexecutableCasts(lines) {
     int64Vars: new Set(),
     bytePtrVars: new Set(),
     ptrOrArrVars: new Set(),
+    nonConstPtrOrArrVars: new Set(),
+    voidPtrVars: new Set(),
+    constVars: new Set(),
     floatVars: new Set(),
     structPtrLocals: new Map(),
     typedArrWidth: new Map(globalTypedArrWidth),
@@ -6694,14 +7467,28 @@ function cleanupReexecutableCasts(lines) {
         if (!rty.includes('*') && rty !== 'void' && rty !== 'float' && rty !== 'double') curScope.funcRetIsInt = true;
         for (const p of sigM[2].split(',')) {
           const pt = p.trim();
+          const isConstP = /^const\b/.test(pt);
           const fpm = /^(?:const\s+)?(?:float|double)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(pt);
-          if (fpm) { curScope.floatVars.add(fpm[1]); continue; }
+          if (fpm) { curScope.floatVars.add(fpm[1]); if (isConstP) curScope.constVars.add(fpm[1]); continue; }
           const bpm = /^(?:const\s+)?(?:uint8_t|char|unsigned\s+char)\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)$/.exec(pt);
-          if (bpm) { curScope.bytePtrVars.add(bpm[1]); curScope.ptrOrArrVars.add(bpm[1]); continue; }
+          if (bpm) {
+            curScope.bytePtrVars.add(bpm[1]);
+            curScope.ptrOrArrVars.add(bpm[1]);
+            if (isConstP) curScope.constVars.add(bpm[1]);
+            else curScope.nonConstPtrOrArrVars.add(bpm[1]);
+            continue;
+          }
           const ppm = /\*\s*(?:const\s+|restrict\s+)?([A-Za-z_][A-Za-z0-9_]*)$/.exec(pt);
-          if (ppm) { curScope.ptrOrArrVars.add(ppm[1]); continue; }
+          if (ppm) {
+            curScope.ptrOrArrVars.add(ppm[1]);
+            if (/^(?:const\s+)?void\s*\*/.test(pt)) curScope.voidPtrVars.add(ppm[1]);
+            if (isConstP) curScope.constVars.add(ppm[1]);
+            else curScope.nonConstPtrOrArrVars.add(ppm[1]);
+            continue;
+          }
           const pm = /^(?:const\s+)?(unsigned\s+int|uint32_t|uint32|int32_t|int32|int|uint64|uint64_t|int64_t|uintptr_t)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(pt);
           if (!pm) continue;
+          if (isConstP) curScope.constVars.add(pm[2]);
           if (pm[1] === 'uint32_t' || pm[1] === 'uint32' || pm[1] === 'unsigned int') { curScope.vars32.add(pm[2]); curScope.varsU32.add(pm[2]); }
           else if (pm[1] === 'int32_t' || pm[1] === 'int32' || pm[1] === 'int') { curScope.vars32.add(pm[2]); curScope.varsI32.add(pm[2]); }
           else curScope.int64Vars.add(pm[2]);
@@ -6724,20 +7511,44 @@ function cleanupReexecutableCasts(lines) {
     }
     // Typed global or local array: `static const uint32_t global_2B04[...]` or `uint32_t stack_buf[16]`
     if (t.includes('[')) {
-      const am = /^\s*(?:static\s+)?(?:const\s+)?(?:_Alignas\(\d+\)\s+)?(uint(?:8|16|32|64)(?:_t)?|int(?:8|16|32|64)(?:_t)?|int|float|double|char)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*\d+\s*\]/.exec(t);
-      if (am && elemWidthMap.has(am[1])) {
-        const entry = { elemType: am[1], width: elemWidthMap.get(am[1]) };
-        if (curScope) { curScope.typedArrWidth.set(am[2], entry); curScope.ptrOrArrVars.add(am[2]); }
-        else globalTypedArrWidth.set(am[2], entry);
+      const am = /^\s*(?:static\s+)?(const\s+)?(?:_Alignas\(\d+\)\s+)?(uint(?:8|16|32|64)(?:_t)?|int(?:8|16|32|64)(?:_t)?|int|float|double|char)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*\d+\s*\]/.exec(t);
+      if (am && elemWidthMap.has(am[2])) {
+        const isConstArr = Boolean(am[1]);
+        const entry = { elemType: am[2], width: elemWidthMap.get(am[2]) };
+        if (curScope) {
+          curScope.typedArrWidth.set(am[3], entry);
+          curScope.ptrOrArrVars.add(am[3]);
+          if (isConstArr) curScope.constVars.add(am[3]);
+          else curScope.nonConstPtrOrArrVars.add(am[3]);
+        } else {
+          globalTypedArrWidth.set(am[3], entry);
+          if (isConstArr) globalConstVars.add(am[3]);
+          else globalNonConstArrs.add(am[3]);
+        }
         continue;
       }
     }
-    if (!curScope) continue;
+    if (!curScope) {
+      const exm = /^\s*extern\s+[^;(]+\b([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*;/.exec(t);
+      if (exm) {
+        const params = exm[2].split(',');
+        const idxSet = new Set();
+        for (let pi = 0; pi < params.length; pi++) {
+          if (/^void\s*\*(?:\s+[A-Za-z_][A-Za-z0-9_]*)?$/.test(params[pi].trim())) idxSet.add(pi);
+        }
+        if (idxSet.size > 0) externNonConstVoidParams.set(exm[1], idxSet);
+      }
+      const gcm = /^\s*(?:static\s+)?const\s+[^;]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[|\s*=|\s*;)/.exec(t);
+      if (gcm) globalConstVars.add(gcm[1]);
+      continue;
+    }
     // Struct pointer local decls: `struct Point *v1;` or `union U *v1;`
     const spm = /^\s*((?:const\s+)?(?:struct|union)\s+[A-Za-z_][A-Za-z0-9_]*\s*\*)\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:=[^;]+)?;/.exec(t);
     if (spm) {
-      curScope.structPtrLocals.set(spm[2], spm[1].trim().replace(/\s+/g, ' '));
+      const ptrTy = spm[1].trim().replace(/\s+/g, ' ');
+      curScope.structPtrLocals.set(spm[2], ptrTy);
       curScope.ptrOrArrVars.add(spm[2]);
+      if (!/^const\b/.test(ptrTy)) curScope.nonConstPtrOrArrVars.add(spm[2]);
     }
     const splitTopDecl = (declList) => {
       const parts = [];
@@ -6770,25 +7581,39 @@ function cleanupReexecutableCasts(lines) {
         if (vm) curScope.floatVars.add(vm[1]);
       }
     }
+    // Track local `const` scalars so `&const_var` is never stripped of `(void *)`
+    if (/^\s*const\b/.test(t) && !t.includes('*')) {
+      const lcm = /^\s*const\s+[A-Za-z_][A-Za-z0-9_\s]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;|\[)/.exec(t);
+      if (lcm) curScope.constVars.add(lcm[1]);
+    }
     // Byte pointer local decls (`(?:const )?(?:uint8_t|char|unsigned char) *v`)
-    const dbpm = /^\s*(?:const\s+)?(?:uint8_t|char|unsigned\s+char)\s*\*\s*([^;]+);/.exec(t);
-    if (dbpm && !dbpm[1].includes('[')) {
-      const parts = splitTopDecl(dbpm[1]);
+    const dbpm = /^\s*(const\s+)?(?:uint8_t|char|unsigned\s+char)\s*\*\s*([^;]+);/.exec(t);
+    if (dbpm && !dbpm[2].includes('[')) {
+      const isConstPtr = Boolean(dbpm[1]);
+      const parts = splitTopDecl(dbpm[2]);
       for (let idx = 0; idx < parts.length; idx++) {
         const part = parts[idx];
         if (idx > 0 && !/^\s*\*/.test(part)) continue;
         const vm = /^\s*\*?\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
-        if (vm) { curScope.bytePtrVars.add(vm[1]); curScope.ptrOrArrVars.add(vm[1]); }
+        if (vm) {
+          curScope.bytePtrVars.add(vm[1]);
+          curScope.ptrOrArrVars.add(vm[1]);
+          if (!isConstPtr) curScope.nonConstPtrOrArrVars.add(vm[1]);
+        }
       }
     } else if (t.includes('*') && !t.includes('(') && /^\s*(?:const\s+)?(?:(?:struct|union|enum)\s+)?[A-Za-z_][A-Za-z0-9_\s]*\*\s*[^;]+;/.test(t)) {
-      const dpm = /^\s*(?:const\s+)?(?:(?:struct|union|enum)\s+)?[A-Za-z_][A-Za-z0-9_\s]*\*\s*([^;]+);/.exec(t);
-      if (dpm && !dpm[1].includes('[')) {
-        const parts = splitTopDecl(dpm[1]);
+      const dpm = /^\s*(const\s+)?(?:(?:struct|union|enum)\s+)?[A-Za-z_][A-Za-z0-9_\s]*\*\s*([^;]+);/.exec(t);
+      if (dpm && !dpm[2].includes('[')) {
+        const isConstPtr = Boolean(dpm[1]);
+        const parts = splitTopDecl(dpm[2]);
         for (let idx = 0; idx < parts.length; idx++) {
           const part = parts[idx];
           if (idx > 0 && !/^\s*\*/.test(part)) continue;
           const vm = /^\s*\*?\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
-          if (vm) curScope.ptrOrArrVars.add(vm[1]);
+          if (vm) {
+            curScope.ptrOrArrVars.add(vm[1]);
+            if (!isConstPtr) curScope.nonConstPtrOrArrVars.add(vm[1]);
+          }
         }
       }
     }
@@ -6815,8 +7640,13 @@ function cleanupReexecutableCasts(lines) {
     }
   }
 
+  const NON_VARIADIC_VOID_PTR_CALLS = new Set([
+    'memcpy', 'memmove', 'memset', 'memcmp', 'free', 'realloc',
+    'pthread_create', 'bzero', 'qsort', 'bsearch', 'read', 'write', 'send', 'recv', 'fread', 'fwrite',
+  ]);
+  const PTR_OR_FLOAT_CALL_RE = /^(?:malloc|calloc|realloc|memcpy|memmove|memset|memchr|strchr|strrchr|strstr|strdup|fopen|fdopen|tmpfile|fgets|getenv|sin|cos|tan|asin|acos|atan|atan2|sqrt|pow|exp|log|log10|floor|ceil|fabs|fmod|atof|strtod|strtof|sinf|cosf|tanf|sqrtf|powf|expf|logf|floorf|ceilf|fabsf|fmodf)\s*\(/;
   const out = lines.map((line, lineIdx) => {
-    const { vars32, varsU32, varsI32, int64Vars, bytePtrVars, ptrOrArrVars, floatVars, structPtrLocals, typedArrWidth, funcRetIsInt } = scopeOfLine[lineIdx];
+    const { vars32, varsU32, varsI32, int64Vars, bytePtrVars, ptrOrArrVars, nonConstPtrOrArrVars, voidPtrVars, constVars, floatVars, structPtrLocals, typedArrWidth, funcRetIsInt } = scopeOfLine[lineIdx];
     const t = getText(line);
     if (!t || /^\s*#/.test(t) || /^\s*typedef\b/.test(t) || /^\s*static\s+_Alignas/.test(t)) return line;
     let s = t;
@@ -6907,33 +7737,200 @@ function cleanupReexecutableCasts(lines) {
         },
       );
     }
-    // Strip redundant same-type casts on already-typed 32-bit scalar vars
+    // Strip redundant same-type casts on already-typed 32-bit scalar vars (Lane 3c 1:1 mirror)
     if (varsU32.size > 0 && s.includes('(uint32_t)')) {
-      s = s.replace(/\(uint32_t\)\s*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[([.\-])/g, (full, v) => (varsU32.has(v) ? v : full));
+      s = s.replace(/(?<!\bsizeof\s*\()\(uint32_t\)\s*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*(?:\(|\[|\.|->|--|\+\+))/g, (full, v) => (varsU32.has(v) ? v : full));
     }
     if (varsI32.size > 0 && (s.includes('(int32_t)') || s.includes('(int)'))) {
-      s = s.replace(/\((?:int32_t|int)\)\s*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[([.\-])/g, (full, v) => (varsI32.has(v) ? v : full));
+      s = s.replace(/(?<!\bsizeof\s*\()\((?:int32_t|int)\)\s*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*(?:\(|\[|\.|->|--|\+\+))/g, (full, v) => (varsI32.has(v) ? v : full));
+      s = s.replace(/(?<!\bsizeof\s*\()\((?:int32_t|int)\)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/g, (full, v) => (varsI32.has(v) ? v : full));
     }
-    // Strip redundant (uint32_t) on assignments to 32-bit scalar variables or 4-byte typed array elements
+    // Strip redundant top-level (uint32_t) on assignments to 32-bit int scalar LHS or 4-byte typed array elements (Lane 3a 1:1 mirror)
     if (s.includes('(uint32_t)')) {
       const am32 = /^(\s*([A-Za-z_][A-Za-z0-9_]*)(?:\[\d+\])?\s*=\s*)\(uint32_t\)\s*(.+);(\s*\/\/.*)?$/.exec(s);
       if (am32) {
         const lhsName = am32[2];
         const isArrElem = am32[1].includes('[');
-        const okLhs = isArrElem ? (typedArrWidth.get(lhsName)?.width === 4) : vars32.has(lhsName);
+        const okLhs = isArrElem ? (typedArrWidth.get(lhsName)?.width === 4 && typedArrWidth.get(lhsName)?.elemType !== 'float') : vars32.has(lhsName);
         if (okLhs) {
           const rhs = am32[3].trim();
-          const hasSignedOp = /\(int(?:32_t)?\)/.test(rhs) ||
-            ([...varsI32].some((iv) => new RegExp(`\\b${iv}\\b`).test(rhs)));
-          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(rhs)) {
+          const isPureIntRhs = (expr) => {
+            const e = expr.trim();
+            if (!e || e.includes('"') || e.includes("'")) return false;
+            if (/^&(?!=)/.test(e) || /(?:^|[(,?:=\s])&(?![&=])/.test(e)) return false;
+            if (/\((?:const\s+)?(?:float|double)\)/.test(e)) return false;
+            if (/\*\(\s*(?:const\s+)?(?:float|double)\s*\*/.test(e)) return false;
+            if (/(?<!\*)\(\s*(?:(?:const|volatile|restrict)\s+)*(?:(?:struct|union|enum)\s+)?[A-Za-z_][A-Za-z0-9_\s]*\*\s*\)/.test(e)) return false;
+            if (PTR_OR_FLOAT_CALL_RE.test(e)) return false;
+            for (const fv of floatVars) {
+              if (e.includes(fv) && countIdent(e, fv) > 0) return false;
+            }
+            if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(e)) {
+              if (ptrOrArrVars.has(e) || typedArrWidth.has(e) || structPtrLocals.has(e) || byteGlobalMacros.has(e)) return false;
+            } else {
+              // Reject bare pointer/array identifiers used outside dereference `*(` or indexing `[`
+              for (const pv of ptrOrArrVars) {
+                if (!e.includes(pv) || countIdent(e, pv) === 0) continue;
+                if (!e.includes('*(') && !e.includes(`${pv}[`) && !e.includes(`${pv}->`)) return false;
+              }
+            }
+            return true;
+          };
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(rhs) && isPureIntRhs(rhs)) {
             s = `${am32[1]}${rhs};${am32[4] || ''}`;
-          } else if (/^[A-Za-z_][A-Za-z0-9_]*\s*\([^;]*\)$/.test(rhs)) {
+          } else if (/^[A-Za-z_][A-Za-z0-9_]*\s*\([^;]*\)$/.test(rhs) && !PTR_OR_FLOAT_CALL_RE.test(rhs) && matchParen(rhs, rhs.indexOf('(')) === rhs.length - 1) {
             s = `${am32[1]}${rhs};${am32[4] || ''}`;
-          } else if (/^\([^()]+\)$/.test(rhs) && !hasSignedOp) {
-            s = `${am32[1]}${rhs.slice(1, -1)};${am32[4] || ''}`;
+          } else if (rhs.startsWith('(') && rhs.endsWith(')') && matchParen(rhs, 0) === rhs.length - 1) {
+            const inner = rhs.slice(1, -1).trim();
+            if (isPureIntRhs(inner)) {
+              s = `${am32[1]}${inner};${am32[4] || ''}`;
+            }
           }
         }
       }
+    }
+    // Strip redundant (void *) on non-const pointer/array/&obj args in non-variadic calls (Lane 3b 1:1 mirror)
+    if (s.includes('(void') && s.includes('*')) {
+      let outS = '';
+      let pos = 0;
+      const callScanRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+      let cm;
+      while ((cm = callScanRe.exec(s)) !== null) {
+        const fnName = cm[1];
+        if (!NON_VARIADIC_VOID_PTR_CALLS.has(fnName)) continue;
+        const openP = cm.index + cm[0].length - 1;
+        const closeP = matchParen(s, openP);
+        if (closeP < 0) continue;
+        const rawArgs = s.slice(openP + 1, closeP);
+        if (!rawArgs.includes('void')) continue;
+        // Split top-level comma-separated arguments
+        const parts = [];
+        let depth = 0;
+        let start = 0;
+        let quote = 0;
+        for (let ci = 0; ci < rawArgs.length; ci++) {
+          const ch = rawArgs.charCodeAt(ci);
+          if (quote) {
+            if (ch === 92) { ci++; continue; }
+            if (ch === quote) quote = 0;
+            continue;
+          }
+          if (ch === 34 || ch === 39) { quote = ch; continue; }
+          if (ch === 40 || ch === 91 || ch === 123) { depth++; continue; }
+          if (ch === 41 || ch === 93 || ch === 125) { if (depth > 0) depth--; continue; }
+          if (ch === 44 && depth === 0) { parts.push(rawArgs.slice(start, ci)); start = ci + 1; }
+        }
+        parts.push(rawArgs.slice(start));
+        let mod = false;
+        const newParts = parts.map((arg) => {
+          const am = /^(\s*)\(\s*void\s*\*\s*\)\s*(?:(&\s*([A-Za-z_][A-Za-z0-9_]*))|([A-Za-z_][A-Za-z0-9_]*))(\s*)$/.exec(arg);
+          if (!am) return arg;
+          if (am[2]) {
+            const obj = am[3];
+            if (!constVars.has(obj) && !globalConstVars.has(obj)) {
+              mod = true;
+              return `${am[1]}${am[2]}${am[5]}`;
+            }
+          } else if (am[4]) {
+            const v = am[4];
+            if (nonConstPtrOrArrVars.has(v) || globalNonConstArrs.has(v)) {
+              mod = true;
+              return `${am[1]}${v}${am[5]}`;
+            }
+          }
+          return arg;
+        });
+        if (mod) {
+          outS += s.slice(pos, openP + 1) + newParts.join(',') + ')';
+          pos = closeP + 1;
+          callScanRe.lastIndex = closeP + 1;
+        }
+      }
+      if (pos > 0) s = outS + s.slice(pos);
+    }
+    // Restore `(void *)` where C11 requires it:
+    // (a) `const T *` passed to a declared extern non-const `void *` parameter (avoids -Wdiscarded-qualifiers)
+    // (b) non-`void *` pointer/array passed to a `%p` variadic printf-family argument (avoids -Wformat)
+    if (s.includes('(')) {
+      const splitCallArgs = (rawArgs) => {
+        const parts = [];
+        let depth = 0, start = 0, quote = 0;
+        for (let ci = 0; ci < rawArgs.length; ci++) {
+          const ch = rawArgs.charCodeAt(ci);
+          if (quote) { if (ch === 92) { ci++; continue; } if (ch === quote) quote = 0; continue; }
+          if (ch === 34 || ch === 39) { quote = ch; continue; }
+          if (ch === 40 || ch === 91 || ch === 123) { depth++; continue; }
+          if (ch === 41 || ch === 93 || ch === 125) { if (depth > 0) depth--; continue; }
+          if (ch === 44 && depth === 0) { parts.push(rawArgs.slice(start, ci)); start = ci + 1; }
+        }
+        parts.push(rawArgs.slice(start));
+        return parts;
+      };
+      const PRINTF_FMT_IDX = new Map([['printf', 0], ['fprintf', 1], ['sprintf', 1], ['snprintf', 2]]);
+      let outR = '';
+      let posR = 0;
+      const callReR = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+      let cmR;
+      while ((cmR = callReR.exec(s)) !== null) {
+        const fn = cmR[1];
+        const voidIdxSet = externNonConstVoidParams.get(fn);
+        const fmtArgIdx = PRINTF_FMT_IDX.has(fn) ? PRINTF_FMT_IDX.get(fn) : -1;
+        if (!voidIdxSet && fmtArgIdx < 0) continue;
+        const openP = cmR.index + cmR[0].length - 1;
+        const closeP = matchParen(s, openP);
+        if (closeP < 0) continue;
+        const parts = splitCallArgs(s.slice(openP + 1, closeP));
+        let mod = false;
+        if (voidIdxSet) {
+          for (const idx of voidIdxSet) {
+            if (idx >= parts.length) continue;
+            const arg = parts[idx];
+            const am = /^(\s*)(?:(&\s*([A-Za-z_][A-Za-z0-9_]*))|([A-Za-z_][A-Za-z0-9_]*))(\s*)$/.exec(arg);
+            if (!am) continue;
+            const name = am[3] || am[4];
+            if (constVars.has(name) || globalConstVars.has(name)) {
+              parts[idx] = `${am[1]}(void *)${am[2] || am[4]}${am[5]}`;
+              mod = true;
+            }
+          }
+        }
+        if (fmtArgIdx >= 0 && fmtArgIdx < parts.length) {
+          const fmtRaw = parts[fmtArgIdx].trim();
+          if (fmtRaw.startsWith('"') && fmtRaw.endsWith('"') && fmtRaw.includes('%')) {
+            const fmtBody = fmtRaw.slice(1, -1);
+            let argCursor = fmtArgIdx + 1;
+            for (let fi = 0; fi < fmtBody.length; fi++) {
+              if (fmtBody[fi] !== '%') continue;
+              if (fi + 1 < fmtBody.length && fmtBody[fi + 1] === '%') { fi++; continue; }
+              fi++;
+              while (fi < fmtBody.length && /[-+ #0'.*0-9hljztL]/.test(fmtBody[fi])) {
+                if (fmtBody[fi] === '*') argCursor++;
+                fi++;
+              }
+              if (fi < fmtBody.length) {
+                if (fmtBody[fi] === 'p' && argCursor < parts.length) {
+                  const arg = parts[argCursor];
+                  const am = /^(\s*)(?:(&\s*([A-Za-z_][A-Za-z0-9_]*))|([A-Za-z_][A-Za-z0-9_]*))(\s*)$/.exec(arg);
+                  if (am) {
+                    const name = am[3] || am[4];
+                    if (am[2] || ((ptrOrArrVars.has(name) || globalNonConstArrs.has(name) || globalConstVars.has(name)) && !voidPtrVars.has(name))) {
+                      parts[argCursor] = `${am[1]}(void *)${am[2] || am[4]}${am[5]}`;
+                      mod = true;
+                    }
+                  }
+                }
+                argCursor++;
+              }
+            }
+          }
+        }
+        if (mod) {
+          outR += s.slice(posR, openP + 1) + parts.join(',') + ')';
+          posR = closeP + 1;
+          callReR.lastIndex = closeP + 1;
+        }
+      }
+      if (posR > 0) s = outR + s.slice(posR);
     }
     // Rewrite typed array accesses: `*(T *)((uintptr_t)&?arr + off)` -> `arr[...]`
     if (typedArrWidth.size > 0 && s.includes('*)(')) {
@@ -7024,6 +8021,72 @@ function cleanupReexecutableCasts(lines) {
     }
     return s === t ? line : setText(line, s);
   });
+
+  // Multi-line printf("%p\n", buf); (when a format string contains a literal newline splitting lines i and i+1)
+  for (let i = 0; i + 1 < out.length; i += 1) {
+    const t1 = getText(out[i]);
+    const t2 = getText(out[i + 1]);
+    if (!/\b(?:printf|fprintf|sprintf|snprintf)\s*\(/.test(t1) || t1.trim().endsWith(';')) continue;
+    if (!t1.includes('%p') || !t2.includes(')')) continue;
+    const { ptrOrArrVars, voidPtrVars } = scopeOfLine[i];
+    const combined = `${t1}\n${t2}`;
+    const m = /\b(printf|fprintf|sprintf|snprintf)\s*\(/.exec(combined);
+    if (!m) continue;
+    const fn = m[1];
+    const fmtArgIdx = fn === 'printf' ? 0 : (fn === 'snprintf' ? 2 : 1);
+    const openP = m.index + m[0].length - 1;
+    const closeP = matchParen(combined, openP);
+    if (closeP < 0) continue;
+    const rawArgs = combined.slice(openP + 1, closeP);
+    const parts = [];
+    let depth = 0, start = 0, quote = 0;
+    for (let ci = 0; ci < rawArgs.length; ci++) {
+      const ch = rawArgs.charCodeAt(ci);
+      if (quote) { if (ch === 92) { ci++; continue; } if (ch === quote) quote = 0; continue; }
+      if (ch === 34 || ch === 39) { quote = ch; continue; }
+      if (ch === 40 || ch === 91 || ch === 123) { depth++; continue; }
+      if (ch === 41 || ch === 93 || ch === 125) { if (depth > 0) depth--; continue; }
+      if (ch === 44 && depth === 0) { parts.push(rawArgs.slice(start, ci)); start = ci + 1; }
+    }
+    parts.push(rawArgs.slice(start));
+    if (fmtArgIdx >= parts.length) continue;
+    const fmtRaw = parts[fmtArgIdx].trim();
+    if (!fmtRaw.startsWith('"') || !fmtRaw.endsWith('"')) continue;
+    const fmtBody = fmtRaw.slice(1, -1);
+    let argCursor = fmtArgIdx + 1;
+    let mod = false;
+    for (let fi = 0; fi < fmtBody.length; fi++) {
+      if (fmtBody[fi] !== '%') continue;
+      if (fi + 1 < fmtBody.length && fmtBody[fi + 1] === '%') { fi++; continue; }
+      fi++;
+      while (fi < fmtBody.length && /[-+ #0'.*0-9hljztL]/.test(fmtBody[fi])) {
+        if (fmtBody[fi] === '*') argCursor++;
+        fi++;
+      }
+      if (fi < fmtBody.length) {
+        if (fmtBody[fi] === 'p' && argCursor < parts.length) {
+          const arg = parts[argCursor];
+          const am = /^(\s*)(?:(&\s*([A-Za-z_][A-Za-z0-9_]*))|([A-Za-z_][A-Za-z0-9_]*))(\s*)$/.exec(arg);
+          if (am) {
+            const name = am[3] || am[4];
+            if (am[2] || ((ptrOrArrVars.has(name) || globalNonConstArrs.has(name) || globalConstVars.has(name)) && !voidPtrVars.has(name))) {
+              parts[argCursor] = `${am[1]}(void *)${am[2] || am[4]}${am[5]}`;
+              mod = true;
+            }
+          }
+        }
+        argCursor++;
+      }
+    }
+    if (mod) {
+      const rebuilt = combined.slice(0, openP + 1) + parts.join(',') + combined.slice(closeP);
+      const splitIdx = rebuilt.indexOf('\n');
+      if (splitIdx >= 0) {
+        out[i] = setText(out[i], rebuilt.slice(0, splitIdx));
+        out[i + 1] = setText(out[i + 1], rebuilt.slice(splitIdx + 1));
+      }
+    }
+  }
 
   // Retype uint64 locals that exclusively hold FILE * (only when fopen/fdopen/tmpfile is present)
   if (hasFopenInLines) {
