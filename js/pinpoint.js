@@ -15,7 +15,6 @@
  * applied after the scan, so batching does not relax the caller's contract.
  */
 import {
-  pinpointField as legacyPinpointField,
   pinpointFunction as legacyPinpointFunction,
   pinpointLocation as legacyPinpointLocation,
   groupSites,
@@ -24,7 +23,6 @@ import {
   narrowedPriorCount,
   byRecallLane,
   bestVerdict,
-  rankAndDecideFieldCandidates,
   runFieldPinpointCore,
 } from './pinpoint/rank-core.js';
 import { withCxxSemanticPreference } from './analysis/query/cxx-semantic-preference.js';
@@ -902,48 +900,21 @@ export async function pinpointField(opts = {}) {
   const requestedLimit = resultLimit(opts.limit);
   const budgetTracker = new Map();
   const prepared = preparedOptions(opts, budgetTracker);
-  if (opts.useRankCorePipeline === true) {
-    const coreResult = await runFieldPinpointCore({ ...prepared, limit: 400 });
-    const preferred = opts.binaryContextPreference === true
-      ? withCxxSemanticPreference(opts.goal?.text, coreResult, opts.symbols, { policy: opts.cxxSemanticPolicy || 'object-context-v4', goal: opts.goal }) : coreResult;
-    const hydrated = hydrateShapeChangeSites({ ...preferred, candidates: preferred.candidates.slice(0, requestedLimit) }, opts);
-    return applyBudgetExceededMetadata(hydrated, budgetTracker);
-  }
-  /* The preserved implementation internally keeps at most 400 candidates.
-     Ask it to return that whole ranked set so the prior is not inferred from a
-     UI-truncated top-12 list. */
-  const raw = await legacyPinpointField({ ...prepared, limit: 400 });
-  if (!raw || !Array.isArray(raw.candidates) || !raw.candidates.length) {
-    return applyBudgetExceededMetadata(raw, budgetTracker);
-  }
-
-  /* ランキング核は js/pinpoint/rank-core.js へ一元化。
+  /* 唯一のランキング核（js/pinpoint/rank-core.js）を既定本番経路として実行。
      P4: field 経路でのみ trusted 2-group（metadata+structural）の likely を許可。 */
-  const decision = rankAndDecideFieldCandidates(raw.candidates, raw.universe, {
+  const coreResult = await runFieldPinpointCore({
+    ...prepared,
+    limit: 400,
     allowTrustedTwoGroup: true,
     calibration: opts.calibration,
     evidenceTable: opts.evidenceTable,
   });
-  const oldTopKey = raw.top && raw.top.key;
-  const newTopKey = decision.top && decision.top.key;
-
-  const result = {
-    ...raw,
-    verdict: decision.verdict,
-    top: decision.top || null,
-    runnerUp: decision.runnerUp || null,
-    margin: decision.margin,
-    marginRatio: decision.marginRatio,
-    missing: decision.missing,
-    candidates: decision.candidates,
-    priorCandidates: decision.priorCandidates,
-    priorStableAcrossVerification: decision.priorStableAcrossVerification,
-    hasUnverifiedNameRival: decision.hasUnverifiedNameRival,
-    unverifiedContenderCount: decision.unverifiedContenderCount,
-    changeSites: oldTopKey === newTopKey ? raw.changeSites : ((decision.top && (decision.top.changeSites || decision.top.sites)) || []),
-  };
+  if (!coreResult || !Array.isArray(coreResult.candidates) || !coreResult.candidates.length) {
+    return applyBudgetExceededMetadata(coreResult, budgetTracker);
+  }
   const preferred = opts.binaryContextPreference === true
-    ? withCxxSemanticPreference(opts.goal?.text, result, opts.symbols, { policy: opts.cxxSemanticPolicy || 'object-context-v4', goal: opts.goal }) : result;
+    ? withCxxSemanticPreference(opts.goal?.text, coreResult, opts.symbols, { policy: opts.cxxSemanticPolicy || 'object-context-v4', goal: opts.goal })
+    : coreResult;
   const hydrated = hydrateShapeChangeSites({ ...preferred, candidates: preferred.candidates.slice(0, requestedLimit) }, opts);
   return applyBudgetExceededMetadata(hydrated, budgetTracker);
 }
