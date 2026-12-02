@@ -11998,7 +11998,20 @@ static void analyze_sp_promotion(
           }
         }
         if (!is_fp_slot_insn) {
-          x29_read_non_save = true;
+          // Check for `add xD, x29, #imm` (soft frame-relative address escape, non-sub, non-flag).
+          if (fp_canon_ok && i > fp_setup_idx && sp_off[i] != kUnvisited &&
+              (w & 0x7F800000u) == 0x11000000u && ((w >> 5u) & 31u) == 29u &&
+              (w & 31u) < 29u && ((w >> 31u) & 1u) != 0u) {
+            const uint32_t sh = (w >> 22u) & 1u;
+            const int64_t esc_imm = static_cast<int64_t>(static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u));
+            const int64_t esc_off = fp_canon_off + esc_imm;
+            sp_escaped = true;
+            unpromoted_sp_access = true;
+            has_sp_add_escape = true;
+            if (esc_off < min_esc_canon_off) min_esc_canon_off = esc_off;
+          } else {
+            x29_read_non_save = true;
+          }
         }
       }
     }
@@ -15555,6 +15568,9 @@ HexStatus try_emit_arm64_general(
   rewrite_raw_ptr_offsets_in_body(tb, body_start_off, ctx, work_arena);
   simplify_idempotent_casts_in_body(tb, body_start_off, &sp_promo);
   dead_local_reg_store_elim(tb, body_start_off, body_start_line, work_arena);
+  fold_single_use_scratch_temps(tb, body_start_off, body_start_line, work_arena);
+  rewrite_raw_ptr_offsets_in_body(tb, body_start_off, ctx, work_arena);
+  simplify_idempotent_casts_in_body(tb, body_start_off, &sp_promo);
 
   // Post-structurize dead-local pruning: omit __hex_nzcv, unused __cc_K, unused xN/dN,
   // and redundant `= 0` / `= 0.0` initializers for scratch registers unconditionally overwritten in entry block.
