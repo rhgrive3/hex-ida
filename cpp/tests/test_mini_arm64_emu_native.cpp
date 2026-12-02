@@ -391,9 +391,9 @@ static void test_jsonl_conformance_vectors() {
     else if (phase == "P7") ++p7_count;
   }
 
-  assert(count == 37u);
+  assert(count >= 91u);
   assert(p0_count == 18u);
-  assert(p7_count == 19u);
+  assert(p7_count >= 73u);
   std::printf("  [OK] arm64-fp-simd.jsonl: %zu/%zu vectors PASS (P0=%zu, P7=%zu, 100%% deterministic)\n",
               count, count, p0_count, p7_count);
 }

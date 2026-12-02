@@ -19,10 +19,11 @@ const WASM_STACK_BASE = 0x00007fff0000f000n;
 const WASM_STACK_TOP = WASM_STACK_BASE + BigInt(WASM_STACK_SIZE);
 
 // V2 state layout offsets appended immediately after HexArm64EmuState (EMU_STATE_V1_SIZE = 0x1138)
-const WASM_V2_VEC_OFFSET = EMU_STATE_V1_SIZE;
-const WASM_V2_FPCR_OFFSET = EMU_STATE_V1_SIZE + 0x200;
-const WASM_V2_FPSR_OFFSET = EMU_STATE_V1_SIZE + 0x204;
-const WASM_V2_V_INIT_MASK_OFFSET = EMU_STATE_V1_SIZE + 0x208;
+const WASM_V2_BASE_OFFSET = 0x08;
+const WASM_V2_VEC_OFFSET = WASM_V2_BASE_OFFSET + EMU_STATE_V1_SIZE;
+const WASM_V2_FPCR_OFFSET = WASM_V2_VEC_OFFSET + 0x200;
+const WASM_V2_FPSR_OFFSET = WASM_V2_VEC_OFFSET + 0x204;
+const WASM_V2_V_INIT_MASK_OFFSET = WASM_V2_VEC_OFFSET + 0x208;
 
 const HEX_OK = 0;
 
@@ -222,10 +223,10 @@ function runVectorWasmV2(ex, vec) {
   const dv = new DataView(ex.memory.buffer);
   for (const [regStr, hexVal] of Object.entries(vec.init.x)) {
     const regIdx = Number(regStr);
-    dv.setBigUint64(statePtr + regIdx * 8, BigInt.asUintN(64, BigInt(hexVal)), true);
+    dv.setBigUint64(statePtr + WASM_V2_BASE_OFFSET + regIdx * 8, BigInt.asUintN(64, BigInt(hexVal)), true);
   }
-  dv.setBigUint64(statePtr + 0xf8, BigInt.asUintN(64, BigInt(vec.init.sp)), true);
-  dv.setUint32(statePtr + 0x108, Number.parseInt(vec.init.nzcv, 16) >>> 0, true);
+  dv.setBigUint64(statePtr + WASM_V2_BASE_OFFSET + 0xf8, BigInt.asUintN(64, BigInt(vec.init.sp)), true);
+  dv.setUint32(statePtr + WASM_V2_BASE_OFFSET + 0x108, Number.parseInt(vec.init.nzcv, 16) >>> 0, true);
 
   let vInitMask = 0;
   for (const [vregStr, hexVal] of Object.entries(vec.init.v)) {
@@ -246,7 +247,7 @@ function runVectorWasmV2(ex, vec) {
       `${vec.id}: init.mem address ${addrHex} outside WASM stack window`,
     );
     const off = Number(addr - WASM_STACK_BASE);
-    new Uint8Array(ex.memory.buffer, statePtr + WASM_STACK_OFFSET + off, bytes.length).set(bytes);
+    new Uint8Array(ex.memory.buffer, statePtr + WASM_V2_BASE_OFFSET + WASM_STACK_OFFSET + off, bytes.length).set(bytes);
   }
 
   const runSt = ex.hex_arm64_emu_run_v2(statePtr, codePtr, codeBytes.length);
@@ -254,16 +255,16 @@ function runVectorWasmV2(ex, vec) {
 
   const x = {};
   for (let i = 0; i < 31; i += 1) {
-    x[String(i)] = dvOut.getBigUint64(statePtr + i * 8, true);
+    x[String(i)] = dvOut.getBigUint64(statePtr + WASM_V2_BASE_OFFSET + i * 8, true);
   }
   const v = {};
   for (let i = 0; i < 32; i += 1) {
     const slice = new Uint8Array(ex.memory.buffer, statePtr + WASM_V2_VEC_OFFSET + i * 16, 16);
     v[String(i)] = vecBytesToHex128(slice);
   }
-  const sp = dvOut.getBigUint64(statePtr + 0xf8, true);
-  const nzcv = dvOut.getUint32(statePtr + 0x108, true);
-  const faultCode = dvOut.getUint32(statePtr + 0x114, true);
+  const sp = dvOut.getBigUint64(statePtr + WASM_V2_BASE_OFFSET + 0xf8, true);
+  const nzcv = dvOut.getUint32(statePtr + WASM_V2_BASE_OFFSET + 0x108, true);
+  const faultCode = dvOut.getUint32(statePtr + WASM_V2_BASE_OFFSET + 0x114, true);
   const fpcr = dvOut.getUint32(statePtr + WASM_V2_FPCR_OFFSET, true);
   const fpsr = dvOut.getUint32(statePtr + WASM_V2_FPSR_OFFSET, true);
   const fault = WASM_FAULT_NAME[faultCode] ?? `UNKNOWN_${faultCode}`;
@@ -274,7 +275,7 @@ function runVectorWasmV2(ex, vec) {
       const addr = BigInt(addrHex);
       const len = parseHexBytes(expBytesHex).length;
       const off = Number(addr - WASM_STACK_BASE);
-      const slice = new Uint8Array(ex.memory.buffer, statePtr + WASM_STACK_OFFSET + off, len).slice();
+      const slice = new Uint8Array(ex.memory.buffer, statePtr + WASM_V2_BASE_OFFSET + WASM_STACK_OFFSET + off, len).slice();
       memOut[addrHex] = bytesToHex(slice);
     }
   }

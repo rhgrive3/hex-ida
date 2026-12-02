@@ -1,5 +1,5 @@
 #include "hex_deobf.hpp"
-#include "analysis/arm64_softfloat.hpp"
+#include "arm64_softfloat.hpp"
 
 #include <limits.h>
 

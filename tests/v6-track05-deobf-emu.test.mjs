@@ -17,7 +17,7 @@ function buildAndLoadTrack5Wasm() {
   const sources = [
     'cpp/src/cfg/cff_unflatten.cpp',
     'cpp/src/decompiler/mba_simplifier.cpp',
-    'cpp/src/analysis/mini_arm64_emu.cpp',
+    'cpp/src/analysis/mini_arm64_emu.cpp', 'cpp/src/analysis/arm64_softfloat.cpp',
     'cpp/src/analysis/deobf_eval_arm64.cpp',
   ];
   const args = [
