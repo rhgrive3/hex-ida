@@ -822,30 +822,28 @@ function main() {
 
   if (opts.check) {
     if (!fs.existsSync(opts.out)) {
-      // Self-consistency determinism check across 2 fits
-      const second = fitEvidenceModel(records, corpusSha256, opts);
-      if (second.tableSha256 !== tableSha256 || second.contentSha256 !== contentSha256 || second.outputBody !== outputBody) {
-        process.stderr.write(
-          `[L8] FAIL: fit-evidence non-deterministic\n`
-          + `  run1 tableSha256=${tableSha256} contentSha256=${contentSha256}\n`
-          + `  run2 tableSha256=${second.tableSha256} contentSha256=${second.contentSha256}\n`
-        );
-        process.exitCode = 1;
-        return;
-      }
-      process.stdout.write(
-        `PASS: fit-evidence deterministic (tableSha256=${tableSha256}, contentSha256=${contentSha256}, corpusSha256=${corpusSha256})\n`
-      );
+      process.stderr.write(`[L8] FAIL: evidence table file not found: ${opts.out}\n`);
+      process.exitCode = 1;
       return;
     }
 
     const existingRaw = fs.readFileSync(opts.out, 'utf8');
-    const existingObj = JSON.parse(existingRaw);
+    let existingObj = null;
+    try {
+      existingObj = JSON.parse(existingRaw);
+    } catch (err) {
+      process.stderr.write(`[L8] FAIL: invalid JSON in ${opts.out}: ${err?.message || err}\n`);
+      process.exitCode = 1;
+      return;
+    }
+
     const recomputedContentSha = sha256Hex(canonicalJson(omitKeys(existingObj, ['contentSha256'])));
     const existingCanonical = canonicalJson(existingObj) + '\n';
+    const exactBytesMatch = existingRaw === formatted;
 
     if (
-      existingObj.corpusSha256 !== corpusSha256
+      !exactBytesMatch
+      || existingObj.corpusSha256 !== corpusSha256
       || existingObj.contentSha256 !== recomputedContentSha
       || existingObj.contentSha256 !== contentSha256
       || existingObj.tableSha256 !== tableSha256
@@ -853,6 +851,7 @@ function main() {
     ) {
       process.stderr.write(
         `[L8] FAIL: evidence table drift or hand-edit detected against ${opts.out}\n`
+        + `  exactBytesMatch:        ${exactBytesMatch}\n`
         + `  expected corpusSha256:  ${corpusSha256}\n`
         + `  actual   corpusSha256:  ${existingObj.corpusSha256}\n`
         + `  expected contentSha256: ${contentSha256}\n`
