@@ -1,8 +1,8 @@
 {
   "version": 1,
   "targetDir": "cpp/src",
-  "totalMutableGlobals": 135,
-  "totalFilesWithGlobals": 29,
+  "totalMutableGlobals": 136,
+  "totalFilesWithGlobals": 30,
   "files": {
     "cpp/src/analysis/arm64_program_scan.cpp": {
       "count": 4,
@@ -151,6 +151,12 @@
         "g_out_text_len",
         "g_out_linemap",
         "g_out_linemap_count"
+      ]
+    },
+    "cpp/src/decompiler/ir/ir_shadow.cpp": {
+      "count": 1,
+      "names": [
+        "g_ir_shadow_stats"
       ]
     },
     "cpp/src/decompiler/ir_optimizer.cpp": {
