@@ -5,6 +5,7 @@
  */
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
+import { tryEnsureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
 
 export const SCRATCH_CHUNK_MAX = 960 * 1024; // 960 KiB + 320 KiB out <= 1.5 MiB WASM scratch arena
 const OVERLAP = 256;
@@ -59,16 +60,7 @@ function getStandaloneHeapBase(ex) {
 }
 
 function ensureWasmMemory(memory, neededEnd) {
-  const curBytes = memory.buffer.byteLength;
-  if (neededEnd <= curBytes) return true;
-  const diff = neededEnd - curBytes;
-  const pages = Math.ceil(diff / 65536);
-  try {
-    memory.grow(pages);
-    return memory.buffer.byteLength >= neededEnd;
-  } catch {
-    return false;
-  }
+  return tryEnsureWasmMemoryCapacity(memory, neededEnd, 'wasm-x86-64-rmw-scanner');
 }
 
 function resolveWasmExports(opts, engineOpts, requiredFn, tag) {
