@@ -1234,6 +1234,12 @@ void run_post_ptr_cast_cleanup(
     AVec<StyleRec>& body,
     const StrSet& renamed_float_names);
 
+void run_post_alias_multi_ptr_cast(
+    StyleCtx& ctx,
+    const StyleRec& sig_rec,
+    const SigInfo& sig,
+    AVec<StyleRec>& body);
+
 void coalesce_const_mem_stores(
     StyleCtx& ctx,
     const SigInfo& sig,

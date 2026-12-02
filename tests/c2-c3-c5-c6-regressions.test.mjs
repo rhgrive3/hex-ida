@@ -811,3 +811,179 @@ test('r13/c3: memcmp/free/memset (void *) elision and negative safety guards (JS
   assert.match(code, /\(int32_t\)\s*u32_val/, 'cross-signedness (int32_t)u32_val must be preserved');
   assertCompilesC11(code, 'r13-libc-void-neg-guards');
 });
+
+test('r14/c3: Pass C strips redundant (size_t) on exact size_t args with float/non-pure guards (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    '#include <stdlib.h>',
+    '#include <string.h>',
+    '#include <stdio.h>',
+    'void *r14_pass_c(void *dst, const void *src, char *buf, uint32_t n, uint32_t len, uint32_t cap, double d)',
+    '{',
+    '    void *p = malloc((size_t)(n + 1));',
+    '    void *q = malloc((size_t)(n + d));',
+    '    memcpy(dst, src, (size_t)len);',
+    '    snprintf(buf, (size_t)cap, "%s", "ok");',
+    '    return p ? p : q;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r14-pass-c');
+  assert.doesNotMatch(code, /malloc\s*\(\s*\(size_t\)\s*\(\s*n\s*\+\s*1/, 'outermost (size_t)(n + 1) in malloc should be stripped');
+  assert.doesNotMatch(code, /memcpy\s*\([^;]*,\s*\(size_t\)\s*len\s*\)/, '(size_t)len in memcpy should be stripped');
+  assert.match(code, /malloc\s*\(\s*\(size_t\)\s*\(\s*n\s*\+\s*d\s*\)\s*\)/, '(size_t)(n + d) with double must be preserved');
+  assert.match(code, /snprintf\s*\(\s*buf\s*,\s*cap\s*,/, '(size_t)cap in snprintf arg 1 should be stripped');
+  assertCompilesC11(code, 'r14-pass-c');
+});
+
+test('r14/c3: Pass D strips (uint32_t) on ring-safe 32-bit stores and preserves upper-bit-sensitive ops (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef uint64_t uint64;',
+    'extern void sink_u64(uint64);',
+    'uint32_t r14_pass_d(uint32_t c, uint64 x64, uint64 y64, uint64 u64_arg, void *p0, void *p1)',
+    '{',
+    '    uint64 v = u64_arg + 1;',
+    '    uint64 w = u64_arg + 2;',
+    '    if (c == 1) {',
+    '        v = (uint32_t)(x64 + y64);',
+    '        *(uint32_t *)p0 = (uint32_t)v;',
+    '        *(uint32_t *)p1 = (uint32_t)v;',
+    '        v = (uint32_t)(v + 1);',
+    '        *(uint32_t *)p0 = (uint32_t)v;',
+    '        *(uint32_t *)p1 = (uint32_t)v;',
+    '        return (uint32_t)v;',
+    '    }',
+    '    if (c == 2) {',
+    '        w = (uint32_t)(x64 + y64);',
+    '        *(uint32_t *)p0 = (uint32_t)w;',
+    '        *(uint32_t *)p1 = (uint32_t)w;',
+    '        w = (uint32_t)(w >> 1);',
+    '        *(uint32_t *)p0 = (uint32_t)w;',
+    '        *(uint32_t *)p1 = (uint32_t)w;',
+    '        return (uint32_t)w;',
+    '    }',
+    '    sink_u64(v);',
+    '    sink_u64(w);',
+    '    return 0;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r14-pass-d');
+  assert.match(code, /v\s*=\s*x64\s*\+\s*y64\s*;/, 'ring-safe v = (uint32_t)(x64 + y64) should strip (uint32_t)');
+  assert.match(code, /w\s*=\s*\(uint32_t\)\s*\(\s*x64\s*\+\s*y64\s*\)\s*;/, 'w followed by >> 1 must preserve (uint32_t)');
+  assertCompilesC11(code, 'r14-pass-d');
+});
+
+test('r14/c3: Pass A promotes uint64 pointer locals to void * with bare-read guards (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    '#include <stdlib.h>',
+    '#include <string.h>',
+    'typedef uint64_t uint64;',
+    'uint64 r14_pass_a(void)',
+    '{',
+    '    uint64 q = (uintptr_t)malloc(16);',
+    '    uint64 r = (uintptr_t)malloc(16);',
+    '    memset((void *)q, 0, 16);',
+    '    free((void *)q);',
+    '    memset((void *)r, 0, 16);',
+    '    return r + 1;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r14-pass-a');
+  assert.match(code, /void\s+\*\s*q\s*=\s*malloc\s*\(\s*16\s*\)\s*;/, 'q used with void * calls should promote to void *');
+  assert.match(code, /memset\s*\(\s*q\s*,\s*0\s*,\s*16\s*\)\s*;/, 'promoted q should strip (void *) in memset(q, ...)');
+  assert.match(code, /free\s*\(\s*q\s*\)\s*;/, 'promoted q should strip (void *) in free(q)');
+  assert.match(code, /uint64\s+r\s*=\s*\(uintptr_t\)malloc\s*\(\s*16\s*\)\s*;/, 'r with arithmetic return r + 1 must not promote');
+  assertCompilesC11(code, 'r14-pass-a');
+});
+
+test('r14/c3: Pass B aliases multi-cast params to <x>_p<N> with delayed-write guards (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'void r14_pass_b(void *ctx, uint32_t c)',
+    '{',
+    '    uint8_t *local = 0;',
+    '    if (c) local = ctx;',
+    '    ((uint32_t *)ctx)[0] = 1;',
+    '    ((uint32_t *)ctx)[1] = 2;',
+    '    ((uint32_t *)local)[0] = 3;',
+    '    ((uint32_t *)local)[1] = 4;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r14-pass-b');
+  assert.match(code, /uint32_t\s+\*\s*ctx_p2\s*=\s*(?:\(uint32_t\s*\*\))?ctx\s*;/, 'stable param ctx should get uint32_t *ctx_p2 alias');
+  assert.match(code, /ctx_p2\[0\]\s*=\s*1\s*;/, 'ctx_p2[0] should replace ((uint32_t *)ctx)[0]');
+  assert.doesNotMatch(code, /local_p\d+/, 'conditionally written local must not be aliased');
+  assertCompilesC11(code, 'r14-pass-b');
+});
+
+test('r14/c3: Gate 2 edge-case guards (ptr+1 size_t, 0ULL proximity, inner-block array, multi-local Pass B, deref+1) (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    '#include <stdlib.h>',
+    'typedef uint64_t uint64;',
+    'extern void sink_u64(uint64);',
+    'void r14_gate2_guards(void *ctx, int *ptr, uint32_t cond, uint64 other_u64, uint32_t *out)',
+    '{',
+    '    uint64 a = (uintptr_t)malloc(16);',
+    '    uint64 b = (uintptr_t)malloc(16);',
+    '    void *m = malloc((size_t)((uintptr_t)ptr + 1));',
+    '    ((uint32_t *)ctx)[0] = *(uint32_t *)ctx + 1;',
+    '    out[0] = (uint32_t)sizeof(*(uint32_t *)ctx);',
+    '    if (a == 0ULL && other_u64 == 0ULL) {',
+    '        sink_u64(other_u64);',
+    '    }',
+    '    free((void *)a);',
+    '    free((void *)b);',
+    '    free(m);',
+    '    if (cond) {',
+    '        uint8_t inner_arr[16];',
+    '        ((uint32_t *)inner_arr)[0] = 1;',
+    '        ((uint32_t *)inner_arr)[1] = 2;',
+    '        out[1] = ((uint32_t *)inner_arr)[0];',
+    '    }',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r14-gate2-guards');
+  assert.match(code, /other_u64\s*==\s*0ULL/, 'unrelated other_u64 == 0ULL must not be rewritten to 0');
+  assert.doesNotMatch(code, /uint32_t\s*\*\s*inner_arr_p\d+\s*;[\s\S]*uint8_t\s+inner_arr/, 'inner-block array alias must never be hoisted before inner_arr decl');
+  assertCompilesC11(code, 'r14-gate2-guards');
+});
+
+test('r14/c3: Pass B after rewritePointers re-run does not corrupt uint32_t *x_p3 decl (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'int r14_pass_b_reexec_ptr(uint64_t x)',
+    '{',
+    '    *(uint32_t *)x = 1;',
+    '    int a = *(uint32_t *)x;',
+    '    int b = *(uint32_t *)x + 1;',
+    '    return a + b;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r14-pass-b-reexec-ptr');
+  assert.doesNotMatch(code, /\(uint32_t\s*\*\s*x_p\d+\)/, 'rewritePointers must never corrupt Pass B alias declaration');
+  assertCompilesC11(code, 'r14-pass-b-reexec-ptr');
+
+  const src2 = [
+    '#include <stdint.h>',
+    'int r14_pass_b_reexec_ptr_2sp(uint64_t x)',
+    '{',
+    '  *(uint32_t *)x = 1;',
+    '  int a = *(uint32_t *)x;',
+    '  int b = *(uint32_t *)x + 1;',
+    '  return a + b;',
+    '}',
+  ].join('\n');
+  const js2 = idaStyleText(src2, { _engine: 'js', reexecutable: true }).code;
+  const wasm2 = idaStyleText(src2, { _engine: 'wasm', reexecutable: true }).code;
+  assert.equal(wasm2, js2, 'r14-pass-b-reexec-ptr-2sp: WASM diverged from JS');
+  assert.doesNotMatch(wasm2, /\(uint32_t\s*\*\s*x_p\d+\)/, 'annotateNames must never corrupt Pass B alias declaration');
+  assertCompilesC11(wasm2, 'r14-pass-b-reexec-ptr-2sp');
+});

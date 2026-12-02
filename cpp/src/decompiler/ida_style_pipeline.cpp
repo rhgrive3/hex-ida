@@ -1889,6 +1889,10 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
         }
       }
     }
+    if (ctx.reexecutable() && !ctx.over_budget(body.len)) {
+      run_post_alias_multi_ptr_cast(ctx, sig_rec, sig, body);
+      if (ctx.check_oom()) return -HEX_ERR_OOM;
+    }
 
     // 9b. P5-3 NEON 0-clear / uniform-byte constant store coalescing & P5-1 final paren cleanup
     if (!ctx.over_budget(body.len)) {

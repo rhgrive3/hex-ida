@@ -1733,7 +1733,7 @@ SigInfo parse_signature(VolatileArena& a, Str code) {
 
 ParsedDecl parse_decl(Str code) {
   ParsedDecl out{};
-  if (code.n < 4u || code.p[code.n - 1u] != ';') return out;
+  if (code.n < 4u || code.p[code.n - 1u] != ';' || code.find_char('\n') >= 0) return out;
   uint32_t i = 0u;
   uint32_t qual_pos[16];
   uint32_t n_quals = 0u;
