@@ -653,7 +653,8 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
 
 let toastEl = null, toastTimer = 0;
 
-export function toast(text) {
+export function toast(text, { action = null, duration = null } = {}) {
+  if (toastEl && toastEl.isConnected === false) toastEl = null;
   if (!toastEl) {
     toastEl = el('div', 'toast');
     toastEl.setAttribute('role', 'status');
@@ -661,8 +662,19 @@ export function toast(text) {
     overlays().append(toastEl);
   }
   toastEl.textContent = text;
+  if (action) toastEl.classList?.add?.('has-action');
+  else toastEl.classList?.remove?.('has-action');
+  /* 「元に戻す」のような 1 つだけの操作。押したら消える。 */
+  if (action && typeof action.onClick === 'function') {
+    const b = button(action.label, 'toast-action', () => {
+      if (toastEl) { toastEl.remove(); toastEl = null; }
+      clearTimeout(toastTimer);
+      action.onClick();
+    });
+    toastEl.append(b);
+  }
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { if (toastEl) { toastEl.remove(); toastEl = null; } }, 1900);
+  toastTimer = setTimeout(() => { if (toastEl) { toastEl.remove(); toastEl = null; } }, duration ?? (action ? 5000 : 1900));
 }
 
 /** Keep technical exceptions in the console and return copy suitable for UI. */
