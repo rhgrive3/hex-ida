@@ -145,7 +145,7 @@ function localChatAnswer({ name, address, model, selection, reason = 'unreachabl
   }
   if (model) {
     const count = (model.instructions || []).length;
-    const blocks = (model.blocks || []).length;
+    const blocks = (model.basicBlocks || model.blocks || []).length;
     const calls = (model.instructions || []).filter((item) => /^bl(?:r|raa|rab|raaz|rabz)?$/i.test(item?.mnemonic || '')).length;
     const parts = [pick(`${count} 命令`, `${count} instructions`)];
     if (blocks > 1) parts.push(pick(`${blocks} ブロック`, `${blocks} blocks`));

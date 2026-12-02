@@ -12567,7 +12567,7 @@ static void detect_stack_canary_insns(
         const uint64_t page = (pc0 & ~0xFFFULL) + static_cast<uint64_t>(page_off);
         const uint64_t lo12 = static_cast<uint64_t>((w1 >> 10u) & 0xFFFu) * 8ULL;
         const uint64_t va = page + lo12;
-        if (g_rodata_ptr && va >= g_rodata_va && va < g_rodata_va + g_rodata_len) return false;
+        if (g_rodata_ptr && va >= g_rodata_va && (va - g_rodata_va) < static_cast<uint64_t>(g_rodata_len)) return false;
         *out_reg = rd1;
         *out_gid = va;
         *out_end = idx + 1u;
@@ -14464,11 +14464,18 @@ HexStatus try_emit_arm64_general(
     return HEX_ERR_UNSUPPORTED;
   }
   // In JS-parity mode, tiny 2-word `op; ret` stubs not matched by simple/IR emitters
-  // fall back to JS to preserve 0-diff parity (e.g. mov x0, x1; ret / add x0, x0, x9; ret).
+  // fall back to JS to preserve 0-diff parity (e.g. mov x0, x1; ret / add x0, x0, x9; ret),
+  // except 2-word Advanced SIMD three-same ADD stubs which arm64_fp_atomic_emit explicitly
+  // delegates here for full lane-wise SIMD emission (`__hex_vadd`).
+  const bool is_simd_vec_add_w0 =
+      (word_count == 2u) &&
+      ((words[0] & 0xBF20FC00u) == 0x0E208400u) &&
+      !(((words[0] >> 30u) & 1u) == 0u && ((words[0] >> 22u) & 3u) == 3u);
   if ((emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u &&
       (emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) == 0u &&
       word_count == 2u && words[1] == 0xD65F03C0u &&
-      (words[0] & 0x7FE0F000u) != 0x1AC02000u) {
+      (words[0] & 0x7FE0F000u) != 0x1AC02000u &&
+      !is_simd_vec_add_w0) {
     return HEX_ERR_UNSUPPORTED;
   }
   // Preserve exact JS lines/sourceMap parity on 5-word synthetic framed single-ALU stubs

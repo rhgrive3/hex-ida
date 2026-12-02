@@ -3111,16 +3111,7 @@ function splitBaseAndOffsetJs(addrExpr) {
   while (e.startsWith('(') && matchParen(e, 0) === e.length - 1) {
     e = e.slice(1, -1).trim();
   }
-  // Strip leading pointer/uintptr_t/byte-ptr casts
-  for (let g = 0; g < 3; g++) {
-    const cm = /^\(\s*(?:uintptr_t|intptr_t|uint64|uint64_t|unsigned\s+__int64|(?:const\s+)?(?:char|unsigned\s+char|uint8_t|uint8|_BYTE|void)\s*\*)\s*\)\s*/.exec(e);
-    if (!cm) break;
-    e = e.slice(cm[0].length).trim();
-    while (e.startsWith('(') && matchParen(e, 0) === e.length - 1) {
-      e = e.slice(1, -1).trim();
-    }
-  }
-  if (/^&?[A-Za-z_][A-Za-z0-9_]*$/.test(e)) return { base: e, off: 0 };
+  const BYTE_CAST_RE = /^\(\s*(?:uintptr_t|intptr_t|uint64|uint64_t|unsigned\s+__int64|(?:const\s+)?(?:char|unsigned\s+char|uint8_t|uint8|_BYTE|void)\s*\*)\s*\)\s*/;
   let depth = 0;
   let opPos = -1;
   let opCh = '+';
@@ -3133,14 +3124,26 @@ function splitBaseAndOffsetJs(addrExpr) {
       opCh = c;
     }
   }
-  if (opPos <= 0) return null;
+  if (opPos <= 0) {
+    let base = e;
+    for (let g = 0; g < 3; g++) {
+      const cm = BYTE_CAST_RE.exec(base);
+      if (!cm) break;
+      base = base.slice(cm[0].length).trim();
+      while (base.startsWith('(') && matchParen(base, 0) === base.length - 1) {
+        base = base.slice(1, -1).trim();
+      }
+    }
+    if (/^&?[A-Za-z_][A-Za-z0-9_]*$/.test(base)) return { base, off: 0, hadByteCast: false };
+    return null;
+  }
   const offVal = parseMemCopyOffsetLitJs(e.slice(opPos + 1).trim());
   if (offVal === null) return null;
   let base = e.slice(0, opPos).trim();
   while (base.startsWith('(') && matchParen(base, 0) === base.length - 1) base = base.slice(1, -1).trim();
   let hadByteCast = false;
   for (let g = 0; g < 3; g++) {
-    const cm = /^\(\s*(?:uintptr_t|intptr_t|uint64|uint64_t|unsigned\s+__int64|(?:const\s+)?(?:char|unsigned\s+char|uint8_t|uint8|_BYTE|void)\s*\*)\s*\)\s*/.exec(base);
+    const cm = BYTE_CAST_RE.exec(base);
     if (!cm) break;
     hadByteCast = true;
     base = base.slice(cm[0].length).trim();
@@ -3317,6 +3320,7 @@ function eliminatePostTidyDeadStores(body, activeParams, postDecls, overBudgetSt
 function coalesceContiguousMemCopiesJs(sig, body) {
   const varTypes = new Map();
   const paramSet = new Set();
+  const writtenParamSet = new Set();
   const arrayElemSizes = new Map();
   const localDeclSet = new Set();
   if (sig?.params) {
@@ -3334,11 +3338,18 @@ function coalesceContiguousMemCopiesJs(sig, body) {
       const esz = MEMCOPY_STORE_SIZES.get(am[1].trim());
       if (esz && parseInt(am[3], 10) > 0) arrayElemSizes.set(am[2], esz);
     }
-    if (r.kind !== 'decl') continue;
-    const d = parseDecl(c);
-    if (d) {
-      varTypes.set(d.name, d.type);
-      localDeclSet.add(d.name);
+    if (r.kind === 'decl') {
+      const d = parseDecl(c);
+      if (d) {
+        varTypes.set(d.name, d.type);
+        localDeclSet.add(d.name);
+      }
+      continue;
+    }
+    for (const pn of paramSet) {
+      if (!writtenParamSet.has(pn) && writesAnywhere(r.code, pn)) {
+        writtenParamSet.add(pn);
+      }
     }
   }
 
@@ -3392,8 +3403,10 @@ function coalesceContiguousMemCopiesJs(sig, body) {
           if (pt.endsWith('*')) {
             const w = MEMCOPY_STORE_SIZES.get(pt.slice(0, -1).trim());
             if (w) {
-              const bo = splitBaseAndOffsetJs(inner.slice(pcl + 1).trim());
-              if (bo && Math.abs(bo.off) <= Math.floor(0x7FFFFFFF / w)) {
+              const tail = inner.slice(pcl + 1).trim();
+              if (tail.startsWith('(') && matchParen(tail, 0) === tail.length - 1) return null;
+              const bo = splitBaseAndOffsetJs(tail);
+              if (bo && !bo.hadByteCast && Math.abs(bo.off) <= Math.floor(0x7FFFFFFF / w)) {
                 return { base: bo.base, byteOff: bo.off * w, width: w };
               }
             }
@@ -3439,6 +3452,7 @@ function coalesceContiguousMemCopiesJs(sig, body) {
   };
 
   const baseRoot = (b) => (b.startsWith('&') ? b.slice(1).trim() : b);
+  const isUnmodifiedParam = (b) => paramSet.has(b) && !writtenParamSet.has(b);
 
   const emitPtr = (base, off, isSrc) => {
     const btype = (varTypes.get(base) ?? '').trim();
@@ -3484,12 +3498,12 @@ function coalesceContiguousMemCopiesJs(sig, body) {
     } else if (baseRoot(dstBase) === baseRoot(srcBase)) {
       disjoint = false;
     } else if ((dk === 'local_arr' || dk === 'local_addr') &&
-               (sk === 'local_arr' || sk === 'local_addr' || sk === 'global_addr' || paramSet.has(srcBase))) {
+               (sk === 'local_arr' || sk === 'local_addr' || sk === 'global_addr' || isUnmodifiedParam(srcBase))) {
       disjoint = true;
     } else if ((sk === 'local_arr' || sk === 'local_addr') &&
-               (dk === 'global_addr' || paramSet.has(dstBase))) {
+               (dk === 'global_addr' || isUnmodifiedParam(dstBase))) {
       disjoint = true;
-    } else if (dk === 'global_addr' && sk === 'global_addr') {
+    } else if (dk === 'global_addr' && sk === 'global_addr' && minDst === 0 && minSrc === 0) {
       disjoint = true;
     }
     if (!disjoint) { run = []; return; }
@@ -3838,7 +3852,7 @@ function idaStyleCore(lines, options) {
       const r = body[i];
       if (r.removed || r.blank || !r.code.includes('&')) continue;
       const c = r.code.includes('&&') ? r.code.replace(/&&/g, '  ') : r.code;
-      for (const m of c.matchAll(/&\s*(?:\(\s*)?([A-Za-z_][A-Za-z0-9_]*)\b(?:\s*\))?(?!\s*[&=])/g)) addrTakenSet.add(m[1]);
+      for (const m of c.matchAll(/&[\s(]*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[&=])/g)) addrTakenSet.add(m[1]);
     }
   };
   refreshAddrTaken();
@@ -5273,7 +5287,7 @@ function idaStyleCore(lines, options) {
     for (const r of live()) {
       if (!r.code.includes('&')) continue;
       const c = r.code.includes('&&') ? r.code.replace(/&&/g, '  ') : r.code;
-      for (const m of c.matchAll(/&\s*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[&=])/g)) postAddrTakenSet.add(m[1]);
+      for (const m of c.matchAll(/&[\s(]*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[&=])/g)) postAddrTakenSet.add(m[1]);
     }
     const postAddrTaken = (name) => postAddrTakenSet.has(name);
     for (let pass = 0; pass < (body.length > 400 ? 2 : 3); pass++) {

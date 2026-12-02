@@ -680,11 +680,7 @@ void collect_addr_of_idents(VolatileArena& a, Str code, StrSet& out) {
       bool next_not_amp = (i + 1 >= code.n || code.p[i + 1] != '&');
       if (prev_ok && next_not_amp) {
         uint32_t j = i + 1;
-        while (j < code.n && is_ws(code.p[j])) ++j;
-        if (j < code.n && code.p[j] == '(') {
-          ++j;
-          while (j < code.n && is_ws(code.p[j])) ++j;
-        }
+        while (j < code.n && (is_ws(code.p[j]) || code.p[j] == '(')) ++j;
         if (j < code.n && is_ident_start(code.p[j])) {
           uint32_t start = j;
           while (j < code.n && is_ident_char(code.p[j])) ++j;

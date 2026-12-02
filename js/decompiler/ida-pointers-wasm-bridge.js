@@ -328,6 +328,6 @@ export function rewritePointersWasm(recs, options = null) {
     recordFallback(`ida_pointers_full:exception_${err?.name || 'error'}`);
     return undefined;
   } finally {
-    ex.hex_engine_scratch_reset();
+    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
   }
 }

@@ -44,3 +44,25 @@ jobs:
 
       - name: Run C++ native test suite
         run: npm run test:cpp-native
+
+  cpp-native-tests-sanitize:
+    name: Run C++20 native unit tests (ASan + UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install clang++
+        run: |
+          if ! command -v clang++ >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang
+          fi
+          clang++ --version
+
+      - name: Run C++ native test suite with ASan/UBSan
+        run: node scripts/run-cpp-native-tests.mjs --sanitize

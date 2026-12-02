@@ -2150,7 +2150,7 @@ function rewriteDwarfStructs(recs, options = {}) {
   const addrTaken = new Set();
   for (const idx of bodyIndices) {
     const code = recs[idx].code;
-    for (const m of code.matchAll(/&\s*([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+    for (const m of code.matchAll(/(?<!&)&(?!&)[\s(]*([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
       addrTaken.add(m[1]);
     }
   }
@@ -3029,7 +3029,7 @@ export function rewritePointers(recs, options = {}) {
   // Disqualify any candidate whose address is taken (`&X`)
   const disqualified = new Set();
   for (const [name] of candidates) {
-    const addrOfRe = varRe('addrOf', name, (e) => new RegExp(String.raw`&\s*${e}\b`));
+    const addrOfRe = varRe('addrOf', name, (e) => new RegExp(String.raw`(?<!&)&(?!&)[\s(]*${e}\b`));
     for (const idx of bodyIndices) {
       const c = recs[idx].code;
       if (c.includes('&') && c.includes(name) && addrOfRe.test(c)) {
@@ -5221,7 +5221,7 @@ function rewriteLibcArgsInLine(code, promoted, varTypes) {
 }
 
 function addrTakenSetCheck(recs, bodyIndices, name) {
-  const re = new RegExp(String.raw`&\s*${escapeRe(name)}\b`);
+  const re = new RegExp(String.raw`(?<!&)&(?!&)[\s(]*${escapeRe(name)}\b`);
   for (const idx of bodyIndices) {
     const c = recs[idx]?.code || '';
     if (c.includes('&') && c.includes(name) && re.test(c)) return true;
@@ -5503,7 +5503,7 @@ export function inferParamStructsOnLines(lines, options = {}) {
 
     // Collect all lines that modify X (assignments, compound assigns, ++/--)
     const anyModRe = new RegExp(`(?:^\\s*${escX}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)|(?:\\+\\+|--)\\s*${escX}\\b|\\b${escX}\\s*(?:\\+\\+|--))`);
-    const addrRe = new RegExp(`&\\s*${escX}\\b(?!\\s*\\[)`);
+    const addrRe = new RegExp(`(?<!&)&(?!&)[\\s(]*${escX}\\b(?!\\s*\\[)`);
     const modLines = [];
     if (lc.decl.init != null && !ZERO_INIT_RE.test(lc.decl.init.trim())) {
       modLines.push(lc.declIdx);
@@ -5552,7 +5552,7 @@ export function inferParamStructsOnLines(lines, options = {}) {
 
     if (cand.isParam) {
       const reassignRe = new RegExp(`^\\s*${escX}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)`);
-      const addrRe = new RegExp(`&\\s*${escX}\\b`);
+      const addrRe = new RegExp(`(?<!&)&(?!&)[\\s(]*${escX}\\b`);
       const incDecRe = new RegExp(`(?:\\+\\+|--)\\s*${escX}\\b|\\b${escX}\\s*(?:\\+\\+|--)`);
       let unsafe = false;
       for (let i = openIdx + 1; i < closeIdx; i++) {

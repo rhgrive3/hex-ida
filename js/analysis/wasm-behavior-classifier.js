@@ -3,6 +3,7 @@
  * Classifies ARM64 machine code into DRAIN / ACCUM / RATIO / CRYPTO / ACCESSOR categories
  * using shared bit-level instruction decoding and RMW+Clamp detection.
  */
+import { tryEnsureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import {
@@ -119,16 +120,7 @@ function getStandaloneHeapBase(ex) {
 }
 
 function ensureWasmMemory(memory, neededEnd) {
-  const curBytes = memory.buffer.byteLength;
-  if (neededEnd <= curBytes) return true;
-  const diff = neededEnd - curBytes;
-  const pages = Math.ceil(diff / 65536);
-  try {
-    memory.grow(pages);
-    return memory.buffer.byteLength >= neededEnd;
-  } catch {
-    return false;
-  }
+  return tryEnsureWasmMemoryCapacity(memory, neededEnd, 'wasm-behavior-classifier');
 }
 
 function runWasmClassifier(ex, u8, truncated) {
