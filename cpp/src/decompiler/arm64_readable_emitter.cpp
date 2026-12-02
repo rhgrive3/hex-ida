@@ -4217,6 +4217,44 @@ static bool parse_mergeable_local_decl(
   return true;
 }
 
+
+static bool parse_simple_var_copy(const char* line, uint32_t len,
+                                  uint32_t* ind, uint32_t* ls, uint32_t* ll,
+                                  uint32_t* rs, uint32_t* rl) {
+  uint32_t ts = 0u, tl = 0u;
+  trim_line(line, len, &ts, &tl);
+  if (tl < 5u || line[ts + tl - 1u] != ';') return false;
+  uint32_t p = ts;
+  if (!is_ident_start(line[p])) return false;
+  const uint32_t lhs_s = p;
+  while (p < ts + tl - 1u && is_ident_char(line[p])) ++p;
+  const uint32_t lhs_l = p - lhs_s;
+  while (p < ts + tl - 1u && is_space(line[p])) ++p;
+  if (p >= ts + tl - 1u || line[p] != '=' || (p + 1u < ts + tl - 1u && line[p + 1u] == '=')) return false;
+  ++p;
+  while (p < ts + tl - 1u && is_space(line[p])) ++p;
+  if (p >= ts + tl - 1u || !is_ident_start(line[p])) return false;
+  const uint32_t rhs_s = p;
+  while (p < ts + tl - 1u && is_ident_char(line[p])) ++p;
+  const uint32_t rhs_l = p - rhs_s;
+  while (p < ts + tl - 1u && is_space(line[p])) ++p;
+  if (p != ts + tl - 1u) return false;
+  *ind = ts; *ls = lhs_s; *ll = lhs_l; *rs = rhs_s; *rl = rhs_l;
+  return true;
+}
+
+static bool ident_in_slice(const char* s, uint32_t len, const char* id, uint32_t id_len) {
+  if (id_len == 0u || len < id_len) return false;
+  for (uint32_t k = 0u; k + id_len <= len; ++k) {
+    if (slice_equals_slices(s + k, id_len, id, id_len)) {
+      const bool lb = (k == 0u || !is_ident_char(s[k - 1u]));
+      const bool rb = (k + id_len == len || !is_ident_char(s[k + id_len]));
+      if (lb && rb) return true;
+    }
+  }
+  return false;
+}
+
 static bool compact_decls_and_trailing_continue(
     const char* src,
     uint32_t src_len,
@@ -4253,6 +4291,112 @@ static bool compact_decls_and_trailing_continue(
     }
 
 
+
+    // 2. Fold 4-line do-while parallel copy:
+    //    t1 = expr1; t2 = expr2; a = t1; b = t2; } while (... t2 ...);
+    if (i + 5u < nlines) {
+      uint32_t l1s = 0u, l1l = 0u, r1s = 0u, r1e = 0u;
+      uint32_t l2s = 0u, l2l = 0u, r2s = 0u, r2e = 0u;
+      uint32_t c1ind = 0u, a_s = 0u, a_l = 0u, ct1_s = 0u, ct1_l = 0u;
+      uint32_t c2ind = 0u, b_s = 0u, b_l = 0u, ct2_s = 0u, ct2_l = 0u;
+      const char* l2 = src + g_lines[i + 1u].start;
+      const uint32_t l2len = g_lines[i + 1u].len;
+      const char* l3 = src + g_lines[i + 2u].start;
+      const uint32_t l3len = g_lines[i + 2u].len;
+      const char* l4 = src + g_lines[i + 3u].start;
+      const uint32_t l4len = g_lines[i + 3u].len;
+      const char* l5 = src + g_lines[i + 4u].start;
+      const uint32_t l5len = g_lines[i + 4u].len;
+      const char* l6 = src + g_lines[i + 5u].start;
+      const uint32_t l6len = g_lines[i + 5u].len;
+      uint32_t l5ts = 0u, l5tl = 0u, l6ts = 0u, l6tl = 0u;
+      trim_line(l5, l5len, &l5ts, &l5tl);
+      trim_line(l6, l6len, &l6ts, &l6tl);
+      if (slice_equals(l5 + l5ts, l5tl, "}") &&
+          slice_starts_with(l6 + l6ts, l6tl, "while (") &&
+          parse_simple_assign(line, len, &l1s, &l1l, &r1s, &r1e) &&
+          parse_simple_assign(l2, l2len, &l2s, &l2l, &r2s, &r2e) &&
+          parse_simple_var_copy(l3, l3len, &c1ind, &a_s, &a_l, &ct1_s, &ct1_l) &&
+          parse_simple_var_copy(l4, l4len, &c2ind, &b_s, &b_l, &ct2_s, &ct2_l) &&
+          l1s == c1ind && l2s == c1ind && c2ind == c1ind &&
+          slice_equals_slices(line + l1s, l1l, l3 + ct1_s, ct1_l) &&
+          slice_equals_slices(l2 + l2s, l2l, l4 + ct2_s, ct2_l) &&
+          !slice_equals_slices(line + l1s, l1l, l3 + a_s, a_l) &&
+          !slice_equals_slices(l2 + l2s, l2l, l4 + b_s, b_l) &&
+          !slice_equals_slices(l3 + a_s, a_l, l4 + b_s, b_l) &&
+          !ident_in_slice(l2 + r2s, r2e - r2s, l3 + a_s, a_l) &&
+          !ident_in_slice(l2 + r2s, r2e - r2s, line + l1s, l1l) &&
+          !ident_in_slice(l6 + l6ts, l6tl, line + l1s, l1l) &&
+          is_pure_rhs(line, r1s, r1e) && is_pure_rhs(l2, r2s, r2e)) {
+        // Ensure t1 and t2 are not used anywhere after line i+5 except possibly `x = t1;` right after while!
+        bool t2_used_after = false;
+        bool t1_used_after = false;
+        for (uint32_t k = i + 6u; k < nlines; ++k) {
+          const char* kl = src + g_lines[k].start;
+          const uint32_t klen = g_lines[k].len;
+          if (ident_in_slice(kl, klen, l2 + l2s, l2l)) { t2_used_after = true; break; }
+          if (ident_in_slice(kl, klen, line + l1s, l1l)) { t1_used_after = true; }
+        }
+        // Only fold if t2 is never used after while, and t1 is either never used after while or only in next line `ret = t1;`
+        bool t1_ok = !t1_used_after;
+        if (t1_used_after && i + 6u < nlines) {
+          bool used_later = false;
+          for (uint32_t k = i + 7u; k < nlines; ++k) {
+            if (ident_in_slice(src + g_lines[k].start, g_lines[k].len, line + l1s, l1l)) {
+              used_later = true;
+              break;
+            }
+          }
+          if (!used_later) t1_ok = true;
+        }
+        if (!t2_used_after && t1_ok) {
+          any_changed = true;
+          emit_indent(out, c1ind);
+          out.write(l3 + a_s, a_l);
+          out.write_cstr(" = ");
+          out.write(line + r1s, r1e - r1s);
+          out.write_cstr(";\n");
+          emit_indent(out, c1ind);
+          out.write(l4 + b_s, b_l);
+          out.write_cstr(" = ");
+          out.write(l2 + r2s, r2e - r2s);
+          out.write_cstr(";\n");
+          out.write(l5, l5len);
+          out.put('\n');
+          // Emit while line replacing t2 -> b
+          for (uint32_t p = 0u; p < l6len; ) {
+            if (p + l2l <= l6len && slice_equals_slices(l6 + p, l2l, l2 + l2s, l2l) &&
+                (p == 0u || !is_ident_char(l6[p - 1u])) &&
+                (p + l2l == l6len || !is_ident_char(l6[p + l2l]))) {
+              out.write(l4 + b_s, b_l);
+              p += l2l;
+            } else {
+              out.put(l6[p++]);
+            }
+          }
+          if (g_lines[i + 5u].start + g_lines[i + 5u].len < src_len && src[g_lines[i + 5u].start + g_lines[i + 5u].len] == '\n') out.put('\n');
+          if (t1_used_after && i + 6u < nlines) {
+            const char* l7 = src + g_lines[i + 6u].start;
+            const uint32_t l7len = g_lines[i + 6u].len;
+            for (uint32_t p = 0u; p < l7len; ) {
+              if (p + l1l <= l7len && slice_equals_slices(l7 + p, l1l, line + l1s, l1l) &&
+                  (p == 0u || !is_ident_char(l7[p - 1u])) &&
+                  (p + l1l == l7len || !is_ident_char(l7[p + l1l]))) {
+                out.write(l3 + a_s, a_l);
+                p += l1l;
+              } else {
+                out.put(l7[p++]);
+              }
+            }
+            if (g_lines[i + 6u].start + g_lines[i + 6u].len < src_len && src[g_lines[i + 6u].start + g_lines[i + 6u].len] == '\n') out.put('\n');
+            i += 6u;
+          } else {
+            i += 5u;
+          }
+          continue;
+        }
+      }
+    }
 
     out.write(line, len);
     if (has_nl) out.put('\n');
