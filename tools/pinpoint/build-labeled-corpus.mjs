@@ -46,7 +46,7 @@ const HERE = path.dirname(THIS_FILE);
 const ROOT = path.resolve(HERE, '..', '..');
 
 export const CORPUS_SCHEMA_VERSION = 'pinpoint-labeled-corpus/v1';
-export const DEFAULT_STRATIFIED_SAMPLE = 1;
+export const DEFAULT_STRATIFIED_SAMPLE = 5;
 
 export const QUERY_KINDS = Object.freeze([
   'exact',
@@ -1055,6 +1055,10 @@ async function buildSingleTarget(target, options) {
         analyze: useVerify ? world.analyze : null,
         scanAccess: null,
         limit: 400,
+        legacySizeFits: false,
+        mapExactTierToAsked: false,
+        evidenceTable: null,
+        calibration: null,
       });
 
       const cands = Array.isArray(res?.candidates) ? res.candidates : [];
