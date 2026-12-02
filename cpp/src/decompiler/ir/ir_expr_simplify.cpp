@@ -1,0 +1,1802 @@
+#include "decompiler/ir/ir_expr_simplify.hpp"
+
+#include "hex_deobf.hpp"
+
+namespace hex::decompiler::ir {
+
+namespace {
+
+static inline uint64_t mask_width(uint64_t v, uint8_t width) {
+  if (width == 8u) return v & 0xFFULL;
+  if (width == 16u) return v & 0xFFFFULL;
+  if (width == 32u) return v & 0xFFFFFFFFULL;
+  return v;
+}
+
+static inline int64_t sext_width(uint64_t v, uint8_t width) {
+  if (width == 32u) {
+    return static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(v)));
+  }
+  if (width == 16u) {
+    return static_cast<int64_t>(static_cast<int16_t>(static_cast<uint16_t>(v)));
+  }
+  if (width == 8u) {
+    return static_cast<int64_t>(static_cast<int8_t>(static_cast<uint8_t>(v)));
+  }
+  return static_cast<int64_t>(v);
+}
+
+static inline uint64_t splitmix64(uint64_t& state) {
+  state += 0x9E3779B97F4A7C15ULL;
+  uint64_t z = state;
+  z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+  return z ^ (z >> 31u);
+}
+
+// Pure 64x64 -> high 64 bits unsigned multiply (zero compiler-rt / __uint128_t calls).
+static inline uint64_t mul64_hi_u(uint64_t a, uint64_t b) {
+  const uint64_t a_lo = a & 0xFFFFFFFFULL;
+  const uint64_t a_hi = a >> 32u;
+  const uint64_t b_lo = b & 0xFFFFFFFFULL;
+  const uint64_t b_hi = b >> 32u;
+
+  const uint64_t p0 = a_lo * b_lo;
+  const uint64_t p1 = a_lo * b_hi;
+  const uint64_t p2 = a_hi * b_lo;
+  const uint64_t p3 = a_hi * b_hi;
+
+  const uint64_t mid = (p0 >> 32u) + (p1 & 0xFFFFFFFFULL) + (p2 & 0xFFFFFFFFULL);
+  return p3 + (p1 >> 32u) + (p2 >> 32u) + (mid >> 32u);
+}
+
+// Pure 64x64 -> high 64 bits signed multiply.
+static inline int64_t mul64_hi_s(int64_t a, int64_t b) {
+  const uint64_t ua = static_cast<uint64_t>(a);
+  const uint64_t ub = static_cast<uint64_t>(b);
+  uint64_t hi = mul64_hi_u(ua, ub);
+  if (a < 0) hi -= ub;
+  if (b < 0) hi -= ua;
+  return static_cast<int64_t>(hi);
+}
+
+// Exact 128-bit by 64-bit unsigned division (hi < d required; returns quotient).
+// Pure 64-bit shift-and-subtract (0 libgcc / compiler-rt imports).
+static inline uint64_t div128_by_64_floor(uint64_t hi, uint64_t lo, uint64_t d, uint64_t* out_rem) {
+  if (d == 0ULL || hi >= d) {
+    if (out_rem) *out_rem = 0ULL;
+    return 0ULL;
+  }
+  uint64_t q = 0ULL;
+  uint64_t r = hi;
+  for (uint32_t i = 0u; i < 64u; ++i) {
+    const uint64_t carry = (r >> 63u);
+    r = (r << 1u) | (lo >> 63u);
+    lo <<= 1u;
+    q <<= 1u;
+    if (carry != 0ULL || r >= d) {
+      r -= d;
+      q |= 1ULL;
+    }
+  }
+  if (out_rem) *out_rem = r;
+  return q;
+}
+
+// Compute ceil(2^shift / d) for 1 <= shift <= 127, d > 0. Returns 0 if overflow (> UINT64_MAX).
+static inline uint64_t ceil_pow2_div(uint32_t shift, uint64_t d) {
+  if (d == 0ULL || shift == 0u || shift > 127u) return 0ULL;
+  uint64_t hi = 0ULL;
+  uint64_t lo = 0ULL;
+  if (shift < 64u) {
+    lo = 1ULL << shift;
+  } else {
+    hi = 1ULL << (shift - 64u);
+  }
+  // Subtract 1 from (hi, lo) to compute floor((2^shift - 1) / d) + 1.
+  if (lo == 0ULL) {
+    hi -= 1ULL;
+    lo = 0xFFFFFFFFFFFFFFFFULL;
+  } else {
+    lo -= 1ULL;
+  }
+  if (hi >= d) return 0ULL;  // Quotient would exceed 64 bits.
+  uint64_t rem = 0ULL;
+  const uint64_t q = div128_by_64_floor(hi, lo, d, &rem);
+  if (q == 0xFFFFFFFFFFFFFFFFULL) return 0ULL;
+  return q + 1ULL;
+}
+
+// Follow OP_COPY chains safely with a bounded step count to prevent cycles.
+static inline uint32_t resolve_copy(const IrInst* insts, uint32_t inst_count, uint32_t id) {
+  for (uint32_t step = 0u; step < 16u; ++step) {
+    if (id == kNoVal || id >= inst_count) return kNoVal;
+    const IrInst& ins = insts[id];
+    if (ins.op == OP_COPY && ins.src0 != kNoVal && ins.src0 < inst_count && ins.src0 != id) {
+      id = ins.src0;
+      continue;
+    }
+    break;
+  }
+  return id;
+}
+
+static inline bool get_const(const IrInst* insts, uint32_t inst_count, uint32_t id, uint64_t* out) {
+  id = resolve_copy(insts, inst_count, id);
+  if (id == kNoVal || id >= inst_count) return false;
+  if (insts[id].op != OP_CONST) return false;
+  *out = insts[id].imm;
+  return true;
+}
+
+static inline bool is_const_val(const IrInst* insts, uint32_t inst_count, uint32_t id, uint64_t expected, uint8_t width) {
+  uint64_t c = 0ULL;
+  if (!get_const(insts, inst_count, id, &c)) return false;
+  return mask_width(c, width) == mask_width(expected, width);
+}
+
+static inline uint32_t append_inst(IrInst* insts, uint32_t* io_count, uint32_t cap, const IrInst& tpl) {
+  if (!insts || !io_count || *io_count >= cap) return kNoVal;
+  const uint32_t idx = *io_count;
+  insts[idx] = tpl;
+  *io_count = idx + 1u;
+  return idx;
+}
+
+static inline IrInst make_blank_inst(IrOp op, uint8_t width, uint32_t block, uint64_t pc) {
+  IrInst ins{};
+  ins.op = op;
+  ins.width = width;
+  ins.subop = 0u;
+  ins.dead = 0u;
+  ins.block = block;
+  ins.slot = kNoVal;
+  ins.src0 = kNoVal;
+  ins.src1 = kNoVal;
+  ins.src2 = kNoVal;
+  ins.mem_token = kNoVal;
+  ins.imm = 0ULL;
+  ins.pc = pc;
+  ins.phi_off = 0u;
+  ins.phi_cnt = 0u;
+  ins.use_count = 0u;
+  ins.inlined = 0u;
+  ins.is_signed_hint = 0u;
+  ins.reg_class = REG_CLASS_GP;
+  ins.vec_subview = VEC_SUB_NONE;
+  ins.vec_arrangement = ARR_NONE;
+  ins.mem_bytes = 0u;
+  ins.mem_flags = IR_MEM_NONE;
+  ins.reserved = 0u;
+  ins.var_idx = -1;
+  return ins;
+}
+
+// -----------------------------------------------------------------------------
+// Magic Division Verification Helpers
+// -----------------------------------------------------------------------------
+
+static bool verify_udiv32_direct(uint64_t magic, uint32_t shift, uint64_t C) {
+  if (C < 2ULL || C > 0xFFFFFFFFULL || shift < 32u || shift > 63u) return false;
+  const uint32_t c32 = static_cast<uint32_t>(C);
+  const uint32_t boundaries[] = {
+      0u, 1u, 2u,
+      c32 - 1u, c32, c32 + 1u,
+      (c32 <= 0x7FFFFFFFu) ? (c32 * 2u - 1u) : 0xFFFFFFFEu,
+      (c32 <= 0x7FFFFFFFu) ? (c32 * 2u) : 0xFFFFFFFFu,
+      0x7FFFFFFEu, 0x7FFFFFFFu, 0x80000000u, 0x80000001u,
+      0xFFFFFFFEu, 0xFFFFFFFFu,
+  };
+  for (uint32_t x : boundaries) {
+    const uint64_t prod = static_cast<uint64_t>(x) * magic;
+    const uint32_t got = static_cast<uint32_t>(prod >> shift);
+    if (got != (x / c32)) return false;
+  }
+  uint64_t rng = 0x123456789ABCDEF0ULL ^ (magic * 0x9E3779B97F4A7C15ULL) ^ C;
+  for (uint32_t i = 0u; i < 64u; ++i) {
+    const uint32_t x = static_cast<uint32_t>(splitmix64(rng));
+    const uint64_t prod = static_cast<uint64_t>(x) * magic;
+    const uint32_t got = static_cast<uint32_t>(prod >> shift);
+    if (got != (x / c32)) return false;
+  }
+  return true;
+}
+
+static bool verify_udiv32_add_fixup(uint64_t magic, uint32_t post_shift, uint64_t C) {
+  if (C < 2ULL || C > 0xFFFFFFFFULL || post_shift > 31u) return false;
+  const uint32_t c32 = static_cast<uint32_t>(C);
+  const uint32_t boundaries[] = {
+      0u, 1u, 2u, c32 - 1u, c32, c32 + 1u,
+      0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFEu, 0xFFFFFFFFu,
+  };
+  for (uint32_t x : boundaries) {
+    const uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(x) * magic) >> 32u);
+    const uint32_t got = (t + ((x - t) >> 1u)) >> post_shift;
+    if (got != (x / c32)) return false;
+  }
+  uint64_t rng = 0xFEDCBA9876543210ULL ^ magic ^ C;
+  for (uint32_t i = 0u; i < 64u; ++i) {
+    const uint32_t x = static_cast<uint32_t>(splitmix64(rng));
+    const uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(x) * magic) >> 32u);
+    const uint32_t got = (t + ((x - t) >> 1u)) >> post_shift;
+    if (got != (x / c32)) return false;
+  }
+  return true;
+}
+
+static bool verify_udiv64_umulh(uint64_t magic, uint32_t post_shift, uint64_t C) {
+  if (C < 2ULL || post_shift > 63u) return false;
+  const uint64_t boundaries[] = {
+      0ULL, 1ULL, 2ULL,
+      C - 1ULL, C, (C < 0xFFFFFFFFFFFFFFFFULL) ? (C + 1ULL) : C,
+      0x7FFFFFFFFFFFFFFFULL, 0x8000000000000000ULL,
+      0xFFFFFFFFFFFFFFFEULL, 0xFFFFFFFFFFFFFFFFULL,
+  };
+  for (uint64_t x : boundaries) {
+    const uint64_t got = mul64_hi_u(x, magic) >> post_shift;
+    if (got != (x / C)) return false;
+  }
+  uint64_t rng = 0xCAFEBABE1337BEEFULL ^ magic ^ C;
+  for (uint32_t i = 0u; i < 64u; ++i) {
+    const uint64_t x = splitmix64(rng);
+    const uint64_t got = mul64_hi_u(x, magic) >> post_shift;
+    if (got != (x / C)) return false;
+  }
+  return true;
+}
+
+static bool verify_sdiv32(int64_t magic_s, uint32_t post_shift, bool add_x_fixup, uint64_t C) {
+  if (C < 2ULL || C > 0x7FFFFFFFULL || post_shift > 31u) return false;
+  const int32_t c32 = static_cast<int32_t>(C);
+  const int32_t boundaries[] = {
+      0, 1, -1, 2, -2,
+      c32 - 1, c32, c32 + 1,
+      -c32 - 1, -c32, -c32 + 1,
+      0x7FFFFFFE, 0x7FFFFFFF,
+      static_cast<int32_t>(0x80000000u),
+      static_cast<int32_t>(0x80000001u),
+  };
+  auto eval_one = [&](int32_t x) -> int32_t {
+    const int64_t prod = static_cast<int64_t>(x) * magic_s;
+    int32_t hi = static_cast<int32_t>(static_cast<uint64_t>(prod) >> 32u);
+    if (add_x_fixup) {
+      hi = static_cast<int32_t>(static_cast<uint32_t>(hi) + static_cast<uint32_t>(x));
+    }
+    const int32_t shifted = hi >> post_shift;
+    const uint32_t sign_bit = static_cast<uint32_t>(x) >> 31u;
+    return static_cast<int32_t>(static_cast<uint32_t>(shifted) + sign_bit);
+  };
+  for (int32_t x : boundaries) {
+    if (eval_one(x) != (x / c32)) return false;
+  }
+  uint64_t rng = 0x55AA55AA11223344ULL ^ static_cast<uint64_t>(magic_s) ^ C;
+  for (uint32_t i = 0u; i < 64u; ++i) {
+    const int32_t x = static_cast<int32_t>(static_cast<uint32_t>(splitmix64(rng)));
+    if (eval_one(x) != (x / c32)) return false;
+  }
+  return true;
+}
+
+static bool verify_sdiv64_smulh(int64_t magic_s, uint32_t post_shift, bool add_x_fixup, uint64_t C) {
+  if (C < 2ULL || C > 0x7FFFFFFFFFFFFFFFULL || post_shift > 63u) return false;
+  const int64_t c64 = static_cast<int64_t>(C);
+  const int64_t boundaries[] = {
+      0LL, 1LL, -1LL, 2LL, -2LL,
+      c64 - 1LL, c64, (c64 < 0x7FFFFFFFFFFFFFFFLL) ? (c64 + 1LL) : c64,
+      -c64, -c64 + 1LL,
+      0x7FFFFFFFFFFFFFFELL, 0x7FFFFFFFFFFFFFFFLL,
+      static_cast<int64_t>(0x8000000000000000ULL),
+      static_cast<int64_t>(0x8000000000000001ULL),
+  };
+  auto eval_one = [&](int64_t x) -> int64_t {
+    int64_t hi = mul64_hi_s(x, magic_s);
+    if (add_x_fixup) {
+      hi = static_cast<int64_t>(static_cast<uint64_t>(hi) + static_cast<uint64_t>(x));
+    }
+    const int64_t shifted = hi >> post_shift;
+    const uint64_t sign_bit = static_cast<uint64_t>(x) >> 63u;
+    return static_cast<int64_t>(static_cast<uint64_t>(shifted) + sign_bit);
+  };
+  for (int64_t x : boundaries) {
+    if (eval_one(x) != (x / c64)) return false;
+  }
+  uint64_t rng = 0xDEADBEEFCAFE1234ULL ^ static_cast<uint64_t>(magic_s) ^ C;
+  for (uint32_t i = 0u; i < 64u; ++i) {
+    const int64_t x = static_cast<int64_t>(splitmix64(rng));
+    if (eval_one(x) != (x / c64)) return false;
+  }
+  return true;
+}
+
+// Unwrap OP_ZEXT / OP_SEXT around a 32-bit value if present.
+static inline uint32_t unwrap_ext(
+    const IrInst* insts, uint32_t inst_count, uint32_t id, bool* was_sext, bool* was_zext) {
+  id = resolve_copy(insts, inst_count, id);
+  if (id == kNoVal || id >= inst_count) return kNoVal;
+  if (insts[id].op == OP_SEXT && insts[id].src0 != kNoVal) {
+    if (was_sext) *was_sext = true;
+    return resolve_copy(insts, inst_count, insts[id].src0);
+  }
+  if (insts[id].op == OP_ZEXT && insts[id].src0 != kNoVal) {
+    if (was_zext) *was_zext = true;
+    return resolve_copy(insts, inst_count, insts[id].src0);
+  }
+  return id;
+}
+
+// Match OP_MUL(x, M) or OP_MUL(M, x) where M is a constant.
+static bool match_mul_const(
+    const IrInst* insts, uint32_t inst_count, uint32_t id,
+    uint8_t required_subop, uint32_t* out_var, uint64_t* out_magic, uint8_t* out_width) {
+  id = resolve_copy(insts, inst_count, id);
+  if (id == kNoVal || id >= inst_count) return false;
+  const IrInst& ins = insts[id];
+  if (ins.op != OP_MUL || ins.subop != required_subop) return false;
+  uint64_t c = 0ULL;
+  if (get_const(insts, inst_count, ins.src1, &c)) {
+    *out_var = resolve_copy(insts, inst_count, ins.src0);
+    *out_magic = c;
+    if (out_width) *out_width = ins.width;
+    return (*out_var != kNoVal);
+  }
+  if (get_const(insts, inst_count, ins.src0, &c)) {
+    *out_var = resolve_copy(insts, inst_count, ins.src1);
+    *out_magic = c;
+    if (out_width) *out_width = ins.width;
+    return (*out_var != kNoVal);
+  }
+  return false;
+}
+
+// Match sign extraction: OP_LSR(v, 31/63) or OP_ASR(v, 31/63).
+static bool match_sign_shift(
+    const IrInst* insts, uint32_t inst_count, uint32_t id,
+    uint32_t* out_var, bool* out_is_asr, uint8_t* out_width) {
+  id = resolve_copy(insts, inst_count, id);
+  if (id == kNoVal || id >= inst_count) return false;
+  const IrInst& ins = insts[id];
+  if (ins.op != OP_LSR && ins.op != OP_ASR) return false;
+  uint64_t sh = 0ULL;
+  if (!get_const(insts, inst_count, ins.src1, &sh)) return false;
+  const uint64_t expected_sh = (ins.width == 32u) ? 31ULL : 63ULL;
+  if (sh != expected_sh) return false;
+  *out_var = resolve_copy(insts, inst_count, ins.src0);
+  *out_is_asr = (ins.op == OP_ASR);
+  if (out_width) *out_width = ins.width;
+  return (*out_var != kNoVal);
+}
+
+// Match shifted high-half of 32x32->64 multiply:
+//   OP_LSR(OP_MUL(x, M), total_shift)
+//   or OP_LSR(OP_LSR(OP_MUL(x, M), 32), s)
+//   or OP_ASR(OP_MUL(x, M), total_shift)
+static bool match_mul_shift_chain(
+    const IrInst* insts, uint32_t inst_count, uint32_t id,
+    uint32_t* out_var, uint64_t* out_magic, uint32_t* out_total_shift,
+    bool* out_is_asr, uint8_t* out_mul_subop) {
+  id = resolve_copy(insts, inst_count, id);
+  if (id == kNoVal || id >= inst_count) return false;
+  const IrInst& ins = insts[id];
+
+  // Direct UMULH / SMULH without post-shift (post_shift == 0)
+  if (ins.op == OP_MUL && (ins.subop == kMulSubopUmulh || ins.subop == kMulSubopSmulh)) {
+    uint32_t v = kNoVal;
+    uint64_t m = 0ULL;
+    if (match_mul_const(insts, inst_count, id, ins.subop, &v, &m, nullptr)) {
+      *out_var = v;
+      *out_magic = m;
+      *out_total_shift = 0u;
+      *out_is_asr = (ins.subop == kMulSubopSmulh);
+      *out_mul_subop = ins.subop;
+      return true;
+    }
+    return false;
+  }
+
+  if (ins.op != OP_LSR && ins.op != OP_ASR) return false;
+  uint64_t sh1 = 0ULL;
+  if (!get_const(insts, inst_count, ins.src1, &sh1) || sh1 > 63ULL) return false;
+
+  const uint32_t inner = resolve_copy(insts, inst_count, ins.src0);
+  if (inner == kNoVal || inner >= inst_count) return false;
+
+  // Case 1: inner is OP_MUL (normal 64-bit widened or UMULH/SMULH)
+  if (insts[inner].op == OP_MUL) {
+    uint32_t v = kNoVal;
+    uint64_t m = 0ULL;
+    if (match_mul_const(insts, inst_count, inner, insts[inner].subop, &v, &m, nullptr)) {
+      *out_var = v;
+      *out_magic = m;
+      *out_total_shift = static_cast<uint32_t>(sh1);
+      *out_is_asr = (ins.op == OP_ASR);
+      *out_mul_subop = insts[inner].subop;
+      return true;
+    }
+  }
+
+  // Case 2: two consecutive shifts: OP_LSR/ASR(OP_LSR/ASR(OP_MUL(x, M), 32), s)
+  if (insts[inner].op == OP_LSR || insts[inner].op == OP_ASR) {
+    uint64_t sh2 = 0ULL;
+    if (get_const(insts, inst_count, insts[inner].src1, &sh2) && sh2 == 32ULL) {
+      const uint32_t mul_id = resolve_copy(insts, inst_count, insts[inner].src0);
+      uint32_t v = kNoVal;
+      uint64_t m = 0ULL;
+      if (match_mul_const(insts, inst_count, mul_id, kMulSubopNormal, &v, &m, nullptr)) {
+        *out_var = v;
+        *out_magic = m;
+        *out_total_shift = static_cast<uint32_t>(sh1 + sh2);
+        *out_is_asr = (ins.op == OP_ASR || insts[inner].op == OP_ASR);
+        *out_mul_subop = kMulSubopNormal;
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// -----------------------------------------------------------------------------
+// MBA Sub-DAG Extraction & Materialization
+// -----------------------------------------------------------------------------
+
+static constexpr uint32_t kMbaMaxNodes = 64u;
+static constexpr uint32_t kMbaMaxVars = 3u;
+
+struct MbaExtractCtx {
+  const IrInst* insts;
+  uint32_t inst_count;
+  uint8_t width;
+  HexMbaNode nodes[kMbaMaxNodes];
+  uint32_t node_count;
+  uint32_t ir_to_mba_ir[kMbaMaxNodes];
+  uint32_t ir_to_mba_idx[kMbaMaxNodes];
+  uint32_t map_count;
+  uint32_t var_ir[kMbaMaxVars];
+  uint32_t var_count;
+  uint32_t op_nodes_extracted;
+  bool failed;
+};
+
+static uint32_t mba_find_mapped(const MbaExtractCtx& c, uint32_t ir_id) {
+  for (uint32_t i = 0u; i < c.map_count; ++i) {
+    if (c.ir_to_mba_ir[i] == ir_id) return c.ir_to_mba_idx[i];
+  }
+  return kNoVal;
+}
+
+static uint32_t mba_add_node(MbaExtractCtx& c, const HexMbaNode& n, uint32_t ir_id) {
+  if (c.node_count >= kMbaMaxNodes) {
+    c.failed = true;
+    return kNoVal;
+  }
+  const uint32_t idx = c.node_count++;
+  c.nodes[idx] = n;
+  if (ir_id != kNoVal && c.map_count < kMbaMaxNodes) {
+    c.ir_to_mba_ir[c.map_count] = ir_id;
+    c.ir_to_mba_idx[c.map_count] = idx;
+    c.map_count++;
+  }
+  return idx;
+}
+
+static uint32_t mba_get_or_add_var(MbaExtractCtx& c, uint32_t ir_id) {
+  for (uint32_t i = 0u; i < c.var_count; ++i) {
+    if (c.var_ir[i] == ir_id) {
+      HexMbaNode n{};
+      n.op = HEX_MBA_VAR;
+      n.lhs = i;
+      n.rhs = 0u;
+      n.flags = (c.width == 32u) ? HEX_MBA_FLAG_WIDTH32 : HEX_MBA_FLAG_WIDTH64;
+      n.imm = 0LL;
+      return mba_add_node(c, n, ir_id);
+    }
+  }
+  if (c.var_count >= kMbaMaxVars) {
+    c.failed = true;
+    return kNoVal;
+  }
+  const uint32_t vid = c.var_count++;
+  c.var_ir[vid] = ir_id;
+  HexMbaNode n{};
+  n.op = HEX_MBA_VAR;
+  n.lhs = vid;
+  n.rhs = 0u;
+  n.flags = (c.width == 32u) ? HEX_MBA_FLAG_WIDTH32 : HEX_MBA_FLAG_WIDTH64;
+  n.imm = 0LL;
+  return mba_add_node(c, n, ir_id);
+}
+
+static uint32_t mba_extract_rec(MbaExtractCtx& c, uint32_t ir_id, uint32_t depth) {
+  if (c.failed) return kNoVal;
+  ir_id = resolve_copy(c.insts, c.inst_count, ir_id);
+  if (ir_id == kNoVal || ir_id >= c.inst_count) {
+    c.failed = true;
+    return kNoVal;
+  }
+  const uint32_t existing = mba_find_mapped(c, ir_id);
+  if (existing != kNoVal) return existing;
+
+  const IrInst& ins = c.insts[ir_id];
+  const uint32_t flags = (c.width == 32u) ? HEX_MBA_FLAG_WIDTH32 : HEX_MBA_FLAG_WIDTH64;
+
+  if (ins.op == OP_CONST) {
+    HexMbaNode n{};
+    n.op = HEX_MBA_CONST;
+    n.lhs = 0u;
+    n.rhs = 0u;
+    n.flags = flags;
+    n.imm = static_cast<int64_t>(mask_width(ins.imm, c.width));
+    return mba_add_node(c, n, ir_id);
+  }
+
+  // Stop recursion at depth limit, width mismatch, or non-MBA ops -> treat as leaf variable.
+  if (depth >= 8u || ins.width != c.width) {
+    return mba_get_or_add_var(c, ir_id);
+  }
+
+  switch (ins.op) {
+    case OP_ADD:
+    case OP_SUB:
+    case OP_AND:
+    case OP_OR:
+    case OP_XOR: {
+      const uint32_t l = mba_extract_rec(c, ins.src0, depth + 1u);
+      const uint32_t r = mba_extract_rec(c, ins.src1, depth + 1u);
+      if (c.failed) return kNoVal;
+      HexMbaNode n{};
+      switch (ins.op) {
+        case OP_ADD: n.op = HEX_MBA_ADD; break;
+        case OP_SUB: n.op = HEX_MBA_SUB; break;
+        case OP_AND: n.op = HEX_MBA_AND; break;
+        case OP_OR:  n.op = HEX_MBA_OR;  break;
+        case OP_XOR: n.op = HEX_MBA_XOR; break;
+        default: break;
+      }
+      n.lhs = l;
+      n.rhs = r;
+      n.flags = flags;
+      n.imm = 0LL;
+      c.op_nodes_extracted++;
+      return mba_add_node(c, n, ir_id);
+    }
+    case OP_NEG:
+    case OP_NOT: {
+      const uint32_t l = mba_extract_rec(c, ins.src0, depth + 1u);
+      if (c.failed) return kNoVal;
+      HexMbaNode n{};
+      n.op = (ins.op == OP_NEG) ? HEX_MBA_NEG : HEX_MBA_NOT;
+      n.lhs = l;
+      n.rhs = 0u;
+      n.flags = flags;
+      n.imm = 0LL;
+      c.op_nodes_extracted++;
+      return mba_add_node(c, n, ir_id);
+    }
+    case OP_MUL: {
+      if (ins.subop != kMulSubopNormal) return mba_get_or_add_var(c, ir_id);
+      uint64_t k = 0ULL;
+      uint32_t v = kNoVal;
+      if (get_const(c.insts, c.inst_count, ins.src1, &k)) {
+        v = ins.src0;
+      } else if (get_const(c.insts, c.inst_count, ins.src0, &k)) {
+        v = ins.src1;
+      } else {
+        return mba_get_or_add_var(c, ir_id);
+      }
+      const uint32_t l = mba_extract_rec(c, v, depth + 1u);
+      if (c.failed) return kNoVal;
+      HexMbaNode n{};
+      n.op = HEX_MBA_MUL_CONST;
+      n.lhs = l;
+      n.rhs = 0u;
+      n.flags = flags;
+      n.imm = static_cast<int64_t>(mask_width(k, c.width));
+      c.op_nodes_extracted++;
+      return mba_add_node(c, n, ir_id);
+    }
+    case OP_SHL: {
+      // Treat x << k (small constant shift) as x * (1 << k) for MBA (e.g. 2*(x&y) encoded as (x&y)<<1).
+      uint64_t sh = 0ULL;
+      if (get_const(c.insts, c.inst_count, ins.src1, &sh) && sh > 0ULL && sh < c.width) {
+        const uint32_t l = mba_extract_rec(c, ins.src0, depth + 1u);
+        if (c.failed) return kNoVal;
+        HexMbaNode n{};
+        n.op = HEX_MBA_MUL_CONST;
+        n.lhs = l;
+        n.rhs = 0u;
+        n.flags = flags;
+        n.imm = static_cast<int64_t>(1ULL << sh);
+        c.op_nodes_extracted++;
+        return mba_add_node(c, n, ir_id);
+      }
+      return mba_get_or_add_var(c, ir_id);
+    }
+    default:
+      return mba_get_or_add_var(c, ir_id);
+  }
+}
+
+static uint32_t mba_materialize_rec(
+    const HexMbaNode* nodes, uint32_t node_count, uint32_t idx,
+    const uint32_t var_ir[kMbaMaxVars], uint32_t var_count,
+    uint8_t width, uint32_t block, uint64_t pc,
+    IrInst* insts, uint32_t* io_count, uint32_t inst_cap,
+    uint32_t memo[kMbaMaxNodes], bool& oom) {
+  if (oom || idx >= node_count) {
+    oom = true;
+    return kNoVal;
+  }
+  if (memo[idx] != kNoVal) return memo[idx];
+
+  const HexMbaNode& n = nodes[idx];
+  uint32_t res = kNoVal;
+  switch (n.op) {
+    case HEX_MBA_VAR: {
+      if (n.lhs >= var_count) {
+        oom = true;
+        return kNoVal;
+      }
+      res = var_ir[n.lhs];
+      break;
+    }
+    case HEX_MBA_CONST: {
+      IrInst ci = make_blank_inst(OP_CONST, width, block, pc);
+      ci.imm = mask_width(static_cast<uint64_t>(n.imm), width);
+      res = append_inst(insts, io_count, inst_cap, ci);
+      break;
+    }
+    case HEX_MBA_NEG:
+    case HEX_MBA_NOT: {
+      const uint32_t l = mba_materialize_rec(
+          nodes, node_count, n.lhs, var_ir, var_count, width, block, pc, insts, io_count, inst_cap, memo, oom);
+      if (oom) return kNoVal;
+      IrInst ui = make_blank_inst(n.op == HEX_MBA_NEG ? OP_NEG : OP_NOT, width, block, pc);
+      ui.src0 = l;
+      res = append_inst(insts, io_count, inst_cap, ui);
+      break;
+    }
+    case HEX_MBA_MUL_CONST: {
+      const uint32_t l = mba_materialize_rec(
+          nodes, node_count, n.lhs, var_ir, var_count, width, block, pc, insts, io_count, inst_cap, memo, oom);
+      if (oom) return kNoVal;
+      IrInst ci = make_blank_inst(OP_CONST, width, block, pc);
+      ci.imm = mask_width(static_cast<uint64_t>(n.imm), width);
+      const uint32_t c_id = append_inst(insts, io_count, inst_cap, ci);
+      if (c_id == kNoVal) {
+        oom = true;
+        return kNoVal;
+      }
+      IrInst mi = make_blank_inst(OP_MUL, width, block, pc);
+      mi.src0 = l;
+      mi.src1 = c_id;
+      res = append_inst(insts, io_count, inst_cap, mi);
+      break;
+    }
+    case HEX_MBA_ADD:
+    case HEX_MBA_SUB:
+    case HEX_MBA_AND:
+    case HEX_MBA_OR:
+    case HEX_MBA_XOR: {
+      const uint32_t l = mba_materialize_rec(
+          nodes, node_count, n.lhs, var_ir, var_count, width, block, pc, insts, io_count, inst_cap, memo, oom);
+      const uint32_t r = mba_materialize_rec(
+          nodes, node_count, n.rhs, var_ir, var_count, width, block, pc, insts, io_count, inst_cap, memo, oom);
+      if (oom) return kNoVal;
+      IrOp iop = OP_ADD;
+      if (n.op == HEX_MBA_SUB) iop = OP_SUB;
+      else if (n.op == HEX_MBA_AND) iop = OP_AND;
+      else if (n.op == HEX_MBA_OR) iop = OP_OR;
+      else if (n.op == HEX_MBA_XOR) iop = OP_XOR;
+      IrInst bi = make_blank_inst(iop, width, block, pc);
+      bi.src0 = l;
+      bi.src1 = r;
+      res = append_inst(insts, io_count, inst_cap, bi);
+      break;
+    }
+    default:
+      oom = true;
+      return kNoVal;
+  }
+
+  if (res == kNoVal) {
+    oom = true;
+    return kNoVal;
+  }
+  memo[idx] = res;
+  return res;
+}
+
+// -----------------------------------------------------------------------------
+// Pointer Arithmetic Helpers
+// -----------------------------------------------------------------------------
+
+static bool extract_scaled_term(
+    const IrInst* insts, uint32_t inst_count, uint32_t term_id,
+    uint32_t* out_idx, uint64_t* out_scale, bool* out_idx_signed) {
+  term_id = resolve_copy(insts, inst_count, term_id);
+  if (term_id == kNoVal || term_id >= inst_count) return false;
+  const IrInst& t = insts[term_id];
+
+  if (t.op == OP_SHL) {
+    uint64_t sh = 0ULL;
+    if (get_const(insts, inst_count, t.src1, &sh) && sh >= 1ULL && sh <= 12ULL) {
+      bool was_sext = false;
+      bool was_zext = false;
+      const uint32_t idx = unwrap_ext(insts, inst_count, t.src0, &was_sext, &was_zext);
+      if (idx != kNoVal) {
+        *out_idx = idx;
+        *out_scale = 1ULL << sh;
+        *out_idx_signed = was_sext;
+        return true;
+      }
+    }
+  } else if (t.op == OP_MUL && t.subop == kMulSubopNormal) {
+    uint64_t scale = 0ULL;
+    uint32_t raw_idx = kNoVal;
+    if (get_const(insts, inst_count, t.src1, &scale) && scale >= 2ULL && scale <= 65536ULL) {
+      raw_idx = t.src0;
+    } else if (get_const(insts, inst_count, t.src0, &scale) && scale >= 2ULL && scale <= 65536ULL) {
+      raw_idx = t.src1;
+    }
+    if (raw_idx != kNoVal) {
+      bool was_sext = false;
+      bool was_zext = false;
+      const uint32_t idx = unwrap_ext(insts, inst_count, raw_idx, &was_sext, &was_zext);
+      if (idx != kNoVal) {
+        *out_idx = idx;
+        *out_scale = scale;
+        *out_idx_signed = was_sext;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+// =============================================================================
+// Public API Implementations
+// =============================================================================
+
+const char* cmp_op_token(CmpOp op) {
+  switch (op) {
+    case CMP_EQ:  return "==";
+    case CMP_NE:  return "!=";
+    case CMP_ULT:
+    case CMP_SLT: return "<";
+    case CMP_ULE:
+    case CMP_SLE: return "<=";
+    case CMP_UGT:
+    case CMP_SGT: return ">";
+    case CMP_UGE:
+    case CMP_SGE: return ">=";
+    default:      return nullptr;
+  }
+}
+
+CmpOp invert_cmp_op(CmpOp op) {
+  switch (op) {
+    case CMP_EQ:           return CMP_NE;
+    case CMP_NE:           return CMP_EQ;
+    case CMP_ULT:          return CMP_UGE;
+    case CMP_UGE:          return CMP_ULT;
+    case CMP_ULE:          return CMP_UGT;
+    case CMP_UGT:          return CMP_ULE;
+    case CMP_SLT:          return CMP_SGE;
+    case CMP_SGE:          return CMP_SLT;
+    case CMP_SLE:          return CMP_SGT;
+    case CMP_SGT:          return CMP_SLE;
+    case CMP_TST_EQ_ZERO:  return CMP_TST_NE_ZERO;
+    case CMP_TST_NE_ZERO:  return CMP_TST_EQ_ZERO;
+    case CMP_TST_LT_ZERO:  return CMP_TST_GE_ZERO;
+    case CMP_TST_GE_ZERO:  return CMP_TST_LT_ZERO;
+    case CMP_TST_GT_ZERO:  return CMP_TST_LE_ZERO;
+    case CMP_TST_LE_ZERO:  return CMP_TST_GT_ZERO;
+    case CMP_ADD_EQ_ZERO:  return CMP_ADD_NE_ZERO;
+    case CMP_ADD_NE_ZERO:  return CMP_ADD_EQ_ZERO;
+    case CMP_ADD_CARRY:    return CMP_ADD_NOCARRY;
+    case CMP_ADD_NOCARRY:  return CMP_ADD_CARRY;
+    case CMP_ADD_LT_ZERO:  return CMP_ADD_GE_ZERO;
+    case CMP_ADD_GE_ZERO:  return CMP_ADD_LT_ZERO;
+    case CMP_SUB_LT_ZERO:  return CMP_SUB_GE_ZERO;
+    case CMP_SUB_GE_ZERO:  return CMP_SUB_LT_ZERO;
+    case CMP_ALWAYS_TRUE:  return CMP_ALWAYS_FALSE;
+    case CMP_ALWAYS_FALSE: return CMP_ALWAYS_TRUE;
+    default:               return CMP_NONE;
+  }
+}
+
+bool fold_nzcv_comparison(
+    const IrInst* insts,
+    uint32_t inst_count,
+    uint32_t flag_inst,
+    uint8_t cond,
+    FoldedCmp* out) {
+  if (!insts || !out || flag_inst == kNoVal || flag_inst >= inst_count) return false;
+  *out = FoldedCmp{};
+  const uint8_t c = cond & 0xFu;
+  out->orig_cond = c;
+  out->flag_inst = flag_inst;
+
+  if (c == 0xEu || c == 0xFu) {
+    out->op = CMP_ALWAYS_TRUE;
+    out->is_const = 1u;
+    out->const_val = 1u;
+    out->width = insts[flag_inst].width;
+    return true;
+  }
+
+  const IrInst& fl = insts[flag_inst];
+  if (fl.op != OP_FLAG_SUB && fl.op != OP_FLAG_ADD && fl.op != OP_FLAG_TST && fl.op != OP_FP_CMP) {
+    return false;
+  }
+
+  const uint8_t w = (fl.width == 32u) ? 32u : 64u;
+  const uint32_t lhs = resolve_copy(insts, inst_count, fl.src0);
+  const uint32_t rhs = resolve_copy(insts, inst_count, fl.src1);
+  if (lhs == kNoVal || rhs == kNoVal) return false;
+
+  out->width = w;
+  out->lhs = lhs;
+  out->rhs = rhs;
+
+  // Constant evaluation when both operands are known constants (integer flags).
+  uint64_t ca = 0ULL;
+  uint64_t cb = 0ULL;
+  const bool both_const =
+      (fl.op != OP_FP_CMP) && get_const(insts, inst_count, lhs, &ca) && get_const(insts, inst_count, rhs, &cb);
+
+  if (fl.op == OP_FLAG_SUB || fl.op == OP_FP_CMP) {
+    if (both_const) {
+      const uint64_t ua = mask_width(ca, w);
+      const uint64_t ub = mask_width(cb, w);
+      const int64_t sa = sext_width(ua, w);
+      const int64_t sb = sext_width(ub, w);
+      const uint64_t diff = mask_width(ua - ub, w);
+      const bool neg = (w == 32u) ? ((diff & 0x80000000ULL) != 0ULL) : ((diff & (1ULL << 63u)) != 0ULL);
+      bool res = false;
+      bool valid = true;
+      switch (c) {
+        case 0x0u: res = (ua == ub); break;
+        case 0x1u: res = (ua != ub); break;
+        case 0x2u: res = (ua >= ub); break;
+        case 0x3u: res = (ua < ub); break;
+        case 0x4u: res = neg; break;
+        case 0x5u: res = !neg; break;
+        case 0x8u: res = (ua > ub); break;
+        case 0x9u: res = (ua <= ub); break;
+        case 0xAu: res = (sa >= sb); break;
+        case 0xBu: res = (sa < sb); break;
+        case 0xCu: res = (sa > sb); break;
+        case 0xDu: res = (sa <= sb); break;
+        default: valid = false; break;
+      }
+      if (valid) {
+        out->op = res ? CMP_ALWAYS_TRUE : CMP_ALWAYS_FALSE;
+        out->is_const = 1u;
+        out->const_val = res ? 1u : 0u;
+        out->is_signed = (c == 0xAu || c == 0xBu || c == 0xCu || c == 0xDu) ? 1u : 0u;
+        return true;
+      }
+    }
+
+    switch (c) {
+      case 0x0u: out->op = CMP_EQ;  out->is_signed = 0u; return true;
+      case 0x1u: out->op = CMP_NE;  out->is_signed = 0u; return true;
+      case 0x2u: out->op = CMP_UGE; out->is_signed = 0u; return true;
+      case 0x3u: out->op = CMP_ULT; out->is_signed = 0u; return true;
+      case 0x4u: out->op = CMP_SUB_LT_ZERO; out->is_signed = 1u; return true;
+      case 0x5u: out->op = CMP_SUB_GE_ZERO; out->is_signed = 1u; return true;
+      case 0x8u: out->op = CMP_UGT; out->is_signed = 0u; return true;
+      case 0x9u: out->op = CMP_ULE; out->is_signed = 0u; return true;
+      case 0xAu: out->op = CMP_SGE; out->is_signed = 1u; return true;
+      case 0xBu: out->op = CMP_SLT; out->is_signed = 1u; return true;
+      case 0xCu: out->op = CMP_SGT; out->is_signed = 1u; return true;
+      case 0xDu: out->op = CMP_SLE; out->is_signed = 1u; return true;
+      default: return false;
+    }
+  }
+
+  if (fl.op == OP_FLAG_ADD) {
+    const bool rhs_zero = is_const_val(insts, inst_count, rhs, 0ULL, w);
+    if (both_const) {
+      const uint64_t ua = mask_width(ca, w);
+      const uint64_t ub = mask_width(cb, w);
+      const uint64_t sum = mask_width(ua + ub, w);
+      const int64_t sa = sext_width(ua, w);
+      const bool neg = (w == 32u) ? ((sum & 0x80000000ULL) != 0ULL) : ((sum & (1ULL << 63u)) != 0ULL);
+      const bool carry = (sum < ua);
+      bool res = false;
+      bool valid = true;
+      switch (c) {
+        case 0x0u: res = (sum == 0ULL); break;
+        case 0x1u: res = (sum != 0ULL); break;
+        case 0x2u: res = carry; break;
+        case 0x3u: res = !carry; break;
+        case 0x4u: res = neg; break;
+        case 0x5u: res = !neg; break;
+        case 0xAu: if (rhs_zero) res = (sa >= 0); else valid = false; break;
+        case 0xBu: if (rhs_zero) res = (sa < 0);  else valid = false; break;
+        case 0xCu: if (rhs_zero) res = (sa > 0);  else valid = false; break;
+        case 0xDu: if (rhs_zero) res = (sa <= 0); else valid = false; break;
+        default: valid = false; break;
+      }
+      if (valid) {
+        out->op = res ? CMP_ALWAYS_TRUE : CMP_ALWAYS_FALSE;
+        out->is_const = 1u;
+        out->const_val = res ? 1u : 0u;
+        return true;
+      }
+    }
+
+    if (rhs_zero && (c == 0xAu || c == 0xBu || c == 0xCu || c == 0xDu)) {
+      out->is_signed = 1u;
+      out->rhs_is_zero = 1u;
+      if (c == 0xAu) out->op = CMP_SGE;
+      else if (c == 0xBu) out->op = CMP_SLT;
+      else if (c == 0xCu) out->op = CMP_SGT;
+      else out->op = CMP_SLE;
+      return true;
+    }
+    switch (c) {
+      case 0x0u: out->op = CMP_ADD_EQ_ZERO; out->is_signed = 0u; return true;
+      case 0x1u: out->op = CMP_ADD_NE_ZERO; out->is_signed = 0u; return true;
+      case 0x2u: out->op = CMP_ADD_CARRY;   out->is_signed = 0u; return true;
+      case 0x3u: out->op = CMP_ADD_NOCARRY; out->is_signed = 0u; return true;
+      case 0x4u: out->op = CMP_ADD_LT_ZERO; out->is_signed = 1u; return true;
+      case 0x5u: out->op = CMP_ADD_GE_ZERO; out->is_signed = 1u; return true;
+      default: return false;
+    }
+  }
+
+  // OP_FLAG_TST: (a & b) flags
+  if (both_const) {
+    const uint64_t v = mask_width(ca & cb, w);
+    const int64_t sv = sext_width(v, w);
+    bool res = false;
+    bool valid = true;
+    switch (c) {
+      case 0x0u: res = (v == 0ULL); break;
+      case 0x1u: res = (v != 0ULL); break;
+      case 0x4u: case 0xBu: res = (sv < 0); break;
+      case 0x5u: case 0xAu: res = (sv >= 0); break;
+      case 0xCu: res = (sv > 0); break;
+      case 0xDu: res = (sv <= 0); break;
+      default: valid = false; break;
+    }
+    if (valid) {
+      out->op = res ? CMP_ALWAYS_TRUE : CMP_ALWAYS_FALSE;
+      out->is_const = 1u;
+      out->const_val = res ? 1u : 0u;
+      return true;
+    }
+  }
+
+  // Sign-bit test: TST(x, 0x80000000 / 1<<63) with EQ/NE -> x >= 0 / x < 0.
+  uint64_t mask_imm = 0ULL;
+  if ((c == 0x0u || c == 0x1u) && get_const(insts, inst_count, rhs, &mask_imm)) {
+    const uint64_t sign_mask = (w == 32u) ? 0x80000000ULL : (1ULL << 63u);
+    if (mask_width(mask_imm, w) == sign_mask) {
+      out->op = (c == 0x0u) ? CMP_SGE : CMP_SLT;
+      out->is_signed = 1u;
+      out->rhs_is_zero = 1u;
+      return true;
+    }
+  }
+
+  switch (c) {
+    case 0x0u: out->op = CMP_TST_EQ_ZERO; out->is_signed = 0u; return true;
+    case 0x1u: out->op = CMP_TST_NE_ZERO; out->is_signed = 0u; return true;
+    case 0x4u: case 0xBu: out->op = CMP_TST_LT_ZERO; out->is_signed = 1u; return true;
+    case 0x5u: case 0xAu: out->op = CMP_TST_GE_ZERO; out->is_signed = 1u; return true;
+    case 0xCu: out->op = CMP_TST_GT_ZERO; out->is_signed = 1u; return true;
+    case 0xDu: out->op = CMP_TST_LE_ZERO; out->is_signed = 1u; return true;
+    default: return false;
+  }
+}
+
+bool analyze_pointer_expr(
+    const IrInst* insts,
+    uint32_t inst_count,
+    uint32_t addr_val,
+    uint8_t access_bytes,
+    PtrAccessInfo* out) {
+  if (!insts || !out) return false;
+  *out = PtrAccessInfo{};
+  out->elem_bytes = access_bytes;
+
+  uint32_t cur = resolve_copy(insts, inst_count, addr_val);
+  if (cur == kNoVal || cur >= inst_count) return false;
+
+  int64_t total_const_off = 0LL;
+  bool has_const_off = false;
+  uint32_t found_idx = kNoVal;
+  uint64_t found_scale = 0ULL;
+  bool found_idx_signed = false;
+
+  // Iteratively peel OP_ADD / OP_SUB layers (up to 8 deep to stay bounded & cycle-safe).
+  for (uint32_t depth = 0u; depth < 8u; ++depth) {
+    if (cur == kNoVal || cur >= inst_count) break;
+    const IrInst& ins = insts[cur];
+    if (ins.op != OP_ADD && ins.op != OP_SUB) break;
+
+    uint64_t c1 = 0ULL;
+    uint64_t c0 = 0ULL;
+    const bool s1_const = get_const(insts, inst_count, ins.src1, &c1);
+    const bool s0_const = (ins.op == OP_ADD) && get_const(insts, inst_count, ins.src0, &c0);
+
+    if (s1_const) {
+      const int64_t delta = static_cast<int64_t>(c1);
+      total_const_off = (ins.op == OP_ADD)
+                            ? static_cast<int64_t>(static_cast<uint64_t>(total_const_off) + static_cast<uint64_t>(delta))
+                            : static_cast<int64_t>(static_cast<uint64_t>(total_const_off) - static_cast<uint64_t>(delta));
+      has_const_off = true;
+      cur = resolve_copy(insts, inst_count, ins.src0);
+      continue;
+    }
+    if (s0_const) {
+      const int64_t delta = static_cast<int64_t>(c0);
+      total_const_off = static_cast<int64_t>(static_cast<uint64_t>(total_const_off) + static_cast<uint64_t>(delta));
+      has_const_off = true;
+      cur = resolve_copy(insts, inst_count, ins.src1);
+      continue;
+    }
+
+    // Check scaled index term on either operand of OP_ADD (only once).
+    if (ins.op == OP_ADD && found_idx == kNoVal) {
+      uint32_t idx = kNoVal;
+      uint64_t scale = 0ULL;
+      bool idx_signed = false;
+      if (extract_scaled_term(insts, inst_count, ins.src1, &idx, &scale, &idx_signed)) {
+        found_idx = idx;
+        found_scale = scale;
+        found_idx_signed = idx_signed;
+        cur = resolve_copy(insts, inst_count, ins.src0);
+        continue;
+      }
+      if (extract_scaled_term(insts, inst_count, ins.src0, &idx, &scale, &idx_signed)) {
+        found_idx = idx;
+        found_scale = scale;
+        found_idx_signed = idx_signed;
+        cur = resolve_copy(insts, inst_count, ins.src1);
+        continue;
+      }
+      // Byte-array indexing (scale == 1) when access_bytes == 1 and one side is clearly an index
+      // (e.g., wrapped in OP_SEXT/OP_ZEXT).
+      if (access_bytes == 1u) {
+        bool s_sext = false;
+        bool s_zext = false;
+        const uint32_t u1 = unwrap_ext(insts, inst_count, ins.src1, &s_sext, &s_zext);
+        if ((s_sext || s_zext) && u1 != kNoVal) {
+          found_idx = u1;
+          found_scale = 1ULL;
+          found_idx_signed = s_sext;
+          cur = resolve_copy(insts, inst_count, ins.src0);
+          continue;
+        }
+        const uint32_t u0 = unwrap_ext(insts, inst_count, ins.src0, &s_sext, &s_zext);
+        if ((s_sext || s_zext) && u0 != kNoVal) {
+          found_idx = u0;
+          found_scale = 1ULL;
+          found_idx_signed = s_sext;
+          cur = resolve_copy(insts, inst_count, ins.src1);
+          continue;
+        }
+      }
+    }
+    break;
+  }
+
+  out->base_val = cur;
+  out->index_val = found_idx;
+  out->scale = found_scale;
+  out->index_signed = found_idx_signed ? 1u : 0u;
+  out->field_offset = total_const_off;
+
+  if (found_idx != kNoVal && has_const_off && total_const_off != 0LL) {
+    out->kind = PTR_EXPR_ARRAY_STRUCT_FIELD;
+  } else if (found_idx != kNoVal) {
+    out->kind = PTR_EXPR_ARRAY_INDEX;
+  } else if (has_const_off && total_const_off != 0LL) {
+    out->kind = PTR_EXPR_STRUCT_FIELD;
+  } else {
+    out->kind = PTR_EXPR_DIRECT;
+  }
+  return true;
+}
+
+bool match_magic_div_mod(
+    const IrInst* insts,
+    uint32_t inst_count,
+    uint32_t inst_idx,
+    MagicDivMatch* out) {
+  if (!insts || !out || inst_idx == kNoVal || inst_idx >= inst_count) return false;
+  *out = MagicDivMatch{};
+
+  inst_idx = resolve_copy(insts, inst_count, inst_idx);
+  if (inst_idx == kNoVal || inst_idx >= inst_count) return false;
+  const IrInst& ins = insts[inst_idx];
+
+  // ---------------------------------------------------------------------------
+  // Case A: Modulo `x - q * C` where q is OP_UDIV / OP_SDIV or a magic division.
+  // ---------------------------------------------------------------------------
+  if (ins.op == OP_SUB) {
+    const uint32_t x = resolve_copy(insts, inst_count, ins.src0);
+    const uint32_t prod_id = resolve_copy(insts, inst_count, ins.src1);
+    uint32_t q_id = kNoVal;
+    uint64_t C = 0ULL;
+    if (x != kNoVal && match_mul_const(insts, inst_count, prod_id, kMulSubopNormal, &q_id, &C, nullptr) && C >= 2ULL) {
+      q_id = resolve_copy(insts, inst_count, q_id);
+      if (q_id != kNoVal && q_id < inst_count) {
+        const IrInst& q_ins = insts[q_id];
+        if ((q_ins.op == OP_UDIV || q_ins.op == OP_SDIV) &&
+            resolve_copy(insts, inst_count, q_ins.src0) == x &&
+            is_const_val(insts, inst_count, q_ins.src1, C, ins.width)) {
+          out->matched = 1u;
+          out->is_signed = (q_ins.op == OP_SDIV) ? 1u : 0u;
+          out->is_modulo = 1u;
+          out->width = ins.width;
+          out->dividend = x;
+          out->divisor = mask_width(C, ins.width);
+          out->quotient_inst = q_id;
+          return true;
+        }
+        MagicDivMatch sub{};
+        if (match_magic_div_mod(insts, inst_count, q_id, &sub) &&
+            sub.matched && !sub.is_modulo && sub.dividend == x &&
+            mask_width(sub.divisor, ins.width) == mask_width(C, ins.width)) {
+          out->matched = 1u;
+          out->is_signed = sub.is_signed;
+          out->is_modulo = 1u;
+          out->width = sub.width;
+          out->dividend = x;
+          out->divisor = sub.divisor;
+          out->quotient_inst = q_id;
+          return true;
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Case B: Signed division with sign-bit adjustment:
+  //   OP_ADD(shifted_mul, OP_LSR(x, 31/63))
+  //   OP_SUB(shifted_mul, OP_ASR(x, 31/63))
+  //   (also commutative OP_ADD)
+  // ---------------------------------------------------------------------------
+  if (ins.op == OP_ADD || ins.op == OP_SUB) {
+    uint32_t main_term = kNoVal;
+    uint32_t sign_var = kNoVal;
+    bool sign_is_asr = false;
+    uint8_t sign_w = 0u;
+
+    if (match_sign_shift(insts, inst_count, ins.src1, &sign_var, &sign_is_asr, &sign_w)) {
+      if ((ins.op == OP_ADD && !sign_is_asr) || (ins.op == OP_SUB && sign_is_asr)) {
+        main_term = resolve_copy(insts, inst_count, ins.src0);
+      }
+    } else if (ins.op == OP_ADD &&
+               match_sign_shift(insts, inst_count, ins.src0, &sign_var, &sign_is_asr, &sign_w) &&
+               !sign_is_asr) {
+      main_term = resolve_copy(insts, inst_count, ins.src1);
+    }
+
+    if (main_term != kNoVal && main_term < inst_count && sign_var != kNoVal) {
+      // Check if main_term is OP_ASR(hi_plus_x, post_shift) or direct OP_ASR(OP_MUL(x, M), 32+s)
+      // or SMULH >> s.
+      uint32_t raw_var = kNoVal;
+      uint64_t magic = 0ULL;
+      uint32_t total_shift = 0u;
+      bool is_asr = false;
+      uint8_t mul_subop = kMulSubopNormal;
+      bool add_x_fixup = false;
+
+      // Subcase B1: add-x fixup before final ASR: OP_ASR(OP_ADD(hi_mul, x), post_shift)
+      //             or directly OP_ADD(hi_mul, x) with post_shift == 0
+      uint32_t add_candidate = main_term;
+      uint32_t extra_post_shift = 0u;
+      if (insts[main_term].op == OP_ASR) {
+        uint64_t ps = 0ULL;
+        if (get_const(insts, inst_count, insts[main_term].src1, &ps) && ps <= 63ULL) {
+          const uint32_t inner_add = resolve_copy(insts, inst_count, insts[main_term].src0);
+          if (inner_add != kNoVal && inner_add < inst_count && insts[inner_add].op == OP_ADD) {
+            add_candidate = inner_add;
+            extra_post_shift = static_cast<uint32_t>(ps);
+          }
+        }
+      }
+
+      if (add_candidate != kNoVal && add_candidate < inst_count && insts[add_candidate].op == OP_ADD) {
+        const uint32_t a0 = resolve_copy(insts, inst_count, insts[add_candidate].src0);
+        const uint32_t a1 = resolve_copy(insts, inst_count, insts[add_candidate].src1);
+        uint32_t hi_node = kNoVal;
+        if (a1 == sign_var) hi_node = a0;
+        else if (a0 == sign_var) hi_node = a1;
+        if (hi_node != kNoVal &&
+            match_mul_shift_chain(insts, inst_count, hi_node, &raw_var, &magic, &total_shift, &is_asr, &mul_subop)) {
+          add_x_fixup = true;
+          total_shift += extra_post_shift;
+        }
+      }
+
+      if (!add_x_fixup) {
+        if (!match_mul_shift_chain(insts, inst_count, main_term, &raw_var, &magic, &total_shift, &is_asr, &mul_subop)) {
+          raw_var = kNoVal;
+        }
+      }
+
+      if (raw_var != kNoVal) {
+        const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, nullptr, nullptr);
+        // Allow sign_var to be either base_x or main_term's operand (x >> 31 or t >> 31).
+        const bool var_matches = (base_x == sign_var || raw_var == sign_var || main_term == sign_var);
+        if (var_matches) {
+          if (sign_w == 32u && mul_subop == kMulSubopNormal && total_shift >= 32u && total_shift <= 63u) {
+            const uint32_t post_shift = total_shift - 32u;
+            const int64_t magic_s = sext_width(magic, 32u);
+            const uint64_t magic_eff =
+                add_x_fixup ? (static_cast<uint64_t>(static_cast<uint32_t>(magic)))
+                            : static_cast<uint64_t>(magic_s > 0 ? magic_s : 0LL);
+            const uint64_t C = ceil_pow2_div(total_shift, magic_eff);
+            if (C >= 2ULL && verify_sdiv32(magic_s, post_shift, add_x_fixup, C)) {
+              out->matched = 1u;
+              out->is_signed = 1u;
+              out->is_modulo = 0u;
+              out->width = 32u;
+              out->dividend = base_x;
+              out->divisor = C;
+              return true;
+            }
+          } else if (sign_w == 64u && mul_subop == kMulSubopSmulh && total_shift <= 63u) {
+            const int64_t magic_s = static_cast<int64_t>(magic);
+            uint64_t C = 0ULL;
+            if (!add_x_fixup && magic_s > 0) {
+              C = ceil_pow2_div(64u + total_shift, static_cast<uint64_t>(magic_s));
+            } else if (add_x_fixup && magic_s < 0) {
+              // Effective unsigned magic = 2^64 + magic_s = (uint64_t)magic_s.
+              C = ceil_pow2_div(64u + total_shift, static_cast<uint64_t>(magic_s));
+            }
+            if (C >= 2ULL && verify_sdiv64_smulh(magic_s, total_shift, add_x_fixup, C)) {
+              out->matched = 1u;
+              out->is_signed = 1u;
+              out->is_modulo = 0u;
+              out->width = 64u;
+              out->dividend = base_x;
+              out->divisor = C;
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Case C: Unsigned add-fixup pattern:
+  //   OP_LSR(OP_ADD(t, OP_LSR(OP_SUB(x, t), 1)), post_shift)
+  //   (or direct OP_ADD(t, OP_LSR(OP_SUB(x, t), 1)) when post_shift == 0)
+  // ---------------------------------------------------------------------------
+  {
+    uint32_t add_id = inst_idx;
+    uint32_t post_shift = 0u;
+    if (ins.op == OP_LSR) {
+      uint64_t ps = 0ULL;
+      if (get_const(insts, inst_count, ins.src1, &ps) && ps <= 31ULL) {
+        add_id = resolve_copy(insts, inst_count, ins.src0);
+        post_shift = static_cast<uint32_t>(ps);
+      }
+    }
+    if (add_id != kNoVal && add_id < inst_count && insts[add_id].op == OP_ADD) {
+      const uint32_t a0 = resolve_copy(insts, inst_count, insts[add_id].src0);
+      const uint32_t a1 = resolve_copy(insts, inst_count, insts[add_id].src1);
+      auto try_order = [&](uint32_t t_node, uint32_t half_node) -> bool {
+        if (t_node == kNoVal || half_node == kNoVal || half_node >= inst_count) return false;
+        const IrInst& half = insts[half_node];
+        if (half.op != OP_LSR || !is_const_val(insts, inst_count, half.src1, 1ULL, half.width)) {
+          return false;
+        }
+        const uint32_t diff_id = resolve_copy(insts, inst_count, half.src0);
+        if (diff_id == kNoVal || diff_id >= inst_count || insts[diff_id].op != OP_SUB) return false;
+        const uint32_t x_node = resolve_copy(insts, inst_count, insts[diff_id].src0);
+        const uint32_t sub_t = resolve_copy(insts, inst_count, insts[diff_id].src1);
+        if (sub_t != t_node) return false;
+
+        uint32_t raw_var = kNoVal;
+        uint64_t magic = 0ULL;
+        uint32_t sh = 0u;
+        bool is_asr = false;
+        uint8_t mul_subop = kMulSubopNormal;
+        if (!match_mul_shift_chain(insts, inst_count, t_node, &raw_var, &magic, &sh, &is_asr, &mul_subop)) {
+          return false;
+        }
+        const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, nullptr, nullptr);
+        if (base_x != x_node && raw_var != x_node) return false;
+        if (mul_subop == kMulSubopNormal && sh == 32u && !is_asr) {
+          const uint64_t magic_eff = (1ULL << 32u) + (magic & 0xFFFFFFFFULL);
+          const uint64_t C = ceil_pow2_div(33u + post_shift, magic_eff);
+          if (C >= 2ULL && verify_udiv32_add_fixup(magic & 0xFFFFFFFFULL, post_shift, C)) {
+            out->matched = 1u;
+            out->is_signed = 0u;
+            out->is_modulo = 0u;
+            out->width = 32u;
+            out->dividend = base_x;
+            out->divisor = C;
+            return true;
+          }
+        }
+        return false;
+      };
+      if (try_order(a0, a1) || try_order(a1, a0)) return true;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Case D: Direct unsigned magic division:
+  //   - 32-bit widened: OP_LSR(OP_MUL(x, M), 32 + s)
+  //   - 64-bit UMULH:   OP_LSR(UMULH(x, M), s) or UMULH(x, M)
+  // ---------------------------------------------------------------------------
+  {
+    uint32_t raw_var = kNoVal;
+    uint64_t magic = 0ULL;
+    uint32_t total_shift = 0u;
+    bool is_asr = false;
+    uint8_t mul_subop = kMulSubopNormal;
+    if (match_mul_shift_chain(insts, inst_count, inst_idx, &raw_var, &magic, &total_shift, &is_asr, &mul_subop)) {
+      const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, nullptr, nullptr);
+      if (mul_subop == kMulSubopNormal && !is_asr && total_shift >= 32u && total_shift <= 63u) {
+        const uint64_t C = ceil_pow2_div(total_shift, magic);
+        if (C >= 2ULL && verify_udiv32_direct(magic, total_shift, C)) {
+          out->matched = 1u;
+          out->is_signed = 0u;
+          out->is_modulo = 0u;
+          out->width = 32u;
+          out->dividend = base_x;
+          out->divisor = C;
+          return true;
+        }
+      } else if (mul_subop == kMulSubopUmulh && !is_asr && total_shift <= 63u) {
+        const uint64_t C = ceil_pow2_div(64u + total_shift, magic);
+        if (C >= 2ULL && verify_udiv64_umulh(magic, total_shift, C)) {
+          out->matched = 1u;
+          out->is_signed = 0u;
+          out->is_modulo = 0u;
+          out->width = 64u;
+          out->dividend = base_x;
+          out->divisor = C;
+          return true;
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Case E: Signed power-of-2 division:
+  //   OP_ASR(OP_ADD(x, OP_LSR(OP_ASR(x, w-1), w - k)), k)
+  //   or OP_ASR(OP_SELECT(x < 0 ? x + (2^k - 1) : x), k)
+  // ---------------------------------------------------------------------------
+  if (ins.op == OP_ASR) {
+    uint64_t k = 0ULL;
+    const uint8_t w = (ins.width == 32u) ? 32u : 64u;
+    if (get_const(insts, inst_count, ins.src1, &k) && k >= 1ULL && k < static_cast<uint64_t>(w - 1u)) {
+      const uint32_t s0 = resolve_copy(insts, inst_count, ins.src0);
+      if (s0 != kNoVal && s0 < inst_count && insts[s0].op == OP_ADD) {
+        const uint32_t a0 = resolve_copy(insts, inst_count, insts[s0].src0);
+        const uint32_t a1 = resolve_copy(insts, inst_count, insts[s0].src1);
+        auto check_bias = [&](uint32_t x_cand, uint32_t bias_cand) -> bool {
+          if (bias_cand == kNoVal || bias_cand >= inst_count) return false;
+          const IrInst& b = insts[bias_cand];
+          if (b.op != OP_LSR) return false;
+          uint64_t rsh = 0ULL;
+          if (!get_const(insts, inst_count, b.src1, &rsh) || rsh != (static_cast<uint64_t>(w) - k)) {
+            return false;
+          }
+          uint32_t sv = kNoVal;
+          bool is_asr_s = false;
+          uint8_t sw = 0u;
+          if (match_sign_shift(insts, inst_count, b.src0, &sv, &is_asr_s, &sw) &&
+              is_asr_s && sw == w && sv == x_cand) {
+            out->matched = 1u;
+            out->is_signed = 1u;
+            out->is_modulo = 0u;
+            out->width = w;
+            out->dividend = x_cand;
+            out->divisor = 1ULL << k;
+            return true;
+          }
+          return false;
+        };
+        if (check_bias(a0, a1) || check_bias(a1, a0)) return true;
+      }
+      if (s0 != kNoVal && s0 < inst_count && insts[s0].op == OP_SELECT) {
+        const IrInst& sel = insts[s0];
+        FoldedCmp fc{};
+        if (fold_nzcv_comparison(insts, inst_count, sel.src0, sel.subop, &fc) &&
+            fc.op == CMP_SLT && (fc.rhs_is_zero || is_const_val(insts, inst_count, fc.rhs, 0ULL, w))) {
+          const uint32_t x_cand = fc.lhs;
+          const uint32_t t_val = resolve_copy(insts, inst_count, sel.src1);
+          const uint32_t f_val = resolve_copy(insts, inst_count, sel.src2);
+          if (f_val == x_cand && t_val != kNoVal && t_val < inst_count && insts[t_val].op == OP_ADD) {
+            const uint64_t bias = (1ULL << k) - 1ULL;
+            const uint32_t ta0 = resolve_copy(insts, inst_count, insts[t_val].src0);
+            const uint32_t ta1 = resolve_copy(insts, inst_count, insts[t_val].src1);
+            if ((ta0 == x_cand && is_const_val(insts, inst_count, ta1, bias, w)) ||
+                (ta1 == x_cand && is_const_val(insts, inst_count, ta0, bias, w))) {
+              out->matched = 1u;
+              out->is_signed = 1u;
+              out->is_modulo = 0u;
+              out->width = w;
+              out->dividend = x_cand;
+              out->divisor = 1ULL << k;
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+bool try_simplify_ir_mba(
+    IrInst* insts,
+    uint32_t* io_inst_count,
+    uint32_t inst_cap,
+    uint32_t root_idx,
+    uint32_t* out_new_root) {
+  if (!insts || !io_inst_count || root_idx >= *io_inst_count) return false;
+  const IrInst& root = insts[root_idx];
+  if (root.dead) return false;
+  if (root.width != 32u && root.width != 64u) return false;
+  if (root.op != OP_ADD && root.op != OP_SUB && root.op != OP_AND &&
+      root.op != OP_OR && root.op != OP_XOR && root.op != OP_NEG && root.op != OP_NOT) {
+    return false;
+  }
+
+  MbaExtractCtx ctx{};
+  ctx.insts = insts;
+  ctx.inst_count = *io_inst_count;
+  ctx.width = root.width;
+
+  const uint32_t mba_root = mba_extract_rec(ctx, root_idx, 0u);
+  // Only invoke the 3-layer MBA prover on non-trivial sub-DAGs (>= 2 op nodes).
+  if (ctx.failed || mba_root == kNoVal || ctx.op_nodes_extracted < 2u || ctx.var_count == 0u) {
+    return false;
+  }
+
+  HexMbaNode out_nodes[kMbaMaxNodes];
+  uint32_t out_root = 0u;
+  HexMbaProofResult proof{};
+  const HexStatus st = hex_mba_simplify(
+      ctx.nodes, ctx.node_count, mba_root, out_nodes, kMbaMaxNodes, &out_root, &proof);
+  if (st != HEX_OK || proof.committed != 1u || proof.out_node_count == 0u) {
+    return false;
+  }
+
+  // Materialize the simplified AST into the IR array (rollback on capacity overflow).
+  const uint32_t saved_count = *io_inst_count;
+  uint32_t memo[kMbaMaxNodes];
+  for (uint32_t i = 0u; i < kMbaMaxNodes; ++i) memo[i] = kNoVal;
+  bool oom = false;
+  const uint32_t new_id = mba_materialize_rec(
+      out_nodes, proof.out_node_count, out_root,
+      ctx.var_ir, ctx.var_count,
+      root.width, root.block, root.pc,
+      insts, io_inst_count, inst_cap, memo, oom);
+  if (oom || new_id == kNoVal) {
+    *io_inst_count = saved_count;
+    return false;
+  }
+
+  // Rewrite root_idx in place as OP_COPY -> new_id (or directly copy the op if new_id was freshly appended).
+  if (new_id >= saved_count && new_id < *io_inst_count) {
+    const IrInst replacement = insts[new_id];
+    insts[root_idx].op = replacement.op;
+    insts[root_idx].subop = replacement.subop;
+    insts[root_idx].src0 = replacement.src0;
+    insts[root_idx].src1 = replacement.src1;
+    insts[root_idx].src2 = replacement.src2;
+    insts[root_idx].imm = replacement.imm;
+    if (new_id + 1u == *io_inst_count) {
+      *io_inst_count = new_id;
+    } else {
+      insts[new_id].dead = 1u;
+    }
+    if (out_new_root) *out_new_root = root_idx;
+  } else {
+    insts[root_idx].op = OP_COPY;
+    insts[root_idx].src0 = new_id;
+    insts[root_idx].src1 = kNoVal;
+    insts[root_idx].src2 = kNoVal;
+    if (out_new_root) *out_new_root = new_id;
+  }
+  return true;
+}
+
+void simplify_ir_expressions(
+    IrInst* insts,
+    uint32_t* io_inst_count,
+    uint32_t inst_cap,
+    BlockTerm* block_terms,
+    uint32_t block_count,
+    const ExprSimplifyConfig* config,
+    ExprSimplifyOutputs* outputs,
+    ExprSimplifyStats* out_stats) {
+  ExprSimplifyStats stats{};
+  if (!insts || !io_inst_count) {
+    if (out_stats) *out_stats = stats;
+    return;
+  }
+
+  const ExprSimplifyConfig cfg = config ? *config : ExprSimplifyConfig{};
+  const uint32_t max_iters = (cfg.max_iterations == 0u) ? 1u : (cfg.max_iterations > 16u ? 16u : cfg.max_iterations);
+
+  // 1. Fixed-point algebraic, constant-folding, MBA, and magic-division passes.
+  for (uint32_t iter = 0u; iter < max_iters; ++iter) {
+    bool changed = false;
+    const uint32_t n = *io_inst_count;
+
+    for (uint32_t i = 0u; i < n; ++i) {
+      IrInst& ins = insts[i];
+      if (ins.dead) continue;
+
+      // Resolve copy chains in operands directly.
+      if (ins.src0 != kNoVal && ins.src0 < *io_inst_count && insts[ins.src0].op == OP_COPY) {
+        const uint32_t r = resolve_copy(insts, *io_inst_count, ins.src0);
+        if (r != kNoVal && r != ins.src0) {
+          ins.src0 = r;
+          changed = true;
+        }
+      }
+      if (ins.src1 != kNoVal && ins.src1 < *io_inst_count && insts[ins.src1].op == OP_COPY) {
+        const uint32_t r = resolve_copy(insts, *io_inst_count, ins.src1);
+        if (r != kNoVal && r != ins.src1) {
+          ins.src1 = r;
+          changed = true;
+        }
+      }
+      if (ins.src2 != kNoVal && ins.src2 < *io_inst_count && insts[ins.src2].op == OP_COPY) {
+        const uint32_t r = resolve_copy(insts, *io_inst_count, ins.src2);
+        if (r != kNoVal && r != ins.src2) {
+          ins.src2 = r;
+          changed = true;
+        }
+      }
+
+      if (cfg.enable_algebraic) {
+        const uint8_t w = (ins.width == 32u || ins.width == 16u || ins.width == 8u) ? ins.width : 64u;
+        uint64_t c0 = 0ULL;
+        uint64_t c1 = 0ULL;
+        const bool k0 = (ins.src0 != kNoVal) && get_const(insts, *io_inst_count, ins.src0, &c0);
+        const bool k1 = (ins.src1 != kNoVal) && get_const(insts, *io_inst_count, ins.src1, &c1);
+
+        // Binary constant folding
+        if (k0 && k1 &&
+            (ins.op == OP_ADD || ins.op == OP_SUB || ins.op == OP_MUL ||
+             ins.op == OP_AND || ins.op == OP_OR || ins.op == OP_XOR ||
+             ins.op == OP_SHL || ins.op == OP_LSR || ins.op == OP_ASR)) {
+          const uint64_t a = mask_width(c0, w);
+          const uint64_t b = mask_width(c1, w);
+          const uint32_t sh = static_cast<uint32_t>(b & (w == 32u ? 31u : 63u));
+          uint64_t res = 0ULL;
+          bool folded = true;
+          switch (ins.op) {
+            case OP_ADD: res = mask_width(a + b, w); break;
+            case OP_SUB: res = mask_width(a - b, w); break;
+            case OP_MUL:
+              if (ins.subop == kMulSubopNormal) res = mask_width(a * b, w);
+              else if (ins.subop == kMulSubopUmulh) res = mul64_hi_u(a, b);
+              else if (ins.subop == kMulSubopSmulh) res = static_cast<uint64_t>(mul64_hi_s(static_cast<int64_t>(a), static_cast<int64_t>(b)));
+              else folded = false;
+              break;
+            case OP_AND: res = mask_width(a & b, w); break;
+            case OP_OR:  res = mask_width(a | b, w); break;
+            case OP_XOR: res = mask_width(a ^ b, w); break;
+            case OP_SHL: res = mask_width(a << sh, w); break;
+            case OP_LSR: res = mask_width(a >> sh, w); break;
+            case OP_ASR: res = mask_width(static_cast<uint64_t>(sext_width(a, w) >> sh), w); break;
+            default: folded = false; break;
+          }
+          if (folded) {
+            ins.op = OP_CONST;
+            ins.subop = 0u;
+            ins.src0 = kNoVal;
+            ins.src1 = kNoVal;
+            ins.imm = res;
+            stats.const_folds++;
+            changed = true;
+            continue;
+          }
+        }
+
+        // Unary constant folding & double-negation/not cancellation
+        if (ins.op == OP_NEG || ins.op == OP_NOT) {
+          if (k0) {
+            ins.imm = (ins.op == OP_NEG) ? mask_width(0ULL - c0, w) : mask_width(~c0, w);
+            ins.op = OP_CONST;
+            ins.src0 = kNoVal;
+            stats.const_folds++;
+            changed = true;
+            continue;
+          }
+          if (ins.src0 != kNoVal && ins.src0 < *io_inst_count && insts[ins.src0].op == ins.op &&
+              insts[ins.src0].width == w && insts[ins.src0].src0 != kNoVal) {
+            ins.op = OP_COPY;
+            ins.src0 = insts[ins.src0].src0;
+            stats.algebraic_folds++;
+            changed = true;
+            continue;
+          }
+        }
+
+        // Standard algebraic identities
+        const uint32_t s0 = ins.src0;
+        const uint32_t s1 = ins.src1;
+        if (ins.op == OP_ADD) {
+          if (k1 && mask_width(c1, w) == 0ULL) {
+            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
+          }
+          if (k0 && mask_width(c0, w) == 0ULL) {
+            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
+          }
+        } else if (ins.op == OP_SUB) {
+          if (k1 && mask_width(c1, w) == 0ULL) {
+            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
+          }
+          if (s0 == s1 && s0 != kNoVal) {
+            ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
+            stats.algebraic_folds++; changed = true; continue;
+          }
+        } else if (ins.op == OP_MUL && ins.subop == kMulSubopNormal) {
+          if ((k1 && mask_width(c1, w) == 0ULL) || (k0 && mask_width(c0, w) == 0ULL)) {
+            ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
+            stats.algebraic_folds++; changed = true; continue;
+          }
+          if (k1 && mask_width(c1, w) == 1ULL) {
+            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
+          }
+          if (k0 && mask_width(c0, w) == 1ULL) {
+            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
+          }
+        } else if (ins.op == OP_XOR) {
+          if (k1 && mask_width(c1, w) == 0ULL) {
+            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
+          }
+          if (k0 && mask_width(c0, w) == 0ULL) {
+            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
+          }
+          if (s0 == s1 && s0 != kNoVal) {
+            ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
+            stats.algebraic_folds++; changed = true; continue;
+          }
+        } else if (ins.op == OP_AND) {
+          if ((k1 && mask_width(c1, w) == 0ULL) || (k0 && mask_width(c0, w) == 0ULL)) {
+            ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
+            stats.algebraic_folds++; changed = true; continue;
+          }
+          if (s0 == s1 && s0 != kNoVal) {
+            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
+          }
+        } else if (ins.op == OP_OR) {
+          if (k1 && mask_width(c1, w) == 0ULL) {
+            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
+          }
+          if (k0 && mask_width(c0, w) == 0ULL) {
+            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
+          }
+          if (s0 == s1 && s0 != kNoVal) {
+            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
+          }
+        }
+      }
+
+      // Magic-constant division recovery (rewrite quotient in-place to OP_UDIV/OP_SDIV).
+      if (cfg.enable_magic_div) {
+        MagicDivMatch md{};
+        if (match_magic_div_mod(insts, *io_inst_count, i, &md) && md.matched && !md.is_modulo) {
+          IrInst c_ins = make_blank_inst(OP_CONST, md.width, ins.block, ins.pc);
+          c_ins.imm = md.divisor;
+          const uint32_t c_id = append_inst(insts, io_inst_count, inst_cap, c_ins);
+          if (c_id != kNoVal) {
+            ins.op = md.is_signed ? OP_SDIV : OP_UDIV;
+            ins.width = md.width;
+            ins.subop = 0u;
+            ins.src0 = md.dividend;
+            ins.src1 = c_id;
+            ins.src2 = kNoVal;
+            ins.is_signed_hint = md.is_signed;
+            if (outputs && outputs->magic_divs && i < outputs->magic_div_cap) {
+              outputs->magic_divs[i] = md;
+            }
+            stats.magic_div_recoveries++;
+            changed = true;
+            continue;
+          }
+        }
+      }
+
+      // MBA algebraic simplification via mba_simplifier.cpp
+      if (cfg.enable_mba) {
+        uint32_t new_root = kNoVal;
+        if (try_simplify_ir_mba(insts, io_inst_count, inst_cap, i, &new_root)) {
+          stats.mba_simplifications++;
+          changed = true;
+          continue;
+        }
+      }
+    }
+
+    if (!changed) break;
+  }
+
+  // 2. Final pass: record modulo matches, NZCV comparisons, and pointer accesses.
+  const uint32_t total = *io_inst_count;
+  for (uint32_t i = 0u; i < total; ++i) {
+    IrInst& ins = insts[i];
+    if (ins.dead) continue;
+
+    if (cfg.enable_magic_div && ins.op == OP_SUB) {
+      MagicDivMatch md{};
+      if (match_magic_div_mod(insts, total, i, &md) && md.matched && md.is_modulo) {
+        if (outputs && outputs->magic_divs && i < outputs->magic_div_cap) {
+          outputs->magic_divs[i] = md;
+        }
+        stats.magic_mod_recoveries++;
+      }
+    }
+
+    if (cfg.enable_nzcv_fold && ins.op == OP_SELECT) {
+      FoldedCmp fc{};
+      if (fold_nzcv_comparison(insts, total, ins.src0, ins.subop, &fc)) {
+        if (outputs && outputs->select_cmps && i < outputs->select_cmp_cap) {
+          outputs->select_cmps[i] = fc;
+        }
+        if (fc.is_const) {
+          // Constant-folded select -> OP_COPY of taken arm.
+          ins.op = OP_COPY;
+          ins.src0 = fc.const_val ? ins.src1 : ins.src2;
+          ins.src1 = kNoVal;
+          ins.src2 = kNoVal;
+        }
+        stats.nzcv_folds++;
+      }
+    }
+
+    if (cfg.enable_ptr_analysis &&
+        (ins.op == OP_MEM_LOAD || ins.op == OP_MEM_STORE || ins.op == OP_LOAD)) {
+      PtrAccessInfo pai{};
+      if (analyze_pointer_expr(insts, total, ins.src0, ins.mem_bytes, &pai)) {
+        if (outputs && outputs->ptr_accesses && i < outputs->ptr_access_cap) {
+          outputs->ptr_accesses[i] = pai;
+        }
+        if (pai.kind == PTR_EXPR_ARRAY_INDEX || pai.kind == PTR_EXPR_ARRAY_STRUCT_FIELD) {
+          stats.ptr_array_matches++;
+        } else if (pai.kind == PTR_EXPR_STRUCT_FIELD) {
+          stats.ptr_field_matches++;
+        }
+      }
+    }
+  }
+
+  if (cfg.enable_nzcv_fold && block_terms && block_count > 0u) {
+    for (uint32_t b = 0u; b < block_count; ++b) {
+      BlockTerm& tm = block_terms[b];
+      if (tm.op != TERM_COND_FLAG) continue;
+      FoldedCmp fc{};
+      if (fold_nzcv_comparison(insts, total, tm.val, tm.cond, &fc)) {
+        if (outputs && outputs->block_cmps && b < outputs->block_cmp_cap) {
+          outputs->block_cmps[b] = fc;
+        }
+        if (fc.is_const) {
+          tm.op = TERM_BR;
+          tm.succ_true = fc.const_val ? tm.succ_true : tm.succ_false;
+          tm.succ_false = -1;
+        }
+        stats.nzcv_folds++;
+      }
+    }
+  }
+
+  if (out_stats) *out_stats = stats;
+}
+
+}  // namespace hex::decompiler::ir
