@@ -91,6 +91,7 @@ const HEX_ENGINE_CPP_SRCS = [
   'cpp/src/semantics/resident_ir.cpp',
   'cpp/src/decompiler/ir_optimizer.cpp',
   'cpp/src/decompiler/c_emitter.cpp',
+  'cpp/src/decompiler/ir/arm64_decode.cpp',
   'cpp/src/decompiler/passes/arm64_ir_pipeline.cpp',
 ];
 
