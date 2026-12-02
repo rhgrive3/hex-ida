@@ -5032,6 +5032,7 @@ export function closeFunctionOutput(result, options = {}) {
       && !macroDefinedCalls.has(entry.name)
       && !bitfieldHelperNames.has(entry.name)
       && !/^__builtin_/.test(entry.name)
+      && !/^__atomic_/.test(entry.name)
       && entry.name !== '__HEX_ANY_ARGS'
       && entry.name !== sigFuncName)
     .sort((a, b) => compareAscii(a.name, b.name));

@@ -510,6 +510,37 @@
 .product-ui-ready .ui-pseudocode .tok-cmt { color: #8a9a96; font-style: italic; }
 /* The typedef header is folded until asked for; Copy still includes it. */
 .product-ui-ready .ui-pseudocode.fold-prelude:not(.show-prelude) .ui-pseudocode-line.prelude { display: none; }
+.product-ui-ready .ui-prelude-fold-bar {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  margin: 0;
+  padding: 4px 10px;
+  min-height: 26px;
+  border: 1px solid rgb(255 255 255 / 0.14);
+  border-bottom: 0;
+  border-radius: var(--ui-radius-md, 8px) var(--ui-radius-md, 8px) 0 0;
+  background: #171d22;
+  color: #9cb0b8;
+  font-family: var(--ui-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: var(--ui-font-xs, 12px);
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+.product-ui-ready .ui-prelude-fold-bar[hidden] { display: none; }
+.product-ui-ready .ui-prelude-fold-bar:hover {
+  background: #1f272e;
+  color: #d6e4ea;
+}
+.product-ui-ready .ui-prelude-fold-bar:focus-visible {
+  outline: 2px solid var(--ui-accent, #6fb3ff);
+  outline-offset: -2px;
+}
+.product-ui-ready .ui-prelude-fold-bar:not([hidden]) + .ui-pseudocode {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
 .product-ui-ready .ui-pseudocode-line[role="button"]:hover { background: rgb(255 255 255 / 0.06); }
 /* The phone toolbar rule (nowrap + fixed-size children) squeezed the address
    field to a sliver; this row wraps and lets the field take a full line. */

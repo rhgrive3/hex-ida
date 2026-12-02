@@ -297,6 +297,86 @@ void test_extra_boundaries_and_hsig_verify() {
   assert(vgroup.status == HEX_STRUCT_GROUP_PASS && vgroup.best_idx == 0u);
 }
 
+void test_version_masked_and_candidates() {
+  const std::vector<uint32_t> fnA = {
+      0xA9BE7BFDu, 0x910003FDu, 0x90000001u, 0x91004021u,
+      0x94000000u, 0xF100001Fu, 0xA8C27BFDu, 0xD65F03C0u};
+  const std::vector<uint32_t> fnB = {
+      0xA9BF7BFDu, 0x910003FDu, 0xD2800020u, 0x94000000u,
+      0xF100001Fu, 0xB9400000u, 0xA8C17BFDu, 0xD65F03C0u};
+
+  // Build pack with two colliding exact entries + one VERSION_MASKED entry (masking insn 5 imm)
+  auto pack = make_pack({
+      {"cand_alpha", fnA},
+      {"cand_beta", fnA},
+      {"masked_gamma", fnB},
+  });
+  // Set HEX_SIG_ENTRY_VERSION_MASKED on entry 2 and zero out imm12 bits of insn 5 in its mask
+  const uint32_t e2_off = 32u + 2u * 96u;
+  write_u16(pack.data(), e2_off + 0x14u, HEX_SIG_ENTRY_HAS_WILDCARDS | HEX_SIG_ENTRY_VERSION_MASKED);
+  // Mask out imm12 of insn 5 (at byte offset 20..23)
+  write_u32(pack.data(), e2_off + 0x20u + 20u, 0xB9400000u & 0xFFC003FFu);
+  write_u32(pack.data(), e2_off + 0x40u + 20u, 0xFFC003FFu);
+  write_u32(pack.data(), 0x1Cu, fnv32_pack(pack.data(), static_cast<uint32_t>(pack.size())));
+
+  assert(hex_hexsig_mount(pack.data(), static_cast<uint32_t>(pack.size())) == HEX_OK);
+
+  // 1) Multi-candidate return on colliding fnA (with bti + nop landing pads)
+  std::vector<uint8_t> queryA((fnA.size() + 2u) * 4u, 0u);
+  write_u32(queryA.data(), 0u, 0xD503241Fu); // bti
+  write_u32(queryA.data(), 4u, 0xD503201Fu); // nop
+  for (size_t i = 0; i < fnA.size(); ++i) {
+    write_u32(queryA.data(), static_cast<uint32_t>((i + 2u) * 4u), fnA[i]);
+  }
+  const uint32_t flags = HEX_SIG_FLAG_CROSS_TOOLCHAIN | HEX_SIG_FLAG_STRIP_LANDING_PADS |
+                         HEX_SIG_FLAG_SHORT_STUB_GUARD | HEX_SIG_FLAG_HASH_PREFILTER;
+  HexSigCandidate cands[8] = {};
+  const uint32_t cnt = hex_hexsig_match_fn_candidates(
+      queryA.data(), static_cast<uint32_t>(queryA.size()),
+      static_cast<uint32_t>(queryA.size()), HEX_SIG_ARCH_ARM64, flags, 800u, 8u, cands, 8u);
+  assert(cnt == 2u);
+  assert(cands[0].match_kind == HEX_SIG_CAND_MATCH_PROLOGUE);
+  assert(cands[1].match_kind == HEX_SIG_CAND_MATCH_PROLOGUE);
+  assert(cands[0].entry_index != cands[1].entry_index);
+
+  // 2) VERSION_MASKED fallback when insn 5 imm12 differs in queryB
+  std::vector<uint8_t> queryB(fnB.size() * 4u, 0u);
+  for (size_t i = 0; i < fnB.size(); ++i) {
+    uint32_t w = fnB[i];
+    if (i == 5u) w = 0xB9400800u; // ldr w0, [x0, #8] (different imm12)
+    write_u32(queryB.data(), static_cast<uint32_t>(i * 4u), w);
+  }
+  HexSigCandidate mcands[4] = {};
+  const uint32_t mcnt = hex_hexsig_match_fn_candidates(
+      queryB.data(), static_cast<uint32_t>(queryB.size()),
+      static_cast<uint32_t>(queryB.size()), HEX_SIG_ARCH_ARM64, flags, 800u, 4u, mcands, 4u);
+  assert(mcnt == 1u);
+  assert(mcands[0].match_kind == HEX_SIG_CAND_MATCH_VERSION_MASKED);
+  assert(mcands[0].entry_index == 2u);
+
+  // 3) Invalid args return 0xFFFFFFFFu
+  assert(hex_hexsig_match_fn_candidates(nullptr, 16u, 16u, HEX_SIG_ARCH_ARM64, flags, 0u, 4u, mcands, 4u) == 0xFFFFFFFFu);
+  assert(hex_hexsig_match_fn_candidates(queryB.data(), 16u, 16u, HEX_SIG_ARCH_ARM64, flags, 0u, 0u, mcands, 4u) == 0xFFFFFFFFu);
+}
+
+void test_unsigned_struct_insn_bins() {
+  uint8_t code[16] = {};
+  write_u32(code, 0, 0x94000010u);  // bl #0x40 -> bin 2
+  write_u32(code, 4, 0xD63F0020u);  // blr x1 -> bin 5
+  write_u32(code, 8, 0xD61F0040u);  // br x2 -> bin 5
+  write_u32(code, 12, 0xD65F0060u); // ret x3 -> bin 0
+  HexArm64StructReq req{0x400000ULL, 0u, 16u};
+  HexArm64StructFeatures feat{};
+  uint32_t ro_tot = 0u;
+  uint32_t done = hex_hexsig_extract_arm64_struct_features_batch(
+      code, 16u, &req, 1u, 0u, 0u, 0u, 0u, &feat, nullptr, 0u, &ro_tot);
+  assert(done == 1u);
+  assert(feat.effective_insns == 4u);
+  assert(feat.hist[0] == 1u); // RET
+  assert(feat.hist[2] == 1u); // BL
+  assert(feat.hist[5] == 2u); // BLR + BR
+}
+
 }  // namespace
 
 int main() {
@@ -305,6 +385,8 @@ int main() {
   test_mount_heapsort_and_ambiguity();
   test_struct_features_and_scoring_ub();
   test_extra_boundaries_and_hsig_verify();
+  test_version_masked_and_candidates();
+  test_unsigned_struct_insn_bins();
   std::printf("test_hexsig_engine_native: ALL PASS\n");
   return 0;
 }

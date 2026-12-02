@@ -131,7 +131,7 @@ void test_bcond_lslv_asrv_div_sp_prfm_ldnp_fcvtau_cas_csel() {
   assert(contains(txt, len, "x2 = *(uint64 *)(x0 + 16);"));
   assert(contains(txt, len, "x1 = *(uint64 *)(x0 + 24);\n    x0 = *(uint64 *)(x0 + 16);"));
   assert(contains(txt, len, "x3 = (uint32_t)round(d0);"));
-  assert(contains(txt, len, "if (__old == (uint64_t)x1)"));
+  assert(contains(txt, len, "__exp =") && contains(txt, len, "__atomic_compare_exchange_n("));
 }
 
 void test_self_recursion_and_cross_label_adrp() {
@@ -518,10 +518,10 @@ void test_wave27_fixes_insns_and_structurizer_v3() {
     assert(contains(txt, len, "(int64_t)*(int32_t *)"));
     assert(contains(txt, len, "(d1 > d2 ? d1 : d2)"));
     assert(contains(txt, len, "-(d1 * d2)"));
-    assert(contains(txt, len, "(int64_t)(((uint64_t)x1 >> 4) << 56)) >> 56"));
+    assert(contains(txt, len, "(int64_t)((x1 >> 4) << 56)) >> 56"));
     assert(contains(txt, len, " ? d0 : d3;"));
     assert(contains(txt, len, "(__int128)(int64_t)x1 * (__int128)(int64_t)x2) >> 64"));
-    assert(contains(txt, len, "(uint128)(uint64_t)x1 * (uint128)(uint64_t)x2) >> 64"));
+    assert(contains(txt, len, "(uint128)x1 * (uint128)x2) >> 64"));
     assert(contains(txt, len, "return "));
     assert(!contains(txt, len, "/* arm64 insn"));
   }
@@ -1532,8 +1532,8 @@ void test_wave33_track_a_readability() {
     assert(contains(txt, len, "*(uint64 *)x0 = x2;"));
     assert(!contains(txt, len, "((uintptr_t)(x0))"));
     assert(!contains(txt, len, "? 0ULL : 1ULL"));
-    assert(contains(txt, len, "x3 = (uint64)((uint32_t)x0 == 0);"));
-    assert(contains(txt, len, "x4 = (uint64)(!(d0 > d1));"));
+    assert(contains(txt, len, "x3 = ((uint32_t)x0 == 0);"));
+    assert(contains(txt, len, "x4 = (!(d0 > d1));"));
     assert(!contains(txt, len, "d0 <= d1"));
   }
 
@@ -3182,9 +3182,115 @@ void test_swarm1_audit_fixes() {
     hex::decompiler::passes::clear_general_rodata_slice();
     assert_parens_balanced(txt, len);
     assert((hex::decompiler::passes::get_general_loss_flags() & (1u << 3)) != 0u);
+    hex::decompiler::passes::reset_general_loss_flags();
   }
 
   hex::decompiler::passes::set_general_scratch_arena(nullptr);
+}
+
+void test_p5_p6_p7_lane2_features() {
+  // 1. P7: Stack canary removal + callee-saved spill removal
+  {
+    hex::Arena arena;
+    arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
+    const uint32_t words[] = {
+      0xd10083ffu,  // sub sp, sp, #32
+      0xa9017bf3u,  // stp x19, x30, [sp, #16]
+      0xd53bd048u,  // mrs x8, tpidr_el0
+      0xf9401508u,  // ldr x8, [x8, #0x28]
+      0xf90007e8u,  // str x8, [sp, #8]
+      0x52800540u,  // mov w0, #42
+      0xf94007e8u,  // ldr x8, [sp, #8]
+      0xd53bd049u,  // mrs x9, tpidr_el0
+      0xf9401529u,  // ldr x9, [x9, #0x28]
+      0xeb09011fu,  // subs xzr, x8, x9
+      0x54000081u,  // b.ne +16 (idx 14: fail)
+      0xa9417bf3u,  // ldp x19, x30, [sp, #16]
+      0x910083ffu,  // add sp, sp, #32
+      0xd65f03c0u,  // ret
+      0x94000100u,  // bl fail
+      0xd4200020u,  // brk #1
+    };
+    const char* txt = nullptr; uint32_t len = 0u;
+    const HexLineMapEntry* lm = nullptr; uint32_t lm_cnt = 0u;
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               words, 16u, 0x10000000ULL, nullptr, 0u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(!contains(txt, len, "__hex_stack_frame"));
+    assert(!contains(txt, len, "sub_10000438"));
+  }
+
+  // 2. P7: Dynamic SP split promotion -> __builtin_alloca without __hex_stack_frame
+  {
+    hex::Arena arena;
+    arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
+    const uint32_t words[] = {
+      0xa9be7bfdu,  // stp x29, x30, [sp, #-32]!
+      0x910003fdu,  // mov x29, sp
+      0xb9001fa0u,  // str w0, [x29, #28]
+      0xcb216bffu,  // sub sp, sp, x1, uxtx #2
+      0xb9401fa0u,  // ldr w0, [x29, #28]
+      0x910003bfu,  // mov sp, x29
+      0xa8c27bfdu,  // ldp x29, x30, [sp], #32
+      0xd65f03c0u,  // ret
+    };
+    const char* txt = nullptr; uint32_t len = 0u;
+    const HexLineMapEntry* lm = nullptr; uint32_t lm_cnt = 0u;
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               words, 8u, 0x10001000ULL, nullptr, 0u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "__builtin_alloca"));
+    assert(!contains(txt, len, "__hex_stack_frame"));
+  }
+
+  // 3. P5-2: LSE Atomics (ldaddal, casal) + LL/SC atomic loop
+  {
+    hex::Arena arena;
+    arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
+    const uint32_t words[] = {
+      0xb8e10040u,  // ldaddal w1, w0, [x2]
+      0x88e1fc62u,  // casal w1, w2, [x3]
+      0x885ffc40u,  // ldaxr w0, [x2]
+      0x0b010008u,  // add w8, w0, w1
+      0x8809fc48u,  // stlxr w9, w8, [x2]
+      0x35ffffa9u,  // cbnz w9, -12
+      0xd65f03c0u,  // ret
+    };
+    const char* txt = nullptr; uint32_t len = 0u;
+    const HexLineMapEntry* lm = nullptr; uint32_t lm_cnt = 0u;
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               words, 7u, 0x10002000ULL, nullptr, 0u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "__atomic_fetch_add((uint32_t *)(uintptr_t)x2, (uint32_t)x1, __ATOMIC_SEQ_CST)"));
+    assert(contains(txt, len, "__atomic_compare_exchange_n((uint32_t *)(uintptr_t)x3, &__exp, (uint32_t)x2, 0, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)"));
+  }
+
+  // 4. P6-A: LDAPR / LDAPUR / STLUR / REV32 / REV16 / LD2R / LD2[lane] / TBX
+  {
+    hex::Arena arena;
+    arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
+    const uint32_t words[] = {
+      0xb8a0c020u,  // ldapr w0, [x1]
+      0x99404020u,  // ldapur w0, [x1, #4]
+      0x990fc020u,  // stlur w0, [x1, #-4]
+      0x2e600820u,  // rev32 v0.4h, v1.4h
+      0x0e201820u,  // rev16 v0.8b, v1.8b
+      0x4d40e840u,  // ld2r {v0.4s, v1.4s}, [x2]
+      0x0d40a040u,  // ld2 {v0.s, v1.s}[1], [x2]
+      0x4e021020u,  // tbx v0.16b, {v1.16b}, v2.16b
+      0xd65f03c0u,  // ret
+    };
+    const char* txt = nullptr; uint32_t len = 0u;
+    const HexLineMapEntry* lm = nullptr; uint32_t lm_cnt = 0u;
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               words, 9u, 0x10003000ULL, nullptr, 0u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(hex::decompiler::passes::get_general_loss_flags() == 0u);
+  }
 }
 
 int main() {
@@ -3213,6 +3319,7 @@ int main() {
   test_r5_advsimd_fmla_trn_st1_addl_shrn_shl_and_fp_guard();
   test_wasm_quality_tracks_b_c_e();
   test_swarm1_audit_fixes();
+  test_p5_p6_p7_lane2_features();
   std::puts("test_arm64_general_emit_native: PASS");
   return 0;
 }

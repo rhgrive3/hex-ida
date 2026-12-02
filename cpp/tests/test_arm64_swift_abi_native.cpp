@@ -203,7 +203,7 @@ void test_ir_pipeline_swift_registers_and_mangled_names() {
                &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
     assert(contains(txt, len, "(uint64 swift_self)"));
-    assert(contains(txt, len, "*(const uint64*)((const uint8_t*)(swift_self) + 16)"));
+    assert(contains(txt, len, "*(const uint64*)((const uint8_t*)swift_self + 16)"));
     assert(!contains(txt, len, "swift_error"));
     assert(!contains(txt, len, "swift_async"));
   }

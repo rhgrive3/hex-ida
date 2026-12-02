@@ -30,6 +30,7 @@ import {
   hexsigNormalizeArm64Ex,
   hexsigMountPack,
   hexsigMatchBatch,
+  hexsigMatchFnCandidates,
   hexsigExtractArm64StructFeaturesBatch,
   hexsigScoreStructBatch,
 } from '../../core/hex-engine-bridge.js';
@@ -37,14 +38,17 @@ import { crc16Ccitt } from './hex-sig-extractor.js';
 import { HSIG1_MAX_SLOT4_BYTES, decodeHsig1Pack } from './hex-sig-pack.js';
 import { gunzipWithLimit, computeSha256Hex } from './hexsig-hub-loader.js';
 
+const HEX_SIG_CAND_MATCH_FULL = 1;
+const HEX_SIG_CAND_MATCH_PROLOGUE = 2;
+const HEX_SIG_CAND_MATCH_VERSION_MASKED = 4;
 const GENERIC_NAME_RE = /^(sub|fn|func|loc|nullsub|j|unk)_[0-9a-f]+$/i;
 const SAFE_PACK_FILE_RE = /^[A-Za-z0-9._-]+\.hsig1\.gz$/;
 const SAFE_STRUCT_FILE_RE = /^[A-Za-z0-9._-]+\.json\.gz$/;
 const SAFE_MANIFEST_FILE_RE = /^[A-Za-z0-9._-]+\.json$/;
 const MAX_FUNCTIONS_SCAN = 8000;
 const PROLOGUE_READ_LEN = 192;
-const MAX_STRUCT_DB_RAW_BYTES = 2 * 1024 * 1024;
-const MAX_STRUCT_DB_GZ_BYTES = 512 * 1024;
+const MAX_STRUCT_DB_RAW_BYTES = 4 * 1024 * 1024;
+const MAX_STRUCT_DB_GZ_BYTES = 1024 * 1024;
 const MAX_MANIFEST_BYTES = 128 * 1024;
 const MAX_RODATA_TOTAL_BYTES = 4 * 1024 * 1024;
 const MAX_FN_STRUCT_READ_BYTES = 16384;
@@ -563,6 +567,50 @@ export function mergeMultiPackMatchResults(packBatchResults) {
   return merged;
 }
 
+export function mergeMultiPackCandidates(packCandidateLists, maxOut = 8) {
+  if (!Array.isArray(packCandidateLists) || packCandidateLists.length === 0) return [];
+  const fnCount = packCandidateLists[0].candidates.length;
+  const merged = new Array(fnCount);
+
+  for (let i = 0; i < fnCount; i++) {
+    const byName = new Map();
+    for (const { pack, candidates } of packCandidateLists) {
+      const list = candidates[i];
+      if (!Array.isArray(list)) continue;
+      for (const c of list) {
+        const entry = pack.decoded.entries[c.entryIndex];
+        const name = entry?.symbolName;
+        if (!name) continue;
+        const prev = byName.get(name);
+        const isFull = c.matchKind === HEX_SIG_CAND_MATCH_FULL;
+        if (!prev ||
+            c.prologueLen > prev.prologueLen ||
+            (c.prologueLen === prev.prologueLen && (
+              (isFull && !prev.tailMatched) ||
+              (isFull === prev.tailMatched && c.confidence > prev.confidence)
+            ))) {
+          byName.set(name, {
+            name,
+            confidence: c.confidence,
+            prologueLen: c.prologueLen,
+            matchKind: c.matchKind,
+            tailMatched: isFull,
+            versionMasked: c.matchKind === HEX_SIG_CAND_MATCH_VERSION_MASKED,
+          });
+        }
+      }
+    }
+    const sorted = Array.from(byName.values()).sort((a, b) =>
+      (b.prologueLen - a.prologueLen) ||
+      ((b.tailMatched ? 1 : 0) - (a.tailMatched ? 1 : 0)) ||
+      (b.confidence - a.confidence) ||
+      (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+    );
+    merged[i] = sorted.slice(0, maxOut);
+  }
+  return merged;
+}
+
 async function loadRodataRegions(backend, regions) {
   // Prefer dedicated .rodata* sections; fall back to non-zerofill non-exec RO regions
   // (or PT_LOAD segments when section headers are stripped).
@@ -715,30 +763,181 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
   }
 
   const dbFuncs = db.funcs || {};
+  const fnCallees = new Map();
+  const fnCallers = new Map();
+  const dbCallersOf = new Map();
+  const dbCalleesOf = new Map();
+  const dbCoreCalleesOf = new Map();
+  const hasCallGraph = Boolean(program && typeof program.calleesOf === 'function');
+
+  if (hasCallGraph) {
+    for (const fn of funcList) {
+      const raw = program.calleesOf(fn.va, fn.end) || [];
+      const set = new Set();
+      for (const edge of raw) {
+        const target = typeof edge === 'bigint' ? edge : (edge?.target ?? edge?.addr ?? edge?.to ?? null);
+        if (target != null && target !== fn.va && feats.has(target)) {
+          set.add(target);
+          let callers = fnCallers.get(target);
+          if (!callers) { callers = new Set(); fnCallers.set(target, callers); }
+          callers.add(fn.va);
+        }
+      }
+      fnCallees.set(fn.va, set);
+    }
+    for (const [name, rec] of Object.entries(dbFuncs)) {
+      const callees = Array.isArray(rec.c) ? rec.c : (Array.isArray(rec.callees) ? rec.callees : []);
+      dbCalleesOf.set(name, new Set(callees));
+      const core = Array.isArray(rec.cc) ? rec.cc : null;
+      if (core) dbCoreCalleesOf.set(name, new Set(core));
+      for (const c of callees) {
+        let s = dbCallersOf.get(c);
+        if (!s) { s = new Set(); dbCallersOf.set(c, s); }
+        s.add(name);
+      }
+    }
+  }
+
+  const isHubName = (name) => (dbCallersOf.get(name)?.size || 0) > 20;
+
+  function checkSizeRange(fnN, rec) {
+    if (!rec) return true;
+    const lo = rec.nMin != null ? rec.nMin : rec.n;
+    const hi = rec.nMax != null ? rec.nMax : rec.n;
+    if (fnN >= lo * 0.65 && fnN <= hi * 1.45) return true;
+    return false;
+  }
+
+  function evaluateCgCompatibility(va, candName, f) {
+    if (!hasCallGraph) return { ok: true, bonus: 0, sharedNonHub: 0 };
+    const rec = ownProp(dbFuncs, candName);
+    if (!rec) return { ok: true, bonus: 0, sharedNonHub: 0 };
+
+    const dbCal = dbCalleesOf.get(candName) || new Set();
+    const dbClr = dbCallersOf.get(candName) || new Set();
+    const binCallees = fnCallees.get(va) || new Set();
+    const binCallers = fnCallers.get(va) || new Set();
+
+    // Syscall consistency
+    const recSyscalls = Array.isArray(rec.s) ? rec.s : [];
+    if (f && f.syscalls.length > 0) {
+      if (recSyscalls.length === 0) return { ok: false, bonus: -500, sharedNonHub: 0 };
+      const hit = f.syscalls.some((nr) => recSyscalls.includes(nr));
+      if (!hit) return { ok: false, bonus: -500, sharedNonHub: 0 };
+    }
+
+    // Core callee count sanity: if DB says >= 2 core callees, binary shouldn't be pure 0-callee leaf
+    const core = dbCoreCalleesOf.get(candName);
+    if (core && core.size >= 2 && binCallees.size === 0) {
+      return { ok: false, bonus: -300, sharedNonHub: 0 };
+    }
+
+    const namedNonHubCallees = [];
+    for (const c of binCallees) {
+      const cn = assignedByVa.get(c);
+      if (cn && !isHubName(cn)) namedNonHubCallees.push(cn);
+    }
+    const namedNonHubCallers = [];
+    for (const p of binCallers) {
+      const pn = assignedByVa.get(p);
+      if (pn && !isHubName(pn)) namedNonHubCallers.push(pn);
+    }
+
+    let sharedCal = 0;
+    let unexplainedCal = 0;
+    let invertedEdge = false;
+    for (const cn of namedNonHubCallees) {
+      if (dbCal.has(cn)) {
+        sharedCal++;
+      } else {
+        unexplainedCal++;
+        // Check caller/callee inversion (e.g. setlocale <-> _nl_find_locale)
+        if (dbClr.has(cn) && !dbCal.has(cn)) invertedEdge = true;
+      }
+    }
+
+    let sharedClr = 0;
+    for (const pn of namedNonHubCallers) {
+      if (dbClr.has(pn)) sharedClr++;
+    }
+
+    if (invertedEdge && sharedCal === 0) {
+      return { ok: false, bonus: -400, sharedNonHub: 0 };
+    }
+    if (namedNonHubCallees.length >= 1 && dbCal.size >= 1 && sharedCal === 0 && sharedClr === 0) {
+      return { ok: false, bonus: -300, sharedNonHub: 0 };
+    }
+    if (unexplainedCal >= 2 && sharedCal === 0) {
+      return { ok: false, bonus: -300, sharedNonHub: 0 };
+    }
+
+    return {
+      ok: true,
+      bonus: (sharedCal + sharedClr) * 140 - unexplainedCal * 80,
+      sharedNonHub: sharedCal + sharedClr,
+    };
+  }
+
+  // Track which VAs are Tier-0 high-confidence anchors (immune to Pass 3 purge)
+  const tier0Vas = new Set(hsMatchedAddrs);
+  const nonTier0VerifyMap = new Map(); // va -> { name, source }
+
   if (pendingPrologueVerify && pendingPrologueVerify.size > 0) {
-    for (const [va, cand] of pendingPrologueVerify) {
-      if (assignedByVa.has(va) || assignedNames.has(cand.name)) continue;
+    for (const [va, candInput] of pendingPrologueVerify) {
+      if (assignedByVa.has(va)) continue;
+      const candList = Array.isArray(candInput) ? candInput : [candInput];
       const f = feats.get(va);
-      const rec = ownProp(dbFuncs, cand.name);
-      if (!f || !rec) {
-        assignedByVa.set(va, cand.name);
-        assignedNames.add(cand.name);
-        anchorVas.add(va);
-        toAdd.push({ addr: va, name: cand.name, provenance: { source: 'hexsig', confidence: cand.confidence, confirmed: false } });
-        continue;
+
+      const evaluated = [];
+      for (const cand of candList) {
+        if (!cand?.name || assignedNames.has(cand.name)) continue;
+        const rec = ownProp(dbFuncs, cand.name);
+        if (!f || !rec) {
+          evaluated.push({ cand, score: cand.confidence * 1000, hasRec: false });
+          continue;
+        }
+        const isUniqueUnmasked = !cand.versionMasked && candList.length === 1;
+        let structScore = Math.round(cand.confidence * 1000);
+        if (!isUniqueUnmasked) {
+          if (!checkSizeRange(f.effectiveInsns, rec)) continue;
+          const scored = hexsigScoreStructBatch(f.hist, f.effectiveInsns, [{
+            candHist: rec.h,
+            candN: rec.n,
+            passMode: HEX_STRUCT_PASS_HSIG_VERIFY,
+            candFlags: HEX_STRUCT_CAND_HAS_REC,
+          }], 0);
+          if (scored?.group?.status !== HEX_STRUCT_GROUP_PASS) continue;
+          structScore = scored.scores?.[0]?.scoreX1000 || 0;
+          const cosX1000 = scored.scores?.[0]?.cosX1000 || 0;
+          if (cand.versionMasked && cosX1000 < 820) continue;
+        }
+
+        const cg = evaluateCgCompatibility(va, cand.name, f);
+        if (!cg.ok) continue;
+
+        let constHits = 0;
+        if (Array.isArray(rec.k)) {
+          for (const k of rec.k) if (f.constSet.has(k)) constHits++;
+        }
+        const totalScore = structScore + cg.bonus + Math.min(120, constHits * 40) + Math.round(cand.confidence * 100);
+        evaluated.push({ cand, score: totalScore, hasRec: true, cg });
       }
-      const scored = hexsigScoreStructBatch(f.hist, f.effectiveInsns, [{
-        candHist: rec.h,
-        candN: rec.n,
-        passMode: HEX_STRUCT_PASS_HSIG_VERIFY,
-        candFlags: HEX_STRUCT_CAND_HAS_REC,
-      }], 0);
-      if (scored?.group?.status === HEX_STRUCT_GROUP_PASS) {
-        assignedByVa.set(va, cand.name);
-        assignedNames.add(cand.name);
-        anchorVas.add(va);
-        toAdd.push({ addr: va, name: cand.name, provenance: { source: 'hexsig', confidence: cand.confidence, confirmed: false } });
-      }
+
+      if (evaluated.length === 0) continue;
+      evaluated.sort((a, b) => b.score - a.score);
+      const top = evaluated[0];
+      const second = evaluated[1];
+      if (second && (top.score - second.score) < 80) continue;
+
+      assignedByVa.set(va, top.cand.name);
+      assignedNames.add(top.cand.name);
+      anchorVas.add(va);
+      nonTier0VerifyMap.set(va, top.cand.name);
+      toAdd.push({
+        addr: va,
+        name: top.cand.name,
+        provenance: { source: top.cand.versionMasked ? 'hexsig-masked' : 'hexsig', confidence: top.cand.confidence, confirmed: false },
+      });
     }
   }
   const uniqueStrings = db.uniqueStrings || {};
@@ -772,6 +971,7 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
       assignedByVa.set(va, winName);
       assignedNames.add(winName);
       anchorVas.add(va);
+      tier0Vas.add(va);
       toAdd.push({ addr: va, name: winName, provenance: { source: 'hexsig-struct', confidence: 0.9, confirmed: false } });
     }
   }
@@ -792,6 +992,7 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
       assignedByVa.set(va, sysEntry.name);
       assignedNames.add(sysEntry.name);
       anchorVas.add(va);
+      tier0Vas.add(va);
       toAdd.push({ addr: va, name: sysEntry.name, provenance: { source: 'hexsig-struct', confidence: 0.88, confirmed: false } });
     }
   }
@@ -817,36 +1018,8 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
     }
   }
 
-  // Build binary call graph (callees/callers) and DB reverse maps for Pass 2 (requires app.program)
-  if (program && typeof program.calleesOf === 'function') {
-  const fnCallees = new Map();
-  const fnCallers = new Map();
-  for (const fn of funcList) {
-    const raw = typeof program.calleesOf === 'function' ? (program.calleesOf(fn.va, fn.end) || []) : [];
-    const set = new Set();
-    for (const edge of raw) {
-      const target = typeof edge === 'bigint' ? edge : (edge?.target ?? edge?.addr ?? edge?.to ?? null);
-      if (target != null && target !== fn.va && feats.has(target)) {
-        set.add(target);
-        let callers = fnCallers.get(target);
-        if (!callers) { callers = new Set(); fnCallers.set(target, callers); }
-        callers.add(fn.va);
-      }
-    }
-    fnCallees.set(fn.va, set);
-  }
-
-  const dbCallersOf = new Map();
-  const dbCalleesOf = new Map();
-  for (const [name, rec] of Object.entries(dbFuncs)) {
-    const callees = Array.isArray(rec.c) ? rec.c : (Array.isArray(rec.callees) ? rec.callees : []);
-    dbCalleesOf.set(name, new Set(callees));
-    for (const c of callees) {
-      let s = dbCallersOf.get(c);
-      if (!s) { s = new Set(); dbCallersOf.set(c, s); }
-      s.add(name);
-    }
-  }
+  // Pass 2: Iterative call-graph propagation with WASM scoring + CG contradiction & hub gates
+  if (hasCallGraph) {
 
   // Pass 2: Iterative call-graph propagation with WASM scoring + group margin >= 120
   for (let iter = 0; iter < 10; iter++) {
@@ -919,8 +1092,17 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
           }
         }
         if (sharedCal + sharedClr === 0) continue;
+        // Reject single-edge propagation through high-degree generic hubs
+        if (sharedCal + sharedClr === 1 && minDeg > 16) continue;
+        // Unexplained non-hub callee gate
+        let unexplainedNonHub = 0;
+        for (const n of namedCallees) {
+          if (!isHubName(n) && !dbCal.has(n)) unexplainedNonHub++;
+        }
+        if (unexplainedNonHub >= 2 || (unexplainedNonHub >= 1 && sharedCal === 0 && sharedClr === 0)) continue;
+        if (!checkSizeRange(f.effectiveInsns, rec)) continue;
 
-        const unionEdges = namedCallees.size + dbCal.size - sharedCal + namedCallers.size;
+        const unionEdges = namedCallees.size + dbCal.size - sharedCal + namedCallers.size + Math.min(4, dbClr.size - sharedClr);
         let constHits = 0;
         const recConsts = Array.isArray(rec.k) ? rec.k : (Array.isArray(rec.consts) ? rec.consts : null);
         if (recConsts) {
@@ -973,10 +1155,30 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
     if (addedThisIter === 0) break;
   }
 
+  // Pass 3: Global call-graph consistency sweep over non-Tier-0 names
+  const purgedVas = new Set();
+  for (let i = 0; i < toAdd.length; i++) {
+    const item = toAdd[i];
+    if (tier0Vas.has(item.addr)) continue;
+    const f = feats.get(item.addr);
+    const cg = evaluateCgCompatibility(item.addr, item.name, f);
+    if (!cg.ok) {
+      purgedVas.add(item.addr);
+    }
+  }
+  if (purgedVas.size > 0) {
+    for (let i = toAdd.length - 1; i >= 0; i--) {
+      if (purgedVas.has(toAdd[i].addr)) {
+        toAdd.splice(i, 1);
+      }
+    }
+  }
+
   fnCallees.clear();
   fnCallers.clear();
   dbCallersOf.clear();
   dbCalleesOf.clear();
+  dbCoreCalleesOf.clear();
   }
 
   feats.clear();
@@ -1068,38 +1270,98 @@ export async function runLocalHexSigScan(app, opts = {}) {
       HEX_SIG_FLAG_SHORT_STUB_GUARD |
       HEX_SIG_FLAG_HASH_PREFILTER;
 
-    // 2-phase sequential pack mount + WASM batch match
+    // 2-phase sequential pack mount + WASM multi-candidate (or fallback batch) match
+    const packCandidateLists = [];
     const packBatchResults = [];
+    let candApiAvailable = true;
+
     for (const pack of packs) {
       const ok = hexsigMountPack(pack.rawBytes);
       if (!ok) continue;
+      if (candApiAvailable) {
+        const probe = hexsigMatchFnCandidates(targets[0].bytes, {
+          funcSize: targets[0].funcSize,
+          arch: HEX_SIG_ARCH_ARM64,
+          flags: matchFlags,
+          minConfidence,
+          maxCandidates: 8,
+        });
+        if (probe === null) {
+          candApiAvailable = false;
+        } else {
+          const candidates = new Array(targets.length);
+          candidates[0] = probe;
+          for (let ti = 1; ti < targets.length; ti++) {
+            candidates[ti] = hexsigMatchFnCandidates(targets[ti].bytes, {
+              funcSize: targets[ti].funcSize,
+              arch: HEX_SIG_ARCH_ARM64,
+              flags: matchFlags,
+              minConfidence,
+              maxCandidates: 8,
+            }) || [];
+          }
+          packCandidateLists.push({ pack, candidates });
+          continue;
+        }
+      }
       const results = hexsigMatchBatch(codeBuf, reqs, HEX_SIG_ARCH_ARM64, matchFlags, minConfidence);
       if (Array.isArray(results) && results.length === targets.length) {
         packBatchResults.push({ pack, results });
       }
     }
 
-    const merged = mergeMultiPackMatchResults(packBatchResults);
     const db = opts.enableStruct !== false ? await loadGlibcStructDb(opts) : null;
     if (isStale()) return emptyResult();
     const dbFuncs = db?.funcs || null;
     const toAdd = [];
     const pendingPrologueVerify = new Map();
-    for (let i = 0; i < merged.length; i++) {
-      const m = merged[i];
-      if (!m || m.ambiguous || !m.name) continue;
-      const va = targets[i].va;
-      const conf = Math.min(1, m.confidence / 1000);
-      if (!m.tailMatched && dbFuncs && ownProp(dbFuncs, m.name) && textRegions.length > 0) {
-        pendingPrologueVerify.set(va, { name: m.name, confidence: conf });
-        continue;
+
+    if (candApiAvailable && packCandidateLists.length > 0) {
+      const mergedCands = mergeMultiPackCandidates(packCandidateLists, 8);
+      for (let i = 0; i < mergedCands.length; i++) {
+        const cands = mergedCands[i];
+        if (!cands || cands.length === 0) continue;
+        const va = targets[i].va;
+        const top = cands[0];
+        const sameLenCount = cands.filter((c) => c.prologueLen === top.prologueLen).length;
+        const canDeferVerify = Boolean(dbFuncs && textRegions.length > 0);
+        if ((top.tailMatched && sameLenCount === 1) || (!canDeferVerify && !top.versionMasked && sameLenCount === 1)) {
+          hsMatchedAddrs.add(va);
+          toAdd.push({
+            addr: va,
+            name: top.name,
+            provenance: { source: 'hexsig', confidence: Math.min(1, top.confidence / 1000), confirmed: false },
+          });
+          continue;
+        }
+        if (!canDeferVerify) continue;
+        pendingPrologueVerify.set(
+          va,
+          cands.map((c) => ({
+            name: c.name,
+            confidence: Math.min(1, c.confidence / 1000),
+            versionMasked: c.versionMasked,
+          })),
+        );
       }
-      hsMatchedAddrs.add(va);
-      toAdd.push({
-        addr: va,
-        name: m.name,
-        provenance: { source: 'hexsig', confidence: conf, confirmed: false },
-      });
+    } else {
+      const merged = mergeMultiPackMatchResults(packBatchResults);
+      for (let i = 0; i < merged.length; i++) {
+        const m = merged[i];
+        if (!m || m.ambiguous || !m.name) continue;
+        const va = targets[i].va;
+        const conf = Math.min(1, m.confidence / 1000);
+        if (!m.tailMatched && dbFuncs && ownProp(dbFuncs, m.name) && textRegions.length > 0) {
+          pendingPrologueVerify.set(va, { name: m.name, confidence: conf });
+          continue;
+        }
+        hsMatchedAddrs.add(va);
+        toAdd.push({
+          addr: va,
+          name: m.name,
+          provenance: { source: 'hexsig', confidence: conf, confirmed: false },
+        });
+      }
     }
     if (isStale()) return emptyResult();
     if (toAdd.length > 0 && typeof symbols.addNames === 'function') {

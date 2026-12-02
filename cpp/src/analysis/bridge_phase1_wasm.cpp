@@ -374,13 +374,26 @@ uint32_t hex_scan_arm64_entry_arg_regs(const uint8_t* code, uint32_t byte_len) {
       continue;
     }
 
+    if ((w & 0xFC000000u) == 0x14000000u) {
+      const uint32_t imm26 = w & 0x03FFFFFFu;
+      const int32_t imm = static_cast<int32_t>(imm26 << 6) >> 6;
+      if (imm > 0 && static_cast<uint32_t>(imm) < word_count - i) {
+        decoded += 1u;
+        i = i + static_cast<uint32_t>(imm) - 1u;
+        continue;
+      }
+      if (read_int == 0u && read_fp == 0u) return 0u;
+      is_tail_thunk = true;
+      decoded += 1u;
+      break;
+    }
+
     if ((w & 0xFFFFFC1Fu) == 0xD61F0000u ||
         (w & 0xFFFFF81Fu) == 0xD61F081Fu ||
         (w & 0xFFFFF800u) == 0xD71F0800u ||
         (w & 0xFFFFFC1Fu) == 0xD63F0000u ||
         (w & 0xFFFFF81Fu) == 0xD63F081Fu ||
-        (w & 0xFFFFF800u) == 0xD73F0800u ||
-        (w & 0xFC000000u) == 0x14000000u) {
+        (w & 0xFFFFF800u) == 0xD73F0800u) {
       if (read_int == 0u && read_fp == 0u) return 0u;
       is_tail_thunk = true;
       decoded += 1u;

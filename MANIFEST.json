@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-01T23:57:05.937Z",
-  "baseCommit": "0d3512f4c",
+  "generatedAt": "2026-12-02T00:05:25.328Z",
+  "baseCommit": "987ad6553",
   "summary": {
     "totalFiles": 1169,
-    "totalLines": 522662,
-    "totalFunctions": 14729,
+    "totalLines": 524150,
+    "totalFunctions": 14751,
     "totalClasses": 310,
-    "totalConstants": 6950,
-    "totalExports": 6814,
-    "totalGlobals": 201,
+    "totalConstants": 6971,
+    "totalExports": 6824,
+    "totalGlobals": 202,
     "parseErrors": 0,
     "byGroup": {
       "abi": {
@@ -26,8 +26,8 @@
       },
       "root": {
         "files": 117,
-        "lines": 91535,
-        "functions": 2101,
+        "lines": 91891,
+        "functions": 2107,
         "classes": 24
       },
       "agent": {
@@ -44,8 +44,8 @@
       },
       "analysis": {
         "files": 202,
-        "lines": 94017,
-        "functions": 2202,
+        "lines": 94569,
+        "functions": 2210,
         "classes": 59
       },
       "apple": {
@@ -68,7 +68,7 @@
       },
       "binary": {
         "files": 49,
-        "lines": 20626,
+        "lines": 20634,
         "functions": 611,
         "classes": 14
       },
@@ -92,8 +92,8 @@
       },
       "core": {
         "files": 56,
-        "lines": 19586,
-        "functions": 516,
+        "lines": 19935,
+        "functions": 520,
         "classes": 25
       },
       "debug": {
@@ -104,8 +104,8 @@
       },
       "decompiler": {
         "files": 97,
-        "lines": 84379,
-        "functions": 2109,
+        "lines": 84399,
+        "functions": 2110,
         "classes": 10
       },
       "diff": {
@@ -140,7 +140,7 @@
       },
       "metadata": {
         "files": 6,
-        "lines": 3567,
+        "lines": 3568,
         "functions": 76,
         "classes": 5
       },
@@ -230,8 +230,8 @@
       },
       "ui": {
         "files": 48,
-        "lines": 31525,
-        "functions": 618,
+        "lines": 31727,
+        "functions": 621,
         "classes": 5
       },
       "userscript": {
@@ -5785,11 +5785,12 @@
       "path": "js/analysis/apple/swift-method-resolver.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 478,
+      "lines": 596,
       "dependencies": [
         "js/core/hex-engine-bridge.js"
       ],
       "functions": [
+        "isRetInstructionWord",
         "protoReqKindLabel",
         "isArm64Arch",
         "isArm64_32Arch",
@@ -5808,7 +5809,8 @@
         "THUNK_READ_BYTES",
         "STUB_SECTION_RE",
         "KIND_LABELS",
-        "PROTO_REQ_KIND_LABELS"
+        "PROTO_REQ_KIND_LABELS",
+        "KNOWN_STDLIB_PROTO_REQS"
       ],
       "exports": [
         "extractSwiftSymbolNames"
@@ -8250,13 +8252,19 @@
       "path": "js/analysis/function-end-proof.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 407,
+      "lines": 575,
       "dependencies": [],
       "functions": [
         "toBigIntOrNull",
         "isKnownNoreturnName",
         "isX16OrX17IndirectTarget",
         "isPltOrObjcTailStubBranch",
+        "getIndirectBranchTargetRegName",
+        "isSwiftAsyncContinuationBranch",
+        "isEpilogueIndirectTailCall",
+        "readRegionU32",
+        "signExtend26",
+        "isStrippedNoreturnTarget",
         "provenEndProvenance",
         "isUndecodedOrInvalid",
         "resolveCallName",
@@ -8281,7 +8289,15 @@
         "DISQUALIFYING_COMPUTE_MN_RE",
         "COMPUTED_LOAD_MN_RE",
         "CONTROL_FLOW_STOP_MN_RE",
-        "NORETURN_PATTERNS"
+        "NORETURN_PATTERNS",
+        "EPILOGUE_STACK_MN_RE",
+        "EPILOGUE_SP_OR_LR_RE",
+        "SP_OPERAND_RE",
+        "ADD_SP_IMM_RE",
+        "MOV_SP_X29_RE",
+        "REG_ADD_ANY_RE",
+        "SWIFT_ASYNC_CONT_LOAD_RE",
+        "strippedNoreturnCache"
       ],
       "exports": [
         "proveFunctionEnd",
@@ -11259,7 +11275,7 @@
       "path": "js/analysis/signature/hex-sig-extractor.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 410,
+      "lines": 411,
       "dependencies": [],
       "functions": [
         "fnv1a64",
@@ -11542,7 +11558,7 @@
       "path": "js/analysis/signature/hexsig-wasm-runner.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1142,
+      "lines": 1404,
       "dependencies": [
         "js/analysis/signature/hex-sig-extractor.js",
         "js/analysis/signature/hex-sig-pack.js",
@@ -11570,6 +11586,7 @@
         "readSectionBounded",
         "resolveFunctionEnd",
         "mergeMultiPackMatchResults",
+        "mergeMultiPackCandidates",
         "loadRodataRegions",
         "readStringFromRodataRegions",
         "runGlibcStructuralMatcherWasm",
@@ -11579,6 +11596,9 @@
         "ChunkedCodeReader"
       ],
       "constants": [
+        "HEX_SIG_CAND_MATCH_FULL",
+        "HEX_SIG_CAND_MATCH_PROLOGUE",
+        "HEX_SIG_CAND_MATCH_VERSION_MASKED",
         "GENERIC_NAME_RE",
         "SAFE_PACK_FILE_RE",
         "SAFE_STRUCT_FILE_RE",
@@ -11606,6 +11626,7 @@
         "loadLocalArm64Packs",
         "loadGlibcStructDb",
         "mergeMultiPackMatchResults",
+        "mergeMultiPackCandidates",
         "runLocalHexSigScan"
       ],
       "globals": [
@@ -13758,7 +13779,7 @@
       "path": "js/analysis/wasm-objc-swift-scanner.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 833,
+      "lines": 836,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/hex-engine-wasm.js"
@@ -16147,7 +16168,7 @@
       "path": "js/binary/elf-dynamic-original.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 1122,
+      "lines": 1130,
       "dependencies": [
         "js/binary/dynamic-symbol-budget.js",
         "js/binary/elf-extended.js",
@@ -16225,6 +16246,7 @@
         "DT_GNU_HASH",
         "EM_AARCH64",
         "R_AARCH64_JUMP_SLOT",
+        "R_AARCH64_TLSDESC",
         "AAELF64_PLT_RESOLVER_BYTES",
         "AAELF64_PLT_THUNK_BYTES",
         "AAELF64_PLT_RELA_BYTES",
@@ -19791,7 +19813,7 @@
       "path": "js/core/bridge-hexsig.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 548,
+      "lines": 617,
       "dependencies": [
         "js/core/hex-engine-wasm.js",
         "js/core/wasm-telemetry.js"
@@ -19805,7 +19827,8 @@
         "hexsigMountPack",
         "hexsigMatchBatch",
         "hexsigExtractArm64StructFeaturesBatch",
-        "hexsigScoreStructBatch"
+        "hexsigScoreStructBatch",
+        "hexsigMatchFnCandidates"
       ],
       "classes": [],
       "constants": [
@@ -19822,6 +19845,11 @@
         "HEX_SIG_MATCH_PROLOGUE",
         "HEX_SIG_MATCH_FULL",
         "HEX_SIG_MATCH_AMBIGUOUS",
+        "HEX_SIG_CAND_MATCH_NONE",
+        "HEX_SIG_CAND_MATCH_FULL",
+        "HEX_SIG_CAND_MATCH_PROLOGUE",
+        "HEX_SIG_CAND_MATCH_TAIL_ONLY",
+        "HEX_SIG_CAND_MATCH_VERSION_MASKED",
         "HEX_STRUCT_PASS_NONE",
         "HEX_STRUCT_PASS_STRING",
         "HEX_STRUCT_PASS_SYSCALL",
@@ -19833,6 +19861,7 @@
         "HEX_STRUCT_GROUP_PASS",
         "HEX_STRUCT_GROUP_AMBIGUOUS",
         "SIZEOF_MATCH_RESULT",
+        "SIZEOF_CANDIDATE",
         "SIZEOF_BATCH_REQ",
         "SIZEOF_STRUCT_REQ",
         "SIZEOF_STRUCT_FEAT",
@@ -19855,6 +19884,11 @@
         "HEX_SIG_MATCH_PROLOGUE",
         "HEX_SIG_MATCH_FULL",
         "HEX_SIG_MATCH_AMBIGUOUS",
+        "HEX_SIG_CAND_MATCH_NONE",
+        "HEX_SIG_CAND_MATCH_FULL",
+        "HEX_SIG_CAND_MATCH_PROLOGUE",
+        "HEX_SIG_CAND_MATCH_TAIL_ONLY",
+        "HEX_SIG_CAND_MATCH_VERSION_MASKED",
         "HEX_STRUCT_PASS_NONE",
         "HEX_STRUCT_PASS_STRING",
         "HEX_STRUCT_PASS_SYSCALL",
@@ -19871,7 +19905,8 @@
         "hexsigMountPack",
         "hexsigMatchBatch",
         "hexsigExtractArm64StructFeaturesBatch",
-        "hexsigScoreStructBatch"
+        "hexsigScoreStructBatch",
+        "hexsigMatchFnCandidates"
       ],
       "globals": [],
       "migrationStatus": "pending",
@@ -19882,7 +19917,7 @@
       "path": "js/core/bridge-swift.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 244,
+      "lines": 354,
       "dependencies": [
         "js/core/hex-engine-wasm.js",
         "js/core/wasm-telemetry.js"
@@ -19892,7 +19927,8 @@
         "getExportsSafe",
         "ensureSwiftWasmReady",
         "swiftUnwrapArm64ThunkBatch",
-        "swiftResolveVtableLabelsBatch"
+        "swiftResolveVtableLabelsBatch",
+        "swiftInspectMetadataAccessorBatch"
       ],
       "classes": [],
       "constants": [
@@ -19909,7 +19945,9 @@
         "SIZEOF_THUNK_REQ",
         "SIZEOF_THUNK_OUT",
         "SIZEOF_STUB_RANGE",
-        "SIZEOF_VTABLE_REC"
+        "SIZEOF_VTABLE_REC",
+        "SIZEOF_ACCESSOR_REQ",
+        "SIZEOF_ACCESSOR_RES"
       ],
       "exports": [
         "SWIFT_THUNK_MODE_WITNESS",
@@ -19919,7 +19957,8 @@
         "SWIFT_ARCH_FLAG_ALLOW_UNVERIFIED_STUB",
         "ensureSwiftWasmReady",
         "swiftUnwrapArm64ThunkBatch",
-        "swiftResolveVtableLabelsBatch"
+        "swiftResolveVtableLabelsBatch",
+        "swiftInspectMetadataAccessorBatch"
       ],
       "globals": [],
       "migrationStatus": "pending",
@@ -21099,7 +21138,7 @@
       "path": "js/core/hex-engine-bridge.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 7266,
+      "lines": 7436,
       "dependencies": [
         "js/core/bridge-hexsig.js",
         "js/core/bridge-swift.js",
@@ -21154,6 +21193,8 @@
         "hasCallerX8WriteBeforeCall",
         "scanArm64EntryArgRegs",
         "scanArm64EntryArgRegsJs",
+        "extractThinWrapperBranchTarget",
+        "resolveThinWrapperArgSpec",
         "extractIndirectBranchTableVas",
         "findRodataSlice",
         "extractObjcIvarLabel",
@@ -21335,6 +21376,7 @@
         "hexsigMatchBatch",
         "hexsigExtractArm64StructFeaturesBatch",
         "hexsigScoreStructBatch",
+        "hexsigMatchFnCandidates",
         "SWIFT_THUNK_MODE_WITNESS",
         "SWIFT_THUNK_MODE_DEINIT",
         "SWIFT_THUNK_MODE_INIT",
@@ -21342,7 +21384,8 @@
         "SWIFT_ARCH_FLAG_ALLOW_UNVERIFIED_STUB",
         "ensureSwiftWasmReady",
         "swiftUnwrapArm64ThunkBatch",
-        "swiftResolveVtableLabelsBatch"
+        "swiftResolveVtableLabelsBatch",
+        "swiftInspectMetadataAccessorBatch"
       ],
       "globals": [
         "activeProgramScanGeneration",
@@ -22804,7 +22847,7 @@
       "path": "js/decompiler/c-output-closure.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 5076,
+      "lines": 5077,
       "dependencies": [
         "js/core/standard-c-headers.js",
         "js/decompiler/ast/nodes.js"
@@ -24633,7 +24676,7 @@
       "path": "js/decompiler/ida-style.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 6601,
+      "lines": 6620,
       "dependencies": [
         "js/decompiler/call-prototypes.js",
         "js/decompiler/ida-expr.js",
@@ -24731,6 +24774,7 @@
         "foldDeadParamAliasDecls",
         "foldDwarfPtrParamShadows",
         "cleanupReexecutableCasts",
+        "ensureStringHeaderForMemset",
         "liftReexecutableLines",
         "liftReexecutableText"
       ],
@@ -29974,7 +30018,7 @@
       "path": "js/i18n.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 854,
+      "lines": 867,
       "dependencies": [
         "js/ui-root.js"
       ],
@@ -34331,7 +34375,7 @@
       "path": "js/metadata/swift.js",
       "group": "metadata",
       "sourceType": "module",
-      "lines": 349,
+      "lines": 350,
       "dependencies": [
         "js/metadata/provider.js",
         "js/swift.js"
@@ -42036,9 +42080,10 @@
       "path": "js/swift.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 965,
+      "lines": 1284,
       "dependencies": [
         "js/analysis/types/core/symbol-demangler.js",
+        "js/core/hex-engine-bridge.js",
         "js/objc-legacy.js",
         "js/swift-context.js"
       ],
@@ -42088,6 +42133,12 @@
         "relativePointerSection",
         "indexByCanonicalAddress",
         "resolveCanonicalAddress",
+        "isArm64MetadataArch",
+        "inspectArm64MetadataAccessorJs",
+        "parseSwiftEntrySection",
+        "parseSwiftAsyncHookSection",
+        "parseSwiftValueWitnessTable",
+        "enrichSwiftStaticTypeMetadata",
         "buildSwiftMetadataModel",
         "preferredTypeName",
         "preferredProtocolName",
@@ -49592,7 +49643,7 @@
       "path": "js/tools-base.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 2634,
+      "lines": 2647,
       "dependencies": [
         "js/arm64.js",
         "js/decompile.js",
@@ -50331,7 +50382,7 @@
       "path": "js/ui/decompiler-provenance.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 1120,
+      "lines": 1280,
       "dependencies": [
         "js/decompile.js",
         "js/decompiler/clean-view.js",
@@ -50346,6 +50397,9 @@
         "appendHighlighted",
         "attachTokenHighlight",
         "lineTextOf",
+        "scanBracesOutsideStrings",
+        "isStaticInlineHelperLine",
+        "isTypeBlockStart",
         "isPreludeLine",
         "findSignatureLineIndex",
         "preludeLength",
@@ -50369,7 +50423,9 @@
         "createDecompilerNavigation",
         "createDecompilerProvenanceView"
       ],
-      "globals": [],
+      "globals": [
+        "provenanceViewSeq"
+      ],
       "migrationStatus": "needs-review-host-layer",
       "testStatus": "untested"
     },
@@ -51493,7 +51549,7 @@
       "path": "js/ui/product-base.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 6373,
+      "lines": 6415,
       "dependencies": [
         "js/ai/interaction/contextual.js",
         "js/ai/interaction/omnibox.js",
@@ -54544,7 +54600,7 @@
       "path": "js/worker-legacy.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 3526,
+      "lines": 3537,
       "dependencies": [],
       "functions": [
         "requestKey",

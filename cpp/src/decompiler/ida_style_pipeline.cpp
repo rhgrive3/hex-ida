@@ -1665,6 +1665,14 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
     // 9. Post-tidy polish (forward subst, copy prop, final cast polish, while(1) rewrite)
     run_post_tidy_polish(ctx, all_input_recs, sig_rec, sig, body, renamed_float_names);
     if (ctx.check_oom()) return -HEX_ERR_OOM;
+
+    // 9b. P5-3 NEON 0-clear / uniform-byte constant store coalescing & P5-1 final paren cleanup
+    if (!ctx.over_budget(body.len)) {
+      coalesce_const_mem_stores(ctx, sig, body);
+      if (ctx.check_oom()) return -HEX_ERR_OOM;
+      strip_redundant_parens_post(ctx, body);
+      if (ctx.check_oom()) return -HEX_ERR_OOM;
+    }
     if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
                                all_input_recs, sig, renamed_float_names)) {
       return -HEX_ERR_OOM;
