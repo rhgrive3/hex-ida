@@ -1,0 +1,469 @@
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../src/analysis/til_engine.hpp"
+#include "../src/decompiler/ir/ir_type_env.hpp"
+#include "../src/decompiler/user_context.hpp"
+
+namespace {
+
+using hex::decompiler::UserDecompileContext;
+using hex::decompiler::ir::IrType;
+using hex::decompiler::ir::NameTable;
+using hex::decompiler::ir::TypeConflict;
+using hex::decompiler::ir::TypeEnv;
+using hex::decompiler::ir::TypeKind;
+using hex::decompiler::ir::TypeSource;
+using hex::decompiler::ir::from_abi_arg_class;
+using hex::decompiler::ir::from_hex_type_id;
+using hex::decompiler::ir::is_c_reserved_keyword;
+using hex::decompiler::ir::parse_c_type;
+using hex::decompiler::ir::resolve_unique_name;
+
+uint32_t slen(const char* s) {
+  return static_cast<uint32_t>(strlen(s));
+}
+
+void write_u16_le(uint8_t* p, uint16_t v) {
+  p[0] = static_cast<uint8_t>(v & 0xFFu);
+  p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+}
+
+void write_u32_le(uint8_t* p, uint32_t v) {
+  p[0] = static_cast<uint8_t>(v & 0xFFu);
+  p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+  p[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+  p[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
+uint64_t fnv1a_64(const char* s, uint32_t n) {
+  uint64_t h = 0xcbf29ce484222325ULL;
+  for (uint32_t i = 0u; i < n; ++i) {
+    h ^= static_cast<uint8_t>(s[i]);
+    h *= 0x100000001b3ULL;
+  }
+  return h;
+}
+
+uint32_t fnv1a_32_til_blob(const uint8_t* data, uint32_t len) {
+  uint32_t h = 0x811c9dc5u;
+  for (uint32_t i = 0u; i < len; ++i) {
+    const uint8_t b = (i >= 0x20u && i <= 0x23u) ? 0u : data[i];
+    h ^= static_cast<uint32_t>(b);
+    h *= 0x01000193u;
+  }
+  return h;
+}
+
+// Build a minimal valid TIL1 binary blob containing:
+// - 1 symbol: "malloc" -> returns void* (ptr_depth=1, base=TIL_TYPE_VOID), arity=1 (u64)
+// - 1 type:   TID = TIL_CORE_MIN (0x0040), kind = STRUCT, bits = 128 (16B), name = "MyStruct"
+uint32_t build_test_til_blob(uint8_t* buf, uint32_t cap) {
+  memset(buf, 0, cap);
+
+  const char* sym_name = "malloc";
+  const uint32_t sym_len = slen(sym_name);
+  const char* type_name = "MyStruct";
+  const uint32_t type_len = slen(type_name);
+
+  // Section layout:
+  // [0..35]     Header (36B)
+  // [36..551]   Bucket Dir (257 * 2B + 2B pad = 516B)
+  // [552..563]  Hash Index (1 * 12B = 12B)
+  // [564..575]  TypeDesc   (1 * 12B = 12B)
+  // [576..591]  SigPool    (12B header + 1*4B param = 16B)
+  // [592..]     StringPool ("malloc\0" + "MyStruct\0")
+  const uint32_t hash_off = HEX_TIL1_HASH_INDEX_OFFSET;  // 552
+  const uint32_t type_off = hash_off + 12u;              // 564
+  const uint32_t sig_off = type_off + 12u;               // 576 (4B aligned)
+  const uint32_t str_off = sig_off + 16u;                // 592
+
+  const uint32_t sym_name_off = 0u;
+  const uint32_t type_name_off = sym_len + 1u;
+  const uint32_t total_len = str_off + type_name_off + type_len + 1u;
+  assert(total_len <= cap);
+
+  // Header
+  buf[0] = HEX_TIL1_MAGIC_0;
+  buf[1] = HEX_TIL1_MAGIC_1;
+  buf[2] = HEX_TIL1_MAGIC_2;
+  buf[3] = HEX_TIL1_MAGIC_3;
+  write_u16_le(buf + 4u, HEX_TIL1_VERSION);
+  write_u16_le(buf + 6u, HEX_TIL_FLAG_IS_CORE);
+  write_u32_le(buf + 8u, 1u);   // entry_count
+  write_u32_le(buf + 12u, 0u);  // sel_count
+  write_u32_le(buf + 16u, 1u);  // type_count
+  write_u32_le(buf + 20u, sig_off);
+  write_u32_le(buf + 24u, str_off);
+  write_u32_le(buf + 28u, 0u);  // ext_chunk_off
+
+  // Bucket directory for single symbol hash
+  const uint64_t h = fnv1a_64(sym_name, sym_len);
+  const uint32_t bucket = static_cast<uint32_t>(h >> 56u);
+  for (uint32_t b = 0u; b <= 256u; ++b) {
+    const uint16_t val = (b <= bucket) ? 0u : 1u;
+    write_u16_le(buf + HEX_TIL1_BUCKET_DIR_OFFSET + b * 2u, val);
+  }
+
+  // Hash index entry
+  write_u32_le(buf + hash_off + 0u, static_cast<uint32_t>(h & 0xFFFFFFFFu));
+  write_u32_le(buf + hash_off + 4u, static_cast<uint32_t>(h >> 32u));
+  write_u32_le(buf + hash_off + 8u, sig_off);
+
+  // TypeDesc entry (implicit TID = TIL_CORE_MIN + 0 = 0x0040)
+  write_u16_le(buf + type_off + 0u, HEX_TYPE_KIND_STRUCT);
+  buf[type_off + 2u] = 128u;  // 16 bytes
+  buf[type_off + 3u] = 0u;    // qualifiers
+  write_u16_le(buf + type_off + 4u, TIL_TYPE_UNKNOWN);
+  write_u16_le(buf + type_off + 6u, 0u);  // implicit local_tid
+  write_u32_le(buf + type_off + 8u, type_name_off);
+
+  // SigBlob for malloc(uint64_t) -> void*
+  const HexTypeId ret_void_ptr =
+      hex_type_make(TIL_TYPE_VOID, 1u, 0u, 0u, HEX_TYPE_KIND_SCALAR, 0u);
+  const HexTypeId param_u64 =
+      hex_type_make(TIL_TYPE_U64, 0u, 0u, 0u, HEX_TYPE_KIND_SCALAR, 0u);
+  write_u32_le(buf + sig_off + 0u, sym_name_off);
+  write_u32_le(buf + sig_off + 4u, ret_void_ptr);
+  buf[sig_off + 8u] = 0x20u;  // alloc flag
+  buf[sig_off + 9u] = 1u;     // arity = 1
+  buf[sig_off + 10u] = 0xFFu; // no fmt arg
+  buf[sig_off + 11u] = 0u;    // AAPCS64
+  write_u32_le(buf + sig_off + 12u, param_u64);
+
+  // String pool
+  memcpy(buf + str_off + sym_name_off, sym_name, sym_len + 1u);
+  memcpy(buf + str_off + type_name_off, type_name, type_len + 1u);
+
+  // Checksum
+  const uint32_t cksum = fnv1a_32_til_blob(buf, total_len);
+  write_u32_le(buf + 32u, cksum);
+
+  return total_len;
+}
+
+void test_unmounted_til_degradation(void) {
+  assert(hex_type_arena_init() == HEX_OK);
+  for (uint32_t s = 0u; s < 4u; ++s) {
+    assert(hex_til_unmount_pack(s) == HEX_OK);
+  }
+
+  const hex::til::TilView view = hex::til::current_view();
+  assert(view.is_empty());
+  assert(!hex::til::is_mounted());
+  assert(hex::til::mounted_slot_mask() == 0u);
+
+  HexTilSigRecord64 sig = {};
+  assert(!view.lookup_symbol("malloc", &sig));
+  assert(!hex::til::lookup_symbol("malloc", 6u, &sig));
+
+  HexTypeRecord trec = {};
+  assert(!view.lookup_type(TIL_CORE_MIN, &trec));
+  assert(!hex::til::lookup_type(TIL_CORE_MIN, &trec));
+
+  HexTilTypeDesc tdesc = {};
+  assert(!view.get_type(TIL_CORE_MIN, &tdesc));
+
+  char name_buf[64] = {};
+  uint32_t name_len = 99u;
+  assert(!view.get_type_name(TIL_CORE_MIN, name_buf, sizeof(name_buf), &name_len));
+
+  // TypeEnv attached to unmounted TIL degrades safely to UNKNOWN (G9).
+  TypeEnv env;
+  env.reset();
+  env.attach_active_til();
+  assert(!env.has_til());
+
+  IrType ret_ty = IrType::int_n(32u);
+  assert(!env.resolve_call_symbol("malloc", 6u, &sig, &ret_ty));
+  assert(ret_ty.is_unknown());
+
+  TypeSource src = TypeSource::INFERRED;
+  const IrType unknown_var = env.resolve("no_evidence_var", &src);
+  assert(unknown_var.kind == TypeKind::UNKNOWN);
+  assert(src == TypeSource::NONE);
+  assert(env.get_conflict_count() == 0u);
+}
+
+void test_mounted_til_internal_api(void) {
+  assert(hex_type_arena_init() == HEX_OK);
+  uint8_t blob[1024];
+  const uint32_t len = build_test_til_blob(blob, sizeof(blob));
+  assert(hex_til_load(blob, len) == HEX_OK);
+
+  const hex::til::TilView view = hex::til::current_view();
+  assert(!view.is_empty());
+  assert(view.has_slot(0u));
+  assert(hex::til::is_mounted());
+
+  // Symbol lookup via internal C++ API (including underscore strip)
+  HexTilSigRecord64 sig = {};
+  assert(view.lookup_symbol("malloc", &sig));
+  assert(sig.arity == 1u);
+  assert(hex_type_ptr_depth(sig.ret_hex_type) == 1u);
+  assert(view.lookup_symbol("_malloc", &sig));
+
+  // Type lookup via internal C++ API
+  HexTypeRecord trec = {};
+  assert(view.lookup_type(TIL_CORE_MIN, &trec));
+  assert(trec.kind == HEX_TYPE_KIND_STRUCT);
+  assert(trec.byte_size == 16u);
+
+  HexTilTypeDesc tdesc = {};
+  uint8_t slot_id = 0xFFu;
+  assert(view.get_type(TIL_CORE_MIN, &tdesc, &slot_id));
+  assert(slot_id == 0u);
+  assert(tdesc.kind == HEX_TYPE_KIND_STRUCT);
+  assert(tdesc.bits == 128u);
+
+  char tname[64] = {};
+  uint32_t tname_len = 0u;
+  assert(view.get_type_name(TIL_CORE_MIN, tname, sizeof(tname) - 1u, &tname_len));
+  tname[tname_len] = '\0';
+  assert(strcmp(tname, "MyStruct") == 0);
+
+  // TypeEnv resolves call symbol and TIL type cleanly
+  TypeEnv env;
+  env.reset();
+  env.attach_active_til();
+  assert(env.has_til());
+
+  IrType ret_ty = IrType::unknown();
+  assert(env.resolve_call_symbol("malloc", 6u, &sig, &ret_ty));
+  assert(ret_ty.kind == TypeKind::PTR);
+  assert(ret_ty.ptr_depth == 1u);
+
+  const HexTypeId struct_hid =
+      hex_type_make(TIL_CORE_MIN, 0u, 0u, 0u, HEX_TYPE_KIND_STRUCT, 0u);
+  const IrType struct_ty = from_hex_type_id(struct_hid, view);
+  assert(struct_ty.kind == TypeKind::STRUCT_OFFSET);
+  assert(struct_ty.bit_width == 128u);
+  assert(strcmp(struct_ty.name, "MyStruct") == 0);
+
+  // Unmount and confirm safe degradation returns
+  assert(hex_til_unmount_pack(0u) == HEX_OK);
+  assert(hex::til::current_view().is_empty());
+}
+
+void test_precedence_and_conflict_diagnostics(void) {
+  hex_engine_user_ctx_reset();
+  UserDecompileContext& uctx = hex::decompiler::get_user_decompile_context();
+
+  // Precedence chain: user_context > DWARF > TIL > ABI > inferred
+  TypeEnv env;
+  env.reset();
+  env.attach_user_context(&uctx);
+
+  // 1. Inferred vs ABI: ABI wins, conflict recorded
+  assert(env.add_constraint("x", IrType::int_n(32u), TypeSource::INFERRED));
+  assert(env.add_constraint("x", IrType::uint_n(64u), TypeSource::ABI));
+  TypeSource src = TypeSource::NONE;
+  IrType res = env.resolve("x", &src);
+  assert(src == TypeSource::ABI);
+  assert(res.kind == TypeKind::UINT_N && res.bit_width == 64u);
+  assert(env.get_conflict_count() == 1u);
+  {
+    const TypeConflict& c = env.get_conflicts()[0];
+    assert(strcmp(c.symbol, "x") == 0);
+    assert(c.winner_source == TypeSource::ABI);
+    assert(c.loser_source == TypeSource::INFERRED);
+    assert(c.winner_type.kind == TypeKind::UINT_N && c.winner_type.bit_width == 64u);
+    assert(c.loser_type.kind == TypeKind::INT_N && c.loser_type.bit_width == 32u);
+  }
+
+  // 2. Lower-precedence constraint arriving AFTER higher-precedence keeps higher & records conflict
+  assert(env.add_constraint("y", IrType::float64(), TypeSource::DWARF));
+  assert(env.add_constraint("y", IrType::int_n(64u), TypeSource::TIL));
+  res = env.resolve("y", &src);
+  assert(src == TypeSource::DWARF);
+  assert(res.kind == TypeKind::DOUBLE);
+  assert(env.get_conflict_count() == 2u);
+  {
+    const TypeConflict& c = env.get_conflicts()[1];
+    assert(strcmp(c.symbol, "y") == 0);
+    assert(c.winner_source == TypeSource::DWARF);
+    assert(c.loser_source == TypeSource::TIL);
+    assert(c.winner_type.kind == TypeKind::DOUBLE);
+    assert(c.loser_type.kind == TypeKind::INT_N);
+  }
+
+  // 3. TIL > ABI > inferred
+  assert(env.add_constraint("z", IrType::int_n(32u), TypeSource::INFERRED));
+  assert(env.add_abi_hint("z", 1u, IrType::uint_n(32u)));
+  assert(env.add_constraint("z", IrType::ptr(1u), TypeSource::TIL));
+  res = env.resolve("z", &src);
+  assert(src == TypeSource::TIL);
+  assert(res.kind == TypeKind::PTR);
+
+  // 4. user_context overrides DWARF, TIL, ABI, inferred
+  assert(uctx.add_var_type("a1", 2u, "const char *", 12u) == HEX_OK);
+  assert(env.add_dwarf_hint_cstr("a1", "int32_t"));
+  assert(env.add_abi_hint("a1", 2u, IrType::uint_n(64u)));
+  assert(env.add_constraint("a1", IrType::float32(), TypeSource::INFERRED));
+  res = env.resolve("a1", &src);
+  assert(src == TypeSource::USER_CONTEXT);
+  assert(res.kind == TypeKind::PTR);
+  assert(res.ptr_depth == 1u);
+  assert(res.is_const == 1u);
+
+  // 5. Compatible constraints produce NO new conflicts
+  const uint32_t before = env.get_conflict_count();
+  assert(env.add_constraint("ok_v", IrType::int_n(32u), TypeSource::INFERRED));
+  assert(env.add_constraint("ok_v", IrType::int_n(32u), TypeSource::DWARF));
+  res = env.resolve("ok_v", &src);
+  assert(src == TypeSource::DWARF);
+  assert(res.kind == TypeKind::INT_N && res.bit_width == 32u);
+  assert(env.get_conflict_count() == before);
+
+  // 6. Struct field resolution via user_context
+  assert(uctx.bind_var_struct("player", 6u, "Player", 6u) == HEX_OK);
+  assert(uctx.add_struct_field("Player", 6u, 0x10u, "hp", 2u, "int32_t", 7u, 4u) == HEX_OK);
+  const IrType field_ty = env.resolve_struct_field("player", 6u, 0x10, &src);
+  assert(src == TypeSource::USER_CONTEXT);
+  assert(field_ty.kind == TypeKind::INT_N && field_ty.bit_width == 32u);
+
+  // Missing field returns UNKNOWN (G9)
+  const IrType missing_field = env.resolve_struct_field("player", 6u, 0x99, &src);
+  assert(missing_field.is_unknown());
+  assert(src == TypeSource::NONE);
+
+  hex_engine_user_ctx_reset();
+}
+
+void test_type_lattice_and_c_parsing(void) {
+  assert(parse_c_type("").is_unknown());
+  assert(parse_c_type("   ").is_unknown());
+  assert(parse_c_type("unknown_opaque_ident").is_unknown());
+
+  const IrType t_i32 = parse_c_type("int32_t");
+  assert(t_i32.kind == TypeKind::INT_N && t_i32.bit_width == 32u);
+
+  const IrType t_u64 = parse_c_type("unsigned __int64");
+  assert(t_u64.kind == TypeKind::UINT_N && t_u64.bit_width == 64u);
+
+  const IrType t_ptr2 = parse_c_type("const char **");
+  assert(t_ptr2.kind == TypeKind::PTR && t_ptr2.ptr_depth == 2u && t_ptr2.is_const == 1u);
+
+  const IrType t_f32 = parse_c_type("float");
+  assert(t_f32.kind == TypeKind::FLOAT && t_f32.bit_width == 32u);
+
+  const IrType t_f64 = parse_c_type("double");
+  assert(t_f64.kind == TypeKind::DOUBLE && t_f64.bit_width == 64u);
+
+  const IrType t_vec = parse_c_type("float32x4_t");
+  assert(t_vec.kind == TypeKind::VEC && t_vec.bit_width == 128u);
+
+  const IrType t_fn = parse_c_type("int (*)(int, int)");
+  assert(t_fn.kind == TypeKind::FUNC);
+
+  const IrType t_struct = parse_c_type("struct Node");
+  assert(t_struct.kind == TypeKind::STRUCT_OFFSET && strcmp(t_struct.name, "Node") == 0);
+
+  assert(from_abi_arg_class(HEX_ARG_CLASS_UNKNOWN).is_unknown());
+  assert(from_abi_arg_class(HEX_ARG_CLASS_PTR).kind == TypeKind::PTR);
+  assert(from_abi_arg_class(HEX_ARG_CLASS_F64).kind == TypeKind::DOUBLE);
+
+  // Ensure user_context identifier caps remain strict (64 / 128 / 96 / 192).
+  assert(HEX_USER_CTX_IDENT_CAP == 64u);
+  assert(HEX_USER_CTX_SYMBOL_CAP == 128u);
+  assert(HEX_USER_CTX_TYPE_CAP == 96u);
+  assert(HEX_USER_CTX_COMMENT_CAP == 192u);
+}
+
+void test_reserved_keyword_and_collision_suffix(void) {
+  assert(is_c_reserved_keyword("return"));
+  assert(is_c_reserved_keyword("class"));
+  assert(is_c_reserved_keyword("int"));
+  assert(is_c_reserved_keyword("while"));
+  assert(!is_c_reserved_keyword("count"));
+  assert(!is_c_reserved_keyword("return_1"));
+
+  NameTable names;
+  names.reset();
+  char out[HEX_USER_CTX_IDENT_CAP];
+
+  // Reserved keyword -> `_1`
+  uint32_t len = resolve_unique_name("return", names, out, sizeof(out));
+  assert(len == 8u && strcmp(out, "return_1") == 0);
+  assert(names.insert(out, len));
+
+  // Second request for "return" -> `_2`
+  len = resolve_unique_name("return", names, out, sizeof(out));
+  assert(len == 8u && strcmp(out, "return_2") == 0);
+  assert(names.insert(out, len));
+
+  // Non-keyword with no collision stays unchanged
+  len = resolve_unique_name("player", names, out, sizeof(out));
+  assert(len == 6u && strcmp(out, "player") == 0);
+  assert(names.insert(out, len));
+
+  // Existing name collision -> `_1`, then `_2`
+  len = resolve_unique_name("player", names, out, sizeof(out));
+  assert(len == 8u && strcmp(out, "player_1") == 0);
+  assert(names.insert(out, len));
+
+  len = resolve_unique_name("player", names, out, sizeof(out));
+  assert(len == 8u && strcmp(out, "player_2") == 0);
+
+  // Max-length identifier (63 chars) collision preserves cap (< 64 bytes including NUL)
+  char long_name[HEX_USER_CTX_IDENT_CAP];
+  memset(long_name, 'a', 63u);
+  long_name[63u] = '\0';
+  assert(names.insert(long_name, 63u));
+  len = resolve_unique_name(long_name, 63u, names, out, sizeof(out));
+  assert(len == 63u);
+  assert(out[61u] == '_' && out[62u] == '1' && out[63u] == '\0');
+}
+
+void test_determinism(void) {
+  auto run_once = [](TypeEnv& env, char out_name[HEX_USER_CTX_IDENT_CAP]) {
+    env.reset();
+    env.attach_til(hex::til::TilView::empty());
+    assert(env.add_constraint("v0", IrType::int_n(32u), TypeSource::INFERRED));
+    assert(env.add_abi_hint("v0", 2u, IrType::uint_n(64u)));
+    assert(env.add_dwarf_hint_cstr("v0", "double"));
+    TypeSource s = TypeSource::NONE;
+    const IrType t = env.resolve("v0", &s);
+    assert(s == TypeSource::DWARF && t.kind == TypeKind::DOUBLE);
+
+    NameTable nt;
+    nt.reset();
+    nt.insert("switch_1");
+    resolve_unique_name("switch", nt, out_name, HEX_USER_CTX_IDENT_CAP);
+  };
+
+  TypeEnv env1, env2;
+  char name1[HEX_USER_CTX_IDENT_CAP] = {};
+  char name2[HEX_USER_CTX_IDENT_CAP] = {};
+  run_once(env1, name1);
+  run_once(env2, name2);
+
+  assert(strcmp(name1, "switch_2") == 0);
+  assert(strcmp(name1, name2) == 0);
+  assert(env1.get_conflict_count() == env2.get_conflict_count());
+  assert(env1.get_conflict_count() > 0u);
+  for (uint32_t i = 0u; i < env1.get_conflict_count(); ++i) {
+    const TypeConflict& a = env1.get_conflicts()[i];
+    const TypeConflict& b = env2.get_conflicts()[i];
+    assert(strcmp(a.symbol, b.symbol) == 0);
+    assert(a.winner_source == b.winner_source);
+    assert(a.loser_source == b.loser_source);
+    assert(a.winner_type.equals(b.winner_type));
+    assert(a.loser_type.equals(b.loser_type));
+  }
+}
+
+}  // namespace
+
+int main(void) {
+  test_unmounted_til_degradation();
+  test_mounted_til_internal_api();
+  test_precedence_and_conflict_diagnostics();
+  test_type_lattice_and_c_parsing();
+  test_reserved_keyword_and_collision_suffix();
+  test_determinism();
+  printf("test_ir_type_env_native: ALL PASS\n");
+  return 0;
+}
