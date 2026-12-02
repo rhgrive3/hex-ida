@@ -11996,7 +11996,7 @@ static uint32_t scan_arm64_jumptables(
           // Any other data-processing instruction writing cur_reg clobbers it
           if ((iw & 0x1F000000u) == 0x0B000000u || (iw & 0x1F000000u) == 0x11000000u ||
               (iw & 0x1F000000u) == 0x12000000u || (iw & 0x1F000000u) == 0x13000000u ||
-              (iw & 0x1F800000u) == 0x52800000u || (iw & 0x1F800000u) == 0x72800000u ||
+              (iw & 0x7F800000u) == 0x52800000u || (iw & 0x7F800000u) == 0x72800000u ||
               (iw & 0x1F000000u) == 0x0A000000u || (iw & 0x1F000000u) == 0x1A000000u) {
             return;
           }
@@ -13077,7 +13077,7 @@ static void analyze_sp_promotion(
     auto insn_clobbers_reg = [](uint32_t w, uint32_t reg) -> bool {
       if ((w & 0xFC000000u) == 0x94000000u ||
           (w & 0xFFFFFC1Fu) == 0xD63F0000u || (w & 0xFFFFF81Fu) == 0xD63F081Fu || (w & 0xFFFFF800u) == 0xD73F0800u) {
-        return reg < 19u;
+        return reg < 19u || reg == 30u;
       }
       if ((w & 0x1C000000u) == 0x14000000u) return false;
       if ((w & 0x3A000000u) == 0x28000000u) {
@@ -13218,7 +13218,9 @@ static void analyze_sp_promotion(
               for (uint32_t step = 0u; step < 24u && fcur < word_count; ++step) {
                 const uint32_t fw = words[fcur];
                 if ((fw & 0xFF000010u) == 0x54000000u || (fw & 0x1FE00000u) == 0x1A800000u ||
-                    (fw & 0x3FE00410u) == 0x3A400000u || (fw & 0x1FE0FC00u) == 0x1A000000u) {
+                    (fw & 0x3FE00410u) == 0x3A400000u || (fw & 0x1FE0FC00u) == 0x1A000000u ||
+                    (fw & 0x5F200C00u) == 0x1E200C00u || (fw & 0x5F200C10u) == 0x1E200400u ||
+                    (fw & 0xFFFFFFE0u) == 0xD53B4200u) {
                   break;
                 }
                 if ((fw & 0x3F800000u) == 0x31000000u || (fw & 0x3F200000u) == 0x2B000000u ||
@@ -13265,14 +13267,21 @@ static void analyze_sp_promotion(
             // Reject if any instruction between mov_idx and sub_idx clobbers OR reads xBase
             if (insn_clobbers_reg(wm, xbase) || insn_reads_reg(wm, xbase)) break;
           }
-          // If xBase != xD, verify xBase is dead after sub_idx (overwritten before read, or never read in function)
+          // If xBase != xD, verify xBase is dead after sub_idx (overwritten in same basic block before read, or never read in remaining function)
           bool xbase_dead = (xbase == xd);
           if (!xbase_dead && mov_idx < word_count) {
             bool read_after = false;
+            bool left_bb = false;
             for (uint32_t fi = sub_idx + 1u; fi < word_count; ++fi) {
               const uint32_t wf = words[fi];
+              if (ctx.is_label && ctx.is_label[fi]) left_bb = true;
               if (insn_reads_reg(wf, xbase)) { read_after = true; break; }
-              if (insn_clobbers_reg(wf, xbase) && (!ctx.is_label || !ctx.is_label[fi])) break;
+              if (!left_bb && insn_clobbers_reg(wf, xbase)) break;
+              if ((wf & 0xFC000000u) == 0x14000000u || (wf & 0xFF000010u) == 0x54000000u ||
+                  (wf & 0x7E000000u) == 0x34000000u || (wf & 0x7E000000u) == 0x36000000u ||
+                  (wf & 0xFFFFFC1Fu) == 0xD61F0000u || (wf & 0xFFFFFC1Fu) == 0xD65F0000u) {
+                left_bb = true;
+              }
             }
             xbase_dead = !read_after;
           }
@@ -13299,17 +13308,23 @@ static void analyze_sp_promotion(
             continue;
           }
           // 2-insn GCC O0 save: `MOV xT, sp` at k-1 followed by `MOV xS, xT` (ORR xS, xzr, xT) at k
-          if (k > 0u && k < i && (wk & 0xFFE0FFE0u) == 0xAA0003E0u && (wk & 31u) == xd) {
+          if (k > 0u && k < i && (wk & 0xFFE0FFE0u) == 0xAA0003E0u && (wk & 31u) == xd &&
+              local_skip[k - 1u] == 0u) {
             const uint32_t xt = (wk >> 16u) & 31u;
             if (xt < 31u && xt != xd && (words[k - 1u] & 0xFFFFFFE0u) == 0x910003E0u && (words[k - 1u] & 31u) == xt &&
                 (!ctx.is_label || !ctx.is_label[k])) {
-              // Ensure xT is overwritten immediately at k+1 without being read
-              if (k + 1u < word_count && insn_clobbers_reg(words[k + 1u], xt) && !insn_reads_reg(words[k + 1u], xt) &&
-                  (!ctx.is_label || !ctx.is_label[k + 1u])) {
-                save_idx = k - 1u;
-                save_idx2 = k;
-                ++save_cnt;
-                continue;
+              // Ensure xT is overwritten immediately at k+1 without being read (and not a BL/BLR which may read x8)
+              if (k + 1u < word_count && (!ctx.is_label || !ctx.is_label[k + 1u])) {
+                const uint32_t wn = words[k + 1u];
+                const bool next_is_call = (wn & 0xFC000000u) == 0x94000000u ||
+                                          (wn & 0xFFFFFC1Fu) == 0xD63F0000u || (wn & 0xFFFFF81Fu) == 0xD63F081Fu ||
+                                          (wn & 0xFFFFF800u) == 0xD73F0800u;
+                if (!next_is_call && insn_clobbers_reg(wn, xt) && !insn_reads_reg(wn, xt)) {
+                  save_idx = k - 1u;
+                  save_idx2 = k;
+                  ++save_cnt;
+                  continue;
+                }
               }
             }
           }
@@ -13320,9 +13335,13 @@ static void analyze_sp_promotion(
               break;
             }
             if (k > i) {
-              // Allow clobbers strictly after `MOV sp, xS` only if no branch at/after k jumps back to <= i.
+              // Allow clobbers strictly after `MOV sp, xS` only if no branch (including indirect BR) jumps back to <= i.
               for (uint32_t bi = k; bi < word_count; ++bi) {
                 const uint32_t wb = words[bi];
+                if ((wb & 0xFFFFFC1Fu) == 0xD61F0000u) {
+                  unsafe_xs = true;
+                  break;
+                }
                 int64_t btgt = -1LL;
                 if ((wb & 0xFC000000u) == 0x14000000u) {
                   btgt = static_cast<int64_t>(bi) + sign_extend(wb & 0x03FFFFFFu, 26u);

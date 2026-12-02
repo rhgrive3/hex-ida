@@ -1158,6 +1158,7 @@ void TidyCtx::run_narrowing_passes() {
           const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
           if (parent.kind == NK_ASG && parent.text.eq_c("=")) continue;
           if (parent.kind == NK_ASG && is_compound_mod_op(parent.text)) {
+            if (!is_int(type_of(parent.b, nullptr))) { ok = false; break; }
             has_modular_op = true;
             continue;
           }
@@ -1233,12 +1234,14 @@ void TidyCtx::run_narrowing_passes() {
             Str op = parent.text;
             if (op.eq_c("+") || op.eq_c("-") || op.eq_c("*") ||
                 op.eq_c("&") || op.eq_c("|") || op.eq_c("^")) {
+              uint32_t other = (parent.a == cid) ? parent.b : parent.a;
+              if (!is_int(type_of(p[j - 1u], nullptr)) || !is_int(type_of(other, nullptr))) break;
               has_modular_op = true;
               continue;
             }
             if (op.eq_c("<<") && parent.a == cid && pool.nodes[parent.b].kind == NK_NUM) {
               NumVal sv = parse_num_val(pool.nodes[parent.b].text);
-              if (sv.valid && !sv.overflow_u64 && sv.val < 32ULL) {
+              if (sv.valid && !sv.overflow_u64 && sv.val < 32ULL && is_int(type_of(p[j - 1u], nullptr))) {
                 has_modular_op = true;
                 continue;
               }
@@ -1247,10 +1250,13 @@ void TidyCtx::run_narrowing_passes() {
           }
           if (parent.kind == NK_UN &&
               (parent.text.eq_c("-") || parent.text.eq_c("~") || parent.text.eq_c("+"))) {
+            if (!is_int(type_of(p[j - 1u], nullptr))) break;
             has_modular_op = true;
             continue;
           }
           if (parent.kind == NK_TERN && (parent.b == cid || parent.c == cid)) {
+            uint32_t other = (parent.b == cid) ? parent.c : parent.b;
+            if (!is_int(type_of(p[j - 1u], nullptr)) || !is_int(type_of(other, nullptr))) break;
             continue;
           }
           break;

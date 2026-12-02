@@ -3932,7 +3932,8 @@ static Str replace_ident_safe_opt(VolatileArena& a, Str s, Str from, Str to) {
 
 static Str norm_decl_type_str(VolatileArena& a, Str type);
 
-static bool parse_scalar_int_ptr_elem_opt(Str norm_ptr_ty, uint8_t& out_w, bool& out_s) {
+// out_s: 0 = unsigned, 1 = signed, 2 = plain `char` (implementation-defined signedness)
+static bool parse_scalar_int_ptr_elem_opt(Str norm_ptr_ty, uint8_t& out_w, uint8_t& out_s) {
   if (norm_ptr_ty.empty() || has_const_kw_opt(norm_ptr_ty)) return false;
   uint32_t stars = 0u;
   int32_t first_star = -1;
@@ -3944,14 +3945,15 @@ static bool parse_scalar_int_ptr_elem_opt(Str norm_ptr_ty, uint8_t& out_w, bool&
   }
   if (stars != 1u || first_star <= 0 || static_cast<uint32_t>(first_star) + 1u != norm_ptr_ty.n) return false;
   Str e = norm_ptr_ty.slice(0u, static_cast<uint32_t>(first_star)).trim();
-  if (e.eq_c("int8_t") || e.eq_c("signed char") || e.eq_c("__int8") || e.eq_c("char")) { out_w = 8u; out_s = true; return true; }
-  if (e.eq_c("uint8_t") || e.eq_c("unsigned char") || e.eq_c("unsigned __int8") || e.eq_c("uint8") || e.eq_c("_BYTE")) { out_w = 8u; out_s = false; return true; }
-  if (e.eq_c("int16_t") || e.eq_c("short") || e.eq_c("signed short") || e.eq_c("__int16")) { out_w = 16u; out_s = true; return true; }
-  if (e.eq_c("uint16_t") || e.eq_c("unsigned short") || e.eq_c("unsigned __int16") || e.eq_c("uint16") || e.eq_c("_WORD")) { out_w = 16u; out_s = false; return true; }
-  if (e.eq_c("int32_t") || e.eq_c("int") || e.eq_c("signed int") || e.eq_c("signed") || e.eq_c("__int32")) { out_w = 32u; out_s = true; return true; }
-  if (e.eq_c("uint32_t") || e.eq_c("unsigned int") || e.eq_c("unsigned") || e.eq_c("unsigned __int32") || e.eq_c("uint32") || e.eq_c("_DWORD")) { out_w = 32u; out_s = false; return true; }
-  if (e.eq_c("int64_t") || e.eq_c("long") || e.eq_c("long long") || e.eq_c("signed long") || e.eq_c("signed long long") || e.eq_c("__int64")) { out_w = 64u; out_s = true; return true; }
-  if (e.eq_c("uint64_t") || e.eq_c("uint64") || e.eq_c("unsigned long") || e.eq_c("unsigned long long") || e.eq_c("unsigned __int64") || e.eq_c("size_t") || e.eq_c("uintptr_t") || e.eq_c("_QWORD")) { out_w = 64u; out_s = false; return true; }
+  if (e.eq_c("char")) { out_w = 8u; out_s = 2u; return true; }
+  if (e.eq_c("int8_t") || e.eq_c("signed char") || e.eq_c("__int8")) { out_w = 8u; out_s = 1u; return true; }
+  if (e.eq_c("uint8_t") || e.eq_c("unsigned char") || e.eq_c("unsigned __int8") || e.eq_c("uint8") || e.eq_c("_BYTE")) { out_w = 8u; out_s = 0u; return true; }
+  if (e.eq_c("int16_t") || e.eq_c("short") || e.eq_c("signed short") || e.eq_c("__int16")) { out_w = 16u; out_s = 1u; return true; }
+  if (e.eq_c("uint16_t") || e.eq_c("unsigned short") || e.eq_c("unsigned __int16") || e.eq_c("uint16") || e.eq_c("_WORD")) { out_w = 16u; out_s = 0u; return true; }
+  if (e.eq_c("int32_t") || e.eq_c("int") || e.eq_c("signed int") || e.eq_c("signed") || e.eq_c("__int32")) { out_w = 32u; out_s = 1u; return true; }
+  if (e.eq_c("uint32_t") || e.eq_c("unsigned int") || e.eq_c("unsigned") || e.eq_c("unsigned __int32") || e.eq_c("uint32") || e.eq_c("_DWORD")) { out_w = 32u; out_s = 0u; return true; }
+  if (e.eq_c("int64_t") || e.eq_c("long") || e.eq_c("long long") || e.eq_c("signed long") || e.eq_c("signed long long") || e.eq_c("__int64")) { out_w = 64u; out_s = 1u; return true; }
+  if (e.eq_c("uint64_t") || e.eq_c("uint64") || e.eq_c("unsigned long") || e.eq_c("unsigned long long") || e.eq_c("unsigned __int64") || e.eq_c("size_t") || e.eq_c("uintptr_t") || e.eq_c("_QWORD")) { out_w = 64u; out_s = 0u; return true; }
   return false;
 }
 
@@ -4011,27 +4013,59 @@ static bool same_width_ptr_uses_safe_opt(
         uint32_t after = pos + name.n;
         while (after < s.n && is_ws(s.p[after])) ++after;
 
+        auto is_expr_start_before_opt = [&](int32_t p) -> bool {
+          if (p < 0) return true;
+          char c = s.p[p];
+          if (c == '(' || c == ',' || c == ';' || c == '?' || c == ':') return true;
+          if (c == '&' && p > 0 && s.p[p - 1] == '&') return true;
+          if (c == '|' && p > 0 && s.p[p - 1] == '|') return true;
+          if (c == '=' && (p == 0 || (s.p[p - 1] != '=' && s.p[p - 1] != '!' && s.p[p - 1] != '<' &&
+                                      s.p[p - 1] != '>' && s.p[p - 1] != '+' && s.p[p - 1] != '-' &&
+                                      s.p[p - 1] != '*' && s.p[p - 1] != '/' && s.p[p - 1] != '%' &&
+                                      s.p[p - 1] != '&' && s.p[p - 1] != '|' && s.p[p - 1] != '^'))) {
+            return true;
+          }
+          return false;
+        };
+        auto is_expr_end_after_opt = [&](uint32_t p) -> bool {
+          if (p >= s.n) return true;
+          char c = s.p[p];
+          if (c == ';' || c == ')' || c == ',' || c == '?' || c == ':') return true;
+          if (p + 1u < s.n && ((c == '&' && s.p[p + 1u] == '&') || (c == '|' && s.p[p + 1u] == '|'))) return true;
+          return false;
+        };
+
         // Check Case 1: NULL check (`!name`, `name == 0/NULL`, `name != 0/NULL`, `0/NULL == name`, `0/NULL != name`)
         bool is_null_chk = false;
         if (prev >= 0 && s.p[prev] == '!' && (prev == 0 || s.p[prev - 1] != '!')) {
-          if (after >= s.n || (s.p[after] != '[' && s.p[after] != '+' && s.p[after] != '-' && s.p[after] != '*')) {
+          int32_t pp = prev - 1;
+          while (pp >= 0 && is_ws(s.p[pp])) --pp;
+          if (is_expr_start_before_opt(pp) && is_expr_end_after_opt(after)) {
             is_null_chk = true;
           }
         }
-        if (!is_null_chk && after + 1u < s.n &&
+        if (!is_null_chk && is_expr_start_before_opt(prev) && after + 1u < s.n &&
             ((s.p[after] == '=' && s.p[after + 1u] == '=') || (s.p[after] == '!' && s.p[after + 1u] == '='))) {
           uint32_t rp = after + 2u;
           while (rp < s.n && is_ws(s.p[rp])) ++rp;
           uint32_t re = rp;
           while (re < s.n && is_word(s.p[re])) ++re;
-          if (re > rp && is_zero_or_null_tok_opt(s.slice(rp, re))) is_null_chk = true;
+          uint32_t ra = re;
+          while (ra < s.n && is_ws(s.p[ra])) ++ra;
+          if (re > rp && is_zero_or_null_tok_opt(s.slice(rp, re)) && is_expr_end_after_opt(ra)) {
+            is_null_chk = true;
+          }
         }
-        if (!is_null_chk && prev >= 1 && s.p[prev] == '=' && (s.p[prev - 1] == '=' || s.p[prev - 1] == '!')) {
+        if (!is_null_chk && is_expr_end_after_opt(after) && prev >= 1 && s.p[prev] == '=' &&
+            (s.p[prev - 1] == '=' || s.p[prev - 1] == '!')) {
           int32_t le = prev - 1;
           while (le > 0 && is_ws(s.p[le - 1])) --le;
           int32_t ls = le;
           while (ls > 0 && is_word(s.p[ls - 1])) --ls;
-          if (le > ls && is_zero_or_null_tok_opt(s.slice(static_cast<uint32_t>(ls), static_cast<uint32_t>(le)))) {
+          int32_t lp = ls - 1;
+          while (lp >= 0 && is_ws(s.p[lp])) --lp;
+          if (le > ls && is_expr_start_before_opt(lp) &&
+              is_zero_or_null_tok_opt(s.slice(static_cast<uint32_t>(ls), static_cast<uint32_t>(le)))) {
             is_null_chk = true;
           }
         }
@@ -4068,9 +4102,10 @@ static bool same_width_ptr_uses_safe_opt(
         }
         if (!is_deref) return false;
 
-        // If exact same signedness (e.g. `int32_t *` vs `int *`), any deref is 100% identical
+        // If exact same signedness (e.g. `int32_t *` vs `int *`), any deref is 100% identical.
+        // Advance by `name.n` (not `d_end`) so nested occurrences inside `name[idx]` are still checked.
         if (same_sign) {
-          pos = d_end;
+          pos += name.n;
           continue;
         }
 
@@ -4085,7 +4120,7 @@ static bool same_width_ptr_uses_safe_opt(
           bool is_plain_store = (s.p[da] == '=' && (da + 1u >= s.n || s.p[da + 1u] != '='));
           bool is_bit_store = (da + 1u < s.n && (s.p[da] == '&' || s.p[da] == '|' || s.p[da] == '^') && s.p[da + 1u] == '=');
           if (is_plain_store || is_bit_store) {
-            pos = d_end;
+            pos += name.n;
             continue;
           }
         }
@@ -4103,7 +4138,7 @@ static bool same_width_ptr_uses_safe_opt(
             Str cty = s.slice(static_cast<uint32_t>(lp + 2), static_cast<uint32_t>(dp)).trim();
             uint8_t cw = scalar_int_width_opt(cty);
             if (cw > 0u && cw <= elem_w) {
-              pos = d_end;
+              pos += name.n;
               continue;
             }
           }
@@ -4118,7 +4153,7 @@ static bool same_width_ptr_uses_safe_opt(
           if (is_ident_exact_opt(lhs_part)) {
             uint8_t lw = scalar_int_width_opt(scalar_types.get(lhs_part));
             if (lw > 0u && lw <= elem_w) {
-              pos = d_end;
+              pos += name.n;
               continue;
             }
           }
@@ -4128,19 +4163,22 @@ static bool same_width_ptr_uses_safe_opt(
         if (da < s.n && s.p[da] == ';' && dp >= 5 && ret_w > 0u && ret_w <= elem_w) {
           Str before_d = s.slice(0u, static_cast<uint32_t>(dp + 1)).trim();
           if (before_d.eq_c("return")) {
-            pos = d_end;
+            pos += name.n;
             continue;
           }
         }
 
-        // 2e. Standalone `== 0` / `!= 0` / `!(*name)` / `if (*name)` / `while (*name)`
-        if (da + 1u < s.n && ((s.p[da] == '=' && s.p[da + 1u] == '=') || (s.p[da] == '!' && s.p[da + 1u] == '='))) {
+        // 2e. Standalone `== 0` / `!= 0` (must be bounded on both LHS and RHS)
+        if (is_expr_start_before_opt(dp) && da + 1u < s.n &&
+            ((s.p[da] == '=' && s.p[da + 1u] == '=') || (s.p[da] == '!' && s.p[da + 1u] == '='))) {
           uint32_t rp = da + 2u;
           while (rp < s.n && is_ws(s.p[rp])) ++rp;
           uint32_t re = rp;
           while (re < s.n && is_word(s.p[re])) ++re;
-          if (re > rp && is_zero_or_null_tok_opt(s.slice(rp, re))) {
-            pos = d_end;
+          uint32_t ra = re;
+          while (ra < s.n && is_ws(s.p[ra])) ++ra;
+          if (re > rp && is_zero_or_null_tok_opt(s.slice(rp, re)) && is_expr_end_after_opt(ra)) {
+            pos += name.n;
             continue;
           }
         }
@@ -4215,12 +4253,12 @@ static void fold_readonly_ptr_shadows_opt(
         Str src_ty = ptr_types.get(src_ident);
         if (src_ty.n > 0u) {
           bool exact_match = src_ty.eq(dty);
-          bool safe_void_shadow = !exact_match && dty.eq_c("void *") && !has_const_kw_opt(src_ty) &&
+          bool safe_void_shadow = !exact_match && src_ty.eq_c("void *") && !has_const_kw_opt(dty) &&
                                   !void_ptr_has_deref_or_arith_opt(body, i, d.name);
           bool safe_same_width = false;
           if (!exact_match && !safe_void_shadow) {
             uint8_t sw = 0u, dw = 0u;
-            bool ss = false, ds = false;
+            uint8_t ss = 0u, ds = 0u;
             if (parse_scalar_int_ptr_elem_opt(src_ty, sw, ss) &&
                 parse_scalar_int_ptr_elem_opt(dty, dw, ds) &&
                 sw == dw &&

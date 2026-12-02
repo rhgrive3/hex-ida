@@ -1445,7 +1445,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
    * or modular 32-bit self-updates (1:1 with C++ ida_expr_narrow.cpp) */
   for (let r32Round = 0; r32Round < 3; r32Round++) {
     let r32Progressed = false;
-    const env0 = envWith([]);
+    let env0 = envWith([]);
     for (const [name, v] of vars) {
       if (narrowed.has(name) || v.param || opaque.has(name) || opaquePtr.has(name) || addrTakenVars.has(name)) continue;
       if (!(isInt(v.type) && v.type.w === 64 && !v.type.s)) continue;
@@ -1467,6 +1467,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
           const parent = p[p.length - 2];
           if (parent.k === 'asg' && parent.op === '=') continue;
           if (parent.k === 'asg' && ['+=', '-=', '*=', '&=', '|=', '^='].includes(parent.op)) {
+            if (!isInt(typeOf(parent.r, env0))) { ok = false; break; }
             hasModularOp = true;
             continue;
           }
@@ -1530,20 +1531,25 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
           }
           if (parent.k === 'bin') {
             if (['+', '-', '*', '&', '|', '^'].includes(parent.op)) {
+              const other = parent.l === child ? parent.r : parent.l;
+              if (!isInt(typeOf(parent, env0)) || !isInt(typeOf(other, env0))) break;
               hasModularOp = true;
               continue;
             }
             if (parent.op === '<<' && parent.l === child && parent.r.k === 'num') {
               const sv = numVal(parent.r);
-              if (sv && sv.val < 32n) { hasModularOp = true; continue; }
+              if (sv && sv.val < 32n && isInt(typeOf(parent, env0))) { hasModularOp = true; continue; }
             }
             break;
           }
           if (parent.k === 'un' && ['-', '~', '+'].includes(parent.op)) {
+            if (!isInt(typeOf(parent, env0))) break;
             hasModularOp = true;
             continue;
           }
           if (parent.k === 'tern' && (parent.a === child || parent.b === child)) {
+            const other = parent.a === child ? parent.b : parent.a;
+            if (!isInt(typeOf(parent, env0)) || !isInt(typeOf(other, env0))) break;
             continue;
           }
           break;
@@ -1589,6 +1595,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       }
       if (safeWithPrev) {
         setNarrowed(name, targetT, targetM);
+        env0 = envWith([]);
         r32Progressed = true;
       }
     }

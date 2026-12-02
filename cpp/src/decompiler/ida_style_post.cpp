@@ -3578,7 +3578,8 @@ static bool has_call_in_expr_post(Str s) {
 // Validate that `src_expr` is a C11-safe pointer expression (never bare int, never `void * + off`,
 // never side-effecting) and determine whether it is provably distinct from local array `dst_arr`.
 static bool validate_bulk_copy_src_ptr_post(
-    Str src_expr, Str dst_arr, const StrMap& types, const StrMap& arr_types, bool& out_distinct_obj) {
+    Str src_expr, Str dst_arr, const StrMap& types, const StrMap& arr_types,
+    bool allow_top_off, bool& out_distinct_obj) {
   out_distinct_obj = false;
   Str s = strip_all_outer_parens(src_expr).trim();
   if (s.empty()) return false;
@@ -3605,6 +3606,7 @@ static bool validate_bulk_copy_src_ptr_post(
 
   Str base_part = (op_pos > 0) ? strip_all_outer_parens(s.slice(0u, static_cast<uint32_t>(op_pos))).trim() : s;
   bool has_off = (op_pos > 0);
+  if (has_off && !allow_top_off) return false;
   if (has_off) {
     Str off_part = s.slice(static_cast<uint32_t>(op_pos) + 1u, s.n).trim();
     if (!is_simple_int_offset_post(off_part, types, arr_types)) return false;
@@ -3620,17 +3622,24 @@ static bool validate_bulk_copy_src_ptr_post(
     Str sbase = sub.slice(0u, q);
     while (q < sub.n && is_ws(sub.p[q])) ++q;
     bool tail_ok = (q == sub.n);
+    bool has_subscript = false;
     if (!tail_ok && sub.p[q] == '[') {
       int32_t cb = match_bracket(sub, q);
       tail_ok = (cb == static_cast<int32_t>(sub.n - 1u));
+      has_subscript = tail_ok;
     }
     if (!tail_ok) return false;
     if (sbase.starts_with_c("global_") || sbase.starts_with_c("__hex_global_")) {
       out_distinct_obj = true;
       return true;
     }
-    if (arr_types.get(sbase).n > 0u || types.get(sbase).n > 0u) {
+    if (arr_types.get(sbase).n > 0u) {
       out_distinct_obj = !sbase.eq(dst_arr);
+      return true;
+    }
+    Str st = types.get(sbase);
+    if (st.n > 0u) {
+      out_distinct_obj = (!has_subscript && !is_obj_ptr_type_post(st) && !sbase.eq(dst_arr));
       return true;
     }
     return false;
@@ -3773,10 +3782,22 @@ static Str rewrite_arr_bulk_copy_to_memcpy_post(
   }
   Str rhs_t = rhs_cast.slice(0u, rhs_cast.n - 1u).trim();
   if (known_type_size_post(rhs_t) != t_sz) return code;
+  {
+    Str lt_base = strip_qual_prefix_post(lhs_t);
+    Str rt_base = strip_qual_prefix_post(rhs_t);
+    const bool lhs_f = lt_base.eq_c("float");
+    const bool rhs_f = rt_base.eq_c("float");
+    const bool lhs_d = lt_base.eq_c("double");
+    const bool rhs_d = rt_base.eq_c("double");
+    if (lhs_f != rhs_f || lhs_d != rhs_d) return code;
+  }
 
-  Str src_expr = strip_all_outer_parens(rhs.slice(static_cast<uint32_t>(rcp) + 1u, rhs.n)).trim();
+  Str raw_src = rhs.slice(static_cast<uint32_t>(rcp) + 1u, rhs.n).trim();
+  const bool src_wrapped = (!raw_src.empty() && raw_src.p[0] == '(' &&
+                            match_paren(raw_src, 0u) == static_cast<int32_t>(raw_src.n - 1u));
+  Str src_expr = strip_all_outer_parens(raw_src).trim();
   bool distinct_obj = false;
-  if (!validate_bulk_copy_src_ptr_post(src_expr, arr_name, types, arr_types, distinct_obj)) return code;
+  if (!validate_bulk_copy_src_ptr_post(src_expr, arr_name, types, arr_types, src_wrapped, distinct_obj)) return code;
 
   StrBuf sb{};
   const char* fn = distinct_obj ? "memcpy" : "memmove";

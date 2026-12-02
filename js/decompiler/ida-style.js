@@ -4659,7 +4659,7 @@ function idaStyleCore(lines, options) {
     }
   }
   // Lane 1 parity: after tidyExpressions, re-run structureLoops once if goto + label remain
-  if (options.structure !== false && body.length <= 2000 && !overBudget()) {
+  if (options.structure !== false && body.length <= 2000) {
     let hasGotoPostTidy = false;
     let hasLabelPostTidy = false;
     for (let gi = 0; gi < body.length; gi++) {
@@ -4669,7 +4669,7 @@ function idaStyleCore(lines, options) {
       if (!hasLabelPostTidy && LABEL_RE.test(gr.code)) hasLabelPostTidy = true;
       if (hasGotoPostTidy && hasLabelPostTidy) break;
     }
-    if (hasGotoPostTidy && hasLabelPostTidy) {
+    if (hasGotoPostTidy && hasLabelPostTidy && !overBudget()) {
       const floatsPostTidy = new Set();
       if (sig?.params) {
         for (const [pn, pt] of sig.params) if (FLOAT_TYPES.has(pt)) floatsPostTidy.add(pn);
@@ -4688,7 +4688,14 @@ function idaStyleCore(lines, options) {
         negate: tagStdSimplifyNegate((cond) => simplifyNegations(`!(${cond})`, (n) => floatsPostTidy.has(n) || /^[dsqhb]\d+$/.test(n))),
         options: { ...options, skipFlattenElse: true },
       }, null);
-      if (loopedPostTidy) body = expandOneLiners(loopedPostTidy);
+      if (loopedPostTidy) {
+        body = expandOneLiners(loopedPostTidy);
+        for (const br of body) {
+          if (!br.removed && !br.blank && br.indent === bodyIndent && br.kind !== 'decl' && parseDecl(br.code)) {
+            br.kind = 'decl';
+          }
+        }
+      }
     }
   }
   // §3 Stage 2 (L2 -> L3): pointer rewrite hook (bails cleanly on null)
@@ -6942,47 +6949,185 @@ function idaStyleCore(lines, options) {
       return `${disjoint ? 'memcpy' : 'memmove'}(&${lhs}, ${srcPtr}, 16);`;
     };
 
-    // Lane 6 parity: `((T *)arr)[idx] = *(T *)src;` -> `memcpy/memmove(&arr[elemIdx], src, sizeof(T));`
+    // Lane 6 parity (1:1 with ida_style_post.cpp rewrite_arr_bulk_copy_to_memcpy_post):
+    // `((T *)arr)[idx] = *(T *)src;` or `*(T *)arr = *(T *)src;` -> `memcpy/memmove(&arr[elemIdx], src, sizeof(T));`
+    const isVoidPtrTypePost = (pt) => {
+      const t = stripQualPrefix(pt);
+      if (!t.endsWith('*')) return false;
+      return stripQualPrefix(t.slice(0, -1).trim()) === 'void';
+    };
+    const isObjPtrTypePost = (pt) => Boolean(pt && pt.includes('*') && !pt.includes('(*)') && !pt.includes('(* '));
+    const isSimpleIntOffsetPost = (off) => {
+      const t = stripAllOuterParens(off);
+      if (!t) return false;
+      if (parseNonnegU64LitPost(t) !== null) return true;
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(t) && !isKeywordOrTypeWord(t) && !arrTypes.has(t)) {
+        const ot = types.get(t) ?? '';
+        if (ot && !ot.includes('*') && intInfo(stripQualPrefix(ot)) != null) return true;
+      }
+      return false;
+    };
+    const validateBulkCopySrcPtrPost = (srcExpr, dstArr) => {
+      const s = stripAllOuterParens(srcExpr);
+      if (!s) return null;
+      if (s.includes('(uintptr_t)') || s.includes('(intptr_t)')) return null;
+      if (s.includes('++') || s.includes('--') || s.includes('=') || s.includes('?') || s.includes(',') || s.includes(';')) return null;
+      if (hasNonSizeofCallExpr(s)) return null;
+      let opPos = -1;
+      let dp = 0;
+      for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (ch === '(' || ch === '[') dp++;
+        else if (ch === ')' || ch === ']') dp--;
+        else if (dp === 0 && (ch === '+' || ch === '-')) {
+          if (i === 0 || opPos >= 0) return null;
+          opPos = i;
+        }
+      }
+      const basePart = opPos > 0 ? stripAllOuterParens(s.slice(0, opPos)) : s;
+      const hasOff = opPos > 0;
+      if (hasOff) {
+        const offPart = s.slice(opPos + 1).trim();
+        if (!isSimpleIntOffsetPost(offPart)) return null;
+      }
+      if (!basePart) return null;
+      if (basePart.startsWith('&') && !basePart.startsWith('&&')) {
+        const sub = basePart.slice(1).trim();
+        const am = /^([A-Za-z_][A-Za-z0-9_]*)(.*)$/.exec(sub);
+        if (!am) return null;
+        const sbase = am[1];
+        const tail = am[2].trim();
+        if (tail) {
+          if (!tail.startsWith('[')) return null;
+          let bd = 0;
+          let closeIdx = -1;
+          for (let k = 0; k < tail.length; k++) {
+            if (tail[k] === '[') bd++;
+            else if (tail[k] === ']') { bd--; if (bd === 0) { closeIdx = k; break; } }
+          }
+          if (closeIdx !== tail.length - 1) return null;
+        }
+        if (sbase.startsWith('global_') || sbase.startsWith('__hex_global_')) return { distinct: true };
+        if (arrTypes.has(sbase) || types.has(sbase)) return { distinct: sbase !== dstArr };
+        return null;
+      }
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(basePart)) {
+        if (arrTypes.has(basePart)) return { distinct: basePart !== dstArr };
+        const spt = types.get(basePart) ?? '';
+        if (isObjPtrTypePost(spt)) {
+          if (hasOff && isVoidPtrTypePost(spt)) return null;
+          return { distinct: false };
+        }
+      }
+      return null;
+    };
+
     const rewriteTypedArrCopyPost = (code) => {
-      if (!reexecutable || !code.endsWith(';') || !code.includes('*)') || !code.includes('=')) return code;
-      const m = /^\(\s*\(\s*([^()*]+?)\s*\*\s*\)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\[\s*(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\s*\]\s*=(?!=)\s*\*\s*\(\s*(?:const\s+)?([^()*]+?)\s*\*\s*\)\s*(.+);$/.exec(code.trim());
-      if (!m) return code;
-      const lhsTy = m[1].trim();
-      const arrName = m[2];
-      const idxVal = parseNonnegU64LitPost(m[3]);
-      const rhsTy = m[4].trim();
-      const rawSrc = m[5].trim();
-      if (idxVal === null) return code;
-      const tSz = knownTypeSizePost(lhsTy);
-      const rSz = knownTypeSizePost(rhsTy);
-      if (tSz < 4n || tSz !== rSz) return code;
+      const s = code.trim();
+      if (s.length < 16 || !s.endsWith(';')) return code;
+      if (s.includes('{') || s.includes('}')) return code;
+      if (s[0] !== '(' && s[0] !== '*') return code;
+      const bodyS = s.slice(0, -1).trim();
+      let dp = 0;
+      let eqPos = -1;
+      let quote = 0;
+      for (let i = 0; i < bodyS.length; i++) {
+        const ch = bodyS[i];
+        if (quote) {
+          if (ch === '\\') { i++; continue; }
+          if (ch.charCodeAt(0) === quote) quote = 0;
+          continue;
+        }
+        if (ch === '"' || ch === "'") { quote = ch.charCodeAt(0); continue; }
+        if (ch === '(' || ch === '[') dp++;
+        else if (ch === ')' || ch === ']') dp--;
+        else if (dp === 0 && ch === ';') return code;
+        else if (dp === 0 && ch === '=') {
+          if (i > 0 && '=!<>=+-*/%&|^'.includes(bodyS[i - 1])) return code;
+          if (i + 1 < bodyS.length && bodyS[i + 1] === '=') return code;
+          if (eqPos >= 0) return code;
+          eqPos = i;
+        }
+      }
+      if (eqPos <= 0 || dp !== 0) return code;
+      const lhs = bodyS.slice(0, eqPos).trim();
+      const rhs = bodyS.slice(eqPos + 1).trim();
+      if (lhs.length < 8 || rhs.length < 8) return code;
+
+      let lhsTy = '';
+      let arrName = '';
+      let idxVal = 0n;
+      if (lhs[0] === '(') {
+        const outerCp = matchParen(lhs, 0);
+        if (outerCp <= 2 || outerCp + 1 >= lhs.length) return code;
+        const tail = lhs.slice(outerCp + 1).trim();
+        if (!tail.startsWith('[') || !tail.endsWith(']')) return code;
+        const parsedIdx = parseNonnegU64LitPost(tail.slice(1, -1));
+        if (parsedIdx === null) return code;
+        idxVal = parsedIdx;
+        const inner = lhs.slice(1, outerCp).trim();
+        if (inner.length < 6 || inner[0] !== '(') return code;
+        const castCp = matchParen(inner, 0);
+        if (castCp <= 2 || castCp + 1 >= inner.length) return code;
+        const rawCast = inner.slice(1, castCp).trim();
+        if (rawCast.length < 2 || !rawCast.endsWith('*') || rawCast.includes('**') || rawCast.includes('(')) return code;
+        lhsTy = rawCast.slice(0, -1).trim();
+        arrName = stripAllOuterParens(inner.slice(castCp + 1));
+      } else if (lhs[0] === '*') {
+        let p = 1;
+        while (p < lhs.length && /\s/.test(lhs[p])) p++;
+        if (p >= lhs.length || lhs[p] !== '(') return code;
+        const castCp = matchParen(lhs, p);
+        if (castCp <= p + 2 || castCp + 1 >= lhs.length) return code;
+        const rawCast = lhs.slice(p + 1, castCp).trim();
+        if (rawCast.length < 2 || !rawCast.endsWith('*') || rawCast.includes('**') || rawCast.includes('(')) return code;
+        lhsTy = rawCast.slice(0, -1).trim();
+        arrName = stripAllOuterParens(lhs.slice(castCp + 1));
+        idxVal = 0n;
+      } else {
+        return code;
+      }
+
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(arrName) || isConstQualified(lhsTy) || constVars.has(arrName)) return code;
       const arrE = arrTypes.get(arrName) ?? '';
-      if (!arrE || isConstQualified(arrE) || constVars.has(arrName)) return code;
+      if (!arrE || isConstQualified(arrE)) return code;
       const eSz = knownTypeSizePost(arrE);
-      if (eSz === 0n) return code;
+      const tSz = knownTypeSizePost(lhsTy);
+      if (eSz === 0n || tSz < 4n) return code;
+      if (idxVal > 0x0FFFFFFFFFFFFFFFn) return code;
       const byteOff = idxVal * tSz;
       if (byteOff % eSz !== 0n) return code;
       const elemIdx = byteOff / eSz;
-      const srcExpr = stripAllOuterParens(rawSrc);
-      if (!srcExpr || hasNonSizeofCallExpr(srcExpr) || /\+\+|--/.test(srcExpr)) return code;
-      let srcGlob = false;
-      let srcBase = '';
-      if (/^&\s*([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?$/.test(srcExpr)) {
-        const gm = /^&\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(srcExpr);
-        srcBase = gm[1];
-        srcGlob = srcBase.startsWith('global_') || srcBase.startsWith('g_');
-      } else {
-        const sm = /^([A-Za-z_][A-Za-z0-9_]*)(?:\s*[+-]\s*.+)?$/.exec(srcExpr);
-        if (!sm) return code;
-        srcBase = sm[1];
-        const sTy = types.get(srcBase) ?? '';
-        const sArr = arrTypes.get(srcBase) ?? '';
-        if (!sArr && !(sTy && sTy.includes('*'))) return code;
-        if (sTy && /\bvoid\s*\*/.test(sTy) && srcExpr !== srcBase) return code;
-        srcGlob = srcBase.startsWith('global_') || srcBase.startsWith('g_');
+
+      if (rhs[0] !== '*') return code;
+      let rp = 1;
+      while (rp < rhs.length && /\s/.test(rhs[rp])) rp++;
+      if (rp >= rhs.length || rhs[rp] !== '(') return code;
+      const rcp = matchParen(rhs, rp);
+      if (rcp <= rp + 2 || rcp + 1 >= rhs.length) return code;
+      const rhsCast = rhs.slice(rp + 1, rcp).trim();
+      if (rhsCast.length < 2 || !rhsCast.endsWith('*') || rhsCast.includes('**') || rhsCast.includes('(')) return code;
+      const rhsTy = rhsCast.slice(0, -1).trim();
+      if (knownTypeSizePost(rhsTy) !== tSz) return code;
+      const lFloat = FLOAT_TYPES.has(stripQualPrefix(lhsTy));
+      const rFloat = FLOAT_TYPES.has(stripQualPrefix(rhsTy));
+      if (lFloat !== rFloat) return code;
+      if (lFloat && stripQualPrefix(lhsTy) !== stripQualPrefix(rhsTy)) return code;
+
+      const rawAfterCast = rhs.slice(rcp + 1).trim();
+      if (!rawAfterCast.startsWith('(')) {
+        let topD = 0;
+        for (let k = 0; k < rawAfterCast.length; k++) {
+          const ch = rawAfterCast[k];
+          if (ch === '(' || ch === '[') topD++;
+          else if (ch === ')' || ch === ']') topD--;
+          else if (topD === 0 && (ch === '+' || ch === '-')) return code;
+        }
       }
-      const disjoint = srcGlob || ((arrTypes.has(srcBase) || localVars.has(srcBase)) && srcBase !== arrName);
-      return `${disjoint ? 'memcpy' : 'memmove'}(&${arrName}[${elemIdx.toString()}], ${rawSrc}, ${tSz.toString()});`;
+      const srcExpr = stripAllOuterParens(rawAfterCast);
+      const vRes = validateBulkCopySrcPtrPost(srcExpr, arrName);
+      if (!vRes) return code;
+      return `${vRes.distinct ? 'memcpy' : 'memmove'}(&${arrName}[${elemIdx.toString()}], ${srcExpr}, ${tSz.toString()});`;
     };
 
     // 1. Strip redundant casts on all live non-decl lines
@@ -7009,7 +7154,7 @@ function idaStyleCore(lines, options) {
         const next = rewriteArrAndBytePtrDerefsPost(r.code);
         if (next !== r.code) r.code = next;
       }
-      if (reexecutable && r.code.includes('*)') && r.code.includes('=')) {
+      if (arrTypes.size > 0 && (r.code.includes('*(') || r.code.includes('* ('))) {
         const next = rewriteTypedArrCopyPost(r.code);
         if (next !== r.code) r.code = next;
       }
@@ -7158,72 +7303,263 @@ function idaStyleCore(lines, options) {
       return null;
     };
 
-    // 2b. Lane 3 parity: fold exact-type non-const read-only pointer shadow decl `T *t2 = (T *)param;` -> `param`
+    // 2b. Lane 3 parity (1:1 with ida_style_opt.cpp fold_readonly_ptr_shadows_opt)
     if (activeSig?.params && activeSig.params.size > 0) {
+      const parseScalarIntPtrElemPost = (rawPtrTy) => {
+        const nt = normType(rawPtrTy);
+        if (!nt || isConstQualified(nt)) return null;
+        const firstStar = nt.indexOf('*');
+        if (firstStar <= 0 || firstStar !== nt.lastIndexOf('*') || firstStar + 1 !== nt.length) return null;
+        const e = nt.slice(0, firstStar).trim();
+        if (e === 'char') return { w: 8, s: true, isChar: true };
+        if (e === 'int8_t' || e === 'signed char' || e === '__int8') return { w: 8, s: true, isChar: false };
+        if (e === 'uint8_t' || e === 'unsigned char' || e === 'unsigned __int8' || e === 'uint8' || e === '_BYTE') return { w: 8, s: false, isChar: false };
+        if (e === 'int16_t' || e === 'short' || e === 'signed short' || e === '__int16') return { w: 16, s: true, isChar: false };
+        if (e === 'uint16_t' || e === 'unsigned short' || e === 'unsigned __int16' || e === 'uint16' || e === '_WORD') return { w: 16, s: false, isChar: false };
+        if (e === 'int32_t' || e === 'int' || e === 'signed int' || e === 'signed' || e === '__int32') return { w: 32, s: true, isChar: false };
+        if (e === 'uint32_t' || e === 'unsigned int' || e === 'unsigned' || e === 'unsigned __int32' || e === 'uint32' || e === '_DWORD') return { w: 32, s: false, isChar: false };
+        if (e === 'int64_t' || e === 'long' || e === 'long long' || e === 'signed long' || e === 'signed long long' || e === '__int64') return { w: 64, s: true, isChar: false };
+        if (e === 'uint64_t' || e === 'uint64' || e === 'unsigned long' || e === 'unsigned long long' || e === 'unsigned __int64' || e === 'size_t' || e === 'uintptr_t' || e === '_QWORD') return { w: 64, s: false, isChar: false };
+        return null;
+      };
+      const scalarIntWidthPost = (rawTy) => {
+        const e = String(rawTy ?? '').trim();
+        if (!e || e.includes('*')) return 0;
+        if (e === 'int8_t' || e === 'uint8_t' || e === 'char' || e === 'signed char' || e === 'unsigned char' || e === 'uint8' || e === '_BYTE' || e === '__int8' || e === 'unsigned __int8') return 8;
+        if (e === 'int16_t' || e === 'uint16_t' || e === 'short' || e === 'unsigned short' || e === 'uint16' || e === '_WORD' || e === '__int16' || e === 'unsigned __int16') return 16;
+        if (e === 'int32_t' || e === 'uint32_t' || e === 'int' || e === 'unsigned int' || e === 'unsigned' || e === 'signed' || e === 'uint32' || e === '_DWORD' || e === '__int32' || e === 'unsigned __int32') return 32;
+        if (e === 'int64_t' || e === 'uint64_t' || e === 'uint64' || e === 'long' || e === 'long long' || e === 'unsigned long' || e === 'unsigned long long' || e === 'size_t' || e === 'uintptr_t' || e === '_QWORD' || e === '__int64' || e === 'unsigned __int64') return 64;
+        return 0;
+      };
+      const isZeroOrNullTokPost = (tok) => /^(?:NULL|0(?:[uU]|[lL]{1,2}|[uU][lL]{1,2})?)$/.test(tok.trim());
+      const shadowPtrTypes = new Map();
+      const shadowScalarTypes = new Map();
+      const retW = scalarIntWidthPost(normType(activeSig.ret ?? ''));
+      for (const [pk, pv] of activeSig.params) {
+        const pty = normType(pv);
+        if (pty.includes('*') && !pty.includes('(*)')) shadowPtrTypes.set(pk, pty);
+        else shadowScalarTypes.set(pk, pty);
+      }
       for (let i = 0; i < body.length; i++) {
         const r = body[i];
-        if (r.removed || r.blank || r.kind !== 'decl') continue;
+        if (r.removed || r.blank || r.indent !== bodyIndent || r.kind !== 'decl') continue;
         const d = parseDecl(r.code);
-        if (!d || d.isArray || !d.init || !d.type || !d.type.includes('*')) continue;
-        if (isConstQualified(d.type) || constVars.has(d.name) || addrTaken.has(d.name)) continue;
-        let rhsInit = d.init.trim();
-        const castPfx = /^\(\s*([^()]+\*)\s*\)\s*(.+)$/.exec(rhsInit);
-        if (castPfx) {
-          if (normType(castPfx[1].trim()) !== normType(d.type)) continue;
-          rhsInit = stripAllOuterParens(castPfx[2]);
+        if (d && !d.isArray && d.name && d.type && !d.type.includes('*')) {
+          shadowScalarTypes.set(d.name, normType(d.type));
         }
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(rhsInit)) continue;
-        const paramTy = activeSig.params.get(rhsInit);
-        if (!paramTy || isConstQualified(paramTy) || constVars.has(rhsInit)) continue;
-        const exactMatch = normType(paramTy) === normType(d.type);
-        let isSignDiff = false;
-        if (!exactMatch) {
-          if (d.type.includes('**') || paramTy.includes('**')) continue;
-          const dElem = stripQualPrefix(d.type.slice(0, d.type.lastIndexOf('*')));
-          const pElem = stripQualPrefix(paramTy.slice(0, paramTy.lastIndexOf('*')));
-          const di = intInfo(dElem);
-          const pi = intInfo(pElem);
-          if (!di || !pi || di.w !== pi.w) continue;
-          isSignDiff = true;
-        }
-        const vEsc = d.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const pEsc = rhsInit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const vMutRe = new RegExp(`(?:^\\s*${vEsc}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)|\\b${vEsc}\\s*(?:\\+\\+|--)|(?:\\+\\+|--)\\s*${vEsc}\\b)`);
-        const pMutRe = new RegExp(`(?:^\\s*${pEsc}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)|\\b${pEsc}\\s*(?:\\+\\+|--)|(?:\\+\\+|--)\\s*${pEsc}\\b)`);
-        let safeShadow = true;
-        for (let k = i + 1; k < body.length; k++) {
-          const rk = body[k];
-          if (rk.removed || rk.blank) continue;
-          const c = rk.code;
-          if (vMutRe.test(c) || pMutRe.test(c)) { safeShadow = false; break; }
-          if (isSignDiff && countIdent(c, d.name) > 0) {
-            // Strict safety gate for same-width sign-differing pointers:
-            // Only allow deref (*v / v[idx]) without sign-sensitive ops, or NULL comparison.
-            if (/[?:]/.test(c) || new RegExp(`&\\s*${vEsc}\\b`).test(c)) { safeShadow = false; break; }
-            if (/^return\b/.test(c) && new RegExp(`\\b${vEsc}\\b`).test(c.replace(new RegExp(`(?:\\*\\s*${vEsc}\\b|${vEsc}\\s*\\[[^\\]]+\\])`, 'g'), ''))) {
-              safeShadow = false; break;
+      }
+      const sameWidthPtrUsesSafePost = (skipIdx, name, elemW, sameSign) => {
+        for (let i = 0; i < body.length; i++) {
+          if (i === skipIdx) continue;
+          const r = body[i];
+          if (r.removed || r.blank) continue;
+          let s = r.code;
+          const cmtAt = s.indexOf('//');
+          if (cmtAt >= 0) s = s.slice(0, cmtAt);
+          if (!s.includes(name)) continue;
+          let pos = 0;
+          while (pos + name.length <= s.length) {
+            if (s[pos] === '"' || s[pos] === "'") {
+              const q = s[pos++];
+              while (pos < s.length) {
+                if (s[pos] === '\\') { pos += 2; continue; }
+                if (s[pos] === q) { pos++; break; }
+                pos++;
+              }
+              continue;
             }
-            // Strip safe derefs and NULL checks; if any bare mention of v remains (e.g. call arg, assign RHS, ptr cmp), bail
-            const stripped = c
-              .replace(new RegExp(`\\*\\s*${vEsc}\\b`, 'g'), ' ')
-              .replace(new RegExp(`\\b${vEsc}\\s*\\[[^\\]]+\\]`, 'g'), ' ')
-              .replace(new RegExp(`\\b${vEsc}\\s*(?:==|!=)\\s*(?:0|NULL)\\b`, 'g'), ' ')
-              .replace(new RegExp(`\\b(?:0|NULL)\\s*(?:==|!=)\\s*${vEsc}\\b`, 'g'), ' ')
-              .replace(new RegExp(`!\\s*${vEsc}\\b`, 'g'), ' ')
-              .replace(new RegExp(`\\b(?:if|while)\\s*\\(\\s*${vEsc}\\s*\\)`, 'g'), ' ');
-            if (countIdent(stripped, d.name) > 0) { safeShadow = false; break; }
-            // Reject sign-sensitive ops (<, <=, >, >=, /, %, >>) on lines dereferencing v
-            if (/(?:<|>|(?<!\/)\/(?!\/)|%|>>)/.test(c)) { safeShadow = false; break; }
+            if (s.startsWith(name, pos) &&
+                (pos === 0 || !/[A-Za-z0-9_]/.test(s[pos - 1])) &&
+                (pos + name.length === s.length || !/[A-Za-z0-9_]/.test(s[pos + name.length]))) {
+              let prev = pos - 1;
+              while (prev >= 0 && /\s/.test(s[prev])) prev--;
+              if (prev >= 0 && (s[prev] === '.' || (s[prev] === '>' && prev > 0 && s[prev - 1] === '-'))) {
+                pos += name.length;
+                continue;
+              }
+              let after = pos + name.length;
+              while (after < s.length && /\s/.test(s[after])) after++;
+
+              // Case 1: NULL check (`!name`, `name == 0/NULL`, `name != 0/NULL`, `0/NULL == name`, `0/NULL != name`)
+              let isNullChk = false;
+              if (prev >= 0 && s[prev] === '!' && (prev === 0 || s[prev - 1] !== '!')) {
+                if (after >= s.length || (s[after] !== '[' && s[after] !== '+' && s[after] !== '-' && s[after] !== '*')) {
+                  isNullChk = true;
+                }
+              }
+              if (!isNullChk && after + 1 < s.length &&
+                  ((s[after] === '=' && s[after + 1] === '=') || (s[after] === '!' && s[after + 1] === '='))) {
+                let rp = after + 2;
+                while (rp < s.length && /\s/.test(s[rp])) rp++;
+                let re = rp;
+                while (re < s.length && /[A-Za-z0-9_]/.test(s[re])) re++;
+                if (re > rp && isZeroOrNullTokPost(s.slice(rp, re))) isNullChk = true;
+              }
+              if (!isNullChk && prev >= 1 && s[prev] === '=' && (s[prev - 1] === '=' || s[prev - 1] === '!')) {
+                let le = prev - 1;
+                while (le > 0 && /\s/.test(s[le - 1])) le--;
+                let ls = le;
+                while (ls > 0 && /[A-Za-z0-9_]/.test(s[ls - 1])) ls--;
+                if (le > ls && isZeroOrNullTokPost(s.slice(ls, le))) isNullChk = true;
+              }
+              if (isNullChk) { pos += name.length; continue; }
+
+              // Case 2: Dereference (`*name` or `name[idx]`)
+              let isDeref = false;
+              let dStart = pos;
+              let dEnd = pos + name.length;
+              if (after < s.length && s[after] === '[') {
+                let d = 1;
+                let k = after + 1;
+                while (k < s.length && d > 0) {
+                  if (s[k] === '[') d++;
+                  else if (s[k] === ']') d--;
+                  k++;
+                }
+                if (d === 0) { isDeref = true; dEnd = k; }
+              } else if (prev >= 0 && s[prev] === '*') {
+                let pp = prev - 1;
+                while (pp >= 0 && /\s/.test(s[pp])) pp--;
+                if (pp < 0 || (!/[A-Za-z0-9_]/.test(s[pp]) && s[pp] !== ')' && s[pp] !== ']')) {
+                  isDeref = true;
+                  dStart = prev;
+                }
+              }
+              if (!isDeref) return false;
+              if (sameSign) { pos += name.length; continue; }
+
+              let da = dEnd;
+              while (da < s.length && /\s/.test(s[da])) da++;
+              let dp = dStart - 1;
+              while (dp >= 0 && /\s/.test(s[dp])) dp--;
+
+              // 2a. Plain store LHS (`=`, `&=`, `|=`, `^=`)
+              if (dp < 0 && da < s.length) {
+                const isPlainStore = s[da] === '=' && (da + 1 >= s.length || s[da + 1] !== '=');
+                const isBitStore = da + 1 < s.length && (s[da] === '&' || s[da] === '|' || s[da] === '^') && s[da + 1] === '=';
+                if (isPlainStore || isBitStore) { pos += name.length; continue; }
+              }
+              // 2b. Explicit integer cast of width <= elemW
+              if (dp >= 0 && s[dp] === ')') {
+                let d = 1;
+                let lp = dp - 1;
+                while (lp >= 0 && d > 0) {
+                  if (s[lp] === ')') d++;
+                  else if (s[lp] === '(') d--;
+                  lp--;
+                }
+                if (d === 0) {
+                  const cw = scalarIntWidthPost(s.slice(lp + 2, dp).trim());
+                  if (cw > 0 && cw <= elemW) { pos += name.length; continue; }
+                }
+              }
+              // 2c. Standalone RHS of `lhs = *name;` with scalar int lhs of width <= elemW
+              if (da < s.length && s[da] === ';' && dp >= 0 && s[dp] === '=' &&
+                  (dp === 0 || !'=!<>+-*/%&|^'.includes(s[dp - 1]))) {
+                const lhsPart = s.slice(0, dp).trim();
+                if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(lhsPart)) {
+                  const lw = scalarIntWidthPost(shadowScalarTypes.get(lhsPart));
+                  if (lw > 0 && lw <= elemW) { pos += name.length; continue; }
+                }
+              }
+              // 2d. Standalone `return *name;` with retW <= elemW
+              if (da < s.length && s[da] === ';' && dp >= 5 && retW > 0 && retW <= elemW) {
+                if (s.slice(0, dp + 1).trim() === 'return') { pos += name.length; continue; }
+              }
+              // 2e. Standalone `== 0/NULL` / `!= 0/NULL`
+              if (da + 1 < s.length && ((s[da] === '=' && s[da + 1] === '=') || (s[da] === '!' && s[da + 1] === '='))) {
+                let rp = da + 2;
+                while (rp < s.length && /\s/.test(s[rp])) rp++;
+                let re = rp;
+                while (re < s.length && /[A-Za-z0-9_]/.test(s[re])) re++;
+                if (re > rp && isZeroOrNullTokPost(s.slice(rp, re))) { pos += name.length; continue; }
+              }
+              return false;
+            }
+            pos++;
           }
         }
-        if (!safeShadow) continue;
-        const vRepRe = new RegExp(`\\b${vEsc}\\b`, 'g');
-        for (let k = i + 1; k < body.length; k++) {
-          const rk = body[k];
-          if (rk.removed || rk.blank) continue;
-          if (rk.code.includes(d.name)) rk.code = rk.code.replace(vRepRe, rhsInit);
+        return true;
+      };
+      const hasInnerShadowDeclPost = (nm) => {
+        for (let k = 0; k < body.length; k++) {
+          const bk = body[k];
+          if (bk.removed || bk.blank || bk.indent === bodyIndent || bk.kind !== 'decl') continue;
+          const dk = parseDecl(bk.code);
+          if (dk && dk.name === nm) return true;
         }
-        r.removed = true;
+        return false;
+      };
+      const identMutOrAddrOrSizeofPost = (skipIdx, nm) => {
+        const esc = nm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(`(?:\\b${esc}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)|\\b${esc}\\s*(?:\\+\\+|--)|(?:\\+\\+|--)\\s*${esc}\\b|&\\s*(?:\\(\\s*)?${esc}\\b|\\bsizeof\\s*\\(\\s*${esc}\\s*\\))`);
+        for (let k = 0; k < body.length; k++) {
+          if (k === skipIdx) continue;
+          const bk = body[k];
+          if (bk.removed || bk.blank) continue;
+          if (re.test(bk.code)) return true;
+        }
+        return false;
+      };
+
+      for (let i = 0; i < body.length; i++) {
+        const r = body[i];
+        if (r.removed || r.blank || r.indent !== bodyIndent || r.kind !== 'decl') continue;
+        if (/\b(?:static|volatile)\b/.test(r.code)) continue;
+        const d = parseDecl(r.code);
+        if (!d || d.isArray || !d.name) continue;
+        const dty = normType(d.type ?? '');
+        if (!dty.includes('*') || dty.includes('(*)')) continue;
+
+        let folded = false;
+        if (d.init != null && d.init.trim()) {
+          const init = d.init.trim();
+          let srcIdent = '';
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(init)) {
+            srcIdent = init;
+          } else if (init.startsWith('(')) {
+            const cl = matchParen(init, 0);
+            if (cl > 2 && cl + 1 < init.length) {
+              const castTy = normType(init.slice(1, cl));
+              const rest = stripAllOuterParens(init.slice(cl + 1));
+              if (castTy === dty && /^[A-Za-z_][A-Za-z0-9_]*$/.test(rest)) srcIdent = rest;
+            }
+          }
+          if (srcIdent && srcIdent !== d.name && shadowPtrTypes.has(srcIdent)) {
+            const srcTy = shadowPtrTypes.get(srcIdent);
+            const exactMatch = srcTy === dty;
+            let safeVoidShadow = false;
+            if (!exactMatch && dty === 'void *' && !isConstQualified(srcTy)) {
+              const esc = d.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const badVoidRe = new RegExp(`(?:\\*\\s*${esc}\\b|\\b${esc}\\s*\\[|\\b${esc}\\s*[+-]|[+-]\\s*${esc}\\b)`);
+              safeVoidShadow = !body.some((bk, bi) => bi !== i && !bk.removed && !bk.blank && badVoidRe.test(bk.code));
+            }
+            let safeSameWidth = false;
+            if (!exactMatch && !safeVoidShadow) {
+              const si = parseScalarIntPtrElemPost(srcTy);
+              const di = parseScalarIntPtrElemPost(dty);
+              if (si && di && si.w === di.w &&
+                  sameWidthPtrUsesSafePost(i, d.name, di.w, (si.s === di.s) && (si.isChar === di.isChar))) {
+                safeSameWidth = true;
+              }
+            }
+            if ((exactMatch || safeVoidShadow || safeSameWidth) &&
+                !hasInnerShadowDeclPost(d.name) && !hasInnerShadowDeclPost(srcIdent) &&
+                !identMutOrAddrOrSizeofPost(i, d.name) && !identMutOrAddrOrSizeofPost(i, srcIdent)) {
+              const vEsc = d.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const vRepRe = new RegExp(`\\b${vEsc}\\b`, 'g');
+              for (let k = 0; k < body.length; k++) {
+                if (k === i) continue;
+                const rk = body[k];
+                if (rk.removed || rk.blank) continue;
+                if (rk.code.includes(d.name)) rk.code = rk.code.replace(vRepRe, srcIdent);
+              }
+              r.removed = true;
+              folded = true;
+            }
+          }
+        }
+        if (!folded) shadowPtrTypes.set(d.name, dty);
       }
     }
 

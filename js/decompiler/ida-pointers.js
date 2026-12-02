@@ -973,6 +973,104 @@ function divideTermBySize(rawTerm, D, varTypes) {
  * Divides a list of signed offset terms `[{ sign, expr }]` by `D` (BigInt).
  * Returns `{ text, isZero, termCount }` or `null` if any term is not cleanly divisible.
  */
+const SAFE_SCALED_VAR_TYPE_RE = /^(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|uintptr_t|int|int32_t|int32|__int32|signed|signed\s+int|long|long\s+long|unsigned\s+long|unsigned\s+long\s+long|size_t|ptrdiff_t|ssize_t)$/;
+const ANY_INT_VAR_TYPE_RE = /^(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|uintptr_t|int|int32_t|int32|__int32|signed|signed\s+int|long|long\s+long|unsigned\s+long|unsigned\s+long\s+long|size_t|ptrdiff_t|ssize_t|uint32_t|uint32|unsigned\s+int|unsigned|_DWORD|uint16_t|uint16|unsigned\s+short|short|int16_t|int16|uint8_t|uint8|unsigned\s+char|int8_t|int8|signed\s+char|char)$/;
+const SAFE_SCALED_CAST_RE = /^(?:int64_t|uint64_t|uint64|size_t|uintptr_t|ptrdiff_t|long|long\s+long|unsigned\s+long|unsigned\s+long\s+long|int|int32_t)$/;
+
+function isSafeScaledIdx(expr, varTypes, allowU32With64Scale = false) {
+  let t = stripOuterParens(expr);
+  if (!t) return false;
+  let hasSafeCast = false;
+  while (t.length >= 5 && t.startsWith('(')) {
+    const cl = matchParen(t, 0);
+    if (cl < 2 || cl + 1 >= t.length) break;
+    const cty = t.slice(1, cl).trim();
+    const okCty = SAFE_SCALED_CAST_RE.test(cty) || (allowU32With64Scale && ANY_INT_VAR_TYPE_RE.test(cty));
+    if (!okCty) return false;
+    hasSafeCast = true;
+    t = stripOuterParens(t.slice(cl + 1));
+  }
+  if (!t) return false;
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(t)) {
+    if (hasSafeCast) return true;
+    const ty = varTypes.get(t);
+    if (!ty) return false;
+    return allowU32With64Scale ? ANY_INT_VAR_TYPE_RE.test(ty) : SAFE_SCALED_VAR_TYPE_RE.test(ty);
+  }
+  return false;
+}
+
+function divideScaledTerm(rawTerm, D, varTypes) {
+  const baseDiv = divideTermBySize(rawTerm, D, varTypes);
+  if (baseDiv) return baseDiv;
+  if (D <= 1n) return null;
+  const term = stripOuterParens(rawTerm);
+  if (!hasLowerPrecThanMul(term)) {
+    const mul = splitTopBinaryOp(term, '*');
+    if (mul) {
+      const [lhs, rhs] = mul;
+      const lClean = stripOuterParens(lhs);
+      const rClean = stripOuterParens(rhs);
+      const emitScaled = (idxExpr, k, is64Scale) => {
+        if (k <= 0n || k % D !== 0n) return null;
+        if (!isSafeScaledIdx(idxExpr, varTypes, is64Scale)) return null;
+        const cleanIdx = stripRedundantU64Cast(idxExpr, varTypes);
+        const q = k / D;
+        if (q === 1n) return { expr: cleanIdx, isZero: false };
+        const idxStr = isUnaryExpr(cleanIdx) ? cleanIdx : `(${cleanIdx})`;
+        return { expr: `${idxStr} * ${is64Scale ? `${q}ULL` : q}`, isZero: false };
+      };
+      const rC = parseScaleConstOrSizeof(rClean);
+      if (rC !== null) {
+        const res = emitScaled(lhs, rC.val, rC.is64);
+        if (res) return res;
+      }
+      const lC = parseScaleConstOrSizeof(lClean);
+      if (lC !== null) {
+        const res = emitScaled(rhs, lC.val, lC.is64);
+        if (res) return res;
+      }
+    }
+  }
+  const sh = splitTopBinaryOp(term, '<<');
+  if (sh) {
+    const [lhs, rhs] = sh;
+    const shiftAmt = parseIntLiteral(stripOuterParens(rhs));
+    if (shiftAmt !== null && shiftAmt > 0n && shiftAmt < 64n && (1n << shiftAmt) === D && isSafeScaledIdx(lhs, varTypes, false)) {
+      return { expr: stripOuterParens(lhs), isZero: false };
+    }
+  }
+  return null;
+}
+
+function divideScaledOffsets(offsetTerms, D, varTypes) {
+  const base = divideOffsetsBySize(offsetTerms, D, varTypes);
+  if (base) return base;
+  if (D <= 1n || offsetTerms.length === 0) return null;
+  const parts = [];
+  let constAcc = 0n;
+  let hasConst = false;
+  for (const { sign, expr } of offsetTerms) {
+    const div = divideScaledTerm(expr, D, varTypes);
+    if (!div) return null;
+    if (div.isZero) continue;
+    const asLit = parseIntLiteral(div.expr);
+    if (asLit !== null) {
+      constAcc += sign === '-' ? -asLit : asLit;
+      hasConst = true;
+    } else {
+      parts.push({ sign, expr: div.expr });
+    }
+  }
+  if (hasConst && constAcc !== 0n) {
+    if (constAcc < 0n) parts.push({ sign: '-', expr: (-constAcc).toString() });
+    else parts.push({ sign: '+', expr: constAcc.toString() });
+  }
+  if (parts.length === 0) return { text: '0', isZero: true, termCount: 0, leadSign: '+' };
+  const text = parts.map((p, i) => (i === 0 ? (p.sign === '-' ? `-${p.expr}` : p.expr) : `${p.sign === '-' ? ' - ' : ' + '}${p.expr}`)).join('');
+  return { text, isZero: false, termCount: parts.length, leadSign: parts[0].sign, parts };
+}
+
 function divideOffsetsBySize(offsetTerms, D, varTypes) {
   if (offsetTerms.length === 0) return { text: '0', isZero: true, termCount: 0, leadSign: '+' };
   const parts = [];
@@ -3118,10 +3216,7 @@ export function rewritePointers(recs, options = {}) {
     info.set(name, {
       derefTypes: new Map(), // elem -> count
       castTypes: new Map(),  // elem -> count (includes 'void')
-      libcTypes: new Map(),
-      libcRoStrCount: 0,
-      libcOtherCharCount: 0,
-      hasVoidOrigin: false,  // 'char' | 'void' -> count
+      libcTypes: new Map(),  // 'char' | 'void' -> count
       existingLinks: new Set(), // elemType from existingPtrs
       links: new Set(),      // other candidate names (type-sharing component)
       disqBackLinks: new Set(), // if other is disqualified, X must also be disqualified
@@ -3174,9 +3269,59 @@ export function rewritePointers(recs, options = {}) {
       return false;
     };
 
+    const isExtAddrAtom = (s) => {
+      const t = stripOuterParens(s);
+      if (t.length < 2 || t[0] !== '&' || t[1] === '&') return false;
+      const rest = t.slice(1).trim();
+      if (!rest || !/[A-Za-z_]/.test(rest[0])) return false;
+      let p = 0;
+      while (p < rest.length && /[A-Za-z0-9_]/.test(rest[p])) p++;
+      while (p < rest.length) {
+        if (rest[p] === '.') {
+          p++;
+          if (p >= rest.length || !/[A-Za-z_]/.test(rest[p])) return false;
+          while (p < rest.length && /[A-Za-z0-9_]/.test(rest[p])) p++;
+        } else if (rest[p] === '-' && rest[p + 1] === '>') {
+          p += 2;
+          if (p >= rest.length || !/[A-Za-z_]/.test(rest[p])) return false;
+          while (p < rest.length && /[A-Za-z0-9_]/.test(rest[p])) p++;
+        } else if (rest[p] === '[') {
+          let d = 1;
+          p++;
+          while (p < rest.length && d > 0) {
+            if (rest[p] === '[') d++;
+            else if (rest[p] === ']') d--;
+            else if (rest[p] === '(' || rest[p] === ';') return false;
+            p++;
+          }
+          if (d !== 0) return false;
+        } else {
+          return false;
+        }
+      }
+      return true;
+    };
+    const isExtPtrSource = (rhs) => {
+      const uncast = unwrapU64Cast(String(rhs ?? '').trim());
+      if (!uncast) return null;
+      if (uncast.length >= 2 && uncast.startsWith('"') && uncast.endsWith('"')) {
+        return { kind: 'charret', expr: uncast };
+      }
+      const terms = splitAdditiveTerms(uncast);
+      if (terms) {
+        for (const tm of terms) {
+          if (tm.sign !== '+') continue;
+          const base = unwrapU64Cast(tm.expr);
+          if (isExtAddrAtom(base)) return { kind: 'addr', expr: uncast };
+        }
+      }
+      return null;
+    };
+
     // Check declaration initializer if any
     if (cand.declIdx >= 0 && cand.init !== null && cand.init !== undefined) {
-      let src = isSimplePointerSourceRhs(cand.init, existingPtrs, candidates);
+      let src = isSimplePointerSourceRhs(cand.init, existingPtrs, candidates)
+        ?? isExtPtrSource(cand.init);
       if (!src) {
         if (!isReexecI64ParamIdent(cand.init)) {
           disqualified.add(X);
@@ -3194,9 +3339,9 @@ export function rewritePointers(recs, options = {}) {
             st.offsets.push({ offsetTerms: src.offsetTerms, derefElem: null, kind: 'copy' });
           }
         } else if (existingPtrs.has(src.base)) {
-          st.existingLinks.add(existingPtrs.get(src.base).elem);
-          if (src.base === 'stack_buf') st.hasVoidOrigin = true;
-          if (src.offsetTerms.length > 0) {
+          const exInfo = existingPtrs.get(src.base);
+          st.existingLinks.add(exInfo.elem);
+          if (src.offsetTerms.length > 0 && (cand.isParam || ELEM_SIZE.get(exInfo.elem) !== 1)) {
             st.hasNonZeroOffset = true;
             st.offsets.push({ offsetTerms: src.offsetTerms, derefElem: null, kind: 'copy' });
           }
@@ -3205,12 +3350,10 @@ export function rewritePointers(recs, options = {}) {
         st.castTypes.set(src.elem, (st.castTypes.get(src.elem) ?? 0) + 1);
       } else if (src.kind === 'charret') {
         st.libcTypes.set('char', (st.libcTypes.get('char') ?? 0) + 1);
-        st.libcOtherCharCount++;
       } else if (src.kind === 'memload') {
         st.hasMemLoadAssign = true;
-      } else if (src.kind === 'alloc') {
-        st.hasVoidOrigin = true;
-        if (isReexec) st.libcTypes.set('void', (st.libcTypes.get('void') ?? 0) + 1);
+      } else if (src.kind === 'alloc' && isReexec) {
+        st.libcTypes.set('void', (st.libcTypes.get('void') ?? 0) + 1);
       }
     }
 
@@ -3321,13 +3464,6 @@ export function rewritePointers(recs, options = {}) {
           if (dec) {
             const ltype = argKind === 'char' ? 'char' : 'void';
             st.libcTypes.set(ltype, (st.libcTypes.get(ltype) ?? 0) + 1);
-            if (argKind === 'char') {
-              if (call.fn === 'strlen' || call.fn === 'strcmp' || call.fn === 'strncmp' || call.fn === 'puts' || call.fn === 'perror') {
-                st.libcRoStrCount++;
-              } else {
-                st.libcOtherCharCount++;
-              }
-            }
             if (dec.offsetTerms.length > 0) {
               st.hasNonZeroOffset = true;
               st.offsets.push({ offsetTerms: dec.offsetTerms, derefElem: null, kind: 'libc' });
@@ -3371,6 +3507,29 @@ export function rewritePointers(recs, options = {}) {
         }
       }
 
+      // 2c. Read-only POSIX perror(const char *) first argument
+      if (code.includes('perror')) {
+        const pm = /\bperror\s*\(/.exec(code);
+        if (pm) {
+          const op = pm.index + pm[0].length - 1;
+          const cl = matchParen(code, op);
+          if (cl > op) {
+            const aStart = op + 1;
+            const aEnd = cl;
+            const innerPos = positions.filter((p) => p >= aStart && p < aEnd && !covered.has(p));
+            if (innerPos.length === 1) {
+              let a0 = code.slice(aStart, aEnd).trim();
+              a0 = a0.replace(/^\(\s*(?:const\s+)?char\s*\*\s*\)\s*/, '');
+              a0 = unwrapU64Cast(a0);
+              if (stripOuterParens(a0) === X) {
+                st.libcTypes.set('char', (st.libcTypes.get('char') ?? 0) + 1);
+                covered.add(innerPos[0]);
+              }
+            }
+          }
+        }
+      }
+
       // 3. Step statement: `X += offset;` / `X -= offset;` / `++X;` / `--X;` / `X++;` / `X--;`
       const stepM = stepRe.exec(code);
       if (stepM) {
@@ -3391,7 +3550,8 @@ export function rewritePointers(recs, options = {}) {
       // 4. Assignment to X: `X = rhs;`
       const asgM = assignRe.exec(code);
       if (asgM) {
-        let src = isSimplePointerSourceRhs(asgM[1], existingPtrs, candidates);
+        let src = isSimplePointerSourceRhs(asgM[1], existingPtrs, candidates)
+          ?? isExtPtrSource(asgM[1]);
         if (!src && isReexecI64ParamIdent(asgM[1])) {
           src = { kind: 'none' };
         }
@@ -3417,21 +3577,19 @@ export function rewritePointers(recs, options = {}) {
                 st.offsets.push({ offsetTerms: src.offsetTerms, derefElem: null, kind: 'copy' });
               }
             } else if (existingPtrs.has(src.base)) {
-              st.existingLinks.add(existingPtrs.get(src.base).elem);
-              if (src.base === 'stack_buf') st.hasVoidOrigin = true;
-              if (src.offsetTerms.length > 0) {
+              const exInfo = existingPtrs.get(src.base);
+              st.existingLinks.add(exInfo.elem);
+              if (src.offsetTerms.length > 0 && (cand.isParam || ELEM_SIZE.get(exInfo.elem) !== 1)) {
                 st.hasNonZeroOffset = true;
                 st.offsets.push({ offsetTerms: src.offsetTerms, derefElem: null, kind: 'copy' });
               }
             }
           } else if (src.kind === 'charret') {
             st.libcTypes.set('char', (st.libcTypes.get('char') ?? 0) + 1);
-            st.libcOtherCharCount++;
           } else if (src.kind === 'memload') {
             st.hasMemLoadAssign = true;
-          } else if (src.kind === 'alloc') {
-            st.hasVoidOrigin = true;
-            if (isReexec) st.libcTypes.set('void', (st.libcTypes.get('void') ?? 0) + 1);
+          } else if (src.kind === 'alloc' && isReexec) {
+            st.libcTypes.set('void', (st.libcTypes.get('void') ?? 0) + 1);
           }
         }
       }
@@ -3662,16 +3820,9 @@ export function rewritePointers(recs, options = {}) {
     let hasNonZeroOffset = false;
     let hasByteSub = false;
     let totalUses = 0;
-    let libcRoStr = 0;
-    let libcOtherChar = 0;
-    let hasVoidOrigin = false;
-
     for (const v of comp) {
       const st = info.get(v);
       totalUses += st.totalUses;
-      libcRoStr += st.libcRoStrCount || 0;
-      libcOtherChar += st.libcOtherCharCount || 0;
-      if (st.hasVoidOrigin) hasVoidOrigin = true;
       if (st.hasDeref) hasDeref = true;
       if (st.hasStep) hasStep = true;
       if (st.hasNonZeroOffset) hasNonZeroOffset = true;
@@ -3717,15 +3868,10 @@ export function rewritePointers(recs, options = {}) {
     for (const [t] of sortedCasts) addTry(t);
 
     const hasParamInComp = comp.some((v) => candidates.get(v).isParam);
-    if (!hasParamInComp && !hasDeref && !hasStep && !hasNonZeroOffset && !hasByteSub
-        && derefTypes.size === 0 && castTypes.size === 0 && existingLinks.size === 0
-        && !libcTypes.has('void') && libcRoStr > 0 && libcOtherChar === 0) {
-      addTry('const char');
-    }
     if (libcTypes.has('char')) addTry('char');
     if (!hasDeref && !hasStep && !hasNonZeroOffset
         && !derefTypes.has('_BYTE') && !derefTypes.has('char') && !libcTypes.has('char')
-        && (libcTypes.has('void') || castTypes.has('void') || (!hasParamInComp && hasVoidOrigin && derefTypes.size === 0 && castTypes.size === 0))) {
+        && (libcTypes.has('void') || castTypes.has('void'))) {
       addTry('void');
     }
     const hasByteDerefOrCast = [...derefTypes.keys(), ...castTypes.keys()].some((t) => isByteElem(t));
@@ -3734,9 +3880,89 @@ export function rewritePointers(recs, options = {}) {
       addTry(libcTypes.has('char') ? 'char' : (derefTypes.has('_BYTE') ? '_BYTE' : 'char'));
     }
 
+    const isReadonlyCstrComp = () => {
+      if (!isReexec || hasParamInComp) return false;
+      if (hasDeref || hasStep || hasNonZeroOffset || hasByteSub || libcTypes.has('void')) return false;
+      if (derefTypes.size !== 0) return false;
+      for (const k of castTypes.keys()) {
+        if (k !== 'char') return false;
+      }
+      if (!libcTypes.has('char') && !castTypes.has('char')) return false;
+
+      const roStrFns = ['strlen', 'strcmp', 'strncmp', 'puts', 'perror'];
+      let sawRoStrCall = false;
+      for (const v of comp) {
+        const cc = candidates.get(v);
+        const identRe = new RegExp(String.raw`\b${escapeRe(v)}\b`, 'g');
+        for (const idx of bodyIndices) {
+          if (idx === cc.declIdx) continue;
+          const code = outRecs[idx].code;
+          if (!code.includes(v)) continue;
+          const pos = [];
+          let im;
+          identRe.lastIndex = 0;
+          while ((im = identRe.exec(code)) !== null) pos.push(im.index);
+          if (pos.length === 0) continue;
+          if (declIdxSet.has(idx)) return false;
+          const asgM = new RegExp(String.raw`^${escapeRe(v)}\s*=(?!=)\s*(.+);$`).exec(code);
+          if (asgM) {
+            if (containsIdent(asgM[1], v)) return false;
+            continue;
+          }
+          const okPos = new Set();
+          const nullRe = new RegExp(String.raw`\b${escapeRe(v)}\s*(?:==|!=)\s*(?:0|NULL)\b|\b(?:0|NULL)\s*(?:==|!=)\s*${escapeRe(v)}\b|!\s*${escapeRe(v)}\b|\b(?:if|while)\s*\(\s*${escapeRe(v)}\s*\)`, 'g');
+          let nm;
+          while ((nm = nullRe.exec(code)) !== null) {
+            for (const p0 of pos) if (p0 >= nm.index && p0 < nm.index + nm[0].length) okPos.add(p0);
+          }
+          for (let fi = 0; fi < roStrFns.length; fi++) {
+            const fn = roStrFns[fi];
+            const fnRe = new RegExp(String.raw`\b${fn}\s*\(`, 'g');
+            let fm;
+            while ((fm = fnRe.exec(code)) !== null) {
+              const op = fm.index + fm[0].length - 1;
+              const cl = matchParen(code, op);
+              if (cl <= op) continue;
+              let argIdx = 0;
+              let aSt = op + 1;
+              let dp = 0;
+              for (let j = op + 1; j <= cl; j++) {
+                const ch = j < cl ? code[j] : ',';
+                if (j < cl) {
+                  if (ch === '(') { dp++; continue; }
+                  if (ch === ')') { dp--; continue; }
+                }
+                if (dp === 0 && ch === ',') {
+                  const validSlot = argIdx === 0 || (argIdx === 1 && (fi === 1 || fi === 2));
+                  if (validSlot) {
+                    let at = code.slice(aSt, j).trim();
+                    at = at.replace(/^\(\s*(?:const\s+)?char\s*\*\s*\)\s*/, '');
+                    at = unwrapU64Cast(at);
+                    if (stripOuterParens(at) === v) {
+                      for (const p0 of pos) {
+                        if (p0 >= aSt && p0 < j) {
+                          okPos.add(p0);
+                          sawRoStrCall = true;
+                        }
+                      }
+                    }
+                  }
+                  argIdx++;
+                  aSt = j + 1;
+                }
+              }
+            }
+          }
+          if (okPos.size < pos.length) return false;
+        }
+      }
+      return sawRoStrCall;
+    };
+
     // Pick the first candidate type that satisfies all alignment/divisibility & safety invariants
-    let chosen = null;
+    let chosen = isReadonlyCstrComp() ? { elem: 'const char', size: 1n, isVoid: false } : null;
     for (const P of tryTypes) {
+      if (chosen) break;
       if (P === 'void') {
         if (hasDeref || hasStep || hasNonZeroOffset || hasByteSub) continue;
         chosen = { elem: 'void', size: 0n, isVoid: true };
@@ -3746,11 +3972,6 @@ export function rewritePointers(recs, options = {}) {
         if (hasParamInComp || hasDeref || hasStep || hasNonZeroOffset || hasByteSub
             || libcTypes.has('char') || libcTypes.has('void') || castTypes.size !== 1) continue;
         chosen = { elem: 'pthread_mutex_t', size: 0n, isVoid: false };
-        break;
-      }
-      if (P === 'const char') {
-        if (hasParamInComp || hasDeref || hasStep || hasNonZeroOffset || hasByteSub) continue;
-        chosen = { elem: 'const char', size: 1n, isVoid: false };
         break;
       }
       const sizeNum = ELEM_SIZE.get(P);
@@ -3763,7 +3984,7 @@ export function rewritePointers(recs, options = {}) {
         if (off.kind === 'deref') {
           const derefSize = BigInt(ELEM_SIZE.get(off.derefElem));
           if (sameElemType(off.derefElem, P)) {
-            if (!divideOffsetsBySize(off.offsetTerms, S, varTypes)) { valid = false; break; }
+            if (!divideScaledOffsets(off.offsetTerms, S, varTypes)) { valid = false; break; }
           } else if (S === 1n) {
             // With byte pointer, `*(T *)(X + byte_off)` remains valid C unchanged
           } else {
@@ -3793,6 +4014,7 @@ export function rewritePointers(recs, options = {}) {
     // Verify we actually gain value (promote a param or eliminate a cast)
     const hasParam = comp.some((v) => candidates.get(v).isParam);
     const savesCast = (chosen.isVoid && (castTypes.has('void') || libcTypes.has('void')))
+      || chosen.elem === 'const char'
       || (!chosen.isVoid && (
         derefTypes.has(chosen.elem)
         || hasSameElemIn(derefTypes, chosen.elem)
@@ -3873,7 +4095,10 @@ export function rewritePointers(recs, options = {}) {
   // even when no new integer variable was promoted.
   const allPtrs = new Map();
   for (const [name, p] of existingPtrs) allPtrs.set(name, p);
-  for (const [name, p] of promoted) allPtrs.set(name, { elem: p.elem, isConst: false, isArray: false });
+  for (const [name, p] of promoted) {
+    const isCChar = p.elem === 'const char';
+    allPtrs.set(name, { elem: isCChar ? 'char' : p.elem, isConst: isCChar, isArray: false });
+  }
 
   const outRecs = recs.slice();
   let anyChange = false;
@@ -5200,8 +5425,18 @@ function tryRewriteDirectCopyRhs(rhs, P, promoted, existingPtrs, varTypes) {
         }
       }
       const exP = existingPtrs.get(base);
-      if (exP && terms.length === 1 && (sameElemType(exP.elem, P.elem) || (exP.elem === 'void' && !exP.isConst))) {
-        return base;
+      if (exP) {
+        const pIsCChar = P.elem === 'const char';
+        const compatZero =
+          (!exP.isConst && (sameElemType(exP.elem, P.elem) || exP.elem === 'void' || P.isVoid)) ||
+          (pIsCChar && (exP.elem === 'char' || exP.elem === 'void'));
+        if (terms.length === 1 && compatZero) return base;
+        if (terms.length > 1 && !exP.isConst && ELEM_SIZE.get(exP.elem) === 1 &&
+            (sameElemType(exP.elem, P.elem) || P.isVoid || (pIsCChar && exP.elem === 'char'))) {
+          const rest = terms.filter((_, j) => j !== i);
+          const div = divideOffsetsBySize(rest, 1n, varTypes);
+          if (div) return formatPtrAdd(base, div);
+        }
       }
     }
   }
@@ -5234,7 +5469,10 @@ function wrapAssignedRhs(rhs, P, promoted, existingPtrs) {
   const allocM = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(uncast);
   if (allocM && matchParen(uncast, allocM[1].length) === uncast.length - 1) {
     if (ALLOC_FUNCS.has(allocM[1])) return uncast;
-    if (CHAR_PTR_RET_FUNCS.has(allocM[1]) && (P.elem === 'char' || P.isVoid)) return uncast;
+    if (CHAR_PTR_RET_FUNCS.has(allocM[1]) && (P.elem === 'char' || P.elem === 'const char' || P.isVoid)) return uncast;
+  }
+  if (P.elem === 'const char' && uncast.length >= 2 && uncast.startsWith('"') && uncast.endsWith('"')) {
+    return uncast;
   }
 
   // Already cast to `(P *)`
@@ -5291,7 +5529,7 @@ function rewriteDerefsAndCastsInLine(code, promoted, varTypes) {
         if (matchedDec.offsetTerms.length === 0) {
           replacement = sameElemType(sp.elem, P.elem) ? `*${matchedX}` : `*(${sp.rawType} *)${matchedX}`;
         } else if (sameElemType(sp.elem, P.elem)) {
-          const div = divideOffsetsBySize(matchedDec.offsetTerms, P.size, varTypes);
+          const div = divideScaledOffsets(matchedDec.offsetTerms, P.size, varTypes);
           if (div) {
             replacement = div.isZero ? `*${matchedX}` : `${matchedX}[${div.text}]`;
           }
@@ -5299,7 +5537,7 @@ function rewriteDerefsAndCastsInLine(code, promoted, varTypes) {
           // Byte pointer: `*(T *)(X + byte_off)` stays valid C unchanged
           replacement = null;
         } else {
-          const div = divideOffsetsBySize(matchedDec.offsetTerms, derefSize, varTypes);
+          const div = divideScaledOffsets(matchedDec.offsetTerms, derefSize, varTypes);
           if (div) {
             replacement = div.isZero
               ? `*(${sp.rawType} *)${matchedX}`
@@ -5309,13 +5547,13 @@ function rewriteDerefsAndCastsInLine(code, promoted, varTypes) {
       } else {
         // Pointer cast `(T *)...`
         if (matchedDec.offsetTerms.length === 0) {
-          if (sameElemType(sp.elem, P.elem) && !sp.isConst) {
-            replacement = matchedX;
-          } else if (sp.elem === 'void' && P.isVoid) {
+          if ((sameElemType(sp.elem, P.elem) && !sp.isConst) ||
+              (P.elem === 'const char' && sp.elem === 'char' && sp.isConst) ||
+              (sp.elem === 'void' && P.isVoid)) {
             replacement = matchedX;
           }
         } else if (!P.isVoid) {
-          const div = divideOffsetsBySize(matchedDec.offsetTerms, P.size, varTypes);
+          const div = divideScaledOffsets(matchedDec.offsetTerms, P.size, varTypes);
           if (div) {
             const addrText = formatPtrAdd(matchedX, div);
             if (sameElemType(sp.elem, P.elem) && !sp.isConst) {
@@ -5567,7 +5805,7 @@ function rewriteExistingPtrDerefsInLine(code, existingPtrs, varTypes = new Map()
       } else if (usedByteCast) {
         const sz = ELEM_SIZE.get(ex.elem);
         if (sz) {
-          const div = divideOffsetsBySize(matchedDec.offsetTerms, BigInt(sz), varTypes);
+          const div = divideScaledOffsets(matchedDec.offsetTerms, BigInt(sz), varTypes);
           if (div) {
             replacement = div.isZero ? `*${matchedE}` : `${matchedE}[${div.text}]`;
           }
@@ -5599,6 +5837,22 @@ function rewriteExistingPtrDerefsInLine(code, existingPtrs, varTypes = new Map()
 }
 
 function rewriteLibcArgsInLine(code, promoted, varTypes) {
+  if (code.includes('perror') && code.includes('char')) {
+    const pm = /\bperror\s*\(\s*(\(\s*(?:const\s+)?char\s*\*\s*\)\s*(?:[^()]+|[A-Za-z_][A-Za-z0-9_]*|\([^)]+\)))\s*\)/.exec(code);
+    if (pm) {
+      let rest = pm[1].replace(/^\(\s*(?:const\s+)?char\s*\*\s*\)\s*/, '').trim();
+      rest = stripOuterParens(rest);
+      for (;;) {
+        const um = /^\(\s*(?:uintptr_t|intptr_t|uint64_t|uint64|unsigned\s+__int64)\s*\)\s*(.+)$/.exec(rest);
+        if (!um || !isUnaryExpr(um[1])) break;
+        rest = stripOuterParens(um[1]);
+      }
+      const pi = allPtrs.get(rest);
+      if (pi && pi.elem === 'char') {
+        code = code.slice(0, pm.index) + `perror(${rest})` + code.slice(pm.index + pm[0].length);
+      }
+    }
+  }
   const calls = findLibcCalls(code);
   if (calls.length === 0) return code;
   const edits = [];
