@@ -1,3 +1,4 @@
+import { recordPinpointEvidence } from './pinpoint-evidence-store.js';
 import { STRING_SCAN_BUDGET, CompactStringTable, computeStringBatchBudget, createStringCursor, isStringCursorStale, scanStringBatch } from '../string-budget.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
 import { rankCandidates } from '../rank.js';
@@ -928,6 +929,19 @@ export class InvestigationService {
       priority:priorityOf(options),
       budget:options.budget ?? null,
     });
+    try {
+      const storeCandidates = Array.isArray(pin?.candidates) && pin.candidates.length
+        ? pin.candidates
+        : (Array.isArray(ranked?.candidates) ? ranked.candidates : []);
+      if (storeCandidates.length && this.app?.pinpointEvidence) {
+        recordPinpointEvidence(this.app, {
+          goal,
+          query: String(goal?.ja || goal?.en || goal?.text || goal?.id || ''),
+          epoch,
+          candidates: storeCandidates,
+        });
+      }
+    } catch { /* best-effort evidence store sync */ }
     abortIfNeeded(options.signal);
     this.#syncEpoch();
     assertAnalysisBinding(this.app, context.binding);

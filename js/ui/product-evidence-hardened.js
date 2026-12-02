@@ -158,14 +158,17 @@ function buildPinpointEvidenceSection(app, router, entry, snapshot) {
         })
       : null;
 
-    stack.append(listRow({
+    const reasonRow = listRow({
       title: titleText,
       subtitle: subtitleParts.join(' · '),
       meta: `hop ${hopNum}`,
       badge: evidenceBadge('unverified'),
       action: actionBtn,
       onClick: navigateToSource,
-    }));
+    });
+    reasonRow.classList.add('ui-pinpoint-reason');
+    reasonRow.setAttribute('data-pinpoint-reason', 'true');
+    stack.append(reasonRow);
   });
 
   section.body.append(stack);

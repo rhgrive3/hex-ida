@@ -213,7 +213,7 @@ export async function runPinpoint({ page, baseUrl, binaryPath, timeoutMs }) {
         res = null;
       }
       const ms = Date.now() - t0;
-      const candidates = Array.isArray(res?.ranked?.candidates) ? res.ranked.candidates : [];
+      const candidates = Array.isArray(res?.pin?.candidates) && res.pin.candidates.length ? res.pin.candidates : (Array.isArray(res?.ranked?.candidates) ? res.ranked.candidates : []);
       const top10Raw = candidates.slice(0, 10);
 
       const seenAddrs = new Set();
@@ -287,7 +287,7 @@ export async function runEvidence({ page, baseUrl, binaryPath, seed, timeoutMs, 
         const g = goals[(startIdx + i) % goals.length];
         try {
           const res = await svc.investigate(g, {});
-          const top = res?.ranked?.candidates?.[0];
+          const top = res?.pin?.candidates?.[0] || res?.ranked?.candidates?.[0];
           if (top?.addr != null) return BigInt(top.addr).toString();
         } catch { /* try next */ }
       }
@@ -413,7 +413,7 @@ export async function runCounts({ page, baseUrl, binaryPath, seed, timeoutMs }) 
           const unit = m[2];
           let label = null;
           if (/関数|functions?/i.test(ctx)) label = /内部|internal/i.test(ctx) ? '内部関数数' : (/全体|total/i.test(ctx) ? '総関数数' : '関数');
-          else if (/bytes?|KB|KiB|MB|MiB|GB|GiB/i.test(unit)) label = rt.startsWith('/explorer/sections') ? 'セクションサイズ' : (/ファイル|file/i.test(ctx) ? 'ファイルサイズ' : (/コード|code/i.test(ctx) ? 'コードサイズ' : 'サイズ'));
+          else if (/bytes?|KB|KiB|MB|MiB|GB|GiB/i.test(unit)) { if (rt.startsWith('/explorer/sections')) label = null; else label = /ファイル|file/i.test(ctx) ? 'ファイルサイズ' : (/実行可能|executable/i.test(ctx) ? '実行可能領域サイズ' : (/スライス|slice/i.test(ctx) ? 'スライスサイズ' : (/コード|code/i.test(ctx) ? 'コードサイズ' : 'サイズ'))); }
           if (label) {
             found.push({ route: rt, label, value: m[1] + ' ' + m[2], context: ctx });
           }
@@ -440,14 +440,18 @@ export async function runCounts({ page, baseUrl, binaryPath, seed, timeoutMs }) 
           const sheet = document.querySelector('#overlays .sheet:not(.parked)');
           if (!sheet) return out;
           for (const li of sheet.querySelectorAll('li')) {
+            const keyEl = li.querySelector('.k, .kv-k, .label, .t, span:first-child');
+            const rawKey = (keyEl?.textContent || '').replace(/\s+/g, ' ').trim();
             const txt = (li.textContent || '').replace(/\s+/g, ' ').trim();
             if (/関数|Function/i.test(txt)) {
               const m = txt.match(/(\d[\d,]*)/);
-              if (m) out.push({ route: '/advanced#file-info', label: '関数', value: m[1] });
+              const lbl = rawKey || '関数';
+              if (m) out.push({ route: '/advanced#file-info', label: lbl, value: m[1] });
             }
             if (/サイズ|Size/i.test(txt)) {
               const m = txt.match(/(\d[\d,]*(?:\.\d+)?\s*(?:bytes?|KB|KiB|MB|MiB|GB|GiB))/i);
-              if (m) out.push({ route: '/advanced#file-info', label: 'サイズ', value: m[1] });
+              const lbl = rawKey || 'サイズ';
+              if (m) out.push({ route: '/advanced#file-info', label: lbl, value: m[1] });
             }
           }
           return out;

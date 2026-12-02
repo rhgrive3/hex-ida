@@ -277,8 +277,9 @@ export async function runStringsScan({ page, baseUrl, binaryPath, timeoutMs, col
         }
         if (bestCount > count) count = bestCount;
         if (lastStatus) {
-          if (scannedRegions == null && typeof lastStatus.scannedRegions === 'number') scannedRegions = lastStatus.scannedRegions;
-          if (totalRegions == null && typeof lastStatus.totalRegions === 'number') totalRegions = lastStatus.totalRegions;
+          if (typeof lastStatus.scannedCount === 'number' && lastStatus.scannedCount > count) count = lastStatus.scannedCount;
+          if (typeof lastStatus.scannedRegions === 'number') scannedRegions = lastStatus.scannedRegions;
+          if (typeof lastStatus.totalRegions === 'number') totalRegions = lastStatus.totalRegions;
         }
       }
     } catch { /* ignore */ }
