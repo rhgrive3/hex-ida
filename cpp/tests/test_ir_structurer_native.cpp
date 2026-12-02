@@ -1,0 +1,399 @@
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "../src/decompiler/ir/c_ast.hpp"
+#include "../src/decompiler/ir/c_printer.hpp"
+#include "../src/decompiler/ir/ir_structurer.hpp"
+
+using namespace hex::decompiler::ir;
+
+static bool contains(const char* haystack, const char* needle) {
+  return haystack != nullptr && needle != nullptr && std::strstr(haystack, needle) != nullptr;
+}
+
+static void init_arena(uint8_t* storage, size_t cap, hex::Arena& arena) {
+  std::memset(storage, 0, cap);
+  arena.init_fixed(storage, cap);
+}
+
+static void test_if_else_and_single_branch() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  // CFG:
+  // B0 (0x1000): if (x > 0) -> B1 else -> B2
+  // B1 (0x1010): res = x; goto B3
+  // B2 (0x1020): res = -x; goto B3
+  // B3 (0x1030): return res;
+  CExpr* vx = b.make_var("x", CType::i(32u), 0x1000ULL, 0u);
+  CExpr* vres = b.make_var("res", CType::i(32u), 0x1010ULL, 1u);
+  CExpr* zero = b.make_const_int(0ULL, CType::i(32u), true, false, 0x1000ULL, 0u);
+  CExpr* cond = b.make_compare(CCMP_GT, vx, zero, 0x1004ULL, 0u);
+
+  CStmt* b1_stmts[] = {b.make_assign(vres, vx, CASSIGN_EQ, 0x1010ULL, 1u)};
+  CStmt* b2_stmts[] = {b.make_assign(vres, b.make_unary(CUN_NEG, vx, CType::i(32u), 0x1020ULL, 2u),
+                                     CASSIGN_EQ, 0x1020ULL, 2u)};
+
+  StructurerBlock blocks[4]{};
+  blocks[0] = {0u, 0x1000ULL, 0x1004ULL, nullptr, 0u, TERM_COND_FLAG, cond, nullptr, 1, 2, nullptr, 0u, -1};
+  blocks[1] = {1u, 0x1010ULL, 0x1014ULL, b1_stmts, 1u, TERM_BR, nullptr, nullptr, 3, -1, nullptr, 0u, -1};
+  blocks[2] = {2u, 0x1020ULL, 0x1024ULL, b2_stmts, 1u, TERM_BR, nullptr, nullptr, 3, -1, nullptr, 0u, -1};
+  blocks[3] = {3u, 0x1030ULL, 0x1034ULL, nullptr, 0u, TERM_RET, nullptr, vres, -1, -1, nullptr, 0u, -1};
+
+  StructurerCfg cfg{blocks, 4u, 0u};
+  StructurerResult sr = structure_cfg(b, cfg);
+  assert(sr.ok);
+  assert(!sr.degraded_to_goto);
+  assert(sr.degrade_reason == STRUCT_DEGRADE_NONE);
+  assert(sr.num_if == 1u);
+  assert(sr.num_goto == 0u);
+
+  CFuncAst fn{};
+  fn.name = "abs_val";
+  fn.ret_type = CType::i(32u);
+  CDecl params[1] = {b.make_decl("x", CType::i(32u), nullptr, {}, 0x1000ULL, 0u, true)};
+  CDecl locals[1] = {b.make_decl("res", CType::i(32u), nullptr, {}, 0x1000ULL, 0u)};
+  fn.params = params;
+  fn.param_count = 1u;
+  fn.locals = locals;
+  fn.local_count = 1u;
+  fn.body = sr.root_block;
+  fn.entry_addr = 0x1000ULL;
+
+  CPrintResult pr = print_c_function(arena, fn);
+  assert(pr.ok);
+  assert(contains(pr.text, "if (x > 0) {\n"));
+  assert(contains(pr.text, "  } else {\n"));
+  assert(contains(pr.text, "    res = -x;\n"));
+  assert(contains(pr.text, "  return res;\n"));
+  assert(!contains(pr.text, "goto "));
+
+  // Single-branch inverted if: B0: if (x == 0) -> B2 else -> B1; B1: x = 1; -> B2; B2: return x;
+  CExpr* eq0 = b.make_compare(CCMP_EQ, vx, zero, 0x1104ULL, 0u);
+  CStmt* sb1[] = {b.make_assign(vx, b.make_const_int(1ULL, CType::i(32u)), CASSIGN_EQ, 0x1110ULL, 1u)};
+  StructurerBlock sblocks[3]{};
+  sblocks[0] = {0u, 0x1100ULL, 0x1104ULL, nullptr, 0u, TERM_COND_FLAG, eq0, nullptr, 2, 1, nullptr, 0u, -1};
+  sblocks[1] = {1u, 0x1110ULL, 0x1114ULL, sb1, 1u, TERM_BR, nullptr, nullptr, 2, -1, nullptr, 0u, -1};
+  sblocks[2] = {2u, 0x1120ULL, 0x1124ULL, nullptr, 0u, TERM_RET, nullptr, vx, -1, -1, nullptr, 0u, -1};
+
+  StructurerResult sr2 = structure_cfg(b, {sblocks, 3u, 0u});
+  assert(sr2.ok && !sr2.degraded_to_goto && sr2.num_if == 1u);
+  CPrintResult pr2 = print_c_stmt(arena, sr2.root_block);
+  assert(pr2.ok);
+  assert(contains(pr2.text, "if (x != 0) {\n"));
+  assert(!contains(pr2.text, "else"));
+}
+
+static void test_while_with_break_and_continue() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  // B0 (header): if (n > 0) -> B1 else -> B4
+  // B1: if (n == 5) -> B4 (break) else -> B2
+  // B2: n -= 1; if (n == 2) -> B0 (continue) else -> B3
+  // B3: acc += n; -> B0
+  // B4: return acc;
+  CExpr* vn = b.make_var("n", CType::i(32u), 0x2000ULL, 0u);
+  CExpr* vacc = b.make_var("acc", CType::i(32u), 0x2000ULL, 0u);
+  CExpr* c_gt0 = b.make_compare(CCMP_GT, vn, b.make_const_int(0ULL), 0x2004ULL, 0u);
+  CExpr* c_eq5 = b.make_compare(CCMP_EQ, vn, b.make_const_int(5ULL), 0x2010ULL, 1u);
+  CExpr* c_eq2 = b.make_compare(CCMP_EQ, vn, b.make_const_int(2ULL), 0x2024ULL, 2u);
+
+  CStmt* b2_stmts[] = {b.make_assign(vn, b.make_const_int(1ULL), CASSIGN_SUB, 0x2020ULL, 2u)};
+  CStmt* b3_stmts[] = {b.make_assign(vacc, vn, CASSIGN_ADD, 0x2030ULL, 3u)};
+
+  StructurerBlock blocks[5]{};
+  blocks[0] = {0u, 0x2000ULL, 0x2004ULL, nullptr, 0u, TERM_COND_FLAG, c_gt0, nullptr, 1, 4, nullptr, 0u, -1};
+  blocks[1] = {1u, 0x2010ULL, 0x2014ULL, nullptr, 0u, TERM_COND_FLAG, c_eq5, nullptr, 4, 2, nullptr, 0u, -1};
+  blocks[2] = {2u, 0x2020ULL, 0x2024ULL, b2_stmts, 1u, TERM_COND_FLAG, c_eq2, nullptr, 0, 3, nullptr, 0u, -1};
+  blocks[3] = {3u, 0x2030ULL, 0x2034ULL, b3_stmts, 1u, TERM_BR, nullptr, nullptr, 0, -1, nullptr, 0u, -1};
+  blocks[4] = {4u, 0x2040ULL, 0x2044ULL, nullptr, 0u, TERM_RET, nullptr, vacc, -1, -1, nullptr, 0u, -1};
+
+  StructurerResult sr = structure_cfg(b, {blocks, 5u, 0u});
+  assert(sr.ok && !sr.degraded_to_goto);
+  assert(sr.num_while == 1u);
+  assert(sr.num_break >= 1u);
+  assert(sr.num_continue >= 1u);
+
+  CPrintResult pr = print_c_stmt(arena, sr.root_block);
+  assert(pr.ok);
+  assert(contains(pr.text, "while (n > 0) {\n"));
+  assert(contains(pr.text, "break;\n"));
+  assert(contains(pr.text, "continue;\n"));
+}
+
+static void test_do_while_loop() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  // B0: sum = 0; -> B1
+  // B1 (header & latch): sum += n; n -= 1; if (n > 0) -> B1 else -> B2
+  // B2: return sum;
+  CExpr* vsum = b.make_var("sum", CType::i(32u), 0x3000ULL, 0u);
+  CExpr* vn = b.make_var("n", CType::i(32u), 0x3000ULL, 0u);
+  CStmt* b0_stmts[] = {b.make_assign(vsum, b.make_const_int(0ULL), CASSIGN_EQ, 0x3000ULL, 0u)};
+  CStmt* b1_stmts[] = {
+      b.make_assign(vsum, vn, CASSIGN_ADD, 0x3010ULL, 1u),
+      b.make_assign(vn, b.make_const_int(1ULL), CASSIGN_SUB, 0x3014ULL, 1u),
+  };
+  CExpr* cond = b.make_compare(CCMP_GT, vn, b.make_const_int(0ULL), 0x3018ULL, 1u);
+
+  StructurerBlock blocks[3]{};
+  blocks[0] = {0u, 0x3000ULL, 0x3004ULL, b0_stmts, 1u, TERM_BR, nullptr, nullptr, 1, -1, nullptr, 0u, -1};
+  blocks[1] = {1u, 0x3010ULL, 0x3018ULL, b1_stmts, 2u, TERM_COND_FLAG, cond, nullptr, 1, 2, nullptr, 0u, -1};
+  blocks[2] = {2u, 0x3020ULL, 0x3024ULL, nullptr, 0u, TERM_RET, nullptr, vsum, -1, -1, nullptr, 0u, -1};
+
+  StructurerResult sr = structure_cfg(b, {blocks, 3u, 0u});
+  assert(sr.ok && !sr.degraded_to_goto);
+  assert(sr.num_do_while == 1u);
+
+  CPrintResult pr = print_c_stmt(arena, sr.root_block);
+  assert(pr.ok);
+  assert(contains(pr.text, "do {\n"));
+  assert(contains(pr.text, "} while (n > 0);\n"));
+}
+
+static void test_for_loop_recovery() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  // B0: sum = 0; i = 0; -> B1
+  // B1 (header): if (i < n) -> B2 else -> B3
+  // B2 (body/latch): sum += i; i += 1; -> B1
+  // B3: return sum;
+  CExpr* vsum = b.make_var("sum", CType::i(32u), 0x4000ULL, 0u);
+  CExpr* vi = b.make_var("i", CType::i(32u), 0x4004ULL, 0u);
+  CExpr* vn = b.make_var("n", CType::i(32u), 0x4008ULL, 1u);
+
+  CStmt* b0_stmts[] = {
+      b.make_assign(vsum, b.make_const_int(0ULL), CASSIGN_EQ, 0x4000ULL, 0u),
+      b.make_assign(vi, b.make_const_int(0ULL), CASSIGN_EQ, 0x4004ULL, 0u),
+  };
+  CExpr* cond = b.make_compare(CCMP_LT, vi, vn, 0x4010ULL, 1u);
+  CStmt* b2_stmts[] = {
+      b.make_assign(vsum, vi, CASSIGN_ADD, 0x4020ULL, 2u),
+      b.make_assign(vi, b.make_const_int(1ULL), CASSIGN_ADD, 0x4024ULL, 2u),
+  };
+
+  StructurerBlock blocks[4]{};
+  blocks[0] = {0u, 0x4000ULL, 0x4008ULL, b0_stmts, 2u, TERM_BR, nullptr, nullptr, 1, -1, nullptr, 0u, -1};
+  blocks[1] = {1u, 0x4010ULL, 0x4010ULL, nullptr, 0u, TERM_COND_FLAG, cond, nullptr, 2, 3, nullptr, 0u, -1};
+  blocks[2] = {2u, 0x4020ULL, 0x4028ULL, b2_stmts, 2u, TERM_BR, nullptr, nullptr, 1, -1, nullptr, 0u, -1};
+  blocks[3] = {3u, 0x4030ULL, 0x4034ULL, nullptr, 0u, TERM_RET, nullptr, vsum, -1, -1, nullptr, 0u, -1};
+
+  StructurerResult sr = structure_cfg(b, {blocks, 4u, 0u});
+  assert(sr.ok && !sr.degraded_to_goto);
+  assert(sr.num_for == 1u);
+  assert(sr.num_while == 0u);
+
+  CPrintResult pr = print_c_stmt(arena, sr.root_block);
+  assert(pr.ok);
+  assert(contains(pr.text, "for (i = 0; i < n; i += 1) {\n"));
+  assert(contains(pr.text, "sum += i;\n"));
+}
+
+static void test_switch_case_default() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  // B0: switch (k) { case 0: case 1: -> B1; case 2: -> B2; default: -> B3; }
+  // B1: r = 10; -> B4
+  // B2: r = 20; -> B4
+  // B3: r = -1; -> B4
+  // B4: return r;
+  CExpr* vk = b.make_var("k", CType::i(32u), 0x5000ULL, 0u);
+  CExpr* vr = b.make_var("r", CType::i(32u), 0x5010ULL, 1u);
+  CStmt* b1_stmts[] = {b.make_assign(vr, b.make_const_int(10ULL), CASSIGN_EQ, 0x5010ULL, 1u)};
+  CStmt* b2_stmts[] = {b.make_assign(vr, b.make_const_int(20ULL), CASSIGN_EQ, 0x5020ULL, 2u)};
+  CStmt* b3_stmts[] = {b.make_assign(vr, b.make_const_int(static_cast<uint64_t>(-1), CType::i(32u), true),
+                                     CASSIGN_EQ, 0x5030ULL, 3u)};
+
+  StructurerSwitchTarget sw_targets[3] = {{0, 1}, {1, 1}, {2, 2}};
+
+  StructurerBlock blocks[5]{};
+  blocks[0] = {0u, 0x5000ULL, 0x5004ULL, nullptr, 0u, TERM_SWITCH, vk, nullptr, -1, -1, sw_targets, 3u, 3};
+  blocks[1] = {1u, 0x5010ULL, 0x5014ULL, b1_stmts, 1u, TERM_BR, nullptr, nullptr, 4, -1, nullptr, 0u, -1};
+  blocks[2] = {2u, 0x5020ULL, 0x5024ULL, b2_stmts, 1u, TERM_BR, nullptr, nullptr, 4, -1, nullptr, 0u, -1};
+  blocks[3] = {3u, 0x5030ULL, 0x5034ULL, b3_stmts, 1u, TERM_BR, nullptr, nullptr, 4, -1, nullptr, 0u, -1};
+  blocks[4] = {4u, 0x5040ULL, 0x5044ULL, nullptr, 0u, TERM_RET, nullptr, vr, -1, -1, nullptr, 0u, -1};
+
+  StructurerResult sr = structure_cfg(b, {blocks, 5u, 0u});
+  assert(sr.ok && !sr.degraded_to_goto);
+  assert(sr.num_switch == 1u);
+
+  CPrintResult pr = print_c_stmt(arena, sr.root_block);
+  assert(pr.ok);
+  assert(contains(pr.text, "switch (k) {\n"));
+  assert(contains(pr.text, "case 0:\n"));
+  assert(contains(pr.text, "case 1:\n"));
+  assert(contains(pr.text, "case 2:\n"));
+  assert(contains(pr.text, "default:\n"));
+  assert(contains(pr.text, "break;\n"));
+}
+
+static void test_irreducible_cfg_degrades_to_goto() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  // Classic two-entry irreducible cycle:
+  // B0: if (flag) -> B1 else -> B2
+  // B1: x += 1; -> B2
+  // B2: x += 2; if (x < 10) -> B1 else -> B3
+  // B3: return x;
+  CExpr* vflag = b.make_var("flag", CType::i(32u), 0x6000ULL, 0u);
+  CExpr* vx = b.make_var("x", CType::i(32u), 0x6010ULL, 1u);
+  CStmt* b1_stmts[] = {b.make_assign(vx, b.make_const_int(1ULL), CASSIGN_ADD, 0x6010ULL, 1u)};
+  CStmt* b2_stmts[] = {b.make_assign(vx, b.make_const_int(2ULL), CASSIGN_ADD, 0x6020ULL, 2u)};
+  CExpr* c_lt10 = b.make_compare(CCMP_LT, vx, b.make_const_int(10ULL), 0x6024ULL, 2u);
+
+  StructurerBlock blocks[4]{};
+  blocks[0] = {0u, 0x6000ULL, 0x6004ULL, nullptr, 0u, TERM_COND_FLAG, vflag, nullptr, 1, 2, nullptr, 0u, -1};
+  blocks[1] = {1u, 0x6010ULL, 0x6014ULL, b1_stmts, 1u, TERM_BR, nullptr, nullptr, 2, -1, nullptr, 0u, -1};
+  blocks[2] = {2u, 0x6020ULL, 0x6024ULL, b2_stmts, 1u, TERM_COND_FLAG, c_lt10, nullptr, 1, 3, nullptr, 0u, -1};
+  blocks[3] = {3u, 0x6030ULL, 0x6034ULL, nullptr, 0u, TERM_RET, nullptr, vx, -1, -1, nullptr, 0u, -1};
+
+  StructurerResult sr = structure_cfg(b, {blocks, 4u, 0u});
+  assert(sr.ok);
+  assert(sr.degraded_to_goto);
+  assert(sr.degrade_reason == STRUCT_DEGRADE_IRREDUCIBLE_CFG);
+  assert(sr.num_goto >= 1u);
+
+  CPrintResult pr = print_c_stmt(arena, sr.root_block);
+  assert(pr.ok);
+  assert(contains(pr.text, "goto L_"));
+  assert(contains(pr.text, "L_1:\n") || contains(pr.text, "L_2:\n"));
+  assert(contains(pr.text, "return x;\n"));
+}
+
+static void test_budget_and_depth_degrade_to_goto() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  // 3-deep nested if chain:
+  // B0 -> (B1, B6), B1 -> (B2, B5), B2 -> (B3, B4), B3/B4 -> B5 -> B6 -> ret
+  CExpr* va = b.make_var("a", CType::i(32u), 0x7000ULL, 0u);
+  CExpr* vb = b.make_var("b", CType::i(32u), 0x7010ULL, 1u);
+  CExpr* vc = b.make_var("c", CType::i(32u), 0x7020ULL, 2u);
+  CExpr* vr = b.make_var("r", CType::i(32u), 0x7030ULL, 3u);
+  CStmt* s3[] = {b.make_assign(vr, b.make_const_int(3ULL), CASSIGN_EQ, 0x7030ULL, 3u)};
+  CStmt* s4[] = {b.make_assign(vr, b.make_const_int(4ULL), CASSIGN_EQ, 0x7040ULL, 4u)};
+
+  StructurerBlock blocks[7]{};
+  blocks[0] = {0u, 0x7000ULL, 0x7004ULL, nullptr, 0u, TERM_COND_FLAG, va, nullptr, 1, 6, nullptr, 0u, -1};
+  blocks[1] = {1u, 0x7010ULL, 0x7014ULL, nullptr, 0u, TERM_COND_FLAG, vb, nullptr, 2, 5, nullptr, 0u, -1};
+  blocks[2] = {2u, 0x7020ULL, 0x7024ULL, nullptr, 0u, TERM_COND_FLAG, vc, nullptr, 3, 4, nullptr, 0u, -1};
+  blocks[3] = {3u, 0x7030ULL, 0x7034ULL, s3, 1u, TERM_BR, nullptr, nullptr, 5, -1, nullptr, 0u, -1};
+  blocks[4] = {4u, 0x7040ULL, 0x7044ULL, s4, 1u, TERM_BR, nullptr, nullptr, 5, -1, nullptr, 0u, -1};
+  blocks[5] = {5u, 0x7050ULL, 0x7054ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 6, -1, nullptr, 0u, -1};
+  blocks[6] = {6u, 0x7060ULL, 0x7064ULL, nullptr, 0u, TERM_RET, nullptr, vr, -1, -1, nullptr, 0u, -1};
+
+  // 1. Work budget exceeded
+  StructurerOptions opt_work{};
+  opt_work.max_work_steps = 2u;
+  StructurerResult sr_work = structure_cfg(b, {blocks, 7u, 0u}, opt_work);
+  assert(sr_work.ok);
+  assert(sr_work.degraded_to_goto);
+  assert(sr_work.degrade_reason == STRUCT_DEGRADE_WORK_BUDGET);
+  assert(sr_work.num_goto >= 1u);
+
+  // 2. Recursion depth exceeded
+  StructurerOptions opt_depth{};
+  opt_depth.max_recursion_depth = 2u;
+  StructurerResult sr_depth = structure_cfg(b, {blocks, 7u, 0u}, opt_depth);
+  assert(sr_depth.ok);
+  assert(sr_depth.degraded_to_goto);
+  assert(sr_depth.degrade_reason == STRUCT_DEGRADE_RECURSION_DEPTH);
+  assert(sr_depth.num_goto >= 1u);
+}
+
+static void test_two_run_byte_determinism() {
+  static uint8_t buf1[256 * 1024];
+  static uint8_t buf2[256 * 1024];
+
+  auto run_once = [](uint8_t* storage, size_t cap, CPrintResult& out_pr, StructurerResult& out_sr) {
+    hex::Arena arena;
+    init_arena(storage, cap, arena);
+    CAstBuilder b(&arena);
+
+    CExpr* vi = b.make_var("i", CType::i(32u), 0x8000ULL, 0u);
+    CExpr* vn = b.make_var("n", CType::i(32u), 0x8000ULL, 0u);
+    CExpr* vs = b.make_var("s", CType::i(32u), 0x8000ULL, 0u);
+
+    CStmt* b0[] = {
+        b.make_assign(vs, b.make_const_int(0ULL), CASSIGN_EQ, 0x8000ULL, 0u),
+        b.make_assign(vi, b.make_const_int(0ULL), CASSIGN_EQ, 0x8004ULL, 0u),
+    };
+    CExpr* cond = b.make_compare(CCMP_LT, vi, vn, 0x8010ULL, 1u);
+    CStmt* b2[] = {
+        b.make_assign(vs, vi, CASSIGN_ADD, 0x8020ULL, 2u),
+        b.make_assign(vi, b.make_const_int(1ULL), CASSIGN_ADD, 0x8024ULL, 2u),
+    };
+
+    StructurerBlock blocks[4]{};
+    blocks[0] = {0u, 0x8000ULL, 0x8008ULL, b0, 2u, TERM_BR, nullptr, nullptr, 1, -1, nullptr, 0u, -1};
+    blocks[1] = {1u, 0x8010ULL, 0x8010ULL, nullptr, 0u, TERM_COND_FLAG, cond, nullptr, 2, 3, nullptr, 0u, -1};
+    blocks[2] = {2u, 0x8020ULL, 0x8028ULL, b2, 2u, TERM_BR, nullptr, nullptr, 1, -1, nullptr, 0u, -1};
+    blocks[3] = {3u, 0x8030ULL, 0x8034ULL, nullptr, 0u, TERM_RET, nullptr, vs, -1, -1, nullptr, 0u, -1};
+
+    out_sr = structure_cfg(b, {blocks, 4u, 0u});
+    assert(out_sr.ok && !out_sr.degraded_to_goto && out_sr.num_for == 1u);
+
+    CFuncAst fn{};
+    fn.name = "sum_to_n";
+    fn.ret_type = CType::i(32u);
+    CDecl params[1] = {b.make_decl("n", CType::i(32u), nullptr, {}, 0x8000ULL, 0u, true)};
+    CDecl locals[2] = {
+        b.make_decl("s", CType::i(32u), nullptr, {}, 0x8000ULL, 0u),
+        b.make_decl("i", CType::i(32u), nullptr, {}, 0x8004ULL, 0u),
+    };
+    fn.params = params;
+    fn.param_count = 1u;
+    fn.locals = locals;
+    fn.local_count = 2u;
+    fn.body = out_sr.root_block;
+    fn.entry_addr = 0x8000ULL;
+
+    out_pr = print_c_function(arena, fn);
+    assert(out_pr.ok);
+  };
+
+  CPrintResult pr1{}, pr2{};
+  StructurerResult sr1{}, sr2{};
+  run_once(buf1, sizeof(buf1), pr1, sr1);
+  run_once(buf2, sizeof(buf2), pr2, sr2);
+
+  assert(pr1.text_len == pr2.text_len);
+  assert(std::memcmp(pr1.text, pr2.text, pr1.text_len) == 0);
+  assert(pr1.linemap_count == pr2.linemap_count);
+  assert(pr1.linemap_count > 0u);
+  assert(std::memcmp(pr1.linemap, pr2.linemap, pr1.linemap_count * sizeof(HexLineMapEntry)) == 0);
+}
+
+int main() {
+  test_if_else_and_single_branch();
+  test_while_with_break_and_continue();
+  test_do_while_loop();
+  test_for_loop_recovery();
+  test_switch_case_default();
+  test_irreducible_cfg_degrades_to_goto();
+  test_budget_and_depth_degrade_to_goto();
+  test_two_run_byte_determinism();
+  std::printf("test_ir_structurer_native: ALL PASS\n");
+  return 0;
+}
