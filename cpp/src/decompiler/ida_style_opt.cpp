@@ -3932,14 +3932,249 @@ static Str replace_ident_safe_opt(VolatileArena& a, Str s, Str from, Str to) {
 
 static Str norm_decl_type_str(VolatileArena& a, Str type);
 
+static bool parse_scalar_int_ptr_elem_opt(Str norm_ptr_ty, uint8_t& out_w, bool& out_s) {
+  if (norm_ptr_ty.empty() || has_const_kw_opt(norm_ptr_ty)) return false;
+  uint32_t stars = 0u;
+  int32_t first_star = -1;
+  for (uint32_t i = 0u; i < norm_ptr_ty.n; ++i) {
+    if (norm_ptr_ty.p[i] == '*') {
+      if (first_star < 0) first_star = static_cast<int32_t>(i);
+      ++stars;
+    }
+  }
+  if (stars != 1u || first_star <= 0 || static_cast<uint32_t>(first_star) + 1u != norm_ptr_ty.n) return false;
+  Str e = norm_ptr_ty.slice(0u, static_cast<uint32_t>(first_star)).trim();
+  if (e.eq_c("int8_t") || e.eq_c("signed char") || e.eq_c("__int8") || e.eq_c("char")) { out_w = 8u; out_s = true; return true; }
+  if (e.eq_c("uint8_t") || e.eq_c("unsigned char") || e.eq_c("unsigned __int8") || e.eq_c("uint8") || e.eq_c("_BYTE")) { out_w = 8u; out_s = false; return true; }
+  if (e.eq_c("int16_t") || e.eq_c("short") || e.eq_c("signed short") || e.eq_c("__int16")) { out_w = 16u; out_s = true; return true; }
+  if (e.eq_c("uint16_t") || e.eq_c("unsigned short") || e.eq_c("unsigned __int16") || e.eq_c("uint16") || e.eq_c("_WORD")) { out_w = 16u; out_s = false; return true; }
+  if (e.eq_c("int32_t") || e.eq_c("int") || e.eq_c("signed int") || e.eq_c("signed") || e.eq_c("__int32")) { out_w = 32u; out_s = true; return true; }
+  if (e.eq_c("uint32_t") || e.eq_c("unsigned int") || e.eq_c("unsigned") || e.eq_c("unsigned __int32") || e.eq_c("uint32") || e.eq_c("_DWORD")) { out_w = 32u; out_s = false; return true; }
+  if (e.eq_c("int64_t") || e.eq_c("long") || e.eq_c("long long") || e.eq_c("signed long") || e.eq_c("signed long long") || e.eq_c("__int64")) { out_w = 64u; out_s = true; return true; }
+  if (e.eq_c("uint64_t") || e.eq_c("uint64") || e.eq_c("unsigned long") || e.eq_c("unsigned long long") || e.eq_c("unsigned __int64") || e.eq_c("size_t") || e.eq_c("uintptr_t") || e.eq_c("_QWORD")) { out_w = 64u; out_s = false; return true; }
+  return false;
+}
+
+static uint8_t scalar_int_width_opt(Str ty) {
+  Str e = ty.trim();
+  if (e.empty() || e.find_char('*') >= 0) return 0u;
+  if (e.eq_c("int8_t") || e.eq_c("uint8_t") || e.eq_c("char") || e.eq_c("signed char") || e.eq_c("unsigned char") || e.eq_c("uint8") || e.eq_c("_BYTE") || e.eq_c("__int8") || e.eq_c("unsigned __int8")) return 8u;
+  if (e.eq_c("int16_t") || e.eq_c("uint16_t") || e.eq_c("short") || e.eq_c("unsigned short") || e.eq_c("uint16") || e.eq_c("_WORD") || e.eq_c("__int16") || e.eq_c("unsigned __int16")) return 16u;
+  if (e.eq_c("int32_t") || e.eq_c("uint32_t") || e.eq_c("int") || e.eq_c("unsigned int") || e.eq_c("unsigned") || e.eq_c("signed") || e.eq_c("uint32") || e.eq_c("_DWORD") || e.eq_c("__int32") || e.eq_c("unsigned __int32")) return 32u;
+  if (e.eq_c("int64_t") || e.eq_c("uint64_t") || e.eq_c("uint64") || e.eq_c("long") || e.eq_c("long long") || e.eq_c("unsigned long") || e.eq_c("unsigned long long") || e.eq_c("size_t") || e.eq_c("uintptr_t") || e.eq_c("_QWORD") || e.eq_c("__int64") || e.eq_c("unsigned __int64")) return 64u;
+  return 0u;
+}
+
+static bool is_zero_or_null_tok_opt(Str tok) {
+  tok = tok.trim();
+  if (tok.eq_c("NULL") || tok.eq_c("0") || tok.eq_c("0u") || tok.eq_c("0U") ||
+      tok.eq_c("0L") || tok.eq_c("0LL") || tok.eq_c("0UL") || tok.eq_c("0ULL")) return true;
+  return false;
+}
+
+// Verify every use of `name` is strictly a dereference (`*name` or `name[idx]`) or NULL test,
+// and that changing element signedness between `dst_signed` and `src_signed` (same width `elem_w`)
+// cannot alter C11 semantics (no widening sign/zero-extension mismatch, no sign-sensitive ops,
+// no bare pointer escaping to calls/returns/assignments/ternaries/comparisons).
+static bool same_width_ptr_uses_safe_opt(
+    const AVec<StyleRec>& body, uint32_t skip_idx, Str name,
+    uint8_t elem_w, bool same_sign, uint8_t ret_w, const StrMap& scalar_types) {
+  for (uint32_t i = 0u; i < body.len; ++i) {
+    if (i == skip_idx) continue;
+    const StyleRec& r = body[i];
+    if (r.removed() || r.blank()) continue;
+    Str s = r.code;
+    if (!s.has_word(name)) continue;
+    int32_t cmt = s.find_c("//");
+    if (cmt >= 0) s = s.slice(0u, static_cast<uint32_t>(cmt));
+    uint32_t pos = 0u;
+    while (pos + name.n <= s.n) {
+      if (s.p[pos] == '"' || s.p[pos] == '\'') {
+        char q = s.p[pos++];
+        while (pos < s.n) {
+          if (s.p[pos] == '\\') { pos += 2u; continue; }
+          if (s.p[pos] == q) { ++pos; break; }
+          ++pos;
+        }
+        continue;
+      }
+      if (bytes_eq(s.p + pos, name.p, name.n) &&
+          (pos == 0u || !is_word(s.p[pos - 1u])) &&
+          (pos + name.n == s.n || !is_word(s.p[pos + name.n]))) {
+        int32_t prev = static_cast<int32_t>(pos) - 1;
+        while (prev >= 0 && is_ws(s.p[prev])) --prev;
+        // Skip member field access `.name` or `->name`
+        if (prev >= 0 && (s.p[prev] == '.' || (s.p[prev] == '>' && prev > 0 && s.p[prev - 1] == '-'))) {
+          pos += name.n;
+          continue;
+        }
+        uint32_t after = pos + name.n;
+        while (after < s.n && is_ws(s.p[after])) ++after;
+
+        // Check Case 1: NULL check (`!name`, `name == 0/NULL`, `name != 0/NULL`, `0/NULL == name`, `0/NULL != name`)
+        bool is_null_chk = false;
+        if (prev >= 0 && s.p[prev] == '!' && (prev == 0 || s.p[prev - 1] != '!')) {
+          if (after >= s.n || (s.p[after] != '[' && s.p[after] != '+' && s.p[after] != '-' && s.p[after] != '*')) {
+            is_null_chk = true;
+          }
+        }
+        if (!is_null_chk && after + 1u < s.n &&
+            ((s.p[after] == '=' && s.p[after + 1u] == '=') || (s.p[after] == '!' && s.p[after + 1u] == '='))) {
+          uint32_t rp = after + 2u;
+          while (rp < s.n && is_ws(s.p[rp])) ++rp;
+          uint32_t re = rp;
+          while (re < s.n && is_word(s.p[re])) ++re;
+          if (re > rp && is_zero_or_null_tok_opt(s.slice(rp, re))) is_null_chk = true;
+        }
+        if (!is_null_chk && prev >= 1 && s.p[prev] == '=' && (s.p[prev - 1] == '=' || s.p[prev - 1] == '!')) {
+          int32_t le = prev - 1;
+          while (le > 0 && is_ws(s.p[le - 1])) --le;
+          int32_t ls = le;
+          while (ls > 0 && is_word(s.p[ls - 1])) --ls;
+          if (le > ls && is_zero_or_null_tok_opt(s.slice(static_cast<uint32_t>(ls), static_cast<uint32_t>(le)))) {
+            is_null_chk = true;
+          }
+        }
+        if (is_null_chk) {
+          pos += name.n;
+          continue;
+        }
+
+        // Check Case 2: Dereference (`*name` or `name[idx]`)
+        bool is_deref = false;
+        uint32_t d_start = pos;
+        uint32_t d_end = pos + name.n;
+        if (after < s.n && s.p[after] == '[') {
+          int d = 1;
+          uint32_t k = after + 1u;
+          while (k < s.n && d > 0) {
+            if (s.p[k] == '[') ++d;
+            else if (s.p[k] == ']') --d;
+            ++k;
+          }
+          if (d == 0) {
+            is_deref = true;
+            d_end = k;
+          }
+        } else if (prev >= 0 && s.p[prev] == '*') {
+          // Ensure unary `*` (not binary multiply `a * name`)
+          int32_t pp = prev - 1;
+          while (pp >= 0 && is_ws(s.p[pp])) --pp;
+          bool is_unary_star = (pp < 0 || (!is_word(s.p[pp]) && s.p[pp] != ')' && s.p[pp] != ']'));
+          if (is_unary_star) {
+            is_deref = true;
+            d_start = static_cast<uint32_t>(prev);
+          }
+        }
+        if (!is_deref) return false;
+
+        // If exact same signedness (e.g. `int32_t *` vs `int *`), any deref is 100% identical
+        if (same_sign) {
+          pos = d_end;
+          continue;
+        }
+
+        // Opposite signedness: verify deref use is sign-agnostic!
+        uint32_t da = d_end;
+        while (da < s.n && is_ws(s.p[da])) ++da;
+        int32_t dp = static_cast<int32_t>(d_start) - 1;
+        while (dp >= 0 && is_ws(s.p[dp])) --dp;
+
+        // 2a. Plain store LHS: `*name = ...;` or `name[idx] = ...;` (or `&=`, `|=`, `^=`)
+        if (dp < 0 && da < s.n) {
+          bool is_plain_store = (s.p[da] == '=' && (da + 1u >= s.n || s.p[da + 1u] != '='));
+          bool is_bit_store = (da + 1u < s.n && (s.p[da] == '&' || s.p[da] == '|' || s.p[da] == '^') && s.p[da + 1u] == '=');
+          if (is_plain_store || is_bit_store) {
+            pos = d_end;
+            continue;
+          }
+        }
+
+        // 2b. Immediately wrapped by an explicit integer cast of width <= elem_w: `(int32_t)name[i]`, `(uint32_t)*name`
+        if (dp >= 0 && s.p[dp] == ')') {
+          int d = 1;
+          int32_t lp = dp - 1;
+          while (lp >= 0 && d > 0) {
+            if (s.p[lp] == ')') ++d;
+            else if (s.p[lp] == '(') --d;
+            --lp;
+          }
+          if (d == 0) {
+            Str cty = s.slice(static_cast<uint32_t>(lp + 2), static_cast<uint32_t>(dp)).trim();
+            uint8_t cw = scalar_int_width_opt(cty);
+            if (cw > 0u && cw <= elem_w) {
+              pos = d_end;
+              continue;
+            }
+          }
+        }
+
+        // 2c. Standalone RHS of plain assignment `lhs = *name;` where `lhs` is scalar int of width <= elem_w
+        if (da < s.n && s.p[da] == ';' && dp >= 0 && s.p[dp] == '=' &&
+            (dp == 0 || (s.p[dp - 1] != '=' && s.p[dp - 1] != '!' && s.p[dp - 1] != '<' && s.p[dp - 1] != '>' &&
+                         s.p[dp - 1] != '+' && s.p[dp - 1] != '-' && s.p[dp - 1] != '*' && s.p[dp - 1] != '/' &&
+                         s.p[dp - 1] != '%' && s.p[dp - 1] != '&' && s.p[dp - 1] != '|' && s.p[dp - 1] != '^'))) {
+          Str lhs_part = s.slice(0u, static_cast<uint32_t>(dp)).trim();
+          if (is_ident_exact_opt(lhs_part)) {
+            uint8_t lw = scalar_int_width_opt(scalar_types.get(lhs_part));
+            if (lw > 0u && lw <= elem_w) {
+              pos = d_end;
+              continue;
+            }
+          }
+        }
+
+        // 2d. Standalone `return *name;` when function return type is integer of width <= elem_w
+        if (da < s.n && s.p[da] == ';' && dp >= 5 && ret_w > 0u && ret_w <= elem_w) {
+          Str before_d = s.slice(0u, static_cast<uint32_t>(dp + 1)).trim();
+          if (before_d.eq_c("return")) {
+            pos = d_end;
+            continue;
+          }
+        }
+
+        // 2e. Standalone `== 0` / `!= 0` / `!(*name)` / `if (*name)` / `while (*name)`
+        if (da + 1u < s.n && ((s.p[da] == '=' && s.p[da + 1u] == '=') || (s.p[da] == '!' && s.p[da + 1u] == '='))) {
+          uint32_t rp = da + 2u;
+          while (rp < s.n && is_ws(s.p[rp])) ++rp;
+          uint32_t re = rp;
+          while (re < s.n && is_word(s.p[re])) ++re;
+          if (re > rp && is_zero_or_null_tok_opt(s.slice(rp, re))) {
+            pos = d_end;
+            continue;
+          }
+        }
+
+        // Otherwise conservatively reject opposite-sign folding
+        return false;
+      }
+      ++pos;
+    }
+  }
+  return true;
+}
+
 static void fold_readonly_ptr_shadows_opt(
     StyleCtx& ctx, const SigInfo& sig, AVec<StyleRec>& body) {
   VolatileArena& a = ctx.a;
   StrMap ptr_types{};
+  StrMap scalar_types{};
+  uint8_t ret_w = scalar_int_width_opt(norm_decl_type_str(a, sig.ret));
   for (uint32_t pi = 0u; pi < sig.params.items.len; ++pi) {
     Str pty = norm_decl_type_str(a, sig.params.items[pi].val);
     if (pty.find_char('*') >= 0 && pty.find_c("(*)") < 0) {
       ptr_types.set(a, sig.params.items[pi].key, pty);
+    } else {
+      scalar_types.set(a, sig.params.items[pi].key, pty);
+    }
+  }
+  // Pre-collect local scalar types so assignment-width checks are complete
+  for (uint32_t i = 0u; i < body.len; ++i) {
+    const StyleRec& r = body[i];
+    if (r.removed() || r.blank() || r.indent != ctx.body_indent || !is_decl_rec(r)) continue;
+    ParsedDecl d = parse_decl(r.code);
+    if (d.valid && !d.is_array && d.name.n > 0u && d.type.find_char('*') < 0) {
+      scalar_types.set(a, d.name, norm_decl_type_str(a, d.type));
     }
   }
   for (uint32_t i = 0u; i < body.len; ++i) {
@@ -3980,9 +4215,20 @@ static void fold_readonly_ptr_shadows_opt(
         Str src_ty = ptr_types.get(src_ident);
         if (src_ty.n > 0u) {
           bool exact_match = src_ty.eq(dty);
-          bool safe_void_shadow = !exact_match && src_ty.eq_c("void *") && !has_const_kw_opt(dty) &&
+          bool safe_void_shadow = !exact_match && dty.eq_c("void *") && !has_const_kw_opt(src_ty) &&
                                   !void_ptr_has_deref_or_arith_opt(body, i, d.name);
-          if ((exact_match || safe_void_shadow) &&
+          bool safe_same_width = false;
+          if (!exact_match && !safe_void_shadow) {
+            uint8_t sw = 0u, dw = 0u;
+            bool ss = false, ds = false;
+            if (parse_scalar_int_ptr_elem_opt(src_ty, sw, ss) &&
+                parse_scalar_int_ptr_elem_opt(dty, dw, ds) &&
+                sw == dw &&
+                same_width_ptr_uses_safe_opt(body, i, d.name, dw, ss == ds, ret_w, scalar_types)) {
+              safe_same_width = true;
+            }
+          }
+          if ((exact_match || safe_void_shadow || safe_same_width) &&
               !has_inner_shadow_decl_opt(body, ctx.body_indent, d.name) &&
               !has_inner_shadow_decl_opt(body, ctx.body_indent, src_ident) &&
               !ident_is_mutated_or_addr_or_sizeof_opt(body, i, d.name) &&

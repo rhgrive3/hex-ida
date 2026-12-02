@@ -3651,24 +3651,24 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
   const HEX_ANY_ARGS_GUARD_RE = /#ifndef __HEX_ANY_ARGS\n#if defined\(__STDC_VERSION__\) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS \.\.\.\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\n?/g;
   const HEX_INLINE_HELPER_LINE_RE = /^static inline (?:__HEX_UNUSED\s+)?(?:float|double|uint128|uint32_t|uint64_t|int32_t|int64_t|uint64|int)\s+(__hex_[A-Za-z0-9_]+)\s*\(/;
   const HEX_CLEAN_INLINE_HELPER_DEFS = Object.freeze(new Map([
-    ['__hex_vadd', 'static inline __HEX_UNUSED uint128 __hex_vadd(uint128 a, uint128 b, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (((a >> s) + (b >> s)) & m) << s; } return r; }'],
-    ['__hex_vsub', 'static inline __HEX_UNUSED uint128 __hex_vsub(uint128 a, uint128 b, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (((a >> s) - (b >> s)) & m) << s; } return r; }'],
-    ['__hex_vmul', 'static inline __HEX_UNUSED uint128 __hex_vmul(uint128 a, uint128 b, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (((a >> s) * (b >> s)) & m) << s; } return r; }'],
-    ['__hex_vmla', 'static inline __HEX_UNUSED uint128 __hex_vmla(uint128 c, uint128 a, uint128 b, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (((c >> s) + (a >> s) * (b >> s)) & m) << s; } return r; }'],
-    ['__hex_vmls', 'static inline __HEX_UNUSED uint128 __hex_vmls(uint128 c, uint128 a, uint128 b, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (((c >> s) - (a >> s) * (b >> s)) & m) << s; } return r; }'],
-    ['__hex_vshl', 'static inline __HEX_UNUSED uint128 __hex_vshl(uint128 a, int sh, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (((a >> s) << sh) & m) << s; } return r; }'],
-    ['__hex_vshr_u', 'static inline __HEX_UNUSED uint128 __hex_vshr_u(uint128 a, int sh, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; uint128 v = sh >= w ? 0 : (((a >> s) & m) >> sh); r |= v << s; } return r; }'],
-    ['__hex_vshr_s', 'static inline __HEX_UNUSED uint128 __hex_vshr_s(uint128 a, int sh, int n, int w) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; uint64_t u = (a >> s) & m; int64_t sv = u << (64 - w); if (w < 64) sv >>= (64 - w); uint128 v = sh >= w ? (sv < 0 ? m : 0ULL) : ((sv >> sh) & m); r |= v << s; } return r; }'],
-    ['__hex_vaddv', 'static inline __HEX_UNUSED uint32_t __hex_vaddv(uint128 a, int n, int w) { uint64_t r = 0, m = (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { uint64_t u = a >> (k * w); r = (r + (u & m)) & m; } return r; }'],
-    ['__hex_vaddlv', 'static inline __HEX_UNUSED uint64_t __hex_vaddlv(uint128 a, int n, int w) { uint64_t r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { uint64_t u = a >> (k * w); r += u & m; } return r; }'],
-    ['__hex_vminmaxv', 'static inline __HEX_UNUSED uint32_t __hex_vminmaxv(uint128 a, int n, int w, int uns, int is_min) { uint64_t m = (1ULL << w) - 1ULL, acc = a & m; for (int k = 1; k < n; ++k) { uint64_t u = (a >> (k * w)) & m; int take; if (uns) { take = is_min ? (u < acc) : (u > acc); } else { int64_t sa = acc << (64 - w), su = u << (64 - w); sa >>= (64 - w); su >>= (64 - w); take = is_min ? (su < sa) : (su > sa); } if (take) acc = u; } return acc; }'],
-    ['__hex_vabsneg', 'static inline __HEX_UNUSED uint128 __hex_vabsneg(uint128 a, int n, int w, int is_neg) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; uint64_t u = (a >> s) & m; int64_t sv = u << (64 - w); if (w < 64) sv >>= (64 - w); uint128 res = (is_neg || sv < 0) ? ((0ULL - u) & m) : u; r |= res << s; } return r; }'],
-    ['__hex_vcmp', 'static inline __HEX_UNUSED uint128 __hex_vcmp(uint128 a, uint128 b, int n, int w, int mode) { uint128 r = 0, m128 = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; uint64_t m = m128; for (int k = 0; k < n; ++k) { int s = k * w; uint64_t ua = (a >> s) & m, ub = (b >> s) & m; int64_t sa = ua << (64 - w), sb = ub << (64 - w); if (w < 64) { sa >>= (64 - w); sb >>= (64 - w); } int hit = mode == 0 ? (ua == ub) : mode == 1 ? (sa > sb) : mode == 2 ? (sa >= sb) : mode == 3 ? (ua > ub) : mode == 4 ? (ua >= ub) : mode == 5 ? ((ua & ub) != 0) : mode == 6 ? (sa < 0) : (sa <= 0); if (hit) r |= m128 << s; } return r; }'],
-    ['__hex_vminmax', 'static inline __HEX_UNUSED uint128 __hex_vminmax(uint128 a, uint128 b, int n, int w, int uns, int is_min) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; uint64_t ua = (a >> s) & m, ub = (b >> s) & m; int take; if (uns) { take = is_min ? (ua < ub) : (ua > ub); } else { int64_t sa = ua << (64 - w), sb = ub << (64 - w); if (w < 64) { sa >>= (64 - w); sb >>= (64 - w); } take = is_min ? (sa < sb) : (sa > sb); } uint128 pick = take ? ua : ub; r |= pick << s; } return r; }'],
-    ['__hex_vdup', 'static inline __HEX_UNUSED uint128 __hex_vdup(uint64_t el, int n, int w) { uint128 r = 0, v = el & (w == 64 ? ~0ULL : (1ULL << w) - 1ULL); for (int k = 0; k < n; ++k) r |= v << (k * w); return r; }'],
-    ['__hex_vxtn', 'static inline __HEX_UNUSED uint128 __hex_vxtn(uint128 dst, uint128 src, int n, int w, int hi) { uint128 r = hi ? (dst & ~0ULL) : 0, m = (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) r |= ((src >> (k * w * 2)) & m) << ((hi ? 64 : 0) + k * w); return r; }'],
+    ['__hex_vadd', 'static inline __HEX_UNUSED uint128 __hex_vadd(uint128 a, uint128 b, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; int k; for (k = 0; k < n; ++k) { int s = k * w; r |= (((a >> s) + (b >> s)) & m) << s; } return r; }'],
+    ['__hex_vsub', 'static inline __HEX_UNUSED uint128 __hex_vsub(uint128 a, uint128 b, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; int k; for (k = 0; k < n; ++k) { int s = k * w; r |= (((a >> s) - (b >> s)) & m) << s; } return r; }'],
+    ['__hex_vmul', 'static inline __HEX_UNUSED uint128 __hex_vmul(uint128 a, uint128 b, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; int k; for (k = 0; k < n; ++k) { int s = k * w; r |= (((a >> s) * (b >> s)) & m) << s; } return r; }'],
+    ['__hex_vmla', 'static inline __HEX_UNUSED uint128 __hex_vmla(uint128 c, uint128 a, uint128 b, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; int k; for (k = 0; k < n; ++k) { int s = k * w; r |= (((c >> s) + (a >> s) * (b >> s)) & m) << s; } return r; }'],
+    ['__hex_vmls', 'static inline __HEX_UNUSED uint128 __hex_vmls(uint128 c, uint128 a, uint128 b, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; int k; for (k = 0; k < n; ++k) { int s = k * w; r |= (((c >> s) - (a >> s) * (b >> s)) & m) << s; } return r; }'],
+    ['__hex_vshl', 'static inline __HEX_UNUSED uint128 __hex_vshl(uint128 a, int sh, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; int k; for (k = 0; k < n; ++k) { int s = k * w; r |= (((a >> s) << sh) & m) << s; } return r; }'],
+    ['__hex_vshr_u', 'static inline __HEX_UNUSED uint128 __hex_vshr_u(uint128 a, int sh, int n, int w) { uint128 r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; int k; for (k = 0; k < n; ++k) { int s = k * w; uint128 v = sh >= w ? 0 : (((a >> s) & m) >> sh); r |= v << s; } return r; }'],
+    ['__hex_vshr_s', 'static inline __HEX_UNUSED uint128 __hex_vshr_s(uint128 a, int sh, int n, int w) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; int k; for (k = 0; k < n; ++k) { int s = k * w; uint64_t u = (a >> s) & m; int64_t sv = u << (64 - w); if (w < 64) sv >>= (64 - w); uint128 v = sh >= w ? (sv < 0 ? m : 0ULL) : ((sv >> sh) & m); r |= v << s; } return r; }'],
+    ['__hex_vaddv', 'static inline __HEX_UNUSED uint32_t __hex_vaddv(uint128 a, int n, int w) { uint64_t r = 0, m = (1ULL << w) - 1ULL; int k; for (k = 0; k < n; ++k) { uint64_t u = a >> (k * w); r = (r + (u & m)) & m; } return r; }'],
+    ['__hex_vaddlv', 'static inline __HEX_UNUSED uint64_t __hex_vaddlv(uint128 a, int n, int w) { uint64_t r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; int k; for (k = 0; k < n; ++k) { uint64_t u = a >> (k * w); r += u & m; } return r; }'],
+    ['__hex_vminmaxv', 'static inline __HEX_UNUSED uint32_t __hex_vminmaxv(uint128 a, int n, int w, int uns, int is_min) { uint64_t m = (1ULL << w) - 1ULL, acc = a & m; int k; for (k = 1; k < n; ++k) { uint64_t u = (a >> (k * w)) & m; int take; if (uns) { take = is_min ? (u < acc) : (u > acc); } else { int64_t sa = acc << (64 - w), su = u << (64 - w); sa >>= (64 - w); su >>= (64 - w); take = is_min ? (su < sa) : (su > sa); } if (take) acc = u; } return acc; }'],
+    ['__hex_vabsneg', 'static inline __HEX_UNUSED uint128 __hex_vabsneg(uint128 a, int n, int w, int is_neg) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; int k; for (k = 0; k < n; ++k) { int s = k * w; uint64_t u = (a >> s) & m; int64_t sv = u << (64 - w); if (w < 64) sv >>= (64 - w); uint128 res = (is_neg || sv < 0) ? ((0ULL - u) & m) : u; r |= res << s; } return r; }'],
+    ['__hex_vcmp', 'static inline __HEX_UNUSED uint128 __hex_vcmp(uint128 a, uint128 b, int n, int w, int mode) { uint128 r = 0, m128 = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; uint64_t m = m128; int k; for (k = 0; k < n; ++k) { int s = k * w; uint64_t ua = (a >> s) & m, ub = (b >> s) & m; int64_t sa = ua << (64 - w), sb = ub << (64 - w); if (w < 64) { sa >>= (64 - w); sb >>= (64 - w); } int hit = mode == 0 ? (ua == ub) : mode == 1 ? (sa > sb) : mode == 2 ? (sa >= sb) : mode == 3 ? (ua > ub) : mode == 4 ? (ua >= ub) : mode == 5 ? ((ua & ub) != 0) : mode == 6 ? (sa < 0) : (sa <= 0); if (hit) r |= m128 << s; } return r; }'],
+    ['__hex_vminmax', 'static inline __HEX_UNUSED uint128 __hex_vminmax(uint128 a, uint128 b, int n, int w, int uns, int is_min) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; int k; for (k = 0; k < n; ++k) { int s = k * w; uint64_t ua = (a >> s) & m, ub = (b >> s) & m; int take; if (uns) { take = is_min ? (ua < ub) : (ua > ub); } else { int64_t sa = ua << (64 - w), sb = ub << (64 - w); if (w < 64) { sa >>= (64 - w); sb >>= (64 - w); } take = is_min ? (sa < sb) : (sa > sb); } uint128 pick = take ? ua : ub; r |= pick << s; } return r; }'],
+    ['__hex_vdup', 'static inline __HEX_UNUSED uint128 __hex_vdup(uint64_t el, int n, int w) { uint128 r = 0, v = el & (w == 64 ? ~0ULL : (1ULL << w) - 1ULL); int k; for (k = 0; k < n; ++k) r |= v << (k * w); return r; }'],
+    ['__hex_vxtn', 'static inline __HEX_UNUSED uint128 __hex_vxtn(uint128 dst, uint128 src, int n, int w, int hi) { uint128 r = hi ? (dst & ~0ULL) : 0, m = (1ULL << w) - 1ULL; int k; for (k = 0; k < n; ++k) r |= ((src >> (k * w * 2)) & m) << ((hi ? 64 : 0) + k * w); return r; }'],
   ]));
-  const dedupeHexPreambleBlocks = (codeStr) => {
+  const dedupeHexPreambleBlocks = (codeStr, { preserveFpBitcasts = false } = {}) => {
     let seenUnused = false;
     let seenAnyArgs = false;
     let res = codeStr.replace(HEX_UNUSED_GUARD_RE, (m) => {
@@ -3694,7 +3694,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         nonHelperLines.push(lines[i]);
       }
     }
-    const bodyRefSource = nonHelperLines.join('\n');
+    const bodyRefSource = nonHelperLines.join('\n').replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ');
     const seenInlineFns = new Set();
     const keptLines = [];
     for (let i = 0; i < lines.length; i += 1) {
@@ -3704,14 +3704,14 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         continue;
       }
       if (seenInlineFns.has(fnName)) continue;
-      const isZeroCastFpBitcast = fnName === '__hex_u32_to_f32'
+      const isFpBitcast = fnName === '__hex_u32_to_f32'
         || fnName === '__hex_u64_to_f64'
         || fnName === '__hex_f32_to_u32'
         || fnName === '__hex_f64_to_u64';
-      if (!isZeroCastFpBitcast && !new RegExp(`\\b${fnName}\\b`).test(bodyRefSource)) continue;
+      if (!(preserveFpBitcasts && isFpBitcast) && !new RegExp(`\\b${fnName}\\b`).test(bodyRefSource)) continue;
       seenInlineFns.add(fnName);
       const cleanDef = HEX_CLEAN_INLINE_HELPER_DEFS.get(fnName);
-      keptLines.push(cleanDef || lines[i]);
+      keptLines.push(cleanDef || lines[i].replace(/\bfor\s*\(\s*int\s+([A-Za-z_][A-Za-z0-9_]*)\s*=/g, 'int $1; for ($1 ='));
     }
     return keptLines.join('\n');
   };
@@ -5038,7 +5038,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
   }
 
   if (out.includes('static inline ') || out.includes('#ifndef __HEX_')) {
-    const deduped = dedupeHexPreambleBlocks(out);
+    const deduped = dedupeHexPreambleBlocks(out, { preserveFpBitcasts: inlinedHelpers.length > 0 });
     if (deduped !== out) {
       out = deduped;
       changed = true;
@@ -5216,7 +5216,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     }
   }
   if (inlinedHelpers.length > 0 || out.includes('#ifndef __HEX_') || out.includes('__hex_u32_to_f32') || out.includes('static inline ')) {
-    out = dedupeHexPreambleBlocks(out);
+    out = dedupeHexPreambleBlocks(out, { preserveFpBitcasts: inlinedHelpers.length > 0 });
   }
   let finalText = prefix + out;
   if (allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+['))) {

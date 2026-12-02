@@ -1129,8 +1129,10 @@ void TidyCtx::run_narrowing_passes() {
   }
   }
 
-  // ── Pass 1a-read32: uint64 locals whose reads are strictly 32-bit casts / 32-bit sinks ──
-  {
+  // ── Pass 1a-read32: uint64 locals whose reads are strictly 32-bit casts / 32-bit sinks
+  //    or modular 32-bit self-updates (`v += rhs`, `++v`, `v = (uint32_t)(v - rhs)`, etc.) ──
+  for (int r32_round = 0; r32_round < 3; ++r32_round) {
+    bool r32_progressed = false;
     for (uint32_t vid = 0u; vid < vars.len; ++vid) {
       const VarInfo& v = vars[vid];
       if (v.narrowed_mode != NM_NONE || v.param || opaque.has(vid) || opaque_ptr.has(vid) || addr_taken.has(vid)) continue;
@@ -1147,50 +1149,118 @@ void TidyCtx::run_narrowing_passes() {
       uint32_t cast32_reads = 0u;
       uint32_t signed_reads = 0u;
       uint32_t unsigned_reads = 0u;
+      bool has_modular_op = false;
       for (uint32_t ui = use_head[vid]; ui != kNoNode && ok; ui = use_next[ui]) {
         const UseEntry& u = all_uses[ui];
         const uint32_t* p = path_nodes.data + u.path_off;
         if (is_lhs(p, u.path_len)) {
           if (u.path_len != 2u) { ok = false; break; }
           const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
-          if (!(parent.kind == NK_ASG && parent.text.eq_c("="))) { ok = false; break; }
-          continue;
-        }
-        ++reads;
-        if (u.path_len < 2u) {
-          const Stmt& ust = items[u.item_idx].st;
-          if ((ust.kind == SK_RETURN || ust.kind == SK_CASE_RETURN) &&
-              is_int(ret_type) && ret_type.w <= 32u) continue;
-          if (ust.kind == SK_DECL && items[u.item_idx].decl_vid >= 0) {
-            Type dt = vars[static_cast<uint32_t>(items[u.item_idx].decl_vid)].live_type;
-            if (is_int(dt) && dt.w <= 32u) continue;
+          if (parent.kind == NK_ASG && parent.text.eq_c("=")) continue;
+          if (parent.kind == NK_ASG && is_compound_mod_op(parent.text)) {
+            has_modular_op = true;
+            continue;
           }
-          ok = false;
-          break;
-        }
-        const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
-        uint32_t cid = p[u.path_len - 1u];
-        if (parent.kind == NK_CAST) {
-          Type ct = parse_type_arena(arena, parent.text);
-          if (is_int(ct) && ct.w <= 32u) {
-            ++cast32_reads;
-            if (ct.w == 32u && ct.s) ++signed_reads;
-            if (ct.w == 32u && !ct.s) ++unsigned_reads;
+          if (parent.kind == NK_ASG && parent.text.eq_c("<<=")) {
+            if (pool.nodes[parent.b].kind == NK_NUM) {
+              NumVal sv = parse_num_val(pool.nodes[parent.b].text);
+              if (sv.valid && !sv.overflow_u64 && sv.val < 32ULL) {
+                has_modular_op = true;
+                continue;
+              }
+            }
+            ok = false;
+            break;
+          }
+          if ((parent.kind == NK_UN || parent.kind == NK_POST) &&
+              (parent.text.eq_c("++") || parent.text.eq_c("--"))) {
+            has_modular_op = true;
             continue;
           }
           ok = false;
           break;
         }
-        if (parent.kind == NK_ASG && parent.b == cid && parent.text.eq_c("=")) {
-          Type lt = type_of(parent.a, nullptr);
-          if (is_int(lt) && lt.w <= 32u) continue;
+        ++reads;
+        // Walk up through modular 32-bit operations until absorbed by a <=32-bit cast,
+        // <=32-bit sink assignment/return/decl, or top-level self-assignment to `v`.
+        bool read_ok = false;
+        for (uint32_t j = u.path_len - 1u; ; --j) {
+          if (j == 0u) {
+            const Stmt& ust = items[u.item_idx].st;
+            if ((ust.kind == SK_RETURN || ust.kind == SK_CASE_RETURN) &&
+                is_int(ret_type) && ret_type.w <= 32u) {
+              read_ok = true;
+            } else if (ust.kind == SK_DECL && items[u.item_idx].decl_vid >= 0) {
+              Type dt = vars[static_cast<uint32_t>(items[u.item_idx].decl_vid)].live_type;
+              if (is_int(dt) && dt.w <= 32u) read_ok = true;
+            }
+            break;
+          }
+          const ExprNode& parent = pool.nodes[p[j - 1u]];
+          uint32_t cid = p[j];
+          if (parent.kind == NK_CAST) {
+            Type ct = parse_type_arena(arena, parent.text);
+            if (is_int(ct) && ct.w <= 32u) {
+              ++cast32_reads;
+              if (j == u.path_len - 1u) {
+                if (ct.w == 32u && ct.s) ++signed_reads;
+                if (ct.w == 32u && !ct.s) ++unsigned_reads;
+              } else {
+                has_modular_op = true;
+              }
+              read_ok = true;
+            }
+            break;
+          }
+          if (parent.kind == NK_ASG && parent.b == cid &&
+              (parent.text.eq_c("=") || is_compound_mod_op(parent.text))) {
+            if (j - 1u == 0u) {
+              if (pool.nodes[parent.a].kind == NK_ID && pool.nodes[parent.a].text.eq(v.name)) {
+                has_modular_op = true;
+                read_ok = true;
+              } else {
+                Type lt = type_of(parent.a, nullptr);
+                if (is_int(lt) && lt.w <= 32u) {
+                  if (j < u.path_len - 1u || !parent.text.eq_c("=")) has_modular_op = true;
+                  read_ok = true;
+                }
+              }
+            }
+            break;
+          }
+          // Modular arithmetic ancestors whose low 32 bits depend only on operand low 32 bits
+          if (parent.kind == NK_BIN) {
+            Str op = parent.text;
+            if (op.eq_c("+") || op.eq_c("-") || op.eq_c("*") ||
+                op.eq_c("&") || op.eq_c("|") || op.eq_c("^")) {
+              has_modular_op = true;
+              continue;
+            }
+            if (op.eq_c("<<") && parent.a == cid && pool.nodes[parent.b].kind == NK_NUM) {
+              NumVal sv = parse_num_val(pool.nodes[parent.b].text);
+              if (sv.valid && !sv.overflow_u64 && sv.val < 32ULL) {
+                has_modular_op = true;
+                continue;
+              }
+            }
+            break;
+          }
+          if (parent.kind == NK_UN &&
+              (parent.text.eq_c("-") || parent.text.eq_c("~") || parent.text.eq_c("+"))) {
+            has_modular_op = true;
+            continue;
+          }
+          if (parent.kind == NK_TERN && (parent.b == cid || parent.c == cid)) {
+            continue;
+          }
+          break;
         }
-        ok = false;
-        break;
+        if (!read_ok) { ok = false; break; }
       }
       if (!ok || reads == 0u || cast32_reads == 0u) continue;
 
-      bool use_signed = (signed_reads > 0u && unsigned_reads == 0u);
+      // Never narrow to signed int32_t when modular arithmetic is present (prevents C11 signed overflow UB)
+      bool use_signed = (!has_modular_op && signed_reads > 0u && unsigned_reads == 0u);
       if (use_signed) {
         EnvOverride chk_i32{static_cast<int32_t>(vid), kI32, nullptr, kUnknown};
         if (v.has_init && !dead_init(vid)) {
@@ -1231,8 +1301,10 @@ void TidyCtx::run_narrowing_passes() {
       }
       if (safe_prev) {
         set_narrowed(vid, target_t, target_m);
+        r32_progressed = true;
       }
     }
+    if (!r32_progressed) break;
   }
 
   // ── Pass 1b: 3-round sign promotion (L1156-1320) ──

@@ -5097,13 +5097,74 @@ export function closeFunctionOutput(result, options = {}) {
 
   const prelude = fixedWidthPreludeLines(render(withPostFixedPrelude), existingTypes)
     .map((item) => ({ ...item, source: entrySource }));
-  if (!allBodyDeclarations.length && !postFixedPrelude.length && !prelude.length && !stdlibIncludePrelude.length && !bodyChanged) return result;
+  const pruneUnusedHexInlineHelpers = (arr) => {
+    const helperRe = /^static inline (?:__HEX_UNUSED\s+)?(?:float|double|uint128|uint32_t|uint64_t|int32_t|int64_t|uint64|int)\s+(__hex_[A-Za-z0-9_]+)\s*\(/;
+    let hasHexHelper = false;
+    for (let i = 0; i < arr.length; i += 1) {
+      if (helperRe.test(String(arr[i]?.text ?? '').trim())) { hasHexHelper = true; break; }
+    }
+    if (!hasHexHelper) return { lines: arr, changed: false };
+    const expanded = [];
+    let modified = false;
+    for (let i = 0; i < arr.length; i += 1) {
+      const item = arr[i];
+      const txt = String(item?.text ?? '');
+      if (txt.includes('} static inline ') && helperRe.test(txt.trim())) {
+        const parts = txt.split(/\}\s+(?=static inline (?:__HEX_UNUSED\s+)?(?:float|double|uint128|uint32_t|uint64_t|int32_t|int64_t|uint64|int)\s+__hex_)/);
+        for (let pi = 0; pi < parts.length; pi += 1) {
+          expanded.push({ ...item, text: pi + 1 < parts.length ? `${parts[pi]}}` : parts[pi] });
+        }
+        modified = true;
+      } else {
+        expanded.push(item);
+      }
+    }
+    const nonHelperParts = [];
+    const helperNames = new Array(expanded.length).fill(null);
+    for (let i = 0; i < expanded.length; i += 1) {
+      const t = String(expanded[i]?.text ?? '').trim();
+      const m = helperRe.exec(t);
+      if (m) helperNames[i] = m[1];
+      else nonHelperParts.push(t);
+    }
+    const refText = nonHelperParts.join('\n').replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ');
+    const seen = new Set();
+    const out = [];
+    for (let i = 0; i < expanded.length; i += 1) {
+      const fnName = helperNames[i];
+      if (!fnName) { out.push(expanded[i]); continue; }
+      if (seen.has(fnName) || !new RegExp(`\\b${fnName}\\b`).test(refText)) {
+        modified = true;
+        continue;
+      }
+      seen.add(fnName);
+      const curTxt = String(expanded[i]?.text ?? '');
+      const cleanTxt = curTxt.replace(/\bfor\s*\(\s*int\s+([A-Za-z_][A-Za-z0-9_]*)\s*=/g, 'int $1; for ($1 =');
+      if (cleanTxt !== curTxt) {
+        out.push({ ...expanded[i], text: cleanTxt });
+        modified = true;
+      } else {
+        out.push(expanded[i]);
+      }
+    }
+    return { lines: out, changed: modified };
+  };
+
+  if (!allBodyDeclarations.length && !postFixedPrelude.length && !prelude.length && !stdlibIncludePrelude.length && !bodyChanged) {
+    const prunedOnly = pruneUnusedHexInlineHelpers(withPostFixedPrelude);
+    if (!prunedOnly.changed) return result;
+    result.lines = prunedOnly.lines;
+    result.pseudocode = render(prunedOnly.lines);
+    if (typeof options.onLinesChanged === 'function') options.onLinesChanged(result);
+    return result;
+  }
 
   const next = [...withPostFixedPrelude];
   const leadingPrelude = [...stdlibIncludePrelude, ...prelude];
   if (leadingPrelude.length) next.splice(sigIndex, 0, ...leadingPrelude);
-  result.lines = next;
-  result.pseudocode = render(next);
+  const pruned = pruneUnusedHexInlineHelpers(next);
+  result.lines = pruned.lines;
+  result.pseudocode = render(pruned.lines);
   if (typeof options.onLinesChanged === 'function') options.onLinesChanged(result);
   return result;
 }

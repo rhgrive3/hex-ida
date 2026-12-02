@@ -1441,8 +1441,10 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
   }
   }
 
-  /* 1a-read32. uint64 locals whose reads are strictly 32-bit casts / 32-bit sinks (1:1 with C++) */
-  {
+  /* 1a-read32. uint64 locals whose reads are strictly 32-bit casts / 32-bit sinks
+   * or modular 32-bit self-updates (1:1 with C++ ida_expr_narrow.cpp) */
+  for (let r32Round = 0; r32Round < 3; r32Round++) {
+    let r32Progressed = false;
     const env0 = envWith([]);
     for (const [name, v] of vars) {
       if (narrowed.has(name) || v.param || opaque.has(name) || opaquePtr.has(name) || addrTakenVars.has(name)) continue;
@@ -1457,48 +1459,100 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       let cast32Reads = 0;
       let signedReads = 0;
       let unsignedReads = 0;
+      let hasModularOp = false;
       for (const u of list) {
         const p = u.path;
         if (isLhs(p)) {
           if (p.length !== 2) { ok = false; break; }
           const parent = p[p.length - 2];
-          if (!(parent.k === 'asg' && parent.op === '=')) { ok = false; break; }
-          continue;
-        }
-        reads++;
-        if (p.length < 2) {
-          const ust = u.it.st;
-          if ((ust.kind === 'return' || ust.kind === 'case-return') && isInt(retType) && retType.w <= 32) continue;
-          if (ust.kind === 'decl') {
-            const dt = env0.get(ust.name);
-            if (dt && isInt(dt) && dt.w <= 32) continue;
+          if (parent.k === 'asg' && parent.op === '=') continue;
+          if (parent.k === 'asg' && ['+=', '-=', '*=', '&=', '|=', '^='].includes(parent.op)) {
+            hasModularOp = true;
+            continue;
           }
-          ok = false;
-          break;
-        }
-        const parent = p[p.length - 2];
-        const child = p[p.length - 1];
-        if (parent.k === 'cast') {
-          const ct = parseType(parent.type);
-          if (isInt(ct) && ct.w <= 32) {
-            cast32Reads++;
-            if (ct.w === 32 && ct.s) signedReads++;
-            if (ct.w === 32 && !ct.s) unsignedReads++;
+          if (parent.k === 'asg' && parent.op === '<<=') {
+            const sv = parent.r.k === 'num' ? numVal(parent.r) : null;
+            if (sv && sv.val < 32n) { hasModularOp = true; continue; }
+            ok = false;
+            break;
+          }
+          if ((parent.k === 'un' || parent.k === 'post') && (parent.op === '++' || parent.op === '--')) {
+            hasModularOp = true;
             continue;
           }
           ok = false;
           break;
         }
-        if (parent.k === 'asg' && parent.r === child && parent.op === '=') {
-          const lt = typeOf(parent.l, env0);
-          if (isInt(lt) && lt.w <= 32) continue;
+        reads++;
+        let readOk = false;
+        for (let j = p.length - 1; ; j--) {
+          if (j === 0) {
+            const ust = u.it.st;
+            if ((ust.kind === 'return' || ust.kind === 'case-return') && isInt(retType) && retType.w <= 32) {
+              readOk = true;
+            } else if (ust.kind === 'decl') {
+              const dt = env0.get(ust.name);
+              if (dt && isInt(dt) && dt.w <= 32) readOk = true;
+            }
+            break;
+          }
+          const parent = p[j - 1];
+          const child = p[j];
+          if (parent.k === 'cast') {
+            const ct = parseType(parent.type);
+            if (isInt(ct) && ct.w <= 32) {
+              cast32Reads++;
+              if (j === p.length - 1) {
+                if (ct.w === 32 && ct.s) signedReads++;
+                if (ct.w === 32 && !ct.s) unsignedReads++;
+              } else {
+                hasModularOp = true;
+              }
+              readOk = true;
+            }
+            break;
+          }
+          if (parent.k === 'asg' && parent.r === child &&
+              (parent.op === '=' || ['+=', '-=', '*=', '&=', '|=', '^='].includes(parent.op))) {
+            if (j - 1 === 0) {
+              if (parent.l.k === 'id' && parent.l.name === name) {
+                hasModularOp = true;
+                readOk = true;
+              } else {
+                const lt = typeOf(parent.l, env0);
+                if (isInt(lt) && lt.w <= 32) {
+                  if (j < p.length - 1 || parent.op !== '=') hasModularOp = true;
+                  readOk = true;
+                }
+              }
+            }
+            break;
+          }
+          if (parent.k === 'bin') {
+            if (['+', '-', '*', '&', '|', '^'].includes(parent.op)) {
+              hasModularOp = true;
+              continue;
+            }
+            if (parent.op === '<<' && parent.l === child && parent.r.k === 'num') {
+              const sv = numVal(parent.r);
+              if (sv && sv.val < 32n) { hasModularOp = true; continue; }
+            }
+            break;
+          }
+          if (parent.k === 'un' && ['-', '~', '+'].includes(parent.op)) {
+            hasModularOp = true;
+            continue;
+          }
+          if (parent.k === 'tern' && (parent.a === child || parent.b === child)) {
+            continue;
+          }
+          break;
         }
-        ok = false;
-        break;
+        if (!readOk) { ok = false; break; }
       }
       if (!ok || reads === 0 || cast32Reads === 0) continue;
 
-      let useSigned = signedReads > 0 && unsignedReads === 0;
+      let useSigned = !hasModularOp && signedReads > 0 && unsignedReads === 0;
       if (useSigned) {
         const chkI32 = envWith([[name, I32]]);
         if (v.init != null && !deadInit(name)) {
@@ -1535,8 +1589,10 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       }
       if (safeWithPrev) {
         setNarrowed(name, targetT, targetM);
+        r32Progressed = true;
       }
     }
+    if (!r32Progressed) break;
   }
 
   /* 1b. 32/64-bit locals and parameters read as signed become `int` / `__int64` when no unsigned-dependent use exists */

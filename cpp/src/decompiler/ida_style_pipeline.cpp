@@ -1804,6 +1804,26 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
       return -HEX_ERR_OOM;
     }
 
+    // 7b. Post-tidy structureLoops: fold newly exposed return epilogues / if-chains / switch-loops
+    if (ctx.opt_structure() && body.len <= 2000u &&
+        body_has_goto_and_label(body) && !ctx.over_budget(body.len)) {
+      if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
+                                 all_input_recs, sig, renamed_float_names)) {
+        return -HEX_ERR_OOM;
+      }
+      if (call_stage_structure_loops(ctx, sig, body)) {
+        AVec<StyleRec> tmp{};
+        if (!expand_one_liners(ctx, body, tmp)) return -HEX_ERR_OOM;
+        body = tmp;
+      }
+      if (ctx.check_oom()) return -HEX_ERR_OOM;
+      refresh_decl_flags(body, ctx.body_indent);
+      if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
+                                 all_input_recs, sig, renamed_float_names)) {
+        return -HEX_ERR_OOM;
+      }
+    }
+
     // 8. Stage: rewritePointers
     if (body.len <= 1500u && !ctx.over_budget(body.len)) {
       bool ptr_changed = call_stage_pointers_rewrite(ctx, sig_rec, open_rec, close_rec, body);

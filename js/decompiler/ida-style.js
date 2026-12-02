@@ -4658,6 +4658,39 @@ function idaStyleCore(lines, options) {
       });
     }
   }
+  // Lane 1 parity: after tidyExpressions, re-run structureLoops once if goto + label remain
+  if (options.structure !== false && body.length <= 2000 && !overBudget()) {
+    let hasGotoPostTidy = false;
+    let hasLabelPostTidy = false;
+    for (let gi = 0; gi < body.length; gi++) {
+      const gr = body[gi];
+      if (!gr || gr.removed || gr.blank) continue;
+      if (!hasGotoPostTidy && (/^goto\b/.test(gr.code) || gr.code.includes('goto '))) hasGotoPostTidy = true;
+      if (!hasLabelPostTidy && LABEL_RE.test(gr.code)) hasLabelPostTidy = true;
+      if (hasGotoPostTidy && hasLabelPostTidy) break;
+    }
+    if (hasGotoPostTidy && hasLabelPostTidy) {
+      const floatsPostTidy = new Set();
+      if (sig?.params) {
+        for (const [pn, pt] of sig.params) if (FLOAT_TYPES.has(pt)) floatsPostTidy.add(pn);
+      }
+      for (const r of body) {
+        const fm = /^(?:float|double)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(r.code);
+        if (fm) floatsPostTidy.add(fm[1]);
+      }
+      const loopedPostTidy = runStageHook(options, 'structureLoops', {
+        body,
+        recs: body,
+        bodyIndent,
+        sig,
+        sigRec,
+        makeRec,
+        negate: tagStdSimplifyNegate((cond) => simplifyNegations(`!(${cond})`, (n) => floatsPostTidy.has(n) || /^[dsqhb]\d+$/.test(n))),
+        options: { ...options, skipFlattenElse: true },
+      }, null);
+      if (loopedPostTidy) body = expandOneLiners(loopedPostTidy);
+    }
+  }
   // §3 Stage 2 (L2 -> L3): pointer rewrite hook (bails cleanly on null)
   if (body.length <= 1500 && !overBudget()) {
     const nowSig = parseSignature(sigRec.code) ?? sig;
@@ -6909,6 +6942,49 @@ function idaStyleCore(lines, options) {
       return `${disjoint ? 'memcpy' : 'memmove'}(&${lhs}, ${srcPtr}, 16);`;
     };
 
+    // Lane 6 parity: `((T *)arr)[idx] = *(T *)src;` -> `memcpy/memmove(&arr[elemIdx], src, sizeof(T));`
+    const rewriteTypedArrCopyPost = (code) => {
+      if (!reexecutable || !code.endsWith(';') || !code.includes('*)') || !code.includes('=')) return code;
+      const m = /^\(\s*\(\s*([^()*]+?)\s*\*\s*\)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\[\s*(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\s*\]\s*=(?!=)\s*\*\s*\(\s*(?:const\s+)?([^()*]+?)\s*\*\s*\)\s*(.+);$/.exec(code.trim());
+      if (!m) return code;
+      const lhsTy = m[1].trim();
+      const arrName = m[2];
+      const idxVal = parseNonnegU64LitPost(m[3]);
+      const rhsTy = m[4].trim();
+      const rawSrc = m[5].trim();
+      if (idxVal === null) return code;
+      const tSz = knownTypeSizePost(lhsTy);
+      const rSz = knownTypeSizePost(rhsTy);
+      if (tSz < 4n || tSz !== rSz) return code;
+      const arrE = arrTypes.get(arrName) ?? '';
+      if (!arrE || isConstQualified(arrE) || constVars.has(arrName)) return code;
+      const eSz = knownTypeSizePost(arrE);
+      if (eSz === 0n) return code;
+      const byteOff = idxVal * tSz;
+      if (byteOff % eSz !== 0n) return code;
+      const elemIdx = byteOff / eSz;
+      const srcExpr = stripAllOuterParens(rawSrc);
+      if (!srcExpr || hasNonSizeofCallExpr(srcExpr) || /\+\+|--/.test(srcExpr)) return code;
+      let srcGlob = false;
+      let srcBase = '';
+      if (/^&\s*([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?$/.test(srcExpr)) {
+        const gm = /^&\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(srcExpr);
+        srcBase = gm[1];
+        srcGlob = srcBase.startsWith('global_') || srcBase.startsWith('g_');
+      } else {
+        const sm = /^([A-Za-z_][A-Za-z0-9_]*)(?:\s*[+-]\s*.+)?$/.exec(srcExpr);
+        if (!sm) return code;
+        srcBase = sm[1];
+        const sTy = types.get(srcBase) ?? '';
+        const sArr = arrTypes.get(srcBase) ?? '';
+        if (!sArr && !(sTy && sTy.includes('*'))) return code;
+        if (sTy && /\bvoid\s*\*/.test(sTy) && srcExpr !== srcBase) return code;
+        srcGlob = srcBase.startsWith('global_') || srcBase.startsWith('g_');
+      }
+      const disjoint = srcGlob || ((arrTypes.has(srcBase) || localVars.has(srcBase)) && srcBase !== arrName);
+      return `${disjoint ? 'memcpy' : 'memmove'}(&${arrName}[${elemIdx.toString()}], ${rawSrc}, ${tSz.toString()});`;
+    };
+
     // 1. Strip redundant casts on all live non-decl lines
     for (let i = 0; i < body.length; i++) {
       const r = body[i];
@@ -6929,8 +7005,12 @@ function idaStyleCore(lines, options) {
         const next = stripRedundantI32VarCastPost(r.code);
         if (next !== r.code) r.code = next;
       }
-      if (r.code.includes('*(')) {
+      if (r.code.includes('*(') || r.code.includes('* (')) {
         const next = rewriteArrAndBytePtrDerefsPost(r.code);
+        if (next !== r.code) r.code = next;
+      }
+      if (reexecutable && r.code.includes('*)') && r.code.includes('=')) {
+        const next = rewriteTypedArrCopyPost(r.code);
         if (next !== r.code) r.code = next;
       }
       if (reexecutable && r.code.includes('128')) {
@@ -7095,7 +7175,17 @@ function idaStyleCore(lines, options) {
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(rhsInit)) continue;
         const paramTy = activeSig.params.get(rhsInit);
         if (!paramTy || isConstQualified(paramTy) || constVars.has(rhsInit)) continue;
-        if (normType(paramTy) !== normType(d.type)) continue;
+        const exactMatch = normType(paramTy) === normType(d.type);
+        let isSignDiff = false;
+        if (!exactMatch) {
+          if (d.type.includes('**') || paramTy.includes('**')) continue;
+          const dElem = stripQualPrefix(d.type.slice(0, d.type.lastIndexOf('*')));
+          const pElem = stripQualPrefix(paramTy.slice(0, paramTy.lastIndexOf('*')));
+          const di = intInfo(dElem);
+          const pi = intInfo(pElem);
+          if (!di || !pi || di.w !== pi.w) continue;
+          isSignDiff = true;
+        }
         const vEsc = d.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const pEsc = rhsInit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const vMutRe = new RegExp(`(?:^\\s*${vEsc}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)|\\b${vEsc}\\s*(?:\\+\\+|--)|(?:\\+\\+|--)\\s*${vEsc}\\b)`);
@@ -7104,7 +7194,27 @@ function idaStyleCore(lines, options) {
         for (let k = i + 1; k < body.length; k++) {
           const rk = body[k];
           if (rk.removed || rk.blank) continue;
-          if (vMutRe.test(rk.code) || pMutRe.test(rk.code)) { safeShadow = false; break; }
+          const c = rk.code;
+          if (vMutRe.test(c) || pMutRe.test(c)) { safeShadow = false; break; }
+          if (isSignDiff && countIdent(c, d.name) > 0) {
+            // Strict safety gate for same-width sign-differing pointers:
+            // Only allow deref (*v / v[idx]) without sign-sensitive ops, or NULL comparison.
+            if (/[?:]/.test(c) || new RegExp(`&\\s*${vEsc}\\b`).test(c)) { safeShadow = false; break; }
+            if (/^return\b/.test(c) && new RegExp(`\\b${vEsc}\\b`).test(c.replace(new RegExp(`(?:\\*\\s*${vEsc}\\b|${vEsc}\\s*\\[[^\\]]+\\])`, 'g'), ''))) {
+              safeShadow = false; break;
+            }
+            // Strip safe derefs and NULL checks; if any bare mention of v remains (e.g. call arg, assign RHS, ptr cmp), bail
+            const stripped = c
+              .replace(new RegExp(`\\*\\s*${vEsc}\\b`, 'g'), ' ')
+              .replace(new RegExp(`\\b${vEsc}\\s*\\[[^\\]]+\\]`, 'g'), ' ')
+              .replace(new RegExp(`\\b${vEsc}\\s*(?:==|!=)\\s*(?:0|NULL)\\b`, 'g'), ' ')
+              .replace(new RegExp(`\\b(?:0|NULL)\\s*(?:==|!=)\\s*${vEsc}\\b`, 'g'), ' ')
+              .replace(new RegExp(`!\\s*${vEsc}\\b`, 'g'), ' ')
+              .replace(new RegExp(`\\b(?:if|while)\\s*\\(\\s*${vEsc}\\s*\\)`, 'g'), ' ');
+            if (countIdent(stripped, d.name) > 0) { safeShadow = false; break; }
+            // Reject sign-sensitive ops (<, <=, >, >=, /, %, >>) on lines dereferencing v
+            if (/(?:<|>|(?<!\/)\/(?!\/)|%|>>)/.test(c)) { safeShadow = false; break; }
+          }
         }
         if (!safeShadow) continue;
         const vRepRe = new RegExp(`\\b${vEsc}\\b`, 'g');
