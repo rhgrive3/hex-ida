@@ -43,6 +43,7 @@ import { ProductWorkspace } from './workspace.js';
 import { isNotesIdbAvailable, NotesIdbBackend } from './platform/notes-idb.js';
 import { formatProjectError } from './project/errors.js';
 import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter.js';
+import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
 import { appProducerAbortError, waitForAppProducer } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
 import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState } from './cache/analysis-resume.js';
@@ -265,6 +266,7 @@ export class App {
     this.cryptoScanBusyEpoch = -1;
     this.lastGoal = null;       // 直近に調べた目的
     this.lastGoalContext = null;
+    this.pinpointEvidence = createPinpointEvidenceStore();
     // Objective-C のクラスとフィールド。x0+0x20 を self.hp と言えるようにする索引。
     this.fields = EMPTY_FIELDS;
     this.objcModel = null;
