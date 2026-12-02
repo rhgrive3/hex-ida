@@ -2585,18 +2585,30 @@ function matchIfGoto(rs, idx) {
     if (next && !next.blank && next.indent === ind && /^(?:\}\s*)?else\b/.test(next.code)) return null;
     return { cond, label: gm[1], endIdx: idx, lits: r.lits ?? [], rec: r };
   }
-  if (rest === '' && rs[idx + 1] && !rs[idx + 1].blank && rs[idx + 1].indent === ind + 1) {
-    gm = GOTO_RE.exec(rs[idx + 1].code);
-    if (gm) {
-      const after = rs[idx + 2];
-      if (after && !after.blank && after.indent === ind && /^(?:\}\s*)?else\b/.test(after.code)) return null;
-      return { cond, label: gm[1], endIdx: idx + 1, lits: r.lits ?? [], rec: r };
+  if (rest === '') {
+    let j = idx + 1;
+    while (j < rs.length && rs[j].blank) j++;
+    if (j < rs.length && rs[j].indent === ind + 1) {
+      gm = GOTO_RE.exec(rs[j].code);
+      if (gm) {
+        let after = j + 1;
+        while (after < rs.length && rs[after].blank) after++;
+        if (after < rs.length && rs[after].indent === ind && /^(?:\}\s*)?else\b/.test(rs[after].code)) return null;
+        return { cond, label: gm[1], endIdx: j, lits: r.lits ?? [], rec: r };
+      }
     }
   }
-  if (rest === '{' && rs[idx + 1] && !rs[idx + 1].blank && rs[idx + 1].indent === ind + 1
-      && rs[idx + 2] && !rs[idx + 2].blank && rs[idx + 2].indent === ind && rs[idx + 2].code === '}') {
-    gm = GOTO_RE.exec(rs[idx + 1].code);
-    if (gm) return { cond, label: gm[1], endIdx: idx + 2, lits: r.lits ?? [], rec: r };
+  if (rest === '{') {
+    let j = idx + 1;
+    while (j < rs.length && rs[j].blank) j++;
+    if (j < rs.length && rs[j].indent === ind + 1) {
+      let k = j + 1;
+      while (k < rs.length && rs[k].blank) k++;
+      if (k < rs.length && rs[k].indent === ind && rs[k].code === '}') {
+        gm = GOTO_RE.exec(rs[j].code);
+        if (gm) return { cond, label: gm[1], endIdx: k, lits: r.lits ?? [], rec: r };
+      }
+    }
   }
   return null;
 }
@@ -5593,6 +5605,157 @@ function passStructureBackedgeWhileOne(rs, ctx) {
   return null;
 }
 
+function hasTrailingElseAfter(rs, endIdx, ind) {
+  let j = endIdx + 1;
+  while (j < rs.length && rs[j].blank) j++;
+  if (j >= rs.length || rs[j].indent !== ind) return false;
+  return /^(?:\}\s*)?else\b/.test(rs[j].code);
+}
+
+/** Pass 16c: Conditional back-edge `L: <body> if (cond) goto L;` (Form 1/2/3) -> `do { <body> } while (cond);`. */
+function passStructureBackedgeDoWhile(rs, ctx) {
+  const MAX_LOOP_SPAN = 256;
+  const refs = new Map(); // label -> { count, minPos, maxPos, hasAddr }
+  const addRef = (lb, idx, inc, isAddr) => {
+    const cur = refs.get(lb);
+    if (cur) {
+      cur.count += inc;
+      if (idx < cur.minPos) cur.minPos = idx;
+      if (idx > cur.maxPos) cur.maxPos = idx;
+      if (isAddr) cur.hasAddr = true;
+    } else {
+      refs.set(lb, { count: inc, minPos: idx, maxPos: idx, hasAddr: isAddr });
+    }
+  };
+
+  for (let i = 0; i < rs.length; i++) {
+    const r = rs[i];
+    if (r.blank) continue;
+    const c = r.code;
+    if (isLabelCode(c)) continue;
+    if (c.includes('goto')) {
+      for (const m of c.matchAll(/\bgoto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g)) {
+        addRef(m[1], i, 1, false);
+      }
+    }
+    if (c.includes('&&')) {
+      for (const m of c.matchAll(/&&\s*([A-Za-z_][A-Za-z0-9_]*)/g)) {
+        addRef(m[1], i, 2, true);
+      }
+    }
+  }
+
+  for (let i = 0; i + 1 < rs.length; i++) {
+    const r = rs[i];
+    if (r.blank) continue;
+    const lb = isLabelCode(r.code);
+    if (!lb) continue;
+
+    // Strictly single reference (`refs[L].count === 1`), zero `&&L` computed-goto refs
+    const ri = refs.get(lb);
+    if (!ri || ri.count !== 1 || ri.hasAddr || ri.maxPos <= i) continue;
+    const gIdx = ri.maxPos;
+
+    // Match Form 1 (`if (cond) goto L;`), Form 2 (`if (cond)\n goto L;`), or Form 3 (`if (cond) {\n goto L;\n}`)
+    let ifIdx = -1;
+    let endIdx = -1;
+    let m = matchIfGoto(rs, gIdx);
+    if (m && m.label === lb && m.endIdx === gIdx) {
+      ifIdx = gIdx;
+      endIdx = m.endIdx;
+    } else {
+      m = null;
+      const gm = GOTO_RE.exec(rs[gIdx].code);
+      if (gm && gm[1] === lb) {
+        let cand = gIdx - 1;
+        while (cand > i && rs[cand].blank) cand--;
+        if (cand > i) {
+          const cm = matchIfGoto(rs, cand);
+          if (cm && cm.label === lb && cm.endIdx >= gIdx && cm.endIdx < rs.length) {
+            m = cm;
+            ifIdx = cand;
+            endIdx = cm.endIdx;
+          }
+        }
+      }
+    }
+    if (!m || ifIdx <= i || endIdx - i > MAX_LOOP_SPAN) continue;
+
+    // Reject `ifIdx` starting with `else` / `} else`
+    const ifCode = rs[ifIdx].code;
+    if (ifCode.startsWith('else') || ifCode.startsWith('}')) continue;
+
+    // Exact indent match (also allowing flush-left label at indent 0 with `if` at `ctx.minInd`)
+    const lblInd = r.indent;
+    const loopInd = rs[ifIdx].indent;
+    if (!(lblInd === loopInd || (lblInd === 0 && loopInd === ctx.minInd))) continue;
+
+    // Reject trailing `else` / `} else` after `endIdx` on ALL 3 forms (explicitly including Form 3)
+    if (hasTrailingElseAfter(rs, endIdx, loopInd)) continue;
+
+    // Reject braceless control parent on BOTH `labelIdx` (`i`) and `ifIdx`, and reject empty body
+    if (isPrecededByBracelessParent(rs, i)) continue;
+    let prevLbl = i - 1;
+    while (prevLbl >= 0 && rs[prevLbl].blank) prevLbl--;
+    if (prevLbl >= 0 && BRACELESS_CTRL_RE.test(rs[prevLbl].code)) continue;
+    if (isPrecededByBracelessParent(rs, ifIdx)) continue;
+    let prevNb = ifIdx - 1;
+    while (prevNb > i && rs[prevNb].blank) prevNb--;
+    if (prevNb <= i) continue; // empty body
+    if (BRACELESS_CTRL_RE.test(rs[prevNb].code)) continue;
+
+    // Verify body [i + 1, ifIdx): indent >= loopInd, mid-line braceDepth >= 0, final === 0,
+    // no top-level `}` / `case` / `default` / decl, no inner label referenced from outside [i, endIdx]
+    let ok = true;
+    let braceDepth = 0;
+    for (let k = i + 1; k < ifIdx; k++) {
+      if (rs[k].blank) continue;
+      if (rs[k].indent < loopInd) { ok = false; break; }
+      const kc = rs[k].code;
+      if (rs[k].indent === loopInd && braceDepth === 0) {
+        if (kc.charCodeAt(0) === 125 || CASE_RE.test(kc) || DEFAULT_RE.test(kc) || isSimpleDeclCode(kc)) {
+          ok = false;
+          break;
+        }
+      }
+      const innerLb = isLabelCode(kc);
+      if (innerLb) {
+        const iri = refs.get(innerLb);
+        if (iri && (iri.hasAddr || iri.minPos < i || iri.maxPos > endIdx)) {
+          ok = false;
+          break;
+        }
+      }
+      for (let ci = 0; ci < kc.length; ci++) {
+        const ch = kc.charCodeAt(ci);
+        if (ch === 123) {
+          braceDepth++;
+        } else if (ch === 125) {
+          braceDepth--;
+          if (braceDepth < 0) { ok = false; break; }
+        }
+      }
+      if (!ok) break;
+    }
+    if (!ok || braceDepth !== 0) continue;
+
+    // No raw `break;` / `continue;` outside inner loop / switch
+    if (hasUnscopedBreakOrContinue(rs, i + 1, ifIdx)) continue;
+
+    const out = rs.slice(0, i);
+    out.push(ctx.makeRec(r.src, loopInd, 'do {', [], '', { kind: 'ctrl' }));
+    for (let k = i + 1; k < ifIdx; k++) {
+      const x = rs[k];
+      out.push(x.blank ? x : { ...x, indent: x.indent + 1 });
+    }
+    out.push(ctx.makeRec(rs[ifIdx].src, loopInd, `} while (${m.cond});`, m.lits, '', { kind: 'ctrl' }));
+    for (let k = endIdx + 1; k < rs.length; k++) out.push(rs[k]);
+    return out;
+  }
+
+  return null;
+}
+
 /** Pass 5e: move a single-ref, non-fallthrough, return-terminated label block to its sole `goto L;` site. */
 function passMoveSingleRefReturnBlock(rs) {
   const gotoCounts = new Map();
@@ -6396,6 +6559,7 @@ export function structureLoops(recs, options = {}) {
       [(f) => !options.skipFlattenElse && f.hasElse, passFlattenEarlyReturnElse],
       [(f) => f.hasGoto && f.hasLabel, (rs) => passStructureIfGoto(rs, ctx)],
       [(f) => f.hasGoto && f.hasLabel, (rs) => passStructureBackedgeWhileOne(rs, ctx)],
+      [(f) => f.hasGoto && f.hasLabel && f.hasIf, (rs) => passStructureBackedgeDoWhile(rs, ctx)],
       [(f) => f.hasIf, (rs) => passMergeConsecutiveIfJump(rs, ctx)],
       [(f) => f.hasGoto && f.hasLabel, (rs) => passInlineReturnGoto(rs, ctx)],
       [(f) => f.hasGoto && f.hasLabel, passMoveSingleRefReturnBlock],
