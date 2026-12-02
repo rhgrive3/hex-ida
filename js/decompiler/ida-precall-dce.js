@@ -134,7 +134,7 @@ function collectAddrTaken(body) {
       if (k + 1 < c.length && c[k + 1] === '&') { k++; continue; }
       if (k > 0 && c[k - 1] === '&') continue;
       let j = k + 1;
-      while (j < c.length && (c[j] === ' ' || c[j] === '\t')) j++;
+      while (j < c.length && (c[j] === ' ' || c[j] === '\t' || c[j] === '(')) j++;
       if (j < c.length && isIdentStart(c[j])) {
         const s = j;
         j++;

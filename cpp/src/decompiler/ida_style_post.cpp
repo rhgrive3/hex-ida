@@ -4231,9 +4231,13 @@ void coalesce_const_mem_stores(
             uint32_t w = sizeof_store_type_str(base_ty);
             if (w > 0u) {
               Str tail = inner.slice(static_cast<uint32_t>(pcl + 1), inner.n).trim();
+              if (tail.n >= 2u && tail.p[0] == '(' && match_paren(tail, 0u) == static_cast<int32_t>(tail.n - 1u)) {
+                return false;
+              }
               Str base{};
               int64_t idx = 0;
-              if (split_base_and_offset(tail, base, idx)) {
+              bool tail_had_byte_cast = false;
+              if (split_base_and_offset(tail, base, idx, &tail_had_byte_cast) && !tail_had_byte_cast) {
                 int64_t abs_idx = idx < 0 ? -idx : idx;
                 if (static_cast<uint64_t>(abs_idx) <= 0x7FFFFFFFULL / w) {
                   out_ref = MemRef{base, idx * static_cast<int64_t>(w), w};
@@ -4279,14 +4283,25 @@ void coalesce_const_mem_stores(
 
   StrMap local_decl_set{};
   StrMap param_set{};
+  StrMap written_param_set{};
   for (uint32_t i = 0u; i < sig.params.items.len; ++i) {
     param_set.set(a, sig.params.items[i].key, Str{"1", 1u});
   }
   for (uint32_t i = 0u; i < body.len; ++i) {
     const StyleRec& r = body[i];
-    if (r.removed() || r.blank() || !r.is_decl()) continue;
-    ParsedDecl d = parse_decl(r.code.trim());
-    if (d.valid) local_decl_set.set(a, d.name, Str{"1", 1u});
+    if (r.removed() || r.blank()) continue;
+    if (r.is_decl()) {
+      ParsedDecl d = parse_decl(r.code.trim());
+      if (d.valid) local_decl_set.set(a, d.name, Str{"1", 1u});
+      continue;
+    }
+    Str code = r.code;
+    for (uint32_t pi = 0u; pi < sig.params.items.len; ++pi) {
+      Str pn = sig.params.items[pi].key;
+      if (written_param_set.get(pn).n == 0u && c_writes_anywhere(code, pn)) {
+        written_param_set.set(a, pn, Str{"1", 1u});
+      }
+    }
   }
   if (ctx.check_oom()) return;
 
@@ -4306,6 +4321,10 @@ void coalesce_const_mem_stores(
   auto base_root_ident = [](Str base) -> Str {
     if (base.n > 1u && base.p[0] == '&') return base.slice(1u, base.n).trim();
     return base;
+  };
+
+  auto is_unmodified_param = [&](Str base) -> bool {
+    return param_set.get(base).n > 0u && written_param_set.get(base).n == 0u;
   };
 
   auto emit_memcpy_ptr = [&](StrBuf& sb, Str base, int64_t off, bool is_src) {
@@ -4412,12 +4431,12 @@ void coalesce_const_mem_stores(
       provably_disjoint = false;
     } else if ((dk == BaseKind::LocalArr || dk == BaseKind::LocalAddr) &&
                (sk == BaseKind::LocalArr || sk == BaseKind::LocalAddr || sk == BaseKind::GlobalAddr ||
-                param_set.get(src_base).n > 0u)) {
+                is_unmodified_param(src_base))) {
       provably_disjoint = true;
     } else if ((sk == BaseKind::LocalArr || sk == BaseKind::LocalAddr) &&
-               (dk == BaseKind::GlobalAddr || param_set.get(dst_base).n > 0u)) {
+               (dk == BaseKind::GlobalAddr || is_unmodified_param(dst_base))) {
       provably_disjoint = true;
-    } else if (dk == BaseKind::GlobalAddr && sk == BaseKind::GlobalAddr) {
+    } else if (dk == BaseKind::GlobalAddr && sk == BaseKind::GlobalAddr && min_dst == 0 && min_src == 0) {
       provably_disjoint = true;
     }
 
