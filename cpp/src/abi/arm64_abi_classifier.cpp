@@ -1,0 +1,2108 @@
+#include "arm64_abi_classifier.hpp"
+
+namespace hex {
+namespace abi {
+
+namespace {
+
+inline char ascii_lower(char c) {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+inline size_t cstr_len(const char* s) {
+  if (!s) return 0u;
+  size_t n = 0u;
+  while (s[n] != '\0') ++n;
+  return n;
+}
+
+inline bool is_ident_char(char c) {
+  const char lc = ascii_lower(c);
+  return (lc >= 'a' && lc <= 'z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+inline bool is_space(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+inline bool str_eq_ci(const char* a, const char* b) {
+  if (!a || !b) return false;
+  size_t i = 0u;
+  while (a[i] != '\0' && b[i] != '\0') {
+    if (ascii_lower(a[i]) != ascii_lower(b[i])) return false;
+    ++i;
+  }
+  return a[i] == '\0' && b[i] == '\0';
+}
+
+inline bool str_starts_with_ci(const char* s, const char* prefix) {
+  if (!s || !prefix) return false;
+  size_t i = 0u;
+  while (prefix[i] != '\0') {
+    if (s[i] == '\0' || ascii_lower(s[i]) != ascii_lower(prefix[i])) return false;
+    ++i;
+  }
+  return true;
+}
+
+inline bool str_contains_ci(const char* hay, const char* needle) {
+  if (!hay || !needle) return false;
+  const size_t nlen = cstr_len(needle);
+  if (nlen == 0u) return true;
+  const size_t hlen = cstr_len(hay);
+  if (hlen < nlen) return false;
+  for (size_t i = 0u; i + nlen <= hlen; ++i) {
+    bool ok = true;
+    for (size_t j = 0u; j < nlen; ++j) {
+      if (ascii_lower(hay[i + j]) != ascii_lower(needle[j])) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+inline bool str_contains_word_ci(const char* hay, const char* word) {
+  if (!hay || !word) return false;
+  const size_t wlen = cstr_len(word);
+  if (wlen == 0u) return false;
+  const size_t hlen = cstr_len(hay);
+  if (hlen < wlen) return false;
+  for (size_t i = 0u; i + wlen <= hlen; ++i) {
+    if (i > 0u && is_ident_char(hay[i - 1u])) continue;
+    if (i + wlen < hlen && is_ident_char(hay[i + wlen])) continue;
+    bool ok = true;
+    for (size_t j = 0u; j < wlen; ++j) {
+      if (ascii_lower(hay[i + j]) != ascii_lower(word[j])) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+inline bool has_char(const char* s, char ch) {
+  if (!s) return false;
+  for (size_t i = 0u; s[i] != '\0'; ++i) {
+    if (s[i] == ch) return true;
+  }
+  return false;
+}
+
+inline bool has_pointer_spelling_one(const char* s) {
+  if (!s) return false;
+  if (has_char(s, '*')) return true;
+  return str_contains_word_ci(s, "pointer") ||
+         str_contains_word_ci(s, "ptr") ||
+         str_contains_word_ci(s, "object") ||
+         str_contains_word_ci(s, "class") ||
+         str_contains_word_ci(s, "block") ||
+         str_contains_word_ci(s, "closure");
+}
+
+inline bool has_pointer_spelling(const char* type, const char* cls) {
+  return has_pointer_spelling_one(type) || has_pointer_spelling_one(cls);
+}
+
+inline bool is_apple_long_double_one(const char* s) {
+  if (!s) return false;
+  const size_t n = cstr_len(s);
+  const char* needle = "long double";
+  constexpr size_t kLen = 11u;
+  if (n < kLen) return false;
+  for (size_t i = 0u; i + kLen <= n; ++i) {
+    if (i > 0u && !is_space(s[i - 1u])) continue;
+    if (i + kLen < n && !is_space(s[i + kLen])) continue;
+    bool ok = true;
+    for (size_t j = 0u; j < kLen; ++j) {
+      if (ascii_lower(s[i + j]) != needle[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+inline bool is_apple_long_double_scalar(const char* type, const char* cls) {
+  if (has_pointer_spelling(type, cls)) return false;
+  return is_apple_long_double_one(type) || is_apple_long_double_one(cls);
+}
+
+inline bool has_aggregate_spelling(const char* type, const char* cls) {
+  const char* kWords[6] = {"aggregate", "struct", "union", "record", "array", "composite"};
+  for (uint32_t i = 0u; i < 6u; ++i) {
+    if (str_contains_ci(type, kWords[i]) || str_contains_ci(cls, kWords[i])) return true;
+  }
+  return false;
+}
+
+inline bool has_fp_prefix(const char* type) {
+  return str_starts_with_ci(type, "float") ||
+         str_starts_with_ci(type, "double") ||
+         str_starts_with_ci(type, "__fp16");
+}
+
+inline bool has_vector_spelling(const char* type, const char* cls) {
+  return str_contains_ci(cls, "vector") ||
+         str_contains_ci(type, "vector") ||
+         str_contains_ci(type, "simd");
+}
+
+inline bool has_wide_int128_spelling(const char* type, const char* cls) {
+  return str_contains_ci(type, "__int128") ||
+         str_contains_ci(type, "int128_t") ||
+         str_contains_ci(type, "uint128_t") ||
+         str_contains_ci(cls, "__int128") ||
+         str_contains_ci(cls, "int128_t") ||
+         str_contains_ci(cls, "uint128_t");
+}
+
+inline bool has_signed_spelling(const char* type) {
+  if (!type) return false;
+  const size_t n = cstr_len(type);
+  for (size_t i = 0u; i < n; ++i) {
+    if (i > 0u && !is_space(type[i - 1u])) continue;
+    if (str_starts_with_ci(type + i, "signed")) return true;
+    if (str_starts_with_ci(type + i, "int")) return true;
+  }
+  return false;
+}
+
+inline AbiClass check_scalable_class(const char* type, const char* cls) {
+  if (str_contains_word_ci(type, "svbool_t") || str_contains_word_ci(cls, "svbool_t") ||
+      str_contains_word_ci(type, "predicate") || str_contains_word_ci(cls, "predicate")) {
+    return AbiClass::SVE_PREDICATE;
+  }
+  if (str_contains_word_ci(type, "sve") || str_contains_word_ci(cls, "sve") ||
+      str_contains_ci(type, "scalable-vector") || str_contains_ci(cls, "scalable-vector") ||
+      str_contains_ci(type, "scalable_vector") || str_contains_ci(cls, "scalable_vector")) {
+    return AbiClass::SVE_SCALABLE_VECTOR;
+  }
+  return AbiClass::NONE;
+}
+
+inline bool is_power_of_two(uint32_t v) {
+  return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+inline uint32_t ceil_div(uint32_t a, uint32_t b) {
+  return (b == 0u) ? 0u : ((a + b - 1u) / b);
+}
+
+inline uint32_t align_up(uint32_t value, uint32_t alignment) {
+  if (alignment <= 1u) return value;
+  const uint32_t rem = value % alignment;
+  return rem == 0u ? value : (value + (alignment - rem));
+}
+
+inline uint32_t u32_min(uint32_t a, uint32_t b) { return a < b ? a : b; }
+inline uint32_t u32_max(uint32_t a, uint32_t b) { return a > b ? a : b; }
+
+struct SpanPair {
+  uint32_t offset;
+  uint32_t end;
+};
+
+struct ValidatedLayout {
+  bool valid;
+  uint32_t bits;
+  uint32_t bytes;
+  uint32_t member_count;
+  uint32_t first_member_bits;
+  uint32_t first_member_bytes;
+  uint32_t max_member_alignment;
+  bool all_members_have_alignment;
+  bool members_homogeneous;
+};
+
+// Validates canonical aggregate layout matching aggregate-layout.js.
+ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t override_bits = 0u) {
+  ValidatedLayout out{};
+  out.valid = false;
+  if (!desc.members || desc.member_count == 0u) return out;
+  const uint32_t bits = override_bits > 0u ? override_bits : desc.bits;
+  if (bits == 0u) return out;
+  const uint32_t total_bytes = desc.bytes > 0u ? desc.bytes : ceil_div(bits, 8u);
+  if (total_bytes == 0u || ceil_div(bits, 8u) > total_bytes) return out;
+
+  static constexpr uint32_t kMaxSpans = 64u;
+  if (desc.member_count + desc.padding_count > kMaxSpans) return out;
+  SpanPair spans[kMaxSpans];
+  uint32_t span_count = 0u;
+
+  uint32_t member_bits_total = 0u;
+  uint32_t prev_offset = 0u;
+  uint32_t max_align = 1u;
+  bool all_have_align = true;
+  bool homogeneous = true;
+  uint32_t first_bits = 0u;
+  uint32_t first_bytes = 0u;
+
+  for (uint32_t i = 0u; i < desc.member_count; ++i) {
+    const MemberDesc& m = desc.members[i];
+    if (m.bits == 0u) return out;
+    const uint32_t m_bytes = m.bytes > 0u ? m.bytes : ceil_div(m.bits, 8u);
+    if (m_bytes == 0u || ceil_div(m.bits, 8u) > m_bytes) return out;
+    const uint32_t m_off = m.byte_offset;
+    if (m_off > total_bytes || m_bytes > total_bytes - m_off) return out;
+    const uint32_t m_end = m_off + m_bytes;
+    if (i > 0u && m_off < prev_offset) return out;
+    for (uint32_t j = 0u; j < span_count; ++j) {
+      if (m_off < spans[j].end && spans[j].offset < m_end) return out;
+    }
+    if (m.alignment > 0u) {
+      if (!is_power_of_two(m.alignment) || (m_off % m.alignment) != 0u) return out;
+      if (m.alignment > max_align) max_align = m.alignment;
+    } else {
+      all_have_align = false;
+    }
+    if (i == 0u) {
+      first_bits = m.bits;
+      first_bytes = m_bytes;
+    } else {
+      if (m.bits != first_bits || m_bytes != first_bytes || m_off != i * first_bytes) {
+        homogeneous = false;
+      }
+    }
+    if (m_off != i * first_bytes) homogeneous = false;
+    spans[span_count++] = SpanPair{m_off, m_end};
+    prev_offset = m_off;
+    member_bits_total += m.bits;
+  }
+
+  for (uint32_t i = 0u; i < desc.padding_count; ++i) {
+    const PaddingSpan& p = desc.padding[i];
+    if (p.bytes == 0u) return out;
+    if (p.byte_offset > total_bytes || p.bytes > total_bytes - p.byte_offset) return out;
+    spans[span_count++] = SpanPair{p.byte_offset, p.byte_offset + p.bytes};
+  }
+
+  // Insertion sort spans by (offset, end).
+  for (uint32_t i = 1u; i < span_count; ++i) {
+    const SpanPair key = spans[i];
+    uint32_t j = i;
+    while (j > 0u && (spans[j - 1u].offset > key.offset ||
+                      (spans[j - 1u].offset == key.offset && spans[j - 1u].end > key.end))) {
+      spans[j] = spans[j - 1u];
+      --j;
+    }
+    spans[j] = key;
+  }
+
+  uint32_t cursor = 0u;
+  for (uint32_t i = 0u; i < span_count; ++i) {
+    if (spans[i].offset != cursor || spans[i].end <= spans[i].offset) return out;
+    cursor = spans[i].end;
+  }
+  if (cursor != total_bytes) return out;
+  if (member_bits_total > bits) return out;
+
+  out.valid = true;
+  out.bits = bits;
+  out.bytes = total_bytes;
+  out.member_count = desc.member_count;
+  out.first_member_bits = first_bits;
+  out.first_member_bytes = first_bytes;
+  out.max_member_alignment = max_align;
+  out.all_members_have_alignment = all_have_align;
+  out.members_homogeneous = homogeneous && (desc.padding_count == 0u) &&
+                            (total_bytes == desc.member_count * first_bytes);
+  return out;
+}
+
+bool flatten_recursive(
+    const MemberDesc* members,
+    uint32_t member_count,
+    uint32_t base_offset,
+    uint32_t depth,
+    MemberDesc* out_leaves,
+    uint32_t max_leaves,
+    uint32_t* io_count) {
+  if (depth > kMaxFlattenDepth || !members || member_count == 0u) return false;
+  for (uint32_t i = 0u; i < member_count; ++i) {
+    const MemberDesc& m = members[i];
+    const uint32_t repeat = (m.array_count > 1u) ? m.array_count : 1u;
+    const uint32_t stride = (m.element_stride > 0u)
+                                ? m.element_stride
+                                : (m.bytes > 0u ? m.bytes : ceil_div(m.bits, 8u));
+    for (uint32_t r = 0u; r < repeat; ++r) {
+      const uint32_t elem_off = base_offset + m.byte_offset + r * stride;
+      if (m.sub_members != nullptr && m.sub_member_count > 0u) {
+        if (!flatten_recursive(
+                m.sub_members, m.sub_member_count, elem_off, depth + 1u,
+                out_leaves, max_leaves, io_count)) {
+          return false;
+        }
+      } else {
+        if (*io_count >= max_leaves) return false;
+        MemberDesc leaf = m;
+        leaf.byte_offset = elem_off;
+        leaf.sub_members = nullptr;
+        leaf.sub_member_count = 0u;
+        leaf.array_count = 1u;
+        leaf.element_stride = 0u;
+        if (leaf.bytes == 0u && leaf.bits > 0u) {
+          leaf.bytes = ceil_div(leaf.bits, 8u);
+        }
+        out_leaves[(*io_count)++] = leaf;
+      }
+    }
+  }
+  return true;
+}
+
+inline bool is_fp_leaf_type(const MemberDesc& m) {
+  if (m.bits != 16u && m.bits != 32u && m.bits != 64u) return false;
+  if (!m.type_name) return false;
+  return str_starts_with_ci(m.type_name, "float") ||
+         str_starts_with_ci(m.type_name, "double") ||
+         str_starts_with_ci(m.type_name, "__fp16") ||
+         str_eq_ci(m.type_name, "half");
+}
+
+inline bool is_vec_leaf_type(const MemberDesc& m) {
+  if (m.bits != 64u && m.bits != 128u) return false;
+  if (!m.type_name) return false;
+  return str_contains_ci(m.type_name, "x2_t") ||
+         str_contains_ci(m.type_name, "x4_t") ||
+         str_contains_ci(m.type_name, "x8_t") ||
+         str_contains_ci(m.type_name, "x16_t") ||
+         str_contains_ci(m.type_name, "vector") ||
+         str_contains_ci(m.type_name, "simd");
+}
+
+inline void push_src(ClassifiedCallArgs& out, const AbiRegSrc& src) {
+  if (out.src_count < kMaxClassifierSrcs) {
+    out.srcs[out.src_count++] = src;
+  }
+}
+
+inline void push_arg(ClassifiedCallArgs& out, const ClassifiedArg& arg, bool is_stack) {
+  if (out.arg_count < kMaxClassifierArgs) {
+    const uint32_t idx = out.arg_count;
+    out.args[out.arg_count++] = arg;
+    if (is_stack && out.stack_arg_count < kMaxClassifierArgs) {
+      out.stack_arg_indices[out.stack_arg_count++] = idx;
+    }
+  }
+}
+
+void init_default_call_args(ClassifiedCallArgs& out) {
+  __builtin_memset(&out, 0, sizeof(out));
+}
+
+void init_default_return(ClassifiedReturn& out) {
+  __builtin_memset(&out, 0, sizeof(out));
+  out.is_void = true;
+  out.hidden_result_ptr_reg = kNoReg;
+  out.swift_error_reg = kNoReg;
+  out.abi_class = AbiClass::VOID;
+}
+
+void fill_conservative_args(Arm64AbiVariant variant, ClassifiedCallArgs& out) {
+  for (uint8_t i = 0u; i < 8u; ++i) {
+    AbiRegSrc s{};
+    s.reg = RegRef{RegBank::GP, i};
+    s.bits = 64u;
+    s.possible = true;
+    s.must_use = false;
+    s.exact = false;
+    s.abi_class = AbiClass::UNKNOWN_GP;
+    push_src(out, s);
+
+    ClassifiedArg a{};
+    a.index = static_cast<int32_t>(i);
+    a.location = ArgLocation::REGISTER;
+    a.regs[0] = s.reg;
+    a.reg_count = 1u;
+    a.bits = 64u;
+    a.abi_class = AbiClass::UNKNOWN_GP;
+    a.possible = true;
+    a.must_use = false;
+    a.exact = false;
+    a.may_contain_pointers = true;
+    push_arg(out, a, false);
+  }
+  for (uint8_t i = 0u; i < 8u; ++i) {
+    AbiRegSrc s{};
+    s.reg = RegRef{RegBank::FP, i};
+    s.bits = 128u;
+    s.possible = true;
+    s.must_use = false;
+    s.exact = false;
+    s.abi_class = AbiClass::UNKNOWN_FP_VECTOR;
+    push_src(out, s);
+
+    ClassifiedArg a{};
+    a.index = static_cast<int32_t>(8u + i);
+    a.location = ArgLocation::REGISTER;
+    a.regs[0] = s.reg;
+    a.reg_count = 1u;
+    a.bits = 128u;
+    a.abi_class = AbiClass::UNKNOWN_FP_VECTOR;
+    a.possible = true;
+    a.must_use = false;
+    a.exact = false;
+    push_arg(out, a, false);
+  }
+  if (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+    const struct { uint8_t reg; AbiClass cls; SwiftParamRole role; } kSwift[3] = {
+      {20u, AbiClass::SWIFT_SELF, SwiftParamRole::SWIFT_SELF},
+      {21u, AbiClass::SWIFT_ERROR, SwiftParamRole::SWIFT_ERROR},
+      {22u, AbiClass::SWIFT_ASYNC, SwiftParamRole::SWIFT_ASYNC},
+    };
+    for (uint32_t i = 0u; i < 3u; ++i) {
+      AbiRegSrc s{};
+      s.reg = RegRef{RegBank::GP, kSwift[i].reg};
+      s.bits = 64u;
+      s.possible = true;
+      s.must_use = false;
+      s.exact = false;
+      s.abi_class = kSwift[i].cls;
+      s.swift_role = kSwift[i].role;
+      push_src(out, s);
+
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(16u + i);
+      a.location = ArgLocation::REGISTER;
+      a.regs[0] = s.reg;
+      a.reg_count = 1u;
+      a.bits = 64u;
+      a.abi_class = kSwift[i].cls;
+      a.swift_role = kSwift[i].role;
+      a.pointer = true;
+      a.possible = true;
+      a.must_use = false;
+      a.exact = false;
+      a.may_contain_pointers = true;
+      push_arg(out, a, false);
+    }
+    out.swift_self = true;
+    out.swift_throws = true;
+    out.swift_async = true;
+  }
+  out.stack_args_unknown = true;
+  out.stack_args_may_contain_pointers = true;
+  out.partial = true;
+  out.evidence = (variant == Arm64AbiVariant::AAPCS64)
+                     ? "conservative-aapcs64"
+                     : (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64
+                            ? "conservative-darwin-swift-arm64"
+                            : "conservative-darwin-arm64");
+}
+
+void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& out) {
+  init_default_call_args(out);
+  if (!proto.has_args) {
+    fill_conservative_args(Arm64AbiVariant::AAPCS64, out);
+    return;
+  }
+
+  uint32_t gp = 0u;
+  uint32_t fp = 0u;
+  uint32_t stack_offset = 0u;
+  bool allocation_uncertain = false;
+  bool stack_may_contain_ptrs = false;
+  bool has_unsupported = false;
+  bool has_scalable = false;
+
+  for (uint32_t index = 0u; index < proto.arg_count; ++index) {
+    const TypeDesc& param = proto.args[index];
+    const char* type = param.type_name ? param.type_name : "";
+    const char* cls = param.abi_class_hint ? param.abi_class_hint : "";
+
+    const AbiClass scalable = check_scalable_class(type, cls);
+    const bool pointer = (param.is_pointer == TriBool::TRUE_VAL) || has_pointer_spelling(type, cls);
+    const bool agg_meta_invalid =
+        (param.is_hfa == TriBool::INVALID) || (param.is_hva == TriBool::INVALID);
+    const bool hfa = !pointer &&
+                     (param.is_hfa == TriBool::TRUE_VAL ||
+                      str_contains_ci(cls, "hfa") ||
+                      str_contains_ci(cls, "homogeneous"));
+    const bool hva = !pointer &&
+                     (param.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls, "hva"));
+    const bool homogeneous = hfa || hva;
+    const bool vector = (scalable == AbiClass::NONE) && !pointer &&
+                        (param.is_vector == TriBool::TRUE_VAL || has_vector_spelling(type, cls));
+    const bool aggregate = (scalable == AbiClass::NONE) && !pointer && !homogeneous &&
+                           (param.is_aggregate == TriBool::TRUE_VAL ||
+                            param.has_layout || param.members != nullptr ||
+                            has_aggregate_spelling(type, cls));
+    const bool fp_class = (scalable == AbiClass::NONE) && !aggregate && !pointer &&
+                          (homogeneous || vector ||
+                           str_contains_ci(cls, "float") || str_contains_ci(cls, "fp") ||
+                           has_fp_prefix(type));
+
+    const ValidatedLayout layout = (homogeneous || aggregate)
+                                       ? validate_canonical_layout(param)
+                                       : ValidatedLayout{};
+
+    uint32_t members = 1u;
+    if (homogeneous) {
+      if (layout.valid && layout.member_count >= 1u && layout.member_count <= 4u) {
+        members = layout.member_count;
+      } else {
+        members = 0u;
+      }
+    }
+    const uint32_t explicit_bits = layout.valid ? layout.bits : param.bits;
+    const uint32_t elem_bits = homogeneous
+                                   ? (layout.valid ? layout.first_member_bits : param.element_bits)
+                                   : 0u;
+    const uint32_t elem_bytes = (homogeneous && layout.valid) ? layout.first_member_bytes : 0u;
+    const bool hom_size_matches = !homogeneous || explicit_bits == 0u ||
+                                  (members >= 1u && elem_bits > 0u && explicit_bits == members * elem_bits);
+    const bool hom_proven = (!homogeneous && !agg_meta_invalid) ||
+                            (layout.valid && members >= 1u && members <= 4u && elem_bits >= 8u &&
+                             elem_bytes > 0u && hom_size_matches && layout.members_homogeneous &&
+                             !(param.is_hfa == TriBool::TRUE_VAL && param.is_hva == TriBool::TRUE_VAL));
+    const bool agg_proven = !agg_meta_invalid && (!aggregate || layout.valid);
+
+    bool scalar_proven = true;
+    uint32_t scalar_bits = 0u;
+    uint32_t scalar_bytes = 0u;
+    if (!homogeneous && !aggregate) {
+      scalar_bits = pointer ? 64u : param.bits;
+      if (scalar_bits == 0u || (scalar_bits > 64u && scalar_bits != 128u)) {
+        scalar_proven = false;
+      } else if (param.bytes > 0u && param.bytes != ceil_div(scalar_bits, 8u)) {
+        scalar_proven = false;
+      } else {
+        scalar_bytes = pointer ? 8u : param.bytes;
+      }
+    }
+
+    const uint32_t bits = homogeneous
+                              ? (hom_proven ? elem_bits * members : explicit_bits)
+                              : (aggregate ? (agg_proven ? explicit_bits : 0u) : scalar_bits);
+    const bool wide_integral = !pointer && !aggregate && !fp_class && bits == 128u;
+    const bool alignment_invalid =
+        (homogeneous || aggregate) && param.alignment > 0u && !is_power_of_two(param.alignment);
+    const uint32_t alignment = (param.alignment > 0u && is_power_of_two(param.alignment))
+                                   ? u32_min(16u, u32_max(1u, param.alignment))
+                                   : (wide_integral ? 16u : 8u);
+    const uint32_t aggregate_bytes = aggregate
+                                         ? (layout.valid ? layout.bytes : (bits > 0u ? ceil_div(bits, 8u) : 0u))
+                                         : 0u;
+
+    if (allocation_uncertain || alignment_invalid || (scalable == AbiClass::NONE && !scalar_proven)) {
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::UNKNOWN;
+      a.abi_class = allocation_uncertain
+                        ? AbiClass::ARGUMENT_LAYOUT_UNPROVEN
+                        : (alignment_invalid ? AbiClass::AGGREGATE_ALIGNMENT_UNPROVEN
+                                             : AbiClass::SCALAR_LAYOUT_UNPROVEN);
+      a.partial = true;
+      a.possible = true;
+      a.must_use = false;
+      a.exact = false;
+      a.reason = allocation_uncertain
+                     ? "preceding-argument-layout-not-proven"
+                     : (alignment_invalid ? "aggregate-alignment-unproven"
+                                          : "scalar-width-size-not-proven");
+      allocation_uncertain = true;
+      has_unsupported = true;
+      push_arg(out, a, false);
+      continue;
+    }
+
+    if (scalable != AbiClass::NONE) {
+      allocation_uncertain = true;
+      has_unsupported = true;
+      has_scalable = true;
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::UNSUPPORTED;
+      a.abi_class = scalable;
+      a.reason = "unsupported-aapcs64-sve";
+      push_arg(out, a, false);
+      continue;
+    }
+
+    if (agg_meta_invalid) {
+      allocation_uncertain = true;
+      has_unsupported = true;
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::UNKNOWN;
+      a.abi_class = AbiClass::AGGREGATE_METADATA_UNPROVEN;
+      a.aggregate = true;
+      a.partial = true;
+      a.possible = true;
+      a.reason = "aggregate-hfa-hva-metadata-invalid";
+      push_arg(out, a, false);
+      continue;
+    }
+
+    if (homogeneous && !hom_proven) {
+      allocation_uncertain = true;
+      has_unsupported = true;
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::UNKNOWN;
+      a.abi_class = hfa ? AbiClass::HFA_UNPROVEN : AbiClass::HVA_UNPROVEN;
+      a.aggregate = true;
+      a.partial = true;
+      a.possible = true;
+      a.reason = "homogeneous-aggregate-member-layout-not-proven";
+      push_arg(out, a, false);
+      continue;
+    }
+
+    if (aggregate && !agg_proven) {
+      allocation_uncertain = true;
+      has_unsupported = true;
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::UNKNOWN;
+      a.abi_class = AbiClass::AGGREGATE_UNPROVEN;
+      a.aggregate = true;
+      a.partial = true;
+      a.possible = true;
+      a.reason = "aggregate-size-layout-not-proven";
+      push_arg(out, a, false);
+      continue;
+    }
+
+    const uint32_t regs_needed = homogeneous ? members : 1u;
+    if (fp_class && fp + regs_needed <= 8u) {
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::REGISTER;
+      a.abi_class = hfa ? AbiClass::HFA : (hva ? AbiClass::HVA : (vector ? AbiClass::VECTOR : AbiClass::FP));
+      a.pointer = pointer;
+      a.bits = bits;
+      a.bytes = homogeneous ? (elem_bytes * members) : scalar_bytes;
+      a.possible = false;
+      a.must_use = true;
+      a.exact = true;
+      for (uint32_t n = 0u; n < regs_needed; ++n) {
+        const RegRef r{RegBank::FP, static_cast<uint8_t>(fp++)};
+        a.regs[a.reg_count++] = r;
+        AbiRegSrc s{};
+        s.reg = r;
+        s.bits = homogeneous ? elem_bits : (vector ? 128u : bits);
+        s.possible = false;
+        s.must_use = true;
+        s.exact = true;
+        s.abi_class = a.abi_class;
+        push_src(out, s);
+      }
+      if (homogeneous) {
+        a.aggregate = true;
+        a.members = static_cast<uint8_t>(members);
+        a.element_bits = elem_bits;
+        a.element_bytes = elem_bytes;
+        a.homogeneous_layout_proven = true;
+        a.piece_count = static_cast<uint8_t>(regs_needed);
+        for (uint8_t p = 0u; p < a.piece_count; ++p) {
+          a.pieces[p] = AbiPiece{
+              p, p, false, a.regs[p], 0u, 0u, elem_bits, elem_bytes,
+              static_cast<uint32_t>(p) * elem_bytes, hfa ? AbiClass::HFA : AbiClass::HVA};
+        }
+      }
+      push_arg(out, a, false);
+      continue;
+    }
+
+    if (aggregate && aggregate_bytes > 16u) {
+      const uint32_t ptr_bits = 64u;
+      const uint32_t ptr_bytes = 8u;
+      if (gp < 8u) {
+        const RegRef r{RegBank::GP, static_cast<uint8_t>(gp++)};
+        AbiRegSrc s{};
+        s.reg = r;
+        s.bits = 64u;
+        s.possible = false;
+        s.must_use = true;
+        s.exact = true;
+        s.abi_class = AbiClass::AGGREGATE_INDIRECT_COPY;
+        push_src(out, s);
+
+        ClassifiedArg a{};
+        a.index = static_cast<int32_t>(index);
+        a.location = ArgLocation::REGISTER;
+        a.regs[0] = r;
+        a.reg_count = 1u;
+        a.abi_class = AbiClass::AGGREGATE_INDIRECT_COPY;
+        a.pointer = true;
+        a.bits = ptr_bits;
+        a.bytes = ptr_bytes;
+        a.pointee_bits = bits;
+        a.aggregate = true;
+        a.caller_copy = true;
+        a.may_contain_pointers = param.may_contain_pointers;
+        a.must_use = true;
+        a.exact = true;
+        a.piece_count = 1u;
+        a.pieces[0] = AbiPiece{0u, 0u, false, r, 0u, 0u, ptr_bits, ptr_bytes, 0u,
+                               AbiClass::AGGREGATE_INDIRECT_COPY};
+        push_arg(out, a, false);
+      } else {
+        ClassifiedArg a{};
+        a.index = static_cast<int32_t>(index);
+        a.location = ArgLocation::STACK;
+        a.stack_offset = stack_offset;
+        a.bytes = ptr_bytes;
+        a.abi_class = AbiClass::AGGREGATE_INDIRECT_COPY;
+        a.pointer = true;
+        a.bits = ptr_bits;
+        a.pointee_bits = bits;
+        a.aggregate = true;
+        a.caller_copy = true;
+        a.may_contain_pointers = param.may_contain_pointers;
+        a.must_use = true;
+        a.exact = true;
+        a.piece_count = 1u;
+        a.pieces[0] = AbiPiece{0u, 0u, true, RegRef{RegBank::NONE, kNoReg}, stack_offset, 8u,
+                               ptr_bits, ptr_bytes, 0u, AbiClass::AGGREGATE_INDIRECT_COPY};
+        push_arg(out, a, true);
+        stack_offset += u32_max(8u, ptr_bytes);
+      }
+      stack_may_contain_ptrs = true;
+      continue;
+    }
+
+    if (wide_integral) {
+      if ((gp & 1u) != 0u) gp += 1u;
+      if (gp <= 6u) {
+        ClassifiedArg a{};
+        a.index = static_cast<int32_t>(index);
+        a.location = ArgLocation::REGISTERS;
+        a.regs[0] = RegRef{RegBank::GP, static_cast<uint8_t>(gp)};
+        a.regs[1] = RegRef{RegBank::GP, static_cast<uint8_t>(gp + 1u)};
+        a.reg_count = 2u;
+        gp += 2u;
+        for (uint8_t p = 0u; p < 2u; ++p) {
+          AbiRegSrc s{};
+          s.reg = a.regs[p];
+          s.bits = 64u;
+          s.must_use = true;
+          s.exact = true;
+          s.abi_class = AbiClass::WIDE_INTEGER;
+          push_src(out, s);
+        }
+        a.abi_class = AbiClass::WIDE_INTEGER;
+        a.bits = 128u;
+        a.bytes = scalar_bytes;
+        a.alignment_bytes = 16u;
+        a.must_use = true;
+        a.exact = true;
+        if (scalar_bytes > 0u) {
+          a.piece_count = 2u;
+          a.pieces[0] = AbiPiece{0u, 0u, false, a.regs[0], 0u, 0u, 64u, 8u, 0u, AbiClass::WIDE_INTEGER};
+          a.pieces[1] = AbiPiece{1u, 1u, false, a.regs[1], 0u, 0u, 64u, 8u, 8u, AbiClass::WIDE_INTEGER};
+        }
+        push_arg(out, a, false);
+        continue;
+      }
+      gp = 8u;
+      stack_offset = align_up(stack_offset, 16u);
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::STACK;
+      a.stack_offset = stack_offset;
+      a.bytes = 16u;
+      a.abi_class = AbiClass::WIDE_INTEGER;
+      a.bits = 128u;
+      a.alignment_bytes = 16u;
+      a.must_use = true;
+      a.exact = true;
+      a.piece_count = 1u;
+      a.pieces[0] = AbiPiece{0u, 0u, true, RegRef{RegBank::NONE, kNoReg}, stack_offset, 16u,
+                             128u, 16u, 0u, AbiClass::WIDE_INTEGER};
+      push_arg(out, a, true);
+      stack_offset += 16u;
+      continue;
+    }
+
+    if (aggregate) {
+      const uint32_t bytes = u32_max(8u, align_up(aggregate_bytes, 8u));
+      if (alignment >= 16u && (gp & 1u) != 0u) gp += 1u;
+      const uint32_t needed = ceil_div(bytes, 8u);
+      if (aggregate_bytes > ceil_div(bits, 8u) && gp < 8u) {
+        allocation_uncertain = true;
+        has_unsupported = true;
+        ClassifiedArg a{};
+        a.index = static_cast<int32_t>(index);
+        a.location = ArgLocation::UNKNOWN;
+        a.abi_class = AbiClass::AGGREGATE_PADDING_REGISTER_LAYOUT_UNPROVEN;
+        a.aggregate = true;
+        a.partial = true;
+        a.possible = true;
+        a.reason = "aggregate-physical-padding-register-layout-not-represented";
+        push_arg(out, a, false);
+        continue;
+      }
+      if (gp + needed <= 8u) {
+        ClassifiedArg a{};
+        a.index = static_cast<int32_t>(index);
+        a.location = ArgLocation::REGISTERS;
+        a.aggregate = true;
+        a.abi_class = AbiClass::AGGREGATE;
+        a.bits = bits;
+        a.bytes = bytes;
+        a.alignment_bytes = alignment;
+        a.may_contain_pointers = param.may_contain_pointers;
+        a.must_use = true;
+        a.exact = true;
+        a.piece_count = static_cast<uint8_t>(needed);
+        for (uint8_t n = 0u; n < static_cast<uint8_t>(needed); ++n) {
+          const RegRef r{RegBank::GP, static_cast<uint8_t>(gp++)};
+          a.regs[a.reg_count++] = r;
+          AbiRegSrc s{};
+          s.reg = r;
+          s.bits = 64u;
+          s.must_use = true;
+          s.exact = true;
+          s.abi_class = AbiClass::AGGREGATE;
+          push_src(out, s);
+          const uint32_t rem = (bits > static_cast<uint32_t>(n) * 64u)
+                                   ? (bits - static_cast<uint32_t>(n) * 64u)
+                                   : 1u;
+          a.pieces[n] = AbiPiece{n, n, false, r, 0u, 0u, u32_min(64u, rem), 8u,
+                                 static_cast<uint32_t>(n) * 8u, AbiClass::AGGREGATE};
+        }
+        push_arg(out, a, false);
+        continue;
+      }
+      gp = 8u;
+      if (alignment >= 16u) stack_offset = align_up(stack_offset, 16u);
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::STACK;
+      a.stack_offset = stack_offset;
+      a.bytes = bytes;
+      a.aggregate = true;
+      a.abi_class = AbiClass::AGGREGATE;
+      a.bits = bits;
+      a.alignment_bytes = alignment;
+      a.may_contain_pointers = param.may_contain_pointers;
+      a.must_use = true;
+      a.exact = true;
+      a.piece_count = 1u;
+      a.pieces[0] = AbiPiece{0u, 0u, true, RegRef{RegBank::NONE, kNoReg}, stack_offset, alignment,
+                             bits, bytes, 0u, AbiClass::AGGREGATE};
+      push_arg(out, a, true);
+      stack_offset += bytes;
+      if (param.may_contain_pointers) stack_may_contain_ptrs = true;
+      continue;
+    }
+
+    if (!fp_class && gp < 8u) {
+      const RegRef r{RegBank::GP, static_cast<uint8_t>(gp++)};
+      AbiRegSrc s{};
+      s.reg = r;
+      s.bits = 64u;
+      s.must_use = true;
+      s.exact = true;
+      s.abi_class = pointer ? AbiClass::POINTER : AbiClass::INTEGER;
+      push_src(out, s);
+
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::REGISTER;
+      a.regs[0] = r;
+      a.reg_count = 1u;
+      a.abi_class = s.abi_class;
+      a.pointer = pointer;
+      a.bits = bits;
+      a.bytes = scalar_bytes;
+      a.must_use = true;
+      a.exact = true;
+      push_arg(out, a, false);
+      continue;
+    }
+
+    // Stack spill path (scalar GP/FP overflow or HFA/HVA NSRN overflow).
+    const uint32_t slots = u32_max(1u, ceil_div(bits, 64u));
+    if (homogeneous && fp + regs_needed > 8u) fp = 8u;
+    const uint32_t natural_align = homogeneous
+                                       ? (param.alignment > 0u ? alignment : (elem_bytes > 0u ? elem_bytes : 8u))
+                                       : (bits >= 128u ? u32_max(16u, alignment) : alignment);
+    const uint32_t stack_align = u32_max(8u, u32_min(16u, natural_align));
+    stack_offset = align_up(stack_offset, stack_align);
+    const uint32_t stack_bytes = homogeneous
+                                     ? align_up(elem_bytes * members, 8u)
+                                     : (slots * 8u);
+    ClassifiedArg a{};
+    a.index = static_cast<int32_t>(index);
+    a.location = ArgLocation::STACK;
+    a.stack_offset = stack_offset;
+    a.bytes = stack_bytes;
+    a.alignment_bytes = stack_align;
+    a.abi_class = hfa ? AbiClass::HFA
+                      : (hva ? AbiClass::HVA
+                             : (vector ? AbiClass::VECTOR
+                                       : (fp_class ? AbiClass::FP
+                                                   : (pointer ? AbiClass::POINTER : AbiClass::INTEGER))));
+    a.pointer = pointer;
+    a.bits = bits;
+    a.must_use = true;
+    a.exact = true;
+    if (homogeneous) {
+      a.aggregate = true;
+      a.members = static_cast<uint8_t>(members);
+      a.element_bits = elem_bits;
+      a.element_bytes = elem_bytes;
+      a.stack_element_bytes = elem_bytes;
+      a.homogeneous_layout_proven = true;
+      a.piece_count = static_cast<uint8_t>(members);
+      for (uint8_t p = 0u; p < a.piece_count; ++p) {
+        a.pieces[p] = AbiPiece{
+            p, p, true, RegRef{RegBank::NONE, kNoReg},
+            stack_offset + static_cast<uint32_t>(p) * elem_bytes,
+            elem_bytes, elem_bits, elem_bytes,
+            static_cast<uint32_t>(p) * elem_bytes,
+            hfa ? AbiClass::HFA : AbiClass::HVA};
+      }
+    }
+    push_arg(out, a, true);
+    stack_offset += stack_bytes;
+    if (pointer || param.may_contain_pointers) stack_may_contain_ptrs = true;
+  }
+
+  if (proto.variadic) {
+    for (uint8_t i = static_cast<uint8_t>(gp); i < 8u; ++i) {
+      const RegRef r{RegBank::GP, i};
+      AbiRegSrc s{};
+      s.reg = r;
+      s.bits = 64u;
+      s.possible = true;
+      s.must_use = false;
+      s.exact = false;
+      s.abi_class = AbiClass::VARIADIC_UNKNOWN_GP;
+      push_src(out, s);
+
+      ClassifiedArg a{};
+      a.index = -1;
+      a.location = ArgLocation::REGISTER;
+      a.regs[0] = r;
+      a.reg_count = 1u;
+      a.bits = 64u;
+      a.abi_class = AbiClass::VARIADIC_UNKNOWN_GP;
+      a.possible = true;
+      a.may_contain_pointers = true;
+      push_arg(out, a, false);
+    }
+    for (uint8_t i = static_cast<uint8_t>(fp); i < 8u; ++i) {
+      const RegRef r{RegBank::FP, i};
+      AbiRegSrc s{};
+      s.reg = r;
+      s.bits = 128u;
+      s.possible = true;
+      s.must_use = false;
+      s.exact = false;
+      s.abi_class = AbiClass::VARIADIC_UNKNOWN_FP_VECTOR;
+      push_src(out, s);
+
+      ClassifiedArg a{};
+      a.index = -1;
+      a.location = ArgLocation::REGISTER;
+      a.regs[0] = r;
+      a.reg_count = 1u;
+      a.bits = 128u;
+      a.abi_class = AbiClass::VARIADIC_UNKNOWN_FP_VECTOR;
+      a.possible = true;
+      push_arg(out, a, false);
+    }
+  }
+
+  out.total_stack_bytes = stack_offset;
+  out.stack_args_unknown = proto.variadic || allocation_uncertain;
+  out.stack_args_may_contain_pointers = stack_may_contain_ptrs || proto.variadic || allocation_uncertain;
+  out.partial = proto.variadic || has_unsupported;
+  out.unsupported = has_unsupported;
+  out.evidence = has_scalable
+                     ? "partial-aapcs64-unsupported-sve"
+                     : (allocation_uncertain
+                            ? "partial-aapcs64-unproven-layout"
+                            : (has_unsupported
+                                   ? "partial-aapcs64-unsupported-sve"
+                                   : (proto.variadic ? "prototype-aapcs64-variadic" : "prototype-aapcs64")));
+}
+
+void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& out) {
+  init_default_call_args(out);
+  if (!proto.has_args) {
+    fill_conservative_args(Arm64AbiVariant::DARWIN_ARM64, out);
+    return;
+  }
+
+  static constexpr uint32_t kDarwinVariadicSlotAlign = 8u;
+
+  uint32_t gp = 0u;
+  uint32_t fp = 0u;
+  uint32_t stack_offset = 0u;
+  bool stack_may_contain_ptrs = false;
+  bool aggregate_partial = false;
+  bool allocation_uncertain = false;
+
+  for (uint32_t index = 0u; index < proto.arg_count; ++index) {
+    const TypeDesc& param = proto.args[index];
+    const char* type = param.type_name ? param.type_name : "";
+    const char* cls = param.abi_class_hint ? param.abi_class_hint : "";
+
+    const bool anonymous_vararg = proto.variadic &&
+                                  (param.variadic_param ||
+                                   (proto.fixed_param_count >= 0 &&
+                                    static_cast<int32_t>(index) >= proto.fixed_param_count));
+    const bool force_stack = anonymous_vararg;
+
+    if (allocation_uncertain) {
+      aggregate_partial = true;
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::UNKNOWN;
+      a.abi_class = AbiClass::ARGUMENT_LAYOUT_UNPROVEN;
+      a.partial = true;
+      a.possible = true;
+      a.reason = "preceding-argument-layout-not-proven";
+      push_arg(out, a, false);
+      continue;
+    }
+
+    const bool pointer = (param.is_pointer == TriBool::TRUE_VAL) || has_pointer_spelling(type, cls);
+    const bool apple_ld = !pointer && is_apple_long_double_scalar(type, cls);
+    const bool agg_meta_invalid =
+        (param.is_hfa == TriBool::INVALID) || (param.is_hva == TriBool::INVALID);
+    const bool hfa = !pointer &&
+                     (param.is_hfa == TriBool::TRUE_VAL ||
+                      str_contains_ci(cls, "hfa") ||
+                      str_contains_ci(cls, "homogeneous"));
+    const bool hva = !pointer &&
+                     (param.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls, "hva"));
+    const bool homogeneous = hfa || hva;
+    const bool agg_hint = (param.is_aggregate == TriBool::TRUE_VAL) ||
+                          param.has_layout || param.members != nullptr ||
+                          has_aggregate_spelling(type, cls);
+    const bool vector = !pointer && !agg_hint &&
+                        (param.is_vector == TriBool::TRUE_VAL || has_vector_spelling(type, cls));
+    const bool aggregate = !pointer && !homogeneous && !apple_ld && agg_hint;
+    const bool fp_class = !pointer && !aggregate &&
+                          (apple_ld || hfa || vector ||
+                           str_contains_ci(cls, "float") || str_contains_ci(cls, "fp") ||
+                           has_fp_prefix(type));
+
+    const ValidatedLayout layout = (homogeneous || aggregate)
+                                       ? validate_canonical_layout(param)
+                                       : ValidatedLayout{};
+
+    uint32_t members = 1u;
+    if (homogeneous) {
+      if (layout.valid && layout.member_count >= 1u && layout.member_count <= 4u) {
+        members = layout.member_count;
+      } else {
+        members = 0u;
+      }
+    }
+    const uint32_t declared_bits = layout.valid ? layout.bits : param.bits;
+    const uint32_t elem_bits = homogeneous
+                                   ? (layout.valid ? layout.first_member_bits : param.element_bits)
+                                   : 0u;
+    const uint32_t elem_bytes = homogeneous
+                                    ? (layout.valid ? layout.first_member_bytes
+                                                    : (elem_bits > 0u ? ceil_div(elem_bits, 8u) : 0u))
+                                    : 0u;
+    const bool explicit_bits_proven = declared_bits > 0u;
+    const bool hom_size_matches = !homogeneous || !explicit_bits_proven ||
+                                  (members > 0u && elem_bits > 0u && declared_bits == members * elem_bits);
+    const bool hom_proven = !homogeneous ||
+                            (layout.valid && members > 0u && elem_bits > 0u && hom_size_matches &&
+                             layout.members_homogeneous && !agg_meta_invalid &&
+                             !(param.is_hfa == TriBool::TRUE_VAL && param.is_hva == TriBool::TRUE_VAL));
+    const bool agg_proven = !agg_meta_invalid && (!aggregate || layout.valid);
+
+    uint32_t bits = 0u;
+    if (homogeneous && members > 0u && elem_bits > 0u) {
+      bits = hom_size_matches
+                 ? u32_max(8u, u32_min(512u, elem_bits * members))
+                 : u32_max(8u, u32_min(512u, explicit_bits_proven ? declared_bits : 64u));
+    } else if (aggregate) {
+      bits = agg_proven ? u32_max(8u, u32_min(512u, declared_bits)) : 0u;
+    } else {
+      bits = u32_max(8u, u32_min(512u, explicit_bits_proven ? declared_bits : 64u));
+    }
+
+    uint32_t bytes = 0u;
+    if (homogeneous || aggregate) {
+      bytes = layout.valid ? layout.bytes : (bits > 0u ? u32_max(1u, ceil_div(bits, 8u)) : 0u);
+    } else {
+      bytes = bits > 0u ? u32_max(1u, ceil_div(bits, 8u)) : 0u;
+    }
+
+    const bool explicit_align_proven = is_power_of_two(param.alignment);
+    const uint32_t explicit_align_bytes = explicit_align_proven ? param.alignment : 0u;
+    bool agg_align_proven = !aggregate;
+    uint32_t agg_align_val = 1u;
+    if (aggregate) {
+      if (explicit_align_proven) {
+        agg_align_proven = true;
+        agg_align_val = explicit_align_bytes;
+      } else if (layout.valid && layout.all_members_have_alignment) {
+        agg_align_proven = true;
+        agg_align_val = layout.max_member_alignment;
+      } else {
+        agg_align_proven = false;
+      }
+    }
+
+    uint32_t align_bytes = explicit_align_proven ? explicit_align_bytes : 1u;
+    if (!explicit_align_proven) {
+      if (aggregate && agg_align_proven) align_bytes = agg_align_val;
+      else if (!aggregate && bytes >= 16u) align_bytes = 16u;
+      else if (bytes >= 8u) align_bytes = 8u;
+      else if (bytes >= 4u) align_bytes = 4u;
+      else if (bytes >= 2u) align_bytes = 2u;
+    }
+
+    const bool is_signed = (param.is_signed == TriBool::TRUE_VAL) ||
+                           (param.is_signed == TriBool::UNSET && has_signed_spelling(type));
+    const bool apple_ld_conflict = apple_ld && explicit_bits_proven && bits != 64u;
+
+    if (apple_ld_conflict) {
+      aggregate_partial = true;
+      allocation_uncertain = true;
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::UNKNOWN;
+      a.abi_class = AbiClass::DARWIN_LONG_DOUBLE_WIDTH_CONFLICT;
+      a.bits = bits;
+      a.partial = true;
+      a.possible = true;
+      a.reason = "darwin-arm64-long-double-width-conflicts-with-apple-binary64";
+      push_arg(out, a, false);
+      continue;
+    }
+
+    if (agg_meta_invalid) {
+      aggregate_partial = true;
+      allocation_uncertain = true;
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::UNKNOWN;
+      a.abi_class = AbiClass::AGGREGATE_METADATA_UNPROVEN;
+      a.aggregate = true;
+      a.partial = true;
+      a.possible = true;
+      a.reason = "aggregate-hfa-hva-metadata-invalid";
+      push_arg(out, a, false);
+      continue;
+    }
+
+    if (homogeneous && !hom_proven) {
+      aggregate_partial = true;
+      allocation_uncertain = true;
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::UNKNOWN;
+      a.abi_class = hfa ? AbiClass::HFA_UNPROVEN : AbiClass::HVA_UNPROVEN;
+      a.aggregate = true;
+      a.partial = true;
+      a.possible = true;
+      a.reason = "darwin-arm64-homogeneous-aggregate-layout-not-proven";
+      push_arg(out, a, false);
+      continue;
+    }
+
+    if (aggregate && !agg_proven) {
+      aggregate_partial = true;
+      allocation_uncertain = true;
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::UNKNOWN;
+      a.abi_class = AbiClass::AGGREGATE_UNPROVEN;
+      a.aggregate = true;
+      a.partial = true;
+      a.possible = true;
+      a.reason = "darwin-arm64-aggregate-size-layout-not-proven";
+      push_arg(out, a, false);
+      continue;
+    }
+
+    if (aggregate && bytes > 16u) {
+      if (!force_stack && gp < 8u) {
+        const RegRef r{RegBank::GP, static_cast<uint8_t>(gp++)};
+        AbiRegSrc s{};
+        s.reg = r;
+        s.bits = 64u;
+        s.must_use = true;
+        s.exact = true;
+        s.abi_class = AbiClass::AGGREGATE_INDIRECT_COPY;
+        push_src(out, s);
+
+        ClassifiedArg a{};
+        a.index = static_cast<int32_t>(index);
+        a.location = ArgLocation::REGISTER;
+        a.regs[0] = r;
+        a.reg_count = 1u;
+        a.abi_class = AbiClass::AGGREGATE_INDIRECT_COPY;
+        a.pointer = true;
+        a.bits = 64u;
+        a.bytes = 8u;
+        a.pointee_bits = bits;
+        a.aggregate = true;
+        a.caller_copy = true;
+        a.may_contain_pointers = param.may_contain_pointers;
+        a.must_use = true;
+        a.exact = true;
+        a.piece_count = 1u;
+        a.pieces[0] = AbiPiece{0u, 0u, false, r, 0u, 0u, 64u, 8u, 0u,
+                               AbiClass::AGGREGATE_INDIRECT_COPY};
+        push_arg(out, a, false);
+      } else {
+        const uint32_t ptr_off = align_up(stack_offset, 8u);
+        ClassifiedArg a{};
+        a.index = static_cast<int32_t>(index);
+        a.location = ArgLocation::STACK;
+        a.stack_offset = ptr_off;
+        a.bytes = 8u;
+        a.alignment_bytes = 8u;
+        a.abi_class = AbiClass::AGGREGATE_INDIRECT_COPY;
+        a.pointer = true;
+        a.bits = 64u;
+        a.pointee_bits = bits;
+        a.aggregate = true;
+        a.caller_copy = true;
+        a.may_contain_pointers = param.may_contain_pointers;
+        a.variadic_anonymous = force_stack;
+        a.must_use = true;
+        a.exact = true;
+        a.piece_count = 1u;
+        a.pieces[0] = AbiPiece{0u, 0u, true, RegRef{RegBank::NONE, kNoReg}, ptr_off, 8u,
+                               64u, 8u, 0u, AbiClass::AGGREGATE_INDIRECT_COPY};
+        push_arg(out, a, true);
+        stack_offset = ptr_off + 8u;
+      }
+      stack_may_contain_ptrs = true;
+      continue;
+    }
+
+    if (aggregate && !agg_align_proven) {
+      aggregate_partial = true;
+      allocation_uncertain = true;
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::UNKNOWN;
+      a.abi_class = AbiClass::AGGREGATE_ALIGNMENT_UNPROVEN;
+      a.aggregate = true;
+      a.partial = true;
+      a.possible = true;
+      a.reason = "darwin-arm64-aggregate-alignment-not-proven";
+      push_arg(out, a, false);
+      continue;
+    }
+
+    if ((fp_class || hva) && !force_stack) {
+      const uint32_t regs_needed = homogeneous ? members : 1u;
+      if (fp + regs_needed <= 8u) {
+        ClassifiedArg a{};
+        a.index = static_cast<int32_t>(index);
+        a.location = ArgLocation::REGISTER;
+        a.abi_class = hfa ? AbiClass::HFA : (hva ? AbiClass::HVA : (vector ? AbiClass::VECTOR : AbiClass::FP));
+        a.pointer = pointer;
+        a.bits = bits;
+        a.bytes = bytes;
+        a.must_use = true;
+        a.exact = true;
+        for (uint32_t n = 0u; n < regs_needed; ++n) {
+          const RegRef r{RegBank::FP, static_cast<uint8_t>(fp++)};
+          a.regs[a.reg_count++] = r;
+          AbiRegSrc s{};
+          s.reg = r;
+          s.bits = homogeneous ? elem_bits : (vector ? u32_min(128u, bits) : bits);
+          s.must_use = true;
+          s.exact = true;
+          s.abi_class = a.abi_class;
+          push_src(out, s);
+        }
+        if (homogeneous) {
+          a.aggregate = true;
+          a.members = static_cast<uint8_t>(members);
+          a.element_bits = elem_bits;
+          a.element_bytes = elem_bytes;
+          a.homogeneous_layout_proven = true;
+          a.piece_count = static_cast<uint8_t>(regs_needed);
+          for (uint8_t p = 0u; p < a.piece_count; ++p) {
+            a.pieces[p] = AbiPiece{
+                p, p, false, a.regs[p], 0u, 0u, elem_bits, elem_bytes,
+                static_cast<uint32_t>(p) * elem_bytes, hfa ? AbiClass::HFA : AbiClass::HVA};
+          }
+        }
+        push_arg(out, a, false);
+        continue;
+      }
+      if (homogeneous) fp = 8u;
+    } else if (!fp_class && !hva) {
+      const uint32_t regs_needed = u32_max(1u, ceil_div(bits, 64u));
+      if (!force_stack && align_bytes >= 16u && (gp & 1u) != 0u) gp += 1u;
+      if (aggregate && bytes > ceil_div(bits, 8u) && gp + regs_needed <= 8u && !force_stack) {
+        aggregate_partial = true;
+        allocation_uncertain = true;
+        ClassifiedArg a{};
+        a.index = static_cast<int32_t>(index);
+        a.location = ArgLocation::UNKNOWN;
+        a.abi_class = AbiClass::AGGREGATE_PADDING_REGISTER_LAYOUT_UNPROVEN;
+        a.aggregate = true;
+        a.partial = true;
+        a.possible = true;
+        a.reason = "aggregate-physical-padding-register-layout-not-represented";
+        push_arg(out, a, false);
+        continue;
+      }
+      if (gp + regs_needed <= 8u && !force_stack) {
+        ClassifiedArg a{};
+        a.index = static_cast<int32_t>(index);
+        a.location = ArgLocation::REGISTER;
+        a.abi_class = aggregate
+                          ? AbiClass::AGGREGATE
+                          : (pointer ? AbiClass::POINTER
+                                     : (regs_needed > 1u ? AbiClass::WIDE_INTEGER : AbiClass::INTEGER));
+        a.pointer = pointer;
+        a.bits = bits;
+        a.must_use = true;
+        a.exact = true;
+        for (uint8_t n = 0u; n < static_cast<uint8_t>(regs_needed); ++n) {
+          const RegRef r{RegBank::GP, static_cast<uint8_t>(gp++)};
+          a.regs[a.reg_count++] = r;
+          AbiRegSrc s{};
+          s.reg = r;
+          s.bits = 64u;
+          s.must_use = true;
+          s.exact = true;
+          s.abi_class = a.abi_class;
+          push_src(out, s);
+        }
+        if (aggregate || regs_needed > 1u) {
+          a.bytes = regs_needed * 8u;
+          a.piece_count = static_cast<uint8_t>(regs_needed);
+          for (uint8_t p = 0u; p < a.piece_count; ++p) {
+            const uint32_t rem = (bits > static_cast<uint32_t>(p) * 64u)
+                                     ? (bits - static_cast<uint32_t>(p) * 64u)
+                                     : 1u;
+            a.pieces[p] = AbiPiece{
+                p, p, false, a.regs[p], 0u, 0u, u32_min(64u, rem), 8u,
+                static_cast<uint32_t>(p) * 8u,
+                aggregate ? AbiClass::AGGREGATE : AbiClass::WIDE_INTEGER};
+          }
+        }
+        if (aggregate) {
+          a.aggregate = true;
+          a.alignment_bytes = align_bytes;
+        }
+        if (bits < 32u && !pointer && !aggregate) {
+          a.caller_extended = true;
+          a.extension = is_signed ? CallerExtension::SIGN_EXTEND_32
+                                  : CallerExtension::ZERO_EXTEND_32;
+        }
+        push_arg(out, a, false);
+        continue;
+      }
+      gp = 8u;
+    }
+
+    // Darwin ARM64 stack allocation (compact <8B for fixed args; 8B-aligned for anonymous variadic args).
+    const uint32_t natural_stack_align = homogeneous
+                                             ? u32_max(elem_bytes > 0u ? elem_bytes : 1u, explicit_align_bytes)
+                                             : (aggregate ? u32_max(8u, align_bytes) : align_bytes);
+    const uint32_t stack_align = force_stack
+                                     ? u32_max(kDarwinVariadicSlotAlign, natural_stack_align)
+                                     : natural_stack_align;
+    stack_offset = align_up(stack_offset, stack_align);
+    const uint32_t stack_bytes = homogeneous
+                                     ? u32_max(bytes, elem_bytes * members)
+                                     : (aggregate
+                                            ? u32_max(1u, bytes)
+                                            : (bits > 64u ? u32_max(8u, ceil_div(bits, 64u) * 8u) : bytes));
+    const uint32_t stack_slot_bytes = force_stack
+                                          ? align_up(stack_bytes, kDarwinVariadicSlotAlign)
+                                          : stack_bytes;
+
+    ClassifiedArg a{};
+    a.index = static_cast<int32_t>(index);
+    a.location = ArgLocation::STACK;
+    a.stack_offset = stack_offset;
+    a.bytes = stack_bytes;
+    a.alignment_bytes = stack_align;
+    a.abi_class = aggregate
+                      ? AbiClass::AGGREGATE
+                      : (hfa ? AbiClass::HFA
+                             : (hva ? AbiClass::HVA
+                                    : (vector ? AbiClass::VECTOR
+                                              : (fp_class ? AbiClass::FP
+                                                          : (pointer ? AbiClass::POINTER : AbiClass::INTEGER)))));
+    a.pointer = pointer;
+    a.bits = bits;
+    a.aggregate = aggregate || homogeneous;
+    a.must_use = true;
+    a.exact = true;
+    a.variadic_anonymous = force_stack;
+    a.compact_darwin_slot = !force_stack;
+
+    if (homogeneous) {
+      a.members = static_cast<uint8_t>(members);
+      a.element_bits = elem_bits;
+      a.element_bytes = elem_bytes;
+      a.stack_element_bytes = elem_bytes;
+      a.homogeneous_layout_proven = true;
+      a.piece_count = static_cast<uint8_t>(members);
+      for (uint8_t p = 0u; p < a.piece_count; ++p) {
+        a.pieces[p] = AbiPiece{
+            p, p, true, RegRef{RegBank::NONE, kNoReg},
+            stack_offset + static_cast<uint32_t>(p) * elem_bytes,
+            elem_bytes, elem_bits, elem_bytes,
+            static_cast<uint32_t>(p) * elem_bytes,
+            hfa ? AbiClass::HFA : AbiClass::HVA};
+      }
+    } else if (aggregate) {
+      a.piece_count = 1u;
+      a.pieces[0] = AbiPiece{0u, 0u, true, RegRef{RegBank::NONE, kNoReg}, stack_offset,
+                             stack_align, bits, stack_bytes, 0u, AbiClass::AGGREGATE};
+    } else if (bits > 64u) {
+      const uint32_t pcnt = u32_min(kMaxClassifierPieces, u32_max(1u, ceil_div(bits, 64u)));
+      a.piece_count = static_cast<uint8_t>(pcnt);
+      for (uint8_t p = 0u; p < a.piece_count; ++p) {
+        const uint32_t rem = (bits > static_cast<uint32_t>(p) * 64u)
+                                 ? (bits - static_cast<uint32_t>(p) * 64u)
+                                 : 1u;
+        a.pieces[p] = AbiPiece{
+            p, p, true, RegRef{RegBank::NONE, kNoReg},
+            stack_offset + static_cast<uint32_t>(p) * 8u, 8u,
+            u32_min(64u, rem), 8u, static_cast<uint32_t>(p) * 8u,
+            vector ? AbiClass::VECTOR : AbiClass::WIDE_INTEGER};
+      }
+    }
+
+    push_arg(out, a, true);
+    stack_offset += stack_slot_bytes;
+    if (pointer || param.may_contain_pointers) stack_may_contain_ptrs = true;
+  }
+
+  out.total_stack_bytes = stack_offset;
+  out.stack_args_unknown = proto.variadic || allocation_uncertain;
+  out.stack_args_may_contain_pointers = stack_may_contain_ptrs || proto.variadic || allocation_uncertain;
+  out.partial = proto.variadic || aggregate_partial;
+  out.has_variadic_tail = proto.variadic;
+  out.variadic_tail_slot_alignment = proto.variadic ? kDarwinVariadicSlotAlign : 0u;
+  out.evidence = proto.variadic ? "prototype-darwin-arm64-variadic" : "prototype-darwin-arm64";
+}
+
+void classify_darwin_swift_arguments(const CallPrototype& proto, ClassifiedCallArgs& out) {
+  init_default_call_args(out);
+  if (!proto.has_args) {
+    fill_conservative_args(Arm64AbiVariant::DARWIN_SWIFT_ARM64, out);
+    return;
+  }
+
+  TypeDesc regular_args[kMaxClassifierArgs];
+  uint32_t regular_orig_idx[kMaxClassifierArgs];
+  uint32_t regular_count = 0u;
+
+  ClassifiedArg special_args[8];
+  AbiRegSrc special_srcs[8];
+  uint32_t special_count = 0u;
+
+  uint8_t seen_roles = 0u;
+  bool dup_role = false;
+  bool has_self = false;
+  bool has_error = proto.swift_throws;
+  bool has_async = proto.swift_async;
+  int32_t extracted_before_fixed = 0;
+
+  for (uint32_t i = 0u; i < proto.arg_count && i < kMaxClassifierArgs; ++i) {
+    const TypeDesc& p = proto.args[i];
+    SwiftParamRole role = p.swift_role;
+    if (role == SwiftParamRole::NONE && p.abi_class_hint) {
+      if (str_eq_ci(p.abi_class_hint, "swiftself") || str_eq_ci(p.abi_class_hint, "swift-self")) {
+        role = SwiftParamRole::SWIFT_SELF;
+      } else if (str_eq_ci(p.abi_class_hint, "swifterror") || str_eq_ci(p.abi_class_hint, "swift-error")) {
+        role = SwiftParamRole::SWIFT_ERROR;
+      } else if (str_eq_ci(p.abi_class_hint, "swiftasync") || str_eq_ci(p.abi_class_hint, "swift-async")) {
+        role = SwiftParamRole::SWIFT_ASYNC;
+      }
+    }
+    if (role != SwiftParamRole::NONE) {
+      if (proto.fixed_param_count >= 0 && static_cast<int32_t>(i) < proto.fixed_param_count) {
+        ++extracted_before_fixed;
+      }
+      const uint8_t bit = static_cast<uint8_t>(1u << static_cast<uint8_t>(role));
+      if ((seen_roles & bit) != 0u) dup_role = true;
+      seen_roles |= bit;
+
+      uint8_t reg_idx = 20u;
+      AbiClass acls = AbiClass::SWIFT_SELF;
+      if (role == SwiftParamRole::SWIFT_SELF) {
+        has_self = true;
+        reg_idx = 20u;
+        acls = AbiClass::SWIFT_SELF;
+      } else if (role == SwiftParamRole::SWIFT_ERROR) {
+        has_error = true;
+        reg_idx = 21u;
+        acls = AbiClass::SWIFT_ERROR;
+      } else {
+        has_async = true;
+        reg_idx = 22u;
+        acls = AbiClass::SWIFT_ASYNC;
+      }
+      if (special_count < 8u) {
+        AbiRegSrc s{};
+        s.reg = RegRef{RegBank::GP, reg_idx};
+        s.bits = 64u;
+        s.must_use = true;
+        s.exact = true;
+        s.abi_class = acls;
+        s.swift_role = role;
+        special_srcs[special_count] = s;
+
+        ClassifiedArg a{};
+        a.index = static_cast<int32_t>(i);
+        a.location = ArgLocation::REGISTER;
+        a.regs[0] = s.reg;
+        a.reg_count = 1u;
+        a.bits = 64u;
+        a.abi_class = acls;
+        a.swift_role = role;
+        a.pointer = true;
+        a.must_use = true;
+        a.exact = true;
+        a.may_contain_pointers = true;
+        special_args[special_count] = a;
+        ++special_count;
+      }
+    } else {
+      regular_args[regular_count] = p;
+      regular_orig_idx[regular_count] = i;
+      ++regular_count;
+    }
+  }
+
+  CallPrototype reg_proto = proto;
+  reg_proto.args = regular_args;
+  reg_proto.arg_count = regular_count;
+  if (proto.fixed_param_count >= 0) {
+    const int32_t adj = proto.fixed_param_count - extracted_before_fixed;
+    reg_proto.fixed_param_count = adj > 0 ? adj : 0;
+  }
+
+  ClassifiedCallArgs base{};
+  classify_darwin_arguments(reg_proto, base);
+
+  // Remap indices and merge special Swift args in original parameter order.
+  out = base;
+  out.arg_count = 0u;
+  out.stack_arg_count = 0u;
+
+  uint32_t r_pos = 0u;
+  uint32_t s_pos = 0u;
+  while (r_pos < base.arg_count || s_pos < special_count) {
+    int32_t r_idx = (r_pos < base.arg_count)
+                        ? ((base.args[r_pos].index >= 0 &&
+                            static_cast<uint32_t>(base.args[r_pos].index) < regular_count)
+                               ? static_cast<int32_t>(regular_orig_idx[base.args[r_pos].index])
+                               : base.args[r_pos].index)
+                        : 0x7FFFFFFF;
+    int32_t s_idx = (s_pos < special_count) ? special_args[s_pos].index : 0x7FFFFFFF;
+    if (r_pos < base.arg_count && (s_pos >= special_count || r_idx <= s_idx)) {
+      ClassifiedArg a = base.args[r_pos++];
+      a.index = r_idx;
+      push_arg(out, a, a.location == ArgLocation::STACK);
+    } else {
+      push_arg(out, special_args[s_pos++], false);
+    }
+  }
+
+  for (uint32_t i = 0u; i < special_count; ++i) {
+    push_src(out, special_srcs[i]);
+  }
+  if (has_error && (seen_roles & (1u << static_cast<uint8_t>(SwiftParamRole::SWIFT_ERROR))) == 0u) {
+    AbiRegSrc s{};
+    s.reg = RegRef{RegBank::GP, 21u};
+    s.bits = 64u;
+    s.must_use = true;
+    s.exact = true;
+    s.implicit = true;
+    s.abi_class = AbiClass::SWIFT_ERROR;
+    s.swift_role = SwiftParamRole::SWIFT_ERROR;
+    push_src(out, s);
+  }
+  if (has_async && (seen_roles & (1u << static_cast<uint8_t>(SwiftParamRole::SWIFT_ASYNC))) == 0u) {
+    AbiRegSrc s{};
+    s.reg = RegRef{RegBank::GP, 22u};
+    s.bits = 64u;
+    s.must_use = true;
+    s.exact = true;
+    s.implicit = true;
+    s.abi_class = AbiClass::SWIFT_ASYNC;
+    s.swift_role = SwiftParamRole::SWIFT_ASYNC;
+    push_src(out, s);
+  }
+
+  out.partial = base.partial || dup_role;
+  out.swift_self = has_self;
+  out.swift_throws = has_error;
+  out.swift_async = has_async;
+  out.evidence = "prototype-darwin-swift-arm64";
+}
+
+void make_indirect_return(ClassifiedReturn& out, uint32_t ptr_bits) {
+  init_default_return(out);
+  out.is_void = false;
+  out.bits = ptr_bits;
+  out.pointer_bits = ptr_bits;
+  out.aggregate = true;
+  out.indirect = true;
+  out.hidden_result_ptr_reg = 8u;
+  out.abi_class = AbiClass::INDIRECT_RESULT;
+}
+
+void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, ClassifiedReturn& out) {
+  init_default_return(out);
+  if (!has_return) return;
+
+  const char* type = ret.type_name ? ret.type_name : "";
+  const char* cls = ret.abi_class_hint ? ret.abi_class_hint : "";
+  if (ret.is_void || str_eq_ci(type, "void") || str_eq_ci(cls, "void")) {
+    return;
+  }
+
+  const bool is_ptr = (ret.is_pointer == TriBool::TRUE_VAL) || has_pointer_spelling(type, cls);
+  const bool aggregate = !is_ptr &&
+                         (ret.is_aggregate == TriBool::TRUE_VAL ||
+                          ret.has_layout || ret.members != nullptr ||
+                          has_aggregate_spelling(type, cls));
+  const uint32_t explicit_bits = ret.bits;
+  const ValidatedLayout layout = aggregate ? validate_canonical_layout(ret, explicit_bits) : ValidatedLayout{};
+
+  if (aggregate && !layout.valid) {
+    out.is_void = false;
+    out.bits = explicit_bits;
+    out.aggregate = true;
+    out.partial = true;
+    out.abi_class = AbiClass::AGGREGATE_UNPROVEN;
+    out.reason = "aapcs64-aggregate-return-size-layout-unproven";
+    return;
+  }
+
+  const bool is_indirect = ret.indirect_result || str_eq_ci(cls, "indirect");
+  if (is_indirect && aggregate && explicit_bits == 0u) {
+    out.is_void = false;
+    out.aggregate = true;
+    out.partial = true;
+    out.abi_class = AbiClass::AGGREGATE_UNPROVEN;
+    out.reason = "aapcs64-aggregate-return-size-not-proven";
+    return;
+  }
+  if (is_indirect) {
+    make_indirect_return(out, 64u);
+    return;
+  }
+
+  if (!is_ptr && check_scalable_class(type, cls) != AbiClass::NONE) {
+    return;
+  }
+
+  const uint32_t return_bits = aggregate
+                                   ? (explicit_bits > 0u ? explicit_bits : (layout.valid ? layout.bits : 0u))
+                                   : (explicit_bits > 0u ? explicit_bits : 64u);
+  if (aggregate && return_bits == 0u) {
+    out.is_void = false;
+    out.aggregate = true;
+    out.partial = true;
+    out.abi_class = AbiClass::AGGREGATE_UNPROVEN;
+    out.reason = "aapcs64-aggregate-return-size-not-proven";
+    return;
+  }
+
+  if (aggregate && layout.valid && layout.bytes > ceil_div(return_bits, 8u)) {
+    if (layout.bytes > 16u) {
+      make_indirect_return(out, 64u);
+      return;
+    }
+    out.is_void = false;
+    out.bits = return_bits;
+    out.bytes = layout.bytes;
+    out.aggregate = true;
+    out.partial = true;
+    out.abi_class = AbiClass::AGGREGATE_PADDING_REGISTER_LAYOUT_UNPROVEN;
+    out.reason = "aapcs64-padded-aggregate-return-layout-not-represented";
+    return;
+  }
+
+  // Homogeneous HFA/HVA return check.
+  const bool is_hfa = !is_ptr && (ret.is_hfa == TriBool::TRUE_VAL || str_contains_ci(cls, "hfa") || str_contains_ci(cls, "homogeneous"));
+  const bool is_hva = !is_ptr && (ret.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls, "hva"));
+  if (is_hfa || is_hva) {
+    const uint32_t members = layout.valid ? layout.member_count : ret.member_count;
+    const uint32_t elem_bits = ret.element_bits > 0u
+                                   ? ret.element_bits
+                                   : (layout.valid ? layout.first_member_bits : 0u);
+    const uint32_t elem_bytes = layout.valid ? layout.first_member_bytes : ceil_div(elem_bits, 8u);
+    const bool ok = members >= 1u && members <= 4u && elem_bits > 0u &&
+                    return_bits == members * elem_bits &&
+                    (!layout.valid || (layout.members_homogeneous &&
+                                       !(ret.is_hfa == TriBool::TRUE_VAL && ret.is_hva == TriBool::TRUE_VAL)));
+    if (!ok) {
+      out.is_void = false;
+      out.bits = return_bits;
+      out.aggregate = true;
+      out.partial = true;
+      out.abi_class = is_hva ? AbiClass::HVA_UNPROVEN : AbiClass::HFA_UNPROVEN;
+      out.reason = "aapcs64-homogeneous-return-layout-not-proven";
+      return;
+    }
+    out.is_void = false;
+    out.bits = return_bits;
+    out.bytes = elem_bytes * members;
+    out.aggregate = true;
+    out.homogeneous_layout_proven = true;
+    out.members = static_cast<uint8_t>(members);
+    out.element_bits = elem_bits;
+    out.abi_class = is_hva ? AbiClass::HVA : AbiClass::HFA;
+    out.reg_count = static_cast<uint8_t>(members);
+    out.piece_count = static_cast<uint8_t>(members);
+    for (uint8_t i = 0u; i < out.reg_count; ++i) {
+      out.regs[i] = RegRef{RegBank::FP, i};
+      out.pieces[i] = AbiPiece{
+          i, i, false, out.regs[i], 0u, 0u, elem_bits, elem_bytes,
+          static_cast<uint32_t>(i) * elem_bytes, out.abi_class};
+    }
+    return;
+  }
+
+  // Scalar FP / vector return in v0.
+  if (!is_ptr && (ret.is_vector == TriBool::TRUE_VAL ||
+                  str_contains_ci(cls, "fp") || str_contains_ci(cls, "float") ||
+                  str_contains_ci(cls, "vector") || has_fp_prefix(type))) {
+    out.is_void = false;
+    out.regs[0] = RegRef{RegBank::FP, 0u};
+    out.reg_count = 1u;
+    out.bits = return_bits;
+    out.abi_class = (ret.is_vector == TriBool::TRUE_VAL || str_contains_ci(cls, "vector"))
+                        ? AbiClass::VECTOR
+                        : AbiClass::FP;
+    return;
+  }
+
+  const bool wide_int = !aggregate && (has_wide_int128_spelling(type, cls) || return_bits == 128u);
+  if (aggregate && return_bits > 128u) {
+    make_indirect_return(out, 64u);
+    return;
+  }
+  if ((aggregate && return_bits > 64u) || wide_int) {
+    const uint32_t cnt = ceil_div(return_bits, 64u);
+    if (cnt == 0u || cnt > 2u) {
+      out.is_void = false;
+      out.aggregate = true;
+      out.partial = true;
+      out.reason = "aapcs64-aggregate-return-width-not-proven";
+      return;
+    }
+    out.is_void = false;
+    out.bits = return_bits;
+    out.bytes = cnt * 8u;
+    out.aggregate = aggregate;
+    out.wide_integer = wide_int;
+    out.abi_class = aggregate ? AbiClass::AGGREGATE : AbiClass::WIDE_INTEGER;
+    out.reg_count = static_cast<uint8_t>(cnt);
+    out.piece_count = static_cast<uint8_t>(cnt);
+    for (uint8_t i = 0u; i < out.reg_count; ++i) {
+      out.regs[i] = RegRef{RegBank::GP, i};
+      const uint32_t rem = (return_bits > static_cast<uint32_t>(i) * 64u)
+                               ? (return_bits - static_cast<uint32_t>(i) * 64u)
+                               : 1u;
+      out.pieces[i] = AbiPiece{
+          i, i, false, out.regs[i], 0u, 0u, u32_min(64u, rem), 8u,
+          static_cast<uint32_t>(i) * 8u, AbiClass::AGGREGATE};
+    }
+    return;
+  }
+
+  if (aggregate) {
+    out.is_void = false;
+    out.regs[0] = RegRef{RegBank::GP, 0u};
+    out.reg_count = 1u;
+    out.bits = return_bits;
+    out.bytes = 8u;
+    out.aggregate = true;
+    out.abi_class = AbiClass::INTEGER_AGGREGATE;
+    out.piece_count = 1u;
+    out.pieces[0] = AbiPiece{0u, 0u, false, out.regs[0], 0u, 0u, return_bits, 8u, 0u,
+                             AbiClass::AGGREGATE};
+    return;
+  }
+
+  if (type[0] != '\0' || cls[0] != '\0' || ret.returns_value) {
+    out.is_void = false;
+    out.regs[0] = RegRef{RegBank::GP, 0u};
+    out.reg_count = 1u;
+    out.bits = return_bits;
+    out.abi_class = is_ptr ? AbiClass::POINTER : AbiClass::INTEGER;
+  }
+}
+
+void classify_darwin_return_impl(const TypeDesc& ret, bool has_return, ClassifiedReturn& out) {
+  init_default_return(out);
+  if (!has_return) return;
+  const char* type = ret.type_name ? ret.type_name : "";
+  const char* cls = ret.abi_class_hint ? ret.abi_class_hint : "";
+  if (is_apple_long_double_scalar(type, cls) && !ret.is_void) {
+    if (ret.bits > 0u && ret.bits != 64u) {
+      out.is_void = false;
+      out.bits = ret.bits;
+      out.partial = true;
+      out.unsupported = true;
+      out.abi_class = AbiClass::DARWIN_LONG_DOUBLE_WIDTH_CONFLICT;
+      out.reason = "darwin-arm64-long-double-width-conflicts-with-apple-binary64";
+      return;
+    }
+    TypeDesc norm = ret;
+    norm.type_name = "double";
+    norm.abi_class_hint = "fp";
+    classify_aapcs64_return_impl(norm, has_return, out);
+    return;
+  }
+  classify_aapcs64_return_impl(ret, has_return, out);
+}
+
+void classify_darwin_swift_return_impl(const CallPrototype& proto, ClassifiedReturn& out) {
+  classify_darwin_return_impl(proto.ret, proto.has_return, out);
+  const bool throws_err = proto.swift_throws;
+  if (out.is_void) {
+    if (throws_err) {
+      out.swift_throws = true;
+      out.swift_error_reg = 21u;
+    }
+    return;
+  }
+  if (out.unsupported) return;
+
+  const TypeDesc& ret = proto.ret;
+  const bool is_hom = (out.abi_class == AbiClass::HFA || out.abi_class == AbiClass::HVA ||
+                       ret.is_hfa == TriBool::TRUE_VAL || ret.is_hva == TriBool::TRUE_VAL);
+  if (is_hom) {
+    if (throws_err) {
+      out.swift_throws = true;
+      out.swift_error_reg = 21u;
+    }
+    return;
+  }
+
+  const uint32_t ret_bytes = (ret.bytes > 0u)
+                                 ? ret.bytes
+                                 : ((ret.bits > 0u && (ret.bits % 8u) == 0u) ? (ret.bits / 8u) : 0u);
+  const bool is_agg = (ret.is_aggregate == TriBool::TRUE_VAL) ||
+                      (ret.abi_class_hint &&
+                       (str_eq_ci(ret.abi_class_hint, "aggregate") ||
+                        str_eq_ci(ret.abi_class_hint, "tuple"))) ||
+                      ret.has_layout || ret.members != nullptr;
+  const bool is_explicit_indirect = ret.indirect_result || ret.non_trivial_for_calls ||
+                                    (ret.abi_class_hint && str_eq_ci(ret.abi_class_hint, "indirect"));
+
+  const bool base_missing_layout =
+      out.partial &&
+      out.reason != nullptr &&
+      (str_eq_ci(out.reason, "aapcs64-aggregate-return-size-layout-unproven") ||
+       str_eq_ci(out.reason, "aapcs64-aggregate-return-size-not-proven"));
+
+  if (is_explicit_indirect || (is_agg && ret_bytes > 32u)) {
+    if (!out.indirect && (!out.partial || base_missing_layout)) {
+      make_indirect_return(out, 64u);
+    }
+    if (throws_err) {
+      out.swift_throws = true;
+      out.swift_error_reg = 21u;
+    }
+    return;
+  }
+
+  // Swift ARM64 direct return supports up to 4 GPRs (x0..x3, <= 32 bytes).
+  const bool needs_swift_direct =
+      is_agg && ret_bytes > 0u &&
+      ((ret_bytes > 16u && ret_bytes <= 32u) ||
+       (ret_bytes <= 16u && base_missing_layout) ||
+       (ret_bytes > 8u && ret_bytes <= 16u && !out.aggregate && !out.partial && !out.indirect));
+
+  if (needs_swift_direct) {
+    init_default_return(out);
+    const uint32_t reg_count = ceil_div(ret_bytes, 8u);
+    out.is_void = false;
+    out.bits = ret_bytes * 8u;
+    out.bytes = ret_bytes;
+    out.aggregate = true;
+    out.indirect = false;
+    out.partial = false;
+    out.abi_class = AbiClass::SWIFT_DIRECT_AGGREGATE_RETURN;
+    out.reg_count = static_cast<uint8_t>(reg_count);
+    out.piece_count = static_cast<uint8_t>(reg_count);
+    for (uint8_t i = 0u; i < out.reg_count; ++i) {
+      out.regs[i] = RegRef{RegBank::GP, i};
+      const uint32_t rem_bits = (out.bits > static_cast<uint32_t>(i) * 64u)
+                                    ? (out.bits - static_cast<uint32_t>(i) * 64u)
+                                    : 1u;
+      const uint32_t rem_bytes = (ret_bytes > static_cast<uint32_t>(i) * 8u)
+                                     ? (ret_bytes - static_cast<uint32_t>(i) * 8u)
+                                     : 1u;
+      out.pieces[i] = AbiPiece{
+          i, i, false, out.regs[i], 0u, 0u,
+          u32_min(64u, rem_bits), u32_min(8u, rem_bytes),
+          static_cast<uint32_t>(i) * 8u, AbiClass::SWIFT_DIRECT_AGGREGATE_RETURN};
+    }
+  }
+
+  if (throws_err) {
+    out.swift_throws = true;
+    out.swift_error_reg = 21u;
+  }
+}
+
+}  // namespace
+
+bool flatten_homogeneous_aggregate(
+    const MemberDesc* members,
+    uint32_t member_count,
+    uint32_t total_bytes,
+    MemberDesc* out_leaves,
+    uint32_t max_leaves,
+    uint32_t* out_leaf_count,
+    bool* out_is_hfa,
+    bool* out_is_hva,
+    uint32_t* out_elem_bits,
+    uint32_t* out_elem_bytes) {
+  if (out_leaf_count) *out_leaf_count = 0u;
+  if (out_is_hfa) *out_is_hfa = false;
+  if (out_is_hva) *out_is_hva = false;
+  if (out_elem_bits) *out_elem_bits = 0u;
+  if (out_elem_bytes) *out_elem_bytes = 0u;
+  if (!members || member_count == 0u || !out_leaves || max_leaves == 0u) return false;
+
+  const uint32_t limit = max_leaves < 4u ? max_leaves : 4u;
+  uint32_t count = 0u;
+  if (!flatten_recursive(members, member_count, 0u, 0u, out_leaves, limit, &count)) {
+    return false;
+  }
+  if (count < 1u || count > 4u) return false;
+
+  const bool first_fp = is_fp_leaf_type(out_leaves[0]);
+  const bool first_vec = !first_fp && is_vec_leaf_type(out_leaves[0]);
+  if (!first_fp && !first_vec) return false;
+
+  const uint32_t elem_bits = out_leaves[0].bits;
+  const uint32_t elem_bytes = out_leaves[0].bytes;
+  if (elem_bits == 0u || elem_bytes == 0u) return false;
+
+  for (uint32_t i = 0u; i < count; ++i) {
+    const MemberDesc& leaf = out_leaves[i];
+    if (first_fp && !is_fp_leaf_type(leaf)) return false;
+    if (first_vec && !is_vec_leaf_type(leaf)) return false;
+    if (leaf.bits != elem_bits || leaf.bytes != elem_bytes) return false;
+    if (leaf.byte_offset != i * elem_bytes) return false;
+  }
+  if (total_bytes > 0u && total_bytes != count * elem_bytes) return false;
+
+  if (out_leaf_count) *out_leaf_count = count;
+  if (out_is_hfa) *out_is_hfa = first_fp;
+  if (out_is_hva) *out_is_hva = first_vec;
+  if (out_elem_bits) *out_elem_bits = elem_bits;
+  if (out_elem_bytes) *out_elem_bytes = elem_bytes;
+  return true;
+}
+
+void classify_arguments(
+    Arm64AbiVariant variant,
+    const CallPrototype& proto,
+    ClassifiedCallArgs& out) {
+  switch (variant) {
+    case Arm64AbiVariant::AAPCS64:
+      classify_aapcs64_arguments(proto, out);
+      break;
+    case Arm64AbiVariant::DARWIN_ARM64:
+      classify_darwin_arguments(proto, out);
+      break;
+    case Arm64AbiVariant::DARWIN_SWIFT_ARM64:
+      classify_darwin_swift_arguments(proto, out);
+      break;
+  }
+}
+
+void classify_call_return(
+    Arm64AbiVariant variant,
+    const CallPrototype& proto,
+    ClassifiedReturn& out) {
+  switch (variant) {
+    case Arm64AbiVariant::AAPCS64:
+      classify_aapcs64_return_impl(proto.ret, proto.has_return, out);
+      break;
+    case Arm64AbiVariant::DARWIN_ARM64:
+      classify_darwin_return_impl(proto.ret, proto.has_return, out);
+      break;
+    case Arm64AbiVariant::DARWIN_SWIFT_ARM64:
+      classify_darwin_swift_return_impl(proto, out);
+      break;
+  }
+}
+
+void classify_function_return(
+    Arm64AbiVariant variant,
+    const CallPrototype& proto,
+    ClassifiedReturn& out) {
+  classify_call_return(variant, proto, out);
+}
+
+const char* abi_class_name(AbiClass cls) {
+  switch (cls) {
+    case AbiClass::NONE: return "none";
+    case AbiClass::VOID: return "void";
+    case AbiClass::INTEGER: return "integer";
+    case AbiClass::WIDE_INTEGER: return "wide-integer";
+    case AbiClass::POINTER: return "pointer";
+    case AbiClass::FP: return "fp";
+    case AbiClass::VECTOR: return "vector";
+    case AbiClass::HFA: return "hfa";
+    case AbiClass::HVA: return "hva";
+    case AbiClass::AGGREGATE: return "aggregate";
+    case AbiClass::INTEGER_AGGREGATE: return "integer-aggregate";
+    case AbiClass::AGGREGATE_INDIRECT_COPY: return "aggregate-indirect-copy";
+    case AbiClass::INDIRECT_RESULT: return "indirect-result";
+    case AbiClass::VARIADIC_UNKNOWN_GP: return "variadic-unknown-gp";
+    case AbiClass::VARIADIC_UNKNOWN_FP_VECTOR: return "variadic-unknown-fp-vector";
+    case AbiClass::UNKNOWN_GP: return "unknown-gp";
+    case AbiClass::UNKNOWN_FP_VECTOR: return "unknown-fp-vector";
+    case AbiClass::HFA_UNPROVEN: return "hfa-unproven";
+    case AbiClass::HVA_UNPROVEN: return "hva-unproven";
+    case AbiClass::AGGREGATE_UNPROVEN: return "aggregate-unproven";
+    case AbiClass::AGGREGATE_METADATA_UNPROVEN: return "aggregate-metadata-unproven";
+    case AbiClass::AGGREGATE_ALIGNMENT_UNPROVEN: return "aggregate-alignment-unproven";
+    case AbiClass::AGGREGATE_PADDING_REGISTER_LAYOUT_UNPROVEN: return "aggregate-padding-register-layout-unproven";
+    case AbiClass::ARGUMENT_LAYOUT_UNPROVEN: return "argument-layout-unproven";
+    case AbiClass::SCALAR_LAYOUT_UNPROVEN: return "scalar-layout-unproven";
+    case AbiClass::DARWIN_LONG_DOUBLE_WIDTH_CONFLICT: return "darwin-long-double-width-conflict";
+    case AbiClass::SVE_SCALABLE_VECTOR: return "sve-scalable-vector";
+    case AbiClass::SVE_PREDICATE: return "sve-predicate";
+    case AbiClass::SWIFT_SELF: return "swift-self";
+    case AbiClass::SWIFT_ERROR: return "swift-error";
+    case AbiClass::SWIFT_ASYNC: return "swift-async";
+    case AbiClass::SWIFT_DIRECT_AGGREGATE_RETURN: return "swift-direct-aggregate-return";
+  }
+  return "unknown";
+}
+
+const char* arg_location_name(ArgLocation loc) {
+  switch (loc) {
+    case ArgLocation::REGISTER: return "register";
+    case ArgLocation::REGISTERS: return "registers";
+    case ArgLocation::STACK: return "stack";
+    case ArgLocation::UNKNOWN: return "unknown";
+    case ArgLocation::UNSUPPORTED: return "unsupported";
+  }
+  return "unknown";
+}
+
+}  // namespace abi
+}  // namespace hex

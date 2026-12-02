@@ -16,9 +16,29 @@ function packArm64(words) {
   return buf;
 }
 
+const V1_PARITY_KEYS = [
+  'valid',
+  'gpArgMask',
+  'fpArgMask',
+  'gpPtrMask',
+  'gpArgCount',
+  'fpArgCount',
+  'retKind',
+  'hasFrame',
+  'hasThis',
+  'hasX8Sret',
+  'stackFrameBytes',
+  'insnScanned',
+  'truncated',
+  'unsupportedArch',
+];
+
 function stripEngine(res) {
-  const { engine: _engine, ...rest } = res;
-  return rest;
+  const out = {};
+  for (const key of V1_PARITY_KEYS) {
+    out[key] = res[key];
+  }
+  return out;
 }
 
 function loadStandaloneWasmExports() {
