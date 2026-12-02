@@ -978,19 +978,33 @@ export function narrowFieldCandidates(candidates, universe, opts = {}) {
   let asked;
   let lexicalRescueCount = 0;
 
-  if (byName.length) {
-    const hasConflict = (c) => Array.isArray(c.evidence) && c.evidence.some((e) => e && e.code === 'type-conflict');
-    const bySpellingClean = byName.filter((c) => c.askedBySpelling && !hasConflict(c));
-    if (bySpellingClean.length > 0) {
-      const byIvarSpellingClean = bySpellingClean.filter((c) => c.askedByIvarSpelling);
-      const primarySpelling = byIvarSpellingClean.length > 0 ? byIvarSpellingClean : bySpellingClean;
-      if (primarySpelling.length < byName.length) {
-        const spellingKeys = new Set(primarySpelling.map((c) => c.key));
-        for (const c of byName) {
-          if (!spellingKeys.has(c.key)) c.recallLane = true;
-        }
+  const hasNegativeEvidence = (/** @type {any} */ c) => Array.isArray(c.evidence) && c.evidence.some((/** @type {any} */ e) => e && (
+    e.code === 'type-conflict'
+    || e.code === 'third-party-class'
+    || e.code === 'library-prefix-class'
+    || (typeof e.lr === 'number' && Number.isFinite(e.lr) && e.lr < 1)
+  ));
+  /**
+   * 強い一致段（spelling > normalized、sequence > words、pluralSequence > pluralWords）が存在するとき、
+   * 弱い段の候補を recallLane へ移す。ただし強い段が負の証拠（SDK / 型矛盾）しか持たず
+   * 弱い段がクリーン（アプリ本体）である場合は降格しない（cleanliness × matchTier の半順序）。
+   * @param {Array<any>} pool
+   * @param {(c: any) => boolean} isStronger
+   */
+  const demoteWeakerTier = (pool, isStronger) => {
+    const stronger = pool.filter(isStronger);
+    if (!stronger.length || stronger.length === pool.length) return;
+    const hasCleanStronger = stronger.some((c) => !hasNegativeEvidence(c));
+    for (const c of pool) {
+      if (!isStronger(c) && (hasCleanStronger || hasNegativeEvidence(c))) {
+        c.recallLane = true;
       }
     }
+  };
+
+  if (byName.length) {
+    demoteWeakerTier(byName, (c) => !!c.askedBySpelling);
+    demoteWeakerTier(byName, (c) => !!c.askedByIvarSpelling);
     const exactKeys = new Set(byName.map((c) => c.key));
     const lexical = list
       .filter((c) => !exactKeys.has(c.key) && (c.askedBySequence || c.askedByWords))
@@ -1002,8 +1016,13 @@ export function narrowFieldCandidates(candidates, universe, opts = {}) {
     asked = byName.concat(lexical);
   } else {
     asked = list.filter((c) => c.askedBySequence || c.askedByWords);
-    if (!asked.length) {
+    if (asked.length) {
+      demoteWeakerTier(asked, (c) => !!c.askedBySequence);
+    } else {
       asked = list.filter((/** @type {any} */ c) => c.askedByPlural);
+      if (asked.length) {
+        demoteWeakerTier(asked, (c) => !!c.askedByPluralSequence);
+      }
     }
   }
 

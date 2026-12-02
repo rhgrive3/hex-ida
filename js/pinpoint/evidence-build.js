@@ -288,6 +288,8 @@ function resolveLiteralExactCode(hit, opts) {
  *   askedByName: boolean,
  *   askedBySequence: boolean,
  *   askedByWords: boolean,
+ *   askedByPlural: boolean,
+ *   askedByPluralSequence: boolean,
  *   exactTier: 'spelling'|'normalized'|null,
  *   typeClass: 'primitive'|'pointer'|'objc-object'|'struct'|'unknown',
  *   accessors: { getter: any|null, setter: any|null }
@@ -344,8 +346,10 @@ export function buildFieldEvidence(candidate, goal, opts = {}) {
   const askedByName = !isPreset && !!(nameIsExactLiteral || propIsExactLiteral);
   const askedBySequence = !isPreset && !!((nameHit && nameHit.literal && nameHit.sequence) || (pm && pm.literal && pm.sequence));
   const isFullPluralHit = (/** @type {any} */ hit) => !!(hit && hit.isPluralMatch && hit.score >= 0.7 && hit.term === goal.text);
+  const isPluralSeqHit = (/** @type {any} */ hit) => !!(isFullPluralHit(hit) && hit.score >= 0.89);
   const askedByWords = !isPreset && !!((nameHit && nameHit.literal && nameHit.words) || (pm && pm.literal && pm.words));
   const askedByPlural = !isPreset && !!(isFullPluralHit(nameHit) || isFullPluralHit(pm));
+  const askedByPluralSequence = !isPreset && !!(isPluralSeqHit(nameHit) || isPluralSeqHit(pm));
 
   if (prop) {
     if (pm) {
@@ -439,6 +443,7 @@ export function buildFieldEvidence(candidate, goal, opts = {}) {
     askedBySequence,
     askedByWords,
     askedByPlural,
+    askedByPluralSequence,
     exactTier: primaryExactTier,
     typeClass: classifyFieldTypeClass(iv),
     accessors,

@@ -793,6 +793,7 @@ export async function runFieldPinpointCore(opts = {}) {
       askedBySequence: builtEv.askedBySequence,
       askedByWords: builtEv.askedByWords,
       askedByPlural: !!builtEv.askedByPlural,
+      askedByPluralSequence: !!builtEv.askedByPluralSequence,
       exactTier: builtEv.exactTier,
       typeClass: builtEv.typeClass,
       anonymous: !!r.iv.anonymous,

@@ -227,3 +227,50 @@ test('partial query: typed words beat a plural variant and are not hidden inside
   assert.equal(matchField(login, 'parseJsonToken'), null);
   assert.ok(matchField(login, '_lastToken'));
 });
+
+test('narrowFieldCandidates: unverified third-party SDK spelling match must not demote clean app-owned normalized match into recallLane', async () => {
+  const { narrowFieldCandidates } = await import('../js/pinpoint/candidates.js');
+  const { rankAndDecideFieldCandidates } = await import('../js/pinpoint/rank-core.js');
+  const { evidence } = await import('../js/evidence.js');
+
+  const sdkSpelling = {
+    key: 'FIRAnalytics._coin',
+    cls: 'FIRAnalytics',
+    askedByName: true,
+    askedBySpelling: true,
+    askedByIvarSpelling: true,
+    askedBySequence: false,
+    askedByWords: false,
+    askedByPlural: false,
+    recallLane: false,
+    verified: false,
+    evidence: [
+      evidence('field-name-spelling', 1),
+      evidence('third-party-class', 1, { vendor: 'Firebase' }),
+    ],
+  };
+  const appNormalized = {
+    key: 'PlayerWallet.m_coin',
+    cls: 'PlayerWallet',
+    askedByName: true,
+    askedBySpelling: false,
+    askedByIvarSpelling: false,
+    askedBySequence: false,
+    askedByWords: false,
+    askedByPlural: false,
+    recallLane: false,
+    verified: true,
+    evidence: [
+      evidence('field-name-normalized', 1),
+      evidence('access-verified', 1),
+    ],
+  };
+
+  const narrowed = narrowFieldCandidates([sdkSpelling, appNormalized], 500);
+  const appAfter = narrowed.candidates.find((c) => c.key === 'PlayerWallet.m_coin');
+  assert.equal(appAfter?.recallLane, false, 'clean app normalized match must stay out of recallLane');
+
+  const ranked = rankAndDecideFieldCandidates(narrowed.candidates, 500, {});
+  assert.equal(ranked.candidates[0]?.key, 'PlayerWallet.m_coin', 'verified app candidate must win rank 1 over unverified SDK spelling match');
+  assert.ok(ranked.margin > 0, `expected positive margin, got ${ranked.margin}`);
+});
