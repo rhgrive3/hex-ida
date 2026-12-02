@@ -1,0 +1,236 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  HEX_EMIT_FLAG_IR_SHADOW,
+  computeQualityMetrics,
+} from '../../tools/decompiler/golden-snapshot.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '../..');
+const GOLDEN_SCRIPT = path.join(REPO_ROOT, 'tools/decompiler/golden-snapshot.mjs');
+const MANIFEST_PATH = path.join(REPO_ROOT, 'tests/fixtures/decomp-golden/manifest.json');
+
+function runGoldenSnapshot(args) {
+  return execFileSync(process.execPath, [GOLDEN_SCRIPT, ...args], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+  });
+}
+
+function sha256File(filePath) {
+  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+function assertNonNegativeInt(val, label) {
+  assert.equal(typeof val, 'number', `${label}: expected number`);
+  assert.ok(Number.isInteger(val) && val >= 0, `${label}: expected non-negative integer, got ${val}`);
+}
+
+function assertTierGroupSchema(group, label, shadowExportPresent) {
+  assert.ok(group && typeof group === 'object', `${label}: expected object`);
+  assert.ok(Array.isArray(group.tiers) && group.tiers.length > 0, `${label}.tiers: expected non-empty array`);
+  assertNonNegativeInt(group.function_count, `${label}.function_count`);
+  assertNonNegativeInt(group.shadow_attempted, `${label}.shadow_attempted`);
+  assertNonNegativeInt(group.shadow_succeeded, `${label}.shadow_succeeded`);
+  assert.ok(
+    group.shadow_succeeded <= group.shadow_attempted,
+    `${label}: shadow_succeeded (${group.shadow_succeeded}) must be <= shadow_attempted (${group.shadow_attempted})`,
+  );
+  if (!shadowExportPresent) {
+    assert.equal(group.shadow_attempted, 0, `${label}: shadow_attempted should be 0 when unexported`);
+    assert.equal(group.shadow_succeeded, 0, `${label}: shadow_succeeded should be 0 when unexported`);
+    assert.equal(group.shadow_success_rate, null, `${label}: shadow_success_rate should be null when unexported`);
+  } else if (group.shadow_attempted === 0) {
+    assert.equal(group.shadow_success_rate, null, `${label}: shadow_success_rate should be null when attempted=0`);
+  } else {
+    assert.equal(typeof group.shadow_success_rate, 'number', `${label}: shadow_success_rate should be number`);
+    assert.ok(
+      group.shadow_success_rate >= 0 && group.shadow_success_rate <= 1,
+      `${label}: shadow_success_rate must be in [0, 1]`,
+    );
+  }
+}
+
+test('HEX_EMIT_FLAG_IR_SHADOW equals 256 (1 << 8)', () => {
+  assert.equal(HEX_EMIT_FLAG_IR_SHADOW, 256);
+  assert.equal(HEX_EMIT_FLAG_IR_SHADOW, 1 << 8);
+});
+
+test('golden-snapshot.mjs --verify passes 45/45 without mutating manifest.json', () => {
+  const beforeHash = sha256File(MANIFEST_PATH);
+  const stdout = runGoldenSnapshot(['--verify']);
+  const afterHash = sha256File(MANIFEST_PATH);
+
+  assert.equal(afterHash, beforeHash, 'manifest.json must remain untouched by --verify');
+  assert.match(stdout, /\[golden-snapshot\] VERIFY PASS: 45 functions/);
+  assert.match(stdout, /determinism \(2x run byte match\): 45\/45 \(100\.0%\)/);
+});
+
+test('golden-snapshot.mjs --verify --shadow-report passes, produces valid schema, and is byte-deterministic across 2 runs', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-ir-shadow-gate-'));
+  const reportPath1 = path.join(tmpDir, 'shadow-report-1.json');
+  const reportPath2 = path.join(tmpDir, 'shadow-report-2.json');
+  const manifestBefore = sha256File(MANIFEST_PATH);
+
+  try {
+    const stdout1 = runGoldenSnapshot(['--verify', '--shadow-report', reportPath1]);
+    const stdout2 = runGoldenSnapshot(['--verify', '--shadow-report', reportPath2]);
+
+    assert.match(stdout1, /\[golden-snapshot\] VERIFY PASS: 45 functions/);
+    assert.match(stdout2, /\[golden-snapshot\] VERIFY PASS: 45 functions/);
+    assert.equal(sha256File(MANIFEST_PATH), manifestBefore, 'manifest.json must remain untouched');
+
+    assert.ok(fs.existsSync(reportPath1), 'first shadow report file must exist');
+    assert.ok(fs.existsSync(reportPath2), 'second shadow report file must exist');
+
+    const raw1 = fs.readFileSync(reportPath1);
+    const raw2 = fs.readFileSync(reportPath2);
+    assert.equal(
+      Buffer.compare(raw1, raw2),
+      0,
+      'shadow report JSON must be byte-for-byte deterministic across 2 runs',
+    );
+
+    const report = JSON.parse(raw1.toString('utf8'));
+
+    // Top-level schema
+    assert.equal(report.schema_version, 1);
+    assert.equal(report.arch, 'arm64');
+    assert.equal(report.engine_entry, 'hex_engine_decompile_arm64');
+    assert.equal(report.shadow_flag, 256);
+    assert.equal(typeof report.tier_export_present, 'boolean');
+    assert.equal(typeof report.shadow_export_present, 'boolean');
+    assert.equal(report.function_count, 45);
+    assert.equal(report.g8_byte_identical, true, 'G8: shadow flag must not alter emitted bytes');
+    assert.equal(report.g8_mismatch_count, 0);
+
+    // Tier groups schema (kPasses[0..11], general, etc.)
+    assert.ok(report.tier_groups && typeof report.tier_groups === 'object');
+    assertTierGroupSchema(report.tier_groups.t0, 'tier_groups.t0', report.shadow_export_present);
+    assertTierGroupSchema(
+      report.tier_groups.kPasses_0_11,
+      'tier_groups.kPasses_0_11',
+      report.shadow_export_present,
+    );
+    assertTierGroupSchema(
+      report.tier_groups.ir_pipeline,
+      'tier_groups.ir_pipeline',
+      report.shadow_export_present,
+    );
+    assertTierGroupSchema(
+      report.tier_groups.general,
+      'tier_groups.general',
+      report.shadow_export_present,
+    );
+    assertTierGroupSchema(report.tier_groups.all, 'tier_groups.all', report.shadow_export_present);
+
+    assert.deepEqual(report.tier_groups.kPasses_0_11.tiers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert.deepEqual(report.tier_groups.general.tiers, [14]);
+    assert.equal(
+      report.tier_groups.t0.function_count +
+        report.tier_groups.kPasses_0_11.function_count +
+        report.tier_groups.ir_pipeline.function_count +
+        report.tier_groups.general.function_count,
+      45,
+      'tier group counts must partition all 45 golden functions',
+    );
+    assert.equal(report.tier_groups.all.function_count, 45);
+
+    // Per-tier breakdown
+    assert.ok(Array.isArray(report.by_tier) && report.by_tier.length >= 15);
+    let tierCountSum = 0;
+    for (const row of report.by_tier) {
+      assertNonNegativeInt(row.tier, 'by_tier.tier');
+      assert.equal(typeof row.tier_name, 'string');
+      assertNonNegativeInt(row.function_count, `by_tier[${row.tier}].function_count`);
+      assertNonNegativeInt(row.shadow_attempted, `by_tier[${row.tier}].shadow_attempted`);
+      assertNonNegativeInt(row.shadow_succeeded, `by_tier[${row.tier}].shadow_succeeded`);
+      tierCountSum += row.function_count;
+    }
+    assert.equal(tierCountSum, 45);
+
+    // Per-function records & quality metric aggregation
+    assert.ok(Array.isArray(report.functions) && report.functions.length === 45);
+    const sumQuality = {
+      goto_count: 0,
+      cast_count: 0,
+      line_count: 0,
+      unknown_insn_count: 0,
+    };
+
+    for (const fn of report.functions) {
+      assert.equal(typeof fn.id, 'string');
+      assert.equal(typeof fn.name, 'string');
+      assert.equal(typeof fn.target_path, 'string');
+      assert.equal(typeof fn.tier_name, 'string');
+      assert.equal(fn.g8_byte_identical, true, `${fn.id}: G8 byte-identical required`);
+      assert.equal(
+        fn.shadow_emit_flags,
+        ((fn.emit_flags | HEX_EMIT_FLAG_IR_SHADOW) >>> 0),
+        `${fn.id}: shadow_emit_flags must include HEX_EMIT_FLAG_IR_SHADOW (256)`,
+      );
+      assert.match(fn.output_sha256, /^[0-9a-f]{64}$/);
+      assertNonNegativeInt(fn.output_bytes, `${fn.id}.output_bytes`);
+      assert.ok(fn.output_bytes > 0, `${fn.id}.output_bytes must be > 0`);
+
+      assert.ok(fn.quality && typeof fn.quality === 'object', `${fn.id}.quality must exist`);
+      assertNonNegativeInt(fn.quality.goto_count, `${fn.id}.quality.goto_count`);
+      assertNonNegativeInt(fn.quality.cast_count, `${fn.id}.quality.cast_count`);
+      assertNonNegativeInt(fn.quality.line_count, `${fn.id}.quality.line_count`);
+      assert.ok(fn.quality.line_count > 0, `${fn.id}.quality.line_count must be > 0`);
+      assertNonNegativeInt(fn.quality.unknown_insn_count, `${fn.id}.quality.unknown_insn_count`);
+
+      sumQuality.goto_count += fn.quality.goto_count;
+      sumQuality.cast_count += fn.quality.cast_count;
+      sumQuality.line_count += fn.quality.line_count;
+      sumQuality.unknown_insn_count += fn.quality.unknown_insn_count;
+    }
+
+    assert.deepEqual(
+      report.quality_totals,
+      sumQuality,
+      'quality_totals must equal exact sum across all 45 functions',
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('computeQualityMetrics counts goto, casts, lines, and __asm/UDF accurately while ignoring comments and prototypes', () => {
+  assert.deepEqual(computeQualityMetrics(''), {
+    goto_count: 0,
+    cast_count: 0,
+    line_count: 0,
+    unknown_insn_count: 0,
+  });
+
+  const sample = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'extern double sqrt(double);',
+    'void demo(void)',
+    '{',
+    '    /* goto fake_label; (uint64)fake */',
+    '    uint64 x = (uint64)a1 + (int32_t)a2;',
+    '    uint32_t y = *(uint32_t *)ptr;',
+    '    if (x == 0) goto L_exit;',
+    '    __asm("svc #0");',
+    '    UDF(0xdeadbeef);',
+    'L_exit:',
+    '    return;',
+    '}',
+  ].join('\n');
+
+  assert.deepEqual(computeQualityMetrics(sample), {
+    goto_count: 1,
+    cast_count: 3,
+    line_count: 13,
+    unknown_insn_count: 2,
+  });
+});

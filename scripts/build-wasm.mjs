@@ -93,6 +93,8 @@ const HEX_ENGINE_CPP_SRCS = [
   'cpp/src/decompiler/c_emitter.cpp',
   'cpp/src/abi/arm64_abi_classifier.cpp',
   'cpp/src/decompiler/ir/arm64_decode.cpp',
+  'cpp/src/decompiler/ir/ir_ssa.cpp',
+  'cpp/src/decompiler/ir/ir_shadow.cpp',
   'cpp/src/decompiler/ir/ir_call_abi.cpp',
   'cpp/src/decompiler/passes/arm64_ir_pipeline.cpp',
 ];
@@ -136,6 +138,7 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/decompiler/user_context_apply.cpp',
   'cpp/src/cfg/cff_unflatten.cpp',
   'cpp/src/decompiler/mba_simplifier.cpp',
+  'cpp/src/analysis/arm64_softfloat.cpp',
   'cpp/src/analysis/mini_arm64_emu.cpp',
   'cpp/src/analysis/deobf_eval_arm64.cpp',
 ];

@@ -1,0 +1,2853 @@
+#include "decompiler/ir/ir_ssa.hpp"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "hex_core/arena.hpp"
+#include "hex_core/types.hpp"
+
+namespace hex::decompiler::ir {
+
+namespace {
+
+static inline uint64_t mask_width(uint64_t v, uint8_t width) {
+  if (width == 8u) return v & 0xFFULL;
+  if (width == 16u) return v & 0xFFFFULL;
+  if (width == 32u) return v & 0xFFFFFFFFULL;
+  return v;
+}
+
+static inline uint64_t fp_sign_bit_mask(uint8_t width) {
+  if (width == 16u) return 1ULL << 15u;
+  if (width == 32u) return 1ULL << 31u;
+  if (width == 64u) return 1ULL << 63u;
+  return 0ULL;
+}
+
+static inline bool is_pac_terminator(const DecInsn& d) {
+  if (d.kind != DEC_PAC) return false;
+  return d.subop == PAC_RETAA || d.subop == PAC_RETAB ||
+         d.subop == PAC_BRAA || d.subop == PAC_BRAB || d.subop == PAC_BRAAZ;
+}
+
+static inline bool is_pac_call(const DecInsn& d) {
+  if (d.kind != DEC_PAC) return false;
+  return d.subop == PAC_BLRAA || d.subop == PAC_BLRAB || d.subop == PAC_BLRAAZ;
+}
+
+static inline bool is_block_terminator(const DecInsn& d) {
+  switch (d.kind) {
+    case DEC_B:
+    case DEC_B_TAIL:
+    case DEC_B_COND:
+    case DEC_CBZ:
+    case DEC_CBNZ:
+    case DEC_TBZ:
+    case DEC_TBNZ:
+    case DEC_BR:
+    case DEC_RET:
+    case DEC_TRAP:
+      return true;
+    case DEC_PAC:
+      return is_pac_terminator(d);
+    default:
+      return false;
+  }
+}
+
+static inline const SsaSwitchHint* find_switch_hint(const SsaBuildOptions& opts, uint32_t word_idx) {
+  if (!opts.switch_hints || opts.switch_hint_count == 0u) return nullptr;
+  for (uint32_t i = 0u; i < opts.switch_hint_count; ++i) {
+    if (opts.switch_hints[i].br_word_idx == word_idx) {
+      return &opts.switch_hints[i];
+    }
+  }
+  return nullptr;
+}
+
+static inline bool ir_op_has_side_effect(IrOp op) {
+  switch (op) {
+    case OP_MEM_STORE:
+    case OP_CALL:
+    case OP_ICALL:
+    case OP_TAILCALL:
+    case OP_ATOMIC_LOAD:
+    case OP_ATOMIC_STORE:
+    case OP_ATOMIC_RMW:
+    case OP_ATOMIC_CAS:
+    case OP_SYS_INTRINSIC:
+    case OP_TRAP:
+    case OP_SWITCH:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static inline uint32_t add_inst(SsaFunction& fn, const IrInst& ins) {
+  if (fn.num_insts >= fn.inst_cap) return kNoVal;
+  const uint32_t id = fn.num_insts++;
+  fn.insts[id] = ins;
+  return id;
+}
+
+static inline IrInst make_base_inst(IrOp op, uint8_t width, uint32_t blk, uint64_t pc) {
+  IrInst ins{};
+  ins.op = op;
+  ins.width = width;
+  ins.block = blk;
+  ins.slot = kNoVal;
+  ins.src0 = kNoVal;
+  ins.src1 = kNoVal;
+  ins.src2 = kNoVal;
+  ins.mem_token = kNoVal;
+  ins.pc = pc;
+  ins.var_idx = -1;
+  return ins;
+}
+
+static uint64_t fold_binop(IrOp op, uint8_t width, uint64_t a, uint64_t b) {
+  const bool is32 = (width == 32u);
+  const uint64_t va = mask_width(a, width);
+  const uint64_t vb = mask_width(b, width);
+  const uint32_t sh_mask = is32 ? 31u : 63u;
+  const uint32_t sh = static_cast<uint32_t>(vb) & sh_mask;
+  switch (op) {
+    case OP_ADD: return mask_width(va + vb, width);
+    case OP_SUB: return mask_width(va - vb, width);
+    case OP_MUL: return mask_width(va * vb, width);
+    case OP_UDIV:
+      if (vb == 0ULL) return 0ULL;
+      return mask_width(va / vb, width);
+    case OP_SDIV: {
+      if (vb == 0ULL) return 0ULL;
+      if (is32) {
+        const int32_t sa = static_cast<int32_t>(static_cast<uint32_t>(va));
+        const int32_t sb = static_cast<int32_t>(static_cast<uint32_t>(vb));
+        if (sa == INT32_MIN && sb == -1) return static_cast<uint64_t>(static_cast<uint32_t>(sa));
+        return static_cast<uint64_t>(static_cast<uint32_t>(sa / sb));
+      }
+      const int64_t sa = static_cast<int64_t>(va);
+      const int64_t sb = static_cast<int64_t>(vb);
+      if (sa == INT64_MIN && sb == -1LL) return static_cast<uint64_t>(sa);
+      return static_cast<uint64_t>(sa / sb);
+    }
+    case OP_AND: return mask_width(va & vb, width);
+    case OP_OR: return mask_width(va | vb, width);
+    case OP_XOR: return mask_width(va ^ vb, width);
+    case OP_SHL:
+      if (is32) return static_cast<uint64_t>(static_cast<uint32_t>(va) << sh);
+      return va << sh;
+    case OP_LSR:
+      if (is32) return static_cast<uint64_t>(static_cast<uint32_t>(va) >> sh);
+      return va >> sh;
+    case OP_ASR: {
+      if (is32) {
+        const uint32_t u = static_cast<uint32_t>(va);
+        if (sh == 0u) return static_cast<uint64_t>(u);
+        const uint32_t sfill = ((u & 0x80000000u) != 0u) ? (~0u << (32u - sh)) : 0u;
+        return static_cast<uint64_t>((u >> sh) | sfill);
+      }
+      if (sh == 0u) return va;
+      const uint64_t sfill = ((va & (1ULL << 63u)) != 0ULL) ? (~0ULL << (64u - sh)) : 0ULL;
+      return (va >> sh) | sfill;
+    }
+    case OP_ROR:
+      if (sh == 0u) return va;
+      if (is32) {
+        const uint32_t u = static_cast<uint32_t>(va);
+        return static_cast<uint64_t>((u >> sh) | (u << (32u - sh)));
+      }
+      return (va >> sh) | (va << (64u - sh));
+    default:
+      return 0ULL;
+  }
+}
+
+static uint64_t fold_unop(IrOp op, uint8_t width, uint64_t a, uint64_t imm) {
+  const uint64_t va = mask_width(a, width);
+  switch (op) {
+    case OP_NEG: return mask_width(0ULL - va, width);
+    case OP_NOT: return mask_width(~va, width);
+    case OP_ZEXT: {
+      if (imm == 8ULL) return mask_width(va & 0xFFULL, width);
+      if (imm == 16ULL) return mask_width(va & 0xFFFFULL, width);
+      if (imm == 32ULL) return mask_width(va & 0xFFFFFFFFULL, width);
+      return va;
+    }
+    case OP_SEXT: {
+      if (imm == 8ULL) {
+        const uint64_t v = va & 0xFFULL;
+        const uint64_t ext = (v & 0x80ULL) ? (v | ~0xFFULL) : v;
+        return mask_width(ext, width);
+      }
+      if (imm == 16ULL) {
+        const uint64_t v = va & 0xFFFFULL;
+        const uint64_t ext = (v & 0x8000ULL) ? (v | ~0xFFFFULL) : v;
+        return mask_width(ext, width);
+      }
+      if (imm == 32ULL) {
+        const uint64_t v = va & 0xFFFFFFFFULL;
+        const uint64_t ext = (v & 0x80000000ULL) ? (v | ~0xFFFFFFFFULL) : v;
+        return mask_width(ext, width);
+      }
+      return va;
+    }
+    case OP_CLZ: {
+      const uint32_t bits = (width == 32u) ? 32u : 64u;
+      uint32_t cnt = 0u;
+      for (uint32_t i = 0u; i < bits; ++i) {
+        const uint32_t bit = bits - 1u - i;
+        if ((va & (1ULL << bit)) != 0ULL) break;
+        ++cnt;
+      }
+      return static_cast<uint64_t>(cnt);
+    }
+    case OP_RBIT: {
+      const uint32_t bits = (width == 32u) ? 32u : 64u;
+      uint64_t out = 0ULL;
+      for (uint32_t i = 0u; i < bits; ++i) {
+        if ((va & (1ULL << i)) != 0ULL) {
+          out |= (1ULL << (bits - 1u - i));
+        }
+      }
+      return mask_width(out, width);
+    }
+    case OP_REV: {
+      if (width == 32u) {
+        const uint32_t u = static_cast<uint32_t>(va);
+        const uint32_t r = ((u & 0x000000FFu) << 24u) |
+                           ((u & 0x0000FF00u) << 8u) |
+                           ((u & 0x00FF0000u) >> 8u) |
+                           ((u & 0xFF000000u) >> 24u);
+        return static_cast<uint64_t>(r);
+      }
+      uint64_t r = 0ULL;
+      for (uint32_t b = 0u; b < 8u; ++b) {
+        r |= ((va >> (b * 8u)) & 0xFFULL) << ((7u - b) * 8u);
+      }
+      return r;
+    }
+    default:
+      return va;
+  }
+}
+
+static bool eval_flag_cond_const(IrOp flag_op, uint8_t width, uint64_t a, uint64_t b, uint8_t cond, bool* out) {
+  const bool is32 = (width == 32u);
+  const uint64_t va = mask_width(a, width);
+  const uint64_t vb = mask_width(b, width);
+  const uint64_t sign_bit = is32 ? 0x80000000ULL : (1ULL << 63u);
+
+  bool N = false, Z = false, C = false, V = false;
+  if (flag_op == OP_FLAG_SUB) {
+    const uint64_t res = mask_width(va - vb, width);
+    N = (res & sign_bit) != 0ULL;
+    Z = (res == 0ULL);
+    C = (va >= vb);
+    V = (((va ^ vb) & (va ^ res)) & sign_bit) != 0ULL;
+  } else if (flag_op == OP_FLAG_ADD) {
+    const uint64_t res = mask_width(va + vb, width);
+    N = (res & sign_bit) != 0ULL;
+    Z = (res == 0ULL);
+    C = is32 ? (va + vb > 0xFFFFFFFFULL) : (res < va);
+    V = (((~(va ^ vb)) & (va ^ res)) & sign_bit) != 0ULL;
+  } else if (flag_op == OP_FLAG_TST) {
+    const uint64_t res = mask_width(va & vb, width);
+    N = (res & sign_bit) != 0ULL;
+    Z = (res == 0ULL);
+    C = false;
+    V = false;
+  } else {
+    return false;
+  }
+
+  switch (cond & 0xFu) {
+    case 0x0u: *out = Z; return true;               // EQ
+    case 0x1u: *out = !Z; return true;              // NE
+    case 0x2u: *out = C; return true;               // CS/HS
+    case 0x3u: *out = !C; return true;              // CC/LO
+    case 0x4u: *out = N; return true;               // MI
+    case 0x5u: *out = !N; return true;              // PL
+    case 0x6u: *out = V; return true;               // VS
+    case 0x7u: *out = !V; return true;              // VC
+    case 0x8u: *out = C && !Z; return true;         // HI
+    case 0x9u: *out = !C || Z; return true;         // LS
+    case 0xAu: *out = (N == V); return true;        // GE
+    case 0xBu: *out = (N != V); return true;        // LT
+    case 0xCu: *out = !Z && (N == V); return true;  // GT
+    case 0xDu: *out = Z || (N != V); return true;   // LE
+    case 0xEu:
+    case 0xFu: *out = true; return true;            // AL/NV
+    default: return false;
+  }
+}
+
+// 3-color DFS on non-back-edge graph: returns true if CFG is reducible, false if irreducible.
+// Sets *oom = true if scratch allocation failed.
+static bool check_cfg_reducible(hex::Arena& arena, const SsaFunction& fn, bool* oom) {
+  *oom = false;
+  if (fn.num_blocks == 0u) return true;
+  hex::ArenaScope sc(arena);
+  uint8_t* color = hex::arena_alloc_zeroed<uint8_t>(arena, fn.num_blocks);
+  int32_t* stack_node = arena.alloc<int32_t>(fn.num_blocks + 1u);
+  uint32_t* stack_edge = arena.alloc<uint32_t>(fn.num_blocks + 1u);
+  if (!color || !stack_node || !stack_edge) {
+    *oom = true;
+    return false;
+  }
+
+  uint32_t sp = 0u;
+  color[0] = 1u;
+  stack_node[sp] = 0;
+  stack_edge[sp] = fn.succ_off[0];
+  ++sp;
+
+  while (sp > 0u) {
+    const int32_t u = stack_node[sp - 1u];
+    uint32_t& e = stack_edge[sp - 1u];
+    const uint32_t end = fn.succ_off[static_cast<uint32_t>(u) + 1u];
+    if (e >= end) {
+      color[static_cast<uint32_t>(u)] = 2u;
+      --sp;
+      continue;
+    }
+    const int32_t v = fn.succ_dst[e++];
+    if (v < 0 || static_cast<uint32_t>(v) >= fn.num_blocks) continue;
+    // Skip dominating back-edges
+    if (fn.dominates(v, u)) continue;
+    const uint8_t cv = color[static_cast<uint32_t>(v)];
+    if (cv == 1u) {
+      // Non-dominating cycle detected => irreducible CFG
+      return false;
+    }
+    if (cv == 0u) {
+      color[static_cast<uint32_t>(v)] = 1u;
+      stack_node[sp] = v;
+      stack_edge[sp] = fn.succ_off[static_cast<uint32_t>(v)];
+      ++sp;
+    }
+  }
+  return true;
+}
+
+static void collect_block_slot_defs(
+    const SsaFunction& fn,
+    const SsaBuildOptions& opts,
+    uint32_t blk,
+    uint32_t blk_words,
+    uint32_t* def_blocks) {
+  auto mark_def = [&](uint32_t slot) {
+    if (slot < fn.num_slots) {
+      def_blocks[static_cast<size_t>(slot) * blk_words + (blk >> 5u)] |= (1u << (blk & 31u));
+    }
+  };
+  auto mark_gp = [&](uint8_t r) {
+    if (r < kNumGpRegs) mark_def(reg_slot_gp(r));
+  };
+  auto mark_vec = [&](uint8_t v) {
+    if (v < kNumVecRegs) mark_def(reg_slot_vec(v));
+  };
+
+  for (uint32_t i = fn.blk_start[blk]; i < fn.blk_end[blk]; ++i) {
+    const DecInsn& d = fn.dec[i];
+    if ((d.flags & DEC_FLAG_SETS_FLAGS) != 0u) {
+      mark_def(kSlotFlags);
+    }
+    switch (d.kind) {
+      case DEC_NOP:
+      case DEC_B:
+      case DEC_B_COND:
+      case DEC_CBZ:
+      case DEC_CBNZ:
+      case DEC_TBZ:
+      case DEC_TBNZ:
+      case DEC_RET:
+      case DEC_TRAP:
+        break;
+      case DEC_SP_ADD_IMM:
+      case DEC_SP_FROM_FP:
+        mark_def(kSlotSP);
+        break;
+      case DEC_FP_FROM_SP:
+        mark_gp(29u);
+        break;
+      case DEC_ADD_IMM:
+      case DEC_SUB_IMM:
+      case DEC_ADD_EXT:
+      case DEC_SUB_EXT:
+        if (d.rd == 31u && (d.flags & DEC_FLAG_USES_SP) != 0u &&
+            (d.flags & DEC_FLAG_SETS_FLAGS) == 0u) {
+          mark_def(kSlotSP);
+        } else {
+          mark_gp(d.rd);
+        }
+        break;
+      case DEC_ADD_REG:
+      case DEC_SUB_REG:
+      case DEC_MADD:
+      case DEC_MSUB:
+      case DEC_UDIV:
+      case DEC_SDIV:
+      case DEC_LOGIC_IMM:
+      case DEC_LOGIC_REG:
+      case DEC_SHIFTV:
+      case DEC_UBFM:
+      case DEC_SBFM:
+      case DEC_BFM:
+      case DEC_EXTR:
+      case DEC_BITOP:
+      case DEC_MOVZ:
+      case DEC_MOVN:
+      case DEC_MOVK:
+      case DEC_COND_SEL:
+      case DEC_ADR:
+      case DEC_ADRP:
+      case DEC_MRS:
+        mark_gp(d.rd);
+        break;
+      case DEC_LDR_LIT:
+        if ((d.flags & DEC_FLAG_FP_SIMD) != 0u) mark_vec(d.rd);
+        else mark_gp(d.rd);
+        break;
+      case DEC_MEM_LOAD:
+        if ((d.flags & DEC_FLAG_FP_SIMD) != 0u) mark_vec(d.rd);
+        else mark_gp(d.rd);
+        if (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) {
+          if (d.rn == 31u) mark_def(kSlotSP);
+          else mark_gp(d.rn);
+        }
+        break;
+      case DEC_MEM_STORE:
+        mark_def(kSlotMemToken);
+        if (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) {
+          if (d.rn == 31u) mark_def(kSlotSP);
+          else mark_gp(d.rn);
+        }
+        break;
+      case DEC_LDP:
+        if ((d.flags & DEC_FLAG_FP_SIMD) != 0u) {
+          mark_vec(d.rd);
+          mark_vec(d.rm);
+        } else {
+          mark_gp(d.rd);
+          mark_gp(d.rm);
+        }
+        if (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) {
+          if (d.rn == 31u) mark_def(kSlotSP);
+          else mark_gp(d.rn);
+        }
+        break;
+      case DEC_STP:
+        mark_def(kSlotMemToken);
+        if (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) {
+          if (d.rn == 31u) mark_def(kSlotSP);
+          else mark_gp(d.rn);
+        }
+        break;
+      case DEC_BL:
+      case DEC_BLR:
+        mark_gp(0u);
+        mark_def(kSlotMemToken);
+        break;
+      case DEC_B_TAIL:
+        mark_def(kSlotMemToken);
+        break;
+      case DEC_BR:
+        if (!find_switch_hint(opts, i)) {
+          mark_def(kSlotMemToken);
+        }
+        break;
+      case DEC_ATOMIC_LDXR:
+        mark_def(kSlotMemToken);
+        mark_gp(d.rd);
+        if (d.subop == ATOMIC_LDXP || d.subop == ATOMIC_LDAXP) {
+          mark_gp(d.rm);
+        }
+        break;
+      case DEC_ATOMIC_STXR:
+        mark_def(kSlotMemToken);
+        if (d.subop == ATOMIC_STXR || d.subop == ATOMIC_STLXR ||
+            d.subop == ATOMIC_STXP || d.subop == ATOMIC_STLXP) {
+          mark_gp(d.ra);
+        }
+        break;
+      case DEC_ATOMIC_RMW:
+      case DEC_ATOMIC_SWP:
+        mark_def(kSlotMemToken);
+        mark_gp(d.rd);
+        break;
+      case DEC_ATOMIC_CAS:
+        mark_def(kSlotMemToken);
+        mark_gp(d.ra);
+        break;
+      case DEC_FP_BINOP:
+      case DEC_FP_MADD:
+      case DEC_FP_UNOP:
+      case DEC_FP_CVT:
+      case DEC_FP_CSEL:
+      case DEC_SIMD_BINOP:
+      case DEC_SIMD_DUP:
+      case DEC_SIMD_MOVI:
+        mark_vec(d.rd);
+        break;
+      case DEC_FP_CVT_INT:
+        if (d.subop == FP_SCVTF || d.subop == FP_UCVTF) mark_vec(d.rd);
+        else mark_gp(d.rd);
+        break;
+      case DEC_FP_MOV:
+        if (d.subop == FP_MOV_TO_GP) mark_gp(d.rd);
+        else mark_vec(d.rd);
+        break;
+      case DEC_FP_CMP:
+        mark_def(kSlotFlags);
+        break;
+      case DEC_MSR:
+        mark_def(kSlotMemToken);
+        break;
+      case DEC_PAC:
+        if (d.subop == PAC_PACIASP || d.subop == PAC_AUTIASP ||
+            d.subop == PAC_PACIBSP || d.subop == PAC_AUTIBSP ||
+            d.subop == PAC_XPACLRI) {
+          mark_gp(30u);
+        } else if (d.subop == PAC_XPACI || d.subop == PAC_XPACD) {
+          mark_gp(d.rd);
+        } else if (is_pac_call(d)) {
+          mark_gp(0u);
+          mark_def(kSlotMemToken);
+        } else if (d.subop == PAC_BRAA || d.subop == PAC_BRAB || d.subop == PAC_BRAAZ) {
+          mark_def(kSlotMemToken);
+        }
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+static inline uint8_t mem_flags_from_dec(const DecInsn& d) {
+  uint8_t mf = IR_MEM_NONE;
+  if ((d.flags & DEC_FLAG_SIGNED) != 0u) mf |= IR_MEM_SIGNED;
+  if ((d.flags & DEC_FLAG_FP_SIMD) != 0u) mf |= IR_MEM_FP_SIMD;
+  if ((d.flags & DEC_FLAG_ACQUIRE) != 0u) mf |= IR_MEM_ACQUIRE;
+  if ((d.flags & DEC_FLAG_RELEASE) != 0u) mf |= IR_MEM_RELEASE;
+  if (d.mem_kind == MEM_LITERAL) mf |= IR_MEM_LITERAL;
+  return mf;
+}
+
+}  // namespace
+
+HexStatus build_arm64_ssa(
+    hex::Arena& arena,
+    const uint32_t* words,
+    uint32_t word_count,
+    uint64_t base_addr,
+    const SsaBuildOptions* opts_in,
+    SsaFunction* out) {
+  if (!words || !out || word_count == 0u) return HEX_ERR_INVALID_ARG;
+  if (word_count > kMaxSsaWords) return HEX_ERR_RESOURCE_LIMIT;
+  if (static_cast<uint64_t>(word_count) * 4ULL > UINT64_MAX - base_addr) return HEX_ERR_INVALID_ARG;
+
+  const SsaBuildOptions opts = opts_in ? *opts_in : SsaBuildOptions{};
+  *out = SsaFunction{};
+  out->base_addr = base_addr;
+  out->word_count = word_count;
+  out->num_slots = kNumArchSlots;
+
+  // Stage 1: Decode all words into arena-allocated DecInsn array
+  out->dec = arena.alloc<DecInsn>(word_count);
+  if (!out->dec) return HEX_ERR_OOM;
+
+  for (uint32_t i = 0u; i < word_count; ++i) {
+    const uint64_t pc = base_addr + static_cast<uint64_t>(i) * 4ULL;
+    if (!decode_arm64_word(words[i], pc, base_addr, word_count, &out->dec[i])) {
+      return HEX_ERR_UNSUPPORTED;
+    }
+  }
+
+  // Stage 2: Basic block partitioning (leaders at entry, internal branch targets, switch targets, post-terminator)
+  uint8_t* is_leader = nullptr;
+  {
+    is_leader = hex::arena_alloc_zeroed<uint8_t>(arena, word_count);
+    out->insn_to_blk = arena.alloc<uint32_t>(word_count);
+    if (!is_leader || !out->insn_to_blk) return HEX_ERR_OOM;
+  }
+
+  is_leader[0] = 1u;
+  for (uint32_t i = 0u; i < word_count; ++i) {
+    const DecInsn& d = out->dec[i];
+    if (d.kind == DEC_B || d.kind == DEC_B_COND || d.kind == DEC_CBZ || d.kind == DEC_CBNZ ||
+        d.kind == DEC_TBZ || d.kind == DEC_TBNZ) {
+      if (d.target_idx < word_count) is_leader[d.target_idx] = 1u;
+      if (i + 1u < word_count) is_leader[i + 1u] = 1u;
+    } else if (d.kind == DEC_BR) {
+      const SsaSwitchHint* sh = find_switch_hint(opts, i);
+      if (sh && sh->target_idxs) {
+        for (uint32_t k = 0u; k < sh->target_count; ++k) {
+          if (sh->target_idxs[k] < word_count) {
+            is_leader[sh->target_idxs[k]] = 1u;
+          }
+        }
+      }
+      if (i + 1u < word_count) is_leader[i + 1u] = 1u;
+    } else if (is_block_terminator(d)) {
+      if (i + 1u < word_count) is_leader[i + 1u] = 1u;
+    }
+  }
+
+  uint32_t nb = 0u;
+  for (uint32_t i = 0u; i < word_count; ++i) {
+    if (is_leader[i]) ++nb;
+    out->insn_to_blk[i] = nb - 1u;
+  }
+  out->num_blocks = nb;
+
+  out->blk_start = arena.alloc<uint32_t>(nb);
+  out->blk_end = arena.alloc<uint32_t>(nb);
+  out->blk_addr = arena.alloc<uint64_t>(nb);
+  if (!out->blk_start || !out->blk_end || !out->blk_addr) return HEX_ERR_OOM;
+
+  {
+    uint32_t b = 0u;
+    for (uint32_t i = 0u; i < word_count; ++i) {
+      if (is_leader[i]) {
+        if (b > 0u) out->blk_end[b - 1u] = i;
+        out->blk_start[b] = i;
+        out->blk_addr[b] = out->dec[i].pc;
+        ++b;
+      }
+    }
+    out->blk_end[nb - 1u] = word_count;
+  }
+
+  // Count maximum possible CFG edges (including switch hints)
+  uint32_t max_edges = nb * 2u + 1u;
+  if (opts.switch_hints) {
+    for (uint32_t i = 0u; i < opts.switch_hint_count; ++i) {
+      max_edges += opts.switch_hints[i].target_count;
+    }
+  }
+
+  out->succ_off = arena.alloc<uint32_t>(nb + 1u);
+  out->succ_dst = arena.alloc<int32_t>(max_edges);
+  uint8_t* term_mask = hex::arena_alloc_zeroed<uint8_t>(arena, nb);
+  if (!out->succ_off || !out->succ_dst || !term_mask) return HEX_ERR_OOM;
+
+  uint32_t edge_cnt = 0u;
+  out->succ_off[0] = 0u;
+  for (uint32_t b = 0u; b < nb; ++b) {
+    const uint32_t last_idx = out->blk_end[b] - 1u;
+    const DecInsn& last = out->dec[last_idx];
+    const uint32_t edge_begin = edge_cnt;
+    auto push_unique_succ = [&](int32_t dst) {
+      for (uint32_t e = edge_begin; e < edge_cnt; ++e) {
+        if (out->succ_dst[e] == dst) return;
+      }
+      out->succ_dst[edge_cnt++] = dst;
+    };
+
+    if (last.kind == DEC_B) {
+      if (last.target_idx < word_count) {
+        push_unique_succ(static_cast<int32_t>(out->insn_to_blk[last.target_idx]));
+      } else {
+        term_mask[b] = 1u;
+      }
+    } else if (last.kind == DEC_B_COND || last.kind == DEC_CBZ || last.kind == DEC_CBNZ ||
+               last.kind == DEC_TBZ || last.kind == DEC_TBNZ) {
+      if (last.target_idx < word_count) {
+        push_unique_succ(static_cast<int32_t>(out->insn_to_blk[last.target_idx]));
+      }
+      if (out->blk_end[b] < word_count) {
+        push_unique_succ(static_cast<int32_t>(out->insn_to_blk[out->blk_end[b]]));
+      }
+      if (edge_cnt == edge_begin) term_mask[b] = 1u;
+    } else if (last.kind == DEC_BR) {
+      const SsaSwitchHint* sh = find_switch_hint(opts, last_idx);
+      if (sh && sh->target_idxs && sh->target_count > 0u) {
+        for (uint32_t k = 0u; k < sh->target_count; ++k) {
+          if (sh->target_idxs[k] < word_count) {
+            push_unique_succ(static_cast<int32_t>(out->insn_to_blk[sh->target_idxs[k]]));
+          }
+        }
+      }
+      if (edge_cnt == edge_begin) term_mask[b] = 1u;
+    } else if (last.kind == DEC_RET || last.kind == DEC_B_TAIL || last.kind == DEC_TRAP ||
+               is_pac_terminator(last)) {
+      term_mask[b] = 1u;
+    } else {
+      if (out->blk_end[b] < word_count) {
+        push_unique_succ(static_cast<int32_t>(out->insn_to_blk[out->blk_end[b]]));
+      } else {
+        term_mask[b] = 1u;
+      }
+    }
+    out->succ_off[b + 1u] = edge_cnt;
+  }
+  out->num_edges = edge_cnt;
+
+  // Build CSR predecessors
+  out->pred_off = hex::arena_alloc_zeroed<uint32_t>(arena, nb + 1u);
+  out->pred_src = arena.alloc<int32_t>(edge_cnt + 1u);
+  if (!out->pred_off || !out->pred_src) return HEX_ERR_OOM;
+
+  for (uint32_t b = 0u; b < nb; ++b) {
+    for (uint32_t e = out->succ_off[b]; e < out->succ_off[b + 1u]; ++e) {
+      const uint32_t dst = static_cast<uint32_t>(out->succ_dst[e]);
+      out->pred_off[dst + 1u]++;
+    }
+  }
+  for (uint32_t b = 0u; b < nb; ++b) out->pred_off[b + 1u] += out->pred_off[b];
+  {
+    hex::ArenaScope sc(arena);
+    uint32_t* cur = arena.alloc<uint32_t>(nb);
+    if (!cur) return HEX_ERR_OOM;
+    for (uint32_t b = 0u; b < nb; ++b) cur[b] = out->pred_off[b];
+    for (uint32_t b = 0u; b < nb; ++b) {
+      for (uint32_t e = out->succ_off[b]; e < out->succ_off[b + 1u]; ++e) {
+        const uint32_t dst = static_cast<uint32_t>(out->succ_dst[e]);
+        out->pred_src[cur[dst]++] = static_cast<int32_t>(b);
+      }
+    }
+  }
+
+  // Analyze CFG (reachability, dominators, post-dominators) and natural loops
+  const HexStatus cfg_st = hex_cfg_analyze_arena(
+      arena, nb, out->succ_off, edge_cnt ? out->succ_dst : nullptr, 0, term_mask, &out->cfg);
+  if (cfg_st != HEX_OK) return cfg_st;
+
+  const HexStatus loop_st = hex_loop_analyze_arena(
+      arena, nb, out->succ_off, edge_cnt ? out->succ_dst : nullptr, 0, term_mask, nullptr, &out->loops);
+  if (loop_st != HEX_OK) return loop_st;
+
+  // Record irreducibility flag WITHOUT failing SSA construction!
+  {
+    bool oom = false;
+    const bool reducible = check_cfg_reducible(arena, *out, &oom);
+    if (oom) return HEX_ERR_OOM;
+    out->irreducible_cfg = !reducible;
+  }
+
+  // Stage 3: Cytron SSA construction with arena-scaled capacities
+  const uint32_t nslots = out->num_slots;
+  const uint32_t inst_cap_raw = word_count * 10u + 256u;
+  out->inst_cap = (inst_cap_raw < 512u) ? 512u : inst_cap_raw;
+  const uint32_t phi_cap_a = word_count * 8u + 256u;
+  const uint32_t phi_cap_b = edge_cnt * 12u + 512u;
+  out->phi_arg_cap = (phi_cap_a > phi_cap_b) ? phi_cap_a : phi_cap_b;
+
+  out->insts = arena.alloc<IrInst>(out->inst_cap);
+  out->phi_args = arena.alloc<PhiArg>(out->phi_arg_cap);
+  out->terms = hex::arena_alloc_zeroed<BlockTerm>(arena, nb);
+  out->dom_child_off = hex::arena_alloc_zeroed<uint32_t>(arena, nb + 1u);
+  out->dom_child_dst = arena.alloc<uint32_t>(nb + 1u);
+  if (!out->insts || !out->phi_args || !out->terms || !out->dom_child_off || !out->dom_child_dst) {
+    return HEX_ERR_OOM;
+  }
+
+  // Build dominator tree children CSR
+  for (uint32_t b = 1u; b < nb; ++b) {
+    if (!out->cfg.reachable_mask[b]) continue;
+    const int32_t p = out->cfg.idom[b];
+    if (p >= 0 && static_cast<uint32_t>(p) < nb) {
+      out->dom_child_off[static_cast<uint32_t>(p) + 1u]++;
+    }
+  }
+  for (uint32_t b = 0u; b < nb; ++b) out->dom_child_off[b + 1u] += out->dom_child_off[b];
+  {
+    hex::ArenaScope sc(arena);
+    uint32_t* cur = arena.alloc<uint32_t>(nb);
+    if (!cur) return HEX_ERR_OOM;
+    for (uint32_t b = 0u; b < nb; ++b) cur[b] = out->dom_child_off[b];
+    for (uint32_t b = 1u; b < nb; ++b) {
+      if (!out->cfg.reachable_mask[b]) continue;
+      const int32_t p = out->cfg.idom[b];
+      if (p >= 0 && static_cast<uint32_t>(p) < nb) {
+        out->dom_child_dst[cur[static_cast<uint32_t>(p)]++] = b;
+      }
+    }
+  }
+
+  // Place PHIs & lift instructions using temporary scratch scope that frees DF/def_blocks/undo after lifting
+  {
+    hex::ArenaScope lift_sc(arena);
+
+    // Sparse Dominator Frontier CSR (O(CFG) memory, scales cleanly to 8192 blocks)
+    uint32_t* df_off = hex::arena_alloc_zeroed<uint32_t>(arena, nb + 1u);
+    uint32_t* last_mark = arena.alloc<uint32_t>(nb);
+    if (!df_off || !last_mark) return HEX_ERR_OOM;
+    for (uint32_t b = 0u; b < nb; ++b) last_mark[b] = kNoVal;
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (!out->cfg.reachable_mask[b]) continue;
+      const uint32_t pb = out->pred_off[b];
+      const uint32_t pe = out->pred_off[b + 1u];
+      uint32_t reach_preds = 0u;
+      for (uint32_t e = pb; e < pe; ++e) {
+        const int32_t p = out->pred_src[e];
+        if (p >= 0 && static_cast<uint32_t>(p) < nb && out->cfg.reachable_mask[static_cast<uint32_t>(p)]) {
+          ++reach_preds;
+        }
+      }
+      if (reach_preds < 2u) continue;
+      const int32_t ib = out->cfg.idom[b];
+      for (uint32_t e = pb; e < pe; ++e) {
+        int32_t runner = out->pred_src[e];
+        while (runner >= 0 && runner != ib) {
+          const uint32_t ur = static_cast<uint32_t>(runner);
+          if (ur >= nb || !out->cfg.reachable_mask[ur]) break;
+          if (last_mark[ur] != b) {
+            last_mark[ur] = b;
+            df_off[ur + 1u]++;
+          }
+          const int32_t next_r = out->cfg.idom[ur];
+          if (next_r == runner) break;
+          runner = next_r;
+        }
+      }
+    }
+    for (uint32_t b = 0u; b < nb; ++b) df_off[b + 1u] += df_off[b];
+    const uint32_t df_total = df_off[nb];
+    uint32_t* df_dst = arena.alloc<uint32_t>(df_total + 1u);
+    uint32_t* df_cur = arena.alloc<uint32_t>(nb);
+    if (!df_dst || !df_cur) return HEX_ERR_OOM;
+    for (uint32_t b = 0u; b < nb; ++b) {
+      df_cur[b] = df_off[b];
+      last_mark[b] = kNoVal;
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (!out->cfg.reachable_mask[b]) continue;
+      const uint32_t pb = out->pred_off[b];
+      const uint32_t pe = out->pred_off[b + 1u];
+      uint32_t reach_preds = 0u;
+      for (uint32_t e = pb; e < pe; ++e) {
+        const int32_t p = out->pred_src[e];
+        if (p >= 0 && static_cast<uint32_t>(p) < nb && out->cfg.reachable_mask[static_cast<uint32_t>(p)]) {
+          ++reach_preds;
+        }
+      }
+      if (reach_preds < 2u) continue;
+      const int32_t ib = out->cfg.idom[b];
+      for (uint32_t e = pb; e < pe; ++e) {
+        int32_t runner = out->pred_src[e];
+        while (runner >= 0 && runner != ib) {
+          const uint32_t ur = static_cast<uint32_t>(runner);
+          if (ur >= nb || !out->cfg.reachable_mask[ur]) break;
+          if (last_mark[ur] != b) {
+            last_mark[ur] = b;
+            df_dst[df_cur[ur]++] = b;
+          }
+          const int32_t next_r = out->cfg.idom[ur];
+          if (next_r == runner) break;
+          runner = next_r;
+        }
+      }
+    }
+
+    // Collect per-slot defining blocks bitmatrix [nslots x blk_words]
+    const uint32_t blk_words = (nb + 31u) / 32u;
+    uint32_t* def_blocks = hex::arena_alloc_zeroed<uint32_t>(arena, static_cast<size_t>(nslots) * blk_words);
+    if (!def_blocks) return HEX_ERR_OOM;
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (!out->cfg.reachable_mask[b]) continue;
+      collect_block_slot_defs(*out, opts, b, blk_words, def_blocks);
+    }
+
+    // Insert PHI nodes via Iterated Dominator Frontier
+    uint32_t* work = arena.alloc<uint32_t>(nb + 1u);
+    uint8_t* in_work = arena.alloc<uint8_t>(nb);
+    uint8_t* has_phi = arena.alloc<uint8_t>(nb);
+    uint32_t* blk_phi_off = hex::arena_alloc_zeroed<uint32_t>(arena, nb + 1u);
+    if (!work || !in_work || !has_phi || !blk_phi_off) return HEX_ERR_OOM;
+
+    const uint32_t phi_start_inst = out->num_insts;
+    for (uint32_t s = 0u; s < nslots; ++s) {
+      hex::mem_set(in_work, 0, nb);
+      hex::mem_set(has_phi, 0, nb);
+      uint32_t wt = 0u;
+      for (uint32_t b = 0u; b < nb; ++b) {
+        if ((def_blocks[static_cast<size_t>(s) * blk_words + (b >> 5u)] & (1u << (b & 31u))) != 0u) {
+          work[wt++] = b;
+          in_work[b] = 1u;
+        }
+      }
+      uint32_t wh = 0u;
+      while (wh < wt) {
+        const uint32_t x = work[wh++];
+        for (uint32_t e = df_off[x]; e < df_off[x + 1u]; ++e) {
+          const uint32_t y = df_dst[e];
+          if (has_phi[y]) continue;
+          has_phi[y] = 1u;
+
+          // Count reachable predecessors for PHI arity
+          const uint32_t pb = out->pred_off[y];
+          const uint32_t pe = out->pred_off[y + 1u];
+          uint32_t pcnt = 0u;
+          for (uint32_t k = pb; k < pe; ++k) {
+            const int32_t pr = out->pred_src[k];
+            if (pr >= 0 && static_cast<uint32_t>(pr) < nb &&
+                out->cfg.reachable_mask[static_cast<uint32_t>(pr)]) {
+              ++pcnt;
+            }
+          }
+          if (pcnt == 0u) continue;
+          if (out->num_phi_args + pcnt > out->phi_arg_cap) return HEX_ERR_OOM;
+
+          IrInst phi = make_base_inst(OP_PHI, 64u, y, out->blk_addr[y]);
+          phi.slot = s;
+          if (reg_slot_is_vec(s)) {
+            phi.width = 128u;
+            phi.reg_class = REG_CLASS_VEC;
+            phi.vec_subview = VEC_SUB_Q;
+          } else if (s == kSlotMemToken) {
+            phi.width = 64u;
+            phi.reg_class = REG_CLASS_MEM;
+          } else if (s == kSlotSP) {
+            phi.width = 64u;
+            phi.reg_class = REG_CLASS_SP;
+          } else if (s == kSlotFlags) {
+            phi.width = 32u;
+            phi.reg_class = REG_CLASS_FLAGS;
+          } else {
+            phi.width = 64u;
+            phi.reg_class = REG_CLASS_GP;
+          }
+          phi.phi_off = out->num_phi_args;
+          phi.phi_cnt = static_cast<uint16_t>(pcnt);
+          for (uint32_t k = pb; k < pe; ++k) {
+            const int32_t pr = out->pred_src[k];
+            if (pr >= 0 && static_cast<uint32_t>(pr) < nb &&
+                out->cfg.reachable_mask[static_cast<uint32_t>(pr)]) {
+              out->phi_args[out->num_phi_args++] = PhiArg{static_cast<uint32_t>(pr), kNoVal};
+            }
+          }
+          const uint32_t pid = add_inst(*out, phi);
+          if (pid == kNoVal) return HEX_ERR_OOM;
+          blk_phi_off[y + 1u]++;
+
+          if (!in_work[y]) {
+            in_work[y] = 1u;
+            work[wt++] = y;
+          }
+        }
+      }
+    }
+    const uint32_t total_phis = out->num_insts - phi_start_inst;
+    for (uint32_t b = 0u; b < nb; ++b) blk_phi_off[b + 1u] += blk_phi_off[b];
+    uint32_t* blk_phi_ids = arena.alloc<uint32_t>(total_phis + 1u);
+    uint32_t* blk_phi_cur = arena.alloc<uint32_t>(nb);
+    if (!blk_phi_ids || !blk_phi_cur) return HEX_ERR_OOM;
+    for (uint32_t b = 0u; b < nb; ++b) blk_phi_cur[b] = blk_phi_off[b];
+    for (uint32_t id = phi_start_inst; id < out->num_insts; ++id) {
+      const uint32_t b = out->insts[id].block;
+      blk_phi_ids[blk_phi_cur[b]++] = id;
+    }
+
+    // Create entry definitions in block 0 for all architectural slots
+    uint32_t* cur_val = arena.alloc<uint32_t>(nslots);
+    if (!cur_val) return HEX_ERR_OOM;
+    for (uint32_t s = 0u; s < nslots; ++s) cur_val[s] = kNoVal;
+
+    // x0..x30
+    for (uint32_t r = 0u; r < kNumGpRegs; ++r) {
+      const bool is_callee_saved = (r >= 19u) && !(opts.is_swift_abi && (r == 20u || r == 21u || r == 22u));
+      IrInst p = make_base_inst(is_callee_saved ? OP_CALLEE_SAVED : OP_PARAM, 64u, 0u, base_addr);
+      p.slot = reg_slot_gp(static_cast<uint8_t>(r));
+      p.reg_class = REG_CLASS_GP;
+      p.imm = r;
+      const uint32_t id = add_inst(*out, p);
+      if (id == kNoVal) return HEX_ERR_OOM;
+      cur_val[p.slot] = id;
+    }
+    // sp
+    {
+      IrInst p = make_base_inst(OP_PARAM, 64u, 0u, base_addr);
+      p.slot = kSlotSP;
+      p.reg_class = REG_CLASS_SP;
+      const uint32_t id = add_inst(*out, p);
+      if (id == kNoVal) return HEX_ERR_OOM;
+      cur_val[kSlotSP] = id;
+    }
+    // flags
+    {
+      IrInst p = make_base_inst(OP_PARAM, 32u, 0u, base_addr);
+      p.slot = kSlotFlags;
+      p.reg_class = REG_CLASS_FLAGS;
+      const uint32_t id = add_inst(*out, p);
+      if (id == kNoVal) return HEX_ERR_OOM;
+      cur_val[kSlotFlags] = id;
+    }
+    // v0..v31
+    for (uint32_t v = 0u; v < kNumVecRegs; ++v) {
+      const bool is_callee_saved = (v >= 8u && v <= 15u);
+      IrInst p = make_base_inst(is_callee_saved ? OP_CALLEE_SAVED : OP_PARAM, 128u, 0u, base_addr);
+      p.slot = reg_slot_vec(static_cast<uint8_t>(v));
+      p.reg_class = REG_CLASS_VEC;
+      p.vec_subview = VEC_SUB_Q;
+      p.imm = v;
+      const uint32_t id = add_inst(*out, p);
+      if (id == kNoVal) return HEX_ERR_OOM;
+      cur_val[p.slot] = id;
+    }
+    // memory token
+    {
+      IrInst p = make_base_inst(OP_PARAM, 64u, 0u, base_addr);
+      p.slot = kSlotMemToken;
+      p.reg_class = REG_CLASS_MEM;
+      const uint32_t id = add_inst(*out, p);
+      if (id == kNoVal) return HEX_ERR_OOM;
+      cur_val[kSlotMemToken] = id;
+      out->entry_mem_token = id;
+    }
+
+    // Iterative Dominator Tree walk with undo log (O(defs) memory instead of O(nb * nslots))
+    struct DomFrame {
+      uint32_t blk;
+      uint32_t child_idx;
+      uint32_t undo_mark;
+      bool entered;
+    };
+    struct UndoEntry {
+      uint32_t slot;
+      uint32_t prev_val;
+    };
+
+    const uint32_t undo_cap = total_phis + word_count * 4u + nslots * 2u + 128u;
+    DomFrame* dstack = arena.alloc<DomFrame>(nb + 1u);
+    UndoEntry* undo_log = arena.alloc<UndoEntry>(undo_cap);
+    if (!dstack || !undo_log) return HEX_ERR_OOM;
+    uint32_t undo_top = 0u;
+    bool oom_hit = false;
+
+    auto set_slot = [&](uint32_t slot, uint32_t val) -> bool {
+      if (slot >= nslots) return true;
+      if (undo_top >= undo_cap) {
+        oom_hit = true;
+        return false;
+      }
+      undo_log[undo_top++] = UndoEntry{slot, cur_val[slot]};
+      cur_val[slot] = val;
+      return true;
+    };
+
+    auto make_const = [&](uint32_t blk, uint8_t width, uint64_t val, uint64_t pc) -> uint32_t {
+      IrInst c = make_base_inst(OP_CONST, width, blk, pc);
+      c.reg_class = REG_CLASS_GP;
+      c.imm = mask_width(val, width);
+      return add_inst(*out, c);
+    };
+
+    auto read_gp = [&](uint32_t blk, uint8_t r, uint8_t width, uint64_t pc, bool allow_sp = false) -> uint32_t {
+      if (r == 31u) {
+        return allow_sp ? cur_val[kSlotSP] : make_const(blk, width, 0ULL, pc);
+      }
+      return cur_val[reg_slot_gp(r)];
+    };
+
+    auto read_vec = [&](uint8_t v) -> uint32_t {
+      return (v < kNumVecRegs) ? cur_val[reg_slot_vec(v)] : kNoVal;
+    };
+
+    auto emit_bin = [&](uint32_t blk, IrOp op, uint8_t width, uint32_t s0, uint32_t s1, uint64_t pc) -> uint32_t {
+      if (s0 == kNoVal || s1 == kNoVal) return kNoVal;
+      IrInst ins = make_base_inst(op, width, blk, pc);
+      ins.reg_class = (op == OP_FLAG_SUB || op == OP_FLAG_ADD || op == OP_FLAG_TST) ? REG_CLASS_FLAGS : REG_CLASS_GP;
+      ins.src0 = s0;
+      ins.src1 = s1;
+      return add_inst(*out, ins);
+    };
+
+    auto emit_un = [&](uint32_t blk, IrOp op, uint8_t width, uint32_t s0, uint64_t imm, uint64_t pc) -> uint32_t {
+      if (s0 == kNoVal) return kNoVal;
+      IrInst ins = make_base_inst(op, width, blk, pc);
+      ins.reg_class = REG_CLASS_GP;
+      ins.src0 = s0;
+      ins.imm = imm;
+      return add_inst(*out, ins);
+    };
+
+    auto emit_shifted = [&](uint32_t blk, uint8_t rm, uint8_t width, uint8_t shift, uint8_t amt, uint64_t pc) -> uint32_t {
+      uint32_t v = read_gp(blk, rm, width, pc, false);
+      if (v == kNoVal) return kNoVal;
+      if (amt == 0u) return v;
+      const uint32_t c = make_const(blk, width, amt, pc);
+      if (c == kNoVal) return kNoVal;
+      const IrOp sop = (shift == 0u) ? OP_SHL : (shift == 1u ? OP_LSR : (shift == 2u ? OP_ASR : OP_ROR));
+      return emit_bin(blk, sop, width, v, c, pc);
+    };
+
+    auto compute_mem_addr = [&](uint32_t blk, const DecInsn& d, uint32_t* out_new_base) -> uint32_t {
+      *out_new_base = kNoVal;
+      const uint32_t base = read_gp(blk, d.rn, 64u, d.pc, true);
+      if (base == kNoVal) return kNoVal;
+      if (d.addr_mode == ADDR_REG_OFFSET) {
+        uint32_t idx = read_gp(blk, d.rm, 64u, d.pc, false);
+        if (idx == kNoVal) return kNoVal;
+        const uint8_t opt = d.aux2;
+        if (opt == 2u) {
+          idx = emit_un(blk, OP_ZEXT, 64u, idx, 32ULL, d.pc);
+        } else if (opt == 6u) {
+          idx = emit_un(blk, OP_SEXT, 64u, idx, 32ULL, d.pc);
+        }
+        if (idx == kNoVal) return kNoVal;
+        if (d.subop != 0u) {
+          const uint32_t sc = make_const(blk, 64u, d.subop, d.pc);
+          if (sc == kNoVal) return kNoVal;
+          idx = emit_bin(blk, OP_SHL, 64u, idx, sc, d.pc);
+          if (idx == kNoVal) return kNoVal;
+        }
+        return emit_bin(blk, OP_ADD, 64u, base, idx, d.pc);
+      }
+      if (d.addr_mode == ADDR_PRE_INDEX) {
+        uint32_t addr = base;
+        if (d.imm_s != 0) {
+          const uint32_t disp = make_const(blk, 64u, static_cast<uint64_t>(d.imm_s), d.pc);
+          if (disp == kNoVal) return kNoVal;
+          addr = emit_bin(blk, OP_ADD, 64u, base, disp, d.pc);
+          if (addr == kNoVal) return kNoVal;
+        }
+        *out_new_base = addr;
+        return addr;
+      }
+      if (d.addr_mode == ADDR_POST_INDEX) {
+        uint32_t wb = base;
+        if (d.imm_s != 0) {
+          const uint32_t disp = make_const(blk, 64u, static_cast<uint64_t>(d.imm_s), d.pc);
+          if (disp == kNoVal) return kNoVal;
+          wb = emit_bin(blk, OP_ADD, 64u, base, disp, d.pc);
+          if (wb == kNoVal) return kNoVal;
+        }
+        *out_new_base = wb;
+        return base;
+      }
+      if (d.imm_s != 0) {
+        const uint32_t disp = make_const(blk, 64u, static_cast<uint64_t>(d.imm_s), d.pc);
+        if (disp == kNoVal) return kNoVal;
+        return emit_bin(blk, OP_ADD, 64u, base, disp, d.pc);
+      }
+      return base;
+    };
+
+    bool any_x0_written = false;
+    uint32_t dsp = 0u;
+    dstack[dsp++] = DomFrame{0u, out->dom_child_off[0], 0u, false};
+
+    while (dsp > 0u) {
+      DomFrame& fr = dstack[dsp - 1u];
+      const uint32_t b = fr.blk;
+      if (!fr.entered) {
+        fr.entered = true;
+        fr.undo_mark = undo_top;
+
+        // Activate PHIs at top of block b
+        for (uint32_t k = blk_phi_off[b]; k < blk_phi_off[b + 1u]; ++k) {
+          const uint32_t pid = blk_phi_ids[k];
+          if (!set_slot(out->insts[pid].slot, pid)) return HEX_ERR_OOM;
+        }
+
+        uint32_t last_term_inst = kNoVal;
+        for (uint32_t i = out->blk_start[b]; i < out->blk_end[b]; ++i) {
+          const DecInsn& d = out->dec[i];
+          switch (d.kind) {
+            case DEC_NOP:
+            case DEC_B:
+            case DEC_B_COND:
+            case DEC_CBZ:
+            case DEC_CBNZ:
+            case DEC_TBZ:
+            case DEC_TBNZ:
+            case DEC_RET:
+              break;
+
+            case DEC_SP_ADD_IMM: {
+              const uint32_t spv = cur_val[kSlotSP];
+              const uint32_t rhs = make_const(b, 64u, static_cast<uint64_t>(d.imm_s), d.pc);
+              const uint32_t res = emit_bin(b, OP_ADD, 64u, spv, rhs, d.pc);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              out->insts[res].reg_class = REG_CLASS_SP;
+              if (!set_slot(kSlotSP, res)) return HEX_ERR_OOM;
+              break;
+            }
+            case DEC_FP_FROM_SP: {
+              const uint32_t spv = cur_val[kSlotSP];
+              uint32_t res = spv;
+              if (d.imm_s != 0) {
+                const uint32_t rhs = make_const(b, 64u, static_cast<uint64_t>(d.imm_s), d.pc);
+                res = emit_bin(b, OP_ADD, 64u, spv, rhs, d.pc);
+              } else {
+                res = emit_un(b, OP_COPY, 64u, spv, 0ULL, d.pc);
+              }
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_gp(29u), res)) return HEX_ERR_OOM;
+              break;
+            }
+            case DEC_SP_FROM_FP: {
+              const uint32_t fpv = cur_val[reg_slot_gp(29u)];
+              uint32_t res = fpv;
+              if (d.imm_s != 0) {
+                const uint32_t rhs = make_const(b, 64u, static_cast<uint64_t>(d.imm_s), d.pc);
+                res = emit_bin(b, OP_ADD, 64u, fpv, rhs, d.pc);
+              } else {
+                res = emit_un(b, OP_COPY, 64u, fpv, 0ULL, d.pc);
+              }
+              if (res == kNoVal) return HEX_ERR_OOM;
+              out->insts[res].reg_class = REG_CLASS_SP;
+              if (!set_slot(kSlotSP, res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_MOVZ: {
+              if (d.rd < kNumGpRegs) {
+                const uint64_t v = d.imm_u << (d.aux * 16u);
+                const uint32_t id = make_const(b, d.width, v, d.pc);
+                if (id == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), id)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+            case DEC_MOVN: {
+              if (d.rd < kNumGpRegs) {
+                const uint64_t v = ~(d.imm_u << (d.aux * 16u));
+                const uint32_t id = make_const(b, d.width, v, d.pc);
+                if (id == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), id)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+            case DEC_MOVK: {
+              if (d.rd < kNumGpRegs) {
+                const uint32_t prev = read_gp(b, d.rd, d.width, d.pc, false);
+                const uint64_t clr_mask = mask_width(~(0xFFFFULL << (d.aux * 16u)), d.width);
+                const uint64_t ins_bits = d.imm_u << (d.aux * 16u);
+                const uint32_t cm = make_const(b, d.width, clr_mask, d.pc);
+                const uint32_t cleared = emit_bin(b, OP_AND, d.width, prev, cm, d.pc);
+                const uint32_t ib = make_const(b, d.width, ins_bits, d.pc);
+                const uint32_t res = emit_bin(b, OP_OR, d.width, cleared, ib, d.pc);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_ADD_IMM:
+            case DEC_SUB_IMM: {
+              const bool rn_is_sp = (d.rn == 31u) && ((d.flags & DEC_FLAG_USES_SP) != 0u);
+              const uint32_t lhs = read_gp(b, d.rn, d.width, d.pc, rn_is_sp);
+              const uint32_t rhs = make_const(b, d.width, d.imm_u, d.pc);
+              if (lhs == kNoVal || rhs == kNoVal) return HEX_ERR_OOM;
+              if ((d.flags & DEC_FLAG_SETS_FLAGS) != 0u) {
+                const uint32_t fl = emit_bin(b, d.kind == DEC_SUB_IMM ? OP_FLAG_SUB : OP_FLAG_ADD,
+                                             d.width, lhs, rhs, d.pc);
+                if (fl == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(kSlotFlags, fl)) return HEX_ERR_OOM;
+              }
+              const bool rd_is_sp = (d.rd == 31u) && ((d.flags & DEC_FLAG_USES_SP) != 0u) &&
+                                    ((d.flags & DEC_FLAG_SETS_FLAGS) == 0u);
+              if (d.rd < kNumGpRegs || rd_is_sp) {
+                const uint32_t res = emit_bin(b, d.kind == DEC_SUB_IMM ? OP_SUB : OP_ADD,
+                                              d.width, lhs, rhs, d.pc);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (rd_is_sp) {
+                  out->insts[res].reg_class = REG_CLASS_SP;
+                  if (!set_slot(kSlotSP, res)) return HEX_ERR_OOM;
+                } else {
+                  if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                  if (d.rd == 0u) any_x0_written = true;
+                }
+              }
+              break;
+            }
+
+            case DEC_ADD_EXT:
+            case DEC_SUB_EXT: {
+              const bool rn_is_sp = (d.rn == 31u) && ((d.flags & DEC_FLAG_USES_SP) != 0u);
+              const uint32_t lhs = read_gp(b, d.rn, d.width, d.pc, rn_is_sp);
+              uint32_t rhs = read_gp(b, d.rm, d.width, d.pc, false);
+              if (lhs == kNoVal || rhs == kNoVal) return HEX_ERR_OOM;
+              const uint32_t opt_lo = d.subop & 3u;
+              const bool is_signed_ext = (d.subop & 4u) != 0u;
+              const uint64_t ext_bits = (opt_lo == 0u) ? 8ULL : (opt_lo == 1u ? 16ULL : (opt_lo == 2u ? 32ULL : 64ULL));
+              if (ext_bits < static_cast<uint64_t>(d.width)) {
+                rhs = emit_un(b, is_signed_ext ? OP_SEXT : OP_ZEXT, d.width, rhs, ext_bits, d.pc);
+                if (rhs == kNoVal) return HEX_ERR_OOM;
+              }
+              if (d.aux > 0u) {
+                const uint32_t shc = make_const(b, d.width, d.aux, d.pc);
+                rhs = emit_bin(b, OP_SHL, d.width, rhs, shc, d.pc);
+                if (rhs == kNoVal) return HEX_ERR_OOM;
+              }
+              if ((d.flags & DEC_FLAG_SETS_FLAGS) != 0u) {
+                const uint32_t fl = emit_bin(b, d.kind == DEC_SUB_EXT ? OP_FLAG_SUB : OP_FLAG_ADD,
+                                             d.width, lhs, rhs, d.pc);
+                if (fl == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(kSlotFlags, fl)) return HEX_ERR_OOM;
+              }
+              const bool rd_is_sp = (d.rd == 31u) && ((d.flags & DEC_FLAG_USES_SP) != 0u) &&
+                                    ((d.flags & DEC_FLAG_SETS_FLAGS) == 0u);
+              if (d.rd < kNumGpRegs || rd_is_sp) {
+                const uint32_t res = emit_bin(b, d.kind == DEC_SUB_EXT ? OP_SUB : OP_ADD,
+                                              d.width, lhs, rhs, d.pc);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (rd_is_sp) {
+                  out->insts[res].reg_class = REG_CLASS_SP;
+                  if (!set_slot(kSlotSP, res)) return HEX_ERR_OOM;
+                } else {
+                  if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                  if (d.rd == 0u) any_x0_written = true;
+                }
+              }
+              break;
+            }
+
+            case DEC_ADD_REG:
+            case DEC_SUB_REG: {
+              const uint32_t lhs = read_gp(b, d.rn, d.width, d.pc, false);
+              const uint32_t rhs = emit_shifted(b, d.rm, d.width, d.subop, d.aux, d.pc);
+              if (lhs == kNoVal || rhs == kNoVal) return HEX_ERR_OOM;
+              if ((d.flags & DEC_FLAG_SETS_FLAGS) != 0u) {
+                const uint32_t fl = emit_bin(b, d.kind == DEC_SUB_REG ? OP_FLAG_SUB : OP_FLAG_ADD,
+                                             d.width, lhs, rhs, d.pc);
+                if (fl == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(kSlotFlags, fl)) return HEX_ERR_OOM;
+              }
+              if (d.rd < kNumGpRegs) {
+                const uint32_t res = (d.kind == DEC_SUB_REG && d.rn == 31u)
+                                         ? emit_un(b, OP_NEG, d.width, rhs, 0ULL, d.pc)
+                                         : emit_bin(b, d.kind == DEC_SUB_REG ? OP_SUB : OP_ADD,
+                                                    d.width, lhs, rhs, d.pc);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_MADD:
+            case DEC_MSUB: {
+              if (d.rd < kNumGpRegs) {
+                const uint32_t vn = read_gp(b, d.rn, d.width, d.pc, false);
+                const uint32_t vm = read_gp(b, d.rm, d.width, d.pc, false);
+                const uint32_t prod = emit_bin(b, OP_MUL, d.width, vn, vm, d.pc);
+                if (prod == kNoVal) return HEX_ERR_OOM;
+                uint32_t res = prod;
+                if (d.ra == 31u) {
+                  if (d.kind == DEC_MSUB) res = emit_un(b, OP_NEG, d.width, prod, 0ULL, d.pc);
+                } else {
+                  const uint32_t va = read_gp(b, d.ra, d.width, d.pc, false);
+                  res = emit_bin(b, d.kind == DEC_MSUB ? OP_SUB : OP_ADD, d.width, va, prod, d.pc);
+                }
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_UDIV:
+            case DEC_SDIV: {
+              if (d.rd < kNumGpRegs) {
+                const uint32_t vn = read_gp(b, d.rn, d.width, d.pc, false);
+                const uint32_t vm = read_gp(b, d.rm, d.width, d.pc, false);
+                const uint32_t res = emit_bin(b, d.kind == DEC_SDIV ? OP_SDIV : OP_UDIV,
+                                              d.width, vn, vm, d.pc);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_SHIFTV: {
+              if (d.rd < kNumGpRegs) {
+                const uint32_t vn = read_gp(b, d.rn, d.width, d.pc, false);
+                const uint32_t vm = read_gp(b, d.rm, d.width, d.pc, false);
+                const IrOp sop = (d.subop == 0u) ? OP_SHL : (d.subop == 1u ? OP_LSR : (d.subop == 2u ? OP_ASR : OP_ROR));
+                const uint32_t res = emit_bin(b, sop, d.width, vn, vm, d.pc);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_LOGIC_IMM: {
+              const uint32_t lhs = read_gp(b, d.rn, d.width, d.pc, false);
+              const uint32_t rhs = make_const(b, d.width, d.imm_u, d.pc);
+              if (lhs == kNoVal || rhs == kNoVal) return HEX_ERR_OOM;
+              if ((d.flags & DEC_FLAG_SETS_FLAGS) != 0u) {
+                const uint32_t fl = emit_bin(b, OP_FLAG_TST, d.width, lhs, rhs, d.pc);
+                if (fl == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(kSlotFlags, fl)) return HEX_ERR_OOM;
+              }
+              if (d.rd < kNumGpRegs) {
+                uint32_t res = kNoVal;
+                if (d.subop == 1u && d.rn == 31u) {
+                  res = rhs;
+                } else {
+                  const IrOp lop = (d.subop == 1u) ? OP_OR : (d.subop == 2u ? OP_XOR : OP_AND);
+                  res = emit_bin(b, lop, d.width, lhs, rhs, d.pc);
+                }
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_LOGIC_REG: {
+              const uint8_t opc = static_cast<uint8_t>((d.subop >> 2u) & 3u);
+              const uint8_t shift = static_cast<uint8_t>(d.subop & 3u);
+              const bool inv = (d.flags & DEC_FLAG_INVERT_RM) != 0u;
+              uint32_t rhs = emit_shifted(b, d.rm, d.width, shift, d.aux, d.pc);
+              if (rhs == kNoVal) return HEX_ERR_OOM;
+              if (inv) {
+                rhs = emit_un(b, OP_NOT, d.width, rhs, 0ULL, d.pc);
+                if (rhs == kNoVal) return HEX_ERR_OOM;
+              }
+              const uint32_t lhs = read_gp(b, d.rn, d.width, d.pc, false);
+              if (lhs == kNoVal) return HEX_ERR_OOM;
+              if ((d.flags & DEC_FLAG_SETS_FLAGS) != 0u) {
+                const uint32_t fl = emit_bin(b, OP_FLAG_TST, d.width, lhs, rhs, d.pc);
+                if (fl == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(kSlotFlags, fl)) return HEX_ERR_OOM;
+              }
+              if (d.rd < kNumGpRegs) {
+                uint32_t res = kNoVal;
+                if (opc == 1u && d.rn == 31u) {
+                  res = emit_un(b, OP_COPY, d.width, rhs, 0ULL, d.pc);
+                } else {
+                  const IrOp lop = (opc == 1u) ? OP_OR : (opc == 2u ? OP_XOR : OP_AND);
+                  res = emit_bin(b, lop, d.width, lhs, rhs, d.pc);
+                }
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_UBFM: {
+              if (d.rd < kNumGpRegs) {
+                const uint32_t vn = read_gp(b, d.rn, d.width, d.pc, false);
+                if (vn == kNoVal) return HEX_ERR_OOM;
+                const uint32_t immr = d.aux;
+                const uint32_t imms = d.aux2;
+                uint32_t res = kNoVal;
+                if (imms == static_cast<uint32_t>(d.width) - 1u) {
+                  const uint32_t sh = make_const(b, d.width, immr, d.pc);
+                  res = emit_bin(b, OP_LSR, d.width, vn, sh, d.pc);
+                } else if (imms + 1u == immr) {
+                  const uint32_t sh = make_const(b, d.width, static_cast<uint32_t>(d.width) - immr, d.pc);
+                  res = emit_bin(b, OP_SHL, d.width, vn, sh, d.pc);
+                } else if (imms >= immr) {
+                  const uint32_t bits = imms - immr + 1u;
+                  if (immr == 0u && (bits == 8u || bits == 16u)) {
+                    res = emit_un(b, OP_ZEXT, d.width, vn, bits, d.pc);
+                  } else {
+                    uint32_t cur = vn;
+                    if (immr != 0u) {
+                      const uint32_t sh = make_const(b, d.width, immr, d.pc);
+                      cur = emit_bin(b, OP_LSR, d.width, cur, sh, d.pc);
+                    }
+                    const uint64_t m = (bits == 64u) ? ~0ULL : ((1ULL << bits) - 1ULL);
+                    const uint32_t mc = make_const(b, d.width, m, d.pc);
+                    res = emit_bin(b, OP_AND, d.width, cur, mc, d.pc);
+                  }
+                } else {
+                  const uint32_t bits = imms + 1u;
+                  const uint64_t m = (bits == 64u) ? ~0ULL : ((1ULL << bits) - 1ULL);
+                  const uint32_t mc = make_const(b, d.width, m, d.pc);
+                  const uint32_t masked = emit_bin(b, OP_AND, d.width, vn, mc, d.pc);
+                  const uint32_t sh = make_const(b, d.width, static_cast<uint32_t>(d.width) - immr, d.pc);
+                  res = emit_bin(b, OP_SHL, d.width, masked, sh, d.pc);
+                }
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_SBFM: {
+              if (d.rd < kNumGpRegs) {
+                const uint32_t vn = read_gp(b, d.rn, d.width, d.pc, false);
+                if (vn == kNoVal) return HEX_ERR_OOM;
+                const uint32_t immr = d.aux;
+                const uint32_t imms = d.aux2;
+                uint32_t res = kNoVal;
+                if (imms == static_cast<uint32_t>(d.width) - 1u) {
+                  const uint32_t sh = make_const(b, d.width, immr, d.pc);
+                  res = emit_bin(b, OP_ASR, d.width, vn, sh, d.pc);
+                } else if (imms >= immr) {
+                  const uint32_t bits = imms - immr + 1u;
+                  if (immr == 0u && (bits == 8u || bits == 16u || (d.width == 64u && bits == 32u))) {
+                    res = emit_un(b, OP_SEXT, d.width, vn, bits, d.pc);
+                  } else {
+                    const uint32_t shl_amt = static_cast<uint32_t>(d.width) - 1u - imms;
+                    const uint32_t asr_amt = static_cast<uint32_t>(d.width) - bits;
+                    uint32_t cur = vn;
+                    if (shl_amt != 0u) {
+                      const uint32_t c1 = make_const(b, d.width, shl_amt, d.pc);
+                      cur = emit_bin(b, OP_SHL, d.width, cur, c1, d.pc);
+                    }
+                    const uint32_t c2 = make_const(b, d.width, asr_amt, d.pc);
+                    res = emit_bin(b, OP_ASR, d.width, cur, c2, d.pc);
+                  }
+                } else {
+                  const uint32_t bits = imms + 1u;
+                  const uint32_t shl1 = static_cast<uint32_t>(d.width) - bits;
+                  const uint32_t c1 = make_const(b, d.width, shl1, d.pc);
+                  const uint32_t t1 = emit_bin(b, OP_SHL, d.width, vn, c1, d.pc);
+                  const uint32_t t2 = emit_bin(b, OP_ASR, d.width, t1, c1, d.pc);
+                  const uint32_t c2 = make_const(b, d.width, static_cast<uint32_t>(d.width) - immr, d.pc);
+                  res = emit_bin(b, OP_SHL, d.width, t2, c2, d.pc);
+                }
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_BFM: {
+              if (d.rd < kNumGpRegs) {
+                const uint32_t vdst = read_gp(b, d.rd, d.width, d.pc, false);
+                const uint32_t vsrc = read_gp(b, d.rn, d.width, d.pc, false);
+                IrInst ins = make_base_inst(OP_BFM, d.width, b, d.pc);
+                ins.reg_class = REG_CLASS_GP;
+                ins.src0 = vdst;
+                ins.src1 = vsrc;
+                ins.imm = (static_cast<uint64_t>(d.aux) << 8u) | static_cast<uint64_t>(d.aux2);
+                const uint32_t res = add_inst(*out, ins);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_EXTR: {
+              if (d.rd < kNumGpRegs) {
+                const uint32_t vn = read_gp(b, d.rn, d.width, d.pc, false);
+                const uint32_t vm = read_gp(b, d.rm, d.width, d.pc, false);
+                uint32_t res = kNoVal;
+                if (d.rn == d.rm) {
+                  const uint32_t sh = make_const(b, d.width, d.aux, d.pc);
+                  res = emit_bin(b, OP_ROR, d.width, vn, sh, d.pc);
+                } else {
+                  IrInst ins = make_base_inst(OP_EXTR, d.width, b, d.pc);
+                  ins.reg_class = REG_CLASS_GP;
+                  ins.src0 = vn;
+                  ins.src1 = vm;
+                  ins.imm = d.aux;
+                  res = add_inst(*out, ins);
+                }
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_BITOP: {
+              if (d.rd < kNumGpRegs) {
+                const uint32_t vn = read_gp(b, d.rn, d.width, d.pc, false);
+                IrOp bop = OP_CLZ;
+                if (d.subop == BITOP_RBIT) bop = OP_RBIT;
+                else if (d.subop == BITOP_REV || d.subop == BITOP_REV16 || d.subop == BITOP_REV32) bop = OP_REV;
+                else bop = OP_CLZ;
+                IrInst ins = make_base_inst(bop, d.width, b, d.pc);
+                ins.reg_class = REG_CLASS_GP;
+                ins.subop = d.subop;
+                ins.src0 = vn;
+                const uint32_t res = add_inst(*out, ins);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_COND_SEL: {
+              if (d.rd < kNumGpRegs) {
+                const uint32_t fl = cur_val[kSlotFlags];
+                const uint32_t tval = read_gp(b, d.rn, d.width, d.pc, false);
+                uint32_t fval = read_gp(b, d.rm, d.width, d.pc, false);
+                if (fl == kNoVal || tval == kNoVal || fval == kNoVal) return HEX_ERR_OOM;
+                if (d.subop == 1u) {
+                  const uint32_t one = make_const(b, d.width, 1ULL, d.pc);
+                  fval = emit_bin(b, OP_ADD, d.width, fval, one, d.pc);
+                } else if (d.subop == 2u) {
+                  fval = emit_un(b, OP_NOT, d.width, fval, 0ULL, d.pc);
+                } else if (d.subop == 3u) {
+                  fval = emit_un(b, OP_NEG, d.width, fval, 0ULL, d.pc);
+                }
+                if (fval == kNoVal) return HEX_ERR_OOM;
+                IrInst sel = make_base_inst(OP_SELECT, d.width, b, d.pc);
+                sel.reg_class = REG_CLASS_GP;
+                sel.subop = d.aux;
+                sel.src0 = fl;
+                sel.src1 = tval;
+                sel.src2 = fval;
+                const uint32_t res = add_inst(*out, sel);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_ADR:
+            case DEC_ADRP: {
+              if (d.rd < kNumGpRegs) {
+                IrInst ag = make_base_inst(OP_ADDR_GLOBAL, 64u, b, d.pc);
+                ag.reg_class = REG_CLASS_GP;
+                ag.subop = (d.kind == DEC_ADRP) ? 1u : 0u;
+                ag.imm = d.target_addr;
+                const uint32_t res = add_inst(*out, ag);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_LDR_LIT: {
+              IrInst ag = make_base_inst(OP_ADDR_GLOBAL, 64u, b, d.pc);
+              ag.reg_class = REG_CLASS_GP;
+              ag.imm = d.target_addr;
+              const uint32_t addr = add_inst(*out, ag);
+              if (addr == kNoVal) return HEX_ERR_OOM;
+
+              IrInst ld = make_base_inst(OP_MEM_LOAD, d.width, b, d.pc);
+              ld.src0 = addr;
+              ld.mem_token = cur_val[kSlotMemToken];
+              ld.mem_bytes = d.aux;
+              ld.mem_flags = mem_flags_from_dec(d);
+              if ((d.flags & DEC_FLAG_FP_SIMD) != 0u) {
+                ld.reg_class = REG_CLASS_VEC;
+                ld.vec_subview = d.vec_subview;
+                const uint32_t res = add_inst(*out, ld);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              } else if (d.rd < kNumGpRegs) {
+                ld.reg_class = REG_CLASS_GP;
+                const uint32_t res = add_inst(*out, ld);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_MEM_LOAD: {
+              uint32_t wb_base = kNoVal;
+              const uint32_t addr = compute_mem_addr(b, d, &wb_base);
+              if (addr == kNoVal) return HEX_ERR_OOM;
+
+              IrInst ld = make_base_inst(OP_MEM_LOAD, d.width, b, d.pc);
+              ld.src0 = addr;
+              ld.mem_token = cur_val[kSlotMemToken];
+              ld.mem_bytes = d.aux;
+              ld.mem_flags = mem_flags_from_dec(d);
+              const bool is_vec = (d.flags & DEC_FLAG_FP_SIMD) != 0u;
+              ld.reg_class = is_vec ? REG_CLASS_VEC : REG_CLASS_GP;
+              ld.vec_subview = d.vec_subview;
+              const uint32_t res = add_inst(*out, ld);
+              if (res == kNoVal) return HEX_ERR_OOM;
+
+              if (wb_base != kNoVal) {
+                if (d.rn == 31u) {
+                  out->insts[wb_base].reg_class = REG_CLASS_SP;
+                  if (!set_slot(kSlotSP, wb_base)) return HEX_ERR_OOM;
+                } else if (d.rn < kNumGpRegs) {
+                  if (!set_slot(reg_slot_gp(d.rn), wb_base)) return HEX_ERR_OOM;
+                }
+              }
+              if (is_vec) {
+                if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              } else if (d.rd < kNumGpRegs) {
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_MEM_STORE: {
+              uint32_t wb_base = kNoVal;
+              const uint32_t addr = compute_mem_addr(b, d, &wb_base);
+              if (addr == kNoVal) return HEX_ERR_OOM;
+              const bool is_vec = (d.flags & DEC_FLAG_FP_SIMD) != 0u;
+              const uint32_t val = is_vec ? read_vec(d.rd) : read_gp(b, d.rd, d.width, d.pc, false);
+              if (val == kNoVal) return HEX_ERR_OOM;
+
+              IrInst st = make_base_inst(OP_MEM_STORE, d.width, b, d.pc);
+              st.src0 = addr;
+              st.src1 = val;
+              st.mem_token = cur_val[kSlotMemToken];
+              st.mem_bytes = d.aux;
+              st.mem_flags = mem_flags_from_dec(d);
+              st.reg_class = REG_CLASS_MEM;
+              st.vec_subview = d.vec_subview;
+              const uint32_t sid = add_inst(*out, st);
+              if (sid == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(kSlotMemToken, sid)) return HEX_ERR_OOM;
+
+              if (wb_base != kNoVal) {
+                if (d.rn == 31u) {
+                  out->insts[wb_base].reg_class = REG_CLASS_SP;
+                  if (!set_slot(kSlotSP, wb_base)) return HEX_ERR_OOM;
+                } else if (d.rn < kNumGpRegs) {
+                  if (!set_slot(reg_slot_gp(d.rn), wb_base)) return HEX_ERR_OOM;
+                }
+              }
+              break;
+            }
+
+            case DEC_LDP: {
+              uint32_t wb_base = kNoVal;
+              const uint32_t addr0 = compute_mem_addr(b, d, &wb_base);
+              if (addr0 == kNoVal) return HEX_ERR_OOM;
+              const uint32_t off1 = make_const(b, 64u, d.aux, d.pc);
+              const uint32_t addr1 = emit_bin(b, OP_ADD, 64u, addr0, off1, d.pc);
+              if (addr1 == kNoVal) return HEX_ERR_OOM;
+
+              const bool is_vec = (d.flags & DEC_FLAG_FP_SIMD) != 0u;
+              const uint32_t mtok = cur_val[kSlotMemToken];
+              const uint8_t mf = mem_flags_from_dec(d);
+
+              IrInst ld0 = make_base_inst(OP_MEM_LOAD, d.width, b, d.pc);
+              ld0.src0 = addr0;
+              ld0.mem_token = mtok;
+              ld0.mem_bytes = d.aux;
+              ld0.mem_flags = mf;
+              ld0.reg_class = is_vec ? REG_CLASS_VEC : REG_CLASS_GP;
+              ld0.vec_subview = d.vec_subview;
+              const uint32_t v0 = add_inst(*out, ld0);
+
+              IrInst ld1 = make_base_inst(OP_MEM_LOAD, d.width, b, d.pc);
+              ld1.src0 = addr1;
+              ld1.mem_token = mtok;
+              ld1.mem_bytes = d.aux;
+              ld1.mem_flags = mf;
+              ld1.reg_class = is_vec ? REG_CLASS_VEC : REG_CLASS_GP;
+              ld1.vec_subview = d.vec_subview;
+              const uint32_t v1 = add_inst(*out, ld1);
+              if (v0 == kNoVal || v1 == kNoVal) return HEX_ERR_OOM;
+
+              if (wb_base != kNoVal) {
+                if (d.rn == 31u) {
+                  out->insts[wb_base].reg_class = REG_CLASS_SP;
+                  if (!set_slot(kSlotSP, wb_base)) return HEX_ERR_OOM;
+                } else if (d.rn < kNumGpRegs) {
+                  if (!set_slot(reg_slot_gp(d.rn), wb_base)) return HEX_ERR_OOM;
+                }
+              }
+              if (is_vec) {
+                if (!set_slot(reg_slot_vec(d.rd), v0)) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rm), v1)) return HEX_ERR_OOM;
+              } else {
+                if (d.rd < kNumGpRegs) {
+                  if (!set_slot(reg_slot_gp(d.rd), v0)) return HEX_ERR_OOM;
+                  if (d.rd == 0u) any_x0_written = true;
+                }
+                if (d.rm < kNumGpRegs) {
+                  if (!set_slot(reg_slot_gp(d.rm), v1)) return HEX_ERR_OOM;
+                  if (d.rm == 0u) any_x0_written = true;
+                }
+              }
+              break;
+            }
+
+            case DEC_STP: {
+              uint32_t wb_base = kNoVal;
+              const uint32_t addr0 = compute_mem_addr(b, d, &wb_base);
+              if (addr0 == kNoVal) return HEX_ERR_OOM;
+              const uint32_t off1 = make_const(b, 64u, d.aux, d.pc);
+              const uint32_t addr1 = emit_bin(b, OP_ADD, 64u, addr0, off1, d.pc);
+              if (addr1 == kNoVal) return HEX_ERR_OOM;
+
+              const bool is_vec = (d.flags & DEC_FLAG_FP_SIMD) != 0u;
+              const uint32_t val0 = is_vec ? read_vec(d.rd) : read_gp(b, d.rd, d.width, d.pc, false);
+              const uint32_t val1 = is_vec ? read_vec(d.rm) : read_gp(b, d.rm, d.width, d.pc, false);
+              if (val0 == kNoVal || val1 == kNoVal) return HEX_ERR_OOM;
+              const uint8_t mf = mem_flags_from_dec(d);
+
+              IrInst st0 = make_base_inst(OP_MEM_STORE, d.width, b, d.pc);
+              st0.src0 = addr0;
+              st0.src1 = val0;
+              st0.mem_token = cur_val[kSlotMemToken];
+              st0.mem_bytes = d.aux;
+              st0.mem_flags = mf;
+              st0.reg_class = REG_CLASS_MEM;
+              st0.vec_subview = d.vec_subview;
+              const uint32_t s0 = add_inst(*out, st0);
+              if (s0 == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(kSlotMemToken, s0)) return HEX_ERR_OOM;
+
+              IrInst st1 = make_base_inst(OP_MEM_STORE, d.width, b, d.pc);
+              st1.src0 = addr1;
+              st1.src1 = val1;
+              st1.mem_token = s0;
+              st1.mem_bytes = d.aux;
+              st1.mem_flags = mf;
+              st1.reg_class = REG_CLASS_MEM;
+              st1.vec_subview = d.vec_subview;
+              const uint32_t s1 = add_inst(*out, st1);
+              if (s1 == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(kSlotMemToken, s1)) return HEX_ERR_OOM;
+
+              if (wb_base != kNoVal) {
+                if (d.rn == 31u) {
+                  out->insts[wb_base].reg_class = REG_CLASS_SP;
+                  if (!set_slot(kSlotSP, wb_base)) return HEX_ERR_OOM;
+                } else if (d.rn < kNumGpRegs) {
+                  if (!set_slot(reg_slot_gp(d.rn), wb_base)) return HEX_ERR_OOM;
+                }
+              }
+              break;
+            }
+
+            case DEC_BL: {
+              IrInst call = make_base_inst(OP_CALL, 64u, b, d.pc);
+              call.reg_class = REG_CLASS_GP;
+              call.imm = d.target_addr;
+              call.mem_token = cur_val[kSlotMemToken];
+              call.src0 = cur_val[reg_slot_gp(0u)];
+              call.src1 = cur_val[reg_slot_gp(1u)];
+              call.src2 = cur_val[reg_slot_gp(2u)];
+              const uint32_t cid = add_inst(*out, call);
+              if (cid == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_gp(0u), cid)) return HEX_ERR_OOM;
+              if (!set_slot(kSlotMemToken, cid)) return HEX_ERR_OOM;
+              any_x0_written = true;
+              break;
+            }
+
+            case DEC_BLR: {
+              const uint32_t tgt = read_gp(b, d.rn, 64u, d.pc, false);
+              if (tgt == kNoVal) return HEX_ERR_OOM;
+              IrInst call = make_base_inst(OP_ICALL, 64u, b, d.pc);
+              call.reg_class = REG_CLASS_GP;
+              call.src0 = tgt;
+              call.src1 = cur_val[reg_slot_gp(0u)];
+              call.src2 = cur_val[reg_slot_gp(1u)];
+              call.mem_token = cur_val[kSlotMemToken];
+              const uint32_t cid = add_inst(*out, call);
+              if (cid == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_gp(0u), cid)) return HEX_ERR_OOM;
+              if (!set_slot(kSlotMemToken, cid)) return HEX_ERR_OOM;
+              any_x0_written = true;
+              break;
+            }
+
+            case DEC_B_TAIL: {
+              IrInst tc = make_base_inst(OP_TAILCALL, 64u, b, d.pc);
+              tc.reg_class = REG_CLASS_GP;
+              tc.imm = d.target_addr;
+              tc.src0 = cur_val[reg_slot_gp(0u)];
+              tc.src1 = cur_val[reg_slot_gp(1u)];
+              tc.mem_token = cur_val[kSlotMemToken];
+              const uint32_t tid = add_inst(*out, tc);
+              if (tid == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(kSlotMemToken, tid)) return HEX_ERR_OOM;
+              last_term_inst = tid;
+              break;
+            }
+
+            case DEC_BR: {
+              const uint32_t tgt = read_gp(b, d.rn, 64u, d.pc, false);
+              if (tgt == kNoVal) return HEX_ERR_OOM;
+              const SsaSwitchHint* sh = find_switch_hint(opts, i);
+              if (sh && sh->target_idxs && sh->target_count > 0u) {
+                if (out->num_phi_args + sh->target_count > out->phi_arg_cap) return HEX_ERR_OOM;
+                IrInst sw = make_base_inst(OP_SWITCH, 64u, b, d.pc);
+                sw.reg_class = REG_CLASS_GP;
+                sw.src0 = tgt;
+                sw.phi_off = out->num_phi_args;
+                sw.phi_cnt = static_cast<uint16_t>(sh->target_count);
+                for (uint32_t k = 0u; k < sh->target_count; ++k) {
+                  const uint32_t tblk = (sh->target_idxs[k] < word_count) ? out->insn_to_blk[sh->target_idxs[k]] : kNoVal;
+                  out->phi_args[out->num_phi_args++] = PhiArg{k, tblk};
+                }
+                const uint32_t swid = add_inst(*out, sw);
+                if (swid == kNoVal) return HEX_ERR_OOM;
+                last_term_inst = swid;
+              } else {
+                IrInst tc = make_base_inst(OP_TAILCALL, 64u, b, d.pc);
+                tc.reg_class = REG_CLASS_GP;
+                tc.subop = 1u;  // indirect tailcall
+                tc.src0 = tgt;
+                tc.src1 = cur_val[reg_slot_gp(0u)];
+                tc.mem_token = cur_val[kSlotMemToken];
+                const uint32_t tid = add_inst(*out, tc);
+                if (tid == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(kSlotMemToken, tid)) return HEX_ERR_OOM;
+                last_term_inst = tid;
+              }
+              break;
+            }
+
+            case DEC_ATOMIC_LDXR: {
+              const uint32_t addr = read_gp(b, d.rn, 64u, d.pc, true);
+              if (addr == kNoVal) return HEX_ERR_OOM;
+              IrInst at = make_base_inst(OP_ATOMIC_LOAD, d.width, b, d.pc);
+              at.reg_class = REG_CLASS_GP;
+              at.subop = d.subop;
+              at.src0 = addr;
+              at.mem_token = cur_val[kSlotMemToken];
+              at.mem_bytes = d.aux;
+              at.mem_flags = mem_flags_from_dec(d);
+              const uint32_t aid = add_inst(*out, at);
+              if (aid == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(kSlotMemToken, aid)) return HEX_ERR_OOM;
+              if (d.rd < kNumGpRegs) {
+                if (!set_slot(reg_slot_gp(d.rd), aid)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              if ((d.subop == ATOMIC_LDXP || d.subop == ATOMIC_LDAXP) && d.rm < kNumGpRegs) {
+                IrInst at2 = make_base_inst(OP_ATOMIC_LOAD, d.width, b, d.pc);
+                at2.reg_class = REG_CLASS_GP;
+                at2.subop = d.subop;
+                at2.src0 = addr;
+                at2.imm = d.aux;
+                at2.mem_token = aid;
+                at2.mem_bytes = d.aux;
+                at2.mem_flags = mem_flags_from_dec(d);
+                const uint32_t aid2 = add_inst(*out, at2);
+                if (aid2 == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(kSlotMemToken, aid2)) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rm), aid2)) return HEX_ERR_OOM;
+                if (d.rm == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_ATOMIC_STXR: {
+              const uint32_t addr = read_gp(b, d.rn, 64u, d.pc, true);
+              const uint32_t val0 = read_gp(b, d.rd, d.width, d.pc, false);
+              const bool is_pair = (d.subop == ATOMIC_STXP || d.subop == ATOMIC_STLXP);
+              const uint32_t val1 = is_pair ? read_gp(b, d.rm, d.width, d.pc, false) : kNoVal;
+              if (addr == kNoVal || val0 == kNoVal || (is_pair && val1 == kNoVal)) return HEX_ERR_OOM;
+              IrInst at = make_base_inst(OP_ATOMIC_STORE, d.width, b, d.pc);
+              at.reg_class = REG_CLASS_MEM;
+              at.subop = d.subop;
+              at.src0 = addr;
+              at.src1 = val0;
+              at.src2 = val1;
+              at.mem_token = cur_val[kSlotMemToken];
+              at.mem_bytes = d.aux;
+              at.mem_flags = mem_flags_from_dec(d);
+              const uint32_t aid = add_inst(*out, at);
+              if (aid == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(kSlotMemToken, aid)) return HEX_ERR_OOM;
+              if (d.subop != ATOMIC_STLR && d.ra < kNumGpRegs) {
+                if (!set_slot(reg_slot_gp(d.ra), aid)) return HEX_ERR_OOM;
+                if (d.ra == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_ATOMIC_RMW:
+            case DEC_ATOMIC_SWP: {
+              const uint32_t addr = read_gp(b, d.rn, 64u, d.pc, true);
+              const uint32_t operand = read_gp(b, d.ra, d.width, d.pc, false);
+              if (addr == kNoVal || operand == kNoVal) return HEX_ERR_OOM;
+              IrInst at = make_base_inst(OP_ATOMIC_RMW, d.width, b, d.pc);
+              at.reg_class = REG_CLASS_GP;
+              at.subop = d.subop;
+              at.src0 = addr;
+              at.src1 = operand;
+              at.mem_token = cur_val[kSlotMemToken];
+              at.mem_bytes = d.aux;
+              at.mem_flags = mem_flags_from_dec(d);
+              const uint32_t aid = add_inst(*out, at);
+              if (aid == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(kSlotMemToken, aid)) return HEX_ERR_OOM;
+              if (d.rd < kNumGpRegs) {
+                if (!set_slot(reg_slot_gp(d.rd), aid)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_ATOMIC_CAS: {
+              const uint32_t addr = read_gp(b, d.rn, 64u, d.pc, true);
+              const uint32_t cmp_val = read_gp(b, d.ra, d.width, d.pc, false);
+              const uint32_t new_val = read_gp(b, d.rd, d.width, d.pc, false);
+              if (addr == kNoVal || cmp_val == kNoVal || new_val == kNoVal) return HEX_ERR_OOM;
+              IrInst at = make_base_inst(OP_ATOMIC_CAS, d.width, b, d.pc);
+              at.reg_class = REG_CLASS_GP;
+              at.subop = d.subop;
+              at.src0 = addr;
+              at.src1 = cmp_val;
+              at.src2 = new_val;
+              at.mem_token = cur_val[kSlotMemToken];
+              at.mem_bytes = d.aux;
+              at.mem_flags = mem_flags_from_dec(d);
+              const uint32_t aid = add_inst(*out, at);
+              if (aid == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(kSlotMemToken, aid)) return HEX_ERR_OOM;
+              if (d.ra < kNumGpRegs) {
+                if (!set_slot(reg_slot_gp(d.ra), aid)) return HEX_ERR_OOM;
+                if (d.ra == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_FP_BINOP: {
+              const IrOp fop = (d.subop == FP_MUL) ? OP_FP_MUL
+                             : (d.subop == FP_DIV) ? OP_FP_DIV
+                             : (d.subop == FP_ADD) ? OP_FP_ADD : OP_FP_SUB;
+              IrInst ins = make_base_inst(fop, d.width, b, d.pc);
+              ins.reg_class = REG_CLASS_VEC;
+              ins.vec_subview = d.vec_subview;
+              ins.src0 = read_vec(d.rn);
+              ins.src1 = read_vec(d.rm);
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_FP_MADD: {
+              const IrOp fop = (d.subop == FP_MADD || d.subop == FP_NMADD) ? OP_FP_MADD : OP_FP_MSUB;
+              IrInst ins = make_base_inst(fop, d.width, b, d.pc);
+              ins.reg_class = REG_CLASS_VEC;
+              ins.vec_subview = d.vec_subview;
+              ins.subop = d.subop;
+              ins.src0 = read_vec(d.rn);
+              ins.src1 = read_vec(d.rm);
+              ins.src2 = read_vec(d.ra);
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_FP_UNOP: {
+              const IrOp fop = (d.subop == FP_ABS) ? OP_FP_ABS
+                             : (d.subop == FP_NEG) ? OP_FP_NEG : OP_FP_SQRT;
+              IrInst ins = make_base_inst(fop, d.width, b, d.pc);
+              ins.reg_class = REG_CLASS_VEC;
+              ins.vec_subview = d.vec_subview;
+              ins.src0 = read_vec(d.rn);
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_FP_CVT: {
+              IrInst ins = make_base_inst(OP_FP_CVT, d.width, b, d.pc);
+              ins.reg_class = REG_CLASS_VEC;
+              ins.vec_subview = d.vec_subview;
+              ins.subop = d.aux2;  // src_subview
+              ins.imm = d.aux;     // src_bits
+              ins.src0 = read_vec(d.rn);
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_FP_CVT_INT: {
+              const bool to_fp = (d.subop == FP_SCVTF || d.subop == FP_UCVTF);
+              const IrOp fop = (d.subop == FP_SCVTF) ? OP_FP_SCVTF
+                             : (d.subop == FP_UCVTF) ? OP_FP_UCVTF
+                             : (d.subop == FP_FCVTZS) ? OP_FP_FCVTZS : OP_FP_FCVTZU;
+              IrInst ins = make_base_inst(fop, d.width, b, d.pc);
+              ins.vec_subview = d.vec_subview;
+              ins.imm = d.aux;
+              if (to_fp) {
+                ins.reg_class = REG_CLASS_VEC;
+                ins.src0 = read_gp(b, d.rn, d.aux, d.pc, false);
+                if (ins.src0 == kNoVal) return HEX_ERR_OOM;
+                const uint32_t res = add_inst(*out, ins);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              } else {
+                ins.reg_class = REG_CLASS_GP;
+                ins.src0 = read_vec(d.rn);
+                if (d.rd < kNumGpRegs) {
+                  const uint32_t res = add_inst(*out, ins);
+                  if (res == kNoVal) return HEX_ERR_OOM;
+                  if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                  if (d.rd == 0u) any_x0_written = true;
+                }
+              }
+              break;
+            }
+
+            case DEC_FP_MOV: {
+              IrInst ins = make_base_inst(OP_FP_MOV, d.width, b, d.pc);
+              ins.subop = d.subop;
+              ins.vec_subview = d.vec_subview;
+              if (d.subop == FP_MOV_IMM) {
+                ins.reg_class = REG_CLASS_VEC;
+                ins.imm = d.imm_u;  // exact IEEE-754 bit pattern (no host float!)
+                const uint32_t res = add_inst(*out, ins);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              } else if (d.subop == FP_MOV_REG) {
+                ins.reg_class = REG_CLASS_VEC;
+                ins.src0 = read_vec(d.rn);
+                const uint32_t res = add_inst(*out, ins);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              } else if (d.subop == FP_MOV_FROM_GP) {
+                ins.reg_class = REG_CLASS_VEC;
+                ins.src0 = read_gp(b, d.rn, d.aux, d.pc, false);
+                if (ins.src0 == kNoVal) return HEX_ERR_OOM;
+                const uint32_t res = add_inst(*out, ins);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              } else {
+                // FP_MOV_TO_GP
+                ins.reg_class = REG_CLASS_GP;
+                ins.src0 = read_vec(d.rn);
+                if (d.rd < kNumGpRegs) {
+                  const uint32_t res = add_inst(*out, ins);
+                  if (res == kNoVal) return HEX_ERR_OOM;
+                  if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                  if (d.rd == 0u) any_x0_written = true;
+                }
+              }
+              break;
+            }
+
+            case DEC_FP_CMP: {
+              IrInst ins = make_base_inst(OP_FP_CMP, d.width, b, d.pc);
+              ins.reg_class = REG_CLASS_FLAGS;
+              ins.vec_subview = d.vec_subview;
+              ins.subop = d.subop;
+              ins.src0 = read_vec(d.rn);
+              ins.src1 = ((d.subop & 1u) != 0u) ? kNoVal : read_vec(d.rm);
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(kSlotFlags, res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_FP_CSEL: {
+              IrInst ins = make_base_inst(OP_FP_SELECT, d.width, b, d.pc);
+              ins.reg_class = REG_CLASS_VEC;
+              ins.vec_subview = d.vec_subview;
+              ins.subop = d.subop;  // cond
+              ins.src0 = cur_val[kSlotFlags];
+              ins.src1 = read_vec(d.rn);
+              ins.src2 = read_vec(d.rm);
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_SIMD_BINOP: {
+              IrInst ins = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+              ins.reg_class = REG_CLASS_VEC;
+              ins.vec_subview = d.vec_subview;
+              ins.vec_arrangement = d.vec_arrangement;
+              ins.subop = d.subop;  // IR_NEON_ADD..IR_NEON_FMUL
+              ins.src0 = read_vec(d.rn);
+              ins.src1 = read_vec(d.rm);
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_SIMD_DUP: {
+              IrInst ins = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+              ins.reg_class = REG_CLASS_VEC;
+              ins.vec_subview = d.vec_subview;
+              ins.vec_arrangement = d.vec_arrangement;
+              ins.subop = (d.subop == SIMD_DUP_GEN) ? IR_NEON_DUP_GEN : IR_NEON_DUP_ELEM;
+              ins.imm = d.aux;  // lane
+              ins.src0 = (d.subop == SIMD_DUP_GEN) ? read_gp(b, d.rn, 64u, d.pc, false) : read_vec(d.rn);
+              if (ins.src0 == kNoVal) return HEX_ERR_OOM;
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_SIMD_MOVI: {
+              IrInst ins = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+              ins.reg_class = REG_CLASS_VEC;
+              ins.vec_subview = d.vec_subview;
+              ins.vec_arrangement = d.vec_arrangement;
+              ins.subop = IR_NEON_MOVI;
+              ins.imm = d.imm_u;
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_MRS: {
+              IrInst ins = make_base_inst(OP_SYS_INTRINSIC, 64u, b, d.pc);
+              ins.reg_class = REG_CLASS_GP;
+              ins.subop = IR_SYS_MRS;
+              ins.imm = d.imm_u;
+              ins.mem_token = cur_val[kSlotMemToken];
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (d.rd < kNumGpRegs) {
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_MSR: {
+              const uint32_t val = read_gp(b, d.rd, 64u, d.pc, false);
+              if (val == kNoVal) return HEX_ERR_OOM;
+              IrInst ins = make_base_inst(OP_SYS_INTRINSIC, 64u, b, d.pc);
+              ins.reg_class = REG_CLASS_MEM;
+              ins.subop = IR_SYS_MSR;
+              ins.src0 = val;
+              ins.imm = d.imm_u;
+              ins.mem_token = cur_val[kSlotMemToken];
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(kSlotMemToken, res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_PAC: {
+              if (d.subop == PAC_PACIASP || d.subop == PAC_AUTIASP ||
+                  d.subop == PAC_PACIBSP || d.subop == PAC_AUTIBSP ||
+                  d.subop == PAC_XPACLRI) {
+                IrInst ins = make_base_inst(OP_PAC_INTRINSIC, 64u, b, d.pc);
+                ins.reg_class = REG_CLASS_GP;
+                ins.subop = d.subop;
+                ins.src0 = cur_val[reg_slot_gp(30u)];
+                ins.src1 = cur_val[kSlotSP];
+                const uint32_t res = add_inst(*out, ins);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(30u), res)) return HEX_ERR_OOM;
+              } else if (d.subop == PAC_XPACI || d.subop == PAC_XPACD) {
+                if (d.rd < kNumGpRegs) {
+                  IrInst ins = make_base_inst(OP_PAC_INTRINSIC, 64u, b, d.pc);
+                  ins.reg_class = REG_CLASS_GP;
+                  ins.subop = d.subop;
+                  ins.src0 = read_gp(b, d.rd, 64u, d.pc, false);
+                  const uint32_t res = add_inst(*out, ins);
+                  if (res == kNoVal) return HEX_ERR_OOM;
+                  if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                  if (d.rd == 0u) any_x0_written = true;
+                }
+              } else if (d.subop == PAC_RETAA || d.subop == PAC_RETAB) {
+                IrInst ins = make_base_inst(OP_PAC_INTRINSIC, 64u, b, d.pc);
+                ins.reg_class = REG_CLASS_GP;
+                ins.subop = d.subop;
+                ins.src0 = cur_val[reg_slot_gp(30u)];
+                ins.src1 = cur_val[kSlotSP];
+                const uint32_t res = add_inst(*out, ins);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(30u), res)) return HEX_ERR_OOM;
+              } else if (is_pac_call(d)) {
+                IrInst pac = make_base_inst(OP_PAC_INTRINSIC, 64u, b, d.pc);
+                pac.reg_class = REG_CLASS_GP;
+                pac.subop = d.subop;
+                pac.src0 = read_gp(b, d.rn, 64u, d.pc, false);
+                if (d.subop != PAC_BLRAAZ) {
+                  pac.src1 = read_gp(b, d.rm, 64u, d.pc, true);
+                }
+                const uint32_t pid = add_inst(*out, pac);
+                if (pid == kNoVal) return HEX_ERR_OOM;
+
+                IrInst call = make_base_inst(OP_ICALL, 64u, b, d.pc);
+                call.reg_class = REG_CLASS_GP;
+                call.src0 = pid;
+                call.src1 = cur_val[reg_slot_gp(0u)];
+                call.mem_token = cur_val[kSlotMemToken];
+                const uint32_t cid = add_inst(*out, call);
+                if (cid == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(0u), cid)) return HEX_ERR_OOM;
+                if (!set_slot(kSlotMemToken, cid)) return HEX_ERR_OOM;
+                any_x0_written = true;
+              } else {
+                // PAC_BRAA / PAC_BRAB / PAC_BRAAZ (authenticated tailcall)
+                IrInst pac = make_base_inst(OP_PAC_INTRINSIC, 64u, b, d.pc);
+                pac.reg_class = REG_CLASS_GP;
+                pac.subop = d.subop;
+                pac.src0 = read_gp(b, d.rn, 64u, d.pc, false);
+                if (d.subop != PAC_BRAAZ) {
+                  pac.src1 = read_gp(b, d.rm, 64u, d.pc, true);
+                }
+                const uint32_t pid = add_inst(*out, pac);
+                if (pid == kNoVal) return HEX_ERR_OOM;
+
+                IrInst tc = make_base_inst(OP_TAILCALL, 64u, b, d.pc);
+                tc.reg_class = REG_CLASS_GP;
+                tc.subop = 1u;
+                tc.src0 = pid;
+                tc.src1 = cur_val[reg_slot_gp(0u)];
+                tc.mem_token = cur_val[kSlotMemToken];
+                const uint32_t tid = add_inst(*out, tc);
+                if (tid == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(kSlotMemToken, tid)) return HEX_ERR_OOM;
+                last_term_inst = tid;
+              }
+              break;
+            }
+
+            case DEC_TRAP: {
+              IrInst tr = make_base_inst(OP_TRAP, 32u, b, d.pc);
+              tr.subop = d.subop;
+              tr.imm = d.imm_u;
+              tr.mem_token = cur_val[kSlotMemToken];
+              const uint32_t tid = add_inst(*out, tr);
+              if (tid == kNoVal) return HEX_ERR_OOM;
+              last_term_inst = tid;
+              break;
+            }
+
+            default:
+              return HEX_ERR_UNSUPPORTED;
+          }
+          if (oom_hit) return HEX_ERR_OOM;
+        }
+
+        // Build block terminator
+        const uint32_t last_idx = out->blk_end[b] - 1u;
+        const DecInsn& last = out->dec[last_idx];
+        BlockTerm& tm = out->terms[b];
+        tm.pc = last.pc;
+        tm.succ_true = -1;
+        tm.succ_false = -1;
+        tm.val = kNoVal;
+
+        if (last.kind == DEC_B) {
+          tm.op = TERM_BR;
+          tm.succ_true = (last.target_idx < word_count) ? static_cast<int32_t>(out->insn_to_blk[last.target_idx]) : -1;
+        } else if (last.kind == DEC_B_COND) {
+          tm.op = TERM_COND_FLAG;
+          tm.cond = last.subop;
+          tm.val = cur_val[kSlotFlags];
+          tm.succ_true = (last.target_idx < word_count) ? static_cast<int32_t>(out->insn_to_blk[last.target_idx]) : -1;
+          tm.succ_false = (out->blk_end[b] < word_count) ? static_cast<int32_t>(out->insn_to_blk[out->blk_end[b]]) : -1;
+        } else if (last.kind == DEC_CBZ || last.kind == DEC_CBNZ) {
+          tm.op = TERM_COND_ZERO;
+          tm.width = last.width;
+          tm.cond = static_cast<uint8_t>(last.kind == DEC_CBNZ ? 1u : 0u);
+          tm.val = read_gp(b, last.rd, last.width, last.pc, false);
+          if (tm.val == kNoVal) return HEX_ERR_OOM;
+          tm.succ_true = (last.target_idx < word_count) ? static_cast<int32_t>(out->insn_to_blk[last.target_idx]) : -1;
+          tm.succ_false = (out->blk_end[b] < word_count) ? static_cast<int32_t>(out->insn_to_blk[out->blk_end[b]]) : -1;
+        } else if (last.kind == DEC_TBZ || last.kind == DEC_TBNZ) {
+          tm.op = TERM_COND_BIT;
+          tm.width = last.width;
+          tm.cond = static_cast<uint8_t>(last.kind == DEC_TBNZ ? 1u : 0u);
+          tm.bit_pos = last.aux;
+          tm.val = read_gp(b, last.rd, last.width, last.pc, false);
+          if (tm.val == kNoVal) return HEX_ERR_OOM;
+          tm.succ_true = (last.target_idx < word_count) ? static_cast<int32_t>(out->insn_to_blk[last.target_idx]) : -1;
+          tm.succ_false = (out->blk_end[b] < word_count) ? static_cast<int32_t>(out->insn_to_blk[out->blk_end[b]]) : -1;
+        } else if (last.kind == DEC_RET || (last.kind == DEC_PAC && (last.subop == PAC_RETAA || last.subop == PAC_RETAB))) {
+          tm.op = TERM_RET;
+          tm.val = cur_val[reg_slot_gp(0u)];
+        } else if (last.kind == DEC_B_TAIL ||
+                   (last.kind == DEC_PAC && (last.subop == PAC_BRAA || last.subop == PAC_BRAB || last.subop == PAC_BRAAZ))) {
+          tm.op = TERM_TAILCALL;
+          tm.val = last_term_inst;
+        } else if (last.kind == DEC_BR) {
+          const SsaSwitchHint* sh = find_switch_hint(opts, last_idx);
+          tm.op = (sh && sh->target_idxs && sh->target_count > 0u) ? TERM_SWITCH : TERM_TAILCALL;
+          tm.val = last_term_inst;
+        } else if (last.kind == DEC_TRAP) {
+          tm.op = TERM_TRAP;
+          tm.val = last_term_inst;
+        } else {
+          if (out->blk_end[b] < word_count) {
+            tm.op = TERM_BR;
+            tm.succ_true = static_cast<int32_t>(out->insn_to_blk[out->blk_end[b]]);
+          } else {
+            tm.op = TERM_NONE;
+          }
+        }
+
+        // Fill incoming PHI operands in all successors of block b
+        for (uint32_t e = out->succ_off[b]; e < out->succ_off[b + 1u]; ++e) {
+          const uint32_t succ = static_cast<uint32_t>(out->succ_dst[e]);
+          for (uint32_t k = blk_phi_off[succ]; k < blk_phi_off[succ + 1u]; ++k) {
+            const uint32_t pid = blk_phi_ids[k];
+            const IrInst& phi = out->insts[pid];
+            for (uint32_t a = 0u; a < phi.phi_cnt; ++a) {
+              PhiArg& pa = out->phi_args[phi.phi_off + a];
+              if (pa.pred_blk == b) {
+                pa.val = cur_val[phi.slot];
+              }
+            }
+          }
+        }
+      }
+
+      if (fr.child_idx < out->dom_child_off[b + 1u]) {
+        const uint32_t ch = out->dom_child_dst[fr.child_idx++];
+        dstack[dsp++] = DomFrame{ch, out->dom_child_off[ch], 0u, false};
+      } else {
+        while (undo_top > fr.undo_mark) {
+          --undo_top;
+          cur_val[undo_log[undo_top].slot] = undo_log[undo_top].prev_val;
+        }
+        --dsp;
+      }
+    }
+
+    out->has_ret_val = any_x0_written;
+  }
+
+  // Build per-block instruction index arrays (PHIs first, then program order)
+  out->blk_ir_off = hex::arena_alloc_zeroed<uint32_t>(arena, nb + 1u);
+  out->blk_ir_cnt = hex::arena_alloc_zeroed<uint32_t>(arena, nb);
+  out->blk_ir_ids = arena.alloc<uint32_t>(out->num_insts + 1u);
+  if (!out->blk_ir_off || !out->blk_ir_cnt || !out->blk_ir_ids) return HEX_ERR_OOM;
+
+  for (uint32_t i = 0u; i < out->num_insts; ++i) {
+    out->blk_ir_off[out->insts[i].block + 1u]++;
+  }
+  for (uint32_t b = 0u; b < nb; ++b) out->blk_ir_off[b + 1u] += out->blk_ir_off[b];
+  for (uint32_t i = 0u; i < out->num_insts; ++i) {
+    const uint32_t b = out->insts[i].block;
+    out->blk_ir_ids[out->blk_ir_off[b] + out->blk_ir_cnt[b]++] = i;
+  }
+  out->total_blk_ir = out->num_insts;
+  out->live_inst_count = out->num_insts;
+  return HEX_OK;
+}
+
+HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
+  const uint32_t ni = fn.num_insts;
+  const uint32_t nb = fn.num_blocks;
+  if (ni == 0u || nb == 0u) return HEX_OK;
+
+  hex::ArenaScope sc(arena);
+  uint32_t* repl = arena.alloc<uint32_t>(ni + 1u);
+  uint8_t* live = arena.alloc<uint8_t>(ni + 1u);
+  uint32_t* work = arena.alloc<uint32_t>(ni + 1u);
+  if (!repl || !live || !work) return HEX_ERR_OOM;
+
+  for (uint32_t i = 0u; i < ni; ++i) repl[i] = i;
+
+  auto resolve = [&](uint32_t v) -> uint32_t {
+    uint32_t hops = 0u;
+    while (v != kNoVal && v < ni && repl[v] != v && hops < 32u) {
+      v = repl[v];
+      ++hops;
+    }
+    return v;
+  };
+
+  for (uint32_t iter = 0u; iter < 8u; ++iter) {
+    bool changed = false;
+
+    // 1. Rewrite all operands and memory tokens through repl[]
+    for (uint32_t i = 0u; i < ni; ++i) {
+      IrInst& ins = fn.insts[i];
+      if (ins.dead) continue;
+      if (ins.src0 != kNoVal) {
+        const uint32_t r = resolve(ins.src0);
+        if (r != ins.src0) { ins.src0 = r; changed = true; }
+      }
+      if (ins.src1 != kNoVal) {
+        const uint32_t r = resolve(ins.src1);
+        if (r != ins.src1) { ins.src1 = r; changed = true; }
+      }
+      if (ins.src2 != kNoVal) {
+        const uint32_t r = resolve(ins.src2);
+        if (r != ins.src2) { ins.src2 = r; changed = true; }
+      }
+      if (ins.mem_token != kNoVal) {
+        const uint32_t r = resolve(ins.mem_token);
+        if (r != ins.mem_token) { ins.mem_token = r; changed = true; }
+      }
+      if (ins.op == OP_PHI) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          PhiArg& pa = fn.phi_args[ins.phi_off + k];
+          if (pa.val != kNoVal) {
+            const uint32_t r = resolve(pa.val);
+            if (r != pa.val) { pa.val = r; changed = true; }
+          }
+        }
+      }
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (fn.terms[b].val != kNoVal) {
+        const uint32_t r = resolve(fn.terms[b].val);
+        if (r != fn.terms[b].val) { fn.terms[b].val = r; changed = true; }
+      }
+    }
+
+    // 2. Trivial PHI elimination + Copy propagation + Int Const Fold + Deterministic Bit-Level FP
+    for (uint32_t i = 0u; i < ni; ++i) {
+      IrInst& ins = fn.insts[i];
+      if (ins.dead) continue;
+
+      if (ins.op == OP_PHI) {
+        uint32_t same = kNoVal;
+        bool trivial = true;
+        bool all32 = (ins.reg_class == REG_CLASS_GP);
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          const uint32_t v = fn.phi_args[ins.phi_off + k].val;
+          if (v == i) continue;
+          if (v == kNoVal || v >= ni) { trivial = false; all32 = false; break; }
+          if (fn.insts[v].width != 32u) all32 = false;
+          if (same == kNoVal) same = v;
+          else if (same != v) trivial = false;
+        }
+        if (trivial && same != kNoVal) {
+          repl[i] = same;
+          ins.dead = 1u;
+          changed = true;
+          continue;
+        }
+        if (all32 && ins.width != 32u) {
+          ins.width = 32u;
+          changed = true;
+        }
+        continue;
+      }
+
+      if (ins.op == OP_COPY && ins.src0 != kNoVal && ins.src0 < ni) {
+        const IrInst& s0 = fn.insts[ins.src0];
+        if (s0.op == OP_CONST) {
+          ins.op = OP_CONST;
+          ins.imm = mask_width(s0.imm, ins.width);
+          ins.src0 = kNoVal;
+          changed = true;
+          continue;
+        }
+        if (ins.width == s0.width || ins.width == 64u) {
+          repl[i] = ins.src0;
+          ins.dead = 1u;
+          changed = true;
+          continue;
+        }
+      }
+
+      // Integer binary constant folding & algebraic identities
+      if (ins.op >= OP_ADD && ins.op <= OP_ROR && ins.src0 < ni && ins.src1 < ni) {
+        const IrInst& s0 = fn.insts[ins.src0];
+        const IrInst& s1 = fn.insts[ins.src1];
+        const bool c0 = (s0.op == OP_CONST);
+        const bool c1 = (s1.op == OP_CONST);
+        if (c0 && c1) {
+          const IrOp orig_op = ins.op;
+          ins.op = OP_CONST;
+          ins.imm = fold_binop(orig_op, ins.width, s0.imm, s1.imm);
+          ins.src0 = kNoVal;
+          ins.src1 = kNoVal;
+          changed = true;
+          continue;
+        }
+
+        const uint64_t v0 = c0 ? mask_width(s0.imm, ins.width) : 0ULL;
+        const uint64_t v1 = c1 ? mask_width(s1.imm, ins.width) : 0ULL;
+        const uint64_t all_ones = (ins.width == 32u) ? 0xFFFFFFFFULL : ~0ULL;
+
+        auto to_copy = [&](uint32_t src) {
+          ins.op = OP_COPY;
+          ins.src0 = src;
+          ins.src1 = kNoVal;
+          changed = true;
+        };
+        auto to_const = [&](uint64_t val) {
+          ins.op = OP_CONST;
+          ins.imm = mask_width(val, ins.width);
+          ins.src0 = kNoVal;
+          ins.src1 = kNoVal;
+          changed = true;
+        };
+
+        switch (ins.op) {
+          case OP_ADD:
+            if (c1 && v1 == 0ULL) to_copy(ins.src0);
+            else if (c0 && v0 == 0ULL) to_copy(ins.src1);
+            break;
+          case OP_SUB:
+            if (c1 && v1 == 0ULL) to_copy(ins.src0);
+            else if (ins.src0 == ins.src1) to_const(0ULL);
+            break;
+          case OP_MUL:
+            if ((c1 && v1 == 0ULL) || (c0 && v0 == 0ULL)) to_const(0ULL);
+            else if (c1 && v1 == 1ULL) to_copy(ins.src0);
+            else if (c0 && v0 == 1ULL) to_copy(ins.src1);
+            break;
+          case OP_UDIV:
+          case OP_SDIV:
+            if (c1 && v1 == 0ULL) to_const(0ULL);
+            else if (c1 && v1 == 1ULL) to_copy(ins.src0);
+            break;
+          case OP_AND:
+            if ((c1 && v1 == 0ULL) || (c0 && v0 == 0ULL)) to_const(0ULL);
+            else if (c1 && v1 == all_ones) to_copy(ins.src0);
+            else if (c0 && v0 == all_ones) to_copy(ins.src1);
+            else if (ins.src0 == ins.src1) to_copy(ins.src0);
+            break;
+          case OP_OR:
+            if (c1 && v1 == 0ULL) to_copy(ins.src0);
+            else if (c0 && v0 == 0ULL) to_copy(ins.src1);
+            else if (ins.src0 == ins.src1) to_copy(ins.src0);
+            break;
+          case OP_XOR:
+            if (c1 && v1 == 0ULL) to_copy(ins.src0);
+            else if (c0 && v0 == 0ULL) to_copy(ins.src1);
+            else if (ins.src0 == ins.src1) to_const(0ULL);
+            break;
+          case OP_SHL:
+          case OP_LSR:
+          case OP_ASR:
+          case OP_ROR: {
+            const uint32_t sh_mask = (ins.width == 32u) ? 31u : 63u;
+            if (c1 && (v1 & sh_mask) == 0ULL) to_copy(ins.src0);
+            break;
+          }
+          default:
+            break;
+        }
+        continue;
+      }
+
+      // Integer unary & bitop constant folding
+      if (((ins.op >= OP_NEG && ins.op <= OP_ZEXT) ||
+           ins.op == OP_CLZ || ins.op == OP_RBIT ||
+           (ins.op == OP_REV && ins.subop == BITOP_REV)) &&
+          ins.src0 < ni) {
+        const IrInst& s0 = fn.insts[ins.src0];
+        if (s0.op == OP_CONST) {
+          const IrOp orig_op = ins.op;
+          ins.op = OP_CONST;
+          ins.imm = fold_unop(orig_op, ins.width, s0.imm, ins.imm);
+          ins.src0 = kNoVal;
+          changed = true;
+          continue;
+        }
+        if ((ins.op == OP_SEXT || ins.op == OP_ZEXT) && s0.width == ins.width &&
+            ((s0.op == ins.op && s0.imm <= ins.imm) ||
+             (ins.op == OP_SEXT && s0.op == OP_ZEXT && s0.imm < ins.imm))) {
+          ins.op = OP_COPY;
+          changed = true;
+          continue;
+        }
+      }
+
+      // Integer SELECT simplification
+      if (ins.op == OP_SELECT && ins.src0 < ni && ins.src1 < ni && ins.src2 < ni) {
+        if (ins.src1 == ins.src2) {
+          ins.op = OP_COPY;
+          ins.src0 = ins.src1;
+          ins.src1 = kNoVal;
+          ins.src2 = kNoVal;
+          changed = true;
+          continue;
+        }
+        const IrInst& fl = fn.insts[ins.src0];
+        if ((fl.op == OP_FLAG_SUB || fl.op == OP_FLAG_ADD || fl.op == OP_FLAG_TST) &&
+            fl.src0 < ni && fl.src1 < ni &&
+            fn.insts[fl.src0].op == OP_CONST && fn.insts[fl.src1].op == OP_CONST) {
+          bool res = false;
+          if (eval_flag_cond_const(fl.op, fl.width, fn.insts[fl.src0].imm, fn.insts[fl.src1].imm, ins.subop, &res)) {
+            ins.op = OP_COPY;
+            ins.src0 = res ? ins.src1 : ins.src2;
+            ins.src1 = kNoVal;
+            ins.src2 = kNoVal;
+            changed = true;
+            continue;
+          }
+        }
+      }
+
+      // Deterministic bit-level FP optimizations (strictly no host float/double arithmetic)
+      if (ins.op == OP_FP_MOV && ins.src0 < ni) {
+        const IrInst& s0 = fn.insts[ins.src0];
+        if (ins.subop == FP_MOV_REG) {
+          if (s0.op == OP_FP_MOV && s0.subop == FP_MOV_IMM && s0.width == ins.width) {
+            ins.subop = FP_MOV_IMM;
+            ins.imm = s0.imm;
+            ins.src0 = kNoVal;
+            changed = true;
+            continue;
+          }
+          if (s0.width == ins.width && s0.vec_subview == ins.vec_subview && s0.reg_class == REG_CLASS_VEC) {
+            repl[i] = ins.src0;
+            ins.dead = 1u;
+            changed = true;
+            continue;
+          }
+        } else if (ins.subop == FP_MOV_TO_GP) {
+          if (s0.op == OP_FP_MOV && s0.subop == FP_MOV_IMM) {
+            ins.op = OP_CONST;
+            ins.subop = 0u;
+            ins.imm = mask_width(s0.imm, ins.width);
+            ins.src0 = kNoVal;
+            changed = true;
+            continue;
+          }
+        } else if (ins.subop == FP_MOV_FROM_GP) {
+          if (s0.op == OP_CONST) {
+            ins.subop = FP_MOV_IMM;
+            ins.imm = mask_width(s0.imm, ins.width);
+            ins.src0 = kNoVal;
+            changed = true;
+            continue;
+          }
+        }
+      } else if ((ins.op == OP_FP_NEG || ins.op == OP_FP_ABS) && ins.src0 < ni) {
+        const IrInst& s0 = fn.insts[ins.src0];
+        const uint64_t sbit = fp_sign_bit_mask(ins.width);
+        if (sbit != 0ULL && s0.op == OP_FP_MOV && s0.subop == FP_MOV_IMM && s0.width == ins.width) {
+          const uint64_t new_bits = (ins.op == OP_FP_NEG) ? (s0.imm ^ sbit) : (s0.imm & ~sbit);
+          ins.op = OP_FP_MOV;
+          ins.subop = FP_MOV_IMM;
+          ins.imm = mask_width(new_bits, ins.width);
+          ins.src0 = kNoVal;
+          changed = true;
+          continue;
+        }
+        if (ins.op == OP_FP_NEG && s0.op == OP_FP_NEG && s0.width == ins.width && s0.src0 < ni) {
+          ins.op = OP_FP_MOV;
+          ins.subop = FP_MOV_REG;
+          ins.src0 = s0.src0;
+          changed = true;
+          continue;
+        }
+        if (ins.op == OP_FP_ABS && s0.op == OP_FP_ABS && s0.width == ins.width) {
+          ins.op = OP_FP_MOV;
+          ins.subop = FP_MOV_REG;
+          changed = true;
+          continue;
+        }
+      } else if (ins.op == OP_FP_SELECT && ins.src1 != kNoVal && ins.src1 == ins.src2) {
+        ins.op = OP_FP_MOV;
+        ins.subop = FP_MOV_REG;
+        ins.src0 = ins.src1;
+        ins.src1 = kNoVal;
+        ins.src2 = kNoVal;
+        changed = true;
+        continue;
+      }
+    }
+
+    // 3. Side-effect-aware Dead-Code Elimination
+    hex::mem_set(live, 0, ni);
+    uint32_t wt = 0u;
+    auto mark_live = [&](uint32_t v) {
+      if (v != kNoVal && v < ni && !live[v]) {
+        live[v] = 1u;
+        work[wt++] = v;
+      }
+    };
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (!fn.cfg.reachable_mask[b]) continue;
+      if (fn.terms[b].val != kNoVal) mark_live(fn.terms[b].val);
+    }
+    for (uint32_t i = 0u; i < ni; ++i) {
+      const IrInst& ins = fn.insts[i];
+      if (ins.dead) continue;
+      if (!fn.cfg.reachable_mask[ins.block]) continue;
+      if (ir_op_has_side_effect(ins.op)) {
+        mark_live(i);
+      }
+    }
+
+    uint32_t wh = 0u;
+    while (wh < wt) {
+      const uint32_t id = work[wh++];
+      const IrInst& ins = fn.insts[id];
+      mark_live(ins.src0);
+      mark_live(ins.src1);
+      mark_live(ins.src2);
+      mark_live(ins.mem_token);
+      if (ins.op == OP_PHI) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          mark_live(fn.phi_args[ins.phi_off + k].val);
+        }
+      }
+    }
+
+    for (uint32_t i = 0u; i < ni; ++i) {
+      if (!live[i] && !fn.insts[i].dead) {
+        fn.insts[i].dead = 1u;
+        changed = true;
+      }
+    }
+
+    if (!changed) break;
+  }
+
+  // Recompute use_count, live_inst_count, max_param_count, and return width
+  for (uint32_t i = 0u; i < ni; ++i) fn.insts[i].use_count = 0u;
+  auto add_use = [&](uint32_t v) {
+    if (v != kNoVal && v < ni && fn.insts[v].use_count < 0xFFFFu) {
+      fn.insts[v].use_count++;
+    }
+  };
+
+  uint32_t live_cnt = 0u;
+  uint32_t max_param = 0u;
+  for (uint32_t i = 0u; i < ni; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (ins.dead) continue;
+    ++live_cnt;
+    add_use(ins.src0);
+    add_use(ins.src1);
+    add_use(ins.src2);
+    add_use(ins.mem_token);
+    if (ins.op == OP_PHI) {
+      for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+        add_use(fn.phi_args[ins.phi_off + k].val);
+      }
+    }
+    if (ins.op == OP_PARAM && ins.reg_class == REG_CLASS_GP && ins.imm < 8ULL) {
+      if (ins.imm + 1ULL > max_param) max_param = static_cast<uint32_t>(ins.imm + 1ULL);
+    }
+  }
+  for (uint32_t b = 0u; b < nb; ++b) {
+    if (!fn.cfg.reachable_mask[b]) continue;
+    add_use(fn.terms[b].val);
+  }
+
+  fn.live_inst_count = live_cnt;
+  fn.max_param_count = max_param;
+
+  fn.ret_width = 0u;
+  if (fn.has_ret_val) {
+    bool all_ret_32 = true;
+    bool found_ret = false;
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (!fn.cfg.reachable_mask[b]) continue;
+      if (fn.terms[b].op == TERM_RET && fn.terms[b].val != kNoVal && fn.terms[b].val < ni) {
+        found_ret = true;
+        if (fn.insts[fn.terms[b].val].width != 32u) all_ret_32 = false;
+      }
+    }
+    fn.ret_width = found_ret ? (all_ret_32 ? 32u : 64u) : 0u;
+    if (!found_ret) fn.has_ret_val = false;
+  }
+
+  return HEX_OK;
+}
+
+HexStatus build_and_optimize_arm64_ssa(
+    hex::Arena& arena,
+    const uint32_t* words,
+    uint32_t word_count,
+    uint64_t base_addr,
+    const SsaBuildOptions* opts,
+    SsaFunction* out) {
+  const HexStatus st = build_arm64_ssa(arena, words, word_count, base_addr, opts, out);
+  if (st != HEX_OK) return st;
+  const bool do_opt = opts ? opts->run_optimize : true;
+  if (do_opt) {
+    return optimize_arm64_ssa(arena, *out);
+  }
+  return HEX_OK;
+}
+
+}  // namespace hex::decompiler::ir

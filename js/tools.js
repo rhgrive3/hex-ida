@@ -499,6 +499,21 @@ export async function showPatchEditor(app, ...args) {
   return base.showPatchEditor(app, ...args);
 }
 
+export async function quickPatchAt(app, ...args) {
+  const base = await loadToolsBase();
+  return base.quickPatchAt(app, ...args);
+}
+
+export async function stagePatchText(app, ...args) {
+  const base = await loadToolsBase();
+  return base.stagePatchText(app, ...args);
+}
+
+export async function revertPatchAt(app, ...args) {
+  const base = await loadToolsBase();
+  return base.revertPatchAt(app, ...args);
+}
+
 export async function showStructs(app, ...args) {
   const base = await loadToolsBase();
   return base.showStructs(app, ...args);
