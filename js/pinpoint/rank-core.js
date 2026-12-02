@@ -50,7 +50,7 @@ import {
 import {
   pickMethodsToRead,
   groupSites,
-} from '../pinpoint-legacy.js';
+} from './location-function.js';
 
 export const MAX_CANDIDATES = 400;
 export const FIELD_LIKELY_OPTS = Object.freeze({ allowTrustedTwoGroup: true });
