@@ -13,7 +13,7 @@
  *
  * Usage:
  *   node tools/decompiler/golden-snapshot.mjs --update [--manifest <path>]
- *   node tools/decompiler/golden-snapshot.mjs --verify [--manifest <path>]
+ *   node tools/decompiler/golden-snapshot.mjs --verify [--manifest <path>] [--shadow-report <path>]
  */
 
 import crypto from 'node:crypto';
@@ -34,6 +34,28 @@ const HEX_OK = 0;
 const HEX_EMIT_FLAG_NONE = 0;
 const HEX_EMIT_FLAG_JS_PARITY = 1;
 const HEX_EMIT_FLAG_SWIFT_ABI = 16;
+export const HEX_EMIT_FLAG_IR_SHADOW = 1 << 8; // 256
+
+const TIER_NAMES = new Map([
+  [0, 'T0'],
+  [1, 'simple'],
+  [2, 'memory'],
+  [3, 'branch_loop'],
+  [4, 'fp_atomic'],
+  [5, 'calls'],
+  [6, 'frame_bl'],
+  [7, 'frame_vcall'],
+  [8, 'frame_branch_bl'],
+  [9, 'frame_multicall'],
+  [10, 'objc'],
+  [11, 'udf_tail'],
+  [12, 'global_thunk'],
+  [13, 'ir_pipeline'],
+  [14, 'general'],
+]);
+
+const KPASSES_0_11_TIERS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+const ALL_TIERS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8');
@@ -628,6 +650,122 @@ function countLines(outputBytes) {
   return text.split('\n').length;
 }
 
+const C_CAST_RE =
+  /(?<![A-Za-z0-9_])\(\s*(?:const\s+|volatile\s+|struct\s+|union\s+|enum\s+)?(?:(?:unsigned|signed)\s+)?(?:long\s+long|long\s+int|long|short\s+int|short|char|int|float|double|void|bool|_Bool|size_t|ssize_t|ptrdiff_t|uintptr_t|intptr_t|u?int(?:8|16|32|64|128)(?:_t)?|__int(?:8|16|32|64|128)|id|SEL|Class)(?:\s*\*+\s*(?:const|volatile|restrict)?)*\s*\)(?=\s*[A-Za-z0-9_(*&~!+\-])/g;
+
+const UNKNOWN_INSN_RE = /\b__asm(?:__)?\b|\bUDF\b/g;
+
+/**
+ * Strip C block/line comments and string/char literals while preserving line breaks.
+ * @param {string} src
+ * @returns {string}
+ */
+function stripCommentsAndStrings(src) {
+  return src.replace(
+    /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g,
+    (match) => (match.includes('\n') ? match.replace(/[^\n]/g, ' ') : ' '),
+  );
+}
+
+/**
+ * Compute deterministic quality metrics for emitted C pseudocode.
+ * @param {Buffer | Uint8Array | string} output
+ * @returns {{ goto_count: number, cast_count: number, line_count: number, unknown_insn_count: number }}
+ */
+export function computeQualityMetrics(output) {
+  const text = typeof output === 'string'
+    ? output
+    : (output.length === 0 ? '' : textDecoder.decode(output));
+  const lineCount = text.length === 0 ? 0 : text.split('\n').length;
+  const cleaned = stripCommentsAndStrings(text);
+  const codeLines = cleaned
+    .split('\n')
+    .filter((line) => !/^\s*(?:#|typedef\b|extern\b)/.test(line))
+    .join('\n');
+  const gotoCount = (codeLines.match(/\bgoto\b/g) || []).length;
+  const castCount = (codeLines.match(C_CAST_RE) || []).length;
+  const unknownInsnCount = (text.match(UNKNOWN_INSN_RE) || []).length;
+  return {
+    goto_count: gotoCount,
+    cast_count: castCount,
+    line_count: lineCount,
+    unknown_insn_count: unknownInsnCount,
+  };
+}
+
+/**
+ * Read IR shadow stats from WASM if `hex_engine_ir_shadow_stats` is exported.
+ * Safely returns `{ present: false, attempted: false, succeeded: null }` when unexported.
+ * @param {Record<string, any>} ex
+ * @returns {{ present: boolean, attempted: boolean, succeeded: boolean | null }}
+ */
+function readIrShadowStats(ex) {
+  if (typeof ex.hex_engine_ir_shadow_stats !== 'function') {
+    return { present: false, attempted: false, succeeded: null };
+  }
+  try {
+    if (ex.hex_engine_ir_shadow_stats.length === 0) {
+      const packed = ex.hex_engine_ir_shadow_stats() | 0;
+      const attempted = packed !== 0;
+      const succeeded = attempted ? packed > 0 : null;
+      return { present: true, attempted, succeeded };
+    }
+    const outSize = 64;
+    const outPtr = ex.hex_engine_scratch_alloc(outSize);
+    if (!outPtr) {
+      return { present: true, attempted: false, succeeded: null };
+    }
+    new Uint8Array(ex.memory.buffer, outPtr, outSize).fill(0);
+    const rc = ex.hex_engine_ir_shadow_stats(outPtr);
+    if (rc !== HEX_OK) {
+      return { present: true, attempted: false, succeeded: null };
+    }
+    const dv = new DataView(ex.memory.buffer);
+    const attemptedCount = dv.getUint32(outPtr, true);
+    const succeededCount = dv.getUint32(outPtr + 4, true);
+    const attempted = attemptedCount > 0;
+    const succeeded = attempted ? succeededCount > 0 : null;
+    return { present: true, attempted, succeeded };
+  } catch {
+    return { present: true, attempted: false, succeeded: null };
+  }
+}
+
+function tierNameFor(tier) {
+  if (tier === null || tier === undefined) return 'unknown';
+  return TIER_NAMES.get(tier) || `tier_${tier}`;
+}
+
+function computeSuccessRate(attempted, succeeded) {
+  if (attempted <= 0) return null;
+  return Number((succeeded / attempted).toFixed(6));
+}
+
+function buildTierGroupSummary(tiers, functionRecords) {
+  const tierSet = new Set(tiers);
+  let functionCount = 0;
+  let shadowAttempted = 0;
+  let shadowSucceeded = 0;
+  for (const rec of functionRecords) {
+    if (tierSet.has(rec.tier)) {
+      functionCount += 1;
+      if (rec.shadow_attempted) {
+        shadowAttempted += 1;
+        if (rec.shadow_succeeded === true) {
+          shadowSucceeded += 1;
+        }
+      }
+    }
+  }
+  return {
+    tiers: [...tiers],
+    function_count: functionCount,
+    shadow_attempted: shadowAttempted,
+    shadow_succeeded: shadowSucceeded,
+    shadow_success_rate: computeSuccessRate(shadowAttempted, shadowSucceeded),
+  };
+}
+
 /**
  * Invoke `hex_engine_decompile_arm64` via the loaded WASM exports.
  * Safely captures `hex_engine_decompile_last_tier` if exported, otherwise returns `tier: null`.
@@ -819,7 +957,7 @@ function runUpdate(manifestPath) {
   console.log(`[golden-snapshot] wrote ${path.relative(REPO_ROOT, manifestPath)}`);
 }
 
-function runVerify(manifestPath) {
+function runVerify(manifestPath, { shadowReportPath = null } = {}) {
   if (!fs.existsSync(manifestPath)) {
     throw new Error(`Manifest not found: ${manifestPath}`);
   }
@@ -830,9 +968,19 @@ function runVerify(manifestPath) {
 
   const ex = loadWasmExports();
   const hasTierExport = typeof ex.hex_engine_decompile_last_tier === 'function';
+  const hasShadowExport = typeof ex.hex_engine_ir_shadow_stats === 'function';
   const failures = [];
   const observedTiers = [];
   let determinismPassed = 0;
+
+  const shadowRecords = [];
+  let g8MismatchCount = 0;
+  const qualityTotals = {
+    goto_count: 0,
+    cast_count: 0,
+    line_count: 0,
+    unknown_insn_count: 0,
+  };
 
   for (const entry of manifest.functions) {
     const label = `${entry.id} (${entry.name})`;
@@ -907,6 +1055,51 @@ function runVerify(manifestPath) {
         );
       }
     }
+
+    if (shadowReportPath !== null) {
+      const shadowEmitFlags = ((entry.emit_flags >>> 0) | HEX_EMIT_FLAG_IR_SHADOW) >>> 0;
+      const shadowRun = runDecompileOnce(ex, {
+        words,
+        base: entry.base,
+        name: entry.name,
+        emit_flags: shadowEmitFlags,
+      });
+      const shadowStats = readIrShadowStats(ex);
+
+      const g8ByteIdentical =
+        shadowRun.status === HEX_OK &&
+        shadowRun.tier === run1.tier &&
+        Buffer.compare(run1.outputBytes, shadowRun.outputBytes) === 0;
+
+      if (!g8ByteIdentical) {
+        g8MismatchCount += 1;
+        failures.push(
+          `${label}: G8 shadow invariance violated (status=${shadowRun.status}, tier=${shadowRun.tier} vs ${run1.tier}, sha=${shadowRun.outputSha256} vs ${run1.outputSha256})`,
+        );
+      }
+
+      const quality = computeQualityMetrics(run1.outputBytes);
+      qualityTotals.goto_count += quality.goto_count;
+      qualityTotals.cast_count += quality.cast_count;
+      qualityTotals.line_count += quality.line_count;
+      qualityTotals.unknown_insn_count += quality.unknown_insn_count;
+
+      shadowRecords.push({
+        id: entry.id,
+        name: entry.name,
+        target_path: entry.target_path,
+        tier: run1.tier,
+        tier_name: tierNameFor(run1.tier),
+        emit_flags: entry.emit_flags >>> 0,
+        shadow_emit_flags: shadowEmitFlags,
+        output_bytes: run1.outputBytes.length,
+        output_sha256: run1.outputSha256,
+        g8_byte_identical: g8ByteIdentical,
+        shadow_attempted: shadowStats.present ? shadowStats.attempted : false,
+        shadow_succeeded: shadowStats.present ? shadowStats.succeeded : null,
+        quality,
+      });
+    }
   }
 
   printSummary(
@@ -916,6 +1109,59 @@ function runVerify(manifestPath) {
     hasTierExport,
     determinismPassed,
   );
+
+  if (shadowReportPath !== null) {
+    const sortedRecords = [...shadowRecords].sort((a, b) => a.id.localeCompare(b.id));
+    const observedTierSet = new Set(ALL_TIERS);
+    for (const rec of sortedRecords) {
+      if (typeof rec.tier === 'number') observedTierSet.add(rec.tier);
+    }
+    const sortedTierIds = [...observedTierSet].sort((a, b) => a - b);
+    const byTier = sortedTierIds.map((tierId) => {
+      const group = buildTierGroupSummary([tierId], sortedRecords);
+      return {
+        tier: tierId,
+        tier_name: tierNameFor(tierId),
+        function_count: group.function_count,
+        shadow_attempted: group.shadow_attempted,
+        shadow_succeeded: group.shadow_succeeded,
+        shadow_success_rate: group.shadow_success_rate,
+      };
+    });
+
+    const report = {
+      schema_version: 1,
+      arch: manifest.arch || 'arm64',
+      engine_entry: manifest.engine_entry || 'hex_engine_decompile_arm64',
+      shadow_flag: HEX_EMIT_FLAG_IR_SHADOW,
+      tier_export_present: hasTierExport,
+      shadow_export_present: hasShadowExport,
+      function_count: sortedRecords.length,
+      g8_byte_identical: g8MismatchCount === 0 && sortedRecords.length === manifest.functions.length,
+      g8_mismatch_count: g8MismatchCount,
+      tier_groups: {
+        t0: buildTierGroupSummary([0], sortedRecords),
+        kPasses_0_11: buildTierGroupSummary(KPASSES_0_11_TIERS, sortedRecords),
+        ir_pipeline: buildTierGroupSummary([13], sortedRecords),
+        general: buildTierGroupSummary([14], sortedRecords),
+        all: buildTierGroupSummary(sortedTierIds, sortedRecords),
+      },
+      by_tier: byTier,
+      quality_totals: qualityTotals,
+      functions: sortedRecords,
+    };
+
+    fs.mkdirSync(path.dirname(shadowReportPath), { recursive: true });
+    fs.writeFileSync(shadowReportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+
+    console.log(
+      `[golden-snapshot] shadow report: shadow_export_present=${hasShadowExport}, g8_byte_identical=${report.g8_byte_identical} (mismatches=${g8MismatchCount})`,
+    );
+    console.log(
+      `[golden-snapshot] quality totals: goto=${qualityTotals.goto_count}, cast=${qualityTotals.cast_count}, lines=${qualityTotals.line_count}, unknown_insn=${qualityTotals.unknown_insn_count}`,
+    );
+    console.log(`[golden-snapshot] wrote shadow report: ${shadowReportPath}`);
+  }
 
   if (failures.length > 0) {
     console.error(`[golden-snapshot] ${failures.length} failure(s):`);
@@ -929,6 +1175,7 @@ function runVerify(manifestPath) {
 function parseArgs(argv) {
   let mode = null;
   let manifestPath = DEFAULT_MANIFEST_PATH;
+  let shadowReportPath = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -943,20 +1190,31 @@ function parseArgs(argv) {
       if (!next) throw new Error('--manifest requires a file path');
       manifestPath = path.resolve(process.cwd(), next);
       i += 1;
+    } else if (arg === '--shadow-report') {
+      const next = argv[i + 1];
+      if (!next) throw new Error('--shadow-report requires a file path');
+      shadowReportPath = path.resolve(process.cwd(), next);
+      i += 1;
     } else if (arg === '--help' || arg === '-h') {
       mode = 'help';
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  return { mode, manifestPath };
+  if (!mode && shadowReportPath !== null) {
+    mode = 'verify';
+  }
+  if (mode === 'update' && shadowReportPath !== null) {
+    throw new Error('--shadow-report cannot be combined with --update');
+  }
+  return { mode, manifestPath, shadowReportPath };
 }
 
 function main() {
-  const { mode, manifestPath } = parseArgs(process.argv.slice(2));
+  const { mode, manifestPath, shadowReportPath } = parseArgs(process.argv.slice(2));
   if (!mode || mode === 'help') {
     console.log(
-      'Usage: node tools/decompiler/golden-snapshot.mjs (--update | --verify) [--manifest <path>]',
+      'Usage: node tools/decompiler/golden-snapshot.mjs (--update | --verify) [--manifest <path>] [--shadow-report <path>]',
     );
     if (!mode) process.exitCode = 1;
     return;
@@ -964,13 +1222,19 @@ function main() {
   if (mode === 'update') {
     runUpdate(manifestPath);
   } else if (mode === 'verify') {
-    runVerify(manifestPath);
+    runVerify(manifestPath, { shadowReportPath });
   }
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(`[golden-snapshot] ERROR: ${err instanceof Error ? err.message : String(err)}`);
-  process.exitCode = 1;
+const isDirectRun =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectRun) {
+  try {
+    main();
+  } catch (err) {
+    console.error(`[golden-snapshot] ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+  }
 }
