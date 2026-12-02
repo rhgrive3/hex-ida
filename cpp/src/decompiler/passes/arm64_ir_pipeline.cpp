@@ -5,6 +5,8 @@
 
 #include "cfg/cfg_engine.hpp"
 #include "cfg/loop_engine.hpp"
+#include "decompiler/ir/arm64_decode.hpp"
+#include "decompiler/ir/ir_ssa.hpp"
 #include "hex_core/hex_core.hpp"
 
 namespace hex::decompiler::passes {
@@ -13,15 +15,17 @@ namespace {
 
 static hex::Arena* g_ir_scratch_arena = nullptr;
 
-static constexpr uint32_t kMaxWords = 512u;
-static constexpr uint32_t kMaxBlocks = 512u;
+static constexpr uint32_t kMaxWords = hex::decompiler::ir::kMaxSsaWords;
+static constexpr uint32_t kMaxBlocks = 4096u;
 static constexpr uint32_t kMaxStackSlots = 64u;
 static constexpr uint32_t kSlotFlags = 31u;
 static constexpr uint32_t kSlotStackBase = 32u;
 static constexpr uint32_t kMaxSlots = kSlotStackBase + kMaxStackSlots;
 static constexpr uint32_t kNoVal = 0xFFFFFFFFu;
-static constexpr uint32_t kMaxInsts = 4096u;
-static constexpr uint32_t kMaxPhiArgs = 4096u;
+static constexpr uint32_t kMinInstCap = 4096u;
+static constexpr uint32_t kMaxInsts = 65536u;
+static constexpr uint32_t kMinPhiArgCap = 4096u;
+static constexpr uint32_t kMaxPhiArgs = 65536u;
 static constexpr uint32_t kMaxTextBytes = 256u * 1024u;
 static constexpr uint32_t kMaxLineMap = 2048u;
 static constexpr uint32_t kMaxInlineDepth = 6u;
@@ -928,8 +932,10 @@ struct PipelineCtx {
   // SSA IR
   IrInst* insts;
   uint32_t num_insts;
+  uint32_t inst_cap;
   PhiArg* phi_args;
   uint32_t num_phi_args;
+  uint32_t phi_arg_cap;
   BlockTerm* terms;
 
   // Per-block instruction lists (indices into insts[])
@@ -958,7 +964,7 @@ struct PipelineCtx {
   uint8_t param_width_mask_32;
 
   uint32_t add_inst(const IrInst& ins) {
-    if (num_insts >= kMaxInsts) return kNoVal;
+    if (num_insts >= inst_cap) return kNoVal;
     const uint32_t id = num_insts++;
     insts[id] = ins;
     return id;
@@ -1197,8 +1203,16 @@ static bool build_ssa(PipelineCtx& ctx) {
   const uint32_t nb = ctx.num_blocks;
   const uint32_t nslots = kSlotStackBase + ctx.num_stack_slots;
 
-  ctx.insts = ctx.scratch.alloc<IrInst>(kMaxInsts);
-  ctx.phi_args = ctx.scratch.alloc<PhiArg>(kMaxPhiArgs);
+  uint32_t scaled_insts = ctx.word_count * 8u;
+  if (scaled_insts < kMinInstCap) scaled_insts = kMinInstCap;
+  if (scaled_insts > kMaxInsts) scaled_insts = kMaxInsts;
+  uint32_t scaled_phi_args = ctx.word_count * 8u;
+  if (scaled_phi_args < kMinPhiArgCap) scaled_phi_args = kMinPhiArgCap;
+  if (scaled_phi_args > kMaxPhiArgs) scaled_phi_args = kMaxPhiArgs;
+  ctx.inst_cap = scaled_insts;
+  ctx.phi_arg_cap = scaled_phi_args;
+  ctx.insts = ctx.scratch.alloc<IrInst>(ctx.inst_cap);
+  ctx.phi_args = ctx.scratch.alloc<PhiArg>(ctx.phi_arg_cap);
   ctx.terms = hex::arena_alloc_zeroed<BlockTerm>(ctx.scratch, nb);
   ctx.num_insts = 0u;
   ctx.num_phi_args = 0u;
@@ -1350,7 +1364,7 @@ static bool build_ssa(PipelineCtx& ctx) {
           if (!has_phi[y]) {
             has_phi[y] = 1u;
             const uint32_t pcnt = ctx.pred_off[y + 1u] - ctx.pred_off[y];
-            if (ctx.num_phi_args + pcnt > kMaxPhiArgs) return false;
+            if (ctx.num_phi_args + pcnt > ctx.phi_arg_cap) return false;
             IrInst phi{};
             phi.op = OP_PHI;
             phi.width = 64u;
@@ -2076,7 +2090,7 @@ static bool build_ssa(PipelineCtx& ctx) {
 static bool optimize_ssa(PipelineCtx& ctx) {
   uint32_t ni = ctx.num_insts;
   const uint32_t nb = ctx.num_blocks;
-  const uint32_t cap_ni = (ni + 64u < kMaxInsts) ? (ni + 64u) : kMaxInsts;
+  const uint32_t cap_ni = (ni + 64u < ctx.inst_cap) ? (ni + 64u) : ctx.inst_cap;
 
   uint32_t* repl = ctx.scratch.alloc<uint32_t>(cap_ni + 1u);
   uint8_t* live = ctx.scratch.alloc<uint8_t>(cap_ni + 1u);
@@ -4064,6 +4078,94 @@ static void emit_region(
 
 }  // namespace
 
+
+static void emit_irreducible_cfg_blocks(
+    PipelineCtx& ctx,
+    TextWriter& w,
+    uint32_t indent) {
+  for (uint32_t ub = 0u; ub < ctx.num_blocks && !w.overflow; ++ub) {
+    if (!ctx.cfg.reachable_mask || !ctx.cfg.reachable_mask[ub]) continue;
+    if (ub > 0u || (ctx.pred_off[1u] > ctx.pred_off[0u])) {
+      w.puts("L_blk_");
+      w.put_u64_dec(static_cast<uint64_t>(ub));
+      w.puts(":\n");
+    }
+    ctx.blk_emitted[ub] = 1u;
+    emit_block_stmts(ctx, w, ub, indent);
+
+    const BlockTerm& tm = ctx.terms[ub];
+    if (tm.op == TERM_RET) {
+      w.put_indent(indent);
+      if (ctx.has_ret_val && tm.val != kNoVal) {
+        w.puts("return ");
+        const IrInst& rv = ctx.insts[tm.val];
+        if (rv.op == OP_CONST && ctx.ret_width == 32u) {
+          const uint32_t v32 = static_cast<uint32_t>(rv.imm & 0xFFFFFFFFULL);
+          if (v32 == 0xFFFFFFFFu) {
+            w.puts("-1;\n");
+            w.mark_line(ub, tm.pc);
+            continue;
+          }
+          if (v32 == 0xFFFFFFFEu) {
+            w.puts("-2;\n");
+            w.mark_line(ub, tm.pc);
+            continue;
+          }
+        }
+        if ((rv.op == OP_PARAM || (!rv.inlined && rv.var_idx > 0)) &&
+            (ctx.ret_width == 32u || rv.width == ctx.ret_width)) {
+          emit_expr(ctx, w, tm.val, 0u, true);
+        } else if (rv.inlined != 0u && rv.width == ctx.ret_width) {
+          emit_expr(ctx, w, tm.val, 0u, true);
+        } else {
+          emit_typed_operand(ctx, w, tm.val, ctx.ret_width, false, 0u);
+        }
+        w.puts(";\n");
+      } else {
+        w.puts("return;\n");
+      }
+      w.mark_line(ub, tm.pc);
+    } else if (tm.op == TERM_BR) {
+      const int32_t next = tm.succ_true;
+      emit_phi_copies(ctx, w, ub, next, indent);
+      if (next >= 0) {
+        w.put_indent(indent);
+        w.puts("goto L_blk_");
+        w.put_u64_dec(static_cast<uint64_t>(next));
+        w.puts(";\n");
+        w.mark_line(ub, tm.pc);
+      }
+    } else if (tm.op == TERM_COND_FLAG || tm.op == TERM_COND_ZERO || tm.op == TERM_COND_BIT) {
+      const int32_t t_blk = tm.succ_true;
+      const int32_t f_blk = tm.succ_false;
+      w.put_indent(indent);
+      w.puts("if (");
+      emit_term_cond(ctx, w, tm, false);
+      w.puts(") {\n");
+      w.mark_line(ub, tm.pc);
+      if (t_blk >= 0) {
+        emit_phi_copies(ctx, w, ub, t_blk, indent + 1u);
+        w.put_indent(indent + 1u);
+        w.puts("goto L_blk_");
+        w.put_u64_dec(static_cast<uint64_t>(t_blk));
+        w.puts(";\n");
+      }
+      w.put_indent(indent);
+      w.puts("}\n");
+      if (f_blk >= 0) {
+        emit_phi_copies(ctx, w, ub, f_blk, indent);
+        w.put_indent(indent);
+        w.puts("goto L_blk_");
+        w.put_u64_dec(static_cast<uint64_t>(f_blk));
+        w.puts(";\n");
+        w.mark_line(ub, tm.pc);
+      }
+    } else {
+      ctx.struct_failed = true;
+      return;
+    }
+  }
+}
 void set_ir_pipeline_scratch_arena(hex::Arena* scratch) {
   g_ir_scratch_arena = scratch;
 }
@@ -4211,7 +4313,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
                   succ_off, succ_dst, pred_off, pred_src,
                   HexCfgResult{}, HexLoopResult{},
                   {}, 0u, nullptr, nullptr, nullptr, nullptr,
-                  nullptr, 0u, nullptr, 0u, nullptr,
+                  nullptr, 0u, 0u, nullptr, 0u, 0u, nullptr,
                   nullptr, nullptr, nullptr, 0u,
                   nullptr, nullptr,
                   0u, nullptr, false, 0u, 0u, false, 0u,
@@ -4224,15 +4326,31 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     return HEX_ERR_UNSUPPORTED;
   }
 
-  // Call hex_loop_analyze_arena for natural loops
-  if (hex_loop_analyze_arena(scratch, num_blocks, succ_off, edge_cnt ? succ_dst : nullptr,
-                             0, nullptr, nullptr, &ctx.loops) != HEX_OK) {
-    return HEX_ERR_UNSUPPORTED;
+  // Connect Phase 2a/2b unified arm64_decode + ir_ssa engine in a scoped scratch frame
+  // to verify arena-scaled SSA construction (up to 8192 words) and irreducibility status.
+  bool ssa_irreducible = false;
+  bool ssa_checked = false;
+  {
+    hex::ArenaScope ssa_scope(scratch);
+    hex::decompiler::ir::SsaBuildOptions ssa_opts{};
+    ssa_opts.is_swift_abi = ctx.is_swift_abi;
+    ssa_opts.run_optimize = true;
+    hex::decompiler::ir::SsaFunction ssa_fn{};
+    if (hex::decompiler::ir::build_and_optimize_arm64_ssa(
+            scratch, words, word_count, base_addr, &ssa_opts, &ssa_fn) == HEX_OK) {
+      ssa_checked = true;
+      ssa_irreducible = ssa_fn.irreducible_cfg;
+    }
   }
-  if (!ctx.loops.complete) return HEX_ERR_UNSUPPORTED;
 
-  // Reject irreducible CFGs cleanly
-  if (!is_cfg_reducible(ctx)) return HEX_ERR_UNSUPPORTED;
+  // Call hex_loop_analyze_arena for natural loops (irreducible CFGs may leave loops incomplete).
+  const HexStatus loop_st = hex_loop_analyze_arena(
+      scratch, num_blocks, succ_off, edge_cnt ? succ_dst : nullptr,
+      0, nullptr, nullptr, &ctx.loops);
+  const bool cfg_reducible =
+      (loop_st == HEX_OK) &&
+      ctx.loops.complete &&
+      (ssa_checked ? !ssa_irreducible : is_cfg_reducible(ctx));
 
   // Analyze stack frame & promote non-escaping scalar stack slots
   if (!analyze_stack_frame(ctx)) return HEX_ERR_UNSUPPORTED;
@@ -4250,7 +4368,12 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   body_buf[0] = '\0';
 
   TextWriter bw{body_buf, kMaxTextBytes, 0u, 1u, false, body_lm, kMaxLineMap, 0u};
-  emit_region(ctx, bw, 0, -1, -1, -1, -1, 1u, 0u);
+  if (cfg_reducible) {
+    emit_region(ctx, bw, 0, -1, -1, -1, -1, 1u, 0u);
+  } else {
+    // Irreducible CFG fallback: emit clean goto-labeled blocks.
+    emit_irreducible_cfg_blocks(ctx, bw, 1u);
+  }
   if (ctx.struct_failed || bw.overflow) return HEX_ERR_UNSUPPORTED;
 
   // Verify every reachable block was emitted cleanly

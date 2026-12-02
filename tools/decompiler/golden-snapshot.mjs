@@ -710,7 +710,7 @@ function readIrShadowStats(ex) {
       const succeeded = attempted ? packed > 0 : null;
       return { present: true, attempted, succeeded };
     }
-    const outSize = 64;
+    const outSize = 168;
     const outPtr = ex.hex_engine_scratch_alloc(outSize);
     if (!outPtr) {
       return { present: true, attempted: false, succeeded: null };
@@ -721,6 +721,16 @@ function readIrShadowStats(ex) {
       return { present: true, attempted: false, succeeded: null };
     }
     const dv = new DataView(ex.memory.buffer);
+    const magic = dv.getUint32(outPtr, true);
+    const HEX_IR_SHADOW_STATS_MAGIC = 0x53524948;
+    if (magic === HEX_IR_SHADOW_STATS_MAGIC) {
+      const totalRuns = dv.getUint32(outPtr + 12, true);
+      const succeededCount = dv.getUint32(outPtr + 16, true);
+      const lastStatus = dv.getInt32(outPtr + 24, true);
+      const attempted = totalRuns > 0;
+      const succeeded = attempted ? (succeededCount > 0 && lastStatus === HEX_OK) : null;
+      return { present: true, attempted, succeeded };
+    }
     const attemptedCount = dv.getUint32(outPtr, true);
     const succeededCount = dv.getUint32(outPtr + 4, true);
     const attempted = attemptedCount > 0;
@@ -1057,6 +1067,9 @@ function runVerify(manifestPath, { shadowReportPath = null } = {}) {
     }
 
     if (shadowReportPath !== null) {
+      if (typeof ex.hex_engine_ir_shadow_reset === 'function') {
+        ex.hex_engine_ir_shadow_reset();
+      }
       const shadowEmitFlags = ((entry.emit_flags >>> 0) | HEX_EMIT_FLAG_IR_SHADOW) >>> 0;
       const shadowRun = runDecompileOnce(ex, {
         words,

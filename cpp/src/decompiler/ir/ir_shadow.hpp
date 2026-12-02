@@ -11,8 +11,7 @@
 extern "C" {
 #endif
 
-// Emit flag enabling IR shadow telemetry probe (non-overlapping with c_emitter.hpp flags).
-static const uint32_t HEX_EMIT_FLAG_IR_SHADOW = 1u << 8u;
+// HEX_EMIT_FLAG_IR_SHADOW (1u << 8u) is defined in decompiler/c_emitter.hpp.
 
 // ABI header constants for HexIrShadowStats.
 static const uint32_t HEX_IR_SHADOW_STATS_MAGIC = 0x53524948u;  // "HIRS"
