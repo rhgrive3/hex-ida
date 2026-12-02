@@ -65,6 +65,11 @@ export const NAME_MATCH_TIER = Object.freeze({
 
 const UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
 
+// adaptCxxMembers 経由で正規化された C++ メンバ ivar を識別する内部 WeakSet。
+// ObjC クラスに偽装された ivar.source === 'cxx' を拒否する契約を維持しつつ、
+// opts.cxxMembers / opts.fields?.cxxMembers 経由の正規入力を許可する。
+const adaptedCxxMembers = new WeakSet();
+
 function utf8ByteLength(text) {
   if (typeof text !== 'string' || !text.length) return 0;
   if (UTF8_ENCODER) return UTF8_ENCODER.encode(text).byteLength;
@@ -82,68 +87,265 @@ function utf8ByteLength(text) {
   return bytes;
 }
 
+function normalizeSwiftIvar(className, f, index, swiftKind = null) {
+  if (!f || f.indirect) return null;
+  const name = typeof f.name === 'string' && f.name
+    ? f.name
+    : (typeof f.fieldName === 'string' && f.fieldName ? f.fieldName : null);
+  if (!name) return null;
+  const offset = Number.isSafeInteger(f.offset) ? f.offset : null;
+  const size = Number.isSafeInteger(f.size) && f.size > 0 ? f.size : null;
+  return {
+    name,
+    offset,
+    size,
+    type: f.type || { kind: 'unknown', raw: f.mangledType || f.rawType || null },
+    mangledType: f.mangledType || f.rawType || null,
+    mutable: f.mutable ?? null,
+    property: f.property || null,
+    source: 'swift',
+    swiftKind: f.swiftKind || swiftKind || null,
+    key: f.key || `swift:${className}#${offset ?? index}#${name}`,
+  };
+}
+
+function adaptSwiftClassEntry(cls) {
+  if (!cls) return null;
+  const className = cls.qualifiedName || cls.name || cls.className;
+  if (!className || typeof className !== 'string') return null;
+  const rawList = Array.isArray(cls.ivars)
+    ? cls.ivars
+    : (Array.isArray(cls.fields) ? cls.fields : null);
+  if (!rawList) return null;
+  const ivars = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const norm = normalizeSwiftIvar(className, rawList[i], i, cls.swiftKind || cls.kind || null);
+    if (norm) ivars.push(norm);
+  }
+  if (!ivars.length) return null;
+  return {
+    name: className,
+    superName: cls.superName || null,
+    instanceSize: Number.isSafeInteger(cls.instanceSize) ? cls.instanceSize : 0,
+    ivars,
+    methods: Array.isArray(cls.methods) ? cls.methods : [],
+    source: 'swift',
+    swiftKind: cls.swiftKind || cls.kind || null,
+  };
+}
+
 /**
- * Swift メタデータモデル（buildSwiftMetadataModel の出力）または
- * 既に FieldIndex 互換の Swift クラス表から、候補収集用のクラス配列へ正規化する。
+ * Swift メタデータモデル（buildSwiftMetadataModel の出力）、FieldIndex 互換の
+ * Swift クラス表（Map / { classes: Map }）、またはクラス/フラットフィールド配列から、
+ * 候補収集用の統一クラス配列へ正規化する。
  */
 export function adaptSwiftFields(swiftInput) {
   if (!swiftInput) return [];
-  if (swiftInput.classes instanceof Map) {
+  if (swiftInput instanceof Map) {
     const out = [];
-    for (const cls of swiftInput.classes.values()) {
-      if (!cls || !cls.name) continue;
-      out.push(cls.source === 'swift' ? cls : Object.assign({}, cls, { source: 'swift' }));
+    for (const cls of swiftInput.values()) {
+      const entry = adaptSwiftClassEntry(cls);
+      if (entry) out.push(entry);
     }
     return out;
   }
-  const types = Array.isArray(swiftInput.types) ? swiftInput.types : [];
-  if (!types.length) return [];
-  const out = [];
-  for (const t of types) {
-    if (!t || (t.kind !== 'class' && t.kind !== 'struct')) continue;
-    const className = t.qualifiedName || t.name;
-    if (!className) continue;
-    const ivars = [];
-    for (let i = 0; i < (t.fields || []).length; i++) {
-      const f = t.fields[i];
-      if (!f || f.indirect || typeof f.name !== 'string' || !f.name) continue;
-      const offset = Number.isSafeInteger(f.offset) ? f.offset : null;
-      const size = Number.isSafeInteger(f.size) && f.size > 0 ? f.size : null;
-      ivars.push({
-        name: f.name,
-        offset,
-        size,
-        type: f.type || { kind: 'unknown', raw: f.mangledType || null },
-        mangledType: f.mangledType || null,
-        mutable: f.mutable ?? null,
-        property: f.property || null,
+  if (swiftInput.classes instanceof Map) {
+    return adaptSwiftFields(swiftInput.classes);
+  }
+  if (Array.isArray(swiftInput.types)) {
+    const out = [];
+    for (const t of swiftInput.types) {
+      if (!t || (t.kind !== 'class' && t.kind !== 'struct')) continue;
+      const entry = adaptSwiftClassEntry(t);
+      if (entry) out.push(entry);
+    }
+    return out;
+  }
+  if (Array.isArray(swiftInput)) {
+    const out = [];
+    const grouped = new Map();
+    for (let i = 0; i < swiftInput.length; i++) {
+      const item = swiftInput[i];
+      if (!item || typeof item !== 'object') continue;
+      if (Array.isArray(item.ivars) || Array.isArray(item.fields)) {
+        if (item.kind && item.kind !== 'class' && item.kind !== 'struct') continue;
+        const entry = adaptSwiftClassEntry(item);
+        if (entry) out.push(entry);
+        continue;
+      }
+      const className = item.className || item.qualifiedName || item.owner;
+      if (!className || typeof className !== 'string') continue;
+      let list = grouped.get(className);
+      if (!list) {
+        list = [];
+        grouped.set(className, list);
+      }
+      const norm = normalizeSwiftIvar(className, item, list.length, item.swiftKind || item.kind || null);
+      if (norm) list.push(norm);
+    }
+    for (const [className, ivars] of grouped) {
+      if (!ivars.length) continue;
+      out.push({
+        name: className,
+        superName: null,
+        instanceSize: 0,
+        ivars,
+        methods: [],
         source: 'swift',
-        swiftKind: t.kind,
-        key: `swift:${className}#${offset ?? i}#${f.name}`,
+        swiftKind: ivars[0]?.swiftKind || null,
       });
     }
-    if (!ivars.length) continue;
-    out.push({
-      name: className,
-      superName: t.superName || null,
-      instanceSize: Number.isSafeInteger(t.instanceSize) ? t.instanceSize : 0,
-      ivars,
-      methods: Array.isArray(t.methods) ? t.methods : [],
-      source: 'swift',
-      swiftKind: t.kind,
-    });
+    return out;
   }
-  return out;
+  return [];
+}
+
+function normalizeCxxMemberIvar(className, m, index) {
+  if (!m || typeof m !== 'object') return null;
+  const name = typeof m.name === 'string' && m.name
+    ? m.name
+    : (typeof m.memberName === 'string' && m.memberName
+      ? m.memberName
+      : (typeof m.fieldName === 'string' && m.fieldName ? m.fieldName : null));
+  if (!name) return null;
+  const offset = Number.isSafeInteger(m.offset) ? m.offset : null;
+  const size = Number.isSafeInteger(m.size) && m.size > 0 ? m.size : null;
+  const iv = {
+    name,
+    offset,
+    size,
+    type: m.type || { kind: 'unknown', raw: m.rawType || null },
+    property: m.property || null,
+    anonymous: !!m.anonymous,
+    source: 'cxx',
+    classIdentity: m.classIdentity || { kind: 'named', className },
+    key: m.key || `cxx:${className}#${offset ?? index}#${name}`,
+  };
+  if (m.addr != null) iv.addr = m.addr;
+  if (Array.isArray(m.sites)) iv.sites = m.sites;
+  adaptedCxxMembers.add(iv);
+  return iv;
+}
+
+function adaptCxxClassEntry(cls) {
+  if (!cls || typeof cls !== 'object') return null;
+  const className = cls.name || cls.className || cls.qualifiedName;
+  if (!className || typeof className !== 'string') return null;
+  const rawList = Array.isArray(cls.ivars)
+    ? cls.ivars
+    : (Array.isArray(cls.members)
+      ? cls.members
+      : (Array.isArray(cls.fields) ? cls.fields : null));
+  if (!rawList) return null;
+  const ivars = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const norm = normalizeCxxMemberIvar(className, rawList[i], i);
+    if (norm) ivars.push(norm);
+  }
+  if (!ivars.length) return null;
+  return {
+    name: className,
+    superName: cls.superName || null,
+    instanceSize: Number.isSafeInteger(cls.instanceSize) ? cls.instanceSize : 0,
+    ivars,
+    methods: Array.isArray(cls.methods) ? cls.methods : [],
+    source: 'cxx',
+    classIdentity: cls.classIdentity || { kind: 'named', className },
+  };
+}
+
+/**
+ * C++ メンバ一覧（Array / Map / { classes: Map }）から、候補収集用の統一クラス配列へ正規化する。
+ */
+export function adaptCxxMembers(cxxMembersInput) {
+  if (!cxxMembersInput) return [];
+  if (cxxMembersInput instanceof Map) {
+    const out = [];
+    for (const cls of cxxMembersInput.values()) {
+      const entry = adaptCxxClassEntry(cls);
+      if (entry) out.push(entry);
+    }
+    return out;
+  }
+  if (cxxMembersInput.classes instanceof Map) {
+    return adaptCxxMembers(cxxMembersInput.classes);
+  }
+  if (Array.isArray(cxxMembersInput)) {
+    const out = [];
+    const grouped = new Map();
+    for (let i = 0; i < cxxMembersInput.length; i++) {
+      const item = cxxMembersInput[i];
+      if (!item || typeof item !== 'object') continue;
+      if (Array.isArray(item.ivars) || Array.isArray(item.members) || Array.isArray(item.fields)) {
+        const entry = adaptCxxClassEntry(item);
+        if (entry) out.push(entry);
+        continue;
+      }
+      const className = item.className || item.owner || item.qualifiedName;
+      if (!className || typeof className !== 'string') continue;
+      let list = grouped.get(className);
+      if (!list) {
+        list = [];
+        grouped.set(className, list);
+      }
+      const norm = normalizeCxxMemberIvar(className, item, list.length);
+      if (norm) list.push(norm);
+    }
+    for (const [className, ivars] of grouped) {
+      if (!ivars.length) continue;
+      out.push({
+        name: className,
+        superName: null,
+        instanceSize: 0,
+        ivars,
+        methods: [],
+        source: 'cxx',
+        classIdentity: { kind: 'named', className },
+      });
+    }
+    return out;
+  }
+  return [];
+}
+
+function collectAdaptedClasses(inputs, adapter) {
+  if (!inputs) return [];
+  if (Array.isArray(inputs)) {
+    // 呼び出し側が複数ソース配列（例: [o.swiftModel, o.fields?.swiftClasses]）を渡すケースと
+    // 単一の要素配列（例: [{ className, name }]）を区別するため、composeCandidateFields 側で
+    // 複数ソースを展開して渡す。
+    return adapter(inputs);
+  }
+  return adapter(inputs);
 }
 
 /**
  * ObjC / C++ / Swift のフィールド表を単一の決定的なビューへ統合する。
- * Swift 入力が省略された場合は composePinpointFields(fields, cxxFields) をそのまま返す。
+ * 追加の Swift / C++ メンバ入力が省略された場合は composePinpointFields(fields, cxxFields) をそのまま返す。
  */
-export function composeCandidateFields(fields, cxxFields, swiftInput = null) {
+export function composeCandidateFields(fields, cxxFields, swiftInput = null, cxxMembersInput = null) {
   const base = composePinpointFields(fields, cxxFields);
-  const swiftClasses = adaptSwiftFields(swiftInput);
-  if (!swiftClasses.length) return base;
+  const extraClasses = [];
+
+  const swiftList = Array.isArray(swiftInput) && swiftInput.__multiSource
+    ? swiftInput
+    : (swiftInput ? [swiftInput] : []);
+  for (const src of swiftList) {
+    for (const cls of collectAdaptedClasses(src, adaptSwiftFields)) {
+      extraClasses.push({ tag: 'swift', cls });
+    }
+  }
+
+  const cxxList = Array.isArray(cxxMembersInput) && cxxMembersInput.__multiSource
+    ? cxxMembersInput
+    : (cxxMembersInput ? [cxxMembersInput] : []);
+  for (const src of cxxList) {
+    for (const cls of collectAdaptedClasses(src, adaptCxxMembers)) {
+      extraClasses.push({ tag: 'cxx', cls });
+    }
+  }
+
+  if (!extraClasses.length) return base;
 
   const classes = new Map(base?.classes || []);
   const existingByName = new Map();
@@ -160,18 +362,18 @@ export function composeCandidateFields(fields, cxxFields, swiftInput = null) {
   }
 
   let added = 0;
-  for (const scls of swiftClasses) {
-    const existingFields = existingByName.get(scls.name);
+  for (const { tag, cls: extraCls } of extraClasses) {
+    const existingFields = existingByName.get(extraCls.name);
     const uniqueIvars = existingFields
-      ? (scls.ivars || []).filter((iv) => iv && typeof iv.name === 'string' && !existingFields.has(iv.name))
-      : (scls.ivars || []);
+      ? (extraCls.ivars || []).filter((iv) => iv && typeof iv.name === 'string' && !existingFields.has(iv.name))
+      : (extraCls.ivars || []);
     if (!uniqueIvars.length) continue;
-    const entry = uniqueIvars === scls.ivars
-      ? scls
-      : Object.assign({}, scls, { ivars: uniqueIvars });
-    classes.set(Symbol(`swift:${scls.name}`), entry);
+    const entry = uniqueIvars === extraCls.ivars
+      ? extraCls
+      : Object.assign({}, extraCls, { ivars: uniqueIvars });
+    classes.set(Symbol(`${tag}:${extraCls.name}`), entry);
     if (!existingFields) {
-      existingByName.set(scls.name, new Set(uniqueIvars.map((iv) => iv.name)));
+      existingByName.set(extraCls.name, new Set(uniqueIvars.map((iv) => iv.name)));
     } else {
       for (const iv of uniqueIvars) existingFields.add(iv.name);
     }
@@ -240,7 +442,9 @@ export function buildClassContext(cls, goal, categoryOf, classStringHits, vendor
   const cxx = cls.source === 'cxx';
   const info = cxx ? null : (categoryOf ? categoryOf.get(cls.name) || null : null);
   const wanted = goal && Object.hasOwn(GOAL_TO_CATEGORY, goal.id) ? GOAL_TO_CATEGORY[goal.id] : [];
-  const nameHit = cxx && cls.classIdentity?.kind !== 'named' ? null : matchText(goal, cls.name);
+  const nameHit = cxx && cls.classIdentity && cls.classIdentity.kind !== 'named'
+    ? null
+    : matchText(goal, cls.name);
 
   let siblings = 0;
   if (typeof precomputedSiblings === 'number') {
@@ -418,7 +622,8 @@ export function findAccessors(cls, iv) {
  *
  * @param {object} goal
  * @param {{
- *   fields?: object, cxxFields?: object, swiftFields?: object, swiftModel?: object,
+ *   fields?: object, cxxFields?: object, cxxMembers?: object|Array,
+ *   swiftFields?: object, swiftModel?: object,
  *   program?: object, strings?: Array, matchedStrings?: Array, map?: object
  * }} opts
  * @returns {{
@@ -429,7 +634,27 @@ export function findAccessors(cls, iv) {
  */
 export function collectFieldCandidates(goal, opts) {
   const o = opts || {};
-  const fields = composeCandidateFields(o.fields, o.cxxFields, o.swiftFields || o.swiftModel || null);
+  const swiftSources = [
+    o.swiftModel,
+    o.swiftFields,
+    o.fields?.swiftModel,
+    o.fields?.swiftClasses,
+    o.fields?.swiftFields,
+  ].filter(Boolean);
+  swiftSources.__multiSource = true;
+
+  const cxxMemberSources = [
+    o.cxxMembers,
+    o.fields?.cxxMembers,
+  ].filter(Boolean);
+  cxxMemberSources.__multiSource = true;
+
+  const fields = composeCandidateFields(
+    o.fields,
+    o.cxxFields,
+    swiftSources.length ? swiftSources : null,
+    cxxMemberSources.length ? cxxMemberSources : null,
+  );
   if (!goal || !fields || !fields.classCount) {
     return { fields: fields || null, universe: 0, raw: [] };
   }
@@ -466,22 +691,29 @@ export function collectFieldCandidates(goal, opts) {
     for (let i = 0; i < ivars.length; i++) {
       const iv = ivars[i];
       universe++;
-      const cxx = isCxxMemberField(iv, cls);
-      if ((cls.source === 'cxx' || iv.source === 'cxx') && !cxx) continue;
-      const swift = !cxx && (cls.source === 'swift' || iv.source === 'swift');
-      const source = cxx ? 'cxx' : (swift ? 'swift' : 'objc');
+      const canonicalCxx = isCxxMemberField(iv, cls);
+      const isAdaptedCxx = !canonicalCxx && (
+        adaptedCxxMembers.has(iv) ||
+        (clsCxx && (iv.source === 'cxx' || iv.source == null))
+      );
+      if (!canonicalCxx && !isAdaptedCxx && (clsCxx || iv.source === 'cxx')) continue;
+      const cxx = canonicalCxx;
+      const swift = !canonicalCxx && !isAdaptedCxx && (cls.source === 'swift' || iv.source === 'swift');
+      const source = (canonicalCxx || isAdaptedCxx) ? 'cxx' : (swift ? 'swift' : 'objc');
       const { nameHit, propHit } = perIvar[i];
       const fit = typeFits(goal, iv.type);
-      if (!cxx && fit === 'conflict' && !nameHit && !propHit) continue;
-      if (!cxx && !nameHit && !propHit && !ctx.categoryHit && !ctx.nameHit) continue;
+      if (!canonicalCxx && fit === 'conflict' && !nameHit && !propHit) continue;
+      if (!canonicalCxx && !nameHit && !propHit && !ctx.categoryHit && !ctx.nameHit) continue;
 
       const nameMatch = classifyFieldNameMatch(goal, iv, nameHit, propHit);
       const accessors = findAccessors(cls, iv);
-      const key = cxx
+      const key = canonicalCxx
         ? iv.key
-        : (swift
-          ? (iv.key || `swift:${cls.name}#${iv.offset ?? i}#${iv.name}`)
-          : `${cls.name}#${iv.offset}#${iv.name}`);
+        : (isAdaptedCxx
+          ? (iv.key || `cxx:${cls.name}#${iv.offset ?? i}#${iv.name}`)
+          : (swift
+            ? (iv.key || `swift:${cls.name}#${iv.offset ?? i}#${iv.name}`)
+            : `${cls.name}#${iv.offset}#${iv.name}`));
 
       raw.push({
         key,
