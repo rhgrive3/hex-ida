@@ -1,0 +1,822 @@
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "decompiler/ir/ir_core.hpp"
+#include "decompiler/ir/ir_expr_simplify.hpp"
+#include "decompiler/ir/ir_naming.hpp"
+#include "decompiler/ir/ir_objc_swift.hpp"
+#include "decompiler/user_context.hpp"
+
+using namespace hex::decompiler;
+using namespace hex::decompiler::ir;
+
+namespace {
+
+static uint32_t g_checks = 0u;
+
+#define CHECK(cond) do { assert(cond); ++g_checks; } while (0)
+
+struct IrBuilder {
+  IrInst insts[128];
+  uint32_t count = 0u;
+
+  IrBuilder() { std::memset(insts, 0, sizeof(insts)); }
+
+  uint32_t add(IrOp op, uint8_t width = 64u, uint32_t src0 = kNoVal,
+               uint32_t src1 = kNoVal, uint32_t src2 = kNoVal,
+               uint64_t imm = 0ULL, uint8_t subop = 0u, uint32_t slot = kNoVal) {
+    assert(count < 128u);
+    IrInst& ins = insts[count];
+    ins = IrInst{};
+    ins.op = op;
+    ins.width = width;
+    ins.subop = subop;
+    ins.dead = 0u;
+    ins.block = 0u;
+    ins.slot = slot;
+    ins.src0 = src0;
+    ins.src1 = src1;
+    ins.src2 = src2;
+    ins.mem_token = kNoVal;
+    ins.imm = imm;
+    ins.pc = 0x10000ULL + static_cast<uint64_t>(count) * 4ULL;
+    ins.var_idx = -1;
+    return count++;
+  }
+
+  uint32_t param(uint32_t slot, uint8_t width = 64u) {
+    return add(OP_PARAM, width, kNoVal, kNoVal, kNoVal, 0ULL, 0u, slot);
+  }
+
+  uint32_t callee_saved(uint32_t slot, uint8_t width = 64u) {
+    return add(OP_CALLEE_SAVED, width, kNoVal, kNoVal, kNoVal, 0ULL, 0u, slot);
+  }
+
+  uint32_t konst(uint64_t imm, uint8_t width = 64u) {
+    return add(OP_CONST, width, kNoVal, kNoVal, kNoVal, imm, 0u, kNoVal);
+  }
+};
+
+// =============================================================================
+// 1. NZCV Flag -> Comparison Folding Tests
+// =============================================================================
+
+static void test_nzcv_comparison_folding() {
+  IrBuilder b;
+  const uint32_t p0 = b.param(reg_slot_gp(0u), 32u);
+  const uint32_t p1 = b.param(reg_slot_gp(1u), 32u);
+  const uint32_t fl_sub = b.add(OP_FLAG_SUB, 32u, p0, p1);
+
+  struct Case {
+    uint8_t cond;
+    CmpOp expected;
+    const char* tok;
+    uint8_t is_signed;
+  };
+  const Case sub_cases[] = {
+      {0x0u, CMP_EQ,  "==", 0u},
+      {0x1u, CMP_NE,  "!=", 0u},
+      {0x2u, CMP_UGE, ">=", 0u},
+      {0x3u, CMP_ULT, "<",  0u},
+      {0x8u, CMP_UGT, ">",  0u},
+      {0x9u, CMP_ULE, "<=", 0u},
+      {0xAu, CMP_SGE, ">=", 1u},
+      {0xBu, CMP_SLT, "<",  1u},
+      {0xCu, CMP_SGT, ">",  1u},
+      {0xDu, CMP_SLE, "<=", 1u},
+  };
+  for (const auto& tc : sub_cases) {
+    FoldedCmp fc{};
+    CHECK(fold_nzcv_comparison(b.insts, b.count, fl_sub, tc.cond, &fc));
+    CHECK(fc.op == tc.expected);
+    CHECK(fc.is_signed == tc.is_signed);
+    CHECK(fc.lhs == p0 && fc.rhs == p1);
+    CHECK(std::strcmp(cmp_op_token(fc.op), tc.tok) == 0);
+    CHECK(invert_cmp_op(invert_cmp_op(fc.op)) == fc.op);
+  }
+
+  // TST sign-bit mask: TST(x, 0x80000000) EQ -> x >= 0, NE -> x < 0
+  const uint32_t sign_mask = b.konst(0x80000000ULL, 32u);
+  const uint32_t fl_tst = b.add(OP_FLAG_TST, 32u, p0, sign_mask);
+  {
+    FoldedCmp fc{};
+    CHECK(fold_nzcv_comparison(b.insts, b.count, fl_tst, 0x0u, &fc));
+    CHECK(fc.op == CMP_SGE && fc.is_signed == 1u && fc.rhs_is_zero == 1u);
+    CHECK(fold_nzcv_comparison(b.insts, b.count, fl_tst, 0x1u, &fc));
+    CHECK(fc.op == CMP_SLT && fc.is_signed == 1u && fc.rhs_is_zero == 1u);
+  }
+
+  // ADD with rhs == 0: signed comparisons against 0
+  const uint32_t zero32 = b.konst(0ULL, 32u);
+  const uint32_t fl_add0 = b.add(OP_FLAG_ADD, 32u, p0, zero32);
+  {
+    FoldedCmp fc{};
+    CHECK(fold_nzcv_comparison(b.insts, b.count, fl_add0, 0xBu, &fc));
+    CHECK(fc.op == CMP_SLT && fc.is_signed == 1u && fc.rhs_is_zero == 1u);
+    CHECK(fold_nzcv_comparison(b.insts, b.count, fl_add0, 0xCu, &fc));
+    CHECK(fc.op == CMP_SGT && fc.is_signed == 1u && fc.rhs_is_zero == 1u);
+  }
+
+  // Constant comparison folding in BlockTerm & OP_SELECT via simplify_ir_expressions
+  const uint32_t c_neg5 = b.konst(static_cast<uint64_t>(static_cast<uint32_t>(-5)), 32u);
+  const uint32_t c_pos3 = b.konst(3ULL, 32u);
+  const uint32_t fl_const = b.add(OP_FLAG_SUB, 32u, c_neg5, c_pos3);
+  const uint32_t sel_signed = b.add(OP_SELECT, 32u, fl_const, p0, p1, 0ULL, 0xBu);  // -5 < 3 (signed) -> true -> p0
+
+  BlockTerm terms[1]{};
+  terms[0].op = TERM_COND_FLAG;
+  terms[0].width = 32u;
+  terms[0].cond = 0x3u;  // (uint32)(-5) < 3 (unsigned) -> false -> succ_false
+  terms[0].val = fl_const;
+  terms[0].succ_true = 1;
+  terms[0].succ_false = 2;
+
+  FoldedCmp blk_cmps[1]{};
+  FoldedCmp sel_cmps[128]{};
+  ExprSimplifyOutputs outs{};
+  outs.block_cmps = blk_cmps;
+  outs.block_cmp_cap = 1u;
+  outs.select_cmps = sel_cmps;
+  outs.select_cmp_cap = 128u;
+  ExprSimplifyStats stats{};
+
+  simplify_ir_expressions(b.insts, &b.count, 128u, terms, 1u, nullptr, &outs, &stats);
+  CHECK(stats.nzcv_folds >= 2u);
+  CHECK(sel_cmps[sel_signed].op == CMP_ALWAYS_TRUE && sel_cmps[sel_signed].const_val == 1u);
+  CHECK(b.insts[sel_signed].op == OP_COPY && b.insts[sel_signed].src0 == p0);
+  CHECK(blk_cmps[0].op == CMP_ALWAYS_FALSE && blk_cmps[0].const_val == 0u);
+  CHECK(terms[0].op == TERM_BR && terms[0].succ_true == 2);
+}
+
+// =============================================================================
+// 2. Pointer Arithmetic -> Array Index / Struct Field Offset Recognition
+// =============================================================================
+
+static void test_pointer_and_array_recognition() {
+  IrBuilder b;
+  const uint32_t base = b.param(reg_slot_gp(0u), 64u);
+  const uint32_t idx32 = b.param(reg_slot_gp(1u), 32u);
+  const uint32_t idx_sext = b.add(OP_SEXT, 64u, idx32);
+
+  // Case 1: base + (idx << 3) -> array index with scale 8
+  const uint32_t sh3 = b.konst(3ULL, 64u);
+  const uint32_t scaled8 = b.add(OP_SHL, 64u, idx_sext, sh3);
+  const uint32_t addr_arr = b.add(OP_ADD, 64u, base, scaled8);
+
+  PtrAccessInfo info{};
+  CHECK(analyze_pointer_expr(b.insts, b.count, addr_arr, 8u, &info));
+  CHECK(info.kind == PTR_EXPR_ARRAY_INDEX);
+  CHECK(info.base_val == base);
+  CHECK(info.index_val == idx32);
+  CHECK(info.scale == 8ULL);
+  CHECK(info.index_signed == 1u);
+  CHECK(info.field_offset == 0LL);
+
+  // Case 2: (idx * 24) + base + 12 -> array of structs + field offset 12
+  const uint32_t c24 = b.konst(24ULL, 64u);
+  const uint32_t scaled24 = b.add(OP_MUL, 64u, idx_sext, c24);
+  const uint32_t arr_base = b.add(OP_ADD, 64u, scaled24, base);
+  const uint32_t c12 = b.konst(12ULL, 64u);
+  const uint32_t addr_arr_field = b.add(OP_ADD, 64u, arr_base, c12);
+
+  CHECK(analyze_pointer_expr(b.insts, b.count, addr_arr_field, 4u, &info));
+  CHECK(info.kind == PTR_EXPR_ARRAY_STRUCT_FIELD);
+  CHECK(info.base_val == base);
+  CHECK(info.index_val == idx32);
+  CHECK(info.scale == 24ULL);
+  CHECK(info.field_offset == 12LL);
+
+  // Case 3: chained struct field offset (base + 16) + 8 = base + 24
+  const uint32_t c16 = b.konst(16ULL, 64u);
+  const uint32_t c8 = b.konst(8ULL, 64u);
+  const uint32_t addr_f1 = b.add(OP_ADD, 64u, base, c16);
+  const uint32_t addr_f2 = b.add(OP_ADD, 64u, addr_f1, c8);
+
+  CHECK(analyze_pointer_expr(b.insts, b.count, addr_f2, 8u, &info));
+  CHECK(info.kind == PTR_EXPR_STRUCT_FIELD);
+  CHECK(info.base_val == base);
+  CHECK(info.field_offset == 24LL);
+
+  // Case 4: negative offset base - 16
+  const uint32_t addr_neg = b.add(OP_SUB, 64u, base, c16);
+  CHECK(analyze_pointer_expr(b.insts, b.count, addr_neg, 4u, &info));
+  CHECK(info.kind == PTR_EXPR_STRUCT_FIELD);
+  CHECK(info.base_val == base);
+  CHECK(info.field_offset == -16LL);
+
+  // Integrated memory load pass via simplify_ir_expressions
+  const uint32_t ld_arr = b.add(OP_MEM_LOAD, 64u, addr_arr);
+  b.insts[ld_arr].mem_bytes = 8u;
+  const uint32_t ld_fld = b.add(OP_MEM_LOAD, 64u, addr_f2);
+  b.insts[ld_fld].mem_bytes = 8u;
+
+  PtrAccessInfo ptr_tbl[128]{};
+  ExprSimplifyOutputs outs{};
+  outs.ptr_accesses = ptr_tbl;
+  outs.ptr_access_cap = 128u;
+  ExprSimplifyStats stats{};
+  simplify_ir_expressions(b.insts, &b.count, 128u, nullptr, 0u, nullptr, &outs, &stats);
+  CHECK(stats.ptr_array_matches == 1u);
+  CHECK(stats.ptr_field_matches == 1u);
+  CHECK(ptr_tbl[ld_arr].kind == PTR_EXPR_ARRAY_INDEX && ptr_tbl[ld_arr].scale == 8ULL);
+  CHECK(ptr_tbl[ld_fld].kind == PTR_EXPR_STRUCT_FIELD && ptr_tbl[ld_fld].field_offset == 24LL);
+}
+
+// =============================================================================
+// 3. Magic-Constant Division & Modulo Recovery Tests
+// =============================================================================
+
+static void test_magic_division_and_modulo() {
+  // 3a. Unsigned 32-bit x / 10 and x % 10: M = 0xCCCCCCCD, shift = 35
+  {
+    IrBuilder b;
+    const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+    const uint32_t xz = b.add(OP_ZEXT, 64u, x);
+    const uint32_t m = b.konst(0xCCCCCCCDULL, 64u);
+    const uint32_t prod = b.add(OP_MUL, 64u, xz, m);
+    const uint32_t sh = b.konst(35ULL, 64u);
+    const uint32_t q = b.add(OP_LSR, 64u, prod, sh);
+    const uint32_t c10 = b.konst(10ULL, 32u);
+    const uint32_t q10 = b.add(OP_MUL, 32u, q, c10);
+    const uint32_t rem = b.add(OP_SUB, 32u, x, q10);
+
+    MagicDivMatch md{};
+    CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+    CHECK(md.matched && !md.is_signed && !md.is_modulo && md.width == 32u);
+    CHECK(md.dividend == x && md.divisor == 10ULL);
+
+    CHECK(match_magic_div_mod(b.insts, b.count, rem, &md));
+    CHECK(md.matched && !md.is_signed && md.is_modulo && md.width == 32u);
+    CHECK(md.dividend == x && md.divisor == 10ULL && md.quotient_inst == q);
+
+    // Run full simplify_ir_expressions and verify in-place rewrite to OP_UDIV
+    MagicDivMatch md_tbl[128]{};
+    ExprSimplifyOutputs outs{};
+    outs.magic_divs = md_tbl;
+    outs.magic_div_cap = 128u;
+    ExprSimplifyStats stats{};
+    simplify_ir_expressions(b.insts, &b.count, 128u, nullptr, 0u, nullptr, &outs, &stats);
+    CHECK(stats.magic_div_recoveries == 1u);
+    CHECK(stats.magic_mod_recoveries == 1u);
+    CHECK(b.insts[q].op == OP_UDIV && b.insts[q].src0 == x);
+    CHECK(b.insts[b.insts[q].src1].op == OP_CONST && b.insts[b.insts[q].src1].imm == 10ULL);
+    CHECK(md_tbl[rem].matched && md_tbl[rem].is_modulo && md_tbl[rem].divisor == 10ULL);
+  }
+
+  // 3b. Unsigned 32-bit add-fixup x / 7: M = 0x24924925, t = (x*M)>>32, q = (t + ((x - t) >> 1)) >> 2
+  {
+    IrBuilder b;
+    const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+    const uint32_t xz = b.add(OP_ZEXT, 64u, x);
+    const uint32_t m = b.konst(0x24924925ULL, 64u);
+    const uint32_t prod = b.add(OP_MUL, 64u, xz, m);
+    const uint32_t sh32 = b.konst(32ULL, 64u);
+    const uint32_t t = b.add(OP_LSR, 64u, prod, sh32);
+    const uint32_t diff = b.add(OP_SUB, 32u, x, t);
+    const uint32_t sh1 = b.konst(1ULL, 32u);
+    const uint32_t half = b.add(OP_LSR, 32u, diff, sh1);
+    const uint32_t sum = b.add(OP_ADD, 32u, t, half);
+    const uint32_t sh2 = b.konst(2ULL, 32u);
+    const uint32_t q = b.add(OP_LSR, 32u, sum, sh2);
+
+    MagicDivMatch md{};
+    CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+    CHECK(md.matched && !md.is_signed && !md.is_modulo && md.width == 32u);
+    CHECK(md.dividend == x && md.divisor == 7ULL);
+  }
+
+  // 3c. Unsigned 64-bit UMULH: x / 10 (M = 0xCCCCCCCCCCCCCCCD, post_shift = 3)
+  {
+    IrBuilder b;
+    const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+    const uint32_t m = b.konst(0xCCCCCCCCCCCCCCCDULL, 64u);
+    const uint32_t hi = b.add(OP_MUL, 64u, x, m, kNoVal, 0ULL, kMulSubopUmulh);
+    const uint32_t sh3 = b.konst(3ULL, 64u);
+    const uint32_t q = b.add(OP_LSR, 64u, hi, sh3);
+
+    MagicDivMatch md{};
+    CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+    CHECK(md.matched && !md.is_signed && !md.is_modulo && md.width == 64u);
+    CHECK(md.dividend == x && md.divisor == 10ULL);
+  }
+
+  // 3d. Signed 32-bit x / 3 (M = 0x55555556, shift = 32, + (x >> 31)) and x % 3
+  {
+    IrBuilder b;
+    const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+    const uint32_t xs = b.add(OP_SEXT, 64u, x);
+    const uint32_t m = b.konst(0x55555556ULL, 64u);
+    const uint32_t prod = b.add(OP_MUL, 64u, xs, m);
+    const uint32_t sh32 = b.konst(32ULL, 64u);
+    const uint32_t hi = b.add(OP_ASR, 64u, prod, sh32);
+    const uint32_t sh31 = b.konst(31ULL, 32u);
+    const uint32_t sign = b.add(OP_LSR, 32u, x, sh31);
+    const uint32_t q = b.add(OP_ADD, 32u, hi, sign);
+    const uint32_t c3 = b.konst(3ULL, 32u);
+    const uint32_t q3 = b.add(OP_MUL, 32u, q, c3);
+    const uint32_t rem = b.add(OP_SUB, 32u, x, q3);
+
+    MagicDivMatch md{};
+    CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+    CHECK(md.matched && md.is_signed && !md.is_modulo && md.width == 32u);
+    CHECK(md.dividend == x && md.divisor == 3ULL);
+
+    CHECK(match_magic_div_mod(b.insts, b.count, rem, &md));
+    CHECK(md.matched && md.is_signed && md.is_modulo && md.divisor == 3ULL);
+  }
+
+  // 3e. Signed 32-bit with add-x fixup: x / 7 (M = 0x92492493, post_shift = 2)
+  {
+    IrBuilder b;
+    const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+    const uint32_t xs = b.add(OP_SEXT, 64u, x);
+    const uint32_t m = b.konst(0xFFFFFFFF92492493ULL, 64u);
+    const uint32_t prod = b.add(OP_MUL, 64u, xs, m);
+    const uint32_t sh32 = b.konst(32ULL, 64u);
+    const uint32_t hi = b.add(OP_ASR, 64u, prod, sh32);
+    const uint32_t hi_x = b.add(OP_ADD, 32u, hi, x);
+    const uint32_t sh2 = b.konst(2ULL, 32u);
+    const uint32_t sh_res = b.add(OP_ASR, 32u, hi_x, sh2);
+    const uint32_t sh31 = b.konst(31ULL, 32u);
+    const uint32_t sign = b.add(OP_LSR, 32u, x, sh31);
+    const uint32_t q = b.add(OP_ADD, 32u, sh_res, sign);
+
+    MagicDivMatch md{};
+    CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+    CHECK(md.matched && md.is_signed && !md.is_modulo && md.width == 32u);
+    CHECK(md.dividend == x && md.divisor == 7ULL);
+  }
+
+  // 3f. Signed power-of-2 division: x / 8
+  {
+    IrBuilder b;
+    const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+    const uint32_t sh31 = b.konst(31ULL, 32u);
+    const uint32_t s = b.add(OP_ASR, 32u, x, sh31);
+    const uint32_t sh29 = b.konst(29ULL, 32u);
+    const uint32_t bias = b.add(OP_LSR, 32u, s, sh29);
+    const uint32_t adj = b.add(OP_ADD, 32u, x, bias);
+    const uint32_t sh3 = b.konst(3ULL, 32u);
+    const uint32_t q = b.add(OP_ASR, 32u, adj, sh3);
+
+    MagicDivMatch md{};
+    CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+    CHECK(md.matched && md.is_signed && !md.is_modulo && md.width == 32u);
+    CHECK(md.dividend == x && md.divisor == 8ULL);
+  }
+
+  // 3g. Negative test: arbitrary non-magic multiplier must NOT match
+  {
+    IrBuilder b;
+    const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+    const uint32_t xz = b.add(OP_ZEXT, 64u, x);
+    const uint32_t bogus_m = b.konst(0x12345678ULL, 64u);
+    const uint32_t prod = b.add(OP_MUL, 64u, xz, bogus_m);
+    const uint32_t sh33 = b.konst(33ULL, 64u);
+    const uint32_t q = b.add(OP_LSR, 64u, prod, sh33);
+
+    MagicDivMatch md{};
+    CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+  }
+}
+
+// =============================================================================
+// 4. MBA Simplifier Integration Tests (mba_simplifier.cpp)
+// =============================================================================
+
+static void test_mba_simplifier_integration() {
+  // (x ^ y) + ((x & y) << 1)  ==>  x + y
+  {
+    IrBuilder b;
+    const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+    const uint32_t y = b.param(reg_slot_gp(1u), 64u);
+    const uint32_t x_xor_y = b.add(OP_XOR, 64u, x, y);
+    const uint32_t x_and_y = b.add(OP_AND, 64u, x, y);
+    const uint32_t one = b.konst(1ULL, 64u);
+    const uint32_t two_and = b.add(OP_SHL, 64u, x_and_y, one);
+    const uint32_t root = b.add(OP_ADD, 64u, x_xor_y, two_and);
+
+    ExprSimplifyStats stats{};
+    simplify_ir_expressions(b.insts, &b.count, 128u, nullptr, 0u, nullptr, nullptr, &stats);
+    CHECK(stats.mba_simplifications >= 1u);
+    CHECK(b.insts[root].op == OP_ADD);
+    const bool matches_xy =
+        (b.insts[root].src0 == x && b.insts[root].src1 == y) ||
+        (b.insts[root].src0 == y && b.insts[root].src1 == x);
+    CHECK(matches_xy);
+  }
+
+  // (x | y) - (x & y)  ==>  x ^ y
+  {
+    IrBuilder b;
+    const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+    const uint32_t y = b.param(reg_slot_gp(1u), 32u);
+    const uint32_t x_or_y = b.add(OP_OR, 32u, x, y);
+    const uint32_t x_and_y = b.add(OP_AND, 32u, x, y);
+    const uint32_t root = b.add(OP_SUB, 32u, x_or_y, x_and_y);
+
+    uint32_t new_root = kNoVal;
+    CHECK(try_simplify_ir_mba(b.insts, &b.count, 128u, root, &new_root));
+    CHECK(b.insts[root].op == OP_XOR);
+    const bool matches_xy =
+        (b.insts[root].src0 == x && b.insts[root].src1 == y) ||
+        (b.insts[root].src0 == y && b.insts[root].src1 == x);
+    CHECK(matches_xy);
+  }
+}
+
+// =============================================================================
+// 5. IDA Naming + UserDecompileContext + TIL + Reserved/Collision `_1` Tests
+// =============================================================================
+
+static void test_ida_naming_user_ctx_til_and_collisions() {
+  IrBuilder b;
+  // Intentionally insert params out of ABI order (x1 before x0) to test deterministic ABI sorting.
+  const uint32_t p_x1 = b.param(reg_slot_gp(1u), 64u);
+  const uint32_t p_x0 = b.param(reg_slot_gp(0u), 64u);
+  const uint32_t p_x2 = b.param(reg_slot_gp(2u), 32u);
+  const uint32_t v_add = b.add(OP_ADD, 64u, p_x0, p_x1);
+  const uint32_t v_sub = b.add(OP_SUB, 64u, v_add, p_x2);
+  const uint32_t v_mul = b.add(OP_MUL, 64u, v_sub, p_x2);
+  const uint32_t v_stk = b.add(OP_MEM_LOAD, 64u, p_x0, kNoVal, kNoVal, 0ULL, 0u, kSlotStackBase + 0u);
+  const uint32_t c_user = b.add(OP_CALL, 64u, p_x0, kNoVal, kNoVal, 0x10002000ULL);
+  const uint32_t c_til = b.add(OP_CALL, 64u, p_x1, kNoVal, kNoVal, 0x10003000ULL);
+  const uint32_t c_unk = b.add(OP_CALL, 64u, p_x2, kNoVal, kNoVal, 0x10004000ULL);
+
+  UserDecompileContext uctx{};
+  uctx.reset();
+  CHECK(uctx.set_func("process_packet", 14u, "int64_t", 7u) == HEX_OK);
+  CHECK(uctx.add_var_rename("a1", 2u, "ctx", 3u) == HEX_OK);
+  CHECK(uctx.add_var_rename("v1", 2u, "return", 6u) == HEX_OK);  // C keyword -> return_1
+  CHECK(uctx.add_var_rename("v2", 2u, "ctx", 3u) == HEX_OK);     // collides with a1 -> ctx_1
+  CHECK(uctx.add_var_rename("v3", 2u, "ctx", 3u) == HEX_OK);     // collides with a1 & v2 -> ctx_2
+  CHECK(uctx.add_name(0x10002000ULL, "custom_helper", 13u) == HEX_OK);
+  CHECK(uctx.add_struct_field("Packet", 6u, 0x10u, "payload_len", 11u, "uint32_t", 8u, 4u) == HEX_OK);
+  CHECK(uctx.bind_var_struct("ctx", 3u, "Packet", 6u) == HEX_OK);
+
+  const TilAddrSymbol til_addrs[] = {
+      {0x10002000ULL, "til_should_be_overridden", 24u},
+      {0x10003000ULL, "malloc", 6u},
+  };
+  const TilParamName til_params[] = {
+      {2u, "buf_ptr", 7u},
+  };
+  const TilLocalName til_locals[] = {
+      {kSlotStackBase + 0u, "hdr_word", 8u},
+  };
+  TilSymbolTable til{};
+  til.addr_syms = til_addrs;
+  til.addr_sym_count = 2u;
+  til.param_names = til_params;
+  til.param_name_count = 1u;
+  til.local_names = til_locals;
+  til.local_name_count = 1u;
+
+  IrVarNameEntry var_storage[64]{};
+  IrCallSymbolEntry call_storage[32]{};
+  IrNameTable table{};
+  table.vars = var_storage;
+  table.var_cap = 64u;
+  table.calls = call_storage;
+  table.call_cap = 32u;
+
+  IrNamingConfig cfg{};
+  cfg.func_addr = 0x10001000ULL;
+
+  assign_ir_names(b.insts, b.count, &uctx, &til, &cfg, &table);
+
+  CHECK(std::strcmp(table.func_name, "process_packet") == 0);
+  CHECK(table.func_renamed_by_user == 1u);
+  CHECK(table.param_count == 3u);
+
+  // Verify ABI-sorted param names & direct var_idx binding
+  const IrVarNameEntry* e_x0 = table.find_var_by_inst(p_x0);
+  const IrVarNameEntry* e_x1 = table.find_var_by_inst(p_x1);
+  const IrVarNameEntry* e_x2 = table.find_var_by_inst(p_x2);
+  CHECK(e_x0 != nullptr && std::strcmp(e_x0->base_name, "a1") == 0 && std::strcmp(e_x0->final_name, "ctx") == 0);
+  CHECK(e_x0->renamed_by_user == 1u && b.insts[p_x0].var_idx == 0);
+  CHECK(e_x1 != nullptr && std::strcmp(e_x1->base_name, "a2") == 0 && std::strcmp(e_x1->final_name, "buf_ptr") == 0);
+  CHECK(e_x1->named_by_til == 1u);
+  CHECK(e_x2 != nullptr && std::strcmp(e_x2->base_name, "a3") == 0 && std::strcmp(e_x2->final_name, "a3") == 0);
+
+  // Verify reserved keyword and deterministic collision resolution (_1, _2)
+  const IrVarNameEntry* e_v1 = table.find_var_by_inst(v_add);
+  const IrVarNameEntry* e_v2 = table.find_var_by_inst(v_sub);
+  const IrVarNameEntry* e_v3 = table.find_var_by_inst(v_mul);
+  const IrVarNameEntry* e_v4 = table.find_var_by_inst(v_stk);
+  CHECK(e_v1 != nullptr && std::strcmp(e_v1->final_name, "return_1") == 0 && e_v1->collision_resolved == 1u);
+  CHECK(e_v2 != nullptr && std::strcmp(e_v2->final_name, "ctx_1") == 0 && e_v2->collision_resolved == 1u);
+  CHECK(e_v3 != nullptr && std::strcmp(e_v3->final_name, "ctx_2") == 0 && e_v3->collision_resolved == 1u);
+  CHECK(e_v4 != nullptr && std::strcmp(e_v4->final_name, "hdr_word") == 0 && e_v4->named_by_til == 1u);
+  CHECK(table.collision_count == 3u);
+
+  // Verify call symbol priority: UserDecompileContext > TIL > sub_<hex>
+  const IrCallSymbolEntry* cs_user = table.find_call_by_inst(c_user);
+  const IrCallSymbolEntry* cs_til = table.find_call_by_inst(c_til);
+  const IrCallSymbolEntry* cs_unk = table.find_call_by_inst(c_unk);
+  CHECK(cs_user != nullptr && std::strcmp(cs_user->name, "custom_helper") == 0 && cs_user->from_user_ctx == 1u);
+  CHECK(cs_til != nullptr && std::strcmp(cs_til->name, "malloc") == 0 && cs_til->from_til == 1u);
+  CHECK(cs_unk != nullptr && std::strcmp(cs_unk->name, "sub_10004000") == 0);
+
+  // Verify direct struct field resolution via base/final IR name
+  const char* fld = resolve_ir_struct_field_name(&uctx, &table, p_x0, 0x10u);
+  CHECK(fld != nullptr && std::strcmp(fld, "payload_len") == 0);
+}
+
+// =============================================================================
+// 6. ObjC & Swift Lowering Tests
+// =============================================================================
+
+static void test_objc_and_swift_lowering() {
+  // 6a. ObjC objc_msgSend (2-arg), objc_msgSendSuper2 (1-arg), and objc_msgSend$stub (1-arg)
+  {
+    IrBuilder b;
+    const uint32_t obj = b.param(reg_slot_gp(0u), 64u);
+    const uint32_t arg1 = b.param(reg_slot_gp(1u), 64u);
+    const uint32_t arg2 = b.param(reg_slot_gp(2u), 64u);
+
+    const uint32_t sel_ref_addr = b.add(OP_ADDR_GLOBAL, 64u, kNoVal, kNoVal, kNoVal, 0x20001000ULL);
+    const uint32_t sel_loaded = b.add(OP_MEM_LOAD, 64u, sel_ref_addr);
+    const uint32_t sel_super_addr = b.add(OP_ADDR_GLOBAL, 64u, kNoVal, kNoVal, kNoVal, 0x20001008ULL);
+
+    // Call 1: objc_msgSend(obj, sel_loaded, arg1, arg2) via PhiArg extra call_args
+    PhiArg call_args[16]{};
+    call_args[0].val = obj;
+    call_args[1].val = sel_loaded;
+    call_args[2].val = arg1;
+    call_args[3].val = arg2;
+    const uint32_t c_msg = b.add(OP_CALL, 64u, obj, sel_loaded, arg1, 0x30000100ULL);
+    b.insts[c_msg].phi_off = 0u;
+    b.insts[c_msg].phi_cnt = 4u;
+
+    // Call 2: objc_msgSendSuper2(obj, sel_super_addr, arg1)
+    const uint32_t c_sup = b.add(OP_CALL, 64u, obj, sel_super_addr, arg1, 0x30000200ULL);
+
+    // Call 3: _objc_msgSend$initWithCoder:(obj, arg1)
+    const uint32_t c_stub = b.add(OP_CALL, 64u, obj, arg1, kNoVal, 0x30000300ULL);
+
+    const TilAddrSymbol syms[] = {
+        {0x30000100ULL, "_objc_msgSend", 13u},
+        {0x30000200ULL, "_objc_msgSendSuper2", 19u},
+        {0x30000300ULL, "_objc_msgSend$initWithCoder:", 28u},
+    };
+    TilSymbolTable til{};
+    til.addr_syms = syms;
+    til.addr_sym_count = 3u;
+
+    const ObjcSelectorEntry sels[] = {
+        {0x20001000ULL, "setFoo:bar:", 11u},
+        {0x20001008ULL, "initWithFrame:", 14u},
+    };
+    ObjcSelectorTable sel_tbl{sels, 2u};
+
+    IrVarNameEntry vars[32]{};
+    IrCallSymbolEntry calls[16]{};
+    IrNameTable ntbl{};
+    ntbl.vars = vars;
+    ntbl.var_cap = 32u;
+    ntbl.calls = calls;
+    ntbl.call_cap = 16u;
+    assign_ir_names(b.insts, b.count, nullptr, &til, nullptr, &ntbl);
+
+    LoweredCallInfo lowered[16]{};
+    uint32_t lowered_cnt = 0u;
+    SwiftAbiSummary sum{};
+    lower_objc_swift_ir(b.insts, b.count, call_args, 4u, &ntbl, nullptr, &til, &sel_tbl,
+                        nullptr, lowered, 16u, &lowered_cnt, &sum);
+
+    CHECK(lowered_cnt == 3u);
+    CHECK(sum.objc_msgsend_count == 3u);
+    CHECK(!sum.is_swift_abi);
+
+    // Call 1 formatting: ObjC bracket syntax vs C syntax
+    CHECK(lowered[0].inst_idx == c_msg && lowered[0].kind == CALL_KIND_OBJC_MSG_SEND);
+    CHECK(lowered[0].selector_resolved == 1u && lowered[0].msg_arg_count == 2u);
+    char buf[256];
+    format_lowered_objc_call(lowered[0], &ntbl, false, buf, sizeof(buf));
+    CHECK(std::strcmp(buf, "[a1 setFoo:a2 bar:a3]") == 0);
+    format_lowered_objc_call(lowered[0], &ntbl, true, buf, sizeof(buf));
+    CHECK(std::strcmp(buf, "objc_msgSend(a1, \"setFoo:bar:\", a2, a3)") == 0);
+
+    // Call 2 formatting: objc_msgSendSuper2
+    CHECK(lowered[1].inst_idx == c_sup && lowered[1].kind == CALL_KIND_OBJC_MSG_SEND_SUPER);
+    CHECK(lowered[1].is_super == 1u && lowered[1].is_super2 == 1u);
+    format_lowered_objc_call(lowered[1], &ntbl, false, buf, sizeof(buf));
+    CHECK(std::strcmp(buf, "[super initWithFrame:a2]") == 0);
+    format_lowered_objc_call(lowered[1], &ntbl, true, buf, sizeof(buf));
+    CHECK(std::strcmp(buf, "objc_msgSendSuper2(a1, \"initWithFrame:\", a2)") == 0);
+
+    // Call 3 formatting: objc_msgSend$initWithCoder:
+    CHECK(lowered[2].inst_idx == c_stub && lowered[2].kind == CALL_KIND_OBJC_MSG_SEND_STUB);
+    CHECK(lowered[2].selector_resolved == 1u && lowered[2].msg_arg_count == 1u);
+    format_lowered_objc_call(lowered[2], &ntbl, false, buf, sizeof(buf));
+    CHECK(std::strcmp(buf, "[a1 initWithCoder:a2]") == 0);
+  }
+
+  // 6b. Swift ABI (x20=self, x21=error, x22=async) + Swift ARC retain/release recognition
+  {
+    IrBuilder b;
+    const uint32_t cs_x20 = b.callee_saved(reg_slot_gp(20u), 64u);
+    const uint32_t cs_x21 = b.callee_saved(reg_slot_gp(21u), 64u);
+    const uint32_t cs_x22 = b.callee_saved(reg_slot_gp(22u), 64u);
+    const uint32_t c_ret = b.add(OP_CALL, 64u, cs_x20, kNoVal, kNoVal, 0x40000100ULL);
+    const uint32_t c_rel = b.add(OP_CALL, 64u, cs_x20, kNoVal, kNoVal, 0x40000200ULL);
+    const uint32_t c_bret = b.add(OP_CALL, 64u, cs_x20, kNoVal, kNoVal, 0x40000300ULL);
+    const uint32_t c_erel = b.add(OP_CALL, 64u, cs_x21, kNoVal, kNoVal, 0x40000400ULL);
+
+    const TilAddrSymbol syms[] = {
+        {0x40000100ULL, "_swift_retain", 13u},
+        {0x40000200ULL, "_swift_release", 14u},
+        {0x40000300ULL, "swift_bridgeObjectRetain", 24u},
+        {0x40000400ULL, "_swift_errorRelease", 19u},
+    };
+    TilSymbolTable til{};
+    til.addr_syms = syms;
+    til.addr_sym_count = 4u;
+
+    const char* swift_fn = "$s4Main3FooC3barSiyF";
+    ObjcSwiftConfig os_cfg{};
+    os_cfg.func_name = swift_fn;
+    os_cfg.func_name_len = static_cast<uint32_t>(std::strlen(swift_fn));
+
+    LoweredCallInfo lowered[16]{};
+    uint32_t lowered_cnt = 0u;
+    SwiftAbiSummary sum{};
+    lower_objc_swift_ir(b.insts, b.count, nullptr, 0u, nullptr, nullptr, &til, nullptr,
+                        &os_cfg, lowered, 16u, &lowered_cnt, &sum);
+
+    CHECK(sum.is_swift_abi);
+    CHECK(sum.uses_swift_self && sum.swift_self_inst == cs_x20);
+    CHECK(sum.uses_swift_error && sum.swift_error_inst == cs_x21);
+    CHECK(sum.uses_swift_async && sum.swift_async_inst == cs_x22);
+    CHECK(b.insts[cs_x20].op == OP_PARAM);
+    CHECK(b.insts[cs_x21].op == OP_PARAM);
+    CHECK(b.insts[cs_x22].op == OP_PARAM);
+    CHECK(lowered_cnt == 4u);
+    CHECK(sum.swift_retain_count == 2u);
+    CHECK(sum.swift_release_count == 2u);
+    CHECK(lowered[0].inst_idx == c_ret && lowered[0].kind == CALL_KIND_SWIFT_ARC_RETAIN && lowered[0].is_arc_op == 1u);
+    CHECK(lowered[1].inst_idx == c_rel && lowered[1].kind == CALL_KIND_SWIFT_ARC_RELEASE && lowered[1].is_arc_op == 1u);
+    CHECK(lowered[2].inst_idx == c_bret && lowered[2].kind == CALL_KIND_SWIFT_ARC_RETAIN);
+    CHECK(lowered[3].inst_idx == c_erel && lowered[3].kind == CALL_KIND_SWIFT_ARC_RELEASE);
+
+    // Verify ir_naming assigns swift_self / swift_error / swift_async directly after promotion
+    IrVarNameEntry vars[32]{};
+    IrNameTable ntbl{};
+    ntbl.vars = vars;
+    ntbl.var_cap = 32u;
+    IrNamingConfig ncfg{};
+    ncfg.is_swift_abi = true;
+    ncfg.default_func_name = swift_fn;
+    ncfg.default_func_name_len = static_cast<uint32_t>(std::strlen(swift_fn));
+    assign_ir_names(b.insts, b.count, nullptr, &til, &ncfg, &ntbl);
+
+    const IrVarNameEntry* ns = ntbl.find_var_by_inst(cs_x20);
+    const IrVarNameEntry* ne = ntbl.find_var_by_inst(cs_x21);
+    const IrVarNameEntry* na = ntbl.find_var_by_inst(cs_x22);
+    CHECK(ns && std::strcmp(ns->final_name, "swift_self") == 0);
+    CHECK(ne && std::strcmp(ne->final_name, "swift_error") == 0);
+    CHECK(na && std::strcmp(na->final_name, "swift_async") == 0);
+  }
+}
+
+// =============================================================================
+// 7. 2x Execution Determinism Verification
+// =============================================================================
+
+struct PipelineSnapshot {
+  IrInst insts[128];
+  uint32_t inst_count;
+  BlockTerm term;
+  ExprSimplifyStats simp_stats;
+  FoldedCmp blk_cmp;
+  PtrAccessInfo ptr_info[128];
+  MagicDivMatch magic_info[128];
+  IrVarNameEntry vars[64];
+  IrCallSymbolEntry calls[32];
+  uint32_t var_count;
+  uint32_t call_count;
+  char func_name[kIrSymbolCap];
+  LoweredCallInfo lowered[16];
+  uint32_t lowered_count;
+  SwiftAbiSummary swift_sum;
+  char objc_fmt[128];
+};
+
+static void run_full_s5_snapshot(PipelineSnapshot* snap) {
+  std::memset(snap, 0, sizeof(PipelineSnapshot));
+
+  IrBuilder b;
+  const uint32_t p0 = b.param(reg_slot_gp(0u), 64u);
+  const uint32_t p1 = b.param(reg_slot_gp(1u), 32u);
+  const uint32_t p2 = b.param(reg_slot_gp(2u), 64u);
+
+  // MBA: (p0 ^ p2) + ((p0 & p2) << 1)
+  const uint32_t xr = b.add(OP_XOR, 64u, p0, p2);
+  const uint32_t an = b.add(OP_AND, 64u, p0, p2);
+  const uint32_t c1 = b.konst(1ULL, 64u);
+  const uint32_t sh = b.add(OP_SHL, 64u, an, c1);
+  (void)b.add(OP_ADD, 64u, xr, sh);
+
+  // Magic div: p1 / 3
+  const uint32_t p1z = b.add(OP_ZEXT, 64u, p1);
+  const uint32_t m3 = b.konst(0xAAAAAAABULL, 64u);
+  const uint32_t mul3 = b.add(OP_MUL, 64u, p1z, m3);
+  const uint32_t sh33 = b.konst(33ULL, 64u);
+  const uint32_t q3 = b.add(OP_LSR, 64u, mul3, sh33);
+
+  // Pointer array load: p0 + (sext(p1) << 2)
+  const uint32_t idx = b.add(OP_SEXT, 64u, p1);
+  const uint32_t c2 = b.konst(2ULL, 64u);
+  const uint32_t off = b.add(OP_SHL, 64u, idx, c2);
+  const uint32_t addr = b.add(OP_ADD, 64u, p0, off);
+  const uint32_t ld = b.add(OP_MEM_LOAD, 32u, addr);
+  b.insts[ld].mem_bytes = 4u;
+
+  // NZCV flag sub
+  const uint32_t fl = b.add(OP_FLAG_SUB, 32u, q3, p1);
+
+  // ObjC call
+  const uint32_t sel_g = b.add(OP_ADDR_GLOBAL, 64u, kNoVal, kNoVal, kNoVal, 0x50001000ULL);
+  (void)b.add(OP_CALL, 64u, p0, sel_g, p2, 0x50002000ULL);
+
+  snap->term.op = TERM_COND_FLAG;
+  snap->term.width = 32u;
+  snap->term.cond = 0xBu;  // SLT
+  snap->term.val = fl;
+  snap->term.succ_true = 1;
+  snap->term.succ_false = 2;
+
+  std::memcpy(snap->insts, b.insts, sizeof(b.insts));
+  snap->inst_count = b.count;
+
+  ExprSimplifyOutputs outs{};
+  outs.block_cmps = &snap->blk_cmp;
+  outs.block_cmp_cap = 1u;
+  outs.ptr_accesses = snap->ptr_info;
+  outs.ptr_access_cap = 128u;
+  outs.magic_divs = snap->magic_info;
+  outs.magic_div_cap = 128u;
+
+  simplify_ir_expressions(snap->insts, &snap->inst_count, 128u, &snap->term, 1u,
+                          nullptr, &outs, &snap->simp_stats);
+
+  UserDecompileContext uctx{};
+  uctx.reset();
+  uctx.set_func("det_func", 8u, "int", 3u);
+  uctx.add_var_rename("a1", 2u, "self_obj", 8u);
+  uctx.add_var_rename("v1", 2u, "switch", 6u);  // reserved -> switch_1
+
+  const TilAddrSymbol syms[] = {{0x50002000ULL, "_objc_msgSend", 13u}};
+  TilSymbolTable til{syms, 1u, nullptr, 0u, nullptr, 0u};
+  const ObjcSelectorEntry sels[] = {{0x50001000ULL, "updateWith:", 11u}};
+  ObjcSelectorTable sel_tbl{sels, 1u};
+
+  IrNameTable ntbl{};
+  ntbl.vars = snap->vars;
+  ntbl.var_cap = 64u;
+  ntbl.calls = snap->calls;
+  ntbl.call_cap = 32u;
+  assign_ir_names(snap->insts, snap->inst_count, &uctx, &til, nullptr, &ntbl);
+  snap->var_count = ntbl.var_count;
+  snap->call_count = ntbl.call_count;
+  std::memcpy(snap->func_name, ntbl.func_name, kIrSymbolCap);
+
+  lower_objc_swift_ir(snap->insts, snap->inst_count, nullptr, 0u, &ntbl, &uctx, &til, &sel_tbl,
+                      nullptr, snap->lowered, 16u, &snap->lowered_count, &snap->swift_sum);
+  if (snap->lowered_count > 0u) {
+    format_lowered_objc_call(snap->lowered[0], &ntbl, false, snap->objc_fmt, sizeof(snap->objc_fmt));
+  }
+}
+
+static void test_two_run_determinism() {
+  static PipelineSnapshot s1;
+  static PipelineSnapshot s2;
+  run_full_s5_snapshot(&s1);
+  run_full_s5_snapshot(&s2);
+
+  CHECK(s1.simp_stats.mba_simplifications >= 1u);
+  CHECK(s1.simp_stats.magic_div_recoveries == 1u);
+  CHECK(s1.simp_stats.ptr_array_matches == 1u);
+  CHECK(s1.simp_stats.nzcv_folds == 1u);
+  CHECK(s1.lowered_count == 1u);
+  CHECK(std::strcmp(s1.objc_fmt, "[self_obj updateWith:a3]") == 0);
+  CHECK(std::memcmp(&s1, &s2, sizeof(PipelineSnapshot)) == 0);
+}
+
+}  // namespace
+
+int main() {
+  test_nzcv_comparison_folding();
+  test_pointer_and_array_recognition();
+  test_magic_division_and_modulo();
+  test_mba_simplifier_integration();
+  test_ida_naming_user_ctx_til_and_collisions();
+  test_objc_and_swift_lowering();
+  test_two_run_determinism();
+
+  std::printf("[PASS] test_ir_expr_naming_native (%u checks)\n", g_checks);
+  return 0;
+}
