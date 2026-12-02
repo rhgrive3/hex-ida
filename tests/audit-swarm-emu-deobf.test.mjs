@@ -287,6 +287,7 @@ int main() {
       '-Wextra',
       '-Werror',
       `-I${path.join(REPO_ROOT, 'cpp', 'include')}`,
+      path.join(REPO_ROOT, 'cpp', 'src', 'analysis', 'arm64_softfloat.cpp'),
       path.join(REPO_ROOT, 'cpp', 'src', 'analysis', 'mini_arm64_emu.cpp'),
       path.join(REPO_ROOT, 'cpp', 'src', 'analysis', 'deobf_eval_arm64.cpp'),
       srcPath,

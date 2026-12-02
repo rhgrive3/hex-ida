@@ -179,6 +179,32 @@ struct alignas(8) HexArm64EmuState {
   uint8_t  stack[HEX_ARM64_EMU_STACK_SIZE];  // +0x138..+0x1137
 };
 
+static constexpr uint32_t HEX_ARM64_EMU_STATE_V2_VERSION = 2u;
+static constexpr uint32_t HEX_ARM64_EMU_STATE_V2_SIZE    = 0x1350u;
+
+struct alignas(8) HexArm64EmuStateV2 {
+  uint32_t version;                          // +0x0000: HEX_ARM64_EMU_STATE_V2_VERSION (2)
+  uint32_t size;                             // +0x0004: sizeof(HexArm64EmuStateV2) (0x1350)
+  uint64_t x[31];                            // +0x0008..+0x00FF: x0..x30 (x30 = LR)
+  uint64_t sp;                               // +0x0100
+  uint64_t pc;                               // +0x0108
+  uint32_t nzcv;                             // +0x0110: N(31), Z(30), C(29), V(28)
+  uint32_t step_count;                       // +0x0114
+  uint32_t step_limit;                       // +0x0118
+  uint32_t fault_code;                       // +0x011C: HexArm64EmuFault
+  uint64_t code_va;                          // +0x0120
+  uint32_t code_len;                         // +0x0128
+  uint32_t halted;                           // +0x012C
+  uint64_t stack_base;                       // +0x0130
+  uint64_t stack_top;                        // +0x0138
+  uint8_t  stack[HEX_ARM64_EMU_STACK_SIZE];  // +0x0140..+0x113F
+  uint8_t  v[32][16];                        // +0x1140..+0x133F: V0..V31 (little-endian lanes)
+  uint32_t fpcr;                             // +0x1340
+  uint32_t fpsr;                             // +0x1344
+  uint32_t v_init_mask;                      // +0x1348: bit i = 1 if V[i] initialized
+  uint32_t reserved;                         // +0x134C: explicit padding
+};
+
 enum HexOpaqueOutcome : uint32_t {
   HEX_OPAQUE_UNKNOWN      = 0u,
   HEX_OPAQUE_ALWAYS_TAKEN = 1u,
@@ -223,6 +249,15 @@ static_assert(alignof(HexMbaProofResult) == 8, "HexMbaProofResult must be 8-byte
 
 static_assert(sizeof(HexArm64EmuState) == 0x1138u, "HexArm64EmuState must be 4408 bytes");
 static_assert(alignof(HexArm64EmuState) == 8, "HexArm64EmuState must be 8-byte aligned");
+
+static_assert(sizeof(HexArm64EmuStateV2) == 0x1350u, "HexArm64EmuStateV2 must be 4944 bytes");
+static_assert(alignof(HexArm64EmuStateV2) == 8, "HexArm64EmuStateV2 must be 8-byte aligned");
+static_assert(offsetof(HexArm64EmuStateV2, x) == 0x0008u, "HexArm64EmuStateV2::x offset");
+static_assert(offsetof(HexArm64EmuStateV2, stack) == 0x0140u, "HexArm64EmuStateV2::stack offset");
+static_assert(offsetof(HexArm64EmuStateV2, v) == 0x1140u, "HexArm64EmuStateV2::v offset");
+static_assert(offsetof(HexArm64EmuStateV2, fpcr) == 0x1340u, "HexArm64EmuStateV2::fpcr offset");
+static_assert(offsetof(HexArm64EmuStateV2, fpsr) == 0x1344u, "HexArm64EmuStateV2::fpsr offset");
+static_assert(offsetof(HexArm64EmuStateV2, v_init_mask) == 0x1348u, "HexArm64EmuStateV2::v_init_mask offset");
 
 static_assert(sizeof(HexOpaqueBranchResult) == 48, "HexOpaqueBranchResult must be 48 bytes");
 static_assert(alignof(HexOpaqueBranchResult) == 8, "HexOpaqueBranchResult must be 8-byte aligned");
@@ -271,6 +306,19 @@ HexStatus hex_arm64_emu_step(
 HEX_WASM_EXPORT("hex_arm64_emu_run")
 HexStatus hex_arm64_emu_run(
     HexArm64EmuState* state, const uint8_t* code_ptr, uint32_t code_len);
+
+HEX_WASM_EXPORT("hex_arm64_emu_init_v2")
+HexStatus hex_arm64_emu_init_v2(
+    HexArm64EmuStateV2* state, uint64_t entry_pc, uint64_t code_va,
+    uint32_t code_len, uint32_t step_limit);
+
+HEX_WASM_EXPORT("hex_arm64_emu_step_v2")
+HexStatus hex_arm64_emu_step_v2(
+    HexArm64EmuStateV2* state, const uint8_t* code_ptr, uint32_t code_len);
+
+HEX_WASM_EXPORT("hex_arm64_emu_run_v2")
+HexStatus hex_arm64_emu_run_v2(
+    HexArm64EmuStateV2* state, const uint8_t* code_ptr, uint32_t code_len);
 
 HEX_WASM_EXPORT("hex_deobf_eval_opaque_branch")
 HexStatus hex_deobf_eval_opaque_branch(
