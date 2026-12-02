@@ -1,0 +1,658 @@
+/*
+ * Pinpoint ランキング核・停止規則モジュール（Lane L3）。
+ *
+ * 責務:
+ *   - 唯一の prior 計算（narrowedPriorCount）
+ *   - 唯一のレーン比較子（byRecallLane）
+ *   - 唯一の fuse / sort / decide / D12 未検証ライバル抑止（rankAndDecideFieldCandidates）
+ *   - §3.5 停止規則つき検証ループ（runStoppingRuleVerification）
+ *     - フェーズ A: 全候補（上限 400、recallLane / C++ 含む）の安いアクセサ証明を
+ *       verify-adapter.js（WASM バッチ）で 1 回実行（WASM 不在時は fail-closed）
+ *     - フェーズ B: deep 走査は「未検証候補の最良ケース（上界）で top と 2 位が
+ *       覆り得る」間だけ継続。予算切れは missing: ['verification-budget'] と
+ *       未検証候補数を返す
+ *   - 単一核エンドツーエンド実行（runFieldPinpointCore）
+ *   - verdict 集約（bestVerdict）
+ *
+ * 非責務:
+ *   - 候補収集（L1: js/pinpoint/candidates.js）
+ *   - 証拠組み立て（L2: js/pinpoint/evidence-build.js）
+ *   - LR 数値定義・校正曲線生成（L4/L8）
+ *   - 命令デコード（L5/L7: js/pinpoint/verify-adapter.js）
+ */
+import {
+  FAMILY,
+  VERDICT,
+  UNVERIFIED_CEIL,
+  evidence,
+  fuse,
+  decide,
+  explain,
+  starsOf,
+  verdictRank,
+} from '../evidence.js';
+import {
+  collectFieldCandidates,
+  narrowFieldCandidates,
+} from './candidates.js';
+import {
+  buildFieldEvidence,
+  upgradeMeasuredStorageEvidence,
+} from './evidence-build.js';
+import {
+  verifyFieldAccessesBatch,
+} from './verify-adapter.js';
+
+export const MAX_CANDIDATES = 400;
+export const FIELD_LIKELY_OPTS = Object.freeze({ allowTrustedTwoGroup: true });
+
+const DEFAULT_VERIFIED_FAMILY_CAP = 4000;
+const CONFIRM_MARGIN_LN = Math.log(20);
+const LIKELY_MARGIN_LN = Math.log(4);
+const LIKELY_P_FLOOR = 0.85;
+const DEFAULT_MAX_DEEP_CHECKS = 48;
+
+/**
+ * 測定（confidence replay / oracle harness）と production が同じ prior 計算を
+ * 共有するための唯一の export。
+ */
+export function narrowedPriorCount(candidates, universe) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (!list.length) return Math.max(1, universe || 1);
+  /*
+   * 名前がまるごと一致した枠があるなら、事前オッズはその数で据え置く。
+   * 候補集合の後ろに bounded な recall lane（語並び・語彙の一致）が足されても、
+   * 完全一致クエリの確率を不当に下げないため。
+   */
+  const exact = list.filter((c) => c && c.askedByName);
+  if (exact.length) return exact.length;
+  const primary = list.filter((c) => c && !c.recallLane);
+  const literal = primary.filter((c) => c.askedBySequence || c.askedByWords);
+  if (literal.length && literal.length === primary.length) return literal.length;
+  const named = primary.filter((c) => !(c.source === 'cxx' && c.anonymous));
+  if (named.length && named.length < primary.length) {
+    return Math.max(1, (universe || list.length) - (primary.length - named.length));
+  }
+  return Math.max(1, universe || list.length);
+}
+
+/**
+ * 完全一致の枠（askedByName）を recall lane より先に並べる唯一の比較子。
+ * recall lane が無い通常時は fusion.logOdds / rawLogOdds 降順、cxx タイブレーク。
+ */
+export function byRecallLane(a, b) {
+  return ((a.recallLane ? 1 : 0) - (b.recallLane ? 1 : 0))
+    || (b.fusion.logOdds - a.fusion.logOdds)
+    || ((b.fusion.rawLogOdds ?? b.fusion.logOdds) - (a.fusion.rawLogOdds ?? a.fusion.logOdds))
+    || (a.source === 'cxx' || b.source === 'cxx'
+      ? Number(a.source === 'cxx') - Number(b.source === 'cxx') || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
+      : 0);
+}
+
+/** field と function の verdict のうち強い方を返す唯一の定義。 */
+export function bestVerdict(field, fn) {
+  const a = field ? field.verdict : VERDICT.NONE;
+  const b = fn ? fn.verdict : VERDICT.NONE;
+  return verdictRank(a) >= verdictRank(b) ? a : b;
+}
+
+function isCancellationError(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.reason === 'per-function-budget-exceeded' || err.message === 'per-function-budget-exceeded') {
+    return false;
+  }
+  return err.name === 'AbortError'
+    || err.code === 'ABORT_ERR'
+    || err.code === 'pinpoint-analysis-aborted'
+    || err.type === 'cancelled'
+    || err.reason === 'cancelled';
+}
+
+function isBudgetExhausted(budget) {
+  if (!budget || budget.left == null) return false;
+  return !(budget.left > 0);
+}
+
+function chargeBudget(budget, n = 1) {
+  if (budget && budget.left != null) budget.left -= n;
+}
+
+/**
+ * 候補の NAME 系統（名前証拠）の適用済み対数オッズ合計を返す。
+ * 特定フィールド名・接頭辞の分岐は一切行わない。
+ */
+export function nameEvidenceLogOdds(candidate) {
+  const fusion = candidate?.fusion;
+  if (!fusion) return 0;
+  if (fusion.byFamily && typeof fusion.byFamily[FAMILY.NAME] === 'number' && Number.isFinite(fusion.byFamily[FAMILY.NAME])) {
+    return fusion.byFamily[FAMILY.NAME];
+  }
+  if (!Array.isArray(fusion.items)) return 0;
+  let sum = 0;
+  for (const it of fusion.items) {
+    if (it && it.family === FAMILY.NAME && typeof it.applied === 'number' && Number.isFinite(it.applied)) {
+      sum += it.applied;
+    }
+  }
+  return sum;
+}
+
+function isCandidateVerified(candidate) {
+  if (!candidate) return false;
+  if (candidate.verified === true) return true;
+  const fv = candidate.fusion?.verified;
+  return fv === true || (typeof fv === 'number' && fv > 0);
+}
+
+/**
+ * D12 前提条件: 名前の証拠が top 以上の候補が未検証のまま残っているか。
+ * 同じレーン（または非 recallLane の主要候補）だけでなく全候補を検査し、
+ * 名前証拠で top 以上の未検証ライバルがいれば true を返す。
+ */
+export function hasUnverifiedNameRival(ranked) {
+  if (!Array.isArray(ranked) || ranked.length < 2) return false;
+  const top = ranked[0];
+  if (!top || !top.fusion) return false;
+  const topName = nameEvidenceLogOdds(top);
+  if (!(topName > 0)) return false;
+  const eps = 1e-9;
+  for (let i = 1; i < ranked.length; i++) {
+    const c = ranked[i];
+    if (!c || !c.fusion) continue;
+    if (isCandidateVerified(c)) continue;
+    if (nameEvidenceLogOdds(c) + eps >= topName) return true;
+  }
+  return false;
+}
+
+/**
+ * 未検証候補 c が検証（VERIFIED 系統の上限到達 + UNVERIFIED_CEIL 解放）で
+ * 到達し得る対数オッズの保守的上界を計算する（§3.5 停止規則の核）。
+ */
+export function upperBoundLogOdds(candidate, opts = {}) {
+  const fusion = candidate?.fusion;
+  if (!fusion || typeof fusion.logOdds !== 'number' || !Number.isFinite(fusion.logOdds)) {
+    return -Infinity;
+  }
+  const verifiedCap = Number.isFinite(opts.verifiedFamilyCap) && opts.verifiedFamilyCap > 1
+    ? opts.verifiedFamilyCap
+    : DEFAULT_VERIFIED_FAMILY_CAP;
+
+  let idLogOdds = 0;
+  if (Array.isArray(fusion.items)) {
+    for (const it of fusion.items) {
+      if (it && it.id && typeof it.applied === 'number' && it.applied > 0) {
+        idLogOdds += it.applied;
+      }
+    }
+  }
+  const scale = 0.2 + 0.8 * Math.max(0, Math.min(1, idLogOdds / Math.LN10));
+  const usedVerified = Math.max(0, Number(fusion.byFamily?.[FAMILY.VERIFIED]) || 0);
+  const maxVerifiedGain = scale * Math.max(0, Math.log(verifiedCap) - usedVerified);
+  const rawLo = typeof fusion.rawLogOdds === 'number' && Number.isFinite(fusion.rawLogOdds)
+    ? fusion.rawLogOdds
+    : fusion.logOdds;
+  const ceilRelease = isCandidateVerified(candidate)
+    ? 0
+    : Math.max(0, rawLo - UNVERIFIED_CEIL);
+
+  return fusion.logOdds + maxVerifiedGain + ceilRelease;
+}
+
+function buildFuseOpts(priorCandidates, opts = {}) {
+  const out = { candidates: priorCandidates };
+  if (opts.calibration) out.calibration = opts.calibration;
+  if (opts.evidenceTable) out.evidenceTable = opts.evidenceTable;
+  if (opts.absent != null) out.absent = opts.absent;
+  return out;
+}
+
+/**
+ * 候補リストに対して単一の prior で fuse → byRecallLane ソート → decide を行い、
+ * D12（未検証ライバルによる confirmed 抑止）および予算切れメタデータを適用する。
+ *
+ * @param {Array<object>} candidates
+ * @param {number} universe
+ * @param {object} [opts]
+ * @returns {object}
+ */
+export function rankAndDecideFieldCandidates(candidates, universe, opts = {}) {
+  const o = opts || {};
+  const maxCandidates = Number.isSafeInteger(o.maxCandidates) && o.maxCandidates > 0
+    ? o.maxCandidates
+    : MAX_CANDIDATES;
+  const list = Array.isArray(candidates) ? candidates.slice() : [];
+  if (!list.length) {
+    const emptyDecision = decide([], {
+      allowTrustedTwoGroup: o.allowTrustedTwoGroup !== false,
+      ...(o.maxVerdict ? { maxVerdict: o.maxVerdict } : {}),
+    });
+    return {
+      ...emptyDecision,
+      candidates: [],
+      priorCandidates: Math.max(1, universe || 1),
+      priorStableAcrossVerification: true,
+      hasUnverifiedNameRival: false,
+      unverifiedContenderCount: 0,
+    };
+  }
+
+  const priorCandidates = Number.isSafeInteger(o.priorCandidates) && o.priorCandidates > 0
+    ? o.priorCandidates
+    : narrowedPriorCount(list, universe);
+  const fuseOpts = buildFuseOpts(priorCandidates, o);
+
+  for (const c of list) {
+    c.fusion = fuse(c.evidence || [], fuseOpts);
+  }
+  list.sort(byRecallLane);
+  const ranked = list.length > maxCandidates ? list.slice(0, maxCandidates) : list;
+
+  const unverifiedRival = o.hasUnverifiedNameRival !== undefined
+    ? Boolean(o.hasUnverifiedNameRival)
+    : hasUnverifiedNameRival(ranked);
+
+  const decideOpts = {
+    allowTrustedTwoGroup: o.allowTrustedTwoGroup !== false,
+    hasUnverifiedNameRival: unverifiedRival,
+    ...(o.maxVerdict ? { maxVerdict: o.maxVerdict } : {}),
+  };
+  const decision = decide(ranked, decideOpts);
+  const missing = Array.isArray(decision.missing) ? decision.missing.slice() : [];
+  let verdict = decision.verdict;
+
+  // D12 前提条件: evidence.js 側が未対応の場合でも確実に confirmed を抑止し missing へ記録する
+  if (unverifiedRival) {
+    if (!missing.includes('unverified-rival')) missing.push('unverified-rival');
+    if (verdict === VERDICT.CONFIRMED) {
+      const p = decision.top?.fusion?.probability ?? 0;
+      const canLikely = p >= LIKELY_P_FLOOR && decision.margin >= LIKELY_MARGIN_LN;
+      verdict = canLikely ? VERDICT.LIKELY : VERDICT.AMBIGUOUS;
+    }
+  }
+
+  const unverifiedContenderCount = Number.isSafeInteger(o.unverifiedContenderCount) && o.unverifiedContenderCount > 0
+    ? o.unverifiedContenderCount
+    : 0;
+  if (o.budgetExhausted === true && !missing.includes('verification-budget')) {
+    missing.push('verification-budget');
+  }
+
+  const top = decision.top || null;
+  for (const c of ranked) {
+    c.probability = c.fusion.probability;
+    c.stars = starsOf(c.fusion.probability, c === top ? verdict : null);
+    c.why = explain(c.fusion);
+  }
+
+  return {
+    verdict,
+    top,
+    runnerUp: decision.runnerUp || null,
+    margin: decision.margin,
+    marginRatio: decision.marginRatio,
+    independentGroups: decision.independentGroups,
+    missing,
+    candidates: ranked,
+    priorCandidates,
+    priorStableAcrossVerification: true,
+    hasUnverifiedNameRival: unverifiedRival,
+    unverifiedContenderCount,
+  };
+}
+
+function applyAccessorBatchSlot(slot, goal, opts) {
+  const c = slot?.candidate;
+  if (!c) return false;
+  if (!Array.isArray(c.evidence)) c.evidence = [];
+  if (!Array.isArray(c.verifications)) c.verifications = [];
+  let changed = false;
+
+  const g = slot.getter;
+  if (g && g.verified && g.getter) {
+    const sel = c.accessors?.getter?.sel ?? null;
+    const addr = c.accessors?.getter?.addr ?? null;
+    c.verifications.push({ what: 'getter', sel, addr, result: g });
+    c.verified = true;
+    c.evidence.push(evidence('getter-verified', g.exclusive ? 1 : 0.75, {
+      sel,
+      addr,
+      className: c.className,
+      offset: c.offset,
+      size: g.measuredSize,
+      exclusive: !!g.exclusive,
+      via: g.via || 'direct',
+    }));
+    if (g.measuredSize && c.field) {
+      upgradeMeasuredStorageEvidence(c.evidence, c.field, g.measuredSize, goal, {
+        pointerBytes: opts.pointerBytes,
+        legacySizeFits: opts.legacySizeFits === true,
+      });
+    }
+    changed = true;
+  }
+
+  const s = slot.setter;
+  if (s && s.verified && s.setter) {
+    const sel = c.accessors?.setter?.sel ?? null;
+    const addr = c.accessors?.setter?.addr ?? null;
+    c.verifications.push({ what: 'setter', sel, addr, result: s });
+    c.verified = true;
+    c.evidence.push(evidence('setter-verified', s.fromArgument ? 1 : 0.7, {
+      sel,
+      addr,
+      className: c.className,
+      offset: c.offset,
+      fromArgument: !!s.fromArgument,
+      via: s.via || 'direct',
+    }));
+    changed = true;
+  }
+
+  return changed;
+}
+
+/**
+ * 停止規則に基づき、未検証候補の中から「top と 2 位の順位・判定を覆し得る候補」
+ * および「D12 の名前ライバル候補」を優先度順に抽出する。
+ */
+function selectDeepContenders(ranked, deepChecked, opts) {
+  if (!Array.isArray(ranked) || !ranked.length) return [];
+  const top = ranked[0];
+  if (!top || !top.fusion) return [];
+  const topLo = top.fusion.logOdds;
+  const topName = nameEvidenceLogOdds(top);
+  const eps = 1e-9;
+
+  const contenders = [];
+  // 1. top 自身が未検証なら最優先
+  if (!isCandidateVerified(top) && !deepChecked.has(top.key)) {
+    contenders.push({ candidate: top, priority: 0, upper: upperBoundLogOdds(top, opts) });
+  }
+
+  for (let i = 1; i < ranked.length; i++) {
+    const c = ranked[i];
+    if (!c || !c.fusion) continue;
+    if (isCandidateVerified(c) || deepChecked.has(c.key)) continue;
+
+    const upper = upperBoundLogOdds(c, opts);
+    const isNameRival = topName > 0 && (nameEvidenceLogOdds(c) + eps >= topName);
+    const canOverturnOrThreatenMargin = upper > topLo - CONFIRM_MARGIN_LN;
+
+    if (isNameRival) {
+      contenders.push({ candidate: c, priority: 1, upper });
+    } else if (canOverturnOrThreatenMargin) {
+      contenders.push({ candidate: c, priority: 2, upper });
+    }
+  }
+
+  contenders.sort((a, b) => (a.priority - b.priority) || (b.upper - a.upper));
+  return contenders;
+}
+
+/**
+ * §3.5 停止規則つき 2 段階検証ループ:
+ *   - フェーズ A: 全候補（上限 400、recallLane / C++ 含む）の安いアクセサ証明を
+ *     verify-adapter.js で 1 回バッチ実行（WASM 不在時は fail-closed）。
+ *   - フェーズ B: deep 走査は「未検証候補の最良ケースで top と 2 位が覆り得る」
+ *     または D12 の名前ライバルが残っている間だけ継続。予算切れは
+ *     budgetExhausted: true と unverifiedContenderCount を返す。
+ *
+ * @param {Array<object>} candidates
+ * @param {object} [opts]
+ */
+export async function runStoppingRuleVerification(candidates, opts = {}) {
+  const o = opts || {};
+  const ranked = Array.isArray(candidates) ? candidates.slice(0, MAX_CANDIDATES) : [];
+  const priorCandidates = Number.isSafeInteger(o.priorCandidates) && o.priorCandidates > 0
+    ? o.priorCandidates
+    : narrowedPriorCount(ranked, o.universe);
+  const fuseOpts = buildFuseOpts(priorCandidates, o);
+  const isCancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
+  const onProgress = typeof o.onProgress === 'function' ? o.onProgress : () => {};
+  const budget = o.budget || null;
+  const maxDeepChecks = Number.isSafeInteger(o.maxDeepChecks) && o.maxDeepChecks >= 0
+    ? o.maxDeepChecks
+    : DEFAULT_MAX_DEEP_CHECKS;
+
+  let checked = 0;
+  let aborted = false;
+  let budgetExhausted = false;
+  const diagnostics = [];
+  let batchResult = null;
+
+  // 初期 fuse が無ければ付与
+  for (const c of ranked) {
+    if (!c.fusion) c.fusion = fuse(c.evidence || [], fuseOpts);
+  }
+  ranked.sort(byRecallLane);
+
+  // ── フェーズ A: 全候補（recallLane / C++ 含む）の安いアクセサ証明を WASM バッチ 1 回で実行 ──
+  if (!isCancelled() && !isBudgetExhausted(budget) && o.skipAccessorBatch !== true) {
+    const batchFn = typeof o.verifyAccessorsBatch === 'function'
+      ? o.verifyAccessorsBatch
+      : verifyFieldAccessesBatch;
+    try {
+      batchResult = await batchFn(ranked, o.verifyCtx || o);
+      if (batchResult && !batchResult.failClosed && Array.isArray(batchResult.byCandidate)) {
+        const dirty = [];
+        for (const slot of batchResult.byCandidate) {
+          if (applyAccessorBatchSlot(slot, o.goal, o)) {
+            dirty.push(slot.candidate);
+          }
+          if (slot.getter || slot.setter) checked++;
+        }
+        if (dirty.length) {
+          for (const c of dirty) c.fusion = fuse(c.evidence || [], fuseOpts);
+          ranked.sort(byRecallLane);
+        }
+      }
+    } catch (err) {
+      if (isCancellationError(err)) {
+        aborted = true;
+        diagnostics.push({ phase: 'verify-accessor-batch', cancelled: true, message: String(err?.message || err) });
+      } else {
+        diagnostics.push({ phase: 'verify-accessor-batch', message: String(err?.message || err) });
+      }
+    }
+  } else if (isBudgetExhausted(budget)) {
+    budgetExhausted = true;
+  }
+
+  // ── フェーズ B: 停止規則つき deep 検証ループ（覆り得る候補・D12 ライバルのみ継続） ──
+  const deepFn = typeof o.verifyDeepCandidate === 'function'
+    ? o.verifyDeepCandidate
+    : (typeof o.verifyCandidate === 'function' ? o.verifyCandidate : null);
+  const deepChecked = new Set();
+  let deepChecks = 0;
+
+  if (deepFn && !aborted) {
+    while (!aborted) {
+      const contenders = selectDeepContenders(ranked, deepChecked, o);
+      if (!contenders.length) break;
+
+      if (isCancelled()) {
+        aborted = true;
+        break;
+      }
+      if (isBudgetExhausted(budget) || deepChecks >= maxDeepChecks) {
+        budgetExhausted = true;
+        break;
+      }
+
+      const next = contenders[0].candidate;
+      deepChecked.add(next.key);
+      deepChecks++;
+      chargeBudget(budget, 1);
+      onProgress({ phase: 'verify', done: checked, all: checked + contenders.length });
+
+      const beforeLen = Array.isArray(next.evidence) ? next.evidence.length : 0;
+      try {
+        await deepFn(next, { deep: true, goal: o.goal, rank: ranked.indexOf(next) });
+      } catch (err) {
+        if (isCancellationError(err)) {
+          aborted = true;
+          diagnostics.push({ phase: 'verify-field-deep', key: next.key, cancelled: true, message: String(err?.message || err) });
+          break;
+        }
+        diagnostics.push({ phase: 'verify-field-deep', key: next.key, message: String(err?.message || err) });
+      }
+      checked++;
+
+      const afterLen = Array.isArray(next.evidence) ? next.evidence.length : 0;
+      if (afterLen !== beforeLen || next.verified) {
+        next.fusion = fuse(next.evidence || [], fuseOpts);
+        ranked.sort(byRecallLane);
+      }
+    }
+  }
+
+  const remainingContenders = selectDeepContenders(ranked, deepChecked, o);
+  const unverifiedContenderCount = remainingContenders.length;
+  if (budgetExhausted && unverifiedContenderCount === 0) {
+    budgetExhausted = false;
+  }
+
+  return {
+    ranked,
+    checked,
+    diagnostics,
+    aborted,
+    budgetExhausted,
+    unverifiedContenderCount,
+    batchResult,
+  };
+}
+
+/**
+ * 候補生成（L1）→ 証拠組み立て（L2）→ 単一 prior & 停止規則検証（L3）→
+ * 判定（D12 含む）を 1 回で完結させる唯一のフィールド Pinpoint コア。
+ *
+ * @param {object} opts
+ * @returns {Promise<object>}
+ */
+export async function runFieldPinpointCore(opts = {}) {
+  const o = opts || {};
+  const goal = o.goal;
+  const onProgress = typeof o.onProgress === 'function' ? o.onProgress : () => {};
+  const isCancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
+
+  const empty = {
+    goal,
+    kind: 'field',
+    verdict: VERDICT.NONE,
+    top: null,
+    runnerUp: null,
+    margin: 0,
+    marginRatio: 1,
+    candidates: [],
+    universe: 0,
+    missing: ['no-class-table'],
+    checked: 0,
+    changeSites: [],
+    priorCandidates: 1,
+    priorStableAcrossVerification: true,
+    hasUnverifiedNameRival: false,
+    unverifiedContenderCount: 0,
+  };
+
+  onProgress({ phase: 'collect', done: 0, all: 1 });
+  const collected = collectFieldCandidates(goal, o);
+  if (!goal || !collected.fields || !collected.fields.classCount) {
+    return empty;
+  }
+  if (!collected.raw.length) {
+    return { ...empty, universe: collected.universe, missing: ['no-match'] };
+  }
+
+  // L2: 型クラス中立・言語中立の証拠構築
+  const built = collected.raw.map((r) => {
+    const builtEv = buildFieldEvidence(r, goal, {
+      pointerBytes: o.pointerBytes,
+      legacySizeFits: o.legacySizeFits === true,
+      legacyAccessVerified: o.legacyAccessVerified === true,
+      mapExactTierToAsked: o.mapExactTierToAsked === true,
+    });
+    return {
+      key: r.key,
+      source: r.source,
+      className: r.cls.name,
+      offset: r.iv.offset,
+      size: r.iv.size,
+      type: r.iv.type,
+      plain: r.plain,
+      field: r.iv,
+      cls: r.cls,
+      context: r.ctx,
+      accessors: builtEv.accessors,
+      askedByName: builtEv.askedByName,
+      askedBySpelling: builtEv.exactTier === 'spelling',
+      askedBySequence: builtEv.askedBySequence,
+      askedByWords: builtEv.askedByWords,
+      exactTier: builtEv.exactTier,
+      typeClass: builtEv.typeClass,
+      anonymous: !!r.iv.anonymous,
+      recallLane: false,
+      verified: builtEv.evidence.some((e) => e && (e.code === 'access-proven' || e.code === 'access-verified')),
+      evidence: builtEv.evidence,
+      verifications: [],
+      sites: [],
+    };
+  });
+
+  // L1: 候補絞り込み・recallLane マーキング
+  const narrowed = narrowFieldCandidates(built, collected.universe, {
+    maxLexicalRescue: o.maxLexicalRescue,
+  });
+
+  // 初期ランク付け（単一 prior を確定）
+  const initial = rankAndDecideFieldCandidates(narrowed.candidates, collected.universe, {
+    allowTrustedTwoGroup: o.allowTrustedTwoGroup !== false,
+    calibration: o.calibration,
+    evidenceTable: o.evidenceTable,
+    maxCandidates: o.maxCandidates,
+  });
+
+  // §3.5 停止規則つき検証ループ（フェーズ A: WASM バッチ + フェーズ B: 上界 deep 走査）
+  const verification = await runStoppingRuleVerification(initial.candidates, {
+    ...o,
+    goal,
+    fields: collected.fields,
+    universe: collected.universe,
+    priorCandidates: initial.priorCandidates,
+    isCancelled,
+    onProgress,
+  });
+
+  // 最終判定（同一 prior、D12 未検証ライバル抑止 + 予算切れメタデータ）
+  const finalDecision = rankAndDecideFieldCandidates(verification.ranked, collected.universe, {
+    allowTrustedTwoGroup: o.allowTrustedTwoGroup !== false,
+    priorCandidates: initial.priorCandidates,
+    calibration: o.calibration,
+    evidenceTable: o.evidenceTable,
+    maxCandidates: o.maxCandidates,
+    budgetExhausted: verification.budgetExhausted,
+    unverifiedContenderCount: verification.unverifiedContenderCount,
+  });
+
+  const limit = Number.isSafeInteger(o.limit) && o.limit >= 0 ? o.limit : 12;
+  return {
+    goal,
+    kind: 'field',
+    verdict: finalDecision.verdict,
+    top: finalDecision.top,
+    runnerUp: finalDecision.runnerUp,
+    margin: finalDecision.margin,
+    marginRatio: finalDecision.marginRatio,
+    missing: finalDecision.missing,
+    candidates: finalDecision.candidates.slice(0, limit),
+    universe: collected.universe,
+    checked: verification.checked,
+    changeSites: (finalDecision.top && (finalDecision.top.changeSites || finalDecision.top.sites)) || [],
+    priorCandidates: finalDecision.priorCandidates,
+    priorStableAcrossVerification: true,
+    hasUnverifiedNameRival: finalDecision.hasUnverifiedNameRival,
+    unverifiedContenderCount: finalDecision.unverifiedContenderCount,
+    ...(verification.diagnostics.length ? { diagnostics: verification.diagnostics } : {}),
+  };
+}

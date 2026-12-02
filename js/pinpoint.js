@@ -20,7 +20,13 @@ import {
   pinpointLocation as legacyPinpointLocation,
   groupSites,
 } from './pinpoint-legacy.js';
-import { fuse, decide, explain, starsOf, verdictRank, VERDICT } from './evidence.js';
+import {
+  narrowedPriorCount,
+  byRecallLane,
+  bestVerdict,
+  rankAndDecideFieldCandidates,
+  runFieldPinpointCore,
+} from './pinpoint/rank-core.js';
 import { withCxxSemanticPreference } from './analysis/query/cxx-semantic-preference.js';
 import { entriesAtOffset } from './shapes.js';
 
@@ -63,44 +69,10 @@ function burstScopedState(registry, callback, opts, createState) {
 }
 
 /*
- * 測定（confidence replay / oracle harness）と production が同じ prior 計算を
- * 共有するための export。measurement 側へ複製を作らない。
+ * ランキング核（narrowedPriorCount / byRecallLane）の唯一の定義は
+ * js/pinpoint/rank-core.js に置き、facade からは re-export のみ行う（D4 解消）。
  */
-export function narrowedPriorCount(candidates, universe) {
-  if (!candidates.length) return Math.max(1, universe || 1);
-  /*
-   * 名前がまるごと一致した枠があるなら、事前オッズはその数で据え置く。
-   * 候補集合の後ろに bounded な recall lane（語並び・語彙の一致）が足されても、
-   * 完全一致クエリの確率を不当に下げないため。
-   */
-  const exact = candidates.filter((c) => c && c.askedByName);
-  if (exact.length) return exact.length;
-  const primary = candidates.filter((c) => c && !c.recallLane);
-  const literal = primary.filter((c) => c.askedBySequence || c.askedByWords);
-  if (literal.length && literal.length === primary.length) return literal.length;
-  const named = primary.filter((c) => !(c.source === 'cxx' && c.anonymous));
-  if (named.length && named.length < primary.length) {
-    return Math.max(1, (universe || candidates.length) - (primary.length - named.length));
-  }
-  return Math.max(1, universe || candidates.length);
-}
-
-/*
- * 完全一致の枠（askedByName）は、candidate narrowing が後ろへ足した
- * 語並び・語彙の recall lane より必ず先に並ぶ。recall lane が完全一致を
- * 押しのけると、名前で探した人へ名前の違う値を返す元の不具合に戻るため。
- * recall lane が無い通常のクエリでは、従来どおり fusion だけで並ぶ。
- *
- * oracle replay も production と同じこの比較子を使う（export して共有）。
- */
-export function byRecallLane(a, b) {
-  return ((a.recallLane ? 1 : 0) - (b.recallLane ? 1 : 0))
-    || (b.fusion.logOdds - a.fusion.logOdds)
-    || ((b.fusion.rawLogOdds ?? b.fusion.logOdds) - (a.fusion.rawLogOdds ?? a.fusion.logOdds))
-    || (a.source === 'cxx' || b.source === 'cxx'
-      ? Number(a.source === 'cxx') - Number(b.source === 'cxx') || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
-      : 0);
-}
+export { narrowedPriorCount, byRecallLane };
 
 /**
  * Deterministic <=255 shortlist for external Jev assistance.
@@ -929,28 +901,31 @@ function hydrateShapeChangeSites(pin, opts) {
 export async function pinpointField(opts = {}) {
   const requestedLimit = resultLimit(opts.limit);
   const budgetTracker = new Map();
+  const prepared = preparedOptions(opts, budgetTracker);
+  if (opts.useRankCorePipeline === true) {
+    const coreResult = await runFieldPinpointCore({ ...prepared, limit: 400 });
+    const preferred = opts.binaryContextPreference === true
+      ? withCxxSemanticPreference(opts.goal?.text, coreResult, opts.symbols, { policy: opts.cxxSemanticPolicy || 'object-context-v4', goal: opts.goal }) : coreResult;
+    const hydrated = hydrateShapeChangeSites({ ...preferred, candidates: preferred.candidates.slice(0, requestedLimit) }, opts);
+    return applyBudgetExceededMetadata(hydrated, budgetTracker);
+  }
   /* The preserved implementation internally keeps at most 400 candidates.
      Ask it to return that whole ranked set so the prior is not inferred from a
      UI-truncated top-12 list. */
-  const raw = await legacyPinpointField({ ...preparedOptions(opts, budgetTracker), limit: 400 });
+  const raw = await legacyPinpointField({ ...prepared, limit: 400 });
   if (!raw || !Array.isArray(raw.candidates) || !raw.candidates.length) {
     return applyBudgetExceededMetadata(raw, budgetTracker);
   }
 
-  const ranked = raw.candidates.slice();
-  const priorCandidates = narrowedPriorCount(ranked, raw.universe);
-  for (const c of ranked) c.fusion = fuse(c.evidence || [], { candidates: priorCandidates });
-  ranked.sort(byRecallLane);
-  /* P4: field 経路でのみ trusted 2-group（metadata+structural）の likely を許可。 */
-  const decision = decide(ranked, { allowTrustedTwoGroup: true });
+  /* ランキング核は js/pinpoint/rank-core.js へ一元化。
+     P4: field 経路でのみ trusted 2-group（metadata+structural）の likely を許可。 */
+  const decision = rankAndDecideFieldCandidates(raw.candidates, raw.universe, {
+    allowTrustedTwoGroup: true,
+    calibration: opts.calibration,
+    evidenceTable: opts.evidenceTable,
+  });
   const oldTopKey = raw.top && raw.top.key;
   const newTopKey = decision.top && decision.top.key;
-
-  for (const c of ranked) {
-    c.probability = c.fusion.probability;
-    c.stars = starsOf(c.fusion.probability, c === decision.top ? decision.verdict : null);
-    c.why = explain(c.fusion);
-  }
 
   const result = {
     ...raw,
@@ -960,9 +935,11 @@ export async function pinpointField(opts = {}) {
     margin: decision.margin,
     marginRatio: decision.marginRatio,
     missing: decision.missing,
-    candidates: ranked,
-    priorCandidates,
-    priorStableAcrossVerification: true,
+    candidates: decision.candidates,
+    priorCandidates: decision.priorCandidates,
+    priorStableAcrossVerification: decision.priorStableAcrossVerification,
+    hasUnverifiedNameRival: decision.hasUnverifiedNameRival,
+    unverifiedContenderCount: decision.unverifiedContenderCount,
     changeSites: oldTopKey === newTopKey ? raw.changeSites : ((decision.top && (decision.top.changeSites || decision.top.sites)) || []),
   };
   const preferred = opts.binaryContextPreference === true
@@ -983,12 +960,6 @@ export async function pinpointFunction(opts = {}) {
   const budgetTracker = new Map();
   const result = await legacyPinpointFunction({ ...preparedOptions(opts, budgetTracker), limit: requestedLimit });
   return applyBudgetExceededMetadata(result, budgetTracker);
-}
-
-function bestVerdict(field, fn) {
-  const a = field ? field.verdict : VERDICT.NONE;
-  const b = fn ? fn.verdict : VERDICT.NONE;
-  return verdictRank(a) >= verdictRank(b) ? a : b;
 }
 
 export async function pinpoint(opts = {}) {
