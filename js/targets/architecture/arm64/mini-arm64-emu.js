@@ -12,6 +12,28 @@ export const HEX_EMU_RET_SENTINEL = 0xdeadbeef00000000n;
 // Matches C++ HEX_ARM64_EMU_STACK_TOP - 0x40 (0x00007FFF00010000 - 0x40 = 0x7FFF0000FFC0)
 export const HEX_EMU_DEFAULT_SP = 0x7fff0000ffc0n;
 
+// ABI state sizes matching cpp/include/hex_deobf.hpp HexArm64EmuState (v1) and HexArm64EmuStateV2 (v2)
+export const EMU_STATE_V1_SIZE = 0x1138;
+export const EMU_STATE_V2_SIZE = 0x1350;
+
+export const HEX_EMU_FPCR = Object.freeze({
+  FZ16: 1 << 19,
+  RMODE_SHIFT: 22,
+  RMODE_MASK: 3 << 22,
+  FZ: 1 << 24,
+  DN: 1 << 25,
+  AHP: 1 << 26,
+});
+
+export const HEX_EMU_FPSR = Object.freeze({
+  IOC: 1 << 0,
+  DZC: 1 << 1,
+  OFC: 1 << 2,
+  UFC: 1 << 3,
+  IXC: 1 << 4,
+  IDC: 1 << 7,
+});
+
 export const HEX_EMU_PROT = Object.freeze({
   R: 1 << 0,
   W: 1 << 1,
@@ -186,6 +208,678 @@ function evalCond(cond, flags) {
   }
 }
 
+// ============================================================================
+// Bit-exact IEEE-754 binary16 / binary32 / binary64 Softfloat (BigInt + DataView)
+// Zero reliance on host float arithmetic, Math.fround, or non-deterministic NaNs.
+// ============================================================================
+
+const FP_FMT = Object.freeze({
+  H: Object.freeze({
+    bits: 16,
+    expBits: 5,
+    fracBits: 10,
+    bias: 15,
+    maxExp: 31,
+    signShift: 15n,
+    expMask: 0x1fn,
+    fracMask: 0x3ffn,
+    quietBit: 0x200n,
+    defaultNan: 0x7e00n,
+    posInf: 0x7c00n,
+    fullMask: 0xffffn,
+    isF16: true,
+  }),
+  S: Object.freeze({
+    bits: 32,
+    expBits: 8,
+    fracBits: 23,
+    bias: 127,
+    maxExp: 255,
+    signShift: 31n,
+    expMask: 0xffn,
+    fracMask: 0x7fffffn,
+    quietBit: 0x400000n,
+    defaultNan: 0x7fc00000n,
+    posInf: 0x7f800000n,
+    fullMask: 0xffffffffn,
+    isF16: false,
+  }),
+  D: Object.freeze({
+    bits: 64,
+    expBits: 11,
+    fracBits: 52,
+    bias: 1023,
+    maxExp: 2047,
+    signShift: 63n,
+    expMask: 0x7ffn,
+    fracMask: 0xfffffffffffffn,
+    quietBit: 0x8000000000000n,
+    defaultNan: 0x7ff8000000000000n,
+    posInf: 0x7ff0000000000000n,
+    fullMask: 0xffffffffffffffffn,
+    isF16: false,
+  }),
+});
+
+function fpFmtFromType(ftype) {
+  if (ftype === 0) return FP_FMT.S;
+  if (ftype === 1) return FP_FMT.D;
+  if (ftype === 3) return FP_FMT.H;
+  return null;
+}
+
+function bigBitLength(n) {
+  return n === 0n ? 0 : n.toString(2).length;
+}
+
+function bigIntSqrt(n) {
+  if (n < 0n) throw new RangeError('bigIntSqrt negative');
+  if (n < 2n) return n;
+  const bits = bigBitLength(n);
+  let x = 1n << BigInt((bits + 1) >> 1);
+  while (true) {
+    const y = (x + n / x) >> 1n;
+    if (y >= x) return x;
+    x = y;
+  }
+}
+
+function fpIsFz(fpcr, fmt) {
+  return fmt.isF16 ? Boolean((fpcr >>> 19) & 1) : Boolean((fpcr >>> 24) & 1);
+}
+
+function fpIsDn(fpcr) {
+  return Boolean((fpcr >>> 25) & 1);
+}
+
+function fpRmode(fpcr) {
+  return (fpcr >>> 22) & 3;
+}
+
+function fpPackZero(sign, fmt) {
+  return sign ? (1n << fmt.signShift) : 0n;
+}
+
+function fpPackInf(sign, fmt) {
+  return (sign ? (1n << fmt.signShift) : 0n) | fmt.posInf;
+}
+
+function fpPackMaxFinite(sign, fmt) {
+  return (sign ? (1n << fmt.signShift) : 0n)
+    | (BigInt(fmt.maxExp - 1) << BigInt(fmt.fracBits))
+    | fmt.fracMask;
+}
+
+function fpUnpackRaw(rawBits, fmt) {
+  const bits = BigInt(rawBits) & fmt.fullMask;
+  const sign = Number((bits >> fmt.signShift) & 1n);
+  const exp = Number((bits >> BigInt(fmt.fracBits)) & fmt.expMask);
+  const frac = bits & fmt.fracMask;
+  const isMaxExp = exp === fmt.maxExp;
+  const isNan = isMaxExp && frac !== 0n;
+  const isSnan = isNan && ((frac & fmt.quietBit) === 0n);
+  const isQnan = isNan && ((frac & fmt.quietBit) !== 0n);
+  const isInf = isMaxExp && frac === 0n;
+  const isZero = exp === 0 && frac === 0n;
+  const isSubnormal = exp === 0 && frac !== 0n;
+  let sig = 0n;
+  let exp2 = 0;
+  if (!isMaxExp && !isZero) {
+    if (isSubnormal) {
+      sig = frac;
+      exp2 = 1 - fmt.bias - fmt.fracBits;
+    } else {
+      sig = (1n << BigInt(fmt.fracBits)) | frac;
+      exp2 = exp - fmt.bias - fmt.fracBits;
+    }
+  }
+  return { bits, sign, exp, frac, isNan, isSnan, isQnan, isInf, isZero, isSubnormal, sig, exp2 };
+}
+
+function fpFlushInput(u, fmt, fpcr, exc) {
+  if (u.isSubnormal && fpIsFz(fpcr, fmt)) {
+    exc.flags |= HEX_EMU_FPSR.IDC;
+    return {
+      bits: fpPackZero(u.sign, fmt),
+      sign: u.sign,
+      exp: 0,
+      frac: 0n,
+      isNan: false,
+      isSnan: false,
+      isQnan: false,
+      isInf: false,
+      isZero: true,
+      isSubnormal: false,
+      sig: 0n,
+      exp2: 0,
+    };
+  }
+  return u;
+}
+
+function fpQuietNan(u, fmt, fpcr) {
+  if (fpIsDn(fpcr)) return fmt.defaultNan;
+  return u.bits | fmt.quietBit;
+}
+
+// ARMv8 FPProcessNaNs: check SNaNs in operand order first, then QNaNs in operand order.
+function fpProcessNaNs(ops, fmt, fpcr, exc) {
+  for (const op of ops) {
+    if (op.isSnan) {
+      exc.flags |= HEX_EMU_FPSR.IOC;
+      return fpQuietNan(op, fmt, fpcr);
+    }
+  }
+  for (const op of ops) {
+    if (op.isQnan) {
+      return fpIsDn(fpcr) ? fmt.defaultNan : op.bits;
+    }
+  }
+  return null;
+}
+
+function fpShouldRoundUp(sign, mantLsb, rem, half, rmode) {
+  if (rem === 0n) return false;
+  switch (rmode) {
+    case 0: // RN: ties to even
+      return rem > half || (rem === half && mantLsb === 1n);
+    case 1: // RP: +Inf
+      return sign === 0;
+    case 2: // RM: -Inf
+      return sign === 1;
+    case 3: // RZ: toward zero
+    default:
+      return false;
+  }
+}
+
+// Exact rounding & packing of (-1)^sign * sig * 2^exp2 (sig > 0n) into fmt
+function fpRoundPack(sign, sig, exp2, fmt, fpcr, exc) {
+  const rmode = fpRmode(fpcr);
+  const fz = fpIsFz(fpcr, fmt);
+  const bitLen = bigBitLength(sig);
+  let unbiasedExp = exp2 + bitLen - 1;
+  const minNormalExp = 1 - fmt.bias;
+
+  if (unbiasedExp < minNormalExp) {
+    // Tiny before rounding
+    if (fz) {
+      exc.flags |= HEX_EMU_FPSR.UFC;
+      return fpPackZero(sign, fmt);
+    }
+    const expSub = minNormalExp - fmt.fracBits;
+    const shift = expSub - exp2;
+    let mant = 0n;
+    let inexact = false;
+    if (shift <= 0) {
+      mant = sig << BigInt(-shift);
+      inexact = false;
+    } else if (shift > bitLen + 1) {
+      mant = 0n;
+      inexact = true;
+      if ((rmode === 1 && sign === 0) || (rmode === 2 && sign === 1)) {
+        mant = 1n;
+      }
+    } else {
+      const bShift = BigInt(shift);
+      mant = sig >> bShift;
+      const mask = (1n << bShift) - 1n;
+      const rem = sig & mask;
+      const half = 1n << BigInt(shift - 1);
+      inexact = rem !== 0n;
+      if (fpShouldRoundUp(sign, mant & 1n, rem, half, rmode)) {
+        mant += 1n;
+      }
+    }
+    if (inexact) {
+      exc.flags |= HEX_EMU_FPSR.UFC | HEX_EMU_FPSR.IXC;
+    }
+    if (mant === (1n << BigInt(fmt.fracBits))) {
+      // Rounded up to smallest normal
+      return (sign ? (1n << fmt.signShift) : 0n) | (1n << BigInt(fmt.fracBits));
+    }
+    return (sign ? (1n << fmt.signShift) : 0n) | (mant & fmt.fracMask);
+  }
+
+  // Normal range before rounding
+  const shift = bitLen - 1 - fmt.fracBits;
+  let mant;
+  let inexact = false;
+  if (shift <= 0) {
+    mant = sig << BigInt(-shift);
+  } else {
+    const bShift = BigInt(shift);
+    mant = sig >> bShift;
+    const mask = (1n << bShift) - 1n;
+    const rem = sig & mask;
+    const half = 1n << BigInt(shift - 1);
+    inexact = rem !== 0n;
+    if (fpShouldRoundUp(sign, mant & 1n, rem, half, rmode)) {
+      mant += 1n;
+      if (mant === (1n << BigInt(fmt.fracBits + 1))) {
+        mant >>= 1n;
+        unbiasedExp += 1;
+      }
+    }
+  }
+
+  const biasedExp = unbiasedExp + fmt.bias;
+  if (biasedExp >= fmt.maxExp) {
+    exc.flags |= HEX_EMU_FPSR.OFC | HEX_EMU_FPSR.IXC;
+    if (rmode === 0 || (rmode === 1 && sign === 0) || (rmode === 2 && sign === 1)) {
+      return fpPackInf(sign, fmt);
+    }
+    return fpPackMaxFinite(sign, fmt);
+  }
+
+  if (inexact) {
+    exc.flags |= HEX_EMU_FPSR.IXC;
+  }
+  return (sign ? (1n << fmt.signShift) : 0n)
+    | (BigInt(biasedExp) << BigInt(fmt.fracBits))
+    | (mant & fmt.fracMask);
+}
+
+function fpAddSub(rawA, rawB, isSub, fmt, fpcr, exc) {
+  const ua0 = fpUnpackRaw(rawA, fmt);
+  const ub0 = fpUnpackRaw(rawB, fmt);
+  const nanRes = fpProcessNaNs([ua0, ub0], fmt, fpcr, exc);
+  if (nanRes !== null) return nanRes;
+
+  const ua = fpFlushInput(ua0, fmt, fpcr, exc);
+  const ubFlushed = fpFlushInput(ub0, fmt, fpcr, exc);
+  const bSign = isSub ? (ubFlushed.sign ^ 1) : ubFlushed.sign;
+
+  if (ua.isInf && ubFlushed.isInf) {
+    if (ua.sign !== bSign) {
+      exc.flags |= HEX_EMU_FPSR.IOC;
+      return fmt.defaultNan;
+    }
+    return fpPackInf(ua.sign, fmt);
+  }
+  if (ua.isInf) return fpPackInf(ua.sign, fmt);
+  if (ubFlushed.isInf) return fpPackInf(bSign, fmt);
+
+  const rmode = fpRmode(fpcr);
+  if (ua.isZero && ubFlushed.isZero) {
+    const sign = ua.sign === bSign ? ua.sign : (rmode === 2 ? 1 : 0);
+    return fpPackZero(sign, fmt);
+  }
+  if (ua.isZero) return fpPackZero(bSign, fmt) | (ubFlushed.bits & ~(1n << fmt.signShift));
+  if (ubFlushed.isZero) return ua.bits;
+
+  const expMin = Math.min(ua.exp2, ubFlushed.exp2);
+  const sa = ua.sig << BigInt(ua.exp2 - expMin);
+  const sb = ubFlushed.sig << BigInt(ubFlushed.exp2 - expMin);
+  const sum = (ua.sign ? -sa : sa) + (bSign ? -sb : sb);
+  if (sum === 0n) {
+    return fpPackZero(rmode === 2 ? 1 : 0, fmt);
+  }
+  return fpRoundPack(sum < 0n ? 1 : 0, sum < 0n ? -sum : sum, expMin, fmt, fpcr, exc);
+}
+
+function fpMul(rawA, rawB, negResult, fmt, fpcr, exc) {
+  const ua0 = fpUnpackRaw(rawA, fmt);
+  const ub0 = fpUnpackRaw(rawB, fmt);
+  const nanRes = fpProcessNaNs([ua0, ub0], fmt, fpcr, exc);
+  if (nanRes !== null) return nanRes;
+
+  const ua = fpFlushInput(ua0, fmt, fpcr, exc);
+  const ub = fpFlushInput(ub0, fmt, fpcr, exc);
+  const sign = (ua.sign ^ ub.sign ^ (negResult ? 1 : 0)) & 1;
+
+  if ((ua.isInf && ub.isZero) || (ua.isZero && ub.isInf)) {
+    exc.flags |= HEX_EMU_FPSR.IOC;
+    return fmt.defaultNan;
+  }
+  if (ua.isInf || ub.isInf) return fpPackInf(sign, fmt);
+  if (ua.isZero || ub.isZero) return fpPackZero(sign, fmt);
+
+  return fpRoundPack(sign, ua.sig * ub.sig, ua.exp2 + ub.exp2, fmt, fpcr, exc);
+}
+
+function fpDiv(rawA, rawB, fmt, fpcr, exc) {
+  const ua0 = fpUnpackRaw(rawA, fmt);
+  const ub0 = fpUnpackRaw(rawB, fmt);
+  const nanRes = fpProcessNaNs([ua0, ub0], fmt, fpcr, exc);
+  if (nanRes !== null) return nanRes;
+
+  const ua = fpFlushInput(ua0, fmt, fpcr, exc);
+  const ub = fpFlushInput(ub0, fmt, fpcr, exc);
+  const sign = ua.sign ^ ub.sign;
+
+  if ((ua.isZero && ub.isZero) || (ua.isInf && ub.isInf)) {
+    exc.flags |= HEX_EMU_FPSR.IOC;
+    return fmt.defaultNan;
+  }
+  if (ub.isZero) {
+    exc.flags |= HEX_EMU_FPSR.DZC;
+    return fpPackInf(sign, fmt);
+  }
+  if (ua.isInf) return fpPackInf(sign, fmt);
+  if (ua.isZero || ub.isInf) return fpPackZero(sign, fmt);
+
+  const aLen = bigBitLength(ua.sig);
+  const bLen = bigBitLength(ub.sig);
+  const k = Math.max(0, (bLen - aLen) + fmt.fracBits + 4);
+  const num = ua.sig << BigInt(k);
+  let q = num / ub.sig;
+  const r = num % ub.sig;
+  let qExp = ua.exp2 - ub.exp2 - k;
+  if (r !== 0n) {
+    q = (q << 1n) | 1n;
+    qExp -= 1;
+  }
+  return fpRoundPack(sign, q, qExp, fmt, fpcr, exc);
+}
+
+function fpSqrt(rawA, fmt, fpcr, exc) {
+  const ua0 = fpUnpackRaw(rawA, fmt);
+  const nanRes = fpProcessNaNs([ua0], fmt, fpcr, exc);
+  if (nanRes !== null) return nanRes;
+
+  const ua = fpFlushInput(ua0, fmt, fpcr, exc);
+  if (ua.isZero) return fpPackZero(ua.sign, fmt);
+  if (ua.sign === 1) {
+    exc.flags |= HEX_EMU_FPSR.IOC;
+    return fmt.defaultNan;
+  }
+  if (ua.isInf) return fpPackInf(0, fmt);
+
+  const aLen = bigBitLength(ua.sig);
+  let shift = Math.max(0, 2 * (fmt.fracBits + 4) - aLen);
+  if (((ua.exp2 - shift) & 1) !== 0) shift += 1;
+  const scaled = ua.sig << BigInt(shift);
+  let q = bigIntSqrt(scaled);
+  const r = scaled - q * q;
+  let qExp = (ua.exp2 - shift) / 2;
+  if (r !== 0n) {
+    q = (q << 1n) | 1n;
+    qExp -= 1;
+  }
+  return fpRoundPack(0, q, qExp, fmt, fpcr, exc);
+}
+
+// Single-rounding FMA: (negA ? -opA : opA) + (negProd ? -(opN * opM) : (opN * opM))
+function fpMulAdd(rawA, rawN, rawM, negA, negProd, fmt, fpcr, exc) {
+  const ua0 = fpUnpackRaw(rawA, fmt);
+  const un0 = fpUnpackRaw(rawN, fmt);
+  const um0 = fpUnpackRaw(rawM, fmt);
+
+  // ARMv8 FPProcessNaNs3(opA, opN, opM): SNaN check first
+  for (const op of [ua0, un0, um0]) {
+    if (op.isSnan) {
+      exc.flags |= HEX_EMU_FPSR.IOC;
+      return fpQuietNan(op, fmt, fpcr);
+    }
+  }
+
+  const ua = ua0.isNan ? ua0 : fpFlushInput(ua0, fmt, fpcr, exc);
+  const un = un0.isNan ? un0 : fpFlushInput(un0, fmt, fpcr, exc);
+  const um = um0.isNan ? um0 : fpFlushInput(um0, fmt, fpcr, exc);
+
+  const mulInvalid = (un.isInf && um.isZero) || (un.isZero && um.isInf);
+  if (mulInvalid) {
+    exc.flags |= HEX_EMU_FPSR.IOC;
+    return fmt.defaultNan;
+  }
+
+  for (const op of [ua0, un0, um0]) {
+    if (op.isQnan) {
+      return fpIsDn(fpcr) ? fmt.defaultNan : op.bits;
+    }
+  }
+
+  const aSign = ua.sign ^ (negA ? 1 : 0);
+  const pSign = un.sign ^ um.sign ^ (negProd ? 1 : 0);
+  const pIsInf = un.isInf || um.isInf;
+  const pIsZero = un.isZero || um.isZero;
+
+  if (pIsInf && ua.isInf) {
+    if (pSign !== aSign) {
+      exc.flags |= HEX_EMU_FPSR.IOC;
+      return fmt.defaultNan;
+    }
+    return fpPackInf(pSign, fmt);
+  }
+  if (pIsInf) return fpPackInf(pSign, fmt);
+  if (ua.isInf) return fpPackInf(aSign, fmt);
+
+  const rmode = fpRmode(fpcr);
+  if (pIsZero && ua.isZero) {
+    const sign = pSign === aSign ? pSign : (rmode === 2 ? 1 : 0);
+    return fpPackZero(sign, fmt);
+  }
+  if (pIsZero) {
+    return (aSign ? (1n << fmt.signShift) : 0n) | (ua.bits & ~(1n << fmt.signShift));
+  }
+
+  const pSig = un.sig * um.sig;
+  const pExp = un.exp2 + um.exp2;
+  if (ua.isZero) {
+    return fpRoundPack(pSign, pSig, pExp, fmt, fpcr, exc);
+  }
+
+  const expMin = Math.min(pExp, ua.exp2);
+  const sp = pSig << BigInt(pExp - expMin);
+  const sa = ua.sig << BigInt(ua.exp2 - expMin);
+  const sum = (pSign ? -sp : sp) + (aSign ? -sa : sa);
+  if (sum === 0n) {
+    return fpPackZero(rmode === 2 ? 1 : 0, fmt);
+  }
+  return fpRoundPack(sum < 0n ? 1 : 0, sum < 0n ? -sum : sum, expMin, fmt, fpcr, exc);
+}
+
+function fpCompareExact(ua, ub) {
+  if (ua.isZero && ub.isZero) return 0;
+  if (ua.sign !== ub.sign) return ua.sign ? -1 : 1;
+  let magCmp = 0;
+  if (ua.isInf && ub.isInf) magCmp = 0;
+  else if (ua.isInf) magCmp = 1;
+  else if (ub.isInf) magCmp = -1;
+  else if (ua.isZero) magCmp = -1;
+  else if (ub.isZero) magCmp = 1;
+  else {
+    if (ua.exp !== ub.exp) magCmp = ua.exp < ub.exp ? -1 : 1;
+    else if (ua.frac !== ub.frac) magCmp = ua.frac < ub.frac ? -1 : 1;
+    else magCmp = 0;
+  }
+  return ua.sign ? -magCmp : magCmp;
+}
+
+function fpCompare(rawA, rawB, signalAllNans, fmt, fpcr, exc) {
+  const ua0 = fpUnpackRaw(rawA, fmt);
+  const ub0 = fpUnpackRaw(rawB, fmt);
+  if (ua0.isNan || ub0.isNan) {
+    if (signalAllNans || ua0.isSnan || ub0.isSnan) {
+      exc.flags |= HEX_EMU_FPSR.IOC;
+    }
+    return { N: 0, Z: 0, C: 1, V: 1 };
+  }
+  const ua = fpFlushInput(ua0, fmt, fpcr, exc);
+  const ub = fpFlushInput(ub0, fmt, fpcr, exc);
+  const cmp = fpCompareExact(ua, ub);
+  if (cmp === 0) return { N: 0, Z: 1, C: 1, V: 0 };
+  if (cmp < 0) return { N: 1, Z: 0, C: 0, V: 0 };
+  return { N: 0, Z: 0, C: 1, V: 0 };
+}
+
+function fpMinMax(rawA, rawB, isMax, isNumber, fmt, fpcr, exc) {
+  const ua0 = fpUnpackRaw(rawA, fmt);
+  const ub0 = fpUnpackRaw(rawB, fmt);
+  if (isNumber) {
+    // FMINNM / FMAXNM: if one is QNaN and the other is non-NaN, return the non-NaN (after FZ)
+    if (ua0.isSnan || ub0.isSnan || (ua0.isNan && ub0.isNan)) {
+      return fpProcessNaNs([ua0, ub0], fmt, fpcr, exc);
+    }
+    if (ua0.isQnan) return fpFlushInput(ub0, fmt, fpcr, exc).bits;
+    if (ub0.isQnan) return fpFlushInput(ua0, fmt, fpcr, exc).bits;
+  } else {
+    const nanRes = fpProcessNaNs([ua0, ub0], fmt, fpcr, exc);
+    if (nanRes !== null) return nanRes;
+  }
+  const ua = fpFlushInput(ua0, fmt, fpcr, exc);
+  const ub = fpFlushInput(ub0, fmt, fpcr, exc);
+  if (ua.isZero && ub.isZero) {
+    if (isMax) return (ua.sign === 0 || ub.sign === 0) ? fpPackZero(0, fmt) : fpPackZero(1, fmt);
+    return (ua.sign === 1 || ub.sign === 1) ? fpPackZero(1, fmt) : fpPackZero(0, fmt);
+  }
+  const cmp = fpCompareExact(ua, ub);
+  return (isMax ? cmp >= 0 : cmp <= 0) ? ua.bits : ub.bits;
+}
+
+function fpConvert(rawSrc, srcFmt, dstFmt, fpcr, exc) {
+  const us0 = fpUnpackRaw(rawSrc, srcFmt);
+  if (us0.isNan) {
+    if (us0.isSnan) exc.flags |= HEX_EMU_FPSR.IOC;
+    if (fpIsDn(fpcr)) return dstFmt.defaultNan;
+    const shift = dstFmt.fracBits - srcFmt.fracBits;
+    const payload = shift >= 0
+      ? (us0.frac << BigInt(shift))
+      : (us0.frac >> BigInt(-shift));
+    return (us0.sign ? (1n << dstFmt.signShift) : 0n)
+      | dstFmt.posInf
+      | dstFmt.quietBit
+      | (payload & dstFmt.fracMask);
+  }
+  const us = fpFlushInput(us0, srcFmt, fpcr, exc);
+  if (us.isInf) return fpPackInf(us.sign, dstFmt);
+  if (us.isZero) return fpPackZero(us.sign, dstFmt);
+  return fpRoundPack(us.sign, us.sig, us.exp2, dstFmt, fpcr, exc);
+}
+
+function intToFp(intVal, intBits, isSigned, dstFmt, fpcr, exc) {
+  const mask = intBits === 64 ? MASK64 : MASK32;
+  const v = BigInt(intVal) & mask;
+  if (v === 0n) return fpPackZero(0, dstFmt);
+  let sign = 0;
+  let mag = v;
+  if (isSigned) {
+    const signed = BigInt.asIntN(intBits, v);
+    if (signed < 0n) {
+      sign = 1;
+      mag = -signed;
+    } else {
+      mag = signed;
+    }
+  }
+  return fpRoundPack(sign, mag, 0, dstFmt, fpcr, exc);
+}
+
+function fpToIntTruncSat(rawSrc, srcFmt, intBits, isSigned, fpcr, exc) {
+  const us0 = fpUnpackRaw(rawSrc, srcFmt);
+  const minVal = isSigned ? -(1n << BigInt(intBits - 1)) : 0n;
+  const maxVal = isSigned ? ((1n << BigInt(intBits - 1)) - 1n) : ((1n << BigInt(intBits)) - 1n);
+
+  if (us0.isNan) {
+    exc.flags |= HEX_EMU_FPSR.IOC;
+    return 0n;
+  }
+  const us = fpFlushInput(us0, srcFmt, fpcr, exc);
+  if (us.isZero) return 0n;
+  if (us.isInf) {
+    exc.flags |= HEX_EMU_FPSR.IOC;
+    return BigInt.asUintN(intBits, us.sign ? minVal : maxVal);
+  }
+
+  const bitLen = bigBitLength(us.sig);
+  const topBitExp = us.exp2 + bitLen - 1;
+  if (topBitExp >= intBits + 1) {
+    exc.flags |= HEX_EMU_FPSR.IOC;
+    return BigInt.asUintN(intBits, us.sign ? minVal : maxVal);
+  }
+
+  let mag = 0n;
+  let inexact = false;
+  if (us.exp2 >= 0) {
+    mag = us.sig << BigInt(us.exp2);
+  } else {
+    const shift = -us.exp2;
+    if (shift >= bitLen) {
+      mag = 0n;
+      inexact = true;
+    } else {
+      const bShift = BigInt(shift);
+      mag = us.sig >> bShift;
+      inexact = (us.sig & ((1n << bShift) - 1n)) !== 0n;
+    }
+  }
+
+  const val = us.sign ? -mag : mag;
+  if (val < minVal) {
+    exc.flags |= HEX_EMU_FPSR.IOC;
+    return BigInt.asUintN(intBits, minVal);
+  }
+  if (val > maxVal) {
+    exc.flags |= HEX_EMU_FPSR.IOC;
+    return BigInt.asUintN(intBits, maxVal);
+  }
+  if (inexact) {
+    exc.flags |= HEX_EMU_FPSR.IXC;
+  }
+  return BigInt.asUintN(intBits, val);
+}
+
+function vfpExpandImm(imm8, fmt) {
+  const a = BigInt((imm8 >>> 7) & 1);
+  const b = (imm8 >>> 6) & 1;
+  const notB = BigInt(b ^ 1);
+  const cdefgh = BigInt(imm8 & 0x3f);
+  if (fmt === FP_FMT.H) {
+    const repB = b ? 0x3n : 0n;
+    return (a << 15n) | (notB << 14n) | (repB << 12n) | (cdefgh << 6n);
+  }
+  if (fmt === FP_FMT.S) {
+    const repB = b ? 0x1fn : 0n;
+    return (a << 31n) | (notB << 30n) | (repB << 25n) | (cdefgh << 19n);
+  }
+  const repB = b ? 0xffn : 0n;
+  return (a << 63n) | (notB << 62n) | (repB << 54n) | (cdefgh << 48n);
+}
+
+function ctz5(imm5) {
+  if ((imm5 & 1) !== 0) return 0;
+  if ((imm5 & 2) !== 0) return 1;
+  if ((imm5 & 4) !== 0) return 2;
+  if ((imm5 & 8) !== 0) return 3;
+  if ((imm5 & 16) !== 0) return 4;
+  return -1;
+}
+
+function readVecLane(bytes16, size, lane) {
+  const dv = new DataView(bytes16.buffer, bytes16.byteOffset, 16);
+  if (size === 0) return BigInt(dv.getUint8(lane));
+  if (size === 1) return BigInt(dv.getUint16(lane * 2, true));
+  if (size === 2) return BigInt(dv.getUint32(lane * 4, true));
+  return dv.getBigUint64(lane * 8, true);
+}
+
+function writeVecLane(bytes16, size, lane, val) {
+  const dv = new DataView(bytes16.buffer, bytes16.byteOffset, 16);
+  const v = BigInt(val);
+  if (size === 0) dv.setUint8(lane, Number(v & 0xffn));
+  else if (size === 1) dv.setUint16(lane * 2, Number(v & 0xffffn), true);
+  else if (size === 2) dv.setUint32(lane * 4, Number(v & 0xffffffffn), true);
+  else dv.setBigUint64(lane * 8, v & MASK64, true);
+}
+
+function packScalarFp(val, fmt) {
+  const out = new Uint8Array(16);
+  const dv = new DataView(out.buffer);
+  const v = BigInt(val) & fmt.fullMask;
+  if (fmt === FP_FMT.H) dv.setUint16(0, Number(v), true);
+  else if (fmt === FP_FMT.S) dv.setUint32(0, Number(v), true);
+  else dv.setBigUint64(0, v, true);
+  return out;
+}
+
+function readScalarFp(bytes16, fmt) {
+  const dv = new DataView(bytes16.buffer, bytes16.byteOffset, 16);
+  if (fmt === FP_FMT.H) return BigInt(dv.getUint16(0, true));
+  if (fmt === FP_FMT.S) return BigInt(dv.getUint32(0, true));
+  return dv.getBigUint64(0, true);
+}
+
 export class MiniArm64Emu {
   constructor(segs = [], stubs = [], cfg = {}) {
     this.segs = segs.map((s) => ({
@@ -214,6 +908,8 @@ export class MiniArm64Emu {
     this.gprInitMask = 0;
     this.vec = Array.from({ length: 32 }, () => new Uint8Array(16));
     this.vecInitMask = 0;
+    this.fpcr = (cfg.initialFpcr ?? cfg.fpcr ?? 0) >>> 0;
+    this.fpsr = (cfg.initialFpsr ?? cfg.fpsr ?? 0) >>> 0;
     this.flags = { N: 0, Z: 0, C: 0, V: 0 };
     this.flagsKnown = false;
     if (cfg.initialFlags && typeof cfg.initialFlags === 'object') {
@@ -245,6 +941,30 @@ export class MiniArm64Emu {
         const idx = Number(k);
         if (Number.isInteger(idx) && idx >= 0 && idx <= 31) {
           this.setGpr(idx, BigInt(v) & MASK64, idx === 31);
+        }
+      }
+    }
+    if (cfg.initialVecs && typeof cfg.initialVecs === 'object') {
+      for (const [k, v] of Object.entries(cfg.initialVecs)) {
+        const idx = Number(k);
+        if (!Number.isInteger(idx) || idx < 0 || idx > 31) continue;
+        if (v instanceof Uint8Array && v.length >= 16) {
+          this.setVec(idx, v);
+        } else if (typeof v === 'string' && /^0x[0-9a-f]{32}$/i.test(v)) {
+          const body = v.slice(2);
+          const bytes = new Uint8Array(16);
+          for (let i = 0; i < 16; i++) {
+            bytes[i] = Number.parseInt(body.slice((15 - i) * 2, (15 - i) * 2 + 2), 16);
+          }
+          this.setVec(idx, bytes);
+        } else if (typeof v === 'bigint') {
+          const bytes = new Uint8Array(16);
+          let cur = BigInt.asUintN(128, v);
+          for (let i = 0; i < 16; i++) {
+            bytes[i] = Number(cur & 0xffn);
+            cur >>= 8n;
+          }
+          this.setVec(idx, bytes);
         }
       }
     }
@@ -1143,34 +1863,6 @@ export class MiniArm64Emu {
         continue;
       }
 
-      // Minimal NEON: ADD Vd.16B, Vn.16B, Vm.16B
-      if (((w & 0xffe0fc00) >>> 0) === 0x4e208400) {
-        const rd = w & 0x1f;
-        const rn = (w >>> 5) & 0x1f;
-        const rm = (w >>> 16) & 0x1f;
-        const va = this.getVec(rn);
-        const vb = this.getVec(rm);
-        if (!va || !vb) break;
-        const out = new Uint8Array(16);
-        for (let i = 0; i < 16; i++) out[i] = (va[i] + vb[i]) & 0xff;
-        this.setVec(rd, out);
-        this.pc = nextPc;
-        continue;
-      }
-
-      // Minimal NEON: DUP Vd.16B, Wn
-      if (((w & 0xfffffc00) >>> 0) === 0x4e010c00) {
-        const rd = w & 0x1f;
-        const rn = (w >>> 5) & 0x1f;
-        const v = this.getGpr(rn);
-        if (v === null) break;
-        const out = new Uint8Array(16);
-        out.fill(Number(v & 0xffn));
-        this.setVec(rd, out);
-        this.pc = nextPc;
-        continue;
-      }
-
       // SIMD&FP LDR Literal (S/D/Q)
       if (((w & 0x3f000000) >>> 0) === 0x1c000000) {
         const opc = (w >>> 30) & 3;
@@ -1282,17 +1974,705 @@ export class MiniArm64Emu {
         continue;
       }
 
-      // Minimal NEON: EOR Vd.8B/16B, Vn.8B/16B, Vm.8B/16B
-      if (((w & 0xbfe0fc00) >>> 0) === 0x2e201c00) {
-        const lanes = ((w >>> 30) & 1) ? 16 : 8;
-        const rd = w & 0x1f;
-        const rn = (w >>> 5) & 0x1f;
+      // ======================================================================
+      // Scalar FP instructions (IEEE-754 binary16 / binary32 / binary64)
+      // ======================================================================
+
+      // Scalar FP Data-Processing (3 source): FMADD / FMSUB / FNMADD / FNMSUB
+      if (((w & 0xff000000) >>> 0) === 0x1f000000) {
+        const fmt = fpFmtFromType((w >>> 22) & 3);
+        if (!fmt) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+          break;
+        }
+        const o1 = Boolean((w >>> 21) & 1);
         const rm = (w >>> 16) & 0x1f;
+        const o0 = Boolean((w >>> 15) & 1);
+        const ra = (w >>> 10) & 0x1f;
+        const rn = (w >>> 5) & 0x1f;
+        const rd = w & 0x1f;
+        const va = this.getVec(ra);
+        const vn = this.getVec(rn);
+        const vm = this.getVec(rm);
+        if (!va || !vn || !vm) break;
+        const exc = { flags: 0 };
+        const res = fpMulAdd(
+          readScalarFp(va, fmt),
+          readScalarFp(vn, fmt),
+          readScalarFp(vm, fmt),
+          o1,
+          o0 !== o1,
+          fmt,
+          this.fpcr,
+          exc,
+        );
+        this.fpsr = (this.fpsr | exc.flags) >>> 0;
+        this.setVec(rd, packScalarFp(res, fmt));
+        this.pc = nextPc;
+        continue;
+      }
+
+      // Scalar FP Data-Processing (1 source): FMOV / FABS / FNEG / FSQRT / FCVT
+      if (((w & 0xff207c00) >>> 0) === 0x1e204000) {
+        const fmt = fpFmtFromType((w >>> 22) & 3);
+        const opcode = (w >>> 15) & 0x3f;
+        const rn = (w >>> 5) & 0x1f;
+        const rd = w & 0x1f;
+        if (!fmt) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+          break;
+        }
+        if (opcode <= 3) {
+          const vn = this.getVec(rn);
+          if (!vn) break;
+          const rawN = readScalarFp(vn, fmt);
+          let res = rawN;
+          if (opcode === 1) {
+            res = rawN & ~(1n << fmt.signShift);
+          } else if (opcode === 2) {
+            res = rawN ^ (1n << fmt.signShift);
+          } else if (opcode === 3) {
+            const exc = { flags: 0 };
+            res = fpSqrt(rawN, fmt, this.fpcr, exc);
+            this.fpsr = (this.fpsr | exc.flags) >>> 0;
+          }
+          this.setVec(rd, packScalarFp(res, fmt));
+          this.pc = nextPc;
+          continue;
+        }
+        if (opcode === 4 || opcode === 5 || opcode === 7) {
+          const dstType = opcode - 4;
+          const dstFmt = fpFmtFromType(dstType);
+          if (!dstFmt || dstFmt === fmt) {
+            this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+            break;
+          }
+          const vn = this.getVec(rn);
+          if (!vn) break;
+          const exc = { flags: 0 };
+          const res = fpConvert(readScalarFp(vn, fmt), fmt, dstFmt, this.fpcr, exc);
+          this.fpsr = (this.fpsr | exc.flags) >>> 0;
+          this.setVec(rd, packScalarFp(res, dstFmt));
+          this.pc = nextPc;
+          continue;
+        }
+        this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+        break;
+      }
+
+      // Scalar FP Immediate: FMOV Hd/Sd/Dd, #imm8
+      if (((w & 0xff201fe0) >>> 0) === 0x1e201000) {
+        const fmt = fpFmtFromType((w >>> 22) & 3);
+        if (!fmt) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+          break;
+        }
+        const imm8 = (w >>> 13) & 0xff;
+        const rd = w & 0x1f;
+        this.setVec(rd, packScalarFp(vfpExpandImm(imm8, fmt), fmt));
+        this.pc = nextPc;
+        continue;
+      }
+
+      // Scalar FP Compare: FCMP / FCMPE (register or #0.0)
+      if (((w & 0xff20fc00) >>> 0) === 0x1e202000) {
+        const fmt = fpFmtFromType((w >>> 22) & 3);
+        const rm = (w >>> 16) & 0x1f;
+        const rn = (w >>> 5) & 0x1f;
+        const opc2 = w & 0x1f;
+        const isZeroCmp = Boolean(opc2 & 0x08);
+        const signalAllNans = Boolean(opc2 & 0x10);
+        if (!fmt || (opc2 & ~0x18) !== 0 || (isZeroCmp && rm !== 0)) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+          break;
+        }
+        const vn = this.getVec(rn);
+        if (!vn) break;
+        let rawB = 0n;
+        if (!isZeroCmp) {
+          const vm = this.getVec(rm);
+          if (!vm) break;
+          rawB = readScalarFp(vm, fmt);
+        }
+        const exc = { flags: 0 };
+        this.flags = fpCompare(readScalarFp(vn, fmt), rawB, signalAllNans, fmt, this.fpcr, exc);
+        this.flagsKnown = true;
+        this.fpsr = (this.fpsr | exc.flags) >>> 0;
+        this.pc = nextPc;
+        continue;
+      }
+
+      // Scalar FP Data-Processing (2 source): FMUL/FDIV/FADD/FSUB/FMAX/FMIN/FMAXNM/FMINNM/FNMUL
+      if (((w & 0xff200c00) >>> 0) === 0x1e200800) {
+        const fmt = fpFmtFromType((w >>> 22) & 3);
+        const rm = (w >>> 16) & 0x1f;
+        const opcode = (w >>> 12) & 0xf;
+        const rn = (w >>> 5) & 0x1f;
+        const rd = w & 0x1f;
+        if (!fmt || opcode > 8) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+          break;
+        }
+        const vn = this.getVec(rn);
+        const vm = this.getVec(rm);
+        if (!vn || !vm) break;
+        const rawA = readScalarFp(vn, fmt);
+        const rawB = readScalarFp(vm, fmt);
+        const exc = { flags: 0 };
+        let res = 0n;
+        switch (opcode) {
+          case 0: res = fpMul(rawA, rawB, false, fmt, this.fpcr, exc); break;
+          case 1: res = fpDiv(rawA, rawB, fmt, this.fpcr, exc); break;
+          case 2: res = fpAddSub(rawA, rawB, false, fmt, this.fpcr, exc); break;
+          case 3: res = fpAddSub(rawA, rawB, true, fmt, this.fpcr, exc); break;
+          case 4: res = fpMinMax(rawA, rawB, true, false, fmt, this.fpcr, exc); break;
+          case 5: res = fpMinMax(rawA, rawB, false, false, fmt, this.fpcr, exc); break;
+          case 6: res = fpMinMax(rawA, rawB, true, true, fmt, this.fpcr, exc); break;
+          case 7: res = fpMinMax(rawA, rawB, false, true, fmt, this.fpcr, exc); break;
+          case 8: res = fpMul(rawA, rawB, true, fmt, this.fpcr, exc); break;
+          default: break;
+        }
+        this.fpsr = (this.fpsr | exc.flags) >>> 0;
+        this.setVec(rd, packScalarFp(res, fmt));
+        this.pc = nextPc;
+        continue;
+      }
+
+      // Scalar FP Conditional Select: FCSEL
+      if (((w & 0xff200c00) >>> 0) === 0x1e200c00) {
+        const fmt = fpFmtFromType((w >>> 22) & 3);
+        const rm = (w >>> 16) & 0x1f;
+        const cond = (w >>> 12) & 0xf;
+        const rn = (w >>> 5) & 0x1f;
+        const rd = w & 0x1f;
+        if (!fmt) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+          break;
+        }
+        if (cond < 0xe && !this.flagsKnown) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNINIT_READ;
+          break;
+        }
+        const vSel = evalCond(cond, this.flags) ? this.getVec(rn) : this.getVec(rm);
+        if (!vSel) break;
+        this.setVec(rd, packScalarFp(readScalarFp(vSel, fmt), fmt));
+        this.pc = nextPc;
+        continue;
+      }
+
+      // Conversion between FP and Integer + FMOV (general GPR <-> FP)
+      if (((w & 0x7f20fc00) >>> 0) === 0x1e200000) {
+        const sf = (w >>> 31) & 1;
+        const ftype = (w >>> 22) & 3;
+        const rmode = (w >>> 19) & 3;
+        const opcode = (w >>> 16) & 7;
+        const rn = (w >>> 5) & 0x1f;
+        const rd = w & 0x1f;
+        const intBits = sf ? 64 : 32;
+
+        // FMOV Xd, Vn.D[1] (sf=1, ftype=2, rmode=1, opcode=6)
+        if (sf === 1 && ftype === 2 && rmode === 1 && opcode === 6) {
+          const vn = this.getVec(rn);
+          if (!vn) break;
+          this.setGpr(rd, readVecLane(vn, 3, 1));
+          this.pc = nextPc;
+          continue;
+        }
+        // FMOV Vd.D[1], Xn (sf=1, ftype=2, rmode=1, opcode=7)
+        if (sf === 1 && ftype === 2 && rmode === 1 && opcode === 7) {
+          const val = this.getGpr(rn);
+          const vd = this.getVec(rd);
+          if (val === null || !vd) break;
+          const out = new Uint8Array(vd);
+          writeVecLane(out, 3, 1, val);
+          this.setVec(rd, out);
+          this.pc = nextPc;
+          continue;
+        }
+
+        const fmt = fpFmtFromType(ftype);
+        if (!fmt) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+          break;
+        }
+
+        // FMOV GPR <- FP (rmode=0, opcode=6)
+        if (rmode === 0 && opcode === 6) {
+          if ((fmt === FP_FMT.S && sf !== 0) || (fmt === FP_FMT.D && sf !== 1)) {
+            this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+            break;
+          }
+          const vn = this.getVec(rn);
+          if (!vn) break;
+          this.setGpr(rd, readScalarFp(vn, fmt));
+          this.pc = nextPc;
+          continue;
+        }
+        // FMOV FP <- GPR (rmode=0, opcode=7)
+        if (rmode === 0 && opcode === 7) {
+          if ((fmt === FP_FMT.S && sf !== 0) || (fmt === FP_FMT.D && sf !== 1)) {
+            this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+            break;
+          }
+          const val = this.getGpr(rn);
+          if (val === null) break;
+          this.setVec(rd, packScalarFp(val & fmt.fullMask, fmt));
+          this.pc = nextPc;
+          continue;
+        }
+        // SCVTF / UCVTF (rmode=0, opcode=2/3)
+        if (rmode === 0 && (opcode === 2 || opcode === 3)) {
+          const val = this.getGpr(rn);
+          if (val === null) break;
+          const exc = { flags: 0 };
+          const res = intToFp(val, intBits, opcode === 2, fmt, this.fpcr, exc);
+          this.fpsr = (this.fpsr | exc.flags) >>> 0;
+          this.setVec(rd, packScalarFp(res, fmt));
+          this.pc = nextPc;
+          continue;
+        }
+        // FCVTZS / FCVTZU (rmode=3, opcode=0/1)
+        if (rmode === 3 && (opcode === 0 || opcode === 1)) {
+          const vn = this.getVec(rn);
+          if (!vn) break;
+          const exc = { flags: 0 };
+          const res = fpToIntTruncSat(readScalarFp(vn, fmt), fmt, intBits, opcode === 0, this.fpcr, exc);
+          this.fpsr = (this.fpsr | exc.flags) >>> 0;
+          this.setGpr(rd, sf ? res : (res & MASK32));
+          this.pc = nextPc;
+          continue;
+        }
+        this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+        break;
+      }
+
+      // ======================================================================
+      // Advanced SIMD (NEON) integer, bitwise, copy, shift, compare, mem, FP
+      // ======================================================================
+
+      // SIMD LD1 / ST1 (multiple structures, no-offset & post-index)
+      if (((w & 0xbfbf0000) >>> 0) === 0x0c000000 || ((w & 0xbfa00000) >>> 0) === 0x0c800000) {
+        const isPost = Boolean((w >>> 23) & 1);
+        const Q = (w >>> 30) & 1;
+        const isLoad = Boolean((w >>> 22) & 1);
+        const rm = (w >>> 16) & 0x1f;
+        const opcode = (w >>> 12) & 0xf;
+        const size = (w >>> 10) & 3;
+        const rn = (w >>> 5) & 0x1f;
+        const rt = w & 0x1f;
+        const numRegs = opcode === 7 ? 1 : opcode === 10 ? 2 : opcode === 6 ? 3 : opcode === 2 ? 4 : 0;
+        if (numRegs === 0 || (size === 3 && Q === 0)) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+          break;
+        }
+        const width = Q ? 16 : 8;
+        const base = this.getGpr(rn, true);
+        if (base === null) break;
+        let addr = base;
+        let ok = true;
+        for (let r = 0; r < numRegs; r++) {
+          const regIdx = (rt + r) & 0x1f;
+          if (isLoad) {
+            const bytes16 = this.readVecBytes(addr, width);
+            if (bytes16 === null) { ok = false; break; }
+            this.setVec(regIdx, bytes16);
+          } else {
+            const vec = this.getVec(regIdx);
+            if (!vec) { ok = false; break; }
+            if (!this.writeVecBytes(addr, vec, width, insnOff)) { ok = false; break; }
+          }
+          addr = (addr + BigInt(width)) & MASK64;
+        }
+        if (!ok) break;
+        if (isPost) {
+          let step = BigInt(numRegs * width);
+          if (rm !== 31) {
+            const rmVal = this.getGpr(rm);
+            if (rmVal === null) break;
+            step = rmVal;
+          }
+          this.setGpr(rn, (base + step) & MASK64, true);
+        }
+        this.pc = nextPc;
+        continue;
+      }
+
+      // SIMD Integer ADD / SUB (vector: 8B/16B/4H/8H/2S/4S/2D)
+      if (((w & 0x9f20fc00) >>> 0) === 0x0e208400) {
+        const Q = (w >>> 30) & 1;
+        const isSub = Boolean((w >>> 29) & 1);
+        const size = (w >>> 22) & 3;
+        if (size === 3 && Q === 0) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+          break;
+        }
+        const rm = (w >>> 16) & 0x1f;
+        const rn = (w >>> 5) & 0x1f;
+        const rd = w & 0x1f;
         const va = this.getVec(rn);
         const vb = this.getVec(rm);
         if (!va || !vb) break;
+        const elemBytes = 1 << size;
+        const totalBytes = Q ? 16 : 8;
+        const lanes = totalBytes / elemBytes;
+        const laneMask = size === 3 ? MASK64 : ((1n << BigInt(elemBytes * 8)) - 1n);
         const out = new Uint8Array(16);
-        for (let i = 0; i < lanes; i++) out[i] = va[i] ^ vb[i];
+        for (let i = 0; i < lanes; i++) {
+          const a = readVecLane(va, size, i);
+          const b = readVecLane(vb, size, i);
+          writeVecLane(out, size, i, (isSub ? (a - b) : (a + b)) & laneMask);
+        }
+        this.setVec(rd, out);
+        this.pc = nextPc;
+        continue;
+      }
+
+      // SIMD Bitwise Logic: AND / BIC / ORR / ORN / EOR / BSL / BIT / BIF
+      if (((w & 0x9f20fc00) >>> 0) === 0x0e201c00) {
+        const Q = (w >>> 30) & 1;
+        const U = (w >>> 29) & 1;
+        const size = (w >>> 22) & 3;
+        const rm = (w >>> 16) & 0x1f;
+        const rn = (w >>> 5) & 0x1f;
+        const rd = w & 0x1f;
+        const va = this.getVec(rn);
+        const vb = this.getVec(rm);
+        if (!va || !vb) break;
+        let vd = null;
+        if (U === 1 && size >= 1) {
+          vd = this.getVec(rd);
+          if (!vd) break;
+        }
+        const lanes = Q ? 16 : 8;
+        const out = new Uint8Array(16);
+        for (let i = 0; i < lanes; i++) {
+          if (U === 0 && size === 0) out[i] = va[i] & vb[i];
+          else if (U === 0 && size === 1) out[i] = va[i] & (~vb[i] & 0xff);
+          else if (U === 0 && size === 2) out[i] = va[i] | vb[i];
+          else if (U === 0 && size === 3) out[i] = va[i] | (~vb[i] & 0xff);
+          else if (U === 1 && size === 0) out[i] = va[i] ^ vb[i];
+          else if (U === 1 && size === 1) out[i] = (vd[i] & va[i]) | ((~vd[i] & 0xff) & vb[i]);
+          else if (U === 1 && size === 2) out[i] = (vb[i] & va[i]) | ((~vb[i] & 0xff) & vd[i]);
+          else out[i] = ((~vb[i] & 0xff) & va[i]) | (vb[i] & vd[i]);
+        }
+        this.setVec(rd, out);
+        this.pc = nextPc;
+        continue;
+      }
+
+      // SIMD Copy: DUP (general), DUP (element), SMOV, UMOV, INS (general), INS (element)
+      if (((w & 0x9fe08400) >>> 0) === 0x0e000400) {
+        const Q = (w >>> 30) & 1;
+        const op = (w >>> 29) & 1;
+        const imm5 = (w >>> 16) & 0x1f;
+        const imm4 = (w >>> 11) & 0xf;
+        const rn = (w >>> 5) & 0x1f;
+        const rd = w & 0x1f;
+        const size = ctz5(imm5);
+
+        // INS (element): op=1, Q=1
+        if (op === 1 && Q === 1 && size >= 0 && size <= 3) {
+          const dstIdx = imm5 >>> (size + 1);
+          const srcIdx = imm4 >>> size;
+          const vn = this.getVec(rn);
+          const vd = this.getVec(rd);
+          if (!vn || !vd) break;
+          const out = new Uint8Array(vd);
+          writeVecLane(out, size, dstIdx, readVecLane(vn, size, srcIdx));
+          this.setVec(rd, out);
+          this.pc = nextPc;
+          continue;
+        }
+
+        if (op === 0 && size >= 0 && size <= 3) {
+          const idx = imm5 >>> (size + 1);
+          const elemBytes = 1 << size;
+          const totalBytes = Q ? 16 : 8;
+          const lanes = totalBytes / elemBytes;
+
+          // DUP (element): imm4 = 0
+          if (imm4 === 0 && !(size === 3 && Q === 0)) {
+            const vn = this.getVec(rn);
+            if (!vn) break;
+            const elem = readVecLane(vn, size, idx);
+            const out = new Uint8Array(16);
+            for (let i = 0; i < lanes; i++) writeVecLane(out, size, i, elem);
+            this.setVec(rd, out);
+            this.pc = nextPc;
+            continue;
+          }
+          // DUP (general): imm4 = 1
+          if (imm4 === 1 && !(size === 3 && Q === 0)) {
+            const val = this.getGpr(rn);
+            if (val === null) break;
+            const out = new Uint8Array(16);
+            for (let i = 0; i < lanes; i++) writeVecLane(out, size, i, val);
+            this.setVec(rd, out);
+            this.pc = nextPc;
+            continue;
+          }
+          // INS (general): Q=1, imm4 = 3
+          if (imm4 === 3 && Q === 1) {
+            const val = this.getGpr(rn);
+            const vd = this.getVec(rd);
+            if (val === null || !vd) break;
+            const out = new Uint8Array(vd);
+            writeVecLane(out, size, idx, val);
+            this.setVec(rd, out);
+            this.pc = nextPc;
+            continue;
+          }
+          // SMOV: imm4 = 5 (Q=0: size 0,1 -> 32-bit; Q=1: size 0,1,2 -> 64-bit)
+          if (imm4 === 5 && ((Q === 0 && size <= 1) || (Q === 1 && size <= 2))) {
+            const vn = this.getVec(rn);
+            if (!vn) break;
+            const elem = readVecLane(vn, size, idx);
+            const signed = signExtendBig(elem, elemBytes * 8);
+            this.setGpr(rd, Q ? BigInt.asUintN(64, signed) : BigInt.asUintN(32, signed));
+            this.pc = nextPc;
+            continue;
+          }
+          // UMOV: imm4 = 7 (Q=0: size 0,1,2 -> 32-bit; Q=1: size 3 -> 64-bit)
+          if (imm4 === 7 && ((Q === 0 && size <= 2) || (Q === 1 && size === 3))) {
+            const vn = this.getVec(rn);
+            if (!vn) break;
+            const elem = readVecLane(vn, size, idx);
+            this.setGpr(rd, Q ? (elem & MASK64) : (elem & MASK32));
+            this.pc = nextPc;
+            continue;
+          }
+        }
+        this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+        break;
+      }
+
+      // SIMD Modified Immediate (MOVI / MVNI / FMOV imm) and Immediate Shifts (SHL / USHR / SSHR)
+      if (((w & 0x9f800400) >>> 0) === 0x0f000400) {
+        const Q = (w >>> 30) & 1;
+        const op = (w >>> 29) & 1;
+        const immh = (w >>> 19) & 0xf;
+        const rd = w & 0x1f;
+
+        if (immh === 0) {
+          // MOVI / MVNI / FMOV (vector immediate)
+          const abc = (w >>> 16) & 7;
+          const cmode = (w >>> 12) & 0xf;
+          const o2 = (w >>> 11) & 1;
+          const defgh = (w >>> 5) & 0x1f;
+          if (o2 !== 0) {
+            this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+            break;
+          }
+          const imm8 = (abc << 5) | defgh;
+          let imm64 = null;
+          if (op === 0) {
+            if ((cmode & 0x9) === 0x0) {
+              const w32 = BigInt((imm8 << ((cmode >>> 1) * 8)) >>> 0);
+              imm64 = w32 | (w32 << 32n);
+            } else if (cmode === 0x8 || cmode === 0xa) {
+              const h16 = BigInt((imm8 << (((cmode - 8) >>> 1) * 8)) & 0xffff);
+              imm64 = h16 | (h16 << 16n) | (h16 << 32n) | (h16 << 48n);
+            } else if (cmode === 0xc || cmode === 0xd) {
+              const w32 = cmode === 0xc ? BigInt(((imm8 << 8) | 0xff) >>> 0) : BigInt(((imm8 << 16) | 0xffff) >>> 0);
+              imm64 = w32 | (w32 << 32n);
+            } else if (cmode === 0xe) {
+              const b = BigInt(imm8);
+              imm64 = b | (b << 8n) | (b << 16n) | (b << 24n) | (b << 32n) | (b << 40n) | (b << 48n) | (b << 56n);
+            } else if (cmode === 0xf) {
+              const f32 = vfpExpandImm(imm8, FP_FMT.S);
+              imm64 = f32 | (f32 << 32n);
+            }
+          } else {
+            if (cmode === 0xe) {
+              let v = 0n;
+              for (let bit = 0; bit < 8; bit++) {
+                if ((imm8 >>> bit) & 1) v |= (0xffn << BigInt(bit * 8));
+              }
+              imm64 = v;
+            } else if (cmode === 0xf && Q === 1) {
+              imm64 = vfpExpandImm(imm8, FP_FMT.D);
+            } else if ((cmode & 0x9) === 0x0) {
+              const w32 = BigInt((~(imm8 << ((cmode >>> 1) * 8))) >>> 0);
+              imm64 = w32 | (w32 << 32n);
+            } else if (cmode === 0x8 || cmode === 0xa) {
+              const h16 = BigInt((~(imm8 << (((cmode - 8) >>> 1) * 8))) & 0xffff);
+              imm64 = h16 | (h16 << 16n) | (h16 << 32n) | (h16 << 48n);
+            } else if (cmode === 0xc || cmode === 0xd) {
+              const w32 = cmode === 0xc ? BigInt((~((imm8 << 8) | 0xff)) >>> 0) : BigInt((~((imm8 << 16) | 0xffff)) >>> 0);
+              imm64 = w32 | (w32 << 32n);
+            }
+          }
+          if (imm64 === null) {
+            this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+            break;
+          }
+          const out = new Uint8Array(16);
+          writeVecLane(out, 3, 0, imm64);
+          if (Q === 1) writeVecLane(out, 3, 1, imm64);
+          this.setVec(rd, out);
+          this.pc = nextPc;
+          continue;
+        }
+
+        // Vector Immediate Shifts: SHL / USHR / SSHR
+        const immb = (w >>> 16) & 7;
+        const opcode = (w >>> 11) & 0x1f;
+        const rn = (w >>> 5) & 0x1f;
+        let size = 0;
+        if (immh & 8) size = 3;
+        else if (immh & 4) size = 2;
+        else if (immh & 2) size = 1;
+        else size = 0;
+        if (size === 3 && Q === 0) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+          break;
+        }
+        const esize = 8 << size;
+        const immhb = (immh << 3) | immb;
+        const isShl = op === 0 && opcode === 0x0a;
+        const isSshr = op === 0 && opcode === 0x00;
+        const isUshr = op === 1 && opcode === 0x00;
+        if (!isShl && !isSshr && !isUshr) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+          break;
+        }
+        const vn = this.getVec(rn);
+        if (!vn) break;
+        const totalBytes = Q ? 16 : 8;
+        const lanes = totalBytes / (1 << size);
+        const laneMask = size === 3 ? MASK64 : ((1n << BigInt(esize)) - 1n);
+        const out = new Uint8Array(16);
+        if (isShl) {
+          const shift = BigInt(immhb - esize);
+          for (let i = 0; i < lanes; i++) {
+            writeVecLane(out, size, i, (readVecLane(vn, size, i) << shift) & laneMask);
+          }
+        } else {
+          const shift = BigInt(2 * esize - immhb);
+          for (let i = 0; i < lanes; i++) {
+            const v = readVecLane(vn, size, i);
+            if (isUshr) {
+              writeVecLane(out, size, i, (v >> shift) & laneMask);
+            } else {
+              const s = signExtendBig(v, esize);
+              writeVecLane(out, size, i, BigInt.asUintN(esize, s >> shift));
+            }
+          }
+        }
+        this.setVec(rd, out);
+        this.pc = nextPc;
+        continue;
+      }
+
+      // SIMD Compare (register): CMEQ / CMGT / CMGE / CMHI / CMHS
+      if (
+        ((w & 0xbf20fc00) >>> 0) === 0x2e208c00
+        || ((w & 0x9f20f400) >>> 0) === 0x0e203400
+      ) {
+        const Q = (w >>> 30) & 1;
+        const U = (w >>> 29) & 1;
+        const size = (w >>> 22) & 3;
+        const rm = (w >>> 16) & 0x1f;
+        const opcode = (w >>> 11) & 0x1f;
+        const rn = (w >>> 5) & 0x1f;
+        const rd = w & 0x1f;
+        if (size === 3 && Q === 0) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+          break;
+        }
+        const va = this.getVec(rn);
+        const vb = this.getVec(rm);
+        if (!va || !vb) break;
+        const esize = 8 << size;
+        const lanes = (Q ? 16 : 8) / (1 << size);
+        const allOnes = size === 3 ? MASK64 : ((1n << BigInt(esize)) - 1n);
+        const out = new Uint8Array(16);
+        for (let i = 0; i < lanes; i++) {
+          const a = readVecLane(va, size, i);
+          const b = readVecLane(vb, size, i);
+          let cond = false;
+          if (opcode === 0x11) {
+            cond = a === b;
+          } else if (U === 0 && opcode === 0x06) {
+            cond = signExtendBig(a, esize) > signExtendBig(b, esize);
+          } else if (U === 0 && opcode === 0x07) {
+            cond = signExtendBig(a, esize) >= signExtendBig(b, esize);
+          } else if (U === 1 && opcode === 0x06) {
+            cond = a > b;
+          } else if (U === 1 && opcode === 0x07) {
+            cond = a >= b;
+          }
+          writeVecLane(out, size, i, cond ? allOnes : 0n);
+        }
+        this.setVec(rd, out);
+        this.pc = nextPc;
+        continue;
+      }
+
+      // SIMD Compare (zero): CMEQ #0 / CMGT #0
+      if (((w & 0xbf3fec00) >>> 0) === 0x0e208800) {
+        const Q = (w >>> 30) & 1;
+        const size = (w >>> 22) & 3;
+        const isEq = Boolean((w >>> 12) & 1);
+        const rn = (w >>> 5) & 0x1f;
+        const rd = w & 0x1f;
+        if (size === 3 && Q === 0) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+          break;
+        }
+        const va = this.getVec(rn);
+        if (!va) break;
+        const esize = 8 << size;
+        const lanes = (Q ? 16 : 8) / (1 << size);
+        const allOnes = size === 3 ? MASK64 : ((1n << BigInt(esize)) - 1n);
+        const out = new Uint8Array(16);
+        for (let i = 0; i < lanes; i++) {
+          const a = readVecLane(va, size, i);
+          const cond = isEq ? (a === 0n) : (signExtendBig(a, esize) > 0n);
+          writeVecLane(out, size, i, cond ? allOnes : 0n);
+        }
+        this.setVec(rd, out);
+        this.pc = nextPc;
+        continue;
+      }
+
+      // SIMD FP: FADD / FSUB / FMUL / FDIV (vector 2S / 4S / 2D)
+      if (
+        ((w & 0xbf20fc00) >>> 0) === 0x0e20d400
+        || ((w & 0xbfa0fc00) >>> 0) === 0x2e20dc00
+        || ((w & 0xbfa0fc00) >>> 0) === 0x2e20fc00
+      ) {
+        const Q = (w >>> 30) & 1;
+        const U = (w >>> 29) & 1;
+        const sz = (w >>> 22) & 1;
+        const rm = (w >>> 16) & 0x1f;
+        const rn = (w >>> 5) & 0x1f;
+        const rd = w & 0x1f;
+        if (sz === 1 && Q === 0) {
+          this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
+          break;
+        }
+        const fmt = sz ? FP_FMT.D : FP_FMT.S;
+        const laneSize = sz ? 3 : 2;
+        const lanes = sz ? 2 : (Q ? 4 : 2);
+        const va = this.getVec(rn);
+        const vb = this.getVec(rm);
+        if (!va || !vb) break;
+        const isFsub = U === 0 && Boolean((w >>> 23) & 1);
+        const isFdiv = U === 1 && Boolean((w >>> 13) & 1);
+        const isFmul = U === 1 && !isFdiv;
+        const exc = { flags: 0 };
+        const out = new Uint8Array(16);
+        for (let i = 0; i < lanes; i++) {
+          const a = readVecLane(va, laneSize, i);
+          const b = readVecLane(vb, laneSize, i);
+          let res;
+          if (isFmul) res = fpMul(a, b, false, fmt, this.fpcr, exc);
+          else if (isFdiv) res = fpDiv(a, b, fmt, this.fpcr, exc);
+          else res = fpAddSub(a, b, isFsub, fmt, this.fpcr, exc);
+          writeVecLane(out, laneSize, i, res);
+        }
+        this.fpsr = (this.fpsr | exc.flags) >>> 0;
         this.setVec(rd, out);
         this.pc = nextPc;
         continue;
@@ -1313,6 +2693,8 @@ export class MiniArm64Emu {
       x0: this._isGprInit(0) ? this.gpr[0] : null,
       sp: this.gpr[31],
       flags: { ...this.flags },
+      fpcr: this.fpcr >>> 0,
+      fpsr: this.fpsr >>> 0,
     };
   }
 
@@ -1410,7 +2792,7 @@ export function runMiniArm64EmuWasm(codeBytes, cfg = {}) {
   try {
     const base = ex.hex_deobf_scratch_ptr();
     const scratchSize = ex.hex_deobf_scratch_size();
-    const stateSize = 0x1138;
+    const stateSize = EMU_STATE_V1_SIZE;
     const codeAligned = (codeBytes.length + 7) & ~7;
     if (scratchSize < stateSize + codeAligned + 16) {
       recordFallback('EMU_SCRATCH_OOM');
