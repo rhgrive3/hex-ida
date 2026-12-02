@@ -277,16 +277,86 @@ function resolveFuncEndVa(va, ctx, maxFuncBytes) {
   return Number(diff < maxBi ? diff : maxBi);
 }
 
-async function readFunctionBytes(va, explicitBytes, explicitLen, ctx, maxFuncBytes, byteCache) {
-  if (explicitBytes instanceof Uint8Array) return explicitBytes;
+function extractBytesFromInstructions(instructions, maxFuncBytes) {
+  if (!Array.isArray(instructions) || instructions.length === 0) {
+    return { bytes: null, inferredArch: null };
+  }
+  let totalBytes = 0;
+  let hasWord = false;
+  let hasRawBytes = false;
+  const chunks = [];
+
+  for (let i = 0; i < instructions.length; i++) {
+    const insn = instructions[i];
+    if (!insn) continue;
+    if (typeof insn.word === 'number') {
+      if (totalBytes + 4 > maxFuncBytes) break;
+      hasWord = true;
+      chunks.push(insn.word >>> 0);
+      totalBytes += 4;
+    } else if (insn.rawBytes != null) {
+      let rb = null;
+      if (insn.rawBytes instanceof Uint8Array) {
+        rb = insn.rawBytes;
+      } else if (ArrayBuffer.isView(insn.rawBytes)) {
+        rb = new Uint8Array(insn.rawBytes.buffer, insn.rawBytes.byteOffset, insn.rawBytes.byteLength);
+      } else if (Array.isArray(insn.rawBytes)) {
+        rb = Uint8Array.from(insn.rawBytes);
+      }
+      if (rb && rb.length > 0) {
+        if (totalBytes + rb.length > maxFuncBytes) break;
+        hasRawBytes = true;
+        chunks.push(rb);
+        totalBytes += rb.length;
+      }
+    }
+  }
+
+  if (totalBytes === 0) return { bytes: null, inferredArch: null };
+
+  const bytes = new Uint8Array(totalBytes);
+  const dv = new DataView(bytes.buffer);
+  let off = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const c = chunks[i];
+    if (typeof c === 'number') {
+      dv.setUint32(off, c, true);
+      off += 4;
+    } else {
+      bytes.set(c, off);
+      off += c.length;
+    }
+  }
+
+  const inferredArch = hasWord
+    ? HEX_FIELD_ARCH.ARM64
+    : (hasRawBytes ? HEX_FIELD_ARCH.X86_64 : null);
+  return { bytes, inferredArch };
+}
+
+async function resolveFunctionBytes(fn, va, ctx, maxFuncBytes, byteCache) {
+  const explicitBytes = fn?.bytes;
+  if (explicitBytes instanceof Uint8Array) {
+    return { bytes: explicitBytes, startVa: va ?? 0n, inferredArch: null };
+  }
   if (ArrayBuffer.isView(explicitBytes)) {
-    return new Uint8Array(explicitBytes.buffer, explicitBytes.byteOffset, explicitBytes.byteLength);
+    return {
+      bytes: new Uint8Array(explicitBytes.buffer, explicitBytes.byteOffset, explicitBytes.byteLength),
+      startVa: va ?? 0n,
+      inferredArch: null,
+    };
   }
   if (explicitBytes instanceof ArrayBuffer) {
-    return new Uint8Array(explicitBytes);
+    return { bytes: new Uint8Array(explicitBytes), startVa: va ?? 0n, inferredArch: null };
   }
-  if (va == null) return null;
+  if (Array.isArray(fn?.instructions) && fn.instructions.length > 0) {
+    const extracted = extractBytesFromInstructions(fn.instructions, maxFuncBytes);
+    const startVa = toBigIntOrNull(fn.startAddress ?? fn.instructions[0]?.address) ?? (va ?? 0n);
+    return { bytes: extracted.bytes, startVa, inferredArch: extracted.inferredArch };
+  }
+  if (va == null) return { bytes: null, startVa: 0n, inferredArch: null };
 
+  const explicitLen = fn?.codeLen ?? fn?.len;
   const len = (Number.isFinite(explicitLen) && explicitLen > 0)
     ? Math.min(Math.floor(explicitLen), maxFuncBytes)
     : resolveFuncEndVa(va, ctx, maxFuncBytes);
@@ -295,6 +365,9 @@ async function readFunctionBytes(va, explicitBytes, explicitLen, ctx, maxFuncByt
   if (byteCache.has(cacheKey)) return byteCache.get(cacheKey);
 
   let bytes = null;
+  let startVa = va;
+  let inferredArch = null;
+
   if (typeof ctx.readBytes === 'function') {
     const res = await ctx.readBytes(va, len);
     if (res instanceof Uint8Array) bytes = res;
@@ -314,18 +387,46 @@ async function readFunctionBytes(va, explicitBytes, explicitLen, ctx, maxFuncByt
     }
   }
 
-  byteCache.set(cacheKey, bytes);
-  return bytes;
+  if ((!bytes || bytes.length === 0) && typeof ctx.analyze === 'function') {
+    let analyzed = null;
+    try {
+      const range = ctx.program && typeof ctx.program.functionRange === 'function'
+        ? ctx.program.functionRange(va)
+        : null;
+      const endVa = toBigIntOrNull(range?.end);
+      analyzed = await ctx.analyze(va, endVa ?? undefined);
+    } catch {
+      analyzed = null;
+    }
+    if (analyzed && Array.isArray(analyzed.instructions) && analyzed.instructions.length > 0) {
+      const extracted = extractBytesFromInstructions(analyzed.instructions, maxFuncBytes);
+      if (extracted.bytes && extracted.bytes.length > 0) {
+        bytes = extracted.bytes;
+        inferredArch = extracted.inferredArch;
+        startVa = toBigIntOrNull(analyzed.startAddress ?? analyzed.instructions[0]?.address) ?? va;
+      }
+    }
+  }
+
+  const out = { bytes, startVa, inferredArch };
+  byteCache.set(cacheKey, out);
+  return out;
 }
 
-function resolveArch(item, ctx) {
-  const raw = item?.arch ?? ctx?.arch ?? ctx?.slice?.arch ?? ctx?.info?.arch;
+function resolveArch(item, ctx, inferredArch = null) {
+  const raw = item?.arch
+    ?? ctx?.arch
+    ?? ctx?.program?.architecture
+    ?? ctx?.slice?.arch
+    ?? ctx?.info?.arch;
   if (typeof raw === 'number') return raw;
   if (typeof raw === 'string') {
     const norm = raw.trim().toLowerCase();
     if (norm === 'arm64e') return HEX_FIELD_ARCH.ARM64E;
     if (norm === 'x86_64' || norm === 'x64' || norm === 'amd64') return HEX_FIELD_ARCH.X86_64;
+    if (norm === 'arm64' || norm === 'aarch64') return HEX_FIELD_ARCH.ARM64;
   }
+  if (inferredArch != null) return inferredArch;
   return HEX_FIELD_ARCH.ARM64;
 }
 
@@ -401,16 +502,17 @@ export async function verifyFieldAccessesBatch(candidates, ctx = {}) {
 
     for (const spec of specs) {
       const fn = spec.fn;
-      const funcVa = toBigIntOrNull(fn.addr ?? fn.funcVa ?? fn.startVa ?? fn.va) ?? 0n;
-      const bytes = await readFunctionBytes(
-        funcVa,
-        fn.bytes,
-        fn.codeLen ?? fn.len,
+      const rawVa = toBigIntOrNull(fn.addr ?? fn.funcVa ?? fn.startVa ?? fn.va);
+      const resolved = await resolveFunctionBytes(
+        fn,
+        rawVa,
         context,
         maxFuncBytes,
         byteCache,
       );
-      const arch = resolveArch(fn, context);
+      const funcVa = resolved.startVa ?? rawVa ?? 0n;
+      const bytes = resolved.bytes;
+      const arch = resolveArch(fn, context, resolved.inferredArch);
       const callConv = resolveCallConv(fn, context, arch);
       tasks.push({
         funcVa,
