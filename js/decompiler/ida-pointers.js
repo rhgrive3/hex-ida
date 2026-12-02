@@ -2634,6 +2634,20 @@ function rewriteDwarfStructs(recs, options = {}) {
     setCode(idx, code);
   }
 
+  // When a local variable is retyped to a struct pointer (e.g., `struct Point *v1;`),
+  // strip redundant `(uintptr_t)` / `(intptr_t)` on direct void*-returning allocator
+  // assignments (`v1 = (uintptr_t)malloc(8);` -> `v1 = malloc(8);`) so GCC-14 C11
+  // `-Werror=int-conversion` never rejects integer-to-pointer assignment.
+  for (const idx of bodyIndices) {
+    const code = outRecs[idx].code;
+    const am = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*\(\s*(?:uintptr_t|intptr_t)\s*\)\s*((?:malloc|calloc|realloc|aligned_alloc)\s*\([\s\S]+\));\s*$/.exec(code);
+    if (!am) continue;
+    const svInfo = structVars.get(am[1]);
+    if (svInfo && !svInfo.isValue && !inferredParamAliases.has(am[1])) {
+      setCode(idx, `${am[1]} = ${am[2]};`);
+    }
+  }
+
   for (const [name, ld] of localDecls) {
     if (structVars.has(name) || !ld.decl.init || ld.decl.isMultiDecl) continue;
     if (!INT64_TYPE_RE.test(ld.decl.type)) continue;

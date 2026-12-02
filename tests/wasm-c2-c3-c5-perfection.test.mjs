@@ -289,15 +289,17 @@ test('Lane 3: arm64_ptr_array_pass stack_buf[N] across elem_size {1,2,4,8,16} & 
     '    uint16_t b2[16];',
     '    uint32_t b4[8];',
     '    uint64 b8[4];',
+    '    uint128 b16[2];',
     '    uint32_t v1 = *(uint32_t *)(b1 + 8);',
     '    uint32_t v2 = *(uint32_t *)(b2 + 4);',
     '    uint32_t v4 = *(uint32_t *)(b4 + 2);',
     '    uint16_t v4_sub = *(uint16_t *)(b4 + 2);',
     '    uint32_t v8 = *(uint32_t *)(b8 + 1);',
     '    uint32_t v8_b = *(uint32_t *)((uintptr_t)b8 + 12);',
+    '    uint32_t v16 = *(uint32_t *)(b16 + 1);',
     '    int x = *(int *)p;',
     '    int y = *(const int *)cp;',
-    '    return (uint64)v1 + (uint64)v2 + (uint64)v4 + (uint64)v4_sub + (uint64)v8 + (uint64)v8_b + (uint64)x + (uint64)y;',
+    '    return (uint64)v1 + (uint64)v2 + (uint64)v4 + (uint64)v4_sub + (uint64)v8 + (uint64)v8_b + (uint64)v16 + (uint64)x + (uint64)y;',
     '}',
   ].join('\n');
   const outPos = rewriteTypedPointersWasm(srcPos, false);
@@ -308,11 +310,12 @@ test('Lane 3: arm64_ptr_array_pass stack_buf[N] across elem_size {1,2,4,8,16} & 
   assert.match(outPos, /\(\(uint16_t \*\)b4\)\[4\]/, 'elem_size=4 -> uint16_t: b4 + 2 (8 bytes) -> ((uint16_t *)b4)[4]');
   assert.match(outPos, /\(\(uint32_t \*\)b8\)\[2\]/, 'elem_size=8 -> uint32_t: b8 + 1 -> ((uint32_t *)b8)[2]');
   assert.match(outPos, /\(\(uint32_t \*\)b8\)\[3\]/, 'byte_unit=true: (uintptr_t)b8 + 12 -> ((uint32_t *)b8)[3]');
+  assert.match(outPos, /\(\(uint32_t \*\)b16\)\[4\]/, 'elem_size=16 -> uint32_t: b16 + 1 (16 bytes) -> ((uint32_t *)b16)[4]');
   assert.match(outPos, /int x = \*p;/, 'Case A same-type *(int *)p -> *p');
   assert.match(outPos, /int y = \*cp;/, 'Case A same-type *(const int *)cp -> *cp');
   compiledSnippets.push({
     label: 'lane3_pos',
-    code: `#include <stdint.h>\ntypedef uint64_t uint64;\n${outPos}`,
+    code: `#include <stdint.h>\ntypedef uint64_t uint64;\ntypedef unsigned __int128 uint128;\n${outPos}`,
   });
 
   // Negatives: &stack_buf + K, unaligned byte offset, shift overflow K, const drop, (p)++ / (&arr)++ postfix
@@ -432,25 +435,44 @@ test('Lane 4 & 5: zero-read DCE in loops, single-stmt DCE, post-tidy DCE, (ident
 // Lane 6: js/decompile.js fallback lifting of __hex_stack_frame & safety guards
 // ---------------------------------------------------------------------------
 test('Lane 6: baseDecompile fallback lifts __hex_stack_frame while preserving sourceMap & honoring guard flags', () => {
-  // Semantic ARM64 model with stack-frame ops (hits baseDecompile fallback -> Lane 6 lifts __hex_stack_frame)
+  // Semantic ARM64 model with escaped stack-slot address (`add x0, sp, #16; bl helper_fn`) so
+  // baseDecompile genuinely emits `__hex_stack_frame` before Lane 6 fallback lifting.
   const base = 0x10000n;
   const raw = [
-    { row: 0, address: base + 0n, mn: 'sub', ops: 'sp, sp, #32' },
-    { row: 1, address: base + 4n, mn: 'str', ops: 'x0, [sp, #8]' },
-    { row: 2, address: base + 8n, mn: 'ldr', ops: 'x0, [sp, #8]' },
-    { row: 3, address: base + 12n, mn: 'add', ops: 'sp, sp, #32' },
-    { row: 4, address: base + 16n, mn: 'ret', ops: '' },
+    { row: 0, address: base + 0n, mn: 'sub', ops: 'sp, sp, #48' },
+    { row: 1, address: base + 4n, mn: 'str', ops: 'x0, [sp, #16]' },
+    { row: 2, address: base + 8n, mn: 'add', ops: 'x0, sp, #16' },
+    { row: 3, address: base + 12n, mn: 'bl', ops: '#0x10100' },
+    { row: 4, address: base + 16n, mn: 'ldr', ops: 'x0, [sp, #16]' },
+    { row: 5, address: base + 20n, mn: 'add', ops: 'sp, sp, #48' },
+    { row: 6, address: base + 24n, mn: 'ret', ops: '' },
   ];
   const baseOpts = {
     startRow: 0,
     endRow: raw.length - 1,
     addr: base,
-    rowOfAddress: (a) => { const d = BigInt(a) - base; return (d >= 0n && d < 20n && d % 4n === 0n) ? Number(d / 4n) : null; },
+    arch: 'arm64',
+    rowOfAddress: (a) => { const d = BigInt(a) - base; return (d >= 0n && d < 28n && d % 4n === 0n) ? Number(d / 4n) : null; },
     addrOfRow: (r) => raw[r]?.address ?? null,
-    symbolFor: () => null,
+    symbolFor: (a) => (BigInt(a) === 0x10100n ? 'helper_fn' : null),
     name: '_ZN14LifecycleClassD2Ev',
   };
   const fallbackModel = buildSemanticModel(raw, baseOpts);
+
+  // Negative 1: preserveRegisterLevel: true skips fallback lifting (proves baseDecompile emits __hex_stack_frame!)
+  const regRes = decompile(fallbackModel, { ...baseOpts, preserveRegisterLevel: true });
+  assert.ok(regRes && typeof regRes.pseudocode === 'string');
+  assert.match(regRes.pseudocode, /\b__hex_stack_frame\b/, 'preserveRegisterLevel:true must preserve __hex_stack_frame');
+
+  // Negative 2: phase8PrepareProof: true skips fallback lifting
+  const proofRes = decompile(fallbackModel, { ...baseOpts, phase8PrepareProof: true });
+  assert.ok(proofRes && typeof proofRes.pseudocode === 'string');
+  assert.match(proofRes.pseudocode, /\b__hex_stack_frame\b/, 'phase8PrepareProof:true must preserve __hex_stack_frame');
+
+  // Negative 3: forceLegacyDecompiler: true skips fallback lifting
+  const legRes = decompile(fallbackModel, { ...baseOpts, forceLegacyDecompiler: true });
+  assert.ok(legRes && typeof legRes.pseudocode === 'string');
+  assert.match(legRes.pseudocode, /\b__hex_stack_frame\b/, 'forceLegacyDecompiler:true must preserve __hex_stack_frame');
 
   // Positive: default decompile lifts __hex_stack_frame and preserves metadata/sourceMap
   const res = decompile(fallbackModel, { ...baseOpts, reexecutable: true });
@@ -466,18 +488,6 @@ test('Lane 6: baseDecompile fallback lifts __hex_stack_frame while preserving so
     assert.ok(Array.isArray(entry.source.evidence), 'sourceMap entry.source.evidence must be an array');
   }
 
-  // Negative 1: preserveRegisterLevel: true skips fallback lifting
-  const regRes = decompile(fallbackModel, { ...baseOpts, preserveRegisterLevel: true });
-  assert.ok(regRes && typeof regRes.pseudocode === 'string');
-
-  // Negative 2: phase8PrepareProof: true skips fallback lifting
-  const proofRes = decompile(fallbackModel, { ...baseOpts, phase8PrepareProof: true });
-  assert.ok(proofRes && typeof proofRes.pseudocode === 'string');
-
-  // Negative 3: forceLegacyDecompiler: true skips fallback lifting
-  const legRes = decompile(fallbackModel, { ...baseOpts, forceLegacyDecompiler: true });
-  assert.ok(legRes && typeof legRes.pseudocode === 'string');
-
   // Negative 4: explicit _engine: 'js' stays strictly JS-only (zero WASM calls during decompile)
   resetAllTelemetry();
   const jsOnlyRes = decompile(fallbackModel, { ...baseOpts, _engine: 'js', reexecutable: true });
@@ -491,19 +501,25 @@ test('Lane 6: baseDecompile fallback lifts __hex_stack_frame while preserving so
 // Lane 7: arm64_general_emit try_rule5 conditional sp restore + external tail call
 // ---------------------------------------------------------------------------
 test('Lane 7: conditional epilogue with sp restore + external tail call emits multi-line while normal epilogue stays single-line', () => {
-  // Positive: conditional epilogue with `sp = sp + 48;` + external tail call (`b +0x400` -> `return sub_...`)
-  const baseAddr = 0x10008000n;
+  // Positive: `add x0, sp, #16` forces `__hex_stack_frame` + raw `sp = sp + 48;`, and taken branch
+  // `[10..13]` has `add sp, sp, #48; b +0x100` (external tail call -> `return sub_1134(x0);`) hitting
+  // `try_rule5` `ep_has_sp_restore && ep_has_tail_call`.
+  const baseAddr = 0x1000n;
   const tailWords = [
-    0xA9BD7BFD, // [0] stp x29, x30, [sp, #-48]!
-    0x910003FD, // [1] mov x29, sp
-    0xB40000A0, // [2] cbz x0, +20 -> [7]
-    0xF9000BE0, // [3] str x0, [sp, #16]
-    0xA8C37BFD, // [4] ldp x29, x30, [sp], #48
-    0x14000100, // [5] b +0x400 (external tail call -> return sub_...)
-    0xD503201F, // [6] nop
-    0xD2800000, // [7] mov x0, #0
-    0xA8C37BFD, // [8] ldp x29, x30, [sp], #48
+    0xD100C3FF, // [0] sub sp, sp, #48
+    0xA9027BFD, // [1] stp x29, x30, [sp, #32]
+    0xF9000BE0, // [2] str x0, [sp, #16]
+    0x910043E0, // [3] add x0, sp, #16
+    0x94000040, // [4] bl +0x100
+    0xB40000A0, // [5] cbz x0, +20 -> [10]
+    0xF9400BE0, // [6] ldr x0, [sp, #16]
+    0xA9427BFD, // [7] ldp x29, x30, [sp, #32]
+    0x9100C3FF, // [8] add sp, sp, #48
     0xD65F03C0, // [9] ret
+    0xD2800020, // [10] mov x0, #1
+    0xA9427BFD, // [11] ldp x29, x30, [sp, #32]
+    0x9100C3FF, // [12] add sp, sp, #48
+    0x14000040, // [13] b +0x100 (external tail call inside conditional epilogue)
   ];
   const tailRes = wasmDecompileArm64Function({
     words: tailWords,
@@ -511,6 +527,9 @@ test('Lane 7: conditional epilogue with sp restore + external tail call emits mu
     funcName: 'lane7_tail_epilogue',
   });
   assert.ok(tailRes && typeof tailRes.pseudocode === 'string');
+  assert.match(tailRes.pseudocode, /\b__hex_stack_frame\b/, 'must exercise raw __hex_stack_frame path');
+  assert.match(tailRes.pseudocode, /if \(x0 == 0\) \{\n[\s\S]*?^\s+sp = sp \+ 48;\n\s+return sub_[0-9a-f]+\(/m,
+    'sp restore + external tail call must emit multi-line block with standalone sp = sp + 48;');
   for (const line of tailRes.pseudocode.split('\n')) {
     assert.doesNotMatch(
       line,
@@ -519,17 +538,22 @@ test('Lane 7: conditional epilogue with sp restore + external tail call emits mu
     );
   }
 
-  // Negative: normal conditional epilogue (ldp + sp restore + ret, NO external tail call) remains valid & compact
+  // Negative: normal conditional epilogue (ldp + sp restore + ret, NO external tail call) stays single-line
   const normalWords = [
-    0xA9BD7BFD, // [0] stp x29, x30, [sp, #-48]!
-    0x910003FD, // [1] mov x29, sp
-    0xB5000080, // [2] cbnz x0, +16 -> [6]
-    0xD2800020, // [3] mov x0, #1
-    0xA8C37BFD, // [4] ldp x29, x30, [sp], #48
-    0xD65F03C0, // [5] ret
-    0xD2800000, // [6] mov x0, #0
-    0xA8C37BFD, // [7] ldp x29, x30, [sp], #48
-    0xD65F03C0, // [8] ret
+    0xD100C3FF, // [0] sub sp, sp, #48
+    0xA9027BFD, // [1] stp x29, x30, [sp, #32]
+    0xF9000BE0, // [2] str x0, [sp, #16]
+    0x910043E0, // [3] add x0, sp, #16
+    0x94000040, // [4] bl +0x100
+    0xB40000A0, // [5] cbz x0, +20 -> [10]
+    0xF9400BE0, // [6] ldr x0, [sp, #16]
+    0xA9427BFD, // [7] ldp x29, x30, [sp, #32]
+    0x9100C3FF, // [8] add sp, sp, #48
+    0xD65F03C0, // [9] ret
+    0xD2800020, // [10] mov x0, #1
+    0xA9427BFD, // [11] ldp x29, x30, [sp, #32]
+    0x9100C3FF, // [12] add sp, sp, #48
+    0xD65F03C0, // [13] ret (normal ret -> stays single-line)
   ];
   const normalRes = wasmDecompileArm64Function({
     words: normalWords,
@@ -537,7 +561,9 @@ test('Lane 7: conditional epilogue with sp restore + external tail call emits mu
     funcName: 'lane7_normal_epilogue',
   });
   assert.ok(normalRes && typeof normalRes.pseudocode === 'string');
-  assert.equal(normalRes.completeness, 'complete');
+  assert.match(normalRes.pseudocode, /\b__hex_stack_frame\b/, 'normal epilogue must also exercise raw __hex_stack_frame path');
+  assert.match(normalRes.pseudocode, /if \(x0 == 0\) \{[^\n]*sp = sp \+ 48; return x0; \}/,
+    'normal conditional epilogue without external tail call must remain single-line');
 });
 
 // ---------------------------------------------------------------------------

@@ -233,6 +233,31 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
         addReadIdents(a.rhs, isLocal, readSet);
         continue;
       }
+    } else if (r.code.length >= 2 && r.code[0] === '{' && r.code[r.code.length - 1] === '}') {
+      const inner = r.code.slice(1, -1);
+      if (!inner.includes('{') && !inner.includes('}')) {
+        let pos = 0;
+        while (pos < inner.length) {
+          const start = pos;
+          let depth = 0;
+          while (pos < inner.length) {
+            const ch = inner[pos];
+            if (ch === '(' || ch === '[') depth++;
+            else if ((ch === ')' || ch === ']') && depth > 0) depth--;
+            else if (ch === ';' && depth === 0) { pos++; break; }
+            pos++;
+          }
+          const sub = inner.slice(start, pos).trim();
+          if (!sub) continue;
+          const sa = parseSimpleAssign(sub);
+          if (sa && !CTRL_KW_RE.test(sub)) {
+            addReadIdents(sa.rhs, isLocal, readSet);
+          } else {
+            addReadIdents(sub, isLocal, readSet);
+          }
+        }
+        continue;
+      }
     }
     addReadIdents(r.code, isLocal, readSet);
   }

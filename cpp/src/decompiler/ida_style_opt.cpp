@@ -2480,6 +2480,31 @@ struct OptState {
           if (!add_read_idents_to_set(a.rhs, read_set)) return false;
           continue;
         }
+      } else if (r.code.n >= 2u && r.code.p[0] == '{' && r.code.p[r.code.n - 1u] == '}') {
+        Str inner = r.code.slice(1u, r.code.n - 1u);
+        if (inner.find_char('{') < 0 && inner.find_char('}') < 0) {
+          uint32_t pos = 0u;
+          while (pos < inner.n) {
+            uint32_t start = pos;
+            int32_t depth = 0;
+            while (pos < inner.n) {
+              char ch = inner.p[pos];
+              if (ch == '(' || ch == '[') ++depth;
+              else if ((ch == ')' || ch == ']') && depth > 0) --depth;
+              else if (ch == ';' && depth == 0) { ++pos; break; }
+              ++pos;
+            }
+            Str sub = inner.slice(start, pos).trim();
+            if (sub.n == 0u) continue;
+            AssignPair sa = c_parse_assign(sub);
+            if (sa.valid && !starts_with_ctrl_kw(sub)) {
+              if (!add_read_idents_to_set(sa.rhs, read_set)) return false;
+            } else {
+              if (!add_read_idents_to_set(sub, read_set)) return false;
+            }
+          }
+          continue;
+        }
       }
       if (!add_read_idents_to_set(r.code, read_set)) return false;
     }

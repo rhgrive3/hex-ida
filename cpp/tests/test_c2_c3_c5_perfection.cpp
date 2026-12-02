@@ -587,55 +587,71 @@ void test_lane4_and_lane5_style_core() {
 void test_lane7_arm64_general_tail_call_epilogue() {
   static uint8_t emit_buf[262144];
 
-  // Positive: conditional epilogue with `sp = sp + 48` + external tail branch `b +0x400`
-  // must emit `sp = sp + 48;` on its own line (not glued onto `{ ... sp = sp + 48;`)
+  // Positive: escaped stack frame + conditional epilogue with `sp = sp + 48` + external tail branch `b +0x100`
+  // must emit `sp = sp + 48;` on its own line inside a multi-line block (hitting try_rule5)
   {
     hex::Arena arena;
     arena.init_fixed(emit_buf, sizeof(emit_buf));
     const uint32_t words[] = {
-        0xA9BD7BFDu,  // stp x29, x30, [sp, #-48]!
-        0x910003FDu,  // mov x29, sp
-        0xB4000080u,  // cbz x0, +16 -> [6]
-        0xA8C37BFDu,  // ldp x29, x30, [sp], #48
-        0x14000100u,  // b +0x400 (external tail call -> return sub_<addr>(...);)
-        0xD503201Fu,  // nop
-        0xD2800000u,  // mov x0, #0
-        0xA8C37BFDu,  // ldp x29, x30, [sp], #48
-        0xD65F03C0u,  // ret
+        0xD100C3FFu,  // [0] sub sp, sp, #48
+        0xA9027BFDu,  // [1] stp x29, x30, [sp, #32]
+        0xF9000BE0u,  // [2] str x0, [sp, #16]
+        0x910043E0u,  // [3] add x0, sp, #16
+        0x94000040u,  // [4] bl +0x100
+        0xB40000A0u,  // [5] cbz x0, +20 -> [10]
+        0xF9400BE0u,  // [6] ldr x0, [sp, #16]
+        0xA9427BFDu,  // [7] ldp x29, x30, [sp, #32]
+        0x9100C3FFu,  // [8] add sp, sp, #48
+        0xD65F03C0u,  // [9] ret
+        0xD2800020u,  // [10] mov x0, #1
+        0xA9427BFDu,  // [11] ldp x29, x30, [sp, #32]
+        0x9100C3FFu,  // [12] add sp, sp, #48
+        0x14000040u,  // [13] b +0x100 (external tail call -> return sub_<addr>(...);)
     };
     const char* txt = nullptr;
     uint32_t len = 0u;
     const HexLineMapEntry* lm = nullptr;
     uint32_t lm_cnt = 0u;
     const HexStatus st = hex::decompiler::passes::try_emit_arm64_general(
-        words, 9u, 0x10009000ULL, "cond_tail_ep", 12u, 0u, arena, &txt, &len, &lm, &lm_cnt);
+        words, 14u, 0x1000ULL, "cond_tail_ep", 12u, 0u, arena, &txt, &len, &lm, &lm_cnt);
     assert(st == HEX_OK);
     assert(txt != nullptr && len > 0u);
-    assert(!contains_buf(txt, len, "{ sp = sp + 48;"));
+    assert(contains_buf(txt, len, "__hex_stack_frame"));
+    assert(contains_buf(txt, len, "if (x0 == 0) {\n"));
+    assert(contains_buf(txt, len, "        sp = sp + 48;\n        return sub_"));
+    assert(!contains_buf(txt, len, "sp = sp + 48; return sub_"));
   }
 
-  // Negative: normal conditional epilogue without external tail call remains valid & clean
+  // Negative: normal conditional epilogue without external tail call stays single-line
   {
     hex::Arena arena;
     arena.init_fixed(emit_buf, sizeof(emit_buf));
     const uint32_t words[] = {
-        0xA9BD7BFDu,  // stp x29, x30, [sp, #-48]!
-        0x910003FDu,  // mov x29, sp
-        0xB4000060u,  // cbz x0, +12 -> [5]
-        0xA8C37BFDu,  // ldp x29, x30, [sp], #48
-        0xD65F03C0u,  // ret
-        0xD2800020u,  // mov x0, #1
-        0xA8C37BFDu,  // ldp x29, x30, [sp], #48
-        0xD65F03C0u,  // ret
+        0xD100C3FFu,  // [0] sub sp, sp, #48
+        0xA9027BFDu,  // [1] stp x29, x30, [sp, #32]
+        0xF9000BE0u,  // [2] str x0, [sp, #16]
+        0x910043E0u,  // [3] add x0, sp, #16
+        0x94000040u,  // [4] bl +0x100
+        0xB40000A0u,  // [5] cbz x0, +20 -> [10]
+        0xF9400BE0u,  // [6] ldr x0, [sp, #16]
+        0xA9427BFDu,  // [7] ldp x29, x30, [sp, #32]
+        0x9100C3FFu,  // [8] add sp, sp, #48
+        0xD65F03C0u,  // [9] ret
+        0xD2800020u,  // [10] mov x0, #1
+        0xA9427BFDu,  // [11] ldp x29, x30, [sp, #32]
+        0x9100C3FFu,  // [12] add sp, sp, #48
+        0xD65F03C0u,  // [13] ret (normal ret -> stays single-line)
     };
     const char* txt = nullptr;
     uint32_t len = 0u;
     const HexLineMapEntry* lm = nullptr;
     uint32_t lm_cnt = 0u;
     const HexStatus st = hex::decompiler::passes::try_emit_arm64_general(
-        words, 8u, 0x1000A000ULL, "cond_ret_ep", 11u, 0u, arena, &txt, &len, &lm, &lm_cnt);
+        words, 14u, 0x1000ULL, "cond_ret_ep", 11u, 0u, arena, &txt, &len, &lm, &lm_cnt);
     assert(st == HEX_OK);
     assert(txt != nullptr && len > 0u);
+    assert(contains_buf(txt, len, "__hex_stack_frame"));
+    assert(contains_buf(txt, len, "sp = sp + 48; return x0; }"));
   }
 }
 

@@ -3248,6 +3248,31 @@ function eliminatePostTidyDeadStores(body, activeParams, postDecls, overBudgetSt
         postDceAddReadIdents(am[2].trim(), localSet, readSet);
         continue;
       }
+    } else if (c.length >= 2 && c[0] === '{' && c[c.length - 1] === '}') {
+      const inner = c.slice(1, -1);
+      if (!inner.includes('{') && !inner.includes('}')) {
+        let pos = 0;
+        while (pos < inner.length) {
+          const start = pos;
+          let depth = 0;
+          while (pos < inner.length) {
+            const ch = inner[pos];
+            if (ch === '(' || ch === '[') depth++;
+            else if ((ch === ')' || ch === ']') && depth > 0) depth--;
+            else if (ch === ';' && depth === 0) { pos++; break; }
+            pos++;
+          }
+          const sub = inner.slice(start, pos).trim();
+          if (!sub) continue;
+          const am = POST_DCE_ASSIGN_RE.exec(sub);
+          if (am && !POST_DCE_CTRL_KW_RE.test(sub)) {
+            postDceAddReadIdents(am[2].trim(), localSet, readSet);
+          } else {
+            postDceAddReadIdents(sub, localSet, readSet);
+          }
+        }
+        continue;
+      }
     }
     postDceAddReadIdents(c, localSet, readSet);
   }

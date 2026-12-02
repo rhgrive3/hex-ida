@@ -2394,6 +2394,31 @@ static void eliminate_post_tidy_dead_stores(
         if (!post_add_read_idents(a, ap.rhs, local_set, read_set)) { ctx.oom = true; return; }
         continue;
       }
+    } else if (c.n >= 2u && c.p[0] == '{' && c.p[c.n - 1u] == '}') {
+      Str inner = c.slice(1u, c.n - 1u);
+      if (inner.find_char('{') < 0 && inner.find_char('}') < 0) {
+        uint32_t pos = 0u;
+        while (pos < inner.n) {
+          uint32_t start = pos;
+          int32_t depth = 0;
+          while (pos < inner.n) {
+            char ch = inner.p[pos];
+            if (ch == '(' || ch == '[') ++depth;
+            else if ((ch == ')' || ch == ']') && depth > 0) --depth;
+            else if (ch == ';' && depth == 0) { ++pos; break; }
+            ++pos;
+          }
+          Str sub = inner.slice(start, pos).trim();
+          if (sub.n == 0u) continue;
+          AssignPair sa = c_parse_assign(sub);
+          if (sa.valid && !post_starts_with_ctrl_kw(sub)) {
+            if (!post_add_read_idents(a, sa.rhs, local_set, read_set)) { ctx.oom = true; return; }
+          } else {
+            if (!post_add_read_idents(a, sub, local_set, read_set)) { ctx.oom = true; return; }
+          }
+        }
+        continue;
+      }
     }
     if (!post_add_read_idents(a, c, local_set, read_set)) { ctx.oom = true; return; }
   }
