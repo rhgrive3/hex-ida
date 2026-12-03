@@ -1616,3 +1616,186 @@ test('r18/c3: Component 5b promoteU32ToI32SignedCmpPost promotes signed-cmp-only
   assert.match(wasmOut, /\(int32_t\)eq_keep/, 'must KEEP eq_keep as uint32_t due to x + eq_keep == 0');
   assertCompilesC11(wasmOut, 'r18-comp5b');
 });
+
+test('r19/c3: Component 1 Pass B allows addr-taken arrays, init+1-write locals, expanded stdlib void* replacement, and guards self-read/non-array addr-taken (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    '#include <stdio.h>',
+    '#include <stdlib.h>',
+    'typedef uint64_t uint64;',
+    'extern uint64 r19_get_u64(void);',
+    'extern void r19_use_u8(uint8_t *);',
+    'extern void r19_take64(uint64 *);',
+    'extern int r19_cmp(const void *, const void *);',
+    'int r19_comp1(FILE *fp)',
+    '{',
+    '    uint8_t my_buf[64];',
+    '    uint64 p = 0;',
+    '    uint64 s = r19_get_u64();',
+    '    uint64 a = r19_get_u64();',
+    '    p = r19_get_u64();',
+    '    s = s + 8;',
+    '    r19_use_u8(&my_buf[4]);',
+    '    r19_take64(&a);',
+    '    ((uint32_t *)my_buf)[0] = 1;',
+    '    ((uint32_t *)my_buf)[1] = 2;',
+    '    ((uint32_t *)p)[0] = 3;',
+    '    ((uint32_t *)p)[1] = 4;',
+    '    size_t n1 = fread((void *)p, 4, 2, fp);',
+    '    void *f1 = bsearch((const void *)p, (const void *)p, 2, 4, r19_cmp);',
+    '    ((uint32_t *)s)[0] = 5;',
+    '    ((uint32_t *)s)[1] = 6;',
+    '    ((uint32_t *)a)[0] = 7;',
+    '    ((uint32_t *)a)[1] = 8;',
+    '    return (int)n1 + (f1 != NULL) + (int)(p & 1ULL) + (int)(s & 1ULL) + (int)(a & 1ULL);',
+    '}',
+  ].join('\n');
+  const jsOut = idaStyleText(input, { reexecutable: true, _engine: 'js' }).code;
+  const wasmOut = idaStyleText(input, { reexecutable: true, _engine: 'wasm' }).code;
+  assert.equal(wasmOut, jsOut, 'r19-comp1: WASM diverged from JS');
+  assert.match(wasmOut, /uint32_t \*my_buf_p\d+ = \(uint32_t \*\)my_buf;/, 'expected Pass B alias for addr-taken array my_buf');
+  assert.match(wasmOut, /uint32_t \*p_p\d+ = \(uint32_t \*\)p;/, 'expected Pass B alias for init+1-write local p');
+  assert.match(wasmOut, /fread\(p_p\d+, 4, 2, fp\)/, 'expected Pass B ancillary fread((void *)p) -> p_pN');
+  assert.match(wasmOut, /bsearch\(p_p\d+, p_p\d+, 2, 4, r19_cmp\)/, 'expected Pass B ancillary bsearch((const void *)p, (const void *)p) -> p_pN');
+  assert.doesNotMatch(wasmOut, /s_p\d+/, 'must NOT alias self-referential s = s + 8');
+  assert.doesNotMatch(wasmOut, /a_p\d+/, 'must NOT alias addr-taken non-array local a');
+  assertCompilesC11(wasmOut, 'r19-comp1');
+});
+
+test('r19/c3: Component 2 stripDeadU32AssignPost handles 2-line, 3-line, and multiple if-break guards while preserving else/continue live assigns (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    'extern int r19_cond(int);',
+    'extern void r19_sink32(uint32_t);',
+    'uint32_t r19_comp2(uint32_t a, uint32_t b)',
+    '{',
+    '    uint32_t dead_v = 0;',
+    '    uint32_t live_else = 0;',
+    '    uint32_t live_cont = 0;',
+    '    while (1) {',
+    '        dead_v = (uint32_t)(a + b);',
+    '        if (r19_cond(1))',
+    '            break;',
+    '        if (r19_cond(2)) {',
+    '            break;',
+    '        }',
+    '        dead_v = a;',
+    '        r19_sink32(dead_v);',
+    '    }',
+    '    dead_v = b;',
+    '    while (1) {',
+    '        live_else = (uint32_t)(a + b);',
+    '        if (r19_cond(3)) {',
+    '            break;',
+    '        } else {',
+    '            r19_sink32(live_else);',
+    '        }',
+    '        live_else = 1;',
+    '    }',
+    '    live_else = 2;',
+    '    while (1) {',
+    '        r19_sink32(live_cont);',
+    '        live_cont = (uint32_t)(a + b);',
+    '        if (r19_cond(4)) continue;',
+    '        live_cont = 3;',
+    '        break;',
+    '    }',
+    '    return dead_v + live_else + live_cont;',
+    '}',
+  ].join('\n');
+  const jsOut = idaStyleText(input, { reexecutable: true, _engine: 'js' }).code;
+  const wasmOut = idaStyleText(input, { reexecutable: true, _engine: 'wasm' }).code;
+  assert.equal(wasmOut, jsOut, 'r19-comp2: WASM diverged from JS');
+  assert.doesNotMatch(wasmOut, /dead_v = \(uint32_t\)\(a \+ b\);/, 'expected dead_v = (uint32_t)(a + b) before 2-line + 3-line if-break to be stripped');
+  assert.match(wasmOut, /live_else = .*a \+ b/, 'must KEEP live_else assign before if-break with else branch');
+  assert.match(wasmOut, /live_cont = .*a \+ b/, 'must KEEP live_cont assign before continue');
+  assertCompilesC11(wasmOut, 'r19-comp2');
+});
+
+test('r19/c3: Component 3 stripPtrCastUintptrPost strips (uintptr_t) on known/declared ptr/u64-ret calls and guards postfix/32-bit/fn-ptr/shadow (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    '#include <stdlib.h>',
+    '#include <errno.h>',
+    'typedef uint64_t uint64;',
+    'extern void *r19_ret_ptr(void);',
+    'extern uint64 r19_ret_u64(void);',
+    'extern int r19_ret_i32(void);',
+    'int r19_comp3(int (*r19_shadow)(void))',
+    '{',
+    '    uint32_t *p1 = (uint32_t *)(uintptr_t)malloc(16);',
+    '    int *p2 = (int *)(uintptr_t)__errno_location();',
+    '    uint32_t *p3 = (uint32_t *)(uintptr_t)r19_ret_ptr();',
+    '    uint32_t *p4 = (uint32_t *)(uintptr_t)r19_ret_u64();',
+    '    uint32_t *keep_arith = (uint32_t *)((uintptr_t)__errno_location() + 4);',
+    '    uint32_t *keep_i32 = (uint32_t *)(uintptr_t)r19_ret_i32();',
+    '    void (*keep_fn)(void) = (void (*)(void))(uintptr_t)malloc(8);',
+    '    uint32_t *keep_sh = (uint32_t *)(uintptr_t)r19_shadow();',
+    '    return (p1 != NULL) + (p2 != NULL) + (p3 != NULL) + (p4 != NULL) + (keep_arith != NULL) + (keep_i32 != NULL) + (keep_fn != NULL) + (keep_sh != NULL);',
+    '}',
+  ].join('\n');
+  const jsOut = idaStyleText(input, { reexecutable: true, _engine: 'js' }).code;
+  const wasmOut = idaStyleText(input, { reexecutable: true, _engine: 'wasm' }).code;
+  assert.equal(wasmOut, jsOut, 'r19-comp3: WASM diverged from JS');
+  assert.match(wasmOut, /p1 = (?:\(uint32_t \*\))?malloc\(16\);/, 'expected (uintptr_t) stripped on malloc');
+  assert.match(wasmOut, /p2 = \(int \*\)__errno_location\(\);/, 'expected (uintptr_t) stripped on __errno_location');
+  assert.match(wasmOut, /p3 = \(uint32_t \*\)r19_ret_ptr\(\);/, 'expected (uintptr_t) stripped on declared ptr-ret fn');
+  assert.match(wasmOut, /p4 = \(uint32_t \*\)r19_ret_u64\(\);/, 'expected (uintptr_t) stripped on declared u64-ret fn');
+  assert.match(wasmOut, /\(uint32_t \*\)\(\(uintptr_t\)__errno_location\(\) \+ 4\)/, 'must KEEP (uintptr_t) when followed by + 4');
+  assert.match(wasmOut, /\(uint32_t \*\)\(uintptr_t\)r19_ret_i32\(\)/, 'must KEEP (uintptr_t) on 32-bit int return fn');
+  assert.match(wasmOut, /\(void \(\*\)\(void\)\)\(uintptr_t\)malloc\(8\)/, 'must KEEP (uintptr_t) on function-pointer cast');
+  assert.match(wasmOut, /\(uint32_t \*\)\(uintptr_t\)r19_shadow\(\)/, 'must KEEP (uintptr_t) on local/param shadowed fn');
+  assertCompilesC11(wasmOut, 'r19-comp3');
+});
+
+test('r19/c3: Component 4 stripRedundantVoidPtrCallArgsPost handles expanded void*/const void* and strict const char* calls with sizeof/uint8_t*/const guards (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    '#include <stdio.h>',
+    '#include <stdlib.h>',
+    '#include <string.h>',
+    '#include <fcntl.h>',
+    '#include <sys/mman.h>',
+    'extern int r19_cmp2(const void *, const void *);',
+    'int r19_comp4(uint32_t *buf, const uint32_t *cbuf, char *cptr, const char *ccptr, uint8_t *u8ptr, signed char *scptr, volatile char *vcp, FILE *fp)',
+    '{',
+    '    char carr[32];',
+    '    int r = 0;',
+    '    r += munmap((void *)buf, 4096);',
+    '    qsort((void *)buf, 4, 4, r19_cmp2);',
+    '    r += (int)fread((void *)buf, 4, 4, fp);',
+    '    r += (int)fwrite((const void *)cbuf, 4, 4, fp);',
+    '    r += (memchr((const void *)cbuf, 0, 4) != NULL);',
+    '    r += (bsearch((const void *)cbuf, (const void *)cbuf, 4, 4, r19_cmp2) != NULL);',
+    '    r += (int)strlen((const char *)cptr);',
+    '    r += strcmp((const char *)carr, (const char *)ccptr);',
+    '    strcpy(cptr, (const char *)carr);',
+    '    r += open((const char *)cptr, 0);',
+    '    r += munmap((void *)cbuf, 4096);',
+    '    r += (int)strlen((const char *)u8ptr);',
+    '    r += (int)strlen((const char *)scptr);',
+    '    r += (int)strlen((const char *)vcp);',
+    '    r += (int)sizeof((const char *)carr);',
+    '    return r;',
+    '}',
+  ].join('\n');
+  const jsOut = idaStyleText(input, { reexecutable: true, tidyExpressions: false, _engine: 'js' }).code;
+  const wasmOut = idaStyleText(input, { reexecutable: true, tidyExpressions: false, _engine: 'wasm' }).code;
+  assert.equal(wasmOut, jsOut, 'r19-comp4: WASM diverged from JS');
+  assert.match(wasmOut, /munmap\(buf, 4096\)/, 'expected munmap((void *)buf) stripped');
+  assert.match(wasmOut, /qsort\(buf, 4, 4, r19_cmp2\)/, 'expected qsort((void *)buf) stripped');
+  assert.match(wasmOut, /fread\(buf, 4, 4, fp\)/, 'expected fread((void *)buf) stripped');
+  assert.match(wasmOut, /fwrite\(cbuf, 4, 4, fp\)/, 'expected fwrite((const void *)cbuf) stripped');
+  assert.match(wasmOut, /memchr\(cbuf, 0, 4\)/, 'expected memchr((const void *)cbuf) stripped');
+  assert.match(wasmOut, /bsearch\(cbuf, cbuf, 4, 4, r19_cmp2\)/, 'expected bsearch((const void *)cbuf, (const void *)cbuf) stripped');
+  assert.match(wasmOut, /strlen\(cptr\)/, 'expected strlen((const char *)cptr) stripped');
+  assert.match(wasmOut, /strcmp\(carr, ccptr\)/, 'expected strcmp((const char *)carr, (const char *)ccptr) stripped');
+  assert.match(wasmOut, /strcpy\(cptr, carr\)/, 'expected strcpy(cptr, (const char *)carr) stripped');
+  assert.match(wasmOut, /open\(cptr, 0\)/, 'expected open((const char *)cptr, 0) stripped');
+  assert.match(wasmOut, /munmap\(\(void \*\)cbuf, 4096\)/, 'must KEEP (void *) on const cbuf in non-const munmap slot');
+  assert.match(wasmOut, /strlen\(\(const char \*\)u8ptr\)/, 'must KEEP (const char *) on uint8_t *u8ptr');
+  assert.match(wasmOut, /strlen\(\(const char \*\)scptr\)/, 'must KEEP (const char *) on signed char *scptr');
+  assert.match(wasmOut, /strlen\(\(const char \*\)vcp\)/, 'must KEEP (const char *) on volatile char *vcp');
+  assert.match(wasmOut, /sizeof\(\(const char \*\)carr\)/, 'must KEEP (const char *) inside sizeof(...)');
+  assertCompilesC11(wasmOut, 'r19-comp4');
+});
