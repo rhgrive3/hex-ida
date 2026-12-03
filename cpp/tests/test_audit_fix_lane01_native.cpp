@@ -12,8 +12,6 @@
 #include "../src/targets/arm64_decode.hpp"
 #include "../src/targets/x86_64_decomp.hpp"
 #include "../src/decompiler/c_emitter.hpp"
-#include "../src/decompiler/passes/arm64_simple_emit.hpp"
-#include "../src/decompiler/passes/arm64_branch_emit.hpp"
 #include "../src/decompiler/user_context.hpp"
 #include "../src/decompiler/user_context_apply.hpp"
 
@@ -205,21 +203,7 @@ static void test_a01_03_a01_18_x86_64_decomp() {
   printf("  [OK] A01-03 & A01-18 x86_64_decomp flags & 128-bit div/idiv\n");
 }
 
-// A02-07: arm64_simple_emit delegates 32-bit affine cmp (sub w8, w0, #1; cmp w8, #0; csel)
-static void test_a02_07_arm64_simple_emit() {
-  const uint32_t words[4] = {0x51000408u, 0x7100011Fu, 0x1A82B020u, 0xD65F03C0u};
-  uint8_t storage[8192];
-  hex::Arena arena;
-  arena.init_fixed(storage, sizeof(storage));
-  const char* text = nullptr;
-  uint32_t len = 0u;
-  const HexLineMapEntry* lm = nullptr;
-  uint32_t lm_cnt = 0u;
-  const HexStatus st = hex::decompiler::passes::try_emit_arm64_simple(
-      words, 4u, 0x1000ull, "f", 1u, 0u, arena, &text, &len, &lm, &lm_cnt);
-  assert(st == HEX_ERR_UNSUPPORTED);
-  printf("  [OK] A02-07 arm64_simple_emit 32-bit affine delegates safely\n");
-}
+// A02-07: arm64_simple_emit was retired in Phase 6b (#9903).
 
 // A01-09, A02-05, A02-06: user_context_apply pointer scaling + BSS scratch
 static void test_a01_09_a02_05_a02_06_user_context() {
@@ -263,7 +247,6 @@ int main() {
   test_a02_09_asm_island_pac_call();
   test_a01_13_a01_14_c_emitter();
   test_a01_03_a01_18_x86_64_decomp();
-  test_a02_07_arm64_simple_emit();
   test_a01_09_a02_05_a02_06_user_context();
   test_a01_29_entropy_bss();
   printf("ALL PASSED\n");
