@@ -140,6 +140,8 @@ struct CommentEntry {
 };
 
 // Freestanding, zero-heap, trivially zero-initializable per-decompile user context.
+// Defaults to bounded static storage when `arena_ == nullptr`; when initialized with
+// `init_with_arena(&arena)`, override tables grow dynamically inside that `hex::Arena`.
 struct UserDecompileContext {
   // Function-level overrides.
   uint16_t func_name_len;
@@ -154,26 +156,46 @@ struct UserDecompileContext {
   uint16_t cxx_this_class_len;
   char cxx_this_class[HEX_USER_CTX_SYMBOL_CAP];
 
-  // Bounded override tables.
+  // Optional session-owned arena for dynamic table storage.
+  hex::Arena* arena_;
+
+  // Override tables (pointing into `arena_` when set, or `static_*_` fallback).
   uint32_t name_count;
-  CallNameEntry names[HEX_USER_CTX_MAX_NAMES];
+  uint32_t name_cap;
+  CallNameEntry* names;
 
   uint32_t var_rename_count;
-  VarRenameEntry var_renames[HEX_USER_CTX_MAX_VAR_RENAMES];
+  uint32_t var_rename_cap;
+  VarRenameEntry* var_renames;
 
   uint32_t var_type_count;
-  VarTypeEntry var_types[HEX_USER_CTX_MAX_VAR_TYPES];
+  uint32_t var_type_cap;
+  VarTypeEntry* var_types;
 
   uint32_t struct_field_count;
-  StructFieldEntry struct_fields[HEX_USER_CTX_MAX_STRUCT_FIELDS];
+  uint32_t struct_field_cap;
+  StructFieldEntry* struct_fields;
 
   uint32_t var_struct_count;
-  VarStructBinding var_structs[HEX_USER_CTX_MAX_VAR_STRUCTS];
+  uint32_t var_struct_cap;
+  VarStructBinding* var_structs;
 
   uint32_t comment_count;
-  CommentEntry comments[HEX_USER_CTX_MAX_COMMENTS];
+  uint32_t comment_cap;
+  CommentEntry* comments;
+
+  // Bounded static fallback buffers used when `arena_ == nullptr`.
+  CallNameEntry static_names_[HEX_USER_CTX_MAX_NAMES];
+  VarRenameEntry static_var_renames_[HEX_USER_CTX_MAX_VAR_RENAMES];
+  VarTypeEntry static_var_types_[HEX_USER_CTX_MAX_VAR_TYPES];
+  StructFieldEntry static_struct_fields_[HEX_USER_CTX_MAX_STRUCT_FIELDS];
+  VarStructBinding static_var_structs_[HEX_USER_CTX_MAX_VAR_STRUCTS];
+  CommentEntry static_comments_[HEX_USER_CTX_MAX_COMMENTS];
 
   void reset();
+  void init_with_arena(hex::Arena* arena);
+  bool uses_arena() const { return arena_ != nullptr; }
+  hex::Arena* arena() const { return arena_; }
 
   HexStatus set_flags(
       uint32_t new_flags,
