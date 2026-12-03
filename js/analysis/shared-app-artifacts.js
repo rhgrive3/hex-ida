@@ -1,4 +1,4 @@
-import { STRING_SCAN_BUDGET, StringCollectionBudget } from '../string-budget.js';
+import { STRING_SCAN_BUDGET, CompactStringTable, computeStringBatchBudget, createStringCursor, scanStringBatch } from '../string-budget.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
 import { investigationServiceFor } from './investigation-service.js';
 import { buildNoreturnContinuationProposal } from './discovery/noreturn-refinement.js';
@@ -361,72 +361,46 @@ function createStringEntry(app, key, initialOptions = {}) {
     epoch, artifact, evictWhenSettled:false,
   };
   entry.promise = (async () => {
-    const budget = new StringCollectionBudget(STRING_SCAN_BUDGET);
     const targets = stringTargets(app);
     const current = storeValue(app, 'currentRegion');
-    const use = [], skipped = [];
-    for (const region of targets) {
-      const bytes = budget.requestBytes(Number(region.size));
-      if (bytes <= 0) { skipped.push(region); continue; }
-      use.push({ region, bytes });
-      if (bytes < Number(region.size)) skipped.push(region);
-    }
-    if (!use.length && current) {
-      const bytes = budget.requestBytes(Number(current.size));
-      if (bytes > 0) {
-        use.push({ region:current, bytes });
-        if (bytes < Number(current.size)) skipped.push(current);
-      }
-    }
-    const rows = [];
-    let scannedBytes = 0, backendIncomplete = false, backendMalformed = false;
-    for (let index = 0; index < use.length; index++) {
-      throwIfAborted(controller.signal);
-      if (epoch !== epochOf(app) || !sameArtifactOrSettled(artifact, artifactIdentityOf(app))) throw Object.assign(new Error('stale shared strings'), { stale:true });
-      if (budget.exhausted) { skipped.push(...use.slice(index).map((item) => item.region)); break; }
-      const { region, bytes } = use[index];
-      const limit = budget.requestLimit();
-      if (limit <= 0) { skipped.push(...use.slice(index).map((item) => item.region)); break; }
-      const request = app.backend.strings({
-        regionId:region.id, min:4, maxBytes:bytes, limit,
-        analysisPriority:String(entry.producerOptions.priority || 'user-visible'),
-      }, (progress) => publishProgress(entry, {
-        phase:'strings', region:region.id,
-        done:index + (progress?.all ? Math.min(1, progress.done / progress.all) : 0), all:use.length,
-      }));
-      const result = await requestWithSignal(request, controller.signal);
-      scannedBytes += Number(result?.scannedBytes || 0);
-      if (result?.complete !== true) { backendIncomplete = true; if (!skipped.includes(region)) skipped.push(region); }
-      const resultRows = canonicalStringResultRows(result);
-      if (!resultRows) {
-        backendIncomplete = true;
-        backendMalformed = true;
-        if (!skipped.includes(region)) skipped.push(region);
-      } else {
-        for (const item of resultRows) {
-          const row = canonicalStringResultRow(item);
-          if (!row) {
-            backendIncomplete = true;
-            backendMalformed = true;
-            if (!skipped.includes(region)) skipped.push(region);
-            continue;
-          }
-          if (!budget.accept(row.text)) break;
-          rows.push({ addr:row.addr, text:row.text, region });
-        }
-      }
-      if (!backendMalformed && result?.capped && !budget.truncationReason) budget.truncationReason = result.truncationReason || 'result-budget';
-    }
+    if (!targets.length && current && current.size > 0n) targets.push(current);
+    const totalInputBytes = targets.reduce((sum, r) => sum + Number(r?.size || 0), 0);
+    const batchConfig = computeStringBatchBudget(totalInputBytes, STRING_SCAN_BUDGET);
+    const sliceIndex = Number(storeValue(app, 'sliceIndex') ?? -1);
+    const table = new CompactStringTable();
+    const cursor = createStringCursor({ regionIndex: 0, byteOffset: 0, acceptedInRegion: 0, epoch, sliceIndex });
+    const res = await scanStringBatch({
+      backend: app.backend,
+      targets,
+      table,
+      cursor,
+      batchConfig,
+      signal: controller.signal,
+      epoch,
+      validateRow: canonicalStringResultRow,
+      analysisPriority: String(entry.producerOptions.priority || 'user-visible'),
+      awaitRequest: requestWithSignal,
+      isStale: () => epoch !== epochOf(app) || !sameArtifactOrSettled(artifact, artifactIdentityOf(app)),
+      onProgress: (progress) => publishProgress(entry, {
+        phase:'strings', region:progress.region,
+        done:progress.regionIndex + (progress?.all ? Math.min(1, progress.done / progress.all) : 0), all:targets.length,
+      }),
+    });
     throwIfAborted(controller.signal);
     if (epoch !== epochOf(app) || !sameArtifactOrSettled(artifact, artifactIdentityOf(app))) throw Object.assign(new Error('stale shared strings'), { stale:true });
-    const truncated = !!budget.truncationReason || skipped.length > 0 || backendIncomplete;
+    const rows = table.toArray();
+    const skippedIds = [...new Set(res.skippedRegions.map((region) => region.id))];
     Object.assign(rows, {
-      complete:!truncated,
-      truncated,
-      truncationReason:budget.truncationReason || (backendMalformed ? 'backend-malformed' : skipped.length ? 'input-budget' : backendIncomplete ? 'backend-partial' : null),
-      scannedBytes,
-      skippedRegions:[...new Set(skipped.map((region) => region.id))],
-      unscannedRegions:[...new Set(skipped.map((region) => region.id))],
+      complete:res.complete,
+      truncated:res.truncated,
+      truncationReason:res.truncationReason,
+      scannedBytes:res.scannedBytes,
+      scannedRegions:res.scannedRegions,
+      totalRegions:res.totalRegions,
+      cursor:res.cursor,
+      estimatedHeapBytes:res.estimatedHeapBytes,
+      skippedRegions:skippedIds,
+      unscannedRegions:skippedIds,
       producer:'shared-string-artifact/v1',
       producerPriority:entry.producerOptions.priority,
       producerBudgetSupplied:entry.producerOptions.budget != null,
@@ -439,7 +413,7 @@ function createStringEntry(app, key, initialOptions = {}) {
       __hexEpoch: { value: epoch, enumerable: false, configurable: true },
       __hexArtifact: { value: artifact, enumerable: false, configurable: true },
     });
-    entry.retryableIncomplete = backendIncomplete === true && budget.truncationReason == null;
+    entry.retryableIncomplete = res.backendIncomplete === true && !res.backendMalformed && res.truncationReason === 'backend-partial';
     app.stringIndex = rows;
     entry.result = rows;
     return rows;
