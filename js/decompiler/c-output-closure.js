@@ -151,13 +151,13 @@ const GLIBC_STRIPPED_ALIAS_MAP = Object.freeze(new Map([
 ]));
 
 const HEX_STATIC_INTRINSIC_DEFS = Object.freeze(new Map([
-  ['sext', 'static inline int64_t sext(uint64_t v) { return (int64_t)(int32_t)(uint32_t)v; }'],
-  ['zext', 'static inline uint64_t zext(uint64_t v) { return (uint64_t)(uint32_t)v; }'],
+  ['sext', 'static inline int64_t sext(uint64_t v) { int32_t s = v; return s; }'],
+  ['zext', 'static inline uint64_t zext(uint64_t v) { uint32_t u = v; return u; }'],
   ['bit_extract', 'static inline uint64_t bit_extract(uint64_t v, unsigned lsb, unsigned width) { if (lsb >= 64U || width == 0U) return 0ULL; uint64_t m = width >= 64U ? ~0ULL : ((1ULL << width) - 1ULL); return (v >> lsb) & m; }'],
   ['bit_insert', 'static inline uint64_t bit_insert(uint64_t dst, uint64_t src, unsigned lsb, unsigned width) { if (lsb >= 64U || width == 0U) return dst; uint64_t m = width >= 64U ? ~0ULL : ((1ULL << width) - 1ULL); return (dst & ~(m << lsb)) | ((src & m) << lsb); }'],
   ['__arm64_ubfiz', 'static inline uint64_t __arm64_ubfiz(uint64_t v, unsigned lsb, unsigned width) { if (lsb >= 64U || width == 0U) return 0ULL; uint64_t m = width >= 64U ? ~0ULL : ((1ULL << width) - 1ULL); return (v & m) << lsb; }'],
-  ['__arm64_sbfiz', 'static inline int64_t __arm64_sbfiz(uint64_t v, unsigned lsb, unsigned width) { if (lsb >= 64U || width == 0U) return 0LL; unsigned s = width >= 64U ? 0U : (64U - width); int64_t sv = (int64_t)(v << s) >> s; return (int64_t)((uint64_t)sv << lsb); }'],
-  ['__arm64_sbfx', 'static inline int64_t __arm64_sbfx(uint64_t v, unsigned lsb, unsigned width) { if (lsb >= 64U || width == 0U) return 0LL; uint64_t u = v >> lsb; unsigned s = width >= 64U ? 0U : (64U - width); return (int64_t)(u << s) >> s; }'],
+  ['__arm64_sbfiz', 'static inline int64_t __arm64_sbfiz(uint64_t v, unsigned lsb, unsigned width) { if (lsb >= 64U || width == 0U) return 0LL; unsigned s = width >= 64U ? 0U : (64U - width); int64_t sv = v << s; uint64_t uv = sv >> s; return uv << lsb; }'],
+  ['__arm64_sbfx', 'static inline int64_t __arm64_sbfx(uint64_t v, unsigned lsb, unsigned width) { if (lsb >= 64U || width == 0U) return 0LL; unsigned s = width >= 64U ? 0U : (64U - width); int64_t sv = (v >> lsb) << s; return sv >> s; }'],
   ['is_zero', 'static inline int is_zero(uint64_t v) { return v == 0ULL; }'],
   ['min', 'static inline int64_t min(int64_t a, int64_t b) { return a < b ? a : b; }'],
   ['max', 'static inline int64_t max(int64_t a, int64_t b) { return a > b ? a : b; }'],
@@ -166,13 +166,13 @@ const HEX_STATIC_INTRINSIC_DEFS = Object.freeze(new Map([
   ['bswap16', 'static inline uint16_t bswap16(uint16_t v) { return __builtin_bswap16(v); }'],
   ['bswap32', 'static inline uint32_t bswap32(uint32_t v) { return __builtin_bswap32(v); }'],
   ['bswap64', 'static inline uint64_t bswap64(uint64_t v) { return __builtin_bswap64(v); }'],
-  ['clz', 'static inline uint64_t clz(uint64_t v) { return v ? (uint64_t)__builtin_clzll(v) : 64ULL; }'],
-  ['clz32', 'static inline uint32_t clz32(uint32_t v) { return v ? (uint32_t)__builtin_clz(v) : 32U; }'],
-  ['clz64', 'static inline uint64_t clz64(uint64_t v) { return v ? (uint64_t)__builtin_clzll(v) : 64ULL; }'],
-  ['ctz', 'static inline uint64_t ctz(uint64_t v) { return v ? (uint64_t)__builtin_ctzll(v) : 64ULL; }'],
-  ['ctz32', 'static inline uint32_t ctz32(uint32_t v) { return v ? (uint32_t)__builtin_ctz(v) : 32U; }'],
-  ['ctz64', 'static inline uint64_t ctz64(uint64_t v) { return v ? (uint64_t)__builtin_ctzll(v) : 64ULL; }'],
-  ['popcnt', 'static inline uint64_t popcnt(uint64_t v) { return (uint64_t)__builtin_popcountll(v); }'],
+  ['clz', 'static inline uint64_t clz(uint64_t v) { return v ? __builtin_clzll(v) : 64ULL; }'],
+  ['clz32', 'static inline uint32_t clz32(uint32_t v) { return v ? __builtin_clz(v) : 32U; }'],
+  ['clz64', 'static inline uint64_t clz64(uint64_t v) { return v ? __builtin_clzll(v) : 64ULL; }'],
+  ['ctz', 'static inline uint64_t ctz(uint64_t v) { return v ? __builtin_ctzll(v) : 64ULL; }'],
+  ['ctz32', 'static inline uint32_t ctz32(uint32_t v) { return v ? __builtin_ctz(v) : 32U; }'],
+  ['ctz64', 'static inline uint64_t ctz64(uint64_t v) { return v ? __builtin_ctzll(v) : 64ULL; }'],
+  ['popcnt', 'static inline uint64_t popcnt(uint64_t v) { return __builtin_popcountll(v); }'],
   ['hex_f64_to_u64', 'static inline uint64_t hex_f64_to_u64(double v) { union { double d; uint64_t u; } x; x.d = v; return x.u; }'],
   ['__hex_f64_to_u64', 'static inline uint64_t __hex_f64_to_u64(double v) { union { double d; uint64_t u; } x; x.d = v; return x.u; }'],
 ]));
@@ -200,9 +200,17 @@ function hexIntrinsicHelperDef(name) {
     const is32 = bits === '32';
     const ut = is32 ? 'uint32_t' : 'uint64_t';
     const ft = is32 ? 'float' : 'double';
+    const flags = [];
+    if (/\bN\b/.test(condExpr)) flags.push('int N = (!unord && fa < fb);');
+    if (/\bZ\b/.test(condExpr)) flags.push('int Z = (!unord && fa == fb);');
+    if (/\bC\b/.test(condExpr)) flags.push('int C = (unord || fa >= fb);');
+    if (/\bV\b/.test(condExpr)) flags.push('int V = unord;');
+    if (flags.length === 0) {
+      return `static inline int ${name}(uint64_t a __attribute__((unused)), uint64_t b __attribute__((unused))) { return ${condExpr}; }`;
+    }
     const uaInit = is32 ? '(uint32_t)a' : 'a';
     const ubInit = is32 ? '(uint32_t)b' : 'b';
-    return `static inline int ${name}(uint64_t a, uint64_t b) { union { ${ut} u; ${ft} f; } ua = { ${uaInit} }, ub = { ${ubInit} }; ${ft} fa = ua.f, fb = ub.f; int unord = (fa != fa || fb != fb); int N = (!unord && fa < fb); int Z = (!unord && fa == fb); int C = (unord || fa >= fb); int V = unord; (void)N; (void)Z; (void)C; (void)V; return ${condExpr}; }`;
+    return `static inline int ${name}(uint64_t a, uint64_t b) { union { ${ut} u; ${ft} f; } ua = { ${uaInit} }, ub = { ${ubInit} }; ${ft} fa = ua.f, fb = ub.f; int unord = (fa != fa || fb != fb); ${flags.join(' ')} return ${condExpr}; }`;
   }
   const m = /^__arm64_nzcv_(add|sub|and)_([a-z]+)_(8|16|32|64)$/.exec(name);
   if (!m) return null;
@@ -214,18 +222,43 @@ function hexIntrinsicHelperDef(name) {
     : bits === '16'
       ? { ut: 'uint16_t', shift: '15', zero: '0U', one: '1U', uaInit: '(uint16_t)a', ubInit: '(uint16_t)b' }
       : bits === '32'
-        ? { ut: 'uint32_t', shift: '31', zero: '0U', one: '1U', uaInit: '(uint32_t)a', ubInit: '(uint32_t)b' }
+        ? { ut: 'uint32_t', shift: '31', zero: '0U', one: '1U', uaInit: 'a', ubInit: 'b' }
         : { ut: 'uint64_t', shift: '63', zero: '0ULL', one: '1ULL', uaInit: 'a', ubInit: 'b' };
   const { ut, shift, zero, one, uaInit, ubInit } = spec;
-  let opBody;
-  if (op === 'add') {
-    opBody = `${ut} r = (${ut})(ua + ub); int N = (int)((r >> ${shift}) & ${one}); int Z = (r == ${zero}); int C = (r < ua); int V = (int)((((~(ua ^ ub)) & (ua ^ r)) >> ${shift}) & ${one});`;
-  } else if (op === 'sub') {
-    opBody = `${ut} r = (${ut})(ua - ub); int N = (int)((r >> ${shift}) & ${one}); int Z = (r == ${zero}); int C = (ua >= ub); int V = (int)((((ua ^ ub) & (ua ^ r)) >> ${shift}) & ${one});`;
-  } else {
-    opBody = `${ut} r = (${ut})(ua & ub); int N = (int)((r >> ${shift}) & ${one}); int Z = (r == ${zero}); int C = 0; int V = 0;`;
+  const needN = /\bN\b/.test(condExpr);
+  const needZ = /\bZ\b/.test(condExpr);
+  const needC = /\bC\b/.test(condExpr);
+  const needV = /\bV\b/.test(condExpr);
+  const emitN = needN || bits === '8' || bits === '16';
+  const needR = emitN || needZ || (needC && op === 'add') || (needV && op !== 'and');
+  const needUaUb = needR || (needC && op === 'sub');
+  const flags = [];
+  if (emitN) {
+    flags.push(`int N${needN ? '' : ' __attribute__((unused))'} = (r >> ${shift}) & ${one};`);
   }
-  return `static inline int ${name}(uint64_t a, uint64_t b) { ${ut} ua = ${uaInit}, ub = ${ubInit}; ${opBody} (void)N; (void)Z; (void)C; (void)V; return ${condExpr}; }`;
+  if (needZ) flags.push(`int Z = (r == ${zero});`);
+  if (needC) {
+    flags.push(op === 'add' ? 'int C = (r < ua);' : op === 'sub' ? 'int C = (ua >= ub);' : 'int C = 0;');
+  }
+  if (needV) {
+    flags.push(
+      op === 'add'
+        ? `int V = (((~(ua ^ ub)) & (ua ^ r)) >> ${shift}) & ${one};`
+        : op === 'sub'
+          ? `int V = (((ua ^ ub) & (ua ^ r)) >> ${shift}) & ${one};`
+          : 'int V = 0;',
+    );
+  }
+  const opExpr = op === 'add' ? 'ua + ub' : op === 'sub' ? 'ua - ub' : 'ua & ub';
+  const bodyParts = [];
+  if (needUaUb) bodyParts.push(`${ut} ua = ${uaInit}, ub = ${ubInit};`);
+  if (needR) bodyParts.push(`${ut} r = ${opExpr};`);
+  if (flags.length) bodyParts.push(flags.join(' '));
+  bodyParts.push(`return ${condExpr};`);
+  const params = needUaUb
+    ? 'uint64_t a, uint64_t b'
+    : 'uint64_t a __attribute__((unused)), uint64_t b __attribute__((unused))';
+  return `static inline int ${name}(${params}) { ${bodyParts.join(' ')} }`;
 }
 
 const ARITY_GUARDED_INTRINSICS = Object.freeze(new Map([
@@ -294,9 +327,9 @@ export function isStandaloneGlobalPreludeComment(text) {
 export function isStandaloneGlobalPreludeDeclaration(text) {
   const trimmed = String(text ?? '').trim();
   if (/^static\s+uint8_t\s+global_[A-Za-z0-9_]+\s*\[\s*\d+\s*\]\s*=\s*\{\s*0\s*\}\s*;$/.test(trimmed)) return true;
-  const bufDef = /^#define\s+(global_[A-Za-z0-9_]+)\s+\(\s*(?:\*\s*\(\s*uint128\s*\*\s*\)\s*&\s*)?(__hex_global_[A-Za-z0-9_]+_buf)\s*\[\s*0\s*\]\s*\)$/.exec(trimmed);
-  if (bufDef) return bufDef[2] === `__hex_${bufDef[1]}_buf`;
-  const bufArr = /^static\s+([A-Za-z_][A-Za-z0-9_]*)\s+(__hex_global_[A-Za-z0-9_]+_buf)\s*\[\s*\d+\s*\]\s*=\s*\{[\s\S]*\}\s*;$/.exec(trimmed);
+  const bufDef = /^#define\s+(global_[A-Za-z0-9_]+)\s+(?:\(\s*(?:\*\s*\(\s*uint128\s*\*\s*\)\s*&\s*)?(__hex_global_[A-Za-z0-9_]+_buf)\s*\[\s*0\s*\]\s*\)|(__hex_global_[A-Za-z0-9_]+_buf))$/.exec(trimmed);
+  if (bufDef) return (bufDef[2] || bufDef[3]) === `__hex_${bufDef[1]}_buf`;
+  const bufArr = /^static\s+(?:_Alignas\(\d+\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+(__hex_global_[A-Za-z0-9_]+_buf)\s*\[\s*\d+\s*\]\s*=\s*\{[\s\S]*\}\s*;$/.exec(trimmed);
   if (bufArr) return FIXED_WIDTH_TYPES.has(bufArr[1]);
   const match = /^(?:extern\s+([A-Za-z_][A-Za-z0-9_]*)\s+(global_[A-Za-z0-9_]+)\s*;|static\s+([A-Za-z_][A-Za-z0-9_]*)\s+(global_[A-Za-z0-9_]+|__hex_global_[A-Za-z0-9_]+_backing)\s*=\s*0\s*;|static\s+([A-Za-z_][A-Za-z0-9_]*)\s+(global_[A-Za-z0-9_]+)\s*=\s*\(\s*uint64\s*\)\s*\(\s*uintptr_t\s*\)\s*&\s*(__hex_global_[A-Za-z0-9_]+_backing)\s*;|static\s+([A-Za-z_][A-Za-z0-9_]*)\s+(global_[A-Za-z0-9_]+)\s*=\s*(?:0|0x[0-9a-fA-F]+ULL|\(\s*uint64\s*\)\s*\(\s*uintptr_t\s*\)\s*"(?:[^"\\]|\\.)*"|\(\s*uint128\s*\)\s*0x[0-9a-fA-F]+ULL|\(\s*\(\s*\(\s*uint128\s*\)\s*0x[0-9a-fA-F]+ULL\s*<<\s*64\s*\)\s*\|\s*\(\s*uint128\s*\)\s*0x[0-9a-fA-F]+ULL\s*\))\s*;)$/.exec(trimmed);
   if (!match) return false;
@@ -1095,7 +1128,7 @@ function declaredNamesFromLines(lines) {
     const cleanedRaw = declarationBearingSource(item?.text ?? '');
     if (item?.kind === 'decl') {
       if (braceDepth <= 1) {
-        const defineGlobal = /^\s*#define\s+(global_[A-Za-z0-9_]+)\s+\(\s*(?:\*\s*\(\s*uint128\s*\*\s*\)\s*&\s*)?__hex_global_[A-Za-z0-9_]+_buf\s*\[\s*0\s*\]\s*\)\s*$/.exec(String(item?.text ?? ''));
+        const defineGlobal = /^\s*#define\s+(global_[A-Za-z0-9_]+)\s+(?:\(\s*(?:\*\s*\(\s*uint128\s*\*\s*\)\s*&\s*)?__hex_global_[A-Za-z0-9_]+_buf\s*\[\s*0\s*\]\s*\)|__hex_global_[A-Za-z0-9_]+_buf)\s*$/.exec(String(item?.text ?? ''));
         if (defineGlobal) declared.add(defineGlobal[1]);
         extractDeclaredNamesFromDeclText(cleanedRaw, declared);
       }
@@ -3879,12 +3912,12 @@ export function createGlobalDataResolver(result, options) {
       const target = relativeRelocs.get(addr);
       const str = resolveCStringAt(target);
       if (str !== null) {
-        return { expr: `(uint64)(uintptr_t)${formatCStringLiteral(str)}`, isPointer: true, isNonZero: true };
+        return { expr: `(uintptr_t)${formatCStringLiteral(str)}`, isPointer: true, isNonZero: true };
       }
     }
     if (indirectStringRefs.has(addr)) {
       const str = indirectStringRefs.get(addr);
-      return { expr: `(uint64)(uintptr_t)${formatCStringLiteral(str)}`, isPointer: true, isNonZero: true };
+      return { expr: `(uintptr_t)${formatCStringLiteral(str)}`, isPointer: true, isNonZero: true };
     }
     const read = readBytesAt(addr, 8);
     if (!read || read.bytes.length < 4) return null;
@@ -4700,7 +4733,7 @@ export function closeFunctionOutput(result, options = {}) {
               row: null, addr: null, note: null, source: entrySource,
             },
             {
-              kind: 'decl', indent: 0, text: `static uint64 ${entry.name} = (uint64)(uintptr_t)&${backingName};`,
+              kind: 'decl', indent: 0, text: `static uint64 ${entry.name} = (uintptr_t)&${backingName};`,
               row: null, addr: null, note: null, source: entrySource,
             },
           );
@@ -5065,13 +5098,74 @@ export function closeFunctionOutput(result, options = {}) {
 
   const prelude = fixedWidthPreludeLines(render(withPostFixedPrelude), existingTypes)
     .map((item) => ({ ...item, source: entrySource }));
-  if (!allBodyDeclarations.length && !postFixedPrelude.length && !prelude.length && !stdlibIncludePrelude.length && !bodyChanged) return result;
+  const pruneUnusedHexInlineHelpers = (arr) => {
+    const helperRe = /^static inline (?:__HEX_UNUSED\s+)?(?:float|double|uint128|uint32_t|uint64_t|int32_t|int64_t|uint64|int)\s+(__hex_[A-Za-z0-9_]+)\s*\(/;
+    let hasHexHelper = false;
+    for (let i = 0; i < arr.length; i += 1) {
+      if (helperRe.test(String(arr[i]?.text ?? '').trim())) { hasHexHelper = true; break; }
+    }
+    if (!hasHexHelper) return { lines: arr, changed: false };
+    const expanded = [];
+    let modified = false;
+    for (let i = 0; i < arr.length; i += 1) {
+      const item = arr[i];
+      const txt = String(item?.text ?? '');
+      if (txt.includes('} static inline ') && helperRe.test(txt.trim())) {
+        const parts = txt.split(/\}\s+(?=static inline (?:__HEX_UNUSED\s+)?(?:float|double|uint128|uint32_t|uint64_t|int32_t|int64_t|uint64|int)\s+__hex_)/);
+        for (let pi = 0; pi < parts.length; pi += 1) {
+          expanded.push({ ...item, text: pi + 1 < parts.length ? `${parts[pi]}}` : parts[pi] });
+        }
+        modified = true;
+      } else {
+        expanded.push(item);
+      }
+    }
+    const nonHelperParts = [];
+    const helperNames = new Array(expanded.length).fill(null);
+    for (let i = 0; i < expanded.length; i += 1) {
+      const t = String(expanded[i]?.text ?? '').trim();
+      const m = helperRe.exec(t);
+      if (m) helperNames[i] = m[1];
+      else nonHelperParts.push(t);
+    }
+    const refText = nonHelperParts.join('\n').replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ');
+    const seen = new Set();
+    const out = [];
+    for (let i = 0; i < expanded.length; i += 1) {
+      const fnName = helperNames[i];
+      if (!fnName) { out.push(expanded[i]); continue; }
+      if (seen.has(fnName) || !new RegExp(`\\b${fnName}\\b`).test(refText)) {
+        modified = true;
+        continue;
+      }
+      seen.add(fnName);
+      const curTxt = String(expanded[i]?.text ?? '');
+      const cleanTxt = curTxt.replace(/\bfor\s*\(\s*int\s+([A-Za-z_][A-Za-z0-9_]*)\s*=/g, 'int $1; for ($1 =');
+      if (cleanTxt !== curTxt) {
+        out.push({ ...expanded[i], text: cleanTxt });
+        modified = true;
+      } else {
+        out.push(expanded[i]);
+      }
+    }
+    return { lines: out, changed: modified };
+  };
+
+  if (!allBodyDeclarations.length && !postFixedPrelude.length && !prelude.length && !stdlibIncludePrelude.length && !bodyChanged) {
+    const prunedOnly = pruneUnusedHexInlineHelpers(withPostFixedPrelude);
+    if (!prunedOnly.changed) return result;
+    result.lines = prunedOnly.lines;
+    result.pseudocode = render(prunedOnly.lines);
+    if (typeof options.onLinesChanged === 'function') options.onLinesChanged(result);
+    return result;
+  }
 
   const next = [...withPostFixedPrelude];
   const leadingPrelude = [...stdlibIncludePrelude, ...prelude];
   if (leadingPrelude.length) next.splice(sigIndex, 0, ...leadingPrelude);
-  result.lines = next;
-  result.pseudocode = render(next);
+  const pruned = pruneUnusedHexInlineHelpers(next);
+  result.lines = pruned.lines;
+  result.pseudocode = render(pruned.lines);
   if (typeof options.onLinesChanged === 'function') options.onLinesChanged(result);
   return result;
 }

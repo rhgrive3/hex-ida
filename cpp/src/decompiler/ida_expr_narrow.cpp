@@ -500,7 +500,598 @@ bool TidyCtx::init_and_parse() {
   return !arena.oom;
 }
 
+static bool node_contains_id(const AstPool& pool, uint32_t nid, Str name, uint32_t depth = 0u) {
+  if (nid == kNoNode || depth > kMaxDepth) return false;
+  const ExprNode& n = pool.nodes[nid];
+  if (n.kind == NK_ID) return n.text.eq(name);
+  switch (n.kind) {
+    case NK_UN:
+    case NK_POST:
+    case NK_CAST:
+    case NK_MEM:
+      return node_contains_id(pool, n.a, name, depth + 1u);
+    case NK_BIN:
+    case NK_ASG:
+    case NK_IDX:
+      return node_contains_id(pool, n.a, name, depth + 1u) ||
+             node_contains_id(pool, n.b, name, depth + 1u);
+    case NK_TERN:
+      return node_contains_id(pool, n.a, name, depth + 1u) ||
+             node_contains_id(pool, n.b, name, depth + 1u) ||
+             node_contains_id(pool, n.c, name, depth + 1u);
+    case NK_CALL:
+      if (node_contains_id(pool, n.a, name, depth + 1u)) return true;
+      for (uint32_t k = 0u; k < n.c; ++k) {
+        if (node_contains_id(pool, pool.call_args[n.b + k], name, depth + 1u)) return true;
+      }
+      return false;
+    default:
+      return false;
+  }
+}
+
+static void rename_id_in_node(AstPool& pool, uint32_t nid, Str old_name, Str new_name, uint32_t depth = 0u) {
+  if (nid == kNoNode || depth > kMaxDepth) return;
+  ExprNode& n = pool.nodes[nid];
+  if (n.kind == NK_ID) {
+    if (n.text.eq(old_name)) n.text = new_name;
+    return;
+  }
+  switch (n.kind) {
+    case NK_UN:
+    case NK_POST:
+    case NK_CAST:
+    case NK_MEM:
+      rename_id_in_node(pool, n.a, old_name, new_name, depth + 1u);
+      break;
+    case NK_BIN:
+    case NK_ASG:
+    case NK_IDX:
+      rename_id_in_node(pool, n.a, old_name, new_name, depth + 1u);
+      rename_id_in_node(pool, n.b, old_name, new_name, depth + 1u);
+      break;
+    case NK_TERN:
+      rename_id_in_node(pool, n.a, old_name, new_name, depth + 1u);
+      rename_id_in_node(pool, n.b, old_name, new_name, depth + 1u);
+      rename_id_in_node(pool, n.c, old_name, new_name, depth + 1u);
+      break;
+    case NK_CALL:
+      rename_id_in_node(pool, n.a, old_name, new_name, depth + 1u);
+      for (uint32_t k = 0u; k < n.c; ++k) {
+        rename_id_in_node(pool, pool.call_args[n.b + k], old_name, new_name, depth + 1u);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+static bool code_has_ident_word(Str code, Str name) {
+  if (name.empty() || code.n < name.n) return false;
+  for (uint32_t i = 0u; i + name.n <= code.n; ++i) {
+    if (code.p[i] == name.p[0] && bytes_eq(code.p + i, name.p, name.n)) {
+      bool lb = (i == 0u || !is_word(code.p[i - 1u]));
+      bool rb = (i + name.n == code.n || !is_word(code.p[i + name.n]));
+      if (lb && rb) return true;
+    }
+  }
+  return false;
+}
+
+static bool is_unstructured_rec(Str rc) {
+  if (rc.empty()) return false;
+  if (rc.starts_with_c("goto") && (rc.n == 4u || !is_word(rc.p[4]))) return true;
+  if (rc.p[rc.n - 1u] == ':' && is_ident_start(rc.p[0])) {
+    bool all_id = true;
+    for (uint32_t k = 1u; k + 1u < rc.n; ++k) {
+      if (!is_word(rc.p[k])) { all_id = false; break; }
+    }
+    if (all_id && !rc.eq_c("default:")) return true;
+  }
+  return false;
+}
+
+static bool has_segment_ctrl_jump(Str rc) {
+  if (rc.empty()) return false;
+  if (rc.p[rc.n - 1u] == ':') return true;
+  if (code_has_ident_word(rc, Str{"case", 4u}) ||
+      code_has_ident_word(rc, Str{"default", 7u}) ||
+      code_has_ident_word(rc, Str{"switch", 6u}) ||
+      code_has_ident_word(rc, Str{"break", 5u}) ||
+      code_has_ident_word(rc, Str{"continue", 8u}) ||
+      code_has_ident_word(rc, Str{"goto", 4u})) {
+    return true;
+  }
+  return false;
+}
+
+static bool is_braceless_ctrl_header(Str rc) {
+  if (rc.empty()) return false;
+  char last = rc.p[rc.n - 1u];
+  if (last == '{' || last == ';') return false;
+  if (rc.starts_with_c("if") && (rc.n == 2u || !is_word(rc.p[2]))) return true;
+  if (rc.starts_with_c("else") && (rc.n == 4u || !is_word(rc.p[4]))) return true;
+  if (rc.starts_with_c("while") && (rc.n == 5u || !is_word(rc.p[5]))) return true;
+  if (rc.starts_with_c("for") && (rc.n == 3u || !is_word(rc.p[3]))) return true;
+  if (rc.starts_with_c("do") && (rc.n == 2u || !is_word(rc.p[2]))) return true;
+  if (rc.p[0] == '}' && rc.n > 1u) {
+    Str after = rc.slice(1u, rc.n).trim();
+    if (after.starts_with_c("else") && (after.n == 4u || !is_word(after.p[4]))) return true;
+  }
+  return false;
+}
+
+static Str make_split_var_name(VolatileArena& arena, Str base, uint32_t idx) {
+  StrBuf sb;
+  sb.push_str(arena, base);
+  sb.push_c(arena, "_w");
+  char num[16];
+  uint32_t nl = 0u;
+  uint32_t v = idx;
+  do { num[nl++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v > 0u);
+  for (uint32_t k = nl; k > 0u; --k) sb.push_ch(arena, num[k - 1u]);
+  return sb.view();
+}
+
 void TidyCtx::run_narrowing_passes() {
+  // ── Pass 0: width-based live-range splitting for reused uint64 locals ──
+  // Split independent top-level (brace-depth 0, unstructured-free) reassignments
+  // of non-address-taken uint64 locals whose subsequent uses in the live range
+  // are strictly 32-bit-only into fresh `uint32_t`/`int32_t` locals (`v_w1`, ...).
+  {
+    bool has_unstruct = false;
+    uint8_t top_indent = 255u;
+    for (uint32_t ri = 0u; ri < rec_count; ++ri) {
+      if ((rec_flags[ri] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
+      if (rec_indent[ri] < top_indent) top_indent = rec_indent[ri];
+      if (is_unstructured_rec(rec_code[ri].trim())) { has_unstruct = true; break; }
+    }
+    if (!has_unstruct && rec_count > 0u && top_indent < 255u) {
+      int32_t* rec_depth = arena.alloc_n<int32_t>(rec_count);
+      uint8_t* prev_braceless = arena.alloc_zero<uint8_t>(rec_count);
+      if (rec_depth && prev_braceless) {
+        int32_t depth = 0;
+        bool depth_ok = true;
+        bool prev_bc = false;
+        for (uint32_t ri = 0u; ri < rec_count; ++ri) {
+          rec_depth[ri] = depth;
+          if ((rec_flags[ri] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
+          Str rc = rec_code[ri].trim();
+          if (rc.n > 0u && rc.p[0] == '}') {
+            --depth;
+            if (depth < 0) { depth_ok = false; break; }
+          }
+          rec_depth[ri] = depth;
+          prev_braceless[ri] = prev_bc ? 1u : 0u;
+          prev_bc = is_braceless_ctrl_header(rc);
+          if (rc.n > 0u && rc.p[rc.n - 1u] == '{') ++depth;
+        }
+        if (depth_ok && depth == 0) {
+          auto is_redef_of = [&](uint32_t ri, Str vname, uint32_t* out_rhs, bool* out_is_for) -> bool {
+            if (ri >= rec_count || rec_depth[ri] != 0 || rec_indent[ri] != top_indent || prev_braceless[ri]) return false;
+            int32_t iidx = item_idx_of_rec[ri];
+            if (iidx < 0) return false;
+            const Stmt& st = items[static_cast<uint32_t>(iidx)].st;
+            uint32_t asg_id = kNoNode;
+            bool is_for = false;
+            if (st.kind == SK_EXPR && st.e != kNoNode) {
+              asg_id = st.e;
+            } else if (st.kind == SK_FOR && st.e != kNoNode) {
+              bool braced_for = rec_code[ri].trim().ends_with_c("{");
+              if (!braced_for) {
+                for (uint32_t nk = ri + 1u; nk < rec_count; ++nk) {
+                  if ((rec_flags[nk] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
+                  if (rec_code[nk].trim().eq_c("{")) braced_for = true;
+                  break;
+                }
+              }
+              if (!braced_for) return false;
+              asg_id = st.e;
+              is_for = true;
+            } else {
+              return false;
+            }
+            const ExprNode& en = pool.nodes[asg_id];
+            if (!(en.kind == NK_ASG && en.text.eq_c("=") && pool.nodes[en.a].kind == NK_ID &&
+                  pool.nodes[en.a].text.eq(vname))) return false;
+            if (node_contains_id(pool, en.b, vname)) return false;
+            if (out_rhs) *out_rhs = en.b;
+            if (out_is_for) *out_is_for = is_for;
+            return true;
+          };
+
+          auto name_in_use = [&](Str cand) -> bool {
+            if (find_var(cand) >= 0 || find_array(cand) >= 0) return true;
+            if (args && args->globals) {
+              for (uint32_t gi = 0u; gi < args->global_count; ++gi) {
+                Str gn{text_buf.p + args->globals[gi].key_off, args->globals[gi].key_len};
+                if (gn.eq(cand)) return true;
+              }
+            }
+            for (uint32_t ri = 0u; ri < rec_count; ++ri) {
+              if ((rec_flags[ri] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
+              if (code_has_ident_word(rec_code[ri], cand)) return true;
+            }
+            return false;
+          };
+
+          const uint32_t orig_vlen = vars.len;
+          bool any_split = false;
+          for (uint32_t vid = 0u; vid < orig_vlen; ++vid) {
+            const VarInfo v = vars[vid];
+            if (v.param || opaque.has(vid) || addr_taken.has(vid)) continue;
+            if (!(is_int(v.type) && v.type.w == 64u && !v.type.s)) continue;
+            if (is_sp_or_dunder(v.name) || use_head[vid] == kNoNode) continue;
+            if (v.rec_idx >= 0 && static_cast<uint32_t>(v.rec_idx) < rec_count) {
+              Str dcode = rec_code[static_cast<uint32_t>(v.rec_idx)];
+              if (code_has_ident_word(dcode, Str{"static", 6u}) ||
+                  code_has_ident_word(dcode, Str{"volatile", 8u})) continue;
+            }
+
+            uint32_t split_seq = 1u;
+            uint32_t ri = 0u;
+            while (ri < rec_count) {
+              uint32_t rhs_node = kNoNode;
+              bool is_for_redef = false;
+              if (!is_redef_of(ri, v.name, &rhs_node, &is_for_redef)) { ++ri; continue; }
+              if (v.rec_idx < 0 || static_cast<uint32_t>(v.rec_idx) >= rec_count) { ++ri; continue; }
+              const int32_t depth0 = rec_depth[ri];
+
+              // Require `v` to be genuinely reused (has at least one use before `ri`,
+              // or non-zero initializer on decl)
+              bool has_prior_use = (v.has_init && !is_zero_lit(v.init_str));
+              if (!has_prior_use) {
+                for (uint32_t ui = use_head[vid]; ui != kNoNode; ui = use_next[ui]) {
+                  if (items[all_uses[ui].item_idx].rec_idx < ri) { has_prior_use = true; break; }
+                }
+              }
+              if (!has_prior_use) { ++ri; continue; }
+
+              // For SK_FOR at depth0, first locate the loop's closing `}` at depth0.
+              uint32_t scan_start = ri + 1u;
+              if (is_for_redef) {
+                uint32_t body_start = ri + 1u;
+                if (!rec_code[ri].trim().ends_with_c("{")) {
+                  while (body_start < rec_count &&
+                         (rec_flags[body_start] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) {
+                    ++body_start;
+                  }
+                  if (body_start < rec_count && rec_code[body_start].trim().eq_c("{")) ++body_start;
+                }
+                bool found_for_close = false;
+                for (uint32_t k = body_start; k < rec_count; ++k) {
+                  if ((rec_flags[k] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
+                  if (rec_depth[k] == depth0 && rec_code[k].trim().starts_with_c("}")) {
+                    scan_start = k + 1u;
+                    found_for_close = true;
+                    break;
+                  }
+                  if (rec_depth[k] < depth0) break;
+                }
+                if (!found_for_close) { ++ri; continue; }
+              }
+
+              // Find end of this live range at (depth0 == 0, indent0 == top_indent):
+              // next unconditional redef of `v` or `return`, or end of function.
+              const uint8_t indent0 = rec_indent[ri];
+              uint32_t end_ri = rec_count - 1u;
+              bool found_end = (depth0 == 0);
+              for (uint32_t k = scan_start; k < rec_count; ++k) {
+                if ((rec_flags[k] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
+                if (rec_depth[k] < depth0) {
+                  found_end = false;
+                  break;
+                }
+                if (rec_depth[k] == depth0 && rec_indent[k] == indent0 && !prev_braceless[k]) {
+                  if (is_redef_of(k, v.name, nullptr, nullptr)) {
+                    end_ri = k - 1u;
+                    found_end = true;
+                    break;
+                  }
+                  if (item_idx_of_rec[k] >= 0 && items[static_cast<uint32_t>(item_idx_of_rec[k])].st.kind == SK_RETURN) {
+                    end_ri = k;
+                    found_end = true;
+                    break;
+                  }
+                }
+              }
+              if (!found_end || end_ri < ri) { ++ri; continue; }
+
+              // Reject if any control-flow jump/label or unparsed record mentioning `v.name` exists in [ri, end_ri]
+              bool range_ok = true;
+              for (uint32_t k = ri; k <= end_ri; ++k) {
+                if ((rec_flags[k] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
+                if (k < end_ri && rec_depth[k] < depth0) { range_ok = false; break; }
+                if (has_segment_ctrl_jump(rec_code[k].trim())) {
+                  range_ok = false;
+                  break;
+                }
+                if (k > ri && item_idx_of_rec[k] < 0 && code_has_ident_word(rec_code[k], v.name)) {
+                  range_ok = false;
+                  break;
+                }
+              }
+              if (!range_ok) { ri = end_ri + 1u; continue; }
+
+              // Verify all uses of `v` in (ri, end_ri] are strictly 32-bit-only
+              uint32_t reads_in_range = 0u;
+              uint32_t cast32_reads = 0u;
+              uint32_t signed_reads = 0u;
+              uint32_t unsigned_reads = 0u;
+              bool has_ub_op = false;
+              for (uint32_t ui = use_head[vid]; ui != kNoNode && range_ok; ui = use_next[ui]) {
+                const UseEntry& u = all_uses[ui];
+                uint32_t uri = items[u.item_idx].rec_idx;
+                if (uri < ri || uri > end_ri) continue;
+                if (uri == ri && (!is_for_redef || u.part == 1u)) continue;
+                const uint32_t* p = path_nodes.data + u.path_off;
+                if (is_lhs(p, u.path_len)) {
+                  if (u.path_len != 2u) { range_ok = false; break; }
+                  const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
+                  if (parent.kind == NK_ASG && parent.text.eq_c("=")) continue;
+                  if (parent.kind == NK_ASG &&
+                      (is_compound_mod_op(parent.text) || parent.text.eq_c("<<="))) {
+                    has_ub_op = true;
+                    continue;
+                  }
+                  if ((parent.kind == NK_UN || parent.kind == NK_POST) &&
+                      (parent.text.eq_c("++") || parent.text.eq_c("--"))) {
+                    has_ub_op = true;
+                    continue;
+                  }
+                  range_ok = false;
+                  break;
+                }
+                ++reads_in_range;
+                if (u.path_len < 2u) {
+                  const Stmt& ust = items[u.item_idx].st;
+                  if ((ust.kind == SK_RETURN || ust.kind == SK_CASE_RETURN) &&
+                      is_int(ret_type) && ret_type.w <= 32u) continue;
+                  if (ust.kind == SK_DECL && items[u.item_idx].decl_vid >= 0) {
+                    Type dt = vars[static_cast<uint32_t>(items[u.item_idx].decl_vid)].live_type;
+                    if (is_int(dt) && dt.w <= 32u) continue;
+                  }
+                  range_ok = false;
+                  break;
+                }
+                const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
+                uint32_t cid = p[u.path_len - 1u];
+                if (parent.kind == NK_CAST) {
+                  Type ct = parse_type_arena(arena, parent.text);
+                  if (is_int(ct) && ct.w <= 32u) {
+                    ++cast32_reads;
+                    if (ct.w == 32u && ct.s) ++signed_reads;
+                    if (ct.w == 32u && !ct.s) ++unsigned_reads;
+                    continue;
+                  }
+                  range_ok = false;
+                  break;
+                }
+                if (parent.kind == NK_ASG && parent.b == cid && parent.text.eq_c("=")) {
+                  Type lt = type_of(parent.a, nullptr);
+                  if (is_int(lt) && lt.w <= 32u) continue;
+                }
+                if (parent.kind == NK_BIN && is_modular_bin_op(parent.text)) {
+                  bool under_cast32 = false;
+                  for (uint32_t pi2 = u.path_len - 2u; pi2 > 0u; --pi2) {
+                    const ExprNode& anc = pool.nodes[p[pi2 - 1u]];
+                    if (anc.kind == NK_CAST) {
+                      Type ct = parse_type_arena(arena, anc.text);
+                      if (is_int(ct) && ct.w <= 32u) {
+                        under_cast32 = true;
+                        ++cast32_reads;
+                        if (ct.w == 32u && ct.s) ++signed_reads;
+                        if (ct.w == 32u && !ct.s) ++unsigned_reads;
+                        has_ub_op = true;
+                      }
+                      break;
+                    }
+                    if (!(anc.kind == NK_BIN && is_modular_bin_op(anc.text))) break;
+                  }
+                  if (under_cast32) continue;
+                }
+                range_ok = false;
+                break;
+              }
+
+              if (!range_ok || reads_in_range == 0u || cast32_reads == 0u) {
+                ri = end_ri + 1u;
+                continue;
+              }
+              // Pre-verify every affected item in (ri, end_ri] can be reprinted cleanly
+              bool can_reprint = true;
+              for (uint32_t k = (is_for_redef ? ri : ri + 1u); k <= end_ri && can_reprint; ++k) {
+                int32_t ki = item_idx_of_rec[k];
+                if (ki < 0) continue;
+                const StmtItem& kit = items[static_cast<uint32_t>(ki)];
+                const Stmt& kst = kit.st;
+                bool touched = (kst.kind == SK_FOR)
+                    ? (node_contains_id(pool, kst.e, v.name) || node_contains_id(pool, kst.b, v.name) || node_contains_id(pool, kst.c, v.name))
+                    : node_contains_id(pool, kst.e, v.name);
+                if (!touched) continue;
+                if (kst.kind == SK_DECL) {
+                  if (kit.decl_vid < 0 || rec_code[k].find_char('=') < 0) can_reprint = false;
+                } else {
+                  StrBuf chk_sb;
+                  if (!print_statement(pool, kst, chk_sb) || chk_sb.view().empty()) can_reprint = false;
+                }
+              }
+              if (!can_reprint) { ri = end_ri + 1u; continue; }
+
+              // Choose fresh non-colliding name `v_w1`, `v_w2`, ...
+              Str new_name{nullptr, 0u};
+              while (split_seq <= 16u) {
+                Str cand = make_split_var_name(arena, v.name, split_seq++);
+                if (!name_in_use(cand)) { new_name = cand; break; }
+              }
+              if (new_name.empty()) { ri = end_ri + 1u; continue; }
+
+              const bool use_signed = (signed_reads > 0u && unsigned_reads == 0u && !has_ub_op);
+              const Type split_t = use_signed ? kI32 : kU32;
+              const char* t_cstr = use_signed ? (reexecutable ? "int32_t" : "int")
+                                              : (reexecutable ? "uint32_t" : "unsigned int");
+              Str rhs_str = print_expr_str(pool, rhs_node);
+              if (rhs_str.empty()) { ri = end_ri + 1u; continue; }
+
+              // Hoist `<type> <new_name>;` right after `v`'s decl at `v.rec_idx`,
+              // and rewrite `recs[ri]` in place as `v_wN = rhs;` or `for ( v_wN = rhs; ... )`.
+              uint32_t v_ridx = static_cast<uint32_t>(v.rec_idx);
+              StrBuf hsb;
+              hsb.push_str(arena, rec_code[v_ridx]);
+              hsb.push_ch(arena, '\n');
+              for (uint32_t sp_i = 0u; sp_i < static_cast<uint32_t>(rec_indent[v_ridx]) * 4u; ++sp_i) {
+                hsb.push_ch(arena, ' ');
+              }
+              hsb.push_c(arena, t_cstr);
+              hsb.push_ch(arena, ' ');
+              hsb.push_str(arena, new_name);
+              hsb.push_ch(arena, ';');
+              if (arena.oom) return;
+              rec_code[v_ridx] = hsb.view();
+              rec_dirty[v_ridx] |= HEX_EXPR_EF_CODE;
+
+              VarInfo nv;
+              nv.name = new_name;
+              nv.type = split_t;
+              nv.live_type = split_t;
+              nv.param = false;
+              nv.rec_idx = -1;
+              nv.init_str = Str{nullptr, 0u};
+              nv.has_init = false;
+              nv.narrowed_mode = NM_NONE;
+              nv.decl_item_idx = -1;
+              if (!vars.push(arena, nv)) return;
+
+              StmtItem& start_it = items[static_cast<uint32_t>(item_idx_of_rec[ri])];
+              if (is_for_redef) {
+                if (start_it.st.e != kNoNode) rename_id_in_node(pool, start_it.st.e, v.name, new_name);
+                if (start_it.st.b != kNoNode) rename_id_in_node(pool, start_it.st.b, v.name, new_name);
+                if (start_it.st.c != kNoNode) rename_id_in_node(pool, start_it.st.c, v.name, new_name);
+                StrBuf fsb;
+                if (print_statement(pool, start_it.st, fsb)) {
+                  rec_code[ri] = fsb.view();
+                  rec_dirty[ri] |= HEX_EXPR_EF_CODE;
+                  ++changed;
+                }
+              } else {
+                rename_id_in_node(pool, start_it.st.e, v.name, new_name);
+                StrBuf dsb;
+                dsb.push_str(arena, new_name);
+                dsb.push_c(arena, " = ");
+                dsb.push_str(arena, rhs_str);
+                dsb.push_ch(arena, ';');
+                if (arena.oom) return;
+                rec_code[ri] = dsb.view();
+                rec_dirty[ri] |= HEX_EXPR_EF_CODE;
+                ++changed;
+              }
+
+              // Rename `v.name` -> `new_name` in all items in (ri, end_ri] and sync rec_code[k]
+              for (uint32_t k = ri + 1u; k <= end_ri; ++k) {
+                int32_t ki = item_idx_of_rec[k];
+                if (ki < 0) continue;
+                StmtItem& kit = items[static_cast<uint32_t>(ki)];
+                Stmt& kst = kit.st;
+                bool touched = false;
+                if (kst.kind == SK_FOR) {
+                  if (kst.e != kNoNode && node_contains_id(pool, kst.e, v.name)) { rename_id_in_node(pool, kst.e, v.name, new_name); touched = true; }
+                  if (kst.b != kNoNode && node_contains_id(pool, kst.b, v.name)) { rename_id_in_node(pool, kst.b, v.name, new_name); touched = true; }
+                  if (kst.c != kNoNode && node_contains_id(pool, kst.c, v.name)) { rename_id_in_node(pool, kst.c, v.name, new_name); touched = true; }
+                } else if (kst.e != kNoNode && node_contains_id(pool, kst.e, v.name)) {
+                  rename_id_in_node(pool, kst.e, v.name, new_name);
+                  touched = true;
+                }
+                if (!touched) continue;
+                if (kst.kind == SK_DECL && kit.decl_vid >= 0) {
+                  Str pr = print_expr_str(pool, kst.e);
+                  int32_t eq = rec_code[k].find_char('=');
+                  if (!pr.empty() && eq >= 0) {
+                    StrBuf rsb;
+                    rsb.push_str(arena, rec_code[k].slice(0u, static_cast<uint32_t>(eq)));
+                    rsb.push_c(arena, "= ");
+                    rsb.push_str(arena, pr);
+                    rsb.push_ch(arena, ';');
+                    if (arena.oom) return;
+                    rec_code[k] = rsb.view();
+                    rec_dirty[k] |= HEX_EXPR_EF_CODE;
+                    vars[static_cast<uint32_t>(kit.decl_vid)].init_str = pr;
+                    ++changed;
+                  }
+                } else {
+                  StrBuf rsb;
+                  if (print_statement(pool, kst, rsb)) {
+                    Str txt = rsb.view();
+                    if (!txt.empty() && !txt.eq(rec_code[k])) {
+                      rec_code[k] = txt;
+                      rec_dirty[k] |= HEX_EXPR_EF_CODE;
+                      ++changed;
+                    }
+                  }
+                }
+              }
+
+              any_split = true;
+              ri = end_ri + 1u;
+            }
+          }
+
+          if (any_split) {
+            // Resize vid-indexed BitSets (shifting array bits to new vars.len) and rebuild use lists
+            const uint32_t new_vlen = vars.len;
+            BitSet new_opaque, new_opaque_ptr, new_addr_taken;
+            new_opaque.init(arena, new_vlen + arrays.len + 1u);
+            new_opaque_ptr.init(arena, new_vlen + arrays.len + 1u);
+            new_addr_taken.init(arena, new_vlen + 1u);
+            if (arena.oom) return;
+            for (uint32_t vi = 0u; vi < orig_vlen; ++vi) {
+              if (opaque.has(vi)) new_opaque.set(vi);
+              if (opaque_ptr.has(vi)) new_opaque_ptr.set(vi);
+              if (addr_taken.has(vi)) new_addr_taken.set(vi);
+            }
+            for (uint32_t ai = 0u; ai < arrays.len; ++ai) {
+              if (opaque.has(orig_vlen + ai)) new_opaque.set(new_vlen + ai);
+              if (opaque_ptr.has(orig_vlen + ai)) new_opaque_ptr.set(new_vlen + ai);
+            }
+            opaque = new_opaque;
+            opaque_ptr = new_opaque_ptr;
+            addr_taken = new_addr_taken;
+
+            all_uses.len = 0u;
+            path_nodes.len = 0u;
+            var_has_non_lhs = arena.alloc_zero<uint8_t>(new_vlen ? new_vlen : 1u);
+            use_head = arena.alloc_n<uint32_t>(new_vlen ? new_vlen : 1u);
+            if (arena.oom) return;
+            for (uint32_t vi = 0u; vi < new_vlen; ++vi) use_head[vi] = kNoNode;
+            uint32_t pstack[kMaxDepth];
+            for (uint32_t ii = 0u; ii < items.len; ++ii) {
+              const Stmt& st = items[ii].st;
+              if (st.kind == SK_FOR) {
+                if (st.e != kNoNode) walk_uses(*this, st.e, ii, 1u, pstack, 0u);
+                if (st.b != kNoNode) walk_uses(*this, st.b, ii, 2u, pstack, 0u);
+                if (st.c != kNoNode) walk_uses(*this, st.c, ii, 3u, pstack, 0u);
+              } else if (st.e != kNoNode) {
+                walk_uses(*this, st.e, ii, 0u, pstack, 0u);
+              }
+            }
+            use_next = arena.alloc_n<uint32_t>(all_uses.len ? all_uses.len : 1u);
+            if (arena.oom) return;
+            for (int32_t ui = static_cast<int32_t>(all_uses.len) - 1; ui >= 0; --ui) {
+              const UseEntry& u = all_uses[static_cast<uint32_t>(ui)];
+              const ExprNode& leaf = pool.nodes[path_nodes[u.path_off + u.path_len - 1u]];
+              int32_t fvid = find_var(leaf.text);
+              if (fvid >= 0) {
+                use_next[ui] = use_head[fvid];
+                use_head[fvid] = static_cast<uint32_t>(ui);
+              } else {
+                use_next[ui] = kNoNode;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // ── Pass 1: tryNarrow ('fits' then 'low') + optimistic cycle fixpoint (L1028-1104) ──
   for (int outer_round = 0; outer_round < 2; ++outer_round) {
   bool low_narrowed_any = false;
@@ -664,6 +1255,190 @@ void TidyCtx::run_narrowing_passes() {
       signed_progressed = true;
     }
   }
+  }
+
+  // ── Pass 1a-read32: uint64 locals whose reads are strictly 32-bit casts / 32-bit sinks
+  //    or modular 32-bit self-updates (`v += rhs`, `++v`, `v = (uint32_t)(v - rhs)`, etc.) ──
+  for (int r32_round = 0; r32_round < 3; ++r32_round) {
+    bool r32_progressed = false;
+    for (uint32_t vid = 0u; vid < vars.len; ++vid) {
+      const VarInfo& v = vars[vid];
+      if (v.narrowed_mode != NM_NONE || v.param || opaque.has(vid) || opaque_ptr.has(vid) || addr_taken.has(vid)) continue;
+      if (!(is_int(v.type) && v.type.w == 64u && !v.type.s)) continue;
+      if (is_sp_or_dunder(v.name) || use_head[vid] == kNoNode) continue;
+      if (v.rec_idx >= 0 && static_cast<uint32_t>(v.rec_idx) < rec_count) {
+        Str dcode = rec_code[static_cast<uint32_t>(v.rec_idx)];
+        if (code_has_ident_word(dcode, Str{"static", 6u}) ||
+            code_has_ident_word(dcode, Str{"volatile", 8u})) continue;
+      }
+
+      bool ok = true;
+      uint32_t reads = 0u;
+      uint32_t cast32_reads = 0u;
+      uint32_t signed_reads = 0u;
+      uint32_t unsigned_reads = 0u;
+      bool has_modular_op = false;
+      for (uint32_t ui = use_head[vid]; ui != kNoNode && ok; ui = use_next[ui]) {
+        const UseEntry& u = all_uses[ui];
+        const uint32_t* p = path_nodes.data + u.path_off;
+        if (is_lhs(p, u.path_len)) {
+          if (u.path_len != 2u) { ok = false; break; }
+          const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
+          if (parent.kind == NK_ASG && parent.text.eq_c("=")) continue;
+          if (parent.kind == NK_ASG && is_compound_mod_op(parent.text)) {
+            if (!is_int(type_of(parent.b, nullptr))) { ok = false; break; }
+            has_modular_op = true;
+            continue;
+          }
+          if (parent.kind == NK_ASG && parent.text.eq_c("<<=")) {
+            if (pool.nodes[parent.b].kind == NK_NUM) {
+              NumVal sv = parse_num_val(pool.nodes[parent.b].text);
+              if (sv.valid && !sv.overflow_u64 && sv.val < 32ULL) {
+                has_modular_op = true;
+                continue;
+              }
+            }
+            ok = false;
+            break;
+          }
+          if ((parent.kind == NK_UN || parent.kind == NK_POST) &&
+              (parent.text.eq_c("++") || parent.text.eq_c("--"))) {
+            has_modular_op = true;
+            continue;
+          }
+          ok = false;
+          break;
+        }
+        ++reads;
+        // Walk up through modular 32-bit operations until absorbed by a <=32-bit cast,
+        // <=32-bit sink assignment/return/decl, or top-level self-assignment to `v`.
+        bool read_ok = false;
+        for (uint32_t j = u.path_len - 1u; ; --j) {
+          if (j == 0u) {
+            const Stmt& ust = items[u.item_idx].st;
+            if ((ust.kind == SK_RETURN || ust.kind == SK_CASE_RETURN) &&
+                is_int(ret_type) && ret_type.w <= 32u) {
+              read_ok = true;
+            } else if (ust.kind == SK_DECL && items[u.item_idx].decl_vid >= 0) {
+              Type dt = vars[static_cast<uint32_t>(items[u.item_idx].decl_vid)].live_type;
+              if (is_int(dt) && dt.w <= 32u) read_ok = true;
+            }
+            break;
+          }
+          const ExprNode& parent = pool.nodes[p[j - 1u]];
+          uint32_t cid = p[j];
+          if (parent.kind == NK_CAST) {
+            Type ct = parse_type_arena(arena, parent.text);
+            if (is_int(ct) && ct.w <= 32u) {
+              ++cast32_reads;
+              if (j == u.path_len - 1u) {
+                if (ct.w == 32u && ct.s) ++signed_reads;
+                if (ct.w == 32u && !ct.s) ++unsigned_reads;
+              } else {
+                has_modular_op = true;
+              }
+              read_ok = true;
+            }
+            break;
+          }
+          if (parent.kind == NK_ASG && parent.b == cid &&
+              (parent.text.eq_c("=") || is_compound_mod_op(parent.text))) {
+            if (j - 1u == 0u) {
+              if (pool.nodes[parent.a].kind == NK_ID && pool.nodes[parent.a].text.eq(v.name)) {
+                has_modular_op = true;
+                read_ok = true;
+              } else {
+                Type lt = type_of(parent.a, nullptr);
+                if (is_int(lt) && lt.w <= 32u) {
+                  if (j < u.path_len - 1u || !parent.text.eq_c("=")) has_modular_op = true;
+                  read_ok = true;
+                }
+              }
+            }
+            break;
+          }
+          // Modular arithmetic ancestors whose low 32 bits depend only on operand low 32 bits
+          if (parent.kind == NK_BIN) {
+            Str op = parent.text;
+            if (op.eq_c("+") || op.eq_c("-") || op.eq_c("*") ||
+                op.eq_c("&") || op.eq_c("|") || op.eq_c("^")) {
+              uint32_t other = (parent.a == cid) ? parent.b : parent.a;
+              if (!is_int(type_of(p[j - 1u], nullptr)) || !is_int(type_of(other, nullptr))) break;
+              has_modular_op = true;
+              continue;
+            }
+            if (op.eq_c("<<") && parent.a == cid && pool.nodes[parent.b].kind == NK_NUM) {
+              NumVal sv = parse_num_val(pool.nodes[parent.b].text);
+              if (sv.valid && !sv.overflow_u64 && sv.val < 32ULL && is_int(type_of(p[j - 1u], nullptr))) {
+                has_modular_op = true;
+                continue;
+              }
+            }
+            break;
+          }
+          if (parent.kind == NK_UN &&
+              (parent.text.eq_c("-") || parent.text.eq_c("~") || parent.text.eq_c("+"))) {
+            if (!is_int(type_of(p[j - 1u], nullptr))) break;
+            has_modular_op = true;
+            continue;
+          }
+          if (parent.kind == NK_TERN && (parent.b == cid || parent.c == cid)) {
+            uint32_t other = (parent.b == cid) ? parent.c : parent.b;
+            if (!is_int(type_of(p[j - 1u], nullptr)) || !is_int(type_of(other, nullptr))) break;
+            continue;
+          }
+          break;
+        }
+        if (!read_ok) { ok = false; break; }
+      }
+      if (!ok || reads == 0u || cast32_reads == 0u) continue;
+
+      // Never narrow to signed int32_t when modular arithmetic is present (prevents C11 signed overflow UB)
+      bool use_signed = (!has_modular_op && signed_reads > 0u && unsigned_reads == 0u);
+      if (use_signed) {
+        EnvOverride chk_i32{static_cast<int32_t>(vid), kI32, nullptr, kUnknown};
+        if (v.has_init && !dead_init(vid)) {
+          if (v.decl_item_idx < 0 || !fits_signed32(items[static_cast<uint32_t>(v.decl_item_idx)].st.e, &chk_i32)) {
+            use_signed = false;
+          }
+        }
+        for (uint32_t ui = use_head[vid]; ui != kNoNode && use_signed; ui = use_next[ui]) {
+          const UseEntry& u = all_uses[ui];
+          const uint32_t* p = path_nodes.data + u.path_off;
+          if (is_lhs(p, u.path_len)) {
+            const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
+            if (!fits_signed32(parent.b, &chk_i32)) use_signed = false;
+          }
+        }
+      }
+      const Type target_t = use_signed ? kI32 : kU32;
+      const NarrowMode target_m = use_signed ? NM_FITS_SIGNED : NM_LOW;
+      EnvOverride after{static_cast<int32_t>(vid), target_t, nullptr, kUnknown};
+      bool safe_prev = true;
+      for (uint32_t pv = 0u; pv < vars.len && safe_prev; ++pv) {
+        if (vars[pv].narrowed_mode == NM_NONE) continue;
+        NarrowMode pm = vars[pv].narrowed_mode;
+        for (uint32_t ui = use_head[pv]; ui != kNoNode; ui = use_next[ui]) {
+          const UseEntry& u = all_uses[ui];
+          const uint32_t* p = path_nodes.data + u.path_off;
+          if (is_lhs(p, u.path_len)) {
+            if (pm == NM_FITS || pm == NM_FITS_SIGNED) {
+              const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
+              bool fits_ok = (parent.kind == NK_ASG && parent.text.eq_c("=") && u.path_len == 2u) &&
+                             (pm == NM_FITS ? fits32(parent.b, &after) : fits_signed32(parent.b, &after));
+              if (!fits_ok) { safe_prev = false; break; }
+            }
+          } else {
+            if (!read_safe(p, u.path_len, u.item_idx, nullptr, &after, pm)) { safe_prev = false; break; }
+          }
+        }
+      }
+      if (safe_prev) {
+        set_narrowed(vid, target_t, target_m);
+        r32_progressed = true;
+      }
+    }
+    if (!r32_progressed) break;
   }
 
   // ── Pass 1b: 3-round sign promotion (L1156-1320) ──
@@ -888,6 +1663,115 @@ void TidyCtx::run_narrowing_passes() {
       }
     }
     if (!promoted) break;
+  }
+
+  // Pass 1b-ubsafe: promote uint32_t locals used strictly in signed-cast /
+  // equality / copy / plain-assignment / switch / logical-test contexts with
+  // NO signed-overflow-UB operators (+, -, *, <<, unary -, ++, --) and
+  // NO unsigned-semantics-sensitive operators (unsigned rel, /, %, >>).
+  {
+    auto is_ubsafe_u32_read = [&](const uint32_t* p, uint32_t plen, uint32_t item_idx,
+                                  uint32_t& signed_reads) -> bool {
+      if (plen < 2u) {
+        const Stmt& st = items[item_idx].st;
+        if (st.kind == SK_IF || st.kind == SK_WHILE || st.kind == SK_DOWHILE ||
+            st.kind == SK_FOR || st.kind == SK_SWITCH || st.kind == SK_EXPR ||
+            st.kind == SK_CASE_EXPR) return true;
+        if (st.kind == SK_RETURN || st.kind == SK_CASE_RETURN) {
+          return is_int(ret_type) && ret_type.w <= 32u;
+        }
+        if (st.kind == SK_DECL && items[item_idx].decl_vid >= 0) {
+          Type dt = vars[static_cast<uint32_t>(items[item_idx].decl_vid)].live_type;
+          return is_int(dt) && dt.w <= 32u;
+        }
+        return false;
+      }
+      const ExprNode& parent = pool.nodes[p[plen - 2u]];
+      uint32_t cid = p[plen - 1u];
+      if (parent.kind == NK_CAST) {
+        Type ct = parse_type_arena(arena, parent.text);
+        if (is_int(ct) && ct.w <= 32u) {
+          if (ct.w == 32u && ct.s) ++signed_reads;
+          return true;
+        }
+        return false;
+      }
+      if (parent.kind == NK_ASG) {
+        if (parent.a == cid || !parent.text.eq_c("=")) return false;
+        Type lt = type_of(parent.a, nullptr);
+        return is_int(lt) && lt.w <= 32u;
+      }
+      if (parent.kind == NK_UN) {
+        return parent.text.eq_c("!");
+      }
+      if (parent.kind == NK_BIN) {
+        Str op = parent.text;
+        if (op.eq_c("&&") || op.eq_c("||")) return true;
+        if (op.eq_c("==") || op.eq_c("!=")) {
+          uint32_t other = (parent.a == cid) ? parent.b : parent.a;
+          Type ot = type_of(other, nullptr);
+          if (is_int(ot) && ot.w <= 32u) return true;
+          if (pool.nodes[other].kind == NK_NUM) {
+            NumVal ov = parse_num_val(pool.nodes[other].text);
+            if (ov.valid && !ov.overflow_u64 &&
+                (ov.val == 0ULL || (ov.suf.empty() && ov.val < (1ULL << 31)))) return true;
+          }
+          return false;
+        }
+        return false;
+      }
+      if (parent.kind == NK_CALL && parent.a != cid) {
+        const ExprNode& fn = pool.nodes[parent.a];
+        if (fn.kind == NK_ID && find_var(fn.text) < 0) {
+          if (is_varargs_call(fn.text)) return true;
+          int32_t arg_idx = -1;
+          for (uint32_t k = 0u; k < parent.c; ++k) {
+            if (pool.call_args[parent.b + k] == cid) { arg_idx = static_cast<int32_t>(k); break; }
+          }
+          if (arg_idx >= 0) {
+            const hex_known_sigs::KnownSig* ks = hex_known_sigs::lookup(fn.text.p, fn.text.n);
+            if (ks && (ks->flags & 1u) == 0u && (ks->flags & 2u) != 0u &&
+                static_cast<uint32_t>(arg_idx) < ks->param_count &&
+                ks->params[arg_idx] == hex_known_sigs::PK_INT) return true;
+            if (!self_name.empty() && fn.text.eq(self_name) &&
+                static_cast<uint32_t>(arg_idx) < param_vids.len) {
+              Type pt = vars[param_vids[static_cast<uint32_t>(arg_idx)]].live_type;
+              if (is_int(pt) && pt.w == 32u) return true;
+            }
+            HelperSig hs{};
+            if (lookup_helper_sig(fn.text, &hs) &&
+                static_cast<uint32_t>(arg_idx) < hs.param_count) {
+              Type pt = hs.params[static_cast<uint32_t>(arg_idx)];
+              if (is_int(pt) && pt.w == 32u) return true;
+            }
+          }
+        }
+        return false;
+      }
+      return false;
+    };
+    for (uint32_t vid = 0u; vid < vars.len; ++vid) {
+      const VarInfo& v = vars[vid];
+      Type cur = v.live_type;
+      if (!(is_int(cur) && !cur.s && cur.w == 32u)) continue;
+      if (v.param || is_sp_or_dunder(v.name) || opaque.has(vid) || opaque_ptr.has(vid) || addr_taken.has(vid)) continue;
+      if (use_head[vid] == kNoNode) continue;
+      uint32_t signed_reads = 0u;
+      bool ok = true;
+      for (uint32_t ui = use_head[vid]; ui != kNoNode && ok; ui = use_next[ui]) {
+        const UseEntry& u = all_uses[ui];
+        const uint32_t* p = path_nodes.data + u.path_off;
+        if (is_lhs(p, u.path_len)) {
+          const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
+          if (!(parent.kind == NK_ASG && parent.text.eq_c("="))) ok = false;
+          continue;
+        }
+        if (!is_ubsafe_u32_read(p, u.path_len, u.item_idx, signed_reads)) ok = false;
+      }
+      if (ok && signed_reads > 0u) {
+        set_narrowed(vid, kI32, NM_SIGN);
+      }
+    }
   }
 
   // ── Pass 1b-array: unsigned int arr[N] -> int arr[N] (L1322-1524) ──

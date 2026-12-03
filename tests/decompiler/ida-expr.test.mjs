@@ -65,7 +65,7 @@ test('removes redundant second cast under usual arithmetic conversions while kee
   });
   assert.equal(out.stmts[0], 'q0 = ((unsigned __int128)0x400000004ULL << 64) | 0x400000004ULL;');
   assert.equal(out.stmts[1], 'return (((unsigned int)b + a) << 1) - c;');
-  assert.equal(out.stmts[2], 'return (((unsigned __int64)v2 * (v1 - 2)) >> 1) + v1 - 1;');
+  assert.equal(out.stmts[2], 'return ((unsigned __int64)v2 * (v1 - 2) >> 1) + v1 - 1;');
 });
 
 test('preserves 64-bit width with LL/ULL multipliers for scale shifts and products', () => {
