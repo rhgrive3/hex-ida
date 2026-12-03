@@ -441,6 +441,10 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
   const controller = new AbortController();
   const epoch = epochOf(app);
   const artifact = artifactIdentityOf(app);
+  const capturedFile = storeValue(app, 'file');
+  const capturedBackend = app.backend;
+  const isCurrent = () => app.backend === capturedBackend && storeValue(app, 'file') === capturedFile
+    && epoch === epochOf(app) && sameArtifactOrSettled(artifact, artifactIdentityOf(app));
   const entry = {
     controller, waiters:0, settled:false, subscribers:new Set(), result:null, promise:null,
     producerOptions:producerOptions(initialOptions), retryableIncomplete:false,
@@ -469,7 +473,16 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
     // symbols (#4487).
     await discovery;
     throwIfAborted(controller.signal);
-    if (epoch !== epochOf(app) || !sameArtifactOrSettled(artifact, artifactIdentityOf(app))) throw Object.assign(new Error('stale shared program'), { stale:true });
+    if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
+    // Apple symbol recovery must precede the generation binding and program
+    // scan. The production UX replaces App.ensureProgram with this producer.
+    await app.recoverRangeAppleMetadata?.({
+      signal:controller.signal,
+      priority:entry.producerOptions.priority,
+      budget:entry.producerOptions.budget,
+    });
+    throwIfAborted(controller.signal);
+    if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
     const symbolsGeneration = symbolsGenerationOf(app);
     const nextCacheKey = programCacheKey(epoch, artifact, symbolsGeneration, key);
     if (nextCacheKey !== initialCacheKey) {
@@ -493,7 +506,7 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
     let remainingBytes = regions.reduce((sum, region) => sum + BigInt(region.size), 0n);
     for (let index = 0; index < regions.length; index++) {
       throwIfAborted(controller.signal);
-      if (epoch !== epochOf(app) || !sameArtifactOrSettled(artifact, artifactIdentityOf(app))) throw Object.assign(new Error('stale shared program'), { stale:true });
+      if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
       if (symbolsGeneration !== symbolsGenerationOf(app)) throw Object.assign(new Error('stale shared program symbols'), { stale:true });
       const region = regions[index], size = BigInt(region.size);
       const request = app.backend.scanProgram(region.id, (progress) => publishProgress(entry, {
@@ -523,7 +536,7 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
     }
     if (app.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
     throwIfAborted(controller.signal);
-    if (epoch !== epochOf(app) || !sameArtifactOrSettled(artifact, artifactIdentityOf(app))) throw Object.assign(new Error('stale shared program'), { stale:true });
+    if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
     if (symbolsGeneration !== symbolsGenerationOf(app)) {
       throw Object.assign(new Error('stale shared program symbols'), { stale:true });
     }
