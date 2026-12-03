@@ -115,13 +115,16 @@ function assertFpCompareContract(fcmp, branch) {
   assert.equal(intrinsic?.intrinsicId, 'arm64.fp.fcmp');
   assert.ok(intrinsic.effectSummary.registersRead.includes('v0') && intrinsic.effectSummary.registersRead.includes('v1'));
   assert.ok(intrinsic.effectSummary.registersRead.includes('fpcr') && intrinsic.effectSummary.registersRead.includes('fpsr'));
-  assert.ok(intrinsic.effectSummary.registersWritten.includes('nzcv'), 'FCMP writes the canonical nzcv PSTATE state');
   assert.ok(intrinsic.effectSummary.registersWritten.includes('fpsr'));
-  assert.ok(fcmp.operations.some(op => op.kind === 'register-write' && op.register?.registerId === 'nzcv'));
-  // No fabrication: the FP owner must not mint per-flag NZCV semantics it does not own.
-  assert.ok(!fcmp.operations.some(op => op.kind === 'flag-write'), 'FCMP must not fabricate NZCV flag writes');
+  assert.deepEqual(
+    fcmp.operations.filter(op => op.kind === 'flag-write').map(op => op.flag?.flagId).sort(),
+    ['NZCV.C', 'NZCV.N', 'NZCV.V', 'NZCV.Z'],
+    'FCMP must write the canonical NZCV.N/Z/C/V flag cells',
+  );
+  assert.ok(!fcmp.operations.some(op => op.kind === 'register-write' && op.register?.registerId === 'nzcv'),
+    'FCMP must not use disconnected 4-bit register-write nzcv');
   assert.ok(!fcmp.operations.some(op => op.kind === 'register-write' && /^NZCV\./.test(op.register?.registerId || '')),
-    'FCMP must not write generic NZCV flag cells');
+    'FCMP must not write NZCV.* as register-write cells');
 
   assert.equal(branch.completeness, 'exact');
   assert.equal(branch.metadata?.sourceMnemonic, 'b.eq');
@@ -134,15 +137,14 @@ function assertFpCompareContract(fcmp, branch) {
 }
 
 function fpCompareFailClosed(pipeline, fcmp, branch) {
-  // The generic flag model cannot bind the FP owner's nzcv state to the integer
-  // NZCV.Z flag cell. The pipeline must therefore keep the branch's flag input
-  // as an explicit undefined, never a fabricated reaching definition.
+  // FCMP and B.EQ share the canonical NZCV.N/Z/C/V physical flag contract so
+  // B.EQ reaches FCMP's NZCV.Z definition directly in SSA.
   assert.equal(bundleByMnemonic(pipeline, 'fcmp'), fcmp);
   const zDefs = pipeline.ssa.definitions.filter(def =>
     def.proof?.variableIdentity?.physicalIdentity?.flagId === 'NZCV.Z');
-  assert.ok(zDefs.length >= 1, 'the branch flag read must have an explicit definition entry');
-  assert.ok(zDefs.every(def => def.proof?.transform?.proofKind === 'explicit-undefined'),
-    'NZCV.Z must stay an explicit undefined; the FP compare must not fabricate a flag dependency');
+  assert.ok(zDefs.length >= 1, 'FCMP must produce an explicit NZCV.Z SSA definition');
+  assert.ok(zDefs.some(def => def.origin?.instructionIds?.includes(fcmp.instructionId)),
+    'NZCV.Z SSA definition must originate from FCMP');
   const zUses = pipeline.ssa.uses.filter(use => use.proof?.variableIdentity?.physicalIdentity?.flagId === 'NZCV.Z');
   assert.ok(zUses.length >= 1);
   for (const use of zUses) {
