@@ -314,6 +314,7 @@ function computeDiagFactor(text) {
   const isAssertOrSource = ASSERT_OR_SOURCE_RE.test(text);
   if (isAssertOrSource) return 0.15;
   if (ASSET_FILENAME_RE.test(trimmedText)) return 0.18;
+  if (/^(?:unhandled|ignoring)\b|\bis invalid\.?$/i.test(trimmedText)) return 0.18;
   const isShortCmpAssert = trimmedText.length <= 48
     && !SHORT_CMP_EXCL_RE.test(trimmedText)
     && !SHORT_CMP_TAG_RE.test(trimmedText)

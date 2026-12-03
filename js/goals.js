@@ -211,6 +211,7 @@ export const GOALS = [
     avoid: [
       /low[\s_-]*energy/i,
       /energy[\s_-]*(?:impact|usage|saving|efficiency|consumption|mode|budget|state)/i,
+      /\b(?:[cs]\s+)?ap[\s_-]*traffic\b|\bapns\b/i,
     ],
     expects: { numeric: true, store: true, compare: true },
   },
@@ -1377,6 +1378,7 @@ function findExtraTermMatches(s, word) {
   const needle = word.toLowerCase();
   const asciiWord = /^[a-z0-9]+$/i.test(word);
   const requireEnd = asciiWord && word.length <= 4;
+  const requireEndOrPlural = asciiWord && word.length === 5;
   const out = [];
   let pos = 0;
   while (pos <= lower.length - needle.length) {
@@ -1385,7 +1387,9 @@ function findExtraTermMatches(s, word) {
     pos = i + 1;
     if (asciiWord) {
       if (!isTokenBoundaryStart(s, i)) continue;
-      if (requireEnd && !isTokenBoundaryEnd(s, i + needle.length)) continue;
+      const end = i + needle.length;
+      if (requireEnd && !isTokenBoundaryEnd(s, end)) continue;
+      if (requireEndOrPlural && !isTokenBoundaryEnd(s, end) && !(lower[end] === 's' && isTokenBoundaryEnd(s, end + 1))) continue;
     }
     out.push(i);
     if (out.length >= 8) break;
