@@ -31,6 +31,7 @@ export const CROSS_LANE_ROUTES = Object.freeze({
     "docs/work-orders/state/wo5-size-limit-audit.md",
     "js/bytesource/range-reader.js",
     "js/platform/worker.js",
+    "tests/browser-rtti-wiring.test.mjs",
     "tests/bytesource/objc-range-reader-parity.test.mjs",
     "tests/bytesource/range-reader.test.mjs",
     "tests/bytesource/worker-and-wasm-builder-wo5.test.mjs",
