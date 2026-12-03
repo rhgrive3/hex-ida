@@ -7,6 +7,7 @@ import { commitFunctionTopologyRefinement } from './discovery/topology-refinemen
 const INSTALL_VERSION = 'shared-app-artifacts/v3';
 const STRING_ENTRIES = new WeakMap();
 const PROGRAM_ENTRIES = new WeakMap();
+const PROGRAM_SOURCES = new WeakMap();
 const REF_YIELD_EVERY = 16_384;
 
 function abortError(signal, fallback = 'Analysis consumer aborted') {
@@ -45,10 +46,11 @@ function evictSettledEntry(root, app, key, entry) {
   const map = mapFor(root, app);
   if (map.get(key) === entry) map.delete(key);
 }
-function pruneStaleEntries(root, app, epoch, artifact) {
+function pruneStaleEntries(root, app, epoch, artifact, sourceGeneration = null) {
   const map = mapFor(root, app);
   for (const [key, entry] of map) {
-    if (entry.epoch === epoch && entry.artifact === artifact) continue;
+    if (entry.epoch === epoch && entry.artifact === artifact
+      && (sourceGeneration === null || entry.sourceGeneration === sourceGeneration)) continue;
     entry.evictWhenSettled = true;
     if (entry.settled) {
       map.delete(key);
@@ -163,8 +165,24 @@ function sameArtifactOrSettled(initial, current) {
   return typeof initial === 'string' && initial.startsWith('|slice:') && typeof current === 'string' && current.endsWith(initial);
 }
 function symbolsGenerationOf(app) { return app?.symbols?.gen ?? 0; }
-function programCacheKey(epoch, artifact, symbolsGeneration, key) {
-  return `${epoch}:${artifact}:${symbolsGeneration}:${key}`;
+// Epoch and persistent binary ID can temporarily be identical while the
+// backing File/worker is replaced. Keep in-flight AND completed program
+// entries scoped to the actual source, even during that transition.
+function programSourceGeneration(app) {
+  const backend = app.backend;
+  const file = storeValue(app, 'file');
+  const backendFile = backend?.file;
+  const patches = app.patches;
+  const patchVersion = patches?.version;
+  const prev = PROGRAM_SOURCES.get(app);
+  if (prev && prev.backend === backend && prev.file === file
+    && prev.backendFile === backendFile && prev.patches === patches && prev.patchVersion === patchVersion) return prev.generation;
+  const generation = (prev?.generation ?? 0) + 1;
+  PROGRAM_SOURCES.set(app, { backend, file, backendFile, patches, patchVersion, generation });
+  return generation;
+}
+function programCacheKey(epoch, artifact, symbolsGeneration, key, sourceGeneration) {
+  return `${epoch}:${artifact}:${symbolsGeneration}:${key}:${sourceGeneration}`;
 }
 async function ensureCurrentProgramForInvestigation(app, options = {}) {
   // A shared ProgramIndex is intentionally generation-bound: if another
@@ -441,17 +459,16 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
   const controller = new AbortController();
   const epoch = epochOf(app);
   const artifact = artifactIdentityOf(app);
-  const capturedFile = storeValue(app, 'file');
-  const capturedBackend = app.backend;
-  const isCurrent = () => app.backend === capturedBackend && storeValue(app, 'file') === capturedFile
+  const sourceGeneration = programSourceGeneration(app);
+  const isCurrent = () => sourceGeneration === programSourceGeneration(app)
     && epoch === epochOf(app) && sameArtifactOrSettled(artifact, artifactIdentityOf(app));
   const entry = {
     controller, waiters:0, settled:false, subscribers:new Set(), result:null, promise:null,
     producerOptions:producerOptions(initialOptions), retryableIncomplete:false,
-    epoch, artifact, evictWhenSettled:false,
+    epoch, artifact, sourceGeneration, evictWhenSettled:false,
   };
   const requestedSymbolsGeneration = symbolsGenerationOf(app);
-  const initialCacheKey = programCacheKey(epoch, artifact, requestedSymbolsGeneration, key);
+  const initialCacheKey = programCacheKey(epoch, artifact, requestedSymbolsGeneration, key, sourceGeneration);
   let cacheKey = initialCacheKey;
   entry.promise = (async () => {
     const primary = regions.find((region) => region.section === '__text') || regions[0];
@@ -484,7 +501,7 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
     throwIfAborted(controller.signal);
     if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
     const symbolsGeneration = symbolsGenerationOf(app);
-    const nextCacheKey = programCacheKey(epoch, artifact, symbolsGeneration, key);
+    const nextCacheKey = programCacheKey(epoch, artifact, symbolsGeneration, key, sourceGeneration);
     if (nextCacheKey !== initialCacheKey) {
       const live = mapFor(PROGRAM_ENTRIES, app);
       const existing = live.get(nextCacheKey);
@@ -547,6 +564,7 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
     Object.defineProperties(program, {
       __hexEpoch: { value: epoch, enumerable: false, configurable: true },
       __hexArtifact: { value: artifact, enumerable: false, configurable: true },
+      __hexSourceGeneration: { value: sourceGeneration, enumerable: false, configurable: true },
     });
     Object.defineProperty(merged, 'globalReferenceStats', { value:stats, enumerable:false, configurable:true });
     // Permanent caps stay cached, but transient producer failures must not
@@ -706,13 +724,16 @@ export function installSharedAppArtifacts(app) {
     const epoch = epochOf(app);
     const artifact = artifactIdentityOf(app);
     const key = regions.map((region) => region.id).join('|');
-    const mapKey = programCacheKey(epoch, artifact, symbolsGenerationOf(app), key);
-    const map = pruneStaleEntries(PROGRAM_ENTRIES, app, epoch, artifact);
+    const sourceGeneration = programSourceGeneration(app);
+    const mapKey = programCacheKey(epoch, artifact, symbolsGenerationOf(app), key, sourceGeneration);
+    const map = pruneStaleEntries(PROGRAM_ENTRIES, app, epoch, artifact, sourceGeneration);
     const cachedProgram = app.program;
     const programStampMatches = (cachedProgram?.__hexEpoch === undefined && cachedProgram?.__hexArtifact === undefined)
       || (cachedProgram?.__hexEpoch === epoch && cachedProgram?.__hexArtifact === artifact);
+    const programSourceMatches = cachedProgram?.__hexSourceGeneration === sourceGeneration
+      || (cachedProgram?.__hexSourceGeneration === undefined && sourceGeneration === 1);
     if (cachedProgram && app.programKey === key && cachedProgram.gen === app.symbols?.gen && cachedProgram.globalReferenceStats
-      && cachedProgram.completeness?.complete === true && programStampMatches) return Promise.resolve(cachedProgram);
+      && cachedProgram.completeness?.complete === true && programStampMatches && programSourceMatches) return Promise.resolve(cachedProgram);
     let entry = liveEntry(map, mapKey, map.get(mapKey));
     if (!entry) {
       entry = createProgramEntry(app, key, regions, options);

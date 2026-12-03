@@ -154,3 +154,26 @@ test('WO-5: shared program rejects results if file changes during metadata I/O',
   assert.equal(oldSymbols.gen, oldGen, 'stale metadata must not change symbols');
   assert.ok(await app.ensureProgram(), 'new file must be independently analyzable');
 });
+
+test('WO-5: completed shared program cache is bound to the actual backing file', async () => {
+  let currentFile = makeSliceFile(170 * 1024 * 1024).file;
+  const app = makeMockAppForProgram(currentFile);
+  const storeGet = app.store.get;
+  app.store.get = key => key === 'file' ? currentFile : storeGet(key);
+  app.symbols.functionStartsComplete = true;
+  let scans = 0;
+  app.backend.scanProgram = async regionId => {
+    scans++;
+    return { regionId, vmAddr: 0x1000n, cancelled: false,
+      callFrom: [], callTo: [], refFrom: [], refTo: [], refKind: [], kinds: new Uint8Array(64), words: 64 };
+  };
+  installSharedAppArtifacts(app);
+  const first = await app.ensureProgram();
+  assert.equal(first.completeness.complete, true);
+  assert.strictEqual(await app.ensureProgram(), first, 'same source must reuse the complete result');
+  assert.equal(scans, 1);
+  currentFile = makeSliceFile(170 * 1024 * 1024).file;
+  const next = await app.ensureProgram();
+  assert.notStrictEqual(next, first, 'a replaced file must not reuse a completed program');
+  assert.equal(scans, 2);
+});
