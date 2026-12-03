@@ -43,6 +43,11 @@ struct SsaSwitchHint {
 
 struct SsaBuildOptions {
   bool is_swift_abi = false;
+  // Call-clobber model for x18. false (default) = generic AAPCS64: x18 is a
+  // caller-saved temporary and is clobbered by calls (the safe choice when
+  // the platform is unknown). true = Apple Darwin: x18 is reserved for the
+  // platform and never modified by user code, so it survives calls.
+  bool darwin_abi = false;
   bool run_optimize = true;
   const SsaSwitchHint* switch_hints = nullptr;
   uint32_t switch_hint_count = 0u;
