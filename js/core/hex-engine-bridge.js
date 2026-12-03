@@ -6357,7 +6357,24 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     // call with proven arguments (libc specs, inlined helpers, self-call
     // signatures, or callee entry register-read scans), clear the stale bit
     // rather than falsely downgrading a clean structured function to `partial`.
-    if (((rawLossFlags & 2) !== 0 && !rawHadUnknownCallArgs) || hasUnknownCallArgs) {
+    let allIrSubCallsResolvedBySymbol = false;
+    if ((rawLossFlags & 2) !== 0 && !rawHadUnknownCallArgs && !hasUnknownCallArgs && typeof symbolFor === 'function') {
+      let subCallCount = 0;
+      let allResolved = true;
+      for (const m of rawPseudocode.matchAll(/\bsub_([0-9a-fA-F]+)\s*\(/g)) {
+        subCallCount += 1;
+        let sym = null;
+        try { sym = symbolFor(BigInt(`0x${m[1]}`)) || null; } catch {}
+        if (!sym) {
+          allResolved = false;
+          break;
+        }
+      }
+      if (subCallCount > 0 && allResolved) {
+        allIrSubCallsResolvedBySymbol = true;
+      }
+    }
+    if (((rawLossFlags & 2) !== 0 && !rawHadUnknownCallArgs && !allIrSubCallsResolvedBySymbol) || hasUnknownCallArgs) {
       lossFlags |= 2;
       lossReasonSet.add('unknown-call-arguments');
     }

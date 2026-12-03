@@ -87,7 +87,7 @@ export function recognizeClamp(root) {
   if (shared) {
     const outerOther = root.args.find((a) => !sameExpr(a, shared));
     const innerOther = other.args.find((a) => !sameExpr(a, shared));
-    if (!outerOther || outerOther === other || !innerOther || innerOther.kind !== 'const') return null;
+    if (!outerOther || !innerOther || innerOther.kind !== 'const') return null;
     const low = root.name === 'max' ? outerOther : innerOther;
     const high = root.name === 'min' ? outerOther : innerOther;
     if (low.kind === 'const' && high.kind === 'const') {

@@ -98,9 +98,6 @@ export function integerText(v, bits = 64, signed = null) {
   const sv = BigInt.asIntN(width, n);
   if (signed === true && sv >= -9n && sv <= 99n) return sv.toString();
   if (width <= 64) {
-    if (signed === true && width === 64 && sv === -(1n << 63n)) {
-      return '(-9223372036854775807LL - 1)';
-    }
     if (signed === true && sv < 0n) return sv.toString();
     const uv = BigInt.asUintN(width, n);
     if (uv <= 99n) return uv.toString();

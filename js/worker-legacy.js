@@ -92,41 +92,43 @@ self.onmessage = async (e) => {
     }
     return;
   }
-  if (!Number.isSafeInteger(msg.epoch)) {
+  const hasEpoch = msg.epoch !== undefined;
+  if (hasEpoch && !Number.isSafeInteger(msg.epoch)) {
     if (msg.id != null) post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Invalid analysis request epoch.' });
     else post({ t: 'fatal', error: 'Invalid analysis request epoch.' });
     return;
   }
+  const reqEpoch = hasEpoch ? msg.epoch : currentEpoch;
   const isOpen = msg.t === 'open';
-  if (isOpen) {
-    currentEpoch = msg.epoch;
+  if (isOpen && hasEpoch) {
+    currentEpoch = reqEpoch;
   }
-  const reqKey = msg.id != null ? requestKey(msg.epoch, msg.id) : null;
-  const scheduledEntry = { id: msg.id, epoch: msg.epoch, key: reqKey, cancelled: false };
+  const reqKey = msg.id != null ? requestKey(reqEpoch, msg.id) : null;
+  const scheduledEntry = { id: msg.id, epoch: reqEpoch, key: reqKey, cancelled: false };
   scheduledRequests.add(scheduledEntry);
   let activeEntry = null;
   const run = async () => {
-    if (msg.epoch !== currentEpoch) throw new Error('Stale analysis request.');
+    if (reqEpoch !== currentEpoch) throw new Error('Stale analysis request.');
     if (scheduledEntry.cancelled || (reqKey != null && cancelledRequests.has(reqKey))) {
       throw new Error('Analysis request cancelled.');
     }
     if (reqKey != null) {
       if (activeRequests.has(reqKey)) {
-        throw new Error(`Duplicate active request id ${msg.id} for epoch ${msg.epoch}.`);
+        throw new Error(`Duplicate active request id ${msg.id} for epoch ${reqEpoch}.`);
       }
-      activeEntry = { id: msg.id, epoch: msg.epoch };
+      activeEntry = { id: msg.id, epoch: reqEpoch };
       activeRequests.set(reqKey, activeEntry);
     }
-    return handle(msg);
+    return handle(hasEpoch ? msg : { ...msg, epoch: reqEpoch });
   };
   try {
     /* File opens mutate all worker state, so serialize them and chain dependent requests. */
     const task = isOpen ? openChain.then(run, run) : openChain.then(run);
     if (isOpen) openChain = task.then(() => undefined, () => undefined);
     const result = await task;
-    if (msg.id != null) post({ t: 'ok', id: msg.id, epoch: msg.epoch, result }, result && result.__transfer);
+    if (msg.id != null) post({ t: 'ok', id: msg.id, epoch: reqEpoch, result }, result && result.__transfer);
   } catch (err) {
-    if (msg.id != null) post({ t: 'err', id: msg.id, epoch: msg.epoch, error: errText(err) });
+    if (msg.id != null) post({ t: 'err', id: msg.id, epoch: reqEpoch, error: errText(err) });
     else post({ t: 'fatal', error: errText(err) });
   } finally {
     scheduledRequests.delete(scheduledEntry);

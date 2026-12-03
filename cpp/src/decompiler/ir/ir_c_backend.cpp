@@ -441,7 +441,7 @@ struct LoweringCtx {
         ++(*partial_call_count);
       }
     } else {
-      if (site && !site->has_proto && guessed_call_count) {
+      if ((!site || !site->has_proto) && guessed_call_count) {
         ++(*guessed_call_count);
       }
       const uint32_t inline_srcs[3] = {ins.src0, ins.src1, ins.src2};

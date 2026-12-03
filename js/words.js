@@ -628,7 +628,7 @@ acquire, release,
     return false;
   }
 
-  /** brk / udf — 「ここには来ないはず」の印。0 埋めは命令ではないので除く。 */
+  /** brk / udf — 「ここには来ないはず」の印。0x00000000 も UDF #0 として TRAP に分類する。 */
   function isTrap(w) {
     if (masked(w, 0xffe0001f) === 0xd4200000) return true;          // brk #imm
     if (masked(w, 0xffff0000) === 0x00000000) return true; // udf #imm

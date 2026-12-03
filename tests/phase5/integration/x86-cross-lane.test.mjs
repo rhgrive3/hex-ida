@@ -58,7 +58,8 @@ test('memory shift with an effective count of zero preserves destination and fla
 });
 
 test('memory rotate count rules mask/modulo correctly and define only CF/OF for count one', () => {
-  const zero = lift({ family:'rol', operands:[mem({ base:'rax', widthBits:8, access:'read-write' }), imm(8n, 8, 8)] }).bundle;
+  // Intel SDM: 8-bit ROL/ROR masks count with 0x1F (count=8 updates CF/OF; count=32 is the true zero-count NOP).
+  const zero = lift({ family:'rol', operands:[mem({ base:'rax', widthBits:8, access:'read-write' }), imm(32n, 8, 8)] }).bundle;
   assert.equal(zero.metadata.effectiveCount, 0);
   assert.equal(writes(zero).length, 0);
   assert.equal(flagWrites(zero).length, 0);

@@ -792,7 +792,9 @@ HexStatus build_arm64_ssa(
   // kMaxCallClobberSlots fresh values, and those slots may need PHIs at every
   // join block (bounded by join blocks / their predecessor edges).
   uint32_t call_sites = 0u;
+  uint32_t active_words = 0u;
   for (uint32_t i = 0u; i < word_count; ++i) {
+    if (out->dec[i].kind != DEC_NOP) ++active_words;
     if (dec_is_clobbering_call(out->dec[i])) ++call_sites;
   }
   uint32_t join_blocks = 0u;
@@ -811,13 +813,13 @@ HexStatus build_arm64_ssa(
                     static_cast<uint64_t>(join_blocks) * kMaxCallClobberSlots;
     clobber_phi_args = static_cast<uint64_t>(join_edges) * kMaxCallClobberSlots;
   }
-  const uint64_t join_inst_need = static_cast<uint64_t>(word_count) * 10u + 256u +
+  const uint64_t join_inst_need = static_cast<uint64_t>(active_words) * 10u + 256u +
                                   static_cast<uint64_t>(join_blocks) * nslots;
-  const uint64_t base_inst_cap = static_cast<uint64_t>(word_count) * 10u + 256u + clobber_insts;
+  const uint64_t base_inst_cap = static_cast<uint64_t>(active_words) * 10u + 256u + clobber_insts;
   const uint64_t inst_cap_raw = (join_inst_need > base_inst_cap) ? join_inst_need : base_inst_cap;
   if (inst_cap_raw > 0x0FFFFFFFULL) return HEX_ERR_RESOURCE_LIMIT;
   out->inst_cap = (inst_cap_raw < 512u) ? 512u : static_cast<uint32_t>(inst_cap_raw);
-  const uint64_t phi_cap_a = static_cast<uint64_t>(word_count) * 8u + 256u;
+  const uint64_t phi_cap_a = static_cast<uint64_t>(active_words) * 8u + 256u;
   const uint64_t phi_cap_b = static_cast<uint64_t>(edge_cnt) * 12u + 512u;
   const uint64_t phi_cap_join = static_cast<uint64_t>(join_edges) * nslots + 512u;
   uint64_t phi_cap_raw = ((phi_cap_a > phi_cap_b) ? phi_cap_a : phi_cap_b) + clobber_phi_args;

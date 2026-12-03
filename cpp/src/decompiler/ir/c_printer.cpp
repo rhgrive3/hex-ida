@@ -698,7 +698,9 @@ class CPrinter {
 
       case CEXPR_BINARY: {
         const uint8_t pprec = expr_precedence(e);
-        const CExpr* l = unwrap_cast(e->lhs, depth + 1u);
+        const bool keep_shr_cast =
+            (static_cast<CBinaryOp>(e->op) == CBIN_SHR && e->lhs && e->lhs->kind == CEXPR_CAST);
+        const CExpr* l = keep_shr_cast ? e->lhs : unwrap_cast(e->lhs, depth + 1u);
         const CExpr* r = unwrap_cast(e->rhs, depth + 1u);
         const uint8_t lprec = expr_precedence(l);
         const uint8_t rprec = expr_precedence(r);
@@ -707,7 +709,19 @@ class CPrinter {
         bool rp = opts_.minimal_parens
                       ? (rprec < pprec || (rprec == pprec && !is_associative_same_binary_op(e, r)))
                       : (rprec < 15u);
-        emit_child_expr(l, lp, depth);
+        if (keep_shr_cast) {
+          const CExpr* inner = unwrap_cast(l->lhs, depth + 2u);
+          const uint8_t iprec = expr_precedence(inner);
+          const bool need_p = opts_.minimal_parens ? (iprec < 14u) : (iprec < 15u);
+          if (lp) emit_ch('(');
+          emit_ch('(');
+          emit_type(l->type);
+          emit_ch(')');
+          emit_child_expr(inner, need_p, depth + 1u);
+          if (lp) emit_ch(')');
+        } else {
+          emit_child_expr(l, lp, depth);
+        }
         emit_c(binary_op_str(static_cast<CBinaryOp>(e->op)));
         emit_child_expr(r, rp, depth);
         break;

@@ -399,7 +399,13 @@ function projectCommittedPhiSnapshots(ir, writer) {
       || Number(first.args?.[0]?.value?.bits ?? 0) || null;
     const phiBits = Number(phi.dst.bits || 0);
     if (viewBits && phiBits > viewBits) {
-      const uses = Array.isArray(phi.dst.uses) ? phi.dst.uses : [];
+      const uses = (Array.isArray(phi.dst.uses) ? phi.dst.uses : []).filter((use) =>
+        (use?.args || []).some((arg) => arg?.value === phi.dst)
+        || (use?.incoming || []).some((edge) => edge?.value === phi.dst)
+        || use?.conditionValue === phi.dst
+        || use?.returnTargetValue === phi.dst
+        || use?.addr?.base === phi.dst
+        || use?.addr?.index === phi.dst);
       const allTruncatedToView = uses.length > 0 && uses.every((use) =>
         use?.op === OP.MOV && use.sub === 'trunc' && Number(use.dst?.bits || 0) <= viewBits);
       if (!allTruncatedToView) continue;

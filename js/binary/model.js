@@ -788,10 +788,12 @@ export class BinaryImage {
       this._mappingLookups.sections = this._mappingSorted.sections ? buildMappingLookup(mapped) : mapped;
       this._mappingLookups.sectionsLen = Array.isArray(this.sections) ? this.sections.length : 0;
     }
-    if (!this._mappingSorted.sections) {
-      return this._mappingLookups.sections.find((s) => inRange(a, s.address, s.size)) || null;
-    }
-    return lookupMapping(this._mappingLookups.sections, a);
+    const mappedHit = this._mappingSorted.sections
+      ? lookupMapping(this._mappingLookups.sections, a)
+      : (this._mappingLookups.sections.find((s) => inRange(a, s.address, s.size)) || null);
+    if (mappedHit) return mappedHit;
+    if (!Array.isArray(this.sections)) return null;
+    return this.sections.find((s) => !this._isMappedSection(s) && inRange(a, s.address, s.size)) || null;
   }
 
   segmentAt(address) {
@@ -1073,7 +1075,8 @@ export class BinaryImage {
     const a = strictBigIntOrNull(address);
     if (a === null || a < 0n) return false;
 
-    const sec = this.sectionAt(a);
+    const rawSec = this.sectionAt(a);
+    const sec = rawSec && this._isMappedSection(rawSec) ? rawSec : null;
     const seg = this.segmentAt(a);
     const isExecutable = Boolean(sec ? sec.perms?.execute : seg?.perms?.execute);
     if (!isExecutable) return false;

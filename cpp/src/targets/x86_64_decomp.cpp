@@ -2214,6 +2214,27 @@ HexStatus try_emit_x86_64_general(
     const uint64_t cur_pc = base_addr + static_cast<uint64_t>(off);
     const uint8_t b0 = bytes[off];
 
+    // Coalesce consecutive 1-byte NOP (0x90) padding runs (up to 255 bytes per slot)
+    // so 32 KiB NOP-padded functions stay within kMaxGeneralX86Insns without truncating.
+    if (b0 == 0x90u) {
+      uint32_t run = 1u;
+      while (off + run < byte_len && bytes[off + run] == 0x90u && run < 255u) {
+        ++run;
+      }
+      gi.d.pc = cur_pc;
+      gi.d.length = static_cast<uint8_t>(run);
+      gi.d.opcode = 0x90u;
+      gi.d.kind = HEX_X86_KIND_NOP;
+      gi.d.valid = 1u;
+      gi.d.reg = kRegNone;
+      gi.d.rm = kRegNone;
+      gi.d.index_reg = kRegNone;
+      off += run;
+      ++insn_count;
+      ++valid_insn_count;
+      continue;
+    }
+
     // Special 1-byte `leave` (0xC9)
     if (b0 == 0xc9u) {
       gi.d.pc = cur_pc;

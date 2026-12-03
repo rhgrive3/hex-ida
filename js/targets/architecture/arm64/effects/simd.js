@@ -475,8 +475,8 @@ function laneEffects(instruction, context, mnemonic, ops) {
     // 64-bit) element forms exist; a lane-to-lane source is INS and any other
     // element width is unencodable, so both stay explicitly unsupported.
     if (mnemonic === 'fmov') {
-      if (dstInfo.elementBits !== 64 || dstInfo.index !== 1) return partial(instruction, context, 'fmov-element-width-unavailable');
-      if (gpWidth(src) !== 64) return partial(instruction, context, 'fmov-general-source-unavailable');
+      if ((dstInfo.elementBits !== 32 && dstInfo.elementBits !== 64) || dstInfo.index === 0) return partial(instruction, context, 'fmov-element-width-unavailable');
+      if (gpWidth(src) !== dstInfo.elementBits) return partial(instruction, context, 'fmov-general-source-unavailable');
     }
     let sourceInfo = null;
     if (src?.k === 'elem') {

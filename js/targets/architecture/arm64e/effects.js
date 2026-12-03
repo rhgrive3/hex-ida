@@ -390,11 +390,24 @@ function partialMissing(decoded, context, instructionId, reason, { control = fal
 
 function transformPointer(decoded, context, instructionId, descriptor, transform) {
   const operands = operandList(decoded);
-  const destination = descriptor.destination && descriptor.destination !== 'operand'
-    ? descriptor.destination
-    : pointerRegisterId(operands[0]);
-  const modifierIndex = descriptor.destination && descriptor.destination !== 'operand' ? 0 : 1;
-  if (!destination) return partialMissing(decoded, context, instructionId, `${transform}: destination register is unavailable`);
+  const hasExplicitDestination = !descriptor.destination || descriptor.destination === 'operand';
+  const expectedOperandCount = hasExplicitDestination ? (descriptor.modifier === 'operand' ? 2 : 1) : 0;
+  const destination = hasExplicitDestination
+    ? pointerRegisterId(operands[0])
+    : descriptor.destination;
+  const modifierIndex = hasExplicitDestination ? 1 : 0;
+  if (!destination || (hasExplicitDestination && destination === 'sp')) {
+    return partialMissing(decoded, context, instructionId, `${transform}: destination register is unavailable`);
+  }
+  if (operands.length !== expectedOperandCount) {
+    return partialMissing(decoded, context, instructionId, `${transform}: operand shape is invalid`);
+  }
+  if (descriptor.modifier === 'operand') {
+    const modifierRegister = pointerRegisterId(operands[modifierIndex]);
+    if (!modifierRegister || modifierRegister === 'xzr') {
+      return partialMissing(decoded, context, instructionId, `${transform}: modifier register is unavailable`);
+    }
+  }
 
   const operations = [];
   const pointer = readRegister(operations, destination, `${instructionId}.pointer`, POINTER_BITS, {
@@ -444,8 +457,15 @@ function transformPointer(decoded, context, instructionId, descriptor, transform
 
 function stripPointer(decoded, context, instructionId, descriptor) {
   const operands = operandList(decoded);
-  const destination = descriptor.destination === 'operand' ? pointerRegisterId(operands[0]) : descriptor.destination;
-  if (!destination) return partialMissing(decoded, context, instructionId, 'strip: destination register is unavailable');
+  const hasExplicitDestination = descriptor.destination === 'operand';
+  const expectedOperandCount = hasExplicitDestination ? 1 : 0;
+  const destination = hasExplicitDestination ? pointerRegisterId(operands[0]) : descriptor.destination;
+  if (!destination || (hasExplicitDestination && destination === 'sp')) {
+    return partialMissing(decoded, context, instructionId, 'strip: destination register is unavailable');
+  }
+  if (operands.length !== expectedOperandCount) {
+    return partialMissing(decoded, context, instructionId, 'strip: operand shape is invalid');
+  }
 
   const operations = [];
   const pointer = readRegister(operations, destination, `${instructionId}.pointer`, POINTER_BITS);
@@ -484,8 +504,11 @@ function genericCode(decoded, context, instructionId) {
   const destination = pointerRegisterId(operands[0]);
   const valueRegister = pointerRegisterId(operands[1]);
   const modifierRegister = pointerRegisterId(operands[2]);
-  if (!destination || !valueRegister || !modifierRegister) {
+  if (!destination || destination === 'sp' || !valueRegister || valueRegister === 'sp' || !modifierRegister || modifierRegister === 'xzr') {
     return partialMissing(decoded, context, instructionId, 'pacga: destination, value, or modifier register is unavailable');
+  }
+  if (operands.length !== 3) {
+    return partialMissing(decoded, context, instructionId, 'pacga: operand shape is invalid');
   }
 
   const operations = [];
@@ -859,8 +882,6 @@ export function liftArm64eEffects(decoded, context = {}) {
   const mnemonic = mnemonicOf(decoded);
   if (isArm64eAuthenticatedLoadInstruction(decoded)) return liftArm64eAuthenticatedLoadEffects(decoded, context);
   if (!isArm64ePointerAuthenticationInstruction(decoded)) return null;
-  const shapeFailure = arm64ePointerAuthenticationOperandShapeFailureBundle(decoded, context);
-  if (shapeFailure != null) return shapeFailure;
   const instructionId = arm64eEffectInstructionId(decoded, context);
 
   if (Object.hasOwn(SIGN, mnemonic)) return transformPointer(decoded, context, instructionId, SIGN[mnemonic], 'sign');

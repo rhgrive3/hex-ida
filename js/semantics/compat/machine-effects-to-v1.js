@@ -620,8 +620,7 @@ function lowerControl(bundle, options, unknownControlAlreadyRepresented) {
       const cond = effect.condition;
       const condSrc = controlSource(cond);
       const conditionCode = cond && typeof cond === 'object' ? (cond.conditionCode ?? cond.cond ?? cond.code ?? null) : null;
-      const fallthroughRaw = effect.fallthrough ?? (Array.isArray(effect.targets) && effect.targets.length > 1 ? effect.targets[1] : null);
-      const fallthrough = directTargetOf(fallthroughRaw) ?? fallthroughRaw ?? null;
+      const fallthrough = effect.fallthrough ?? (Array.isArray(effect.targets) && effect.targets.length > 1 ? effect.targets[1] : null);
       return [{ ...base, op: OP.CBR, kind: conditionCode ? 'cond' : 'cbnz', cond: conditionCode,
         target, srcs: condSrc ? [condSrc] : [], fallthrough,
         rawCondition: cond ?? null, architectureControlEffect: effect }];

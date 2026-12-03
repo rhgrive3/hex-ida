@@ -334,6 +334,23 @@ void assign_ir_names(
   out_table->til_name_count = 0u;
   out_table->collision_count = 0u;
 
+  auto is_objc_msgsend_stub = [](const char* raw, uint32_t raw_len) -> bool {
+    if (!raw || raw_len == 0u) return false;
+    uint32_t off = (raw[0] == '_') ? 1u : 0u;
+    const char* pfx = "objc_msgSend$";
+    constexpr uint32_t pfx_len = 13u;
+    if (raw_len <= off + pfx_len) return false;
+    for (uint32_t k = 0u; k < pfx_len; ++k) {
+      if (raw[off + k] != pfx[k]) return false;
+    }
+    for (uint32_t k = off + pfx_len; k < raw_len; ++k) {
+      const char ch = raw[k];
+      const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                      (ch >= '0' && ch <= '9') || ch == '_' || ch == ':';
+      if (!ok) return false;
+    }
+    return true;
+  };
   auto sanitize_sym = [](const char* raw, uint32_t raw_len, char* dst, uint32_t cap) -> uint16_t {
     uint32_t len = sanitize_identifier(raw, raw_len, dst, cap);
     if (len == 0u) {
@@ -522,13 +539,18 @@ void assign_ir_names(
 
       const char* user_sym = (user_ctx && addr != 0ULL) ? user_ctx->lookup_name(addr) : nullptr;
       if (user_sym && user_sym[0] != '\0') {
-        cent.name_len = sanitize_sym(user_sym, cstr_len(user_sym), cent.name, kIrSymbolCap);
+        const uint32_t ulen = cstr_len(user_sym);
+        cent.name_len = is_objc_msgsend_stub(user_sym, ulen)
+            ? static_cast<uint16_t>(copy_str(cent.name, kIrSymbolCap, user_sym, ulen))
+            : sanitize_sym(user_sym, ulen, cent.name, kIrSymbolCap);
         cent.from_user_ctx = 1u;
       } else {
         uint32_t til_slen = 0u;
         const char* til_sym = (addr != 0ULL) ? lookup_til_addr_sym(til_syms, addr, &til_slen) : nullptr;
         if (til_sym && til_slen > 0u) {
-          cent.name_len = sanitize_sym(til_sym, til_slen, cent.name, kIrSymbolCap);
+          cent.name_len = is_objc_msgsend_stub(til_sym, til_slen)
+              ? static_cast<uint16_t>(copy_str(cent.name, kIrSymbolCap, til_sym, til_slen))
+              : sanitize_sym(til_sym, til_slen, cent.name, kIrSymbolCap);
           cent.from_til = 1u;
           out_table->til_name_count++;
         } else {

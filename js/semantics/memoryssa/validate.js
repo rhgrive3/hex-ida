@@ -176,10 +176,7 @@ export function validateMemorySsa(memorySsa, options = {}) {
         if (seenRegions.size !== regionIds.size) fail('memory-ssa-validate-incomplete-block-state');
       }
     }
-    if (blockIds.size > 0 && seenBlockIds.size !== blockIds.size) {
-      fail('memory-ssa-validate-incomplete-block-state');
-    }
-    if (options.cfg == null && memorySsa.blockStates.length === 0 && (contract.definitions.length > 0 || contract.uses.length > 0)) {
+    if (memorySsa.blockStates.length === 0 && (blockIds.size > 0 || contract.definitions.length > 0 || contract.uses.length > 0)) {
       fail('memory-ssa-validate-incomplete-block-state');
     }
   }

@@ -271,15 +271,18 @@ export function stringQueryIndexStats(rows) {
   const state = stringCache.get(rows || []);
   return { normalizedRows:state?.normalized || 0, estimatedHeapBytes:state?.heapBytes || 0 };
 }
-export async function queryStrings(rows, query, { signal, offset = 0, limit = 200 } = {}) {
+export async function queryStrings(rows, query, options = {}) {
+  const { signal, offset, limit } = options || {};
   if (signal?.aborted) throw abortError();
   const sourceRows = rows || [];
-  const rawOffset = Number(offset);
-  const rawLimit = Number(limit);
+  const hasPaging = offset !== undefined || limit !== undefined;
+  const rawOffset = offset === undefined ? 0 : Number(offset);
+  const rawLimit = limit === undefined ? 200 : Number(limit);
   const safeOffset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
   const safeLimit = Number.isFinite(rawLimit) ? Math.max(0, Math.trunc(rawLimit)) : 200;
   const q = String(query || '').trim().toLowerCase();
   if (!q) {
+    if (!hasPaging) return sourceRows;
     const out = safeLimit > 0 ? sourceRows.slice(safeOffset, safeOffset + safeLimit) : [];
     const hasMore = safeLimit > 0 && (safeOffset + out.length) < sourceRows.length;
     Object.defineProperty(out, 'queryPage', { value:{ offset:safeOffset, limit:safeLimit, returned:out.length,

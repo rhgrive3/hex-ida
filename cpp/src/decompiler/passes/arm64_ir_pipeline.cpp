@@ -100,7 +100,8 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     uint32_t* out_text_len,
     const HexLineMapEntry** out_linemap,
     uint32_t* out_linemap_count,
-    bool* out_user_ctx_applied) {
+    bool* out_user_ctx_applied,
+    uint32_t* out_loss_flags) {
   if (!words || word_count == 0u || word_count > kMaxWords || !out_text || !out_text_len) {
     return HEX_ERR_UNSUPPORTED;
   }
@@ -194,6 +195,13 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   if (out_linemap) *out_linemap = v2_res.linemap;
   if (out_linemap_count) *out_linemap_count = v2_res.linemap_count;
   if (out_user_ctx_applied) *out_user_ctx_applied = v2_res.user_ctx_applied;
+  if (out_loss_flags) {
+    uint32_t lf = HEX_DECOMP_LOSS_NONE;
+    if (v2_res.partial_call_count > 0u || v2_res.guessed_call_count > 0u) {
+      lf |= HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS;
+    }
+    *out_loss_flags = lf;
+  }
   return HEX_OK;
 }
 
@@ -217,17 +225,18 @@ HexStatus try_emit_arm64_ir_pipeline_session(
   const HexLineMapEntry* lm = nullptr;
   uint32_t lm_cnt = 0u;
   bool uctx_applied = false;
+  uint32_t loss_flags = HEX_DECOMP_LOSS_NONE;
   const HexStatus st = try_emit_arm64_ir_pipeline_impl(
       words, word_count, base_addr, func_name_utf8, func_name_len,
       session.emit_flags, session.uctx, session.til, session.abi, &session.budget,
       *session.emit, session.scratch,
-      &txt, &txt_len, &lm, &lm_cnt, &uctx_applied);
+      &txt, &txt_len, &lm, &lm_cnt, &uctx_applied, &loss_flags);
   if (st == HEX_OK && txt && txt_len > 0u) {
     session.result.text = txt;
     session.result.text_len = txt_len;
     session.result.linemap = lm;
     session.result.linemap_count = lm_cnt;
-    session.result.loss_flags = HEX_DECOMP_LOSS_NONE;
+    session.result.loss_flags = loss_flags;
     session.result.last_tier = HEX_DECOMP_TIER_PASS_IR_PIPELINE;
     session.result.user_ctx_applied = uctx_applied;
   }
@@ -250,7 +259,7 @@ HexStatus try_emit_arm64_ir_pipeline(
       words, word_count, base_addr, func_name_utf8, func_name_len,
       emit_flags, nullptr, nullptr, nullptr, nullptr,
       emit_arena, g_ir_scratch_arena,
-      out_text, out_text_len, out_linemap, out_linemap_count, nullptr);
+      out_text, out_text_len, out_linemap, out_linemap_count, nullptr, nullptr);
 }
 
 }  // namespace hex::decompiler::passes
