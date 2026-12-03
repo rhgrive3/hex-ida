@@ -31,6 +31,7 @@ import { buildVirtualFolderTree } from './virtual-tree.js';
 import { buildSemanticNames } from './semantic-namer.js';
 import { aggregateClassFields } from './cxx/class-field-aggregator.js';
 import { classifyTinyFunctions } from './tiny-func-classifier.js';
+import { discoverCocitationHubClusters } from './cocitation-clusters.js';
 
 export {
   scanArm64RmwFields,
@@ -63,6 +64,7 @@ export {
   buildSemanticNames,
   aggregateClassFields,
   classifyTinyFunctions,
+  discoverCocitationHubClusters,
 };
 
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
@@ -897,6 +899,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
     semanticNames: null,
     classFields: null,
     tinyFunctions: null,
+    cocitationClusters: null,
     textVa: null,
   };
 
@@ -1259,6 +1262,18 @@ export function runWasmStructuralAnalysis(opts = {}) {
     }
   }
 
+  if (o.program && out.cxxRtti) {
+    try {
+      const cc = discoverCocitationHubClusters({ program: o.program, cxxRtti: out.cxxRtti });
+      if (cc && cc.clusters.length > 0) {
+        out.cocitationClusters = cc;
+      }
+    } catch (err) {
+      out.cocitationClusters = null;
+      if (typeof o.onError === 'function') o.onError('cocitationClusters', err);
+    }
+  }
+
   const hasTreeInputs = Boolean(
     (out.unifiedMetadata && out.unifiedMetadata.classes?.length > 0)
     || (out.cxxRtti && (out.cxxRtti.classes?.length > 0 || out.cxxRtti.byFunction?.size > 0))
@@ -1279,6 +1294,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         callgraph: cgEdges,
         symbols: o.symbols ?? null,
         tinyFunctions: out.tinyFunctions,
+        cocitationClusters: out.cocitationClusters,
       });
       if (tree) {
         out.virtualTree = out.tinyFunctions && !tree.tinyFunctions

@@ -68,69 +68,69 @@ test('hex_engine_decompile_last_tier export exists and initializes to NONE (-1)'
   assert.equal(ex.hex_engine_decompile_last_tier(), TIER.NONE);
 });
 
-test('tier telemetry reports exact tier for T0 and all kPasses[0..13]', () => {
+test('tier telemetry reports unified PASS_IR_PIPELINE (13) across all ARM64 categories after Phase 6b cutover', () => {
   const ex = getHexEngineExports();
   ex.hex_engine_init();
 
   const cases = [
     {
-      label: 'T0',
+      label: 'arith_straightline',
       words: [0x0b010000, 0xd65f03c0],
-      expectedTier: TIER.T0_RESIDENT_IR,
+      expectedTier: TIER.PASS_IR_PIPELINE,
     },
     {
-      label: 'simple',
+      label: 'simple_ret',
       words: [0xd65f03c0],
-      expectedTier: TIER.PASS_SIMPLE,
+      expectedTier: TIER.PASS_IR_PIPELINE,
     },
     {
       label: 'memory',
       words: [0xb9400000, 0xd65f03c0],
-      expectedTier: TIER.PASS_MEMORY,
+      expectedTier: TIER.PASS_IR_PIPELINE,
     },
     {
       label: 'branch_loop',
       words: [0xf100001f, 0x54000060, 0x91000400, 0x14000002, 0xd1000400, 0xd65f03c0],
       base: 0x100cn,
-      expectedTier: TIER.PASS_BRANCH_LOOP,
+      expectedTier: TIER.PASS_IR_PIPELINE,
     },
     {
       label: 'fp_atomic',
       words: [0x1e612800, 0xd65f03c0],
-      expectedTier: TIER.PASS_FP_ATOMIC,
+      expectedTier: TIER.PASS_IR_PIPELINE,
     },
     {
       label: 'calls',
       words: [0xa9bf7bfd, 0x910003fd, 0x94000010, 0xa8c17bfd, 0xd65f03c0],
-      expectedTier: TIER.PASS_CALLS,
+      expectedTier: TIER.PASS_IR_PIPELINE,
     },
     {
       label: 'frame_bl',
       words: [0xa9bf7bfd, 0x910003fd, 0x90000000, 0x91152000, 0x9400002e, 0xa8c17bfd, 0xd65f03c0],
       base: 0x100000400n,
-      expectedTier: TIER.PASS_FRAME_BL,
+      expectedTier: TIER.PASS_IR_PIPELINE,
     },
     {
       label: 'frame_vcall',
       words: [0xa9bf7bfd, 0x910003fd, 0xf9400008, 0x528000e1, 0xf9400108, 0xd63f0100, 0xa8c17bfd, 0xd65f03c0],
       base: 0x4000n,
-      expectedTier: TIER.PASS_FRAME_VCALL,
+      expectedTier: TIER.PASS_IR_PIPELINE,
     },
     {
       label: 'objc',
       words: [0xd10043ff, 0xaa0003e8, 0xb9000fe8, 0xaa0103e8, 0xb9000be8, 0x52800540, 0x910043ff, 0xd65f03c0],
       name: '-[Foo count]',
-      expectedTier: TIER.PASS_OBJC,
+      expectedTier: TIER.PASS_IR_PIPELINE,
     },
     {
       label: 'udf_tail',
       words: [0x91000400, 0xd65f03c0, 0x00000000],
-      expectedTier: TIER.PASS_UDF_TAIL,
+      expectedTier: TIER.PASS_IR_PIPELINE,
     },
     {
       label: 'global_thunk',
       words: [0x90000000, 0x91004000, 0xd65f03c0],
-      expectedTier: TIER.PASS_GLOBAL_THUNK,
+      expectedTier: TIER.PASS_IR_PIPELINE,
     },
     {
       label: 'ir_pipeline',
@@ -144,15 +144,15 @@ test('tier telemetry reports exact tier for T0 and all kPasses[0..13]', () => {
       expectedTier: TIER.PASS_IR_PIPELINE,
     },
     {
-      label: 'general',
-      words: [0xd4000001, 0xd65f03c0],
-      expectedTier: TIER.PASS_GENERAL,
+      label: 'mixed_general_ops',
+      words: [0x9ac10c00, 0x9a810000, 0xd65f03c0],
+      expectedTier: TIER.PASS_IR_PIPELINE,
     },
     {
-      label: 't0_stage5_fallback_to_general',
+      label: 'js_parity_noop_on_arm64',
       words: [0x52800640, 0x1100f000, 0xd65f03c0],
       flags: HEX_EMIT_FLAG_JS_PARITY,
-      expectedTier: TIER.PASS_GENERAL,
+      expectedTier: TIER.PASS_IR_PIPELINE,
     },
   ];
 
@@ -167,31 +167,33 @@ test('tier telemetry reports exact tier for T0 and all kPasses[0..13]', () => {
   }
 });
 
-test('tier telemetry resets to NONE (-1) on invalid input, over-limit input, and unsupported failure', () => {
+test('tier telemetry resets to NONE (-1) on invalid input and when IR pipeline is disabled', () => {
   const ex = getHexEngineExports();
   ex.hex_engine_init();
 
-  // First succeed on T0.
+  // First succeed on unified IR pipeline.
   const ok = decompile(ex, [0x0b010000, 0xd65f03c0]);
   assert.equal(ok.status, HEX_OK);
-  assert.equal(ok.tier, TIER.T0_RESIDENT_IR);
+  assert.equal(ok.tier, TIER.PASS_IR_PIPELINE);
 
   // word_count == 0 -> error and tier reset to NONE.
   const zero = decompile(ex, []);
   assert.notEqual(zero.status, HEX_OK);
   assert.equal(zero.tier, TIER.NONE);
 
-  // Succeed again, then trigger unsupported (2-word svc+ret under JS_PARITY).
-  const ok2 = decompile(ex, [0x0b010000, 0xd65f03c0]);
-  assert.equal(ok2.tier, TIER.T0_RESIDENT_IR);
-  const unsup = decompile(ex, [0xd4000001, 0xd65f03c0], { flags: HEX_EMIT_FLAG_JS_PARITY });
+  // Succeed again with JS_PARITY (no-op on ARM64), then verify unsupported svc resets tier to NONE.
+  const ok2 = decompile(ex, [0x52800640, 0x1100f000, 0xd65f03c0], { flags: HEX_EMIT_FLAG_JS_PARITY });
+  assert.equal(ok2.status, HEX_OK);
+  assert.equal(ok2.tier, TIER.PASS_IR_PIPELINE);
+
+  const unsup = decompile(ex, [0xd4000001, 0xd65f03c0]);
   assert.notEqual(unsup.status, HEX_OK);
   assert.equal(unsup.tier, TIER.NONE);
 
-  // DISABLE_IR_PIPELINE skips ir_pipeline and falls back to general.
+  // DISABLE_IR_PIPELINE has no legacy fallback after Phase 6b retirement -> unsupported & NONE.
   const noIr = decompile(ex, [0xb4000060, 0x52800020, 0xd65f03c0, 0x52800040, 0xd65f03c0], {
     flags: HEX_EMIT_FLAG_DISABLE_IR_PIPELINE,
   });
-  assert.equal(noIr.status, HEX_OK);
-  assert.equal(noIr.tier, TIER.PASS_GENERAL);
+  assert.notEqual(noIr.status, HEX_OK);
+  assert.equal(noIr.tier, TIER.NONE);
 });

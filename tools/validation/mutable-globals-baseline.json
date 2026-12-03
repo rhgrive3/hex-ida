@@ -1,8 +1,8 @@
 {
   "version": 1,
   "targetDir": "cpp/src",
-  "totalMutableGlobals": 136,
-  "totalFilesWithGlobals": 30,
+  "totalMutableGlobals": 131,
+  "totalFilesWithGlobals": 29,
   "files": {
     "cpp/src/analysis/arm64_program_scan.cpp": {
       "count": 4,
@@ -165,16 +165,6 @@
         "g_opt_scratch_buf",
         "g_opt_scratch_arena",
         "g_opt_scratch_ready"
-      ]
-    },
-    "cpp/src/decompiler/passes/arm64_general_emit.cpp": {
-      "count": 5,
-      "names": [
-        "g_general_scratch_arena",
-        "g_rodata_va",
-        "g_rodata_ptr",
-        "g_rodata_len",
-        "g_general_loss_flags"
       ]
     },
     "cpp/src/decompiler/passes/arm64_ir_pipeline.cpp": {
