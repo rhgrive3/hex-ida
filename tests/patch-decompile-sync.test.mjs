@@ -1,3 +1,5 @@
+import { App } from '../js/app.js';
+import { TypeTransactionManager } from '../js/analysis/types/core/type-transaction.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AnalysisQueryAPI } from '../js/analysis/query/api.js';
@@ -201,3 +203,121 @@ test('patch.js provides errorEn for assembly and range validation errors', () =>
   assert.ok(e6.error && e6.errorEn);
 });
 
+
+
+function withMinimalDom(fn) {
+  const prevDoc = globalThis.document;
+  const noopEl = () => ({ className: '', textContent: '', style: {}, setAttribute() {}, addEventListener() {}, append() {}, remove() {}, querySelectorAll: () => [], children: [] });
+  globalThis.document = {
+    createElement: noopEl,
+    createTextNode: () => ({}),
+    getElementById: () => noopEl(),
+    dispatchEvent: () => true,
+  };
+  return Promise.resolve().then(fn).finally(() => { globalThis.document = prevDoc; });
+}
+
+function makeRealUndoApp(mockApp) {
+  mockApp._undoStack = [];
+  mockApp._redoStack = [];
+  mockApp._undoLimit = 50;
+  mockApp._applyingUndo = false;
+  mockApp._undoSeq = 0;
+  mockApp.__hexDecompileCache = new Map();
+  mockApp.viewer = { invalidateCount: 0, invalidate() { this.invalidateCount++; } };
+  mockApp.scheduleDeltaSave = () => {};
+  mockApp.recordUndo = App.prototype.recordUndo.bind(mockApp);
+  mockApp._applyUndoEntry = App.prototype._applyUndoEntry.bind(mockApp);
+  mockApp._shouldUndoTypeTxFirst = App.prototype._shouldUndoTypeTxFirst.bind(mockApp);
+  mockApp._shouldRedoTypeTxFirst = App.prototype._shouldRedoTypeTxFirst.bind(mockApp);
+  mockApp.undoEdit = App.prototype.undoEdit.bind(mockApp);
+  mockApp.redoEdit = App.prototype.redoEdit.bind(mockApp);
+  mockApp.patches = App.prototype._createPatchSet.call(mockApp, mockApp.patches);
+  return mockApp;
+}
+
+test('patch apply -> disable -> Undo (re-enabled + Pseudo-C synced) -> Redo (disabled + Pseudo-C synced)', () => withMinimalDom(async () => {
+  const app = makeRealUndoApp(makeMockApp());
+  const api = new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+  const built = assemble('mov w0, #9999; ret', 0x100000440n);
+  const orig = new Uint8Array([0x00, 0x00, 0x01, 0x0b, 0xc0, 0x03, 0x5f, 0xd6]);
+
+  app.patches.add(0x440n, orig, built.bytes, { addr: 0x100000440n, text: built.lines.join('; '), lines: built.lines });
+  app.recordUndo({ type: 'patch', action: 'add', offset: 0x440n, before: orig, after: built.bytes, meta: { addr: 0x100000440n, text: built.lines.join('; ') } });
+
+  // Disable patch and record toggle
+  app.patches.setEnabled(0x440n, false);
+  app.recordUndo({ type: 'patch-toggle', changes: [{ offset: 0x440n, beforeEnabled: true, afterEnabled: false }] });
+  let snap = await api.snapshot();
+  let dec = await api.decompile(snap, 0x100000440n);
+  assert.match(dec.value.pseudocode, /return a1 \+ a2/);
+
+  // Undo toggle -> patch is re-enabled and Pseudo-C returns 0x270F
+  assert.equal(app.undoEdit(), true);
+  assert.equal(app.patches.size, 1);
+  assert.equal(app.patches.isEnabled(0x440n), true);
+  snap = await api.snapshot();
+  dec = await api.decompile(snap, 0x100000440n);
+  assert.match(dec.value.pseudocode, /0x270[fF]|9999/);
+
+  // Redo toggle -> patch is disabled again and Pseudo-C returns a1 + a2
+  assert.equal(app.redoEdit(), true);
+  assert.equal(app.patches.size, 0);
+  assert.equal(app.patches.isEnabled(0x440n), false);
+  snap = await api.snapshot();
+  dec = await api.decompile(snap, 0x100000440n);
+  assert.match(dec.value.pseudocode, /return a1 \+ a2/);
+}));
+
+test('App.undoEdit/redoEdit orders patch edits and v6.typeTx edits chronologically and clears redo on new edit', () => withMinimalDom(() => {
+  const app = makeRealUndoApp(makeMockApp());
+  const typeTx = new TypeTransactionManager({ initialState: { types: {} } });
+  const events = [];
+  app.v6 = {
+    typeTx,
+    undoTypeEdit() {
+      const res = typeTx.undo();
+      if (res.ok) events.push('undo:type');
+      return res;
+    },
+    redoTypeEdit() {
+      const res = typeTx.redo();
+      if (res.ok) events.push('redo:type');
+      return res;
+    },
+  };
+
+  // 1. Patch A
+  const built = assemble('nop', 0x100000440n);
+  const orig = new Uint8Array([0x00, 0x00, 0x01, 0x0b]);
+  app.patches.add(0x440n, orig, built.bytes, { addr: 0x100000440n, text: 'nop' });
+  app.recordUndo({ type: 'patch', action: 'add', offset: 0x440n, before: orig, after: built.bytes, meta: { addr: 0x100000440n, text: 'nop' } });
+
+  // 2. Type edit B (same millisecond possible)
+  typeTx.begin({ label: 'type-edit' });
+  typeTx.recordDelta('notesDelta', { key: '0x100000440', after: 'int add(int, int)' });
+  typeTx.commit();
+
+  // First undoEdit() MUST undo Type edit B, not Patch A
+  assert.equal(app.undoEdit(), true);
+  assert.deepEqual(events, ['undo:type']);
+  assert.equal(app.patches.size, 1, 'Patch A remains active after undoing Type edit B');
+
+  // Redo edit restores Type edit B
+  assert.equal(app.redoEdit(), true);
+  assert.deepEqual(events, ['undo:type', 'redo:type']);
+
+  // Undo Type edit B again, then perform a new patch toggle -> typeTx.redoStack must be cleared
+  assert.equal(app.undoEdit(), true);
+  assert.equal(typeTx.redoStack.length, 1);
+  app.patches.setEnabled(0x440n, false);
+  app.recordUndo({ type: 'patch-toggle', changes: [{ offset: 0x440n, beforeEnabled: true, afterEnabled: false }] });
+  assert.equal(typeTx.redoStack.length, 0, 'new patch toggle clears typeTx.redoStack');
+  assert.equal(app._redoStack.length, 0, 'new patch toggle clears _redoStack');
+
+  // Undo toggle -> Undo Patch A
+  assert.equal(app.undoEdit(), true);
+  assert.equal(app.patches.isEnabled(0x440n), true);
+  assert.equal(app.undoEdit(), true);
+  assert.equal(app.patches.size, 0);
+}));

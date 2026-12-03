@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 
 import { PatchSet, patchedInstructionDisplay } from '../js/patch.js';
 import { setLang } from '../js/i18n.js';
+import { App } from '../js/app.js';
+import { TypeTransactionManager } from '../js/analysis/types/core/type-transaction.js';
 
 class ClassList {
   constructor(owner) { this.owner = owner; this.set = new Set(); }
@@ -387,4 +389,107 @@ test('showPatchEditor and stagePatchText support Hex editing and x86_64 quick pa
     setLang('ja');
     env.restore();
   }
+});
+
+test('manager: disable-all / enable-all and individual toggle record patch-toggle history and undo/redo cleanly', async () => {
+  const env = installDom();
+  setLang('en');
+  try {
+    const { showPatches } = await import('../js/tools-base.js');
+    const { app, state } = makeApp();
+    app._undoStack = [];
+    app._redoStack = [];
+    app._undoLimit = 50;
+    app._applyingUndo = false;
+    app._undoSeq = 0;
+    app.viewer = { invalidate() {} };
+    app.recordUndo = App.prototype.recordUndo.bind(app);
+    app._applyUndoEntry = App.prototype._applyUndoEntry.bind(app);
+    app._shouldUndoTypeTxFirst = App.prototype._shouldUndoTypeTxFirst.bind(app);
+    app._shouldRedoTypeTxFirst = App.prototype._shouldRedoTypeTxFirst.bind(app);
+    app.undoEdit = App.prototype.undoEdit.bind(app);
+    app.redoEdit = App.prototype.redoEdit.bind(app);
+
+    app.patches.add(0x1008n, [0, 0, 0x80, 0x52], [0x1f, 0x20, 0x03, 0xd5], { addr: 0x1008n, text: 'nop' });
+    app.patches.add(0x100cn, [0xc0, 0x03, 0x5f, 0xd6], [0x1f, 0x20, 0x03, 0xd5], { addr: 0x100cn, text: 'nop' });
+    showPatches(app, 0x1008n);
+
+    // Disable all -> recorded in undoStack
+    visibleSheet(env.overlays).querySelectorAll('button').find((b) => b.textContent === 'Disable all (test original)').click();
+    assert.equal(app.patches.size, 0);
+    assert.equal(app._undoStack.at(-1)?.type, 'patch-toggle');
+    assert.equal(app._undoStack.at(-1)?.changes?.length, 2);
+
+    // Undo disable-all -> both re-enabled
+    assert.equal(app.undoEdit(), true);
+    assert.equal(app.patches.size, 2);
+    assert.equal(state.patches, 2);
+
+    // Redo disable-all -> both disabled again
+    assert.equal(app.redoEdit(), true);
+    assert.equal(app.patches.size, 0);
+
+    // New Enable all after Undo discards redoStack
+    assert.equal(app.undoEdit(), true);
+    assert.equal(app._redoStack.length, 1);
+    showPatches(app, 0x1008n);
+    // Individual toggle on first row -> records patch-toggle and clears redoStack
+    const row = visibleSheet(env.overlays).querySelectorAll('.tappable').find((r) => /0x00001008/.test(r.textContent));
+    assert.ok(row, 'patch row present');
+    row.click();
+    const disableMenuItem = env.overlays.querySelectorAll('button').find((b) => b.textContent === 'Disable (keep it)') || document.body.querySelectorAll('button').find((b) => b.textContent === 'Disable (keep it)');
+    assert.ok(disableMenuItem, 'Disable menu item present');
+    disableMenuItem.click();
+    assert.equal(app.patches.size, 1);
+    assert.equal(app._redoStack.length, 0, 'new toggle after undo discards redoStack');
+  } finally { setLang('ja'); env.restore(); }
+});
+
+test('undoToast button routes through shared chronological app.undoEdit() path', async () => {
+  const env = installDom();
+  setLang('en');
+  try {
+    const { stagePatchText } = await import('../js/tools-base.js');
+    const { app } = makeApp();
+    app._undoStack = [];
+    app._redoStack = [];
+    app._undoLimit = 50;
+    app._applyingUndo = false;
+    app._undoSeq = 0;
+    app.viewer = { invalidate() {} };
+    app.recordUndo = App.prototype.recordUndo.bind(app);
+    app._applyUndoEntry = App.prototype._applyUndoEntry.bind(app);
+    app._shouldUndoTypeTxFirst = App.prototype._shouldUndoTypeTxFirst.bind(app);
+    app._shouldRedoTypeTxFirst = App.prototype._shouldRedoTypeTxFirst.bind(app);
+    app.undoEdit = App.prototype.undoEdit.bind(app);
+    app.redoEdit = App.prototype.redoEdit.bind(app);
+
+    const typeTx = new TypeTransactionManager({ initialState: { types: {} } });
+    let typeUndone = 0;
+    app.v6 = {
+      typeTx,
+      undoTypeEdit() { const r = typeTx.undo(); if (r.ok) typeUndone++; return r; },
+      redoTypeEdit() { return typeTx.redo(); },
+    };
+
+    // 1. Patch A -> creates undoToast with Undo button
+    const res = await stagePatchText(app, 0x1000n, 'nop');
+    assert.equal(res.ok, true);
+    assert.equal(app.patches.size, 1);
+    const toastUndoBtn = env.overlays.querySelector('.toast-action') || document.body.querySelector('.toast-action');
+    assert.ok(toastUndoBtn, 'undoToast rendered Undo button');
+
+    // 2. Type edit B occurs after Patch A
+    typeTx.begin({ label: 'type-edit' });
+    typeTx.recordDelta('notesDelta', { key: '0x1000', after: 'void f()' });
+    typeTx.commit();
+
+    // 3. Clicking residual Patch A toast Undo button must undo latest edit (Type edit B) first, then Patch A on second click
+    toastUndoBtn.click();
+    assert.equal(typeUndone, 1, 'toast Undo undid Type edit B first');
+    assert.equal(app.patches.size, 1, 'Patch A still present until next undo');
+
+    toastUndoBtn.click();
+    assert.equal(app.patches.size, 0, 'second click undid Patch A');
+  } finally { setLang('ja'); env.restore(); }
 });

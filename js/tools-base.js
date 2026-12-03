@@ -1673,7 +1673,19 @@ export function showPatches(app, targetAddr = null) {
       if (typeof app.patches.setEnabled === 'function') {
         more.append(button(anyOff ? pick('全部有効にする', 'Enable all') : pick('全部オフにする（元の動きで試す）', 'Disable all (test original)'), 'chip', () => {
           let failed = 0;
-          for (const it of all) { try { app.patches.setEnabled(it.offset, anyOff); } catch { failed++; } }
+          const changes = [];
+          for (const it of all) {
+            const beforeEnabled = Boolean(it.enabled);
+            if (beforeEnabled === anyOff) continue;
+            try {
+              if (app.patches.setEnabled(it.offset, anyOff)) {
+                changes.push({ offset: it.offset, beforeEnabled, afterEnabled: anyOff });
+              }
+            } catch { failed++; }
+          }
+          if (changes.length) {
+            app.recordUndo?.({ type: 'patch-toggle', changes });
+          }
           app.store?.set?.({ patches: app.patches.size });
           render();
           if (failed) toast(pick(`${failed} 件は他のパッチと重なるため有効にできませんでした`, `${failed} patch(es) overlap another patch and stayed off`));
@@ -1709,15 +1721,22 @@ export function showPatches(app, targetAddr = null) {
   };
 
   function toggle(it) {
+    const beforeEnabled = Boolean(it.enabled);
+    const afterEnabled = !beforeEnabled;
     try {
-      app.patches.setEnabled(it.offset, !it.enabled);
+      app.patches.setEnabled(it.offset, afterEnabled);
     } catch (err) {
       alertDialog(pick('有効にできません', 'Cannot enable'), userError(err, pick('有効な別のパッチと重なっています。', 'It overlaps another enabled patch.')));
       return;
     }
+    app.recordUndo?.({
+      type: 'patch-toggle',
+      changes: [{ offset: it.offset, beforeEnabled, afterEnabled }],
+      meta: { addr: it.addr, text: it.text },
+    });
     app.store?.set?.({ patches: app.patches.size });
     render();
-    toast(it.enabled ? pick('オフにしました（一覧には残ります）', 'Disabled (kept in the list)') : pick('有効にしました', 'Enabled'));
+    toast(beforeEnabled ? pick('オフにしました（一覧には残ります）', 'Disabled (kept in the list)') : pick('有効にしました', 'Enabled'));
   }
 
   sheet.body.append(body);
@@ -2178,8 +2197,10 @@ export async function quickPatchAt(app, addr, actionId, insnArg = null) {
 
 /** 「元に戻す」ボタン付きのお知らせ。⌘Z / Ctrl+Z と同じ動き。 */
 function undoToast(app, message) {
-  toast(message, typeof app?.undoEdit === 'function'
-    ? { action: { label: pick('元に戻す', 'Undo'), onClick: () => app.undoEdit() } }
+  const canUndoUnified = typeof app?.undoUnifiedEdit === 'function';
+  const canUndo = canUndoUnified || typeof app?.undoEdit === 'function';
+  toast(message, canUndo
+    ? { action: { label: pick('元に戻す', 'Undo'), onClick: () => (canUndoUnified ? app.undoUnifiedEdit() : app.undoEdit()) } }
     : {});
 }
 

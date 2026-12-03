@@ -2741,12 +2741,19 @@ export class App {
 
   recordUndo(entry) {
     if (this._applyingUndo || !entry || typeof entry !== 'object') return false;
-    if (entry.type !== 'name' && entry.type !== 'comment' && entry.type !== 'patch') return false;
+    if (entry.type !== 'name' && entry.type !== 'comment' && entry.type !== 'patch' && entry.type !== 'patch-toggle') return false;
+    const seq = (this._undoSeq = (this._undoSeq || 0) + 1);
+    if (typeof entry._seq !== 'number' || !Number.isFinite(entry._seq)) entry._seq = seq;
+    entry._ts = Date.now();
+    entry._typeTxRevisionAtRecord = this.v6?.typeTx?.revision ?? null;
     this._undoStack.push(entry);
     if (this._undoStack.length > this._undoLimit) {
       this._undoStack.splice(0, this._undoStack.length - this._undoLimit);
     }
     this._redoStack.length = 0;
+    if (Array.isArray(this.v6?.typeTx?.redoStack)) {
+      this.v6.typeTx.redoStack.length = 0;
+    }
     return true;
   }
 
@@ -2819,6 +2826,27 @@ export class App {
       toast(isUndo ? pick('パッチを元に戻しました', 'Undid patch') : pick('パッチをやり直しました', 'Redid patch'));
       return true;
     }
+    if (entry.type === 'patch-toggle') {
+      const changes = Array.isArray(entry.changes) ? entry.changes : [];
+      if (!changes.length) return false;
+      const ordered = isUndo ? changes.slice().reverse() : changes;
+      try {
+        for (const item of ordered) {
+          if (!item || item.offset == null) continue;
+          const offset = BigInt(item.offset);
+          const targetEnabled = isUndo ? Boolean(item.beforeEnabled) : Boolean(item.afterEnabled);
+          this.patches.setEnabled?.(offset, targetEnabled);
+        }
+      } catch {
+        toast(pick('パッチの元に戻す/やり直しが競合しました', 'Patch undo/redo conflicted with another patch'));
+        return false;
+      }
+      this.store.set({ patches: this.patches.size });
+      this.viewer?.invalidate?.();
+      this.updateChrome?.();
+      toast(isUndo ? pick('パッチの有効/無効を元に戻しました', 'Undid patch toggle') : pick('パッチの有効/無効をやり直しました', 'Redid patch toggle'));
+      return true;
+    }
     return false;
   }
 
@@ -2827,13 +2855,55 @@ export class App {
     this._redoStack.length = 0;
   }
 
+  _shouldUndoTypeTxFirst() {
+    const typeTx = this.v6?.typeTx;
+    if (!typeTx?.canUndo?.() || typeof this.v6?.undoTypeEdit !== 'function') return false;
+    if (!this._undoStack.length) return true;
+    const appTop = this._undoStack[this._undoStack.length - 1];
+    const typeTop = typeTx.undoStack?.[typeTx.undoStack.length - 1] || null;
+    if (!typeTop) return false;
+    if (typeof appTop._seq === 'number' && typeof typeTop._seq === 'number') {
+      return typeTop._seq > appTop._seq;
+    }
+    if (appTop._typeTxRevisionAtRecord != null && typeof typeTx.revision === 'number' && typeTx.revision > appTop._typeTxRevisionAtRecord) {
+      return true;
+    }
+    const typeTs = Number(typeTop.committedAt ?? typeTop.startedAt ?? 0);
+    const appTs = Number(appTop._ts ?? appTop.startedAt ?? 0);
+    return typeTs > appTs;
+  }
+
+  _shouldRedoTypeTxFirst() {
+    const typeTx = this.v6?.typeTx;
+    if (!typeTx?.canRedo?.() || typeof this.v6?.redoTypeEdit !== 'function') return false;
+    if (!this._redoStack.length) return true;
+    const appTop = this._redoStack[this._redoStack.length - 1];
+    const typeTop = typeTx.redoStack?.[typeTx.redoStack.length - 1] || null;
+    if (!typeTop) return false;
+    if (typeof appTop._undoneSeq === 'number' && typeof typeTop._undoneSeq === 'number') {
+      return typeTop._undoneSeq > appTop._undoneSeq;
+    }
+    const typeTs = Number(typeTop.committedAt ?? typeTop.startedAt ?? 0);
+    const appTs = Number(appTop._ts ?? appTop.startedAt ?? 0);
+    return typeTs > appTs;
+  }
+
   undoEdit() {
+    if (this._shouldUndoTypeTxFirst()) {
+      const topTx = this.v6.typeTx.undoStack?.[this.v6.typeTx.undoStack.length - 1] || null;
+      const res = this.v6.undoTypeEdit();
+      if (res?.ok && topTx) {
+        topTx._undoneSeq = (this._undoSeq = (this._undoSeq || 0) + 1);
+      }
+      return Boolean(res?.ok);
+    }
     if (!this._undoStack.length) return false;
     const entry = this._undoStack.pop();
     this._applyingUndo = true;
     try {
       const ok = this._applyUndoEntry(entry, 'undo');
       if (ok) {
+        entry._undoneSeq = (this._undoSeq = (this._undoSeq || 0) + 1);
         this._redoStack.push(entry);
         if (this._redoStack.length > this._undoLimit) {
           this._redoStack.splice(0, this._redoStack.length - this._undoLimit);
@@ -2846,12 +2916,22 @@ export class App {
   }
 
   redoEdit() {
+    if (this._shouldRedoTypeTxFirst()) {
+      const topTx = this.v6.typeTx.redoStack?.[this.v6.typeTx.redoStack.length - 1] || null;
+      const res = this.v6.redoTypeEdit();
+      if (res?.ok && topTx) {
+        topTx._seq = (this._undoSeq = (this._undoSeq || 0) + 1);
+      }
+      return Boolean(res?.ok);
+    }
     if (!this._redoStack.length) return false;
     const entry = this._redoStack.pop();
     this._applyingUndo = true;
     try {
       const ok = this._applyUndoEntry(entry, 'redo');
       if (ok) {
+        entry._seq = (this._undoSeq = (this._undoSeq || 0) + 1);
+        entry._typeTxRevisionAtRecord = this.v6?.typeTx?.revision ?? null;
         this._undoStack.push(entry);
         if (this._undoStack.length > this._undoLimit) {
           this._undoStack.splice(0, this._undoStack.length - this._undoLimit);
