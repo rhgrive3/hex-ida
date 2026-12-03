@@ -421,7 +421,7 @@ export function isHelperPreludeLine(text) {
   if (trimmed === '#endif') return true;
   if (isBitfieldHelperPreludeComment(trimmed) || isBitfieldHelperPreludeDeclaration(trimmed)) return true;
   if (ATOMIC_COMPAT_LINES.has(trimmed)) return true;
-  if (trimmed === '#if defined(__GLIBC__)' || trimmed === '#if defined(__GLIBC__) || defined(__GNUC__)'
+  if (trimmed === '#if defined(__GLIBC__)'
     || trimmed === '#if !defined(__USE_FORTIFY_LEVEL) || __USE_FORTIFY_LEVEL == 0') return true;
   if (GLIBC_CHK_PROTO_SET.has(trimmed)) return true;
   const helperGuard = /^#(?:ifndef|define)\s+__hex_helper_([A-Za-z0-9_]+)_defined$/.exec(trimmed);
@@ -484,7 +484,7 @@ export function extractHelperPreludeBlocks(text) {
       }
     }
     // Guarded GLIBC alias / *_chk block: #if defined(__GLIBC__) ... #endif (tracks nested #if/#ifndef)
-    if (trimmed === '#if defined(__GLIBC__)' || trimmed === '#if defined(__GLIBC__) || defined(__GNUC__)') {
+    if (trimmed === '#if defined(__GLIBC__)') {
       const blockLines = [trimmed];
       const names = new Set();
       let depth = 1;
@@ -5008,7 +5008,7 @@ export function closeFunctionOutput(result, options = {}) {
       const needProto = Boolean(chkInfo && !existingLineTexts.has(chkInfo.proto) && !emittedChkProtos.has(chkTarget));
       if (needAlias || needProto) {
         glibcAliasPrelude.push(
-          { kind: 'decl', indent: 0, text: chkTarget === '__stack_chk_fail' ? '#if defined(__GLIBC__) || defined(__GNUC__)' : '#if defined(__GLIBC__)', row: null, addr: null, note: null, source: entrySource },
+          { kind: 'decl', indent: 0, text: '#if defined(__GLIBC__)', row: null, addr: null, note: null, source: entrySource },
         );
         if (needProto) {
           if (chkInfo.guardFortify) {
@@ -5039,7 +5039,7 @@ export function closeFunctionOutput(result, options = {}) {
       }
     } else if (chkInfo && !existingLineTexts.has(chkInfo.proto) && !emittedChkProtos.has(chkTarget)) {
       glibcAliasPrelude.push(
-        { kind: 'decl', indent: 0, text: chkTarget === '__stack_chk_fail' ? '#if defined(__GLIBC__) || defined(__GNUC__)' : '#if defined(__GLIBC__)', row: null, addr: null, note: null, source: entrySource },
+        { kind: 'decl', indent: 0, text: '#if defined(__GLIBC__)', row: null, addr: null, note: null, source: entrySource },
       );
       if (chkInfo.guardFortify) {
         glibcAliasPrelude.push(

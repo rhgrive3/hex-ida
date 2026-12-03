@@ -130,6 +130,10 @@ export function decompile(model, opts) {
     ('sub_' + (o.addr != null ? o.addr.toString(16).toUpperCase() : '0'));
   const name = sanitizeLegacyCallLabel(rawName);
   const signature = signatureOf(name, types, o.notes, o.addr);
+  // The stack protector is an external compiler runtime ABI, not a stripped
+  // libc alias. Declare it before the function even without libc headers.
+  const stackProtectorCall = body.find((item) => /\b__stack_chk_fail\s*\(/.test(item.text));
+  if (stackProtectorCall) out.push(line('decl', 0, 'extern void __stack_chk_fail(void);', stackProtectorCall.row, stackProtectorCall.addr));
   out.push(line('sig', 0, signature, insns[0].row, insns[0].address));
   out.push(line('ctrl', 0, '{', insns[0].row));
 
@@ -3644,7 +3648,8 @@ function callStatement(insn, ctx, mk) {
   }
 
   const cleanName = name ? sanitizeLegacyCallLabel(name) : null;
-  const label = cleanName || (target != null ? 'sub_' + target.toString(16).toUpperCase() : indirectName(insn, ctx));
+  const label = !custom && knownCallPrototype(name)?.name === 'stack_chk_fail'
+    ? '__stack_chk_fail' : (cleanName || (target != null ? 'sub_' + target.toString(16).toUpperCase() : indirectName(insn, ctx)));
   const argReads = [];
   const args = callArguments(call, ctx, name || cleanName, argReads);
   const callExpr = label + '(' + args.join(', ') + ')';
