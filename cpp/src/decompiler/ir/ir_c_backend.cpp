@@ -1246,16 +1246,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
     if (ins.op == OP_CONST || ins.op == OP_ADDR_GLOBAL || ins.op == OP_COPY) {
       continue;
     }
-    if (ins.var_idx >= 0) {
-      const bool multi_use = use_counts[i] > 1u;
-      const bool side_eff = ir_op_has_side_effect(ins.op);
-      const bool is_user_renamed =
-          (static_cast<uint32_t>(ins.var_idx) < name_table.var_count &&
-           (name_table.vars[ins.var_idx].renamed_by_user != 0u ||
-            name_table.vars[ins.var_idx].named_by_til != 0u));
-      if (multi_use || side_eff || is_user_renamed) {
-        materialized[i] = 1u;
-      }
+    if (ins.reg_class == REG_CLASS_MEM || ins.reg_class == REG_CLASS_FLAGS) continue;
+    const bool multi_use = use_counts[i] > 1u;
+    const bool side_eff = ir_op_has_side_effect(ins.op);
+    const bool is_user_renamed =
+        (ins.var_idx >= 0 && static_cast<uint32_t>(ins.var_idx) < name_table.var_count &&
+         (name_table.vars[ins.var_idx].renamed_by_user != 0u ||
+          name_table.vars[ins.var_idx].named_by_til != 0u));
+    // Naming is not a prerequisite for a real SSA definition. In particular,
+    // an inlined load/call with several users must not be evaluated repeatedly.
+    if (multi_use || (side_eff && (ins.var_idx >= 0 || use_counts[i] > 0u)) || is_user_renamed) {
+      materialized[i] = 1u;
     }
   }
 
@@ -1275,10 +1276,45 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
       const uint32_t v = follow_copies(input.insts, inst_count, input.phi_args[p].val);
       if (v == kNoVal || v >= inst_count || v == i) continue;
       const IrInst& vi = input.insts[v];
-      if (vi.dead != 0u || !ir_op_produces_value(vi.op) || vi.var_idx < 0) continue;
+      if (vi.dead != 0u || !ir_op_produces_value(vi.op) ||
+          vi.reg_class == REG_CLASS_MEM || vi.reg_class == REG_CLASS_FLAGS) continue;
       if (vi.op == OP_CONST || vi.op == OP_ADDR_GLOBAL || vi.op == OP_COPY) continue;
       materialized[v] = 1u;
     }
+  }
+
+  // Cut long straight-line expression chains at actual SSA definitions,
+  // rather than inventing an undeclared variable at the recursion limit.
+  // Earlier definitions are processed in emission order. PHIs are already
+  // materialized; unusual forward dependencies still go through validation.
+  uint8_t* expr_depth = hex::arena_alloc_zeroed<uint8_t>(arena, inst_count > 0u ? inst_count : 1u);
+  if (!expr_depth) {
+    res.arena_oom = true;
+    res.arena_bytes_used = arena.used() - arena_start;
+    return res;
+  }
+  static constexpr uint8_t kMaterializeDepth = 12u;
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    const IrInst& ins = input.insts[i];
+    if (ins.dead != 0u || materialized[i] != 0u || !ir_op_produces_value(ins.op) ||
+        ins.op == OP_CONST || ins.op == OP_ADDR_GLOBAL || ins.op == OP_COPY ||
+        ins.reg_class == REG_CLASS_FLAGS || ins.reg_class == REG_CLASS_MEM ||
+        ins.block >= input.block_count) continue;
+    uint8_t max_depth = 0u;
+    auto observe = [&](uint32_t raw_id) {
+      const uint32_t v = follow_copies(input.insts, inst_count, raw_id);
+      if (v < i && materialized[v] == 0u && expr_depth[v] > max_depth) max_depth = expr_depth[v];
+    };
+    observe(ins.src0);
+    observe(ins.src1);
+    observe(ins.src2);
+    if (select_cmps[i].op != CMP_NONE && select_cmps[i].is_const == 0u) {
+      observe(select_cmps[i].lhs);
+      observe(select_cmps[i].rhs);
+    }
+    if (magic_divs[i].matched != 0u && magic_divs[i].is_modulo != 0u) observe(magic_divs[i].dividend);
+    expr_depth[i] = static_cast<uint8_t>(max_depth + 1u);
+    if (expr_depth[i] >= kMaterializeDepth) materialized[i] = 1u;
   }
 
   // ---------------------------------------------------------------------------
@@ -1718,6 +1754,45 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
         blk_has_phi[input.insts[i].block] = 1u;
         ++phi_total;
       }
+    }
+
+    // A missing or invalid incoming argument is not fixed by declaring
+    // the PHI local. Validate every live PHI before emitting copies.
+    for (uint32_t i = 0u; i < inst_count; ++i) {
+      const IrInst& ph = input.insts[i];
+      if (!phi_copyable(ph) || use_counts[i] == 0u) continue;
+      if (!input.phi_args || ph.phi_cnt == 0u ||
+          ph.phi_off > input.phi_arg_count ||
+          ph.phi_cnt > input.phi_arg_count - ph.phi_off) {
+        ++res.unassigned_phi_count;
+        continue;
+      }
+      bool has_definition = false;
+      for (uint32_t k = 0u; k < ph.phi_cnt; ++k) {
+        const PhiArg& arg = input.phi_args[ph.phi_off + k];
+        const uint32_t v = follow_copies(input.insts, inst_count, arg.val);
+        if (arg.pred_blk >= bc || v == kNoVal || v >= inst_count || input.insts[v].dead != 0u) {
+          ++res.unassigned_phi_count;
+          continue;
+        }
+        const StructurerBlock& pred = sblocks[arg.pred_blk];
+        bool is_edge = false;
+        if (pred.term_op == TERM_BR) {
+          is_edge = pred.succ_true == static_cast<int32_t>(ph.block);
+        } else if (pred.term_op == TERM_COND_FLAG || pred.term_op == TERM_COND_ZERO ||
+                   pred.term_op == TERM_COND_BIT) {
+          is_edge = pred.succ_true == static_cast<int32_t>(ph.block) ||
+                    pred.succ_false == static_cast<int32_t>(ph.block);
+        } else if (pred.term_op == TERM_SWITCH) {
+          is_edge = pred.switch_default == static_cast<int32_t>(ph.block);
+          for (uint32_t t = 0u; t < pred.switch_target_count && !is_edge; ++t) {
+            is_edge = pred.switch_targets[t].target_block == static_cast<int32_t>(ph.block);
+          }
+        }
+        if (!is_edge) ++res.unassigned_phi_count;
+        if (is_edge && v != i) has_definition = true;
+      }
+      if (!has_definition) ++res.unassigned_phi_count;
     }
 
     // Count copies on edge p -> s.
