@@ -384,19 +384,63 @@ class CfgStructurer {
         }
       }
     }
+    // Build dominator tree Euler tour (tin/tout) for O(1) dominance queries.
+    dom_tin_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    dom_tout_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    uint32_t* d_off = hex::arena_alloc_zeroed<uint32_t>(*arena_, static_cast<size_t>(n_) + 1u);
+    uint32_t* d_cur = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    uint32_t* d_dst = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    uint32_t* st_n = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    uint32_t* st_e = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    if (!dom_tin_ || !dom_tout_ || !d_off || !d_cur || !d_dst || !st_n || !st_e) return false;
+    for (uint32_t ri = 1u; ri < rpo_len_; ++ri) {
+      const uint32_t b = rpo_order_[ri];
+      const int32_t p = idom_[b];
+      if (p >= 0 && static_cast<uint32_t>(p) < n_ && static_cast<uint32_t>(p) != b) {
+        d_off[static_cast<uint32_t>(p) + 1u]++;
+      }
+    }
+    for (uint32_t i = 0u; i < n_; ++i) {
+      d_off[i + 1u] += d_off[i];
+      d_cur[i] = d_off[i];
+    }
+    for (uint32_t ri = 1u; ri < rpo_len_; ++ri) {
+      const uint32_t b = rpo_order_[ri];
+      const int32_t p = idom_[b];
+      if (p >= 0 && static_cast<uint32_t>(p) < n_ && static_cast<uint32_t>(p) != b) {
+        d_dst[d_cur[static_cast<uint32_t>(p)]++] = b;
+      }
+    }
+    uint32_t timer = 1u;
+    uint32_t sp = 0u;
+    const uint32_t root = cfg_.entry_block;
+    dom_tin_[root] = timer++;
+    st_n[sp] = root;
+    st_e[sp] = d_off[root];
+    ++sp;
+    while (sp > 0u) {
+      const uint32_t u = st_n[sp - 1u];
+      uint32_t& ei = st_e[sp - 1u];
+      if (ei < d_off[u + 1u]) {
+        const uint32_t v = d_dst[ei++];
+        if (dom_tin_[v] == 0u) {
+          dom_tin_[v] = timer++;
+          st_n[sp] = v;
+          st_e[sp] = d_off[v];
+          ++sp;
+        }
+      } else {
+        dom_tout_[u] = timer;
+        --sp;
+      }
+    }
     return true;
   }
 
   bool dominates(uint32_t a, uint32_t b) const {
     if (a == b) return true;
     if (rpo_index_[a] < 0 || rpo_index_[b] < 0) return false;
-    int32_t cur = static_cast<int32_t>(b);
-    for (uint32_t step = 0u; step <= rpo_len_; ++step) {
-      if (cur == static_cast<int32_t>(a)) return true;
-      if (cur < 0 || cur == idom_[cur]) return false;
-      cur = idom_[cur];
-    }
-    return false;
+    return dom_tin_[a] > 0u && dom_tin_[a] <= dom_tin_[b] && dom_tin_[b] < dom_tout_[a];
   }
 
   bool check_reducibility(bool& out_irreducible) {
@@ -1358,6 +1402,8 @@ class CfgStructurer {
   uint32_t rpo_len_ = 0u;
 
   int32_t* idom_ = nullptr;
+  uint32_t* dom_tin_ = nullptr;
+  uint32_t* dom_tout_ = nullptr;
   int32_t* ipdom_ = nullptr;
 
   int32_t* header_to_loop_ = nullptr;

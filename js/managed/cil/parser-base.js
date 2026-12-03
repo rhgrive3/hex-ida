@@ -1,5 +1,6 @@
 import { deepFreeze } from '../../core/identity/index.js';
 import { createManagedImageId, createManagedModuleId } from '../shared/identity.js';
+import { createCilMetadataAdmission, isCilMetadataResourceLimit, isCilMetadataBudgetConfigError } from './metadata-budget.js';
 import { CLI_HEADER_SIZE, validateCliHeaderSize } from './cli-header.js';
 import { validateMetadataTableValidMask } from './metadata-layout.js';
 
@@ -37,13 +38,15 @@ export function align4(offset) {
   return aligned;
 }
 
-function parseStringsHeap(bytes, offset, size) {
+function parseStringsHeap(bytes, offset, size, admission = null) {
   checkedRange(bytes, offset, size, 'cil-metadata-strings-out-of-bounds');
   if (size < 1 || bytes[offset] !== 0) fail('cil-invalid-strings-heap-zero-entry');
+  if (admission) admission.chargeStringBytes(size);
   const strings = [];
   let position = offset;
   const end = offset + size;
   while (position < end) {
+    if (admission) admission.chargeOperations(1);
     const start = position;
     while (position < end && bytes[position] !== 0) position++;
     let value;
@@ -53,7 +56,10 @@ function parseStringsHeap(bytes, offset, size) {
       fail('cil-invalid-strings-utf8');
     }
     if (position < end) position++;
-    if (value) strings.push(value);
+    if (value) {
+      if (admission) admission.chargeObjects(1);
+      strings.push(value);
+    }
   }
   return strings;
 }
@@ -350,7 +356,8 @@ function parseArrayShape(bytes, offset, code) {
   pos = parsed.nextOffset;
   for (let index = 0; index < lowerBounds; index++) {
     const startPos = pos;
-    const raw = readSignatureCompressed(bytes, pos, code);
+    let raw;
+    try { raw = readCompressedInt(bytes, pos); } catch { fail(code); }
     const width = raw.nextOffset - startPos;
     const u = raw.value;
     const signed = width === 1
@@ -359,6 +366,8 @@ function parseArrayShape(bytes, offset, code) {
         ? ((u & 1) ? ((u >> 1) | ~0x1fff) : (u >> 1))
         : ((u & 1) ? ((u >>> 1) | ~0x0fffffff) : (u >>> 1));
     if (!Number.isSafeInteger(signed)) fail(code);
+    if (width === 2 && signed >= -64 && signed <= 63) fail(code);
+    if (width === 4 && signed >= -8192 && signed <= 8191) fail(code);
     pos = raw.nextOffset;
   }
   return pos;
@@ -514,7 +523,7 @@ function localVarSignatureBlob(bytes, token, metadataInfo) {
   return heap.subarray(nextOffset, nextOffset + length);
 }
 
-function parseMetadataRoot(bytes, view, metadataOffset, metadataSize, { headerOnly = false } = {}) {
+function parseMetadataRoot(bytes, view, metadataOffset, metadataSize, { headerOnly = false, admission = null } = {}) {
   checkedRange(bytes, metadataOffset, metadataSize, 'cil-metadata-root-out-of-bounds');
   const metadataEnd = metadataOffset + metadataSize;
   if (readU32(view, metadataOffset, 'cil-metadata-root-truncated') !== 0x424a5342) fail('cil-metadata-signature-invalid');
@@ -548,7 +557,7 @@ function parseMetadataRoot(bytes, view, metadataOffset, metadataSize, { headerOn
   if (headerOnly) {
     return Object.freeze({ runtimeVersion, strings: [], moduleName: null, methodRvas: [], standAloneSigBlobIndexes: [], typeDefOrRefCounts: null, blobStream });
   }
-  const strings = stringStream ? parseStringsHeap(bytes, stringStream.offset, stringStream.size) : [];
+  const strings = stringStream ? parseStringsHeap(bytes, stringStream.offset, stringStream.size, admission) : [];
   const tables = parseMetadataTables(bytes, view, tableStream, stringStream);
   return Object.freeze({
     runtimeVersion,
@@ -794,9 +803,18 @@ function parseMethodBody(bytes, view, offset, metadataInfo = null) {
   };
 }
 
+function normalizeCilBytes(bytes) {
+  if (!bytes) return null;
+  if (bytes instanceof Uint8Array) return bytes;
+  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+  if (Array.isArray(bytes)) return Uint8Array.from(bytes);
+  return null;
+}
+
 export function probeCil(bytes, options = {}) {
-  if (!bytes || bytes.length < 64) return { supported: false, confidence: 0, reason: 'too-small' };
-  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const u8 = normalizeCilBytes(bytes);
+  if (!u8 || u8.length < 64) return { supported: false, confidence: 0, reason: 'too-small' };
 
   // A PE image is CLI only when its optional-header CLI directory resolves
   // through a section to a structurally valid CLI header and metadata root.
@@ -806,12 +824,15 @@ export function probeCil(bytes, options = {}) {
       const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
       const layout = readPeCliLayout(u8, view);
       if (layout?.cliPresent) {
-        parseMetadataRoot(u8, view, layout.metadataOffset, layout.metadataSize, { headerOnly: options?.headerOnly === true });
+        const admission = options?.headerOnly === true ? null : (options?.metadataAdmission ?? createCilMetadataAdmission(options));
+        parseMetadataRoot(u8, view, layout.metadataOffset, layout.metadataSize, { headerOnly: options?.headerOnly === true, admission });
         return { supported: true, confidence: 1.0, formatVersion: 'pe-cli', vmSpecEdition: 'clr-v4' };
       }
       return { supported: false, confidence: 0, reason: layout?.cliPresent === false ? 'cli-directory-missing' : 'invalid-pe-cli' };
     } catch (error) {
-      if (error?.message === 'cil-invalid-strings-utf8') throw error;
+      if (isCilMetadataResourceLimit(error)) return { supported: false, confidence: 0, reason: error.code, status: 'resource-limited', resourceLimited: true };
+      if (isCilMetadataBudgetConfigError(error)) throw error;
+      if (error?.message === 'cil-invalid-strings-utf8') return { supported: false, confidence: 0, reason: 'cil-invalid-strings-utf8' };
       return { supported: false, confidence: 0, reason: 'malformed-pe-cli' };
     }
   }
@@ -830,7 +851,7 @@ export function probeCil(bytes, options = {}) {
 }
 
 export function readCompressedInt(bytes, offset) {
-  if (offset >= bytes.length) fail('cil-truncated-compressed-int');
+  if (!bytes || !Number.isSafeInteger(offset) || offset < 0 || offset >= bytes.length) fail('cil-truncated-compressed-int');
   const b0 = bytes[offset];
   if ((b0 & 0x80) === 0) {
     return { value: b0, nextOffset: offset + 1 };
@@ -848,9 +869,11 @@ export function readCompressedInt(bytes, offset) {
 }
 
 export function parseCil(bytes, options = {}) {
-  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const u8 = normalizeCilBytes(bytes);
+  if (!u8) fail('cil-unsupported-binary');
   const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-  const probe = probeCil(u8);
+  const admission = options?.metadataAdmission ?? createCilMetadataAdmission(options);
+  const probe = probeCil(u8, { headerOnly: true });
   if (!probe.supported) {
     // The public frontend gates on probeCil. Keep the low-level parser's
     // precise truncation/descriptor errors for plausible raw roots while a
@@ -874,7 +897,7 @@ export function parseCil(bytes, options = {}) {
   let bsjbOffset = peCli?.metadataOffset ?? -1;
   let metadataInfo = null;
   if (peCli?.cliPresent) {
-    metadataInfo = parseMetadataRoot(u8, view, peCli.metadataOffset, peCli.metadataSize);
+    metadataInfo = parseMetadataRoot(u8, view, peCli.metadataOffset, peCli.metadataSize, { admission });
     strings = [...metadataInfo.strings];
     runtimeVersion = metadataInfo.runtimeVersion || runtimeVersion;
   } else {
@@ -883,7 +906,7 @@ export function parseCil(bytes, options = {}) {
       bsjbOffset = rawRoot.offset;
       runtimeVersion = rawRoot.runtimeVersion || runtimeVersion;
       const stringStream = rawRoot.streams.find((stream) => stream.name === '#Strings');
-      if (stringStream) strings = parseStringsHeap(u8, stringStream.offset, stringStream.size);
+      if (stringStream) strings = parseStringsHeap(u8, stringStream.offset, stringStream.size, admission);
     }
   }
 

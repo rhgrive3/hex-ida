@@ -43,10 +43,24 @@ export const BASIC_TYPES = [
 const BY_NAME = new Map(BASIC_TYPES.map((t) => [t.name, t]));
 
 /** 型の名前 → 大きさ（バイト）。分からなければ 8（ポインタ相当）。 */
+const STANDARD_C_TYPE_SIZES = Object.freeze({
+  uint8_t: 1, int8_t: 1, uint16_t: 2, int16_t: 2,
+  uint32_t: 4, int32_t: 4, uint64_t: 8, int64_t: 8,
+  size_t: 8, ssize_t: 8, intptr_t: 8, uintptr_t: 8, ptrdiff_t: 8,
+  char: 1, 'signed char': 1, 'unsigned char': 1,
+  short: 2, 'unsigned short': 2, 'short int': 2, 'unsigned short int': 2,
+  int: 4, 'unsigned int': 4, 'signed int': 4,
+  long: 8, 'unsigned long': 8, 'long int': 8, 'unsigned long int': 8,
+  'long long': 8, 'unsigned long long': 8,
+  float: 4, double: 8, bool: 1, _Bool: 1,
+});
+
 export function sizeOfType(name) {
   const t = BY_NAME.get(name);
   if (t) return t.size;
-  if (/\*$/.test(name || '')) return 8;
+  const clean = typeof name === 'string' ? name.trim().replace(/^(?:const|volatile)\s+/, '') : '';
+  if (Object.hasOwn(STANDARD_C_TYPE_SIZES, clean)) return STANDARD_C_TYPE_SIZES[clean];
+  if (/\*$/.test(clean)) return 8;
   return 8;
 }
 
@@ -162,13 +176,16 @@ export function inferTypes(model) {
 
   for (const insn of insns) {
     const base = (insn.mnemonic || '').toLowerCase();
+    const ops = Array.isArray(insn.ops) ? insn.ops : [];
+    const reads = Array.isArray(insn.reads) ? insn.reads : [];
+    const writes = Array.isArray(insn.writes) ? insn.writes : [];
     let copyDest = null, copyOwner = null;
 
     /* Proven full-width GP-register MOV is the only operation that preserves entry identity. */
-    if (base === 'mov' && insn.ops.length >= 2 &&
-        insn.ops[0] && insn.ops[0].k === 'reg' && insn.ops[1] && insn.ops[1].k === 'reg') {
-      const dst = gprView(insn.ops[0]);
-      const src = gprView(insn.ops[1]);
+    if (base === 'mov' && ops.length >= 2 &&
+        ops[0] && ops[0].k === 'reg' && ops[1] && ops[1].k === 'reg') {
+      const dst = gprView(ops[0]);
+      const src = gprView(ops[1]);
       copyDest = dst?.reg || null;
       copyOwner = dst?.bits === 64 && src?.bits === 64 ? (alias.get(src.reg) || null) : null;
     }
@@ -193,7 +210,7 @@ export function inferTypes(model) {
     if (insn.memory) {
       const m = insn.memory;
       const shape = accessShape(base) || {};
-      const wide = insn.ops[0] && insn.ops[0].k === 'reg' ? widthOfRegisterName(insn.ops[0].text) : null;
+      const wide = ops[0] && ops[0].k === 'reg' ? widthOfRegisterName(ops[0].text) : null;
       const bytes = shape.bytes || m.size || (wide ? wide.bytes : 0);
 
       if (m.stack && m.disp != null) {
@@ -214,8 +231,8 @@ export function inferTypes(model) {
         }
       }
       // 読んだ先のレジスタは、幅だけ分かる
-      if (m.kind === 'load' && insn.writes.length) {
-        const owner = alias.get(insn.writes[0]);
+      if (m.kind === 'load' && writes.length) {
+        const owner = alias.get(writes[0]);
         if (owner) {
           const e = argEvi(owner);
           noteSize(e, bytes);
@@ -227,7 +244,7 @@ export function inferTypes(model) {
 
     /* 小数の命令に出てきたら小数 */
     if (/^f/.test(base) || insn.category === 'float') {
-      for (const r of insn.reads) {
+      for (const r of reads) {
         const owner = alias.get(r);
         if (owner) argEvi(owner).float++;
       }
@@ -261,20 +278,22 @@ export function inferTypes(model) {
   /* 戻り値: 最後に x0 / w0 / s0 / d0 / v0 に何を入れて帰るか */
   for (let i = insns.length - 1; i >= 0; i--) {
     const insn = insns[i];
-    const writesGpRet = insn.writes.includes('x0');
-    const writesFpRet = insn.writes.includes('v0') || insn.writes.includes('d0') || insn.writes.includes('s0');
+    const ops = Array.isArray(insn.ops) ? insn.ops : [];
+    const writes = Array.isArray(insn.writes) ? insn.writes : [];
+    const writesGpRet = writes.includes('x0');
+    const writesFpRet = writes.includes('v0') || writes.includes('d0') || writes.includes('s0');
     if (!writesGpRet && !writesFpRet) continue;
     const base = (insn.mnemonic || '').toLowerCase();
     if (/^f/.test(base) && !/^fcvt(?:[mpznas][su]|zs|zu)/.test(base)) {
       retEvi.float++;
-      const w = insn.ops[0] && insn.ops[0].text ? widthOfRegisterName(insn.ops[0].text) : null;
+      const w = ops[0] && ops[0].text ? widthOfRegisterName(ops[0].text) : null;
       noteSize(retEvi, w ? w.bytes : 8);
     }
-    else if (/^fcvt(?:[mpzna]s|zs)$/.test(base)) { retEvi.signed++; const w = insn.ops[0] && insn.ops[0].text ? widthOfRegisterName(insn.ops[0].text) : null; noteSize(retEvi, w ? w.bytes : 4); }
-    else if (/^fcvt(?:[mpzna]u|zu)$/.test(base)) { retEvi.unsigned++; const w = insn.ops[0] && insn.ops[0].text ? widthOfRegisterName(insn.ops[0].text) : null; noteSize(retEvi, w ? w.bytes : 4); }
+    else if (/^fcvt(?:[mpzna]s|zs)$/.test(base)) { retEvi.signed++; const w = ops[0] && ops[0].text ? widthOfRegisterName(ops[0].text) : null; noteSize(retEvi, w ? w.bytes : 4); }
+    else if (/^fcvt(?:[mpzna]u|zu)$/.test(base)) { retEvi.unsigned++; const w = ops[0] && ops[0].text ? widthOfRegisterName(ops[0].text) : null; noteSize(retEvi, w ? w.bytes : 4); }
     else if (insn.memory) noteSize(retEvi, insn.memory.size || 8);
-    else if (insn.ops[0] && insn.ops[0].text) {
-      const w = widthOfRegisterName(insn.ops[0].text);
+    else if (ops[0] && ops[0].text) {
+      const w = widthOfRegisterName(ops[0].text);
       if (w) {
         noteSize(retEvi, w.bytes);
         if (w.vector) retEvi.vector++;
@@ -390,11 +409,12 @@ export function recoverStruct(model, reg) {
     m.type = typeFromAccess(m.size, { signed: m.signed });
     m.name = m.offset < 0 ? 'field_neg_' + Math.abs(m.offset).toString(16).toUpperCase() : 'field_' + m.offset.toString(16).toUpperCase();
   }
-  const last = list[list.length - 1];
+  let maxEnd = 0;
+  for (const m of list) maxEnd = Math.max(maxEnd, m.offset + m.size);
   return {
     base: target,
     name: 'struct_' + target,
-    size: last.offset + last.size,
+    size: maxEnd,
     members: list,
     generated: true,
   };
@@ -446,7 +466,7 @@ export class TypeStore {
     let m = members.find((x) => x.offset === offset);
     if (!m) { m = { offset, size: 8, type: 'int64', name: offset < 0 ? 'field_neg_' + Math.abs(offset).toString(16) : 'field_' + offset.toString(16) }; members.push(m); }
     Object.assign(m, patch || {});
-    if (patch && patch.type) m.size = sizeOfType(patch.type);
+    if (patch && patch.type && patch.size == null) m.size = sizeOfType(patch.type);
     members.sort((a, b) => a.offset - b.offset);
     this.recomputeSize(s);
     this.persist();

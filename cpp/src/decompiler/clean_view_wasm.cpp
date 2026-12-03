@@ -2460,9 +2460,34 @@ static Str fold_arc_passthrough_in_line(Str line, HexCleanViewStats* stats, bool
       uint32_t argc = split_top_level_args(inner, args, 8, tmp);
       if (tmp.oom) { out.oom = true; return cur; }
       if (argc == 1) {
+        Str inner_arg = str_trim(args[0]);
+        char prev_ch = '\0';
+        for (uint32_t k = i; k > 0; --k) {
+          if (!is_ws(cur.p[k - 1])) { prev_ch = cur.p[k - 1]; break; }
+        }
+        char next_ch = '\0';
+        for (uint32_t k = static_cast<uint32_t>(close_idx) + 1; k < cur.n; ++k) {
+          if (!is_ws(cur.p[k])) { next_ch = cur.p[k]; break; }
+        }
+        bool already_wrapped = inner_arg.n >= 2 && inner_arg.p[0] == '('
+            && find_matching_paren(inner_arg, 0) == static_cast<int32_t>(inner_arg.n - 1);
+        auto char_in = [](char c, const char* set) -> bool {
+          if (c == '\0') return false;
+          for (const char* s = set; *s; ++s) if (*s == c) return true;
+          return false;
+        };
+        bool has_ops = false;
+        for (uint32_t k = 0; k < inner_arg.n; ++k) {
+          if (char_in(inner_arg.p[k], "+-*/%&|^<>?:=,")) { has_ops = true; break; }
+        }
+        bool tight_prev = char_in(prev_ch, "!~+-*/%&|^<>.)");
+        bool tight_next = char_in(next_ch, "-.([*/%+&|^<>?:");
+        bool needs_wrap = has_ops && !already_wrapped && (tight_prev || tight_next);
         uint32_t m = out.mark();
         out.push_str(cur.p, i);
-        out.push_s(args[0]);
+        if (needs_wrap) out.push_str("(", 1);
+        out.push_s(inner_arg);
+        if (needs_wrap) out.push_str(")", 1);
         out.push_str(cur.p + close_idx + 1, cur.n - static_cast<uint32_t>(close_idx + 1));
         if (out.oom) return cur;
         cur = out.slice_from(m);

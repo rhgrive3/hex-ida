@@ -2735,9 +2735,19 @@ static bool emit_linemap_comments_cursor(
     uint32_t line_no_1based,
     uint32_t* cursor,
     bool is_sorted,
-    bool* emitted_flags,
+    uint64_t* emitted_bits,
+    uint32_t emitted_cap,
     OutBuf& out) {
   if (ctx.comment_count == 0u || !linemap || linemap_count == 0u) return false;
+  auto is_emitted = [&](uint32_t idx) -> bool {
+    if (!emitted_bits || idx >= emitted_cap) return true;
+    return ((emitted_bits[idx >> 6u] >> (idx & 63u)) & 1ULL) != 0ULL;
+  };
+  auto mark_emitted = [&](uint32_t idx) {
+    if (emitted_bits && idx < emitted_cap) {
+      emitted_bits[idx >> 6u] |= (1ULL << (idx & 63u));
+    }
+  };
   bool emitted_any = false;
   if (is_sorted) {
     while (*cursor < linemap_count && linemap[*cursor].line_no < line_no_1based) {
@@ -2745,8 +2755,9 @@ static bool emit_linemap_comments_cursor(
     }
     while (*cursor < linemap_count && linemap[*cursor].line_no == line_no_1based) {
       const int32_t ci = lookup_comment_index(ctx, linemap[*cursor].addr);
-      if (ci >= 0 && !emitted_flags[ci]) {
-        emitted_flags[ci] = true;
+      if (ci >= 0 && static_cast<uint32_t>(ci) < ctx.comment_count &&
+          !is_emitted(static_cast<uint32_t>(ci))) {
+        mark_emitted(static_cast<uint32_t>(ci));
         out.put_cstr(emitted_any ? " | " : "  // ");
         out.put_cstr(ctx.comments[ci].comment);
         emitted_any = true;
@@ -2758,8 +2769,9 @@ static bool emit_linemap_comments_cursor(
   for (uint32_t k = 0u; k < linemap_count; ++k) {
     if (linemap[k].line_no == line_no_1based) {
       const int32_t ci = lookup_comment_index(ctx, linemap[k].addr);
-      if (ci >= 0 && !emitted_flags[ci]) {
-        emitted_flags[ci] = true;
+      if (ci >= 0 && static_cast<uint32_t>(ci) < ctx.comment_count &&
+          !is_emitted(static_cast<uint32_t>(ci))) {
+        mark_emitted(static_cast<uint32_t>(ci));
         out.put_cstr(emitted_any ? " | " : "  // ");
         out.put_cstr(ctx.comments[ci].comment);
         emitted_any = true;
@@ -3089,8 +3101,9 @@ HexStatus apply_user_context_to_text(
   bool beginner_deref_done = false;
   bool beginner_loop_done = false;
   bool beginner_ret_done = false;
-  bool emitted_comments[HEX_USER_CTX_MAX_COMMENTS];
-  for (uint32_t i = 0u; i < HEX_USER_CTX_MAX_COMMENTS; ++i) emitted_comments[i] = false;
+  static constexpr uint32_t kEmittedCommentBitsCap = 4096u;
+  uint64_t emitted_comment_bits[kEmittedCommentBitsCap / 64u];
+  for (uint32_t i = 0u; i < kEmittedCommentBitsCap / 64u; ++i) emitted_comment_bits[i] = 0ULL;
   uint32_t lm_cursor = 0u;
   bool lm_sorted = true;
   if (ctx.comment_count > 0u && linemap && linemap_count > 1u) {
@@ -3132,7 +3145,7 @@ HexStatus apply_user_context_to_text(
 
     const bool has_user_comment = sig_done
         && emit_linemap_comments_cursor(
-               ctx, linemap, linemap_count, line_no, &lm_cursor, lm_sorted, emitted_comments, out);
+               ctx, linemap, linemap_count, line_no, &lm_cursor, lm_sorted, emitted_comment_bits, kEmittedCommentBitsCap, out);
     if (!has_user_comment && ctx.beginner_mode && sig_done && !in_block_comment) {
       if (is_sig_line && !beginner_entry_done) {
         beginner_entry_done = true;

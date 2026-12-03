@@ -214,8 +214,8 @@ function allocWasmBuffers(ex, chunkLen, outBytes) {
   const heapBase = (typeof rawHeapBase === 'object' && rawHeapBase !== null && 'value' in rawHeapBase)
     ? Number(rawHeapBase.value)
     : (typeof rawHeapBase === 'number' ? rawHeapBase : 65536);
-  const inPtr = (heapBase + 15) & ~15;
-  const outPtr = (inPtr + chunkLen + 15) & ~15;
+  const inPtr = (((heapBase >>> 0) + 15) & ~15) >>> 0;
+  const outPtr = ((inPtr + chunkLen + 15) & ~15) >>> 0;
   const needed = outPtr + outBytes;
   if (needed > ex.memory.buffer.byteLength) {
     ensureWasmMemoryCapacity(ex.memory, needed, 'wasm-const-table-scanner');

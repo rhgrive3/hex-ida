@@ -79,11 +79,28 @@ const COND_JA = {
  */
 export function decompile(model, opts) {
   const o = opts || {};
-  const insns = model && model.instructions ? model.instructions : [];
+  const rawInsns = Array.isArray(model?.instructions) ? model.instructions : [];
+  let needsModelCopy = false;
+  const insns = [];
+  for (let idx = 0; idx < rawInsns.length; idx++) {
+    const it = rawInsns[idx];
+    if (!it || typeof it !== 'object') { needsModelCopy = true; continue; }
+    const badMn = it.mnemonic != null && typeof it.mnemonic !== 'string';
+    const badOps = it.ops != null && !Array.isArray(it.ops);
+    if (badMn || badOps) {
+      needsModelCopy = true;
+      insns.push({ ...it, mnemonic: badMn ? '' : it.mnemonic, ops: badOps ? [] : it.ops });
+    } else {
+      insns.push(it);
+    }
+  }
   const out = [];
   const warnings = [];
   if (!insns.length) {
     return { lines: [line('comment', 0, '// 命令が読み取れませんでした。', null)], signature: '', types: null, warnings: ['命令なし'], labels: new Set(), objcSyntax: o?.objcSyntax === 'c' ? 'c' : 'objc' };
+  }
+  if (needsModelCopy) {
+    model = { ...model, instructions: insns };
   }
 
   const ctx = buildContext(model, o);
@@ -210,7 +227,9 @@ function nameReader(fn) {
 function buildContext(model, o) {
   const byRow = new Map();
   const byAddr = new Map();
-  for (const i of model.instructions) {
+  const ctxInsns = Array.isArray(model?.instructions) ? model.instructions : [];
+  for (const i of ctxInsns) {
+    if (!i || typeof i !== 'object') continue;
     byRow.set(i.row, i);
     if (i.address != null) {
       try { byAddr.set(BigInt(i.address), i); } catch { /* ignore */ }
@@ -233,9 +252,10 @@ function buildContext(model, o) {
     return fallbackRowOfAddress(addr);
   };
   const branchTargetRows = new Set();
-  for (const i of model.instructions) {
+  for (const i of ctxInsns) {
+    if (!i || typeof i !== 'object') continue;
     if (i.isCall || i.isReturn) continue;
-    const mn = (i.mnemonic || '').toLowerCase();
+    const mn = (typeof i.mnemonic === 'string' ? i.mnemonic : '').toLowerCase();
     if (!isPcRelBranchMnemonic(mn)) continue;
     const tAddr = parseBranchImmTarget(i);
     if (tAddr == null) continue;
@@ -1222,8 +1242,9 @@ function isClobberedMatName(ctx, matName, targetNode, atRow, sourceReg = null, r
 
 function computeFpVecKinds(model, callOf, symbolFor) {
   const scalarFpKinds = new Map();
-  for (const insn of (model && model.instructions) || []) {
-    const mn = (insn.mnemonic || '').toLowerCase();
+  for (const insn of (model && Array.isArray(model.instructions) ? model.instructions : [])) {
+    if (!insn || typeof insn !== 'object') continue;
+    const mn = (typeof insn.mnemonic === 'string' ? insn.mnemonic : '').toLowerCase();
     if (insn.isCall) {
       const c = callOf && callOf.get(insn.row);
       const cname = (c && c.name) || (insn.callTarget != null && symbolFor ? symbolFor(insn.callTarget) : null);
@@ -1233,7 +1254,8 @@ function computeFpVecKinds(model, callOf, symbolFor) {
         scalarFpKinds.get('v0').add(csig.retType);
       }
     }
-    for (const op of insn.ops || []) {
+    const insnOps = Array.isArray(insn.ops) ? insn.ops : [];
+    for (const op of insnOps) {
       if (!op || op.k !== 'reg' || (op.cls !== 'fp' && op.cls !== 'vec')) continue;
       const reg = 'v' + op.num;
       const w = fpRegWidth(op);
@@ -2091,17 +2113,19 @@ function conditionOf(insn, ctx) {
 }
 
 function parseFlagProducer(p, ctx) {
-  const b = (p.mnemonic || '').toLowerCase();
+  if (!p || typeof p !== 'object') return null;
+  const b = (typeof p.mnemonic === 'string' ? p.mnemonic : '').toLowerCase();
   if (!/^(cmp|cmn|tst|subs|adds|ands|bics|fcmp|fcmpe)$/.test(b)) return null;
+  const pOps = Array.isArray(p.ops) ? p.ops : [];
   const isTwoOp = b === 'cmp' || b === 'cmn' || b === 'tst' || b === 'fcmp' || b === 'fcmpe';
-  const a = p.ops[isTwoOp ? 0 : 1];
-  const c = p.ops[isTwoOp ? 1 : 2];
-  const widthOp = a || p.ops[0];
+  const a = pOps[isTwoOp ? 0 : 1];
+  const c = pOps[isTwoOp ? 1 : 2];
+  const widthOp = a || pOps[0];
   const bits = widthOp && widthOp.k === 'reg' && widthOp.bits === 32 ? 32 : 64;
   let inPlaceDst = null;
-  if (b === 'subs' && p.ops[0] && p.ops[1]) {
-    const dstReg = regOf(p.ops[0]);
-    const srcReg = regOf(p.ops[1]);
+  if (b === 'subs' && pOps[0] && pOps[1]) {
+    const dstReg = regOf(pOps[0]);
+    const srcReg = regOf(pOps[1]);
     if (dstReg && dstReg !== 'zr' && dstReg === srcReg) {
       inPlaceDst = nameForDef(ctx, p.row, dstReg);
     }
@@ -3431,7 +3455,8 @@ function conditionalSelect(insn, ctx, mk, base, dst) {
 
 function memoryStatement(insn, ctx, mk, base) {
   const m = insn.memory;
-  const mem = insn.ops.find((x) => x.k === 'mem');
+  const ops = Array.isArray(insn.ops) ? insn.ops : [];
+  const mem = ops.find((x) => x && x.k === 'mem');
   const pair = base === 'ldp' || base === 'stp' || base === 'ldnp' || base === 'stnp';
   const elemSize = pair ? Math.max(1, Number(m.size || 16) / 2) : Number(m.size || 8);
   const placeInsn = pair ? { ...insn, memory: { ...m, size: elemSize } } : insn;

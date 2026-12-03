@@ -747,7 +747,7 @@ export function analyzeGraph(successors, entry = 0, terminating = null, options 
     const header = edge.to, latch = edge.from;
     let loop = loopByHeader.get(header);
     if (!loop) {
-      loop = { header, latches: new Set(), nodes: new Set([header]), exits: new Set() };
+      loop = { header, latches: new Set(), nodes: new Set(), exits: new Set() };
       loopByHeader.set(header, loop);
     }
     loop.latches.add(latch);
@@ -759,6 +759,8 @@ export function analyzeGraph(successors, entry = 0, terminating = null, options 
       walkSteps += 1;
       if (walkSteps > limits.maxLoopWalkSteps) { walkExhausted = true; break; }
       for (const p of predecessors[x]) {
+        walkSteps += 1;
+        if (walkSteps > limits.maxLoopWalkSteps) { walkExhausted = true; break; }
         if (!reachable.has(p) || members.has(p)) continue;
         // Side-entry nodes make the region irreducible; do not absorb them.
         if (!dominators[p].has(header)) continue;

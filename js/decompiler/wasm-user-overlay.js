@@ -35,6 +35,36 @@ const C_KEYWORDS = new Set([
 ]);
 
 const SIG_LINE_RE = /^(\s*)(.+?(?:\s+|\s*\*+\s*))([-+]\[[^\]]+\]|[A-Za-z_$~][A-Za-z0-9_$:<>~-]*)\s*\(([^)]*)\)\s*(\{?\s*(?:\/\/.*|\/\*.*\*\/)?)$/;
+const SIG_HEAD_RE = /^(\s*)(.+?(?:\s+|\s*\*+\s*))([-+]\[[^\]]+\]|[A-Za-z_$~][A-Za-z0-9_$:<>~-]*)\s*\(/;
+const SIG_TAIL_RE = /^\s*(\{?\s*(?:\/\/.*|\/\*.*\*\/)?)$/;
+
+function matchSignatureLine(line) {
+  if (typeof line !== 'string') return null;
+  const hm = SIG_HEAD_RE.exec(line);
+  if (!hm) return null;
+  const openIdx = hm[0].length - 1;
+  let depth = 0;
+  let closeIdx = -1;
+  let inQuote = null;
+  for (let i = openIdx; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inQuote) {
+      if (ch === '\\' && i + 1 < line.length) { i += 1; continue; }
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { inQuote = ch; continue; }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) { closeIdx = i; break; }
+    }
+  }
+  if (closeIdx < 0) return null;
+  const tm = SIG_TAIL_RE.exec(line.slice(closeIdx + 1));
+  if (!tm) return null;
+  return [line, hm[1], hm[2], hm[3], line.slice(openIdx + 1, closeIdx), tm[1]];
+}
 const CALLING_CONV_RE = /\b(__fastcall|__cdecl|__stdcall|__thiscall|__swiftcall|__swiftthrows|__usercall)\b/g;
 
 const MAX_OBJC_DEPTH = 12;
@@ -568,7 +598,7 @@ function collectCodeIdentifiers(rawLines) {
 
 function findSignatureLineIndex(rawLines, metaLines) {
   if (Array.isArray(metaLines) && metaLines.length === rawLines.length) {
-    const sigIdx = metaLines.findIndex((l, idx) => l && l.kind === 'sig' && SIG_LINE_RE.test(rawLines[idx]));
+    const sigIdx = metaLines.findIndex((l, idx) => l && l.kind === 'sig' && matchSignatureLine(rawLines[idx]) !== null);
     if (sigIdx >= 0) return sigIdx;
   }
   let inBlockComment = false;
@@ -578,7 +608,7 @@ function findSignatureLineIndex(rawLines, metaLines) {
     const trimmed = codeOnly.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('typedef ')) continue;
     if (trimmed.endsWith(';')) continue;
-    if (SIG_LINE_RE.test(rawLines[i])) return i;
+    if (matchSignatureLine(rawLines[i]) !== null) return i;
   }
   return -1;
 }
@@ -641,7 +671,7 @@ function formatTypedDecl(typeStr, name, arrSuffix = '') {
 }
 
 function rewriteSignatureLine(line, { funcNameOverride, retTypeOverride, paramTypeResolver }) {
-  const m = SIG_LINE_RE.exec(line);
+  const m = matchSignatureLine(line);
   if (!m) return { line, paramTypes: new Map(), paramNames: [] };
   const [, leadWs, retPrefixRaw, origFnName, paramsRaw, trail] = m;
   let retPrefix = retPrefixRaw.trim();

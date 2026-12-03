@@ -71,7 +71,7 @@ export function classifyEvexCategory(name) {
   // floating-point arithmetic (Intel SDM: SIMD Floating-Point Exceptions:
   // None). Classifying them as fp minted architecturally nonexistent MXCSR
   // dependencies and #XM candidates.
-  if (/^vblendmp[ds]$/.test(lower)) return 'simd';
+  if (/^vblendmp[ds]$/.test(lower) || /^vbroadcastf(?:32x[48]|64x4)$/.test(lower)) return 'simd';
   if (/^vp(?!er[\w]*p[sd])/.test(lower) || /^valign|^vbroadcasti|^vextracti|^vinserti|^vshufi|^vcompress[bwdq]|^vexpand[bwdq]/.test(lower) || /^k[a-z]/.test(lower)) {
     return 'simd';
   }

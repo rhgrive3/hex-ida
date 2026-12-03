@@ -8,6 +8,7 @@ import {
 } from '../../../semantics/effects/index.js';
 import { isArm64eAuthenticatedLoadInstruction, liftArm64eAuthenticatedLoadEffects } from './effects-memory.js';
 import { arm64eEffectInstructionId, arm64eEffectMode, arm64eEffectOrigin } from './identity.js';
+import { arm64ePointerAuthenticationOperandShapeFailureBundle } from './encoding.js';
 
 export const ARM64E_EFFECTS_SEMANTIC_VERSION = '3';
 
@@ -858,6 +859,8 @@ export function liftArm64eEffects(decoded, context = {}) {
   const mnemonic = mnemonicOf(decoded);
   if (isArm64eAuthenticatedLoadInstruction(decoded)) return liftArm64eAuthenticatedLoadEffects(decoded, context);
   if (!isArm64ePointerAuthenticationInstruction(decoded)) return null;
+  const shapeFailure = arm64ePointerAuthenticationOperandShapeFailureBundle(decoded, context);
+  if (shapeFailure != null) return shapeFailure;
   const instructionId = arm64eEffectInstructionId(decoded, context);
 
   if (Object.hasOwn(SIGN, mnemonic)) return transformPointer(decoded, context, instructionId, SIGN[mnemonic], 'sign');

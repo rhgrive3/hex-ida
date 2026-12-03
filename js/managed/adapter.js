@@ -319,6 +319,9 @@ export function adaptManagedImage(managedImage, {
   source = null,
   fileSize = null,
 } = {}) {
+  if (!managedImage || typeof managedImage !== 'object' || Array.isArray(managedImage)) {
+    throw new TypeError('managed-adapter-invalid-image');
+  }
   const id = String(frontendId || '').toLowerCase();
   if (!id) throw new TypeError('managed-adapter-frontend-id-required');
   const rawBytes = bytes instanceof Uint8Array
@@ -331,8 +334,12 @@ export function adaptManagedImage(managedImage, {
   if (id !== 'wasm' && id !== 'dex' && id !== 'cil' && id !== 'jvm') {
     throw new TypeError(`managed-adapter-unsupported-frontend:${id}`);
   }
-  const arch = id === 'wasm' ? 'wasm32' : (id === 'dex' ? 'dalvik' : id);
-  const bits = id === 'wasm' && (managedImage?.memories || []).some((m) => m?.addressType === 'i64')
+  const isWasm64 = id === 'wasm' && (
+    (managedImage?.memories || []).some((m) => m?.addressType === 'i64')
+    || (managedImage?.imports || []).some((imp) => imp?.desc?.kind === 2 && (imp?.desc?.limits?.addressType === 'i64' || imp?.desc?.addressType === 'i64'))
+  );
+  const arch = id === 'wasm' ? (isWasm64 ? 'wasm64' : 'wasm32') : (id === 'dex' ? 'dalvik' : id);
+  const bits = isWasm64
     ? 64
     : (id === 'cil' && managedImage?.requires64Bit === true ? 64 : 32);
   const platform = id === 'wasm' ? 'wasm' : (id === 'dex' ? 'android' : (id === 'cil' ? 'dotnet' : 'jvm'));

@@ -976,7 +976,7 @@ export function projectNode(node, context) {
   };
 
   const undefinedResult = undefinedResultAttribute(attrs);
-  if (undefinedResult != null && node.kind !== 'intrinsic') {
+  if (undefinedResult != null) {
     const isMemoryRead = node.kind === 'load';
     const unknown = defaultUnknownInstruction(node, blockIndex, row, options, {
       reason:`architecturally-undefined-result:${undefinedResult.reason ?? 'unspecified'}`,
@@ -996,6 +996,10 @@ export function projectNode(node, context) {
     if (isMemoryRead) {
       inst.memoryAccess = node.memory;
       inst.memoryBarrier = true;
+    } else if (node.kind === 'intrinsic') {
+      inst.extra = { ...(inst.extra || {}), intrinsic: node.intrinsic, undefinedResult };
+      inst.intrinsicId = attrs.intrinsicId ?? node.operator ?? node.id;
+      if (intrinsicDeclaresSideEffects(node.intrinsic)) inst.memoryBarrier = true;
     }
     if (primaryOutput && primaryOutput.def == null) primaryOutput.def = inst;
     return [inst];

@@ -106,10 +106,25 @@ export function scoreSearchMatch(name, query) {
   let pos = lowerName.indexOf(lowerQuery);
   if (pos < 0) return 0;
 
+  let lowerToOrig = null;
+  if (lowerName.length !== name.length) {
+    lowerToOrig = new Int32Array(lowerName.length + 1);
+    let li = 0;
+    for (let oi = 0; oi < name.length; oi++) {
+      const lowered = name[oi].toLowerCase();
+      for (let k = 0; k < lowered.length && li < lowerName.length; k++) {
+        lowerToOrig[li++] = oi;
+      }
+    }
+    while (li <= lowerName.length) lowerToOrig[li++] = name.length;
+  }
+
   let best = 100;
   while (pos >= 0) {
     const end = pos + lowerQuery.length;
-    if (isWordStartBoundary(name, pos) && isWordEndBoundary(name, end)) {
+    const origPos = lowerToOrig ? lowerToOrig[pos] : pos;
+    const origEnd = lowerToOrig ? lowerToOrig[end] : end;
+    if (isWordStartBoundary(name, origPos) && isWordEndBoundary(name, origEnd)) {
       const boundaryScore = pos === 0 ? 310 : 300;
       if (boundaryScore > best) best = boundaryScore;
     } else if (pos === 0 && best < 200) {

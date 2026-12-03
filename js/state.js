@@ -44,7 +44,7 @@ export class Store {
     this.state = defaultState();
     this.listeners = new Set();
   }
-  get(key) { return this.state[key]; }
+  get(key) { return Object.hasOwn(this.state, key) ? this.state[key] : undefined; }
   set(patch) {
     if (!patch || typeof patch !== 'object') return;
     const keys = Object.keys(patch);
@@ -75,7 +75,13 @@ export function loadPrefs() {
     const raw = localStorage.getItem(PREF_KEY);
     if (!raw) return {};
     const p = JSON.parse(raw);
-    return (p && typeof p === 'object' && !Array.isArray(p)) ? p : {};
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return {};
+    const clean = {};
+    for (const k of Object.keys(p)) {
+      if (FORBIDDEN_STATE_KEYS.has(k)) continue;
+      clean[k] = p[k];
+    }
+    return clean;
   } catch { return {}; }
 }
 

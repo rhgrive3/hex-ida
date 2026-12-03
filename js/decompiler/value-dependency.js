@@ -5,6 +5,7 @@ export function valueDependsOnAny(value, targetValueIds, {
 } = {}) {
   if (!Number.isSafeInteger(maxNodes) || maxNodes < 0
       || !Number.isSafeInteger(maxEdges) || maxEdges < 0) throw new TypeError('invalid value dependency budget');
+  if (!targetValueIds || typeof targetValueIds.has !== 'function') return false;
   const pending = value ? [value] : [], seen = new Set();
   let edges = 0;
   while (pending.length) {

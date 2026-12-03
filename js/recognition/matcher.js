@@ -33,6 +33,10 @@ export class FunctionMatchIndex {
     return this.complete;
   }
   candidates(input, options = {}) {
+    if (options?.signal?.aborted || this.budget?.signal?.aborted || (typeof this.budget?.checkPreprocessWall === 'function' && !this.budget.checkPreprocessWall('query candidate lookup'))) {
+      this.complete = false;
+      return [];
+    }
     const fingerprinted = input?.schema === 'hex.function-fingerprint' || input?.schema === 'hex.function-fingerprint-fast';
     // Raw query functions pay the same preprocessing gate as index builds:
     // the constructor's preprocess budgets must also bound public query

@@ -168,6 +168,9 @@ function parseTypeStringToHex(typeStr, typeNameToTid) {
 
 export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid = TIL_NS.PACK_MIN } = {}) {
   const doc = typeof jsonInput === 'string' ? JSON.parse(jsonInput) : jsonInput;
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    throw new TypeError('sdk-batch-compiler: GDT JSON input must be a non-null object');
+  }
   let nextTid = baseTid;
   const typeNameToTid = new Map();
   const types = [];

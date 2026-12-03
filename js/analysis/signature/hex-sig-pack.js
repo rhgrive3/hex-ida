@@ -35,9 +35,10 @@ export function computeHsig1Checksum(blob) {
 }
 
 function normalizeArchBit(arch) {
-  if (arch === HEXSIG_ARCH_ARM64 || arch === 'arm64') return HEXSIG_ARCH_ARM64;
+  if (arch === undefined || arch === null) return HEXSIG_ARCH_ARM64;
+  if (arch === HEXSIG_ARCH_ARM64 || arch === 'arm64' || arch === 'aarch64' || arch === 'arm64e') return HEXSIG_ARCH_ARM64;
   if (arch === HEXSIG_ARCH_X86_64 || arch === 'x86_64' || arch === 'x64') return HEXSIG_ARCH_X86_64;
-  return HEXSIG_ARCH_ARM64;
+  throw new Error(`HSIG1: unknown arch "${arch}"`);
 }
 
 /**
@@ -132,7 +133,14 @@ export function encodeHsig1Pack({ entries = [], archMask = 0 } = {}) {
     const { entry: e, arch, name } = interned[i];
     const off = entriesOff + i * HSIG1_ENTRY_SIZE;
 
-    const prologueLen = Math.max(4, Math.min(HEXSIG_PATTERN_LEN, e.prologueLen ?? e.length ?? 4));
+    const rawPrologueLen = e.prologueLen ?? e.length ?? 4;
+    if (!Number.isInteger(rawPrologueLen) || rawPrologueLen < 4 || rawPrologueLen > HEXSIG_PATTERN_LEN) {
+      throw new Error(`HSIG1: invalid prologueLen ${rawPrologueLen}`);
+    }
+    if (arch === HEXSIG_ARCH_ARM64 && (rawPrologueLen % 4) !== 0) {
+      throw new Error(`HSIG1: ARM64 prologueLen ${rawPrologueLen} must be 4-byte aligned`);
+    }
+    const prologueLen = rawPrologueLen;
     const pat = new Uint8Array(HEXSIG_PATTERN_LEN);
     const msk = new Uint8Array(HEXSIG_PATTERN_LEN);
     let hasWildcard = false;
@@ -262,6 +270,9 @@ export function decodeHsig1Pack(blob) {
     }
     if (prologueLen < 4 || prologueLen > HEXSIG_PATTERN_LEN) {
       throw new Error(`HSIG1: invalid prologue_len ${prologueLen}`);
+    }
+    if (arch === HEXSIG_ARCH_ARM64 && (prologueLen % 4) !== 0) {
+      throw new Error(`HSIG1: ARM64 prologue_len ${prologueLen} must be 4-byte aligned`);
     }
     if (nameOff >= strPoolLen || nameLen >= strPoolLen - nameOff) {
       throw new Error('HSIG1: entry name out of string pool bounds');

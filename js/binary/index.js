@@ -124,7 +124,16 @@ export function openBinary(input, opts = {}) {
   if (format === 'dyld-shared-cache') image = parseDyldSharedCache(input, opts);
   else if (format === 'macho') image = parseMachO(input, opts);
   else if (format === 'elf') image = parseELF(input, opts);
-  else if (format === 'pe') image = parsePE(input, opts);
+  else if (format === 'pe') {
+    image = parsePE(input, opts);
+    if (detected.clr === true && image && typeof image === 'object') {
+      if (!image.metadata && Object.isExtensible(image)) image.metadata = {};
+      if (image.metadata && Object.isExtensible(image.metadata)) {
+        if (image.metadata.clr == null) image.metadata.clr = true;
+        if (image.metadata.managed == null) image.metadata.managed = true;
+      }
+    }
+  }
   else throw new Error('対応していない実行ファイル形式です（Mach-O / ELF / PE を判定できませんでした）。');
 
   if (opts.strings) {

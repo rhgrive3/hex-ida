@@ -253,7 +253,25 @@
    * LSE の opCode>=9 で非メモリ扱い＝KIND.OTHER を返し後続分類へ渡す）と
    * ビット単位で完全に一致する。
    */
+  function isLdapr(w) { return masked(w, 0x3fe0fc00) === 0x38a0c000; }
+  function isLdapurStlur(w) {
+    if (masked(w, 0x3f200c00) !== 0x19000000) return false;
+    const size = (w >>> 30) & 3;
+    const opc = (w >>> 22) & 3;
+    return !(opc === 2 && size === 3) && !(opc === 3 && size >= 2);
+  }
+  function isLdraaLdrab(w) { return masked(w, 0xff200400) === 0xf8200400; }
+  function isPacWord(w) {
+    if (masked(w, 0xffffe000) === 0xdac10000) return true;
+    if (masked(w, 0xffffe3e0) === 0xdac123e0) return true;
+    if (masked(w, 0xfffffbe0) === 0xdac143e0) return true;
+    if (masked(w, 0xffe0fc00) === 0x9ac03000) return true;
+    return false;
+  }
+
   function classifyMemoryKind(w) {
+    if (isLdapr(w) || isLdapurStlur(w)) return KIND.ATOMIC;
+    if (isLdraaLdrab(w)) return KIND.LOAD;
     const atomicClass = masked(w, 0x3f000000);
     if (atomicClass === 0x08000000) return KIND.ATOMIC;
     if (atomicClass === 0x38000000 && ((w >>> 21) & 1) === 1 && ((w >>> 10) & 3) === 0) {
@@ -292,6 +310,42 @@
    * disp は分かるときだけ（レジスタ添字つきなら null）。
    */
   function memoryAccess(w) {
+    if (isLdapr(w)) {
+      const size = 1 << ((w >>> 30) & 3);
+      return {
+        load: true, store: false, atomic: true,
+        acquire: true, release: false, gpDest: true,
+        ordering: 'acquire', atomicOp: 'acquire-load',
+        size, elementSize: size,
+        signed: false, signExtendTo: null,
+        base: rn(w), reg: rd(w), disp: 0n, mode: 'offset',
+      };
+    }
+    if (isLdapurStlur(w)) {
+      const sizeCode = (w >>> 30) & 3;
+      const opc = (w >>> 22) & 3;
+      const isLoad = opc !== 0;
+      const size = 1 << sizeCode;
+      const signed = isLoad && (opc === 2 || opc === 3);
+      return {
+        load: isLoad, store: !isLoad, atomic: true,
+        acquire: isLoad, release: !isLoad, gpDest: true,
+        ordering: isLoad ? 'acquire' : 'release',
+        atomicOp: isLoad ? 'acquire-load' : 'release-store',
+        size, elementSize: size,
+        signed, signExtendTo: signed ? (opc === 2 ? 8 : 4) : null,
+        base: rn(w), reg: rd(w), disp: BigInt(signExtend32((w >>> 12) & 0x1ff, 9)), mode: 'offset',
+      };
+    }
+    if (isLdraaLdrab(w)) {
+      const simm10 = (((w >>> 22) & 1) << 9) | ((w >>> 12) & 0x1ff);
+      return {
+        load: true, store: false, size: 8, elementSize: 8, gpDest: true,
+        signed: false, signExtendTo: null,
+        base: rn(w), reg: rd(w), disp: BigInt(signExtend32(simm10, 10) * 8),
+        mode: ((w >>> 11) & 1) ? 'pre' : 'offset',
+      };
+    }
     const atomicClass = masked(w, 0x3f000000);
 
     // Exclusive/acquire-release/CAS share the 0x08 class. Decode the operation
@@ -412,11 +466,15 @@ acquire, release,
     if (masked(w, 0x3b000000) === 0x39000000) {
       if (!singleTransferSizeOpcValid(w)) return null;
       const scale = transferScale(w);
+      const opc = (w >>> 22) & 3;
       const prefetch = isPrefetchImmediate(w);
       const load = !prefetch && transferIsLoad(w);
+      const vector = ((w >>> 26) & 1) === 1;
+      const signed = !vector && load && (opc === 2 || opc === 3);
       return {
-        load, store: !load && !prefetch, size: 1 << scale, vector: ((w >>> 26) & 1) === 1,
-        prefetch, gpDest: !prefetch && ((w >>> 26) & 1) === 0, base: rn(w), reg: rd(w),
+        load, store: !load && !prefetch, size: 1 << scale, vector,
+        signed, signExtendTo: signed ? (opc === 2 ? 8 : 4) : null,
+        prefetch, gpDest: !prefetch && !vector, base: rn(w), reg: rd(w),
         disp: BigInt(((w >>> 10) & 0xfff) << scale),
       };
     }
@@ -424,24 +482,31 @@ acquire, release,
     if (masked(w, 0x3b200000) === 0x38000000) {
       if (!singleTransferSizeOpcValid(w)) return null;
       const kind = (w >>> 10) & 3;
+      const opc = (w >>> 22) & 3;
       const prefetch = isSingleTransferPrefetchBits(w);
       if (prefetch && kind !== 0) return null;
       const vector = ((w >>> 26) & 1) === 1;
       if (vector && kind === 2) return null;
       const load = !prefetch && transferIsLoad(w);
+      const signed = !vector && load && (opc === 2 || opc === 3);
       const imm9 = signExtend32((w >>> 12) & 0x1ff, 9);
       return {
-        load, store: !load && !prefetch, size: 1 << transferScale(w), vector: ((w >>> 26) & 1) === 1,
+        load, store: !load && !prefetch, size: 1 << transferScale(w), vector,
+        signed, signExtendTo: signed ? (opc === 2 ? 8 : 4) : null,
         prefetch, base: rn(w), reg: rd(w),
         disp: BigInt(imm9), mode: kind === 1 ? 'post' : kind === 3 ? 'pre' : 'offset',
       };
     }
     if (masked(w, 0x3b200c00) === 0x38200800) {
       if (((w >>> 14) & 1) === 0 || !singleTransferSizeOpcValid(w)) return null;
+      const opc = (w >>> 22) & 3;
       const prefetch = isSingleTransferPrefetchBits(w);
       const load = !prefetch && transferIsLoad(w);
+      const vector = ((w >>> 26) & 1) === 1;
+      const signed = !vector && load && (opc === 2 || opc === 3);
       return {
-        load, store: !load && !prefetch, size: 1 << transferScale(w), vector: ((w >>> 26) & 1) === 1,
+        load, store: !load && !prefetch, size: 1 << transferScale(w), vector,
+        signed, signExtendTo: signed ? (opc === 2 ? 8 : 4) : null,
         prefetch, base: rn(w), reg: rd(w), disp: null, indexed: true,
       };
     }
@@ -566,7 +631,7 @@ acquire, release,
   /** brk / udf — 「ここには来ないはず」の印。0 埋めは命令ではないので除く。 */
   function isTrap(w) {
     if (masked(w, 0xffe0001f) === 0xd4200000) return true;          // brk #imm
-    if (masked(w, 0xffff0000) === 0x00000000 && w !== 0) return true; // udf #imm
+    if (masked(w, 0xffff0000) === 0x00000000) return true; // udf #imm
     return false;
   }
 
@@ -581,7 +646,6 @@ acquire, release,
    * 完全に保存して判定する。
    */
   function classifyWordJs(w) {
-    if (w === 0) return KIND.OTHER;                    // 埋め草。命令として数えない
     switch ((w >>> 25) & 0xf) {
       case 0:
         return masked(w, 0xffff0000) === 0x00000000 ? KIND.TRAP : KIND.OTHER;
@@ -650,6 +714,7 @@ acquire, release,
         if (masked(w, 0x3b000000) === 0x18000000) return isPrefetchLiteral(w) ? KIND.OTHER : KIND.LITERAL;
         return classifyMemoryKind(w);
       case 13:
+        if (isPacWord(w)) return KIND.SYS;
         if (isCondCompare(w)) return KIND.CMP;
         if (isMultiply(w)) return KIND.MUL;
         if (isDivide(w)) return KIND.DIV;
@@ -946,7 +1011,8 @@ acquire, release,
 
   /** 関数の終わりになりうる語（ret / 無条件 b）。 */
   function looksLikeEnd(w) {
-    return isRet(w) || masked(w, 0xfc000000) === 0x14000000;
+    return isRet(w) || masked(w, 0xfc000000) === 0x14000000 ||
+           w === 0xd69f03e0 || masked(w, 0xfffffbff) === 0xd69f0bff;
   }
 
   global.Words = {

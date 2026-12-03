@@ -130,6 +130,11 @@ static uint32_t decode_rvc16(uint16_t hw, uint64_t pc, HexRiscv64Decoded& d) {
         copy_mn(d.mn, "c.sd");
         return 2u;
       }
+      case 4u:  // reserved in RV64C
+        d.valid = 0u;
+        d.length = 0u;
+        d.kind = HEX_RISCV64_KIND_UNKNOWN;
+        return 0u;
       default:
         copy_mn(d.mn, "c.op");
         return 2u;
@@ -149,7 +154,13 @@ static uint32_t decode_rvc16(uint16_t hw, uint64_t pc, HexRiscv64Decoded& d) {
         d.has_imm = 1u;
         copy_mn(d.mn, (rd_full == 0u && imm6 == 0) ? "c.nop" : "c.addi");
         return 2u;
-      case 1u:  // c.addiw (RV64C)
+      case 1u:  // c.addiw (RV64C; rd == 0 is reserved)
+        if (rd_full == 0u) {
+          d.valid = 0u;
+          d.length = 0u;
+          d.kind = HEX_RISCV64_KIND_UNKNOWN;
+          return 0u;
+        }
         d.rd = rd_full;
         d.rs1 = rd_full;
         d.imm = imm6;
@@ -162,7 +173,7 @@ static uint32_t decode_rvc16(uint16_t hw, uint64_t pc, HexRiscv64Decoded& d) {
         d.has_imm = 1u;
         copy_mn(d.mn, "c.li");
         return 2u;
-      case 3u:  // c.addi16sp / c.lui
+      case 3u:  // c.addi16sp / c.lui (nzimm == 0 is reserved for both)
         if (rd_full == 2u) {
           const uint64_t raw_imm =
               (((static_cast<uint64_t>(hw) >> 12) & 1ULL) << 9) |
@@ -170,12 +181,24 @@ static uint32_t decode_rvc16(uint16_t hw, uint64_t pc, HexRiscv64Decoded& d) {
               (((static_cast<uint64_t>(hw) >> 5) & 1ULL) << 6) |
               (((static_cast<uint64_t>(hw) >> 2) & 1ULL) << 5) |
               (((static_cast<uint64_t>(hw) >> 6) & 1ULL) << 4);
+          if (raw_imm == 0ULL) {
+            d.valid = 0u;
+            d.length = 0u;
+            d.kind = HEX_RISCV64_KIND_UNKNOWN;
+            return 0u;
+          }
           d.rd = 2u;
           d.rs1 = 2u;
           d.imm = sign_extend_u64(raw_imm, 10u);
           d.has_imm = 1u;
           copy_mn(d.mn, "c.addi16sp");
         } else {
+          if (imm6 == 0) {
+            d.valid = 0u;
+            d.length = 0u;
+            d.kind = HEX_RISCV64_KIND_UNKNOWN;
+            return 0u;
+          }
           d.rd = rd_full;
           d.imm = sign_extend_u64(static_cast<uint64_t>(imm6) << 12, 18u);
           d.has_imm = 1u;
@@ -198,9 +221,18 @@ static uint32_t decode_rvc16(uint16_t hw, uint64_t pc, HexRiscv64Decoded& d) {
         } else {
           d.rs2 = rdc;
           const uint8_t op2 = static_cast<uint8_t>((((hw >> 12) & 1u) << 2) | ((hw >> 5) & 3u));
-          static constexpr const char* kRvcAlu[8] = {
+          if (op2 >= 6u) {
+            d.valid = 0u;
+            d.length = 0u;
+            d.kind = HEX_RISCV64_KIND_UNKNOWN;
+            d.rd = kRegNone;
+            d.rs1 = kRegNone;
+            d.rs2 = kRegNone;
+            return 0u;
+          }
+          static constexpr const char* kRvcAlu[6] = {
               "c.sub", "c.xor", "c.or", "c.and",
-              "c.subw", "c.addw", "c.res", "c.res",
+              "c.subw", "c.addw",
           };
           copy_mn(d.mn, kRvcAlu[op2]);
         }
@@ -254,7 +286,13 @@ static uint32_t decode_rvc16(uint16_t hw, uint64_t pc, HexRiscv64Decoded& d) {
       d.has_imm = 1u;
       copy_mn(d.mn, "c.slli");
       return 2u;
-    case 2u: {  // c.lwsp
+    case 2u: {  // c.lwsp (rd == 0 is reserved)
+      if (rd_full == 0u) {
+        d.valid = 0u;
+        d.length = 0u;
+        d.kind = HEX_RISCV64_KIND_UNKNOWN;
+        return 0u;
+      }
       const uint32_t uimm =
           (((hw >> 4) & 7u) << 2) |
           (((hw >> 12) & 1u) << 5) |
@@ -266,7 +304,13 @@ static uint32_t decode_rvc16(uint16_t hw, uint64_t pc, HexRiscv64Decoded& d) {
       copy_mn(d.mn, "c.lwsp");
       return 2u;
     }
-    case 3u: {  // c.ldsp
+    case 3u: {  // c.ldsp (rd == 0 is reserved)
+      if (rd_full == 0u) {
+        d.valid = 0u;
+        d.length = 0u;
+        d.kind = HEX_RISCV64_KIND_UNKNOWN;
+        return 0u;
+      }
       const uint32_t uimm =
           (((hw >> 5) & 3u) << 3) |
           (((hw >> 12) & 1u) << 5) |
@@ -560,28 +604,47 @@ static uint32_t decode_rv32_word(uint32_t w, uint64_t pc, HexRiscv64Decoded& d) 
       break;
     }
 
+    case 0x0fu: {  // MISC-MEM (FENCE / FENCE.I / PAUSE)
+      d.kind = HEX_RISCV64_KIND_SYSTEM;
+      if (w == 0x0100000fu) {
+        copy_mn(d.mn, "pause");
+        return 4u;
+      }
+      if (funct3 == 0u && rd == 0u && rs1 == 0u && ((w >> 28) & 0xfu) == 0u) {
+        copy_mn(d.mn, "fence");
+        return 4u;
+      }
+      if (funct3 == 1u && rd == 0u && rs1 == 0u && imm_i == 0) {
+        copy_mn(d.mn, "fence.i");
+        return 4u;
+      }
+      break;
+    }
+
     case 0x73u: {  // SYSTEM
       d.kind = HEX_RISCV64_KIND_SYSTEM;
       if (funct3 == 0u) {
-        if (w == 0x00000073u) {
-          copy_mn(d.mn, "ecall");
+        if (w == 0x00000073u) { copy_mn(d.mn, "ecall"); return 4u; }
+        if (w == 0x00100073u) { copy_mn(d.mn, "ebreak"); return 4u; }
+        if (w == 0x10200073u) { copy_mn(d.mn, "sret"); return 4u; }
+        if (w == 0x30200073u) { copy_mn(d.mn, "mret"); return 4u; }
+        if (w == 0x10500073u) { copy_mn(d.mn, "wfi"); return 4u; }
+        if (funct7 == 0x09u && rd == 0u) {
+          d.rs1 = rs1;
+          d.rs2 = rs2;
+          copy_mn(d.mn, "sfence.vma");
           return 4u;
         }
-        if (w == 0x00100073u) {
-          copy_mn(d.mn, "ebreak");
-          return 4u;
-        }
-        copy_mn(d.mn, "system");
-        return 4u;
+        break;
       }
-      d.rd = rd;
-      d.rs1 = rs1;
-      d.imm = static_cast<int64_t>((w >> 20) & 0xfffu);
-      d.has_imm = 1u;
       static constexpr const char* kCsrMn[8] = {
           nullptr, "csrrw", "csrrs", "csrrc", nullptr, "csrrwi", "csrrsi", "csrrci",
       };
       if (kCsrMn[funct3] == nullptr) break;
+      d.rd = rd;
+      d.rs1 = (funct3 >= 5u) ? kRegNone : rs1;
+      d.imm = static_cast<int64_t>((w >> 20) & 0xfffu);
+      d.has_imm = 1u;
       copy_mn(d.mn, kCsrMn[funct3]);
       return 4u;
     }
@@ -590,37 +653,43 @@ static uint32_t decode_rv32_word(uint32_t w, uint64_t pc, HexRiscv64Decoded& d) 
       break;
   }
 
+  d.valid = 0u;
+  d.length = 0u;
   d.kind = HEX_RISCV64_KIND_UNKNOWN;
   d.rd = kRegNone;
   d.rs1 = kRegNone;
   d.rs2 = kRegNone;
+  d.imm = 0;
   d.has_imm = 0u;
   d.has_target = 0u;
   d.mn[0] = '\0';
-  return 4u;
+  return 0u;
 }
 
 }  // namespace
 
 extern "C" {
 
-HEX_WASM_EXPORT("hex_riscv64_insn_length")
-uint32_t hex_riscv64_insn_length(const uint8_t* bytes, uint32_t len) {
+static uint32_t raw_insn_length(const uint8_t* bytes, uint32_t len) {
   if (bytes == nullptr || len == 0u) return 0u;
   const uint8_t b0 = bytes[0];
   if ((b0 & 0x3u) != 0x3u) {
-    // 16-bit RVC compressed instruction
     if (len < 2u) return 0u;
     if (b0 == 0u && bytes[1] == 0u) return 0u;  // 0x0000 illegal
     return 2u;
   }
   if ((b0 & 0x1cu) != 0x1cu) {
-    // Standard 32-bit RISC-V instruction
     if (len < 4u) return 0u;
     return 4u;
   }
-  // 48-bit / 64-bit / >64-bit extended lengths are unsupported -> fail-closed 0
   return 0u;
+}
+
+HEX_WASM_EXPORT("hex_riscv64_insn_length")
+uint32_t hex_riscv64_insn_length(const uint8_t* bytes, uint32_t len) {
+  HexRiscv64Decoded d;
+  const uint32_t ilen = hex_riscv64_decode_one(bytes, len, 0u, &d);
+  return (d.valid != 0u) ? ilen : 0u;
 }
 
 HEX_WASM_EXPORT("hex_riscv64_decode_one")
@@ -639,7 +708,7 @@ uint32_t hex_riscv64_decode_one(
   }
   if (bytes == nullptr || len == 0u || out == nullptr) return 0u;
 
-  const uint32_t ilen = hex_riscv64_insn_length(bytes, len);
+  const uint32_t ilen = raw_insn_length(bytes, len);
   if (ilen == 0u || ilen > len) {
     out->valid = 0u;
     out->length = 0u;

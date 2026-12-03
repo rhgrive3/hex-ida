@@ -58,7 +58,7 @@ function canonicalMetadataAddress(value) {
   else if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) big = BigInt(value);
   else if (typeof value === 'string') {
     const text = value.trim();
-    if (/^(?:0|[1-9][0-9]*|0x[0-9a-fA-F]+)$/.test(text)) {
+    if (/^(?:0|[1-9][0-9]*|0[xX][0-9a-fA-F]+)$/.test(text)) {
       try { big = BigInt(text); } catch { big = null; }
     }
   }
@@ -201,17 +201,28 @@ export class SymbolIndex {
         }
       }
     }
+    const normalizeDwarfGlobalKey = (k) => {
+      const big = canonicalMetadataAddress(k);
+      if (big != null) return big.toString(16);
+      if (typeof k === 'string') {
+        const stripped = k.trim().replace(/^0[xX]/, '');
+        if (/^[0-9a-fA-F]+$/.test(stripped)) {
+          try { return BigInt('0x' + stripped).toString(16); } catch { return null; }
+        }
+      }
+      return null;
+    };
     this.dwarfGlobals = new Map();
     if (r.dwarfGlobals instanceof Map) {
       for (const [k, info] of r.dwarfGlobals.entries()) {
-        const key = typeof k === 'string' ? k.replace(/^0x/i, '').toLowerCase() : null;
+        const key = normalizeDwarfGlobalKey(k);
         if (key && info && typeof info === 'object') {
           this.dwarfGlobals.set(key, info);
         }
       }
     } else if (r.dwarfGlobals && typeof r.dwarfGlobals === 'object') {
       for (const [k, info] of Object.entries(r.dwarfGlobals)) {
-        const key = typeof k === 'string' ? k.replace(/^0x/i, '').toLowerCase() : null;
+        const key = normalizeDwarfGlobalKey(k);
         if (key && info && typeof info === 'object') {
           this.dwarfGlobals.set(key, info);
         }
@@ -604,8 +615,10 @@ export class SymbolIndex {
       else hi = mid - 1;
     }
     if (best < 0) return null;
-    const r = rs[best];
-    return addr < r.end ? r : null;
+    for (let j = best; j >= 0; j--) {
+      if (addr < rs[j].end) return rs[j];
+    }
+    return null;
   }
 
   _functionEnd(index) {
@@ -754,11 +767,21 @@ export class SymbolIndex {
     if (i < 0) return null;
     const start = this.funcs[i];
     if (start === addr) return start;
-    const bound = this._containmentBound(i, { allowRegionEnd: false });
-    if (bound == null || addr >= bound) return null;
-    if (this.functionRegions.length
-      && this._functionRegion(addr) !== this._functionRegion(start)) return null;
-    return start;
+    const addrRegion = this.functionRegions.length ? this._functionRegion(addr) : null;
+    for (let j = i; j >= 0; j--) {
+      const s = this.funcs[j];
+      const explicitEnd = this._functionEnd(j);
+      if (j === i) {
+        const bound = this._containmentBound(j, { allowRegionEnd: false });
+        if (bound != null && addr < bound) {
+          if (!this.functionRegions.length || this._functionRegion(s) === addrRegion) return s;
+        }
+      } else if (explicitEnd != null && addr < explicitEnd) {
+        if (!this.functionRegions.length || this._functionRegion(s) === addrRegion) return s;
+      }
+      if (addrRegion && s < addrRegion.start) break;
+    }
+    return null;
   }
 
   /** そのアドレスを含む関数の {start, end}。分からなければ null。 */
@@ -768,13 +791,20 @@ export class SymbolIndex {
     const start = this.funcs[i];
     const end = this._functionEnd(i);
     if (addr === start) return { start, end, index: i };
-    if (end == null || addr >= end) return null;
-    if (this.functionRegions.length) {
-      const startRegion = this._functionRegion(start);
-      const addrRegion = this._functionRegion(addr);
-      if (!startRegion || !addrRegion || startRegion !== addrRegion) return null;
+    const addrRegion = this.functionRegions.length ? this._functionRegion(addr) : null;
+    for (let j = i; j >= 0; j--) {
+      const s = this.funcs[j];
+      const e = j === i ? end : this._functionEnd(j);
+      if (e != null && addr < e) {
+        if (this.functionRegions.length) {
+          const sr = this._functionRegion(s);
+          if (!sr || !addrRegion || sr !== addrRegion) continue;
+        }
+        return { start: s, end: e, index: j };
+      }
+      if (addrRegion && s < addrRegion.start) break;
     }
-    return { start, end, index: i };
+    return null;
   }
 
   /** region 内の関数数を O(log N) で返す。region が null/undefined なら全関数数。 */
@@ -807,6 +837,7 @@ export class SymbolIndex {
       let name = hasRenames ? (this.renames.get(a.toString()) || null) : null;
       if (!name) {
         while (symIdx < addrsLen && addrs[symIdx] < a) symIdx++;
+        while (symIdx + 1 < addrsLen && addrs[symIdx + 1] === a) symIdx++;
         if (symIdx < addrsLen && addrs[symIdx] === a) name = this.names[symIdx];
       }
       out.push({

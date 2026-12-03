@@ -42,8 +42,11 @@ const SWIFT_TYPE_MAP = new Map([
 ]);
 
 function mapSwiftTypeToHex(typeStr, typeNameToTid) {
-  const clean = String(typeStr || '').trim()
-    .replace(/^(?:inout|__owned|__shared|borrowing|consuming|@escaping|@Sendable|@MainActor)\s+/g, '')
+  let clean = String(typeStr || '').trim();
+  while (/^(?:inout|__owned|__shared|borrowing|consuming|@escaping|@Sendable|@MainActor)\s+/.test(clean)) {
+    clean = clean.replace(/^(?:inout|__owned|__shared|borrowing|consuming|@escaping|@Sendable|@MainActor)\s+/, '');
+  }
+  clean = clean
     .replace(/\?$/, '')
     .replace(/!$/, '')
     .trim();
@@ -137,10 +140,44 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
     if (verM) compilerVersion = verM[1].trim();
   }
 
-  // Strip comments while keeping newlines
-  const noComments = text
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/\/\/[^\n]*/g, '');
+  // Strip comments while keeping newlines and preserving string literals (HEX-350)
+  function stripSwiftComments(src) {
+    let out = '';
+    let i = 0;
+    const n = src.length;
+    while (i < n) {
+      const ch = src[i];
+      if (ch === '"') {
+        let j = i + 1;
+        while (j < n && src[j] !== '"') {
+          if (src[j] === '\\') j++;
+          j++;
+        }
+        out += src.slice(i, Math.min(n, j + 1));
+        i = j + 1;
+        continue;
+      }
+      if (ch === '/' && src[i + 1] === '/') {
+        while (i < n && src[i] !== '\n') i++;
+        continue;
+      }
+      if (ch === '/' && src[i + 1] === '*') {
+        let depth = 1;
+        i += 2;
+        while (i < n && depth > 0) {
+          if (src[i] === '/' && src[i + 1] === '*') { depth++; i += 2; }
+          else if (src[i] === '*' && src[i + 1] === '/') { depth--; i += 2; }
+          else i++;
+        }
+        out += ' ';
+        continue;
+      }
+      out += ch;
+      i++;
+    }
+    return out;
+  }
+  const noComments = stripSwiftComments(text);
 
   const types = []; // { kind, name, moduleName, conformances, fields, methods }
   const functions = []; // top-level + member funcs
@@ -152,7 +189,9 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
   }
 
   // Recursive block scanner: scans top-level or inside a type body
-  function scanBlock(blockText, enclosingType = null) {
+  const MAX_SCAN_DEPTH = 64;
+  function scanBlock(blockText, enclosingType = null, depth = 0) {
+    if (depth >= MAX_SCAN_DEPTH) return;
     let i = 0;
     const len = blockText.length;
 
@@ -244,7 +283,7 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
           types.push(typeObj);
         }
         if (hasBody) {
-          scanBlock(bodyText, typeObj);
+          scanBlock(bodyText, typeObj, depth + 1);
         }
         continue;
       }
@@ -270,16 +309,36 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
         }
       }
 
-      // Function or init declaration (skip body)
-      const funcM = /^(?:(?:public|open|static|class|final|override|mutating|nonmutating|convenience|required|nonisolated)\s+)*(func\s+([A-Za-z0-9_`]+)|init\??)(?:<[^>]*>)?\s*\(([\s\S]*?)\)\s*(?:async\s+)?(?:throws\s+)?(?:->\s*(.+))?$/.exec(header);
-      if (funcM) {
-        const isInit = funcM[1].startsWith('init');
-        const rawFnName = isInit ? 'init' : funcM[2].replace(/`/g, '');
+      // Function or init declaration (balanced parens for closure params, HEX-350)
+      const funcPrefixM = /^(?:(?:public|open|static|class|final|override|mutating|nonmutating|convenience|required|nonisolated)\s+)*(func\s+([A-Za-z0-9_`]+)|init\??)(?:<[^>]*>)?\s*\(/.exec(header);
+      if (funcPrefixM) {
+        const pStart = funcPrefixM[0].length;
+        let pd = 1;
+        let pi = pStart;
+        while (pi < header.length && pd > 0) {
+          const pch = header[pi];
+          if (pch === '"') {
+            pi++;
+            while (pi < header.length && header[pi] !== '"') {
+              if (header[pi] === '\\') pi++;
+              pi++;
+            }
+          } else if (pch === '(') pd++;
+          else if (pch === ')') pd--;
+          pi++;
+        }
+        if (pd === 0) {
+        const paramSrc = header.slice(pStart, pi - 1);
+        const tailSrc = header.slice(pi).trim();
+        const tailM = /^(?:async\s+)?(?:rethrows\s+|throws\s+)?(?:->\s*(.+))?$/.exec(tailSrc);
+        if (tailM) {
+        const isInit = funcPrefixM[1].startsWith('init');
+        const rawFnName = isInit ? 'init' : funcPrefixM[2].replace(/`/g, '');
         const isStatic = /\b(?:static|class)\b/.test(header);
-        const params = parseSwiftParams(funcM[3] || '');
+        const params = parseSwiftParams(paramSrc);
         const returnType = isInit
           ? (enclosingType ? enclosingType.name : 'Void')
-          : (funcM[4] ? funcM[4].replace(/\s+where\s+.*$/, '').trim() : 'Void');
+          : (tailM[1] ? tailM[1].replace(/\s+where\s+.*$/, '').trim() : 'Void');
         const labels = params.map((p) => `${p.label}:`).join('');
         const qualifiedKey = enclosingType
           ? `${moduleName || 'Swift'}.${enclosingType.name}.${rawFnName}(${labels})`
@@ -300,6 +359,8 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
         };
         functions.push(fnRecord);
         if (enclosingType) enclosingType.methods.push(fnRecord);
+        }
+        }
       }
     }
   }

@@ -52,7 +52,11 @@ export function createManagedFieldId(typeId, fieldTokenOrName) {
 }
 
 export function isManagedMethodId(value) {
-  return typeof value === 'string' && value.startsWith('managed-method:') && value === value.trim();
+  if (typeof value !== 'string' || !value.startsWith('managed-method:') || value !== value.trim()) return false;
+  const rest = value.slice('managed-method:'.length);
+  if (!rest) return false;
+  const parts = rest.split(':');
+  return parts.length >= 2 && parts.every((part) => part.length > 0 && part === part.trim());
 }
 
 export function createVMOperationId(methodId, bytecodeOffset, sequence = 0) {

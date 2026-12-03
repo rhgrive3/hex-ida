@@ -16,6 +16,22 @@ function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const CODE_SKIP_RE = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/.*$|\/\*[\s\S]*?\*\//gm;
+
+function transformCodeSegments(line, fn) {
+  let out = '';
+  let last = 0;
+  CODE_SKIP_RE.lastIndex = 0;
+  let m;
+  while ((m = CODE_SKIP_RE.exec(line)) !== null) {
+    if (m.index > last) out += fn(line.slice(last, m.index));
+    out += m[0];
+    last = m.index + m[0].length;
+  }
+  if (last < line.length) out += fn(line.slice(last));
+  return out;
+}
+
 function formatDisplayHint(valueNum, hint) {
   if (!hint || typeof valueNum !== 'number' || !Number.isFinite(valueNum)) return null;
   if (hint.enumLabel) return hint.enumLabel;
@@ -34,28 +50,45 @@ function formatDisplayHint(valueNum, hint) {
 function applyOverlayToSingleLine(baseLine, lineIdx, state) {
   let line = String(baseLine);
 
-  // 1. Struct field deref labels: e.g. *(uint64_t *)(ptr + 0x18) or ptr->field_18
+  // Build reverse-rename lookup so chained edits (e.g. rename a->b then typeOverride/structField on b) match baseLine tokens
+  const reverseRenames = new Map();
+  if (state.renames.size > 0) {
+    for (const [orig, renamed] of state.renames.entries()) {
+      let list = reverseRenames.get(renamed);
+      if (!list) {
+        list = [];
+        reverseRenames.set(renamed, list);
+      }
+      list.push(orig);
+    }
+  }
+
+  // 1. Struct field deref labels: e.g. *(uint64_t *)(ptr + 0x18), *(uint64_t *)(ptr - 0x8), or ptr->field_18
   if (state.structFields.size > 0) {
     for (const [key, fieldLabel] of state.structFields.entries()) {
       const sep = key.indexOf(':');
       if (sep <= 0) continue;
-      const baseVar = key.slice(0, sep);
+      const targetVar = key.slice(0, sep);
       const offNum = Number(key.slice(sep + 1));
       if (!Number.isFinite(offNum)) continue;
-      const hexOff = `0x${Math.abs(offNum).toString(16)}`;
-      const escVar = escapeRegExp(baseVar);
-      // Rewrite *(T *)(baseVar + 0x18) -> baseVar->fieldLabel
-      const derefRe = new RegExp(
-        `\\*\\s*\\([^()]+\\*\\s*\\)\\s*\\(\\s*${escVar}\\s*\\+\\s*(?:${escapeRegExp(hexOff)}|${offNum})\\s*\\)`,
-        'g'
-      );
-      line = line.replace(derefRe, `${baseVar}->${fieldLabel}`);
-      // Rewrite baseVar->field_18 -> baseVar->fieldLabel
-      const defaultFieldRe = new RegExp(
-        `\\b${escVar}->field_${Math.abs(offNum).toString(16)}\\b`,
-        'g'
-      );
-      line = line.replace(defaultFieldRe, `${baseVar}->${fieldLabel}`);
+      const sign = offNum < 0 ? '-' : '+';
+      const absOff = Math.abs(offNum);
+      const hexOff = `0x${absOff.toString(16)}`;
+      const candidateVars = [targetVar, ...(reverseRenames.get(targetVar) || [])];
+      for (const baseVar of candidateVars) {
+        const escVar = escapeRegExp(baseVar);
+        const derefRe = new RegExp(
+          `\\*\\s*\\([^()]+\\*\\s*\\)\\s*\\(\\s*${escVar}\\s*\\${sign}\\s*(?:${escapeRegExp(hexOff)}|${absOff})\\s*\\)`,
+          'g'
+        );
+        const defaultFieldName = offNum < 0 ? `field_neg_${absOff.toString(16)}` : `field_${absOff.toString(16)}`;
+        const defaultFieldRe = new RegExp(`\\b${escVar}->${escapeRegExp(defaultFieldName)}\\b`, 'g');
+        line = transformCodeSegments(line, (seg) => {
+          let next = seg.replace(derefRe, () => `${baseVar}->${fieldLabel}`);
+          next = next.replace(defaultFieldRe, () => `${baseVar}->${fieldLabel}`);
+          return next;
+        });
+      }
     }
   }
 
@@ -65,10 +98,8 @@ function applyOverlayToSingleLine(baseLine, lineIdx, state) {
       const escVar = escapeRegExp(varName);
       if (spec.declType && lineIdx === 0) {
         const paramRe = new RegExp(`\\b(?:void\\s*\\*|uint64_t|int64_t|uintptr_t)\\s+${escVar}\\b`);
-        line = line.replace(
-          paramRe,
-          `${spec.declType} *__shifted(${spec.declType}, 0x${Math.abs(spec.shiftOffset || 0).toString(16)}) ${varName}`
-        );
+        const repl = `${spec.declType} *__shifted(${spec.declType}, 0x${Math.abs(spec.shiftOffset || 0).toString(16)}) ${varName}`;
+        line = transformCodeSegments(line, (seg) => seg.replace(paramRe, () => repl));
       }
       if (spec.memberName && Number.isFinite(spec.rawAccessOffset)) {
         const off = spec.rawAccessOffset;
@@ -78,57 +109,82 @@ function applyOverlayToSingleLine(baseLine, lineIdx, state) {
           `\\*\\s*\\([^()]+\\*\\s*\\)\\s*\\(\\s*${escVar}\\s*\\${sign}\\s*(?:${escapeRegExp(absHex)}|${Math.abs(off)})\\s*\\)`,
           'g'
         );
-        line = line.replace(shiftedDerefRe, `ADJ(${varName})->${spec.memberName}`);
+        const repl = `ADJ(${varName})->${spec.memberName}`;
+        line = transformCodeSegments(line, (seg) => seg.replace(shiftedDerefRe, () => repl));
       }
     }
   }
 
   // 3. Type overrides on declarations (e.g. `int64_t x0` -> `Player *x0`)
   if (state.typeOverrides.size > 0) {
+    const effectiveOverrides = new Map(state.typeOverrides);
     for (const [sym, newType] of state.typeOverrides.entries()) {
+      const origs = reverseRenames.get(sym);
+      if (origs) {
+        for (const orig of origs) {
+          if (!effectiveOverrides.has(orig)) effectiveOverrides.set(orig, newType);
+        }
+      }
+    }
+    for (const [sym, newType] of effectiveOverrides.entries()) {
       const escSym = escapeRegExp(sym);
       const declRe = new RegExp(
-        `\\b(?:(?:const|unsigned|signed|struct|union|enum)\\s+)*[A-Za-z_][A-Za-z0-9_]*\\s*(?:\\*\\s*)*(?=${escSym}\\b)`,
+        `(^|[;,({]\\s*)((?:(?:const|volatile|restrict|unsigned|signed|struct|union|enum)\\s+)*[A-Za-z_][A-Za-z0-9_]*\\s*(?:\\*\\s*)*)(?=${escSym}\\b)`,
         'g'
       );
-      line = line.replace(declRe, (match) => {
-        // Avoid replacing C control keywords like `return `, `if `, `else `
-        const trimmed = match.trim();
-        if (
-          trimmed === 'return' ||
-          trimmed === 'else' ||
-          trimmed === 'goto' ||
-          trimmed === 'case' ||
-          trimmed === 'sizeof'
-        ) {
-          return match;
-        }
-        return newType.endsWith('*') ? `${newType}` : `${newType} `;
-      });
+      line = transformCodeSegments(line, (seg) =>
+        seg.replace(declRe, (match, lead, typePart, offset) => {
+          const trimmed = typePart.trim();
+          if (
+            trimmed === 'return' ||
+            trimmed === 'else' ||
+            trimmed === 'goto' ||
+            trimmed === 'case' ||
+            trimmed === 'sizeof'
+          ) {
+            return match;
+          }
+          if (lead.trim().endsWith('(')) {
+            const before = seg.slice(0, offset);
+            if (/\b(?:if|while|switch|return|sizeof)\s*$/.test(before)) {
+              return match;
+            }
+          }
+          const repl = newType.endsWith('*') ? `${newType}` : `${newType} `;
+          return `${lead}${repl}`;
+        })
+      );
     }
   }
 
-  // 4. Identifier renames (single-pass token replacement to prevent chained collisions)
+  // 4. Identifier renames (single-pass token replacement, skipping strings/comments and member accesses .x / ->x)
   if (state.renames.size > 0) {
-    line = line.replace(IDENT_RE, (tok) => (state.renames.has(tok) ? state.renames.get(tok) : tok));
+    line = transformCodeSegments(line, (seg) =>
+      seg.replace(IDENT_RE, (tok, offset, str) => {
+        if (!state.renames.has(tok)) return tok;
+        const before = str.slice(0, offset);
+        if (/(?:\.|->)\s*$/.test(before)) return tok;
+        return state.renames.get(tok);
+      })
+    );
   }
 
-  // 5. Display hints (Enum / Bitmask / Hex / Dec / Sign flip)
+  // 5. Display hints (Enum / Bitmask / Hex / Dec / Sign flip) with token boundaries
   if (state.displayHints.size > 0) {
     for (const [key, hint] of state.displayHints.entries()) {
       if (hint.lineIndex !== undefined && hint.lineIndex !== lineIdx) continue;
+      let lit = null;
+      let replacement = null;
       if (hint.literalText) {
-        const replacement = formatDisplayHint(hint.numericValue, hint);
-        if (replacement) {
-          line = line.replace(hint.literalText, replacement);
-        }
+        lit = String(hint.literalText);
+        replacement = formatDisplayHint(hint.numericValue, hint);
       } else if (key.startsWith(`L${lineIdx}:`)) {
-        const lit = key.slice(`L${lineIdx}:`.length);
-        const num = Number(lit);
-        const replacement = formatDisplayHint(num, hint);
-        if (replacement) {
-          line = line.replace(lit, replacement);
-        }
+        lit = key.slice(`L${lineIdx}:`.length);
+        replacement = formatDisplayHint(Number(lit), hint);
+      }
+      if (lit && replacement) {
+        const litRe = new RegExp(`(?<![A-Za-z0-9_.])${escapeRegExp(lit)}(?![A-Za-z0-9_])`, 'g');
+        line = transformCodeSegments(line, (seg) => seg.replace(litRe, () => replacement));
       }
     }
   }
@@ -269,29 +325,48 @@ export class PostEmitOverlayEngine {
     return touched;
   }
 
+  _linesForSymbol(sym) {
+    const indices = new Set(this.symbolLineIndex.get(sym) || []);
+    for (const [orig, renamed] of this.renames.entries()) {
+      if (renamed === sym) {
+        const origLines = this.symbolLineIndex.get(orig);
+        if (origLines) {
+          for (const idx of origLines) indices.add(idx);
+        }
+      }
+    }
+    return [...indices].sort((a, b) => a - b);
+  }
+
   setRename(oldName, newName) {
+    const lines = new Set(this._linesForSymbol(oldName));
     if (newName === null || newName === undefined || newName === oldName) {
       this.renames.delete(oldName);
     } else {
-      this.renames.set(oldName, String(newName));
+      const target = String(newName);
+      for (const [orig, renamed] of this.renames.entries()) {
+        if (renamed === oldName) {
+          this.renames.set(orig, target);
+        }
+      }
+      if (this.symbolLineIndex.has(oldName) || !Array.from(this.renames.values()).includes(target)) {
+        this.renames.set(oldName, target);
+      }
     }
-    const lines = this.symbolLineIndex.get(oldName) || [];
-    return this._reprojectLines(lines);
+    return this._reprojectLines([...lines].sort((a, b) => a - b));
   }
 
   setTypeOverride(sym, newType) {
     if (!newType) this.typeOverrides.delete(sym);
     else this.typeOverrides.set(sym, String(newType));
-    const lines = this.symbolLineIndex.get(sym) || [];
-    return this._reprojectLines(lines);
+    return this._reprojectLines(this._linesForSymbol(sym));
   }
 
   setStructFieldLabel(baseVar, offset, fieldName) {
     const key = `${baseVar}:${offset}`;
     if (!fieldName) this.structFields.delete(key);
     else this.structFields.set(key, String(fieldName));
-    const lines = this.symbolLineIndex.get(baseVar) || [];
-    return this._reprojectLines(lines);
+    return this._reprojectLines(this._linesForSymbol(baseVar));
   }
 
   setComment(lineIndex, commentText) {

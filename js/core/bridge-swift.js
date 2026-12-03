@@ -107,8 +107,8 @@ export async function swiftUnwrapArm64ThunkBatch(codeBuf, reqs, stubRanges = [],
     const n = batch.length;
     const allocCode = Math.max(4, batchCodeBytes);
 
-    ex.hex_engine_scratch_reset();
     try {
+      ex.hex_engine_scratch_reset();
       const codePtr = ex.hex_engine_scratch_alloc(allocCode) >>> 0;
       const reqsPtr = ex.hex_engine_scratch_alloc(n * SIZEOF_THUNK_REQ) >>> 0;
       const stubsPtr = stubBytes > 0 ? (ex.hex_engine_scratch_alloc(stubBytes) >>> 0) : 0;
@@ -194,8 +194,8 @@ export async function swiftResolveVtableLabelsBatch(methods) {
   while (cursor < methods.length) {
     const n = Math.min(methods.length - cursor, MAX_VTABLE_BATCH);
     const bytes = n * SIZEOF_VTABLE_REC;
-    ex.hex_engine_scratch_reset();
     try {
+      ex.hex_engine_scratch_reset();
       const inPtr = ex.hex_engine_scratch_alloc(bytes) >>> 0;
       const outPtr = ex.hex_engine_scratch_alloc(bytes) >>> 0;
       if (!inPtr || !outPtr) {
@@ -283,8 +283,8 @@ export async function swiftInspectMetadataAccessorBatch(codeBuf, reqs) {
     const n = batch.length;
     const allocCode = Math.max(4, batchCodeBytes);
 
-    ex.hex_engine_scratch_reset();
     try {
+      ex.hex_engine_scratch_reset();
       const codePtr = ex.hex_engine_scratch_alloc(allocCode) >>> 0;
       const reqsPtr = ex.hex_engine_scratch_alloc(n * SIZEOF_ACCESSOR_REQ) >>> 0;
       const outPtr = ex.hex_engine_scratch_alloc(n * SIZEOF_ACCESSOR_RES) >>> 0;

@@ -164,6 +164,10 @@ self.onmessage = async (event) => {
     notifyForegroundWaiters();
     return;
   }
+  if (!Number.isSafeInteger(msg.epoch)) {
+    post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Invalid platform request epoch.' });
+    return;
+  }
   const serialized = msg.t === 'open' || msg.t === 'detect';
   if (serialized) {
     currentEpoch = msg.epoch;

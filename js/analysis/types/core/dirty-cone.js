@@ -63,12 +63,28 @@ export class DirtyConeIndex {
     removeFromSetMap(this.structRefs, structId, funcId);
   }
 
+  _normGlobalKey(globalVa) {
+    if (typeof globalVa === 'bigint') return globalVa.toString(10);
+    if (typeof globalVa === 'number' && Number.isFinite(globalVa)) {
+      return BigInt(Math.trunc(globalVa)).toString(10);
+    }
+    if (typeof globalVa === 'string') {
+      const t = globalVa.trim();
+      try {
+        return BigInt(t).toString(10);
+      } catch {
+        return t;
+      }
+    }
+    return String(globalVa);
+  }
+
   addGlobalRef(globalVa, funcId) {
-    addToSetMap(this.globalRefs, String(globalVa), funcId);
+    addToSetMap(this.globalRefs, this._normGlobalKey(globalVa), funcId);
   }
 
   removeGlobalRef(globalVa, funcId) {
-    removeFromSetMap(this.globalRefs, String(globalVa), funcId);
+    removeFromSetMap(this.globalRefs, this._normGlobalKey(globalVa), funcId);
   }
 
   setPolymorphic(funcId, isPoly = true) {
@@ -93,7 +109,26 @@ export class DirtyConeIndex {
       const fStart = BigInt(fn.startVa ?? fn.start_va ?? 0);
       const fEnd = BigInt(fn.endVa ?? fn.end_va ?? fStart);
       if (fStart < end && fEnd > start) {
-        affected.push(fn.funcId ?? fn.id ?? fStart);
+        const funcId = fn.funcId ?? fn.id ?? fStart;
+        affected.push(funcId);
+        const callees = this.calleesOf.get(funcId);
+        if (callees) {
+          for (const callee of [...callees]) removeFromSetMap(this.callersOf, callee, funcId);
+          this.calleesOf.delete(funcId);
+        }
+        const callers = this.callersOf.get(funcId);
+        if (callers) {
+          for (const caller of [...callers]) removeFromSetMap(this.calleesOf, caller, funcId);
+          this.callersOf.delete(funcId);
+        }
+        for (const [sid, set] of [...this.structRefs.entries()]) {
+          if (set.has(funcId)) removeFromSetMap(this.structRefs, sid, funcId);
+        }
+        for (const [gid, set] of [...this.globalRefs.entries()]) {
+          if (set.has(funcId)) removeFromSetMap(this.globalRefs, gid, funcId);
+        }
+        this.polymorphicFuncs.delete(funcId);
+        this.pinMasks.delete(funcId);
       }
     }
     return affected;
@@ -112,7 +147,7 @@ export class DirtyConeIndex {
       return [...(this.structRefs.get(seed.structId) || [])];
     }
     if (seed.kind === 'global' && seed.va !== undefined) {
-      return [...(this.globalRefs.get(String(seed.va)) || [])];
+      return [...(this.globalRefs.get(this._normGlobalKey(seed.va)) || [])];
     }
     if (seed.kind === 'multi' && Array.isArray(seed.seeds)) {
       for (const s of seed.seeds) {
@@ -144,8 +179,10 @@ export class DirtyConeIndex {
 
     const seedFuncs = this._resolveSeedFuncs(seed);
     const visited = new Map(); // funcId -> { depth, dir: 'seed'|'upstream'|'downstream' }
+    const upVisited = new Set();
+    const downVisited = new Set();
     const ordered = [];
-    const blockedByPolymorphic = [];
+    const blockedSet = new Set();
     let truncated = false;
 
     const upQueue = [];
@@ -159,30 +196,39 @@ export class DirtyConeIndex {
       }
       visited.set(f, { depth: 0, dir: 'seed' });
       ordered.push(f);
-      if (direction === 'both' || direction === 'upstream') upQueue.push({ id: f, depth: 0 });
-      if (direction === 'both' || direction === 'downstream') downQueue.push({ id: f, depth: 0 });
+      if (direction === 'both' || direction === 'upstream') {
+        upVisited.add(f);
+        upQueue.push({ id: f, depth: 0 });
+      }
+      if (direction === 'both' || direction === 'downstream') {
+        downVisited.add(f);
+        downQueue.push({ id: f, depth: 0 });
+      }
     }
 
     // Interleaved BFS by hop distance so 1-hop callers & callees land in syncWave first
     let upHead = 0;
     let downHead = 0;
 
-    const expandNeighbors = (nodeId, depth, maxDepth, adjMap, dir, queue) => {
+    const expandNeighbors = (nodeId, depth, maxDepth, adjMap, dir, queue, dirVisited) => {
       if (depth >= maxDepth) return;
       const neighbors = adjMap.get(nodeId);
       if (!neighbors) return;
       for (const nxt of neighbors) {
-        if (visited.has(nxt)) continue;
+        if (dirVisited.has(nxt)) continue;
         if (stopAtPolymorphic && this.polymorphicFuncs.has(nxt)) {
-          blockedByPolymorphic.push(nxt);
+          blockedSet.add(nxt);
           continue;
         }
-        if (ordered.length >= maxNodes) {
-          truncated = true;
-          return;
+        dirVisited.add(nxt);
+        if (!visited.has(nxt)) {
+          if (ordered.length >= maxNodes) {
+            truncated = true;
+            return;
+          }
+          visited.set(nxt, { depth: depth + 1, dir });
+          ordered.push(nxt);
         }
-        visited.set(nxt, { depth: depth + 1, dir });
-        ordered.push(nxt);
         queue.push({ id: nxt, depth: depth + 1 });
       }
     };
@@ -190,7 +236,7 @@ export class DirtyConeIndex {
     while ((upHead < upQueue.length || downHead < downQueue.length) && !truncated) {
       if (upHead < upQueue.length) {
         const cur = upQueue[upHead++];
-        expandNeighbors(cur.id, cur.depth, maxUpstreamDepth, this.callersOf, 'upstream', upQueue);
+        expandNeighbors(cur.id, cur.depth, maxUpstreamDepth, this.callersOf, 'upstream', upQueue, upVisited);
       }
       if (!truncated && downHead < downQueue.length) {
         const cur = downQueue[downHead++];
@@ -200,10 +246,12 @@ export class DirtyConeIndex {
           maxDownstreamDepth,
           this.calleesOf,
           'downstream',
-          downQueue
+          downQueue,
+          downVisited
         );
       }
     }
+    const blockedByPolymorphic = [...blockedSet];
 
     const syncWave = ordered.slice(0, syncBudget);
     const asyncWave = ordered.slice(syncBudget);

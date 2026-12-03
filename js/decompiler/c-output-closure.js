@@ -4224,7 +4224,8 @@ function applyLabelHygiene(lines, bodyOpen, existingTypes, entrySource) {
 
 export function closeFunctionOutput(result, options = {}) {
   if (!result || !Array.isArray(result.lines) || !result.lines.length) return result;
-  const render = typeof options.render === 'function' ? options.render : renderedText;
+  const safeOptions = options && typeof options === 'object' ? options : {};
+  const render = typeof safeOptions.render === 'function' ? safeOptions.render : renderedText;
   const lines = result.lines;
   const sigIndex = lines.findIndex((item) => item?.kind === 'sig');
   if (sigIndex < 0) return result;

@@ -36,7 +36,9 @@ function countLayers(layerMask) {
 
 function maskedPatternMatches(queryPattern, entryPattern, entryMask, length) {
   if (!queryPattern || !entryPattern || !entryMask || length <= 0) return false;
-  const n = Math.min(HEXSIG_PATTERN_LEN, length, queryPattern.length, entryPattern.length, entryMask.length);
+  const reqLen = Math.min(HEXSIG_PATTERN_LEN, length);
+  if (queryPattern.length < reqLen || entryPattern.length < reqLen || entryMask.length < reqLen) return false;
+  const n = reqLen;
   if (n <= 0) return false;
   let activeBytes = 0;
   for (let i = 0; i < n; i++) {
@@ -277,15 +279,19 @@ export class HexSigIndex {
     let secondIdx = -1;
     let secondScore = 0;
 
+    const queryFuncSize = query.funcSize ?? query.length ?? query.pattern?.length ?? 0;
+    let bestPatternLen = 0;
     for (const idx of candidateIndices) {
       const entry = this.entries[idx];
       if (!entry) continue;
+      if (entry.minFuncLen > 0 && queryFuncSize > 0 && queryFuncSize < entry.minFuncLen) continue;
 
+      const entryPrologueLen = entry.prologueLen ?? entry.length ?? HEXSIG_PATTERN_LEN;
       const patternMatched = Boolean(
         query.pattern
         && entry.pattern
         && entry.mask
-        && maskedPatternMatches(query.pattern, entry.pattern, entry.mask, entry.prologueLen ?? entry.length ?? HEXSIG_PATTERN_LEN)
+        && maskedPatternMatches(query.pattern, entry.pattern, entry.mask, entryPrologueLen)
       );
       const crcMatched = patternMatched && (
         !(entry.tailLen > 0)
@@ -306,15 +312,25 @@ export class HexSigIndex {
         layerMask |= 1;
       }
 
-      if (score > bestScore) {
-        secondIdx = bestIdx;
-        secondScore = bestScore;
+      const patLen = patternMatched ? Math.min(HEXSIG_PATTERN_LEN, entryPrologueLen) : 0;
+      const bestSym = bestIdx >= 0 ? this.entries[bestIdx]?.symbolName : null;
+      const sameAsBest = bestSym != null && entry.symbolName === bestSym;
+
+      if (patLen > bestPatternLen || (patLen === bestPatternLen && score > bestScore)) {
+        if (patLen > bestPatternLen) {
+          secondIdx = -1;
+          secondScore = 0;
+        } else if (!sameAsBest) {
+          secondIdx = bestIdx;
+          secondScore = bestScore;
+        }
+        bestPatternLen = patLen;
         bestIdx = idx;
         bestScore = score;
         bestLayerMask = layerMask;
         bestSL1 = Math.max(scored.sL1, patternMatched ? 300 : 0);
         bestExactPattern = patternMatched && crcMatched;
-      } else if (score > secondScore) {
+      } else if (patLen === bestPatternLen && !sameAsBest && score > secondScore) {
         secondIdx = idx;
         secondScore = score;
       }

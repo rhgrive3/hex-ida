@@ -674,13 +674,17 @@ HexStatus build_arm64_ssa(
     out->blk_end[nb - 1u] = word_count;
   }
 
-  // Count maximum possible CFG edges (including switch hints)
-  uint32_t max_edges = nb * 2u + 1u;
+  // Count maximum possible CFG edges (including switch hints) with overflow checks
+  uint64_t max_edges_u64 = static_cast<uint64_t>(nb) * 2ULL + 1ULL;
   if (opts.switch_hints) {
     for (uint32_t i = 0u; i < opts.switch_hint_count; ++i) {
-      max_edges += opts.switch_hints[i].target_count;
+      const uint32_t tc = opts.switch_hints[i].target_count;
+      if (tc > UINT16_MAX) return HEX_ERR_RESOURCE_LIMIT;
+      if (tc > 0x0FFFFFFFULL - max_edges_u64) return HEX_ERR_RESOURCE_LIMIT;
+      max_edges_u64 += tc;
     }
   }
+  const uint32_t max_edges = static_cast<uint32_t>(max_edges_u64);
 
   out->succ_off = arena.alloc<uint32_t>(nb + 1u);
   out->succ_dst = arena.alloc<int32_t>(max_edges);
@@ -791,34 +795,46 @@ HexStatus build_arm64_ssa(
   for (uint32_t i = 0u; i < word_count; ++i) {
     if (dec_is_clobbering_call(out->dec[i])) ++call_sites;
   }
+  uint32_t join_blocks = 0u;
+  uint32_t join_edges = 0u;
+  for (uint32_t b = 0u; b < nb; ++b) {
+    const uint32_t np = out->pred_off[b + 1u] - out->pred_off[b];
+    if (np >= 2u) {
+      ++join_blocks;
+      join_edges += np;
+    }
+  }
   uint64_t clobber_insts = 0u;
   uint64_t clobber_phi_args = 0u;
   if (call_sites > 0u) {
-    uint32_t join_blocks = 0u;
-    uint32_t join_edges = 0u;
-    for (uint32_t b = 0u; b < nb; ++b) {
-      const uint32_t np = out->pred_off[b + 1u] - out->pred_off[b];
-      if (np >= 2u) {
-        ++join_blocks;
-        join_edges += np;
-      }
-    }
     clobber_insts = static_cast<uint64_t>(call_sites) * kMaxCallClobberSlots +
                     static_cast<uint64_t>(join_blocks) * kMaxCallClobberSlots;
     clobber_phi_args = static_cast<uint64_t>(join_edges) * kMaxCallClobberSlots;
   }
-  const uint64_t inst_cap_raw = static_cast<uint64_t>(word_count) * 10u + 256u + clobber_insts;
+  const uint64_t join_inst_need = static_cast<uint64_t>(word_count) * 10u + 256u +
+                                  static_cast<uint64_t>(join_blocks) * nslots;
+  const uint64_t base_inst_cap = static_cast<uint64_t>(word_count) * 10u + 256u + clobber_insts;
+  const uint64_t inst_cap_raw = (join_inst_need > base_inst_cap) ? join_inst_need : base_inst_cap;
   if (inst_cap_raw > 0x0FFFFFFFULL) return HEX_ERR_RESOURCE_LIMIT;
   out->inst_cap = (inst_cap_raw < 512u) ? 512u : static_cast<uint32_t>(inst_cap_raw);
   const uint64_t phi_cap_a = static_cast<uint64_t>(word_count) * 8u + 256u;
   const uint64_t phi_cap_b = static_cast<uint64_t>(edge_cnt) * 12u + 512u;
-  const uint64_t phi_cap_raw = ((phi_cap_a > phi_cap_b) ? phi_cap_a : phi_cap_b) + clobber_phi_args;
+  const uint64_t phi_cap_join = static_cast<uint64_t>(join_edges) * nslots + 512u;
+  uint64_t phi_cap_raw = ((phi_cap_a > phi_cap_b) ? phi_cap_a : phi_cap_b) + clobber_phi_args;
+  if (phi_cap_join > phi_cap_raw) phi_cap_raw = phi_cap_join;
   if (phi_cap_raw > 0x0FFFFFFFULL) return HEX_ERR_RESOURCE_LIMIT;
   out->phi_arg_cap = static_cast<uint32_t>(phi_cap_raw);
 
   out->insts = arena.alloc<IrInst>(out->inst_cap);
   out->phi_args = arena.alloc<PhiArg>(out->phi_arg_cap);
   out->terms = hex::arena_alloc_zeroed<BlockTerm>(arena, nb);
+  if (out->terms) {
+    for (uint32_t b = 0u; b < nb; ++b) {
+      out->terms[b].val = kNoVal;
+      out->terms[b].succ_true = -1;
+      out->terms[b].succ_false = -1;
+    }
+  }
   out->dom_child_off = hex::arena_alloc_zeroed<uint32_t>(arena, nb + 1u);
   out->dom_child_dst = arena.alloc<uint32_t>(nb + 1u);
   if (!out->insts || !out->phi_args || !out->terms || !out->dom_child_off || !out->dom_child_dst) {
@@ -2031,6 +2047,7 @@ HexStatus build_arm64_ssa(
               if (tgt == kNoVal) return HEX_ERR_OOM;
               const SsaSwitchHint* sh = find_switch_hint(opts, i);
               if (sh && sh->target_idxs && sh->target_count > 0u) {
+                if (sh->target_count > UINT16_MAX) return HEX_ERR_RESOURCE_LIMIT;
                 if (out->num_phi_args + sh->target_count > out->phi_arg_cap) return HEX_ERR_OOM;
                 IrInst sw = make_base_inst(OP_SWITCH, 64u, b, d.pc);
                 sw.reg_class = REG_CLASS_GP;
@@ -2624,35 +2641,33 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     return v;
   };
 
-  for (uint32_t iter = 0u; iter < 8u; ++iter) {
-    bool changed = false;
-
-    // 1. Rewrite all operands and memory tokens through repl[]
+  auto rewrite_through_repl = [&]() -> bool {
+    bool did_rewrite = false;
     for (uint32_t i = 0u; i < ni; ++i) {
       IrInst& ins = fn.insts[i];
       if (ins.dead) continue;
       if (ins.src0 != kNoVal) {
         const uint32_t r = resolve(ins.src0);
-        if (r != ins.src0) { ins.src0 = r; changed = true; }
+        if (r != ins.src0) { ins.src0 = r; did_rewrite = true; }
       }
       if (ins.src1 != kNoVal) {
         const uint32_t r = resolve(ins.src1);
-        if (r != ins.src1) { ins.src1 = r; changed = true; }
+        if (r != ins.src1) { ins.src1 = r; did_rewrite = true; }
       }
       if (ins.src2 != kNoVal) {
         const uint32_t r = resolve(ins.src2);
-        if (r != ins.src2) { ins.src2 = r; changed = true; }
+        if (r != ins.src2) { ins.src2 = r; did_rewrite = true; }
       }
       if (ins.mem_token != kNoVal) {
         const uint32_t r = resolve(ins.mem_token);
-        if (r != ins.mem_token) { ins.mem_token = r; changed = true; }
+        if (r != ins.mem_token) { ins.mem_token = r; did_rewrite = true; }
       }
       if (ins.op == OP_PHI) {
         for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
           PhiArg& pa = fn.phi_args[ins.phi_off + k];
           if (pa.val != kNoVal) {
             const uint32_t r = resolve(pa.val);
-            if (r != pa.val) { pa.val = r; changed = true; }
+            if (r != pa.val) { pa.val = r; did_rewrite = true; }
           }
         }
       }
@@ -2660,7 +2675,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     for (uint32_t b = 0u; b < nb; ++b) {
       if (fn.terms[b].val != kNoVal) {
         const uint32_t r = resolve(fn.terms[b].val);
-        if (r != fn.terms[b].val) { fn.terms[b].val = r; changed = true; }
+        if (r != fn.terms[b].val) { fn.terms[b].val = r; did_rewrite = true; }
       }
     }
     // W2a: keep pre-call register snapshots pointing at canonical values (not uses; no liveness).
@@ -2670,6 +2685,11 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) sn.vec[v] = resolve(sn.vec[v]);
       sn.sp = resolve(sn.sp);
     }
+    return did_rewrite;
+  };
+
+  for (uint32_t iter = 0u; iter < 8u; ++iter) {
+    bool changed = rewrite_through_repl();
 
     // 2. Trivial PHI elimination + Copy propagation + Int Const Fold + Deterministic Bit-Level FP
     for (uint32_t i = 0u; i < ni; ++i) {
@@ -2809,8 +2829,21 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         const IrInst& s0 = fn.insts[ins.src0];
         if (s0.op == OP_CONST) {
           const IrOp orig_op = ins.op;
+          const uint8_t orig_subop = ins.subop;
           ins.op = OP_CONST;
-          ins.imm = fold_unop(orig_op, ins.width, s0.imm, ins.imm);
+          if (orig_op == OP_CLZ && orig_subop == BITOP_CLS) {
+            const uint32_t bits = (ins.width == 32u) ? 32u : 64u;
+            const uint64_t va = mask_width(s0.imm, ins.width);
+            const uint64_t sign = (va >> (bits - 1u)) & 1ULL;
+            uint32_t cnt = 0u;
+            for (uint32_t bidx = 1u; bidx < bits; ++bidx) {
+              if (((va >> (bits - 1u - bidx)) & 1ULL) == sign) ++cnt;
+              else break;
+            }
+            ins.imm = static_cast<uint64_t>(cnt);
+          } else {
+            ins.imm = fold_unop(orig_op, ins.width, s0.imm, ins.imm);
+          }
           ins.src0 = kNoVal;
           changed = true;
           continue;
@@ -2920,6 +2953,8 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         continue;
       }
     }
+
+    if (rewrite_through_repl()) changed = true;
 
     // 3. Side-effect-aware Dead-Code Elimination
     hex::mem_set(live, 0, ni);

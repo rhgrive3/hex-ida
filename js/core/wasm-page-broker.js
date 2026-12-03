@@ -38,8 +38,21 @@ function makeBrokerError(code, message, extra = {}) {
  * @returns {number}
  */
 function alignUp(value, align) {
-  const mask = align - 1;
-  return ((value + mask) & ~mask) >>> 0;
+  const rem = value % align;
+  return rem === 0 ? value : value + (align - rem);
+}
+
+function validateAlign(align, tag) {
+  if (
+    typeof align !== 'number'
+    || !Number.isSafeInteger(align)
+    || align < 1
+    || align > 0x80000000
+    || (align & (align - 1)) !== 0
+  ) {
+    throw makeBrokerError('WASM_MEMORY_INVALID_ALIGN', `Invalid alignment: ${align}`, { tag });
+  }
+  return align;
 }
 
 export class WasmPageBroker {
@@ -181,13 +194,17 @@ export class WasmPageBroker {
    * @param {number} [align]
    */
   acquire(bytes, tag = 'lease', align = 8) {
-    const size = Math.max(0, Math.ceil(Number(bytes)));
-    if (!Number.isFinite(size)) {
+    const rawSize = Number(bytes);
+    if (!Number.isFinite(rawSize) || rawSize < 0) {
       throw makeBrokerError('WASM_MEMORY_INVALID_SIZE', `Invalid lease size: ${bytes}`, { tag });
     }
-    const powerAlign = align >= 1 && (align & (align - 1)) === 0 ? align : 8;
+    const size = Math.ceil(rawSize);
+    const powerAlign = validateAlign(align, tag);
     const ptr = alignUp(this._cursor, powerAlign);
     const end = ptr + size;
+    if (!Number.isSafeInteger(end) || end > 0xffffffff) {
+      throw makeBrokerError('WASM_MEMORY_INVALID_SIZE', `Lease end ${end} exceeds 32-bit address space`, { tag });
+    }
     this.ensureCapacity(end, tag);
     this._cursor = end;
 
@@ -218,6 +235,9 @@ export class WasmPageBroker {
       /** @returns {Uint32Array} */
       u32() {
         assertActive();
+        if ((ptr & 3) !== 0) {
+          throw makeBrokerError('WASM_MEMORY_UNALIGNED_VIEW', `Lease "${tag}" ptr ${ptr} is not 4-byte aligned for u32()`, { tag });
+        }
         return new Uint32Array(broker._memory.buffer, ptr, size >>> 2);
       },
       /** @returns {DataView} */
@@ -251,8 +271,19 @@ export function getPageBroker(memory, opts = {}) {
   if (!broker) {
     broker = new WasmPageBroker(memory, opts);
     BROKERS.set(memory, broker);
-  } else if (Number.isFinite(opts?.softLimitBytes) && opts.softLimitBytes > broker._softLimitBytes) {
-    broker._softLimitBytes = opts.softLimitBytes;
+  } else {
+    if (Number.isFinite(opts?.heapBase) && /** @type {number} */ (opts.heapBase) > 0) {
+      const requestedBase = alignUp(/** @type {number} */ (opts.heapBase), 8);
+      if (requestedBase > broker._heapBase) {
+        broker._heapBase = requestedBase;
+        if (broker._cursor < broker._heapBase) {
+          broker._cursor = broker._heapBase;
+        }
+      }
+    }
+    if (Number.isFinite(opts?.softLimitBytes) && /** @type {number} */ (opts.softLimitBytes) > broker._softLimitBytes) {
+      broker._softLimitBytes = /** @type {number} */ (opts.softLimitBytes);
+    }
   }
   return broker;
 }

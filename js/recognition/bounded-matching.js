@@ -47,8 +47,9 @@ function candidateComponents(candidates, budget) {
       retain(c);
     }
   }
+  const cmpId = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const seenLeft = new Set(), seenRight = new Set(), components = [];
-  for (const start of [...left.keys()].sort((a,b)=>a-b)) {
+  for (const start of [...left.keys()].sort(cmpId)) {
     if (seenLeft.has(start)) continue;
     const queue = [{ side:'left', id:start }], edges = new Set();
     seenLeft.add(start);
@@ -61,7 +62,7 @@ function candidateComponents(candidates, budget) {
         if (!seenRight.has(c.j)) { seenRight.add(c.j); queue.push({ side:'right', id:c.j }); }
       }
     }
-     components.push([...edges].sort((a,b)=>a.i-b.i || a.j-b.j));
+     components.push([...edges].sort((a,b)=>cmpId(a.i, b.i) || cmpId(a.j, b.j)));
    }
    return { components, admissionTruncated };
  }
@@ -73,8 +74,9 @@ function componentShape(candidates) {
 }
 
 function maximumWeightComponent(candidates, budget) {
-  const leftIds = [...new Set(candidates.map((c)=>c.i))].sort((a,b)=>a-b);
-  const rightIds = [...new Set(candidates.map((c)=>c.j))].sort((a,b)=>a-b);
+  const cmpId = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  const leftIds = [...new Set(candidates.map((c)=>c.i))].sort(cmpId);
+  const rightIds = [...new Set(candidates.map((c)=>c.j))].sort(cmpId);
   const leftIndex = new Map(leftIds.map((id,k)=>[id,k]));
   const rightIndex = new Map(rightIds.map((id,k)=>[id,k]));
   const source = 0, leftBase = 1, rightBase = leftBase + leftIds.length, sink = rightBase + rightIds.length;
@@ -137,7 +139,7 @@ export function solveCandidateMatching(candidates = [], budget = createMatchBudg
     if (solved.truncated) { markAmbiguous(budget.reason || 'solver-budget'); continue; }
     selected.push(...solved.selected);
   }
-  selected.sort((a,b)=>a.i-b.i || a.j-b.j);
+  selected.sort((a,b)=>(a.i < b.i ? -1 : a.i > b.i ? 1 : (a.j < b.j ? -1 : a.j > b.j ? 1 : 0)));
   return { selected, ambiguousLeft, ambiguousRight, truncatedComponents, budget:budget.snapshot() };
 }
 

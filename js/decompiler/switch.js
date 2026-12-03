@@ -246,7 +246,16 @@ function terminalSwitchCasePlan(result, cases, defaultAddress, at) {
       if (line?.kind === "label" || /^loc_[0-9A-Fa-f]+:$/.test(text)) continue;
       if (text === "{") return false;
       if (text === "}") return true;
-      if (/^(?:return(?:\s+[^;]+)?|goto\s+[^;]+|break|continue)\s*;$/.test(text)) return false;
+      if (/^(?:return(?:\s+[^;]+)?|goto\s+[^;]+|break|continue)\s*;$/.test(text)) {
+        for (let pp = prev - 1; pp >= 0; pp--) {
+          const pl = result.lines[pp];
+          const pt = String(pl?.text || "").trim();
+          if (!pt || pl?.kind === "comment" || pt.startsWith("//") || /^\/\*[\s\S]*\*\/$/.test(pt)) continue;
+          if (/^(?:\}\s*)?(?:else\s+if|if|while|for)\s*\(.*\)$|^(?:\}\s*)?else$/.test(pt)) return true;
+          break;
+        }
+        return false;
+      }
       return true;
     }
     return false;
@@ -268,6 +277,7 @@ function terminalSwitchCasePlan(result, cases, defaultAddress, at) {
     if (!body.length) return null;
     const texts = body.map(line => String(line?.text || '').trim()).filter(Boolean);
     if (!texts.length || !/^return(?:\s+[^;]+)?;$/.test(texts.at(-1))) return null;
+    if (texts.length >= 2 && /^(?:\}\s*)?(?:else\s+if|if|while|for)\s*\(.*\)$|^(?:\}\s*)?else$/.test(texts.at(-2))) return null;
     if (texts.some(text => /\b(?:goto|break|continue)\b/.test(text) || /^(?:case\b|default\s*:|switch\s*\()/.test(text))) return null;
     ranges.push({ key, start, end, body });
   }
@@ -324,6 +334,8 @@ function materializeVerifiedLabels(result, index, addresses) {
 
 export function structureKnownSwitches(result, model, opts = {}) {
   if (!result || !Array.isArray(result.lines)) return result;
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  opts = safeOpts;
   const descriptors = opts.switches || opts.jumpTables || model?.switches || model?.jumpTables || [];
   if (!Array.isArray(descriptors) || !descriptors.length) return result;
   const history = { records:[], reasons:new Set(), maximum:cap(opts.renderProvenanceBudget?.maxTransformRecords, 1024),

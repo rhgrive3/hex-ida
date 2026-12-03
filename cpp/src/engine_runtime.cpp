@@ -312,7 +312,6 @@ HexStatus hex_engine_rewrite_typed_pointers_c(
     uint32_t* out_len,
     uint32_t readable_mode) {
   ensure_initialized();
-  if (out_len) *out_len = 0u;
   if (!src || !dst || dst_cap == 0u || !out_len) {
     return HEX_ERR_INVALID_ARG;
   }
@@ -324,9 +323,11 @@ HexStatus hex_engine_rewrite_typed_pointers_c(
   const uintptr_t o_hi = o_lo + sizeof(uint32_t);
   if (s_hi < s_lo || d_hi < d_lo || o_hi < o_lo ||
       (s_lo < d_hi && d_lo < s_hi) ||
-      (o_lo < d_hi && d_lo < o_hi)) {
+      (o_lo < d_hi && d_lo < o_hi) ||
+      (o_lo < s_hi && s_lo < o_hi)) {
     return HEX_ERR_INVALID_ARG;
   }
+  *out_len = 0u;
   const hex::decompiler::PtrArrayRewriteStatus st =
       hex::decompiler::rewrite_typed_pointers_c_ex(
           src, src_len, dst, dst_cap, out_len, readable_mode != 0u);

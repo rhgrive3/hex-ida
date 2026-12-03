@@ -110,7 +110,9 @@ static const char* kReservedKeywords[] = {
     "double", "else", "enum", "extern", "float", "for", "goto", "if",
     "inline", "int", "long", "register", "restrict", "return", "short",
     "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
-    "unsigned", "void", "volatile", "while", "_Bool", "_Complex", "_Imaginary",
+    "unsigned", "void", "volatile", "while", "_Alignas", "_Alignof", "_Atomic",
+    "_Bool", "_Complex", "_Generic", "_Imaginary", "_Noreturn", "_Static_assert",
+    "_Thread_local",
     // C++ keywords
     "alignas", "alignof", "asm", "bool", "catch", "class", "const_cast",
     "constexpr", "decltype", "delete", "dynamic_cast", "explicit", "export",
@@ -332,22 +334,35 @@ void assign_ir_names(
   out_table->til_name_count = 0u;
   out_table->collision_count = 0u;
 
+  auto sanitize_sym = [](const char* raw, uint32_t raw_len, char* dst, uint32_t cap) -> uint16_t {
+    uint32_t len = sanitize_identifier(raw, raw_len, dst, cap);
+    if (len == 0u) {
+      len = copy_str(dst, cap, "sym", 3u);
+    }
+    if (is_reserved_c_cpp_keyword(dst, len) && len + 2u < cap) {
+      dst[len++] = '_';
+      dst[len++] = '1';
+      dst[len] = '\0';
+    }
+    return static_cast<uint16_t>(len);
+  };
+
   // 1. Resolve function name (UserDecompileContext -> TIL -> default_func_name -> sub_<addr>).
   if (user_ctx && user_ctx->has_func_name()) {
-    out_table->func_name_len = static_cast<uint16_t>(
-        copy_str(out_table->func_name, kIrSymbolCap, user_ctx->func_name, user_ctx->func_name_len));
+    out_table->func_name_len =
+        sanitize_sym(user_ctx->func_name, user_ctx->func_name_len, out_table->func_name, kIrSymbolCap);
     out_table->func_renamed_by_user = 1u;
   } else {
     uint32_t til_len = 0u;
     const char* til_fn = (cfg.func_addr != 0ULL) ? lookup_til_addr_sym(til_syms, cfg.func_addr, &til_len) : nullptr;
     if (til_fn && til_len > 0u) {
-      out_table->func_name_len = static_cast<uint16_t>(
-          copy_str(out_table->func_name, kIrSymbolCap, til_fn, til_len));
+      out_table->func_name_len =
+          sanitize_sym(til_fn, til_len, out_table->func_name, kIrSymbolCap);
       out_table->func_named_by_til = 1u;
       out_table->til_name_count++;
     } else if (cfg.default_func_name && cfg.default_func_name_len > 0u) {
-      out_table->func_name_len = static_cast<uint16_t>(
-          copy_str(out_table->func_name, kIrSymbolCap, cfg.default_func_name, cfg.default_func_name_len));
+      out_table->func_name_len =
+          sanitize_sym(cfg.default_func_name, cfg.default_func_name_len, out_table->func_name, kIrSymbolCap);
     } else {
       out_table->func_name_len = static_cast<uint16_t>(
           format_addr_fallback(out_table->func_name, kIrSymbolCap, "sub_", cfg.func_addr));
@@ -507,13 +522,13 @@ void assign_ir_names(
 
       const char* user_sym = (user_ctx && addr != 0ULL) ? user_ctx->lookup_name(addr) : nullptr;
       if (user_sym && user_sym[0] != '\0') {
-        cent.name_len = static_cast<uint16_t>(copy_str(cent.name, kIrSymbolCap, user_sym, cstr_len(user_sym)));
+        cent.name_len = sanitize_sym(user_sym, cstr_len(user_sym), cent.name, kIrSymbolCap);
         cent.from_user_ctx = 1u;
       } else {
         uint32_t til_slen = 0u;
         const char* til_sym = (addr != 0ULL) ? lookup_til_addr_sym(til_syms, addr, &til_slen) : nullptr;
         if (til_sym && til_slen > 0u) {
-          cent.name_len = static_cast<uint16_t>(copy_str(cent.name, kIrSymbolCap, til_sym, til_slen));
+          cent.name_len = sanitize_sym(til_sym, til_slen, cent.name, kIrSymbolCap);
           cent.from_til = 1u;
           out_table->til_name_count++;
         } else {

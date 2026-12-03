@@ -204,6 +204,5 @@ export function branchConstraints(ir) {
     if (yes || no) out.push({ branch:inst, taken:yes, fallthrough:no });
   }
   publicBranchConstraintsCache.set(ir, out);
-  ir._branchConstraints = out;
   return out;
 }

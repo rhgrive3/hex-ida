@@ -232,12 +232,12 @@ export async function queryScopedRecognition(request, { world, assumptions, snap
 function describeVersionFamily(rows, requested, page) {
   const members = new Map();
   for (const row of rows) for (const version of row.provenance?.versions ?? []) {
-    if (!members.has(version)) members.set(version, []);
-    members.get(version).push(row.id);
+    if (!members.has(version)) members.set(version, new Set());
+    members.get(version).add(row.id);
   }
   return { requested, alternatives: [...members].sort(([a], [b]) => compareIdentity(a, b))
-    .map(([version, candidates]) => ({ version, candidates: candidates.sort(compareIdentity) })),
-    requestedCandidateIds: requested === null ? [] : (members.get(requested) ?? []).slice(),
+    .map(([version, candidates]) => ({ version, candidates: [...candidates].sort(compareIdentity) })),
+    requestedCandidateIds: requested === null ? [] : [...(members.get(requested) ?? [])].sort(compareIdentity),
     coverage: page.completeness, absence: 'UNKNOWN', exactVersionIdentity: false,
     authority: 'stored-version-annotations; all-candidates-preserved; no-semver-or-SDK-proof' };
 }

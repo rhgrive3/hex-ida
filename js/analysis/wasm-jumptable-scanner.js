@@ -285,7 +285,7 @@ function scanChunkJs(chunkBytes, chunkTextVa, chunkMaxOut) {
       }
     }
 
-    if (!hasLoad && !hasBounds && !hasTableVa) continue;
+    if (!hasLoad && !hasTableVa) continue;
 
     results.push({
       brOff: off,
@@ -410,7 +410,17 @@ export function scanArm64JumpTables(bytes, opts = {}) {
     };
   }
 
-  const baseTextVa = BigInt.asUintN(64, BigInt(textVa ?? 0n));
+  let baseTextVa = 0n;
+  try {
+    baseTextVa = BigInt.asUintN(64, BigInt(textVa ?? 0n));
+  } catch {
+    return {
+      tables: [],
+      engine: ex ? 'wasm' : 'js',
+      truncated: false,
+      unsupportedArch: false,
+    };
+  }
   let effectiveChunkSize = SCRATCH_CHUNK_MAX;
   if (chunkSize != null && Number.isFinite(Number(chunkSize))) {
     const requested = Math.floor(Number(chunkSize)) & ~3;

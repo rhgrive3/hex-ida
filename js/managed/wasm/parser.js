@@ -39,6 +39,8 @@ function validateConstExpr(expr, expectedType, globals, functionCount) {
     resultType = 0x70;
   } else if (op?.opcode === 0xd0) {
     resultType = op.refType;
+  } else if (op?.opcode === 0xfd && op?.subopcode === 0x0c) {
+    resultType = 0x7b;
   }
   if (resultType == null || resultType !== expectedType) fail('wasm-invalid-const-expr-result-type');
 }
@@ -76,7 +78,6 @@ export function parseWasm(bytes, options = {}) {
   const globalContext = [...importedGlobals];
   for (const global of module.globals || []) {
     validateConstExpr(global?.init, global?.valType, globalContext, functionCount);
-    globalContext.push(global);
   }
   for (const element of module.elements || []) {
     if (element?.mode === 'active') {

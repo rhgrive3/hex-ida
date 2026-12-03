@@ -697,6 +697,11 @@ export class App {
   dispose() {
     this._lifecycleController?.abort('app-disposed');
     this._openSequence = (this._openSequence || 0) + 1;
+    this.store?.set?.({ fileLoading: false });
+    this.dom?.app?.classList?.remove?.('is-file-loading');
+    this.dom?.app?.removeAttribute?.('aria-busy');
+    if (typeof document !== 'undefined') document.body?.classList?.remove?.('is-file-loading');
+    this.setBusy?.(false);
     clearTimeout(this._welcomeTimer);
     this._welcomeTimer = null;
     clearTimeout(this._resizeTimer);
@@ -1414,7 +1419,9 @@ export class App {
           const file = this.store.get('file');
           if (file && Number(file.size) > 0 && Number(file.size) <= 64 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
             const { resolveStrippedObjcMethods } = await import('./analysis/apple/objc-method-resolver.js');
+            if (epoch !== this.backend.gen) return null;
             fileBytes = new Uint8Array(await file.arrayBuffer());
+            if (epoch !== this.backend.gen) return null;
             const bytes = fileBytes;
             const sl = this.currentSlice?.() || null;
             const textRegion = allRegions.find((r) => r.section === '__text' && r.size > 0n) || allRegions.find((r) => r.exec && r.size > 0n) || null;
@@ -1453,6 +1460,7 @@ export class App {
       if (hasSwift && this.symbols?.funcs?.length > 0 && !this.swiftModel) {
         try {
           await this.ensureSwift({ bytes: fileBytes });
+          if (epoch !== this.backend.gen) return null;
           this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
         } catch { /* best effort */ }
       }
@@ -1472,12 +1480,15 @@ export class App {
           if(checked>0 && unnamed*2>=checked){
             try{
               const { runLocalHexSigScan } = await import('./analysis/signature/hexsig-wasm-runner.js');
+              if (epoch !== this.backend.gen) return null;
               await runLocalHexSigScan(this);
+              if (epoch !== this.backend.gen) return null;
               this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
             }catch{/* optional signature pack */}
           }
         }
       }
+      if (epoch !== this.backend.gen) return null;
       void this.persistAnalysisSession(['symbols', 'programScan', 'programKey']);
       return this.program;
     })().finally(()=>{if(this.programBusyEpoch===epoch){this.programBusy=null;this.programBusyEpoch=-1;}});
@@ -1980,16 +1991,18 @@ export class App {
       const st = String(stages[id]?.status || 'idle');
       let part = 0;
       if (st === 'running') {
-        const done = Number(stages[id]?.completed || 0);
-        const total = Number(stages[id]?.total || 0);
-        part = total > 0 ? Math.max(0.05, Math.min(0.95, done / total)) : 0.05;
-      } else if (st !== 'idle') {
+        const done = Number(stages[id]?.completed ?? 0);
+        const total = Number(stages[id]?.total ?? 0);
+        const ratio = Number.isFinite(done) && Number.isFinite(total) && total > 0 ? done / total : NaN;
+        part = Number.isFinite(ratio) ? Math.max(0.05, Math.min(0.95, ratio)) : 0.05;
+      } else if (st === 'done' || st === 'complete' || st === 'completed' || st === 'skipped') {
         part = 1;
       }
       sum += part;
       return { id, label, status: st };
     });
-    return { items, fraction: Math.max(0, Math.min(1, sum / order.length)) };
+    const rawFraction = sum / order.length;
+    return { items, fraction: Number.isFinite(rawFraction) ? Math.max(0, Math.min(1, rawFraction)) : 0 };
   }
 
   _renderAutoHudSteps(items) {
@@ -2079,7 +2092,9 @@ export class App {
       this.dom.stAutoCancel.setAttribute('aria-label', pick('バックグラウンド解析を停止', 'Stop background analysis'));
     }
     const view = this._autoAnalysisStageView(state);
-    const fraction = Math.max(this._autoHudMaxFraction || 0, model.done ? 1 : view.fraction);
+    const prevMax = Number.isFinite(this._autoHudMaxFraction) ? Math.max(0, Math.min(1, this._autoHudMaxFraction)) : 0;
+    const nextFraction = Number.isFinite(view.fraction) ? Math.max(0, Math.min(1, view.fraction)) : 0;
+    const fraction = Math.max(prevMax, model.done ? 1 : nextFraction);
     this._autoHudMaxFraction = fraction;
     if (this.dom.stAutoFill?.style) {
       this.dom.stAutoFill.style.width = `${Math.round(fraction * 100)}%`;
@@ -3860,6 +3875,7 @@ export class App {
         } catch {
           names = [];
         }
+        if (controller.signal.aborted || epoch !== this.backend.gen || this.store.get('sliceIndex') !== slice) return null;
         if (names.length) {
           if (!this.symbols || this.symbols === EMPTY_INDEX) {
             this.symbols = new SymbolIndex({ regions: this.store.get('regions') || [] });

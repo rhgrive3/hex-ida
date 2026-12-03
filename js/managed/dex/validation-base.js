@@ -98,6 +98,7 @@ function instructionFact(view, start, pc, op, w, image) {
 
   return {
     offset: pc * 2, opcode: op, width: w, regs, reference, branch, invoke,
+    filledNewArrayCount: op === 0x24 ? ((fmt >> 4) & 15) : null,
     moveResult: op === 0x0a ? 'single' : op === 0x0b ? 'wide' : op === 0x0c ? 'object' : null,
     moveException: op === 0x0d,
     returnKind: op === 0x0e ? 'void' : op === 0x0f ? 'single' : op === 0x10 ? 'wide' : op === 0x11 ? 'object' : null,
@@ -249,7 +250,13 @@ export function validateDexMethod(decoded) {
       else if (producerKind && producerKind !== fact.moveResult) errors.push(finding('dex-move-result-category-mismatch', { offset: fact.offset, actual: fact.moveResult, expected: producerKind }));
       else if (!producerKind) partialReasons.push(finding('dex-move-result-category-unresolved', { offset: fact.offset }));
     }
-    if (fact.moveException && meta.exceptionComplete && !meta.handlers.some((h) => h.target === fact.offset)) errors.push(finding('dex-move-exception-not-handler-entry', { offset: fact.offset }));
+    if (fact.filledNewArrayCount != null && fact.filledNewArrayCount > 5) errors.push(finding('dex-filled-new-array-count-invalid', { offset: fact.offset, count: fact.filledNewArrayCount }));
+    if (fact.moveException) {
+      if (meta.exceptionComplete && !meta.handlers.some((h) => h.target === fact.offset)) errors.push(finding('dex-move-exception-not-handler-entry', { offset: fact.offset }));
+      const prev = i > 0 ? facts[i - 1] : null;
+      const prevTerminates = !prev || prev.opcode === 0x27 || prev.opcode === 0x28 || prev.opcode === 0x29 || prev.opcode === 0x2a || (prev.opcode >= 0x0e && prev.opcode <= 0x11);
+      if (!prevTerminates) errors.push(finding('dex-move-exception-control-flow-entry-invalid', { offset: fact.offset }));
+    }
     if (fact.returnKind) { const expected = returnKind(meta.methodReturn); if (expected && expected !== fact.returnKind) errors.push(finding('dex-return-category-mismatch', { offset: fact.offset, actual: fact.returnKind, expected })); else if (!expected) partialReasons.push(finding('dex-return-category-unresolved', { offset: fact.offset })); }
   }
 

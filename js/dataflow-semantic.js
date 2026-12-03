@@ -527,6 +527,29 @@ export function valueBefore(ir, inst, reg) {
       for (const v of defs.get(i.id) || []) if (v.reg === reg) best = v;
     }
     if (best) return best;
+    const preds = Array.isArray(block.pred) ? block.pred : (Array.isArray(block.preds) ? block.preds : null);
+    if (preds && preds.length > 1 && block.idom != null && block.idom >= 0) {
+      const stop = block.idom;
+      const visited = new Set([b]);
+      const stack = preds.slice();
+      while (stack.length > 0) {
+        const pid = stack.pop();
+        if (pid == null || pid < 0 || pid === stop || visited.has(pid)) continue;
+        visited.add(pid);
+        const pb = ir.blocks[pid];
+        if (!pb) continue;
+        for (const p of pb.phis || []) {
+          if (p.dst && p.dst.reg === reg) return null;
+        }
+        for (const i of pb.insts || []) {
+          if (i.dst && i.dst.reg === reg) return null;
+          for (const v of defs.get(i.id) || []) if (v.reg === reg) return null;
+          if (i.op === OP.CALL && Array.isArray(i.extra?.clobbers) && i.extra.clobbers.includes(reg)) return null;
+        }
+        const pPreds = Array.isArray(pb.pred) ? pb.pred : (Array.isArray(pb.preds) ? pb.preds : []);
+        for (const gp of pPreds) if (!visited.has(gp)) stack.push(gp);
+      }
+    }
     b = block.idom;
     beforeRow = Number.MAX_SAFE_INTEGER;
   }

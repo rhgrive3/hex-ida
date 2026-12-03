@@ -1034,7 +1034,10 @@ function recentQueriesKey(app) {
 }
 
 function recentQueries(app) {
-  try { return JSON.parse(sessionStorage.getItem(recentQueriesKey(app)) || '[]'); } catch { return []; }
+  try {
+    const parsed = JSON.parse(sessionStorage.getItem(recentQueriesKey(app)) || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch { return []; }
 }
 
 function rememberQuery(query, app) {

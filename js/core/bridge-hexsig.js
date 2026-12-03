@@ -92,8 +92,8 @@ export function hexsigStripArm64LandingPads(codeBytes, maxSkip = 2) {
     return 0;
   }
   const len = Math.min(codeBytes.length, 64);
-  ex.hex_engine_scratch_reset();
   try {
+    ex.hex_engine_scratch_reset();
     const ptr = ex.hex_engine_scratch_alloc(len) >>> 0;
     if (!ptr) {
       noteFallback('scratch_oom');
@@ -118,8 +118,8 @@ export function hexsigNormalizeArm64Ex(codeBytes, flags = HEX_SIG_FLAG_CROSS_TOO
     return noteFallback('wasm_unavailable');
   }
   const len = Math.min(codeBytes.length, 64);
-  ex.hex_engine_scratch_reset();
   try {
+    ex.hex_engine_scratch_reset();
     const codePtr = ex.hex_engine_scratch_alloc(len) >>> 0;
     const normPtr = ex.hex_engine_scratch_alloc(32) >>> 0;
     const maskPtr = ex.hex_engine_scratch_alloc(32) >>> 0;
@@ -203,10 +203,11 @@ export function hexsigMatchBatch(
         batchCodeBytes + len +
         (batchReqs.length + 1) * (SIZEOF_BATCH_REQ + SIZEOF_MATCH_RESULT) + 64;
       if (batchReqs.length > 0 && projected > MAX_SCRATCH_BATCH_BYTES) break;
-      if (len > MAX_SCRATCH_BATCH_BYTES - 1024) {
-        // Single request too large; clamp to safe window (256 B is plenty for HSIG1 tail <= 160B + 8B pad)
-        batchReqs.push({ codeOff: r.codeOff | 0, codeLen: 256, funcSize: r.funcSize >>> 0 });
-        batchCodeBytes += 256;
+      const maxSingleLen = MAX_SCRATCH_BATCH_BYTES - 1024;
+      if (len > maxSingleLen) {
+        // Preserve maximum scratch-safe window so tail-CRC verification remains intact.
+        batchReqs.push({ codeOff: r.codeOff | 0, codeLen: maxSingleLen, funcSize: r.funcSize >>> 0 });
+        batchCodeBytes += maxSingleLen;
       } else {
         batchReqs.push({ codeOff: r.codeOff | 0, codeLen: len, funcSize: r.funcSize >>> 0 });
         batchCodeBytes += len;
@@ -216,8 +217,8 @@ export function hexsigMatchBatch(
 
     const n = batchReqs.length;
     const allocCodeLen = Math.max(4, batchCodeBytes);
-    ex.hex_engine_scratch_reset();
     try {
+      ex.hex_engine_scratch_reset();
       const codePtr = ex.hex_engine_scratch_alloc(allocCodeLen) >>> 0;
       const reqsPtr = ex.hex_engine_scratch_alloc(n * SIZEOF_BATCH_REQ) >>> 0;
       const outPtr = ex.hex_engine_scratch_alloc(n * SIZEOF_MATCH_RESULT) >>> 0;
@@ -335,8 +336,8 @@ export function hexsigExtractArm64StructFeaturesBatch(
     const allocCodeLen = Math.max(4, batchCodeBytes);
     const maxVas = Math.min(MAX_RODATA_VAS_PER_BATCH, maxRodataThisBatch);
 
-    ex.hex_engine_scratch_reset();
     try {
+      ex.hex_engine_scratch_reset();
       const codePtr = ex.hex_engine_scratch_alloc(allocCodeLen) >>> 0;
       const reqsPtr = ex.hex_engine_scratch_alloc(n * SIZEOF_STRUCT_REQ) >>> 0;
       const featsPtr = ex.hex_engine_scratch_alloc(n * SIZEOF_STRUCT_FEAT) >>> 0;
@@ -451,8 +452,8 @@ export function hexsigScoreStructBatch(fnHist16, fnN, cands, minMarginX1000 = 12
 
   for (let offset = 0; offset < cands.length; offset += MAX_BATCH_REQS) {
     const n = Math.min(cands.length - offset, MAX_BATCH_REQS);
-    ex.hex_engine_scratch_reset();
     try {
+      ex.hex_engine_scratch_reset();
       const histPtr = ex.hex_engine_scratch_alloc(64) >>> 0;
       const candsPtr = ex.hex_engine_scratch_alloc(n * SIZEOF_SCORE_CAND) >>> 0;
       const scoresPtr = ex.hex_engine_scratch_alloc(n * SIZEOF_SCORE_OUT) >>> 0;
@@ -570,8 +571,8 @@ export function hexsigMatchFnCandidates(
   }
   const len = Math.min(codeBytes.length, MAX_SCRATCH_BATCH_BYTES - 1024);
   const cap = Math.max(1, Math.min(8, maxCandidates | 0));
-  ex.hex_engine_scratch_reset();
   try {
+    ex.hex_engine_scratch_reset();
     const codePtr = ex.hex_engine_scratch_alloc(len) >>> 0;
     const outPtr = ex.hex_engine_scratch_alloc(cap * SIZEOF_CANDIDATE) >>> 0;
     if (!codePtr || !outPtr) {

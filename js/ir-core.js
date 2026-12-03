@@ -1302,12 +1302,41 @@ function exactLegacyConstantEntry(value, active, observation, depth, memo) {
   let cutOff = false;
   let childA = null;
   let childB = null;
+  const applyArgModifier = (raw, arg, dstBits) => {
+    if (raw == null) return null;
+    if (!arg || (arg.shift == null && arg.extend == null)) return raw;
+    if (!Number.isSafeInteger(dstBits) || dstBits < 1 || dstBits > 64) return null;
+    let v = raw;
+    if (arg.extend != null) {
+      const extOp = String(typeof arg.extend === 'string' ? arg.extend : arg.extend.op ?? '').toLowerCase();
+      const extAmt = typeof arg.extend === 'object' && arg.extend.amount != null ? Number(arg.extend.amount) : 0;
+      if (!Number.isSafeInteger(extAmt) || extAmt < 0 || extAmt >= dstBits) return null;
+      const wMap = { uxtb: [8, false], uxth: [16, false], uxtw: [32, false], uxtx: [64, false], sxtb: [8, true], sxth: [16, true], sxtw: [32, true], sxtx: [64, true] };
+      const spec = wMap[extOp];
+      if (!spec) return null;
+      v = spec[1] ? BigInt.asIntN(spec[0], v) : BigInt.asUintN(spec[0], v);
+      v = BigInt.asUintN(dstBits, v << BigInt(extAmt));
+    }
+    if (arg.shift != null) {
+      const shOp = String(arg.shift.op ?? '').toLowerCase();
+      const shAmt = Number(arg.shift.amount ?? 0);
+      if (!Number.isSafeInteger(shAmt) || shAmt < 0 || shAmt >= dstBits) return null;
+      const u = BigInt.asUintN(dstBits, v);
+      const amt = BigInt(shAmt);
+      if (shOp === 'lsl') v = BigInt.asUintN(dstBits, u << amt);
+      else if (shOp === 'lsr') v = u >> amt;
+      else if (shOp === 'asr') v = BigInt.asUintN(dstBits, BigInt.asIntN(dstBits, u) >> amt);
+      else if (shOp === 'ror') v = amt === 0n ? u : BigInt.asUintN(dstBits, (u >> amt) | (u << (BigInt(dstBits) - amt)));
+      else return null;
+    }
+    return v;
+  };
   if (def.op === LEGACY_OP.CONST || def.op === LEGACY_OP.ADDR) {
     try { result = BigInt(def.extra?.value ?? def.extra?.target); } catch { result = null; }
   } else if (def.op === LEGACY_OP.MOV && def.args?.length === 1) {
     childA = exactLegacyConstantEntry(def.args[0]?.value, active, observation, depth + 1, memo);
     cutOff = childA.cutOff;
-    const inner = childA.result;
+    const inner = applyArgModifier(childA.result, def.args[0], Number(value.bits || 64));
     if (inner != null) {
       if (def.sub === 'trunc') result = BigInt.asUintN(Number(value.bits || 64), inner);
       else if (def.sub === 'zext') {
@@ -1323,8 +1352,9 @@ function exactLegacyConstantEntry(value, active, observation, depth, memo) {
     childA = exactLegacyConstantEntry(def.args[0]?.value, active, observation, depth + 1, memo);
     childB = exactLegacyConstantEntry(def.args[1]?.value, active, observation, depth + 1, memo);
     cutOff = childA.cutOff || childB.cutOff;
-    const left = childA.result;
-    const right = childB.result;
+    const bitsForMod = Number(value.bits || 64);
+    const left = applyArgModifier(childA.result, def.args[0], bitsForMod);
+    const right = applyArgModifier(childB.result, def.args[1], bitsForMod);
     if (left != null && right != null) {
       const bits = Number(value.bits || 64);
       if (def.sub === 'add') result = left + right;
@@ -2180,14 +2210,39 @@ function buildV2CompatFromLegacyModel(model, opts = {}) {
     rawNodes.push({ node, first, instructions });
   }
   if (!rawNodes.length) return null;
-  const blocks = rawNodes.map(({ node, first, instructions }) => ({
-    key: `legacy-block-${node.index}`,
-    startAddress: first,
-    instructions,
-    successors: node.succ
-      .filter((successor) => successor.to >= 0 && validNodeIndices.has(successor.to))
-      .map((successor) => ({ to: `legacy-block-${successor.to}`, kind: edgeKind(successor) })),
-  }));
+  const machineEffectsContext = opts.machineEffectsContext ?? {
+    pacRequested: opts.pacRequested ?? model.pacRequested ?? false,
+    pacEnabled: opts.pacEnabled ?? model.pacEnabled ?? false,
+  };
+  const lastInstructionHasUnknownControl = (instructions) => {
+    const last = instructions[instructions.length - 1];
+    if (!last?.decoded) return false;
+    try {
+      const origin = { instructionIds: ['probe'], byteRanges: [{ start: `0x${BigInt(last.address ?? 0n).toString(16)}`, end: `0x${(BigInt(last.address ?? 0n) + 4n).toString(16)}` }] };
+      const ctx = { ...machineEffectsContext, instructionId: 'probe', origin, mode: last.mode ?? 'a64' };
+      const lifted = ARM64_ARCHITECTURE.liftDecodedExact
+        ? ARM64_ARCHITECTURE.liftDecodedExact(last.decoded, ctx)
+        : ARM64_ARCHITECTURE.liftExact({ ...last.decoded, instructionId: 'probe', origin, mode: last.mode ?? 'a64' }, ctx);
+      return lifted == null || lifted.controlEffect?.kind === 'unknown';
+    } catch {
+      return false;
+    }
+  };
+  const blocks = rawNodes.map(({ node, first, instructions }) => {
+    const unknownTail = node.succ.some((s) => s.to >= 0 && validNodeIndices.has(s.to) && edgeKind(s) === 'fallthrough')
+      && lastInstructionHasUnknownControl(instructions);
+    return {
+      key: `legacy-block-${node.index}`,
+      startAddress: first,
+      instructions,
+      successors: node.succ
+        .filter((successor) => successor.to >= 0 && validNodeIndices.has(successor.to))
+        .map((successor) => {
+          const kind = edgeKind(successor);
+          return { to: `legacy-block-${successor.to}`, kind: unknownTail && kind === 'fallthrough' ? 'unknown' : kind };
+        }),
+    };
+  });
   const binaryId = String(opts.binaryId ?? model.binaryId ?? ephemeralBinaryId(model));
   const sliceId = String(opts.sliceId ?? model.sliceId ?? (isLightweightIdentityActive() ? nextLightweightId('migration-slice') : `migration-slice-${stableDigest({ binaryId, architecture: 'arm64' })}`));
   const abiAdapter = opts.abiAdapter ?? canonicalCompatibilityAbiAdapter(opts, binaryId, sliceId);
@@ -2204,10 +2259,7 @@ function buildV2CompatFromLegacyModel(model, opts = {}) {
     blocks,
     abiAdapter,
     rootDescriptorProvider: aapcs64RegionRootDescriptorProvider(opts, abiAdapter),
-    machineEffectsContext: opts.machineEffectsContext ?? {
-      pacRequested: opts.pacRequested ?? model.pacRequested ?? false,
-      pacEnabled: opts.pacEnabled ?? model.pacEnabled ?? false,
-    },
+    machineEffectsContext,
   }, {
     signal: opts.signal,
     functionReturn: {

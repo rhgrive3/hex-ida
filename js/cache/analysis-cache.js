@@ -147,6 +147,7 @@ export class AnalysisCache {
 
   #isCorruptOrStale(record, artifactId) {
     if (!record || typeof record !== 'object') return true;
+    if (!record.data || typeof record.data !== 'object' || Array.isArray(record.data)) return true;
     if (record.schemaVersion !== this.schemaVersion) return true;
     if (artifactId) {
       if (record.canonicalArtifactId !== artifactId) return true;
@@ -218,8 +219,9 @@ export class AnalysisCache {
   async put(hash, data = {}, options = {}) {
     const binaryHash = canonicalBinaryHash(hash, { required:true });
     const artifactId = canonicalArtifactId(options);
+    const source = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
     const clean = {};
-    for (const [key, value] of Object.entries(data)) if (ALLOWED_FIELDS.has(key)) clean[key] = value;
+    for (const [key, value] of Object.entries(source)) if (ALLOWED_FIELDS.has(key)) clean[key] = value;
     const snapshot = structuredCloneSafe(clean);
     const record = {
       key:this.key(binaryHash, { artifactId }),
@@ -350,7 +352,7 @@ export class AnalysisCache {
     }
   }
 
-  async #idbGet(key) { const db = await this.#db(); return requestPromise(db.transaction('entries', 'readonly').objectStore('entries').get(key)); }
+  async #idbGet(key) { const db = await this.#db(); const tx = db.transaction('entries', 'readonly'); return requestPromise(tx.objectStore('entries').get(key), tx); }
   async #idbPut(record) {
     const db = await this.#db();
     const tx = db.transaction('entries', 'readwrite');
@@ -358,10 +360,20 @@ export class AnalysisCache {
   }
 }
 
-function requestPromise(request) {
+function requestPromise(request, transaction = null) {
   return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error || new Error('IndexedDB request failed'));
+    let settled = false;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      fn(val);
+    };
+    request.onsuccess = () => done(resolve, request.result);
+    request.onerror = () => done(reject, request.error || new Error('IndexedDB request failed'));
+    if (transaction) {
+      transaction.onabort = () => done(reject, transaction.error || new Error('IndexedDB transaction aborted'));
+      transaction.onerror = () => done(reject, transaction.error || new Error('IndexedDB transaction failed'));
+    }
   });
 }
 

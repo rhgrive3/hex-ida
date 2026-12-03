@@ -167,6 +167,8 @@ export function decodeSessionSnapshot(raw) {
   } else if (ArrayBuffer.isView(raw)) {
     bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
   } else if (typeof raw === 'string') {
+    if (raw.length === 0 || raw.length > MAX_SESSION_BYTES * 2) return null;
+    if (TEXT_ENCODER.encode(raw).byteLength > MAX_SESSION_BYTES * 2) return null;
     try {
       const parsed = JSON.parse(raw);
       return isPlainObject(parsed) && parsed.version === SESSION_SCHEMA_VERSION ? parsed : null;

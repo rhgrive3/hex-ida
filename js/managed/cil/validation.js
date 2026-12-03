@@ -142,7 +142,17 @@ function instructionEndOffset(bundle) {
   const range = bundle?.origin?.byteRanges?.[0];
   const start = rangeInteger(range?.start);
   const end = rangeInteger(range?.end);
-  if (start != null && end != null && end > start) return offset + (end - start);
+  if (start != null && end != null && end > start) {
+    let baseOffset = offset;
+    const meta = bundle?.metadata;
+    if (meta && typeof meta === 'object') {
+      for (const k of ['volatile', 'readonly', 'unaligned', 'constrained', 'tail']) {
+        const mo = meta[k]?.bytecodeOffset;
+        if (safeInteger(mo) && mo < baseOffset) baseOffset = mo;
+      }
+    }
+    return baseOffset + (end - start);
+  }
   return offset + 1;
 }
 
@@ -197,6 +207,15 @@ export function validateCilEffectFunction(decoded, context = {}) {
       continue;
     }
     offsets.set(offset, i);
+    const meta = bundles[i]?.metadata;
+    if (meta && typeof meta === 'object') {
+      let prefixStart = offset;
+      for (const k of ['volatile', 'readonly', 'unaligned', 'constrained', 'tail']) {
+        const mo = meta[k]?.bytecodeOffset;
+        if (safeInteger(mo) && mo < prefixStart) prefixStart = mo;
+      }
+      if (prefixStart < offset && !offsets.has(prefixStart)) offsets.set(prefixStart, i);
+    }
     endOffset = Math.max(endOffset, instructionEndOffset(bundles[i]) ?? (offset + 1));
   }
 
@@ -254,10 +273,13 @@ export function validateCilEffectFunction(decoded, context = {}) {
     }
   };
 
+  const is32NativeVal = (v) => (v?.stackType === 'object-ref' || v?.stackType === 'native-int') && v?.bits === 32;
   const has32BitNative = (decoded?.bundles || []).some((b) =>
-    (b.consumedValues || []).some((v) => (v?.stackType === 'object-ref' || v?.stackType === 'native-int') && v?.bits === 32)
+    (b.consumedValues || []).some(is32NativeVal)
+    || (b.producedValues || []).some(is32NativeVal)
   );
   const nativePointerBits = decoded?.nativePointerBits
+    ?? decoded?.metadata?.nativePointerBits
     ?? (decoded?.image?.requires32Bit ? 32 : null)
     ?? (context?.requires32Bit ? 32 : null)
     ?? (context?.nativePointerBits ?? (has32BitNative ? 32 : 64));
@@ -266,9 +288,18 @@ export function validateCilEffectFunction(decoded, context = {}) {
   if (bundles.length > 0 && safeInteger(bundles[0]?.bytecodeOffset)) enqueue(bundles[0].bytecodeOffset, [], null);
   for (const region of regions) {
     if (safeInteger(region?.handlerOffset) && offsets.has(region.handlerOffset)) {
-      enqueue(region.handlerOffset, handlerEntryStack(region, handlerBits), null);
+      const entryStack = handlerEntryStack(region, handlerBits);
+      if (maxStackKnown && entryStack.length > maxStack) {
+        errors.push({ code:'cil-max-stack-exceeded', operationId:null, bytecodeOffset:region.handlerOffset,
+          stackHeight:entryStack.length, maxStack });
+      }
+      enqueue(region.handlerOffset, entryStack, null);
     }
     if (safeInteger(region?.filterOffset) && offsets.has(region.filterOffset)) {
+      if (maxStackKnown && 1 > maxStack) {
+        errors.push({ code:'cil-max-stack-exceeded', operationId:null, bytecodeOffset:region.filterOffset,
+          stackHeight:1, maxStack });
+      }
       enqueue(region.filterOffset, [{ bits: handlerBits }], null);
     }
   }
@@ -429,7 +460,15 @@ export function validateCilEffectFunction(decoded, context = {}) {
 
     if (!hasUnconditionalTransfer(bundle) && !isTerminal(bundle)) {
       const next = bundles[index + 1]?.bytecodeOffset;
-      if (safeInteger(next)) enqueue(next, stack, offset);
+      if (safeInteger(next)) {
+        const sourceMembership = regionMembership(regions, offset);
+        const nextMembership = regionMembership(regions, next);
+        if (!sameMembership(sourceMembership, nextMembership)) {
+          errors.push({ code:'cil-branch-crosses-protected-region', operationId:bundle.operationId ?? null,
+            sourceOffset:offset, targetOffset:next });
+        }
+        enqueue(next, stack, offset);
+      }
     }
   }
 

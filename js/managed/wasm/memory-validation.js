@@ -13,12 +13,21 @@ const MEMORY_INSTRUCTIONS = Object.freeze({
   0x2d: Object.freeze({ naturalAlign: 0, addressType: I32 }), // i32.load8_u
   0x2e: Object.freeze({ naturalAlign: 1, addressType: I32 }), // i32.load16_s
   0x2f: Object.freeze({ naturalAlign: 1, addressType: I32 }), // i32.load16_u
+  0x30: Object.freeze({ naturalAlign: 0, addressType: I32 }), // i64.load8_s
+  0x31: Object.freeze({ naturalAlign: 0, addressType: I32 }), // i64.load8_u
+  0x32: Object.freeze({ naturalAlign: 1, addressType: I32 }), // i64.load16_s
+  0x33: Object.freeze({ naturalAlign: 1, addressType: I32 }), // i64.load16_u
+  0x34: Object.freeze({ naturalAlign: 2, addressType: I32 }), // i64.load32_s
+  0x35: Object.freeze({ naturalAlign: 2, addressType: I32 }), // i64.load32_u
   0x36: Object.freeze({ naturalAlign: 2, addressType: I32 }), // i32.store
   0x37: Object.freeze({ naturalAlign: 3, addressType: I32 }), // i64.store
   0x38: Object.freeze({ naturalAlign: 2, addressType: I32 }), // f32.store
   0x39: Object.freeze({ naturalAlign: 3, addressType: I32 }), // f64.store
   0x3a: Object.freeze({ naturalAlign: 0, addressType: I32 }), // i32.store8
   0x3b: Object.freeze({ naturalAlign: 1, addressType: I32 }), // i32.store16
+  0x3c: Object.freeze({ naturalAlign: 0, addressType: I32 }), // i64.store8
+  0x3d: Object.freeze({ naturalAlign: 1, addressType: I32 }), // i64.store16
+  0x3e: Object.freeze({ naturalAlign: 2, addressType: I32 }), // i64.store32
 });
 
 function fail(code) { throw new TypeError(code); }

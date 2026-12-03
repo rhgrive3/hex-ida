@@ -192,7 +192,8 @@ inline bool is_power_of_two(uint32_t v) {
 }
 
 inline uint32_t ceil_div(uint32_t a, uint32_t b) {
-  return (b == 0u) ? 0u : ((a + b - 1u) / b);
+  if (b == 0u || a == 0u) return 0u;
+  return 1u + (a - 1u) / b;
 }
 
 inline uint32_t align_up(uint32_t value, uint32_t alignment) {
@@ -232,7 +233,8 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
   if (total_bytes == 0u || ceil_div(bits, 8u) > total_bytes) return out;
 
   static constexpr uint32_t kMaxSpans = 64u;
-  if (desc.member_count + desc.padding_count > kMaxSpans) return out;
+  if (desc.member_count > kMaxSpans || desc.padding_count > kMaxSpans - desc.member_count) return out;
+  if (desc.padding_count > 0u && desc.padding == nullptr) return out;
   SpanPair spans[kMaxSpans];
   uint32_t span_count = 0u;
 
@@ -273,6 +275,7 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
     if (m_off != i * first_bytes) homogeneous = false;
     spans[span_count++] = SpanPair{m_off, m_end};
     prev_offset = m_off;
+    if (m.bits > UINT32_MAX - member_bits_total) return out;
     member_bits_total += m.bits;
   }
 
@@ -332,7 +335,12 @@ bool flatten_recursive(
                                 ? m.element_stride
                                 : (m.bytes > 0u ? m.bytes : ceil_div(m.bits, 8u));
     for (uint32_t r = 0u; r < repeat; ++r) {
-      const uint32_t elem_off = base_offset + m.byte_offset + r * stride;
+      if (stride > 0u && r > UINT32_MAX / stride) return false;
+      const uint32_t step = r * stride;
+      if (m.byte_offset > UINT32_MAX - base_offset) return false;
+      const uint32_t base_plus = base_offset + m.byte_offset;
+      if (step > UINT32_MAX - base_plus) return false;
+      const uint32_t elem_off = base_plus + step;
       if (m.sub_members != nullptr && m.sub_member_count > 0u) {
         if (!flatten_recursive(
                 m.sub_members, m.sub_member_count, elem_off, depth + 1u,
@@ -499,7 +507,7 @@ void fill_conservative_args(Arm64AbiVariant variant, ClassifiedCallArgs& out) {
 
 void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& out) {
   init_default_call_args(out);
-  if (!proto.has_args) {
+  if (!proto.has_args || (proto.arg_count > 0u && proto.args == nullptr)) {
     fill_conservative_args(Arm64AbiVariant::AAPCS64, out);
     return;
   }
@@ -1031,7 +1039,7 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
 
 void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& out) {
   init_default_call_args(out);
-  if (!proto.has_args) {
+  if (!proto.has_args || (proto.arg_count > 0u && proto.args == nullptr)) {
     fill_conservative_args(Arm64AbiVariant::DARWIN_ARM64, out);
     return;
   }
@@ -1357,7 +1365,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
         push_arg(out, a, false);
         continue;
       }
-      if (gp + regs_needed <= 8u && !force_stack) {
+      if (regs_needed <= 4u && gp + regs_needed <= 8u && !force_stack) {
         ClassifiedArg a{};
         a.index = static_cast<int32_t>(index);
         a.location = ArgLocation::REGISTER;
@@ -1496,7 +1504,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
 
 void classify_darwin_swift_arguments(const CallPrototype& proto, ClassifiedCallArgs& out) {
   init_default_call_args(out);
-  if (!proto.has_args) {
+  if (!proto.has_args || (proto.arg_count > 0u && proto.args == nullptr)) {
     fill_conservative_args(Arm64AbiVariant::DARWIN_SWIFT_ARM64, out);
     return;
   }
@@ -1529,6 +1537,15 @@ void classify_darwin_swift_arguments(const CallPrototype& proto, ClassifiedCallA
       }
     }
     if (role != SwiftParamRole::NONE) {
+      if (role != SwiftParamRole::SWIFT_SELF &&
+          role != SwiftParamRole::SWIFT_ERROR &&
+          role != SwiftParamRole::SWIFT_ASYNC) {
+        fill_conservative_args(Arm64AbiVariant::DARWIN_SWIFT_ARM64, out);
+        out.swift_self = false;
+        out.swift_throws = false;
+        out.swift_async = false;
+        return;
+      }
       if (proto.fixed_param_count >= 0 && static_cast<int32_t>(i) < proto.fixed_param_count) {
         ++extracted_before_fixed;
       }

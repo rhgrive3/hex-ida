@@ -471,6 +471,7 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
             // constant that dropped its value (#8004, branch-target
             // precedent #3899).
             completeness = 'partial';
+            producedValues.push({ id: 'ldc-unresolved', cpIndex: cpIdx, typeUnknown: true });
             unknownEffects.push({
               category: 'other',
               reason: `jvm-ldc-constant-unresolved:${cpIdx}`,
@@ -741,6 +742,7 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
             if (isWrite) consumedValues.push({ id: 'val', typeUnknown: true });
             else producedValues.push({ id: 'field-value', typeUnknown: true });
             if (!isStatic) consumedValues.push(receiver);
+            memoryEffects.push({ space: isStatic ? 'static-field' : 'field', cpIndex: fieldIdx, isWrite });
             unknownEffects.push(
               { category: 'types', reason: 'unresolved-jvm-field-reference' },
               { category: 'stack', reason: 'unresolved-jvm-field-width' },
@@ -874,21 +876,14 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
           // resolver introduced for #8848 (reqs 1, 2, 7). An out-of-range or
           // wrong-tag operand must not publish an exact allocation.
           const targetClassName = resolveJvmClassRefName(jvmClass, classIdx);
-          if (targetClassName == null) {
+          if (targetClassName == null || targetClassName.startsWith('[')) {
             completeness = 'partial';
             unknownEffects.push({ category: 'types', reason: 'jvm-new-cp-class-invalid' });
-            producedValues.push({ bits: 64, cpClassIndex: classIdx });
+            producedValues.push({ bits: 32, type: JVM_MANAGED_HEAP_REFERENCE_TYPE, cpClassIndex: classIdx });
           } else {
-            // Preserve the allocated class identity via `valueType` /
-            // `referenceKind`, which the shared bridge folds into canonical
-            // node metadata (req 3 — canonical managed-heap reference type is
-            // #8836's owned scope). Still fail closed: the current bundle
-            // cannot carry an allocation-site / fresh-object-identity /
-            // heap-effect schema, so a valid `new` cannot be published as
-            // `exact` either — DEX `new-instance` uses the same posture
-            // (reqs 5, 8).
             producedValues.push({
-              bits: 64,
+              bits: 32,
+              type: JVM_MANAGED_HEAP_REFERENCE_TYPE,
               cpClassIndex: classIdx,
               valueType: targetClassName,
               referenceKind: 'new-allocation',
@@ -952,7 +947,8 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
           } else {
             producedValues.push({
               id: 'obj-refined',
-              bits: 64,
+              bits: 32,
+              type: JVM_MANAGED_HEAP_REFERENCE_TYPE,
               cpClassIndex: classIdx,
               ...(targetClassName != null ? { valueType: targetClassName, referenceKind: 'checkcast-target' } : {}),
             });

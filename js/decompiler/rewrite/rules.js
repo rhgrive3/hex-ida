@@ -303,7 +303,7 @@ const compareRules = [{
 const compareCanonicalRules = [{
   name:'compare-constant-right', phase:'boolean',
   match:(n)=>n?.kind==='compare' && isConst(n.left) && !isConst(n.right) && ['eq','ne','lt','le','gt','ge'].includes(n.op) ? {} : null,
-  precondition:(n)=>isStable(n.right),
+  precondition:(n)=>isStable(n.right) && sameWidthDomain(n.left, n.right),
   rewrite:(n)=>expr.compare(({eq:'eq',ne:'ne',lt:'gt',le:'ge',gt:'lt',ge:'le'})[n.op], n.right, n.left, n.compareSigned, n.source, { comparisonDomain: n.comparisonDomain }),
   proof:proof('comparison-symmetry','swap operands and invert ordering'), cost,
 }, {
@@ -320,6 +320,7 @@ const rangeRules = [{
   name:'range-proven-compare', phase:'range',
   match:(n)=>{
     if (!integerComparison(n) || !n.left?.range || !isConst(n.right)) return null;
+    if (n.right.bits != null && !sameWidthDomain(n.left, n.right)) return null;
     const source=n.left.range;
     const bits=Number(n.left.bits || source.bits || 64);
     const relational=!['eq','ne'].includes(n.op);

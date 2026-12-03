@@ -36,6 +36,7 @@ export function uniqueReachableMergePredecessorIndex(
     predecessorIndex.set(predecessor, index);
   }
 
+  if (controllerIndex === mergeBlock) return -1;
   const controller = ir.blocks[controllerIndex];
   if (!controller || controller.index !== controllerIndex || !Array.isArray(controller.succ)
       || controller.succ.length !== 2 || controller.succ[0] === controller.succ[1]

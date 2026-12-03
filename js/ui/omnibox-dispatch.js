@@ -22,7 +22,11 @@ function isGoalCompilationUseful(compiled) {
 
 function clipNote(val) {
   const sVal = String(val || '').replace(/\s+/g, ' ').trim();
-  return sVal.length > 44 ? sVal.slice(0, 43) + '…' : sVal;
+  if (sVal.length <= 44) return sVal;
+  let end = 43;
+  const c = sVal.charCodeAt(end - 1);
+  if (c >= 0xd800 && c <= 0xdbff) end--;
+  return sVal.slice(0, end) + '…';
 }
 
 function safeBigInt(val) {

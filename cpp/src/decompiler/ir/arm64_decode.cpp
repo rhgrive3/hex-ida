@@ -223,8 +223,8 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return true;
   }
 
-  // BRAAZ / BLRAAZ (modifier = 0)
-  if ((w & 0xFFDFFC1Fu) == 0xD61F081Fu) {
+  // BRAAZ / BRABZ / BLRAAZ / BLRABZ (modifier = 0; bit 10 selects key B)
+  if ((w & 0xFFDFF81Fu) == 0xD61F081Fu) {
     const bool is_link = ((w >> 21u) & 1u) != 0u;
     d->kind = DEC_PAC;
     d->width = 64u;

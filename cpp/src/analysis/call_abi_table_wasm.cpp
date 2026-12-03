@@ -54,7 +54,7 @@ static constexpr char kCallAbiNamePool[] =
   "stombswctombwrite";
 
 static constexpr HexCallAbiSpec kCallAbiTable[] = {
-  { 0u, 5u, HEX_CALL_RET_VOID, 0u, 0u, static_cast<uint8_t>(24u), -1 }, // _Exit
+  { 0u, 5u, HEX_CALL_RET_VOID, 1u, 0u, static_cast<uint8_t>(24u), -1 }, // _Exit
   { 5u, 6u, HEX_CALL_RET_VOID, 1u, 0u, static_cast<uint8_t>(48u), -1 }, // _ZdaPv
   { 11u, 6u, HEX_CALL_RET_VOID, 1u, 0u, static_cast<uint8_t>(48u), -1 }, // _ZdlPv
   { 17u, 5u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(32u), -1 }, // _Znam
@@ -64,10 +64,10 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 41u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(32u), -1 }, // __Znam
   { 47u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(32u), -1 }, // __Znwm
   { 53u, 13u, HEX_CALL_RET_VOID, 4u, 0u, static_cast<uint8_t>(16u), -1 }, // __assert_fail
-  { 66u, 13u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // __ctype_b_loc
-  { 79u, 19u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // __ctype_tolower_loc
-  { 98u, 19u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // __ctype_toupper_loc
-  { 117u, 16u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // __errno_location
+  { 66u, 13u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // __ctype_b_loc
+  { 79u, 19u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // __ctype_tolower_loc
+  { 98u, 19u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // __ctype_toupper_loc
+  { 117u, 16u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // __errno_location
   { 133u, 13u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(43u), 2 }, // __fprintf_chk
   { 146u, 12u, HEX_CALL_RET_X0, 4u, 0u, static_cast<uint8_t>(40u), -1 }, // __memcpy_chk
   { 158u, 13u, HEX_CALL_RET_X0, 4u, 0u, static_cast<uint8_t>(40u), -1 }, // __memmove_chk
@@ -82,8 +82,8 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 274u, 13u, HEX_CALL_RET_X0, 4u, 0u, static_cast<uint8_t>(40u), -1 }, // __strncat_chk
   { 287u, 13u, HEX_CALL_RET_X0, 4u, 0u, static_cast<uint8_t>(40u), -1 }, // __strncpy_chk
   { 300u, 7u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(32u), -1 }, // __uflow
-  { 307u, 15u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // __vsnprintf_chk
-  { 322u, 14u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // __vsprintf_chk
+  { 307u, 15u, HEX_CALL_RET_X0, 6u, 0u, static_cast<uint8_t>(8u), -1 }, // __vsnprintf_chk
+  { 322u, 14u, HEX_CALL_RET_X0, 5u, 0u, static_cast<uint8_t>(8u), -1 }, // __vsprintf_chk
   { 336u, 5u, HEX_CALL_RET_VOID, 1u, 0u, static_cast<uint8_t>(56u), -1 }, // _exit
   { 341u, 5u, HEX_CALL_RET_VOID, 0u, 0u, static_cast<uint8_t>(56u), -1 }, // abort
   { 346u, 3u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // abs
@@ -93,56 +93,56 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 365u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // acosf
   { 370u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // acosh
   { 375u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // acoshf
-  { 381u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // acoshl
-  { 387u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // acosl
+  { 381u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // acoshl
+  { 387u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // acosl
   { 392u, 5u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // alarm
   { 397u, 13u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(8u), -1 }, // aligned_alloc
-  { 410u, 10u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // arc4random
-  { 420u, 14u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // arc4random_buf
-  { 434u, 18u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // arc4random_uniform
+  { 410u, 10u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // arc4random
+  { 420u, 14u, HEX_CALL_RET_VOID, 2u, 0u, static_cast<uint8_t>(8u), -1 }, // arc4random_buf
+  { 434u, 18u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(8u), -1 }, // arc4random_uniform
   { 452u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // asin
   { 456u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // asinf
   { 461u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // asinh
   { 466u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // asinhf
-  { 472u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // asinhl
-  { 478u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // asinl
-  { 483u, 8u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(9u), -1 }, // asprintf
+  { 472u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // asinhl
+  { 478u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // asinl
+  { 483u, 8u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(9u), -1 }, // asprintf
   { 491u, 6u, HEX_CALL_RET_VOID, 0u, 0u, static_cast<uint8_t>(16u), -1 }, // assert
   { 497u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // atan
   { 501u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // atan2
   { 506u, 6u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // atan2f
-  { 512u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // atan2l
+  { 512u, 6u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // atan2l
   { 518u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // atanf
   { 523u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // atanh
   { 528u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // atanhf
-  { 534u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // atanhl
-  { 540u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // atanl
+  { 534u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // atanhl
+  { 540u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // atanl
   { 545u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(8u), -1 }, // atexit
   { 551u, 4u, HEX_CALL_RET_D0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // atof
   { 555u, 4u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // atoi
   { 559u, 4u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // atol
   { 563u, 5u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // atoll
-  { 568u, 4u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // bcmp
+  { 568u, 4u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(8u), -1 }, // bcmp
   { 572u, 5u, HEX_CALL_RET_VOID, 3u, 0u, static_cast<uint8_t>(56u), -1 }, // bcopy
   { 577u, 4u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // bind
   { 581u, 7u, HEX_CALL_RET_X0, 5u, 0u, static_cast<uint8_t>(40u), -1 }, // bsearch
   { 588u, 5u, HEX_CALL_RET_VOID, 2u, 0u, static_cast<uint8_t>(56u), -1 }, // bzero
   { 593u, 4u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // cabs
   { 597u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // cabsf
-  { 602u, 5u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // cabsl
+  { 602u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // cabsl
   { 607u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // cacos
   { 612u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // cacosh
   { 618u, 6u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(40u), -1 }, // calloc
   { 624u, 4u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // carg
   { 628u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // cargf
-  { 633u, 5u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // cargl
+  { 633u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // cargl
   { 638u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // casin
   { 643u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // casinh
   { 649u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // catan
   { 654u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // catanh
   { 660u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // cbrt
   { 664u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // cbrtf
-  { 669u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // cbrtl
+  { 669u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // cbrtl
   { 674u, 4u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // ccos
   { 678u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // ccosf
   { 683u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // ccosh
@@ -155,9 +155,9 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 716u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // cexpl
   { 721u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // cimag
   { 726u, 6u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // cimagf
-  { 732u, 6u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // cimagl
+  { 732u, 6u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // cimagl
   { 738u, 8u, HEX_CALL_RET_VOID, 1u, 0u, static_cast<uint8_t>(56u), -1 }, // clearerr
-  { 746u, 5u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // clock
+  { 746u, 5u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // clock
   { 751u, 4u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // clog
   { 755u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // clogf
   { 760u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // clogl
@@ -169,13 +169,13 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 792u, 7u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(8u), -1 }, // connect
   { 799u, 8u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // copysign
   { 807u, 9u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // copysignf
-  { 816u, 9u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // copysignl
+  { 816u, 9u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // copysignl
   { 825u, 3u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // cos
   { 828u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // cosf
   { 832u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // cosh
   { 836u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // coshf
-  { 841u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // coshl
-  { 846u, 4u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // cosl
+  { 841u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // coshl
+  { 846u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // cosl
   { 850u, 4u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // cpow
   { 854u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // cpowf
   { 859u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // cpowl
@@ -184,7 +184,7 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 875u, 6u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // cprojl
   { 881u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // creal
   { 886u, 6u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // crealf
-  { 892u, 6u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // creall
+  { 892u, 6u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // creall
   { 898u, 4u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // csin
   { 902u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // csinf
   { 907u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // csinh
@@ -196,19 +196,19 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 938u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // ctanf
   { 943u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // ctanh
   { 948u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // ctanl
-  { 953u, 8u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(8u), -1 }, // difftime
-  { 961u, 3u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // div
+  { 953u, 8u, HEX_CALL_RET_D0, 2u, 0u, static_cast<uint8_t>(8u), -1 }, // difftime
+  { 961u, 3u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(8u), -1 }, // div
   { 964u, 7u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(43u), 1 }, // dprintf
   { 971u, 3u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // dup
   { 974u, 4u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(40u), -1 }, // dup2
   { 978u, 3u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // erf
   { 981u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // erfc
   { 985u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // erfcf
-  { 990u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // erfcl
+  { 990u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // erfcl
   { 995u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // erff
-  { 999u, 4u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // erfl
-  { 1003u, 5u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(9u), -1 }, // execl
-  { 1008u, 6u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(9u), -1 }, // execlp
+  { 999u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // erfl
+  { 1003u, 5u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(9u), -1 }, // execl
+  { 1008u, 6u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(9u), -1 }, // execlp
   { 1014u, 5u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(40u), -1 }, // execv
   { 1019u, 6u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // execve
   { 1025u, 6u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(40u), -1 }, // execvp
@@ -216,24 +216,24 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 1035u, 3u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // exp
   { 1038u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // exp2
   { 1042u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // exp2f
-  { 1047u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // exp2l
+  { 1047u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // exp2l
   { 1052u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // expf
-  { 1056u, 4u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // expl
+  { 1056u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // expl
   { 1060u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // expm1
   { 1065u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // expm1f
-  { 1071u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // expm1l
+  { 1071u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // expm1l
   { 1077u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // fabs
   { 1081u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // fabsf
   { 1086u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // fabsl
   { 1091u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // fclose
   { 1097u, 4u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // fdim
   { 1101u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // fdimf
-  { 1106u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // fdiml
+  { 1106u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // fdiml
   { 1111u, 6u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(40u), -1 }, // fdopen
   { 1117u, 4u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // feof
   { 1121u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // ferror
   { 1127u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // fflush
-  { 1133u, 3u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // ffs
+  { 1133u, 3u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(8u), -1 }, // ffs
   { 1136u, 5u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // fgetc
   { 1141u, 7u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(8u), -1 }, // fgetpos
   { 1148u, 5u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // fgets
@@ -243,19 +243,19 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 1170u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // floorl
   { 1176u, 3u, HEX_CALL_RET_D0, 0u, 3u, static_cast<uint8_t>(40u), -1 }, // fma
   { 1179u, 4u, HEX_CALL_RET_D0, 0u, 3u, static_cast<uint8_t>(8u), -1 }, // fmaf
-  { 1183u, 4u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // fmal
+  { 1183u, 4u, HEX_CALL_RET_D0, 0u, 3u, static_cast<uint8_t>(8u), -1 }, // fmal
   { 1187u, 4u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // fmax
   { 1191u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // fmaxf
-  { 1196u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // fmaxl
+  { 1196u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // fmaxl
   { 1201u, 4u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // fmin
   { 1205u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // fminf
-  { 1210u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // fminl
+  { 1210u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // fminl
   { 1215u, 4u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // fmod
   { 1219u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // fmodf
-  { 1224u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // fmodl
+  { 1224u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // fmodl
   { 1229u, 5u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(40u), -1 }, // fopen
   { 1234u, 4u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // fork
-  { 1238u, 10u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // fpclassify
+  { 1238u, 10u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // fpclassify
   { 1248u, 7u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(43u), 1 }, // fprintf
   { 1255u, 5u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(40u), -1 }, // fputc
   { 1260u, 5u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(40u), -1 }, // fputs
@@ -265,7 +265,7 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 1286u, 7u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // freopen
   { 1293u, 5u, HEX_CALL_RET_D0, 1u, 1u, static_cast<uint8_t>(8u), -1 }, // frexp
   { 1298u, 6u, HEX_CALL_RET_D0, 1u, 1u, static_cast<uint8_t>(8u), -1 }, // frexpf
-  { 1304u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // frexpl
+  { 1304u, 6u, HEX_CALL_RET_D0, 1u, 1u, static_cast<uint8_t>(8u), -1 }, // frexpl
   { 1310u, 6u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(45u), 1 }, // fscanf
   { 1316u, 5u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // fseek
   { 1321u, 6u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // fseeko
@@ -278,7 +278,7 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 1360u, 12u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(8u), -1 }, // gai_strerror
   { 1372u, 11u, HEX_CALL_RET_X0, 4u, 0u, static_cast<uint8_t>(8u), -1 }, // getaddrinfo
   { 1383u, 4u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // getc
-  { 1387u, 7u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // getchar
+  { 1387u, 7u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // getchar
   { 1394u, 8u, HEX_CALL_RET_X0, 4u, 0u, static_cast<uint8_t>(8u), -1 }, // getdelim
   { 1402u, 7u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // getegid
   { 1409u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // getenv
@@ -299,17 +299,17 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 1534u, 5u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // htons
   { 1539u, 5u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // hypot
   { 1544u, 6u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // hypotf
-  { 1550u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // hypotl
+  { 1550u, 6u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // hypotl
   { 1556u, 5u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // ilogb
   { 1561u, 6u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // ilogbf
-  { 1567u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // ilogbl
+  { 1567u, 6u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // ilogbl
   { 1573u, 9u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(8u), -1 }, // inet_addr
   { 1582u, 9u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(8u), -1 }, // inet_ntoa
   { 1591u, 9u, HEX_CALL_RET_X0, 4u, 0u, static_cast<uint8_t>(8u), -1 }, // inet_ntop
   { 1600u, 9u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(8u), -1 }, // inet_pton
   { 1609u, 7u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // isalnum
   { 1616u, 7u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // isalpha
-  { 1623u, 7u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // isascii
+  { 1623u, 7u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(8u), -1 }, // isascii
   { 1630u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // isatty
   { 1636u, 7u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // isblank
   { 1643u, 7u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // iscntrl
@@ -327,48 +327,48 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 1725u, 4u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // labs
   { 1729u, 5u, HEX_CALL_RET_D0, 1u, 1u, static_cast<uint8_t>(40u), -1 }, // ldexp
   { 1734u, 6u, HEX_CALL_RET_D0, 1u, 1u, static_cast<uint8_t>(8u), -1 }, // ldexpf
-  { 1740u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // ldexpl
-  { 1746u, 4u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // ldiv
+  { 1740u, 6u, HEX_CALL_RET_D0, 1u, 1u, static_cast<uint8_t>(8u), -1 }, // ldexpl
+  { 1746u, 4u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(8u), -1 }, // ldiv
   { 1750u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // lgamma
   { 1756u, 7u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // lgammaf
-  { 1763u, 7u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // lgammal
+  { 1763u, 7u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // lgammal
   { 1770u, 6u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(40u), -1 }, // listen
   { 1776u, 5u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // llabs
-  { 1781u, 5u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // lldiv
+  { 1781u, 5u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(8u), -1 }, // lldiv
   { 1786u, 6u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // llrint
   { 1792u, 7u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // llrintf
-  { 1799u, 7u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // llrintl
+  { 1799u, 7u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // llrintl
   { 1806u, 7u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // llround
   { 1813u, 8u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // llroundf
-  { 1821u, 8u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // llroundl
+  { 1821u, 8u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // llroundl
   { 1829u, 9u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(8u), -1 }, // localtime
   { 1838u, 3u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // log
   { 1841u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // log10
   { 1846u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // log10f
-  { 1852u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // log10l
+  { 1852u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // log10l
   { 1858u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // log1p
   { 1863u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // log1pf
-  { 1869u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // log1pl
+  { 1869u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // log1pl
   { 1875u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // log2
   { 1879u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // log2f
-  { 1884u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // log2l
+  { 1884u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // log2l
   { 1889u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // logb
   { 1893u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // logbf
-  { 1898u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // logbl
+  { 1898u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // logbl
   { 1903u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // logf
-  { 1907u, 4u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // logl
+  { 1907u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // logl
   { 1911u, 7u, HEX_CALL_RET_VOID, 2u, 0u, static_cast<uint8_t>(24u), -1 }, // longjmp
   { 1918u, 5u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // lrint
   { 1923u, 6u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // lrintf
-  { 1929u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // lrintl
+  { 1929u, 6u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // lrintl
   { 1935u, 6u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // lround
   { 1941u, 7u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // lroundf
-  { 1948u, 7u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // lroundl
+  { 1948u, 7u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // lroundl
   { 1955u, 5u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // lseek
   { 1960u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // malloc
-  { 1966u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // mblen
-  { 1971u, 8u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // mbstowcs
-  { 1979u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // mbtowc
+  { 1966u, 5u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(8u), -1 }, // mblen
+  { 1971u, 8u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(8u), -1 }, // mbstowcs
+  { 1979u, 6u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(8u), -1 }, // mbtowc
   { 1985u, 6u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // memchr
   { 1991u, 6u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // memcmp
   { 1997u, 6u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // memcpy
@@ -379,18 +379,18 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 2029u, 4u, HEX_CALL_RET_X0, 6u, 0u, static_cast<uint8_t>(40u), -1 }, // mmap
   { 2033u, 4u, HEX_CALL_RET_D0, 1u, 1u, static_cast<uint8_t>(8u), -1 }, // modf
   { 2037u, 5u, HEX_CALL_RET_D0, 1u, 1u, static_cast<uint8_t>(8u), -1 }, // modff
-  { 2042u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // modfl
+  { 2042u, 5u, HEX_CALL_RET_D0, 1u, 1u, static_cast<uint8_t>(8u), -1 }, // modfl
   { 2047u, 8u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // mprotect
   { 2055u, 6u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(40u), -1 }, // munmap
-  { 2061u, 3u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // nan
-  { 2064u, 4u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // nanf
-  { 2068u, 4u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // nanl
+  { 2061u, 3u, HEX_CALL_RET_D0, 1u, 0u, static_cast<uint8_t>(8u), -1 }, // nan
+  { 2064u, 4u, HEX_CALL_RET_D0, 1u, 0u, static_cast<uint8_t>(8u), -1 }, // nanf
+  { 2068u, 4u, HEX_CALL_RET_D0, 1u, 0u, static_cast<uint8_t>(8u), -1 }, // nanl
   { 2072u, 9u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // nearbyint
   { 2081u, 10u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // nearbyintf
-  { 2091u, 10u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // nearbyintl
+  { 2091u, 10u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // nearbyintl
   { 2101u, 9u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // nextafter
   { 2110u, 10u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // nextafterf
-  { 2120u, 10u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // nextafterl
+  { 2120u, 10u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // nextafterl
   { 2130u, 5u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // ntohl
   { 2135u, 5u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // ntohs
   { 2140u, 16u, HEX_CALL_RET_VOID, 1u, 0u, static_cast<uint8_t>(48u), -1 }, // objc_destroyWeak
@@ -400,7 +400,7 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 2201u, 11u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(32u), -1 }, // objc_retain
   { 2212u, 16u, HEX_CALL_RET_VOID, 2u, 0u, static_cast<uint8_t>(48u), -1 }, // objc_storeStrong
   { 2228u, 14u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(32u), -1 }, // objc_storeWeak
-  { 2242u, 4u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(9u), -1 }, // open
+  { 2242u, 4u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(9u), -1 }, // open
   { 2246u, 7u, HEX_CALL_RET_VOID, 0u, 0u, static_cast<uint8_t>(16u), -1 }, // openlog
   { 2253u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // pclose
   { 2259u, 6u, HEX_CALL_RET_VOID, 1u, 0u, static_cast<uint8_t>(56u), -1 }, // perror
@@ -430,7 +430,7 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 2537u, 7u, HEX_CALL_RET_VOID, 5u, 0u, static_cast<uint8_t>(24u), -1 }, // qsort_r
   { 2544u, 10u, HEX_CALL_RET_VOID, 1u, 0u, static_cast<uint8_t>(24u), -1 }, // quick_exit
   { 2554u, 5u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // raise
-  { 2559u, 4u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // rand
+  { 2559u, 4u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // rand
   { 2563u, 4u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // read
   { 2567u, 7u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(40u), -1 }, // realloc
   { 2574u, 4u, HEX_CALL_RET_X0, 4u, 0u, static_cast<uint8_t>(8u), -1 }, // recv
@@ -441,22 +441,22 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 2608u, 7u, HEX_CALL_RET_VOID, 1u, 0u, static_cast<uint8_t>(56u), -1 }, // regfree
   { 2615u, 9u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // remainder
   { 2624u, 10u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // remainderf
-  { 2634u, 10u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // remainderl
+  { 2634u, 10u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(8u), -1 }, // remainderl
   { 2644u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // remove
   { 2650u, 6u, HEX_CALL_RET_D0, 1u, 2u, static_cast<uint8_t>(8u), -1 }, // remquo
   { 2656u, 7u, HEX_CALL_RET_D0, 1u, 2u, static_cast<uint8_t>(8u), -1 }, // remquof
-  { 2663u, 7u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // remquol
+  { 2663u, 7u, HEX_CALL_RET_D0, 1u, 2u, static_cast<uint8_t>(8u), -1 }, // remquol
   { 2670u, 6u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(40u), -1 }, // rename
   { 2676u, 6u, HEX_CALL_RET_VOID, 1u, 0u, static_cast<uint8_t>(56u), -1 }, // rewind
   { 2682u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // rint
   { 2686u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // rintf
-  { 2691u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // rintl
+  { 2691u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // rintl
   { 2696u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // round
   { 2701u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // roundf
   { 2707u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // roundl
   { 2713u, 6u, HEX_CALL_RET_D0, 1u, 1u, static_cast<uint8_t>(8u), -1 }, // scalbn
   { 2719u, 7u, HEX_CALL_RET_D0, 1u, 1u, static_cast<uint8_t>(8u), -1 }, // scalbnf
-  { 2726u, 7u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // scalbnl
+  { 2726u, 7u, HEX_CALL_RET_D0, 1u, 1u, static_cast<uint8_t>(8u), -1 }, // scalbnl
   { 2733u, 5u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(45u), 0 }, // scanf
   { 2738u, 4u, HEX_CALL_RET_X0, 4u, 0u, static_cast<uint8_t>(8u), -1 }, // send
   { 2742u, 6u, HEX_CALL_RET_X0, 6u, 0u, static_cast<uint8_t>(8u), -1 }, // sendto
@@ -472,13 +472,13 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 2805u, 8u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(8u), -1 }, // shutdown
   { 2813u, 10u, HEX_CALL_RET_VOID, 2u, 0u, static_cast<uint8_t>(24u), -1 }, // siglongjmp
   { 2823u, 6u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(40u), -1 }, // signal
-  { 2829u, 7u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // signbit
+  { 2829u, 7u, HEX_CALL_RET_X0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // signbit
   { 2836u, 3u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // sin
   { 2839u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // sinf
   { 2843u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // sinh
   { 2847u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // sinhf
-  { 2852u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // sinhl
-  { 2857u, 4u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // sinl
+  { 2852u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // sinhl
+  { 2857u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // sinl
   { 2861u, 5u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // sleep
   { 2866u, 8u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(43u), 2 }, // snprintf
   { 2874u, 6u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // socket
@@ -530,15 +530,15 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 3174u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // tanf
   { 3178u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // tanh
   { 3182u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // tanhf
-  { 3187u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // tanhl
-  { 3192u, 4u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // tanl
+  { 3187u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // tanhl
+  { 3192u, 4u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // tanl
   { 3196u, 6u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // tgamma
   { 3202u, 7u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // tgammaf
-  { 3209u, 7u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // tgammal
+  { 3209u, 7u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // tgammal
   { 3216u, 4u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // time
-  { 3220u, 7u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // tmpfile
-  { 3227u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // tmpnam
-  { 3233u, 7u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // toascii
+  { 3220u, 7u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // tmpfile
+  { 3227u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(8u), -1 }, // tmpnam
+  { 3233u, 7u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(8u), -1 }, // toascii
   { 3240u, 7u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // tolower
   { 3247u, 7u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // toupper
   { 3254u, 5u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(40u), -1 }, // trunc
@@ -549,19 +549,19 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 3282u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // unlink
   { 3288u, 8u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(8u), -1 }, // unsetenv
   { 3296u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // usleep
-  { 3302u, 9u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // vasprintf
-  { 3311u, 8u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // vdprintf
-  { 3319u, 8u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // vfprintf
-  { 3327u, 7u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // vfscanf
+  { 3302u, 9u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(8u), -1 }, // vasprintf
+  { 3311u, 8u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(8u), -1 }, // vdprintf
+  { 3319u, 8u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(8u), -1 }, // vfprintf
+  { 3327u, 7u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(8u), -1 }, // vfscanf
   { 3334u, 7u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(40u), -1 }, // vprintf
-  { 3341u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // vscanf
-  { 3347u, 9u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // vsnprintf
-  { 3356u, 8u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // vsprintf
-  { 3364u, 7u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // vsscanf
+  { 3341u, 6u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(8u), -1 }, // vscanf
+  { 3347u, 9u, HEX_CALL_RET_X0, 4u, 0u, static_cast<uint8_t>(8u), -1 }, // vsnprintf
+  { 3356u, 8u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(8u), -1 }, // vsprintf
+  { 3364u, 7u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(8u), -1 }, // vsscanf
   { 3371u, 4u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // wait
   { 3375u, 7u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // waitpid
-  { 3382u, 8u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // wcstombs
-  { 3390u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // wctomb
+  { 3382u, 8u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(8u), -1 }, // wcstombs
+  { 3390u, 6u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(8u), -1 }, // wctomb
   { 3396u, 5u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // write
 };
 

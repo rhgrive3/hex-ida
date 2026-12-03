@@ -115,7 +115,16 @@ function liftCilMethodWithManagedFamily(bodyIndex, cilImage, options, methodAuth
       bytecode:bytecode.subarray(baseOffset),
       codeOffset:codeBase + baseOffset,
       headerOffset:(originalBody.headerOffset ?? codeBase) + baseOffset,
-      exceptionClauses:[],
+      exceptionClauses:(originalBody.exceptionClauses || [])
+        .map((cl) => ({
+          ...cl,
+          tryOffset: (cl.tryOffset ?? 0) - baseOffset,
+          handlerOffset: (cl.handlerOffset ?? 0) - baseOffset,
+          ...(cl.kind === 'filter' && Number.isSafeInteger(cl.classTokenOrFilter)
+            ? { classTokenOrFilter: cl.classTokenOrFilter - baseOffset }
+            : {}),
+        }))
+        .filter((cl) => cl.handlerOffset >= 0 || (cl.kind === 'filter' && cl.classTokenOrFilter >= 0)),
     };
     const bodies = cilImage.methodBodies.slice();
     bodies[bodyIndex] = segmentBody;
@@ -256,5 +265,8 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
     nativePointerBits,
   ));
   const { bundles:_bundles, aggregateCompleteness:_aggregateCompleteness, ...functionInput } = lifted;
-  return createVMEffectFunction({ ...functionInput, bundles }, options);
+  const metadata = nativePointerBits != null
+    ? { ...(functionInput.metadata || {}), nativePointerBits }
+    : functionInput.metadata;
+  return createVMEffectFunction({ ...functionInput, metadata, bundles }, options);
 }

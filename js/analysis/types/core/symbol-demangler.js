@@ -671,7 +671,7 @@ function demangleSwift5Js(sym) {
 }
 
 function demangleSwiftBasicJs(sym) {
-  const s = sym.startsWith('_') ? sym.slice(1) : sym;
+  const s = sym.replace(/^_+/, '');
   const body = s.startsWith('$s') || s.startsWith('$S') || s.startsWith('$e')
     ? s.slice(2)
     : (s.startsWith('T0') ? s.slice(2) : null);
@@ -704,6 +704,14 @@ export function demangleSymbolJsFallback(name) {
   if (kind === DEMANGLE_KIND.RUST_LEGACY) return demangleRustLegacyJs(name);
   if (kind === DEMANGLE_KIND.RUST_V0) return demangleRustV0Js(name);
   if (kind === DEMANGLE_KIND.ITANIUM_CPP) return demangleItaniumBasicJs(name);
+  if (kind === DEMANGLE_KIND.MSVC_CPP) {
+    if (!name.startsWith('?')) return null;
+    const endIdx = name.indexOf('@@');
+    if (endIdx <= 1) return null;
+    const rawParts = name.slice(1, endIdx).split('@').filter(Boolean);
+    if (rawParts.length === 0) return null;
+    return rawParts.reverse().join('::');
+  }
   return null;
 }
 
@@ -775,7 +783,7 @@ export function demangleSymbol(name, opts = null) {
         return textDecoder.decode(new Uint8Array(ex.memory.buffer, outPtr, written));
       }
     }
-    return null;
+    return demangleSymbolJsFallback(name);
   } catch {
     recordFallback(`${DOMAIN}:wasm_exception`);
     return demangleSymbolJsFallback(name);

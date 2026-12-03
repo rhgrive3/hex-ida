@@ -317,9 +317,13 @@ function foldArcPassthroughInLine(line, stats, initialInBlockComment = false) {
       const args = splitTopLevelArgs(inner);
       if (args.length === 1) {
         const innerArg = args[0].trim();
+        const prevCh = cur.slice(0, m.index).trimEnd().slice(-1) || '';
         const nextCh = cur.slice(closeIdx + 1).trimStart()[0] || '';
-        const needsWrap = /[+\-*/%&|^<>?:=,]/.test(innerArg) && !/^\(.*\)$/.test(innerArg)
-          && (nextCh === '-' || nextCh === '.' || nextCh === '[' || nextCh === '(' || nextCh === '*' || nextCh === '/');
+        const alreadyWrapped = innerArg.startsWith('(') && findMatchingParen(innerArg, 0) === innerArg.length - 1;
+        const hasOps = /[+\-*/%&|^<>?:=,]/.test(innerArg);
+        const tightPrev = prevCh !== '' && '!~+-*/%&|^<>.)'.includes(prevCh);
+        const tightNext = nextCh !== '' && '-.([*/%+&|^<>?:'.includes(nextCh);
+        const needsWrap = hasOps && !alreadyWrapped && (tightPrev || tightNext);
         cur = cur.slice(0, m.index) + (needsWrap ? `(${innerArg})` : innerArg) + cur.slice(closeIdx + 1);
         stats.arcOpsFolded++;
         changed = true;

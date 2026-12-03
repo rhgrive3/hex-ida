@@ -70,6 +70,35 @@ import { readSemanticControlLineHistory } from './semantic-core.js';
 const LABEL_RE = /^\s*(loc_[0-9a-fA-F]+)\s*:\s*$/;
 const UNCOND_GOTO_RE = /^\s*goto\s+(loc_[0-9a-fA-F]+)\s*;\s*$/;
 const COND_GOTO_RE = /^(\s*)if\s*\((.*)\)\s*goto\s+(loc_[0-9a-fA-F]+)\s*;\s*$/;
+
+function matchCondGoto(text) {
+  const m = COND_GOTO_RE.exec(text);
+  if (!m) return null;
+  const openIdx = text.indexOf('(', m[1].length + 2);
+  if (openIdx < 0) return null;
+  let depth = 0;
+  let closeIdx = -1;
+  let quote = '';
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < text.length) { i++; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) { closeIdx = i; break; }
+    }
+  }
+  if (closeIdx < 0) return null;
+  const tail = text.slice(closeIdx + 1);
+  const tm = /^\s*goto\s+(loc_[0-9a-fA-F]+)\s*;\s*$/.exec(tail);
+  if (!tm) return null;
+  return [text, m[1], text.slice(openIdx + 1, closeIdx), tm[1]];
+}
 const ANY_GOTO_RE = /\bgoto\s+(loc_[0-9a-fA-F]+)\s*;/g;
 const GOTO_WORD_RE = /\bgoto\b/g;
 const CASE_PREFIX_RE = /^\s*(?:case\b|default\b)/;
@@ -307,7 +336,7 @@ function analyzeLines(lines) {
         if (at) at.push(index); else info.jumpsTo.set(target, [index]);
       }
       info.uncond[index] = UNCOND_GOTO_RE.exec(text);
-      info.cond[index] = COND_GOTO_RE.exec(text);
+      info.cond[index] = matchCondGoto(text);
     } else {
       info.uncond[index] = null;
       info.cond[index] = null;

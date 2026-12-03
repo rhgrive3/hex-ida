@@ -114,6 +114,7 @@ function splitDexExceptionBlocks(fn, lowered, options = {}) {
   const bundleByEffect = new Map(bundles.map(b=>[b.operationId,b]));
   const offsets = new Set(bundles.map(b=>b.bytecodeOffset));
   const oldBlocks = lowered.cfg.blocks.map(b=>({ ...b, off:blockOffset(b.id) })).filter(b=>b.off!=null).sort((a,b)=>a.off-b.off);
+  if (!oldBlocks.length) return lowered;
   const normRegions = fn.exceptionRegions;
   const starts = new Set(oldBlocks.map(b=>b.off));
   for (const r of normRegions) for (const off of [r.startOffset,r.endOffset,r.handlerOffset]) if (offsets.has(off)) starts.add(off);
@@ -146,7 +147,19 @@ function splitDexExceptionBlocks(fn, lowered, options = {}) {
     }
     return ans;
   };
-  const nodes = lowered.semanticIr.nodes.map(n => ({ ...n, blockId: blockId(floorOffset(nodeOffset(n))) }));
+  const oldNodeById = new Map(lowered.semanticIr.nodes.map(n => [n.id, n]));
+  const orderedOldNodes = [];
+  const seenNodeIds = new Set();
+  for (const blk of lowered.semanticIr.blocks) {
+    for (const id of blk.nodeIds ?? []) {
+      const n = oldNodeById.get(id);
+      if (n && !seenNodeIds.has(id)) { seenNodeIds.add(id); orderedOldNodes.push(n); }
+    }
+  }
+  for (const n of lowered.semanticIr.nodes) {
+    if (!seenNodeIds.has(n.id)) { seenNodeIds.add(n.id); orderedOldNodes.push(n); }
+  }
+  const nodes = orderedOldNodes.map(n => ({ ...n, blockId: blockId(floorOffset(nodeOffset(n))) }));
   const nodeIdsByBlock = new Map();
   for (const n of nodes) {
     let list = nodeIdsByBlock.get(n.blockId);
@@ -154,7 +167,7 @@ function splitDexExceptionBlocks(fn, lowered, options = {}) {
     list.push(n.id);
   }
   const blockOrigin=new Map(lowered.semanticIr.blocks.map(b=>[b.id,b.origin]));
-  const irBlocks=cfgBlocks.map(b=>({id:b.id,nodeIds:nodeIdsByBlock.get(b.id)??[],origin:blockOrigin.get(ownerOf(blockOffset(b.id)).id)}));
+  const irBlocks=cfgBlocks.map(b=>({id:b.id,nodeIds:nodeIdsByBlock.get(b.id)??[],origin:blockOrigin.get(ownerOf(blockOffset(b.id))?.id)}));
   const cfg={...lowered.cfg,blocks:cfgBlocks};
   const semanticIr=createSemanticIrFunction({...lowered.semanticIr,blocks:irBlocks,nodes}, options);
   return {...lowered,cfg,semanticIr,ssa:buildSemanticSsa(semanticIr,cfg,options)};
@@ -192,9 +205,20 @@ function repairDexFieldMemory(fn, lowered, options = {}) {
     else {updated={...updated,inputs:[addressValue.id]};if(memory.extension){const id=`${node.id}:field-extend`,out=`${id}:value`,kind=memory.extension==='sign'?'sext':'zext';makeValue(out,memory.valueType,id,node.origin);const fromBits=memory.byteWidth*8,toBits=memory.valueBits??memory.valueType?.widthBits;const ext={id,kind,blockId:node.blockId,inputs:[node.outputs[0]],outputs:[out],operator:null,variable:null,memory:null,call:null,intrinsic:null,targets:[],attributes:{fromBits,toBits},unknown:null,completeness:'complete',sourceEffectIds:[effectId],origin:node.origin};additionsAfter.set(node.id,[ext]);for(const w of writesByEffect.get(effectId)??NO_NODES){if(w.inputs?.[0]===node.outputs[0])replacement.set(w.id,{...w,inputs:[out]})}}}
     replacement.set(node.id,updated);
   }
-  const nodes=[];for(const n of old.nodes){nodes.push(...(additionsBefore.get(n.id)??[]));nodes.push(replacement.get(n.id)??n);nodes.push(...(additionsAfter.get(n.id)??[]))}
-  const byBlock=new Map();for(const n of nodes){if(!byBlock.has(n.blockId))byBlock.set(n.blockId,[]);byBlock.get(n.blockId).push(n.id)}
-  const blocks=old.blocks.map(b=>({...b,nodeIds:byBlock.get(b.id)??[]}));
+  const oldNodeById=new Map(old.nodes.map(n=>[n.id,n]));
+  const nodes=[];const seenIds=new Set();
+  const blocks=old.blocks.map(b=>{
+    const nodeIds=[];
+    for(const id of b.nodeIds??[]){
+      const n=oldNodeById.get(id);if(!n)continue;
+      seenIds.add(id);
+      for(const x of additionsBefore.get(id)??[]){nodes.push(x);nodeIds.push(x.id);}
+      const cur=replacement.get(id)??n;nodes.push(cur);nodeIds.push(cur.id);
+      for(const x of additionsAfter.get(id)??[]){nodes.push(x);nodeIds.push(x.id);}
+    }
+    return {...b,nodeIds};
+  });
+  for(const n of old.nodes){if(seenIds.has(n.id))continue;nodes.push(...(additionsBefore.get(n.id)??[]));nodes.push(replacement.get(n.id)??n);nodes.push(...(additionsAfter.get(n.id)??[]));}
   const retainedValues=values.filter(v=>!repairedUnknownAddressValues.has(v.id));
   const stillMissingAddress=retainedValues.some(v=>v.kind==='unknown'&&v.metadata?.reason==='memory-address-unavailable');
   const unknowns=(old.unknowns??[]).filter(u=>u?.reason!=='memory-address-unavailable'||stillMissingAddress);
@@ -238,9 +262,20 @@ function repairDexArrayMemory(fn, lowered, options = {}) {
     }
     before.set(node.id,extras);replacement.set(node.id,updated);
   }
-  const nodes=[];for(const n of old.nodes){nodes.push(...(before.get(n.id)??[]));nodes.push(replacement.get(n.id)??n);nodes.push(...(after.get(n.id)??[]))}
-  const byBlock=new Map();for(const n of nodes){if(!byBlock.has(n.blockId))byBlock.set(n.blockId,[]);byBlock.get(n.blockId).push(n.id)}
-  const blocks=old.blocks.map(b=>({...b,nodeIds:byBlock.get(b.id)??[]}));
+  const oldNodeById=new Map(old.nodes.map(n=>[n.id,n]));
+  const nodes=[];const seenIds=new Set();
+  const blocks=old.blocks.map(b=>{
+    const nodeIds=[];
+    for(const id of b.nodeIds??[]){
+      const n=oldNodeById.get(id);if(!n)continue;
+      seenIds.add(id);
+      for(const x of before.get(id)??[]){nodes.push(x);nodeIds.push(x.id);}
+      const cur=replacement.get(id)??n;nodes.push(cur);nodeIds.push(cur.id);
+      for(const x of after.get(id)??[]){nodes.push(x);nodeIds.push(x.id);}
+    }
+    return {...b,nodeIds};
+  });
+  for(const n of old.nodes){if(seenIds.has(n.id))continue;nodes.push(...(before.get(n.id)??[]));nodes.push(replacement.get(n.id)??n);nodes.push(...(after.get(n.id)??[]));}
   const semanticIr=createSemanticIrFunction({...old,blocks,nodes,values}, options);
   return {...lowered,semanticIr,ssa:buildSemanticSsa(semanticIr,lowered.cfg,options)};
 }

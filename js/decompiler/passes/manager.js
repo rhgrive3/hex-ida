@@ -271,8 +271,9 @@ function capturePassState(state, shouldAbort = null, baseReadOnlyRoots = null, e
 
 export class PassManager {
   constructor(passes = [], budget = {}) {
-    this.passes = passes.slice();
-    this.budget = { ...DEFAULT_PASS_BUDGET, ...budget };
+    this.passes = Array.isArray(passes) ? passes.slice() : [];
+    const safeBudget = budget && typeof budget === 'object' ? budget : {};
+    this.budget = { ...DEFAULT_PASS_BUDGET, ...safeBudget };
     this.budget.timeBudgetMs = validTimeBudgetMs(this.budget.timeBudgetMs, DEFAULT_PASS_BUDGET.timeBudgetMs);
   }
 

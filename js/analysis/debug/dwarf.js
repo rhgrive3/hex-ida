@@ -1550,7 +1550,7 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
         const count = nonNegativeSafeInteger(attributeValue(child, DW_AT.count));
         const upper = nonNegativeSafeInteger(attributeValue(child, DW_AT.upper_bound));
         if (count != null && count > 0) dims.push(count);
-        else if (upper != null && upper >= 0) dims.push(upper + 1);
+        else if (upper != null && upper >= 0 && upper < Number.MAX_SAFE_INTEGER) dims.push(upper + 1);
         else allDimsKnown = false;
       }
       if (element.class === 'array' && Array.isArray(element.dims) && element.dims.length > 0) {
@@ -2203,6 +2203,8 @@ export function decodeDwarfLocation(exprBytes, frameBaseInfo = null, endian = 'l
       pos = add.next;
     }
     if (pos !== exprBytes.length) return null;
+    const maxAddr = addressSize === 4 ? 0xFFFFFFFFn : 0xFFFFFFFFFFFFFFFFn;
+    if (addr < 0n || addr > maxAddr) return null;
     return { kind: 'addr', address: addr, addrHex: addr.toString(16) };
   } else if (op >= DW_OP.reg0 && op <= DW_OP.reg31) {
     if (pos !== exprBytes.length) return null;
@@ -2331,7 +2333,10 @@ export function extractFunctionPrototypes(parsed) {
       : 'void';
     const signature = fnName ? `${returnType} ${fnName}(${paramList})` : `${returnType}(${paramList})`;
 
-    out[lowPcBig.toString()] = {
+    const addrKey = lowPcBig.toString();
+    const isDecl = attributeFlag(die, DW_AT.declaration);
+    if (isDecl && Object.prototype.hasOwnProperty.call(out, addrKey)) continue;
+    out[addrKey] = {
       name: fnName,
       returnType,
       params,

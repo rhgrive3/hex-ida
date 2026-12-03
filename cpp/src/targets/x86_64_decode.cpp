@@ -246,6 +246,38 @@ static void fail_decode(Reader& r, HexX86Decoded& d) {
   if (r.over_limit || !r.truncated) d.flags |= HEX_X86_FLAG_INVALID;
 }
 
+static bool is_lockable_insn(const HexX86Decoded& d) {
+  if ((d.flags & HEX_X86_FLAG_HAS_MODRM) == 0u) return false;
+  if (((d.modrm >> 6) & 3u) == 3u) return false;  // LOCK requires memory destination
+  const uint8_t grp = static_cast<uint8_t>((d.modrm >> 3) & 7u);
+  if (d.opcode == 0x0fu) {
+    if (d.opcode2 == 0xabu || d.opcode2 == 0xb0u || d.opcode2 == 0xb1u ||
+        d.opcode2 == 0xb3u || d.opcode2 == 0xbbu || d.opcode2 == 0xc0u ||
+        d.opcode2 == 0xc1u) {
+      return true;
+    }
+    if (d.opcode2 == 0xbau && grp >= 5u) return true;
+    if (d.opcode2 == 0xc7u && grp == 1u) return true;
+    return false;
+  }
+  switch (d.opcode) {
+    case 0x00u: case 0x01u: case 0x08u: case 0x09u:
+    case 0x10u: case 0x11u: case 0x18u: case 0x19u:
+    case 0x20u: case 0x21u: case 0x28u: case 0x29u:
+    case 0x30u: case 0x31u:
+    case 0x86u: case 0x87u:
+      return true;
+    case 0x80u: case 0x81u: case 0x83u:
+      return grp != 7u;  // CMP is not lockable
+    case 0xf6u: case 0xf7u:
+      return grp == 2u || grp == 3u;  // NOT, NEG
+    case 0xfeu: case 0xffu:
+      return grp == 0u || grp == 1u;  // INC, DEC
+    default:
+      return false;
+  }
+}
+
 static void finish_valid(Reader& r, HexX86Decoded& d, bool unsupported_prefix) {
   if (r.pos == 0u || r.pos > kMaxInsnBytes) {
     r.over_limit = true;
@@ -358,6 +390,7 @@ HexStatus hex_x86_64_decode_one(
   bool has_f2 = false;
   bool has_f3 = false;
   uint8_t last_rep = 0u;
+  bool has_lock = false;
   bool other_unsupported_prefix = false;
   uint8_t b = 0;
 
@@ -383,7 +416,12 @@ HexStatus hex_x86_64_decode_one(
       last_rep = 0xf3u;
       continue;
     }
-    if (b == 0xf0u || b == 0x67u ||
+    if (b == 0xf0u) {
+      has_lock = true;
+      other_unsupported_prefix = true;
+      continue;
+    }
+    if (b == 0x67u ||
         b == 0x26u || b == 0x2eu || b == 0x36u || b == 0x3eu ||
         b == 0x64u || b == 0x65u) {
       other_unsupported_prefix = true;
@@ -392,6 +430,13 @@ HexStatus hex_x86_64_decode_one(
     break;
   }
   const bool unsupported_prefix = other_unsupported_prefix || has_f2 || has_f3;
+  auto finish = [&](bool unsup) {
+    if (has_lock && !is_lockable_insn(*out)) {
+      fail_decode(r, *out);
+      return;
+    }
+    finish_valid(r, *out, unsup);
+  };
 
   // 2. Optional REX prefix (0x40..0x4F)
   uint8_t rex = 0u;
@@ -443,7 +488,7 @@ HexStatus hex_x86_64_decode_one(
       out->flags |= HEX_X86_FLAG_HAS_IMM | HEX_X86_FLAG_HAS_TARGET;
       out->target = add_signed_u64(pc + static_cast<uint64_t>(r.pos), rel32);
       copy_mn(out->mn, kJccMn[op2 & 0x0fu]);
-      finish_valid(r, *out, unsupported_prefix);
+      finish(unsupported_prefix || has_66);
       return HEX_OK;
     }
 
@@ -467,7 +512,7 @@ HexStatus hex_x86_64_decode_one(
         out->op_size = 128u;
         copy_mn(out->mn, "movups");
       }
-      finish_valid(r, *out, true);
+      finish(true);
       return HEX_OK;
     }
 
@@ -480,7 +525,7 @@ HexStatus hex_x86_64_decode_one(
       out->kind = HEX_X86_KIND_NOP;
       out->op_size = def_size;
       copy_mn(out->mn, "nop");
-      finish_valid(r, *out, unsupported_prefix);
+      finish(unsupported_prefix);
       return HEX_OK;
     }
 
@@ -497,7 +542,7 @@ HexStatus hex_x86_64_decode_one(
       out->kind = HEX_X86_KIND_MOV;
       out->op_size = 128u;
       copy_mn(out->mn, has_66 ? "movapd" : "movaps");
-      finish_valid(r, *out, true);
+      finish(true);
       return HEX_OK;
     }
 
@@ -510,7 +555,7 @@ HexStatus hex_x86_64_decode_one(
       out->kind = HEX_X86_KIND_MOV;
       out->op_size = def_size;
       copy_mn(out->mn, kCmovccMn[op2 & 0x0fu]);
-      finish_valid(r, *out, unsupported_prefix);
+      finish(unsupported_prefix);
       return HEX_OK;
     }
 
@@ -527,7 +572,7 @@ HexStatus hex_x86_64_decode_one(
       out->kind = HEX_X86_KIND_ALU;
       out->op_size = 128u;
       copy_mn(out->mn, has_66 ? "xorpd" : "xorps");
-      finish_valid(r, *out, true);
+      finish(true);
       return HEX_OK;
     }
 
@@ -541,7 +586,7 @@ HexStatus hex_x86_64_decode_one(
         out->kind = HEX_X86_KIND_MOV;
         out->op_size = 64u;
         copy_mn(out->mn, "movq");
-        finish_valid(r, *out, true);
+        finish(true);
         return HEX_OK;
       }
       if (!has_f2 && !has_f3 && has_66) {
@@ -552,7 +597,7 @@ HexStatus hex_x86_64_decode_one(
         out->kind = HEX_X86_KIND_MOV;
         out->op_size = rex_w ? 64u : 32u;
         copy_mn(out->mn, rex_w ? "movq" : "movd");
-        finish_valid(r, *out, true);
+        finish(true);
         return HEX_OK;
       }
       fail_decode(r, *out);
@@ -569,7 +614,7 @@ HexStatus hex_x86_64_decode_one(
         out->kind = HEX_X86_KIND_MOV;
         out->op_size = 128u;
         copy_mn(out->mn, (last_rep == 0xf3u) ? "movdqu" : "movdqa");
-        finish_valid(r, *out, true);
+        finish(true);
         return HEX_OK;
       }
       fail_decode(r, *out);
@@ -585,7 +630,7 @@ HexStatus hex_x86_64_decode_one(
       out->kind = HEX_X86_KIND_MOV;
       out->op_size = 8u;
       copy_mn(out->mn, kSetccMn[op2 & 0x0fu]);
-      finish_valid(r, *out, unsupported_prefix);
+      finish(unsupported_prefix);
       return HEX_OK;
     }
 
@@ -598,7 +643,7 @@ HexStatus hex_x86_64_decode_one(
       out->kind = HEX_X86_KIND_MUL;
       out->op_size = def_size;
       copy_mn(out->mn, "imul");
-      finish_valid(r, *out, unsupported_prefix);
+      finish(unsupported_prefix);
       return HEX_OK;
     }
 
@@ -611,7 +656,7 @@ HexStatus hex_x86_64_decode_one(
       out->kind = HEX_X86_KIND_MOVZX;
       out->op_size = def_size;
       copy_mn(out->mn, "movzx");
-      finish_valid(r, *out, unsupported_prefix);
+      finish(unsupported_prefix);
       return HEX_OK;
     }
 
@@ -624,7 +669,7 @@ HexStatus hex_x86_64_decode_one(
       out->kind = HEX_X86_KIND_MOVSX;
       out->op_size = def_size;
       copy_mn(out->mn, "movsx");
-      finish_valid(r, *out, unsupported_prefix);
+      finish(unsupported_prefix);
       return HEX_OK;
     }
 
@@ -638,7 +683,7 @@ HexStatus hex_x86_64_decode_one(
         out->kind = HEX_X86_KIND_ALU;
         out->op_size = 128u;
         copy_mn(out->mn, "pxor");
-        finish_valid(r, *out, true);
+        finish(true);
         return HEX_OK;
       }
       fail_decode(r, *out);
@@ -679,27 +724,27 @@ HexStatus hex_x86_64_decode_one(
         return HEX_OK;
       }
     }
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
   // 0x50..0x57: PUSH r64/r16
   if (b >= 0x50u && b <= 0x57u) {
     out->kind = HEX_X86_KIND_PUSH;
-    out->op_size = has_66 ? 16u : 64u;
+    out->op_size = (!rex_w && has_66) ? 16u : 64u;
     out->rm = static_cast<uint8_t>((b & 7u) | (rex_b << 3));
     copy_mn(out->mn, "push");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
   // 0x58..0x5F: POP r64/r16
   if (b >= 0x58u && b <= 0x5fu) {
     out->kind = HEX_X86_KIND_POP;
-    out->op_size = has_66 ? 16u : 64u;
+    out->op_size = (!rex_w && has_66) ? 16u : 64u;
     out->rm = static_cast<uint8_t>((b & 7u) | (rex_b << 3));
     copy_mn(out->mn, "pop");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -712,21 +757,21 @@ HexStatus hex_x86_64_decode_one(
     out->kind = HEX_X86_KIND_MOVSX;
     out->op_size = def_size;
     copy_mn(out->mn, "movsxd");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
   // 0x68: PUSH imm32/imm16, 0x6A: PUSH imm8
   if (b == 0x68u || b == 0x6au) {
-    const uint8_t imm_sz = (b == 0x6au) ? 1u : (has_66 ? 2u : 4u);
+    const uint8_t imm_sz = (b == 0x6au) ? 1u : ((!rex_w && has_66) ? 2u : 4u);
     if (!read_imm_by_size(r, imm_sz, *out)) {
       fail_decode(r, *out);
       return HEX_OK;
     }
     out->kind = HEX_X86_KIND_PUSH;
-    out->op_size = has_66 ? 16u : 64u;
+    out->op_size = (!rex_w && has_66) ? 16u : 64u;
     copy_mn(out->mn, "push");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -744,7 +789,7 @@ HexStatus hex_x86_64_decode_one(
     out->kind = HEX_X86_KIND_MUL;
     out->op_size = def_size;
     copy_mn(out->mn, "imul");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -762,7 +807,7 @@ HexStatus hex_x86_64_decode_one(
     out->flags |= HEX_X86_FLAG_HAS_IMM | HEX_X86_FLAG_HAS_TARGET;
     out->target = add_signed_u64(pc + static_cast<uint64_t>(r.pos), rel8);
     copy_mn(out->mn, kJccMn[b & 0x0fu]);
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix || has_66);
     return HEX_OK;
   }
 
@@ -782,7 +827,7 @@ HexStatus hex_x86_64_decode_one(
     out->kind = (grp == 7u) ? HEX_X86_KIND_CMP : HEX_X86_KIND_ALU;
     out->op_size = op_sz;
     copy_mn(out->mn, kAluMn[grp]);
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -795,7 +840,7 @@ HexStatus hex_x86_64_decode_one(
     out->kind = HEX_X86_KIND_CMP;
     out->op_size = (b == 0x84u) ? 8u : def_size;
     copy_mn(out->mn, "test");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -808,7 +853,7 @@ HexStatus hex_x86_64_decode_one(
     out->kind = HEX_X86_KIND_MOV;
     out->op_size = (b == 0x88u || b == 0x8au) ? 8u : def_size;
     copy_mn(out->mn, "mov");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -825,16 +870,16 @@ HexStatus hex_x86_64_decode_one(
     out->kind = HEX_X86_KIND_LEA;
     out->op_size = def_size;
     copy_mn(out->mn, "lea");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
-  // 0x90: NOP (only when REX.B == 0; with REX.B == 1 it is xchg r8, rax)
+  // 0x90: NOP / PAUSE (only when REX.B == 0; with REX.B == 1 it is xchg r8, rax)
   if (b == 0x90u && rex_b == 0u) {
     out->kind = HEX_X86_KIND_NOP;
     out->op_size = def_size;
-    copy_mn(out->mn, "nop");
-    finish_valid(r, *out, unsupported_prefix);
+    copy_mn(out->mn, (last_rep == 0xf3u) ? "pause" : "nop");
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -845,7 +890,7 @@ HexStatus hex_x86_64_decode_one(
     out->reg = 0u;
     out->rm = 0u;
     copy_mn(out->mn, rex_w ? "cdqe" : (has_66 ? "cbw" : "cwde"));
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -856,7 +901,7 @@ HexStatus hex_x86_64_decode_one(
     out->reg = 2u;
     out->rm = 0u;
     copy_mn(out->mn, rex_w ? "cqo" : (has_66 ? "cwd" : "cdq"));
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -871,7 +916,7 @@ HexStatus hex_x86_64_decode_one(
     out->op_size = (b == 0xa8u) ? 8u : def_size;
     out->reg = 0u;
     copy_mn(out->mn, "test");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -885,7 +930,7 @@ HexStatus hex_x86_64_decode_one(
     out->op_size = 8u;
     out->rm = static_cast<uint8_t>((b & 7u) | (rex_b << 3));
     copy_mn(out->mn, "mov");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -900,7 +945,7 @@ HexStatus hex_x86_64_decode_one(
     out->op_size = def_size;
     out->rm = static_cast<uint8_t>((b & 7u) | (rex_b << 3));
     copy_mn(out->mn, rex_w ? "movabs" : "mov");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -922,7 +967,7 @@ HexStatus hex_x86_64_decode_one(
     out->kind = HEX_X86_KIND_ALU;
     out->op_size = (b == 0xc0u) ? 8u : def_size;
     copy_mn(out->mn, kShiftMn[grp]);
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -943,7 +988,7 @@ HexStatus hex_x86_64_decode_one(
       out->imm = 1;
     }
     copy_mn(out->mn, kShiftMn[grp]);
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -953,10 +998,11 @@ HexStatus hex_x86_64_decode_one(
       fail_decode(r, *out);
       return HEX_OK;
     }
+    out->imm = static_cast<int64_t>(static_cast<uint16_t>(out->imm));
     out->kind = HEX_X86_KIND_RET;
     out->op_size = 64u;
     copy_mn(out->mn, "ret");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -965,7 +1011,7 @@ HexStatus hex_x86_64_decode_one(
     out->kind = HEX_X86_KIND_RET;
     out->op_size = 64u;
     copy_mn(out->mn, "ret");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -987,7 +1033,7 @@ HexStatus hex_x86_64_decode_one(
     out->kind = HEX_X86_KIND_MOV;
     out->op_size = (b == 0xc6u) ? 8u : def_size;
     copy_mn(out->mn, "mov");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix);
     return HEX_OK;
   }
 
@@ -1005,7 +1051,7 @@ HexStatus hex_x86_64_decode_one(
     out->flags |= HEX_X86_FLAG_HAS_IMM | HEX_X86_FLAG_HAS_TARGET;
     out->target = add_signed_u64(pc + static_cast<uint64_t>(r.pos), rel32);
     copy_mn(out->mn, "call");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix || has_66);
     return HEX_OK;
   }
 
@@ -1023,7 +1069,7 @@ HexStatus hex_x86_64_decode_one(
     out->flags |= HEX_X86_FLAG_HAS_IMM | HEX_X86_FLAG_HAS_TARGET;
     out->target = add_signed_u64(pc + static_cast<uint64_t>(r.pos), rel32);
     copy_mn(out->mn, "jmp");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix || has_66);
     return HEX_OK;
   }
 
@@ -1041,7 +1087,7 @@ HexStatus hex_x86_64_decode_one(
     out->flags |= HEX_X86_FLAG_HAS_IMM | HEX_X86_FLAG_HAS_TARGET;
     out->target = add_signed_u64(pc + static_cast<uint64_t>(r.pos), rel8);
     copy_mn(out->mn, "jmp");
-    finish_valid(r, *out, unsupported_prefix);
+    finish(unsupported_prefix || has_66);
     return HEX_OK;
   }
 
@@ -1061,28 +1107,28 @@ HexStatus hex_x86_64_decode_one(
       out->kind = HEX_X86_KIND_CMP;
       out->op_size = (b == 0xf6u) ? 8u : def_size;
       copy_mn(out->mn, "test");
-      finish_valid(r, *out, unsupported_prefix);
+      finish(unsupported_prefix);
       return HEX_OK;
     }
     if (grp == 2u || grp == 3u) {
       out->kind = HEX_X86_KIND_ALU;
       out->op_size = (b == 0xf6u) ? 8u : def_size;
       copy_mn(out->mn, grp == 2u ? "not" : "neg");
-      finish_valid(r, *out, unsupported_prefix);
+      finish(unsupported_prefix);
       return HEX_OK;
     }
     if (grp == 4u || grp == 5u) {
       out->kind = HEX_X86_KIND_MUL;
       out->op_size = (b == 0xf6u) ? 8u : def_size;
       copy_mn(out->mn, grp == 4u ? "mul" : "imul");
-      finish_valid(r, *out, unsupported_prefix);
+      finish(unsupported_prefix);
       return HEX_OK;
     }
     if (grp == 6u || grp == 7u) {
       out->kind = HEX_X86_KIND_ALU;
       out->op_size = (b == 0xf6u) ? 8u : def_size;
       copy_mn(out->mn, grp == 6u ? "div" : "idiv");
-      finish_valid(r, *out, unsupported_prefix);
+      finish(unsupported_prefix);
       return HEX_OK;
     }
     fail_decode(r, *out);
@@ -1100,28 +1146,28 @@ HexStatus hex_x86_64_decode_one(
       out->kind = HEX_X86_KIND_ALU;
       out->op_size = def_size;
       copy_mn(out->mn, grp == 0u ? "inc" : "dec");
-      finish_valid(r, *out, unsupported_prefix);
+      finish(unsupported_prefix);
       return HEX_OK;
     }
     if (grp == 2u) {
       out->kind = HEX_X86_KIND_CALL;
       out->op_size = 64u;
       copy_mn(out->mn, "call");
-      finish_valid(r, *out, unsupported_prefix);
+      finish(unsupported_prefix || has_66);
       return HEX_OK;
     }
     if (grp == 4u) {
       out->kind = HEX_X86_KIND_JMP;
       out->op_size = 64u;
       copy_mn(out->mn, "jmp");
-      finish_valid(r, *out, unsupported_prefix);
+      finish(unsupported_prefix || has_66);
       return HEX_OK;
     }
     if (grp == 6u) {
       out->kind = HEX_X86_KIND_PUSH;
-      out->op_size = has_66 ? 16u : 64u;
+      out->op_size = (!rex_w && has_66) ? 16u : 64u;
       copy_mn(out->mn, "push");
-      finish_valid(r, *out, unsupported_prefix);
+      finish(unsupported_prefix);
       return HEX_OK;
     }
     fail_decode(r, *out);

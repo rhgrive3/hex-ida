@@ -106,7 +106,7 @@ export function buildCfg(model, opts) {
       if (insn && !insn.data) { term = insn; break; }
     }
     // br xN のように、行き先がレジスタで決まる分岐。ここは「分からない」を守る。
-    const indirect = !!term && term.isBranch && !term.isCall &&
+    const indirect = !!term && term.isBranch && (!term.isCall || term.isTailCall === true) &&
       term.branchTarget == null && !term.isReturn && !term.isConditional;
     node.terminator = term ? {
       row: term.row, address: term.address, mnemonic: term.mnemonic,
@@ -121,6 +121,12 @@ export function buildCfg(model, opts) {
       continue;
     }
     if (term.isReturn) { node.isExit = true; continue; }
+
+    if (term.isCall && term.isTailCall === true && term.branchTarget == null) {
+      node.succ.push({ to: -1, kind: EDGE.UNKNOWN });
+      node.isExit = true;
+      continue;
+    }
 
     if (term.isCall && term.branchTarget != null) {
       // `markTailCalls` (js/blocks-base.js) classifies a `b` that leaves the
@@ -137,6 +143,7 @@ export function buildCfg(model, opts) {
         continue;
       }
       if (next >= 0) node.succ.push({ to: next, kind: EDGE.FALL });
+      else node.isExit = true;
       continue;
     }
 
@@ -159,6 +166,11 @@ export function buildCfg(model, opts) {
     if (indirect) {
       // An unresolved indirect transfer is an unknown boundary, not a proven exit (#5364).
       node.succ.push({ to: -1, kind: EDGE.UNKNOWN });
+      continue;
+    }
+    if (term.isBranch && term.isConditional && !term.isReturn) {
+      node.succ.push({ to: -1, kind: EDGE.UNKNOWN });
+      if (next >= 0) node.succ.push({ to: next, kind: EDGE.FALL });
       continue;
     }
     if (next >= 0) node.succ.push({ to: next, kind: EDGE.FALL });

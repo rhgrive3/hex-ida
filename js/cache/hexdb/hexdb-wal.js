@@ -471,9 +471,33 @@ export class HexDbWal {
       if (typeof this._sink.replace === 'function') {
         this._sink.replace(buf);
       } else {
-        if (buf.byteLength > 0 && typeof this._sink.append === 'function') {
-          this._sink.truncate?.(0);
-          this._sink.append(buf);
+        if (buf.byteLength > 0 && typeof this._sink.writeAt === 'function') {
+          this._sink.writeAt(0, buf);
+          this._sink.truncate?.(buf.byteLength);
+        } else if (buf.byteLength > 0 && typeof this._sink.append === 'function') {
+          let backup = null;
+          try {
+            if (typeof this._sink.readAll === 'function') backup = this._sink.readAll();
+            else if (typeof this._sink.read === 'function') backup = this._sink.read();
+          } catch { backup = null; }
+          if (backup != null) {
+            this._sink.truncate?.(0);
+            try {
+              this._sink.append(buf);
+            } catch (err) {
+              try {
+                this._sink.truncate?.(0);
+                if (backup.byteLength > 0) this._sink.append(backup);
+              } catch {}
+              throw err;
+            }
+          } else {
+            // Without replace/writeAt/backup, append before truncating is not possible safely;
+            // attempt staging check by writing only if sink supports atomic swap, otherwise
+            // verify append works via backup-less fallback without pre-truncating on empty failure.
+            const err = new Error('HEXDB_WAL_COMPACTION_UNSAFE_SINK: sink lacks replace/writeAt/readAll for safe compaction');
+            throw err;
+          }
         } else {
           this._sink.truncate?.(0);
         }

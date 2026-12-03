@@ -112,7 +112,9 @@ export class HexDbIdbBackend {
   }
 
   _compositeKey(shard, key) {
-    return `${shard}\u0000${key}`;
+    const s = String(shard);
+    const k = String(key);
+    return `${s.length}:${s}:${k}`;
   }
 
   _touchLru(shard, key, bytes) {
@@ -371,6 +373,13 @@ export class HexDbIdbBackend {
       for (let i = 0; i < allShards.length; i++) {
         const rec = allShards[i];
         if (!rec || rec.binaryKey !== this._binaryKey) continue;
+        if (typeof rec.shard !== 'string' || typeof rec.key !== 'string') continue;
+        let bytes;
+        try {
+          bytes = normalizeValueBytes(rec.value);
+        } catch {
+          continue;
+        }
         let map = this._shards.get(rec.shard);
         if (!map) {
           map = new Map();
@@ -382,7 +391,6 @@ export class HexDbIdbBackend {
           this._legacyRecordIds.set(ck, rec.id);
           if (map.has(rec.key)) continue;
         }
-        const bytes = normalizeValueBytes(rec.value);
         const prev = map.get(rec.key);
         if (prev) this._totalBytes -= prev.byteLength;
         map.set(rec.key, bytes);
@@ -390,9 +398,11 @@ export class HexDbIdbBackend {
         this._touchLru(rec.shard, rec.key, bytes.byteLength);
       }
 
-      const checkpointLsn = metaRec?.checkpointLsn ?? 0;
+      const rawCheckpointLsn = metaRec?.checkpointLsn;
+      const checkpointLsn = Number.isSafeInteger(rawCheckpointLsn) && rawCheckpointLsn >= 0 ? rawCheckpointLsn : 0;
       this._lastCheckpointLsn = checkpointLsn;
-      this._checkpointCount = metaRec?.checkpointCount ?? 0;
+      const rawCheckpointCount = metaRec?.checkpointCount;
+      this._checkpointCount = Number.isSafeInteger(rawCheckpointCount) && rawCheckpointCount >= 0 ? rawCheckpointCount : 0;
       this._wal = new HexDbWal({ maxBytes: this._walMaxBytes, initialLsn: checkpointLsn });
 
       let replayedMutations = 0;
@@ -617,6 +627,9 @@ export class HexDbIdbBackend {
       const protectedKeys = new Set();
       for (let i = 0; i < ops.length; i++) {
         const item = ops[i];
+        if (!item || typeof item !== 'object') {
+          throw new TypeError(`HEXDB_BATCH_UNKNOWN_OP: ${item}`);
+        }
         const s = String(item.shard);
         const k = String(item.key);
         if (item.op === 'put' || item.op === WAL_OP_PUT) {

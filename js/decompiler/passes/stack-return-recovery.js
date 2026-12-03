@@ -274,9 +274,9 @@ function controller(ir, merge, predecessors, opts, passIndex = null) {
   const hasIdom = (ir.idom?.[merge] != null) || (getBlock(merge)?.idom != null);
   const domView = ir.dominators?.[merge];
   if (hasIdom) {
-    let cur = merge;
+    let cur = ir.idom?.[merge] ?? getBlock(merge)?.idom ?? -1;
     let guard = (ir.blocks?.length || 0) + 2;
-    const seen = new Set();
+    const seen = new Set([merge]);
     while (cur != null && cur >= 0 && guard-- > 0 && !seen.has(cur)) {
       seen.add(cur);
       const block = getBlock(cur);
@@ -298,9 +298,9 @@ function controller(ir, merge, predecessors, opts, passIndex = null) {
     return null;
   }
   const candidates = [];
-  const iterBlocks = domView && typeof domView[Symbol.iterator] === 'function' && blockByIndex
+  const iterBlocks = (domView && typeof domView[Symbol.iterator] === 'function' && blockByIndex
     ? [...domView].map((idx) => blockByIndex.get(idx)).filter(Boolean)
-    : (ir.blocks || []);
+    : (ir.blocks || [])).filter((block) => block && block.index !== merge);
   for (const block of iterBlocks) {
     if (!dominates(ir, block.index, merge)) continue;
     const term = terminal(block);

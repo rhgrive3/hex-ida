@@ -108,21 +108,40 @@ function validateBootstrapMethods(image) {
     if (majorVersion >= 51 && utf8(image.constantPool, nameIndex) === 'BootstrapMethods') {
       let cursor = start;
       const count = view.getUint16(cursor, false); cursor += 2;
+      const bsmDynamicDeps = [];
       for (let i = 0; i < count; i++) {
         const methodRef = view.getUint16(cursor, false);
         const argumentCount = view.getUint16(cursor + 2, false); cursor += 4;
         if (cpEntry(image.constantPool, methodRef)?.tag !== 15) {
           fail('jvm-invalid-bootstrap-method-ref');
         }
+        const dynArgs = [];
         for (let j = 0; j < argumentCount; j++) {
           const argumentIndex = view.getUint16(cursor, false); cursor += 2;
           const argument = cpEntry(image.constantPool, argumentIndex);
           if (!argument || !LOADABLE_BOOTSTRAP_CONSTANT_TAGS.has(argument.tag)) {
             fail('jvm-invalid-bootstrap-argument');
           }
+          if (argument.tag === 17) dynArgs.push(argumentIndex);
         }
+        bsmDynamicDeps.push(dynArgs);
       }
       if (cursor !== end) fail('jvm-invalid-bootstrap-methods-attribute-length');
+      // JVMS §4.7.23: detect cyclic CONSTANT_Dynamic references through BootstrapMethods
+      const state = new Map();
+      const visitDyn = (cpIdx) => {
+        const st = state.get(cpIdx);
+        if (st === 1) fail('jvm-cyclic-constant-dynamic');
+        if (st === 2) return;
+        state.set(cpIdx, 1);
+        const entry = cpEntry(image.constantPool, cpIdx);
+        const deps = entry?.tag === 17 ? (bsmDynamicDeps[entry.bootstrapMethodAttrIndex] ?? []) : [];
+        for (const dep of deps) visitDyn(dep);
+        state.set(cpIdx, 2);
+      };
+      for (let i = 1; i < image.constantPool.length; i++) {
+        if (image.constantPool[i]?.tag === 17) visitDyn(i);
+      }
     }
     pos = end;
   }

@@ -7,9 +7,9 @@
  * INV-005 compliant: ZERO imports from `js/targets/architecture/` (zero external imports).
  */
 
-const BRACELESS_HEAD_RE = /^(?:\}\s*)?(?:else\s+if|if|while|for)\s*\(.*\)$|^(?:\}\s*)?else$/;
-const LABEL_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*)\s*:$/;
-const CONTROL_KW_RE = /^(?:goto|break|continue|case|default)\b/;
+const BRACELESS_HEAD_RE = /^\s*(?:\}\s*)?(?:else\s+if|if|while|for)\s*\(.*\)\s*$|^\s*(?:\}\s*)?else\s*$/;
+const LABEL_RE = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*)\s*:\s*$/;
+const CONTROL_KW_RE = /^\s*(?:goto|break|continue|case|default|return)\b/;
 const RETURN_KW_RE = /^return\b/;
 const CALL_SKIP_KWS = new Set([
   'if', 'else', 'while', 'for', 'switch', 'return', 'sizeof', 'typeof', '_Alignof',
@@ -68,7 +68,7 @@ function isPureExprFallback(expr) {
     const prev = i > 0 ? expr[i - 1] : '';
     const next = i + 1 < expr.length ? expr[i + 1] : '';
     if (next === '=') { i++; continue; }
-    if (prev === '!' || prev === '<' || prev === '>') continue;
+    if (prev === '!' || ((prev === '<' || prev === '>') && (i < 2 || expr[i - 2] !== prev))) continue;
     return false;
   }
   return true;
@@ -115,7 +115,7 @@ function isSimpleStmtRec(r, declRecs) {
   if (!r || r.removed || r.blank) return false;
   if (declRecs && declRecs.has(r)) return false;
   if (r.kind === 'decl') return false;
-  const c = r.code;
+  const c = typeof r.code === 'string' ? r.code.trim() : '';
   if (!c) return false;
   const len = c.length;
   if (c.charCodeAt(len - 1) !== 59) return false; // ';'
@@ -210,7 +210,7 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
   }
 
   if (overBudgetStep && overBudgetStep()) return false;
-  const CTRL_KW_RE = /^(?:if|else|while|for|do|switch|return)\b/;
+  const CTRL_KW_RE = /^\s*(?:if|else|while|for|do|switch|return|goto|break|continue|case|default)\b/;
   const ss = Array.isArray(cur)
     ? cur
     : body.filter((r) => r && !r.removed && !r.blank && !(declRecs && declRecs.has(r)) && r.kind !== 'decl');

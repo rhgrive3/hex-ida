@@ -313,6 +313,29 @@ const uint8_t* find_type_in_slot(uint32_t slot_id, uint16_t tid) {
   return nullptr;
 }
 
+bool lookup_ext_layout_size(const MountedTilSlot& slot, uint16_t tid,
+                            uint32_t* out_total_size, uint16_t* out_member_count) {
+  if ((slot.header.flags & HEX_TIL_FLAG_HAS_EXT_CHUNK) == 0u || slot.header.ext_chunk_off == 0u) return false;
+  const uint32_t base = slot.header.ext_chunk_off;
+  if (base > slot.len || slot.len - base < 8u) return false;
+  const uint32_t enum_count = read_u32_le(slot.data + base);
+  const uint32_t layout_count = read_u32_le(slot.data + base + 4u);
+  if (enum_count > 65535u || layout_count > 65535u) return false;
+  const uint32_t layouts_off = base + 8u + enum_count * 8u;
+  if (layouts_off > slot.len || (slot.len - layouts_off) / 12u < layout_count) return false;
+  for (uint32_t i = 0u; i < layout_count; ++i) {
+    const uint8_t* lp = slot.data + layouts_off + i * 12u;
+    const uint16_t raw_tid = read_u16_le(lp + 0u);
+    const uint16_t mapped = remap_tid(slot, raw_tid);
+    if (mapped == tid) {
+      if (out_member_count) *out_member_count = read_u16_le(lp + 2u);
+      if (out_total_size) *out_total_size = read_u32_le(lp + 4u);
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 extern "C" {
@@ -327,7 +350,7 @@ HexStatus hex_til_mount(
   if (slot_id >= kTilSlotCount || blob == nullptr) {
     return HEX_ERR_INVALID_ARG;
   }
-  if (slot_id >= 1u && tid_base < TIL_PACK_MIN) {
+  if (slot_id >= 1u && (tid_base < TIL_PACK_MIN || tid_base > TIL_PACK_MAX)) {
     return HEX_ERR_INVALID_ARG;
   }
   if (len < HEX_TIL1_HASH_INDEX_OFFSET) {
@@ -471,6 +494,10 @@ HexStatus hex_til_mount(
   // 6. Validate TypeDesc entries
   for (uint32_t i = 0u; i < hdr.type_count; ++i) {
     const uint8_t* tp = blob + type_off + i * 12u;
+    const uint16_t kind = read_u16_le(tp + 0u);
+    if (kind >= 7u) {
+      return HEX_ERR_INVALID_ARG;
+    }
     const uint32_t name_off = read_u32_le(tp + 8u);
     if (!validate_nul_string(blob, hdr.str_pool_off, str_pool_end, name_off)) {
       return HEX_ERR_INVALID_ARG;
@@ -645,13 +672,24 @@ HexStatus hex_til_lookup_type(uint16_t tid, struct HexTypeRecord* out_rec24) {
       else if ((qualifiers & (1u << 2u)) != 0u) aux = HEX_AUX_SCALAR_ENUM;
     }
 
+    if (kind >= 7u) return HEX_ERR_INVALID_ARG;
+    uint32_t resolved_byte_size = static_cast<uint32_t>(bits) >> 3u;
+    uint16_t resolved_member_count = 0u;
+    if (kind == HEX_TYPE_KIND_STRUCT || kind == HEX_TYPE_KIND_UNION) {
+      uint32_t ext_size = 0u;
+      uint16_t ext_members = 0u;
+      if (lookup_ext_layout_size(slot, tid, &ext_size, &ext_members)) {
+        resolved_byte_size = ext_size;
+        resolved_member_count = ext_members;
+      }
+    }
     hex::mem_set(out_rec24, 0, sizeof(HexTypeRecord));
     out_rec24->type_id = hex_type_make(
         tid, 0u, (qualifiers & 1u) != 0u ? 1u : 0u, 0u, static_cast<uint8_t>(kind & 7u), aux);
     out_rec24->name_off = name_off;
-    out_rec24->byte_size = static_cast<uint32_t>(bits) >> 3u;
+    out_rec24->byte_size = resolved_byte_size;
     out_rec24->first_member_idx = 0u;
-    out_rec24->member_count = 0u;
+    out_rec24->member_count = resolved_member_count;
     out_rec24->pointee_tid = remap_tid(slot, raw_pointee);
     out_rec24->kind = static_cast<uint8_t>(kind & 0xFFu);
     out_rec24->align_log2 = 0u;
@@ -833,13 +871,24 @@ bool lookup_type_impl(TilTypeId tid, uint32_t slot_mask, HexTypeRecord* out_rec)
       else if ((qualifiers & (1u << 2u)) != 0u) aux = HEX_AUX_SCALAR_ENUM;
     }
 
+    if (kind >= 7u) return false;
+    uint32_t resolved_byte_size = static_cast<uint32_t>(bits) >> 3u;
+    uint16_t resolved_member_count = 0u;
+    if (kind == HEX_TYPE_KIND_STRUCT || kind == HEX_TYPE_KIND_UNION) {
+      uint32_t ext_size = 0u;
+      uint16_t ext_members = 0u;
+      if (lookup_ext_layout_size(slot, tid, &ext_size, &ext_members)) {
+        resolved_byte_size = ext_size;
+        resolved_member_count = ext_members;
+      }
+    }
     hex::mem_set(out_rec, 0, sizeof(HexTypeRecord));
     out_rec->type_id = hex_type_make(
         tid, 0u, (qualifiers & 1u) != 0u ? 1u : 0u, 0u, static_cast<uint8_t>(kind & 7u), aux);
     out_rec->name_off = name_off;
-    out_rec->byte_size = static_cast<uint32_t>(bits) >> 3u;
+    out_rec->byte_size = resolved_byte_size;
     out_rec->first_member_idx = 0u;
-    out_rec->member_count = 0u;
+    out_rec->member_count = resolved_member_count;
     out_rec->pointee_tid = remap_tid(slot, raw_pointee);
     out_rec->kind = static_cast<uint8_t>(kind & 0xFFu);
     out_rec->align_log2 = 0u;

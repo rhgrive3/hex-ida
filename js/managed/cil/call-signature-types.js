@@ -51,18 +51,32 @@ function consumeCustomMods(bytes, offset, code, typeDefOrRefRowCounts = null) {
 }
 
 function readCompressedSigned(bytes, offset, code) {
-  const parsed = readCompressed(bytes, offset, code);
-  const width = parsed.next - offset;
-  const u = parsed.value;
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset >= bytes.length) fail(code);
+  const b0 = bytes[offset];
+  let u, next, width;
+  if ((b0 & 0x80) === 0) {
+    u = b0; next = offset + 1; width = 1;
+  } else if ((b0 & 0xc0) === 0x80) {
+    if (offset + 1 >= bytes.length) fail(code);
+    u = ((b0 & 0x3f) << 8) | bytes[offset + 1]; next = offset + 2; width = 2;
+  } else if ((b0 & 0xe0) === 0xc0) {
+    if (offset + 3 >= bytes.length) fail(code);
+    u = ((b0 & 0x1f) * 0x1000000) + (bytes[offset + 1] << 16) + (bytes[offset + 2] << 8) + bytes[offset + 3];
+    next = offset + 4; width = 4;
+  } else {
+    fail(code);
+  }
   let value;
   if (width === 1) {
     value = (u & 1) ? ((u >> 1) | ~0x3f) : (u >> 1);
   } else if (width === 2) {
     value = (u & 1) ? ((u >> 1) | ~0x1fff) : (u >> 1);
+    if (value >= -64 && value <= 63) fail(code);
   } else {
     value = (u & 1) ? ((u >>> 1) | ~0x0fffffff) : (u >>> 1);
+    if (value >= -8192 && value <= 8191) fail(code);
   }
-  return { next: parsed.next, value };
+  return { next, value };
 }
 
 function parseArrayShape(bytes, offset, code) {
@@ -175,6 +189,7 @@ function parseType(bytes, offset, code, depth = 0, methodGenericArity = null, ty
     const ref = parseTypeDefOrRef(bytes, pos, code, typeDefOrRefRowCounts);
     pos = ref.next;
     const count = readCompressed(bytes, pos, code);
+    if (count.value < 1) fail(code);
     pos = count.next;
     const genericArgs = [];
     for (let i = 0; i < count.value; i++) {
@@ -254,6 +269,7 @@ function parseMethodSignature(bytes, offset, code, depth = 0, requireEnd = true,
   const declaresMethodGenerics = (callConvention & 0x10) !== 0;
   if (declaresMethodGenerics) {
     const generic = readCompressed(bytes, offset, code);
+    if (generic.value < 1) fail(code);
     genericParameterCount = generic.value;
     offset = generic.next;
   }
@@ -454,17 +470,20 @@ export function parseCilTypeSpecSignature(blob, typeDefOrRefRowCounts = null) {
 // signature — not only at the top level. Substituting only top-level values
 // would let a MethodSpec instantiation publish an unresolved generic as an
 // exact pointee/element identity.
-export function substituteCilMethodGeneric(value, args) {
+export function substituteCilMethodGeneric(value, args, seen = new WeakSet()) {
+  if (!value || typeof value !== 'object') return value;
+  if (seen.has(value)) fail('cil-call-signature-cyclic-reference');
+  seen.add(value);
+  try {
   if (Array.isArray(value)) {
     let changed = false;
     const mapped = value.map((entry) => {
-      const substituted = substituteCilMethodGeneric(entry, args);
+      const substituted = substituteCilMethodGeneric(entry, args, seen);
       if (substituted !== entry) changed = true;
       return substituted;
     });
     return changed ? Object.freeze(mapped) : value;
   }
-  if (!value || typeof value !== 'object') return value;
   if (value.stackType === 'method-generic') {
     const index = value.genericIndex;
     if (!Number.isSafeInteger(index) || index < 0 || index >= args.length) {
@@ -493,9 +512,12 @@ export function substituteCilMethodGeneric(value, args) {
   const out = {};
   for (const key of Object.keys(value)) {
     const entry = value[key];
-    const substituted = substituteCilMethodGeneric(entry, args);
+    const substituted = substituteCilMethodGeneric(entry, args, seen);
     if (substituted !== entry) changed = true;
     out[key] = substituted;
   }
   return changed ? Object.freeze(out) : value;
+  } finally {
+    seen.delete(value);
+  }
 }

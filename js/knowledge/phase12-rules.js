@@ -205,9 +205,22 @@ function dependencyMap(value) {
   return new Map(Object.entries(value));
 }
 
+function createRuleBudget(options = {}) {
+  if (options.budget) return options.budget;
+  const maxWork = options.maxWork ?? 10_000;
+  const maxNodes = options.maxFeatureQueries ?? 10_000;
+  const budget = createResourceBudget({ maxWork, maxNodes, signal: options.signal });
+  if (typeof maxWork === 'number' && maxWork <= 0) {
+    budget.consumeWork((budget.limits?.maxWork ?? 10_000) + 1);
+  } else if (typeof maxNodes === 'number' && maxNodes <= 0) {
+    budget.consumeNodes((budget.limits?.maxNodes ?? 10_000) + 1);
+  }
+  return budget;
+}
+
 export function evaluateCapabilityRule(rule, snapshot = {}, options = {}) {
   const compiled = compileCapabilityRule(rule, options);
-  const budget = options.budget || createResourceBudget({ maxWork: options.maxWork || 10_000, maxNodes: options.maxFeatureQueries || 10_000, signal: options.signal });
+  const budget = createRuleBudget(options);
   const completeness = snapshot.completeness || snapshot.analysisCompleteness || 'complete';
   const partialUpstream = completeness !== 'complete' || snapshot.partial === true || snapshot.unknown === true;
   const features = snapshot.features || snapshot;
@@ -220,11 +233,13 @@ export function evaluateCapabilityRule(rule, snapshot = {}, options = {}) {
   const dependencyEvidenceIds = dependencyResults.flatMap((item) => item.result?.evidenceIds || []);
   const dependencyIncomplete = missingDependencies.length > 0 || partialDependencies.length > 0;
 
-  const result = dependencyIncomplete || missingFeatures.length
-    ? { value: false, complete: false, reason: dependencyIncomplete ? 'capability-rule-dependency-incomplete' : 'capability-rule-required-feature-missing' }
-    : unsatisfiedDependencies.length
-      ? { value: false, complete: true, reason: 'capability-rule-dependency-not-supported' }
-      : evaluateExpression(compiled.expression, features, budget);
+  const result = budget.stopped
+    ? { value: false, complete: false, reason: budget.stopped?.reason || 'budget' }
+    : dependencyIncomplete || missingFeatures.length
+      ? { value: false, complete: false, reason: dependencyIncomplete ? 'capability-rule-dependency-incomplete' : 'capability-rule-required-feature-missing' }
+      : unsatisfiedDependencies.length
+        ? { value: false, complete: true, reason: 'capability-rule-dependency-not-supported' }
+        : evaluateExpression(compiled.expression, features, budget);
 
   const assumptions = list([
     ...(snapshot.assumptions || []),
@@ -272,14 +287,13 @@ export function compileCapabilityRules(rules = [], options = {}) {
 
 export function evaluateCapabilityRules(rules, snapshot, options = {}) {
   const ordered = compileCapabilityRules(rules, options);
-  const budget = options.budget || createResourceBudget({ maxWork: options.maxWork || 10_000, maxNodes: options.maxFeatureQueries || 10_000, signal: options.signal });
+  const budget = createRuleBudget(options);
   const resultsById = new Map();
   const out = [];
   for (const rule of ordered) {
     const result = evaluateCapabilityRule(rule, snapshot, { ...options, budget, dependencyResults: resultsById });
     out.push(result);
     resultsById.set(rule.id, result);
-    if (budget.stopped) break;
   }
   return Object.freeze(out);
 }

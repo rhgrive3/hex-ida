@@ -61,12 +61,30 @@ function normalizeScalar(value) {
   return { nonPrimitive: typeof value === 'bigint' ? value.toString() : String(value) };
 }
 
+function normalizeCacheValue(value, seen = new Set()) {
+  if (typeof value === 'bigint') return normalizeScalar(value);
+  if (value == null || typeof value !== 'object') return value;
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  if (Array.isArray(value)) {
+    const out = value.map((item) => normalizeCacheValue(item, seen));
+    seen.delete(value);
+    return out;
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = normalizeCacheValue(v, seen);
+  }
+  seen.delete(value);
+  return out;
+}
+
 function cacheableStringsOptions(value) {
   if (value === true) return true;
   if (!value || typeof value !== 'object') return false;
   const semantic = { ...value };
   delete semantic.signal;
-  return semantic;
+  return normalizeCacheValue(semantic);
 }
 
 function producerStringsOptions(value, onProgress, signal) {

@@ -98,6 +98,9 @@ export function integerText(v, bits = 64, signed = null) {
   const sv = BigInt.asIntN(width, n);
   if (signed === true && sv >= -9n && sv <= 99n) return sv.toString();
   if (width <= 64) {
+    if (signed === true && width === 64 && sv === -(1n << 63n)) {
+      return '(-9223372036854775807LL - 1)';
+    }
     if (signed === true && sv < 0n) return sv.toString();
     const uv = BigInt.asUintN(width, n);
     if (uv <= 99n) return uv.toString();
@@ -175,8 +178,13 @@ function moduloArithmeticExpression(n, opts, parentPrec, ptrSet, ptrMemo) {
     ? `(${arithmetic})${leftText} << ${rightText}`
     : `(${arithmetic})${leftText} ${OP_TEXT[n.op]} (${arithmetic})${rightText}`;
   const exactWidth = bits === 32 || bits === 64 || bits === 8 || bits === 16 || bits === 128;
+  let maskedRaw = raw;
+  if (!exactWidth) {
+    const maskHex = `0x${((1n << BigInt(bits)) - 1n).toString(16).toUpperCase()}${bits > 32 ? 'ULL' : 'U'}`;
+    maskedRaw = `(${raw}) & ${maskHex}`;
+  }
   const needsTruncation = !(exactWidth && arithmetic === exactUnsignedType(bits));
-  const truncated = needsTruncation ? `(${exactUnsignedType(bits)})(${raw})` : `(${raw})`;
+  const truncated = needsTruncation ? `(${exactUnsignedType(bits)})(${maskedRaw})` : `(${maskedRaw})`;
   if (n.signed === true) return wrap(`(${exactSignedType(bits)})${truncated}`, PREC.unary, parentPrec);
   return needsTruncation ? wrap(truncated, PREC.unary, parentPrec) : truncated;
 }
@@ -413,10 +421,11 @@ function printIntegerBinaryOperand(n, bits, signed, p, opts, forceCast, ptrSet, 
 }
 
 function printShiftCountOperand(right, bits, prec, opts, ptrSet, ptrMemo) {
-  if (right?.kind === 'const' && typeof right.value === 'bigint') {
+  if (right?.kind === 'const' && (typeof right.value === 'bigint' || (typeof right.value === 'number' && Number.isSafeInteger(right.value)))) {
+    const v = typeof right.value === 'bigint' ? right.value : BigInt(right.value);
     const w = BigInt(normalizedIntegerWidth(bits || 64));
-    if (right.value < 0n || right.value >= w) {
-      const norm = ((right.value % w) + w) % w;
+    if (v < 0n || v >= w) {
+      const norm = ((v % w) + w) % w;
       return norm.toString();
     }
   }
@@ -474,15 +483,36 @@ function sanitizeCallableIdent(name, fallback = 'unknown_call') {
   return clean || fallback;
 }
 
+const MAX_PRINT_EXPR_DEPTH = 128;
+
 export function printExpression(n, parentPrec = 0, opts = {}) {
   if (!n) return 'unknown';
   const ptrSet = normalizePointerVarSet(opts?.pointerVarNames);
   const ptrMemo = new Map();
-  return printExpr(n, parentPrec, opts, ptrSet, ptrMemo);
+  const state = { depth: 0, active: new Set() };
+  return printExpr(n, parentPrec, { ...(opts || {}), _printState: state }, ptrSet, ptrMemo);
 }
 
 function printExpr(n, parentPrec, opts, ptrSet, ptrMemo) {
   if (!n) return 'unknown';
+  const st = opts?._printState;
+  if (st) {
+    if (st.depth >= MAX_PRINT_EXPR_DEPTH) return '0 /* truncated */';
+    if (typeof n === 'object' && st.active.has(n)) return '0 /* cycle */';
+    st.depth++;
+    if (typeof n === 'object') st.active.add(n);
+  }
+  try {
+    return printExprInner(n, parentPrec, opts, ptrSet, ptrMemo);
+  } finally {
+    if (st) {
+      if (typeof n === 'object') st.active.delete(n);
+      st.depth--;
+    }
+  }
+}
+
+function printExprInner(n, parentPrec, opts, ptrSet, ptrMemo) {
   switch (n.kind) {
     case 'const': return integerText(n.value, n.bits, n.signed);
     case 'float-const': return floatText(n.value, n.bits);
@@ -505,7 +535,7 @@ function printExpr(n, parentPrec, opts, ptrSet, ptrMemo) {
         ? n.elemType
         : (n.isFloat
           ? (elemBits === 32 ? 'float' : 'double')
-          : (elemBits === 128 ? 'uint128' : `${n.signed === true ? 'int' : 'uint'}${elemBits}_t`));
+          : (elemBits === 128 ? (n.signed === true ? '__int128' : 'unsigned __int128') : `${n.signed === true ? 'int' : 'uint'}${elemBits}_t`));
       return `((${elemType} *)(uintptr_t)(${printExpr(n.base, 0, opts, ptrSet, ptrMemo)}))[${idxText}]`;
     }
     case 'load': return n.location?.text || n.location?.name || `memory_${String(n.location?.key || 'unknown').replace(/[^A-Za-z0-9_]/g, '_')}`;
@@ -722,6 +752,7 @@ function safeSeparatorIndexes(text, separator) {
 }
 
 function splitLong(text, width, indent) {
+  if (text.trimStart().startsWith('#')) return [text];
   if (text.length + indent.length <= width) return [text];
   const candidates = [' && ', ' || ', ', ', ' + ', ' - '];
   for (const sep of candidates) {
@@ -745,10 +776,12 @@ export function printProgram(cAst, opts = {}) {
   const mapping = [];
   for (const n of cAst?.body || []) {
     const indent = '    '.repeat(Math.max(0, n.indent || 0));
-    const text = n.text ?? '';
-    const chunks = splitLong(text, width, indent);
+    const rawLines = String(n.text ?? '').split('\n');
     const start = lines.length;
-    for (const chunk of chunks) lines.push(indent + chunk);
+    for (const rawLine of rawLines) {
+      const chunks = splitLong(rawLine, width, indent);
+      for (const chunk of chunks) lines.push(indent + chunk);
+    }
     mapping.push({ outputStartLine: start + 1, outputEndLine: lines.length, source: n.source, kind: n.kind });
   }
   return { text: lines.join('\n'), lines, mapping };

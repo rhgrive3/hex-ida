@@ -18,7 +18,7 @@ export function createRelocationBudget({ limits = {}, onLimit = null, signal = n
     maxOutput: positiveLimit(limits.maxOutput, DEFAULT_RELOCATION_BUDGET_LIMITS.maxOutput),
     maxInputBytes: positiveLimit(limits.maxInputBytes, DEFAULT_RELOCATION_BUDGET_LIMITS.maxInputBytes),
     maxOperations: positiveLimit(limits.maxOperations, DEFAULT_RELOCATION_BUDGET_LIMITS.maxOperations),
-    maxWallMs: limits.maxWallMs === undefined ? Infinity : positiveLimit(limits.maxWallMs, DEFAULT_RELOCATION_BUDGET_LIMITS.maxWallMs),
+    maxWallMs: limits.maxWallMs === undefined ? Infinity : (limits.maxWallMs === 0 ? 0 : positiveLimit(limits.maxWallMs, DEFAULT_RELOCATION_BUDGET_LIMITS.maxWallMs)),
   };
   const now = typeof limits.now === 'function' ? limits.now : Date.now;
   const started = now();

@@ -144,9 +144,6 @@ function sanitizeSegment(name) {
   if (SAFE_OPFS_SEGMENT_RE.test(raw) && !raw.startsWith(ENCODED_SEGMENT_PREFIX)) {
     return raw;
   }
-  if (raw.length <= 120 && CANONICAL_BINARY_KEY_RE.test(raw) && !raw.startsWith(ENCODED_SEGMENT_PREFIX)) {
-    return raw.replace(/\|/g, '_');
-  }
   const utf8 = TEXT_ENCODER.encode(raw);
   const b64 = toBase64Url(utf8);
   if (b64.length <= 110) {
@@ -252,13 +249,19 @@ export function decodeCheckpointSlot(slot) {
   const expectedCrc = view.getUint32(OPFS_CHECKPOINT_SLOT_SIZE - 4, true);
   if (crc32c(slot, 0, OPFS_CHECKPOINT_SLOT_SIZE - 4) !== expectedCrc) return null;
 
+  const version = view.getUint32(0x04, true);
+  if (version !== 1) return null;
   const generation = view.getUint32(0x08, true);
   const checkpointLsn = view.getUint32(0x10, true) * 0x100000000 + view.getUint32(0x0c, true);
   const metaLen = view.getUint32(0x14, true);
+  const maxMetaLen = OPFS_CHECKPOINT_SLOT_SIZE - 0x20 - 4;
+  if (metaLen > maxMetaLen) return null;
   let meta = { shardNames: [], binaryKey: '' };
-  if (metaLen > 0 && 0x20 + metaLen <= OPFS_CHECKPOINT_SLOT_SIZE - 4) {
+  if (metaLen > 0) {
     try {
-      meta = JSON.parse(TEXT_DECODER.decode(slot.subarray(0x20, 0x20 + metaLen)));
+      const parsed = JSON.parse(TEXT_DECODER.decode(slot.subarray(0x20, 0x20 + metaLen)));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      meta = parsed;
     } catch {
       return null;
     }
@@ -267,7 +270,7 @@ export function decodeCheckpointSlot(slot) {
     generation,
     checkpointLsn,
     shardNames: Array.isArray(meta.shardNames) ? meta.shardNames : [],
-    binaryKey: meta.binaryKey || '',
+    binaryKey: typeof meta.binaryKey === 'string' ? meta.binaryKey : '',
   };
 }
 
@@ -789,6 +792,9 @@ export class HexDbOpfsBackend {
       const normalized = [];
       for (let i = 0; i < ops.length; i++) {
         const item = ops[i];
+        if (!item || typeof item !== 'object') {
+          throw new TypeError(`HEXDB_BATCH_UNKNOWN_OP: ${item}`);
+        }
         const s = String(item.shard);
         const k = String(item.key);
         if (item.op === 'put' || item.op === WAL_OP_PUT) {

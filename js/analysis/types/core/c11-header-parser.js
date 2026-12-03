@@ -495,8 +495,16 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
   }
 
+  function parseAlignFromAttrText(attrText) {
+    const m = /(?:__)?aligned(?:__)?\s*\(([^)]+)\)/.exec(attrText);
+    if (!m) return 0;
+    const v = evalIntExpr(m[1], enumValueEnv, maxDepth);
+    return v !== null && Number(v) > 0 ? Number(v) : 0;
+  }
+
   function skipAttributes() {
     let isPacked = false;
+    let align = 0;
     while (pos < tokens.length) {
       const t = peek();
       if (!t) break;
@@ -505,9 +513,21 @@ export function parseLocalTypesHeader(source, options = {}) {
         if (peek()?.value === '(') {
           const attrStart = pos;
           skipBalanced('(', ')');
+          const innerToks = tokens.slice(attrStart + 1, Math.max(attrStart + 1, pos - 1));
+          const attrText = tokens.slice(attrStart, pos).map((tok) => tok.value).join('');
           if (t.value === '__attribute__') {
-            const attrText = tokens.slice(attrStart, pos).map((tok) => tok.value).join('');
             if (attrText.includes('packed')) isPacked = true;
+            const a = parseAlignFromAttrText(attrText);
+            if (a > align) align = a;
+          } else if (t.value === '_Alignas' || t.value === 'alignas') {
+            const innerExpr = innerToks.map((tok) => tok.value).join(' ').trim();
+            const v = evalIntExpr(innerExpr, enumValueEnv, maxDepth);
+            if (v !== null && Number(v) > 0) {
+              if (Number(v) > align) align = Number(v);
+            } else if (BUILTIN_PRIMITIVES.has(innerExpr)) {
+              const pa = BUILTIN_PRIMITIVES.get(innerExpr).align;
+              if (pa > align) align = pa;
+            }
           }
         }
         continue;
@@ -519,7 +539,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
       break;
     }
-    return { isPacked };
+    return { isPacked, align };
   }
 
   function panicRecover() {
@@ -558,8 +578,13 @@ export function parseLocalTypesHeader(source, options = {}) {
       name = consume().value;
     }
     skipAttributes();
+    let underlyingTypeName = null;
     if (match(':')) {
-      while (pos < tokens.length && peek()?.value !== '{' && peek()?.value !== ';') consume();
+      const utParts = [];
+      while (pos < tokens.length && peek()?.value !== '{' && peek()?.value !== ';') {
+        utParts.push(consume().value);
+      }
+      underlyingTypeName = utParts.join(' ').trim() || null;
     }
 
     if (peek()?.value === '{') {
@@ -594,7 +619,20 @@ export function parseLocalTypesHeader(source, options = {}) {
         const b = BigInt(it.value);
         return (b & (b - 1n)) === 0n;
       });
-      const def = { name: enumName, items, isBitmask, size: 4, align: 4 };
+      let enumSize = 4;
+      let enumAlign = 4;
+      let enumSigned = true;
+      let enumTilId = TIL_PRIM.I32;
+      if (underlyingTypeName) {
+        const up = BUILTIN_PRIMITIVES.get(underlyingTypeName);
+        if (up) {
+          enumSize = up.size;
+          enumAlign = up.align;
+          enumSigned = up.signed;
+          enumTilId = up.tilId;
+        }
+      }
+      const def = { name: enumName, items, isBitmask, size: enumSize, align: enumAlign, signed: enumSigned, tilId: enumTilId, underlyingType: underlyingTypeName };
       enums.set(enumName, def);
       return { kind: 'enum', name: enumName, ptrDepth: 0, isConst: false };
     }
@@ -605,12 +643,14 @@ export function parseLocalTypesHeader(source, options = {}) {
     const startTok = consume(); // 'struct' or 'union'
     const preAttr1 = skipAttributes();
     let isPacked = Boolean(preAttr1.isPacked);
+    let explicitAlign = preAttr1.align || 0;
     let name = null;
     if (peek()?.type === 'ident') {
       name = consume().value;
     }
     const preAttr2 = skipAttributes();
     if (preAttr2.isPacked) isPacked = true;
+    if (preAttr2.align > explicitAlign) explicitAlign = preAttr2.align;
 
     const targetMap = tagKind === 'union' ? unions : structs;
     if (peek()?.value === '{') {
@@ -627,7 +667,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       const structName = name || `__anon_${tagKind}_${++anonCounter}`;
       const fields = [];
       while (pos < tokens.length && peek()?.value !== '}') {
-        skipAttributes();
+        const fieldAttr = skipAttributes();
         if (peek()?.value === '}') break;
         if (peek()?.value === ';') { consume(); continue; }
         if (peek()?.value === '__hex_pragma_pack__' || peek()?.value === '__hex_pragma_pack_push__' || peek()?.value === '__hex_pragma_pack_pop__') {
@@ -661,12 +701,16 @@ export function parseLocalTypesHeader(source, options = {}) {
             const w = evalIntExpr(expr, enumValueEnv, maxDepth);
             bitWidth = w !== null ? Number(w) : 1;
           }
+          const postFieldAttr = skipAttributes();
+          const fieldAlign = Math.max(fieldAttr.align || 0, postFieldAttr.align || 0);
           fields.push({
             name: decl.name || '',
             anonymous: !decl.name,
             type: decl.type,
             arrayLen: decl.arrayLen,
             bitWidth,
+            explicitAlign: fieldAlign,
+            line: startTok?.line || 0,
           });
           if (!match(',')) break;
         }
@@ -674,24 +718,16 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
       match('}');
 
-      if (peek()?.value === '__attribute__') {
-        const start = pos;
-        consume();
-        if (peek()?.value === '(') {
-          const attrStart = pos;
-          skipBalanced('(', ')');
-          const attrText = tokens.slice(attrStart, pos).map((t) => t.value).join('');
-          if (attrText.includes('packed')) isPacked = true;
-        } else {
-          pos = start;
-        }
-      }
+      const postStructAttr = skipAttributes();
+      if (postStructAttr.isPacked) isPacked = true;
+      if (postStructAttr.align > explicitAlign) explicitAlign = postStructAttr.align;
 
       const def = {
         kind: tagKind,
         name: structName,
         fields,
         pack: isPacked ? 1 : currentPack(),
+        explicitAlign,
         layoutState: 'defined',
         size: 0,
         align: 1,
@@ -817,7 +853,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         const expr = collectExprUntil(new Set([']']));
         match(']');
         const val = evalIntExpr(expr, enumValueEnv, maxDepth);
-        const dim = val !== null && Number(val) > 0 ? Number(val) : 1;
+        const dim = val !== null && Number(val) >= 0 ? Number(val) : 1;
         arrayLen = arrayLen === null ? dim : arrayLen * dim;
       }
     }
@@ -1090,18 +1126,25 @@ export function parseLocalTypesHeader(source, options = {}) {
       return { size: abi.ptrSize, align: abi.ptrAlign };
     }
     if (typeRef.kind === 'enum') {
-      return { size: 4, align: 4 };
+      const edef = enums.get(typeRef.name);
+      return edef ? { size: edef.size, align: edef.align } : { size: 4, align: 4 };
     }
     const resolvePrimitiveForAbi = (primName) => {
       const ptrSize = abi.ptrSize ?? 8;
       const ptrAlign = abi.ptrAlign ?? ptrSize;
       const longSize = abi.longSize ?? ptrSize;
       const longAlign = abi.longAlign ?? longSize;
+      const longDoubleSize = abi.longDoubleSize ?? 8;
+      const longDoubleAlign = abi.longDoubleAlign ?? longDoubleSize;
       if (
         primName === 'long' || primName === 'long int' || primName === 'signed long'
+        || primName === 'signed long int'
         || primName === 'unsigned long' || primName === 'unsigned long int'
       ) {
         return { size: longSize, align: longAlign };
+      }
+      if (primName === 'long double') {
+        return { size: longDoubleSize, align: longDoubleAlign };
       }
       if (
         primName === 'size_t' || primName === 'ssize_t' || primName === 'ptrdiff_t'
@@ -1147,7 +1190,8 @@ export function parseLocalTypesHeader(source, options = {}) {
         return resolveTypeSizeAlign({ kind: 'union', name: typeRef.name, ptrDepth: 0 }, visiting);
       }
       if (enums.has(typeRef.name)) {
-        return { size: 4, align: 4 };
+        const edef = enums.get(typeRef.name);
+        return { size: edef.size, align: edef.align };
       }
     }
     return { size: abi.ptrSize, align: abi.ptrAlign };
@@ -1178,12 +1222,20 @@ export function parseLocalTypesHeader(source, options = {}) {
 
     for (const f of def.fields) {
       const { size: elemSize, align: rawAlign } = resolveTypeSizeAlign(f.type, visiting);
-      const effAlign = Math.max(1, Math.min(rawAlign, packLimit));
+      const baseAlign = Math.max(1, Math.min(rawAlign, packLimit));
+      const effAlign = Math.max(baseAlign, f.explicitAlign || 0);
       maxAlign = Math.max(maxAlign, effAlign);
 
       if (f.bitWidth !== null && f.bitWidth !== undefined) {
         const unitSize = Math.max(1, elemSize || 4);
         const unitBits = unitSize * 8;
+        if (f.bitWidth < 0 || f.bitWidth > unitBits) {
+          diagnostics.push({
+            line: f.line || 0,
+            message: `Invalid bitfield width ${f.bitWidth} for '${f.name || '<anon>'}' (type width ${unitBits} bits)`,
+          });
+          continue;
+        }
         if (f.bitWidth === 0) {
           bfActive = false;
           offset = alignUp(offset, effAlign);
@@ -1256,8 +1308,9 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
 
     const totalRaw = def.kind === 'union' ? maxUnionSize : offset;
-    def.align = maxAlign;
-    def.size = alignUp(totalRaw, maxAlign);
+    const finalAlign = Math.max(maxAlign, def.explicitAlign || 1);
+    def.align = finalAlign;
+    def.size = alignUp(totalRaw, finalAlign);
     def.members = members;
     resolvedLayoutCache.set(key, true);
     } finally {
@@ -1313,7 +1366,8 @@ export function compileParsedHeaderToIr(parsed, {
   for (const [name, s] of parsed.structs.entries()) {
     allocTid(name, {
       kind: HEX_KIND.STRUCT,
-      bits: Math.min(255, (s.size || 0) * 8),
+      bits: (s.size || 0) * 8 <= 255 ? (s.size || 0) * 8 : 0,
+      byteSize: s.size || 0,
       qualifiers: 0,
       pointeeTid: 0,
     });
@@ -1321,17 +1375,21 @@ export function compileParsedHeaderToIr(parsed, {
   for (const [name, u] of parsed.unions.entries()) {
     allocTid(name, {
       kind: HEX_KIND.UNION,
-      bits: Math.min(255, (u.size || 0) * 8),
+      bits: (u.size || 0) * 8 <= 255 ? (u.size || 0) * 8 : 0,
+      byteSize: u.size || 0,
       qualifiers: 0,
       pointeeTid: 0,
     });
   }
   for (const [name, e] of parsed.enums.entries()) {
+    const eSize = e.size || 4;
+    const eSigned = e.signed !== undefined ? e.signed : true;
+    const eTilId = e.tilId || (eSize === 8 ? (eSigned ? TIL_PRIM.I64 : TIL_PRIM.U64) : TIL_PRIM.I32);
     const tid = allocTid(name, {
       kind: HEX_KIND.SCALAR,
-      bits: 32,
-      qualifiers: TYPE_QUAL.SIGNED | (e.isBitmask ? TYPE_QUAL.BITMASK : TYPE_QUAL.ENUM),
-      pointeeTid: TIL_PRIM.I32,
+      bits: Math.min(255, eSize * 8),
+      qualifiers: (eSigned ? TYPE_QUAL.SIGNED : 0) | (e.isBitmask ? TYPE_QUAL.BITMASK : TYPE_QUAL.ENUM),
+      pointeeTid: eTilId,
     });
     enumDefs.push({ tid, name, isBitmask: e.isBitmask, items: e.items });
   }

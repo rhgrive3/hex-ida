@@ -159,7 +159,7 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
 
   function labelTarget(frame, effect, field = 'targetOffset') {
     if (frame.kind === 'loop') { effect[field] = frame.bodyOffset; return; }
-    if (frame.kind === 'function') { effect[field] = null; effect.targetKind = 'function-exit'; return; }
+    if (frame.kind === 'function') { effect.targetKind = 'function-exit'; frame.pendingBranches.push({ effect, field }); return; }
     frame.pendingBranches.push({ effect, field });
   }
 
@@ -230,7 +230,7 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         if (!frame) fail('wasm-unmatched-end');
         if (frame.kind === 'if' && !frame.elseSeen && !sameTypes(frame.params, frame.results)) fail('wasm-invalid-if-without-else-type');
         if (frame.polymorphic ? currentStackHeight > frame.stackHeight + frame.results.length : currentStackHeight !== frame.stackHeight + frame.results.length) fail('wasm-invalid-block-result-stack');
-        const continuation = pos;
+        const continuation = frame.kind === 'function' ? opOffset : pos;
         frame.endOffset = opOffset;
         frame.continuationOffset = continuation;
         for (const pending of frame.pendingBranches) pending.effect[pending.field] = continuation;
@@ -258,11 +258,6 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         if (opcode === 0x0d) { consumedValues.push({ id: 'cond', bits: 32 }); consume(1); }
         const labelTypes = targetFrame.kind === 'loop' ? targetFrame.params : targetFrame.results;
         if (labelTypes.length) {
-          preChargedValues += labelTypes.length;
-          budget.chargeValues(labelTypes.length);
-          for (let i = labelTypes.length - 1; i >= 0; i--) {
-            consumedValues.push({ id: `branch_${i}`, bits: typeBits(labelTypes[i]), type: labelTypes[i] });
-          }
           consume(labelTypes.length, 'wasm-stack-underflow-branch');
           if (opcode === 0x0d) produce(labelTypes.length);
         }
@@ -412,10 +407,15 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         else { mnemonic = 'global.set'; if (!globals[r.value].mutable) fail('wasm-write-immutable-global'); consumedValues.push({ id: 'value', bits: typeBits(t), type: t }); consume(1); locationWrites.push({ kind: 'global', index: r.value, bits: typeBits(t), type: t }); }
         break;
       }
-      case 0x28: case 0x29: case 0x2a: case 0x2b: case 0x2c: case 0x2d: case 0x2e: case 0x2f: {
+      case 0x28: case 0x29: case 0x2a: case 0x2b: case 0x2c: case 0x2d: case 0x2e: case 0x2f:
+      case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: {
         const memarg = decodeWasmMemarg(bytecode, pos); pos = memarg.nextOffset;
         const memory = validateWasmMemoryInstruction(memoryContext, opcode, memarg.align, memarg.memoryIndex);
-        const bits = (opcode === 0x29 || opcode === 0x2b) ? 64 : 32; const byteWidth = opcode === 0x2c || opcode === 0x2d ? 1 : opcode === 0x2e || opcode === 0x2f ? 2 : bits / 8;
+        const bits = (opcode === 0x29 || opcode === 0x2b || (opcode >= 0x30 && opcode <= 0x35)) ? 64 : 32;
+        const byteWidth = (opcode === 0x2c || opcode === 0x2d || opcode === 0x30 || opcode === 0x31) ? 1
+          : (opcode === 0x2e || opcode === 0x2f || opcode === 0x32 || opcode === 0x33) ? 2
+          : (opcode === 0x34 || opcode === 0x35) ? 4
+          : bits / 8;
         mnemonic = opcode === 0x28 ? 'i32.load' : opcode === 0x29 ? 'i64.load' : opcode === 0x2a ? 'f32.load' : opcode === 0x2b ? 'f64.load' : 'load';
         const resultType = opcode === 0x2a ? { kind: 'float', widthBits: 32, format: 'binary32' } : opcode === 0x2b ? { kind: 'float', widthBits: 64, format: 'binary64' } : null;
         consumedValues.push({ id: 'addr', bits: 32 }); consume(1); producedValues.push(resultType ? { bits, type: resultType } : { bits }); produce(1); memoryEffects.push({ space: 'linear-memory', memoryIndex: memory.memoryIndex, byteWidth, offset: memarg.offset, align: memarg.align, isWrite: false });
@@ -434,7 +434,28 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
       }
       case 0x41: { const r = decodeSleb128(bytecode, pos); pos = r.nextOffset; mnemonic = 'i32.const'; producedValues.push({ bits: 32, constant: r.value }); produce(1); break; }
       case 0x42: { const r = decodeSleb128_64(bytecode, pos); pos = r.nextOffset; mnemonic = 'i64.const'; producedValues.push({ bits: 64, constant: r.value }); produce(1); break; }
-      case 0x45: case 0x46: case 0x47: case 0x48: case 0x49: case 0x4a: case 0x4b: case 0x4c: case 0x4d: {
+      case 0x45: case 0x50: {
+        const opBits = opcode === 0x50 ? 64 : 32;
+        const zeroId = createVMOperationId(methodId, opOffset, opSeq);
+        opSeq++;
+        const zeroOrigin = createOriginSet({ operationIds: [zeroId], byteRanges: [{ start: instructionBase + opOffset, end: instructionBase + pos }] });
+        drafts.push({
+          frontendId: 'wasm', frontendSemanticVersion: '1.0.0', profileId: wasmModule.vmSpecEdition, methodId,
+          operationId: zeroId, bytecodeOffset: opOffset, opcode: opcode === 0x50 ? 0x42 : 0x41,
+          mnemonic: opcode === 0x50 ? 'i64.const' : 'i32.const',
+          consumedValues: [], producedValues: [{ bits: opBits, constant: opcode === 0x50 ? 0n : 0 }],
+          locationReads: [], locationWrites: [], memoryEffects: [], callEffects: [], controlEffects: [], possibleExceptions: [],
+          origin: zeroOrigin, completeness: 'exact', unknownEffects: [], compare: null,
+        });
+        mnemonic = opcode === 0x50 ? 'i64.eqz' : 'i32.eqz';
+        compare = { predicate: 'eq', signedness: null, operandBits: opBits, arity: 2 };
+        consumedValues.push({ id: 'rhs', bits: opBits }, { id: 'lhs', bits: opBits });
+        consume(1);
+        producedValues.push({ bits: 32 });
+        produce(1);
+        break;
+      }
+      case 0x46: case 0x47: case 0x48: case 0x49: case 0x4a: case 0x4b: case 0x4c: case 0x4d: {
         const cmp = I32_COMPARE_OPS.get(opcode); if (!cmp) fail('wasm-compare-descriptor-missing');
         mnemonic = cmp.mnemonic; compare = { predicate:cmp.predicate, signedness:cmp.signedness, operandBits:32, arity:cmp.arity };
         for (let i=0;i<cmp.arity;i++) consumedValues.push({ id:`arg_${i}`, bits:32 }); consume(cmp.arity); producedValues.push({bits:32}); produce(1); break;

@@ -110,10 +110,20 @@ constexpr bool transfer_is_load(uint32_t w) {
 }
 
 constexpr bool is_add_sub_imm(uint32_t w) { return masked(w, 0x1f800000U) == 0x11000000U; }
-constexpr bool is_add_sub_shifted(uint32_t w) { return masked(w, 0x1f200000U) == 0x0b000000U; }
-constexpr bool is_add_sub_extended(uint32_t w) { return masked(w, 0x1f200000U) == 0x0b200000U; }
+constexpr bool is_add_sub_shifted(uint32_t w) {
+  if (masked(w, 0x1f200000U) != 0x0b000000U) return false;
+  if (((w >> 22) & 3U) == 3U) return false;
+  return (((w >> 31) & 1U) != 0U) || (((w >> 10) & 0x3fU) < 32U);
+}
+constexpr bool is_add_sub_extended(uint32_t w) {
+  if (masked(w, 0x1f200000U) != 0x0b200000U) return false;
+  return ((w >> 22) & 3U) == 0U && ((w >> 10) & 7U) <= 4U;
+}
 constexpr bool is_logic_imm(uint32_t w) { return masked(w, 0x1f800000U) == 0x12000000U; }
-constexpr bool is_logic_shifted(uint32_t w) { return masked(w, 0x1f000000U) == 0x0a000000U; }
+constexpr bool is_logic_shifted(uint32_t w) {
+  if (masked(w, 0x1f000000U) != 0x0a000000U) return false;
+  return (((w >> 31) & 1U) != 0U) || (((w >> 10) & 0x3fU) < 32U);
+}
 constexpr bool is_move_wide(uint32_t w) {
   if (masked(w, 0x1f800000U) != 0x12800000U) return false;
   const uint32_t opc = (w >> 29) & 3U;
@@ -184,7 +194,7 @@ constexpr bool is_simd(uint32_t w) {
 
 constexpr bool is_nop(uint32_t w) {
   if (w == 0xd503201fU) return true;
-  if (masked(w, 0xffffff1fU) == 0xd503241fU) return true;
+  if (masked(w, 0xffffff3fU) == 0xd503241fU) return true;
   if (masked(w, 0xfffff01fU) == 0xd503201fU) return true;
   if (w == 0xd503233fU || w == 0xd503237fU) return true;
   if (w == 0xd50323bfU || w == 0xd50323ffU) return true;
@@ -436,7 +446,8 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
   if (w == 0xd503237fU) { mn.append("pacibsp"); return; }
   if (w == 0xd50323bfU) { mn.append("autiasp"); return; }
   if (w == 0xd50323ffU) { mn.append("autibsp"); return; }
-  if (masked(w, 0xffffff1fU) == 0xd503241fU) {
+  if (w == 0xd50324ffU) { mn.append("pacm"); return; }
+  if (masked(w, 0xffffff3fU) == 0xd503241fU) {
     mn.append("bti");
     const uint32_t targets = (w >> 6) & 3U;
     if (targets == 1U) ops.append("c");
@@ -459,7 +470,7 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
     ops.append_imm_hex((w >> 5) & 0xffffU);
     return;
   }
-  if (masked(w, 0xffff0000U) == 0x00000000U && w != 0U) {
+  if (masked(w, 0xffff0000U) == 0x00000000U) {
     mn.append("udf");
     ops.append_imm_hex(w & 0xffffU);
     return;
@@ -714,6 +725,94 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
   // Memory load/store (pair & scalar/SIMD immediate)
   if (d.has_memory && !d.memory.atomic) {
     const HexArm64MemAccess& m = d.memory;
+    if (is_ldraa_ldrab(w)) {
+      const bool key_b = ((w >> 23) & 1U) != 0U;
+      mn.append(key_b ? "ldrab" : "ldraa");
+      ops.append_gp_reg(m.reg, true, false);
+      ops.append(", ");
+      format_mem_bracket(ops, m.base, m.mode, m.has_disp != 0U, m.disp);
+      return;
+    }
+    if (is_neon_struct_ldst(w)) {
+      const bool is_load = ((w >> 22) & 1U) != 0U;
+      const bool is_post = ((w >> 23) & 1U) != 0U;
+      const bool is_q = ((w >> 30) & 1U) != 0U;
+      const bool is_single = ((w >> 24) & 1U) != 0U;
+      uint32_t struct_n = 1U;
+      uint32_t reg_count = 1U;
+      bool is_rep = false;
+      static constexpr const char* kArr64[4] = {"8b", "4h", "2s", "1d"};
+      static constexpr const char* kArr128[4] = {"16b", "8h", "4s", "2d"};
+      const uint32_t sz_code = (w >> 10) & 3U;
+      const char* single_elem = nullptr;
+      uint32_t single_lane = 0U;
+      if (is_single) {
+        const uint32_t r_bit = (w >> 21) & 1U;
+        const uint32_t op3 = (w >> 13) & 7U;
+        const uint32_t scale_grp = op3 >> 1U;
+        struct_n = (((op3 & 1U) << 1U) | r_bit) + 1U;
+        reg_count = struct_n;
+        is_rep = (scale_grp == 3U);
+        if (!is_rep) {
+          const uint32_t q_bit = is_q ? 1U : 0U;
+          const uint32_t s_bit = (w >> 12) & 1U;
+          if (scale_grp == 0U) {
+            single_elem = "b";
+            single_lane = (q_bit << 3U) | (s_bit << 2U) | sz_code;
+          } else if (scale_grp == 1U) {
+            single_elem = "h";
+            single_lane = (q_bit << 2U) | (s_bit << 1U) | (sz_code >> 1U);
+          } else if ((sz_code & 1U) == 0U) {
+            single_elem = "s";
+            single_lane = (q_bit << 1U) | s_bit;
+          } else {
+            single_elem = "d";
+            single_lane = q_bit;
+          }
+        }
+      } else {
+        const uint32_t op4 = (w >> 12) & 0xfU;
+        switch (op4) {
+          case 0x0U: struct_n = 4U; reg_count = 4U; break;
+          case 0x2U: struct_n = 1U; reg_count = 4U; break;
+          case 0x4U: struct_n = 3U; reg_count = 3U; break;
+          case 0x6U: struct_n = 1U; reg_count = 3U; break;
+          case 0x7U: struct_n = 1U; reg_count = 1U; break;
+          case 0x8U: struct_n = 2U; reg_count = 2U; break;
+          case 0xAU: struct_n = 1U; reg_count = 2U; break;
+          default: struct_n = 1U; reg_count = 1U; break;
+        }
+      }
+      mn.append(is_load ? "ld" : "st");
+      mn.append_u64_dec(struct_n);
+      if (is_rep) mn.append("r");
+      ops.append("{");
+      for (uint32_t i = 0; i < reg_count; ++i) {
+        if (i > 0) ops.append(", ");
+        ops.append("v");
+        ops.append_u64_dec((m.reg + i) & 31U);
+        ops.append(".");
+        ops.append(single_elem != nullptr ? single_elem : (is_q ? kArr128[sz_code] : kArr64[sz_code]));
+      }
+      ops.append("}");
+      if (single_elem != nullptr) {
+        ops.append("[");
+        ops.append_u64_dec(single_lane);
+        ops.append("]");
+      }
+      ops.append(", [");
+      ops.append_gp_reg(m.base, true, true);
+      ops.append("]");
+      if (is_post) {
+        ops.append(", ");
+        if (m.indexed) {
+          ops.append_gp_reg(m.reg2, true, false);
+        } else {
+          ops.append_imm_hex(m.size);
+        }
+      }
+      return;
+    }
     if (m.pair) {
       if (m.tag) {
         mn.append("stgp");
@@ -837,6 +936,8 @@ int32_t hex_arm64_is_pac_word(uint32_t w) {
   if (masked(w, 0xffffff1fU) == 0xd503231fU) return 1;
   //    PACIA1716/PACIB1716/AUTIA1716/AUTIB1716 (CRm=1, op2=0,2,4,6)
   if (masked(w, 0xffffff3fU) == 0xd503211fU) return 1;
+  //    PACM (CRm=4, op2=7, FEAT_PAuth_LR)
+  if (w == 0xd50324ffU) return 1;
   //    XPACLRI (CRm=0, op2=7)
   if (w == 0xd50320ffU) return 1;
   // 4. Authenticated branches & returns:
@@ -1521,7 +1622,6 @@ int32_t hex_arm64_compare_immediate(uint32_t w, int64_t* out_imm) {
 }
 
 uint8_t hex_arm64_classify_word(uint32_t w) {
-  if (w == 0U) return HEX_ARM64_KIND_OTHER;
   switch ((w >> 25) & 0xfU) {
     case 0:
       return masked(w, 0xffff0000U) == 0x00000000U ? HEX_ARM64_KIND_TRAP : HEX_ARM64_KIND_OTHER;
@@ -1641,7 +1741,7 @@ uint8_t hex_arm64_is_sub_sp(uint32_t w) {
 uint8_t hex_arm64_looks_like_prologue(uint32_t w) {
   return (hex_arm64_is_stp_to_sp(w) != 0U ||
           hex_arm64_is_sub_sp(w) != 0U ||
-          masked(w, 0xffffff1fU) == 0xd503241fU ||
+          masked(w, 0xffffff3fU) == 0xd503241fU ||
           w == 0xd503233fU ||
           w == 0xd503237fU)
              ? 1U

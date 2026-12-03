@@ -21,7 +21,7 @@ function fixedLength(opcode) {
     opcode === 0xa9 || opcode === 0xbc
   ) return 2;
 
-  if (opcode <= 0xca || opcode === 0xfe || opcode === 0xff) return 1;
+  if (opcode < 0xca) return 1;
   return null;
 }
 

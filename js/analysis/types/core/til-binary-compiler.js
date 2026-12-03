@@ -214,6 +214,9 @@ export function compileTil1(ir) {
   selEntries.sort((a, b) => compareHash64(a.hi, a.lo, b.hi, b.lo));
 
   // Bucket Dir (257 x u16)
+  if (hashEntries.length > 0xFFFF) {
+    throw new RangeError(`compileTil1: entry count (${hashEntries.length}) exceeds uint16 bucket directory limit (65535)`);
+  }
   const buckets = new Uint16Array(257);
   let cursor = 0;
   for (let b = 0; b < 256; b++) {
@@ -225,10 +228,28 @@ export function compileTil1(ir) {
   buckets[256] = hashEntries.length;
 
   // ExtChunk entries
+  const parseEnumBigInt = (raw) => {
+    if (raw === undefined || raw === null) return 0n;
+    if (typeof raw === 'bigint') return raw;
+    if (typeof raw === 'number') {
+      if (!Number.isFinite(raw) || !Number.isInteger(raw)) {
+        throw new RangeError(`compileTil1: non-integer enum value '${raw}'`);
+      }
+      return BigInt(raw);
+    }
+    if (typeof raw === 'string') {
+      const s = raw.trim();
+      if (!/^[+-]?(?:0x[0-9a-fA-F]+|\d+)$/.test(s)) {
+        throw new RangeError(`compileTil1: non-integer enum value '${raw}'`);
+      }
+      return BigInt(s);
+    }
+    throw new TypeError(`compileTil1: invalid enum value type '${typeof raw}'`);
+  };
   const compiledEnums = enums.map((e) => ({
     tid: (e.tid ?? 0) & 0xFFFF,
     items: (e.items || []).map((item) => ({
-      value: BigInt(item.value ?? 0),
+      value: parseEnumBigInt(item.value),
       nameOff: strPool.intern(item.name || ''),
     })),
   }));
@@ -708,8 +729,20 @@ export class Til1View {
       const rawTid = this.view.getUint16(p + 6, true);
       const nameOff = this.view.getUint32(p + 8, true);
       const name = this.readString(nameOff);
-      const localTid = rawTid !== 0 ? rawTid : (this.header.isCore ? TIL_NS.CORE_MIN + i : TIL_NS.PACK_MIN + i);
-      const tid = this.remapTid(localTid);
+      let localTid;
+      let tid;
+      if (rawTid === 0) {
+        localTid = this.header.isCore ? TIL_NS.CORE_MIN + i : TIL_NS.PACK_MIN + i;
+        if (this.tidCap > 0 && i >= this.tidCap) {
+          tid = TIL_TYPE_INVALID;
+        } else {
+          const cand = this.tidBase + i;
+          tid = cand >= TIL_TYPE_INVALID ? TIL_TYPE_INVALID : (cand & 0xFFFF);
+        }
+      } else {
+        localTid = rawTid;
+        tid = this.remapTid(rawTid);
+      }
       const pointeeTid = this.remapTid(rawPointee);
       const desc = { tid, localTid, name, kind, bits, qualifiers, pointeeTid };
       if (tid !== TIL_TYPE_INVALID) {
@@ -863,7 +896,8 @@ export class Til1View {
         const hi = BigInt(this.view.getUint32(ip + 4, true));
         const signedVal = BigInt.asIntN(64, (hi << 32n) | lo);
         const nameOff = this.view.getUint32(ip + 8, true);
-        items.push({ name: this.readString(nameOff), value: Number(signedVal) });
+        const jsVal = signedVal >= BigInt(Number.MIN_SAFE_INTEGER) && signedVal <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(signedVal) : signedVal;
+        items.push({ name: this.readString(nameOff), value: jsVal });
       }
       const desc = this.typesByTid.get(tid);
       enums.push({ tid, name: desc ? desc.name : '', items });

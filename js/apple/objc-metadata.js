@@ -162,8 +162,10 @@ async function cstring(get, addr) {
   const key = typeof addr === 'bigint' ? addr.toString() : String(addr);
   if (ctx.strings.has(key)) return ctx.strings.get(key);
   const text = await decodeCString(get, addr);
-  if (typeof text === 'string') ctx.budget.chargeStringBytes(text.length);
-  ctx.strings.set(key, text);
+  if (typeof text === 'string') {
+    ctx.budget.chargeStringBytes(text.length);
+    ctx.strings.set(key, text);
+  }
   return text;
 }
 
@@ -215,6 +217,7 @@ async function methodList(get, listAddr, owner, classMethod, source, opts = {}) 
       if (opts?.signal?.aborted) break;
       if (ctx?.budget.exhausted) { budgetExhausted = true; break; }
     }
+    if (ctx && !ctx.budget.chargeRecords(1)) { budgetExhausted = true; break; }
     const at = listAddr + 8n + BigInt(i * stride);
     const b = await get(at, entryWidth);
     if (!b || b.length < entryWidth) { unreadableEntries++; break; }
@@ -277,7 +280,6 @@ async function methodList(get, listAddr, owner, classMethod, source, opts = {}) 
     // #8691 — reserve retained output before allocating the per-record object so a
     // sub-cap list cannot amplify the parse-wide ceiling; the derived display name
     // is interned so shared selector/owner combinations do not re-materialize.
-    if (ctx && !ctx.budget.chargeRecords(1)) { budgetExhausted = true; break; }
     const displayName = internObjcName(ctx, owner ? `${classMethod ? '+' : '-'}[${owner} ${sel}]` : sel);
     items.push({ sel, selector: sel, types, addr: imp, imp, className: owner || null, classMethod: !!classMethod, source, kind: classMethod ? '+' : '-', name: displayName, implementationProven, implementationValidationReason });
   }
@@ -359,6 +361,8 @@ async function protocolRefs(get, listAddr, opts = {}) {
 
 async function parseProtocol(get, address, opts = {}) {
   if (opts?.signal?.aborted) return null;
+  const ctx = extendedObjcContext(get);
+  if (ctx && (ctx.budget.exhausted || !ctx.budget.chargeRecords(1))) return null;
   const L = protocolLayout(pointerBytesOf(get));
   const b = await get(address, L.prefixReadBytes, true); if (!b || b.length < L.prefixRequiredBytes) return null;
   const sizeLayout = await get(address + BigInt(L.sizeField), 8, true);
@@ -508,6 +512,8 @@ function buildBindingAtFromImports(imports) {
 
 async function parseCategory(get, address, classByAddress, opts = {}) {
   if (opts?.signal?.aborted) return null;
+  const ctx = extendedObjcContext(get);
+  if (ctx && (ctx.budget.exhausted || !ctx.budget.chargeRecords(1))) return null;
   const L = categoryLayout(pointerBytesOf(get));
   const b = await get(address, L.readBytes, true); if (!b || b.length < L.requiredBytes) return null;
   const invalidFieldList = () => ({ items: [], completeness: { ...emptyListCompleteness(true), invalidEntries: 1, complete: false } });

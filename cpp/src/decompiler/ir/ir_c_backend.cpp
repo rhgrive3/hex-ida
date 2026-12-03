@@ -243,29 +243,39 @@ struct LoweringCtx {
       return builder->make_const_int(truth ? 1ULL : 0ULL, CType::bool_t(), false, false, addr, blk);
     }
 
+    const uint8_t cmp_w = (fc.width == 8u || fc.width == 16u || fc.width == 32u || fc.width == 64u)
+                              ? fc.width
+                              : 64u;
     CExpr* lhs = build_val_expr(fc.lhs, depth + 1u);
-    CExpr* rhs = (fc.rhs != kNoVal)
+    CExpr* rhs = (fc.rhs_is_zero == 0u && fc.rhs != kNoVal)
                      ? build_val_expr(fc.rhs, depth + 1u)
-                     : builder->make_const_int(0ULL, CType::i(fc.width ? fc.width : 64u),
+                     : builder->make_const_int(0ULL, fc.is_signed ? CType::i(cmp_w) : CType::u(cmp_w),
                                                fc.is_signed != 0u, false, addr, blk);
     CExpr* zero = builder->make_const_int(0ULL,
-                                          fc.is_signed ? CType::i(fc.width ? fc.width : 64u)
-                                                       : CType::u(fc.width ? fc.width : 64u),
+                                          fc.is_signed ? CType::i(cmp_w) : CType::u(cmp_w),
                                           fc.is_signed != 0u, false, addr, blk);
-    const CType arith_ty = fc.is_signed ? CType::i(fc.width ? fc.width : 64u)
-                                        : CType::u(fc.width ? fc.width : 64u);
+    const CType arith_ty = fc.is_signed ? CType::i(cmp_w) : CType::u(cmp_w);
+    auto cast_cmp_operands = [&](bool signed_cmp) {
+      const CType cty = signed_cmp ? CType::i(cmp_w) : CType::u(cmp_w);
+      if (lhs && lhs->kind != CEXPR_CONST_INT) {
+        lhs = builder->make_cast(cty, lhs, addr, blk);
+      }
+      if (rhs && rhs->kind != CEXPR_CONST_INT) {
+        rhs = builder->make_cast(cty, rhs, addr, blk);
+      }
+    };
 
     switch (fc.op) {
       case CMP_EQ: return builder->make_compare(CCMP_EQ, lhs, rhs, addr, blk);
       case CMP_NE: return builder->make_compare(CCMP_NE, lhs, rhs, addr, blk);
-      case CMP_ULT:
-      case CMP_SLT: return builder->make_compare(CCMP_LT, lhs, rhs, addr, blk);
-      case CMP_ULE:
-      case CMP_SLE: return builder->make_compare(CCMP_LE, lhs, rhs, addr, blk);
-      case CMP_UGT:
-      case CMP_SGT: return builder->make_compare(CCMP_GT, lhs, rhs, addr, blk);
-      case CMP_UGE:
-      case CMP_SGE: return builder->make_compare(CCMP_GE, lhs, rhs, addr, blk);
+      case CMP_ULT: cast_cmp_operands(false); return builder->make_compare(CCMP_LT, lhs, rhs, addr, blk);
+      case CMP_SLT: cast_cmp_operands(true);  return builder->make_compare(CCMP_LT, lhs, rhs, addr, blk);
+      case CMP_ULE: cast_cmp_operands(false); return builder->make_compare(CCMP_LE, lhs, rhs, addr, blk);
+      case CMP_SLE: cast_cmp_operands(true);  return builder->make_compare(CCMP_LE, lhs, rhs, addr, blk);
+      case CMP_UGT: cast_cmp_operands(false); return builder->make_compare(CCMP_GT, lhs, rhs, addr, blk);
+      case CMP_SGT: cast_cmp_operands(true);  return builder->make_compare(CCMP_GT, lhs, rhs, addr, blk);
+      case CMP_UGE: cast_cmp_operands(false); return builder->make_compare(CCMP_GE, lhs, rhs, addr, blk);
+      case CMP_SGE: cast_cmp_operands(true);  return builder->make_compare(CCMP_GE, lhs, rhs, addr, blk);
 
       case CMP_TST_EQ_ZERO:
         return builder->make_compare(CCMP_EQ, builder->make_binary(CBIN_BIT_AND, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
@@ -312,7 +322,30 @@ struct LoweringCtx {
       if (pa.kind == PTR_EXPR_ARRAY_INDEX && pa.base_val != kNoVal && pa.index_val != kNoVal) {
         CExpr* base = build_val_expr(pa.base_val, depth + 1u);
         CExpr* idx = build_val_expr(pa.index_val, depth + 1u);
-        return builder->make_index(base, idx, elem_ty, pc, blk);
+        const bool base_is_ptr = base && (base->type.kind == CTYPE_PTR || base->type.ptr_depth > 0u);
+        const bool exact_scale = (pa.scale == 0u || pa.scale == static_cast<uint32_t>(mem_bytes));
+        const IrVarNameEntry* base_ve = name_table ? name_table->find_var_by_inst(pa.base_val) : nullptr;
+        const bool user_named_exact =
+            (!base_is_ptr && exact_scale && base_ve != nullptr && base_ve->renamed_by_user != 0u);
+        const bool scale_matches =
+            user_named_exact ||
+            (base_is_ptr && base->type.ptr_depth == 1u && base->type.kind != CTYPE_VOID &&
+             base->type.width_bits == elem_ty.width_bits && exact_scale);
+        if (scale_matches) {
+          return builder->make_index(base, idx, elem_ty, pc, blk);
+        }
+        const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
+        CExpr* base_uptr = builder->make_cast(uptr_ty, base, pc, blk);
+        CExpr* off = idx;
+        if (pa.scale > 1u) {
+          off = builder->make_binary(
+              CBIN_MUL, idx,
+              builder->make_const_int(pa.scale, CType::u(64u), false, false, pc, blk),
+              CType::u(64u), pc, blk);
+        }
+        CExpr* addr_expr = builder->make_binary(CBIN_ADD, base_uptr, off, uptr_ty, pc, blk);
+        CExpr* typed_ptr = builder->make_cast(CType::ptr_to(elem_ty), addr_expr, pc, blk);
+        return builder->make_deref(typed_ptr, elem_ty, pc, blk);
       }
       if (pa.kind == PTR_EXPR_STRUCT_FIELD && pa.base_val != kNoVal && pa.field_offset >= 0LL) {
         CExpr* base = build_val_expr(pa.base_val, depth + 1u);
@@ -345,6 +378,12 @@ struct LoweringCtx {
       }
     }
     CExpr* ptr = build_val_expr(addr_val, depth + 1u);
+    const bool ptr_is_ptr = ptr && (ptr->type.kind == CTYPE_PTR || ptr->type.ptr_depth > 0u);
+    if (!ptr_is_ptr) {
+      const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
+      ptr = builder->make_cast(CType::ptr_to(elem_ty),
+                               builder->make_cast(uptr_ty, ptr, pc, blk), pc, blk);
+    }
     return builder->make_deref(ptr, elem_ty, pc, blk);
   }
 
@@ -474,7 +513,7 @@ struct LoweringCtx {
 
       case OP_CONST: {
         const bool is_s = (ins.is_signed_hint != 0u);
-        const bool prefer_hex = (ins.imm >= 0x1000ULL);
+        const bool prefer_hex = !is_s && (ins.imm >= 0x1000ULL);
         return builder->make_const_int(ins.imm, ty, is_s, prefer_hex, pc, blk);
       }
 
@@ -502,9 +541,18 @@ struct LoweringCtx {
         return builder->make_binary(CBIN_MUL, build_val_expr(ins.src0, depth + 1u),
                                     build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
       case OP_UDIV:
-      case OP_SDIV:
         return builder->make_binary(CBIN_DIV, build_val_expr(ins.src0, depth + 1u),
                                     build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_SDIV: {
+        const uint8_t bits =
+            (ins.width == 8u || ins.width == 16u || ins.width == 32u || ins.width == 64u)
+                ? ins.width
+                : 64u;
+        const CType sty = CType::i(bits);
+        CExpr* lhs = builder->make_cast(sty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+        CExpr* rhs = builder->make_cast(sty, build_val_expr(ins.src1, depth + 1u), pc, blk);
+        return builder->make_binary(CBIN_DIV, lhs, rhs, sty, pc, blk);
+      }
       case OP_AND:
         return builder->make_binary(CBIN_BIT_AND, build_val_expr(ins.src0, depth + 1u),
                                     build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
@@ -517,10 +565,26 @@ struct LoweringCtx {
       case OP_SHL:
         return builder->make_binary(CBIN_SHL, build_val_expr(ins.src0, depth + 1u),
                                     build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
-      case OP_LSR:
-      case OP_ASR:
-        return builder->make_binary(CBIN_SHR, build_val_expr(ins.src0, depth + 1u),
-                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_LSR: {
+        const uint8_t bits =
+            (ins.width == 8u || ins.width == 16u || ins.width == 32u || ins.width == 64u)
+                ? ins.width
+                : 64u;
+        const CType uty = CType::u(bits);
+        CExpr* lhs = builder->make_cast(uty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+        CExpr* rhs = build_val_expr(ins.src1, depth + 1u);
+        return builder->make_binary(CBIN_SHR, lhs, rhs, uty, pc, blk);
+      }
+      case OP_ASR: {
+        const uint8_t bits =
+            (ins.width == 8u || ins.width == 16u || ins.width == 32u || ins.width == 64u)
+                ? ins.width
+                : 64u;
+        const CType sty = CType::i(bits);
+        CExpr* lhs = builder->make_cast(sty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+        CExpr* rhs = build_val_expr(ins.src1, depth + 1u);
+        return builder->make_binary(CBIN_SHR, lhs, rhs, sty, pc, blk);
+      }
 
       case OP_NEG:
       case OP_FP_NEG:
@@ -529,8 +593,32 @@ struct LoweringCtx {
       case OP_NOT:
         return builder->make_unary(CUN_BIT_NOT, build_val_expr(ins.src0, depth + 1u), ty, pc, blk);
 
-      case OP_SEXT:
-      case OP_ZEXT:
+      case OP_SEXT: {
+        CExpr* src = build_val_expr(ins.src0, depth + 1u);
+        const uint8_t dst_bits =
+            (ins.width == 8u || ins.width == 16u || ins.width == 32u || ins.width == 64u)
+                ? ins.width
+                : 64u;
+        const uint8_t src_bits =
+            (ins.imm == 8ULL || ins.imm == 16ULL || ins.imm == 32ULL)
+                ? static_cast<uint8_t>(ins.imm)
+                : 0u;
+        if (src_bits > 0u && src_bits < dst_bits) {
+          src = builder->make_cast(CType::i(src_bits), src, pc, blk);
+        }
+        return builder->make_cast(CType::i(dst_bits), src, pc, blk);
+      }
+      case OP_ZEXT: {
+        CExpr* src = build_val_expr(ins.src0, depth + 1u);
+        const uint8_t src_bits =
+            (ins.imm == 8ULL || ins.imm == 16ULL || ins.imm == 32ULL)
+                ? static_cast<uint8_t>(ins.imm)
+                : 0u;
+        if (src_bits > 0u) {
+          return builder->make_cast(CType::u(src_bits), src, pc, blk);
+        }
+        return builder->make_cast(ty, src, pc, blk);
+      }
       case OP_FP_CVT:
       case OP_FP_SCVTF:
       case OP_FP_UCVTF:

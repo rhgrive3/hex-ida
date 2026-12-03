@@ -8,7 +8,7 @@ import { createEntityId, stableDigest, lossyTypeWitness } from '../core/identity
 import { exactString, contractFail } from '../core/identity/structured.js';
 export function captureNativeFingerprint(owner, input, summary, work) {
   const rows = owner.decodedInstructions;
-  if (!Array.isArray(rows) || !rows.length || rows.length > 1024 || rows.some(row => !Number.isInteger(row.word) || row.word < 0 || row.word > 0xffffffff)) return {
+  if (!Array.isArray(rows) || !rows.length || rows.length > 1024 || rows.some(row => !row || typeof row !== 'object' || !Number.isInteger(row.word) || row.word < 0 || row.word > 0xffffffff)) return {
     status: 'unsupported', reason: 'bounded-source-encoding-unavailable' };
   work.charge('workUnits', rows.length * 16); work.charge('residentBytes', rows.length * 512);
   const bytes = new Uint8Array(rows.length * 4), view = new DataView(bytes.buffer);

@@ -48,7 +48,8 @@ export function instructionKind(mnemonic) {
  * Order: the most common choice for that instruction comes first, and
  * "nop" is always offered.
  */
-export function patchQuickActions(insn, { addr = null, availableBytes = 4, atFunctionStart = false, arch = 'arm64' } = {}) {
+export function patchQuickActions(insn, opts = {}) {
+  const { addr = null, availableBytes = 4, atFunctionStart = false, arch = 'arm64' } = (opts && typeof opts === 'object') ? opts : {};
   const a = String(arch || '').toLowerCase();
   const out = [];
   if (a === 'x86_64' || a === 'x64' || a === 'amd64') {
@@ -118,12 +119,17 @@ export function patchQuickActions(insn, { addr = null, availableBytes = 4, atFun
  * mode 'asm' → assemble; mode 'hex' → raw bytes (multiple of 4 for ARM64).
  * Returns { ok:true, bytes, lines, kind } or { ok:false, error, line? }.
  */
-export function buildPatchInput(mode, text, addr, { resolveSymbol = null, alignment = 4 } = {}) {
+export function buildPatchInput(mode, text, addr, opts = {}) {
+  const { resolveSymbol = null, alignment = 4 } = (opts && typeof opts === 'object') ? opts : {};
   const raw = String(text ?? '');
   if (!raw.trim()) return { ok: false, empty: true, error: pick('命令を入力してください。', 'Type an instruction.') };
   if (mode === 'hex') {
     // Accept "1F 20 03 D5", "1F2003D5 C0035FD6", "0x1F,0x20,…": bytes in file order.
-    const compact = raw.replace(/0x/gi, '').replace(/[\s,]+/g, '');
+    const tokens = raw.trim().split(/[\s,]+/).filter(Boolean);
+    if (!tokens.length || tokens.some((tok) => !/^(?:0x)?[0-9a-f]+$/i.test(tok))) {
+      return { ok: false, error: pick('16 進のバイト列として読めません（例: 1F 20 03 D5）。', 'Not valid hex bytes (e.g. 1F 20 03 D5).') };
+    }
+    const compact = tokens.map((tok) => tok.replace(/^0x/i, '')).join('');
     if (!/^[0-9a-f]+$/i.test(compact) || compact.length % 2 || !isHexBytes(compact)) return { ok: false, error: pick('16 進のバイト列として読めません（例: 1F 20 03 D5）。', 'Not valid hex bytes (e.g. 1F 20 03 D5).') };
     const bytes = parseHexBytes(compact);
     if (!bytes || !bytes.length) return { ok: false, error: pick('16 進のバイト列として読めません。', 'Not valid hex bytes.') };
@@ -160,34 +166,37 @@ export function editorSeedText(insn, activePatch) {
  * Before → after rows and warnings for a candidate.
  * originals: [{ address, mnemonic, operands }] for addr, addr+4, … (may be shorter).
  */
-export function planPatchPreview({ addr, bytes, lines, originals = [], availableBytes = Infinity, functionEnd = null }) {
+export function planPatchPreview(opts = {}) {
+  const { addr = 0n, bytes = null, lines = [], originals = [], availableBytes = Infinity, functionEnd = null } = (opts && typeof opts === 'object') ? opts : {};
+  const safeBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(0);
+  const safeOriginals = Array.isArray(originals) ? originals : [];
   const rows = [];
   const warnings = [];
-  const n = Math.ceil((bytes?.length || 0) / 4);
-  const base = BigInt(addr);
+  const n = Math.ceil(safeBytes.length / 4);
+  const base = BigInt(addr ?? 0n);
   for (let k = 0; k < n; k++) {
     const at = base + BigInt(k * 4);
-    const orig = originals[k] || null;
-    const slice = bytes.subarray(k * 4, k * 4 + 4);
+    const orig = safeOriginals[k] || null;
+    const slice = safeBytes.subarray(k * 4, Math.min(safeBytes.length, k * 4 + 4));
     const afterText = lines?.[k] || null;
     rows.push({
       explain: afterText ? explainPatchLine(afterText, at) : '',
       address: at,
       before: orig ? `${orig.mnemonic || '?'}${orig.operands ? ' ' + orig.operands : ''}` : '…',
-      after: lines?.[k] || `.inst 0x${(((slice[0] | (slice[1] << 8) | (slice[2] << 16) | (slice[3] << 24)) >>> 0)).toString(16).padStart(8, '0')}`,
+      after: lines?.[k] || `.inst 0x${(((slice[0] | ((slice[1] || 0) << 8) | ((slice[2] || 0) << 16) | ((slice[3] || 0) << 24)) >>> 0)).toString(16).padStart(8, '0')}`,
       hex: hexOf(slice),
       unchanged: !!(orig && orig.bytes && hexOf(orig.bytes) === hexOf(slice)),
     });
   }
   if (n > 1) {
-    warnings.push({ level: 'info', text: pick(`この場所から ${n} 命令（${n * 4} バイト）を上書きします。下の「前」の列が消える命令です。`, `Overwrites ${n} instructions (${n * 4} bytes) starting here. The "Before" column shows what is replaced.`) });
+    warnings.push({ level: 'info', text: pick(`この場所から ${n} 命令（${safeBytes.length} バイト）を上書きします。下の「前」の列が消える命令です。`, `Overwrites ${n} instructions (${safeBytes.length} bytes) starting here. The "Before" column shows what is replaced.`) });
   }
-  if (bytes.length > availableBytes) {
-    warnings.push({ level: 'danger', text: pick(`関数（またはセクション）の終わりを ${bytes.length - availableBytes} バイト越えます。隣の関数まで壊れます。`, `Runs ${bytes.length - availableBytes} bytes past the end of the function (or section) and corrupts the next one.`) });
-  } else if (functionEnd != null && base + BigInt(bytes.length) === BigInt(functionEnd) && n > 1) {
+  if (safeBytes.length > availableBytes) {
+    warnings.push({ level: 'danger', text: pick(`関数（またはセクション）の終わりを ${safeBytes.length - availableBytes} バイト越えます。隣の関数まで壊れます。`, `Runs ${safeBytes.length - availableBytes} bytes past the end of the function (or section) and corrupts the next one.`) });
+  } else if (functionEnd != null && base + BigInt(safeBytes.length) === BigInt(functionEnd) && n > 1) {
     warnings.push({ level: 'info', text: pick('関数の最後の命令まで書き換えます。', 'Patches up to the last instruction of the function.') });
   }
-  const removedPac = originals.slice(0, n).filter((o) => o && PAC_MNEMONICS.has(String(o.mnemonic || '').toLowerCase())).map((o) => o.mnemonic);
+  const removedPac = safeOriginals.slice(0, n).filter((o) => o && PAC_MNEMONICS.has(String(o.mnemonic || '').toLowerCase())).map((o) => o.mnemonic);
   if (removedPac.length) {
     warnings.push({ level: 'warn', text: pick(`署名（PAC）の命令 ${removedPac.join(', ')} を消します。対になる命令も合わせないと arm64e では落ちます。`, `Removes pointer-authentication instruction(s) ${removedPac.join(', ')}. On arm64e the matching sign/auth pair must change too or the app will crash.`) });
   }

@@ -234,9 +234,11 @@ function addWithCarryOperands(operation, options) {
   if (carry !== (subtract ? 1n : 0n)) return null;
 
   let rhsValue = inputs[1];
-  if (subtract && rhsValue?.kind === 'temporary') {
+  if (subtract) {
+    if (rhsValue?.kind !== 'temporary') return null;
     const producer = options.producerByTemporary?.get(String(rhsValue.temporaryId));
-    if (producer && opcodeHead(normalizeOpcode(producer.opcode)) === 'not' && producer.inputs?.[0]) rhsValue = producer.inputs[0];
+    if (!producer || opcodeHead(normalizeOpcode(producer.opcode)) !== 'not' || !producer.inputs?.[0]) return null;
+    rhsValue = producer.inputs[0];
   }
   const lhs = sourceOf(inputs[0]);
   const rhs = sourceOf(rhsValue);
@@ -407,7 +409,7 @@ function lowerAddressExpr(addressExpr, access) {
     const absolute = safeBigInt(addressExpr.value);
     if (absolute != null) return { ...base, absolute, disp: absolute };
   }
-  if (addressExpr.kind === 'add') {
+  if (addressExpr.kind === 'add' || addressExpr.kind === 'sub') {
     const signedBv = (node) => {
       if (node?.kind !== 'bitvector') return null;
       const raw = safeBigInt(node.value);
@@ -418,25 +420,38 @@ function lowerAddressExpr(addressExpr, access) {
     const left = lowerAddressExpr(addressExpr.left, access);
     const rightImmediate = signedBv(addressExpr.right);
     if (rightImmediate != null && (left.base || left.index || left.absolute != null)) {
-      return { ...left, rawAddressExpr:addressExpr, disp:(left.disp ?? 0n) + rightImmediate };
-    }
-    const leftImmediate = signedBv(addressExpr.left);
-    if (leftImmediate != null) {
-      const right = lowerAddressExpr(addressExpr.right, access);
-      if (right.base || right.index || right.absolute != null) {
-        return { ...right, rawAddressExpr:addressExpr, disp:(right.disp ?? 0n) + leftImmediate };
-      }
-    }
-    const rightIndex = addressIndexTerm(addressExpr.right);
-    if (rightIndex && left.base && !left.index) {
+      const delta = addressExpr.kind === 'sub' ? -rightImmediate : rightImmediate;
       return {
         ...left,
         rawAddressExpr:addressExpr,
-        index:rightIndex.reg,
-        scale:rightIndex.scale,
-        extend:rightIndex.extend,
-        disp:left.disp ?? 0n,
+        disp:(left.disp ?? 0n) + delta,
+        ...(left.absolute != null ? { absolute: left.absolute + delta } : {}),
       };
+    }
+    if (addressExpr.kind === 'add') {
+      const leftImmediate = signedBv(addressExpr.left);
+      if (leftImmediate != null) {
+        const right = lowerAddressExpr(addressExpr.right, access);
+        if (right.base || right.index || right.absolute != null) {
+          return {
+            ...right,
+            rawAddressExpr:addressExpr,
+            disp:(right.disp ?? 0n) + leftImmediate,
+            ...(right.absolute != null ? { absolute: right.absolute + leftImmediate } : {}),
+          };
+        }
+      }
+      const rightIndex = addressIndexTerm(addressExpr.right);
+      if (rightIndex && left.base && !left.index) {
+        return {
+          ...left,
+          rawAddressExpr:addressExpr,
+          index:rightIndex.reg,
+          scale:rightIndex.scale,
+          extend:rightIndex.extend,
+          disp:left.disp ?? 0n,
+        };
+      }
     }
   }
 
@@ -574,8 +589,9 @@ function controlSource(value) {
 function lowerControl(bundle, options, unknownControlAlreadyRepresented) {
   const effect = bundle.controlEffect;
   const base = baseFields(bundle, null, options);
-  const target = directTargetOf(effect.target);
-  const targetSrc = controlSource(effect.target);
+  const primaryTarget = effect.target ?? (Array.isArray(effect.targets) ? effect.targets[0] : null);
+  const target = directTargetOf(primaryTarget);
+  const targetSrc = controlSource(primaryTarget);
 
   switch (effect.kind) {
     case 'fallthrough':
@@ -604,8 +620,10 @@ function lowerControl(bundle, options, unknownControlAlreadyRepresented) {
       const cond = effect.condition;
       const condSrc = controlSource(cond);
       const conditionCode = cond && typeof cond === 'object' ? (cond.conditionCode ?? cond.cond ?? cond.code ?? null) : null;
+      const fallthroughRaw = effect.fallthrough ?? (Array.isArray(effect.targets) && effect.targets.length > 1 ? effect.targets[1] : null);
+      const fallthrough = directTargetOf(fallthroughRaw) ?? fallthroughRaw ?? null;
       return [{ ...base, op: OP.CBR, kind: conditionCode ? 'cond' : 'cbnz', cond: conditionCode,
-        target, srcs: condSrc ? [condSrc] : [], fallthrough: effect.fallthrough ?? null,
+        target, srcs: condSrc ? [condSrc] : [], fallthrough,
         rawCondition: cond ?? null, architectureControlEffect: effect }];
     }
     case 'trap':
@@ -635,6 +653,9 @@ function loweringContext(bundle, options) {
     }
     for (const input of operation.inputs || []) addTemporaryUse(usedTemporaryIds, input);
     for (const input of operation.effectSummary?.inputs || []) addTemporaryUse(usedTemporaryIds, input);
+    for (const scope of [operation.effectSummary?.memoryRead, operation.effectSummary?.memoryWrite]) {
+      for (const access of scope?.accesses || []) addTemporaryUse(usedTemporaryIds, access?.addressExpr);
+    }
     addTemporaryUse(usedTemporaryIds, operation.value);
     addTemporaryUse(usedTemporaryIds, operation.access?.addressExpr);
   }

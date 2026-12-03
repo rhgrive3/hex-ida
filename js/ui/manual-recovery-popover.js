@@ -166,7 +166,9 @@ function classifyAbiLocation(locStr) {
     return { ok: true, locKind: ABI_LOC_KINDS.STACK, reg: null, spOffset };
   }
   if (s.includes(':')) {
-    const [hi, lo] = s.split(':').map((p) => p.trim());
+    const parts = s.split(':').map((p) => p.trim());
+    if (parts.length !== 2) return { ok: false, error: `Invalid register pair: ${s}` };
+    const [hi, lo] = parts;
     if (!hi || !lo || hi.toLowerCase() === lo.toLowerCase()) {
       return { ok: false, error: `Invalid register pair: ${s}` };
     }
@@ -206,8 +208,23 @@ export function parseUsercallSignature(decl) {
 
   const args = [];
   if (argsStr && argsStr !== 'void') {
-    const rawParts = argsStr.split(',').map((p) => p.trim()).filter(Boolean);
+    const rawParts = [];
+    let depth = 0;
+    let cur = '';
+    for (let i = 0; i < argsStr.length; i += 1) {
+      const ch = argsStr[i];
+      if (ch === '(' || ch === '[') depth += 1;
+      else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+      if (ch === ',' && depth === 0) {
+        rawParts.push(cur.trim());
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    rawParts.push(cur.trim());
     for (const part of rawParts) {
+      if (!part) return { ok: false, error: 'Empty argument in usercall signature' };
       const am = part.match(/^(.+?)@<([^<>]+)>$/);
       if (!am) return { ok: false, error: `Argument missing @<loc>: ${part}` };
       args.push({ decl: am[1].trim(), loc: am[2].trim() });
@@ -475,6 +492,18 @@ export function createManualRecoveryPopoverController(options = {}) {
   function addOrUpdateManualSegment(entry) {
     const res = validateManualSegment(entry, { arch });
     if (!res.valid) return fail(res.errors);
+    const newStart = parseVa(res.normalized.startVa);
+    const newEnd = newStart + BigInt(res.normalized.size);
+    const overlaps = state.manualSegments.some((s) => {
+      if (s.startVa === res.normalized.startVa) return false;
+      const sStart = parseVa(s.startVa);
+      if (sStart == null) return false;
+      const sEnd = sStart + BigInt(s.size || 0);
+      return newStart < sEnd && sStart < newEnd;
+    });
+    if (overlaps) {
+      return fail([`Manual segment overlaps an existing segment: ${res.normalized.startVa}`]);
+    }
     const exists = state.manualSegments.some((s) => s.startVa === res.normalized.startVa);
     if (!exists && state.manualSegments.length >= MAX_MANUAL_SEGMENTS) {
       return fail([`Manual segment limit reached (${MAX_MANUAL_SEGMENTS})`]);
@@ -597,15 +626,48 @@ export function createManualRecoveryPopoverController(options = {}) {
     const src = snapshot && typeof snapshot === 'object' ? snapshot : {};
     undoStack.length = 0;
     redoStack.length = 0;
+    const validSegs = [];
+    if (Array.isArray(src.manualSegments)) {
+      for (const item of src.manualSegments) {
+        const v = validateManualSegment(item, { arch });
+        if (v.valid) validSegs.push(v.normalized);
+      }
+    }
+    const validChunks = [];
+    if (Array.isArray(src.funcChunks)) {
+      for (const item of src.funcChunks) {
+        const v = validateFuncChunk(item, { arch });
+        if (v.valid) validChunks.push(v.normalized);
+      }
+    }
+    const validAbis = [];
+    if (Array.isArray(src.customAbis)) {
+      for (const item of src.customAbis) {
+        const v = validateCustomAbi(item);
+        if (v.valid) validAbis.push(v.normalized);
+      }
+    }
+    const validSlots = [];
+    if (Array.isArray(src.stackSlotOverrides)) {
+      for (const item of src.stackSlotOverrides) {
+        const v = validateStackSlotOverride(item);
+        if (v.valid) validSlots.push(v.normalized);
+      }
+    }
+    const validShifted = [];
+    if (Array.isArray(src.shiftedPtrs)) {
+      for (const item of src.shiftedPtrs) {
+        const v = validateShiftedPtr(item);
+        if (v.valid) validShifted.push(v.normalized);
+      }
+    }
     state = {
       ...state,
-      manualSegments: Array.isArray(src.manualSegments) ? src.manualSegments.map((x) => ({ ...x })) : [],
-      funcChunks: Array.isArray(src.funcChunks) ? src.funcChunks.map((x) => ({ ...x })) : [],
-      customAbis: Array.isArray(src.customAbis)
-        ? src.customAbis.map((x) => ({ ...x, args: Array.isArray(x?.args) ? x.args.map((a) => ({ ...a })) : [] }))
-        : [],
-      stackSlotOverrides: Array.isArray(src.stackSlotOverrides) ? src.stackSlotOverrides.map((x) => ({ ...x })) : [],
-      shiftedPtrs: Array.isArray(src.shiftedPtrs) ? src.shiftedPtrs.map((x) => ({ ...x })) : [],
+      manualSegments: validSegs,
+      funcChunks: validChunks,
+      customAbis: validAbis,
+      stackSlotOverrides: validSlots,
+      shiftedPtrs: validShifted,
       lastError: null,
       revision: state.revision + 1,
     };

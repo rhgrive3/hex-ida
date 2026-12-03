@@ -162,11 +162,12 @@ export function resolveJvmMethodSignature(jvmClass, cpIndex, { dispatchKind } = 
 
   const receiverRequired = dispatchKind !== 'static';
   const receiver = Object.freeze({
-    bits: 64,
+    bits: 32,
     category: 1,
     slots: 1,
     valueKind: 'reference',
     descriptor: 'Ljava/lang/Object;',
+    type: { kind: 'address', widthBits: 32, addressSpace: 'managed-heap' },
   });
 
   // `consumedValues` is emitted in pop order (stack top first), the same

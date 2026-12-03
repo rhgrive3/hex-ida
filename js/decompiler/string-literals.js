@@ -21,8 +21,8 @@ const MAX_LOOKUP_PARSE_CACHE = 512;
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 const HAS_LETTER_DIGIT_PCT_RE = /[\p{L}\p{N}%]/u;
 const LITERAL_ADDR_RE = /\b(?:0[xX]|global_)([0-9A-Fa-f]{3,16})[uUlL]*\b/g;
-const C_ESCAPE_NEEDED_RE = /[\\"\n\r\t]/;
-const C_ESCAPE_GLOBAL_RE = /[\\"\n\r\t]/g;
+const C_ESCAPE_NEEDED_RE = /[\\"\n\r\t\x00-\x1f\x7f]/;
+const C_ESCAPE_GLOBAL_RE = /[\\"\n\r\t\x00-\x1f\x7f]/g;
 const C_ESCAPE_MAP = {
   '\\': '\\\\',
   '"': '\\"',
@@ -82,7 +82,7 @@ export function decodeCString(bytes, maxLen = MAX_STRING_BYTES) {
 export function cStringLiteral(text) {
   const s = String(text);
   if (!C_ESCAPE_NEEDED_RE.test(s)) return `"${s}"`;
-  return `"${s.replace(C_ESCAPE_GLOBAL_RE, (ch) => C_ESCAPE_MAP[ch])}"`;
+  return `"${s.replace(C_ESCAPE_GLOBAL_RE, (ch) => C_ESCAPE_MAP[ch] ?? `\\x${ch.charCodeAt(0).toString(16).padStart(2, '0')}`)}"`;
 }
 
 /** Hex literals in decompiled lines that could be data addresses. */

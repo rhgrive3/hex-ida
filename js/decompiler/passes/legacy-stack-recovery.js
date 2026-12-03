@@ -58,7 +58,7 @@ export function exactLegacySameBlockStackStore(load, ir) {
     if (Number(inst.row) <= Number(store.row) || Number(inst.row) >= Number(load.row)) continue;
     if (inst.op === 'call' || inst.op === 'clobber' || inst.op === 'unknown') return null;
     if (inst.op === 'store') {
-      if (!inst.loc?.key || inst.loc?.kind === 'unknown') return null;
+      if (!inst.loc?.key || inst.loc?.kind === 'unknown' || inst.loc?.kind === 'mem') return null;
       if (inst.loc.key === load.loc.key) return null;
       if (inst.loc.kind === 'stack') {
         const instRange = parseStackRange(inst.loc);

@@ -115,10 +115,18 @@ export class ProductRouter {
     this._pendingPath = null;
     const syncExternalHash = (path) => {
       if (!this.current || this.current.fullPath === path) return;
-      this.depth += 1;
-      this.maxDepth = this.depth;
-      for (const d of [...this._stack.keys()]) {
-        if (d > this.depth) this._stack.delete(d);
+      let matchedDepth = -1;
+      for (let d = this.depth - 1; d >= 0; d--) {
+        if (this._stack.get(d)?.path === path) { matchedDepth = d; break; }
+      }
+      if (matchedDepth >= 0) {
+        this.depth = matchedDepth;
+      } else {
+        this.depth += 1;
+        this.maxDepth = this.depth;
+        for (const d of [...this._stack.keys()]) {
+          if (d > this.depth) this._stack.delete(d);
+        }
       }
       try {
         history.replaceState({ hexUi: true, key: ++this.serial, depth: this.depth, viewState: null }, '', routeHistoryUrl(path, window.location));
@@ -277,18 +285,22 @@ export class ProductRouter {
     const requestedPath = normalize(rawPath);
     let resolved = matchRoute(this.routes, requestedPath);
     let fullPath = requestedPath;
+    let fallbackRoute = false;
     if (!resolved) {
+      fallbackRoute = true;
       resolved = matchRoute(this.routes, this.defaultPath);
       fullPath = this.defaultPath;
       if (!resolved) { const error = new Error('No route for ' + requestedPath); this._handleError(error, { phase: 'match', requestedPath }); throw error; }
-      const state = history.state?.hexUi ? { ...history.state, depth: this.depth } : { hexUi: true, key: ++this.serial, depth: this.depth, viewState: null };
+      const state = history.state?.hexUi ? { ...history.state, depth: this.depth, viewState: null } : { hexUi: true, key: ++this.serial, depth: this.depth, viewState: null };
       try { history.replaceState(state, '', routeHistoryUrl(fullPath, window.location)); } catch { recordFallback('router:catch_L284'); }
     }
 
     const nextCurrent = { ...resolved, fullPath, query: queryOf(fullPath) };
-    const state = Object.hasOwn(meta, 'restoredState')
-      ? meta.restoredState
-      : (history.state && history.state.hexUi ? history.state.viewState : null);
+    const state = fallbackRoute
+      ? null
+      : (Object.hasOwn(meta, 'restoredState')
+        ? meta.restoredState
+        : (history.state && history.state.hexUi ? history.state.viewState : null));
     const previousView = this.view;
     const previousController = this.routeController;
     const controller = new AbortController();

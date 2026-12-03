@@ -26,7 +26,11 @@ const HEX_TARGET_RE = /^#?0x[0-9a-f]+$/i;
 const MAX_SAFE_ROW = BigInt(Number.MAX_SAFE_INTEGER);
 
 function rowIdentity(rowBig) { return rowBig <= MAX_SAFE_ROW ? Number(rowBig) : rowBig; }
-function toRowBig(row) { return typeof row === 'bigint' ? row : BigInt(row); }
+function toRowBig(row) {
+  if (typeof row === 'bigint') return row;
+  const n = Number(row);
+  return Number.isFinite(n) ? BigInt(Math.trunc(n)) : 0n;
+}
 function sameRow(a, b) { if (a == null || b == null) return false; if (typeof a === 'bigint' || typeof b === 'bigint') return toRowBig(a) === toRowBig(b); return a === b; }
 function bigMin(a, b) { return a < b ? a : b; }
 function bigMax(a, b) { return a > b ? a : b; }
@@ -196,7 +200,9 @@ export class CodeViewer {
 
   topRow() {
     if (!this.totalRows) return 0;
-    const local = Math.max(0, this.baseRow + Math.floor(this.vp.scrollTop / this.rowH));
+    const rawSt = Number(this.vp.scrollTop);
+    const st = Number.isFinite(rawSt) ? Math.max(0, rawSt) : 0;
+    const local = Math.max(0, this.baseRow + Math.floor(st / this.rowH));
     if (this._bigRows()) return rowIdentity(bigMax(0n, bigMin(this.totalRowsBig - 1n, this.pageRow + BigInt(local))));
     return Math.max(0, Math.min(this.totalRows - 1, local));
   }
@@ -226,10 +232,13 @@ export class CodeViewer {
 
   rowAddress(row) {
     if (!this.region) return null;
-    if (this.isVariableAsm()) return this.variableRows[row]?.address ?? (row === 0 ? this.variableError?.address ?? null : null);
+    if (typeof row === 'number' && !Number.isFinite(row)) return null;
+    const norm = typeof row === 'bigint' ? row : (Number.isFinite(Number(row)) ? Math.trunc(Number(row)) : null);
+    if (norm == null) return null;
+    if (this.isVariableAsm()) return this.variableRows[Number(norm)]?.address ?? (Number(norm) === 0 ? this.variableError?.address ?? null : null);
     const width = this.mode === 'hex' ? HEX_ROW_BYTES : this.fixedInstructionSize();
     if (!width) return null;
-    return this.region.vmAddr + BigInt(row) * BigInt(width);
+    return this.region.vmAddr + BigInt(norm) * BigInt(width);
   }
 
   setRegion(region) {
@@ -533,7 +542,9 @@ export class CodeViewer {
   clampRow(row) {
     if (!this.totalRows) return 0;
     if (this._bigRows()) return rowIdentity(bigMax(0n, bigMin(this.totalRowsBig - 1n, toRowBig(row))));
-    return Math.max(0, Math.min(this.totalRows - 1, row));
+    const n = Number(row);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(0, Math.min(this.totalRows - 1, Math.trunc(n)));
   }
 
   goToRow(row, where = 'third') {
@@ -877,8 +888,10 @@ export class CodeViewer {
     this.frame=0;
     // Read all layout metrics BEFORE any DOM writes to avoid layout thrash.
     const rowH=this.rowH;
-    const vpH=this.vp.clientHeight;
-    const scrollTop=this.vp.scrollTop;
+    const rawVpH=Number(this.vp.clientHeight);
+    const vpH=Number.isFinite(rawVpH)&&rawVpH>0?rawVpH:0;
+    const rawScrollTop=Number(this.vp.scrollTop);
+    const scrollTop=Number.isFinite(rawScrollTop)?Math.max(0,rawScrollTop):0;
     const trackH=this.track?this.track.clientHeight:0;
     const visible=Math.max(1,Math.floor(vpH/rowH));
 
@@ -898,8 +911,9 @@ export class CodeViewer {
     }
 
     this._selLo=this.selAnchor<0?-1:bigMin(this.selAnchor,this.selFocus); this._selHi=this.selAnchor<0?-1:bigMax(this.selAnchor,this.selFocus);
-    const firstLocal=Math.max(0,Math.floor(scrollTop/rowH)-OVERSCAN);
-    const count=Math.min(this.windowRows-firstLocal,Math.ceil(vpH/rowH)+OVERSCAN*2);
+    const maxLocal=Math.max(0,(this.windowRows||1)-1);
+    const firstLocal=Math.max(0,Math.min(maxLocal,Math.floor(scrollTop/rowH)-OVERSCAN));
+    const count=Math.max(0,Math.min(this.windowRows-firstLocal,Math.ceil(vpH/rowH)+OVERSCAN*2));
     let startRow,endRow;
     if(this._bigRows()){
       startRow=this.pageRow+BigInt(this.baseRow+firstLocal);

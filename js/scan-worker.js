@@ -34,7 +34,7 @@ function pruneCancelledRequestsBefore(minEpoch) {
 }
 
 function isCancelled(requestId, epoch, id) {
-  if (epoch != null && epoch < currentEpoch) return true;
+  if (epoch != null && (!Number.isSafeInteger(epoch) || epoch < currentEpoch)) return true;
   if (id != null && cancelledJobIds.has(id)) return true;
   if (requestId != null && cancelledRequests.has(requestKey(epoch, requestId))) return true;
   return false;
@@ -42,6 +42,9 @@ function isCancelled(requestId, epoch, id) {
 
 async function handleTask(msg) {
   const { t, id, epoch, requestId } = msg;
+  if (epoch != null && !Number.isSafeInteger(epoch)) {
+    throw new TypeError('scan-worker: epoch must be a safe integer');
+  }
   if (epoch != null && epoch > currentEpoch) {
     currentEpoch = epoch;
     pruneCancelledRequestsBefore(currentEpoch);
@@ -131,7 +134,7 @@ self.onmessage = function onScanWorkerMessage(event) {
     } else if (msg.requestId != null) {
       addCancelledRequest(msg.epoch, msg.requestId);
     } else if (msg.epoch != null) {
-      if (msg.epoch + 1 > currentEpoch) {
+      if (Number.isSafeInteger(msg.epoch) && msg.epoch + 1 > currentEpoch) {
         currentEpoch = msg.epoch + 1;
         pruneCancelledRequestsBefore(currentEpoch);
         cancelledJobIds.clear();

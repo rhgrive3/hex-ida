@@ -53,11 +53,12 @@ export class GlobalTypeMap {
       };
     }
 
-    const arrayLen = Math.max(0, Number(spec.arrayLen ?? existing?.arrayLen ?? 0) | 0);
-    const elementStride = Math.max(
-      1,
-      Number(spec.elementStride ?? spec.stride ?? spec.byteSize ?? existing?.elementStride ?? 8) | 0
+    const rawArrayLen = Number(spec.arrayLen ?? existing?.arrayLen ?? 0);
+    const arrayLen = Number.isFinite(rawArrayLen) && rawArrayLen > 0 ? Math.trunc(rawArrayLen) : 0;
+    const rawStride = Number(
+      spec.elementStride ?? spec.stride ?? spec.byteSize ?? existing?.elementStride ?? 8
     );
+    const elementStride = Number.isFinite(rawStride) && rawStride >= 1 ? Math.trunc(rawStride) : 1;
     const byteSize =
       Number(spec.byteSize) > 0
         ? Number(spec.byteSize)
@@ -141,24 +142,28 @@ export class GlobalTypeMap {
     }
     if (best < 0) return null;
 
-    const baseVa = vas[best];
-    const entry = this.entries.get(baseVa);
-    const offset = Number(target - baseVa);
-    if (offset < 0 || offset >= entry.byteSize) return null;
-
-    const isArray = entry.arrayLen > 0 && entry.elementStride > 0;
-    const arrayIndex = isArray ? Math.floor(offset / entry.elementStride) : null;
-    const elementOffset = isArray ? offset % entry.elementStride : offset;
-
-    return {
-      entry,
-      baseVa,
-      queryVa: target,
-      offset,
-      isArray,
-      arrayIndex,
-      elementOffset,
-    };
+    for (let i = best; i >= 0; i--) {
+      const baseVa = vas[i];
+      const entry = this.entries.get(baseVa);
+      const offset = Number(target - baseVa);
+      if (offset >= 0 && offset < entry.byteSize) {
+        const hasArray = entry.arrayLen > 0 && entry.elementStride > 0;
+        const rawIdx = hasArray ? Math.floor(offset / entry.elementStride) : null;
+        const isArray = hasArray && rawIdx < entry.arrayLen;
+        const arrayIndex = isArray ? rawIdx : null;
+        const elementOffset = isArray ? offset % entry.elementStride : offset;
+        return {
+          entry,
+          baseVa,
+          queryVa: target,
+          offset,
+          isArray,
+          arrayIndex,
+          elementOffset,
+        };
+      }
+    }
+    return null;
   }
 
   /**
@@ -167,7 +172,9 @@ export class GlobalTypeMap {
    */
   queryShifted(ptrVa, shiftDelta) {
     const ptrBig = toBigIntVa(ptrVa);
-    const delta = BigInt(Math.trunc(Number(shiftDelta || 0)));
+    const numDelta = shiftDelta === undefined || shiftDelta === null ? 0 : Number(shiftDelta);
+    if (!Number.isFinite(numDelta)) return null;
+    const delta = BigInt(Math.trunc(numDelta));
     const adjustedVa = ptrBig - delta;
     if (adjustedVa < 0n) return null;
     const hit = this.queryAddress(adjustedVa);
@@ -218,6 +225,7 @@ export class GlobalTypeMap {
         authority: e.authority,
         confidence: e.confidence,
         structSeedId: e.structSeedId,
+        shiftDelta: e.shiftDelta ?? 0,
       };
     }
     return out;

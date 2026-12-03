@@ -424,6 +424,9 @@ export function validateSemanticSsa(ssaInput, irInput, cfgInput, options = {}) {
     if (use.blockId != null && usePosition.blockId !== use.blockId) fail('semantic-ssa-use-source-block-mismatch');
     const definition = definitionByValue.get(use.valueId);
     if (!definition) fail('semantic-ssa-dangling-value-id');
+    if (use.variableKey != null && definition.variableKey != null && use.variableKey !== definition.variableKey) {
+      fail('semantic-ssa-use-variable-mismatch');
+    }
     if (!sameMachineType(definition.proof?.machineType, use.proof.machineType)) fail('semantic-ssa-use-type-mismatch');
     if (definition.blockId == null || use.blockId == null || !hasDominator(use.blockId, definition.blockId)) {
       fail('semantic-ssa-definition-does-not-dominate-use');

@@ -121,8 +121,8 @@ function scanChunkJs(
   const isCode = (va) => va >= textLo && va < textHi && (va & 3n) === 0n;
 
   // Pass 1: absolute pointers
-  if (len >= ptrSize * 3 && out.length < chunkMaxOut) {
-    const lastStart = len - ptrSize * 3;
+  if (len >= ptrSize * 2 && out.length < chunkMaxOut) {
+    const lastStart = len - ptrSize * 2;
     const lastSlot = len - ptrSize;
     let off = 0;
 
@@ -134,6 +134,26 @@ function scanChunkJs(
         continue;
       }
 
+      let offsetToTop = 0;
+      let rttiVa = 0n;
+      let hasRtti = false;
+      if (off >= 2 * ptrSize) {
+        const offTop = ptrSize === 8
+          ? dv.getBigInt64(off - 16, true)
+          : BigInt(dv.getInt32(off - 8, true));
+        const rttiRaw = readRaw(off - ptrSize);
+        const candRtti = normVa(rttiRaw);
+        const topOk = offTop >= -0x100000n && offTop <= 0n;
+        const rttiOk = candRtti !== 0n
+          && (candRtti & ptrMask) === 0n
+          && !(candRtti >= textLo && candRtti < textHi);
+        if (topOk && rttiOk) {
+          hasRtti = true;
+          offsetToTop = Number(offTop);
+          rttiVa = candRtti;
+        }
+      }
+
       let entryCount = 1;
       let pacStripped = effectiveStripPac && (raw0 >> 48n) !== 0n;
       let runEnd = off + ptrSize;
@@ -141,34 +161,25 @@ function scanChunkJs(
       while (runEnd <= lastSlot) {
         const rawI = readRaw(runEnd);
         const vaI = normVa(rawI);
-        if (!isCode(vaI)) break;
-        if (effectiveStripPac && (rawI >> 48n) !== 0n) pacStripped = true;
-        entryCount += 1;
-        runEnd += ptrSize;
-      }
-
-      if (entryCount >= 3) {
-        let offsetToTop = 0;
-        let rttiVa = 0n;
-        let hasRtti = false;
-
-        if (off >= 2 * ptrSize) {
-          const offTop = ptrSize === 8
-            ? dv.getBigInt64(off - 16, true)
-            : BigInt(dv.getInt32(off - 8, true));
-          const rttiRaw = readRaw(off - ptrSize);
-          const candRtti = normVa(rttiRaw);
-          const topOk = offTop >= -0x100000n && offTop <= 0n;
-          const rttiOk = candRtti !== 0n
-            && (candRtti & ptrMask) === 0n
-            && !(candRtti >= textLo && candRtti < textHi);
-          if (topOk && rttiOk) {
-            hasRtti = true;
-            offsetToTop = Number(offTop);
-            rttiVa = candRtti;
+        if (isCode(vaI)) {
+          if (effectiveStripPac && (rawI >> 48n) !== 0n) pacStripped = true;
+          entryCount += 1;
+          runEnd += ptrSize;
+          continue;
+        }
+        if (hasRtti && rawI === 0n && runEnd + ptrSize <= lastSlot) {
+          const rawNext = readRaw(runEnd + ptrSize);
+          const vaNext = normVa(rawNext);
+          if (isCode(vaNext)) {
+            entryCount += 1;
+            runEnd += ptrSize;
+            continue;
           }
         }
+        break;
+      }
 
+      if (entryCount >= 3 || (entryCount === 2 && hasRtti)) {
         const flags = (hasRtti ? 1 : 0) | (pacStripped ? 2 : 0);
         out.push({
           vtableOff: chunkStart + off,
@@ -368,8 +379,8 @@ function scanChunkWasm(
   if (len < minLen || chunkMaxOut <= 0) return [];
   ex.hex_engine_scratch_reset();
   try {
-    const inPtr = ex.hex_engine_scratch_alloc(len);
-    const outPtr = ex.hex_engine_scratch_alloc(chunkMaxOut * RECORD_BYTES);
+    const inPtr = ex.hex_engine_scratch_alloc(len) >>> 0;
+    const outPtr = ex.hex_engine_scratch_alloc(chunkMaxOut * RECORD_BYTES) >>> 0;
     if (!inPtr || !outPtr) {
       throw new Error('vtable_scanner:scratch_alloc_failed');
     }
@@ -601,10 +612,12 @@ export function scanVtables(bytes, opts = {}) {
     ex = null;
   }
 
-  const minLen = enableRelative32 ? 12 : (ptrSize * 3);
+  const minLen = enableRelative32 ? 12 : (ptrSize * 2);
   const invalid = !u8
     || (ptrSize !== 4 && ptrSize !== 8)
     || u8.length < minLen
+    || textLo < 0n || textLo > U64_MAX
+    || textHi < 0n || textHi > U64_MAX
     || textHi <= textLo
     || maxOut <= 0;
   if (invalid) {

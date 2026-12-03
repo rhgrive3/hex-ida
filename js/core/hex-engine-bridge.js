@@ -286,31 +286,15 @@ export function wasmInspectBinary(bytes) {
   }
   let handle = 0;
   try {
-    let retriedAfterReset = false;
-    let outHandlePtr = 0;
-    let openStatus = HEX_ERR_OOM;
-    for (;;) {
-      ex.hex_image_scratch_reset?.();
-      const inPtr = bytes.length > 0 ? ex.hex_image_alloc_input(bytes.length) : 0;
-      if (bytes.length > 0 && !inPtr) {
-        if (!retriedAfterReset && typeof ex.hex_engine_init === 'function') {
-          ex.hex_engine_init();
-          retriedAfterReset = true;
-          continue;
-        }
-        return noteFallback('binary', 'oom');
-      }
-      if (bytes.length > 0) new Uint8Array(ex.memory.buffer, inPtr, bytes.length).set(bytes);
-      outHandlePtr = ex.hex_image_scratch_alloc(8);
-      if (!outHandlePtr) return noteFallback('binary', 'oom');
-      openStatus = ex.hex_image_open(inPtr, bytes.length, outHandlePtr);
-      if (openStatus === HEX_ERR_OOM && !retriedAfterReset && typeof ex.hex_engine_init === 'function') {
-        ex.hex_engine_init();
-        retriedAfterReset = true;
-        continue;
-      }
-      break;
+    ex.hex_image_scratch_reset?.();
+    const inPtr = bytes.length > 0 ? ex.hex_image_alloc_input(bytes.length) : 0;
+    if (bytes.length > 0 && !inPtr) {
+      return noteFallback('binary', 'oom');
     }
+    if (bytes.length > 0) new Uint8Array(ex.memory.buffer, inPtr, bytes.length).set(bytes);
+    const outHandlePtr = ex.hex_image_scratch_alloc(8);
+    if (!outHandlePtr) return noteFallback('binary', 'oom');
+    const openStatus = ex.hex_image_open(inPtr, bytes.length, outHandlePtr);
     if (openStatus !== HEX_OK) return noteFallback('binary', `open_status_${openStatus}`);
     handle = new DataView(ex.memory.buffer).getUint32(outHandlePtr, true);
     if (!handle) return noteFallback('binary', 'invalid_handle');
@@ -1387,7 +1371,7 @@ export function classifySectionWasm(sec, hasElfMeta = false) {
           return cls;
         }
       } catch (err) {
-        if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) wasmModuleApi?.invalidateHexEngineInstanceOnTrap?.();
+        noteFallback('analysis', 'wasm_exception');
         // Fall through to JS fallback
       }
     }
@@ -1465,7 +1449,7 @@ export function lookupCallAbiWasm(rawName) {
           }
         }
       } catch (err) {
-        if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) wasmModuleApi?.invalidateHexEngineInstanceOnTrap?.();
+        noteFallback('analysis', 'wasm_exception');
         // Fall through to JS fallback
       }
     }
@@ -1803,7 +1787,7 @@ export function parseFormatSpecifiers(fmt, kind, fmtRegIndex) {
           }
         }
       } catch (err) {
-        if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) wasmModuleApi?.invalidateHexEngineInstanceOnTrap?.();
+        noteFallback('analysis', 'wasm_exception');
         // Fall through to JS fallback
       }
     }
@@ -2011,6 +1995,7 @@ export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
           }
         }
       } catch {
+        noteFallback('analysis', 'wasm_exception');
         // Fall through to JS fallback
       }
     }
@@ -2160,6 +2145,7 @@ export function scanArm64EntryArgRegs(bytes) {
           };
         }
       } catch {
+        noteFallback('analysis', 'wasm_exception');
         // Fall through to JS fallback
       }
     }
@@ -3386,6 +3372,7 @@ export function replaceVoidTailReturn(text, oldCall, newCall, tailRetStmt) {
           }
         }
       } catch {
+        noteFallback('analysis', 'wasm_exception');
         // Fall through to JS fallback
       }
     }
@@ -6730,6 +6717,7 @@ export function wasmDecompileX86_64SemanticFunction({
       bytes.length,
       baseAddrBig,
       abiId >>> 0,
+      0,
     );
     if (status !== HEX_OK) {
       return noteFallback('x86_64_decompile', `wasm_status_${status}`);
@@ -7935,83 +7923,104 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
       }
     };
 
+    let inScanChunk = false;
     recordWasmCall('program_scan');
     return {
       dispose,
       scanChunk(wordsU32, count, onSubChunk) {
+        if (inScanChunk) {
+          throw new Error('program_scan:reentrant_scan_chunk');
+        }
         if (disposed || activeProgramScanGeneration !== sessionGen) {
           throw new Error('program_scan:session_disposed');
         }
-        const total = count >>> 0;
-        let pos = 0;
-        while (pos < total) {
-          const n = Math.min(SUB_CHUNK_WORDS, total - pos);
-          ex.hex_engine_scratch_reset();
-          try {
-            const wordsPtr = ex.hex_engine_scratch_alloc(n * 4) >>> 0;
-            const kindsPtr = ex.hex_engine_scratch_alloc(n) >>> 0;
-            const callFromPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
-            const callToPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
-            const refFromPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
-            const refToPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
-            const refKindPtr = ex.hex_engine_scratch_alloc(n) >>> 0;
-            const countsPtr = ex.hex_engine_scratch_alloc(16) >>> 0;
-            if (
-              !wordsPtr || !kindsPtr || !callFromPtr || !callToPtr
-              || !refFromPtr || !refToPtr || !refKindPtr || !countsPtr
-            ) {
-              throw new Error('program_scan:oom');
-            }
-
-            const memBuf = ex.memory.buffer;
-            const srcWords = new Uint32Array(wordsU32.buffer, wordsU32.byteOffset + pos * 4, n);
-            new Uint32Array(memBuf, wordsPtr, n).set(srcWords);
-
-            const st = ex.hex_arm64_program_scan_chunk(
-              wordsPtr,
-              n,
-              kindsPtr,
-              callFromPtr,
-              callToPtr,
-              n,
-              refFromPtr,
-              refToPtr,
-              refKindPtr,
-              n,
-              countsPtr,
-            );
-            if (st !== HEX_OK) {
-              throw new Error(`program_scan:status_${st}`);
-            }
-
-            const outBuf = ex.memory.buffer;
-            const counts = new Uint32Array(outBuf, countsPtr, 2);
-            const nCalls = counts[0];
-            const nRefs = counts[1];
-            onSubChunk(
-              new Uint8Array(outBuf, kindsPtr, n),
-              nCalls > 0 ? new BigUint64Array(outBuf, callFromPtr, nCalls) : null,
-              nCalls > 0 ? new BigUint64Array(outBuf, callToPtr, nCalls) : null,
-              nCalls,
-              nRefs > 0 ? new BigUint64Array(outBuf, refFromPtr, nRefs) : null,
-              nRefs > 0 ? new BigUint64Array(outBuf, refToPtr, nRefs) : null,
-              nRefs > 0 ? new Uint8Array(outBuf, refKindPtr, nRefs) : null,
-              nRefs,
-            );
-          } catch (err) {
-            dispose();
-            if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
-              noteFallback('program_scan', 'wasm_exception');
-            }
-            throw err;
-          } finally {
+        inScanChunk = true;
+        try {
+          const total = count >>> 0;
+          let pos = 0;
+          while (pos < total) {
+            const n = Math.min(SUB_CHUNK_WORDS, total - pos);
+            let kindsCopy;
+            let callFromCopy;
+            let callToCopy;
+            let nCalls;
+            let refFromCopy;
+            let refToCopy;
+            let refKindCopy;
+            let nRefs;
             try {
               ex.hex_engine_scratch_reset();
-            } catch {
-              // ignore scratch reset failure after trap
+              const wordsPtr = ex.hex_engine_scratch_alloc(n * 4) >>> 0;
+              const kindsPtr = ex.hex_engine_scratch_alloc(n) >>> 0;
+              const callFromPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
+              const callToPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
+              const refFromPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
+              const refToPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
+              const refKindPtr = ex.hex_engine_scratch_alloc(n) >>> 0;
+              const countsPtr = ex.hex_engine_scratch_alloc(16) >>> 0;
+              if (
+                !wordsPtr || !kindsPtr || !callFromPtr || !callToPtr
+                || !refFromPtr || !refToPtr || !refKindPtr || !countsPtr
+              ) {
+                throw new Error('program_scan:oom');
+              }
+
+              const memBuf = ex.memory.buffer;
+              const srcWords = new Uint32Array(wordsU32.buffer, wordsU32.byteOffset + pos * 4, n);
+              new Uint32Array(memBuf, wordsPtr, n).set(srcWords);
+
+              const st = ex.hex_arm64_program_scan_chunk(
+                wordsPtr,
+                n,
+                kindsPtr,
+                callFromPtr,
+                callToPtr,
+                n,
+                refFromPtr,
+                refToPtr,
+                refKindPtr,
+                n,
+                countsPtr,
+              );
+              if (st !== HEX_OK) {
+                throw new Error(`program_scan:status_${st}`);
+              }
+
+              const outBuf = ex.memory.buffer;
+              const counts = new Uint32Array(outBuf, countsPtr, 2);
+              nCalls = counts[0];
+              nRefs = counts[1];
+              kindsCopy = new Uint8Array(outBuf, kindsPtr, n).slice();
+              callFromCopy = nCalls > 0 ? new BigUint64Array(outBuf, callFromPtr, nCalls).slice() : null;
+              callToCopy = nCalls > 0 ? new BigUint64Array(outBuf, callToPtr, nCalls).slice() : null;
+              refFromCopy = nRefs > 0 ? new BigUint64Array(outBuf, refFromPtr, nRefs).slice() : null;
+              refToCopy = nRefs > 0 ? new BigUint64Array(outBuf, refToPtr, nRefs).slice() : null;
+              refKindCopy = nRefs > 0 ? new Uint8Array(outBuf, refKindPtr, nRefs).slice() : null;
+            } catch (err) {
+              dispose();
+              noteFallback('program_scan', 'wasm_exception');
+              throw err;
+            } finally {
+              try {
+                ex.hex_engine_scratch_reset();
+              } catch {
+                // ignore scratch reset failure after trap
+              }
             }
+            onSubChunk(
+              kindsCopy,
+              callFromCopy,
+              callToCopy,
+              nCalls,
+              refFromCopy,
+              refToCopy,
+              refKindCopy,
+              nRefs,
+            );
+            pos += n;
           }
-          pos += n;
+        } finally {
+          inScanChunk = false;
         }
       },
     };
@@ -8125,9 +8134,8 @@ export function rewriteTypedPointersWasm(text, readableMode = false) {
     if (outLen === 0 || outLen >= dstCap) return null;
 
     return textDecoder.decode(new Uint8Array(ex.memory.buffer, dstPtr, outLen));
-  } catch (err) {
-    if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) wasmModuleApi?.invalidateHexEngineInstanceOnTrap?.();
-    return null;
+  } catch {
+    return noteFallback('decompile', 'wasm_exception');
   } finally {
     try {
       ex.hex_engine_scratch_reset();

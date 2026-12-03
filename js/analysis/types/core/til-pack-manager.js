@@ -61,20 +61,46 @@ export function validateCommunityMirrorUrl(urlStr) {
   if (parsed.protocol !== 'https:') {
     return { ok: false, error: 'Community mirror must use https:' };
   }
-  const host = parsed.hostname.toLowerCase();
+  const rawHost = parsed.hostname.toLowerCase();
+  const host = rawHost.replace(/\.+$/, '');
+  const unwrapped = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  const isPrivateIpv4 = (ip) => (
+    ip === '0.0.0.0' ||
+    /^0\./.test(ip) ||
+    /^127\./.test(ip) ||
+    /^10\./.test(ip) ||
+    /^192\.168\./.test(ip) ||
+    /^172\.(?:1[6-9]|2\d|3[0-1])\./.test(ip) ||
+    /^169\.254\./.test(ip)
+  );
+  const extractMappedIpv4 = (v6) => {
+    const dotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(v6);
+    if (dotted) return dotted[1];
+    const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v6);
+    if (hex) {
+      const hi = parseInt(hex[1], 16);
+      const lo = parseInt(hex[2], 16);
+      return `${(hi >> 8) & 0xFF}.${hi & 0xFF}.${(lo >> 8) & 0xFF}.${lo & 0xFF}`;
+    }
+    return null;
+  };
+  const mappedV4 = extractMappedIpv4(unwrapped);
+  const isPrivateIpv6 = (
+    unwrapped === '::' ||
+    unwrapped === '::1' ||
+    /^fe[89ab][0-9a-f]?:/.test(unwrapped) ||
+    /^f[cd][0-9a-f]{2}:/.test(unwrapped) ||
+    (mappedV4 !== null && isPrivateIpv4(mappedV4))
+  );
   if (
-    host === 'localhost' ||
-    host === '127.0.0.1' ||
-    host === '::1' ||
-    host === '[::1]' ||
-    host === '0.0.0.0' ||
-    host.endsWith('.local') ||
-    /^10\./.test(host) ||
-    /^192\.168\./.test(host) ||
-    /^172\.(?:1[6-9]|2\d|3[0-1])\./.test(host) ||
-    /^169\.254\./.test(host)
+    !unwrapped ||
+    unwrapped === 'localhost' ||
+    unwrapped.endsWith('.localhost') ||
+    unwrapped.endsWith('.local') ||
+    isPrivateIpv4(unwrapped) ||
+    isPrivateIpv6
   ) {
-    return { ok: false, error: `Private or local host '${host}' is rejected` };
+    return { ok: false, error: `Private or local host '${rawHost}' is rejected` };
   }
   return { ok: true, url: parsed.toString() };
 }
@@ -407,6 +433,14 @@ export class TilPackManager {
 
     const targetSlot = this._pickSlotForMount(preferredSlot);
     const evictedPackId = this.slots[targetSlot]?.packId || null;
+
+    const tidBase = this._allocateTidBase(packId);
+    const view = new Til1View(tilBytes, {
+      tidBase,
+      tidCap: PACK_LIMITS.TID_STRIDE_PER_SLOT,
+      packId,
+    });
+
     if (evictedPackId) {
       this._evictionLog.push({
         evictedPackId,
@@ -415,13 +449,6 @@ export class TilPackManager {
         seq: this._accessSeq,
       });
     }
-
-    const tidBase = this._allocateTidBase(packId);
-    const view = new Til1View(tilBytes, {
-      tidBase,
-      tidCap: PACK_LIMITS.TID_STRIDE_PER_SLOT,
-      packId,
-    });
 
     const entry = {
       packId,

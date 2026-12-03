@@ -40,7 +40,25 @@ export function detectBinary(input, options = {}) {
       if (r.length < 0x40) return { format: 'unknown' };
       const pe = r.u32(0x3c, true);
       if (pe + 4 > r.length || r.u32(pe, true) !== 0x00004550) return { format: 'unknown' };
-      return { format: 'pe' };
+      let hasClrHeader = false;
+      if (pe + 24 <= r.length) {
+        const optSize = r.u16(pe + 20, true);
+        const optOff = pe + 24;
+        if (optSize >= 2 && optOff + 2 <= r.length) {
+          const magic = r.u16(optOff, true);
+          const ddCountOff = magic === 0x10b ? optOff + 92 : magic === 0x20b ? optOff + 108 : -1;
+          const ddOff = magic === 0x10b ? optOff + 96 : magic === 0x20b ? optOff + 112 : -1;
+          if (ddCountOff >= 0 && ddCountOff + 4 <= r.length && ddOff + 15 * 8 <= optOff + optSize && ddOff + 15 * 8 <= r.length) {
+            const numDirs = r.u32(ddCountOff, true);
+            if (numDirs > 14) {
+              const clrRva = r.u32(ddOff + 14 * 8, true);
+              const clrSize = r.u32(ddOff + 14 * 8 + 4, true);
+              if (clrRva !== 0 && clrSize !== 0) hasClrHeader = true;
+            }
+          }
+        }
+      }
+      return hasClrHeader ? { format: 'pe', clr: true, managed: true } : { format: 'pe' };
     }
     const le = r.u32(0, true);
     const be = r.u32(0, false);

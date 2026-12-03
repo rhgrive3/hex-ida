@@ -3,7 +3,7 @@ const typeWords = (type) => type === 'J' || type === 'D' ? 2 : 1;
 function registerKind(type) {
   if (type === 'J' || type === 'D') return 'wide';
   if (typeof type === 'string' && (type.startsWith('L') || type.startsWith('['))) return 'object';
-  if (typeof type === 'string' && 'ZBCSI'.includes(type)) return 'int';
+  if (typeof type === 'string' && type.length === 1 && 'ZBCSI'.includes(type)) return 'int';
   if (type === 'F') return 'float';
   return null;
 }
@@ -12,7 +12,7 @@ const finding = (code, details = {}) => ({ code, ...details });
 
 export function validateLinearIntRegisterDataflow(meta, image) {
   const facts = Array.isArray(meta?.facts) ? meta.facts : [];
-  if (!facts.length || meta?.triesSize !== 0) return { complete:false, errors:[], provenOffsets:[] };
+  if (!facts.length || meta?.triesSize !== 0 || meta?.scanComplete === false) return { complete:false, errors:[], provenOffsets:[] };
   if (facts.some((fact) => ![0xb0, 0x0f].includes(fact?.opcode)
     || fact?.branch != null || fact?.invoke || fact?.moveResult || fact?.moveException)) {
     return { complete:false, errors:[], provenOffsets:[] };

@@ -140,7 +140,9 @@ function ownDataProperty(input, key, code) {
   return { present:true, value:descriptor.value };
 }
 
-function snapshotSerializableData(value, code, seen = new WeakSet()) {
+const MAX_SERIALIZABLE_DEPTH = 64;
+function snapshotSerializableData(value, code, seen = new WeakSet(), depth = 0) {
+  if (depth > MAX_SERIALIZABLE_DEPTH) fail(code);
   if (value === null || typeof value === 'string' || typeof value === 'boolean' || typeof value === 'bigint') return jsonSafe(value);
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) fail(code);
@@ -179,7 +181,7 @@ function snapshotSerializableData(value, code, seen = new WeakSet()) {
     catch { fail(code); }
     if (descriptor == null || descriptor.enumerable !== true || !Object.hasOwn(descriptor, 'value')) fail(code);
     Object.defineProperty(out, key, {
-      value:snapshotSerializableData(descriptor.value, code, seen),
+      value:snapshotSerializableData(descriptor.value, code, seen, depth + 1),
       enumerable:true,
       configurable:true,
       writable:true,
@@ -300,7 +302,8 @@ function assertNotAborted(options) {
   }
 }
 
-function strictSerializable(value, code, seen = new WeakSet()) {
+function strictSerializable(value, code, seen = new WeakSet(), depth = 0) {
+  if (depth > MAX_SERIALIZABLE_DEPTH) fail(code);
   if (value === null || typeof value === 'string' || typeof value === 'boolean' || typeof value === 'bigint') return;
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) fail(code);
@@ -319,9 +322,9 @@ function strictSerializable(value, code, seen = new WeakSet()) {
   if (seen.has(value)) fail(code);
   seen.add(value);
   if (Array.isArray(value)) {
-    for (const item of value) strictSerializable(item, code, seen);
+    for (const item of value) strictSerializable(item, code, seen, depth + 1);
   } else {
-    for (const item of Object.values(value)) strictSerializable(item, code, seen);
+    for (const item of Object.values(value)) strictSerializable(item, code, seen, depth + 1);
   }
   seen.delete(value);
 }

@@ -143,8 +143,19 @@ function replacementRange(lines, term, label) {
   const indent = lines[start].indent || 0;
   for (let i = start + 1; i < lines.length; i++) {
     const text = lines[i].text || '';
+    const trimmed = text.trim();
     if (text.includes(`goto ${label}`)) hasBackEdge = true;
-    if ((lines[i].indent || 0) === indent && text === '}') { end = i + 1; break; }
+    if ((lines[i].indent || 0) === indent && /^\}\s*else\b/.test(trimmed)) return null;
+    if ((lines[i].indent || 0) === indent && trimmed === '}') {
+      for (let j = i + 1; j < lines.length; j++) {
+        const nt = String(lines[j]?.text || '').trim();
+        if (!nt) continue;
+        if (/^else\b/.test(nt)) return null;
+        break;
+      }
+      end = i + 1;
+      break;
+    }
   }
   return hasBackEdge && end > start ? { start, end } : null;
 }
@@ -155,7 +166,7 @@ function replacementRange(lines, term, label) {
  * step, self back-edge and single exit. Otherwise the original structure stays.
  */
 export function repairCanonicalPostTestLoop(result, blockAddress) {
-  if (!result?.semantic || !result.ir) return result;
+  if (!result?.semantic || !result.ir || typeof blockAddress !== 'function') return result;
   if ((result.lines || []).some((l) => /\bwhile\s*\(|\bdo\s*\{/.test(l.text || ''))) return result;
 
   const byHeader = new Map();
@@ -191,7 +202,10 @@ export function repairCanonicalPostTestLoop(result, blockAddress) {
 
     const type = result.types?.values?.get(iv.value.id)?.name;
     const typeName = !type || type === 'unknown' ? 'int64' : type;
-    const step = iv.step === 1n ? `${iv.name}++;` : iv.step === -1n ? `${iv.name}--;` : `${iv.name} += ${iv.step};`;
+    const ivBits = BigInt(iv.value?.bits || 64);
+    const unsignedNeg1 = (1n << ivBits) - 1n;
+    const isDec = iv.step === -1n || iv.step === unsignedNeg1;
+    const step = iv.step === 1n ? `${iv.name}++;` : isDec ? `${iv.name}--;` : `${iv.name} += ${iv.step};`;
     const indent = result.lines[range.start].indent || 1;
     const replacement = [
       { kind: 'decl', indent, text: `${typeName} ${iv.name} = ${init};`, row: block.startRow, addr: headerAddr, note: null },

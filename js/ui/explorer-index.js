@@ -274,24 +274,38 @@ export function stringQueryIndexStats(rows) {
 export async function queryStrings(rows, query, { signal, offset = 0, limit = 200 } = {}) {
   if (signal?.aborted) throw abortError();
   const sourceRows = rows || [];
+  const rawOffset = Number(offset);
+  const rawLimit = Number(limit);
+  const safeOffset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
+  const safeLimit = Number.isFinite(rawLimit) ? Math.max(0, Math.trunc(rawLimit)) : 200;
   const q = String(query || '').trim().toLowerCase();
-  if (!q) return sourceRows;
+  if (!q) {
+    const out = safeLimit > 0 ? sourceRows.slice(safeOffset, safeOffset + safeLimit) : [];
+    const hasMore = safeLimit > 0 && (safeOffset + out.length) < sourceRows.length;
+    Object.defineProperty(out, 'queryPage', { value:{ offset:safeOffset, limit:safeLimit, returned:out.length,
+      total:sourceRows.complete === false ? null : sourceRows.length,
+      next:hasMore ? safeOffset + out.length : null }, configurable:true });
+    for (const key of ['complete','truncated','truncationReason','scannedBytes','unscannedRegions']) {
+      if (key in sourceRows) Object.defineProperty(out, key, { value:sourceRows[key], enumerable:false, configurable:true });
+    }
+    return out;
+  }
   const state = stringIndexState(sourceRows);
   const out = [];
   let matched = 0;
   let scanned = 0;
-  for (let i = 0; i < sourceRows.length && out.length < limit; i++) {
+  for (let i = 0; i < sourceRows.length && out.length < safeLimit; i++) {
     if (signal?.aborted) throw abortError();
     const record = await normalizedStringRecord(sourceRows, state, i, signal);
     scanned = i + 1;
     if (!record.lower.includes(q)) continue;
-    if (matched++ < offset) continue;
+    if (matched++ < safeOffset) continue;
     out.push(record.row);
   }
-  const hasMore = scanned < sourceRows.length;
-  Object.defineProperty(out, 'queryPage', { value:{ offset, limit, returned:out.length,
+  const hasMore = safeLimit > 0 && scanned < sourceRows.length;
+  Object.defineProperty(out, 'queryPage', { value:{ offset:safeOffset, limit:safeLimit, returned:out.length,
     total:hasMore || sourceRows.complete === false ? null : matched,
-    next:hasMore ? offset + out.length : null }, configurable:true });
+    next:hasMore && out.length > 0 ? safeOffset + out.length : null }, configurable:true });
   for (const key of ['complete','truncated','truncationReason','scannedBytes','unscannedRegions']) {
     if (key in sourceRows) Object.defineProperty(out, key, { value:sourceRows[key], enumerable:false, configurable:true });
   }

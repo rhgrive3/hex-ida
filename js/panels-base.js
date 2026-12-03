@@ -694,7 +694,13 @@ function showFeatureWords(app, feature) {
 
 function trimText(s, n) {
   const text = String(s || '').replace(/\s+/g, ' ');
-  return text.length > n ? text.slice(0, n) + '…' : text;
+  if (text.length <= n) return text;
+  let end = Math.max(0, n);
+  if (end > 0) {
+    const c = text.charCodeAt(end - 1);
+    if (c >= 0xd800 && c <= 0xdbff) end--;
+  }
+  return text.slice(0, end) + '…';
 }
 
 /* ── 文字列の一覧 ────────────────────────────────────────── */

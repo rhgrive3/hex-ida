@@ -2300,6 +2300,9 @@ HexStatus try_emit_x86_64_general(
     off += 1u;
     ++insn_count;
   }
+  if (off < byte_len) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
   if (valid_insn_count == 0u && saw_truncated) {
     return HEX_ERR_UNSUPPORTED;
   }
@@ -2397,6 +2400,9 @@ HexStatus try_emit_x86_64_general(
           target_idx[i] = tidx;
           if (label_refs[tidx] < 0xffffu) ++label_refs[tidx];
         } else {
+          if (d.target >= base_addr && (d.target - base_addr) < static_cast<uint64_t>(byte_len)) {
+            return HEX_ERR_UNSUPPORTED;
+          }
           // External jump / tail call
           add_unique_u64(callees, &callee_count, kMaxGeneralCallees, d.target);
           if (abi_id == HEX_X86_ABI_MICROSOFT_X64) {

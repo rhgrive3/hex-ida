@@ -45,11 +45,17 @@ export function gunzipWithLimit(
   const limit = Math.floor(maxBytes);
   // Transparent HTTP decompression guard: if payload lacks gzip magic 0x1f 0x8b,
   // validate against decompressed limit and return as-is.
+  if (gzBytes.length === 1 && gzBytes[0] === 0x1f) {
+    throw new Error('hexsig-hub: truncated gzip header');
+  }
   if (gzBytes.length >= 2 && !(gzBytes[0] === 0x1f && gzBytes[1] === 0x8b)) {
     if (gzBytes.length > limit) {
       throw new RangeError(`hexsig-hub: decompressed pack exceeds limit (${gzBytes.length} > ${limit})`);
     }
     return gzBytes;
+  }
+  if (gzBytes.length >= 2 && gzBytes[0] === 0x1f && gzBytes[1] === 0x8b && gzBytes.length < 18) {
+    throw new Error('hexsig-hub: truncated gzip stream');
   }
   if (gzBytes.length > maxCompressedBytes) {
     throw new RangeError(`hexsig-hub: compressed pack exceeds limit (${gzBytes.length} > ${maxCompressedBytes})`);
@@ -57,19 +63,24 @@ export function gunzipWithLimit(
 
   const chunks = [];
   let total = 0;
+  let finished = false;
 
-  const gunzip = new Gunzip((chunk) => {
+  const gunzip = new Gunzip((chunk, final) => {
     total += chunk.length;
     if (total > limit) {
       throw new RangeError(`hexsig-hub: decompressed pack exceeds limit (${total} > ${limit})`);
     }
     chunks.push(chunk.slice());
+    if (final) finished = true;
   });
 
   const SLICE = 16384;
   for (let off = 0; off < gzBytes.length; off += SLICE) {
     const end = Math.min(gzBytes.length, off + SLICE);
     gunzip.push(gzBytes.subarray(off, end), end === gzBytes.length);
+  }
+  if (gzBytes.length > 0 && !finished) {
+    throw new Error('hexsig-hub: truncated gzip stream');
   }
 
   const out = new Uint8Array(total);
@@ -382,7 +393,11 @@ export function createHexSigHubLoader({ manifest, baseUrl = '', fetchBytes = nul
     },
 
     async loadPack(packId, opts = {}) {
-      if (cache.has(packId)) return cache.get(packId);
+      const effectiveVerify = opts.verifySha256 ?? verifySha256;
+      if (cache.has(packId)) {
+        const entry = cache.get(packId);
+        if (!effectiveVerify || entry.verified) return entry.loaded;
+      }
       const meta = packMap.get(packId);
       if (!meta) throw new Error(`hexsig-hub: unknown packId "${packId}"`);
       const loaded = await loadHexSigPack(meta, {
@@ -391,13 +406,13 @@ export function createHexSigHubLoader({ manifest, baseUrl = '', fetchBytes = nul
         verifySha256,
         ...opts,
       });
-      cache.set(packId, loaded);
+      cache.set(packId, { loaded, verified: Boolean(effectiveVerify) });
       return loaded;
     },
 
     async mountToIndex(packIds = null, opts = {}) {
       const { failClosed = true, ...loadOpts } = opts;
-      const ids = packIds || validManifest.packs.map((p) => p.packId);
+      const ids = [...new Set(packIds || validManifest.packs.map((p) => p.packId))];
       const entries = [];
       const libs = [];
       for (const id of ids) {
@@ -453,7 +468,7 @@ export function selectHexSigPacksForBinary(manifest, {
 
   const scored = [];
   for (const p of packs) {
-    const pArch = String(p.arch || '').toLowerCase();
+    const pArch = String(p.arch || '').toLowerCase().replace(/^aarch64$/, 'arm64').replace(/^arm64e$/, 'arm64').replace(/^x86_64$/, 'x64');
     if (normArch && pArch && pArch !== normArch) continue;
     let score = 100;
     const pFmt = String(p.format || 'elf').toLowerCase();

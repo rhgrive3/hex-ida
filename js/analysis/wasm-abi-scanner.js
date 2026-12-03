@@ -174,15 +174,15 @@ function getWasmExports(opts) {
 function allocWasmBuffers(ex, codeLen, outBytes = OUT_STRUCT_BYTES) {
   if (typeof ex.hex_engine_scratch_alloc === 'function' && typeof ex.hex_engine_scratch_reset === 'function') {
     ex.hex_engine_scratch_reset();
-    const inPtr = ex.hex_engine_scratch_alloc(codeLen);
-    const outPtr = ex.hex_engine_scratch_alloc(outBytes);
+    const inPtr = ex.hex_engine_scratch_alloc(codeLen) >>> 0;
+    const outPtr = ex.hex_engine_scratch_alloc(outBytes) >>> 0;
     if (!inPtr || !outPtr) return null;
     return { inPtr, outPtr };
   }
   if (ex.__heap_base != null && ex.memory && ex.memory.buffer) {
     const rawBase = typeof ex.__heap_base === 'object' ? ex.__heap_base.value : Number(ex.__heap_base);
     if (!Number.isFinite(rawBase) || rawBase < 0) return null;
-    const inPtr = ((rawBase >>> 0) + 7) & ~7;
+    const inPtr = (((rawBase >>> 0) + 7) & ~7) >>> 0;
     const outPtr = ((inPtr + codeLen + 7) & ~7) >>> 0;
     const needed = outPtr + outBytes;
     if (needed > ex.memory.buffer.byteLength) {
@@ -233,8 +233,11 @@ export function decodeArm64AbiV2Buffer(buffer, byteOffset, { truncated = false, 
     return null;
   }
 
-  const availBytes = Math.min(maxBytes, buffer.byteLength - byteOffset);
-  if (availBytes < ABI_V2_HEADER_BYTES) return null;
+  const effMaxBytes = Number.isFinite(maxBytes) && maxBytes >= 0
+    ? Math.floor(maxBytes)
+    : ABI_V2_OUT_BUFFER_BYTES;
+  const availBytes = Math.min(effMaxBytes, buffer.byteLength - byteOffset);
+  if (!Number.isFinite(availBytes) || availBytes < ABI_V2_HEADER_BYTES) return null;
 
   const dv = new DataView(buffer, byteOffset, availBytes);
   const magic = dv.getUint32(0x00, true);

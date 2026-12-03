@@ -65,6 +65,23 @@ function checkBalancedDelimiters(str) {
   return stack.length === 0;
 }
 
+function canonicalPhysicalReg(reg) {
+  const r = String(reg ?? '').trim().toLowerCase();
+  let m;
+  if ((m = /^[xw](\d{1,2})$/.exec(r))) return `arm64:gp:${m[1]}`;
+  if ((m = /^[bhsdqv](\d{1,2})$/.exec(r))) return `arm64:fp:${m[1]}`;
+  if ((m = /^(?:xmm|ymm|zmm)(\d{1,2})$/.exec(r))) return `x64:fp:${m[1]}`;
+  if ((m = /^r(\d{1,2})[dwb]?$/.exec(r))) return `x64:gp:r${m[1]}`;
+  if (/^(?:rax|eax|ax|al|ah)$/.test(r)) return 'x64:gp:ax';
+  if (/^(?:rbx|ebx|bx|bl|bh)$/.test(r)) return 'x64:gp:bx';
+  if (/^(?:rcx|ecx|cx|cl|ch)$/.test(r)) return 'x64:gp:cx';
+  if (/^(?:rdx|edx|dx|dl|dh)$/.test(r)) return 'x64:gp:dx';
+  if (/^(?:rsi|esi|si|sil)$/.test(r)) return 'x64:gp:si';
+  if (/^(?:rdi|edi|di|dil)$/.test(r)) return 'x64:gp:di';
+  if (/^(?:rbp|ebp|bp|bpl)$/.test(r)) return 'x64:gp:bp';
+  return r;
+}
+
 function validateUsercallLocation(locRaw) {
   const loc = String(locRaw ?? '').trim();
   if (!loc) return { ok: false, error: 'Empty @<...> register/stack location' };
@@ -77,12 +94,16 @@ function validateUsercallLocation(locRaw) {
     const parts = loc.split(':').map((p) => p.trim());
     if (parts.length !== 2) return { ok: false, error: `Invalid register pair: ${loc}` };
     const [hi, lo] = parts;
-    if (hi.toLowerCase() === lo.toLowerCase()) {
-      return { ok: false, error: `Duplicate register in pair: ${loc}` };
+    const armHi = VALID_ARM64_REG_RE.test(hi);
+    const armLo = VALID_ARM64_REG_RE.test(lo);
+    const x64Hi = VALID_X64_REG_RE.test(hi);
+    const x64Lo = VALID_X64_REG_RE.test(lo);
+    if (!((armHi && armLo) || (x64Hi && x64Lo))) {
+      return { ok: false, error: `Invalid or cross-architecture register pair: ${loc}` };
     }
-    const okHi = VALID_ARM64_REG_RE.test(hi) || VALID_X64_REG_RE.test(hi);
-    const okLo = VALID_ARM64_REG_RE.test(lo) || VALID_X64_REG_RE.test(lo);
-    if (!okHi || !okLo) return { ok: false, error: `Unknown register in pair: ${loc}` };
+    if (canonicalPhysicalReg(hi) === canonicalPhysicalReg(lo)) {
+      return { ok: false, error: `Duplicate physical register in pair: ${loc}` };
+    }
     return { ok: true, kind: 'pair', loc, regs: [hi.toLowerCase(), lo.toLowerCase()] };
   }
   if (VALID_ARM64_REG_RE.test(loc) || VALID_X64_REG_RE.test(loc)) {
@@ -136,7 +157,7 @@ function validateSimpleTypeExpr(rawType) {
   if (UNSAFE_HTML_RE.test(cleaned)) {
     errors.push('Invalid characters (< or >) in C type');
   }
-  if (/[;{}?`$\\]/.test(cleaned)) {
+  if (/[;{}?`$\\#+\-/%^&|!~=@]/.test(cleaned)) {
     errors.push('Disallowed punctuation in C type expression');
   }
   if (!checkBalancedDelimiters(cleaned)) {
@@ -289,8 +310,9 @@ export function validateCTypeSyntax(input, targetKind = 'local') {
               ? info.regs
               : [info.loc.toLowerCase()];
             for (const key of regs) {
-              if (seenRegs.has(key)) errors.push(`Duplicate ABI register: ${key}`);
-              seenRegs.add(key);
+              const phys = canonicalPhysicalReg(key);
+              if (seenRegs.has(phys)) errors.push(`Duplicate ABI register: ${key}`);
+              seenRegs.add(phys);
             }
           }
           return '';

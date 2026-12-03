@@ -120,6 +120,15 @@ function normalizeObservation(raw, offsetToTop = 0) {
   };
 }
 
+function naturalAlignment(width, archPtrBytes) {
+  if (!Number.isFinite(width) || width <= 0) return 1;
+  if (width === 16) return 16;
+  if (Number.isInteger(width) && (width & (width - 1)) === 0) {
+    return Math.min(width, archPtrBytes);
+  }
+  return 1;
+}
+
 function resolveBitfields(obsList, containerWidth) {
   const bfObs = obsList.filter(
     (o) => ((o.obsFlags & OBS_FLAGS.HAS_BITFIELD) !== 0 || o.bfWidth > 0) && o.bfWidth > 0
@@ -130,7 +139,13 @@ function resolveBitfields(obsList, containerWidth) {
   for (const o of bfObs) {
     const lsb = o.bfLsb;
     const width = o.bfWidth;
-    if (lsb < 0 || width <= 0 || lsb + width > containerWidth * 8) {
+    if (
+      !Number.isFinite(lsb) ||
+      !Number.isFinite(width) ||
+      lsb < 0 ||
+      width <= 0 ||
+      lsb + width > containerWidth * 8
+    ) {
       // Fail-Closed to scalar container on invalid bitfield bounds
       return null;
     }
@@ -246,7 +261,7 @@ function summarizeBucket(offset, width, obsList, archPtrBytes) {
       name: nameHint || `u_${offset.toString(16)}`,
       offset,
       size: width,
-      alignment: Math.min(width, archPtrBytes),
+      alignment: naturalAlignment(width, archPtrBytes),
       variants,
       bitfields: null,
       strideBytes: maxStride,
@@ -265,7 +280,7 @@ function summarizeBucket(offset, width, obsList, archPtrBytes) {
     typeClass: primaryClass,
     offset,
     size: width,
-    alignment: Math.min(width, archPtrBytes),
+    alignment: naturalAlignment(width, archPtrBytes),
     signed: signedVotes > unsignedVotes,
     signedVotes,
     unsignedVotes,
@@ -300,7 +315,7 @@ export function recoverStructLayout(observations, options = {}) {
 
   for (const raw of observations || []) {
     const obs = normalizeObservation(raw, offsetToTop);
-    if (obs.accessWidth <= 0) continue;
+    if (!Number.isFinite(obs.accessWidth) || obs.accessWidth <= 0) continue;
     if (isolateStackSlots && obs.baseKind === OBS_BASE_KIND.STACK_SLOT) {
       isolatedStack += 1;
       continue;
@@ -309,7 +324,7 @@ export function recoverStructLayout(observations, options = {}) {
       polymorphicBlocked += 1;
       continue;
     }
-    if (obs.offset < 0) {
+    if (!Number.isFinite(obs.offset) || obs.offset < 0) {
       rejectedNegative += 1;
       continue;
     }
@@ -402,10 +417,7 @@ export function recoverStructLayout(observations, options = {}) {
           name: `union_${clusterStart.toString(16)}`,
           offset: clusterStart,
           size: clusterSize,
-          alignment: Math.min(
-            archPtrBytes,
-            cluster.reduce((m, c) => Math.max(m, c.alignment || 1), 1)
-          ),
+          alignment: cluster.reduce((m, c) => Math.max(m, c.alignment || 1), 1),
           variants,
           bitfields: null,
           evidenceCount: totalEvidence,
@@ -436,7 +448,7 @@ export function recoverStructLayout(observations, options = {}) {
     }
     members.push(field);
     cursor = Math.max(cursor, field.offset + field.size);
-    const fAlign = packed ? 1 : Math.max(1, Math.min(archPtrBytes, field.alignment || 1));
+    const fAlign = packed ? 1 : Math.max(1, field.alignment || 1);
     if (fAlign > maxAlign) maxAlign = fAlign;
   }
 

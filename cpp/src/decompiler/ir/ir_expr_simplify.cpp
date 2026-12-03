@@ -979,6 +979,7 @@ bool fold_nzcv_comparison(
     const uint64_t sign_mask = (w == 32u) ? 0x80000000ULL : (1ULL << 63u);
     if (mask_width(mask_imm, w) == sign_mask) {
       out->op = (c == 0x0u) ? CMP_SGE : CMP_SLT;
+      out->rhs = kNoVal;
       out->is_signed = 1u;
       out->rhs_is_zero = 1u;
       return true;

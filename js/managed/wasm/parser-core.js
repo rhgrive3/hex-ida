@@ -3,9 +3,18 @@ import { createManagedImageId, createManagedModuleId } from '../shared/identity.
 
 function fail(code) { throw new TypeError(code); }
 
+function normalizeWasmBytes(bytes) {
+  if (!bytes) return null;
+  if (bytes instanceof Uint8Array) return bytes;
+  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+  if (Array.isArray(bytes)) return Uint8Array.from(bytes);
+  return null;
+}
+
 export function probeWasm(bytes) {
-  if (!bytes || bytes.length < 8) return { supported: false, confidence: 0, reason: 'too-small' };
-  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const u8 = normalizeWasmBytes(bytes);
+  if (!u8 || u8.length < 8) return { supported: false, confidence: 0, reason: 'too-small' };
   if (u8[0] === 0x00 && u8[1] === 0x61 && u8[2] === 0x73 && u8[3] === 0x6d) {
     const version = (u8[4] | (u8[5] << 8) | (u8[6] << 16) | (u8[7] << 24)) >>> 0;
     if (version === 1) return { supported: true, confidence: 1.0, formatVersion: '1', vmSpecEdition: 'core-3.0' };
@@ -29,6 +38,7 @@ export function decodeName(bytes,offset,budget=null){const{value:len,nextOffset}
 
 const WASM_VALUE_TYPES=new Set([0x7f,0x7e,0x7d,0x7c,0x7b,0x70,0x6f]);
 const WASM_MEMORY32_MAX_PAGES=65536;
+const WASM_MEMORY64_MAX_PAGES=1n<<48n;
 const WASM_MODULE_LOCAL_BUDGET=1000000;
 // #8708: parser-wide module admission budget. A single shared accounting
 // surface covers every top-level record vector, retained object materialization,
@@ -107,10 +117,10 @@ const WASM_ABSTRACT_HEAP_TYPES=new Set([0x74,0x73,0x72,0x71,0x70,0x6f,0x6e,0x6d,
 function readHeapType(bytes,offset,code,heapTypeIndices){if(offset>=bytes.length)fail(code);const first=bytes[offset];if(WASM_ABSTRACT_HEAP_TYPES.has(first))return{value:first,typeIndex:null,nextOffset:offset+1};const r=decodeSleb128(bytes,offset);if(r.value<0)fail(code);if(heapTypeIndices)heapTypeIndices.push(r.value);return{value:null,typeIndex:r.value,nextOffset:r.nextOffset};}
 export function decodeUleb128_64(bytes,offset){let result=0n,shift=0n,pos=offset,count=0;while(pos<bytes.length&&count<10){const byte=bytes[pos++];count++;validateLebWidth(byte,count,64,false,'wasm-malformed-uleb128-64');result|=BigInt(byte&0x7f)<<shift;if((byte&0x80)===0)return{value:result,nextOffset:pos};shift+=7n;}fail('wasm-malformed-uleb128-64');}
 function readLimits(bytes,offset,code,{allowI64=false}={}){let r=readByte(bytes,offset,code);const flags=r.value;let pos=r.nextOffset;const i64=(flags&4)!==0;if((flags&~(allowI64?0x07:0x03))!==0||(i64&&(flags&0x02)!==0))fail(`${code}-flags`);const minR=i64?decodeUleb128_64(bytes,pos):decodeUleb128(bytes,pos);pos=minR.nextOffset;let max=null;if(flags&1){const maxR=i64?decodeUleb128_64(bytes,pos):decodeUleb128(bytes,pos);pos=maxR.nextOffset;max=maxR.value;if(max<minR.value)fail(`${code}-max-less-than-min`);}const value={min:minR.value,max,shared:Boolean(flags&2),addressType:i64?'i64':'i32',flags};return{value,nextOffset:pos};}
-function readMemoryLimits(bytes,offset){const lim=readLimits(bytes,offset,'wasm-invalid-memory-limits',{allowI64:true});if(lim.value.shared&&lim.value.max==null)fail('wasm-invalid-memory-limits-shared-requires-maximum');if(lim.value.addressType==='i32'&&(lim.value.min>WASM_MEMORY32_MAX_PAGES||(lim.value.max!=null&&lim.value.max>WASM_MEMORY32_MAX_PAGES)))fail('wasm-invalid-memory-limits-page-limit');return lim;}
+function readMemoryLimits(bytes,offset){const lim=readLimits(bytes,offset,'wasm-invalid-memory-limits',{allowI64:true});if(lim.value.shared&&lim.value.max==null)fail('wasm-invalid-memory-limits-shared-requires-maximum');if(lim.value.addressType==='i32'&&(lim.value.min>WASM_MEMORY32_MAX_PAGES||(lim.value.max!=null&&lim.value.max>WASM_MEMORY32_MAX_PAGES)))fail('wasm-invalid-memory-limits-page-limit');if(lim.value.addressType==='i64'&&(lim.value.min>WASM_MEMORY64_MAX_PAGES||(lim.value.max!=null&&lim.value.max>WASM_MEMORY64_MAX_PAGES)))fail('wasm-invalid-memory-limits-page-limit');return lim;}
 function readTableType(bytes,offset){const elem=readValueType(bytes,offset,'wasm-invalid-table-element-type');if(elem.value!==0x70&&elem.value!==0x6f)fail('wasm-invalid-table-element-type');const lim=readLimits(bytes,elem.nextOffset,'wasm-invalid-table-limits',{allowI64:true});if(lim.value.shared)fail('wasm-invalid-table-limits-shared-unsupported');return{value:{elemType:elem.value,...lim.value},nextOffset:lim.nextOffset};}
 function readGlobalType(bytes,offset){const vt=readValueType(bytes,offset,'wasm-invalid-global-value-type');const mut=readByte(bytes,vt.nextOffset,'wasm-truncated-global-mutability');if(mut.value!==0&&mut.value!==1)fail('wasm-invalid-global-mutability');return{value:{valType:vt.value,mutable:mut.value===1},nextOffset:mut.nextOffset};}
-function readConstExpr(bytes,offset,heapTypeIndices,budget=null){const start=offset;let pos=offset;const ops=[];while(pos<bytes.length){const opOffset=pos;const op=bytes[pos++];if(budget)budget.chargeObjects(1);if(op===0x0b)return{value:{ops,rawBytes:bytes.subarray(start,pos)},nextOffset:pos};if(op===0x41){const r=decodeSleb128(bytes,pos);pos=r.nextOffset;ops.push({opcode:op,value:r.value});}else if(op===0x42){const r=decodeSleb128_64(bytes,pos);pos=r.nextOffset;ops.push({opcode:op,value:r.value});}else if(op===0x43){if(pos+4>bytes.length)fail('wasm-truncated-const-expr');const dv=new DataView(bytes.buffer,bytes.byteOffset+pos,4);ops.push({opcode:op,value:dv.getFloat32(0,true)});pos+=4;}else if(op===0x44){if(pos+8>bytes.length)fail('wasm-truncated-const-expr');const dv=new DataView(bytes.buffer,bytes.byteOffset+pos,8);ops.push({opcode:op,value:dv.getFloat64(0,true)});pos+=8;}else if(op===0x23||op===0xd2){const r=decodeUleb128(bytes,pos);pos=r.nextOffset;ops.push({opcode:op,index:r.value});}else if(op===0xd0){const t=readHeapType(bytes,pos,'wasm-invalid-ref-null-type',heapTypeIndices);pos=t.nextOffset;ops.push({opcode:op,refType:t.value,typeIndex:t.typeIndex});}else fail(`wasm-unsupported-const-expr-opcode-0x${op.toString(16)}`);if(pos<=opOffset)fail('wasm-invalid-const-expr-progress');}fail('wasm-truncated-const-expr');}
+function readConstExpr(bytes,offset,heapTypeIndices,budget=null){const start=offset;let pos=offset;const ops=[];while(pos<bytes.length){const opOffset=pos;const op=bytes[pos++];if(budget)budget.chargeObjects(1);if(op===0x0b)return{value:{ops,rawBytes:bytes.subarray(start,pos)},nextOffset:pos};if(op===0x41){const r=decodeSleb128(bytes,pos);pos=r.nextOffset;ops.push({opcode:op,value:r.value});}else if(op===0x42){const r=decodeSleb128_64(bytes,pos);pos=r.nextOffset;ops.push({opcode:op,value:r.value});}else if(op===0x43){if(pos+4>bytes.length)fail('wasm-truncated-const-expr');const dv=new DataView(bytes.buffer,bytes.byteOffset+pos,4);ops.push({opcode:op,value:dv.getFloat32(0,true)});pos+=4;}else if(op===0x44){if(pos+8>bytes.length)fail('wasm-truncated-const-expr');const dv=new DataView(bytes.buffer,bytes.byteOffset+pos,8);ops.push({opcode:op,value:dv.getFloat64(0,true)});pos+=8;}else if(op===0x23||op===0xd2){const r=decodeUleb128(bytes,pos);pos=r.nextOffset;ops.push({opcode:op,index:r.value});}else if(op===0xd0){const t=readHeapType(bytes,pos,'wasm-invalid-ref-null-type',heapTypeIndices);pos=t.nextOffset;ops.push({opcode:op,refType:t.value,typeIndex:t.typeIndex});}else if(op===0xfd){const sub=decodeUleb128(bytes,pos);pos=sub.nextOffset;if(sub.value!==0x0c)fail(`wasm-unsupported-const-expr-simd-opcode-${sub.value}`);if(pos+16>bytes.length)fail('wasm-truncated-const-expr');ops.push({opcode:op,subopcode:sub.value,bytes:bytes.subarray(pos,pos+16)});pos+=16;}else fail(`wasm-unsupported-const-expr-opcode-0x${op.toString(16)}`);if(pos<=opOffset)fail('wasm-invalid-const-expr-progress');}fail('wasm-truncated-const-expr');}
 function readIndexVector(bytes,offset,code,budget=null){const countR=decodeUleb128(bytes,offset);let pos=countR.nextOffset;const values=[];for(let i=0;i<countR.value;i++){const r=decodeUleb128(bytes,pos);pos=r.nextOffset;if(budget)budget.chargeValue();values.push(r.value);}return{value:values,nextOffset:pos};}
 function readExprVector(bytes,offset,heapTypeIndices,budget=null){const countR=decodeUleb128(bytes,offset);let pos=countR.nextOffset;const values=[];for(let i=0;i<countR.value;i++){if(budget)budget.chargeValue();const e=readConstExpr(bytes,pos,heapTypeIndices,budget);pos=e.nextOffset;values.push(e.value);}return{value:values,nextOffset:pos};}
 function readElementRefType(bytes,offset){const r=readByte(bytes,offset,'wasm-truncated-element-ref-type');if(r.value!==0x70&&r.value!==0x6f)fail('wasm-invalid-element-ref-type');return r;}
@@ -126,7 +136,7 @@ function readFunctionInstructionImmediate(bytes,offset,opcode,dataCount=null,hea
   if(opcode===0x0c||opcode===0x0d||opcode===0x10||opcode===0x12||opcode===0x14||opcode===0x15||(opcode>=0x20&&opcode<=0x26)||opcode===0xd2)return readFunctionU32(bytes,offset);
   if(opcode===0x11||opcode===0x13)return readFunctionU32(bytes,readFunctionU32(bytes,offset));
   if(opcode===0x0e){const count=decodeUleb128(bytes,offset);let pos=count.nextOffset;for(let i=0;i<=count.value;i++){if(budget)budget.chargeValue();pos=readFunctionU32(bytes,pos);}return pos;}
-  if(opcode===0x1c){const count=decodeUleb128(bytes,offset);let pos=count.nextOffset;for(let i=0;i<count.value;i++){if(budget){budget.checkpoint();budget.chargeValue();}if(pos>=bytes.length||!WASM_VALUE_TYPES.has(bytes[pos]))fail('wasm-invalid-select-value-type');pos++;}return pos;}
+  if(opcode===0x1c){const count=decodeUleb128(bytes,offset);if(count.value!==1)fail('wasm-invalid-select-arity');let pos=count.nextOffset;for(let i=0;i<count.value;i++){if(budget){budget.checkpoint();budget.chargeValue();}if(pos>=bytes.length||!WASM_VALUE_TYPES.has(bytes[pos]))fail('wasm-invalid-select-value-type');pos++;}return pos;}
   if(opcode>=0x28&&opcode<=0x3e)return readFunctionMemarg(bytes,offset);
   if(opcode===0x3f||opcode===0x40)return readFunctionU32(bytes,offset);
   if(opcode===0x41)return decodeSleb128(bytes,offset).nextOffset;
@@ -144,7 +154,7 @@ function validateFunctionExpression(bytecode,dataCount=null,heapTypeIndices=null
 
 export function parseWasm(bytes,options={}){
   const probe=probeWasm(bytes);if(!probe.supported)fail(probe.reason === 'unsupported-version' ? 'wasm-unsupported-version' : 'wasm-unsupported-binary');if(probe.formatVersion!=='1')fail('wasm-unsupported-version');
-  const u8=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes);let pos=8;
+  const u8=normalizeWasmBytes(bytes);if(!u8)fail('wasm-unsupported-binary');let pos=8;
   const sections=[],types=[],imports=[],functions=[],tables=[],memories=[],globals=[],exports=[],elements=[],codeBodies=[],dataSegments=[],customSections=[],heapTypeIndices=[];let startFunction=null,dataCount=null,moduleLocals=0;
   const budget=createWasmParseBudget(options);
   const seenSections=new Set();let lastStandardSectionOrder=0;

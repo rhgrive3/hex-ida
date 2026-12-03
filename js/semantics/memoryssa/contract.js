@@ -378,6 +378,7 @@ export function createMemorySsaContract(input, options = {}) {
     if (blocks && definition.blockId != null && !blocks.has(definition.blockId)) fail('memory-ssa-invalid-definition-block');
     for (const previousId of definition.previousDefinitionIds) {
       work();
+      if (previousId === definition.id) fail('memory-ssa-self-cyclic-definition');
       const previous = definitionById.get(previousId);
       if (!previous) fail('memory-ssa-dangling-previous-definition');
       if (previous.regionId !== definition.regionId) fail('memory-ssa-cross-region-definition-link');
@@ -424,6 +425,8 @@ export function createMemorySsaContract(input, options = {}) {
     if (dominance) for (const incoming of definition.incoming) {
       const prior = definitionById.get(incoming.definitionId);
       if (prior?.blockId == null || prior.blockId === incoming.predecessorBlockId) continue;
+      // Unreachable predecessor blocks are outside entry-rooted dominance; skip reachable-dominance check for them.
+      if (!dominatesBlock(dominance, cfg.entryBlockId, incoming.predecessorBlockId)) continue;
       if (!dominatesBlock(dominance, prior.blockId, incoming.predecessorBlockId)) {
         fail('memory-ssa-phi-incoming-edge-mismatch');
       }
@@ -442,6 +445,12 @@ export function createMemorySsaContract(input, options = {}) {
     if (!definition) fail('memory-ssa-dangling-reaching-definition');
     if (definition.regionId !== use.regionId) fail('memory-ssa-cross-region-reaching-definition');
     if (blocks && use.blockId != null && !blocks.has(use.blockId)) fail('memory-ssa-invalid-use-block');
+    if (cfg && definition.blockId != null && use.blockId != null && definition.blockId !== use.blockId) {
+      const dominance = dominanceFor(cfg, dominanceCache);
+      if (dominance && dominatesBlock(dominance, cfg.entryBlockId, use.blockId) && !dominatesBlock(dominance, definition.blockId, use.blockId)) {
+        fail('memory-ssa-definition-does-not-dominate-use');
+      }
+    }
     reachingDefinitionLinks.push(deepFreeze({
       useId: use.id,
       definitionId: definition.id,

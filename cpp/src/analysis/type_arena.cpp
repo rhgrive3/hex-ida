@@ -261,9 +261,13 @@ uint8_t* hex_type_arena_bump_alloc(uint32_t slot_id, uint32_t bytes, uint32_t al
   if ((align & (align - 1u)) != 0u) return nullptr;
 
   HexTypeArenaSlotInfo& slot = g_type_arena.slots[slot_id];
-  const uint32_t mask = align - 1u;
-  if (slot.used > 0xFFFFFFFFu - mask) return nullptr;
-  const uint32_t aligned = (slot.used + mask) & ~mask;
+  const uintptr_t cur_addr = g_type_arena.base_addr + static_cast<uintptr_t>(slot.base_offset) + static_cast<uintptr_t>(slot.used);
+  const uintptr_t mask = static_cast<uintptr_t>(align - 1u);
+  if (cur_addr > (~static_cast<uintptr_t>(0u)) - mask) return nullptr;
+  const uintptr_t aligned_addr = (cur_addr + mask) & ~mask;
+  const uintptr_t pad = aligned_addr - cur_addr;
+  if (pad > static_cast<uintptr_t>(slot.capacity - slot.used)) return nullptr;
+  const uint32_t aligned = slot.used + static_cast<uint32_t>(pad);
   if (bytes > slot.capacity || aligned > slot.capacity - bytes) return nullptr;
 
   const uint32_t next_used = aligned + bytes;
@@ -272,7 +276,7 @@ uint8_t* hex_type_arena_bump_alloc(uint32_t slot_id, uint32_t bytes, uint32_t al
 
   slot.used = next_used;
   slot.flags |= HEX_ARENA_FLAG_COMMITTED;
-  return reinterpret_cast<uint8_t*>(g_type_arena.base_addr + slot.base_offset + aligned);
+  return reinterpret_cast<uint8_t*>(aligned_addr);
 }
 
 HEX_WASM_EXPORT("hex_type_arena_reset_slot")

@@ -224,7 +224,7 @@ function strictTextAddress(op) {
 // Exported: the CFG-target completion boundary is a fail-closed contract of
 // the decompiler entry, and consumers must be able to pin it (#5676).
 export function semanticModelForDecompiler(model) {
-  if (!model?.instructions?.length) return model;
+  if (!Array.isArray(model?.instructions) || !model.instructions.length) return model;
   const originalInstructions = model.instructions;
   const instructionCount = originalInstructions.length;
   let instructions = null;

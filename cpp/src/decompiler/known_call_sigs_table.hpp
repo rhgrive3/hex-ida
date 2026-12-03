@@ -64,35 +64,35 @@ static constexpr KnownSig kSigs[] = {
   {"bind", 4u, 2u, 2u, 3u, {1,4,1,0,0,0,0,0}},
   {"bsearch", 7u, 5u, 2u, 5u, {4,4,3,3,4,0,0,0}},
   {"bzero", 5u, 1u, 2u, 2u, {4,3,0,0,0,0,0,0}},
-  {"cabs", 4u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"cabsf", 5u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"cabsl", 5u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
+  {"cabs", 4u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"cabsf", 5u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"cabsl", 5u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
   {"calloc", 6u, 5u, 2u, 2u, {3,3,0,0,0,0,0,0}},
-  {"carg", 4u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"cargf", 5u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"cargl", 5u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
+  {"carg", 4u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"cargf", 5u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"cargl", 5u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
   {"cbrt", 4u, 6u, 2u, 1u, {5,0,0,0,0,0,0,0}},
   {"cbrtf", 5u, 7u, 2u, 1u, {6,0,0,0,0,0,0,0}},
-  {"ccos", 4u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
+  {"ccos", 4u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
   {"ceil", 4u, 6u, 2u, 1u, {5,0,0,0,0,0,0,0}},
   {"ceilf", 5u, 7u, 2u, 1u, {6,0,0,0,0,0,0,0}},
   {"ceill", 5u, 6u, 2u, 1u, {5,0,0,0,0,0,0,0}},
-  {"cexp", 4u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
+  {"cexp", 4u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
   {"chdir", 5u, 2u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"chk_fail", 8u, 1u, 2u, 0u, {0,0,0,0,0,0,0,0}},
   {"chmod", 5u, 2u, 2u, 2u, {4,1,0,0,0,0,0,0}},
-  {"cimag", 5u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"cimagf", 6u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"cimagl", 6u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
+  {"cimag", 5u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"cimagf", 6u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"cimagl", 6u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
   {"clearerr", 8u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"clock", 5u, 3u, 2u, 0u, {0,0,0,0,0,0,0,0}},
   {"clock_gettime", 13u, 2u, 2u, 2u, {1,4,0,0,0,0,0,0}},
-  {"clog", 4u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
+  {"clog", 4u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
   {"close", 5u, 2u, 2u, 1u, {1,0,0,0,0,0,0,0}},
   {"closedir", 8u, 2u, 2u, 1u, {4,0,0,0,0,0,0,0}},
-  {"conj", 4u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"conjf", 5u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"conjl", 5u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
+  {"conj", 4u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"conjf", 5u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"conjl", 5u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
   {"connect", 7u, 2u, 2u, 3u, {1,4,1,0,0,0,0,0}},
   {"copysign", 8u, 6u, 2u, 2u, {5,5,0,0,0,0,0,0}},
   {"copysignf", 9u, 7u, 2u, 2u, {6,6,0,0,0,0,0,0}},
@@ -100,16 +100,16 @@ static constexpr KnownSig kSigs[] = {
   {"cosf", 4u, 7u, 2u, 1u, {6,0,0,0,0,0,0,0}},
   {"cosh", 4u, 6u, 2u, 1u, {5,0,0,0,0,0,0,0}},
   {"coshf", 5u, 7u, 2u, 1u, {6,0,0,0,0,0,0,0}},
-  {"cpow", 4u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"cproj", 5u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"cprojf", 6u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"cprojl", 6u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"creal", 5u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"crealf", 6u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"creall", 6u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"csin", 4u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"csqrt", 5u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"ctan", 4u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
+  {"cpow", 4u, 0u, 0u, 2u, {0,0,0,0,0,0,0,0}},
+  {"cproj", 5u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"cprojf", 6u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"cprojl", 6u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"creal", 5u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"crealf", 6u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"creall", 6u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"csin", 4u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"csqrt", 5u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"ctan", 4u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
   {"ctype_b_loc", 11u, 5u, 2u, 0u, {0,0,0,0,0,0,0,0}},
   {"ctype_tolower_loc", 17u, 5u, 2u, 0u, {0,0,0,0,0,0,0,0}},
   {"ctype_toupper_loc", 17u, 5u, 2u, 0u, {0,0,0,0,0,0,0,0}},
@@ -129,7 +129,12 @@ static constexpr KnownSig kSigs[] = {
   {"cxa_throw", 9u, 1u, 2u, 3u, {4,4,4,0,0,0,0,0}},
   {"cxa_throw_bad_array_new_length", 30u, 1u, 2u, 0u, {0,0,0,0,0,0,0,0}},
   {"difftime", 8u, 6u, 2u, 2u, {2,2,0,0,0,0,0,0}},
-  {"div", 3u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
+  {"dispatch_async", 14u, 1u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"dispatch_once", 13u, 1u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"dispatch_release", 16u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"dispatch_retain", 15u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"dispatch_sync", 13u, 1u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"div", 3u, 0u, 0u, 2u, {0,0,0,0,0,0,0,0}},
   {"dlclose", 7u, 2u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"dlerror", 7u, 5u, 2u, 0u, {0,0,0,0,0,0,0,0}},
   {"dlopen", 6u, 5u, 2u, 2u, {4,1,0,0,0,0,0,0}},
@@ -199,11 +204,13 @@ static constexpr KnownSig kSigs[] = {
   {"frexpf", 6u, 7u, 2u, 2u, {6,4,0,0,0,0,0,0}},
   {"fscanf", 6u, 2u, 3u, 2u, {4,4,0,0,0,0,0,0}},
   {"fseek", 5u, 2u, 2u, 3u, {4,2,1,0,0,0,0,0}},
+  {"fseeko", 6u, 2u, 2u, 3u, {4,2,1,0,0,0,0,0}},
   {"fsetpos", 7u, 2u, 2u, 2u, {4,4,0,0,0,0,0,0}},
   {"fstat", 5u, 2u, 2u, 2u, {1,4,0,0,0,0,0,0}},
   {"fstat64", 7u, 2u, 2u, 2u, {1,4,0,0,0,0,0,0}},
   {"fstatvfs", 8u, 2u, 2u, 2u, {1,4,0,0,0,0,0,0}},
   {"ftell", 5u, 3u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"ftello", 6u, 3u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"ftok", 4u, 2u, 2u, 2u, {4,1,0,0,0,0,0,0}},
   {"ftruncate", 9u, 2u, 2u, 2u, {1,2,0,0,0,0,0,0}},
   {"fwrite", 6u, 4u, 2u, 4u, {4,3,3,4,0,0,0,0}},
@@ -272,12 +279,12 @@ static constexpr KnownSig kSigs[] = {
   {"labs", 4u, 3u, 2u, 1u, {2,0,0,0,0,0,0,0}},
   {"ldexp", 5u, 6u, 2u, 2u, {5,1,0,0,0,0,0,0}},
   {"ldexpf", 6u, 7u, 2u, 2u, {6,1,0,0,0,0,0,0}},
-  {"ldiv", 4u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
+  {"ldiv", 4u, 0u, 0u, 2u, {0,0,0,0,0,0,0,0}},
   {"lgamma", 6u, 6u, 2u, 1u, {5,0,0,0,0,0,0,0}},
   {"lgammaf", 7u, 7u, 2u, 1u, {6,0,0,0,0,0,0,0}},
   {"listen", 6u, 2u, 2u, 2u, {1,1,0,0,0,0,0,0}},
   {"llabs", 5u, 3u, 2u, 1u, {2,0,0,0,0,0,0,0}},
-  {"lldiv", 5u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
+  {"lldiv", 5u, 0u, 0u, 2u, {0,0,0,0,0,0,0,0}},
   {"llrint", 6u, 3u, 2u, 1u, {5,0,0,0,0,0,0,0}},
   {"llrintf", 7u, 3u, 2u, 1u, {6,0,0,0,0,0,0,0}},
   {"llround", 7u, 3u, 2u, 1u, {5,0,0,0,0,0,0,0}},
@@ -335,21 +342,35 @@ static constexpr KnownSig kSigs[] = {
   {"nextafterf", 10u, 7u, 2u, 2u, {6,6,0,0,0,0,0,0}},
   {"ntohl", 5u, 2u, 2u, 1u, {1,0,0,0,0,0,0,0}},
   {"ntohs", 5u, 2u, 2u, 1u, {1,0,0,0,0,0,0,0}},
-  {"objc_autorelease", 16u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_autoreleaseReturnValue", 27u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_copyWeak", 13u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_destroyWeak", 16u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_initWeak", 13u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_loadWeak", 13u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_loadWeakRetained", 21u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_moveWeak", 13u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_release", 12u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_retain", 11u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_retainAutorelease", 22u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_retainAutoreleaseReturnValue", 33u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_retainAutoreleasedReturnValue", 34u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_storeStrong", 16u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_storeWeak", 14u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
+  {"objc_alloc", 10u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_alloc_init", 15u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_autorelease", 16u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_autoreleasePoolPop", 23u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_autoreleasePoolPush", 24u, 5u, 2u, 0u, {0,0,0,0,0,0,0,0}},
+  {"objc_autoreleaseReturnValue", 27u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_copyWeak", 13u, 1u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"objc_destroyWeak", 16u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_enumerationMutation", 24u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_exception_throw", 20u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_initWeak", 13u, 5u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"objc_loadWeak", 13u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"objc_loadWeakRetained", 21u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_moveWeak", 13u, 1u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"objc_opt_class", 14u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_opt_isKindOfClass", 22u, 2u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"objc_opt_new", 12u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_opt_respondsToSelector", 27u, 2u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"objc_opt_self", 13u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_release", 12u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"objc_retain", 11u, 0u, 0u, 1u, {0,0,0,0,0,0,0,0}},
+  {"objc_retainAutorelease", 22u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_retainAutoreleaseReturnValue", 33u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_retainAutoreleasedReturnValue", 34u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_storeStrong", 16u, 1u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"objc_storeWeak", 14u, 5u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"objc_sync_enter", 15u, 2u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_sync_exit", 14u, 2u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_unsafeClaimAutoreleasedReturnValue", 39u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"open", 4u, 2u, 3u, 2u, {4,1,0,0,0,0,0,0}},
   {"openat", 6u, 2u, 3u, 3u, {1,4,1,0,0,0,0,0}},
   {"opendir", 7u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
@@ -447,6 +468,7 @@ static constexpr KnownSig kSigs[] = {
   {"sem_wait", 8u, 2u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"send", 4u, 3u, 2u, 4u, {1,4,3,1,0,0,0,0}},
   {"sendto", 6u, 3u, 2u, 6u, {1,4,3,1,4,1,0,0}},
+  {"setbuf", 6u, 1u, 2u, 2u, {4,4,0,0,0,0,0,0}},
   {"setenv", 6u, 2u, 2u, 3u, {4,4,1,0,0,0,0,0}},
   {"setjmp", 6u, 2u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"setsockopt", 10u, 2u, 2u, 5u, {1,1,1,4,1,0,0,0}},
@@ -488,6 +510,10 @@ static constexpr KnownSig kSigs[] = {
   {"stat", 4u, 2u, 2u, 2u, {4,4,0,0,0,0,0,0}},
   {"stat64", 6u, 2u, 2u, 2u, {4,4,0,0,0,0,0,0}},
   {"statvfs", 7u, 2u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"std::ios_base::Init::Init", 25u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"std::ios_base::Init::~Init", 26u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"std::terminate", 14u, 1u, 2u, 0u, {0,0,0,0,0,0,0,0}},
+  {"std::type_info::name", 20u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"stpcpy", 6u, 5u, 2u, 2u, {4,4,0,0,0,0,0,0}},
   {"stpcpy_chk", 10u, 5u, 2u, 3u, {4,4,3,0,0,0,0,0}},
   {"stpncpy", 7u, 5u, 2u, 3u, {4,4,3,0,0,0,0,0}},
@@ -531,6 +557,14 @@ static constexpr KnownSig kSigs[] = {
   {"strtoul", 7u, 4u, 2u, 3u, {4,4,1,0,0,0,0,0}},
   {"strtoull", 8u, 4u, 2u, 3u, {4,4,1,0,0,0,0,0}},
   {"strxfrm", 7u, 4u, 2u, 3u, {4,4,3,0,0,0,0,0}},
+  {"swift_bridgeObjectRelease", 25u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"swift_bridgeObjectRelease_n", 27u, 1u, 2u, 2u, {4,1,0,0,0,0,0,0}},
+  {"swift_bridgeObjectRetain", 24u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"swift_bridgeObjectRetain_n", 26u, 5u, 2u, 2u, {4,1,0,0,0,0,0,0}},
+  {"swift_deallocObject", 19u, 1u, 2u, 3u, {4,3,3,0,0,0,0,0}},
+  {"swift_release", 13u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"swift_retain", 12u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"swift_weakDestroy", 17u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"syscall", 7u, 3u, 3u, 1u, {2,0,0,0,0,0,0,0}},
   {"sysconf", 7u, 3u, 2u, 1u, {1,0,0,0,0,0,0,0}},
   {"system", 6u, 2u, 2u, 1u, {4,0,0,0,0,0,0,0}},
@@ -541,6 +575,7 @@ static constexpr KnownSig kSigs[] = {
   {"tgamma", 6u, 6u, 2u, 1u, {5,0,0,0,0,0,0,0}},
   {"tgammaf", 7u, 7u, 2u, 1u, {6,0,0,0,0,0,0,0}},
   {"time", 4u, 3u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"tmpfile", 7u, 5u, 2u, 0u, {0,0,0,0,0,0,0,0}},
   {"tolower", 7u, 2u, 2u, 1u, {1,0,0,0,0,0,0,0}},
   {"toupper", 7u, 2u, 2u, 1u, {1,0,0,0,0,0,0,0}},
   {"trunc", 5u, 6u, 2u, 1u, {5,0,0,0,0,0,0,0}},
@@ -560,7 +595,7 @@ static constexpr KnownSig kSigs[] = {
   {"write", 5u, 3u, 2u, 3u, {1,4,3,0,0,0,0,0}},
   {"writev", 6u, 3u, 2u, 3u, {1,4,1,0,0,0,0,0}},
 };
-static constexpr uint32_t kSigCount = 533u;
+static constexpr uint32_t kSigCount = 568u;
 
 static inline int cmp_sv(const char* a, uint32_t al, const char* b, uint32_t bl) {
   uint32_t m = al < bl ? al : bl;
@@ -582,21 +617,41 @@ static inline const KnownSig* lookup_exact(const char* s, uint32_t len) {
   return nullptr;
 }
 
+static inline bool starts_with(const char* s, uint32_t len, const char* pfx, uint32_t plen) {
+  if (len < plen) return false;
+  for (uint32_t i = 0; i < plen; ++i) if (s[i] != pfx[i]) return false;
+  return true;
+}
+
 static inline const KnownSig* lookup(const char* s, uint32_t len) {
   if (!s || len == 0) return nullptr;
   if (const KnownSig* k = lookup_exact(s, len)) return k;
-  if (len > 1 && s[0] == '_') {
-    if (const KnownSig* k = lookup_exact(s + 1, len - 1)) return k;
-  }
-  uint32_t trim = len;
-  for (uint32_t i = 0; i < len; ++i) {
-    if (s[i] == '$' || s[i] == '@') { trim = i; break; }
-  }
-  if (trim > 0 && trim < len) {
-    if (const KnownSig* k = lookup_exact(s, trim)) return k;
-    if (trim > 1 && s[0] == '_') {
-      if (const KnownSig* k = lookup_exact(s + 1, trim - 1)) return k;
+  // Strip trailing (...) if present, then $/@ version suffix, then repeated _, j_, imp_, imp., imp___stubs__
+  uint32_t end = len;
+  while (end > 0 && (s[end - 1] == ' ' || s[end - 1] == '\t')) --end;
+  if (end > 0 && s[end - 1] == ')') {
+    for (uint32_t i = end; i > 0; --i) {
+      if (s[i - 1] == '(') { end = i - 1; break; }
     }
+  }
+  for (uint32_t i = 0; i < end; ++i) {
+    if (s[i] == '$' || s[i] == '@') { end = i; break; }
+  }
+  uint32_t off = 0;
+  for (;;) {
+    uint32_t prev = off;
+    while (off < end && s[off] == '_') ++off;
+    if (starts_with(s + off, end - off, "imp___stubs__", 13u)) off += 13u;
+    else if (starts_with(s + off, end - off, "imp_", 4u)) off += 4u;
+    else if (starts_with(s + off, end - off, "imp.", 4u)) off += 4u;
+    else if (starts_with(s + off, end - off, "j_", 2u)) off += 2u;
+    if (off == prev) break;
+  }
+  if (off < end) {
+    if (const KnownSig* k = lookup_exact(s + off, end - off)) return k;
+  }
+  if (end > 0 && end < len) {
+    if (const KnownSig* k = lookup_exact(s, end)) return k;
   }
   return nullptr;
 }

@@ -79,8 +79,15 @@ function note(ja, en) { return { ja, en }; }
 
 function matchParen(s, open) {
   let depth = 0;
+  let quote = 0;
   for (let i = open; i < s.length; i++) {
     const ch = s.charCodeAt(i);
+    if (quote) {
+      if (ch === 92 /* '\\' */) { i++; continue; }
+      if (ch === quote) quote = 0;
+      continue;
+    }
+    if (ch === 34 /* '"' */ || ch === 39 /* "'" */) { quote = ch; continue; }
     if (ch === 40 /* '(' */) depth++;
     else if (ch === 41 /* ')' */ && --depth === 0) return i;
   }
@@ -88,25 +95,28 @@ function matchParen(s, open) {
 }
 
 function stripComment(text) {
-  const slashIdx = text.indexOf('//');
-  if (slashIdx === -1) return text.trim();
-  const dq = text.indexOf('"');
-  const sq = text.indexOf("'");
-  if ((dq === -1 || dq > slashIdx) && (sq === -1 || sq > slashIdx)) {
-    return text.slice(0, slashIdx).trim();
-  }
+  if (!text.includes('//') && !text.includes('/*')) return text.trim();
   const len = text.length;
+  let out = '';
   for (let i = 0; i < len; i++) {
     const c = text[i];
     if (c === '"' || c === "'") {
       let j = i + 1;
       while (j < len && text[j] !== c) j += text[j] === '\\' ? 2 : 1;
+      out += text.slice(i, Math.min(len, j + 1));
       i = j;
       continue;
     }
-    if (c === '/' && text[i + 1] === '/') return text.slice(0, i).trim();
+    if (c === '/' && text[i + 1] === '/') break;
+    if (c === '/' && text[i + 1] === '*') {
+      const close = text.indexOf('*/', i + 2);
+      if (close === -1) break;
+      i = close + 1;
+      continue;
+    }
+    out += c;
   }
-  return text.trim();
+  return out.trim();
 }
 
 /** Drops casts and address plumbing so the note shows the values, not the C typing. */

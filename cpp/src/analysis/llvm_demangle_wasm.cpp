@@ -36,11 +36,16 @@ static size_t g_heap_cursor = 0u;
 static bool   g_arena_oom = false;
 static bool   g_out_overflowed = false;
 
+extern "C" __attribute__((weak)) void hex_demangle_reset_swift_arena(void);
+
 inline void reset_arenas() {
   g_ast_cursor = 0u;
   g_heap_cursor = 0u;
   g_arena_oom = false;
   g_out_overflowed = false;
+  if (hex_demangle_reset_swift_arena) {
+    hex_demangle_reset_swift_arena();
+  }
 }
 
 inline void* heap_alloc(size_t sz) {
@@ -1047,13 +1052,25 @@ int32_t hex_demangle_symbol(
     uint32_t* out_len) {
   if (out_len != nullptr) *out_len = 0u;
   if (in_ptr == nullptr || in_len == 0u || out_ptr == nullptr || out_len == nullptr) {
+    if (out_ptr != nullptr && out_cap > 0u) out_ptr[0] = '\0';
     return HEX_ERR_INVALID_ARG;
   }
   if (out_cap == 0u) {
     return HEX_ERR_OOM;
   }
+  const uintptr_t in_lo = reinterpret_cast<uintptr_t>(in_ptr);
+  const uintptr_t in_hi = in_lo + static_cast<uintptr_t>(in_len);
+  const uintptr_t out_lo = reinterpret_cast<uintptr_t>(out_ptr);
+  const uintptr_t out_hi = out_lo + static_cast<uintptr_t>(out_cap);
+  if (in_hi < in_lo || out_hi < out_lo || (in_lo < out_hi && out_lo < in_hi)) {
+    return HEX_ERR_INVALID_ARG;
+  }
+  out_ptr[0] = '\0';
   if (in_len > hex_demangle_detail::kMaxInputLen) {
     return HEX_ERR_RESOURCE_LIMIT;
+  }
+  for (uint32_t i = 0u; i < in_len; ++i) {
+    if (in_ptr[i] == 0u) return HEX_ERR_INVALID_ARG;
   }
 
   const uint32_t kind = hex_demangle_detect_kind(in_ptr, in_len);

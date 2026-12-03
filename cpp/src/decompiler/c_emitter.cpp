@@ -465,6 +465,7 @@ struct EmitterCtx {
   uint8_t* declared;       // 1 if local variable has been declared
   uint8_t* block_emitted;  // 1 if basic block has already been emitted
   uint8_t* block_needs_label;  // 1 if targeted by a goto
+  uint8_t* label_emitted;      // 1 if L_bbN: was actually emitted
 
   uint32_t used_types;     // bitmask of TypeBit
   uint32_t indent;
@@ -503,6 +504,32 @@ struct EmitterCtx {
     const uint8_t sw = normalize_width(s.width);
     const bool ss = is_zext_unop ? false : ((s.flags & CEMIT_IR_FLAG_SIGNED) != 0u);
     return sw == target_w && ss == target_signed;
+  }
+
+  bool src_starts_with_minus(uint32_t vid) const {
+    for (uint32_t step = 0u; step < 16u; ++step) {
+      if (vid == CEMIT_IR_NO_VAL || vid >= max_val_id || !def_inst) return false;
+      const int32_t di = def_inst[vid];
+      if (di < 0 || static_cast<uint32_t>(di) >= view.num_insts || !view.insts) return false;
+      const CEmitInst& s = view.insts[di];
+      if (s.op == CEMIT_IR_COPY && inlined && inlined[vid] != 0u) {
+        vid = s.src0;
+        continue;
+      }
+      if (s.op == CEMIT_IR_UNOP && inlined && inlined[vid] != 0u) {
+        return static_cast<uint8_t>(s.flags & CEMIT_IR_FLAG_SUBOP_MASK) == CEMIT_UN_NEG;
+      }
+      if (s.op == CEMIT_IR_CONST && (s.flags & CEMIT_IR_FLAG_SIGNED) != 0u) {
+        if (s.width == 32u) {
+          const int32_t s32 = static_cast<int32_t>(static_cast<uint32_t>(s.imm));
+          return s32 >= -999 && s32 < 0;
+        }
+        const int64_t s64 = static_cast<int64_t>(s.imm);
+        return s64 >= -999 && s64 < 0;
+      }
+      return false;
+    }
+    return false;
   }
 
   // Iterative expression emission (zero recursion).
@@ -569,8 +596,12 @@ struct EmitterCtx {
       const CEmitInst& inst = view.insts[def_inst[vid]];
       if (inst.op == CEMIT_IR_PARAM) {
         if (tok.invert) out.put_char('!');
-        out.put_char('a');
-        out.put_u64_dec(inst.imm + 1u);
+        if (inst.imm == UINT64_MAX) {
+          out.put_str("a_invalid");
+        } else {
+          out.put_char('a');
+          out.put_u64_dec(inst.imm + 1u);
+        }
         continue;
       }
       if (inst.op == CEMIT_IR_CONST) {
@@ -710,13 +741,23 @@ struct EmitterCtx {
                  : (w == 32u) ? "(uint32)"
                               : "(uint64)";
         }
+        const bool wrap_neg = (sub == CEMIT_UN_NEG) && src_starts_with_minus(inst.src0);
         if (tok.invert) {
           ExprTok rp{}; rp.kind = ExprTok::TOK_RPAREN;
           if (!expr_stack.push_back(rp)) { out.oom = true; break; }
         }
-        ExprTok inner{}; inner.kind = ExprTok::TOK_VAL; inner.parent_prec = 14u; inner.val_id = inst.src0;
+        if (wrap_neg) {
+          ExprTok rp{}; rp.kind = ExprTok::TOK_RPAREN;
+          if (!expr_stack.push_back(rp)) { out.oom = true; break; }
+        }
+        ExprTok inner{}; inner.kind = ExprTok::TOK_VAL; inner.parent_prec = wrap_neg ? 0u : 14u; inner.val_id = inst.src0;
+        if (!expr_stack.push_back(inner)) { out.oom = true; break; }
+        if (wrap_neg) {
+          ExprTok lp{}; lp.kind = ExprTok::TOK_LPAREN;
+          if (!expr_stack.push_back(lp)) { out.oom = true; break; }
+        }
         ExprTok pfx{}; pfx.kind = ExprTok::TOK_STR; pfx.str = prefix;
-        if (!expr_stack.push_back(inner) || !expr_stack.push_back(pfx)) {
+        if (!expr_stack.push_back(pfx)) {
           out.oom = true;
           break;
         }
@@ -962,12 +1003,25 @@ struct EmitterCtx {
         } else if (inst.op == CEMIT_IR_COPY) {
           emit_expr(inst.src0);
         } else if (inst.op == CEMIT_IR_BINOP) {
+          const uint8_t sub = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+          const bool is_signed_bin = (sub == CEMIT_BIN_SDIV || sub == CEMIT_BIN_SREM);
           const uint8_t prec = binop_precedence(inst.flags);
-          emit_expr(inst.src0, prec);
-          out.put_str(binop_symbol(inst.flags));
-          emit_expr(inst.src1, static_cast<uint8_t>(prec + 1u));
+          if (is_signed_bin) {
+            note_type(w, true);
+            const char* cast_str = (w == 8u) ? "(int8)" : (w == 16u) ? "(int16)" : (w == 32u) ? "(int32)" : "(int64)";
+            out.put_str(cast_str);
+            emit_expr(inst.src0, 14u);
+            out.put_str(binop_symbol(inst.flags));
+            out.put_str(cast_str);
+            emit_expr(inst.src1, 14u);
+          } else {
+            emit_expr(inst.src0, prec);
+            out.put_str(binop_symbol(inst.flags));
+            emit_expr(inst.src1, static_cast<uint8_t>(prec + 1u));
+          }
         } else if (inst.op == CEMIT_IR_UNOP) {
           const uint8_t sub = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+          const bool wrap_neg = (sub == CEMIT_UN_NEG) && src_starts_with_minus(inst.src0);
           uint8_t arg_prec = 14u;
           if (sub == CEMIT_UN_NEG) out.put_char('-');
           else if (sub == CEMIT_UN_NOT) out.put_char('~');
@@ -982,11 +1036,37 @@ struct EmitterCtx {
               out.put_char(')');
             }
           }
-          emit_expr(inst.src0, arg_prec);
+          if (wrap_neg) {
+            out.put_char('(');
+            emit_expr(inst.src0, 0u);
+            out.put_char(')');
+          } else {
+            emit_expr(inst.src0, arg_prec);
+          }
         } else if (inst.op == CEMIT_IR_CMP) {
-          emit_expr(inst.src0, 8u);
-          out.put_str(cmp_symbol(inst.flags));
-          emit_expr(inst.src1, 9u);
+          const uint8_t subop = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+          const bool is_signed_cmp =
+              (subop == CEMIT_CMP_SLT || subop == CEMIT_CMP_SLE ||
+               subop == CEMIT_CMP_SGT || subop == CEMIT_CMP_SGE);
+          if (is_signed_cmp) {
+            uint8_t op_w = 64u;
+            if (inst.src0 != CEMIT_IR_NO_VAL && inst.src0 < max_val_id && def_inst[inst.src0] >= 0) {
+              op_w = normalize_width(view.insts[def_inst[inst.src0]].width);
+            } else if (inst.src1 != CEMIT_IR_NO_VAL && inst.src1 < max_val_id && def_inst[inst.src1] >= 0) {
+              op_w = normalize_width(view.insts[def_inst[inst.src1]].width);
+            }
+            note_type(op_w, true);
+            const char* cast_str = (op_w == 8u) ? "(int8)" : (op_w == 16u) ? "(int16)" : (op_w == 32u) ? "(int32)" : "(int64)";
+            out.put_str(cast_str);
+            emit_expr(inst.src0, 14u);
+            out.put_str(cmp_symbol(inst.flags));
+            out.put_str(cast_str);
+            emit_expr(inst.src1, 14u);
+          } else {
+            emit_expr(inst.src0, 8u);
+            out.put_str(cmp_symbol(inst.flags));
+            emit_expr(inst.src1, 9u);
+          }
         } else if (inst.op == CEMIT_IR_SELECT) {
           emit_expr(inst.src0, 3u);
           out.put_str(" ? ");
@@ -1190,6 +1270,12 @@ static void emit_body_iterative(EmitterCtx& ctx) {
           }
 
           ctx.block_emitted[bb] = 1u;
+          if (ctx.block_needs_label[bb] != 0u) {
+            ctx.label_emitted[bb] = 1u;
+            ctx.out.put_str("L_bb");
+            ctx.out.put_u64_dec(bb);
+            ctx.out.put_str(":\n");
+          }
 
           if (has_hdr_stmts) {
             // Review fix: header has executable statements ->
@@ -1270,6 +1356,7 @@ static void emit_body_iterative(EmitterCtx& ctx) {
     // Emit current basic block.
     ctx.block_emitted[bb] = 1u;
     if (ctx.block_needs_label[bb] != 0u) {
+      ctx.label_emitted[bb] = 1u;
       ctx.out.put_str("L_bb");
       ctx.out.put_u64_dec(bb);
       ctx.out.put_str(":\n");
@@ -1599,9 +1686,10 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
   uint8_t* declared = hex::arena_alloc_zeroed<uint8_t>(*arena, max_val);
   uint8_t* block_emitted = hex::arena_alloc_zeroed<uint8_t>(*arena, view->num_blocks);
   uint8_t* block_needs_label = hex::arena_alloc_zeroed<uint8_t>(*arena, view->num_blocks);
+  uint8_t* label_emitted = hex::arena_alloc_zeroed<uint8_t>(*arena, view->num_blocks);
 
   if (!def_inst || !def_block || !use_count || !inlined || !declared ||
-      !block_emitted || !block_needs_label) {
+      !block_emitted || !block_needs_label || !label_emitted) {
     return HEX_ERR_OOM;
   }
 
@@ -1658,12 +1746,31 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
   EmitterCtx ctx{*view, arena, TextBuf(), emit_flags, (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u,
                  func_has_call,
                  max_val, def_inst, def_block, use_count, inlined, declared,
-                 block_emitted, block_needs_label, 0u, 1u, inferred_params, hex::Vec<ExprTok>(arena)};
-  ctx.out.init(arena, max_bytes);
+                 block_emitted, block_needs_label, label_emitted, 0u, 1u, inferred_params,
+                 hex::Vec<ExprTok>(arena)};
 
-  emit_body_iterative(ctx);
-  if (ctx.out.oom) return HEX_ERR_OOM;
-  if (ctx.out.limit_hit) return HEX_ERR_RESOURCE_LIMIT;
+  for (uint32_t pass = 0u; pass < 2u; ++pass) {
+    ctx.out.init(arena, max_bytes);
+    ctx.used_types = 0u;
+    ctx.indent = 1u;
+    for (uint32_t v = 0u; v < max_val; ++v) declared[v] = 0u;
+    for (uint32_t b = 0u; b < view->num_blocks; ++b) {
+      block_emitted[b] = 0u;
+      label_emitted[b] = 0u;
+    }
+    emit_body_iterative(ctx);
+    if (ctx.out.oom) return HEX_ERR_OOM;
+    if (ctx.out.limit_hit) return HEX_ERR_RESOURCE_LIMIT;
+
+    bool missing_label = false;
+    for (uint32_t b = 0u; b < view->num_blocks; ++b) {
+      if (block_needs_label[b] != 0u && label_emitted[b] == 0u) {
+        missing_label = true;
+        break;
+      }
+    }
+    if (!missing_label) break;
+  }
 
   // If any backward/late goto marked block_needs_label[bb] after bb was already emitted,
   // re-emit the body once with block_needs_label pre-populated so every goto target has a label.

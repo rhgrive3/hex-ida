@@ -775,7 +775,12 @@ export function buildSemanticV2CompatibilityPipeline(input, options = {}) {
     ? {}
     : object(input.machineEffectsContext, 'semantic-v2-integration-machine-effects-context-invalid');
 
-  const canonicalStartIdentity = input.canonicalStartIdentity ?? { address: canonicalAddress(rawBlocks[0].startAddress) };
+  let canonicalStartIdentity = input.canonicalStartIdentity;
+  if (canonicalStartIdentity == null) {
+    const firstBlock = object(rawBlocks[0], 'semantic-v2-integration-invalid-block');
+    if (firstBlock.startAddress == null) fail('semantic-v2-integration-block-start-address-required');
+    canonicalStartIdentity = { address: canonicalAddress(firstBlock.startAddress) };
+  }
   const functionId = createFunctionId({ binaryId, sliceId, canonicalStartIdentity });
 
   const blockRecords = [];

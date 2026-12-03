@@ -756,7 +756,9 @@ export function claimsConflict(left, right) {
         if (elementSize != null && stride < elementSize) return true;
       }
       if (a.alignBytes != null && b.alignBytes != null && numericValuesDiffer(a.alignBytes, b.alignBytes)) return true;
-      if (a.elementEntityId != null && b.elementEntityId != null && a.elementEntityId !== b.elementEntityId) return true;
+      const aElemId = typeof a.elementEntityId === 'string' ? a.elementEntityId.trim() : a.elementEntityId;
+      const bElemId = typeof b.elementEntityId === 'string' ? b.elementEntityId.trim() : b.elementEntityId;
+      if (aElemId != null && bElemId != null && aElemId !== bElemId) return true;
       if (a.elementType != null && b.elementType != null && memberTypesConflict(a.elementType, b.elementType)) return true;
       return false;
     }
@@ -870,8 +872,8 @@ export function claimsConflict(left, right) {
   // is declared an alias of the other.
   if (a.name != null && b.name != null) {
     if (a.name === b.name) return false;
-    const aAliases = new Set(a.aliases ?? []);
-    const bAliases = new Set(b.aliases ?? []);
+    const aAliases = new Set(Array.isArray(a.aliases) ? a.aliases : []);
+    const bAliases = new Set(Array.isArray(b.aliases) ? b.aliases : []);
     return !(aAliases.has(b.name) || bAliases.has(a.name));
   }
   return true;

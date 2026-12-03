@@ -484,7 +484,7 @@ export class Backend {
     const promise = new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, uiEpoch, transportEpoch, workerName, onProgress });
       try {
-        this._worker(workerName).postMessage({ t, id, requestId: id, epoch: transportEpoch, ...payload }, transfer || []);
+        this._worker(workerName).postMessage({ ...payload, t, id, requestId: id, epoch: transportEpoch }, transfer || []);
       } catch (error) {
         this.pending.delete(id);
         reject(error);
@@ -546,6 +546,13 @@ export class Backend {
     const openTransportEpoch = ++this.transportEpoch;
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
+    for (const [id, pending] of [...this.pending.entries()]) {
+      if (pending.transportEpoch !== openTransportEpoch) {
+        this.pending.delete(id);
+        try { pending.onCancel?.(); } catch { /* best effort */ }
+        pending.reject(new StaleRequestError());
+      }
+    }
     for (const worker of [this._legacyWorker, this._platformWorker]) {
       if (worker) worker.postMessage({ t: 'cancel', epoch: previousTransportEpoch });
     }
@@ -767,7 +774,13 @@ export class Backend {
     // re-probe tax; only failure results are retried (#5957).
     if (this._archProbeResult) return Promise.resolve(this._archProbeResult);
     this._archProbe = new Promise((resolve) => {
-      const worker = new Worker(new URL('./platform/capstone-probe-worker.js', import.meta.url));
+      let worker;
+      try {
+        worker = new Worker(new URL('./platform/capstone-probe-worker.js', import.meta.url));
+      } catch (error) {
+        resolve({ ok: false, error: error?.message || String(error), support: { arm64: false, x86_64: false } });
+        return;
+      }
       this._archProbeWorker = worker;
       let finished = false;
       const finish = (value) => {
@@ -1849,41 +1862,59 @@ export class Backend {
         const blockSize = 262144;
         const blockBase = (at / BigInt(blockSize)) * BigInt(blockSize);
         const blockKey = blockBase.toString();
-        let blockReq = cache.inflight.get(blockKey);
-        if (!blockReq) {
-          blockReq = this.call('readAt', { addr: blockBase, len: blockSize, text: false, priority });
-          cache.inflight.set(blockKey, blockReq);
-          blockReq.finally(() => {
-            if (cache.inflight.get(blockKey) === blockReq) cache.inflight.delete(blockKey);
+        let shared = cache.inflight.get(blockKey);
+        if (!shared) {
+          const req = this.call('readAt', { addr: blockBase, len: blockSize, text: false, priority });
+          shared = { req, refCount: 0 };
+          cache.inflight.set(blockKey, shared);
+          req.finally(() => {
+            if (cache.inflight.get(blockKey) === shared) cache.inflight.delete(blockKey);
           });
         }
+        shared.refCount++;
         const offset = Number(at - blockBase);
-        const mapped = blockReq.then((res) => {
-          if (!res || !res.found || !res.bytes || offset >= res.bytes.length) {
-            if (offset === 0) return res || { found: false };
-            return this.call('readAt', { addr: at, len, text: false, priority });
-          }
-          const sliceEnd = Math.min(offset + len, res.bytes.length);
-          const out = {
-            found: true,
-            region: res.region,
-            fileOffset: res.fileOffset != null ? res.fileOffset + offset : undefined,
-            bytes: res.bytes.subarray(offset, sliceEnd),
-          };
-          for (let off = 0; off < res.bytes.length; off += len) {
-            const k = (blockBase + BigInt(off)).toString();
-            const end = Math.min(off + len, res.bytes.length);
-            cache.entries.set(k, {
+        let callerCancelled = false;
+        let rejectCaller = null;
+        const callerPromise = new Promise((resolve, reject) => {
+          rejectCaller = reject;
+          shared.req.then((res) => {
+            if (callerCancelled) return;
+            if (!res || !res.found || !res.bytes || offset >= res.bytes.length) {
+              if (offset === 0) { resolve(res || { found: false }); return; }
+              this.call('readAt', { addr: at, len, text: false, priority }).then(resolve, reject);
+              return;
+            }
+            const sliceEnd = Math.min(offset + len, res.bytes.length);
+            const out = {
               found: true,
               region: res.region,
-              fileOffset: res.fileOffset != null ? res.fileOffset + off : undefined,
-              bytes: res.bytes.subarray(off, end),
-            });
-          }
-          while (cache.entries.size > 64) cache.entries.delete(cache.entries.keys().next().value);
-          return out;
+              fileOffset: res.fileOffset != null ? res.fileOffset + offset : undefined,
+              bytes: res.bytes.subarray(offset, sliceEnd),
+            };
+            for (let off = 0; off < res.bytes.length; off += len) {
+              const k = (blockBase + BigInt(off)).toString();
+              const end = Math.min(off + len, res.bytes.length);
+              cache.entries.set(k, {
+                found: true,
+                region: res.region,
+                fileOffset: res.fileOffset != null ? res.fileOffset + off : undefined,
+                bytes: res.bytes.subarray(off, end),
+              });
+            }
+            while (cache.entries.size > 64) cache.entries.delete(cache.entries.keys().next().value);
+            resolve(out);
+          }, (err) => {
+            if (!callerCancelled) reject(err);
+          });
         });
-        return carryCancellation(mapped, blockReq);
+        callerPromise.cancel = () => {
+          if (callerCancelled) return;
+          callerCancelled = true;
+          shared.refCount = Math.max(0, shared.refCount - 1);
+          if (shared.refCount === 0) shared.req.cancel?.();
+          rejectCaller?.(cancelledRequestError('Read request cancelled.'));
+        };
+        return callerPromise;
       }
     }
     return this.call('readAt', { addr, len, text, priority });
@@ -1906,7 +1937,13 @@ export class Backend {
 
   async ensureContentHash(onProgress, signal = null) {
     if (this.contentHash) return this.contentHash;
+    const file = this.file;
+    const gen = this.gen;
+    const transportEpoch = this.transportEpoch;
     const result = await awaitCancellableProducer(this._callTo('platform', 'hash', {}, null, onProgress), signal);
+    if (this.file !== file || this.gen !== gen || this.transportEpoch !== transportEpoch) {
+      throw new StaleRequestError();
+    }
     this.contentHash = result.hash;
     return this.contentHash;
   }
@@ -1941,7 +1978,12 @@ export class Backend {
     if (this.disposed) return Promise.reject(new Error('backend disposed'));
     if (decodeContext.signal?.aborted) return Promise.reject(cancelledRequestError('disassembly cancelled'));
     if (!this._disasmWorker) {
-      this._disasmWorker = new Worker(new URL('./platform/capstone-disasm-worker.js', import.meta.url));
+      try {
+        this._disasmWorker = new Worker(new URL('./platform/capstone-disasm-worker.js', import.meta.url));
+      } catch (error) {
+        this._disasmWorker = null;
+        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+      }
       const worker = this._disasmWorker;
       worker.onmessage = (event) => {
         const pending = this._disasmPending.get(event.data?.id);
@@ -2069,6 +2111,11 @@ export class Backend {
     this.cache.clear();
     this.inflight.clear();
     this.queue.length = 0;
+    if (this._readAtAhead) {
+      this._readAtAhead.entries?.clear?.();
+      this._readAtAhead.inflight?.clear?.();
+      this._readAtAhead = null;
+    }
   }
 
   key(regionId, chunk) { return this.gen + ':' + regionId + '#' + chunk; }
@@ -2080,16 +2127,35 @@ export class Backend {
     return entry;
   }
 
-  fetchChunk(regionId, chunk, wantAsm) {
+  fetchChunk(regionId, chunk, wantAsm, options = {}) {
+    const signal = options?.signal ?? null;
+    if (signal?.aborted) {
+      const p = Promise.reject(cancelledRequestError('Chunk fetch cancelled.'));
+      p.cancel = () => {};
+      return p;
+    }
     const key = this.key(regionId, chunk);
     const cached = this.cache.get(key);
-    if (cached && !cached.error && (!wantAsm || cached.mn)) return Promise.resolve(cached);
+    if (cached && !cached.error && (!wantAsm || cached.mn)) {
+      const p = Promise.resolve(cached);
+      p.cancel = () => {};
+      return p;
+    }
     const gen = this.gen;
     const request = this.call('chunk', { regionId, chunk, wantAsm });
+    let onAbort = null;
+    if (signal && typeof signal.addEventListener === 'function') {
+      onAbort = () => { try { request.cancel?.(); } catch {} };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     const mapped = request.then((res) => {
       const entry = normalizeChunk(res);
       if (gen === this.gen) this.cache.set(key, entry);
       return entry;
+    }).finally(() => {
+      if (onAbort && signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
     });
     return carryCancellation(mapped, request);
   }

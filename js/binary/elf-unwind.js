@@ -35,7 +35,7 @@ function sectionFileSize(sec) {
 
 function executableAt(image, address) {
   const sec = typeof image?.sectionAt === 'function' ? image.sectionAt(address) : null;
-  if (sec?.perms?.execute) return true;
+  if (sec) return !!sec.perms?.execute;
   const seg = typeof image?.segmentAt === 'function' ? image.segmentAt(address) : null;
   return !!seg?.perms?.execute;
 }
@@ -344,7 +344,7 @@ function recordUnverifiedKnownUnwind(image, address, reason, seen, nonUnwindAddr
 }
 
 export function parseEhFrameHeader(r, sec, image, bits, budget = null) {
-  if (sec.size < 4n || sec.offset + sec.size > BigInt(r.length)) return;
+  if (sec.offset == null || sec.offset < 0n || sec.size < 4n || sec.offset + sec.size > BigInt(r.length)) return;
   let p = Number(sec.offset);
   const end = Number(sec.offset + sec.size);
   const version = r.u8(p++);

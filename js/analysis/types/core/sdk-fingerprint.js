@@ -39,12 +39,21 @@ function normalizePlatform(raw) {
   }
   const s = String(raw || '').toLowerCase().trim();
   if (!s) return 'unknown';
-  if (s.includes('iphone') || s.includes('ios')) return s.includes('sim') ? 'ios-simulator' : 'ios';
+  if (s.includes('catalyst')) return 'mac-catalyst';
+  if (/(?:^|[^a-z0-9])(?:iphone|ios)(?:[^a-z0-9]|$)|iphoneos|iphonesimulator/.test(s)) {
+    return s.includes('sim') ? 'ios-simulator' : 'ios';
+  }
+  if (s.includes('tvos')) return s.includes('sim') ? 'tvos-simulator' : 'tvos';
+  if (s.includes('watchos')) return s.includes('sim') ? 'watchos-simulator' : 'watchos';
+  if (s.includes('visionos')) return s.includes('sim') ? 'visionos-simulator' : 'visionos';
+  if (s.includes('bridgeos')) return 'bridgeos';
+  if (s.includes('driverkit')) return 'driverkit';
   if (s.includes('macos') || s.includes('macosx') || s.includes('darwin')) return 'macos';
   if (s.includes('android') || s.includes('bionic')) return 'android';
   if (s.includes('linux')) return 'linux';
-  if (s.includes('win')) return 'windows';
-  return s;
+  if (/(?:^|[^a-z0-9])(?:win|win32|win64|windows|mingw|msvc)(?:[^a-z0-9]|$)/.test(s)) return 'windows';
+  if (s === 'freebsd' || s === 'netbsd' || s === 'openbsd' || s === 'wasm') return s;
+  return 'unknown';
 }
 
 function extractDylibBasename(pathStr) {
@@ -145,11 +154,17 @@ function detectHintsFromCorpus(dylibs, symbols, strings, notes) {
  * Fingerprints a binary image's metadata (Mach-O, ELF, or PE) into a deterministic
  * BinarySdkFingerprint object for sdk-matcher.js.
  */
-export function fingerprintBinarySdk(input = {}) {
+function hasSignal(v) {
+  if (Array.isArray(v)) return v.length > 0;
+  return Boolean(v);
+}
+
+export function fingerprintBinarySdk(rawInput = {}) {
+  const input = (rawInput && typeof rawInput === 'object') ? rawInput : {};
   const format = String(input.format || '').toLowerCase() ||
-    (input.loadCommands || input.buildVersion || input.dylibs || input.libraries || input.metadata?.loadCommands ? 'macho'
-      : input.dtNeeded || input.ptInterp || input.elfNotes ? 'elf'
-        : input.dlls ? 'pe' : 'unknown');
+    (hasSignal(input.loadCommands) || hasSignal(input.buildVersion) || hasSignal(input.dylibs) || hasSignal(input.libraries) || hasSignal(input.metadata?.loadCommands) ? 'macho'
+      : hasSignal(input.dtNeeded) || hasSignal(input.ptInterp) || hasSignal(input.elfNotes) ? 'elf'
+        : hasSignal(input.dlls) ? 'pe' : 'unknown');
 
   const arch = String(input.arch || 'arm64').toLowerCase();
   const dylibs = [];
@@ -171,7 +186,7 @@ export function fingerprintBinarySdk(input = {}) {
       if (typeof d === 'string') {
         dylibs.push(d);
       } else if (d && typeof d === 'object') {
-        const libName = d.name || d.path || '';
+        const libName = typeof d.name === 'string' ? d.name : (typeof d.path === 'string' ? d.path : '');
         if (!libName) continue;
         dylibs.push(libName);
         if (d.currentVersion || d.compatibilityVersion) {
@@ -185,6 +200,7 @@ export function fingerprintBinarySdk(input = {}) {
   }
   if (input.dylibVersions && typeof input.dylibVersions === 'object') {
     for (const [k, v] of Object.entries(input.dylibVersions)) {
+      if (!v || typeof v !== 'object') continue;
       dylibVersions[k] = {
         currentVersion: decodePackedMachoVersion(v.currentVersion),
         compatibilityVersion: decodePackedMachoVersion(v.compatibilityVersion),
@@ -212,7 +228,7 @@ export function fingerprintBinarySdk(input = {}) {
       if (!minOsVersion && lc.version) minOsVersion = decodePackedMachoVersion(lc.version);
       if (!sdkVersion && lc.sdk) sdkVersion = decodePackedMachoVersion(lc.sdk);
     } else if (cmd === 'LC_LOAD_DYLIB' || cmd === 'LC_LOAD_WEAK_DYLIB' || cmd === 'LC_REEXPORT_DYLIB') {
-      if (lc.name) {
+      if (typeof lc.name === 'string' && lc.name) {
         dylibs.push(lc.name);
         if (lc.currentVersion || lc.compatibilityVersion) {
           dylibVersions[lc.name] = {
@@ -272,18 +288,22 @@ export function fingerprintBinarySdk(input = {}) {
       } else if (n && typeof n === 'object') {
         const name = String(n.name || '').toLowerCase();
         notes.push(`${name}:${n.desc || n.apiLevel || ''}`);
-        if (name === 'android' || n.apiLevel) {
+        const noteApi = n.apiLevel != null ? Number(n.apiLevel) : NaN;
+        if (name === 'android' || (Number.isInteger(noteApi) && noteApi > 0)) {
           platform = 'android';
           libc = 'bionic';
-          if (n.apiLevel) androidApiLevel = Number(n.apiLevel);
+          if (Number.isInteger(noteApi) && noteApi > 0) androidApiLevel = noteApi;
         }
       }
     }
   }
-  if (input.androidApiLevel) {
-    platform = 'android';
-    libc = 'bionic';
-    androidApiLevel = Number(input.androidApiLevel);
+  if (input.androidApiLevel != null) {
+    const inputApi = Number(input.androidApiLevel);
+    if (Number.isInteger(inputApi) && inputApi > 0) {
+      platform = 'android';
+      libc = 'bionic';
+      androidApiLevel = inputApi;
+    }
   }
 
   // --- PE extraction ---

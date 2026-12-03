@@ -204,13 +204,13 @@ export function validateWasmFunctionTypes(funcIndex, wasmModule, options = {}) {
         const fallback = decodeUleb128(bytecode, pos); pos = fallback.nextOffset; depths.push(fallback.value);
         if (depths.some((depth) => depth >= frames.length)) fail('wasm-invalid-branch-depth');
         pop(I32, 'wasm-stack-underflow-branch-table-index');
-        const expected = labelTypes(frames[frames.length - 1 - depths[0]]);
+        const defaultExpected = labelTypes(frames[frames.length - 1 - depths[depths.length - 1]]);
         for (const depth of depths) {
-          budget.chargeValues(expected.length);
           const actual = labelTypes(frames[frames.length - 1 - depth]);
-          if (!sameTypes(actual, expected)) fail('wasm-branch-table-type-mismatch');
+          budget.chargeValues(actual.length);
+          if (actual.length !== defaultExpected.length) fail('wasm-branch-table-type-mismatch');
+          assertSuffix(actual, 'wasm-stack-underflow-branch-values', 'wasm-branch-table-type-mismatch');
         }
-        assertSuffix(expected, 'wasm-stack-underflow-branch-values');
         markUnreachable();
         break;
       }
@@ -281,20 +281,42 @@ export function validateWasmFunctionTypes(funcIndex, wasmModule, options = {}) {
         }
         break;
       }
-      case 0x28: case 0x29: case 0x2a: case 0x2b: case 0x2c: case 0x2d: case 0x2e: case 0x2f: {
+      case 0x28: case 0x29: case 0x2a: case 0x2b: case 0x2c: case 0x2d: case 0x2e: case 0x2f:
+      case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: {
         const memarg = decodeWasmMemarg(bytecode, pos); pos = memarg.nextOffset;
         const memory = validateWasmMemoryInstruction(memoryContext, opcode, memarg.align, memarg.memoryIndex);
         pop(memory.addressType, 'wasm-stack-underflow-load');
-        const resultType = opcode === 0x29 ? I64 : opcode === 0x2a ? F32 : opcode === 0x2b ? F64 : I32;
+        const resultType = (opcode === 0x29 || (opcode >= 0x30 && opcode <= 0x35)) ? I64 : opcode === 0x2a ? F32 : opcode === 0x2b ? F64 : I32;
         stack.push(resultType);
         break;
       }
-      case 0x36: case 0x37: case 0x38: case 0x39: case 0x3a: case 0x3b: {
+      case 0x1c: {
+        const count = decodeUleb128(bytecode, pos); pos = count.nextOffset;
+        if (count.value !== 1) fail('wasm-invalid-select-arity');
+        if (pos >= bytecode.length || !VALUE_TYPES.has(bytecode[pos])) fail('wasm-invalid-select-value-type');
+        const t = bytecode[pos++];
+        pop(I32, 'wasm-stack-underflow-select');
+        pop(t, 'wasm-stack-underflow-select');
+        pop(t, 'wasm-stack-underflow-select');
+        stack.push(t);
+        break;
+      }
+      case 0x36: case 0x37: case 0x38: case 0x39: case 0x3a: case 0x3b:
+      case 0x3c: case 0x3d: case 0x3e: {
         const memarg = decodeWasmMemarg(bytecode, pos); pos = memarg.nextOffset;
         const memory = validateWasmMemoryInstruction(memoryContext, opcode, memarg.align, memarg.memoryIndex);
-        const valueType = opcode === 0x37 ? I64 : opcode === 0x38 ? F32 : opcode === 0x39 ? F64 : I32;
+        const valueType = (opcode === 0x37 || (opcode >= 0x3c && opcode <= 0x3e)) ? I64 : opcode === 0x38 ? F32 : opcode === 0x39 ? F64 : I32;
         pop(valueType, 'wasm-stack-underflow-store');
         pop(memory.addressType, 'wasm-stack-underflow-store');
+        break;
+      }
+      case 0x3f: case 0x40: {
+        const memIdx = decodeUleb128(bytecode, pos); pos = memIdx.nextOffset;
+        const mem = memoryContext.memories?.[memIdx.value];
+        if (!mem) fail('wasm-invalid-memory-index');
+        const addrType = (mem.addressType === 'i64' || mem.addressType === I64 || (Number.isSafeInteger(mem.flags) && (mem.flags & 0x04) !== 0)) ? I64 : I32;
+        if (opcode === 0x40) pop(addrType);
+        stack.push(addrType);
         break;
       }
       case 0x41: {
@@ -305,14 +327,111 @@ export function validateWasmFunctionTypes(funcIndex, wasmModule, options = {}) {
       }
       case 0x45:
         pop(I32); stack.push(I32); break;
+      case 0x50:
+        pop(I64); stack.push(I32); break;
       case 0x46: case 0x47: case 0x48: case 0x49: case 0x4a: case 0x4b: case 0x4c: case 0x4d:
         pop(I32); pop(I32); stack.push(I32); break;
       case 0x6a: case 0x6b: case 0x6c: case 0x6d: case 0x6e: case 0x6f: case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76:
         pop(I32); pop(I32); stack.push(I32); break;
       case 0x7c: case 0x7d: case 0x7e:
         pop(I64); pop(I64); stack.push(I64); break;
-      default:
-        return Object.freeze({ complete: false, selectTypes });
+      default: {
+        complete = false;
+        // Skip unsupported opcode immediate and continue validating subsequent instructions
+        // for index, alignment, and arity errors instead of bailing out early.
+        const elemCount = (wasmModule.elements || []).length;
+        const dataCount = wasmModule.dataCount ?? (wasmModule.dataSegments || []).length;
+        const memCount = (memoryContext.memories || []).length;
+        const tableCount = tables.length;
+        if (opcode === 0x43) { if (pos + 4 > bytecode.length) fail('wasm-truncated-f32-immediate'); pos += 4; }
+        else if (opcode === 0x44) { if (pos + 8 > bytecode.length) fail('wasm-truncated-f64-immediate'); pos += 8; }
+        else if (opcode === 0x25 || opcode === 0x26) {
+          const ti = decodeUleb128(bytecode, pos); pos = ti.nextOffset;
+          if (ti.value >= tableCount) fail('wasm-invalid-table-index');
+        } else if (opcode === 0xd0) {
+          if (pos >= bytecode.length) fail('wasm-invalid-ref-null-type');
+          const b = bytecode[pos];
+          if (b >= 0x69 && b <= 0x74) pos++;
+          else { const r = decodeSleb128(bytecode, pos); pos = r.nextOffset; if (r.value < 0 || r.value >= wasmModule.types.length) fail('wasm-invalid-ref-null-type'); }
+        } else if (opcode === 0xd2) {
+          const fi = decodeUleb128(bytecode, pos); pos = fi.nextOffset;
+          functionTypeForIndex(wasmModule, fi.value, moduleIndex);
+        } else if (opcode === 0xfc) {
+          const sub = decodeUleb128(bytecode, pos); pos = sub.nextOffset;
+          if (sub.value === 8) {
+            const di = decodeUleb128(bytecode, pos); pos = di.nextOffset;
+            const mi = decodeUleb128(bytecode, pos); pos = mi.nextOffset;
+            if (di.value >= dataCount) fail('wasm-invalid-data-index');
+            if (mi.value >= memCount) fail('wasm-invalid-memory-index');
+          } else if (sub.value === 9) {
+            const di = decodeUleb128(bytecode, pos); pos = di.nextOffset;
+            if (di.value >= dataCount) fail('wasm-invalid-data-index');
+          } else if (sub.value === 10) {
+            const dst = decodeUleb128(bytecode, pos); pos = dst.nextOffset;
+            const src = decodeUleb128(bytecode, pos); pos = src.nextOffset;
+            if (dst.value >= memCount || src.value >= memCount) fail('wasm-invalid-memory-index');
+          } else if (sub.value === 11) {
+            const mi = decodeUleb128(bytecode, pos); pos = mi.nextOffset;
+            if (mi.value >= memCount) fail('wasm-invalid-memory-index');
+          } else if (sub.value === 12) {
+            const ei = decodeUleb128(bytecode, pos); pos = ei.nextOffset;
+            const ti = decodeUleb128(bytecode, pos); pos = ti.nextOffset;
+            if (ei.value >= elemCount) fail('wasm-invalid-elem-index');
+            if (ti.value >= tableCount) fail('wasm-invalid-table-index');
+          } else if (sub.value === 13) {
+            const ei = decodeUleb128(bytecode, pos); pos = ei.nextOffset;
+            if (ei.value >= elemCount) fail('wasm-invalid-elem-index');
+          } else if (sub.value === 14) {
+            const dst = decodeUleb128(bytecode, pos); pos = dst.nextOffset;
+            const src = decodeUleb128(bytecode, pos); pos = src.nextOffset;
+            if (dst.value >= tableCount || src.value >= tableCount) fail('wasm-invalid-table-index');
+          } else if (sub.value >= 15 && sub.value <= 17) {
+            const ti = decodeUleb128(bytecode, pos); pos = ti.nextOffset;
+            if (ti.value >= tableCount) fail('wasm-invalid-table-index');
+          } else if (sub.value > 7) {
+            fail(`wasm-unsupported-fc-opcode-${sub.value}`);
+          }
+        } else if (opcode === 0xfd) {
+          const sub = decodeUleb128(bytecode, pos); pos = sub.nextOffset;
+          if (sub.value <= 11 || sub.value === 92 || sub.value === 93) {
+            const ma = decodeWasmMemarg(bytecode, pos); pos = ma.nextOffset;
+            if (ma.memoryIndex >= memCount) fail('wasm-invalid-memory-index');
+            const maxAlign = (sub.value === 0 || sub.value === 11) ? 4 : (sub.value <= 6 ? 3 : sub.value === 7 ? 0 : sub.value === 8 ? 1 : sub.value === 9 ? 2 : sub.value === 10 ? 3 : sub.value === 92 ? 2 : 3);
+            if (ma.align > maxAlign) fail('wasm-invalid-memory-alignment');
+          } else if (sub.value === 12 || sub.value === 13) {
+            if (pos + 16 > bytecode.length) fail('wasm-truncated-simd-immediate');
+            pos += 16;
+          } else if (sub.value >= 21 && sub.value <= 34) {
+            if (pos >= bytecode.length) fail('wasm-truncated-simd-lane');
+            pos += 1;
+          } else if (sub.value >= 84 && sub.value <= 91) {
+            const ma = decodeWasmMemarg(bytecode, pos); pos = ma.nextOffset;
+            if (ma.memoryIndex >= memCount) fail('wasm-invalid-memory-index');
+            const maxAlign = (sub.value === 84 || sub.value === 88) ? 0 : (sub.value === 85 || sub.value === 89) ? 1 : (sub.value === 86 || sub.value === 90) ? 2 : 3;
+            if (ma.align > maxAlign) fail('wasm-invalid-memory-alignment');
+            if (pos >= bytecode.length) fail('wasm-truncated-simd-lane');
+            pos += 1;
+          }
+        } else if (opcode === 0xfe) {
+          const sub = decodeUleb128(bytecode, pos); pos = sub.nextOffset;
+          if (sub.value <= 2 || (sub.value >= 0x10 && sub.value <= 0x4e)) {
+            const ma = decodeWasmMemarg(bytecode, pos); pos = ma.nextOffset;
+            if (ma.memoryIndex >= memCount) fail('wasm-invalid-memory-index');
+            const maxAlign = (sub.value === 0x12 || sub.value === 0x14 || sub.value === 0x19 || sub.value === 0x1b || sub.value === 0x20 || sub.value === 0x22 || sub.value === 0x27 || sub.value === 0x29 || sub.value === 0x2e || sub.value === 0x30 || sub.value === 0x35 || sub.value === 0x37 || sub.value === 0x3c || sub.value === 0x3e || sub.value === 0x43 || sub.value === 0x45 || sub.value === 0x4a || sub.value === 0x4c) ? 0
+              : (sub.value === 0x13 || sub.value === 0x15 || sub.value === 0x1a || sub.value === 0x1c || sub.value === 0x21 || sub.value === 0x23 || sub.value === 0x28 || sub.value === 0x2a || sub.value === 0x2f || sub.value === 0x31 || sub.value === 0x36 || sub.value === 0x38 || sub.value === 0x3d || sub.value === 0x3f || sub.value === 0x44 || sub.value === 0x46 || sub.value === 0x4b || sub.value === 0x4d) ? 1
+              : (sub.value === 0x02 || sub.value === 0x11 || sub.value === 0x18 || sub.value === 0x1f || sub.value === 0x26 || sub.value === 0x2d || sub.value === 0x34 || sub.value === 0x3b || sub.value === 0x42 || sub.value === 0x49) ? 3 : 2;
+            if (ma.align > maxAlign) fail('wasm-invalid-memory-alignment');
+          } else if (sub.value === 3) {
+            if (pos >= bytecode.length || bytecode[pos] !== 0) fail('wasm-invalid-atomic-fence-immediate');
+            pos += 1;
+          }
+        }
+        // Make current frame polymorphic so subsequent instructions keep validating
+        // indices/alignments/arities without false stack underflows.
+        const fr = currentFrame();
+        if (fr) { stack.length = fr.height; fr.polymorphic = true; }
+        break;
+      }
     }
   }
 

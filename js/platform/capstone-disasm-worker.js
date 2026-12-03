@@ -140,7 +140,8 @@ const PRIORITY_ORDER = Object.assign(Object.create(null), {
 });
 
 function priorityValueOf(p) {
-  const key = String(p).toLowerCase();
+  if (typeof p !== 'string') return 0;
+  const key = p.toLowerCase();
   return Object.hasOwn(PRIORITY_ORDER, key) ? PRIORITY_ORDER[key] : 0;
 }
 
@@ -156,10 +157,12 @@ async function decodeMessage(msg) {
       cancelledIds.delete(msg.id);
       return;
     }
-    const rawLen = msg.bytes instanceof Uint8Array ? msg.bytes.byteLength : (typeof msg.bytes?.byteLength === 'number' ? msg.bytes.byteLength : (typeof msg.bytes?.length === 'number' ? msg.bytes.length : (typeof msg.bytes === 'number' ? msg.bytes : 0)));
-    if (rawLen > 1024 * 1024) throw new Error('disassembly request exceeds 1 MiB');
-    const bytes = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes || 0);
-    if (bytes.length > 1024 * 1024) throw new Error('disassembly request exceeds 1 MiB');
+    let bytes;
+    if (msg.bytes instanceof Uint8Array) bytes = msg.bytes;
+    else if (msg.bytes instanceof ArrayBuffer) bytes = new Uint8Array(msg.bytes);
+    else if (ArrayBuffer.isView(msg.bytes)) bytes = new Uint8Array(msg.bytes.buffer, msg.bytes.byteOffset, msg.bytes.byteLength);
+    else throw new TypeError('disassembly bytes must be binary');
+    if (bytes.byteLength > 1024 * 1024) throw new Error('disassembly request exceeds 1 MiB');
     const need = Math.max(1, bytes.length);
     const useScratch = need <= MAX_SCRATCH_BYTES;
     const buf = useScratch ? acquireScratchBuffer(M, need) : M._malloc(need);

@@ -8,7 +8,7 @@ export function dexTypeInfo(descriptor, { allowVoid = false } = {}) {
   while (descriptor[depth] === '[') depth++;
   if (depth > 255) fail('dex-invalid-type-descriptor');
   const base = descriptor.slice(depth);
-  const object = /^L(?:[^.;\[\]/]+\/)*[^.;\[\]/]+;$/.test(base);
+  const object = /^L(?:[^.;\[\]/<>\s\u0000-\u001f\u007f]+\/)*[^.;\[\]/<>\s\u0000-\u001f\u007f]+;$/.test(base);
   if (!object && !/^[VZBSCIJFD]$/.test(base)) fail('dex-invalid-type-descriptor');
   if (base === 'V' && (depth || !allowVoid)) fail('dex-invalid-type-descriptor');
   if (object || depth) return { descriptor, category:'object', shorty:'L', bits:32, words:1, byteWidth:4, type:{ kind:'address', widthBits:32, addressSpace:'managed-heap' } };
