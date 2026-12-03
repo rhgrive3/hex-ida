@@ -446,9 +446,9 @@ export class SymbolIndex {
     return this.dwarfGlobals;
   }
 
-  get symbolCount() { return this.addrs.length; }
-  get functionCount() { return this.funcs.length; }
-  get hasNames() { return this.addrs.length > 0; }
+  get symbolCount() { return this.addrs ? this.addrs.length : 0; }
+  get functionCount() { return this.funcs ? this.funcs.length : 0; }
+  get hasNames() { return this.addrs ? this.addrs.length > 0 : false; }
 
   /** addr 以下で最も近いシンボルの添字。なければ -1。 */
   _floor(arr, addr) {
