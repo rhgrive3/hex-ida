@@ -20,6 +20,15 @@ static inline bool is_ident_char(char c) {
   return is_ident_start(c) || is_digit(c);
 }
 
+static inline bool is_valid_c_ident(const char* s, uint32_t len) {
+  if (!s || len == 0u) return false;
+  if (!is_ident_start(s[0])) return false;
+  for (uint32_t i = 1u; i < len; ++i) {
+    if (!is_ident_char(s[i])) return false;
+  }
+  return !is_reserved_c_cpp_keyword(s, len);
+}
+
 static inline uint32_t cstr_len(const char* s) {
   if (!s) return 0u;
   uint32_t n = 0u;
@@ -407,9 +416,37 @@ void assign_ir_names(
                               : (ins.slot == kSlotX0 + 21u ? "swift_error" : "swift_async");
       entry.base_name_len = static_cast<uint16_t>(copy_str(entry.base_name, kIrNameCap, sname, cstr_len(sname)));
     } else {
-      ++a_ordinal;
+      // Name by ABI position, not by order of use: x0..x7 -> a1..a8,
+      // v0..v7 -> fa1..fa8. Any other register read before it is written is
+      // not an argument; it is named after the register (in_x9, in_sp, ...).
       entry.kind = IR_VAR_PARAM;
-      entry.base_name_len = static_cast<uint16_t>(format_prefixed_u32(entry.base_name, kIrNameCap, 'a', a_ordinal));
+      const uint32_t sl = ins.slot;
+      if (sl <= kSlotX0 + 7u) {
+        a_ordinal = sl - kSlotX0 + 1u;
+        entry.base_name_len = static_cast<uint16_t>(format_prefixed_u32(entry.base_name, kIrNameCap, 'a', a_ordinal));
+      } else if (sl >= kSlotV0 && sl <= kSlotV0 + 7u) {
+        a_ordinal = 0u;  // no TIL lookup for FP positions
+        char tmp[kIrNameCap];
+        const uint32_t n = format_prefixed_u32(tmp, kIrNameCap, 'a', sl - kSlotV0 + 1u);
+        entry.base_name[0] = 'f';
+        uint32_t k = 0u;
+        for (; k < n && k + 2u < kIrNameCap; ++k) entry.base_name[1u + k] = tmp[k];
+        entry.base_name[1u + k] = '\0';
+        entry.base_name_len = static_cast<uint16_t>(1u + k);
+      } else {
+        a_ordinal = 0u;
+        const char* pre = (sl == kSlotSP) ? "in_sp" : (reg_slot_is_vec(sl) ? "in_v" : "in_x");
+        uint32_t k = 0u;
+        while (pre[k] != '\0' && k + 1u < kIrNameCap) { entry.base_name[k] = pre[k]; ++k; }
+        if (sl != kSlotSP) {
+          uint32_t num = reg_slot_is_vec(sl) ? (sl - kSlotV0) : (sl - kSlotX0);
+          char d[4]; uint32_t nd = 0u;
+          do { d[nd++] = static_cast<char>('0' + num % 10u); num /= 10u; } while (num != 0u && nd < 3u);
+          while (nd > 0u && k + 1u < kIrNameCap) entry.base_name[k++] = d[--nd];
+        }
+        entry.base_name[k] = '\0';
+        entry.base_name_len = static_cast<uint16_t>(k);
+      }
     }
 
     // Priority: UserDecompileContext rename > TIL parameter name > base IDA/Swift name.
@@ -424,7 +461,7 @@ void assign_ir_names(
       out_table->user_rename_count++;
     } else if (!is_swift_special) {
       uint32_t til_plen = 0u;
-      const char* til_p = lookup_til_param_name(til_syms, a_ordinal, &til_plen);
+      const char* til_p = (a_ordinal > 0u) ? lookup_til_param_name(til_syms, a_ordinal, &til_plen) : nullptr;
       if (til_p && til_plen > 0u) {
         cand = til_p;
         cand_len = til_plen;
@@ -519,7 +556,8 @@ void assign_ir_names(
           cent.from_til = 1u;
           out_table->til_name_count++;
         } else if (ins.op != OP_ADDR_GLOBAL && cfg.func_addr != 0ULL && addr == cfg.func_addr &&
-                   out_table->func_name_len > 0u) {
+                   out_table->func_name_len > 0u &&
+                   is_valid_c_ident(out_table->func_name, out_table->func_name_len)) {
           cent.name_len = static_cast<uint16_t>(
               copy_str(cent.name, kIrSymbolCap, out_table->func_name, out_table->func_name_len));
         } else {

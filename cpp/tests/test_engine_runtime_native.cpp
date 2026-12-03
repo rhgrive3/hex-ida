@@ -389,7 +389,11 @@ void test_wave8_shifts_and_mov_alias() {
   expect_ok_contains(madd_x, 2u, "fn", "*");
   expect_ok_contains(msub_x, 2u, "fn", "*");
   expect_ok_contains(orn_x, 2u, "fn", "|");
-  expect_ok_contains(bmi_fn, 3u, "fn", "return");
+  // b.mi at entry reads NZCV flags that no instruction in the function set.
+  // There is no C expression for them, so the IR v2 validator must fail closed
+  // (HEX_ERR_UNSUPPORTED) instead of printing an undeclared flag variable.
+  assert(hex_engine_decompile_arm64(bmi_fn, 3u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) ==
+         HEX_ERR_UNSUPPORTED);
   expect_ok_contains(bnv_fn, 3u, "fn", "return");
   expect_ok_contains(add_then_lsl, 3u, "fn", "<<");
   expect_ok_contains(mov_self, 2u, "fn", "return");

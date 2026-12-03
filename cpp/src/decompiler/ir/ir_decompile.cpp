@@ -420,7 +420,6 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     out->failed_stage = IRV2_PRINT;
     return HEX_ERR_INTERNAL;
   }
-
   const IrCValidateResult val = validate_ir_v2_c_output(res);
   out->validate = val;
   uint32_t loss = HEX_DECOMP_LOSS_NONE;
@@ -435,6 +434,10 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
   out->loss_flags = loss;
   if (!val.ok) {
+    // Fail closed: never hand out C that does not match the IR.
+    // The rejected text stays available for diagnostics only.
+    out->text = res.printed.text;
+    out->text_len = res.printed.text_len;
     out->status = HEX_ERR_UNSUPPORTED;
     out->failed_stage = IRV2_VALIDATE;
     return HEX_ERR_UNSUPPORTED;

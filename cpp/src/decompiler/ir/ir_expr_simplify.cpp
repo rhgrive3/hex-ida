@@ -1744,7 +1744,7 @@ void simplify_ir_expressions(
       }
     }
 
-    if (cfg.enable_nzcv_fold && ins.op == OP_SELECT) {
+    if (cfg.enable_nzcv_fold && (ins.op == OP_SELECT || ins.op == OP_FP_SELECT)) {
       FoldedCmp fc{};
       if (fold_nzcv_comparison(insts, total, ins.src0, ins.subop, &fc)) {
         if (outputs && outputs->select_cmps && i < outputs->select_cmp_cap) {

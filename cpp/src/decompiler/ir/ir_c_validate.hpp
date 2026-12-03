@@ -13,6 +13,8 @@ namespace hex::decompiler::ir {
 struct IrCValidateResult {
   bool ok = true;
   uint32_t unhandled_op_count = 0u;
+  uint32_t undeclared_ref_count = 0u;
+  uint32_t unknown_arg_count = 0u;
   uint32_t void_return_value_count = 0u;
   uint32_t unassigned_phi_count = 0u;
   uint32_t truncated_count = 0u;

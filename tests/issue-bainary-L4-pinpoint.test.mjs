@@ -73,19 +73,24 @@ test('L4: indirectCallersOf resolves address-taken, objc-selector, and vtable wi
     vtableCallSites: [{ vtableAddr, slotIndex: 1, caller: fnVtableBlrCaller, site: 0x4420n }],
   }, symbols, { vmAddr: 0x1000n, size: 0x9000n });
 
-  const indirect = program.indirectCallersOf(fnTarget, 50);
+  // WO-3: default indirectCallersOf returns proven indirect-resolved only (none here)
+  const provenIndirect = program.indirectCallersOf(fnTarget, 50);
+  assert.equal(provenIndirect.length, 0);
+
+  // Explicit candidate include returns canonical WO-3 candidate kinds with evidence
+  const indirect = program.callersOf(fnTarget, { limit: 50, include: program.edgeKinds.CANDIDATE });
   assert.equal(indirect.complete, true);
   assert.equal(indirect.capped, false);
 
   const byAddr = new Map(indirect.map((e) => [e.addr.toString(), e]));
-  assert.equal(byAddr.get(fnAddrTaken.toString())?.edgeKind, 'address-taken');
-  assert.equal(byAddr.get(fnObjcStubCaller.toString())?.edgeKind, 'objc-selector');
-  assert.equal(byAddr.get(fnObjcSelrefCaller.toString())?.edgeKind, 'objc-selector');
-  assert.equal(byAddr.get(fnVtableCtor.toString())?.edgeKind, 'vtable');
-  assert.equal(byAddr.get(fnVtableBlrCaller.toString())?.edgeKind, 'vtable');
+  assert.equal(byAddr.get(fnAddrTaken.toString())?.kind, 'address-taken');
+  assert.equal(byAddr.get(fnObjcStubCaller.toString())?.kind, 'objc-selector-name');
+  assert.equal(byAddr.get(fnObjcSelrefCaller.toString())?.kind, 'objc-selector-name');
+  assert.equal(byAddr.get(fnVtableCtor.toString())?.kind, 'vtable-slot');
+  assert.equal(byAddr.get(fnVtableBlrCaller.toString())?.kind, 'vtable-slot');
 
   // Completeness on limited query
-  const limited = program.indirectCallersOf(fnTarget, 2);
+  const limited = program.callersOf(fnTarget, { limit: 2, include: program.edgeKinds.CANDIDATE });
   assert.equal(limited.length, 2);
   assert.equal(limited.complete, false);
   assert.equal(limited.queryLimited, true);
@@ -126,6 +131,7 @@ test('L4: multi-hop BFS (string -> relay -> relay -> indirect blr -> write fn) r
     refFrom: BigUint64Array.from([0x3010n]),
     refTo: BigUint64Array.from([fnRelay]),
     refKind: Uint8Array.from([0]), // fnWrite takes address of fnRelay (blr indirect call)
+    indirectResolvedCalls: [{ from: fnWrite, to: fnRelay, site: 0x3010n, how: 'blr-const' }],
     kinds,
     kindsCovered: wordsCount,
     words: wordsCount,

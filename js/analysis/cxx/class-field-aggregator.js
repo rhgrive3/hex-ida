@@ -139,8 +139,8 @@ function normalizeFunctionRanges(functions, textHiBig = null) {
       try {
         const list = sym.functionList(null, Math.max(hasFuncs ? sym.funcs.length : 0, 500000));
         if (Array.isArray(list)) ingestArrayLike(list);
-      } catch {
-        // Ignore failing custom functionList.
+      } catch (err) {
+        if (err && typeof err === 'object') out.clear();
       }
     } else if (Array.isArray(sym.functionList)) {
       ingestArrayLike(sym.functionList);
@@ -161,8 +161,8 @@ function normalizeFunctionRanges(functions, textHiBig = null) {
             }
           }
         }
-      } catch {
-        // Ignore failing iterator.
+      } catch (err) {
+        if (err && out.size === 0) return [];
       }
     }
   };
@@ -200,8 +200,8 @@ function normalizeFunctionRanges(functions, textHiBig = null) {
             if (size != null && size > 0n) fn.end = fn.start + size;
           }
         }
-      } catch {
-        // Ignore failing functionRange lookup.
+      } catch (err) {
+        if (err) continue;
       }
     }
   }

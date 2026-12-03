@@ -1,0 +1,165 @@
+name: Test registry
+
+# Runs the tests registered in tests/registry/*.json (WO-2 §4.1).
+#   pr-full  : every pull_request and push to main, 4 shards.
+#   nightly  : daily schedule + workflow_dispatch (large fixtures, clang).
+#   browser  : daily schedule + workflow_dispatch (Playwright).
+# pr-fast runs in pr-fast-gate.yml; cpp-native runs in cpp-native-tests.yml.
+# known-failing entries are reported but do not fail a job until their
+# `expires` date has passed; then they fail it.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 19 * * *'
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'Exact commit SHA to verify (default: the dispatched ref)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-registry-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  HEX_FIXTURE_BATTLECATS_URL: https://raw.githubusercontent.com/rhgrive3/hex/bd7bd61d093592d07fdd9e9b14a859e19dd4c3a9/tests/battlecats
+  HEX_FIXTURE_TSUMTSUM_URL: https://github.com/rhgrive3/hex-ida/releases/download/fixtures-bainary-test/bainary-test
+  HEX_FIXTURE_YWP_URL: https://raw.githubusercontent.com/rhgrive3/hex/bd7bd61d093592d07fdd9e9b14a859e19dd4c3a9/tests/YWP
+
+jobs:
+  pr-full:
+    if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    name: registry pr-full (${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert exact target SHA
+        env:
+          TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      # Registered tests include Phase 5 / MachineEffects native-oracle proofs
+      # pinned to LLVM/Clang 18 (same as invariant-gates.yml) and historical
+      # Git-object prerequisites, so these jobs need a full checkout too.
+      - name: Install the frozen native proof toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18 lld-18 llvm-18
+          {
+            echo "CLANG=/usr/bin/clang-18"
+            echo "CLANGXX=/usr/bin/clang++-18"
+            echo "LD_LLD=/usr/bin/ld.lld-18"
+            echo "LLVM_OBJDUMP=/usr/bin/llvm-objdump-18"
+          } >> "$GITHUB_ENV"
+      - name: Run registry lane pr-full (shard ${{ matrix.shard }})
+        run: node tools/validation/run-registry.mjs --lane pr-full --shard ${{ matrix.shard }}/${{ strategy.job-total }} --json-out .cache/registry/pr-full-${{ matrix.shard }}.json
+      - name: Upload registry summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: registry-pr-full-${{ matrix.shard }}
+          path: .cache/registry/pr-full-${{ matrix.shard }}.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  nightly:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    name: registry nightly
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      # Registered tests include Phase 5 / MachineEffects native-oracle proofs
+      # pinned to LLVM/Clang 18 (same as invariant-gates.yml) and historical
+      # Git-object prerequisites, so these jobs need a full checkout too.
+      - name: Install the frozen native proof toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18 lld-18 llvm-18
+          {
+            echo "CLANG=/usr/bin/clang-18"
+            echo "CLANGXX=/usr/bin/clang++-18"
+            echo "LD_LLD=/usr/bin/ld.lld-18"
+            echo "LLVM_OBJDUMP=/usr/bin/llvm-objdump-18"
+          } >> "$GITHUB_ENV"
+      - name: Ensure clang is available
+        run: |
+          if ! command -v clang++ >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq clang
+          fi
+          clang++ --version | head -n 1
+      - name: Fetch and verify pinned real fixtures (needs fixtures:large)
+        run: |
+          node scripts/fetch-real-fixtures.mjs all
+          node scripts/fetch-real-fixtures.mjs all --check
+      - name: Run registry lane nightly
+        run: node tools/validation/run-registry.mjs --lane nightly --jobs 2 --timeout-ms 1800000 --json-out .cache/registry/nightly.json
+      - name: Upload registry summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: registry-nightly
+          path: .cache/registry/nightly.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  browser:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    name: registry browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Install Playwright browsers
+        run: npx --no-install playwright install --with-deps chromium webkit
+      - name: Run registry lane browser
+        run: node tools/validation/run-registry.mjs --lane browser --jobs 2 --json-out .cache/registry/browser.json
+      - name: Upload registry summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: registry-browser
+          path: .cache/registry/browser.json
+          if-no-files-found: warn
+          retention-days: 30

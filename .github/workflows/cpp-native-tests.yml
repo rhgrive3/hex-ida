@@ -9,12 +9,11 @@ on:
       - 'wasm/**'
       - 'scripts/run-cpp-native-tests.mjs'
       - '.github/workflows/cpp-native-tests.yml'
+  # No path filter on pull_request: "Run C++20 native unit tests" is a required
+  # status check on main, and a path-filtered workflow never reports on PRs that
+  # do not touch cpp/**, which would block them forever. The job runs on every
+  # PR and skips the build when no C++ input changed (it still reports success).
   pull_request:
-    paths:
-      - 'cpp/**'
-      - 'wasm/**'
-      - 'scripts/run-cpp-native-tests.mjs'
-      - '.github/workflows/cpp-native-tests.yml'
   workflow_dispatch:
 
 permissions:
@@ -32,11 +31,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Detect C++ changes
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ] || [ -z "$BASE_SHA" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          changed="$(git diff --name-only "$BASE_SHA" HEAD)"
+          if printf '%s\n' "$changed" | grep -Eq '^(cpp/|scripts/run-cpp-native-tests\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "No C++ input changed in this PR; native tests skipped (check reports success)."
+          fi
+
       - uses: actions/setup-node@v4
+        if: steps.changes.outputs.run == 'true'
         with:
           node-version: '22'
 
       - name: Install clang++
+        if: steps.changes.outputs.run == 'true'
         run: |
           if ! command -v clang++ >/dev/null 2>&1; then
             sudo apt-get update -qq
@@ -45,6 +63,7 @@ jobs:
           clang++ --version
 
       - name: Run C++ native test suite
+        if: steps.changes.outputs.run == 'true'
         run: npm run test:cpp-native
 
   cpp-native-tests-sanitize:
@@ -54,11 +73,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Detect C++ changes
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ] || [ -z "$BASE_SHA" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          changed="$(git diff --name-only "$BASE_SHA" HEAD)"
+          if printf '%s\n' "$changed" | grep -Eq '^(cpp/|scripts/run-cpp-native-tests\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "No C++ input changed in this PR; native tests skipped (check reports success)."
+          fi
+
       - uses: actions/setup-node@v4
+        if: steps.changes.outputs.run == 'true'
         with:
           node-version: '22'
 
       - name: Install clang++
+        if: steps.changes.outputs.run == 'true'
         run: |
           if ! command -v clang++ >/dev/null 2>&1; then
             sudo apt-get update -qq
@@ -67,4 +105,5 @@ jobs:
           clang++ --version
 
       - name: Run C++ native test suite with ASan/UBSan
+        if: steps.changes.outputs.run == 'true'
         run: node scripts/run-cpp-native-tests.mjs --sanitize
