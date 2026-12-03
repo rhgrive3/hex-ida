@@ -258,7 +258,9 @@ void test_negative_and_general_fallback() {
   const uint8_t trunc_call[] = {0xe8, 0x01, 0x00};
   const uint8_t trunc_mov[] = {0x48, 0x89};
   const uint8_t trunc_lea[] = {0x48, 0x8d, 0x44};
+  // LOCK with a register destination is #UD: it must not be "resynchronized" by skipping F0.
   const uint8_t lock_add[] = {0xf0, 0x01, 0xc0, 0xc3};
+  const uint8_t lock_add_mem[] = {0xf0, 0x01, 0x07, 0xc3};  // lock add [rdi], eax
   const uint8_t oob_jmp[] = {0xeb, 0x40, 0xc3};
   const uint8_t bare_jcc[] = {0x74, 0x00, 0xc3};
   const uint8_t call_fn[] = {0xe8, 0x00, 0x00, 0x00, 0x00, 0xc3};
@@ -279,15 +281,24 @@ void test_negative_and_general_fallback() {
             trunc_lea, sizeof(trunc_lea), 0x1000ULL, nullptr, 0u,
             HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_ERR_UNSUPPORTED);
 
+  CHECK(hex_engine_decompile_x86_64(
+            lock_add, sizeof(lock_add), 0x1000ULL, nullptr, 0u,
+            HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_ERR_UNSUPPORTED);
+
+  // IMUL leaves ZF undefined (Intel SDM IMUL "Flags Affected"): a JE that reads it must not
+  // be decompiled with an invented ZF value (and must not reuse the earlier CMP).
+  CHECK(hex_engine_decompile_x86_64(
+            cmp_imul_jcc, sizeof(cmp_imul_jcc), 0x600100ULL, "cmp_imul_jcc", 12u,
+            HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_ERR_UNSUPPORTED);
+
   const FallbackCase cases[] = {
-      {"lock_add", lock_add, sizeof(lock_add), 0x1000ULL, nullptr, "rax ="},
+      {"lock_add_mem", lock_add_mem, sizeof(lock_add_mem), 0x1000ULL, nullptr, "*(uint32*)(uintptr_t)(rdi) ="},
       {"oob_jmp", oob_jmp, sizeof(oob_jmp), 0x1000ULL, nullptr, "return sub_1042("},
       {"bare_jcc", bare_jcc, sizeof(bare_jcc), 0x1000ULL, nullptr, "return rax;"},
       {"call_fn", call_fn, sizeof(call_fn), 0x1000ULL, nullptr, "rax = sub_1005("},
       {"no_ret", no_ret, sizeof(no_ret), 0x1000ULL, nullptr, "return rax;"},
       {"push_rbx", push_rbx, sizeof(push_rbx), 0x1000ULL, nullptr, "__hex_stack"},
       {"cmp_add_jcc", cmp_add_jcc, sizeof(cmp_add_jcc), 0x600000ULL, "cmp_add_jcc", "if ("},
-      {"cmp_imul_jcc", cmp_imul_jcc, sizeof(cmp_imul_jcc), 0x600100ULL, "cmp_imul_jcc", "if ("},
       {"cmp_xor_jcc", cmp_xor_jcc, sizeof(cmp_xor_jcc), 0x600200ULL, "cmp_xor_jcc", "if ("},
   };
 
@@ -393,7 +404,10 @@ void test_general_cmovcc_setcc_and_alu_ext() {
       code, sizeof(code), 0x403000ULL, "cmov_setcc_alu", 14u, HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY);
   CHECK(st == HEX_OK);
   const std::string text = get_emitted_text();
-  CHECK(text.find("if ((int64)(__hex_cmp_l << (64u - __hex_cmp_w)) < (int64)(__hex_cmp_r << (64u - __hex_cmp_w)))") != std::string::npos);
+  // cmovl and setge both read the CMP flags: they are materialized (SF/OF/ZF) and the signed
+  // conditions test SF != OF (Intel SDM Jcc/CMOVcc condition table).
+  CHECK(text.find("if (__hex_sf != __hex_of)") != std::string::npos);
+  CHECK(text.find("__hex_sf == __hex_of ? 1U : 0U") != std::string::npos);
   CHECK(text.find("? 1U : 0U") != std::string::npos);
   CHECK(text.find("(int64)(int32)rax") != std::string::npos);
   CHECK(text.find("global_") != std::string::npos);
@@ -419,8 +433,8 @@ void test_general_sse2_and_unknown_opcodes() {
       0x66, 0x0f, 0x57, 0xc1,             // xorpd xmm0, xmm1
       0x66, 0x48, 0x0f, 0x6e, 0xe8,       // movq xmm5, rax
       0x66, 0x48, 0x0f, 0x7e, 0xea,       // movq rdx, xmm5
-      0x0f, 0x0b,                         // ud2 (unknown -> raw comment)
-      0xf4,                               // hlt (unknown -> raw comment)
+      0x0f, 0x0b,                         // ud2 (trap; exact 2-byte boundary)
+      0xf4,                               // hlt (trap)
       0xc3,                               // ret
   };
   const HexStatus st = hex_engine_decompile_x86_64(
@@ -430,7 +444,9 @@ void test_general_sse2_and_unknown_opcodes() {
   CHECK(text.find("xmm0 = 0;") != std::string::npos);
   CHECK(text.find("xmm1 =") != std::string::npos);
   CHECK(text.find("xmm3 ^= xmm4;") != std::string::npos);
-  CHECK(text.find("x86_64 raw 0x0F") != std::string::npos);
+  CHECK(text.find("__builtin_trap(); /* ud2 */") != std::string::npos);
+  CHECK(text.find("__builtin_trap(); /* hlt */") != std::string::npos);
+  CHECK(text.find("x86_64 raw") == std::string::npos);
   CHECK(verify_c11_syntax(text, "sse2_and_raw"));
   std::printf("  [PASS] SSE2 + raw unknown opcode resilience\n");
 }
@@ -646,7 +662,7 @@ void test_general_goto_reduction() {
     CHECK(text.find("loc_440208") == std::string::npos);
     CHECK(text.find("goto ") == std::string::npos);
     CHECK(text.find("if ((uint32)rdi == 0) {") != std::string::npos);
-    CHECK(text.find("__hex_cmp_l") == std::string::npos);
+    CHECK(text.find("__hex_fa") == std::string::npos);
     CHECK(text.find("switch (__hex_state)") == std::string::npos);
     CHECK(verify_c11_syntax(text, "gen_invert_guard"));
   }
@@ -941,11 +957,11 @@ void test_wave32_readability_and_compare_fusion() {
     CHECK(text.find("    uint64 r14 = 0;\n") != std::string::npos);
     CHECK(text.find("    uint64 xmm0 = 0, xmm1 = 0, xmm2 = 0, xmm3 = 0;\n") != std::string::npos);
     CHECK(text.find("    uint64 xmm4 = 0;\n\n    rsp -= 8;") != std::string::npos);
-    CHECK(text.find("__hex_cmp_l") == std::string::npos);
+    CHECK(text.find("__hex_fa") == std::string::npos);
     CHECK(verify_c11_syntax_werror(text, "grouped_decls"));
   }
 
-  // 3. Fused CMP + JCC (signed vs unsigned, 32-bit vs 64-bit) omits __hex_cmp_l/__hex_cmp_r
+  // 3. Fused CMP + JCC (signed vs unsigned, 32-bit vs 64-bit) omits materialized flags (__hex_fa/__hex_fr)
   {
     // 3a. Signed 32-bit jl: push rbx; cmp edi, esi; jl +5; mov eax, 1; jmp +5; mov eax, 2; pop rbx; ret
     const uint8_t signed32[] = {
@@ -964,8 +980,8 @@ void test_wave32_readability_and_compare_fusion() {
     const std::string t1 = get_emitted_text();
     // if-else negates jl -> jge (`(int32)rdi >= (int32)rsi`)
     CHECK(t1.find("if ((int32)rdi >= (int32)rsi) {") != std::string::npos);
-    CHECK(t1.find("__hex_cmp_l") == std::string::npos);
-    CHECK(t1.find("__hex_cmp_r") == std::string::npos);
+    CHECK(t1.find("__hex_fa") == std::string::npos);
+    CHECK(t1.find("__hex_fr") == std::string::npos);
     CHECK(verify_c11_syntax_werror(t1, "fused_cmp_s32"));
 
     // 3b. Unsigned 64-bit jb: push rbx; cmp rdi, rsi; jb +7; mov eax, 1; jmp +5; mov eax, 2; pop rbx; ret
@@ -985,7 +1001,7 @@ void test_wave32_readability_and_compare_fusion() {
     const std::string t2 = get_emitted_text();
     // if-else negates jb -> jae (`rdi >= rsi`)
     CHECK(t2.find("if (rdi >= rsi) {") != std::string::npos);
-    CHECK(t2.find("__hex_cmp_l") == std::string::npos);
+    CHECK(t2.find("__hex_fa") == std::string::npos);
     CHECK(verify_c11_syntax_werror(t2, "fused_cmp_u64"));
 
     // 3c. Signed 64-bit cmp rdi, -1; jge -> negated to `(int64)rdi < (int64)0xFFFFFFFFFFFFFFFFULL`
@@ -1002,11 +1018,11 @@ void test_wave32_readability_and_compare_fusion() {
               HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
     const std::string t2b = get_emitted_text();
     CHECK(t2b.find("if ((int64)rdi < (int64)0xFFFFFFFFFFFFFFFFULL) {") != std::string::npos);
-    CHECK(t2b.find("__hex_cmp_l") == std::string::npos);
+    CHECK(t2b.find("__hex_fa") == std::string::npos);
     CHECK(verify_c11_syntax_werror(t2b, "fused_cmp_s64_neg"));
   }
 
-  // 4. Fused TEST + JCC (`je`, `js`) omits __hex_cmp_l/__hex_cmp_r
+  // 4. Fused TEST + JCC (`je`, `js`) omits materialized flags (__hex_fa/__hex_fr)
   {
     const uint8_t test_je_js[] = {
         0x53,                          // push rbx
@@ -1026,11 +1042,11 @@ void test_wave32_readability_and_compare_fusion() {
     CHECK(t3.find("if (((uint32)rdi & (uint32)rsi) != 0) {") != std::string::npos);
     CHECK(t3.find("if ((int32)rdi >= 0) {") != std::string::npos);
     CHECK(t3.find("(uint32)rdi & (uint32)rdi") == std::string::npos);
-    CHECK(t3.find("__hex_cmp_l") == std::string::npos);
+    CHECK(t3.find("__hex_fa") == std::string::npos);
     CHECK(verify_c11_syntax_werror(t3, "fused_test_jcc"));
   }
 
-  // 5. Soundness negative cases: multiple JCCs or ADC after JCC must KEEP __hex_cmp_l/__hex_cmp_r
+  // 5. Soundness negative cases: multiple JCCs or ADC after JCC must KEEP materialized flags
   {
     // 5a. cmp edi, esi; je +7; jl +5; mov eax, 1; pop rbx; ret
     const uint8_t multi_jcc[] = {
@@ -1046,7 +1062,7 @@ void test_wave32_readability_and_compare_fusion() {
               multi_jcc, sizeof(multi_jcc), 0x480500ULL, "multi_jcc_nofuse", 16u,
               HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
     const std::string t4 = get_emitted_text();
-    CHECK(t4.find("uint64 __hex_cmp_l = 0, __hex_cmp_r = 0;") != std::string::npos);
+    CHECK(t4.find("__hex_zf = (uint8)(__hex_fr == 0);") != std::string::npos);
     CHECK(t4.find("goto ") == std::string::npos);
     CHECK(verify_c11_syntax_werror(t4, "multi_jcc_nofuse"));
 
@@ -1063,7 +1079,10 @@ void test_wave32_readability_and_compare_fusion() {
               cmp_jcc_adc, sizeof(cmp_jcc_adc), 0x480600ULL, "cmp_jcc_adc_nofuse", 18u,
               HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
     const std::string t5 = get_emitted_text();
-    CHECK(t5.find("uint64 __hex_cmp_l = 0, __hex_cmp_r = 0;") != std::string::npos);
+    CHECK(t5.find("__hex_zf = (uint8)(__hex_fr == 0);") != std::string::npos);
+    // adc consumes CF from the CMP on the je-not-taken path.
+    CHECK(t5.find("__hex_cf = (uint8)(__hex_fa < __hex_fb);") != std::string::npos);
+    CHECK(t5.find("__hex_fc = __hex_cf;") != std::string::npos);
     CHECK(verify_c11_syntax_werror(t5, "cmp_jcc_adc_nofuse"));
   }
   std::printf("  [PASS] Wave 32 readability: case comments, grouped decls, fused CMP/TEST+JCC & soundness\n");
@@ -1071,7 +1090,7 @@ void test_wave32_readability_and_compare_fusion() {
 
 
 void test_wave33_track_b_readability() {
-  // B1a: Fused CMP + CMOVcc and CMP + SETcc (zero __hex_cmp_l / __hex_cmp_r).
+  // B1a: Fused CMP + CMOVcc and CMP + SETcc (no materialized flags).
   {
     const uint8_t cmp_cmov[] = {
         0x53,              // push rbx
@@ -1085,7 +1104,7 @@ void test_wave33_track_b_readability() {
               HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
     const std::string t = get_emitted_text();
     CHECK(t.find("if ((int32)rdi < (int32)rsi) rax = (uint32)rdi;") != std::string::npos);
-    CHECK(t.find("__hex_cmp_l") == std::string::npos);
+    CHECK(t.find("__hex_fa") == std::string::npos);
     CHECK(t.find("goto ") == std::string::npos);
     CHECK(verify_c11_syntax_werror(t, "b1_cmp_cmov"));
 
@@ -1101,7 +1120,7 @@ void test_wave33_track_b_readability() {
               HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
     const std::string ts = get_emitted_text();
     CHECK(ts.find("rdi == rsi ? 1U : 0U") != std::string::npos);
-    CHECK(ts.find("__hex_cmp_l") == std::string::npos);
+    CHECK(ts.find("__hex_fa") == std::string::npos);
     CHECK(verify_c11_syntax_werror(ts, "b1_cmp_setcc"));
   }
 
@@ -1123,7 +1142,7 @@ void test_wave33_track_b_readability() {
               HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
     const std::string tg = get_emitted_text();
     CHECK(tg.find("if ((uint32)rdi != (uint32)rsi) {") != std::string::npos);
-    CHECK(tg.find("__hex_cmp_l") == std::string::npos);
+    CHECK(tg.find("__hex_fa") == std::string::npos);
     CHECK(verify_c11_syntax_werror(tg, "b1_gap2_safe"));
 
     // Unsafe gap=1 (clobbers edi read by cmp): cmp edi, esi; mov edi, 0; je +5; mov eax, 1; pop rbx; ret
@@ -1140,7 +1159,7 @@ void test_wave33_track_b_readability() {
               clobber_reg, sizeof(clobber_reg), 0x490300ULL, "b1_gap1_clobber_reg", 19u,
               HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
     const std::string tcr = get_emitted_text();
-    CHECK(tcr.find("uint64 __hex_cmp_l = 0, __hex_cmp_r = 0;") != std::string::npos);
+    CHECK(tcr.find("__hex_zf = (uint8)(__hex_fr == 0);") != std::string::npos);
     CHECK(verify_c11_syntax_werror(tcr, "b1_gap1_clobber_reg"));
 
     // Unsafe gap=1 (CMP reads mem, intervening MOV writes mem):
@@ -1158,7 +1177,7 @@ void test_wave33_track_b_readability() {
               clobber_mem, sizeof(clobber_mem), 0x490400ULL, "b1_gap1_clobber_mem", 19u,
               HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
     const std::string tcm = get_emitted_text();
-    CHECK(tcm.find("uint64 __hex_cmp_l = 0, __hex_cmp_r = 0;") != std::string::npos);
+    CHECK(tcm.find("__hex_zf = (uint8)(__hex_fr == 0);") != std::string::npos);
     CHECK(verify_c11_syntax_werror(tcm, "b1_gap1_clobber_mem"));
   }
 
@@ -1178,7 +1197,7 @@ void test_wave33_track_b_readability() {
     const std::string t = get_emitted_text();
     CHECK(t.find("if (rax != 0) {") != std::string::npos);
     CHECK(t.find("rax & rax") == std::string::npos);
-    CHECK(t.find("__hex_cmp_l") == std::string::npos);
+    CHECK(t.find("__hex_fa") == std::string::npos);
     CHECK(verify_c11_syntax_werror(t, "b1_test_self64"));
   }
 
@@ -1201,10 +1220,10 @@ void test_wave33_track_b_readability() {
               liveness_fn, sizeof(liveness_fn), 0x490600ULL, "b1_flag_liveness", 16u,
               HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
     const std::string t = get_emitted_text();
-    // Only ONE `__hex_cmp_l =` assignment should exist (from `cmp edi, esi`, NOT `add eax, 1` or `cmp r10, r11`).
-    const size_t first_cmp = t.find("__hex_cmp_l = (uint64)");
+    // Only ONE flag materialization should exist (from `cmp edi, esi`, NOT `add eax, 1` or `cmp r10, r11`).
+    const size_t first_cmp = t.find("__hex_fa = (uint64)");
     CHECK(first_cmp != std::string::npos);
-    CHECK(t.find("__hex_cmp_l = (uint64)", first_cmp + 1u) == std::string::npos);
+    CHECK(t.find("__hex_fa = (uint64)", first_cmp + 1u) == std::string::npos);
     // B3 should also prune dead r10/r11 declarations since `cmp r10, r11` was pruned!
     CHECK(t.find("r10") == std::string::npos);
     CHECK(t.find("r11") == std::string::npos);
@@ -1309,8 +1328,8 @@ void test_wave33_track_b_readability() {
     CHECK(st == HEX_OK);
     const std::string t = get_emitted_text();
     // Both then-branch (`cmp esi, edx`) and else-branch (`cmp ecx, r8d`) must survive.
-    CHECK(t.find("__hex_cmp_l = (uint64)((uint32)rsi); __hex_cmp_r = (uint64)((uint32)rdx);") != std::string::npos);
-    CHECK(t.find("__hex_cmp_l = (uint64)((uint32)rcx); __hex_cmp_r = (uint64)((uint32)r8);") != std::string::npos);
+    CHECK(t.find("__hex_fa = (uint64)((uint32)rsi); __hex_fb = (uint64)((uint32)rdx);") != std::string::npos);
+    CHECK(t.find("__hex_fa = (uint64)((uint32)rcx); __hex_fb = (uint64)((uint32)r8);") != std::string::npos);
     CHECK(verify_c11_syntax(t, "w33_ifelse_flag_diamond"));
   }
   std::printf("  [PASS] Wave 33 Track B: B1 fusion/liveness/test-self, B2 clean casts, B3 decl pruning + linemap\n");
