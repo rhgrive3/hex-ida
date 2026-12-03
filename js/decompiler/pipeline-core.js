@@ -2227,7 +2227,7 @@ function buildValueRaw(v, state, flags = {}) {
       else if (d.sub === 'ror') out = expr.intrinsic('ror', [a, b], v.bits || 64, false, origin(d, v));
       else if (d.sub === 'smull' || d.sub === 'umull') {
         out = expr.binary(d.sub, a, b, v.bits || 64, d.sub === 'smull', origin(d, v));
-      } else if (!state.proofOnlyRewrites && !d.extra?.negate && (d.sub === 'add' || d.sub === 'sub') && b.kind === 'const') {
+      } else if (!state.proofOnlyRewrites && !state.preserveInitialSpelling && !d.extra?.negate && (d.sub === 'add' || d.sub === 'sub') && b.kind === 'const') {
         const bits = v.bits || 64;
         const signed = signedFor(state, v);
         const mask = (1n << BigInt(bits)) - 1n;

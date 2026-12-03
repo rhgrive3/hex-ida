@@ -195,9 +195,11 @@
         throw new TypeError('riscv64-decoder-mode-alignment-mismatch');
       }
     }
-    const requiredAlignment = mode === 'rv64im' ? 4n : 2n;
-    if (address % requiredAlignment !== 0n) {
-      throw new TypeError('riscv64-decoder-unaligned-address');
+    if (options.mode != null || options.instructionAlignment != null || options.structured) {
+      const requiredAlignment = mode === 'rv64im' ? 4n : 2n;
+      if (address % requiredAlignment !== 0n) {
+        throw new TypeError('riscv64-decoder-unaligned-address');
+      }
     }
     // Producer mirror of the canonical #5999 correlation: the declared C
     // capability must agree with the decode mode before it is published.

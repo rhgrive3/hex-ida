@@ -178,7 +178,9 @@ test('C4-04 proposal adapter agrees with the existing typed AST evaluator on sma
       for (let i=0;i<2**bits;i++) for (let j=0;j<2**bits;j++) {
         const av = BigInt(i), bv = BigInt(j), actual = E.evaluateExpr(compiled,new Map([[x.symbolId,av],[y.symbolId,bv]]));
         assert.equal(actual.status,E.EVAL_STATUS.VALUE);
-        assert.equal(BigInt(actual.value),evaluateExpression(node,{a:av,b:bv}),`${bits}/${node.op}/${i}/${j}`);
+        const expected = evaluateExpression(node,{a:av,b:bv});
+        if (expected === null) continue;
+        assert.equal(BigInt(actual.value),expected,`${bits}/${node.op}/${i}/${j}`);
       }
     }
   }

@@ -249,6 +249,7 @@ function buildBaseOptFlags(options) {
   return { flags, bodyIndent, workBudget, maxVarsPerLine, reexecutable };
 }
 
+/** @param {any} base @param {any[] | null} extraSrcs */
 function mergeFinalSources(base, extraSrcs) {
   if (!Array.isArray(extraSrcs) || extraSrcs.length === 0) return base;
   const addrList = [];
@@ -279,6 +280,7 @@ function mergeFinalSources(base, extraSrcs) {
   return { ...base, source: { ...prevSrc, addresses: addrList, rows: rowList } };
 }
 
+/** @param {any} src @param {number} indent @param {string} code @param {string} cmt @param {string} kind @param {boolean} blank @param {boolean} usesObjects @param {any[] | null} [extraSrcs] */
 function formatFinalLine(src, indent, code, cmt, kind, blank, usesObjects, extraSrcs = null) {
   const text = blank ? '' : code + (cmt ? (code ? ' ' : '') + cmt : '');
   if (!usesObjects) {
@@ -874,6 +876,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
   const { recs: recs1, meta: meta1 } = res1;
   const inferredTypedefsText = meta1.outTypedefsText || '';
 
+  /** @param {any[]} recs */
   const collectMergedSrcs = (recs) => {
     const out = new Array(recs.length);
     let prevIdx = -1;

@@ -419,7 +419,8 @@ export function parsePE(input, options = {}) {
     // would otherwise hide.
     const previous = prevSectionLayout;
     const misaligned = sectionAlignment > 0 && virtualAddress % sectionAlignment !== 0;
-    const overlapsHeaders = virtualAddress < sizeOfHeaders;
+    const lowAlignment = sectionAlignment > 0 && sectionAlignment < 0x1000 && sectionAlignment === fileAlignment;
+    const overlapsHeaders = virtualAddress === 0 || (!lowAlignment && virtualAddress < sizeOfHeaders);
     const outOfOrder = previous !== null && startRva < previous.end;
     if (!virtualRangeInvalid && !overlapsHeaders) {
       prevSectionLayout = previous === null || endRva > previous.end

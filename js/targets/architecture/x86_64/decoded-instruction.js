@@ -122,7 +122,7 @@ function conditionCodeOf(value, instructionFamily) {
       if (!suffix) break;
       const expected = canonicalX86ConditionCode(suffix);
       if (expected == null) {
-        if (prefix === 'j' && J_ONLY_CONDITION_CODES.has(suffix)) {
+        if (prefix === 'j') {
           conditionBearing = true;
           if (code !== suffix) throw new TypeError('x86-decoded-instruction-condition-code-family-mismatch');
         }

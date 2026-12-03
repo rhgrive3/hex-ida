@@ -326,8 +326,17 @@ function mappedMemorySpanForRva(image, rva, size, { writable = false } = {}) {
 
 function mappedFileRangeForAddress(image, address) {
   const a = BigInt(address);
-  if (a < image.imageBase || a - image.imageBase > 0xffffffffn) return null;
-  return mappedFileRangeForRva(image, Number(a - image.imageBase));
+  if (image.imageBase != null) {
+    const base = BigInt(image.imageBase);
+    if (a < base || a - base > 0xffffffffn) return null;
+    return mappedFileRangeForRva(image, Number(a - base));
+  }
+  for (const sec of image.sections || []) {
+    const start = BigInt(sec.address ?? 0n);
+    const fsize = BigInt(sec.fileSize ?? 0n);
+    if (fsize > 0n && a >= start && a < start + fsize) return { section: sec, address: a };
+  }
+  return null;
 }
 
 const PE_FAILED_STRING_SPANS = new WeakMap();
