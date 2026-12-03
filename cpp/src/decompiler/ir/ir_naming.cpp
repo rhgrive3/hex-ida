@@ -518,6 +518,10 @@ void assign_ir_names(
           cent.name_len = static_cast<uint16_t>(copy_str(cent.name, kIrSymbolCap, til_sym, til_slen));
           cent.from_til = 1u;
           out_table->til_name_count++;
+        } else if (ins.op != OP_ADDR_GLOBAL && cfg.func_addr != 0ULL && addr == cfg.func_addr &&
+                   out_table->func_name_len > 0u) {
+          cent.name_len = static_cast<uint16_t>(
+              copy_str(cent.name, kIrSymbolCap, out_table->func_name, out_table->func_name_len));
         } else {
           const char* pfx = (ins.op == OP_ADDR_GLOBAL) ? "unk_" : "sub_";
           cent.name_len = static_cast<uint16_t>(format_addr_fallback(cent.name, kIrSymbolCap, pfx, addr));

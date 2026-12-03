@@ -224,6 +224,7 @@ struct LoweringCtx {
   };
   const PromotedStackSlot* stack_slots = nullptr;
   uint32_t stack_slot_count = 0u;
+  uint8_t* referenced_unnamed = nullptr;
 
   const PromotedStackSlot* find_stack_slot(uint32_t raw_addr) const {
     if (!promote_sp || !has_sp_off || !sp_off || !stack_slots || stack_slot_count == 0u) return nullptr;
@@ -255,6 +256,9 @@ struct LoweringCtx {
         return builder->make_var(hex::StringView(ve->final_name, ve->final_name_len), ty, addr, blk);
       }
     }
+    if (referenced_unnamed && idx < inst_count) {
+      referenced_unnamed[idx] = 1u;
+    }
     char buf[32];
     const uint32_t n = format_prefixed_hex("t_", idx, buf, sizeof(buf));
     return builder->make_var(hex::StringView(buf, n), ty, addr, blk);
@@ -279,17 +283,34 @@ struct LoweringCtx {
     const CType arith_ty = fc.is_signed ? CType::i(fc.width ? fc.width : 64u)
                                         : CType::u(fc.width ? fc.width : 64u);
 
+    const uint8_t cmp_w = (fc.width == 8u || fc.width == 16u || fc.width == 32u || fc.width == 64u)
+                              ? fc.width
+                              : 64u;
+    auto coerce_cmp = [&](CExpr* e, bool want_signed) -> CExpr* {
+      if (!e) return e;
+      if (e->kind == CEXPR_CONST_INT) return e;
+      if (want_signed) {
+        if (e->type.kind == CTYPE_INT && e->type.ptr_depth == 0u && e->type.width_bits == cmp_w) return e;
+        return builder->make_cast(CType::i(cmp_w), e, addr, blk);
+      } else {
+        if (e->type.kind == CTYPE_UINT && e->type.ptr_depth == 0u && e->type.width_bits == cmp_w) return e;
+        if (e->type.kind == CTYPE_INT && e->type.ptr_depth == 0u) {
+          return builder->make_cast(CType::u(cmp_w), e, addr, blk);
+        }
+        return e;
+      }
+    };
     switch (fc.op) {
       case CMP_EQ: return builder->make_compare(CCMP_EQ, lhs, rhs, addr, blk);
       case CMP_NE: return builder->make_compare(CCMP_NE, lhs, rhs, addr, blk);
-      case CMP_ULT:
-      case CMP_SLT: return builder->make_compare(CCMP_LT, lhs, rhs, addr, blk);
-      case CMP_ULE:
-      case CMP_SLE: return builder->make_compare(CCMP_LE, lhs, rhs, addr, blk);
-      case CMP_UGT:
-      case CMP_SGT: return builder->make_compare(CCMP_GT, lhs, rhs, addr, blk);
-      case CMP_UGE:
-      case CMP_SGE: return builder->make_compare(CCMP_GE, lhs, rhs, addr, blk);
+      case CMP_ULT: return builder->make_compare(CCMP_LT, coerce_cmp(lhs, false), coerce_cmp(rhs, false), addr, blk);
+      case CMP_SLT: return builder->make_compare(CCMP_LT, coerce_cmp(lhs, true), coerce_cmp(rhs, true), addr, blk);
+      case CMP_ULE: return builder->make_compare(CCMP_LE, coerce_cmp(lhs, false), coerce_cmp(rhs, false), addr, blk);
+      case CMP_SLE: return builder->make_compare(CCMP_LE, coerce_cmp(lhs, true), coerce_cmp(rhs, true), addr, blk);
+      case CMP_UGT: return builder->make_compare(CCMP_GT, coerce_cmp(lhs, false), coerce_cmp(rhs, false), addr, blk);
+      case CMP_SGT: return builder->make_compare(CCMP_GT, coerce_cmp(lhs, true), coerce_cmp(rhs, true), addr, blk);
+      case CMP_UGE: return builder->make_compare(CCMP_GE, coerce_cmp(lhs, false), coerce_cmp(rhs, false), addr, blk);
+      case CMP_SGE: return builder->make_compare(CCMP_GE, coerce_cmp(lhs, true), coerce_cmp(rhs, true), addr, blk);
 
       case CMP_TST_EQ_ZERO:
         return builder->make_compare(CCMP_EQ, builder->make_binary(CBIN_BIT_AND, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
@@ -342,33 +363,34 @@ struct LoweringCtx {
         return builder->make_index(base, idx, elem_ty, pc, blk);
       }
       if (pa.kind == PTR_EXPR_STRUCT_FIELD && pa.base_val != kNoVal && pa.field_offset >= 0LL) {
-        CExpr* base = build_val_expr(pa.base_val, depth + 1u);
         const uint32_t off32 = static_cast<uint32_t>(pa.field_offset);
         const char* fname = resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val, off32);
+        const IrVarNameEntry* base_ve = name_table ? name_table->find_var_by_inst(pa.base_val) : nullptr;
+        const bool is_swift_self = (base_ve && base_ve->kind == IR_VAR_SWIFT_SPECIAL);
         if (fname && fname[0] != '\0') {
+          CExpr* base = build_val_expr(pa.base_val, depth + 1u);
           return builder->make_field(base, hex::StringView(fname, cstr_len_bounded(fname, kIrNameCap)),
                                      true, elem_ty, pc, blk);
         }
-        char fbuf[32];
-        const uint32_t fn = format_prefixed_hex("field_0x", static_cast<uint64_t>(pa.field_offset), fbuf, sizeof(fbuf));
-        return builder->make_field(base, hex::StringView(fbuf, fn), true, elem_ty, pc, blk);
+        if (is_swift_self) {
+          CExpr* base = build_val_expr(pa.base_val, depth + 1u);
+          char fbuf[32];
+          const uint32_t fn = format_prefixed_hex("field_0x", static_cast<uint64_t>(pa.field_offset), fbuf, sizeof(fbuf));
+          return builder->make_field(base, hex::StringView(fbuf, fn), true, elem_ty, pc, blk);
+        }
       }
       if (pa.kind == PTR_EXPR_ARRAY_STRUCT_FIELD && pa.base_val != kNoVal && pa.index_val != kNoVal) {
-        CExpr* base = build_val_expr(pa.base_val, depth + 1u);
-        CExpr* idx = build_val_expr(pa.index_val, depth + 1u);
-        CExpr* elem = builder->make_index(base, idx, CType::unknown(), pc, blk);
         const char* fname = (pa.field_offset >= 0LL)
                                 ? resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val,
                                                                static_cast<uint32_t>(pa.field_offset))
                                 : nullptr;
         if (fname && fname[0] != '\0') {
+          CExpr* base = build_val_expr(pa.base_val, depth + 1u);
+          CExpr* idx = build_val_expr(pa.index_val, depth + 1u);
+          CExpr* elem = builder->make_index(base, idx, CType::unknown(), pc, blk);
           return builder->make_field(elem, hex::StringView(fname, cstr_len_bounded(fname, kIrNameCap)),
                                      false, elem_ty, pc, blk);
         }
-        char fbuf[32];
-        const uint64_t uoff = (pa.field_offset >= 0LL) ? static_cast<uint64_t>(pa.field_offset) : 0ULL;
-        const uint32_t fn = format_prefixed_hex("field_0x", uoff, fbuf, sizeof(fbuf));
-        return builder->make_field(elem, hex::StringView(fbuf, fn), false, elem_ty, pc, blk);
       }
     }
     CExpr* ptr = build_val_expr(addr_val, depth + 1u);
@@ -1225,6 +1247,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   lctx.sp_off = sp_off;
   lctx.stack_slots = stack_slots;
   lctx.stack_slot_count = stack_slot_count;
+  uint8_t* referenced_unnamed = hex::arena_alloc_zeroed<uint8_t>(arena, inst_count > 0u ? inst_count : 1u);
+  lctx.referenced_unnamed = referenced_unnamed;
 
   StructurerBlock* sblocks = hex::arena_alloc_zeroed<StructurerBlock>(arena, input.block_count);
   uint32_t* blk_stmt_counts = hex::arena_alloc_zeroed<uint32_t>(arena, input.block_count);
@@ -1493,8 +1517,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   // ---------------------------------------------------------------------------
   // Stage 6: Assemble CFuncAst (header + params + materialized locals) & Print
   // ---------------------------------------------------------------------------
+  uint32_t unnamed_local_count = 0u;
+  if (referenced_unnamed) {
+    for (uint32_t i = 0u; i < inst_count; ++i) {
+      if (referenced_unnamed[i] != 0u) ++unnamed_local_count;
+    }
+  }
   uint32_t param_count = 0u;
-  uint32_t local_count = (promote_sp ? stack_slot_count : 0u) + (used_phi_tmp ? 1u : 0u);
+  uint32_t local_count = (promote_sp ? stack_slot_count : 0u) + (used_phi_tmp ? 1u : 0u) + unnamed_local_count;
   for (uint32_t i = 0u; i < name_table.var_count; ++i) {
     const IrVarNameEntry& ve = name_table.vars[i];
     if (ve.kind == IR_VAR_PARAM || ve.kind == IR_VAR_SWIFT_SPECIAL) {
@@ -1554,6 +1584,18 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
     for (uint32_t s = 0u; s < stack_slot_count; ++s) {
       const hex::StringView nm(stack_slots[s].name, stack_slots[s].name_len);
       locals[li++] = builder.make_decl(nm, stack_slots[s].type, nullptr, {}, 0ULL, input.entry_block, false);
+    }
+  }
+  if (used_phi_tmp) {
+    locals[li++] = builder.make_decl(hex::StringView("__phi_tmp", 9u), CType::u(64u), nullptr, {}, 0ULL, input.entry_block, false);
+  }
+  if (referenced_unnamed) {
+    for (uint32_t i = 0u; i < inst_count; ++i) {
+      if (referenced_unnamed[i] == 0u) continue;
+      char ubuf[32];
+      const uint32_t un = format_prefixed_hex("t_", i, ubuf, sizeof(ubuf));
+      const CType uty = resolve_inst_ctype(builder, input.insts, inst_count, i, input.types, input.call_abi, false);
+      locals[li++] = builder.make_decl(builder.clone_str(hex::StringView(ubuf, un)), uty, nullptr, {}, input.insts[i].pc, input.insts[i].block, false);
     }
   }
 

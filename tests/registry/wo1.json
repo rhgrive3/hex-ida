@@ -1345,6 +1345,11 @@
       "path": "tests/wave4-decompile-cleanview-pretty.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/arm64-ir-phi-signed-cmp-and-decls.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }
