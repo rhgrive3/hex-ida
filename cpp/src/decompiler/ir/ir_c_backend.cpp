@@ -1,0 +1,922 @@
+#include "decompiler/ir/ir_c_backend.hpp"
+
+namespace hex::decompiler::ir {
+
+namespace {
+
+static constexpr uint32_t kMaxExprBuildDepth = 48u;
+
+static inline uint32_t cstr_len_bounded(const char* s, uint32_t cap) {
+  if (!s) return 0u;
+  uint32_t n = 0u;
+  while (n < cap && s[n] != '\0') ++n;
+  return n;
+}
+
+static inline uint32_t format_hex_u64(uint64_t v, char* dst, uint32_t cap) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  if (!dst || cap == 0u) return 0u;
+  char tmp[16];
+  uint32_t n = 0u;
+  do {
+    tmp[n++] = kHex[v & 0xFu];
+    v >>= 4u;
+  } while (v != 0ULL && n < 16u);
+  uint32_t out = 0u;
+  while (n > 0u && out + 1u < cap) {
+    dst[out++] = tmp[--n];
+  }
+  dst[out] = '\0';
+  return out;
+}
+
+static inline uint32_t format_prefixed_hex(const char* prefix, uint64_t v, char* dst, uint32_t cap) {
+  if (!dst || cap == 0u) return 0u;
+  uint32_t out = 0u;
+  if (prefix) {
+    for (uint32_t i = 0u; prefix[i] != '\0' && out + 1u < cap; ++i) {
+      dst[out++] = prefix[i];
+    }
+  }
+  out += format_hex_u64(v, dst + out, cap - out);
+  return out;
+}
+
+static inline uint32_t follow_copies(const IrInst* insts, uint32_t inst_count, uint32_t id) {
+  for (uint32_t step = 0u; step < 16u; ++step) {
+    if (id == kNoVal || id >= inst_count) return kNoVal;
+    const IrInst& ins = insts[id];
+    if (ins.op == OP_COPY && ins.src0 != kNoVal && ins.src0 < inst_count && ins.src0 != id) {
+      id = ins.src0;
+      continue;
+    }
+    break;
+  }
+  return id;
+}
+
+static inline CType ctype_from_ir_inst(const IrInst& ins) {
+  const uint8_t bits = (ins.width == 8u || ins.width == 16u || ins.width == 32u || ins.width == 64u)
+                           ? ins.width
+                           : 64u;
+  if (ins.reg_class == REG_CLASS_VEC ||
+      (ins.op >= OP_FP_ADD && ins.op <= OP_FP_SELECT &&
+       ins.op != OP_FP_FCVTZS && ins.op != OP_FP_FCVTZU && ins.op != OP_FP_CMP)) {
+    return CType::f(bits == 32u ? 32u : 64u);
+  }
+  if (ins.is_signed_hint != 0u || (ins.mem_flags & IR_MEM_SIGNED) != 0u) {
+    return CType::i(bits);
+  }
+  if (ins.op == OP_SDIV || ins.op == OP_ASR || ins.op == OP_SEXT || ins.op == OP_NEG ||
+      ins.op == OP_FP_FCVTZS) {
+    return CType::i(bits);
+  }
+  return CType::u(bits);
+}
+
+static inline CType ctype_for_mem_bytes(uint8_t bytes, bool is_signed, bool is_fp) {
+  if (is_fp) {
+    return CType::f(bytes <= 4u ? 32u : 64u);
+  }
+  uint8_t bits = 64u;
+  if (bytes == 1u) bits = 8u;
+  else if (bytes == 2u) bits = 16u;
+  else if (bytes == 4u) bits = 32u;
+  else bits = 64u;
+  return is_signed ? CType::i(bits) : CType::u(bits);
+}
+
+static inline bool ir_op_has_side_effect(IrOp op) {
+  switch (op) {
+    case OP_MEM_LOAD:
+    case OP_MEM_STORE:
+    case OP_LOAD:
+    case OP_ATOMIC_LOAD:
+    case OP_ATOMIC_STORE:
+    case OP_ATOMIC_RMW:
+    case OP_ATOMIC_CAS:
+    case OP_CALL:
+    case OP_TAILCALL:
+    case OP_ICALL:
+    case OP_SYS_INTRINSIC:
+    case OP_TRAP:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static inline bool ir_op_produces_value(IrOp op) {
+  switch (op) {
+    case OP_NOP:
+    case OP_MEM_STORE:
+    case OP_ATOMIC_STORE:
+    case OP_FLAG_SUB:
+    case OP_FLAG_ADD:
+    case OP_FLAG_TST:
+    case OP_FP_CMP:
+    case OP_SWITCH:
+    case OP_TRAP:
+      return false;
+    default:
+      return true;
+  }
+}
+
+struct LoweringCtx {
+  CAstBuilder* builder = nullptr;
+  const IrInst* insts = nullptr;
+  uint32_t inst_count = 0u;
+  const PhiArg* phi_args = nullptr;
+  uint32_t phi_arg_count = 0u;
+  const FoldedCmp* select_cmps = nullptr;
+  const PtrAccessInfo* ptr_accesses = nullptr;
+  const MagicDivMatch* magic_divs = nullptr;
+  const IrNameTable* name_table = nullptr;
+  const hex::decompiler::UserDecompileContext* user_ctx = nullptr;
+  const LoweredCallInfo* lowered_calls = nullptr;
+  uint32_t lowered_call_count = 0u;
+  const uint8_t* materialized = nullptr;
+  bool objc_c_syntax = false;
+
+  const LoweredCallInfo* find_lowered_call(uint32_t inst_idx) const {
+    if (!lowered_calls) return nullptr;
+    for (uint32_t i = 0u; i < lowered_call_count; ++i) {
+      if (lowered_calls[i].inst_idx == inst_idx) return &lowered_calls[i];
+    }
+    return nullptr;
+  }
+
+  CExpr* make_var_for_inst(uint32_t idx, uint64_t addr, uint32_t blk) const {
+    if (idx == kNoVal || idx >= inst_count) {
+      return builder->make_const_int(0ULL, CType::u(64u), false, false, addr, blk);
+    }
+    const IrInst& ins = insts[idx];
+    const CType ty = ctype_from_ir_inst(ins);
+    if (name_table) {
+      const IrVarNameEntry* ve = name_table->find_var_by_inst(idx);
+      if (ve && ve->final_name_len > 0u) {
+        return builder->make_var(hex::StringView(ve->final_name, ve->final_name_len), ty, addr, blk);
+      }
+    }
+    char buf[32];
+    const uint32_t n = format_prefixed_hex("t_", idx, buf, sizeof(buf));
+    return builder->make_var(hex::StringView(buf, n), ty, addr, blk);
+  }
+
+  CExpr* build_folded_cmp_expr(const FoldedCmp& fc, uint64_t addr, uint32_t blk, uint32_t depth) const {
+    if (fc.op == CMP_NONE) return nullptr;
+    if (fc.is_const != 0u || fc.op == CMP_ALWAYS_TRUE || fc.op == CMP_ALWAYS_FALSE) {
+      const bool truth = (fc.op == CMP_ALWAYS_TRUE) || (fc.is_const != 0u && fc.const_val != 0u);
+      return builder->make_const_int(truth ? 1ULL : 0ULL, CType::bool_t(), false, false, addr, blk);
+    }
+
+    CExpr* lhs = build_val_expr(fc.lhs, depth + 1u);
+    CExpr* rhs = (fc.rhs != kNoVal)
+                     ? build_val_expr(fc.rhs, depth + 1u)
+                     : builder->make_const_int(0ULL, CType::i(fc.width ? fc.width : 64u),
+                                               fc.is_signed != 0u, false, addr, blk);
+    CExpr* zero = builder->make_const_int(0ULL,
+                                          fc.is_signed ? CType::i(fc.width ? fc.width : 64u)
+                                                       : CType::u(fc.width ? fc.width : 64u),
+                                          fc.is_signed != 0u, false, addr, blk);
+    const CType arith_ty = fc.is_signed ? CType::i(fc.width ? fc.width : 64u)
+                                        : CType::u(fc.width ? fc.width : 64u);
+
+    switch (fc.op) {
+      case CMP_EQ: return builder->make_compare(CCMP_EQ, lhs, rhs, addr, blk);
+      case CMP_NE: return builder->make_compare(CCMP_NE, lhs, rhs, addr, blk);
+      case CMP_ULT:
+      case CMP_SLT: return builder->make_compare(CCMP_LT, lhs, rhs, addr, blk);
+      case CMP_ULE:
+      case CMP_SLE: return builder->make_compare(CCMP_LE, lhs, rhs, addr, blk);
+      case CMP_UGT:
+      case CMP_SGT: return builder->make_compare(CCMP_GT, lhs, rhs, addr, blk);
+      case CMP_UGE:
+      case CMP_SGE: return builder->make_compare(CCMP_GE, lhs, rhs, addr, blk);
+
+      case CMP_TST_EQ_ZERO:
+        return builder->make_compare(CCMP_EQ, builder->make_binary(CBIN_BIT_AND, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+      case CMP_TST_NE_ZERO:
+        return builder->make_compare(CCMP_NE, builder->make_binary(CBIN_BIT_AND, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+      case CMP_TST_LT_ZERO:
+        return builder->make_compare(CCMP_LT, builder->make_binary(CBIN_BIT_AND, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+      case CMP_TST_GE_ZERO:
+        return builder->make_compare(CCMP_GE, builder->make_binary(CBIN_BIT_AND, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+      case CMP_TST_GT_ZERO:
+        return builder->make_compare(CCMP_GT, builder->make_binary(CBIN_BIT_AND, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+      case CMP_TST_LE_ZERO:
+        return builder->make_compare(CCMP_LE, builder->make_binary(CBIN_BIT_AND, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+
+      case CMP_ADD_EQ_ZERO:
+        return builder->make_compare(CCMP_EQ, builder->make_binary(CBIN_ADD, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+      case CMP_ADD_NE_ZERO:
+        return builder->make_compare(CCMP_NE, builder->make_binary(CBIN_ADD, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+      case CMP_ADD_CARRY:
+        return builder->make_compare(CCMP_LT, builder->make_binary(CBIN_ADD, lhs, rhs, arith_ty, addr, blk), lhs, addr, blk);
+      case CMP_ADD_NOCARRY:
+        return builder->make_compare(CCMP_GE, builder->make_binary(CBIN_ADD, lhs, rhs, arith_ty, addr, blk), lhs, addr, blk);
+      case CMP_ADD_LT_ZERO:
+        return builder->make_compare(CCMP_LT, builder->make_binary(CBIN_ADD, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+      case CMP_ADD_GE_ZERO:
+        return builder->make_compare(CCMP_GE, builder->make_binary(CBIN_ADD, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+
+      case CMP_SUB_LT_ZERO:
+        return builder->make_compare(CCMP_LT, builder->make_binary(CBIN_SUB, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+      case CMP_SUB_GE_ZERO:
+        return builder->make_compare(CCMP_GE, builder->make_binary(CBIN_SUB, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+
+      default:
+        return nullptr;
+    }
+  }
+
+  CExpr* build_mem_lvalue(uint32_t inst_idx, uint32_t addr_val, uint8_t mem_bytes,
+                          bool is_signed, bool is_fp, uint64_t pc, uint32_t blk,
+                          uint32_t depth) const {
+    const CType elem_ty = ctype_for_mem_bytes(mem_bytes, is_signed, is_fp);
+    if (ptr_accesses && inst_idx < inst_count) {
+      const PtrAccessInfo& pa = ptr_accesses[inst_idx];
+      if (pa.kind == PTR_EXPR_ARRAY_INDEX && pa.base_val != kNoVal && pa.index_val != kNoVal) {
+        CExpr* base = build_val_expr(pa.base_val, depth + 1u);
+        CExpr* idx = build_val_expr(pa.index_val, depth + 1u);
+        return builder->make_index(base, idx, elem_ty, pc, blk);
+      }
+      if (pa.kind == PTR_EXPR_STRUCT_FIELD && pa.base_val != kNoVal && pa.field_offset >= 0LL) {
+        CExpr* base = build_val_expr(pa.base_val, depth + 1u);
+        const uint32_t off32 = static_cast<uint32_t>(pa.field_offset);
+        const char* fname = resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val, off32);
+        if (fname && fname[0] != '\0') {
+          return builder->make_field(base, hex::StringView(fname, cstr_len_bounded(fname, kIrNameCap)),
+                                     true, elem_ty, pc, blk);
+        }
+        char fbuf[32];
+        const uint32_t fn = format_prefixed_hex("field_0x", static_cast<uint64_t>(pa.field_offset), fbuf, sizeof(fbuf));
+        return builder->make_field(base, hex::StringView(fbuf, fn), true, elem_ty, pc, blk);
+      }
+      if (pa.kind == PTR_EXPR_ARRAY_STRUCT_FIELD && pa.base_val != kNoVal && pa.index_val != kNoVal) {
+        CExpr* base = build_val_expr(pa.base_val, depth + 1u);
+        CExpr* idx = build_val_expr(pa.index_val, depth + 1u);
+        CExpr* elem = builder->make_index(base, idx, CType::unknown(), pc, blk);
+        const char* fname = (pa.field_offset >= 0LL)
+                                ? resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val,
+                                                               static_cast<uint32_t>(pa.field_offset))
+                                : nullptr;
+        if (fname && fname[0] != '\0') {
+          return builder->make_field(elem, hex::StringView(fname, cstr_len_bounded(fname, kIrNameCap)),
+                                     false, elem_ty, pc, blk);
+        }
+        char fbuf[32];
+        const uint64_t uoff = (pa.field_offset >= 0LL) ? static_cast<uint64_t>(pa.field_offset) : 0ULL;
+        const uint32_t fn = format_prefixed_hex("field_0x", uoff, fbuf, sizeof(fbuf));
+        return builder->make_field(elem, hex::StringView(fbuf, fn), false, elem_ty, pc, blk);
+      }
+    }
+    CExpr* ptr = build_val_expr(addr_val, depth + 1u);
+    return builder->make_deref(ptr, elem_ty, pc, blk);
+  }
+
+  CExpr* build_call_expr(uint32_t idx, uint32_t depth) const {
+    const IrInst& ins = insts[idx];
+    const CType ret_ty = ctype_from_ir_inst(ins);
+    const LoweredCallInfo* lc = find_lowered_call(idx);
+    if (lc && lc->selector_resolved != 0u &&
+        (lc->kind == CALL_KIND_OBJC_MSG_SEND ||
+         lc->kind == CALL_KIND_OBJC_MSG_SEND_SUPER ||
+         lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB)) {
+      if (!objc_c_syntax) {
+        char fmt_buf[256];
+        const uint32_t len = format_lowered_objc_call(*lc, name_table, false, fmt_buf, sizeof(fmt_buf));
+        if (len > 0u) {
+          return builder->make_var(hex::StringView(fmt_buf, len), ret_ty, ins.pc, ins.block);
+        }
+      } else {
+        const char* callee = (lc->kind == CALL_KIND_OBJC_MSG_SEND_SUPER)
+                                 ? (lc->is_super2 ? "objc_msgSendSuper2" : "objc_msgSendSuper")
+                                 : "objc_msgSend";
+        CExpr* arg_buf[2u + kMaxObjcMsgArgs];
+        uint32_t argc = 0u;
+        arg_buf[argc++] = (lc->receiver_val != kNoVal)
+                              ? build_val_expr(lc->receiver_val, depth + 1u)
+                              : builder->make_var(hex::StringView("self", 4u), CType::ptr_to(CType::void_t()), ins.pc, ins.block);
+        arg_buf[argc++] = builder->make_const_str(hex::StringView(lc->selector, lc->selector_len), ins.pc, ins.block);
+        for (uint32_t a = 0u; a < lc->msg_arg_count && a < kMaxObjcMsgArgs; ++a) {
+          arg_buf[argc++] = build_val_expr(lc->msg_args[a], depth + 1u);
+        }
+        return builder->make_call(hex::StringView(callee, cstr_len_bounded(callee, 32u)),
+                                  arg_buf, argc, ret_ty, ins.pc, ins.block);
+      }
+    }
+
+    // Collect arguments for normal / indirect calls.
+    CExpr* arg_buf[16];
+    uint32_t argc = 0u;
+    const uint32_t inline_srcs[3] = {ins.src0, ins.src1, ins.src2};
+    const uint32_t start_src = (ins.op == OP_ICALL) ? 1u : 0u;
+    for (uint32_t s = start_src; s < 3u && argc < 16u; ++s) {
+      if (inline_srcs[s] != kNoVal && inline_srcs[s] < inst_count) {
+        arg_buf[argc++] = build_val_expr(inline_srcs[s], depth + 1u);
+      }
+    }
+    if (phi_args && ins.phi_cnt > 0u) {
+      for (uint32_t k = 0u; k < ins.phi_cnt && argc < 16u; ++k) {
+        const uint32_t p = ins.phi_off + k;
+        if (p >= phi_arg_count) break;
+        if (phi_args[p].val != kNoVal && phi_args[p].val < inst_count) {
+          arg_buf[argc++] = build_val_expr(phi_args[p].val, depth + 1u);
+        }
+      }
+    }
+
+    if (ins.op == OP_ICALL && ins.src0 != kNoVal && ins.src0 < inst_count) {
+      CExpr* callee = build_val_expr(ins.src0, depth + 1u);
+      return builder->make_indirect_call(callee, arg_buf, argc, ret_ty, ins.pc, ins.block);
+    }
+
+    if (name_table) {
+      const IrCallSymbolEntry* cs = name_table->find_call_by_inst(idx);
+      if (cs && cs->name_len > 0u) {
+        return builder->make_call(hex::StringView(cs->name, cs->name_len), arg_buf, argc, ret_ty, ins.pc, ins.block);
+      }
+    }
+    char fbuf[40];
+    const uint32_t fn = format_prefixed_hex("sub_", ins.imm, fbuf, sizeof(fbuf));
+    return builder->make_call(hex::StringView(fbuf, fn), arg_buf, argc, ret_ty, ins.pc, ins.block);
+  }
+
+  CExpr* build_inst_rhs(uint32_t idx, uint32_t depth) const {
+    if (idx == kNoVal || idx >= inst_count) {
+      return builder->make_const_int(0ULL, CType::u(64u), false, false, 0ULL, kNoVal);
+    }
+    if (depth >= kMaxExprBuildDepth) {
+      return make_var_for_inst(idx, insts[idx].pc, insts[idx].block);
+    }
+
+    const IrInst& ins = insts[idx];
+    const CType ty = ctype_from_ir_inst(ins);
+    const uint64_t pc = ins.pc;
+    const uint32_t blk = ins.block;
+
+    // Recovered magic modulo (`x % C`) overrides the raw subtraction pattern.
+    if (magic_divs && magic_divs[idx].matched != 0u && magic_divs[idx].is_modulo != 0u &&
+        magic_divs[idx].dividend != kNoVal && magic_divs[idx].divisor >= 2ULL) {
+      CExpr* lhs = build_val_expr(magic_divs[idx].dividend, depth + 1u);
+      const bool is_s = magic_divs[idx].is_signed != 0u;
+      const uint8_t w = magic_divs[idx].width ? magic_divs[idx].width : 64u;
+      const CType div_ty = is_s ? CType::i(w) : CType::u(w);
+      CExpr* rhs = builder->make_const_int(magic_divs[idx].divisor, div_ty, is_s, false, pc, blk);
+      return builder->make_binary(CBIN_MOD, lhs, rhs, div_ty, pc, blk);
+    }
+
+    switch (ins.op) {
+      case OP_PARAM:
+      case OP_CALLEE_SAVED:
+      case OP_PHI:
+        return make_var_for_inst(idx, pc, blk);
+
+      case OP_COPY:
+        return build_val_expr(ins.src0, depth + 1u);
+
+      case OP_CONST: {
+        const bool is_s = (ins.is_signed_hint != 0u);
+        const bool prefer_hex = (ins.imm >= 0x1000ULL);
+        return builder->make_const_int(ins.imm, ty, is_s, prefer_hex, pc, blk);
+      }
+
+      case OP_ADDR_GLOBAL: {
+        if (name_table) {
+          for (uint32_t c = 0u; c < name_table->call_count; ++c) {
+            if (name_table->calls[c].target_addr == ins.imm && name_table->calls[c].name_len > 0u) {
+              return builder->make_var(hex::StringView(name_table->calls[c].name, name_table->calls[c].name_len),
+                                       CType::ptr_to(CType::void_t()), pc, blk);
+            }
+          }
+        }
+        char gbuf[40];
+        const uint32_t gn = format_prefixed_hex("g_", ins.imm, gbuf, sizeof(gbuf));
+        return builder->make_var(hex::StringView(gbuf, gn), CType::ptr_to(CType::void_t()), pc, blk);
+      }
+
+      case OP_ADD:
+        return builder->make_binary(CBIN_ADD, build_val_expr(ins.src0, depth + 1u),
+                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_SUB:
+        return builder->make_binary(CBIN_SUB, build_val_expr(ins.src0, depth + 1u),
+                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_MUL:
+        return builder->make_binary(CBIN_MUL, build_val_expr(ins.src0, depth + 1u),
+                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_UDIV:
+      case OP_SDIV:
+        return builder->make_binary(CBIN_DIV, build_val_expr(ins.src0, depth + 1u),
+                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_AND:
+        return builder->make_binary(CBIN_BIT_AND, build_val_expr(ins.src0, depth + 1u),
+                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_OR:
+        return builder->make_binary(CBIN_BIT_OR, build_val_expr(ins.src0, depth + 1u),
+                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_XOR:
+        return builder->make_binary(CBIN_BIT_XOR, build_val_expr(ins.src0, depth + 1u),
+                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_SHL:
+        return builder->make_binary(CBIN_SHL, build_val_expr(ins.src0, depth + 1u),
+                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_LSR:
+      case OP_ASR:
+        return builder->make_binary(CBIN_SHR, build_val_expr(ins.src0, depth + 1u),
+                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+
+      case OP_NEG:
+      case OP_FP_NEG:
+        return builder->make_unary(CUN_NEG, build_val_expr(ins.src0, depth + 1u), ty, pc, blk);
+
+      case OP_NOT:
+        return builder->make_unary(CUN_BIT_NOT, build_val_expr(ins.src0, depth + 1u), ty, pc, blk);
+
+      case OP_SEXT:
+      case OP_ZEXT:
+      case OP_FP_CVT:
+      case OP_FP_SCVTF:
+      case OP_FP_UCVTF:
+      case OP_FP_FCVTZS:
+      case OP_FP_FCVTZU:
+        return builder->make_cast(ty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+
+      case OP_FP_ADD:
+        return builder->make_binary(CBIN_ADD, build_val_expr(ins.src0, depth + 1u),
+                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_FP_SUB:
+        return builder->make_binary(CBIN_SUB, build_val_expr(ins.src0, depth + 1u),
+                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_FP_MUL:
+        return builder->make_binary(CBIN_MUL, build_val_expr(ins.src0, depth + 1u),
+                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_FP_DIV:
+        return builder->make_binary(CBIN_DIV, build_val_expr(ins.src0, depth + 1u),
+                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_FP_MOV:
+        return build_val_expr(ins.src0, depth + 1u);
+
+      case OP_SELECT:
+      case OP_FP_SELECT: {
+        CExpr* cond = nullptr;
+        if (select_cmps && select_cmps[idx].op != CMP_NONE) {
+          cond = build_folded_cmp_expr(select_cmps[idx], pc, blk, depth + 1u);
+        }
+        if (!cond) {
+          cond = build_val_expr(ins.src2, depth + 1u);
+        }
+        CExpr* t_expr = build_val_expr(ins.src0, depth + 1u);
+        CExpr* f_expr = build_val_expr(ins.src1, depth + 1u);
+        return builder->make_ternary(cond, t_expr, f_expr, ty, pc, blk);
+      }
+
+      case OP_MEM_LOAD:
+      case OP_LOAD:
+      case OP_ATOMIC_LOAD: {
+        const uint8_t bytes = ins.mem_bytes ? ins.mem_bytes : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
+        const bool is_s = ((ins.mem_flags & IR_MEM_SIGNED) != 0u) || (ins.is_signed_hint != 0u);
+        const bool is_fp = ((ins.mem_flags & IR_MEM_FP_SIMD) != 0u) || (ins.reg_class == REG_CLASS_VEC);
+        return build_mem_lvalue(idx, ins.src0, bytes, is_s, is_fp, pc, blk, depth + 1u);
+      }
+
+      case OP_CALL:
+      case OP_ICALL:
+      case OP_TAILCALL:
+        return build_call_expr(idx, depth + 1u);
+
+      default:
+        return make_var_for_inst(idx, pc, blk);
+    }
+  }
+
+  CExpr* build_val_expr(uint32_t raw_id, uint32_t depth = 0u) const {
+    const uint32_t id = follow_copies(insts, inst_count, raw_id);
+    if (id == kNoVal || id >= inst_count) {
+      return builder->make_const_int(0ULL, CType::u(64u), false, false, 0ULL, kNoVal);
+    }
+    if (materialized && materialized[id] != 0u) {
+      return make_var_for_inst(id, insts[id].pc, insts[id].block);
+    }
+    return build_inst_rhs(id, depth);
+  }
+};
+
+static inline CExpr* build_term_cond(const LoweringCtx& lctx,
+                                     const BlockTerm& term,
+                                     const FoldedCmp* folded_cmp,
+                                     uint32_t blk_id) {
+  const uint64_t pc = term.pc;
+  if (term.op == TERM_COND_FLAG) {
+    if (folded_cmp && folded_cmp->op != CMP_NONE) {
+      CExpr* e = lctx.build_folded_cmp_expr(*folded_cmp, pc, blk_id, 0u);
+      if (e) return e;
+    }
+    return lctx.build_val_expr(term.val, 0u);
+  }
+  if (term.op == TERM_COND_ZERO) {
+    CExpr* v = lctx.build_val_expr(term.val, 0u);
+    const uint8_t w = term.width ? term.width : 64u;
+    CExpr* z = lctx.builder->make_const_int(0ULL, CType::u(w), false, false, pc, blk_id);
+    return lctx.builder->make_compare(term.cond != 0u ? CCMP_NE : CCMP_EQ, v, z, pc, blk_id);
+  }
+  if (term.op == TERM_COND_BIT) {
+    CExpr* v = lctx.build_val_expr(term.val, 0u);
+    const uint8_t w = term.width ? term.width : 64u;
+    const CType uty = CType::u(w);
+    CExpr* shifted = v;
+    if (term.bit_pos != 0u) {
+      CExpr* sh = lctx.builder->make_const_int(term.bit_pos, CType::u(32u), false, false, pc, blk_id);
+      shifted = lctx.builder->make_binary(CBIN_SHR, v, sh, uty, pc, blk_id);
+    }
+    CExpr* one = lctx.builder->make_const_int(1ULL, uty, false, false, pc, blk_id);
+    CExpr* masked = lctx.builder->make_binary(CBIN_BIT_AND, shifted, one, uty, pc, blk_id);
+    CExpr* zero = lctx.builder->make_const_int(0ULL, uty, false, false, pc, blk_id);
+    return lctx.builder->make_compare(term.cond != 0u ? CCMP_NE : CCMP_EQ, masked, zero, pc, blk_id);
+  }
+  if (term.op == TERM_SWITCH) {
+    return lctx.build_val_expr(term.val, 0u);
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+IrCBackendResult run_ir_c_backend(hex::Arena& arena,
+                                  const IrCBackendInput& input,
+                                  const IrCBackendConfig& config) {
+  IrCBackendResult res{};
+  const size_t arena_start = arena.used();
+
+  if (!input.insts || !input.io_inst_count || !input.block_terms ||
+      input.block_count == 0u || input.inst_cap == 0u) {
+    res.arena_bytes_used = arena.used() - arena_start;
+    return res;
+  }
+
+  uint32_t inst_count = *input.io_inst_count;
+  if (inst_count > input.inst_cap) {
+    inst_count = input.inst_cap;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Stage 1: Freestanding IR Expression Simplification (single Arena buffers)
+  // ---------------------------------------------------------------------------
+  FoldedCmp* block_cmps = hex::arena_alloc_zeroed<FoldedCmp>(arena, input.block_count);
+  FoldedCmp* select_cmps = hex::arena_alloc_zeroed<FoldedCmp>(arena, input.inst_cap);
+  PtrAccessInfo* ptr_accesses = hex::arena_alloc_zeroed<PtrAccessInfo>(arena, input.inst_cap);
+  MagicDivMatch* magic_divs = hex::arena_alloc_zeroed<MagicDivMatch>(arena, input.inst_cap);
+  if (!block_cmps || !select_cmps || !ptr_accesses || !magic_divs) {
+    res.arena_oom = true;
+    res.arena_bytes_used = arena.used() - arena_start;
+    return res;
+  }
+
+  ExprSimplifyOutputs simp_out{};
+  simp_out.block_cmps = block_cmps;
+  simp_out.block_cmp_cap = input.block_count;
+  simp_out.select_cmps = select_cmps;
+  simp_out.select_cmp_cap = input.inst_cap;
+  simp_out.ptr_accesses = ptr_accesses;
+  simp_out.ptr_access_cap = input.inst_cap;
+  simp_out.magic_divs = magic_divs;
+  simp_out.magic_div_cap = input.inst_cap;
+
+  simplify_ir_expressions(input.insts, &inst_count, input.inst_cap,
+                          input.block_terms, input.block_count,
+                          &config.simplify, &simp_out, &res.simplify_stats);
+  *input.io_inst_count = inst_count;
+
+  // ---------------------------------------------------------------------------
+  // Stage 2: IDA Naming + ObjC/Swift Lowering (single Arena tables)
+  // ---------------------------------------------------------------------------
+  const uint32_t var_cap = inst_count + 16u;
+  const uint32_t call_cap = inst_count + 16u;
+  IrVarNameEntry* var_entries = hex::arena_alloc_zeroed<IrVarNameEntry>(arena, var_cap);
+  IrCallSymbolEntry* call_entries = hex::arena_alloc_zeroed<IrCallSymbolEntry>(arena, call_cap);
+  LoweredCallInfo* lowered_calls = hex::arena_alloc_zeroed<LoweredCallInfo>(arena, call_cap);
+  if (!var_entries || !call_entries || !lowered_calls) {
+    res.arena_oom = true;
+    res.arena_bytes_used = arena.used() - arena_start;
+    return res;
+  }
+
+  IrNamingConfig naming_cfg = config.naming;
+  ObjcSwiftConfig objc_cfg = config.objc_swift;
+  if (!objc_cfg.func_name && naming_cfg.default_func_name) {
+    objc_cfg.func_name = naming_cfg.default_func_name;
+    objc_cfg.func_name_len = naming_cfg.default_func_name_len;
+  }
+  if (!naming_cfg.is_swift_abi && objc_cfg.func_name &&
+      is_swift_mangled_name(objc_cfg.func_name, objc_cfg.func_name_len)) {
+    naming_cfg.is_swift_abi = true;
+  }
+
+  IrNameTable name_table{};
+  name_table.vars = var_entries;
+  name_table.var_cap = var_cap;
+  name_table.calls = call_entries;
+  name_table.call_cap = call_cap;
+
+  assign_ir_names(input.insts, inst_count, input.user_ctx, input.til_syms, &naming_cfg, &name_table);
+
+  uint32_t lowered_count = 0u;
+  lower_objc_swift_ir(input.insts, inst_count,
+                      input.phi_args, input.phi_arg_count,
+                      &name_table, input.user_ctx, input.til_syms, input.sel_table,
+                      &objc_cfg, lowered_calls, call_cap, &lowered_count, &res.swift_abi);
+
+  // If Swift ABI was newly discovered (promoting x20/x21/x22 OP_CALLEE_SAVED -> OP_PARAM),
+  // re-run naming once so swift_self / swift_error / swift_async receive canonical names.
+  if (res.swift_abi.is_swift_abi) {
+    naming_cfg.is_swift_abi = true;
+    assign_ir_names(input.insts, inst_count, input.user_ctx, input.til_syms, &naming_cfg, &name_table);
+  }
+
+  res.var_count = name_table.var_count;
+  res.call_count = name_table.call_count;
+  res.lowered_objc_swift_count = lowered_count;
+
+  // ---------------------------------------------------------------------------
+  // Stage 3: Recompute exact use counts & decide materialized SSA variables
+  // ---------------------------------------------------------------------------
+  uint32_t* use_counts = hex::arena_alloc_zeroed<uint32_t>(arena, inst_count > 0u ? inst_count : 1u);
+  uint8_t* materialized = hex::arena_alloc_zeroed<uint8_t>(arena, inst_count > 0u ? inst_count : 1u);
+  if (!use_counts || !materialized) {
+    res.arena_oom = true;
+    res.arena_bytes_used = arena.used() - arena_start;
+    return res;
+  }
+
+  auto bump_use = [&](uint32_t raw_id) {
+    const uint32_t id = follow_copies(input.insts, inst_count, raw_id);
+    if (id != kNoVal && id < inst_count) {
+      ++use_counts[id];
+    }
+  };
+
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    const IrInst& ins = input.insts[i];
+    if (ins.dead != 0u || ins.op == OP_NOP) continue;
+    bump_use(ins.src0);
+    bump_use(ins.src1);
+    bump_use(ins.src2);
+    if (input.phi_args && ins.phi_cnt > 0u) {
+      for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+        const uint32_t p = ins.phi_off + k;
+        if (p < input.phi_arg_count) bump_use(input.phi_args[p].val);
+      }
+    }
+    if (magic_divs[i].matched != 0u && magic_divs[i].is_modulo != 0u) {
+      bump_use(magic_divs[i].dividend);
+    }
+  }
+  for (uint32_t b = 0u; b < input.block_count; ++b) {
+    const BlockTerm& t = input.block_terms[b];
+    if (t.op == TERM_COND_FLAG && block_cmps[b].op != CMP_NONE && block_cmps[b].is_const == 0u) {
+      bump_use(block_cmps[b].lhs);
+      bump_use(block_cmps[b].rhs);
+    } else if (t.val != kNoVal) {
+      bump_use(t.val);
+    }
+  }
+
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    const IrInst& ins = input.insts[i];
+    if (ins.dead != 0u || !ir_op_produces_value(ins.op)) continue;
+    if (ins.op == OP_PARAM || ins.op == OP_CALLEE_SAVED || ins.op == OP_PHI) {
+      materialized[i] = 1u;
+      continue;
+    }
+    if (ins.op == OP_CONST || ins.op == OP_ADDR_GLOBAL || ins.op == OP_COPY) {
+      continue;
+    }
+    if (ins.var_idx >= 0) {
+      const bool multi_use = use_counts[i] > 1u;
+      const bool side_eff = ir_op_has_side_effect(ins.op);
+      const bool is_user_renamed =
+          (static_cast<uint32_t>(ins.var_idx) < name_table.var_count &&
+           (name_table.vars[ins.var_idx].renamed_by_user != 0u ||
+            name_table.vars[ins.var_idx].named_by_til != 0u));
+      if (multi_use || side_eff || is_user_renamed) {
+        materialized[i] = 1u;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Stage 4: Build C AST statements & StructurerBlock CFG on the same Arena
+  // ---------------------------------------------------------------------------
+  CAstBuilder builder(&arena);
+  LoweringCtx lctx{};
+  lctx.builder = &builder;
+  lctx.insts = input.insts;
+  lctx.inst_count = inst_count;
+  lctx.phi_args = input.phi_args;
+  lctx.phi_arg_count = input.phi_arg_count;
+  lctx.select_cmps = select_cmps;
+  lctx.ptr_accesses = ptr_accesses;
+  lctx.magic_divs = magic_divs;
+  lctx.name_table = &name_table;
+  lctx.user_ctx = input.user_ctx;
+  lctx.lowered_calls = lowered_calls;
+  lctx.lowered_call_count = lowered_count;
+  lctx.materialized = materialized;
+  lctx.objc_c_syntax = config.objc_c_syntax || (input.user_ctx && input.user_ctx->objc_c_syntax);
+
+  StructurerBlock* sblocks = hex::arena_alloc_zeroed<StructurerBlock>(arena, input.block_count);
+  uint32_t* blk_stmt_counts = hex::arena_alloc_zeroed<uint32_t>(arena, input.block_count);
+  if (!sblocks || !blk_stmt_counts) {
+    res.arena_oom = true;
+    res.arena_bytes_used = arena.used() - arena_start;
+    return res;
+  }
+
+  // Count upper bound of statements per block.
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    const IrInst& ins = input.insts[i];
+    if (ins.dead != 0u || ins.block >= input.block_count) continue;
+    ++blk_stmt_counts[ins.block];
+  }
+
+  CStmt*** blk_stmts = hex::arena_alloc_zeroed<CStmt**>(arena, input.block_count);
+  uint32_t* blk_stmt_written = hex::arena_alloc_zeroed<uint32_t>(arena, input.block_count);
+  if (!blk_stmts || !blk_stmt_written) {
+    res.arena_oom = true;
+    res.arena_bytes_used = arena.used() - arena_start;
+    return res;
+  }
+
+  for (uint32_t b = 0u; b < input.block_count; ++b) {
+    sblocks[b].id = b;
+    sblocks[b].addr = input.block_addrs ? input.block_addrs[b] : 0ULL;
+    sblocks[b].term_addr = input.block_terms[b].pc;
+    if (blk_stmt_counts[b] > 0u) {
+      blk_stmts[b] = hex::arena_alloc_zeroed<CStmt*>(arena, blk_stmt_counts[b] + 2u);
+      if (!blk_stmts[b]) {
+        res.arena_oom = true;
+        res.arena_bytes_used = arena.used() - arena_start;
+        return res;
+      }
+    }
+  }
+
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    const IrInst& ins = input.insts[i];
+    if (ins.dead != 0u || ins.block >= input.block_count) continue;
+    const uint32_t b = ins.block;
+    if (sblocks[b].addr == 0ULL && ins.pc != 0ULL) {
+      sblocks[b].addr = ins.pc;
+    }
+
+    CStmt* stmt = nullptr;
+    if (ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE) {
+      const uint8_t bytes = ins.mem_bytes ? ins.mem_bytes : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
+      const bool is_s = ((ins.mem_flags & IR_MEM_SIGNED) != 0u) || (ins.is_signed_hint != 0u);
+      const bool is_fp = ((ins.mem_flags & IR_MEM_FP_SIMD) != 0u) || (ins.reg_class == REG_CLASS_VEC);
+      CExpr* lhs = lctx.build_mem_lvalue(i, ins.src0, bytes, is_s, is_fp, ins.pc, b, 0u);
+      CExpr* rhs = lctx.build_val_expr(ins.src1, 0u);
+      stmt = builder.make_assign(lhs, rhs, CASSIGN_EQ, ins.pc, b);
+    } else if (ins.op == OP_TAILCALL) {
+      CExpr* call_e = lctx.build_call_expr(i, 0u);
+      stmt = builder.make_return(call_e, ins.pc, b);
+    } else if (ins.op == OP_CALL || ins.op == OP_ICALL) {
+      CExpr* call_e = lctx.build_call_expr(i, 0u);
+      if (materialized[i] != 0u && use_counts[i] > 0u) {
+        CExpr* lhs = lctx.make_var_for_inst(i, ins.pc, b);
+        stmt = builder.make_assign(lhs, call_e, CASSIGN_EQ, ins.pc, b);
+      } else {
+        stmt = builder.make_expr_stmt(call_e, ins.pc, b);
+      }
+    } else if (ins.op == OP_TRAP) {
+      CExpr* trap_call = builder.make_call(hex::StringView("__builtin_trap", 14u),
+                                           nullptr, 0u, CType::void_t(), ins.pc, b);
+      stmt = builder.make_expr_stmt(trap_call, ins.pc, b);
+    } else if (materialized[i] != 0u && ins.op != OP_PARAM && ins.op != OP_CALLEE_SAVED && ins.op != OP_PHI) {
+      CExpr* lhs = lctx.make_var_for_inst(i, ins.pc, b);
+      CExpr* rhs = lctx.build_inst_rhs(i, 0u);
+      stmt = builder.make_assign(lhs, rhs, CASSIGN_EQ, ins.pc, b);
+    }
+
+    if (stmt && blk_stmts[b]) {
+      blk_stmts[b][blk_stmt_written[b]++] = stmt;
+    }
+  }
+
+  for (uint32_t b = 0u; b < input.block_count; ++b) {
+    const BlockTerm& term = input.block_terms[b];
+    if (sblocks[b].addr == 0ULL) sblocks[b].addr = term.pc;
+    sblocks[b].stmts = blk_stmts[b];
+    sblocks[b].stmt_count = blk_stmt_written[b];
+    sblocks[b].term_op = term.op;
+    sblocks[b].succ_true = term.succ_true;
+    sblocks[b].succ_false = term.succ_false;
+
+    if (term.op == TERM_COND_FLAG || term.op == TERM_COND_ZERO ||
+        term.op == TERM_COND_BIT || term.op == TERM_SWITCH) {
+      sblocks[b].cond = build_term_cond(lctx, term, &block_cmps[b], b);
+    } else if (term.op == TERM_RET && term.val != kNoVal) {
+      sblocks[b].ret_expr = lctx.build_val_expr(term.val, 0u);
+    }
+
+    if (term.op == TERM_SWITCH && input.switch_targets && input.switch_target_counts) {
+      sblocks[b].switch_targets = input.switch_targets[b];
+      sblocks[b].switch_target_count = input.switch_target_counts[b];
+      sblocks[b].switch_default = input.switch_defaults ? input.switch_defaults[b] : -1;
+    }
+  }
+
+  if (builder.oom()) {
+    res.arena_oom = true;
+    res.arena_bytes_used = arena.used() - arena_start;
+    return res;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Stage 5: Region-Based CFG Structuring
+  // ---------------------------------------------------------------------------
+  StructurerCfg scfg{};
+  scfg.blocks = sblocks;
+  scfg.block_count = input.block_count;
+  scfg.entry_block = input.entry_block;
+
+  res.structurer = structure_cfg(builder, scfg, config.structurer);
+  if (builder.oom() || !res.structurer.ok) {
+    res.arena_oom = builder.oom() || (res.structurer.degrade_reason == STRUCT_DEGRADE_ARENA_OOM);
+    res.arena_bytes_used = arena.used() - arena_start;
+    return res;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Stage 6: Assemble CFuncAst (header + params + materialized locals) & Print
+  // ---------------------------------------------------------------------------
+  uint32_t param_count = 0u;
+  uint32_t local_count = 0u;
+  for (uint32_t i = 0u; i < name_table.var_count; ++i) {
+    const IrVarNameEntry& ve = name_table.vars[i];
+    if (ve.kind == IR_VAR_PARAM || ve.kind == IR_VAR_SWIFT_SPECIAL) {
+      ++param_count;
+    } else if (ve.kind == IR_VAR_LOCAL && ve.inst_idx < inst_count && materialized[ve.inst_idx] != 0u) {
+      ++local_count;
+    }
+  }
+
+  CDecl* params = (param_count > 0u) ? builder.alloc_zero<CDecl>(param_count) : nullptr;
+  CDecl* locals = (local_count > 0u) ? builder.alloc_zero<CDecl>(local_count) : nullptr;
+  if ((param_count > 0u && !params) || (local_count > 0u && !locals)) {
+    res.arena_oom = true;
+    res.arena_bytes_used = arena.used() - arena_start;
+    return res;
+  }
+
+  uint32_t pi = 0u;
+  uint32_t li = 0u;
+  for (uint32_t i = 0u; i < name_table.var_count; ++i) {
+    const IrVarNameEntry& ve = name_table.vars[i];
+    const uint32_t idx = ve.inst_idx;
+    const CType ty = (idx < inst_count) ? ctype_from_ir_inst(input.insts[idx]) : CType::u(64u);
+    const uint64_t pc = (idx < inst_count) ? input.insts[idx].pc : 0ULL;
+    const uint32_t blk = (idx < inst_count) ? input.insts[idx].block : kNoVal;
+    const hex::StringView nm(ve.final_name, ve.final_name_len);
+
+    if (ve.kind == IR_VAR_PARAM || ve.kind == IR_VAR_SWIFT_SPECIAL) {
+      params[pi++] = builder.make_decl(nm, ty, nullptr, {}, pc, blk, true);
+    } else if (ve.kind == IR_VAR_LOCAL && idx < inst_count && materialized[idx] != 0u) {
+      locals[li++] = builder.make_decl(nm, ty, nullptr, {}, pc, blk, false);
+    }
+  }
+
+  CFuncAst func_ast{};
+  func_ast.name = builder.clone_str(hex::StringView(name_table.func_name, name_table.func_name_len));
+  if (input.user_ctx && input.user_ctx->has_ret_type()) {
+    func_ast.ret_type = CType::custom(
+        builder.clone_str(hex::StringView(input.user_ctx->ret_type, input.user_ctx->ret_type_len)));
+  } else {
+    func_ast.ret_type = config.ret_type;
+  }
+  func_ast.params = params;
+  func_ast.param_count = pi;
+  func_ast.locals = locals;
+  func_ast.local_count = li;
+  func_ast.body = res.structurer.root_block;
+  func_ast.entry_addr = (input.entry_block < input.block_count) ? sblocks[input.entry_block].addr : 0ULL;
+  func_ast.entry_block = input.entry_block;
+  func_ast.degraded_to_goto = res.structurer.degraded_to_goto ? 1u : 0u;
+  func_ast.degrade_reason = static_cast<uint8_t>(res.structurer.degrade_reason);
+
+  if (builder.oom()) {
+    res.arena_oom = true;
+    res.arena_bytes_used = arena.used() - arena_start;
+    return res;
+  }
+
+  res.func_ast = func_ast;
+  res.printed = print_c_function(arena, func_ast, config.printer);
+  res.ok = res.printed.ok;
+  res.arena_oom = !res.printed.ok;
+  res.arena_bytes_used = arena.used() - arena_start;
+  return res;
+}
+
+}  // namespace hex::decompiler::ir

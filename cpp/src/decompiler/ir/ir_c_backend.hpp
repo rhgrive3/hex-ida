@@ -1,0 +1,87 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <hex_core/hex_core.hpp>
+
+#include "decompiler/ir/c_ast.hpp"
+#include "decompiler/ir/c_printer.hpp"
+#include "decompiler/ir/ir_core.hpp"
+#include "decompiler/ir/ir_expr_simplify.hpp"
+#include "decompiler/ir/ir_naming.hpp"
+#include "decompiler/ir/ir_objc_swift.hpp"
+#include "decompiler/ir/ir_structurer.hpp"
+#include "decompiler/user_context.hpp"
+
+namespace hex::decompiler::ir {
+
+// End-to-end input bundle for the Phase 5 freestanding C backend pipeline:
+//   ir_expr_simplify -> ir_naming -> ir_objc_swift -> c_ast -> ir_structurer -> c_printer
+// All temporary tables, AST nodes, formatted C text, and linemap entries are allocated
+// from a single caller-provided hex::Arena (zero heap allocations, zero external imports).
+struct IrCBackendInput {
+  IrInst* insts = nullptr;
+  uint32_t* io_inst_count = nullptr;
+  uint32_t inst_cap = 0u;
+
+  const PhiArg* phi_args = nullptr;
+  uint32_t phi_arg_count = 0u;
+
+  BlockTerm* block_terms = nullptr;
+  uint32_t block_count = 0u;
+  uint32_t entry_block = 0u;
+
+  // Optional per-block entry PCs (size >= block_count). When null, inferred from
+  // the first live instruction in each block or from block_terms[b].pc.
+  const uint64_t* block_addrs = nullptr;
+
+  // Optional per-block switch metadata for TERM_SWITCH blocks.
+  const StructurerSwitchTarget* const* switch_targets = nullptr;
+  const uint32_t* switch_target_counts = nullptr;
+  const int32_t* switch_defaults = nullptr;
+
+  // Optional semantic metadata tables.
+  const hex::decompiler::UserDecompileContext* user_ctx = nullptr;
+  const TilSymbolTable* til_syms = nullptr;
+  const ObjcSelectorTable* sel_table = nullptr;
+};
+
+struct IrCBackendConfig {
+  ExprSimplifyConfig simplify{};
+  IrNamingConfig naming{};
+  ObjcSwiftConfig objc_swift{};
+  StructurerOptions structurer{};
+  CPrinterOptions printer{};
+
+  // Fallback return type when UserDecompileContext does not specify one.
+  CType ret_type = CType::i(64u);
+
+  // When false (default), lowered ObjC message sends render as `[recv sel:arg]`.
+  // When true, they render as C calls `objc_msgSend(recv, "sel:", arg)`.
+  bool objc_c_syntax = false;
+};
+
+struct IrCBackendResult {
+  bool ok = false;
+  bool arena_oom = false;
+
+  CPrintResult printed{};
+  CFuncAst func_ast{};
+  StructurerResult structurer{};
+  ExprSimplifyStats simplify_stats{};
+  SwiftAbiSummary swift_abi{};
+
+  uint32_t var_count = 0u;
+  uint32_t call_count = 0u;
+  uint32_t lowered_objc_swift_count = 0u;
+  size_t arena_bytes_used = 0u;
+};
+
+// Runs the complete Phase 5 C backend pipeline on a single Arena and produces
+// deterministic C source text + HexLineMapEntry[] without heap allocations.
+IrCBackendResult run_ir_c_backend(hex::Arena& arena,
+                                  const IrCBackendInput& input,
+                                  const IrCBackendConfig& config = {});
+
+}  // namespace hex::decompiler::ir
