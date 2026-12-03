@@ -460,3 +460,117 @@ test('Evidence-graph integration: all 3 candidate edge kinds (address-taken, obj
   assert.equal(rate.status, 'PASS');
   assert.equal(rate.rate, 0);
 });
+
+test('11: Swift offset:null semantic candidate preserves unknown physical offset, blocks false ObjC confirmed, and caps own verdict', async () => {
+  const { FieldIndex } = await import('../js/fields.js');
+  const { buildAccessProvenEvidence } = await import('../js/pinpoint/evidence-build.js');
+  const { pinpointField } = await import('../js/pinpoint.js');
+
+  // 11a: FieldIndex must never coerce offset:null to offset 0
+  const idx = new FieldIndex({
+    classes: [{
+      name: 'SwiftOwner',
+      instanceSize: 64,
+      ivars: [{ name: 'containerViewController', offset: null, size: 8, type: { kind: 'pointer', raw: '@' } }],
+    }],
+  });
+  assert.equal(idx.fieldAt('SwiftOwner', 0), null, 'offset:null must not be indexed at physical offset 0');
+
+  // 11b: buildAccessProvenEvidence rejects null offset fail-closed
+  const rejectedProof = buildAccessProvenEvidence({
+    accessProven: true,
+    proofId: 'swift:SwiftOwner#null',
+    provenance: { producer: 'test', language: 'swift' },
+    className: 'SwiftOwner',
+    offset: null,
+    loads: 2,
+    stores: 1,
+  }, { hasIntentMatch: true });
+  assert.equal(rejectedProof, null, 'buildAccessProvenEvidence must fail closed when offset is null');
+
+  // 11c: Swift offset:null stored property participates as semantic rival and blocks false confirmed on ObjC ivar
+  const objcFields = new FieldIndex({
+    classes: [{
+      name: 'PAGPlayableAd',
+      instanceSize: 64,
+      ivars: [{
+        name: '_containerViewController',
+        offset: 0x18,
+        size: 8,
+        type: { kind: 'pointer', raw: '@' },
+        precomputedProof: {
+          accessProven: true,
+          proofId: 'objc:PAGPlayableAd#0x18',
+          provenance: { producer: 'objc-getter', language: 'objc' },
+          className: 'PAGPlayableAd',
+          offset: 0x18,
+          loads: 2,
+          stores: 1,
+        },
+      }],
+    }],
+  });
+  const swiftModel = {
+    types: [{
+      kind: 'class',
+      qualifiedName: 'UnityAds.WebViewAppSheetPresenterWithOverlayCheck',
+      name: 'WebViewAppSheetPresenterWithOverlayCheck',
+      fields: [{ name: 'containerViewController', offset: null, mangledType: 'So16UIViewControllerCSg' }],
+    }],
+  };
+  const goal = parseGoal('containerViewController');
+  const res = await pinpointField({
+    goal,
+    fields: objcFields,
+    swiftModel,
+    limit: 20,
+  });
+  const swiftCand = res.candidates.find((c) => c.source === 'swift');
+  assert.ok(swiftCand, 'Swift offset:null field must appear as a semantic candidate');
+  assert.equal(swiftCand.offset, null, 'Swift candidate must preserve offset: null without fabricating 0');
+  assert.equal(swiftCand.physicalOffsetKnown, false, 'Swift candidate must carry physicalOffsetKnown: false');
+  assert.notEqual(res.verdict, VERDICT.CONFIRMED, 'ObjC rival must not be confirmed while Swift offset:null exact-name rival exists');
+  assert.ok(res.missing.includes('unverified-rival'), 'missing must record unverified-rival');
+
+  // 11d: When Swift offset:null candidate itself is top-1, it must never reach confirmed
+  const soloRes = await pinpointField({
+    goal,
+    fields: new FieldIndex({ classes: [] }),
+    swiftModel,
+    limit: 10,
+  });
+  assert.equal(soloRes.top?.source, 'swift');
+  assert.equal(soloRes.top?.offset, null);
+  assert.equal(soloRes.top?.physicalOffsetKnown, false);
+  assert.notEqual(soloRes.verdict, VERDICT.CONFIRMED, 'Swift offset:null top-1 must never be confirmed');
+  assert.ok(soloRes.missing.includes('no-physical-offset'), 'missing must record no-physical-offset');
+});
+
+test('12: candidate-edge audit separates natural_product_query vs synthetic_seed and fails closed on MISSING_BINARY / NOT_MEASURED', async () => {
+  const { aggregateStatuses, runCandidateEdgeAudit } = await import('../tools/pinpoint/audit-candidate-edges.mjs');
+
+  assert.equal(aggregateStatuses(['PASS', 'MISSING_BINARY']), 'MISSING_BINARY');
+  assert.equal(aggregateStatuses(['PASS', 'NOT_MEASURED']), 'NOT_MEASURED');
+  assert.equal(aggregateStatuses(['FAIL', 'NOT_MEASURED']), 'FAIL');
+  assert.equal(aggregateStatuses(['MISSING_BINARY', 'FAIL']), 'MISSING_BINARY');
+  assert.equal(aggregateStatuses([]), 'NOT_MEASURED');
+
+  // Missing fixture directory -> MISSING_BINARY, never PASS
+  const missingReport = await runCandidateEdgeAudit({
+    mode: 'both',
+    targets: [{ id: 'nonexistent', file: 'does-not-exist.bin' }],
+    fixturesDir: '/tmp/nonexistent-hex-ida-fixtures-dir',
+  });
+  assert.equal(missingReport.schemaVersion, 2);
+  assert.equal(missingReport.status, 'MISSING_BINARY');
+  assert.equal(missingReport.modes.natural_product_query.status, 'MISSING_BINARY');
+  assert.equal(missingReport.modes.synthetic_seed.status, 'MISSING_BINARY');
+  assert.equal(missingReport.modes.natural_product_query.rate, null);
+
+  // evaluateLeaveOneBinaryOut preserves separate modes and propagates MISSING_BINARY / NOT_MEASURED
+  const loboWithMissing = evaluateLeaveOneBinaryOut([], { candidateEdgeAudit: missingReport });
+  assert.equal(loboWithMissing.fact_from_candidate_status, 'MISSING_BINARY');
+  assert.equal(loboWithMissing.fact_from_candidate_rate, null);
+  assert.ok(loboWithMissing.fact_from_candidate_modes?.natural_product_query);
+  assert.ok(loboWithMissing.fact_from_candidate_modes?.synthetic_seed);
+});

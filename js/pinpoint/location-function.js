@@ -1764,7 +1764,7 @@ async function verifyFunctionCandidate(c, goal, o) {
     c.owner.className !== field.className &&
     !isRelated(o.fields, c.owner.className, field.className)
   );
-  if (field && field.source !== 'cxx' && !ownerMismatch) {
+  if (field && field.source !== 'cxx' && field.offset != null && !ownerMismatch) {
     const use = verifyFunctionHandlesField(model, BigInt(field.offset));
     if (use.touches) {
       c.evidence.push(evidence(use.writes ? 'fn-writes-field' : 'fn-touches-field', 1, {

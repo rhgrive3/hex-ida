@@ -154,6 +154,9 @@ export function buildAccessProvenEvidence(proof, intentContext) {
   if (typeof proof.provenance.producer !== 'string' || !proof.provenance.producer.trim()) return null;
   if (typeof proof.provenance.language !== 'string' || !proof.provenance.language.trim()) return null;
 
+  const parsedOffset = proof.offset == null ? null : Number(proof.offset);
+  if (parsedOffset == null || !Number.isSafeInteger(parsedOffset) || parsedOffset < 0) return null;
+
   const loads = Number.isSafeInteger(proof.loads) && proof.loads >= 0 ? proof.loads : 0;
   const stores = Number.isSafeInteger(proof.stores) && proof.stores >= 0 ? proof.stores : 0;
   if (loads + stores <= 0) return null;

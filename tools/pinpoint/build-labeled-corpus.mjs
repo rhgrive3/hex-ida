@@ -406,6 +406,7 @@ async function extractSwiftStoredProperties(world) {
     });
   }
   return {
+    swiftModel,
     totalTypes: types.length,
     totalStoredProperties: allFields.length,
     uniqueStoredProperties: unique,
@@ -732,6 +733,9 @@ function serializeCandidate(cand, rank, isTruth) {
     className: cand.className || null,
     fieldName: cand.field?.name || cand.fieldName || null,
     offset: cand.offset ?? null,
+    physicalOffsetKnown: cand.physicalOffsetKnown !== undefined
+      ? Boolean(cand.physicalOffsetKnown)
+      : (cand.offset != null),
     size: cand.size ?? null,
     typeClass: classifyTypeClass(typeObj, rawType),
     source: cand.source || 'objc',
@@ -1065,6 +1069,7 @@ async function buildSingleTarget(target, options) {
       const res = await pinpointField({
         goal,
         fields: world.fields,
+        swiftModel: swiftData.swiftModel,
         program: world.program,
         symbols: world.symbols,
         strings: world.strings,

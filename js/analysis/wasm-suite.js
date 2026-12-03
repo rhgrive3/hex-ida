@@ -596,7 +596,7 @@ function mergeCallsGeneral(
   };
 }
 
-function extractCallGraphFromProgram(program, symbols) {
+export function extractCallGraphFromProgram(program, symbols) {
   if (!program || typeof program.calleesOf !== 'function') return null;
   const limit = 262144;
   let nodes = null;
@@ -691,7 +691,12 @@ function extractCallGraphFromProgram(program, symbols) {
     && (typeof program.functionRange !== 'function' || Array.isArray(program._regionBounds))
   );
 
-  if (canUseFastCallMerge) {
+  const hasIndirectMeta = Boolean(
+    (Array.isArray(program.indirectResolvedCalls) && program.indirectResolvedCalls.length > 0)
+    || (Array.isArray(program.objcResolvedCalls) && program.objcResolvedCalls.length > 0)
+    || (Array.isArray(program.vtableCallSites) && program.vtableCallSites.length > 0)
+  );
+  if (canUseFastCallMerge && !hasIndirectMeta) {
     const callLen = typeof program.callCount === 'number'
       ? Math.min(program.callCount, callFrom.length, callTo.length)
       : callFrom.length;

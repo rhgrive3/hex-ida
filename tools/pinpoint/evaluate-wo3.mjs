@@ -118,10 +118,14 @@ export function scoreGoalRecords(records, lrTable, { excludeCode = null } = {}) 
         minted.push(mintEvidence(ev.code, strength, ev.detail || null, lrOverride));
       }
       const fusion = fuse(minted, { candidates: priorUniverse });
+      const physicalOffsetKnown = c.physicalOffsetKnown !== undefined
+        ? Boolean(c.physicalOffsetKnown)
+        : (c.offset !== null);
       return {
         id: String(c.id ?? ''),
         isPositive: Boolean(c.isPositive ?? c.isTruth),
         verified: Boolean(c.verified || fusion.verified),
+        physicalOffsetKnown,
         fusion,
         score: fusion.logOdds,
       };
@@ -142,7 +146,10 @@ export function scoreGoalRecords(records, lrTable, { excludeCode = null } = {}) 
       return scored.slice(1).some((r) => !r.verified && nameLo(r) + 1e-9 >= topName);
     })();
     const decision = scored.length ? decide(scored, { allowTrustedTwoGroup: true, hasUnverifiedNameRival }) : { verdict: VERDICT.NONE, top: null };
-    const verdict = decision.verdict || VERDICT.NONE;
+    let verdict = decision.verdict || VERDICT.NONE;
+    if (verdict === VERDICT.CONFIRMED && scored[0] && scored[0].physicalOffsetKnown === false) {
+      verdict = VERDICT.LIKELY;
+    }
 
     const rankIdx = scored.findIndex((x) => x.isPositive);
     const rank = rankIdx >= 0 ? rankIdx + 1 : null;
@@ -290,7 +297,7 @@ export function fitLrOnTrain(trainRecords, { alpha = 1.0, maxLr = 50.0, minLr = 
 /**
  * Strict Leave-One-Binary-Out (LOBO) holdout evaluation + per-evidence ablation.
  */
-export function evaluateLeaveOneBinaryOut(records, { alpha = 1.0, maxLr = 50.0, evidenceOutputs = [] } = {}) {
+export function evaluateLeaveOneBinaryOut(records, { alpha = 1.0, maxLr = 50.0, evidenceOutputs = [], candidateEdgeAudit = null } = {}) {
   const binaries = Array.from(new Set((records || []).map((r) => String(r.binary || 'unknown')))).sort(cmpStr);
   const folds = [];
   const holdoutByGoal = [];
@@ -377,7 +384,26 @@ export function evaluateLeaveOneBinaryOut(records, { alpha = 1.0, maxLr = 50.0, 
     };
   }
 
-  const factFromCandidate = computeFactFromCandidateRate(evidenceOutputs);
+  let factFromCandidate;
+  let factFromCandidateModes = null;
+  if (candidateEdgeAudit && candidateEdgeAudit.schemaVersion === 2 && candidateEdgeAudit.modes) {
+    factFromCandidateModes = candidateEdgeAudit.modes;
+    const primary = candidateEdgeAudit.modes.natural_product_query || candidateEdgeAudit.modes.synthetic_seed || null;
+    const primaryStatus = primary ? primary.status : (candidateEdgeAudit.status || 'NOT_MEASURED');
+    const primaryMeasured = primaryStatus === 'PASS' || primaryStatus === 'FAIL';
+    factFromCandidate = {
+      status: primaryStatus,
+      measured: primaryMeasured,
+      inspectedTotal: primary?.inspectedTotal ?? 0,
+      candidateDerived: primary?.candidateDerived ?? 0,
+      misclassifiedAsFact: primary?.misclassifiedAsFact ?? 0,
+      rate: primaryMeasured ? (primary?.rate ?? null) : null,
+      violations: primary?.violations ?? [],
+      overallAuditStatus: candidateEdgeAudit.status || primaryStatus,
+    };
+  } else {
+    factFromCandidate = computeFactFromCandidateRate(evidenceOutputs);
+  }
   const totalDecided = totalConfirmed + totalLikely;
 
   return {
@@ -401,6 +427,7 @@ export function evaluateLeaveOneBinaryOut(records, { alpha = 1.0, maxLr = 50.0, 
     byGoal: holdoutByGoal,
     fact_from_candidate_rate: factFromCandidate.rate,
     fact_from_candidate_status: factFromCandidate.status,
+    fact_from_candidate_modes: factFromCandidateModes,
     factFromCandidate,
     evidenceContribution,
   };
@@ -426,13 +453,16 @@ if (isMain) {
   const args = process.argv.slice(2);
   const getArg = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : null; };
   const inputPath = getArg('--input');
+  const evidenceOutputsPath = getArg('--evidence-outputs');
+  const requireMeasured = args.includes('--require-measured-candidate-rate');
   if (!inputPath) {
-    console.error('Usage: node tools/pinpoint/evaluate-wo3.mjs --input <goals.json> [--out-dir <dir>] [--sha <sha>]');
+    console.error('Usage: node tools/pinpoint/evaluate-wo3.mjs --input <goals.json|jsonl> [--evidence-outputs <audit.json>] [--require-measured-candidate-rate] [--out-dir <dir>] [--sha <sha>]');
     process.exit(1);
   }
   const rawText = fs.readFileSync(inputPath, 'utf8');
   let records = [];
   let evidenceOutputs = [];
+  let candidateEdgeAudit = null;
   if (inputPath.endsWith('.jsonl')) {
     records = rawText.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => JSON.parse(l));
   } else {
@@ -440,16 +470,27 @@ if (isMain) {
     records = Array.isArray(raw) ? raw : (raw.records || []);
     evidenceOutputs = Array.isArray(raw?.evidenceOutputs) ? raw.evidenceOutputs : [];
   }
-  const evOutPath = getArg('--evidence-outputs');
-  if (evOutPath && fs.existsSync(evOutPath)) {
-    const parsedEv = JSON.parse(fs.readFileSync(evOutPath, 'utf8'));
-    const extra = Array.isArray(parsedEv) ? parsedEv : (Array.isArray(parsedEv?.evidenceOutputs) ? parsedEv.evidenceOutputs : []);
-    evidenceOutputs = evidenceOutputs.concat(extra);
+  if (evidenceOutputsPath) {
+    const auditRaw = JSON.parse(fs.readFileSync(evidenceOutputsPath, 'utf8'));
+    if (auditRaw && auditRaw.schemaVersion === 2 && auditRaw.modes) {
+      candidateEdgeAudit = auditRaw;
+    } else if (Array.isArray(auditRaw)) {
+      evidenceOutputs = auditRaw;
+    } else if (Array.isArray(auditRaw?.evidenceOutputs)) {
+      evidenceOutputs = auditRaw.evidenceOutputs;
+    }
   }
-  const report = evaluateLeaveOneBinaryOut(records, { evidenceOutputs });
+  const report = evaluateLeaveOneBinaryOut(records, { evidenceOutputs, candidateEdgeAudit });
   const outPath = writeWo3Report(report, {
     sha: getArg('--sha'),
     outDir: getArg('--out-dir') || path.dirname(fileURLToPath(import.meta.url)),
   });
   console.log(`[WO-3 L3] wrote ${outPath} (holdout top1=${report.holdoutAggregate.top1}, mrr=${report.holdoutAggregate.mrr}, confirmedPrecision=${report.holdoutAggregate.confirmedPrecision}, decisionRate=${report.holdoutAggregate.decisionRate}, fact_from_candidate_status=${report.fact_from_candidate_status})`);
+  if (requireMeasured) {
+    const overallStatus = report.factFromCandidate?.overallAuditStatus || report.fact_from_candidate_status;
+    if (report.fact_from_candidate_status !== 'PASS' || overallStatus !== 'PASS') {
+      console.error(`[WO-3 L3] FAIL-CLOSED: --require-measured-candidate-rate failed (status=${report.fact_from_candidate_status}, overall=${overallStatus})`);
+      process.exit(1);
+    }
+  }
 }

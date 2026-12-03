@@ -289,6 +289,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/wo3-evidence-graph-5defects.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wo3-evidence-graph.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

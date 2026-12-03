@@ -350,13 +350,13 @@ jobs:
           done
           mkdir -p .cache/pinpoint-corpus
           node tools/pinpoint/build-labeled-corpus.mjs --targets=battlecats,TsumTsum,YWP --out-dir=.cache/pinpoint-corpus
-      - name: Audit real-binary candidate edges through production evidence graph
+      - name: Audit candidate-derived evidence edges on real binaries (natural + synthetic)
         run: |
-          node tools/pinpoint/audit-candidate-edges.mjs --targets=battlecats,TsumTsum,YWP --out .cache/pinpoint-corpus/candidate-evidence-outputs.json
+          node tools/pinpoint/audit-candidate-edges.mjs --mode=both --targets=battlecats,TsumTsum,YWP --out=.cache/pinpoint-corpus/candidate-edge-audit.json --strict
       - name: Run production-path LOBO evaluation and write report
         run: |
           SHA_SHORT="${GITHUB_SHA::12}"
-          node tools/pinpoint/evaluate-wo3.mjs --input .cache/pinpoint-corpus/pinpoint-corpus.jsonl --evidence-outputs .cache/pinpoint-corpus/candidate-evidence-outputs.json --out-dir .cache/pinpoint-corpus --sha "$SHA_SHORT"
+          node tools/pinpoint/evaluate-wo3.mjs --input .cache/pinpoint-corpus/pinpoint-corpus.jsonl --evidence-outputs .cache/pinpoint-corpus/candidate-edge-audit.json --require-measured-candidate-rate --out-dir .cache/pinpoint-corpus --sha "$SHA_SHORT"
       - name: Upload WO-3 LOBO evaluation report
         uses: actions/upload-artifact@v7
         with:
@@ -364,4 +364,5 @@ jobs:
           path: |
             .cache/pinpoint-corpus/report-*.json
             .cache/pinpoint-corpus/pinpoint-corpus.summary.json
+            .cache/pinpoint-corpus/candidate-edge-audit.json
           if-no-files-found: error

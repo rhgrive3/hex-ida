@@ -94,11 +94,12 @@ function normalizeSwiftIvar(className, f, index, swiftKind = null) {
     ? f.name
     : (typeof f.fieldName === 'string' && f.fieldName ? f.fieldName : null);
   if (!name) return null;
-  const offset = Number.isSafeInteger(f.offset) ? f.offset : null;
+  const offset = Number.isSafeInteger(f.offset) && f.offset >= 0 ? f.offset : null;
   const size = Number.isSafeInteger(f.size) && f.size > 0 ? f.size : null;
   return {
     name,
     offset,
+    physicalOffsetKnown: offset !== null,
     size,
     type: f.type || { kind: 'unknown', raw: f.mangledType || f.rawType || null },
     mangledType: f.mangledType || f.rawType || null,

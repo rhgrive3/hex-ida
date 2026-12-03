@@ -111,10 +111,12 @@ export class FieldIndex {
       const ivars = (c.ivars || []).filter((iv) =>
         objcIvarRangeWithinInstance(iv?.offset, iv?.size ?? null, c.instanceSize));
       for (const iv of ivars) {
-        const ivOff = Number(iv.offset);
-        byOffset.set(ivOff, iv);
-        if (iv.offset != null && Number.isFinite(ivOff)) {
-          if (ivOff < minOwnOffset) minOwnOffset = ivOff;
+        if (iv.offset != null) {
+          const ivOff = Number(iv.offset);
+          if (Number.isFinite(ivOff)) {
+            byOffset.set(ivOff, iv);
+            if (ivOff < minOwnOffset) minOwnOffset = ivOff;
+          }
         }
         if (iv.offsetVar != null) {
           const offsetKey = normalizeAddressKey(iv.offsetVar);
