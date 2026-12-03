@@ -441,7 +441,8 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
       putSegment(addr, combined);
       return combined;
     }
-    return (soft && done > 0) ? combined.subarray(0, done) : null;
+    // Reached MAX_DIRECT_CHUNKS without hitting true EOF: fail closed rather than returning truncated data.
+    return null;
   };
 
   return async function get(addr, len, soft) {
@@ -466,7 +467,6 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
         if (signal?.aborted) return null;
         if (buf) {
           if (off + len <= buf.length) return buf.subarray(off, off + len);
-          if (soft && off < buf.length) return buf.subarray(off);
           if (off < buf.length) return direct(addr, len, soft, buf.subarray(off));
         }
       }

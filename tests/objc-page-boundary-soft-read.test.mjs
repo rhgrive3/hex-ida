@@ -78,3 +78,54 @@ test('buildObjcModel reads class_ro_t and cstring cleanly across 64KB page bound
   assert.equal(model.completeness.classes.invalidEntries, 0);
   assert.equal(model.completeness.complete, true);
 });
+
+test('pagedReader get() continues via direct() when a page read returns a short non-EOF chunk', async () => {
+  const BASE = 0x100000000n;
+  const mem = new Uint8Array(0x20000);
+  const putU64 = (va, val) => writeU64(mem, Number(va - BASE), val);
+  const putU32 = (va, val) => writeU32(mem, Number(va - BASE), val);
+  const putStr = (va, text) => writeCStr(mem, Number(va - BASE), text);
+
+  const cls0 = BASE + 0x1000n;
+  const ro0 = BASE + 0x10100n;
+  const name0 = BASE + 0x10200n; // inside page 0x100010000, but mock reader caps page reads at 0x208 bytes
+  putU64(cls0 + 32n, ro0);
+  putU32(ro0 + 8n, 16);
+  putU64(ro0 + 24n, name0);
+  putStr(name0, 'ShortPageChunkClass');
+
+  const listAddr = BASE + 0x2000n;
+  putU64(listAddr, cls0);
+
+  // Mock reader: full page read at 0x100010000 returns only 0x208 bytes (truncating name0 mid-string),
+  // while subsequent reads at exact cursor return remaining bytes (non-EOF).
+  const read = async (addr, len) => {
+    const start = Number(addr - BASE);
+    if (start < 0 || start >= mem.length) return null;
+    const cap = (addr === BASE + 0x10000n && len >= 0x10000) ? 0x208 : len;
+    const end = Math.min(mem.length, start + Math.min(len, cap));
+    return mem.subarray(start, end);
+  };
+
+  const model = await buildObjcModel(read, { vmAddr: listAddr, size: 8n }, null, BASE);
+  assert.deepEqual(model.classes.map((c) => c.name), ['ShortPageChunkClass']);
+  assert.equal(model.completeness.complete, true);
+});
+
+test('direct() fails closed on MAX_DIRECT_CHUNKS exhaustion instead of mistaking it for true EOF', async () => {
+  const BASE = 0x100000000n;
+  const mem = new Uint8Array(0x20000);
+  // 150 class pointers = 1200 bytes > MAX_DIRECT_CHUNKS (1024) when reader yields 1 byte per chunk
+  const listAddr = BASE + 0x10000n;
+  const listSize = 1200n;
+
+  const read = async (addr, len) => {
+    const start = Number(addr - BASE);
+    if (start < 0 || start >= mem.length) return null;
+    return mem.subarray(start, start + 1);
+  };
+
+  const model = await buildObjcModel(read, { vmAddr: listAddr, size: listSize }, null, BASE);
+  assert.equal(model.classes.length, 0);
+  assert.equal(model.completeness.complete, false);
+});
