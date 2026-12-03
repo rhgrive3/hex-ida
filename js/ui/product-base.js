@@ -87,7 +87,7 @@ export function getCallersForApp(app, targetAddr, maxCallers = 256) {
   };
 
   try {
-    const progCallers = app?.program?.callersOf?.(va, maxCallers);
+    const progCallers = typeof app?.program?.indirectCallersOf === 'function' ? app.program.indirectCallersOf(va, maxCallers) : app?.program?.callersOf?.(va, maxCallers);
     if (progCallers && typeof progCallers[Symbol.iterator] === 'function') {
       for (const c of progCallers) {
         addCaller(c);
@@ -4109,7 +4109,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       shell.append(origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, {})), graphLegend('call'));
 
       const listsGrid = h('div', 'ui-card-grid');
-      const callers = typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, 50) || []) : [];
+      const callers = typeof app.program.indirectCallersOf === 'function' ? (app.program.indirectCallersOf(addr, 50) || []) : (typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, 50) || []) : []);
       const fnInfo = app.symbols?.functionAt?.(addr) || null;
       const callees = typeof app.program.calleesOf === 'function'
         ? (app.program.calleesOf(fnInfo?.start ?? addr, fnInfo?.end ?? null, 50) || [])
