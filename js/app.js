@@ -1651,7 +1651,7 @@ export class App {
         }
       }
       if (epoch !== this.backend.gen) return null;
-      const out = table.toArray();
+      const out = /** @type {any} */ (table.toArray());
       out.complete = res.complete;
       out.truncated = res.truncated;
       out.truncationReason = res.truncationReason;
