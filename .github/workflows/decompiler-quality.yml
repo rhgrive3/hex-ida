@@ -79,6 +79,8 @@ jobs:
         id: baseline
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           mkdir -p reports/wo1-quality/baseline
           PREV_RUN_ID="$(gh run list \
@@ -102,17 +104,30 @@ jobs:
               fi
             fi
           fi
-          echo "No prior main baseline artifact found; establishing baseline."
-          echo "has_baseline=false" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "::error::G-RECOMPILE fail-closed: failed to fetch prior main baseline artifact on pull_request event."
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || { [ "$EVENT_NAME" = "push" ] && [ "$REF_NAME" = "main" ]; }; then
+            echo "No prior main baseline artifact found; explicitly bootstrapping baseline for ${EVENT_NAME} (${REF_NAME})."
+            echo "has_baseline=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error::G-RECOMPILE fail-closed: baseline artifact unavailable for event ${EVENT_NAME}."
+          exit 1
 
       - name: Run native decompiler and clang quality measurement (G-RECOMPILE)
         env:
           TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           mkdir -p reports/wo1-quality
           COMPARE_ARGS=()
           if [ "${{ steps.baseline.outputs.has_baseline }}" = "true" ]; then
             COMPARE_ARGS=(--compare reports/wo1-quality/baseline/decompiler-quality-report.json)
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "::error::G-RECOMPILE fail-closed: refusing uncompared PASS on pull_request event."
+            exit 1
           fi
           node tools/decompiler/quality/measure.mjs \
             --corpus tools/decompiler/corpus/corpus-v1.json \

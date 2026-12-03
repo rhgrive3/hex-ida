@@ -94,7 +94,7 @@ export function extractElfFunctions(buf, sourceLabel) {
   const eShoff = Number(dv.getBigUint64(40, true));
   const eShentsize = dv.getUint16(58, true);
   const eShnum = dv.getUint16(60, true);
-  if (!eShoff || !eShnum || eShoff + eShentsize * eShnum > buf.length) return [];
+  if (!eShoff || !eShnum || eShentsize < 64 || eShoff + eShentsize * eShnum > buf.length) return [];
 
   const sections = [];
   for (let i = 0; i < eShnum; i++) {
@@ -125,6 +125,7 @@ export function extractElfFunctions(buf, sourceLabel) {
   for (const sec of sections) {
     if (sec.type !== 2 && sec.type !== 11) continue; // SHT_SYMTAB or SHT_DYNSYM
     const entsize = sec.entsize || 24;
+    if (entsize < 24) continue;
     const strSec = sections[sec.link];
     const count = Math.floor(sec.size / entsize);
     for (let i = 0; i < count; i++) {
@@ -150,7 +151,7 @@ export function extractElfFunctions(buf, sourceLabel) {
       const foff = targetSec.offset + rel;
       if (foff < 0 || foff + stSize > buf.length) continue;
 
-      const key = `${stValue.toString(16)}:${wordCount}`;
+      const key = stValue.toString(16);
       if (seen.has(key)) continue;
       seen.add(key);
 
@@ -183,7 +184,9 @@ export function extractMachoFunctions(buf, sourceLabel) {
   const magic0 = dv.getUint32(0, false);
   // Handle Fat Mach-O (big-endian 0xcafebabe)
   if (magic0 === 0xcafebabe) {
+    if (buf.length < 8) return [];
     const nfat = dv.getUint32(4, false);
+    if (nfat === 0 || 8 + nfat * 20 > buf.length) return [];
     let found = false;
     for (let i = 0; i < nfat; i++) {
       const off = 8 + i * 20;
@@ -196,8 +199,10 @@ export function extractMachoFunctions(buf, sourceLabel) {
       }
     }
     if (!found) return [];
+    if (sliceSize < 32 || sliceOff + sliceSize > buf.length) return [];
   }
-  const sub = sliceOff === 0 ? buf : buf.subarray(sliceOff, sliceOff + sliceSize);
+  const sub = (sliceOff === 0 && sliceSize === buf.length) ? buf : buf.subarray(sliceOff, sliceOff + sliceSize);
+  if (sub.length < 32) return [];
   const sdv = new DataView(sub.buffer, sub.byteOffset, sub.byteLength);
   if (sdv.getUint32(0, true) !== 0xfeedfacf) return []; // MH_MAGIC_64
   if (sdv.getUint32(4, true) !== 0x0100000c) return []; // CPU_TYPE_ARM64
