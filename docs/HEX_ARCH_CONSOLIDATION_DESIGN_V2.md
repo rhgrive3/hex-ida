@@ -231,7 +231,8 @@ v1 の手順 1〜8 に次を加える / 変える。
 - **P6-1 経路反転**: ARM64 は全語数でまず `decompile_arm64_ir_v2`。失敗したら general。`loss_flags` に `IR_FALLBACK` と W5 の段 id。v1 の「`arm64_ir_pipeline` を核に」は「`decompile_arm64_ir_v2` を核に」と読み替える。
 - **P6-2 出所マーカー**: W3-6 の `emitter_id` を JS が読み、`idaStyleLines` / `formatCleanViewLines` を飛ばす。
 - **P6-5（変更）古い IR パイプラインの退役**: `try_emit_arm64_ir_pipeline`、専用デコーダ（`arm64_ir_pipeline.cpp:92-147`）、古い SSA / `infer_ssa_types`、二重の SSA 構築（`:4335-4345`）を消す。`test_decomp_session_native.cpp` と golden の tier 13 は IR v2 に付け替え（G3）。
-- **P6-6（追加）JS のフォールバック**: `hex-engine-bridge.js` の `noteFallback('decompile', …)` で JS 側の出力に落ちる経路は、`HEX_COMPLETION_GOAL.md` §1.4（JS フォールバック前提を持たない）と合わせて、構造化理由コード付きの fail-closed にする。ARM64 IR v2 経路だけが対象。x86_64 は変えない。
+- **P6-6（追加）JS のフォールバック（2026-12-03 決定: A）**: ARM64 では、WASM が結果を出せないときに JS のデコンパイラ（`js/decompile.js` の `baseDecompile`）へ切り替えない。代わりに `status: 'unsupported'`、`reason: '<理由コード>'`（例: `wasm_unavailable`、`missing_arm64_words`、`too_large`、`engine_unsupported`）、`engine: 'wasm'` を持つ結果を返し、UI はその理由を表示する。ブラウザ版とユーザースクリプト版の両方に同じ規則を当てる（ユーザースクリプトも `hex_engine.wasm` を同梱して、本体と Worker に渡している: `js/userscript/protected-workers.js:40-46`）。x86_64 は今回は変えない。
+  - 先に満たす条件（これを満たす前に JS フォールバックを外さない）: (1) エンジンの読み込み前に呼ばれたときは `unsupported` にせず、読み込みを待つ（または `reason: 'engine_loading'` で再試行できる形にする）。(2) W6 の実バイナリコーパスで、ARM64 の `decompile_result:js` の割合を測り、台帳に書く。(3) `HEX_ENGINE=js` は開発用の明示的な切り替えとしてだけ残し、本番の既定の経路からは JS デコンパイラに届かないことをテストで固定する。
 - **P6-8（追加）**: D7 のとおり分類器 export と必須の WASM 比較。
 - それ以外（経路反転と削除を別 PR、x86_64 と JS_PARITY のテストを変えない、生成物は親だけ）は v1 のまま。
 

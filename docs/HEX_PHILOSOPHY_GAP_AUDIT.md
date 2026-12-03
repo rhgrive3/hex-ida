@@ -10,6 +10,7 @@ Base: branch `ccr-e941caf3-t2yv1z`（main `6ab8cfd` を含む）
 - 文書: `HEX_MASTER_ARCHITECTURE.md:34`（不変条件 12）は「WASM が主、JS フォールバックは記録つきで可」。`HEX_COMPLETION_GOAL.md:16`（§1.4）は「WASM が唯一の正規エンジン、JS フォールバック前提を持たない」。正しいのはどちらか、決まっていない。
 - コード: `js/decompile.js:675-700` は、WASM が `null` を返すと（未対応、8192 語超、trap など）JS の完全なデコンパイラ `baseDecompile` に切り替える。記録は `recordFallback('decompile_result:js')` のカウンタだけ。WASM の結果には `wasmAccelerated: true` が付くが、JS の結果には「どのエンジンが出したか」を示すフィールドが無い。
 - 影響: 同じ関数でも、大きさや対応状況によって別のエンジンが出力する。不変条件 1（One semantic truth）に反する。
+- **決定（2026-12-03）: A。** ARM64 は WASM だけ。詳細は設計 v2 の P6-6。
 - 直し方: 文書の方針を 1 つに決める（推奨: COMPLETION_GOAL 側。ARM64 は WASM だけ、失敗は理由コードつきの `partial` / `unsupported`）。結果に `engine` フィールドを必ず付ける。設計 v2 の P6-6 をこの決定に合わせる。
 
 ### B. WASM の後で、JS がテキストから型を推測している
@@ -53,7 +54,7 @@ Base: branch `ccr-e941caf3-t2yv1z`（main `6ab8cfd` を含む）
 
 ## 3. 優先順位の提案
 
-1. **A の方針決定**（文書 1 行で済む。ほかのすべての前提になる）。
+1. **A の方針決定** — 済み（A を採用）。
 2. **B と E** を設計 v2 に組み込む。B は W3 / P6-2 で、E は W4 と並べて新しいステップにする。
 3. **C と D** は、ラチェットを入れてから少しずつ直す。
 4. **F** は A の結論しだい（JS フォールバックを消すなら、F は自然になくなる）。
