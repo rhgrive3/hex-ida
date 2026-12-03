@@ -18854,6 +18854,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ux-lang-class-details.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ux-review-52-ios-arm64-signatures.test.mjs",
       "runner": "node-test",
       "lane": "nightly",

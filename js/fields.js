@@ -37,6 +37,22 @@ export function plainFieldName(name) {
   return String(name || '').replace(/^_+/, '');
 }
 
+/** 同一クラス内で plainFieldName が衝突する ivar を判別し、衝突時は元の名前を保持する。 */
+export function ivarDisplayName(ivars, iv) {
+  const raw = String(iv?.name || '');
+  const plain = plainFieldName(raw);
+  if (!plain) return raw;
+  if (!Array.isArray(ivars) || ivars.length < 2) return plain;
+  let count = 0;
+  for (const item of ivars) {
+    if (plainFieldName(item?.name) === plain) {
+      count++;
+      if (count > 1) return raw || plain;
+    }
+  }
+  return plain;
+}
+
 function normalizeAddressKey(value) {
   if (value == null) return null;
   if (typeof value === 'bigint') return value.toString();
@@ -184,6 +200,7 @@ export class FieldIndex {
         byOffset,
         methods: c.methods || [],
         classMethods: c.classMethods || [],
+        protocols: Array.isArray(c.protocols) ? c.protocols : [],
         addr: c.addr,
       };
       this.classes.set(c.name, entry);

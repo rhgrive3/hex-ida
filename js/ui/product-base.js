@@ -20,7 +20,7 @@ import {
 } from '../tools.js';
 import { findGlobals, importList } from '../linkage.js';
 import { inlinePatchAddress } from './inline-patch-entry.js';
-import { findCxxClasses } from '../rtti.js';
+import { findCxxClasses, demangleSwiftObjcBridgeName } from '../rtti.js';
 import { compileGoal } from '../goalc.js';
 import { decompile, decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
@@ -1489,6 +1489,17 @@ function getClassEntities(app) {
   const items = [];
   const seen = new Set();
 
+  const swiftNameSet = new Set();
+  const swiftBridgeByName = new Map();
+  if (Array.isArray(swiftTypes)) {
+    for (const t of swiftTypes) {
+      const qn = t?.qualifiedName || t?.fullName || (t?.moduleName && t?.name ? `${t.moduleName}.${t.name}` : null);
+      if (qn) swiftNameSet.add(qn);
+      if (t?.name) swiftNameSet.add(t.name);
+      if (t?.typeName) swiftNameSet.add(t.typeName);
+    }
+  }
+
   if (classes) {
     const entries = (classes instanceof Map)
       ? classes.entries()
@@ -1496,19 +1507,31 @@ function getClassEntities(app) {
         ? classes.map((c) => [c.name, c])
         : Object.entries(classes);
     for (const [name, info] of entries) {
-      if (!name || seen.has('objc:' + name)) continue;
-      seen.add('objc:' + name);
+      if (!name) continue;
+      const strName = String(name);
+      const swiftBridge = demangleSwiftObjcBridgeName(strName);
+      if (swiftBridge && (swiftNameSet.has(swiftBridge) || swiftNameSet.has(swiftBridge.split('.').at(-1)))) {
+        swiftBridgeByName.set(swiftBridge, { rawName: strName, info });
+        swiftBridgeByName.set(swiftBridge.split('.').at(-1), { rawName: strName, info });
+        continue;
+      }
+      const keyPrefix = swiftBridge ? 'swift:' : 'objc:';
+      if (seen.has(keyPrefix + strName)) continue;
+      seen.add(keyPrefix + strName);
       const methods = (info?.methods?.length || info?.methodList?.length || 0);
       const ivars = (info?.ivars?.length || 0);
       const superName = info?.superName || info?.superclass || '';
-      const metaParts = [text('Objective-C クラス', 'Objective-C Class')];
+      const metaParts = [swiftBridge
+        ? text('Swift クラス (ObjCブリッジ)', 'Swift Class (ObjC Bridge)')
+        : text('Objective-C クラス', 'Objective-C Class')];
+      if (swiftBridge && swiftBridge !== strName) metaParts.push(swiftBridge);
       if (methods) metaParts.push(text(`${methods} メソッド`, `${methods} methods`));
       if (ivars) metaParts.push(text(`${ivars} フィールド`, `${ivars} fields`));
       if (superName) metaParts.push(text(`${superName} を継承`, `extends ${superName}`));
       items.push({
-        name: String(name),
-        normalizedName: String(name).toLowerCase(),
-        kind: 'objc',
+        name: strName,
+        normalizedName: (swiftBridge ? `${strName} ${swiftBridge}` : strName).toLowerCase(),
+        kind: swiftBridge ? 'swift' : 'objc',
         methods,
         ivars,
         superName,
@@ -1520,19 +1543,28 @@ function getClassEntities(app) {
 
   if (Array.isArray(swiftTypes)) {
     for (const t of swiftTypes) {
-      const name = t?.name || t?.typeName;
+      const name = t?.qualifiedName || t?.fullName || (t?.moduleName && t?.name ? `${t.moduleName}.${t.name}` : (t?.name || t?.typeName));
       if (!name || seen.has('swift:' + name)) continue;
       seen.add('swift:' + name);
-      const kindLabel = t.kind === 'struct' ? text('Swift 構造体', 'Swift Struct') : t.kind === 'enum' ? text('Swift 列挙型', 'Swift Enum') : text('Swift クラス', 'Swift Class');
-      const fields = t.fields?.length || 0;
+      const bridge = swiftBridgeByName.get(name) || (t?.name ? swiftBridgeByName.get(t.name) : null);
+      const kindLabel = t.kind === 'struct'
+        ? text('Swift 構造体', 'Swift Struct')
+        : t.kind === 'enum'
+          ? text('Swift 列挙型', 'Swift Enum')
+          : (bridge ? text('Swift クラス (ObjCブリッジ)', 'Swift Class (ObjC Bridge)') : text('Swift クラス', 'Swift Class'));
+      const fields = t.fields?.length || bridge?.info?.ivars?.length || 0;
+      const methods = t.vtable?.length || t.methods?.length || bridge?.info?.methods?.length || 0;
       const metaParts = [kindLabel];
+      if (methods) metaParts.push(text(`${methods} メソッド`, `${methods} methods`));
       if (fields) metaParts.push(text(`${fields} フィールド`, `${fields} fields`));
       items.push({
         name: String(name),
         normalizedName: String(name).toLowerCase(),
         kind: 'swift',
+        methods,
+        ivars: fields,
         meta: metaParts.join(' · '),
-        addr: t?.addr ?? t?.address ?? null,
+        addr: t?.address ?? t?.addr ?? bridge?.info?.addr ?? null,
       });
     }
   }
@@ -1544,12 +1576,13 @@ function getClassEntities(app) {
       seen.add('cxx:' + name);
       const metaParts = [text('C++ クラス (RTTI/vtable)', 'C++ Class (RTTI/vtable)')];
       if (c.vtable != null) metaParts.push('vtable ' + addressText(c.vtable));
+      else if (c.typeinfo != null) metaParts.push('typeinfo ' + addressText(c.typeinfo));
       items.push({
         name: String(name),
         normalizedName: String(name).toLowerCase(),
         kind: 'cxx',
         meta: metaParts.join(' · '),
-        addr: c.vtable ?? c.typeinfo ?? null,
+        addr: c.vtable ?? c.typeinfo ?? c.typeName ?? null,
       });
     }
   }
