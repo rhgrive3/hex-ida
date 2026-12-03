@@ -44,6 +44,7 @@ import { vendorsOf, vendorOf, vendorConflicts } from './vendors.js';
 import { evidenceFor as shapeEvidenceFor, byGoal as shapesByGoal } from './shapes.js';
 import { describePurpose, changeAt } from './purpose.js';
 import { collectCxxRttiGoalSeeds } from './analysis/cxx/rtti-goal-seeder.js';
+import { expandVaLocalityCoreFunctions } from './analysis/va-locality-expander.js';
 
 const STRINGS_BY_FN_CACHE = new WeakMap();
 function getCachedStringsByFunction(program, strings) {
@@ -1360,6 +1361,33 @@ export async function pinpointFunction(opts) {
       }
       candidates.push(cand);
       candByKey.set(key, cand);
+    }
+  }
+
+  // Expand stripped core functions in the same linked-library VA neighborhood when
+  // matching candidates are thin named wrappers (e.g. ObjC/C API shims).
+  if (o.program && o.symbols) {
+    const wrapperAnchors = candidates
+      .filter((c) => c.name && c.evidence.some((e) => e.code === 'fn-name-exact' || e.code === 'fn-name-match' || e.code === 'fn-owner-class' || e.code === 'fn-selector'))
+      .slice(0, 3);
+    if (wrapperAnchors.length > 0) {
+      const localCores = expandVaLocalityCoreFunctions(wrapperAnchors, {
+        program: o.program,
+        symbols: o.symbols,
+        excludeKeys: new Set(candByKey.keys()),
+        maxOut: 4,
+      });
+      for (const lc of localCores) {
+        const key = lc.addr.toString();
+        if (candByKey.has(key)) continue;
+        const cand = buildFunctionCandidate({ addr: lc.addr, name: null, reasons: [], strings: [] }, goal, o);
+        const strength = Math.max(0.25, Math.min(0.92, lc.score / (lc.score + 40)));
+        cand.evidence.push(evidence('fn-va-locality-core', strength, {
+          anchor: lc.anchorAddr, anchorName: lc.anchorName, distKb: Math.round(lc.distKb), size: lc.size, callees: lc.callees, via: lc.via,
+        }));
+        candidates.push(cand);
+        candByKey.set(key, cand);
+      }
     }
   }
 
