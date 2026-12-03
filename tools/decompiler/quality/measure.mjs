@@ -215,7 +215,13 @@ export function measureGoldenManifest({ repoRoot = DEFAULT_ROOT, runClang = fals
   const perFunction = [];
 
   for (const fn of entries) {
-    const code = fn.expected_c || fn.c || fn.output || '';
+    let code = fn.expected_c || fn.c || fn.output || '';
+    if (!code && fn.id) {
+      const cPath = path.join(repoRoot, 'tests/fixtures/decomp-golden/outputs', `${fn.id}.c`);
+      const cPathAlt = path.join(repoRoot, 'tests/fixtures/decomp-golden', `${fn.id}.c`);
+      if (fs.existsSync(cPath)) code = fs.readFileSync(cPath, 'utf8');
+      else if (fs.existsSync(cPathAlt)) code = fs.readFileSync(cPathAlt, 'utf8');
+    }
     const m = analyzeDecompiledC(code, { runClang });
     totalBytes += m.bytes;
     totalLines += m.lines;

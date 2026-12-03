@@ -2,7 +2,7 @@
 /**
  * WO-1 G-JSDECOMP Gate (§4.4 / Roadmap D-5): Freeze js/decompiler/ line count.
  *
- * Counts total lines across js/decompiler/**/*.js and fails if the total
+ * Counts total lines across js/decompiler/ and fails if the total
  * exceeds tools/validation/js-decompiler-lines-baseline.json.
  */
 import fs from 'node:fs';
