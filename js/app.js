@@ -1218,6 +1218,7 @@ export class App {
       this.swiftModel = null;
       this.swiftRuntime = null;
       this.swiftBusy = null;
+      this.swiftBusyState = null;
       this.swiftBusyAbort = null;
       this.swiftBusyEpoch = -1;
       this.recognitionBusy?.controller?.abort('recognition-reset');
@@ -1407,62 +1408,9 @@ export class App {
       if(epoch!==this.backend.gen)return null;
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
       this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
-      const allRegions = this.store.get('regions') || [];
-      const hasObjc = allRegions.some((r) => r.section === '__objc_classlist' || r.section === '__objc_catlist');
-      if (hasObjc && this.symbols?.funcs?.length > 0) {
-        try {
-          const file = this.store.get('file');
-          if (file && Number(file.size) > 0 && (typeof file.slice === 'function' || file instanceof Uint8Array || typeof file.read === 'function')) {
-            const { resolveStrippedObjcMethodsFromReader } = await import('./analysis/apple/objc-method-resolver.js');
-            const reader = RangeReader.fromAny(file);
-            try {
-              const sl = this.currentSlice?.() || null;
-              const textRegion = allRegions.find((r) => r.section === '__text' && r.size > 0n) || allRegions.find((r) => r.exec && r.size > 0n) || null;
-              const imageBase = sl?.info?.textVM != null ? BigInt(sl.info.textVM) : (textRegion ? (BigInt(textRegion.vmAddr) & ~0xfffn) : 0x100000000n);
-              const sections = allRegions.map((r) => ({
-                name: r.section || r.name || '',
-                segname: r.segment || '',
-                addr: BigInt(r.vmAddr ?? 0n),
-                size: BigInt(r.size ?? 0n),
-                offset: Number(r.fileOffset ?? 0),
-                exec: !!r.exec,
-                zerofill: !!r.zerofill,
-              }));
-              const execRegs = allRegions.filter((r) => r.exec && r.size > 0n);
-              const textLo = execRegs.length ? execRegs.reduce((m, r) => (BigInt(r.vmAddr) < m ? BigInt(r.vmAddr) : m), BigInt(execRegs[0].vmAddr)) : 0n;
-              const textHi = execRegs.length ? execRegs.reduce((m, r) => { const e = BigInt(r.vmAddr) + BigInt(r.size); return e > m ? e : m; }, 0n) : 0n;
-              const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
-              const objc = await resolveStrippedObjcMethodsFromReader({ reader, sections, imageBase, textLo, textHi, pointerFormat, stripPac: true });
-              const objcNames = [];
-              if (objc?.methodsByIMP?.size) {
-                for (const [imp, info] of objc.methodsByIMP) {
-                  if (!info?.className || !info?.selector) continue;
-                  const prefix = info.classMethod ? '+' : '-';
-                  objcNames.push({ addr: imp, name: info.categoryName ? `${prefix}[${info.className}(${info.categoryName}) ${info.selector}]` : `${prefix}[${info.className} ${info.selector}]` });
-                }
-              }
-              if (objcNames.length) {
-                this.symbols.addNames(objcNames, { source: 'objc-metadata', confidence: 1, confirmed: true });
-                this.symbols.addFunctions(objcNames.map((x) => x.addr), { source: 'objc-metadata', confidence: 1, confirmed: true });
-                this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
-              }
-            } finally {
-              reader.clear();
-            }
-          }
-        } catch (err) {
-          recordFallback('objc_method_recovery:error');
-        }
-      }
-      const hasSwift = allRegions.some((r) => /^__swift5_/.test(r.section || ''));
-      if (hasSwift && this.symbols?.funcs?.length > 0 && !this.swiftModel) {
-        try {
-          await this.ensureSwift();
-          this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
-        } catch (err) {
-          recordFallback('swift_metadata_recovery:error');
-        }
-      }
+      await this.recoverRangeAppleMetadata();
+      if (epoch !== this.backend.gen) return null;
+      this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
       if(this.symbols?.funcs?.length>0){
         const fmt=String(this.store.get('fileInfo')?.formatId||this.store.get('fileInfo')?.format||'').toLowerCase();
         const arch=String(this.store.get('architecture')||this.currentSlice?.()?.capability?.architecture||'').toLowerCase();
@@ -3656,6 +3604,77 @@ export class App {
    *
    * 裏で走らせて、できたところで画面を差し替える。失敗しても表示は続く。
    */
+  // Shared and legacy program producers use the same bounded Apple metadata path.
+  async recoverRangeAppleMetadata({ signal = null, budget = null, priority = 'user-visible' } = {}) {
+    const epoch = this.backend.gen;
+    const backend = this.backend;
+    const capturedFile = this.store.get('file');
+    const slice = this.store.get('sliceIndex');
+    const capturedSymbols = this.symbols;
+    const isCurrent = () => !signal?.aborted && this.backend === backend && backend.gen === epoch
+      && this.store.get('file') === capturedFile && this.store.get('sliceIndex') === slice && this.symbols === capturedSymbols;
+    if (!isCurrent()) return;
+    const allRegions = this.store.get('regions') || [];
+    const hasObjc = allRegions.some((r) => r.section === '__objc_classlist' || r.section === '__objc_catlist');
+    if (hasObjc && capturedSymbols?.funcs?.length > 0 && !this.patches?.size) {
+      try {
+        const file = capturedFile;
+        if (file && Number(file.size) > 0 && (typeof file.slice === 'function' || file instanceof Uint8Array || typeof file.read === 'function')) {
+          const { resolveStrippedObjcMethodsFromReader } = await import('./analysis/apple/objc-method-resolver.js');
+          if (!isCurrent()) return;
+          const reader = RangeReader.fromAny(file);
+          try {
+            const sl = this.currentSlice?.() || null;
+            const textRegion = allRegions.find((r) => r.section === '__text' && r.size > 0n) || allRegions.find((r) => r.exec && r.size > 0n) || null;
+            const imageBase = sl?.info?.textVM != null ? BigInt(sl.info.textVM) : (textRegion ? (BigInt(textRegion.vmAddr) & ~0xfffn) : 0x100000000n);
+            const sections = allRegions.map((r) => ({
+              name: r.section || r.name || '',
+              segname: r.segment || '',
+              addr: BigInt(r.vmAddr ?? 0n),
+              size: BigInt(r.size ?? 0n),
+              offset: r.fileOffset,
+              fileSize: r.fileSize ?? r.size,
+              exec: !!r.exec,
+              zerofill: !!r.zerofill,
+            }));
+            const execRegs = allRegions.filter((r) => r.exec && r.size > 0n);
+            const textLo = execRegs.length ? execRegs.reduce((m, r) => (BigInt(r.vmAddr) < m ? BigInt(r.vmAddr) : m), BigInt(execRegs[0].vmAddr)) : 0n;
+            const textHi = execRegs.length ? execRegs.reduce((m, r) => { const e = BigInt(r.vmAddr) + BigInt(r.size); return e > m ? e : m; }, 0n) : 0n;
+            const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
+            const objc = await resolveStrippedObjcMethodsFromReader({ reader, sections, imageBase, textLo, textHi, pointerFormat, stripPac: true, signal, budget });
+            if (!isCurrent() || this.patches?.size) return;
+            const objcNames = [];
+            if (objc?.methodsByIMP?.size) {
+              for (const [imp, info] of objc.methodsByIMP) {
+                if (!info?.className || !info?.selector) continue;
+                const prefix = info.classMethod ? '+' : '-';
+                objcNames.push({ addr: imp, name: info.categoryName ? `${prefix}[${info.className}(${info.categoryName}) ${info.selector}]` : `${prefix}[${info.className} ${info.selector}]` });
+              }
+            }
+            if (objcNames.length) {
+              capturedSymbols.addNames(objcNames, { source: 'objc-metadata', confidence: 1, confirmed: true });
+              capturedSymbols.addFunctions(objcNames.map((x) => x.addr), { source: 'objc-metadata', confidence: 1, confirmed: true });
+            }
+          } finally {
+            reader.clear();
+          }
+        }
+      } catch (err) {
+        if (signal?.aborted || !isCurrent()) throw appProducerAbortError(signal, 'stale Objective-C metadata');
+        recordFallback('objc_method_recovery:error');
+      }
+    }
+    if (!isCurrent()) return;
+    if (allRegions.some(r => /^__swift5_/.test(r.section || '')) && capturedSymbols?.funcs?.length > 0 && !this.swiftModel) {
+      try {
+        await this.ensureSwift({ signal, budget, priority });
+      } catch (error) {
+        if (signal?.aborted || !isCurrent()) throw error;
+        recordFallback('swift_metadata_recovery:error');
+      }
+    }
+  }
+
   async ensureObjcIndex(options = {}) {
     return this.ensureObjc(this.store?.get?.('sliceIndex'), options);
   }
@@ -3664,7 +3683,7 @@ export class App {
     const opts = options && typeof options === 'object' ? options : {};
     const epoch = this.backend.gen;
     if (this.objcModel && this.objcRuntime) return this.fields;
-    if (this.objcBusy && this.objcBusyEpoch === epoch && this.objcBusyState) return waitForAppProducer(this.objcBusyState, opts.signal ?? null);
+    if (this.objcBusy && this.objcBusyEpoch === epoch && this.objcBusyState && !this.objcBusyState.controller.signal.aborted) return waitForAppProducer(this.objcBusyState, opts.signal ?? null);
     const regions = this.store.get('regions') || [];
     const list = regions.find((r) => r.section === '__objc_classlist' && r.size > 0n) || null;
     const protocolList = regions.find((r) => r.section === '__objc_protolist' && r.size > 0n) || null;
@@ -3747,7 +3766,7 @@ export class App {
       finally {
         producerController.signal.removeEventListener('abort', onProducerAbort);
         activeRequests.clear();
-        if (this.objcBusyEpoch === epoch) { this.objcBusy=null; this.objcBusyEpoch=-1; this.objcBusyState=null; }
+        if (this.objcBusyState === producerState) { this.objcBusy=null; this.objcBusyEpoch=-1; this.objcBusyState=null; }
       }
       return epoch === this.backend.gen ? this.fields : EMPTY_FIELDS;
     })();
@@ -3762,15 +3781,19 @@ export class App {
     if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
     const epoch = this.backend.gen;
     if (this.swiftModel && this.swiftRuntime) return this.swiftModel;
-    if (this.swiftBusy && this.swiftBusyEpoch === epoch && this.swiftBusyState) return waitForAppProducer(this.swiftBusyState, opts.signal ?? null);
+    if (this.swiftBusy && this.swiftBusyEpoch === epoch && this.swiftBusyState && !this.swiftBusyState.controller.signal.aborted) return waitForAppProducer(this.swiftBusyState, opts.signal ?? null);
     const regions = this.store.get('regions') || [];
     if (!regions.some((r) => /^__swift5_/.test(r.section || ''))) return null;
     const slice = this.store.get('sliceIndex');
+    const capturedFile = this.store.get('file');
+    const capturedBackend = this.backend;
     this.swiftBusyAbort?.abort('swift-slice-superseded');
     const controller = new AbortController();
     const producerState = { controller, waiters:0, settled:false, promise:null };
     this.swiftBusyAbort = controller;
     this.swiftBusyEpoch = epoch;
+    const isCurrent = () => !controller.signal.aborted && this.backend === capturedBackend
+      && capturedBackend.gen === epoch && this.store.get('sliceIndex') === slice && this.store.get('file') === capturedFile;
     producerState.promise = (async () => {
       let localReader = null;
       let ownsLocalReader = false;
@@ -3803,7 +3826,7 @@ export class App {
           }
         }
         const read = async (addr, len) => {
-          if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
+          if (!isCurrent()) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
           if (localReader && localRegions.length > 0 && !this.patches?.size && addr != null && typeof addr !== 'boolean' && !(typeof addr === 'string' && !addr.trim())) {
             try {
               const at = BigInt(addr);
@@ -3816,7 +3839,9 @@ export class App {
                     if (at + wantBig <= r.vmEnd) {
                       const off = Number(r.fileOffset + (at - r.vmAddr));
                       if (Number.isSafeInteger(off) && off >= 0 && off + want <= localReader.size) {
-                        return await localReader.read(off, want, { signal: controller.signal });
+                        const bytes = await localReader.read(off, want, { signal: controller.signal, budget: opts.budget });
+                        if (!isCurrent()) throw appProducerAbortError(controller.signal, 'stale Swift metadata read');
+                        return bytes;
                       }
                     }
                     break;
@@ -3824,7 +3849,7 @@ export class App {
                 }
               }
             } catch (error) {
-              if (controller.signal.aborted || error?.name === 'AbortError' || error?.reason === 'aborted') throw error;
+              if (!isCurrent() || error?.name === 'AbortError' || error?.reason === 'aborted' || error?.reason === 'budget-exhausted') throw error;
               /* fall back to backend.readAt */
             }
           }
@@ -3833,7 +3858,7 @@ export class App {
           controller.signal.addEventListener('abort', onAbort, { once:true });
           try {
             const r = await request;
-            if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
+            if (!isCurrent()) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
             return r && r.found ? r.bytes : null;
           } catch (error) {
             if (controller.signal.aborted || error?.name === 'AbortError') throw error;
@@ -3852,8 +3877,7 @@ export class App {
           execRanges:this.executableRegions(),
         });
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { /* best effort */ } }
-        if (controller.signal.aborted || epoch !== this.backend.gen || this.store.get('sliceIndex') !== slice) return null;
-        this.swiftModel = model; this.swiftRuntime = buildSwiftRuntimeIndex(model);
+        if (!isCurrent()) return null;
         const exec = this.executableRegions();
         let names = [];
         try {
@@ -3868,6 +3892,8 @@ export class App {
         } catch {
           names = [];
         }
+        if (!isCurrent()) return null;
+        this.swiftModel = model; this.swiftRuntime = buildSwiftRuntimeIndex(model);
         if (names.length) {
           if (!this.symbols || this.symbols === EMPTY_INDEX) {
             this.symbols = new SymbolIndex({ regions: this.store.get('regions') || [] });
@@ -3885,7 +3911,7 @@ export class App {
       }
       finally {
         if (ownsLocalReader && localReader) localReader.clear();
-        if (this.swiftBusyEpoch === epoch) { this.swiftBusy = null; this.swiftBusyEpoch = -1; this.swiftBusyState = null; }
+        if (this.swiftBusyState === producerState) { this.swiftBusy = null; this.swiftBusyEpoch = -1; this.swiftBusyState = null; }
         if (this.swiftBusyAbort === controller) { this.swiftBusyAbort = null; }
       }
     })();
