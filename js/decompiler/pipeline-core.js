@@ -2227,26 +2227,6 @@ function buildValueRaw(v, state, flags = {}) {
       else if (d.sub === 'ror') out = expr.intrinsic('ror', [a, b], v.bits || 64, false, origin(d, v));
       else if (d.sub === 'smull' || d.sub === 'umull') {
         out = expr.binary(d.sub, a, b, v.bits || 64, d.sub === 'smull', origin(d, v));
-      } else if (!state.proofOnlyRewrites && !state.preserveInitialSpelling && !d.extra?.negate && (d.sub === 'add' || d.sub === 'sub') && b.kind === 'const') {
-        const bits = v.bits || 64;
-        const signed = signedFor(state, v);
-        const mask = (1n << BigInt(bits)) - 1n;
-        const bVal = BigInt(b.value) & mask;
-        if (a.kind === 'const') {
-          const aVal = BigInt(a.value) & mask;
-          const folded = (d.sub === 'add' ? aVal + bVal : aVal - bVal) & mask;
-          out = expr.constant(folded, bits, signed, origin(d, v));
-        } else if (a.kind === 'binary' && (a.op === 'add' || a.op === 'sub') && a.right?.kind === 'const' && (a.bits || 64) === bits) {
-          const c1 = BigInt(a.right.value) & mask;
-          const net = ((a.op === 'add' ? c1 : -c1) + (d.sub === 'add' ? bVal : -bVal)) & mask;
-          if (net === 0n) {
-            out = a.left;
-          } else {
-            out = expr.binary('add', a.left, expr.constant(net, bits, signed, b.source), bits, signed, origin(d, v));
-          }
-        } else {
-          out = expr.binary(d.sub, a, b, bits, signed, origin(d, v));
-        }
       } else out = expr.binary(d.sub, a, b, v.bits || 64, signedFor(state, v), origin(d, v));
       if (d.extra?.negate) out = expr.unary('neg', out, v.bits || 64, signedFor(state, v), origin(d, v));
       }
