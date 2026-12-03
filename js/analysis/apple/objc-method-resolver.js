@@ -1138,9 +1138,14 @@ export async function resolveStrippedObjcMethodsFromReader(opts = {}) {
         packed.set(slice, off);
       }
     } else {
+      // Keep the transient read allocation bounded even for a very large section.
+      const CHUNK = 2 * 1024 * 1024;
       for (const item of chosen) {
-        const slice = await reader.read(item.foff, item.clamped, { signal, budget });
-        packed.set(slice, item.packedOff);
+        for (let off = 0; off < item.clamped; off += CHUNK) {
+          const take = Math.min(CHUNK, item.clamped - off);
+          const slice = await reader.read(item.foff + off, take, { signal, budget });
+          packed.set(slice, item.packedOff + off);
+        }
       }
     }
 

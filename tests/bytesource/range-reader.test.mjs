@@ -377,3 +377,20 @@ test('RangeReader: prefetch does not use the allocating read path', async () => 
   assert.equal(reader.stats().cachedBytes, 32);
   assert.deepEqual(reader.view(1008, 16), new Uint8Array(16));
 });
+
+test('RangeReader: cache does not retain oversized backing buffers', async () => {
+  const backing = makePatternBytes(1024);
+  const reader = new RangeReader({ size: backing.length, readRaw: async (off, len) => backing.subarray(off, off + len) },
+    { pageSize: 16, maxCachedBytes: 32 });
+  const page = await reader.read(0, 16);
+  assert.deepEqual(page, backing.subarray(0, 16));
+  assert.equal(page.buffer.byteLength, 16);
+  assert.equal(reader.stats().cachedBytes, 16);
+});
+test('RangeReader: direct prefetch still honors cancellation and budget', async () => {
+  const reader = RangeReader.fromBytes(new Uint8Array(64));
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(reader.prefetch([{ offset: 0, length: 1 }], { signal: ac.signal }), { reason: 'aborted' });
+  await assert.rejects(reader.prefetch([{ offset: 0, length: 1 }], { budget: { spend: () => false } }), { reason: 'budget-exhausted' });
+});

@@ -378,8 +378,11 @@ export class RangeReader {
         }
         this._stats.bytesRead += bytes.byteLength;
         if (gen !== this._generation) throw new RangeReaderError('RangeReader was cleared during read', 'aborted');
-        this._storePage(pageIndex, bytes);
-        return bytes;
+        // A subarray can retain a much larger backing allocation than its
+        // visible byteLength. Cache only page-sized allocations.
+        const page = bytes.buffer.byteLength === bytes.byteLength ? bytes : new Uint8Array(bytes);
+        this._storePage(pageIndex, page);
+        return page;
       }, controller.signal).finally(() => {
         if (this._inflight.get(pageIndex) === created) {
           this._inflight.delete(pageIndex);
@@ -646,7 +649,15 @@ export class RangeReader {
         merged.push({ ...r });
       }
     }
-    if (this._directBytes) return;
+    if (this._directBytes) {
+      for (const r of merged) {
+        throwIfAborted(opts.signal);
+        spendBudget(opts.budget, 1);
+        this._stats.reads++;
+        this._stats.cacheHits++;
+      }
+      return;
+    }
     const generation = this._generation;
     // Prefetch populates pages only; never allocate an output buffer proportional
     // to the requested range or enqueue an unbounded number of page promises.
