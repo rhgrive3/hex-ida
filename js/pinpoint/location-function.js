@@ -999,7 +999,7 @@ export async function pinpointFunction(opts) {
     const hasStringRef = (c.strings || []).length > 0 || c.evidence.some((e) => e.code === 'fn-string-ref' || e.code === 'fn-string-exclusive');
 
     if (hasStringRef && !hasVerifiedWrite && !hasFormula && !hasExactName &&
-        (analyzedNoWrite || (statsNoWrite && (c.hasExpandedCallers || goal.expects?.store)))) {
+        (analyzedNoWrite || (statsNoWrite && goal.expects?.store))) {
       c.isStringRelay = true;
       if (!c.evidence.some((e) => e.code === 'fn-string-relay')) {
         c.evidence.push(evidence('fn-string-relay', 1, { reason: 'string-only-no-store', hop: c.hop ?? 0 }, 0.08));
@@ -1007,7 +1007,7 @@ export async function pinpointFunction(opts) {
       }
     }
 
-    if ((c.hop ?? 0) >= 1 && (hasVerifiedWrite || hasWriteStats)) {
+    if ((c.hop ?? 0) >= 1 && (hasVerifiedWrite || (hasWriteStats && goal.expects?.store))) {
       if (!c.evidence.some((e) => e.code === 'fn-caller-write-target')) {
         const lrBoost = hasVerifiedWrite ? 5.0 : 2.6;
         c.evidence.push(evidence('fn-caller-write-target', 1, {
