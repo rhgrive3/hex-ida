@@ -114,4 +114,6 @@ for (const probe of ['concurrent', 'concurrentRequests', 'bid_floor_currency', '
   assert.equal(matchText(lvl, 'notifyPercentageForAudioVolumeLevel:'), null, 'AudioVolumeLevel must be avoided');
 }
 
+assert.equal(parseGoal('お金').id, 'money', 'お金 must resolve to money preset');
+
 console.log('issue #4637 parseGoal avoid-contract regressions PASS');

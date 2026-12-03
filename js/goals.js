@@ -80,7 +80,7 @@ export const GOALS = [
   {
     id: 'money', ja: '所持金・コイン', en: 'Money and coins', icon: '🪙',
     strong: [/\bcoin/i, /\bgold\b/i, /\bgems?\b/i, /diamond/i, /crystal/i, /jewel/i, /money/i, /currency/i, /wallet/i,
-      /コイン/, /ゴールド/, /所持金/, /ジェム/, /石/, /通貨/],
+      /コイン/, /ゴールド/, /所持金/, /お金/, /ジェム/, /石/, /通貨/],
     weak: [/\bbalance\b/i, /\bamount\b/i, /\bprice\b/i, /\bcost\b/i, /残高/, /金額/],
     /*
      * `currency` は `concurrency` の中にも入っている。これを外さないと
