@@ -21,7 +21,7 @@ import {
 import {
   pinpoint as legacyPinpoint,
   pinpointLocation as legacyPinpointLocation,
-} from '../js/pinpoint-legacy.js';
+} from '../js/pinpoint.js';
 
 const INT4 = { kind: 'int', bytes: 4, signed: true, enc: 'i' };
 const BASE = 0x100000000n;

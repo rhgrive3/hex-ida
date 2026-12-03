@@ -7,7 +7,7 @@ import {
   splitIdentifierTokens,
 } from '../js/analysis/cxx/rtti-goal-seeder.js';
 import { ProgramIndex } from '../js/program.js';
-import { pinpointFunction } from '../js/pinpoint-legacy.js';
+import { pinpointFunction } from '../js/pinpoint/location-function.js';
 import { parseGoal } from '../js/goals.js';
 import { vendorOf, vendorConflicts } from '../js/vendors.js';
 

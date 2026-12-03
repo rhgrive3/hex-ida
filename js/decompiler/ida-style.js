@@ -3950,7 +3950,7 @@ function idaStyleCore(lines, options) {
     if (!recs[i].blank && recs[i].code === '}' && recs[i].indent === recs[sigIdx].indent) { close = i; break; }
   }
   if (close < 0) return null;
-  const sig = parseSignature(recs[sigIdx].code);
+  let sig = parseSignature(recs[sigIdx].code);
   if (!sig) return null;
   if (recs[sigIdx].code.includes('(uintptr_t)')) {
     recs[sigIdx].code = recs[sigIdx].code.replace(/\(\(\s*(?:uint64|uint64_t|unsigned __int64)\s*\)\s*\(\s*uintptr_t\s*\)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/g, '$1');

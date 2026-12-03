@@ -1829,6 +1829,12 @@ export function missingText(code) {
       'not enough independent sources of evidence (clues read from the same class table count as one)');
     case 'need-more-evidence':
       return pick('根拠の量が足りません', 'not enough evidence overall');
+    case 'unverified-rival':
+      return pick('同じ名前の一致度を持つ未検証の対抗候補が残っているため、確定を保留しています',
+        'an unverified rival with equal or stronger name match remains');
+    case 'verification-budget':
+      return pick('検証予算の上限に達したため、一部候補の深掘り検証を打ち切りました',
+        'verification budget was exhausted before all contenders could be checked');
     case 'need-separation':
       return pick('2 番目の候補との差が小さく、どちらとも言えません',
         'the runner-up is too close');
@@ -1911,6 +1917,9 @@ export function proofText(item) {
         '本当にこの位置（' + hexOffset(d.offset) + '）へ' +
         (d.fromArgument ? '引数の値を' : '') + '書き込んでいた',
       '-[' + d.className + ' ' + d.sel + '] really does write offset ' + hexOffset(d.offset));
+    case 'access-proven':
+      return pick((d.className ? d.className + ' の' : '') + 'このフィールドへの読み書きを命令・証明付きで確認した',
+        'Verified instruction-level access to this field with provenance');
     case 'access-verified':
       if (d.source === 'cxx') return pick(
         d.className + ' のこのメンバーへの読み書きを、復元済みの命令情報で確認した',
@@ -1938,6 +1947,12 @@ export function proofText(item) {
     case 'type-conflict':
       return pick('型が ' + typeWord(d.type) + ' で、探しているものとは合わない',
         'the declared type does not fit what you are looking for');
+    case 'storage-consistent':
+      return d.measured
+        ? pick('命令が読み書きしている大きさ（' + d.size + ' バイト）が、表の記載と一致した',
+          'the size the instruction uses matches the table')
+        : pick('大きさ（' + d.size + ' バイト）がフィールド定義と矛盾しない',
+          'the declared size (' + d.size + ' bytes) is consistent with the field storage');
     case 'size-fits':
       return d.measured
         ? pick('命令が読み書きしている大きさ（' + d.size + ' バイト）が、表の記載と一致した',
@@ -2560,6 +2575,14 @@ export function roleProofText(item) {
       return pick('値を読んで書き戻している場所が見つからないので、' +
         '「何かを加工する処理」とは言えない',
       'no read–modify–write was found, so this is not a routine that changes a value');
+    case 'field-name-exact-spelling':
+      return pick('打ち込まれた名前と、この値の名前が綴りまで完全に一致している（' +
+        trim(d.name, 40) + '）',
+      'the name you typed matches this field’s exact spelling (' + trim(d.name, 40) + ')');
+    case 'field-name-exact-normalized':
+      return pick('打ち込まれた名前と、この値の名前が正規化後に完全一致している（' +
+        trim(d.name, 40) + '）',
+      'the name you typed matches this field’s normalized name (' + trim(d.name, 40) + ')');
     case 'field-name-asked':
       return pick('打ち込まれた名前と、この値の名前が、そっくりそのまま同じ（' +
         trim(d.name, 40) + '）',

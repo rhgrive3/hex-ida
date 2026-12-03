@@ -225,6 +225,8 @@ export const EVIDENCE = deepFreeze({
   /* 値（フィールド）を特定するための証拠 */
   /* 打ち込まれた名前が、そのまま変数の名前だった。名前で探した人への直球の答え。 */
   'field-name-asked':   { lr: 400,  family: FAMILY.NAME,     kind: 'fact', id: true },
+  'field-name-exact-spelling':   { lr: 400,  family: FAMILY.NAME,     kind: 'fact', id: true },
+  'field-name-exact-normalized': { lr: 160,  family: FAMILY.NAME,     kind: 'fact', id: true },
   'field-name-contains':{ lr: 58,   family: FAMILY.NAME,     kind: 'fact', id: true },
   'field-name-words': { lr: 45, family: FAMILY.NAME, kind: 'fact', id: true },
   'field-name-exact':   { lr: 55,   family: FAMILY.NAME,     kind: 'fact', id: true },
@@ -257,6 +259,7 @@ export const EVIDENCE = deepFreeze({
   'type-declared':      { lr: 3,    family: FAMILY.TYPE,     kind: 'fact' },
   'type-conflict':      { lr: 0.06, family: FAMILY.TYPE,     kind: 'fact' },
   'size-fits':          { lr: 1.6,  family: FAMILY.STRUCT,   kind: 'fact' },
+  'storage-consistent': { lr: 1.6,  family: FAMILY.STRUCT,   kind: 'fact' },
 
   'rmw-observed':       { lr: 6,    family: FAMILY.USAGE,    kind: 'fact' },
   'compare-observed':   { lr: 2.4,  family: FAMILY.USAGE,    kind: 'fact' },
@@ -272,6 +275,7 @@ export const EVIDENCE = deepFreeze({
   'getter-verified':    { lr: 40,   family: FAMILY.VERIFIED, kind: 'verified' },
   'setter-verified':    { lr: 40,   family: FAMILY.VERIFIED, kind: 'verified' },
   'access-verified':    { lr: 12,   family: FAMILY.VERIFIED, kind: 'verified' },
+  'access-proven':      { lr: 40,   family: FAMILY.VERIFIED, kind: 'verified' },
   'rmw-verified':       { lr: 20,   family: FAMILY.VERIFIED, kind: 'verified' },
   'guard-verified':     { lr: 9,    family: FAMILY.VERIFIED, kind: 'verified' },
 
@@ -525,12 +529,14 @@ function countAuthority(value, fallback) {
  * 証拠 1 件。
  * @param {string} code    EVIDENCE の鍵
  * @param {number} [strength] 0..1。手がかりの濃さ。尤度比を lr^strength にする。
- * @param {object} [detail] 画面に出すための材料（名前・アドレス・回数…）
+ * @param {any} [detail] 画面に出すための材料（名前・アドレス・回数…）
+ * @param {number} [lr]
  */
 export function evidence(code, strength, detail, lr) {
   const info = Object.hasOwn(EVIDENCE, code) ? EVIDENCE[code] : null;
   const s = strength == null ? 1 : finiteStrength(strength, 0);
   const fallbackLr = finitePositiveLr(info?.lr, 1);
+  const explicitLr = typeof lr === 'number' && Number.isFinite(lr) && lr > 0;
   const normalizedLr = finitePositiveLr(lr, fallbackLr);
   const item = {
     code,
@@ -542,7 +548,7 @@ export function evidence(code, strength, detail, lr) {
     id: !!(info && info.id),
     detail: detail || null,
   };
-  FACTORY_PROVENANCE.set(item, { producer: STATIC_EVIDENCE_FACTORY, code, lr: normalizedLr });
+  FACTORY_PROVENANCE.set(item, { producer: STATIC_EVIDENCE_FACTORY, code, lr: normalizedLr, explicitLr });
   return item;
 }
 
@@ -719,7 +725,7 @@ const REGISTERED_CODE_GROUP = (() => {
  * 証拠を合成する。
  *
  * @param {Array} items    evidence() の配列
- * @param {object} opts
+ * @param {any} opts
  *   candidates  候補の総数（事前オッズをここから決める）。省略時は 200。
  *   absent      「そもそもこのバイナリに答えが無い」ぶんの重み。既定 40。
  *   prior       事前確率を直接与えたいとき（0..1）
@@ -727,6 +733,8 @@ const REGISTERED_CODE_GROUP = (() => {
  */
 export function fuse(items, opts) {
   const o = opts || {};
+  const evidenceTable = resolveEvidenceTableV2(o.evidenceTable);
+  const familyLogCapMap = evidenceTable ? evidenceTable.familyLogCaps : FAMILY_LOG_CAP;
   /*
    * 事前オッズは候補の数から決める。ここで大事なのは、選択肢の中に
    * **「どれでもない」** を必ず入れておくこと。値が 5 個しかないバイナリで
@@ -778,10 +786,16 @@ export function fuse(items, opts) {
        * 表に無い static code と同じ弱い既定（CONTEXT / inference / 非識別）に落ちる。
        */
       const strength = finiteStrength(x.strength, x.strength == null ? 1 : 0);
+      const effectiveLr = (
+        !provenance.explicitLr
+        && provenance.producer === STATIC_EVIDENCE_FACTORY
+        && evidenceTable
+        && Object.hasOwn(evidenceTable.lrTable, provenance.code)
+      ) ? evidenceTable.lrTable[provenance.code].lr : provenance.lr;
       const item = {
         code: provenance.code,
         strength,
-        lr: provenance.lr,
+        lr: effectiveLr,
         family: info ? info.family : FAMILY.CONTEXT,
         kind: info ? info.kind : 'inference',
         id: !!(info && info.id),
@@ -816,7 +830,7 @@ export function fuse(items, opts) {
       delta *= damping(nth, family) * scale;
 
       // 系統ごとの上限。正の寄与だけで管理し、負の証拠が上限枠を水増ししないようにする。
-      const cap = Object.hasOwn(FAMILY_LOG_CAP, family) ? FAMILY_LOG_CAP[family] : DEFAULT_FAMILY_LOG_CAP;
+      const cap = Object.hasOwn(familyLogCapMap, family) ? familyLogCapMap[family] : DEFAULT_FAMILY_LOG_CAP;
       const posAlready = posPerFamily.get(family) || 0;
       const room = Math.max(0, cap - posAlready);
       if (delta > room) delta = room;
@@ -893,7 +907,10 @@ export function fuse(items, opts) {
   if (!verified) logOdds = Math.min(logOdds, UNVERIFIED_CEIL);
 
   const rawProbability = 1 / (1 + Math.exp(-logOdds));
-  const calPts = validCalibrationPoints(o.calibration);
+  const calSource = o.calibration === null || o.calibration === false
+    ? null
+    : (o.calibration !== undefined ? o.calibration : (evidenceTable ? evidenceTable.calibrationCurve : null));
+  const calPts = validCalibrationPoints(calSource);
   const calibrated = calPts.length > 0;
   const probability = calibrated ? calibrateProbability(rawProbability, calPts) : rawProbability;
 
@@ -1089,9 +1106,9 @@ function likelyGroupsGate(fusion, independent, opts) {
  * ranked リストに依存する部分（top/runnerUp の同定、maxVerdict の天井）は
  * decide() 側に残す。
  *
- * @param {object} topFusion
- * @param {object|null} runnerFusion
- * @param {object} [opts]  maxVerdict / allowTrustedTwoGroup（field 経路のみ true）
+ * @param {any} topFusion
+ * @param {any} runnerFusion
+ * @param {any} [opts]  maxVerdict / allowTrustedTwoGroup（field 経路のみ true）
  * @returns {{verdict, margin, marginRatio, independentGroups, missing:Array<string>}}
  */
 export function verdictForFusions(topFusion, runnerFusion, opts) {
@@ -1121,6 +1138,7 @@ export function verdictForFusions(topFusion, runnerFusion, opts) {
   if (independent < CONFIRM.groups) missing.push('need-independent-evidence');
   if (probability < CONFIRM.p) missing.push('need-more-evidence');
   if (margin < CONFIRM.margin) missing.push('need-separation');
+  if (opts && opts.hasUnverifiedNameRival === true) missing.push('unverified-rival');
 
   let verdict = VERDICT.NONE;
   if (!missing.length) verdict = VERDICT.CONFIRMED;
@@ -1167,7 +1185,7 @@ export function verdictForFusions(topFusion, runnerFusion, opts) {
  * 並べた候補から結論を出す。
  *
  * @param {Array} ranked  [{fusion:{logOdds, probability, verified, independentGroups}, ...}] 降順
- * @param {object} [opts]
+ * @param {any} [opts]
  *   maxVerdict  これより上には行かせない。名前が読めない相手（クラス表のない
  *               バイナリの「+0x20 の値」など）を「確定」と呼ばないために使う。
  *   allowTrustedTwoGroup  P4 の 2 系統（metadata+structural）例外を許す。
@@ -1292,4 +1310,170 @@ export function calibrationReport(samples, binCount = 10) {
       count: b.count, predicted: b.predicted / b.count, observed: b.observed / b.count,
     })),
   };
+}
+
+/* ── v2 証拠表（evidence-table.v2.json）検証・読み込み ───────── */
+
+export const EVIDENCE_TABLE_V2_SCHEMA = 'hex.pinpoint.evidence-table.v2';
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const REQUIRED_V2_FAMILIES = Object.freeze(Object.values(FAMILY));
+const ALLOWED_V2_FAMILIES = new Set(REQUIRED_V2_FAMILIES);
+const ALLOWED_V2_KINDS = new Set(['verified', 'fact', 'inference']);
+const VALIDATED_V2_TABLES = new WeakSet();
+
+/**
+ * L8 `tools/pinpoint/fit-evidence.mjs` が出力した v2 証拠表オブジェクトを検証する。
+ * スキーマ・SHA256 形式・lrTable の権限整合・familyCaps・calibrationCurve の単調性を検査。
+ *
+ * @param {any} tableObj
+ * @returns {{ ok: boolean, errors: Array<string> }}
+ */
+export function validateEvidenceTableV2(tableObj) {
+  const errors = [];
+  if (!tableObj || typeof tableObj !== 'object' || Array.isArray(tableObj)) {
+    return { ok: false, errors: ['table-not-object'] };
+  }
+  if (tableObj.schemaVersion !== EVIDENCE_TABLE_V2_SCHEMA) {
+    errors.push('invalid-schema-version');
+  }
+  if (typeof tableObj.corpusSha256 !== 'string' || !SHA256_HEX_RE.test(tableObj.corpusSha256)) {
+    errors.push('invalid-corpus-sha256');
+  }
+  if (typeof tableObj.tableSha256 !== 'string' || !SHA256_HEX_RE.test(tableObj.tableSha256)) {
+    errors.push('invalid-table-sha256');
+  }
+  if (tableObj.contentSha256 !== undefined
+    && (typeof tableObj.contentSha256 !== 'string' || !SHA256_HEX_RE.test(tableObj.contentSha256))) {
+    errors.push('invalid-content-sha256');
+  }
+
+  // lrTable validation
+  if (!tableObj.lrTable || typeof tableObj.lrTable !== 'object' || Array.isArray(tableObj.lrTable)) {
+    errors.push('invalid-lr-table');
+  } else {
+    const keys = Object.keys(tableObj.lrTable);
+    if (!keys.length) errors.push('empty-lr-table');
+    for (const code of keys) {
+      const entry = tableObj.lrTable[code];
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        errors.push(`invalid-lr-entry:${code}`);
+        continue;
+      }
+      if (typeof entry.lr !== 'number' || !Number.isFinite(entry.lr) || entry.lr <= 0 || entry.lr > 1e6) {
+        errors.push(`invalid-lr-value:${code}`);
+      }
+      if (typeof entry.family !== 'string' || !ALLOWED_V2_FAMILIES.has(entry.family)) {
+        errors.push(`invalid-lr-family:${code}`);
+      }
+      if (typeof entry.kind !== 'string' || !ALLOWED_V2_KINDS.has(entry.kind)) {
+        errors.push(`invalid-lr-kind:${code}`);
+      }
+      if (typeof entry.id !== 'boolean') {
+        errors.push(`invalid-lr-id:${code}`);
+      }
+      if (Object.hasOwn(EVIDENCE, code)) {
+        const reg = EVIDENCE[code];
+        if (entry.family !== reg.family || entry.kind !== reg.kind || entry.id !== Boolean(reg.id)) {
+          errors.push(`authority-mismatch:${code}`);
+        }
+      }
+    }
+  }
+
+  // familyCaps validation
+  if (!tableObj.familyCaps || typeof tableObj.familyCaps !== 'object' || Array.isArray(tableObj.familyCaps)) {
+    errors.push('invalid-family-caps');
+  } else {
+    for (const fam of REQUIRED_V2_FAMILIES) {
+      const cap = tableObj.familyCaps[fam];
+      if (typeof cap !== 'number' || !Number.isFinite(cap) || cap <= 1) {
+        errors.push(`invalid-family-cap:${fam}`);
+      }
+    }
+  }
+
+  // calibrationCurve validation (at least 2 points, within [0,1], monotone non-decreasing)
+  if (!Array.isArray(tableObj.calibrationCurve) || tableObj.calibrationCurve.length < 2) {
+    errors.push('invalid-calibration-curve');
+  } else {
+    let prevScore = -Infinity;
+    let prevObs = -Infinity;
+    for (let i = 0; i < tableObj.calibrationCurve.length; i++) {
+      const pt = tableObj.calibrationCurve[i];
+      if (!pt || typeof pt !== 'object'
+        || typeof pt.score !== 'number' || !Number.isFinite(pt.score) || pt.score < 0 || pt.score > 1
+        || typeof pt.observed !== 'number' || !Number.isFinite(pt.observed) || pt.observed < 0 || pt.observed > 1) {
+        errors.push(`invalid-calibration-point:${i}`);
+        continue;
+      }
+      if (pt.score + 1e-12 < prevScore) errors.push(`non-sorted-calibration-score:${i}`);
+      if (pt.observed + 1e-12 < prevObs) errors.push(`non-monotone-calibration-observed:${i}`);
+      prevScore = pt.score;
+      prevObs = pt.observed;
+    }
+  }
+
+  return { ok: errors.length === 0, errors };
+}
+
+/**
+ * v2 証拠表オブジェクトを検証して immutable な実行時ハンドルとして読み込む。
+ * 検証に失敗した場合は TypeError を投げる（fail-closed）。
+ *
+ * @param {any} tableObj
+ * @returns {object}
+ */
+export function loadEvidenceTableV2(tableObj) {
+  if (tableObj && typeof tableObj === 'object' && VALIDATED_V2_TABLES.has(tableObj)) {
+    return tableObj;
+  }
+  const check = validateEvidenceTableV2(tableObj);
+  if (!check.ok) {
+    throw new TypeError(`invalid-evidence-table-v2:${check.errors.join(',')}`);
+  }
+  const lrTable = {};
+  for (const [code, entry] of Object.entries(tableObj.lrTable)) {
+    lrTable[code] = {
+      lr: entry.lr,
+      family: entry.family,
+      kind: entry.kind,
+      id: entry.id,
+    };
+  }
+  const familyCaps = {};
+  const familyLogCaps = {};
+  for (const fam of REQUIRED_V2_FAMILIES) {
+    familyCaps[fam] = tableObj.familyCaps[fam];
+    familyLogCaps[fam] = LN(tableObj.familyCaps[fam]);
+  }
+  const calibrationCurve = tableObj.calibrationCurve.map((pt) => ({
+    score: pt.score,
+    observed: pt.observed,
+    ...(Number.isSafeInteger(pt.n) ? { n: pt.n } : {}),
+    ...(typeof pt.fromScore === 'number' && Number.isFinite(pt.fromScore) ? { fromScore: pt.fromScore } : {}),
+    ...(typeof pt.toScore === 'number' && Number.isFinite(pt.toScore) ? { toScore: pt.toScore } : {}),
+  }));
+  const loaded = deepFreeze({
+    schemaVersion: tableObj.schemaVersion,
+    corpusSha256: tableObj.corpusSha256,
+    tableSha256: tableObj.tableSha256,
+    contentSha256: tableObj.contentSha256 || null,
+    lrTable,
+    familyCaps,
+    familyLogCaps,
+    calibrationCurve,
+    leaveOneBinaryOutMetrics: tableObj.leaveOneBinaryOutMetrics || null,
+  });
+  VALIDATED_V2_TABLES.add(loaded);
+  return loaded;
+}
+
+function resolveEvidenceTableV2(tableObj) {
+  if (!tableObj || typeof tableObj !== 'object') return null;
+  if (VALIDATED_V2_TABLES.has(tableObj)) return tableObj;
+  try {
+    return loadEvidenceTableV2(tableObj);
+  } catch {
+    return null;
+  }
 }

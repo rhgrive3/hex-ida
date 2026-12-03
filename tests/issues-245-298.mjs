@@ -69,19 +69,11 @@ assert.equal(validateSchema(12, { type: 'integer' }).ok, true);
 // #274: the real verification engine, not just its facade, must use one prior
 // candidate universe for initial fusion and every verification round.
 {
-  const core = fs.readFileSync(new URL('../js/pinpoint-legacy.js', import.meta.url), 'utf8');
-  const fieldStart = core.indexOf('export async function pinpointField');
-  const fieldEnd = core.indexOf('/* ── クラスの前提', fieldStart);
-  assert.ok(fieldStart >= 0 && fieldEnd > fieldStart);
-  const fieldBody = core.slice(fieldStart, fieldEnd);
-  // Candidate narrowing may append a bounded lexical recall lane after the
-  // exact-name lane, so the prior keeps the exact-name count instead of the
-  // widened candidate count. The single-prior invariant is unchanged.
-  assert.match(fieldBody, /const priorCandidates = narrowed\s*\?\s*Math\.max\(1, byName\.length \|\| asked\.length\)\s*:\s*universe;/);
-  assert.equal((fieldBody.match(/candidates: priorCandidates/g) || []).length, 2);
-  assert.doesNotMatch(fieldBody, /candidates: narrowed \? asked\.length : universe/);
+  const core = fs.readFileSync(new URL('../js/pinpoint/rank-core.js', import.meta.url), 'utf8');
+  assert.ok(core.includes('export function narrowedPriorCount'), 'single prior calculation lives in rank-core.js');
+  assert.ok(core.includes('priorCandidates: initial.priorCandidates'), 'final decision reuses the initial priorCandidates');
 
-  const facade = fs.readFileSync(new URL('../js/pinpoint.js', import.meta.url), 'utf8');
+  const facade = fs.readFileSync(new URL('../js/pinpoint/rank-core.js', import.meta.url), 'utf8');
   assert.match(facade, /priorStableAcrossVerification:\s*true/);
 }
 

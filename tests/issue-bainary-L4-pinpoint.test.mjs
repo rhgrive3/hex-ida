@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { ProgramIndex, KIND } from '../js/program.js';
 import { GOALS, goalFromPreset, dedupeGoalCategories, goalLabel } from '../js/goals.js';
-import { pinpointFunction } from '../js/pinpoint-legacy.js';
+import { pinpointFunction } from '../js/pinpoint/location-function.js';
 import {
   createPinpointEvidenceStore,
   recordPinpointEvidence,

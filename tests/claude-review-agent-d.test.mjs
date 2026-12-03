@@ -27,7 +27,7 @@ import {
 import { handlePinpointWorkerMessage, WORKER_SEMANTIC_IR_MAX_INSNS } from '../js/analysis/pinpoint-worker.js';
 import { InvestigationService } from '../js/analysis/investigation-service.js';
 import { makePinpointAnalyzer } from '../js/ui/pinpoint-runtime.js';
-import { pinpointField, pinpointFunction, pinpointLocation } from '../js/pinpoint-legacy.js';
+import { pinpointField, pinpointFunction, pinpointLocation } from '../js/pinpoint.js';
 import { fieldUse } from '../js/verify.js';
 import { memoizeAnalysis } from '../js/auto.js';
 import { goalFromPreset } from '../js/goals.js';

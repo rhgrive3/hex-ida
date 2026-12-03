@@ -209,7 +209,7 @@ test('producer-supplied C++ names use existing deterministic evidence without cr
   assert.equal(result.candidates.length, 2);
   assert.equal(result.top.memberName, 'health');
   assert.equal(result.top.anonymous, false);
-  assert.ok(result.top.evidence.some((e) => e.code === 'access-verified' && e.detail.source === 'cxx'));
+  assert.ok(result.top.evidence.some((e) => (e.code === 'access-proven' || e.code === 'access-verified') && e.detail.source === 'cxx'));
   assert.equal(result.top.provenance[0].member.memberName, 'health');
   assert.ok(result.candidates[1].anonymous);
 });

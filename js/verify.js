@@ -3,6 +3,7 @@
  * 実際の命令とdataflowで裏取りできないものは確定扱いしない。
  */
 import { findValueUpdates, constantComparisons, regKeyOf, selfRegisters, stripHeavyIrRefs } from './dataflow.js';
+import { findValueUpdates as legacyFindValueUpdates } from './dataflow-legacy.js';
 
 const ARG2 = 'x2';
 const FP_ARG0 = 'v0';
@@ -248,14 +249,28 @@ export function fieldUse(model, offset, opts) {
   }
   if (!out.sites.length) return out;
 
-  for (const u of findValueUpdates(model)) {
-    if (u.kind !== 'read-modify-write' || !u.location || u.location.stack || u.location.disp !== want) continue;
-    if (selfOnly && !u.location.self) continue;
-    out.rmw.push(stripHeavyIrRefs(u));
+  const allowHeavyIr = !(o.skipHeavyIr === true || (Number.isSafeInteger(o.maxHeavyIrInsns) && insns.length > o.maxHeavyIrInsns));
+  if (!allowHeavyIr) out.heavyIrSkipped = true;
+  if (out.loads > 0 && out.stores > 0) {
+    const updates = allowHeavyIr ? findValueUpdates(model) : legacyFindValueUpdates(model);
+    for (const u of updates) {
+      if (u.kind !== 'read-modify-write' || !u.location || u.location.stack || u.location.disp !== want) continue;
+      if (selfOnly && !u.location.self) continue;
+      out.rmw.push(stripHeavyIrRefs(u));
+    }
   }
 
+  if (out.loads === 0) return out;
+
   const byRow = new Map(insns.map((i) => [i.row, i]));
-  const comparisonByRow = new Map(constantComparisons(model, { allowUnscopedPropagated: true }).map((c) => [c.row, c]));
+  let comparisonByRow = null;
+  const getComparisonByRow = () => {
+    if (!allowHeavyIr) return new Map();
+    if (!comparisonByRow) {
+      comparisonByRow = new Map(constantComparisons(model, { allowUnscopedPropagated: true }).map((c) => [c.row, c]));
+    }
+    return comparisonByRow;
+  };
   for (const site of out.sites) {
     if (site.kind !== 'load') continue;
     const insn = byRow.get(site.row);
@@ -269,7 +284,7 @@ export function fieldUse(model, offset, opts) {
       // Check fused compare-and-branch instructions before breaking at controlBoundary.
       if (/^(cbz|cbnz|tbz|tbnz)$/.test(mn)) {
         if ((next.reads || []).includes(reg) || regKeyOf(next.ops?.[0]) === reg) {
-          const fact = comparisonByRow.get(next.row) || null;
+          const fact = getComparisonByRow().get(next.row) || null;
           const ssaFact = fact && fact.register === reg ? fact : null;
           const isZeroBranch = mn === 'cbz' || mn === 'cbnz';
           const bitOp = !isZeroBranch ? next.ops?.[1] : null;
@@ -302,7 +317,7 @@ export function fieldUse(model, offset, opts) {
         continue;
       }
       const imm = next.ops.find((op) => op.k === 'imm' && (op.value != null || op.float != null));
-      const fact = comparisonByRow.get(next.row) || null;
+      const fact = getComparisonByRow().get(next.row) || null;
       const ssaFact = fact && fact.register === reg ? fact : null;
       out.compares.push({
         row: next.row, address: next.address, mnemonic: mn,
@@ -322,8 +337,8 @@ export function verifyGuard(model, offset) {
   return { guards: use.compares.map((c) => ({ row: c.row, address: c.address, value: c.value, float: c.float, mnemonic: c.mnemonic, engine: c.engine || null, propagated: !!c.propagated })), loads: use.loads, stores: use.stores };
 }
 
-export function verifyFunctionHandlesField(model, offset) {
-  const use = fieldUse(model, offset);
+export function verifyFunctionHandlesField(model, offset, opts) {
+  const use = fieldUse(model, offset, opts);
   return { touches: use.sites.length > 0, writes: use.stores > 0, rmw: use.rmw.length > 0, guard: use.compares.length > 0, use };
 }
 

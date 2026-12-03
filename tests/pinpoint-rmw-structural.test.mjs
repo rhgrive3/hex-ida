@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { detectFieldRmwPatterns, pinpointFunction } from '../js/pinpoint-legacy.js';
+import { detectFieldRmwPatterns, pinpointFunction } from '../js/pinpoint.js';
 import { compileGoal } from '../js/goalc.js';
 import { goalFromPreset } from '../js/goals.js';
 import { rankCandidates, REASON } from '../js/rank.js';

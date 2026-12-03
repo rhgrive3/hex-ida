@@ -15,7 +15,7 @@ const fakeSymbols = {
 };
 
 let cancelCalls = 0;
-const isCancelled = () => ++cancelCalls > GOALS.length;
+const isCancelled = () => ++cancelCalls > GOALS.length + 1;
 
 const report = await autoAnalyze({
   strings: [], program: fakeProgram, symbols: fakeSymbols,

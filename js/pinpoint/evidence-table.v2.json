@@ -1,0 +1,1495 @@
+{
+  "schemaVersion": "hex.pinpoint.evidence-table.v2",
+  "corpusSha256": "8e57ad13520082a3d0f4bb2a184816a9497a5eb36d9098023ef39942ac76bb62",
+  "contentSha256": "e0003a6d3a735fe6f84ae161f98671286d0d9a728c83a0cbeea14eafbc8b68eb",
+  "tableSha256": "34fdadf4ffe5feb750e8c64191f0318fca59507e69cc113bd44fb2e90e8f4b4b",
+  "lrTable": {
+    "access-proven": {
+      "lr": 40,
+      "family": "verified",
+      "kind": "verified",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "access-verified": {
+      "lr": 17.232756,
+      "family": "verified",
+      "kind": "verified",
+      "id": false,
+      "fit": {
+        "method": "empirical-laplace",
+        "posCount": 5,
+        "negCount": 1,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "accessor-name": {
+      "lr": 1.05,
+      "family": "name",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "empirical-laplace",
+        "posCount": 68,
+        "negCount": 785,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "class-category": {
+      "lr": 3,
+      "family": "context",
+      "kind": "inference",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "class-name": {
+      "lr": 1.870829,
+      "family": "context",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "empirical-laplace",
+        "posCount": 10,
+        "negCount": 80,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "class-string": {
+      "lr": 2.4,
+      "family": "context",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "compare-observed": {
+      "lr": 2.4,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "field-name-asked": {
+      "lr": 49.539322,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "field-name-contains": {
+      "lr": 21.038858,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "empirical-laplace",
+        "posCount": 30,
+        "negCount": 29,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "field-name-exact": {
+      "lr": 49.539322,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "field-name-exact-normalized": {
+      "lr": 49.539322,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "field-name-exact-spelling": {
+      "lr": 52.016288,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "empirical-laplace",
+        "posCount": 30,
+        "negCount": 19,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "field-name-strong": {
+      "lr": 1.51311,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "empirical-laplace",
+        "posCount": 15,
+        "negCount": 135,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "field-name-weak": {
+      "lr": 1.51311,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "field-name-words": {
+      "lr": 20.037008,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "empirical-laplace",
+        "posCount": 15,
+        "negCount": 2,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-called-often": {
+      "lr": 1.7,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-callee-match": {
+      "lr": 2.8,
+      "family": "context",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-caller-match": {
+      "lr": 2.6,
+      "family": "context",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-crypto-bitwise": {
+      "lr": 3.2,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-crypto-const": {
+      "lr": 5.5,
+      "family": "usage",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-crypto-hw-insn": {
+      "lr": 6.5,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-field-rmw": {
+      "lr": 2.8,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-field-rmw-clamped": {
+      "lr": 3.8,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-formula-verified": {
+      "lr": 20,
+      "family": "verified",
+      "kind": "verified",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-name-exact": {
+      "lr": 30,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-name-match": {
+      "lr": 9,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-numeric": {
+      "lr": 2.2,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-owner-class": {
+      "lr": 3.4,
+      "family": "context",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-selector": {
+      "lr": 7,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-shape-site": {
+      "lr": 5.5,
+      "family": "usage",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-store-observed": {
+      "lr": 1.9,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-string-exclusive": {
+      "lr": 6,
+      "family": "naming",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-string-ref": {
+      "lr": 6,
+      "family": "context",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-too-large": {
+      "lr": 0.45,
+      "family": "usage",
+      "kind": "inference",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-touches-field": {
+      "lr": 14,
+      "family": "verified",
+      "kind": "verified",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "fn-writes-field": {
+      "lr": 26,
+      "family": "verified",
+      "kind": "verified",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "getter-verified": {
+      "lr": 6.324555,
+      "family": "verified",
+      "kind": "verified",
+      "id": false,
+      "fit": {
+        "method": "empirical-laplace",
+        "posCount": 61,
+        "negCount": 220,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "guard-verified": {
+      "lr": 9,
+      "family": "verified",
+      "kind": "verified",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "library-prefix-class": {
+      "lr": 0.12,
+      "family": "context",
+      "kind": "inference",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-amount-verified": {
+      "lr": 24,
+      "family": "verified",
+      "kind": "verified",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-arith": {
+      "lr": 2.6,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-capped-by-field": {
+      "lr": 14,
+      "family": "verified",
+      "kind": "verified",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-clamp-verified": {
+      "lr": 6,
+      "family": "verified",
+      "kind": "verified",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-container-head": {
+      "lr": 0.08,
+      "family": "struct",
+      "kind": "inference",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-counter-verified": {
+      "lr": 0.2,
+      "family": "verified",
+      "kind": "verified",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-damage-source": {
+      "lr": 8,
+      "family": "usage",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-drain-verified": {
+      "lr": 30,
+      "family": "verified",
+      "kind": "verified",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-guard": {
+      "lr": 4,
+      "family": "verified",
+      "kind": "verified",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-in-goal-fn": {
+      "lr": 7,
+      "family": "context",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-not-stack": {
+      "lr": 2.2,
+      "family": "struct",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-resource-drain": {
+      "lr": 7,
+      "family": "usage",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-rmw": {
+      "lr": 9,
+      "family": "verified",
+      "kind": "verified",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-role-conflict": {
+      "lr": 0.2,
+      "family": "usage",
+      "kind": "inference",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-self-resource": {
+      "lr": 5,
+      "family": "usage",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-shared": {
+      "lr": 3.2,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-size": {
+      "lr": 1.7,
+      "family": "struct",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "loc-unverified": {
+      "lr": 0.25,
+      "family": "verified",
+      "kind": "inference",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "property-name": {
+      "lr": 3.614482,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "empirical-laplace",
+        "posCount": 68,
+        "negCount": 207,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "rmw-observed": {
+      "lr": 6,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "rmw-verified": {
+      "lr": 20,
+      "family": "verified",
+      "kind": "verified",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-accessor-match": {
+      "lr": 80,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-accessor-metadata": {
+      "lr": 70,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-chain-verified": {
+      "lr": 16,
+      "family": "verified",
+      "kind": "verified",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-formula-verified": {
+      "lr": 260,
+      "family": "verified",
+      "kind": "verified",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-step-labelled": {
+      "lr": 7,
+      "family": "naming",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-subject-field": {
+      "lr": 22,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-subject-prop": {
+      "lr": 8,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-subject-unnamed": {
+      "lr": 0.5,
+      "family": "name",
+      "kind": "inference",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-topic-agree": {
+      "lr": 3,
+      "family": "usage",
+      "kind": "inference",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-topic-callee": {
+      "lr": 3,
+      "family": "context",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-topic-caller": {
+      "lr": 2.6,
+      "family": "context",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-topic-class": {
+      "lr": 4,
+      "family": "context",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-topic-conflict": {
+      "lr": 0.35,
+      "family": "context",
+      "kind": "inference",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-topic-name": {
+      "lr": 18,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-topic-selector": {
+      "lr": 9,
+      "family": "name",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-topic-string": {
+      "lr": 6,
+      "family": "naming",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-verb-accessor": {
+      "lr": 12,
+      "family": "verified",
+      "kind": "verified",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-verb-api": {
+      "lr": 6,
+      "family": "context",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-verb-imm": {
+      "lr": 5,
+      "family": "verified",
+      "kind": "verified",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-verb-none": {
+      "lr": 0.4,
+      "family": "usage",
+      "kind": "inference",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-verb-rmw": {
+      "lr": 14,
+      "family": "verified",
+      "kind": "verified",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-verb-selector": {
+      "lr": 80,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "role-verb-shape": {
+      "lr": 2.4,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "selector-match": {
+      "lr": 3.43754,
+      "family": "context",
+      "kind": "fact",
+      "id": true,
+      "fit": {
+        "method": "empirical-laplace",
+        "posCount": 73,
+        "negCount": 224,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "setter-verified": {
+      "lr": 6.324555,
+      "family": "verified",
+      "kind": "verified",
+      "id": false,
+      "fit": {
+        "method": "empirical-laplace",
+        "posCount": 51,
+        "negCount": 214,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "sibling-fields": {
+      "lr": 3.539182,
+      "family": "context",
+      "kind": "inference",
+      "id": false,
+      "fit": {
+        "method": "empirical-laplace",
+        "posCount": 49,
+        "negCount": 145,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "size-fits": {
+      "lr": 1.6,
+      "family": "struct",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "storage-consistent": {
+      "lr": 1.264911,
+      "family": "struct",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "empirical-laplace",
+        "posCount": 84,
+        "negCount": 945,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "third-party-class": {
+      "lr": 0.01,
+      "family": "context",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "type-conflict": {
+      "lr": 0.06,
+      "family": "type",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "type-declared": {
+      "lr": 3,
+      "family": "type",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "type-numeric": {
+      "lr": 2.2,
+      "family": "type",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "usage-balanced": {
+      "lr": 1.9,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "usage-none": {
+      "lr": 0.3,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    },
+    "written-in-class": {
+      "lr": 3.2,
+      "family": "usage",
+      "kind": "fact",
+      "id": false,
+      "fit": {
+        "method": "retained-prior",
+        "posCount": 0,
+        "negCount": 0,
+        "totalPos": 90,
+        "totalNeg": 964,
+        "alpha": 1
+      }
+    }
+  },
+  "familyCaps": {
+    "name": 100,
+    "type": 6,
+    "context": 16.745112,
+    "usage": 100,
+    "struct": 2.75,
+    "verified": 430.8189,
+    "naming": 1000000000
+  },
+  "calibrationCurve": [
+    {
+      "score": 0.026255,
+      "observed": 0.017725,
+      "n": 569,
+      "fromScore": 0.000001,
+      "toScore": 0.029338
+    },
+    {
+      "score": 0.17005,
+      "observed": 0.130808,
+      "n": 3,
+      "fromScore": 0.151652,
+      "toScore": 0.194352
+    },
+    {
+      "score": 0.259284,
+      "observed": 0.382737,
+      "n": 2,
+      "fromScore": 0.251665,
+      "toScore": 0.266903
+    },
+    {
+      "score": 0.34094,
+      "observed": 0.560626,
+      "n": 5,
+      "fromScore": 0.333051,
+      "toScore": 0.370945
+    },
+    {
+      "score": 0.446277,
+      "observed": 0.674281,
+      "n": 7,
+      "fromScore": 0.43939,
+      "toScore": 0.451442
+    },
+    {
+      "score": 0.588172,
+      "observed": 0.705837,
+      "n": 4,
+      "fromScore": 0.553974,
+      "toScore": 0.599571
+    },
+    {
+      "score": 0.685648,
+      "observed": 0.723765,
+      "n": 5,
+      "fromScore": 0.65869,
+      "toScore": 0.699693
+    },
+    {
+      "score": 0.739231,
+      "observed": 0.759487,
+      "n": 5,
+      "fromScore": 0.700292,
+      "toScore": 0.762178
+    },
+    {
+      "score": 0.831705,
+      "observed": 0.906503,
+      "n": 8,
+      "fromScore": 0.814668,
+      "toScore": 0.864391
+    },
+    {
+      "score": 0.936178,
+      "observed": 0.946815,
+      "n": 2,
+      "fromScore": 0.927835,
+      "toScore": 0.944521
+    },
+    {
+      "score": 0.977225,
+      "observed": 0.985766,
+      "n": 6,
+      "fromScore": 0.95456,
+      "toScore": 0.988929
+    },
+    {
+      "score": 0.995816,
+      "observed": 0.998605,
+      "n": 20,
+      "fromScore": 0.991617,
+      "toScore": 0.998613
+    }
+  ],
+  "leaveOneBinaryOutMetrics": {
+    "aggregate": {
+      "sampleCount": 106,
+      "brierBefore": 0.070468,
+      "brierAfter": 0.069896,
+      "eceBefore": 0.053337,
+      "eceAfter": 0.051476,
+      "top1Accuracy": 0.716981,
+      "confirmedCount": 16,
+      "confirmedPrecision": 0.9375,
+      "falseConfidentCount": 1,
+      "likelyCount": 18,
+      "likelyPrecision": 0.888889
+    },
+    "folds": [
+      {
+        "heldOutBinaryId": "TsumTsum",
+        "heldOutBinarySha256": "b722a2a9c5162eb1a9972e8636ea94f00ba7cb5674c3352ab3247a2ec79431b8",
+        "sampleCount": 36,
+        "brierBefore": 0.058833,
+        "brierAfter": 0.063713,
+        "eceBefore": 0.067168,
+        "eceAfter": 0.068026,
+        "top1Accuracy": 0.75,
+        "confirmedCount": 6,
+        "confirmedPrecision": 1,
+        "falseConfidentCount": 0,
+        "likelyCount": 4,
+        "likelyPrecision": 1
+      },
+      {
+        "heldOutBinaryId": "YWP",
+        "heldOutBinarySha256": "cd1c72a30ba29f423a670f9e534c8865689ca09890769a95822869c162d240a6",
+        "sampleCount": 36,
+        "brierBefore": 0.096089,
+        "brierAfter": 0.096146,
+        "eceBefore": 0.068905,
+        "eceAfter": 0.076977,
+        "top1Accuracy": 0.694444,
+        "confirmedCount": 10,
+        "confirmedPrecision": 0.9,
+        "falseConfidentCount": 1,
+        "likelyCount": 6,
+        "likelyPrecision": 0.833333
+      },
+      {
+        "heldOutBinaryId": "battlecats",
+        "heldOutBinarySha256": "567234909b2a33d62548257c4148290d9215d7edf414fa17c6b06fcf8c7cdf13",
+        "sampleCount": 34,
+        "brierBefore": 0.062169,
+        "brierAfter": 0.054666,
+        "eceBefore": 0.047263,
+        "eceAfter": 0.038945,
+        "top1Accuracy": 0.705882,
+        "confirmedCount": 0,
+        "confirmedPrecision": null,
+        "falseConfidentCount": 0,
+        "likelyCount": 8,
+        "likelyPrecision": 0.875
+      }
+    ]
+  }
+}

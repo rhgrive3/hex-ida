@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { parseGoal } from '../js/goals.js';
 import { expandVaLocalityCoreFunctions } from '../js/analysis/va-locality-expander.js';
-import { pinpointFunction } from '../js/pinpoint-legacy.js';
+import { pinpointFunction } from '../js/pinpoint/location-function.js';
 import { ProgramIndex } from '../js/program.js';
 import { evidence } from '../js/evidence.js';
 import { roleProofText } from '../js/narrate.js';

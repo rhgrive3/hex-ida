@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const PARTITIONS = Object.freeze(JSON.parse(fs.readFileSync(path.join(ROOT, 'tests/accuracy-partitions.json'), 'utf8')));
 const GLOBAL_EXCLUDED_PREFIXES = ['js/ai/', 'js/ui/', 'js/managed/', 'js/userscript/'];
-const PINPOINT_ONLY_FILES = new Set(['js/pinpoint.js', 'js/pinpoint-legacy.js']);
+const PINPOINT_ONLY_FILES = new Set(['js/pinpoint.js', 'js/pinpoint/candidates.js', 'js/pinpoint/evidence-build.js', 'js/pinpoint/rank-core.js', 'js/pinpoint/verify-adapter.js', 'js/pinpoint/location-function.js', 'js/pinpoint/evidence-table.v2.json']);
 const PSEUDOC_ONLY_PREFIXES = ['js/decompiler/'];
 const COMMON_FILES = [
   'package.json', 'tests/accuracy.mjs', 'tests/accuracy-base.mjs', 'tests/accuracy-short-selector.mjs',
@@ -89,7 +89,7 @@ export function partitionFiles(root = ROOT, partition) {
     throw new Error(`accuracy cache key: required js root escapes repository: ${jsRoot}`);
   }
   walk(jsRoot, root, files, new Set(), allowedRealRoot);
-  const semanticFamily = partition.startsWith('pseudoc-') ? 'pseudoc' : partition;
+  const semanticFamily = partition.startsWith('pseudoc-') ? 'pseudoc' : (partition.startsWith('pinpoint') ? 'pinpoint' : partition);
   const selected=files.filter((relative)=>{
     if (GLOBAL_EXCLUDED_PREFIXES.some((prefix)=>relative.startsWith(prefix))) return false;
     if ((semanticFamily === 'core' || semanticFamily === 'pseudoc') && PINPOINT_ONLY_FILES.has(relative)) return false;
