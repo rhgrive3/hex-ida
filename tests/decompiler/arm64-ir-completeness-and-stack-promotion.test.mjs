@@ -1,15 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { DECOMPILE_INTERNAL_FIELDS } from '../../js/analysis/query/app-adapter.js';
 import { wasmDecompileArm64Function } from '../../js/core/hex-engine-bridge.js';
 import { liftReexecutableText } from '../../js/decompiler/ida-style.js';
-
-test('DECOMPILE_INTERNAL_FIELDS classifies engine, fallbackReason, and nativeWasmUserContext', () => {
-  assert.ok(DECOMPILE_INTERNAL_FIELDS.includes('engine'));
-  assert.ok(DECOMPILE_INTERNAL_FIELDS.includes('fallbackReason'));
-  assert.ok(DECOMPILE_INTERNAL_FIELDS.includes('nativeWasmUserContext'));
-});
 
 test('ARM64 IR pipeline promotes non-escaped -O0 stack slots, uses 4-space indent, and emits uint32_t for 32-bit returns', () => {
   // sub sp, sp, #16; str w0, [sp, #12]; ldr w0, [sp, #12]; cmp w0, #0; b.le +16;
