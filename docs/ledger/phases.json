@@ -18,6 +18,12 @@
           "workflow": "pr-fast-gate.yml",
           "run_id": 47073143950,
           "conclusion": "success"
+        },
+        {
+          "sha": "71919e7f64b15eee729a3cae17bcfc712b3ac5d1",
+          "workflow": "generated-userscript-main-sync.yml",
+          "run_id": 47083978311,
+          "conclusion": "success"
         }
       ]
     },
@@ -56,8 +62,33 @@
       "requires": [
         "WO2-C"
       ],
-      "status": "in_progress",
-      "evidence": []
+      "status": "done",
+      "evidence": [
+        {
+          "sha": "dd042d49a86487c92fe83528ab22eac06e6577a2",
+          "workflow": "pr-fast-gate.yml",
+          "run_id": 47081260808,
+          "conclusion": "success"
+        },
+        {
+          "sha": "dd042d49a86487c92fe83528ab22eac06e6577a2",
+          "workflow": "sandbox-security.yml",
+          "run_id": 47081260972,
+          "conclusion": "success"
+        },
+        {
+          "sha": "4e216a9320fdf6ace667e82aa978bca357cc6a82",
+          "workflow": "pr-fast-gate.yml",
+          "run_id": 47082474339,
+          "conclusion": "success"
+        },
+        {
+          "sha": "4e216a9320fdf6ace667e82aa978bca357cc6a82",
+          "workflow": "userscript-host.yml",
+          "run_id": 47082474333,
+          "conclusion": "success"
+        }
+      ]
     },
     {
       "id": "WO1-R",
