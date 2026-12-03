@@ -328,6 +328,90 @@ static void test_determinism() {
 
 }  // namespace
 
+
+static void test_work_budget_stages_and_equivalence() {
+  static const uint32_t words[] = {
+      0x52800540u,  // mov w0, #42
+      0xD65F03C0u,  // ret
+  };
+  const uint32_t word_count = sizeof(words) / sizeof(words[0]);
+
+  hex::Arena out0;
+  hex::Arena scr0;
+  out0.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scr0.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in0{};
+  in0.words = words;
+  in0.word_count = word_count;
+  in0.base_addr = 0x100001000ULL;
+  in0.name = "budget_fn";
+  IrV2Result r0{};
+  assert(decompile_arm64_ir_v2(out0, scr0, in0, &r0) == HEX_OK);
+  assert(r0.failed_stage == IRV2_OK);
+
+  {
+    hex::Arena oa;
+    hex::Arena sa;
+    oa.init_fixed(g_out_buf2, sizeof(g_out_buf2));
+    sa.init_fixed(g_scratch_buf2, sizeof(g_scratch_buf2));
+    hex::decompiler::WorkBudget b{};
+    b.max_steps = 1u;
+    IrV2Inputs in = in0;
+    in.budget = &b;
+    IrV2Result r{};
+    assert(decompile_arm64_ir_v2(oa, sa, in, &r) == HEX_ERR_RESOURCE_LIMIT);
+    assert(r.failed_stage == IRV2_BUDGET);
+    assert(b.exceeded);
+  }
+
+  {
+    hex::Arena oa;
+    hex::Arena sa;
+    oa.init_fixed(g_out_buf2, sizeof(g_out_buf2));
+    sa.init_fixed(g_scratch_buf2, sizeof(g_scratch_buf2));
+    hex::decompiler::WorkBudget b{};
+    b.max_steps = 100000u;
+    IrV2Inputs in = in0;
+    in.budget = &b;
+    IrV2Result r{};
+    assert(decompile_arm64_ir_v2(oa, sa, in, &r) == HEX_OK);
+    assert(r.failed_stage == IRV2_OK);
+    assert(!b.exceeded);
+    assert(b.steps_used > 0u);
+    assert(r.text_len == r0.text_len);
+    assert(std::memcmp(r.text, r0.text, r0.text_len) == 0);
+    assert(r.linemap_count == r0.linemap_count);
+    if (r0.linemap_count > 0u) {
+      assert(std::memcmp(r.linemap, r0.linemap, r0.linemap_count * sizeof(HexLineMapEntry)) == 0);
+    }
+
+    bool saw_budget_fail = false;
+    bool saw_ok = false;
+    uint32_t prev_used = 0u;
+    for (uint32_t cap = 1u; cap <= b.steps_used + 2u; ++cap) {
+      oa.reset();
+      sa.reset();
+      hex::decompiler::WorkBudget sweep{};
+      sweep.max_steps = cap;
+      IrV2Inputs in_s = in0;
+      in_s.budget = &sweep;
+      IrV2Result rs{};
+      const HexStatus st = decompile_arm64_ir_v2(oa, sa, in_s, &rs);
+      assert(sweep.steps_used >= prev_used);
+      prev_used = sweep.steps_used;
+      if (st == HEX_ERR_RESOURCE_LIMIT) {
+        assert(rs.failed_stage == IRV2_BUDGET);
+        assert(!saw_ok);
+        saw_budget_fail = true;
+      } else {
+        assert(st == HEX_OK && rs.failed_stage == IRV2_OK);
+        saw_ok = true;
+      }
+    }
+    assert(saw_budget_fail && saw_ok);
+  }
+}
+
 int main() {
   test_return_42();
   test_no_proto_clobber_g14();
@@ -336,5 +420,6 @@ int main() {
   test_oom_1k_out_arena();
   test_determinism();
   std::printf("test_ir_decompile_native: %u checks passed\n", g_checks);
+  test_work_budget_stages_and_equivalence();
   return 0;
 }

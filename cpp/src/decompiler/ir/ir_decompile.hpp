@@ -10,6 +10,7 @@
 #include "decompiler/ir/ir_ssa_call_abi.hpp"
 #include "decompiler/ir/ir_ssa_types.hpp"
 #include "decompiler/ir/ir_type_env.hpp"
+#include "decompiler/decomp_session.hpp"
 #include "decompiler/user_context.hpp"
 #include "hex_abi.hpp"
 
@@ -42,6 +43,7 @@ struct IrV2Inputs {
   const TilSymbolTable* til_syms = nullptr;
   const hex::decompiler::UserDecompileContext* user_ctx = nullptr;
   TypeEnv* type_env = nullptr;
+  hex::decompiler::WorkBudget* budget = nullptr;
 };
 
 struct IrV2Result {

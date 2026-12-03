@@ -115,6 +115,24 @@ static const char* find_til_addr_sym(const TilSymbolTable* til, uint64_t addr, u
 
 }  // namespace
 
+
+static bool consume_stage_budget(hex::decompiler::WorkBudget* budget,
+                                 uint32_t cost,
+                                 IrV2Result* out) {
+  if (!budget) return true;
+  if (!budget->consume(cost)) {
+    out->status = HEX_ERR_RESOURCE_LIMIT;
+    out->failed_stage = IRV2_BUDGET;
+    return false;
+  }
+  return true;
+}
+
+static uint32_t budget_remaining_steps(const hex::decompiler::WorkBudget* budget) {
+  if (!budget || budget->max_steps == 0u) return 0u;
+  return (budget->steps_used < budget->max_steps) ? (budget->max_steps - budget->steps_used) : 0u;
+}
+
 HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
                                 hex::Arena& scratch_arena,
                                 const IrV2Inputs& in,
@@ -133,6 +151,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     out->failed_stage = IRV2_BUDGET;
     return HEX_ERR_RESOURCE_LIMIT;
   }
+
+  if (!consume_stage_budget(in.budget, in.word_count, out)) return HEX_ERR_RESOURCE_LIMIT;
 
   // (1) Build & optimize ARM64 SSA IR with W3a call_arg_roots callback.
   CallArgRootCtx root_ctx{};
@@ -154,6 +174,10 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     out->status = ssa_st;
     out->failed_stage = (ssa_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_SSA;
     return ssa_st;
+  }
+
+  if (!consume_stage_budget(in.budget, fn.num_call_snaps > 0u ? fn.num_call_snaps : 1u, out)) {
+    return HEX_ERR_RESOURCE_LIMIT;
   }
 
   // (2) Materialize caller-side call ABI bindings.
@@ -272,6 +296,10 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     meta_count = build_type_call_site_meta(table, callee_names, metas, table.count);
   }
 
+  if (!consume_stage_budget(in.budget, fn.num_insts > 0u ? fn.num_insts : 1u, out)) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+
   // (5) Propagate SSA types (HEX_ERR_RESOURCE_LIMIT continues with partial types).
   TypeEnv* env = in.type_env;
   if (!env) {
@@ -290,6 +318,12 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   TypePropConfig type_cfg{};
   type_cfg.call_sites = metas;
   type_cfg.call_site_count = meta_count;
+  if (in.budget && in.budget->max_steps > 0u) {
+    const uint32_t rem = budget_remaining_steps(in.budget);
+    if (rem > 0u && rem < type_cfg.work_budget) {
+      type_cfg.work_budget = rem;
+    }
+  }
 
   IrTypeMap types{};
   TypePropStats type_stats{};
@@ -299,6 +333,15 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     out->status = type_st;
     out->failed_stage = (type_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_TYPES;
     return type_st;
+  }
+
+  const uint32_t struct_cost = fn.num_blocks > 0u ? fn.num_blocks : 1u;
+  if (!consume_stage_budget(in.budget, struct_cost, out)) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+  const uint32_t print_cost = fn.num_blocks > 0u ? fn.num_blocks : 1u;
+  if (!consume_stage_budget(in.budget, print_cost, out)) {
+    return HEX_ERR_RESOURCE_LIMIT;
   }
 
   // (6) Run IR C backend (no post-hoc text pipeline).
@@ -324,6 +367,12 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.naming.default_func_name_len =
       (in.name && in.name_len == 0u) ? cstr_len_bounded(in.name, kIrSymbolCap) : in.name_len;
   backend_cfg.naming.func_addr = in.base_addr;
+  if (in.budget && in.budget->max_steps > 0u) {
+    const uint32_t rem = budget_remaining_steps(in.budget);
+    if (rem > 0u && rem < backend_cfg.structurer.max_work_steps) {
+      backend_cfg.structurer.max_work_steps = rem;
+    }
+  }
 
   if (fn.has_ret_val) {
     const uint8_t rw =
