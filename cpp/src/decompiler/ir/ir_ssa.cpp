@@ -823,6 +823,22 @@ HexStatus build_arm64_ssa(
     return HEX_ERR_OOM;
   }
 
+  // W2a: one pre-call register snapshot per potential call word (BL / BLR / BLRA*).
+  {
+    uint32_t call_words = 0u;
+    for (uint32_t i = 0u; i < word_count; ++i) {
+      const DecInsn& d = out->dec[i];
+      if (d.kind == DEC_BL || d.kind == DEC_BLR || d.kind == DEC_PAC) ++call_words;
+    }
+    out->num_call_snaps = 0u;
+    out->call_snap_cap = call_words;
+    out->call_snaps = nullptr;
+    if (call_words > 0u) {
+      out->call_snaps = arena.alloc<SsaCallRegSnapshot>(call_words);
+      if (!out->call_snaps) return HEX_ERR_OOM;
+    }
+  }
+
   // Build dominator tree children CSR
   for (uint32_t b = 1u; b < nb; ++b) {
     if (!out->cfg.reachable_mask[b]) continue;
@@ -1273,6 +1289,23 @@ HexStatus build_arm64_ssa(
         uint32_t last_term_inst = kNoVal;
         for (uint32_t i = out->blk_start[b]; i < out->blk_end[b]; ++i) {
           const DecInsn& d = out->dec[i];
+          // W2a: capture the register state reaching a potential call before it is lowered.
+          const uint32_t pre_insn_inst_count = out->num_insts;
+          SsaCallRegSnapshot* pending_snap = nullptr;
+          if ((d.kind == DEC_BL || d.kind == DEC_BLR || d.kind == DEC_PAC) &&
+              out->call_snaps && out->num_call_snaps < out->call_snap_cap) {
+            pending_snap = &out->call_snaps[out->num_call_snaps];
+            pending_snap->call_inst = kNoVal;
+            for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) {
+              const uint32_t s = reg_slot_gp(static_cast<uint8_t>(r));
+              pending_snap->gp[r] = (s < nslots) ? cur_val[s] : kNoVal;
+            }
+            for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
+              const uint32_t s = reg_slot_vec(static_cast<uint8_t>(v));
+              pending_snap->vec[v] = (s < nslots) ? cur_val[s] : kNoVal;
+            }
+            pending_snap->sp = (kSlotSP < nslots) ? cur_val[kSlotSP] : kNoVal;
+          }
           switch (d.kind) {
             case DEC_NOP:
             case DEC_B:
@@ -2442,6 +2475,17 @@ HexStatus build_arm64_ssa(
               return HEX_ERR_UNSUPPORTED;
           }
           if (oom_hit) return HEX_ERR_OOM;
+          // W2a: commit the snapshot only if this word actually produced a call.
+          if (pending_snap) {
+            for (uint32_t id = pre_insn_inst_count; id < out->num_insts; ++id) {
+              const IrOp op = out->insts[id].op;
+              if (op == OP_CALL || op == OP_ICALL) {
+                pending_snap->call_inst = id;
+                ++out->num_call_snaps;
+                break;
+              }
+            }
+          }
         }
 
         // Build block terminator
@@ -2612,6 +2656,13 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         const uint32_t r = resolve(fn.terms[b].val);
         if (r != fn.terms[b].val) { fn.terms[b].val = r; changed = true; }
       }
+    }
+    // W2a: keep pre-call register snapshots pointing at canonical values (not uses; no liveness).
+    for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
+      SsaCallRegSnapshot& sn = fn.call_snaps[c];
+      for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) sn.gp[r] = resolve(sn.gp[r]);
+      for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) sn.vec[v] = resolve(sn.vec[v]);
+      sn.sp = resolve(sn.sp);
     }
 
     // 2. Trivial PHI elimination + Copy propagation + Int Const Fold + Deterministic Bit-Level FP
@@ -2910,6 +2961,14 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     }
 
     if (!changed) break;
+  }
+
+  // W2a: final canonicalization of pre-call snapshots (covers replacements made in the last round).
+  for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
+    SsaCallRegSnapshot& sn = fn.call_snaps[c];
+    for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) sn.gp[r] = resolve(sn.gp[r]);
+    for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) sn.vec[v] = resolve(sn.vec[v]);
+    sn.sp = resolve(sn.sp);
   }
 
   // Recompute use_count, live_inst_count, max_param_count, and return width

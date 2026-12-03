@@ -1,0 +1,559 @@
+// W2a: caller-side ARM64 call ABI binding on the SSA IR.
+// Every assertion checks exact SSA value ids: the expected id is the instruction
+// emitted for the defining ARM64 word (located by its pc), not "any non-kNoVal".
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "../include/hex_abi.hpp"
+#include "../src/abi/arm64_abi_classifier.hpp"
+#include "../src/decompiler/ir/ir_call_abi.hpp"
+#include "../src/decompiler/ir/ir_core.hpp"
+#include "../src/decompiler/ir/ir_ssa.hpp"
+#include "../src/decompiler/ir/ir_ssa_call_abi.hpp"
+#include "../src/decompiler/ir/ir_types.hpp"
+
+using namespace hex::decompiler::ir;
+using hex::abi::Arm64AbiVariant;
+using hex::abi::CallPrototype;
+using hex::abi::MemberDesc;
+using hex::abi::TriBool;
+using hex::abi::TypeDesc;
+using hex::decomp::ir::CallArgBindingKind;
+using hex::decomp::ir::CallReturnKind;
+
+static uint32_t g_checks = 0u;
+#define CHECK(c)   \
+  do {             \
+    assert(c);     \
+    ++g_checks;    \
+  } while (0)
+
+static constexpr uint64_t kBase = 0x100000ULL;
+
+// ---------------------------------------------------------------------------
+// Encoders
+// ---------------------------------------------------------------------------
+static inline uint32_t enc_ret() { return 0xD65F03C0u; }
+static inline uint32_t enc_movz(uint32_t rd, uint32_t imm16) {
+  return 0xD2800000u | ((imm16 & 0xFFFFu) << 5u) | (rd & 31u);
+}
+static inline uint32_t enc_bl(int32_t delta_words) {
+  return 0x94000000u | (static_cast<uint32_t>(delta_words) & 0x03FFFFFFu);
+}
+static inline uint32_t enc_blr(uint32_t rn) { return 0xD63F0000u | ((rn & 31u) << 5u); }
+// FMOV Dd, Xn
+static inline uint32_t enc_fmov_d_x(uint32_t d, uint32_t n) { return 0x9E670000u | ((n & 31u) << 5u) | (d & 31u); }
+
+static inline uint64_t pc_of(uint32_t word_idx) { return kBase + 4ULL * word_idx; }
+static inline uint64_t bl_target(uint32_t word_idx, int32_t delta) {
+  return pc_of(word_idx) + static_cast<uint64_t>(static_cast<int64_t>(delta) * 4);
+}
+
+// Highest-id non-PHI instruction emitted for the word at `word_idx` (= its result def).
+static uint32_t def_at(const SsaFunction& fn, uint32_t word_idx) {
+  const uint64_t pc = pc_of(word_idx);
+  uint32_t found = kNoVal;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    if (fn.insts[i].op == OP_PHI) continue;
+    if (fn.insts[i].pc == pc) found = i;
+  }
+  return found;
+}
+
+// The OP_CALL / OP_ICALL emitted for the word at `word_idx`.
+static uint32_t call_at(const SsaFunction& fn, uint32_t word_idx) {
+  const uint64_t pc = pc_of(word_idx);
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    if (fn.insts[i].pc == pc && (fn.insts[i].op == OP_CALL || fn.insts[i].op == OP_ICALL)) return i;
+  }
+  return kNoVal;
+}
+
+// ---------------------------------------------------------------------------
+// Prototypes
+// ---------------------------------------------------------------------------
+static TypeDesc t_int(const char* name, uint32_t bits) {
+  TypeDesc t{};
+  t.type_name = name;
+  t.bits = bits;
+  t.bytes = bits / 8u;
+  t.is_signed = TriBool::TRUE_VAL;
+  return t;
+}
+static TypeDesc t_ptr(const char* name) {
+  TypeDesc t{};
+  t.type_name = name;
+  t.bits = 64u;
+  t.bytes = 8u;
+  t.is_pointer = TriBool::TRUE_VAL;
+  return t;
+}
+static TypeDesc t_double() {
+  TypeDesc t{};
+  t.type_name = "double";
+  t.bits = 64u;
+  t.bytes = 8u;
+  return t;
+}
+
+static CallPrototype make_proto(const TypeDesc* args, uint32_t n) {
+  CallPrototype p{};
+  p.args = args;
+  p.arg_count = n;
+  p.has_args = true;
+  p.fixed_param_count = -1;
+  return p;
+}
+
+struct ProtoEntry {
+  uint64_t target;   // 0 matches OP_ICALL
+  CallPrototype proto;
+};
+struct ProtoTable {
+  const ProtoEntry* entries;
+  uint32_t count;
+  uint32_t calls_seen;
+};
+
+static bool resolve_proto(void* user, uint64_t target, uint32_t call_inst_id, CallPrototype* out) {
+  (void)call_inst_id;
+  ProtoTable* t = static_cast<ProtoTable*>(user);
+  ++t->calls_seen;
+  for (uint32_t i = 0u; i < t->count; ++i) {
+    if (t->entries[i].target == target) {
+      *out = t->entries[i].proto;
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+static uint8_t g_ssa_buf[4u * 1024u * 1024u];
+static uint8_t g_site_buf[2u * 1024u * 1024u];
+
+struct Built {
+  hex::Arena ssa_arena;
+  hex::Arena site_arena;
+  SsaFunction fn;
+  SsaCallAbiTable table;
+};
+
+static void build(Built& b, const uint32_t* words, uint32_t n, bool optimize, Arm64AbiVariant variant,
+                  ProtoTable* protos, uint8_t* ssa_buf = g_ssa_buf, size_t ssa_cap = sizeof(g_ssa_buf),
+                  uint8_t* site_buf = g_site_buf, size_t site_cap = sizeof(g_site_buf)) {
+  b.ssa_arena.init_fixed(ssa_buf, ssa_cap);
+  b.site_arena.init_fixed(site_buf, site_cap);
+  b.fn = SsaFunction{};
+  SsaBuildOptions opts{};
+  opts.run_optimize = optimize;
+  CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, words, n, kBase, &opts, &b.fn) == HEX_OK);
+  SsaCallProtoLookup lookup{resolve_proto, protos};
+  b.table = SsaCallAbiTable{};
+  CHECK(materialize_ssa_call_sites(b.fn, variant, protos ? &lookup : nullptr, b.site_arena, &b.table) == HEX_OK);
+}
+
+static void check_unused_args_unbound(const SsaCallSite& s) {
+  for (uint32_t a = s.arg_count; a < hex::abi::kMaxClassifierArgs; ++a) CHECK(s.arg_value_ids[a] == kNoVal);
+}
+
+// ---------------------------------------------------------------------------
+// 1. Three int args: x0..x2 bound, int return = call value.
+// ---------------------------------------------------------------------------
+static void test_three_int_args(bool optimize) {
+  const int32_t delta = 0x40;
+  const uint32_t prog[] = {
+      enc_movz(0u, 0x111u),  // 0
+      enc_movz(1u, 0x222u),  // 1
+      enc_movz(2u, 0x333u),  // 2
+      enc_bl(delta),         // 3
+      enc_ret(),             // 4
+  };
+  const uint64_t tgt = bl_target(3u, delta);
+  const TypeDesc args[3] = {t_int("int32_t", 32u), t_int("int64_t", 64u), t_ptr("char *")};
+  ProtoEntry e{tgt, make_proto(args, 3u)};
+  e.proto.has_return = true;
+  e.proto.ret = t_int("int32_t", 32u);
+  ProtoTable pt{&e, 1u, 0u};
+
+  Built b;
+  build(b, prog, 5u, optimize, Arm64AbiVariant::DARWIN_ARM64, &pt);
+  const uint32_t call = call_at(b.fn, 3u);
+  CHECK(call != kNoVal && b.fn.insts[call].op == OP_CALL);
+  CHECK(b.table.count == 1u);
+  CHECK(pt.calls_seen == 1u);
+  const SsaCallSite& s = b.table.sites[0];
+  CHECK(s.call_inst_id == call);
+  CHECK(s.target == tgt);
+  CHECK(s.has_proto);
+  CHECK(!s.partial);
+  CHECK(s.arg_count == 3u);
+  const uint32_t v0 = def_at(b.fn, 0u), v1 = def_at(b.fn, 1u), v2 = def_at(b.fn, 2u);
+  CHECK(b.fn.insts[v0].op == OP_CONST && b.fn.insts[v0].imm == 0x111u);
+  CHECK(b.fn.insts[v1].op == OP_CONST && b.fn.insts[v1].imm == 0x222u);
+  CHECK(b.fn.insts[v2].op == OP_CONST && b.fn.insts[v2].imm == 0x333u);
+  CHECK(s.arg_value_ids[0] == v0);
+  CHECK(s.arg_value_ids[1] == v1);
+  CHECK(s.arg_value_ids[2] == v2);
+  // Must agree with the call's own x0..x2 operands.
+  CHECK(b.fn.insts[call].src0 == v0 && b.fn.insts[call].src1 == v1 && b.fn.insts[call].src2 == v2);
+  CHECK(s.abi.args[0].ir_value_id == v0 && s.abi.args[2].ir_value_id == v2);
+  CHECK(s.abi.args[0].kind == CallArgBindingKind::REG);
+  check_unused_args_unbound(s);
+  CHECK(s.sret_value_id == kNoVal);
+  CHECK(s.abi.ret.kind == CallReturnKind::GPR1);
+  CHECK(s.ret_value_count == 1u);
+  CHECK(s.ret_value_ids[0] == call);
+  CHECK(s.abi.ret.ir_value_ids[0] == call);
+  CHECK(s.ret_value_ids[1] == kNoVal);
+
+  // Type adapter.
+  IrCallSiteMeta meta[2];
+  const char* names[1] = {"callee3"};
+  CHECK(build_type_call_site_meta(b.table, names, meta, 2u) == 1u);
+  CHECK(meta[0].inst_id == call);
+  CHECK(meta[0].callee_name == names[0]);
+  CHECK(meta[0].arg_count == 3u);
+  CHECK(meta[0].arg_ssa_ids[0] == v0 && meta[0].arg_ssa_ids[1] == v1 && meta[0].arg_ssa_ids[2] == v2);
+  for (uint32_t a = 3u; a < HEX_TIL1_MAX_ARITY; ++a) CHECK(meta[0].arg_ssa_ids[a] == kNoVal);
+  CHECK(build_type_call_site_meta(b.table, nullptr, meta, 0u) == 0u);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Five int args: x3, x4 bound through the pre-call register state.
+// ---------------------------------------------------------------------------
+static void test_five_int_args(bool optimize) {
+  const int32_t delta = 0x80;
+  const uint32_t prog[] = {
+      enc_movz(4u, 0x504u),  // 0  x4 first (out of order)
+      enc_movz(0u, 0x500u),  // 1
+      enc_movz(1u, 0x501u),  // 2
+      enc_movz(3u, 0x503u),  // 3
+      enc_movz(2u, 0x502u),  // 4
+      enc_movz(9u, 0x999u),  // 5  unrelated register
+      enc_bl(delta),         // 6
+      enc_ret(),             // 7
+  };
+  const uint64_t tgt = bl_target(6u, delta);
+  const TypeDesc args[5] = {t_int("int64_t", 64u), t_int("int64_t", 64u), t_int("int64_t", 64u),
+                            t_int("int64_t", 64u), t_int("int32_t", 32u)};
+  ProtoEntry e{tgt, make_proto(args, 5u)};
+  ProtoTable pt{&e, 1u, 0u};
+
+  Built b;
+  build(b, prog, 8u, optimize, Arm64AbiVariant::AAPCS64, &pt);
+  const uint32_t call = call_at(b.fn, 6u);
+  CHECK(b.table.count == 1u);
+  const SsaCallSite& s = b.table.sites[0];
+  CHECK(s.call_inst_id == call);
+  CHECK(s.has_proto && !s.partial);
+  CHECK(s.arg_count == 5u);
+  CHECK(s.arg_value_ids[0] == def_at(b.fn, 1u));
+  CHECK(s.arg_value_ids[1] == def_at(b.fn, 2u));
+  CHECK(s.arg_value_ids[2] == def_at(b.fn, 4u));
+  CHECK(s.arg_value_ids[3] == def_at(b.fn, 3u));
+  CHECK(s.arg_value_ids[4] == def_at(b.fn, 0u));
+  CHECK(b.fn.insts[s.arg_value_ids[3]].imm == 0x503u);
+  CHECK(b.fn.insts[s.arg_value_ids[4]].imm == 0x504u);
+  CHECK(s.abi.args[3].regs[0].index == 3u && s.abi.args[4].regs[0].index == 4u);
+  check_unused_args_unbound(s);
+  // Void return.
+  CHECK(s.abi.ret.kind == CallReturnKind::VOID);
+  CHECK(s.ret_value_count == 0u && s.ret_value_ids[0] == kNoVal);
+}
+
+// ---------------------------------------------------------------------------
+// 3. printf-like variadic on Darwin: anonymous args go to the stack -> partial.
+// ---------------------------------------------------------------------------
+static void test_variadic_darwin() {
+  const int32_t delta = 0x100;
+  const uint32_t prog[] = {
+      enc_movz(0u, 0x700u),  // 0  fmt
+      enc_movz(1u, 0x701u),  // 1  (Darwin: anon int is NOT passed in x1)
+      enc_bl(delta),         // 2
+      enc_ret(),             // 3
+  };
+  const uint64_t tgt = bl_target(2u, delta);
+  TypeDesc args[2] = {t_ptr("const char *"), t_int("int32_t", 32u)};
+  args[1].variadic_param = true;
+  ProtoEntry e{tgt, make_proto(args, 2u)};
+  e.proto.variadic = true;
+  e.proto.fixed_param_count = 1;
+  e.proto.has_return = true;
+  e.proto.ret = t_int("int32_t", 32u);
+  ProtoTable pt{&e, 1u, 0u};
+
+  Built b;
+  build(b, prog, 4u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+  const uint32_t call = call_at(b.fn, 2u);
+  CHECK(b.table.count == 1u);
+  const SsaCallSite& s = b.table.sites[0];
+  CHECK(s.call_inst_id == call);
+  CHECK(s.has_proto);
+  CHECK(s.partial);
+  CHECK(s.arg_count == 2u);
+  CHECK(s.abi.args[0].kind == CallArgBindingKind::REG);
+  CHECK(s.arg_value_ids[0] == def_at(b.fn, 0u));
+  CHECK(s.abi.args[1].kind == CallArgBindingKind::STACK);
+  CHECK(s.arg_value_ids[1] == kNoVal);          // never bound to x1
+  CHECK(s.arg_value_ids[1] != def_at(b.fn, 1u));
+  CHECK(s.arg_piece_value_ids[1][0] == kNoVal);
+  CHECK(s.ret_value_count == 1u && s.ret_value_ids[0] == call);
+
+  // The same prototype on AAPCS64 passes the anonymous int in x1.
+  Built b2;
+  pt.calls_seen = 0u;
+  build(b2, prog, 4u, false, Arm64AbiVariant::AAPCS64, &pt);
+  const SsaCallSite& s2 = b2.table.sites[0];
+  // The classifier keeps AAPCS64 anonymous-arg facts partial; the binding itself is exact.
+  CHECK(s2.abi.partial && s2.partial);
+  CHECK(s2.abi.args[1].kind == CallArgBindingKind::REG);
+  CHECK(s2.arg_value_ids[1] == def_at(b2.fn, 1u));
+}
+
+// ---------------------------------------------------------------------------
+// 4. Two doubles / HFA {double,double}: d0, d1 bound.
+// ---------------------------------------------------------------------------
+static void test_doubles_and_hfa() {
+  const int32_t delta = 0x200;
+  const uint32_t prog[] = {
+      enc_movz(9u, 0x3FF0u),     // 0
+      enc_movz(10u, 0x4000u),    // 1
+      enc_fmov_d_x(0u, 9u),      // 2  d0 := x9
+      enc_fmov_d_x(1u, 10u),     // 3  d1 := x10
+      enc_bl(delta),             // 4  f(double, double)
+      enc_bl(delta + 4),         // 5  g(struct HFA_double_2) -> double
+      enc_ret(),                 // 6
+  };
+  const uint64_t tgt_f = bl_target(4u, delta);
+  const uint64_t tgt_g = bl_target(5u, delta + 4);
+
+  const TypeDesc dd[2] = {t_double(), t_double()};
+  static const MemberDesc hm[2] = {
+      {"double", 64u, 8u, 0u, 8u, nullptr, 0u, 1u, 0u},
+      {"double", 64u, 8u, 8u, 8u, nullptr, 0u, 1u, 0u},
+  };
+  TypeDesc hfa{};
+  hfa.type_name = "struct HFA_double_2";
+  hfa.bits = 128u;
+  hfa.bytes = 16u;
+  hfa.alignment = 8u;
+  hfa.element_bits = 64u;
+  hfa.is_hfa = TriBool::TRUE_VAL;
+  hfa.is_aggregate = TriBool::TRUE_VAL;
+  hfa.has_layout = true;
+  hfa.members = hm;
+  hfa.member_count = 2u;
+
+  ProtoEntry e[2] = {{tgt_f, make_proto(dd, 2u)}, {tgt_g, make_proto(&hfa, 1u)}};
+  e[1].proto.has_return = true;
+  e[1].proto.ret = t_double();
+  ProtoTable pt{e, 2u, 0u};
+
+  Built b;
+  build(b, prog, 7u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+  const uint32_t d0 = def_at(b.fn, 2u), d1 = def_at(b.fn, 3u);
+  CHECK(d0 != kNoVal && d1 != kNoVal && d0 != d1);
+  CHECK(b.table.count == 2u);
+
+  const SsaCallSite& f = b.table.sites[0];
+  CHECK(f.call_inst_id == call_at(b.fn, 4u));
+  CHECK(f.has_proto && !f.partial);
+  CHECK(f.arg_count == 2u);
+  CHECK(f.abi.args[0].regs[0].bank == hex::abi::RegBank::FP && f.abi.args[0].regs[0].index == 0u);
+  CHECK(f.abi.args[1].regs[0].bank == hex::abi::RegBank::FP && f.abi.args[1].regs[0].index == 1u);
+  CHECK(f.arg_value_ids[0] == d0);
+  CHECK(f.arg_value_ids[1] == d1);
+
+  // g: v0/v1 still hold d0/d1 (the callee f does not define them in the SSA IR yet).
+  const SsaCallSite& g = b.table.sites[1];
+  CHECK(g.call_inst_id == call_at(b.fn, 5u));
+  CHECK(g.has_proto);
+  CHECK(g.arg_count == 1u);
+  CHECK(g.abi.args[0].reg_count == 2u);
+  CHECK(g.arg_value_ids[0] == d0);
+  CHECK(g.arg_piece_value_ids[0][0] == d0);
+  CHECK(g.arg_piece_value_ids[0][1] == d1);
+  CHECK(g.arg_piece_value_ids[0][2] == kNoVal);
+  // double return lives in v0: not modelled until W1 lands OP_CALL_CLOBBER -> partial.
+  CHECK(g.abi.ret.kind == CallReturnKind::FP_SCALAR);
+  CHECK(g.ret_value_count == 1u);
+  CHECK(g.ret_value_ids[0] == kNoVal);
+  CHECK(g.partial);
+}
+
+// ---------------------------------------------------------------------------
+// 5. No prototype: has_proto = false, partial, arg_count = 0 (G9).
+// ---------------------------------------------------------------------------
+static void test_no_proto() {
+  const uint32_t prog[] = {
+      enc_movz(0u, 0x10u),  // 0
+      enc_bl(0x300),        // 1  unknown callee
+      enc_bl(0x304),        // 2  known callee
+      enc_ret(),            // 3
+  };
+  const TypeDesc a1[1] = {t_int("int64_t", 64u)};
+  ProtoEntry e{bl_target(2u, 0x304), make_proto(a1, 1u)};
+  ProtoTable pt{&e, 1u, 0u};
+
+  Built b;
+  build(b, prog, 4u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+  CHECK(b.table.count == 2u);
+  const uint32_t c1 = call_at(b.fn, 1u), c2 = call_at(b.fn, 2u);
+  const SsaCallSite& u = b.table.sites[0];
+  CHECK(u.call_inst_id == c1);
+  CHECK(u.target == bl_target(1u, 0x300));
+  CHECK(!u.has_proto && u.partial);
+  CHECK(u.arg_count == 0u && u.ret_value_count == 0u);
+  check_unused_args_unbound(u);
+  CHECK(u.ret_value_ids[0] == kNoVal);
+  // The known call sees x0 = result of the unknown call.
+  const SsaCallSite& k = b.table.sites[1];
+  CHECK(k.call_inst_id == c2);
+  CHECK(k.has_proto && !k.partial);
+  CHECK(k.arg_value_ids[0] == c1);
+
+  // has_args = false counts as "no prototype".
+  ProtoEntry e2{bl_target(2u, 0x304), CallPrototype{}};
+  ProtoTable pt2{&e2, 1u, 0u};
+  Built b2;
+  build(b2, prog, 4u, false, Arm64AbiVariant::DARWIN_ARM64, &pt2);
+  CHECK(!b2.table.sites[1].has_proto && b2.table.sites[1].partial && b2.table.sites[1].arg_count == 0u);
+
+  // Null lookup.
+  Built b3;
+  build(b3, prog, 4u, false, Arm64AbiVariant::DARWIN_ARM64, nullptr);
+  CHECK(b3.table.count == 2u);
+  CHECK(!b3.table.sites[0].has_proto && !b3.table.sites[1].has_proto);
+
+  IrCallSiteMeta meta[2];
+  CHECK(build_type_call_site_meta(b3.table, nullptr, meta, 2u) == 2u);
+  CHECK(meta[0].inst_id == c1 && meta[0].arg_count == 0u && meta[0].callee_name == nullptr);
+  CHECK(meta[0].arg_ssa_ids[0] == kNoVal);
+}
+
+// ---------------------------------------------------------------------------
+// 6. blr indirect call.
+// ---------------------------------------------------------------------------
+static void test_blr() {
+  const uint32_t prog[] = {
+      enc_movz(16u, 0x4000u),  // 0  target
+      enc_movz(0u, 0x41u),     // 1
+      enc_movz(1u, 0x42u),     // 2
+      enc_blr(16u),            // 3
+      enc_ret(),               // 4
+  };
+  const TypeDesc args[2] = {t_int("int64_t", 64u), t_int("int64_t", 64u)};
+  ProtoEntry e{0ULL, make_proto(args, 2u)};
+  e.proto.has_return = true;
+  e.proto.ret = t_int("int64_t", 64u);
+  ProtoTable pt{&e, 1u, 0u};
+
+  Built b;
+  build(b, prog, 5u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+  const uint32_t call = call_at(b.fn, 3u);
+  CHECK(call != kNoVal && b.fn.insts[call].op == OP_ICALL);
+  CHECK(b.fn.insts[call].src0 == def_at(b.fn, 0u));
+  CHECK(b.table.count == 1u);
+  const SsaCallSite& s = b.table.sites[0];
+  CHECK(s.call_inst_id == call);
+  CHECK(s.target == 0ULL);
+  CHECK(s.has_proto && !s.partial);
+  CHECK(s.arg_value_ids[0] == def_at(b.fn, 1u));
+  CHECK(s.arg_value_ids[1] == def_at(b.fn, 2u));
+  CHECK(s.ret_value_count == 1u && s.ret_value_ids[0] == call);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Determinism + error paths.
+// ---------------------------------------------------------------------------
+static uint8_t g_ssa_buf2[4u * 1024u * 1024u];
+static uint8_t g_site_buf2[2u * 1024u * 1024u];
+
+static bool sites_equal(const SsaCallSite& x, const SsaCallSite& y) {
+  if (x.call_inst_id != y.call_inst_id || x.target != y.target || x.has_proto != y.has_proto ||
+      x.partial != y.partial || x.arg_count != y.arg_count || x.ret_value_count != y.ret_value_count ||
+      x.sret_value_id != y.sret_value_id)
+    return false;
+  if (std::memcmp(x.arg_value_ids, y.arg_value_ids, sizeof(x.arg_value_ids)) != 0) return false;
+  if (std::memcmp(x.arg_piece_value_ids, y.arg_piece_value_ids, sizeof(x.arg_piece_value_ids)) != 0) return false;
+  if (std::memcmp(x.ret_value_ids, y.ret_value_ids, sizeof(x.ret_value_ids)) != 0) return false;
+  if (x.abi.arg_count != y.abi.arg_count || x.abi.ret.kind != y.abi.ret.kind) return false;
+  for (uint32_t a = 0u; a < x.abi.arg_count; ++a) {
+    if (x.abi.args[a].kind != y.abi.args[a].kind || x.abi.args[a].ir_value_id != y.abi.args[a].ir_value_id)
+      return false;
+  }
+  return true;
+}
+
+static void test_determinism() {
+  const uint32_t prog[] = {
+      enc_movz(0u, 0x1u),   // 0
+      enc_movz(1u, 0x2u),   // 1
+      enc_movz(2u, 0x3u),   // 2
+      enc_movz(3u, 0x4u),   // 3
+      enc_bl(0x400),        // 4  proto (4 args)
+      enc_movz(16u, 0x8u),  // 5
+      enc_blr(16u),         // 6  proto (1 arg)
+      enc_bl(0x500),        // 7  no proto
+      enc_ret(),            // 8
+  };
+  const TypeDesc a4[4] = {t_int("int64_t", 64u), t_int("int64_t", 64u), t_int("int64_t", 64u),
+                          t_int("int64_t", 64u)};
+  const TypeDesc a1[1] = {t_int("int64_t", 64u)};
+  ProtoEntry e[2] = {{bl_target(4u, 0x400), make_proto(a4, 4u)}, {0ULL, make_proto(a1, 1u)}};
+  ProtoTable pt{e, 2u, 0u};
+
+  Built r1, r2;
+  build(r1, prog, 9u, true, Arm64AbiVariant::DARWIN_ARM64, &pt);
+  build(r2, prog, 9u, true, Arm64AbiVariant::DARWIN_ARM64, &pt, g_ssa_buf2, sizeof(g_ssa_buf2), g_site_buf2,
+        sizeof(g_site_buf2));
+  CHECK(r1.table.count == 3u && r2.table.count == 3u);
+  for (uint32_t i = 0u; i < 3u; ++i) CHECK(sites_equal(r1.table.sites[i], r2.table.sites[i]));
+  // Exact ids in the optimized run.
+  const uint32_t c4 = call_at(r1.fn, 4u), c6 = call_at(r1.fn, 6u), c7 = call_at(r1.fn, 7u);
+  CHECK(r1.table.sites[0].call_inst_id == c4 && r1.table.sites[1].call_inst_id == c6 &&
+        r1.table.sites[2].call_inst_id == c7);
+  CHECK(r1.table.sites[0].arg_value_ids[3] == def_at(r1.fn, 3u));
+  CHECK(r1.table.sites[1].arg_value_ids[0] == c4);  // x0 after the first call
+  CHECK(!r1.table.sites[2].has_proto && r1.table.sites[2].partial);
+
+  // OOM on a too-small site arena.
+  static uint8_t tiny[64];
+  Built r3;
+  r3.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  r3.site_arena.init_fixed(tiny, sizeof(tiny));
+  SsaBuildOptions opts{};
+  CHECK(build_and_optimize_arm64_ssa(r3.ssa_arena, prog, 9u, kBase, &opts, &r3.fn) == HEX_OK);
+  SsaCallProtoLookup lookup{resolve_proto, &pt};
+  CHECK(materialize_ssa_call_sites(r3.fn, Arm64AbiVariant::DARWIN_ARM64, &lookup, r3.site_arena, &r3.table) ==
+        HEX_ERR_OOM);
+  CHECK(materialize_ssa_call_sites(r3.fn, Arm64AbiVariant::DARWIN_ARM64, &lookup, r3.site_arena, nullptr) ==
+        HEX_ERR_INVALID_ARG);
+
+  // No calls -> empty table.
+  const uint32_t leaf[] = {enc_movz(0u, 1u), enc_ret()};
+  Built r4;
+  build(r4, leaf, 2u, true, Arm64AbiVariant::DARWIN_ARM64, &pt);
+  CHECK(r4.table.count == 0u && r4.table.sites == nullptr);
+  CHECK(r4.fn.num_call_snaps == 0u);
+}
+
+int main() {
+  test_three_int_args(false);
+  test_three_int_args(true);
+  test_five_int_args(false);
+  test_five_int_args(true);
+  test_variadic_darwin();
+  test_doubles_and_hfa();
+  test_no_proto();
+  test_blr();
+  test_determinism();
+  std::printf("test_ir_ssa_call_abi_native: %u checks passed\n", g_checks);
+  return 0;
+}
