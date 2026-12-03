@@ -360,3 +360,31 @@ test('stagePatchText detects hex, replaces the patch at the same address, and of
     assert.equal((await stagePatchText(app, 0x1008n, 'frob x0')).ok, false);
   } finally { env.restore(); }
 });
+
+test('showPatchEditor and stagePatchText support Hex editing and x86_64 quick patches while keeping asm gated', async () => {
+  const env = installDom();
+  setLang('en');
+  try {
+    const { showPatchEditor, stagePatchText } = await import('../js/tools-base.js');
+    const { app } = makeApp();
+    app.store.set({ architecture: 'x86_64' });
+
+    const asmRes = await stagePatchText(app, 0x1001n, 'nop', { hex: false });
+    assert.equal(asmRes.ok, false);
+
+    const hexRes = await stagePatchText(app, 0x1001n, '31 C0 C3', { hex: true });
+    assert.equal(hexRes.ok, true);
+    assert.equal(app.patches.size, 1);
+
+    await showPatchEditor(app, 0x1005n, null);
+    const sheets = document.body.querySelectorAll('.patch-studio');
+    const sheet = sheets[sheets.length - 1];
+    assert.ok(sheet, 'patch studio sheet opened for x86_64');
+    const asmBtn = sheet.querySelector('.patch-mode')?.children?.[0];
+    assert.equal(asmBtn.disabled, true, 'asm mode button is disabled on x86_64');
+    assert.match(sheet.textContent, /Always return 0|NOP/);
+  } finally {
+    setLang('ja');
+    env.restore();
+  }
+});

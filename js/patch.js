@@ -269,7 +269,7 @@ function assembleOne(text, at, options = {}) {
 function assembleOneRaw(text, at, options = {}) {
   const orig = String(text || '').trim().replace(/\s+/g, ' ');
   const src = orig.toLowerCase();
-  if (!src) return { error: '命令が空です。' };
+  if (!src) return { error: '命令が空です。', errorEn: 'No instruction.' };
   const sp = src.indexOf(' '); const mn = sp < 0 ? src : src.slice(0, sp); const rest = sp < 0 ? '' : src.slice(sp + 1); const ops = parseOperands(rest);
   // Symbol operands (`bl _objcMsgSend`) are case-sensitive: keep their original
   // spelling while registers / mnemonics stay case-insensitive.
@@ -278,32 +278,32 @@ function assembleOneRaw(text, at, options = {}) {
   // x30 default) or are silently dropped by handlers that only read the leading
   // operands — validate the exact arity per supported mnemonic first (#5795).
   const arityError = checkOperandArity(mn, ops);
-  if (arityError) return { error: arityError };
+  if (arityError) return arityError;
   if (mn === 'nop') return word(0xD503201F);
   if (mn === 'ret') {
     if (ops.length === 0) return word(0xD65F03C0);
     const reg = regInfo(ops[0]);
-    if (!reg || reg.sp || reg.zr || reg.bits !== 64) return { error: 'ret の右側は 64bit 汎用レジスタ（x0〜x30）で指定してください。' };
+    if (!reg || reg.sp || reg.zr || reg.bits !== 64) return { error: 'ret の右側は 64bit 汎用レジスタ（x0〜x30）で指定してください。', errorEn: 'ret expects a 64-bit general-purpose register (x0–x30).' };
     return word(0xD65F0000 | (reg.num << 5));
   }
-  if (mn === 'brk') { const imm = immOf(ops[0]); if (imm == null || imm < 0n || imm > 0xFFFFn) return { error: 'brk の値は 0〜0xFFFF です。' }; return word(0xD4200000 | (Number(imm) << 5)); }
+  if (mn === 'brk') { const imm = immOf(ops[0]); if (imm == null || imm < 0n || imm > 0xFFFFn) return { error: 'brk の値は 0〜0xFFFF です。', errorEn: 'brk immediate must be 0–0xFFFF.' }; return word(0xD4200000 | (Number(imm) << 5)); }
   if (mn === 'mov' || mn === 'movz' || mn === 'movn') {
     const dst = regInfo(ops[0]); const d = dst && dst.num; const imm = immOf(ops[1]);
-    if (d == null) return { error: '書き込み先のレジスタが読めません。' };
+    if (d == null) return { error: '書き込み先のレジスタが読めません。', errorEn: 'Cannot read destination register.' };
     // MOVZ / MOVN have no register-source form. Falling through to the register
     // MOV encoding silently rewrote the mnemonic (#5798).
-    if ((mn === 'movz' || mn === 'movn') && imm == null) return { error: `${mn} の右側は即値（#0〜#65535）で指定してください。` };
+    if ((mn === 'movz' || mn === 'movn') && imm == null) return { error: `${mn} の右側は即値（#0〜#65535）で指定してください。`, errorEn: `${mn} expects an immediate (#0–#65535) as its second operand.` };
     const shiftError = checkMoveWideShift(mn, ops, dst.bits);
-    if (shiftError) return { error: shiftError };
+    if (shiftError) return shiftError;
     const hw = ops[1].shift ? Number(ops[1].shift.amount) / 16 : 0;
     if (mn === 'movn') {
-      if (imm < 0n || imm > 0xFFFFn) return { error: 'movn の即値は 0〜65535 で指定してください。' };
-      if (dst.sp) return { error: 'SP へ即値を直接 movn することはできません。' };
+      if (imm < 0n || imm > 0xFFFFn) return { error: 'movn の即値は 0〜65535 で指定してください。', errorEn: 'movn immediate must be 0–65535.' };
+      if (dst.sp) return { error: 'SP へ即値を直接 movn することはできません。', errorEn: 'Cannot movn an immediate directly into SP.' };
       const sf = dst.bits === 64 ? 1 : 0;
       return word((sf << 31) | (0x25 << 23) | (hw << 21) | (Number(imm) << 5) | d);
     }
     if (imm != null) {
-      if (dst.sp) return { error: 'SP へ即値を直接 mov することはできません。' };
+      if (dst.sp) return { error: 'SP へ即値を直接 mov することはできません。', errorEn: 'Cannot mov an immediate directly into SP.' };
       const sf = dst.bits === 64 ? 1 : 0;
       if (mn === 'mov' && imm < 0n && imm >= -0x10000n) {
         const inv = Number(-1n - imm);
@@ -318,37 +318,37 @@ function assembleOneRaw(text, at, options = {}) {
       return word((sf << 31) | (0xA5 << 23) | (hw << 21) | (Number(imm) << 5) | d);
     }
     const srcReg = regInfo(ops[1]); const m = srcReg && srcReg.num;
-    if (m == null) return { error: 'mov の右側が読めません。' };
-    if (dst.bits !== srcReg.bits) return { error: 'mov の左右は同じ幅（w同士 / x同士）で指定してください。' };
+    if (m == null) return { error: 'mov の右側が読めません。', errorEn: 'Cannot read source operand for mov.' };
+    if (dst.bits !== srcReg.bits) return { error: 'mov の左右は同じ幅（w同士 / x同士）で指定してください。', errorEn: 'mov source and destination registers must have the same width (both w or both x).' };
     const sf = dst.bits === 64 ? 1 : 0;
-    if (dst.sp || srcReg.sp) { if (dst.zr || srcReg.zr) return { error: 'SP と ZR の間は mov できません。' }; return word((sf << 31) | 0x11000000 | (m << 5) | d); }
+    if (dst.sp || srcReg.sp) { if (dst.zr || srcReg.zr) return { error: 'SP と ZR の間は mov できません。', errorEn: 'Cannot mov between SP and ZR.' }; return word((sf << 31) | 0x11000000 | (m << 5) | d); }
     return word((sf << 31) | (0x150 << 21) | (m << 16) | (31 << 5) | d);
   }
   if (mn === 'b' || mn === 'bl') {
     const target = branchTarget(ops[0], options); if (target == null) return { error: '飛び先のアドレスが読めません（0x… の形で書いてください）。', errorEn: 'Cannot read the branch target (write it as 0x… or a symbol name).' };
-    if ((target - at) % 4n !== 0n) return { error: '飛び先は 4 バイト境界で指定してください。' };
-    const delta = (target - at) / 4n; if (delta < -(1n << 25n) || delta >= (1n << 25n)) return { error: '飛び先が遠すぎます（±128 MB まで）。' };
+    if ((target - at) % 4n !== 0n) return { error: '飛び先は 4 バイト境界で指定してください。', errorEn: 'Branch target must be 4-byte aligned.' };
+    const delta = (target - at) / 4n; if (delta < -(1n << 25n) || delta >= (1n << 25n)) return { error: '飛び先が遠すぎます（±128 MB まで）。', errorEn: 'Branch target out of range (±128 MB).' };
     return word(((mn === 'bl' ? 1 : 0) << 31) | (0x05 << 26) | Number(BigInt.asUintN(26, delta)));
   }
   if (mn === 'cbz' || mn === 'cbnz') {
     const rt = regInfo(ops[0]);
-    if (!rt || rt.sp) return { error: `${mn} の 1 つ目は汎用レジスタ（w0〜w30 / x0〜x30）で指定してください。` };
+    if (!rt || rt.sp) return { error: `${mn} の 1 つ目は汎用レジスタ（w0〜w30 / x0〜x30）で指定してください。`, errorEn: `${mn} first operand must be a general-purpose register (w0–w30 / x0–x30).` };
     const target = branchTarget(ops[1], options); if (target == null) return { error: '飛び先のアドレスが読めません（0x… の形で書いてください）。', errorEn: 'Cannot read the branch target.' };
-    if ((target - at) % 4n !== 0n) return { error: '飛び先は 4 バイト境界で指定してください。' };
-    const delta = (target - at) / 4n; if (delta < -(1n << 18n) || delta >= (1n << 18n)) return { error: '条件分岐の飛び先が遠すぎます（±1 MB まで）。' };
+    if ((target - at) % 4n !== 0n) return { error: '飛び先は 4 バイト境界で指定してください。', errorEn: 'Branch target must be 4-byte aligned.' };
+    const delta = (target - at) / 4n; if (delta < -(1n << 18n) || delta >= (1n << 18n)) return { error: '条件分岐の飛び先が遠すぎます（±1 MB まで）。', errorEn: 'Conditional branch target out of range (±1 MB).' };
     const sf = rt.bits === 64 ? 1 : 0;
     const op = mn === 'cbnz' ? 1 : 0;
     return word((sf << 31) | (0x34 << 24) | (op << 24) | (Number(BigInt.asUintN(19, delta)) << 5) | rt.num);
   }
   if (mn === 'tbz' || mn === 'tbnz') {
     const rt = regInfo(ops[0]);
-    if (!rt || rt.sp) return { error: `${mn} の 1 つ目は汎用レジスタ（w0〜w30 / x0〜x30）で指定してください。` };
+    if (!rt || rt.sp) return { error: `${mn} の 1 つ目は汎用レジスタ（w0〜w30 / x0〜x30）で指定してください。`, errorEn: `${mn} first operand must be a general-purpose register (w0–w30 / x0–x30).` };
     const bit = immOf(ops[1]);
     const maxBit = rt.bits === 64 ? 63n : 31n;
-    if (bit == null || bit < 0n || bit > maxBit) return { error: `${mn} のビット番号は 0〜${maxBit} で指定してください。` };
+    if (bit == null || bit < 0n || bit > maxBit) return { error: `${mn} のビット番号は 0〜${maxBit} で指定してください。`, errorEn: `${mn} bit index must be 0–${maxBit}.` };
     const target = branchTarget(ops[2], options); if (target == null) return { error: '飛び先のアドレスが読めません（0x… の形で書いてください）。', errorEn: 'Cannot read the branch target.' };
-    if ((target - at) % 4n !== 0n) return { error: '飛び先は 4 バイト境界で指定してください。' };
-    const delta = (target - at) / 4n; if (delta < -(1n << 13n) || delta >= (1n << 13n)) return { error: `${mn} の飛び先が遠すぎます（±32 KB まで）。` };
+    if ((target - at) % 4n !== 0n) return { error: '飛び先は 4 バイト境界で指定してください。', errorEn: 'Branch target must be 4-byte aligned.' };
+    const delta = (target - at) / 4n; if (delta < -(1n << 13n) || delta >= (1n << 13n)) return { error: `${mn} の飛び先が遠すぎます（±32 KB まで）。`, errorEn: `${mn} branch target out of range (±32 KB).` };
     const bitNum = Number(bit);
     const b5 = (bitNum >>> 5) & 1;
     const b40 = bitNum & 0x1F;
@@ -358,10 +358,10 @@ function assembleOneRaw(text, at, options = {}) {
   const bc = /^b\.(\w+)$/.exec(mn);
   if (bc) {
     const condName = COND_ALIASES[bc[1]] || bc[1];
-    const cond = CONDS.indexOf(condName); if (cond < 0) return { error: '知らない条件です: ' + bc[1] };
+    const cond = CONDS.indexOf(condName); if (cond < 0) return { error: '知らない条件です: ' + bc[1], errorEn: 'Unknown condition code: ' + bc[1] };
     const target = branchTarget(ops[0], options); if (target == null) return { error: '飛び先のアドレスが読めません。', errorEn: 'Cannot read the branch target.' };
-    if ((target - at) % 4n !== 0n) return { error: '飛び先は 4 バイト境界で指定してください。' };
-    const delta = (target - at) / 4n; if (delta < -(1n << 18n) || delta >= (1n << 18n)) return { error: '条件分岐の飛び先が遠すぎます（±1 MB まで）。' };
+    if ((target - at) % 4n !== 0n) return { error: '飛び先は 4 バイト境界で指定してください。', errorEn: 'Branch target must be 4-byte aligned.' };
+    const delta = (target - at) / 4n; if (delta < -(1n << 18n) || delta >= (1n << 18n)) return { error: '条件分岐の飛び先が遠すぎます（±1 MB まで）。', errorEn: 'Conditional branch target out of range (±1 MB).' };
     return word((0x54 << 24) | (Number(BigInt.asUintN(19, delta)) << 5) | cond);
   }
   const ext = encodeArm64Extended(mn, ops, at, options, line);
@@ -489,31 +489,33 @@ export function decodeArm64PatchWord(wordVal, at = 0n) {
 
 function word(v) { const out = new Uint8Array(4); out[0] = v & 0xff; out[1] = (v >>> 8) & 0xff; out[2] = (v >>> 16) & 0xff; out[3] = (v >>> 24) & 0xff; return { bytes: out }; }
 function checkOperandArity(mn, ops) {
-  if (mn === 'nop') return ops.length === 0 ? null : 'nop は operand を取りません。';
-  if (mn === 'ret') return ops.length <= 1 ? null : 'ret は 0 または 1 個の operand（x0〜x30）で指定してください。';
-  if (mn === 'brk') return ops.length === 1 ? null : 'brk は即値 1 個（#0〜#65535）で指定してください。';
+  if (mn === 'nop') return ops.length === 0 ? null : { error: 'nop は operand を取りません。', errorEn: 'nop takes no operands.' };
+  if (mn === 'ret') return ops.length <= 1 ? null : { error: 'ret は 0 または 1 個の operand（x0〜x30）で指定してください。', errorEn: 'ret takes 0 or 1 operand (x0–x30).' };
+  if (mn === 'brk') return ops.length === 1 ? null : { error: 'brk は即値 1 個（#0〜#65535）で指定してください。', errorEn: 'brk takes 1 immediate operand (#0–#65535).' };
   if (mn === 'mov' || mn === 'movz' || mn === 'movn') {
     if (ops.length === 2) return null;
-    if (mn === 'movz') return 'movz はレジスタと即値（#0〜#65535）で指定してください。';
-    if (mn === 'movn') return 'movn はレジスタと即値（#0〜#65535）で指定してください。';
-    return 'mov はレジスタ 2 個か、レジスタと即値（#-65536〜#65535）で指定してください。';
+    if (mn === 'movz') return { error: 'movz はレジスタと即値（#0〜#65535）で指定してください。', errorEn: 'movz takes a register and an immediate (#0–#65535).' };
+    if (mn === 'movn') return { error: 'movn はレジスタと即値（#0〜#65535）で指定してください。', errorEn: 'movn takes a register and an immediate (#0–#65535).' };
+    return { error: 'mov はレジスタ 2 個か、レジスタと即値（#-65536〜#65535）で指定してください。', errorEn: 'mov takes 2 registers, or a register and an immediate (#-65536–#65535).' };
   }
-  if (mn === 'b' || mn === 'bl') return ops.length === 1 ? null : (mn === 'b' ? 'b は飛び先 1 個で指定してください。' : 'bl は飛び先 1 個で指定してください。');
-  if (mn === 'cbz' || mn === 'cbnz') return ops.length === 2 ? null : `${mn} はレジスタと飛び先の 2 個で指定してください。`;
-  if (mn === 'tbz' || mn === 'tbnz') return ops.length === 3 ? null : `${mn} はレジスタ・ビット番号・飛び先の 3 個で指定してください。`;
-  if (/^b\.\w+$/.test(mn)) return ops.length === 1 ? null : '条件分岐は飛び先 1 個で指定してください。';
+  if (mn === 'b' || mn === 'bl') return ops.length === 1 ? null : (mn === 'b'
+    ? { error: 'b は飛び先 1 個で指定してください。', errorEn: 'b takes 1 branch target.' }
+    : { error: 'bl は飛び先 1 個で指定してください。', errorEn: 'bl takes 1 branch target.' });
+  if (mn === 'cbz' || mn === 'cbnz') return ops.length === 2 ? null : { error: `${mn} はレジスタと飛び先の 2 個で指定してください。`, errorEn: `${mn} takes 2 operands: a register and a branch target.` };
+  if (mn === 'tbz' || mn === 'tbnz') return ops.length === 3 ? null : { error: `${mn} はレジスタ・ビット番号・飛び先の 3 個で指定してください。`, errorEn: `${mn} takes 3 operands: a register, bit index, and branch target.` };
+  if (/^b\.\w+$/.test(mn)) return ops.length === 1 ? null : { error: '条件分岐は飛び先 1 個で指定してください。', errorEn: 'Conditional branch takes 1 branch target.' };
   return null;
 }
 function checkMoveWideShift(mn, ops, dstBits) {
-  const movMsg = 'mov はレジスタ 2 個か、レジスタと即値（#-65536〜#65535）で指定してください。';
-  const wideMsg = `${mn} はレジスタと即値（#0〜#65535）に LSL #0/#16/#32/#48（W 形式は #0/#16）を指定してください。`;
-  const msg = mn === 'mov' ? movMsg : wideMsg;
-  if (ops[0] && ops[0].shift) return msg;
+  const movErr = { error: 'mov はレジスタ 2 個か、レジスタと即値（#-65536〜#65535）で指定してください。', errorEn: 'mov takes 2 registers, or a register and an immediate (#-65536–#65535).' };
+  const wideErr = { error: `${mn} はレジスタと即値（#0〜#65535）に LSL #0/#16/#32/#48（W 形式は #0/#16）を指定してください。`, errorEn: `${mn} takes a register and an immediate (#0–#65535) with LSL #0/#16/#32/#48 (W forms: #0/#16).` };
+  const err = mn === 'mov' ? movErr : wideErr;
+  if (ops[0] && ops[0].shift) return err;
   const sh = ops[1] && ops[1].shift;
   if (!sh) return null;
-  if (mn === 'mov') return msg;
-  if (sh.op !== 'lsl' || !Number.isInteger(sh.amount) || sh.amount < 0 || sh.amount > 48 || sh.amount % 16 !== 0) return msg;
-  if (dstBits === 32 && sh.amount > 16) return msg;
+  if (mn === 'mov') return err;
+  if (sh.op !== 'lsl' || !Number.isInteger(sh.amount) || sh.amount < 0 || sh.amount > 48 || sh.amount % 16 !== 0) return err;
+  if (dstBits === 32 && sh.amount > 16) return err;
   return null;
 }
 function regNum(op) { if (!op || op.k !== 'reg') return null; if (op.cls === 'zr' || op.cls === 'sp') return 31; if (op.cls !== 'gp') return null; return op.num; }
@@ -586,33 +588,243 @@ export function parseHexBytes(text) { const raw = String(text || '').trim(); if 
 export function isHexBytes(text) { const raw = String(text || '').trim(); if (!raw) return false; if (/^(?:0x)?[0-9a-f]+$/i.test(raw)) { const s = raw.replace(/^0x/i, ''); return s.length > 0 && s.length % 2 === 0; } return /^(?:0x)?[0-9a-f]{2}(?:[\s,]+(?:0x)?[0-9a-f]{2})+$/i.test(raw); }
 
 export function validatePatchRange(region, addr, length, fileSize, instruction = true) {
-  if (!region) return { error: 'コードのセクションが見つかりません。' };
+  if (!region) return { error: 'コードのセクションが見つかりません。', errorEn: 'Code section not found.' };
   let a;
-  try { a = integerBigInt(addr, 'address'); } catch { return { error: 'アドレスが不正です。' }; }
+  try { a = integerBigInt(addr, 'address'); } catch { return { error: 'アドレスが不正です。', errorEn: 'Invalid address.' }; }
   const n = length;
-  if (typeof n !== 'number' || !Number.isSafeInteger(n) || n <= 0) return { error: '書き換える長さが不正です。' };
-  if (instruction && ((a - region.vmAddr) % 4n !== 0n || n !== 4)) return { error: '命令の位置と長さは 4 バイト境界で指定してください。' };
-  const rel = a - region.vmAddr; if (rel < 0n || rel + BigInt(n) > region.size) return { error: 'アドレスがコードのセクション範囲外です。' };
+  if (typeof n !== 'number' || !Number.isSafeInteger(n) || n <= 0) return { error: '書き換える長さが不正です。', errorEn: 'Invalid patch length.' };
+  if (instruction && ((a - region.vmAddr) % 4n !== 0n || n !== 4)) return { error: '命令の位置と長さは 4 バイト境界で指定してください。', errorEn: 'Instruction address and length must be 4-byte aligned.' };
+  const rel = a - region.vmAddr; if (rel < 0n || rel + BigInt(n) > region.size) return { error: 'アドレスがコードのセクション範囲外です。', errorEn: 'Address is outside the code section.' };
   const offset = region.fileOffset + rel;
   let totalSize = null;
   if (fileSize != null) {
-    try { totalSize = integerBigInt(fileSize, 'fileSize'); } catch { return { error: 'ファイルサイズが不正です。' }; }
-    if (totalSize < 0n) return { error: 'ファイルサイズが不正です。' };
+    try { totalSize = integerBigInt(fileSize, 'fileSize'); } catch { return { error: 'ファイルサイズが不正です。', errorEn: 'Invalid file size.' }; }
+    if (totalSize < 0n) return { error: 'ファイルサイズが不正です。', errorEn: 'Invalid file size.' };
   }
-  if (offset < 0n || (totalSize != null && offset + BigInt(n) > totalSize)) return { error: '書き換え位置がファイル範囲外です。' };
+  if (offset < 0n || (totalSize != null && offset + BigInt(n) > totalSize)) return { error: '書き換え位置がファイル範囲外です。', errorEn: 'Patch offset is outside the file bounds.' };
   return { ok: true, fileOffset: offset };
 }
 
 export function validateMultiInstructionPatchRange(region, addr, length, fileSize) {
-  if (!region) return { error: 'コードのセクションが見つかりません。' };
+  if (!region) return { error: 'コードのセクションが見つかりません。', errorEn: 'Code section not found.' };
   let a;
-  try { a = integerBigInt(addr, 'address'); } catch { return { error: 'アドレスが不正です。' }; }
+  try { a = integerBigInt(addr, 'address'); } catch { return { error: 'アドレスが不正です。', errorEn: 'Invalid address.' }; }
   const n = length;
   if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 4 || n % 4 !== 0) {
-    return { error: '命令の長さは 4 バイトの倍数で指定してください。' };
+    return { error: '命令の長さは 4 バイトの倍数で指定してください。', errorEn: 'Instruction length must be a multiple of 4 bytes.' };
   }
-  if ((a - region.vmAddr) % 4n !== 0n) return { error: '命令の位置は 4 バイト境界で指定してください。' };
+  if ((a - region.vmAddr) % 4n !== 0n) return { error: '命令の位置は 4 バイト境界で指定してください。', errorEn: 'Instruction address must be 4-byte aligned.' };
   return validatePatchRange(region, a, n, fileSize, false);
 }
 
 export function hexOf(bytes) { return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0').toUpperCase()).join(' '); }
+
+function toBigIntSafe(value) {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
+  if (typeof value === 'string' && value.trim()) {
+    try { return BigInt(value.trim()); } catch { return null; }
+  }
+  return null;
+}
+
+export function patchVirtualAddress(item, regions) {
+  if (!item) return null;
+  if (item.addr != null) return toBigIntSafe(item.addr);
+  if (item.offset == null) return null;
+  const off = toBigIntSafe(item.offset);
+  if (off == null) return null;
+  for (const r of regions || []) {
+    if (!r || r.zerofill || r.nobits || r.fileOffset == null || r.vmAddr == null || r.size == null) continue;
+    const fileSize = r.fileSize != null ? toBigIntSafe(r.fileSize) : null;
+    if (r.fileSize != null && (fileSize == null || fileSize <= 0n)) continue;
+    const fileStart = toBigIntSafe(r.fileOffset);
+    const vmAddr = toBigIntSafe(r.vmAddr);
+    const size = fileSize ?? toBigIntSafe(r.size);
+    if (fileStart != null && vmAddr != null && size != null && size > 0n && off >= fileStart && off < fileStart + size) {
+      return vmAddr + (off - fileStart);
+    }
+  }
+  return null;
+}
+
+export function overlayFilePatches(patches, fileBytes) {
+  if (!(fileBytes instanceof Uint8Array) || !fileBytes.length || !patches || typeof patches.list !== 'function' || !(patches.size > 0)) {
+    return fileBytes;
+  }
+  const lenBig = BigInt(fileBytes.length);
+  let out = null;
+  for (const item of patches.list()) {
+    if (!item?.after?.length || item.offset == null) continue;
+    let off;
+    try { off = BigInt(item.offset); } catch { continue; }
+    const end = off + BigInt(item.after.length);
+    if (end <= 0n || off >= lenBig) continue;
+    if (!out) out = Uint8Array.from(fileBytes);
+    const lo = off > 0n ? off : 0n;
+    const hi = end < lenBig ? end : lenBig;
+    for (let cur = lo; cur < hi; cur++) {
+      out[Number(cur)] = item.after[Number(cur - off)];
+    }
+  }
+  return out || fileBytes;
+}
+
+export function overlayVirtualPatches(patches, regions, addr, bytes) {
+  if (!(bytes instanceof Uint8Array) || !bytes.length || !patches || typeof patches.list !== 'function' || !(patches.size > 0)) {
+    return bytes;
+  }
+  let start;
+  try { start = BigInt(addr); } catch { return bytes; }
+  const end = start + BigInt(bytes.length);
+  let out = null;
+  for (const item of patches.list()) {
+    if (!item?.after?.length) continue;
+    const patchStart = patchVirtualAddress(item, regions);
+    if (patchStart == null) continue;
+    const patchEnd = patchStart + BigInt(item.after.length);
+    if (patchEnd <= start || patchStart >= end) continue;
+    if (!out) out = Uint8Array.from(bytes);
+    const lo = patchStart > start ? patchStart : start;
+    const hi = patchEnd < end ? patchEnd : end;
+    for (let cur = lo; cur < hi; cur++) {
+      out[Number(cur - start)] = item.after[Number(cur - patchStart)];
+    }
+  }
+  return out || bytes;
+}
+
+const patchedBackendCache = new WeakMap();
+
+export function patchedBackendFor(backend, patches, regions = []) {
+  if (!backend || !patches || typeof patches.list !== 'function' || !(patches.size > 0)) {
+    return backend;
+  }
+  const version = patches.version ?? 0;
+  const size = patches.size ?? 0;
+  const cached = patchedBackendCache.get(backend);
+  if (cached && cached.patches === patches && cached.version === version && cached.size === size && cached.regions === regions) {
+    return cached.wrapper;
+  }
+  const regionList = Array.isArray(regions) ? regions : [];
+  const regionById = new Map();
+  for (const r of regionList) {
+    if (r && r.id != null) {
+      regionById.set(r.id, r);
+      regionById.set(String(r.id), r);
+    }
+  }
+  const activeItems = patches.list();
+  const patchRanges = activeItems
+    .filter((it) => it?.after?.length)
+    .map((it) => {
+      const start = patchVirtualAddress(it, regionList);
+      return start == null ? null : { item: it, start, end: start + BigInt(it.after.length) };
+    })
+    .filter(Boolean);
+
+  const patchedFetchChunk = async (regionId, chunkIdx, needText, opts) => {
+    const entry = await backend.fetchChunk(regionId, chunkIdx, needText, opts);
+    if (!entry || !patchRanges.length) return entry;
+    const region = regionById.get(regionId) ?? regionById.get(String(regionId));
+    if (!region || region.vmAddr == null) return entry;
+    const vmAddr = BigInt(region.vmAddr);
+    const chunkBaseRow = BigInt(chunkIdx) * 1024n;
+    const chunkStartAddr = vmAddr + chunkBaseRow * 4n;
+    const rowCount = Array.isArray(entry.mn) ? entry.mn.length : (entry.bytes instanceof Uint8Array ? Math.floor(entry.bytes.length / 4) : 1024);
+    const chunkEndAddr = chunkStartAddr + BigInt(rowCount) * 4n;
+    const overlapping = patchRanges.filter((pr) => pr.end > chunkStartAddr && pr.start < chunkEndAddr);
+    if (!overlapping.length) return entry;
+    const out = { ...entry };
+    if (entry.bytes instanceof Uint8Array) {
+      out.bytes = overlayVirtualPatches(patches, regionList, chunkStartAddr, entry.bytes);
+    }
+    if (Array.isArray(entry.mn)) out.mn = entry.mn.slice();
+    if (Array.isArray(entry.ops)) out.ops = entry.ops.slice();
+    for (const pr of overlapping) {
+      const loRow = pr.start > chunkStartAddr ? Number((pr.start - chunkStartAddr) / 4n) : 0;
+      const hiRow = pr.end < chunkEndAddr ? Number((pr.end - chunkStartAddr + 3n) / 4n) : rowCount;
+      for (let idx = Math.max(0, loRow); idx < Math.min(rowCount, hiRow); idx++) {
+        const rowAddr = chunkStartAddr + BigInt(idx * 4);
+        let disp = patchedInstructionDisplay(patches, rowAddr);
+        if (!disp && out.bytes instanceof Uint8Array && idx * 4 + 4 <= out.bytes.length) {
+          const w = (out.bytes[idx * 4] | (out.bytes[idx * 4 + 1] << 8) | (out.bytes[idx * 4 + 2] << 16) | (out.bytes[idx * 4 + 3] << 24)) >>> 0;
+          const dec = decodeArm64PatchWord(w, rowAddr);
+          disp = dec ? { mn: dec.mn, ops: dec.ops } : { mn: '.inst', ops: '0x' + w.toString(16).padStart(8, '0') };
+        }
+        if (disp) {
+          if (out.mn) out.mn[idx] = disp.mn;
+          if (out.ops) out.ops[idx] = disp.ops;
+        }
+      }
+    }
+    return out;
+  };
+
+  const patchedReadAt = async (addr, len, text, opts) => {
+    const res = await backend.readAt(addr, len, text, opts);
+    if (!res || !res.found || !(res.bytes instanceof Uint8Array)) return res;
+    const patched = overlayVirtualPatches(patches, regionList, addr, res.bytes);
+    return patched === res.bytes ? res : { ...res, bytes: patched };
+  };
+
+  const patchedReadBytes = typeof backend.readBytes === 'function'
+    ? async (addr, len) => {
+        const raw = await backend.readBytes(addr, len);
+        return raw instanceof Uint8Array ? overlayVirtualPatches(patches, regionList, addr, raw) : raw;
+      }
+    : null;
+
+  const patchedReadByte = typeof backend.readByte === 'function'
+    ? async (addr) => {
+        const raw = await backend.readByte(addr);
+        if (typeof raw !== 'number') return raw;
+        const patched = overlayVirtualPatches(patches, regionList, addr, new Uint8Array([raw]));
+        return patched[0];
+      }
+    : null;
+
+  const patchedDisassembleAt = typeof backend.disassembleAt === 'function'
+    ? async (addr, options = {}) => {
+        if (typeof backend._disassembleBytes === 'function' && backend.formatId !== 'macho') {
+          const architecture = options.architecture || backend.platformInfo?.capability?.architecture || 'arm64';
+          const support = typeof backend.probeArchitectures === 'function' ? await backend.probeArchitectures() : null;
+          if (support && !support?.support?.[architecture]) return { supported: false, architecture, instructions: [] };
+          const requestedLength = Number(Math.min(1024 * 1024, options.length || 4096));
+          const read = await patchedReadAt(addr, requestedLength, false, options);
+          if (!read?.found) return { supported: true, architecture, instructions: [], found: false };
+          const readLength = Number(read.bytes?.length ?? 0);
+          const readComplete = readLength >= requestedLength;
+          const result = await backend._disassembleBytes(read.bytes, addr, architecture, backend.gen, {
+            priority: options.priority,
+            signal: options.signal,
+            transferredOwnedBytes: false,
+          });
+          return { supported: true, architecture, found: true, region: read.region ?? null, fileOffset: read.fileOffset ?? null, ...result, requestedLength, readLength, readComplete };
+        }
+        const decoded = await backend.disassembleAt(addr, options);
+        if (!decoded?.found || !Array.isArray(decoded.instructions)) return decoded;
+        const instructions = decoded.instructions.map((insn) => {
+          if (insn?.address == null) return insn;
+          const disp = patchedInstructionDisplay(patches, insn.address);
+          if (!disp) return insn;
+          return { ...insn, mnemonic: disp.mn, opStr: disp.ops, operands: disp.ops };
+        });
+        return { ...decoded, instructions };
+      }
+    : null;
+
+  const wrapper = new Proxy(backend, {
+    get(target, prop) {
+      if (prop === 'fetchChunk') return patchedFetchChunk;
+      if (prop === 'readAt') return patchedReadAt;
+      if (prop === 'readBytes' && patchedReadBytes) return patchedReadBytes;
+      if (prop === 'readByte' && patchedReadByte) return patchedReadByte;
+      if (prop === 'disassembleAt' && patchedDisassembleAt) return patchedDisassembleAt;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  patchedBackendCache.set(backend, { patches, version, size, regions, wrapper });
+  return wrapper;
+}

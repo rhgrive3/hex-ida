@@ -1609,7 +1609,7 @@ export function showPatches(app, targetAddr = null) {
 
     /* いちばん使う操作を上にまとめる（散らばっていたボタンを 1 か所に） */
     const chips = el('div', 'chips patch-toolbar');
-    if (capability.supported === true) {
+    if (capability.supported === true || app?.store?.get?.('file') || (app?.store?.get?.('regions')?.length > 0)) {
       if (targetAddr != null) {
         chips.append(button(pick(`この場所を書き換える (${addrHex(targetAddr)})`, `Patch here (${addrHex(targetAddr)})`), 'chip strong', () => {
           showPatchEditor(app, targetAddr, null, { onChange: render });
@@ -1826,9 +1826,12 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   const sheet = new Sheet(pick('命令を書き換える', 'Patch instruction'), { size: 'wide' });
   sheet.root.classList.add('patch-studio');
   const capability = instructionPatchCapability(app);
-  if (capability.supported !== true) {
-    sheet.body.append(noteBox(capability.reason));
-    return;
+  const asmSupported = capability.supported === true;
+  if (!asmSupported) {
+    sheet.body.append(noteBox(pick(
+      `${capability.reason} 16 進バイト編集とクイックパッチは利用できます。`,
+      `${capability.reason} Hex byte editing and quick patches remain available.`,
+    )));
   }
   let normalizedAddr = null;
   if (typeof addr === 'bigint') {
@@ -1846,8 +1849,8 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   const region = patchRegionForAddress(app, addr);
   if (!region) { sheet.body.append(noteBox(pick('コードのセクションが見つかりません。', 'Code section not found.'))); return; }
   const file = app.store.get('file');
-  const range = validatePatchRange(region, addr, 4, file && file.size, true);
-  if (range.error) { sheet.body.append(noteBox(range.error)); return; }
+  const range = validatePatchRange(region, addr, asmSupported ? 4 : 1, file && file.size, asmSupported);
+  if (range.error) { sheet.body.append(noteBox(pick(range.error, range.errorEn || range.error))); return; }
   const fileOffset = range.fileOffset;
   const activePatch = app.patches?.at?.(fileOffset)
     || app.patches?.byAddress?.(addr)
@@ -1906,10 +1909,12 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
 
   /* 自分で書く — 打つそばから組み立てて、前 → 後 を見せる */
   sheet.body.append(heading(pick('自分で書く（その場で組み立て）', 'Assemble (live)')));
-  let mode = activePatch && typeof activePatch.text === 'string' && isHexBytes(activePatch.text) && !activePatch.source ? 'hex' : 'asm';
+  const preferHex = !asmSupported || options?.mode === 'hex' || (!options?.mode && app?.viewer?.mode === 'hex');
+  let mode = activePatch && typeof activePatch.text === 'string' && isHexBytes(activePatch.text) && !activePatch.source ? 'hex' : (preferHex ? 'hex' : 'asm');
   const modeBar = el('div', 'chips patch-mode');
   const asmModeBtn = button(pick('アセンブリ', 'Assembly'), 'chip', () => setMode('asm'));
   const hexModeBtn = button(pick('16 進', 'Hex'), 'chip', () => setMode('hex'));
+  if (!asmSupported) asmModeBtn.disabled = true;
   modeBar.append(asmModeBtn, hexModeBtn);
   sheet.body.append(modeBar);
 
@@ -1945,7 +1950,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
     'Enter stages the patch, Shift+Enter adds a line. Separate instructions with ";" or new lines; text after // is ignored.\n' +
     'Branch targets may be 0x… addresses or symbol names (e.g. bl _strlen). Large mov constants expand to movz + movk automatically.',
   )));
-  sheet.body.append(disclosure(pick('書ける命令の一覧', 'Supported instructions'), /** @type {any} */ ({
+  if (asmSupported) sheet.body.append(disclosure(pick('書ける命令の一覧', 'Supported instructions'), /** @type {any} */ ({
     build: (body) => {
       body.append(para(ARM64_PATCH_MNEMONICS.join('  '), 'mono'));
       const ex = list();
@@ -1979,16 +1984,18 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
 
   let candidate = null;
   function setMode(next) {
+    if (next === 'asm' && !asmSupported) return;
     if (next === mode) return;
     if (candidate?.ok) src.value = next === 'hex' ? hexOf(candidate.bytes) : (candidate.lines || []).filter(Boolean).join('\n');
     mode = next;
     refresh();
   }
   function refresh() {
+    if (mode === 'asm' && !asmSupported) mode = 'hex';
     asmModeBtn.setAttribute('aria-pressed', String(mode === 'asm'));
     hexModeBtn.setAttribute('aria-pressed', String(mode === 'hex'));
-    src.placeholder = mode === 'hex' ? '1F 20 03 D5' : pick('例: mov w0, #1 ⏎ ret', 'e.g. mov w0, #1 ⏎ ret');
-    candidate = buildPatchInput(mode, src.value, addr, { resolveSymbol });
+    src.placeholder = mode === 'hex' ? (asmSupported ? '1F 20 03 D5' : '90 / 31 C0 C3') : pick('例: mov w0, #1 ⏎ ret', 'e.g. mov w0, #1 ⏎ ret');
+    candidate = buildPatchInput(mode, src.value, addr, { resolveSymbol, alignment: asmSupported ? 4 : 1 });
     renderSyntax();
     preview.replaceChildren();
     warnBox.replaceChildren();
@@ -2001,7 +2008,9 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
     applyBtn.disabled = false;
     const n = candidate.bytes.length / 4;
     status.className = 'patch-status patch-ok';
-    status.textContent = pick(`${n} 命令 · ${candidate.bytes.length} バイト`, `${n} instruction${n === 1 ? '' : 's'} · ${candidate.bytes.length} bytes`);
+    status.textContent = asmSupported && candidate.bytes.length % 4 === 0
+      ? pick(`${n} 命令 · ${candidate.bytes.length} バイト`, `${n} instruction${n === 1 ? '' : 's'} · ${candidate.bytes.length} bytes`)
+      : pick(`${candidate.bytes.length} バイト`, `${candidate.bytes.length} byte${candidate.bytes.length === 1 ? '' : 's'}`);
     if (originals.length < n) ensureOriginals(n);
     const plan = planPatchPreview({ addr, bytes: candidate.bytes, lines: candidate.lines, originals, availableBytes, functionEnd: fnRange?.end ?? null });
     const head = el('div', 'patch-row patch-row-head');
@@ -2054,11 +2063,12 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   refresh();
 
   function applyEditor() {
-    candidate = buildPatchInput(mode, src.value, addr, { resolveSymbol });
+    if (mode === 'asm' && !capability.supported) { toast(capability.reason); return; }
+    candidate = buildPatchInput(mode, src.value, addr, { resolveSymbol, alignment: asmSupported ? 4 : 1 });
     if (!candidate.ok) { refresh(); toast(candidate.error); return; }
     const kind = candidate.kind;
     const text = kind === 'hex' ? hexOf(candidate.bytes) : candidate.lines.join('; ');
-    commit(candidate.bytes, text, { rawHex: false, lines: kind === 'asm' ? candidate.lines : null, source: kind === 'asm' ? src.value.trim() : null });
+    commit(candidate.bytes, text, { rawHex: kind === 'hex' && !asmSupported, lines: kind === 'asm' ? candidate.lines : null, source: kind === 'asm' ? src.value.trim() : null });
   }
 
   function applyRawHex(text) {
@@ -2068,6 +2078,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   }
 
   async function apply(text) {
+    if (!capability.supported) { toast(capability.reason); return; }
     const built = assemble(text, addr);
     if (built.error) { alertDialog(pick('組み立てられません', 'Assembly error'), pick(built.error, built.errorEn || built.error)); return; }
     commit(built.bytes, built.lines.join('; '), { lines: built.lines });
@@ -2102,7 +2113,7 @@ async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = 
     : (bytes.length === 4
       ? validatePatchRange(region, addr, bytes.length, file && file.size, true)
       : validateMultiInstructionPatchRange(region, addr, bytes.length, file && file.size));
-  if (valid.error) return { ok: false, error: valid.error };
+  if (valid.error) return { ok: false, error: pick(valid.error, valid.errorEn || valid.error) };
   const prevPatch = app.patches?.at?.(valid.fileOffset) || null;
   // Replacing our own patch at the same start: drop it first so "before"
   // stays the original file bytes and the new patch may change length.
@@ -2149,11 +2160,13 @@ export async function quickPatchAt(app, addr, actionId, insnArg = null) {
   const atFunctionStart = !fnRange || fnRange.start == null || BigInt(fnRange.start) === a;
   const action = patchQuickActions(insn, { addr: a, availableBytes: 8, atFunctionStart, arch: capability.architecture }).find((x) => x.id === actionId);
   if (!action) {
+    if (capability.supported !== true) { toast(capability.reason); return false; }
     toast(actionId === 'invert'
       ? pick('この命令は条件分岐ではありません。', 'This instruction is not a conditional branch.')
       : pick('この命令にはその書き換えを使えません。', 'That patch does not apply to this instruction.'));
     return false;
   }
+  if (!action.hex && capability.supported !== true) { toast(capability.reason); return false; }
   const built = action.hex ? { bytes: parseHexBytes(action.text), lines: null } : assemble(action.text, a);
   if (built.error || !built.bytes) { toast(pick(built.error || '組み立てられません', built.errorEn || 'Assembly error')); return false; }
   const staged = await stageInstructionPatch(app, { addr: a, region, bytes: built.bytes, text: action.hex ? action.text : built.lines.join('; '), rawHex: !!action.hex, lines: built.lines, snap });
@@ -2177,28 +2190,33 @@ function undoToast(app, message) {
  */
 export async function stagePatchText(app, addr, text, { hex = null } = {}) {
   const capability = instructionPatchCapability(app);
-  if (capability.supported !== true) return { ok: false, error: capability.reason };
+  const mode = hex === true || (hex == null && looksLikeHexInput(text)) ? 'hex' : 'asm';
+  if (mode !== 'hex' && capability.supported !== true) return { ok: false, error: capability.reason };
   let a;
   try { a = BigInt(addr); } catch { return { ok: false, error: pick('アドレスが不正です。', 'Invalid address.') }; }
   const region = patchRegionForAddress(app, a);
   if (!region) return { ok: false, error: pick('コードのセクションが見つかりません。', 'Code section not found.') };
   const snap = captureAppEpoch(app);
-  const mode = hex === true || (hex == null && looksLikeHexInput(text)) ? 'hex' : 'asm';
-  const built = buildPatchInput(mode, text, a, { resolveSymbol: symbolResolver(app) });
+  const asmSupported = capability.supported === true;
+  const built = buildPatchInput(mode, text, a, { resolveSymbol: symbolResolver(app), alignment: asmSupported ? 4 : 1 });
   if (!built.ok) return { ok: false, error: built.error };
   const file = app.store.get('file');
-  const range = validatePatchRange(region, a, 4, file && file.size, true);
+  const range = validatePatchRange(region, a, asmSupported ? 4 : 1, file && file.size, asmSupported);
   const replacing = !range.error ? (app.patches?.at?.(range.fileOffset) || null) : null;
   const staged = await stageInstructionPatch(app, {
     addr: a, region, bytes: built.bytes,
     text: mode === 'hex' ? hexOf(built.bytes) : built.lines.join('; '),
+    rawHex: mode === 'hex' && !asmSupported,
     lines: mode === 'asm' ? built.lines : null,
     source: mode === 'asm' ? String(text).trim() : null,
     replacing, snap,
   });
   if (staged.stale) return staged;
   if (!staged.ok) return staged;
-  undoToast(app, pick(`書き換えました（${built.bytes.length / 4} 命令）`, `Patched (${built.bytes.length / 4} instruction${built.bytes.length === 4 ? '' : 's'})`));
+  const label = asmSupported && built.bytes.length % 4 === 0
+    ? pick(`書き換えました（${built.bytes.length / 4} 命令）`, `Patched (${built.bytes.length / 4} instruction${built.bytes.length === 4 ? '' : 's'})`)
+    : pick(`書き換えました（${built.bytes.length} バイト）`, `Patched (${built.bytes.length} byte${built.bytes.length === 1 ? '' : 's'})`);
+  undoToast(app, label);
   return { ok: true, bytes: built.bytes, lines: built.lines };
 }
 

@@ -32,7 +32,7 @@ import { foldShapes } from './shapes.js';
 import { normalizeSchemaRecoveryLimit, recoverSchemas } from './schema.js';
 import { annotateSchemaResult, dependencyCompleteness, schemaDependencyGeneration, schemaResultSatisfies } from './analysis/schema-recovery-contract.js';
 import { NoteStore, noteKeyFromBinaryId, findLegacyV3NoteKey, legacyV2NoteKeyFor, legacyNoteKeyForSlice, EMPTY_NOTES } from './names.js';
-import { PatchSet, patchedInstructionDisplay } from './patch.js';
+import { PatchSet, patchedInstructionDisplay, patchedBackendFor } from './patch.js';
 import { uiRoot } from './ui-root.js';
 import { PluginHost } from './plugins.js';
 import { showTools, prettyName } from './tools.js';
@@ -1250,6 +1250,8 @@ export class App {
       this.lastGoal = null;
       this.lastGoalContext = null;
       clearAnalysisCache();
+      this.__hexDecompileCache?.clear?.();
+      this._pseudocodeCache?.clear?.();
     }
     if (this.viewer) this.viewer.clearBlockOverlay();
   }
@@ -1804,7 +1806,8 @@ export class App {
     const epoch = this.backend.gen;
     const seq = this._analyzeSeq = (Number.isSafeInteger(this._analyzeSeq) ? this._analyzeSeq : 0) + 1;
     try {
-      const res=await analyzeFunctionCached(this.backend,region,startRow,endRow,sym);
+      const effectiveBackend = patchedBackendFor(this.backend, this.patches, this.store.get('regions') || [region]);
+      const res=await analyzeFunctionCached(effectiveBackend,region,startRow,endRow,sym);
       if(epoch!==this.backend.gen || this.store.get('sliceIndex')<0 || this.executableRegionFor(range.start)!==region)return null;
       let out=res;
       let completeness={complete:range.complete!==false,reason:range.reason||null,provenance:range.provenance,regionId:region.id};
@@ -2888,7 +2891,20 @@ export class App {
       const orig = patches[method].bind(patches);
       patches[method] = (...args) => {
         const result = orig(...args);
-        if (this.patches === patches) this.viewer?.invalidate?.();
+        if (this.patches === patches) {
+          this.viewer?.invalidate?.();
+          this.__hexDecompileCache?.clear?.();
+          this._pseudocodeCache?.clear?.();
+          clearAnalysisCache();
+          if (this._livePropagation?.notifyBulk) {
+            this._livePropagation.notifyBulk('patches');
+          } else if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function') {
+            this._livePropagationEpoch = (this._livePropagationEpoch || 0) + 1;
+            document.dispatchEvent(new CustomEvent('hex:analysis-propagated', {
+              detail: { bulk: true, kind: 'patches', epoch: this._livePropagationEpoch },
+            }));
+          }
+        }
         if (!this._applyingDelta && this.patches === patches) {
           this.store.set({ patches: this.patches.size });
           this.scheduleDeltaSave();

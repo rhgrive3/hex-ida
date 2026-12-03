@@ -15,6 +15,7 @@ import { riscvAbiFromElfFlags } from '../../targets/abi/riscv-lp64.js';
 import { X86_SEMANTIC_FUNCTION_MAX_DECODE_BYTES } from '../../targets/architecture/x86_64/semantic-function-contract.js';
 import { ANALYSIS_COMPLETENESS, weakestCompleteness } from '../status.js';
 import { proveFunctionEnd, trimModelToProvenEnd } from '../function-end-proof.js';
+import { overlayFilePatches, overlayVirtualPatches, patchedBackendFor } from '../../patch.js';
 
 const QUERY_ROUTED_FETCH = Symbol('analysis-query-routed-fetch');
 const QUERY_ROUTED_ANALYZE = Symbol('analysis-query-routed-analyze');
@@ -348,6 +349,7 @@ function shouldBypassCachedDecompiler(app, result, address, cachedDecompiler) {
   if (currentSymName != null && cachedName !== currentSymName) return true;
   if ((app?._livePropagationEpoch ?? 0) > 0) return true;
   if (app?._livePropagationEpoch == null && (app?.symbols?.renames?.size ?? 0) > 0) return true;
+  if ((app?.patches?.size ?? 0) > 0 || (app?.patches?.version ?? 0) > 0) return true;
   return false;
 }
 
@@ -417,6 +419,20 @@ function mergeGlobalEvidence(primary, secondary) {
 const SLICE_CXX_PROVIDERS = new WeakMap();
 const CXX_QUERY_PLANNERS = new WeakMap();
 const FILE_BYTES_CACHE = new WeakMap();
+const PATCHED_FILE_BYTES_CACHE = new WeakMap();
+
+function overlayFilePatchesCached(patches, fileBytes) {
+  if (!(fileBytes instanceof Uint8Array) || !(patches?.size > 0)) return fileBytes;
+  const version = patches.version ?? 0;
+  const size = patches.size ?? 0;
+  const cached = PATCHED_FILE_BYTES_CACHE.get(fileBytes);
+  if (cached && cached.patches === patches && cached.version === version && cached.size === size) {
+    return cached.bytes;
+  }
+  const patched = overlayFilePatches(patches, fileBytes);
+  PATCHED_FILE_BYTES_CACHE.set(fileBytes, { patches, version, size, bytes: patched });
+  return patched;
+}
 const ELF_RELATIVE_RELOCATIONS_CACHE = new WeakMap();
 const MAX_ELF_RELOCATIONS = 200_000;
 const MAX_ELF_DYNAMIC_ENTRIES = 16_384;
@@ -638,31 +654,44 @@ async function ensureFileBytesForApp(app, options = {}) {
   if (explicit instanceof Uint8Array) return explicit;
   const file = fileSourceForApp(app);
   if (!file) return null;
-  if (file instanceof Uint8Array) return file;
-  if (file instanceof ArrayBuffer) return new Uint8Array(file);
-  if ((typeof file !== 'object' && typeof file !== 'function') || typeof file.arrayBuffer !== 'function') {
-    return null;
-  }
-  const cached = FILE_BYTES_CACHE.get(file);
-  if (cached instanceof Uint8Array) return cached;
-  if (cached && typeof cached.then === 'function') return cached;
-  const task = Promise.resolve()
-    .then(() => file.arrayBuffer())
-    .then((buf) => {
-      let bytes = null;
-      if (buf instanceof Uint8Array) bytes = buf;
-      else if (buf instanceof ArrayBuffer) bytes = new Uint8Array(buf);
-      else if (ArrayBuffer.isView(buf)) bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-      if (bytes) FILE_BYTES_CACHE.set(file, bytes);
-      else FILE_BYTES_CACHE.delete(file);
-      return bytes;
-    })
-    .catch(() => {
-      FILE_BYTES_CACHE.delete(file);
+  let rawBytes = null;
+  if (file instanceof Uint8Array) {
+    rawBytes = file;
+  } else if (file instanceof ArrayBuffer) {
+    rawBytes = new Uint8Array(file);
+  } else {
+    if ((typeof file !== 'object' && typeof file !== 'function') || typeof file.arrayBuffer !== 'function') {
       return null;
-    });
-  FILE_BYTES_CACHE.set(file, task);
-  return task;
+    }
+    const cached = FILE_BYTES_CACHE.get(file);
+    if (cached instanceof Uint8Array) {
+      rawBytes = cached;
+    } else if (cached && typeof cached.then === 'function') {
+      rawBytes = await cached;
+    } else {
+      const task = Promise.resolve()
+        .then(() => file.arrayBuffer())
+        .then((buf) => {
+          let bytes = null;
+          if (buf instanceof Uint8Array) bytes = buf;
+          else if (buf instanceof ArrayBuffer) bytes = new Uint8Array(buf);
+          else if (ArrayBuffer.isView(buf)) bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+          if (bytes) FILE_BYTES_CACHE.set(file, bytes);
+          else FILE_BYTES_CACHE.delete(file);
+          return bytes;
+        })
+        .catch(() => {
+          FILE_BYTES_CACHE.delete(file);
+          return null;
+        });
+      FILE_BYTES_CACHE.set(file, task);
+      rawBytes = await task;
+    }
+  }
+  if (rawBytes instanceof Uint8Array && app?.patches?.size > 0) {
+    return overlayFilePatchesCached(app.patches, rawBytes);
+  }
+  return rawBytes;
 }
 
 function currentPlatformSlice(app) {
@@ -899,12 +928,15 @@ function imageDecompilerOptions(app, model, options = {}) {
     ?? storeValue(app, 'sections') ?? image?.sections ?? app?.backend?.sections ?? app?.sections ?? null;
   const sections = explicitSections
     ?? (Array.isArray(regions) && regions.length ? regions.map(normalizeRegionAsSection).filter(Boolean) : null);
-  const fileBytes = options.fileBytes ?? options.bytes ?? model?.fileBytes ?? model?.bytes
+  const rawFileBytes = options.fileBytes ?? options.bytes ?? model?.fileBytes ?? model?.bytes
     ?? slice?.fileBytes ?? slice?.bytes ?? platformSlice?.fileBytes ?? platformSlice?.bytes
     ?? info?.fileBytes ?? info?.bytes
     ?? storeValue(app, 'fileBytes') ?? storeValue(app, 'bytes')
     ?? image?.fileBytes ?? image?.bytes ?? app?.backend?.fileBytes ?? app?.backend?.bytes
     ?? app?.fileBytes ?? app?.bytes ?? cachedFileBytesForApp(app) ?? null;
+  const fileBytes = !(options.fileBytes ?? options.bytes) && rawFileBytes instanceof Uint8Array && app?.patches?.size > 0
+    ? overlayFilePatchesCached(app.patches, rawFileBytes)
+    : rawFileBytes;
   const explicitRelocations = options.relocations ?? model?.relocations ?? slice?.relocations ?? slice?.info?.relocations ?? platformSlice?.relocations ?? info?.relocations
     ?? storeValue(app, 'relocations') ?? image?.relocations ?? app?.backend?.relocations ?? app?.relocations ?? null;
   const parsedRelocations = explicitRelocations == null && fileBytes instanceof Uint8Array
@@ -917,16 +949,35 @@ function imageDecompilerOptions(app, model, options = {}) {
       })()
     : null;
   const relocations = explicitRelocations ?? (parsedRelocations?.length ? parsedRelocations : null);
-  const readBytes = options.readBytes
+  const rawReadBytes = options.readBytes
     ?? (typeof model?.readBytes === 'function' ? model.readBytes.bind(model) : null)
     ?? (typeof image?.readBytes === 'function' ? image.readBytes.bind(image) : null)
     ?? (typeof app?.readBytes === 'function' ? app.readBytes.bind(app) : null)
     ?? (typeof app?.backend?.readBytes === 'function' ? app.backend.readBytes.bind(app.backend) : null);
-  const readByte = options.readByte
+  const rawReadByte = options.readByte
     ?? (typeof model?.readByte === 'function' ? model.readByte.bind(model) : null)
     ?? (typeof image?.readByte === 'function' ? image.readByte.bind(image) : null)
     ?? (typeof app?.readByte === 'function' ? app.readByte.bind(app) : null)
     ?? (typeof app?.backend?.readByte === 'function' ? app.backend.readByte.bind(app.backend) : null);
+  const patchRegions = regions ?? storeValue(app, 'regions') ?? [];
+  const readBytes = !options.readBytes && typeof rawReadBytes === 'function' && app?.patches?.size > 0
+    ? (addr, len) => {
+        const res = rawReadBytes(addr, len);
+        if (res && typeof res.then === 'function') {
+          return res.then((buf) => (buf instanceof Uint8Array ? overlayVirtualPatches(app.patches, patchRegions, addr, buf) : buf));
+        }
+        return res instanceof Uint8Array ? overlayVirtualPatches(app.patches, patchRegions, addr, res) : res;
+      }
+    : rawReadBytes;
+  const readByte = !options.readByte && typeof rawReadByte === 'function' && app?.patches?.size > 0
+    ? (addr) => {
+        const res = rawReadByte(addr);
+        if (res && typeof res.then === 'function') {
+          return res.then((b) => (typeof b === 'number' ? overlayVirtualPatches(app.patches, patchRegions, addr, new Uint8Array([b]))[0] : b));
+        }
+        return typeof res === 'number' ? overlayVirtualPatches(app.patches, patchRegions, addr, new Uint8Array([res]))[0] : res;
+      }
+    : rawReadByte;
   const stringFor = options.stringFor
     ?? (typeof model?.stringFor === 'function' ? model.stringFor.bind(model) : null)
     ?? (typeof image?.stringFor === 'function' ? image.stringFor.bind(image) : null)
@@ -1159,6 +1210,14 @@ function artifactVersions(app) {
   const revision = app?.symbols?.functionTopologyRevision;
   if (Number.isSafeInteger(revision) && revision >= 0) {
     versions.functionTopology = { revision };
+  }
+  const patchVersion = app?.patches?.version;
+  const patchSize = app?.patches?.size;
+  if (Number.isSafeInteger(patchVersion) && patchVersion >= 0) {
+    versions.patches = {
+      version: patchVersion,
+      size: Number.isSafeInteger(patchSize) && patchSize >= 0 ? patchSize : 0,
+    };
   }
   return versions;
 }
@@ -1603,7 +1662,8 @@ export function createAppAnalysisQueryAdapter(app) {
       const maxRow = Number(maxRowExact);
       const endRow = Math.min(Number(endRowExact), maxRow);
       if (startRow < 0 || endRow < startRow) return unsupported(id, 'function-range-empty');
-      const value = await analyzeFunctionCached(app.backend, range.region, startRow, endRow, symbols, options.onProgress, { ...options, architecture });
+      const effectiveBackend = patchedBackendFor(app.backend, app.patches, storeValue(app, 'regions') ?? [range.region]);
+      const value = await analyzeFunctionCached(effectiveBackend, range.region, startRow, endRow, symbols, options.onProgress, { ...options, architecture });
       let effectiveModel = value?.model ?? null;
       let effectiveEndAddress = range.end;
       let effectiveComplete = range.complete !== false;
@@ -1904,8 +1964,9 @@ export function createAppAnalysisQueryAdapter(app) {
       if (length == null) return unsupported(null, 'instruction-range-invalid');
       const truncated = length > 1024 * 1024;
       length = Math.min(length, 1024 * 1024);
-      if (typeof app?.backend?.disassembleAt === 'function') {
-        const decoded = await app.backend.disassembleAt(start, { architecture:architectureOf(app), length, signal:options.signal ?? null });
+      const effectiveBackend = patchedBackendFor(app?.backend, app?.patches, storeValue(app, 'regions'));
+      if (typeof effectiveBackend?.disassembleAt === 'function') {
+        const decoded = await effectiveBackend.disassembleAt(start, { architecture:architectureOf(app), length, signal:options.signal ?? null });
         if (decoded?.supported && decoded?.found) {
           const rows = (decoded.instructions || []).map((insn, i) => ({ id:insn.instructionId ?? `${functionId(insn.address ?? start)}:${i}`, address:insn.address == null ? null : BigInt(insn.address), size:Number(insn.length ?? insn.size ?? 0), mnemonic:String(insn.mnemonic ?? insn.instructionFamily ?? ''), operands:String(insn.opStr ?? insn.operands ?? ''), raw:insn }));
           const shortRead = decoded.readComplete === false;
@@ -2173,6 +2234,8 @@ export function createAppAnalysisQueryAdapter(app) {
         const value = await app.getDecompile(id, options);
         if (value != null) return publish(value);
       }
+      const startPatchVersion = app?.patches?.version ?? 0;
+      const startPatchSize = app?.patches?.size ?? 0;
       const result = await loadFunction(id, options);
       const functionCompleteness = result?.value?.completeness;
       const functionStatus = {
@@ -2209,6 +2272,8 @@ export function createAppAnalysisQueryAdapter(app) {
           && cachedRebuild.epoch === liveEpoch
           && cachedRebuild.symGen === symGen
           && cachedRebuild.projRev === projRev
+          && cachedRebuild.patchVersion === startPatchVersion
+          && cachedRebuild.patchSize === startPatchSize
           && cachedRebuild.protoSig === protoSig
           && cachedRebuild.objcSyntax === objcSyntaxKey
           && cachedRebuild.queryOptsKey === queryOptsKey
@@ -2216,7 +2281,7 @@ export function createAppAnalysisQueryAdapter(app) {
         ) {
           return publish(cachedRebuild.projection, result.status?.completeness, functionStatus);
         }
-        rebuildCacheMeta = { epoch: liveEpoch, symGen, projRev, protoSig, objcSyntax: objcSyntaxKey, queryOptsKey, cxxKey };
+        rebuildCacheMeta = { epoch: liveEpoch, symGen, projRev, patchVersion: startPatchVersion, patchSize: startPatchSize, protoSig, objcSyntax: objcSyntaxKey, queryOptsKey, cxxKey };
       }
       if (!result?.value?.model) return unsupported(id, result?.status?.reason || 'decompiler-projection-unavailable');
       // Only positive return evidence is forwarded: `false` would force a void
@@ -2241,7 +2306,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const postCxxKey = cxxIndexCacheKey(app, options);
       if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
-        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${postCxxKey}`
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${postCxxKey}`
         : null;
       const decCache = app ? (app.__hexDecompileCache ||= new Map()) : null;
       if (cacheKey && decCache?.has(cacheKey)) {
@@ -2267,11 +2332,15 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(cxxEvidence && projectionIr ? { ir:projectionIr } : {}),
         ...(cxxEvidence ? { cxxEvidence } : {}),
       });
-      if (cachedDecompiler && rebuildCacheMeta) {
+      const patchChangedDuringAwait = (app?.patches?.version ?? 0) !== startPatchVersion || (app?.patches?.size ?? 0) !== startPatchSize;
+      if (patchChangedDuringAwait && !options._patchRetry && !options.fileBytes && !options.ir && !options.cxxEvidence) {
+        return adapter.decompile(_snapshot, id, { ...options, _patchRetry: true });
+      }
+      if (!patchChangedDuringAwait && cachedDecompiler && rebuildCacheMeta) {
         rebuiltDecompilerByCached.set(cachedDecompiler, { ...rebuildCacheMeta, projection });
       }
       const publishedResult = publish(projection, result.status?.completeness, functionStatus);
-      if (cacheKey && decCache) {
+      if (!patchChangedDuringAwait && cacheKey && decCache) {
         if (decCache.size >= 32) decCache.delete(decCache.keys().next().value);
         decCache.set(cacheKey, publishedResult);
       }
@@ -2331,6 +2400,8 @@ export function createAppAnalysisQueryAdapter(app) {
             const liveEpoch = app?._livePropagationEpoch ?? 0;
             const symGen = app?.symbols?.gen ?? 0;
             const projRev = app?.projectRevision ?? 0;
+            const tuPatchVersion = app?.patches?.version ?? 0;
+            const tuPatchSize = app?.patches?.size ?? 0;
             const protoSig = prototypeSignatureKey(functionPrototype);
             const queryOptsKey = decompilerQueryOptionsKey(options);
             const cachedRebuild = rebuiltDecompilerByCached.get(cachedDecompiler);
@@ -2339,13 +2410,15 @@ export function createAppAnalysisQueryAdapter(app) {
               && cachedRebuild.epoch === liveEpoch
               && cachedRebuild.symGen === symGen
               && cachedRebuild.projRev === projRev
+              && cachedRebuild.patchVersion === tuPatchVersion
+              && cachedRebuild.patchSize === tuPatchSize
               && cachedRebuild.protoSig === protoSig
               && cachedRebuild.objcSyntax === requestedObjcSyntax
               && cachedRebuild.queryOptsKey === queryOptsKey
             ) {
               producer = cachedRebuild.projection;
             } else {
-              tuRebuildCacheMeta = { epoch: liveEpoch, symGen, projRev, protoSig, objcSyntax: requestedObjcSyntax, queryOptsKey };
+              tuRebuildCacheMeta = { epoch: liveEpoch, symGen, projRev, patchVersion: tuPatchVersion, patchSize: tuPatchSize, protoSig, objcSyntax: requestedObjcSyntax, queryOptsKey };
             }
           }
         }
