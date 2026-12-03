@@ -5121,7 +5121,48 @@ function passStructureIfGoto(rs, ctx) {
     return rs.filter((_, idx) => !dropGoto.has(idx));
   }
 
-  // 5b. Invert `if (c) goto L; <middle>; L:` (including consecutive guards to the same `L`)
+  // Collect goto + GNU `&&label` reference counts once for 5b/5c internal-label safety checks (1:1 with C++)
+  const gotoRefCounts = new Map();
+  const addRef = (lb) => gotoRefCounts.set(lb, (gotoRefCounts.get(lb) ?? 0) + 1);
+  for (let ri = 0; ri < rs.length; ri++) {
+    if (rs[ri].blank) continue;
+    const rc = rs[ri].code;
+    if (rc.includes('goto')) {
+      for (const gm of rc.matchAll(/\bgoto\s+([A-Za-z_]\w*)\s*;/g)) addRef(gm[1]);
+    }
+    if (rc.includes('&&')) {
+      let pos = 0;
+      while (pos + 2 < rc.length) {
+        const at = rc.indexOf('&&', pos);
+        if (at < 0) break;
+        let prev = at - 1;
+        while (prev >= 0 && /\s/.test(rc[prev])) prev--;
+        const unaryOk = prev < 0 || (!/[A-Za-z0-9_]/.test(rc[prev]) && rc[prev] !== ')' && rc[prev] !== ']');
+        if (unaryOk) {
+          const lm = /^\s*([A-Za-z_]\w*)/.exec(rc.slice(at + 2));
+          if (lm) addRef(lm[1]);
+        }
+        pos = at + 2;
+      }
+    }
+  }
+  const isInternalLabelSafe = (lb, regionStart, regionEnd) => {
+    const totalRefs = gotoRefCounts.get(lb) ?? 0;
+    if (totalRefs === 0) return true;
+    let innerGotos = 0;
+    for (let m = regionStart; m < regionEnd; m++) {
+      if (rs[m].blank) continue;
+      const mc = rs[m].code;
+      if (!mc.includes('goto')) continue;
+      for (const gm of mc.matchAll(/\bgoto\s+([A-Za-z_]\w*)\s*;/g)) {
+        if (gm[1] === lb) innerGotos++;
+      }
+    }
+    return innerGotos === totalRefs;
+  };
+  const MAX_FORWARD_SKIP_LINES = 160;
+
+  // 5b. Invert `if (c) goto L; <middle>; L:` (including consecutive guards to the same `L` & balanced nested blocks up to 160 lines)
   for (let i = 0; i < rs.length; i++) {
     const first = matchIfGoto(rs, i);
     if (!first) continue;
@@ -5143,39 +5184,46 @@ function passStructureIfGoto(rs, ctx) {
     let labelIdx = -1;
     let safeMiddle = true;
     let midDepth = 0;
+    let nonBlankMid = 0;
+    const innerLabels = [];
     for (let j = cursor; j < rs.length; j++) {
       if (rs[j].blank) continue;
       const jc = rs[j].code;
       const lb = isLabelCode(jc);
       if (lb != null) {
         if (midDepth === 0 && (lb === targetLabel || hasLabelAt(j, targetLabel))) { labelIdx = j; break; }
-        safeMiddle = false;
-        break;
+        innerLabels.push(lb);
+        nonBlankMid++;
+        if (nonBlankMid > MAX_FORWARD_SKIP_LINES) { safeMiddle = false; break; }
+        continue;
       }
+      nonBlankMid++;
+      if (nonBlankMid > MAX_FORWARD_SKIP_LINES) { safeMiddle = false; break; }
       if (midDepth === 0 && rs[j].indent === ind - 1 && jc.charCodeAt(0) === 125) {
-        if (blockExitReachesLabel(j, targetLabel)) { labelIdx = j; break; }
+        if (blockExitReachesLabel(j, targetLabel)) { labelIdx = j; nonBlankMid--; break; }
         safeMiddle = false;
         break;
       }
       if (rs[j].indent < ind) { safeMiddle = false; break; }
-      if (midDepth === 0 && rs[j].indent === ind) {
-        if (jc.charCodeAt(0) === 125 || CASE_RE.test(jc) || DEFAULT_RE.test(jc)) {
-          safeMiddle = false;
-          break;
-        }
-        if (isSimpleDeclCode(jc)) {
+      if (midDepth === 0) {
+        if (jc.charCodeAt(0) === 125 || /^else\b/.test(jc) || CASE_RE.test(jc) || DEFAULT_RE.test(jc) || isSimpleDeclCode(jc)) {
           safeMiddle = false;
           break;
         }
       }
-      if (jc.charCodeAt(0) === 125) midDepth--;
+      for (let k = 0; k < jc.length; k++) {
+        if (jc.charCodeAt(k) === 123) midDepth++;
+        else if (jc.charCodeAt(k) === 125) midDepth--;
+      }
       if (midDepth < 0) { safeMiddle = false; break; }
-      if (jc.charCodeAt(jc.length - 1) === 123) midDepth++;
     }
-    if (!safeMiddle || labelIdx < 0) continue;
-    let hasMid = false;
-    for (let j = cursor; j < labelIdx; j++) if (!rs[j].blank) { hasMid = true; break; }
-    if (!hasMid) continue;
+    if (!safeMiddle || labelIdx < 0 || midDepth !== 0) continue;
+    if (nonBlankMid === 0) continue;
+    let innerOk = true;
+    for (const ilb of innerLabels) {
+      if (!isInternalLabelSafe(ilb, cursor, labelIdx)) { innerOk = false; break; }
+    }
+    if (!innerOk) continue;
     if (guards.length > 1 && guards.some((g) => g.lits.length > 0)) continue;
 
     const negParts = guards.map((g) => ctx.negate(g.cond));
@@ -5220,35 +5268,46 @@ function passStructureIfGoto(rs, ctx) {
     let labelIdx = -1;
     let safeMiddle = true;
     let midDepth = 0;
+    let nonBlankMid = 0;
+    const innerLabels = [];
     for (let j = close + 1; j < rs.length; j++) {
       if (rs[j].blank) continue;
       const jc = rs[j].code;
       const lb = isLabelCode(jc);
       if (lb != null) {
         if (midDepth === 0 && (lb === targetLabel || hasLabelAt(j, targetLabel))) { labelIdx = j; break; }
-        safeMiddle = false;
-        break;
+        innerLabels.push(lb);
+        nonBlankMid++;
+        if (nonBlankMid > MAX_FORWARD_SKIP_LINES) { safeMiddle = false; break; }
+        continue;
       }
+      nonBlankMid++;
+      if (nonBlankMid > MAX_FORWARD_SKIP_LINES) { safeMiddle = false; break; }
       if (midDepth === 0 && rs[j].indent === ind - 1 && jc.charCodeAt(0) === 125) {
-        if (blockExitReachesLabel(j, targetLabel)) { labelIdx = j; break; }
+        if (blockExitReachesLabel(j, targetLabel)) { labelIdx = j; nonBlankMid--; break; }
         safeMiddle = false;
         break;
       }
       if (rs[j].indent < ind) { safeMiddle = false; break; }
-      if (rs[j].indent === ind) {
-        if (jc.charCodeAt(0) === 125 || CASE_RE.test(jc) || DEFAULT_RE.test(jc) || isSimpleDeclCode(jc)) {
+      if (midDepth === 0) {
+        if (jc.charCodeAt(0) === 125 || /^else\b/.test(jc) || CASE_RE.test(jc) || DEFAULT_RE.test(jc) || isSimpleDeclCode(jc)) {
           safeMiddle = false;
           break;
         }
       }
-      if (jc.charCodeAt(0) === 125) midDepth--;
+      for (let k = 0; k < jc.length; k++) {
+        if (jc.charCodeAt(k) === 123) midDepth++;
+        else if (jc.charCodeAt(k) === 125) midDepth--;
+      }
       if (midDepth < 0) { safeMiddle = false; break; }
-      if (jc.charCodeAt(jc.length - 1) === 123) midDepth++;
     }
-    if (!safeMiddle || labelIdx < 0) continue;
-    let hasMid = false;
-    for (let j = close + 1; j < labelIdx; j++) if (!rs[j].blank) { hasMid = true; break; }
-    if (!hasMid) continue;
+    if (!safeMiddle || labelIdx < 0 || midDepth !== 0) continue;
+    if (nonBlankMid === 0) continue;
+    let innerOk = true;
+    for (const ilb of innerLabels) {
+      if (!isInternalLabelSafe(ilb, close + 1, labelIdx)) { innerOk = false; break; }
+    }
+    if (!innerOk) continue;
 
     const out = rs.slice(0, lastInThen);
     for (let j = lastInThen + 1; j < close; j++) out.push(rs[j]);
@@ -5912,6 +5971,258 @@ function passMoveSingleRefReturnBlock(rs) {
  * single-referenced labels inside that `do` loop, replacing the `goto`/label
  * pairs with standard C interleaved `case K:` labels inside the `do` loop.
  */
+function passIfChainToSwitch(rs, ctx = null) {
+  const gotoRefCounts = new Map();
+  const addRef = (lb) => gotoRefCounts.set(lb, (gotoRefCounts.get(lb) ?? 0) + 1);
+  for (let ri = 0; ri < rs.length; ri++) {
+    if (rs[ri].blank) continue;
+    const rc = rs[ri].code;
+    if (rc.includes('goto')) {
+      for (const gm of rc.matchAll(/\bgoto\s+([A-Za-z_]\w*)\s*;/g)) addRef(gm[1]);
+    }
+    if (rc.includes('&&')) {
+      let pos = 0;
+      while (pos + 2 < rc.length) {
+        const at = rc.indexOf('&&', pos);
+        if (at < 0) break;
+        let prev = at - 1;
+        while (prev >= 0 && /\s/.test(rc[prev])) prev--;
+        const unaryOk = prev < 0 || (!/[A-Za-z0-9_]/.test(rc[prev]) && rc[prev] !== ')' && rc[prev] !== ']');
+        if (unaryOk) {
+          const lm = /^\s*([A-Za-z_]\w*)/.exec(rc.slice(at + 2));
+          if (lm) addRef(lm[1]);
+        }
+        pos = at + 2;
+      }
+    }
+  }
+
+  const isDeclPtrOrFloat = (v) => {
+    if (ctx?.isFloatName?.(v)) return true;
+    const vRe = new RegExp(`\\b${v}\\b`);
+    for (let i = 0; i < rs.length; i++) {
+      if (rs[i].blank) continue;
+      const c = rs[i].code;
+      if (/^(?:if|else|while|for|do|switch|return|goto|break|continue)\b/.test(c)) break;
+      if (!isSimpleDeclCode(c) || !vRe.test(c)) continue;
+      if (/^(?:float|double)\b/.test(c) || c.includes('*')) return true;
+    }
+    return false;
+  };
+
+  const isDecl32BitInt = (v) => {
+    const vRe = new RegExp(`\\b${v}\\b`);
+    for (let i = 0; i < rs.length; i++) {
+      if (rs[i].blank) continue;
+      const c = rs[i].code;
+      if (/^(?:if|else|while|for|do|switch|return|goto|break|continue)\b/.test(c)) break;
+      if (!isSimpleDeclCode(c) || c.includes('*') || c.includes('[') || !vRe.test(c)) continue;
+      if (/^(?:uint32_t|uint32|unsigned\s+int)\b/.test(c)) return true;
+    }
+    return false;
+  };
+
+  const isU32ZeroExtInitBefore = (idx, v) => {
+    if (idx <= 0 || !v) return false;
+    let p = idx - 1;
+    while (p >= 0 && rs[p].blank) p--;
+    if (p < 0) return false;
+    const c = rs[p].code.trim();
+    return new RegExp(`^${v}\\s*=\\s*\\(uint32_t\\)`).test(c);
+  };
+
+  const parseScalarIntCmp = (cond) => {
+    let s = cond.trim();
+    while (s.startsWith('(') && matchParen(s, 0) === s.length - 1) s = s.slice(1, -1).trim();
+    if (/&&|\|\|/.test(s)) return null;
+    const m = /^(.+?)\s*(==|!=|>=|<=|>|<)\s*(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*$/.exec(s);
+    if (!m) return null;
+    const lhs = m[1].trim();
+    const opStr = m[2];
+    const opKind = opStr === '==' ? 1 : opStr === '!=' ? 2 : opStr === '>' ? 3 : opStr === '>=' ? 4 : opStr === '<' ? 5 : 6;
+    const val = BigInt(m[3]);
+    let castKind = 0;
+    let base = lhs;
+    const cm = /^\(\s*(int32_t|int|uint32_t|uint32|unsigned\s+int|int64_t|uint64_t|uint64)\s*\)\s*([A-Za-z_]\w*)$/.exec(lhs);
+    if (cm) {
+      const ty = cm[1].replace(/\s+/g, ' ');
+      castKind = (ty === 'int32_t' || ty === 'int') ? 1
+        : (ty === 'uint32_t' || ty === 'uint32' || ty === 'unsigned int') ? 2
+        : ty === 'int64_t' ? 3 : 4;
+      base = cm[2];
+    } else if (!/^[A-Za-z_]\w*$/.test(base)) {
+      return null;
+    }
+    return { opKind, ctrlExpr: lhs, baseVar: base, castKind, val };
+  };
+
+  const evalRangeGuard = (opKind, castKind, caseVal, guardVal) => {
+    let a = caseVal;
+    let b = guardVal;
+    if (castKind === 2) { a = BigInt.asUintN(32, a); b = BigInt.asUintN(32, b); }
+    else if (castKind === 1) { a = BigInt.asIntN(32, a); b = BigInt.asIntN(32, b); }
+    else if (castKind === 4) { a = BigInt.asUintN(64, a); b = BigInt.asUintN(64, b); }
+    if (opKind === 3) return a > b;
+    if (opKind === 4) return a >= b;
+    if (opKind === 5) return a < b;
+    if (opKind === 6) return a <= b;
+    return false;
+  };
+
+  const matchGoto = (s) => {
+    const m = /^goto\s+([A-Za-z_]\w*)\s*;$/.exec(s);
+    return m ? m[1] : null;
+  };
+  const isRetOrNoRet = (s) => /^return(?:\s+[^;]+)?;$/.test(s) || isNoreturnStmt(s);
+
+  const tryMatchChain = (start, limit, ind, wrapped, entryIdx, outerBase, outerVal, outerCastKind, outerHasU32Init) => {
+    let ctrlExpr = '';
+    let baseVar = outerBase || '';
+    let eqCastKind = 0;
+    let varIsU32Safe = outerHasU32Init;
+    const cases = [];
+    const rguards = [];
+    let rangeStmt = '';
+    let k = start;
+
+    while (k < limit) {
+      if (rs[k].blank) { k++; continue; }
+      if (rs[k].indent !== ind) break;
+      const kc = rs[k].code;
+      if (!/^if\s*\(/.test(kc) || kc.includes('{') || kc.includes('}')) break;
+      const op = kc.indexOf('(');
+      const cp = op >= 0 ? matchParen(kc, op) : -1;
+      if (cp <= op) break;
+      const cond = kc.slice(op + 1, cp).trim();
+      let tail = kc.slice(cp + 1).trim();
+      let stmtEnd = k;
+      if (!tail) {
+        let nxt = k + 1;
+        while (nxt < limit && rs[nxt].blank) nxt++;
+        if (nxt >= limit || rs[nxt].indent <= ind) break;
+        tail = rs[nxt].code.trim();
+        stmtEnd = nxt;
+      }
+      let afterStmt = stmtEnd + 1;
+      while (afterStmt < limit && rs[afterStmt].blank) afterStmt++;
+      if (afterStmt < limit && /^else\b/.test(rs[afterStmt].code)) break;
+
+      const gl = matchGoto(tail);
+      const isGotoOk = gl != null && (gotoRefCounts.get(gl) ?? 0) === 1;
+      const isRetOk = isRetOrNoRet(tail);
+      if (!isGotoOk && !isRetOk) break;
+
+      const cmp = parseScalarIntCmp(cond);
+      if (!cmp || cmp.opKind === 2) break;
+      if (isDeclPtrOrFloat(cmp.baseVar)) break;
+      if (!baseVar) {
+        baseVar = cmp.baseVar;
+        if (!varIsU32Safe) {
+          varIsU32Safe = isU32ZeroExtInitBefore(entryIdx, cmp.baseVar) || isDecl32BitInt(cmp.baseVar);
+        }
+      } else if (baseVar !== cmp.baseVar) {
+        break;
+      }
+
+      if (cmp.opKind === 1) {
+        if (!ctrlExpr) {
+          ctrlExpr = cmp.ctrlExpr;
+          eqCastKind = cmp.castKind;
+        } else if (ctrlExpr !== cmp.ctrlExpr) {
+          if (varIsU32Safe && ((eqCastKind === 0 && cmp.castKind === 2) || (eqCastKind === 2 && cmp.castKind === 0))) {
+            if (cmp.castKind === 2) { ctrlExpr = cmp.ctrlExpr; eqCastKind = 2; }
+          } else {
+            break;
+          }
+        }
+        if ((wrapped && cmp.val === outerVal) || cases.some((c) => c.val === cmp.val)) return null;
+        if (rguards.some((rg) => evalRangeGuard(rg.opKind, rg.castKind, cmp.val, rg.val))) return null;
+        cases.push({ val: cmp.val, stmt: tail });
+      } else {
+        if (!isRetOk) break;
+        if (!rangeStmt) rangeStmt = tail;
+        else if (rangeStmt !== tail) return null;
+        rguards.push({ opKind: cmp.opKind, castKind: cmp.castKind, val: cmp.val });
+      }
+      k = stmtEnd + 1;
+    }
+
+    const minCases = wrapped ? 2 : 3;
+    if (cases.length < minCases || !ctrlExpr) return null;
+    if (wrapped) {
+      const exactWidthMatch = outerCastKind === eqCastKind;
+      const u32InitOk = varIsU32Safe && ((outerCastKind === 0 && eqCastKind === 2) || (outerCastKind === 2 && eqCastKind === 0));
+      if (!exactWidthMatch && !u32InitOk) return null;
+    }
+
+    while (k < limit && rs[k].blank) k++;
+    if (k >= limit || rs[k].indent !== ind) return null;
+    const fb = rs[k].code.trim();
+    const fbGl = matchGoto(fb);
+    const fbOk = isRetOrNoRet(fb) || (fbGl != null && (gotoRefCounts.get(fbGl) ?? 0) === 1);
+    if (!fbOk) return null;
+    if (rangeStmt && rangeStmt !== fb) return null;
+    if (wrapped) {
+      let rem = k + 1;
+      while (rem < limit && rs[rem].blank) rem++;
+      if (rem !== limit) return null;
+    }
+    return { ctrlExpr, cases, defStmt: fb, endK: k };
+  };
+
+  for (let i = 0; i < rs.length; i++) {
+    if (rs[i].blank || !/^if\s*\(/.test(rs[i].code)) continue;
+    const ind = rs[i].indent;
+    if (isPrecededByBracelessParent(rs, i)) continue;
+
+    if (rs[i].code.endsWith('{')) {
+      const op = rs[i].code.indexOf('(');
+      const cp = op >= 0 ? matchParen(rs[i].code, op) : -1;
+      if (cp > op) {
+        const cmp = parseScalarIntCmp(rs[i].code.slice(op + 1, cp).trim());
+        if (cmp && cmp.opKind === 2 && !isDeclPtrOrFloat(cmp.baseVar)) {
+          const close = findBlockClose(rs, i);
+          if (close > i + 2 && rs[close].code === '}') {
+            let afterClose = close + 1;
+            while (afterClose < rs.length && rs[afterClose].blank) afterClose++;
+            if (afterClose >= rs.length || !/^else\b/.test(rs[afterClose].code)) {
+              const hasU32Init = isU32ZeroExtInitBefore(i, cmp.baseVar) || isDecl32BitInt(cmp.baseVar);
+              const m = tryMatchChain(i + 1, close, ind + 1, true, i, cmp.baseVar, cmp.val, cmp.castKind, hasU32Init);
+              if (m) {
+                const out = rs.slice(0, i);
+                out.push({ ...rs[i], code: `switch ( ${m.ctrlExpr} ) {`, cmt: '' });
+                out.push({ ...rs[i], indent: ind + 1, code: `case ${cmp.val}: break;`, cmt: '' });
+                for (const c of m.cases) {
+                  out.push({ ...rs[i], indent: ind + 1, code: `case ${c.val}: ${c.stmt}`, cmt: '' });
+                }
+                out.push({ ...rs[m.endK], indent: ind + 1, code: `default: ${m.defStmt}`, cmt: '' });
+                out.push({ ...rs[close], indent: ind, code: '}', cmt: '' });
+                for (let t = close + 1; t < rs.length; t++) out.push(rs[t]);
+                return out;
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    const m = tryMatchChain(i, rs.length, ind, false, i, '', 0n, 0, false);
+    if (m) {
+      const out = rs.slice(0, i);
+      out.push({ ...rs[i], code: `switch ( ${m.ctrlExpr} ) {`, cmt: '' });
+      for (const c of m.cases) {
+        out.push({ ...rs[i], indent: ind + 1, code: `case ${c.val}: ${c.stmt}`, cmt: '' });
+      }
+      out.push({ ...rs[m.endK], indent: ind + 1, code: `default: ${m.defStmt}`, cmt: '' });
+      out.push({ ...rs[m.endK], indent: ind, code: '}', cmt: '' });
+      for (let t = m.endK + 1; t < rs.length; t++) out.push(rs[t]);
+      return out;
+    }
+  }
+  return null;
+}
+
 function passFoldSwitchIntoDoLoop(rs) {
   const SWITCH_OPEN_RE = /^switch\s*\((.+)\)\s*\{?$/;
   const ONE_LINE_CASE_RE = /^case\s+(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\s*:\s*(.+)$/;
@@ -6564,6 +6875,7 @@ export function structureLoops(recs, options = {}) {
       [(f) => f.hasGoto && f.hasLabel, (rs) => passInlineReturnGoto(rs, ctx)],
       [(f) => f.hasGoto && f.hasLabel, passMoveSingleRefReturnBlock],
       [(f) => f.hasSwitch, (rs) => passSimplifySwitchGotos(rs, ctx)],
+      [(f) => f.hasIf, (rs) => passIfChainToSwitch(rs, ctx)],
       [(f) => f.hasSwitch && f.hasDo, passFoldSwitchIntoDoLoop],
       [(f) => f.hasLabel, passRemoveUnusedLabels],
     ];

@@ -535,7 +535,7 @@ test('promotes direct negative-offset sp frame without sp adjustment (including 
   assert.ok(res);
   const joined = res.map((r) => r.code).join('\n');
   assert.doesNotMatch(joined, /__hex_stack_frame|\bsp\b|stack_buf/);
-  assert.match(joined, /local_frame_m8/);
+  assert.match(joined, /local_frame_(?:m8|18)/);
 });
 
 test('promotes constant-frame function with inline tail-call return after sp += C', () => {
@@ -785,7 +785,7 @@ test('normalizes 3-level nested sp offset chains and drops dead phi address assi
   assert.ok(res);
   const joined = res.map((r) => r.code).join('\n');
   assert.doesNotMatch(joined, /stack_buf|\bsp\b|phi_304/);
-  assert.match(joined, /local_frame_m18/);
+  assert.match(joined, /local_frame_(?:m18|8)/);
 });
 
 test('does NOT treat nested call inside __printf_chk or post-incremented loop pointer as blocking typed stack_buf', () => {

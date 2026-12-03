@@ -201,7 +201,7 @@ test('structureLoops removes unreferenced labels while keeping backward-referenc
   assert.ok(out, 'expected unused label removal');
   const txt = formatRecs(out);
   assert.doesNotMatch(txt, /UNUSED_1/);
-  assert.match(txt, /USED_1:/);
+  assert.match(txt, /do\s*\{[\s\S]*x = next\(x\);[\s\S]*\}\s*while\s*\(\s*x > 0\s*\);/);
 });
 
 test('structureLoops cascades if-goto elimination into for-loop recovery', () => {

@@ -1226,6 +1226,20 @@ void run_post_tidy_polish(
     AVec<StyleRec>& body,
     StrSet& renamed_float_names);
 
+void run_post_ptr_cast_cleanup(
+    StyleCtx& ctx,
+    const AVec<StyleRec>& all_input_recs,
+    StyleRec& sig_rec,
+    const SigInfo& sig,
+    AVec<StyleRec>& body,
+    const StrSet& renamed_float_names);
+
+void run_post_alias_multi_ptr_cast(
+    StyleCtx& ctx,
+    const StyleRec& sig_rec,
+    const SigInfo& sig,
+    AVec<StyleRec>& body);
+
 void coalesce_const_mem_stores(
     StyleCtx& ctx,
     const SigInfo& sig,
@@ -1253,7 +1267,8 @@ bool call_stage_webs_split(StyleCtx& ctx, AVec<StyleRec>& body, const StrSet& ca
 bool call_stage_expr_tidy(StyleCtx& ctx, StyleRec& sig_rec, const StyleRec& open_rec,
                           const StyleRec& close_rec, AVec<StyleRec>& body);
 bool call_stage_pointers_rewrite(StyleCtx& ctx, StyleRec& sig_rec, const StyleRec& open_rec,
-                                 const StyleRec& close_rec, AVec<StyleRec>& body);
+                                 const StyleRec& close_rec, AVec<StyleRec>& body,
+                                 bool allow_infer_structs = true);
 bool call_stage_layout_polish(StyleCtx& ctx, const StyleRec& sig_rec, const StyleRec& open_rec,
                               const StyleRec& close_rec, AVec<StyleRec>& body);
 

@@ -1733,7 +1733,7 @@ function run(recs, options) {
     for (let i = 0; i < bodySlice.length; i++) {
       const r = bodySlice[i];
       if (!r || r.blank || r.removed) continue;
-      if ((r.indent ?? 0) === bodyIndent && extractDeclaredLocals(r.code, r.kind === 'decl')) {
+      if ((r.kind === 'decl' || (r.indent ?? 0) === bodyIndent) && extractDeclaredLocals(r.code, r.kind === 'decl')) {
         declRecs.push(r);
       }
     }
