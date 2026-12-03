@@ -2951,12 +2951,12 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         if (call_ins.dead) continue;
         if (!fn.cfg.reachable_mask[call_ins.block]) continue;
         const uint64_t target = (call_ins.op == OP_CALL) ? call_ins.imm : 0ULL;
-        const uint32_t mask = fn.call_arg_roots(fn.call_arg_roots_user, sn.call_inst, target);
-        for (uint32_t i = 0u; i <= 8u; ++i) {
-          if (mask & (1u << i)) mark_live(sn.gp[i]);
+        const uint64_t mask = fn.call_arg_roots(fn.call_arg_roots_user, sn.call_inst, target);
+        for (uint32_t i = 0u; i < kCallSnapGpRegs; ++i) {
+          if (mask & (1ULL << i)) mark_live(sn.gp[i]);
         }
-        for (uint32_t j = 0u; j < 8u; ++j) {
-          if (mask & (1u << (16u + j))) mark_live(sn.vec[j]);
+        for (uint32_t j = 0u; j < kCallSnapVecRegs; ++j) {
+          if (mask & (1ULL << (SsaBuildOptions::kCallArgRootVecShift + j))) mark_live(sn.vec[j]);
         }
       }
     }

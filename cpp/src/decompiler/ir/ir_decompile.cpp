@@ -14,25 +14,25 @@ struct CallArgRootCtx {
   const SsaCallProtoLookup* protos;
 };
 
-static uint32_t resolve_call_arg_roots(void* user, uint32_t call_inst_id, uint64_t target) {
+static uint64_t resolve_call_arg_roots(void* user, uint32_t call_inst_id, uint64_t target) {
   const CallArgRootCtx* ctx = static_cast<const CallArgRootCtx*>(user);
-  if (!ctx || !ctx->protos || !ctx->protos->resolve) return 0u;
+  if (!ctx || !ctx->protos || !ctx->protos->resolve) return 0ULL;
 
   hex::abi::CallPrototype proto{};
   if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto) || !proto.has_args) {
-    return 0u;
+    return 0ULL;
   }
 
   hex::decomp::ir::IrCallSiteMaterialization mat{};
   hex::decomp::ir::materialize_call_abi(ctx->abi_variant, target, proto, mat);
 
-  // Bits 0..8 = x0..x8 (including x8 sret), bits 16..23 = v0..v7.
-  // E13: include Swift context/error/async registers (x20..x22 -> bits 20..22) on Swift ABI.
-  uint32_t gp_bits = mat.gp_arg_mask & 0x1FFu;
+  // Bits 0..30 = x0..x30 (x0..x8 + E13 Swift x20..x22), bits 32..39 = v0..v7.
+  uint64_t gp_bits = static_cast<uint64_t>(mat.gp_arg_mask & 0x1FFu);
   if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
-    gp_bits |= (mat.gp_arg_mask & 0x00700000u) | 0x00700000u;
+    gp_bits |= static_cast<uint64_t>((mat.gp_arg_mask & 0x00700000u) | 0x00700000u);
   }
-  const uint32_t fp_bits = (mat.fp_arg_mask & 0xFFu) << 16u;
+  const uint64_t fp_bits =
+      static_cast<uint64_t>(mat.fp_arg_mask & 0xFFu) << SsaBuildOptions::kCallArgRootVecShift;
   return gp_bits | fp_bits;
 }
 

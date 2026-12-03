@@ -1805,26 +1805,6 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
     if (!missing_label) break;
   }
 
-  // If any backward/late goto marked block_needs_label[bb] after bb was already emitted,
-  // re-emit the body once with block_needs_label pre-populated so every goto target has a label.
-  bool any_label_needed = false;
-  for (uint32_t bb = 0u; bb < view->num_blocks; ++bb) {
-    if (block_needs_label[bb] != 0u) {
-      any_label_needed = true;
-      break;
-    }
-  }
-  if (any_label_needed) {
-    for (uint32_t v = 0u; v < max_val; ++v) declared[v] = 0u;
-    for (uint32_t bb = 0u; bb < view->num_blocks; ++bb) block_emitted[bb] = 0u;
-    ctx.used_types = 0u;
-    ctx.indent = 1u;
-    ctx.out.init(arena, max_bytes);
-    emit_body_iterative(ctx);
-    if (ctx.out.oom) return HEX_ERR_OOM;
-    if (ctx.out.limit_hit) return HEX_ERR_RESOURCE_LIMIT;
-  }
-
   // Assemble final output: [JS-parity prelude] + signature + body + closing brace.
   TextBuf final_buf;
   final_buf.init(arena, max_bytes);

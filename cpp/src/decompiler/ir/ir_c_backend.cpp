@@ -228,11 +228,12 @@ struct LoweringCtx {
     int64_t offset;
     uint8_t mem_bytes;
     CType type;
-    char name[24];
+    char name[32];
     uint16_t name_len;
   };
   const PromotedStackSlot* stack_slots = nullptr;
   uint32_t stack_slot_count = 0u;
+  const CType* upgraded_var_types = nullptr;
 
   const PromotedStackSlot* find_stack_slot(uint32_t raw_addr) const {
     if (!promote_sp || !has_sp_off || !sp_off || !stack_slots || stack_slot_count == 0u) return nullptr;
@@ -263,7 +264,9 @@ struct LoweringCtx {
       CExpr* sz = builder->make_const_int(frame_size, CType::u(64u), false, false, addr, blk);
       return builder->make_binary(CBIN_ADD, base, sz, CType::ptr_to(CType::u(8u)), addr, blk);
     }
-    const CType ty = resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, false);
+    const CType ty = (upgraded_var_types && upgraded_var_types[idx].kind != CTYPE_UNKNOWN)
+                         ? upgraded_var_types[idx]
+                         : resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, false);
     if (name_table) {
       const IrVarNameEntry* ve = name_table->find_var_by_inst(idx);
       if (ve && ve->final_name_len > 0u) {
@@ -364,6 +367,20 @@ struct LoweringCtx {
     }
   }
 
+  static bool ptr_needs_cast(const CType& pt, const CType& elem_ty) {
+    if (pt.ptr_depth != 1u) return true;
+    const CTypeKind pk = pt.kind;
+    if (pk == CTYPE_VOID || pk == CTYPE_UNKNOWN || pk == CTYPE_PTR ||
+        pk == CTYPE_STRUCT || pk == CTYPE_ARRAY) {
+      return true;
+    }
+    const bool scalar = (pk == CTYPE_INT || pk == CTYPE_UINT || pk == CTYPE_FLOAT || pk == CTYPE_BOOL);
+    if (scalar && (pt.width_bits != elem_ty.width_bits || pk != elem_ty.kind)) {
+      return true;
+    }
+    return false;
+  }
+
   CExpr* build_mem_lvalue(uint32_t inst_idx, uint32_t addr_val, uint8_t mem_bytes,
                           bool is_signed, bool is_fp, uint64_t pc, uint32_t blk,
                           uint32_t depth) const {
@@ -417,17 +434,8 @@ struct LoweringCtx {
       }
     }
     CExpr* ptr = build_val_expr(addr_val, depth + 1u);
-    if (ptr && ptr->type.ptr_depth == 0u && ptr->type.kind != CTYPE_PTR) {
+    if (ptr && ptr_needs_cast(ptr->type, elem_ty)) {
       ptr = builder->make_cast(CType::ptr_to(elem_ty), ptr, pc, blk);
-    } else if (ptr && ptr->type.ptr_depth == 1u) {
-      // `*p` through void* does not compile, and through a pointer to a scalar of
-      // another size it loads the wrong width: cast to the accessed type.
-      const CTypeKind pk = ptr->type.kind;
-      const bool scalar = (pk == CTYPE_INT || pk == CTYPE_UINT || pk == CTYPE_FLOAT || pk == CTYPE_BOOL);
-      if (pk == CTYPE_VOID || pk == CTYPE_UNKNOWN ||
-          (scalar && (ptr->type.width_bits != elem_ty.width_bits || pk != elem_ty.kind))) {
-        ptr = builder->make_cast(CType::ptr_to(elem_ty), ptr, pc, blk);
-      }
     }
     return builder->make_deref(ptr, elem_ty, pc, blk);
   }
@@ -1177,11 +1185,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
             if (s0 != kNoVal && s0 < inst_count && s1 != kNoVal && s1 < inst_count) {
               if (has_sp_off[s0] != 0u && input.insts[s1].op == OP_CONST) {
                 has_sp_off[i] = 1u;
-                sp_off[i] = sp_off[s0] + static_cast<int64_t>(input.insts[s1].imm);
+                sp_off[i] = static_cast<int64_t>(static_cast<uint64_t>(sp_off[s0]) + input.insts[s1].imm);
                 changed = true;
               } else if (has_sp_off[s1] != 0u && input.insts[s0].op == OP_CONST) {
                 has_sp_off[i] = 1u;
-                sp_off[i] = sp_off[s1] + static_cast<int64_t>(input.insts[s0].imm);
+                sp_off[i] = static_cast<int64_t>(static_cast<uint64_t>(sp_off[s1]) + input.insts[s0].imm);
                 changed = true;
               }
             }
@@ -1191,7 +1199,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
             if (s0 != kNoVal && s0 < inst_count && s1 != kNoVal && s1 < inst_count &&
                 has_sp_off[s0] != 0u && input.insts[s1].op == OP_CONST) {
               has_sp_off[i] = 1u;
-              sp_off[i] = sp_off[s0] - static_cast<int64_t>(input.insts[s1].imm);
+              sp_off[i] = static_cast<int64_t>(static_cast<uint64_t>(sp_off[s0]) - input.insts[s1].imm);
               changed = true;
             }
           }
@@ -1213,7 +1221,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
         if (ins.op == OP_LOAD || ins.op == OP_MEM_LOAD || ins.op == OP_ATOMIC_LOAD) {
           if (is_sp_val(ins.src0)) {
             const uint32_t s0 = follow_copies(input.insts, inst_count, ins.src0);
-            if (sp_off[s0] >= 0LL) sp_escaped = true;
+            const uint8_t bytes = ins.mem_bytes
+                                      ? ins.mem_bytes
+                                      : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
+            if (bytes == 0u || bytes > 8u || sp_off[s0] > -static_cast<int64_t>(bytes)) {
+              sp_escaped = true;
+            }
           }
           if (is_sp_val(ins.src1) || is_sp_val(ins.src2)) sp_escaped = true;
           continue;
@@ -1221,7 +1234,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
         if (ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE) {
           if (is_sp_val(ins.src0)) {
             const uint32_t s0 = follow_copies(input.insts, inst_count, ins.src0);
-            if (sp_off[s0] >= 0LL) sp_escaped = true;
+            const uint8_t bytes = ins.mem_bytes
+                                      ? ins.mem_bytes
+                                      : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
+            if (bytes == 0u || bytes > 8u || sp_off[s0] > -static_cast<int64_t>(bytes)) {
+              sp_escaped = true;
+            }
           }
           if (is_sp_val(ins.src1) || is_sp_val(ins.src2)) sp_escaped = true;
           continue;
@@ -1275,9 +1293,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
           const uint8_t bytes = ins.mem_bytes
                                     ? ins.mem_bytes
                                     : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
-          if (bytes == 0u || bytes > 8u) { ok_slots = false; break; }
+          if (bytes == 0u || bytes > 8u || off > -static_cast<int64_t>(bytes)) { ok_slots = false; break; }
           const bool is_s = ((ins.mem_flags & IR_MEM_SIGNED) != 0u) || (ins.is_signed_hint != 0u);
           const bool is_fp = ((ins.mem_flags & IR_MEM_FP_SIMD) != 0u) || (ins.reg_class == REG_CLASS_VEC);
+          const CType slot_ty = ctype_for_mem_bytes(bytes, is_s, is_fp);
           bool found = false;
           for (uint32_t k = 0u; k < stack_slot_count; ++k) {
             const int64_t a0 = stack_slots[k].offset;
@@ -1285,7 +1304,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
             const int64_t b0 = off;
             const int64_t b1 = off + static_cast<int64_t>(bytes);
             if (a0 == b0 && stack_slots[k].mem_bytes == bytes) {
-              found = true;
+              if (stack_slots[k].type.kind != slot_ty.kind ||
+                  stack_slots[k].type.width_bits != slot_ty.width_bits) {
+                ok_slots = false;
+              } else {
+                found = true;
+              }
               break;
             }
             if (a0 < b1 && b0 < a1) {
@@ -1296,19 +1320,50 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
           if (!ok_slots) break;
           if (!found) {
             if (stack_slot_count >= kMaxPromotedStackSlots) { ok_slots = false; break; }
-            auto& sl = stack_slots[stack_slot_count++];
+            auto slot_name_taken = [&](const char* cand, uint32_t cand_len) -> bool {
+              const hex::StringView cv(cand, cand_len);
+              for (uint32_t m = 0u; m < name_table.var_count; ++m) {
+                const IrVarNameEntry& ve = name_table.vars[m];
+                if (hex::StringView(ve.final_name, ve.final_name_len) == cv) return true;
+              }
+              for (uint32_t m = 0u; m < stack_slot_count; ++m) {
+                if (hex::StringView(stack_slots[m].name, stack_slots[m].name_len) == cv) return true;
+              }
+              return false;
+            };
+            auto& sl = stack_slots[stack_slot_count];
             sl.offset = off;
             sl.mem_bytes = bytes;
-            sl.type = ctype_for_mem_bytes(bytes, is_s, is_fp);
-            const uint64_t abs_off = static_cast<uint64_t>(-off);
+            sl.type = slot_ty;
+            // Unsigned negation avoids signed overflow UB when off == INT64_MIN.
+            const uint64_t abs_off = 0ULL - static_cast<uint64_t>(off);
             char num[20];
             uint32_t nd = 0u;
             uint64_t v = abs_off;
             do { num[nd++] = static_cast<char>('0' + (v % 10ULL)); v /= 10ULL; } while (v != 0ULL && nd < 20u);
             sl.name[0] = 's'; sl.name[1] = 'v'; sl.name[2] = '_';
             for (uint32_t d = 0u; d < nd; ++d) sl.name[3u + d] = num[nd - 1u - d];
-            sl.name_len = static_cast<uint16_t>(3u + nd);
-            sl.name[sl.name_len] = '\0';
+            const uint32_t base_len = 3u + nd;
+            uint32_t final_len = base_len;
+            sl.name[final_len] = '\0';
+            if (slot_name_taken(sl.name, final_len)) {
+              for (uint32_t sfx = 1u; sfx < 1000u; ++sfx) {
+                char sdigits[12];
+                uint32_t sd = 0u;
+                uint32_t sv = sfx;
+                do { sdigits[sd++] = static_cast<char>('0' + (sv % 10u)); sv /= 10u; } while (sv != 0u && sd < 10u);
+                if (base_len + 1u + sd + 1u <= sizeof(sl.name)) {
+                  uint32_t pos = base_len;
+                  sl.name[pos++] = '_';
+                  while (sd > 0u) sl.name[pos++] = sdigits[--sd];
+                  sl.name[pos] = '\0';
+                  final_len = pos;
+                  if (!slot_name_taken(sl.name, final_len)) break;
+                }
+              }
+            }
+            sl.name_len = static_cast<uint16_t>(final_len);
+            ++stack_slot_count;
           }
         }
         if (ok_slots) {
@@ -1347,7 +1402,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
                             ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE);
           if (mem) {
             const uint32_t a = follow_copies(input.insts, inst_count, ins.src0);
-            if (a != kNoVal && a < inst_count && has_sp_off[a] != 0u && sp_off[a] >= 0) reads_incoming = true;
+            if (a != kNoVal && a < inst_count && has_sp_off[a] != 0u) {
+              const uint8_t bytes = ins.mem_bytes
+                                        ? ins.mem_bytes
+                                        : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
+              if (bytes == 0u || sp_off[a] > -static_cast<int64_t>(bytes)) reads_incoming = true;
+            }
           }
         }
         if (!reads_incoming && min_off < 0 && min_off >= -(1LL << 20)) {
@@ -1361,6 +1421,122 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   // Stage 4: Build C AST statements & StructurerBlock CFG on the same Arena
   // ---------------------------------------------------------------------------
   CAstBuilder builder(&arena);
+
+  auto is_int_only_op = [](IrOp op) -> bool {
+    switch (op) {
+      case OP_AND: case OP_OR: case OP_XOR: case OP_NOT:
+      case OP_SHL: case OP_LSR: case OP_ASR: case OP_ROR:
+      case OP_MUL: case OP_SDIV: case OP_UDIV: case OP_NEG:
+      case OP_SEXT: case OP_ZEXT: case OP_CLZ: case OP_RBIT: case OP_REV: case OP_EXTR: case OP_BFM:
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  auto add_sub_only_for_array_or_field = [&](uint32_t add_idx, uint32_t base_idx) -> bool {
+    if (materialized[add_idx] != 0u) return false;
+    for (uint32_t u = 0u; u < inst_count; ++u) {
+      const IrInst& ui = input.insts[u];
+      if (ui.dead != 0u || ui.op == OP_NOP || ui.op == OP_COPY) continue;
+      const bool u0 = (follow_copies(input.insts, inst_count, ui.src0) == add_idx);
+      const bool u1 = (follow_copies(input.insts, inst_count, ui.src1) == add_idx);
+      const bool u2 = (follow_copies(input.insts, inst_count, ui.src2) == add_idx);
+      if (u1 || u2) return false;
+      if (u0) {
+        const bool is_mem = (ui.op == OP_LOAD || ui.op == OP_MEM_LOAD || ui.op == OP_ATOMIC_LOAD ||
+                             ui.op == OP_MEM_STORE || ui.op == OP_ATOMIC_STORE);
+        if (!is_mem || !ptr_accesses) return false;
+        const PtrAccessInfo& pa = ptr_accesses[u];
+        const bool ok_kind = (pa.kind == PTR_EXPR_ARRAY_INDEX || pa.kind == PTR_EXPR_STRUCT_FIELD);
+        if (!ok_kind || follow_copies(input.insts, inst_count, pa.base_val) != base_idx) return false;
+      }
+      if (input.call_abi && (ui.op == OP_CALL || ui.op == OP_ICALL || ui.op == OP_TAILCALL)) {
+        if (const SsaCallSite* cs = find_call_site(input.call_abi, u)) {
+          const uint32_t ma = (cs->arg_count < hex::abi::kMaxClassifierArgs)
+                                  ? cs->arg_count
+                                  : hex::abi::kMaxClassifierArgs;
+          for (uint32_t a = 0u; a < ma; ++a) {
+            if (follow_copies(input.insts, inst_count, cs->arg_value_ids[a]) == add_idx) return false;
+          }
+        }
+      }
+      if (input.phi_args && ui.phi_cnt > 0u) {
+        for (uint32_t k = 0u; k < ui.phi_cnt; ++k) {
+          const uint32_t p = ui.phi_off + k;
+          if (p < input.phi_arg_count &&
+              follow_copies(input.insts, inst_count, input.phi_args[p].val) == add_idx) {
+            return false;
+          }
+        }
+      }
+    }
+    for (uint32_t b = 0u; b < input.block_count; ++b) {
+      const BlockTerm& t = input.block_terms[b];
+      if (follow_copies(input.insts, inst_count, t.val) == add_idx) return false;
+      if (t.op == TERM_COND_FLAG && block_cmps[b].op != CMP_NONE && block_cmps[b].is_const == 0u) {
+        if (follow_copies(input.insts, inst_count, block_cmps[b].lhs) == add_idx ||
+            follow_copies(input.insts, inst_count, block_cmps[b].rhs) == add_idx) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  auto upgrade_array_base_type = [&](uint32_t idx, CType ty) -> CType {
+    if (ty.ptr_depth > 0u || ty.kind == CTYPE_PTR || !ptr_accesses) return ty;
+    bool found_arr = false;
+    CType cand_elem = CType::unknown();
+    for (uint32_t k = 0u; k < inst_count; ++k) {
+      if (input.insts[k].dead != 0u) continue;
+      if (ptr_accesses[k].kind == PTR_EXPR_ARRAY_INDEX &&
+          follow_copies(input.insts, inst_count, ptr_accesses[k].base_val) == idx) {
+        const IrInst& ai = input.insts[k];
+        const uint8_t bytes = ai.mem_bytes
+                                  ? ai.mem_bytes
+                                  : static_cast<uint8_t>((ai.width ? ai.width : 64u) / 8u);
+        const bool is_s = ((ai.mem_flags & IR_MEM_SIGNED) != 0u) || (ai.is_signed_hint != 0u);
+        const bool is_fp = ((ai.mem_flags & IR_MEM_FP_SIMD) != 0u) || (ai.reg_class == REG_CLASS_VEC);
+        const CType et = ctype_for_mem_bytes(bytes, is_s, is_fp);
+        if (!found_arr) {
+          cand_elem = et;
+          found_arr = true;
+        } else if (cand_elem.kind != et.kind || cand_elem.width_bits != et.width_bits) {
+          return ty;
+        }
+      }
+    }
+    if (!found_arr) return ty;
+    // Guard against non-array byte addition/subtraction and integer-only operations
+    // so upgrading to T* never introduces unintended C pointer scaling.
+    for (uint32_t j = 0u; j < inst_count; ++j) {
+      const IrInst& ji = input.insts[j];
+      if (ji.dead != 0u || ji.op == OP_NOP || ji.op == OP_COPY) continue;
+      const bool uses_idx = (follow_copies(input.insts, inst_count, ji.src0) == idx ||
+                             follow_copies(input.insts, inst_count, ji.src1) == idx ||
+                             follow_copies(input.insts, inst_count, ji.src2) == idx);
+      if (!uses_idx) continue;
+      if (ji.op == OP_ADD || ji.op == OP_SUB) {
+        if (!add_sub_only_for_array_or_field(j, idx)) return ty;
+      } else if (is_int_only_op(ji.op)) {
+        return ty;
+      }
+    }
+    return CType::ptr_to(cand_elem);
+  };
+
+  CType* upgraded_var_types = hex::arena_alloc_zeroed<CType>(arena, inst_count > 0u ? inst_count : 1u);
+  if (upgraded_var_types) {
+    for (uint32_t i = 0u; i < name_table.var_count; ++i) {
+      const IrVarNameEntry& ve = name_table.vars[i];
+      if (ve.inst_idx < inst_count) {
+        const CType base_ty = resolve_inst_ctype(builder, input.insts, inst_count, ve.inst_idx,
+                                                 input.types, input.call_abi, false);
+        upgraded_var_types[ve.inst_idx] = upgrade_array_base_type(ve.inst_idx, base_ty);
+      }
+    }
+  }
   LoweringCtx lctx{};
   lctx.builder = &builder;
   lctx.insts = input.insts;
@@ -1393,6 +1569,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   lctx.callee_in_used = callee_in_used;
   lctx.objc_c_syntax = config.objc_c_syntax || (input.user_ctx && input.user_ctx->objc_c_syntax);
   lctx.promote_sp = promote_sp;
+  lctx.upgraded_var_types = upgraded_var_types;
   lctx.has_sp_off = has_sp_off;
   lctx.sp_off = sp_off;
   lctx.stack_slots = stack_slots;
@@ -1735,15 +1912,18 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
 
     if (phi_total > 0u) {
       StructurerBlock* nb = hex::arena_alloc_zeroed<StructurerBlock>(arena, bc + split_needed);
-      phi_temp_cap = phi_total * 2u;
+      phi_temp_cap = phi_total;
       phi_temps = hex::arena_alloc_zeroed<PhiTemp>(arena, phi_temp_cap);
+      uint32_t* phi_temp_for_inst = hex::arena_alloc_zeroed<uint32_t>(arena, inst_count > 0u ? inst_count : 1u);
       uint32_t* batch_dst = hex::arena_alloc_zeroed<uint32_t>(arena, phi_total);
       uint32_t* batch_val = hex::arena_alloc_zeroed<uint32_t>(arena, phi_total);
-      if (!nb || !phi_temps || !batch_dst || !batch_val) {
+      uint32_t* batch_tmp = hex::arena_alloc_zeroed<uint32_t>(arena, phi_total);
+      if (!nb || !phi_temps || !phi_temp_for_inst || !batch_dst || !batch_val || !batch_tmp) {
         res.arena_oom = true;
         res.arena_bytes_used = arena.used() - arena_start;
         return res;
       }
+      for (uint32_t i = 0u; i < inst_count; ++i) phi_temp_for_inst[i] = kNoVal;
       for (uint32_t b = 0u; b < bc; ++b) nb[b] = sblocks[b];
       sblocks = nb;
 
@@ -1804,29 +1984,38 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
             arr[w++] = builder.make_assign(lhs, rhs, CASSIGN_EQ, pc, stmt_blk);
           }
         } else {
-          uint32_t first_tmp = res.phi_temp_count;
           for (uint32_t k = 0u; k < n; ++k) {
-            if (res.phi_temp_count >= phi_temp_cap) {
-              ++res.unassigned_phi_count;
-              continue;
+            const uint32_t dst_id = batch_dst[k];
+            uint32_t ti = phi_temp_for_inst[dst_id];
+            if (ti == kNoVal) {
+              if (res.phi_temp_count >= phi_temp_cap) {
+                batch_tmp[k] = kNoVal;
+                ++res.unassigned_phi_count;
+                continue;
+              }
+              ti = res.phi_temp_count++;
+              PhiTemp& t = phi_temps[ti];
+              const char* pre = "__phi_tmp";
+              uint32_t len = 0u;
+              while (pre[len] != '\0') { t.name[len] = pre[len]; ++len; }
+              uint32_t num = ti + 1u;
+              char digits[12];
+              uint32_t nd = 0u;
+              do { digits[nd++] = static_cast<char>('0' + (num % 10u)); num /= 10u; } while (num != 0u && nd < 10u);
+              while (nd > 0u && len + 1u < sizeof(t.name)) t.name[len++] = digits[--nd];
+              t.name[len] = '\0';
+              t.name_len = static_cast<uint16_t>(len);
+              t.type = resolve_inst_ctype(builder, input.insts, inst_count, dst_id, input.types, input.call_abi, false);
+              phi_temp_for_inst[dst_id] = ti;
             }
-            PhiTemp& t = phi_temps[res.phi_temp_count++];
-            const char* pre = "__phi_tmp";
-            uint32_t len = 0u;
-            while (pre[len] != '\0') { t.name[len] = pre[len]; ++len; }
-            uint32_t num = res.phi_temp_count;
-            char digits[12];
-            uint32_t nd = 0u;
-            do { digits[nd++] = static_cast<char>('0' + (num % 10u)); num /= 10u; } while (num != 0u && nd < 10u);
-            while (nd > 0u && len + 1u < sizeof(t.name)) t.name[len++] = digits[--nd];
-            t.name[len] = '\0';
-            t.name_len = static_cast<uint16_t>(len);
-            t.type = resolve_inst_ctype(builder, input.insts, inst_count, batch_dst[k], input.types, input.call_abi, false);
+            batch_tmp[k] = ti;
+            const PhiTemp& t = phi_temps[ti];
             CExpr* tv = builder.make_var(hex::StringView(t.name, t.name_len), t.type, pc, stmt_blk);
             arr[w++] = builder.make_assign(tv, lctx.build_val_expr(batch_val[k], 0u), CASSIGN_EQ, pc, stmt_blk);
           }
-          for (uint32_t k = 0u; k < n && first_tmp + k < res.phi_temp_count; ++k) {
-            const PhiTemp& t = phi_temps[first_tmp + k];
+          for (uint32_t k = 0u; k < n; ++k) {
+            if (batch_tmp[k] == kNoVal) continue;
+            const PhiTemp& t = phi_temps[batch_tmp[k]];
             CExpr* lhs = lctx.make_var_for_inst(batch_dst[k], pc, stmt_blk);
             CExpr* tv = builder.make_var(hex::StringView(t.name, t.name_len), t.type, pc, stmt_blk);
             arr[w++] = builder.make_assign(lhs, tv, CASSIGN_EQ, pc, stmt_blk);
@@ -1985,23 +2174,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
     return res;
   }
 
-  auto upgrade_array_base_type = [&](uint32_t idx, CType ty) -> CType {
-    if (ty.ptr_depth > 0u || ty.kind == CTYPE_PTR || !ptr_accesses) return ty;
-    for (uint32_t k = 0u; k < inst_count; ++k) {
-      if (ptr_accesses[k].kind == PTR_EXPR_ARRAY_INDEX &&
-          follow_copies(input.insts, inst_count, ptr_accesses[k].base_val) == idx) {
-        const IrInst& ai = input.insts[k];
-        const uint8_t bytes = ai.mem_bytes
-                                  ? ai.mem_bytes
-                                  : static_cast<uint8_t>((ai.width ? ai.width : 64u) / 8u);
-        const bool is_s = ((ai.mem_flags & IR_MEM_SIGNED) != 0u) || (ai.is_signed_hint != 0u);
-        const bool is_fp = ((ai.mem_flags & IR_MEM_FP_SIMD) != 0u) || (ai.reg_class == REG_CLASS_VEC);
-        return CType::ptr_to(ctype_for_mem_bytes(bytes, is_s, is_fp));
-      }
-    }
-    return ty;
-  };
-
   uint32_t pi = 0u;
   uint32_t li = 0u;
   for (uint32_t i = 0u; i < name_table.var_count; ++i) {
@@ -2011,8 +2183,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
         idx == entry_sp_id) {
       continue;
     }
-    const CType ty = upgrade_array_base_type(
-        idx, resolve_inst_ctype(builder, input.insts, inst_count, idx, input.types, input.call_abi, false));
+    const CType ty = (upgraded_var_types && idx < inst_count && upgraded_var_types[idx].kind != CTYPE_UNKNOWN)
+                         ? upgraded_var_types[idx]
+                         : resolve_inst_ctype(builder, input.insts, inst_count, idx, input.types, input.call_abi, false);
     const uint64_t pc = (idx < inst_count) ? input.insts[idx].pc : 0ULL;
     const uint32_t blk = (idx < inst_count) ? input.insts[idx].block : kNoVal;
     const hex::StringView nm(ve.final_name, ve.final_name_len);

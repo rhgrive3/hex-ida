@@ -267,7 +267,7 @@ int32_t hex_engine_decompile_last_tier(void) {
 
 HEX_WASM_EXPORT("hex_engine_decompile_get_emitter_id")
 uint32_t hex_engine_decompile_get_emitter_id(void) {
-  return 0u;
+  return (g_default_decomp_session.result.last_tier == HEX_DECOMP_TIER_PASS_IR_PIPELINE) ? 1u : 0u;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_arm64_ir_v2_probe")

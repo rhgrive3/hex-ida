@@ -607,6 +607,13 @@ class CPrinter {
             emit_c("\\x");
             emit_ch(kHex[(uch >> 4u) & 0xFu]);
             emit_ch(kHex[uch & 0xFu]);
+            if (i + 1u < e->text.size()) {
+              const char nxt = e->text[i + 1u];
+              if ((nxt >= '0' && nxt <= '9') || (nxt >= 'a' && nxt <= 'f') ||
+                  (nxt >= 'A' && nxt <= 'F')) {
+                emit_c("\"\"");
+              }
+            }
           } else {
             emit_ch(ch);
           }
