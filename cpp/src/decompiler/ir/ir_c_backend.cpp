@@ -1493,6 +1493,129 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
     }
   }
 
+  // Stage 4b (E1): Out-of-SSA PHI parallel copy materialization at predecessor ends.
+  bool used_phi_tmp = false;
+  if (input.phi_args && input.phi_arg_count > 0u) {
+    struct PendingPhiCopy {
+      uint32_t dst;
+      uint32_t src;
+      uint64_t pc;
+      bool done;
+      bool use_tmp;
+    };
+    uint32_t* phi_emitted = hex::arena_alloc_zeroed<uint32_t>(arena, inst_count);
+    for (uint32_t pblk = 0u; pblk < input.block_count; ++pblk) {
+      if (!blk_stmts[pblk]) continue;
+      // Gather all non-trivial PHI copies outgoing from pblk.
+      uint32_t copy_cnt = 0u;
+      for (uint32_t i = 0u; i < inst_count; ++i) {
+        const IrInst& ins = input.insts[i];
+        if (ins.dead != 0u || ins.op != OP_PHI || materialized[i] == 0u || use_counts[i] == 0u) continue;
+        const uint32_t end = ins.phi_off + ins.phi_cnt;
+        if (end > input.phi_arg_count) continue;
+        for (uint32_t k = ins.phi_off; k < end; ++k) {
+          if (input.phi_args[k].pred_blk == pblk) {
+            const uint32_t sv = follow_copies(input.insts, inst_count, input.phi_args[k].val);
+            if (sv != kNoVal && sv < inst_count && sv != i) ++copy_cnt;
+          }
+        }
+      }
+      if (copy_cnt == 0u) continue;
+      PendingPhiCopy* copies = hex::arena_alloc_zeroed<PendingPhiCopy>(arena, copy_cnt);
+      if (!copies) {
+        res.arena_oom = true;
+        res.arena_bytes_used = arena.used() - arena_start;
+        return res;
+      }
+      uint32_t ci = 0u;
+      for (uint32_t i = 0u; i < inst_count; ++i) {
+        const IrInst& ins = input.insts[i];
+        if (ins.dead != 0u || ins.op != OP_PHI || materialized[i] == 0u || use_counts[i] == 0u) continue;
+        const uint32_t end = ins.phi_off + ins.phi_cnt;
+        if (end > input.phi_arg_count) continue;
+        for (uint32_t k = ins.phi_off; k < end; ++k) {
+          if (input.phi_args[k].pred_blk == pblk) {
+            const uint32_t sv = follow_copies(input.insts, inst_count, input.phi_args[k].val);
+            if (sv != kNoVal && sv < inst_count && sv != i) {
+              copies[ci++] = PendingPhiCopy{i, sv, ins.pc, false, false};
+            }
+          }
+        }
+      }
+      // Sequentialize parallel copies; break cycles (e.g. a, b = b, a) with __phi_tmp.
+      uint32_t remaining = copy_cnt;
+      while (remaining > 0u) {
+        bool progressed = false;
+        for (uint32_t j = 0u; j < copy_cnt; ++j) {
+          if (copies[j].done) continue;
+          bool dst_used_as_src = false;
+          for (uint32_t m = 0u; m < copy_cnt; ++m) {
+            if (!copies[m].done && !copies[m].use_tmp && m != j && copies[m].src == copies[j].dst) {
+              dst_used_as_src = true;
+              break;
+            }
+          }
+          if (!dst_used_as_src) {
+            CExpr* lhs = lctx.make_var_for_inst(copies[j].dst, copies[j].pc, pblk);
+            CExpr* rhs = copies[j].use_tmp
+                ? builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), copies[j].pc, pblk)
+                : lctx.build_val_expr(copies[j].src, 0u);
+            CStmt* st = builder.make_assign(lhs, rhs, CASSIGN_EQ, copies[j].pc, pblk);
+            if (st) {
+              blk_stmts[pblk][blk_stmt_written[pblk]++] = st;
+              ++res.phi_copy_count;
+              if (phi_emitted) ++phi_emitted[copies[j].dst];
+            }
+            copies[j].done = true;
+            --remaining;
+            progressed = true;
+          }
+        }
+        if (!progressed) {
+          // Cycle detected: pick first pending copy, save its dst to __phi_tmp, rewrite uses.
+          uint32_t cyc = 0u;
+          while (cyc < copy_cnt && copies[cyc].done) ++cyc;
+          if (cyc >= copy_cnt) break;
+          used_phi_tmp = true;
+          const uint32_t saved_id = copies[cyc].dst;
+          CExpr* tmp_lhs = builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), copies[cyc].pc, pblk);
+          CExpr* saved_var = lctx.make_var_for_inst(saved_id, copies[cyc].pc, pblk);
+          CStmt* save_st = builder.make_assign(tmp_lhs, saved_var, CASSIGN_EQ, copies[cyc].pc, pblk);
+          if (save_st) blk_stmts[pblk][blk_stmt_written[pblk]++] = save_st;
+          // Emit saved_id = copies[cyc].src
+          CExpr* cyc_lhs = lctx.make_var_for_inst(saved_id, copies[cyc].pc, pblk);
+          CExpr* cyc_rhs = copies[cyc].use_tmp
+              ? builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), copies[cyc].pc, pblk)
+              : lctx.build_val_expr(copies[cyc].src, 0u);
+          CStmt* cyc_st = builder.make_assign(cyc_lhs, cyc_rhs, CASSIGN_EQ, copies[cyc].pc, pblk);
+          if (cyc_st) {
+            blk_stmts[pblk][blk_stmt_written[pblk]++] = cyc_st;
+            ++res.phi_copy_count;
+            if (phi_emitted) ++phi_emitted[saved_id];
+          }
+          copies[cyc].done = true;
+          --remaining;
+          // Rewrite remaining copies that read saved_id to read __phi_tmp instead,
+          // then let the topological loop emit them only after their dst is no longer read.
+          for (uint32_t m = 0u; m < copy_cnt; ++m) {
+            if (!copies[m].done && !copies[m].use_tmp && copies[m].src == saved_id) {
+              copies[m].use_tmp = true;
+            }
+          }
+        }
+      }
+    }
+    if (phi_emitted) {
+      for (uint32_t i = 0u; i < inst_count; ++i) {
+        const IrInst& ins = input.insts[i];
+        if (ins.dead == 0u && ins.op == OP_PHI && materialized[i] != 0u && use_counts[i] > 0u &&
+            ins.phi_cnt > 0u && phi_emitted[i] == 0u) {
+          ++res.unassigned_phi_count;
+        }
+      }
+    }
+  }
+
   const bool ret_is_void = !(input.user_ctx && input.user_ctx->has_ret_type()) &&
                            config.ret_type.kind == CTYPE_VOID && config.ret_type.ptr_depth == 0u;
   for (uint32_t b = 0u; b < input.block_count; ++b) {

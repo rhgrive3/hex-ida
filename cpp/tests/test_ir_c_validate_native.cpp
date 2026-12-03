@@ -199,6 +199,76 @@ static void test_e1_phi_diamond_and_cyclic_swap() {
     assert(contains(res.printed, "__phi_tmp"));
     assert(validate_ir_v2_c_output(res).ok);
   }
+
+  // 3c: 3-cycle PHI permutation (a <- b, b <- c, c <- a) must emit b = c BEFORE c = __phi_tmp
+  {
+    hex::Arena arena;
+    arena.init_fixed(g_val_arena, sizeof(g_val_arena));
+
+    IrInst insts[10]{};
+    insts[0] = mk_inst(OP_PARAM, 64, 0, 0x4000);
+    insts[0].imm = 0;
+    insts[1] = mk_inst(OP_PARAM, 64, 0, 0x4004);
+    insts[1].imm = 1;
+    insts[2] = mk_inst(OP_PARAM, 64, 0, 0x4008);
+    insts[2].imm = 2;
+    insts[3] = mk_inst(OP_PHI, 64, 1, 0x400c);  // a (id=3): entry->0, back->b (4)
+    insts[3].phi_off = 0;
+    insts[3].phi_cnt = 2;
+    insts[4] = mk_inst(OP_PHI, 64, 1, 0x4010);  // b (id=4): entry->1, back->c (5)
+    insts[4].phi_off = 2;
+    insts[4].phi_cnt = 2;
+    insts[5] = mk_inst(OP_PHI, 64, 1, 0x4014);  // c (id=5): entry->2, back->a (3)
+    insts[5].phi_off = 4;
+    insts[5].phi_cnt = 2;
+    insts[6] = mk_inst(OP_ADD, 64, 2, 0x401c);
+    insts[6].src0 = 3;
+    insts[6].src1 = 4;
+    insts[7] = mk_inst(OP_ADD, 64, 2, 0x4020);
+    insts[7].src0 = 6;
+    insts[7].src1 = 5;
+
+    PhiArg phis[6] = {{0, 0}, {1, 4}, {0, 1}, {1, 5}, {0, 2}, {1, 3}};
+    BlockTerm terms[3]{};
+    terms[0] = {TERM_BR, 64, 0, 0, kNoVal, 1, -1, 0x400a};
+    terms[1] = {TERM_COND_ZERO, 64, 1, 0, 3, 1, 2, 0x4018};
+    terms[2] = {TERM_RET, 64, 0, 0, 7, -1, -1, 0x4024};
+
+    uint32_t cnt = 8;
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &cnt;
+    in.inst_cap = 10;
+    in.phi_args = phis;
+    in.phi_arg_count = 6;
+    in.block_terms = terms;
+    in.block_count = 3;
+    in.entry_block = 0;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in);
+    assert(res.ok);
+    assert(res.phi_copy_count >= 6u);
+    assert(res.unassigned_phi_count == 0u);
+    assert(contains(res.printed, "__phi_tmp"));
+    assert(validate_ir_v2_c_output(res).ok);
+
+    // Verify ordering: __phi_tmp = v... precedes `= __phi_tmp`, and `v... = v...;` for b <- c
+    // precedes `= __phi_tmp` (i.e. c is not overwritten before b reads c).
+    const char* txt = res.printed.text;
+    assert(txt != nullptr);
+    const char* save_ptr = std::strstr(txt, "__phi_tmp = ");
+    const char* read_ptr = std::strstr(txt, "= __phi_tmp;");
+    assert(save_ptr != nullptr);
+    assert(read_ptr != nullptr);
+    assert(save_ptr < read_ptr);
+    // Between save_ptr and read_ptr there must be at least 3 semicolons:
+    // __phi_tmp = a; a = b; b = c; (before c = __phi_tmp;)
+    size_t semis = 0;
+    for (const char* q = save_ptr; q < read_ptr; ++q) {
+      if (*q == ';') ++semis;
+    }
+    assert(semis >= 3u);
+  }
 }
 
 // 4. E3: Explicit handling for ROR, CLZ, RBIT, REV, EXTR, BFM, FP_ABS, FP_SQRT, NEON/SYS/PAC
