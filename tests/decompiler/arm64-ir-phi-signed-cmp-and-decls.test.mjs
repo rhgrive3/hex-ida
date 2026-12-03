@@ -55,7 +55,10 @@ test('ARM64 IR self-recursive BL resolves to function name instead of undeclared
     funcName: 'rec_count',
   });
   assert.ok(raw && typeof raw.pseudocode === 'string');
-  assert.ok(raw.pseudocode.includes('rec_count('), `expected self-recursive call to rec_count:\n${raw.pseudocode}`);
+  const bodyStart = raw.pseudocode.indexOf('{');
+  assert.ok(bodyStart >= 0, `missing function body:\n${raw.pseudocode}`);
+  const body = raw.pseudocode.slice(bodyStart + 1);
+  assert.match(body, /\brec_count\s*\(/, `expected actual self-recursive call:\n${raw.pseudocode}`);
   assert.ok(!raw.pseudocode.includes('sub_3000'), `unexpected sub_3000:\n${raw.pseudocode}`);
   // Any synthesized t_<hex> temp referenced in body must be declared
   const tRefs = [...new Set(raw.pseudocode.match(/\bt_[0-9a-f]+\b/g) || [])];
