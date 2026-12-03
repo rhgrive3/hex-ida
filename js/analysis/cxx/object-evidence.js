@@ -104,7 +104,7 @@ function nonNegativeBigInt(val, code) {
     try {
       const b = BigInt(val.trim());
       if (b >= 0n) return b;
-    } catch { /* ignore */ }
+    } catch { return fail(code, 'invalid non-negative integer'); }
   }
   return fail(code, 'invalid non-negative integer');
 }
@@ -886,7 +886,7 @@ export function extractCppObjectEvidence(context = {}) {
           reason: 'canonical-vtable-slot-load',
         });
         virtualSlots.push(slotEvidence);
-      } catch { /* ignore failed slot validation */ }
+      } catch { continue; }
     }
   }
 

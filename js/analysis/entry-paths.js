@@ -46,7 +46,7 @@ export function findEntryPaths(program, nameOf, target, { maxDepth = 8, maxNodes
     const d = depth.get(key);
     if (d >= maxDepth) { complete = false; continue; }
     let callers;
-    try { callers = (typeof program.allCallersOf === 'function' ? program.allCallersOf(node, callerLimit) : program.callersOf(node, callerLimit)) || []; } catch { callers = []; complete = false; }
+    try { callers = program.callersOf(node, callerLimit) || []; } catch { callers = []; complete = false; }
     if (callers.complete === false || callers.truncated) complete = false;
     let seenCaller = false;
     for (const item of callers) {

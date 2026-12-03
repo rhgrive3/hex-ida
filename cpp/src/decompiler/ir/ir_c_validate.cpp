@@ -44,6 +44,8 @@ static void walk_stmt(const CStmt* s, bool is_void_fn, uint32_t depth, IrCValida
 IrCValidateResult validate_ir_v2_c_output(const IrCBackendResult& backend) {
   IrCValidateResult res{};
   res.unhandled_op_count = backend.unhandled_op_count;
+  res.undeclared_ref_count = backend.undeclared_ref_count;
+  res.unknown_arg_count = backend.unknown_arg_count;
   res.unassigned_phi_count = backend.unassigned_phi_count;
   res.truncated_count = backend.printed.truncated ? 1u : 0u;
 
@@ -52,6 +54,8 @@ IrCValidateResult validate_ir_v2_c_output(const IrCBackendResult& backend) {
   walk_stmt(backend.func_ast.body, is_void_fn, 0u, &res);
 
   res.ok = (res.unhandled_op_count == 0u &&
+            res.undeclared_ref_count == 0u &&
+            res.unknown_arg_count == 0u &&
             res.void_return_value_count == 0u &&
             res.unassigned_phi_count == 0u &&
             res.truncated_count == 0u);
