@@ -159,3 +159,21 @@ test('Omnibox COMMANDS and product-base.js expose interop, type, and immediate n
   assert.match(pbSrc, /openExportInteropModal/);
   assert.match(pbSrc, /openTypeEditPopover/);
 });
+
+test('V6Workbench._buildInteropState handles BigUint64Array symbols.funcs and sets selectedFunction', () => {
+  const app = makeMockApp({
+    symbols: {
+      funcs: new BigUint64Array([0x100000440n, 0x100000500n]),
+      nameAt: (a) => (a === 0x100000440n ? '_main' : a === 0x100000500n ? '_helper' : null),
+    },
+  });
+  app.store.set({ currentAddress: 0x100000500n });
+  const wb = new V6Workbench(app);
+  const state = wb._buildInteropState();
+  assert.equal(state.analysisFunctions.length, 2);
+  assert.equal(state.functions.length, 3);
+  assert.ok(state.analysisFunctions.some((f) => f.address === '0x100000440' && f.name === '_main'));
+  assert.ok(state.analysisFunctions.some((f) => f.address === '0x100000500' && f.name === '_helper'));
+  assert.equal(state.selectedFunction?.va, '0x100000500');
+  assert.equal(state.selectedFunction?.name, '_helper');
+});

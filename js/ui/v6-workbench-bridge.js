@@ -2053,10 +2053,16 @@ export class V6Workbench {
     const analysisFunctions = [];
     const seenFnAddrs = new Set();
     const rawFnSources = [];
-    if (Array.isArray(this.app?.program?.funcs)) rawFnSources.push(...this.app.program.funcs);
-    else if (this.app?.program?.funcs instanceof Map) rawFnSources.push(...this.app.program.funcs.values());
-    if (Array.isArray(this.app?.symbols?.funcs)) rawFnSources.push(...this.app.symbols.funcs);
-    else if (Array.isArray(this.app?.symbols?.functions)) rawFnSources.push(...this.app.symbols.functions);
+    const pushFnSource = (src) => {
+      if (!src) return;
+      if (Array.isArray(src) || ArrayBuffer.isView(src)) {
+        for (const item of src) rawFnSources.push(item);
+      } else if (src instanceof Map) {
+        for (const item of src.values()) rawFnSources.push(item);
+      }
+    };
+    pushFnSource(this.app?.program?.funcs);
+    pushFnSource(this.app?.symbols?.funcs ?? this.app?.symbols?.functions);
     for (const fn of rawFnSources) {
       const rawAddr = (typeof fn === 'bigint' || typeof fn === 'number' || typeof fn === 'string') ? fn : (fn?.addr ?? fn?.address ?? fn?.start ?? fn?.va);
       const vaHex = normalizeVaHex(rawAddr);
