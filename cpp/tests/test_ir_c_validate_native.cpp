@@ -110,6 +110,77 @@ static void test_e4_fp_mov_immediate() {
   assert(validate_ir_v2_c_output(res).ok);
 }
 
+// Interpret just the assignments on a synthetic back-edge, using symbolic
+// tokens for the original values. This checks copy ordering without depending
+// on temporary names or requiring the pseudocode to be compiled.
+static void collect_edge_assignments(const CStmt* stmt, uint32_t edge,
+                                     const CStmt** out, uint32_t cap, uint32_t& n) {
+  if (!stmt) return;
+  if (stmt->kind == CSTMT_ASSIGN && stmt->source_block == edge) {
+    assert(n < cap);
+    out[n++] = stmt;
+  }
+  if (stmt->kind == CSTMT_BLOCK) {
+    for (uint32_t i = 0u; i < stmt->stmt_count; ++i) {
+      collect_edge_assignments(stmt->stmts[i], edge, out, cap, n);
+    }
+  }
+  collect_edge_assignments(stmt->body, edge, out, cap, n);
+  collect_edge_assignments(stmt->else_body, edge, out, cap, n);
+}
+
+static uint32_t local_index(const CFuncAst& fn, hex::StringView name) {
+  for (uint32_t i = 0u; i < fn.local_count; ++i) {
+    const auto other = fn.locals[i].name;
+    if (name.size() == other.size() &&
+        std::memcmp(name.data(), other.data(), name.size()) == 0) return i;
+  }
+  assert(false && "edge assignment must reference a declared local");
+  return 0u;
+}
+
+static void check_parallel_cycle(const IrCBackendResult& res, uint32_t edge,
+                                 const uint64_t* phi_pcs, uint32_t count, CType type) {
+  const CFuncAst& fn = res.func_ast;
+  assert(fn.local_count <= 32u && count <= 4u);
+  int values[32];
+  for (auto& v : values) v = -1;
+  uint32_t phi_local[4]{};
+  for (uint32_t k = 0u; k < count; ++k) {
+    bool found = false;
+    for (uint32_t i = 0u; i < fn.local_count; ++i) {
+      if (fn.locals[i].source_addr != phi_pcs[k]) continue;
+      assert(fn.locals[i].type.equals(type));
+      phi_local[k] = i;
+      values[i] = static_cast<int>(k);
+      found = true;
+      break;
+    }
+    assert(found);
+  }
+
+  const CStmt* copies[16]{};
+  uint32_t n = 0u;
+  collect_edge_assignments(fn.body, edge, copies, 16u, n);
+  assert(n > count);  // a cycle cannot be executed as a naive sequence
+  for (uint32_t i = 0u; i < n; ++i) {
+    const CStmt* st = copies[i];
+    assert(st->expr && st->rhs);
+    assert(st->expr->kind == CEXPR_VAR && st->rhs->kind == CEXPR_VAR);
+    const uint32_t dst = local_index(fn, st->expr->text);
+    const uint32_t src = local_index(fn, st->rhs->text);
+    // A temporary must preserve the actual type, including FP or pointer.
+    assert(fn.locals[dst].type.equals(type));
+    assert(fn.locals[src].type.equals(type));
+    assert(st->expr->type.equals(type) && st->rhs->type.equals(type));
+    assert(values[src] >= 0);  // no uninitialized temporary read
+    values[dst] = values[src];
+  }
+  for (uint32_t k = 0u; k < count; ++k) {
+    assert(values[phi_local[k]] == static_cast<int>((k + 1u) % count));
+  }
+}
+
 // 3. E1: PHI out-of-SSA parallel copy — diamond merge & cyclic swap (a, b = b, a)
 static void test_e1_phi_diamond_and_cyclic_swap() {
   // 3a: Diamond merge (conditional_value)
@@ -148,7 +219,7 @@ static void test_e1_phi_diamond_and_cyclic_swap() {
 
     const IrCBackendResult res = run_ir_c_backend(arena, in);
     assert(res.ok);
-    assert(res.phi_copy_count >= 2u);
+    assert(res.phi_copy_count == 2u);
     assert(res.unassigned_phi_count == 0u);
     assert(contains(res.printed, "= 10;"));
     assert(contains(res.printed, "= 20;"));
@@ -194,7 +265,8 @@ static void test_e1_phi_diamond_and_cyclic_swap() {
 
     const IrCBackendResult res = run_ir_c_backend(arena, in);
     assert(res.ok);
-    assert(res.phi_copy_count >= 4u);
+    assert(res.phi_copy_count == 4u);
+    assert(res.phi_split_edges == 1u);
     assert(res.unassigned_phi_count == 0u);
     assert(contains(res.printed, "__phi_tmp"));
     assert(validate_ir_v2_c_output(res).ok);
@@ -247,27 +319,73 @@ static void test_e1_phi_diamond_and_cyclic_swap() {
 
     const IrCBackendResult res = run_ir_c_backend(arena, in);
     assert(res.ok);
-    assert(res.phi_copy_count >= 6u);
+    assert(res.phi_copy_count == 6u);
+    assert(res.phi_split_edges == 1u);
     assert(res.unassigned_phi_count == 0u);
     assert(contains(res.printed, "__phi_tmp"));
     assert(validate_ir_v2_c_output(res).ok);
 
-    // Verify ordering: __phi_tmp = v... precedes `= __phi_tmp`, and `v... = v...;` for b <- c
-    // precedes `= __phi_tmp` (i.e. c is not overwritten before b reads c).
-    const char* txt = res.printed.text;
-    assert(txt != nullptr);
-    const char* save_ptr = std::strstr(txt, "__phi_tmp = ");
-    const char* read_ptr = std::strstr(txt, "= __phi_tmp;");
-    assert(save_ptr != nullptr);
-    assert(read_ptr != nullptr);
-    assert(save_ptr < read_ptr);
-    // Between save_ptr and read_ptr there must be at least 3 semicolons:
-    // __phi_tmp = a; a = b; b = c; (before c = __phi_tmp;)
-    size_t semis = 0;
-    for (const char* q = save_ptr; q < read_ptr; ++q) {
-      if (*q == ';') ++semis;
+    const uint64_t pcs[3] = {0x400cULL, 0x4010ULL, 0x4014ULL};
+    check_parallel_cycle(res, 3u, pcs, 3u, CType::u(64u));
+  }
+}
+
+// A cyclic float/pointer PHI copy must use typed temporaries on the selected
+// edge, not a uint64_t local or an unconditional predecessor assignment.
+static void test_phi_typed_cycle() {
+  for (uint32_t pointer_case = 0u; pointer_case < 2u; ++pointer_case) {
+    hex::Arena arena;
+    arena.init_fixed(g_val_arena, sizeof(g_val_arena));
+    IrInst insts[8]{};
+    insts[0] = mk_inst(OP_PARAM, 64u, 0u, 0x4100);
+    insts[1] = mk_inst(OP_PARAM, 64u, 0u, 0x4104);
+    insts[2] = mk_inst(OP_PARAM, 64u, 0u, 0x4108);
+    insts[3] = mk_inst(OP_PHI, 64u, 1u, 0x4110);
+    insts[4] = mk_inst(OP_PHI, 64u, 1u, 0x4114);
+    insts[2].slot = reg_slot_gp(2u);
+    for (uint32_t k = 0u; k < 2u; ++k) {
+      insts[k].slot = insts[k + 3u].slot =
+          pointer_case ? reg_slot_gp(static_cast<uint8_t>(k)) : reg_slot_vec(static_cast<uint8_t>(k));
+      insts[k].reg_class = insts[k + 3u].reg_class =
+          pointer_case ? REG_CLASS_GP : REG_CLASS_VEC;
+      insts[k + 3u].phi_off = k * 2u;
+      insts[k + 3u].phi_cnt = 2u;
     }
-    assert(semis >= 3u);
+    PhiArg phis[4] = {{0, 0}, {1, 4}, {0, 1}, {1, 3}};
+    BlockTerm terms[3]{};
+    terms[0] = {TERM_BR, 64, 0, 0, kNoVal, 1, -1, 0x410c};
+    terms[1] = {TERM_COND_ZERO, 64, 1, 0, 2, 1, 2, 0x4118};
+    terms[2] = {TERM_RET, 64, 0, 0, 3, -1, -1, 0x411c};
+    IrType ty[8];
+    TypeSource src[8];
+    for (uint32_t i = 0u; i < 8u; ++i) {
+      ty[i] = IrType::unknown();
+      src[i] = TypeSource::NONE;
+    }
+    if (pointer_case) {
+      for (uint32_t k = 0u; k < 2u; ++k) {
+        ty[k] = ty[k + 3u] = parse_c_type("int32_t *");
+        src[k] = src[k + 3u] = TypeSource::USER_CONTEXT;
+      }
+    }
+    uint32_t cnt = 5u;
+    IrTypeMap types{cnt, ty, src};
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &cnt;
+    in.inst_cap = 8u;
+    in.phi_args = phis;
+    in.phi_arg_count = 4u;
+    in.block_terms = terms;
+    in.block_count = 3u;
+    in.types = &types;
+    IrCBackendConfig cfg{};
+    cfg.ret_type = pointer_case ? CType::ptr_to(CType::i(32u)) : CType::f(64u);
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    assert(res.ok && validate_ir_v2_c_output(res).ok);
+    assert(res.phi_copy_count == 4u && res.phi_split_edges == 1u);
+    const uint64_t pcs[2] = {0x4110ULL, 0x4114ULL};
+    check_parallel_cycle(res, 3u, pcs, 2u, cfg.ret_type);
   }
 }
 
@@ -376,6 +494,7 @@ int main() {
   test_e2_select_operand_order();
   test_e4_fp_mov_immediate();
   test_e1_phi_diamond_and_cyclic_swap();
+  test_phi_typed_cycle();
   test_e3_explicit_ops_zero_unhandled();
   test_validator_fail_closed_and_void_return();
   std::printf("test_ir_c_validate_native: ALL PASS\n");
