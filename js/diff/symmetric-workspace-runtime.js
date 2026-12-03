@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { runDiffInWorker } from './runtime.js';
 import { createSymmetricCodeFunctionSet, SYMMETRIC_CODE_PROFILE } from './symmetric-function-set.js';
 
@@ -24,7 +25,7 @@ function abortError(signal) {
 function throwIfAborted(signal) { if (signal?.aborted) throw abortError(signal); }
 function requestWithSignal(request, signal) {
   if (signal?.aborted) {
-    try { request?.cancel?.(); } catch { /* best effort */ }
+    try { request?.cancel?.(); } catch { recordFallback('symmetric-workspace-runtime:catch_L27'); }
     Promise.resolve(request).catch(() => {});
     throw abortError(signal);
   }
@@ -38,7 +39,7 @@ function requestWithSignal(request, signal) {
     };
     const onAbort = () => {
       if (settled) return;
-      try { request?.cancel?.(); } catch { /* best effort */ }
+      try { request?.cancel?.(); } catch { recordFallback('symmetric-workspace-runtime:catch_L41'); }
       finish(reject, abortError(signal));
     };
     if (signal?.aborted) { onAbort(); return; }
@@ -107,7 +108,7 @@ async function discoverBaselineFunctions(baseline, { signal = null, onProgress =
       continue;
     }
     const request = baseline.backend.guessFunctions(region.id, share, (progress) => {
-      try { onProgress?.({ phase:'baseline-functions', region:region.id, done:index + (progress?.all ? Math.min(1, progress.done / progress.all) : 0), all:regions.length }); } catch { /* observer only */ }
+      try { onProgress?.({ phase:'baseline-functions', region:region.id, done:index + (progress?.all ? Math.min(1, progress.done / progress.all) : 0), all:regions.length }); } catch { recordFallback('symmetric-workspace-runtime:catch_L110'); }
     });
     try {
       const result = await requestWithSignal(request, signal);
@@ -182,7 +183,7 @@ function demoteIncompleteAbsenceClaims(result, reason) {
         if (typeof v === 'string') {
           const s = v.trim();
           if (/^(?:0[xX][0-9a-fA-F]+|[+-]?[0-9]+)$/.test(s)) {
-            try { return BigInt(s); } catch { /* fall through */ }
+            try { return BigInt(s); } catch { recordFallback('symmetric-workspace-runtime:catch_L185'); }
           }
         }
         return 0n;
@@ -281,7 +282,7 @@ export function installSymmetricWorkspaceDiff(app) {
         return joinSharedDiff(entry, signal);
       }
       if (!entry.controller?.signal.aborted && (entry.revision !== revision || entry.baseline !== baseline)) {
-        try { entry.controller?.abort('diff-superseded'); } catch {}
+        try { entry.controller?.abort('diff-superseded'); } catch { recordFallback('symmetric-workspace-runtime:catch_L284'); }
       }
     }
     const controller = new AbortController();

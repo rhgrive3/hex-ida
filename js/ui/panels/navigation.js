@@ -1,3 +1,4 @@
+import { recordFallback } from '../../core/wasm-telemetry.js';
 import { Sheet, el, button, list, groupRow, tapRow, toast, alertDialog, userError } from "../../ui.js";
 import { addrHex, addrText, parseAddress, parseAddressExpr, parseHexPattern } from "../../format.js";
 import { numberPattern } from "../numeric-pattern.js";
@@ -91,7 +92,7 @@ export function showJump(app) {
     for (const bm of bookmarks) {
       const name = String(bm?.name || "").toLowerCase();
       if (name && name === q && bm?.addr != null) {
-        try { return BigInt(bm.addr); } catch { /* ignore */ }
+        try { return BigInt(bm.addr); } catch { recordFallback('navigation:catch_L94'); }
       }
     }
     const sym = app.symbols;
@@ -99,7 +100,7 @@ export function showJump(app) {
     if (renames) {
       for (const [addrKey, name] of renames) {
         if (String(name || "").toLowerCase() === q) {
-          try { return BigInt(addrKey); } catch { /* ignore */ }
+          try { return BigInt(addrKey); } catch { recordFallback('navigation:catch_L102'); }
         }
       }
     }
@@ -117,7 +118,7 @@ export function showJump(app) {
     for (const bm of bookmarks) {
       const name = String(bm?.name || "").toLowerCase();
       if (name && name === q && bm?.addr != null) {
-        try { return BigInt(bm.addr); } catch { /* ignore */ }
+        try { return BigInt(bm.addr); } catch { recordFallback('navigation:catch_L120'); }
       }
     }
     const sym = app.symbols;
@@ -125,7 +126,7 @@ export function showJump(app) {
     if (renames) {
       for (const [addrKey, name] of renames) {
         if (String(name || "").toLowerCase() === q) {
-          try { return BigInt(addrKey); } catch { /* ignore */ }
+          try { return BigInt(addrKey); } catch { recordFallback('navigation:catch_L128'); }
         }
       }
     }
@@ -134,17 +135,17 @@ export function showJump(app) {
       if (String(names[i] || "").toLowerCase() === q && sym.addrs?.[i] != null) return sym.addrs[i];
     }
     const sub = /^sub_?([0-9a-f]+)$/i.exec(q);
-    if (sub) { try { return BigInt("0x" + sub[1]); } catch { /* ignore */ } }
+    if (sub) { try { return BigInt("0x" + sub[1]); } catch { recordFallback('navigation:catch_L137'); } }
     for (const bm of bookmarks) {
       const hay = [bm?.name, bm?.note, bm?.tag, ...(Array.isArray(bm?.tags) ? bm.tags : [])].filter(Boolean).join(" ").toLowerCase();
       if (hay.includes(q) && bm?.addr != null) {
-        try { return BigInt(bm.addr); } catch { /* ignore */ }
+        try { return BigInt(bm.addr); } catch { recordFallback('navigation:catch_L141'); }
       }
     }
     if (renames) {
       for (const [addrKey, name] of renames) {
         if (String(name || "").toLowerCase().includes(q)) {
-          try { return BigInt(addrKey); } catch { /* ignore */ }
+          try { return BigInt(addrKey); } catch { recordFallback('navigation:catch_L147'); }
         }
       }
     }
@@ -615,7 +616,7 @@ export function showXrefs(app, target) {
     'chip',
     () => {
       sheet.close();
-      try { app.goToAddress?.(BigInt(target), { announce:true, preferPseudocode:false }); } catch { /* ignore */ }
+      try { app.goToAddress?.(BigInt(target), { announce:true, preferPseudocode:false }); } catch { recordFallback('navigation:catch_L618'); }
     },
   );
   sheet.body.append(el('div', 'hint', `${addrHex(target)}\n${t('xref.hint')}`), openTargetBtn, status, retryBtn, results);

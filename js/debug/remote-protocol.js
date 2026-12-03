@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { DEBUG_PROTOCOL_VERSION, DebugAdapterError, boundedInteger } from './adapter.js';
 
 const MAX_PACKET_BYTES = 1024 * 1024;
@@ -407,7 +408,7 @@ function invokeListener(fn, packet) {
   try {
     const result = fn(packet);
     if (result && typeof result.then === 'function') Promise.resolve(result).catch(() => { /* listener isolation */ });
-  } catch { /* listener isolation */ }
+  } catch { recordFallback('remote-protocol:catch_L410'); }
 }
 
 function defaultMonotonicNow() {
@@ -417,14 +418,14 @@ function defaultMonotonicNow() {
       const now = perf.now();
       if (Number.isFinite(now)) return now;
     }
-  } catch { /* try the next monotonic source */ }
+  } catch { recordFallback('remote-protocol:catch_L420'); }
   try {
     const hrtime = globalThis.process?.hrtime;
     if (typeof hrtime?.bigint === 'function') {
       const now = Number(hrtime.bigint()) / 1e6;
       if (Number.isFinite(now)) return now;
     }
-  } catch { /* fail closed below */ }
+  } catch { recordFallback('remote-protocol:catch_L427'); }
   throw new DebugAdapterError('monotonic-clock-unavailable', 'a monotonic clock is required for remote event rate limiting');
 }
 
@@ -527,7 +528,7 @@ export class RemoteProtocolClient {
     if (!pending) return false;
     this._cleanupPending(id, pending);
     pending.reject(new DebugAdapterError('cancelled', reason));
-    try { await this.sendPacket({ version:DEBUG_PROTOCOL_VERSION, type:'cancel', id, epoch:this.epoch, requestEpoch:pending.epoch, reason:String(reason).slice(0,256) }); } catch { /* best effort */ }
+    try { await this.sendPacket({ version:DEBUG_PROTOCOL_VERSION, type:'cancel', id, epoch:this.epoch, requestEpoch:pending.epoch, reason:String(reason).slice(0,256) }); } catch { recordFallback('remote-protocol:catch_L530'); }
     return true;
   }
   receive(raw) {
@@ -621,12 +622,12 @@ export class RemoteProtocolClient {
   close(reason = 'disconnected') {
     if (this.closed) return;
     this.closed = true;
-    if (typeof this.unsubscribe === 'function') { try { this.unsubscribe(); } catch { /* ignore */ } }
+    if (typeof this.unsubscribe === 'function') { try { this.unsubscribe(); } catch { recordFallback('remote-protocol:catch_L624'); } }
     for (const [id,pending] of [...this.pending]) {
       this._cleanupPending(id, pending);
       pending.reject(new DebugAdapterError('disconnected', reason));
     }
     this.listeners.clear();
-    if (typeof this.transport.close === 'function') { try { this.transport.close(); } catch { /* ignore */ } }
+    if (typeof this.transport.close === 'function') { try { this.transport.close(); } catch { recordFallback('remote-protocol:catch_L630'); } }
   }
 }

@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { DebugAdapter, DebugAdapterError, asAddress, boundedInteger, normalizeBreakpoint, normalizeCapabilities } from '../debug/adapter.js';
 import { RemoteProtocolClient } from '../debug/remote-protocol.js';
 import { RuntimeMemoryMap, createSandboxMemoryMap, RUNTIME_HEAP_BASE, RUNTIME_HEAP_SIZE } from '../runtime/memory.js';
@@ -26,7 +27,7 @@ function invokeListener(fn, packet) {
   try {
     const result = fn(packet);
     if (result && typeof result.then === 'function') Promise.resolve(result).catch(() => { /* listener isolation */ });
-  } catch { /* listener isolation */ }
+  } catch { recordFallback('index:catch_L29'); }
 }
 
 // Execution budgets measure elapsed time, so they need a monotonic clock:
@@ -39,14 +40,14 @@ function defaultMonotonicNow() {
       const now = perf.now();
       if (Number.isFinite(now)) return now;
     }
-  } catch { /* try the next monotonic source */ }
+  } catch { recordFallback('index:catch_L42'); }
   try {
     const hrtime = globalThis.process?.hrtime;
     if (typeof hrtime?.bigint === 'function') {
       const now = Number(hrtime.bigint()) / 1e6;
       if (Number.isFinite(now)) return now;
     }
-  } catch { /* fail closed below */ }
+  } catch { recordFallback('index:catch_L49'); }
   throw new DebugAdapterError('monotonic-clock-unavailable', 'a monotonic clock is required for local sandbox execution');
 }
 
@@ -746,7 +747,7 @@ export class RemoteDebugAdapter extends DebugAdapter {
     this.connected = false;
     this.eventListeners.clear();
     this.nextEpoch();
-    if (wasConnected) { try { await this.protocol.request('disconnect',{}, { epoch:disconnectEpoch, timeoutMs:1000 }); } catch {} }
+    if (wasConnected) { try { await this.protocol.request('disconnect',{}, { epoch:disconnectEpoch, timeoutMs:1000 }); } catch { recordFallback('index:catch_L749'); } }
     return { disconnected:true };
   }
   setEpoch(epoch) {

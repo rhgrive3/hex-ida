@@ -1,3 +1,4 @@
+import { recordFallback } from '../../../core/wasm-telemetry.js';
 const DEFAULT_SELECTORS = Object.freeze([
   'nav', 'aside', 'main', '[role="dialog"]', '[role="menu"]',
   'button', 'a[href]', 'input', 'textarea', '[contenteditable="true"]', '[data-testid]',
@@ -292,7 +293,7 @@ async function readBoundedResponseText(response, maxChars = MAX_SCRIPT_OFFSET) {
         if (text.length + chunk.length > maxChars) {
           text += chunk.slice(0, maxChars - text.length);
           truncated = true;
-          try { await reader.cancel('script source exceeds limit'); } catch {}
+          try { await reader.cancel('script source exceeds limit'); } catch { recordFallback('page-inspector:catch_L295'); }
           break;
         }
         text += chunk;
@@ -309,7 +310,7 @@ async function readBoundedResponseText(response, maxChars = MAX_SCRIPT_OFFSET) {
         }
       }
     } finally {
-      try { reader.releaseLock?.(); } catch {}
+      try { reader.releaseLock?.(); } catch { recordFallback('page-inspector:catch_L312'); }
     }
     return { text, truncated };
   }
@@ -330,7 +331,7 @@ function sanitizeInlineScriptExcerpt(value) {
 
 function sanitizeOuterHtml(node, maxChars) {
   let clone = null;
-  try { clone = node.cloneNode?.(true) || null; } catch {}
+  try { clone = node.cloneNode?.(true) || null; } catch { recordFallback('page-inspector:catch_L333'); }
   if (clone) {
     const rootTag = String(clone?.tagName || '').toLowerCase();
     if (['script', 'style', 'noscript', 'template', 'iframe', 'object', 'embed'].includes(rootTag)) return '';
@@ -338,25 +339,25 @@ function sanitizeOuterHtml(node, maxChars) {
     for (const element of all) {
       const tag = String(element?.tagName || '').toLowerCase();
       if (['script', 'style', 'noscript', 'template', 'iframe', 'object', 'embed'].includes(tag)) {
-        try { element.remove(); } catch {}
+        try { element.remove(); } catch { recordFallback('page-inspector:catch_L341'); }
         continue;
       }
       for (const attribute of [...(element?.attributes || [])]) {
         const name = String(attribute?.name || '');
         if (!SAFE_HTML_ATTRIBUTE.test(name) || SENSITIVE_ATTRIBUTE.test(name)) {
-          try { element.removeAttribute?.(name); } catch {}
+          try { element.removeAttribute?.(name); } catch { recordFallback('page-inspector:catch_L347'); }
           continue;
         }
         if (name.toLowerCase() === 'href') {
           const href = safeUrl(attribute?.value);
-          try { element.setAttribute?.(name, href ? publicScriptUrl(href) : ''); } catch {}
+          try { element.setAttribute?.(name, href ? publicScriptUrl(href) : ''); } catch { recordFallback('page-inspector:catch_L352'); }
         } else if (SENSITIVE_ATTRIBUTE.test(String(attribute?.value || ''))) {
-          try { element.setAttribute?.(name, '[redacted]'); } catch {}
+          try { element.setAttribute?.(name, '[redacted]'); } catch { recordFallback('page-inspector:catch_L354'); }
         }
       }
       if (isEditable(element)) {
-        try { element.removeAttribute?.('value'); } catch {}
-        try { element.textContent = ''; } catch {}
+        try { element.removeAttribute?.('value'); } catch { recordFallback('page-inspector:catch_L358'); }
+        try { element.textContent = ''; } catch { recordFallback('page-inspector:catch_L359'); }
       }
     }
     return String(clone.outerHTML || '').slice(0, maxChars);
@@ -402,7 +403,7 @@ function safeUrl(value) {
 function safeAttribute(node, name) {
   if (SENSITIVE_ATTRIBUTE.test(name)) return null;
   let value = null;
-  try { value = node?.getAttribute?.(name); } catch {}
+  try { value = node?.getAttribute?.(name); } catch { recordFallback('page-inspector:catch_L405'); }
   if (value == null && name === 'id') value = node?.id;
   const text = boundedText(value, 240);
   return text || null;

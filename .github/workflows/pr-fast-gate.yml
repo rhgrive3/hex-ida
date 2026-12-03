@@ -71,4 +71,5 @@ jobs:
           node tools/validation/phase-order.mjs
           node tools/validation/ledger-evidence.mjs --offline
           node tools/validation/silent-catch-owners.mjs
-          node --test tests/validation/wo2-gates.test.mjs
+          if [ -f docs/generated/facts.json ]; then node tools/docs/gen-facts.mjs --check; fi
+          node --test tests/validation/wo2-gates.test.mjs tests/validation/gen-facts.test.mjs

@@ -6,6 +6,7 @@
  * and without blocking initial binary load (loaderOpenLatency +0 ms).
  */
 
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { detectRuntimeProfile } from '../core/budgets/runtime-profile.js';
 import { MemoryBudget } from '../core/budgets/memory-budget.js';
 import { HexDbClient } from '../cache/hexdb/hexdb-client.js';
@@ -115,14 +116,14 @@ async function _fetchBoundedBytes(url, {
   const ctrl = new AbortController();
   let timer = null;
   const onParentAbort = () => {
-    try { ctrl.abort(); } catch { /* ignore */ }
+    try { ctrl.abort(); } catch { recordFallback('v6-workbench-bridge:catch_L118'); }
   };
   if (signal && typeof signal.addEventListener === 'function') {
     signal.addEventListener('abort', onParentAbort, { once: true });
   }
   if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
     timer = setTimeout(() => {
-      try { ctrl.abort(); } catch { /* ignore */ }
+      try { ctrl.abort(); } catch { recordFallback('v6-workbench-bridge:catch_L125'); }
     }, timeoutMs);
     timer.unref?.();
   }
@@ -710,7 +711,7 @@ export class V6Workbench {
             else this.app.notes.types.delete(vaKey);
           }
           if (began && this.typeTx.activeTx) {
-            try { this.typeTx.rollback(); } catch { /* ignore */ }
+            try { this.typeTx.rollback(); } catch { recordFallback('v6-workbench-bridge:catch_L713'); }
           }
         } finally {
           this._syncingTypeTx = false;
@@ -879,7 +880,7 @@ export class V6Workbench {
           }
         } catch {
           if (began && this.typeTx.activeTx) {
-            try { this.typeTx.rollback(); } catch { /* ignore */ }
+            try { this.typeTx.rollback(); } catch { recordFallback('v6-workbench-bridge:catch_L882'); }
           }
         } finally {
           this._syncingTypeTx = false;
@@ -1445,7 +1446,7 @@ export class V6Workbench {
 
   _emitWorkbenchEvent(name, detail) {
     if (typeof this._dispatchEvent === 'function') {
-      try { this._dispatchEvent(name, detail); } catch { /* ignore */ }
+      try { this._dispatchEvent(name, detail); } catch { recordFallback('v6-workbench-bridge:catch_L1448'); }
       return;
     }
     const doc = globalThis.document;
@@ -1455,7 +1456,7 @@ export class V6Workbench {
         ? new CustomEvent(name, { detail })
         : { type: name, detail };
       doc.dispatchEvent(ev);
-    } catch { /* ignore */ }
+    } catch { recordFallback('v6-workbench-bridge:catch_L1458'); }
   }
 
   _emitTypeChanged(detail) {
@@ -1740,7 +1741,7 @@ export class V6Workbench {
     const focusTarget = mounted?.element?.querySelector?.('input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])')
       || mounted?.element;
     if (focusTarget && typeof focusTarget.focus === 'function') {
-      try { focusTarget.focus(); } catch { /* ignore */ }
+      try { focusTarget.focus(); } catch { recordFallback('v6-workbench-bridge:catch_L1743'); }
     }
     this._activePopoverCleanup = () => {
       const activeBeforeClose = doc.activeElement;
@@ -1755,7 +1756,7 @@ export class V6Workbench {
         && activeAfterClose !== activeBeforeClose
         && (!mounted?.element || typeof mounted.element.contains !== 'function' || !mounted.element.contains(activeAfterClose));
       if (wasInsideOrLost && !focusMovedExplicitly && prevFocus && prevFocus.isConnected !== false && typeof prevFocus.focus === 'function') {
-        try { prevFocus.focus({ preventScroll: true }); } catch { /* ignore */ }
+        try { prevFocus.focus({ preventScroll: true }); } catch { recordFallback('v6-workbench-bridge:catch_L1758'); }
       }
     };
     return { kind, controller, mounted: true, view: mounted };
@@ -1809,7 +1810,7 @@ export class V6Workbench {
         if (Array.isArray(computed?.steps) && computed.steps.length > 0) {
           return { steps: computed.steps, budgetStatus: computed.budgetStatus ?? null };
         }
-      } catch { /* fallback to root step */ }
+      } catch { recordFallback('v6-workbench-bridge:catch_L1812'); }
     }
     if (vaHex && vaHex !== '0x0') {
       steps.push({
@@ -2545,11 +2546,11 @@ export class V6Workbench {
       this._idleTimer = null;
     }
     if (this._autoAbortController) {
-      try { this._autoAbortController.abort(); } catch { /* ignore */ }
+      try { this._autoAbortController.abort(); } catch { recordFallback('v6-workbench-bridge:catch_L2548'); }
       this._autoAbortController = null;
     }
     if (this._activeTilAbortController) {
-      try { this._activeTilAbortController.abort(); } catch { /* ignore */ }
+      try { this._activeTilAbortController.abort(); } catch { recordFallback('v6-workbench-bridge:catch_L2552'); }
       this._activeTilAbortController = null;
     }
     if (resetState) {
@@ -2828,7 +2829,7 @@ export class V6Workbench {
           const needOpen = this._hexdbOpenedKey !== key;
           if (needOpen) {
             if (this._hexdbOpenedKey !== null && typeof client.close === 'function') {
-              try { await client.close(); } catch { /* ignore */ }
+              try { await client.close(); } catch { recordFallback('v6-workbench-bridge:catch_L2831'); }
               this._hexdbOpenedKey = null;
             }
             if (this._disposed || hexdbGen !== this._hexdbOpGen || this._binaryKey !== key) return;
@@ -3030,7 +3031,7 @@ export class V6Workbench {
       const tilCtrl = new AbortController();
       this._activeTilAbortController = tilCtrl;
       const onParentAbortForTil = () => {
-        try { tilCtrl.abort(); } catch { /* ignore */ }
+        try { tilCtrl.abort(); } catch { recordFallback('v6-workbench-bridge:catch_L3033'); }
       };
       let tilTimer = null;
 
@@ -3039,7 +3040,7 @@ export class V6Workbench {
         const tilTimeoutMs = Number.isFinite(cfg.tilTimeoutMs) ? cfg.tilTimeoutMs : DEFAULT_TIL_AUTO_TIMEOUT_MS;
         if (tilTimeoutMs > 0) {
           tilTimer = setTimeout(() => {
-            try { tilCtrl.abort(); } catch { /* ignore */ }
+            try { tilCtrl.abort(); } catch { recordFallback('v6-workbench-bridge:catch_L3042'); }
           }, tilTimeoutMs);
           tilTimer.unref?.();
         }
@@ -3923,7 +3924,7 @@ export class V6Workbench {
       });
     }
     for (const handle of [...this._mountedWorkflowPanels]) {
-      try { handle.destroy(); } catch { /* ignore */ }
+      try { handle.destroy(); } catch { recordFallback('v6-workbench-bridge:catch_L3926'); }
     }
     this._mountedWorkflowPanels.clear();
     this._autoAnalysisListeners.clear();

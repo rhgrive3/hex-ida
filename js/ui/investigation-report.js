@@ -2,6 +2,7 @@
  * Investigation report: one shareable file (HTML or Markdown) with what the
  * user found and changed. Only recorded facts are written; nothing is inferred.
  */
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { goalLabel } from '../goals.js';
 import { libraryInfoAt, isFoldable } from '../analysis/library-code.js';
 
@@ -96,15 +97,15 @@ function collectFunctions(app) {
     return rows.get(key);
   };
   const notes = app?.notes;
-  try { for (const entry of notes?.nameEntries?.() || []) { const r = row(entry.addr); if (r) r.userName = entry.name; } } catch { /* optional */ }
-  try { for (const [k, v] of notes?.comments || []) { const r = row(k); if (r && v) r.comment = String(v); } } catch { /* optional */ }
+  try { for (const entry of notes?.nameEntries?.() || []) { const r = row(entry.addr); if (r) r.userName = entry.name; } } catch { recordFallback('investigation-report:catch_L99'); }
+  try { for (const [k, v] of notes?.comments || []) { const r = row(k); if (r && v) r.comment = String(v); } } catch { recordFallback('investigation-report:catch_L100'); }
   try {
     for (const bm of app?.bookmarks?.list?.() || []) {
       const r = row(bm?.addr);
       if (r) r.bookmark = { note: bm.note ? String(bm.note) : '', tags: Array.isArray(bm.tags) ? bm.tags.map(String) : [] };
     }
-  } catch { /* optional */ }
-  try { for (const p of app?.patches?.list?.() || []) { const r = row(p.addr); if (r) r.patched = true; } } catch { /* optional */ }
+  } catch { recordFallback('investigation-report:catch_L106'); }
+  try { for (const p of app?.patches?.list?.() || []) { const r = row(p.addr); if (r) r.patched = true; } } catch { recordFallback('investigation-report:catch_L107'); }
   return [...rows.values()]
     .map((r) => {
       const lib = libraryInfoAt(app, r.addr);

@@ -17,6 +17,7 @@
  *   どの推測にも evidence[] と confidence を必ず付ける。
  *   分からないものは kind:'unknown' のまま残す。無理に名前を付けない。
  */
+import { recordFallback } from './core/wasm-telemetry.js';
 import { parseOperands, categoryOf, arm64ReadsDestination } from './arm64.js';
 import { extraApiInfo } from './api-cross-binary-families.js';
 import { analyzeGraph } from './controlflow.js';
@@ -1689,10 +1690,10 @@ export function buildSemanticModel(raw, opts) {
       if (inst.parseError) diagnostics.push({ severity:'warning', row:r.row, address:r.address ?? null, ...inst.parseError });
     } catch (error) {
       let row = -1, address = null, mnemonic = '', operands = '';
-      try { row = r?.row ?? -1; } catch { /* hostile input getter */ }
-      try { address = r?.address ?? null; } catch { /* hostile input getter */ }
-      try { mnemonic = r?.mn || ''; } catch { /* hostile input getter */ }
-      try { operands = r?.ops || ''; } catch { /* hostile input getter */ }
+      try { row = r?.row ?? -1; } catch { recordFallback('blocks-base:catch_L1692'); }
+      try { address = r?.address ?? null; } catch { recordFallback('blocks-base:catch_L1693'); }
+      try { mnemonic = r?.mn || ''; } catch { recordFallback('blocks-base:catch_L1694'); }
+      try { operands = r?.ops || ''; } catch { recordFallback('blocks-base:catch_L1695'); }
       const message = error?.message || String(error);
       diagnostics.push({ severity:'error', stage:'instruction', row, address, message, text:`${mnemonic} ${operands}`.trim() });
       insns.push({
@@ -1762,7 +1763,7 @@ function markTailCalls(insns, o, truncated = false) {
       // 内部/外部を判定し、確定できないときはtail callを断定せずunknownの
       // まま残す。
       let targetRow = null;
-      if (rowOfAddress) { try { targetRow = rowOfAddress(insn.branchTarget); } catch { /* hostile getter */ } }
+      if (rowOfAddress) { try { targetRow = rowOfAddress(insn.branchTarget); } catch { recordFallback('blocks-base:catch_L1765'); } }
       const provenInternal = Number.isInteger(targetRow) && Number.isInteger(endRow)
         && targetRow >= startRow && targetRow <= endRow;
       const provenExternal = Number.isInteger(targetRow) && Number.isInteger(endRow)

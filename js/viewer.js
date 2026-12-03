@@ -6,6 +6,7 @@
  * decode index: rows are only a local projection of proven instruction
  * boundaries and never become semantic addresses.
  */
+import { recordFallback } from './core/wasm-telemetry.js';
 import { CHUNK_ROWS } from './backend.js';
 import { addrText, bytesHex, bytesAscii, mnemonicClass } from './format.js';
 import { EMPTY_INDEX } from './symbols.js';
@@ -484,7 +485,7 @@ export class CodeViewer {
           if (!existing || priorityOf(item) > priorityOf(existing)) {
             map.set(key, item);
           }
-        } catch { /* ignore malformed address */ }
+        } catch { recordFallback('viewer:catch_L487'); }
       }
     }
     for (const [key, addend] of addends) {
@@ -1032,7 +1033,7 @@ export class CodeViewer {
         if(isTarget){
           const rawAddr=m[1].startsWith('#')?m[1].slice(1):m[1];
           s.dataset.targetAddr=rawAddr;
-          try{const symName=this.symbols?.nameAt?.(BigInt(rawAddr))||'';if(symName)s.title=symName;}catch{}
+          try{const symName=this.symbols?.nameAt?.(BigInt(rawAddr))||'';if(symName)s.title=symName;}catch { recordFallback('viewer:catch_L1035'); }
         }
         s.textContent=m[1];
       }else{
@@ -1059,8 +1060,8 @@ export class CodeViewer {
       if(this.isVariableAsm()&&this.region){const span=this.region.size>0n?this.region.size-1n:0n;const scaled=BigInt(Math.floor(frac*1_000_000));const target=this.region.vmAddr+(span*scaled)/1_000_000n;this.goToAddress(target);}
       else if(this._bigRows()){const visibleBig=BigInt(this.visibleRows());const span=this.totalRowsBig>visibleBig?this.totalRowsBig-visibleBig:0n;const scaled=BigInt(Math.floor(frac*1_000_000));this.goToRow((span*scaled)/1_000_000n,'top');}
       else {const span=Math.max(0,this.totalRows-this.visibleRows());this.goToRow(Math.round(frac*span),'top');}}
-    const end=(e)=>{if(e&&activePointerId!=null&&e.pointerId!=null&&e.pointerId!==activePointerId)return;const pid=activePointerId;dragging=false;activePointerId=null;track.classList.remove('dragging');if(pid!=null){try{if(track.hasPointerCapture?.(pid))track.releasePointerCapture(pid);}catch{}}};
-    track.addEventListener('pointerdown',(e)=>{if(!this.region)return;if(e.pointerType==='mouse'&&e.button!==0)return;dragging=true;activePointerId=e.pointerId;track.classList.add('dragging');try{track.setPointerCapture?.(e.pointerId);}catch{}navigate(e.clientY);e.preventDefault();},sigOpts);
+    const end=(e)=>{if(e&&activePointerId!=null&&e.pointerId!=null&&e.pointerId!==activePointerId)return;const pid=activePointerId;dragging=false;activePointerId=null;track.classList.remove('dragging');if(pid!=null){try{if(track.hasPointerCapture?.(pid))track.releasePointerCapture(pid);}catch { recordFallback('viewer:catch_L1062'); }}};
+    track.addEventListener('pointerdown',(e)=>{if(!this.region)return;if(e.pointerType==='mouse'&&e.button!==0)return;dragging=true;activePointerId=e.pointerId;track.classList.add('dragging');try{track.setPointerCapture?.(e.pointerId);}catch { recordFallback('viewer:catch_L1063'); }navigate(e.clientY);e.preventDefault();},sigOpts);
     track.addEventListener('pointermove',(e)=>{if(!dragging||(activePointerId!=null&&e.pointerId!==activePointerId))return;navigate(e.clientY);e.preventDefault();},sigOpts);
     track.addEventListener('pointerup',end,sigOpts);track.addEventListener('pointercancel',end,sigOpts);track.addEventListener('lostpointercapture',end,sigOpts);
     this._scrubberController?.signal?.addEventListener('abort',()=>end(),{once:true});
@@ -1193,7 +1194,7 @@ export class CodeViewer {
             this.select(row, false);
             this.onJumpTarget(BigInt(targetEl.dataset.targetAddr), row);
             return;
-          } catch { /* fall back to row activation */ }
+          } catch { recordFallback('viewer:catch_L1196'); }
         }
         activate(row);
       }
@@ -1225,7 +1226,7 @@ export class CodeViewer {
         lastTargetJump = now;
         this.select(row, false);
         this.onJumpTarget(BigInt(targetEl.dataset.targetAddr), row);
-      } catch { /* ignore invalid target */ }
+      } catch { recordFallback('viewer:catch_L1228'); }
     }, plainOpts);
 
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {

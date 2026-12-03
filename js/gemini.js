@@ -3,6 +3,7 @@
  * API キーも Gemini の直URLもブラウザには持ち込まない。送信先は同一オリジンの
  * /api/gemini だけで、関数レポートから必要な根拠だけを上限付きで抜き出す。
  */
+import { recordFallback } from './core/wasm-telemetry.js';
 import { stepText } from './comprehend.js';
 import { getAuthContext } from './auth/runtime-context.js';
 
@@ -72,7 +73,7 @@ async function streamGeminiAttempt(payload, handlers, signal) {
   try {
     const grant = await getAuthContext()?.auth?.aiCapability?.();
     if (typeof grant?.capability === 'string') headers['x-hex-ai-capability'] = grant.capability;
-  } catch { /* server will reject provider spend when no grant is available */ }
+  } catch { recordFallback('gemini:catch_L75'); }
   const response = await fetch('/api/gemini', {
     method: 'POST',
     headers,
@@ -120,7 +121,7 @@ async function streamGeminiAttempt(payload, handlers, signal) {
     }
   } finally {
     if (!streamDone) {
-      try { await reader.cancel(); } catch {}
+      try { await reader.cancel(); } catch { recordFallback('gemini:catch_L123'); }
     }
     reader.releaseLock();
   }
@@ -187,11 +188,11 @@ function pseudocodeText(report) {
   for (const step of (comprehension.steps || []).slice(0, MAX_PSEUDOCODE_LINES)) {
     try {
       lines.push(addressText(step.address) + ': ' + stepText(step));
-    } catch { /* 1 行復元できなくても既存の静的解析結果だけ送る */ }
+    } catch { recordFallback('gemini:catch_L190'); }
   }
   if (comprehension.ret && comprehension.ret.expr) {
     try { lines.push(addressText(comprehension.ret.address) + ': return ' + stepText({ expr: comprehension.ret.expr }).replace(/^result = /, '').replace(/;$/, '') + ';'); }
-    catch { /* ignore */ }
+    catch { recordFallback('gemini:catch_L194'); }
   }
   return lines.length ? lines.join('\n') : null;
 }
@@ -295,7 +296,7 @@ async function responseError(response) {
       if (typeof body.error.message === 'string') message = body.error.message;
       if (typeof body.error.code === 'string') code = body.error.code;
     }
-  } catch { /* JSON でないエラー本文はブラウザへ表示しない */ }
+  } catch { recordFallback('gemini:catch_L298'); }
   if (code === 'request_failed') {
     if (response.status === 429) code = 'rate_limit_exceeded';
     else if (response.status === 504) code = 'deadline_exceeded';

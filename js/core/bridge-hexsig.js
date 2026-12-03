@@ -107,7 +107,7 @@ export function hexsigStripArm64LandingPads(codeBytes, maxSkip = 2) {
     noteFallback('wasm_exception');
     return 0;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L110'); }
   }
 }
 
@@ -142,7 +142,7 @@ export function hexsigNormalizeArm64Ex(codeBytes, flags = HEX_SIG_FLAG_CROSS_TOO
   } catch {
     return noteFallback('wasm_exception');
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L145'); }
   }
 }
 
@@ -277,7 +277,7 @@ export function hexsigMatchBatch(
     } catch {
       return noteFallback('wasm_exception');
     } finally {
-      try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+      try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L280'); }
     }
   }
 
@@ -424,7 +424,7 @@ export function hexsigExtractArm64StructFeaturesBatch(
     } catch {
       return noteFallback('wasm_exception');
     } finally {
-      try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+      try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L427'); }
     }
   }
 
@@ -535,7 +535,7 @@ export function hexsigScoreStructBatch(fnHist16, fnN, cands, minMarginX1000 = 12
     } catch {
       return noteFallback('wasm_exception');
     } finally {
-      try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+      try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L538'); }
     }
   }
 
@@ -611,6 +611,6 @@ export function hexsigMatchFnCandidates(
   } catch {
     return noteFallback('wasm_exception');
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L614'); }
   }
 }

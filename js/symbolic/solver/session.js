@@ -6,6 +6,7 @@
  * Providers may still finish late, but their result is deliberately dropped.
  */
 
+import { recordFallback } from '../../core/wasm-telemetry.js';
 import { SOLVER_STATUS, createSolverResult } from './result.js';
 
 export const SESSION_STATE = Object.freeze({
@@ -49,7 +50,7 @@ function makeAbortController() {
           try {
             if (typeof listener === 'function') listener.call(signal);
             else if (typeof listener?.handleEvent === 'function') listener.handleEvent.call(listener);
-          } catch { /* AbortSignal listener failures are isolated */ }
+          } catch { recordFallback('session:catch_L52'); }
         }
       } finally {
         listeners.clear();
@@ -161,13 +162,13 @@ export class SolverSession {
   _invalidatePreviousQueries() {
     for (const record of [...this._inFlight.values()]) {
       record.stale = true;
-      try { record.controller.abort(); } catch { /* best effort */ }
+      try { record.controller.abort(); } catch { recordFallback('session:catch_L164'); }
       record.settle(this._result(SOLVER_STATUS.CANCELLED, 'stale-query-token-discarded', {
         stale: true,
         cancelled: true,
         late: true,
       }, record.queryHash));
-      try { this._onStale(record.token); } catch { /* provider cleanup is best effort */ }
+      try { this._onStale(record.token); } catch { recordFallback('session:catch_L170'); }
     }
   }
 
@@ -254,7 +255,7 @@ export class SolverSession {
       record.settled = true;
       if (record.timer) clearTimeout(record.timer);
       if (record.removeExternalAbort) {
-        try { record.removeExternalAbort(); } catch { /* listener cleanup is best effort */ }
+        try { record.removeExternalAbort(); } catch { recordFallback('session:catch_L257'); }
       }
       this._inFlight.delete(token);
       record.resolve(result);
@@ -267,7 +268,7 @@ export class SolverSession {
         record.cancelled = true;
         this.currentQueryToken++;
         this.state = SESSION_STATE.CANCELLED;
-        try { controller.abort(); } catch { /* best effort */ }
+        try { controller.abort(); } catch { recordFallback('session:catch_L270'); }
         Promise.resolve(this._onCancel()).catch(() => {});
         settle(this._result(SOLVER_STATUS.CANCELLED, 'query-signal-aborted', { cancelled: true }, record.queryHash));
       };
@@ -275,7 +276,7 @@ export class SolverSession {
       try {
         externalSignal.addEventListener('abort', onAbort, { once: true });
       } catch {
-        try { record.removeExternalAbort(); } catch { /* best effort */ }
+        try { record.removeExternalAbort(); } catch { recordFallback('session:catch_L278'); }
         record.removeExternalAbort = null;
         throw new TypeError('external signal must be AbortSignal-compatible');
       }
@@ -294,7 +295,7 @@ export class SolverSession {
         this.currentQueryToken++;
         this.state = SESSION_STATE.TERMINATED;
         this._terminationReason = 'timeout';
-        try { controller.abort(); } catch { /* best effort */ }
+        try { controller.abort(); } catch { recordFallback('session:catch_L297'); }
         Promise.resolve(this._onTimeout(token)).catch(() => {});
         settle(this._result(SOLVER_STATUS.TIMEOUT, `query execution timed out after ${timeoutMs}ms`,
           { timedOut: true }, record.queryHash));
@@ -319,7 +320,7 @@ export class SolverSession {
     this.currentQueryToken++;
     for (const record of [...this._inFlight.values()]) {
       record.cancelled = true;
-      try { record.controller.abort(); } catch { /* best effort */ }
+      try { record.controller.abort(); } catch { recordFallback('session:catch_L322'); }
       record.settle(this._result(SOLVER_STATUS.CANCELLED, 'session-cancelled-during-execution',
         { cancelled: true }, record.queryHash));
     }
@@ -333,7 +334,7 @@ export class SolverSession {
     this.currentQueryToken++;
     for (const record of [...this._inFlight.values()]) {
       record.disposed = true;
-      try { record.controller.abort(); } catch { /* best effort */ }
+      try { record.controller.abort(); } catch { recordFallback('session:catch_L336'); }
       record.settle(this._result(SOLVER_STATUS.CANCELLED, 'session-disposed-during-execution',
         { disposed: true, cancelled: true }, record.queryHash));
     }
