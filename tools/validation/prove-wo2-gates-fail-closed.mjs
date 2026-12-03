@@ -29,9 +29,9 @@ export function proveAllGatesFailClosed() {
     const rOrder = runCli('tools/validation/phase-order.mjs', ['--title', 'bad PR', '--body', 'Phase: WO1-C']);
     results.push({ gate: 'G-ORDER', failedAsExpected: rOrder.status !== 0, status: rOrder.status, detail: (rOrder.stderr || rOrder.stdout).trim().split('\n')[0] });
 
-    // 1b. G-ORDER (path-based): production decompiler change without a Phase: line while WO1-Q is not done
-    const rOrderPath = runCli('tools/validation/phase-order.mjs', ['--title', 'bad PR', '--body', 'no phase line', '--changed-files', 'cpp/src/decompiler/c_emitter.cpp']);
-    results.push({ gate: 'G-ORDER(path)', failedAsExpected: rOrderPath.status !== 0, status: rOrderPath.status, detail: (rOrderPath.stderr || rOrderPath.stdout).trim().split('\n').slice(-1)[0] });
+    // 1b. G-ORDER (path-based) is proved below with a synthetic ledger in which
+    // WO1-Q is not done: the real ledger may already have WO1-Q done, and then a
+    // production decompiler change is correctly allowed.
 
     // 2. G-RED-FREEZE: red main check-runs + PR without fix-main label
     const redJson = path.join(tmp, 'red-checks.json');
@@ -78,6 +78,18 @@ export function proveAllGatesFailClosed() {
         ] } });
         if (r.ok) process.exit(0);
         console.error('done-before-prerequisite rejected:', r.errors[0]);
+        process.exit(1);
+      `],
+      ['G-ORDER(path)', `
+        import { checkPhaseOrder } from './tools/validation/phase-order.mjs';
+        const ev = [{ sha: 'a'.repeat(40), workflow: 'cpp-native-tests.yml', run_id: 1, conclusion: 'success' }];
+        const r = checkPhaseOrder({ title: 'bad PR', body: 'no phase line', changedFiles: ['cpp/src/decompiler/c_emitter.cpp'],
+          phasesData: { phases: [
+            { id: 'WO1-Q', requires: [], status: 'in_progress', evidence: [] },
+            { id: 'WO1-F', requires: ['WO1-Q'], status: 'pending', evidence: [] },
+          ] } });
+        if (r.ok) process.exit(0);
+        console.error('undeclared production decompiler change rejected:', r.errors[0]);
         process.exit(1);
       `],
       ['G-GENERATED', `
