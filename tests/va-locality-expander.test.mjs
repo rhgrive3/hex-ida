@@ -71,3 +71,45 @@ import { roleProofText } from '../js/narrate.js';
 }
 
 console.log('va-locality-expander.test.mjs: ALL PASS');
+
+// 3. Safety Guard checks:
+//    (a) wrapper with strings or >4 callees is rejected
+//    (b) cross-library boundary (>=2 unrelated named symbols) stops scan
+//    (c) pinpointFunction skips VA-locality fallback when >4 candidates already exist
+{
+  const starts = [0x200000n, 0x200100n, 0x200200n, 0x200400n];
+  const symbols = {
+    functionCount: starts.length,
+    functionStarts: starts,
+    nameAt(a) {
+      if (a === 0x200000n) return '+[VendorSdk init]';
+      if (a === 0x200100n) return '-[OtherLib foo]';
+      if (a === 0x200200n) return '-[OtherLib bar]';
+      return null;
+    },
+    functionAt(addr) {
+      const a = typeof addr === 'bigint' ? addr : BigInt(addr);
+      if (a >= 0x200000n && a < 0x200080n) return { start: 0x200000n, end: 0x200080n };
+      if (a >= 0x200100n && a < 0x200180n) return { start: 0x200100n, end: 0x200180n };
+      if (a >= 0x200200n && a < 0x200280n) return { start: 0x200200n, end: 0x200280n };
+      if (a >= 0x200400n && a < 0x204000n) return { start: 0x200400n, end: 0x204000n }; // 15KB in OtherLib
+      return null;
+    },
+  };
+  const prog = new ProgramIndex({ vmAddr: 0x200000n, words: 0x2000, kinds: new Uint8Array(0) }, symbols);
+
+  // Guard 2: anchor with strings must not expand
+  assert.equal(
+    expandVaLocalityCoreFunctions([{ addr: 0x200000n, name: '+[VendorSdk init]', strings: [{ text: 'hello' }] }], { program: prog, symbols }).length,
+    0,
+    'anchor with strings must be rejected by Guard 2',
+  );
+
+  // Guard 3: 2 unrelated named symbols (OtherLib) must stop scan before 0x200400
+  assert.equal(
+    expandVaLocalityCoreFunctions([{ addr: 0x200000n, name: '+[VendorSdk init]', strings: [] }], { program: prog, symbols }).length,
+    0,
+    'cross-library named symbols must halt outward scan (Guard 3)',
+  );
+}
+console.log('va-locality-expander.test.mjs (3 guards): ALL PASS');

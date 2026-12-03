@@ -1366,7 +1366,8 @@ export async function pinpointFunction(opts) {
 
   // Expand stripped core functions in the same linked-library VA neighborhood when
   // matching candidates are thin named wrappers (e.g. ObjC/C API shims).
-  if (o.program && o.symbols) {
+  // Guard 1: only activate VA-locality fallback when normal search/RTTI yielded sparse candidates.
+  if (o.program && o.symbols && candidates.length <= 4) {
     const wrapperAnchors = candidates
       .filter((c) => c.name && c.evidence.some((e) => e.code === 'fn-name-exact' || e.code === 'fn-name-match' || e.code === 'fn-owner-class' || e.code === 'fn-selector'))
       .slice(0, 3);

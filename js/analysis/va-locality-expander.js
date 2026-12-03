@@ -2,17 +2,20 @@
  * Generic VA-Locality Core Function Expander for Thin Wrapper Symbols.
  *
  * Statically linked libraries (C/C++/ObjC SDKs, codecs, engines) are placed
- * contiguously in `__text` / `.text`. When a query matches only a thin wrapper
- * symbol (small body, few direct callees) and the library's internal functions
- * are stripped, scanning stripped functions in the surrounding address window
- * and ranking by ISA-agnostic structural complexity (`log2(size) * log2(callees)`)
- * surfaces the library's core engine functions without any SDK-specific rules.
+ * contiguously in `__text` / `.text`. When a query hits a dead end with only a
+ * thin named wrapper symbol (small body, few direct callees, no strings) and the
+ * library's internal functions are stripped, scanning outward in the surrounding
+ * address window—stopping at unrelated named-symbol boundaries—and ranking by
+ * ISA-agnostic structural complexity (`log2(size) * log2(callees)`) surfaces the
+ * library's core engine functions without any SDK-specific rules.
  */
 
 const DEFAULT_WINDOW_BYTES = 256n * 1024n; // +-256 KiB linked-object neighborhood
 const THIN_WRAPPER_MAX_BYTES = 512;
+const THIN_WRAPPER_MAX_CALLEES = 4;
 const MIN_CORE_FUNC_BYTES = 512;
 const MAX_NEIGHBORS_TO_SCAN = 1024;
+const MAX_UNRELATED_NAMED_CROSSINGS = 2;
 
 function toBigIntAddr(v) {
   if (typeof v === 'bigint') return v >= 0n ? v : null;
@@ -52,10 +55,33 @@ function lowerBoundBigInt(arr, target) {
   return lo;
 }
 
+function extractSymbolRoot(name) {
+  if (typeof name !== 'string' || !name) return '';
+  // ObjC: +[ClassName sel] or -[ClassName(Cat) sel]
+  const objc = /^[-+]\[([A-Za-z_]\w*)/.exec(name.trim());
+  if (objc) return objc[1].toLowerCase();
+  // C++: Namespace::Class::method
+  const cleaned = name.replace(/^_+/, '');
+  const seg = cleaned.split('::')[0];
+  return seg.split(/[^A-Za-z0-9]/)[0].toLowerCase();
+}
+
+function isSameLibrarySymbol(anchorRoot, symName) {
+  if (!anchorRoot || typeof symName !== 'string' || !symName) return false;
+  const otherRoot = extractSymbolRoot(symName);
+  if (!otherRoot) return false;
+  if (otherRoot === anchorRoot) return true;
+  if (anchorRoot.length >= 4 && (otherRoot.startsWith(anchorRoot) || anchorRoot.startsWith(otherRoot))) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Given thin wrapper anchor candidates (e.g. a matched ObjC/C wrapper symbol),
  * discover high-complexity stripped core functions in the same linked-library
- * VA neighborhood (`+-windowBytes`).
+ * VA neighborhood (`+-windowBytes`), stopping if unrelated named symbols mark
+ * a neighboring library/class boundary.
  */
 export function expandVaLocalityCoreFunctions(wrapperAnchors, opts = {}) {
   const program = opts.program || null;
@@ -83,28 +109,42 @@ export function expandVaLocalityCoreFunctions(wrapperAnchors, opts = {}) {
     const anchorVa = toBigIntAddr(anchor?.addr);
     if (anchorVa == null) continue;
 
-    // Only expand from genuine thin wrappers (small body) so normal large functions don't fan out
+    // Guard 2: strict thin-wrapper check (small body, few callees, no strings)
+    if (Array.isArray(anchor?.strings) && anchor.strings.length > 0) continue;
     const anchorRange = getRange ? getRange(anchorVa) : null;
     const anchorSize = (anchorRange && anchorRange.start != null && anchorRange.end != null && anchorRange.end > anchorRange.start)
       ? Number(anchorRange.end - anchorRange.start)
       : null;
     if (anchorSize != null && anchorSize > THIN_WRAPPER_MAX_BYTES) continue;
+    if (canCallees && anchorRange && anchorRange.end > anchorRange.start) {
+      const anchorCallees = (program.calleesOf(anchorRange.start, anchorRange.end, THIN_WRAPPER_MAX_CALLEES + 1) || []).length;
+      if (anchorCallees > THIN_WRAPPER_MAX_CALLEES) continue;
+    }
 
+    const anchorRoot = extractSymbolRoot(anchor?.name || '');
     const loVa = anchorVa > windowBytes ? anchorVa - windowBytes : 0n;
     const hiVa = anchorVa + windowBytes;
     const anchorIdx = lowerBoundBigInt(funcStarts, anchorVa);
     const halfBudget = MAX_NEIGHBORS_TO_SCAN >>> 1;
 
-    const visitIndex = (idx) => {
+    const visitIndex = (idx, dirState) => {
       if (idx < 0 || idx >= funcStarts.length) return false;
       const fnVa = funcStarts[idx];
       if (fnVa < loVa || fnVa > hiVa) return false;
       if (fnVa === anchorVa) return true;
+
+      // Guard 3: stop scanning in this direction if we cross unrelated named symbols
+      const symName = nameAt(fnVa);
+      if (symName) {
+        if (!isSameLibrarySymbol(anchorRoot, symName)) {
+          dirState.unrelatedNamed++;
+          if (dirState.unrelatedNamed >= MAX_UNRELATED_NAMED_CROSSINGS) return false;
+        }
+        return true;
+      }
+
       const key = fnVa.toString();
       if (excludeKeys.has(key)) return true;
-
-      // Focus on stripped internal functions (named symbols are already directly searchable)
-      if (nameAt(fnVa)) return true;
 
       const range = getRange ? getRange(fnVa) : null;
       const size = (range && range.start != null && range.end != null && range.end > range.start)
@@ -136,11 +176,13 @@ export function expandVaLocalityCoreFunctions(wrapperAnchors, opts = {}) {
       return true;
     };
 
+    const upState = { unrelatedNamed: 0 };
+    const downState = { unrelatedNamed: 0 };
     let upActive = true;
     let downActive = true;
     for (let d = 1; d <= halfBudget && (upActive || downActive); d++) {
-      if (upActive) upActive = visitIndex(anchorIdx + d);
-      if (downActive) downActive = visitIndex(anchorIdx - d);
+      if (upActive) upActive = visitIndex(anchorIdx + d, upState);
+      if (downActive) downActive = visitIndex(anchorIdx - d, downState);
     }
   }
 
