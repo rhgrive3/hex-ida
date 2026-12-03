@@ -274,3 +274,106 @@ test('RangeReader.toByteSource exposes memoryStats() and preserves AbortError on
     (err) => err === reason && err.name === 'AbortError'
   );
 });
+
+test('RangeReader: immediate retry after last waiter abort does not join doomed I/O', async () => {
+  const gates = [];
+  const reader = new RangeReader({
+    size: 32,
+    readRaw: async (_offset, length) => {
+      await new Promise(resolve => gates.push(resolve));
+      return new Uint8Array(length).fill(0x37);
+    },
+  }, { pageSize: 16, maxCachedBytes: 16, maxConcurrency: 2 });
+  const ac = new AbortController();
+  const first = reader.read(0, 1, { signal: ac.signal });
+  ac.abort();
+  await assert.rejects(first, { reason: 'aborted' });
+  const retry = reader.read(0, 1);
+  assert.equal(gates.length, 2);
+  gates[0]();
+  gates[1]();
+  assert.deepEqual(await retry, Uint8Array.of(0x37));
+  assert.equal(reader.stats().cachedBytes, 16);
+});
+
+test('RangeReader: overlapping multi-page reads share each physical page', async () => {
+  const calls = new Map();
+  const bytes = makePatternBytes(128);
+  const reader = new RangeReader({
+    size: bytes.length,
+    readRaw: async (offset, length) => {
+      calls.set(offset, (calls.get(offset) || 0) + 1);
+      await new Promise(resolve => setImmediate(resolve));
+      return bytes.slice(offset, offset + length);
+    },
+  }, { pageSize: 16, maxPageSize: 128, maxCachedBytes: 128, maxConcurrency: 4 });
+  const [a, b] = await Promise.all([reader.read(0, 96), reader.read(16, 96)]);
+  assert.deepEqual(a, bytes.subarray(0, 96));
+  assert.deepEqual(b, bytes.subarray(16, 112));
+  assert.equal(calls.size, 7);
+  assert.deepEqual([...calls.values()], Array(7).fill(1));
+  assert.equal(reader.stats().bytesRead, 112);
+});
+
+test('RangeReader: clear invalidates pending reads even when backend ignores abort', async () => {
+  const gates = [];
+  const reader = new RangeReader({
+    size: 32,
+    readRaw: async (_offset, length) => {
+      const value = gates.length + 1;
+      await new Promise(resolve => gates.push(resolve));
+      return new Uint8Array(length).fill(value);
+    },
+  }, { pageSize: 16, maxCachedBytes: 16, maxConcurrency: 2 });
+  const old = reader.read(0, 1);
+  const rejected = assert.rejects(old, { reason: 'aborted' });
+  reader.clear();
+  const next = reader.read(0, 1);
+  gates[1]();
+  assert.deepEqual(await next, Uint8Array.of(2));
+  gates[0]();
+  await rejected;
+  assert.deepEqual(reader.view(0, 1), Uint8Array.of(2));
+  assert.equal(reader.stats().cachedBytes, 16);
+});
+
+test('RangeReader: short raw pages are rejected rather than cached or stitched', async () => {
+  const reader = new RangeReader({ size: 64, readRaw: async (_off, len) => new Uint8Array(len - 1) },
+    { pageSize: 16, maxCachedBytes: 32 });
+  await assert.rejects(reader.read(0, 1), { reason: 'truncated-read' });
+  await assert.rejects(reader.read(12, 20), { reason: 'truncated-read' });
+  assert.equal(reader.stats().cachedBytes, 0);
+  assert.equal(reader.view(0, 1), null);
+});
+
+test('RangeReader: exact work-budget boundary and high safe-integer offsets', async () => {
+  const size = Number.MAX_SAFE_INTEGER;
+  const offsets = [];
+  const reader = new RangeReader({
+    size,
+    readRaw: async (offset, length) => {
+      offsets.push(offset);
+      return new Uint8Array(length).fill(0xfe);
+    },
+  }, { pageSize: 16, maxCachedBytes: 32 });
+  const budget = {
+    used: 0,
+    get exhausted() { return this.used >= 1; },
+    spend(n) { this.used += n; return this.used <= 1; },
+  };
+  const tail = await reader.read(BigInt(size) - 8n, 8, { budget });
+  assert.deepEqual(tail, new Uint8Array(8).fill(0xfe));
+  assert.deepEqual(offsets, [Math.floor((size - 8) / 16) * 16]);
+  assert.equal(budget.used, 1);
+  await assert.rejects(reader.read(BigInt(size) - 32n, 1, { budget }), { reason: 'budget-exhausted' });
+});
+
+test('RangeReader: prefetch does not use the allocating read path', async () => {
+  const reader = new RangeReader({ size: 1024, readRaw: async (_off, len) => new Uint8Array(len) },
+    { pageSize: 16, maxCachedBytes: 32, maxConcurrency: 2 });
+  reader.read = async () => { throw new Error('prefetch must not allocate a stitched result'); };
+  await reader.prefetch([{ offset: 0, length: 1024 }]);
+  assert.equal(reader.stats().bytesRead, 1024);
+  assert.equal(reader.stats().cachedBytes, 32);
+  assert.deepEqual(reader.view(1008, 16), new Uint8Array(16));
+});
