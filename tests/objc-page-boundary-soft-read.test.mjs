@@ -1,0 +1,80 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { buildObjcModel } from '../js/objc-legacy.js';
+
+function writeU64(buf, off, val) {
+  new DataView(buf.buffer, buf.byteOffset, buf.byteLength).setBigUint64(off, BigInt(val), true);
+}
+function writeU32(buf, off, val) {
+  new DataView(buf.buffer, buf.byteOffset, buf.byteLength).setUint32(off, val >>> 0, true);
+}
+function writeCStr(buf, off, text) {
+  const bytes = new TextEncoder().encode(text);
+  buf.set(bytes, off);
+  buf[off + bytes.length] = 0;
+}
+
+test('buildObjcModel reads class_ro_t and cstring cleanly across 64KB page boundaries and still honors true EOF soft reads', async () => {
+  // Layout inside a synthetic 256KB VM space starting at 0x100000000
+  const BASE = 0x100000000n;
+  const mem = new Uint8Array(0x40000);
+  const putU64 = (va, val) => writeU64(mem, Number(va - BASE), val);
+  const putU32 = (va, val) => writeU32(mem, Number(va - BASE), val);
+  const putStr = (va, text) => writeCStr(mem, Number(va - BASE), text);
+
+  // Class 0: normal class on page 0 (populates 64KB cache for 0x100010000 and 0x100020000)
+  const cls0 = BASE + 0x1000n;
+  const ro0 = BASE + 0x10100n;      // inside page 0x100010000
+  const name0 = BASE + 0x20100n;    // inside page 0x100020000
+  putU64(cls0 + 32n, ro0);
+  putU32(ro0 + 8n, 16);
+  putU64(ro0 + 24n, name0);
+  putStr(name0, 'NormalClass');
+
+  // Class 1: class_ro_t starts 16 bytes before 64KB page boundary (0x10001fff0 -> crosses into 0x100020000)
+  const cls1 = BASE + 0x1040n;
+  const ro1 = BASE + 0x1fff0n;
+  const name1 = BASE + 0x20200n;
+  putU64(cls1 + 32n, ro1);
+  putU32(ro1 + 8n, 32);
+  putU64(ro1 + 24n, name1);
+  putStr(name1, 'CrossPageRoClass');
+
+  // Class 2: cstring name starts 8 bytes before 64KB page boundary (0x10002fff8 -> crosses into 0x100030000)
+  const cls2 = BASE + 0x1080n;
+  const ro2 = BASE + 0x10200n;
+  const name2 = BASE + 0x2fff8n;
+  putU64(cls2 + 32n, ro2);
+  putU32(ro2 + 8n, 24);
+  putU64(ro2 + 24n, name2);
+  putStr(name2, 'CrossPageNameClass');
+
+  // Class 3: cstring near true EOF of memory buffer (only 14 bytes left before end of mem -> must succeed via soft read)
+  const cls3 = BASE + 0x10c0n;
+  const ro3 = BASE + 0x10300n;
+  const name3 = BASE + BigInt(mem.length - 14);
+  putU64(cls3 + 32n, ro3);
+  putU32(ro3 + 8n, 16);
+  putU64(ro3 + 24n, name3);
+  putStr(name3, 'NearEofClass'); // 12 chars + NUL = 13 <= 14
+
+  // __objc_classlist at BASE + 0x2000n (4 pointers)
+  const listAddr = BASE + 0x2000n;
+  putU64(listAddr + 0n, cls0);
+  putU64(listAddr + 8n, cls1);
+  putU64(listAddr + 16n, cls2);
+  putU64(listAddr + 24n, cls3);
+
+  const read = async (addr, len) => {
+    const start = Number(addr - BASE);
+    if (start < 0 || start >= mem.length) return null;
+    const end = Math.min(mem.length, start + len);
+    return mem.subarray(start, end);
+  };
+
+  const model = await buildObjcModel(read, { vmAddr: listAddr, size: 32n }, null, BASE);
+  const names = model.classes.map((c) => c.name).sort();
+  assert.deepEqual(names, ['CrossPageNameClass', 'CrossPageRoClass', 'NearEofClass', 'NormalClass']);
+  assert.equal(model.completeness.classes.invalidEntries, 0);
+  assert.equal(model.completeness.complete, true);
+});

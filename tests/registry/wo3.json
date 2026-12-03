@@ -135,6 +135,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/objc-page-boundary-soft-read.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/phase4/issue-4100-vendor-prefix-kind.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"

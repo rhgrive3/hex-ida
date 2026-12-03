@@ -330,14 +330,13 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
     return false;
   };
 
-  const findCachedSlice = (addr, len, soft) => {
+  const findCachedSlice = (addr, len) => {
     if (maxBytes <= 0) return null;
     const exact = segments.get(addr.toString());
     if (exact && addr >= exact.start && addr < exact.end) {
       const off = Number(addr - exact.start);
       touchSegment(addr.toString(), exact);
       if (off + len <= exact.bytes.length) return { hit: exact.bytes.subarray(off, off + len) };
-      if (soft) return { hit: exact.bytes.subarray(off) };
       return { partial: exact.bytes.subarray(off) };
     }
     const pageKey = ((addr / pageSizeBig) * pageSizeBig).toString();
@@ -346,7 +345,6 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
       const off = Number(addr - pageSeg.start);
       touchSegment(pageKey, pageSeg);
       if (off + len <= pageSeg.bytes.length) return { hit: pageSeg.bytes.subarray(off, off + len) };
-      if (soft) return { hit: pageSeg.bytes.subarray(off) };
       return { partial: pageSeg.bytes.subarray(off) };
     }
     let bestPartial = null;
@@ -356,10 +354,6 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
         if (off + len <= seg.bytes.length) {
           touchSegment(k, seg);
           return { hit: seg.bytes.subarray(off, off + len) };
-        }
-        if (soft) {
-          touchSegment(k, seg);
-          return { hit: seg.bytes.subarray(off) };
         }
         if (!bestPartial || seg.bytes.length - off > bestPartial.length) {
           bestPartial = seg.bytes.subarray(off);
@@ -400,7 +394,6 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
     let cursor = addr;
     if (initialPartial && initialPartial.length > 0) {
       if (initialPartial.length >= len) return initialPartial.subarray(0, len);
-      if (soft) return initialPartial;
       combined = new Uint8Array(len);
       combined.set(initialPartial, 0);
       done = initialPartial.length;
@@ -412,7 +405,6 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
       if (signal?.aborted) return null;
       if (!got || !got.length) return null;
       if (got.length >= len) return got.subarray(0, len);
-      if (soft) return got;
       combined = new Uint8Array(len);
       done = got.length;
       combined.set(got, 0);
@@ -420,7 +412,7 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
     }
     for (let steps = 1; done < len && steps < MAX_DIRECT_CHUNKS; steps++) {
       if (signal?.aborted) return null;
-      const cached = findCachedSlice(cursor, len - done, false);
+      const cached = findCachedSlice(cursor, len - done);
       if (cached?.hit) {
         combined.set(cached.hit, done);
         done += cached.hit.length;
@@ -437,7 +429,9 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
       const rem = len - done;
       const chunk = await readShared(cursor, rem, `d:${cursor.toString()}:${rem}`);
       if (signal?.aborted) return null;
-      if (!chunk || !chunk.length) return null;
+      if (!chunk || !chunk.length) {
+        return (soft && done > 0) ? combined.subarray(0, done) : null;
+      }
       const take = Math.min(chunk.length, len - done);
       combined.set(chunk.subarray(0, take), done);
       done += take;
@@ -447,7 +441,7 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
       putSegment(addr, combined);
       return combined;
     }
-    return null;
+    return (soft && done > 0) ? combined.subarray(0, done) : null;
   };
 
   return async function get(addr, len, soft) {
