@@ -44,6 +44,11 @@ export function isStlControlBlockClass(className) {
   return typeof className === 'string' && STL_CONTROL_BLOCK_RE.test(className.trim());
 }
 
+export function isLambdaClosureClass(className) {
+  if (typeof className !== 'string' || !className) return false;
+  return className.includes('$_') || className.includes('::lambda');
+}
+
 function toBigIntAddr(v) {
   if (typeof v === 'bigint') return v >= 0n ? v : null;
   if (typeof v === 'number') return Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : null;
@@ -126,7 +131,7 @@ export function scoreQualifiedClassSpecificity(queryTerms, className) {
     return 0;
   }
   if (isStlControlBlockClass(className)) return 0;
-  const isLambda = className.includes('$_') || className.includes('::lambda');
+  const isLambda = isLambdaClosureClass(className);
   const scoreSegments = (text) => {
     const segments = text.split('::').filter(Boolean);
     let best = 0;
@@ -159,7 +164,7 @@ export function scoreQualifiedClassSpecificity(queryTerms, className) {
     bestScore = scoreSegments(className) * 0.35;
   }
   if (bestScore <= 0) return 0;
-  return isLambda ? bestScore * 0.45 : bestScore;
+  return isLambda ? bestScore * 0.35 : bestScore;
 }
 
 export function isDisplayOrLogLeaf(strings) {
@@ -209,15 +214,25 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
 
     let specificity = scoreQualifiedClassSpecificity(queryTerms, cls.className);
     if (specificity <= 0 && matchText) {
-      const m = matchText(goal, cls.className);
-      if (m && m.score > 0) specificity = m.score * 0.35;
+      const outer = stripTemplateArgs(cls.className);
+      const mOuter = matchText(goal, outer);
+      if (mOuter && mOuter.score > 0) {
+        specificity = mOuter.score * 0.35;
+      } else if (outer !== cls.className) {
+        const mFull = matchText(goal, cls.className);
+        if (mFull && mFull.score > 0) specificity = mFull.score * 0.35 * 0.35;
+      }
+      if (specificity > 0 && isLambdaClosureClass(cls.className)) {
+        specificity *= 0.35;
+      }
     }
     if (specificity <= 0) continue;
 
     const vendorHit = vendorOfFn ? vendorOfFn(cls.className) : null;
     if (vendorHit && vendorHit.confidence !== 'low') {
       const conflict = Boolean(vendorConflictsFn && vendorConflictsFn(goal.id, vendorHit));
-      specificity *= conflict ? 0.25 : 0.45;
+      if (vendorHit.kind === 'system') specificity *= 0.08;
+      else specificity *= conflict ? 0.15 : 0.45;
     }
 
     matchedClasses.push({ cls, specificity });

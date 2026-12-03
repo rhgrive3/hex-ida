@@ -126,3 +126,30 @@ import { isStlControlBlockClass } from '../js/analysis/cxx/rtti-goal-seeder.js';
   assert.ok(realClassScore > templateArgScore, 'real owning class must outrank template-argument-only match');
 }
 console.log('rtti-goal-seeder.test.mjs (STL & template args): ALL PASS');
+
+
+// Lambda closure vs real non-lambda class & matchText fallback hygiene
+{
+  const realScore = scoreQualifiedClassSpecificity({ primary: ['damage'], secondary: [] }, 'Combat::DealDamage::Element');
+  const lambdaScore = scoreQualifiedClassSpecificity({ primary: ['damage'], secondary: [] }, 'DelayFuncCaller::Tutorial::damage::$_0::lambda::allocator::_EE');
+  assert.ok(realScore > lambdaScore, `real non-lambda class (${realScore}) must strictly outrank lambda closure (${lambdaScore})`);
+  assert.ok(lambdaScore > 0, 'lambda closure should remain nonzero fallback when no real class exists');
+
+  const seeds = collectCxxRttiGoalSeeds(
+    { text: 'custom', id: 'free' },
+    {
+      cxxRtti: {
+        classes: [
+          { className: 'ProtocolBase<CustomPayload>', methods: [0x1000n] },
+          { className: 'CustomHandler::$_0::allocator::_EE', methods: [0x2000n] },
+          { className: 'CustomLogic', methods: [0x3000n] },
+        ],
+        byFunction: new Map(),
+      },
+      matchText: (_goal, text) => ({ score: text.toLowerCase().includes('custom') ? 1.0 : 0 }),
+    },
+  );
+  assert.equal(seeds[0]?.addr, 0x3000n, 'non-lambda outer class must rank #1 even via matchText fallback');
+}
+
+console.log('rtti-goal-seeder.test.mjs (lambda & fallback): ALL PASS');

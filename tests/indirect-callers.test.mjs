@@ -86,4 +86,35 @@ function mockSymbols(starts) {
   assert.equal(all.complete, false, 'allCallersOf must report incomplete when refsCapped is true');
 }
 
+
+// 3. callCountOf O(log N) edge cases: 0, 1, high-fanout duplicates, boundary targets, numeric input
+{
+  const n = 2000;
+  const callFrom = new BigUint64Array(n + 3);
+  const callTo = new BigUint64Array(n + 3);
+  callFrom[0] = 0x1010n; callTo[0] = 0x1000n; // min target (count=1)
+  for (let i = 0; i < n; i++) {
+    callFrom[i + 1] = BigInt(0x2000 + i * 4);
+    callTo[i + 1] = 0x5000n; // high-fanout target (count=2000)
+  }
+  callFrom[n + 1] = 0x9010n; callTo[n + 1] = 0x9990n; // max target (count=2)
+  callFrom[n + 2] = 0x9020n; callTo[n + 2] = 0x9990n;
+
+  const prog = new ProgramIndex({
+    vmAddr: 0x1000n,
+    callFrom,
+    callTo,
+    words: 256,
+    kinds: new Uint8Array(256),
+  }, mockSymbols([0x1000n, 0x5000n, 0x9990n]));
+
+  assert.equal(prog.callCountOf(0x0ff0n), 0);
+  assert.equal(prog.callCountOf(0x1000n), 1);
+  assert.equal(prog.callCountOf(0x5000n), n);
+  assert.equal(prog.callCountOf(0x5000), n); // numeric target
+  assert.equal(prog.callCountOf(0x9990n), 2);
+  assert.equal(prog.callCountOf(0x9998n), 0);
+  assert.equal(prog.callCountOf(null), 0);
+}
+
 console.log('indirect-callers.test.mjs: ALL PASS');

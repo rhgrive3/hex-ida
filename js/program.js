@@ -11,8 +11,17 @@ export const KIND = Words.KIND;
 function lowerBound(values, order, addr) {
   let lo = 0, hi = order.length;
   while (lo < hi) {
-    const mid = (lo + hi) >> 1;
+    const mid = (lo + hi) >>> 1;
     if (values[order[mid]] < addr) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+function upperBound(values, order, addr) {
+  let lo = 0, hi = order.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (values[order[mid]] <= addr) lo = mid + 1;
     else hi = mid;
   }
   return lo;
@@ -20,7 +29,7 @@ function lowerBound(values, order, addr) {
 function lowerBoundDirect(values, addr) {
   let lo = 0, hi = values.length;
   while (lo < hi) {
-    const mid = (lo + hi) >> 1;
+    const mid = (lo + hi) >>> 1;
     if (values[mid] < addr) lo = mid + 1;
     else hi = mid;
   }
@@ -726,9 +735,12 @@ export class ProgramIndex {
     return completeness(Array.from(out.values()), this.callsCapped, 'calls', queryLimited, this.queryIncompleteReason);
   }
   callCountOf(target) {
-    const order = this._callToOrder(); let i = lowerBound(this.callTo, order, target), n = 0;
-    for (; i < order.length && this.callTo[order[i]] === target; i++) n++;
-    return n;
+    const targetAddr = toBigIntAddr(target);
+    if (targetAddr == null) return 0;
+    const order = this._callToOrder();
+    const lo = lowerBound(this.callTo, order, targetAddr);
+    if (lo >= order.length || this.callTo[order[lo]] !== targetAddr) return 0;
+    return upperBound(this.callTo, order, targetAddr) - lo;
   }
   refSitesTo(addr, span = 1n, limit = 500) {
     limit = queryLimit(limit, 500);
