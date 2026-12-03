@@ -108,3 +108,21 @@ import { vendorOf, vendorConflicts } from '../js/vendors.js';
 }
 
 console.log('rtti-goal-seeder.test.mjs: ALL PASS');
+
+// 4. STL smart-pointer control blocks are rejected & template arguments are discounted below real classes
+import { isStlControlBlockClass } from '../js/analysis/cxx/rtti-goal-seeder.js';
+{
+  assert.equal(isStlControlBlockClass('std::__1::__shared_ptr_emplace<App::EXPChange, std::__1::allocator<App::EXPChange>>'), true);
+  assert.equal(isStlControlBlockClass('std::__1::__shared_ptr_pointer<App::EventTimer *, std::__1::default_delete<App::EventTimer>>'), true);
+  assert.equal(isStlControlBlockClass('App::EXPChange'), false);
+
+  assert.equal(
+    scoreQualifiedClassSpecificity(['exp'], 'std::__1::__shared_ptr_emplace<App::EXPChange, std::__1::allocator<App::EXPChange>>'),
+    0,
+    'STL shared_ptr control block must score 0',
+  );
+  const realClassScore = scoreQualifiedClassSpecificity(['crystal'], 'App::CrystalManager');
+  const templateArgScore = scoreQualifiedClassSpecificity(['crystal'], 'ProtocolBase(<ProtocolInitCrystal, NullType>)');
+  assert.ok(realClassScore > templateArgScore, 'real owning class must outrank template-argument-only match');
+}
+console.log('rtti-goal-seeder.test.mjs (STL & template args): ALL PASS');

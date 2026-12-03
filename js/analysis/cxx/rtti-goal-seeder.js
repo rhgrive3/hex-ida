@@ -20,6 +20,29 @@ const LOG_OR_FMT_RE = /^(?:\s*(?:\[[^\]]{1,40}\]\s*|<[A-Za-z0-9_.:-]{1,32}>\s*|(
 
 const TRIVIAL_FN_MAX_BYTES_FIXED4 = 24;
 const TRIVIAL_FN_MAX_BYTES_VARLEN = 8;
+// C++ STL smart-pointer / allocator / type-erasure control blocks only hold
+// ref-count release & deallocation boilerplate, never application logic.
+const STL_CONTROL_BLOCK_RE = /^(?:std::(?:__\w+::)?(?:__shared_ptr_(?:emplace|pointer)|_Sp_counted_\w+|__function::__func|__assoc_state|allocator|default_delete)(?![A-Za-z0-9_])|__cxxabiv1::)/;
+
+function stripTemplateArgs(name) {
+  if (typeof name !== 'string' || (!name.includes('<') && !name.includes('('))) return name;
+  let out = '';
+  let angleDepth = 0;
+  let parenDepth = 0;
+  for (let i = 0; i < name.length; i++) {
+    const ch = name[i];
+    if (ch === '<') { angleDepth++; continue; }
+    if (ch === '>' && angleDepth > 0) { angleDepth--; continue; }
+    if (ch === '(') { parenDepth++; continue; }
+    if (ch === ')' && parenDepth > 0) { parenDepth--; continue; }
+    if (angleDepth === 0 && parenDepth === 0) out += ch;
+  }
+  return out;
+}
+
+export function isStlControlBlockClass(className) {
+  return typeof className === 'string' && STL_CONTROL_BLOCK_RE.test(className.trim());
+}
 
 function toBigIntAddr(v) {
   if (typeof v === 'bigint') return v >= 0n ? v : null;
@@ -102,27 +125,38 @@ export function scoreQualifiedClassSpecificity(queryTerms, className) {
   if ((primary.length === 0 && secondary.length === 0) || typeof className !== 'string' || !className) {
     return 0;
   }
+  if (isStlControlBlockClass(className)) return 0;
   const isLambda = className.includes('$_') || className.includes('::lambda');
-  const segments = className.split('::').filter(Boolean);
-  let bestScore = 0;
-  for (let si = 0; si < segments.length; si++) {
-    const tokens = splitIdentifierTokens(segments[si]);
-    if (tokens.length === 0) continue;
-    let pMatch = 0;
-    for (let qi = 0; qi < primary.length; qi++) {
-      if (tokens.includes(primary[qi])) pMatch++;
+  const scoreSegments = (text) => {
+    const segments = text.split('::').filter(Boolean);
+    let best = 0;
+    for (let si = 0; si < segments.length; si++) {
+      const tokens = splitIdentifierTokens(segments[si]);
+      if (tokens.length === 0) continue;
+      let pMatch = 0;
+      for (let qi = 0; qi < primary.length; qi++) {
+        if (tokens.includes(primary[qi])) pMatch++;
+      }
+      let sMatch = 0;
+      for (let qi = 0; qi < secondary.length; qi++) {
+        if (tokens.includes(secondary[qi])) sMatch++;
+      }
+      if (pMatch > 0) {
+        const cov = Math.min(1, pMatch / tokens.length);
+        if (cov > best) best = cov;
+      } else if (sMatch > 0) {
+        const cov = Math.min(1, sMatch / tokens.length) * 0.55;
+        if (cov > best) best = cov;
+      }
     }
-    let sMatch = 0;
-    for (let qi = 0; qi < secondary.length; qi++) {
-      if (tokens.includes(secondary[qi])) sMatch++;
-    }
-    if (pMatch > 0) {
-      const cov = Math.min(1, pMatch / tokens.length);
-      if (cov > bestScore) bestScore = cov;
-    } else if (sMatch > 0) {
-      const cov = Math.min(1, sMatch / tokens.length) * 0.55;
-      if (cov > bestScore) bestScore = cov;
-    }
+    return best;
+  };
+
+  const outer = stripTemplateArgs(className);
+  let bestScore = scoreSegments(outer);
+  if (bestScore <= 0 && outer !== className) {
+    // Template-argument-only matches are heavily discounted relative to the owning class name
+    bestScore = scoreSegments(className) * 0.35;
   }
   if (bestScore <= 0) return 0;
   return isLambda ? bestScore * 0.45 : bestScore;
@@ -170,6 +204,7 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
   for (let i = 0; i < cxxRtti.classes.length; i++) {
     const cls = cxxRtti.classes[i];
     if (!cls || typeof cls.className !== 'string' || !cls.className) continue;
+    if (isStlControlBlockClass(cls.className)) continue;
     if (!Array.isArray(cls.methods) || cls.methods.length === 0) continue;
 
     let specificity = scoreQualifiedClassSpecificity(queryTerms, cls.className);
