@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "totalAssertions": 117364,
+  "totalAssertions": 117439,
   "totalWeakenings": 4,
   "files": {
     "cpp/tests/test_arm64_abi_classifier_native.cpp": {
@@ -19972,7 +19972,7 @@
       "weakenings": 0
     },
     "tests/validation/wo2-gates.test.mjs": {
-      "assertions": 34,
+      "assertions": 109,
       "weakenings": 0
     },
     "tests/vendors-cpp-libs.test.mjs": {

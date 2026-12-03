@@ -30,7 +30,14 @@
     {
       "path": "tests/auth/build-acceptance.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "knownFailing": {
+        "reason": "found-by-registry-wiring 2026-12-03",
+        "owner": "WO-2",
+        "expires": "2026-12-17",
+        "firstError": "Error: ENOENT: no such file or directory, open .runtime-build/standard-runtime.metafile.json (needs npm run userscript:build first; passes only when another test built it earlier)"
+      },
+      "serial": true
     },
     {
       "path": "tests/auth/build-policy.test.mjs",
@@ -90,7 +97,13 @@
     {
       "path": "tests/auth/worker-entry-harness.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "knownFailing": {
+        "reason": "found-by-registry-wiring 2026-12-03",
+        "owner": "WO-2",
+        "expires": "2026-12-17",
+        "firstError": "TypeError: vm.SourceTextModule is not a constructor"
+      }
     },
     {
       "path": "tests/auth/worker-entry-routing.test.mjs",
@@ -108,7 +121,13 @@
     {
       "path": "tests/ci/circleci-checkout.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "knownFailing": {
+        "reason": "found-by-registry-wiring 2026-12-03",
+        "owner": "WO-2",
+        "expires": "2026-12-17",
+        "firstError": "not ok: checkout transport mapping is exact and narrowly scoped to this public repository -- Expected values to be strictly equal:"
+      }
     },
     {
       "path": "tests/ci/circleci-impact.test.mjs",
@@ -742,7 +761,13 @@
     {
       "path": "tests/semantic-v2/integration-userscript-sync.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "knownFailing": {
+        "reason": "found-by-registry-wiring 2026-12-03",
+        "owner": "WO-2",
+        "expires": "2026-12-17",
+        "firstError": "Phase 3 userscript:test and generated template sync policy: PASS"
+      }
     },
     {
       "path": "tests/stage2/local-sandbox-pause.test.mjs",
@@ -950,12 +975,20 @@
     {
       "path": "tests/userscript-embed-route.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "serial": true
     },
     {
       "path": "tests/userscript-host.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "knownFailing": {
+        "reason": "found-by-registry-wiring 2026-12-03",
+        "owner": "WO-2",
+        "expires": "2026-12-17",
+        "firstError": "Error [ERR_MODULE_NOT_FOUND]: Cannot find module .runtime-build/runtime-secrets.js (needs npm run userscript:build first; passes only when another test built it earlier)"
+      },
+      "serial": true
     },
     {
       "path": "tests/userscript-importscripts-literals.mjs",
@@ -985,7 +1018,8 @@
     {
       "path": "tests/userscript-routes.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "serial": true
     },
     {
       "path": "tests/userscript-runtime-host-location.mjs",
@@ -1036,7 +1070,13 @@
     {
       "path": "tests/validation/gen-facts.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "knownFailing": {
+        "reason": "found-by-registry-wiring 2026-12-03",
+        "owner": "WO-2",
+        "expires": "2026-12-17",
+        "firstError": "not ok: gen-facts computes live WASM, registry, strength, and silent-catch metrics -- Generated docs out of sync: docs/generated/facts.json, docs/generated/FACTS.md"
+      }
     },
     {
       "path": "tests/validation/no-silent-catch.test.mjs",

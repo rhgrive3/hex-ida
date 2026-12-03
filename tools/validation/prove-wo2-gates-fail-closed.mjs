@@ -29,6 +29,10 @@ export function proveAllGatesFailClosed() {
     const rOrder = runCli('tools/validation/phase-order.mjs', ['--title', 'bad PR', '--body', 'Phase: WO1-C']);
     results.push({ gate: 'G-ORDER', failedAsExpected: rOrder.status !== 0, status: rOrder.status, detail: (rOrder.stderr || rOrder.stdout).trim().split('\n')[0] });
 
+    // 1b. G-ORDER (path-based): production decompiler change without a Phase: line while WO1-Q is not done
+    const rOrderPath = runCli('tools/validation/phase-order.mjs', ['--title', 'bad PR', '--body', 'no phase line', '--changed-files', 'cpp/src/decompiler/c_emitter.cpp']);
+    results.push({ gate: 'G-ORDER(path)', failedAsExpected: rOrderPath.status !== 0, status: rOrderPath.status, detail: (rOrderPath.stderr || rOrderPath.stdout).trim().split('\n').slice(-1)[0] });
+
     // 2. G-RED-FREEZE: red main check-runs + PR without fix-main label
     const redJson = path.join(tmp, 'red-checks.json');
     fs.writeFileSync(redJson, JSON.stringify({ check_runs: [{ id: 1, name: 'invariant-gates', conclusion: 'failure', html_url: 'https://example.invalid/1' }] }));
@@ -63,6 +67,17 @@ export function proveAllGatesFailClosed() {
         const r = checkLedgerEvidence({ offline: true, ledgerText: '| P6a | PASS (13 pass, 2 skipped) |' });
         if (r.ok) process.exit(0);
         console.error('fabricated ledger rejected:', r.errors[0]);
+        process.exit(1);
+      `],
+      ['G-EVIDENCE(order)', `
+        import { checkLedgerEvidence } from './tools/validation/ledger-evidence.mjs';
+        const ev = [{ sha: 'a'.repeat(40), workflow: 'pr-fast-gate.yml', run_id: 1, conclusion: 'success' }];
+        const r = checkLedgerEvidence({ offline: true, ledgerText: '# ok', phasesData: { phases: [
+          { id: 'P-A', requires: [], status: 'in_progress', evidence: [] },
+          { id: 'P-B', requires: ['P-A'], status: 'done', evidence: ev },
+        ] } });
+        if (r.ok) process.exit(0);
+        console.error('done-before-prerequisite rejected:', r.errors[0]);
         process.exit(1);
       `],
       ['G-GENERATED', `
