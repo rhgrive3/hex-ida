@@ -667,12 +667,15 @@ export function forcedContradictions(facts) {
         forced.push({ regionKey: region.regionKey, kind: entry.kind, problem: 'unknown-kind', detail: String(entry.kind) });
       }
     }
-    if (hardConflicts.length > 0 && region.candidates.length === 1 && region.candidates[0].kind !== 'unknown') {
+    const unresolvedHardConflicts = hardConflicts.filter(
+      (entry) => !(entry.kind === 'width-disagreement' && region.candidates[0]?.kind === 'union'),
+    );
+    if (unresolvedHardConflicts.length > 0 && region.candidates.length === 1 && region.candidates[0].kind !== 'unknown') {
       forced.push({
         regionKey: region.regionKey,
         kind: region.candidates[0].kind,
         problem: 'contradiction-resolved-to-one-shape',
-        detail: hardConflicts.map((entry) => entry.kind).join(', '),
+        detail: unresolvedHardConflicts.map((entry) => entry.kind).join(', '),
       });
     }
   }

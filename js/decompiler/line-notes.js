@@ -89,24 +89,38 @@ function matchParen(s, open) {
 
 function stripComment(text) {
   const slashIdx = text.indexOf('//');
-  if (slashIdx === -1) return text.trim();
-  const dq = text.indexOf('"');
-  const sq = text.indexOf("'");
-  if ((dq === -1 || dq > slashIdx) && (sq === -1 || sq > slashIdx)) {
-    return text.slice(0, slashIdx).trim();
+  const blockIdx = text.indexOf('/*');
+  if (slashIdx === -1 && blockIdx === -1) return text.trim();
+  if (blockIdx === -1) {
+    const dq = text.indexOf('"');
+    const sq = text.indexOf("'");
+    if ((dq === -1 || dq > slashIdx) && (sq === -1 || sq > slashIdx)) {
+      return text.slice(0, slashIdx).trim();
+    }
   }
   const len = text.length;
+  let out = '';
   for (let i = 0; i < len; i++) {
     const c = text[i];
     if (c === '"' || c === "'") {
       let j = i + 1;
       while (j < len && text[j] !== c) j += text[j] === '\\' ? 2 : 1;
-      i = j;
+      j = Math.min(len, j + 1);
+      out += text.slice(i, j);
+      i = j - 1;
       continue;
     }
-    if (c === '/' && text[i + 1] === '/') return text.slice(0, i).trim();
+    if (c === '/' && text[i + 1] === '/') break;
+    if (c === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      if (end === -1) break;
+      out += ' ';
+      i = end + 1;
+      continue;
+    }
+    out += c;
   }
-  return text.trim();
+  return out.trim();
 }
 
 /** Drops casts and address plumbing so the note shows the values, not the C typing. */
@@ -308,11 +322,27 @@ export function explainDecompiledLine(text, options = {}) {
   const base = explainLineStripped(stripped);
   if (typeof options?.stringAt !== 'function') return base;
   if (!stripped.includes('0x') && !stripped.includes('0X') && !stripped.includes('global_')) return base;
+  let scanText = stripped;
+  if (stripped.includes('"') || stripped.includes("'")) {
+    let buf = '';
+    for (let i = 0; i < stripped.length; i++) {
+      const c = stripped[i];
+      if (c === '"' || c === "'") {
+        let j = i + 1;
+        while (j < stripped.length && stripped[j] !== c) j += stripped[j] === '\\' ? 2 : 1;
+        buf += ' ';
+        i = Math.min(stripped.length - 1, j);
+        continue;
+      }
+      buf += c;
+    }
+    scanText = buf;
+  }
   let hitLit = null;
   let str = null;
   STRING_ADDR_RE.lastIndex = 0;
   let m;
-  while ((m = STRING_ADDR_RE.exec(stripped)) !== null) {
+  while ((m = STRING_ADDR_RE.exec(scanText)) !== null) {
     const found = options.stringAt(m[1]);
     if (found != null) { hitLit = m[1]; str = found; break; }
   }

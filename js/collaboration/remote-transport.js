@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { stableStringify, lossyTypeWitness } from '../core/identity/index.js';
 import { containsRawBinaryBytes, createRemoteCollaborationEnvelope } from './remote-authority.js';
 
@@ -93,7 +94,7 @@ async function readBoundedResponseText(response, maxBytes, deadline = null) {
         try {
           const cancellation = response.body?.cancel?.(error);
           cancellation?.catch?.(() => {});
-        } catch { }
+        } catch { recordFallback('remote-transport:catch_L96'); }
       }
       throw error;
     }
@@ -114,7 +115,7 @@ async function readBoundedResponseText(response, maxBytes, deadline = null) {
         try {
           const cancellation = reader.cancel();
           cancellation?.catch?.(() => {});
-        } catch { }
+        } catch { recordFallback('remote-transport:catch_L117'); }
         throw new Error('remote-transport-response-budget-exceeded');
       }
       received.push(chunk);
@@ -128,13 +129,13 @@ async function readBoundedResponseText(response, maxBytes, deadline = null) {
       try {
         const cancellation = reader.cancel(error);
         cancellation?.catch?.(() => {});
-      } catch { }
+      } catch { recordFallback('remote-transport:catch_L131'); }
     }
     throw error;
   } finally {
     try {
       reader.releaseLock();
-    } catch { }
+    } catch { recordFallback('remote-transport:catch_L137'); }
   }
 }
 
@@ -156,7 +157,7 @@ function createAuthorizationDeadline(timeoutMs, externalSignal = null) {
     if (failure) return;
     failure = error;
     expired = timedOut;
-    try { controller?.abort(error); } catch { }
+    try { controller?.abort(error); } catch { recordFallback('remote-transport:catch_L159'); }
     rejectDeadline(error);
   };
   timer = setTimeout(() => {
@@ -184,7 +185,7 @@ function createAuthorizationDeadline(timeoutMs, externalSignal = null) {
     cancel() {
       clearTimeout(timer);
       if (externalSignal && onExternalAbort) {
-        try { externalSignal.removeEventListener('abort', onExternalAbort); } catch { }
+        try { externalSignal.removeEventListener('abort', onExternalAbort); } catch { recordFallback('remote-transport:catch_L187'); }
       }
     },
   };

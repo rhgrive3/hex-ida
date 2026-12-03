@@ -759,12 +759,20 @@ export async function pinpointFunction(opts) {
       ...candidates.filter((c) => (c.strings || []).length === 0),
     ].slice(0, 6);
 
+    const directLogOddsOf = (cand) => {
+      let lo = 0;
+      for (const item of (cand.fusion?.items || [])) {
+        if (Number(item?.applied) > 0) lo += Number(item.applied);
+      }
+      return lo;
+    };
     const visited = new Set(seedPool.map((s) => s.key));
     let frontier = seedPool.map((s) => ({
       addr: s.addr,
       key: s.key,
       name: s.name || null,
       hop: 0,
+      inheritedLogOdds: directLogOddsOf(s),
       hasWriteStats: !!(s.stats && (s.stats.store > 0 || s.stats.atomic > 0)),
     }));
     let nodesVisited = 0;
@@ -850,7 +858,12 @@ export async function pinpointFunction(opts) {
 
           const callerName = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(item.callerAddr) || null) : null;
           let cand = candByKey.get(item.callerKey);
-          const evStrength = Math.max(0.30, (item.edgeKind === 'direct' ? 0.52 : 0.44) - (hop - 1) * 0.05);
+          const rawStrength = Math.max(0.15, (item.edgeKind === 'direct' ? 0.52 : 0.44) - (hop - 1) * 0.05);
+          const decayFactor = item.edgeKind === 'direct' ? 0.78 : 0.72;
+          const maxTransitiveStrength = node.inheritedLogOdds > 0
+            ? (node.inheritedLogOdds * decayFactor) / Math.log(2.8)
+            : rawStrength;
+          const evStrength = Math.max(0.08, Math.min(rawStrength, maxTransitiveStrength));
           const evCode = item.edgeKind === 'direct' ? 'fn-callee-match' : 'fn-callee-match';
           const evItem = evidence(evCode, evStrength, {
             to: node.addr,
@@ -892,6 +905,7 @@ export async function pinpointFunction(opts) {
             key: item.callerKey,
             name: callerName,
             hop,
+            inheritedLogOdds: Math.log(2.8) * evStrength,
             hasWriteStats: item.hasWriteStats,
           });
         }
@@ -985,7 +999,7 @@ export async function pinpointFunction(opts) {
     const hasStringRef = (c.strings || []).length > 0 || c.evidence.some((e) => e.code === 'fn-string-ref' || e.code === 'fn-string-exclusive');
 
     if (hasStringRef && !hasVerifiedWrite && !hasFormula && !hasExactName &&
-        (analyzedNoWrite || (statsNoWrite && (c.hasExpandedCallers || goal.expects?.store)))) {
+        (analyzedNoWrite || (statsNoWrite && goal.expects?.store))) {
       c.isStringRelay = true;
       if (!c.evidence.some((e) => e.code === 'fn-string-relay')) {
         c.evidence.push(evidence('fn-string-relay', 1, { reason: 'string-only-no-store', hop: c.hop ?? 0 }, 0.08));
@@ -993,7 +1007,7 @@ export async function pinpointFunction(opts) {
       }
     }
 
-    if ((c.hop ?? 0) >= 1 && (hasVerifiedWrite || hasWriteStats)) {
+    if ((c.hop ?? 0) >= 1 && (hasVerifiedWrite || (hasWriteStats && goal.expects?.store))) {
       if (!c.evidence.some((e) => e.code === 'fn-caller-write-target')) {
         const lrBoost = hasVerifiedWrite ? 5.0 : 2.6;
         c.evidence.push(evidence('fn-caller-write-target', 1, {

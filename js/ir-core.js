@@ -5,6 +5,7 @@
  * completed shadow differential. Legacy ARM64 remains an explicit oracle mode;
  * there is still no catch-and-fallback path between the engines.
  */
+import { recordFallback } from './core/wasm-telemetry.js';
 export * from './architecture/compat/ir-core-arm64-aapcs64-v1.js';
 
 import {
@@ -544,7 +545,7 @@ function sealFacadeStateTransitions(projected, history) {
       if (!cached.has(original)) cached.set(original, Object.freeze({ ...original, isCurrent }));
       return cached.get(original);
     } }));
-  } catch { /* Missing bounded handoff never authorizes a stale predecessor. */ }
+  } catch { recordFallback('ir-core:catch_L547'); }
 }
 
 function sealFacadeProjectedOperations(projected, history, groups) {
@@ -568,7 +569,7 @@ function sealFacadeProjectedOperations(projected, history, groups) {
       }
       target.set(projected, records);
     }
-  } catch { /* Only actual bounded facade writes carry old operations, not new proofs. */ }
+  } catch { recordFallback('ir-core:catch_L571'); }
 }
 
 export function readFacadeConstantTransitions(projected, instruction) {
@@ -1042,7 +1043,7 @@ function restoreCanonicalPreservedStateReads(projected, adapter, history = null)
   const evidence = `canonical-${adapter?.id || 'abi'}-callee-preserved`;
   const ensureSelection = () => {
     if (observer.count === 0) {
-      try { observer.selection = observePreservedStateSelection(projected); } catch { /* bounded observation unavailable */ }
+      try { observer.selection = observePreservedStateSelection(projected); } catch { recordFallback('ir-core:catch_L1045'); }
     }
   };
   const recordPreservedStateEvent = (inst, unknown, reaching, call, reg, selection, extra = {}) => {
@@ -1232,7 +1233,7 @@ function sealFacadePreservedStateHistory(projected, observer, constants, typedRe
       completeness:valid.length === observer.count ? 'complete' : 'incomplete' });
     facadePreservedStateHistories.set(projected, { history, bySource:new Map(valid.map(event => [event.source,
       Object.freeze({ events:Object.freeze([event]), isCurrent })])) });
-  } catch { /* Actual restoration is retained; unavailable history cannot become complete. */ }
+  } catch { recordFallback('ir-core:catch_L1235'); }
 }
 
 const EXACT_LEGACY_CONST_MAX_DEPTH = 128;
@@ -1415,7 +1416,7 @@ function sealFacadeConstantTransitions(projected, observer) {
     const isCurrent = observeProjectedOperationData(projected, valid);
     facadeConstantTransitions.set(projected, new Map(valid.map(event => [event.source,
       Object.freeze({ source:event.source, events:Object.freeze([event]), isCurrent })])));
-  } catch { /* Preserve the result; missing observation remains explicitly expected. */ }
+  } catch { recordFallback('ir-core:catch_L1418'); }
 }
 
 function canonicalAddressBase(value, active = new Set()) {
@@ -1530,7 +1531,7 @@ function sealFacadeLocationHistory(projected, observer, escapes = null) {
       completeness:valid.length === observer.count ? 'complete' : 'incomplete' });
     facadeLocationHistories.set(projected, { history, bySource:new Map(valid.map(event => [event.source,
       Object.freeze({ events:Object.freeze([event]), isCurrent })])) });
-  } catch { /* Public locations are unchanged; missing bounded history remains explicit. */ }
+  } catch { recordFallback('ir-core:catch_L1533'); }
 }
 
 function restoreAapcs64PublicLocations(projected, history = null) {
@@ -1614,7 +1615,7 @@ function restoreAapcs64PublicLocations(projected, history = null) {
 
 function abiBindingObserver(projected) {
   const observer = { records:[], sources:new WeakSet(), count:0, selection:null, batchObservation:null };
-  try { observer.selection = observePreservedStateSelection(projected); } catch { /* Bounded selection is unavailable. */ }
+  try { observer.selection = observePreservedStateSelection(projected); } catch { recordFallback('ir-core:catch_L1617'); }
   return observer;
 }
 
@@ -1649,7 +1650,7 @@ function retainAbiBinding(projected, inst, binding, observer, history, direction
       object:Object.freeze({ beforeArguments:binding.beforeArguments, beforeExtra:binding.beforeExtra,
         afterArguments:inst.args, afterExtra:inst.extra, descriptors:binding.descriptors, selections:Object.freeze(binding.selections) }) });
     observer.records.push(event);
-  } catch { /* Actual argument writes remain; no later public object can reissue history. */ }
+  } catch { recordFallback('ir-core:catch_L1652'); }
 }
 
 function observeAbiBindingBatch(projected, observer, history) {
@@ -1657,7 +1658,7 @@ function observeAbiBindingBatch(projected, observer, history) {
   try {
     const current = observeProjectedOperationData(projected, observer.records);
     observer.batchObservation = { current, offset:history.writes.length };
-  } catch { /* Bounded observation is unavailable; no later public object can reissue history. */ }
+  } catch { recordFallback('ir-core:catch_L1660'); }
 }
 
 function sealFacadeAbiBindings(projected, calls, returns, typedResults, writes) {
@@ -1696,7 +1697,7 @@ function sealFacadeAbiBindings(projected, calls, returns, typedResults, writes) 
     const history = Object.freeze({ events:Object.freeze(valid), isCurrent, completeness:valid.length === expected.count ? 'complete' : 'incomplete' });
     facadeAbiBindings.set(projected, { history, bySource:new Map(valid.map(event => [event.source,
       Object.freeze({ events:Object.freeze([event]), isCurrent })])) });
-  } catch { /* No partial observation is promoted into complete ABI history. */ }
+  } catch { recordFallback('ir-core:catch_L1699'); }
 }
 
 function attachCanonicalCallArguments(projected, history = null) {
@@ -1786,7 +1787,7 @@ function sealFacadeTypedResultHistory(projected, observer) {
       completeness:valid.length === observer.count ? 'complete' : 'incomplete' });
     facadeTypedResultHistories.set(projected, { history, bySource:new Map(valid.map(event => [event.source,
       Object.freeze({ events:Object.freeze([event]), isCurrent })])) });
-  } catch { /* Actual ABI view writes are unchanged; unavailable history stays explicit. */ }
+  } catch { recordFallback('ir-core:catch_L1789'); }
 }
 
 function attachCanonicalTypedCallResults(projected, instructionByRow, adapter, options = {}, history = null) {
@@ -1941,7 +1942,7 @@ function sealFacadeStackEscapeHistory(projected, observer) {
       completeness:valid.length === observer.count ? 'complete' : 'incomplete' });
     facadeStackEscapeHistories.set(projected, { history, bySource:new Map(valid.map(event => [event.source,
       Object.freeze({ events:Object.freeze([event]), isCurrent:output })])) });
-  } catch { /* The actual conservative write remains; bounded history is unavailable. */ }
+  } catch { recordFallback('ir-core:catch_L1944'); }
 }
 
 function invalidateEscapedStackForwarding(projected, history = null) {
@@ -2014,7 +2015,7 @@ function isCalleePreservedForReturn(adapter, reg) {
   try {
     if (typeof adapter?.isCalleeSaved === 'function') return Boolean(adapter.isCalleeSaved(reg));
     if (Array.isArray(adapter?.calleeSavedRegisters)) return adapter.calleeSavedRegisters.includes(reg);
-  } catch { /* fall through */ }
+  } catch { recordFallback('ir-core:catch_L2017'); }
   return false;
 }
 

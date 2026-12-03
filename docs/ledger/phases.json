@@ -1,0 +1,159 @@
+{
+  "schemaVersion": 1,
+  "description": "Machine-readable phase order and verified exact-SHA CI evidence ledger (WO-2 G-ORDER / G-EVIDENCE).",
+  "phases": [
+    {
+      "id": "WO2-A",
+      "requires": [],
+      "status": "in_progress",
+      "evidence": [
+        {
+          "sha": "821b85459ceb0a4805cd868c45d124c5cb192ee0",
+          "workflow": "cpp-native-tests.yml",
+          "run_id": 47065211251,
+          "conclusion": "success"
+        },
+        {
+          "sha": "32ce513d8cbc2cbd927a9b047c92b577be7d7819",
+          "workflow": "pr-fast-gate.yml",
+          "run_id": 47073143950,
+          "conclusion": "success"
+        },
+        {
+          "sha": "71919e7f64b15eee729a3cae17bcfc712b3ac5d1",
+          "workflow": "generated-userscript-main-sync.yml",
+          "run_id": 47083978311,
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": "WO2-B",
+      "requires": [
+        "WO2-A"
+      ],
+      "status": "done",
+      "evidence": [
+        {
+          "sha": "b948040e51e80c2f2de6a0b4b505a66cd136bca5",
+          "workflow": "pr-fast-gate.yml",
+          "run_id": 47074530430,
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": "WO2-C",
+      "requires": [
+        "WO2-B"
+      ],
+      "status": "done",
+      "evidence": [
+        {
+          "sha": "bf83abf429d1ef0262400bfe6299c8d8334636eb",
+          "workflow": "pr-fast-gate.yml",
+          "run_id": 47076311043,
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": "WO2-D",
+      "requires": [
+        "WO2-C"
+      ],
+      "status": "done",
+      "evidence": [
+        {
+          "sha": "dd042d49a86487c92fe83528ab22eac06e6577a2",
+          "workflow": "pr-fast-gate.yml",
+          "run_id": 47081260808,
+          "conclusion": "success"
+        },
+        {
+          "sha": "dd042d49a86487c92fe83528ab22eac06e6577a2",
+          "workflow": "sandbox-security.yml",
+          "run_id": 47081260972,
+          "conclusion": "success"
+        },
+        {
+          "sha": "4e216a9320fdf6ace667e82aa978bca357cc6a82",
+          "workflow": "pr-fast-gate.yml",
+          "run_id": 47082474339,
+          "conclusion": "success"
+        },
+        {
+          "sha": "4e216a9320fdf6ace667e82aa978bca357cc6a82",
+          "workflow": "userscript-host.yml",
+          "run_id": 47082474333,
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": "WO1-R",
+      "requires": [],
+      "status": "pending",
+      "evidence": []
+    },
+    {
+      "id": "WO1-Q",
+      "requires": [
+        "WO1-R"
+      ],
+      "status": "pending",
+      "evidence": []
+    },
+    {
+      "id": "WO1-F",
+      "requires": [
+        "WO1-Q"
+      ],
+      "status": "pending",
+      "evidence": []
+    },
+    {
+      "id": "WO1-S",
+      "requires": [
+        "WO1-F"
+      ],
+      "status": "pending",
+      "evidence": []
+    },
+    {
+      "id": "WO1-C",
+      "requires": [
+        "WO1-R",
+        "WO1-Q",
+        "WO1-F",
+        "WO1-S"
+      ],
+      "status": "pending",
+      "evidence": []
+    },
+    {
+      "id": "WO3-A",
+      "requires": [
+        "WO2-A"
+      ],
+      "status": "pending",
+      "evidence": []
+    },
+    {
+      "id": "WO4-A",
+      "requires": [
+        "WO2-A"
+      ],
+      "status": "pending",
+      "evidence": []
+    },
+    {
+      "id": "WO5-A",
+      "requires": [
+        "WO2-A"
+      ],
+      "status": "pending",
+      "evidence": []
+    }
+  ]
+}

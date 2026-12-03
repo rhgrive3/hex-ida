@@ -30,6 +30,13 @@ export function sext(value, fromBits, toBits) { return u(s(value, fromBits), toB
 
 function shiftAmount(v, bits) {
   bits = normalizeWidth(bits);
+  const amount = BigInt(v);
+  if (amount < 0n || amount >= BigInt(bits)) return null;
+  return amount;
+}
+
+function rotateAmount(v, bits) {
+  bits = normalizeWidth(bits);
   if (bits <= 1) return 0n;
   return u(v, bits) % BigInt(bits);
 }
@@ -83,11 +90,20 @@ export function evalBinary(op, av, bv, bits = 64, signed = null) {
     case 'and': return u(a & b, bits);
     case 'or': return u(a | b, bits);
     case 'xor': return u(a ^ b, bits);
-    case 'shl': return u(a << shiftAmount(b, bits), bits);
-    case 'lshr': return u(a >> shiftAmount(b, bits), bits);
-    case 'ashr': return u(s(a, bits) >> shiftAmount(b, bits), bits);
+    case 'shl': {
+      const sh = shiftAmount(bv, bits);
+      return sh == null ? null : u(a << sh, bits);
+    }
+    case 'lshr': {
+      const sh = shiftAmount(bv, bits);
+      return sh == null ? null : u(a >> sh, bits);
+    }
+    case 'ashr': {
+      const sh = shiftAmount(bv, bits);
+      return sh == null ? null : u(s(a, bits) >> sh, bits);
+    }
     case 'ror': {
-      const sh = Number(shiftAmount(b, bits));
+      const sh = Number(rotateAmount(b, bits));
       if (!sh) return a;
       return u((a >> BigInt(sh)) | (a << BigInt(bits - sh)), bits);
     }
@@ -95,13 +111,17 @@ export function evalBinary(op, av, bv, bits = 64, signed = null) {
       const d = s(b, bits);
       if (d === 0n) return null;
       const n = s(a, bits);
+      if (n === -(1n << BigInt(bits - 1)) && d === -1n) return null;
       return u(n / d, bits);
     }
     case 'udiv': return b === 0n ? null : u(a / b, bits);
     case 'smod':
     case 'srem': {
-      const d = s(b, bits); if (d === 0n) return null;
-      return u(s(a, bits) % d, bits);
+      const d = s(b, bits);
+      if (d === 0n) return null;
+      const n = s(a, bits);
+      if (n === -(1n << BigInt(bits - 1)) && d === -1n) return null;
+      return u(n % d, bits);
     }
     case 'umod':
     case 'urem': return b === 0n ? null : u(a % b, bits);

@@ -488,7 +488,7 @@ export class ProgramIndex {
     limit = queryLimit(limit, 200);
     const targetAddr = toBigIntAddr(target);
     const sourceCapped = this.refsCapped || this.callsCapped;
-    if (targetAddr == null) {
+    if (targetAddr == null || limit <= 0) {
       return completeness([], sourceCapped, 'indirect-calls', false, this.queryIncompleteReason);
     }
     const opts = /** @type {any} */ (options && typeof options === 'object' ? options : {});
@@ -682,8 +682,11 @@ export class ProgramIndex {
   }
   allCallersOf(target, limit = 200, options = {}) {
     limit = queryLimit(limit, 200);
+    if (limit <= 0) {
+      return completeness([], this.callsCapped || this.refsCapped, 'all-calls', false, this.queryIncompleteReason);
+    }
     const direct = this.callersOf(target, limit);
-    const indirect = this.indirectCallersOf(target, limit, options);
+    const indirect = this.indirectCallersOf(target, direct.length >= limit ? 1 : limit, options);
     const seen = new Map();
     let queryLimited = Boolean(direct.queryLimited || indirect.queryLimited);
     for (let i = 0; i < direct.length; i++) {
@@ -701,7 +704,7 @@ export class ProgramIndex {
       const key = row.addr != null ? row.addr.toString() : 's' + String(row.site);
       const existing = seen.get(key);
       if (existing) {
-        existing.count += row.count || 1;
+        if (!row.candidate) existing.count += row.count || 1;
         const kinds = Array.isArray(row.edgeKinds) ? row.edgeKinds : (row.edgeKind ? [row.edgeKind] : []);
         for (const ek of kinds) {
           if (ek && !existing.edgeKinds.includes(ek)) existing.edgeKinds.push(ek);

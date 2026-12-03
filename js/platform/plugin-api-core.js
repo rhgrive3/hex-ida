@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { stableDigest } from '../core/identity/index.js';
 import { validatePluginManifest, checkManifestCompatibility, PluginCompatibilityError } from './plugin-manifest.js';
 
@@ -13,7 +14,7 @@ function deepFreeze(value, seen = new WeakSet()) {
   if (value instanceof Map) for (const [k, v] of value) { deepFreeze(k, seen); deepFreeze(v, seen); }
   else if (value instanceof Set) for (const v of value) deepFreeze(v, seen);
   else for (const key of Reflect.ownKeys(value)) { const desc = Object.getOwnPropertyDescriptor(value, key); if (desc && 'value' in desc) deepFreeze(desc.value, seen); }
-  try { Object.freeze(value); } catch { /* typed arrays may reject freeze */ }
+  try { Object.freeze(value); } catch { recordFallback('plugin-api-core:catch_L16'); }
   return value;
 }
 
@@ -129,10 +130,10 @@ function intrinsicSetValues(value) {
 }
 function viewBackingBuffer(value) {
   if (typeof TYPED_ARRAY_BUFFER_GETTER === 'function') {
-    try { return TYPED_ARRAY_BUFFER_GETTER.call(value); } catch {}
+    try { return TYPED_ARRAY_BUFFER_GETTER.call(value); } catch { recordFallback('plugin-api-core:catch_L132'); }
   }
   if (typeof DATA_VIEW_BUFFER_GETTER === 'function') {
-    try { return DATA_VIEW_BUFFER_GETTER.call(value); } catch {}
+    try { return DATA_VIEW_BUFFER_GETTER.call(value); } catch { recordFallback('plugin-api-core:catch_L135'); }
   }
   return null;
 }
@@ -302,7 +303,7 @@ function normalizeRanges(value) {
       const start = strictIntegerBigInt(range.start ?? range.address ?? range.vmAddr, 'plugin read range start must be an integer');
       const size = strictIntegerBigInt(range.size ?? range.length ?? 0, 'plugin read range size must be an integer');
       if (size > 0n) out.push({ start, end: start + size });
-    } catch { /* malformed ranges grant nothing */ }
+    } catch { recordFallback('plugin-api-core:catch_L305'); }
   }
   return out;
 }

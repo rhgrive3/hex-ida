@@ -420,7 +420,7 @@ function elfLoadSpanState(loads) {
   let malformed = false;
   let malformedOffset = false;
   for (const f of fields) {
-    if (f.invalid || f.size <= 0n || f.fileSize < 0n || f.fileSize > f.size) { malformed = true; malformedOffset = true; }
+    if (f.invalid || f.size < 0n || f.fileSize < 0n || f.fileSize > f.size) { malformed = true; malformedOffset = true; }
     else if (f.fileOffset < 0n) malformedOffset = true;
   }
   state = { sorted, maxEnd, malformed, malformedOffset, built: loads.length, snap };

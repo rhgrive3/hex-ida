@@ -103,13 +103,23 @@ for (const count of [15, 16, 18]) {
 }
 
 {
-  const misaligned = VALID_PC + 1n;
-  const image = parseMachO(makeMachO({ pc:misaligned }));
-  assert.equal(image.entrypoint, misaligned,
+  const thumbPc = VALID_PC + 1n;
+  const image = parseMachO(makeMachO({ pc:thumbPc }));
+  assert.equal(image.entrypoint, VALID_PC,
+    'ARM32 Thumb bit 0 in LC_UNIXTHREAD PC is stripped to the aligned instruction address');
+  assert.equal(image.metadata.entrypointValid, true);
+  assert.equal(entrypointSeeds(image).length, 1,
+    'ARM32 Thumb entrypoint mints an aligned entrypoint function seed');
+}
+
+{
+  const unmapped = IMAGE_BASE + 0x800n;
+  const image = parseMachO(makeMachO({ pc:unmapped }));
+  assert.equal(image.entrypoint, unmapped,
     'canonical thread-state PC remains observable for downstream validation');
   assert.equal(image.metadata.entrypointValid, false);
   assert.equal(entrypointSeeds(image).length, 0,
-    'misaligned ARM PC must not mint an entrypoint function seed');
+    'unmapped ARM PC must not mint an entrypoint function seed');
 }
 
 console.log('issue #4336 Mach-O ARM_THREAD_STATE count regression: PASS');

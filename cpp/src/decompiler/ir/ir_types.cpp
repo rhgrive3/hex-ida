@@ -62,6 +62,12 @@ inline IrType infer_mem_value_type(const IrInst& ins) {
   return IrType::uint_n(bits);
 }
 
+inline bool add_i64_checked(int64_t a, int64_t b, int64_t* out) {
+  if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;
+  *out = a + b;
+  return true;
+}
+
 // Per-SSA-value solver state (all temporary arrays live on scratch_arena).
 struct SolverCtx {
   const IrFunction* fn;
@@ -515,12 +521,13 @@ struct SolverCtx {
         get_base_struct_info(a0, &sname, &slen, &base_off, &tid);
 
         int64_t extra_off = static_cast<int64_t>(ins.imm64_or_sym);
+        bool extra_ok = true;
         if (valid_val(a1) && is_const_val[a1] != 0u) {
-          extra_off += const_val[a1];
+          extra_ok = add_i64_checked(extra_off, const_val[a1], &extra_off);
         }
 
         int32_t total_off = 0;
-        const bool valid_off = add_i32_checked(base_off, extra_off, &total_off);
+        const bool valid_off = extra_ok && add_i32_checked(base_off, extra_off, &total_off);
 
         // 1. Check user_context struct field first (highest priority).
         IrType field_ty = IrType::unknown();

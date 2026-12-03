@@ -14,6 +14,7 @@ const ACCESS = new Set(['read','write','read-write','unknown']);
 const SKIPDATA_DETAIL_STATUS = 'skipdata';
 const DETAIL_STATUSES = new Set(['complete','unavailable','partial','malformed',SKIPDATA_DETAIL_STATUS]);
 const SEGMENT_REGISTERS = new Set(['cs','ds','es','fs','gs','ss']);
+const J_ONLY_CONDITION_CODES = new Set(['cxz','ecxz','rcxz']);
 const X86_64_ARCHITECTURE_ID = 'x86_64';
 
 function x86ArchitectureIdentityOf(input) {
@@ -117,16 +118,19 @@ function conditionCodeOf(value, instructionFamily) {
   if (family) {
     for (const prefix of ['cmov', 'set', 'j']) {
       if (!family.startsWith(prefix) || family === 'jmp') continue;
-      conditionBearing = true;
       const suffix = family.slice(prefix.length);
       if (!suffix) break;
       const expected = canonicalX86ConditionCode(suffix);
-      const stated = canonicalX86ConditionCode(code);
       if (expected == null) {
-        // Non-canonical suffix (jcxz/jrcxz): the producer keeps the raw
-        // suffix, so only an exact match is acceptable.
-        if (code !== suffix) throw new TypeError('x86-decoded-instruction-condition-code-family-mismatch');
-      } else if (stated !== expected) {
+        if (prefix === 'j') {
+          conditionBearing = true;
+          if (code !== suffix) throw new TypeError('x86-decoded-instruction-condition-code-family-mismatch');
+        }
+        break;
+      }
+      conditionBearing = true;
+      const stated = canonicalX86ConditionCode(code);
+      if (stated !== expected) {
         throw new TypeError('x86-decoded-instruction-condition-code-family-mismatch');
       }
       break;

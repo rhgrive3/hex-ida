@@ -1,3 +1,4 @@
+import { recordFallback } from './core/wasm-telemetry.js';
 import { regionContainingAddress } from './binary/region-lookup.js';
 import { Backend } from './backend.js';
 import { SymbolIndex } from './symbols.js';
@@ -458,7 +459,7 @@ export function applyWorkspaceProject(app, project){
         syncSymbolRenames(restoreTarget,stagedNames.map(([addr])=>addr));
         app.viewer?.setSymbols?.(app.symbols);
         app.syncSymbolsStore?.();
-      }catch{ /* best-effort */ }
+      }catch { recordFallback('workspace:catch_L461'); }
     }
     app.autoReport=previous.autoReport;
     app.projectAnnotations=previous.projectAnnotations;
@@ -467,11 +468,11 @@ export function applyWorkspaceProject(app, project){
       if(previous.navEntries!==null)app.navigation.entries=previous.navEntries;
       if(previous.navIndex!==null)app.navigation.index=previous.navIndex;
       if(previous.navBookmarks!==null)app.navigation.bookmarks=previous.navBookmarks;
-      try{ if(typeof app.navigation.snapshot==='function')app.navigation.onChange?.(app.navigation.snapshot()); }catch{ /* best-effort */ }
+      try{ if(typeof app.navigation.snapshot==='function')app.navigation.onChange?.(app.navigation.snapshot()); }catch { recordFallback('workspace:catch_L470'); }
     }
-    if(previous.bookmarks!==null&&typeof app.bookmarks?.restore==='function'){ try{ app.bookmarks.restore(previous.bookmarks); }catch{ /* best-effort */ } }
+    if(previous.bookmarks!==null&&typeof app.bookmarks?.restore==='function'){ try{ app.bookmarks.restore(previous.bookmarks); }catch { recordFallback('workspace:catch_L472'); } }
     if(app?.prefs){ app.prefs.lang=previous.lang; app.prefs.explain=previous.explain; app.prefs.textSize=previous.textSize; }
-    if(previous.currentFunction!=null&&app?.store?.set){ try{ app.store.set({ currentAddress: previous.currentFunction }); }catch{ /* best-effort */ } }
+    if(previous.currentFunction!=null&&app?.store?.set){ try{ app.store.set({ currentAddress: previous.currentFunction }); }catch { recordFallback('workspace:catch_L474'); } }
     // Undo session records this call published before the failure (memory only;
     // `register` never durably persists, so no queued delete is needed).
     // Pre-existing sessions with colliding IDs are restored rather than deleted.
@@ -482,7 +483,7 @@ export function applyWorkspaceProject(app, project){
       }
     }
     // Re-persist the restored note state so durable storage matches memory.
-    try{ notes.save({ replace: true }); }catch{ /* the rethrow still signals the failed import */ }
+    try{ notes.save({ replace: true }); }catch { recordFallback('workspace:catch_L485'); }
   };
 
   try {
@@ -597,7 +598,7 @@ export function applyWorkspaceProject(app, project){
     throw error;
   }
   if (app.symbols) {
-    try { if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { bulk: true } })); } catch { /* ignore */ }
+    try { if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { bulk: true } })); } catch { recordFallback('workspace:catch_L600'); }
   }
   return true;
 }
@@ -673,7 +674,7 @@ export class ProductWorkspace{
       }
     }
     const previous=this.baseline;this.bindingRevision++;this.baselineSequence++;this.lastAutosaveError=null;this.project=null;if(this.app)this.app.project=null;this.baseline=null;this.diffState=null;
-    try{this._busyAbortController?.abort('workspace-reset');}catch{/* best-effort */}
+    try{this._busyAbortController?.abort('workspace-reset');}catch { recordFallback('workspace:catch_L676'); }
     this._busyAbortController=null;this.busy=null;this._busyKey=null;this._busyJoin=null;
     if(previous?.ownedBackend)previous.backend?.dispose?.();
   }
@@ -714,7 +715,7 @@ export class ProductWorkspace{
     const saved=await this._loadLocal(nextIdentity);
     if(isSuperseded()){if(sequence===this.bindSequence){this._resetBoundState({flushPending:false});this.identity=null;}return null;}
     this.identity=nextIdentity;
-    if(saved){const ok=sameProjectIdentity(saved,this.identity);if(ok.ok){try{applyWorkspaceProject(this.app,saved);this.project=saved;this.app.project=saved;}catch{/* local restore is best effort */}}}
+    if(saved){const ok=sameProjectIdentity(saved,this.identity);if(ok.ok){try{applyWorkspaceProject(this.app,saved);this.project=saved;this.app.project=saved;}catch { recordFallback('workspace:catch_L717'); }}}
     if(!this.project)this.project=snapshotWorkspace(this.app,this.identity);
     this.app.project=this.project;
     return this.project;
@@ -862,7 +863,7 @@ export class ProductWorkspace{
           const rec=await this.idb.loadProject(key);
           const raw=typeof rec==='string'?rec:rec?.payload;
           if(raw)return parseHexProject(raw);
-        }catch{/* best-effort fallback */}
+        }catch { recordFallback('workspace:catch_L865'); }
       }
     }
     if(!this.storage)return null;
@@ -870,7 +871,7 @@ export class ProductWorkspace{
       try{
         const raw=this.storage.getItem(key);
         if(raw)return parseHexProject(raw);
-      }catch{/* best-effort fallback */}
+      }catch { recordFallback('workspace:catch_L873'); }
     }
     return null;
   }
@@ -904,7 +905,7 @@ export class ProductWorkspace{
       this.baseline={file,backend:other,ownedBackend,info,sliceIndex,slice,architecture:arch,hash,symbols,functions,complete:functions.complete===true};
       if(previous?.ownedBackend&&previous.backend!==other)previous.backend?.dispose?.();
       this.diffState=null;
-      try{this._busyAbortController?.abort('baseline-replaced');}catch{/* best-effort */}
+      try{this._busyAbortController?.abort('baseline-replaced');}catch { recordFallback('workspace:catch_L907'); }
       this._busyAbortController=null;this.busy=null;this._busyKey=null;this._busyJoin=null;
       return this.baseline;
     }catch(error){disposeOwned();throw error;}

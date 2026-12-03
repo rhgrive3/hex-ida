@@ -66,6 +66,37 @@ function fullTypeName(row) {
   return [row?.namespace, row?.name].filter(part => part != null && part !== '').join('.') || null;
 }
 
+const NESTED_ENCLOSING_CACHE = new WeakMap();
+function enclosingRidForTypeDef(type, context) {
+  if (typeof type?.enclosingTypeToken === 'string' && /^0x02[0-9a-f]{6}$/i.test(type.enclosingTypeToken)) {
+    return Number.parseInt(type.enclosingTypeToken.slice(4), 16);
+  }
+  if (Array.isArray(context.nestedClasses) && context.nestedClasses.length > 0) {
+    let map = NESTED_ENCLOSING_CACHE.get(context.nestedClasses);
+    if (map === undefined) {
+      map = new Map();
+      for (const row of context.nestedClasses) {
+        if (!map.has(row.nested)) map.set(row.nested, row.enclosing);
+      }
+      NESTED_ENCLOSING_CACHE.set(context.nestedClasses, map);
+    }
+    return map.get(type.rid) ?? null;
+  }
+  return null;
+}
+
+function typeDefFullName(type, context, seen = new Set()) {
+  if (!type || seen.has(type.rid)) return null;
+  seen.add(type.rid);
+  const enclosingRid = enclosingRidForTypeDef(type, context);
+  if (enclosingRid != null) {
+    const enclosing = context.types?.[enclosingRid - 1];
+    const enclosingName = enclosing ? typeDefFullName(enclosing, context, seen) : null;
+    return enclosingName == null ? null : `${enclosingName}+${type.name}`;
+  }
+  return fullTypeName(type);
+}
+
 function typeRefFullName(type, context, seen = new Set()) {
   if (type.table !== 0x01 || seen.has(type.rid)) return null;
   seen.add(type.rid);
@@ -147,7 +178,7 @@ function enumBySerializedName(serializedName, context, cache) {
     return coreEnum;
   }
   if (assemblyName != null && assemblyName !== context.assembly?.name) fail('cil-customattribute-value-invalid');
-  const matches = context.types.filter(type => fullTypeName(type) === name);
+  const matches = context.types.filter(type => typeDefFullName(type, context) === name);
   if (matches.length !== 1) fail('cil-customattribute-value-invalid');
   try { return enumUnderlyingForTypeDef({ table:0x02, rid:matches[0].rid, row:matches[0] }, context, cache); }
   catch { fail('cil-customattribute-value-invalid'); }

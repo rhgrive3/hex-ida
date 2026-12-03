@@ -1,3 +1,4 @@
+import { recordFallback } from '../../core/wasm-telemetry.js';
 import { DEV_WORKER_FAILURE } from '../../ai/dev/workers/contracts.js';
 import { createTabNode, TAB_NODE_ROLE } from './frame-mesh/tab-node.js';
 import { SingleConversationWorkerCoordinator } from './single-tab/single-conversation-worker-coordinator.js';
@@ -57,10 +58,10 @@ export async function startParentDevWorkerRuntime(options = {}) {
       close(){poolCompletionBridge.close();taskGraphHost.close();workerPool.close();coordinator.close();},
     });
   } catch(error) {
-    if (ownsTaskGraphHost && taskGraphHost) try { taskGraphHost.close(); } catch {}
-    if (poolCompletionBridge) try { poolCompletionBridge.close(); } catch {}
-    if (ownsWorkerPool && workerPool) try { workerPool.close(); } catch {}
-    if (coordinator) try { coordinator.close(); } catch {}
+    if (ownsTaskGraphHost && taskGraphHost) try { taskGraphHost.close(); } catch { recordFallback('parent-worker-runtime:catch_L60'); }
+    if (poolCompletionBridge) try { poolCompletionBridge.close(); } catch { recordFallback('parent-worker-runtime:catch_L61'); }
+    if (ownsWorkerPool && workerPool) try { workerPool.close(); } catch { recordFallback('parent-worker-runtime:catch_L62'); }
+    if (coordinator) try { coordinator.close(); } catch { recordFallback('parent-worker-runtime:catch_L63'); }
     return disabledRuntime({node,error,readIdentity});
   }
 }

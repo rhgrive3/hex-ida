@@ -5,6 +5,7 @@
  * is built lazily only for a quota-merged shortlist, leaving turn resources for
  * later LLM refinement and deterministic verification.
  */
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { compileGoal } from '../goalc.js';
 import { matchField } from '../goals.js';
 import { FACT } from '../semantic.js';
@@ -365,7 +366,7 @@ function budgetState(opts) {
     else {
       try { Reflect.apply(external.addEventListener, external.source, ['abort', b.externalAbort, { once:true }]); }
       catch {
-        try { Reflect.apply(external.removeEventListener, external.source, ['abort', b.externalAbort]); } catch {}
+        try { Reflect.apply(external.removeEventListener, external.source, ['abort', b.externalAbort]); } catch { recordFallback('planner:catch_L368'); }
         throw new TypeError('query-planner-signal-invalid');
       }
     }
@@ -376,7 +377,7 @@ function budgetState(opts) {
 function disposeBudget(b) {
   if (b.timeout) clearTimeout(b.timeout);
   if (b.externalSignal && b.externalAbort) {
-    try { Reflect.apply(b.externalSignal.removeEventListener, b.externalSignal.source, ['abort', b.externalAbort]); } catch {}
+    try { Reflect.apply(b.externalSignal.removeEventListener, b.externalSignal.source, ['abort', b.externalAbort]); } catch { recordFallback('planner:catch_L379'); }
   }
 }
 function timedOut(b) { return b.signal.aborted && String(b.signal.reason || '') === 'timeout' || Date.now() - b.started >= b.timeoutMs; }
@@ -426,9 +427,9 @@ function consumeExternalCost(result, b) {
 function candidateAnalysisErrorCode(error) {
   let code = null;
   let message = null;
-  try { code = error?.code; } catch {}
+  try { code = error?.code; } catch { recordFallback('planner:catch_L429'); }
   if (typeof code === 'string' && code) return code;
-  try { message = error?.message; } catch {}
+  try { message = error?.message; } catch { recordFallback('planner:catch_L431'); }
   return typeof message === 'string' && message ? message : 'candidate-analysis-error';
 }
 function recordCandidateAnalysisFailure(b, address, code) {

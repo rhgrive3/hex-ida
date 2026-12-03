@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import {
   EMBED_PROTOCOL,
   EMBED_PROTOCOL_VERSION,
@@ -253,14 +254,14 @@ export function createChatGPTIframeHost(options = {}) {
     errorMessage.textContent = failure.message;
     errorBox.hidden = false;
     if (!desiredVisible) launcher.hidden = false;
-    try { onFailure?.(Object.freeze({ ...failure, generation: failedGeneration })); } catch {}
+    try { onFailure?.(Object.freeze({ ...failure, generation: failedGeneration })); } catch { recordFallback('chatgpt-iframe-host:catch_L256'); }
   }
 
   function cleanupGeneration(current) {
     if (!current) return;
     if (activeGeneration === current) activeGeneration = null;
-    try { current.controller?.abort('iframe-generation-ended'); } catch {}
-    try { current.cleanup?.(); } catch {}
+    try { current.controller?.abort('iframe-generation-ended'); } catch { recordFallback('chatgpt-iframe-host:catch_L262'); }
+    try { current.cleanup?.(); } catch { recordFallback('chatgpt-iframe-host:catch_L263'); }
     safeClose(current.parentPort);
     if (!current.transferred) safeClose(current.childPort);
   }
@@ -288,9 +289,9 @@ function safeErrorMessage(error) {
   const message = error?.message;
   return typeof message === 'string' && message.trim() ? message.slice(0, 240) : 'Hex could not start.';
 }
-function safeClose(port) { try { port?.close?.(); } catch {} }
-function safeRemove(node) { try { node?.remove?.(); } catch {} }
-function safeFocus(target) { try { target?.focus?.(); } catch {} }
+function safeClose(port) { try { port?.close?.(); } catch { recordFallback('chatgpt-iframe-host:catch_L291'); } }
+function safeRemove(node) { try { node?.remove?.(); } catch { recordFallback('chatgpt-iframe-host:catch_L292'); } }
+function safeFocus(target) { try { target?.focus?.(); } catch { recordFallback('chatgpt-iframe-host:catch_L293'); } }
 function safeActiveElement(documentRef) { try { return documentRef.activeElement || null; } catch { return null; } }
 function isConnectedToDocument(documentRef, node) {
   try {

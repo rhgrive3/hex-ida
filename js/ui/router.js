@@ -1,5 +1,6 @@
 /* Browser-backed navigation for canonical product screens. */
 
+import { recordFallback } from '../core/wasm-telemetry.js';
 function normalize(path) {
   let value = String(path || '/investigate').trim();
   if (value.startsWith('#')) value = value.slice(1);
@@ -71,7 +72,7 @@ export function routeHistoryUrl(path, locationRef = globalThis.location) {
   try {
     const href = String(locationRef?.href || '');
     if (href) return `${href.split('#')[0]}#${route}`;
-  } catch {}
+  } catch { recordFallback('router:catch_L74'); }
   return '#' + route;
 }
 
@@ -121,7 +122,7 @@ export class ProductRouter {
       }
       try {
         history.replaceState({ hexUi: true, key: ++this.serial, depth: this.depth, viewState: null }, '', routeHistoryUrl(path, window.location));
-      } catch { /* best effort */ }
+      } catch { recordFallback('router:catch_L124'); }
     };
     this.onPop = () => {
       const path = this.locationPath();
@@ -206,7 +207,7 @@ export class ProductRouter {
     const path = this.locationPath();
     const raw = history.state;
     const state = raw && ownedState(raw) ? raw : null;
-    if (!state) { this.depth = 0; this.maxDepth = 0; try { history.replaceState({ hexUi: true, key: ++this.serial, depth: 0, viewState: null }, '', routeHistoryUrl(path, window.location)); } catch { /* Safari private mode / srcdoc */ } }
+    if (!state) { this.depth = 0; this.maxDepth = 0; try { history.replaceState({ hexUi: true, key: ++this.serial, depth: 0, viewState: null }, '', routeHistoryUrl(path, window.location)); } catch { recordFallback('router:catch_L209'); } }
     else { this.serial = Math.max(this.serial, Number(state.key) || 0); this.depth = state.depth; this.maxDepth = Math.max(this.maxDepth, state.depth); }
     this._render(path, { replace: true, historyNavigation: true });
   }
@@ -225,7 +226,7 @@ export class ProductRouter {
     const current = history.state && history.state.hexUi ? history.state : { hexUi: true, key: ++this.serial, depth: this.depth };
     let viewState;
     try { viewState = this.view.getState(); } catch (error) { this._handleError(error, { phase: 'capture', current: this.current }); return; }
-    try { history.replaceState({ ...current, depth: this.depth, viewState }, '', window.location.href); } catch { /* Safari private mode */ }
+    try { history.replaceState({ ...current, depth: this.depth, viewState }, '', window.location.href); } catch { recordFallback('router:catch_L228'); }
   }
 
   navigate(rawPath, { replace = false, forcePush = false } = {}) {
@@ -270,7 +271,7 @@ export class ProductRouter {
   canForward() { return this.depth < this.maxDepth; }
 
   disposeView(view = this.view) { if (view && typeof view.dispose === 'function') { try { view.dispose(); } catch (error) { this._handleError(error, { phase: 'dispose' }); } } if (view === this.view) this.view = null; }
-  _handleError(error, meta = {}) { try { this.onError(error, meta); } catch { /* error boundary must not throw into navigation */ } }
+  _handleError(error, meta = {}) { try { this.onError(error, meta); } catch { recordFallback('router:catch_L273'); } }
 
   _render(rawPath, meta = {}) {
     const requestedPath = normalize(rawPath);
@@ -281,7 +282,7 @@ export class ProductRouter {
       fullPath = this.defaultPath;
       if (!resolved) { const error = new Error('No route for ' + requestedPath); this._handleError(error, { phase: 'match', requestedPath }); throw error; }
       const state = history.state?.hexUi ? { ...history.state, depth: this.depth } : { hexUi: true, key: ++this.serial, depth: this.depth, viewState: null };
-      try { history.replaceState(state, '', routeHistoryUrl(fullPath, window.location)); } catch { /* URL correction is best effort */ }
+      try { history.replaceState(state, '', routeHistoryUrl(fullPath, window.location)); } catch { recordFallback('router:catch_L284'); }
     }
 
     const nextCurrent = { ...resolved, fullPath, query: queryOf(fullPath) };

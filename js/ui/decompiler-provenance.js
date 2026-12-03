@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { validateRenderProvenance, renderRecordWitnesses } from '../decompiler/phase8/render-provenance.js';
 import { addrHex, parseAddress } from '../format.js';
 import { decompiledText } from '../decompile.js';
@@ -23,14 +24,25 @@ function safeBigInt(value) {
  * Display-only C highlighting. Each token is a child span of its line, so the
  * line's text (what Copy and the provenance map see) stays byte-identical.
  */
-const C_TOKEN = /(\/\*.*?\*\/|\/\/.*$)|("(?:\\.|[^"\\])*")|(^\s*#(?:include|define|ifdef|ifndef|if|elif|else|endif|pragma)\b)|(\b0x[0-9a-fA-F]+\b|\b\d+\b)|\b(if|else|while|for|do|return|break|continue|switch|case|default|goto|typedef|struct|union|enum|sizeof|const|static|extern)\b|\b(void|bool|char|short|int|long|float|double|unsigned|signed|size_t|uintptr_t|intptr_t|u?int(?:8|16|32|64|128)(?:_t)?)\b|\b(__hex_(?:state|nzcv|stack_frame)\w*)\b|\b([A-Za-z_]\w*)(?=\s*\()|\b([A-Za-z_]\w*)\b/g;
+const C_TOKEN = /(\/\*[\s\S]*?(?:\*\/|$)|\/\/.*$)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(^\s*#(?:include|define|ifdef|ifndef|if|elif|else|endif|pragma)\b)|(\b0[xX][0-9a-fA-F]+(?:[uUlL]{1,3})?\b|\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:[fFlLuU]{1,3})?\b)|\b(if|else|while|for|do|return|break|continue|switch|case|default|goto|typedef|struct|union|enum|sizeof|const|static|extern)\b|\b(void|bool|char|short|int|long|float|double|unsigned|signed|size_t|uintptr_t|intptr_t|u?int(?:8|16|32|64|128)(?:_t)?)\b|\b(__hex_(?:state|nzcv|stack_frame)\w*)\b|\b([A-Za-z_]\w*)(?=\s*\()|\b([A-Za-z_]\w*)\b/g;
 const C_TOKEN_CLASS = ['tok-cmt', 'tok-str', 'tok-pp', 'tok-num', 'tok-kw', 'tok-type', 'tok-internal', 'tok-fn', 'tok-id'];
 const CMT_ADDR_RE = /^(\/\*\s*(?:block|entry|case)\s+)(0x[0-9a-fA-F]+)(\s*\*\/)$/;
 
-export function appendHighlighted(row, content, { isSig = false, resolveCallee = null, onOpenCallee = null, onOpenAddress = null, onBookmarkAddress = null, text = null } = {}) {
+export function appendHighlighted(row, content, { isSig = false, resolveCallee = null, onOpenCallee = null, onOpenAddress = null, onBookmarkAddress = null, text = null, commentState = null } = {}) {
   const txt = typeof text === 'function' ? text : ((_ja, en) => en);
   let last = 0;
-  C_TOKEN.lastIndex = 0;
+  if (commentState?.inBlockComment) {
+    const closeIdx = content.indexOf('*/');
+    if (closeIdx < 0) {
+      if (content.length > 0) row.append(h('span', 'tok-cmt', content));
+      return;
+    }
+    const end = closeIdx + 2;
+    row.append(h('span', 'tok-cmt', content.slice(0, end)));
+    commentState.inBlockComment = false;
+    last = end;
+  }
+  C_TOKEN.lastIndex = last;
   for (let match = C_TOKEN.exec(content); match; match = C_TOKEN.exec(content)) {
     if (!match[0]) { C_TOKEN.lastIndex++; continue; }
     if (match.index > last) row.append(h('span', null, content.slice(last, match.index)));
@@ -102,6 +114,9 @@ export function appendHighlighted(row, content, { isSig = false, resolveCallee =
         last = match.index + tokenText.length;
         continue;
       }
+    }
+    if (cls === 'tok-cmt' && commentState && tokenText.startsWith('/*') && !tokenText.endsWith('*/')) {
+      commentState.inBlockComment = true;
     }
     const span = h('span', cls, tokenText);
     if (cls === 'tok-id' || cls === 'tok-internal' || cls === 'tok-fn') {
@@ -211,10 +226,26 @@ export function attachTokenHighlight(codeEl, { onHighlightChange } = {}) {
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('keydown', onKeyDown);
   }
+  const refresh = () => {
+    tokenIndex = null;
+    if (activeToken == null) return;
+    const prevCurrent = (activeIdx >= 0 && activeIdx < activeNodes.length) ? activeNodes[activeIdx] : null;
+    const matches = ensureIndex().get(activeToken) || [];
+    for (const node of matches) node.classList.add('tok-hit');
+    activeNodes = matches;
+    if (!matches.length) {
+      activeIdx = -1;
+    } else {
+      const keptIdx = prevCurrent ? matches.indexOf(prevCurrent) : -1;
+      setCurrent(keptIdx >= 0 ? keptIdx : 0, false);
+    }
+    emit();
+  };
   return {
     clear: () => clear(),
     next,
     prev,
+    refresh,
     destroy: () => {
       clear({ silent: true });
       tokenIndex = null;
@@ -239,25 +270,28 @@ function scanBracesOutsideStrings(line, inBlockComment) {
   let delta = 0;
   let inStr = null;
   let blockComment = inBlockComment;
+  let code = '';
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     const next = line[i + 1];
     if (blockComment) {
-      if (ch === '*' && next === '/') { blockComment = false; i++; }
+      if (ch === '*' && next === '/') { blockComment = false; code += ' '; i++; }
       continue;
     }
     if (inStr) {
-      if (ch === '\\') { i++; continue; }
+      code += ch;
+      if (ch === '\\' && i + 1 < line.length) { code += line[++i]; continue; }
       if (ch === inStr) inStr = null;
       continue;
     }
-    if (ch === '/' && next === '*') { blockComment = true; i++; continue; }
+    if (ch === '/' && next === '*') { blockComment = true; code += ' '; i++; continue; }
     if (ch === '/' && next === '/') break;
-    if (ch === '"' || ch === "'") { inStr = ch; continue; }
+    if (ch === '"' || ch === "'") { inStr = ch; code += ch; continue; }
     if (ch === '{') delta++;
     else if (ch === '}') delta--;
+    code += ch;
   }
-  return { delta, inBlockComment: blockComment };
+  return { delta, inBlockComment: blockComment, code: code.trim() };
 }
 
 function isStaticInlineHelperLine(trimmed) {
@@ -307,35 +341,25 @@ export function findSignatureLineIndex(rawLines) {
       inDefineCont = trimmed.endsWith('\\');
       continue;
     }
-    if (inBlockComment) {
-      if (trimmed.includes('*/')) inBlockComment = false;
-      continue;
-    }
-    if (!trimmed) continue;
+    const scanned = scanBracesOutsideStrings(raw, inBlockComment);
+    inBlockComment = scanned.inBlockComment;
     if (braceDepth > 0) {
-      const scanned = scanBracesOutsideStrings(raw, false);
       braceDepth = Math.max(0, braceDepth + scanned.delta);
-      inBlockComment = scanned.inBlockComment;
       continue;
     }
-    if (trimmed.startsWith('/*')) {
-      if (!trimmed.includes('*/')) inBlockComment = true;
+    const code = scanned.code;
+    if (!code) continue;
+    if (code.startsWith('#')) {
+      if (/^#define\b/.test(code) && trimmed.endsWith('\\')) inDefineCont = true;
       continue;
     }
-    if (trimmed.startsWith('//')) continue;
-    if (trimmed.startsWith('#')) {
-      if (/^#define\b/.test(trimmed) && trimmed.endsWith('\\')) inDefineCont = true;
-      continue;
-    }
-    if (isStaticInlineHelperLine(trimmed)) continue;
-    if (isTypeBlockStart(trimmed)) {
-      const scanned = scanBracesOutsideStrings(raw, false);
+    if (isStaticInlineHelperLine(code)) continue;
+    if (isTypeBlockStart(code)) {
       braceDepth = Math.max(0, scanned.delta);
-      inBlockComment = scanned.inBlockComment;
       continue;
     }
-    if (/^(?:typedef|static|extern)\b/.test(trimmed) && /;\s*$/.test(trimmed)) continue;
-    if (/;\s*$/.test(trimmed) && !trimmed.includes('{') && !trimmed.includes('}')) continue;
+    if (/^(?:typedef|static|extern)\b/.test(code) && /;\s*$/.test(code)) continue;
+    if (/;\s*$/.test(code) && !code.includes('{') && !code.includes('}')) continue;
     return i;
   }
   return -1;
@@ -363,36 +387,40 @@ export function preludeLength(lines) {
       count++;
       continue;
     }
-    if (inBlockComment) {
-      if (trimmed.includes('*/')) inBlockComment = false;
-      count++;
-      continue;
-    }
+    const startedInComment = inBlockComment;
+    const scanned = scanBracesOutsideStrings(raw, inBlockComment);
+    inBlockComment = scanned.inBlockComment;
     if (braceDepth > 0) {
-      const scanned = scanBracesOutsideStrings(raw, false);
       braceDepth = Math.max(0, braceDepth + scanned.delta);
-      inBlockComment = scanned.inBlockComment;
       count++;
       continue;
     }
-    if (trimmed.startsWith('/*')) {
-      if (!trimmed.includes('*/')) inBlockComment = true;
+    const code = scanned.code;
+    if (!code) {
+      if (startedInComment || trimmed !== '' || hasSigAhead) {
+        count++;
+        continue;
+      }
+      // Leading/interior blank line without a signature ahead: include if followed by prelude lines.
+      let look = count + 1;
+      while (look < limit && lineTextOf(lines[look]).trim() === '') look++;
+      if (look < limit && isPreludeLine(lines[look], false)) {
+        count++;
+        continue;
+      }
+      break;
+    }
+    if (code.startsWith('#')) {
+      if (/^#define\b/.test(code) && trimmed.endsWith('\\')) inDefineCont = true;
       count++;
       continue;
     }
-    if (trimmed.startsWith('#')) {
-      if (/^#define\b/.test(trimmed) && trimmed.endsWith('\\')) inDefineCont = true;
-      count++;
-      continue;
-    }
-    if (isTypeBlockStart(trimmed)) {
-      const scanned = scanBracesOutsideStrings(raw, false);
+    if (isTypeBlockStart(code)) {
       braceDepth = Math.max(0, scanned.delta);
-      inBlockComment = scanned.inBlockComment;
       count++;
       continue;
     }
-    if (!isPreludeLine(line, hasSigAhead)) break;
+    if (!isPreludeLine(code, hasSigAhead)) break;
     count++;
   }
   return count;
@@ -578,6 +606,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   input.setAttribute('aria-label', text('命令アドレスから疑似Cの行を探す', 'Find the pseudocode line for an instruction address'));
   input.classList.add('ui-addr-lookup');
   const rows = [];
+  const rowsByOrig = new Map();
   let action = 0;
   let renderSeq = 0;
   let activeOrigIndices = null;
@@ -645,11 +674,12 @@ export function createDecompilerProvenanceView(query, options = {}) {
     history.replaceChildren();
     setToolbarAddresses([], null);
     const active = new Set(outcome.entities.map(entity => entity.lineIndex));
-    for (let index = 0; index < rows.length; index++) {
-      const row = rows[index];
-      if (!row) continue;
-      row.classList.toggle('selected', active.has(index));
-      row.setAttribute('aria-current', active.has(index) ? 'true' : 'false');
+    for (const [origKey, group] of rowsByOrig) {
+      const on = active.has(origKey);
+      for (const row of group) {
+        row.classList.toggle('selected', on);
+        row.setAttribute('aria-current', on ? 'true' : 'false');
+      }
     }
     if (outcome.state !== 'ready') {
       status.textContent = reasonText(outcome.reason);
@@ -712,7 +742,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     status.textContent = `${outcome.entities.length} ` + text('行が対応しています。', 'matching lines.');
     const addresses = [...new Set(outcome.entities.flatMap(entity => entity.origins.addresses).map(String))];
     currentSelectedAddr = addresses.length ? safeBigInt(addresses[0]) : null;
-    if (currentSelectedAddr != null) { try { options.onSelectAddress?.(currentSelectedAddr); } catch { /* observer only */ } }
+    if (currentSelectedAddr != null) { try { options.onSelectAddress?.(currentSelectedAddr); } catch { recordFallback('decompiler-provenance:catch_L715'); } }
     setToolbarAddresses(addresses, async (value) => {
       const serial = ++action;
       const addrBig = safeBigInt(value);
@@ -780,10 +810,14 @@ export function createDecompilerProvenanceView(query, options = {}) {
   const sourcePrelude = sourceLines ? preludeLength(sourceLines) : 0;
   const sourceAddrsOf = (idx) => {
     const line = sourceLines?.[idx];
-    if (!line || idx < sourcePrelude || line.kind === 'sig' || line.kind === 'decl' || line.kind === 'blank') return [];
+    if (!line || typeof line !== 'object' || idx < sourcePrelude || line.kind === 'sig' || line.kind === 'decl' || line.kind === 'blank') return [];
     const raw = line?.source?.addresses?.length ? line.source.addresses : (line?.addr != null ? [line.addr] : []);
     const out = [];
-    for (const value of raw) { try { out.push(BigInt(value)); } catch { /* skip */ } }
+    for (const value of raw) {
+      if (value === null || value === undefined) continue;
+      if (typeof value === 'string' && value.trim() === '') continue;
+      try { out.push(BigInt(value)); } catch { recordFallback('decompiler-provenance:catch_L786'); }
+    }
     return out;
   };
   const sourceMap = !navigation.available && Array.isArray(sourceLines) && sourceLines.some((_line, i) => sourceAddrsOf(i).length > 0);
@@ -794,13 +828,16 @@ export function createDecompilerProvenanceView(query, options = {}) {
     history.replaceChildren();
     setToolbarAddresses([], null);
     const addrs = sourceAddrsOf(idx);
-    for (let index = 0; index < rows.length; index++) {
-      rows[index]?.classList.toggle('selected', index === idx);
-      rows[index]?.setAttribute('aria-current', index === idx ? 'true' : 'false');
+    for (const [origKey, group] of rowsByOrig) {
+      const on = origKey === idx;
+      for (const row of group) {
+        row.classList.toggle('selected', on);
+        row.setAttribute('aria-current', on ? 'true' : 'false');
+      }
     }
     if (!addrs.length) return;
     currentSelectedAddr = addrs[0];
-    try { options.onSelectAddress?.(currentSelectedAddr); } catch { /* observer only */ }
+    try { options.onSelectAddress?.(currentSelectedAddr); } catch { recordFallback('decompiler-provenance:catch_L803'); }
     setToolbarAddresses(addrs, (value) => {
       if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate?.(value);
     });
@@ -899,8 +936,12 @@ export function createDecompilerProvenanceView(query, options = {}) {
     const style = viewMenuPanel.style;
     if (!style) return;
     style.maxHeight = '';
+    style.left = '';
+    style.right = '';
+    style.maxWidth = '';
     viewMenuPanel.classList?.remove?.('opens-up');
     const viewportHeight = window.visualViewport?.height || window.innerHeight || 0;
+    const viewportWidth = window.visualViewport?.width || window.innerWidth || 0;
     if (!(viewportHeight > 0)) return;
     const anchor = viewMenuButton.getBoundingClientRect();
     const margin = 8;
@@ -911,6 +952,22 @@ export function createDecompilerProvenanceView(query, options = {}) {
     viewMenuPanel.classList?.toggle?.('opens-up', up);
     const room = Math.max(120, Math.floor(up ? above : below));
     if (needed > room) style.maxHeight = room + 'px';
+    if (viewportWidth > margin * 2 && typeof viewMenuPanel.getBoundingClientRect === 'function') {
+      const maxAllowedWidth = Math.max(160, Math.floor(viewportWidth - margin * 2));
+      let panelRect = viewMenuPanel.getBoundingClientRect();
+      if (panelRect.width > maxAllowedWidth) {
+        style.maxWidth = maxAllowedWidth + 'px';
+        panelRect = viewMenuPanel.getBoundingClientRect();
+      }
+      if (panelRect.left < margin || panelRect.right > viewportWidth - margin) {
+        const clampedViewportLeft = Math.max(
+          margin,
+          Math.min(panelRect.left, viewportWidth - margin - panelRect.width),
+        );
+        style.right = 'auto';
+        style.left = Math.round(clampedViewportLeft - anchor.left) + 'px';
+      }
+    }
   };
   const setViewMenuOpen = (open) => {
     viewMenuPanel.hidden = !open;
@@ -964,18 +1021,25 @@ export function createDecompilerProvenanceView(query, options = {}) {
   let setStringAtImpl = null;
   let destroyed = false;
   const rawLines = query?.value?.lines;
+  const normalizedRawLines = Array.isArray(rawLines)
+    ? rawLines.map((line, origIdx) => {
+      if (typeof line === 'string') return { kind: 'stmt', indent: 0, text: line, row: null, addr: null, note: null, _origIdx: origIdx };
+      if (!line || typeof line !== 'object') return { kind: 'blank', indent: 0, text: '', row: null, addr: null, note: null, _origIdx: origIdx };
+      return { ...line, text: line.text == null ? '' : String(line.text), _origIdx: origIdx };
+    })
+    : null;
   const compilableText = (typeof query?.value?.pseudocode === 'string' && query.value.pseudocode)
     || (typeof query?.value?.text === 'string' && query.value.text)
-    || (Array.isArray(rawLines)
-      ? decompiledText(query.value)
+    || (normalizedRawLines
+      ? decompiledText({ ...query.value, lines: normalizedRawLines })
       : (() => {
         const val = query?.value;
         const c = typeof val === 'string' ? val : val?.code;
         return typeof c === 'string' ? c : decompiledText(c);
       })());
 
-  if (Array.isArray(rawLines)) {
-    const indexedRaw = rawLines.map((line, origIdx) => ({ ...line, _origIdx: origIdx }));
+  if (normalizedRawLines) {
+    const indexedRaw = normalizedRawLines;
     const cleanedResult = formatCleanViewLines(indexedRaw, {
       hideTypedefPrelude: false,
       elideDeadSpills: true,
@@ -1108,6 +1172,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       tokCount.title = '';
       code.replaceChildren();
       rows.length = 0;
+      rowsByOrig.clear();
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;
       const activePrelude = preludeLength(activeLines);
       syncPreludeUi(activePrelude);
@@ -1115,13 +1180,14 @@ export function createDecompilerProvenanceView(query, options = {}) {
       activeOrigIndices = new Set();
       const origToActivePos = new Map();
       for (let i = 0; i < activeLines.length; i++) {
-        const oi = Number.isInteger(activeLines[i]?._origIdx) ? activeLines[i]._origIdx : i;
+        const oi = Number.isInteger(activeLines[i]?._origIdx) ? activeLines[i]._origIdx : -1;
         if (oi >= 0) {
           activeOrigIndices.add(oi);
-          if (!origToActivePos.has(oi)) origToActivePos.set(oi, i);
+          origToActivePos.set(oi, i);
         }
       }
       let commentInserted = false;
+      const commentState = { inBlockComment: false };
       const INITIAL_SYNC_LINES = 160;
       const CHUNK_LINES = 240;
       const renderChunk = (startIdx, endIdx) => {
@@ -1130,9 +1196,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
           : null;
         const container = frag || code;
         for (let index = startIdx; index < endIdx; index++) {
-        const line = activeLines[index];
-        const origIdx = Number.isInteger(line._origIdx) ? line._origIdx : index;
-        const content = line.kind === 'blank' ? '' : '    '.repeat(Math.max(0, line.indent || 0)) + line.text;
+        const rawLine = activeLines[index];
+        const line = typeof rawLine === 'string'
+          ? { kind: 'stmt', indent: 0, text: rawLine, _origIdx: -1 }
+          : (rawLine && typeof rawLine === 'object' ? rawLine : { kind: 'blank', indent: 0, text: '', _origIdx: -1 });
+        const origIdx = Number.isInteger(line._origIdx) ? line._origIdx : -1;
+        const lineStr = line.text == null ? '' : String(line.text);
+        const content = line.kind === 'blank' ? '' : '    '.repeat(Math.max(0, line.indent || 0)) + lineStr;
         const rowClasses = ['ui-pseudocode-line'];
         if (index < activePrelude) rowClasses.push('prelude');
         const isSig = line.kind === 'sig';
@@ -1152,6 +1222,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         appendHighlighted(row, content, {
           isSig,
           text,
+          commentState,
           resolveCallee: options.resolveCallee || null,
           onOpenCallee: options.onOpenCallee || null,
           onOpenAddress: typeof options.onNavigate === 'function'
@@ -1197,11 +1268,15 @@ export function createDecompilerProvenanceView(query, options = {}) {
               if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectSource(origIdx); }
             });
           }
-          rows[origIdx] = row;
+          if (!rows[origIdx]) rows[origIdx] = row;
+          let group = rowsByOrig.get(origIdx);
+          if (!group) { group = []; rowsByOrig.set(origIdx, group); }
+          group.push(row);
         }
         container.append(row);
       }
         if (frag) code.append(frag);
+        tokenHighlight?.refresh?.();
       };
       let nextIdx = Math.min(activeLines.length, INITIAL_SYNC_LINES);
       renderChunk(0, nextIdx);
@@ -1230,6 +1305,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
       if (fnComment && !commentInserted) {
         code.prepend(makeCommentRow());
+        commentInserted = true;
       }
       tokenHighlight = options.signal?.aborted ? null : attachTokenHighlight(code, {
         onHighlightChange: ({ token, count, index }) => {

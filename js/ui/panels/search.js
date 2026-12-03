@@ -1,3 +1,4 @@
+import { recordFallback } from '../../core/wasm-telemetry.js';
 import { Sheet, el, button, list, tapRow, toast, alertDialog, userError } from '../../ui.js';
 import { addrText, parseAddress, parseHexPattern } from '../../format.js';
 import { numberPattern } from '../numeric-pattern.js';
@@ -69,7 +70,7 @@ function collectFunctions(app, seenClasses) {
         if (name) pushFn(name, fn.addr);
       }
     }
-  } catch { /* graceful fallback */ }
+  } catch { recordFallback('search:catch_L72'); }
 
   try {
     if (typeof app?.symbols?.symbolList === 'function') {
@@ -78,7 +79,7 @@ function collectFunctions(app, seenClasses) {
         if (sym?.name) pushFn(sym.name, sym.addr);
       }
     }
-  } catch { /* graceful fallback */ }
+  } catch { recordFallback('search:catch_L81'); }
 
   if (Array.isArray(app?.functions)) {
     for (const fn of app.functions) {
@@ -128,7 +129,7 @@ function syncAutoReportWasm(app) {
     } else if (report.wasmAnalysis && !app.v6Workbench?._wasmAnalysis && typeof app.v6Workbench?.ingestWasmAnalysis === 'function') {
       app.v6Workbench.ingestWasmAnalysis(report.wasmAnalysis);
     }
-  } catch { /* non-fatal */ }
+  } catch { recordFallback('search:catch_L131'); }
 }
 
 function collectClassesAndFields(app, inferredClasses) {
@@ -258,7 +259,7 @@ function collectClassesAndFields(app, inferredClasses) {
         pushClass(name, repAddr, sub);
       }
     }
-  } catch { /* graceful fallback */ }
+  } catch { recordFallback('search:catch_L261'); }
 
   // C++ classes inferred from qualified symbol names
   for (const [name, info] of inferredClasses.entries()) {

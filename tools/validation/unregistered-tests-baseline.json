@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "description": "WO-2 G-REGISTERED ratchet baseline. Stage C burns maxUnregistered down to 0.",
+  "maxUnregistered": 0,
+  "files": []
+}

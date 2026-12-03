@@ -1,0 +1,1072 @@
+{
+  "owner": "WO-2",
+  "tests": [
+    {
+      "path": "tests/audit-track-r2-04-ui-core.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/audit-track-r2-05-ui-panels.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/auth/browser-dom.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/auth/browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/auth/build-acceptance.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/auth/build-policy.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/auth/client.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/auth/deploy-assets-provenance.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/auth/deploy-entrypoint-provenance.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/auth/deploy-production.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/auth/issue-9237-storage-write-order.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/auth/issue-9273-filesystem-root-graph.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/auth/issue-9644-oauth-reclaim.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/auth/server.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/auth/token-canonical-encoding.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/auth/wave1-security-hardening.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/auth/worker-entry-harness.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/auth/worker-entry-routing.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/benchmark-baseline.mjs",
+      "runner": "node-script",
+      "lane": "nightly",
+      "needs": [
+        "fixtures:large"
+      ]
+    },
+    {
+      "path": "tests/ci/circleci-checkout.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/circleci-impact.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+        "owner": "WO-2",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/ci/final-head-admission-6570.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/final-head-admission-auto-reviewer-identity-6570.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/final-head-admission-default-base-selection.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/issue-8299-machine-effects-prerequisites.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/scpa-integration-ownership.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/freebuff-wrappers.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4107-il2cpp-v27-v29-v31-record-layout.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4137-sandbox-heap-range-parity.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4269-sandbox-concrete-input-strict.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4596-sandbox-watch-size.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4895-sandbox-object-size-cap.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5085-sandbox-host-status-id-collision.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5272-sandbox-strict-scalars.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5310-sandbox-resume-call-dedupe.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5318-sandbox-object-memory-bounds.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5679-sandbox-listbreakpoints-snapshot.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5817-ui-evidence-status-strict.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5838-sandbox-fault-code.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6299-sandbox-final-branch.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8629-sandbox-source-mode-boundary.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8668-sandbox-binary-transport-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9230-sync-generated-userscript-names.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9257-build-userscript-comments.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "exit=1",
+        "owner": "WO-2",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/issue-9278-freebuff-ancestor-symlink.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9281-freebuff-atomic-binary-publication.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9295-freebuff-wrapper-symlink.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9298-build-userscript-member-importscripts.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "not ok 1 - tests/issue-9298-build-userscript-member-importscripts.test.mjs",
+        "owner": "WO-2",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/issue-9304-freebuff-version-order.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9305-freebuff-home-link-publication.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9308-build-userscript-template-interpolation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "not ok 1 - tests/issue-9308-build-userscript-template-interpolation.test.mjs",
+        "owner": "WO-2",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/issue-9309-freebuff-repo-home-migration.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9311-userscript-publication-parent-symlink.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9327-userscript-publication-cleanup-lock.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9332-freebuff-postcommit-cleanup.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9342-build-userscript-regex-importscripts.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "not ok 1 - tests/issue-9342-build-userscript-regex-importscripts.test.mjs",
+        "owner": "WO-2",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/issue-9347-userscript-directory-swap.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9352-freebuff-stable-directory-handoff.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9390-freebuff-destination-inspection.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9419-freebuff-move-fallback.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9427-freebuff-source-provenance.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9452-freebuff-executable-mode-retry.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9455-freebuff-json-private-mode.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9481-migration-source-close-descriptor.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9502-freebuff-directory-source-identity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9503-userscript-wasm-source-provenance.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9517-userscript-stage-identity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9534-userscript-rollback-backup-identity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9550-freebuff-stable-directory-close.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9560-freebuff-shared-migration-source-identity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9569-userscript-build-bound-provenance.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "not ok 1 - tests/issue-9569-userscript-build-bound-provenance.test.mjs",
+        "owner": "WO-2",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/issue-9587-freebuff-source-byte-stability.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9597-freebuff-stage-binding.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9610-freebuff-backup-rollback-identity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9611-userscript-stage-byte-stability.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-freebuff-setup-fixes.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issues-9415-9417-userscript-publication.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/machine-effects/helpers/x86-browser-effects.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/migration-guardrails.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/module-boundaries-absolute-root.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/module-boundaries.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pass3-track-f-ui-platform.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/phase10/debugger/local-sandbox-resume-hooks-3393.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase10/issue-4477-local-sandbox-emulator-facet.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase10/regressions/issue-5310-sandbox-resume-call-dedupe.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase10/runtime/issue-8983-sandbox-memory-map-admission.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4137-sandbox-heap-range-parity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4598-userscript-provider-alias.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/pattern/issue-4491-conditional-layout.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/pattern/issue-5913-union-layout-span.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/rebuild/issue-4521-layout-validator-policy.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/userscript/issue-8773-parent-rpc-result-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-5102-ui-product-hardened-abort-listener-cleanup.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/migration/arm64-memory-consumers.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/migration/issue-3403-worker-payload-codec-strict.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/migration/issue-4213-cancellable-producer-abort-race.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/migration/issue-4567-analysis-cache-indexeddb-late-success.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/migration/issue-4567-indexeddb-late-success.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/migration/issue-4567-indexeddb-versionchange-reopen.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/migration/issue-4587-worker-payload-shared-references.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/migration/issue-4919-artifact-identity-string-only.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/migration/issue-4922-route-type.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/migration/issue-5420-reserved-creation-provenance.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/migration/issue-5439-canonical-slice-entity-case.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/migration/issue-8738-artifact-payload-materialization-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/migration/orchestration.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/migration/payload-codec.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase5/ownership/userscript-policy.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase5/vertical/backend-shadow-browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/phase6/abi/issue-5550-aggregate-layout-descriptor-equality.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/abi/issue-5599-aggregate-layout-canonical-immutability.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/abi/issue-5988-darwin-hfa-compact-stack-layout.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/browser/decode-worker.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/browser/wasm-decode.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/phase7/alias/issue-4187-browser-process-global.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/alias/region-debug-browser-environment.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/discovery/layout-v6.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/types/c3-layout-review-v6.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/types/issue-3469-3897-exact-structural-layout.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/aggregates/issue-5577-aggregate-layout-overlap.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase9/browser/analysis-cases.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase9/browser/closure-cases.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase9/browser/hardening-cases.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase9/browser/host-environment-review.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase9/browser/review-cases.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/plugin-sandbox-cancellation-20260830.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /controller\\.signal\\.aborted \\|\\| !sheet\\.root\\.isConnected/.",
+        "owner": "WO-2",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/project-migration-contract.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/reusable-release-validation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/sandbox-abort-signal.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/sandbox-control-values-5674.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/sandbox-opaque-output-budget-5493.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "# SyntaxError: Unexpected token 'export'",
+        "owner": "WO-2",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/sandbox-output-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/sandbox-private-control-boundary-5493.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/sandbox-public-control-forgery-5493.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/sandbox-rpc-key-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/scpa/x02-b06-browser-runtime-navigation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/integration-userscript-sync.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/stage2/local-sandbox-pause.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/test-il2cpp-ui-async-cancellation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui-arm64-negative-hex-display.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui-class-tree.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui-explorer-demangled-search.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui-resilience-errors-and-locks.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui-search-focus-layout.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/ui-wiring-completeness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui-xref-string-navigation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/ui/browser-back-wait.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/code-region-and-jump-latency.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/ui/explorer-query-regressions.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/integration-hardening.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-2519-product-evidence-consumer.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-2541-address-owned-analysis.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-2594-showdetail-variable-width.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-2596-range-copy-variable-width.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-4873-search-pagination.mjs",
+      "runner": "node-script",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/ui/issue-4878-field-access-pagination.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-4885-strings-pagination.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-4887-xrefs-pagination.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-5079-product-strings-pagination.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/ui/issue-5451-session-menu-aria-current.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-5508-verdict-badge.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-5511-numeric-pattern.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-5515-router-depth.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-5516-route-registry.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-bainary-L3-omnibox.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-bainary-L3-show-xrefs.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-bainary-L5-evidence-tab.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-bainary-L5-overview-status.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/prelude-fold.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/project-settings-import.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/userscript-decompress.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-deployment-identity.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-dev-worker-runtime.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-embed-bootstrap.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-embed-child.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-embed-mode-security.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-embed-protocol.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-embed-route.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-host.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-importscripts-literals.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-network.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-origin-policy.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-publication.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-release-version.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-routes.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-runtime-host-location.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-sandbox-browser-e2e.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/userscript-sandbox-storage.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-srcdoc-probe.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/userscript-version.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "AssertionError [ERR_ASSERTION]: userscript must contain a numeric 1.0.<source epoch> version",
+        "owner": "WO-2",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/userscript-worker-arraybuffer.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/v6-track10-ui-gate-e.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/validation/gen-facts.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/validation/no-silent-catch.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/validation/runtime-size-gate.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/validation/wo2-gates.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "not ok 1 - G-REGISTERED: passes on current repo and catches expired known-failing deadlines",
+        "owner": "WO-2",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/wasm-phase14-ida-layout-full-parity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wave5-ui-workbench-css.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    }
+  ]
+}

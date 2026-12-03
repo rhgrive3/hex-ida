@@ -237,10 +237,33 @@ function sanitizeLinesForAnalysis(lines) {
   return sanitized;
 }
 
+const SIMPLE_CAST_TYPE_RE = /^\s*(?:(?:const|volatile|struct|union|enum|unsigned|signed|long|short)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+\*+|\s*\*+\s*(?:const|volatile)?)*\s*$/;
+
+function hasIndirectCallInRhs(rhs) {
+  if (/\]\s*\(/.test(rhs)) return true;
+  for (let i = 0; i < rhs.length; i++) {
+    if (rhs[i] !== ')') continue;
+    let k = i + 1;
+    while (k < rhs.length && (rhs[k] === ' ' || rhs[k] === '\t')) k++;
+    if (k >= rhs.length || rhs[k] !== '(') continue;
+    let depth = 1;
+    let j = i - 1;
+    while (j >= 0 && depth > 0) {
+      if (rhs[j] === ')') depth++;
+      else if (rhs[j] === '(') depth--;
+      j--;
+    }
+    if (depth !== 0) return true;
+    const inner = rhs.slice(j + 2, i);
+    if (!SIMPLE_CAST_TYPE_RE.test(inner)) return true;
+  }
+  return false;
+}
+
 function isPureSpillRhs(rhs) {
   if (!rhs || !rhs.trim()) return false;
   if (CALL_IN_RHS_RE.test(rhs)) return false;
-  if (/\)\s*\(/.test(rhs)) return false;
+  if (hasIndirectCallInRhs(rhs)) return false;
   if (INC_DEC_RE.test(rhs)) return false;
   if (VOLATILE_RE.test(rhs)) return false;
   if (rhs.includes('=')) return false;
@@ -411,13 +434,13 @@ function preserveLabelBeforeClosingBrace(lines, usesLineObjects) {
     if (nextIdx < len && getLineText(lines[nextIdx]).trim() === '}') {
       if (!out) out = lines.slice(0, i + 1);
       const indent = typeof item?.indent === 'number' ? item.indent + 1 : 1;
-      out.push(usesLineObjects ? { kind: 'stmt', indent, text: ';', row: null, addr: null, note: null } : `${'  '.repeat(indent)};`);
+      out.push(usesLineObjects ? { kind: 'stmt', indent, text: ';', row: null, addr: null, note: null, _origIdx: -1 } : `${'  '.repeat(indent)};`);
     }
   }
   return out ?? lines;
 }
 
-export function elideDeadStackSpills(lines) {
+export function elideDeadStackSpills(lines, options = null) {
   if (!Array.isArray(lines) || lines.length === 0) {
     return {
       lines: [],
@@ -438,6 +461,8 @@ export function elideDeadStackSpills(lines) {
   const wasmRes = runCleanViewWasm(
     lines,
     HEX_CV_FLAG_ELIDE_DEAD_SPILLS | (usesLineObjects ? HEX_CV_FLAG_USES_LINE_OBJECTS : 0),
+    null,
+    options,
   );
   if (wasmRes !== null) {
     return {
@@ -478,7 +503,9 @@ export function elideDeadStackSpills(lines) {
     if (!trimmed) continue;
 
     const isAfterBraceless = prevLineBracelessCtrl;
-    prevLineBracelessCtrl = BRACELESS_CTRL_RE.test(trimmed);
+    if (!APPLE_LABEL_LINE_RE.test(trimmed)) {
+      prevLineBracelessCtrl = BRACELESS_CTRL_RE.test(trimmed);
+    }
 
     if (!clean.includes('var_')) continue;
 
@@ -581,7 +608,7 @@ export function elideDeadStackSpills(lines) {
  * @param {Array<string|{ kind?: string, indent?: number, text: string }>} lines
  * @returns {{ lines: Array, stats: { calleeSavedSpillsFolded: number } }}
  */
-export function foldCalleeSavedStackSpills(lines) {
+export function foldCalleeSavedStackSpills(lines, options = null) {
   if (!Array.isArray(lines) || lines.length === 0) {
     return {
       lines: [],
@@ -605,6 +632,8 @@ export function foldCalleeSavedStackSpills(lines) {
   const wasmRes = runCleanViewWasm(
     lines,
     HEX_CV_FLAG_FOLD_CALLEE_SAVED | (usesLineObjects ? HEX_CV_FLAG_USES_LINE_OBJECTS : 0),
+    null,
+    options,
   );
   if (wasmRes !== null) {
     return {
@@ -836,7 +865,8 @@ export function foldCalleeSavedStackSpills(lines) {
           let writtenBeforeSave = false;
           for (let j = funcOpenBrace + 1; j < saveIdx; j++) {
             if (lineFuncOpenBrace[j] !== funcOpenBrace) continue;
-            if (lineWritesReg(sanitizedLines[j], reg)) {
+            const sj = sanitizedLines[j].trim();
+            if (sj && (APPLE_LABEL_LINE_RE.test(sj) || lineWritesReg(sanitizedLines[j], reg))) {
               writtenBeforeSave = true;
               break;
             }
@@ -873,11 +903,26 @@ export function foldCalleeSavedStackSpills(lines) {
                 break;
               }
 
+              const priorLabels = isTopLevel ? new Set() : null;
+              if (priorLabels) {
+                for (let j = funcOpenBrace + 1; j < rIdx; j++) {
+                  if (lineFuncOpenBrace[j] !== funcOpenBrace) continue;
+                  const lt = sanitizedLines[j].trim();
+                  if (LABEL_LINE_RE.test(lt)) priorLabels.add(lt.slice(0, -1));
+                }
+              }
               for (let k = rIdx + 1; k <= funcEndIdx; k++) {
                 if (lineFuncOpenBrace[k] !== funcOpenBrace) continue;
                 if (lineReadsReg(sanitizedLines[k], reg)) {
                   allRestoresSound = false;
                   break;
+                }
+                if (priorLabels && priorLabels.size > 0) {
+                  const gm = /\bgoto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/.exec(sanitizedLines[k]);
+                  if (gm && priorLabels.has(gm[1])) {
+                    allRestoresSound = false;
+                    break;
+                  }
                 }
               }
               if (!allRestoresSound) break;
@@ -1171,12 +1216,37 @@ export function formatCleanViewLines(lines, options = {}) {
   }
   let current = lines.slice();
 
+  const advanceBlockComment = (line, inBlock) => {
+    let inBlk = inBlock;
+    let inQ = null;
+    for (let p = 0; p < line.length; p++) {
+      const ch = line[p];
+      if (inBlk) {
+        if (ch === '*' && line[p + 1] === '/') { inBlk = false; p++; }
+        continue;
+      }
+      if (inQ) {
+        if (ch === '\\' && p + 1 < line.length) { p++; continue; }
+        if (ch === inQ) inQ = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { inQ = ch; continue; }
+      if (ch === '/' && line[p + 1] === '/') break;
+      if (ch === '/' && line[p + 1] === '*') { inBlk = true; p++; }
+    }
+    return inBlk;
+  };
+
   // 1. Hide fixed-width / id typedef prelude lines and collapse blank lines left at the top
   if (hideTypedefPrelude) {
     let filtered = null;
+    let inBlockCmt = false;
     for (let i = 0; i < current.length; i++) {
       const item = current[i];
-      if (isTypedefPreludeLine(getLineText(item))) {
+      const rawLine = getLineText(item);
+      const startedInCmt = inBlockCmt;
+      inBlockCmt = advanceBlockComment(rawLine, inBlockCmt);
+      if (!startedInCmt && isTypedefPreludeLine(rawLine)) {
         if (!filtered) filtered = current.slice(0, i);
         stats.typedefsHidden++;
         continue;
@@ -1210,7 +1280,7 @@ export function formatCleanViewLines(lines, options = {}) {
 
   // 2. Conservative dead stack spill & unused local declaration elision
   if (elideDeadSpills) {
-    const spillResult = elideDeadStackSpills(current);
+    const spillResult = elideDeadStackSpills(current, options);
     current = spillResult.lines;
     stats.deadSpillsElided = spillResult.stats.deadSpillsElided;
     stats.deadDeclsElided = spillResult.stats.deadDeclsElided;
@@ -1218,7 +1288,7 @@ export function formatCleanViewLines(lines, options = {}) {
 
   // 3. Conservative ARM64 callee-saved prologue/epilogue stack spill folding
   if (foldCalleeSavedSpills) {
-    const calleeResult = foldCalleeSavedStackSpills(current);
+    const calleeResult = foldCalleeSavedStackSpills(current, options);
     current = calleeResult.lines;
     stats.calleeSavedSpillsFolded = calleeResult.stats.calleeSavedSpillsFolded;
     stats.deadDeclsElided += calleeResult.stats.deadDeclsElided ?? 0;
@@ -1282,13 +1352,51 @@ export function formatCleanViewLines(lines, options = {}) {
 
   // 5. Collapse consecutive identical __asm("semantic-v2 ...") placeholder lines
   if (collapseDuplicateAsm && current.length > 1) {
+    const mergeLineSources = (items, mergedObj) => {
+      if (typeof mergedObj !== 'object' || !mergedObj) return mergedObj;
+      const addrList = [];
+      const addrSeen = new Set();
+      const rowList = [];
+      const rowSeen = new Set();
+      const addAddr = (a) => {
+        if (a === null || a === undefined || a === '') return;
+        const k = String(a);
+        if (!addrSeen.has(k)) { addrSeen.add(k); addrList.push(a); }
+      };
+      const addRow = (r) => {
+        if (r === null || r === undefined) return;
+        const k = String(r);
+        if (!rowSeen.has(k)) { rowSeen.add(k); rowList.push(r); }
+      };
+      for (const it of items) {
+        if (!it || typeof it !== 'object') continue;
+        if (Array.isArray(it.source?.addresses)) { for (const a of it.source.addresses) addAddr(a); }
+        addAddr(it.addr);
+        if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
+        addRow(it.row);
+      }
+      if (addrList.length === 0 && rowList.length === 0) return mergedObj;
+      const prevSrc = (mergedObj.source && typeof mergedObj.source === 'object') ? mergedObj.source : {};
+      return { ...mergedObj, source: { ...prevSrc, addresses: addrList, rows: rowList } };
+    };
     const curLen = current.length;
     let deduped = null;
+    let inBlockCmt = false;
+    let prevBraceless = false;
     let i = 0;
     while (i < curLen) {
       const item = current[i];
       const rawText = getLineText(item);
-      if (rawText.includes('__asm("semantic-v2')) {
+      const startedInCmt = inBlockCmt;
+      inBlockCmt = advanceBlockComment(rawText, inBlockCmt);
+      const isAfterBraceless = prevBraceless;
+      if (!startedInCmt) {
+        const cleanCode = stripLineCommentForState(rawText);
+        if (cleanCode !== '' && !APPLE_LABEL_LINE_RE.test(cleanCode)) {
+          prevBraceless = BRACELESS_CTRL_RE.test(cleanCode);
+        }
+      }
+      if (!startedInCmt && !inBlockCmt && !isAfterBraceless && rawText.includes('__asm("semantic-v2')) {
         const trimmed = rawText.trim();
         if (SEMANTIC_V2_ASM_RE.test(trimmed)) {
           let j = i + 1;
@@ -1299,7 +1407,8 @@ export function formatCleanViewLines(lines, options = {}) {
           if (count > 1) {
             if (!deduped) deduped = current.slice(0, i);
             stats.duplicateAsmCollapsed += count - 1;
-            deduped.push(setLineText(item, `${rawText} /* ×${count} */`));
+            const updated = setLineText(item, `${rawText} /* ×${count} */`);
+            deduped.push(mergeLineSources(current.slice(i, j), updated));
             i = j;
             continue;
           }

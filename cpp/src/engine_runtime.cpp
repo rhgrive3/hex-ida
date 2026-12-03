@@ -189,22 +189,15 @@ static HexStatus hex_engine_decompile_arm64_core(
 
   g_emit_arena.reset();
   hex::decompiler::passes::set_ir_pipeline_scratch_arena(&g_scratch_arena);
-  const char* txt = nullptr;
-  uint32_t txt_len = 0u;
-  const HexLineMapEntry* lm = nullptr;
-  uint32_t lm_cnt = 0u;
-  const HexStatus ir_st = hex::decompiler::passes::try_emit_arm64_ir_pipeline(
-      words, word_count, base_addr, func_name_utf8, func_name_len, arm64_emit_flags,
-      g_emit_arena, &txt, &txt_len, &lm, &lm_cnt);
-  if (ir_st == HEX_OK && txt && txt_len > 0u) {
-    g_default_decomp_session.result.text = txt;
-    g_default_decomp_session.result.text_len = txt_len;
-    g_default_decomp_session.result.linemap = lm;
-    g_default_decomp_session.result.linemap_count = lm_cnt;
-    g_default_decomp_session.result.loss_flags = HEX_DECOMP_LOSS_NONE;
-    g_default_decomp_session.result.last_tier = HEX_DECOMP_TIER_PASS_IR_PIPELINE;
-    g_default_decomp_session.result.user_ctx_applied =
-        hex::decompiler::user_context_is_active(hex::decompiler::active_user_decompile_context());
+  g_default_decomp_session.emit = &g_emit_arena;
+  g_default_decomp_session.scratch = &g_scratch_arena;
+  g_default_decomp_session.emit_flags = arm64_emit_flags;
+  const HexStatus ir_st = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+      g_default_decomp_session,
+      words, word_count, base_addr, func_name_utf8, func_name_len);
+  if (ir_st == HEX_OK &&
+      g_default_decomp_session.result.text &&
+      g_default_decomp_session.result.text_len > 0u) {
     return HEX_OK;
   }
 

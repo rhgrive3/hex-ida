@@ -363,6 +363,7 @@ export function parseEhFrameHeader(r, sec, image, bits, budget = null) {
 
   try {
     const frame = decodeEhValue(r, p, ehFrameEnc, ctx, end); p = frame.next;
+    if (countEnc === DW_EH_PE_OMIT) return;
     const countX = decodeEhValue(r, p, countEnc, ctx, end); p = countX.next;
     const count = Number(countX.raw);
     if (!Number.isSafeInteger(count) || count < 0 || count > MAX_EH_RECORDS) {

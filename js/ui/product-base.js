@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { ProductRouter, createChildTaskScope } from './router.js';
 import {
@@ -97,7 +98,7 @@ export function getCallersForApp(app, targetAddr, maxCallers = 256) {
         if (out.size >= maxCallers) return Array.from(out);
       }
     }
-  } catch { /* ignore program caller errors */ }
+  } catch { recordFallback('product-base:catch_L100'); }
 
   try {
     const cg = (app?.v6Workbench ?? app?.v6)?.getWasmAnalysis?.()?.callgraph;
@@ -160,7 +161,7 @@ export function getCallersForApp(app, targetAddr, maxCallers = 256) {
         }
       }
     }
-  } catch { /* ignore wasm callgraph errors */ }
+  } catch { recordFallback('product-base:catch_L163'); }
 
   return Array.from(out);
 }
@@ -172,7 +173,7 @@ function cachePseudocodeForApp(app, addr, text) {
   if (va == null) return;
   try {
     app._pseudocodeCache.set('0x' + va.toString(16), text);
-  } catch { /* ignore cache write errors */ }
+  } catch { recordFallback('product-base:catch_L175'); }
 }
 
 export function parseNoteEventAddr(ev) {
@@ -214,7 +215,7 @@ const showSearchPanel = lazyProductPanel('showSearch');
 const showXrefs = lazyProductPanel('showXrefs');
 
 function openClassTreeFromProduct(app) {
-  try { app?._syncAutoReportWasmAnalysis?.(); } catch { /* ignore */ }
+  try { app?._syncAutoReportWasmAnalysis?.(); } catch { recordFallback('product-base:catch_L217'); }
   return showClassTree(app);
 }
 
@@ -236,7 +237,7 @@ function parseAddressInput(app, q, { allowBareSymbol = true } = {}) {
     try {
       const resolved = formatMod.parseAddressExpr(s, (name) => symbolAddress(app, name));
       if (resolved != null && BigInt(resolved) >= 0n) return BigInt(resolved);
-    } catch { /* fall through */ }
+    } catch { recordFallback('product-base:catch_L239'); }
   }
   const direct = parseAddress(q);
   return direct != null && direct >= 0n ? direct : null;
@@ -280,7 +281,7 @@ export function safeNonNegativeBigInt(value) {
 function addressText(value) {
   const big = safeBigInt(value);
   if (big != null) {
-    try { return addrHex(big); } catch { /* fall through */ }
+    try { return addrHex(big); } catch { recordFallback('product-base:catch_L283'); }
   }
   return String(value || '—');
 }
@@ -306,11 +307,11 @@ export function isFunctionStart(app, rawAddr) {
     if (fn?.start != null && BigInt(fn.start) === big) return true;
     const start = sym.functionStartAt?.(big);
     if (start != null && BigInt(start) === big) return true;
-  } catch { /* ignore */ }
+  } catch { recordFallback('product-base:catch_L309'); }
   if ((Array.isArray(sym.funcs) || ArrayBuffer.isView(sym.funcs)) && sym.funcs.length) {
     const idx = lowerBoundBigInt(sym.funcs, big);
     if (idx < sym.funcs.length) {
-      try { if (BigInt(sym.funcs[idx]) === big) return true; } catch { /* ignore */ }
+      try { if (BigInt(sym.funcs[idx]) === big) return true; } catch { recordFallback('product-base:catch_L313'); }
     }
   }
   return false;
@@ -426,10 +427,10 @@ export async function openDataOrXrefTarget(app, router, rawAddr, { region = null
         label ? `「${String(label).slice(0, 32)}」への参照元が見つからないため、データ番地を開きます。` : '参照元が見つからないため、データ番地を開きます。',
         'No code references found; opening data address.',
       ));
-    } catch { /* ignore headless */ }
+    } catch { recordFallback('product-base:catch_L429'); }
   }
   if (region && typeof app?.goToStringAddress === 'function') {
-    try { app.goToStringAddress(region, big); } catch { /* ignore */ }
+    try { app.goToStringAddress(region, big); } catch { recordFallback('product-base:catch_L432'); }
   }
   return router.navigate('/code/' + big.toString());
 }
@@ -662,7 +663,7 @@ export function renderBinaryUnboundCard(app, { title = null, subtitle = null } =
           await app.openFile(saved.file, { restored: true });
           return;
         }
-      } catch { /* fall through to picker */ }
+      } catch { recordFallback('product-base:catch_L665'); }
       openPicker();
     },
   });
@@ -839,7 +840,7 @@ function collectTopClassesOrModules(app, limit = 5) {
         if (out.length >= limit) break;
         pushItem(item.name, item.meta || '');
       }
-    } catch { /* ignore */ }
+    } catch { recordFallback('product-base:catch_L842'); }
   }
   if (out.length < limit) {
     try {
@@ -848,7 +849,7 @@ function collectTopClassesOrModules(app, limit = 5) {
         if (out.length >= limit) break;
         pushItem(sec.name, sec.size != null ? `${sec.size} B` : '');
       }
-    } catch { /* ignore */ }
+    } catch { recordFallback('product-base:catch_L851'); }
   }
   return out.slice(0, limit);
 }
@@ -1040,7 +1041,7 @@ function rememberQuery(query, app) {
   const q = String(query || '').trim();
   if (!q) return;
   const next = [q, ...recentQueries(app).filter((x) => x !== q)].slice(0, 6);
-  try { sessionStorage.setItem(recentQueriesKey(app), JSON.stringify(next)); } catch { /* private mode */ }
+  try { sessionStorage.setItem(recentQueriesKey(app), JSON.stringify(next)); } catch { recordFallback('product-base:catch_L1043'); }
 }
 
 /*
@@ -1239,7 +1240,7 @@ function resolveFunctionStart(app, rawAddr) {
     if (fn?.start != null) return BigInt(fn.start);
     const start = app?.symbols?.functionStartAt?.(big);
     if (start != null) return BigInt(start);
-  } catch { /* fall back to raw address */ }
+  } catch { recordFallback('product-base:catch_L1242'); }
   return big;
 }
 
@@ -1344,7 +1345,7 @@ function sortFunctionItems(items, sortMode, app, editedMap = null) {
         const big = BigInt(item.addr);
         if (app?.bookmarks?.has?.(big)) score += 1000;
         if (edited.has(big.toString())) score += 500;
-      } catch { /* ignore */ }
+      } catch { recordFallback('product-base:catch_L1347'); }
       if (item.size != null && Number.isFinite(Number(item.size))) score += Math.min(200, Math.log2(1 + Math.max(0, Number(item.size))) * 10);
       return score;
     };
@@ -1371,7 +1372,7 @@ async function matchingFunctionItems(app, query, options = {}) {
           savedSet = new Set();
           for (const bm of bookmarkListOf(app)) {
             if (bm?.addr != null) {
-              try { savedSet.add(BigInt(bm.addr).toString()); } catch { /* ignore */ }
+              try { savedSet.add(BigInt(bm.addr).toString()); } catch { recordFallback('product-base:catch_L1374'); }
             }
           }
         }
@@ -1776,7 +1777,7 @@ function getDataEntities(app) {
           meta: metaParts.join(' · '),
         });
       }
-    } catch { /* ignore fallback */ }
+    } catch { recordFallback('product-base:catch_L1779'); }
   }
 
 
@@ -2208,7 +2209,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       const bookmarkMap = new Map();
       for (const bm of bookmarkListOf(app)) {
         if (bm?.addr == null) continue;
-        try { bookmarkMap.set(BigInt(bm.addr).toString(), bm); } catch { /* ignore */ }
+        try { bookmarkMap.set(BigInt(bm.addr).toString(), bm); } catch { recordFallback('product-base:catch_L2211'); }
       }
       const previewClip = (val, max = 48) => {
         const sVal = String(val || '').replace(/\s+/g, ' ').trim();
@@ -2235,7 +2236,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
         try {
           const fn = app.symbols?.functionAt?.(addrBig);
           if (fn?.end != null && fn?.start != null && fn.end > fn.start) return Number(fn.end - fn.start);
-        } catch { /* ignore */ }
+        } catch { recordFallback('product-base:catch_L2238'); }
         return null;
       };
 
@@ -2451,7 +2452,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       }), text('クラス情報がありません。', 'No class information is available.'));
       // The namespace / class folder tree used to be reachable only from a chip
       // inside the search sheet. It belongs with the classes it organises.
-      try { app._syncAutoReportWasmAnalysis?.(); } catch { /* the tree stays unavailable */ }
+      try { app._syncAutoReportWasmAnalysis?.(); } catch { recordFallback('product-base:catch_L2454'); }
       const virtualTree = app.v6Workbench?.getVirtualTree?.();
       if ((!virtualTree || typeof virtualTree.getChildren !== 'function') && current() && app.store?.get?.('fileInfo') && typeof app.openOverview === 'function') {
         // The tree is built by the whole-app analysis. Say so, and offer it.
@@ -2561,13 +2562,13 @@ function codeViewState(app) {
           const a = viewer.rowAddress(topRow);
           if (a != null) topAddress = BigInt(a).toString();
         }
-      } catch { /* ignore */ }
+      } catch { recordFallback('product-base:catch_L2564'); }
       try {
         if (Number.isFinite(selectedRow) && selectedRow >= 0 && typeof viewer?.rowAddress === 'function') {
           const a = viewer.rowAddress(selectedRow);
           if (a != null) selectedAddress = BigInt(a).toString();
         }
-      } catch { /* ignore */ }
+      } catch { recordFallback('product-base:catch_L2570'); }
       return {
         topRow,
         selectedRow,
@@ -2590,7 +2591,7 @@ function codeViewState(app) {
         try {
           const mapped = viewer.rowOfAddress(BigInt(state.topAddress));
           if (mapped != null && mapped >= 0) topRow = mapped;
-        } catch { /* ignore */ }
+        } catch { recordFallback('product-base:catch_L2593'); }
       }
       if (topRow != null && Number.isFinite(topRow)) viewer?.goToRow?.(topRow, 'top');
       let selectedRow = Number.isFinite(state.selectedRow) && state.selectedRow >= 0 ? state.selectedRow : null;
@@ -2598,7 +2599,7 @@ function codeViewState(app) {
         try {
           const mapped = viewer.rowOfAddress(BigInt(state.selectedAddress));
           if (mapped != null && mapped >= 0) selectedRow = mapped;
-        } catch { /* ignore */ }
+        } catch { recordFallback('product-base:catch_L2601'); }
       }
       if (selectedRow != null && selectedRow >= 0) {
         viewer?.select?.(selectedRow, false);
@@ -2812,7 +2813,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     router.setCurrentLabel?.(liveName);
     if ((forceRefresh || nameChanged) && !skipTabRefresh) {
       if (!skipScopedInvalidation) {
-        try { invalidateScopedAnalysis(app, null); } catch { /* ignore */ }
+        try { invalidateScopedAnalysis(app, null); } catch { recordFallback('product-base:catch_L2815'); }
       }
       refreshActiveTabOnRename?.();
     }
@@ -2869,18 +2870,18 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       try {
         const a = activeProvenanceView.selectedAddress();
         if (a != null) return BigInt(a);
-      } catch { /* ignore */ }
+      } catch { recordFallback('product-base:catch_L2872'); }
     }
     const codeEl = content.querySelector('.ui-pseudocode');
     if (codeEl) {
       const selLine = codeEl.querySelector('.ui-pseudocode-line.selected');
       const dataAddr = selLine?.dataset?.addr || selLine?.querySelector?.('[data-addr]')?.getAttribute?.('data-addr');
       if (dataAddr) {
-        try { return BigInt(dataAddr); } catch { /* ignore */ }
+        try { return BigInt(dataAddr); } catch { recordFallback('product-base:catch_L2879'); }
       }
       const firstAddrBtn = content.querySelector('.ui-decompiler-provenance .ui-provenance-details button');
       if (firstAddrBtn && /^0x[0-9a-f]+$/i.test(firstAddrBtn.textContent?.trim() || '')) {
-        try { return BigInt(firstAddrBtn.textContent.trim()); } catch { /* ignore */ }
+        try { return BigInt(firstAddrBtn.textContent.trim()); } catch { recordFallback('product-base:catch_L2883'); }
       }
     }
     return addr;
@@ -4103,7 +4104,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const sem = enr?.semanticName || app.v6Workbench?.getSemanticName?.(a);
           const semName = sem?.nameEn || sem?.labelJa || sem?.naming?.nameEn || sem?.naming?.labelJa || null;
           if (semName) return semName;
-        } catch { /* ignore */ }
+        } catch { recordFallback('product-base:catch_L4106'); }
         return null;
       };
       const { paths, complete } = findEntryPaths(app.program, nameOf, addr);
@@ -5178,7 +5179,7 @@ function getSymbolLookupEntry(sym) {
   const renamedAddrs = new Set();
   for (const [addrKey, renameVal] of renameEntries) {
     if (!renameVal || !String(renameVal).trim()) continue;
-    try { renamedAddrs.add(BigInt(addrKey)); } catch { /* ignore */ }
+    try { renamedAddrs.add(BigInt(addrKey)); } catch { recordFallback('product-base:catch_L5181'); }
   }
   const names = Array.isArray(sym.names) ? sym.names : [];
   const addrs = (Array.isArray(sym.addrs) || ArrayBuffer.isView(sym.addrs)) ? sym.addrs : [];
@@ -5191,7 +5192,7 @@ function getSymbolLookupEntry(sym) {
   }
   for (const [addrKey, renameVal] of renameEntries) {
     if (!renameVal || !String(renameVal).trim()) continue;
-    try { addAliases(renameVal, BigInt(addrKey), true, true); } catch { /* ignore */ }
+    try { addAliases(renameVal, BigInt(addrKey), true, true); } catch { recordFallback('product-base:catch_L5194'); }
   }
   const entry = { gen, renameSize, renameGen, renameFingerprint, map, exact };
   symbolLookupCache.set(sym, entry);
@@ -5218,7 +5219,7 @@ function isExternalSymbolAddr(app, addr) {
     for (const imp of sym.imports) {
       const impAddr = imp?.addr ?? imp?.address;
       if (impAddr != null) {
-        try { if (BigInt(impAddr) === big) return true; } catch { /* ignore */ }
+        try { if (BigInt(impAddr) === big) return true; } catch { recordFallback('product-base:catch_L5221'); }
       }
     }
   }
@@ -5262,7 +5263,7 @@ function symbolAddress(app, name) {
     }
   }
   const sub = /^sub_?([0-9a-f]+)$/i.exec(wanted);
-  if (sub) { try { return BigInt('0x' + sub[1]); } catch { /* not an address */ } }
+  if (sub) { try { return BigInt('0x' + sub[1]); } catch { recordFallback('product-base:catch_L5265'); } }
   return null;
 }
 
@@ -5659,7 +5660,7 @@ export function installProductUI(app) {
       app._pseudocodeCache?.clear?.();
     },
     invalidateScoped: () => {
-      try { invalidateScopedAnalysis(app, null); } catch { /* ignore */ }
+      try { invalidateScopedAnalysis(app, null); } catch { recordFallback('product-base:catch_L5662'); }
     },
     onFlushed: (epoch) => {
       app._livePropagationEpoch = epoch;
@@ -5686,8 +5687,8 @@ export function installProductUI(app) {
       const nextName = rawVal ?? null;
       const curName = app.symbols?.nameAt?.(va) ?? null;
       if (nextName !== curName) {
-        try { app.symbols?.rename?.(va, nextName); } catch { /* ignore */ }
-        try { app.viewer?.setSymbols?.(app.symbols); } catch { /* ignore */ }
+        try { app.symbols?.rename?.(va, nextName); } catch { recordFallback('product-base:catch_L5689'); }
+        try { app.viewer?.setSymbols?.(app.symbols); } catch { recordFallback('product-base:catch_L5690'); }
       }
       livePropagation.notifySymbolRenamed({ addr: va, newName: nextName });
       return;
@@ -5861,7 +5862,7 @@ export function installProductUI(app) {
     ];
     for (const candidate of candidates) {
       if (isFocusableVisible(candidate) && !(overlaysEl && typeof overlaysEl.contains === 'function' && overlaysEl.contains(candidate))) {
-        try { candidate.focus({ preventScroll: true }); return; } catch { /* best effort */ }
+        try { candidate.focus({ preventScroll: true }); return; } catch { recordFallback('product-base:catch_L5864'); }
       }
     }
   };
@@ -6039,7 +6040,7 @@ export function installProductUI(app) {
                 if (row != null) { app.viewer.select(row, false); app.store.set({ selectedRow: row }); }
               }
             }
-          } catch { /* invalid deep link */ } finally { routingCodeAddress = false; }
+          } catch { recordFallback('product-base:catch_L6042'); } finally { routingCodeAddress = false; }
         }
         syncRouteNavigation(app, router, route, routeContext);
         syncLandingCard();
@@ -6139,7 +6140,7 @@ export function installProductUI(app) {
             if (options?.announce) this.flash?.(targetBig);
             return true;
           }
-        } catch { /* fall through */ }
+        } catch { recordFallback('product-base:catch_L6142'); }
       }
       return originalGoToAddress.call(this, addr, options);
     };
@@ -6303,7 +6304,7 @@ export function installProductUI(app) {
     if (routeId !== 'code' && routeId !== 'function') return;
     const activeFnAddr = () => {
       if (routeId === 'function' && curRoute?.params?.address) {
-        try { return BigInt(curRoute.params.address); } catch { /* fall through */ }
+        try { return BigInt(curRoute.params.address); } catch { recordFallback('product-base:catch_L6306'); }
       }
       return currentFunctionAddr(app) ?? currentAddress(app);
     };

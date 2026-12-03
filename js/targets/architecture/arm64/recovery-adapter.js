@@ -109,7 +109,6 @@ export function parseArm64Register(name) {
 }
 
 export function formatArm64Register(bank, regId, byteWidth = 8) {
-  if (bank === 'sp' || regId === ARM64_SP_REG_ID) return 'sp';
   if (bank === 'fpr') {
     if (byteWidth === 1) return `b${regId}`;
     if (byteWidth === 2) return `h${regId}`;
@@ -117,6 +116,7 @@ export function formatArm64Register(bank, regId, byteWidth = 8) {
     if (byteWidth === 8) return `d${regId}`;
     return `v${regId}`;
   }
+  if (bank === 'sp' || regId === ARM64_SP_REG_ID) return 'sp';
   return byteWidth <= 4 ? `w${regId}` : `x${regId}`;
 }
 
@@ -193,14 +193,16 @@ export function detectArm64TailCallOrThunk(insns, funcRange = null) {
     for (let i = 0; i < list.length - 1; i++) {
       const m = normMnem(list[i]);
       const ops = normOps(list[i]);
-      const adjMatch = /^(add|sub)$/.exec(m)
-        && /^x0\s*,\s*x0\s*,\s*#(0x[0-9a-f]+|\d+)(?:\s*,\s*lsl\s*#(0|12))?$/i.exec(ops);
+      const adjMatch =
+        /^(add|sub)$/.exec(m) &&
+        /^x0\s*,\s*x0\s*,\s*#(0x[0-9a-f]+|\d+)(?:\s*,\s*lsl\s*#(0x[0-9a-f]+|\d+))?$/i.exec(ops);
       if (adjMatch) {
-        const baseImm = Number(adjMatch[1]);
-        const shift = adjMatch[2] ? Number(adjMatch[2]) : 0;
-        const imm = shift === 12 ? baseImm * 4096 : baseImm;
-        thunkDelta += m === 'sub' ? -imm : imm;
-        isThunk = true;
+        const shift = adjMatch[2] !== undefined ? Number(adjMatch[2]) : 0;
+        if (shift === 0 || shift === 12) {
+          const imm = Number(adjMatch[1]) * (shift === 12 ? 4096 : 1);
+          thunkDelta += m === 'sub' ? -imm : imm;
+          isThunk = true;
+        }
       }
     }
   }

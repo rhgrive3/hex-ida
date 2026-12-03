@@ -161,7 +161,7 @@ function populateDexImage(image, managedImage) {
 
   const methods = Array.isArray(managedImage.methods) ? managedImage.methods : [];
   const classes = Array.isArray(managedImage.classes) ? managedImage.classes : [];
-  const seenCodeOffsets = new Set();
+  const seenMethodIndices = new Set();
 
   for (const cls of classes) {
     const allDefs = [
@@ -174,8 +174,8 @@ function populateDexImage(image, managedImage) {
       const isPublic = ((def.accessFlags || 0) & 0x1) !== 0;
       if (def.codeOff && def.codeOff > 0) {
         const address = BigInt(def.codeOff);
-        if (!seenCodeOffsets.has(address)) {
-          seenCodeOffsets.add(address);
+        if (!seenMethodIndices.has(def.methodIdx)) {
+          seenMethodIndices.add(def.methodIdx);
           image.functions.push({
             address,
             end: null,
@@ -331,8 +331,12 @@ export function adaptManagedImage(managedImage, {
   if (id !== 'wasm' && id !== 'dex' && id !== 'cil' && id !== 'jvm') {
     throw new TypeError(`managed-adapter-unsupported-frontend:${id}`);
   }
-  const arch = id === 'wasm' ? 'wasm32' : (id === 'dex' ? 'dalvik' : id);
-  const bits = id === 'wasm' && (managedImage?.memories || []).some((m) => m?.addressType === 'i64')
+  const isWasm64 = id === 'wasm' && (
+    (managedImage?.memories || []).some((m) => m?.addressType === 'i64')
+    || (managedImage?.imports || []).some((imp) => imp?.desc?.kind === 2 && imp?.desc?.addressType === 'i64')
+  );
+  const arch = id === 'wasm' ? (isWasm64 ? 'wasm64' : 'wasm32') : (id === 'dex' ? 'dalvik' : id);
+  const bits = isWasm64
     ? 64
     : (id === 'cil' && managedImage?.requires64Bit === true ? 64 : 32);
   const platform = id === 'wasm' ? 'wasm' : (id === 'dex' ? 'android' : (id === 'cil' ? 'dotnet' : 'jvm'));
@@ -371,6 +375,13 @@ export function adaptManagedImage(managedImage, {
     populateJvmImage(image, managedImage);
   }
 
+  const dexFunctions = id === 'dex' ? image.functions.slice() : null;
   image.finalize();
+  if (dexFunctions && dexFunctions.length > image.functions.length) {
+    const byMethodIdx = new Map(image.functions.map((f) => [f.methodIdx, f]));
+    image.functions = dexFunctions
+      .map((f) => byMethodIdx.get(f.methodIdx) ?? f)
+      .sort((a, b) => (a.address < b.address ? -1 : a.address > b.address ? 1 : (a.methodIdx ?? 0) - (b.methodIdx ?? 0)));
+  }
   return image;
 }

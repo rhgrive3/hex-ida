@@ -33,13 +33,26 @@ function toBigIntAddr(v) {
   return null;
 }
 
+function ensureSortedBigInts(arr) {
+  let sorted = true;
+  for (let i = 1; i < arr.length; i++) {
+    if (arr[i] < arr[i - 1]) { sorted = false; break; }
+  }
+  if (!sorted) {
+    const copy = arr.slice();
+    copy.sort((a, b) => (a < b ? -1 : (a > b ? 1 : 0)));
+    return copy;
+  }
+  return arr;
+}
+
 function getSortedFunctionStarts(symbols) {
   if (!symbols) return null;
-  if (Array.isArray(symbols.functionStarts)) return symbols.functionStarts;
-  if (Array.isArray(symbols.funcs)) return symbols.funcs.map((f) => toBigIntAddr(f?.start ?? f)).filter((x) => x != null);
+  if (Array.isArray(symbols.functionStarts)) return ensureSortedBigInts(symbols.functionStarts);
+  if (Array.isArray(symbols.funcs)) return ensureSortedBigInts(symbols.funcs.map((f) => toBigIntAddr(f?.start ?? f)).filter((x) => x != null));
   if (typeof symbols.listFunctions === 'function') {
     const list = symbols.listFunctions();
-    if (Array.isArray(list)) return list.map((f) => toBigIntAddr(f?.start ?? f)).filter((x) => x != null);
+    if (Array.isArray(list)) return ensureSortedBigInts(list.map((f) => toBigIntAddr(f?.start ?? f)).filter((x) => x != null));
   }
   return null;
 }
@@ -57,11 +70,29 @@ function lowerBoundBigInt(arr, target) {
 
 function extractSymbolRoot(name) {
   if (typeof name !== 'string' || !name) return '';
+  const trimmed = name.trim();
   // ObjC: +[ClassName sel] or -[ClassName(Cat) sel]
-  const objc = /^[-+]\[([A-Za-z_]\w*)/.exec(name.trim());
+  const objc = /^[-+]\[([A-Za-z_]\w*)/.exec(trimmed);
   if (objc) return objc[1].toLowerCase();
-  // C++: Namespace::Class::method
-  const cleaned = name.replace(/^_+/, '');
+  // Itanium C++ mangled: _ZN<len><ns>...
+  const itanium = /^_?_ZN(?:[KVr]+)?(\d+)([A-Za-z_]\w*)/.exec(trimmed);
+  if (itanium) {
+    const len = Number(itanium[1]);
+    if (len > 0 && itanium[2].length >= len) return itanium[2].slice(0, len).toLowerCase();
+  }
+  // MSVC C++ mangled: ?method@Class@Namespace@@...
+  if (trimmed.startsWith('?')) {
+    const parts = trimmed.slice(1).split('@@')[0].split('@').filter(Boolean);
+    if (parts.length >= 2) return parts[parts.length - 1].toLowerCase();
+  }
+  // Swift mangled: $s<len><module>... or _$s<len><module>...
+  const swift = /^_?\$s(\d+)([A-Za-z_]\w*)/.exec(trimmed);
+  if (swift) {
+    const len = Number(swift[1]);
+    if (len > 0 && swift[2].length >= len) return swift[2].slice(0, len).toLowerCase();
+  }
+  // Demangled C++: Namespace::Class::method or C prefix
+  const cleaned = trimmed.replace(/^_+/, '');
   const seg = cleaned.split('::')[0];
   return seg.split(/[^A-Za-z0-9]/)[0].toLowerCase();
 }
@@ -104,7 +135,8 @@ export function expandVaLocalityCoreFunctions(wrapperAnchors, opts = {}) {
 
   const bestByKey = new Map();
 
-  for (let ai = 0; ai < Math.min(wrapperAnchors.length, 3); ai++) {
+  let acceptedAnchors = 0;
+  for (let ai = 0; ai < wrapperAnchors.length && acceptedAnchors < 3; ai++) {
     const anchor = wrapperAnchors[ai];
     const anchorVa = toBigIntAddr(anchor?.addr);
     if (anchorVa == null) continue;
@@ -121,7 +153,8 @@ export function expandVaLocalityCoreFunctions(wrapperAnchors, opts = {}) {
       if (anchorCallees > THIN_WRAPPER_MAX_CALLEES) continue;
     }
 
-    const anchorRoot = extractSymbolRoot(anchor?.name || '');
+    acceptedAnchors++;
+    const anchorRoot = extractSymbolRoot(anchor?.name || nameAt(anchorVa) || '');
     const loVa = anchorVa > windowBytes ? anchorVa - windowBytes : 0n;
     const hiVa = anchorVa + windowBytes;
     const anchorIdx = lowerBoundBigInt(funcStarts, anchorVa);

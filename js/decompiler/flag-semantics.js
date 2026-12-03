@@ -130,9 +130,18 @@ export function evaluateNZCVCondition(sub, cond, left, right, bits) {
   }
 }
 
+function isFloatingNode(node) {
+  return !!(node && (node.floating === true || node.float === true
+    || node.kind === 'float-const' || node.kind === 'float'
+    || node.type === 'float' || node.type === 'double'));
+}
+
 function withUnsignedWidth(node, bits, source) {
   if (!node) return null;
   bits = widthOf(bits);
+  if (isFloatingNode(node)) {
+    return expr.unary('fbitcast', node, bits, false, source, { fromBits: Number(node.bits || bits) });
+  }
   return expr.unary('trunc', node, bits, false, source, { fromBits: Number(node.bits || bits) });
 }
 
@@ -186,11 +195,12 @@ function zero(bits, signed, source) {
 }
 
 function intrinsicCondition(sub, cond, left, right, bits, source) {
-  const a = withUnsignedWidth(left, bits, source);
-  const b = withUnsignedWidth(right, bits, source);
+  const w = widthOf(bits);
+  const a = sub === 'fsub' ? expr.unary('fbitcast', left, w, false, source, { fromBits: Number(left?.bits || w) }) : withUnsignedWidth(left, w, source);
+  const b = sub === 'fsub' ? expr.unary('fbitcast', right, w, false, source, { fromBits: Number(right?.bits || w) }) : withUnsignedWidth(right, w, source);
   if (!a || !b) return null;
-  return expr.intrinsic(`__arm64_nzcv_${sub}_${cond}_${widthOf(bits)}`, [a, b], 1, false, source, {
-    nzcv: { producer: sub, condition: cond, bits: widthOf(bits) },
+  return expr.intrinsic(`__arm64_nzcv_${sub}_${cond}_${w}`, [a, b], 1, false, source, {
+    nzcv: { producer: sub, condition: cond, bits: w },
   });
 }
 
@@ -222,6 +232,8 @@ export function buildNZCVConditionExpression(sub, cond, left, right, bits, sourc
       case 'gt': return directCompare('gt', left, right, true, bits, source, 'floating');
       case 'hi': return expr.unary('lnot', directCompare('le', left, right, true, bits, source, 'floating'), 1, false, source);
       case 'pl': case 'hs': case 'cs': return expr.unary('lnot', directCompare('lt', left, right, true, bits, source, 'floating'), 1, false, source);
+      case 'lt': return expr.unary('lnot', directCompare('ge', left, right, true, bits, source, 'floating'), 1, false, source);
+      case 'le': return expr.unary('lnot', directCompare('gt', left, right, true, bits, source, 'floating'), 1, false, source);
       default: return intrinsicCondition(sub, cond, left, right, bits, source);
     }
   }

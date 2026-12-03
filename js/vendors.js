@@ -40,7 +40,7 @@ const VENDOR_PATTERNS = [
   { vendor: 'AppLovin', kind: 'ads', re: /applovin|\bmax(mediation|adview|reward)/i },
   /* Meta's FB-prefixed ad classes (FBInterstitialAd, FBAdView …) must not fall into the generic `interstitialad` rule below. */
   { vendor: 'Meta Audience Network', kind: 'ads', re: /^_?FB(?:Ad[A-Z]|NativeAd|NativeBannerAd|InterstitialAd|RewardedVideoAd|RewardedInterstitialAd|MediaView|AudienceNetwork)/ },
-  { vendor: 'Google Mobile Ads', kind: 'ads', re: /admob|googlemobileads|gadmob|interstitialad|\bgad(?:rewarded|interstitial|banner|native|appopen|ad[a-z])/i, textRe: /admob|googlemobileads|gadmob/i },
+  { vendor: 'Google Mobile Ads', kind: 'ads', re: /admob|googlemobileads|gadmob|interstitialad|\bgad(?:rewarded|interstitial|banner|native|appopen|ad[a-z])/i, textRe: /admob|googlemobileads|gadmob|\bGAD(?:Ad[A-Z]|Rewarded|Interstitial|Banner|Native|AppOpen|MobileAds|Request)/ },
   { vendor: 'Unity Ads', kind: 'ads', re: /unityads|unityservices|unityanalytics/i },
   { vendor: 'Vungle', kind: 'ads', re: /vungle|liftoff/i },
   { vendor: 'Tapjoy', kind: 'ads', re: /tapjoy/i },
@@ -48,27 +48,29 @@ const VENDOR_PATTERNS = [
   { vendor: 'Chartboost', kind: 'ads', re: /chartboost/i },
   { vendor: 'Mintegral', kind: 'ads', re: /mintegral|mtgsdk/i },
   { vendor: 'Pangle', kind: 'ads', re: /pangle|bytedance|pangrowth/i },
+  { vendor: 'Pangle', kind: 'ads', re: /\bPAG(?:Ad|App|Banner|Interstitial|Rewarded|Native|Open|Video|Sdk|Config|Logo)(?:[A-Z]|\b)/ },
   { vendor: 'InMobi', kind: 'ads', re: /inmobi/i },
   { vendor: 'Fyber', kind: 'ads', re: /fyber|digitalturbine/i },
   { vendor: 'Smaato', kind: 'ads', re: /smaato/i },
-  { vendor: 'PubMatic', kind: 'ads', re: /pubmatic|openwrap|\bPOB(?:Location|Banner|Ad|Bid|Interstitial|Rewarded|Monitor|Manager|Looper)[A-Z]/i },
+  { vendor: 'PubMatic', kind: 'ads', re: /pubmatic|openwrap|\bPOB(?:Location|Banner|Ad|Bid|Interstitial|Rewarded|Monitor|Manager|Looper|Vast|Video|Native|Audio|Resizable)(?:[A-Z]|\b)/ },
   { vendor: 'Moloco', kind: 'ads', re: /moloco/i },
   { vendor: 'BidMachine', kind: 'ads', re: /bidmachine/i },
   { vendor: 'Ogury', kind: 'ads', re: /ogury/i },
   { vendor: 'Criteo', kind: 'ads', re: /criteo/i },
   { vendor: 'Meta Audience Network', kind: 'ads', re: /audiencenetwork|fbaudience|fbnativead|fbadwebkit/i },
   { vendor: 'Yandex Ads', kind: 'ads', re: /yandexmobileads/i },
+  { vendor: 'FiveAd', kind: 'ads', re: /fivead|\bFAD(?:Ad|Beacon|Global|Http|Loaded|FullScreen|PartialCache|Timer|Video|Custom|Interstitial|Config)(?:[A-Z]|\b)/ },
 
-  { vendor: 'Adjust', kind: 'analytics', re: /\badjust(sdk)?\b|adjustattribution/i, textRe: /\badjust(?:sdk|attribution|event|config|tracker)\b|adjust\.com|com\.adjust\./i },
+  { vendor: 'Adjust', kind: 'analytics', re: /\badjust(?:sdk|attribution|event|config|tracker)\b|^_?ADJ[A-Z]/i, textRe: /\badjust(?:sdk|attribution|event|config|tracker)\b|adjust\.com|com\.adjust\./i },
   { vendor: 'AppsFlyer', kind: 'analytics', re: /appsflyer/i },
   { vendor: 'Branch', kind: 'analytics', re: /branchsdk|branchuniversal/i },
   { vendor: 'Singular', kind: 'analytics', re: /singularsdk/i },
   { vendor: 'Kochava', kind: 'analytics', re: /kochava/i },
   { vendor: 'Tenjin', kind: 'analytics', re: /tenjin/i },
-  { vendor: 'Amplitude', kind: 'analytics', re: /amplitude/i, textRe: /amplitude(?:\.com|[\s._-]?(?:sdk|analytics|client|api|event|ios|android))|com\.amplitude\./i },
+  { vendor: 'Amplitude', kind: 'analytics', re: /amplitude(?:sdk|analytics|client|ios|android|::)|^_?AMP[A-Z]/i, textRe: /amplitude(?:\.com|[\s._-]?(?:sdk|analytics|client|api|event|ios|android))|com\.amplitude\./i },
   { vendor: 'Mixpanel', kind: 'analytics', re: /mixpanel/i },
   { vendor: 'GameAnalytics', kind: 'analytics', re: /gameanalytics/i },
-  { vendor: 'Flurry', kind: 'analytics', re: /flurry/i, textRe: /flurry(?:\.com|[\s._-]?(?:sdk|analytics|session|agent|ad))|com\.flurry\./i },
+  { vendor: 'Flurry', kind: 'analytics', re: /flurry(?:sdk|analytics|session|agent|ad|::)|^_?Flurry[A-Z]/i, textRe: /flurry(?:\.com|[\s._-]?(?:sdk|analytics|session|agent|ad))|com\.flurry\./i },
   { vendor: 'Adobe', kind: 'analytics', re: /adobemobile|adbmobile/i },
   { vendor: 'Firebase', kind: 'analytics', re: /firebase|\bfirapp\b|firanalytics|googleutilities|googledatatransport/i },
   { vendor: 'Crashlytics', kind: 'analytics', re: /crashlytics/i },
@@ -552,7 +554,13 @@ export function learnVendors(classNames) {
     if ((prefixCount.get(p) || 0) < PREFIX_MIN) return;
     prefixes.set(p, Object.assign({}, hit, { via: 'prefix', prefix: p, confidence: 'high' }));
   };
+  const corroboratedVendors = new Set();
+  for (const n of names) {
+    const hit = matchPattern(n);
+    if (hit && hit.vendor) corroboratedVendors.add(hit.vendor);
+  }
   for (const [p, hit] of Object.entries(VENDOR_PREFIXES)) {
+    if (p.length <= 2 && !corroboratedVendors.has(hit.vendor)) continue;
     seed(p, hit);
   }
   for (const n of names) {

@@ -70,6 +70,48 @@ import { readSemanticControlLineHistory } from './semantic-core.js';
 const LABEL_RE = /^\s*(loc_[0-9a-fA-F]+)\s*:\s*$/;
 const UNCOND_GOTO_RE = /^\s*goto\s+(loc_[0-9a-fA-F]+)\s*;\s*$/;
 const COND_GOTO_RE = /^(\s*)if\s*\((.*)\)\s*goto\s+(loc_[0-9a-fA-F]+)\s*;\s*$/;
+const COND_GOTO_PREFIX_RE = /^(\s*)if\s*\(/;
+const COND_GOTO_TAIL_RE = /^\s*goto\s+(loc_[0-9a-fA-F]+)\s*;\s*$/;
+const DECL_KEYWORDS = new Set(['return', 'goto', 'if', 'else', 'while', 'for', 'switch', 'case', 'default', 'do', 'break', 'continue', 'sizeof', 'typedef']);
+const DECL_NAME_RE = /^(?:(?:const|volatile|unsigned|signed|struct|union|enum|static|register|restrict|long|short)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+\s*|\s+)(?:\*+\s*)*([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;|\[)/;
+
+function matchCondGoto(text) {
+  const prefix = COND_GOTO_PREFIX_RE.exec(text);
+  if (!prefix) return null;
+  let depth = 1;
+  let quote = null;
+  let escaped = false;
+  let closeIdx = -1;
+  for (let i = prefix[0].length; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) { closeIdx = i; break; }
+    }
+  }
+  if (closeIdx < 0) return null;
+  const tail = COND_GOTO_TAIL_RE.exec(text.slice(closeIdx + 1));
+  if (!tail) return null;
+  return [text, prefix[1], text.slice(prefix[0].length, closeIdx), tail[1]];
+}
+
+function declaredIdentifierOnLine(line, trimmed) {
+  if (!trimmed) return null;
+  const m = DECL_NAME_RE.exec(trimmed);
+  if (!m) return null;
+  const firstWord = /^[A-Za-z_][A-Za-z0-9_]*/.exec(trimmed)?.[0];
+  if (firstWord && DECL_KEYWORDS.has(firstWord)) return null;
+  if (DECL_KEYWORDS.has(m[1])) return null;
+  return m[1];
+}
 const ANY_GOTO_RE = /\bgoto\s+(loc_[0-9a-fA-F]+)\s*;/g;
 const GOTO_WORD_RE = /\bgoto\b/g;
 const CASE_PREFIX_RE = /^\s*(?:case\b|default\b)/;
@@ -307,7 +349,7 @@ function analyzeLines(lines) {
         if (at) at.push(index); else info.jumpsTo.set(target, [index]);
       }
       info.uncond[index] = UNCOND_GOTO_RE.exec(text);
-      info.cond[index] = COND_GOTO_RE.exec(text);
+      info.cond[index] = matchCondGoto(text);
     } else {
       info.uncond[index] = null;
       info.cond[index] = null;
@@ -445,6 +487,7 @@ function guardRegionIndex(info, from, target) {
   const base = info.indent[from];
   let depth = 0;
   let statements = 0;
+  let declared = null;
   for (let index = from + 1; index < end; index += 1) {
     info.steps += 1;
     if (info.blank[index]) continue;
@@ -453,6 +496,13 @@ function guardRegionIndex(info, from, target) {
     if (info.comment[index]) continue;
     if (info.caseLine[index]) return null;
     if (!info.labelKind[index] && info.indent[index] < base) return null;
+    if (depth === 0) {
+      const declName = declaredIdentifierOnLine(info.lines[index], info.trim[index]);
+      if (declName) {
+        if (!declared) declared = new Set();
+        declared.add(declName);
+      }
+    }
     const seq = info.braceCache[index];
     if (seq) {
       for (let s = 0; s < seq.length; s += 1) {
@@ -463,6 +513,13 @@ function guardRegionIndex(info, from, target) {
     statements += 1;
   }
   if (depth !== 0 || statements <= 0) return null;
+  if (declared && declared.size > 0) {
+    const escapedRe = new RegExp(`\\b(?:${[...declared].join('|')})\\b`);
+    for (let after = end + 1; after < info.count; after += 1) {
+      if (info.blank[after] || info.comment[after]) continue;
+      if (escapedRe.test(info.trim[after])) return null;
+    }
+  }
   // The generated `}` closes right after the region, so a region whose tail
   // is a label would leave `L: }` — a label that introduces no statement.
   // Such a region is not wrappable; the jump stays explicit.

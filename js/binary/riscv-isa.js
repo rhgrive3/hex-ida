@@ -240,7 +240,8 @@ export function parseRiscvAttributes(input, options = {}) {
 export function parseRiscvMappingSymbol(name) {
   if (typeof name !== 'string') return null;
   const text = name;
-  const base = text.replace(/\.[^.]*$/, '');
+  const dot = text.indexOf('.');
+  const base = dot >= 0 ? text.slice(0, dot) : text;
   if (base === '$d') return Object.freeze({ kind:'data', isa:null });
   if (base === '$x') return Object.freeze({ kind:'instruction', isa:null });
   if (!base.startsWith('$xrv')) return null;

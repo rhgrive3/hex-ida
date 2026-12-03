@@ -253,6 +253,20 @@ function constantOf(value, rangeFacts, expectedIdentity = null) {
  * Answers with a reason on every path. `step: null` with no reason would be a
  * fact nobody can act on.
  */
+function hasUnloweredModifiers(instruction, resultBits = instruction?.dst?.bits) {
+  if (instruction == null) return false;
+  const extra = instruction.extra ?? {};
+  const args = instruction.args ?? [];
+  const unloweredView = args.some((argument) =>
+    argument?.shift != null || argument?.extend != null
+    || (argument?.bits != null && argument.bits !== argument.value?.bits));
+  const unloweredWidth = (extra.sourceBits != null && extra.sourceBits !== args[0]?.value?.bits)
+    || (extra.targetBits != null && resultBits != null && extra.targetBits !== resultBits);
+  return unloweredView || unloweredWidth
+    || (extra.negate != null && extra.negate !== false)
+    || (extra.float != null && extra.float !== false);
+}
+
 export function resolveStep(incomingValue, phiValue, {
   rangeFacts = null, limits = DEFAULT_LIMITS, analysisIdentity = null,
 } = {}) {
@@ -271,7 +285,7 @@ export function resolveStep(incomingValue, phiValue, {
   if (definition.op !== 'bin' || (definition.sub !== 'add' && definition.sub !== 'sub')) {
     return { step: null, reason: `the update is ${definition.op}/${definition.sub ?? '-'}, not an add or a subtract`, origins, copies: chain.length };
   }
-  if (definition.extra?.float === true || (definition.args ?? []).some((arg) => arg?.shift != null || arg?.extend != null)) {
+  if (hasUnloweredModifiers(definition, resolved?.bits)) {
     return { step: null, reason: 'the update carries floating-point or unlowered operand modifiers', origins, copies: chain.length };
   }
   const updateOrigins = [...origins, ...originIdsOf(definition)];
@@ -320,6 +334,9 @@ export function readGuardPredicate(condition, limits = DEFAULT_LIMITS) {
     const { value } = unwrapCopies(current, limits);
     const definition = value?.def ?? null;
     if (definition == null) return { predicate: null, negated, reason: 'the branch condition has no defining operation' };
+    if (hasUnloweredModifiers(definition, value?.bits)) {
+      return { predicate: null, negated, reason: 'the branch condition carries floating-point or unlowered operand modifiers' };
+    }
     if (definition.op === 'un' && definition.sub === 'not' && value.bits === 1) {
       negated = !negated;
       current = argValue(definition, 0);
@@ -329,6 +346,9 @@ export function readGuardPredicate(condition, limits = DEFAULT_LIMITS) {
       const operand = unwrapCopies(argValue(definition, 0), limits).value;
       const inner = operand?.def ?? null;
       if (inner?.op === 'bin' && inner.sub === 'sub') {
+        if (hasUnloweredModifiers(inner, operand?.bits)) {
+          return { predicate: null, negated, reason: 'the branch condition carries floating-point or unlowered operand modifiers' };
+        }
         // `(a - b) == 0` is `a == b` for every width, wrapping included.
         return { predicate: 'eq', left: argValue(inner, 0), right: argValue(inner, 1), rightIsZero: false, negated, instruction: inner, reason: null };
       }
@@ -434,7 +454,7 @@ function guardedTripCount({ predicate, init, bound, step, bits, signedness, comp
 
   const remaining = tripCountOf({ predicate, init: first, bound, step, bits, signedness: mode });
   if (remaining.exact == null) return remaining;
-  return { exact: 1n + remaining.exact, reason: null };
+  return { exact: isPostTest ? 1n + remaining.exact : remaining.exact, reason: null };
 }
 
 /**
@@ -757,7 +777,7 @@ export function runInductionPass(context = {}, budget = {}, area = null) {
       if (bound?.constant == null && predicate != null) blockers.push('the bound is not a proved constant');
       if (target.bits == null) blockers.push('the loop variable has no declared width');
 
-      const isPostTest = guardBlock != null && guardBlock !== header && latches.includes(guardBlock);
+      const isPostTest = guardBlock != null && latches.includes(guardBlock);
       let trip = { exact: null, minimum: null, maximum: null, completeness: 'unknown', reason: blockers[0] ?? null };
       if (blockers.length === 0) {
         const counted = guardedTripCount({

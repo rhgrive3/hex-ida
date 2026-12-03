@@ -629,6 +629,16 @@ function namesBehaviour(text) {
   // C++ 関数シグネチャ・Qt Signal/Slot
   if (/^(?:(?:virtual|static|inline|const|constexpr|extern|unsigned|signed|volatile|override)\s+)*(?:void|bool|char|short|int|long|float|double|size_t|u?int(?:8|16|32|64)_t|auto|[A-Z]\w*(?:<[^>]+>)?)\s*[*&]?\s*[A-Za-z_~]\w*\s*\([^)]*\)(?:\s*(?:const|noexcept|override|final))*\s*;?$/.test(stripped)) return false;
   if (/^(?:[12][A-Za-z_]\w*\([^)]*\)|(?:SIGNAL|SLOT)\s*\(.+\))$/.test(stripped)) return false;
+  // Objective-C メソッドシグネチャ・ブロック名
+  if (/^[-+]\[[A-Za-z_]\w*(?:\([^)]*\))?\s+[A-Za-z0-9_:]+\](?:_block_invoke\w*)?$/.test(stripped)) return false;
+  // 日本語の会話文・確認ダイアログ・エラーログ・複数行UI説明文は処理名指しではない（計算式は残す）
+  if (/[ぁ-んァ-ヶ一-龥]/.test(stripped) && !/[×÷]/.test(stripped)) {
+    // 疑問文・感嘆文・丁寧語/口語終止（〜ますか？ / 〜です！ / 〜よ！ / 〜ください / 〜見つかりません 等）
+    if (/(?:ますか|ませんか|でしょうか|ください|ですよ|だよ|いるよ|ないよ|見つかりません|できません|ありません|上がりません|足りません|足りないよ|ませんでした|でした|です|ます)(?:[。！!？?]|（[^）]{1,40}）|\([^)]{1,40}\))*$/.test(stripped)) return false;
+    if (/[？?！!]$/.test(stripped) && /[ぁ-ん]{2,}/.test(stripped)) return false;
+    // 改行を含む複数行の日本語説明文・ヘルプ文（書式指定子を含まない）
+    if (/\r?\n/.test(stripped) && !/%[0-9.*hlLzjt]*[diuoxXfFeEgGsc@]/.test(stripped)) return false;
+  }
   // 実 printf / ObjC 書式指定子があれば人に見せる文言（%20p 等の URL エンコード・ポインタ指定子は除外）
   if (/(?<!%)%(?:[1-9]\d*\$)?[-+#0]*(?:\*|\d+)?(?:\.(?:\*|\d+))?(?:(?:hh|ll|[hlztjL])?[diuoxXfFeEgGsc]|@)(?![A-Za-z0-9_])/.test(s)) return true;
   // 配列添字付きコード識別子（例: cdef_y_pri_strength[i]）

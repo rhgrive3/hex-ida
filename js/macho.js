@@ -953,6 +953,8 @@
     if (!buf || buf.length < 28) return out;
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     if (dv.getUint32(0, true) !== 1) return out;               // 知らない版は読まない
+    const commonOff = dv.getUint32(4, true);
+    const commonCount = dv.getUint32(8, true);
     const indexOff = dv.getUint32(20, true);
     const indexCount = dv.getUint32(24, true);
     if (!indexCount || indexOff + indexCount * 12 > buf.length) return out;
@@ -992,15 +994,29 @@
         for (let k = 0; k < count; k++) {
           const p = pageOff + entryOff + k * 8;
           if (p + 8 > pageEnd) break;
+          if ((dv.getUint32(p + 4, true) & 0x80000000) !== 0) continue; // UNWIND_IS_NOT_FUNCTION_START
           rec.rel.push(BigInt(dv.getUint32(p, true)));         // 画像相対、行 base 不要
         }
       } else if (rec.kind === 3) {                             // 圧縮された形
         const entryOff = dv.getUint16(pageOff + 4, true);
         const count = dv.getUint16(pageOff + 6, true);
+        const encodingsOff = pageOff + 12 <= pageEnd ? dv.getUint16(pageOff + 8, true) : 0;
+        const encodingsCount = pageOff + 12 <= pageEnd ? dv.getUint16(pageOff + 10, true) : 0;
         for (let k = 0; k < count; k++) {
           const p = pageOff + entryOff + k * 4;
           if (p + 4 > pageEnd) break;
-          rec.rel.push(BigInt(dv.getUint32(p, true) & 0x00ffffff)); // 行 funcOffset を後で加算
+          const entry = dv.getUint32(p, true);
+          const encIdx = entry >>> 24;
+          let enc = 0;
+          if (encIdx < commonCount) {
+            const ep = commonOff + encIdx * 4;
+            if (ep + 4 <= buf.length) enc = dv.getUint32(ep, true);
+          } else if (encIdx - commonCount < encodingsCount) {
+            const ep = pageOff + encodingsOff + (encIdx - commonCount) * 4;
+            if (ep + 4 <= pageEnd) enc = dv.getUint32(ep, true);
+          }
+          if ((enc & 0x80000000) !== 0) continue;              // UNWIND_IS_NOT_FUNCTION_START
+          rec.rel.push(BigInt(entry & 0x00ffffff));            // 行 funcOffset を後で加算
         }
       }
       return rec;

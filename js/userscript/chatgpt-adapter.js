@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { CHATGPT_SELECTORS } from './chatgpt-selectors.js';
 
 const CONVERSATION_PATH = /^\/c\/([^/?#]+)/;
@@ -99,7 +100,7 @@ export class ChatGPTDOMAdapter {
     for (const node of nodes) {
       try {
         if (node.closest?.('[id^="hex-"], [data-hex], [data-testid^="conversation-turn-"], [data-message-author-role]')) continue;
-      } catch {}
+      } catch { recordFallback('chatgpt-adapter:catch_L102'); }
       const href = String(node.getAttribute?.('href') || '');
       const label = [
         node.getAttribute?.('aria-label'),
@@ -204,8 +205,8 @@ export class ChatGPTDOMAdapter {
 
   pageErrorSignal(node) {
     if (!node) return null;
-    try { if (node.closest?.('[data-testid^="conversation-turn-"]')) return null; } catch { /* selector unsupported */ }
-    try { if (node.closest?.('[id^="hex-"], [data-hex]')) return null; } catch { /* selector unsupported */ }
+    try { if (node.closest?.('[data-testid^="conversation-turn-"]')) return null; } catch { recordFallback('chatgpt-adapter:catch_L207'); }
+    try { if (node.closest?.('[id^="hex-"], [data-hex]')) return null; } catch { recordFallback('chatgpt-adapter:catch_L208'); }
     if (node.hidden || node.getAttribute?.('aria-hidden') === 'true') return null;
     const text = String(node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
     if (!isFailureText(text)) return null;
@@ -256,14 +257,14 @@ export class ChatGPTDOMAdapter {
           try {
             const enclosing = element.closest?.(selector);
             if (enclosing && !enclosing.closest?.(IGNORED_SCOPE)) found.add(enclosing);
-          } catch { /* selector unsupported */ }
+          } catch { recordFallback('chatgpt-adapter:catch_L259'); }
         }
         return [...found];
       }
       for (const selector of selectors) {
-        try { if (element.matches?.(selector)) found.add(element); } catch { /* selector unsupported */ }
-        try { const enclosing = element.closest?.(selector); if (enclosing) found.add(enclosing); } catch { /* selector unsupported */ }
-        try { for (const node of element.querySelectorAll?.(selector) || []) found.add(node); } catch { /* selector unsupported */ }
+        try { if (element.matches?.(selector)) found.add(element); } catch { recordFallback('chatgpt-adapter:catch_L264'); }
+        try { const enclosing = element.closest?.(selector); if (enclosing) found.add(enclosing); } catch { recordFallback('chatgpt-adapter:catch_L265'); }
+        try { for (const node of element.querySelectorAll?.(selector) || []) found.add(node); } catch { recordFallback('chatgpt-adapter:catch_L266'); }
       }
       return [...found];
     };
@@ -293,7 +294,7 @@ export class ChatGPTDOMAdapter {
         let values = [];
         try { values = root.querySelectorAll?.(selector) || []; } catch { values = []; }
         for (const node of values) if (!seen.has(node)) { seen.add(node); out.push(node); }
-        try { if (root.matches?.(selector) && !seen.has(root)) { seen.add(root); out.push(root); } } catch { /* selector unsupported */ }
+        try { if (root.matches?.(selector) && !seen.has(root)) { seen.add(root); out.push(root); } } catch { recordFallback('chatgpt-adapter:catch_L296'); }
       }
     }
     return out;
@@ -372,11 +373,11 @@ export class ChatGPTConversationRouter {
     try {
       const values = JSON.parse(this.storage?.getItem?.(this.storageKey) || '{}');
       for (const [key, value] of Object.entries(values || {})) if (validConversation(value)) this.bindings.set(key, value);
-    } catch { /* corrupt local routing state is ignored */ }
+    } catch { recordFallback('chatgpt-adapter:catch_L375'); }
   }
 
   persist() {
-    try { this.storage?.setItem?.(this.storageKey, JSON.stringify(Object.fromEntries(this.bindings))); } catch { /* optional */ }
+    try { this.storage?.setItem?.(this.storageKey, JSON.stringify(Object.fromEntries(this.bindings))); } catch { recordFallback('chatgpt-adapter:catch_L379'); }
   }
 
   binding(sessionKey) { return this.bindings.get(String(sessionKey || '')) || null; }
@@ -441,7 +442,7 @@ export class ChatGPTConversationRouter {
     if (control) return control;
     const toggle = this.adapter.sidebarToggle?.();
     if (!toggle) return null;
-    try { toggle.click?.(); } catch {}
+    try { toggle.click?.(); } catch { recordFallback('chatgpt-adapter:catch_L444'); }
     control = await waitFor(() => this.adapter.newChatButton?.() || null, Math.min(timeoutMs ?? this.navigationTimeoutMs, 2500), signal);
     return control || null;
   }
@@ -451,7 +452,7 @@ export class ChatGPTConversationRouter {
     if (link) return link;
     const toggle = this.adapter.sidebarToggle?.();
     if (!toggle) return null;
-    try { toggle.click?.(); } catch {}
+    try { toggle.click?.(); } catch { recordFallback('chatgpt-adapter:catch_L454'); }
     link = await waitFor(() => this.findConversationLink(conversation) || null, Math.min(timeoutMs ?? this.navigationTimeoutMs, 2500), signal);
     return link || null;
   }
@@ -518,7 +519,7 @@ export class ChatGPTModelController {
       try {
         const KeyboardEventCtor = this.adapter.realm?.('KeyboardEvent') || globalThis.KeyboardEvent;
         this.adapter.document?.dispatchEvent?.(new KeyboardEventCtor('keydown', { key: 'Escape', bubbles: true }));
-      } catch { /* optional */ }
+      } catch { recordFallback('chatgpt-adapter:catch_L521'); }
     }
     return options;
   }

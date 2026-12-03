@@ -110,12 +110,26 @@ function liftCilMethodWithManagedFamily(bodyIndex, cilImage, options, methodAuth
   let template = null;
   while (baseOffset < bytecode.length) {
     sharedBudget.checkpoint();
+    const segmentExceptionClauses = baseOffset === 0
+      ? originalBody.exceptionClauses
+      : (originalBody.exceptionClauses || [])
+        .filter((cl) => Number.isSafeInteger(cl.handlerOffset) && cl.handlerOffset >= baseOffset)
+        .map((cl) => ({
+          ...cl,
+          tryOffset: Math.max(0, (cl.tryOffset ?? 0) - baseOffset),
+          handlerOffset: cl.handlerOffset - baseOffset,
+          ...(cl.kind === 'filter' ? {
+            classTokenOrFilter: Number.isSafeInteger(cl.classTokenOrFilter) && cl.classTokenOrFilter >= baseOffset
+              ? cl.classTokenOrFilter - baseOffset
+              : undefined,
+          } : {}),
+        }));
     const segmentBody = baseOffset === 0 ? originalBody : {
       ...originalBody,
       bytecode:bytecode.subarray(baseOffset),
       codeOffset:codeBase + baseOffset,
       headerOffset:(originalBody.headerOffset ?? codeBase) + baseOffset,
-      exceptionClauses:[],
+      exceptionClauses:segmentExceptionClauses,
     };
     const bodies = cilImage.methodBodies.slice();
     bodies[bodyIndex] = segmentBody;
@@ -130,16 +144,25 @@ function liftCilMethodWithManagedFamily(bodyIndex, cilImage, options, methodAuth
     template ||= segment;
     const shifted = segment.bundles.map((bundle) => shiftBundle(bundle, baseOffset));
     const last = shifted.at(-1);
+    const prefixKeys = ['readonly', 'volatile', 'unaligned', 'constrained', 'tail'];
     const globalUnsupportedOffset = last?.bytecodeOffset;
-    if (last && isCilManagedFamilyInstruction(bytecode, globalUnsupportedOffset)) {
+    let innerUnsupportedOffset = globalUnsupportedOffset;
+    if (last?.metadata) {
+      for (const key of prefixKeys) {
+        const end = last.metadata[key]?.provenance?.end;
+        if (Number.isSafeInteger(end) && (innerUnsupportedOffset == null || end > innerUnsupportedOffset)) {
+          innerUnsupportedOffset = end;
+        }
+      }
+    }
+    if (last && isCilManagedFamilyInstruction(bytecode, innerUnsupportedOffset)) {
       merged.push(...shifted.slice(0, -1));
       const operationId = createVMOperationId(segment.methodId, globalUnsupportedOffset, merged.length + 1);
       const lifted = liftCilManagedFamilyInstruction({
-        bytecode, offset:globalUnsupportedOffset, codeBase, cilImage, methodId:segment.methodId,
+        bytecode, offset:innerUnsupportedOffset, codeBase, cilImage, methodId:segment.methodId,
         operationId, nativePointerBits, profileId:cilImage.vmSpecEdition, options,
       });
       let liftedBundle = lifted.bundle;
-      const prefixKeys = ['readonly', 'volatile', 'unaligned', 'constrained', 'tail'];
       const prefixMetadata = {};
       for (const key of prefixKeys) {
         if (last.metadata && last.metadata[key] != null) prefixMetadata[key] = last.metadata[key];
@@ -174,6 +197,7 @@ function liftCilMethodWithManagedFamily(bodyIndex, cilImage, options, methodAuth
           : liftedBundle.callEffects;
         liftedBundle = {
           ...liftedBundle,
+          bytecodeOffset: globalUnsupportedOffset,
           metadata: { ...liftedBundle.metadata, ...prefixMetadata },
           origin: createOriginSet({ operationIds: [operationId], byteRanges: mergedRanges }),
           memoryEffects,

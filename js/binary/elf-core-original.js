@@ -548,6 +548,7 @@ function ptLoadBackedPageEnd(address, size, fileSize, pageStart) {
 }
 
 function rejectAmbiguousPtLoadOverlap(image, index, ph) {
+  if (ph.memsz === 0n) return;
   // Linux maps PT_LOADs at page granularity. A later half-page claim can remap
   // the earlier half of the same page even when the declared p_vaddr/p_memsz
   // intervals are merely adjacent. BinaryImage is intentionally raw-range
@@ -1203,7 +1204,7 @@ function parseRelocations(r, sec, sections, image, bits, elfType, budget, indexe
   const byIndex=indexes?.symbolsByTable?.get(sec.link) || new Map();
   const importBySymbol=indexes?.importsByTable?.get(sec.link) || new Map();
   const target=elfType===ET_REL?sections[sec.info]:null;
-  if(elfType===ET_REL&&!normalSectionIndex(sec.info,sections)){budget.partial(`relocations:${sec.index}:target-section`,`ELF ET_REL relocation section ${sec.index} has invalid sh_info target section ${sec.info}`);return;}
+  if(elfType===ET_REL&&!actualSectionIndex(sec.info,sections)){budget.partial(`relocations:${sec.index}:target-section`,`ELF ET_REL relocation section ${sec.index} has invalid sh_info target section ${sec.info}`);return;}
   for(let i=0;i<count;i++){
     if(!budget.take({inputBytes:ent,records:1,objects:1,operations:2,estimatedHeapBytes:144},`relocations-${sec.index}`))break;
     const p=tableStart+i*ent;let offset,addend=null,symIndex,type;
@@ -1220,7 +1221,8 @@ function parseRelocations(r, sec, sections, image, bits, elfType, budget, indexe
     }else{
       const owner=image.segmentAt(offset);
       if(!owner){budget.partial(`relocations:${sec.index}:unmapped-target`,`ELF relocation section ${sec.index} has a relocation target outside every loaded PT_LOAD memory span`);continue;}
-      const fieldWidth=relocationFieldWidth(Number(image.metadata.machine),type,bits);
+      let fieldWidth=relocationFieldWidth(Number(image.metadata.machine),type,bits);
+      if(fieldWidth===null&&Number(image.metadata.machine)===183&&bits===64&&type===1024&&symIndex!==0){const copySym=byIndex.get(symIndex);if(typeof copySym?.size==='bigint'&&copySym.size>0n)fieldWidth=copySym.size;}
       if(fieldWidth===null){budget.partial(`relocations:${sec.index}:field-width-unknown`,`ELF relocation type ${type} has no supported target-field width for machine ${image.metadata.machine}`);continue;}
       if(typeof fieldWidth==='bigint'&&fieldWidth>0n&&offset+fieldWidth>owner.address+owner.size){budget.partial(`relocations:${sec.index}:target-span`,`ELF relocation section ${sec.index} has a relocation target field crossing the end of its loaded PT_LOAD memory span`);continue;}
     }

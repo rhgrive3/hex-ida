@@ -25,6 +25,12 @@
   const EMPTY_UNAVAILABLE_FACTS = Object.freeze([]);
   const VEX_EVEX_UNAVAILABLE_FACTS = Object.freeze(['decoded-vex-evex-bitfields']);
   const RFLAGS_X87_FAMILIES = new Set(['fcomi', 'fcomip', 'fcompi', 'fucomi', 'fucomip', 'fucompi']);
+  const CONDITION_CODES = new Set([
+    'e', 'z', 'ne', 'nz', 'a', 'nbe', 'ae', 'nb', 'nc', 'b', 'c', 'nae',
+    'be', 'na', 'g', 'nle', 'ge', 'nl', 'l', 'nge', 'le', 'ng',
+    's', 'ns', 'o', 'no', 'p', 'pe', 'np', 'po',
+  ]);
+  const J_ONLY_CONDITION_CODES = new Set(['cxz', 'ecxz', 'rcxz']);
 
   function u8(M, pointer) {
     if (M.HEAPU8) return M.HEAPU8[pointer];
@@ -114,10 +120,16 @@
 
   function vectorPrefix(rawBytes) {
     let cursor = 0;
-    while (cursor < rawBytes.length && LEGACY_PREFIX_LUT[rawBytes[cursor]] === 1) cursor++;
-    // REX cannot legally precede a VEX/XOP/EVEX escape prefix (#UD per
-    // AMD64 APM Vol.3); such a byte sequence is not a vector-prefixed
-    // instruction and must not produce vector prefix metadata.
+    let hasForbiddenLegacy = false;
+    while (cursor < rawBytes.length && LEGACY_PREFIX_LUT[rawBytes[cursor]] === 1) {
+      const byte = rawBytes[cursor];
+      if (byte === 0x66 || byte === 0xf2 || byte === 0xf3 || byte === 0xf0) hasForbiddenLegacy = true;
+      cursor++;
+    }
+    // 66/F2/F3/F0 and REX cannot legally precede a VEX/XOP/EVEX escape prefix
+    // (#UD per Intel SDM / AMD64 APM Vol.3); such a byte sequence is not a
+    // vector-prefixed instruction and must not produce vector prefix metadata.
+    if (hasForbiddenLegacy) return null;
     if (cursor < rawBytes.length && rawBytes[cursor] >= 0x40 && rawBytes[cursor] <= 0x4f) return null;
     const lead = rawBytes[cursor];
     const width = lead === 0xc5 ? 2 : lead === 0xc4 ? 3 : lead === 0x62 ? 4 : 0;
@@ -135,7 +147,10 @@
     for (const prefix of ['cmov','set','j']) {
       if (!name.startsWith(prefix) || name === 'jmp') continue;
       const suffix = name.slice(prefix.length);
-      return suffix || null;
+      if (CONDITION_CODES.has(suffix) || (prefix === 'j' && J_ONLY_CONDITION_CODES.has(suffix))) {
+        return suffix;
+      }
+      return null;
     }
     return null;
   }
@@ -304,7 +319,7 @@
       modrm:u8(M, x86 + 10),
       sib:u8(M, x86 + 11),
       displacement:i64(M, x86 + 16),
-      sibIndex:capstoneString(M, 'cs_reg_name', handle, u32(M, x86 + 24)),
+      sibIndex:memoryIndexName(M, handle, u32(M, x86 + 24)),
       sibScale:i32(M, x86 + 28),
       sibBase:capstoneString(M, 'cs_reg_name', handle, u32(M, x86 + 32)),
       eflags:i64(M, x86 + 56),

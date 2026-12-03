@@ -211,6 +211,29 @@ struct LoweringCtx {
   uint32_t* partial_call_count = nullptr;
   uint32_t* guessed_call_count = nullptr;
   bool objc_c_syntax = false;
+  bool promote_sp = false;
+  const uint8_t* has_sp_off = nullptr;
+  const int64_t* sp_off = nullptr;
+  struct PromotedStackSlot {
+    int64_t offset;
+    uint8_t mem_bytes;
+    CType type;
+    char name[24];
+    uint16_t name_len;
+  };
+  const PromotedStackSlot* stack_slots = nullptr;
+  uint32_t stack_slot_count = 0u;
+
+  const PromotedStackSlot* find_stack_slot(uint32_t raw_addr) const {
+    if (!promote_sp || !has_sp_off || !sp_off || !stack_slots || stack_slot_count == 0u) return nullptr;
+    const uint32_t id = follow_copies(insts, inst_count, raw_addr);
+    if (id == kNoVal || id >= inst_count || has_sp_off[id] == 0u) return nullptr;
+    const int64_t off = sp_off[id];
+    for (uint32_t i = 0u; i < stack_slot_count; ++i) {
+      if (stack_slots[i].offset == off) return &stack_slots[i];
+    }
+    return nullptr;
+  }
 
   const LoweredCallInfo* find_lowered_call(uint32_t inst_idx) const {
     if (!lowered_calls) return nullptr;
@@ -307,6 +330,9 @@ struct LoweringCtx {
                           bool is_signed, bool is_fp, uint64_t pc, uint32_t blk,
                           uint32_t depth) const {
     const CType elem_ty = ctype_for_mem_bytes(mem_bytes, is_signed, is_fp);
+    if (const PromotedStackSlot* slot = find_stack_slot(addr_val)) {
+      return builder->make_var(hex::StringView(slot->name, slot->name_len), slot->type, pc, blk);
+    }
     if (ptr_accesses && inst_idx < inst_count) {
       const PtrAccessInfo& pa = ptr_accesses[inst_idx];
       if (pa.kind == PTR_EXPR_ARRAY_INDEX && pa.base_val != kNoVal && pa.index_val != kNoVal) {
@@ -345,6 +371,9 @@ struct LoweringCtx {
       }
     }
     CExpr* ptr = build_val_expr(addr_val, depth + 1u);
+    if (ptr && ptr->type.ptr_depth == 0u && ptr->type.kind != CTYPE_PTR) {
+      ptr = builder->make_cast(CType::ptr_to(elem_ty), ptr, pc, blk);
+    }
     return builder->make_deref(ptr, elem_ty, pc, blk);
   }
 
@@ -502,9 +531,18 @@ struct LoweringCtx {
         return builder->make_binary(CBIN_MUL, build_val_expr(ins.src0, depth + 1u),
                                     build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
       case OP_UDIV:
-      case OP_SDIV:
         return builder->make_binary(CBIN_DIV, build_val_expr(ins.src0, depth + 1u),
                                     build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_SDIV: {
+        const uint8_t bits =
+            (ins.width == 8u || ins.width == 16u || ins.width == 32u || ins.width == 64u)
+                ? ins.width
+                : 64u;
+        const CType sty = CType::i(bits);
+        CExpr* lhs = builder->make_cast(sty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+        CExpr* rhs = builder->make_cast(sty, build_val_expr(ins.src1, depth + 1u), pc, blk);
+        return builder->make_binary(CBIN_DIV, lhs, rhs, sty, pc, blk);
+      }
       case OP_AND:
         return builder->make_binary(CBIN_BIT_AND, build_val_expr(ins.src0, depth + 1u),
                                     build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
@@ -518,9 +556,18 @@ struct LoweringCtx {
         return builder->make_binary(CBIN_SHL, build_val_expr(ins.src0, depth + 1u),
                                     build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
       case OP_LSR:
-      case OP_ASR:
         return builder->make_binary(CBIN_SHR, build_val_expr(ins.src0, depth + 1u),
                                     build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_ASR: {
+        const uint8_t bits =
+            (ins.width == 8u || ins.width == 16u || ins.width == 32u || ins.width == 64u)
+                ? ins.width
+                : 64u;
+        const CType sty = CType::i(bits);
+        CExpr* lhs = builder->make_cast(sty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+        CExpr* rhs = build_val_expr(ins.src1, depth + 1u);
+        return builder->make_binary(CBIN_SHR, lhs, rhs, sty, pc, blk);
+      }
 
       case OP_NEG:
       case OP_FP_NEG:
@@ -529,8 +576,32 @@ struct LoweringCtx {
       case OP_NOT:
         return builder->make_unary(CUN_BIT_NOT, build_val_expr(ins.src0, depth + 1u), ty, pc, blk);
 
-      case OP_SEXT:
-      case OP_ZEXT:
+      case OP_SEXT: {
+        CExpr* src = build_val_expr(ins.src0, depth + 1u);
+        const uint8_t dst_bits =
+            (ins.width == 8u || ins.width == 16u || ins.width == 32u || ins.width == 64u)
+                ? ins.width
+                : 64u;
+        const uint8_t src_bits =
+            (ins.imm == 8ULL || ins.imm == 16ULL || ins.imm == 32ULL)
+                ? static_cast<uint8_t>(ins.imm)
+                : 0u;
+        if (src_bits > 0u && src_bits < dst_bits) {
+          src = builder->make_cast(CType::i(src_bits), src, pc, blk);
+        }
+        return builder->make_cast(CType::i(dst_bits), src, pc, blk);
+      }
+      case OP_ZEXT: {
+        CExpr* src = build_val_expr(ins.src0, depth + 1u);
+        const uint8_t src_bits =
+            (ins.imm == 8ULL || ins.imm == 16ULL || ins.imm == 32ULL)
+                ? static_cast<uint8_t>(ins.imm)
+                : 0u;
+        if (src_bits > 0u) {
+          return builder->make_cast(CType::u(src_bits), src, pc, blk);
+        }
+        return builder->make_cast(ty, src, pc, blk);
+      }
       case OP_FP_CVT:
       case OP_FP_SCVTF:
       case OP_FP_UCVTF:
@@ -816,6 +887,199 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   }
 
   // ---------------------------------------------------------------------------
+  // Stage 3b: Non-escaped constant-offset [sp + off] stack-slot promotion
+  // ---------------------------------------------------------------------------
+  uint32_t entry_sp_id = kNoVal;
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    if (!input.insts[i].dead && input.insts[i].op == OP_PARAM &&
+        input.insts[i].reg_class == REG_CLASS_SP) {
+      entry_sp_id = i;
+      break;
+    }
+  }
+  uint8_t* has_sp_off = nullptr;
+  int64_t* sp_off = nullptr;
+  static constexpr uint32_t kMaxPromotedStackSlots = 64u;
+  LoweringCtx::PromotedStackSlot* stack_slots = nullptr;
+  uint32_t stack_slot_count = 0u;
+  bool promote_sp = false;
+
+  if (entry_sp_id != kNoVal) {
+    has_sp_off = hex::arena_alloc_zeroed<uint8_t>(arena, inst_count > 0u ? inst_count : 1u);
+    sp_off = hex::arena_alloc_zeroed<int64_t>(arena, inst_count > 0u ? inst_count : 1u);
+    if (has_sp_off && sp_off) {
+      has_sp_off[entry_sp_id] = 1u;
+      sp_off[entry_sp_id] = 0LL;
+      for (uint32_t pass = 0u; pass < 3u; ++pass) {
+        bool changed = false;
+        for (uint32_t i = 0u; i < inst_count; ++i) {
+          if (has_sp_off[i] != 0u || input.insts[i].dead != 0u) continue;
+          const IrInst& ins = input.insts[i];
+          if (ins.op == OP_COPY) {
+            const uint32_t s0 = follow_copies(input.insts, inst_count, ins.src0);
+            if (s0 != kNoVal && s0 < inst_count && has_sp_off[s0] != 0u) {
+              has_sp_off[i] = 1u;
+              sp_off[i] = sp_off[s0];
+              changed = true;
+            }
+          } else if (ins.op == OP_ADD) {
+            const uint32_t s0 = follow_copies(input.insts, inst_count, ins.src0);
+            const uint32_t s1 = follow_copies(input.insts, inst_count, ins.src1);
+            if (s0 != kNoVal && s0 < inst_count && s1 != kNoVal && s1 < inst_count) {
+              if (has_sp_off[s0] != 0u && input.insts[s1].op == OP_CONST) {
+                has_sp_off[i] = 1u;
+                sp_off[i] = sp_off[s0] + static_cast<int64_t>(input.insts[s1].imm);
+                changed = true;
+              } else if (has_sp_off[s1] != 0u && input.insts[s0].op == OP_CONST) {
+                has_sp_off[i] = 1u;
+                sp_off[i] = sp_off[s1] + static_cast<int64_t>(input.insts[s0].imm);
+                changed = true;
+              }
+            }
+          } else if (ins.op == OP_SUB) {
+            const uint32_t s0 = follow_copies(input.insts, inst_count, ins.src0);
+            const uint32_t s1 = follow_copies(input.insts, inst_count, ins.src1);
+            if (s0 != kNoVal && s0 < inst_count && s1 != kNoVal && s1 < inst_count &&
+                has_sp_off[s0] != 0u && input.insts[s1].op == OP_CONST) {
+              has_sp_off[i] = 1u;
+              sp_off[i] = sp_off[s0] - static_cast<int64_t>(input.insts[s1].imm);
+              changed = true;
+            }
+          }
+        }
+        if (!changed) break;
+      }
+
+      auto is_sp_val = [&](uint32_t raw) -> bool {
+        const uint32_t id = follow_copies(input.insts, inst_count, raw);
+        return (id != kNoVal && id < inst_count && has_sp_off[id] != 0u);
+      };
+
+      bool sp_escaped = false;
+      for (uint32_t i = 0u; i < inst_count && !sp_escaped; ++i) {
+        const IrInst& ins = input.insts[i];
+        if (ins.dead != 0u || ins.op == OP_NOP || ins.op == OP_PARAM) continue;
+        if (ins.op == OP_COPY) continue;
+        if ((ins.op == OP_ADD || ins.op == OP_SUB) && has_sp_off[i] != 0u) continue;
+        if (ins.op == OP_LOAD || ins.op == OP_MEM_LOAD || ins.op == OP_ATOMIC_LOAD) {
+          if (is_sp_val(ins.src0)) {
+            const uint32_t s0 = follow_copies(input.insts, inst_count, ins.src0);
+            if (sp_off[s0] >= 0LL) sp_escaped = true;
+          }
+          if (is_sp_val(ins.src1) || is_sp_val(ins.src2)) sp_escaped = true;
+          continue;
+        }
+        if (ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE) {
+          if (is_sp_val(ins.src0)) {
+            const uint32_t s0 = follow_copies(input.insts, inst_count, ins.src0);
+            if (sp_off[s0] >= 0LL) sp_escaped = true;
+          }
+          if (is_sp_val(ins.src1) || is_sp_val(ins.src2)) sp_escaped = true;
+          continue;
+        }
+        if (is_sp_val(ins.src0) || is_sp_val(ins.src1) || is_sp_val(ins.src2)) {
+          sp_escaped = true;
+        }
+        if (input.call_abi && (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL)) {
+          if (const SsaCallSite* cs = find_call_site(input.call_abi, i)) {
+            const uint32_t ma = (cs->arg_count < hex::abi::kMaxClassifierArgs)
+                                    ? cs->arg_count
+                                    : hex::abi::kMaxClassifierArgs;
+            for (uint32_t a = 0u; a < ma; ++a) {
+              if (is_sp_val(cs->arg_value_ids[a])) sp_escaped = true;
+            }
+          }
+        }
+        if (input.phi_args && ins.phi_cnt > 0u) {
+          for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+            const uint32_t p = ins.phi_off + k;
+            if (p < input.phi_arg_count && is_sp_val(input.phi_args[p].val)) sp_escaped = true;
+          }
+        }
+      }
+      for (uint32_t b = 0u; b < input.block_count && !sp_escaped; ++b) {
+        const BlockTerm& t = input.block_terms[b];
+        if (is_sp_val(t.val)) sp_escaped = true;
+        if (t.op == TERM_COND_FLAG && block_cmps[b].op != CMP_NONE && block_cmps[b].is_const == 0u) {
+          if (is_sp_val(block_cmps[b].lhs) || is_sp_val(block_cmps[b].rhs)) sp_escaped = true;
+        }
+      }
+
+      if (!sp_escaped) {
+        stack_slots = hex::arena_alloc_zeroed<LoweringCtx::PromotedStackSlot>(arena, kMaxPromotedStackSlots);
+        bool ok_slots = (stack_slots != nullptr);
+        for (uint32_t i = 0u; i < inst_count && ok_slots; ++i) {
+          const IrInst& ins = input.insts[i];
+          if (ins.dead != 0u) continue;
+          const bool is_ld = (ins.op == OP_LOAD || ins.op == OP_MEM_LOAD || ins.op == OP_ATOMIC_LOAD);
+          const bool is_st = (ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE);
+          if (!is_ld && !is_st) continue;
+          const uint32_t s0 = follow_copies(input.insts, inst_count, ins.src0);
+          if (s0 == kNoVal || s0 >= inst_count || has_sp_off[s0] == 0u) continue;
+          const int64_t off = sp_off[s0];
+          const uint8_t bytes = ins.mem_bytes
+                                    ? ins.mem_bytes
+                                    : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
+          if (bytes == 0u || bytes > 8u) { ok_slots = false; break; }
+          const bool is_s = ((ins.mem_flags & IR_MEM_SIGNED) != 0u) || (ins.is_signed_hint != 0u);
+          const bool is_fp = ((ins.mem_flags & IR_MEM_FP_SIMD) != 0u) || (ins.reg_class == REG_CLASS_VEC);
+          bool found = false;
+          for (uint32_t k = 0u; k < stack_slot_count; ++k) {
+            const int64_t a0 = stack_slots[k].offset;
+            const int64_t a1 = a0 + static_cast<int64_t>(stack_slots[k].mem_bytes);
+            const int64_t b0 = off;
+            const int64_t b1 = off + static_cast<int64_t>(bytes);
+            if (a0 == b0 && stack_slots[k].mem_bytes == bytes) {
+              found = true;
+              break;
+            }
+            if (a0 < b1 && b0 < a1) {
+              ok_slots = false;
+              break;
+            }
+          }
+          if (!ok_slots) break;
+          if (!found) {
+            if (stack_slot_count >= kMaxPromotedStackSlots) { ok_slots = false; break; }
+            auto& sl = stack_slots[stack_slot_count++];
+            sl.offset = off;
+            sl.mem_bytes = bytes;
+            sl.type = ctype_for_mem_bytes(bytes, is_s, is_fp);
+            const uint64_t abs_off = static_cast<uint64_t>(-off);
+            char num[20];
+            uint32_t nd = 0u;
+            uint64_t v = abs_off;
+            do { num[nd++] = static_cast<char>('0' + (v % 10ULL)); v /= 10ULL; } while (v != 0ULL && nd < 20u);
+            sl.name[0] = 's'; sl.name[1] = 'v'; sl.name[2] = '_';
+            for (uint32_t d = 0u; d < nd; ++d) sl.name[3u + d] = num[nd - 1u - d];
+            sl.name_len = static_cast<uint16_t>(3u + nd);
+            sl.name[sl.name_len] = '\0';
+          }
+        }
+        if (ok_slots) {
+          promote_sp = true;
+          // Sort slots by descending offset (smallest abs offset first) for deterministic decl order.
+          for (uint32_t i = 1u; i < stack_slot_count; ++i) {
+            auto cur = stack_slots[i];
+            uint32_t j = i;
+            while (j > 0u && stack_slots[j - 1u].offset < cur.offset) {
+              stack_slots[j] = stack_slots[j - 1u];
+              --j;
+            }
+            stack_slots[j] = cur;
+          }
+          // Do not materialize dead SP-arithmetic temps once all SP accesses are promoted.
+          for (uint32_t i = 0u; i < inst_count; ++i) {
+            if (has_sp_off[i] != 0u) materialized[i] = 0u;
+          }
+        } else {
+          stack_slot_count = 0u;
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Stage 4: Build C AST statements & StructurerBlock CFG on the same Arena
   // ---------------------------------------------------------------------------
   CAstBuilder builder(&arena);
@@ -838,6 +1102,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   lctx.partial_call_count = &res.partial_call_count;
   lctx.guessed_call_count = &res.guessed_call_count;
   lctx.objc_c_syntax = config.objc_c_syntax || (input.user_ctx && input.user_ctx->objc_c_syntax);
+  lctx.promote_sp = promote_sp;
+  lctx.has_sp_off = has_sp_off;
+  lctx.sp_off = sp_off;
+  lctx.stack_slots = stack_slots;
+  lctx.stack_slot_count = stack_slot_count;
 
   StructurerBlock* sblocks = hex::arena_alloc_zeroed<StructurerBlock>(arena, input.block_count);
   uint32_t* blk_stmt_counts = hex::arena_alloc_zeroed<uint32_t>(arena, input.block_count);
@@ -966,10 +1235,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   // Stage 6: Assemble CFuncAst (header + params + materialized locals) & Print
   // ---------------------------------------------------------------------------
   uint32_t param_count = 0u;
-  uint32_t local_count = 0u;
+  uint32_t local_count = promote_sp ? stack_slot_count : 0u;
   for (uint32_t i = 0u; i < name_table.var_count; ++i) {
     const IrVarNameEntry& ve = name_table.vars[i];
     if (ve.kind == IR_VAR_PARAM || ve.kind == IR_VAR_SWIFT_SPECIAL) {
+      if (promote_sp && ve.inst_idx == entry_sp_id) continue;
       ++param_count;
     } else if (ve.kind == IR_VAR_LOCAL && ve.inst_idx < inst_count && materialized[ve.inst_idx] != 0u) {
       ++local_count;
@@ -984,12 +1254,33 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
     return res;
   }
 
+  auto upgrade_array_base_type = [&](uint32_t idx, CType ty) -> CType {
+    if (ty.ptr_depth > 0u || ty.kind == CTYPE_PTR || !ptr_accesses) return ty;
+    for (uint32_t k = 0u; k < inst_count; ++k) {
+      if (ptr_accesses[k].kind == PTR_EXPR_ARRAY_INDEX &&
+          follow_copies(input.insts, inst_count, ptr_accesses[k].base_val) == idx) {
+        const IrInst& ai = input.insts[k];
+        const uint8_t bytes = ai.mem_bytes
+                                  ? ai.mem_bytes
+                                  : static_cast<uint8_t>((ai.width ? ai.width : 64u) / 8u);
+        const bool is_s = ((ai.mem_flags & IR_MEM_SIGNED) != 0u) || (ai.is_signed_hint != 0u);
+        const bool is_fp = ((ai.mem_flags & IR_MEM_FP_SIMD) != 0u) || (ai.reg_class == REG_CLASS_VEC);
+        return CType::ptr_to(ctype_for_mem_bytes(bytes, is_s, is_fp));
+      }
+    }
+    return ty;
+  };
+
   uint32_t pi = 0u;
   uint32_t li = 0u;
   for (uint32_t i = 0u; i < name_table.var_count; ++i) {
     const IrVarNameEntry& ve = name_table.vars[i];
     const uint32_t idx = ve.inst_idx;
-    const CType ty = resolve_inst_ctype(builder, input.insts, inst_count, idx, input.types, input.call_abi, false);
+    if (promote_sp && (ve.kind == IR_VAR_PARAM || ve.kind == IR_VAR_SWIFT_SPECIAL) && idx == entry_sp_id) {
+      continue;
+    }
+    const CType ty = upgrade_array_base_type(
+        idx, resolve_inst_ctype(builder, input.insts, inst_count, idx, input.types, input.call_abi, false));
     const uint64_t pc = (idx < inst_count) ? input.insts[idx].pc : 0ULL;
     const uint32_t blk = (idx < inst_count) ? input.insts[idx].block : kNoVal;
     const hex::StringView nm(ve.final_name, ve.final_name_len);
@@ -998,6 +1289,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
       params[pi++] = builder.make_decl(nm, ty, nullptr, {}, pc, blk, true);
     } else if (ve.kind == IR_VAR_LOCAL && idx < inst_count && materialized[idx] != 0u) {
       locals[li++] = builder.make_decl(nm, ty, nullptr, {}, pc, blk, false);
+    }
+  }
+  if (promote_sp && stack_slots) {
+    for (uint32_t s = 0u; s < stack_slot_count; ++s) {
+      const hex::StringView nm(stack_slots[s].name, stack_slots[s].name_len);
+      locals[li++] = builder.make_decl(nm, stack_slots[s].type, nullptr, {}, 0ULL, input.entry_block, false);
     }
   }
 

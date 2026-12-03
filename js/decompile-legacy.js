@@ -2345,23 +2345,39 @@ function condText(cond, ctx) {
     }
     if (cond.cmp.op === 'cmn' || cond.cmp.op === 'adds') {
       const sum = '(' + cond.cmp.left + ' + ' + cond.cmp.right + ')';
-      if (cond.cc === 'eq' || cond.cc === 'ne' || cond.cc === 'lt' || cond.cc === 'le' || cond.cc === 'gt' || cond.cc === 'ge') {
+      const uTy = cond.cmp.bits === 32 ? 'uint32' : 'uint64';
+      const sTy = cond.cmp.bits === 32 ? 'int32' : 'int64';
+      const uSum = '((' + uTy + ')(' + cond.cmp.left + ') + (' + uTy + ')(' + cond.cmp.right + '))';
+      if (cond.cc === 'eq' || cond.cc === 'ne') {
         return sum + ' ' + op + ' 0';
       }
-      if (cond.cc === 'mi' || cond.cc === 'pl') return sum + ' ' + op;
+      if (cond.cc === 'lt' || cond.cc === 'le' || cond.cc === 'gt' || cond.cc === 'ge') {
+        const sA = '(' + sTy + ')(' + cond.cmp.left + ')';
+        const sB = '(' + sTy + ')(' + cond.cmp.right + ')';
+        const sSum = '(' + sTy + ')' + uSum;
+        const nNeV = '((' + sA + ' < 0 && ' + sB + ' < 0) || ((' + sA + ' < 0 || ' + sB + ' < 0) && ' + sSum + ' < 0))';
+        if (cond.cc === 'lt') return nNeV;
+        if (cond.cc === 'ge') return '!(' + nNeV + ')';
+        if (cond.cc === 'le') return '(' + uSum + ' == 0 || ' + nNeV + ')';
+        return '(' + uSum + ' != 0 && !(' + nNeV + '))';
+      }
+      if (cond.cc === 'mi' || cond.cc === 'pl') return '(' + sTy + ')' + uSum + ' ' + op;
       if (cond.cc === 'cs' || cond.cc === 'hs') {
-        const uTy = cond.cmp.bits === 32 ? 'uint32' : 'uint64';
-        return '((' + uTy + ')' + sum + ' < (' + uTy + ')(' + cond.cmp.left + '))';
+        return '(' + uSum + ' < (' + uTy + ')(' + cond.cmp.left + '))';
       }
       if (cond.cc === 'cc' || cond.cc === 'lo') {
-        const uTy = cond.cmp.bits === 32 ? 'uint32' : 'uint64';
-        return '((' + uTy + ')' + sum + ' >= (' + uTy + ')(' + cond.cmp.left + '))';
+        return '(' + uSum + ' >= (' + uTy + ')(' + cond.cmp.left + '))';
       }
     }
-    if ((cond.cmp.op === 'fcmp' || cond.cmp.op === 'fcmpe') && (cond.cc === 'mi' || cond.cc === 'pl')) {
-      return cond.cc === 'mi'
-        ? (cond.cmp.left + ' < ' + cond.cmp.right)
-        : ('!(' + cond.cmp.left + ' < ' + cond.cmp.right + ')');
+    if (cond.cmp.op === 'fcmp' || cond.cmp.op === 'fcmpe') {
+      if (cond.cc === 'mi' || cond.cc === 'lo' || cond.cc === 'cc') return cond.cmp.left + ' < ' + cond.cmp.right;
+      if (cond.cc === 'ls') return cond.cmp.left + ' <= ' + cond.cmp.right;
+      if (cond.cc === 'ge') return cond.cmp.left + ' >= ' + cond.cmp.right;
+      if (cond.cc === 'gt') return cond.cmp.left + ' > ' + cond.cmp.right;
+      if (cond.cc === 'hi') return '!(' + cond.cmp.left + ' <= ' + cond.cmp.right + ')';
+      if (cond.cc === 'pl' || cond.cc === 'hs' || cond.cc === 'cs') return '!(' + cond.cmp.left + ' < ' + cond.cmp.right + ')';
+      if (cond.cc === 'lt') return '!(' + cond.cmp.left + ' >= ' + cond.cmp.right + ')';
+      if (cond.cc === 'le') return '!(' + cond.cmp.left + ' > ' + cond.cmp.right + ')';
     }
     if (cond.cmp.op === 'subs' && cond.cmp.inPlaceDst &&
         /^(eq|ne|mi|pl|lt|le|gt|ge)$/.test(cond.cc)) {
