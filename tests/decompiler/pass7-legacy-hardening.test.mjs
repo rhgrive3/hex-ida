@@ -99,7 +99,9 @@ test('Group 1: ELF GOT __stack_chk_guard lowers to global_<HEX> and stack array 
     const closed = { ...res, pseudocode: code };
     closeFunctionOutput(closed);
     assert.match(closed.pseudocode, /static uint64 global_1FFD0\b/, `expected closure to synthesize global_1FFD0:\n${closed.pseudocode}`);
-    execFileSync('gcc', ['-fsyntax-only', '-x', 'c', '-'], {
+    assert.match(closed.pseudocode, /extern void __stack_chk_fail\(void\);/);
+    assert.match(closed.pseudocode, /#define stack_chk_fail __stack_chk_fail/);
+    execFileSync('gcc', ['-fsyntax-only', '-Werror=implicit-function-declaration', '-x', 'c', '-'], {
       input: closed.pseudocode,
       stdio: ['pipe', 'pipe', 'pipe'],
     });

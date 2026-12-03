@@ -44,7 +44,7 @@ function checkGccSyntax(cCode, label, headers = [], extraPreamble = '') {
   const inc = headers.map((h) => `#include <${h}>`).join('\n');
   const wrapped = `${inc}\n#include <stdint.h>\n#define __asm(x) ((void)0)\ntypedef unsigned long long uint64;\ntypedef long long int64;\ntypedef unsigned int uint32;\ntypedef int int32;\ntypedef unsigned short uint16;\ntypedef short int16;\ntypedef unsigned char uint8;\ntypedef signed char int8;\ntypedef unsigned __int128 uint128;\n${extraPreamble}\n${cCode}\n`;
   try {
-    execFileSync('gcc', ['-fsyntax-only', '-x', 'c', '-'], {
+    execFileSync('gcc', ['-fsyntax-only', '-Werror=int-conversion', '-x', 'c', '-'], {
       input: wrapped,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -69,7 +69,27 @@ test('Fix 1: callStatement emits bare statement / tail return for void calls (fr
     const code = decompiledText(res);
     assert.match(code, /\bfree\([^)]+\);/, `expected bare free(...) call:\n${code}`);
     assert.doesNotMatch(code, /=\s*free\(/, `void call free() must not be assigned:\n${code}`);
+    assert.equal(res.types.args.find((a) => a.index === 0)?.type, 'void *');
     checkGccSyntax(code, 'void_call_free', ['stdlib.h']);
+  }
+
+  // An address computed in a GP register needs an explicit pointer conversion,
+  // not an invented incoming pointer parameter or implicit integer conversion.
+  {
+    const { model, opts } = makeModel([
+      'stp x29, x30, [sp, #-0x10]!',
+      'mov x29, sp',
+      'mov x0, #0x1234',
+      'bl #0x200000',
+      'mov w0, #0',
+      'ldp x29, x30, [sp], #0x10',
+      'ret',
+    ], { symbols: new Map([[0x200000n, '_free']]) });
+    const res = decompileLegacy(model, opts);
+    const code = decompiledText(res);
+    assert.match(code, /\bfree\(\(void \*\)\(uintptr_t\)\(/, code);
+    assert.ok(!res.types.args.some((a) => a.index === 0));
+    checkGccSyntax(code, 'void_call_free_computed', ['stdlib.h']);
   }
 
   // PLT-decorated void call (free@plt): still recognized as void, never assigned

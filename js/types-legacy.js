@@ -19,6 +19,8 @@
  * の両方ができます。
  */
 
+import { normalizeExternalSymbol } from './decompiler/call-prototypes.js';
+
 /* ── 基本の型 ───────────────────────────────────────────── */
 
 export const BASIC_TYPES = [
@@ -234,9 +236,20 @@ export function inferTypes(model) {
     }
 
     /* 呼び出しの引数。よく知られた API なら型はそこから来る */
-    if (insn.isCall) {
+    if (insn.isCall || insn.isTailCall || insn.tailCall) {
       const name = insn.callTarget != null && model.calls
         ? (model.calls.find((c) => c.row === insn.row) || {}).name : null;
+      // free consumes a pointer. Attribute that evidence only to a proven
+      // full-width entry argument, never to a clobbered or computed value.
+      if (normalizeExternalSymbol(name) === 'free') {
+        const owner = alias.get('x0');
+        if (owner) {
+          const e = argEvi(owner);
+          e.pointer++;
+          noteSize(e, 8);
+          e.notes.push({ row: insn.row, why: 'free: pointer argument' });
+        }
+      }
       if (name && /objc_msgSend/.test(name)) {
         const owner = alias.get('x0');
         if (owner) {
