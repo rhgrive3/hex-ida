@@ -75,6 +75,7 @@ import { createManualRecoveryPopoverController, renderManualRecoveryPopover } fr
 import { refineAppleSwiftDecompile } from '../decompiler/apple-arc-swift-pass.js';
 import { formatCleanViewLines, formatCleanViewText } from '../decompiler/clean-view.js';
 import { getCanonicalCounts } from './canonical-counts.js';
+import { buildVirtualFolderTree } from '../analysis/virtual-tree.js';
 
 const CALLGRAPH_ROLE_NAMES = Object.freeze({
   0: 'normal',
@@ -896,6 +897,8 @@ export class V6Workbench {
     this._stlByFunc = new Map();
     this._wasmAnalysis = null;
     this._wasmIndex = null;
+    this._progressiveVirtualTree = null;
+    this._progressiveVirtualTreeKey = null;
 
     this._activePopoverCleanup = null;
     this._activePopoverKind = null;
@@ -1475,8 +1478,64 @@ export class V6Workbench {
     return this._wasmIndex?.objcMethods ?? this._wasmAnalysis?.objcMethods ?? null;
   }
 
+  refreshProgressiveVirtualTree({ force = false } = {}) {
+    const app = this.app;
+    const sym = app?.symbols || null;
+    const funcs = sym?.funcs || null;
+    const fnCount = sym?.functionCount ?? funcs?.length ?? 0;
+    const cxxRtti = this._wasmIndex?.cxxRtti ?? this._wasmAnalysis?.cxxRtti ?? app?.cxxRtti ?? null;
+    const objcSwift = this._wasmIndex?.objcSwift ?? this._wasmAnalysis?.objcSwift ?? null;
+    const unifiedMetadata = this._wasmIndex?.unifiedMetadata ?? this._wasmAnalysis?.unifiedMetadata ?? null;
+    const hasInputs = Boolean(
+      (funcs && funcs.length > 0)
+      || fnCount > 0
+      || (cxxRtti && (cxxRtti.classes?.length > 0 || cxxRtti.byFunction?.size > 0))
+      || (objcSwift && objcSwift.counts?.total > 0)
+      || (unifiedMetadata && unifiedMetadata.classes?.length > 0)
+    );
+    if (!hasInputs) {
+      this._progressiveVirtualTree = null;
+      this._progressiveVirtualTreeKey = null;
+      return null;
+    }
+    const key = [
+      app?.backend?.gen ?? 0,
+      sym?.gen ?? 0,
+      fnCount,
+      this._autoNamedFunctions?.size ?? 0,
+      Boolean(app?.objcModel || app?.objcRuntime),
+      Boolean(app?.swiftModel || app?.swiftRuntime),
+      Boolean(cxxRtti),
+      Boolean(objcSwift),
+      Boolean(unifiedMetadata),
+    ].join(':');
+    if (!force && this._progressiveVirtualTree && this._progressiveVirtualTreeKey === key) {
+      return this._progressiveVirtualTree;
+    }
+    try {
+      const tree = buildVirtualFolderTree({
+        symbols: sym,
+        functions: funcs,
+        cxxRtti,
+        objcSwift,
+        unifiedMetadata,
+      });
+      if (tree && typeof tree.getChildren === 'function' && ((tree.nodes?.size ?? 0) > 1 || (tree.functionToFolderId?.size ?? 0) > 0)) {
+        tree.isProgressive = true;
+        this._progressiveVirtualTree = tree;
+        this._progressiveVirtualTreeKey = key;
+        return tree;
+      }
+    } catch {
+      recordFallback('v6-workbench-bridge:progressive_virtual_tree');
+    }
+    return null;
+  }
+
   getVirtualTree() {
-    return this._wasmIndex?.virtualTree ?? this._wasmAnalysis?.virtualTree ?? null;
+    const full = this._wasmIndex?.virtualTree ?? this._wasmAnalysis?.virtualTree ?? null;
+    if (full) return full;
+    return this.refreshProgressiveVirtualTree();
   }
 
   getTinyFunctions() {
@@ -2277,6 +2336,8 @@ export class V6Workbench {
   }
 
   _resetBinaryScopedState({ clearInjectedHexSigLoader = false } = {}) {
+    this._progressiveVirtualTree = null;
+    this._progressiveVirtualTreeKey = null;
     this._clearRecoveryStores();
     if (this.globalTypeMap) {
       this.globalTypeMap.entries?.clear?.();
@@ -2563,6 +2624,8 @@ export class V6Workbench {
       this.hexsigIndex = new HexSigIndex();
       this._wasmAnalysis = null;
       this._wasmIndex = null;
+      this._progressiveVirtualTree = null;
+      this._progressiveVirtualTreeKey = null;
       this._resetBinaryScopedState({ clearInjectedHexSigLoader: false });
 
       if (typeof this.tilPackManager?.purgeAllSlots === 'function') {
@@ -3303,6 +3366,7 @@ export class V6Workbench {
     if (!isStillCurrent()) return;
     if (hasStagedHooks && !namesAlreadyDone) {
       syncHexSigToStagedNames();
+      this.refreshProgressiveVirtualTree();
 
       if (namesStageFailed) {
         staged.stages.names.status = AUTO_ANALYSIS_STATUS.ERROR;

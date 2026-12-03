@@ -51,6 +51,10 @@ const REASONS = {
     '表示の途中で解析結果が更新されました。もう一度開いてください。',
     'The analysis changed while this was loading. Open it again.',
   ],
+  'investigation-analysis-binding-changed': [
+    '表示の途中で別のファイルまたは解析結果に切り替わりました。もう一度お試しください。',
+    'The active binary or analysis changed while this was running. Please try again.',
+  ],
   'analysis-product-function-id-invalid': [
     '関数のアドレスが正しくありません。',
     'The function address is invalid.',

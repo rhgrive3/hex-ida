@@ -2443,6 +2443,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       return;
     }
     if (scope === 'classes') {
+      try { app._syncAutoReportWasmAnalysis?.(); } catch { recordFallback('product-base:catch_L2454'); }
       syncClassTreeAction?.();
       const items = classItems(app, q);
       showRows(items, (item) => listRow({
@@ -2452,7 +2453,6 @@ function renderExplorer(app, router, route, routeContext = {}) {
       }), text('クラス情報がありません。', 'No class information is available.'));
       // The namespace / class folder tree used to be reachable only from a chip
       // inside the search sheet. It belongs with the classes it organises.
-      try { app._syncAutoReportWasmAnalysis?.(); } catch { recordFallback('product-base:catch_L2454'); }
       const virtualTree = app.v6Workbench?.getVirtualTree?.();
       if ((!virtualTree || typeof virtualTree.getChildren !== 'function') && current() && app.store?.get?.('fileInfo') && typeof app.openOverview === 'function') {
         // The tree is built by the whole-app analysis. Say so, and offer it.
