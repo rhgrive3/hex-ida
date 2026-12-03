@@ -38,6 +38,8 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci --no-audit --no-fund
+      - name: Focused WO9945 legacy diagnostics (temporary)
+        run: node --test tests/decompiler/humaneval-legacy-fixes.test.mjs tests/decompiler/pass7-legacy-hardening.test.mjs
       - name: Syntax and source contracts
         run: npm run lint
       - name: Module boundary contracts
