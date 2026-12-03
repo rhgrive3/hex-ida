@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "description": "WO-4 G-CLOCK baseline: clock reads that affect analysis decisions per owner (must only decrease).",
   "totals": {
-    "decisions": 381,
+    "decisions": 371,
     "reportOnly": 72,
-    "exempt": 1,
-    "totalReads": 454
+    "exempt": 8,
+    "totalReads": 451
   },
   "owners": {
     "wo1": {
@@ -140,9 +140,9 @@
       }
     },
     "wo4": {
-      "decisions": 57,
+      "decisions": 47,
       "reportOnly": 37,
-      "exempt": 0,
+      "exempt": 7,
       "files": {
         "js/ai/capabilities/executor-base.js": 3,
         "js/ai/context/broker.js": 1,
@@ -168,11 +168,7 @@
         "js/ai/ui/conversations.js": 3,
         "js/ai/ui/local-engine-base.js": 1,
         "js/ai/ui/session-menu.js": 2,
-        "js/ai/ui/session.js": 2,
-        "js/analysis/query/scoped-service.js": 1,
-        "js/auto.js": 4,
-        "js/script.js": 1,
-        "js/tools-base.js": 4
+        "js/ai/ui/session.js": 2
       }
     },
     "wo5": {

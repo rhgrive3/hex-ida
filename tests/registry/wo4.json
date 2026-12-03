@@ -935,6 +935,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/platform/stage-b-resumable-and-decompile.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/platform/work-budget.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

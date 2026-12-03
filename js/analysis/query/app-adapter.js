@@ -2250,7 +2250,7 @@ export function createAppAnalysisQueryAdapter(app) {
         decCache.set(cacheKey, cached);
         return cached;
       }
-      const projection = decompile(result.value.model, {
+      const projection = await decompileOffThread(result.value.model, {
         ...imageOptions,
         ...archOptions,
         ...decompilerOptionsFromQuery(options),
@@ -2397,7 +2397,7 @@ export function createAppAnalysisQueryAdapter(app) {
           const dwarfTypes = app?.symbols?.dwarfTypes?.size ? app.symbols.allDwarfTypes() : null;
           const functionDwarfTypes = address == null ? null : (app?.symbols?.functionDwarfTypesAt?.(address) ?? null);
           const dwarfGlobals = app?.symbols?.dwarfGlobals?.size ? app.symbols.allDwarfGlobals() : null;
-          producer = decompile(result.value.model, {
+          producer = await decompileOffThread(result.value.model, {
             ...imageOptions,
             ...archOptions,
             ...decompilerOptionsFromQuery(options),

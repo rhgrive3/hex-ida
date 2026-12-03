@@ -1,3 +1,4 @@
+export { ResumableStructuralAnalysis, STRUCTURAL_ANALYSIS_STAGES, runResumableStructuralAnalysis } from './analysis/resumable-analysis.js';
 import { stableDigest, jsonSafe } from './core/identity/index.js';
 /*
  * 自動解析 — 利用者が何も指示しなくても、分かることを全部やる。
@@ -613,7 +614,6 @@ export async function autoAnalyze(opts) {
   let sharedRankCtx = prepareRankContext({
     strings, symbols, region, vendors, classOwners, program,
   });
-  let lastGoalYield = Date.now();
   for (let i = 0; i < GOALS.length; i++) {
     if (i > 0 && cancelled()) { sharedRankCtx = null; report.notes.push('cancelled'); return report; }
     if (i > 0) progress({ phase: 'goals', done: i, all });
@@ -629,9 +629,8 @@ export async function autoAnalyze(opts) {
         matchedStrings: ranked.matchedStrings.length, notes: ranked.notes,
       });
     }
-    if (Date.now() - lastGoalYield >= 12) {
+    if ((i + 1) % 4 === 0) {
       await tick();
-      lastGoalYield = Date.now();
     }
   }
   sharedRankCtx = null;
@@ -949,6 +948,7 @@ export function autoNextSteps(report) {
   return steps;
 }
 
+// clock-ok: cooperative event-loop yield (never alters analysis results)
 function tick() { return new Promise((resolve) => setTimeout(resolve, 0)); }
 
 /*

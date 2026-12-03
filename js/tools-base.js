@@ -423,7 +423,7 @@ export async function showDecompiler(app, addr) {
   } catch { imageOptions = {}; }
   if (!isAppEpochCurrent(app, snap, sheet)) return;
 
-  const out = decompile(res.model, {
+  const out = await decompileOffThread(res.model, {
     ...imageOptions,
     name: app.symbols.nameAt(addr),
     addr,
@@ -1342,7 +1342,7 @@ export function showRename(app, addr) {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') apply();
   });
-  setTimeout(() => { nameIn.focus(); nameIn.select?.(); }, 50);
+  setTimeout(() => { nameIn.focus(); nameIn.select?.(); }, 50) // clock-ok: UI focus timer;
 
   const memo = textArea(initialComment, 4);
   sheet.body.append(heading(pick('メモ（覚えておきたいこと）', 'Comment')), memo);
@@ -1433,7 +1433,7 @@ export function showComment(app, addr) {
     }));
   }
   sheet.body.append(actions);
-  setTimeout(() => { memo.focus(); memo.select?.(); }, 50);
+  setTimeout(() => { memo.focus(); memo.select?.(); }, 50) // clock-ok: UI focus timer;
 }
 
 export function showNotes(app) {
@@ -1631,7 +1631,7 @@ export function showPatches(app, targetAddr = null) {
           if (e.key === 'Enter') { e.preventDefault(); goAddr(); }
         });
         sh.body.append(para(pick('書き換えたい命令のアドレスを入れてください。', 'Enter the address of the instruction to patch.')), field(a, pick('進む', 'Next'), goAddr));
-        setTimeout(() => { a.focus(); a.select?.(); }, 50);
+        setTimeout(() => { a.focus(); a.select?.(); }, 50) // clock-ok: UI focus timer;
       }));
     } else {
       body.append(noteBox(capability.reason));
@@ -1739,7 +1739,7 @@ function downloadBlob(blob, name) {
   document.body.append(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  setTimeout(() => URL.revokeObjectURL(url), 10000) // clock-ok: blob URL cleanup timer;
 }
 
 function savePatchFile(app, entries) {
