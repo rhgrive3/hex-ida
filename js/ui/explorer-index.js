@@ -1,4 +1,5 @@
 import { demangleSymbol } from '../analysis/types/core/symbol-demangler.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 const stringCache = new WeakMap();
 const functionSearchCache = new WeakMap();
 const YIELD_EVERY = 4096;
@@ -59,7 +60,16 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
   return attachQueryStatus(rows, result);
 }
 
-function getFunctionSearchIndex(symbols) {
+const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+
+function sizeNumOf(size) {
+  if (size == null) return -1;
+  if (typeof size === 'bigint') return size <= MAX_SAFE_BIG ? Number(size) : Number.MAX_SAFE_INTEGER;
+  const n = Number(size);
+  return Number.isFinite(n) && n >= 0 ? n : -1;
+}
+
+async function getFunctionSearchIndex(symbols, signal) {
   const gen = symbols.gen ?? 0;
   const cached = functionSearchCache.get(symbols);
   if (cached && cached.gen === gen) return cached.entries;
@@ -71,15 +81,20 @@ function getFunctionSearchIndex(symbols) {
   const m = addrs.length;
   const renames = symbols.renames instanceof Map ? symbols.renames : null;
   const hasRenames = Boolean(renames && renames.size > 0);
+  const renameByBig = hasRenames ? normalizeAddrMap(renames) : null;
   const hasFnEnd = typeof symbols._functionEnd === 'function';
   const funcEnds = symbols.funcEnds || null;
 
   const entries = new Array(n);
   let symIdx = 0;
   for (let i = 0; i < n; i++) {
+    if ((i & (YIELD_EVERY - 1)) === 0 && i > 0) {
+      await yieldControl(signal);
+      if ((symbols.gen ?? 0) !== gen) return getFunctionSearchIndex(symbols, signal);
+    }
     const addr = typeof funcs[i] === 'bigint' ? funcs[i] : BigInt(funcs[i]);
     const hexLower = addr.toString(16);
-    let name = hasRenames ? (renames.get(addr.toString()) || null) : null;
+    let name = renameByBig ? (renameByBig.get(addr) || null) : null;
     while (symIdx < m && addrs[symIdx] < addr) symIdx++;
     if (!name && symIdx < m && addrs[symIdx] === addr) {
       name = symNames[symIdx] || null;
@@ -106,15 +121,34 @@ function getFunctionSearchIndex(symbols) {
       demangledLower,
       hexLower,
       size,
+      sizeNum: sizeNumOf(size),
     };
   }
   functionSearchCache.set(symbols, { gen, entries });
   return entries;
 }
 
+function normalizeAddrMap(map) {
+  const out = new Map();
+  for (const [k, v] of map) {
+    if (v == null) continue;
+    try { out.set(typeof k === 'bigint' ? k : BigInt(k), v); } catch { recordFallback('explorer-index:normalize_map'); }
+  }
+  return out;
+}
+
+function normalizeAddrSet(set) {
+  if (!set || typeof set[Symbol.iterator] !== 'function') return null;
+  const out = new Set();
+  for (const k of set) {
+    try { out.add(typeof k === 'bigint' ? k : BigInt(k)); } catch { recordFallback('explorer-index:normalize_set'); }
+  }
+  return out.size ? out : null;
+}
+
 function setHasAddr(set, addr) {
   if (!set || typeof set.has !== 'function') return false;
-  return set.has(addr) || set.has(addr.toString());
+  return set.has(addr);
 }
 
 function matchRank(nameLower, hexLower, q, hexQuery) {
@@ -130,14 +164,6 @@ function compareAddrBig(a, b) {
 }
 
 function sortMatchedEntries(matched, { sort, hasQuery, prioritySet, savedSet, editedSet }) {
-  const useSplitPriority = Boolean(savedSet || editedSet);
-  const priorityScoreOf = (addr) => {
-    if (useSplitPriority) {
-      return (setHasAddr(savedSet, addr) ? 1000 : 0) + (setHasAddr(editedSet, addr) ? 500 : 0);
-    }
-    return setHasAddr(prioritySet, addr) ? 1000 : 0;
-  };
-
   if (sort === 'name') {
     matched.sort((a, b) => {
       if (hasQuery && a.rank !== b.rank) return a.rank - b.rank;
@@ -145,20 +171,37 @@ function sortMatchedEntries(matched, { sort, hasQuery, prioritySet, savedSet, ed
     });
   } else if (sort === 'size') {
     matched.sort((a, b) => {
-      const sa = a.size != null ? BigInt(a.size) : -1n;
-      const sb = b.size != null ? BigInt(b.size) : -1n;
-      if (sa !== sb) return sa > sb ? -1 : 1;
+      const sa = a.sizeNum ?? sizeNumOf(a.size);
+      const sb = b.sizeNum ?? sizeNumOf(b.size);
+      if (sa !== sb) return sb - sa;
       if (hasQuery && a.rank !== b.rank) return a.rank - b.rank;
       return compareAddrBig(a, b);
     });
   } else if (sort === 'priority') {
-    matched.sort((a, b) => {
-      const pa = priorityScoreOf(a.addr);
-      const pb = priorityScoreOf(b.addr);
+    const useSplitPriority = Boolean(savedSet || editedSet);
+    const len = matched.length;
+    const scores = new Int16Array(len);
+    const wrapped = new Array(len);
+    for (let i = 0; i < len; i++) {
+      const entry = matched[i];
+      const addr = entry.addr;
+      scores[i] = useSplitPriority
+        ? ((setHasAddr(savedSet, addr) ? 1000 : 0) + (setHasAddr(editedSet, addr) ? 500 : 0))
+        : (setHasAddr(prioritySet, addr) ? 1000 : 0);
+      wrapped[i] = i;
+    }
+    wrapped.sort((ia, ib) => {
+      const pa = scores[ia];
+      const pb = scores[ib];
       if (pa !== pb) return pb - pa;
+      const a = matched[ia];
+      const b = matched[ib];
       if (hasQuery && a.rank !== b.rank) return a.rank - b.rank;
       return compareAddrBig(a, b);
     });
+    const sorted = new Array(len);
+    for (let i = 0; i < len; i++) sorted[i] = matched[wrapped[i]];
+    for (let i = 0; i < len; i++) matched[i] = sorted[i];
   } else if (hasQuery) {
     matched.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : compareAddrBig(a, b)));
   }
@@ -174,34 +217,41 @@ export async function queryFunctionsFast(
   const hexQuery = q.startsWith('0x') ? (q.slice(2) || null) : (q.startsWith('sub_') ? (q.slice(4) || null) : null);
   const start = Math.max(0, Number.isSafeInteger(offset) ? offset : 0);
   const count = Math.max(0, Number.isSafeInteger(limit) ? limit : 120);
+  const normFilter = normalizeAddrSet(filterSet);
+  const normExclude = normalizeAddrSet(excludeSet);
+  const normPriority = normalizeAddrSet(prioritySet);
+  const normSaved = normalizeAddrSet(savedSet);
+  const normEdited = normalizeAddrSet(editedSet);
 
   const symbols = app?.symbols;
   if (!symbols || !symbols.funcs) {
-    const needsPostProcess = Boolean(filterSet || excludeSet || sort !== 'address' || q);
+    const needsPostProcess = Boolean(normFilter || normExclude || sort !== 'address' || q);
     const fetchOffset = needsPostProcess ? 0 : start;
     const fetchLimit = needsPostProcess ? Math.max(start + count, 2000) : count;
     const rows = await queryFunctions(app, query, { signal, offset: fetchOffset, limit: fetchLimit });
     if (signal?.aborted) throw abortError();
     const rawList = Array.isArray(rows) ? rows : [];
     const matched = [];
+    let excludedCount = 0;
     for (let i = 0; i < rawList.length; i++) {
       const row = rawList[i];
       const addr = typeof row.addr === 'bigint' ? row.addr : BigInt(row.addr);
-      if (filterSet && !setHasAddr(filterSet, addr)) continue;
-      if (excludeSet && setHasAddr(excludeSet, addr)) continue;
+      if (normFilter && !normFilter.has(addr)) continue;
       const name = String(row.name || `sub_${addr.toString(16).toUpperCase()}`);
       const nameLower = name.toLowerCase();
       const hexLower = addr.toString(16);
       const rank = q ? matchRank(nameLower, hexLower, q, hexQuery) : 0;
       if (q && rank < 0) continue;
-      matched.push({ addr, name, nameLower, hexLower, size: row.size ?? null, rank });
+      if (normExclude && normExclude.has(addr)) { excludedCount++; continue; }
+      matched.push({ addr, name, nameLower, hexLower, size: row.size ?? null, sizeNum: sizeNumOf(row.size), rank });
     }
     if (needsPostProcess) {
-      sortMatchedEntries(matched, { sort, hasQuery: Boolean(q), prioritySet, savedSet, editedSet });
+      sortMatchedEntries(matched, { sort, hasQuery: Boolean(q), prioritySet: normPriority, savedSet: normSaved, editedSet: normEdited });
       const items = matched.slice(start, start + count).map(({ addr, name, size }) => ({ addr, name, size }));
       return {
         items,
         total: matched.length,
+        excludedCount,
         complete: (rows?.completeness ? rows.completeness === 'complete' : true) && rows?.queryPage?.next == null,
       };
     }
@@ -209,39 +259,41 @@ export async function queryFunctionsFast(
     return {
       items,
       total: rows?.queryPage?.total ?? items.length,
+      excludedCount,
       complete: rows?.completeness ? rows.completeness === 'complete' : true,
     };
   }
 
-  const entries = getFunctionSearchIndex(symbols);
+  const entries = await getFunctionSearchIndex(symbols, signal);
+  if (signal?.aborted) throw abortError();
   let matched;
-  if (!q && !filterSet && !excludeSet) {
+  let excludedCount = 0;
+  if (!q && !normFilter && !normExclude) {
     matched = sort === 'address' ? entries : entries.slice();
   } else {
     matched = [];
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
-      if (filterSet && !setHasAddr(filterSet, entry.addr)) continue;
-      if (excludeSet && setHasAddr(excludeSet, entry.addr)) continue;
+      if (normFilter && !normFilter.has(entry.addr)) continue;
+      let rank = 0;
       if (q) {
-        let rank = matchRank(entry.nameLower, entry.hexLower, q, hexQuery);
+        rank = matchRank(entry.nameLower, entry.hexLower, q, hexQuery);
         if (entry.demangledLower) {
           const dmRank = matchRank(entry.demangledLower, entry.hexLower, q, hexQuery);
           if (dmRank >= 0 && (rank < 0 || dmRank < rank)) rank = dmRank;
         }
         if (rank < 0) continue;
-        matched.push({ ...entry, rank });
-      } else {
-        matched.push(entry);
       }
+      if (normExclude && normExclude.has(entry.addr)) { excludedCount++; continue; }
+      matched.push(q ? { ...entry, rank } : entry);
     }
   }
 
-  sortMatchedEntries(matched, { sort, hasQuery: Boolean(q), prioritySet, savedSet, editedSet });
+  sortMatchedEntries(matched, { sort, hasQuery: Boolean(q), prioritySet: normPriority, savedSet: normSaved, editedSet: normEdited });
 
   const total = matched.length;
   const items = matched.slice(start, start + count).map(({ addr, name, size }) => ({ addr, name, size }));
-  return { items, total, complete: true };
+  return { items, total, excludedCount, complete: true };
 }
 
 function stringIndexState(rows) {
@@ -292,7 +344,7 @@ export async function queryStrings(rows, query, { signal, offset = 0, limit = 20
   Object.defineProperty(out, 'queryPage', { value:{ offset, limit, returned:out.length,
     total:hasMore || sourceRows.complete === false ? null : matched,
     next:hasMore ? offset + out.length : null }, configurable:true });
-  for (const key of ['complete','truncated','truncationReason','scannedBytes','unscannedRegions']) {
+  for (const key of ['complete','truncated','truncationReason','scannedBytes','scannedRegions','totalRegions','unscannedRegions']) {
     if (key in sourceRows) Object.defineProperty(out, key, { value:sourceRows[key], enumerable:false, configurable:true });
   }
   out.queryIndexStats = { normalizedRows:state.normalized, estimatedHeapBytes:state.heapBytes };

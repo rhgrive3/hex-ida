@@ -2869,7 +2869,110 @@ function decodeUtf8Text(bytes) {
   return UTF8.decode(bytes.subarray(0, n)).replace(/\t/g, '\\t').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
 }
 
-async function scanStrings({ regionId, min, limit, maxBytes, requestId, epoch }) {
+const UTF16_DECODERS = {
+  utf16le: new TextDecoder('utf-16le', { fatal: true }),
+  utf16be: new TextDecoder('utf-16be', { fatal: true }),
+};
+function u16PrintableCp(cp) {
+  if (cp === 9) return true;
+  if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return false;
+  if (cp >= 0xd800 && cp <= 0xdfff) return false;
+  return cp <= 0x10ffff;
+}
+function u16AtPacked(bytes, p, end, be) {
+  if (p + 2 > end) return -1;
+  const u = be ? (bytes[p] << 8) | bytes[p + 1] : bytes[p] | (bytes[p + 1] << 8);
+  if (u >= 0xd800 && u <= 0xdbff) {
+    if (p + 4 > end) return -1;
+    const v = be ? (bytes[p + 2] << 8) | bytes[p + 3] : bytes[p + 2] | (bytes[p + 3] << 8);
+    if (v < 0xdc00 || v > 0xdfff) return -1;
+    return ((0x10000 + ((u - 0xd800) << 10) + (v - 0xdc00)) << 3) | 4;
+  }
+  if (u >= 0xdc00 && u <= 0xdfff) return -1;
+  return (u << 3) | 2;
+}
+function u16Overlaps(ranges, s, e) {
+  if (!ranges || !ranges.length) return null;
+  let lo = 0, hi = ranges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const r = ranges[mid];
+    if (r[1] <= s) lo = mid + 1;
+    else if (r[0] >= e) hi = mid - 1;
+    else return r;
+  }
+  return null;
+}
+function u16InsertRange(ranges, s, e) {
+  let lo = 0, hi = ranges.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (ranges[mid][0] < s) lo = mid + 1;
+    else hi = mid;
+  }
+  ranges.splice(lo, 0, [s, e]);
+}
+function scanUtf16Block(bytes, { minLength = 4, maxLength = MAX_STRING_CHARS, limit = STRINGS_LIMIT, utf16 = 'both', excludeRanges = null } = {}) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 4 || utf16 === false) return [];
+  const encodings = utf16 === 'le' || utf16 === 'utf16le' ? ['utf16le']
+    : (utf16 === 'be' || utf16 === 'utf16be' ? ['utf16be'] : ['utf16le', 'utf16be']);
+  const excl = Array.isArray(excludeRanges) && excludeRanges.length
+    ? [...excludeRanges].sort((a, b) => a[0] - b[0] || a[1] - b[1])
+    : null;
+  const end = bytes.length;
+  const candidates = [];
+  for (const encoding of encodings) {
+    const be = encoding === 'utf16be';
+    for (let parity = 0; parity < 2; parity++) {
+      let p = parity;
+      while (p + 1 < end) {
+        if (excl) {
+          const hitExcl = u16Overlaps(excl, p, p + 2);
+          if (hitExcl) {
+            p = hitExcl[1] + ((parity - (hitExcl[1] & 1) + 2) & 1);
+            continue;
+          }
+        }
+        const first = u16AtPacked(bytes, p, end, be);
+        if (first < 0 || !u16PrintableCp(first >>> 3)) { p += 2; continue; }
+        const s = p;
+        let q = p, chars = 0, asciiCount = 0, wrongEndianCount = 0;
+        while (q + 1 < end && chars < maxLength) {
+          const x = u16AtPacked(bytes, q, end, be);
+          if (x < 0 || !u16PrintableCp(x >>> 3)) break;
+          const cp = x >>> 3;
+          if (cp < 0x100) asciiCount++;
+          else if ((cp & 0xff) === 0 && (cp >>> 8) >= 0x20 && (cp >>> 8) <= 0x7e) wrongEndianCount++;
+          q += x & 7;
+          chars++;
+        }
+        const nullTerm = q + 1 < end && bytes[q] === 0 && bytes[q + 1] === 0;
+        const plausible = wrongEndianCount <= asciiCount && (asciiCount >= Math.min(chars, 2) || (nullTerm && chars >= Math.max(3, minLength)));
+        if (chars >= minLength && plausible && (!excl || !u16Overlaps(excl, s, q))) {
+          const score = wrongEndianCount > asciiCount ? 0 : (asciiCount * 2 >= chars ? 2 : 1);
+          candidates.push({ s, q, encoding, score });
+        }
+        p = Math.max(chars >= maxLength ? q : q + (q < end ? 2 : 0), p + 2);
+      }
+    }
+  }
+  if (!candidates.length) return [];
+  candidates.sort((a, b) => (b.score - a.score) || ((b.q - b.s) - (a.q - a.s)) || ((a.s & 1) - (b.s & 1)) || (a.s - b.s) || (a.encoding === 'utf16le' ? -1 : 1));
+  const claimed = [];
+  const out = [];
+  for (let i = 0; i < candidates.length && out.length < limit; i++) {
+    const c = candidates[i];
+    if (u16Overlaps(claimed, c.s, c.q)) continue;
+    let text;
+    try { text = UTF16_DECODERS[c.encoding].decode(bytes.subarray(c.s, c.q)); } catch { continue; }
+    u16InsertRange(claimed, c.s, c.q);
+    out.push({ offset: c.s, byteLength: c.q - c.s, text, encoding: c.encoding });
+  }
+  out.sort((a, b) => a.offset - b.offset);
+  return out;
+}
+
+async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, epoch }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const minLen = Math.max(2, Number(min) || STRINGS_MIN);
@@ -2923,18 +3026,41 @@ async function scanStrings({ regionId, min, limit, maxBytes, requestId, epoch })
       baseOff = carryAt;
     }
     const last = pos + blk.length >= total;
+    const blockOutStart = out.length;
+    const utf8Ranges = [];
+    let blockRunStart = runStart >= 0 ? Math.max(0, runStart - baseOff) : -1;
     let i = 0;
     for (; i < buf.length; i++) {
       const n = utf8Len(buf, i);
       if (n === -1 && !last) break;                      // 途中で切れた。次の塊と合わせる
-      if (n <= 0) { flush(); if (out.length >= cap) break; continue; }
-      if (runStart < 0) { runStart = baseOff + i; runBytes = []; runDropped = 0; }
+      if (n <= 0) {
+        if (blockRunStart >= 0 && runBytes.length >= minLen) utf8Ranges.push([blockRunStart, i]);
+        blockRunStart = -1;
+        flush(); if (out.length >= cap) break; continue;
+      }
+      if (runStart < 0) { runStart = baseOff + i; runBytes = []; runDropped = 0; blockRunStart = i; }
       if (runDropped === 0 && runBytes.length + n <= MAX_STRING_CHARS * 4) {
         for (let k = 0; k < n; k++) runBytes.push(buf[i + k]);
       } else {
         runDropped += n;
       }
       i += n - 1;
+    }
+    if (blockRunStart >= 0 && runBytes.length >= minLen) utf8Ranges.push([blockRunStart, i]);
+    if (utf16 !== false && out.length < cap && i >= 4) {
+      const u16 = scanUtf16Block(buf.subarray(0, i), {
+        minLength: minLen, maxLength: MAX_STRING_CHARS, limit: cap - out.length,
+        utf16: utf16 ?? 'both', excludeRanges: utf8Ranges,
+      });
+      for (const hit of u16) {
+        const text = hit.text.replace(/\t/g, '\\t').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
+        const off = baseOff + hit.offset;
+        out.push({ addr: region.vmAddr + BigInt(off), offset: off, text, byteLength: hit.byteLength, encoding: hit.encoding });
+      }
+      if (u16.length && out.length > blockOutStart) {
+        const tail = out.splice(blockOutStart).sort((a, b) => a.offset - b.offset);
+        out.push(...tail);
+      }
     }
     carry = i < buf.length ? buf.subarray(i) : new Uint8Array(0);
     carryAt = baseOff + i;

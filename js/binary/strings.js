@@ -287,3 +287,91 @@ function emit(image,out,seen,fileOffset,byteLength,encoding,section){
   const offBig = BigInt(fileOffset);
   out.push({text,encoding,fileOffset:offBig,address:image.offsetToAddress(offBig),byteLength,section});
 }
+
+function overlapsSortedRanges(ranges, s, e) {
+  if (!ranges || !ranges.length) return null;
+  let lo = 0, hi = ranges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const r = ranges[mid];
+    if (r[1] <= s) lo = mid + 1;
+    else if (r[0] >= e) hi = mid - 1;
+    else return r;
+  }
+  return null;
+}
+
+function insertSortedRange(ranges, s, e) {
+  let lo = 0, hi = ranges.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (ranges[mid][0] < s) lo = mid + 1;
+    else hi = mid;
+  }
+  ranges.splice(lo, 0, [s, e]);
+}
+
+export function scanUtf16Buffer(bytes, opts = {}) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 4) return [];
+  const min = Math.max(2, finiteOption(opts.minLength, 4));
+  const max = Math.max(min, finiteOption(opts.maxLength, 4096));
+  const limit = resultLimitOption(opts.limit);
+  const utf16Opt = opts.utf16 === undefined ? 'both' : opts.utf16;
+  const encodings = utf16Opt === false ? [] : chooseUtf16Encodings(opts.image || null, utf16Opt);
+  if (!encodings.length) return [];
+  const excludeRanges = Array.isArray(opts.excludeRanges) && opts.excludeRanges.length
+    ? [...opts.excludeRanges].sort((a, b) => a[0] - b[0] || a[1] - b[1])
+    : null;
+  const end = bytes.length;
+  const candidates = [];
+  for (const encoding of encodings) {
+    const be = encoding === 'utf16be';
+    for (let parity = 0; parity < 2; parity++) {
+      let p = parity;
+      while (p + 1 < end) {
+        if (excludeRanges) {
+          const hitExcl = overlapsSortedRanges(excludeRanges, p, p + 2);
+          if (hitExcl) {
+            p = hitExcl[1] + ((parity - (hitExcl[1] & 1) + 2) & 1);
+            continue;
+          }
+        }
+        const first = utf16AtPacked(bytes, p, end, be);
+        if (first < 0 || !printableCodePoint(first >>> 3)) { p += 2; continue; }
+        const s = p;
+        let q = p, chars = 0, asciiCount = 0, wrongEndianCount = 0;
+        while (q + 1 < end && chars < max) {
+          const x = utf16AtPacked(bytes, q, end, be);
+          if (x < 0 || !printableCodePoint(x >>> 3)) break;
+          const cp = x >>> 3;
+          if (cp < 0x100) asciiCount++;
+          else if ((cp & 0xff) === 0 && (cp >>> 8) >= 0x20 && (cp >>> 8) <= 0x7e) wrongEndianCount++;
+          q += x & 7;
+          chars++;
+        }
+        const nullTerm = q + 1 < end && bytes[q] === 0 && bytes[q + 1] === 0;
+        const plausible = wrongEndianCount <= asciiCount && (asciiCount >= Math.min(chars, 2) || (nullTerm && chars >= Math.max(3, min)));
+        if (chars >= min && plausible && (!excludeRanges || !overlapsSortedRanges(excludeRanges, s, q))) {
+          const score = wrongEndianCount > asciiCount ? 0 : (asciiCount * 2 >= chars ? 2 : 1);
+          candidates.push({ s, q, encoding, score });
+        }
+        p = Math.max(chars >= max ? q : q + (q < end ? 2 : 0), p + 2);
+      }
+    }
+  }
+  if (!candidates.length) return [];
+  candidates.sort((a, b) => (b.score - a.score) || ((b.q - b.s) - (a.q - a.s)) || ((a.s & 1) - (b.s & 1)) || (a.s - b.s) || (a.encoding === 'utf16le' ? -1 : 1));
+  const claimed = [];
+  const out = [];
+  for (let i = 0; i < candidates.length && out.length < limit; i++) {
+    const c = candidates[i];
+    if (overlapsSortedRanges(claimed, c.s, c.q)) continue;
+    const raw = bytes.subarray(c.s, c.q);
+    let text;
+    try { text = getFatalDecoder(c.encoding).decode(raw); } catch { continue; }
+    insertSortedRange(claimed, c.s, c.q);
+    out.push({ offset: c.s, byteLength: c.q - c.s, text, encoding: c.encoding });
+  }
+  out.sort((a, b) => a.offset - b.offset);
+  return out;
+}

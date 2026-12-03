@@ -1,4 +1,4 @@
-import { asByteSource, detectBinary, openBinarySource, parseMachOSource } from '../binary/index.js';
+import { asByteSource, detectBinary, openBinarySource, parseMachOSource, scanUtf16Buffer } from '../binary/index.js';
 import { CachedByteSource } from '../bytesource/cached.js';
 import { describeBinaryImage } from './describe.js';
 import { fingerprintVendors } from '../knowledge/index.js';
@@ -629,12 +629,19 @@ async function scanStrings(msg, signal) {
       base = carryAt;
     }
     const last = pos + BigInt(block.length) >= total;
+    const blockOutStart = out.length;
+    const utf8Ranges = [];
+    let blockRunStart = runStart != null ? Math.max(0, Number(runStart - base)) : -1;
     let i = 0;
     for (; i < buffer.length; i++) {
       const n = utf8Len(buffer, i);
       if (n === -1 && !last) break;
-      if (n <= 0) { flush(); if (out.length > cap) break; continue; }
-      if (runStart == null) { runStart = base + BigInt(i); runLen = 0; runDropped = 0; }
+      if (n <= 0) {
+        if (blockRunStart >= 0 && runChars >= minLength) utf8Ranges.push([blockRunStart, i]);
+        blockRunStart = -1;
+        flush(); if (out.length > cap) break; continue;
+      }
+      if (runStart == null) { runStart = base + BigInt(i); runLen = 0; runDropped = 0; blockRunStart = i; }
       runChars++;
       if (runDropped === 0 && runLen + n <= runBuf.length) {
         for (let k = 0; k < n; k++) runBuf[runLen++] = buffer[i + k];
@@ -642,6 +649,21 @@ async function scanStrings(msg, signal) {
         runDropped += n;
       }
       i += n - 1;
+    }
+    if (blockRunStart >= 0 && runChars >= minLength) utf8Ranges.push([blockRunStart, i]);
+    if (msg.utf16 !== false && out.length <= cap && i >= 4) {
+      const u16 = scanUtf16Buffer(buffer.subarray(0, i), {
+        minLength, maxLength: MAX_STRING_CHARS, limit: cap + 1 - out.length,
+        utf16: msg.utf16 ?? 'both', excludeRanges: utf8Ranges,
+      });
+      for (const hit of u16) {
+        const text = hit.text.replace(/\t/g, '\\t').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
+        out.push({ addr: BigInt(region.vmAddr) + base + BigInt(hit.offset), offset: exactExternalInteger(base + BigInt(hit.offset)), text, byteLength: hit.byteLength, encoding: hit.encoding });
+      }
+      if (u16.length && out.length > blockOutStart) {
+        const tail = out.splice(blockOutStart).sort((a, b) => a.offset - b.offset);
+        out.push(...tail);
+      }
     }
     carry = i < buffer.length ? buffer.slice(i) : new Uint8Array(0);
     carryAt = base + BigInt(i);

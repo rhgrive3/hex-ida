@@ -1415,6 +1415,13 @@ async function matchingFunctionItems(app, query, options = {}) {
             configurable: true,
           });
         }
+        if (Number.isSafeInteger(fast.excludedCount)) {
+          Object.defineProperty(rows, 'hiddenCount', {
+            value: fast.excludedCount,
+            enumerable: false,
+            configurable: true,
+          });
+        }
         return rows;
       }
     } catch (err) {
@@ -1435,9 +1442,39 @@ function sectionItems(app, query) {
   }));
 }
 
-async function stringItems(app, query, options) {
-  const rows = await app.ensureStrings();
-  return explorerIndex.queryStrings(rows || [], query, options);
+async function stringItems(app, query, options = {}) {
+  const signal = options?.signal;
+  const onProgress = typeof options?.onProgress === 'function' ? options.onProgress : null;
+  let rows = await app.ensureStrings(onProgress);
+  if (signal?.aborted) {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
+  const q = String(query || '').trim();
+  let result = await explorerIndex.queryStrings(rows || [], query, options);
+  if (q && rows && rows.complete === false && typeof app.continueStrings === 'function') {
+    const offset = Number.isSafeInteger(options?.offset) ? options.offset : 0;
+    const limit = Number.isSafeInteger(options?.limit) ? options.limit : 200;
+    while (rows && rows.complete === false && !signal?.aborted) {
+      const hasEnough = result.length >= limit && result.queryPage?.next != null;
+      if (hasEnough) break;
+      const prevLen = rows.length;
+      const prevBytes = rows.scannedBytes ?? 0;
+      const prevRegions = rows.scannedRegions ?? 0;
+      const nextRows = await app.continueStrings(onProgress);
+      if (signal?.aborted) {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (!nextRows) break;
+      rows = nextRows;
+      result = await explorerIndex.queryStrings(rows, query, options);
+      if (rows.length === prevLen && (rows.scannedBytes ?? 0) === prevBytes && (rows.scannedRegions ?? 0) === prevRegions) break;
+    }
+  }
+  return result;
 }
 let cachedClassesRef = null;
 let cachedClassEntities = null;
@@ -2155,17 +2192,37 @@ function renderExplorer(app, router, route, routeContext = {}) {
         ? rawCodes.filter((c) => !String(c).includes('function-discovery-incomplete') && c !== 'functions-partial')
         : rawCodes;
       if (codes.length > 0) {
-        const canContinue = codes.some((c) => String(c).includes('function-discovery-incomplete'))
-          && (typeof app.discoverMoreFunctions === 'function' || typeof app.resumeDiscovery === 'function' || typeof app.ensureFunctions === 'function' || scope === 'functions');
-        content.append(statusNotice(codes, {
-          actionLabel: text('続きを調べる', 'Continue scanning'),
-          onAction: canContinue ? () => {
-            if (typeof app.discoverMoreFunctions === 'function') Promise.resolve(app.discoverMoreFunctions()).finally(() => void update());
-            else if (typeof app.resumeDiscovery === 'function') Promise.resolve(app.resumeDiscovery()).finally(() => void update());
-            else if (typeof app.ensureFunctions === 'function') Promise.resolve(app.ensureFunctions()).finally(() => void update());
-            else void update();
-          } : null,
-        }));
+        if (scope === 'strings') {
+          const scannedRegs = Number(items?.scannedRegions ?? 0);
+          const totalRegs = Number(items?.totalRegions ?? 0);
+          const hasUnscanned = (Array.isArray(items?.unscannedRegions) && items.unscannedRegions.length > 0)
+            || (totalRegs > 0 && scannedRegs < totalRegs);
+          const canContinueStrings = hasUnscanned && typeof app.continueStrings === 'function';
+          const lead = totalRegs > 0
+            ? (hasUnscanned
+              ? text(`一部の結果です（${scannedRegs}/${totalRegs} 領域を検索済み）。`, `Partial result (${scannedRegs}/${totalRegs} regions scanned).`)
+              : text(`全領域を検索済み（${scannedRegs}/${totalRegs} 領域）。表示件数の上限により一部のみ表示しています。`, `Scanned all ${scannedRegs}/${totalRegs} regions; results capped by display limit.`))
+            : '';
+          content.append(statusNotice(codes, {
+            lead,
+            actionLabel: text('続きを調べる', 'Continue scanning'),
+            onAction: canContinueStrings ? () => {
+              Promise.resolve(app.continueStrings()).finally(() => void update());
+            } : null,
+          }));
+        } else {
+          const canContinue = codes.some((c) => String(c).includes('function-discovery-incomplete'))
+            && (typeof app.discoverMoreFunctions === 'function' || typeof app.resumeDiscovery === 'function' || typeof app.ensureFunctions === 'function' || scope === 'functions');
+          content.append(statusNotice(codes, {
+            actionLabel: text('続きを調べる', 'Continue scanning'),
+            onAction: canContinue ? () => {
+              if (typeof app.discoverMoreFunctions === 'function') Promise.resolve(app.discoverMoreFunctions()).finally(() => void update());
+              else if (typeof app.resumeDiscovery === 'function') Promise.resolve(app.resumeDiscovery()).finally(() => void update());
+              else if (typeof app.ensureFunctions === 'function') Promise.resolve(app.ensureFunctions()).finally(() => void update());
+              else void update();
+            } : null,
+          }));
+        }
       }
     }
     if (!items || !Number(items.length)) {
@@ -2322,7 +2379,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           return listRow({
             title: prettyName(item.name) || item.name,
             subtitle: buildFnSubtitle(itemAddr),
-            meta: item.size != null ? String(item.size) + ' B' : '',
+            meta: item.size != null ? String(item.size) + ' B' : (sortMode === 'size' ? text('サイズ未確定', 'Size unknown') : ''),
             badge: makeEditedBadge(itemAddr.toString()),
             action,
             onClick: () => openAddressTarget(app, router, itemAddr),
@@ -2340,23 +2397,22 @@ function renderExplorer(app, router, route, routeContext = {}) {
         const excludeSet = hideLibrary && library?.folded?.size ? library.folded : null;
         const items = await matchingFunctionItems(app, q, { signal, offset: queryOffset, limit: pageSize, sort: sortMode, excludeSet });
         if (!current()) return;
-        let hiddenCount = 0;
-        if (excludeSet && typeof explorerIndex.queryFunctionsFast === 'function' && app.symbols?.funcs) {
-          try {
-            const shownTotal = Number(items?.queryPage?.total);
-            const all = await explorerIndex.queryFunctionsFast(app, q, { signal, offset: 0, limit: 0, sort: 'address' });
-            if (Number.isSafeInteger(shownTotal) && Number.isSafeInteger(all?.total)) hiddenCount = Math.max(0, all.total - shownTotal);
-          } catch (err) { if (err?.name === 'AbortError') throw err; }
-          if (!current()) return;
-        }
+        let hiddenCount = Number(items?.hiddenCount || 0);
         const libraryLabel = (addrBig) => {
           const info = library?.byAddr?.get(addrBig.toString());
           if (!isFoldable(info)) return '';
           return `${text('ライブラリ', 'Library')}: ${info.vendor}`;
         };
-        if (!items?.length && app.store?.get?.('symbolsReady') === false && Boolean(app.analysisBaseSymbolsReady)) {
+        const discoveryInProgress = app.store?.get?.('symbolsReady') === false
+          || app.store?.get?.('fileLoading') === true
+          || Boolean(app.functionsBusy);
+        if (!items?.length && discoveryInProgress) {
           virtual?.dispose(); virtual = null;
           content.replaceChildren(loadingState(text('関数一覧をバックグラウンドで復元しています…', 'Recovering functions in the background…')));
+          const pending = app.analysisBaseSymbolsReady || app.functionsBusy;
+          if (pending && typeof pending.then === 'function') {
+            Promise.resolve(pending).then(() => { if (!disposed && !routeSignal.aborted && scope === 'functions') void update(); }, () => {});
+          }
           return;
         }
         showRows(items, (item) => {
@@ -2367,7 +2423,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           return listRow({
             title: prettyName(item.name) || item.name,
             subtitle: [buildFnSubtitle(itemAddr), libraryLabel(itemAddr)].filter(Boolean).join(' · '),
-            meta: item.size != null ? String(item.size) + ' B' : '',
+            meta: item.size != null ? String(item.size) + ' B' : (sortMode === 'size' ? text('サイズ未確定', 'Size unknown') : ''),
             badge: makeEditedBadge(itemAddr.toString()),
             action,
             onClick: () => openAddressTarget(app, router, itemAddr),
@@ -2427,16 +2483,34 @@ function renderExplorer(app, router, route, routeContext = {}) {
     }
     if (scope === 'strings') {
       virtual?.dispose(); virtual = null;
-      content.replaceChildren(loadingState(text('文字列を集めています…', 'Collecting strings…')));
+      const loadingEl = loadingState(text('文字列を集めています…', 'Collecting strings…'));
+      content.replaceChildren(loadingEl);
       try {
-        const items = await stringItems(app, q, { signal, offset:queryOffset, limit:pageSize });
+        const items = await stringItems(app, q, {
+          signal,
+          offset: queryOffset,
+          limit: pageSize,
+          onProgress: (p) => {
+            if (!current() || !p?.totalRegions) return;
+            const msgEl = loadingEl.querySelector?.('.ui-state-text');
+            if (msgEl) msgEl.textContent = text(`文字列を走査しています… (${p.regionIndex + 1}/${p.totalRegions} 領域)`, `Scanning strings… (${p.regionIndex + 1}/${p.totalRegions} regions)`);
+          },
+        });
         if (!current()) return;
+        const scannedRegs = Number(items?.scannedRegions ?? 0);
+        const totalRegs = Number(items?.totalRegions ?? 0);
+        const hasUnscanned = items?.complete === false && ((Array.isArray(items?.unscannedRegions) && items.unscannedRegions.length > 0) || (totalRegs > 0 && scannedRegs < totalRegs));
+        const emptyMsg = hasUnscanned
+          ? text(`未走査の領域があります（${scannedRegs}/${totalRegs} 領域を検索済み）。「続きを調べる」で残りを走査できます。`, `Unscanned regions remain (${scannedRegs}/${totalRegs} scanned). Use Continue scanning to search remaining regions.`)
+          : (items?.complete === false
+            ? text('走査上限に達したため一部の文字列のみ検索しました。', 'Scan limit reached; only partial strings were searched.')
+            : text('文字列が見つかりません（全領域を走査済み）。', 'No strings were found (all regions scanned).'));
         showRows(items, (item) => listRow({
           title: item.text,
           subtitle: addressText(item.addr),
           action: makeAddrRowAction(item.addr, bookmarkLabel(app, item.addr)),
           onClick: () => { void openDataOrXrefTarget(app, router, item.addr, { region: item.region, label: item.text }); },
-        }), text('文字列が見つかりません。', 'No strings were found.'));
+        }), emptyMsg);
       } catch (err) {
         if (err?.name !== 'AbortError' && current()) { virtual?.dispose(); virtual = null; content.replaceChildren(errorState(text('文字列を表示できません', 'Could not show strings'), String(err && err.message || err))); }
       }
@@ -2513,7 +2587,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const isSymbolReactiveScope = scope === 'functions' || scope === 'classes' || scope === 'data' || scope === 'external';
   const unsubStore = isSymbolReactiveScope ? (app.store?.subscribe?.((_state, patch) => {
     if (disposed || !patch) return;
-    if ('symbolsGen' in patch || 'symbolsReady' in patch) {
+    if ('symbolsGen' in patch || 'symbolsReady' in patch || 'fileLoading' in patch) {
       if (scope === 'functions') syncFilterChips();
       void update();
       return;
@@ -4071,6 +4145,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     renderFlow(res);
   };
 
+  let callDepth = 2;
+  let callersLimit = 50;
+  let calleesLimit = 50;
   const renderCalls = async () => {
     const tabSignal = tabRenderScope.spawn('render-calls');
     content.replaceChildren(loadingState(text('呼び出し関係を集めています…', 'Mapping calls…')));
@@ -4085,12 +4162,28 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         return;
       }
       const graph = callGraph(app.program, app.symbols, addr, {
-        depth: 2, limit: 8, label: (a) => functionName(app, a),
+        depth: callDepth, limit: 8, label: (a) => functionName(app, a),
         onNode: (a) => openAddressTarget(app, router, a),
       });
       const shell = h('div', 'ui-graph-shell');
       const callsActions = h('div', 'ui-actions');
-      callsActions.append(uiButton(text('すべての参照元 (Xrefs)', 'All cross-references (Xrefs)'), {
+      const depthGroup = h('div', 'ui-segmented');
+      depthGroup.setAttribute('role', 'group');
+      depthGroup.setAttribute('aria-label', text('呼び出しグラフの深さ', 'Call graph depth'));
+      for (const d of [1, 2, 3]) {
+        const dBtn = uiButton(text(`深さ ${d}`, `${d} hop${d > 1 ? 's' : ''}`), {
+          cls: 'ui-seg' + (callDepth === d ? ' is-active' : ''),
+          pressed: callDepth === d,
+          onClick: () => {
+            if (callDepth === d) return;
+            callDepth = d;
+            void renderCalls();
+          },
+        });
+        dBtn.dataset.depth = String(d);
+        depthGroup.append(dBtn);
+      }
+      callsActions.append(depthGroup, uiButton(text('すべての参照元 (Xrefs)', 'All cross-references (Xrefs)'), {
         cls: 'ui-secondary-action',
         onClick: () => requireFile(app, () => showXrefs(app, addr)),
       }));
@@ -4130,15 +4223,22 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       shell.append(origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, {})), graphLegend('call'));
 
       const listsGrid = h('div', 'ui-card-grid');
-      const callers = typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, 50) || []) : [];
+      const rawCallers = typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, callersLimit + 1) || []) : [];
+      const callersTruncated = rawCallers.length > callersLimit;
+      const callers = callersTruncated ? rawCallers.slice(0, callersLimit) : rawCallers;
       const fnInfo = app.symbols?.functionAt?.(addr) || null;
-      const callees = typeof app.program.calleesOf === 'function'
-        ? (app.program.calleesOf(fnInfo?.start ?? addr, fnInfo?.end ?? null, 50) || [])
+      const rawCallees = typeof app.program.calleesOf === 'function'
+        ? (app.program.calleesOf(fnInfo?.start ?? addr, fnInfo?.end ?? null, calleesLimit + 1) || [])
         : [];
-      const callersCard = card(text(`呼び出し元 (${callers.length})`, `Callers (${callers.length})`));
+      const calleesTruncated = rawCallees.length > calleesLimit;
+      const callees = calleesTruncated ? rawCallees.slice(0, calleesLimit) : rawCallees;
+      const callersCard = card(text(`呼び出し元 (${callers.length}${callersTruncated ? '+' : ''})`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
       if (!callers.length) {
         callersCard.body.append(h('p', 'ui-sub', text('呼び出し元は見つかりませんでした。', 'No callers found.')));
       } else {
+        if (callersTruncated) {
+          callersCard.body.append(h('p', 'ui-hint', text(`先頭 ${callersLimit} 件を表示しています（さらに呼び出し元があります）。`, `Showing first ${callersLimit} callers; more exist.`)));
+        }
         const list = h('div', 'ui-list');
         for (const item of callers) {
           const target = safeBigInt(item.addr) ?? safeBigInt(item.site);
@@ -4151,11 +4251,20 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           }));
         }
         callersCard.body.append(list);
+        if (callersTruncated) {
+          callersCard.body.append(uiButton(text('さらに読み込む (+50)', 'Load more (+50)'), {
+            cls: 'ui-secondary-action',
+            onClick: () => { callersLimit += 50; void renderCalls(); },
+          }));
+        }
       }
-      const calleesCard = card(text(`呼び出し先 (${callees.length})`, `Callees (${callees.length})`));
+      const calleesCard = card(text(`呼び出し先 (${callees.length}${calleesTruncated ? '+' : ''})`, `Callees (${callees.length}${calleesTruncated ? '+' : ''})`));
       if (!callees.length) {
         calleesCard.body.append(h('p', 'ui-sub', text('呼び出し先は見つかりませんでした。', 'No callees found.')));
       } else {
+        if (calleesTruncated) {
+          calleesCard.body.append(h('p', 'ui-hint', text(`先頭 ${calleesLimit} 件を表示しています（さらに呼び出し先があります）。`, `Showing first ${calleesLimit} callees; more exist.`)));
+        }
         const list = h('div', 'ui-list');
         for (const item of callees) {
           const target = safeBigInt(item.addr);
@@ -4168,6 +4277,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           }));
         }
         calleesCard.body.append(list);
+        if (calleesTruncated) {
+          calleesCard.body.append(uiButton(text('さらに読み込む (+50)', 'Load more (+50)'), {
+            cls: 'ui-secondary-action',
+            onClick: () => { calleesLimit += 50; void renderCalls(); },
+          }));
+        }
       }
       listsGrid.append(callersCard.root, calleesCard.root);
       shell.append(listsGrid);

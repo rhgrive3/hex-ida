@@ -1750,7 +1750,8 @@ export class App {
       if (Array.isArray(this.stringIndex) && state.table.length > prevLen) {
         out.push(...state.table.sliceRows(prevLen));
       }
-      const complete = Boolean(res?.complete) && !state.backendIncomplete;
+      const allRegionsDone = state.cursor.regionIndex >= state.targets.length;
+      const complete = (res ? Boolean(res.complete) : allRegionsDone) && !state.backendIncomplete;
       out.complete = complete;
       out.truncated = !complete;
       out.truncationReason = complete ? null : (res?.truncationReason || 'input-budget');

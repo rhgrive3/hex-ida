@@ -90,6 +90,7 @@ export class CodeViewer {
     this.pageRow = 0n;
     this.windowRows = 0;
     this.baseRow = 0;
+    this._settledScrollTop = 0;
     this.rowH = 24;
     this.pool = [];
     this.selAnchor = -1;
@@ -552,6 +553,7 @@ export class CodeViewer {
     } else this.baseRow = 0;
     const local = row - this.baseRow;
     this.vp.scrollTop = Math.max(0, Math.min(Math.max(0, windowPx - vpH), local * this.rowH - lead));
+    this._settledScrollTop = this.vp.scrollTop;
     this.invalidate();
   }
 
@@ -572,6 +574,7 @@ export class CodeViewer {
     const local = Number(target - base);
     const windowPx = this.windowRows * this.rowH;
     this.vp.scrollTop = Math.max(0, Math.min(Math.max(0, windowPx - vpH), local * this.rowH - lead));
+    this._settledScrollTop = this.vp.scrollTop;
     this.invalidate();
   }
 
@@ -857,20 +860,70 @@ export class CodeViewer {
   _onScroll() { this.invalidate(); clearTimeout(this.idleTimer); this.idleTimer=setTimeout(() => this._rebase(), IDLE_MS); }
   _rebase() {
     if (!this.maxBase || !this.totalRows || this.isVariableAsm()) return;
-    const windowPx=this.windowRows*this.rowH, vpH=this.vp.clientHeight, st=this.vp.scrollTop, lo=windowPx*0.25, hi=windowPx*0.75-vpH;
-    if(st>lo&&st<hi)return;
-    const target=Math.max(0,(windowPx-vpH)/2); let delta=Math.round((st-target)/this.rowH);
-    if (this._bigRows()) {
+    const windowPx = this.windowRows * this.rowH;
+    const vpH = this.vp.clientHeight;
+    const st = this.vp.scrollTop;
+    const maxScroll = Math.max(1, windowPx - vpH);
+    const prevSt = Number.isFinite(this._settledScrollTop) ? this._settledScrollTop : st;
+    const visible = this.visibleRows();
+    const big = this._bigRows();
+    const atStart = big ? (this.pageRow === 0n && this.baseRow === 0) : (this.baseRow === 0);
+    const maxPage = big ? (this.totalRowsBig > BigInt(this.windowRows) ? this.totalRowsBig - BigInt(this.windowRows) : 0n) : 0n;
+    const atEnd = big ? (this.pageRow >= maxPage && this.baseRow >= this.maxBase) : (this.baseRow >= this.maxBase);
+    const jumpThreshold = Math.max(vpH * 2, this.rowH * 40);
+    const isScrollbarJump = Math.abs(st - prevSt) > jumpThreshold
+      || (st <= 1 && !atStart)
+      || (st >= maxScroll - 1 && !atEnd);
+    if (isScrollbarJump) {
+      const frac = Math.max(0, Math.min(1, st / maxScroll));
+      const desiredScroll = Math.round(frac * maxScroll);
+      const localRow = Math.floor(desiredScroll / this.rowH);
+      if (big) {
+        const totalSpan = this.totalRowsBig > BigInt(visible) ? this.totalRowsBig - BigInt(visible) : 0n;
+        const scaled = BigInt(Math.round(frac * 1_000_000));
+        const desiredTop = (totalSpan * scaled) / 1_000_000n;
+        let page = desiredTop - BigInt(localRow);
+        if (page < 0n) page = 0n;
+        if (maxPage > 0n && page > maxPage) page = maxPage;
+        this.pageRow = page;
+        this.baseRow = 0;
+        this.vp.scrollTop = desiredScroll;
+        this._settledScrollTop = this.vp.scrollTop;
+        this.invalidate();
+        return;
+      }
+      const totalSpan = Math.max(0, this.totalRows - visible);
+      const desiredTop = Math.round(frac * totalSpan);
+      const newBase = Math.max(0, Math.min(this.maxBase, desiredTop - localRow));
+      this.baseRow = newBase;
+      this.vp.scrollTop = desiredScroll;
+      this._settledScrollTop = this.vp.scrollTop;
+      this.invalidate();
+      return;
+    }
+    const lo = windowPx * 0.25, hi = windowPx * 0.75 - vpH;
+    if (st > lo && st < hi) { this._settledScrollTop = st; return; }
+    const target = Math.max(0, (windowPx - vpH) / 2);
+    let delta = Math.round((st - target) / this.rowH);
+    if (big) {
       let page = this.pageRow + BigInt(delta);
-      const maxPage = this.totalRowsBig - 1n - BigInt(this.maxBase);
       if (page < 0n) page = 0n;
       if (maxPage > 0n && page > maxPage) page = maxPage;
       const shift = Number(page - this.pageRow);
-      if (!shift) return;
-      this.pageRow = page; this.vp.scrollTop = st - shift * this.rowH; this.invalidate(); return;
+      if (!shift) { this._settledScrollTop = st; return; }
+      this.pageRow = page;
+      this.vp.scrollTop = st - shift * this.rowH;
+      this._settledScrollTop = this.vp.scrollTop;
+      this.invalidate();
+      return;
     }
-    const newBase=Math.max(0,Math.min(this.maxBase,this.baseRow+delta)); delta=newBase-this.baseRow; if(!delta)return;
-    this.baseRow=newBase; this.vp.scrollTop=st-delta*this.rowH; this.invalidate();
+    const newBase = Math.max(0, Math.min(this.maxBase, this.baseRow + delta));
+    delta = newBase - this.baseRow;
+    if (!delta) { this._settledScrollTop = st; return; }
+    this.baseRow = newBase;
+    this.vp.scrollTop = st - delta * this.rowH;
+    this._settledScrollTop = this.vp.scrollTop;
+    this.invalidate();
   }
 
   _render() {

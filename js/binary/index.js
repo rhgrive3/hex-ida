@@ -19,7 +19,7 @@ export { detectBinary } from './detect.js';
 export { parseMachO } from './macho.js';
 export { parseELF, parseAarch64GnuProperty, attachAarch64GnuPropertyEvidence } from './elf-loader.js';
 export { parsePE } from './pe.js';
-export { scanStrings } from './strings.js';
+export { scanStrings, scanUtf16Buffer } from './strings.js';
 export { parseDyldSharedCache, parseDyldSharedCacheSource } from './dyld-shared-cache.js';
 export { auditBinary, capabilitiesOf } from './audit.js';
 export { fnv1a64, fingerprintBytes, fingerprintFunction, fingerprintImage } from './fingerprint.js';
