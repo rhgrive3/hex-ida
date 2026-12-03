@@ -1400,3 +1400,219 @@ test('r17/c3: Component 5 dead pure 32-bit assign elimination with loop/braceles
   assert.match(wasmOut, /br_v = \(uint32_t\)\(a \+ 2\);/, 'must KEEP assign under braceless if');
   assertCompilesC11('#include <stdint.h>\ntypedef uint64_t uint64;\n' + wasmOut, 'r17-comp5');
 });
+
+test('r18/c3: Component 1 prunes unused static inline __hex_* helpers and empty guard block to fixpoint while keeping used helpers', () => {
+  const input = [
+    '#include <stdint.h>',
+    '#ifndef __HEX_UNUSED',
+    '#define __HEX_UNUSED __attribute__((unused))',
+    '#endif',
+    '#ifndef __HEX_FP_BITCAST_HELPERS',
+    '#define __HEX_FP_BITCAST_HELPERS',
+    'static inline __HEX_UNUSED float __hex_u32_to_f32(uint32_t u){union{uint32_t i;float f;}v;v.i=u;return v.f;}',
+    'static inline __HEX_UNUSED uint64_t __hex_f64_to_u64(double d){union{uint64_t i;double d;}v;v.d=d;return v.i;}',
+    'static inline __HEX_UNUSED float __hex_dead_wrapper(uint32_t u){return __hex_u32_to_f32(u);}',
+    '#endif',
+    'int r18_comp1_unused(int a)',
+    '{',
+    '    return a + 1;',
+    '}',
+  ].join('\n');
+  const { code: out } = liftReexecutableText(input);
+  assert.doesNotMatch(out, /__hex_u32_to_f32/, 'expected unused __hex_u32_to_f32 to be pruned');
+  assert.doesNotMatch(out, /__hex_f64_to_u64/, 'expected unused __hex_f64_to_u64 to be pruned');
+  assert.doesNotMatch(out, /__hex_dead_wrapper/, 'expected unused __hex_dead_wrapper to be pruned');
+  assert.doesNotMatch(out, /__HEX_FP_BITCAST_HELPERS/, 'expected empty guard block to be pruned');
+  assertCompilesC11(out, 'r18-comp1-unused');
+
+  const inputUsed = [
+    '#include <stdint.h>',
+    '#ifndef __HEX_UNUSED',
+    '#define __HEX_UNUSED __attribute__((unused))',
+    '#endif',
+    '#ifndef __HEX_FP_BITCAST_HELPERS',
+    '#define __HEX_FP_BITCAST_HELPERS',
+    'static inline __HEX_UNUSED float __hex_u32_to_f32(uint32_t u){union{uint32_t i;float f;}v;v.i=u;return v.f;}',
+    'static inline __HEX_UNUSED uint64_t __hex_f64_to_u64(double d){union{uint64_t i;double d;}v;v.d=d;return v.i;}',
+    '#endif',
+    'extern void r18_log(const char *, float);',
+    'float r18_comp1_used(uint32_t u)',
+    '{',
+    '    r18_log("http://example.com", __hex_u32_to_f32(u));',
+    '    return __hex_u32_to_f32(u);',
+    '}',
+  ].join('\n');
+  const { code: outUsed } = liftReexecutableText(inputUsed);
+  assert.match(outUsed, /static inline __HEX_UNUSED float __hex_u32_to_f32/, 'must KEEP used __hex_u32_to_f32');
+  assert.doesNotMatch(outUsed, /__hex_f64_to_u64/, 'expected unused sibling __hex_f64_to_u64 to be pruned');
+  assert.match(outUsed, /__HEX_FP_BITCAST_HELPERS/, 'must KEEP guard block when a helper remains');
+  assertCompilesC11(outUsed, 'r18-comp1-used');
+});
+
+test('r18/c3: Component 2 binary * in Pass C, __builtin_alloca/memcmp/write/read/strlen, and unary deref guards (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    '#include <stddef.h>',
+    '#include <stdlib.h>',
+    '#include <string.h>',
+    'extern long write(int, const void *, size_t);',
+    'extern long read(int, void *, size_t);',
+    'void *r18_comp2(uint32_t n, uint32_t *p, const char *s, void *dst, const void *src, int fd)',
+    '{',
+    '    void *m1 = malloc((size_t)(4ULL * n));',
+    '    void *m2 = __builtin_alloca((size_t)(n * 8ULL));',
+    '    void *m3 = malloc((size_t)(*p));',
+    '    void *m4 = malloc((size_t)(n * *p));',
+    '    int c = memcmp(dst, src, (size_t)strlen(s));',
+    '    long w = write(fd, src, (size_t)(n * 2));',
+    '    long r = read(fd, dst, (size_t)(n + 1));',
+    '    if (c || w < 0 || r < 0) free(m1);',
+    '    free(m3);',
+    '    free(m4);',
+    '    return m2;',
+    '}',
+  ].join('\n');
+  const jsOut = idaStyleText(input, { reexecutable: true, _engine: 'js' }).code;
+  const wasmOut = idaStyleText(input, { reexecutable: true, _engine: 'wasm' }).code;
+  assert.equal(wasmOut, jsOut, 'r18-comp2: WASM diverged from JS');
+  assert.match(wasmOut, /malloc\(4ULL \* n\)/, 'expected binary * (size_t) strip in malloc');
+  assert.match(wasmOut, /__builtin_alloca\(n \* 8ULL\)/, 'expected binary * (size_t) strip in __builtin_alloca');
+  assert.match(wasmOut, /malloc\(\(size_t\)\(?\*p\)?\)/, 'must KEEP (size_t) around unary deref *p');
+  assert.match(wasmOut, /malloc\(\(size_t\)\(n \* \*p\)\)/, 'must KEEP (size_t) around binary * with unary *p');
+  assert.match(wasmOut, /memcmp\(dst, src, strlen\(s\)\)/, 'expected (size_t)strlen(s) strip in memcmp');
+  assert.match(wasmOut, /write\(fd, src, n \* 2\)/, 'expected (size_t) strip in write');
+  assert.match(wasmOut, /read\(fd, dst, n \+ 1\)/, 'expected (size_t) strip in read');
+  assertCompilesC11(wasmOut, 'r18-comp2');
+});
+
+test('r18/c3: Component 3 CF-aware dead u32 assign elimination (if-exit, while(1) head overwrite, if-break) with live-after-break guard (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    'typedef uint64_t uint64;',
+    'extern void r18_side(void);',
+    'extern void r18_sink(uint64);',
+    'extern int r18_cond(void);',
+    'uint64 r18_comp3(uint64 a, uint64 b, int c)',
+    '{',
+    '    uint64 v_if = 0;',
+    '    uint64 v_wh = 0;',
+    '    uint64 v_brk_dead = 0;',
+    '    uint64 v_brk_live = 0;',
+    '    if (c) {',
+    '        v_if = (uint32_t)(a - 1);',
+    '    } else {',
+    '        r18_side();',
+    '    }',
+    '    v_if = b;',
+    '    v_wh = (uint32_t)(a - 2);',
+    '    while (1) {',
+    '        v_wh = b;',
+    '        if (r18_cond()) break;',
+    '        r18_side();',
+    '    }',
+    '    while (1) {',
+    '        v_brk_dead = (uint32_t)(a - 3);',
+    '        if (r18_cond()) break;',
+    '        v_brk_dead = b + (a << 32);',
+    '        r18_sink(v_brk_dead);',
+    '        r18_sink(v_brk_dead);',
+    '    }',
+    '    v_brk_dead = b + (a << 32);',
+    '    while (1) {',
+    '        v_brk_live = (uint32_t)(a - 4);',
+    '        if (r18_cond()) break;',
+    '        v_brk_live = b + (a << 32);',
+    '        r18_sink(v_brk_live);',
+    '        r18_sink(v_brk_live);',
+    '    }',
+    '    return v_if + v_wh + v_brk_dead + v_brk_live;',
+    '}',
+  ].join('\n');
+  const jsOut = idaStyleText(input, { reexecutable: true, _engine: 'js' }).code;
+  const wasmOut = idaStyleText(input, { reexecutable: true, _engine: 'wasm' }).code;
+  assert.equal(wasmOut, jsOut, 'r18-comp3: WASM diverged from JS');
+  assert.doesNotMatch(wasmOut, /v_if = \(uint32_t\)\(a - 1\);/, 'expected 3a if-exit dead assign to be removed');
+  assert.doesNotMatch(wasmOut, /v_wh = \(uint32_t\)\(a - 2\);/, 'expected 3b while(1) head-overwrite dead assign to be removed');
+  assert.doesNotMatch(wasmOut, /v_brk_dead = \(uint32_t\)\(a - 3\);/, 'expected 3c if-break dead assign (killed on both paths) to be removed');
+  assert.match(wasmOut, /v_brk_live = (?:\(uint32_t\)\(a - 4\)|a - 4);/, 'must KEEP v_brk_live read after loop break');
+  assertCompilesC11(wasmOut, 'r18-comp3');
+});
+
+test('r18/c3: Components 4 & 5a realloc/(const void *) void-ptr strip, fn-ptr guard, and Pass B ancillary void* replacement (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    '#include <stdlib.h>',
+    '#include <string.h>',
+    'typedef uint64_t uint64;',
+    'extern void r18_cb(void);',
+    'extern uint64 r18_get_u64(void);',
+    'int r18_comp4_5a(const uint32_t *cp)',
+    '{',
+    '    uint64 x = r18_get_u64();',
+    '    void (*fn)(void) = r18_cb;',
+    '    uint64 m = (uintptr_t)malloc(16);',
+    '    void *m2 = realloc((void *)m, 32);',
+    '    int d1 = memcmp((const void *)cp, (const void *)m2, 4);',
+    '    int d2 = memcmp((const void *)fn, (const void *)m2, 4);',
+    '    ((uint32_t *)x)[0] = 1;',
+    '    ((uint32_t *)x)[1] = 2;',
+    '    int d3 = memcmp((const void *)x, m2, 4);',
+    '    free((void *)x);',
+    '    free(m2);',
+    '    return d1 + d2 + d3 + (int)(x & 1ULL);',
+    '}',
+  ].join('\n');
+  const jsOut = idaStyleText(input, { reexecutable: true, _engine: 'js' }).code;
+  const wasmOut = idaStyleText(input, { reexecutable: true, _engine: 'wasm' }).code;
+  assert.equal(wasmOut, jsOut, 'r18-comp4-5a: WASM diverged from JS');
+  assert.match(wasmOut, /realloc\(m, 32\)/, 'expected realloc((void *)m, 32) -> realloc(m, 32) after Pass A');
+  assert.match(wasmOut, /memcmp\(cp, m2, 4\)/, 'expected (const void *) strip on const uint32_t *cp and void *m2');
+  assert.match(wasmOut, /memcmp\(\(const void \*\)fn, m2, 4\)/, 'must KEEP (const void *) cast on function pointer fn');
+  assert.match(wasmOut, /memcmp\(x_p2, m2, 4\)/, 'expected Pass B ancillary (const void *)x -> x_p2');
+  assert.match(wasmOut, /free\(x_p2\);/, 'expected Pass B ancillary (void *)x -> x_p2');
+  assertCompilesC11(wasmOut, 'r18-comp4-5a');
+});
+
+test('r18/c3: Component 5b promoteU32ToI32SignedCmpPost promotes signed-cmp-only uint32_t locals (single + multi-decl) and guards unsigned/widening/arith/addr-taken uses (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    'typedef uint64_t uint64;',
+    'extern void r18_take(uint32_t *);',
+    'extern void r18_sink64(uint64);',
+    'int32_t r18_comp5b(void *raw, uint32_t *arr, uint32_t n, uint64 x)',
+    '{',
+    '    uint32_t s1 = 0;',
+    '    uint32_t s2 = 0, u_keep = 0, w_keep = 0, eq_keep = 0;',
+    '    uint32_t addr_v = 0;',
+    '    int32_t out = 0;',
+    '    s1 = *(uint32_t *)raw;',
+    '    s2 = *(uint32_t *)(arr + 1);',
+    '    u_keep = *(uint32_t *)(arr + 2);',
+    '    w_keep = *(uint32_t *)(arr + 4);',
+    '    eq_keep = *(uint32_t *)(arr + 5);',
+    '    addr_v = *(uint32_t *)(arr + 3);',
+    '    r18_take(&addr_v);',
+    '    if ((int32_t)s1 < 0) out += 1;',
+    '    if ((int32_t)s1 >= 10) out += 2;',
+    '    if (s1 == 0) out += 4;',
+    '    if ((int32_t)s2 < 0) out += 64;',
+    '    if (s2 != 0) out += 128;',
+    '    if ((int32_t)u_keep < 0 && u_keep < n) out += 8;',
+    '    if ((int32_t)addr_v < 0) out += 16;',
+    '    if ((int32_t)w_keep < 0) r18_sink64((uint64)w_keep);',
+    '    if ((int32_t)eq_keep < 0 && x + eq_keep == 0) out += 32;',
+    '    return out;',
+    '}',
+  ].join('\n');
+  // Isolate Component 5b from ida-expr pre-narrowing so both JS and WASM genuinely exercise promoteU32ToI32SignedCmpPost
+  const jsOut = idaStyleText(input, { reexecutable: true, tidyExpressions: false, _engine: 'js' }).code;
+  const wasmOut = idaStyleText(input, { reexecutable: true, tidyExpressions: false, _engine: 'wasm' }).code;
+  assert.equal(wasmOut, jsOut, 'r18-comp5b: WASM diverged from JS');
+  assert.match(wasmOut, /\bint32_t\b[^;]*\bv1\b[^;]*\bv2\b/, 'expected single-decl s1 (v1) and multi-decl s2 (v2) to be promoted to int32_t by Component 5b');
+  assert.doesNotMatch(wasmOut, /\(int32_t\)\s*(?:v1|v2|s1|s2)\b/, 'expected (int32_t)s1/(int32_t)s2 casts to be stripped');
+  assert.match(wasmOut, /\(int32_t\)u_keep/, 'must KEEP u_keep as uint32_t due to unsigned u_keep < n');
+  assert.match(wasmOut, /\(int32_t\)addr_v/, 'must KEEP addr_v as uint32_t due to &addr_v');
+  assert.match(wasmOut, /\(int32_t\)w_keep/, 'must KEEP w_keep as uint32_t due to 64-bit widening (uint64)w_keep');
+  assert.match(wasmOut, /\(int32_t\)eq_keep/, 'must KEEP eq_keep as uint32_t due to x + eq_keep == 0');
+  assertCompilesC11(wasmOut, 'r18-comp5b');
+});
