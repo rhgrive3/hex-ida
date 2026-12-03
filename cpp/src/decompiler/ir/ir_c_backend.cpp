@@ -292,7 +292,9 @@ struct LoweringCtx {
       nb[n++] = static_cast<char>('0' + num % 10u);
       return builder->make_var(builder->clone_str(hex::StringView(nb, n)), ty, addr, blk);
     }
-    if (referenced_unnamed && idx < inst_count) {
+    if (referenced_unnamed && idx < inst_count &&
+        insts[idx].reg_class != REG_CLASS_FLAGS &&
+        insts[idx].reg_class != REG_CLASS_MEM) {
       referenced_unnamed[idx] = 1u;
     } else if (undeclared_ref_count) {
       ++*undeclared_ref_count;
