@@ -1318,7 +1318,7 @@ export const DECOMPILE_INTERNAL_FIELDS = Object.freeze([
   'semanticSuppressionHistory', 'semanticControlRenderHistory',
   'semanticStatementRenderHistory',
   'semanticStoreRenderHistory', 'switchRenderHistory', 'legacyFallback',
-  'objcSyntax', 'globalEvidence',
+  'objcSyntax', 'globalEvidence', 'engine', 'fallbackReason', 'nativeWasmUserContext',
 ]);
 
 const DECOMPILE_PUBLIC_FIELD_SET = new Set(DECOMPILE_PUBLIC_FIELDS);
