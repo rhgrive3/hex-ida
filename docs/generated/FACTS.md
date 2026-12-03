@@ -10,9 +10,9 @@
 
 ## Test Registry (`G-REGISTERED`)
 
-- Registered tests: **4896** (unregistered baseline: **0**)
+- Registered tests: **4898** (unregistered baseline: **0**)
 - Known-failing (with deadlines): **149**
-- By owner: COMMON=3698, WO-1=220, WO-2=198, WO-3=57, WO-4=197, WO-5=526
+- By owner: COMMON=3698, WO-1=222, WO-2=198, WO-3=57, WO-4=197, WO-5=526
 
 ## Assertion Strength (`G-STRENGTH`)
 

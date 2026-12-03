@@ -59,7 +59,6 @@ const EXACT_CROSS_LANE_BRANCHES = Object.freeze({
       'tools/pinpoint/evaluate-wo3.mjs',
       'tools/pinpoint/fit-evidence.mjs',
       'tools/validation/generated-output-policy.mjs',
-      'tools/validation/js-decompiler-lines-baseline.json',
       'tools/validation/phase7-ownership.mjs',
       'tools/validation/silent-catch-baseline.json',
       'tools/validation/silent-catch-baseline.wo3.json',
