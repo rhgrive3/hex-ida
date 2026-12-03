@@ -759,12 +759,20 @@ export async function pinpointFunction(opts) {
       ...candidates.filter((c) => (c.strings || []).length === 0),
     ].slice(0, 6);
 
+    const directLogOddsOf = (cand) => {
+      let lo = 0;
+      for (const item of (cand.fusion?.items || [])) {
+        if (Number(item?.applied) > 0) lo += Number(item.applied);
+      }
+      return lo;
+    };
     const visited = new Set(seedPool.map((s) => s.key));
     let frontier = seedPool.map((s) => ({
       addr: s.addr,
       key: s.key,
       name: s.name || null,
       hop: 0,
+      inheritedLogOdds: directLogOddsOf(s),
       hasWriteStats: !!(s.stats && (s.stats.store > 0 || s.stats.atomic > 0)),
     }));
     let nodesVisited = 0;
@@ -850,7 +858,12 @@ export async function pinpointFunction(opts) {
 
           const callerName = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(item.callerAddr) || null) : null;
           let cand = candByKey.get(item.callerKey);
-          const evStrength = Math.max(0.30, (item.edgeKind === 'direct' ? 0.52 : 0.44) - (hop - 1) * 0.05);
+          const rawStrength = Math.max(0.15, (item.edgeKind === 'direct' ? 0.52 : 0.44) - (hop - 1) * 0.05);
+          const decayFactor = item.edgeKind === 'direct' ? 0.78 : 0.72;
+          const maxTransitiveStrength = node.inheritedLogOdds > 0
+            ? (node.inheritedLogOdds * decayFactor) / Math.log(2.8)
+            : rawStrength;
+          const evStrength = Math.max(0.08, Math.min(rawStrength, maxTransitiveStrength));
           const evCode = item.edgeKind === 'direct' ? 'fn-callee-match' : 'fn-callee-match';
           const evItem = evidence(evCode, evStrength, {
             to: node.addr,
@@ -892,6 +905,7 @@ export async function pinpointFunction(opts) {
             key: item.callerKey,
             name: callerName,
             hop,
+            inheritedLogOdds: Math.log(2.8) * evStrength,
             hasWriteStats: item.hasWriteStats,
           });
         }
