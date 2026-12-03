@@ -62,7 +62,7 @@ test('1a/1b/1c: ProgramIndex proven vs candidate fail-closed & calleesOf limit<=
       // hierarchyComplete: true && overrideCount: 1 -> proven indirect-resolved
       { vtableAddr, slotIndex: 0, caller: fnVtableComplete, site: 0x1810n, overrideCount: 1, hierarchyComplete: true },
     ],
-  }, symbols);
+  }, symbols, { vmAddr: 0x1000n, size: 0x5000n });
 
   const provenCallers = prog.callersOf(fnTarget, { limit: 50, include: EDGE_KINDS.PROVEN });
   const provenAddrs = new Set(provenCallers.filter((e) => e.from != null).map((e) => e.from.toString()));
@@ -89,7 +89,7 @@ test('2a/2b: provenance independence (sourceKey & correlated pooling), role-verb
   assert.equal(fSameSrc.logOdds, fBestOnlySrc.logOdds, 'duplicate sourceKey must not double-count');
 
   // 2b: role-verb-selector in FAMILY.NAME; call-graph-edge correlated codes pool in fuse() & preserve counter-evidence
-  assert.equal(EVIDENCE['role-verb-selector'].family, 'name');
+  assert.equal(EVIDENCE['role-verb-selector'].family, 'usage');
   assert.equal(EVIDENCE['fn-callee-match'].kind, 'inference');
   assert.equal(EVIDENCE['fn-callee-match'].id, false);
   assert.equal(EVIDENCE['fn-caller-match'].kind, 'inference');
@@ -399,4 +399,64 @@ test('Red-Team regressions: sourceKey strongest-wins across id flags, poolCorrel
   const fDefaultCap = fuse([evidence('fn-writes-field', 1), evidence('fn-formula-verified', 1)], { candidates: 200 });
   const fTightCap = fuse([evidence('fn-writes-field', 1), evidence('fn-formula-verified', 1)], { candidates: 200, familyCaps: { verified: 10 } });
   assert.ok(fTightCap.logOdds < fDefaultCap.logOdds, 'opts.familyCaps must bound family log-odds contribution');
+});
+
+test('Evidence-graph integration: all 3 candidate edge kinds (address-taken, objc-selector-name, vtable-slot) produce non-zero denominator with fact_from_candidate_rate === 0', async () => {
+  const fnSeed = 0x1000n;
+  const fnAddrTaken = 0x2000n;
+  const fnObjcCand = 0x3000n;
+  const fnVtableCand = 0x4000n;
+  const vtableAddr = 0x9000n;
+  const defs = [
+    { start: fnSeed, end: 0x1100n, name: 'seed_hp' },
+    { start: fnAddrTaken, end: 0x2100n, name: 'caller_addr_taken' },
+    { start: fnObjcCand, end: 0x3100n, name: 'caller_objc_cand' },
+    { start: fnVtableCand, end: 0x4100n, name: 'caller_vtable_cand' },
+  ];
+  const symbols = {
+    functionCount: defs.length,
+    functions: defs,
+    functionAt: (addr) => {
+      const a = typeof addr === 'bigint' ? addr : BigInt(addr);
+      return defs.find((d) => a >= d.start && a < d.end) || null;
+    },
+    nameAt: (addr) => {
+      const a = typeof addr === 'bigint' ? addr : BigInt(addr);
+      return defs.find((d) => d.start === a)?.name || null;
+    },
+  };
+  const prog = new ProgramIndex({
+    vmAddr: 0x1000n,
+    refFrom: BigUint64Array.from([0x2010n]),
+    refTo: BigUint64Array.from([fnSeed]),
+    refKind: Uint8Array.from([0]),
+    objcResolvedCalls: [
+      { from: fnObjcCand, to: fnSeed, site: 0x3010n, receiverClass: 'Player', selector: 'updateHP:', subclassOverrides: true },
+    ],
+    kinds: new Uint8Array(0x5000 / 4),
+    kindsCovered: 0x5000 / 4,
+    words: 0x5000 / 4,
+    vtables: [{ addr: vtableAddr, className: 'Player', slots: [fnSeed] }],
+    vtableCallSites: [
+      { vtableAddr, slotIndex: 0, caller: fnVtableCand, site: 0x4010n, overrideCount: 2 },
+    ],
+  }, symbols, { vmAddr: 0x1000n, size: 0x5000n });
+
+  const res = await pinpointFunction({
+    goal: goalFromPreset('hp'),
+    program: prog,
+    symbols,
+    ranked: [{
+      addr: fnSeed,
+      name: 'seed_hp',
+      strings: [{ text: 'HP is low', addr: 0x8000n, site: 0x1010n, users: 1, score: 15 }],
+      reasons: [{ code: 'string-ref', points: 20, detail: { text: 'HP is low', addr: 0x8000n } }],
+    }],
+  });
+  const allEv = res.candidates.flatMap((c) => c.evidence || []);
+  const rate = computeFactFromCandidateRate(allEv);
+  assert.ok(rate.candidateDerived >= 3, `expected >=3 candidate-derived items across all 3 kinds, got ${rate.candidateDerived}`);
+  assert.equal(rate.measured, true);
+  assert.equal(rate.status, 'PASS');
+  assert.equal(rate.rate, 0);
 });

@@ -440,6 +440,12 @@ if (isMain) {
     records = Array.isArray(raw) ? raw : (raw.records || []);
     evidenceOutputs = Array.isArray(raw?.evidenceOutputs) ? raw.evidenceOutputs : [];
   }
+  const evOutPath = getArg('--evidence-outputs');
+  if (evOutPath && fs.existsSync(evOutPath)) {
+    const parsedEv = JSON.parse(fs.readFileSync(evOutPath, 'utf8'));
+    const extra = Array.isArray(parsedEv) ? parsedEv : (Array.isArray(parsedEv?.evidenceOutputs) ? parsedEv.evidenceOutputs : []);
+    evidenceOutputs = evidenceOutputs.concat(extra);
+  }
   const report = evaluateLeaveOneBinaryOut(records, { evidenceOutputs });
   const outPath = writeWo3Report(report, {
     sha: getArg('--sha'),

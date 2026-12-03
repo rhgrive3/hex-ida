@@ -521,7 +521,17 @@ function decideScoredQuery(scored) {
     fusion: s.fusion,
     verified: s.verified,
   }));
-  return decide(cands, { allowTrustedTwoGroup: true }).verdict;
+  const nameLo = (cand) => {
+    let best = 0;
+    for (const it of cand.fusion?.items || []) {
+      if (it.family === 'name' && it.applied > best) best = it.applied;
+    }
+    return best;
+  };
+  const topName = nameLo(cands[0]);
+  const hasUnverifiedNameRival = topName > 0
+    && cands.slice(1).some((r) => !r.verified && nameLo(r) + 1e-9 >= topName);
+  return decide(cands, { allowTrustedTwoGroup: true, hasUnverifiedNameRival }).verdict;
 }
 
 /* ── Monotone PAV isotonic calibration curve ──────────────────── */

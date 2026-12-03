@@ -497,25 +497,52 @@ feature('pinpoint', '目的から場所を 1 個に決める', async ({ w, o }) 
   }
   const unique = [...count.entries()].filter(([, n]) => n === 1).map(([n]) => n);
   const samples = stride(unique.sort(), 40);
-  let hit = 0, decided = 0;
+  let hit = 0, decided = 0, unparsed = 0;
+  const verdicts = { confirmed: 0, likely: 0, ambiguous: 0, none: 0 };
+  let confirmedHit = 0, confirmedWrong = 0, likelyHit = 0, likelyWrong = 0;
   const miss = [];
   for (const n of samples) {
     const [cls, ivName] = owner.get(n);
     const goal = parseGoal(n);
-    if (!goal) continue;
+    if (!goal) { unparsed++; continue; }
     const res = await pinpointField({
       goal, fields: w.fields, program: w.program, symbols: w.symbols,
       strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
     });
     const top = res && res.top;
+    const v = res && typeof res.verdict === 'string' && Object.hasOwn(verdicts, res.verdict) ? res.verdict : 'none';
+    verdicts[v]++;
+    const isHit = Boolean(top && top.className === cls && (top.field && top.field.name) === ivName);
+    if (v === 'confirmed') { if (isHit) confirmedHit++; else confirmedWrong++; }
+    else if (v === 'likely') { if (isHit) likelyHit++; else likelyWrong++; }
     if (!top) { if (miss.length < 3) miss.push(n + ' → 決まらず'); continue; }
     decided++;
-    if (top.className === cls && (top.field && top.field.name) === ivName) hit++;
+    if (isHit) hit++;
     else if (miss.length < 3) miss.push(`${n} → ${top.className}.${top.field && top.field.name}`);
   }
+  const total = samples.length;
+  const decidedStrong = verdicts.confirmed + verdicts.likely;
+  const metrics = {
+    total,
+    evaluated: total - unparsed,
+    unparsed,
+    top1Hit: hit,
+    top1Rate: total > 0 ? hit / total : null,
+    verdicts,
+    confirmedHit,
+    confirmedWrong,
+    confirmedPrecision: verdicts.confirmed > 0 ? confirmedHit / verdicts.confirmed : null,
+    likelyHit,
+    likelyWrong,
+    likelyPrecision: verdicts.likely > 0 ? likelyHit / verdicts.likely : null,
+    decidedCount: decidedStrong,
+    decisionRate: total > 0 ? decidedStrong / total : null,
+    falseConfidentCount: confirmedWrong,
+  };
   return {
-    score: hit / samples.length,
-    detail: `${hit}/${samples.length} 正解（決着 ${decided}）` + (miss.length ? ' 例: ' + miss[0] : ''),
+    score: total > 0 ? hit / total : null,
+    detail: `${hit}/${total} 正解（決着 ${decided}, strong ${decidedStrong}/${total}, falseConf ${confirmedWrong}）` + (miss.length ? ' 例: ' + miss[0] : ''),
+    metrics,
   };
 }, { slow: true });
 

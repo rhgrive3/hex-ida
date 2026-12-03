@@ -401,7 +401,7 @@ export const EVIDENCE = deepFreeze({
   /* Objective-C runtime metadata itself declares `foo` / `setFoo:` as an
      accessor for an existing ivar/property. This is a naming/ABI fact, not an
      instruction-level verification, so keep it out of VERIFIED family. */
-  'role-verb-selector': { lr: 80, family: FAMILY.NAME, kind: 'fact' },
+  'role-verb-selector': { lr: 80, family: FAMILY.USAGE, kind: 'fact' },
   'role-accessor-metadata': { lr: 70, family: FAMILY.NAME, kind: 'fact', id: true },
   /*
    * Objective-C の selector (`foo` / `setFoo:`) が宣言する名前と、実命令で

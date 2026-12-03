@@ -638,14 +638,28 @@ test('T5-P2-6: verifyFormula ignores movz shift, ccmp/ccmn nzcv, and movn invert
     'movz shift operand at idx 2 must not trigger fn-formula-verified'
   );
 
-  // 2. movz primary imm (#100 at idx 1) MUST still match wanted 100
+  // 2. movz primary imm (#100 at idx 1) matches as imm-only when alone, and verifies when paired with arithmetic
   const movzPrimary = await runWithInsns([
     { mnemonic: 'movz', ops: [{ k: 'reg', cls: 'gp', num: 0 }, { k: 'imm', value: 100 }, { k: 'imm', value: 16 }] },
   ]);
   assert.equal(
-    movzPrimary.top.evidence.some((e) => e.code === 'fn-formula-verified'),
+    movzPrimary.top.evidence.some((e) => e.code === 'fn-formula-imm-match'),
     true,
-    'movz primary immediate at idx 1 should still verify'
+    'movz primary immediate at idx 1 without arithmetic should emit fn-formula-imm-match'
+  );
+  assert.equal(
+    movzPrimary.top.evidence.some((e) => e.code === 'fn-formula-verified'),
+    false,
+    'movz primary immediate alone must not emit fn-formula-verified'
+  );
+  const movzPrimaryWithArith = await runWithInsns([
+    { mnemonic: 'movz', ops: [{ k: 'reg', cls: 'gp', num: 0 }, { k: 'imm', value: 100 }, { k: 'imm', value: 16 }] },
+    { mnemonic: 'mul', ops: [{ k: 'reg', cls: 'gp', num: 0 }, { k: 'reg', cls: 'gp', num: 1 }, { k: 'reg', cls: 'gp', num: 0 }] },
+  ]);
+  assert.equal(
+    movzPrimaryWithArith.top.evidence.some((e) => e.code === 'fn-formula-verified'),
+    true,
+    'movz primary immediate paired with arithmetic should still verify'
   );
 
   // 3. ccmp/ccmn #nzcv operand (#12 at idx 2) must NOT match wanted 12
@@ -659,14 +673,28 @@ test('T5-P2-6: verifyFormula ignores movz shift, ccmp/ccmn nzcv, and movn invert
     'ccmp/ccmn #nzcv operand at idx 2 must not trigger fn-formula-verified'
   );
 
-  // 4. ccmp primary imm (#12 at idx 1) MUST still match wanted 12
+  // 4. ccmp primary imm (#12 at idx 1) matches as imm-only when alone, and verifies when paired with arithmetic
   const ccmpPrimary = await runWithInsns([
     { mnemonic: 'ccmp', ops: [{ k: 'reg', cls: 'gp', num: 8 }, { k: 'imm', value: 12 }, { k: 'imm', value: 4 }] },
   ]);
   assert.equal(
-    ccmpPrimary.top.evidence.some((e) => e.code === 'fn-formula-verified'),
+    ccmpPrimary.top.evidence.some((e) => e.code === 'fn-formula-imm-match'),
     true,
-    'ccmp primary immediate at idx 1 should still verify'
+    'ccmp primary immediate at idx 1 without arithmetic should emit fn-formula-imm-match'
+  );
+  assert.equal(
+    ccmpPrimary.top.evidence.some((e) => e.code === 'fn-formula-verified'),
+    false,
+    'ccmp primary immediate alone must not emit fn-formula-verified'
+  );
+  const ccmpPrimaryWithArith = await runWithInsns([
+    { mnemonic: 'ccmp', ops: [{ k: 'reg', cls: 'gp', num: 8 }, { k: 'imm', value: 12 }, { k: 'imm', value: 4 }] },
+    { mnemonic: 'add', ops: [{ k: 'reg', cls: 'gp', num: 0 }, { k: 'reg', cls: 'gp', num: 8 }, { k: 'imm', value: 12 }] },
+  ]);
+  assert.equal(
+    ccmpPrimaryWithArith.top.evidence.some((e) => e.code === 'fn-formula-verified'),
+    true,
+    'ccmp primary immediate paired with arithmetic should still verify'
   );
 
   // 5. movn (#100 is bitwise inverted ~100) must be skipped completely
