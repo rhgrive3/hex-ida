@@ -391,6 +391,16 @@ function safeAddrKey(addr) {
   try { return BigInt(addr).toString(); } catch { return String(addr); }
 }
 
+function safeCancelOperation(operation) {
+  if (typeof operation?.cancel !== 'function') return false;
+  try {
+    operation.cancel();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function recordBudgetExceeded(budgetTracker, addr, elapsedMs, budgetMs) {
   if (!budgetTracker) return;
   const key = safeAddrKey(addr);
@@ -512,13 +522,13 @@ function guardedAnalyze(analyze, opts, budgetTracker = null) {
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => {
         if (!controller.signal.aborted) controller.abort(PER_FUNCTION_BUDGET_EXCEEDED_REASON);
-        try { operation?.cancel?.(); } catch { /* timeout remains authoritative */ }
+        safeCancelOperation(operation);
         recordBudgetExceeded(budgetTracker, args[0], Date.now() - startedAt, ms);
         reject(timeoutError(ms));
       }, ms);
       onControllerAbort = () => {
         if (controller.signal.reason === PER_FUNCTION_BUDGET_EXCEEDED_REASON) return;
-        try { operation?.cancel?.(); } catch { /* abort remains authoritative */ }
+        safeCancelOperation(operation);
         reject(abortError(controller.signal.reason));
       };
       controller.signal.addEventListener('abort', onControllerAbort, { once: true });
@@ -554,7 +564,7 @@ function guardedAnalyze(analyze, opts, budgetTracker = null) {
 
 function addOffset(set, value) {
   if (value == null) return;
-  try { set.add(BigInt(value).toString()); } catch { /* invalid metadata is ignored */ }
+  try { set.add(BigInt(value).toString()); } catch { return; }
 }
 
 function automaticOffsets(opts, requested) {
@@ -711,12 +721,12 @@ function batchedScanAccess(scanAccess, opts) {
         timer = setTimeout(() => {
           timedOut = true;
           if (!controller.signal.aborted) controller.abort('pinpoint-access-timeout');
-          try { operation?.cancel?.(); } catch { /* timeout remains authoritative */ }
+          safeCancelOperation(operation);
           reject(accessTimeoutError(ms));
         }, ms);
         onControllerAbort = () => {
           if (timedOut) return;
-          try { operation?.cancel?.(); } catch { /* abort remains authoritative */ }
+          safeCancelOperation(operation);
           reject(abortError(controller.signal.reason));
         };
         controller.signal.addEventListener('abort', onControllerAbort, { once: true });
@@ -800,12 +810,12 @@ function guardedScanAccess(scanAccess, opts) {
       timer = setTimeout(() => {
         timedOut = true;
         if (!controller.signal.aborted) controller.abort('pinpoint-access-timeout');
-        try { operation?.cancel?.(); } catch { /* timeout remains authoritative */ }
+        safeCancelOperation(operation);
         reject(accessTimeoutError(ms));
       }, ms);
       onControllerAbort = () => {
         if (timedOut) return;
-        try { operation?.cancel?.(); } catch { /* abort remains authoritative */ }
+        safeCancelOperation(operation);
         reject(abortError(controller.signal.reason));
       };
       controller.signal.addEventListener('abort', onControllerAbort, { once: true });

@@ -8,6 +8,76 @@ import './words.js';
 const Words = globalThis.Words;
 export const KIND = Words.KIND;
 
+export const EDGE_KINDS = Object.freeze({
+  DIRECT: 'direct',
+  INDIRECT_RESOLVED: 'indirect-resolved',
+  TAIL: 'tail',
+  OBJC_SELECTOR_NAME: 'objc-selector-name',
+  VTABLE_SLOT: 'vtable-slot',
+  ADDRESS_TAKEN: 'address-taken',
+  PROVEN: Object.freeze(['direct', 'indirect-resolved', 'tail']),
+  CANDIDATE: Object.freeze(['objc-selector-name', 'vtable-slot', 'address-taken']),
+  ALL: Object.freeze(['direct', 'indirect-resolved', 'tail', 'objc-selector-name', 'vtable-slot', 'address-taken']),
+});
+
+export const PROVEN_EDGE_KINDS = EDGE_KINDS.PROVEN;
+export const CANDIDATE_EDGE_KINDS = EDGE_KINDS.CANDIDATE;
+export const ALL_EDGE_KINDS = EDGE_KINDS.ALL;
+
+const PROVEN_EDGE_SET = new Set(PROVEN_EDGE_KINDS);
+const ALL_EDGE_SET = new Set(ALL_EDGE_KINDS);
+
+export function normalizeEdgeKind(kind) {
+  if (kind === 'objc-selector') return EDGE_KINDS.OBJC_SELECTOR_NAME;
+  if (kind === 'vtable') return EDGE_KINDS.VTABLE_SLOT;
+  return ALL_EDGE_SET.has(kind) ? kind : null;
+}
+
+export function isProvenEdgeKind(kind) {
+  const k = normalizeEdgeKind(kind);
+  return k != null && PROVEN_EDGE_SET.has(k);
+}
+
+function resolveIncludeSet(include) {
+  const srcList = include == null ? PROVEN_EDGE_KINDS : (Array.isArray(include) || include instanceof Set ? Array.from(include) : [include]);
+  const out = new Set();
+  for (const raw of srcList) {
+    if (raw === 'proven') { for (const k of PROVEN_EDGE_KINDS) out.add(k); continue; }
+    if (raw === 'candidate') { for (const k of CANDIDATE_EDGE_KINDS) out.add(k); continue; }
+    if (raw === 'all') { for (const k of ALL_EDGE_KINDS) out.add(k); continue; }
+    const norm = normalizeEdgeKind(raw);
+    if (norm) out.add(norm);
+  }
+  return out;
+}
+
+function cmpBigIntNullLast(a, b) {
+  if (a == null && b == null) return 0;
+  if (a == null) return 1;
+  if (b == null) return -1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function cmpEdgeDeterministically(a, b) {
+  const f = cmpBigIntNullLast(a.from ?? a.addr, b.from ?? b.addr);
+  if (f !== 0) return f;
+  const t = cmpBigIntNullLast(a.to, b.to);
+  if (t !== 0) return t;
+  const s = cmpBigIntNullLast(a.site, b.site);
+  if (s !== 0) return s;
+  const ka = String(a.kind || '');
+  const kb = String(b.kind || '');
+  return ka < kb ? -1 : ka > kb ? 1 : 0;
+}
+
+function spendBudget(budget, n = 1) {
+  if (!budget) return true;
+  if (budget.exhausted) return false;
+  if (typeof budget.spend === 'function') return budget.spend(n) !== false;
+  return true;
+}
+
+
 function lowerBound(values, order, addr) {
   let lo = 0, hi = order.length;
   while (lo < hi) {
@@ -297,20 +367,25 @@ export function mergeProgramScans(scans = [], options = {}) {
   };
 }
 
-function completeness(array, capped, source, queryLimited = false, unavailableReason = null) {
+function completeness(array, capped, source, queryLimited = false, unavailableReason = null, budgetExhausted = false) {
   const sourceCapped = !!capped;
   const locallyLimited = !!queryLimited;
+  const budgetHit = !!budgetExhausted;
   const unavailable = unavailableReason || null;
+  const isComplete = !unavailable && !sourceCapped && !locallyLimited && !budgetHit;
+  const reason = budgetHit
+    ? 'budget'
+    : (unavailable || (sourceCapped ? `${source}-source-capped` : (locallyLimited ? 'query-limit' : null)));
   Object.defineProperties(array, {
-    complete: { value: !unavailable && !sourceCapped && !locallyLimited, enumerable: false, configurable: true },
+    complete: { value: isComplete, enumerable: false, configurable: true },
+    partial: { value: !isComplete, enumerable: false, configurable: true },
+    reason: { value: reason, enumerable: false, configurable: true },
     capped: { value: sourceCapped, enumerable: false, configurable: true },
     queryLimited: { value: locallyLimited, enumerable: false, configurable: true },
+    budgetExhausted: { value: budgetHit, enumerable: false, configurable: true },
     unsupported: { value: unavailable === 'unsupported-program-analysis', enumerable: false, configurable: true },
     completenessSource: { value: source, enumerable: false, configurable: true },
-    incompleteReason: {
-      value: unavailable || (sourceCapped ? `${source}-source-capped` : (locallyLimited ? 'query-limit' : null)),
-      enumerable: false, configurable: true,
-    },
+    incompleteReason: { value: reason, enumerable: false, configurable: true },
   });
   return array;
 }
@@ -384,12 +459,22 @@ export class ProgramIndex {
     this.queryIncompleteReason = this.unsupported ? 'unsupported-program-analysis'
       : (this.completeness.complete === false ? (reasons[0] || 'program-analysis-incomplete') : null);
     this.gen = symbols && symbols.gen != null ? symbols.gen : 0;
+    this.callKind = s.callKind || null;
+    this.indirectResolvedCalls = s.indirectResolvedCalls || null;
+    this.objcResolvedCalls = s.objcResolvedCalls || null;
     this.objcMethods = s.objcMethods || null;
     this.selRefs = s.selRefs || null;
     this.vtables = s.vtables || null;
     this.vtableCallSites = s.vtableCallSites || null;
+    this.edgeKinds = EDGE_KINDS;
+    this.deprecatedApiUsage = { allCallersOf: 0, indirectCallersOf: 0 };
     this._byCallTo = null;
     this._byRefTo = null;
+  }
+  static deprecatedApiUsage = { allCallersOf: 0, indirectCallersOf: 0 };
+  static resetDeprecatedApiUsage() {
+    ProgramIndex.deprecatedApiUsage.allCallersOf = 0;
+    ProgramIndex.deprecatedApiUsage.indirectCallersOf = 0;
   }
   get callCount() { return this.callFrom.length; }
   get refCount() { return this.refFrom.length; }
@@ -462,281 +547,483 @@ export class ProgramIndex {
     }
     return completeness(out, this.callsCapped, 'calls', queryLimited, this.queryIncompleteReason);
   }
-  callersOf(target, limit = 200) {
-    limit = queryLimit(limit, 200);
-    const targetAddr = toBigIntAddr(target);
-    if (targetAddr == null) {
-      return completeness([], this.callsCapped, 'calls', false, this.queryIncompleteReason);
+  _directEdgeKindAt(index) {
+    if (this.callKind && index < this.callKind.length) {
+      const ck = this.callKind[index];
+      if (ck === 1 || ck === 'tail') return EDGE_KINDS.TAIL;
+      if (ck === 2 || ck === 'indirect-resolved') return EDGE_KINDS.INDIRECT_RESOLVED;
     }
-    const order = this._callToOrder(), seen = new Map();
-    let i = lowerBound(this.callTo, order, targetAddr), queryLimited = false;
-    for (; i < order.length; i++) {
-      const k = order[i];
-      if (this.callTo[k] !== targetAddr) break;
-      const site = this.callFrom[k], caller = this.functionStartOf(site);
-      const key = caller != null ? caller.toString() : 's' + site.toString();
-      if (!seen.has(key)) {
-        if (seen.size >= limit) { queryLimited = true; if (seen.size === 0) break; continue; }
-        seen.set(key, { addr: caller, site, count: 0, edgeKind: 'direct' });
-      }
-      seen.get(key).count++;
-    }
-    return completeness(Array.from(seen.values()), this.callsCapped, 'calls', queryLimited, this.queryIncompleteReason);
+    return EDGE_KINDS.DIRECT;
   }
 
-  indirectCallersOf(target, limit = 200, options = {}) {
-    limit = queryLimit(limit, 200);
+  /**
+   * Evidence-honest incoming call-graph edges.
+   * Defaults to proven edges only (`direct`, `indirect-resolved`, `tail`).
+   * Candidate edges (`objc-selector-name`, `vtable-slot`, `address-taken`) are
+   * returned only when explicitly requested in `options.include`.
+   */
+  callersOf(target, limitOrOptions = 200) {
+    const isOptsObj = limitOrOptions != null && typeof limitOrOptions === 'object';
+    const opts = isOptsObj ? /** @type {any} */ (limitOrOptions) : {};
+    const limit = queryLimit(isOptsObj ? opts.limit : limitOrOptions, 200);
+    const includeSet = resolveIncludeSet(isOptsObj ? opts.include : undefined);
+    const budget = opts.budget || null;
     const targetAddr = toBigIntAddr(target);
-    const sourceCapped = this.refsCapped || this.callsCapped;
-    if (targetAddr == null || limit <= 0) {
-      return completeness([], sourceCapped, 'indirect-calls', false, this.queryIncompleteReason);
+
+    const wantsDirect = includeSet.has(EDGE_KINDS.DIRECT);
+    const wantsTail = includeSet.has(EDGE_KINDS.TAIL);
+    const wantsIndirectResolved = includeSet.has(EDGE_KINDS.INDIRECT_RESOLVED);
+    const wantsAddrTaken = includeSet.has(EDGE_KINDS.ADDRESS_TAKEN);
+    const wantsObjcSel = includeSet.has(EDGE_KINDS.OBJC_SELECTOR_NAME);
+    const wantsVtableSlot = includeSet.has(EDGE_KINDS.VTABLE_SLOT);
+    const wantsAnyCandidate = wantsAddrTaken || wantsObjcSel || wantsVtableSlot;
+    const sourceCapped = wantsAnyCandidate || wantsIndirectResolved ? (this.callsCapped || this.refsCapped) : this.callsCapped;
+    const sourceLabel = wantsAnyCandidate ? 'call-graph' : 'calls';
+
+    if (targetAddr == null || limit <= 0 || includeSet.size === 0) {
+      return completeness([], sourceCapped, sourceLabel, false, this.queryIncompleteReason, false);
     }
-    const opts = /** @type {any} */ (options && typeof options === 'object' ? options : {});
+
     const seen = new Map();
     let queryLimited = false;
-    const record = (caller, site, edgeKind, extra = null) => {
-      if (caller == null || caller === targetAddr) return;
-      const key = caller.toString();
+    let budgetExhausted = false;
+
+    const record = (caller, site, rawKind, evidenceExtra = null, rowExtra = null) => {
+      const kind = normalizeEdgeKind(rawKind);
+      if (!kind || !includeSet.has(kind)) return;
+      if (caller != null && caller === targetAddr && !isProvenEdgeKind(kind)) return;
+      const proven = isProvenEdgeKind(kind);
+      const key = `${caller != null ? caller.toString() : 's' + String(site)}:${kind}`;
       const existing = seen.get(key);
       if (existing) {
         existing.count++;
-        if (edgeKind && !existing.edgeKinds.includes(edgeKind)) existing.edgeKinds.push(edgeKind);
+        if (site != null && (existing.site == null || site < existing.site)) {
+          existing.site = site;
+          existing.evidence.site = site;
+          existing.evidence.insnAddr = site;
+        }
         return;
       }
-      if (seen.size >= limit) {
-        queryLimited = true;
-        return;
-      }
-      const entry = {
-        addr: caller,
-        site,
-        count: 1,
-        edgeKind,
-        edgeKinds: [edgeKind],
-        candidate: edgeKind === 'objc-selector' || edgeKind === 'vtable',
+      const evidence = {
+        site: site ?? null,
+        insnAddr: site ?? null,
+        how: (evidenceExtra && evidenceExtra.how) || kind,
+        ...(evidenceExtra || {}),
       };
-      if (extra) Object.assign(entry, extra);
+      const entry = {
+        from: caller,
+        addr: caller,
+        to: targetAddr,
+        site: site ?? null,
+        count: 1,
+        kind,
+        edgeKind: kind,
+        edgeKinds: [kind],
+        confidence: proven ? 'proven' : 'candidate',
+        candidate: !proven,
+        evidence,
+      };
+      if (rowExtra) Object.assign(entry, rowExtra);
       seen.set(key, entry);
     };
 
-    const refOrder = this._refToOrder();
+    // 1. Direct / tail / pre-resolved call table edges
+    if (wantsDirect || wantsTail || wantsIndirectResolved) {
+      const order = this._callToOrder();
+      let i = lowerBound(this.callTo, order, targetAddr);
+      for (; i < order.length; i++) {
+        const k = order[i];
+        if (this.callTo[k] !== targetAddr) break;
+        if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
+        const site = this.callFrom[k];
+        const caller = this.functionStartOf(site);
+        const kind = this._directEdgeKindAt(k);
+        const how = kind === EDGE_KINDS.TAIL
+          ? 'tail-branch'
+          : (kind === EDGE_KINDS.INDIRECT_RESOLVED ? 'indirect-resolved-call' : 'direct-call');
+        record(caller, site, kind, { how });
+      }
+    }
+
+    // 2. Explicitly proven indirect-resolved calls (constant BLR target, unique ObjC receiver+sel, unique vtable override)
+    if (!budgetExhausted && wantsIndirectResolved) {
+      const resolvedCalls = opts.indirectResolvedCalls || this.indirectResolvedCalls;
+      if (Array.isArray(resolvedCalls)) {
+        for (const item of resolvedCalls) {
+          if (!item) continue;
+          if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
+          const to = toBigIntAddr(item.to ?? item.target ?? item.callee);
+          if (to !== targetAddr) continue;
+          const site = toBigIntAddr(item.site ?? item.insnAddr ?? item.addr);
+          const from = toBigIntAddr(item.from ?? item.caller) ?? (site != null ? this.functionStartOf(site) : null);
+          if (from == null) continue;
+          record(from, site ?? from, EDGE_KINDS.INDIRECT_RESOLVED, {
+            how: item.how || 'indirect-resolved',
+            ...(item.receiverClass ? { receiverClass: item.receiverClass } : {}),
+            ...(item.selector ? { selector: item.selector } : {}),
+            ...(item.vtableAddr != null ? { vtableAddr: toBigIntAddr(item.vtableAddr) } : {}),
+            ...(item.slotIndex != null ? { slotIndex: item.slotIndex } : {}),
+          });
+        }
+      }
+    }
+
+    // 3. ObjC resolved calls: proven ONLY when receiver class & selector are known with zero subclass overrides;
+    //    otherwise fail-closed to candidate `objc-selector-name`.
+    if (!budgetExhausted && (wantsIndirectResolved || wantsObjcSel)) {
+      const objcResolved = opts.objcResolvedCalls || this.objcResolvedCalls;
+      if (Array.isArray(objcResolved)) {
+        for (const item of objcResolved) {
+          if (!item) continue;
+          if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
+          const to = toBigIntAddr(item.to ?? item.target ?? item.imp);
+          if (to !== targetAddr) continue;
+          const site = toBigIntAddr(item.site ?? item.insnAddr);
+          const from = toBigIntAddr(item.from ?? item.caller) ?? (site != null ? this.functionStartOf(site) : null);
+          if (from == null) continue;
+          const hasUniqueReceiver = Boolean(item.receiverClass && item.selector && !item.subclassOverrides && (item.overrideCount == null || item.overrideCount <= 1));
+          const kind = hasUniqueReceiver ? EDGE_KINDS.INDIRECT_RESOLVED : EDGE_KINDS.OBJC_SELECTOR_NAME;
+          const how = hasUniqueReceiver ? 'objc-resolved-receiver' : 'objc-selector-ambiguous-override';
+          record(from, site ?? from, kind, {
+            how,
+            receiverClass: item.receiverClass || null,
+            selector: item.selector || null,
+          }, item.selector ? { selector: item.selector } : null);
+        }
+      }
+    }
+
+    const refOrder = (wantsAddrTaken || wantsObjcSel || wantsVtableSlot) ? this._refToOrder() : null;
     const dataSlotRefs = [];
 
-    // 1. Address-taken references (refKind === 0) & data-slot references
-    if (refOrder.length > 0) {
+    // 4. Address-taken references (refKind === 0) & data-slot references (candidate)
+    if (!budgetExhausted && refOrder && refOrder.length > 0 && (wantsAddrTaken || wantsVtableSlot)) {
       let i = lowerBound(this.refTo, refOrder, targetAddr);
       for (; i < refOrder.length; i++) {
         const k = refOrder[i];
         if (this.refTo[k] !== targetAddr) break;
+        if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
         const site = this.refFrom[k];
         const rk = this.refKind[k];
         const caller = this.functionStartOf(site);
         if (caller != null) {
-          if (rk === 0) record(caller, site, 'address-taken');
+          if (rk === 0 && wantsAddrTaken) {
+            record(caller, site, EDGE_KINDS.ADDRESS_TAKEN, { how: 'address-taken-ref' });
+          }
         } else if (rk === 0 || rk === 1 || rk === 2) {
           dataSlotRefs.push(site);
         }
       }
     }
 
-    // 2. ObjC selector dispatch (objc_msgSend$sel stubs or selref + objc_msgSend*)
-    const selectors = new Set();
-    const targetName = typeof this.symbols?.nameAt === 'function' ? this.symbols.nameAt(targetAddr) : null;
-    if (typeof targetName === 'string') {
-      const m = /^[-+]\[[^\s]+\s+([^\]]+)\]$/.exec(targetName.trim());
-      if (m && m[1]) selectors.add(m[1]);
-    }
-    const owner = opts.fields && typeof opts.fields.ownerOf === 'function' ? opts.fields.ownerOf(targetAddr) : null;
-    if (owner && typeof owner.sel === 'string' && owner.sel) selectors.add(owner.sel);
-    const objcMethods = opts.objcMethods || this.objcMethods;
-    if (objcMethods) {
-      const list = Array.isArray(objcMethods) ? objcMethods : (objcMethods instanceof Map ? Array.from(objcMethods.values()) : []);
-      for (const item of list) {
-        if (!item) continue;
-        const imp = toBigIntAddr(item.imp ?? item.addr ?? item.address);
-        if (imp === targetAddr && typeof (item.sel ?? item.selector) === 'string') {
-          selectors.add(item.sel ?? item.selector);
-        }
+    // 5. ObjC selector-name dispatch (candidate: receiver class unknown)
+    if (!budgetExhausted && wantsObjcSel) {
+      const selectors = new Set();
+      const targetName = typeof this.symbols?.nameAt === 'function' ? this.symbols.nameAt(targetAddr) : null;
+      if (typeof targetName === 'string') {
+        const m = /^[-+]\[[^\s]+\s+([^\]]+)\]$/.exec(targetName.trim());
+        if (m && m[1]) selectors.add(m[1]);
       }
-    }
-
-    if (selectors.size > 0) {
-      const msgSendStubRe = /^_?objc_msgSend(?:Super2?)?\$(.+)$/;
-      const msgSendRe = /^_?objc_msgSend(?:Super2?)?(?:_stret|_fpret|_fp2ret|_noarg|_debug|_fixup)*$/;
-      const msgSendAddrs = new Set();
-      if (typeof this.symbols?.nameAt === 'function') {
-        for (let ci = 0; ci < this.callTo.length; ci++) {
-          const calleeAddr = this.callTo[ci];
-          const calleeName = this.symbols.nameAt(calleeAddr);
-          if (!calleeName) continue;
-          const stubMatch = msgSendStubRe.exec(calleeName);
-          if (stubMatch && selectors.has(stubMatch[1])) {
-            const site = this.callFrom[ci];
-            record(this.functionStartOf(site), site, 'objc-selector', { selector: stubMatch[1] });
-          } else if (msgSendRe.test(calleeName)) {
-            msgSendAddrs.add(calleeAddr);
+      const owner = opts.fields && typeof opts.fields.ownerOf === 'function' ? opts.fields.ownerOf(targetAddr) : null;
+      if (owner && typeof owner.sel === 'string' && owner.sel) selectors.add(owner.sel);
+      const objcMethods = opts.objcMethods || this.objcMethods;
+      if (objcMethods) {
+        const list = Array.isArray(objcMethods) ? objcMethods : (objcMethods instanceof Map ? Array.from(objcMethods.values()) : []);
+        for (const item of list) {
+          if (!item) continue;
+          const imp = toBigIntAddr(item.imp ?? item.addr ?? item.address);
+          if (imp === targetAddr && typeof (item.sel ?? item.selector) === 'string') {
+            selectors.add(item.sel ?? item.selector);
           }
         }
       }
 
-      const selRefAddrs = [];
-      const selRefs = opts.selRefs || this.selRefs;
-      if (selRefs instanceof Map) {
-        for (const sel of selectors) {
-          const v = selRefs.get(sel);
-          if (Array.isArray(v)) {
-            for (const a of v) { const ba = toBigIntAddr(a); if (ba != null) selRefAddrs.push({ sel, addr: ba }); }
-          } else {
-            const ba = toBigIntAddr(v);
+      if (selectors.size > 0) {
+        const msgSendStubRe = /^_?objc_msgSend(?:Super2?)?\$(.+)$/;
+        const msgSendRe = /^_?objc_msgSend(?:Super2?)?(?:_stret|_fpret|_fp2ret|_noarg|_debug|_fixup)*$/;
+        const msgSendAddrs = new Set();
+        if (typeof this.symbols?.nameAt === 'function') {
+          for (let ci = 0; ci < this.callTo.length; ci++) {
+            if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
+            const calleeAddr = this.callTo[ci];
+            const calleeName = this.symbols.nameAt(calleeAddr);
+            if (!calleeName) continue;
+            const stubMatch = msgSendStubRe.exec(calleeName);
+            if (stubMatch && selectors.has(stubMatch[1])) {
+              const site = this.callFrom[ci];
+              const fn = this.functionStartOf(site);
+              if (fn != null) {
+                record(fn, site, EDGE_KINDS.OBJC_SELECTOR_NAME, {
+                  how: 'objc-msgsend-stub',
+                  selector: stubMatch[1],
+                }, { selector: stubMatch[1] });
+              }
+            } else if (msgSendRe.test(calleeName)) {
+              msgSendAddrs.add(calleeAddr);
+            }
+          }
+        }
+
+        const selRefAddrs = [];
+        const selRefs = opts.selRefs || this.selRefs;
+        if (selRefs instanceof Map) {
+          for (const sel of Array.from(selectors).sort()) {
+            const v = selRefs.get(sel);
+            if (Array.isArray(v)) {
+              for (const a of v) { const ba = toBigIntAddr(a); if (ba != null) selRefAddrs.push({ sel, addr: ba }); }
+            } else {
+              const ba = toBigIntAddr(v);
+              if (ba != null) selRefAddrs.push({ sel, addr: ba });
+            }
+          }
+        } else if (Array.isArray(selRefs)) {
+          for (const item of selRefs) {
+            if (!item) continue;
+            const sel = item.sel ?? item.selector;
+            if (!selectors.has(sel)) continue;
+            const ba = toBigIntAddr(item.addr ?? item.address);
             if (ba != null) selRefAddrs.push({ sel, addr: ba });
           }
         }
-      } else if (Array.isArray(selRefs)) {
-        for (const item of selRefs) {
-          if (!item) continue;
-          const sel = item.sel ?? item.selector;
-          if (!selectors.has(sel)) continue;
-          const ba = toBigIntAddr(item.addr ?? item.address);
-          if (ba != null) selRefAddrs.push({ sel, addr: ba });
-        }
-      }
 
-      if (selRefAddrs.length > 0 && refOrder.length > 0) {
-        const callersCallingMsgSend = new Set();
-        if (msgSendAddrs.size > 0) {
-          for (let ci = 0; ci < this.callTo.length; ci++) {
-            if (msgSendAddrs.has(this.callTo[ci])) {
-              const fn = this.functionStartOf(this.callFrom[ci]);
-              if (fn != null) callersCallingMsgSend.add(fn);
+        if (!budgetExhausted && selRefAddrs.length > 0 && refOrder && refOrder.length > 0) {
+          const callersCallingMsgSend = new Set();
+          if (msgSendAddrs.size > 0) {
+            for (let ci = 0; ci < this.callTo.length; ci++) {
+              if (msgSendAddrs.has(this.callTo[ci])) {
+                const fn = this.functionStartOf(this.callFrom[ci]);
+                if (fn != null) callersCallingMsgSend.add(fn);
+              }
+            }
+          }
+          for (const { sel, addr: srAddr } of selRefAddrs) {
+            if (budgetExhausted) break;
+            let ri = lowerBound(this.refTo, refOrder, srAddr);
+            for (; ri < refOrder.length; ri++) {
+              const k = refOrder[ri];
+              if (this.refTo[k] !== srAddr) break;
+              if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
+              const site = this.refFrom[k];
+              const fn = this.functionStartOf(site);
+              if (fn == null) continue;
+              if (msgSendAddrs.size === 0 || callersCallingMsgSend.has(fn)) {
+                record(fn, site, EDGE_KINDS.OBJC_SELECTOR_NAME, {
+                  how: 'objc-selref-msgsend',
+                  selector: sel,
+                }, { selector: sel });
+              }
             }
           }
         }
-        for (const { sel, addr: srAddr } of selRefAddrs) {
-          let ri = lowerBound(this.refTo, refOrder, srAddr);
+      }
+    }
+
+    // 6. vtable-slot dispatch (candidate by default; proven `indirect-resolved` ONLY if unique override in hierarchy)
+    if (!budgetExhausted && (wantsVtableSlot || wantsIndirectResolved)) {
+      const vtableRefs = [];
+      const vtables = opts.vtables || this.vtables;
+      if (Array.isArray(vtables)) {
+        for (const vt of vtables) {
+          if (!vt) continue;
+          const vtAddr = toBigIntAddr(vt.addr ?? vt.address);
+          if (vtAddr == null) continue;
+          const className = vt.className ?? vt.owner ?? vt.name ?? null;
+          const slots = Array.isArray(vt.slots) ? vt.slots : (Array.isArray(vt.methods) ? vt.methods : []);
+          for (let idx = 0; idx < slots.length; idx++) {
+            const slotTarget = toBigIntAddr(slots[idx]?.addr ?? slots[idx]?.address ?? slots[idx]);
+            if (slotTarget === targetAddr) {
+              vtableRefs.push({ vtableAddr: vtAddr, slotIndex: idx, slotOffset: idx * 8, className });
+            }
+          }
+        }
+      }
+      for (const slotAddr of dataSlotRefs) {
+        vtableRefs.push({ vtableAddr: slotAddr, slotIndex: null, slotOffset: null, className: null });
+      }
+      if (wantsVtableSlot && vtableRefs.length > 0 && refOrder && refOrder.length > 0) {
+        for (const vr of vtableRefs) {
+          if (budgetExhausted) break;
+          let ri = lowerBound(this.refTo, refOrder, vr.vtableAddr);
           for (; ri < refOrder.length; ri++) {
             const k = refOrder[ri];
-            if (this.refTo[k] !== srAddr) break;
+            if (this.refTo[k] !== vr.vtableAddr) break;
+            if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
             const site = this.refFrom[k];
             const fn = this.functionStartOf(site);
-            if (fn == null) continue;
-            if (msgSendAddrs.size === 0 || callersCallingMsgSend.has(fn)) {
-              record(fn, site, 'objc-selector', { selector: sel });
+            if (fn != null) {
+              record(fn, site, EDGE_KINDS.VTABLE_SLOT, {
+                how: 'vtable-slot-ref',
+                vtableAddr: vr.vtableAddr,
+                slotIndex: vr.slotIndex,
+                className: vr.className,
+              }, { vtableAddr: vr.vtableAddr, slotIndex: vr.slotIndex, className: vr.className });
             }
           }
         }
       }
-    }
-
-    // 3. vtable dispatch (vtable owners / constructors + known blr slot callers)
-    const vtableRefs = [];
-    const vtables = opts.vtables || this.vtables;
-    if (Array.isArray(vtables)) {
-      for (const vt of vtables) {
-        if (!vt) continue;
-        const vtAddr = toBigIntAddr(vt.addr ?? vt.address);
-        if (vtAddr == null) continue;
-        const slots = Array.isArray(vt.slots) ? vt.slots : (Array.isArray(vt.methods) ? vt.methods : []);
-        for (let idx = 0; idx < slots.length; idx++) {
-          const slotTarget = toBigIntAddr(slots[idx]?.addr ?? slots[idx]?.address ?? slots[idx]);
-          if (slotTarget === targetAddr) {
-            vtableRefs.push({ vtableAddr: vtAddr, slotIndex: idx, slotOffset: idx * 8 });
+      const vtableCallSites = opts.vtableCallSites || this.vtableCallSites;
+      if (!budgetExhausted && Array.isArray(vtableCallSites) && vtableRefs.length > 0) {
+        const matchedBySlot = new Map();
+        for (const v of vtableRefs) {
+          if (v.slotIndex != null) matchedBySlot.set(`${v.vtableAddr}:${v.slotIndex}`, v);
+        }
+        const matchedTargetAddrs = new Set([targetAddr]);
+        for (const cs of vtableCallSites) {
+          if (!cs) continue;
+          if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
+          const csTarget = toBigIntAddr(cs.target ?? cs.callee);
+          const csVt = toBigIntAddr(cs.vtableAddr ?? cs.vtable);
+          const slotInfo = csVt != null && cs.slotIndex != null ? matchedBySlot.get(`${csVt}:${cs.slotIndex}`) : null;
+          if ((csTarget != null && matchedTargetAddrs.has(csTarget)) || slotInfo) {
+            const site = toBigIntAddr(cs.site ?? cs.addr);
+            const fn = toBigIntAddr(cs.caller) ?? (site != null ? this.functionStartOf(site) : null);
+            if (fn == null) continue;
+            const isUniqueOverride = Boolean(cs.uniqueOverride === true || cs.overrideCount === 1);
+            const kind = isUniqueOverride ? EDGE_KINDS.INDIRECT_RESOLVED : EDGE_KINDS.VTABLE_SLOT;
+            const how = isUniqueOverride ? 'vtable-unique-override' : 'vtable-blr-slot';
+            record(fn, site ?? fn, kind, {
+              how,
+              vtableAddr: csVt,
+              slotIndex: cs.slotIndex ?? null,
+              className: cs.className ?? slotInfo?.className ?? null,
+            }, { vtableAddr: csVt, slotIndex: cs.slotIndex ?? null, className: cs.className ?? slotInfo?.className ?? null });
           }
         }
       }
     }
-    for (const slotAddr of dataSlotRefs) {
-      vtableRefs.push({ vtableAddr: slotAddr, slotIndex: null, slotOffset: null });
-    }
-    if (vtableRefs.length > 0 && refOrder.length > 0) {
-      for (const vr of vtableRefs) {
-        let ri = lowerBound(this.refTo, refOrder, vr.vtableAddr);
-        for (; ri < refOrder.length; ri++) {
-          const k = refOrder[ri];
-          if (this.refTo[k] !== vr.vtableAddr) break;
-          const site = this.refFrom[k];
-          const fn = this.functionStartOf(site);
-          if (fn != null) {
-            record(fn, site, 'vtable', { vtableAddr: vr.vtableAddr, slotIndex: vr.slotIndex });
-          }
-        }
-      }
-    }
-    const vtableCallSites = opts.vtableCallSites || this.vtableCallSites;
-    if (Array.isArray(vtableCallSites) && vtableRefs.length > 0) {
-      const matchedSlots = new Set(vtableRefs.filter((v) => v.slotIndex != null).map((v) => `${v.vtableAddr}:${v.slotIndex}`));
-      const matchedTargetAddrs = new Set([targetAddr]);
-      for (const cs of vtableCallSites) {
-        if (!cs) continue;
-        const csTarget = toBigIntAddr(cs.target ?? cs.callee);
-        const csVt = toBigIntAddr(cs.vtableAddr ?? cs.vtable);
-        const slotHit = csVt != null && cs.slotIndex != null && matchedSlots.has(`${csVt}:${cs.slotIndex}`);
-        if ((csTarget != null && matchedTargetAddrs.has(csTarget)) || slotHit) {
-          const site = toBigIntAddr(cs.site ?? cs.addr);
-          const fn = toBigIntAddr(cs.caller) ?? (site != null ? this.functionStartOf(site) : null);
-          if (fn != null) record(fn, site ?? fn, 'vtable', { vtableAddr: csVt, slotIndex: cs.slotIndex ?? null });
-        }
-      }
-    }
 
-    return completeness(Array.from(seen.values()), sourceCapped, 'indirect-calls', queryLimited, this.queryIncompleteReason);
+    // Deterministic address-ordered output (never rely on Map insertion order)
+    const sorted = Array.from(seen.values()).sort(cmpEdgeDeterministically);
+    let out = sorted;
+    if (sorted.length > limit) {
+      queryLimited = true;
+      out = sorted.slice(0, limit);
+    }
+    return completeness(out, sourceCapped, sourceLabel, queryLimited, this.queryIncompleteReason, budgetExhausted);
   }
+
+  /**
+   * @deprecated Use `program.callersOf(fnAddr, { include: [...] })` or `program.edgesOf(fnAddr, { direction: 'in', include: [...] })`.
+   * Returns only proven `indirect-resolved` edges by default (unless `options.include` is explicitly passed).
+   */
+  indirectCallersOf(target, limit = 200, options = {}) {
+    this.deprecatedApiUsage.indirectCallersOf++;
+    ProgramIndex.deprecatedApiUsage.indirectCallersOf++;
+    const opts = options && typeof options === 'object' ? options : {};
+    const include = opts.include != null ? opts.include : [EDGE_KINDS.INDIRECT_RESOLVED];
+    return this.callersOf(target, { ...opts, limit, include });
+  }
+
+  /**
+   * @deprecated Use `program.callersOf(fnAddr, { include })` instead.
+   * Thin compatibility wrapper that returns only proven edges by default.
+   */
   allCallersOf(target, limit = 200, options = {}) {
-    limit = queryLimit(limit, 200);
-    if (limit <= 0) {
-      return completeness([], this.callsCapped || this.refsCapped, 'all-calls', false, this.queryIncompleteReason);
+    this.deprecatedApiUsage.allCallersOf++;
+    ProgramIndex.deprecatedApiUsage.allCallersOf++;
+    const opts = options && typeof options === 'object' ? options : {};
+    const include = opts.include != null ? opts.include : PROVEN_EDGE_KINDS;
+    return this.callersOf(target, { ...opts, limit, include });
+  }
+
+  /**
+   * Evidence-honest outgoing call-graph edges.
+   * Supports both legacy `(start, end, limit)` and `(fnAddr, { include, limit, budget })`.
+   */
+  calleesOf(start, endOrOptions, limitOrOptions = 200) {
+    let startAddr = toBigIntAddr(start);
+    let endAddr = null;
+    let opts = {};
+    let limit = 200;
+
+    if (endOrOptions != null && typeof endOrOptions === 'object') {
+      opts = endOrOptions;
+      limit = queryLimit(opts.limit, 200);
+      if (startAddr != null) {
+        const range = this.functionRange(startAddr);
+        if (range) {
+          startAddr = range.start;
+          endAddr = range.end;
+        }
+      }
+    } else {
+      endAddr = endOrOptions != null ? toBigIntAddr(endOrOptions) : null;
+      if (limitOrOptions != null && typeof limitOrOptions === 'object') {
+        opts = limitOrOptions;
+        limit = queryLimit(opts.limit, 200);
+      } else {
+        limit = queryLimit(limitOrOptions, 200);
+      }
     }
-    const direct = this.callersOf(target, limit);
-    const indirect = this.indirectCallersOf(target, direct.length >= limit ? 1 : limit, options);
-    const seen = new Map();
-    let queryLimited = Boolean(direct.queryLimited || indirect.queryLimited);
-    for (let i = 0; i < direct.length; i++) {
-      const row = direct[i];
-      const key = row.addr != null ? row.addr.toString() : 's' + String(row.site);
-      seen.set(key, {
-        ...row,
-        edgeKind: row.edgeKind || 'direct',
-        edgeKinds: [row.edgeKind || 'direct'],
-        candidate: false,
-      });
+
+    const includeSet = resolveIncludeSet(opts.include);
+    const budget = opts.budget || null;
+
+    if (startAddr == null || limit <= 0 || includeSet.size === 0) {
+      return completeness([], this.callsCapped, 'calls', false, this.queryIncompleteReason, false);
     }
-    for (let i = 0; i < indirect.length; i++) {
-      const row = indirect[i];
-      const key = row.addr != null ? row.addr.toString() : 's' + String(row.site);
-      const existing = seen.get(key);
+
+    const outMap = new Map();
+    let queryLimited = false;
+    let budgetExhausted = false;
+
+    let i = lowerBoundDirect(this.callFrom, startAddr);
+    for (; i < this.callFrom.length; i++) {
+      const fromSite = this.callFrom[i];
+      if (endAddr != null && fromSite >= endAddr) break;
+      if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
+      const to = this.callTo[i];
+      const kind = this._directEdgeKindAt(i);
+      if (!includeSet.has(kind)) continue;
+      const proven = isProvenEdgeKind(kind);
+      const key = `${to.toString()}:${kind}`;
+      const existing = outMap.get(key);
       if (existing) {
-        if (!row.candidate) existing.count += row.count || 1;
-        const kinds = Array.isArray(row.edgeKinds) ? row.edgeKinds : (row.edgeKind ? [row.edgeKind] : []);
-        for (const ek of kinds) {
-          if (ek && !existing.edgeKinds.includes(ek)) existing.edgeKinds.push(ek);
+        existing.count++;
+        if (fromSite < existing.site) {
+          existing.site = fromSite;
+          existing.evidence.site = fromSite;
+          existing.evidence.insnAddr = fromSite;
         }
         continue;
       }
-      if (seen.size >= limit) {
-        queryLimited = true;
-        continue;
-      }
-      seen.set(key, {
-        ...row,
-        edgeKinds: Array.isArray(row.edgeKinds) ? row.edgeKinds.slice() : (row.edgeKind ? [row.edgeKind] : []),
+      const how = kind === EDGE_KINDS.TAIL
+        ? 'tail-branch'
+        : (kind === EDGE_KINDS.INDIRECT_RESOLVED ? 'indirect-resolved-call' : 'direct-call');
+      outMap.set(key, {
+        from: startAddr,
+        to,
+        addr: to,
+        site: fromSite,
+        count: 1,
+        kind,
+        edgeKind: kind,
+        edgeKinds: [kind],
+        confidence: proven ? 'proven' : 'candidate',
+        candidate: !proven,
+        evidence: { site: fromSite, insnAddr: fromSite, how },
       });
     }
-    const sourceCapped = Boolean(direct.capped || indirect.capped);
-    return completeness(Array.from(seen.values()), sourceCapped, 'all-calls', queryLimited, this.queryIncompleteReason);
-  }
-  calleesOf(start, end, limit = 200) {
-    limit = queryLimit(limit, 200);
-    const out = new Map(); let i = lowerBoundDirect(this.callFrom, start), queryLimited = false;
-    for (; i < this.callFrom.length; i++) {
-      const from = this.callFrom[i]; if (end != null && from >= end) break;
-      const to = this.callTo[i], key = to.toString();
-      if (!out.has(key)) {
-        if (out.size >= limit) { queryLimited = true; if (out.size === 0) break; continue; }
-        out.set(key, { addr: to, site: from, count: 0 });
-      }
-      out.get(key).count++;
+
+    const sorted = Array.from(outMap.values()).sort(cmpEdgeDeterministically);
+    let out = sorted;
+    if (sorted.length > limit) {
+      queryLimited = true;
+      out = sorted.slice(0, limit);
     }
-    return completeness(Array.from(out.values()), this.callsCapped, 'calls', queryLimited, this.queryIncompleteReason);
+    return completeness(out, this.callsCapped, 'calls', queryLimited, this.queryIncompleteReason, budgetExhausted);
   }
+
+  /**
+   * Unified call-graph edge query API (`direction: 'in' | 'out'`).
+   */
+  edgesOf(fnAddr, { direction = 'in', include = PROVEN_EDGE_KINDS, limit = 200, budget, ...rest } = {}) {
+    if (direction === 'out') {
+      return this.calleesOf(fnAddr, { include, limit, budget, ...rest });
+    }
+    return this.callersOf(fnAddr, { include, limit, budget, ...rest });
+  }
+
   callCountOf(target) {
     const targetAddr = toBigIntAddr(target);
     if (targetAddr == null) return 0;
