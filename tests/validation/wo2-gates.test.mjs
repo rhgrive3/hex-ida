@@ -12,7 +12,14 @@ import {
   matchPathRules,
 } from '../../tools/validation/phase-order.mjs';
 import { checkLedgerEvidence } from '../../tools/validation/ledger-evidence.mjs';
-import { validateGeneratedOutputPr } from '../../tools/validation/generated-output-policy.mjs';
+import { spawnSync } from 'node:child_process';
+import {
+  GENERATED_OUTPUT_FILE_CLASS,
+  classifyGeneratedOutputPath,
+  collectChangedFilesFromGit,
+  validateGeneratedOutputPr,
+} from '../../tools/validation/generated-output-policy.mjs';
+import { runGenFacts } from '../../tools/docs/gen-facts.mjs';
 import { evaluateRedMainFreeze } from '../../tools/validation/red-main-freeze.mjs';
 import { checkOwnerBaselines, ownerForJsPath } from '../../tools/validation/silent-catch-owners.mjs';
 import { classifyResult, isKnownFailingExpired, runRegistry, selectEntries } from '../../tools/validation/run-registry.mjs';
@@ -113,32 +120,145 @@ test('G-EVIDENCE: rejects fabricated ledger claims and mismatched run_id SHA/con
   assert.ok(badApi.errors.some((e) => e.includes('conclusion mismatch')));
 });
 
-test('G-GENERATED: enforces generated-train label, no mixed source edits, and coupled WASM outputs', () => {
-  const noLabel = validateGeneratedOutputPr({ changedFiles: ['wasm/hex_engine.wasm'], labels: [] });
-  assert.equal(noLabel.ok, false);
+test('G-GENERATED: 3-class classification (source / train-generated / synced-generated-doc) and PR matrix', () => {
+  assert.equal(classifyGeneratedOutputPath('js/app.js'), GENERATED_OUTPUT_FILE_CLASS.SOURCE);
+  assert.equal(classifyGeneratedOutputPath('cpp/src/decompiler/ir/ir_c_backend.cpp'), GENERATED_OUTPUT_FILE_CLASS.SOURCE);
+  assert.equal(classifyGeneratedOutputPath('wasm/hex_engine.wasm'), GENERATED_OUTPUT_FILE_CLASS.TRAIN_GENERATED);
+  assert.equal(classifyGeneratedOutputPath('js/core/hex-engine-wasm.js'), GENERATED_OUTPUT_FILE_CLASS.TRAIN_GENERATED);
+  assert.equal(classifyGeneratedOutputPath('userscript/hex.user.template.js'), GENERATED_OUTPUT_FILE_CLASS.TRAIN_GENERATED);
+  assert.equal(classifyGeneratedOutputPath('userscript/release-version.json'), GENERATED_OUTPUT_FILE_CLASS.TRAIN_GENERATED);
+  assert.equal(classifyGeneratedOutputPath('docs/generated/other.json'), GENERATED_OUTPUT_FILE_CLASS.TRAIN_GENERATED);
+  assert.equal(classifyGeneratedOutputPath('docs/generated/facts.json'), GENERATED_OUTPUT_FILE_CLASS.SYNCED_GENERATED_DOC);
+  assert.equal(classifyGeneratedOutputPath('docs/generated/FACTS.md'), GENERATED_OUTPUT_FILE_CLASS.SYNCED_GENERATED_DOC);
 
+  const coupledTrainArtifacts = [
+    'wasm/hex_engine.wasm',
+    'js/core/hex-engine-wasm.js',
+    'userscript/hex.user.template.js',
+    'userscript/release-version.json',
+  ];
+  const syncedDocs = ['docs/generated/facts.json', 'docs/generated/FACTS.md'];
+
+  // 1. Source only -> allowed
+  const sourceOnly = validateGeneratedOutputPr({ changedFiles: ['js/app.js'], labels: [] });
+  assert.equal(sourceOnly.ok, true);
+  assert.deepEqual(sourceOnly.sourceTouched, ['js/app.js']);
+  assert.deepEqual(sourceOnly.generatedTouched, []);
+  assert.deepEqual(sourceOnly.syncedDocsTouched, []);
+
+  // 2. Source + synced generated docs -> allowed
+  const sourcePlusSyncedDocs = validateGeneratedOutputPr({
+    changedFiles: ['js/app.js', ...syncedDocs],
+    labels: [],
+  });
+  assert.equal(sourcePlusSyncedDocs.ok, true);
+  assert.deepEqual(sourcePlusSyncedDocs.sourceTouched, ['js/app.js']);
+  assert.deepEqual(sourcePlusSyncedDocs.syncedDocsTouched, syncedDocs);
+  assert.deepEqual(sourcePlusSyncedDocs.generatedTouched, []);
+
+  // 3. generated-train artifacts + synced generated docs -> allowed
+  const validTrainWithSyncedDocs = validateGeneratedOutputPr({
+    changedFiles: [...coupledTrainArtifacts, ...syncedDocs],
+    labels: ['generated-train'],
+  });
+  assert.equal(validTrainWithSyncedDocs.ok, true);
+  assert.deepEqual(validTrainWithSyncedDocs.sourceTouched, []);
+  assert.deepEqual(validTrainWithSyncedDocs.syncedDocsTouched, syncedDocs);
+  assert.deepEqual(validTrainWithSyncedDocs.generatedTouched, coupledTrainArtifacts);
+
+  // 4. generated-train artifacts + source -> rejected
   const mixed = validateGeneratedOutputPr({
     changedFiles: ['js/app.js', 'userscript/hex.user.template.js'],
     labels: ['generated-train'],
   });
   assert.equal(mixed.ok, false);
+  assert.ok(mixed.errors.some((e) => e.includes('must not mix source edits')));
 
-  const uncoupled = validateGeneratedOutputPr({
-    changedFiles: ['wasm/hex_engine.wasm'],
+  const mixedFull = validateGeneratedOutputPr({
+    changedFiles: ['js/app.js', ...coupledTrainArtifacts, ...syncedDocs],
     labels: ['generated-train'],
   });
-  assert.equal(uncoupled.ok, false);
+  assert.equal(mixedFull.ok, false);
+  assert.deepEqual(mixedFull.sourceTouched, ['js/app.js']);
 
-  const validTrain = validateGeneratedOutputPr({
-    changedFiles: [
-      'wasm/hex_engine.wasm',
-      'js/core/hex-engine-wasm.js',
-      'userscript/hex.user.template.js',
-      'userscript/release-version.json',
-    ],
-    labels: ['generated-train'],
+  // 5. Train-only generated artifacts without generated-train label -> rejected
+  const noLabel = validateGeneratedOutputPr({ changedFiles: coupledTrainArtifacts, labels: [] });
+  assert.equal(noLabel.ok, false);
+  assert.ok(noLabel.errors.some((e) => e.includes('without "generated-train" label')));
+
+  // 6. Uncoupled WASM / missing coupled generated artifacts -> rejected
+  for (const missing of ['js/core/hex-engine-wasm.js', 'userscript/hex.user.template.js', 'userscript/release-version.json']) {
+    const partial = validateGeneratedOutputPr({
+      changedFiles: coupledTrainArtifacts.filter((f) => f !== missing),
+      labels: ['generated-train'],
+    });
+    assert.equal(partial.ok, false, `must reject wasm change missing ${missing}`);
+    assert.ok(partial.errors.some((e) => e.includes(missing)));
+  }
+});
+
+test('G-GENERATED: gen-facts --check strictly rejects stale or malformed facts', () => {
+  const repoRoot = path.resolve('.');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-gen-facts-neg-'));
+  try {
+    for (const dir of ['wasm', 'tests', 'tools']) {
+      fs.symlinkSync(path.join(repoRoot, dir), path.join(tmpRoot, dir));
+    }
+    const genDir = path.join(tmpRoot, 'docs/generated');
+    fs.mkdirSync(genDir, { recursive: true });
+
+    // Stale rawBytes in facts.json + stale FACTS.md
+    const realJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'docs/generated/facts.json'), 'utf8'));
+    realJson.wasm.rawBytes = 12345;
+    fs.writeFileSync(path.join(genDir, 'facts.json'), `${JSON.stringify(realJson, null, 2)}\n`);
+    fs.writeFileSync(path.join(genDir, 'FACTS.md'), '# stale facts\n');
+
+    const staleRes = runGenFacts({ repoRoot: tmpRoot, check: true });
+    assert.equal(staleRes.ok, false);
+    assert.ok(staleRes.diffs.includes('docs/generated/facts.json'));
+    assert.ok(staleRes.diffs.includes('docs/generated/FACTS.md'));
+
+    // Malformed / invalid JSON in facts.json
+    fs.writeFileSync(path.join(genDir, 'facts.json'), '{not-valid-json\n');
+    const invalidRes = runGenFacts({ repoRoot: tmpRoot, check: true });
+    assert.equal(invalidRes.ok, false);
+    assert.ok(invalidRes.diffs.includes('docs/generated/facts.json'));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('G-GENERATED: --check-pr fails closed on missing base ref or git diff failure', () => {
+  const missingRef = collectChangedFilesFromGit({ baseRef: '' });
+  assert.equal(missingRef.ok, false);
+  assert.match(missingRef.error, /Missing base ref/);
+
+  const badRef = collectChangedFilesFromGit({ baseRef: '0000000000000000000000000000000000000000' });
+  assert.equal(badRef.ok, false);
+  assert.match(badRef.error, /git diff --name-only/);
+
+  const policyScript = path.resolve('tools/validation/generated-output-policy.mjs');
+
+  const cliMissingBase = spawnSync(process.execPath, [policyScript, '--check-pr'], {
+    encoding: 'utf8',
+    env: { ...process.env, GITHUB_BASE_REF: '', GITHUB_EVENT_NAME: 'pull_request', PR_LABELS: '' },
   });
-  assert.equal(validTrain.ok, true);
+  assert.equal(cliMissingBase.status, 1);
+  assert.match(cliMissingBase.stderr, /\[G-GENERATED\] FAIL:/);
+
+  const cliBadBase = spawnSync(process.execPath, [policyScript, '--check-pr', '--base', 'nonexistent-ref-deadbeef'], {
+    encoding: 'utf8',
+    env: { ...process.env, GITHUB_BASE_REF: '', GITHUB_EVENT_NAME: 'pull_request', PR_LABELS: '' },
+  });
+  assert.equal(cliBadBase.status, 1);
+  assert.match(cliBadBase.stderr, /\[G-GENERATED\] FAIL:/);
+
+  const cliDispatchSkip = spawnSync(process.execPath, [policyScript, '--check-pr', '--base', ''], {
+    encoding: 'utf8',
+    env: { ...process.env, GITHUB_BASE_REF: '', GITHUB_EVENT_NAME: 'workflow_dispatch', PR_LABELS: '' },
+  });
+  assert.equal(cliDispatchSkip.status, 0);
+  assert.match(cliDispatchSkip.stdout, /\[G-GENERATED\] SKIP:/);
 });
 
 test('G-RED-FREEZE: blocks non-fix-main PR when main required checks are red', () => {
