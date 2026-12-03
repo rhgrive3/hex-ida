@@ -246,6 +246,8 @@ async function runAuditList(binaryPath, addrs) {
   let passed = 0;
   let failed = 0;
   const countsByKind = {};
+  const engineCounts = { wasm: 0, semantic: 0, fallback: 0 };
+  const fallbackReasons = {};
 
   for (const addrHex of addrs) {
     const addr = BigInt(addrHex);
@@ -259,6 +261,24 @@ async function runAuditList(binaryPath, addrs) {
         fileBytes,
         sections,
       });
+      if (res?.wasmAccelerated) engineCounts.wasm += 1;
+      else if (res?.semantic) engineCounts.semantic += 1;
+      else {
+        engineCounts.fallback += 1;
+        const w = (res?.warnings && res.warnings[0]) || 'no-warning';
+        const reasonKey = w.includes('detached exception regions')
+          ? 'detached-exception-regions'
+          : w.includes('disconnected or indirect targets')
+            ? 'disconnected-or-indirect-targets'
+            : w.startsWith('Semantic IR decompiler fallback:')
+              ? w
+              : w.includes('unsupported instruction')
+                ? 'unsupported-instructions'
+                : w.includes('Semantic IR is unavailable')
+                  ? 'semantic-ir-unavailable'
+                  : w;
+        fallbackReasons[reasonKey] = (fallbackReasons[reasonKey] || 0) + 1;
+      }
       const rawText = (res.lines || []).map((l) => l.text).join('\n');
       const clean = formatCleanViewLines((res.lines || []).map((l, i) => ({ ...l, _origIdx: i })), {
         hideTypedefPrelude: false,
@@ -295,6 +315,8 @@ async function runAuditList(binaryPath, addrs) {
     failed,
     durationMs: Math.round(performance.now() - t0),
     countsByKind,
+    engineCounts,
+    fallbackReasons,
     issues: results,
   };
 }
@@ -306,6 +328,8 @@ function mergeReports(reports) {
     failed: 0,
     maxWorkerMs: 0,
     countsByKind: {},
+    engineCounts: { wasm: 0, semantic: 0, fallback: 0 },
+    fallbackReasons: {},
     issues: [],
   };
   for (const r of reports) {
@@ -315,6 +339,12 @@ function mergeReports(reports) {
     if ((r.durationMs || 0) > merged.maxWorkerMs) merged.maxWorkerMs = r.durationMs || 0;
     for (const [k, v] of Object.entries(r.countsByKind || {})) {
       merged.countsByKind[k] = (merged.countsByKind[k] || 0) + v;
+    }
+    for (const k of ['wasm', 'semantic', 'fallback']) {
+      merged.engineCounts[k] = (merged.engineCounts[k] || 0) + (r.engineCounts?.[k] || 0);
+    }
+    for (const [k, v] of Object.entries(r.fallbackReasons || {})) {
+      merged.fallbackReasons[k] = (merged.fallbackReasons[k] || 0) + v;
     }
     if (Array.isArray(r.issues)) merged.issues.push(...r.issues);
   }
@@ -326,6 +356,13 @@ function formatSummaryMarkdown(summary, meta = {}) {
   lines.push('## Bainary-Test 10-Way Parallel Semantic Audit');
   lines.push('');
   lines.push(`- **Functions audited**: ${summary.total} (PASS: **${summary.passed}**, Findings: **${summary.failed}**)`);
+  if (summary.engineCounts) {
+    lines.push(`- **Decompiler engines**: wasm=${summary.engineCounts.wasm}, semantic=${summary.engineCounts.semantic}, fallback=${summary.engineCounts.fallback}`);
+  }
+  const fbEntries = Object.entries(summary.fallbackReasons || {}).sort((a, b) => b[1] - a[1]);
+  if (fbEntries.length) {
+    lines.push(`- **Fallback reasons**: ${fbEntries.map(([k, v]) => `\`${k}\`=${v}`).join(', ')}`);
+  }
   if (meta.wallMs != null) lines.push(`- **Wall time**: ${(meta.wallMs / 1000).toFixed(2)}s (${meta.workers || 10} parallel workers)`);
   if (meta.seed != null) lines.push(`- **Seed**: \`${meta.seed}\``);
   lines.push('');

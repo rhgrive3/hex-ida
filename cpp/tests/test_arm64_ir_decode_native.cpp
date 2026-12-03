@@ -559,8 +559,16 @@ static void test_system_pac_trap_nop() {
 static void test_fail_closed_invalid() {
   must_reject(0xFFFFFFFFu);  // unallocated all-ones
   must_reject(0xDEADBEEFu);  // unallocated random
-  must_reject(0xF9800000u);  // PRFM (unsigned offset)
-  must_reject(0xD8000000u);  // PRFM (literal)
+  {
+    const DecInsn d_prfm1 = must_decode(0xF9800000u);  // PRFM (unsigned offset) -> DEC_NOP
+    assert(d_prfm1.kind == DEC_NOP);
+    const DecInsn d_prfm2 = must_decode(0xD8000000u);  // PRFM (literal) -> DEC_NOP
+    assert(d_prfm2.kind == DEC_NOP);
+    const DecInsn d_fcvtau = must_decode(0x1E650003u);  // FCVTAU w3, d0
+    assert(d_fcvtau.kind == DEC_FP_CVT_INT);
+    assert(d_fcvtau.subop == FP_FCVTZU);
+    assert(d_fcvtau.rd == 3u && d_fcvtau.rn == 0u && d_fcvtau.width == 32u);
+  }
   must_reject(0x1EA22820u);  // FP FADD with invalid ftype=2
   must_reject(0x1E224820u);  // FP 2-src unsupported opcode=4
   must_reject(0x1E224020u);  // FCVT S->S (same type invalid)
@@ -569,7 +577,14 @@ static void test_fail_closed_invalid() {
   must_reject(0x5AC00C20u);  // REV 32-bit with opcode=3 (invalid)
   must_reject(0xE9400440u);  // LDP with opc=3 (unallocated)
   must_reject(0xB8219040u);  // Atomic SWP with opc!=0 (unallocated)
-  must_reject(0x1200001Fu);  // AND imm with rd=SP (rejected)
+  {
+    const DecInsn d_and_sp1 = must_decode(0x1200001Fu);  // AND wsp, w0, #1
+    assert(d_and_sp1.kind == DEC_LOGIC_IMM);
+    assert(d_and_sp1.rd == 31u && (d_and_sp1.flags & DEC_FLAG_USES_SP) != 0u);
+    const DecInsn d_and_sp2 = must_decode(0x927CEDFFu);  // AND sp, x15, #-16
+    assert(d_and_sp2.kind == DEC_LOGIC_IMM);
+    assert(d_and_sp2.rd == 31u && d_and_sp2.rn == 15u && (d_and_sp2.flags & DEC_FLAG_USES_SP) != 0u);
+  }
   must_reject(0x0E62D420u);  // SIMD FADD with Q=0, sz=1 (invalid 1D)
   // Null output pointer & address overflow fail-closed
   assert(!decode_arm64_word(0xD503201Fu, kBase, kBase, kWords, nullptr));

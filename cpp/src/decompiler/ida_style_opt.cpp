@@ -1033,8 +1033,27 @@ bool eliminate_dead_and_nops_indices(StyleCtx& ctx, AVec<StyleRec>& body,
         }
       }
     }
-    // Unreachable statements immediately after an unconditional terminator at the same indent
-    if (is_term_code(r.code) && !after_braceless) {
+    // Unreachable statements immediately after an unconditional terminator at the same indent.
+    // Skip if `r.code` itself closes an enclosing brace (e.g. `return 0; }`) or `prev` opened one.
+    auto line_brace_delta = [](Str s) -> int32_t {
+      int32_t d = 0;
+      char str_q = 0;
+      for (uint32_t k = 0u; k < s.n; ++k) {
+        char ch = s.p[k];
+        if (str_q) {
+          if (ch == '\\' && k + 1u < s.n) { ++k; continue; }
+          if (ch == str_q) str_q = 0;
+          continue;
+        }
+        if (ch == '"' || ch == '\'') { str_q = ch; continue; }
+        if (ch == '{') ++d;
+        else if (ch == '}') --d;
+      }
+      return d;
+    };
+    const bool closes_enclosing = line_brace_delta(r.code) < 0 ||
+                                  (prev && !prev->removed() && line_brace_delta(prev->code) > 0);
+    if (is_term_code(r.code) && !after_braceless && !closes_enclosing) {
       uint32_t j = i + 1u;
       AVec<uint32_t> dead{};
       bool has_jump_target = false;

@@ -879,7 +879,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     }
   }
 
-  if (body.length <= 600 && !overBudget && callbacks && typeof callbacks.runAnnotateNames === 'function') {
+  if (!overBudget && callbacks && typeof callbacks.runAnnotateNames === 'function') {
     try {
       const nextBody = callbacks.runAnnotateNames({
         recs: body,

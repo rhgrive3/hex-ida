@@ -2538,8 +2538,26 @@ function eliminateDeadAndNops(rs, { stripVoid = false, body = null, bodyIndent =
         }
       }
     }
-    // Unreachable statements immediately after an unconditional terminator at the same indent
-    if (isTerm(r.code) && !afterBraceless) {
+    // Unreachable statements immediately after an unconditional terminator at the same indent.
+    // Skip if `r.code` itself closes an enclosing brace (e.g. `return 0; }`) or `prev` opened one.
+    const braceDelta = (s) => {
+      let d = 0;
+      let q = 0;
+      for (let k = 0; k < s.length; k++) {
+        const ch = s.charCodeAt(k);
+        if (q) {
+          if (ch === 92 && k + 1 < s.length) { k++; continue; }
+          if (ch === q) q = 0;
+          continue;
+        }
+        if (ch === 34 || ch === 39) { q = ch; continue; }
+        if (ch === 123) d++;
+        else if (ch === 125) d--;
+      }
+      return d;
+    };
+    const closesEnclosing = braceDelta(r.code) < 0 || (prev && !prev.removed && braceDelta(prev.code) > 0);
+    if (isTerm(r.code) && !afterBraceless && !closesEnclosing) {
       let j = i + 1;
       const dead = [];
       let hasJumpTarget = false;
@@ -3961,7 +3979,7 @@ function idaStyleCore(lines, options) {
     if (structured) body = expandOneLiners(structured);
   }
   // §3 Stage 1 (L1 -> L4): loop structuring hook (bails cleanly on null)
-  if (options.structure !== false && body.length <= 2000 && !overBudget()) {
+  if (options.structure !== false && !overBudget()) {
     const floatsL4 = new Set();
     if (sig?.params) {
       for (const [pn, pt] of sig.params) if (FLOAT_TYPES.has(pt)) floatsL4.add(pn);
@@ -5423,7 +5441,7 @@ function idaStyleCore(lines, options) {
     }
   }
   // §3 Stage 2 (L2 -> L3): pointer rewrite hook (bails cleanly on null)
-  if (body.length <= 1500 && !overBudget()) {
+  if (!overBudget()) {
     const nowSig = parseSignature(sigRec.code) ?? sig;
     const ptrOpts = {
       ...options,
@@ -16066,7 +16084,7 @@ function idaStyleCore(lines, options) {
     applyStringAtToBody(out, options);
   }
   // §3 Stage 4 (L7): name annotation hook (bails cleanly on null)
-  if (out.length <= 600 && !overBudget()) out = runStageHook(options, 'annotateNames', {
+  if (!overBudget()) out = runStageHook(options, 'annotateNames', {
     recs: out,
     sigRec,
     sig: parseSignature(sigRec.code) ?? sig,
@@ -16166,7 +16184,7 @@ function idaStyleCore(lines, options) {
   }
 
   // §3 Stage 5 (L8): layout polish hook (bails cleanly on null)
-  if (out.length <= 600 && !overBudget()) out = runStageHook(options, 'polishLayout', {
+  if (!overBudget()) out = runStageHook(options, 'polishLayout', {
     recs: out,
     sigRec,
     openRec: recs[open],

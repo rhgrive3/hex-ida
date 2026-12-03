@@ -1722,6 +1722,11 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
       body = expanded;
     }
 
+    if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
+                               all_input_recs, sig, renamed_float_names)) {
+      return -HEX_ERR_OOM;
+    }
+
     // 3. Stage 1: structureStateMachine (!reexecutable only, avoids goto expansion) + structureLoops
     if (ctx.opt_structure()) {
       if (call_stage_structure_sm(ctx, sig, body)) {
@@ -1731,7 +1736,7 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
       }
       if (ctx.check_oom()) return -HEX_ERR_OOM;
     }
-    if (ctx.opt_structure() && body.len <= 2000u && !ctx.over_budget(body.len)) {
+    if (ctx.opt_structure() && !ctx.over_budget(body.len)) {
       if (call_stage_structure_loops(ctx, sig, body)) {
         AVec<StyleRec> tmp{};
         if (!expand_one_liners(ctx, body, tmp)) return -HEX_ERR_OOM;
@@ -1789,6 +1794,11 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
       refresh_decl_flags(body, ctx.body_indent);
     }
 
+    if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
+                               all_input_recs, sig, renamed_float_names)) {
+      return -HEX_ERR_OOM;
+    }
+
     // 6. Pre-tidy optimization (decls, types, webs, copy/const prop, dead elim, rename)
     run_pre_tidy_optimization(ctx, sig_rec, sig, body, renamed_float_names);
     if (ctx.check_oom()) return -HEX_ERR_OOM;
@@ -1833,7 +1843,7 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
     }
 
     // 8. Stage: rewritePointers
-    if (body.len <= 1500u && !ctx.over_budget(body.len)) {
+    if (!ctx.over_budget(body.len)) {
       bool ptr_changed = call_stage_pointers_rewrite(ctx, sig_rec, open_rec, close_rec, body);
       if (ctx.check_oom()) return -HEX_ERR_OOM;
       if (ptr_changed) {
@@ -1893,6 +1903,10 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
       run_post_alias_multi_ptr_cast(ctx, sig_rec, sig, body);
       if (ctx.check_oom()) return -HEX_ERR_OOM;
     }
+    if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
+                               all_input_recs, sig, renamed_float_names)) {
+      return -HEX_ERR_OOM;
+    }
 
     // 9b. P5-3 NEON 0-clear / uniform-byte constant store coalescing & P5-1 final paren cleanup
     if (!ctx.over_budget(body.len)) {
@@ -1913,13 +1927,12 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
     raw_body_len = body.len;
     compact_live_nonblank_body(ctx, body);
 
-    // Match JS ida-style.js:5223: evaluate overBudget() before annotateNames whenever out.length <= 600,
-    // regardless of whether stringAt is present (CAN_SKIP_NAMES).
-    bool over_names = (body.len <= 600u) ? ctx.over_budget(raw_body_len) : false;
+    // Evaluate deterministic work budget before annotateNames (no hard line gate).
+    bool over_names = ctx.over_budget(raw_body_len);
 
     // Auto-chain POST_NAMES in-WASM when annotateNames would be skipped anyway
     if (!do_post && (args->opt_flags & HEX_STYLE_OPT_CAN_SKIP_NAMES) != 0u) {
-      if (body.len > 600u || over_names) {
+      if (over_names) {
         do_post = true;
       }
     }
@@ -1992,10 +2005,19 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
   // 10. PHASE_POST_NAMES: control-flow polish + polishLayout
   bool completed_all = false;
   if (do_post) {
+    AVec<StyleRec> empty_all_in{};
+    if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
+                               empty_all_in, sig, renamed_float_names)) {
+      return -HEX_ERR_OOM;
+    }
     run_post_names_ctrl(ctx, sig_rec, sig, body, renamed_float_names);
     if (ctx.check_oom()) return -HEX_ERR_OOM;
 
-    if (body.len <= 600u && !ctx.over_budget(raw_body_len)) {
+    if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
+                               empty_all_in, sig, renamed_float_names)) {
+      return -HEX_ERR_OOM;
+    }
+    if (!ctx.over_budget(raw_body_len)) {
       call_stage_layout_polish(ctx, sig_rec, open_rec, close_rec, body);
       if (ctx.check_oom()) return -HEX_ERR_OOM;
       compact_live_body(ctx, body);

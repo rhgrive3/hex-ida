@@ -1710,7 +1710,15 @@ function run(recs, options) {
     }
   }
 
-  if (opts.reexecutable === true && out.length > 0 && out.length <= 600) {
+  const workLimit = Number.isFinite(opts.workBudget) ? opts.workBudget : 400000;
+  let budgetWork = 0;
+  const overBudget = typeof opts.overBudget === 'function'
+    ? opts.overBudget
+    : () => {
+        budgetWork += out.length;
+        return budgetWork > workLimit;
+      };
+  if (opts.reexecutable === true && out.length > 0 && !overBudget()) {
     const work = out.map((r) => (r ? { ...r, lits: Array.isArray(r.lits) ? r.lits.slice() : [] } : r));
     const hasSig = sigIdx >= 0;
     const bodySlice = hasSig ? work.slice(sigIdx + 1) : work;

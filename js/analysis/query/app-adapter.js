@@ -1301,7 +1301,7 @@ export const DECOMPILE_PUBLIC_FIELDS = Object.freeze([
   'semantic', 'signature', 'summary', 'pseudocode', 'text', 'code',
   'lines', 'evidence', 'warnings', 'labels', 'coverage',
   'renderProvenance', 'unknownInstructions',
-  'completeness', 'partial', 'lossFlags', 'lossReasons',
+  'completeness', 'partial', 'lossFlags', 'lossReasons', 'wasmAccelerated',
 ]);
 
 // Producer-owned analysis state that is never published. A field is listed here
@@ -1318,7 +1318,7 @@ export const DECOMPILE_INTERNAL_FIELDS = Object.freeze([
   'semanticSuppressionHistory', 'semanticControlRenderHistory',
   'semanticStatementRenderHistory',
   'semanticStoreRenderHistory', 'switchRenderHistory', 'legacyFallback',
-  'objcSyntax', 'globalEvidence', 'wasmAccelerated',
+  'objcSyntax', 'globalEvidence',
 ]);
 
 const DECOMPILE_PUBLIC_FIELD_SET = new Set(DECOMPILE_PUBLIC_FIELDS);
@@ -1960,7 +1960,7 @@ export function createAppAnalysisQueryAdapter(app) {
       // offset beyond MAX_PAGE requires fetching the full prefix.
       const cumulativeLimit = cumulativePageLimit(offset, limit);
       if (cumulativeLimit == null) return unsupportedPage(id, page, 'page-range-overflow');
-      const source = program.callersOf(address, cumulativeLimit);
+      const source = typeof program.indirectCallersOf === 'function' ? program.indirectCallersOf(address, cumulativeLimit) : program.callersOf(address, cumulativeLimit);
       const sourceRows = Array.from(source || []);
       const queryLimited = source?.queryLimited === true;
       const result = paged(

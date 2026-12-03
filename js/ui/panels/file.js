@@ -2,16 +2,26 @@ import { Sheet, el, list, groupRow, kvRow, tapRow, noteBox, para, toast } from "
 import { addrHex, sizeText } from "../../format.js";
 import { t, isJa, pick } from "../../i18n.js";
 import { productDescriptor } from "../../platform/product-descriptor.js";
+import { getCanonicalCounts } from "../canonical-counts.js";
 
 export function showFileInfo(app) {
   const info = app.store.get("fileInfo");
   if (!info) return;
+  const counts = getCanonicalCounts(app);
   const sheet = new Sheet(t("file.title"));
   const ul = list();
 
   ul.append(groupRow(t("file.group.file")));
   ul.append(kvRow(t("file.name"), info.name));
-  ul.append(kvRow(t("file.size"), sizeText(info.size) + " (" + info.size.toString() + " bytes)"));
+  if (counts.bytes.file != null) {
+    ul.append(kvRow(t("l5.counts.fileSize"), sizeText(counts.bytes.file) + " (" + counts.bytes.file.toString() + " bytes)"));
+  }
+  if (counts.bytes.slice != null) {
+    ul.append(kvRow(t("l5.counts.sliceSize"), sizeText(counts.bytes.slice) + " (" + counts.bytes.slice.toString() + " bytes)"));
+  }
+  if (counts.bytes.executable != null) {
+    ul.append(kvRow(t("l5.counts.executableSize"), sizeText(counts.bytes.executable) + " (" + counts.bytes.executable.toString() + " bytes)"));
+  }
   ul.append(kvRow(t("file.format"), info.format));
 
   const slice = app.currentSlice();
@@ -65,12 +75,19 @@ export function showFileInfo(app) {
 
     /* 名前の情報 */
     const sym = app.symbols;
-    const symCount = Number(sym?.symbolCount ?? 0);
+    const symCount = counts.functions.symbolTable;
     ul.append(groupRow(t("file.group.symbols")));
-    ul.append(kvRow(t("file.symbolCount"), symCount.toLocaleString()));
-    const fnCount = Number(sym?.functionCount ?? 0);
-    ul.append(kvRow(t("file.functionCount"),
-      fnCount.toLocaleString() + (sym?.guessed ? pick("（推測）", " (inferred)") : "")));
+    ul.append(kvRow(t("l5.counts.symbolTableFunctions"), symCount.toLocaleString()));
+    const fnCount = counts.functions.discovered;
+    const fnSuffix = (sym?.guessed ? pick("（推測）", " (inferred)") : "")
+      + (counts.functions.inProgress ? t("l5.counts.inProgressSuffix") : "");
+    ul.append(kvRow(t("l5.counts.discoveredFunctions"), fnCount.toLocaleString() + fnSuffix));
+    if (counts.functions.callGraph != null) {
+      ul.append(kvRow(
+        t("l5.counts.callGraphFunctions"),
+        counts.functions.callGraph.toLocaleString() + (counts.functions.callGraphInProgress ? t("l5.counts.inProgressSuffix") : ""),
+      ));
+    }
     if (!symCount) {
       const li = el("li");
       li.append(el("span", "sub", t("functions.hintNoSymbols")));

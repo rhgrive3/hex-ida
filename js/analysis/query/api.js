@@ -413,8 +413,25 @@ export class AnalysisQueryAPI {
   }
 
   async xrefs(snapshot, entityId, page = {}, options = {}) {
-    const result = await this.#query("xrefs", snapshot, [entityId, page], options);
-    return preserveKnownQueryLimitContinuation(result);
+    const maxRetries = options?.retryOnStale === false
+      ? 0
+      : (Number.isSafeInteger(options?.maxStaleRetries) && options.maxStaleRetries >= 0
+        ? options.maxStaleRetries
+        : 3);
+    let activeSnapshot = snapshot;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const result = await this.#query("xrefs", activeSnapshot, [entityId, page], options);
+        return preserveKnownQueryLimitContinuation(result);
+      } catch (error) {
+        const isStale = error instanceof AnalysisSnapshotStaleError
+          || error?.name === "AnalysisSnapshotStaleError"
+          || error?.code === "analysis-snapshot-stale"
+          || error?.code === "ANALYSIS_SNAPSHOT_STALE";
+        if (!isStale || attempt >= maxRetries || options?.signal?.aborted) throw error;
+        activeSnapshot = await this.snapshot(options);
+      }
+    }
   }
 
   async types(snapshot, scope, page = {}, options = {}) {

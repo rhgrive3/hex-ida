@@ -596,7 +596,20 @@ export function showXrefs(app, target) {
   let exactTotal = null;
   let totalTrusted = true;
   let loading = false;
+  let staleAttempts = 0;
+  const maxStaleAttempts = 3;
+  const isStaleError = (error) => (
+    error?.name === 'AnalysisSnapshotStaleError'
+    || error?.code === 'analysis-snapshot-stale'
+    || error?.code === 'ANALYSIS_SNAPSHOT_STALE'
+  );
   const more = tapRow(t('search.more'), { onTap:() => { void loadNext(); } });
+  const retryBtn = button(
+    pick('もう一度', 'Retry'),
+    'chip',
+    () => { void restartFromLatest(); },
+  );
+  retryBtn.hidden = true;
   const openTargetBtn = button(
     pick('参照先アドレスを見る (Code / Hex)', 'Open target address (Code / Hex)'),
     'chip',
@@ -605,7 +618,7 @@ export function showXrefs(app, target) {
       try { app.goToAddress?.(BigInt(target), { announce:true, preferPseudocode:false }); } catch { /* ignore */ }
     },
   );
-  sheet.body.append(el('div', 'hint', `${addrHex(target)}\n${t('xref.hint')}`), openTargetBtn, status, results);
+  sheet.body.append(el('div', 'hint', `${addrHex(target)}\n${t('xref.hint')}`), openTargetBtn, status, retryBtn, results);
 
   const updateStatus = () => {
     const state = completeness || 'unknown';
@@ -677,9 +690,38 @@ export function showXrefs(app, target) {
     }
   };
 
+  const resetPaginationForRetry = () => {
+    results.replaceChildren();
+    loaded = 0;
+    nextOffset = 0;
+    completeness = null;
+    exactTotal = null;
+    totalTrusted = true;
+  };
+
+  async function restartFromLatest() {
+    if (loading || controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
+    retryBtn.hidden = true;
+    staleAttempts = 0;
+    resetPaginationForRetry();
+    status.textContent = t('xref.scanning');
+    try {
+      snapshot = await api.snapshot({ signal:controller.signal });
+      if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
+      await loadNext();
+    } catch (error) {
+      if (controller.signal.aborted || error?.name === 'AbortError' || !isCurrentBinary()) return;
+      status.textContent = isStaleError(error)
+        ? pick('解析が進んだため更新が必要です。', 'Analysis advanced; refresh is needed.')
+        : pick(`読み込みに失敗しました: ${userError(error)}`, `Failed to load: ${userError(error)}`);
+      retryBtn.hidden = false;
+    }
+  }
+
   async function loadNext() {
     if (loading || snapshot == null || nextOffset == null) return;
     loading = true;
+    retryBtn.hidden = true;
     more.remove();
     const requestedOffset = nextOffset;
     try {
@@ -690,6 +732,29 @@ export function showXrefs(app, target) {
         { signal:controller.signal },
       );
       if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
+
+      if (page?.snapshotId != null && snapshot?.snapshotId != null && page.snapshotId !== snapshot.snapshotId) {
+        if (requestedOffset > 0) {
+          staleAttempts += 1;
+          if (staleAttempts < maxStaleAttempts) {
+            resetPaginationForRetry();
+            status.textContent = pick('解析が進んだため、最新の状態で再取得しています…', 'Analysis advanced; retrying with the latest snapshot…');
+            snapshot = await api.snapshot({ signal:controller.signal });
+            if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
+            loading = false;
+            return await loadNext();
+          }
+          resetPaginationForRetry();
+          nextOffset = null;
+          status.textContent = pick('解析が進んだため更新が必要です。', 'Analysis advanced; refresh is needed.');
+          retryBtn.hidden = false;
+          return;
+        }
+        if (page?.page?.next != null) {
+          snapshot = await api.snapshot({ signal:controller.signal });
+          if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
+        }
+      }
 
       const rowsValid = Array.isArray(page?.value);
       const rows = rowsValid ? page.value : [];
@@ -753,11 +818,35 @@ export function showXrefs(app, target) {
       updateStatus();
     } catch (error) {
       if (controller.signal.aborted || error?.name === 'AbortError' || !isCurrentBinary()) return;
+      if (isStaleError(error)) {
+        staleAttempts += 1;
+        if (staleAttempts < maxStaleAttempts) {
+          resetPaginationForRetry();
+          status.textContent = pick('解析が進んだため、最新の状態で再取得しています…', 'Analysis advanced; retrying with the latest snapshot…');
+          try {
+            snapshot = await api.snapshot({ signal:controller.signal });
+            if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
+            loading = false;
+            return await loadNext();
+          } catch (retryError) {
+            if (controller.signal.aborted || retryError?.name === 'AbortError' || !isCurrentBinary()) return;
+            status.textContent = pick('解析が進んだため更新が必要です。', 'Analysis advanced; refresh is needed.');
+            retryBtn.hidden = false;
+            return;
+          }
+        }
+        resetPaginationForRetry();
+        nextOffset = null;
+        status.textContent = pick('解析が進んだため更新が必要です。', 'Analysis advanced; refresh is needed.');
+        retryBtn.hidden = false;
+        return;
+      }
       if (loaded > 0) {
         updateStatus();
         if (nextOffset != null && sheet.root.isConnected) results.append(more);
       } else {
-        status.textContent = '';
+        status.textContent = pick(`読み込みに失敗しました: ${userError(error)}`, `Failed to load: ${userError(error)}`);
+        retryBtn.hidden = false;
       }
       alertDialog(t('search.failed'), userError(error));
     } finally {
@@ -772,7 +861,10 @@ export function showXrefs(app, target) {
       await loadNext();
     } catch (error) {
       if (controller.signal.aborted || error?.name === 'AbortError' || !isCurrentBinary()) return;
-      status.textContent = '';
+      status.textContent = isStaleError(error)
+        ? pick('解析が進んだため更新が必要です。', 'Analysis advanced; refresh is needed.')
+        : pick(`読み込みに失敗しました: ${userError(error)}`, `Failed to load: ${userError(error)}`);
+      retryBtn.hidden = false;
       alertDialog(t('search.failed'), userError(error));
     }
   })();

@@ -383,13 +383,13 @@ void test_wave7_expanded_arm64_lifting_0diff() {
   };
   assert(hex_engine_decompile_arm64(frame_fn, 5u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == HEX_ERR_UNSUPPORTED);
 
-  //    (b) Constant in [100..999]
+  //    (b) Constant in [100..999]: Phase 6 makes HEX_EMIT_FLAG_JS_PARITY a no-op on ARM64 -> HEX_OK
   const uint32_t movz_255[2] = {0x52801fe0u, 0xd65f03c0u};
-  assert(hex_engine_decompile_arm64(movz_255, 2u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW7FallbackExpected);
+  assert(hex_engine_decompile_arm64(movz_255, 2u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
 
-  //    (c) Folded constant landing in [100..999]: movz w0, #60; movz w1, #60; add w0, w0, w1; ret -> 120
+  //    (c) Folded constant landing in [100..999]: ARM64 JS_PARITY no-op -> HEX_OK
   const uint32_t fold_120[4] = {0x52800780u, 0x52800781u, 0x0b010000u, 0xd65f03c0u};
-  assert(hex_engine_decompile_arm64(fold_120, 4u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == HEX_ERR_UNSUPPORTED);
+  assert(hex_engine_decompile_arm64(fold_120, 4u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
 
   //    (d) ADD immediate #0
   const uint32_t add_zero[2] = {0x11000000u, 0xd65f03c0u};
@@ -482,11 +482,12 @@ void test_wave8_shifts_and_mov_alias_0diff() {
     const uint32_t mov_temp_w[3] = {0x2a0003e2u, 0x0b010040u, 0xd65f03c0u};
     expect_exact(mov_temp_w, 3u, "mov_temp_w",
         "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
+        "typedef __UINT32_TYPE__ uint32;\n"
         "typedef __INT32_TYPE__ int32;\n"
         "typedef __UINT64_TYPE__ uint64;\n"
         "int32 mov_temp_w(uint64 a1, uint64 a2)\n"
         "{\n"
-        "    return a1 + a2;\n"
+        "    return (uint32)a1 + a2;\n"
         "}");
 
     // mov x2, x0; add x0, x2, x1; ret -> return a1 + a2;
@@ -503,22 +504,24 @@ void test_wave8_shifts_and_mov_alias_0diff() {
     const uint32_t mov_two_w[4] = {0x2a0003e2u, 0x2a0103e3u, 0x0b030040u, 0xd65f03c0u};
     expect_exact(mov_two_w, 4u, "mov_two_w",
         "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
+        "typedef __UINT32_TYPE__ uint32;\n"
         "typedef __INT32_TYPE__ int32;\n"
         "typedef __UINT64_TYPE__ uint64;\n"
         "int32 mov_two_w(uint64 a1, uint64 a2)\n"
         "{\n"
-        "    return a1 + a2;\n"
+        "    return (uint32)a1 + (uint32)a2;\n"
         "}");
 
     // mov w2, w0; lsl w0, w2, w1; ret -> return a1 << (a2 & 31);
     const uint32_t mov_then_lsl[3] = {0x2a0003e2u, 0x1ac12040u, 0xd65f03c0u};
     expect_exact(mov_then_lsl, 3u, "mov_then_lsl",
         "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
+        "typedef __UINT32_TYPE__ uint32;\n"
         "typedef __INT32_TYPE__ int32;\n"
         "typedef __UINT64_TYPE__ uint64;\n"
         "int32 mov_then_lsl(uint64 a1, uint64 a2)\n"
         "{\n"
-        "    return a1 << (a2 & 31);\n"
+        "    return (uint32)a1 << (a2 & 31);\n"
         "}");
 
     // movz w2, #5; mov w0, w2; ret -> return 5;
@@ -565,9 +568,9 @@ void test_wave8_shifts_and_mov_alias_0diff() {
   assert(hex_engine_decompile_arm64(bmi_fn, 3u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
   assert(hex_engine_decompile_arm64(bnv_fn, 3u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
 
-  // (c) Shift with computed LHS under JS_PARITY
+  // (c) Shift with computed LHS: ARM64 JS_PARITY is no-op -> HEX_OK
   const uint32_t add_then_lsl[3] = {0x0b010000u, 0x1ac22000u, 0xd65f03c0u};
-  assert(hex_engine_decompile_arm64(add_then_lsl, 3u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
+  assert(hex_engine_decompile_arm64(add_then_lsl, 3u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
 
   // (d) Pure MOV-only functions
   const uint32_t mov_self[2] = {0x2a0003e0u, 0xd65f03c0u};
@@ -582,17 +585,17 @@ void test_wave8_shifts_and_mov_alias_0diff() {
   // (f) Alias-resolved self-operand SUB / SHIFT via MOV
   const uint32_t mov_sub_same[3] = {0x2a0003e2u, 0x4b000040u, 0xd65f03c0u};
   const uint32_t mov_lsl_same[3] = {0x2a0003e2u, 0x1ac02040u, 0xd65f03c0u};
-  assert(hex_engine_decompile_arm64(mov_sub_same, 3u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
+  assert(hex_engine_decompile_arm64(mov_sub_same, 3u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
   assert(hex_engine_decompile_arm64(mov_lsl_same, 3u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
 
-  // (g) Existing fail-closed invariants: rn==rm SUB/AND/EOR & unallocated sh[1] bit
+  // (g) Self-operand SUB/AND/EOR (accepted under ARM64 JS_PARITY no-op) & unallocated sh[1] bit (still rejected)
   const uint32_t sub_same[2] = {0x4b000000u, 0xd65f03c0u};
   const uint32_t and_same[2] = {0x0a000000u, 0xd65f03c0u};
   const uint32_t eor_same[2] = {0xca000000u, 0xd65f03c0u};
   const uint32_t bad_sh1[2] = {0x11800400u, 0xd65f03c0u};
-  assert(hex_engine_decompile_arm64(sub_same, 2u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
-  assert(hex_engine_decompile_arm64(and_same, 2u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
-  assert(hex_engine_decompile_arm64(eor_same, 2u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
+  assert(hex_engine_decompile_arm64(sub_same, 2u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
+  assert(hex_engine_decompile_arm64(and_same, 2u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
+  assert(hex_engine_decompile_arm64(eor_same, 2u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
   assert(hex_engine_decompile_arm64(bad_sh1, 2u, 0x1000ULL, "fn", 2u, HEX_EMIT_FLAG_JS_PARITY) == kW8FallbackExpected);
 
   std::printf("  [PASS] Wave 8 variable shifts & MOV alias 0-diff + fail-closed checks\n");

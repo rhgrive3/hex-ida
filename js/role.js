@@ -961,7 +961,7 @@ export function sketchRole(o) {
     const api = apiInfo(name);
     if (api && !apis.some((a) => a.id === api.id)) apis.push({ id: api.id, cat: api.cat });
   }
-  const callers = program.callersOf(range.start, 20)
+  const callers = (typeof program.indirectCallersOf === 'function' ? program.indirectCallersOf(range.start, 20) : program.callersOf(range.start, 20))
     .map((c) => ({ name: c.addr != null && symbols ? symbols.nameAt(c.addr) : null }))
     .filter((c) => c.name);
 

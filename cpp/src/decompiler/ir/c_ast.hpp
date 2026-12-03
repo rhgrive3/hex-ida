@@ -1,0 +1,854 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <hex_core/hex_core.hpp>
+
+#include "decompiler/ir/ir_core.hpp"
+
+namespace hex::decompiler::ir {
+
+// -----------------------------------------------------------------------------
+// C Type Representation (lightweight, freestanding, arena-friendly)
+// -----------------------------------------------------------------------------
+
+enum CTypeKind : uint8_t {
+  CTYPE_UNKNOWN = 0,
+  CTYPE_VOID,
+  CTYPE_BOOL,
+  CTYPE_INT,
+  CTYPE_UINT,
+  CTYPE_FLOAT,
+  CTYPE_PTR,
+  CTYPE_ARRAY,
+  CTYPE_STRUCT,
+  CTYPE_CUSTOM,
+};
+
+struct CType {
+  CTypeKind kind = CTYPE_UNKNOWN;
+  uint8_t width_bits = 0u;   // 8, 16, 32, 64, 128
+  uint8_t ptr_depth = 0u;    // pointer indirection level (0 for non-pointer)
+  uint8_t is_const = 0u;     // 1 if const-qualified
+  uint32_t array_len = 0u;   // element count for CTYPE_ARRAY (0 if unspecified)
+  hex::StringView custom_name{};  // e.g. "MyStruct", "FILE", or typedef name
+
+  static constexpr CType unknown() { return CType{}; }
+  static constexpr CType void_t() {
+    CType t{};
+    t.kind = CTYPE_VOID;
+    return t;
+  }
+  static constexpr CType bool_t() {
+    CType t{};
+    t.kind = CTYPE_BOOL;
+    t.width_bits = 8u;
+    return t;
+  }
+  static constexpr CType i(uint8_t bits) {
+    CType t{};
+    t.kind = CTYPE_INT;
+    t.width_bits = bits;
+    return t;
+  }
+  static constexpr CType u(uint8_t bits) {
+    CType t{};
+    t.kind = CTYPE_UINT;
+    t.width_bits = bits;
+    return t;
+  }
+  static constexpr CType f(uint8_t bits) {
+    CType t{};
+    t.kind = CTYPE_FLOAT;
+    t.width_bits = bits;
+    return t;
+  }
+  static constexpr CType ptr_to(CType base) {
+    CType t = base;
+    if (t.kind == CTYPE_UNKNOWN) {
+      t.kind = CTYPE_VOID;
+    }
+    if (t.ptr_depth < 255u) {
+      ++t.ptr_depth;
+    }
+    return t;
+  }
+  static constexpr CType custom(hex::StringView name, uint8_t bits = 0u, uint8_t ptr = 0u) {
+    CType t{};
+    t.kind = CTYPE_CUSTOM;
+    t.width_bits = bits;
+    t.ptr_depth = ptr;
+    t.custom_name = name;
+    return t;
+  }
+  static constexpr CType struct_t(hex::StringView name, uint8_t ptr = 0u) {
+    CType t{};
+    t.kind = CTYPE_STRUCT;
+    t.ptr_depth = ptr;
+    t.custom_name = name;
+    return t;
+  }
+
+  bool is_known() const { return kind != CTYPE_UNKNOWN; }
+
+  bool equals(const CType& o) const {
+    return kind == o.kind &&
+           width_bits == o.width_bits &&
+           ptr_depth == o.ptr_depth &&
+           is_const == o.is_const &&
+           array_len == o.array_len &&
+           custom_name == o.custom_name;
+  }
+};
+
+// -----------------------------------------------------------------------------
+// C Expression AST Nodes
+// -----------------------------------------------------------------------------
+
+enum CExprKind : uint8_t {
+  CEXPR_CONST_INT = 0,
+  CEXPR_CONST_FLOAT,
+  CEXPR_CONST_STR,
+  CEXPR_VAR,
+  CEXPR_UNARY,
+  CEXPR_BINARY,
+  CEXPR_COMPARE,
+  CEXPR_CAST,
+  CEXPR_CALL,
+  CEXPR_INDEX,    // base[index]
+  CEXPR_FIELD,    // base->field or base.field
+  CEXPR_DEREF,    // *operand
+  CEXPR_ADDR_OF,  // &operand
+  CEXPR_TERNARY,  // cond ? then_expr : else_expr
+  CEXPR_ASSIGN,   // inline assignment (e.g. for-step)
+};
+
+enum CUnaryOp : uint8_t {
+  CUN_NEG = 0,      // -x
+  CUN_BIT_NOT,      // ~x
+  CUN_LOG_NOT,      // !x
+  CUN_PRE_INC,      // ++x
+  CUN_PRE_DEC,      // --x
+  CUN_POST_INC,     // x++
+  CUN_POST_DEC,     // x--
+};
+
+enum CBinaryOp : uint8_t {
+  CBIN_ADD = 0,     // +
+  CBIN_SUB,         // -
+  CBIN_MUL,         // *
+  CBIN_DIV,         // /
+  CBIN_MOD,         // %
+  CBIN_SHL,         // <<
+  CBIN_SHR,         // >>
+  CBIN_BIT_AND,     // &
+  CBIN_BIT_XOR,     // ^
+  CBIN_BIT_OR,      // |
+  CBIN_LOG_AND,     // &&
+  CBIN_LOG_OR,      // ||
+  CBIN_COMMA,       // ,
+};
+
+enum CCmpOp : uint8_t {
+  CCMP_EQ = 0,      // ==
+  CCMP_NE,          // !=
+  CCMP_LT,          // <
+  CCMP_LE,          // <=
+  CCMP_GT,          // >
+  CCMP_GE,          // >=
+};
+
+enum CAssignOp : uint8_t {
+  CASSIGN_EQ = 0,   // =
+  CASSIGN_ADD,      // +=
+  CASSIGN_SUB,      // -=
+  CASSIGN_MUL,      // *=
+  CASSIGN_DIV,      // /=
+  CASSIGN_MOD,      // %=
+  CASSIGN_AND,      // &=
+  CASSIGN_OR,       // |=
+  CASSIGN_XOR,      // ^=
+  CASSIGN_SHL,      // <<=
+  CASSIGN_SHR,      // >>=
+};
+
+struct CExpr {
+  CExprKind kind = CEXPR_CONST_INT;
+  uint8_t op = 0u;        // CUnaryOp / CBinaryOp / CCmpOp / CAssignOp
+  uint8_t flags = 0u;     // bit0: signed/arrow/f32, bit1: prefer_hex
+  uint8_t reserved = 0u;
+  CType type{};
+  uint64_t source_addr = 0ULL;
+  uint32_t source_block = kNoVal;
+
+  // Payload fields (POD, zero-initialized, arena-allocated)
+  uint64_t int_val = 0ULL;    // CEXPR_CONST_INT (bit pattern), CEXPR_CONST_FLOAT (IEEE-754 bits)
+  hex::StringView text{};     // CEXPR_VAR, CEXPR_CONST_STR, CEXPR_FIELD (field name), CEXPR_CALL (direct name)
+  CExpr* lhs = nullptr;       // unary/cast/deref/addr_of operand; binary/compare/assign lhs; index/field base; call callee; ternary cond
+  CExpr* rhs = nullptr;       // binary/compare/assign rhs; index subscript; ternary then_expr
+  CExpr* third = nullptr;     // ternary else_expr
+  CExpr** args = nullptr;     // CEXPR_CALL arguments
+  uint32_t arg_count = 0u;
+};
+
+static constexpr uint8_t kCExprFlagSigned = 1u << 0u;
+static constexpr uint8_t kCExprFlagPreferHex = 1u << 1u;
+static constexpr uint8_t kCExprFlagArrow = 1u << 0u;
+static constexpr uint8_t kCExprFlagFloat32 = 1u << 0u;
+
+// -----------------------------------------------------------------------------
+// C Declaration & Statement AST Nodes
+// -----------------------------------------------------------------------------
+
+struct CDecl {
+  hex::StringView name{};
+  CType type{};
+  CExpr* init = nullptr;
+  hex::StringView comment{};
+  uint64_t source_addr = 0ULL;
+  uint32_t source_block = kNoVal;
+  uint8_t is_param = 0u;
+  uint8_t reserved[3] = {0u, 0u, 0u};
+};
+
+enum CStmtKind : uint8_t {
+  CSTMT_BLOCK = 0,
+  CSTMT_IF,
+  CSTMT_WHILE,
+  CSTMT_DO_WHILE,
+  CSTMT_FOR,
+  CSTMT_SWITCH,
+  CSTMT_BREAK,
+  CSTMT_CONTINUE,
+  CSTMT_RETURN,
+  CSTMT_GOTO,
+  CSTMT_LABEL,
+  CSTMT_ASSIGN,
+  CSTMT_EXPR,
+  CSTMT_COMMENT,
+};
+
+struct CStmt;
+
+struct CSwitchCase {
+  int64_t* values = nullptr;
+  uint32_t value_count = 0u;
+  uint8_t is_default = 0u;
+  uint8_t reserved[3] = {0u, 0u, 0u};
+  CStmt* body = nullptr;
+  uint64_t source_addr = 0ULL;
+  uint32_t source_block = kNoVal;
+};
+
+struct CStmt {
+  CStmtKind kind = CSTMT_BLOCK;
+  uint8_t assign_op = CASSIGN_EQ;
+  uint16_t reserved = 0u;
+  uint64_t source_addr = 0ULL;
+  uint32_t source_block = kNoVal;
+
+  // Payload fields
+  CStmt** stmts = nullptr;       // CSTMT_BLOCK children
+  uint32_t stmt_count = 0u;
+
+  CExpr* cond = nullptr;         // CSTMT_IF, CSTMT_WHILE, CSTMT_DO_WHILE, CSTMT_FOR, CSTMT_SWITCH (selector)
+  CExpr* expr = nullptr;         // CSTMT_RETURN, CSTMT_EXPR, CSTMT_ASSIGN (lhs), CSTMT_FOR (step)
+  CExpr* rhs = nullptr;          // CSTMT_ASSIGN (rhs)
+
+  CStmt* body = nullptr;         // CSTMT_IF (then), CSTMT_WHILE, CSTMT_DO_WHILE, CSTMT_FOR, CSTMT_LABEL (optional)
+  CStmt* else_body = nullptr;    // CSTMT_IF (else), CSTMT_FOR (init stmt)
+
+  CSwitchCase* cases = nullptr;  // CSTMT_SWITCH
+  uint32_t case_count = 0u;
+
+  hex::StringView text{};        // CSTMT_GOTO (label), CSTMT_LABEL (label), CSTMT_COMMENT (text)
+  hex::StringView comment{};     // optional trailing inline comment
+};
+
+struct CFuncAst {
+  hex::StringView name{};
+  CType ret_type{};
+  CDecl* params = nullptr;
+  uint32_t param_count = 0u;
+  CDecl* locals = nullptr;
+  uint32_t local_count = 0u;
+  CStmt* body = nullptr;
+  uint64_t entry_addr = 0ULL;
+  uint32_t entry_block = 0u;
+  uint8_t degraded_to_goto = 0u;
+  uint8_t degrade_reason = 0u;
+  uint16_t reserved = 0u;
+};
+
+// -----------------------------------------------------------------------------
+// Arena-Backed AST Builder (zero heap, freestanding C++20)
+// -----------------------------------------------------------------------------
+
+class CAstBuilder {
+ public:
+  explicit CAstBuilder(hex::Arena* arena = nullptr) : arena_(arena), oom_(false) {}
+
+  void init(hex::Arena* arena) {
+    arena_ = arena;
+    oom_ = false;
+  }
+
+  hex::Arena* arena() const { return arena_; }
+  bool oom() const { return oom_; }
+
+  template <typename T>
+  T* alloc_zero(size_t count = 1u) {
+    if (!arena_ || count == 0u) {
+      if (!arena_) oom_ = true;
+      return nullptr;
+    }
+    T* p = hex::arena_alloc_zeroed<T>(*arena_, count);
+    if (!p) oom_ = true;
+    return p;
+  }
+
+  hex::StringView clone_str(hex::StringView sv) {
+    if (sv.empty()) return hex::StringView("", 0u);
+    if (!arena_) {
+      oom_ = true;
+      return hex::StringView();
+    }
+    hex::StringView res = hex::clone_string(*arena_, sv);
+    if (!res.data()) oom_ = true;
+    return res;
+  }
+
+  // ---- Declarations ----
+  CDecl make_decl(hex::StringView name,
+                  CType type,
+                  CExpr* init = nullptr,
+                  hex::StringView comment = {},
+                  uint64_t source_addr = 0ULL,
+                  uint32_t source_block = kNoVal,
+                  bool is_param = false) {
+    CDecl d{};
+    d.name = clone_str(name);
+    d.type = type;
+    d.init = init;
+    d.comment = clone_str(comment);
+    d.source_addr = source_addr;
+    d.source_block = source_block;
+    d.is_param = is_param ? 1u : 0u;
+    return d;
+  }
+
+  // ---- Expressions ----
+  CExpr* make_const_int(uint64_t val,
+                        CType type = CType::i(32u),
+                        bool is_signed = true,
+                        bool prefer_hex = false,
+                        uint64_t source_addr = 0ULL,
+                        uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_CONST_INT;
+    e->flags = (is_signed ? kCExprFlagSigned : 0u) | (prefer_hex ? kCExprFlagPreferHex : 0u);
+    e->type = type;
+    e->int_val = val;
+    e->source_addr = source_addr;
+    e->source_block = source_block;
+    return e;
+  }
+
+  CExpr* make_const_float_bits(uint64_t ieee_bits,
+                               bool is_f32 = false,
+                               uint64_t source_addr = 0ULL,
+                               uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_CONST_FLOAT;
+    e->flags = is_f32 ? kCExprFlagFloat32 : 0u;
+    e->type = CType::f(is_f32 ? 32u : 64u);
+    e->int_val = ieee_bits;
+    e->source_addr = source_addr;
+    e->source_block = source_block;
+    return e;
+  }
+
+  CExpr* make_const_str(hex::StringView literal,
+                        uint64_t source_addr = 0ULL,
+                        uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_CONST_STR;
+    CType t = CType::ptr_to(CType::i(8u));
+    t.is_const = 1u;
+    e->type = t;
+    e->text = clone_str(literal);
+    e->source_addr = source_addr;
+    e->source_block = source_block;
+    return e;
+  }
+
+  CExpr* make_var(hex::StringView name,
+                  CType type = CType::unknown(),
+                  uint64_t source_addr = 0ULL,
+                  uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_VAR;
+    e->type = type;
+    e->text = clone_str(name);
+    e->source_addr = source_addr;
+    e->source_block = source_block;
+    return e;
+  }
+
+  CExpr* make_unary(CUnaryOp op,
+                    CExpr* operand,
+                    CType type = CType::unknown(),
+                    uint64_t source_addr = 0ULL,
+                    uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_UNARY;
+    e->op = static_cast<uint8_t>(op);
+    e->lhs = operand;
+    if (type.is_known()) {
+      e->type = type;
+    } else if (op == CUN_LOG_NOT) {
+      e->type = CType::bool_t();
+    } else if (operand) {
+      e->type = operand->type;
+    }
+    e->source_addr = source_addr != 0ULL ? source_addr : (operand ? operand->source_addr : 0ULL);
+    e->source_block = source_block != kNoVal ? source_block : (operand ? operand->source_block : kNoVal);
+    return e;
+  }
+
+  CExpr* make_binary(CBinaryOp op,
+                     CExpr* lhs,
+                     CExpr* rhs,
+                     CType type = CType::unknown(),
+                     uint64_t source_addr = 0ULL,
+                     uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_BINARY;
+    e->op = static_cast<uint8_t>(op);
+    e->lhs = lhs;
+    e->rhs = rhs;
+    if (type.is_known()) {
+      e->type = type;
+    } else if (op == CBIN_LOG_AND || op == CBIN_LOG_OR) {
+      e->type = CType::bool_t();
+    } else if (lhs) {
+      e->type = lhs->type;
+    }
+    e->source_addr = source_addr != 0ULL ? source_addr : (lhs ? lhs->source_addr : 0ULL);
+    e->source_block = source_block != kNoVal ? source_block : (lhs ? lhs->source_block : kNoVal);
+    return e;
+  }
+
+  CExpr* make_compare(CCmpOp op,
+                      CExpr* lhs,
+                      CExpr* rhs,
+                      uint64_t source_addr = 0ULL,
+                      uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_COMPARE;
+    e->op = static_cast<uint8_t>(op);
+    e->lhs = lhs;
+    e->rhs = rhs;
+    e->type = CType::bool_t();
+    e->source_addr = source_addr != 0ULL ? source_addr : (lhs ? lhs->source_addr : 0ULL);
+    e->source_block = source_block != kNoVal ? source_block : (lhs ? lhs->source_block : kNoVal);
+    return e;
+  }
+
+  CExpr* make_cast(CType target_type,
+                   CExpr* inner,
+                   uint64_t source_addr = 0ULL,
+                   uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_CAST;
+    e->type = target_type;
+    e->lhs = inner;
+    e->source_addr = source_addr != 0ULL ? source_addr : (inner ? inner->source_addr : 0ULL);
+    e->source_block = source_block != kNoVal ? source_block : (inner ? inner->source_block : kNoVal);
+    return e;
+  }
+
+  CExpr* make_call(hex::StringView callee_name,
+                   CExpr* const* args,
+                   uint32_t arg_count,
+                   CType ret_type = CType::unknown(),
+                   uint64_t source_addr = 0ULL,
+                   uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_CALL;
+    e->text = clone_str(callee_name);
+    e->type = ret_type;
+    if (arg_count > 0u && args) {
+      e->args = alloc_zero<CExpr*>(arg_count);
+      if (!e->args) return nullptr;
+      for (uint32_t i = 0u; i < arg_count; ++i) e->args[i] = args[i];
+      e->arg_count = arg_count;
+    }
+    e->source_addr = source_addr;
+    e->source_block = source_block;
+    return e;
+  }
+
+  CExpr* make_indirect_call(CExpr* callee_expr,
+                            CExpr* const* args,
+                            uint32_t arg_count,
+                            CType ret_type = CType::unknown(),
+                            uint64_t source_addr = 0ULL,
+                            uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_CALL;
+    e->lhs = callee_expr;
+    e->type = ret_type;
+    if (arg_count > 0u && args) {
+      e->args = alloc_zero<CExpr*>(arg_count);
+      if (!e->args) return nullptr;
+      for (uint32_t i = 0u; i < arg_count; ++i) e->args[i] = args[i];
+      e->arg_count = arg_count;
+    }
+    e->source_addr = source_addr;
+    e->source_block = source_block;
+    return e;
+  }
+
+  CExpr* make_index(CExpr* base,
+                    CExpr* index,
+                    CType elem_type = CType::unknown(),
+                    uint64_t source_addr = 0ULL,
+                    uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_INDEX;
+    e->lhs = base;
+    e->rhs = index;
+    e->type = elem_type;
+    e->source_addr = source_addr != 0ULL ? source_addr : (base ? base->source_addr : 0ULL);
+    e->source_block = source_block != kNoVal ? source_block : (base ? base->source_block : kNoVal);
+    return e;
+  }
+
+  CExpr* make_field(CExpr* base,
+                    hex::StringView field_name,
+                    bool is_arrow = true,
+                    CType field_type = CType::unknown(),
+                    uint64_t source_addr = 0ULL,
+                    uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_FIELD;
+    e->flags = is_arrow ? kCExprFlagArrow : 0u;
+    e->lhs = base;
+    e->text = clone_str(field_name);
+    e->type = field_type;
+    e->source_addr = source_addr != 0ULL ? source_addr : (base ? base->source_addr : 0ULL);
+    e->source_block = source_block != kNoVal ? source_block : (base ? base->source_block : kNoVal);
+    return e;
+  }
+
+  CExpr* make_deref(CExpr* ptr,
+                    CType pointee_type = CType::unknown(),
+                    uint64_t source_addr = 0ULL,
+                    uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_DEREF;
+    e->lhs = ptr;
+    if (pointee_type.is_known()) {
+      e->type = pointee_type;
+    } else if (ptr && ptr->type.ptr_depth > 0u) {
+      e->type = ptr->type;
+      --e->type.ptr_depth;
+    }
+    e->source_addr = source_addr != 0ULL ? source_addr : (ptr ? ptr->source_addr : 0ULL);
+    e->source_block = source_block != kNoVal ? source_block : (ptr ? ptr->source_block : kNoVal);
+    return e;
+  }
+
+  CExpr* make_addr_of(CExpr* target,
+                      uint64_t source_addr = 0ULL,
+                      uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_ADDR_OF;
+    e->lhs = target;
+    if (target && target->type.is_known()) {
+      e->type = CType::ptr_to(target->type);
+    }
+    e->source_addr = source_addr != 0ULL ? source_addr : (target ? target->source_addr : 0ULL);
+    e->source_block = source_block != kNoVal ? source_block : (target ? target->source_block : kNoVal);
+    return e;
+  }
+
+  CExpr* make_ternary(CExpr* cond,
+                      CExpr* then_expr,
+                      CExpr* else_expr,
+                      CType type = CType::unknown(),
+                      uint64_t source_addr = 0ULL,
+                      uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_TERNARY;
+    e->lhs = cond;
+    e->rhs = then_expr;
+    e->third = else_expr;
+    e->type = type.is_known() ? type : (then_expr ? then_expr->type : CType::unknown());
+    e->source_addr = source_addr != 0ULL ? source_addr : (cond ? cond->source_addr : 0ULL);
+    e->source_block = source_block != kNoVal ? source_block : (cond ? cond->source_block : kNoVal);
+    return e;
+  }
+
+  CExpr* make_assign_expr(CAssignOp op,
+                          CExpr* lhs,
+                          CExpr* rhs,
+                          uint64_t source_addr = 0ULL,
+                          uint32_t source_block = kNoVal) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_ASSIGN;
+    e->op = static_cast<uint8_t>(op);
+    e->lhs = lhs;
+    e->rhs = rhs;
+    e->type = lhs ? lhs->type : CType::unknown();
+    e->source_addr = source_addr != 0ULL ? source_addr : (lhs ? lhs->source_addr : 0ULL);
+    e->source_block = source_block != kNoVal ? source_block : (lhs ? lhs->source_block : kNoVal);
+    return e;
+  }
+
+  // ---- Statements ----
+  CStmt* make_block(CStmt* const* stmts,
+                    uint32_t count,
+                    uint64_t source_addr = 0ULL,
+                    uint32_t source_block = kNoVal) {
+    CStmt* s = alloc_zero<CStmt>();
+    if (!s) return nullptr;
+    s->kind = CSTMT_BLOCK;
+    if (count > 0u && stmts) {
+      s->stmts = alloc_zero<CStmt*>(count);
+      if (!s->stmts) return nullptr;
+      for (uint32_t i = 0u; i < count; ++i) s->stmts[i] = stmts[i];
+      s->stmt_count = count;
+    }
+    s->source_addr = source_addr;
+    s->source_block = source_block;
+    return s;
+  }
+
+  CStmt* make_if(CExpr* cond,
+                 CStmt* then_body,
+                 CStmt* else_body = nullptr,
+                 uint64_t source_addr = 0ULL,
+                 uint32_t source_block = kNoVal) {
+    CStmt* s = alloc_zero<CStmt>();
+    if (!s) return nullptr;
+    s->kind = CSTMT_IF;
+    s->cond = cond;
+    s->body = then_body;
+    s->else_body = else_body;
+    s->source_addr = source_addr;
+    s->source_block = source_block;
+    return s;
+  }
+
+  CStmt* make_while(CExpr* cond,
+                    CStmt* body,
+                    uint64_t source_addr = 0ULL,
+                    uint32_t source_block = kNoVal) {
+    CStmt* s = alloc_zero<CStmt>();
+    if (!s) return nullptr;
+    s->kind = CSTMT_WHILE;
+    s->cond = cond;
+    s->body = body;
+    s->source_addr = source_addr;
+    s->source_block = source_block;
+    return s;
+  }
+
+  CStmt* make_do_while(CStmt* body,
+                       CExpr* cond,
+                       uint64_t source_addr = 0ULL,
+                       uint32_t source_block = kNoVal) {
+    CStmt* s = alloc_zero<CStmt>();
+    if (!s) return nullptr;
+    s->kind = CSTMT_DO_WHILE;
+    s->body = body;
+    s->cond = cond;
+    s->source_addr = source_addr;
+    s->source_block = source_block;
+    return s;
+  }
+
+  CStmt* make_for(CStmt* init_stmt,
+                  CExpr* cond,
+                  CExpr* step,
+                  CStmt* body,
+                  uint64_t source_addr = 0ULL,
+                  uint32_t source_block = kNoVal) {
+    CStmt* s = alloc_zero<CStmt>();
+    if (!s) return nullptr;
+    s->kind = CSTMT_FOR;
+    s->else_body = init_stmt;
+    s->cond = cond;
+    s->expr = step;
+    s->body = body;
+    s->source_addr = source_addr;
+    s->source_block = source_block;
+    return s;
+  }
+
+  CStmt* make_switch(CExpr* selector,
+                     const CSwitchCase* cases,
+                     uint32_t case_count,
+                     uint64_t source_addr = 0ULL,
+                     uint32_t source_block = kNoVal) {
+    CStmt* s = alloc_zero<CStmt>();
+    if (!s) return nullptr;
+    s->kind = CSTMT_SWITCH;
+    s->cond = selector;
+    if (case_count > 0u && cases) {
+      s->cases = alloc_zero<CSwitchCase>(case_count);
+      if (!s->cases) return nullptr;
+      for (uint32_t i = 0u; i < case_count; ++i) s->cases[i] = cases[i];
+      s->case_count = case_count;
+    }
+    s->source_addr = source_addr;
+    s->source_block = source_block;
+    return s;
+  }
+
+  CStmt* make_break(uint64_t source_addr = 0ULL, uint32_t source_block = kNoVal) {
+    CStmt* s = alloc_zero<CStmt>();
+    if (!s) return nullptr;
+    s->kind = CSTMT_BREAK;
+    s->source_addr = source_addr;
+    s->source_block = source_block;
+    return s;
+  }
+
+  CStmt* make_continue(uint64_t source_addr = 0ULL, uint32_t source_block = kNoVal) {
+    CStmt* s = alloc_zero<CStmt>();
+    if (!s) return nullptr;
+    s->kind = CSTMT_CONTINUE;
+    s->source_addr = source_addr;
+    s->source_block = source_block;
+    return s;
+  }
+
+  CStmt* make_return(CExpr* expr = nullptr,
+                     uint64_t source_addr = 0ULL,
+                     uint32_t source_block = kNoVal) {
+    CStmt* s = alloc_zero<CStmt>();
+    if (!s) return nullptr;
+    s->kind = CSTMT_RETURN;
+    s->expr = expr;
+    s->source_addr = source_addr;
+    s->source_block = source_block;
+    return s;
+  }
+
+  CStmt* make_goto(hex::StringView label,
+                   uint64_t source_addr = 0ULL,
+                   uint32_t source_block = kNoVal) {
+    CStmt* s = alloc_zero<CStmt>();
+    if (!s) return nullptr;
+    s->kind = CSTMT_GOTO;
+    s->text = clone_str(label);
+    s->source_addr = source_addr;
+    s->source_block = source_block;
+    return s;
+  }
+
+  CStmt* make_label(hex::StringView label,
+                    uint64_t source_addr = 0ULL,
+                    uint32_t source_block = kNoVal) {
+    CStmt* s = alloc_zero<CStmt>();
+    if (!s) return nullptr;
+    s->kind = CSTMT_LABEL;
+    s->text = clone_str(label);
+    s->source_addr = source_addr;
+    s->source_block = source_block;
+    return s;
+  }
+
+  CStmt* make_assign(CExpr* lhs,
+                     CExpr* rhs,
+                     CAssignOp op = CASSIGN_EQ,
+                     uint64_t source_addr = 0ULL,
+                     uint32_t source_block = kNoVal) {
+    CStmt* s = alloc_zero<CStmt>();
+    if (!s) return nullptr;
+    s->kind = CSTMT_ASSIGN;
+    s->assign_op = static_cast<uint8_t>(op);
+    s->expr = lhs;
+    s->rhs = rhs;
+    s->source_addr = source_addr;
+    s->source_block = source_block;
+    return s;
+  }
+
+  CStmt* make_expr_stmt(CExpr* expr,
+                        uint64_t source_addr = 0ULL,
+                        uint32_t source_block = kNoVal) {
+    CStmt* s = alloc_zero<CStmt>();
+    if (!s) return nullptr;
+    s->kind = CSTMT_EXPR;
+    s->expr = expr;
+    s->source_addr = source_addr != 0ULL ? source_addr : (expr ? expr->source_addr : 0ULL);
+    s->source_block = source_block != kNoVal ? source_block : (expr ? expr->source_block : kNoVal);
+    return s;
+  }
+
+  CStmt* make_comment(hex::StringView text,
+                      uint64_t source_addr = 0ULL,
+                      uint32_t source_block = kNoVal) {
+    CStmt* s = alloc_zero<CStmt>();
+    if (!s) return nullptr;
+    s->kind = CSTMT_COMMENT;
+    s->text = clone_str(text);
+    s->source_addr = source_addr;
+    s->source_block = source_block;
+    return s;
+  }
+
+  // Helper: logically negate a condition expression cleanly.
+  CExpr* negate_cond(CExpr* cond,
+                     uint64_t source_addr = 0ULL,
+                     uint32_t source_block = kNoVal) {
+    if (!cond) return nullptr;
+    if (cond->kind == CEXPR_COMPARE) {
+      CCmpOp inv = CCMP_EQ;
+      switch (static_cast<CCmpOp>(cond->op)) {
+        case CCMP_EQ: inv = CCMP_NE; break;
+        case CCMP_NE: inv = CCMP_EQ; break;
+        case CCMP_LT: inv = CCMP_GE; break;
+        case CCMP_LE: inv = CCMP_GT; break;
+        case CCMP_GT: inv = CCMP_LE; break;
+        case CCMP_GE: inv = CCMP_LT; break;
+      }
+      return make_compare(inv, cond->lhs, cond->rhs,
+                          source_addr != 0ULL ? source_addr : cond->source_addr,
+                          source_block != kNoVal ? source_block : cond->source_block);
+    }
+    if (cond->kind == CEXPR_UNARY && static_cast<CUnaryOp>(cond->op) == CUN_LOG_NOT && cond->lhs) {
+      return cond->lhs;
+    }
+    return make_unary(CUN_LOG_NOT, cond, CType::bool_t(),
+                      source_addr != 0ULL ? source_addr : cond->source_addr,
+                      source_block != kNoVal ? source_block : cond->source_block);
+  }
+
+ private:
+  hex::Arena* arena_;
+  bool oom_;
+};
+
+}  // namespace hex::decompiler::ir
