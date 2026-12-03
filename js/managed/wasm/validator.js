@@ -205,12 +205,14 @@ export function validateWasmFunctionTypes(funcIndex, wasmModule, options = {}) {
         if (depths.some((depth) => depth >= frames.length)) fail('wasm-invalid-branch-depth');
         pop(I32, 'wasm-stack-underflow-branch-table-index');
         const expected = labelTypes(frames[frames.length - 1 - depths[0]]);
+        const frame = currentFrame();
         for (const depth of depths) {
           budget.chargeValues(expected.length);
           const actual = labelTypes(frames[frames.length - 1 - depth]);
-          if (!sameTypes(actual, expected)) fail('wasm-branch-table-type-mismatch');
+          if (actual.length !== expected.length) fail('wasm-branch-table-type-mismatch');
+          if (!frame.polymorphic && !sameTypes(actual, expected)) fail('wasm-branch-table-type-mismatch');
+          assertSuffix(actual, 'wasm-stack-underflow-branch-values', frame.polymorphic ? 'wasm-branch-table-type-mismatch' : 'wasm-stack-type-mismatch');
         }
-        assertSuffix(expected, 'wasm-stack-underflow-branch-values');
         markUnreachable();
         break;
       }
@@ -295,6 +297,16 @@ export function validateWasmFunctionTypes(funcIndex, wasmModule, options = {}) {
         const valueType = opcode === 0x37 ? I64 : opcode === 0x38 ? F32 : opcode === 0x39 ? F64 : I32;
         pop(valueType, 'wasm-stack-underflow-store');
         pop(memory.addressType, 'wasm-stack-underflow-store');
+        break;
+      }
+      case 0x3c: case 0x3d: case 0x3e: {
+        const memarg = decodeWasmMemarg(bytecode, pos); pos = memarg.nextOffset;
+        const naturalAlign = opcode === 0x3c ? 0 : opcode === 0x3d ? 1 : 2;
+        const mem = memoryContext?.memories?.[memarg.memoryIndex];
+        if (!mem) fail('wasm-invalid-memory-index');
+        if (!Number.isSafeInteger(memarg.align) || memarg.align < 0 || memarg.align > naturalAlign) fail('wasm-invalid-memory-alignment');
+        pop(I64, 'wasm-stack-underflow-store');
+        pop(mem.addressType === 'i64' || mem.addressType === I64 ? I64 : I32, 'wasm-stack-underflow-store');
         break;
       }
       case 0x41: {

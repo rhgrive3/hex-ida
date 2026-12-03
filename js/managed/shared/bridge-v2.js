@@ -137,6 +137,9 @@ function maskUnprovenMemoryWidths(value) {
 }
 
 export function lowerVMEffectsToSemanticIr(value, options = {}) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !Array.isArray(value.bundles)) {
+    throw new TypeError('managed-bridge-invalid-function');
+  }
   assertVMEffectFunctionBundleOwnership(value);
   const widthSafe = maskUnprovenMemoryWidths(value);
   const exceptionSafe = maskUnrepresentedPossibleExceptions(widthSafe);
@@ -169,22 +172,39 @@ function ensureLowered(value, options) { return value && Array.isArray(value.bun
 const SUMMARY_SCANNED_NODE_KINDS = new Set(['call', 'load', 'store', 'trap']);
 const SUMMARY_UNKNOWN_NODE_MEMORY_CATEGORIES = new Set(['memory', 'heap', 'other']);
 const SUMMARY_UNKNOWN_FUNCTION_MEMORY_CATEGORIES = new Set(['memory', 'heap']);
+function assertValidLowered(lowered) {
+  if (!lowered || typeof lowered !== 'object' || Array.isArray(lowered)
+    || !lowered.semanticIr || typeof lowered.semanticIr !== 'object' || !Array.isArray(lowered.semanticIr.nodes)
+    || !lowered.cfg || typeof lowered.cfg !== 'object' || !Array.isArray(lowered.cfg.blocks)) {
+    throw new TypeError('managed-bridge-invalid-lowered-function');
+  }
+}
 export function buildManagedMethodSummary(loweredOrFunction, options = {}) {
   const lowered = ensureLowered(loweredOrFunction, options);
+  assertValidLowered(lowered);
   const methodId = lowered.methodId || 'method_0';
   const semanticIr = lowered.semanticIr;
   const cfg = lowered.cfg;
   const directCalls = [], dynamicCalls = [], externalCalls = [], memoryReads = [], memoryWrites = [], unknownCallEffects = [], thrownExceptions = [], semanticFacts = [];
   const nodesById = new Map((semanticIr.nodes ?? []).map((node) => [node.id, node]));
   const valuesById = new Map((semanticIr.values ?? []).map((value) => [value.id, value]));
+  const normalizeFieldIdentity = (value) => {
+    if (typeof value === 'string' && value.length > 0 && value === value.trim()) return value;
+    if (value && typeof value === 'object' && !Array.isArray(value)
+      && typeof value.owner === 'string' && value.owner.length > 0 && value.owner === value.owner.trim()
+      && typeof value.name === 'string' && value.name.length > 0 && value.name === value.name.trim()
+      && typeof value.descriptor === 'string' && value.descriptor.length > 0 && value.descriptor === value.descriptor.trim()) {
+      return value;
+    }
+    return null;
+  };
   const fieldIdentityForMemoryNode = (node) => {
-    const direct = node.attributes?.fieldIdentity;
-    if (typeof direct === 'string' && direct.length > 0 && direct === direct.trim()) return direct;
+    const direct = normalizeFieldIdentity(node.attributes?.fieldIdentity);
+    if (direct) return direct;
     const addressValueId = node.memory?.addressExpr?.valueId;
     const addressValue = valuesById.get(addressValueId);
     const addressNode = nodesById.get(addressValue?.definitionNodeId);
-    const derived = addressNode?.attributes?.fieldIdentity;
-    return typeof derived === 'string' && derived.length > 0 && derived === derived.trim() ? derived : null;
+    return normalizeFieldIdentity(addressNode?.attributes?.fieldIdentity);
   };
   let hasLanguageThrow = false;
   let hasUnboundFieldOrdering = false;
@@ -264,5 +284,5 @@ export function buildManagedMethodSummary(loweredOrFunction, options = {}) {
   const summary=createFunctionSummary({functionId:methodId,status,memoryReadRegions:memoryReads,memoryWriteRegions:memoryWrites,unknownCallEffects,directCalls:summaryDirectCalls,mayThrow:(hasPossibleExceptionAuthority||thrownExceptions.length>0)?true:'unknown',semanticFacts});
   return deepFreeze({methodId,summary,directCalls,dynamicCalls,externalCalls,thrownExceptions,hasExceptionEdges,completeness});
 }
-export function analyzeManagedInterprocedural(methods, options={}){const methodMap=new Map();for(const method of methods){const summary=buildManagedMethodSummary(method,options);methodMap.set(summary.methodId,summary)}const roots=[...methodMap.keys()],successorsOf=id=>{const entry=methodMap.get(id);return entry?entry.directCalls.map(c=>c.target).filter(t=>methodMap.has(t)):[]};const{components,truncated}=condenseCallGraph(roots,successorsOf,options);return deepFreeze({components,truncated,summaries:methodMap})}
-export function decompileManagedMethod(loweredOrFunction,options={}){const lowered=ensureLowered(loweredOrFunction,options);return legacy.decompileManagedMethod(projectWasmSelectView(lowered),options)}
+export function analyzeManagedInterprocedural(methods, options={}){if(!Array.isArray(methods))throw new TypeError('managed-bridge-invalid-methods');const methodMap=new Map();for(const method of methods){const summary=buildManagedMethodSummary(method,options);methodMap.set(summary.methodId,summary)}const roots=[...methodMap.keys()],successorsOf=id=>{const entry=methodMap.get(id);return entry?entry.directCalls.map(c=>c.target).filter(t=>methodMap.has(t)):[]};const{components,truncated}=condenseCallGraph(roots,successorsOf,options);return deepFreeze({components,truncated,summaries:methodMap})}
+export function decompileManagedMethod(loweredOrFunction,options={}){const lowered=ensureLowered(loweredOrFunction,options);assertValidLowered(lowered);return legacy.decompileManagedMethod(projectWasmSelectView(lowered),options)}

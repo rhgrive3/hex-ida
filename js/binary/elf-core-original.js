@@ -32,6 +32,7 @@ const PT_GNU_EH_FRAME = 0x6474e550;
 const PN_XNUM = 0xffff;
 const SHT_SYMTAB = 2;
 const SHT_STRTAB = 3;
+const SHT_NOBITS = 8;
 const SHT_RELA = 4;
 const SHT_DYNAMIC = 6;
 const SHT_DYNSYM = 11;
@@ -291,8 +292,12 @@ export function parseELF(input, options = {}) {
   if (!dynsymAuthoritative) reconcileDynamicSymbolFallbackEvidence(image);
   publishELFRelocationTargets(image);
   if (!metadataBudget.stopped) validateSectionRiscvVariantCcTag(image, rawSections);
-  let ehFrameHdr = rawSections.find((s) => s.name === '.eh_frame_hdr') || null;
-  if (!ehFrameHdr) {
+  const rawEhFrameHdr = rawSections.find((s) => s.name === '.eh_frame_hdr') || null;
+  let ehFrameHdr = rawEhFrameHdr;
+  if (ehFrameHdr?.type === SHT_NOBITS) {
+    markELFMetadataPartial(image, 'eh-frame-header:nobits', 'ELF .eh_frame_hdr section has type SHT_NOBITS and carries no file bytes');
+    ehFrameHdr = null;
+  } else if (!ehFrameHdr) {
     const ph = programHeaders.find((item) => item.type === PT_GNU_EH_FRAME && item.filesz > 0n);
     if (ph) ehFrameHdr = { name: 'PT_GNU_EH_FRAME', addr: ph.vaddr, offset: ph.offset, size: ph.filesz };
   }
@@ -306,7 +311,9 @@ export function parseELF(input, options = {}) {
   const validatedEhHdrEntries = image.metadata.ehFrameHeader?.validatedEntries ?? 0;
   if ((!ehFrameHdr || validatedEhHdrEntries === 0) && !metadataBudget.stopped) {
     const ehFrameSec = rawSections.find((s) => s.name === '.eh_frame' && s.size > 0n) || null;
-    if (ehFrameSec) {
+    if (ehFrameSec?.type === SHT_NOBITS) {
+      markELFMetadataPartial(image, 'eh-frame-section:nobits', 'ELF .eh_frame section has type SHT_NOBITS and carries no file bytes');
+    } else if (ehFrameSec) {
       runOptionalCacheBounded(
         'eh-frame-section:source-cache-budget',
         'ELF .eh_frame metadata truncated by source cache limit',
@@ -722,7 +729,13 @@ function parseSectionHeaders(r, h, bits, image, budget) {
   if (off == null) { image.warnings.push('ELF section header offset is not safely representable'); return []; }
   if (!off || !h.shentsize) return [];
   if (off + h.shentsize > r.length) { image.warnings.push('ELF section header table is truncated'); return []; }
-  if (count === 0) count = bits === 64 ? Number(r.u64(off + 32)) : r.u32(off + 20);
+  if (count === 0) {
+    count = bits === 64 ? Number(r.u64(off + 32)) : r.u32(off + 20);
+    if (count === 0) {
+      markELFMetadataPartial(image, 'section-headers:empty-extended-count', 'ELF e_shoff is non-zero with e_shnum == 0 and shdr[0].sh_size == 0');
+      return [];
+    }
+  }
   if (count > 100000 || off + count * h.shentsize > r.length) { image.warnings.push(`invalid ELF section count ${count}`); return []; }
   const out = [];
   for (let i = 0; i < count; i++) {
@@ -789,7 +802,10 @@ function nameSections(r, sections, h, image, budget) {
     markELFMetadataPartial(image, 'section-names:shstrndx-not-strtab', `ELF e_shstrndx ${shstrndx} does not name an SHT_STRTAB section`);
     return;
   }
-  if (str.offset + str.size > BigInt(r.length)) return;
+  if (str.offset + str.size > BigInt(r.length)) {
+    markELFMetadataPartial(image, 'section-names:shstrtab-out-of-bounds', `ELF .shstrtab range 0x${str.offset.toString(16)}+0x${str.size.toString(16)} exceeds file size`);
+    return;
+  }
   const strStart = Number(str.offset);
   const strBytes = Number(str.size);
   // `sh_name` is an offset, so a conforming ELF may point any number of section

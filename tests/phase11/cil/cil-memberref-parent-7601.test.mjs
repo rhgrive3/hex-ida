@@ -328,20 +328,10 @@ test('#7601 a malformed AssemblyRef public-key reference fails closed at the par
   assert.throws(() => parseCil(bytes, { binaryId: 'bad-key' }), /cil-unsupported-binary/);
 });
 
-test('#7601 a self-cyclic TypeRef scope fails closed at the resolver boundary (#8759)', () => {
-  // Parser-valid but resolver-undergrounded: the scope encoding decodes fine
-  // (TypeRef #1 scoped to TypeRef #1), so parsing succeeds; only the resolver
-  // walks the enclosing-scope chain and must fail closed instead of minting
-  // exact owner authority from a cycle. This keeps the resolver boundary
-  // covered without confusing it with the parser boundary.
+test('#7601 a self-cyclic TypeRef scope fails closed at the parser boundary (HEX-851)', () => {
+  // HEX-851: cyclic TypeRef scopes violate ECMA-335 and are rejected at parseCil.
   const bytes = fixture(0x0009, { typeRefs: typeRefsRow((1 << 2) | 3) });
-  const image = parseCil(bytes, { binaryId: 'cycle' });
-  const resolution = createCilCallSignatureResolver(image)(0x0a000001);
-  assert.equal(resolution.complete, false);
-  assert.equal(resolution.reason, 'cil-call-signature-memberref-owner-scope-invalid');
-  const call = callBundle(bytes, 'newobj');
-  assert.equal(call.callEffects[0].signatureResolved, false);
-  assert.equal(call.callEffects[0].signatureReason, 'cil-call-signature-memberref-owner-scope-invalid');
+  assert.throws(() => parseCil(bytes, { binaryId: 'cycle' }), /cil-unsupported-binary/);
 });
 
 test('#7601 a locally-owned MemberRef (TypeDef) keeps callTargetResolved true', () => {

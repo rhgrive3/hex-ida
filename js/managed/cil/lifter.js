@@ -12,6 +12,7 @@ import { liftCilMethod as liftCilMethodCore } from './lifter-core.js';
 import { isCilManagedFamilyInstruction, liftCilManagedFamilyInstruction } from './managed-family-overlay.js';
 
 const CALL_MNEMONICS = new Set(['call', 'callvirt', 'newobj']);
+const CIL_IMAGE_CACHE_OWNER = Symbol.for('hex.cil.imageCacheOwner');
 const NATIVE_WIDTH_STACK_TYPES = new Set(['object-ref', 'native-int', 'managed-pointer']);
 
 function attachNativeWidth(value, nativePointerBits) {
@@ -52,7 +53,12 @@ function shiftBundle(bundle, baseOffset) {
       } : {}),
     }];
   }));
-  return { ...bundle, bytecodeOffset:bundle.bytecodeOffset + baseOffset, controlEffects:(bundle.controlEffects || []).map((effect) => shiftControlEffect(effect, baseOffset)), metadata };
+  const unknownEffects = (bundle.unknownEffects || []).map((effect) => (
+    effect && typeof effect === 'object' && Number.isSafeInteger(effect.bytecodeOffset)
+      ? { ...effect, bytecodeOffset: effect.bytecodeOffset + baseOffset }
+      : effect
+  ));
+  return { ...bundle, bytecodeOffset:bundle.bytecodeOffset + baseOffset, controlEffects:(bundle.controlEffects || []).map((effect) => shiftControlEffect(effect, baseOffset)), unknownEffects, metadata };
 }
 
 function canonicalizeBundleIds(methodId, bundles, options) {
@@ -133,7 +139,9 @@ function liftCilMethodWithManagedFamily(bodyIndex, cilImage, options, methodAuth
     };
     const bodies = cilImage.methodBodies.slice();
     bodies[bodyIndex] = segmentBody;
-    const segmentImage = baseOffset === 0 ? cilImage : { ...cilImage, methodBodies:bodies };
+    const segmentImage = baseOffset === 0
+      ? cilImage
+      : Object.assign({ ...cilImage, methodBodies:bodies }, { [CIL_IMAGE_CACHE_OWNER]: cilImage[CIL_IMAGE_CACHE_OWNER] ?? cilImage });
     const segmentState = {
       budget: sharedBudget,
       pushWidthRun: stackRun.pushWidthRun,

@@ -112,17 +112,28 @@ function rawBytesOf(input, expectedLength) {
 export function createRiscv64DecodedInstruction(input = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('riscv64-decoded-instruction-invalid');
   const address = addressValue(input.address, 'riscv64-decoded-instruction-invalid-address');
+  const mnemonicText = String(input.mnemonic ?? '');
+  const isSkipdata = input.detailStatus === 'skipdata'
+    || ((input.id === 0 || input.instructionCode === 0) && mnemonicText.trim().toLowerCase() === '.byte');
   const size = exactInteger(input.size ?? input.length, 'riscv64-decoded-instruction-invalid-length');
-  if (size !== 2 && size !== 4) throw new TypeError('riscv64-decoded-instruction-invalid-length');
+  if (isSkipdata) {
+    if (size < 1 || size > 4) throw new TypeError('riscv64-decoded-instruction-invalid-length');
+  } else if (size !== 2 && size !== 4) {
+    throw new TypeError('riscv64-decoded-instruction-invalid-length');
+  }
   const rawBytes = rawBytesOf(input.rawBytes ?? [], size);
   if (rawBytes.length !== size) throw new TypeError('riscv64-decoded-instruction-byte-length-mismatch');
-  const encodedLength = riscvInstructionLength(rawBytes[0] | (rawBytes[1] << 8));
-  if (encodedLength !== size) throw new TypeError('riscv64-decoded-instruction-length-disagrees-with-encoding');
+  if (!isSkipdata) {
+    const encodedLength = riscvInstructionLength(rawBytes[0] | (rawBytes[1] << 8));
+    if (encodedLength !== size) throw new TypeError('riscv64-decoded-instruction-length-disagrees-with-encoding');
+  }
 
-  const fields = decodeRiscv64InstructionWord(rawBytes);
+  const fields = isSkipdata
+    ? Object.freeze({ supported: false, reason: 'skipdata' })
+    : decodeRiscv64InstructionWord(rawBytes);
   const mode = strictToken(input.mode === undefined ? 'rv64imc' : input.mode, 'riscv64-decoded-instruction-mode-required');
   if (!RISCV64_DECODE_MODES.includes(mode)) throw new TypeError('riscv64-decoded-instruction-unsupported-mode');
-  if (mode === 'rv64im' && size === 2) throw new TypeError('riscv64-decoded-instruction-compressed-disabled');
+  if (!isSkipdata && mode === 'rv64im' && size === 2) throw new TypeError('riscv64-decoded-instruction-compressed-disabled');
   const instructionAlignment = exactInteger(
     input.instructionAlignment ?? (mode === 'rv64im' ? 4 : 2),
     'riscv64-decoded-instruction-invalid-instruction-alignment',
@@ -182,8 +193,8 @@ export function createRiscv64DecodedInstruction(input = {}) {
     // from the encoding (`addi`, `beq`, `jal`, ...), not the printer's alias.
     instructionFamily: fields.supported ? fields.op : 'unsupported',
     compressed: fields.supported ? fields.compressed === true : null,
-    detailAvailable: fields.supported === true,
-    detailStatus: fields.supported ? 'complete' : 'unsupported-encoding',
+    detailAvailable: !isSkipdata && fields.supported === true,
+    detailStatus: isSkipdata ? 'skipdata' : (fields.supported ? 'complete' : 'unsupported-encoding'),
     ...(input.instructionId == null ? {} : { instructionId: strictToken(input.instructionId, 'riscv64-decoded-instruction-invalid-instruction-id') }),
     ...(input.origin == null ? {} : { origin: input.origin }),
   });

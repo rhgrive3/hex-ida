@@ -30,12 +30,23 @@ export class GlobalTypeMap {
     this.entries = new Map();
     /** @type {bigint[]} sorted ascending start VAs */
     this._sortedVas = [];
+    /** @type {bigint[]} prefix max of (va + byteSize) for nested range lookup */
+    this._prefixMaxEnd = [];
     this._sortedDirty = false;
   }
 
   _ensureSorted() {
     if (!this._sortedDirty) return;
     this._sortedVas = [...this.entries.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    this._prefixMaxEnd = new Array(this._sortedVas.length);
+    let maxEnd = -1n;
+    for (let i = 0; i < this._sortedVas.length; i += 1) {
+      const va = this._sortedVas[i];
+      const entry = this.entries.get(va);
+      const end = va + BigInt(Math.max(0, Math.trunc(Number(entry?.byteSize || 0))));
+      if (end > maxEnd) maxEnd = end;
+      this._prefixMaxEnd[i] = maxEnd;
+    }
     this._sortedDirty = false;
   }
 
@@ -53,11 +64,10 @@ export class GlobalTypeMap {
       };
     }
 
-    const arrayLen = Math.max(0, Number(spec.arrayLen ?? existing?.arrayLen ?? 0) | 0);
-    const elementStride = Math.max(
-      1,
-      Number(spec.elementStride ?? spec.stride ?? spec.byteSize ?? existing?.elementStride ?? 8) | 0
-    );
+    const rawArrayLen = Number(spec.arrayLen ?? existing?.arrayLen ?? 0);
+    const arrayLen = Number.isFinite(rawArrayLen) && rawArrayLen > 0 ? Math.trunc(rawArrayLen) : 0;
+    const rawStride = Number(spec.elementStride ?? spec.stride ?? spec.byteSize ?? existing?.elementStride ?? 8);
+    const elementStride = Number.isFinite(rawStride) && rawStride >= 1 ? Math.trunc(rawStride) : 1;
     const byteSize =
       Number(spec.byteSize) > 0
         ? Number(spec.byteSize)
@@ -80,11 +90,11 @@ export class GlobalTypeMap {
           : spec.authority ?? existing?.authority ?? AUTHORITY_LEVEL.AUTO_TYPE,
       confidence: incConf,
       structSeedId: spec.structSeedId ?? existing?.structSeedId ?? null,
-      shiftDelta: Number(spec.shiftDelta ?? existing?.shiftDelta ?? 0),
+      shiftDelta: Number.isFinite(Number(spec.shiftDelta ?? existing?.shiftDelta ?? 0)) ? Math.trunc(Number(spec.shiftDelta ?? existing?.shiftDelta ?? 0)) : 0,
       xrefs: existing?.xrefs ? new Map(existing.xrefs) : new Map(),
     };
 
-    if (!existing) this._sortedDirty = true;
+    if (!existing || existing.byteSize !== entry.byteSize) this._sortedDirty = true;
     this.entries.set(vaBig, entry);
     return { ok: true, entry };
   }
@@ -141,10 +151,25 @@ export class GlobalTypeMap {
     }
     if (best < 0) return null;
 
-    const baseVa = vas[best];
-    const entry = this.entries.get(baseVa);
-    const offset = Number(target - baseVa);
-    if (offset < 0 || offset >= entry.byteSize) return null;
+    let matchedEntry = null;
+    let matchedBaseVa = null;
+    let matchedOffset = -1;
+    for (let idx = best; idx >= 0; idx -= 1) {
+      if (this._prefixMaxEnd[idx] <= target) break;
+      const candBase = vas[idx];
+      const candEntry = this.entries.get(candBase);
+      const candOffset = Number(target - candBase);
+      if (candOffset >= 0 && candOffset < candEntry.byteSize) {
+        matchedEntry = candEntry;
+        matchedBaseVa = candBase;
+        matchedOffset = candOffset;
+        break;
+      }
+    }
+    if (!matchedEntry) return null;
+    const baseVa = matchedBaseVa;
+    const entry = matchedEntry;
+    const offset = matchedOffset;
 
     const isArray = entry.arrayLen > 0 && entry.elementStride > 0;
     const arrayIndex = isArray ? Math.floor(offset / entry.elementStride) : null;
@@ -166,8 +191,11 @@ export class GlobalTypeMap {
    * the containing parent global object and reports parent base + field offset.
    */
   queryShifted(ptrVa, shiftDelta) {
-    const ptrBig = toBigIntVa(ptrVa);
-    const delta = BigInt(Math.trunc(Number(shiftDelta || 0)));
+    let ptrBig;
+    try { ptrBig = toBigIntVa(ptrVa); } catch { return null; }
+    const rawDelta = shiftDelta == null ? 0 : Number(shiftDelta);
+    if (!Number.isFinite(rawDelta)) return null;
+    const delta = BigInt(Math.trunc(rawDelta));
     const adjustedVa = ptrBig - delta;
     if (adjustedVa < 0n) return null;
     const hit = this.queryAddress(adjustedVa);
@@ -218,6 +246,7 @@ export class GlobalTypeMap {
         authority: e.authority,
         confidence: e.confidence,
         structSeedId: e.structSeedId,
+        shiftDelta: e.shiftDelta,
       };
     }
     return out;
@@ -228,8 +257,13 @@ export class GlobalTypeMap {
     if (!notesTypes || typeof notesTypes !== 'object') return map;
     for (const [k, v] of Object.entries(notesTypes)) {
       if (!k.startsWith('data:')) continue;
+      if (!v || typeof v !== 'object') continue;
       const vaStr = k.slice('data:'.length);
-      map.set(vaStr, v);
+      try {
+        map.set(vaStr, v);
+      } catch {
+        // Ignore malformed virtual address keys
+      }
     }
     return map;
   }

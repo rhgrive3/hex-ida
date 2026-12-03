@@ -49,6 +49,8 @@ function parseDescriptorType(text, start, { allowVoid = false } = {}) {
   if (ch === 'L') {
     const end = text.indexOf(';', start + 1);
     if (end <= start + 1) return null;
+    const className = text.slice(start + 1, end);
+    if (className[0] === '/' || className[className.length - 1] === '/' || /[.;[]/.test(className) || className.includes('//')) return null;
     return { kind: 'ref', slots: 1, next: end + 1 };
   }
   if (ch === '[') {
@@ -87,6 +89,7 @@ function parseMethodDescriptor(text, isStatic) {
     locals[slot++] = parameter.kind;
     if (parameter.slots === 2) locals[slot++] = 'cat2-tail';
   }
+  if (slot > 255) return null;
   return { returns, initialLocals: locals, parameterSlots: slot };
 }
 
@@ -530,6 +533,8 @@ export function verifyJvmMethod(decoded, options = {}) {
         errors.push({ code: 'jvm-invalid-branch-target', offset: bundle.bytecodeOffset, target: null });
       } else if (typeof unknown?.reason === 'string' && unknown.reason.startsWith('jvm-invokeinterface-count-mismatch:')) {
         errors.push({ code: 'jvm-invalid-invokeinterface-count', offset: bundle.bytecodeOffset });
+      } else if (typeof unknown?.reason === 'string' && unknown.reason.endsWith('-malformed-boundary')) {
+        errors.push({ code: 'jvm-malformed-instruction-boundary', offset: bundle.bytecodeOffset, reason: unknown.reason });
       }
     }
     // Same authority split for local-variable accesses (#5394): the lifter

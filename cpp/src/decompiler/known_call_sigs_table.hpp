@@ -129,6 +129,11 @@ static constexpr KnownSig kSigs[] = {
   {"cxa_throw", 9u, 1u, 2u, 3u, {4,4,4,0,0,0,0,0}},
   {"cxa_throw_bad_array_new_length", 30u, 1u, 2u, 0u, {0,0,0,0,0,0,0,0}},
   {"difftime", 8u, 6u, 2u, 2u, {2,2,0,0,0,0,0,0}},
+  {"dispatch_async", 14u, 1u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"dispatch_once", 13u, 1u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"dispatch_release", 16u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"dispatch_retain", 15u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"dispatch_sync", 13u, 1u, 2u, 2u, {4,4,0,0,0,0,0,0}},
   {"div", 3u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
   {"dlclose", 7u, 2u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"dlerror", 7u, 5u, 2u, 0u, {0,0,0,0,0,0,0,0}},
@@ -199,11 +204,13 @@ static constexpr KnownSig kSigs[] = {
   {"frexpf", 6u, 7u, 2u, 2u, {6,4,0,0,0,0,0,0}},
   {"fscanf", 6u, 2u, 3u, 2u, {4,4,0,0,0,0,0,0}},
   {"fseek", 5u, 2u, 2u, 3u, {4,2,1,0,0,0,0,0}},
+  {"fseeko", 6u, 2u, 2u, 3u, {4,2,1,0,0,0,0,0}},
   {"fsetpos", 7u, 2u, 2u, 2u, {4,4,0,0,0,0,0,0}},
   {"fstat", 5u, 2u, 2u, 2u, {1,4,0,0,0,0,0,0}},
   {"fstat64", 7u, 2u, 2u, 2u, {1,4,0,0,0,0,0,0}},
   {"fstatvfs", 8u, 2u, 2u, 2u, {1,4,0,0,0,0,0,0}},
   {"ftell", 5u, 3u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"ftello", 6u, 3u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"ftok", 4u, 2u, 2u, 2u, {4,1,0,0,0,0,0,0}},
   {"ftruncate", 9u, 2u, 2u, 2u, {1,2,0,0,0,0,0,0}},
   {"fwrite", 6u, 4u, 2u, 4u, {4,3,3,4,0,0,0,0}},
@@ -335,21 +342,35 @@ static constexpr KnownSig kSigs[] = {
   {"nextafterf", 10u, 7u, 2u, 2u, {6,6,0,0,0,0,0,0}},
   {"ntohl", 5u, 2u, 2u, 1u, {1,0,0,0,0,0,0,0}},
   {"ntohs", 5u, 2u, 2u, 1u, {1,0,0,0,0,0,0,0}},
-  {"objc_autorelease", 16u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_autoreleaseReturnValue", 27u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_copyWeak", 13u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_destroyWeak", 16u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_initWeak", 13u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_loadWeak", 13u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_loadWeakRetained", 21u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_moveWeak", 13u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_release", 12u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_retain", 11u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_retainAutorelease", 22u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_retainAutoreleaseReturnValue", 33u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_retainAutoreleasedReturnValue", 34u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_storeStrong", 16u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
-  {"objc_storeWeak", 14u, 0u, 0u, 0u, {0,0,0,0,0,0,0,0}},
+  {"objc_alloc", 10u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_alloc_init", 15u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_autorelease", 16u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_autoreleasePoolPop", 23u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_autoreleasePoolPush", 24u, 5u, 2u, 0u, {0,0,0,0,0,0,0,0}},
+  {"objc_autoreleaseReturnValue", 27u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_copyWeak", 13u, 1u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"objc_destroyWeak", 16u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_enumerationMutation", 24u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_exception_throw", 20u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_initWeak", 13u, 5u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"objc_loadWeak", 13u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_loadWeakRetained", 21u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_moveWeak", 13u, 1u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"objc_opt_class", 14u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_opt_isKindOfClass", 22u, 2u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"objc_opt_new", 12u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_opt_respondsToSelector", 27u, 2u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"objc_opt_self", 13u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_release", 12u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_retain", 11u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_retainAutorelease", 22u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_retainAutoreleaseReturnValue", 33u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_retainAutoreleasedReturnValue", 34u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_storeStrong", 16u, 1u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"objc_storeWeak", 14u, 5u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"objc_sync_enter", 15u, 2u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_sync_exit", 14u, 2u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"objc_unsafeClaimAutoreleasedReturnValue", 39u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"open", 4u, 2u, 3u, 2u, {4,1,0,0,0,0,0,0}},
   {"openat", 6u, 2u, 3u, 3u, {1,4,1,0,0,0,0,0}},
   {"opendir", 7u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
@@ -447,6 +468,7 @@ static constexpr KnownSig kSigs[] = {
   {"sem_wait", 8u, 2u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"send", 4u, 3u, 2u, 4u, {1,4,3,1,0,0,0,0}},
   {"sendto", 6u, 3u, 2u, 6u, {1,4,3,1,4,1,0,0}},
+  {"setbuf", 6u, 1u, 2u, 2u, {4,4,0,0,0,0,0,0}},
   {"setenv", 6u, 2u, 2u, 3u, {4,4,1,0,0,0,0,0}},
   {"setjmp", 6u, 2u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"setsockopt", 10u, 2u, 2u, 5u, {1,1,1,4,1,0,0,0}},
@@ -488,6 +510,10 @@ static constexpr KnownSig kSigs[] = {
   {"stat", 4u, 2u, 2u, 2u, {4,4,0,0,0,0,0,0}},
   {"stat64", 6u, 2u, 2u, 2u, {4,4,0,0,0,0,0,0}},
   {"statvfs", 7u, 2u, 2u, 2u, {4,4,0,0,0,0,0,0}},
+  {"std::ios_base::Init::Init", 25u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"std::ios_base::Init::~Init", 26u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"std::terminate", 14u, 1u, 2u, 0u, {0,0,0,0,0,0,0,0}},
+  {"std::type_info::name", 20u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"stpcpy", 6u, 5u, 2u, 2u, {4,4,0,0,0,0,0,0}},
   {"stpcpy_chk", 10u, 5u, 2u, 3u, {4,4,3,0,0,0,0,0}},
   {"stpncpy", 7u, 5u, 2u, 3u, {4,4,3,0,0,0,0,0}},
@@ -531,6 +557,14 @@ static constexpr KnownSig kSigs[] = {
   {"strtoul", 7u, 4u, 2u, 3u, {4,4,1,0,0,0,0,0}},
   {"strtoull", 8u, 4u, 2u, 3u, {4,4,1,0,0,0,0,0}},
   {"strxfrm", 7u, 4u, 2u, 3u, {4,4,3,0,0,0,0,0}},
+  {"swift_bridgeObjectRelease", 25u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"swift_bridgeObjectRelease_n", 27u, 1u, 2u, 2u, {4,1,0,0,0,0,0,0}},
+  {"swift_bridgeObjectRetain", 24u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"swift_bridgeObjectRetain_n", 26u, 5u, 2u, 2u, {4,1,0,0,0,0,0,0}},
+  {"swift_deallocObject", 19u, 1u, 2u, 3u, {4,3,3,0,0,0,0,0}},
+  {"swift_release", 13u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"swift_retain", 12u, 5u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"swift_weakDestroy", 17u, 1u, 2u, 1u, {4,0,0,0,0,0,0,0}},
   {"syscall", 7u, 3u, 3u, 1u, {2,0,0,0,0,0,0,0}},
   {"sysconf", 7u, 3u, 2u, 1u, {1,0,0,0,0,0,0,0}},
   {"system", 6u, 2u, 2u, 1u, {4,0,0,0,0,0,0,0}},
@@ -541,6 +575,7 @@ static constexpr KnownSig kSigs[] = {
   {"tgamma", 6u, 6u, 2u, 1u, {5,0,0,0,0,0,0,0}},
   {"tgammaf", 7u, 7u, 2u, 1u, {6,0,0,0,0,0,0,0}},
   {"time", 4u, 3u, 2u, 1u, {4,0,0,0,0,0,0,0}},
+  {"tmpfile", 7u, 5u, 2u, 0u, {0,0,0,0,0,0,0,0}},
   {"tolower", 7u, 2u, 2u, 1u, {1,0,0,0,0,0,0,0}},
   {"toupper", 7u, 2u, 2u, 1u, {1,0,0,0,0,0,0,0}},
   {"trunc", 5u, 6u, 2u, 1u, {5,0,0,0,0,0,0,0}},
@@ -560,7 +595,7 @@ static constexpr KnownSig kSigs[] = {
   {"write", 5u, 3u, 2u, 3u, {1,4,3,0,0,0,0,0}},
   {"writev", 6u, 3u, 2u, 3u, {1,4,1,0,0,0,0,0}},
 };
-static constexpr uint32_t kSigCount = 533u;
+static constexpr uint32_t kSigCount = 568u;
 
 static inline int cmp_sv(const char* a, uint32_t al, const char* b, uint32_t bl) {
   uint32_t m = al < bl ? al : bl;
@@ -585,18 +620,23 @@ static inline const KnownSig* lookup_exact(const char* s, uint32_t len) {
 static inline const KnownSig* lookup(const char* s, uint32_t len) {
   if (!s || len == 0) return nullptr;
   if (const KnownSig* k = lookup_exact(s, len)) return k;
-  if (len > 1 && s[0] == '_') {
-    if (const KnownSig* k = lookup_exact(s + 1, len - 1)) return k;
+  const char* p = s;
+  uint32_t n = len;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (p[i] == '$' || p[i] == '@') { n = i; break; }
   }
-  uint32_t trim = len;
-  for (uint32_t i = 0; i < len; ++i) {
-    if (s[i] == '$' || s[i] == '@') { trim = i; break; }
-  }
-  if (trim > 0 && trim < len) {
-    if (const KnownSig* k = lookup_exact(s, trim)) return k;
-    if (trim > 1 && s[0] == '_') {
-      if (const KnownSig* k = lookup_exact(s + 1, trim - 1)) return k;
+  for (;;) {
+    const char* prev_p = p;
+    while (n > 0 && p[0] == '_') { ++p; --n; }
+    if (n >= 4 && p[0] == 'i' && p[1] == 'm' && p[2] == 'p' && p[3] == '_') {
+      p += 4; n -= 4;
+    } else if (n >= 2 && p[0] == 'j' && p[1] == '_') {
+      p += 2; n -= 2;
     }
+    if (p == prev_p) break;
+  }
+  if (n > 0) {
+    if (const KnownSig* k = lookup_exact(p, n)) return k;
   }
   return nullptr;
 }

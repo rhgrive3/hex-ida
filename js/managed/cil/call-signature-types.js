@@ -175,8 +175,10 @@ function parseType(bytes, offset, code, depth = 0, methodGenericArity = null, ty
     const kind = bytes[pos++];
     if (kind !== 0x11 && kind !== 0x12) fail(code);
     const ref = parseTypeDefOrRef(bytes, pos, code, typeDefOrRefRowCounts);
+    if ((ref.encoded & 0x03) === 2) fail('cil-genericinst-typespec-target');
     pos = ref.next;
     const count = readCompressed(bytes, pos, code);
+    if (count.value < 1) fail('cil-genericinst-zero-args');
     pos = count.next;
     const genericArgs = [];
     for (let i = 0; i < count.value; i++) {
@@ -256,6 +258,7 @@ function parseMethodSignature(bytes, offset, code, depth = 0, requireEnd = true,
   const declaresMethodGenerics = (callConvention & 0x10) !== 0;
   if (declaresMethodGenerics) {
     const generic = readCompressed(bytes, offset, code);
+    if (generic.value < 1) fail('cil-generic-method-zero-params');
     genericParameterCount = generic.value;
     offset = generic.next;
   }

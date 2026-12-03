@@ -243,7 +243,8 @@ bool propagate_single_caller(
       // This-pointer propagation (x0 -> x0)
       if (k == 0u && src_reg == 0u && (pins & HEX_PIN_THIS) == 0u &&
           (callee.abi_flags & HEX_ABI_FLAG_HAS_THIS) != 0u &&
-          callee.this_til_id != TIL_TYPE_UNKNOWN) {
+          callee.this_til_id != TIL_TYPE_UNKNOWN &&
+          callee.this_til_id != TIL_TYPE_INVALID) {
         const TilTypeId joined_this = join_til_id(caller.this_til_id, callee.this_til_id);
         if (joined_this != caller.this_til_id) {
           caller.this_til_id = joined_this;
@@ -284,14 +285,19 @@ bool propagate_single_caller(
     const bool ret_flows =
         (fact.ret_used_mask & (HEX_RET_USED_PASSTHROUGH | HEX_RET_USED_TAILCALL)) != 0u;
     if (ret_flows && (pins & HEX_PIN_RET) == 0u) {
+      const TilTypeId prev_ret_til = caller.ret_til_id;
       const TilTypeId joined_ret = join_til_id(caller.ret_til_id, callee.ret_til_id);
-      if (joined_ret != caller.ret_til_id) {
+      const bool ret_til_promoted = (joined_ret != prev_ret_til);
+      if (ret_til_promoted) {
         caller.ret_til_id = joined_ret;
         site_contributed = true;
       }
       const uint8_t cur_ret_kind = static_cast<uint8_t>(caller.ret_info & 0x0Fu);
       const uint8_t cal_ret_kind = static_cast<uint8_t>(callee.ret_info & 0x0Fu);
-      if (cur_ret_kind == 0u && cal_ret_kind != 0u) {
+      if (cal_ret_kind != 0u &&
+          (cur_ret_kind == 0u ||
+           (cur_ret_kind == 1u && cal_ret_kind > 1u) ||
+           (ret_til_promoted && cal_ret_kind > 1u && caller.ret_info != callee.ret_info))) {
         caller.ret_info = callee.ret_info;
         site_contributed = true;
       }

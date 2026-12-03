@@ -266,13 +266,17 @@ export function matchFunctionsCrossVersion(oldFuncs = [], newFuncs = [], opts = 
     const oldFn = oldFuncs[oi];
     const newFn = newFuncs[nj];
 
+    const oldCallers = [...new Set((oldFn.callers || []).map((v) => toVaKey(v)))];
+    const oldCallees = [...new Set((oldFn.callees || []).map((v) => toVaKey(v)))];
+    const newCallers = [...new Set((newFn.callers || []).map((v) => toVaKey(v)))];
+    const newCallees = [...new Set((newFn.callees || []).map((v) => toVaKey(v)))];
     const oldNeighbors = [
-      ...(oldFn.callers || []).map((v) => ({ va: toVaKey(v), dir: 'caller' })),
-      ...(oldFn.callees || []).map((v) => ({ va: toVaKey(v), dir: 'callee' })),
+      ...oldCallers.map((va) => ({ va, dir: 'caller' })),
+      ...oldCallees.map((va) => ({ va, dir: 'callee' })),
     ];
     const newNeighbors = [
-      ...(newFn.callers || []).map((v) => ({ va: toVaKey(v), dir: 'caller' })),
-      ...(newFn.callees || []).map((v) => ({ va: toVaKey(v), dir: 'callee' })),
+      ...newCallers.map((va) => ({ va, dir: 'caller' })),
+      ...newCallees.map((va) => ({ va, dir: 'callee' })),
     ];
 
     for (const on of oldNeighbors) {

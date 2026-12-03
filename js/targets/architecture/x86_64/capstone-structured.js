@@ -24,6 +24,7 @@
   }
   const EMPTY_UNAVAILABLE_FACTS = Object.freeze([]);
   const VEX_EVEX_UNAVAILABLE_FACTS = Object.freeze(['decoded-vex-evex-bitfields']);
+  const INVALID_VECTOR_PREFIX_UNAVAILABLE_FACTS = Object.freeze(['invalid-vector-prefix-combination']);
   const RFLAGS_X87_FAMILIES = new Set(['fcomi', 'fcomip', 'fcompi', 'fucomi', 'fucomip', 'fucompi']);
   const CONDITION_CODES = new Set([
     'e', 'z', 'ne', 'nz', 'a', 'nbe', 'ae', 'nb', 'nc', 'b', 'c', 'nae',
@@ -118,7 +119,16 @@
     return 'unknown';
   }
 
-  function vectorPrefix(rawBytes) {
+  function rawRexByte(rawBytes) {
+    let cursor = 0;
+    while (cursor < rawBytes.length && LEGACY_PREFIX_LUT[rawBytes[cursor]] === 1) cursor++;
+    if (cursor < rawBytes.length && rawBytes[cursor] >= 0x40 && rawBytes[cursor] <= 0x4f) {
+      return rawBytes[cursor];
+    }
+    return null;
+  }
+
+  function vectorPrefixInfo(rawBytes) {
     let cursor = 0;
     let hasForbiddenLegacy = false;
     while (cursor < rawBytes.length && LEGACY_PREFIX_LUT[rawBytes[cursor]] === 1) {
@@ -126,20 +136,32 @@
       if (byte === 0x66 || byte === 0xf2 || byte === 0xf3 || byte === 0xf0) hasForbiddenLegacy = true;
       cursor++;
     }
-    // 66/F2/F3/F0 and REX cannot legally precede a VEX/XOP/EVEX escape prefix
-    // (#UD per Intel SDM / AMD64 APM Vol.3); such a byte sequence is not a
-    // vector-prefixed instruction and must not produce vector prefix metadata.
-    if (hasForbiddenLegacy) return null;
-    if (cursor < rawBytes.length && rawBytes[cursor] >= 0x40 && rawBytes[cursor] <= 0x4f) return null;
+    let hasRex = false;
+    if (cursor < rawBytes.length && rawBytes[cursor] >= 0x40 && rawBytes[cursor] <= 0x4f) {
+      hasRex = true;
+      cursor++;
+    }
     const lead = rawBytes[cursor];
     const width = lead === 0xc5 ? 2 : lead === 0xc4 ? 3 : lead === 0x62 ? 4 : 0;
-    if (!width || cursor + width > rawBytes.length) return null;
-    return Object.freeze({
-      kind:lead === 0xc5 ? 'vex2' : lead === 0xc4 ? 'vex3' : 'evex',
-      bytes:rawBytes.slice(cursor, cursor + width),
-      offset:cursor,
-      fieldsVerified:false,
-    });
+    if (!width || cursor + width > rawBytes.length) {
+      return { prefix:null, invalidCombinedPrefix:false };
+    }
+    // 66/F2/F3/F0 and REX cannot legally precede a VEX/XOP/EVEX escape prefix
+    // (#UD per Intel SDM / AMD64 APM Vol.3); such a byte sequence is not a
+    // vector-prefixed instruction and must not produce vector prefix metadata
+    // or a complete non-vector instruction.
+    if (hasForbiddenLegacy || hasRex) {
+      return { prefix:null, invalidCombinedPrefix:true };
+    }
+    return {
+      prefix:Object.freeze({
+        kind:lead === 0xc5 ? 'vex2' : lead === 0xc4 ? 'vex3' : 'evex',
+        bytes:rawBytes.slice(cursor, cursor + width),
+        offset:cursor,
+        fieldsVerified:false,
+      }),
+      invalidCombinedPrefix:false,
+    };
   }
 
   function conditionCode(opcodeName) {
@@ -180,7 +202,8 @@
 
   function operand(M, handle, pointer, index) {
     const typeCode = u32(M, pointer);
-    const widthBits = u8(M, pointer + 32) * 8;
+    const rawSize = u8(M, pointer + 32);
+    const widthBits = rawSize > 0 ? rawSize * 8 : null;
     const access = accessName(M, u8(M, pointer + 33));
     const common = { index, widthBits, access, typeCode };
     if (typeCode === Number(M.X86_OP_REG ?? 1)) {
@@ -310,10 +333,12 @@
     const isX87Mnemonic = (normalizedFamily.startsWith('f') && normalizedFamily !== 'femms')
       || normalizedFamily === 'wait';
     const flagsKind = (isFpuGroup || isX87Mnemonic) && !usesRflags ? 'fpu-flags' : 'eflags';
-    const vecPrefix = vectorPrefix(rawBytes);
+    const { prefix:vecPrefix, invalidCombinedPrefix } = vectorPrefixInfo(rawBytes);
+    const reportedRex = u8(M, x86 + 8) || null;
+    const rex = reportedRex && rawRexByte(rawBytes) != null ? reportedRex : null;
     const detail = Object.freeze({
       abiContractVersion:ABI.contractVersion,
-      prefixes:Object.freeze({ legacy:legacyPrefixes, rex:u8(M, x86 + 8) || null, vector:vecPrefix }),
+      prefixes:Object.freeze({ legacy:legacyPrefixes, rex, vector:vecPrefix }),
       opcodeBytes,
       addressSizeBits:u8(M, x86 + 9) * 8,
       modrm:u8(M, x86 + 10),
@@ -339,9 +364,16 @@
         immediateOffset:u8(M, encoding + 3),
         immediateSize:u8(M, encoding + 4),
       }),
-      unavailableFacts:vecPrefix?.fieldsVerified === false ? VEX_EVEX_UNAVAILABLE_FACTS : EMPTY_UNAVAILABLE_FACTS,
+      unavailableFacts:invalidCombinedPrefix
+        ? INVALID_VECTOR_PREFIX_UNAVAILABLE_FACTS
+        : (vecPrefix?.fieldsVerified === false ? VEX_EVEX_UNAVAILABLE_FACTS : EMPTY_UNAVAILABLE_FACTS),
     });
-    return Object.freeze({ ...base, detailAvailable:true, detailStatus:'complete', detail });
+    return Object.freeze({
+      ...base,
+      detailAvailable:!invalidCombinedPrefix,
+      detailStatus:invalidCombinedPrefix ? 'malformed' : 'complete',
+      detail,
+    });
   }
 
   const adapter = Object.freeze({ ABI, verifyVersion, parseInstruction });

@@ -121,6 +121,11 @@ export function openBinary(input, opts = {}) {
     : (wasmInfo ? (WASM_FORMAT_BY_ID[wasmInfo.format] || 'unknown') : 'unknown');
 
   let image;
+  if (format === 'ar') {
+    throw new Error(detected.fat
+      ? '静的ライブラリアーカイブ（macOS Universal FAT .a）は現在サポートされていません。'
+      : '静的ライブラリアーカイブ（.a / ar）は現在サポートされていません。');
+  }
   if (format === 'dyld-shared-cache') image = parseDyldSharedCache(input, opts);
   else if (format === 'macho') image = parseMachO(input, opts);
   else if (format === 'elf') image = parseELF(input, opts);

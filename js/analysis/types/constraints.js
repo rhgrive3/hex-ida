@@ -699,12 +699,35 @@ export function claimsConflict(left, right) {
     return machineDescriptorsConflict(a, b);
   }
   if (left.layer === 'abi') {
-    if (a.location != null && b.location != null && a.location !== b.location) return true;
-    if (a.passingClass != null && b.passingClass != null && a.passingClass !== b.passingClass) return true;
-    if (a.abiProfile != null && b.abiProfile != null && a.abiProfile !== b.abiProfile) return true;
-    if (a.sizeBytes != null && b.sizeBytes != null && numericValuesDiffer(a.sizeBytes, b.sizeBytes)) return true;
-    if (a.alignBytes != null && b.alignBytes != null && numericValuesDiffer(a.alignBytes, b.alignBytes)) return true;
-    return false;
+    const abiDescriptorsConflict = (x, y, depth = 0) => {
+      if (depth > 8) return true;
+      if (x == null || y == null || typeof x !== 'object' || typeof y !== 'object') return true;
+      if (x.kind != null && y.kind != null && x.kind !== y.kind) return true;
+      if (x.location != null && y.location != null) {
+        if (typeof x.location === 'object' && typeof y.location === 'object') {
+          if (abiDescriptorsConflict(x.location, y.location, depth + 1)) return true;
+        } else if (x.location !== y.location) {
+          return true;
+        }
+      }
+      if (x.register != null && y.register != null && x.register !== y.register) return true;
+      if (x.reg != null && y.reg != null && x.reg !== y.reg) return true;
+      if (x.name != null && y.name != null && x.name !== y.name) return true;
+      if (x.passingClass != null && y.passingClass != null && x.passingClass !== y.passingClass) return true;
+      if (x.abiProfile != null && y.abiProfile != null && x.abiProfile !== y.abiProfile) return true;
+      if (x.widthBits != null && y.widthBits != null && numericValuesDiffer(x.widthBits, y.widthBits)) return true;
+      if (x.sizeBytes != null && y.sizeBytes != null && numericValuesDiffer(x.sizeBytes, y.sizeBytes)) return true;
+      if (x.alignBytes != null && y.alignBytes != null && numericValuesDiffer(x.alignBytes, y.alignBytes)) return true;
+      if (x.offset != null && y.offset != null && numericValuesDiffer(x.offset, y.offset)) return true;
+      if (x.pieces != null && y.pieces != null) {
+        if (!Array.isArray(x.pieces) || !Array.isArray(y.pieces) || x.pieces.length !== y.pieces.length) return true;
+        for (let i = 0; i < x.pieces.length; i += 1) {
+          if (abiDescriptorsConflict(x.pieces[i], y.pieces[i], depth + 1)) return true;
+        }
+      }
+      return false;
+    };
+    return abiDescriptorsConflict(a, b);
   }
   if (left.layer === 'structural') {
     // Check kind mismatch
@@ -841,6 +864,8 @@ export function claimsConflict(left, right) {
         && numericValuesDiffer(a.sizeBytes, b.sizeBytes)) return true;
       if (a.alignBytes != null && b.alignBytes != null
         && numericValuesDiffer(a.alignBytes, b.alignBytes)) return true;
+      if (a.fieldName != null && b.fieldName != null
+        && a.fieldName !== b.fieldName) return true;
     }
     const overlap = intervalsOverlap(a, b);
     if (!overlap) return false;

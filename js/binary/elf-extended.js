@@ -118,6 +118,9 @@ function decodeAndroidTable(r, va, size64, image, bits, rela, source, budget, ou
     if(relocationCount<0n) throw new Error('negative relocation count');
     let relocationOffset=readSleb(r,st,end), relocationAddend=0n, decoded=0n;
     const maxAddress=bits===32?0xffffffffn:0xffffffffffffffffn;
+    const maxInfo=bits===32?0xffffffffn:0xffffffffffffffffn;
+    const minAddend=bits===32?-0x80000000n:-(1n<<63n);
+    const maxAddend=bits===32?0x7fffffffn:(1n<<63n)-1n;
     const validateOffset=()=>{
       if(relocationOffset<0n) throw new Error('negative relocation field');
       if(relocationOffset>maxAddress) throw new Error('relocation offset exceeds ELF address width');
@@ -137,6 +140,8 @@ function decodeAndroidTable(r, va, size64, image, bits, rela, source, budget, ou
         const info=groupedInfo?groupInfo:readSleb(r,st,end);
         if(hasAddend) relocationAddend+=groupedAddend?groupAddend:readSleb(r,st,end); else if(rela) relocationAddend=0n;
         if(info<0n) throw new Error('negative relocation field');
+        if(info>maxInfo) throw new Error('relocation info exceeds ELF width');
+        if(rela&&(relocationAddend<minAddend||relocationAddend>maxAddend)) throw new Error('relocation addend exceeds signed ELF width');
         const symIndex=bits===64?Number(info>>32n):Number(info>>8n), type=bits===64?Number(info&0xffffffffn):Number(info&0xffn);
         if(!Number.isSafeInteger(symIndex)||!Number.isSafeInteger(type)) throw new Error('relocation info exceeds safe integer range');
         if (!budget.push(out,{address:relocationOffset,symIndex,type,addend:rela?relocationAddend:null,source},source)) break;
@@ -202,6 +207,7 @@ export function parseDynamicSymbolVersions(r,tags,image,symbolCount,stringAt,con
   const verneedPair=symbolVersionPair(tags,DT_VERNEED,DT_VERNEEDNUM,'DT_VERNEED/DT_VERNEEDNUM',image),verneed=verneedPair.address,verneednum=verneedPair.count;
   if(verneedPair.valid&&verneed!=null&&verneednum&&!budget.stopped){const range=mappedELFFileRangeForVa(image,verneed);let p=range?.start??null,decoded=0;for(let i=0;p!=null&&i<Math.min(verneednum,65536)&&!budget.stopped;i++){
     if(!budget.step(1,'DT_VERNEED decode'))break;if(p+16>range.end){partial(image,'DT_VERNEED crosses a file-backed PT_LOAD boundary');break;}if(!budget.claimInput(16,'DT_VERNEED'))break;if(!validateSymbolVersionRevision(r,p,VER_NEED_CURRENT,'DT_VERNEED',image)){unsupportedRevision=true;break;}decoded++;const cnt=r.u16(p+2),file=stringAt(BigInt(r.u32(p+4))),aux=r.u32(p+8),next=r.u32(p+12);let ap=p+aux;
+    if(cnt>0&&aux<16){partial(image,'DT_VERNEED has invalid auxiliary offset aliasing header');break;}
     if(ap<p||ap>range.end){partial(image,'DT_VERNEED auxiliary pointer leaves its mapped table');break;}
     let auxDecoded=0,lastAnext=0;
     for(let j=0;j<cnt&&j<65536&&!budget.stopped;j++){

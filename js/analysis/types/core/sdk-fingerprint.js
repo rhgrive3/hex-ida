@@ -54,7 +54,7 @@ function extractDylibBasename(pathStr) {
   return parts[parts.length - 1] || s;
 }
 
-function detectHintsFromCorpus(dylibs, symbols, strings, notes) {
+function detectHintsFromCorpus(dylibs, symbols, strings, notes, libc = '') {
   const hints = new Set();
   const joinedLibs = dylibs.join('\n').toLowerCase();
   const joinedSyms = symbols.join('\n');
@@ -77,14 +77,26 @@ function detectHintsFromCorpus(dylibs, symbols, strings, notes) {
   if (joinedLibs.includes('webkit') || joinedSyms.includes('WKWebView')) hints.add('webkit');
   if (joinedLibs.includes('localauthentication') || joinedSyms.includes('LAContext')) hints.add('localauthentication');
 
-  // C/C++ Runtimes
-  if (joinedLibs.includes('libc.so') || joinedLibs.includes('glibc') || joinedNotes.includes('gnu')) {
-    if (!joinedLibs.includes('musl') && !joinedNotes.includes('android')) hints.add('glibc');
-  }
-  if (joinedLibs.includes('ld-musl') || joinedLibs.includes('musl')) hints.add('musl');
-  if (joinedLibs.includes('liblog.so') || joinedLibs.includes('libandroid.so') || joinedNotes.includes('android')) {
+  // C/C++ Runtimes (HEX-759: do not add 'glibc' to musl or Bionic binaries)
+  const isMusl = libc === 'musl' || joinedLibs.includes('ld-musl') || joinedLibs.includes('musl') || joinedNotes.includes('musl');
+  const isBionic = libc === 'bionic' || joinedLibs.includes('liblog.so') || joinedLibs.includes('libandroid.so')
+    || joinedNotes.includes('android') || joinedNotes.includes('/system/bin/linker');
+  if (isMusl) hints.add('musl');
+  if (isBionic) {
     hints.add('android-ndk');
     hints.add('bionic');
+  }
+  if (!isMusl && !isBionic) {
+    if (
+      libc === 'glibc'
+      || joinedLibs.includes('libc.so.6')
+      || joinedLibs.includes('glibc')
+      || joinedNotes.includes('glibc')
+      || joinedNotes.includes('ld-linux')
+      || (joinedNotes.includes('gnu') && joinedLibs.includes('libc.so'))
+    ) {
+      hints.add('glibc');
+    }
   }
   if (joinedLibs.includes('libc++.1.dylib') || joinedLibs.includes('libc++_shared.so') || joinedSyms.includes('_ZNSt3__1')) {
     hints.add('libcxx');
@@ -185,6 +197,7 @@ export function fingerprintBinarySdk(input = {}) {
   }
   if (input.dylibVersions && typeof input.dylibVersions === 'object') {
     for (const [k, v] of Object.entries(input.dylibVersions)) {
+      if (!v || typeof v !== 'object') continue;
       dylibVersions[k] = {
         currentVersion: decodePackedMachoVersion(v.currentVersion),
         compatibilityVersion: decodePackedMachoVersion(v.compatibilityVersion),
@@ -297,9 +310,9 @@ export function fingerprintBinarySdk(input = {}) {
   const dylibBasenames = Array.from(new Set(uniqueDylibs.map(extractDylibBasename))).sort();
 
   if (platform === 'unknown') {
-    if (uniqueDylibs.some((d) => d.includes('UIKit') || d.includes('/System/Library/Frameworks/UIKit'))) {
+    if (uniqueDylibs.some((d) => d.includes('UIKit') || d.includes('/System/Library/Frameworks/UIKit') || d.includes('MobileCoreServices') || d.includes('CoreTelephony'))) {
       platform = 'ios';
-    } else if (uniqueDylibs.some((d) => d.includes('AppKit') || d.includes('/usr/lib/libSystem'))) {
+    } else if (uniqueDylibs.some((d) => d.includes('AppKit') || d.includes('/System/Library/Frameworks/Cocoa'))) {
       platform = 'macos';
     } else if (uniqueDylibs.some((d) => d.includes('libandroid.so') || d.includes('liblog.so'))) {
       platform = 'android';
@@ -323,7 +336,7 @@ export function fingerprintBinarySdk(input = {}) {
 
   const symbols = Array.isArray(input.symbols) ? input.symbols.map(String) : [];
   const strings = Array.isArray(input.strings) ? input.strings.map(String) : [];
-  const hints = detectHintsFromCorpus(uniqueDylibs, symbols, strings, notes);
+  const hints = detectHintsFromCorpus(uniqueDylibs, symbols, strings, notes, libc);
 
   const canonical = JSON.stringify({
     format,
@@ -356,8 +369,10 @@ export function fingerprintBinarySdk(input = {}) {
 }
 
 export function compareVersionStr(a, b) {
-  const pa = String(a || '0').split('.').map((n) => parseInt(n, 10) || 0);
-  const pb = String(b || '0').split('.').map((n) => parseInt(n, 10) || 0);
+  const cleanA = String(a || '0').trim().replace(/^[^0-9]+/, '');
+  const cleanB = String(b || '0').trim().replace(/^[^0-9]+/, '');
+  const pa = cleanA.split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = cleanB.split('.').map((n) => parseInt(n, 10) || 0);
   const len = Math.max(pa.length, pb.length);
   for (let i = 0; i < len; i++) {
     const va = pa[i] || 0;

@@ -52,7 +52,7 @@ export function createManagedFieldId(typeId, fieldTokenOrName) {
 }
 
 export function isManagedMethodId(value) {
-  return typeof value === 'string' && value.startsWith('managed-method:') && value === value.trim();
+  return typeof value === 'string' && value.startsWith('managed-method:') && value.length > 'managed-method:'.length && value === value.trim();
 }
 
 export function createVMOperationId(methodId, bytecodeOffset, sequence = 0) {

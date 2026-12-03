@@ -232,7 +232,7 @@ export function recoverHighVariables(ir, recoveredTypes, opts = {}) {
       if (v.stackSlot?.offset != null) g.stackOffset = v.stackSlot.offset;
       groups.push(g);
       if (!byKey.has(key)) byKey.set(key, g);
-    } else if (g.type == null && t != null) {
+    } else if (typeName(g.type) === 'unknown' && typeName(t) !== 'unknown') {
       g.type = t;
     }
     g.values.push(v); valueToGroup.set(v.id, g.id);

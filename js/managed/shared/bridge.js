@@ -1331,8 +1331,11 @@ export function decompileManagedMethod(loweredOrFunction, options = {}) {
       const args = (n.inputs || []).map(childExpr);
       res = expr.call(callee, args, bits);
     } else if (n.kind === 'load') {
-      const base = n.inputs[0] ? childExpr(n.inputs[0]) : expr.variable('base');
-      if (n.inputs.length > 1) {
+      const addrId = n.memory?.addressExpr?.valueId;
+      const useEffectiveAddr = Boolean(addrId && addrId !== n.inputs[0] && nodeMap.has(valueMap.get(addrId)?.definitionNodeId));
+      const baseId = useEffectiveAddr ? addrId : n.inputs[0];
+      const base = baseId ? childExpr(baseId) : expr.variable('base');
+      if (!useEffectiveAddr && n.inputs.length > 1) {
         const idx = childExpr(n.inputs[1]);
         res = expr.index(base, idx, 1, bits);
       } else {
@@ -1445,8 +1448,11 @@ export function decompileManagedMethod(loweredOrFunction, options = {}) {
           body.push({ kind: 'unsupported', indent: isLoop ? 2 : 1, text: `unsupported_state_write(${args});`, source: n.origin });
         }
       } else if (n.kind === 'store') {
-        const base = n.inputs[0] ? printExpression(buildValueExpr(n.inputs[0])) : 'base';
-        if (n.inputs.length > 2) {
+        const addrId = n.memory?.addressExpr?.valueId;
+        const useEffectiveAddr = Boolean(addrId && addrId !== n.inputs[0] && nodeMap.has(valueMap.get(addrId)?.definitionNodeId));
+        const baseId = useEffectiveAddr ? addrId : n.inputs[0];
+        const base = baseId ? printExpression(buildValueExpr(baseId)) : 'base';
+        if (!useEffectiveAddr && n.inputs.length > 2) {
           const idx = printExpression(buildValueExpr(n.inputs[1]));
           const val = printExpression(buildValueExpr(n.inputs[2]));
           body.push({ kind: 'array_store', indent: isLoop ? 2 : 1, text: `${base}[${idx}] = ${val};` });

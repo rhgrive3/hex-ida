@@ -2,6 +2,7 @@ import { functionSeed } from './model.js';
 import { elfExactFunctionStartRejection, mappedELFFileSpanForVa } from './elf-mapping.js';
 
 const DW_EH_PE_OMIT = 0xff;
+const SHT_NOBITS = 8;
 const MAX_EH_RECORDS = 10_000_000;
 
 function warn(image, message, budget = null) {
@@ -30,6 +31,7 @@ function sectionOffset(sec) {
 }
 
 function sectionFileSize(sec) {
+  if (Number(sec?.type) === SHT_NOBITS) return 0n;
   return BigInt(sec?.fileSize ?? sec?.size ?? 0n);
 }
 
@@ -116,6 +118,7 @@ function resolveEhFrameDomain(r, image, address) {
   const value = BigInt(address);
   const sec = typeof image?.sectionAt === 'function' ? image.sectionAt(value) : null;
   if (sec && sectionName(sec) === '.eh_frame') {
+    if (Number(sec?.type) === SHT_NOBITS) return null;
     const fileOffset = sectionOffset(sec);
     const fileSize = sectionFileSize(sec);
     if (fileOffset != null && fileSize > 0n && fileOffset <= BigInt(r.length) && fileSize <= BigInt(r.length) - fileOffset)
@@ -344,6 +347,10 @@ function recordUnverifiedKnownUnwind(image, address, reason, seen, nonUnwindAddr
 }
 
 export function parseEhFrameHeader(r, sec, image, bits, budget = null) {
+  if (Number(sec?.type) === SHT_NOBITS) {
+    warn(image, 'section has type SHT_NOBITS and carries no file bytes');
+    return;
+  }
   if (sec.size < 4n || sec.offset + sec.size > BigInt(r.length)) return;
   let p = Number(sec.offset);
   const end = Number(sec.offset + sec.size);
@@ -538,6 +545,10 @@ function warnSection(image, message, budget = null) {
 
 export function parseEhFrameSection(r, sec, image, bits, budget = null) {
   if (!sec) return;
+  if (Number(sec?.type) === SHT_NOBITS) {
+    warnSection(image, 'section has type SHT_NOBITS and carries no file bytes');
+    return;
+  }
   const secOffset = sectionOffset(sec);
   const secSize = sectionFileSize(sec);
   const secAddr = sectionAddress(sec);

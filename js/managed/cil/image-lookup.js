@@ -10,6 +10,7 @@
 // unresolved/ambiguous outcome identical.
 import { cilTokenText } from './metadata-layout.js';
 
+const CIL_IMAGE_CACHE_OWNER = Symbol.for('hex.cil.imageCacheOwner');
 const caches = new WeakMap();
 
 function rowsOf(image, name) {
@@ -67,12 +68,13 @@ export function cilImageLookups(cilImage) {
   const methods = rowsOf(cilImage, 'methods');
   const fields = rowsOf(cilImage, 'fields');
   const types = rowsOf(cilImage, 'types');
-  const cacheable = cilImage !== null && typeof cilImage === 'object';
+  const cacheKey = cilImage !== null && typeof cilImage === 'object' ? (cilImage[CIL_IMAGE_CACHE_OWNER] ?? cilImage) : null;
+  const cacheable = cacheKey !== null && typeof cacheKey === 'object';
   if (!cacheable) return buildLookups(methods, fields, types);
-  const cached = caches.get(cilImage);
+  const cached = caches.get(cacheKey);
   if (cached !== undefined && cached.methods === methods
       && cached.fields === fields && cached.types === types) return cached;
   const lookups = buildLookups(methods, fields, types);
-  caches.set(cilImage, lookups);
+  caches.set(cacheKey, lookups);
   return lookups;
 }

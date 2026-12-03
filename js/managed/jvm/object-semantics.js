@@ -3,7 +3,7 @@ import { parseJvmMethodDescriptor } from './descriptors.js';
 
 const MANAGED_HEAP_REFERENCE = Object.freeze({
   kind: 'address',
-  widthBits: 64,
+  widthBits: 32,
   addressSpace: 'managed-heap',
 });
 

@@ -220,7 +220,9 @@ export function parseDex(bytes, options = {}) {
   const probe = probeDex(bytes);
   if (!probe.supported) fail('dex-unsupported-binary');
   const dexVersion = Number(probe.formatVersion.slice(4));
-  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const u8 = bytes instanceof Uint8Array
+    ? bytes
+    : (ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes));
   const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
 
   if (u8.length < 0x70) fail('dex-truncated-header');
@@ -256,6 +258,8 @@ export function parseDex(bytes, options = {}) {
   validateTable(fieldIdsSize, fieldIdsOff, 8, 'dex-invalid-field-ids-range');
   validateTable(methodIdsSize, methodIdsOff, 8, 'dex-invalid-method-ids-range');
   validateTable(classDefsSize, classDefsOff, 32, 'dex-invalid-class-defs-range');
+  const linkSize = view.getUint32(44, true), linkOff = view.getUint32(48, true);
+  validateTable(linkSize, linkOff, 1, 'dex-invalid-link-section');
 
   // #8705 — table-size validation only proves the rows fit the file; each row
   // still materializes canonical objects, retained graph, and the final deep
@@ -285,6 +289,7 @@ export function parseDex(bytes, options = {}) {
   validateDexMap(u8, { validateVariableItems: false });
 
   const dataStart = view.getUint32(108, true);
+  if (dataStart < 0x70) fail('dex-invalid-data-section');
   const dataEnd = dataStart + view.getUint32(104, true);
   const dataBytes = u8.subarray(0, dataEnd);
   const dataRange = (offset, size, code, alignment = 1, optional = false) => {
@@ -456,6 +461,7 @@ export function parseDex(bytes, options = {}) {
   const classes=[];
   const definedClassIndex = new Map();
   const classDeps = [];
+  const codeOffsets = new Set();
   for(let i=0;i<classDefsSize;i++) {
     const off=classDefsOff+i*32;
     if(off+32>u8.length) fail('dex-truncated-class-defs');
@@ -465,6 +471,20 @@ export function parseDex(bytes, options = {}) {
     requireOptionalDataItemOffset(fileSize,annotationsOff,4,16,'dex-invalid-annotations-offset');
     requireOptionalDataItemOffset(fileSize,staticValuesOff,1,1,'dex-invalid-static-values-offset');
     dataRange(annotationsOff,16,'dex-invalid-annotations-offset',4,true);
+    if (annotationsOff !== 0) {
+      const classAnnOff = view.getUint32(annotationsOff, true);
+      dataRange(classAnnOff, 4, 'dex-invalid-annotations-offset', 4, true);
+      const annFields = view.getUint32(annotationsOff + 4, true);
+      const annMethods = view.getUint32(annotationsOff + 8, true);
+      const annParams = view.getUint32(annotationsOff + 12, true);
+      const annCount = annFields + annMethods + annParams;
+      if (!Number.isSafeInteger(annCount) || annCount > Math.floor((dataEnd - annotationsOff - 16) / 8)) fail('dex-invalid-annotations-offset');
+      for (let a = 0; a < annCount; a++) {
+        const entryAnnOff = view.getUint32(annotationsOff + 16 + a * 8 + 4, true);
+        if (entryAnnOff === 0) fail('dex-invalid-annotations-offset');
+        dataRange(entryAnnOff, 4, 'dex-invalid-annotations-offset', 4);
+      }
+    }
     dataRange(staticValuesOff,1,'dex-invalid-static-values-offset',1,true);
     const classType = requireClassType(types, classIdx, 'dex-invalid-class-definer-type');
     if (definedClassIndex.has(classIdx)) fail('dex-class-defs-order-invalid');
@@ -499,9 +519,16 @@ export function parseDex(bytes, options = {}) {
         if (error) fail(error);
         if (codeOff === 0) return;
         dataRange(codeOff,16,'dex-invalid-code-offset',4);
-        const instructionBytes = view.getUint32(codeOff+12,true)*2;
+        const triesSize = view.getUint16(codeOff+6,true);
+        const insnsSize = view.getUint32(codeOff+12,true);
+        const instructionBytes = insnsSize*2;
         dataRange(codeOff+16,instructionBytes,'dex-invalid-code-range');
+        if (triesSize > 0) {
+          const triesStart = codeOff + 16 + instructionBytes + ((insnsSize & 1) !== 0 ? 2 : 0);
+          dataRange(triesStart, triesSize * 8, 'dex-invalid-code-range');
+        }
         dataRange(view.getUint32(codeOff+8,true),1,'dex-invalid-debug-info-offset',1,true);
+        codeOffsets.add(codeOff);
       };
       let lastMethodIdx=0;
       for(let m=0;m<directMethodsSize;m++) {
@@ -551,7 +578,7 @@ export function parseDex(bytes, options = {}) {
   }
 
   dexMethodDefinitions({ methods, classes });
-  validateDexMap(u8);
+  validateDexMap(u8, { codeOffsets });
   validateDexIntegrity(u8);
 
   const binaryId=options.binaryId||'dex-binary'; const imageId=createManagedImageId(binaryId); const moduleId=createManagedModuleId(imageId,'classes.dex');

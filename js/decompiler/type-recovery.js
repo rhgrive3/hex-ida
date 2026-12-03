@@ -11,6 +11,7 @@ import { knownCallPrototype, knownCallSignature } from './call-prototypes.js';
 const INTEGER_NAMES = new Map([
   ['8:s', 'int8'], ['8:u', 'uint8'], ['16:s', 'int16'], ['16:u', 'uint16'],
   ['32:s', 'int32'], ['32:u', 'uint32'], ['64:s', 'int64'], ['64:u', 'uint64'],
+  ['128:s', 'int128'], ['128:u', 'uint128'],
 ]);
 
 // Known standard-library callees whose GP argument slots accept `const char *`.
@@ -176,11 +177,16 @@ function confidence(top, second, base = 0.5) {
   return Math.min(0.98, base + Math.min(0.42, margin / Math.max(3, top + 2)));
 }
 
-export function typeNameOf(t) {
-  if (!t) return 'unknown';
+export function typeNameOf(t, depth = 0) {
+  if (!t || depth > 8) return 'unknown';
   if (typeof t === 'string') return t;
   if (t.name) return t.name;
-  if (t.kind === 'pointer') return (t.pointee || 'void') + ' *';
+  if (t.kind === 'pointer') {
+    const pointee = t.pointee == null
+      ? 'void'
+      : (typeof t.pointee === 'string' ? t.pointee : typeNameOf(t.pointee, depth + 1));
+    return `${pointee} *`;
+  }
   if (t.kind === 'objc') return (t.className || 'id') + (t.className ? ' *' : '');
   if (t.kind === 'swift') return t.nominal || 'SwiftObject *';
   return 'unknown';
@@ -220,7 +226,7 @@ function decide(e, fallbackBits = 64) {
     push(k === 'objc' ? `${e.nominal} *` : e.nominal, k, 12 + e.objc + e.swift, k === 'objc' ? {className:e.nominal} : {nominal:e.nominal});
   }
   if (e.closure) push('closure', 'closure', e.closure + e.pointer + 2);
-  if (e.fnptr) push('function *', 'function-pointer', e.fnptr + e.pointer + 1);
+  if (e.fnptr) push('void (*)(void)', 'function-pointer', e.fnptr + e.pointer + 1);
   if (e.objc) push('id', 'objc', e.objc + e.object + e.pointer + 1);
   if (e.swift) push('SwiftObject *', 'swift', e.swift + e.object + e.pointer + 1);
   if (e.pointer || e.object) push('void *', 'pointer', e.pointer + e.object);
@@ -228,9 +234,9 @@ function decide(e, fallbackBits = 64) {
   if (e.bool) push('bool', 'bool', e.bool + Math.max(0, 2 - Math.max(signed, unsigned)));
   if (e.enumName) push(e.enumName, 'enum', 7, { enumName:e.enumName });
   if (e.structName) push(e.structName, 'struct', 7, { structName:e.structName });
-  const signKnown = Math.max(signed, unsigned) >= 2 || Math.abs(signed - unsigned) >= 2;
+  const signKnown = signed !== unsigned && (Math.max(signed, unsigned) >= 2 || Math.abs(signed - unsigned) >= 2);
   const isSigned = signKnown ? signed > unsigned : null;
-  const intName = INTEGER_NAMES.get(`${bits}:${isSigned === false ? 'u' : 's'}`) || (bits > 32 ? 'int64' : 'int32');
+  const intName = INTEGER_NAMES.get(`${bits}:${isSigned === false ? 'u' : 's'}`) || (bits >= 128 ? (isSigned === false ? 'uint128' : 'int128') : bits > 32 ? 'int64' : 'int32');
   push(intName, 'integer', Math.max(1, signed, unsigned), { bits, signed:isSigned });
   candidates.sort((x, y) => y.score - x.score);
   const top = candidates[0], next = candidates[1];
@@ -1362,6 +1368,16 @@ function sanitizeCxxTypeIdent(name, fallback = 'cxx_obj') {
   return clean || fallback;
 }
 
+function formatCParamDecl(typeStr, paramName) {
+  const t = String(typeStr || 'uint64').trim();
+  if (t === 'function *') return `void (*${paramName})(void)`;
+  const fnPtrMatch = /^(.+?)\(\s*\*\s*\)\s*(\([^)]*\))$/.exec(t);
+  if (fnPtrMatch) return `${fnPtrMatch[1].trim()} (*${paramName})${fnPtrMatch[2]}`;
+  const arrMatch = /^(.+?)(\s*(?:\[[^\]]*\])+)$/.exec(t);
+  if (arrMatch) return `${arrMatch[1].trim()} ${paramName}${arrMatch[2].trim()}`;
+  return `${t} ${paramName}`;
+}
+
 export function semanticSignature(name, recovered, notes = null, funcAddr = null, opts = null, ir = null) {
   const rt = (notes && notes.typeOf && notes.typeOf(funcAddr, 'ret')) || (recovered.ret && recovered.ret.type) || 'void';
   const cxxRec = currentCppReceiver(opts || {}, ir);
@@ -1378,13 +1394,13 @@ export function semanticSignature(name, recovered, notes = null, funcAddr = null
         if (className) t = `${sanitizeCxxTypeIdent(className)} *`;
       }
     }
-    return `${t} ${n}`;
+    return formatCParamDecl(t, n);
   });
   if (cxxRec && !recoveredArgs.some((a) => a.index === 0)) {
     const authoritativeType = notes?.typeOf?.(funcAddr, 'a0') || null;
     const className = cxxRec.classIdentity?.className;
     const type = authoritativeType || (className ? `${sanitizeCxxTypeIdent(className)} *` : 'uint64');
-    args.unshift(`${type} this`);
+    args.unshift(formatCParamDecl(type, 'this'));
   }
   return `${rt === 'unknown' ? 'uint64' : rt} ${name || 'sub'}(${args.length ? args.join(', ') : 'void'})`;
 }

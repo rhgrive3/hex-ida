@@ -121,6 +121,17 @@ export function resolveCanonicalTypeSize(typeStr, options = {}) {
   const trimmed = typeStr.trim().replace(/^const\s+/, '').trim();
   if (!trimmed || FORBIDDEN_TYPE_NAMES.has(trimmed)) return null;
 
+  // Fixed-size array: e.g. `uint32_t[4]`, `char *[10]` (must run BEFORE pointer check, except `T (*)[N]`)
+  const arrMatch = /^(.+?)\s*\[\s*(\d+)\s*\]$/.exec(trimmed);
+  if (arrMatch && !/\(\s*\*/.test(arrMatch[1])) {
+    const elemSize = resolveCanonicalTypeSize(arrMatch[1], options);
+    const count = Number(arrMatch[2]);
+    if (elemSize && Number.isInteger(count) && count > 0) {
+      return elemSize * count;
+    }
+    return null;
+  }
+
   // Pointer type: e.g. `void *`, `const char *`, `Player *`
   if (trimmed.includes('*')) {
     const basePart = trimmed.replace(/\*/g, '').trim();
@@ -128,15 +139,12 @@ export function resolveCanonicalTypeSize(typeStr, options = {}) {
     return archPtrBytes;
   }
 
-  // Fixed-size array: e.g. `uint32_t[4]`
-  const arrMatch = /^(.+?)\s*\[\s*(\d+)\s*\]$/.exec(trimmed);
-  if (arrMatch) {
-    const elemSize = resolveCanonicalTypeSize(arrMatch[1], options);
-    const count = Number(arrMatch[2]);
-    if (elemSize && Number.isInteger(count) && count > 0) {
-      return elemSize * count;
-    }
-    return null;
+  // Pointer-width integer typedefs respect archPtrBytes
+  if (
+    trimmed === 'size_t' || trimmed === 'ssize_t' ||
+    trimmed === 'uintptr_t' || trimmed === 'intptr_t' || trimmed === 'ptrdiff_t'
+  ) {
+    return archPtrBytes;
   }
 
   if (Object.hasOwn(CANONICAL_TYPE_SIZES, trimmed)) {
@@ -309,7 +317,7 @@ export function promoteStructMemberSafe(notesStructs, structKey, memberSpec, opt
 
   const newMember = {
     name: memberSpec.name || existingAtExact?.name || `field_${offset.toString(16)}`,
-    type: memberSpec.type || existingAtExact?.type || `uint${Math.min(64, size * 8)}_t`,
+    type: memberSpec.type || existingAtExact?.type || (size === 1 || size === 2 || size === 4 || size === 8 ? `uint${size * 8}_t` : `uint8_t[${size}]`),
     offset,
     size,
     confidence: incomingConf,
@@ -401,7 +409,10 @@ export function promoteStructMemberSafe(notesStructs, structKey, memberSpec, opt
   }
 
   nextMembers.sort((a, b) => a.offset - b.offset);
-  const byteSize = nextMembers.reduce((max, m) => Math.max(max, m.offset + m.size), 0);
+  const prevByteSize = Number.isFinite(existingStruct?.byteSize) && existingStruct.byteSize > 0
+    ? existingStruct.byteSize
+    : 0;
+  const byteSize = nextMembers.reduce((max, m) => Math.max(max, m.offset + m.size), prevByteSize);
   const nextStruct = {
     ...(existingStruct || { name: String(structKey) }),
     members: nextMembers,

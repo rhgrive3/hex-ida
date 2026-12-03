@@ -313,6 +313,39 @@ const uint8_t* find_type_in_slot(uint32_t slot_id, uint16_t tid) {
   return nullptr;
 }
 
+// Look up exact byte_size from ExtChunk layout directory for `tid` (HEX-739).
+bool find_ext_layout_size(const MountedTilSlot& slot, uint16_t tid, uint32_t* out_size) {
+  if (out_size == nullptr) return false;
+  if ((slot.header.flags & HEX_TIL_FLAG_HAS_EXT_CHUNK) == 0u) return false;
+  const uint32_t base = slot.header.ext_chunk_off;
+  if (base == 0u || base > slot.len || slot.len - base < 8u) return false;
+
+  const uint32_t enum_count = read_u32_le(slot.data + base + 0u);
+  const uint32_t layout_count = read_u32_le(slot.data + base + 4u);
+  if (layout_count == 0u) return false;
+
+  uint32_t enum_defs_bytes = 0u, layout_defs_bytes = 0u;
+  if (!checked_mul_u32(enum_count, 8u, &enum_defs_bytes)) return false;
+  if (!checked_mul_u32(layout_count, 12u, &layout_defs_bytes)) return false;
+
+  uint32_t enum_defs_off = 0u, layout_defs_off = 0u, defs_end = 0u;
+  if (!checked_add_u32(base, 8u, &enum_defs_off)) return false;
+  if (!checked_add_u32(enum_defs_off, enum_defs_bytes, &layout_defs_off)) return false;
+  if (!checked_add_u32(layout_defs_off, layout_defs_bytes, &defs_end)) return false;
+  if (defs_end > slot.len) return false;
+
+  for (uint32_t i = 0u; i < layout_count; ++i) {
+    const uint8_t* lp = slot.data + layout_defs_off + i * 12u;
+    const uint16_t raw_tid = read_u16_le(lp + 0u);
+    const uint16_t mapped_tid = remap_tid(slot, raw_tid);
+    if (mapped_tid == tid) {
+      *out_size = read_u32_le(lp + 4u);
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 extern "C" {
@@ -400,6 +433,52 @@ HexStatus hex_til_mount(
       return HEX_ERR_INVALID_ARG;
     }
     str_pool_end = hdr.ext_chunk_off;
+
+    // Validate ExtChunk directory and entries (parity with til-binary-compiler.js)
+    const uint32_t ext_enum_count = read_u32_le(blob + hdr.ext_chunk_off + 0u);
+    const uint32_t ext_layout_count = read_u32_le(blob + hdr.ext_chunk_off + 4u);
+    uint32_t enum_defs_bytes = 0u, layout_defs_bytes = 0u;
+    if (!checked_mul_u32(ext_enum_count, 8u, &enum_defs_bytes)) return HEX_ERR_INVALID_ARG;
+    if (!checked_mul_u32(ext_layout_count, 12u, &layout_defs_bytes)) return HEX_ERR_INVALID_ARG;
+    uint32_t enum_defs_off = 0u, layout_defs_off = 0u, ext_defs_end = 0u;
+    if (!checked_add_u32(hdr.ext_chunk_off, 8u, &enum_defs_off)) return HEX_ERR_INVALID_ARG;
+    if (!checked_add_u32(enum_defs_off, enum_defs_bytes, &layout_defs_off)) return HEX_ERR_INVALID_ARG;
+    if (!checked_add_u32(layout_defs_off, layout_defs_bytes, &ext_defs_end)) return HEX_ERR_INVALID_ARG;
+    if (layout_defs_off > len || ext_defs_end > len) return HEX_ERR_INVALID_ARG;
+
+    for (uint32_t i = 0u; i < ext_enum_count; ++i) {
+      const uint8_t* ep = blob + enum_defs_off + i * 8u;
+      const uint16_t item_count = read_u16_le(ep + 2u);
+      const uint32_t rel_items_off = read_u32_le(ep + 4u);
+      uint32_t items_off = 0u, items_bytes = 0u, items_end = 0u;
+      if (!checked_add_u32(hdr.ext_chunk_off, rel_items_off, &items_off)) return HEX_ERR_INVALID_ARG;
+      if (!checked_mul_u32(static_cast<uint32_t>(item_count), 16u, &items_bytes)) return HEX_ERR_INVALID_ARG;
+      if (!checked_add_u32(items_off, items_bytes, &items_end)) return HEX_ERR_INVALID_ARG;
+      if (items_off < ext_defs_end || items_end > len) return HEX_ERR_INVALID_ARG;
+      for (uint32_t j = 0u; j < item_count; ++j) {
+        const uint32_t item_name_off = read_u32_le(blob + items_off + j * 16u + 8u);
+        if (!validate_nul_string(blob, hdr.str_pool_off, str_pool_end, item_name_off)) {
+          return HEX_ERR_INVALID_ARG;
+        }
+      }
+    }
+
+    for (uint32_t i = 0u; i < ext_layout_count; ++i) {
+      const uint8_t* lp = blob + layout_defs_off + i * 12u;
+      const uint16_t member_count = read_u16_le(lp + 2u);
+      const uint32_t rel_members_off = read_u32_le(lp + 8u);
+      uint32_t members_off = 0u, members_bytes = 0u, members_end = 0u;
+      if (!checked_add_u32(hdr.ext_chunk_off, rel_members_off, &members_off)) return HEX_ERR_INVALID_ARG;
+      if (!checked_mul_u32(static_cast<uint32_t>(member_count), 16u, &members_bytes)) return HEX_ERR_INVALID_ARG;
+      if (!checked_add_u32(members_off, members_bytes, &members_end)) return HEX_ERR_INVALID_ARG;
+      if (members_off < ext_defs_end || members_end > len) return HEX_ERR_INVALID_ARG;
+      for (uint32_t j = 0u; j < member_count; ++j) {
+        const uint32_t member_name_off = read_u32_le(blob + members_off + j * 16u + 8u);
+        if (!validate_nul_string(blob, hdr.str_pool_off, str_pool_end, member_name_off)) {
+          return HEX_ERR_INVALID_ARG;
+        }
+      }
+    }
   } else if (hdr.ext_chunk_off != 0u) {
     return HEX_ERR_INVALID_ARG;
   }
@@ -649,7 +728,12 @@ HexStatus hex_til_lookup_type(uint16_t tid, struct HexTypeRecord* out_rec24) {
     out_rec24->type_id = hex_type_make(
         tid, 0u, (qualifiers & 1u) != 0u ? 1u : 0u, 0u, static_cast<uint8_t>(kind & 7u), aux);
     out_rec24->name_off = name_off;
-    out_rec24->byte_size = static_cast<uint32_t>(bits) >> 3u;
+    uint32_t ext_byte_size = 0u;
+    if (find_ext_layout_size(slot, tid, &ext_byte_size)) {
+      out_rec24->byte_size = ext_byte_size;
+    } else {
+      out_rec24->byte_size = static_cast<uint32_t>(bits) >> 3u;
+    }
     out_rec24->first_member_idx = 0u;
     out_rec24->member_count = 0u;
     out_rec24->pointee_tid = remap_tid(slot, raw_pointee);
@@ -837,7 +921,12 @@ bool lookup_type_impl(TilTypeId tid, uint32_t slot_mask, HexTypeRecord* out_rec)
     out_rec->type_id = hex_type_make(
         tid, 0u, (qualifiers & 1u) != 0u ? 1u : 0u, 0u, static_cast<uint8_t>(kind & 7u), aux);
     out_rec->name_off = name_off;
-    out_rec->byte_size = static_cast<uint32_t>(bits) >> 3u;
+    uint32_t ext_byte_size = 0u;
+    if (find_ext_layout_size(slot, tid, &ext_byte_size)) {
+      out_rec->byte_size = ext_byte_size;
+    } else {
+      out_rec->byte_size = static_cast<uint32_t>(bits) >> 3u;
+    }
     out_rec->first_member_idx = 0u;
     out_rec->member_count = 0u;
     out_rec->pointee_tid = remap_tid(slot, raw_pointee);

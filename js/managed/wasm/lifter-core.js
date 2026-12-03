@@ -11,7 +11,7 @@ function fail(code) { throw new TypeError(code); }
 const VALUE_TYPES = new Set([0x7f, 0x7e, 0x7d, 0x7c, 0x7b, 0x70, 0x6f]);
 
 const I32_COMPARE_OPS = new Map([
-  [0x45, { mnemonic:'i32.eqz', predicate:'eq', signedness:null, arity:1 }],
+  [0x45, { mnemonic:'i32.eqz', predicate:'eq', signedness:null, arity:2 }],
   [0x46, { mnemonic:'i32.eq', predicate:'eq', signedness:null, arity:2 }],
   [0x47, { mnemonic:'i32.ne', predicate:'ne', signedness:null, arity:2 }],
   [0x48, { mnemonic:'i32.lt_s', predicate:'lt', signedness:'signed', arity:2 }],
@@ -157,14 +157,14 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
     if (frame) { frame.polymorphic = true; currentStackHeight = frame.stackHeight; }
   };
 
-  function labelTarget(frame, effect, field = 'targetOffset') {
+  function labelTarget(frame, effect, field = 'targetOffset', fallthroughOffset = null, controlEffectsList = null) {
     if (frame.kind === 'loop') { effect[field] = frame.bodyOffset; return; }
     if (frame.kind === 'function') {
       effect.targetKind = 'function-exit';
-      frame.pendingBranches.push({ effect, field });
+      frame.pendingBranches.push({ effect, field, fallthroughOffset, controlEffects: controlEffectsList });
       return;
     }
-    frame.pendingBranches.push({ effect, field });
+    frame.pendingBranches.push({ effect, field, fallthroughOffset, controlEffects: controlEffectsList });
   }
 
   while (pos < bytecode.length) {
@@ -173,7 +173,7 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
     const opOffset = pos;
     const opcode = bytecode[pos++];
     opSeq++;
-    const opId = createVMOperationId(methodId, opOffset, opSeq);
+    let opId = createVMOperationId(methodId, opOffset, opSeq);
     let mnemonic = 'unknown';
     let completeness = 'exact';
     const locationReads = [];
@@ -238,7 +238,15 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         frame.endOffset = opOffset;
         frame.continuationOffset = continuation;
         const branchTarget = frame.kind === 'function' ? opOffset : continuation;
-        for (const pending of frame.pendingBranches) pending.effect[pending.field] = branchTarget;
+        for (const pending of frame.pendingBranches) {
+          if (frame.kind === 'function' && pending.effect.kind === 'conditional-branch'
+            && pending.fallthroughOffset === branchTarget && Array.isArray(pending.controlEffects)) {
+            const idx = pending.controlEffects.indexOf(pending.effect);
+            if (idx !== -1) pending.controlEffects.splice(idx, 1);
+            continue;
+          }
+          pending.effect[pending.field] = branchTarget;
+        }
         if (frame.kind === 'if' && frame.ifEffect && !frame.elseSeen) frame.ifEffect.falseTargetOffset = continuation;
         if (frame.kind === 'function') {
           if (pos !== bytecode.length) fail('wasm-trailing-bytes-after-function-end');
@@ -260,14 +268,25 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         if (lr.value >= controlStack.length) fail('wasm-invalid-branch-depth');
         const targetFrame = controlStack[controlStack.length - 1 - lr.value];
         mnemonic = opcode === 0x0c ? 'br' : 'br_if';
-        if (opcode === 0x0d) { consumedValues.push({ id: 'cond', bits: 32 }); consume(1); }
         const labelTypes = targetFrame.kind === 'loop' ? targetFrame.params : targetFrame.results;
+        if (opcode === 0x0c && targetFrame.kind === 'function') {
+          preChargedValues = labelTypes.length;
+          budget.chargeValues(preChargedValues);
+          for (let i = labelTypes.length - 1; i >= 0; i--) {
+            consumedValues.push({ id: `return_${i}`, bits: typeBits(labelTypes[i]), type: labelTypes[i] });
+          }
+          if (labelTypes.length) consume(labelTypes.length, 'wasm-stack-underflow-branch');
+          controlEffects.push({ kind: 'return', targetKind: 'function-exit', labelIdx: lr.value });
+          markUnreachable();
+          break;
+        }
+        if (opcode === 0x0d) { consumedValues.push({ id: 'cond', bits: 32 }); consume(1); }
         if (labelTypes.length) {
           consume(labelTypes.length, 'wasm-stack-underflow-branch');
           if (opcode === 0x0d) produce(labelTypes.length);
         }
         const ce = { kind: opcode === 0x0c ? 'branch' : 'conditional-branch', targetOffset: null, labelIdx: lr.value };
-        labelTarget(targetFrame, ce);
+        labelTarget(targetFrame, ce, 'targetOffset', pos, controlEffects);
         controlEffects.push(ce);
         if (opcode === 0x0c) markUnreachable();
         break;
@@ -429,7 +448,17 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
       }
       case 0x41: { const r = decodeSleb128(bytecode, pos); pos = r.nextOffset; mnemonic = 'i32.const'; producedValues.push({ bits: 32, constant: r.value }); produce(1); break; }
       case 0x42: { const r = decodeSleb128_64(bytecode, pos); pos = r.nextOffset; mnemonic = 'i64.const'; producedValues.push({ bits: 64, constant: r.value }); produce(1); break; }
-      case 0x45: case 0x46: case 0x47: case 0x48: case 0x49: case 0x4a: case 0x4b: case 0x4c: case 0x4d: {
+      case 0x45: {
+        const zeroOrigin = createOriginSet({ operationIds: [opId], byteRanges: [{ start: instructionBase + opOffset, end: instructionBase + pos }] });
+        budget.chargeOperation();
+        budget.chargeValues(1);
+        drafts.push({ frontendId:'wasm', frontendSemanticVersion:'1.0.0', profileId:wasmModule.vmSpecEdition, methodId, operationId:opId, bytecodeOffset:opOffset, opcode:0x41, mnemonic:'i32.const', consumedValues:[], producedValues:[{ bits:32, constant:0 }], locationReads:[], locationWrites:[], memoryEffects:[], callEffects:[], controlEffects:[], possibleExceptions:[], origin:zeroOrigin, completeness:'exact', unknownEffects:[], compare:null });
+        opSeq++;
+        opId = createVMOperationId(methodId, opOffset, opSeq);
+        mnemonic = 'i32.eqz'; compare = { predicate:'eq', signedness:null, operandBits:32, arity:2 };
+        consumedValues.push({ id:'arg_0', bits:32 }, { id:'arg_1', bits:32 }); consume(1); producedValues.push({bits:32}); produce(1); break;
+      }
+      case 0x46: case 0x47: case 0x48: case 0x49: case 0x4a: case 0x4b: case 0x4c: case 0x4d: {
         const cmp = I32_COMPARE_OPS.get(opcode); if (!cmp) fail('wasm-compare-descriptor-missing');
         mnemonic = cmp.mnemonic; compare = { predicate:cmp.predicate, signedness:cmp.signedness, operandBits:32, arity:cmp.arity };
         for (let i=0;i<cmp.arity;i++) consumedValues.push({ id:`arg_${i}`, bits:32 }); consume(cmp.arity); producedValues.push({bits:32}); produce(1); break;

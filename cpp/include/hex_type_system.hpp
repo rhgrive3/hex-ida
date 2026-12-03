@@ -295,9 +295,11 @@ struct alignas(4) HexTilSymbolEntry {
 };
 
 // 12B POD — Exact §3.1 TypeDesc entry (parity with til-binary-compiler.js)
+#define HEX_TIL_BITS_EXT_CHUNK 0xFFu  // Sentinel in HexTilTypeDesc.bits: exact byte_size lives in ExtChunk layout
+
 struct alignas(4) HexTilTypeDesc {
   uint16_t kind;             // +0x00: HexTypeKind
-  uint8_t  bits;             // +0x02: bit width (8, 16, 32, 64, etc.)
+  uint8_t  bits;             // +0x02: bit width (0..254), or 0xFF when exact byte_size is in ExtChunk
   uint8_t  qualifiers;       // +0x03: bit0:const, bit1:signed, bit2:enum, bit3:bitmask
   uint16_t pointee_tid;      // +0x04: TilTypeId
   uint16_t local_tid;        // +0x06: 0 = implicit (tid_base + i), non-zero = explicit TID

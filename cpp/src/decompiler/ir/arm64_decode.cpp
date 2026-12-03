@@ -152,57 +152,78 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
   // System / PAC / Trap / NOP
   // ---------------------------------------------------------------------------
 
-  // UDF #imm16
-  if ((w & 0xFFFF0000u) == 0x00000000u) {
+  // UDF #imm16 (0x00000000 is zero padding, not a valid instruction, matching targets/arm64_decode)
+  if ((w & 0xFFFF0000u) == 0x00000000u && w != 0u) {
     d->kind = DEC_TRAP;
     d->subop = TRAP_UDF;
     d->imm_u = static_cast<uint64_t>(w & 0xFFFFu);
     return true;
   }
 
-  // Canonical NOP
+  // Canonical NOP and BTI (bti / bti c / bti j / bti jc)
   if (w == 0xD503201Fu) {
     d->kind = DEC_NOP;
     return true;
   }
+  if ((w & 0xFFFFFF3Fu) == 0xD503241Fu) {
+    d->kind = DEC_NOP;
+    d->imm_u = static_cast<uint64_t>((w >> 6u) & 3u);
+    return true;
+  }
 
   // PAC hint encodings
-  if (w == 0xD503233Fu) {
+  if ((w & 0xFFFFFF1Fu) == 0xD503231Fu) {
+    static constexpr DecPacOp kPacHint3[8] = {
+        PAC_PACIAZ, PAC_PACIASP, PAC_PACIBZ, PAC_PACIBSP,
+        PAC_AUTIAZ, PAC_AUTIASP, PAC_AUTIBZ, PAC_AUTIBSP,
+    };
     d->kind = DEC_PAC;
     d->width = 64u;
-    d->subop = PAC_PACIASP;
+    d->subop = kPacHint3[(w >> 5u) & 7u];
     return true;
   }
-  if (w == 0xD50323BFu) {
+  if ((w & 0xFFFFFF3Fu) == 0xD503211Fu) {
+    static constexpr DecPacOp kPacHint1[4] = {
+        PAC_PACIA1716, PAC_PACIB1716, PAC_AUTIA1716, PAC_AUTIB1716,
+    };
     d->kind = DEC_PAC;
     d->width = 64u;
-    d->subop = PAC_AUTIASP;
+    d->subop = kPacHint1[(w >> 6u) & 3u];
     return true;
   }
-  if (w == 0xD503237Fu) {
+  if (w == 0xD50320FFu || w == 0xD50324FFu) {
     d->kind = DEC_PAC;
     d->width = 64u;
-    d->subop = PAC_PACIBSP;
-    return true;
-  }
-  if (w == 0xD50323FFu) {
-    d->kind = DEC_PAC;
-    d->width = 64u;
-    d->subop = PAC_AUTIBSP;
-    return true;
-  }
-  if (w == 0xD50320FFu) {
-    d->kind = DEC_PAC;
-    d->width = 64u;
-    d->subop = PAC_XPACLRI;
+    d->subop = (w == 0xD50320FFu) ? PAC_XPACLRI : PAC_PACM;
     return true;
   }
 
-  // RETAA / RETAB
+  // RETAA / RETAB / ERETAA / ERETAB / RETAASPPCR / RETABSPPCR / RETAASPPC / RETABSPPC
   if (w == 0xD65F0BFFu || w == 0xD65F0FFFu) {
     d->kind = DEC_PAC;
     d->width = 64u;
     d->subop = (w == 0xD65F0BFFu) ? PAC_RETAA : PAC_RETAB;
+    return true;
+  }
+  if ((w & 0xFFFFFBFFu) == 0xD69F0BFFu) {
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->subop = (((w >> 10u) & 1u) != 0u) ? PAC_ERETAB : PAC_ERETAA;
+    return true;
+  }
+  if ((w & 0xFFFFFBE0u) == 0xD65F0BE0u) {
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->rm = static_cast<uint8_t>(w & 31u);
+    d->subop = (((w >> 10u) & 1u) != 0u) ? PAC_RETABSPPCR : PAC_RETAASPPCR;
+    return true;
+  }
+  if ((w & 0xFFDFE01Fu) == 0x5500001Fu) {
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->imm_u = static_cast<uint64_t>((w >> 5u) & 0xFFFFu);
+    d->target_addr = pc - (d->imm_u << 2u);
+    d->subop = (((w >> 21u) & 1u) != 0u) ? PAC_RETABSPPC : PAC_RETAASPPC;
     return true;
   }
 
@@ -223,24 +244,88 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return true;
   }
 
-  // BRAAZ / BLRAAZ (modifier = 0)
-  if ((w & 0xFFDFFC1Fu) == 0xD61F081Fu) {
+  // BRAAZ / BRABZ / BLRAAZ / BLRABZ (modifier = 0)
+  if ((w & 0xFFDFF81Fu) == 0xD61F081Fu) {
     const bool is_link = ((w >> 21u) & 1u) != 0u;
+    const bool is_key_b = ((w >> 10u) & 1u) != 0u;
     d->kind = DEC_PAC;
     d->width = 64u;
     d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
-    d->subop = is_link ? PAC_BLRAAZ : PAC_BRAAZ;
-    if (!is_link) d->flags |= DEC_FLAG_TAILCALL;
+    if (is_link) {
+      d->subop = is_key_b ? PAC_BLRABZ : PAC_BLRAAZ;
+    } else {
+      d->subop = is_key_b ? PAC_BRABZ : PAC_BRAAZ;
+      d->flags |= DEC_FLAG_TAILCALL;
+    }
     return true;
   }
 
-  // XPACI / XPACD
+  // Data-processing (1-source) PAC/AUT/XPAC/PACIASPPC
+  if ((w & 0xFFFFE000u) == 0xDAC10000u) {
+    static constexpr DecPacOp kPac1Src[8] = {
+        PAC_PACIA, PAC_PACIB, PAC_PACDA, PAC_PACDB,
+        PAC_AUTIA, PAC_AUTIB, PAC_AUTDA, PAC_AUTDB,
+    };
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->subop = kPac1Src[(w >> 10u) & 7u];
+    return true;
+  }
+  if ((w & 0xFFFFE3E0u) == 0xDAC123E0u) {
+    static constexpr DecPacOp kPac1SrcZ[8] = {
+        PAC_PACIZA, PAC_PACIZB, PAC_PACDZA, PAC_PACDZB,
+        PAC_AUTIZA, PAC_AUTIZB, PAC_AUTDZA, PAC_AUTDZB,
+    };
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = 31u;
+    d->subop = kPac1SrcZ[(w >> 10u) & 7u];
+    return true;
+  }
   if ((w & 0xFFFFFBE0u) == 0xDAC143E0u) {
     const bool is_data = ((w >> 10u) & 1u) != 0u;
     d->kind = DEC_PAC;
     d->width = 64u;
     d->rd = static_cast<uint8_t>(w & 31u);
     d->subop = is_data ? PAC_XPACD : PAC_XPACI;
+    return true;
+  }
+  if ((w & 0xFFFFFBFFu) == 0xDAC1A3FEu) {
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->rd = 30u;
+    d->subop = (((w >> 10u) & 1u) != 0u) ? PAC_PACIBSPPC : PAC_PACIASPPC;
+    return true;
+  }
+
+  // PACGA Xd, Xn, Xm
+  if ((w & 0xFFE0FC00u) == 0x9AC03000u) {
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = PAC_PACGA;
+    return true;
+  }
+
+  // LDRAA / LDRAB Xt, [Xn{, #simm}]{!}
+  if ((w & 0xFF200400u) == 0xF8200400u) {
+    const uint32_t s = (w >> 22u) & 1u;
+    const uint32_t imm9 = (w >> 12u) & 0x1FFu;
+    const int64_t raw10 = static_cast<int64_t>((s << 9u) | imm9);
+    const int64_t simm10 = ((raw10 & 0x200) != 0 ? (raw10 - 0x400) : raw10) * 8;
+    const bool wb = ((w >> 11u) & 1u) != 0u;
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->subop = (((w >> 23u) & 1u) != 0u) ? PAC_LDRAB : PAC_LDRAA;
+    d->imm_s = simm10;
+    d->addr_mode = wb ? ADDR_PRE_INDEX : ADDR_SIGNED_OFFSET;
     return true;
   }
 

@@ -661,14 +661,17 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
           mnemonic = names[opcode];
           consumedValues.push({ id: 'val', bits: 32 });
           currentStackHeight--;
-          if (!appendJvmBranchEffect(
-            controlEffects,
-            unknownEffects,
-            instructionStarts,
-            bytecode.length,
-            'conditional-branch',
-            opOffset + offset,
-          )) completeness = 'partial';
+          const targetOffset = opOffset + offset;
+          if (!(targetOffset === pc && pc < bytecode.length && instructionStarts.has(pc))) {
+            if (!appendJvmBranchEffect(
+              controlEffects,
+              unknownEffects,
+              instructionStarts,
+              bytecode.length,
+              'conditional-branch',
+              targetOffset,
+            )) completeness = 'partial';
+          }
         }
         break;
 
@@ -684,14 +687,17 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
           mnemonic = names[opcode];
           consumedValues.push({ id: 'rhs', bits: 32 }, { id: 'lhs', bits: 32 });
           currentStackHeight -= 2;
-          if (!appendJvmBranchEffect(
-            controlEffects,
-            unknownEffects,
-            instructionStarts,
-            bytecode.length,
-            'conditional-branch',
-            opOffset + offset,
-          )) completeness = 'partial';
+          const targetOffset = opOffset + offset;
+          if (!(targetOffset === pc && pc < bytecode.length && instructionStarts.has(pc))) {
+            if (!appendJvmBranchEffect(
+              controlEffects,
+              unknownEffects,
+              instructionStarts,
+              bytecode.length,
+              'conditional-branch',
+              targetOffset,
+            )) completeness = 'partial';
+          }
         }
         break;
 
@@ -896,7 +902,7 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
           if (targetClassName == null || targetClassName.startsWith('[')) {
             completeness = 'partial';
             unknownEffects.push({ category: 'types', reason: 'jvm-new-cp-class-invalid' });
-            producedValues.push({ bits: 64, cpClassIndex: classIdx });
+            producedValues.push({ bits: 32, type: JVM_MANAGED_HEAP_REFERENCE_TYPE, cpClassIndex: classIdx });
           } else {
             // Preserve the allocated class identity via `valueType` /
             // `referenceKind`, which the shared bridge folds into canonical
@@ -907,7 +913,8 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
             // `exact` either — DEX `new-instance` uses the same posture
             // (reqs 5, 8).
             producedValues.push({
-              bits: 64,
+              bits: 32,
+              type: JVM_MANAGED_HEAP_REFERENCE_TYPE,
               cpClassIndex: classIdx,
               valueType: targetClassName,
               referenceKind: 'new-allocation',
@@ -971,7 +978,8 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
           } else {
             producedValues.push({
               id: 'obj-refined',
-              bits: 64,
+              bits: 32,
+              type: JVM_MANAGED_HEAP_REFERENCE_TYPE,
               cpClassIndex: classIdx,
               ...(targetClassName != null ? { valueType: targetClassName, referenceKind: 'checkcast-target' } : {}),
             });
@@ -998,6 +1006,66 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
             ? 'jvm-monitor-acquire-semantics-unrepresented'
             : 'jvm-monitor-release-semantics-unrepresented',
         });
+        break;
+
+      case 0xc4: // wide
+        {
+          const boundary = decodeJvmInstructionBoundary(bytecode, opOffset);
+          if (!boundary.complete) {
+            pc = Math.max(pc, boundary.end);
+            mnemonic = 'wide';
+            completeness = 'partial';
+            stackModelTrusted = false;
+            unknownEffects.push({ category: 'other', reason: 'unsupported-jvm-opcode-0xc4-malformed-boundary' });
+            break;
+          }
+          const subOp = bytecode[pc++];
+          const locIdx = view.getUint16(pc, false);
+          pc += 2;
+          if (subOp >= 0x15 && subOp <= 0x19) {
+            const names = ['iload', 'lload', 'fload', 'dload', 'aload'];
+            const prefix = names[subOp - 0x15];
+            const isWide = subOp === 0x16 || subOp === 0x18;
+            const bits = isWide ? 64 : 32;
+            const localType = subOp === 0x19 ? JVM_MANAGED_HEAP_REFERENCE_TYPE : jvmFloatingLocalType(prefix);
+            mnemonic = `wide_${prefix}`;
+            if (!requireLocalAccess(codeAttr.maxLocals, locIdx, isWide ? 2 : 1, unknownEffects)) completeness = 'partial';
+            else {
+              locationReads.push(withJvmLocalType({ kind: 'local', index: locIdx, bits }, localType));
+              producedValues.push(withJvmLocalType({ bits }, localType));
+              currentStackHeight += isWide ? 2 : 1;
+            }
+          } else if (subOp >= 0x36 && subOp <= 0x3a) {
+            const names = ['istore', 'lstore', 'fstore', 'dstore', 'astore'];
+            const prefix = names[subOp - 0x36];
+            const isWide = subOp === 0x37 || subOp === 0x39;
+            const bits = isWide ? 64 : 32;
+            const localType = subOp === 0x3a ? JVM_MANAGED_HEAP_REFERENCE_TYPE : jvmFloatingLocalType(prefix);
+            mnemonic = `wide_${prefix}`;
+            if (!requireLocalAccess(codeAttr.maxLocals, locIdx, isWide ? 2 : 1, unknownEffects)) completeness = 'partial';
+            else {
+              consumedValues.push(withJvmLocalType({ id: 'val', bits }, localType));
+              locationWrites.push(withJvmLocalType({ kind: 'local', index: locIdx, bits }, localType));
+              currentStackHeight -= isWide ? 2 : 1;
+            }
+          } else if (subOp === 0x84) {
+            const imm = view.getInt16(pc, false);
+            pc += 2;
+            mnemonic = 'wide_iinc';
+            if (!requireLocalAccess(codeAttr.maxLocals, locIdx, 1, unknownEffects)) completeness = 'partial';
+            else {
+              locationReads.push({ kind: 'local', index: locIdx, bits: 32 });
+              locationWrites.push({ kind: 'local', index: locIdx, bits: 32 });
+              producedValues.push({ bits: 32, constant: imm, stackNeutral: true });
+            }
+          } else {
+            pc = Math.max(pc, boundary.end);
+            mnemonic = `wide_0x${subOp.toString(16)}`;
+            completeness = 'partial';
+            stackModelTrusted = false;
+            unknownEffects.push({ category: 'other', reason: `unsupported-jvm-wide-opcode-0x${subOp.toString(16)}` });
+          }
+        }
         break;
 
       default:

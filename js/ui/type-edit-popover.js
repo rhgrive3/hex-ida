@@ -126,7 +126,8 @@ function stripShiftedAnnotation(typeStr) {
 function validateSimpleTypeExpr(rawType) {
   const errors = [];
   const { cleaned, shifted } = stripShiftedAnnotation(rawType);
-  if (rawType.includes('__shifted') && shifted.length === 0) {
+  const shiftedMentionCount = (rawType.match(/__shifted\b/g) || []).length;
+  if (shiftedMentionCount > shifted.length) {
     errors.push('Malformed __shifted(Type, delta) annotation');
   }
   if (!cleaned) {
@@ -136,7 +137,7 @@ function validateSimpleTypeExpr(rawType) {
   if (UNSAFE_HTML_RE.test(cleaned)) {
     errors.push('Invalid characters (< or >) in C type');
   }
-  if (/[;{}?`$\\]/.test(cleaned)) {
+  if (/[^A-Za-z0-9_\s*[\](),.]/.test(cleaned)) {
     errors.push('Disallowed punctuation in C type expression');
   }
   if (!checkBalancedDelimiters(cleaned)) {
@@ -150,9 +151,19 @@ function validateSimpleTypeExpr(rawType) {
       errors.push(`Invalid array bound: [${dim}]`);
     }
   }
-  // Must contain at least one identifier token
-  const stripped = cleaned.replace(/[*[\]()\s,]/g, '');
-  if (!stripped || !/[A-Za-z_]/.test(stripped)) {
+  // Validate every non-bracket identifier token (allowing `...` for varargs)
+  const withoutArrays = cleaned.replace(/\[[^\]]*\]/g, ' ');
+  const tokens = withoutArrays.split(/[\s*(),]+/).filter(Boolean);
+  let hasIdent = false;
+  for (const tok of tokens) {
+    if (tok === '...') continue;
+    if (!C_IDENT_RE.test(tok)) {
+      errors.push(`Invalid C identifier token: ${tok}`);
+    } else {
+      hasIdent = true;
+    }
+  }
+  if (!hasIdent) {
     errors.push('Type expression must contain a valid C type name');
   }
   return {
@@ -229,8 +240,8 @@ export function validateCTypeSyntax(input, targetKind = 'local') {
       errors.push('Function signature must have form: ret_type name(arg_types...)');
       return { valid: false, normalized, errors };
     }
-    const header = sigBody.slice(0, openParenIdx).trim();
-    const argsBody = sigBody.slice(openParenIdx + 1, -1).trim();
+    let header = sigBody.slice(0, openParenIdx).trim();
+    let argsBody = sigBody.slice(openParenIdx + 1, -1).trim();
 
     if (purgeRaw != null) {
       const purgeBytes = Number.parseInt(purgeRaw, 0);
@@ -239,30 +250,81 @@ export function validateCTypeSyntax(input, targetKind = 'local') {
       }
     }
 
-    // Extract calling convention, function name, return type
-    const headerTokens = header.split(/\s+/).filter(Boolean);
     let cc = 'default';
-    const filteredTokens = [];
-    for (const tok of headerTokens) {
-      if (KNOWN_CALLING_CONVENTIONS.has(tok)) {
-        cc = tok;
-      } else if (!tok.startsWith('@LOC_')) {
-        filteredTokens.push(tok);
+    let fnNameRaw = '';
+    let retPart = '';
+
+    // Handle function-pointer-returning prototypes: e.g. `void (*signal(int, void (*)(int)))(int)`
+    let parsedFnPtrReturn = false;
+    if (header.endsWith(')')) {
+      let d = 0;
+      let innerOpen = -1;
+      for (let i = header.length - 1; i >= 0; i -= 1) {
+        if (header[i] === ')') d += 1;
+        else if (header[i] === '(') {
+          d -= 1;
+          if (d === 0) { innerOpen = i; break; }
+        }
+      }
+      if (innerOpen > 0) {
+        const retPrefix = header.slice(0, innerOpen).trim();
+        const innerDecl = header.slice(innerOpen + 1, -1).trim();
+        const outerRetArgs = argsBody;
+        if (innerDecl.startsWith('*') && innerDecl.endsWith(')')) {
+          let d2 = 0;
+          let fnArgsOpen = -1;
+          for (let i = innerDecl.length - 1; i >= 0; i -= 1) {
+            if (innerDecl[i] === ')') d2 += 1;
+            else if (innerDecl[i] === '(') {
+              d2 -= 1;
+              if (d2 === 0) { fnArgsOpen = i; break; }
+            }
+          }
+          if (fnArgsOpen > 0) {
+            const declHead = innerDecl.slice(1, fnArgsOpen).trim();
+            const declTokens = declHead.split(/\s+/).filter(Boolean);
+            const nameTokens = [];
+            for (const tok of declTokens) {
+              if (KNOWN_CALLING_CONVENTIONS.has(tok)) cc = tok;
+              else if (!tok.startsWith('@LOC_')) nameTokens.push(tok);
+            }
+            if (nameTokens.length === 1) {
+              fnNameRaw = nameTokens[0];
+              argsBody = innerDecl.slice(fnArgsOpen + 1, -1).trim();
+              retPart = `${retPrefix} (*)(${outerRetArgs})`;
+              parsedFnPtrReturn = true;
+            }
+          }
+        }
       }
     }
-    if (filteredTokens.length < 2) {
-      errors.push('Function signature requires both return type and function name');
-      return { valid: false, normalized, errors };
+
+    if (!parsedFnPtrReturn) {
+      // Extract calling convention, function name, return type
+      const headerTokens = header.split(/\s+/).filter(Boolean);
+      const filteredTokens = [];
+      for (const tok of headerTokens) {
+        if (KNOWN_CALLING_CONVENTIONS.has(tok)) {
+          cc = tok;
+        } else if (!tok.startsWith('@LOC_')) {
+          filteredTokens.push(tok);
+        }
+      }
+      if (filteredTokens.length < 2) {
+        errors.push('Function signature requires both return type and function name');
+        return { valid: false, normalized, errors };
+      }
+      const lastTok = filteredTokens[filteredTokens.length - 1];
+      const starMatch = /^(\*+)(.*)$/.exec(lastTok);
+      const leadingStars = starMatch ? starMatch[1] : '';
+      fnNameRaw = starMatch ? starMatch[2] : lastTok;
+      const retBase = filteredTokens.slice(0, -1).join(' ');
+      retPart = leadingStars ? `${retBase} ${leadingStars}` : retBase;
     }
-    const lastTok = filteredTokens[filteredTokens.length - 1];
-    const starMatch = /^(\*+)(.*)$/.exec(lastTok);
-    const leadingStars = starMatch ? starMatch[1] : '';
-    const fnNameRaw = starMatch ? starMatch[2] : lastTok;
+
     if (!C_IDENT_RE.test(fnNameRaw)) {
       errors.push(`Invalid function name: ${fnNameRaw}`);
     }
-    const retBase = filteredTokens.slice(0, -1).join(' ');
-    const retPart = leadingStars ? `${retBase} ${leadingStars}` : retBase;
     const retCheck = validateSimpleTypeExpr(retPart);
     if (!retCheck.valid) errors.push(...retCheck.errors);
 
@@ -369,13 +431,13 @@ export function buildNotesTypeSlots(va, validationResult) {
   if (!validationResult?.valid || !validationResult.parsed) return slots;
   const p = validationResult.parsed;
   if (p.kind === 'function') {
-    slots[`fn:${vaKey}:ret`] = String(p.ret ?? 'void').slice(0, MAX_SLOT_VALUE_LEN);
-    slots[`fn:${vaKey}:cc`] = String(p.cc ?? 'default').slice(0, MAX_SLOT_VALUE_LEN);
+    slots[`fn:${vaKey}:ret`] = String(p.ret ?? 'void');
+    slots[`fn:${vaKey}:cc`] = String(p.cc ?? 'default');
     for (let i = 0; i < (p.args?.length ?? 0); i += 1) {
-      slots[`fn:${vaKey}:arg${i}`] = String(p.args[i]).slice(0, MAX_SLOT_VALUE_LEN);
+      slots[`fn:${vaKey}:arg${i}`] = String(p.args[i]);
     }
   } else {
-    slots[`type:${vaKey}`] = String(validationResult.normalized).slice(0, MAX_SLOT_VALUE_LEN);
+    slots[`type:${vaKey}`] = String(validationResult.normalized);
   }
   return slots;
 }
@@ -548,20 +610,22 @@ export function createTypeEditPopoverController(options = {}) {
       parsed: validation.parsed ?? null,
     });
 
-    undoStack.push(tx);
-    while (undoStack.length > undoLimit) undoStack.shift();
-    redoStack.length = 0;
-
-    state = {
+    const nextTarget = { ...state.target, currentType: afterType, pinned: afterPinned };
+    const nextState = {
       ...state,
-      target: { ...state.target, currentType: afterType, pinned: afterPinned },
+      target: nextTarget,
       draftText: afterType,
       validation,
-      diffPreview: computeDiffPreview({ ...state.target, currentType: afterType, pinned: afterPinned }, afterType, afterPinned),
+      diffPreview: computeDiffPreview(nextTarget, afterType, afterPinned),
       revision: state.revision + 1,
     };
 
     if (onCommit) onCommit(tx);
+
+    undoStack.push(tx);
+    while (undoStack.length > undoLimit) undoStack.shift();
+    redoStack.length = 0;
+    state = nextState;
     emit();
     return { ok: true, transaction: tx };
   }
@@ -569,8 +633,7 @@ export function createTypeEditPopoverController(options = {}) {
   function undo() {
     if (undoStack.length === 0) return { ok: false, reason: 'nothing_to_undo' };
     abortInFlight('undo-redo');
-    const tx = undoStack.pop();
-    redoStack.push(tx);
+    const tx = undoStack[undoStack.length - 1];
 
     const sameTarget = Boolean(
       state.target
@@ -582,7 +645,7 @@ export function createTypeEditPopoverController(options = {}) {
       ? { ...state.target, currentType: tx.beforeType, pinned: tx.beforePinned }
       : state.target;
 
-    state = {
+    const nextState = {
       ...state,
       target: nextTarget,
       draftText: sameTarget ? nextTarget.currentType : state.draftText,
@@ -593,6 +656,10 @@ export function createTypeEditPopoverController(options = {}) {
     };
 
     if (onUndo) onUndo(tx);
+
+    undoStack.pop();
+    redoStack.push(tx);
+    state = nextState;
     emit();
     return { ok: true, transaction: tx };
   }
@@ -600,8 +667,7 @@ export function createTypeEditPopoverController(options = {}) {
   function redo() {
     if (redoStack.length === 0) return { ok: false, reason: 'nothing_to_redo' };
     abortInFlight('undo-redo');
-    const tx = redoStack.pop();
-    undoStack.push(tx);
+    const tx = redoStack[redoStack.length - 1];
 
     const sameTarget = Boolean(
       state.target
@@ -613,7 +679,7 @@ export function createTypeEditPopoverController(options = {}) {
       ? { ...state.target, currentType: tx.afterType, pinned: tx.afterPinned }
       : state.target;
 
-    state = {
+    const nextState = {
       ...state,
       target: nextTarget,
       draftText: sameTarget ? nextTarget.currentType : state.draftText,
@@ -624,6 +690,10 @@ export function createTypeEditPopoverController(options = {}) {
     };
 
     if (onRedo) onRedo(tx);
+
+    redoStack.pop();
+    undoStack.push(tx);
+    state = nextState;
     emit();
     return { ok: true, transaction: tx };
   }

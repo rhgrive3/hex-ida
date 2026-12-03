@@ -91,8 +91,12 @@ export function parseInnerMachOHeader(bytes) {
 
 export function validateFatSlice(slice, inner, totalBytes, opts = {}) {
   const total = BigInt(totalBytes);
+  const minOffset = opts.tableEnd != null ? BigInt(opts.tableEnd) : 8n;
   if (slice.size <= 0n || slice.offset < 0n || slice.offset + slice.size > total) {
     throw new Error('Mach-O universal binary slice is outside file bounds');
+  }
+  if (slice.offset < minOffset) {
+    throw new Error('Mach-O universal binary slice overlaps fat header or architecture table');
   }
   if (slice.align != null) {
     const alignVal = BigInt(slice.align);

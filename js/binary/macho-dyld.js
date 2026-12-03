@@ -691,6 +691,12 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
     // list; an ordinal beyond it references no library, so publishing it as
     // canonical import metadata would launder a malformed reference (#5532).
     const libraryCount = Array.isArray(image.libraries) ? image.libraries.length : 0;
+    if (ordinal < -3) {
+      status.complete = false; status.importsComplete = false;
+      status.importsPartialReason ||= 'invalid-dylib-ordinal';
+      image.warnings.push(`chained-fixups import ordinal ${ordinal} is an invalid negative library ordinal`);
+      continue;
+    }
     if (ordinal > 0 && ordinal > libraryCount) {
       status.complete = false; status.importsComplete = false;
       status.importsPartialReason ||= 'dylib-ordinal-out-of-range';
@@ -1394,8 +1400,10 @@ export function parseClassicBindings(r,dc,image,segments,source,sharedBudget=nul
       }
     }
   };
+  const MIN_I64 = -(1n << 63n), MAX_I64 = (1n << 63n) - 1n, MAX_U64 = (1n << 64n) - 1n;
   const validDylibOrdinal = () => {
     if (!Number.isSafeInteger(libOrdinal)) { fail('dylib ordinal exceeds safe integer range'); return false; }
+    if (libOrdinal < -3) { fail(`invalid negative dylib ordinal ${libOrdinal}`); return false; }
     const libraryCount = Array.isArray(image.libraries) ? image.libraries.length : 0;
     if (libOrdinal > 0 && libOrdinal > libraryCount) { fail(`dylib ordinal ${libOrdinal} exceeds dependency count ${libraryCount}`); return false; }
     return true;
@@ -1552,6 +1560,7 @@ export function parseClassicBindings(r,dc,image,segments,source,sharedBudget=nul
     else if (op === 0x30) {
       if (source === 'weak-bind') { fail('dylib ordinal opcode is not allowed in weak-bind stream'); break; }
       libOrdinal = imm === 0 ? 0 : signExtend(imm | 0xf0, 8); libraryOrdinalSet = true;
+      if (libOrdinal < -3) { fail(`invalid negative dylib ordinal ${libOrdinal}`); break; }
     }
     else if (op === 0x40) {
       if ((imm & ~BIND_SYMBOL_FLAGS_KNOWN_MASK) !== 0) { fail(`reserved symbol flags 0x${imm.toString(16)}`); break; }
@@ -1562,15 +1571,32 @@ export function parseClassicBindings(r,dc,image,segments,source,sharedBudget=nul
       symbol = x.text; symbolFlags = imm; p = x.next;
     }
     else if (op === 0x50) type = imm;
-    else if (op === 0x60) { const x = r.sleb(p, 10, end); p = x.next; addend = x.value; }
-    else if (op === 0x70) { segIndex = imm; const x = r.uleb(p, 10, end); p = x.next; segOffset = BigInt.asUintN(64, x.value); locationSet = true; }
-    else if (op === 0x80) { const x = r.uleb(p, 10, end); p = x.next; addSegOffset(x.value); }
+    else if (op === 0x60) {
+      const x = r.sleb(p, 10, end); p = x.next;
+      if (x.value < MIN_I64 || x.value > MAX_I64) { fail(`bind addend ${x.value} exceeds signed 64-bit range`); break; }
+      addend = x.value;
+    }
+    else if (op === 0x70) {
+      segIndex = imm; const x = r.uleb(p, 10, end); p = x.next;
+      if (x.value > MAX_U64) { fail(`segment offset 0x${x.value.toString(16)} exceeds 64-bit range`); break; }
+      segOffset = BigInt.asUintN(64, x.value); locationSet = true;
+    }
+    else if (op === 0x80) {
+      const x = r.uleb(p, 10, end); p = x.next;
+      if (x.value > MAX_U64) { fail(`segment offset delta 0x${x.value.toString(16)} exceeds 64-bit range`); break; }
+      addSegOffset(x.value);
+    }
     else if (op === 0x90) { bind(); addSegOffset(ptrSize); }
-    else if (op === 0xa0) { bind(); const x = r.uleb(p, 10, end); p = x.next; addSegOffset(ptrSize + x.value); }
+    else if (op === 0xa0) {
+      bind(); const x = r.uleb(p, 10, end); p = x.next;
+      if (x.value > MAX_U64) { fail(`segment offset delta 0x${x.value.toString(16)} exceeds 64-bit range`); break; }
+      addSegOffset(ptrSize + x.value);
+    }
     else if (op === 0xb0) { bind(); addSegOffset(ptrSize + BigInt(imm) * ptrSize); }
     else if (op === 0xc0) {
       const a = r.uleb(p, 10, end); p = a.next; const b = r.uleb(p, 10, end); p = b.next;
       if(a.value>BigInt(Number.MAX_SAFE_INTEGER)){fail('bind repeat count exceeds safe integer range');break;}
+      if(b.value>MAX_U64){fail(`bind skip offset 0x${b.value.toString(16)} exceeds 64-bit range`);break;}
       const repeat=Number(a.value),step=ptrSize+b.value,owner=segments[segIndex];
       const maxBySegment=owner&&step>0n&&segOffset>=0n&&segOffset+ptrSize<=owner.size?Number(((owner.size-segOffset-ptrSize)/step)+1n):0;
       const maxByBudget=Math.min(budget.remaining('operations'),Math.floor(budget.remaining('objects')/2));
@@ -1721,7 +1747,8 @@ export function parseExportTrie(r,dc,image,sharedBudget=null){
                if(!budget.take({objects:1,operations:1,estimatedHeapBytes:160},'export-trie-output')){markPartial('shared metadata output budget exceeded','budgetExceeded');return;} image.exports.push(ex);
                if (exportKind === 0) {
                  const sec = image.sectionAt(address);
-                 if (sec && sec.perms.execute && image.addressToOffset(address) != null) {
+                 const allowed = typeof image.isInstructionAllowed === 'function' ? image.isInstructionAllowed(address) : true;
+                 if (sec && sec.perms.execute && image.addressToOffset(address) != null && allowed) {
                    if(!budget.take({objects:1,operations:1,estimatedHeapBytes:128},'export-function')){markPartial('shared metadata function budget exceeded','budgetExceeded');return;}
                    image.functions.push(functionSeed(address, { name: prefix, source: 'export', confidence: 0.9 }));
                  }

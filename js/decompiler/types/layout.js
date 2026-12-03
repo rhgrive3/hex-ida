@@ -7,7 +7,7 @@ function baseOf(inst) {
 function keyBase(inst) {
   const loc = inst?.loc, addr = inst?.addr;
   if (!loc && !addr) return null;
-  if (loc?.kind === 'stack') return 'stack';
+  if (loc?.kind === 'stack' || addr?.stack === true) return 'stack';
   if (loc?.kind === 'global') return `global:${loc.address}`;
   const base = baseOf(inst);
   if (!base) return null;
@@ -35,7 +35,7 @@ export function recoverAggregateLayouts(ir, types, opts = {}) {
   const groups = new Map();
   for (const inst of ir?.instructions || []) {
     if (inst.op !== 'load' && inst.op !== 'store') continue;
-    if (inst.loc?.kind === 'stack') continue;
+    if (inst.loc?.kind === 'stack' || inst.addr?.stack === true) continue;
     const root = keyBase(inst); if (!root) continue;
     const base = baseOf(inst);
     let g = groups.get(root);

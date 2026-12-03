@@ -204,6 +204,10 @@ export function validateCilEffectFunction(decoded, context = {}) {
   const maxStackKnown = safeInteger(maxStack);
   if (!maxStackKnown) warnings.push({ code:'cil-max-stack-unavailable' });
 
+  if (bundles.length === 0) {
+    errors.push({ code:'cil-empty-method-body' });
+  }
+
   const regions = Array.isArray(decoded?.exceptionRegions) ? decoded.exceptionRegions : [];
   const validBoundary = (offset, allowEnd = false) => safeInteger(offset) && (offsets.has(offset) || (allowEnd && offset === endOffset));
   for (const region of regions) {
@@ -212,6 +216,8 @@ export function validateCilEffectFunction(decoded, context = {}) {
       || !validBoundary(region?.handlerOffset) || !validBoundary(handlerEnd, true)
       || region.endOffset <= region.startOffset || handlerEnd <= region.handlerOffset) {
       errors.push({ code:'cil-invalid-exception-region-boundary', regionId:region?.id ?? null });
+    } else if (region.startOffset < handlerEnd && region.handlerOffset < region.endOffset) {
+      errors.push({ code:'cil-invalid-exception-region-overlap', regionId:region?.id ?? null });
     }
     if (region?.filterOffset != null
       && (!validBoundary(region.filterOffset) || !safeInteger(region?.handlerOffset) || region.filterOffset >= region.handlerOffset)) {

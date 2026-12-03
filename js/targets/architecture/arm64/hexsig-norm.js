@@ -55,8 +55,14 @@ export function normalizeArm64Prologue(codeBytes, opts = {}) {
       const rd = w & 31;
       if (rd < 31) adrpRegMask = (adrpRegMask | (1 << rd)) >>> 0;
     } else if ((w & 0x7c000000) === 0x14000000) {
-      // B / BL: mask imm26[25:0]
+      // B / BL: mask imm26[25:0]; BL clobbers caller-saved x0..x18 and x30
       m = 0xfc000000;
+      if (((w & 0x80000000) >>> 0) !== 0) {
+        adrpRegMask = (adrpRegMask & ~0x4007ffff) >>> 0;
+      }
+    } else if (((w & 0xfffffc1f) >>> 0) === 0xd63f0000) {
+      // BLR Xn: indirect call clobbers caller-saved x0..x18 and x30
+      adrpRegMask = (adrpRegMask & ~0x4007ffff) >>> 0;
     } else if (((w & 0xff000010) >>> 0) === 0x54000000) {
       // B.cond: mask imm19[23:5]
       m = 0xff00001f;
@@ -69,23 +75,56 @@ export function normalizeArm64Prologue(codeBytes, opts = {}) {
     } else if ((w & 0x3b000000) === 0x18000000) {
       // LDR / LDRSW / PRFM (literal): mask imm19[23:5]
       m = 0xff00001f;
+      const isFp = (w & 0x04000000) !== 0;
+      const isPrfm = !isFp && ((w >>> 30) === 3);
+      if (!isFp && !isPrfm) {
+        const rt = w & 31;
+        if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+      }
     } else if ((w & 0x7f800000) === 0x11000000) {
-      // ADD (immediate): if Rn came from ADRP, mask page-offset imm12[21:10]
+      // ADD (immediate): if Rn came from ADRP, mask page-offset sh + imm12[22:10]
       const rn = (w >>> 5) & 31;
       const rd = w & 31;
       if (rn < 31 && ((adrpRegMask & (1 << rn)) !== 0)) {
-        m = 0xffc003ff;
+        m = 0xff8003ff;
       }
       if (rd < 31) adrpRegMask = (adrpRegMask & ~(1 << rd)) >>> 0;
     } else if ((w & 0x3b000000) === 0x39000000) {
-      // LDR/STR (unsigned imm): if Rn came from ADRP, mask page-offset imm12[21:10]
+      // LDR/LDRSW/STR (unsigned imm): if Rn came from ADRP, mask page-offset imm12[21:10]
       const rn = (w >>> 5) & 31;
       const rt = w & 31;
       if (rn < 31 && ((adrpRegMask & (1 << rn)) !== 0)) {
         m = 0xffc003ff;
       }
-      if (rt < 31 && ((w & 0x00400000) !== 0)) {
+      const opc = (w >>> 22) & 3;
+      const isFp = (w & 0x04000000) !== 0;
+      const isPrfm = !isFp && ((w >>> 30) === 3) && (opc === 2);
+      if (!isFp && !isPrfm && opc !== 0 && rt < 31) {
         adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+      }
+    } else if ((w & 0x3a000000) === 0x28000000) {
+      // LDP / STP / LDNP / STNP: only GPR loads overwrite Rt/Rt2; writeback updates Rn
+      const isFp = (w & 0x04000000) !== 0;
+      const isLoad = (w & 0x00400000) !== 0;
+      if (!isFp && isLoad) {
+        const rt = w & 31;
+        const rt2 = (w >>> 10) & 31;
+        if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+        if (rt2 < 31) adrpRegMask = (adrpRegMask & ~(1 << rt2)) >>> 0;
+      }
+      const wbMode = (w >>> 23) & 3;
+      if (wbMode === 1 || wbMode === 3) {
+        const rn = (w >>> 5) & 31;
+        if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
+      }
+    } else if ((w & 0x3b000000) === 0x38000000) {
+      // Unscaled / pre- / post-index / reg-offset LDR/STR: only GPR loads overwrite Rt
+      const opc = (w >>> 22) & 3;
+      const isFp = (w & 0x04000000) !== 0;
+      const isPrfm = !isFp && ((w >>> 30) === 3) && (opc === 2);
+      if (!isFp && !isPrfm && opc !== 0) {
+        const rt = w & 31;
+        if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
       }
     } else {
       const rd = w & 31;

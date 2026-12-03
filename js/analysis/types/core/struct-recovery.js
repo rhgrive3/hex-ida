@@ -59,6 +59,13 @@ function observationWeight(obs) {
   return 1;
 }
 
+function naturalAlignment(width, archPtrBytes = 8) {
+  if (width === 1 || width === 2 || width === 4 || width === 8 || width === 16) {
+    return Math.min(width, archPtrBytes);
+  }
+  return 1;
+}
+
 function alignUp(value, align) {
   if (align <= 1) return value;
   const rem = value % align;
@@ -130,7 +137,7 @@ function resolveBitfields(obsList, containerWidth) {
   for (const o of bfObs) {
     const lsb = o.bfLsb;
     const width = o.bfWidth;
-    if (lsb < 0 || width <= 0 || lsb + width > containerWidth * 8) {
+    if (!Number.isInteger(lsb) || !Number.isInteger(width) || lsb < 0 || width <= 0 || lsb + width > containerWidth * 8) {
       // Fail-Closed to scalar container on invalid bitfield bounds
       return null;
     }
@@ -191,9 +198,9 @@ function summarizeBucket(offset, width, obsList, archPtrBytes) {
       totalWeight += w;
       const cls = hintClass(o.typeHint);
       classWeights.set(cls, (classWeights.get(cls) || 0) + w);
+      if ((o.obsFlags & OBS_FLAGS.SIGNED_EV) || o.typeHint === OBS_TYPE_HINT.INT) signedVotes += 1;
+      if ((o.obsFlags & OBS_FLAGS.UNSIGNED_EV) || o.typeHint === OBS_TYPE_HINT.UINT) unsignedVotes += 1;
     }
-    if ((o.obsFlags & OBS_FLAGS.SIGNED_EV) || o.typeHint === OBS_TYPE_HINT.INT) signedVotes += 1;
-    if ((o.obsFlags & OBS_FLAGS.UNSIGNED_EV) || o.typeHint === OBS_TYPE_HINT.UINT) unsignedVotes += 1;
   }
 
   // Deterministic conflict resolution (§4.2):
@@ -215,7 +222,7 @@ function summarizeBucket(offset, width, obsList, archPtrBytes) {
     secondaryWeight >= 2 &&
     secondaryWeight / (primaryWeight + secondaryWeight) >= 0.25;
 
-  const bitfields = !isSameSlotUnion ? resolveBitfields(obsList, width) : null;
+  const bitfields = (!isSameSlotUnion && primaryClass === 'int') ? resolveBitfields(obsList, width) : null;
   const typeName = formatScalarType(primaryClass, width, signedVotes, unsignedVotes, archPtrBytes);
 
   // Confidence scoring (0..1 and 0..255)
@@ -246,7 +253,7 @@ function summarizeBucket(offset, width, obsList, archPtrBytes) {
       name: nameHint || `u_${offset.toString(16)}`,
       offset,
       size: width,
-      alignment: Math.min(width, archPtrBytes),
+      alignment: naturalAlignment(width, archPtrBytes),
       variants,
       bitfields: null,
       strideBytes: maxStride,
@@ -265,7 +272,7 @@ function summarizeBucket(offset, width, obsList, archPtrBytes) {
     typeClass: primaryClass,
     offset,
     size: width,
-    alignment: Math.min(width, archPtrBytes),
+    alignment: naturalAlignment(width, archPtrBytes),
     signed: signedVotes > unsignedVotes,
     signedVotes,
     unsignedVotes,
@@ -300,7 +307,7 @@ export function recoverStructLayout(observations, options = {}) {
 
   for (const raw of observations || []) {
     const obs = normalizeObservation(raw, offsetToTop);
-    if (obs.accessWidth <= 0) continue;
+    if (!Number.isInteger(obs.offset) || !Number.isInteger(obs.accessWidth) || obs.accessWidth <= 0) continue;
     if (isolateStackSlots && obs.baseKind === OBS_BASE_KIND.STACK_SLOT) {
       isolatedStack += 1;
       continue;
@@ -373,17 +380,29 @@ export function recoverStructLayout(observations, options = {}) {
       } else {
         // Build overlapping union group
         const variants = [];
+        const usedVariantNames = new Set();
+        const uniqueVariantName = (baseName) => {
+          let cand = baseName;
+          let idx = 1;
+          while (usedVariantNames.has(cand)) {
+            cand = `${baseName}_${idx}`;
+            idx += 1;
+          }
+          usedVariantNames.add(cand);
+          return cand;
+        };
         for (const member of cluster) {
           if (member.kind === 'union' && Array.isArray(member.variants)) {
             for (const v of member.variants) {
               variants.push({
                 ...v,
+                name: uniqueVariantName(v.name),
                 offset: member.offset - clusterStart + (v.offset || 0),
               });
             }
           } else {
             variants.push({
-              name: member.name,
+              name: uniqueVariantName(member.name),
               type: member.type,
               typeClass: member.typeClass,
               offset: member.offset - clusterStart,

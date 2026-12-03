@@ -16,10 +16,25 @@ const TOK_CALL = 0x5004;
 const TOK_RET = 0x5005;
 
 const MODRM_OPS = new Set([
+  0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0a, 0x0b,
+  0x20, 0x21, 0x22, 0x23, 0x28, 0x29, 0x2a, 0x2b,
+  0x30, 0x31, 0x32, 0x33, 0x38, 0x39, 0x3a, 0x3b,
+  0x63, 0x69, 0x6b,
+  0x80, 0x81, 0x83, 0x84, 0x85, 0x86, 0x87,
   0x88, 0x89, 0x8a, 0x8b, 0x8d,
-  0x81, 0x83, 0x85, 0x01, 0x03,
-  0x29, 0x2b, 0x31, 0x33, 0x39,
-  0x3b, 0xc1, 0xc7, 0xff,
+  0xc0, 0xc1, 0xc6, 0xc7,
+  0xd0, 0xd1, 0xd2, 0xd3,
+  0xf6, 0xf7, 0xfe, 0xff,
+]);
+
+const IMM8_NON_MODRM_OPS = new Set([
+  0x6a,
+  0x04, 0x0c, 0x14, 0x1c, 0x24, 0x2c, 0x34, 0x3c, 0xa8,
+]);
+
+const IMM32_NON_MODRM_OPS = new Set([
+  0x68,
+  0x05, 0x0d, 0x15, 0x1d, 0x25, 0x2d, 0x35, 0x3d, 0xa9,
 ]);
 
 function x64TwoByteHasModrm(op2) {
@@ -208,12 +223,41 @@ export function normalizeX8664Prologue(codeBytes, opts = {}) {
       continue;
     }
 
+    // Immediate-only non-ModRM instructions (PUSH imm, MOV r8 imm8, ALU AL/rAX imm, RET imm16)
+    if (IMM8_NON_MODRM_OPS.has(op) || (op >= 0xb0 && op <= 0xb7)) {
+      tokens.push(op === 0x6a ? TOK_STORE : (TOK_ARITH | op));
+      if (op === 0x6a) cMem++;
+      else cArith++;
+      pos = (p + 1 <= normLen) ? (p + 1) : normLen;
+      continue;
+    }
+    if (IMM32_NON_MODRM_OPS.has(op)) {
+      const ilen = has66 ? 2 : 4;
+      tokens.push(op === 0x68 ? TOK_STORE : (TOK_ARITH | op));
+      if (op === 0x68) cMem++;
+      else cArith++;
+      pos = (p + ilen <= normLen) ? (p + ilen) : normLen;
+      continue;
+    }
+    if (op === 0xc2) {
+      tokens.push(TOK_RET);
+      cBrCall++;
+      pos = (p + 2 <= normLen) ? (p + 2) : normLen;
+      continue;
+    }
+
     // Common ModRM instructions
     if (MODRM_OPS.has(op) && p < normLen) {
+      const modrm = bytes[p];
       p = consumeX64Modrm(p);
-      if (op === 0x83 || op === 0xc1) {
+      if (op === 0x80 || op === 0x83 || op === 0xc0 || op === 0xc1 || op === 0xc6 || op === 0x6b) {
         p = (p + 1 <= normLen) ? (p + 1) : normLen;
-      } else if (op === 0x81 || op === 0xc7) {
+      } else if (op === 0x81 || op === 0xc7 || op === 0x69) {
+        const ilen = has66 ? 2 : 4;
+        p = (p + ilen <= normLen) ? (p + ilen) : normLen;
+      } else if (op === 0xf6 && (((modrm >>> 3) & 7) <= 1)) {
+        p = (p + 1 <= normLen) ? (p + 1) : normLen;
+      } else if (op === 0xf7 && (((modrm >>> 3) & 7) <= 1)) {
         const ilen = has66 ? 2 : 4;
         p = (p + ilen <= normLen) ? (p + ilen) : normLen;
       }

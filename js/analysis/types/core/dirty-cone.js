@@ -63,12 +63,22 @@ export class DirtyConeIndex {
     removeFromSetMap(this.structRefs, structId, funcId);
   }
 
+  _globalKey(globalVa) {
+    if (typeof globalVa === 'bigint') return `0x${globalVa.toString(16)}`;
+    if (typeof globalVa === 'number' && Number.isFinite(globalVa)) return `0x${BigInt(Math.trunc(globalVa)).toString(16)}`;
+    if (typeof globalVa === 'string') {
+      const trimmed = globalVa.trim();
+      try { return `0x${BigInt(trimmed).toString(16)}`; } catch { return trimmed; }
+    }
+    return String(globalVa);
+  }
+
   addGlobalRef(globalVa, funcId) {
-    addToSetMap(this.globalRefs, String(globalVa), funcId);
+    addToSetMap(this.globalRefs, this._globalKey(globalVa), funcId);
   }
 
   removeGlobalRef(globalVa, funcId) {
-    removeFromSetMap(this.globalRefs, String(globalVa), funcId);
+    removeFromSetMap(this.globalRefs, this._globalKey(globalVa), funcId);
   }
 
   setPolymorphic(funcId, isPoly = true) {
@@ -93,7 +103,14 @@ export class DirtyConeIndex {
       const fStart = BigInt(fn.startVa ?? fn.start_va ?? 0);
       const fEnd = BigInt(fn.endVa ?? fn.end_va ?? fStart);
       if (fStart < end && fEnd > start) {
-        affected.push(fn.funcId ?? fn.id ?? fStart);
+        const funcId = fn.funcId ?? fn.id ?? fStart;
+        affected.push(funcId);
+        for (const callee of [...(this.calleesOf.get(funcId) || [])]) {
+          this.removeCallEdge(funcId, callee);
+        }
+        for (const caller of [...(this.callersOf.get(funcId) || [])]) {
+          this.removeCallEdge(caller, funcId);
+        }
       }
     }
     return affected;
@@ -112,7 +129,7 @@ export class DirtyConeIndex {
       return [...(this.structRefs.get(seed.structId) || [])];
     }
     if (seed.kind === 'global' && seed.va !== undefined) {
-      return [...(this.globalRefs.get(String(seed.va)) || [])];
+      return [...(this.globalRefs.get(this._globalKey(seed.va)) || [])];
     }
     if (seed.kind === 'multi' && Array.isArray(seed.seeds)) {
       for (const s of seed.seeds) {
@@ -146,6 +163,7 @@ export class DirtyConeIndex {
     const visited = new Map(); // funcId -> { depth, dir: 'seed'|'upstream'|'downstream' }
     const ordered = [];
     const blockedByPolymorphic = [];
+    const blockedPolySet = new Set();
     let truncated = false;
 
     const upQueue = [];
@@ -174,7 +192,10 @@ export class DirtyConeIndex {
       for (const nxt of neighbors) {
         if (visited.has(nxt)) continue;
         if (stopAtPolymorphic && this.polymorphicFuncs.has(nxt)) {
-          blockedByPolymorphic.push(nxt);
+          if (!blockedPolySet.has(nxt)) {
+            blockedPolySet.add(nxt);
+            blockedByPolymorphic.push(nxt);
+          }
           continue;
         }
         if (ordered.length >= maxNodes) {

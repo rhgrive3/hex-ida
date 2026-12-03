@@ -96,14 +96,102 @@ function parseSwiftParams(paramListStr) {
   return params;
 }
 
+const MAX_SWIFT_SCAN_DEPTH = 64;
+
+function stripSwiftComments(text) {
+  let out = '';
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    // Multiline string literal """..."""
+    if (ch === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
+      out += '"""';
+      i += 3;
+      while (i < n) {
+        if (text[i] === '\\' && i + 1 < n) {
+          out += text[i] + text[i + 1];
+          i += 2;
+          continue;
+        }
+        if (text[i] === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
+          out += '"""';
+          i += 3;
+          break;
+        }
+        out += text[i++];
+      }
+      continue;
+    }
+    // Single-line string literal "..."
+    if (ch === '"') {
+      out += ch;
+      i++;
+      while (i < n) {
+        const c = text[i];
+        out += c;
+        i++;
+        if (c === '\\' && i < n) {
+          out += text[i++];
+        } else if (c === '"' || c === '\n') {
+          break;
+        }
+      }
+      continue;
+    }
+    // Line comment //
+    if (ch === '/' && text[i + 1] === '/') {
+      i += 2;
+      while (i < n && text[i] !== '\n') i++;
+      continue;
+    }
+    // Block comment /* ... */ (supports Swift nesting)
+    if (ch === '/' && text[i + 1] === '*') {
+      i += 2;
+      let depth = 1;
+      while (i < n && depth > 0) {
+        if (text[i] === '/' && text[i + 1] === '*') {
+          depth++;
+          i += 2;
+        } else if (text[i] === '*' && text[i + 1] === '/') {
+          depth--;
+          i += 2;
+        } else {
+          if (text[i] === '\n') out += '\n';
+          i++;
+        }
+      }
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 function findMatchingBrace(text, openIdx) {
   let depth = 0;
   let inStr = false;
+  let inTriple = false;
   for (let i = openIdx; i < text.length; i++) {
     const ch = text[i];
+    if (inTriple) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
+        inTriple = false;
+        i += 2;
+      }
+      continue;
+    }
     if (inStr) {
       if (ch === '\\') { i++; continue; }
       if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
+      inTriple = true;
+      i += 2;
       continue;
     }
     if (ch === '"') { inStr = true; continue; }
@@ -114,6 +202,22 @@ function findMatchingBrace(text, openIdx) {
     }
   }
   return text.length - 1;
+}
+
+function deriveObjcSelector(rawFnName, params) {
+  if (!params || params.length === 0) return rawFnName;
+  let sel = rawFnName;
+  const first = params[0];
+  if (!first.label || first.label === '_') {
+    sel += ':';
+  } else {
+    sel += `With${first.label[0].toUpperCase()}${first.label.slice(1)}:`;
+  }
+  for (let k = 1; k < params.length; k++) {
+    const lbl = params[k].label;
+    sel += (!lbl || lbl === '_') ? ':' : `${lbl}:`;
+  }
+  return sel;
 }
 
 /**
@@ -137,10 +241,8 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
     if (verM) compilerVersion = verM[1].trim();
   }
 
-  // Strip comments while keeping newlines
-  const noComments = text
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/\/\/[^\n]*/g, '');
+  // Strip comments while preserving string literals and newlines (HEX-748)
+  const noComments = stripSwiftComments(text);
 
   const types = []; // { kind, name, moduleName, conformances, fields, methods }
   const functions = []; // top-level + member funcs
@@ -151,8 +253,9 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
     imports.push(m[1]);
   }
 
-  // Recursive block scanner: scans top-level or inside a type body
-  function scanBlock(blockText, enclosingType = null) {
+  // Recursive block scanner: scans top-level or inside a type body (depth-capped for HEX-750)
+  function scanBlock(blockText, enclosingType = null, depth = 0) {
+    if (depth >= MAX_SWIFT_SCAN_DEPTH) return;
     let i = 0;
     const len = blockText.length;
 
@@ -169,10 +272,19 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
         while (i < len && /[A-Za-z0-9_.]/.test(blockText[i])) i++;
         if (blockText[i] === '(') {
           let pd = 1;
+          let inAttrStr = false;
           i++;
           while (i < len && pd > 0) {
-            if (blockText[i] === '(') pd++;
-            else if (blockText[i] === ')') pd--;
+            const ac = blockText[i];
+            if (inAttrStr) {
+              if (ac === '\\') { i += 2; continue; }
+              if (ac === '"') inAttrStr = false;
+              i++;
+              continue;
+            }
+            if (ac === '"') inAttrStr = true;
+            else if (ac === '(') pd++;
+            else if (ac === ')') pd--;
             i++;
           }
         }
@@ -184,8 +296,24 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
       const lineStart = i;
       let parenDepth = 0;
       let angleDepth = 0;
+      let inHdrStr = false;
       while (i < len) {
         const ch = blockText[i];
+        if (inHdrStr) {
+          if (ch === '\\') { i += 2; continue; }
+          if (ch === '"') inHdrStr = false;
+          i++;
+          continue;
+        }
+        if (ch === '"') { inHdrStr = true; i++; continue; }
+        // Skip return arrow `->` so `>` does not affect angleDepth
+        if (ch === '-' && blockText[i + 1] === '>') { i += 2; continue; }
+        // Operator function name after `func ` (e.g. `func <<`, `func <=`, `func >`)
+        if (parenDepth === 0 && angleDepth === 0 && /[+\-*/%=!<>&|^~?.]/.test(ch) &&
+            /(?:^|\s)func\s+$/.test(blockText.slice(lineStart, i))) {
+          while (i < len && /[+\-*/%=!<>&|^~?.]/.test(blockText[i])) i++;
+          continue;
+        }
         if (ch === '(') parenDepth++;
         else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
         else if (ch === '<') angleDepth++;
@@ -244,7 +372,7 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
           types.push(typeObj);
         }
         if (hasBody) {
-          scanBlock(bodyText, typeObj);
+          scanBlock(bodyText, typeObj, depth + 1);
         }
         continue;
       }
@@ -270,36 +398,61 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
         }
       }
 
-      // Function or init declaration (skip body)
-      const funcM = /^(?:(?:public|open|static|class|final|override|mutating|nonmutating|convenience|required|nonisolated)\s+)*(func\s+([A-Za-z0-9_`]+)|init\??)(?:<[^>]*>)?\s*\(([\s\S]*?)\)\s*(?:async\s+)?(?:throws\s+)?(?:->\s*(.+))?$/.exec(header);
-      if (funcM) {
-        const isInit = funcM[1].startsWith('init');
-        const rawFnName = isInit ? 'init' : funcM[2].replace(/`/g, '');
-        const isStatic = /\b(?:static|class)\b/.test(header);
-        const params = parseSwiftParams(funcM[3] || '');
-        const returnType = isInit
-          ? (enclosingType ? enclosingType.name : 'Void')
-          : (funcM[4] ? funcM[4].replace(/\s+where\s+.*$/, '').trim() : 'Void');
-        const labels = params.map((p) => `${p.label}:`).join('');
-        const qualifiedKey = enclosingType
-          ? `${moduleName || 'Swift'}.${enclosingType.name}.${rawFnName}(${labels})`
-          : `${moduleName || 'Swift'}.${rawFnName}(${labels})`;
+      // Function or init declaration (skip body; balanced param parens + rethrows for HEX-749)
+      const funcHeadM = /^(?:(?:public|open|static|class|final|override|mutating|nonmutating|convenience|required|nonisolated|prefix|postfix|infix)\s+)*(func\s+([A-Za-z0-9_`]+|[+\-*/%=!<>&|^~?.]+)|init\??)(?:<[^>]*>)?\s*\(/.exec(header);
+      if (funcHeadM) {
+        const openParenIdx = funcHeadM[0].length - 1;
+        let pd = 0;
+        let closeParenIdx = -1;
+        let inPStr = false;
+        for (let pi = openParenIdx; pi < header.length; pi++) {
+          const pc = header[pi];
+          if (inPStr) {
+            if (pc === '\\') { pi++; continue; }
+            if (pc === '"') inPStr = false;
+            continue;
+          }
+          if (pc === '"') { inPStr = true; continue; }
+          if (pc === '(') pd++;
+          else if (pc === ')') {
+            pd--;
+            if (pd === 0) { closeParenIdx = pi; break; }
+          }
+        }
+        if (closeParenIdx !== -1) {
+          const paramSlice = header.slice(openParenIdx + 1, closeParenIdx);
+          const tail = header.slice(closeParenIdx + 1).trim();
+          const tailM = /^(?:async\s+)?(?:(?:re)?throws(?:\s*\([^)]*\))?\s*)?(?:->\s*(.+?))?(?:\s+where\s+.*)?$/.exec(tail);
+          if (tailM) {
+            const isInit = funcHeadM[1].startsWith('init');
+            const rawFnName = isInit ? 'init' : funcHeadM[2].replace(/`/g, '');
+            const isStatic = /\b(?:static|class)\b/.test(header);
+            const params = parseSwiftParams(paramSlice);
+            const returnType = isInit
+              ? (enclosingType ? enclosingType.name : 'Void')
+              : (tailM[1] ? tailM[1].replace(/\s+where\s+.*$/, '').trim() : 'Void');
+            const labels = params.map((p) => `${p.label}:`).join('');
+            const qualifiedKey = enclosingType
+              ? `${moduleName || 'Swift'}.${enclosingType.name}.${rawFnName}(${labels})`
+              : `${moduleName || 'Swift'}.${rawFnName}(${labels})`;
 
-        const fnRecord = {
-          name: rawFnName,
-          qualifiedKey,
-          enclosingType: enclosingType ? enclosingType.name : null,
-          isStatic,
-          isInit,
-          params,
-          returnType,
-          cdeclName,
-          hasObjc,
-          objcSelector: objcSelector || (hasObjc ? `${rawFnName}${labels ? ':' : ''}` : null),
-          callConv: cdeclName ? CALL_CONV.AAPCS64 : CALL_CONV.SWIFTCALL,
-        };
-        functions.push(fnRecord);
-        if (enclosingType) enclosingType.methods.push(fnRecord);
+            const fnRecord = {
+              name: rawFnName,
+              qualifiedKey,
+              enclosingType: enclosingType ? enclosingType.name : null,
+              isStatic,
+              isInit,
+              params,
+              returnType,
+              cdeclName,
+              hasObjc,
+              objcSelector: objcSelector || (hasObjc ? deriveObjcSelector(rawFnName, params) : null),
+              callConv: cdeclName ? CALL_CONV.AAPCS64 : CALL_CONV.SWIFTCALL,
+            };
+            functions.push(fnRecord);
+            if (enclosingType) enclosingType.methods.push(fnRecord);
+          }
+        }
       }
     }
   }

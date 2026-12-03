@@ -13,7 +13,7 @@ export function isMappedRegion(region) {
   if (!region || typeof region !== 'object') return false;
   if (region.zerofill === true) return true;
   // Formats that do not report `read` (e.g. Mach-O sections) are mapped.
-  if (region.read === undefined && region.write === undefined) return true;
+  if (region.read === undefined && region.write === undefined && region.exec === undefined) return true;
   return region.read === true || region.write === true || region.exec === true;
 }
 

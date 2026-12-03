@@ -121,12 +121,13 @@ export function normalizeSymbolForTil(rawName, lookupFlags = LOOKUP_FLAG.DEFAULT
   const candidates = [];
   candidates.push(clean);
 
-  const rawOnly = (lookupFlags & LOOKUP_FLAG.RAW_ONLY) !== 0 && (lookupFlags & (LOOKUP_FLAG.ALLOW_STRIP1 | LOOKUP_FLAG.ALLOW_STRIP_ALL)) === 0;
+  const effFlags = lookupFlags === 0 ? LOOKUP_FLAG.DEFAULT : lookupFlags;
+  const rawOnly = (effFlags & LOOKUP_FLAG.RAW_ONLY) !== 0;
   if (!rawOnly) {
-    if ((lookupFlags & LOOKUP_FLAG.ALLOW_STRIP1) !== 0 && clean.startsWith('_')) {
+    if ((effFlags & LOOKUP_FLAG.ALLOW_STRIP1) !== 0 && clean.startsWith('_')) {
       candidates.push(clean.slice(1));
     }
-    if ((lookupFlags & LOOKUP_FLAG.ALLOW_STRIP_ALL) !== 0 && clean.startsWith('_')) {
+    if ((effFlags & LOOKUP_FLAG.ALLOW_STRIP_ALL) !== 0 && clean.startsWith('_')) {
       const strippedAll = clean.replace(/^_+/, '');
       if (strippedAll) candidates.push(strippedAll);
     }

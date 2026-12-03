@@ -12,6 +12,7 @@ import {
   TIL_PRIM,
   TIL_NS,
   HEX_KIND,
+  HEX_SCALAR_AUX,
   TYPE_QUAL,
   CALL_CONV,
   SIG_FLAG,
@@ -119,27 +120,55 @@ export function assertNoZipSymlinks(bytes) {
 const SIMPLE_TYPE_MAP = new Map([
   ['void', TIL_PRIM.VOID],
   ['bool', TIL_PRIM.BOOL],
+  ['_Bool', TIL_PRIM.BOOL],
+  ['BOOL', TIL_PRIM.BOOL],
   ['char', TIL_PRIM.I8],
+  ['signed char', TIL_PRIM.I8],
+  ['unsigned char', TIL_PRIM.U8],
   ['int8_t', TIL_PRIM.I8],
   ['uint8_t', TIL_PRIM.U8],
+  ['short', TIL_PRIM.I16],
+  ['short int', TIL_PRIM.I16],
+  ['signed short', TIL_PRIM.I16],
+  ['signed short int', TIL_PRIM.I16],
+  ['unsigned short', TIL_PRIM.U16],
+  ['unsigned short int', TIL_PRIM.U16],
   ['int16_t', TIL_PRIM.I16],
   ['uint16_t', TIL_PRIM.U16],
   ['int', TIL_PRIM.I32],
+  ['signed', TIL_PRIM.I32],
+  ['signed int', TIL_PRIM.I32],
   ['int32_t', TIL_PRIM.I32],
   ['uint32_t', TIL_PRIM.U32],
+  ['unsigned', TIL_PRIM.U32],
   ['unsigned int', TIL_PRIM.U32],
   ['long', TIL_PRIM.I64],
+  ['long int', TIL_PRIM.I64],
+  ['signed long', TIL_PRIM.I64],
+  ['signed long int', TIL_PRIM.I64],
+  ['unsigned long', TIL_PRIM.U64],
+  ['unsigned long int', TIL_PRIM.U64],
+  ['long long', TIL_PRIM.I64],
+  ['long long int', TIL_PRIM.I64],
+  ['signed long long', TIL_PRIM.I64],
+  ['signed long long int', TIL_PRIM.I64],
+  ['unsigned long long', TIL_PRIM.U64],
+  ['unsigned long long int', TIL_PRIM.U64],
   ['int64_t', TIL_PRIM.I64],
   ['uint64_t', TIL_PRIM.U64],
   ['size_t', TIL_PRIM.U64],
   ['ssize_t', TIL_PRIM.I64],
+  ['uintptr_t', TIL_PRIM.U64],
+  ['intptr_t', TIL_PRIM.I64],
+  ['ptrdiff_t', TIL_PRIM.I64],
   ['float', TIL_PRIM.F32],
   ['double', TIL_PRIM.F64],
+  ['long double', TIL_PRIM.F64],
   ['id', TIL_PRIM.OBJC_ID],
   ['SEL', TIL_PRIM.OBJC_SEL],
 ]);
 
-function parseTypeStringToHex(typeStr, typeNameToTid) {
+function parseTypeStringToHex(typeStr, typeNameToTid, typeNameToMeta = null) {
   if (typeof typeStr === 'number') return typeStr >>> 0;
   let s = String(typeStr || 'void').trim();
   let isConst = false;
@@ -156,12 +185,16 @@ function parseTypeStringToHex(typeStr, typeNameToTid) {
     isConst = true;
     s = s.slice(6).trim();
   }
+  const explicitEnum = /^enum\s+/.test(s);
   s = s.replace(/^(?:struct|union|enum)\s+/, '').trim();
   if (SIMPLE_TYPE_MAP.has(s)) {
     return makeHexTypeId({ baseTilId: SIMPLE_TYPE_MAP.get(s), ptrDepth, isConst });
   }
   if (typeNameToTid.has(s)) {
-    return makeHexTypeId({ baseTilId: typeNameToTid.get(s), ptrDepth, isConst, kindTag: HEX_KIND.STRUCT });
+    const meta = typeNameToMeta ? typeNameToMeta.get(s) : null;
+    const kindTag = meta ? meta.kind : (explicitEnum ? HEX_KIND.SCALAR : HEX_KIND.STRUCT);
+    const auxMeta = meta?.auxMeta ?? 0;
+    return makeHexTypeId({ baseTilId: typeNameToTid.get(s), ptrDepth, isConst, kindTag, auxMeta });
   }
   return makeHexTypeId({ baseTilId: TIL_PRIM.VOID, ptrDepth, isConst });
 }
@@ -170,6 +203,7 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
   const doc = typeof jsonInput === 'string' ? JSON.parse(jsonInput) : jsonInput;
   let nextTid = baseTid;
   const typeNameToTid = new Map();
+  const typeNameToMeta = new Map();
   const types = [];
   const structLayouts = [];
   const enums = [];
@@ -178,11 +212,13 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
     if (!s || !s.name) continue;
     const tid = nextTid++;
     typeNameToTid.set(s.name, tid);
+    typeNameToMeta.set(s.name, { kind: HEX_KIND.STRUCT, auxMeta: 0 });
     types.push({
       tid,
       name: s.name,
       kind: HEX_KIND.STRUCT,
-      bits: Math.min(255, (s.size || 0) * 8),
+      bits: (s.size || 0) * 8,
+      byteSize: s.size || 0,
       qualifiers: 0,
       pointeeTid: 0,
     });
@@ -192,6 +228,8 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
     if (!e || !e.name) continue;
     const tid = nextTid++;
     typeNameToTid.set(e.name, tid);
+    const auxMeta = e.isBitmask ? HEX_SCALAR_AUX.BITMASK : HEX_SCALAR_AUX.ENUM;
+    typeNameToMeta.set(e.name, { kind: HEX_KIND.SCALAR, auxMeta });
     types.push({
       tid,
       name: e.name,
@@ -206,7 +244,7 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
       isBitmask: Boolean(e.isBitmask),
       items: (e.items || e.values || []).map((it) => ({
         name: it.name,
-        value: Number(it.value ?? 0),
+        value: typeof it.value === 'bigint' ? it.value : Number(it.value ?? 0),
       })),
     });
   }
@@ -214,12 +252,14 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
   for (const td of (doc.typedefs || [])) {
     if (!td || !td.name || typeNameToTid.has(td.name)) continue;
     const tid = nextTid++;
-    const targetHex = parseTypeStringToHex(td.target || td.type || 'void', typeNameToTid);
+    const targetHex = parseTypeStringToHex(td.target || td.type || 'void', typeNameToTid, typeNameToMeta);
+    const tdKind = (targetHex >>> 21) & 0x07;
     typeNameToTid.set(td.name, tid);
+    typeNameToMeta.set(td.name, { kind: tdKind, auxMeta: 0 });
     types.push({
       tid,
       name: td.name,
-      kind: (targetHex >>> 21) & 0x07,
+      kind: tdKind,
       bits: 64,
       qualifiers: 0,
       pointeeTid: targetHex & 0xFFFF,
@@ -236,7 +276,7 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
       members: s.members.map((m) => ({
         offset: m.offset || 0,
         name: m.name || '',
-        hexType: parseTypeStringToHex(m.type || 'uint8_t', typeNameToTid),
+        hexType: parseTypeStringToHex(m.type || 'uint8_t', typeNameToTid, typeNameToMeta),
         size: m.size || 0,
         bfLsb: m.bfLsb || 0,
         bfWidth: m.bfWidth || 0,
@@ -246,9 +286,9 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
 
   const functions = (doc.functions || []).filter((f) => f && f.name).map((f) => ({
     name: f.name,
-    retHexType: parseTypeStringToHex(f.retHexType ?? f.returnType ?? 'void', typeNameToTid),
+    retHexType: parseTypeStringToHex(f.retHexType ?? f.returnType ?? 'void', typeNameToTid, typeNameToMeta),
     paramHexTypes: (f.paramHexTypes || f.params || []).map((p) =>
-      parseTypeStringToHex(p && typeof p === 'object' ? p.type : p, typeNameToTid)
+      parseTypeStringToHex(p && typeof p === 'object' ? p.type : p, typeNameToTid, typeNameToMeta)
     ),
     flags: (f.isVariadic ? SIG_FLAG.VARIADIC : 0) | (f.flags || 0),
     fmtArgIdx: f.fmtArgIdx !== undefined ? f.fmtArgIdx : 0xFF,
@@ -399,7 +439,7 @@ export async function extractSdkZipFiles(zipBytes, {
 // ---------------------------------------------------------------------------
 function isPackLocalTid(tid) {
   const t = tid & 0xFFFF;
-  return t >= TIL_NS.PACK_MIN && t <= TIL_NS.PACK_MAX;
+  return t >= TIL_NS.PACK_MIN && t < 0xFFFF;
 }
 
 function buildRebasedChunk({
@@ -637,6 +677,9 @@ export async function compileSdkBatch(inputs, {
     const tidMap = new Map();
     const unitTypes = irUnit.types || [];
     for (const t of unitTypes) {
+      if (nextLocalTid >= 0xFFFF) {
+        throw new Error(`SDK batch exceeds maximum addressable pre-chunk type IDs (${0xFFFF - TIL_NS.PACK_MIN})`);
+      }
       const newTid = nextLocalTid++;
       tidMap.set(t.tid, newTid);
     }

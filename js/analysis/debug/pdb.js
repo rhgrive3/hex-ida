@@ -892,6 +892,9 @@ function createTypeRenderContext({
 
 function renderTypeIndex(index, types, depth, context) {
   if (!context.admitWork()) return unknownTypeDescriptor();
+  if (!Number.isSafeInteger(index) || index < 0 || index > 0xffffffff) {
+    return unknownTypeDescriptor();
+  }
   if (!Number.isSafeInteger(depth) || depth < 0 || depth > context.maxDepth) {
     context.addReason(TYPE_RENDER_DEPTH_REASON);
     return unknownTypeDescriptor();
@@ -959,6 +962,7 @@ function renderTypeIndex(index, types, depth, context) {
       const attrs = typeof record.attributes === 'number' ? record.attributes : 0;
       const sizeBytes = (attrs >> 13) & 0x3f;
       const pointerKind = attrs & 0x1f;
+      const pointerMode = (attrs >> 5) & 0x07;
       let widthBits = sizeBytes > 0 ? sizeBytes * 8 : null;
       if (widthBits == null) {
         if (pointerKind === 0x0a || pointerKind === 0x0b) widthBits = 32;
@@ -968,15 +972,24 @@ function renderTypeIndex(index, types, depth, context) {
         ((pointerKind === 0x0a || pointerKind === 0x0b) && sizeBytes !== 4) ||
         (pointerKind === 0x0c && sizeBytes !== 8)
       );
+      const unsupportedMode = pointerMode !== 0 && pointerMode !== 1 && pointerMode !== 4;
       const isMalformed = widthBits == null || widthBits === 0 || isContradictory;
-      const name = context.admitName([target.name, ' *']);
+      const sigil = pointerMode === 1 ? '&' : (pointerMode === 4 ? '&&' : ' *');
+      const qualifiers = [];
+      if (attrs & 0x0400) qualifiers.push('const');
+      if (attrs & 0x0200) qualifiers.push('volatile');
+      if (attrs & 0x0800) qualifiers.push('unaligned');
+      if (attrs & 0x1000) qualifiers.push('restrict');
+      const nameParts = [target.name, sigil];
+      if (qualifiers.length > 0) nameParts.push(' ', qualifiers.join(' '));
+      const name = context.admitName(nameParts);
       return finish(name == null
         ? unknownTypeDescriptor()
         : {
           name,
           widthBits: isMalformed ? null : widthBits,
           class: 'pointer',
-          complete: !isMalformed && target.complete,
+          complete: !isMalformed && !unsupportedMode && target.complete,
         });
     }
     if (record.kind === 'modifier') {

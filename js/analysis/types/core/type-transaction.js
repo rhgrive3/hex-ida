@@ -54,7 +54,9 @@ export function deepClone(val, seen = new WeakMap()) {
   }
 
   const proto = Object.getPrototypeOf(val);
-  const out = proto === null ? Object.create(null) : {};
+  const out = proto === null
+    ? Object.create(null)
+    : (proto === Object.prototype ? {} : Object.create(proto));
   seen.set(val, out);
   for (const key of Object.keys(val)) {
     if (FORBIDDEN_KEYS.has(key)) continue;
@@ -310,13 +312,13 @@ export class TypeTransactionManager {
     if (this.undoStack.length === 0) {
       return { ok: false, reason: 'empty_undo_stack', revision: this.revision, invalidated: [] };
     }
-    // Peek first; only mutate stacks/totalBytes/revision after all hooks & snapshot restore succeed
+    // Peek first; perform fallible invalidation BEFORE mutating state, stacks, or revision
     const tx = this.undoStack[this.undoStack.length - 1];
+    const dirtyCone = this._computeInvalidation(tx.dirtySeeds, options);
     if (this.onAbortInflight) {
       this.onAbortInflight('undo-redo');
     }
     this._loadSnapshot(tx.beforeSnapshot);
-    const dirtyCone = this._computeInvalidation(tx.dirtySeeds, options);
 
     this.undoStack.pop();
     this.totalBytes = Math.max(0, this.totalBytes - (tx.approxBytes || 0));
@@ -340,13 +342,13 @@ export class TypeTransactionManager {
     if (this.redoStack.length === 0) {
       return { ok: false, reason: 'empty_redo_stack', revision: this.revision, invalidated: [] };
     }
-    // Peek first; only mutate stacks/totalBytes/revision after all hooks & snapshot restore succeed
+    // Peek first; perform fallible invalidation BEFORE mutating state, stacks, or revision
     const tx = this.redoStack[this.redoStack.length - 1];
+    const dirtyCone = this._computeInvalidation(tx.dirtySeeds, options);
     if (this.onAbortInflight) {
       this.onAbortInflight('undo-redo');
     }
     this._loadSnapshot(tx.afterSnapshot);
-    const dirtyCone = this._computeInvalidation(tx.dirtySeeds, options);
 
     this.redoStack.pop();
     this.undoStack.push(tx);
