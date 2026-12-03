@@ -121,13 +121,7 @@
     {
       "path": "tests/ci/circleci-checkout.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-2",
-        "expires": "2026-12-17",
-        "firstError": "not ok: checkout transport mapping is exact and narrowly scoped to this public repository -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/ci/circleci-impact.test.mjs",
@@ -761,13 +755,7 @@
     {
       "path": "tests/semantic-v2/integration-userscript-sync.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-2",
-        "expires": "2026-12-17",
-        "firstError": "Phase 3 userscript:test and generated template sync policy: PASS"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/stage2/local-sandbox-pause.test.mjs",

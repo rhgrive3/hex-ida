@@ -137,13 +137,7 @@
     {
       "path": "tests/phase4/issue-4100-vendor-prefix-kind.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-3",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: expected vendor hit for MABanner"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase7/analysis-query-callers-pagination-6127.test.mjs",

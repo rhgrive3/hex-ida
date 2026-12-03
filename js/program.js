@@ -580,7 +580,7 @@ export class ProgramIndex {
     const sourceCapped = wantsAnyCandidate || wantsIndirectResolved ? (this.callsCapped || this.refsCapped) : this.callsCapped;
     const sourceLabel = wantsAnyCandidate ? 'call-graph' : 'calls';
 
-    if (targetAddr == null || limit <= 0 || includeSet.size === 0) {
+    if (targetAddr == null || includeSet.size === 0) {
       return completeness([], sourceCapped, sourceLabel, false, this.queryIncompleteReason, false);
     }
 
