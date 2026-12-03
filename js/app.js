@@ -2760,6 +2760,7 @@ export class App {
     if (this.v6?.typeTx?.redoStack) {
       this.v6.typeTx.redoStack.length = 0;
     }
+    this.v6?.typeEditController?.notifyHistoryChanged?.();
     this._notifyUndoStateChanged();
     return true;
   }
@@ -2850,13 +2851,52 @@ export class App {
     return false;
   }
 
+  canUndoEdit() {
+    return Boolean(this._undoStack.length || this.v6?.typeTx?.canUndo?.());
+  }
+
+  canRedoEdit() {
+    return Boolean(this._redoStack.length || this.v6?.typeTx?.canRedo?.());
+  }
+
+  _shouldUseTypeUndo() {
+    const canTypeUndo = Boolean(this.v6?.typeTx?.canUndo?.() && typeof this.v6?.undoTypeEdit === 'function');
+    if (!canTypeUndo) return false;
+    const appUndoTop = this._undoStack[this._undoStack.length - 1];
+    if (!appUndoTop) return true;
+    const typeUndoTop = this.v6.typeTx.undoStack?.[this.v6.typeTx.undoStack.length - 1];
+    return (typeUndoTop?._seq ?? 0) >= (appUndoTop?._seq ?? 0);
+  }
+
+  _shouldUseTypeRedo() {
+    const canTypeRedo = Boolean(this.v6?.typeTx?.canRedo?.() && typeof this.v6?.redoTypeEdit === 'function');
+    if (!canTypeRedo) return false;
+    const appRedoTop = this._redoStack[this._redoStack.length - 1];
+    if (!appRedoTop) return true;
+    const typeRedoTop = this.v6.typeTx.redoStack?.[this.v6.typeTx.redoStack.length - 1];
+    if (typeRedoTop?._seq != null && appRedoTop?._seq != null) {
+      return typeRedoTop._seq <= appRedoTop._seq;
+    }
+    return false;
+  }
+
   clearUndoHistory() {
     this._undoStack.length = 0;
     this._redoStack.length = 0;
+    this.v6?.typeTx?.clear?.();
+    this.v6?.typeEditController?.reset?.();
     this._notifyUndoStateChanged();
   }
 
   undoEdit() {
+    if (!this._applyingTypeTx && this._shouldUseTypeUndo()) {
+      this._applyingTypeTx = true;
+      try {
+        return Boolean(this.v6.undoTypeEdit()?.ok);
+      } finally {
+        this._applyingTypeTx = false;
+      }
+    }
     if (!this._undoStack.length) return false;
     const entry = this._undoStack.pop();
     this._applyingUndo = true;
@@ -2876,6 +2916,14 @@ export class App {
   }
 
   redoEdit() {
+    if (!this._applyingTypeTx && this._shouldUseTypeRedo()) {
+      this._applyingTypeTx = true;
+      try {
+        return Boolean(this.v6.redoTypeEdit()?.ok);
+      } finally {
+        this._applyingTypeTx = false;
+      }
+    }
     if (!this._redoStack.length) return false;
     const entry = this._redoStack.pop();
     this._applyingUndo = true;

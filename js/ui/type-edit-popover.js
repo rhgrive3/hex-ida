@@ -390,6 +390,7 @@ export function createTypeEditPopoverController(options = {}) {
   const onCommit = typeof options.onCommit === 'function' ? options.onCommit : null;
   const onUndo = typeof options.onUndo === 'function' ? options.onUndo : null;
   const onRedo = typeof options.onRedo === 'function' ? options.onRedo : null;
+  const history = options.history && typeof options.history === 'object' ? options.history : null;
   const onDirtyConeAbort = typeof options.onDirtyConeAbort === 'function' ? options.onDirtyConeAbort : null;
 
   let state = {
@@ -439,10 +440,10 @@ export function createTypeEditPopoverController(options = {}) {
         errors: Object.freeze([...(state.validation.errors ?? [])]),
       }),
       diffPreview: state.diffPreview ? Object.freeze({ ...state.diffPreview }) : null,
-      canUndo: undoStack.length > 0,
-      canRedo: redoStack.length > 0,
-      undoDepth: undoStack.length,
-      redoDepth: redoStack.length,
+      canUndo: history ? Boolean(history.canUndo?.()) : undoStack.length > 0,
+      canRedo: history ? Boolean(history.canRedo?.()) : redoStack.length > 0,
+      undoDepth: history ? Number(history.undoDepth?.() ?? (history.canUndo?.() ? 1 : 0)) : undoStack.length,
+      redoDepth: history ? Number(history.redoDepth?.() ?? (history.canRedo?.() ? 1 : 0)) : redoStack.length,
       revision: state.revision,
     });
   }
@@ -556,9 +557,11 @@ export function createTypeEditPopoverController(options = {}) {
       parsed: validation.parsed ?? null,
     });
 
-    undoStack.push(tx);
-    while (undoStack.length > undoLimit) undoStack.shift();
-    redoStack.length = 0;
+    if (!history) {
+      undoStack.push(tx);
+      while (undoStack.length > undoLimit) undoStack.shift();
+      redoStack.length = 0;
+    }
 
     const committedTarget = { ...state.target, currentType: afterType, persistedType: afterType, pinned: afterPinned };
     state = {
@@ -576,6 +579,15 @@ export function createTypeEditPopoverController(options = {}) {
   }
 
   function undo() {
+    if (history) {
+      if (!history.canUndo?.()) return { ok: false, reason: 'nothing_to_undo' };
+      abortInFlight('undo-redo');
+      const res = history.undo?.();
+      const ok = typeof res === 'object' ? Boolean(res?.ok) : Boolean(res);
+      if (!ok) return { ok: false, reason: res?.reason || 'nothing_to_undo' };
+      emit();
+      return typeof res === 'object' ? res : { ok: true };
+    }
     if (undoStack.length === 0) return { ok: false, reason: 'nothing_to_undo' };
     abortInFlight('undo-redo');
     const tx = undoStack.pop();
@@ -607,6 +619,15 @@ export function createTypeEditPopoverController(options = {}) {
   }
 
   function redo() {
+    if (history) {
+      if (!history.canRedo?.()) return { ok: false, reason: 'nothing_to_redo' };
+      abortInFlight('undo-redo');
+      const res = history.redo?.();
+      const ok = typeof res === 'object' ? Boolean(res?.ok) : Boolean(res);
+      if (!ok) return { ok: false, reason: res?.reason || 'nothing_to_redo' };
+      emit();
+      return typeof res === 'object' ? res : { ok: true };
+    }
     if (redoStack.length === 0) return { ok: false, reason: 'nothing_to_redo' };
     abortInFlight('undo-redo');
     const tx = redoStack.pop();
@@ -692,6 +713,35 @@ export function createTypeEditPopoverController(options = {}) {
     return false;
   }
 
+  function syncFromExternal(patch = null) {
+    if (patch && typeof patch === 'object' && state.target) {
+      const sameTarget = (
+        (patch.va == null || String(patch.va) === state.target.va)
+        && (patch.notesKey == null || String(patch.notesKey) === String(state.target.notesKey ?? ''))
+      );
+      if (sameTarget) {
+        const nextCurrent = patch.currentType !== undefined ? String(patch.currentType ?? '') : state.target.currentType;
+        const nextPersisted = patch.persistedType !== undefined ? patch.persistedType : state.target.persistedType;
+        const nextPinned = patch.pinned !== undefined ? Boolean(patch.pinned) : state.target.pinned;
+        const nextTarget = { ...state.target, currentType: nextCurrent, persistedType: nextPersisted, pinned: nextPinned };
+        state = {
+          ...state,
+          target: nextTarget,
+          draftText: nextCurrent,
+          pinned: nextPinned,
+          validation: validateCTypeSyntax(nextCurrent, nextTarget.kind),
+          diffPreview: computeDiffPreview(nextTarget, nextCurrent, nextPinned),
+          revision: state.revision + 1,
+        };
+      }
+    }
+    emit();
+  }
+
+  function notifyHistoryChanged() {
+    emit();
+  }
+
   function subscribe(fn) {
     if (typeof fn !== 'function') return () => {};
     listeners.add(fn);
@@ -709,6 +759,8 @@ export function createTypeEditPopoverController(options = {}) {
     reset,
     handleKeyDown,
     setActiveAbortController,
+    syncFromExternal,
+    notifyHistoryChanged,
     getState,
     subscribe,
   };

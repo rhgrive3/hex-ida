@@ -657,6 +657,37 @@ export class V6Workbench {
     });
 
     this.typeEditController = createTypeEditPopoverController({
+      history: {
+        canUndo: () => (typeof this.app?.canUndoEdit === 'function' ? this.app.canUndoEdit() : this.typeTx.canUndo()),
+        canRedo: () => (typeof this.app?.canRedoEdit === 'function' ? this.app.canRedoEdit() : this.typeTx.canRedo()),
+        undoDepth: () => (this.app?._undoStack?.length ?? 0) + (this.typeTx.undoStack?.length ?? 0),
+        redoDepth: () => (this.app?._redoStack?.length ?? 0) + (this.typeTx.redoStack?.length ?? 0),
+        undo: () => {
+          if (typeof this.app?.undoEdit === 'function' && !this.app._applyingTypeTx) {
+            return { ok: Boolean(this.app.undoEdit()) };
+          }
+          const topUndo = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1];
+          if (topUndo?.label === 'type-edit') return this.undoTypeEdit();
+          for (let i = (this.typeTx.undoStack?.length ?? 0) - 1; i >= 0; i--) {
+            const tx = this.typeTx.undoStack[i];
+            if (tx?.label === 'type-edit') {
+              this._applyNotesDelta(tx, 'undo');
+              this._emitNotesDeltaTypeChange(tx, 'undo');
+              this._notifyUndoStateChanged();
+              return { ok: true };
+            }
+          }
+          return { ok: false, reason: 'nothing-to-undo' };
+        },
+        redo: () => {
+          if (typeof this.app?.redoEdit === 'function' && !this.app._applyingTypeTx) {
+            return { ok: Boolean(this.app.redoEdit()) };
+          }
+          const topRedo = this.typeTx.redoStack?.[this.typeTx.redoStack.length - 1];
+          if (topRedo?.label === 'type-edit') return this.redoTypeEdit();
+          return { ok: false, reason: 'nothing-to-redo' };
+        },
+      },
       onCommit: (tx) => {
         if (this._syncingTypeTx || !tx?.target) return;
         this._syncingTypeTx = true;
@@ -717,88 +748,6 @@ export class V6Workbench {
           }
           if (began && this.typeTx.activeTx) {
             try { this.typeTx.rollback(); } catch { recordFallback('v6-workbench-bridge:catch_L713'); }
-          }
-        } finally {
-          this._syncingTypeTx = false;
-        }
-        if (pendingEvent) {
-          this._emitTypeChanged(pendingEvent);
-          this._notifyUndoStateChanged();
-          this.sessionPersistence?.notifyDeltaChanged?.();
-        }
-      },
-      onUndo: (tx) => {
-        if (this._syncingTypeTx) return;
-        this._syncingTypeTx = true;
-        let pendingEvent = null;
-        try {
-          const vaKey = normalizeVaHex(tx?.target?.va) || (tx?.target?.va != null ? String(tx.target.va) : null);
-          const notesKey = tx?.target?.notesKey || vaKey;
-          const restoredType = tx?.beforeType != null && tx.beforeType !== '' ? String(tx.beforeType) : null;
-          if (notesKey) {
-            if (tx.beforePinned) this.pinnedMasks[notesKey] = 1;
-            else delete this.pinnedMasks[notesKey];
-            if (this.app?.notes?.types instanceof Map) {
-              if (restoredType == null) this.app.notes.types.delete(notesKey);
-              else this.app.notes.types.set(notesKey, restoredType);
-            }
-          }
-          const topUndo = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1];
-          if (this.typeTx.canUndo() && topUndo?.label === 'type-edit') this.typeTx.undo();
-          if (vaKey) {
-            if (typeof this.app?.notes?._revCounter === 'number') this.app.notes._revCounter += 1;
-          this.app?._pseudocodeCache?.delete?.(vaKey);
-            pendingEvent = {
-              addr: vaKey,
-              notesKey,
-              action: 'undo',
-              targetKind: tx?.target?.kind ?? null,
-              afterType: restoredType,
-              afterPinned: Boolean(tx.beforePinned),
-              deletedKeys: restoredType ? [] : [notesKey],
-              bulk: false,
-            };
-          }
-        } finally {
-          this._syncingTypeTx = false;
-        }
-        if (pendingEvent) {
-          this._emitTypeChanged(pendingEvent);
-          this._notifyUndoStateChanged();
-          this.sessionPersistence?.notifyDeltaChanged?.();
-        }
-      },
-      onRedo: (tx) => {
-        if (this._syncingTypeTx) return;
-        this._syncingTypeTx = true;
-        let pendingEvent = null;
-        try {
-          const vaKey = normalizeVaHex(tx?.target?.va) || (tx?.target?.va != null ? String(tx.target.va) : null);
-          const notesKey = tx?.target?.notesKey || vaKey;
-          const reappliedType = tx?.afterType != null && tx.afterType !== '' ? String(tx.afterType) : null;
-          if (notesKey) {
-            if (tx.afterPinned) this.pinnedMasks[notesKey] = 1;
-            else delete this.pinnedMasks[notesKey];
-            if (this.app?.notes?.types instanceof Map) {
-              if (reappliedType == null) this.app.notes.types.delete(notesKey);
-              else this.app.notes.types.set(notesKey, reappliedType);
-            }
-          }
-          const topRedo = this.typeTx.redoStack?.[this.typeTx.redoStack.length - 1];
-          if (this.typeTx.canRedo() && topRedo?.label === 'type-edit') this.typeTx.redo();
-          if (vaKey) {
-            if (typeof this.app?.notes?._revCounter === 'number') this.app.notes._revCounter += 1;
-          this.app?._pseudocodeCache?.delete?.(vaKey);
-            pendingEvent = {
-              addr: vaKey,
-              notesKey,
-              action: 'redo',
-              targetKind: tx?.target?.kind ?? null,
-              afterType: reappliedType,
-              afterPinned: Boolean(tx.afterPinned),
-              deletedKeys: reappliedType ? [] : [notesKey],
-              bulk: false,
-            };
           }
         } finally {
           this._syncingTypeTx = false;
@@ -1800,6 +1749,7 @@ export class V6Workbench {
   }
 
   _notifyUndoStateChanged() {
+    this.typeEditController?.notifyHistoryChanged?.();
     if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
       document.dispatchEvent(new CustomEvent('hex:undo-state-changed'));
     }
@@ -2027,6 +1977,16 @@ export class V6Workbench {
   }
 
   _applyNotesDelta(tx, direction) {
+    const pinEntries = tx?.deltas?.pinMaskDelta;
+    if (Array.isArray(pinEntries) && this.pinnedMasks) {
+      const list = direction === 'undo' ? [...pinEntries].reverse() : pinEntries;
+      for (const entry of list) {
+        if (!entry?.key) continue;
+        const val = direction === 'undo' ? entry.before : entry.after;
+        if (val) this.pinnedMasks[entry.key] = 1;
+        else delete this.pinnedMasks[entry.key];
+      }
+    }
     const entries = tx?.deltas?.notesDelta;
     if (!Array.isArray(entries) || !(this.app?.notes?.types instanceof Map)) return;
     if (direction === 'undo') {
@@ -2050,6 +2010,7 @@ export class V6Workbench {
         }
       }
     }
+    if (typeof this.app?.notes?._revCounter === 'number') this.app.notes._revCounter += 1;
   }
 
   _emitNotesDeltaTypeChange(tx, action) {
@@ -2107,9 +2068,19 @@ export class V6Workbench {
     const res = this.typeTx.undo();
     if (res?.ok && topTx) {
       this._applyNotesDelta(topTx, 'undo');
-      if (topTx.label === 'type-edit' && !this._syncingTypeTx && this.typeEditController?.getState?.()?.canUndo) {
-        this._syncingTypeTx = true;
-        try { this.typeEditController.undo(); } finally { this._syncingTypeTx = false; }
+      const noteEntry = topTx.deltas?.notesDelta?.[0];
+      const pinEntry = topTx.deltas?.pinMaskDelta?.[0];
+      if (noteEntry?.key) {
+        const addrPart = String(noteEntry.key).includes(':') ? String(noteEntry.key).split(':')[0] : String(noteEntry.key);
+        const vaHex = normalizeVaHex(addrPart) || String(noteEntry.key);
+        this.app?._pseudocodeCache?.delete?.(vaHex);
+        this.typeEditController?.syncFromExternal?.({
+          va: vaHex,
+          notesKey: String(noteEntry.key),
+          currentType: noteEntry.before ?? '',
+          persistedType: noteEntry.before ?? null,
+          pinned: Boolean(pinEntry?.before),
+        });
       }
       this._emitNotesDeltaTypeChange(topTx, 'undo');
       this._notifyUndoStateChanged();
@@ -2123,9 +2094,19 @@ export class V6Workbench {
     const res = this.typeTx.redo();
     if (res?.ok && topTx) {
       this._applyNotesDelta(topTx, 'redo');
-      if (topTx.label === 'type-edit' && !this._syncingTypeTx && this.typeEditController?.getState?.()?.canRedo) {
-        this._syncingTypeTx = true;
-        try { this.typeEditController.redo(); } finally { this._syncingTypeTx = false; }
+      const noteEntry = topTx.deltas?.notesDelta?.[0];
+      const pinEntry = topTx.deltas?.pinMaskDelta?.[0];
+      if (noteEntry?.key) {
+        const addrPart = String(noteEntry.key).includes(':') ? String(noteEntry.key).split(':')[0] : String(noteEntry.key);
+        const vaHex = normalizeVaHex(addrPart) || String(noteEntry.key);
+        this.app?._pseudocodeCache?.delete?.(vaHex);
+        this.typeEditController?.syncFromExternal?.({
+          va: vaHex,
+          notesKey: String(noteEntry.key),
+          currentType: noteEntry.after ?? '',
+          persistedType: noteEntry.after ?? null,
+          pinned: Boolean(pinEntry?.after),
+        });
       }
       this._emitNotesDeltaTypeChange(topTx, 'redo');
       this._notifyUndoStateChanged();

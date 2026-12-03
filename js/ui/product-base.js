@@ -42,7 +42,6 @@ import { LRU } from '../lru.js';
 import { invalidateAnalysisCacheAt, clearAnalysisCache } from '../analyze.js';
 import { createLivePropagationController } from '../analysis/live-propagation.js';
 import { resolveUserFunctionPrototype } from '../analysis/query/app-adapter.js';
-import { applyWasmUserOverlay, hasOverlayWork } from '../decompiler/wasm-user-overlay.js';
 import { askAiMenuItem, functionAiItems } from '../ai/interaction/contextual.js';
 import { productDescriptor } from '../platform/product-descriptor.js';
 import * as explorerIndex from './explorer-index.js';
@@ -3844,13 +3843,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       if (app.analysisQueries) {
         const snapshot = await app.analysisQueries.snapshot({ signal: localSignal });
         if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
-        let res = await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal });
-        if (res?.value && hasOverlayWork({ notes: app.notes })) {
-          const overlaid = applyWasmUserOverlay(res.value, { addr, notes: app.notes });
-          if (overlaid && overlaid !== res.value) {
-            res = { ...res, value: overlaid };
-          }
-        }
+        const res = await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal });
         if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
         if (res.completeness === 'unsupported' || !res.value) {
           const reason = res?.status?.reason || '';
@@ -5960,8 +5953,8 @@ export function installProductUI(app) {
     cls: 'ui-chrome-undo',
     ariaLabel: text('元に戻す (Ctrl+Z)', 'Undo (Ctrl+Z)'),
     onClick: () => {
-      if (shouldUseTypeUndo(app)) app.v6?.undoTypeEdit?.call(app.v6);
-      else if (typeof app.undoEdit === 'function') app.undoEdit();
+      if (typeof app.undoEdit === 'function') app.undoEdit();
+      else if (shouldUseTypeUndo(app)) app.v6?.undoTypeEdit?.call(app.v6);
       syncUndoRedoButtons();
     },
   });
@@ -5971,16 +5964,20 @@ export function installProductUI(app) {
     cls: 'ui-chrome-redo',
     ariaLabel: text('やり直す (Ctrl+Y)', 'Redo (Ctrl+Y)'),
     onClick: () => {
-      if (shouldUseTypeRedo(app)) app.v6?.redoTypeEdit?.call(app.v6);
-      else if (typeof app.redoEdit === 'function') app.redoEdit();
+      if (typeof app.redoEdit === 'function') app.redoEdit();
+      else if (shouldUseTypeRedo(app)) app.v6?.redoTypeEdit?.call(app.v6);
       syncUndoRedoButtons();
     },
   });
   redoBtn.title = text('やり直す (Ctrl+Y)', 'Redo (Ctrl+Y)');
   redoBtn.setAttribute('data-action', 'redo');
   const syncUndoRedoButtons = () => {
-    const canUndo = Boolean(app?.v6?.typeTx?.canUndo?.() || app?._undoStack?.length > 0);
-    const canRedo = Boolean(app?.v6?.typeTx?.canRedo?.() || app?._redoStack?.length > 0);
+    const canUndo = typeof app?.canUndoEdit === 'function'
+      ? app.canUndoEdit()
+      : Boolean(app?.v6?.typeTx?.canUndo?.() || app?._undoStack?.length > 0);
+    const canRedo = typeof app?.canRedoEdit === 'function'
+      ? app.canRedoEdit()
+      : Boolean(app?.v6?.typeTx?.canRedo?.() || app?._redoStack?.length > 0);
     undoBtn.disabled = !canUndo;
     redoBtn.disabled = !canRedo;
   };

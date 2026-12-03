@@ -271,3 +271,171 @@ test('A3-05: product-base.js wires touch undo/redo buttons with 44px touch targe
   assert.match(css, /\.ui-chrome-redo/);
   assert.match(css, /min-height:\s*var\(--ui-touch\)/);
 });
+
+test('A3-06: QA P0 repro — type edit -> global Undo -> var edit -> reopen type popover -> internal Redo is disabled & cannot resurrect stale type', () => {
+  const prevDoc = globalThis.document;
+  globalThis.document = makeFakeDoc();
+  try {
+    const notes = new NoteStore('test-a3-06', [], { storage: null, enableSync: false });
+    const app = Object.assign(Object.create(App.prototype), {
+      notes,
+      symbols: { rename() {} },
+      _undoStack: [],
+      _redoStack: [],
+      _undoLimit: 20,
+      _applyingUndo: false,
+      _applyingTypeTx: false,
+      _editHistorySeq: 0,
+      syncSymbolsStore() {},
+      updateChrome() {},
+    });
+    const wb = new V6Workbench(app);
+    app.v6 = wb;
+
+    // 1. Type edit (with pin)
+    wb.openTypeEditPopover({ va: 0x100000490n, name: '_apply_damage' });
+    wb.typeEditController.setDraft('int32_t _apply_damage(int64_t a1)');
+    wb.typeEditController.togglePinned(true);
+    assert.equal(wb.typeEditController.commit().ok, true);
+    assert.equal(notes.types.get('0x100000490'), 'int32_t _apply_damage(int64_t a1)');
+    assert.equal(wb.pinnedMasks['0x100000490'], 1);
+
+    // 2. Global Undo via app.undoEdit()
+    assert.equal(app.undoEdit(), true);
+    assert.equal(notes.types.has('0x100000490'), false);
+    assert.equal(wb.pinnedMasks['0x100000490'], undefined);
+    assert.equal(app.canRedoEdit(), true);
+
+    // 3. New variable edit via recordUndo -> must atomically discard ALL redo
+    notes.setVarName(0x100000490n, 'a1', 'target_hp');
+    app.recordUndo({ type: 'var', addr: 0x100000490n, varKey: 'a1', before: '', after: 'target_hp' });
+    assert.equal(app.canRedoEdit(), false);
+
+    // 4. Reopen type popover and attempt internal Redo
+    wb.openTypeEditPopover({ va: 0x100000490n, name: '_apply_damage' });
+    assert.equal(wb.typeEditController.getState().canRedo, false, 'popover canRedo must be false after branching edit');
+    const redoRes = wb.typeEditController.redo();
+    assert.equal(redoRes.ok, false);
+    assert.equal(notes.types.has('0x100000490'), false, 'notes.types must remain unregistered');
+    assert.equal(wb.pinnedMasks['0x100000490'], undefined, 'pinnedMasks must remain unset');
+    assert.equal(notes.varName(0x100000490n, 'a1'), 'target_hp', 'var rename must remain intact');
+
+    wb.dispose();
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+});
+
+test('A3-07: mixed type / var / comment / patch / name edits undo & redo in exact chronological order via app.undoEdit/redoEdit', () => {
+  const prevDoc = globalThis.document;
+  globalThis.document = makeFakeDoc();
+  try {
+    const notes = new NoteStore('test-a3-07', [], { storage: null, enableSync: false });
+    const patchMap = new Map();
+    const patches = {
+      add(off, before, after, meta) { patchMap.set(off.toString(), { before, after, meta }); },
+      remove(off) { patchMap.delete(off.toString()); },
+      get size() { return patchMap.size; },
+    };
+    const app = Object.assign(Object.create(App.prototype), {
+      notes,
+      patches,
+      store: { set() {} },
+      symbols: { rename() {} },
+      _undoStack: [],
+      _redoStack: [],
+      _undoLimit: 20,
+      _applyingUndo: false,
+      _applyingTypeTx: false,
+      _editHistorySeq: 0,
+      syncSymbolsStore() {},
+      updateChrome() {},
+    });
+    const wb = new V6Workbench(app);
+    app.v6 = wb;
+
+    // 1. Type edit
+    wb.openTypeEditPopover({ va: 0x100000490n, name: '_apply_damage' });
+    wb.typeEditController.setDraft('int32_t _apply_damage(int64_t a1)');
+    wb.typeEditController.commit();
+    // 2. Var rename
+    notes.setVarName(0x100000490n, 'a1', 'dmg');
+    app.recordUndo({ type: 'var', addr: 0x100000490n, varKey: 'a1', before: '', after: 'dmg' });
+    // 3. Comment
+    notes.setComment(0x100000490n, 'damage calc');
+    app.recordUndo({ type: 'comment', addr: 0x100000490n, before: '', after: 'damage calc' });
+    // 4. Patch
+    const b0 = new Uint8Array([0x1f, 0x20, 0x03, 0xd5]);
+    const b1 = new Uint8Array([0x00, 0x00, 0x80, 0xd2]);
+    patches.add(0x490n, b0, b1, { addr: 0x100000490n });
+    app.recordUndo({ type: 'patch', offset: 0x490n, before: b0, after: b1, meta: { addr: 0x100000490n } });
+
+    // Undo in reverse order: patch -> comment -> var -> type
+    assert.equal(app.undoEdit(), true);
+    assert.equal(patchMap.size, 0);
+    assert.equal(notes.comment(0x100000490n), 'damage calc');
+
+    assert.equal(app.undoEdit(), true);
+    assert.equal(notes.comment(0x100000490n), null);
+    assert.equal(notes.varName(0x100000490n, 'a1'), 'dmg');
+
+    assert.equal(app.undoEdit(), true);
+    assert.equal(notes.varName(0x100000490n, 'a1'), null);
+    assert.equal(notes.types.get('0x100000490'), 'int32_t _apply_damage(int64_t a1)');
+
+    assert.equal(app.undoEdit(), true);
+    assert.equal(notes.types.has('0x100000490'), false);
+    assert.equal(app.canUndoEdit(), false);
+
+    // Redo in forward order: type -> var -> comment -> patch
+    assert.equal(app.redoEdit(), true);
+    assert.equal(notes.types.get('0x100000490'), 'int32_t _apply_damage(int64_t a1)');
+    assert.equal(app.redoEdit(), true);
+    assert.equal(notes.varName(0x100000490n, 'a1'), 'dmg');
+    assert.equal(app.redoEdit(), true);
+    assert.equal(notes.comment(0x100000490n), 'damage calc');
+    assert.equal(app.redoEdit(), true);
+    assert.equal(patchMap.size, 1);
+    assert.equal(app.canRedoEdit(), false);
+
+    wb.dispose();
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+});
+
+test('A3-08: clearUndoHistory on binary/slice switch clears both stacks; invalid type commit does not pollute history', () => {
+  const notes = new NoteStore('test-a3-08', [], { storage: null, enableSync: false });
+  const app = Object.assign(Object.create(App.prototype), {
+    notes,
+    _undoStack: [],
+    _redoStack: [],
+    _undoLimit: 20,
+    _applyingUndo: false,
+    _applyingTypeTx: false,
+    _editHistorySeq: 0,
+    updateChrome() {},
+  });
+  const wb = new V6Workbench(app);
+  app.v6 = wb;
+
+  wb.openTypeEditPopover({ va: 0x100000490n, name: '_apply_damage' });
+  wb.typeEditController.setDraft('<<<invalid>>>;');
+  const badRes = wb.typeEditController.commit();
+  assert.equal(badRes.ok, false);
+  assert.equal(app.canUndoEdit(), false);
+  assert.equal(notes.types.size, 0);
+
+  wb.typeEditController.setDraft('int32_t _apply_damage(int64_t a1)');
+  assert.equal(wb.typeEditController.commit().ok, true);
+  assert.equal(app.canUndoEdit(), true);
+
+  app.clearUndoHistory();
+  assert.equal(app.canUndoEdit(), false);
+  assert.equal(app.canRedoEdit(), false);
+  assert.equal(wb.typeTx.canUndo(), false);
+  assert.equal(wb.typeTx.canRedo(), false);
+  wb.dispose();
+});
