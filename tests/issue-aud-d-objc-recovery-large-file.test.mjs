@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { App } from '../js/app.js';
+import { installSharedAppArtifacts } from '../js/analysis/shared-app-artifacts.js';
 import { SymbolIndex } from '../js/symbols.js';
 import { getFallbackCount, getFallbackCounts, resetAllTelemetry } from '../js/core/wasm-telemetry.js';
 
@@ -111,4 +112,45 @@ test('AUD-D / WO-5: reads ObjC sections via RangeReader at 64 MiB boundary and f
   assert.ok(smallState.sliceCalls >= 1, 'should read via slice() for small file');
   assert.equal(getFallbackCount(SKIPPED_REASON_CODE), 0);
   assert.equal(getFallbackCount(ERROR_REASON_CODE), 0);
+});
+
+test('WO-5: installed shared production program producer uses RangeReader for a 170 MiB file', async () => {
+  resetAllTelemetry();
+  const { file, state } = makeSliceFile(170 * 1024 * 1024);
+  const app = makeMockAppForProgram(file);
+  installSharedAppArtifacts(app);
+  const result = await app.ensureProgram();
+  assert.ok(result, 'shared program producer must return a program');
+  assert.equal(state.arrayBufferCalls, 0);
+  assert.ok(state.sliceCalls >= 1, 'shared producer must actually read metadata');
+  assert.ok(state.bytesSliced <= 64 * 1024);
+  assert.equal(getFallbackCount(ERROR_REASON_CODE), 0);
+});
+
+test('WO-5: shared program rejects results if file changes during metadata I/O', async () => {
+  const { file } = makeSliceFile(170 * 1024 * 1024);
+  const app = makeMockAppForProgram(file);
+  const storeGet = app.store.get;
+  let currentFile = file;
+  app.store.get = key => key === 'file' ? currentFile : storeGet(key);
+  let notifyStarted, releaseRead;
+  const started = new Promise(resolve => { notifyStarted = resolve; });
+  const wait = new Promise(resolve => { releaseRead = resolve; });
+  const slice = file.slice;
+  file.slice = (...args) => {
+    const part = slice(...args);
+    return { async arrayBuffer() { notifyStarted(); await wait; return part.arrayBuffer(); } };
+  };
+  installSharedAppArtifacts(app);
+  const oldSymbols = app.symbols;
+  const oldGen = oldSymbols.gen;
+  const pending = app.ensureProgram();
+  const rejected = assert.rejects(pending, error => error.stale === true || error.name === 'AbortError');
+  await started;
+  currentFile = makeSliceFile(170 * 1024 * 1024).file;
+  releaseRead();
+  await rejected;
+  assert.equal(app.program, null, 'old program must not be published');
+  assert.equal(oldSymbols.gen, oldGen, 'stale metadata must not change symbols');
+  assert.ok(await app.ensureProgram(), 'new file must be independently analyzable');
 });
