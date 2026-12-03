@@ -123,7 +123,10 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
       return { value: value.slice(0, MAX_CANONICAL_ITEMS), completeness: 'partial', status };
     }
     pages += 1;
-    const result = await queries.strings(snapshot, filter, { offset, limit:STRING_PAGE_SIZE }, options);
+    const pageOptions = options?.continueScan === true
+      ? (offset === 0 ? options : { ...options, continueScan:false })
+      : options;
+    const result = await queries.strings(snapshot, filter, { offset, limit:STRING_PAGE_SIZE }, pageOptions);
     const rows = Array.isArray(result?.value) ? result.value : null;
     if (!rows) return { value, completeness:'partial', status:result?.status || status };
     value.push(...rows);
@@ -233,16 +236,24 @@ function completenessLabel(value) { return labelFrom(COMPLETENESS_LABELS, value)
  * Consolidates completeness + evidence level into a single non-contradictory
  * status badge (avoids conflicting dual labels like "可能性が高い / 一部のみ").
  */
-export function formatAnalysisStatus(completeness) {
+export function formatAnalysisStatus(completeness, classification = null) {
   const key = String(completeness || '').toLowerCase();
+  const clsKey = classification != null ? String(classification).trim().toUpperCase() : null;
   let badgeKey = 'unverified';
   let label = text('未確認', 'Unverified');
   if (key === 'complete') {
-    badgeKey = 'confirmed';
-    label = text('確認済み', 'Confirmed');
+    if (clsKey === 'UNKNOWN') {
+      badgeKey = 'unverified';
+      label = text('解析完了（役割は未分類）', 'Analysis complete (role unclassified)');
+    } else {
+      badgeKey = 'confirmed';
+      label = text('確認済み', 'Confirmed');
+    }
   } else if (key === 'partial') {
     badgeKey = 'likely';
-    label = text('一部のみ確認（可能性が高い）', 'Partially verified (likely)');
+    label = clsKey === 'UNKNOWN'
+      ? text('一部のみ解析（役割は未分類）', 'Partially analyzed (role unclassified)')
+      : text('一部のみ確認（可能性が高い）', 'Partially verified (likely)');
   } else if (key === 'unsupported') {
     badgeKey = 'unverified';
     label = text('未対応', 'Unsupported');
@@ -441,8 +452,18 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? '—') }));
       facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:formatBlockCount(value.facts?.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
       facts.body.append(listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true }));
-      const unifiedStatus = formatAnalysisStatus(result.completeness);
-      facts.body.append(listRow({ title:text('解析状態', 'Analysis status'), badge:unifiedStatus.badge }));
+      const roleClass = value.classification || 'UNKNOWN';
+      facts.body.append(listRow({
+        title: text('役割の分類', 'Role classification'),
+        meta: classificationLabel(roleClass),
+        badge: evidenceBadge(roleClass === 'UNKNOWN' ? 'unverified' : 'likely'),
+      }));
+      const unifiedStatus = formatAnalysisStatus(result.completeness, roleClass);
+      facts.body.append(listRow({
+        title: text('解析の完了度', 'Analysis completeness'),
+        meta: completenessLabel(result.completeness),
+        badge: unifiedStatus.badge,
+      }));
       grid.append(facts.root);
 
       const next = card(text('関連ビュー', 'Related views'));
@@ -634,7 +655,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
   let queryController = null;
   let virtual = null;
 
-  const run = async () => {
+  const run = async ({ continueScan = false } = {}) => {
     queryController?.abort('query-replaced');
     if (!app.store?.get?.('fileInfo')) {
       virtual?.dispose(); virtual = null;
@@ -650,12 +671,40 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     const filter = { text:search.value.trim() };
     host.replaceChildren(loadingState(text('文字列を検索しています…', 'Searching string artifact…')));
     try {
-      const result = await withCurrentSnapshot(queries, signal, (snapshot) => loadCanonicalStrings(queries, snapshot, filter, { signal }));
+      const loadOpts = continueScan ? { signal, continueScan:true } : { signal };
+      const result = await withCurrentSnapshot(queries, signal, (snapshot) => loadCanonicalStrings(queries, snapshot, filter, loadOpts));
       if (disposed || signal.aborted) return;
       virtual?.dispose(); virtual = null;
       const items = result.value || [];
+      const scanned = Number(result.status?.scannedRegions || 0);
+      const total = Number(result.status?.totalRegions || 0);
+      const epochReset = Boolean(result.status?.epochReset);
+      const epochNote = epochReset
+        ? text('解析世代が変わったため、前回の走査カーソルを破棄してやり直しました。', 'Analysis generation changed; the previous scan cursor was discarded. ')
+        : '';
+      const buildPartialNotice = () => {
+        const lead = epochNote + text(
+          `一部の結果です（${scanned}/${total} 領域を検索済み）。まだ検索していない領域に「無い」とは判断しません。`,
+          `Partial result: scanned ${scanned}/${total} regions; unscanned regions are not treated as negative evidence.`,
+        );
+        return statusNotice(result.status?.reason || 'partial-strings', /** @type {any} */ ({
+          lead,
+          actionLabel: text('続きを調べる', 'Continue scanning'),
+          onAction: () => { pendingVirtualState = null; void run({ continueScan:true }); },
+        }));
+      };
       if (!items.length) {
-        host.replaceChildren(emptyState(text('見つかりません', 'Nothing found'), result.completeness === 'complete' ? text('完全走査済みです。', 'The relevant scope was completely scanned.') : text('まだ未走査領域があります。', 'There are still unscanned regions.')));
+        if (result.completeness === 'complete') {
+          host.replaceChildren(emptyState(text('見つかりません', 'Nothing found'), text('完全走査済みです。', 'The relevant scope was completely scanned.')));
+        } else {
+          host.replaceChildren(
+            buildPartialNotice(),
+            emptyState(
+              text('見つかりません', 'Nothing found'),
+              text(`まだ未走査領域があります（${scanned}/${total} 領域を検索済み）。「続きを調べる」で残りを走査できます。`, `There are still unscanned regions (${scanned}/${total} scanned). Use Continue scanning to search remaining regions.`),
+            ),
+          );
+        }
         return;
       }
       const renderRow = (item) => {
@@ -663,14 +712,14 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
         let rowAction = null;
         if (bigAddr != null) {
           const wrap = h('span', 'ui-row-actions');
-          const xrefBtn = uiButton(text('参照元', 'Xrefs'), {
+          const xrefBtn = uiButton(text('参照元', 'Xrefs'), /** @type {any} */ ({
             cls: 'ui-secondary-action ui-row-xrefs',
             ariaLabel: text('参照元を見る', 'Show cross-references'),
             onClick: (event) => {
               event.stopPropagation();
               import('../panels.js').then((panels) => panels.showXrefs?.(app, bigAddr));
             },
-          });
+          }));
           xrefBtn.title = text('参照元を見る (X)', 'Show cross-references (X)');
           const star = makeStarButton(app, bigAddr, bookmarkLabel(app, bigAddr), {
             cls: 'ui-icon-action ui-star-btn ui-row-star',
@@ -690,11 +739,10 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       virtual = new VirtualList({ items, rowHeight:64, ariaLabel:text('文字列検索結果', 'String search results'), renderRow });
       const nodes = [];
       if (result.completeness !== 'complete') {
-        const scanned = Number(result.status?.scannedRegions || 0);
-        const total = Number(result.status?.totalRegions || 0);
-        const lead = text(`一部の結果です（${scanned}/${total} 領域を検索済み）。まだ検索していない領域に「無い」とは判断しません。`, `Partial result: scanned ${scanned}/${total} regions; unscanned regions are not treated as negative evidence.`);
-        if (result.status?.reason) nodes.push(statusNotice(result.status.reason, { lead }));
-        else nodes.push(h('p', 'ui-partial-note', lead));
+        nodes.push(buildPartialNotice());
+      } else if (total > 0) {
+        const doneText = epochNote + text(`すべての領域（${total}/${total} 領域）を調べ終えました。`, `Completed scanning all ${total}/${total} regions.`);
+        nodes.push(h('p', 'ui-partial-note ui-complete-note', doneText));
       }
       nodes.push(virtual.root);
       host.replaceChildren(...nodes);
