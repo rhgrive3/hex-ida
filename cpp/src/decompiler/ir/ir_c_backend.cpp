@@ -1755,6 +1755,54 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
         ++phi_total;
       }
     }
+    // Index PHIs by destination block: avoid rescanning the entire SSA stream
+    // for every CFG edge in a large function. Reverse insertion keeps SSA
+    // definition order deterministic within each destination.
+    uint32_t* phi_head = nullptr;
+    uint32_t* phi_next = nullptr;
+    uint32_t* pred_count = nullptr;
+    uint32_t* seen = nullptr;
+    if (phi_total > 0u) {
+      phi_head = hex::arena_alloc_zeroed<uint32_t>(arena, bc);
+      phi_next = hex::arena_alloc_zeroed<uint32_t>(arena, inst_count);
+      pred_count = hex::arena_alloc_zeroed<uint32_t>(arena, bc);
+      seen = hex::arena_alloc_zeroed<uint32_t>(arena, bc);
+      if (!phi_head || !phi_next || !pred_count || !seen) {
+        res.arena_oom = true;
+        res.arena_bytes_used = arena.used() - arena_start;
+        return res;
+      }
+      for (uint32_t b = 0u; b < bc; ++b) phi_head[b] = seen[b] = kNoVal;
+      for (uint32_t i = inst_count; i > 0u;) {
+        --i;
+        if (!phi_copyable(input.insts[i])) continue;
+        const uint32_t b = input.insts[i].block;
+        phi_next[i] = phi_head[b];
+        phi_head[b] = i;
+      }
+      for (uint32_t p = 0u; p < bc; ++p) {
+        const StructurerBlock& sb = sblocks[p];
+        auto add_pred = [&](int32_t target) {
+          if (target < 0 || static_cast<uint32_t>(target) >= bc || !blk_has_phi[target]) return;
+          if (seen[target] == p) return;  // duplicate switch cases, same predecessor
+          seen[target] = p;
+          ++pred_count[target];
+        };
+        if (sb.term_op == TERM_BR) {
+          add_pred(sb.succ_true);
+        } else if (sb.term_op == TERM_COND_FLAG || sb.term_op == TERM_COND_ZERO ||
+                   sb.term_op == TERM_COND_BIT) {
+          add_pred(sb.succ_true);
+          add_pred(sb.succ_false);
+        } else if (sb.term_op == TERM_SWITCH) {
+          add_pred(sb.switch_default);
+          for (uint32_t k = 0u; k < sb.switch_target_count; ++k) {
+            add_pred(sb.switch_targets[k].target_block);
+          }
+        }
+      }
+      for (uint32_t b = 0u; b < bc; ++b) seen[b] = kNoVal;
+    }
 
     // A missing or invalid incoming argument is not fixed by declaring
     // the PHI local. Validate every live PHI before emitting copies.
@@ -1768,6 +1816,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
         continue;
       }
       bool has_definition = false;
+      uint32_t valid_pred_count = 0u;
       for (uint32_t k = 0u; k < ph.phi_cnt; ++k) {
         const PhiArg& arg = input.phi_args[ph.phi_off + k];
         const uint32_t v = follow_copies(input.insts, inst_count, arg.val);
@@ -1775,6 +1824,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
           ++res.unassigned_phi_count;
           continue;
         }
+        if (seen[arg.pred_blk] == i) {
+          ++res.unassigned_phi_count;
+          continue;
+        }
+        seen[arg.pred_blk] = i;
         const StructurerBlock& pred = sblocks[arg.pred_blk];
         bool is_edge = false;
         if (pred.term_op == TERM_BR) {
@@ -1789,18 +1843,22 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
             is_edge = pred.switch_targets[t].target_block == static_cast<int32_t>(ph.block);
           }
         }
-        if (!is_edge) ++res.unassigned_phi_count;
-        if (is_edge && v != i) has_definition = true;
+        if (!is_edge) {
+          ++res.unassigned_phi_count;
+        } else {
+          ++valid_pred_count;
+          if (v != i) has_definition = true;
+        }
       }
-      if (!has_definition) ++res.unassigned_phi_count;
+      if (!has_definition || valid_pred_count != pred_count[ph.block]) ++res.unassigned_phi_count;
     }
 
     // Count copies on edge p -> s.
     auto edge_copy_count = [&](uint32_t p, uint32_t s) -> uint32_t {
       uint32_t n = 0u;
-      for (uint32_t i = 0u; i < inst_count; ++i) {
+      if (!input.phi_args || !phi_head) return 0u;
+      for (uint32_t i = phi_head[s]; i != kNoVal; i = phi_next[i]) {
         const IrInst& ph = input.insts[i];
-        if (!phi_copyable(ph) || ph.block != s || !input.phi_args) continue;
         for (uint32_t k = 0u; k < ph.phi_cnt; ++k) {
           const uint32_t a = ph.phi_off + k;
           if (a >= input.phi_arg_count) break;
@@ -1882,9 +1940,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
                                    CStmt* const* prefix, uint32_t prefix_count,
                                    uint32_t* out_count) -> CStmt** {
         uint32_t n = 0u;
-        for (uint32_t i = 0u; i < inst_count; ++i) {
+        for (uint32_t i = phi_head[s]; input.phi_args && i != kNoVal; i = phi_next[i]) {
           const IrInst& ph = input.insts[i];
-          if (!phi_copyable(ph) || ph.block != s || !input.phi_args) continue;
           for (uint32_t k = 0u; k < ph.phi_cnt; ++k) {
             const uint32_t a = ph.phi_off + k;
             if (a >= input.phi_arg_count) break;
