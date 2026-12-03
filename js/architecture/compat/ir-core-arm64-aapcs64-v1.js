@@ -537,17 +537,20 @@ function lift(insn, opts = {}) {
     };
     const isExclusiveStore = /^(stxr|stlxr|stxrb|stxrh|stlxrb|stlxrh|stxp|stlxp)$/.test(base);
     const pair = base === 'ldp' || base === 'stp' || base === 'ldnp' || base === 'stnp' || base === 'ldpsw' ||
-      base === 'stxp' || base === 'stlxp';
+      base === 'ldxp' || base === 'ldaxp' || base === 'stxp' || base === 'stlxp';
     const each = insn.memory.size && pair ? insn.memory.size / 2 : insn.memory.size;
     const signedLoad = /^(ldrs|ldurs|ldpsw)/.test(base);
     if (insn.memory.kind === 'load') {
       const regs = pair ? [ops[0], ops[1]] : [ops[0]];
       regs.forEach((r, i) => {
+        const dstReg = r && r.k === 'reg' && r.cls !== 'zr' ? regKeyOf(r) : null;
+        const deferBaseOverwrite = pair && i === 0 && dstReg != null && (dstReg === addr.base || dstReg === addr.index);
         push({
-          op: OP.LOAD, dstReg: r && r.k === 'reg' && r.cls !== 'zr' ? regKeyOf(r) : null,
+          op: OP.LOAD, dstReg,
           dstBits: regBits(r),
           addr: Object.assign({}, addr, { disp: addr.disp == null ? null : addr.disp + BigInt(i * (each || 0)), size: each }),
           size: each, signed: signedLoad, srcs: [],
+          ...(deferBaseOverwrite ? { deferDef: true } : {}),
         });
       });
     } else if (insn.memory.kind === 'atomic') {
@@ -862,13 +865,14 @@ export function buildIR(model, opts) {
   const nodes = cfg.nodes || [];
   if (!nodes.length) return null;
 
+  const entryIdx = Number.isInteger(cfg.entry) && cfg.entry >= 0 && cfg.entry < nodes.length ? cfg.entry : 0;
   const succ = nodes.map((n) => n.succ.filter((s) => s.to >= 0).map((s) => s.to));
   // buildCfg が既に計算していれば、それを使う（2 乗の計算を 2 回しない）
   const graph = cfg.graph && cfg.graph.predecessors && cfg.graph.dominators
     ? cfg.graph
-    : analyzeGraph(succ, 0);
+    : analyzeGraph(succ, entryIdx);
   const pred = graph.predecessors;
-  const idom = immediateDominators(graph.dominators, 0, nodes.length);
+  const idom = immediateDominators(graph.dominators, entryIdx, nodes.length);
   const df = dominanceFrontiers(pred, idom, nodes.length);
 
   const ir = {
@@ -881,9 +885,9 @@ export function buildIR(model, opts) {
       index: i, startRow: n.startRow, endRow: n.endRow,
       succ: succ[i], pred: pred[i] || [],
       idom: idom[i], insts: [], phis: [], memPhis: [],
-      isEntry: i === 0, isExit: !!n.isExit, isLoopHeader: !!n.isLoopHeader,
+      isEntry: i === entryIdx, isExit: !!n.isExit, isLoopHeader: !!n.isLoopHeader,
     })),
-    entry: 0,
+    entry: entryIdx,
     locations: new Map(),      // key → 場所の説明
     byRow: new Map(),          // row → IR 命令の配列
     args: new Map(),           // レジスタ名 → 入口の値
@@ -1336,18 +1340,31 @@ export function pointerProvenance(value, active = null, memo = defaultPointerPro
         alternatives:alternatives.filter(Boolean), valueId:value.id };
     }
   } else if (def && def.op === OP.BIN && (def.sub === 'add' || def.sub === 'sub') && def.args?.length >= 2) {
-    const a = def.args[0], b = def.args[1];
-    const ac = pointerShiftedConst(a), bc = pointerShiftedConst(b);
-    if (bc != null && a?.value) {
-      const source = pointerProvenance(a.value, visiting, memo, depth + 1);
-      if (source && source.kind !== 'phi') {
-        const delta = def.sub === 'sub' ? -bc : bc;
-        out = { ...source, offset:(source.offset || 0n) + delta, valueId:value.id, via:def.sub + '-constant' };
-      }
-    } else if (def.sub === 'add' && ac != null && b?.value) {
-      const source = pointerProvenance(b.value, visiting, memo, depth + 1);
-      if (source && source.kind !== 'phi') {
-        out = { ...source, offset:(source.offset || 0n) + ac, valueId:value.id, via:'add-constant' };
+    const dstBits = Number(value.bits) || Number(def.dstBits) || 64;
+    if (dstBits < 64) {
+      out = { kind: 'unknown', root: 'value:' + value.id, rootValue: value, offset: 0n, must: false, valueId: value.id, via: 'bin-narrow' };
+    } else {
+      const a = def.args[0], b = def.args[1];
+      const ac = pointerShiftedConst(a), bc = pointerShiftedConst(b);
+      if (bc != null && a?.value) {
+        if (a.shift != null || a.extend != null) {
+          out = { kind: 'unknown', root: 'value:' + value.id, rootValue: value, offset: 0n, must: false, valueId: value.id, via: 'bin-shifted-base' };
+        } else {
+          const source = pointerProvenance(a.value, visiting, memo, depth + 1);
+          if (source && source.kind !== 'phi') {
+            const delta = def.sub === 'sub' ? -bc : bc;
+            out = { ...source, offset:(source.offset || 0n) + delta, valueId:value.id, via:def.sub + '-constant' };
+          }
+        }
+      } else if (def.sub === 'add' && ac != null && b?.value) {
+        if (b.shift != null || b.extend != null) {
+          out = { kind: 'unknown', root: 'value:' + value.id, rootValue: value, offset: 0n, must: false, valueId: value.id, via: 'bin-shifted-base' };
+        } else {
+          const source = pointerProvenance(b.value, visiting, memo, depth + 1);
+          if (source && source.kind !== 'phi') {
+            out = { ...source, offset:(source.offset || 0n) + ac, valueId:value.id, via:'add-constant' };
+          }
+        }
       }
     }
   }

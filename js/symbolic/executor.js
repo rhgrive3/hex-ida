@@ -155,12 +155,40 @@ function cmp(name, a, b, options = {}) {
   }
   return { kind: SYM.OP, op: name, args: [a, b], boolean: true, bits, signed };
 }
+function expressionIdentityKey(e, state = null, depth = 0) {
+  if (!e) return '?';
+  if (e.sort && e.kind !== 'const') return `Expr<${e.sort.kind}${e.sort.width ?? ''}>#${computeStructuralHash(e)}`;
+  if (e.kind === SYM.CONST) return `c:${e.value.toString()}`;
+  if (e.kind === SYM.SYMBOL) return `s:${e.name}`;
+  if (e.kind === SYM.UNKNOWN) return `u:${e.reason}`;
+  const ctx = (state && typeof state === 'object' && state.memo instanceof WeakMap) ? state : { memo: new WeakMap(), visiting: new WeakSet(), nodes: 0 };
+  if (ctx.memo.has(e)) return ctx.memo.get(e);
+  if (depth > EXPR_TEXT_MAX_DEPTH || ctx.nodes >= EXPR_TEXT_MAX_NODES || ctx.visiting.has(e)) {
+    return `<expr:${depth}:${ctx.nodes}>`;
+  }
+  ctx.nodes += 1;
+  ctx.visiting.add(e);
+  let out = '?';
+  try {
+    if (e.kind === SYM.ITE) {
+      out = `ite(${expressionIdentityKey(e.condition, ctx, depth + 1)},${expressionIdentityKey(e.then, ctx, depth + 1)},${expressionIdentityKey(e.else, ctx, depth + 1)})`;
+    } else if (e.kind === SYM.OP) {
+      const bits = typeof e.bits === 'number' && Number.isSafeInteger(e.bits) && e.bits > 0 ? `i${e.bits}` : '';
+      const args = (e.args || []).map((arg) => expressionIdentityKey(arg, ctx, depth + 1)).join(',');
+      out = `${bits}${e.op}(${args})`;
+    }
+    ctx.memo.set(e, out);
+    return out;
+  } finally {
+    ctx.visiting.delete(e);
+  }
+}
 function conditionIdentity(condition) {
   if (condition?.kind === SYM.OP && condition.boolean && ['==', '!=', '<', '<=', '>', '>='].includes(condition.op)) {
     const mode = condition.signed === true ? 's' : condition.signed === false ? 'u' : 'n';
-    return `${mode}${condition.bits || 64}:${expressionText(condition)}`;
+    return `${mode}${condition.bits || 64}:${expressionIdentityKey(condition)}`;
   }
-  return expressionText(condition);
+  return expressionIdentityKey(condition);
 }
 function negate(condition) {
   if (!condition) return unknown('missing-condition');
@@ -210,7 +238,7 @@ export function expressionText(e, state = null, depth = 0) {
   if (e.kind === SYM.CONST) return e.value.toString();
   if (e.kind === SYM.SYMBOL) return e.name;
   if (e.kind === SYM.UNKNOWN) return 'unknown(' + e.reason + ')';
-  const ctx = state || { memo: new WeakMap(), visiting: new WeakSet(), nodes: 0 };
+  const ctx = (state && typeof state === 'object' && state.memo instanceof WeakMap) ? state : { memo: new WeakMap(), visiting: new WeakSet(), nodes: 0 };
   if (ctx.memo.has(e)) return ctx.memo.get(e);
   if (depth > EXPR_TEXT_MAX_DEPTH || ctx.nodes >= EXPR_TEXT_MAX_NODES || ctx.visiting.has(e)) return '<expr>';
   ctx.nodes += 1;
@@ -587,6 +615,7 @@ function branchCondition(inst, state, ir, opts, memo) {
     if (rejected) return rejected;
     const width = resolved.width;
     const a = inst.args[0] ? evalValue(inst.args[0].value, state, ir, opts, memo, new Set()) : unknown('missing-test-value');
+    if (!a || a.kind === SYM.UNKNOWN) return a || unknown('missing-test-value');
     const rawBit = inst.extra && inst.extra.bit != null ? inst.extra.bit : 0;
     let bit = null;
     if (typeof rawBit === 'bigint') bit = rawBit;

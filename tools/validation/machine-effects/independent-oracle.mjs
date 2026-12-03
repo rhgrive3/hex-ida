@@ -130,8 +130,8 @@ export function conditionHolds(nzcv, condition) {
     case 'lt': return N !== V;
     case 'gt': return Z === 0 && N === V;
     case 'le': return Z === 1 || N !== V;
-    case 'al': return true;
-    case 'nv': return false;
+    case 'al':
+    case 'nv': return true;
     default: throw new Error(`unsupported-condition: ${condition}`);
   }
 }

@@ -58,6 +58,7 @@ export async function runFreshBenchmark({
   if (!Number.isSafeInteger(limit) || limit < 0) throw new Error('fresh-benchmark-limit-invalid');
   if (!Number.isSafeInteger(functionTimeoutMs) || functionTimeoutMs < 100 || functionTimeoutMs > 900000) throw new Error('fresh-benchmark-function-timeout-invalid');
   if (!Number.isSafeInteger(setupTimeoutMs) || setupTimeoutMs < 1000 || setupTimeoutMs > 900000) throw new Error('fresh-benchmark-setup-timeout-invalid');
+  if (!Number.isSafeInteger(watchdogGraceMs) || watchdogGraceMs < 0 || watchdogGraceMs > 600000) throw new Error('fresh-benchmark-watchdog-grace-invalid');
 
   const manifest = loadManifest(manifestFile);
   const suiteRoot = path.dirname(manifestFile);
@@ -158,7 +159,10 @@ export async function runFreshBenchmark({
   const summaryPath = path.join(outputDir, 'fresh-summary.json');
   fs.writeFileSync(summaryPath, `${JSON.stringify(summary, null, 2)}\n`);
   log(`fresh summary -> ${summaryPath}`);
-  return { summary, summaryPath, exitCode:results.some(row => ['ERROR', 'CRASH'].includes(row.state)) ? 1 : 0 };
+  const hasFailure = results.length === 0 || results.some(row => [
+    'ERROR', 'CRASH', 'TIMEOUT', 'MISSING', 'MISSING_REFERENCE', 'HASH_MISMATCH', 'REFERENCE_HASH_MISMATCH',
+  ].includes(row.state));
+  return { summary, summaryPath, exitCode:hasFailure ? 1 : 0 };
 }
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : null;

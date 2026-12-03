@@ -487,9 +487,15 @@ export function liftDexMethod(methodIdx, dexImage, options = {}) {
       // 2addr binops: add-int/2addr (0xB0), sub-int/2addr (0xB1), etc.
       case 0xb0: case 0xb1: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6: case 0xb7: case 0xb8: case 0xb9: case 0xba:
         {
+          const names2Addr = {
+            0xb0: 'add-int/2addr', 0xb1: 'sub-int/2addr', 0xb2: 'mul-int/2addr',
+            0xb3: 'div-int/2addr', 0xb4: 'rem-int/2addr', 0xb5: 'and-int/2addr',
+            0xb6: 'or-int/2addr', 0xb7: 'xor-int/2addr', 0xb8: 'shl-int/2addr',
+            0xb9: 'shr-int/2addr', 0xba: 'ushr-int/2addr',
+          };
           const vA = formatByte & 0x0f;
           const vB = (formatByte >> 4) & 0x0f;
-          mnemonic = 'binop-2addr';
+          mnemonic = names2Addr[opcode] || 'add-int/2addr';
           locationReads.push({ kind: 'register', index: vA, bits: 32 });
           locationReads.push({ kind: 'register', index: vB, bits: 32 });
           locationWrites.push({ kind: 'register', index: vA, bits: 32 });
@@ -500,17 +506,23 @@ export function liftDexMethod(methodIdx, dexImage, options = {}) {
         }
         break;
 
-      // lit8 binops: add-int/lit8 (0xD8), sub-int/lit8 (0xD9), mul-int/lit8 (0xDA), div-int/lit8 (0xDB), and-int/lit8 (0xDD), or-int/lit8 (0xDE), xor-int/lit8 (0xDF)
+      // lit8 binops: add-int/lit8 (0xD8), rsub-int/lit8 (0xD9), mul-int/lit8 (0xDA), div-int/lit8 (0xDB), rem-int/lit8 (0xDC), and-int/lit8 (0xDD), or-int/lit8 (0xDE), xor-int/lit8 (0xDF)
       case 0xd8: case 0xd9: case 0xda: case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf:
         {
+          const namesLit8 = {
+            0xd8: 'add-int/lit8', 0xd9: 'rsub-int/lit8', 0xda: 'mul-int/lit8',
+            0xdb: 'div-int/lit8', 0xdc: 'rem-int/lit8', 0xdd: 'and-int/lit8',
+            0xde: 'or-int/lit8', 0xdf: 'xor-int/lit8',
+          };
           insnLen = 2;
           const vAA = formatByte;
           const words = view.getUint16(insnsStart + (pc + 1) * 2, true);
           const vBB = words & 0xff;
           let lit8 = (words >> 8) & 0xff;
           if (lit8 >= 128) lit8 -= 256;
-          mnemonic = 'binop-lit8';
+          mnemonic = namesLit8[opcode] || 'add-int/lit8';
           locationReads.push({ kind: 'register', index: vBB, bits: 32 });
+          consumedValues.push({ bits: 32, constant: lit8 });
           locationWrites.push({ kind: 'register', index: vAA, bits: 32 });
           producedValues.push({ bits: 32 });
           if (opcode === 0xdb || opcode === 0xdc) {

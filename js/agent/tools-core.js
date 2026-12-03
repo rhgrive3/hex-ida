@@ -77,7 +77,7 @@ function nonNegativeOffset(value) {
 }
 
 export function pageRows(value, limit, offset = 0) {
-  const meta = !Array.isArray(value) && value && typeof value === 'object' ? value : {};
+  const meta = value && typeof value === 'object' ? value : {};
   const rows = Array.isArray(value) ? value : (Array.isArray(meta.results) ? meta.results : []);
   const start = nonNegativeOffset(offset);
   const reportedRaw = meta.offset ?? meta.pageOffset ?? meta.pagination?.offset;
@@ -99,25 +99,37 @@ export function pageRows(value, limit, offset = 0) {
   const explicitTotal = hasExplicitTotal && Number.isSafeInteger(totalRaw) && totalRaw >= 0 ? totalRaw : null;
   const invalidTotal = hasExplicitTotal && explicitTotal == null;
   const returned = results.length;
-  let complete = meta.complete ?? meta.completeness?.complete;
-  const upstreamTruncated = Boolean(meta.truncated) || complete === false;
-  if (invalidTotal) {
+  const completeFlags = [meta.complete, meta.completeness?.complete];
+  const invalidCompleteness = [...completeFlags, meta.truncated]
+    .some((flag) => flag != null && typeof flag !== 'boolean');
+  let complete = completeFlags[0] ?? completeFlags[1];
+  const upstreamTruncated = meta.truncated === true || completeFlags.includes(false);
+  if (invalidTotal || invalidCompleteness || upstreamTruncated) {
     complete = false;
   } else if (complete == null) {
     if (explicitTotal != null) complete = start + returned >= explicitTotal && !upstreamTruncated;
     else complete = rows.length < limit && !upstreamTruncated;
   }
-  const total = invalidTotal ? null : (explicitTotal ?? (complete ? start + returned : (rows.length > limit ? rows.length : null)));
+  const sourceComplete = complete === true;
+  const localTruncated = sourceStart + returned < rows.length
+    || (explicitTotal != null && start + returned < explicitTotal);
+  if (localTruncated) complete = false;
+  const sourceOffset = reported ?? (rows.length > limit ? 0 : start);
+  const total = invalidTotal || invalidCompleteness ? null
+    : (explicitTotal ?? (sourceComplete ? sourceOffset + rows.length : (rows.length > limit ? rows.length : null)));
   const coverageRaw = meta.coverage ?? meta.completeness?.coverage;
-  let coverage = typeof coverageRaw === 'number' && Number.isFinite(coverageRaw) ? coverageRaw : NaN;
+  let coverage = !invalidCompleteness && typeof coverageRaw === 'number' && Number.isFinite(coverageRaw) ? coverageRaw : NaN;
   if (!Number.isFinite(coverage)) coverage = total ? Math.min(1, (start + returned) / total) : (complete ? 1 : null);
-  const reason = meta.reason ?? meta.completeness?.reason ?? (invalidTotal ? 'invalid-total' : (complete ? null : 'result-limit'));
+  if (localTruncated && total > 0 && Number.isFinite(coverage)) coverage = Math.min(coverage, (start + returned) / total);
+  const reason = invalidCompleteness ? 'invalid-completeness'
+    : (meta.reason ?? meta.completeness?.reason ?? (invalidTotal ? 'invalid-total' : (complete ? null : 'result-limit')));
+  const normalizedCoverage = Number.isFinite(coverage) ? Math.max(0, Math.min(1, coverage)) : null;
   return {
-    results, total, returned, offset: start, complete: Boolean(complete), truncated: !complete,
-    coverage: Number.isFinite(coverage) ? Math.max(0, Math.min(1, coverage)) : null, reason,
+    results, total, returned, offset: start, complete: complete === true, truncated: !complete,
+    coverage: normalizedCoverage, reason,
     ...(meta.scanned != null ? { scanned: meta.scanned } : {}),
     ...(meta.scanTotal != null ? { scanTotal: meta.scanTotal } : {}),
-    completeness: { complete: Boolean(complete), returned, total, coverage: Number.isFinite(coverage) ? Math.max(0, Math.min(1, coverage)) : null, reason },
+    completeness: { complete: complete === true, returned, total, coverage: normalizedCoverage, reason },
   };
 }
 
@@ -393,7 +405,7 @@ export function createAgentTools(context, opts) {
       const addr = requiredAddress(address); const limit = bounded(options && options.limit, 100, 1, 1000);
       const offset = bounded(options && options.offset, 0, 0, 1000000);
       const request = Math.min(1000000, offset + limit + 1);
-      const q = programQuery(ctx, typeof ctx?.program?.indirectCallersOf === 'function' ? 'indirectCallersOf' : 'callersOf', [addr, request]);
+      const q = programQuery(ctx, typeof ctx?.program?.allCallersOf === 'function' ? 'allCallersOf' : 'callersOf', [addr, request]);
       const { rows: raw, meta, valid } = programResultRows(q);
       const page = raw.slice(offset, offset + limit);
       const results = page.map((r) => ({ ...r, name: nameFor(ctx, r.addr ?? r.function ?? r.functionAddress) }));

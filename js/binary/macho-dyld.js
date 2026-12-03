@@ -1926,8 +1926,8 @@ function decodeChainedImportOrdinal(raw, bits) {
 
 function dylibForOrdinal(image, ordinal) {
   if (ordinal === 0) return null;
-  if (ordinal === -1 || ordinal === 0xff) return '<main-executable>';
-  if (ordinal === -2 || ordinal === 0xfe) return '<flat-lookup>';
+  if (ordinal === -1) return '<main-executable>';
+  if (ordinal === -2) return '<flat-lookup>';
   if (ordinal === -3) return '<weak-lookup>';
   return ordinal > 0 ? image.libraries[ordinal - 1] || null : null;
 }

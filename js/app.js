@@ -3441,7 +3441,7 @@ export class App {
         return this.workspace?.bind();
       })
       .then((project)=>{
-        if(!project || openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return null;
+        if(!project || this._lifecycleController?.signal?.aborted || openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return null;
         this.activeProject=project;
         return project;
       })
@@ -3993,7 +3993,7 @@ export class App {
         return this.workspace?.bind();
       })
       .then((project)=>{
-        if(!project || epoch !== this.backend.gen || this.store.get('sliceIndex') !== index) return null;
+        if(!project || this._lifecycleController?.signal?.aborted || epoch !== this.backend.gen || this.store.get('sliceIndex') !== index) return null;
         this.activeProject=project;
         return project;
       })

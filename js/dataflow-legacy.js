@@ -809,6 +809,7 @@ function plainAccessors(model, insns, already, self) {
     let want = 'x0';
     for (let k = at - 1; k >= 0 && at - k <= 12; k--) {
       const insn = insns[k];
+      if (insn.isCall || (insn.isBranch && !insn.isConditional) || insn.isReturn) break;
       if (!insn.writes.includes(want)) continue;
       if (insn.memory && insn.memory.kind === 'load') {
         const loc = locationKey(insn.memory);

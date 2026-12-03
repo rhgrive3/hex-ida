@@ -729,19 +729,38 @@ function rewriteLocalDeclarationLine(line, typeResolver, varTypeMap, initialInBl
       }
       if (validMulti) {
         if (!anyOverride) return line;
-        const overriddenDecls = [];
-        const remaining = [];
-        for (const it of parsedItems) {
-          const initPart = it.initExpr !== undefined ? ` = ${it.initExpr}` : '';
-          if (it.override) {
-            overriddenDecls.push(`${formatTypedDecl(it.override, it.name, it.arr)}${initPart};`);
-          } else {
-            remaining.push(`${it.stars}${it.name}${it.arr}${initPart}`);
+        const hasAnyInit = parsedItems.some((it) => it.initExpr !== undefined);
+        const segments = [];
+        if (hasAnyInit) {
+          let remaining = [];
+          const flushRemaining = () => {
+            if (remaining.length > 0) {
+              segments.push(`${baseType} ${remaining.join(', ')};`);
+              remaining = [];
+            }
+          };
+          for (const it of parsedItems) {
+            const initPart = it.initExpr !== undefined ? ` = ${it.initExpr}` : '';
+            if (it.override) {
+              flushRemaining();
+              segments.push(`${formatTypedDecl(it.override, it.name, it.arr)}${initPart};`);
+            } else {
+              remaining.push(`${it.stars}${it.name}${it.arr}${initPart}`);
+            }
           }
-        }
-        const segments = [...overriddenDecls];
-        if (remaining.length > 0) {
-          segments.push(`${baseType} ${remaining.join(', ')};`);
+          flushRemaining();
+        } else {
+          const remaining = [];
+          for (const it of parsedItems) {
+            if (it.override) {
+              segments.push(`${formatTypedDecl(it.override, it.name, it.arr)};`);
+            } else {
+              remaining.push(`${it.stars}${it.name}${it.arr}`);
+            }
+          }
+          if (remaining.length > 0) {
+            segments.push(`${baseType} ${remaining.join(', ')};`);
+          }
         }
         const trailingSpace = commentSuffix ? ' ' : '';
         return `${leadWs}${segments.join(' ')}${trailingSpace}${commentSuffix}`;
@@ -863,7 +882,7 @@ function extractCxxOverlayInfo(cxxEvidence) {
 /* ── Struct Field Dereference Rewriting ─────────────────────────────────── */
 
 const INNER_CAST_RE_SRC = '(?:\\(\\s*(?:(?:const|volatile|restrict)\\s+)*(?:uintptr_t|intptr_t|uint64_t|uint64|int64_t|size_t|unsigned\\s+char\\s*\\*|char\\s*\\*|uint8_t\\s*\\*|int8_t\\s*\\*|void\\s*\\*|BYTE\\s*\\*)\\s*\\)\\s*)';
-const DEREF_OFFSET_RE = new RegExp(`\\*\\s*\\(\\s*[^()]+?\\*+\\s*\\)\\s*${INNER_CAST_RE_SRC}*\\(\\s*${INNER_CAST_RE_SRC}*\\(?\\s*([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\)?\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)[uUlL]*\\s*\\)`, 'g');
+const DEREF_OFFSET_RE = new RegExp(`\\*\\s*\\(\\s*[^()]+?\\*+\\s*\\)\\s*${INNER_CAST_RE_SRC}*\\(\\s*(${INNER_CAST_RE_SRC}*)\\(?\\s*([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\)?\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)[uUlL]*\\s*\\)`, 'g');
 const DEREF_ZERO_RE = new RegExp(`\\*\\s*\\(\\s*[^()]+?\\*+\\s*\\)\\s*${INNER_CAST_RE_SRC}*(?:\\(\\s*${INNER_CAST_RE_SRC}*\\(?\\s*([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\)?\\s*\\)|([A-Za-z_$][A-Za-z0-9_$]*)\\b(?!\\s*(?:[+\\-*/%&|^\\[(.]|->)))`, 'g');
 
 function resolveStructField(varName, offsetBig, varTypeMap, structsByName, cxxReceiverVars, cxxMemberFields) {
@@ -882,6 +901,35 @@ function resolveStructField(varName, offsetBig, varTypeMap, structsByName, cxxRe
   return null;
 }
 
+const BYTE_STRIDE_PTR_TYPE_RE = /^(?:(?:const|volatile|restrict)\s+)*(?:(?:unsigned|signed)\s+char|char|uint8_t|int8_t|uint8|int8|void|BYTE|byte)\s*\*\s*(?:(?:const|volatile|restrict)\s*)*$/i;
+
+function collectOriginalNonBytePtrVars(rawLines, sigIdx, varRenameMap) {
+  const out = new Set();
+  const record = (typeStr, name) => {
+    if (!typeStr || !name) return;
+    if (!typeStr.includes('*')) return;
+    if (BYTE_STRIDE_PTR_TYPE_RE.test(typeStr.trim())) return;
+    out.add(name);
+    const renamed = varRenameMap?.get(name);
+    if (renamed) out.add(renamed);
+  };
+  if (sigIdx >= 0 && rawLines[sigIdx]) {
+    const sm = SIG_LINE_RE.exec(rawLines[sigIdx]);
+    if (sm && sm[4]) {
+      for (const param of splitTopLevelCommas(sm[4])) {
+        const parsed = parseParamEntry(param);
+        if (parsed.name && parsed.type) record(parsed.type, parsed.name);
+      }
+    }
+  }
+  const localPtrDeclRe = /^\s*([A-Za-z_][A-Za-z0-9_\s*]*?\*)\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:=|;|,)/;
+  for (let i = Math.max(0, sigIdx + 1); i < rawLines.length; i += 1) {
+    const m = localPtrDeclRe.exec(rawLines[i]);
+    if (m) record(m[1], m[2]);
+  }
+  return out;
+}
+
 function rewriteStructDerefsInLine(
   line,
   varTypeMap,
@@ -889,6 +937,7 @@ function rewriteStructDerefsInLine(
   cxxReceiverVar,
   cxxMemberFields,
   initialInBlockComment = false,
+  origNonBytePtrVars = null,
 ) {
   if (structsByName.size === 0 && cxxMemberFields.size === 0) return line;
   if (!line.includes('*')) return line;
@@ -902,8 +951,12 @@ function rewriteStructDerefsInLine(
     let m;
     while ((m = regex.exec(cur)) !== null) {
       if (mask[m.index] !== 1) continue;
-      const varName = m[1] || m[2];
-      const offsetBig = hasOffset ? toBigIntSafe(m[2]) : 0n;
+      const innerByteCast = hasOffset ? (m[1] || '') : '';
+      const varName = hasOffset ? m[2] : (m[1] || m[2]);
+      const offsetBig = hasOffset ? toBigIntSafe(m[3]) : 0n;
+      if (hasOffset && !innerByteCast.trim() && origNonBytePtrVars && origNonBytePtrVars.has(varName)) {
+        continue;
+      }
       const fieldName = resolveStructField(
         varName,
         offsetBig,
@@ -1382,6 +1435,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
     }
   }
 
+  const origNonBytePtrVars = collectOriginalNonBytePtrVars(rawLines, sigIdx, varRenameMap);
   const outRawLines = new Array(rawLines.length);
   const outMetaLines = metaLines ? metaLines.map((l) => (l ? { ...l } : l)) : null;
 
@@ -1429,6 +1483,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
         cxxReceiverVars,
         cxxInfo.memberFields,
         startInBlockComment,
+        origNonBytePtrVars,
       );
       if (wantObjcC) {
         line = rewriteObjcToCInLine(line, 0, startInBlockComment);

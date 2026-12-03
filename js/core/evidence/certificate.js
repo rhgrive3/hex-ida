@@ -195,7 +195,8 @@ export async function replayEvidenceCertificate(input, { world, assumptions, wor
   sha256Text(cert.contentSha256); exactString(cert.id, 'certificate-id');
   exactInteger(cert.graphRevision, 'certificate-graph-revision');
   const roots = stringSet(cert.roots, 'certificate-roots', 128);
-  if (!roots.length || !Array.isArray(cert.nodes) || !Array.isArray(cert.edges) || !Array.isArray(cert.byteRanges) || !Array.isArray(cert.frontier)) contractFail('certificate-shape');
+  if (!roots.length || !Array.isArray(cert.nodes) || !Array.isArray(cert.edges) || !Array.isArray(cert.byteRanges) || !Array.isArray(cert.frontier)
+    || cert.proofStatus !== 'not-checked' || typeof cert.graphClosed !== 'boolean' || cert.graphClosed !== (cert.frontier.length === 0)) contractFail('certificate-shape');
   if (cert.nodes.length > work.limits.nodes || cert.edges.length > work.limits.edges) contractFail('certificate-replay-budget');
   const { id, contentSha256, ...body } = cert;
   const checkerRevision = checkers instanceof CertificateCheckerRegistry ? checkers.revision : null;

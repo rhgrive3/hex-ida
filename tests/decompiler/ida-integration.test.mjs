@@ -505,7 +505,7 @@ test('W5-L6: pointer deref/subscript type inference, 2D addr-deref cast folding,
     unsigned int stack_buf[16] = {0};
     return *(unsigned int *)((unsigned __int64)stack_buf + 16ULL * r + c * 4);
 }`);
-  assert.match(addr2d, /stack_buf\[(?:4 \* r|r \* 4) \+ c\]/, '2D byte-offset deref should fold to clean array subscript');
+  assert.match(addr2d, /stack_buf\[(?:4(?:ULL)? \* r|r \* 4(?:ULL)?) \+ c\]/, '2D byte-offset deref should fold to clean array subscript');
   assert.doesNotMatch(addr2d, /\(unsigned __int64\)/, 'redundant (unsigned __int64) cast should be eliminated');
 
   // Pointer parameter with matching element type folds directly to p[idx] without extra ((T *)p) cast
@@ -566,15 +566,17 @@ loc_done:
 }`);
   assert.doesNotMatch(deadZeroStmt, /v1 = 0;/, 'dead v1 = 0 store overwritten before any read should be removed');
 
-  // Reexecutable mode must remain untouched (preserves (uintptr_t) casts and standard C)
-  const reexecSrc = `uint64_t h(uint64_t x0) {
+  // Reexecutable mode preserves (void) call casts, valid C11 pointer casts on 64-bit ints, and (uintptr_t) on <64-bit ints
+  const reexecSrc = `uint64_t h(uint64_t x0, int narrow) {
   uint32_t *p = (uint32_t *)(uintptr_t)x0;
-  (void)foo(p);
+  void *q = (void *)(uintptr_t)narrow;
+  (void)foo(p, q);
   return x0;
 }`;
   const reexec = liftReexecutableText(reexecSrc).code;
   assert.match(reexec, /\(void\)foo\(/, 'liftReexecutableText must preserve (void) call casts');
-  assert.match(reexec, /\(uintptr_t\)/, 'liftReexecutableText must preserve (uintptr_t) casts');
+  assert.match(reexec, /\(uint32_t \*\)(?:\(uintptr_t\))?x0\b/, 'liftReexecutableText keeps valid C11 pointer cast on uint64_t x0');
+  assert.match(reexec, /\(void \*\)\(uintptr_t\)narrow\b/, 'liftReexecutableText must preserve (uintptr_t) on <64-bit int');
 });
 
 test('W6-L6: O0 register-spill chain, equality-only copy, store RHS cast strip, and signedness/reexecutable guards', () => {
@@ -672,14 +674,16 @@ int f(int x)
 }`);
   assert.doesNotMatch(cppExt, /^extern\b/m, 'C++ demangled extern prototype should be hidden in IDA view');
 
-  // 5. Reexecutable safety guard: preserves (void *), (uintptr_t), and extern prelude
+  // 5. Reexecutable safety guard: preserves extern prelude, C11 pointer cast on uint64_t, and (uintptr_t) on float/double
   const reexecSrc = `extern uint64 std::forward<foo::'lambda'(int*)>(uint64);
-void *keep_reexec(void *arr, uint64_t sz) {
+void *keep_reexec(void *arr, uint64_t sz, double d) {
     uint32_t *p = (uint32_t *)arr;
-    helper((void *)p);
+    void *q = (void *)(uintptr_t)d;
+    helper((void *)p, q);
     return (void *)(uintptr_t)sz;
 }`;
   const reexec = liftReexecutableText(reexecSrc).code;
   assert.match(reexec, /^extern\b/m, 'liftReexecutableText must preserve extern prelude');
-  assert.match(reexec, /\(uintptr_t\)/, 'liftReexecutableText must preserve (uintptr_t)');
+  assert.match(reexec, /\(void \*\)\(uintptr_t\)d\b/, 'liftReexecutableText must preserve (uintptr_t) on double');
+  assert.match(reexec, /return\s+\(void \*\)(?:\(uintptr_t\))?sz;/, 'liftReexecutableText keeps valid C11 (void *) cast on uint64_t sz');
 });

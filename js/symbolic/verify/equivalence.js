@@ -269,7 +269,7 @@ export async function verifyBoundedEquivalence({
           if (item && item.kind && item.sort) {
             normalized.push(item);
           } else {
-            const itemTrans = translateSemanticIR(item, { ir: beforeIr, ...options });
+            const itemTrans = translateSemanticIR(item, { ir: beforeIr, symbolicArgs: /** @type {any} */ (correspondence).beforeArgs || /** @type {any} */ (options).symbolicArgs || {}, ...options });
             if (!itemTrans.expression) {
               return Object.freeze({
                 verdict: VERDICT.UNKNOWN,
@@ -292,7 +292,7 @@ export async function verifyBoundedEquivalence({
       } else if (preconditions.kind && preconditions.sort) {
         sortPreconditionExpr = preconditions;
       } else {
-        const sortPreconditionTrans = translateSemanticIR(preconditions, { ir: beforeIr, ...options });
+        const sortPreconditionTrans = translateSemanticIR(preconditions, { ir: beforeIr, symbolicArgs: /** @type {any} */ (correspondence).beforeArgs || /** @type {any} */ (options).symbolicArgs || {}, ...options });
         if (!sortPreconditionTrans.expression) {
           return Object.freeze({
             verdict: VERDICT.UNKNOWN,
@@ -385,6 +385,36 @@ export async function verifyBoundedEquivalence({
     solverResult: null,
     evidence: null,
   });
+  const beforeSymbolByIdentity = new Map();
+  const symbolIdentityKey = (sym) => {
+    if (!sym || sym.kind !== EXPR_KIND.FRESH_SYMBOL) return null;
+    const meta = sym.meta && typeof sym.meta === 'object' ? sym.meta : {};
+    const sortKind = sym.sort?.kind ?? '';
+    const sortWidth = sym.sort?.width ?? '';
+    if (meta.source === 'argument') {
+      return `arg|${String(meta.reg ?? '')}|${String(meta.argIndex ?? '')}|${String(sym.name ?? '')}|${sortKind}|${sortWidth}`;
+    }
+    return `sym|${String(sym.name ?? '')}|${sortKind}|${sortWidth}`;
+  };
+  for (const sym of collectFreshSymbols(beforeExpr)) {
+    const key = symbolIdentityKey(sym);
+    if (key && !beforeSymbolByIdentity.has(key)) beforeSymbolByIdentity.set(key, sym);
+  }
+  const unifyWithBeforeSymbols = (expr) => {
+    if (!expr || typeof expr !== 'object' || beforeSymbolByIdentity.size === 0) return expr;
+    const remap = new Map();
+    for (const sym of collectFreshSymbols(expr)) {
+      const key = symbolIdentityKey(sym);
+      if (key && beforeSymbolByIdentity.has(key)) {
+        const target = beforeSymbolByIdentity.get(key);
+        if (target !== sym) remap.set(sym, target);
+      } else if (key) {
+        beforeSymbolByIdentity.set(key, sym);
+      }
+    }
+    return remap.size > 0 ? replaceSymbols(expr, remap) : expr;
+  };
+  const precondSymbolicArgs = /** @type {any} */ (correspondence).beforeArgs || /** @type {any} */ (options).symbolicArgs || {};
   if (preconditions) {
     if (Array.isArray(preconditions)) {
       const normalized = [];
@@ -392,26 +422,26 @@ export async function verifyBoundedEquivalence({
         if (item && item.kind && item.sort) {
           normalized.push(item);
         } else {
-          const itemTrans = translateSemanticIR(item, { ir: beforeIr, ...options });
+          const itemTrans = translateSemanticIR(item, { ir: beforeIr, symbolicArgs: precondSymbolicArgs, ...options });
           pTransList.push(itemTrans);
           pAssumptions.push(...(itemTrans.assumptions || []));
           pUnsupported.push(...(itemTrans.unsupportedEntities || []));
           pUnknowns += itemTrans.semanticUnknowns || 0;
           if (!itemTrans.expression) return failPreconditionTranslation();
-          normalized.push(itemTrans.expression);
+          normalized.push(unifyWithBeforeSymbols(itemTrans.expression));
         }
       }
       pExpr = normalized;
     } else if (preconditions.kind && preconditions.sort) {
       pExpr = preconditions;
     } else {
-      const pTrans = translateSemanticIR(preconditions, { ir: beforeIr, ...options });
+      const pTrans = translateSemanticIR(preconditions, { ir: beforeIr, symbolicArgs: precondSymbolicArgs, ...options });
       pTransList.push(pTrans);
       pAssumptions.push(...(pTrans.assumptions || []));
       pUnsupported.push(...(pTrans.unsupportedEntities || []));
       pUnknowns += pTrans.semanticUnknowns || 0;
       if (!pTrans.expression) return failPreconditionTranslation();
-      pExpr = pTrans.expression;
+      pExpr = unifyWithBeforeSymbols(pTrans.expression);
     }
   }
   if (Array.isArray(pExpr)) pExpr = pExpr.map((expr) => replaceSymbols(expr, symbolReplacements));

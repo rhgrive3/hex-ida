@@ -461,6 +461,9 @@ export function validatePatchEntries(entries, name = 'user.patches') {
         if (err instanceof ProjectFormatError && err.code === 'resource-limit') throw err;
         throw new ProjectFormatError(`${name}[${index}].addr is invalid`, 'HEX_PROJECT_INVALID_PATCH');
       }
+      if (entry.bytes instanceof Uint8Array) {
+        items[index] = { ...entry, bytes: Array.from(entry.bytes) };
+      }
       ranges.push({ start, end: start + BigInt(legacyBytesLen), index });
       continue;
     }
@@ -475,6 +478,13 @@ export function validatePatchEntries(entries, name = 'user.patches') {
     }
     if (beforeLen !== afterLen) {
       throw new ProjectFormatError(`${name}[${index}] before/after length mismatch`, 'HEX_PROJECT_INVALID_PATCH');
+    }
+    if (entry.before instanceof Uint8Array || entry.after instanceof Uint8Array) {
+      items[index] = {
+        ...entry,
+        ...(entry.before instanceof Uint8Array ? { before: Array.from(entry.before) } : {}),
+        ...(entry.after instanceof Uint8Array ? { after: Array.from(entry.after) } : {}),
+      };
     }
     ranges.push({ start, end: start + BigInt(afterLen), index });
   }

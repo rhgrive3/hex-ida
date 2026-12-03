@@ -106,12 +106,13 @@ export function filterDirtyFiles(statusText) {
 }
 
 export function getProductIdentity() {
-  const status = git(['status', '--porcelain=v1', '--untracked-files=all']) ?? '';
-  const dirtyFiles = filterDirtyFiles(status);
+  const rawStatus = git(['status', '--porcelain=v1', '--untracked-files=all']);
+  const statusFailed = rawStatus === null;
+  const dirtyFiles = statusFailed ? ['git-status-failed'] : filterDirtyFiles(rawStatus);
   return Object.freeze({
     commitSha: git(['rev-parse', 'HEAD']) || '0'.repeat(40),
     treeSha: git(['rev-parse', 'HEAD^{tree}']) || '0'.repeat(40),
-    clean: dirtyFiles.length === 0,
+    clean: !statusFailed && dirtyFiles.length === 0,
     dirtyFiles,
     branch: git(['rev-parse', '--abbrev-ref', 'HEAD']) || 'unknown',
   });

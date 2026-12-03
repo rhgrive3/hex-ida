@@ -10,8 +10,13 @@ let semanticModulePromise = null;
 let provenanceModulePromise = null;
 let processing = false;
 let activeId = null;
+let latestGeneration = null;
 const queue = [];
 const cancelledIds = new Set();
+
+function isStaleGeneration(message) {
+  return message?.generation != null && latestGeneration != null && message.generation < latestGeneration;
+}
 
 function exactAddress(value, code) {
   if (typeof value === 'bigint' && value >= 0n && value <= MAX_U64) return value;
@@ -162,14 +167,16 @@ async function revalidateAndAnalyze(message) {
 }
 
 async function run(message) {
+  if (isStaleGeneration(message)) return;
   activeId = message.id;
+  const genFields = message.generation != null ? { generation:message.generation } : {};
   try {
     const result = await revalidateAndAnalyze(message);
-    if (cancelledIds.delete(message.id) || result == null) return;
-    self.postMessage({ id:message.id, ok:true, result });
+    if (cancelledIds.delete(message.id) || isStaleGeneration(message) || result == null) return;
+    self.postMessage({ id:message.id, ...genFields, ok:true, result });
   } catch (error) {
-    if (cancelledIds.delete(message.id)) return;
-    self.postMessage({ id:message.id, ok:false, error:error?.message || String(error) });
+    if (cancelledIds.delete(message.id) || isStaleGeneration(message)) return;
+    self.postMessage({ id:message.id, ...genFields, ok:false, error:error?.message || String(error) });
   } finally {
     if (activeId === message.id) activeId = null;
     cancelledIds.delete(message.id);
@@ -182,7 +189,7 @@ async function processQueue() {
   try {
     while (queue.length) {
       const message = queue.shift();
-      if (cancelledIds.delete(message.id)) continue;
+      if (cancelledIds.delete(message.id) || isStaleGeneration(message)) continue;
       await run(message);
     }
   } finally {
@@ -208,8 +215,18 @@ self.onmessage = (event) => {
     self.postMessage({ id:message.id, ok:false, error:'x86-semantic-function-decoder-revalidation-message-invalid' });
     return;
   }
+  if (message.generation != null) {
+    if (latestGeneration != null && message.generation < latestGeneration) return;
+    if (latestGeneration == null || message.generation > latestGeneration) {
+      latestGeneration = message.generation;
+      for (let i = queue.length - 1; i >= 0; i--) {
+        if (isStaleGeneration(queue[i])) queue.splice(i, 1);
+      }
+    }
+  }
   if (queue.length >= MAX_QUEUE_LENGTH) {
-    self.postMessage({ id:message.id, ok:false, error:'x86-semantic-function-decoder-revalidation-queue-full' });
+    const genFields = message.generation != null ? { generation:message.generation } : {};
+    self.postMessage({ id:message.id, ...genFields, ok:false, error:'x86-semantic-function-decoder-revalidation-queue-full' });
     return;
   }
   queue.push(message);

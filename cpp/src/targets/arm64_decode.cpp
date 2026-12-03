@@ -1190,18 +1190,49 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
     return 1;
   }
 
-  // NEON structure LD1..4 / ST1..4
+  // NEON structure LD1..4 / ST1..4 (multiple structures & single structure / LD1R..4R)
   if (is_neon_struct_ldst(w)) {
     const bool is_load = ((w >> 22) & 1U) != 0U;
     const bool is_post = ((w >> 23) & 1U) != 0U;
     const bool is_q = ((w >> 30) & 1U) != 0U;
-    const uint8_t elem_size = static_cast<uint8_t>(1U << ((w >> 10) & 3U));
+    const bool is_single = ((w >> 24) & 1U) != 0U;
+    uint8_t elem_size = 1U;
+    uint8_t total_size = is_q ? 16U : 8U;
+    if (is_single) {
+      const uint32_t r_bit = (w >> 21) & 1U;
+      const uint32_t op3 = (w >> 13) & 7U;
+      const uint32_t sz_field = (w >> 10) & 3U;
+      const uint32_t struct_count = (((op3 & 1U) << 1U) | r_bit) + 1U;
+      const uint32_t scale_grp = op3 >> 1U;
+      if (scale_grp == 3U) {
+        // LD1R / LD2R / LD3R / LD4R
+        elem_size = static_cast<uint8_t>(1U << sz_field);
+      } else if (scale_grp == 0U) {
+        elem_size = 1U;
+      } else if (scale_grp == 1U) {
+        elem_size = 2U;
+      } else {
+        elem_size = ((sz_field & 1U) == 0U) ? 4U : 8U;
+      }
+      total_size = static_cast<uint8_t>(elem_size * struct_count);
+    } else {
+      const uint32_t op4 = (w >> 12) & 0xFU;
+      uint32_t reg_count = 1U;
+      switch (op4) {
+        case 0x0U: case 0x2U: reg_count = 4U; break;
+        case 0x4U: case 0x6U: reg_count = 3U; break;
+        case 0x8U: case 0xAU: reg_count = 2U; break;
+        default: reg_count = 1U; break;
+      }
+      elem_size = static_cast<uint8_t>(1U << ((w >> 10) & 3U));
+      total_size = static_cast<uint8_t>((is_q ? 16U : 8U) * reg_count);
+    }
     out->valid = 1U;
     out->load = is_load ? 1U : 0U;
     out->store = is_load ? 0U : 1U;
     out->vector = 1U;
     out->element_size = elem_size;
-    out->size = is_q ? 16U : 8U;
+    out->size = total_size;
     out->base = reg_rn(w);
     out->reg = reg_rd(w);
     out->mode = is_post ? HEX_ARM64_MEM_MODE_POST : HEX_ARM64_MEM_MODE_OFFSET;
@@ -1281,9 +1312,13 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
         out->atomic_op = load ? HEX_ARM64_ATOMIC_EXCL_LOAD : HEX_ARM64_ATOMIC_EXCL_STORE;
       }
       out->ordering = make_ordering(load && release_bit, !load && release_bit);
+      out->acquire = (load && release_bit) ? 1U : 0U;
+      out->release = (!load && release_bit) ? 1U : 0U;
     } else {
       out->atomic_op = load ? HEX_ARM64_ATOMIC_ACQ_LOAD : HEX_ARM64_ATOMIC_REL_STORE;
       out->ordering = load ? HEX_ARM64_ORDER_ACQUIRE : HEX_ARM64_ORDER_RELEASE;
+      out->acquire = load ? 1U : 0U;
+      out->release = load ? 0U : 1U;
     }
     if (pair) {
       out->has_reg2 = 1U;

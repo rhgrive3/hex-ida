@@ -240,6 +240,7 @@ function sanitizeLinesForAnalysis(lines) {
 function isPureSpillRhs(rhs) {
   if (!rhs || !rhs.trim()) return false;
   if (CALL_IN_RHS_RE.test(rhs)) return false;
+  if (/\)\s*\(/.test(rhs)) return false;
   if (INC_DEC_RE.test(rhs)) return false;
   if (VOLATILE_RE.test(rhs)) return false;
   if (rhs.includes('=')) return false;

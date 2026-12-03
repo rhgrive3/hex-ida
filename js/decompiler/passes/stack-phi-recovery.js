@@ -631,7 +631,8 @@ function resolveStackBeforeInner(ir, blockIndex, beforeRow, key, size, maps, opt
     if (!condition) return { value: null, cycleTainted: taintState.cycleTainted };
     retainRecoverySource(maps, control.term);
     const bits = size * 8;
-    const signed = condition.compareSigned ?? incoming[0]?.signed ?? incoming[1]?.signed ?? null;
+    const s0 = incoming[0]?.signed ?? null, s1 = incoming[1]?.signed ?? null;
+    const signed = s0 === s1 ? s0 : (s0 == null ? s1 : (s1 == null ? s0 : null));
 
     // `yesIndex` is the machine branch target (condition true), `noIndex` is the
     // fallthrough arm. armIndex() handles a direct-to-merge edge by selecting the

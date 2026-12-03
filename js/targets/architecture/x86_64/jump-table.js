@@ -108,8 +108,34 @@ function initialRegister(registerValue) {
   return { kind:'input-register', registerId:registerValue.physicalId, widthBits:registerValue.physicalBits };
 }
 
+function canonicalRegisterId(id) {
+  return typeof id === 'string' && id.trim() ? id.trim().toLowerCase() : null;
+}
+
+function expressionReferencesRegister(value, targetId, depth = 0) {
+  if (!value || typeof value !== 'object' || depth > MAX_EXPRESSION_DEPTH) return false;
+  if (value.kind === 'input-register') return canonicalRegisterId(value.registerId) === targetId;
+  for (const key of Object.keys(value)) {
+    const child = value[key];
+    if (child && typeof child === 'object') {
+      if (expressionReferencesRegister(child, targetId, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+function invalidateRegister(state, physicalId) {
+  const canonical = canonicalRegisterId(physicalId);
+  if (!canonical) return;
+  // Store OPAQUE_EXPRESSION instead of deleting so readRegister() cannot
+  // fall back to initialRegister() and resurrect the entry-time value.
+  state.registers.set(canonical, OPAQUE_EXPRESSION);
+  if (canonical === 'rbp') state.stack = [];
+}
+
 function readRegister(registerValue, state) {
-  let value = state.registers.get(registerValue.physicalId) ?? initialRegister(registerValue);
+  const canonical = canonicalRegisterId(registerValue.physicalId) ?? registerValue.physicalId;
+  let value = state.registers.get(canonical) ?? initialRegister(registerValue);
   if (registerValue.viewBits < registerValue.physicalBits) {
     const lsb = Number.isSafeInteger(registerValue.lsb) && registerValue.lsb >= 0 ? registerValue.lsb : 0;
     value = lsb > 0
@@ -546,12 +572,16 @@ export function resolveX86SwitchTables(instructions, memorySegments, classifyCon
       // the narrow resolver does not model. It never carries a prior value or
       // flags proof through an unrecognized state change.
       if (family !== 'nop') {
+        const writtenIds = new Set();
         for (const item of instruction.detail.operands) {
           if (!['write', 'read-write'].includes(item?.access)) continue;
           const written = register(item);
           if (written) {
-            state.registers.delete(written.physicalId);
-            if (written.physicalId === 'rbp') state.stack = [];
+            const canonical = canonicalRegisterId(written.physicalId);
+            if (canonical) {
+              writtenIds.add(canonical);
+              invalidateRegister(state, canonical);
+            }
           } else if (item?.type === 'memory') {
             if (!storeStackValue(item, null, state)) state.stack = [];
           }
@@ -560,12 +590,21 @@ export function resolveX86SwitchTables(instructions, memorySegments, classifyCon
         for (const list of implicitLists) {
           if (!Array.isArray(list)) continue;
           for (const regItem of list) {
-            const physId = typeof regItem === 'string'
-              ? regItem.toLowerCase()
+            const rawId = typeof regItem === 'string'
+              ? regItem
               : (typeof regItem?.physicalId === 'string' ? regItem.physicalId : null);
-            if (physId) {
-              state.registers.delete(physId);
-              if (physId === 'rbp') state.stack = [];
+            const canonical = canonicalRegisterId(rawId);
+            if (canonical) {
+              writtenIds.add(canonical);
+              invalidateRegister(state, canonical);
+            }
+          }
+        }
+        if (comparison && writtenIds.size > 0) {
+          for (const canonical of writtenIds) {
+            if (expressionReferencesRegister(comparison.lhs, canonical)) {
+              comparison = null;
+              break;
             }
           }
         }

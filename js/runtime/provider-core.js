@@ -376,12 +376,15 @@ export class DebugAdapterRuntimeProvider {
         // the shared transport. A stale/orphaned session can never disconnect a
         // successor session's live connection or clear its reservation.
         if (this.activeSession !== session) return;
-        if (disconnectPending || connectedBySession) {
-          disconnectPending = true;
-          await this.adapter.disconnect();
+        try {
+          if (disconnectPending || connectedBySession) {
+            disconnectPending = true;
+            await this.adapter.disconnect();
+          }
+        } finally {
           disconnectPending = false;
+          if (this.activeSession === session) this.activeSession = null;
         }
-        this.activeSession = null;
       },
     });
     session.epoch = nextSessionEpoch;

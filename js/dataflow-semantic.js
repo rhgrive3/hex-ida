@@ -519,7 +519,7 @@ export function valueBefore(ir, inst, reg) {
     if (!block) break;
     let best = null;
     for (const p of block.phis || []) {
-      if (p.dst && p.dst.reg === reg && (b !== inst.block || p.row == null || p.row < beforeRow)) best = p.dst;
+      if (p.dst && p.dst.reg === reg && (b !== inst.block || p.row == null || p.row <= beforeRow)) best = p.dst;
     }
     for (const i of block.insts || []) {
       if (b === inst.block && i.row >= beforeRow) break;

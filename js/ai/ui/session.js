@@ -260,9 +260,32 @@ export class AiSession {
     if (!this.storage || this.busy) return false;
     const next = this.storage.namespace();
     if (next === this.namespace) return false;
-    this.flushSave(this.namespace);
+    const prevNamespace = this.namespace;
+    const prevCurrent = this.current;
+    const localContext = this.engine && this.engine.localContext;
+    let projectId = null;
+    let binaryHash = null;
+    try { projectId = localContext?.projectId || null; } catch {}
+    try { binaryHash = localContext?.binaryHash || null; } catch {}
+    const isProjectPromotion = Boolean(
+      projectId && next === projectId && (prevNamespace === binaryHash || prevNamespace === 'default')
+    );
+    this.flushSave(prevNamespace);
     this.namespace = next;
-    this.conversations = this.restore(this.current.mode, this.current.style, this.current.scope);
+    const restored = this.restore(prevCurrent.mode, prevCurrent.style, prevCurrent.scope);
+    if (isProjectPromotion && prevCurrent?.turns?.length > 0) {
+      const hasExistingInTarget = restored.some((conv) => conv.id === prevCurrent.id);
+      if (!hasExistingInTarget) {
+        prevCurrent.namespace = next;
+        const nonEmptyRestored = restored.filter((conv) => conv.turns && conv.turns.length > 0);
+        this.conversations = [...nonEmptyRestored, prevCurrent];
+        this.current = prevCurrent;
+        this.flushSave(next);
+        this.emit({ type: 'conversation', conversation: this.current });
+        return true;
+      }
+    }
+    this.conversations = restored;
     this.current = this.conversations[this.conversations.length - 1];
     this.emit({ type: 'conversation', conversation: this.current });
     return true;

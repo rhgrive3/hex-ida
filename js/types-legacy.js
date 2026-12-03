@@ -258,12 +258,18 @@ export function inferTypes(model) {
     finishAliases();
   }
 
-  /* 戻り値: 最後に x0 / w0 / d0 に何を入れて帰るか */
+  /* 戻り値: 最後に x0 / w0 / s0 / d0 / v0 に何を入れて帰るか */
   for (let i = insns.length - 1; i >= 0; i--) {
     const insn = insns[i];
-    if (!insn.writes.includes('x0')) continue;
+    const writesGpRet = insn.writes.includes('x0');
+    const writesFpRet = insn.writes.includes('v0') || insn.writes.includes('d0') || insn.writes.includes('s0');
+    if (!writesGpRet && !writesFpRet) continue;
     const base = (insn.mnemonic || '').toLowerCase();
-    if (/^f/.test(base) && !/^fcvt(?:[mpznas][su]|zs|zu)/.test(base)) { retEvi.float++; noteSize(retEvi, 8); }
+    if (/^f/.test(base) && !/^fcvt(?:[mpznas][su]|zs|zu)/.test(base)) {
+      retEvi.float++;
+      const w = insn.ops[0] && insn.ops[0].text ? widthOfRegisterName(insn.ops[0].text) : null;
+      noteSize(retEvi, w ? w.bytes : 8);
+    }
     else if (/^fcvt(?:[mpzna]s|zs)$/.test(base)) { retEvi.signed++; const w = insn.ops[0] && insn.ops[0].text ? widthOfRegisterName(insn.ops[0].text) : null; noteSize(retEvi, w ? w.bytes : 4); }
     else if (/^fcvt(?:[mpzna]u|zu)$/.test(base)) { retEvi.unsigned++; const w = insn.ops[0] && insn.ops[0].text ? widthOfRegisterName(insn.ops[0].text) : null; noteSize(retEvi, w ? w.bytes : 4); }
     else if (insn.memory) noteSize(retEvi, insn.memory.size || 8);
@@ -426,14 +432,22 @@ export class TypeStore {
     return s;
   }
 
+  _ensureMembers(s) {
+    if (!Array.isArray(s.members)) {
+      s.members = Array.isArray(s.fields) ? s.fields : [];
+    }
+    return s.members;
+  }
+
   setMember(structName, offset, patch) {
     const s = this.get(structName);
     if (!s) return null;
-    let m = s.members.find((x) => x.offset === offset);
-    if (!m) { m = { offset, size: 8, type: 'int64', name: offset < 0 ? 'field_neg_' + Math.abs(offset).toString(16) : 'field_' + offset.toString(16) }; s.members.push(m); }
+    const members = this._ensureMembers(s);
+    let m = members.find((x) => x.offset === offset);
+    if (!m) { m = { offset, size: 8, type: 'int64', name: offset < 0 ? 'field_neg_' + Math.abs(offset).toString(16) : 'field_' + offset.toString(16) }; members.push(m); }
     Object.assign(m, patch || {});
     if (patch && patch.type) m.size = sizeOfType(patch.type);
-    s.members.sort((a, b) => a.offset - b.offset);
+    members.sort((a, b) => a.offset - b.offset);
     this.recomputeSize(s);
     this.persist();
     return m;
@@ -442,7 +456,7 @@ export class TypeStore {
   removeMember(structName, offset) {
     const s = this.get(structName);
     if (!s) return;
-    s.members = s.members.filter((m) => m.offset !== offset);
+    s.members = this._ensureMembers(s).filter((m) => m.offset !== offset);
     this.recomputeSize(s);
     this.persist();
   }
@@ -455,12 +469,14 @@ export class TypeStore {
   memberAt(structName, offset) {
     const s = this.get(structName);
     if (!s) return null;
-    return s.members.find((m) => offset >= m.offset && offset < m.offset + (m.size || 8)) || null;
+    const members = Array.isArray(s.members) ? s.members : (Array.isArray(s.fields) ? s.fields : []);
+    return members.find((m) => offset >= m.offset && offset < m.offset + (m.size || 8)) || null;
   }
 
   recomputeSize(s) {
+    const members = Array.isArray(s.members) ? s.members : (Array.isArray(s.fields) ? s.fields : []);
     let end = 0;
-    for (const m of s.members) end = Math.max(end, m.offset + (m.size || 8));
+    for (const m of members) end = Math.max(end, m.offset + (m.size || 8));
     s.size = end;
   }
 
@@ -492,11 +508,21 @@ export class TypeStore {
 export function structToC(s) {
   if (!s || typeof s !== 'object') return '';
   const name = typeof s.name === 'string' && s.name ? s.name : 'anonymous';
-  const members = Array.isArray(s.members) ? s.members : [];
-  const lines = ['struct ' + name + ' {'];
-  let cursor = 0;
-  for (const m of members) {
+  const rawMembers = Array.isArray(s.members) ? s.members : (Array.isArray(s.fields) ? s.fields : []);
+  const negative = [];
+  const positive = [];
+  for (const m of rawMembers) {
     if (!m || typeof m !== 'object') continue;
+    if (Number.isFinite(m.offset) && m.offset < 0) negative.push(m);
+    else positive.push(m);
+  }
+  const lines = [];
+  for (const m of negative) {
+    lines.push('// negative offset -0x' + Math.abs(m.offset).toString(16).toUpperCase() + ': ' + m.type + ' ' + m.name + ';');
+  }
+  lines.push('struct ' + name + ' {');
+  let cursor = 0;
+  for (const m of positive) {
     const offset = Number.isFinite(m.offset) ? m.offset : cursor;
     if (offset > cursor) lines.push('    uint8 pad_' + cursor.toString(16) + '[' + (offset - cursor) + '];');
     lines.push('    ' + m.type + ' ' + m.name + ';' + '   // +0x' + offset.toString(16).toUpperCase());

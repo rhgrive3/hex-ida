@@ -365,7 +365,7 @@ function addressIndexTerm(value) {
     const innerWidthBits = value.value ? valueWidth(value.value) : null;
     if (value.fromBits !== 32 || value.toBits !== 64 || innerWidthBits !== 32) return null;
     const nested = addressIndexTerm(value.value);
-    if (!nested) return null;
+    if (!nested || nested.scale !== 0 || nested.extend != null) return null;
     return { ...nested, extend:value.kind === 'zero-extend' ? 'uxtw' : 'sxtw' };
   }
   if (value.kind === 'shift-left') {
@@ -375,9 +375,10 @@ function addressIndexTerm(value) {
     // Overwriting the recursive scale dropped the inner shift and projected a
     // different effective address (#5827, sibling of #5398).
     const amount = value.amount;
-    if (!Number.isSafeInteger(amount) || amount < 0) return null;
+    const maxBits = valueWidth(value) ?? 64;
+    if (!Number.isSafeInteger(amount) || amount < 0 || amount >= maxBits) return null;
     const scale = nested.scale + amount;
-    if (!Number.isSafeInteger(scale) || scale < 0) return null;
+    if (!Number.isSafeInteger(scale) || scale < 0 || scale >= maxBits) return null;
     return { ...nested, scale };
   }
   return null;
@@ -407,10 +408,24 @@ function lowerAddressExpr(addressExpr, access) {
     if (absolute != null) return { ...base, absolute, disp: absolute };
   }
   if (addressExpr.kind === 'add') {
+    const signedBv = (node) => {
+      if (node?.kind !== 'bitvector') return null;
+      const raw = safeBigInt(node.value);
+      if (raw == null) return null;
+      const w = Number.isSafeInteger(node.widthBits) && node.widthBits > 0 && node.widthBits <= 64 ? node.widthBits : 64;
+      return BigInt.asIntN(w, raw);
+    };
     const left = lowerAddressExpr(addressExpr.left, access);
-    const rightImmediate = addressExpr.right?.kind === 'bitvector' ? safeBigInt(addressExpr.right.value) : null;
+    const rightImmediate = signedBv(addressExpr.right);
     if (rightImmediate != null && (left.base || left.index || left.absolute != null)) {
       return { ...left, rawAddressExpr:addressExpr, disp:(left.disp ?? 0n) + rightImmediate };
+    }
+    const leftImmediate = signedBv(addressExpr.left);
+    if (leftImmediate != null) {
+      const right = lowerAddressExpr(addressExpr.right, access);
+      if (right.base || right.index || right.absolute != null) {
+        return { ...right, rawAddressExpr:addressExpr, disp:(right.disp ?? 0n) + leftImmediate };
+      }
     }
     const rightIndex = addressIndexTerm(addressExpr.right);
     if (rightIndex && left.base && !left.index) {
@@ -565,18 +580,26 @@ function lowerControl(bundle, options, unknownControlAlreadyRepresented) {
   switch (effect.kind) {
     case 'fallthrough':
       return [];
-    case 'call':
-      return [{ ...base, op: OP.CALL, target, indirect: target == null, srcs: target == null && targetSrc ? [targetSrc] : [],
+    case 'call': {
+      const excluded = new Set(Array.isArray(options.returnRegisters) ? options.returnRegisters.map(String) : []);
+      const clobbers = unique(options.callClobbers || []).filter((reg) => !excluded.has(String(reg)));
+      return [{ ...base, op: OP.CALL, target, indirect: target == null, srcs: targetSrc && (target == null || targetSrc.t === 'reg') ? [targetSrc] : [],
         callArguments: null, stackArguments: null, stackArgsUnknown: true, stackArgsMayContainPointers: true,
-        argumentEvidence: 'not-classified-by-machine-effects-compat', clobbers: unique(options.callClobbers || []),
+        argumentEvidence: 'not-classified-by-machine-effects-compat', clobbers,
         architectureControlEffect: effect }];
+    }
     case 'return':
       return [{ ...base, op: OP.RET, srcs: [], returnReg: null, returnEvidence: null, architectureReturnTarget: effect.target ?? null,
         architectureControlEffect: effect }];
     case 'branch':
-    case 'indirect':
-      return [{ ...base, op: OP.BR, target, indirect: effect.kind === 'indirect' || target == null,
-        srcs: target == null && targetSrc ? [targetSrc] : [], architectureControlEffect: effect }];
+    case 'indirect': {
+      const isIndirect = effect.kind === 'indirect' || target == null;
+      const unresolvedIndirect = effect.kind === 'indirect' && !(Array.isArray(effect.targets) && effect.targets.length > 0);
+      return [{ ...base, op: OP.BR, target, indirect: isIndirect,
+        ...(unresolvedIndirect ? { incomplete: true, unresolvedIndirect: true } : {}),
+        srcs: targetSrc && (isIndirect || targetSrc.t === 'reg') ? [targetSrc] : [],
+        architectureControlEffect: effect }];
+    }
     case 'conditional-branch': {
       const cond = effect.condition;
       const condSrc = controlSource(cond);

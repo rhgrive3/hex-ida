@@ -122,7 +122,15 @@ export function resolveJvmMethodSignature(jvmClass, cpIndex, { dispatchKind } = 
   const owner = utf8Value(jvmClass, ownerClass.nameIndex);
   const name = utf8Value(jvmClass, nameAndType.nameIndex);
   const descriptor = utf8Value(jvmClass, nameAndType.descriptorIndex);
-  if (!validInternalClassName(owner) || !validUnqualifiedName(name)) return null;
+  const validArrayOwner = typeof owner === 'string' && owner.startsWith('[') && (() => {
+    let idx = 0;
+    while (idx < owner.length && owner[idx] === '[') idx++;
+    if (idx === 0 || idx > 255 || idx >= owner.length) return false;
+    const elem = owner.slice(idx);
+    if (elem.length === 1 && 'BCDFIJSZ'.includes(elem)) return true;
+    return elem.startsWith('L') && elem.endsWith(';') && validInternalClassName(elem.slice(1, -1));
+  })();
+  if ((!validInternalClassName(owner) && !validArrayOwner) || !validUnqualifiedName(name)) return null;
   // JVMS §4.4.2 / §6.5: `<clinit>` is never callable by any invoke instruction,
   // and `<init>` is only callable via `invokespecial` on a CONSTANT_Methodref_info (tag 10).
   if (name === '<clinit>') return null;

@@ -1028,7 +1028,7 @@ test('gate: discoverReexecTestFiles and runReexecCheck verify liftReexecutable t
   assert.equal(passRes.status, 'PASS');
   assert.equal(passRes.pass, 9);
   assert.equal(passRes.fail, 0);
-  assert.match(passRes.detail, /3 files, pass=9, fail=0, skipped=141/);
+  assert.match(passRes.detail, new RegExp(`^${discovered.length} files, pass=9, fail=0, skipped=141$`));
   assert.equal(calls.length, 1);
   assert.equal(calls[0].args[0], '--test');
   assert.equal(calls[0].args[1], `--test-name-pattern=${REEXEC_TEST_NAME_PATTERN}`);

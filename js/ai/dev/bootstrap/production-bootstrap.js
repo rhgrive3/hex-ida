@@ -152,11 +152,17 @@ function exchangeWithParent(globalObject, requestType, responseType, payload, op
 
   return new Promise((resolve, reject) => {
     let timer = null;
+    let settled = false;
     const cleanup = () => {
       globalObject.removeEventListener('message', onMessage);
-      if (timer !== null) clearTimeout(timer);
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
     };
     const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
       cleanup();
       if (error) reject(error); else resolve(value);
     };

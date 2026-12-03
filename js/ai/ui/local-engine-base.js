@@ -31,17 +31,18 @@ const FUNCTION_SCOPED_TASKS = new Set([
 export function localChatDependencies({ question, scope, hasFunction = false } = {}) {
   if (!hasFunction) return { functionContext: false, assembly: false };
   const normalizedScope = String(scope || '').trim().toLowerCase();
-  if (normalizedScope === 'file' || normalizedScope === 'project') {
+  if (normalizedScope === 'binary' || normalizedScope === 'file' || normalizedScope === 'project') {
     return { functionContext: false, assembly: false };
   }
   const text = String(question || '');
   const detectedTask = detectTask(text);
   const functionContext = normalizedScope === 'function'
+    || normalizedScope === 'selection'
     || FUNCTION_QUESTION_RE.test(text)
     || (detectedTask != null && FUNCTION_SCOPED_TASKS.has(detectedTask));
   return {
     functionContext,
-    assembly: functionContext && ASSEMBLY_QUESTION_RE.test(text),
+    assembly: functionContext && (normalizedScope === 'selection' || ASSEMBLY_QUESTION_RE.test(text)),
   };
 }
 

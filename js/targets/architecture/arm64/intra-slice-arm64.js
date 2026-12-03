@@ -83,11 +83,15 @@ function decodeInsnDefUse(w, insnVa) {
     const rm = (w >>> 16) & 0x1f;
     const width = is64 ? 8 : 4;
     if (rd !== 31) {
-      if (rn !== 31) {
-        edges.push({ insnVa, srcPort: `x${rn}`, dstPort: `x${rd}`, role: SLICE_EDGE_ROLE.REG_DEF_USE, accessWidth: width, fieldOff: 0 });
-      }
-      if (rm !== 31) {
-        edges.push({ insnVa, srcPort: `x${rm}`, dstPort: `x${rd}`, role: SLICE_EDGE_ROLE.REG_DEF_USE, accessWidth: width, fieldOff: 0 });
+      if (rn === 31 && rm === 31) {
+        edges.push({ insnVa, srcPort: 'imm', dstPort: `x${rd}`, role: SLICE_EDGE_ROLE.REG_DEF_USE, accessWidth: width, fieldOff: 0 });
+      } else {
+        if (rn !== 31) {
+          edges.push({ insnVa, srcPort: `x${rn}`, dstPort: `x${rd}`, role: SLICE_EDGE_ROLE.REG_DEF_USE, accessWidth: width, fieldOff: 0 });
+        }
+        if (rm !== 31) {
+          edges.push({ insnVa, srcPort: `x${rm}`, dstPort: `x${rd}`, role: SLICE_EDGE_ROLE.REG_DEF_USE, accessWidth: width, fieldOff: 0 });
+        }
       }
     }
     return edges;
@@ -151,8 +155,12 @@ export function sliceIntraArm64(codeBytes, funcVa = 0n, seedPort = 'x0', directi
       const matched = group.filter((e) => activePorts.has(e.dstPort));
       if (matched.length === 0) continue;
 
-      // Kill redefined dstPorts, then add all source ports for this instruction
-      const killed = new Set(matched.map((e) => e.dstPort));
+      // Kill redefined dstPorts (excluding FIELD_STORE which writes memory rather than redefining the base register)
+      const killed = new Set(
+        matched
+          .filter((e) => e.role !== SLICE_EDGE_ROLE.FIELD_STORE)
+          .map((e) => e.dstPort),
+      );
       for (const d of killed) activePorts.delete(d);
 
       for (const e of matched) {
@@ -168,7 +176,14 @@ export function sliceIntraArm64(codeBytes, funcVa = 0n, seedPort = 'x0', directi
     for (let g = 0; g < insnGroups.length && outEdges.length < limit; g++) {
       const group = insnGroups[g];
       const matched = group.filter((e) => activePorts.has(e.srcPort));
-      if (matched.length === 0) continue;
+      if (matched.length === 0) {
+        for (const e of group) {
+          if (e.role !== SLICE_EDGE_ROLE.FIELD_STORE) {
+            activePorts.delete(e.dstPort);
+          }
+        }
+        continue;
+      }
       for (const e of matched) {
         if (outEdges.length >= limit) break;
         outEdges.push(e);

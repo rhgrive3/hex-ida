@@ -341,6 +341,18 @@ async function withRuntimeTransition(app, operation) {
   }
 }
 
+export function cachedRuntimePlatformForApp(app) {
+  if (!app) return null;
+  const state = states.get(app);
+  if (!state?.platform) return null;
+  const sourceCurrent = state.source
+    ? sourceBindingIsCurrent(app, state.source)
+    : state.fileToken === currentFileToken(app);
+  if (!sourceCurrent) return null;
+  if (state.identity?.sliceIdentity !== activeSliceIdentity(app)) return null;
+  return state.platform;
+}
+
 export async function runtimePlatformForApp(app) {
   if (!app) throw new Error('runtime app is required');
   return withRuntimeTransition(app, async () => {

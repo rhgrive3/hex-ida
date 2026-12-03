@@ -548,6 +548,11 @@ function printExpr(n, parentPrec, opts, ptrSet, ptrMemo) {
           return printExpr(n.arg, parentPrec, opts, ptrSet, ptrMemo);
         }
         const dstBits = normalizedIntegerWidth(n.bits);
+        const isStdW = (w) => w === 8 || w === 16 || w === 32 || w === 64 || w === 128;
+        const maskLitFor = (w) => {
+          const m = (1n << BigInt(w)) - 1n;
+          return `0x${m.toString(16)}${w > 32 ? 'ULL' : 'U'}`;
+        };
         const type = opLower === 'sext'
           ? exactSignedType(dstBits)
           : (opLower === 'trunc' && n.signed === true ? exactSignedType(dstBits) : exactUnsignedType(dstBits));
@@ -558,6 +563,16 @@ function printExpr(n, parentPrec, opts, ptrSet, ptrMemo) {
           const fromBits = normalizedIntegerWidth(n.fromBits);
           if (fromBits < dstBits) {
             const wantSigned = opLower === 'sext';
+            if (!isStdW(fromBits) && fromBits < 64) {
+              const cBits = dstBits <= 32 ? 32 : 64;
+              const uTy = cBits === 32 ? 'uint32_t' : 'uint64_t';
+              const sTy = cBits === 32 ? 'int32_t' : 'int64_t';
+              if (wantSigned) {
+                const sh = cBits - fromBits;
+                return wrap(`(${type})((${sTy})((${uTy})${argText} << ${sh}) >> ${sh})`, PREC.unary, parentPrec);
+              }
+              return wrap(`(${type})((${uTy})${argText} & ${maskLitFor(fromBits)})`, PREC.unary, parentPrec);
+            }
             const alreadyNarrowed = n.arg?.kind === 'unary'
               && n.arg.op === 'trunc'
               && normalizedIntegerWidth(n.arg.bits) === fromBits
@@ -567,6 +582,17 @@ function printExpr(n, parentPrec, opts, ptrSet, ptrMemo) {
               return wrap(`(${type})(${narrowType})${argText}`, PREC.unary, parentPrec);
             }
           }
+        }
+        if (opLower === 'trunc' && !isStdW(dstBits) && dstBits < 64) {
+          const uTy = exactUnsignedType(dstBits);
+          if (n.signed === true) {
+            const cBits = dstBits <= 32 ? 32 : 64;
+            const uW = cBits === 32 ? 'uint32_t' : 'uint64_t';
+            const sW = cBits === 32 ? 'int32_t' : 'int64_t';
+            const sh = cBits - dstBits;
+            return wrap(`(${type})((${sW})((${uW})${argText} << ${sh}) >> ${sh})`, PREC.unary, parentPrec);
+          }
+          return wrap(`((${uTy})${argText} & ${maskLitFor(dstBits)})`, PREC.and, parentPrec);
         }
         return wrap(`(${type})${argText}`, PREC.unary, parentPrec);
       }

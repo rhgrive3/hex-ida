@@ -800,7 +800,7 @@ HexStatus hex_deobf_eval_opaque_branch(
   uint32_t taken = 0u;
   uint32_t last_fault = HEX_ARM64_FAULT_NONE;
 
-  HexArm64EmuState emu;
+  static HexArm64EmuState emu;
   for (uint32_t s = 0u; s < total_samples; ++s) {
     if (hex_arm64_emu_init(&emu, entry_va, code_va, code_len, step_limit) != HEX_OK) {
       return HEX_ERR_INVALID_ARG;
@@ -895,7 +895,7 @@ HexStatus hex_deobf_resolve_indirect_target(
   out_result->branch_va = 0ULL;
   out_result->target_va = 0ULL;
 
-  HexArm64EmuState emu;
+  static HexArm64EmuState emu;
   if (hex_arm64_emu_init(&emu, entry_va, code_va, code_len, step_limit) != HEX_OK) {
     return HEX_ERR_INVALID_ARG;
   }

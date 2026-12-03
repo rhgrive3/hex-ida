@@ -1270,6 +1270,23 @@ for (const n of ['str', 'strb', 'strh', 'stur', 'sturb', 'sturh', 'sttr', 'sttrb
   HANDLERS[n] = loadStore(false);
 }
 
+/* ldrsw のリテラル形式（ldrsw x0, #0x…）も PC 相対 4 バイト符号付きロードとして扱う */
+const plainLdrsw = HANDLERS.ldrsw;
+HANDLERS.ldrsw = (o, ops, base, addr, c) => {
+  if (ops.length === 2 && ops[1].k === 'imm' && ops[1].value != null) {
+    const at = ops[1].value;
+    o.title = J('近くに置かれた符号付き 32 ビット定数を読む', 'Load signed 32-bit word from a literal pool');
+    o.pseudo = opShort(ops[0]) + ' = (int64_t)*(' + cType(4, true) + '*)0x' + at.toString(16).toUpperCase();
+    o.summary = J(
+      'この命令の近くに埋め込まれている 32 ビット符号付き値（' + tgt(at, c) + ' の場所）を読み込み、符号拡張して ' + opShort(ops[0]) + ' に入れる。',
+      'Read the signed 32-bit word at ' + tgt(at, c) + ' and sign-extend it into ' + opShort(ops[0]) + '.');
+    o.target = at;
+    o.terms = ['literalpool', 'memory'];
+    return;
+  }
+  plainLdrsw(o, ops, base, addr, c);
+};
+
 /* ldr のリテラル形式（ldr x0, #0x…）は別扱い */
 const plainLdr = HANDLERS.ldr;
 HANDLERS.ldr = (o, ops, base, addr, c) => {
@@ -2914,7 +2931,9 @@ function familyHandler(base) {
   if (/^b\.[a-z]{2}$/.test(base)) return condBranch;
   if (/^(braa|brab|braaz|brabz)$/.test(base)) return HANDLERS.br;
   if (/^(blraa|blrab|blraaz|blrabz)$/.test(base)) return HANDLERS.blr;
-  if (/^(stz?2?gm?|ldg)/.test(base)) return mteUnknownHandler;
+  if (ATOMIC_CATEGORY_RE.test(base)) return /^(?:casp|cas)/.test(base) ? HANDLERS.cas : HANDLERS.ldadd;
+  if (STORE_ONLY_ATOMIC_CATEGORY_RE.test(base)) return HANDLERS.ldadd;
+  if (/^(stz?2?gm?|ldgm)$/.test(base)) return mteUnknownHandler;
   if (/^ld/.test(base)) return loadStore(true);
   if (/^st/.test(base)) return loadStore(false);
   if (/^f/.test(base)) {

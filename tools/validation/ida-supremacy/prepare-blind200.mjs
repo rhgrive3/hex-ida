@@ -214,7 +214,9 @@ function writePassOutput({ targetDir, passName, invertAll, pairsOutPath = null, 
 
   const resolvedPairsOut = pairsOutPath ? path.resolve(pairsOutPath) : path.join(targetDir, 'blind-pairs.json');
   const resolvedKeyOut = keyOutPath ? path.resolve(keyOutPath) : path.join(targetDir, 'answer-key.json');
-  const resolvedJsonlOut = resolvedPairsOut.replace(/\.json$/i, '.jsonl');
+  const resolvedJsonlOut = /\.json$/i.test(resolvedPairsOut)
+    ? resolvedPairsOut.replace(/\.json$/i, '.jsonl')
+    : `${resolvedPairsOut}.jsonl`;
 
   fs.mkdirSync(path.dirname(resolvedPairsOut), { recursive: true });
   fs.mkdirSync(path.dirname(resolvedKeyOut), { recursive: true });

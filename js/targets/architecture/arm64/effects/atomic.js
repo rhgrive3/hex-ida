@@ -100,6 +100,9 @@ function isBaseOnly(addressing) {
   return addressing.mode === 'offset' && !addressing.index && zeroDisplacement(addressing) && addressing.writebackOperations.length === 0;
 }
 function registerEncodingOverlaps(left, right) {
+  if (left?.zero === true || left?.kind === 'zero' || right?.zero === true || right?.kind === 'zero') {
+    return false;
+  }
   return Number.isInteger(left?.num) && Number.isInteger(right?.num) && left.num === right.num;
 }
 function immediateValue(operand) {

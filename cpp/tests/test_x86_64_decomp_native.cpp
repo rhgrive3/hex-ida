@@ -393,7 +393,7 @@ void test_general_cmovcc_setcc_and_alu_ext() {
       code, sizeof(code), 0x403000ULL, "cmov_setcc_alu", 14u, HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY);
   CHECK(st == HEX_OK);
   const std::string text = get_emitted_text();
-  CHECK(text.find("if ((int64)__hex_cmp_l < (int64)__hex_cmp_r)") != std::string::npos);
+  CHECK(text.find("if ((int64)(__hex_cmp_l << (64u - __hex_cmp_w)) < (int64)(__hex_cmp_r << (64u - __hex_cmp_w)))") != std::string::npos);
   CHECK(text.find("? 1U : 0U") != std::string::npos);
   CHECK(text.find("(int64)(int32)rax") != std::string::npos);
   CHECK(text.find("global_") != std::string::npos);

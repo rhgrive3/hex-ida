@@ -494,6 +494,7 @@ function normalizePath(value) { const path = posix.normalize(String(value).repla
 function extractBody(html) { const match = html.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i); if (!match) throw new Error('index.html has no body'); return match[1].replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '').trim(); }
 function standaloneIndex(html, loaderPath, cssPath = null) {
   let out = html
+    .replace(/<link\s+[^>]*rel="preload"[^>]*href="\.\/wasm\/hex_engine\.wasm"[^>]*>\s*/gi, '')
     .replace(/<link\s+rel="stylesheet"\s+href="\.\/css\/(?:app|ux)\.css">\s*/g, '')
     .replace(/<script\s+type="module"\s+src="\.\/js\/(?:app|ux)\.js"><\/script>\s*/g, '');
   if (cssPath) {

@@ -121,10 +121,10 @@ HexStatus hex_cff_unflatten(
     }
   }
 
-  uint32_t in_deg[kMaxCffBlocks];
-  uint32_t out_deg[kMaxCffBlocks];
-  uint32_t edge_src[kMaxCffEdges];
-  uint32_t edge_dst[kMaxCffEdges];
+  static uint32_t in_deg[kMaxCffBlocks];
+  static uint32_t out_deg[kMaxCffBlocks];
+  static uint32_t edge_src[kMaxCffEdges];
+  static uint32_t edge_dst[kMaxCffEdges];
   for (uint32_t i = 0u; i < block_count; ++i) {
     in_deg[i] = 0u;
     out_deg[i] = 0u;
@@ -143,8 +143,8 @@ HexStatus hex_cff_unflatten(
   }
 
   // Compute reachability from entry_idx via BFS.
-  uint8_t reachable[kMaxCffBlocks];
-  uint32_t queue[kMaxCffBlocks];
+  static uint8_t reachable[kMaxCffBlocks];
+  static uint32_t queue[kMaxCffBlocks];
   for (uint32_t i = 0u; i < block_count; ++i) reachable[i] = 0u;
   uint32_t qh = 0u;
   uint32_t qt = 0u;
@@ -161,7 +161,7 @@ HexStatus hex_cff_unflatten(
   }
 
   // Compute iterative dominator sets over reachable nodes.
-  BitSet256 dom[kMaxCffBlocks];
+  static BitSet256 dom[kMaxCffBlocks];
   for (uint32_t i = 0u; i < block_count; ++i) {
     if (i == entry_idx) {
       dom[i].clear();
@@ -252,8 +252,8 @@ HexStatus hex_cff_unflatten(
   }
 
   // Classify real blocks vs spine blocks.
-  uint8_t is_real[kMaxCffBlocks];
-  uint8_t is_spine[kMaxCffBlocks];
+  static uint8_t is_real[kMaxCffBlocks];
+  static uint8_t is_spine[kMaxCffBlocks];
   for (uint32_t i = 0u; i < block_count; ++i) {
     is_real[i] = 0u;
     is_spine[i] = 0u;
@@ -352,7 +352,7 @@ HexStatus hex_cff_unflatten(
   }
 
   // Stage 2 & 3: Dry-run state-transition edge recovery into local draft buffer.
-  HexCffEdge draft[kMaxCffEdges];
+  static HexCffEdge draft[kMaxCffEdges];
   uint32_t draft_count = 0u;
   uint32_t uncond_count = 0u;
   uint32_t cond_count = 0u;

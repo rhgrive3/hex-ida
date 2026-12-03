@@ -151,17 +151,28 @@ export class AgentJobManager {
       // increment that used to live inside mergeResult().
       const attemptStartedMs = monotonicNow();
       job.budgetUsage.slices += 1;
+      const turnOptions = withElapsedDeadline(options, remainingElapsedMs);
       let result;
       try {
         result = await this.runtime.turn({
           ...job.request, goal: job.goal, mode: 'agent', scope: job.effectiveScope,
           sessionId: job.sessionId, conversationId: job.conversationId,
           provider: job.provider, model: job.model, reasoning: job.reasoning,
-        }, withElapsedDeadline(options, remainingElapsedMs));
+        }, turnOptions);
       } catch (error) {
         const attemptElapsedMs = monotonicNow() - attemptStartedMs;
         if (Number.isFinite(attemptElapsedMs) && attemptElapsedMs >= 0) job.budgetUsage.elapsedMs += attemptElapsedMs;
-        job.status = hardLimit(job) ? 'hard-limit' : options.signal?.aborted ? 'checkpointed' : 'failed';
+        const externalControlStatus = (job.status === 'paused' || job.status === 'cancelled') ? job.status : null;
+        const signalReason = String(options.signal?.reason?.code || options.signal?.reason || '').toLowerCase();
+        const isPause = externalControlStatus === 'paused' || signalReason === 'pause' || signalReason === 'paused' || error?.code === 'paused';
+        const isCancel = externalControlStatus === 'cancelled' || signalReason === 'cancel' || signalReason === 'cancelled' || error?.code === 'cancelled';
+        const isAborted = Boolean(options.signal?.aborted || turnOptions?.signal?.aborted || error?.name === 'AbortError' || error?.code === 'aborted');
+        job.status = hardLimit(job)
+          ? 'hard-limit'
+          : isPause ? 'paused'
+            : isCancel ? 'cancelled'
+              : isAborted ? 'checkpointed'
+                : 'failed';
         delete job.executionLeaseId;
         job.unresolvedWork = unique([...job.unresolvedWork, String(error?.message || error)]).slice(-32);
         job.updatedAt = new Date().toISOString();

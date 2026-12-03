@@ -69,13 +69,17 @@ function resolvePointerFormat(...candidates) {
 }
 
 function sectionNamesOf(region) {
-  const seg = typeof region?.segment === 'string' ? region.segment : '';
+  let seg = typeof region?.segment === 'string' ? region.segment : '';
   let sec = typeof region?.section === 'string' ? region.section : '';
   if (!sec && typeof region?.name === 'string') {
     const raw = region.name;
     if (seg && raw.startsWith(`${seg},`)) sec = raw.slice(seg.length + 1);
     else if (seg && raw.startsWith(`${seg}.`)) sec = raw.slice(seg.length + 1);
-    else sec = raw;
+    else if (!seg && raw.includes(',')) {
+      const commaIdx = raw.indexOf(',');
+      seg = raw.slice(0, commaIdx);
+      sec = raw.slice(commaIdx + 1);
+    } else sec = raw;
   }
   const displayName = seg && sec && !sec.startsWith(`${seg}.`)
     ? `${seg}.${sec}`

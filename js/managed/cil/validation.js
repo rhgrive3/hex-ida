@@ -383,7 +383,7 @@ export function validateCilEffectFunction(decoded, context = {}) {
       }
     }
 
-    if ((bundle.callEffects || []).length > 0) {
+    if ((bundle.callEffects || []).some((effect) => effect?.signatureResolved !== true)) {
       warnings.push({ code:'cil-call-stack-effect-unresolved', operationId:bundle.operationId ?? null, bytecodeOffset:offset });
       for (const edge of branchEdges(bundle)) unanalyzedAfterCall.add(edge.targetOffset);
       if (!hasUnconditionalTransfer(bundle) && !isTerminal(bundle)) {

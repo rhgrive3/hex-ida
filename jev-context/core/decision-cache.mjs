@@ -99,15 +99,49 @@ export function createDecisionCache(options = {}) {
   let entries = new Map();
   const dirtyKeys = new Set();
   let loaded = false;
+  let lastFileSig = null;
   let recovered = false;
   let corrupt = false;
   let hits = 0;
   let misses = 0;
 
+  function readFileSig() {
+    if (!filePath) return null;
+    try {
+      const stat = fs.statSync(filePath);
+      return { exists: true, mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
+    } catch (error) {
+      if (error && error.code === "ENOENT") return { exists: false };
+      return null;
+    }
+  }
+
+  function sameFileSig(a, b) {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    if (a.exists !== b.exists) return false;
+    if (!a.exists) return true;
+    return a.mtimeMs === b.mtimeMs && a.size === b.size && a.ino === b.ino;
+  }
+
   function load() {
-    if (loaded) return summary();
+    if (!filePath) {
+      loaded = true;
+      return summary();
+    }
+    const sig = readFileSig();
+    if (loaded && sameFileSig(lastFileSig, sig)) return summary();
+    const hadLoaded = loaded;
     loaded = true;
-    if (!filePath) return summary();
+    if (sig && !sig.exists) {
+      entries = new Map();
+      dirtyKeys.clear();
+      corrupt = false;
+      recovered = false;
+      lastFileSig = sig;
+      return summary();
+    }
+    const nextEntries = new Map();
     try {
       const raw = fs.readFileSync(filePath, "utf8");
       const parsed = JSON.parse(raw);
@@ -115,20 +149,33 @@ export function createDecisionCache(options = {}) {
       if (source && typeof source === "object") {
         for (const [key, value] of Object.entries(source)) {
           if (value && typeof value === "object" && value.v === policyVersion) {
-            entries.set(key, value);
+            nextEntries.set(key, value);
           }
         }
       }
-      // A file that parsed but carried a different policy version is not
-      // "corrupt", it is simply superseded; entries were filtered above.
-      recovered = loaded !== 0 && entries.size === 0 && raw.trim().length > 0;
+      if (hadLoaded && dirtyKeys.size > 0) {
+        for (const key of dirtyKeys) {
+          const entry = entries.get(key);
+          if (entry) nextEntries.set(key, entry);
+        }
+      }
+      entries = nextEntries;
+      corrupt = false;
+      // A valid JSON file (empty `{}` or superseded policy version) is not corrupt/recovered.
+      recovered = false;
+      lastFileSig = readFileSig() || sig;
     } catch (error) {
       // Missing file is normal; anything else is recorded and discarded.
       if (error && error.code !== "ENOENT") {
         corrupt = true;
         recovered = true;
+      } else {
+        corrupt = false;
+        recovered = false;
       }
       entries = new Map();
+      dirtyKeys.clear();
+      lastFileSig = readFileSig() || sig;
     }
     return summary();
   }
@@ -243,6 +290,7 @@ export function createDecisionCache(options = {}) {
       entries = diskEntries;
       dirtyKeys.clear();
       loaded = true;
+      lastFileSig = readFileSig();
       return { saved: true, entries: entries.size };
     } catch (error) {
       try {
@@ -272,6 +320,8 @@ export function createDecisionCache(options = {}) {
     } catch {
       /* ignore */
     }
+    lastFileSig = { exists: false };
+    loaded = true;
     return { removed };
   }
 

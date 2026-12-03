@@ -1976,8 +1976,9 @@ export class Backend {
         resolve, reject, uiEpoch, priority,
         cleanup: () => cleanupSignal?.(),
       });
+      const normalizedAddress = typeof address === 'bigint' ? address : BigInt(address);
       try {
-        this._disasmWorker.postMessage({ id, architecture, address, bytes: copy, riscvIsa:decodeContext.riscvIsa ?? null, priority }, [copy.buffer]);
+        this._disasmWorker.postMessage({ id, architecture, address: normalizedAddress, bytes: copy, riscvIsa:decodeContext.riscvIsa ?? null, priority }, [copy.buffer]);
       } catch (error) {
         this._disasmPending.delete(id);
         cleanupSignal?.();

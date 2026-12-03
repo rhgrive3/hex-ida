@@ -1186,7 +1186,10 @@ export function measureAxis10WasmJsParity() {
   for (const expr of parityCases) {
     const rw = simplifyMbaDag(expr, { _engine: 'wasm', optFlags: opts });
     const rj = simplifyMbaDag(expr, { _engine: 'js', optFlags: opts });
-    if (Boolean(rw?.simplified) === Boolean(rj?.simplified) && JSON.stringify(rw?.result) === JSON.stringify(rj?.result)) {
+    const wNode = rw?.dag ?? rw?.expr ?? rw?.ast ?? rw?.result;
+    const jNode = rj?.dag ?? rj?.expr ?? rj?.ast ?? rj?.result;
+    const replacer = (_, v) => (typeof v === 'bigint' ? `${v}n` : v);
+    if (wNode !== undefined && jNode !== undefined && Boolean(rw?.simplified) === Boolean(rj?.simplified) && JSON.stringify(wNode, replacer) === JSON.stringify(jNode, replacer)) {
       matched += 1;
     }
   }

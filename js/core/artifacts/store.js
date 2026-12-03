@@ -501,7 +501,7 @@ export class ArtifactStore {
         if (record && hasValidPayloadBytes && this.#backendHooks.deleteIfMatches) {
           return await this.#backendHooks.deleteIfMatches(artifactId, record, payloadBytes);
         }
-        if (payloadBytes != null && !hasValidPayloadBytes) {
+        if (this.#backendHooks.delete) {
           return await this.#backendHooks.delete(artifactId);
         }
         return false;
@@ -693,6 +693,8 @@ export class ArtifactStore {
     if (artifactId == null) {
       this.#hotCacheHooks.clear();
       this.#identityProofs.clear();
+      this.epochs.clear();
+      this.#prunedEpoch = ++this.#nextEpoch;
       return;
     }
     const id = requireArtifactId(artifactId);
