@@ -105,3 +105,79 @@ test('browser-installed producer drops a late scan, and the new slice stays read
   assert.strictEqual(app.program, published);
   assert.deepEqual([...published.callFrom], [0x1044n]);
 });
+
+function sharedFixture() {
+  const state = fixture();
+  state.app.ensureSwift = async () => {};
+  installSharedAppArtifacts(state.app);
+  return state;
+}
+
+test('a late file-A scan and progress cannot overwrite published file B', { timeout: 5000 }, async () => {
+  const { app, state, entered, finish, scan } = sharedFixture();
+  const fileA = state.file;
+  const oldProgress = [];
+  let emitOldProgress;
+  app.backend.scanProgram = (id, progress) => {
+    if (state.file !== fileA) return Promise.resolve(scan(0x1040n));
+    emitOldProgress = progress;
+    entered.resolve();
+    return finish.promise;
+  };
+  const old = app.ensureProgram({ onProgress: (event) => oldProgress.push(event) });
+  const oldOutcome = old.then((value) => ({ value }), (error) => ({ error }));
+  await Promise.race([entered.promise, oldOutcome.then(() => assert.fail('file A did not start scanning'))]);
+
+  app.backend.gen++;
+  app.backend.file = state.file = {};
+  const current = await app.ensureProgram();
+  const progressBefore = oldProgress.length;
+  emitOldProgress({ done: 1, all: 1 });
+  finish.resolve(scan(0x1000n));
+  assert.ok((await oldOutcome).value == null);
+  assert.deepEqual([...current.callFrom], [0x1044n]);
+  assert.strictEqual(app.program, current);
+  assert.equal(oldProgress.length, progressBefore, 'retired progress must be detached');
+});
+
+test('aborting one waiter preserves the shared scan for a second waiter', { timeout: 5000 }, async () => {
+  const { app, entered, finish, scan } = sharedFixture();
+  const cancel = new AbortController();
+  let scans = 0;
+  let underlyingCancels = 0;
+  app.backend.scanProgram = () => {
+    scans++;
+    entered.resolve();
+    return Object.assign(finish.promise, { cancel() { underlyingCancels++; } });
+  };
+  const first = app.ensureProgram({ signal: cancel.signal });
+  const aborted = assert.rejects(first, { name: 'AbortError' });
+  await entered.promise;
+  const second = app.ensureProgram();
+  cancel.abort();
+  await aborted;
+  finish.resolve(scan(0x1000n));
+
+  const published = await second;
+  assert.strictEqual(app.program, published);
+  assert.deepEqual([...published.callFrom], [0x1004n]);
+  assert.equal(scans, 1);
+  assert.equal(underlyingCancels, 0);
+});
+
+test('a first scan failure is partial and the same generation can retry', { timeout: 5000 }, async () => {
+  const { app, scan } = sharedFixture();
+  let scans = 0;
+  app.backend.scanProgram = async () => {
+    if (++scans === 1) throw new Error('transient I/O failure');
+    return scan(0x1040n);
+  };
+  const failed = await app.ensureProgram();
+  assert.equal(failed?.completeness?.complete, false);
+  assert.ok(failed.completeness.reasons.some((reason) => reason.includes('scan-failed')));
+  const recovered = await app.ensureProgram();
+  assert.equal(recovered?.completeness?.complete, true);
+  assert.deepEqual([...recovered.callFrom], [0x1044n]);
+  assert.strictEqual(await app.ensureProgram(), recovered);
+  assert.equal(scans, 2);
+});
