@@ -515,8 +515,8 @@
   align-items: center;
   width: 100%;
   margin: 0;
-  padding: 4px 10px;
-  min-height: 26px;
+  padding: 2px 10px;
+  min-height: 22px;
   border: 1px solid rgb(255 255 255 / 0.14);
   border-bottom: 0;
   border-radius: var(--ui-radius-md, 8px) var(--ui-radius-md, 8px) 0 0;
@@ -524,7 +524,7 @@
   color: #9cb0b8;
   font-family: var(--ui-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: var(--ui-font-xs, 12px);
-  line-height: 1.35;
+  line-height: 1.25;
   text-align: left;
   cursor: pointer;
 }
@@ -1375,8 +1375,9 @@
 .product-ui-ready .ui-provenance-history:empty { display: none; }
 /* Function workspace on small screens: tighter head. */
 @media (max-width: 899px) {
-  .product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-head { margin-bottom: var(--ui-space-1); }
-  .product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-content { margin-top: var(--ui-space-1); }
+  .product-ui-ready .ui-route-host:has(> .ui-screen[data-screen="function"]) { padding-top: var(--ui-space-1); }
+  .product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-head { margin-bottom: 2px; }
+  .product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-content { margin-top: 2px; }
 }
 
 /* Function workspace head: title · tabs · actions on one row (wide screens);
@@ -1403,10 +1404,13 @@
   .product-ui-ready:has(.ui-screen[data-screen="function"]) .titlebar { display: none; }
 }
 .product-ui-ready .ui-route-host:has(> .ui-screen[data-screen="function"]) { padding-top: var(--ui-space-2); }
-/* Toolbar, find bar and code read as one block (no grid gap between them). */
+/* Toolbar, find bar, prelude fold bar and code read as one block (no grid gap between them). */
 .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child + .ui-pseudocode-find,
+.product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child + .ui-prelude-fold-bar,
 .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child + .ui-pseudocode,
-.product-ui-ready .ui-decompiler-provenance > .ui-pseudocode-find + .ui-pseudocode { margin-top: calc(-1 * var(--ui-space-3)); }
+.product-ui-ready .ui-decompiler-provenance > .ui-pseudocode-find + .ui-prelude-fold-bar,
+.product-ui-ready .ui-decompiler-provenance > .ui-pseudocode-find + .ui-pseudocode,
+.product-ui-ready .ui-decompiler-provenance > .ui-prelude-fold-bar + .ui-pseudocode { margin-top: calc(-1 * var(--ui-space-3)); }
 
 /* Short landscape screens: title, tabs and actions share one row. */
 @media (max-height: 520px) {
@@ -1426,12 +1430,14 @@
   .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child .ui-secondary-action { padding-inline: 10px; }
   .product-ui-ready .ui-code-toolbar > .ui-decompile-notice .ui-decompile-notice-raw > summary { padding-inline: 8px; }
 }
-/* 375px phones: Copy · Find · Assembly · ⓘ · More overflowed the row by a
-   pixel and wrapped, which pushed the code a full row down the screen. */
-@media (max-width: 400px) {
-  .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child .ui-secondary-action { padding-inline: 8px; }
+/* Narrow phones (375px-480px): Copy · Find · Xrefs · Assembly · ⓘ · More must
+   stay on a single row without wrapping and pushing the code down the screen. */
+@media (max-width: 480px) {
+  .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:not(.ui-provenance-details) { gap: 3px; padding: 3px; }
+  .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child .ui-secondary-action { padding-inline: 6px; font-size: var(--ui-font-xs, 12px); }
   .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child > .ui-view-menu > summary,
-  .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child > .ui-view-menu > button { padding-inline: 8px; }
+  .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child > .ui-view-menu > button { padding-inline: 6px; font-size: var(--ui-font-xs, 12px); }
+  .product-ui-ready .ui-code-toolbar > .ui-decompile-notice .ui-decompile-notice-raw > summary { padding-inline: 5px; }
 }
 @media (max-width: 599px) {
   /* 16px avoids iOS zoom-on-focus. */

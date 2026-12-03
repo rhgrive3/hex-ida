@@ -899,8 +899,12 @@ export function createDecompilerProvenanceView(query, options = {}) {
     const style = viewMenuPanel.style;
     if (!style) return;
     style.maxHeight = '';
+    style.left = '';
+    style.right = '';
+    style.maxWidth = '';
     viewMenuPanel.classList?.remove?.('opens-up');
     const viewportHeight = window.visualViewport?.height || window.innerHeight || 0;
+    const viewportWidth = window.visualViewport?.width || window.innerWidth || 0;
     if (!(viewportHeight > 0)) return;
     const anchor = viewMenuButton.getBoundingClientRect();
     const margin = 8;
@@ -911,6 +915,22 @@ export function createDecompilerProvenanceView(query, options = {}) {
     viewMenuPanel.classList?.toggle?.('opens-up', up);
     const room = Math.max(120, Math.floor(up ? above : below));
     if (needed > room) style.maxHeight = room + 'px';
+    if (viewportWidth > margin * 2 && typeof viewMenuPanel.getBoundingClientRect === 'function') {
+      const maxAllowedWidth = Math.max(160, Math.floor(viewportWidth - margin * 2));
+      let panelRect = viewMenuPanel.getBoundingClientRect();
+      if (panelRect.width > maxAllowedWidth) {
+        style.maxWidth = maxAllowedWidth + 'px';
+        panelRect = viewMenuPanel.getBoundingClientRect();
+      }
+      if (panelRect.left < margin || panelRect.right > viewportWidth - margin) {
+        const clampedViewportLeft = Math.max(
+          margin,
+          Math.min(panelRect.left, viewportWidth - margin - panelRect.width),
+        );
+        style.right = 'auto';
+        style.left = Math.round(clampedViewportLeft - anchor.left) + 'px';
+      }
+    }
   };
   const setViewMenuOpen = (open) => {
     viewMenuPanel.hidden = !open;

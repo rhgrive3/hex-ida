@@ -24,7 +24,7 @@ const SANDBOX_RUNTIME = 'hex.embed.runtime';
 const SANDBOX_FAILURE = 'hex.embed.sandbox-failure';
 const DEFAULT_BOOTSTRAP_TIMEOUT_MS = 8000;
 const DEFAULT_READY_TIMEOUT_MS = 30000;
-const MAX_RUNTIME_BYTES = 32 * 1024 * 1024;
+const MAX_RUNTIME_BYTES = 64 * 1024 * 1024;
 
 export function createChatGPTSandboxHost(options = {}) {
   const documentRef = options.documentRef || globalThis.document;
