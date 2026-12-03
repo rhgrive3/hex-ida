@@ -257,6 +257,27 @@ enum IrOp : uint8_t {
   OP_SYS_INTRINSIC,
   OP_PAC_INTRINSIC,
   OP_TRAP,
+
+  // Call effects (appended; do not renumber the ops above).
+  // A fresh, unknown value for a register that a call (OP_CALL / OP_ICALL)
+  // does not preserve. Optimizations must never see through it.
+  //   src0     = the call instruction id
+  //   src1     = pre-call value (only for CLOBBER_KEEP_LO64, else kNoVal)
+  //   imm      = register index (GP 0..30, VEC 0..31, FLAGS 0)
+  //   reg_class= REG_CLASS_GP / REG_CLASS_VEC / REG_CLASS_FLAGS
+  //   subop    = CallClobberKind
+  //   pc       = call pc
+  OP_CALL_CLOBBER,
+};
+
+// IrInst::subop for OP_CALL_CLOBBER.
+enum CallClobberKind : uint8_t {
+  // The whole register is unknown after the call.
+  CLOBBER_FULL = 0u,
+  // AAPCS64 v8..v15: the low 64 bits (d8..d15) are callee-saved and keep
+  // src1's value; the upper 64 bits are unknown. Reads of <= 64 bits see
+  // src1, reads of the full 128-bit q view see this unknown value.
+  CLOBBER_KEEP_LO64 = 1u,
 };
 
 enum TermOp : uint8_t {

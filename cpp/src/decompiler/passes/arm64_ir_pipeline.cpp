@@ -1,3 +1,4 @@
+#include "semantics/resident_ir.hpp"
 #include "decompiler/passes/arm64_ir_pipeline.hpp"
 
 #include <stddef.h>

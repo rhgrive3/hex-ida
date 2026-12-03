@@ -1,0 +1,1115 @@
+#include "ir_ssa_types.hpp"
+#include "ir_types_internal.hpp"
+
+#include "../../../include/hex_core/types.hpp"
+
+namespace hex {
+namespace decompiler {
+namespace ir {
+
+namespace {
+
+using detail::add_i32_checked;
+using detail::cstr_len_bounded;
+using detail::deref_pointer_type;
+using detail::format_ssa_name;
+using detail::is_float_like;
+using detail::is_pointer_like;
+using detail::record_env_conflict;
+using detail::type_specificity;
+
+// Implicit names for GP entry params x0..x7 ("a1".."a8"), matching the
+// parameter naming used by TypeEnv::add_abi_func_sig.
+static constexpr uint32_t kImplicitParamRegs = 8u;
+static const char kImplicitParamNames[kImplicitParamRegs][3] = {
+    {'a', '1', '\0'}, {'a', '2', '\0'}, {'a', '3', '\0'}, {'a', '4', '\0'},
+    {'a', '5', '\0'}, {'a', '6', '\0'}, {'a', '7', '\0'}, {'a', '8', '\0'},
+};
+
+inline bool is_scalar_int(const IrType& t) {
+  return t.kind == TypeKind::INT_N || t.kind == TypeKind::UINT_N;
+}
+
+// Float type for an FP scalar of `bits` (16/32 -> FLOAT, 64 -> DOUBLE).
+// Any other width yields UNKNOWN (G9: no invented types for vector lanes).
+inline IrType fp_type_for_bits(uint32_t bits) {
+  if (bits == 64u) return IrType::float64();
+  if (bits == 32u) return IrType::float32(32u);
+  if (bits == 16u) return IrType::float32(16u);
+  return IrType::unknown();
+}
+
+inline uint32_t subview_bits(uint8_t sub) {
+  switch (sub) {
+    case VEC_SUB_B: return 8u;
+    case VEC_SUB_H: return 16u;
+    case VEC_SUB_S: return 32u;
+    case VEC_SUB_D: return 64u;
+    case VEC_SUB_Q: return 128u;
+    default: return 0u;
+  }
+}
+
+// Scalar FP width of an FP op: explicit subview first, else the op width.
+inline uint32_t fp_op_bits(const IrInst& ins) {
+  const uint32_t sb = subview_bits(ins.vec_subview);
+  return sb != 0u ? sb : static_cast<uint32_t>(ins.width);
+}
+
+inline bool is_int_bits(uint64_t bits) {
+  return bits == 8u || bits == 16u || bits == 32u || bits == 64u;
+}
+
+// Memory value type from access size + IrMemFlags (mirrors infer_mem_value_type
+// of the Resident solver: VEC for 128-bit, FLOAT/DOUBLE for FP, INT_N when
+// signed, UINT_N otherwise).
+inline IrType ssa_mem_value_type(const IrInst& ins) {
+  uint32_t bits = static_cast<uint32_t>(ins.mem_bytes) * 8u;
+  if (bits == 0u) bits = ins.width;
+  if (bits == 0u) return IrType::unknown();
+  if (bits == 128u) return IrType::vec(128u);
+  if ((ins.mem_flags & IR_MEM_FP_SIMD) != 0u) {
+    return fp_type_for_bits(bits);
+  }
+  if (!is_int_bits(bits)) return IrType::unknown();
+  if ((ins.mem_flags & IR_MEM_SIGNED) != 0u) {
+    return IrType::int_n(static_cast<uint16_t>(bits));
+  }
+  return IrType::uint_n(static_cast<uint16_t>(bits));
+}
+
+// Width-only 64-bit integer evidence (e.g. an `ldr xN` result). A pointer is
+// also a 64-bit memory word, so pointer-like evidence absorbs it silently
+// instead of reporting a conflict.
+inline bool is_weak_u64(const IrType& t, TypeSource src) {
+  return src == TypeSource::INFERRED && t.kind == TypeKind::UINT_N && t.bit_width == 64u &&
+         t.name_len == 0u && t.til_tid == TIL_TYPE_UNKNOWN;
+}
+
+inline bool is_pointer_or_func(const IrType& t) {
+  return is_pointer_like(t) || t.kind == TypeKind::FUNC;
+}
+
+struct SsaSolverCtx {
+  const SsaFunction* fn;
+  TypeEnv* env;
+  const TypePropConfig* config;
+
+  uint32_t value_count;  // == fn->num_insts
+
+  IrType* types;        // [value_count] on result_arena
+  TypeSource* sources;  // [value_count] on result_arena
+
+  const char** val_names;   // [value_count]
+  uint32_t* val_name_lens;  // [value_count]
+  uint8_t* is_const_val;    // [value_count]
+  int64_t* const_val;       // [value_count]
+
+  uint32_t* worklist;    // [value_count + 1]
+  uint8_t* in_worklist;  // [value_count]
+  uint32_t wl_head;
+  uint32_t wl_tail;
+  uint32_t wl_cap;
+
+  // CSR adjacency: for each value v, all live insts (incl. PHIs) that use v.
+  uint32_t* use_off;  // [value_count + 1]
+  uint32_t* use_ids;  // [total_uses]
+
+  uint32_t* inst_call_meta;  // [value_count] call_sites index or kNoVal
+
+  uint32_t work_budget;
+  uint32_t max_iterations;
+  TypePropStats stats;
+
+  inline bool valid_val(uint32_t v) const {
+    return v != kNoVal && v < value_count && fn->insts[v].dead == 0u;
+  }
+
+  inline bool is_const(uint32_t v) const {
+    return valid_val(v) && is_const_val[v] != 0u;
+  }
+
+  void get_symbol_name(uint32_t v, char* fallback_buf, uint32_t fallback_cap,
+                       const char** out_ptr, uint32_t* out_len) const {
+    if (v < value_count && val_names[v] != nullptr && val_name_lens[v] > 0u) {
+      *out_ptr = val_names[v];
+      *out_len = val_name_lens[v];
+      return;
+    }
+    const uint32_t n = format_ssa_name(v, fallback_buf, fallback_cap);
+    *out_ptr = fallback_buf;
+    *out_len = n;
+  }
+
+  void enqueue(uint32_t v) {
+    if (!valid_val(v) || in_worklist[v] != 0u) return;
+    in_worklist[v] = 1u;
+    worklist[wl_tail] = v;
+    wl_tail = (wl_tail + 1u) % wl_cap;
+  }
+
+  bool pop(uint32_t* out_v) {
+    if (wl_head == wl_tail) return false;
+    const uint32_t v = worklist[wl_head];
+    wl_head = (wl_head + 1u) % wl_cap;
+    in_worklist[v] = 0u;
+    *out_v = v;
+    return true;
+  }
+
+  void conflict(uint32_t v, TypeSource win_src, const IrType& win_ty,
+                TypeSource lose_src, const IrType& lose_ty) {
+    char tmp_name[HEX_USER_CTX_IDENT_CAP];
+    const char* sym = nullptr;
+    uint32_t sym_len = 0u;
+    get_symbol_name(v, tmp_name, sizeof(tmp_name), &sym, &sym_len);
+    record_env_conflict(*env, v, sym, sym_len, win_src, win_ty, lose_src, lose_ty);
+  }
+
+  // Same merge semantics as the Resident solver's SolverCtx::constrain, plus the
+  // weak-u64 absorption rule (see is_weak_u64).
+  bool constrain(uint32_t v, const IrType& cand_ty, TypeSource cand_src) {
+    if (!valid_val(v)) return false;
+    if (cand_ty.is_unknown() || cand_src == TypeSource::NONE) return false;
+
+    IrType& cur_ty = types[v];
+    TypeSource& cur_src = sources[v];
+
+    if (cur_ty.is_unknown() || cur_src == TypeSource::NONE) {
+      cur_ty = cand_ty;
+      cur_src = cand_src;
+      enqueue(v);
+      return true;
+    }
+
+    if (is_pointer_or_func(cand_ty) && is_weak_u64(cur_ty, cur_src)) {
+      cur_ty = cand_ty;
+      cur_src = cand_src;
+      enqueue(v);
+      return true;
+    }
+    if (is_pointer_or_func(cur_ty) && is_weak_u64(cand_ty, cand_src)) {
+      return false;
+    }
+
+    const bool compatible = cur_ty.compatible_with(cand_ty);
+    const uint8_t cur_rank = static_cast<uint8_t>(cur_src);
+    const uint8_t cand_rank = static_cast<uint8_t>(cand_src);
+
+    if (cand_rank > cur_rank) {
+      if (!compatible) conflict(v, cand_src, cand_ty, cur_src, cur_ty);
+      const IrType next_ty = compatible ? join_ir_types(cand_ty, cur_ty, nullptr) : cand_ty;
+      const bool changed = !cur_ty.equals(next_ty) || cur_src != cand_src;
+      cur_ty = next_ty;
+      cur_src = cand_src;
+      if (changed) enqueue(v);
+      return changed;
+    }
+
+    if (!compatible) {
+      conflict(v, cur_src, cur_ty, cand_src, cand_ty);
+      return false;
+    }
+
+    // Lower or equal precedence: compatible refinement only when strictly more specific.
+    const IrType joined = join_ir_types(cur_ty, cand_ty, nullptr);
+    if (!cur_ty.equals(joined) && type_specificity(joined) > type_specificity(cur_ty)) {
+      cur_ty = joined;
+      enqueue(v);
+      return true;
+    }
+    return false;
+  }
+
+  // Integer types only flow across an op whose width matches theirs.
+  inline bool width_ok(const IrType& t, const IrInst& ins) const {
+    return !is_scalar_int(t) || t.bit_width == ins.width;
+  }
+
+  // Bidirectional join between `a` and `b` (copy-like), skipping constants.
+  void join_pair(uint32_t a, uint32_t b, const IrInst& ins) {
+    if (!valid_val(a) || !valid_val(b)) return;
+    if (!types[a].is_unknown() && !is_const(b) && width_ok(types[a], ins)) {
+      constrain(b, types[a], TypeSource::INFERRED);
+    }
+    if (!types[b].is_unknown() && !is_const(a) && width_ok(types[b], ins)) {
+      constrain(a, types[b], TypeSource::INFERRED);
+    }
+  }
+
+  void constrain_pointer(uint32_t v) {
+    if (valid_val(v) && !is_pointer_like(types[v])) {
+      constrain(v, IrType::ptr(1u), TypeSource::INFERRED);
+    }
+  }
+
+  void get_base_struct_info(
+      uint32_t base_v,
+      const char** out_struct_name,
+      uint32_t* out_struct_len,
+      int32_t* out_base_offset,
+      TilTypeId* out_tid) const {
+    *out_struct_name = nullptr;
+    *out_struct_len = 0u;
+    *out_base_offset = 0;
+    *out_tid = TIL_TYPE_UNKNOWN;
+    if (!valid_val(base_v)) return;
+
+    const IrType& bt = types[base_v];
+    if (bt.kind == TypeKind::STRUCT_OFFSET) {
+      *out_base_offset = bt.struct_offset;
+      *out_tid = bt.til_tid;
+      if (bt.name_len > 0u) {
+        *out_struct_name = bt.name;
+        *out_struct_len = bt.name_len;
+      }
+    } else if (bt.kind == TypeKind::PTR) {
+      *out_tid = bt.til_tid;
+      if (bt.name_len > 0u) {
+        *out_struct_name = bt.name;
+        *out_struct_len = bt.name_len;
+      }
+    }
+
+    if (*out_struct_name == nullptr && env->user_ctx != nullptr &&
+        val_names[base_v] != nullptr && val_name_lens[base_v] > 0u) {
+      const char* u_struct =
+          env->user_ctx->lookup_var_struct(val_names[base_v], val_name_lens[base_v]);
+      if (u_struct != nullptr) {
+        *out_struct_name = u_struct;
+        *out_struct_len = cstr_len_bounded(u_struct, HEX_USER_CTX_SYMBOL_CAP);
+      }
+    }
+  }
+
+  bool lookup_user_struct_field(
+      uint32_t base_v,
+      const char* struct_name,
+      uint32_t struct_len,
+      int32_t total_offset,
+      IrType* out_field_ty,
+      uint16_t* out_field_bits) const {
+    if (out_field_ty != nullptr) *out_field_ty = IrType::unknown();
+    if (out_field_bits != nullptr) *out_field_bits = 0u;
+    if (env->user_ctx == nullptr || total_offset < 0) return false;
+
+    const StructFieldEntry* sf = nullptr;
+    if (valid_val(base_v) && val_names[base_v] != nullptr && val_name_lens[base_v] > 0u) {
+      sf = env->user_ctx->lookup_struct_field(
+          val_names[base_v], val_name_lens[base_v], static_cast<uint32_t>(total_offset));
+    }
+    if (sf == nullptr && struct_name != nullptr && struct_len > 0u) {
+      sf = env->user_ctx->lookup_struct_field_by_struct(
+          struct_name, struct_len, static_cast<uint32_t>(total_offset));
+    }
+    if (sf == nullptr) return false;
+
+    if (out_field_bits != nullptr) {
+      *out_field_bits = static_cast<uint16_t>(sf->size_bytes * 8u);
+    }
+    if (sf->type_len > 0u) {
+      const IrType parsed = parse_c_type(sf->field_type, sf->type_len);
+      if (!parsed.is_unknown()) {
+        if (out_field_ty != nullptr) *out_field_ty = parsed;
+        return true;
+      }
+    }
+    if (out_field_ty != nullptr) {
+      *out_field_ty = IrType::struct_offset_type(
+          sf->struct_name,
+          sf->struct_len,
+          total_offset,
+          static_cast<uint16_t>(sf->size_bytes * 8u),
+          TIL_TYPE_UNKNOWN);
+    }
+    return true;
+  }
+
+  // Split an address value into (base, constant byte offset) when it is
+  // OP_ADD/OP_SUB of a value and an OP_CONST; otherwise (addr, 0).
+  void decompose_addr(uint32_t addr, uint32_t* out_base, int64_t* out_off) const {
+    *out_base = addr;
+    *out_off = 0;
+    if (!valid_val(addr)) return;
+    const IrInst& d = fn->insts[addr];
+    if (d.op != OP_ADD && d.op != OP_SUB) return;
+    if (valid_val(d.src0) && is_const(d.src1) && !is_const(d.src0)) {
+      *out_base = d.src0;
+      *out_off = (d.op == OP_ADD) ? const_val[d.src1] : -const_val[d.src1];
+    } else if (d.op == OP_ADD && valid_val(d.src1) && is_const(d.src0) && !is_const(d.src1)) {
+      *out_base = d.src1;
+      *out_off = const_val[d.src0];
+    }
+  }
+
+  // Memory access: `addr` is the address value, `val` the loaded (dst) or stored
+  // value, `is_store` selects Resident LOAD vs STORE value rules.
+  void propagate_mem(const IrInst& ins, uint32_t addr, uint32_t val, bool is_store) {
+    uint32_t base = kNoVal;
+    int64_t extra_off = 0;
+    decompose_addr(addr, &base, &extra_off);
+    constrain_pointer(base);
+
+    const char* sname = nullptr;
+    uint32_t slen = 0u;
+    int32_t base_off = 0;
+    TilTypeId tid = TIL_TYPE_UNKNOWN;
+    get_base_struct_info(base, &sname, &slen, &base_off, &tid);
+
+    int32_t total_off = 0;
+    const bool valid_off = add_i32_checked(base_off, extra_off, &total_off);
+
+    IrType field_ty = IrType::unknown();
+    uint16_t field_bits = 0u;
+    if (valid_off &&
+        lookup_user_struct_field(base, sname, slen, total_off, &field_ty, &field_bits)) {
+      if (valid_val(val) && !field_ty.is_unknown()) {
+        constrain(val, field_ty, TypeSource::USER_CONTEXT);
+      }
+      return;
+    }
+    if (!valid_val(val)) return;
+    const IrType deref_ty = valid_val(base) ? deref_pointer_type(types[base]) : IrType::unknown();
+    if (!deref_ty.is_unknown()) {
+      constrain(val, deref_ty, TypeSource::INFERRED);
+    } else if (!is_store || types[val].is_unknown()) {
+      constrain(val, ssa_mem_value_type(ins), TypeSource::INFERRED);
+    }
+  }
+
+  void propagate_add_sub(uint32_t iid, const IrInst& ins) {
+    const uint32_t dst = iid;
+    const uint32_t a0 = ins.src0;
+    const uint32_t a1 = ins.src1;
+    const bool is_add = ins.op == OP_ADD;
+
+    const bool a0_ptr = valid_val(a0) && is_pointer_like(types[a0]);
+    const bool a1_ptr = is_add && valid_val(a1) && is_pointer_like(types[a1]);
+
+    uint32_t base_v = kNoVal;
+    int64_t delta = 0;
+    if (a0_ptr && is_const(a1)) {
+      base_v = a0;
+      delta = is_add ? const_val[a1] : -const_val[a1];
+    } else if (a1_ptr && is_const(a0)) {
+      base_v = a1;
+      delta = const_val[a0];
+    }
+
+    if (base_v != kNoVal) {
+      // ADRP page + low 12 bits: the address of a global, not a struct field.
+      const IrInst& bdef = fn->insts[base_v];
+      if (bdef.op == OP_ADDR_GLOBAL && bdef.subop == 1u && types[base_v].kind == TypeKind::PTR &&
+          types[base_v].name_len == 0u) {
+        constrain(dst, IrType::ptr(1u), TypeSource::INFERRED);
+        return;
+      }
+      const char* sname = nullptr;
+      uint32_t slen = 0u;
+      int32_t base_off = 0;
+      TilTypeId tid = TIL_TYPE_UNKNOWN;
+      get_base_struct_info(base_v, &sname, &slen, &base_off, &tid);
+
+      int32_t total_off = 0;
+      if (add_i32_checked(base_off, delta, &total_off)) {
+        uint16_t field_bits = 0u;
+        IrType field_ty = IrType::unknown();
+        lookup_user_struct_field(base_v, sname, slen, total_off, &field_ty, &field_bits);
+        if (field_bits == 0u && !field_ty.is_unknown()) {
+          field_bits = field_ty.bit_width;
+        }
+        const IrType so_ty = IrType::struct_offset_type(sname, slen, total_off, field_bits, tid);
+        if (constrain(dst, so_ty, TypeSource::INFERRED)) {
+          ++stats.struct_offsets_inferred;
+        }
+      }
+      return;
+    }
+
+    // Backward: STRUCT_OFFSET dst with a constant operand => other operand is a pointer.
+    if (valid_val(dst) && types[dst].kind == TypeKind::STRUCT_OFFSET) {
+      const IrType& dt = types[dst];
+      const IrType pty =
+          IrType::ptr(1u, dt.name_len > 0u ? dt.name : nullptr, dt.name_len, dt.til_tid);
+      if (valid_val(a0) && is_const(a1) && !is_pointer_like(types[a0])) {
+        constrain(a0, pty, TypeSource::INFERRED);
+      } else if (is_add && valid_val(a1) && is_const(a0) && !is_pointer_like(types[a1])) {
+        constrain(a1, pty, TypeSource::INFERRED);
+      }
+      return;
+    }
+
+    propagate_generic_bin(dst, a0, a1, ins);
+  }
+
+  // General bidirectional scalar/float/vec propagation (Resident BIN fallback).
+  void propagate_generic_bin(uint32_t dst, uint32_t a0, uint32_t a1, const IrInst& ins) {
+    const bool dst_known = valid_val(dst) && !types[dst].is_unknown();
+    const bool a0_known = valid_val(a0) && !types[a0].is_unknown();
+    const bool a1_known = valid_val(a1) && !types[a1].is_unknown();
+
+    if (a0_known && !is_pointer_like(types[a0]) && width_ok(types[a0], ins)) {
+      constrain(dst, types[a0], TypeSource::INFERRED);
+      if (!is_const(a1)) constrain(a1, types[a0], TypeSource::INFERRED);
+    }
+    if (a1_known && !is_pointer_like(types[a1]) && width_ok(types[a1], ins)) {
+      constrain(dst, types[a1], TypeSource::INFERRED);
+      if (!is_const(a0)) constrain(a0, types[a1], TypeSource::INFERRED);
+    }
+    if (dst_known && !is_pointer_like(types[dst]) && width_ok(types[dst], ins)) {
+      if (!is_const(a0)) constrain(a0, types[dst], TypeSource::INFERRED);
+      if (!is_const(a1)) constrain(a1, types[dst], TypeSource::INFERRED);
+    }
+  }
+
+  void propagate_fp_arith(uint32_t dst, const IrInst& ins) {
+    const IrType fty = fp_type_for_bits(fp_op_bits(ins));
+    if (fty.is_unknown()) return;
+    constrain(dst, fty, TypeSource::INFERRED);
+    if (valid_val(ins.src0)) constrain(ins.src0, fty, TypeSource::INFERRED);
+    if (valid_val(ins.src1)) constrain(ins.src1, fty, TypeSource::INFERRED);
+    if (valid_val(ins.src2)) constrain(ins.src2, fty, TypeSource::INFERRED);
+  }
+
+  void propagate_phi(uint32_t iid) {
+    const IrInst& phi = fn->insts[iid];
+    const uint32_t dst = iid;
+    const uint32_t off = phi.phi_off;
+    const uint32_t cnt = phi.phi_cnt;
+    if (off + cnt > fn->num_phi_args || off + cnt < off) return;
+
+    IrType joined_ty = IrType::unknown();
+    TypeSource joined_src = TypeSource::NONE;
+    for (uint32_t k = 0u; k < cnt; ++k) {
+      const uint32_t iv = fn->phi_args[off + k].val;
+      if (!valid_val(iv) || iv == dst) continue;
+      if (types[iv].is_unknown() || sources[iv] == TypeSource::NONE) continue;
+      if (joined_ty.is_unknown()) {
+        joined_ty = types[iv];
+        joined_src = sources[iv];
+        continue;
+      }
+      if (is_pointer_or_func(types[iv]) && is_weak_u64(joined_ty, joined_src)) {
+        joined_ty = types[iv];
+        joined_src = sources[iv];
+        continue;
+      }
+      if (is_pointer_or_func(joined_ty) && is_weak_u64(types[iv], sources[iv])) continue;
+
+      bool has_conflict = false;
+      const uint8_t cur_rank = static_cast<uint8_t>(joined_src);
+      const uint8_t cand_rank = static_cast<uint8_t>(sources[iv]);
+      const IrType next = join_ir_types(joined_ty, types[iv], &has_conflict);
+      if (!has_conflict) {
+        joined_ty = next;
+        if (cand_rank > cur_rank) joined_src = sources[iv];
+      } else if (cand_rank > cur_rank) {
+        conflict(dst, sources[iv], types[iv], joined_src, joined_ty);
+        joined_ty = types[iv];
+        joined_src = sources[iv];
+      } else {
+        conflict(dst, joined_src, joined_ty, sources[iv], types[iv]);
+      }
+    }
+
+    if (!joined_ty.is_unknown()) {
+      constrain(dst, joined_ty, TypeSource::INFERRED);
+    }
+
+    if (!types[dst].is_unknown()) {
+      for (uint32_t k = 0u; k < cnt; ++k) {
+        const uint32_t iv = fn->phi_args[off + k].val;
+        if (!valid_val(iv) || iv == dst || is_const(iv)) continue;
+        constrain(iv, types[dst], TypeSource::INFERRED);
+      }
+    }
+  }
+
+  void propagate_inst(uint32_t iid) {
+    if (!valid_val(iid)) return;
+    const IrInst& ins = fn->insts[iid];
+    const uint32_t dst = iid;
+    const uint32_t a0 = ins.src0;
+    const uint32_t a1 = ins.src1;
+    const uint32_t a2 = ins.src2;
+
+    switch (ins.op) {
+      case OP_PHI:
+        propagate_phi(iid);
+        break;
+
+      case OP_COPY:
+        join_pair(dst, a0, ins);
+        break;
+
+      case OP_ADD:
+      case OP_SUB:
+        propagate_add_sub(iid, ins);
+        break;
+
+      case OP_MUL:
+      case OP_AND:
+      case OP_OR:
+      case OP_XOR:
+      case OP_SHL:
+      case OP_ROR:
+        propagate_generic_bin(dst, a0, a1, ins);
+        break;
+
+      case OP_ASR: {
+        const IrType sty = IrType::int_n(ins.width);
+        constrain(dst, sty, TypeSource::INFERRED);
+        constrain(a0, sty, TypeSource::INFERRED);
+        break;
+      }
+
+      case OP_LSR: {
+        const IrType uty = IrType::uint_n(ins.width);
+        constrain(dst, uty, TypeSource::INFERRED);
+        constrain(a0, uty, TypeSource::INFERRED);
+        break;
+      }
+
+      case OP_UDIV:
+      case OP_SDIV: {
+        const IrType ty = (ins.op == OP_UDIV) ? IrType::uint_n(ins.width) : IrType::int_n(ins.width);
+        constrain(dst, ty, TypeSource::INFERRED);
+        if (!is_const(a0)) constrain(a0, ty, TypeSource::INFERRED);
+        if (!is_const(a1)) constrain(a1, ty, TypeSource::INFERRED);
+        break;
+      }
+
+      case OP_NEG: {
+        const IrType sty = IrType::int_n(ins.width);
+        constrain(dst, sty, TypeSource::INFERRED);
+        constrain(a0, sty, TypeSource::INFERRED);
+        break;
+      }
+
+      case OP_NOT:
+        join_pair(dst, a0, ins);
+        break;
+
+      case OP_SEXT:
+      case OP_ZEXT: {
+        const bool sgn = ins.op == OP_SEXT;
+        if (is_int_bits(ins.width)) {
+          constrain(dst, sgn ? IrType::int_n(ins.width) : IrType::uint_n(ins.width),
+                    TypeSource::INFERRED);
+        }
+        if (is_int_bits(ins.imm)) {
+          const uint16_t sb = static_cast<uint16_t>(ins.imm);
+          constrain(a0, sgn ? IrType::int_n(sb) : IrType::uint_n(sb), TypeSource::INFERRED);
+        }
+        break;
+      }
+
+      case OP_FLAG_SUB:
+      case OP_FLAG_ADD:
+        // Compare: operands share a type. The NZCV result is not typed.
+        join_pair(a0, a1, ins);
+        break;
+
+      case OP_SELECT:
+        // src0 = flags; src1 / src2 = selected values.
+        join_pair(dst, a1, ins);
+        join_pair(dst, a2, ins);
+        join_pair(a1, a2, ins);
+        break;
+
+      case OP_LOAD:
+      case OP_MEM_LOAD:
+        propagate_mem(ins, a0, dst, false);
+        break;
+
+      case OP_MEM_STORE:
+        propagate_mem(ins, a0, a1, true);
+        break;
+
+      case OP_ATOMIC_LOAD:
+      case OP_ATOMIC_STORE:
+      case OP_ATOMIC_RMW:
+      case OP_ATOMIC_CAS:
+        constrain_pointer(a0);
+        break;
+
+      case OP_ADDR_GLOBAL:
+        constrain(dst, IrType::ptr(1u), TypeSource::INFERRED);
+        break;
+
+      case OP_ICALL:
+        if (valid_val(a0) && !is_pointer_like(types[a0])) {
+          constrain(a0, IrType::func(), TypeSource::INFERRED);
+        }
+        break;
+
+      case OP_TAILCALL:
+        if (ins.subop == 1u && valid_val(a0) && !is_pointer_like(types[a0])) {
+          constrain(a0, IrType::func(), TypeSource::INFERRED);
+        }
+        break;
+
+      case OP_FP_ADD:
+      case OP_FP_SUB:
+      case OP_FP_MUL:
+      case OP_FP_DIV:
+      case OP_FP_MADD:
+      case OP_FP_MSUB:
+      case OP_FP_NEG:
+      case OP_FP_ABS:
+      case OP_FP_SQRT:
+        propagate_fp_arith(dst, ins);
+        break;
+
+      case OP_FP_CVT: {
+        constrain(dst, fp_type_for_bits(fp_op_bits(ins)), TypeSource::INFERRED);
+        const uint32_t sb = subview_bits(ins.subop) != 0u ? subview_bits(ins.subop)
+                                                          : static_cast<uint32_t>(ins.imm);
+        constrain(a0, fp_type_for_bits(sb), TypeSource::INFERRED);
+        break;
+      }
+
+      case OP_FP_SCVTF:
+      case OP_FP_UCVTF: {
+        constrain(dst, fp_type_for_bits(fp_op_bits(ins)), TypeSource::INFERRED);
+        if (is_int_bits(ins.imm)) {
+          const uint16_t gb = static_cast<uint16_t>(ins.imm);
+          constrain(a0, ins.op == OP_FP_SCVTF ? IrType::int_n(gb) : IrType::uint_n(gb),
+                    TypeSource::INFERRED);
+        }
+        break;
+      }
+
+      case OP_FP_FCVTZS:
+      case OP_FP_FCVTZU: {
+        if (is_int_bits(ins.width)) {
+          constrain(dst, ins.op == OP_FP_FCVTZS ? IrType::int_n(ins.width) : IrType::uint_n(ins.width),
+                    TypeSource::INFERRED);
+        }
+        const uint32_t fb = subview_bits(ins.vec_subview) != 0u ? subview_bits(ins.vec_subview)
+                                                                : static_cast<uint32_t>(ins.imm);
+        constrain(a0, fp_type_for_bits(fb), TypeSource::INFERRED);
+        break;
+      }
+
+      case OP_FP_MOV: {
+        const IrType fty = fp_type_for_bits(subview_bits(ins.vec_subview));
+        if (ins.subop == FP_MOV_IMM) {
+          constrain(dst, fty, TypeSource::INFERRED);
+        } else if (ins.subop == FP_MOV_REG) {
+          constrain(dst, fty, TypeSource::INFERRED);
+          constrain(a0, fty, TypeSource::INFERRED);
+        } else if (ins.subop == FP_MOV_FROM_GP) {
+          constrain(dst, fty, TypeSource::INFERRED);  // bit move: GP source stays untyped
+        } else if (ins.subop == FP_MOV_TO_GP) {
+          constrain(a0, fty, TypeSource::INFERRED);   // bit move: GP result stays untyped
+        }
+        break;
+      }
+
+      case OP_FP_CMP: {
+        const IrType fty = fp_type_for_bits(fp_op_bits(ins));
+        constrain(a0, fty, TypeSource::INFERRED);
+        constrain(a1, fty, TypeSource::INFERRED);
+        break;
+      }
+
+      case OP_FP_SELECT: {
+        constrain(dst, fp_type_for_bits(fp_op_bits(ins)), TypeSource::INFERRED);
+        join_pair(dst, a1, ins);
+        join_pair(dst, a2, ins);
+        break;
+      }
+
+      case OP_CALL_CLOBBER:
+        // A register value the call does not preserve. CLOBBER_FULL is a fresh
+        // unknown value. CLOBBER_KEEP_LO64 (v8..v15): reads of <= 64 bits already
+        // bypass it to src1 in the SSA builder, so it is only read as the full
+        // 128-bit q view, whose upper half is unknown. Neither the pre-call value
+        // (src1) nor the call's return type (src0) flows into it.
+        break;
+
+      default:
+        // G9: NOP / PARAM / CALLEE_SAVED / CONST / CALL (seeded) / SWITCH /
+        // CLZ / RBIT / REV / EXTR / BFM / FLAG_TST / intrinsics / TRAP and any
+        // op unknown to this solver produce no type.
+        break;
+    }
+  }
+};
+
+// Collect a call's argument values (meta first, else ABI-ordered operands).
+uint32_t collect_call_args(const IrInst& ins, const IrCallSiteMeta* meta, uint32_t* out_ids) {
+  uint32_t cnt = 0u;
+  if (meta != nullptr && meta->arg_count > 0u) {
+    cnt = meta->arg_count < HEX_TIL1_MAX_ARITY ? meta->arg_count : HEX_TIL1_MAX_ARITY;
+    for (uint32_t k = 0u; k < cnt; ++k) out_ids[k] = meta->arg_ssa_ids[k];
+    return cnt;
+  }
+  uint32_t cand[3] = {kNoVal, kNoVal, kNoVal};
+  if (ins.op == OP_CALL) {
+    cand[0] = ins.src0; cand[1] = ins.src1; cand[2] = ins.src2;   // x0, x1, x2
+  } else if (ins.op == OP_ICALL) {
+    cand[0] = ins.src1; cand[1] = ins.src2;                       // x0, x1
+  } else if (ins.op == OP_TAILCALL) {
+    if (ins.subop == 1u) {
+      cand[0] = ins.src1;                                         // x0
+    } else {
+      cand[0] = ins.src0; cand[1] = ins.src1;                     // x0, x1
+    }
+  }
+  for (uint32_t k = 0u; k < 3u; ++k) {
+    if (cand[k] == kNoVal) break;
+    out_ids[cnt++] = cand[k];
+  }
+  return cnt;
+}
+
+}  // namespace
+
+HexStatus propagate_ssa_types(
+    const SsaFunction& fn,
+    TypeEnv& env,
+    hex::Arena& result_arena,
+    hex::Arena& scratch_arena,
+    IrTypeMap* out_map,
+    const TypePropConfig* config,
+    TypePropStats* out_stats) {
+  if (out_map == nullptr) return HEX_ERR_INVALID_ARG;
+  out_map->reset();
+  if (out_stats != nullptr) {
+    hex::mem_set(out_stats, 0, sizeof(*out_stats));
+  }
+
+  const uint32_t value_count = fn.num_insts;
+  if (value_count == 0u || fn.insts == nullptr) {
+    if (out_stats != nullptr) {
+      out_stats->converged = 1u;
+      out_stats->conflict_count = env.get_conflict_count();
+    }
+    return HEX_OK;
+  }
+
+  IrType* types = result_arena.alloc<IrType>(value_count);
+  TypeSource* sources = result_arena.alloc<TypeSource>(value_count);
+  if (types == nullptr || sources == nullptr) return HEX_ERR_OOM;
+  for (uint32_t v = 0u; v < value_count; ++v) {
+    types[v] = IrType::unknown();
+    sources[v] = TypeSource::NONE;
+  }
+  out_map->value_count = value_count;
+  out_map->types = types;
+  out_map->sources = sources;
+
+  hex::ArenaScope scratch_scope(scratch_arena);
+
+  SsaSolverCtx ctx{};
+  ctx.fn = &fn;
+  ctx.env = &env;
+  ctx.config = config;
+  ctx.value_count = value_count;
+  ctx.types = types;
+  ctx.sources = sources;
+  ctx.work_budget = (config != nullptr && config->work_budget > 0u)
+                        ? config->work_budget
+                        : kDefaultTypePropWorkBudget;
+  ctx.max_iterations = (config != nullptr && config->max_iterations > 0u)
+                           ? config->max_iterations
+                           : kDefaultTypePropMaxIters;
+  ctx.wl_cap = value_count + 1u;
+  ctx.stats.value_count = value_count;
+
+  ctx.val_names = scratch_arena.alloc<const char*>(value_count);
+  ctx.val_name_lens = scratch_arena.alloc<uint32_t>(value_count);
+  ctx.is_const_val = scratch_arena.alloc<uint8_t>(value_count);
+  ctx.const_val = scratch_arena.alloc<int64_t>(value_count);
+  ctx.worklist = scratch_arena.alloc<uint32_t>(ctx.wl_cap);
+  ctx.in_worklist = scratch_arena.alloc<uint8_t>(value_count);
+  ctx.use_off = scratch_arena.alloc<uint32_t>(value_count + 1u);
+  ctx.inst_call_meta = scratch_arena.alloc<uint32_t>(value_count);
+  uint32_t* use_deg = scratch_arena.alloc<uint32_t>(value_count);
+  if (ctx.val_names == nullptr || ctx.val_name_lens == nullptr || ctx.is_const_val == nullptr ||
+      ctx.const_val == nullptr || ctx.worklist == nullptr || ctx.in_worklist == nullptr ||
+      ctx.use_off == nullptr || ctx.inst_call_meta == nullptr || use_deg == nullptr) {
+    return HEX_ERR_OOM;
+  }
+
+  for (uint32_t v = 0u; v < value_count; ++v) {
+    ctx.val_names[v] = nullptr;
+    ctx.val_name_lens[v] = 0u;
+    ctx.is_const_val[v] = 0u;
+    ctx.const_val[v] = 0;
+    ctx.in_worklist[v] = 0u;
+    ctx.inst_call_meta[v] = kNoVal;
+    use_deg[v] = 0u;
+  }
+
+  // Bind explicit SSA value names.
+  if (config != nullptr && config->value_names != nullptr) {
+    for (uint32_t i = 0u; i < config->value_name_count; ++i) {
+      const IrValueName& vn = config->value_names[i];
+      if (vn.ssa_value_id >= value_count || vn.name == nullptr) continue;
+      const uint32_t len = vn.name_len > 0u
+                               ? vn.name_len
+                               : cstr_len_bounded(vn.name, HEX_USER_CTX_IDENT_CAP);
+      if (len == 0u || len >= HEX_USER_CTX_IDENT_CAP) continue;
+      ctx.val_names[vn.ssa_value_id] = vn.name;
+      ctx.val_name_lens[vn.ssa_value_id] = len;
+    }
+  }
+
+  // Implicit names "a1".."a8" for unnamed GP entry params x0..x7.
+  for (uint32_t i = 0u; i < value_count; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (ins.op != OP_PARAM || ins.reg_class != REG_CLASS_GP || ins.block != 0u) continue;
+    if (ins.imm >= kImplicitParamRegs || ctx.val_names[i] != nullptr) continue;
+    ctx.val_names[i] = kImplicitParamNames[ins.imm];
+    ctx.val_name_lens[i] = 2u;
+  }
+
+  // Bind call-site metadata.
+  if (config != nullptr && config->call_sites != nullptr) {
+    for (uint32_t i = 0u; i < config->call_site_count; ++i) {
+      const uint32_t iid = config->call_sites[i].inst_id;
+      if (iid < value_count) ctx.inst_call_meta[iid] = i;
+    }
+  }
+
+  // Constants and use adjacency (live insts only; PHI operands from phi_args).
+  auto for_each_use = [&](uint32_t i, auto&& fnc) {
+    const IrInst& ins = fn.insts[i];
+    if (ins.op == OP_PHI) {
+      const uint32_t off = ins.phi_off;
+      const uint32_t cnt = ins.phi_cnt;
+      if (off + cnt > fn.num_phi_args || off + cnt < off) return;
+      for (uint32_t k = 0u; k < cnt; ++k) {
+        const uint32_t iv = fn.phi_args[off + k].val;
+        bool dup = false;
+        for (uint32_t j = 0u; j < k; ++j) {
+          if (fn.phi_args[off + j].val == iv) {
+            dup = true;
+            break;
+          }
+        }
+        if (!dup && ctx.valid_val(iv)) fnc(iv);
+      }
+      return;
+    }
+    const uint32_t a0 = ins.src0;
+    const uint32_t a1 = ins.src1;
+    const uint32_t a2 = ins.src2;
+    if (ctx.valid_val(a0)) fnc(a0);
+    if (ctx.valid_val(a1) && a1 != a0) fnc(a1);
+    if (ctx.valid_val(a2) && a2 != a0 && a2 != a1) fnc(a2);
+  };
+
+  for (uint32_t i = 0u; i < value_count; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (ins.dead != 0u) continue;
+    if (ins.op == OP_CONST) {
+      ctx.is_const_val[i] = 1u;
+      uint64_t raw = ins.imm;
+      if (ins.width > 0u && ins.width < 64u) {
+        const uint64_t sign = 1ULL << (ins.width - 1u);
+        const uint64_t mask = (1ULL << ins.width) - 1ULL;
+        raw &= mask;
+        if ((raw & sign) != 0u) raw |= ~mask;
+      }
+      ctx.const_val[i] = static_cast<int64_t>(raw);
+    }
+    for_each_use(i, [&](uint32_t v) { ++use_deg[v]; });
+  }
+
+  uint32_t total_uses = 0u;
+  for (uint32_t v = 0u; v < value_count; ++v) {
+    ctx.use_off[v] = total_uses;
+    total_uses += use_deg[v];
+  }
+  ctx.use_off[value_count] = total_uses;
+  ctx.use_ids = (total_uses > 0u) ? scratch_arena.alloc<uint32_t>(total_uses) : nullptr;
+  uint32_t* cursor = scratch_arena.alloc<uint32_t>(value_count);
+  if ((total_uses > 0u && ctx.use_ids == nullptr) || cursor == nullptr) return HEX_ERR_OOM;
+  hex::mem_copy(cursor, ctx.use_off, sizeof(uint32_t) * value_count);
+  for (uint32_t i = 0u; i < value_count; ++i) {
+    if (fn.insts[i].dead != 0u) continue;
+    for_each_use(i, [&](uint32_t v) { ctx.use_ids[cursor[v]++] = i; });
+  }
+
+  // ==========================================================================
+  // Phase 1: Deterministic seeding (same order as the Resident solver)
+  // ==========================================================================
+
+  // 1a. Named values (explicit + implicit param names) from TypeEnv.
+  for (uint32_t v = 0u; v < value_count; ++v) {
+    if (ctx.val_names[v] == nullptr || ctx.val_name_lens[v] == 0u) continue;
+    TypeSource resolved_src = TypeSource::NONE;
+    const IrType resolved_ty = env.resolve(ctx.val_names[v], ctx.val_name_lens[v], &resolved_src);
+    if (!resolved_ty.is_unknown() && resolved_src != TypeSource::NONE) {
+      if (ctx.constrain(v, resolved_ty, resolved_src)) ++ctx.stats.seeds_applied;
+    }
+  }
+
+  // 1b. TypeEnv bindings that reference an SSA value id directly.
+  for (uint32_t bi = 0u; bi < env.binding_count; ++bi) {
+    const TypeBinding& b = env.bindings[bi];
+    if (b.var_id != kTypeEnvNoVarId && b.var_id < value_count) {
+      if (ctx.constrain(b.var_id, b.type, b.source)) ++ctx.stats.seeds_applied;
+    }
+  }
+
+  // 1c. Calls from mounted TIL prototypes (safe degradation if unmounted).
+  for (uint32_t i = 0u; i < value_count; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (ins.dead != 0u) continue;
+    if (ins.op != OP_CALL && ins.op != OP_TAILCALL && ins.op != OP_ICALL) continue;
+
+    const char* callee = nullptr;
+    uint32_t callee_len = 0u;
+    const IrCallSiteMeta* meta = nullptr;
+    if (ctx.inst_call_meta[i] != kNoVal && config != nullptr && config->call_sites != nullptr) {
+      meta = &config->call_sites[ctx.inst_call_meta[i]];
+      if (meta->callee_name != nullptr) {
+        callee = meta->callee_name;
+        callee_len = meta->callee_name_len > 0u
+                         ? meta->callee_name_len
+                         : cstr_len_bounded(meta->callee_name, HEX_USER_CTX_SYMBOL_CAP);
+      }
+    }
+    const bool direct = ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u);
+    if ((callee == nullptr || callee_len == 0u) && direct && env.user_ctx != nullptr &&
+        ins.imm != 0ULL) {
+      const char* uname = env.user_ctx->lookup_name(ins.imm);
+      if (uname != nullptr) {
+        callee = uname;
+        callee_len = cstr_len_bounded(uname, HEX_USER_CTX_SYMBOL_CAP);
+      }
+    }
+    if (callee == nullptr || callee_len == 0u) continue;
+    if (!env.has_til()) {
+      ++ctx.stats.til_calls_unmounted;
+      continue;
+    }
+
+    HexTilSigRecord64 sig = {};
+    IrType ret_ty = IrType::unknown();
+    if (!env.resolve_call_symbol(callee, callee_len, &sig, &ret_ty)) continue;
+    ++ctx.stats.til_calls_resolved;
+
+    // The call value is x0 after return (OP_CALL / OP_ICALL only).
+    if (ins.op != OP_TAILCALL && !ret_ty.is_unknown()) {
+      if (ctx.constrain(i, ret_ty, TypeSource::TIL)) ++ctx.stats.seeds_applied;
+    }
+
+    uint32_t arg_ids[HEX_TIL1_MAX_ARITY];
+    const uint32_t arg_cnt = collect_call_args(ins, meta, arg_ids);
+    const uint32_t param_limit =
+        (sig.arity < arg_cnt) ? static_cast<uint32_t>(sig.arity) : arg_cnt;
+    for (uint32_t k = 0u; k < param_limit; ++k) {
+      const HexTypeId param_hid = sig.param_hex_types[k];
+      if (param_hid == 0u || hex_type_is_none(param_hid) != 0u) continue;
+      const IrType pty = from_hex_type_id(param_hid, env.til_view);
+      if (!pty.is_unknown() && ctx.valid_val(arg_ids[k])) {
+        if (ctx.constrain(arg_ids[k], pty, TypeSource::TIL)) ++ctx.stats.seeds_applied;
+      }
+    }
+  }
+
+  // 1d. TERM_RET value (x0) from user_context return type / ABI return hint.
+  //     FP / vector returns live in v0, not x0, so they are not applied here.
+  if (fn.terms != nullptr) {
+    IrType user_rty = IrType::unknown();
+    if (env.user_ctx != nullptr && env.user_ctx->has_ret_type()) {
+      user_rty = parse_c_type(env.user_ctx->ret_type, env.user_ctx->ret_type_len);
+    }
+    IrType abi_rty = IrType::unknown();
+    for (uint32_t h = 0u; h < env.abi_hint_count; ++h) {
+      if (env.abi_hints[h].is_return != 0u && !env.abi_hints[h].type.is_unknown()) {
+        abi_rty = env.abi_hints[h].type;
+        break;
+      }
+    }
+    const bool user_ok = !user_rty.is_unknown() && !is_float_like(user_rty) &&
+                         user_rty.kind != TypeKind::VEC;
+    const bool abi_ok = !abi_rty.is_unknown() && !is_float_like(abi_rty) &&
+                        abi_rty.kind != TypeKind::VEC;
+    for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+      if (fn.terms[b].op != TERM_RET) continue;
+      const uint32_t rv = fn.terms[b].val;
+      if (!ctx.valid_val(rv)) continue;
+      if (user_ok && ctx.constrain(rv, user_rty, TypeSource::USER_CONTEXT)) ++ctx.stats.seeds_applied;
+      if (abi_ok && ctx.constrain(rv, abi_rty, TypeSource::ABI)) ++ctx.stats.seeds_applied;
+    }
+  }
+
+  // ==========================================================================
+  // Phase 2: Initial structural pass + deterministic FIFO fixed point
+  // ==========================================================================
+
+  // As in the Resident solver, structural constraints of all non-PHI insts are
+  // generated before PHIs are joined (SSA PHIs have the lowest inst ids).
+  bool budget_hit = false;
+  ctx.stats.iterations = 1u;
+  for (uint32_t pass = 0u; pass < 2u && !budget_hit; ++pass) {
+    for (uint32_t i = 0u; i < value_count; ++i) {
+      const IrInst& ins = fn.insts[i];
+      if (ins.dead != 0u || (ins.op == OP_PHI) != (pass == 1u)) continue;
+      if (ctx.stats.work_steps >= ctx.work_budget) {
+        budget_hit = true;
+        break;
+      }
+      ++ctx.stats.work_steps;
+      ctx.propagate_inst(i);
+    }
+  }
+
+  while (!budget_hit && ctx.wl_head != ctx.wl_tail) {
+    if (ctx.stats.iterations >= ctx.max_iterations) {
+      budget_hit = true;
+      break;
+    }
+    ++ctx.stats.iterations;
+
+    const uint32_t wave_size = (ctx.wl_tail >= ctx.wl_head)
+                                   ? (ctx.wl_tail - ctx.wl_head)
+                                   : (ctx.wl_cap - ctx.wl_head + ctx.wl_tail);
+    for (uint32_t w = 0u; w < wave_size; ++w) {
+      uint32_t v = kNoVal;
+      if (!ctx.pop(&v)) break;
+      if (ctx.stats.work_steps >= ctx.work_budget) {
+        budget_hit = true;
+        break;
+      }
+      ++ctx.stats.work_steps;
+
+      ctx.propagate_inst(v);  // defining inst (backward)
+      const uint32_t u_beg = ctx.use_off[v];
+      const uint32_t u_end = ctx.use_off[v + 1u];
+      for (uint32_t u = u_beg; u < u_end; ++u) {
+        ctx.propagate_inst(ctx.use_ids[u]);  // users (forward)
+      }
+    }
+  }
+
+  // Sync typed named values back into TypeEnv bindings.
+  for (uint32_t v = 0u; v < value_count; ++v) {
+    if (!types[v].is_unknown() && sources[v] != TypeSource::NONE) {
+      ++ctx.stats.typed_value_count;
+      if (ctx.val_names[v] != nullptr && ctx.val_name_lens[v] > 0u) {
+        env.add_constraint(ctx.val_names[v], ctx.val_name_lens[v], types[v], sources[v], v);
+      }
+    } else {
+      ++ctx.stats.unknown_value_count;
+    }
+  }
+
+  ctx.stats.conflict_count = env.get_conflict_count();
+  ctx.stats.converged = budget_hit ? 0u : 1u;
+  ctx.stats.budget_exhausted = budget_hit ? 1u : 0u;
+  if (out_stats != nullptr) *out_stats = ctx.stats;
+
+  return budget_hit ? HEX_ERR_RESOURCE_LIMIT : HEX_OK;
+}
+
+}  // namespace ir
+}  // namespace decompiler
+}  // namespace hex

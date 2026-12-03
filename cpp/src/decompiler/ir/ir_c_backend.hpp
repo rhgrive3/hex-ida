@@ -5,6 +5,8 @@
 
 #include <hex_core/hex_core.hpp>
 
+#include "decompiler/ir/ir_ssa_call_abi.hpp"
+#include "decompiler/ir/ir_types.hpp"
 #include "decompiler/ir/c_ast.hpp"
 #include "decompiler/ir/c_printer.hpp"
 #include "decompiler/ir/ir_core.hpp"
@@ -45,6 +47,9 @@ struct IrCBackendInput {
   const hex::decompiler::UserDecompileContext* user_ctx = nullptr;
   const TilSymbolTable* til_syms = nullptr;
   const ObjcSelectorTable* sel_table = nullptr;
+
+  const IrTypeMap* types = nullptr;              // W2b: value id -> IrType (value ids = inst ids)
+  const SsaCallAbiTable* call_abi = nullptr;     // W2a: per-call argument / return bindings
 };
 
 struct IrCBackendConfig {
@@ -75,6 +80,9 @@ struct IrCBackendResult {
   uint32_t var_count = 0u;
   uint32_t call_count = 0u;
   uint32_t lowered_objc_swift_count = 0u;
+  uint32_t partial_call_count = 0u;
+  uint32_t guessed_call_count = 0u;
+  uint32_t typed_value_count = 0u;
   size_t arena_bytes_used = 0u;
 };
 

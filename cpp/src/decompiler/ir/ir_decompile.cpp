@@ -1,0 +1,420 @@
+#include "decompiler/ir/ir_decompile.hpp"
+
+#include "decompiler/ir/ir_call_abi.hpp"
+
+namespace hex::decompiler::ir {
+
+namespace {
+
+static constexpr uint32_t kMaxIrV2Words = 8192u;
+static constexpr uint32_t kMaxAstWalkDepth = 128u;
+
+struct CallArgRootCtx {
+  hex::abi::Arm64AbiVariant abi_variant;
+  const SsaCallProtoLookup* protos;
+};
+
+static uint32_t resolve_call_arg_roots(void* user, uint32_t call_inst_id, uint64_t target) {
+  const CallArgRootCtx* ctx = static_cast<const CallArgRootCtx*>(user);
+  if (!ctx || !ctx->protos || !ctx->protos->resolve) return 0u;
+
+  hex::abi::CallPrototype proto{};
+  if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto) || !proto.has_args) {
+    return 0u;
+  }
+
+  hex::decomp::ir::IrCallSiteMaterialization mat{};
+  hex::decomp::ir::materialize_call_abi(ctx->abi_variant, target, proto, mat);
+
+  // Bits 0..8 = x0..x8 (including x8 sret), bits 16..23 = v0..v7.
+  const uint32_t gp_bits = mat.gp_arg_mask & 0x1FFu;
+  const uint32_t fp_bits = (mat.fp_arg_mask & 0xFFu) << 16u;
+  return gp_bits | fp_bits;
+}
+
+static uint32_t cstr_len_bounded(const char* s, uint32_t cap) {
+  if (!s) return 0u;
+  uint32_t n = 0u;
+  while (n < cap && s[n] != '\0') ++n;
+  return n;
+}
+
+static bool user_ctx_has_overrides(const hex::decompiler::UserDecompileContext* ctx) {
+  if (!ctx) return false;
+  return ctx->has_func_name() || ctx->has_ret_type() || ctx->has_cxx_this_class() ||
+         ctx->name_count > 0u || ctx->var_rename_count > 0u || ctx->var_type_count > 0u ||
+         ctx->struct_field_count > 0u || ctx->var_struct_count > 0u || ctx->comment_count > 0u ||
+         ctx->objc_c_syntax || ctx->beginner_mode;
+}
+
+static uint32_t count_casts_expr(const CExpr* e, uint32_t depth) {
+  if (!e || depth >= kMaxAstWalkDepth) return 0u;
+  uint32_t total = (e->kind == CEXPR_CAST) ? 1u : 0u;
+  total += count_casts_expr(e->lhs, depth + 1u);
+  total += count_casts_expr(e->rhs, depth + 1u);
+  total += count_casts_expr(e->third, depth + 1u);
+  if (e->args) {
+    for (uint32_t i = 0u; i < e->arg_count; ++i) {
+      total += count_casts_expr(e->args[i], depth + 1u);
+    }
+  }
+  return total;
+}
+
+static uint32_t count_casts_stmt(const CStmt* s, uint32_t depth) {
+  if (!s || depth >= kMaxAstWalkDepth) return 0u;
+  uint32_t total = 0u;
+  total += count_casts_expr(s->cond, 0u);
+  total += count_casts_expr(s->expr, 0u);
+  total += count_casts_expr(s->rhs, 0u);
+  total += count_casts_stmt(s->body, depth + 1u);
+  total += count_casts_stmt(s->else_body, depth + 1u);
+  if (s->stmts) {
+    for (uint32_t i = 0u; i < s->stmt_count; ++i) {
+      total += count_casts_stmt(s->stmts[i], depth + 1u);
+    }
+  }
+  if (s->cases) {
+    for (uint32_t i = 0u; i < s->case_count; ++i) {
+      total += count_casts_stmt(s->cases[i].body, depth + 1u);
+    }
+  }
+  return total;
+}
+
+static uint32_t count_casts_func(const CFuncAst& fn) {
+  uint32_t total = 0u;
+  if (fn.params) {
+    for (uint32_t i = 0u; i < fn.param_count; ++i) {
+      total += count_casts_expr(fn.params[i].init, 0u);
+    }
+  }
+  if (fn.locals) {
+    for (uint32_t i = 0u; i < fn.local_count; ++i) {
+      total += count_casts_expr(fn.locals[i].init, 0u);
+    }
+  }
+  total += count_casts_stmt(fn.body, 0u);
+  return total;
+}
+
+static const char* find_til_addr_sym(const TilSymbolTable* til, uint64_t addr, uint32_t* out_len) {
+  if (!til || !til->addr_syms || til->addr_sym_count == 0u) return nullptr;
+  for (uint32_t i = 0u; i < til->addr_sym_count; ++i) {
+    const TilAddrSymbol& sym = til->addr_syms[i];
+    if (sym.addr == addr && sym.name) {
+      const uint32_t len = (sym.name_len > 0u) ? sym.name_len : cstr_len_bounded(sym.name, kIrSymbolCap);
+      if (len > 0u) {
+        if (out_len) *out_len = len;
+        return sym.name;
+      }
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+
+static bool consume_stage_budget(hex::decompiler::WorkBudget* budget,
+                                 uint32_t cost,
+                                 IrV2Result* out) {
+  if (!budget) return true;
+  if (!budget->consume(cost)) {
+    out->status = HEX_ERR_RESOURCE_LIMIT;
+    out->failed_stage = IRV2_BUDGET;
+    return false;
+  }
+  return true;
+}
+
+static uint32_t budget_remaining_steps(const hex::decompiler::WorkBudget* budget) {
+  if (!budget || budget->max_steps == 0u) return 0u;
+  return (budget->steps_used < budget->max_steps) ? (budget->max_steps - budget->steps_used) : 0u;
+}
+
+HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
+                                hex::Arena& scratch_arena,
+                                const IrV2Inputs& in,
+                                IrV2Result* out) {
+  if (!out) return HEX_ERR_INVALID_ARG;
+  *out = IrV2Result{};
+
+  if (in.words == nullptr || in.word_count == 0u) {
+    out->status = HEX_ERR_INVALID_ARG;
+    out->failed_stage = IRV2_DECODE;
+    return HEX_ERR_INVALID_ARG;
+  }
+
+  if (in.word_count > kMaxIrV2Words) {
+    out->status = HEX_ERR_RESOURCE_LIMIT;
+    out->failed_stage = IRV2_BUDGET;
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+
+  if (!consume_stage_budget(in.budget, in.word_count, out)) return HEX_ERR_RESOURCE_LIMIT;
+
+  // (1) Build & optimize ARM64 SSA IR with W3a call_arg_roots callback.
+  CallArgRootCtx root_ctx{};
+  root_ctx.abi_variant = in.abi_variant;
+  root_ctx.protos = in.protos;
+
+  SsaBuildOptions ssa_opts{};
+  ssa_opts.darwin_abi = (in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
+                         in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+  ssa_opts.is_swift_abi = in.swift_abi;
+  ssa_opts.run_optimize = true;
+  ssa_opts.call_arg_roots = resolve_call_arg_roots;
+  ssa_opts.call_arg_roots_user = &root_ctx;
+
+  SsaFunction fn{};
+  const HexStatus ssa_st = build_and_optimize_arm64_ssa(
+      scratch_arena, in.words, in.word_count, in.base_addr, &ssa_opts, &fn);
+  if (ssa_st != HEX_OK) {
+    out->status = ssa_st;
+    out->failed_stage = (ssa_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_SSA;
+    return ssa_st;
+  }
+
+  if (!consume_stage_budget(in.budget, fn.num_call_snaps > 0u ? fn.num_call_snaps : 1u, out)) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+
+  // (2) Materialize caller-side call ABI bindings.
+  SsaCallAbiTable table{};
+  const HexStatus abi_st =
+      materialize_ssa_call_sites(fn, in.abi_variant, in.protos, scratch_arena, &table);
+  if (abi_st != HEX_OK) {
+    out->status = abi_st;
+    out->failed_stage = (abi_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_CALL_ABI;
+    return abi_st;
+  }
+
+  // (4) Resolve callee names and build TypePropConfig::call_sites + merged TilSymbolTable.
+  const char** callee_names = nullptr;
+  IrCallSiteMeta* metas = nullptr;
+  uint32_t meta_count = 0u;
+  const TilSymbolTable* effective_til = in.til_syms;
+
+  if (table.count > 0u) {
+    callee_names = hex::arena_alloc_zeroed<const char*>(scratch_arena, table.count);
+    metas = hex::arena_alloc_zeroed<IrCallSiteMeta>(scratch_arena, table.count);
+    if (!callee_names || !metas) {
+      out->status = HEX_ERR_OOM;
+      out->failed_stage = IRV2_OOM;
+      return HEX_ERR_OOM;
+    }
+
+    const uint32_t base_addr_cnt = (in.til_syms && in.til_syms->addr_syms) ? in.til_syms->addr_sym_count : 0u;
+    TilAddrSymbol* merged_syms = nullptr;
+    uint32_t merged_cnt = 0u;
+    if (in.callee_name != nullptr) {
+      merged_syms = hex::arena_alloc_zeroed<TilAddrSymbol>(scratch_arena, base_addr_cnt + table.count);
+      if (!merged_syms) {
+        out->status = HEX_ERR_OOM;
+        out->failed_stage = IRV2_OOM;
+        return HEX_ERR_OOM;
+      }
+      for (uint32_t j = 0u; j < base_addr_cnt; ++j) {
+        merged_syms[merged_cnt++] = in.til_syms->addr_syms[j];
+      }
+    }
+
+    for (uint32_t i = 0u; i < table.count; ++i) {
+      const uint64_t target = table.sites[i].target;
+      if (target == 0ULL) continue;
+
+      const char* resolved_name = nullptr;
+      uint32_t resolved_len = 0u;
+
+      if (in.callee_name != nullptr) {
+        uint32_t cb_len = 0u;
+        const char* cb_name = in.callee_name(in.callee_name_user, target, &cb_len);
+        if (cb_name) {
+          const uint32_t len = (cb_len > 0u) ? cb_len : cstr_len_bounded(cb_name, kIrSymbolCap);
+          if (len > 0u) {
+            char* copy = hex::arena_alloc_zeroed<char>(scratch_arena, len + 1u);
+            if (!copy) {
+              out->status = HEX_ERR_OOM;
+              out->failed_stage = IRV2_OOM;
+              return HEX_ERR_OOM;
+            }
+            __builtin_memcpy(copy, cb_name, len);
+            copy[len] = '\0';
+            resolved_name = copy;
+            resolved_len = len;
+          }
+        }
+      }
+
+      if (!resolved_name && in.user_ctx) {
+        const char* u_name = in.user_ctx->lookup_name(target);
+        if (u_name && u_name[0] != '\0') {
+          resolved_name = u_name;
+          resolved_len = cstr_len_bounded(u_name, kIrSymbolCap);
+        }
+      }
+
+      if (!resolved_name && in.til_syms) {
+        resolved_name = find_til_addr_sym(in.til_syms, target, &resolved_len);
+      }
+
+      callee_names[i] = resolved_name;
+
+      if (merged_syms && resolved_name && resolved_len > 0u) {
+        bool already_present = false;
+        for (uint32_t j = 0u; j < merged_cnt; ++j) {
+          if (merged_syms[j].addr == target) {
+            already_present = true;
+            break;
+          }
+        }
+        if (!already_present) {
+          merged_syms[merged_cnt].addr = target;
+          merged_syms[merged_cnt].name = resolved_name;
+          merged_syms[merged_cnt].name_len = resolved_len;
+          ++merged_cnt;
+        }
+      }
+    }
+
+    if (merged_syms && merged_cnt > base_addr_cnt) {
+      TilSymbolTable* til_copy = hex::arena_alloc_zeroed<TilSymbolTable>(scratch_arena, 1u);
+      if (!til_copy) {
+        out->status = HEX_ERR_OOM;
+        out->failed_stage = IRV2_OOM;
+        return HEX_ERR_OOM;
+      }
+      if (in.til_syms) {
+        *til_copy = *in.til_syms;
+      }
+      til_copy->addr_syms = merged_syms;
+      til_copy->addr_sym_count = merged_cnt;
+      effective_til = til_copy;
+    }
+
+    meta_count = build_type_call_site_meta(table, callee_names, metas, table.count);
+  }
+
+  if (!consume_stage_budget(in.budget, fn.num_insts > 0u ? fn.num_insts : 1u, out)) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+
+  // (5) Propagate SSA types (HEX_ERR_RESOURCE_LIMIT continues with partial types).
+  TypeEnv* env = in.type_env;
+  if (!env) {
+    env = hex::arena_alloc_zeroed<TypeEnv>(scratch_arena, 1u);
+    if (!env) {
+      out->status = HEX_ERR_OOM;
+      out->failed_stage = IRV2_OOM;
+      return HEX_ERR_OOM;
+    }
+    env->reset();
+  }
+  if (in.user_ctx && !env->user_ctx) {
+    env->attach_user_context(in.user_ctx);
+  }
+
+  TypePropConfig type_cfg{};
+  type_cfg.call_sites = metas;
+  type_cfg.call_site_count = meta_count;
+  if (in.budget && in.budget->max_steps > 0u) {
+    const uint32_t rem = budget_remaining_steps(in.budget);
+    if (rem > 0u && rem < type_cfg.work_budget) {
+      type_cfg.work_budget = rem;
+    }
+  }
+
+  IrTypeMap types{};
+  TypePropStats type_stats{};
+  const HexStatus type_st =
+      propagate_ssa_types(fn, *env, out_arena, scratch_arena, &types, &type_cfg, &type_stats);
+  if (type_st != HEX_OK && type_st != HEX_ERR_RESOURCE_LIMIT) {
+    out->status = type_st;
+    out->failed_stage = (type_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_TYPES;
+    return type_st;
+  }
+
+  const uint32_t struct_cost = fn.num_blocks > 0u ? fn.num_blocks : 1u;
+  if (!consume_stage_budget(in.budget, struct_cost, out)) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+  const uint32_t print_cost = fn.num_blocks > 0u ? fn.num_blocks : 1u;
+  if (!consume_stage_budget(in.budget, print_cost, out)) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+
+  // (6) Run IR C backend (no post-hoc text pipeline).
+  uint32_t io_inst_count = fn.num_insts;
+  IrCBackendInput backend_in{};
+  backend_in.insts = fn.insts;
+  backend_in.io_inst_count = &io_inst_count;
+  backend_in.inst_cap = fn.inst_cap;
+  backend_in.phi_args = fn.phi_args;
+  backend_in.phi_arg_count = fn.num_phi_args;
+  backend_in.block_terms = fn.terms;
+  backend_in.block_count = fn.num_blocks;
+  backend_in.entry_block = 0u;
+  backend_in.block_addrs = fn.blk_addr;
+  backend_in.user_ctx = in.user_ctx;
+  backend_in.til_syms = effective_til;
+  backend_in.types = &types;
+  backend_in.call_abi = &table;
+
+  IrCBackendConfig backend_cfg{};
+  backend_cfg.naming.is_swift_abi = in.swift_abi;
+  backend_cfg.naming.default_func_name = in.name;
+  backend_cfg.naming.default_func_name_len =
+      (in.name && in.name_len == 0u) ? cstr_len_bounded(in.name, kIrSymbolCap) : in.name_len;
+  backend_cfg.naming.func_addr = in.base_addr;
+  if (in.budget && in.budget->max_steps > 0u) {
+    const uint32_t rem = budget_remaining_steps(in.budget);
+    if (rem > 0u && rem < backend_cfg.structurer.max_work_steps) {
+      backend_cfg.structurer.max_work_steps = rem;
+    }
+  }
+
+  if (fn.has_ret_val) {
+    const uint8_t rw =
+        (fn.ret_width == 8u || fn.ret_width == 16u || fn.ret_width == 32u || fn.ret_width == 64u)
+            ? fn.ret_width
+            : 64u;
+    backend_cfg.ret_type = CType::i(rw);
+  } else {
+    backend_cfg.ret_type = CType::void_t();
+  }
+
+  const IrCBackendResult res = run_ir_c_backend(out_arena, backend_in, backend_cfg);
+  if (res.arena_oom) {
+    out->status = HEX_ERR_OOM;
+    out->failed_stage = IRV2_OOM;
+    return HEX_ERR_OOM;
+  }
+  if (!res.structurer.ok) {
+    out->status = HEX_ERR_INTERNAL;
+    out->failed_stage = IRV2_STRUCTURE;
+    return HEX_ERR_INTERNAL;
+  }
+  if (!res.printed.ok) {
+    out->status = HEX_ERR_INTERNAL;
+    out->failed_stage = IRV2_PRINT;
+    return HEX_ERR_INTERNAL;
+  }
+
+  out->status = HEX_OK;
+  out->failed_stage = IRV2_OK;
+  out->text = res.printed.text;
+  out->text_len = res.printed.text_len;
+  out->linemap = res.printed.linemap;
+  out->linemap_count = res.printed.linemap_count;
+  out->partial_call_count = res.partial_call_count;
+  out->guessed_call_count = res.guessed_call_count;
+  out->unknown_type_count = type_stats.unknown_value_count;
+  out->goto_count = res.structurer.num_goto;
+  out->cast_count = count_casts_func(res.func_ast);
+  out->line_count = res.printed.line_count;
+  out->user_ctx_applied = user_ctx_has_overrides(in.user_ctx);
+  return HEX_OK;
+}
+
+}  // namespace hex::decompiler::ir

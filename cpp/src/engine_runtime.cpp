@@ -2,6 +2,7 @@
 #include "decompiler/arm64_ptr_array_pass.hpp"
 #include "decompiler/decomp_session.hpp"
 #include "decompiler/ir/ir_shadow.hpp"
+#include "decompiler/ir/ir_decompile.hpp"
 #include "decompiler/passes/arm64_ir_pipeline.hpp"
 #include "decompiler/user_context_apply.hpp"
 
@@ -269,6 +270,29 @@ uint32_t hex_engine_decompile_get_loss_flags(void) {
 HEX_WASM_EXPORT("hex_engine_decompile_last_tier")
 int32_t hex_engine_decompile_last_tier(void) {
   return g_default_decomp_session.result.last_tier;
+}
+
+HEX_WASM_EXPORT("hex_engine_decompile_get_emitter_id")
+uint32_t hex_engine_decompile_get_emitter_id(void) {
+  return 0u;
+}
+
+HEX_WASM_EXPORT("hex_engine_decompile_arm64_ir_v2_probe")
+uint32_t hex_engine_decompile_arm64_ir_v2_probe(
+    const uint32_t* words, uint32_t n, uint32_t base_lo, uint32_t base_hi) {
+  if (!g_initialized) return static_cast<uint32_t>(hex::decompiler::ir::IRV2_DECODE);
+  g_emit_arena.reset();
+  reset_shared_scratch_arena();
+  hex::decompiler::ir::IrV2Inputs in{};
+  in.words = words;
+  in.word_count = n;
+  in.base_addr = static_cast<uint64_t>(base_lo) | (static_cast<uint64_t>(base_hi) << 32);
+  in.abi_variant = hex::decompiler::abi_variant_of(g_default_decomp_session.abi);
+  in.swift_abi = g_default_decomp_session.abi ? g_default_decomp_session.abi->swift_abi : false;
+  in.user_ctx = g_default_decomp_session.uctx;
+  hex::decompiler::ir::IrV2Result res{};
+  (void)hex::decompiler::ir::decompile_arm64_ir_v2(g_emit_arena, g_scratch_arena, in, &res);
+  return static_cast<uint32_t>(res.failed_stage);
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_set_rodata_slice")

@@ -729,9 +729,14 @@ test('liftReexecutableText merges parameter copies, renames locals, and preserve
   // Parameter copies merged and locals renamed to v1..vN with standard C types
   assert.doesNotMatch(code, /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m);
   assert.match(code, /^\s*uint32_t v1; \/\/ x8$/m);
-  // Standard C pointer casts and (uintptr_t) preserved; no IDA-only types
-  assert.match(code, /\*\(uint32_t \*\)\(uintptr_t\)a1/);
-  assert.match(code, /\*\(uint64 \*\)\(\(uintptr_t\)a1 \+ 8\)/);
+  // Standard C pointer casts; no IDA-only types. Since #9874 the reexecutable contract strips the
+  // redundant `(uintptr_t)` in `(T *)(uintptr_t)x` when x is a 64-bit integer (an explicit
+  // same-width int->ptr cast is strict-C11 clean on LP64; see tests/wasm-refine-metrics.test.mjs
+  // "Lane 1"), and `+ 8` on a uint64 load becomes element-typed indexing.
+  assert.match(code, /^\s*v1 = \*\(uint32_t \*\)a1;$/m);
+  assert.match(code, /^\s*a1 = \(\(uint64 \*\)a1\)\[1\];$/m);
+  // Every int->ptr conversion stays an explicit cast (no implicit conversion, no bare deref of an int)
+  assert.doesNotMatch(code, /\*\s*a1\b(?!\))/);
   assert.doesNotMatch(code, /_DWORD|_QWORD|__int64|unsigned __int8/);
 });
 
@@ -769,7 +774,9 @@ uint64 main_fn(uint64 a1)
   assert.match(code, /^#ifndef __HEX_UNUSED$/m);
   assert.match(code, /^static uint64 global_flag = 0ULL;$/m);
   assert.match(code, /^uint64 main_fn\(uint64 a1\)$/m);
-  assert.match(code, /\(uint64\)\(uintptr_t\)malloc\(\(size_t\)a1\)/);
+  // ptr->int conversion keeps `(uintptr_t)`; the outer `(uint64)` and the same-width `(size_t)`
+  // argument cast are redundant on LP64 and are folded (#9874 Lane 2).
+  assert.match(code, /^\s*v1 = \(uintptr_t\)malloc\(a1\);$/m);
   assert.doesNotMatch(code, /helper functions shown on their own pages/);
   assert.doesNotMatch(code, /vaddq_u32|vaddvq_u32/);
   assert.doesNotMatch(code, /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m);
@@ -789,8 +796,8 @@ test('liftReexecutableLines preserves line object metadata (row, addr, kind, ind
   const sig = out.find((l) => l.text === 'uint64 find(uint64 a1, uint64 a2)');
   assert.ok(sig, 'signature line survives with exact ABI');
   assert.equal(sig.kind, 'sig');
-  const load = out.find((l) => l.text.includes('*(uint32_t *)(uintptr_t)a1'));
-  assert.ok(load, 'dereference line keeps standard C cast and uintptr_t');
+  const load = out.find((l) => l.text === 'v1 = *(uint32_t *)a1;');
+  assert.ok(load, 'dereference line keeps an explicit standard C pointer cast');
   assert.equal(load.kind, 'stmt');
   assert.equal(typeof load.row, 'number');
   assert.equal(typeof load.addr, 'bigint');
