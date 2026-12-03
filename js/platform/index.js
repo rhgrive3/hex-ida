@@ -20,3 +20,12 @@ export {
 } from './plugin-api.js';
 export { WorkBudget, AbortError, UNLIMITED } from './work-budget.js';
 export { createSlowReporter } from './slow-report.js';
+export {
+  createEngineClient,
+  getSharedEngineClient,
+  disposeSharedEngineClient,
+  setMainThreadWasmGuard,
+  isMainThreadWasmGuardEnabled,
+  assertNotMainThreadWasm,
+  MainThreadWasmForbiddenError,
+} from './engine-worker-client.js';

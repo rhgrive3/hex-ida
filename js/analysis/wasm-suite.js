@@ -34,6 +34,7 @@ import { classifyTinyFunctions } from './tiny-func-classifier.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { discoverCocitationHubClusters } from './cocitation-clusters.js';
+import { assertNotMainThreadWasm, getSharedEngineClient } from '../platform/engine-worker-client.js';
 
 export {
   scanArm64RmwFields,
@@ -881,7 +882,9 @@ function extractCallGraphFromProgram(program, symbols) {
  * @returns {object}
  */
 export function runWasmStructuralAnalysis(opts = {}) {
+  assertNotMainThreadWasm('runWasmStructuralAnalysis');
   const o = opts || {};
+  if (o.budget && typeof o.budget.throwIfAborted === 'function') o.budget.throwIfAborted();
   const arch = o.arch || 'arm64';
   const common = {};
   if (o.engine) common.engine = o.engine;
@@ -1900,4 +1903,39 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     detail: null,
     results,
   };
+}
+
+/**
+ * WO-4 Stage A (L5): Off-main-thread structural analysis RPC wrapper.
+ */
+export async function runWasmStructuralAnalysisAsync(opts = {}, rpcOpts = {}) {
+  const client = rpcOpts.client || getSharedEngineClient();
+  const res = await client.call('wasm.runStructuralAnalysis', {
+    opts,
+    binaryId: rpcOpts.binaryId ?? null,
+  }, {
+    signal: rpcOpts.signal ?? opts?.signal ?? null,
+    budgetUnits: rpcOpts.budgetUnits ?? opts?.budgetUnits ?? Infinity,
+    estimatedUnits: rpcOpts.estimatedUnits ?? 0,
+    nonInterruptible: Boolean(rpcOpts.nonInterruptible),
+  });
+  return res;
+}
+
+/**
+ * WO-4 Stage A (L5): Off-main-thread single WASM scanner RPC wrapper.
+ */
+export async function callWasmEngineAsync(fnName, fnArgs = [], rpcOpts = {}) {
+  const client = rpcOpts.client || getSharedEngineClient();
+  return client.call('wasm.call', {
+    fnName,
+    fnArgs,
+    binaryId: rpcOpts.binaryId ?? null,
+    binaryArgIndex: rpcOpts.binaryArgIndex ?? null,
+  }, {
+    signal: rpcOpts.signal ?? null,
+    budgetUnits: rpcOpts.budgetUnits ?? Infinity,
+    estimatedUnits: rpcOpts.estimatedUnits ?? 0,
+    nonInterruptible: Boolean(rpcOpts.nonInterruptible),
+  });
 }
