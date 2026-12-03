@@ -82,6 +82,8 @@ test('exclusiveLR filters array-indexed identifiers, bare code identifiers, and 
   assert.equal(exclusiveLR(50000, 1, 1, 'updateBtnImg: btn_coin01レイヤーが見つかりません'), 0);
   assert.equal(exclusiveLR(50000, 1, 1, '1プレイでの敵に\n与えたダメージの最高'), 0);
 
+  assert.equal(exclusiveLR(50000, 1, 1, '-[AudioManager notifyVolumeLevel:]'), 0);
+  assert.equal(exclusiveLR(50000, 1, 1, '-[NetSender send:compressionLevel:]_block_invoke'), 0);
   // Real display/formula strings keep full exclusiveLR
   assert.ok(exclusiveLR(1000, 1, 1, 'damage %d') > 1);
   assert.ok(exclusiveLR(10000, 1, 1, '攻撃力アップ:%d 基ダ×(100+%d)÷100') > 100);
