@@ -18,3 +18,5 @@ export {
   registerFormat, registerArchitecture, registerAnalyzer, registerKnowledgeProvider,
   registerViewContribution, registerGoalProvider,
 } from './plugin-api.js';
+export { WorkBudget, AbortError, UNLIMITED } from './work-budget.js';
+export { createSlowReporter } from './slow-report.js';

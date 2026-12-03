@@ -10,7 +10,7 @@
     "lint": "node tests/check.mjs",
     "freebuff:setup": "node scripts/freebuff-setup.mjs",
     "freebuff:test": "node tests/freebuff-wrappers.mjs",
-    "check": "npm run lint && npm run silent-catch:owners && npm run registry:check && npm run typecheck:test && npm run wasm-memory:test && npm run invariants:test && npm run migration:test && npm run module-boundaries:test && npm run evidence-writers:test && npm run semantic-v2:test && npm run phase4:test && npm run phase5:test && npm run phase6:test && npm run effects:test && npm run phase7:test && npm run phase8:test && npm run phase9:test && npm run phase10:test && npm run phase11:test && npm run phase12:test && npm test && npm run benchmark:baseline",
+    "check": "npm run lint && npm run silent-catch:owners && npm run clock-decisions:test && npm run registry:check && npm run typecheck:test && npm run wasm-memory:test && npm run invariants:test && npm run migration:test && npm run module-boundaries:test && npm run evidence-writers:test && npm run semantic-v2:test && npm run phase4:test && npm run phase5:test && npm run phase6:test && npm run effects:test && npm run phase7:test && npm run phase8:test && npm run phase9:test && npm run phase10:test && npm run phase11:test && npm run phase12:test && npm test && npm run benchmark:baseline",
     "check:parallel": "node scripts/run-check-parallel.mjs",
     "check:one": "node scripts/run-one-check.mjs",
     "invariants:test": "node tools/validation/invariant-gates.mjs",
@@ -130,7 +130,8 @@
     "pinpoint:test": "node tests/evidence-verdict.mjs && node tests/pinpoint-false-likely-confidence.mjs && node tests/pinpoint-p4-field-2group-likely.mjs && node tests/pinpoint-ui-runtime.mjs && node tests/issue-5109-pinpoint-cancel-unexamined.mjs && node tests/pinpoint-cxx-query-recovery-browser.mjs && node --test tests/pinpoint-*.test.mjs tests/pinpoint-jev-eligibility.mjs tests/ir-exact-constant-memo-and-pinpoint-budget.test.mjs",
     "silent-catch:owners": "node tools/validation/silent-catch-owners.mjs",
     "registry:check": "node tools/validation/test-registry-check.mjs",
-    "registry:run": "node tools/validation/run-registry.mjs"
+    "registry:run": "node tools/validation/run-registry.mjs",
+    "clock-decisions:test": "node tools/validation/no-clock-decisions.mjs"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
