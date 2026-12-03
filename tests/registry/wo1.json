@@ -1565,7 +1565,12 @@
     {
       "path": "tests/decompiler/arm64-ir-phi-signed-cmp-and-decls.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "knownFailing": {
+        "reason": "Awaiting generated-train WASM rebuild after #9945 C++ IR changes",
+        "owner": "WO-1",
+        "expires": "2026-12-31"
+      }
     }
   ]
 }
