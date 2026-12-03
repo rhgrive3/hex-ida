@@ -422,6 +422,7 @@ static void collect_block_slot_defs(
       case DEC_SUB_IMM:
       case DEC_ADD_EXT:
       case DEC_SUB_EXT:
+      case DEC_LOGIC_IMM:
         if (d.rd == 31u && (d.flags & DEC_FLAG_USES_SP) != 0u &&
             (d.flags & DEC_FLAG_SETS_FLAGS) == 0u) {
           mark_def(kSlotSP);
@@ -435,7 +436,6 @@ static void collect_block_slot_defs(
       case DEC_MSUB:
       case DEC_UDIV:
       case DEC_SDIV:
-      case DEC_LOGIC_IMM:
       case DEC_LOGIC_REG:
       case DEC_SHIFTV:
       case DEC_UBFM:
@@ -1542,7 +1542,10 @@ HexStatus build_arm64_ssa(
                 if (fl == kNoVal) return HEX_ERR_OOM;
                 if (!set_slot(kSlotFlags, fl)) return HEX_ERR_OOM;
               }
-              if (d.rd < kNumGpRegs) {
+              const bool dst_is_sp =
+                  (d.rd == 31u) && ((d.flags & DEC_FLAG_USES_SP) != 0u) &&
+                  ((d.flags & DEC_FLAG_SETS_FLAGS) == 0u);
+              if (d.rd < kNumGpRegs || dst_is_sp) {
                 uint32_t res = kNoVal;
                 if (d.subop == 1u && d.rn == 31u) {
                   res = rhs;
@@ -1551,8 +1554,9 @@ HexStatus build_arm64_ssa(
                   res = emit_bin(b, lop, d.width, lhs, rhs, d.pc);
                 }
                 if (res == kNoVal) return HEX_ERR_OOM;
-                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
-                if (d.rd == 0u) any_x0_written = true;
+                const uint32_t dst_slot = dst_is_sp ? kSlotSP : reg_slot_gp(d.rd);
+                if (!set_slot(dst_slot, res)) return HEX_ERR_OOM;
+                if (!dst_is_sp && d.rd == 0u) any_x0_written = true;
               }
               break;
             }
