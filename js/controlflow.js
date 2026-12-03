@@ -747,7 +747,7 @@ export function analyzeGraph(successors, entry = 0, terminating = null, options 
     const header = edge.to, latch = edge.from;
     let loop = loopByHeader.get(header);
     if (!loop) {
-      loop = { header, latches: new Set(), nodes: new Set([header]), exits: new Set() };
+      loop = { header, latches: new Set(), nodes: new Set(), exits: new Set() };
       loopByHeader.set(header, loop);
     }
     loop.latches.add(latch);

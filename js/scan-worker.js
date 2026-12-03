@@ -131,10 +131,12 @@ self.onmessage = function onScanWorkerMessage(event) {
     } else if (msg.requestId != null) {
       addCancelledRequest(msg.epoch, msg.requestId);
     } else if (msg.epoch != null) {
-      if (msg.epoch + 1 > currentEpoch) {
-        currentEpoch = msg.epoch + 1;
-        pruneCancelledRequestsBefore(currentEpoch);
-        cancelledJobIds.clear();
+      if (typeof msg.epoch === 'number' && Number.isSafeInteger(msg.epoch) && msg.epoch < Number.MAX_SAFE_INTEGER) {
+        if (msg.epoch + 1 > currentEpoch) {
+          currentEpoch = msg.epoch + 1;
+          pruneCancelledRequestsBefore(currentEpoch);
+          cancelledJobIds.clear();
+        }
       }
     } else {
       currentEpoch++;

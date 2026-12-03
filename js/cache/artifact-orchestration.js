@@ -1071,7 +1071,8 @@ async function publishChunkedAnalysisManifest({ store, descriptor, raw, plan, co
   return manifestEnvelope;
 }
 
-async function hydrateChunkedAnalysisManifest(store, parentDescriptor, manifest) {
+async function hydrateChunkedAnalysisManifest(store, parentDescriptor, manifest, { signal = null } = {}) {
+  if (signal?.aborted) throw abortError(signal);
   if (!isChunkedManifestEnvelope(manifest) || !Array.isArray(manifest.fields) || !manifest.base) {
     throw new TypeError('analysis-artifact-chunk-manifest-invalid');
   }
@@ -1097,7 +1098,23 @@ async function hydrateChunkedAnalysisManifest(store, parentDescriptor, manifest)
       throw new TypeError('analysis-artifact-chunk-manifest-invalid');
     }
 
+    let expectedStart = 0;
     for (const chunk of field.chunks) {
+      if (signal?.aborted) throw abortError(signal);
+      if (!chunk || typeof chunk !== 'object') {
+        throw new TypeError('analysis-artifact-chunk-manifest-invalid');
+      }
+      let start;
+      let end;
+      try {
+        start = canonicalNonNegativeSafeInteger(chunk.start);
+        end = canonicalNonNegativeSafeInteger(chunk.end);
+      } catch {
+        throw new TypeError('analysis-artifact-chunk-manifest-invalid');
+      }
+      if (start !== expectedStart || end <= start || end > length) {
+        throw new TypeError('analysis-artifact-chunk-manifest-invalid');
+      }
       const childDescriptor = createChunkArtifactDescriptor(parentDescriptor, {
         chunkKind:chunk.chunkKind,
         chunkIndex:chunk.chunkIndex,
@@ -1106,23 +1123,28 @@ async function hydrateChunkedAnalysisManifest(store, parentDescriptor, manifest)
       if (childDescriptor.artifactId !== chunk.artifactId) {
         throw new TypeError('analysis-artifact-chunk-id-mismatch');
       }
-      const hit = await store.get(childDescriptor);
+      const hit = await store.get(childDescriptor, signal ? { signal } : undefined);
+      if (signal?.aborted) throw abortError(signal);
       if (hit?.status !== 'hit') {
         throw new TypeError('analysis-artifact-chunk-missing');
       }
       const decodedChunk = decodeWorkerAnalysisPayload(hit.payload, { rejectSparseArrays:true });
       const slice = decodedChunk?.chunk;
-      const expectedLen = chunk.end - chunk.start;
+      const expectedLen = end - start;
       if (!slice || slice.length !== expectedLen) {
         throw new TypeError('analysis-artifact-chunk-length-mismatch');
       }
       if (field.kind === 'typed-array') {
-        target.set(slice, chunk.start);
+        target.set(slice, start);
       } else {
         for (let i = 0; i < expectedLen; i += 1) {
-          target[chunk.start + i] = slice[i];
+          target[start + i] = slice[i];
         }
       }
+      expectedStart = end;
+    }
+    if (expectedStart !== length) {
+      throw new TypeError('analysis-artifact-chunk-manifest-invalid');
     }
 
     Object.defineProperty(out, field.name, {
@@ -1280,6 +1302,7 @@ export class ArtifactAnalysisOrchestrator {
       cancellations:0,
       budgetExhaustions:0,
     };
+    this._countedColdPublishRecords = new WeakSet();
   }
 
   request({ descriptor, produce, signal = null, budget = null, priority = 'current', completeness = 'complete', validate = null, creation = null, _chunkRegenerateRetry = false } = {}) {
@@ -1291,6 +1314,7 @@ export class ArtifactAnalysisOrchestrator {
     let validatedPayload;
     let validatedRecordId = null;
     let validatedCreatedAt;
+    let producedByThisRequest = false;
 
     const request = this.scheduler.request({
       descriptor,
@@ -1306,8 +1330,11 @@ export class ArtifactAnalysisOrchestrator {
           validatedCreatedAt = undefined;
           let decoded;
           if (isChunkedManifestEnvelope(encodedPayload)) {
-            try { decoded = await hydrateChunkedAnalysisManifest(this.store, descriptor, encodedPayload); }
-            catch { return false; }
+            try { decoded = await hydrateChunkedAnalysisManifest(this.store, descriptor, encodedPayload, { signal: context?.signal ?? signal }); }
+            catch (err) {
+              if (err?.name === 'AbortError' || (context?.signal ?? signal)?.aborted) throw err;
+              return false;
+            }
           } else {
             decoded = decodeWorkerAnalysisPayload(encodedPayload, { rejectSparseArrays:true });
           }
@@ -1328,6 +1355,7 @@ export class ArtifactAnalysisOrchestrator {
         sourceRoute:ANALYSIS_ORCHESTRATION_ROUTE.CURRENT,
       },
       produce:async (context) => {
+        producedByThisRequest = true;
         hasValidated = false;
         validatedPayload = undefined;
         validatedRecordId = null;
@@ -1365,11 +1393,11 @@ export class ArtifactAnalysisOrchestrator {
         payload = validatedPayload;
       } else if (isChunkedManifestEnvelope(result.payload)) {
         try {
-          payload = await hydrateChunkedAnalysisManifest(this.store, descriptor, result.payload);
+          payload = await hydrateChunkedAnalysisManifest(this.store, descriptor, result.payload, { signal });
         } catch (chunkErr) {
           if (result.reused && !_chunkRegenerateRetry && chunkErr instanceof TypeError && String(chunkErr.message).includes('analysis-artifact-chunk-missing')) {
             try { await this.store.delete(descriptor.artifactId); } catch {}
-            this.store.evictHot(descriptor.artifactId);
+            try { this.store.evictHot?.(descriptor.artifactId); } catch {}
             return this.request(/** @type {any} */ ({
               descriptor, produce, signal, budget, priority, completeness, validate, creation, _chunkRegenerateRetry: true,
             }));
@@ -1379,8 +1407,16 @@ export class ArtifactAnalysisOrchestrator {
       } else {
         payload = decodeWorkerAnalysisPayload(result.payload, { rejectSparseArrays:true });
       }
-      if (result.reused) this.metrics.warmReuses++;
-      else this.metrics.coldPublishes++;
+      if (result.reused) {
+        this.metrics.warmReuses++;
+      } else if (result.record && typeof result.record === 'object') {
+        if (!this._countedColdPublishRecords.has(result.record)) {
+          this._countedColdPublishRecords.add(result.record);
+          this.metrics.coldPublishes++;
+        }
+      } else if (producedByThisRequest) {
+        this.metrics.coldPublishes++;
+      }
       hasValidated = false;
       validatedPayload = undefined;
       validatedRecordId = null;

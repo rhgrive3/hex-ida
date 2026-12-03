@@ -196,7 +196,7 @@ export class HexDbClient {
         const host = this._localHost;
         Promise.resolve()
           .then(() => {
-            if (this._disposed || !host) return;
+            if (this._disposed || !host || !this._pending.has(id) || signal?.aborted) return;
             return host.handleMessage(req, (response) => {
               if (!this._disposed) this._handleMessage(response);
             });
@@ -283,19 +283,24 @@ export class HexDbClient {
     this._rejectAllPending(new HexDbRpcError('HEX-DB client disposed', 'HEXDB_DISPOSED'));
 
     if (this._worker) {
-      if (typeof this._worker.removeEventListener === 'function') {
-        this._worker.removeEventListener('message', this._onMessage);
-        this._worker.removeEventListener('error', this._onError);
-        this._worker.removeEventListener('messageerror', this._onMessageError);
-      } else {
-        this._worker.onmessage = null;
-        this._worker.onerror = null;
-        this._worker.onmessageerror = null;
-      }
-      if (this._ownsWorker && typeof this._worker.terminate === 'function') {
-        this._worker.terminate();
-      }
+      const worker = this._worker;
       this._worker = null;
+      try {
+        if (typeof worker.removeEventListener === 'function') {
+          worker.removeEventListener('message', this._onMessage);
+          worker.removeEventListener('error', this._onError);
+          worker.removeEventListener('messageerror', this._onMessageError);
+        } else {
+          worker.onmessage = null;
+          worker.onerror = null;
+          worker.onmessageerror = null;
+        }
+        if (this._ownsWorker && typeof worker.terminate === 'function') {
+          worker.terminate();
+        }
+      } catch {
+        // Isolate worker teardown errors so _worker is cleared and host.dispose() still runs
+      }
     }
 
     if (this._localHost) {

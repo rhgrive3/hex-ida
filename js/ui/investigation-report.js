@@ -220,7 +220,7 @@ export function reportHtml(model, { ja = true } = {}) {
 
 export function reportFile(app, format = 'html', { ja = true, now = new Date() } = {}) {
   const model = collectReport(app, { now });
-  const base = (model.file.name || 'hex').replace(/[\\/:*?"<>|]+/g, '_');
+  const base = String(model.file.name || 'hex').replace(/[\u0000-\u001F\u007F]/g, '').replace(/[\\/:*?"<>|]+/g, '_').replace(/^\.+/, '').replace(/\.\.+/g, '_').trim() || 'hex';
   if (format === 'md') {
     return { name: `${base}-report.md`, blob: new Blob([reportMarkdown(model, { ja })], { type: 'text/markdown;charset=utf-8' }) };
   }

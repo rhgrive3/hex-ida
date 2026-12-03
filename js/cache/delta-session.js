@@ -125,6 +125,20 @@ function sanitizeJsonValue(value, depth = 0) {
     // Zero-Bloat invariant: never serialize raw binary buffers/typed arrays.
     return null;
   }
+  if (value instanceof Set) {
+    return Array.from(value, (item) => sanitizeJsonValue(item, depth + 1));
+  }
+  if (value instanceof Map) {
+    const out = {};
+    for (const [rawK, v] of value.entries()) {
+      const k = String(rawK);
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+      if (ArrayBuffer.isView(v) || v instanceof ArrayBuffer) continue;
+      out[k] = sanitizeJsonValue(v, depth + 1);
+    }
+    return out;
+  }
   if (typeof value === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
@@ -165,7 +179,7 @@ function normalizeBookmarkForStorage(entry) {
     : null;
   const note = entry.note != null ? String(entry.note).slice(0, 500).trim() : '';
   const tag = entry.tag != null ? String(entry.tag).slice(0, 40).trim() : '';
-  const createdAt = Number.isFinite(Number(entry.createdAt)) ? Number(entry.createdAt) : Date.now();
+  const createdAt = (entry.createdAt != null && entry.createdAt !== '' && Number.isFinite(Number(entry.createdAt))) ? Number(entry.createdAt) : Date.now();
   return { addr: addrStr, name, note, tag, createdAt };
 }
 
@@ -178,7 +192,7 @@ function hydrateBookmark(entry) {
     : null;
   const note = entry.note != null ? String(entry.note).slice(0, 500).trim() : '';
   const tag = entry.tag != null ? String(entry.tag).slice(0, 40).trim() : '';
-  const createdAt = Number.isFinite(Number(entry.createdAt)) ? Number(entry.createdAt) : Date.now();
+  const createdAt = (entry.createdAt != null && entry.createdAt !== '' && Number.isFinite(Number(entry.createdAt))) ? Number(entry.createdAt) : Date.now();
   return { addr, name, note, tag, createdAt };
 }
 
@@ -498,18 +512,20 @@ function normalizeDeltaForStorage(input) {
     pinnedMasks: sanitizeMapObj(rawDelta.pinnedMasks),
   };
 
-  const history = Array.isArray(rawResume.history)
-    ? rawResume.history
-      .slice(-MAX_HISTORY_ENTRIES)
-      .map(normalizeHistoryEntryForStorage)
-      .filter(Boolean)
-    : [];
+  const rawHistory = Array.isArray(rawResume.history) ? rawResume.history : [];
+  const droppedPrefix = Math.max(0, rawHistory.length - MAX_HISTORY_ENTRIES);
+  const history = rawHistory
+    .slice(-MAX_HISTORY_ENTRIES)
+    .map(normalizeHistoryEntryForStorage)
+    .filter(Boolean);
 
   let historyIndex = -1;
   if (history.length > 0) {
-    const rawIdx = Number(rawResume.historyIndex);
+    const rawIdx = (rawResume.historyIndex != null && rawResume.historyIndex !== '')
+      ? Number(rawResume.historyIndex)
+      : NaN;
     historyIndex = Number.isSafeInteger(rawIdx)
-      ? Math.max(0, Math.min(history.length - 1, rawIdx))
+      ? Math.max(0, Math.min(history.length - 1, rawIdx - droppedPrefix))
       : history.length - 1;
   }
 
@@ -540,7 +556,7 @@ function normalizeDeltaForStorage(input) {
     stagedAutoAnalysis: normalizeStagedAutoAnalysis(rawResume.stagedAutoAnalysis),
   };
 
-  const updatedAt = Number.isFinite(Number(src.updatedAt)) ? Number(src.updatedAt) : Date.now();
+  const updatedAt = (src.updatedAt != null && src.updatedAt !== '' && Number.isFinite(Number(src.updatedAt))) ? Number(src.updatedAt) : Date.now();
   const savedCount = countDeltaItems(delta);
 
   return {
@@ -767,7 +783,7 @@ export class BookmarkStore {
         : null,
       note: meta?.note != null ? String(meta.note).slice(0, 500).trim() : '',
       tag: meta?.tag != null ? String(meta.tag).slice(0, 40).trim() : '',
-      createdAt: Number.isFinite(Number(meta?.createdAt)) ? Number(meta.createdAt) : Date.now(),
+      createdAt: (meta?.createdAt != null && meta.createdAt !== '' && Number.isFinite(Number(meta.createdAt))) ? Number(meta.createdAt) : Date.now(),
     };
     this.items.set(k, item);
     this._notify({ type: 'add', addr: big, item: { ...item } });
@@ -986,6 +1002,14 @@ export class DeltaSessionStore {
       this.lastError = { code: 'STORAGE_UNAVAILABLE', message: 'localStorage unavailable' };
       return false;
     }
+    if (bytes > this.maxTotalBytes) {
+      this.lastError = {
+        code: 'TOTAL_QUOTA_EXCEEDED',
+        bytes,
+        maxTotalBytes: this.maxTotalBytes,
+      };
+      return false;
+    }
     const targetKey = this._lsKey(deltaKey);
     const rawRecents = this._readLsRecents();
     const recents = rawRecents.filter((r) => r.deltaKey !== deltaKey);
@@ -1054,7 +1078,21 @@ export class DeltaSessionStore {
       }
     }
 
-    this._writeLsRecents(nextRecents);
+    let recentsWritten = this._writeLsRecents(nextRecents);
+    while (!recentsWritten && evictable.length > 0) {
+      const victim = evictable.shift();
+      try { this.localStorage.removeItem(victim.storageKey); } catch { /* ignore */ }
+      evictedKeys.add(victim.deltaKey);
+      const trimmed = nextRecents.filter((r) => !evictedKeys.has(r.deltaKey));
+      recentsWritten = this._writeLsRecents(trimmed);
+    }
+    if (!recentsWritten) {
+      recentsWritten = this._writeLsRecents([recentEntry]);
+    }
+    if (!recentsWritten) {
+      this.lastError = { code: 'RECENTS_QUOTA_EXCEEDED', message: 'Failed to persist recents index' };
+      return false;
+    }
     this.lastError = null;
     return true;
   }

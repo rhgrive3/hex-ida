@@ -25,6 +25,7 @@ function buildDefUseMaps(ssa) {
 
   for (let i = 0; i < rawNodes.length; i++) {
     const n = rawNodes[i];
+    if (!n || typeof n !== 'object') continue;
     const id = n.id ?? `n${i}`;
     nodeById.set(id, n);
     if (n.dst !== undefined && n.dst !== null) {
@@ -43,6 +44,7 @@ function buildDefUseMaps(ssa) {
   if (Array.isArray(ssa?.phis)) {
     for (let i = 0; i < ssa.phis.length; i++) {
       const phi = ssa.phis[i];
+      if (!phi || typeof phi !== 'object') continue;
       const id = phi.id ?? `phi${i}`;
       const srcs = Array.isArray(phi.incoming)
         ? phi.incoming.map((inc) => (inc && typeof inc === 'object' ? inc.value : inc))
@@ -71,7 +73,10 @@ export function computeIntraSsaSlice(ssa, seedValue, opts = {}) {
   const direction = opts.direction === SLICE_DIRECTION.FORWARD
     ? SLICE_DIRECTION.FORWARD
     : SLICE_DIRECTION.BACKWARD;
-  const maxNodes = Math.max(1, Math.min(MAX_INTRA_SSA_NODES, opts.maxNodes ?? MAX_INTRA_SSA_NODES));
+  const rawMax = opts?.maxNodes;
+  const maxNodes = Number.isFinite(rawMax)
+    ? Math.max(1, Math.min(MAX_INTRA_SSA_NODES, Math.trunc(rawMax)))
+    : MAX_INTRA_SSA_NODES;
 
   const { defByValue, usesByValue, nodeById } = buildDefUseMaps(ssa);
   const visitedValues = new Set();

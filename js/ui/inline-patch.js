@@ -114,11 +114,24 @@ export async function openInlinePatch(app, row, hooks = {}) {
   const onScroll = () => close(false);
   active = { close, row };
 
+  let symbolMap = null;
+  const resolveSymbol = typeof hooks?.resolveSymbol === 'function'
+    ? hooks.resolveSymbol
+    : (name) => {
+      if (!symbolMap) {
+        symbolMap = new Map();
+        const names = app?.symbols?.names || [];
+        const addrs = app?.symbols?.addrs || [];
+        for (let i = 0; i < names.length; i++) if (!symbolMap.has(names[i])) symbolMap.set(names[i], addrs[i]);
+      }
+      return symbolMap.has(name) ? symbolMap.get(name) : null;
+    };
+
   /** いまの入力を組み立てて、✓/✗ とヒントを出す。 */
   const render = () => {
     const text = input.value;
     const hex = looksLikeHexInput(text);
-    const built = buildPatchInput(hex ? 'hex' : 'asm', text, addr, {});
+    const built = buildPatchInput(hex ? 'hex' : 'asm', text, addr, { resolveSymbol });
     hint.replaceChildren();
     completions = [];
     if (!hex) {

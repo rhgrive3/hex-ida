@@ -123,7 +123,11 @@ export function buildPatchInput(mode, text, addr, { resolveSymbol = null, alignm
   if (!raw.trim()) return { ok: false, empty: true, error: pick('命令を入力してください。', 'Type an instruction.') };
   if (mode === 'hex') {
     // Accept "1F 20 03 D5", "1F2003D5 C0035FD6", "0x1F,0x20,…": bytes in file order.
-    const compact = raw.replace(/0x/gi, '').replace(/[\s,]+/g, '');
+    const tokens = raw.trim().split(/[\s,]+/).filter(Boolean);
+    if (!tokens.length || tokens.some((t) => !/^(?:0x)?[0-9a-f]+$/i.test(t))) {
+      return { ok: false, error: pick('16 進のバイト列として読めません（例: 1F 20 03 D5）。', 'Not valid hex bytes (e.g. 1F 20 03 D5).') };
+    }
+    const compact = tokens.map((t) => t.replace(/^0x/i, '')).join('');
     if (!/^[0-9a-f]+$/i.test(compact) || compact.length % 2 || !isHexBytes(compact)) return { ok: false, error: pick('16 進のバイト列として読めません（例: 1F 20 03 D5）。', 'Not valid hex bytes (e.g. 1F 20 03 D5).') };
     const bytes = parseHexBytes(compact);
     if (!bytes || !bytes.length) return { ok: false, error: pick('16 進のバイト列として読めません。', 'Not valid hex bytes.') };
@@ -160,24 +164,41 @@ export function editorSeedText(insn, activePatch) {
  * Before → after rows and warnings for a candidate.
  * originals: [{ address, mnemonic, operands }] for addr, addr+4, … (may be shorter).
  */
-export function planPatchPreview({ addr, bytes, lines, originals = [], availableBytes = Infinity, functionEnd = null }) {
+export function planPatchPreview({ addr, bytes, lines, originals = [], availableBytes = Infinity, functionEnd = null, arch = 'arm64' }) {
   const rows = [];
   const warnings = [];
-  const n = Math.ceil((bytes?.length || 0) / 4);
+  const isArm64 = /^(?:arm64|arm64e|aarch64)$/i.test(String(arch || 'arm64'));
   const base = BigInt(addr);
-  for (let k = 0; k < n; k++) {
-    const at = base + BigInt(k * 4);
-    const orig = originals[k] || null;
-    const slice = bytes.subarray(k * 4, k * 4 + 4);
-    const afterText = lines?.[k] || null;
-    rows.push({
-      explain: afterText ? explainPatchLine(afterText, at) : '',
-      address: at,
-      before: orig ? `${orig.mnemonic || '?'}${orig.operands ? ' ' + orig.operands : ''}` : '…',
-      after: lines?.[k] || `.inst 0x${(((slice[0] | (slice[1] << 8) | (slice[2] << 16) | (slice[3] << 24)) >>> 0)).toString(16).padStart(8, '0')}`,
-      hex: hexOf(slice),
-      unchanged: !!(orig && orig.bytes && hexOf(orig.bytes) === hexOf(slice)),
-    });
+  const n = isArm64 ? Math.ceil((bytes?.length || 0) / 4) : (bytes?.length ? 1 : 0);
+  if (!isArm64) {
+    if (bytes?.length) {
+      const orig = originals[0] || null;
+      const afterText = lines?.[0] || null;
+      const byteList = Array.from(bytes, (b) => `0x${b.toString(16).padStart(2, '0')}`).join(', ');
+      rows.push({
+        explain: afterText ? explainPatchLine(afterText, base) : '',
+        address: base,
+        before: orig ? `${orig.mnemonic || '?'}${orig.operands ? ' ' + orig.operands : ''}` : '…',
+        after: afterText || `.byte ${byteList}`,
+        hex: hexOf(bytes),
+        unchanged: !!(orig && orig.bytes && hexOf(orig.bytes) === hexOf(bytes)),
+      });
+    }
+  } else {
+    for (let k = 0; k < n; k++) {
+      const at = base + BigInt(k * 4);
+      const orig = originals[k] || null;
+      const slice = bytes.subarray(k * 4, k * 4 + 4);
+      const afterText = lines?.[k] || null;
+      rows.push({
+        explain: afterText ? explainPatchLine(afterText, at) : '',
+        address: at,
+        before: orig ? `${orig.mnemonic || '?'}${orig.operands ? ' ' + orig.operands : ''}` : '…',
+        after: lines?.[k] || `.inst 0x${(((slice[0] | (slice[1] << 8) | (slice[2] << 16) | (slice[3] << 24)) >>> 0)).toString(16).padStart(8, '0')}`,
+        hex: hexOf(slice),
+        unchanged: !!(orig && orig.bytes && hexOf(orig.bytes) === hexOf(slice)),
+      });
+    }
   }
   if (n > 1) {
     warnings.push({ level: 'info', text: pick(`この場所から ${n} 命令（${n * 4} バイト）を上書きします。下の「前」の列が消える命令です。`, `Overwrites ${n} instructions (${n * 4} bytes) starting here. The "Before" column shows what is replaced.`) });

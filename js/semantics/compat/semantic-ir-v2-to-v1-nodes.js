@@ -1490,6 +1490,10 @@ export function projectNode(node, context) {
       inst.dst = primaryOutput;
       attachArgs(inst, inputValues);
       if (node.kind === 'unknown-memory-effect') inst.memoryBarrier = true;
+      if (node.kind === 'unknown-state-write' || node.kind === 'incomplete') {
+        if (node.variable != null) clearPhysicalState(node.variable, context);
+        else context.physicalStateCurrent?.clear();
+      }
       break;
     }
   }

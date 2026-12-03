@@ -14,8 +14,14 @@ let latestGeneration = null;
 const queue = [];
 const cancelledIds = new Set();
 
+function isValidGeneration(generation) {
+  return typeof generation === 'number' && Number.isFinite(generation);
+}
+
 function isStaleGeneration(message) {
-  return message?.generation != null && latestGeneration != null && message.generation < latestGeneration;
+  if (message?.generation == null) return false;
+  if (!isValidGeneration(message.generation)) return true;
+  return latestGeneration != null && message.generation < latestGeneration;
 }
 
 function exactAddress(value, code) {
@@ -216,6 +222,7 @@ self.onmessage = (event) => {
     return;
   }
   if (message.generation != null) {
+    if (!isValidGeneration(message.generation)) return;
     if (latestGeneration != null && message.generation < latestGeneration) return;
     if (latestGeneration == null || message.generation > latestGeneration) {
       latestGeneration = message.generation;

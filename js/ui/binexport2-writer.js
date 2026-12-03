@@ -902,7 +902,8 @@ export function decodeBinExport2(input) {
   while (!r.eof()) {
     const { fieldNumber, wireType } = r.readTag();
     if (fieldNumber === BINEXPORT2_FIELDS.META_INFORMATION && wireType === WIRE_TYPE.LEN) {
-      out.metaInformation = decodeMeta(r.readSubReader());
+      const nextMeta = decodeMeta(r.readSubReader());
+      out.metaInformation = out.metaInformation ? { ...out.metaInformation, ...nextMeta } : nextMeta;
     } else if (fieldNumber === BINEXPORT2_FIELDS.EXPRESSION && wireType === WIRE_TYPE.LEN) {
       out.expression.push(decodeExpression(r.readSubReader()));
     } else if (fieldNumber === BINEXPORT2_FIELDS.OPERAND && wireType === WIRE_TYPE.LEN) {

@@ -31,11 +31,13 @@ function workerLookup(file, slide, runtimeAddress, { signal, timeoutMs = 30000 }
       if (settled) return;
       settled = true;
       if (timer !== null) { clearTimeout(timer); timer = null; }
-      signal?.removeEventListener?.('abort', onAbort);
-      worker.onmessage = null;
-      worker.onerror = null;
-      worker.onmessageerror = null;
-      worker.terminate();
+      try { signal?.removeEventListener?.('abort', onAbort); } catch {}
+      try {
+        worker.onmessage = null;
+        worker.onerror = null;
+        worker.onmessageerror = null;
+      } catch {}
+      try { worker.terminate(); } catch {}
     };
     signal?.addEventListener?.('abort', onAbort, { once:true });
     if (Number.isFinite(timeoutMs) && timeoutMs > 0) {

@@ -210,7 +210,7 @@ static uint64_t fold_binop(IrOp op, uint8_t width, uint64_t a, uint64_t b) {
   }
 }
 
-static uint64_t fold_unop(IrOp op, uint8_t width, uint64_t a, uint64_t imm) {
+static uint64_t fold_unop(IrOp op, uint8_t subop, uint8_t width, uint64_t a, uint64_t imm) {
   const uint64_t va = mask_width(a, width);
   switch (op) {
     case OP_NEG: return mask_width(0ULL - va, width);
@@ -241,6 +241,16 @@ static uint64_t fold_unop(IrOp op, uint8_t width, uint64_t a, uint64_t imm) {
     }
     case OP_CLZ: {
       const uint32_t bits = (width == 32u) ? 32u : 64u;
+      if (subop == BITOP_CLS) {
+        const uint64_t sign = (va >> (bits - 1u)) & 1ULL;
+        uint32_t cnt = 0u;
+        for (uint32_t i = 1u; i < bits; ++i) {
+          const uint32_t bit = bits - 1u - i;
+          if (((va >> bit) & 1ULL) != sign) break;
+          ++cnt;
+        }
+        return static_cast<uint64_t>(cnt);
+      }
       uint32_t cnt = 0u;
       for (uint32_t i = 0u; i < bits; ++i) {
         const uint32_t bit = bits - 1u - i;
@@ -2803,14 +2813,14 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
 
       // Integer unary & bitop constant folding
       if (((ins.op >= OP_NEG && ins.op <= OP_ZEXT) ||
-           (ins.op == OP_CLZ && ins.subop != BITOP_CLS) || ins.op == OP_RBIT ||
+           ins.op == OP_CLZ || ins.op == OP_RBIT ||
            (ins.op == OP_REV && ins.subop == BITOP_REV)) &&
           ins.src0 < ni) {
         const IrInst& s0 = fn.insts[ins.src0];
         if (s0.op == OP_CONST) {
           const IrOp orig_op = ins.op;
           ins.op = OP_CONST;
-          ins.imm = fold_unop(orig_op, ins.width, s0.imm, ins.imm);
+          ins.imm = fold_unop(orig_op, ins.subop, ins.width, s0.imm, ins.imm);
           ins.src0 = kNoVal;
           changed = true;
           continue;

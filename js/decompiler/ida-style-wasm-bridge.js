@@ -244,7 +244,7 @@ function buildBaseOptFlags(options) {
     workBudget = Math.max(0, Math.min(0xFFFFFFFF, Math.trunc(options.workBudget))) >>> 0;
   }
   const maxVarsPerLine = (options && Number.isInteger(options.maxVarsPerLine) && options.maxVarsPerLine >= 1)
-    ? (options.maxVarsPerLine >>> 0)
+    ? (Math.min(0xFFFFFFFF, options.maxVarsPerLine) >>> 0)
     : 6;
 
   return { flags, bodyIndent, workBudget, maxVarsPerLine, reexecutable };

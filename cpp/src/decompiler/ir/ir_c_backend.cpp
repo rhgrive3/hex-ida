@@ -304,60 +304,72 @@ struct LoweringCtx {
       return builder->make_const_int(truth ? 1ULL : 0ULL, CType::bool_t(), false, false, addr, blk);
     }
 
+    const uint8_t w = (fc.width == 32u) ? 32u : 64u;
+    const bool is_fp_cmp =
+        (fc.flag_inst != kNoVal && fc.flag_inst < inst_count && insts[fc.flag_inst].op == OP_FP_CMP);
     CExpr* lhs = build_val_expr(fc.lhs, depth + 1u);
     CExpr* rhs = (fc.rhs != kNoVal)
                      ? build_val_expr(fc.rhs, depth + 1u)
-                     : builder->make_const_int(0ULL, CType::i(fc.width ? fc.width : 64u),
-                                               fc.is_signed != 0u, false, addr, blk);
-    CExpr* zero = builder->make_const_int(0ULL,
-                                          fc.is_signed ? CType::i(fc.width ? fc.width : 64u)
-                                                       : CType::u(fc.width ? fc.width : 64u),
+                     : (is_fp_cmp
+                            ? builder->make_const_float_bits(0ULL, w == 32u, addr, blk)
+                            : builder->make_const_int(0ULL, fc.is_signed ? CType::i(w) : CType::u(w),
+                                                      fc.is_signed != 0u, false, addr, blk));
+    CExpr* zero = builder->make_const_int(0ULL, fc.is_signed ? CType::i(w) : CType::u(w),
                                           fc.is_signed != 0u, false, addr, blk);
-    const CType arith_ty = fc.is_signed ? CType::i(fc.width ? fc.width : 64u)
-                                        : CType::u(fc.width ? fc.width : 64u);
+    const CType uty = CType::u(w);
+    const CType sty = CType::i(w);
+    const CType arith_ty = fc.is_signed ? sty : uty;
+    auto cast_signed_operand = [&](CExpr* e) -> CExpr* {
+      if (!e || e->kind == CEXPR_CONST_INT || is_fp_cmp) return e;
+      return builder->make_cast(sty, e, addr, blk);
+    };
+    auto signed_bin = [&](CBinaryOp bop) -> CExpr* {
+      CExpr* bin = builder->make_binary(bop, lhs, rhs, uty, addr, blk);
+      return builder->make_cast(sty, bin, addr, blk);
+    };
 
     switch (fc.op) {
       case CMP_EQ: return builder->make_compare(CCMP_EQ, lhs, rhs, addr, blk);
       case CMP_NE: return builder->make_compare(CCMP_NE, lhs, rhs, addr, blk);
-      case CMP_ULT:
-      case CMP_SLT: return builder->make_compare(CCMP_LT, lhs, rhs, addr, blk);
-      case CMP_ULE:
-      case CMP_SLE: return builder->make_compare(CCMP_LE, lhs, rhs, addr, blk);
-      case CMP_UGT:
-      case CMP_SGT: return builder->make_compare(CCMP_GT, lhs, rhs, addr, blk);
-      case CMP_UGE:
-      case CMP_SGE: return builder->make_compare(CCMP_GE, lhs, rhs, addr, blk);
+      case CMP_ULT: return builder->make_compare(CCMP_LT, lhs, rhs, addr, blk);
+      case CMP_SLT: return builder->make_compare(CCMP_LT, cast_signed_operand(lhs), cast_signed_operand(rhs), addr, blk);
+      case CMP_ULE: return builder->make_compare(CCMP_LE, lhs, rhs, addr, blk);
+      case CMP_SLE: return builder->make_compare(CCMP_LE, cast_signed_operand(lhs), cast_signed_operand(rhs), addr, blk);
+      case CMP_UGT: return builder->make_compare(CCMP_GT, lhs, rhs, addr, blk);
+      case CMP_SGT: return builder->make_compare(CCMP_GT, cast_signed_operand(lhs), cast_signed_operand(rhs), addr, blk);
+      case CMP_UGE: return builder->make_compare(CCMP_GE, lhs, rhs, addr, blk);
+      case CMP_SGE: return builder->make_compare(CCMP_GE, cast_signed_operand(lhs), cast_signed_operand(rhs), addr, blk);
 
       case CMP_TST_EQ_ZERO:
         return builder->make_compare(CCMP_EQ, builder->make_binary(CBIN_BIT_AND, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
       case CMP_TST_NE_ZERO:
         return builder->make_compare(CCMP_NE, builder->make_binary(CBIN_BIT_AND, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
       case CMP_TST_LT_ZERO:
-        return builder->make_compare(CCMP_LT, builder->make_binary(CBIN_BIT_AND, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+        return builder->make_compare(CCMP_LT, signed_bin(CBIN_BIT_AND), zero, addr, blk);
       case CMP_TST_GE_ZERO:
-        return builder->make_compare(CCMP_GE, builder->make_binary(CBIN_BIT_AND, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+        return builder->make_compare(CCMP_GE, signed_bin(CBIN_BIT_AND), zero, addr, blk);
       case CMP_TST_GT_ZERO:
-        return builder->make_compare(CCMP_GT, builder->make_binary(CBIN_BIT_AND, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+        return builder->make_compare(CCMP_GT, signed_bin(CBIN_BIT_AND), zero, addr, blk);
       case CMP_TST_LE_ZERO:
-        return builder->make_compare(CCMP_LE, builder->make_binary(CBIN_BIT_AND, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+        return builder->make_compare(CCMP_LE, signed_bin(CBIN_BIT_AND), zero, addr, blk);
 
       case CMP_ADD_EQ_ZERO:
         return builder->make_compare(CCMP_EQ, builder->make_binary(CBIN_ADD, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
       case CMP_ADD_NE_ZERO:
         return builder->make_compare(CCMP_NE, builder->make_binary(CBIN_ADD, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
       case CMP_ADD_CARRY:
-        return builder->make_compare(CCMP_LT, builder->make_binary(CBIN_ADD, lhs, rhs, arith_ty, addr, blk), lhs, addr, blk);
+        return builder->make_compare(CCMP_LT, builder->make_binary(CBIN_ADD, lhs, rhs, uty, addr, blk), lhs, addr, blk);
       case CMP_ADD_NOCARRY:
-        return builder->make_compare(CCMP_GE, builder->make_binary(CBIN_ADD, lhs, rhs, arith_ty, addr, blk), lhs, addr, blk);
+        return builder->make_compare(CCMP_GE, builder->make_binary(CBIN_ADD, lhs, rhs, uty, addr, blk), lhs, addr, blk);
       case CMP_ADD_LT_ZERO:
-        return builder->make_compare(CCMP_LT, builder->make_binary(CBIN_ADD, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+        return builder->make_compare(CCMP_LT, signed_bin(CBIN_ADD), zero, addr, blk);
       case CMP_ADD_GE_ZERO:
-        return builder->make_compare(CCMP_GE, builder->make_binary(CBIN_ADD, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+        return builder->make_compare(CCMP_GE, signed_bin(CBIN_ADD), zero, addr, blk);
 
       case CMP_SUB_LT_ZERO:
-        return builder->make_compare(CCMP_LT, builder->make_binary(CBIN_SUB, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+        return builder->make_compare(CCMP_LT, signed_bin(CBIN_SUB), zero, addr, blk);
       case CMP_SUB_GE_ZERO:
-        return builder->make_compare(CCMP_GE, builder->make_binary(CBIN_SUB, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
+        return builder->make_compare(CCMP_GE, signed_bin(CBIN_SUB), zero, addr, blk);
 
       default:
         return nullptr;

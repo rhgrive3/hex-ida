@@ -6,9 +6,13 @@ const state = new WeakMap();
 
 function toBig(value) {
   if (typeof value === 'bigint') return value;
-  if (value == null || typeof value === 'boolean') return null;
-  if (typeof value === 'string' && value.trim() === '') return null;
-  try { return BigInt(value); } catch { return null; }
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    try { return BigInt(trimmed); } catch { return null; }
+  }
+  return null;
 }
 
 export function setSyncAddress(app, functionAddr, addr) {

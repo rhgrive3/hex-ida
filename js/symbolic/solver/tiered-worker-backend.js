@@ -107,19 +107,24 @@ class WorkerSolverSession extends SolverSession {
         }));
       }
     };
+    const onMessageError = () => onError({ message: 'solver-worker-messageerror' });
     if (typeof worker.addEventListener === 'function') {
       worker.addEventListener('message', onMessage);
       worker.addEventListener('error', onError);
+      worker.addEventListener('messageerror', onMessageError);
       this.removeWorkerListeners = () => {
         worker.removeEventListener?.('message', onMessage);
         worker.removeEventListener?.('error', onError);
+        worker.removeEventListener?.('messageerror', onMessageError);
       };
     } else {
       worker.onmessage = onMessage;
       worker.onerror = onError;
+      worker.onmessageerror = onMessageError;
       this.removeWorkerListeners = () => {
         worker.onmessage = null;
         worker.onerror = null;
+        worker.onmessageerror = null;
       };
     }
   }

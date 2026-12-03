@@ -96,8 +96,11 @@ export function createSemanticMemoryAccess(input) {
     faults: normalizeFaults(input.faults),
   };
   // A concrete memory ordering is only a canonical fact for a proven-atomic
-  // access; an access whose atomicity is merely unknown must not carry one (#5974).
-  if (out.ordering !== 'unknown' && out.atomic !== true) fail('semantic-ir-memory-ordering-requires-atomic');
+  // access, except that a proven non-atomic access may carry `relaxed` to
+  // witness that it imposes no ordering (#5974, HEX-586).
+  if (out.ordering !== 'unknown' && out.atomic !== true && !(out.atomic === false && out.ordering === 'relaxed')) {
+    fail('semantic-ir-memory-ordering-requires-atomic');
+  }
   return deepFreeze(out);
 }
 

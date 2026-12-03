@@ -112,7 +112,8 @@ export class HexDbIdbBackend {
   }
 
   _compositeKey(shard, key) {
-    return `${shard}\u0000${key}`;
+    const s = String(shard);
+    return `${s.length}:${s}\u0000${key}`;
   }
 
   _touchLru(shard, key, bytes) {
@@ -297,6 +298,9 @@ export class HexDbIdbBackend {
       await txDone(tx);
     }
     for (const item of evictedEntries) {
+      if (this._wal) {
+        this._wal.appendDel(item.shard, item.key);
+      }
       this._legacyRecordIds.delete(item.ck);
       if (rollbackSnap) {
         const snapMap = rollbackSnap.shards.get(item.shard);
@@ -463,55 +467,64 @@ export class HexDbIdbBackend {
     return val.slice();
   }
 
-  async _checkpointUnlocked() {
-    const durableLsn = this._wal.lastLsn;
-    // Build compacted WAL buffer BEFORE touching this._wal state
-    const builtWal = this._wal.buildCompactedBuffer({ writeCheckpointMarker: true });
+  async _checkpointUnlocked(protectedCompositeKeys = null) {
     const nextCheckpointCount = this._checkpointCount + 1;
+    const snap = this._snapshotMemoryState();
 
+    let durableLsn = this._wal.lastLsn;
+    let builtWal = null;
     let clearedLegacyKeys = [];
-    await this._withQuotaRetry(async () => {
-      const txClearedLegacy = [];
-      // Re-snapshot dirty keys on each attempt so entries evicted during quota retry are not re-written.
-      const dirtySnapshot = [...this._dirtyKeys.values()];
-      const tx = this._db.transaction([IDB_STORE_SHARDS, IDB_STORE_WAL, IDB_STORE_META], 'readwrite');
-      const shardStore = tx.objectStore(IDB_STORE_SHARDS);
-      for (let i = 0; i < dirtySnapshot.length; i++) {
-        const entry = dirtySnapshot[i];
-        const ck = this._compositeKey(entry.shard, entry.key);
-        const id = this._recordKey(entry.shard, entry.key);
-        const legacyId = this._legacyRecordIds.get(ck);
-        if (entry.op === 'put') {
-          shardStore.put({
-            id,
-            binaryKey: this._binaryKey,
-            shard: entry.shard,
-            key: entry.key,
-            value: entry.value,
-          });
-        } else {
-          shardStore.delete(id);
+    try {
+      await this._withQuotaRetry(async () => {
+        durableLsn = this._wal.lastLsn;
+        // Build compacted WAL buffer on each attempt so evicted entries are reflected
+        const attemptWal = this._wal.buildCompactedBuffer({ writeCheckpointMarker: true });
+        const txClearedLegacy = [];
+        // Re-snapshot dirty keys on each attempt so entries evicted during quota retry are not re-written.
+        const dirtySnapshot = [...this._dirtyKeys.values()];
+        const tx = this._db.transaction([IDB_STORE_SHARDS, IDB_STORE_WAL, IDB_STORE_META], 'readwrite');
+        const shardStore = tx.objectStore(IDB_STORE_SHARDS);
+        for (let i = 0; i < dirtySnapshot.length; i++) {
+          const entry = dirtySnapshot[i];
+          const ck = this._compositeKey(entry.shard, entry.key);
+          const id = this._recordKey(entry.shard, entry.key);
+          const legacyId = this._legacyRecordIds.get(ck);
+          if (entry.op === 'put') {
+            shardStore.put({
+              id,
+              binaryKey: this._binaryKey,
+              shard: entry.shard,
+              key: entry.key,
+              value: entry.value,
+            });
+          } else {
+            shardStore.delete(id);
+          }
+          if (legacyId != null && legacyId !== id) {
+            shardStore.delete(legacyId);
+            txClearedLegacy.push(ck);
+          }
         }
-        if (legacyId != null && legacyId !== id) {
-          shardStore.delete(legacyId);
-          txClearedLegacy.push(ck);
-        }
-      }
-      tx.objectStore(IDB_STORE_WAL).put({
-        binaryKey: this._binaryKey,
-        bytes: builtWal.buffer,
-        lastLsn: builtWal.lastLsn,
-        updatedAt: Date.now(),
-      });
-      tx.objectStore(IDB_STORE_META).put({
-        binaryKey: this._binaryKey,
-        checkpointLsn: durableLsn,
-        checkpointCount: nextCheckpointCount,
-        updatedAt: Date.now(),
-      });
-      await txDone(tx);
-      clearedLegacyKeys = txClearedLegacy;
-    });
+        tx.objectStore(IDB_STORE_WAL).put({
+          binaryKey: this._binaryKey,
+          bytes: attemptWal.buffer,
+          lastLsn: attemptWal.lastLsn,
+          updatedAt: Date.now(),
+        });
+        tx.objectStore(IDB_STORE_META).put({
+          binaryKey: this._binaryKey,
+          checkpointLsn: durableLsn,
+          checkpointCount: nextCheckpointCount,
+          updatedAt: Date.now(),
+        });
+        await txDone(tx);
+        builtWal = attemptWal;
+        clearedLegacyKeys = txClearedLegacy;
+      }, protectedCompositeKeys, snap);
+    } catch (err) {
+      this._restoreMemoryState(snap);
+      throw err;
+    }
 
     // Commit in-memory WAL compaction, checkpoint counter, and dirtyKeys ONLY AFTER txDone succeeds!
     const compactRes = this._wal.applyCompactedBuffer(builtWal);
@@ -566,7 +579,12 @@ export class HexDbIdbBackend {
       }
 
       if (this._wal.needsCompaction()) {
-        await this._checkpointUnlocked();
+        try {
+          await this._checkpointUnlocked(protectedKeys);
+        } catch (err) {
+          if (!isQuotaError(err)) throw err;
+          this._degraded = true;
+        }
       }
       return { lsn, bytes: bytes.byteLength, degraded: this._degraded };
     });
@@ -601,7 +619,12 @@ export class HexDbIdbBackend {
       }
 
       if (this._wal.needsCompaction()) {
-        await this._checkpointUnlocked();
+        try {
+          await this._checkpointUnlocked();
+        } catch (err) {
+          if (!isQuotaError(err)) throw err;
+          this._degraded = true;
+        }
       }
       return { lsn, deleted };
     });
@@ -617,6 +640,9 @@ export class HexDbIdbBackend {
       const protectedKeys = new Set();
       for (let i = 0; i < ops.length; i++) {
         const item = ops[i];
+        if (!item || typeof item !== 'object') {
+          throw new TypeError(`HEXDB_BATCH_UNKNOWN_OP: ${item}`);
+        }
         const s = String(item.shard);
         const k = String(item.key);
         if (item.op === 'put' || item.op === WAL_OP_PUT) {
@@ -682,7 +708,12 @@ export class HexDbIdbBackend {
       }
 
       if (this._wal.needsCompaction()) {
-        await this._checkpointUnlocked();
+        try {
+          await this._checkpointUnlocked(protectedKeys);
+        } catch (err) {
+          if (!isQuotaError(err)) throw err;
+          this._degraded = true;
+        }
       }
       return { applied, lsn: this._wal.lastLsn, degraded: this._degraded };
     });
@@ -702,7 +733,7 @@ export class HexDbIdbBackend {
   }
 
   async stats() {
-    const shards = {};
+    const shards = Object.create(null);
     let entryCount = 0;
     for (const [name, map] of this._shards) {
       let bytes = 0;

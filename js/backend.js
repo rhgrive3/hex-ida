@@ -330,9 +330,16 @@ export class Backend {
   }
 
   set legacyWorker(worker) {
+    const prev = this._legacyWorker;
+    if (prev && prev !== worker) {
+      prev.onmessage = null;
+      prev.onerror = null;
+      prev.onmessageerror = null;
+      try { prev.terminate(); } catch {}
+    }
     this._legacyWorker = worker;
     if (worker) {
-      worker.onmessage = (event) => this._onMessage(event.data, 'legacy');
+      worker.onmessage = (event) => this._onMessage(event.data, 'legacy', worker);
       const failed = (event) => {
         if (this._legacyWorker !== worker) return;
         worker.onmessage = null;
@@ -354,9 +361,16 @@ export class Backend {
   }
 
   set platformWorker(worker) {
+    const prev = this._platformWorker;
+    if (prev && prev !== worker) {
+      prev.onmessage = null;
+      prev.onerror = null;
+      prev.onmessageerror = null;
+      try { prev.terminate(); } catch {}
+    }
     this._platformWorker = worker;
     if (worker) {
-      worker.onmessage = (event) => this._onMessage(event.data, 'platform');
+      worker.onmessage = (event) => this._onMessage(event.data, 'platform', worker);
       const failed = (event) => {
         if (this._platformWorker !== worker) return;
         worker.onmessage = null;
@@ -422,18 +436,30 @@ export class Backend {
     }
   }
 
-  _onMessage(message, workerName) {
+  _onMessage(message, workerName, sourceWorker = null) {
     if (!message) return;
+    const currentWorker = workerName === 'platform' ? this._platformWorker : this._legacyWorker;
+    if (sourceWorker != null && sourceWorker !== currentWorker) return;
     if (message.t === 'searchProgress' || message.t === 'scanProgress' || message.t === 'analysisProgress') {
       const pending = this.pending.get(message.requestId);
       if (!pending || pending.uiEpoch !== this.gen || pending.transportEpoch !== this.transportEpoch || message.epoch !== pending.transportEpoch) return;
-      if (pending.onProgress) pending.onProgress(message);
-      else if (message.t === 'searchProgress' && this.onSearchProgress) this.onSearchProgress(message);
-      else if (message.t === 'scanProgress' && this.onScanProgress) this.onScanProgress(message);
-      else if (message.t === 'analysisProgress' && this.onAnalysisProgress) this.onAnalysisProgress(message);
+      try {
+        if (pending.onProgress) pending.onProgress(message);
+        else if (message.t === 'searchProgress' && this.onSearchProgress) this.onSearchProgress(message);
+        else if (message.t === 'scanProgress' && this.onScanProgress) this.onScanProgress(message);
+        else if (message.t === 'analysisProgress' && this.onAnalysisProgress) this.onAnalysisProgress(message);
+      } catch { /* isolate progress listener errors */ }
       return;
     }
     if (message.t === 'fatal') {
+      if (currentWorker) {
+        currentWorker.onmessage = null;
+        currentWorker.onerror = null;
+        currentWorker.onmessageerror = null;
+        try { currentWorker.terminate(); } catch {}
+        if (workerName === 'platform') this._platformWorker = null;
+        else this._legacyWorker = null;
+      }
       const error = workerFailureError(workerName, { message: message.error }, 'The analysis worker failed.');
       this._rejectWorkerPending(workerName, error);
       if (this.onFatal) this.onFatal(error.message);
@@ -519,7 +545,9 @@ export class Backend {
     this.resetCache();
     this._releaseDisassembly(new StaleRequestError());
     for (const worker of [this._legacyWorker, this._platformWorker]) {
-      if (worker) worker.postMessage({ t: 'cancel', epoch: this.transportEpoch });
+      if (worker) {
+        try { worker.postMessage({ t: 'cancel', epoch: this.transportEpoch }); } catch {}
+      }
     }
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
@@ -547,7 +575,9 @@ export class Backend {
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
     for (const worker of [this._legacyWorker, this._platformWorker]) {
-      if (worker) worker.postMessage({ t: 'cancel', epoch: previousTransportEpoch });
+      if (worker) {
+        try { worker.postMessage({ t: 'cancel', epoch: previousTransportEpoch }); } catch {}
+      }
     }
     this._scanPool?.cancelEpoch(previousScanEpoch);
     const assertCurrent = () => {
@@ -767,7 +797,13 @@ export class Backend {
     // re-probe tax; only failure results are retried (#5957).
     if (this._archProbeResult) return Promise.resolve(this._archProbeResult);
     this._archProbe = new Promise((resolve) => {
-      const worker = new Worker(new URL('./platform/capstone-probe-worker.js', import.meta.url));
+      let worker;
+      try {
+        worker = new Worker(new URL('./platform/capstone-probe-worker.js', import.meta.url));
+      } catch (error) {
+        resolve({ ok: false, error: error?.message || String(error), support: { arm64: false, x86_64: false } });
+        return;
+      }
       this._archProbeWorker = worker;
       let finished = false;
       const finish = (value) => {
@@ -1976,8 +2012,8 @@ export class Backend {
         resolve, reject, uiEpoch, priority,
         cleanup: () => cleanupSignal?.(),
       });
-      const normalizedAddress = typeof address === 'bigint' ? address : BigInt(address);
       try {
+        const normalizedAddress = typeof address === 'bigint' ? address : BigInt(address);
         this._disasmWorker.postMessage({ id, architecture, address: normalizedAddress, bytes: copy, riscvIsa:decodeContext.riscvIsa ?? null, priority }, [copy.buffer]);
       } catch (error) {
         this._disasmPending.delete(id);

@@ -5591,8 +5591,17 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   };
   document.addEventListener('pointerdown', onDocPointerDown);
 
+  let submitSerial = 0;
+  let submitController = null;
+  const cancelPendingSubmit = () => {
+    submitSerial++;
+    submitController?.abort?.('submit-superseded');
+    submitController = null;
+  };
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
+    cancelPendingSubmit();
+    const mySerial = submitSerial;
     const rawValue = input.value;
     const rawTrimmed = rawValue.trim();
     if (!rawTrimmed) { hideResults(); return; }
@@ -5609,8 +5618,12 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       }
       return;
     }
-    const res = await buildOmniboxCandidates(app, rawValue, candidateDeps());
-    const top = res.items[0];
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    submitController = controller;
+    const res = await buildOmniboxCandidates(app, rawValue, { ...candidateDeps(), ...(controller ? { signal: controller.signal } : {}) });
+    if (mySerial !== submitSerial || controller?.signal?.aborted) return;
+    submitController = null;
+    const top = res?.items?.[0];
     if (!top) return;
     dispatchOmniboxItem(top, { ...dispatchCtx, toCode: top.kind === 'address' });
     if (top.kind === 'ai-ask' || top.kind === 'investigate') {
@@ -5628,6 +5641,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     refreshHint();
   };
   const destroy = () => {
+    cancelPendingSubmit();
     hideResults();
     document.removeEventListener('pointerdown', onDocPointerDown);
     window.removeEventListener('resize', onViewportOmniboxSync);

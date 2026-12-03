@@ -1247,11 +1247,12 @@ bool parse_statement(AstPool& pool, Str code, IsVarFn is_var, void* ctx, Stmt* o
         }
       }
     }
-    if (!head.empty() && s.ends_with_c("{")) {
+    if (!head.empty() && (s.ends_with_c("{") || s.ends_with_c(")"))) {
+      const bool has_brace = s.ends_with_c("{");
       uint32_t p = after;
       while (p < s.n && is_ws(s.p[p])) ++p;
       if (p < s.n && s.p[p] == '(') {
-        uint32_t close = s.n - 1u;
+        uint32_t close = has_brace ? (s.n - 1u) : s.n;
         while (close > p && is_ws(s.p[close - 1u])) --close;
         if (close > p + 1u && s.p[close - 1u] == ')') {
           uint32_t e = parse_expr(pool, s.slice(p + 1u, close - 1u), is_var, ctx);
@@ -1259,26 +1260,30 @@ bool parse_statement(AstPool& pool, Str code, IsVarFn is_var, void* ctx, Stmt* o
           out->kind = SK_IF;
           out->head = head;
           out->e = e;
+          out->b = has_brace ? 1u : 0u;
           return true;
         }
       }
     }
   }
-  // while (X) {  /  switch (X) {
+  // while (X) [{]  /  switch (X) [{]
   for (int pass = 0; pass < 2; ++pass) {
     const char* kw = pass == 0 ? "while" : "switch";
     uint32_t kwl = pass == 0 ? 5u : 6u;
-    if (s.n > kwl + 2u && bytes_eq(s.p, kw, kwl) && (is_ws(s.p[kwl]) || s.p[kwl] == '(') && s.ends_with_c("{")) {
+    if (s.n > kwl + 2u && bytes_eq(s.p, kw, kwl) && (is_ws(s.p[kwl]) || s.p[kwl] == '(') &&
+        (s.ends_with_c("{") || s.ends_with_c(")"))) {
+      const bool has_brace = s.ends_with_c("{");
       uint32_t p = kwl;
       while (p < s.n && is_ws(s.p[p])) ++p;
       if (p < s.n && s.p[p] == '(') {
-        uint32_t close = s.n - 1u;
+        uint32_t close = has_brace ? (s.n - 1u) : s.n;
         while (close > p && is_ws(s.p[close - 1u])) --close;
         if (close > p + 1u && s.p[close - 1u] == ')') {
           uint32_t e = parse_expr(pool, s.slice(p + 1u, close - 1u), is_var, ctx);
           if (e == kNoNode) return false;
           out->kind = pass == 0 ? SK_WHILE : SK_SWITCH;
           out->e = e;
+          out->b = has_brace ? 1u : 0u;
           return true;
         }
       }
@@ -1323,13 +1328,13 @@ bool print_statement(const AstPool& pool, const Stmt& st, StrBuf& out) {
       return out.push_c(a, "return ") && print_expr(pool, st.e, out) && out.push_ch(a, ';');
     case SK_IF:
       return out.push_str(a, st.head) && out.push_c(a, " (") &&
-             print_expr(pool, st.e, out) && out.push_c(a, ") {");
+             print_expr(pool, st.e, out) && out.push_c(a, st.b == 0u ? ")" : ") {");
     case SK_WHILE:
-      return out.push_c(a, "while (") && print_expr(pool, st.e, out) && out.push_c(a, ") {");
+      return out.push_c(a, "while (") && print_expr(pool, st.e, out) && out.push_c(a, st.b == 0u ? ")" : ") {");
     case SK_DOWHILE:
       return out.push_c(a, "} while (") && print_expr(pool, st.e, out) && out.push_c(a, ");");
     case SK_SWITCH:
-      return out.push_c(a, "switch (") && print_expr(pool, st.e, out) && out.push_c(a, ") {");
+      return out.push_c(a, "switch (") && print_expr(pool, st.e, out) && out.push_c(a, st.b == 0u ? ")" : ") {");
     case SK_FOR:
       if (!out.push_c(a, "for (")) return false;
       if (st.e != kNoNode && !print_expr(pool, st.e, out)) return false;

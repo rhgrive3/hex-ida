@@ -94,8 +94,14 @@ export async function swiftUnwrapArm64ThunkBatch(codeBuf, reqs, stubRanges = [],
         (batch.length + 1) * (SIZEOF_THUNK_REQ + SIZEOF_THUNK_OUT) +
         stubBytes + 64;
       if (batch.length > 0 && projected > MAX_SCRATCH_BATCH_BYTES) break;
+      let thunkVa;
+      try {
+        thunkVa = BigInt(r.thunkVa);
+      } catch {
+        return null;
+      }
       batch.push({
-        thunkVa: BigInt(r.thunkVa),
+        thunkVa,
         codeOff: r.codeOff | 0,
         codeLen: len,
         mode: (r.mode | 0) >>> 0,
@@ -270,11 +276,19 @@ export async function swiftInspectMetadataAccessorBatch(codeBuf, reqs) {
         (batch.length + 1) * (SIZEOF_ACCESSOR_REQ + SIZEOF_ACCESSOR_RES) +
         64;
       if (batch.length > 0 && projected > MAX_SCRATCH_BATCH_BYTES) break;
+      let accessorVa;
+      let descriptorVa;
+      try {
+        accessorVa = BigInt(r.accessorVa);
+        descriptorVa = r.descriptorVa != null ? BigInt(r.descriptorVa) : 0n;
+      } catch {
+        return null;
+      }
       batch.push({
-        accessorVa: BigInt(r.accessorVa),
+        accessorVa,
         codeOff: r.codeOff | 0,
         codeLen: len,
-        descriptorVa: r.descriptorVa != null ? BigInt(r.descriptorVa) : 0n,
+        descriptorVa,
       });
       batchCodeBytes += len;
       cursor += 1;

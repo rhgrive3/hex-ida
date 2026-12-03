@@ -64,6 +64,7 @@ function sanitizeIdentifier(raw) {
   if (!trimmed || /[\r\n]/.test(trimmed) || trimmed.includes('/*') || trimmed.includes('*/')) {
     return null;
   }
+  if (C_KEYWORDS.has(trimmed)) return null;
   return VALID_IDENT_RE.test(trimmed) ? trimmed : null;
 }
 
@@ -630,6 +631,9 @@ function parseParamEntry(paramStr) {
   const typePart = m[1].trim();
   const namePart = m[2];
   const arrSuffix = m[3] || '';
+  if (C_KEYWORDS.has(namePart)) {
+    return { raw: trimmed, type: trimmed, name: null };
+  }
   if (!typePart) return { raw: trimmed, type: '', name: namePart };
   return { raw: trimmed, type: typePart, name: namePart, arrSuffix };
 }
@@ -1054,6 +1058,17 @@ function splitObjcReceiverAndMessage(inner) {
       i += 1;
       continue;
     }
+    if (ch === '/' && s[i + 1] === '*') {
+      const endCmt = s.indexOf('*/', i + 2);
+      if (endCmt < 0) return null;
+      if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+        const receiver = s.slice(0, i).trim();
+        const rest = s.slice(endCmt + 2).trim();
+        if (receiver && rest) return { receiver, rest };
+      }
+      i = endCmt + 2;
+      continue;
+    }
     if (ch === '(') depthParen += 1;
     else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
     else if (ch === '[') depthBracket += 1;
@@ -1062,7 +1077,18 @@ function splitObjcReceiverAndMessage(inner) {
     else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
     else if ((ch === ' ' || ch === '\t') && depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
       const receiver = s.slice(0, i).trim();
-      const rest = s.slice(i).trim();
+      let j = i;
+      while (j < len) {
+        if (s[j] === ' ' || s[j] === '\t') { j += 1; continue; }
+        if (s[j] === '/' && s[j + 1] === '*') {
+          const endCmt = s.indexOf('*/', j + 2);
+          if (endCmt < 0) return null;
+          j = endCmt + 2;
+          continue;
+        }
+        break;
+      }
+      const rest = s.slice(j).trim();
       if (!receiver || !rest) return null;
       return { receiver, rest };
     }
@@ -1071,8 +1097,18 @@ function splitObjcReceiverAndMessage(inner) {
   return null;
 }
 
+function stripLeadingObjcComments(str) {
+  let s = str.trim();
+  while (s.startsWith('/*')) {
+    const end = s.indexOf('*/', 2);
+    if (end < 0) break;
+    s = s.slice(end + 2).trim();
+  }
+  return s;
+}
+
 function parseObjcSelectorAndArgs(msgPart) {
-  const s = msgPart.trim();
+  const s = stripLeadingObjcComments(msgPart);
   if (!s) return null;
 
   // Zero-argument selector: `[recv sel]`
@@ -1099,6 +1135,12 @@ function parseObjcSelectorAndArgs(msgPart) {
       inQuote = ch;
       continue;
     }
+    if (ch === '/' && s[i + 1] === '*') {
+      const endCmt = s.indexOf('*/', i + 2);
+      if (endCmt < 0) return null;
+      i = endCmt + 1;
+      continue;
+    }
     if (ch === '(') depthParen += 1;
     else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
     else if (ch === '[') depthBracket += 1;
@@ -1120,7 +1162,8 @@ function parseObjcSelectorAndArgs(msgPart) {
         const kwStart = j + 1;
         const kw = s.slice(kwStart, i);
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(kw)) continue;
-        if (kwStart === 0 || s[kwStart - 1] === ' ' || s[kwStart - 1] === '\t') {
+        const prevCh = kwStart > 0 ? s[kwStart - 1] : '';
+        if (kwStart === 0 || prevCh === ' ' || prevCh === '\t' || (prevCh === '/' && kwStart >= 2 && s[kwStart - 2] === '*')) {
           kwPositions.push({ kw, start: kwStart, colonIdx: i });
         }
       }
@@ -1458,7 +1501,16 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
       const sigMatch = SIG_LINE_RE.exec(line);
       if (sigMatch) {
         const [, leadWs, retPrefix, origFnName, paramsRaw, trail] = sigMatch;
-        const renamedParams = replaceIdentifiersSafe(paramsRaw, varRenameMap, false);
+        const renamedParams = varRenameMap.size > 0
+          ? splitTopLevelCommas(paramsRaw).map((rawParam) => {
+            const parsed = parseParamEntry(rawParam);
+            if (parsed.name && varRenameMap.has(parsed.name)) {
+              const newName = varRenameMap.get(parsed.name);
+              return parsed.type ? formatTypedDecl(parsed.type, newName, parsed.arrSuffix || '') : `${newName}${parsed.arrSuffix || ''}`;
+            }
+            return rawParam.trim();
+          }).join(', ')
+          : paramsRaw;
         const sep = retPrefix.trimEnd().endsWith('*') ? '' : ' ';
         line = `${leadWs}${retPrefix.trimEnd()}${sep}${origFnName}(${renamedParams})${trail}`;
       }

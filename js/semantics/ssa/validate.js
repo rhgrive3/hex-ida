@@ -414,6 +414,22 @@ export function validateSemanticSsa(ssaInput, irInput, cfgInput, options = {}) {
     }
   }
 
+  // Index ordinary definitions per (blockId, variableKey) to detect intervening kills (HEX-591).
+  const ordinaryDefIndicesByBlockVar = new Map();
+  const coveredDefNodeIds = new Set();
+  for (const definition of ssa.definitions) {
+    if (definition.kind !== ORDINARY_DEFINITION_KIND) continue;
+    const srcNodeId = definition.proof?.sourceDefinitionNodeId ?? definition.sourceEntityId;
+    if (srcNodeId != null) coveredDefNodeIds.add(srcNodeId);
+    const pos = srcNodeId == null ? null : nodePosition.get(srcNodeId);
+    if (!pos || !definition.variableKey) continue;
+    const key = `${pos.blockId} ${definition.variableKey}`;
+    let list = ordinaryDefIndicesByBlockVar.get(key);
+    if (!list) { list = []; ordinaryDefIndicesByBlockVar.set(key, list); }
+    list.push(pos.index);
+  }
+  const coveredUseNodeIds = new Set();
+
   for (const use of ssa.uses) {
     tick();
     if (!originHasContent(use.origin)) fail('semantic-ssa-empty-use-origin');
@@ -421,6 +437,7 @@ export function validateSemanticSsa(ssaInput, irInput, cfgInput, options = {}) {
     if (!hasProducedTransform(use, use.useId)) fail('semantic-ssa-use-transform-required');
     const usePosition = nodePosition.get(use.sourceEntityId);
     if (!usePosition) fail('semantic-ssa-use-source-node-not-in-ir');
+    coveredUseNodeIds.add(use.sourceEntityId);
     if (use.blockId != null && usePosition.blockId !== use.blockId) fail('semantic-ssa-use-source-block-mismatch');
     const definition = definitionByValue.get(use.valueId);
     if (!definition) fail('semantic-ssa-dangling-value-id');
@@ -428,9 +445,36 @@ export function validateSemanticSsa(ssaInput, irInput, cfgInput, options = {}) {
     if (definition.blockId == null || use.blockId == null || !hasDominator(use.blockId, definition.blockId)) {
       fail('semantic-ssa-definition-does-not-dominate-use');
     }
+    let sameBlockDefIdx = -1;
     if (definition.blockId === use.blockId && definition.kind !== 'phi' && !['entry', 'undef'].includes(definition.kind)) {
       const defPos = nodePosition.get(definition.proof?.sourceDefinitionNodeId ?? definition.sourceEntityId);
-      if (defPos && defPos.blockId === usePosition.blockId && defPos.index >= usePosition.index) fail('semantic-ssa-definition-after-use');
+      if (defPos && defPos.blockId === usePosition.blockId) {
+        if (defPos.index >= usePosition.index) fail('semantic-ssa-definition-after-use');
+        sameBlockDefIdx = defPos.index;
+      }
+    }
+    if (definition.variableKey) {
+      const blockVarDefs = ordinaryDefIndicesByBlockVar.get(`${usePosition.blockId} ${definition.variableKey}`);
+      if (blockVarDefs) {
+        for (const midIdx of blockVarDefs) {
+          if (midIdx > sameBlockDefIdx && midIdx < usePosition.index) {
+            fail('semantic-ssa-use-killed-by-intervening-definition');
+          }
+        }
+      }
+    }
+  }
+
+  // Verify IR state-write / state-read coverage when SSA is missing entries (HEX-591).
+  for (const node of ir.nodes ?? []) {
+    tick();
+    const pos = nodePosition.get(node.id);
+    if (!pos || !cfgById.has(pos.blockId)) continue;
+    if (node.kind === 'state-write' && node.variable?.key && !coveredDefNodeIds.has(node.id)) {
+      fail('semantic-ssa-missing-ir-definition');
+    }
+    if (node.kind === 'state-read' && node.variable?.key && !coveredUseNodeIds.has(node.id)) {
+      fail('semantic-ssa-missing-ir-use');
     }
   }
 

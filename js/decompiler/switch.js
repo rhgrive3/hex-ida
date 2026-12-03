@@ -175,7 +175,7 @@ function caseIdentity(literal, sw = {}, c = {}) {
   const numericBits = Number(requestedBits);
   const bits = Number.isInteger(numericBits) && numericBits > 0 && numericBits <= 128 ? numericBits : null;
   const canonical = bits ? BigInt.asUintN(bits, raw) : raw;
-  return `n:${bits || 'integer'}:${canonical.toString()}`;
+  return `n:${canonical.toString()}`;
 }
 
 function targetIndex(result, model) {
@@ -316,7 +316,12 @@ function materializeVerifiedLabels(result, index, addresses) {
   for (const item of placements) {
     const nearby = result.lines[item.at];
     const indent = nearby?.kind === 'label' ? (nearby.indent || 1) : Math.max(1, nearby?.indent || 1);
-    result.lines.splice(item.at, 0, { kind: 'label', indent, text: `${item.label}:`, row: item.row, addr: item.address, note: null });
+    const beforeClosingBrace = nearby?.kind === 'ctrl' && String(nearby.text || '').trim() === '}';
+    const inserted = [{ kind: 'label', indent, text: `${item.label}:`, row: item.row, addr: item.address, note: null }];
+    if (beforeClosingBrace) {
+      inserted.push({ kind: 'stmt', indent, text: ';', row: item.row, addr: item.address, note: null });
+    }
+    result.lines.splice(item.at, 0, ...inserted);
     index.labels.add(item.label.toUpperCase());
   }
   return true;

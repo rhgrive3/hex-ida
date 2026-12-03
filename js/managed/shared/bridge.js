@@ -1341,6 +1341,12 @@ export function decompileManagedMethod(loweredOrFunction, options = {}) {
     } else if (n.kind === 'intrinsic' || n.kind === 'barrier') {
       const args = (n.inputs || []).map(childExpr);
       res = expr.intrinsic(n.metadata?.mnemonic || 'unsupported_intrinsic', args, bits);
+    } else if (n.kind === 'select') {
+      if (n.inputs?.length === 3) {
+        res = expr.select(childExpr(n.inputs[0]), childExpr(n.inputs[1]), childExpr(n.inputs[2]), bits);
+      } else {
+        res = expr.intrinsic('select', (n.inputs || []).map(childExpr), bits);
+      }
     } else if (n.kind === 'copy') {
       res = n.completeness === 'complete' && n.inputs?.length === 1
         ? childExpr(n.inputs[0])
@@ -1560,7 +1566,7 @@ export function decompileManagedMethod(loweredOrFunction, options = {}) {
       } else if (n.kind === 'intrinsic' || n.kind === 'barrier') {
         const args = (n.inputs || []).map((i) => printExpression(buildValueExpr(i))).join(', ');
         body.push({ kind: 'intrinsic', indent: isLoop ? 2 : 1, text: `${n.metadata?.mnemonic || 'unsupported_intrinsic'}(${args});` });
-      } else if (n.outputs && n.outputs.length > 0 && (n.kind === 'binary' || n.kind === 'unary' || n.kind === 'compare' || n.kind === 'const')) {
+      } else if (n.outputs && n.outputs.length > 0 && (n.kind === 'binary' || n.kind === 'unary' || n.kind === 'compare' || n.kind === 'const' || n.kind === 'select')) {
         const outVal = n.outputs[0];
         const valExpr = printExpression(buildValueExpr(outVal));
         body.push({ kind: 'assign', indent: isLoop ? 2 : 1, text: `${safeIdent(outVal)} = ${valExpr};` });

@@ -11,6 +11,8 @@ import {
   isRet,
   isStpFpLr,
   decodeSubSpImm,
+  decodeAddImm,
+  decodeImmMem,
   decodeRegUsage,
 } from './arm64-insn-bits.js';
 
@@ -73,7 +75,7 @@ const COMPLETENESS_BY_CODE = Object.freeze([
 
 const MAX_PASS_A_INSNS = 128;
 const MAX_FUNC_INSNS = 4096;
-const MAX_RET_LOOKBACK = 8;
+const MAX_RET_LOOKBACK = 32;
 const OUT_STRUCT_BYTES = 24;
 
 /**
@@ -315,9 +317,30 @@ export function decodeArm64AbiV2Buffer(buffer, byteOffset, { truncated = false, 
   };
 }
 
-function inferArm64AbiJs(u8, truncated) {
-  const totalInsns = Math.min(u8.length >>> 2, MAX_FUNC_INSNS);
-  const passALimit = Math.min(totalInsns, MAX_PASS_A_INSNS);
+function decodeLdpStpStackDispJs(w) {
+  if (((w & 0x3A000000) >>> 0) !== 0x28000000) return null;
+  const opc = (w >>> 30) & 3;
+  const isFp = ((w >>> 26) & 1) !== 0;
+  const mode = (w >>> 23) & 3;
+  if (opc === 3 || (!isFp && opc === 1 && mode === 0)) return null;
+  const isLoad = ((w >>> 22) & 1) !== 0;
+  const rn = (w >>> 5) & 31;
+  const rt = w & 31;
+  const rt2 = (w >>> 10) & 31;
+  const scale = isFp ? (2 + opc) : (2 + (opc >>> 1));
+  const elemBytes = 1 << scale;
+  const pairBytes = elemBytes * 2;
+  let imm7 = (w >>> 15) & 0x7F;
+  if (imm7 & 0x40) imm7 |= ~0x7F;
+  const disp = imm7 * elemBytes;
+  return { isLoad, isFp, rn, rt, rt2, disp, pairBytes };
+}
+
+function inferArm64AbiJs(u8, outerTruncated) {
+  const rawTotalInsns = u8.length >>> 2;
+  const insnTruncated = rawTotalInsns > MAX_FUNC_INSNS;
+  const insnScanned = insnTruncated ? MAX_FUNC_INSNS : rawTotalInsns;
+  const passALimit = Math.min(insnScanned, MAX_PASS_A_INSNS);
 
   let gpArgMask = 0;
   let fpArgMask = 0;
@@ -325,8 +348,27 @@ function inferArm64AbiJs(u8, truncated) {
   let writtenGp = 0;
   let writtenFp = 0;
   let stackFrameBytes = 0;
+  let stackArgBytes = 0;
+  let gpSavedToStack = 0;
+  let fpSavedToStack = 0;
   let hasFrame = false;
   let hasX8Sret = false;
+  let hasSwiftSelf = false;
+  let hasSwiftError = false;
+  let hasSwiftAsync = false;
+  let variadicEvidence = 0;
+
+  const recordStackArgLoad = (baseReg, disp, width) => {
+    if (baseReg === 31 && disp >= 0) {
+      if (disp >= stackFrameBytes) {
+        const endOff = (disp - stackFrameBytes) + width;
+        if (endOff > stackArgBytes) stackArgBytes = endOff;
+      }
+    } else if (baseReg === 29 && hasFrame && disp >= 16) {
+      const endOff = (disp - 16) + width;
+      if (endOff > stackArgBytes) stackArgBytes = endOff;
+    }
+  };
 
   for (let i = 0; i < passALimit; i += 1) {
     const w = readU32LE(u8, i * 4);
@@ -338,6 +380,42 @@ function inferArm64AbiJs(u8, truncated) {
       stackFrameBytes = (stackFrameBytes + subBytes) >>> 0;
     }
 
+    const add = decodeAddImm(w);
+    if (add && add.rd < 31) {
+      if ((add.rn === 31 && stackFrameBytes > 0 && add.imm >= stackFrameBytes) ||
+          (add.rn === 29 && hasFrame && add.imm >= 16)) {
+        variadicEvidence |= 0x01;
+      }
+    }
+
+    const mem = decodeImmMem(w);
+    if (mem) {
+      if (!mem.isStore) {
+        recordStackArgLoad(mem.rn, mem.disp, mem.width);
+      } else if (mem.rn === 31 || (mem.rn === 29 && hasFrame)) {
+        if (!mem.isFloat && mem.rt < 8 && (writtenGp & (1 << mem.rt)) === 0) {
+          gpSavedToStack = (gpSavedToStack | (1 << mem.rt)) >>> 0;
+        } else if (mem.isFloat && mem.rt < 8 && (writtenFp & (1 << mem.rt)) === 0) {
+          fpSavedToStack = (fpSavedToStack | (1 << mem.rt)) >>> 0;
+        }
+      }
+    } else {
+      const ldp = decodeLdpStpStackDispJs(w);
+      if (ldp) {
+        if (ldp.isLoad) {
+          recordStackArgLoad(ldp.rn, ldp.disp, ldp.pairBytes);
+        } else if (ldp.rn === 31 || (ldp.rn === 29 && hasFrame)) {
+          if (!ldp.isFp) {
+            if (ldp.rt < 8 && (writtenGp & (1 << ldp.rt)) === 0) gpSavedToStack = (gpSavedToStack | (1 << ldp.rt)) >>> 0;
+            if (ldp.rt2 < 8 && (writtenGp & (1 << ldp.rt2)) === 0) gpSavedToStack = (gpSavedToStack | (1 << ldp.rt2)) >>> 0;
+          } else {
+            if (ldp.rt < 8 && (writtenFp & (1 << ldp.rt)) === 0) fpSavedToStack = (fpSavedToStack | (1 << ldp.rt)) >>> 0;
+            if (ldp.rt2 < 8 && (writtenFp & (1 << ldp.rt2)) === 0) fpSavedToStack = (fpSavedToStack | (1 << ldp.rt2)) >>> 0;
+          }
+        }
+      }
+    }
+
     const ru = decodeRegUsage(w);
     const liveGpRead = (ru.gpRead & (~writtenGp >>> 0)) >>> 0;
     const liveFpRead = (ru.fpRead & (~writtenFp >>> 0)) >>> 0;
@@ -346,9 +424,10 @@ function inferArm64AbiJs(u8, truncated) {
     gpArgMask = (gpArgMask | (liveGpRead & 0xFF)) >>> 0;
     fpArgMask = (fpArgMask | (liveFpRead & 0xFF)) >>> 0;
     gpPtrMask = (gpPtrMask | (liveGpBase & 0xFF)) >>> 0;
-    if ((liveGpBase & (1 << 8)) !== 0) {
-      hasX8Sret = true;
-    }
+    if ((liveGpBase & (1 << 8)) !== 0) hasX8Sret = true;
+    if ((liveGpRead & (1 << 20)) !== 0) hasSwiftSelf = true;
+    if ((liveGpRead & (1 << 21)) !== 0) hasSwiftError = true;
+    if ((liveGpRead & (1 << 22)) !== 0) hasSwiftAsync = true;
 
     writtenGp = (writtenGp | ru.gpWrite) >>> 0;
     writtenFp = (writtenFp | ru.fpWrite) >>> 0;
@@ -358,12 +437,21 @@ function inferArm64AbiJs(u8, truncated) {
     }
   }
 
+  if (popcountU32(gpSavedToStack) >= 4) variadicEvidence |= 0x02;
+  if (popcountU32(fpSavedToStack) >= 4) variadicEvidence |= 0x04;
+
   let retKind = 0;
-  for (let i = 0; i < totalInsns; i += 1) {
+  let gpRetMask = 0;
+  let fpRetMask = 0;
+  let retSiteCount = 0;
+  for (let i = 0; i < insnScanned; i += 1) {
     const w = readU32LE(u8, i * 4);
     if (!isRet(w)) continue;
+    retSiteCount += 1;
 
     let pathRetKind = 0;
+    let pathGpRet = 0;
+    let pathFpRet = 0;
     for (let step = 0; step < MAX_RET_LOOKBACK && i > step; step += 1) {
       const j = i - 1 - step;
       const pw = readU32LE(u8, j * 4);
@@ -371,32 +459,63 @@ function inferArm64AbiJs(u8, truncated) {
       if (pru.isCall || pru.isRet || pru.isBranch) {
         break;
       }
-      if (pru.retWriteKind !== 0) {
+      pathGpRet = (pathGpRet | (pru.gpWrite & 0x0F)) >>> 0;
+      pathFpRet = (pathFpRet | (pru.fpWrite & 0x0F)) >>> 0;
+      if (pathRetKind === 0 && pru.retWriteKind !== 0) {
         pathRetKind = pru.retWriteKind;
-        break;
       }
     }
+    gpRetMask = (gpRetMask | pathGpRet) >>> 0;
+    fpRetMask = (fpRetMask | pathFpRet) >>> 0;
     if (pathRetKind > retKind) {
       retKind = pathRetKind;
     }
   }
 
+  let retClass = 0;
+  if (hasX8Sret) retClass = 6;
+  else if (popcountU32(fpRetMask & 0x0F) >= 2) retClass = 4;
+  else if ((fpRetMask & 0x01) !== 0 && (retKind === 3 || retKind === 4 || (gpRetMask & 0x01) === 0)) retClass = 3;
+  else if ((gpRetMask & 0x0C) !== 0 && (gpRetMask & 0x03) !== 0) retClass = 5;
+  else if ((gpRetMask & 0x03) === 0x03) retClass = 2;
+  else if ((gpRetMask & 0x01) !== 0) retClass = 1;
+
+  const effectiveTruncated = Boolean(outerTruncated) || insnTruncated;
+  const completeness = effectiveTruncated
+    ? ABI_V2_COMPLETENESS.TRUNCATED
+    : (retSiteCount === 0 ? ABI_V2_COMPLETENESS.PARTIAL : ABI_V2_COMPLETENESS.EXACT);
   const hasThis = (gpPtrMask & 1) !== 0;
+
   return {
     valid: true,
+    abiVersion: 2,
+    magic: ABI_V2_MAGIC,
+    version: ABI_V2_VERSION,
+    size: ABI_V2_HEADER_BYTES,
     gpArgMask,
     fpArgMask,
     gpPtrMask,
+    fpRetMask,
+    gpRetMask,
     gpArgCount: popcountU32(gpArgMask),
     fpArgCount: popcountU32(fpArgMask),
     retKind,
+    retClass,
     hasFrame,
     hasThis,
     hasX8Sret,
+    hasSwiftSelf,
+    hasSwiftError,
+    hasSwiftAsync,
     stackFrameBytes,
-    insnScanned: totalInsns,
+    stackArgBytes,
+    insnScanned,
+    totalInsns: rawTotalInsns,
+    variadicEvidence,
+    completeness,
+    args: [],
     engine: 'js',
-    truncated,
+    truncated: effectiveTruncated,
     unsupportedArch: false,
   };
 }

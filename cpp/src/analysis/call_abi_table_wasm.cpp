@@ -54,7 +54,7 @@ static constexpr char kCallAbiNamePool[] =
   "stombswctombwrite";
 
 static constexpr HexCallAbiSpec kCallAbiTable[] = {
-  { 0u, 5u, HEX_CALL_RET_VOID, 0u, 0u, static_cast<uint8_t>(24u), -1 }, // _Exit
+  { 0u, 5u, HEX_CALL_RET_VOID, 1u, 0u, static_cast<uint8_t>(24u), -1 }, // _Exit
   { 5u, 6u, HEX_CALL_RET_VOID, 1u, 0u, static_cast<uint8_t>(48u), -1 }, // _ZdaPv
   { 11u, 6u, HEX_CALL_RET_VOID, 1u, 0u, static_cast<uint8_t>(48u), -1 }, // _ZdlPv
   { 17u, 5u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(32u), -1 }, // _Znam
@@ -64,10 +64,10 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 41u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(32u), -1 }, // __Znam
   { 47u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(32u), -1 }, // __Znwm
   { 53u, 13u, HEX_CALL_RET_VOID, 4u, 0u, static_cast<uint8_t>(16u), -1 }, // __assert_fail
-  { 66u, 13u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // __ctype_b_loc
-  { 79u, 19u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // __ctype_tolower_loc
-  { 98u, 19u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // __ctype_toupper_loc
-  { 117u, 16u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // __errno_location
+  { 66u, 13u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // __ctype_b_loc
+  { 79u, 19u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // __ctype_tolower_loc
+  { 98u, 19u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // __ctype_toupper_loc
+  { 117u, 16u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // __errno_location
   { 133u, 13u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(43u), 2 }, // __fprintf_chk
   { 146u, 12u, HEX_CALL_RET_X0, 4u, 0u, static_cast<uint8_t>(40u), -1 }, // __memcpy_chk
   { 158u, 13u, HEX_CALL_RET_X0, 4u, 0u, static_cast<uint8_t>(40u), -1 }, // __memmove_chk
@@ -157,7 +157,7 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 726u, 6u, HEX_CALL_RET_D0, 0u, 2u, static_cast<uint8_t>(40u), -1 }, // cimagf
   { 732u, 6u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // cimagl
   { 738u, 8u, HEX_CALL_RET_VOID, 1u, 0u, static_cast<uint8_t>(56u), -1 }, // clearerr
-  { 746u, 5u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // clock
+  { 746u, 5u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // clock
   { 751u, 4u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // clog
   { 755u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // clogf
   { 760u, 5u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // clogl
@@ -278,7 +278,7 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 1360u, 12u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(8u), -1 }, // gai_strerror
   { 1372u, 11u, HEX_CALL_RET_X0, 4u, 0u, static_cast<uint8_t>(8u), -1 }, // getaddrinfo
   { 1383u, 4u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // getc
-  { 1387u, 7u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // getchar
+  { 1387u, 7u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // getchar
   { 1394u, 8u, HEX_CALL_RET_X0, 4u, 0u, static_cast<uint8_t>(8u), -1 }, // getdelim
   { 1402u, 7u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // getegid
   { 1409u, 6u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // getenv
@@ -430,7 +430,7 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 2537u, 7u, HEX_CALL_RET_VOID, 5u, 0u, static_cast<uint8_t>(24u), -1 }, // qsort_r
   { 2544u, 10u, HEX_CALL_RET_VOID, 1u, 0u, static_cast<uint8_t>(24u), -1 }, // quick_exit
   { 2554u, 5u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // raise
-  { 2559u, 4u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // rand
+  { 2559u, 4u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // rand
   { 2563u, 4u, HEX_CALL_RET_X0, 3u, 0u, static_cast<uint8_t>(40u), -1 }, // read
   { 2567u, 7u, HEX_CALL_RET_X0, 2u, 0u, static_cast<uint8_t>(40u), -1 }, // realloc
   { 2574u, 4u, HEX_CALL_RET_X0, 4u, 0u, static_cast<uint8_t>(8u), -1 }, // recv
@@ -536,7 +536,7 @@ static constexpr HexCallAbiSpec kCallAbiTable[] = {
   { 3202u, 7u, HEX_CALL_RET_D0, 0u, 1u, static_cast<uint8_t>(8u), -1 }, // tgammaf
   { 3209u, 7u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // tgammal
   { 3216u, 4u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // time
-  { 3220u, 7u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // tmpfile
+  { 3220u, 7u, HEX_CALL_RET_X0, 0u, 0u, static_cast<uint8_t>(40u), -1 }, // tmpfile
   { 3227u, 6u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // tmpnam
   { 3233u, 7u, HEX_CALL_RET_UNKNOWN, 0u, 0u, static_cast<uint8_t>(8u), -1 }, // toascii
   { 3240u, 7u, HEX_CALL_RET_X0, 1u, 0u, static_cast<uint8_t>(40u), -1 }, // tolower

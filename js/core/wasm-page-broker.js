@@ -37,9 +37,14 @@ function makeBrokerError(code, message, extra = {}) {
  * @param {number} align
  * @returns {number}
  */
+const MAX_WASM32_ADDR = 0xffffffff;
+
 function alignUp(value, align) {
-  const mask = align - 1;
-  return ((value + mask) & ~mask) >>> 0;
+  const aligned = Math.ceil(value / align) * align;
+  if (!Number.isSafeInteger(aligned) || aligned < 0 || aligned > MAX_WASM32_ADDR) {
+    throw makeBrokerError('WASM_MEMORY_OVERFLOW', `Aligned pointer ${aligned} overflows 32-bit WASM address space`);
+  }
+  return aligned;
 }
 
 export class WasmPageBroker {
@@ -134,6 +139,10 @@ export class WasmPageBroker {
     try {
       prevPages = this._memory.grow(deltaPages);
     } catch (cause) {
+      if (this._memory.buffer.byteLength >= needed) {
+        this._generation += 1;
+        return this._memory.buffer;
+      }
       throw makeBrokerError(
         'WASM_MEMORY_GROW_FAILED',
         `WASM memory.grow(${deltaPages}) failed for ${tag}: ${cause instanceof Error ? cause.message : String(cause)}`,
@@ -141,6 +150,10 @@ export class WasmPageBroker {
       );
     }
     if (typeof prevPages === 'number' && prevPages < 0) {
+      if (this._memory.buffer.byteLength >= needed) {
+        this._generation += 1;
+        return this._memory.buffer;
+      }
       throw makeBrokerError(
         'WASM_MEMORY_GROW_FAILED',
         `WASM memory.grow(${deltaPages}) returned ${prevPages} for ${tag}`,
@@ -181,13 +194,22 @@ export class WasmPageBroker {
    * @param {number} [align]
    */
   acquire(bytes, tag = 'lease', align = 8) {
-    const size = Math.max(0, Math.ceil(Number(bytes)));
-    if (!Number.isFinite(size)) {
-      throw makeBrokerError('WASM_MEMORY_INVALID_SIZE', `Invalid lease size: ${bytes}`, { tag });
+    const rawSize = Number(bytes);
+    if (!Number.isFinite(rawSize) || rawSize < 0) {
+      throw makeBrokerError('WASM_MEMORY_INVALID_SIZE', `Invalid lease size: ${bytes}`, { tag, requestedBytes: bytes });
     }
-    const powerAlign = align >= 1 && (align & (align - 1)) === 0 ? align : 8;
-    const ptr = alignUp(this._cursor, powerAlign);
+    const size = Math.ceil(rawSize);
+    if (!Number.isInteger(align) || align < 1 || (align & (align - 1)) !== 0 || align > WASM_PAGE_BYTES) {
+      throw makeBrokerError('WASM_MEMORY_INVALID_ALIGN', `Invalid lease alignment: ${align}`, { tag });
+    }
+    const ptr = alignUp(this._cursor, align);
+    if (ptr === 0) {
+      throw makeBrokerError('WASM_MEMORY_OVERFLOW', `Lease "${tag}" resolved to null pointer 0`, { tag });
+    }
     const end = ptr + size;
+    if (!Number.isSafeInteger(end) || end > MAX_WASM32_ADDR) {
+      throw makeBrokerError('WASM_MEMORY_OVERFLOW', `Lease "${tag}" end ${end} overflows 32-bit WASM address space`, { tag, requestedBytes: size });
+    }
     this.ensureCapacity(end, tag);
     this._cursor = end;
 
@@ -218,6 +240,9 @@ export class WasmPageBroker {
       /** @returns {Uint32Array} */
       u32() {
         assertActive();
+        if ((ptr & 3) !== 0) {
+          throw makeBrokerError('WASM_MEMORY_UNALIGNED', `Lease "${tag}" ptr ${ptr} is not 4-byte aligned for u32()`, { tag });
+        }
         return new Uint32Array(broker._memory.buffer, ptr, size >>> 2);
       },
       /** @returns {DataView} */

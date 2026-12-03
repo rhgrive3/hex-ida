@@ -448,12 +448,12 @@ function instructionsBefore(ir, blockIndex, beforeRow, passIndex = null) {
     if (beforeRow == null) return list;
     const out = [];
     for (let i = 0; i < list.length; i++) {
-      if (list[i].row < beforeRow) out.push(list[i]);
+      if (list[i]?.row == null || list[i].row < beforeRow) out.push(list[i]);
     }
     return out;
   }
   return (ir.instructions || [])
-    .filter((inst) => inst.block === blockIndex && (beforeRow == null || inst.row < beforeRow))
+    .filter((inst) => inst.block === blockIndex && (beforeRow == null || inst?.row == null || inst.row < beforeRow))
     .sort((a, b) => (b.row ?? -1) - (a.row ?? -1) || (b.id ?? -1) - (a.id ?? -1));
 }
 

@@ -4,13 +4,20 @@ import { createSemanticNode, createSemanticValue } from '../../semantics/ir/node
 import { buildSemanticSsa } from '../../semantics/ssa/build.js';
 
 const JVM_I32_SHIFTS = new Set(['ishl', 'ishr', 'iushr']);
+const JVM_I64_SHIFTS = new Set(['lshl', 'lshr', 'lushr']);
 const WASM_I32_SHIFTS = new Set(['i32.shl', 'i32.shr_s', 'i32.shr_u']);
+const WASM_I64_SHIFTS = new Set(['i64.shl', 'i64.shr_s', 'i64.shr_u']);
 
-function requiresI32ShiftMask(frontendId, mnemonic) {
+function shiftMaskFor(frontendId, mnemonic) {
   const text = String(mnemonic ?? '').toLowerCase();
-  return frontendId === 'jvm' ? JVM_I32_SHIFTS.has(text)
-    : frontendId === 'wasm' ? WASM_I32_SHIFTS.has(text)
-      : false;
+  if (frontendId === 'jvm') {
+    if (JVM_I32_SHIFTS.has(text)) return { mask: 31n, countWidth: 32 };
+    if (JVM_I64_SHIFTS.has(text)) return { mask: 63n, countWidth: 32 };
+  } else if (frontendId === 'wasm') {
+    if (WASM_I32_SHIFTS.has(text)) return { mask: 31n, countWidth: 32 };
+    if (WASM_I64_SHIFTS.has(text)) return { mask: 63n, countWidth: 64 };
+  }
+  return null;
 }
 
 // JVM int shifts and Wasm i32 shifts both consume only the low 5 bits of the
@@ -20,7 +27,7 @@ function requiresI32ShiftMask(frontendId, mnemonic) {
 export function overlayManagedI32ShiftCounts(fn, lowered, options = {}) {
   if (fn?.frontendId !== 'jvm' && fn?.frontendId !== 'wasm') return lowered;
   const shiftEffects = new Map((fn.bundles ?? [])
-    .filter((bundle) => requiresI32ShiftMask(fn.frontendId, bundle?.mnemonic))
+    .filter((bundle) => shiftMaskFor(fn.frontendId, bundle?.mnemonic) !== null)
     .map((bundle) => [bundle.operationId, bundle]));
   if (!shiftEffects.size) return lowered;
 
@@ -38,18 +45,19 @@ export function overlayManagedI32ShiftCounts(fn, lowered, options = {}) {
       || !['shl', 'ashr', 'lshr'].includes(node.operator)) {
       throw new TypeError('managed-bridge-invalid-i32-shift-shape');
     }
+    const spec = shiftMaskFor(fn.frontendId, bundle?.mnemonic);
     const rhs = valueById.get(node.inputs[1]);
-    if (rhs?.machineType?.kind !== 'bitvector' || rhs.machineType.widthBits !== 32) {
+    if (rhs?.machineType?.kind !== 'bitvector' || rhs.machineType.widthBits !== spec.countWidth) {
       throw new TypeError('managed-bridge-invalid-i32-shift-count-type');
     }
     matched.add(effectId);
-    // Preserve the existing compact rendering/folding for constant counts by
-    // publishing the already-normalized constant. Dynamic counts retain an
-    // explicit canonical `and 31` node, so every consumer observes the source
-    // VM's low-5-bit rule rather than host shift behavior.
     if (rhs.metadata?.constant != null) {
+      const rawConst = rhs.metadata.constant;
+      if (typeof rawConst === 'string' && !/^[+-]?(?:0x[0-9a-f]+|\d+)$/i.test(rawConst.trim())) {
+        throw new TypeError('managed-bridge-invalid-i32-shift-count-constant');
+      }
       let normalized;
-      try { normalized = (BigInt(rhs.metadata.constant) & 31n).toString(); }
+      try { normalized = (BigInt(typeof rawConst === 'string' ? rawConst.trim() : rawConst) & spec.mask).toString(); }
       catch { throw new TypeError('managed-bridge-invalid-i32-shift-count-constant'); }
       const normalizedNodeId = `${node.id}_shift_count_normalized_const`;
       const normalizedValueId = `${normalizedNodeId}_value`;
@@ -94,7 +102,7 @@ export function overlayManagedI32ShiftCounts(fn, lowered, options = {}) {
         machineType: rhs.machineType,
         definitionNodeId: constNodeId,
         origin: node.origin,
-        metadata: { constant: '31' },
+        metadata: { constant: spec.mask.toString() },
       });
       const maskValue = createSemanticValue({
         id: maskValueId,
@@ -109,7 +117,7 @@ export function overlayManagedI32ShiftCounts(fn, lowered, options = {}) {
         kind: 'const',
         inputs: [],
         outputs: [constValueId],
-        attributes: { value: '31' },
+        attributes: { value: spec.mask.toString() },
         origin: node.origin,
         sourceEffectIds: [effectId],
         completeness: 'complete',

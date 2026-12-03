@@ -834,12 +834,14 @@ bool fold_nzcv_comparison(
 
   const uint8_t w = (fl.width == 32u) ? 32u : 64u;
   const uint32_t lhs = resolve_copy(insts, inst_count, fl.src0);
-  const uint32_t rhs = resolve_copy(insts, inst_count, fl.src1);
-  if (lhs == kNoVal || rhs == kNoVal) return false;
+  const bool fp_zero = (fl.op == OP_FP_CMP && fl.src1 == kNoVal);
+  const uint32_t rhs = fp_zero ? kNoVal : resolve_copy(insts, inst_count, fl.src1);
+  if (lhs == kNoVal || (!fp_zero && rhs == kNoVal)) return false;
 
   out->width = w;
   out->lhs = lhs;
   out->rhs = rhs;
+  if (fp_zero) out->rhs_is_zero = 1u;
 
   // Constant evaluation when both operands are known constants (integer flags).
   uint64_t ca = 0ULL;

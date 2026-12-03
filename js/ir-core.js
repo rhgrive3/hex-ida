@@ -1302,31 +1302,34 @@ function exactLegacyConstantEntry(value, active, observation, depth, memo) {
   let cutOff = false;
   let childA = null;
   let childB = null;
-  if (def.op === LEGACY_OP.CONST || def.op === LEGACY_OP.ADDR) {
+  const valueBits = Number(value.bits ?? 64);
+  const validValueBits = Number.isSafeInteger(valueBits) && valueBits > 0 && valueBits <= 128;
+  const hasArgModifier = (arg) => !!(arg && (arg.shift != null || arg.extend != null));
+  if (!validValueBits) {
+    result = null;
+  } else if (def.op === LEGACY_OP.CONST || def.op === LEGACY_OP.ADDR) {
     try { result = BigInt(def.extra?.value ?? def.extra?.target); } catch { result = null; }
-  } else if (def.op === LEGACY_OP.MOV && def.args?.length === 1) {
+  } else if (def.op === LEGACY_OP.MOV && def.args?.length === 1 && !hasArgModifier(def.args[0])) {
     childA = exactLegacyConstantEntry(def.args[0]?.value, active, observation, depth + 1, memo);
     cutOff = childA.cutOff;
     const inner = childA.result;
     if (inner != null) {
-      if (def.sub === 'trunc') result = BigInt.asUintN(Number(value.bits || 64), inner);
+      if (def.sub === 'trunc') result = BigInt.asUintN(valueBits, inner);
       else if (def.sub === 'zext') {
-        const dstBits = Number(value.bits || 64);
         const srcBits = Number(def.args[0]?.bits || def.args[0]?.value?.bits || def.extra?.srcBits || 0);
-        if (Number.isInteger(srcBits) && srcBits > 0 && srcBits <= dstBits) {
-          result = BigInt.asUintN(dstBits, BigInt.asUintN(srcBits, inner));
+        if (Number.isInteger(srcBits) && srcBits > 0 && srcBits <= valueBits) {
+          result = BigInt.asUintN(valueBits, BigInt.asUintN(srcBits, inner));
         }
       }
       else if (def.sub == null || def.sub === 'copy' || def.sub === 'bitcast') result = inner;
     }
-  } else if (def.op === LEGACY_OP.BIN && def.args?.length >= 2) {
+  } else if (def.op === LEGACY_OP.BIN && def.args?.length >= 2 && !hasArgModifier(def.args[0]) && !hasArgModifier(def.args[1])) {
     childA = exactLegacyConstantEntry(def.args[0]?.value, active, observation, depth + 1, memo);
     childB = exactLegacyConstantEntry(def.args[1]?.value, active, observation, depth + 1, memo);
     cutOff = childA.cutOff || childB.cutOff;
     const left = childA.result;
     const right = childB.result;
     if (left != null && right != null) {
-      const bits = Number(value.bits || 64);
       if (def.sub === 'add') result = left + right;
       else if (def.sub === 'sub') result = left - right;
       else if (def.sub === 'mul') result = left * right;
@@ -1334,11 +1337,11 @@ function exactLegacyConstantEntry(value, active, observation, depth, memo) {
       else if (def.sub === 'or') result = left | right;
       else if (def.sub === 'xor') result = left ^ right;
       else if (def.sub === 'shl' || def.sub === 'lshr') {
-        if (Number.isSafeInteger(bits) && bits > 0 && right >= 0n && right < BigInt(bits)) {
-          result = def.sub === 'shl' ? (left << right) : (BigInt.asUintN(bits, left) >> right);
+        if (right >= 0n && right < BigInt(valueBits)) {
+          result = def.sub === 'shl' ? (left << right) : (BigInt.asUintN(valueBits, left) >> right);
         }
       }
-      if (result != null) result = BigInt.asUintN(bits, result);
+      if (result != null) result = BigInt.asUintN(valueBits, result);
     }
   }
   active.delete(value.id);
@@ -1376,10 +1379,12 @@ export function propagateExactLegacyConstants(projected, history = null) {
   for (const value of projected.values ?? []) {
     if (value.const != null) continue;
     const observation = { inputs:[], seen:new WeakSet(), unavailable:observer.records.length >= 1024 };
+    const valueBits = Number(value.bits ?? 64);
+    if (!Number.isSafeInteger(valueBits) || valueBits <= 0 || valueBits > 128) continue;
     const constant = exactLegacyConstant(value, new Set(), observation, 0, memo);
     if (constant != null) {
       const beforeConstant = value.const;
-      value.const = BigInt.asUintN(Number(value.bits || 64), constant);
+      value.const = BigInt.asUintN(valueBits, constant);
       if (history && !history.unavailable) {
         if (history.writes.length >= 4096) history.unavailable = true;
         else history.writes.push(Object.freeze({ object:value, key:'const', before:beforeConstant, after:value.const }));

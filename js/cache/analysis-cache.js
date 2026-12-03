@@ -190,13 +190,19 @@ export class AnalysisCache {
       if (this.memory.get(key) === observed) this.memory.delete(key);
       return;
     }
-    const fingerprint = (record) => JSON.stringify([
-      record?.schemaVersion ?? null,
-      record?.analysisIdentity ?? null,
-      record?.binaryHash ?? null,
-      record?.canonicalArtifactId ?? null,
-      record?.updatedAt ?? null,
-    ]);
+    const fingerprint = (record) => {
+      try {
+        return JSON.stringify([
+          record?.schemaVersion ?? null,
+          record?.analysisIdentity ?? null,
+          record?.binaryHash ?? null,
+          record?.canonicalArtifactId ?? null,
+          record?.updatedAt ?? null,
+        ], (_k, v) => (typeof v === 'bigint' ? `bigint:${v.toString()}` : v));
+      } catch {
+        return '';
+      }
+    };
     const expected = fingerprint(observed);
     try {
       const db = await this.#db();
@@ -219,7 +225,8 @@ export class AnalysisCache {
     const binaryHash = canonicalBinaryHash(hash, { required:true });
     const artifactId = canonicalArtifactId(options);
     const clean = {};
-    for (const [key, value] of Object.entries(data)) if (ALLOWED_FIELDS.has(key)) clean[key] = value;
+    const src = data && typeof data === 'object' ? data : {};
+    for (const [key, value] of Object.entries(src)) if (ALLOWED_FIELDS.has(key)) clean[key] = value;
     const snapshot = structuredCloneSafe(clean);
     const record = {
       key:this.key(binaryHash, { artifactId }),

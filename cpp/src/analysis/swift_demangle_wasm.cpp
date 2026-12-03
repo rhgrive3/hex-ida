@@ -1059,6 +1059,9 @@ extern "C" int32_t hex_demangle_swift_impl(
   if (in_len > hex_swift_demangle_detail::kMaxSwiftInputLen) {
     return HEX_ERR_RESOURCE_LIMIT;
   }
+  for (uint32_t i = 0u; i < in_len; ++i) {
+    if (in_ptr[i] == 0u) return HEX_ERR_INVALID_ARG;
+  }
 
   hex_swift_demangle_detail::reset_arena();
 

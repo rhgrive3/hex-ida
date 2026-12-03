@@ -9,6 +9,7 @@ function normalize(path) {
   let pathname = queryIndex >= 0 ? value.slice(0, queryIndex) : value;
   if (!pathname.startsWith('/')) pathname = '/' + pathname;
   pathname = pathname.replace(/\/{2,}/g, '/');
+  if (pathname.length > 1 && pathname.endsWith('/')) pathname = pathname.slice(0, -1);
   return pathname + search;
 }
 
@@ -49,7 +50,7 @@ export function matchRoute(routes, rawPath) {
     if (!hit) continue;
     const params = {};
     let valid = true;
-    matcher.names.forEach((name, index) => { const value = decodeSegment(hit[index + 1]); if (value == null) valid = false; else params[name] = value; });
+    matcher.names.forEach((name, index) => { const raw = hit[index + 1]; if (raw === undefined) { params[name] = undefined; return; } const value = decodeSegment(raw); if (value == null) valid = false; else params[name] = value; });
     if (!valid) continue;
     return { route, params, path };
   }
@@ -113,12 +114,27 @@ export class ProductRouter {
     this.routeController = null;
     this._stack = new Map();
     this._pendingPath = null;
+    this._pendingHistoryDelta = 0;
     const syncExternalHash = (path) => {
-      if (!this.current || this.current.fullPath === path) return;
-      this.depth += 1;
-      this.maxDepth = this.depth;
-      for (const d of [...this._stack.keys()]) {
-        if (d > this.depth) this._stack.delete(d);
+      if (!this.current || this.current.fullPath === path) {
+        this._pendingHistoryDelta = 0;
+        return;
+      }
+      const delta = this._pendingHistoryDelta;
+      this._pendingHistoryDelta = 0;
+      if (delta !== 0) {
+        this.depth = Math.max(0, this.depth + delta);
+        if (this.depth > this.maxDepth) this.maxDepth = this.depth;
+      } else if (this.depth > 0 && this._stack.get(this.depth - 1)?.path === path) {
+        this.depth -= 1;
+      } else if (this.depth < this.maxDepth && this._stack.get(this.depth + 1)?.path === path) {
+        this.depth += 1;
+      } else {
+        this.depth += 1;
+        this.maxDepth = this.depth;
+        for (const d of [...this._stack.keys()]) {
+          if (d > this.depth) this._stack.delete(d);
+        }
       }
       try {
         history.replaceState({ hexUi: true, key: ++this.serial, depth: this.depth, viewState: null }, '', routeHistoryUrl(path, window.location));
@@ -129,6 +145,7 @@ export class ProductRouter {
       const raw = history.state;
       const state = ownedState(raw) ? raw : null;
       if (state) {
+        this._pendingHistoryDelta = 0;
         this.depth = state.depth;
         if (this.depth > this.maxDepth) this.maxDepth = this.depth;
       } else {
@@ -139,8 +156,22 @@ export class ProductRouter {
     this.onHash = () => {
       const path = this.locationPath();
       if (this.current?.fullPath === path) return;
+      const prevDepth = this.depth;
+      const prevMaxDepth = this.maxDepth;
+      const prevStack = new Map(this._stack);
+      const prevPath = this.current?.fullPath ?? null;
+      const generationBefore = this.renderGeneration;
       if (!ownedState(history.state)) syncExternalHash(path);
-      this._render(path, { historyNavigation: true, hashNavigation: true });
+      const rendered = this._render(path, { historyNavigation: true, hashNavigation: true });
+      if (!rendered && (this.renderGeneration === generationBefore || this.renderGeneration === generationBefore + 1)) {
+        this.depth = prevDepth;
+        this.maxDepth = prevMaxDepth;
+        this._stack = prevStack;
+        if (prevPath) {
+          try { history.replaceState({ hexUi: true, key: ++this.serial, depth: prevDepth, viewState: null }, '', routeHistoryUrl(prevPath, window.location)); }
+          catch { /* ignore */ }
+        }
+      }
     };
   }
 
@@ -265,8 +296,8 @@ export class ProductRouter {
     return true;
   }
 
-  back() { if (!this.canBack()) return false; this.capture(); history.back(); return true; }
-  forward() { if (!this.canForward()) return false; this.capture(); history.forward(); return true; }
+  back() { if (!this.canBack()) return false; this.capture(); this._pendingHistoryDelta = -1; history.back(); return true; }
+  forward() { if (!this.canForward()) return false; this.capture(); this._pendingHistoryDelta = 1; history.forward(); return true; }
   canBack() { return this.depth > 0; }
   canForward() { return this.depth < this.maxDepth; }
 

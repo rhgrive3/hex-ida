@@ -665,13 +665,70 @@ function earlierLocalStateSource(ctx, node, variableKey) {
   return { kind: 'none' };
 }
 
+function blockSuccessorsForCycle(ctx, blockId) {
+  const out = [];
+  const add = (id) => {
+    if (id != null && ctx.blocks.has(String(id))) out.push(String(id));
+  };
+  const block = ctx.blocks.get(blockId);
+  if (block) {
+    if (Array.isArray(block.successors)) {
+      for (const s of block.successors) add(typeof s === 'object' && s !== null ? (s.to ?? s.target ?? s.blockId) : s);
+    }
+    if (Array.isArray(block.succ)) {
+      for (const s of block.succ) add(typeof s === 'object' && s !== null ? (s.to ?? s.target ?? s.blockId) : s);
+    }
+    for (const nid of block.nodeIds ?? []) {
+      const n = ctx.nodes.get(String(nid));
+      if (!n) continue;
+      if (Array.isArray(n.targets)) {
+        for (const t of n.targets) add(typeof t === 'object' && t !== null ? (t.to ?? t.target ?? t.blockId) : t);
+      }
+      if (n.targetBlockId != null) add(n.targetBlockId);
+      if (n.fallthroughBlockId != null) add(n.fallthroughBlockId);
+      if (n.trueTarget != null) add(n.trueTarget);
+      if (n.falseTarget != null) add(n.falseTarget);
+    }
+  }
+  const cfgBlocks = ctx.ir?.cfg?.blocks;
+  if (Array.isArray(cfgBlocks)) {
+    const cb = cfgBlocks.find((b) => String(b?.id) === blockId);
+    if (cb && Array.isArray(cb.successors)) {
+      for (const s of cb.successors) add(typeof s === 'object' && s !== null ? (s.to ?? s.target ?? s.blockId) : s);
+    }
+  }
+  return out;
+}
+
+function blockCanReachSelf(ctx, startBlockId) {
+  const seen = new Set();
+  const work = [startBlockId];
+  while (work.length) {
+    const b = work.pop();
+    for (const s of blockSuccessorsForCycle(ctx, b)) {
+      if (s === startBlockId) return true;
+      if (!seen.has(s)) {
+        seen.add(s);
+        work.push(s);
+      }
+    }
+  }
+  return false;
+}
+
 function hasPotentialEarlierNonlocalMutation(ctx, node, variableKey) {
   const current = ctx.nodePosition.get(String(node.id));
+  let selfCyclic = null;
   for (const candidate of ctx.nodes.values()) {
     if (!stateBarrierMatches(candidate, variableKey)) continue;
     const position = ctx.nodePosition.get(String(candidate.id));
-    if (current && position && position.blockId === current.blockId && position.index >= current.index) continue;
-    if (current && position && position.blockId === current.blockId) continue;
+    if (current && position && position.blockId === current.blockId) {
+      if (position.index >= current.index) {
+        if (selfCyclic === null) selfCyclic = blockCanReachSelf(ctx, current.blockId);
+        if (selfCyclic) return true;
+      }
+      continue;
+    }
     return true;
   }
   return false;
@@ -851,6 +908,9 @@ function operationMetadata(node) {
 }
 
 function deriveAddWithCarry(ctx, value, node, expectedAddressSpace, state) {
+  if (!Array.isArray(node.outputs) || node.outputs.length === 0 || String(node.outputs[0]) !== String(value.id)) {
+    return unknown('canonical-address-add-with-carry-nonprimary-output');
+  }
   if (!Array.isArray(node.inputs) || node.inputs.length < 3) return unknown('canonical-address-add-with-carry-arity');
   const metadata = operationMetadata(node);
   const subtract = metadata.subtract === true;

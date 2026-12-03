@@ -26,8 +26,14 @@ function clipNote(val) {
 }
 
 function safeBigInt(val) {
-  if (val == null) return null;
-  try { return BigInt(val); } catch { return null; }
+  if (typeof val === 'bigint') return val;
+  if (typeof val === 'number') return Number.isSafeInteger(val) ? BigInt(val) : null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    try { return BigInt(trimmed); } catch { return null; }
+  }
+  return null;
 }
 
 /**
@@ -426,6 +432,7 @@ export function dispatchOmniboxItem(item, ctx) {
         assistant.ask(item.query);
         return true;
       }
+      if (typeof router?.navigate !== 'function') return false;
       router.navigate('/investigate?q=' + encodeURIComponent(item.query));
       return true;
     }
@@ -438,9 +445,11 @@ export function dispatchOmniboxItem(item, ctx) {
       }
       return true;
     case 'search-strings':
+      if (typeof router?.navigate !== 'function') return false;
       router.navigate('/explorer/strings?q=' + encodeURIComponent(item.query));
       return true;
     case 'search-all': {
+      if (typeof router?.navigate !== 'function') return false;
       const scope = item.preferScope || 'functions';
       router.navigate('/explorer/' + scope + '?q=' + encodeURIComponent(item.query));
       return true;
@@ -448,22 +457,23 @@ export function dispatchOmniboxItem(item, ctx) {
     case 'no-results-next':
       if (typeof ctx.showNoResultsNextActions === 'function') {
         ctx.showNoResultsNextActions(item.query);
-      } else {
-        router.navigate('/investigate?q=' + encodeURIComponent(item.query));
+        return true;
       }
+      if (typeof router?.navigate !== 'function') return false;
+      router.navigate('/investigate?q=' + encodeURIComponent(item.query));
       return true;
     case 'address': {
       const addr = safeBigInt(item.addr);
       if (addr == null) return false;
-      if (app.goToAddress?.(addr, { announce: true })) {
-        router.navigate('/code/' + addr.toString());
+      if (app?.goToAddress?.(addr, { announce: true })) {
+        router?.navigate?.('/code/' + addr.toString());
         return true;
       }
       return false;
     }
     case 'recent': {
       const addr = safeBigInt(item.addr);
-      if (addr == null) return false;
+      if (addr == null || typeof router?.navigate !== 'function') return false;
       router.navigate('/code/' + addr.toString());
       return true;
     }
@@ -477,12 +487,13 @@ export function dispatchOmniboxItem(item, ctx) {
     case 'external': {
       const addr = safeBigInt(item.addr);
       if (addr == null) {
+        if (typeof router?.navigate !== 'function') return false;
         router.navigate('/explorer/external?q=' + encodeURIComponent(item.title || item.query || ''));
         return true;
       }
       if (ctx.toCode) {
-        if (app.goToAddress?.(addr, { announce: true })) {
-          router.navigate('/code/' + addr.toString());
+        if (app?.goToAddress?.(addr, { announce: true })) {
+          router?.navigate?.('/code/' + addr.toString());
           return true;
         }
         return false;

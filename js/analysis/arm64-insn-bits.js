@@ -330,6 +330,7 @@ export function decodeSubSpImm(w) {
 export function classifyInsn(w) {
   w = w >>> 0;
   if (isHwCrypto(w)) return INSN_CLASS.CRYPTO_SYS;
+  if (((w & 0xFFE0001F) >>> 0) === 0xD4000001) return INSN_CLASS.CRYPTO_SYS;
   if (((w & 0xFC000000) >>> 0) === 0x94000000) return INSN_CLASS.CALL_DIR;
   if (((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000 || isPauthBlr(w)) {
     return INSN_CLASS.CALL_IND;
@@ -369,6 +370,13 @@ export function classifyInsn(w) {
     if (scale > 4) return INSN_CLASS.OTHER;
     return (opc & 1) === 0 ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
   }
+  if (isLdaprInsn(w) || isLdraaLdrabInsn(w)) return INSN_CLASS.LOAD;
+  if (isLdapurStlurInsn(w)) {
+    return (((w >>> 22) & 3) === 0) ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
+  }
+  if (isNeonStructLdst(w)) {
+    return (((w >>> 22) & 1) !== 0) ? INSN_CLASS.LOAD : INSN_CLASS.STORE;
+  }
   if (((w & 0x3A000000) >>> 0) === 0x28000000) {
     const opc = (w >>> 30) & 3;
     const isFp = ((w >>> 26) & 1) !== 0;
@@ -387,7 +395,8 @@ export function classifyInsn(w) {
     return INSN_CLASS.MULDIV;
   }
   if (((w & 0x1F800000) >>> 0) === 0x11000000 ||
-      ((w & 0x1F000000) >>> 0) === 0x0B000000) {
+      ((w & 0x1F000000) >>> 0) === 0x0B000000 ||
+      ((w & 0x1FE0FC00) >>> 0) === 0x1A000000) {
     return INSN_CLASS.ARITH;
   }
   if (((w & 0x1F000000) >>> 0) === 0x0A000000) {
@@ -404,7 +413,8 @@ export function classifyInsn(w) {
     return INSN_CLASS.BITWISE;
   }
   if (((w & 0x1F800000) >>> 0) === 0x13000000 ||
-      ((w & 0x7FE0F000) >>> 0) === 0x1AC02000) {
+      ((w & 0x7FE0F000) >>> 0) === 0x1AC02000 ||
+      (((w & 0x7FA00000) >>> 0) === 0x13800000 && ((w >>> 31) & 1) === ((w >>> 22) & 1))) {
     return INSN_CLASS.BITWISE;
   }
   return INSN_CLASS.OTHER;

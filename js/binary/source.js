@@ -140,7 +140,8 @@ export class BlobByteSource extends ByteSource {
     const range = this.validateRange(offset, length);
     throwIfAborted(options.signal);
     const start = safeNumber(range.offset, 'Blob read offset');
-    const bytes = new Uint8Array(await this.blob.slice(start, start + range.length).arrayBuffer());
+    const end = safeNumber(range.offset + BigInt(range.length), 'Blob read end offset');
+    const bytes = new Uint8Array(await this.blob.slice(start, end).arrayBuffer());
     throwIfAborted(options.signal);
     return bytes;
   }

@@ -254,6 +254,9 @@ export function hexsigMatchBatch(
         minConfidence >>> 0,
         outPtr,
       ) >>> 0;
+      if (n > 0 && done === 0) {
+        return noteFallback('not_mounted');
+      }
 
       const outDv = new DataView(ex.memory.buffer, outPtr, n * SIZEOF_MATCH_RESULT);
       for (let i = 0; i < done; i++) {
@@ -489,12 +492,13 @@ export function hexsigScoreStructBatch(fnHist16, fnN, cands, minMarginX1000 = 12
         cDv.setUint32(base + 0x54, 0, true);
       }
 
+      const safeMinMargin = Math.max(0, Number.isFinite(Number(minMarginX1000)) ? Math.trunc(Number(minMarginX1000)) : 0) >>> 0;
       const done = ex.hex_hexsig_score_struct_batch(
         histPtr,
         (fnN || 0) >>> 0,
         candsPtr,
         n,
-        (minMarginX1000 || 0) >>> 0,
+        safeMinMargin,
         scoresPtr,
         groupPtr,
       ) >>> 0;
@@ -543,7 +547,8 @@ export function hexsigScoreStructBatch(fnHist16, fnN, cands, minMarginX1000 = 12
   let marginX1000 = 0;
   if (bestIdx !== 0xffffffff) {
     marginX1000 = passCount > 1 && bestScore >= secondScore ? (bestScore - secondScore) : bestScore;
-    status = (passCount > 1 && marginX1000 < (minMarginX1000 || 0))
+    const safeMinMarginFinal = Math.max(0, Number.isFinite(Number(minMarginX1000)) ? Math.trunc(Number(minMarginX1000)) : 0) >>> 0;
+    status = (passCount > 1 && marginX1000 < safeMinMarginFinal)
       ? HEX_STRUCT_GROUP_AMBIGUOUS
       : HEX_STRUCT_GROUP_PASS;
   }

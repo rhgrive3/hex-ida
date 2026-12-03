@@ -263,7 +263,8 @@ export function frameSlotRefMatchesWasm(code, base, off, opts = null) {
       return null;
     }
     if (bytes.length > 0) new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
-    const hit = ex.hex_frame_slot_ref_matches(ptr, bytes.length >>> 0, base === 'x29' ? 1 : 0, BigInt(Math.trunc(off))) >>> 0;
+    const offBig = typeof off === 'bigint' ? off : BigInt(Math.trunc(off));
+    const hit = ex.hex_frame_slot_ref_matches(ptr, bytes.length >>> 0, base === 'x29' ? 1 : 0, offBig) >>> 0;
     recordWasmCall('ida_frame');
     return hit !== 0;
   } catch {

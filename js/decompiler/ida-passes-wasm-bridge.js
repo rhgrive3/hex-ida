@@ -503,7 +503,7 @@ export function maskWasm(text, opts = null) {
     const litCount = metaDv.getUint32(4, true);
     const cmtOff = metaDv.getUint32(8, true);
     const cmtLen = metaDv.getUint32(12, true);
-    const code = textDecoder.decode(mem.subarray(outCodePtr, outCodePtr + codeLen));
+    const code = textDecoder.decode(mem.subarray(outCodePtr, outCodePtr + codeLen)).trim();
     const lits = new Array(litCount);
     const litsDv = new DataView(buf, outLitsPtr, litCount * 8);
     for (let i = 0; i < litCount; i++) {
@@ -680,6 +680,12 @@ export function simplifyStatementWasm(code, ctx, opts = null) {
     mem.set(cb, codePtr);
     const vdv = new DataView(buf, varsPtr, Math.max(entries.length * 8, 8));
     let off = 0;
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].kb.length > 0xFFFF) {
+        recordFallback('ida_passes:var_name_len');
+        return null;
+      }
+    }
     for (let i = 0; i < entries.length; i++) {
       const { kb, ii, isFloat } = entries[i];
       if (kb.length > 0) mem.set(kb, namesPtr + off);

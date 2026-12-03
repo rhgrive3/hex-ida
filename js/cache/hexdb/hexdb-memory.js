@@ -138,7 +138,8 @@ export class HexDbMemoryBackend {
   }
 
   _compositeKey(shard, key) {
-    return `${shard}\u0000${key}`;
+    const s = String(shard);
+    return `${s.length}:${s}\u0000${key}`;
   }
 
   _touchLru(shard, key, bytes) {
@@ -342,7 +343,7 @@ export class HexDbMemoryBackend {
   }
 
   async stats() {
-    const shards = {};
+    const shards = Object.create(null);
     let entryCount = 0;
     for (const [name, map] of this._shards) {
       let bytes = 0;

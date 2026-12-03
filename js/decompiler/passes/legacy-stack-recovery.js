@@ -53,20 +53,37 @@ export function exactLegacySameBlockStackStore(load, ir) {
     return { base, start: off, end: off + BigInt(sz) };
   };
   const targetRange = parseStackRange(load.loc);
-  for (const inst of block.insts || []) {
-    if (inst === store || inst === load || inst?.row == null) continue;
-    if (Number(inst.row) <= Number(store.row) || Number(inst.row) >= Number(load.row)) continue;
-    if (inst.op === 'call' || inst.op === 'clobber' || inst.op === 'unknown') return null;
+  const insts = block.insts || [];
+  const storeIdx = insts.indexOf(store);
+  const loadIdx = insts.indexOf(load);
+  const isBarrierInst = (inst) => {
+    if (!inst) return false;
+    if (inst.op === 'call' || inst.op === 'clobber' || inst.op === 'unknown') return true;
     if (inst.op === 'store') {
-      if (!inst.loc?.key || inst.loc?.kind === 'unknown') return null;
-      if (inst.loc.key === load.loc.key) return null;
-      if (inst.loc.kind === 'stack') {
-        const instRange = parseStackRange(inst.loc);
-        if (!targetRange || !instRange) return null;
-        if (instRange.base !== targetRange.base) return null;
-        if (instRange.start < targetRange.end && instRange.end > targetRange.start) return null;
-      }
+      if (!inst.loc?.key || inst.loc?.kind === 'unknown') return true;
+      if (inst.loc.key === load.loc.key) return true;
+      if (inst.loc.kind !== 'stack') return true;
+      const instRange = parseStackRange(inst.loc);
+      if (!targetRange || !instRange) return true;
+      if (instRange.base !== targetRange.base) return true;
+      if (instRange.start < targetRange.end && instRange.end > targetRange.start) return true;
     }
+    return false;
+  };
+  for (let i = 0; i < insts.length; i += 1) {
+    const inst = insts[i];
+    if (inst === store || inst === load) continue;
+    if (inst?.row == null) {
+      if (isBarrierInst(inst)) return null;
+      continue;
+    }
+    const r = Number(inst.row);
+    const sr = Number(store.row);
+    const lr = Number(load.row);
+    if (r < sr || r > lr) continue;
+    if (r === sr && storeIdx >= 0 && i < storeIdx) continue;
+    if (r === lr && loadIdx >= 0 && i > loadIdx) continue;
+    if (isBarrierInst(inst)) return null;
   }
   return store;
 }

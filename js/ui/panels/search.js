@@ -302,27 +302,38 @@ export function createSearchPager(queries, snapshot, query) {
   let offset = 0;
   let done = false;
   let completeness = 'complete';
+  let queue = Promise.resolve();
+  const runNext = async (options = {}) => {
+    if (done) return { value:[], completeness, done:true };
+    const currentOffset = offset;
+    const response = await queries.search(snapshot, query, { offset:currentOffset, limit:SEARCH_PAGE_LIMIT }, options);
+    const value = Array.isArray(response?.value) ? response.value : [];
+    if (response?.completeness === 'unsupported') {
+      completeness = 'unsupported';
+      done = true;
+      return { value, completeness, done };
+    }
+    if (!Array.isArray(response?.value) || response?.completeness !== 'complete') completeness = 'partial';
+    const page = response?.page;
+    if (!page || !Object.hasOwn(page, 'next')) {
+      completeness = 'partial'; done = true;
+    } else if (page.next === null) {
+      done = true;
+    } else {
+      const expectedNext = currentOffset + value.length;
+      if (!Number.isSafeInteger(page.next) || page.next <= currentOffset || page.next !== expectedNext) {
+        completeness = 'partial'; done = true;
+      } else offset = page.next;
+    }
+    return { value, completeness, done };
+  };
   return {
     get hasMore() { return !done; },
     get completeness() { return completeness; },
-    async next(options = {}) {
-      if (done) return { value:[], completeness, done:true };
-      const currentOffset = offset;
-      const response = await queries.search(snapshot, query, { offset:currentOffset, limit:SEARCH_PAGE_LIMIT }, options);
-      const value = Array.isArray(response?.value) ? response.value : [];
-      if (!Array.isArray(response?.value) || response?.completeness !== 'complete') completeness = 'partial';
-      const page = response?.page;
-      if (!page || !Object.hasOwn(page, 'next')) {
-        completeness = 'partial'; done = true;
-      } else if (page.next === null) {
-        done = true;
-      } else {
-        const expectedNext = currentOffset + value.length;
-        if (!Number.isSafeInteger(page.next) || page.next <= currentOffset || page.next !== expectedNext) {
-          completeness = 'partial'; done = true;
-        } else offset = page.next;
-      }
-      return { value, completeness, done };
+    next(options = {}) {
+      const task = queue.then(() => runNext(options));
+      queue = task.catch(() => {});
+      return task;
     },
   };
 }
@@ -509,6 +520,10 @@ export function showSearch(app) {
     });
   };
   const updateStatus = (items, pager) => {
+    if (pager.completeness === 'unsupported') {
+      status.textContent = pick('この領域または形式では検索に対応していません', 'Search is not supported for this region or format');
+      return;
+    }
     status.textContent=!items.length?t('search.none',{region:region?.name || ''}):t('search.count',{n:items.length})+(pager.completeness!=='complete'?t('search.capped',{n:items.length}):'');
   };
   function renderUnified(searchResult) {

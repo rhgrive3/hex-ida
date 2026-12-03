@@ -1348,7 +1348,8 @@ export class App {
           ? Math.max(1,Math.min(remaining,Number((BigInt(remaining)*size+remainingBytes-1n)/remainingBytes))) : 0;
         if(share<=0){reasons.push(`function-global-budget:${r.id}`);results.push({regionId:r.id,complete:false,skipped:true});remainingBytes-=size;continue;}
         try{
-          const res=await this.backend.guessFunctions(r.id,share,progressFn&&((p)=>progressFn({phase:'functions',done:i+(p.all?Math.min(1,p.done/p.all):0),all:targets.length,region:r.id})));
+          let regionProgress=0;
+          const res=await this.backend.guessFunctions(r.id,share,progressFn&&((p)=>{const ratio=Number.isFinite(p?.done)&&Number.isFinite(p?.all)&&p.all>0?Math.max(0,Math.min(1,p.done/p.all)):0;regionProgress=Math.max(regionProgress,ratio);progressFn({phase:'functions',done:i+regionProgress,all:targets.length,region:r.id});}));
           if(epoch!==this.backend.gen)return null;
           if(res?.starts?.length){sym.addFunctions(res.starts,{source:'heuristic',confidence:0.55,confirmed:false});sym.guessed=true;remaining=Math.max(0,remaining-res.starts.length);}
           const complete=res?.discoveryComplete===true || res?.completeness?.complete===true || res?.complete===true;
@@ -1394,7 +1395,8 @@ export class App {
         const r=regions[i], size=BigInt(r.size);
         if(epoch!==this.backend.gen)return null;
         try{
-          const scan=await this.backend.scanProgram(r.id,progressFn&&((p)=>progressFn({phase:'scan',done:i+(p.all?Math.min(1,p.done/p.all):0),all:regions.length,region:r.id})),{
+          let regionProgress=0;
+          const scan=await this.backend.scanProgram(r.id,progressFn&&((p)=>{const ratio=Number.isFinite(p?.done)&&Number.isFinite(p?.all)&&p.all>0?Math.max(0,Math.min(1,p.done/p.all)):0;regionProgress=Math.max(regionProgress,ratio);progressFn({phase:'scan',done:i+regionProgress,all:regions.length,region:r.id});}),{
             architecture:this.store.get('architecture') || this.currentSlice?.()?.capability?.architecture || 'unknown',
             callLimit:share(calls,size,remainingBytes),refLimit:share(refs,size,remainingBytes),kindLimit:share(kinds,size,remainingBytes),
           });
@@ -1980,8 +1982,10 @@ export class App {
       const st = String(stages[id]?.status || 'idle');
       let part = 0;
       if (st === 'running') {
-        const done = Number(stages[id]?.completed || 0);
-        const total = Number(stages[id]?.total || 0);
+        const rawDone = Number(stages[id]?.completed);
+        const done = Number.isFinite(rawDone) ? Math.max(0, rawDone) : 0;
+        const rawTotal = Number(stages[id]?.total);
+        const total = Number.isFinite(rawTotal) ? rawTotal : 0;
         part = total > 0 ? Math.max(0.05, Math.min(0.95, done / total)) : 0.05;
       } else if (st !== 'idle') {
         part = 1;
@@ -1989,7 +1993,8 @@ export class App {
       sum += part;
       return { id, label, status: st };
     });
-    return { items, fraction: Math.max(0, Math.min(1, sum / order.length)) };
+    const rawFraction = sum / order.length;
+    return { items, fraction: Number.isFinite(rawFraction) ? Math.max(0, Math.min(1, rawFraction)) : 0 };
   }
 
   _renderAutoHudSteps(items) {
@@ -2079,7 +2084,9 @@ export class App {
       this.dom.stAutoCancel.setAttribute('aria-label', pick('バックグラウンド解析を停止', 'Stop background analysis'));
     }
     const view = this._autoAnalysisStageView(state);
-    const fraction = Math.max(this._autoHudMaxFraction || 0, model.done ? 1 : view.fraction);
+    const prevMax = Number.isFinite(this._autoHudMaxFraction) ? Math.max(0, Math.min(1, this._autoHudMaxFraction)) : 0;
+    const nextFrac = Number.isFinite(view.fraction) ? Math.max(0, Math.min(1, view.fraction)) : 0;
+    const fraction = Math.max(prevMax, model.done ? 1 : nextFrac);
     this._autoHudMaxFraction = fraction;
     if (this.dom.stAutoFill?.style) {
       this.dom.stAutoFill.style.width = `${Math.round(fraction * 100)}%`;
@@ -3367,7 +3374,8 @@ export class App {
     if (!file || this._lifecycleController?.signal?.aborted) return;
     void this.flushDeltaSave();
     void this.persistAnalysisSession();
-    if (file.size === 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText')); return; }
+    const fileSize = Number(file.size);
+    if (!Number.isFinite(fileSize) || fileSize <= 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText')); return; }
     const sampleOpen = !!(opts && opts.sample);
     const restoredOpen = !!(opts && opts.restored);
     this.workspace?.autosave({ immediate: true });

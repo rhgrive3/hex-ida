@@ -186,7 +186,7 @@ function decodeX86_64Insn(code, codeLen, pos) {
   let needModrm = false;
   let immSize = 0;
   let checkGrp3Imm = false;
-  const immZ = d.has66 ? 2 : 4;
+  const immZ = (!d.rexW && d.has66) ? 2 : 4;
   const immV = d.rexW ? 8 : (d.has66 ? 2 : 4);
 
   // 3. VEX 2-byte (0xC5) / 3-byte (0xC4)

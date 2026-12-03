@@ -34,7 +34,7 @@ export function chargeScopedWorkerCost(work, value, { allowStopped = false } = {
     }
   }
   for (const [key, used] of entries) work.charge(key, used, { allowStopped });
-  work.checkpoint();
+  if (!allowStopped) work.checkpoint();
 }
 
 /** Preserve typed stops across a structured-clone boundary without parsing
@@ -64,6 +64,5 @@ export function throwIfScopedWorkerStopped(work, value, binding) {
   }
   const status = exactEnum(stop.status, ['budget-exhausted', 'timeout', 'cancelled'], 'scoped-worker-stop-status');
   chargeScopedWorkerCost(work, stop.cost, { allowStopped: true });
-  work.checkpoint();
   throw new AnalysisWorkStopped(status, `scoped-worker-${status}`, work.cost());
 }

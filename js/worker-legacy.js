@@ -89,9 +89,10 @@ self.onmessage = async (e) => {
     currentEpoch = msg.epoch;
   }
   const reqKey = msg.id != null ? requestKey(msg.epoch, msg.id) : null;
+  if (reqKey != null) activeRequests.set(reqKey, { id: msg.id, epoch: msg.epoch });
   const run = async () => {
     if (msg.epoch !== currentEpoch) throw new Error('Stale analysis request.');
-    if (reqKey != null) activeRequests.set(reqKey, { id: msg.id, epoch: msg.epoch });
+    if (cancelled(msg.id, msg.epoch)) return { cancelled: true };
     return handle(msg);
   };
   try {

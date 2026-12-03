@@ -59,37 +59,59 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
   return attachQueryStatus(rows, result);
 }
 
+function toBigAddr(value) {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    try { return BigInt(trimmed); } catch { return null; }
+  }
+  return null;
+}
+
+function isAddrList(value) {
+  return Array.isArray(value) || ArrayBuffer.isView(value);
+}
+
 function getFunctionSearchIndex(symbols) {
   const gen = symbols.gen ?? 0;
   const cached = functionSearchCache.get(symbols);
   if (cached && cached.gen === gen) return cached.entries;
 
-  const funcs = symbols.funcs;
+  const funcs = isAddrList(symbols.funcs) ? symbols.funcs : [];
   const n = funcs.length;
-  const addrs = symbols.addrs || [];
-  const symNames = symbols.names || [];
+  const addrs = isAddrList(symbols.addrs) ? symbols.addrs : [];
+  const symNames = Array.isArray(symbols.names) ? symbols.names : [];
   const m = addrs.length;
   const renames = symbols.renames instanceof Map ? symbols.renames : null;
   const hasRenames = Boolean(renames && renames.size > 0);
   const hasFnEnd = typeof symbols._functionEnd === 'function';
-  const funcEnds = symbols.funcEnds || null;
+  const funcEnds = isAddrList(symbols.funcEnds) ? symbols.funcEnds : null;
 
-  const entries = new Array(n);
+  const entries = [];
   let symIdx = 0;
   for (let i = 0; i < n; i++) {
-    const addr = typeof funcs[i] === 'bigint' ? funcs[i] : BigInt(funcs[i]);
+    const addr = toBigAddr(funcs[i]);
+    if (addr == null) continue;
     const hexLower = addr.toString(16);
     let name = hasRenames ? (renames.get(addr.toString()) || null) : null;
-    while (symIdx < m && addrs[symIdx] < addr) symIdx++;
-    if (!name && symIdx < m && addrs[symIdx] === addr) {
-      name = symNames[symIdx] || null;
+    while (symIdx < m) {
+      const symAddr = toBigAddr(addrs[symIdx]);
+      if (symAddr == null || symAddr < addr) { symIdx++; continue; }
+      break;
+    }
+    if (!name && symIdx < m) {
+      const symAddr = toBigAddr(addrs[symIdx]);
+      if (symAddr === addr) name = symNames[symIdx] || null;
     }
     if (!name) name = `sub_${hexLower.toUpperCase()}`;
     let end = null;
     if (hasFnEnd) {
-      end = symbols._functionEnd(i);
-    } else if (funcEnds && i < funcEnds.length && funcEnds[i] != null && funcEnds[i] > addr) {
-      end = funcEnds[i];
+      end = toBigAddr(symbols._functionEnd(i));
+    } else if (funcEnds && i < funcEnds.length) {
+      const candidateEnd = toBigAddr(funcEnds[i]);
+      if (candidateEnd != null && candidateEnd > addr) end = candidateEnd;
     }
     const size = end != null && end > addr ? end - addr : null;
     let demangledLower = '';
@@ -99,14 +121,14 @@ function getFunctionSearchIndex(symbols) {
         if (dm && dm !== name) demangledLower = String(dm).toLowerCase();
       } catch {}
     }
-    entries[i] = {
+    entries.push({
       addr,
       name,
       nameLower: name.toLowerCase(),
       demangledLower,
       hexLower,
       size,
-    };
+    });
   }
   functionSearchCache.set(symbols, { gen, entries });
   return entries;
@@ -176,7 +198,7 @@ export async function queryFunctionsFast(
   const count = Math.max(0, Number.isSafeInteger(limit) ? limit : 120);
 
   const symbols = app?.symbols;
-  if (!symbols || !symbols.funcs) {
+  if (!symbols || !isAddrList(symbols.funcs)) {
     const needsPostProcess = Boolean(filterSet || excludeSet || sort !== 'address' || q);
     const fetchOffset = needsPostProcess ? 0 : start;
     const fetchLimit = needsPostProcess ? Math.max(start + count, 2000) : count;
@@ -271,11 +293,28 @@ export function stringQueryIndexStats(rows) {
   const state = stringCache.get(rows || []);
   return { normalizedRows:state?.normalized || 0, estimatedHeapBytes:state?.heapBytes || 0 };
 }
-export async function queryStrings(rows, query, { signal, offset = 0, limit = 200 } = {}) {
+export async function queryStrings(rows, query, options = {}) {
+  const { signal } = options || {};
   if (signal?.aborted) throw abortError();
   const sourceRows = rows || [];
   const q = String(query || '').trim().toLowerCase();
-  if (!q) return sourceRows;
+  const hasExplicitPaging = options != null && (options.offset !== undefined || options.limit !== undefined);
+  if (!q && !hasExplicitPaging) return sourceRows;
+  const rawOffset = options?.offset === undefined ? 0 : Number(options.offset);
+  const rawLimit = options?.limit === undefined ? 200 : Number(options.limit);
+  const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
+  const limit = Number.isFinite(rawLimit) ? Math.max(0, Math.trunc(rawLimit)) : 200;
+  if (!q) {
+    const out = limit > 0 ? sourceRows.slice(offset, offset + limit) : [];
+    const hasMore = limit > 0 && offset + out.length < sourceRows.length;
+    Object.defineProperty(out, 'queryPage', { value:{ offset, limit, returned:out.length,
+      total:sourceRows.complete === false ? null : sourceRows.length,
+      next:hasMore ? offset + out.length : null }, configurable:true });
+    for (const key of ['complete','truncated','truncationReason','scannedBytes','unscannedRegions']) {
+      if (key in sourceRows) Object.defineProperty(out, key, { value:sourceRows[key], enumerable:false, configurable:true });
+    }
+    return out;
+  }
   const state = stringIndexState(sourceRows);
   const out = [];
   let matched = 0;
@@ -288,9 +327,9 @@ export async function queryStrings(rows, query, { signal, offset = 0, limit = 20
     if (matched++ < offset) continue;
     out.push(record.row);
   }
-  const hasMore = scanned < sourceRows.length;
+  const hasMore = limit > 0 && scanned < sourceRows.length;
   Object.defineProperty(out, 'queryPage', { value:{ offset, limit, returned:out.length,
-    total:hasMore || sourceRows.complete === false ? null : matched,
+    total:limit === 0 || hasMore || sourceRows.complete === false ? null : matched,
     next:hasMore ? offset + out.length : null }, configurable:true });
   for (const key of ['complete','truncated','truncationReason','scannedBytes','unscannedRegions']) {
     if (key in sourceRows) Object.defineProperty(out, key, { value:sourceRows[key], enumerable:false, configurable:true });

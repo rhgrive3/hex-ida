@@ -1046,6 +1046,7 @@ int32_t hex_demangle_symbol(
     uint32_t out_cap,
     uint32_t* out_len) {
   if (out_len != nullptr) *out_len = 0u;
+  if (out_ptr != nullptr && out_cap >= 1u) out_ptr[0] = '\0';
   if (in_ptr == nullptr || in_len == 0u || out_ptr == nullptr || out_len == nullptr) {
     return HEX_ERR_INVALID_ARG;
   }
@@ -1054,6 +1055,9 @@ int32_t hex_demangle_symbol(
   }
   if (in_len > hex_demangle_detail::kMaxInputLen) {
     return HEX_ERR_RESOURCE_LIMIT;
+  }
+  for (uint32_t i = 0u; i < in_len; ++i) {
+    if (in_ptr[i] == 0u) return HEX_ERR_INVALID_ARG;
   }
 
   const uint32_t kind = hex_demangle_detect_kind(in_ptr, in_len);

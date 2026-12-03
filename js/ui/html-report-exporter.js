@@ -54,6 +54,7 @@ function formatAddress(raw) {
 }
 
 function toSafeCount(val, fallback = 0) {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return fallback;
   const n = Number(val);
   return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : fallback;
 }
@@ -230,7 +231,7 @@ export function exportHtmlReport(model = {}, options = {}) {
     : DEFAULT_MAX_HTML_BYTES;
 
   const generatedAt = options.generatedAt instanceof Date
-    ? options.generatedAt.toISOString()
+    ? (Number.isFinite(options.generatedAt.getTime()) ? options.generatedAt.toISOString() : new Date().toISOString())
     : (options.generatedAt ? String(options.generatedAt) : new Date().toISOString());
 
   const fileInfo = {
@@ -419,7 +420,8 @@ export function exportHtmlReport(model = {}, options = {}) {
   );
 
   if (baseBytes > maxBytes) truncated = true;
-  const html = prefix + bodyChunks.join('') + (truncated ? truncBanner : '') + suffix;
+  const includeBanner = truncated && (baseBytes + usedContentBytes + bannerBytes <= maxBytes);
+  const html = prefix + bodyChunks.join('') + (includeBanner ? truncBanner : '') + suffix;
   const bytes = utf8ByteLength(html);
 
   return { html, bytes, truncated, stats };

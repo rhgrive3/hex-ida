@@ -148,6 +148,15 @@ export async function handlePinpointWorkerMessage(payload) {
 if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
   self.onmessage = async (event) => {
     const response = await handlePinpointWorkerMessage(event?.data);
-    self.postMessage(response);
+    try {
+      self.postMessage(response);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err ?? 'Pinpoint worker response serialization failed');
+      try {
+        self.postMessage({ id: response?.id ?? event?.data?.id, ok: false, error: message });
+      } catch {
+        // Ignore if id itself is not cloneable.
+      }
+    }
   };
 }

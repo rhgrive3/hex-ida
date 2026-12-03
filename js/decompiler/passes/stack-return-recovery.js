@@ -695,12 +695,12 @@ function before(ir, block, row, passIndex = null) {
     if (row == null) return list;
     const out = [];
     for (let i = 0; i < list.length; i++) {
-      if (list[i].row < row) out.push(list[i]);
+      if (list[i]?.row == null || list[i].row < row) out.push(list[i]);
     }
     return out;
   }
   return (ir.instructions || [])
-    .filter((i) => i.block === block && (row == null || i.row < row))
+    .filter((i) => i.block === block && (row == null || i?.row == null || i.row < row))
     .sort((a,b) => (b.row ?? -1) - (a.row ?? -1) || (b.id ?? -1) - (a.id ?? -1));
 }
 
@@ -731,6 +731,9 @@ function resolveInner(ir, blockIndex, beforeRow, key, values, opts, engine, acti
   let resultValue = null;
   try {
     for (const inst of before(ir, blockIndex, beforeRow, passIndex)) {
+      if (inst?.row == null && (inst?.op === 'store' || unsafeBarrier(inst, key, expectedBytes, targetLoc))) {
+        return { value:null, cycleTainted:false };
+      }
       if (inst?.op === 'store' && inst.loc?.kind === 'stack' && inst.loc?.key === key) {
         const stored = storeValue(inst, key, values, expectedBytes);
         resultValue = stored || null;

@@ -220,28 +220,35 @@ async function decodeMessage(msg) {
       cancelledIds.delete(msg.id);
       return;
     }
-    self.postMessage({ id: msg.id, ok: false, error: error?.message || String(error) });
+    try {
+      self.postMessage({ id: msg.id, ok: false, error: error?.message || String(error) });
+    } catch {
+      // Uncloneable msg.id (e.g. Symbol): avoid wedging the worker queue.
+    }
   }
 }
 
 async function processQueue() {
   if (processing) return;
   processing = true;
-  while (queue.length > 0) {
-    const { msg } = queue.shift();
-    if (cancelledIds.has(msg.id)) {
-      cancelledIds.delete(msg.id);
-      continue;
+  try {
+    while (queue.length > 0) {
+      const { msg } = queue.shift();
+      if (cancelledIds.has(msg.id)) {
+        cancelledIds.delete(msg.id);
+        continue;
+      }
+      activeRequestId = msg.id;
+      try {
+        await decodeMessage(msg);
+      } finally {
+        if (activeRequestId === msg.id) activeRequestId = null;
+        cancelledIds.delete(msg.id);
+      }
     }
-    activeRequestId = msg.id;
-    try {
-      await decodeMessage(msg);
-    } finally {
-      if (activeRequestId === msg.id) activeRequestId = null;
-      cancelledIds.delete(msg.id);
-    }
+  } finally {
+    processing = false;
   }
-  processing = false;
 }
 
 self.onmessage = (event) => {

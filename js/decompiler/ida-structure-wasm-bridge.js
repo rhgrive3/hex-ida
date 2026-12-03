@@ -372,7 +372,12 @@ function runStructFullWasm(exportName, recs, bodyIndent, opts = null) {
       if (r.removed) flags |= IN_REMOVED;
       if (r.lits && r.lits.length > 0) flags |= IN_HAS_LITS;
       if (r.synthetic) flags |= IN_SYNTHETIC;
-      const ind = Math.max(0, Math.min(r.indent ?? 0, 255));
+      const rawInd = r.indent ?? 0;
+      if (!Number.isInteger(rawInd) || rawInd < 0 || rawInd > 250) {
+        recordFallback('ida_structure_full:indent_range');
+        return undefined;
+      }
+      const ind = rawInd;
       meta[i] = [cOff, cLen, mOff, mLen, ind, flags];
     }
 
@@ -398,6 +403,12 @@ function runStructFullWasm(exportName, recs, bodyIndent, opts = null) {
         }
       }
     }
+    for (const fn of floatSet) {
+      if (String(fn).includes('\0')) {
+        recordFallback('ida_structure_full:embedded_nul');
+        return undefined;
+      }
+    }
     const floatBytes = floatSet.size > 0
       ? textEncoder.encode([...floatSet].join('\0') + '\0')
       : new Uint8Array(0);
@@ -407,7 +418,13 @@ function runStructFullWasm(exportName, recs, bodyIndent, opts = null) {
     if (opts?.sig?.params instanceof Map && opts.sig.params.size > 0) {
       const parts = [];
       for (const [k, v] of opts.sig.params) {
-        parts.push(String(k), String(v));
+        const ks = String(k);
+        const vs = String(v);
+        if (ks.includes('\0') || vs.includes('\0')) {
+          recordFallback('ida_structure_full:embedded_nul');
+          return undefined;
+        }
+        parts.push(ks, vs);
       }
       sigBytes = textEncoder.encode(parts.join('\0') + '\0');
     }

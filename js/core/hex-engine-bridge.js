@@ -53,12 +53,25 @@ const textDecoder = new TextDecoder();
 // Optional static-like load of ./hex-engine-wasm.js (generated in a parallel worktree).
 import * as wasmModuleApi from './hex-engine-wasm.js';
 
-function noteFallback(domain, reason) {
+function isWasmRuntimeError(err) {
+  return typeof WebAssembly === 'object' && WebAssembly !== null
+    && typeof WebAssembly.RuntimeError === 'function'
+    && err instanceof WebAssembly.RuntimeError;
+}
+
+function noteFallback(domain, reason, err = undefined) {
   if (reason === 'wasm_exception') {
-    activeProgramScanGeneration = 0;
-    if (wasmModuleApi && typeof wasmModuleApi.invalidateHexEngineInstanceOnTrap === 'function') {
-      wasmModuleApi.invalidateHexEngineInstanceOnTrap();
+    const isTrap = err === undefined ? true : isWasmRuntimeError(err);
+    if (isTrap) {
+      activeProgramScanGeneration = 0;
+      if (wasmModuleApi && typeof wasmModuleApi.invalidateHexEngineInstanceOnTrap === 'function') {
+        wasmModuleApi.invalidateHexEngineInstanceOnTrap();
+      }
+      recordFallback(`${domain}:${reason}`, { isWasmTrap: true });
+    } else {
+      recordFallback(`${domain}:js_exception`, { isWasmTrap: false });
     }
+    return null;
   }
   recordFallback(`${domain}:${reason}`);
   return null;
@@ -194,8 +207,8 @@ export function wasmFnv64Bytes(bytes) {
     }
     recordWasmCall('identity');
     return hash;
-  } catch {
-    return noteFallback('identity', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('identity', 'wasm_exception', err);
   }
 }
 
@@ -231,8 +244,8 @@ export function wasmStableStringify(value) {
       : '';
     recordWasmCall('identity');
     return result;
-  } catch {
-    return noteFallback('identity', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('identity', 'wasm_exception', err);
   }
 }
 
@@ -262,8 +275,8 @@ export function wasmStableDigest(value) {
     const digest = textDecoder.decode(new Uint8Array(ex.memory.buffer, outHexPtr, 32));
     recordWasmCall('identity');
     return digest;
-  } catch {
-    return noteFallback('identity', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('identity', 'wasm_exception', err);
   }
 }
 
@@ -335,8 +348,8 @@ export function wasmInspectBinary(bytes) {
     };
     recordWasmCall('binary');
     return info;
-  } catch {
-    return noteFallback('binary', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('binary', 'wasm_exception', err);
   } finally {
     if (handle) {
       try { ex.hex_image_close(handle); } catch { /* ignore */ }
@@ -386,8 +399,8 @@ export function wasmDecodeArm64Word(word, pc = 0n) {
     const decoded = readArm64Decoded(ex.memory.buffer, outPtr);
     recordWasmCall('arm64_decode');
     return decoded;
-  } catch {
-    return noteFallback('arm64_decode', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('arm64_decode', 'wasm_exception', err);
   }
 }
 
@@ -423,8 +436,8 @@ export function wasmDecodeArm64Batch(words, basePc = 0n) {
     }
     recordWasmCall('arm64_decode');
     return out;
-  } catch {
-    return noteFallback('arm64_decode', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('arm64_decode', 'wasm_exception', err);
   }
 }
 
@@ -460,8 +473,8 @@ export function wasmClassifyArm64Batch(words) {
     }
     recordWasmCall('arm64_decode');
     return out;
-  } catch {
-    return noteFallback('arm64_decode', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('arm64_decode', 'wasm_exception', err);
   }
 }
 
@@ -541,8 +554,8 @@ export function wasmDecodeX86_64Batch(bytes, basePc = 0n) {
     }
     recordWasmCall('x86_64_decode');
     return out;
-  } catch {
-    return noteFallback('x86_64_decode', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('x86_64_decode', 'wasm_exception', err);
   }
 }
 
@@ -1336,7 +1349,9 @@ export function classifySectionWasm(sec, hasElfMeta = false) {
   let fileSize = 0n;
   if (sec.fileSize != null && !hasInlineBytes && !hasEmptySize) {
     try {
-      fileSize = BigInt(sec.fileSize);
+      const parsedFs = BigInt(sec.fileSize);
+      const MAX_U64 = 0xffffffffffffffffn;
+      fileSize = parsedFs > MAX_U64 ? MAX_U64 : (parsedFs < 0n ? 1n : parsedFs);
       hasFileSize = true;
     } catch {
       hasFileSize = false;
@@ -1432,6 +1447,234 @@ export function classifySectionWasm(sec, hasElfMeta = false) {
   return cls;
 }
 
+const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
+  '_Exit': [1, 1, 0, 24, -1],
+  '__assert_fail': [1, 4, 0, 16, -1],
+  '__vsnprintf_chk': [0, 0, 0, 8, -1],
+  '__vsprintf_chk': [0, 0, 0, 8, -1],
+  'accept': [2, 3, 0, 8, -1],
+  'acoshf': [3, 0, 1, 8, -1],
+  'acoshl': [0, 0, 0, 8, -1],
+  'acosl': [0, 0, 0, 8, -1],
+  'aligned_alloc': [2, 2, 0, 8, -1],
+  'arc4random': [0, 0, 0, 8, -1],
+  'arc4random_buf': [0, 0, 0, 8, -1],
+  'arc4random_uniform': [0, 0, 0, 8, -1],
+  'asinhf': [3, 0, 1, 8, -1],
+  'asinhl': [0, 0, 0, 8, -1],
+  'asinl': [0, 0, 0, 8, -1],
+  'asprintf': [2, 0, 0, 9, -1],
+  'assert': [1, 0, 0, 16, -1],
+  'atan2l': [0, 0, 0, 8, -1],
+  'atanhf': [3, 0, 1, 8, -1],
+  'atanhl': [0, 0, 0, 8, -1],
+  'atanl': [0, 0, 0, 8, -1],
+  'atexit': [2, 1, 0, 8, -1],
+  'bcmp': [0, 0, 0, 8, -1],
+  'cabsl': [2, 0, 0, 8, -1],
+  'cacos': [0, 0, 0, 8, -1],
+  'cacosh': [0, 0, 0, 8, -1],
+  'cargl': [2, 0, 0, 8, -1],
+  'casin': [0, 0, 0, 8, -1],
+  'casinh': [0, 0, 0, 8, -1],
+  'catan': [0, 0, 0, 8, -1],
+  'catanh': [0, 0, 0, 8, -1],
+  'cbrtl': [0, 0, 0, 8, -1],
+  'ccos': [2, 0, 0, 8, -1],
+  'ccosf': [0, 0, 0, 8, -1],
+  'ccosh': [0, 0, 0, 8, -1],
+  'ccosl': [0, 0, 0, 8, -1],
+  'ceill': [3, 0, 1, 8, -1],
+  'cexp': [2, 0, 0, 8, -1],
+  'cexpf': [0, 0, 0, 8, -1],
+  'cexpl': [0, 0, 0, 8, -1],
+  'cimagl': [2, 0, 0, 8, -1],
+  'clog': [2, 0, 0, 8, -1],
+  'clogf': [0, 0, 0, 8, -1],
+  'clogl': [0, 0, 0, 8, -1],
+  'closelog': [1, 0, 0, 16, -1],
+  'conj': [2, 0, 0, 8, -1],
+  'conjf': [2, 0, 0, 8, -1],
+  'conjl': [2, 0, 0, 8, -1],
+  'connect': [2, 3, 0, 8, -1],
+  'copysignl': [0, 0, 0, 8, -1],
+  'coshf': [3, 0, 1, 8, -1],
+  'coshl': [0, 0, 0, 8, -1],
+  'cosl': [0, 0, 0, 8, -1],
+  'cpow': [2, 0, 0, 8, -1],
+  'cpowf': [0, 0, 0, 8, -1],
+  'cpowl': [0, 0, 0, 8, -1],
+  'cproj': [2, 0, 0, 8, -1],
+  'cprojf': [2, 0, 0, 8, -1],
+  'cprojl': [2, 0, 0, 8, -1],
+  'creall': [2, 0, 0, 8, -1],
+  'csin': [2, 0, 0, 8, -1],
+  'csinf': [0, 0, 0, 8, -1],
+  'csinh': [0, 0, 0, 8, -1],
+  'csinl': [0, 0, 0, 8, -1],
+  'csqrt': [2, 0, 0, 8, -1],
+  'csqrtf': [0, 0, 0, 8, -1],
+  'csqrtl': [0, 0, 0, 8, -1],
+  'ctan': [2, 0, 0, 8, -1],
+  'ctanf': [0, 0, 0, 8, -1],
+  'ctanh': [0, 0, 0, 8, -1],
+  'ctanl': [0, 0, 0, 8, -1],
+  'difftime': [2, 2, 0, 8, -1],
+  'div': [2, 0, 0, 8, -1],
+  'erfcf': [3, 0, 1, 8, -1],
+  'erfcl': [0, 0, 0, 8, -1],
+  'erff': [3, 0, 1, 8, -1],
+  'erfl': [0, 0, 0, 8, -1],
+  'execl': [2, 0, 0, 9, -1],
+  'execlp': [2, 0, 0, 9, -1],
+  'exp2l': [0, 0, 0, 8, -1],
+  'expl': [0, 0, 0, 8, -1],
+  'expm1f': [3, 0, 1, 8, -1],
+  'expm1l': [0, 0, 0, 8, -1],
+  'fabsl': [3, 0, 1, 8, -1],
+  'fdim': [3, 0, 2, 8, -1],
+  'fdimf': [3, 0, 2, 8, -1],
+  'fdiml': [0, 0, 0, 8, -1],
+  'ffs': [0, 0, 0, 8, -1],
+  'fgetpos': [2, 2, 0, 8, -1],
+  'floorl': [3, 0, 1, 8, -1],
+  'fmaf': [3, 0, 3, 8, -1],
+  'fmal': [0, 0, 0, 8, -1],
+  'fmaxl': [0, 0, 0, 8, -1],
+  'fminl': [0, 0, 0, 8, -1],
+  'fmodl': [0, 0, 0, 8, -1],
+  'fpclassify': [0, 0, 0, 8, -1],
+  'freeaddrinfo': [1, 1, 0, 24, -1],
+  'frexp': [3, 1, 1, 8, -1],
+  'frexpf': [3, 1, 1, 8, -1],
+  'frexpl': [0, 0, 0, 8, -1],
+  'fsetpos': [2, 2, 0, 8, -1],
+  'gai_strerror': [2, 1, 0, 8, -1],
+  'getaddrinfo': [2, 4, 0, 8, -1],
+  'getdelim': [2, 4, 0, 8, -1],
+  'gethostbyaddr': [2, 3, 0, 8, -1],
+  'gethostbyname': [2, 1, 0, 8, -1],
+  'getline': [2, 3, 0, 8, -1],
+  'getopt': [2, 3, 0, 8, -1],
+  'getprotobyname': [2, 1, 0, 8, -1],
+  'getservbyname': [2, 2, 0, 8, -1],
+  'getsockopt': [2, 5, 0, 8, -1],
+  'gmtime': [2, 1, 0, 8, -1],
+  'hypotl': [0, 0, 0, 8, -1],
+  'ilogb': [2, 0, 1, 8, -1],
+  'ilogbf': [2, 0, 1, 8, -1],
+  'ilogbl': [0, 0, 0, 8, -1],
+  'inet_addr': [2, 1, 0, 8, -1],
+  'inet_ntoa': [2, 1, 0, 8, -1],
+  'inet_ntop': [2, 4, 0, 8, -1],
+  'inet_pton': [2, 3, 0, 8, -1],
+  'isascii': [0, 0, 0, 8, -1],
+  'isfinite': [2, 0, 1, 8, -1],
+  'isinf': [2, 0, 1, 8, -1],
+  'isnan': [2, 0, 1, 8, -1],
+  'ldexpf': [3, 1, 1, 8, -1],
+  'ldexpl': [0, 0, 0, 8, -1],
+  'ldiv': [2, 0, 0, 8, -1],
+  'lgammaf': [3, 0, 1, 8, -1],
+  'lgammal': [0, 0, 0, 8, -1],
+  'lldiv': [2, 0, 0, 8, -1],
+  'llrint': [2, 0, 1, 8, -1],
+  'llrintf': [2, 0, 1, 8, -1],
+  'llrintl': [0, 0, 0, 8, -1],
+  'llroundf': [2, 0, 1, 8, -1],
+  'llroundl': [0, 0, 0, 8, -1],
+  'localtime': [2, 1, 0, 8, -1],
+  'log10l': [0, 0, 0, 8, -1],
+  'log1pf': [3, 0, 1, 8, -1],
+  'log1pl': [0, 0, 0, 8, -1],
+  'log2l': [0, 0, 0, 8, -1],
+  'logb': [3, 0, 1, 8, -1],
+  'logbf': [3, 0, 1, 8, -1],
+  'logbl': [0, 0, 0, 8, -1],
+  'logl': [0, 0, 0, 8, -1],
+  'longjmp': [1, 2, 0, 24, -1],
+  'lrint': [2, 0, 1, 8, -1],
+  'lrintf': [2, 0, 1, 8, -1],
+  'lrintl': [0, 0, 0, 8, -1],
+  'lroundf': [2, 0, 1, 8, -1],
+  'lroundl': [0, 0, 0, 8, -1],
+  'mblen': [0, 0, 0, 8, -1],
+  'mbstowcs': [0, 0, 0, 8, -1],
+  'mbtowc': [0, 0, 0, 8, -1],
+  'memrchr': [2, 3, 0, 8, -1],
+  'mktime': [2, 1, 0, 8, -1],
+  'modf': [3, 1, 1, 8, -1],
+  'modff': [3, 1, 1, 8, -1],
+  'modfl': [0, 0, 0, 8, -1],
+  'nan': [0, 0, 0, 8, -1],
+  'nanf': [0, 0, 0, 8, -1],
+  'nanl': [0, 0, 0, 8, -1],
+  'nearbyintf': [3, 0, 1, 8, -1],
+  'nearbyintl': [0, 0, 0, 8, -1],
+  'nextafter': [3, 0, 2, 8, -1],
+  'nextafterf': [3, 0, 2, 8, -1],
+  'nextafterl': [0, 0, 0, 8, -1],
+  'open': [2, 0, 0, 9, -1],
+  'openlog': [1, 0, 0, 16, -1],
+  'posix_memalign': [2, 3, 0, 8, -1],
+  'powl': [3, 0, 2, 8, -1],
+  'putc': [2, 2, 0, 8, -1],
+  'qsort_r': [1, 5, 0, 24, -1],
+  'quick_exit': [1, 1, 0, 24, -1],
+  'recv': [2, 4, 0, 8, -1],
+  'recvfrom': [2, 6, 0, 8, -1],
+  'remainderf': [3, 0, 2, 8, -1],
+  'remainderl': [0, 0, 0, 8, -1],
+  'remquo': [3, 1, 2, 8, -1],
+  'remquof': [3, 1, 2, 8, -1],
+  'remquol': [0, 0, 0, 8, -1],
+  'rintl': [0, 0, 0, 8, -1],
+  'roundl': [3, 0, 1, 8, -1],
+  'scalbn': [3, 1, 1, 8, -1],
+  'scalbnf': [3, 1, 1, 8, -1],
+  'scalbnl': [0, 0, 0, 8, -1],
+  'send': [2, 4, 0, 8, -1],
+  'sendto': [2, 6, 0, 8, -1],
+  'setenv': [2, 3, 0, 8, -1],
+  'setjmp': [2, 1, 0, 8, -1],
+  'shutdown': [2, 2, 0, 8, -1],
+  'siglongjmp': [1, 2, 0, 24, -1],
+  'signbit': [0, 0, 0, 8, -1],
+  'sinhf': [3, 0, 1, 8, -1],
+  'sinhl': [0, 0, 0, 8, -1],
+  'sinl': [0, 0, 0, 8, -1],
+  'sqrtl': [3, 0, 1, 8, -1],
+  'srandom': [1, 0, 0, 16, -1],
+  'stpncpy': [2, 3, 0, 8, -1],
+  'strcoll': [2, 2, 0, 8, -1],
+  'strerror': [2, 1, 0, 8, -1],
+  'strftime': [2, 4, 0, 8, -1],
+  'strtold': [3, 2, 0, 8, -1],
+  'strxfrm': [2, 3, 0, 8, -1],
+  'syslog': [1, 0, 0, 16, -1],
+  'system': [2, 1, 0, 8, -1],
+  'tanhf': [3, 0, 1, 8, -1],
+  'tanhl': [0, 0, 0, 8, -1],
+  'tanl': [0, 0, 0, 8, -1],
+  'tgammaf': [3, 0, 1, 8, -1],
+  'tgammal': [0, 0, 0, 8, -1],
+  'tmpnam': [0, 0, 0, 8, -1],
+  'toascii': [0, 0, 0, 8, -1],
+  'truncl': [3, 0, 1, 8, -1],
+  'tzset': [1, 0, 0, 16, -1],
+  'unsetenv': [2, 1, 0, 8, -1],
+  'vasprintf': [0, 0, 0, 8, -1],
+  'vdprintf': [0, 0, 0, 8, -1],
+  'vfprintf': [2, 0, 0, 8, -1],
+  'vfscanf': [0, 0, 0, 8, -1],
+  'vscanf': [0, 0, 0, 8, -1],
+  'vsnprintf': [2, 0, 0, 8, -1],
+  'vsprintf': [2, 0, 0, 8, -1],
+  'vsscanf': [0, 0, 0, 8, -1],
+  'wcstombs': [0, 0, 0, 8, -1],
+  'wctomb': [0, 0, 0, 8, -1],
+});
+
 export function lookupCallAbiWasm(rawName) {
   if (typeof rawName !== 'string' || !rawName) return null;
   if (getEngineMode() !== 'js' && isWasmBulkMemorySupported()) {
@@ -1491,11 +1734,29 @@ export function lookupCallAbiWasm(rawName) {
     if (WASM_LIBC_ALIASES[sSym]) sSym = WASM_LIBC_ALIASES[sSym];
     const hasKnown = (n) => Boolean(WASM_GENERAL_LIBC_SPECS[n] || STANDARD_C_POSIX_DECLARED.has(n) || STANDARD_C_VOID_RETURN_FUNCS.has(n));
     let baseName = null;
-    if (hasKnown(sSym)) baseName = sSym;
-    else if (sSym.length > 1 && sSym.startsWith('_') && !sSym.startsWith('__') && hasKnown(sSym.slice(1))) {
+    if (hasKnown(sSym) || Object.prototype.hasOwnProperty.call(WASM_CALL_ABI_EXTRA_SPECS, sSym)) baseName = sSym;
+    else if (sSym.length > 1 && sSym.startsWith('_') && (hasKnown(sSym.slice(1)) || Object.prototype.hasOwnProperty.call(WASM_CALL_ABI_EXTRA_SPECS, sSym.slice(1)))) {
       baseName = sSym.slice(1);
     }
     if (!baseName) return null;
+    const extra = Object.prototype.hasOwnProperty.call(WASM_CALL_ABI_EXTRA_SPECS, baseName)
+      ? WASM_CALL_ABI_EXTRA_SPECS[baseName]
+      : null;
+    if (extra) {
+      const [retKind, fixedIntArgs, fixedFpArgs, flags, formatArgIdx] = extra;
+      return {
+        retKind,
+        fixedIntArgs,
+        fixedFpArgs,
+        flags,
+        formatArgIdx,
+        isVariadic: (flags & 1) !== 0,
+        isStdDeclared: (flags & 8) !== 0,
+        isVoidReturn: (flags & 16) !== 0,
+        isInLibcSpecs: (flags & 32) !== 0,
+        isObjcMsgSendStub: (flags & 64) !== 0,
+      };
+    }
     const spec = WASM_GENERAL_LIBC_SPECS[baseName] || null;
     const isStd = STANDARD_C_POSIX_DECLARED.has(baseName);
     const isVoid = STANDARD_C_VOID_RETURN_FUNCS.has(baseName);
@@ -1814,34 +2075,44 @@ export function parseFormatSpecifiers(fmt, kind, fmtRegIndex) {
 function parseFormatSpecifiersJs(fmt, kind, fmtRegIndex) {
   const nulIdx = fmt.indexOf('\0');
   if (nulIdx >= 0) fmt = fmt.slice(0, nulIdx);
-  const args = [];
-  const regs = [];
-  let needUintptr = false;
-  let gi = fmtRegIndex + 1;
-  let fi = 0;
+  const FMT_NONE = 0, FMT_INT32 = 1, FMT_INT64 = 2, FMT_FP64 = 3, FMT_PTR_CSTR = 4, FMT_PTR_VOID = 5, FMT_PTR_INT = 6;
+  const seqKinds = [];
+  const posSlots = new Uint8Array(64);
+  let seenPositional = false;
+  let maxPosIdx = 0;
+
+  const emitPos = (idx, k) => {
+    seenPositional = true;
+    if (idx >= 1 && idx <= 64) {
+      posSlots[idx - 1] = k;
+      if (idx > maxPosIdx) maxPosIdx = idx;
+    }
+  };
+  const readPosIdx = (pos) => {
+    if (pos >= fmt.length || fmt[pos] < '1' || fmt[pos] > '9') return null;
+    let p = pos;
+    let val = 0;
+    while (p < fmt.length && fmt[p] >= '0' && fmt[p] <= '9') {
+      if (val < 1000) val = val * 10 + (fmt.charCodeAt(p) - 48);
+      p += 1;
+    }
+    if (p < fmt.length && fmt[p] === '$') return { idx: val, next: p + 1 };
+    return null;
+  };
+
   let i = 0;
   while (i < fmt.length) {
-    if (fmt[i] !== '%') {
-      i += 1;
-      continue;
-    }
+    if (fmt[i] !== '%') { i += 1; continue; }
     i += 1;
     if (i >= fmt.length) break;
-    if (fmt[i] === '%') {
-      i += 1;
-      continue;
-    }
+    if (fmt[i] === '%') { i += 1; continue; }
     if (kind === 'scanf') {
       let suppressed = false;
-      if (fmt[i] === '*') {
-        suppressed = true;
-        i += 1;
-      }
+      if (fmt[i] === '*') { suppressed = true; i += 1; }
       while (i < fmt.length && fmt[i] >= '0' && fmt[i] <= '9') i += 1;
       while (i < fmt.length && 'hljztL'.includes(fmt[i])) i += 1;
       if (i < fmt.length) {
-        const conv = fmt[i];
-        i += 1;
+        const conv = fmt[i++];
         if (conv === '[') {
           if (i < fmt.length && fmt[i] === '^') i += 1;
           if (i < fmt.length && fmt[i] === ']') i += 1;
@@ -1849,133 +2120,92 @@ function parseFormatSpecifiersJs(fmt, kind, fmtRegIndex) {
           if (i >= fmt.length) break;
           i += 1;
         }
-        if (!suppressed && gi <= 7) {
-          args.push(`(void *)(uintptr_t)x${gi}`);
-          regs.push(`x${gi}`);
-          needUintptr = true;
-          gi += 1;
-        }
+        if (!suppressed) seqKinds.push(FMT_PTR_VOID);
       }
       continue;
     }
-    // printf family
+    // printf family with POSIX positional specifiers
+    let posArgIdx = 0;
+    const pHead = readPosIdx(i);
+    if (pHead) { posArgIdx = pHead.idx; i = pHead.next; }
     while (i < fmt.length && "-+ #0'".includes(fmt[i])) i += 1;
     if (i < fmt.length && fmt[i] === '*') {
-      if (gi <= 7) {
-        args.push(`(int)x${gi}`);
-        regs.push(`x${gi}`);
-        gi += 1;
-      }
       i += 1;
+      const pW = readPosIdx(i);
+      if (pW) { emitPos(pW.idx, FMT_INT32); i = pW.next; }
+      else seqKinds.push(FMT_INT32);
     } else {
       while (i < fmt.length && fmt[i] >= '0' && fmt[i] <= '9') i += 1;
     }
     if (i < fmt.length && fmt[i] === '.') {
       i += 1;
       if (i < fmt.length && fmt[i] === '*') {
-        if (gi <= 7) {
-          args.push(`(int)x${gi}`);
-          regs.push(`x${gi}`);
-          gi += 1;
-        }
         i += 1;
+        const pP = readPosIdx(i);
+        if (pP) { emitPos(pP.idx, FMT_INT32); i = pP.next; }
+        else seqKinds.push(FMT_INT32);
       } else {
         while (i < fmt.length && fmt[i] >= '0' && fmt[i] <= '9') i += 1;
       }
     }
-    let lenMod = '';
+    let isWide = false;
     while (i < fmt.length && 'hljztL'.includes(fmt[i])) {
-      lenMod += fmt[i];
+      if ('ljzt'.includes(fmt[i])) isWide = true;
       i += 1;
     }
     if (i >= fmt.length) break;
-    const conv = fmt[i];
-    i += 1;
-    if ('fFeEgGaA'.includes(conv)) {
-      if (fi <= 7) {
-        args.push(`d${fi}`);
-        regs.push(`d${fi}`);
-        fi += 1;
-      }
-    } else if (conv === 's') {
+    const conv = fmt[i++];
+    let argKind = FMT_NONE;
+    if ('fFeEgGaA'.includes(conv)) argKind = FMT_FP64;
+    else if (conv === 's') argKind = FMT_PTR_CSTR;
+    else if (conv === 'p') argKind = FMT_PTR_VOID;
+    else if ('diouxXc'.includes(conv)) argKind = isWide ? FMT_INT64 : FMT_INT32;
+    else if (conv === 'n') argKind = FMT_PTR_INT;
+    else continue;
+    if (posArgIdx > 0) emitPos(posArgIdx, argKind);
+    else seqKinds.push(argKind);
+  }
+
+  const finalKinds = [];
+  if (seenPositional) {
+    for (let k = 0; k < maxPosIdx; k += 1) {
+      finalKinds.push(posSlots[k] === FMT_NONE ? FMT_INT64 : posSlots[k]);
+    }
+  } else {
+    for (let k = 0; k < seqKinds.length; k += 1) finalKinds.push(seqKinds[k]);
+  }
+
+  const args = [];
+  const regs = [];
+  let needUintptr = false;
+  let gi = fmtRegIndex + 1;
+  let fi = 0;
+  for (let k = 0; k < finalKinds.length; k += 1) {
+    const ak = finalKinds[k];
+    if (ak === FMT_FP64) {
+      if (fi <= 7) { args.push(`d${fi}`); regs.push(`d${fi}`); fi += 1; }
+    } else if (ak === FMT_PTR_CSTR) {
+      if (gi <= 7) { args.push(`(const char *)(uintptr_t)x${gi}`); regs.push(`x${gi}`); needUintptr = true; gi += 1; }
+    } else if (ak === FMT_PTR_VOID) {
       if (gi <= 7) {
-        args.push(`(const char *)(uintptr_t)x${gi}`);
+        if (kind === 'scanf') {
+          args.push(`(void *)(uintptr_t)x${gi}`);
+          needUintptr = true;
+        } else {
+          args.push(`x${gi}`);
+        }
         regs.push(`x${gi}`);
-        needUintptr = true;
         gi += 1;
       }
-    } else if (conv === 'p') {
-      if (gi <= 7) {
-        args.push(`x${gi}`);
-        regs.push(`x${gi}`);
-        gi += 1;
-      }
-    } else if ('diouxXc'.includes(conv)) {
-      if (gi <= 7) {
-        const isWide = lenMod.includes('l') || lenMod.includes('z') || lenMod.includes('j') || lenMod.includes('t');
-        args.push(isWide ? `x${gi}` : `(int)x${gi}`);
-        regs.push(`x${gi}`);
-        gi += 1;
-      }
-    } else if (conv === 'n') {
-      if (gi <= 7) {
-        args.push(`(int *)(uintptr_t)x${gi}`);
-        regs.push(`x${gi}`);
-        needUintptr = true;
-        gi += 1;
-      }
+    } else if (ak === FMT_PTR_INT) {
+      if (gi <= 7) { args.push(`(int *)(uintptr_t)x${gi}`); regs.push(`x${gi}`); needUintptr = true; gi += 1; }
+    } else if (ak === FMT_INT64) {
+      if (gi <= 7) { args.push(`x${gi}`); regs.push(`x${gi}`); gi += 1; }
+    } else if (ak === FMT_INT32) {
+      if (gi <= 7) { args.push(`(int)x${gi}`); regs.push(`x${gi}`); gi += 1; }
     }
   }
   return { args, regs, needUintptr };
-}
-
-function extractInlinePrefixStmts(line, callMarker) {
-  if (!callMarker || typeof line !== 'string') return [];
-  const pos = line.indexOf(callMarker);
-  if (pos <= 0) return [];
-  let prefix = line.slice(0, pos);
-  const bracePos = prefix.lastIndexOf('{');
-  if (bracePos >= 0) prefix = prefix.slice(bracePos + 1);
-  return prefix.split(';').map((s) => s.trim()).filter(Boolean).map((s) => `${s};`);
-}
-
-function resolveFormatStringBeforeLine(lines, lineIdx, fmtRegIndex, binaryCtx, callMarker = null) {
-  const regName = `x${fmtRegIndex}`;
-  const assignRe = new RegExp(`^\\s*${regName}\\s*=\\s*(.+);\\s*$`);
-  const inspectStmt = (trimmed) => {
-    if (!trimmed) return { done: false };
-    if (trimmed === '{' || trimmed === '}' || trimmed.startsWith('return ') || trimmed.startsWith('goto ')) return { done: true, value: null };
-    const m = trimmed.match(assignRe);
-    if (!m) {
-      if (trimmed.includes('sub_') && trimmed.includes('(')) return { done: true, value: null };
-      return { done: false };
-    }
-    const rhs = m[1].trim();
-    const litM = rhs.match(/"((?:\\.|[^"\\])*)"/);
-    if (litM) return { done: true, value: unescapeCStringLiteral(litM[1]) };
-    const globM = rhs.match(/(?:__hex_)?global_([0-9A-Fa-f]+)(?:_buf)?\b/);
-    if (globM) {
-      const s = readCStringFromBinary(BigInt(`0x${globM[1]}`), { ...binaryCtx, escape: false });
-      if (s != null) return { done: true, value: s };
-    }
-    const hexM = rhs.match(/\b0x([0-9A-Fa-f]+)(?:ULL|UL|LL|U|L)?\b/);
-    if (hexM) {
-      const s = readCStringFromBinary(BigInt(`0x${hexM[1]}`), { ...binaryCtx, escape: false });
-      if (s != null) return { done: true, value: s };
-    }
-    return { done: true, value: null };
-  };
-  const inlineStmts = extractInlinePrefixStmts(lines[lineIdx], callMarker);
-  for (let k = inlineStmts.length - 1; k >= 0; k -= 1) {
-    const res = inspectStmt(inlineStmts[k]);
-    if (res.done) return res.value;
-  }
-  const stopLine = Math.max(0, lineIdx - 16);
-  for (let i = lineIdx - 1; i >= stopLine; i -= 1) {
-    const res = inspectStmt(lines[i].trim());
-    if (res.done) return res.value;
-  }
-  return null;
 }
 
 export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
@@ -2319,8 +2549,12 @@ function scanArm64EntryArgRegsJs(bytes) {
       // LDR/STR (imm/reg/unscaled)
       if (op28_29 === 3) {
         const opc = (w >>> 22) & 0x03;
-        const isStore = opc === 0;
+        const size = (w >>> 30) & 0x03;
+        const isStore = opc === 0 || (isFp && size === 0 && opc === 2);
         markReadInt(rn);
+        if (((w & 0x3B200C00) >>> 0) === 0x38200800) {
+          markReadInt(rm);
+        }
         if (isStore) {
           if (isFp) markReadFp(rd);
           else markReadInt(rd);
@@ -3394,38 +3628,144 @@ export function replaceVoidTailReturn(text, oldCall, newCall, tailRetStmt) {
 }
 
 function replaceVoidTailReturnJs(text, oldCall, newCall, tailRetStmt) {
+  const src = String(text ?? '');
   const cleanOld = String(oldCall ?? '').replace(/[;\s]+$/, '');
   const cleanNew = String(newCall ?? '').replace(/[;\s]+$/, '');
-  if (!cleanOld || !text.includes(cleanOld)) return text;
-  const escapedOld = cleanOld.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return text.replace(new RegExp(`(^|[^A-Za-z0-9_])return[ \t]+(${escapedOld})[ \t]*;`, 'gm'), (full, prefix, _m, offset, str) => {
-    const lineStart = str.lastIndexOf('\n', offset) + 1;
-    const linePrefix = str.slice(lineStart, offset + prefix.length);
-    const indentMatch = linePrefix.match(/^([ \t]*)/);
-    const indent = indentMatch ? indentMatch[1] : '';
-    let before = linePrefix.trim();
-    if (!before) {
-      let cur = lineStart;
-      while (cur > 0) {
-        const prevStart = str.lastIndexOf('\n', cur - 2) + 1;
-        const prevTrim = str.slice(prevStart, cur - 1).trim();
-        if (prevTrim && !prevTrim.startsWith('//') && !(prevTrim.startsWith('/*') && prevTrim.endsWith('*/'))) {
-          before = prevTrim;
-          break;
+  const cleanRet = tailRetStmt == null ? '' : String(tailRetStmt);
+  if (!cleanOld || !src.includes(cleanOld)) return src;
+
+  const isIdent = (ch) => {
+    const c = ch.charCodeAt(0);
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+  };
+  const isWs = (ch) => ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\v';
+  const needsBraceWrap = (before, wrapCase) => {
+    const b = before.trim();
+    if (!b) return false;
+    if (/(?:^|[\s};:])(?:if|else\s+if|while|for)\s*\(.*\)$/.test(b)) return true;
+    if (/(?:^|[\s};:])else$/.test(b)) return true;
+    if (wrapCase && (/^case\b.*:$/.test(b) || /(?:^|\s)default\s*:$/.test(b))) return true;
+    return false;
+  };
+
+  let out = '';
+  let i = 0;
+  let lineStart = 0;
+  let lineHasCode = false;
+  let lineCodeLo = 0;
+  let lineCodeHi = 0;
+  let prevCodeLo = 0;
+  let prevCodeHi = 0;
+  let inBlockComment = false;
+  let inLineComment = false;
+  let inStr = false;
+  let inChr = false;
+
+  const recordCode = (pos) => {
+    if (!isWs(src[pos])) {
+      if (!lineHasCode) { lineCodeLo = pos; lineHasCode = true; }
+      lineCodeHi = pos + 1;
+    }
+  };
+  const resetLine = (nextStart) => {
+    lineStart = nextStart;
+    lineHasCode = false;
+    lineCodeLo = nextStart;
+    lineCodeHi = nextStart;
+  };
+
+  while (i < src.length) {
+    const c = src[i];
+    if (c === '\n') {
+      if (lineHasCode) { prevCodeLo = lineCodeLo; prevCodeHi = lineCodeHi; }
+      inLineComment = false;
+      out += c;
+      i += 1;
+      resetLine(i);
+      continue;
+    }
+    if (inLineComment) { out += c; i += 1; continue; }
+    if (inBlockComment) {
+      if (c === '*' && i + 1 < src.length && src[i + 1] === '/') {
+        out += '*/';
+        i += 2;
+        inBlockComment = false;
+      } else {
+        out += c;
+        i += 1;
+      }
+      continue;
+    }
+    if (inStr) {
+      recordCode(i);
+      if (c === '\\' && i + 1 < src.length) {
+        out += src.slice(i, i + 2);
+        if (src[i + 1] === '\n') { i += 2; resetLine(i); }
+        else { recordCode(i + 1); i += 2; }
+      } else {
+        if (c === '"') inStr = false;
+        out += c;
+        i += 1;
+      }
+      continue;
+    }
+    if (inChr) {
+      recordCode(i);
+      if (c === '\\' && i + 1 < src.length) {
+        out += src.slice(i, i + 2);
+        if (src[i + 1] === '\n') { i += 2; resetLine(i); }
+        else { recordCode(i + 1); i += 2; }
+      } else {
+        if (c === "'") inChr = false;
+        out += c;
+        i += 1;
+      }
+      continue;
+    }
+    if (c === '/' && i + 1 < src.length && src[i + 1] === '/') {
+      inLineComment = true; out += '//'; i += 2; continue;
+    }
+    if (c === '/' && i + 1 < src.length && src[i + 1] === '*') {
+      inBlockComment = true; out += '/*'; i += 2; continue;
+    }
+    if (c === '"') { recordCode(i); inStr = true; out += c; i += 1; continue; }
+    if (c === "'") { recordCode(i); inChr = true; out += c; i += 1; continue; }
+
+    if (c === 'r' && (src.length - i > 6) &&
+        (i === 0 || !isIdent(src[i - 1])) &&
+        src.startsWith('return', i) &&
+        isWs(src[i + 6])) {
+      let p = i + 6;
+      while (p < src.length && (src[p] === ' ' || src[p] === '\t')) p += 1;
+      if (src.startsWith(cleanOld, p)) {
+        let q = p + cleanOld.length;
+        while (q < src.length && (src[q] === ' ' || src[q] === '\t')) q += 1;
+        if (q < src.length && src[q] === ';') {
+          let wrap = false;
+          if (lineHasCode && lineCodeLo < i) {
+            wrap = needsBraceWrap(src.slice(lineCodeLo, i), true);
+          } else if (!lineHasCode && prevCodeHi > prevCodeLo) {
+            wrap = needsBraceWrap(src.slice(prevCodeLo, prevCodeHi), false);
+          }
+          let indentEnd = lineStart;
+          while (indentEnd < i && (src[indentEnd] === ' ' || src[indentEnd] === '\t')) indentEnd += 1;
+          const indent = src.slice(lineStart, indentEnd);
+          if (wrap) {
+            out += `{\n${indent}  ${cleanNew};\n${indent}  ${cleanRet}\n${indent}}`;
+          } else {
+            out += `${cleanNew};\n${indent}${cleanRet}`;
+          }
+          recordCode(q);
+          i = q + 1;
+          continue;
         }
-        cur = prevStart;
       }
     }
-    const needsBraces = before.length > 0 && (
-      /(?:^|[\s};:])(?:if|else\s+if|while|for)\s*\(.*\)$/.test(before)
-      || /(?:^|[\s};:])else$/.test(before)
-      || (linePrefix.trim().length > 0 && (/^case\b.*:$/.test(before) || /(?:^|\s)default\s*:$/.test(before)))
-    );
-    if (needsBraces) {
-      return `${prefix}{\n${indent}  ${cleanNew};\n${indent}  ${tailRetStmt}\n${indent}}`;
-    }
-    return `${prefix}${cleanNew};\n${indent}${tailRetStmt}`;
-  });
+    recordCode(i);
+    out += c;
+    i += 1;
+  }
+  return out;
 }
 
 export function rewriteUniformGlobalBuffers(text, { fileBytes = null, sections = null, elfInfo = null } = {}) {
@@ -6419,8 +6759,8 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     return isLegacyOutput
       ? { pseudocode, lines, sourceMap: undefined, lossFlags, lossReasons, partial, completeness, userContextApplied, emitterId: wasmEmitterId }
       : { pseudocode, lines, sourceMap, lossFlags, lossReasons, partial, completeness, userContextApplied, emitterId: wasmEmitterId };
-  } catch {
-    return noteFallback('decompile', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('decompile', 'wasm_exception', err);
   }
 }
 
@@ -6704,8 +7044,8 @@ export function wasmDecompileX86_64Function({
 
     recordWasmCall('x86_64_decompile');
     return { pseudocode, lines, sourceMap, userContextApplied };
-  } catch {
-    return noteFallback('x86_64_decompile', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('x86_64_decompile', 'wasm_exception', err);
   }
 }
 
@@ -6798,8 +7138,8 @@ export function wasmDecompileX86_64SemanticFunction({
 
     recordWasmCall('x86_64_decompile');
     return { pseudocode, lines, sourceMap };
-  } catch {
-    return noteFallback('x86_64_decompile', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('x86_64_decompile', 'wasm_exception', err);
   }
 }
 
@@ -6921,8 +7261,8 @@ export function wasmRunResidentIrAndOptimize({
     recordWasmCall('resident_ir');
     recordWasmCall('ir_optimizer');
     return { stats, changedCount };
-  } catch {
-    return noteFallback('resident_ir', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('resident_ir', 'wasm_exception', err);
   } finally {
     if (handle) {
       try {
@@ -6987,8 +7327,8 @@ export function wasmDecodeRiscv64Batch(bytes, basePc = 0n) {
     }
     recordWasmCall('riscv64_decode');
     return out;
-  } catch {
-    return noteFallback('riscv64_decode', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('riscv64_decode', 'wasm_exception', err);
   }
 }
 
@@ -7222,8 +7562,8 @@ function runChunkedWasmStringScan(ex, bytes, ranges, {
     }
     recordWasmCall('strings');
     return combined;
-  } catch {
-    return noteFallback('strings', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('strings', 'wasm_exception', err);
   }
 }
 
@@ -7370,8 +7710,8 @@ export function wasmScanStringsFlat(bytes, ranges, opts = {}) {
     }
     recordWasmCall('strings');
     return flat;
-  } catch {
-    return noteFallback('strings', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('strings', 'wasm_exception', err);
   }
 }
 
@@ -7469,8 +7809,8 @@ export function wasmByteSearchFind(haystack, fromOffset, pattern, masks, foldAsc
 
     recordWasmCall('byte_search');
     return -1;
-  } catch {
-    return noteFallback('byte_search', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('byte_search', 'wasm_exception', err);
   }
 }
 
@@ -7555,8 +7895,8 @@ export function wasmSha256CompressBlocks(stateU32, bytes, offset, blockCount, op
     stateU32.set(tmpState);
     recordWasmCall('sha256');
     return true;
-  } catch {
-    noteFallback('sha256', 'wasm_exception');
+  } catch (err) {
+    noteFallback('sha256', 'wasm_exception', err);
     return false;
   }
 }
@@ -7651,8 +7991,8 @@ export function wasmSha256Hash(bytes, opts = {}) {
       }
       recordWasmCall('sha256');
       return out;
-    } catch {
-      return noteFallback('sha256', 'wasm_exception');
+    } catch (err) {
+      return noteFallback('sha256', 'wasm_exception', err);
     }
   }
 
@@ -7677,8 +8017,8 @@ export function wasmSha256Hash(bytes, opts = {}) {
     out.set(new Uint8Array(ex.memory.buffer, outPtr, 32));
     recordWasmCall('sha256');
     return out;
-  } catch {
-    return noteFallback('sha256', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('sha256', 'wasm_exception', err);
   }
 }
 
@@ -7773,8 +8113,8 @@ export function wasmExtractElfSymbols(
       }
       recordWasmCall('elf_symbols');
       return { count, buffer: outCopy.buffer, view: new DataView(outCopy.buffer) };
-    } catch {
-      return noteFallback('elf_symbols', 'wasm_exception');
+    } catch (err) {
+      return noteFallback('elf_symbols', 'wasm_exception', err);
     }
   }
 
@@ -7833,8 +8173,8 @@ export function wasmExtractElfSymbols(
       buffer: outCopy.buffer,
       view: new DataView(outCopy.buffer),
     };
-  } catch {
-    return noteFallback('elf_symbols', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('elf_symbols', 'wasm_exception', err);
   }
 }
 
@@ -7967,7 +8307,14 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
         if (disposed || activeProgramScanGeneration !== sessionGen) {
           throw new Error('program_scan:session_disposed');
         }
-        const total = count >>> 0;
+        if (!wordsU32 || typeof wordsU32.length !== 'number' || !wordsU32.buffer) {
+          throw new RangeError('program_scan:invalid_words');
+        }
+        const rawCount = count === undefined ? wordsU32.length : Number(count);
+        if (!Number.isInteger(rawCount) || rawCount < 0 || rawCount > wordsU32.length) {
+          throw new RangeError(`program_scan:count_out_of_bounds (${count} > ${wordsU32.length})`);
+        }
+        const total = rawCount >>> 0;
         let pos = 0;
         while (pos < total) {
           const n = Math.min(SUB_CHUNK_WORDS, total - pos);
@@ -8026,7 +8373,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
           } catch (err) {
             dispose();
             if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
-              noteFallback('program_scan', 'wasm_exception');
+              noteFallback('program_scan', 'wasm_exception', err);
             }
             throw err;
           } finally {
@@ -8040,8 +8387,8 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
         }
       },
     };
-  } catch {
-    return noteFallback('program_scan', 'wasm_exception');
+  } catch (err) {
+    return noteFallback('program_scan', 'wasm_exception', err);
   }
 }
 

@@ -29,9 +29,9 @@ export function runDiffInWorker(before, after, options = {}) {
   catch (error) { return Promise.reject(error instanceof Error ? error : new Error(String(error))); }
   return new Promise((resolve,reject)=>{
     let settled=false;
-    const finish=(fn,value)=>{if(settled)return;settled=true;signal?.removeEventListener('abort',onAbort);try{worker.terminate();}catch{}fn(value);};
+    const finish=(fn,value)=>{if(settled)return;settled=true;try{signal?.removeEventListener?.('abort',onAbort);}catch{}try{worker.terminate();}catch{}fn(value);};
     const onAbort=()=>finish(reject,abortError(signal));
-    signal?.addEventListener('abort',onAbort,{once:true});
+    try{signal?.addEventListener('abort',onAbort,{once:true});}catch(error){finish(reject,error);return;}
     worker.onmessage=(event)=>{const msg=event.data||{};if(msg.id!==id)return;if(msg.ok)finish(resolve,msg.result);else{const error=new Error(msg.error?.message||'Binary diff worker failed');error.name=msg.error?.name||'Error';if(msg.error?.code)error.code=msg.error.code;finish(reject,error);}};
     worker.onerror=(event)=>finish(reject,event?.error||new Error(event?.message||'Binary diff worker failed'));
     worker.onmessageerror=(event)=>finish(reject,event?.error||new Error('Binary diff worker message failed'));

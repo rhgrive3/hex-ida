@@ -85,6 +85,11 @@ export class ScanWorkerPool {
       p.cancel = () => {};
       return p;
     }
+    if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0) {
+      const p = Promise.reject(new TypeError('scan-pool: epoch must be a non-negative safe integer'));
+      p.cancel = () => {};
+      return p;
+    }
     if (epoch < this._minEpoch) {
       const p = Promise.reject(makeStaleError());
       p.cancel = () => {};
@@ -161,7 +166,13 @@ export class ScanWorkerPool {
     if (!Number.isSafeInteger(targetEpoch)) throw new TypeError('scan-pool: epoch must be a safe integer');
     if (targetEpoch + 1 > this._minEpoch) {
       this._minEpoch = targetEpoch + 1;
-      this._cancelledRequests.clear();
+      for (const key of [...this._cancelledRequests]) {
+        const sep = key.indexOf(':');
+        const keyEpoch = sep > 0 ? Number(key.slice(0, sep)) : NaN;
+        if (!Number.isFinite(keyEpoch) || keyEpoch < this._minEpoch) {
+          this._cancelledRequests.delete(key);
+        }
+      }
     }
 
     for (let i = this._queue.length - 1; i >= 0; i--) {

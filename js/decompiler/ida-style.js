@@ -374,6 +374,15 @@ function dropRedundantParens(code) {
           break;
         }
       }
+      // 1b. Whole RHS of assignment `x = (expr);` or `return (expr);` (parity with ida_passes_wasm.cpp)
+      if (afterText[0] === ';' && (!inner.includes(',') || splitTop(inner, ',').length === 1) && !/^\{/.test(inner)) {
+        const rhsEq = prev === '=' && !/[=!<>]=$/.test(before);
+        if (rhsEq || /(?:^|[^A-Za-z0-9_])return$/.test(before)) {
+          s = s.slice(0, i) + inner + s.slice(close + 1);
+          changed = true;
+          break;
+        }
+      }
       // `(cmp) ? a : b`: the conditional operator binds looser than any binary operator
       if (afterText[0] === '?' && (!/[?=,]/.test(inner) || !/[?=,]/.test(inner.replace(/[<>!=]=|==/g, '  '))) && (!prev || /[(,:?]/.test(prev) || (prev === '=' && !/[=!<>]=$/.test(before)) || /(?:^|[^A-Za-z0-9_])return$/.test(before))) {
         s = s.slice(0, i) + inner + s.slice(close + 1);

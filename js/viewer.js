@@ -26,7 +26,30 @@ const HEX_TARGET_RE = /^#?0x[0-9a-f]+$/i;
 const MAX_SAFE_ROW = BigInt(Number.MAX_SAFE_INTEGER);
 
 function rowIdentity(rowBig) { return rowBig <= MAX_SAFE_ROW ? Number(rowBig) : rowBig; }
-function toRowBig(row) { return typeof row === 'bigint' ? row : BigInt(row); }
+function tryRowBig(row) {
+  if (typeof row === 'bigint') return row;
+  if (typeof row === 'number') return Number.isFinite(row) ? BigInt(Math.trunc(row)) : null;
+  if (typeof row === 'string') {
+    const trimmed = row.trim();
+    if (!trimmed) return null;
+    try { return BigInt(trimmed); } catch { return null; }
+  }
+  return null;
+}
+function toRowBig(row) {
+  const parsed = tryRowBig(row);
+  return parsed == null ? 0n : parsed;
+}
+function tryAddrBig(addr) {
+  if (typeof addr === 'bigint') return addr;
+  if (typeof addr === 'number') return Number.isSafeInteger(addr) ? BigInt(addr) : null;
+  if (typeof addr === 'string') {
+    const trimmed = addr.trim();
+    if (!trimmed) return null;
+    try { return BigInt(trimmed); } catch { return null; }
+  }
+  return null;
+}
 function sameRow(a, b) { if (a == null || b == null) return false; if (typeof a === 'bigint' || typeof b === 'bigint') return toRowBig(a) === toRowBig(b); return a === b; }
 function bigMin(a, b) { return a < b ? a : b; }
 function bigMax(a, b) { return a > b ? a : b; }
@@ -196,14 +219,16 @@ export class CodeViewer {
 
   topRow() {
     if (!this.totalRows) return 0;
-    const local = Math.max(0, this.baseRow + Math.floor(this.vp.scrollTop / this.rowH));
+    const st = Number.isFinite(this.vp.scrollTop) ? Math.max(0, this.vp.scrollTop) : 0;
+    const local = Math.max(0, this.baseRow + Math.floor(st / this.rowH));
     if (this._bigRows()) return rowIdentity(bigMax(0n, bigMin(this.totalRowsBig - 1n, this.pageRow + BigInt(local))));
     return Math.max(0, Math.min(this.totalRows - 1, local));
   }
 
   rowOfAddress(addr) {
     if (!this.region || addr == null) return null;
-    const address = BigInt(addr);
+    const address = tryAddrBig(addr);
+    if (address == null) return null;
     const rel = address - this.region.vmAddr;
     if (rel < 0n || rel >= this.region.size) return null;
     if (this.isVariableAsm()) {
@@ -532,14 +557,19 @@ export class CodeViewer {
 
   clampRow(row) {
     if (!this.totalRows) return 0;
-    if (this._bigRows()) return rowIdentity(bigMax(0n, bigMin(this.totalRowsBig - 1n, toRowBig(row))));
-    return Math.max(0, Math.min(this.totalRows - 1, row));
+    const parsed = tryRowBig(row);
+    if (parsed == null) return 0;
+    if (this._bigRows()) return rowIdentity(bigMax(0n, bigMin(this.totalRowsBig - 1n, parsed)));
+    const num = Number(parsed);
+    return Math.max(0, Math.min(this.totalRows - 1, Number.isFinite(num) ? num : 0));
   }
 
   goToRow(row, where = 'third') {
     if (!this.totalRows) return;
-    if (this._bigRows()) { this._goToRowPaged(row, where); return; }
-    row = this.clampRow(row);
+    const parsed = tryRowBig(row);
+    if (parsed == null) return;
+    if (this._bigRows()) { this._goToRowPaged(parsed, where); return; }
+    row = this.clampRow(parsed);
     const vpH = this.vp.clientHeight;
     let lead = 0;
     if (where === 'center') lead = Math.max(0, Math.floor((vpH - this.rowH) / 2));
@@ -556,7 +586,9 @@ export class CodeViewer {
   }
 
   _goToRowPaged(row, where) {
-    const target = bigMax(0n, bigMin(this.totalRowsBig - 1n, toRowBig(row)));
+    const parsed = tryRowBig(row);
+    if (parsed == null) return;
+    const target = bigMax(0n, bigMin(this.totalRowsBig - 1n, parsed));
     const vpH = this.vp.clientHeight;
     let lead = 0;
     if (where === 'center') lead = Math.max(0, Math.floor((vpH - this.rowH) / 2));
@@ -576,7 +608,8 @@ export class CodeViewer {
   }
 
   _goToKnownVariableAddress(address, where = 'third') {
-    const target = BigInt(address);
+    const target = tryAddrBig(address);
+    if (target == null) return false;
     const row = findVariableRow(this.variableRows, target);
     if (row < 0) return false;
     this.goToRow(row, where);
@@ -585,7 +618,8 @@ export class CodeViewer {
 
   goToAddress(addr) {
     if (!this.region || addr == null) return false;
-    const target = BigInt(addr);
+    const target = tryAddrBig(addr);
+    if (target == null) return false;
     const rel = target - this.region.vmAddr;
     if (rel < 0n || rel >= this.region.size) return false;
     if (this.isVariableAsm()) {
@@ -857,14 +891,14 @@ export class CodeViewer {
   _onScroll() { this.invalidate(); clearTimeout(this.idleTimer); this.idleTimer=setTimeout(() => this._rebase(), IDLE_MS); }
   _rebase() {
     if (!this.maxBase || !this.totalRows || this.isVariableAsm()) return;
-    const windowPx=this.windowRows*this.rowH, vpH=this.vp.clientHeight, st=this.vp.scrollTop, lo=windowPx*0.25, hi=windowPx*0.75-vpH;
+    const windowPx=this.windowRows*this.rowH, vpH=this.vp.clientHeight, st=Number.isFinite(this.vp.scrollTop)?Math.max(0,this.vp.scrollTop):0, lo=windowPx*0.25, hi=windowPx*0.75-vpH;
     if(st>lo&&st<hi)return;
     const target=Math.max(0,(windowPx-vpH)/2); let delta=Math.round((st-target)/this.rowH);
     if (this._bigRows()) {
       let page = this.pageRow + BigInt(delta);
-      const maxPage = this.totalRowsBig - 1n - BigInt(this.maxBase);
+      const maxPage = this.totalRowsBig > BigInt(this.windowRows) ? this.totalRowsBig - BigInt(this.windowRows) : 0n;
       if (page < 0n) page = 0n;
-      if (maxPage > 0n && page > maxPage) page = maxPage;
+      if (page > maxPage) page = maxPage;
       const shift = Number(page - this.pageRow);
       if (!shift) return;
       this.pageRow = page; this.vp.scrollTop = st - shift * this.rowH; this.invalidate(); return;
@@ -876,9 +910,9 @@ export class CodeViewer {
   _render() {
     this.frame=0;
     // Read all layout metrics BEFORE any DOM writes to avoid layout thrash.
-    const rowH=this.rowH;
-    const vpH=this.vp.clientHeight;
-    const scrollTop=this.vp.scrollTop;
+    const rowH=Number.isFinite(this.rowH)&&this.rowH>0?this.rowH:24;
+    const vpH=Number.isFinite(this.vp.clientHeight)?Math.max(0,this.vp.clientHeight):0;
+    const scrollTop=Number.isFinite(this.vp.scrollTop)?Math.max(0,this.vp.scrollTop):0;
     const trackH=this.track?this.track.clientHeight:0;
     const visible=Math.max(1,Math.floor(vpH/rowH));
 

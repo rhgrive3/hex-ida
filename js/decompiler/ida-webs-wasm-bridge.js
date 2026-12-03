@@ -48,7 +48,9 @@ function encodeNulList(items) {
   const chunks = [];
   let total = 0;
   for (let i = 0; i < items.length; i++) {
-    const b = textEncoder.encode(items[i]);
+    const s = String(items[i]);
+    if (s.includes('\0')) return null;
+    const b = textEncoder.encode(s);
     chunks.push(b);
     total += b.length + 1;
   }
@@ -99,6 +101,10 @@ export function splitWebsWasm(recs, opts = null) {
   // Encode candidates & pre-checked taken names (k = 2..32 for each candidate)
   const candList = candidates ? [...candidates] : [];
   const candBytes = encodeNulList(candList);
+  if (candBytes === null) {
+    recordFallback('ida_webs_full:embedded_nul');
+    return undefined;
+  }
 
   const takenList = [];
   if (typeof nameTaken === 'function') {
@@ -111,6 +117,10 @@ export function splitWebsWasm(recs, opts = null) {
     }
   }
   const takenBytes = encodeNulList(takenList);
+  if (takenBytes === null) {
+    recordFallback('ida_webs_full:embedded_nul');
+    return undefined;
+  }
 
   const outEditsCap = Math.max(n + 32, 64);
   const outAddedCap = Math.max(n + 16, 64);

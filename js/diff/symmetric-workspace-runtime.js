@@ -281,7 +281,7 @@ export function installSymmetricWorkspaceDiff(app) {
       if (!entry.controller?.signal.aborted && entry.diffKey === diffKey && entry.baseline === baseline) {
         return joinSharedDiff(entry, signal);
       }
-      if (!entry.controller?.signal.aborted && (entry.revision !== revision || entry.baseline !== baseline)) {
+      if (!entry.controller?.signal.aborted) {
         try { entry.controller?.abort('diff-superseded'); } catch { recordFallback('symmetric-workspace-runtime:catch_L284'); }
       }
     }
@@ -343,7 +343,8 @@ export function installSymmetricWorkspaceDiff(app) {
         fingerprintVersion:before.fingerprintVersion,
         evidenceSymmetric:true,
       };
-      workspace.diffState = result;
+      throwIfAborted(sharedSignal);
+      if (workspace.busy === task) workspace.diffState = result;
       return result;
     })().finally(() => { if (workspace.busy === task) workspace.busy = null; });
     const entry = { task, controller, waiters:0, settled:false, diffKey, baseline, revision };
