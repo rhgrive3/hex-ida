@@ -6,7 +6,9 @@
   .product-ui-ready .statusbar { padding-bottom: calc(var(--ui-safe-bottom) + 58px); }
   .product-ui-ready .ui-card-grid { grid-template-columns: 1fr; }
   .product-ui-ready .ui-screen { max-width: 760px; }
-  .product-ui-ready .addrbar .addr-fn { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .product-ui-ready .addrbar .addr-cur { flex: 0 0 auto; }
+  .product-ui-ready .addrbar .addr-region { flex: 0 0 auto; min-width: 4ch; max-width: 14ch; overflow: hidden; text-overflow: ellipsis; }
+  .product-ui-ready .addrbar .addr-fn { flex: 0 0 auto; min-width: 8ch; max-width: 22ch; overflow: hidden; text-overflow: ellipsis; }
   .product-ui-ready .addrbar .addr-pseudo,
   .product-ui-ready .addrbar .addr-xrefs { min-height: var(--ui-touch); padding: 6px 12px; }
   .product-ui-ready .ui-command-results {
@@ -31,8 +33,24 @@
   .product-ui-ready .ui-delta-btn,
   .product-ui-ready .ui-explorer-filter-chip,
   .product-ui-ready .ui-explorer-sort,
-  .product-ui-ready .ui-command-result {
-    min-height: var(--ui-touch);
+  .product-ui-ready .ui-command-result,
+  .product-ui-ready .addrbar .addr-search,
+  .addrbar .addr-search,
+  .segmented .seg,
+  .tb-btn.pill,
+  #btn-explain,
+  .integrity-banner-close,
+  .graph-tools .tb-btn,
+  .sheet-head .tb-btn,
+  .sheet-done,
+  .chip {
+    min-height: var(--ui-touch, 44px);
+  }
+  .integrity-banner-close,
+  .graph-tools .tb-btn,
+  .sheet-head .tb-btn,
+  .sheet-done {
+    min-width: var(--ui-touch, 44px);
   }
   .product-ui-ready .sheet input,
   .product-ui-ready .sheet select,
@@ -114,7 +132,7 @@
   .product-ui-ready .ui-code-route .addrbar { min-height: 34px; padding-block: 3px; }
   .product-ui-ready .ui-code-route .addr-range { display: none; }
   /* The range is hidden here, so the quick action pills take the free space. */
-  .product-ui-ready .ui-code-route .addrbar .addr-fn { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .product-ui-ready .ui-code-route .addrbar .addr-fn { flex: 0 0 auto; min-width: 8ch; max-width: 22ch; overflow: hidden; text-overflow: ellipsis; }
   .product-ui-ready .ui-code-route .addrbar .addr-pseudo,
   .product-ui-ready .ui-code-route .addrbar .addr-xrefs { min-height: var(--ui-touch); padding: 6px 12px; }
   .product-ui-ready .ui-code-route .addrbar .addr-pseudo:not([hidden]) { margin-left: auto; }
@@ -189,6 +207,8 @@
   .product-ui-ready .ui-delta-strip { padding-right: calc(72px + var(--ui-safe-right, 0px)); }
   .product-ui-ready .ui-route-host { padding-top: var(--ui-space-2); padding-right: calc(72px + var(--ui-safe-right)); padding-bottom: var(--ui-space-2); }
   .product-ui-ready .ui-code-route .statusbar { padding-bottom: 0; padding-right: 70px; }
+  .product-ui-ready .ui-code-route .addrbar { margin-right: calc(66px + var(--ui-safe-right)); }
+  .product-ui-ready .ui-code-route .colhead { margin-right: calc(66px + var(--ui-safe-right)); }
   .product-ui-ready .ui-code-route .viewwrap { margin-right: calc(66px + var(--ui-safe-right)); }
   .product-ui-ready .ui-code-route .selbar { margin-right: 66px; }
   .product-ui-ready .ui-code-route .selbar { margin-right: calc(66px + var(--ui-safe-right)); }
@@ -197,6 +217,30 @@
   .product-ui-ready .ui-graph-host,
   .product-ui-ready .ui-graph-shell > .graph-host,
   .product-ui-ready .ui-graph-shell > svg { min-height: 230px; }
+}
+
+
+@media (max-width: 899px) and (orientation: landscape) and (max-height: 300px) {
+  .product-ui-ready .ui-bottom-nav {
+    top: calc(var(--ui-safe-top) + 82px);
+    padding: 2px max(2px, var(--ui-safe-right)) 2px 2px;
+    gap: 1px;
+  }
+  .product-ui-ready .ui-nav-item {
+    min-height: 0;
+    height: 100%;
+    padding: 1px 2px;
+    gap: 1px;
+    overflow: hidden;
+  }
+  .product-ui-ready .ui-nav-icon {
+    width: 13px;
+    height: 13px;
+  }
+  .product-ui-ready .ui-nav-label {
+    font-size: 9px;
+    line-height: 1.05;
+  }
 }
 
 .product-ui-ready.ui-keyboard-open .ui-bottom-nav { transform: translateY(110%); pointer-events: none; }
@@ -237,9 +281,9 @@
     scrollbar-width: none;
   }
   .addrbar::-webkit-scrollbar { display: none; }
-  .addr-search,
+  .addrbar .addr-search,
   .chip {
-    min-height: 44px;
+    min-height: var(--ui-touch, 44px);
   }
   input[type="password"],
   .ui-pseudocode-find input {

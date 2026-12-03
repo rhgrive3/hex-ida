@@ -44,7 +44,7 @@
   --code-size: 13px;
   --note-size: 11.5px;
   --addr-w: 11ch;      /* fits a 10-digit VM address without clipping */
-  --hex-w: 12ch;
+  --hex-w: 18ch;
   --mn-w: 8ch;
   --radius: 10px;
 
@@ -248,15 +248,18 @@ button { font: inherit; color: inherit; }
   font-weight: 600;
 }
 .addrbar {
+  flex: 0 0 auto;
   display: flex; align-items: baseline; gap: 10px;
   padding: 5px 12px;
   background: var(--surface-2);
   border-bottom: 0.5px solid var(--separator-2);
   font-size: 12px;
-  white-space: nowrap; overflow: hidden;
+  white-space: nowrap; overflow-x: auto; overflow-y: hidden;
+  -webkit-overflow-scrolling: touch; scrollbar-width: none;
 }
-.addr-cur { font-weight: 600; font-size: 13px; }
-.addr-region { color: var(--label-2); overflow: hidden; text-overflow: ellipsis; }
+.addrbar::-webkit-scrollbar { display: none; }
+.addr-cur { flex: 0 0 auto; font-weight: 600; font-size: 13px; }
+.addr-region { flex: 0 0 auto; max-width: 18ch; color: var(--label-2); overflow: hidden; text-overflow: ellipsis; }
 .addr-range { margin-left: auto; color: var(--label-3); font-size: 11px; }
 /* Address bar parts are controls: the address jumps, the section switches,
    the function opens, 検索 searches. They read as tappable but stay compact. */
@@ -275,7 +278,7 @@ button { font: inherit; color: inherit; }
   border: 0; background: transparent;
   font: inherit; font-size: 12px; font-weight: 600;
   color: var(--fn-accent, var(--accent));
-  min-width: 0; max-width: 40%;
+  flex: 0 0 auto; min-width: 6ch; max-width: max(22ch, 40%);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .addrbar .addr-search {
@@ -357,7 +360,7 @@ button { font: inherit; color: inherit; }
   :root.size-m { --line-h: 28px; }
 }
 .rows > .row .c-addr  { color: var(--code-addr); }
-.rows > .row .c-hex   { color: var(--code-hex); }
+.rows > .row .c-hex   { color: var(--code-hex); overflow: hidden; text-overflow: ellipsis; }
 .rows > .row .c-mn    { color: var(--code-mn); font-weight: 600; }
 .rows > .row .c-ops   { color: var(--code-reg); overflow: hidden; text-overflow: clip; }
 .rows > .row .c-ascii { color: var(--code-addr); }

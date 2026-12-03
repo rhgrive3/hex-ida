@@ -278,10 +278,22 @@ html.ai-docked .ai-launcher { right: calc(var(--ai-panel-width) + var(--ui-space
 .ai-dialog-confirm { border-color: var(--ui-accent); background: var(--ui-accent); color: var(--ui-surface); }
 .ai-dialog-confirm.danger { border-color: var(--ui-danger); background: var(--ui-danger); }
 
-/* Fingers, not cursors: nothing in the header may be a 28px target. */
+/* Fingers, not cursors: nothing in the panel may be under 44px on coarse pointers. */
 @media (pointer: coarse) {
-  .ai-session-button, .ai-model-chip { min-height: 36px; }
-  .ai-icon-button { min-width: 40px; min-height: 40px; }
+  .ai-panel .ai-seg,
+  .ai-panel .ai-session-button,
+  .ai-panel .ai-chip,
+  .ai-panel .ai-model-chip,
+  .ai-panel .ai-send,
+  .ai-panel .ai-dialog-cancel,
+  .ai-panel .ai-dialog-confirm {
+    min-height: var(--ui-touch, 44px);
+  }
+  .ai-panel .ai-icon-button,
+  .ai-panel .ai-send {
+    min-width: var(--ui-touch, 44px);
+    min-height: var(--ui-touch, 44px);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
