@@ -630,11 +630,16 @@ export class StdioFrameDecoder {
         continue;
       }
 
-      // Content-Length framed JSON-RPC
-      let sepIdx = this.buffer.indexOf('\r\n\r\n');
+      // Content-Length framed JSON-RPC (choose earliest separator so LF-only frames before CRLF frames are never skipped)
+      const crlfIdx = this.buffer.indexOf('\r\n\r\n');
+      const lfIdx = this.buffer.indexOf('\n\n');
+      let sepIdx = -1;
       let sepLen = 4;
-      if (sepIdx < 0) {
-        sepIdx = this.buffer.indexOf('\n\n');
+      if (crlfIdx >= 0 && (lfIdx < 0 || crlfIdx <= lfIdx)) {
+        sepIdx = crlfIdx;
+        sepLen = 4;
+      } else if (lfIdx >= 0) {
+        sepIdx = lfIdx;
         sepLen = 2;
       }
       if (sepIdx < 0) {

@@ -32,12 +32,17 @@ jobs:
       seed: ${{ steps.gen.outputs.seed }}
     steps:
       - id: gen
+        env:
+          INPUT_SEED: ${{ inputs.seed }}
         run: |
-          RAW="${{ inputs.seed }}"
+          RAW="$INPUT_SEED"
           if [ -z "$RAW" ] || [ "$RAW" = "random" ]; then
             SEED=$(od -An -tu4 -N4 /dev/urandom | tr -d ' ')
-          else
+          elif printf '%s' "$RAW" | grep -Eq '^[0-9]+$'; then
             SEED="$RAW"
+          else
+            echo "Invalid seed input" >&2
+            exit 1
           fi
           echo "seed=$SEED" >> "$GITHUB_OUTPUT"
           echo "Using audit seed: $SEED"
@@ -63,15 +68,28 @@ jobs:
           gh release download fixtures-bainary-test --repo "${{ github.repository }}" -D /tmp/bainary-test --clobber
           ls -lh /tmp/bainary-test/bainary-test
       - name: Run semantic audit shard ${{ matrix.shard }}/10
+        env:
+          INPUT_STRICT: ${{ inputs.strict }}
+          INPUT_COUNT: ${{ inputs.count || '500' }}
+          PREPARED_SEED: ${{ needs.prepare-seed.outputs.seed }}
+          SHARD_INDEX: ${{ matrix.shard }}
         run: |
+          if ! printf '%s' "$INPUT_COUNT" | grep -Eq '^[0-9]+$'; then
+            echo "Invalid count input" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$PREPARED_SEED" | grep -Eq '^[0-9]+$'; then
+            echo "Invalid prepared seed" >&2
+            exit 1
+          fi
           STRICT_FLAG=""
-          if [ "${{ inputs.strict }}" = "true" ]; then STRICT_FLAG="--strict"; fi
+          if [ "$INPUT_STRICT" = "true" ]; then STRICT_FLAG="--strict"; fi
           node scripts/bainary-test-audit.mjs \
             --binary=/tmp/bainary-test/bainary-test \
-            --count="${{ inputs.count || '500' }}" \
-            --seed="${{ needs.prepare-seed.outputs.seed }}" \
-            --shard="${{ matrix.shard }}/10" \
-            --json-out="$RUNNER_TEMP/audit/shard-${{ matrix.shard }}.json" \
+            --count="$INPUT_COUNT" \
+            --seed="$PREPARED_SEED" \
+            --shard="$SHARD_INDEX/10" \
+            --json-out="$RUNNER_TEMP/audit/shard-$SHARD_INDEX.json" \
             $STRICT_FLAG
       - uses: actions/upload-artifact@v7
         with:
@@ -96,15 +114,22 @@ jobs:
           path: ${{ runner.temp }}/audit-merged
           merge-multiple: true
       - name: Merge 10-shard audit results
+        env:
+          INPUT_STRICT: ${{ inputs.strict }}
+          PREPARED_SEED: ${{ needs.prepare-seed.outputs.seed }}
         run: |
+          if ! printf '%s' "$PREPARED_SEED" | grep -Eq '^[0-9]+$'; then
+            echo "Invalid prepared seed" >&2
+            exit 1
+          fi
           STRICT_FLAG=""
-          if [ "${{ inputs.strict }}" = "true" ]; then STRICT_FLAG="--strict"; fi
+          if [ "$INPUT_STRICT" = "true" ]; then STRICT_FLAG="--strict"; fi
           node scripts/bainary-test-audit.mjs \
             --merge="$RUNNER_TEMP/audit-merged" \
             --summary-md="$RUNNER_TEMP/summary.md" \
             --json-out="$RUNNER_TEMP/summary.json" \
             $STRICT_FLAG
-          echo "Seed used: \`${{ needs.prepare-seed.outputs.seed }}\`" >> "$RUNNER_TEMP/summary.md"
+          printf 'Seed used: `%s`\n' "$PREPARED_SEED" >> "$RUNNER_TEMP/summary.md"
           cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:

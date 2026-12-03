@@ -265,7 +265,7 @@ const CURATED_PACK_SPECS = [
           void *swift_task_alloc(size_t size);
           void swift_task_dealloc(void *ptr);
           void swift_task_switch(void *context, void *resumeFn, void *executor);
-          void swift_slowAlloc(size_t bytes, size_t alignMask);
+          void *swift_slowAlloc(size_t bytes, size_t alignMask);
           void swift_slowDealloc(void *ptr, size_t bytes, size_t alignMask);
 
           /* Darwin / Mach / dyld / os_log / Anti-tamper */

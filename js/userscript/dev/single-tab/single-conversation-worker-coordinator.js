@@ -449,7 +449,7 @@ function anchorsOverlap(left, right) {
 function sameAnchor(left, right) {
   const leftId = String(left?.id || '');
   const rightId = String(right?.id || '');
-  if (leftId && rightId && leftId === rightId) return true;
+  if (leftId && rightId) return leftId === rightId;
   const leftText = String(left?.text || '').replace(/\s+/g, ' ').trim();
   const rightText = String(right?.text || '').replace(/\s+/g, ' ').trim();
   return !!leftText && leftText === rightText;

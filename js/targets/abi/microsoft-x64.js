@@ -77,7 +77,7 @@ export function parameterClass(parameter) {
   const intrinsicBits = !pointer ? (/__m512/.test(type) ? 512 : /__m256/.test(type) ? 256 : /__m128/.test(type) ? 128 : null) : null;
   const vector = !pointer && (parameter?.vector === true || intrinsicBits != null
     || /vector|simd|sse|__m128|__m256|__m512/.test(`${type} ${abiClass}`));
-  const floating = !aggregate && !pointer && (parameter?.floating === true || /(^|\s)(?:float|double)(?:\s|$)|\bfp\b/.test(`${type} ${abiClass}`));
+  const floating = !aggregate && !pointer && (parameter?.floating === true || /(^|\s)(?:float|double|f32|f64)(?:\s|$)|\bfp\b/.test(`${type} ${abiClass}`));
   const aggregateLayoutPresent = aggregate && aggregateLayoutDescriptorPresent(parameter);
   const aggregateLayout = aggregate && aggregateLayoutPresent ? canonicalAggregateLayout(parameter) : null;
   const aggregateLayoutProven = !aggregate || !aggregateLayoutPresent || aggregateLayout != null;
@@ -278,7 +278,7 @@ export function classifyMicrosoftX64ReturnDecision(prototype, options = {}) {
   // `__m256*` spellings are 256-bit vectors, not 128-bit or integer scalars.
   const typeAndClass = `${type} ${abiClass}`;
   const vector = !isPointerType && (prototype?.vector === true || /vector|simd|sse|__m128|__m256|__m512/.test(typeAndClass));
-  const floating = !isPointerType && (vector || /(^|\s)(?:float|double)(?:\s|$)|\bfp\b/.test(typeAndClass));
+  const floating = !isPointerType && (vector || /(^|\s)(?:float|double|f32|f64)(?:\s|$)|\bfp\b/.test(typeAndClass));
   // A call-site options.returnBits is a return-width override with the same
   // authority as options.returnType/returnClass (#5636): it must outrank the
   // prototype's own (possibly stale/coarser) width metadata, matching the

@@ -248,8 +248,13 @@ static void walk_array_uses(TidyCtx& c, uint32_t nid, uint32_t item_idx,
     int32_t aid = c.find_array(n.text);
     if (aid >= 0 && u32_arr_mask[aid]) {
       uint32_t poff = out_paths.len;
-      for (uint32_t k = 0u; k < plen; ++k) out_paths.push(c.arena, pstack[k]);
-      out_uses.push(c.arena, {static_cast<uint32_t>(aid), item_idx, poff, plen});
+      bool pushed_all = true;
+      for (uint32_t k = 0u; k < plen; ++k) {
+        if (!out_paths.push(c.arena, pstack[k])) { pushed_all = false; break; }
+      }
+      if (pushed_all && out_paths.len == poff + plen) {
+        out_uses.push(c.arena, {static_cast<uint32_t>(aid), item_idx, poff, plen});
+      }
     }
     return;
   }
@@ -1772,6 +1777,7 @@ void TidyCtx::run_narrowing_passes() {
   // ── Pass 1b-array: unsigned int arr[N] -> int arr[N] (L1322-1524) ──
   if (arrays.len > 0u) {
     uint8_t* u32_mask = arena.alloc_zero<uint8_t>(arrays.len);
+    if (!u32_mask) return;
     uint32_t u32_cnt = 0u;
     for (uint32_t ai = 0u; ai < arrays.len; ++ai) {
       uint32_t bit = vars.len + ai;

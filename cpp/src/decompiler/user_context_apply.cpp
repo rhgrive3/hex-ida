@@ -1078,9 +1078,11 @@ static void strip_outer_parens(const char* s, uint32_t* io_a, uint32_t* io_b) {
 // When `require_byte_stride` is true (because `+ offset` arithmetic applies to this span),
 // returns false if any cast prefix is NOT a 1-byte-stride cast (e.g. rejects `(uint32_t *)p + 4`).
 static bool strip_casts_and_parens(
-    const char* s, uint32_t* io_a, uint32_t* io_b, bool require_byte_stride = false) {
+    const char* s, uint32_t* io_a, uint32_t* io_b, bool require_byte_stride = false,
+    bool* out_saw_byte_cast = nullptr) {
   uint32_t a = *io_a;
   uint32_t b = *io_b;
+  if (out_saw_byte_cast) *out_saw_byte_cast = false;
   for (uint32_t iter = 0u; iter < 8u; ++iter) {
     while (a < b && is_space(s[a])) ++a;
     while (b > a && is_space(s[b - 1u])) --b;
@@ -1104,6 +1106,7 @@ static bool strip_casts_and_parens(
     const uint32_t cast_len = (close - 1u) - (a + 1u);
     if (require_byte_stride) {
       if (!is_byte_stride_cast_token(cast_ptr, cast_len)) return false;
+      if (out_saw_byte_cast) *out_saw_byte_cast = true;
       a = close;
       continue;
     }
@@ -1130,10 +1133,24 @@ static bool parse_u32_lit_with_suffix(const char* s, uint32_t a, uint32_t b, uin
   return parse_u32_num(s + a, b - a, out);
 }
 
-// Parse a scaled index term like `i * 16`, `16 * i`, `(int64_t)i * 16`, or `i << 4`.
+// Parse a scaled index term like `i * 16`, `16 * i`, `(int64_t)i * 16`, or `(i << 4)`.
 static bool parse_scaled_index_term(
     const char* s, uint32_t a, uint32_t b,
-    uint32_t* out_idx_a, uint32_t* out_idx_b, uint32_t* out_stride) {
+    uint32_t* out_idx_a, uint32_t* out_idx_b, uint32_t* out_stride,
+    bool require_parens_for_shift = false) {
+  uint32_t trim_a = a, trim_b = b;
+  while (trim_a < trim_b && is_space(s[trim_a])) ++trim_a;
+  while (trim_b > trim_a && is_space(s[trim_b - 1u])) --trim_b;
+  bool outer_parenthesized = false;
+  if (trim_a < trim_b && s[trim_a] == '(' && s[trim_b - 1u] == ')') {
+    uint32_t pd = 1u, pc = trim_a + 1u;
+    while (pc < trim_b && pd > 0u) {
+      if (s[pc] == '(') ++pd;
+      else if (s[pc] == ')') --pd;
+      ++pc;
+    }
+    outer_parenthesized = (pd == 0u && pc == trim_b);
+  }
   strip_casts_and_parens(s, &a, &b);
   if (a >= b) return false;
   uint32_t d = 0u;
@@ -1164,6 +1181,7 @@ static bool parse_scaled_index_term(
   };
 
   if (is_shift) {
+    if (require_parens_for_shift && !outer_parenthesized) return false;
     uint32_t sh = 0u;
     if (!is_clean_ident(la, lb) || !parse_u32_lit_with_suffix(s, ra, rb, &sh) || sh > 20u) {
       return false;
@@ -1469,7 +1487,7 @@ static bool try_parse_const_or_scaled_sum(
       continue;
     }
     if (!term_neg[ti] && !*io_has_scaled && !local_scaled &&
-        parse_scaled_index_term(s, term_s[ti], term_e[ti], &sia, &sib, &sst)) {
+        parse_scaled_index_term(s, term_s[ti], term_e[ti], &sia, &sib, &sst, true)) {
       local_scaled = true;
       continue;
     }
@@ -1670,7 +1688,7 @@ static uint32_t try_rewrite_struct_deref(
       }
       if (!term_neg[ti]) {
         uint32_t sia = 0u, sib = 0u, sst = 0u;
-        if (!has_scaled && parse_scaled_index_term(line, ta, tb, &sia, &sib, &sst)) {
+        if (!has_scaled && parse_scaled_index_term(line, ta, tb, &sia, &sib, &sst, true)) {
           has_scaled = true;
           idx_a = sia;
           idx_b = sib;
@@ -2977,7 +2995,11 @@ static void try_propagate_assign_struct_binding(
     if (!parse_u32_lit_with_suffix(line, op_pos + 1u, rb, &mag) || mag > 0x7FFFFFFFu) return;
     add_off = is_sub ? -static_cast<int32_t>(mag) : static_cast<int32_t>(mag);
     rb = op_pos;
-    if (!strip_casts_and_parens(line, &ra, &rb, true)) return;
+    bool saw_byte_cast = false;
+    if (!strip_casts_and_parens(line, &ra, &rb, true, &saw_byte_cast)) return;
+    // Bare `p + 1` without a byte-stride cast (e.g. `(uintptr_t)p + 48` or `(uint8_t *)p + 8`)
+    // is C pointer arithmetic scaled by sizeof(*p), not a 1-byte offset.
+    if (!saw_byte_cast) return;
   } else {
     if (!strip_casts_and_parens(line, &ra, &rb, false)) return;
   }
@@ -3054,8 +3076,10 @@ HexStatus apply_user_context_to_text(
     return HEX_ERR_INVALID_ARG;
   }
   OutBuf out{out_buf, out_cap, 0u, false};
-  LocalStructBindings local_structs{};
-  LocalArrayBindings local_arrays{};
+  static LocalStructBindings local_structs;
+  static LocalArrayBindings local_arrays;
+  local_structs.count = 0u;
+  local_arrays.count = 0u;
   bool cxx_rename_a1 = false;
   bool cxx_rename_x0 = false;
 

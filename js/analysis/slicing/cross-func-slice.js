@@ -257,11 +257,23 @@ export function runCrossFuncSlice(program, seed, opts = {}) {
     }
   }
 
+  const visitedNodeIds = new Set(nodes.map((n) => n.id));
+  const visitedFuncKeys = new Set(nodes.map((n) => n.funcVa));
+  const prunedEdges = edges.filter((e) => {
+    const queuedEndpoint = direction === SLICE_DIRECTION.BACKWARD ? e.from : e.to;
+    const sourceEndpoint = direction === SLICE_DIRECTION.BACKWARD ? e.to : e.from;
+    if (!visitedNodeIds.has(queuedEndpoint)) return false;
+    if (visitedNodeIds.has(sourceEndpoint)) return true;
+    const sep = String(sourceEndpoint).indexOf('::');
+    const srcFunc = sep >= 0 ? String(sourceEndpoint).slice(0, sep) : String(sourceEndpoint);
+    return visitedFuncKeys.has(srcFunc);
+  });
+
   return {
     direction,
     seed: { funcVa: startFuncKey, port: String(seed.port) },
     nodes,
-    edges,
+    edges: prunedEdges,
     skippedReasons,
     stopReason,
     budget,

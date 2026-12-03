@@ -397,6 +397,13 @@ function projectCommittedPhiSnapshots(ir, writer) {
     if (!stores.every((store) => sameCommittedFieldLocation(first.loc, store.loc))) continue;
     const viewBits = Number((first.loc?.size ?? first.addr?.size ?? first.extra?.size ?? 0) * 8)
       || Number(first.args?.[0]?.value?.bits ?? 0) || null;
+    const phiBits = Number(phi.dst.bits || 0);
+    if (viewBits && phiBits > viewBits) {
+      const uses = Array.isArray(phi.dst.uses) ? phi.dst.uses : [];
+      const allTruncatedToView = uses.length > 0 && uses.every((use) =>
+        use?.op === OP.MOV && use.sub === 'trunc' && Number(use.dst?.bits || 0) <= viewBits);
+      if (!allTruncatedToView) continue;
+    }
     performView(ir, writer, phi, 'project-committed-phi-snapshot', phi.dst, phi.dst,
       [...phi.incoming.map(edge => edge.value), ...stores.map(store => store.args[0].value)], stores,
       [...new Set([ir.blocks[phi.block], ...phi.incoming.map(edge => ir.blocks[edge.from])])], () => {

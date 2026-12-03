@@ -16,10 +16,13 @@ Separate confirmed facts from inferences and explicitly label uncertainty. Do no
 
 Answer in the language used by the question. Structure substantial answers with concise headings for facts, interpretation, uncertainty, and next checks.`;
 
-export async function handleGemini(request, env) {
+export async function handleGemini(request, env, _executionCtx = null, auth = null) {
   if (request.method !== 'POST') return jsonError(405, 'method_not_allowed', 'Only POST is allowed.', { Allow: 'POST' });
   if (!isJsonRequest(request)) return jsonError(415, 'unsupported_media_type', 'Content-Type must be application/json.');
   if (!env.GEMINI_API_KEY) return jsonError(503, 'service_not_configured', 'The analysis service is not configured.');
+  if (auth && (typeof auth.sid !== 'string' || !auth.sid.trim())) {
+    return jsonError(401, 'invalid_session', 'Verified session identity is required.');
+  }
   let incoming;
   try { incoming = JSON.parse(await readLimitedText(request, MAX_REQUEST_BYTES)); }
   catch (error) { return error instanceof HttpError ? jsonError(error.status, error.code, error.message) : jsonError(400, 'invalid_json', 'The request body must contain valid JSON.'); }
@@ -27,7 +30,8 @@ export async function handleGemini(request, env) {
   try { payload = normalizeRequest(incoming); }
   catch (error) { return error instanceof HttpError ? jsonError(error.status, error.code, error.message) : jsonError(400, 'invalid_request', 'The analysis request is invalid.'); }
 
-  const quota = await acquireDistributedQuota(request, env, request.headers.get('x-hex-session'));
+  const quotaSid = auth?.sid ? auth.sid.trim() : request.headers.get('x-hex-session');
+  const quota = await acquireDistributedQuota(request, env, quotaSid);
   if (quota.response) return quota.response;
   let quotaReleased = false;
   const releaseQuota = async () => { if (quotaReleased) return; quotaReleased = true; await releaseDistributedQuota(quota.lease); };

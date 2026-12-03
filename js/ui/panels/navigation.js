@@ -773,9 +773,11 @@ export function showXrefs(app, target) {
         totalTrusted = false;
       } else if (rawTotal == null) {
         exactTotal = null;
-      } else if (typeof rawTotal !== 'number' || !Number.isSafeInteger(rawTotal) || !totalTrusted) {
+      } else if (typeof rawTotal !== 'number' || !Number.isSafeInteger(rawTotal)) {
         markPaginationPartial();
         return;
+      } else if (!totalTrusted) {
+        exactTotal = null;
       } else if (exactTotal == null || exactTotal === rawTotal) {
         if (rawTotal < requestedOffset + rows.length) {
           markPaginationPartial();

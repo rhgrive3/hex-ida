@@ -757,25 +757,53 @@ export function semanticAbiAdapter(abiPlugin, options = {}, internalOptions = {}
     return annotated;
   }
 
+  function matchesScopedCallPrototype(proto, call) {
+    if (!proto || !call) return false;
+    const protoTarget = proto.target ?? proto.callTarget ?? proto.address ?? null;
+    const callTarget = call.target ?? call.callTarget ?? null;
+    if (protoTarget != null) {
+      if (callTarget == null) return false;
+      try {
+        if (BigInt(protoTarget) !== BigInt(callTarget)) return false;
+      } catch {
+        if (String(protoTarget) !== String(callTarget)) return false;
+      }
+      return true;
+    }
+    if (typeof proto.name === 'string' && proto.name.trim() !== '') {
+      const callName = typeof call.name === 'string' ? call.name.trim()
+        : (typeof call.symbol === 'string' ? call.symbol.trim() : '');
+      return callName !== '' && callName === proto.name.trim();
+    }
+    return true;
+  }
+
   function resolveCallPrototype(call = null, node = null) {
     if (callPrototypeAuthority) {
       const resolved = callPrototypeAuthority.prototypeForNode(node, call);
       if (resolved.matched) return resolved.prototype;
     }
-    const direct = call?.callPrototype ?? options?.callPrototype ?? null;
-    if (direct != null || typeof options?.callPrototypeFor !== 'function') return direct;
-    try {
-      return options.callPrototypeFor(call?.target ?? call?.callTarget ?? null, call) ?? null;
-    } catch {
-      return null;
+    if (call?.callPrototype != null) return call.callPrototype;
+    if (typeof options?.callPrototypeFor === 'function') {
+      try {
+        const mapped = options.callPrototypeFor(call?.target ?? call?.callTarget ?? null, call);
+        if (mapped != null) return mapped;
+      } catch {
+        // Fall through to scoped options.callPrototype check if applicable.
+      }
     }
+    if (call != null && options?.callPrototype != null && matchesScopedCallPrototype(options.callPrototype, call)) {
+      return options.callPrototype;
+    }
+    return null;
   }
 
   function classifyCanonicalArguments({ functionPrototype = null, call = null, resolvePrototype = true } = {}) {
     if (!registryRegistered || !plugin?.classifyArguments) return null;
     if (abiEvidenceState(options, call, plugin)) return null;
-    const prototype = functionPrototype ?? call?.callPrototype ?? options?.callPrototype
-      ?? (resolvePrototype && call != null ? resolveCallPrototype(call) : null);
+    const prototype = call == null
+      ? (functionPrototype ?? null)
+      : (functionPrototype ?? call?.callPrototype ?? (resolvePrototype ? resolveCallPrototype(call) : null));
     const instruction = {
       callTarget:call?.target ?? call?.callTarget ?? null,
       callPrototype:prototype,

@@ -93,7 +93,7 @@ export function scoreMemoryLinks({ queries = MEMORY_LINK_QUERIES, buildWith, pro
 
     if (query.truth === 'blocked') {
       if (exact) barrierBypasses += 1;
-      else blockedCorrect += 1;
+      else if (definitions.length > 0 && definitions.every(Boolean)) blockedCorrect += 1;
     } else if (query.truth === 'exact') {
       if (exact && sources.length === 1 && sources[0] === query.expectedStore) exactLinks += 1;
       else missedExact += 1;

@@ -648,13 +648,13 @@ function machoSectionSizePlan(source, image, mutation) {
     }
   }
   const next = segmentSections
-    .filter((section) => !isZeroFillSection(section) && section.offset > target.offset)
+    .filter((section) => section !== target && !isZeroFillSection(section) && (section.offset > target.offset || (target.size === 0 && section.size > 0 && section.offset === target.offset)))
     .sort((left, right) => left.offset - right.offset)[0];
   const nextSectionOffset = Math.min(next?.offset ?? segmentFileEnd, segmentFileEnd);
   if (target.offset + target.size > nextSectionOffset) fail('format-safe-macho-layout-source-overlap');
   let availableGap = nextSectionOffset - (target.offset + target.size);
   const nextByAddress = segmentSections
-    .filter((section) => section.address > target.address)
+    .filter((section) => section !== target && (section.address > target.address || (target.size === 0 && section.size > 0 && section.address === target.address)))
     .sort((left, right) => left.address - right.address)[0];
   if (nextByAddress) {
     const availableVmGap = nextByAddress.address - (target.address + target.size);
@@ -663,6 +663,15 @@ function machoSectionSizePlan(source, image, mutation) {
   const segmentVmAvailable = (segment.vmaddr + segment.vmsize) - (target.address + target.size);
   if (segmentVmAvailable < availableGap) availableGap = segmentVmAvailable;
   const requestedSize = integerInRange(mutation.size, target.size + 1, target.size + availableGap, 'format-safe-macho-layout-size-invalid');
+  for (const section of segmentSections) {
+    if (section === target || !section.size) continue;
+    if (!isZeroFillSection(section) && section.offset < target.offset + requestedSize && target.offset < section.offset + section.size) {
+      fail('format-safe-macho-layout-source-overlap');
+    }
+    if (section.address < target.address + requestedSize && target.address < section.address + section.size) {
+      fail('format-safe-macho-layout-source-vm-overlap');
+    }
+  }
   const sectionHeaderOffset = target.headerOffset;
   return {
     operations: [{

@@ -1085,6 +1085,7 @@ export function analyzeDataFlow(insns, opts) {
         slot = m.base + '+' + (frameDelta + accessDisp).toString();
       }
       const isPair = base === 'ldp' || base === 'ldpsw' || base === 'ldnp' ||
+        base === 'ldxp' || base === 'ldaxp' ||
         base === 'stp' || base === 'stnp' || base === 'stxp' || base === 'stlxp';
       const stride = isPair && accessDisp != null ? BigInt(Math.floor(m.size / 2)) : 0n;
       const elemWidth = Number.isInteger(m.size) ? (isPair ? Math.floor(m.size / 2) : m.size) : null;

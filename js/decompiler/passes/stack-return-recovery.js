@@ -762,7 +762,8 @@ function resolveInner(ir, blockIndex, beforeRow, key, values, opts, engine, acti
     const condition = simplify(branchCondition(ir, control.term, values), engine);
     if (!condition) return { value:null, cycleTainted };
     const bits = incoming[0]?.bits || incoming[1]?.bits || 64;
-    const signed = condition.compareSigned ?? incoming[0]?.signed ?? incoming[1]?.signed ?? null;
+    const s0 = incoming[0]?.signed ?? null, s1 = incoming[1]?.signed ?? null;
+    const signed = s0 === s1 ? s0 : (s0 == null ? s1 : (s1 == null ? s0 : null));
     resultValue = simplify(expr.select(condition, incoming[control.yesIndex], incoming[control.noIndex], bits, signed, {
       address:control.term.address,
       row:control.term.row,

@@ -205,7 +205,11 @@ export function describePurpose(o) {
       loadAddress: u.from ? u.from.address : null,
       confidence: u.confidence,
     };
-    if (o.fields && o.owner && o.owner.className != null) {
+    const rawOwner = /** @type {any} */ (o).owner;
+    const ownerClass = typeof rawOwner === 'string'
+      ? rawOwner
+      : (rawOwner ? (rawOwner.className ?? rawOwner.name ?? null) : null);
+    if (o.fields && ownerClass != null) {
       /*
        * dataflow が証明した access provenance（self / 位置変数番地）を
        * そのまま resolver へ渡す。ここで落とすと、証明済み self が
@@ -213,7 +217,7 @@ export function describePurpose(o) {
        * まったく解けなくなる（fields.js の certainty boundary と食い違う）。
        * また purpose.js は事実のみを扱うため certain === true の解決のみ採用する。
        */
-      const resolved = o.fields.resolveAccess({ base: c.base, disp: c.disp, self: c.self, indexAddr: c.indexAddr }, o.owner.className);
+      const resolved = o.fields.resolveAccess({ base: c.base, disp: c.disp, self: c.self, indexAddr: c.indexAddr }, ownerClass);
       c.field = resolved && resolved.certain === true ? resolved : null;
     }
     changes.push(c);

@@ -688,9 +688,10 @@ function demangleZtsRecord(rawZts, localCache) {
     || clean.indexOf('$_') >= 0
     || clean.indexOf('Ul') >= 0;
 
+  const cached = localCache.get(rawZts);
+  if (cached !== undefined) return cached;
+
   if (!likelyUnsupported) {
-    const cached = localCache.get(rawZts);
-    if (cached !== undefined) return cached;
     const demangled = (clean.startsWith('_Z') || clean.startsWith('__Z'))
       ? demangleCxx(clean)
       : demangleCxx(`_Z${clean}`);
@@ -705,10 +706,8 @@ function demangleZtsRecord(rawZts, localCache) {
   if (result === null && /^[A-Za-z_][A-Za-z0-9_:<>, ]*$/.test(clean)) {
     result = makeDemangledRecord(clean, null, true, false);
   }
-  if (!likelyUnsupported) {
-    if (result !== null) result.shared = true;
-    localCache.set(rawZts, result);
-  }
+  if (result !== null) result.shared = true;
+  localCache.set(rawZts, result);
   return result;
 }
 
@@ -1430,20 +1429,18 @@ function resolveFastHashTable(
           poolBestSlot[id] = sIdx;
         }
       }
-      if (uLen === 0) {
-        for (let p = headPos; p >= 0;) {
-          const p2 = p << 1;
-          const meta = slotPack[p2 + 1];
-          p = slotPack[p2];
-          const id = vtTiIdArr[meta >>> 16];
-          const sIdx = meta & 0xffff;
-          if (poolStamp[id] !== mark) {
-            poolStamp[id] = mark;
-            poolBestSlot[id] = sIdx;
-            uniqueOwnersScratch[uLen++] = id;
-          } else if (sIdx < poolBestSlot[id]) {
-            poolBestSlot[id] = sIdx;
-          }
+      for (let p = headPos; p >= 0;) {
+        const p2 = p << 1;
+        const meta = slotPack[p2 + 1];
+        p = slotPack[p2];
+        const vtId = meta >>> 16;
+        if (vtOffArr[vtId] === 0) continue;
+        const id = vtTiIdArr[vtId];
+        const sIdx = meta & 0xffff;
+        if (poolStamp[id] !== mark) {
+          poolStamp[id] = mark;
+          poolBestSlot[id] = sIdx;
+          uniqueOwnersScratch[uLen++] = id;
         }
       }
     } else {
@@ -1460,18 +1457,15 @@ function resolveFastHashTable(
           poolBestSlot[id] = sIdx;
         }
       }
-      if (uLen === 0) {
-        for (let p = headPos; p >= 0; p = slotNext[p]) {
-          const vtId = slotVtIdArr[p];
-          const id = vtTiIdArr[vtId];
-          const sIdx = slotIdxArr[p];
-          if (poolStamp[id] !== mark) {
-            poolStamp[id] = mark;
-            poolBestSlot[id] = sIdx;
-            uniqueOwnersScratch[uLen++] = id;
-          } else if (sIdx < poolBestSlot[id]) {
-            poolBestSlot[id] = sIdx;
-          }
+      for (let p = headPos; p >= 0; p = slotNext[p]) {
+        const vtId = slotVtIdArr[p];
+        if (vtOffArr[vtId] === 0) continue;
+        const id = vtTiIdArr[vtId];
+        const sIdx = slotIdxArr[p];
+        if (poolStamp[id] !== mark) {
+          poolStamp[id] = mark;
+          poolBestSlot[id] = sIdx;
+          uniqueOwnersScratch[uLen++] = id;
         }
       }
     }

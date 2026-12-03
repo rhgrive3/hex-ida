@@ -276,8 +276,10 @@ export class EvidenceStore {
             tool: record.sourceTool || 'evidence-source', arguments: { evidenceId: record.id },
             fullResult: this.sourcePayloads.get(sourceId), functionIdentity: record.functionAddress ?? record.address ?? null, deterministic: true, effectiveScope: record.effectiveScope || null, scopeBoundary: record.scopeBoundary || null,
           });
-          record.sourceRef = { detailRef: stored.id, path: record.sourceRef.path || '$', bindingKey: stored.binding.key };
-          record.sourceBinding = stored.binding.key;
+          const preservedBinding = record.sourceBinding || record.sourceRef?.bindingKey || null;
+          const bindingKey = preservedBinding || stored.binding.key;
+          record.sourceRef = { detailRef: stored.id, path: record.sourceRef.path || '$', bindingKey };
+          if (!record.sourceBinding) record.sourceBinding = stored.binding.key;
           this.sourcePayloads.delete(sourceId);
         }
         if (record.sourceRef?.detailRef) this.observationStore.pin?.(record.sourceRef.detailRef);

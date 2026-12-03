@@ -710,6 +710,7 @@ async function readMethods(get, listAddr, out, className, prefix, budget, comple
       imp = cleanPointer(get, readWord(get, b, pointerBytes * 2));
     }
     if (imp == null || imp <= 0n) { markLegacyPartial(completeness, 'method-imp-unresolved', 'incompleteMethodLists'); continue; }
+    if (imp > 0xffffffffffffffffn) { markLegacyPartial(completeness, 'method-imp-out-of-range', 'incompleteMethodLists'); continue; }
     let implementationProven = !get.requireImplementationProof, implementationValidationReason = null;
     let proof = null;
     if (typeof get.validateImplementation === 'function') {

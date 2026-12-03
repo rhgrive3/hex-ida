@@ -710,9 +710,10 @@ export class ProductWorkspace{
     if(isSuperseded()){if(sequence===this.bindSequence){this._resetBoundState({flushPending:false});this.identity=null;}return null;}
     const nextIdentity=binaryIdentity(this.app,primaryHash,legacyHash);
     if(this.identity&&identityKey(this.identity)!==identityKey(nextIdentity))this._resetBoundState({flushPending:false});
-    this.identity=nextIdentity;
-    const saved=await this._loadLocal(this.identity);
+    this.identity=null;
+    const saved=await this._loadLocal(nextIdentity);
     if(isSuperseded()){if(sequence===this.bindSequence){this._resetBoundState({flushPending:false});this.identity=null;}return null;}
+    this.identity=nextIdentity;
     if(saved){const ok=sameProjectIdentity(saved,this.identity);if(ok.ok){try{applyWorkspaceProject(this.app,saved);this.project=saved;this.app.project=saved;}catch{/* local restore is best effort */}}}
     if(!this.project)this.project=snapshotWorkspace(this.app,this.identity);
     this.app.project=this.project;
@@ -937,7 +938,7 @@ export class ProductWorkspace{
     const sharedSignal=sharedController.signal;
     let activeWaiters=0, settled=false;
     const attachWaiter=(promise,signal)=>{
-      if(signal?.aborted){Promise.resolve(promise).catch(()=>{});return Promise.reject(abortError());}
+      if(signal?.aborted){Promise.resolve(promise).catch(()=>{});if(activeWaiters===0&&!settled)sharedController.abort();return Promise.reject(abortError());}
       activeWaiters++;
       let released=false;
       const release=(fromAbort)=>{

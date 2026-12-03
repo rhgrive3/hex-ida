@@ -822,10 +822,28 @@ function splitTopBinaryOp(rawExpr, op) {
   return [lhs, rhs];
 }
 
+function hasLowerPrecThanShift(s) {
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) { if (c === '\\') { i++; continue; } if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '(' || c === '[' || c === '{') { depth++; continue; }
+    if (c === ')' || c === ']' || c === '}') { depth--; continue; }
+    if (depth === 0) {
+      if (c === '?' || c === ':' || c === ',' || c === '|' || c === '&' || c === '^' || c === '=') return true;
+      if ((c === '<' || c === '>') && s[i + 1] !== c && s[i - 1] !== c && !(c === '>' && s[i - 1] === '-')) return true;
+    }
+  }
+  return false;
+}
+
 function isSafe64OrSignedExpr(expr, varTypes, depth = 0) {
   if (depth > 6) return false;
   const t = stripOuterParens(expr);
-  if (/^\(\s*(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|size_t|uintptr_t|ptrdiff_t|ssize_t|unsigned\s+long(?:\s+long)?|long(?:\s+long)?|signed(?:\s+int)?|int|int32_t|__int32)\s*\)/.test(t)) {
+  const castM = /^\(\s*(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|size_t|uintptr_t|ptrdiff_t|ssize_t|unsigned\s+long(?:\s+long)?|long(?:\s+long)?|signed(?:\s+int)?|int|int32_t|__int32)\s*\)\s*(.+)$/.exec(t);
+  if (castM && isUnaryExpr(castM[1].trim())) {
     return true;
   }
   if (/^\*\(\s*(?:const\s+)?(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|size_t|uintptr_t|ptrdiff_t|ssize_t|unsigned\s+long(?:\s+long)?|long(?:\s+long)?|signed(?:\s+int)?|int|int32_t|__int32|_QWORD)\s*\*\s*\)/.test(t)) {
@@ -943,7 +961,7 @@ function divideTermBySize(rawTerm, D, varTypes) {
   }
 
   // 2. Left shift: `E << s` (only if no lower-precedence op outside)
-  const sh = splitTopBinaryOp(term, '<<');
+  const sh = !hasLowerPrecThanShift(term) ? splitTopBinaryOp(term, '<<') : null;
   if (sh) {
     const [lhs, rhs] = sh;
     const shiftAmt = parseIntLiteral(rhs);

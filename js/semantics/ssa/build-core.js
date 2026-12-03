@@ -377,6 +377,23 @@ function collectModel(ir, options, tick) {
         });
         expanded.push({ ...raw, variant });
       }
+      if (raw.kind === 'write' && raw.machineType != null) {
+        const allVariants = variantsByKey.get(String(raw.key)) ?? [];
+        if (allVariants.length > 1) {
+          const wanted = typeKey(raw.machineType);
+          for (const sibling of allVariants) {
+            if (sibling.typeKey === wanted) continue;
+            tick();
+            expanded.push({
+              ...raw,
+              variant: sibling,
+              machineType: sibling.machineType,
+              sourceSemanticValueId: null,
+              definitionKind: 'unknown',
+            });
+          }
+        }
+      }
     }
     for (const broad of broadUnknownByBlock.get(block.id)) {
       tick();

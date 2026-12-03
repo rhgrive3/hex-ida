@@ -297,6 +297,7 @@ export function renderSlicePanel(controller, options = {}) {
   let destroyed = false;
   let destroy = () => {};
   const restoreFocusIfMissing = () => {
+    if (options.restoreFocus === false) return;
     const active = doc.activeElement;
     const lost = !active || active === doc.body || active === doc.documentElement || (typeof root.contains === 'function' && root.contains(active));
     if (lost && prevFocus && prevFocus.isConnected !== false && typeof prevFocus.focus === 'function') {

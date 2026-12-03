@@ -11,7 +11,8 @@
  */
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { decompile, decompiledText } from '../../decompile.js';
-import { runtimeEvidenceForApp, runtimePlatformForApp, verifyAppHypothesis } from '../../runtime/app-runtime.js';
+import * as appRuntime from '../../runtime/app-runtime.js';
+const { runtimeEvidenceForApp, runtimePlatformForApp, verifyAppHypothesis } = appRuntime;
 import { functionNameOf, selectionOf } from './workbench.js';
 import { currentFunctionAddr } from '../../tools.js';
 import { resolveObjcDispatch } from '../../objc.js';
@@ -281,6 +282,7 @@ export function createHexAIContext(app) {
         try { return await verifyAppHypothesis(app, hypothesis, options || {}); }
         catch (error) { return { verified: false, reason: String(error && error.message || error) }; }
       },
+      cachedPlatform() { return typeof appRuntime.cachedRuntimePlatformForApp === 'function' ? appRuntime.cachedRuntimePlatformForApp(app) : null; },
       async platform() { return runtimePlatformForApp(app); },
     },
   };

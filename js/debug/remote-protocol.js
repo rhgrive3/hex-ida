@@ -621,7 +621,7 @@ export class RemoteProtocolClient {
   close(reason = 'disconnected') {
     if (this.closed) return;
     this.closed = true;
-    if (typeof this.unsubscribe === 'function') this.unsubscribe();
+    if (typeof this.unsubscribe === 'function') { try { this.unsubscribe(); } catch { /* ignore */ } }
     for (const [id,pending] of [...this.pending]) {
       this._cleanupPending(id, pending);
       pending.reject(new DebugAdapterError('disconnected', reason));

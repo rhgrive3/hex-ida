@@ -4,15 +4,24 @@ import { consumeProposalAuthorization } from '../proposals.js';
 import { validatePatchRange, instructionPatchArchitectureSupported } from '../../patch.js';
 
 export class CapabilityExecutor {
-  constructor({ catalog, app = null, ui = null, actionRunner = null, toolRegistry = null, runtimePlatform = null, binaryId = null } = {}) {
+  constructor({ catalog, app = null, ui = null, actionRunner = null, toolRegistry = null, runtimePlatform = null, cachedRuntimePlatform = null, binaryId = null } = {}) {
     this.catalog = catalog; this.app = app; this.ui = ui; this.actionRunner = actionRunner;
-    this.toolRegistry = toolRegistry; this.runtimePlatform = runtimePlatform; this.binaryId = binaryId;
+    this.toolRegistry = toolRegistry; this.runtimePlatform = runtimePlatform; this.cachedRuntimePlatform = cachedRuntimePlatform; this.binaryId = binaryId;
     this.reverts = new Map();
   }
 
   currentBinaryId() { return typeof this.binaryId === 'function' ? this.binaryId() : this.binaryId; }
   context() {
-    let runtimePlatform = this.runtimePlatform;
+    let runtimePlatform = null;
+    if (typeof this.cachedRuntimePlatform === 'function') {
+      try {
+        const cached = this.cachedRuntimePlatform();
+        if (cached && typeof cached.then !== 'function') runtimePlatform = cached;
+      } catch {
+        runtimePlatform = null;
+      }
+    }
+    if (!runtimePlatform) runtimePlatform = this.runtimePlatform;
     if (typeof runtimePlatform === 'function') {
       try {
         const resolved = runtimePlatform();
@@ -426,13 +435,23 @@ function restoreStructMutation(notes, snapshot) {
   if (snapshot.created) {
     const index = notes.structs.indexOf(snapshot.struct);
     if (index >= 0) notes.structs.splice(index, 1);
-  } else if (snapshot.fieldsWasArray) {
-    snapshot.fieldsRef.splice(0, snapshot.fieldsRef.length, ...snapshot.fields);
-    snapshot.struct.fields = snapshot.fieldsRef;
-  } else if (snapshot.hadFields) {
-    snapshot.struct.fields = snapshot.previousFields;
   } else {
-    delete snapshot.struct.fields;
+    if (snapshot.membersWasArray) {
+      snapshot.membersRef.splice(0, snapshot.membersRef.length, ...snapshot.members);
+      snapshot.struct.members = snapshot.membersRef;
+    } else if (snapshot.hadMembers) {
+      snapshot.struct.members = snapshot.previousMembers;
+    } else {
+      delete snapshot.struct.members;
+    }
+    if (snapshot.fieldsWasArray) {
+      snapshot.fieldsRef.splice(0, snapshot.fieldsRef.length, ...snapshot.fields);
+      snapshot.struct.fields = snapshot.fieldsRef;
+    } else if (snapshot.hadFields) {
+      snapshot.struct.fields = snapshot.previousFields;
+    } else {
+      delete snapshot.struct.fields;
+    }
   }
   restoreNoteStatus(notes, snapshot.noteStatus);
 }
@@ -442,10 +461,16 @@ function setStructField(app, args) {
   const name = String(args.struct || args.name || '').trim(), offset = Number(args.offset);
   if (!name || !Number.isSafeInteger(offset) || offset < 0) throw new AIError('invalid_tool_call', 'A structure name and non-negative field offset are required.');
   let struct = app.notes.structs.find((item) => item?.name === name);
+  const existingMembers = struct ? (Array.isArray(struct.members) ? struct.members : (Array.isArray(struct.fields) ? struct.fields : null)) : null;
   const snapshot = {
     noteStatus: noteStatusSnapshot(app.notes),
     created: !struct,
     struct: struct || null,
+    hadMembers: struct ? Object.prototype.hasOwnProperty.call(struct, 'members') : false,
+    previousMembers: struct?.members,
+    membersWasArray: Array.isArray(struct?.members),
+    membersRef: Array.isArray(struct?.members) ? struct.members : null,
+    members: Array.isArray(struct?.members) ? struct.members.slice() : null,
     hadFields: struct ? Object.prototype.hasOwnProperty.call(struct, 'fields') : false,
     previousFields: struct?.fields,
     fieldsWasArray: Array.isArray(struct?.fields),
@@ -453,14 +478,26 @@ function setStructField(app, args) {
     fields: Array.isArray(struct?.fields) ? struct.fields.slice() : null,
   };
   if (!struct) {
-    struct = { name, fields: [] };
+    const members = [];
+    struct = { name, members };
+    Object.defineProperty(struct, 'fields', {
+      value: members, writable: true, configurable: true, enumerable: false,
+    });
     app.notes.structs.push(struct);
     snapshot.struct = struct;
+  } else if (!Array.isArray(struct.members)) {
+    struct.members = Array.isArray(existingMembers) ? existingMembers.slice() : [];
   }
-  if (!Array.isArray(struct.fields)) struct.fields = [];
   const field = { offset, name: String(args.field || args.fieldName || ''), type: String(args.type || '') };
-  const index = struct.fields.findIndex((item) => Number(item?.offset) === offset);
-  if (index >= 0) struct.fields[index] = field; else struct.fields.push(field);
+  const index = struct.members.findIndex((item) => Number(item?.offset) === offset);
+  if (index >= 0) struct.members[index] = field; else struct.members.push(field);
+  if (!Object.prototype.hasOwnProperty.call(struct, 'fields')) {
+    Object.defineProperty(struct, 'fields', {
+      value: struct.members, writable: true, configurable: true, enumerable: false,
+    });
+  } else if (struct.fields !== struct.members) {
+    struct.fields = struct.members;
+  }
   app.notes.dirty = true;
   let saved;
   try {

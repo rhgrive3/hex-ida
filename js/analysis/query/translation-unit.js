@@ -585,7 +585,22 @@ function extractSynthesizedStructTypedefs(text) {
   for (const rawLine of String(text ?? '').split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
-    const parsed = parseSynthesizedStructPreludeDeclaration(trimmed);
+    let parsed = parseSynthesizedStructPreludeDeclaration(trimmed);
+    if (!parsed) {
+      const m = /^typedef\s+struct(?:\s+([A-Za-z_][A-Za-z0-9_]*))?\s*\{\s*([^}]+?)\s*\}\s*([A-Za-z_][A-Za-z0-9_]*)\s*;$/.exec(trimmed);
+      if (m && (!m[1] || m[1] === m[3]) && !KEYWORDS.has(m[3])) {
+        const fields = [];
+        let ok = true;
+        for (const part of m[2].split(';')) {
+          const item = part.trim();
+          if (!item) continue;
+          const fm = /^([A-Za-z_][A-Za-z0-9_]*(?:\s*\*+)?)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(item);
+          if (!fm || KEYWORDS.has(fm[2])) { ok = false; break; }
+          fields.push({ type: fm[1].trim(), name: fm[2] });
+        }
+        if (ok && fields.length > 0) parsed = { name: m[3], fields };
+      }
+    }
     if (parsed) {
       structs.push(parsed);
       continue;
@@ -1915,14 +1930,31 @@ export function buildCTranslationUnit(functions, options = {}) {
   }
   const synthesizedStructNames = new Set(synthesizedStructs.keys());
 
+  const usedEmittedNames = new Set();
   const normalizedFunctions = functions.map((fn, index) => {
     const originalPseudocode = String(fn?.pseudocode ?? fn?.source ?? '');
     const suppliedSignature = String(fn?.signature ?? '');
     const originalSignature = looksLikeSignature(suppliedSignature)
       ? suppliedSignature
       : (signatureFromText(originalPseudocode) ?? (suppliedSignature || originalPseudocode.split(/\r?\n/, 1)[0] || ''));
-    const emittedName = emittedFunctionAlias({ signature: originalSignature, pseudocode: originalPseudocode }, index);
-    const safeSignature = safeSignatureDeclaration(originalSignature, synthesizedStructNames);
+    let emittedName = emittedFunctionAlias({ signature: originalSignature, pseudocode: originalPseudocode }, index);
+    const baseEmittedName = emittedName;
+    if (usedEmittedNames.has(emittedName)) {
+      const addrSuffix = addressKey(functionAddress(fn));
+      let disambig = addrSuffix != null
+        ? `${baseEmittedName}_${BigInt(addrSuffix).toString(16)}`
+        : `${baseEmittedName}_${index}`;
+      let seq = 1;
+      while (usedEmittedNames.has(disambig)) {
+        disambig = `${baseEmittedName}_${index}_${seq++}`;
+      }
+      emittedName = disambig;
+    }
+    usedEmittedNames.add(emittedName);
+    const renamedOriginalSignature = emittedName !== baseEmittedName && originalSignature
+      ? originalSignature.replace(new RegExp(`\\b${baseEmittedName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=\\s*\\()`), emittedName)
+      : originalSignature;
+    const safeSignature = safeSignatureDeclaration(renamedOriginalSignature, synthesizedStructNames);
     const emittedSignature = safeSignature ? safeSignature.slice(0, -1) : `void ${emittedName}(void)`;
     const signature = emittedSignature;
     for (const header of extractStandardHeaderIncludes(originalPseudocode)) {
@@ -1949,8 +1981,8 @@ export function buildCTranslationUnit(functions, options = {}) {
       // syntax-gated) and a syntax-only placeholder; the placeholder is never
       // counted as a parsed recovered function.
       renderedName:emittedName, signature, pseudocode:originalPseudocode,
-      originalPseudocode, originalSignature,
-      sourcePseudocode:syntaxOnlyFunctionSource(originalSignature, emittedName, synthesizedStructNames),
+      originalPseudocode, originalSignature:renamedOriginalSignature,
+      sourcePseudocode:syntaxOnlyFunctionSource(renamedOriginalSignature, emittedName, synthesizedStructNames),
       syntaxOnly:true,
     };
   });
@@ -1989,11 +2021,19 @@ export function buildCTranslationUnit(functions, options = {}) {
         headers.add(STANDARD_C_LIBRARY_HEADERS.get(name));
         continue;
       }
-      let declaration = renderPrototype(name, call.prototype);
-      let evidence = declaration ? 'call-prototype-evidence' : null;
-      if (!declaration && selected) {
-        declaration = signatureDeclaration(selected.signature);
-        evidence = declaration ? 'selected-function-definition-signature' : null;
+      let declaration = null;
+      let evidence = null;
+      if (selected || selectedNames.has(name)) {
+        const defSig = selected ? signatureDeclaration(selected.signature) : null;
+        if (defSig) {
+          declaration = defSig;
+          evidence = 'selected-function-definition-signature';
+        } else {
+          continue;
+        }
+      } else {
+        declaration = renderPrototype(name, call.prototype);
+        evidence = declaration ? 'call-prototype-evidence' : null;
       }
       if (!declaration) {
         if (!isReservedCompilerSymbol(name)) {
@@ -2162,15 +2202,46 @@ export function buildCTranslationUnit(functions, options = {}) {
    * every placeholder stays recorded as `syntax-only-function-body` so a
    * placeholder can never be counted as a parsed recovered function.
    */
-  const synthesizedStructDecls = [...synthesizedStructs.entries()]
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([structName, fieldMap]) => {
+  const synthesizedStructDecls = (() => {
+    const names = [...synthesizedStructs.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    if (!names.length) return [];
+    const nameSet = new Set(names);
+    const deps = new Map();
+    for (const sName of names) {
+      const d = new Set();
+      const fieldMap = synthesizedStructs.get(sName);
+      for (const fieldType of fieldMap.values()) {
+        if (String(fieldType).includes('*')) continue;
+        for (const other of nameSet) {
+          if (other !== sName && new RegExp(`\\b${other.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(String(fieldType))) {
+            d.add(other);
+          }
+        }
+      }
+      deps.set(sName, d);
+    }
+    const ordered = [];
+    const state = new Map();
+    const visit = (n) => {
+      const st = state.get(n) || 0;
+      if (st === 2 || st === 1) return;
+      state.set(n, 1);
+      for (const dep of [...(deps.get(n) || [])].sort()) visit(dep);
+      state.set(n, 2);
+      ordered.push(n);
+    };
+    for (const n of names) visit(n);
+    const fwdDecls = names.map((sName) => `typedef struct ${sName} ${sName};`);
+    const bodyDecls = ordered.map((structName) => {
+      const fieldMap = synthesizedStructs.get(structName);
       const fieldsText = [...fieldMap.entries()]
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([fieldName, fieldType]) => `${fieldType} ${fieldName};`)
         .join(' ');
-      return `typedef struct { ${fieldsText} } ${structName};`;
+      return `struct ${structName} { ${fieldsText} };`;
     });
+    return [...fwdDecls, ...bodyDecls];
+  })();
   if (synthesizedStructDecls.length) {
     const structDeclText = synthesizedStructDecls.join('\n');
     aliasContractsForText(structDeclText, headers, typeDeclarations, { ownTypedefsEmitted:false });
@@ -2256,9 +2327,12 @@ export function buildCTranslationUnit(functions, options = {}) {
   }
   const typeDecls = [...[...typeDeclarations].sort(), ...synthesizedStructDecls];
 
+  const emittedFallbacks = fallbacks.map((line) => line.replace(/^(uint64_t\s+[A-Za-z_][A-Za-z0-9_]*)\(\);/, '$1(__HEX_ANY_ARGS);'));
   const anyArgsCheckText = declarationBearingText([
     ...orderedFunctions.filter((fn) => !fn.syntaxOnly).map((fn) => String(fn.sourcePseudocode ?? '')),
     ...declaredPrototypes.map((row) => row.declaration),
+    ...selectedDefinitionDeclarations,
+    ...emittedFallbacks,
   ].join('\n'));
   const needsHexAnyArgsGuard = /\b__HEX_ANY_ARGS\b/.test(anyArgsCheckText);
 
@@ -2270,7 +2344,7 @@ export function buildCTranslationUnit(functions, options = {}) {
   if (declaredPrototypes.length) sections.push(declaredPrototypes.map((row) => row.declaration).join('\n'));
   if (declaredGlobals.length) sections.push(declaredGlobals.map((row) => row.declaration).join('\n'));
   if (selectedDefinitionDeclarations.length) sections.push(selectedDefinitionDeclarations.join('\n'));
-  if (fallbacks.length) sections.push(`/* hex-tu-fallback-declarations: syntax-only fallbacks for evidence-missing externals; unresolved entries below stay explicit. */\n${fallbacks.join('\n')}`);
+  if (emittedFallbacks.length) sections.push(`/* hex-tu-fallback-declarations: syntax-only fallbacks for evidence-missing externals; unresolved entries below stay explicit. */\n${emittedFallbacks.join('\n')}`);
   if (unresolvedList.length) sections.push(unresolvedList.map(unresolvedComment).join('\n'));
   sections.push(orderedFunctions.map((fn) => String(fn.sourcePseudocode ?? fn.pseudocode).trim()).join('\n\n'));
 

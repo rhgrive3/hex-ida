@@ -55,10 +55,7 @@ function makeTier1HasFn(tier1Map) {
     && tier1Map._initialBackingCount === tier1Map._backing.size
   ) {
     const backing = tier1Map._backing;
-    if (MAP_PROTO_SIZE_GET.call(tier1Map) === 0) {
-      return (k) => backing.has(k);
-    }
-    return (k) => MAP_PROTO_HAS.call(tier1Map, k) || backing.has(k);
+    return (k) => MAP_PROTO_HAS.call(tier1Map, k) || (!/** @type {any} */ (tier1Map)._deleted?.has(k) && backing.has(k));
   }
   return (k) => tier1Map.has(k);
 }

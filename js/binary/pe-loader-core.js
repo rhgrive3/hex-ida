@@ -1016,7 +1016,7 @@ export function parseTlsDirectory(r, dir, image, sharedBudget = null) {
     // A callback address that is not on the architecture's instruction
     // boundary cannot be a function entry: mirror seedValidatedEntrypoint()'s
     // alignment contract so crafted tables cannot mint misplaced seeds (#5667).
-    const alignment=image.metadata?.machine===0xaa64?4n:image.metadata?.machine===0x01c4?2n:1n;
+    const alignment=(image.metadata?.machine===0xaa64||image.metadata?.machine===0xa641)?4n:(image.metadata?.machine===0x01c4||image.metadata?.machine===0x01c0)?2n:1n;
     if(target%alignment!==0n){budget.partial('tls:callback-target-alignment',`Ignored PE TLS callback target 0x${target.toString(16)} not ${alignment}-byte aligned`);continue;}
     // #8787: an aligned ARM64 callback whose first byte is file-backed but whose
     // remaining instruction bytes fall in zero-fill must not mint a seed; require
@@ -1094,9 +1094,9 @@ export function parseLoadConfig(r, dir, image, sharedBudget = null) {
       // GuardCF targets are function entries: reject addresses that are not on
       // the architecture's instruction boundary (seedValidatedEntrypoint's
       // alignment contract), so crafted tables cannot mint misplaced seeds (#5667).
-      const alignment = image.metadata?.machine === 0xaa64
+      const alignment = (image.metadata?.machine === 0xaa64 || image.metadata?.machine === 0xa641)
         ? 4n
-        : image.metadata?.machine === 0x01c4 ? 2n : 1n;
+        : (image.metadata?.machine === 0x01c4 || image.metadata?.machine === 0x01c0) ? 2n : 1n;
       if (address % alignment !== 0n) {
         budget.partial('load-config:guardcf-target-alignment', `Ignored PE GuardCF target 0x${address.toString(16)} not ${alignment}-byte aligned`);
         continue;

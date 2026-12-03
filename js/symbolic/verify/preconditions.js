@@ -36,27 +36,21 @@ export async function checkPreconditionsConsistency(preconditionsExpr, session, 
     throw new TypeError('checkPreconditionsConsistency: preconditions must be expression objects');
   }
 
-  // Check trivial constant boolean
-  if (
-    !Array.isArray(preconditionsExpr) &&
-    preconditionsExpr.kind === EXPR_KIND.CONST &&
-    preconditionsExpr.sort?.kind === SORT_KIND.BOOL
-  ) {
-    if (preconditionsExpr.value === true) {
-      return Object.freeze({
-        consistent: true,
-        status: SOLVER_STATUS.SAT,
-        model: null,
-        trivial: true,
-      });
-    }
-    if (preconditionsExpr.value === false) {
-      return Object.freeze({
-        consistent: false,
-        status: SOLVER_STATUS.UNSAT,
-        reason: 'inconsistent-preconditions',
-      });
-    }
+  // Check trivial constant boolean across both single and array preconditions
+  if (constraints.some((expr) => expr.kind === EXPR_KIND.CONST && expr.sort?.kind === SORT_KIND.BOOL && expr.value === false)) {
+    return Object.freeze({
+      consistent: false,
+      status: SOLVER_STATUS.UNSAT,
+      reason: 'inconsistent-preconditions',
+    });
+  }
+  if (constraints.every((expr) => expr.kind === EXPR_KIND.CONST && expr.sort?.kind === SORT_KIND.BOOL && expr.value === true)) {
+    return Object.freeze({
+      consistent: true,
+      status: SOLVER_STATUS.SAT,
+      model: null,
+      trivial: true,
+    });
   }
 
   if (!session || typeof session.check !== 'function') {

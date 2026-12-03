@@ -58,7 +58,18 @@ export function installDevBootstrapHost({ host, runtimeIdentity, authorize = nul
     }
 
     if (data.type === 'hex.dev.bootstrap.reload-request') {
-      if (reloadAccepted) return;
+      if (reloadAccepted) {
+        try {
+          postToOpaqueSandbox(current.iframe.contentWindow, {
+            protocol: PROTOCOL,
+            type: 'hex.dev.bootstrap.reload-rejected',
+            generation: current.generation,
+            sandboxToken: current.sandboxToken,
+            reason: 'reload-already-accepted',
+          });
+        } catch {}
+        return;
+      }
       const next = normalizeHandoff(data.handoff);
       reloadAccepted = true;
       handoff = next;

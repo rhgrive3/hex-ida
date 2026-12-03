@@ -2145,11 +2145,23 @@ static Str apply_w7_u8_mask(VolatileArena& a, Str s) {
         if (cl > static_cast<int32_t>(p) + 1) {
           Str inner = s.slice(p + 1u, static_cast<uint32_t>(cl));
           if (inner.find_char('(') < 0) {
+            bool has_lower_prec = false;
             int32_t amp = -1;
             for (int32_t k = static_cast<int32_t>(inner.n) - 1; k >= 0; --k) {
-              if (inner.p[k] == '&') { amp = k; break; }
+              char ic = inner.p[k];
+              if (ic == '|' || ic == '^' || ic == '?' || ic == ':' || ic == ',' || ic == '=') {
+                has_lower_prec = true;
+                break;
+              }
+              if (ic == '&') {
+                if (k > 0 && inner.p[k - 1] == '&') {
+                  has_lower_prec = true;
+                  break;
+                }
+                if (amp < 0) amp = k;
+              }
             }
-            if (amp >= 0) {
+            if (!has_lower_prec && amp >= 0) {
               Str mask_s = inner.slice(static_cast<uint32_t>(amp) + 1u, inner.n).trim();
               uint64_t mv = 999ULL;
               if (mask_s.n > 0u && mask_s.n <= 4u && parse_plain_u64_dec_or_hex(mask_s, mv) && mv <= 255ULL) {
@@ -15205,12 +15217,24 @@ void coalesce_const_mem_stores(
         const ArrayDeclInfo& ad = arrays[ai];
         if (!ad.name.eq(base)) continue;
         if (static_cast<int64_t>(ad.elem_size * ad.count) != total_bytes) break;
+        if (body[ad.body_idx].code.find_char('=') >= 0) break;
+        if (body[first_idx].indent != body[ad.body_idx].indent) break;
         bool ref_before = false;
+        bool ctrl_before = false;
         for (uint32_t bi = ad.body_idx + 1u; bi < first_idx; ++bi) {
           if (body[bi].removed() || body[bi].blank()) continue;
+          Str bc = body[bi].code.trim();
+          if (bc.find_char('{') >= 0 || bc.find_char('}') >= 0 ||
+              (bc.n > 0u && bc.p[bc.n - 1u] == ':') ||
+              starts_with_kw(bc, "while") || starts_with_kw(bc, "for") ||
+              starts_with_kw(bc, "do") || starts_with_kw(bc, "if") ||
+              starts_with_kw(bc, "else") || starts_with_kw(bc, "switch")) {
+            ctrl_before = true;
+            break;
+          }
           if (c_count_ident(body[bi].code, ad.name) > 0u) { ref_before = true; break; }
         }
-        if (!ref_before && !body[ad.body_idx].removed()) {
+        if (!ref_before && !ctrl_before && !body[ad.body_idx].removed()) {
           StrBuf db{};
           db.push_str(a, ad.elem_type);
           db.push_ch(a, ' ');

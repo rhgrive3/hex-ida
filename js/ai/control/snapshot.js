@@ -340,7 +340,16 @@ function copyScalar(value) { return ['string', 'number', 'boolean'].includes(typ
 // Analysis revision is freshness authority. Accept only scalar identities;
 // never turn structured/untrusted values into authority via generic String().
 export function resolveAnalysisRevision(local = {}) {
-  const value = first(local.analysisRevision, local.binary?.analysisRevision, local.program?.analysisRevision, local.revision);
+  const value = first(
+    local.analysisRevision,
+    local.analysis?.revision,
+    local.binary?.analysisRevision,
+    local.binary?.revision,
+    local.program?.analysisRevision,
+    local.program?.revision,
+    local.revision,
+    local.project?.analysisRevision,
+  );
   if (value == null || value === '') return null;
   if (typeof value === 'string') return value;
   if (typeof value === 'bigint') return value.toString();

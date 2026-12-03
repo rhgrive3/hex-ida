@@ -92,10 +92,10 @@ function encodeDwarfStackVars(rawVars) {
 
     let flags = 0;
     const kind = typeof v.kind === 'string' ? v.kind : '';
-    if (kind === 'array' || v.isArray) flags |= HEX_FRAME_DWARF_IS_ARRAY;
-    if (kind === 'struct' || v.isStruct) flags |= HEX_FRAME_DWARF_IS_STRUCT;
-    if (v.isSigned) flags |= HEX_FRAME_DWARF_IS_SIGNED;
-    if (kind === 'pointer' || v.isPtr) flags |= HEX_FRAME_DWARF_IS_PTR;
+    if (kind === 'array' || Boolean(v.isArray) || (Array.isArray(v.dims) && v.dims.length > 0)) flags |= HEX_FRAME_DWARF_IS_ARRAY;
+    if (kind === 'struct' || Boolean(v.isStruct) || Boolean(v.structName)) flags |= HEX_FRAME_DWARF_IS_STRUCT;
+    if (v.isSigned === true) flags |= HEX_FRAME_DWARF_IS_SIGNED;
+    if (kind === 'pointer' || Boolean(v.isPtr)) flags |= HEX_FRAME_DWARF_IS_PTR;
 
     const nameStr = typeof v.name === 'string' ? v.name : '';
     const typeStr = typeof v.cType === 'string' && v.cType

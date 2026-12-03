@@ -77,7 +77,7 @@ function tokenize(source) {
     }
     if (/[A-Za-z_$]/.test(ch)) {
       const start = i++;
-      while (i < source.length && /[A-Za-z0-9_$-]/.test(source[i])) i += 1;
+      while (i < source.length && /[A-Za-z0-9_$]/.test(source[i])) i += 1;
       push('identifier', source.slice(start, i), start);
       continue;
     }

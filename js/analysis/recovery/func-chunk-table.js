@@ -214,7 +214,15 @@ export class FuncChunkTable {
       if (prev.endVa === curr.startVa) {
         prev.endVa = curr.endVa;
         prev.chunkFlags = (prev.chunkFlags | curr.chunkFlags) >>> 0;
-        prev.isPrimary = prev.isPrimary || curr.isPrimary;
+        const currAny = /** @type {any} */ (curr);
+        const prevAny = /** @type {any} */ (prev);
+        if (currAny.isPrimary && !prevAny.isPrimary) {
+          prevAny.isPrimary = true;
+          prevAny.chunkKind = currAny.chunkKind ?? FUNC_CHUNK_KIND.PRIMARY;
+          prevAny.kind = 'primary';
+        } else {
+          prevAny.isPrimary = prevAny.isPrimary || currAny.isPrimary;
+        }
         mergedCount += 1;
       } else {
         merged.push(curr);

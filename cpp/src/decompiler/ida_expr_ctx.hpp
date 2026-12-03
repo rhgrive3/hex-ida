@@ -546,7 +546,11 @@ struct TidyCtx {
             NumVal mv = parse_num_val(pool.nodes[mnode].text);
             if (kv.valid && mv.valid && !kv.overflow_u64 && !mv.overflow_u64 &&
                 kv.val < 32ULL && mv.val < (1ULL << (32ULL - kv.val))) {
-              return true;
+              // Result of ((x >> k) & mask) fits in 32 bits, but ancestors path[j-2..0]
+              // (e.g. `<< 32`) must still be verified under NM_FITS!
+              mode = NM_FITS;
+              --j;
+              continue;
             }
           }
         }

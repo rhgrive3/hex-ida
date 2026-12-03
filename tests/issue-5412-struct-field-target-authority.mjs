@@ -74,7 +74,7 @@ test('issue #5412 - legit {field,type} after applies at the approved target only
   });
   const result = await executor.approveAndApply(proposal.id);
   assert.equal(result.proposal.status, 'applied');
-  assert.deepEqual(app.notes.structs, [{ name: 'A', fields: [{ offset: 0, name: 'x', type: 'i32' }] }]);
+  assert.deepEqual(app.notes.structs, [{ name: 'A', members: [{ offset: 0, name: 'x', type: 'i32' }] }]);
 });
 
 test('issue #5412 - after carrying the struct alias `name` is rejected too', () => {
@@ -101,7 +101,7 @@ test('issue #5412 - legacy target.field channel still applies', async () => {
   });
   const result = await executor.approveAndApply(proposal.id);
   assert.equal(result.proposal.status, 'applied');
-  assert.deepEqual(app.notes.structs, [{ name: 'A', fields: [{ offset: 0, name: 'x', type: 'i32' }] }]);
+  assert.deepEqual(app.notes.structs, [{ name: 'A', members: [{ offset: 0, name: 'x', type: 'i32' }] }]);
 });
 
 test('issue #5412 - after keys outside the value domain are ignored, never executed', () => {

@@ -793,7 +793,27 @@ export class V6Workbench {
         }
       },
     });
-    this.slicePanelController = createSlicePanelController();
+    this.slicePanelController = createSlicePanelController({
+      onJumpToVa: (payload) => {
+        const vaBig = toBigIntVa(payload?.va ?? payload?.funcVa);
+        if (vaBig == null) return;
+        if (typeof this.app?.goToAddress === 'function') {
+          this.app.goToAddress(vaBig);
+        } else if (typeof this.app?.router?.navigate === 'function') {
+          this.app.router.navigate(`/code/${vaBig.toString()}`);
+        }
+      },
+      onDirectionChange: (nextDir, rootTarget) => {
+        const vaHex = normalizeVaHex(rootTarget?.va ?? rootTarget?.funcVa) || '0x0';
+        const computed = this._computeSliceSteps(vaHex, nextDir, rootTarget);
+        this.slicePanelController.openSlice({
+          direction: nextDir,
+          rootTarget,
+          steps: computed.steps,
+          budgetStatus: computed.budgetStatus,
+        });
+      },
+    });
     this.exportInteropController = createExportInteropController({
       onImportApplied: (format, res) => {
         if (format === 'hexdb-delta-v2' && res?.state && typeof res.state === 'object') {
@@ -1675,15 +1695,8 @@ export class V6Workbench {
       userOnCloseCalled = true;
       safeInvokeCallback(userOnClose);
     };
-    let focusRestored = false;
     const teardownOverlay = () => {
       overlayAc.abort();
-      if (!focusRestored) {
-        focusRestored = true;
-        if (previousFocus && previousFocus.isConnected !== false && typeof previousFocus.focus === 'function') {
-          try { previousFocus.focus(); } catch { /* ignore */ }
-        }
-      }
     };
     let mounted = null;
     mounted = renderFn(controller, {
@@ -1730,14 +1743,18 @@ export class V6Workbench {
       try { focusTarget.focus(); } catch { /* ignore */ }
     }
     this._activePopoverCleanup = () => {
-      const activeEl = doc.activeElement;
-      const shouldRestore = !activeEl || activeEl === doc.body || activeEl === doc.documentElement
-        || (mounted?.element && typeof mounted.element.contains === 'function' && mounted.element.contains(activeEl));
+      const activeBeforeClose = doc.activeElement;
+      const wasInsideOrLost = !activeBeforeClose || activeBeforeClose === doc.body || activeBeforeClose === doc.documentElement
+        || (mounted?.element && typeof mounted.element.contains === 'function' && mounted.element.contains(activeBeforeClose));
       teardownOverlay();
       mounted?.destroy?.();
       controller?.close?.();
       invokeUserOnClose();
-      if (shouldRestore && prevFocus && prevFocus.isConnected !== false && typeof prevFocus.focus === 'function') {
+      const activeAfterClose = doc.activeElement;
+      const focusMovedExplicitly = activeAfterClose && activeAfterClose !== doc.body && activeAfterClose !== doc.documentElement
+        && activeAfterClose !== activeBeforeClose
+        && (!mounted?.element || typeof mounted.element.contains !== 'function' || !mounted.element.contains(activeAfterClose));
+      if (wasInsideOrLost && !focusMovedExplicitly && prevFocus && prevFocus.isConnected !== false && typeof prevFocus.focus === 'function') {
         try { prevFocus.focus({ preventScroll: true }); } catch { /* ignore */ }
       }
     };
@@ -1750,12 +1767,23 @@ export class V6Workbench {
     const kind = target.kind || 'function';
     const name = target.name || (vaHex ? `sub_${vaHex.slice(2)}` : 'fn');
     const defaultType = kind === 'function' ? `int64_t ${name}(int64_t a1)` : 'int64_t';
+    let savedType = null;
+    if (!target.currentType && vaHex) {
+      const typesMap = this.app?.notes?.types;
+      if (typesMap && typeof typesMap.get === 'function') {
+        const vaBig = toBigIntVa(vaHex);
+        savedType = typesMap.get(vaHex) ?? (vaBig != null ? (typesMap.get(vaBig) ?? typesMap.get(vaBig.toString())) : null) ?? null;
+      }
+    }
+    const resolvedPinned = target.pinned !== undefined
+      ? Boolean(target.pinned)
+      : Boolean(vaHex && this.pinnedMasks && this.pinnedMasks[vaHex]);
     this.typeEditController.openForTarget({
       kind,
       va: vaHex || '0x0',
       name,
-      currentType: target.currentType || defaultType,
-      pinned: Boolean(target.pinned),
+      currentType: target.currentType || savedType || defaultType,
+      pinned: resolvedPinned,
     });
     return this._mountPopover('type-edit', renderTypeEditPopover, this.typeEditController, options);
   }
@@ -1767,25 +1795,62 @@ export class V6Workbench {
     return this._mountPopover('manual-recovery', renderManualRecoveryPopover, this.manualRecoveryController, options);
   }
 
+  _computeSliceSteps(vaHex, direction = 'backward', rootTarget = null) {
+    const vaBig = toBigIntVa(vaHex);
+    const funcVaHex = normalizeVaHex(rootTarget?.funcVa ?? vaHex) || vaHex;
+    const funcName = rootTarget?.funcName
+      || (vaBig != null && typeof this.app?.notes?.getName === 'function' ? this.app.notes.getName(vaBig) : '')
+      || (vaBig != null && typeof this.app?.symbols?.nameAt === 'function' ? this.app.symbols.nameAt(vaBig) : '')
+      || (vaHex !== '0x0' ? `sub_${vaHex.slice(2)}` : '');
+    const steps = [];
+    if (vaBig != null && typeof this.app?.computeSlice === 'function') {
+      try {
+        const computed = this.app.computeSlice(vaBig, { direction, maxDepth: 4, maxNodes: 256 });
+        if (Array.isArray(computed?.steps) && computed.steps.length > 0) {
+          return { steps: computed.steps, budgetStatus: computed.budgetStatus ?? null };
+        }
+      } catch { /* fallback to root step */ }
+    }
+    if (vaHex && vaHex !== '0x0') {
+      steps.push({
+        va: vaHex,
+        funcVa: funcVaHex,
+        funcName,
+        depth: 0,
+        expr: rootTarget?.expr || (direction === 'forward' ? `def @ ${vaHex}` : `use @ ${vaHex}`),
+        kind: direction === 'forward' ? 'def' : 'use',
+        deobfBadges: [],
+      });
+    }
+    return {
+      steps,
+      budgetStatus: { visitedNodes: steps.length, maxNodes: 256, depth: 0, maxDepth: 4, truncated: false },
+    };
+  }
+
   openSlicePanel(target = {}, options = {}) {
     this.closeActivePopover();
     const vaHex = normalizeVaHex(target.va ?? target.address) || '0x0';
     const funcVaHex = normalizeVaHex(target.funcVa ?? target.va ?? target.address) || vaHex;
+    const direction = target.direction === 'forward' ? 'forward' : 'backward';
+    const rootTarget = target.rootTarget && typeof target.rootTarget === 'object'
+      ? target.rootTarget
+      : {
+        va: vaHex,
+        funcVa: funcVaHex,
+        funcName: target.funcName || '',
+        varName: target.varName || '',
+        expr: target.expr || '',
+      };
+    const hasExplicitSteps = Array.isArray(target.steps) && target.steps.length > 0;
+    const computed = hasExplicitSteps ? null : this._computeSliceSteps(vaHex, direction, rootTarget);
     this.slicePanelController.openSlice({
-      direction: target.direction || 'backward',
-      rootTarget: target.rootTarget && typeof target.rootTarget === 'object'
-        ? target.rootTarget
-        : {
-          va: vaHex,
-          funcVa: funcVaHex,
-          funcName: target.funcName || '',
-          varName: target.varName || '',
-          expr: target.expr || '',
-        },
-      steps: Array.isArray(target.steps) ? target.steps : [],
-      budgetStatus: target.budgetStatus ?? null,
+      direction,
+      rootTarget,
+      steps: hasExplicitSteps ? target.steps : (computed?.steps ?? []),
+      budgetStatus: target.budgetStatus ?? computed?.budgetStatus ?? null,
     });
-    return this._mountPopover('slice-panel', renderSlicePanel, this.slicePanelController, options);
+    return this._mountPopover('slice-panel', renderSlicePanel, this.slicePanelController, { ...options, restoreFocus: false });
   }
 
   openExportInteropModal(options = {}) {

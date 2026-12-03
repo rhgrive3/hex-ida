@@ -166,12 +166,12 @@ async function decodeMessage(msg) {
     if (!buf) throw new Error('Capstone buffer allocation failed');
     try {
       if (bytes.length) M.writeArrayToMemory(bytes, buf);
+      const baseAddress = BigInt(msg.address);
       const count = M.ccall('cs_disasm', 'number', ['number','number','number','number','number','number'],
-        [handle, buf, bytes.length, msg.address, 0, out]);
+        [handle, buf, bytes.length, baseAddress, 0, out]);
       const base = count ? M.getValue(out, 'i32') : 0;
       const instructions = [];
       let consumed = 0;
-      const baseAddress = count > 0 ? BigInt(msg.address) : 0n;
       try {
         for (let i = 0; i < count; i++) {
           const p = base + i * CS_INSN_STRUCT;

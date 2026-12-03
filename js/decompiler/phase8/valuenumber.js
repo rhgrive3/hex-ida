@@ -55,11 +55,11 @@ const NEVER_CONGRUENT = new Set(['call', 'clobber', 'unknown']);
 const SCALAR_ATTRIBUTES = Object.freeze({
   bin: ['negate', 'signed', 'float', 'roundingMode'],
   un: ['sourceBits', 'targetBits', 'float', 'roundingMode'],
-  mov: ['castKind', 'sourceBits', 'targetBits'],
+  mov: ['castKind', 'sourceBits', 'targetBits', 'stateRead', 'stateWrite'],
   mac: ['widen', 'negate', 'float', 'roundingMode'],
-  cmp: ['comparison', 'signed', 'float', 'semanticComparisonCarrier'],
+  cmp: ['comparison', 'signed', 'float', 'semanticComparisonCarrier', 'conditional', 'guardCond', 'fallbackNzcv', 'innerOp'],
   sel: ['conditionValueId', 'conditionCarrierValueId'],
-  bfx: ['lsb', 'width', 'signed'],
+  bfx: ['lsb', 'width', 'signed', 'toward'],
   bfi: ['lsb', 'width', 'bitfieldKind'],
 });
 const SCALAR_OPERATORS = Object.freeze({
@@ -116,6 +116,7 @@ function scalarSemantics(instruction, produced, valueKey) {
     || !SCALAR_OPERATORS[instruction.op].has(instruction.sub ?? null)
     || !Number.isSafeInteger(produced.bits) || produced.bits <= 0) return null;
   if (instruction.extra?.float != null && instruction.extra.float !== false) return null;
+  if (instruction.op === 'mov' && (instruction.extra?.stateRead != null || instruction.extra?.stateWrite != null)) return null;
   try {
     const fields = SCALAR_ATTRIBUTES[instruction.op];
     let attrKey = '';

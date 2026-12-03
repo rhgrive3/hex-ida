@@ -204,14 +204,33 @@ export function validateCTypeSyntax(input, targetKind = 'local') {
   }
 
   if (targetKind === 'function') {
-    const fnMatch = withoutValidAbiLocs.match(/^(.+?)\s*\((.*?)\)\s*(?:__purge\s*\(\s*(0x[0-9a-fA-F]+|\d+)\s*\))?$/);
-    if (!fnMatch) {
+    let sigBody = withoutValidAbiLocs.trim();
+    let purgeRaw = null;
+    const purgeMatch = sigBody.match(/\s*__purge\s*\(\s*(0x[0-9a-fA-F]+|\d+)\s*\)$/);
+    if (purgeMatch) {
+      purgeRaw = purgeMatch[1];
+      sigBody = sigBody.slice(0, purgeMatch.index).trim();
+    }
+    let openParenIdx = -1;
+    if (sigBody.endsWith(')')) {
+      let depth = 0;
+      for (let i = sigBody.length - 1; i >= 0; i -= 1) {
+        if (sigBody[i] === ')') depth += 1;
+        else if (sigBody[i] === '(') {
+          depth -= 1;
+          if (depth === 0) {
+            openParenIdx = i;
+            break;
+          }
+        }
+      }
+    }
+    if (openParenIdx <= 0) {
       errors.push('Function signature must have form: ret_type name(arg_types...)');
       return { valid: false, normalized, errors };
     }
-    const header = fnMatch[1].trim();
-    const argsBody = fnMatch[2].trim();
-    const purgeRaw = fnMatch[3];
+    const header = sigBody.slice(0, openParenIdx).trim();
+    const argsBody = sigBody.slice(openParenIdx + 1, -1).trim();
 
     if (purgeRaw != null) {
       const purgeBytes = Number.parseInt(purgeRaw, 0);
@@ -235,11 +254,15 @@ export function validateCTypeSyntax(input, targetKind = 'local') {
       errors.push('Function signature requires both return type and function name');
       return { valid: false, normalized, errors };
     }
-    const fnNameRaw = filteredTokens[filteredTokens.length - 1].replace(/^\*+/, '');
+    const lastTok = filteredTokens[filteredTokens.length - 1];
+    const starMatch = /^(\*+)(.*)$/.exec(lastTok);
+    const leadingStars = starMatch ? starMatch[1] : '';
+    const fnNameRaw = starMatch ? starMatch[2] : lastTok;
     if (!C_IDENT_RE.test(fnNameRaw)) {
       errors.push(`Invalid function name: ${fnNameRaw}`);
     }
-    const retPart = filteredTokens.slice(0, -1).join(' ');
+    const retBase = filteredTokens.slice(0, -1).join(' ');
+    const retPart = leadingStars ? `${retBase} ${leadingStars}` : retBase;
     const retCheck = validateSimpleTypeExpr(retPart);
     if (!retCheck.valid) errors.push(...retCheck.errors);
 

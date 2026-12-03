@@ -702,6 +702,50 @@ static void fold_if_else_return(StyleCtx& ctx, AVec<StyleRec>& out) {
 // Step 3b: dropElseAfterTerminator (ida-style.js L2228-2263)
 // ============================================================================
 
+static bool all_preceding_if_branches_terminate(const AVec<StyleRec>& out, uint32_t else_idx, int32_t ind) {
+  // Walk backwards across the `if` / `else if` chain at indent `ind` to ensure
+  // every preceding branch terminates before dropping `else`.
+  int32_t cur = static_cast<int32_t>(else_idx);
+  while (cur > 0) {
+    int32_t hdr = cur - 1;
+    while (hdr >= 0) {
+      if (!out[static_cast<uint32_t>(hdr)].blank() && !out[static_cast<uint32_t>(hdr)].removed() &&
+          out[static_cast<uint32_t>(hdr)].indent <= ind) {
+        break;
+      }
+      --hdr;
+    }
+    if (hdr < 0 || out[static_cast<uint32_t>(hdr)].indent != ind) return false;
+    Str hcode = out[static_cast<uint32_t>(hdr)].code;
+    // Check if this branch itself is an `else if` (braced `} else if ...` or braceless `else if ...`).
+    bool is_else_if = false;
+    if (hcode.n > 0u && hcode.p[0] == '}') {
+      Str after = hcode.slice(1u, hcode.n).trim_start();
+      if (starts_with_kw(after, "else", 4u)) is_else_if = true;
+    } else if (starts_with_kw(hcode, "else", 4u)) {
+      is_else_if = true;
+    }
+    if (!is_else_if) {
+      return starts_with_kw(hcode, "if", 2u);
+    }
+    // Check that the branch immediately before `hdr` also terminates.
+    int32_t p = hdr - 1;
+    while (p >= 0 && (out[static_cast<uint32_t>(p)].blank() || out[static_cast<uint32_t>(p)].removed())) --p;
+    if (p < 0 || out[static_cast<uint32_t>(p)].indent != ind + 1 ||
+        !is_term_stmt(out[static_cast<uint32_t>(p)].code)) {
+      return false;
+    }
+    int32_t pp = p - 1;
+    while (pp >= 0 && (out[static_cast<uint32_t>(pp)].blank() || out[static_cast<uint32_t>(pp)].removed())) --pp;
+    if (pp >= 0 && out[static_cast<uint32_t>(pp)].indent == ind + 1 &&
+        is_braceless_head(out[static_cast<uint32_t>(pp)].code)) {
+      return false;
+    }
+    cur = hdr;
+  }
+  return false;
+}
+
 static void drop_else_after_terminator(StyleCtx& ctx, AVec<StyleRec>& out) {
   for (uint32_t guard = 0u; guard < 64u; ++guard) {
     bool hit = false;
@@ -709,6 +753,7 @@ static void drop_else_after_terminator(StyleCtx& ctx, AVec<StyleRec>& out) {
       if (out[i].blank() || out[i].removed()) continue;
       if (!is_close_else_open(out[i].code)) continue;
       int32_t ind = out[i].indent;
+      if (!all_preceding_if_branches_terminate(out, i, ind)) continue;
 
       int32_t p = static_cast<int32_t>(i) - 1;
       while (p >= 0 && (out[static_cast<uint32_t>(p)].blank() || out[static_cast<uint32_t>(p)].removed())) --p;
@@ -864,7 +909,8 @@ static void drop_braceless_else_after_term(StyleCtx& ctx, AVec<StyleRec>& out) {
   for (uint32_t i = 0u; i < out.len; ++i) {
     StyleRec r = out[i];
     if (r.code.eq_c("else") && i >= 2u && out[i - 1u].indent == r.indent + 1 &&
-        is_term_stmt(out[i - 1u].code) && i + 1u < out.len &&
+        is_term_stmt(out[i - 1u].code) && all_preceding_if_branches_terminate(out, i, r.indent) &&
+        i + 1u < out.len &&
         out[i + 1u].indent == r.indent + 1 &&
         out[i + 1u].code.find_char('{') < 0 && out[i + 1u].code.find_char('}') < 0 &&
         out[i + 1u].code.ends_with_c(";")) {
@@ -873,7 +919,8 @@ static void drop_braceless_else_after_term(StyleCtx& ctx, AVec<StyleRec>& out) {
     }
     uint32_t if_off = 0u;
     if (match_else_if_paren_prefix(r.code, if_off) && i >= 2u &&
-        out[i - 1u].indent == r.indent + 1 && is_term_stmt(out[i - 1u].code)) {
+        out[i - 1u].indent == r.indent + 1 && is_term_stmt(out[i - 1u].code) &&
+        all_preceding_if_branches_terminate(out, i, r.indent)) {
       r.code = r.code.slice(if_off, r.code.n);
       if (!cleaned.push(ctx.a, r)) { ctx.oom = true; return; }
       continue;
@@ -1164,11 +1211,22 @@ void run_post_names_ctrl(
   if (ctx.check_oom()) return;
 
   // 1. Trailing implicit `return;` in a void function (L5166-5170)
+  // Preserve `return;` immediately after a label (`L_end: return; }` is required in C11).
   if (body.len > 0u &&
       body[body.len - 1u].code.eq_c("return;") &&
       body[body.len - 1u].indent == ctx.body_indent) {
-    body[body.len - 1u].set_removed(true);
-    compact_removed(body);
+    bool preceded_by_label = false;
+    for (int32_t pi = static_cast<int32_t>(body.len) - 2; pi >= 0; --pi) {
+      const StyleRec& pr = body[static_cast<uint32_t>(pi)];
+      if (pr.blank() || pr.removed()) continue;
+      Str pc = pr.code.trim_end();
+      if (pc.n > 0u && pc.p[pc.n - 1u] == ':') preceded_by_label = true;
+      break;
+    }
+    if (!preceded_by_label) {
+      body[body.len - 1u].set_removed(true);
+      compact_removed(body);
+    }
   }
 
   // 2. Flatten `else { if (...) { ... } }` and convert compare chains to `switch` (L5171-5172)

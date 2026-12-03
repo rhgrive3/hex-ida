@@ -986,7 +986,7 @@ export class RustMetadataProvider extends LanguageMetadataProvider {
           name: dem.demangled,
           original: dem.original,
           address,
-          sizeBytes: sym.size ?? sym.sizeBytes ?? null,
+          sizeBytes: typeof (sym.size ?? sym.sizeBytes) === 'bigint' ? (((sym.size ?? sym.sizeBytes) >= 0n && (sym.size ?? sym.sizeBytes) <= BigInt(Number.MAX_SAFE_INTEGER)) ? Number(sym.size ?? sym.sizeBytes) : null) : (sym.size ?? sym.sizeBytes ?? null),
           crate: dem.crate,
           generation: dem.generation,
           isVtable: isRustVtableSymbol(sym),

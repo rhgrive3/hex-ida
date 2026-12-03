@@ -339,6 +339,9 @@ async function main() {
 
   if (args.merge) {
     const files = (await readdir(casesDir)).filter((f) => f.endsWith('.json')).sort();
+    if (files.length === 0) {
+      throw new Error(`No case receipt JSON files found in ${casesDir}`);
+    }
     const receipts = [];
     for (const f of files) {
       receipts.push(JSON.parse(await readFile(path.join(casesDir, f), 'utf8')));
@@ -378,18 +381,23 @@ async function main() {
   }
 
   const receipts = [];
-  for (const c of selected) {
-    const rec = c.axis === 'elf'
-      ? await evaluateElfCase(c, workDir, { libcIndex, builtinIndex, runAxis1, runAxis2 })
-      : await evaluateObjcCase(c, workDir);
-    receipts.push(rec);
-    await writeFile(path.join(casesDir, `${c.id}.json`), `${JSON.stringify(rec, null, 2)}\n`, 'utf8');
-    console.log(`[bench] ${c.id}: ${rec.axis === 'elf'
-      ? `F1=${((rec.axis1?.f1 ?? 0) * 100).toFixed(2)}% libcRec=${((rec.axis2?.libcPack?.recallDiscovered ?? 0) * 100).toFixed(2)}%`
-      : `methods=${rec.methods.recovered}/${rec.methods.gt} refs=${rec.classRefs.recovered}/${rec.classRefs.gt} strs=${rec.strings.recovered}/${rec.strings.gt} xrefs=${rec.stringXrefs.recovered}/${rec.stringXrefs.gt}`}`);
+  try {
+    for (const c of selected) {
+      const rec = c.axis === 'elf'
+        ? await evaluateElfCase(c, workDir, { libcIndex, builtinIndex, runAxis1, runAxis2 })
+        : await evaluateObjcCase(c, workDir);
+      receipts.push(rec);
+      await writeFile(path.join(casesDir, `${c.id}.json`), `${JSON.stringify(rec, null, 2)}\n`, 'utf8');
+      const statusText = rec.error
+        ? `ERROR=${rec.error}`
+        : rec.axis === 'elf'
+          ? `F1=${((rec.axis1?.f1 ?? 0) * 100).toFixed(2)}% libcRec=${((rec.axis2?.libcPack?.recallDiscovered ?? 0) * 100).toFixed(2)}%`
+          : `methods=${rec.methods.recovered}/${rec.methods.gt} refs=${rec.classRefs.recovered}/${rec.classRefs.gt} strs=${rec.strings.recovered}/${rec.strings.gt} xrefs=${rec.stringXrefs.recovered}/${rec.stringXrefs.gt}`;
+      console.log(`[bench] ${c.id}: ${statusText}`);
+    }
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
   }
-
-  await rm(workDir, { recursive: true, force: true });
 
   if (!shard) {
     const summary = summarizeReceipts(receipts);

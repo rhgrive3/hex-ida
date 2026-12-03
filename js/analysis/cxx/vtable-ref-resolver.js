@@ -701,8 +701,9 @@ export function resolveVtableRefOwners(opts = {}) {
         const maxEndIdx = Math.min(scannedFunctions, idx + maxBatchFns);
         while (batchEndIdx < maxEndIdx) {
           const nextEnd = candEnds[batchEndIdx];
-          if (nextEnd - batchStartByte > maxCodeChunkBytes) break;
-          batchEndByte = nextEnd;
+          const candidateEnd = Math.max(batchEndByte, nextEnd);
+          if (candidateEnd - batchStartByte > maxCodeChunkBytes) break;
+          batchEndByte = candidateEnd;
           batchEndIdx++;
         }
 

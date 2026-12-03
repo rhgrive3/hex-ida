@@ -14,6 +14,7 @@ const COMMON_FILES = [
   'tests/harness.mjs', 'tests/fixtures/real-binaries.json', 'tests/oracle.py',
   'tests/oracle-cfg-normalize.py', 'tests/oracle-requirements.txt', 'tests/accuracy-partitions.json',
   'scripts/accuracy-partition-cache-key.mjs',
+  'wasm/hex_engine.wasm',
 ];
 const PSEUDOC_FILES = [
   'tests/accuracy-pseudoc-parallel.mjs', 'tests/accuracy-pseudoc-worker.mjs',
