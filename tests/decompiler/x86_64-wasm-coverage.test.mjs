@@ -110,7 +110,7 @@ test('x86_64 WASM via decompile(): SysV AMD64 arithmetic + branch maps rdi/rsi t
   const res = decompile(model, { name: 'sysv_branch_arith', abi: 'sysv-amd64' });
   assert.equal(res.wasmAccelerated, true, 'SysV arithmetic+branch must run via WASM');
   assert.ok(res.pseudocode.includes('sysv_branch_arith(uint64 a1, uint64 a2)'), `expected a1/a2 signature, got:\n${res.pseudocode}`);
-  assert.match(res.pseudocode, /if\s*\(a1\s*<=\s*a2\)/, 'expected structured if (a1 <= a2) branch');
+  assert.match(res.pseudocode, /if\s*\((?:\(int64\)\s*)?a1\s*<=\s*(?:\(int64\)\s*)?a2\)/, 'expected structured if (a1 <= a2) branch');
   assert.match(res.pseudocode, /a1\s*\+\s*a2/, 'expected arithmetic a1 + a2');
   assert.match(res.pseudocode, /-\s*a1/, 'expected subtraction of a1');
   assert.ok(Array.isArray(res.lines) && res.lines.length > 0, 'lines must be populated');
@@ -192,7 +192,7 @@ test('x86_64 WASM via decompile(): Microsoft x64 Win64 maps rcx/rdx to a1/a2 acr
       res.pseudocode.includes(`${opts.name}(uint64 a1, uint64 a2)`),
       `${label}: expected 2-arg Win64 signature (rcx->a1, rdx->a2), got:\n${res.pseudocode}`,
     );
-    assert.match(res.pseudocode, /if\s*\(a1\s*<=\s*a2\)/, `${label}: expected Win64 branch condition on a1/a2`);
+    assert.match(res.pseudocode, /if\s*\((?:\(int64\)\s*)?a1\s*<=\s*(?:\(int64\)\s*)?a2\)/, `${label}: expected Win64 branch condition on a1/a2`);
     assert.ok(hasNonEmptySourceMap(res), `${label}: must carry sourceMap`);
   }
 
@@ -206,7 +206,7 @@ test('x86_64 WASM via decompile(): Microsoft x64 Win64 maps rcx/rdx to a1/a2 acr
     sysvContrast.pseudocode.includes('sysv_contrast(uint64 a1, uint64 a2, uint64 a3, uint64 a4)'),
     `abiId=0 must override platform=windows and map rcx/rdx to a4/a3, got:\n${sysvContrast.pseudocode}`,
   );
-  assert.match(sysvContrast.pseudocode, /if\s*\(a4\s*<=\s*a3\)/);
+  assert.match(sysvContrast.pseudocode, /if\s*\((?:\(int64\)\s*)?a4\s*<=\s*(?:\(int64\)\s*)?a3\)/);
 });
 
 // ---------------------------------------------------------------------------

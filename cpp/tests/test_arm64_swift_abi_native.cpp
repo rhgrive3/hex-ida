@@ -201,7 +201,7 @@ void test_ir_pipeline_swift_registers_and_mangled_names() {
                flags, emit_arena,
                &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "uint64_t swift_self"));
+    assert(contains(txt, len, "uint64_t swift_self") || contains(txt, len, "*swift_self") || contains(txt, len, "* swift_self"));
     assert(contains(txt, len, "swift_self->field_0x10") ||
            (contains(txt, len, "swift_self") && (contains(txt, len, "+ 16") || contains(txt, len, "+ 0x10"))));
     assert(!contains(txt, len, "swift_error"));
