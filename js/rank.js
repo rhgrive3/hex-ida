@@ -307,10 +307,13 @@ function computeRegionBounds(region) {
   return { lo, hi };
 }
 
+const ASSET_FILENAME_RE = /^[\w./\\%+-]+\.(?:png|jpe?g|webp|gif|svg|bmp|tga|dds|pvr|ktx|astc|mp3|wav|ogg|m4a|caf|aac|acb|awb|mp4|mov|webm|json|xml|plist|csv|dat|bin|pak|bundle|unity3d|asset|prefab|mat|anim|fnt|ttf|otf|shader|glsl|metal|spv|csb|csd|ccbi|skel|atlas)$/i;
+
 function computeDiagFactor(text) {
   const trimmedText = text.trim();
   const isAssertOrSource = ASSERT_OR_SOURCE_RE.test(text);
   if (isAssertOrSource) return 0.15;
+  if (ASSET_FILENAME_RE.test(trimmedText)) return 0.18;
   const isShortCmpAssert = trimmedText.length <= 48
     && !SHORT_CMP_EXCL_RE.test(trimmedText)
     && !SHORT_CMP_TAG_RE.test(trimmedText)
