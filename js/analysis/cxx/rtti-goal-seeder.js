@@ -22,7 +22,9 @@ const TRIVIAL_FN_MAX_BYTES_FIXED4 = 24;
 const TRIVIAL_FN_MAX_BYTES_VARLEN = 8;
 // C++ STL smart-pointer / allocator / type-erasure control blocks only hold
 // ref-count release & deallocation boilerplate, never application logic.
-const STL_CONTROL_BLOCK_RE = /^(?:std::(?:__\w+::)?(?:__shared_ptr_(?:emplace|pointer)|_Sp_counted_\w+|__function::__func|__assoc_state|allocator|default_delete)(?![A-Za-z0-9_])|__cxxabiv1::)/;
+const STL_CONTROL_BLOCK_RE = /^(?:std::(?:__\w+::)?(?:__shared_ptr_(?:emplace|pointer)|_Sp_counted_\w+|_Ref_count\w*|_Func_impl\w*|_Function_handler|_Associated_state\w*|__future_base::\w+|__function::__func|__assoc_state|allocator|default_delete)(?![A-Za-z0-9_])|__cxxabiv1::)/;
+
+const CXX_OPERATOR_TOKEN_RE = /^operator(?:<<=|>>=|<=|>=|<<|>>|->\*|->|\(\)|<|>)/;
 
 function stripTemplateArgs(name) {
   if (typeof name !== 'string' || (!name.includes('<') && !name.includes('('))) return name;
@@ -30,6 +32,14 @@ function stripTemplateArgs(name) {
   let angleDepth = 0;
   let parenDepth = 0;
   for (let i = 0; i < name.length; i++) {
+    if (angleDepth === 0 && parenDepth === 0 && name[i] === 'o' && name.startsWith('operator', i)) {
+      const m = CXX_OPERATOR_TOKEN_RE.exec(name.slice(i));
+      if (m) {
+        out += m[0];
+        i += m[0].length - 1;
+        continue;
+      }
+    }
     const ch = name[i];
     if (ch === '<') { angleDepth++; continue; }
     if (ch === '>' && angleDepth > 0) { angleDepth--; continue; }
@@ -44,9 +54,10 @@ export function isStlControlBlockClass(className) {
   return typeof className === 'string' && STL_CONTROL_BLOCK_RE.test(className.trim());
 }
 
+const LAMBDA_CLOSURE_RE = /\$_\d+|::lambda\b|<lambda[_(]|\{lambda\(/;
+
 export function isLambdaClosureClass(className) {
-  if (typeof className !== 'string' || !className) return false;
-  return className.includes('$_') || className.includes('::lambda');
+  return typeof className === 'string' && className.length > 0 && LAMBDA_CLOSURE_RE.test(className);
 }
 
 function toBigIntAddr(v) {
@@ -67,7 +78,7 @@ function toBigIntAddr(v) {
 
 function trivialMaxBytesFor(program) {
   const arch = String(program?.architecture || '').toLowerCase();
-  if (arch.includes('x86') || arch.includes('amd64') || arch.includes('i386')) {
+  if (arch.includes('x86') || arch.includes('amd64') || arch.includes('i386') || arch.includes('x64')) {
     return TRIVIAL_FN_MAX_BYTES_VARLEN;
   }
   return TRIVIAL_FN_MAX_BYTES_FIXED4;
@@ -249,10 +260,12 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
 
   const seeds = [];
   const seenFn = new Set();
-  const topClasses = matchedClasses.slice(0, 12);
+  const maxYieldingClasses = 12;
+  const maxClassScan = Math.min(matchedClasses.length, 64);
+  let yieldingClasses = 0;
 
-  for (let ci = 0; ci < topClasses.length; ci++) {
-    const { cls, specificity } = topClasses[ci];
+  for (let ci = 0; ci < maxClassScan && yieldingClasses < maxYieldingClasses; ci++) {
+    const { cls, specificity } = matchedClasses[ci];
     const scoredMethods = [];
 
     for (let mi = 0; mi < cls.methods.length; mi++) {
@@ -312,6 +325,7 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
       added++;
       if (seeds.length >= maxSeeds) break;
     }
+    if (added > 0) yieldingClasses++;
     if (seeds.length >= maxSeeds) break;
   }
 

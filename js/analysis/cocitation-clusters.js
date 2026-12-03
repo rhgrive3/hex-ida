@@ -45,7 +45,14 @@ function toBigIntAddr(v) {
  * Discover callback-anchored hub clusters and their internal co-citation
  * sub-clusters from a `ProgramIndex` and `cxxRtti`.
  */
-export function discoverCocitationHubClusters({ program, cxxRtti, maxClusters = DEFAULT_MAX_CLUSTERS } = {}) {
+export function discoverCocitationHubClusters({
+  program,
+  cxxRtti,
+  maxClusters = DEFAULT_MAX_CLUSTERS,
+  minHubBytes = DEFAULT_MIN_HUB_BYTES,
+  maxMembersPerHub = DEFAULT_MAX_MEMBERS_PER_HUB,
+  maxSubClusters = DEFAULT_MAX_SUBCLUSTERS,
+} = {}) {
   if (!program || !cxxRtti) return { clusters: [], stats: { hubsFound: 0, clustersFound: 0 } };
   const rttiByFn = cxxRtti.byFunction instanceof Map ? cxxRtti.byFunction : null;
   if (!rttiByFn || rttiByFn.size === 0) {
@@ -69,7 +76,10 @@ export function discoverCocitationHubClusters({ program, cxxRtti, maxClusters = 
   const hubMap = new Map();
   const refLen = Math.min(refFrom.length, refTo.length);
   for (let i = 0; i < refLen; i++) {
-    const target = refTo[i];
+    const rawTarget = refTo[i];
+    const target = (rawTarget & 1n) === 1n && program.functionStartOf(rawTarget) !== rawTarget
+      ? (rawTarget & ~1n)
+      : rawTarget;
     if (program.functionStartOf(target) !== target) continue;
     const fromFn = program.functionStartOf(refFrom[i]);
     if (fromFn == null || fromFn === target) continue;
@@ -80,7 +90,7 @@ export function discoverCocitationHubClusters({ program, cxxRtti, maxClusters = 
     if (!rec) {
       const range = program.functionRange(target);
       const size = range && range.end != null && range.end > range.start ? Number(range.end - range.start) : 0;
-      if (size < DEFAULT_MIN_HUB_BYTES) continue;
+      if (size < minHubBytes) continue;
       const cals = program.calleesOf(range.start, range.end, 100) || [];
       if (cals.length < DEFAULT_MIN_HUB_CALLEES) continue;
       rec = { hubVa: target, size, directCalleeCount: cals.length, anchors: new Set(), anchorFns: new Set() };
@@ -97,7 +107,7 @@ export function discoverCocitationHubClusters({ program, cxxRtti, maxClusters = 
     const members = new Map(); // fnVa -> { hops, size }
     const queue = [{ va: hubVa, hops: 0 }];
 
-    while (queue.length > 0 && members.size < DEFAULT_MAX_MEMBERS_PER_HUB) {
+    while (queue.length > 0 && members.size < maxMembersPerHub) {
       const cur = queue.shift();
       if (cur.hops >= 2) continue;
       const range = program.functionRange(cur.va);
@@ -114,7 +124,7 @@ export function discoverCocitationHubClusters({ program, cxxRtti, maxClusters = 
         if (csz < DEFAULT_MIN_CHILD_BYTES) continue;
         members.set(va, { hops: cur.hops + 1, size: csz });
         if (cur.hops + 1 < 2) queue.push({ va, hops: cur.hops + 1 });
-        if (members.size >= DEFAULT_MAX_MEMBERS_PER_HUB) break;
+        if (members.size >= maxMembersPerHub) break;
       }
     }
 
@@ -131,18 +141,19 @@ export function discoverCocitationHubClusters({ program, cxxRtti, maxClusters = 
         if (hVa == null) continue;
         const fanout = program.callCountOf(hVa);
         if (fanout < DEFAULT_HELPER_MIN_CALLERS || fanout > DEFAULT_HELPER_MAX_CALLERS) continue;
-        let list = helperToMembers.get(hVa);
-        if (!list) {
-          list = [];
-          helperToMembers.set(hVa, list);
+        let set = helperToMembers.get(hVa);
+        if (!set) {
+          set = new Set();
+          helperToMembers.set(hVa, set);
         }
-        list.push(va);
+        set.add(va);
       }
     }
 
     const subClusters = [];
-    for (const [helperVa, list] of helperToMembers.entries()) {
-      if (list.length < DEFAULT_MIN_SHARED_MEMBERS) continue;
+    for (const [helperVa, set] of helperToMembers.entries()) {
+      if (set.size < DEFAULT_MIN_SHARED_MEMBERS) continue;
+      const list = Array.from(set);
       subClusters.push({
         helperVa,
         totalCallers: program.callCountOf(helperVa),
@@ -153,7 +164,7 @@ export function discoverCocitationHubClusters({ program, cxxRtti, maxClusters = 
     if (subClusters.length === 0) continue;
 
     subClusters.sort((a, b) => (b.sharedCount - a.sharedCount) || (a.totalCallers - b.totalCallers));
-    const topSubClusters = subClusters.slice(0, DEFAULT_MAX_SUBCLUSTERS);
+    const topSubClusters = subClusters.slice(0, maxSubClusters);
     const maxShared = topSubClusters[0].sharedCount;
     const score = Math.log2(rec.size) * Math.log2(1 + members.size) * (1 + maxShared * 0.5);
 
@@ -177,6 +188,7 @@ export function discoverCocitationHubClusters({ program, cxxRtti, maxClusters = 
     stats: {
       hubsFound: hubMap.size,
       clustersFound: clusters.length,
+      truncatedClusters: Math.max(0, clusters.length - limit),
     },
   };
 }

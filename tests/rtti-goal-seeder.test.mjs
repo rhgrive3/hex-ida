@@ -153,3 +153,17 @@ console.log('rtti-goal-seeder.test.mjs (STL & template args): ALL PASS');
 }
 
 console.log('rtti-goal-seeder.test.mjs (lambda & fallback): ALL PASS');
+
+// Cross-compiler (GCC/MSVC) lambdas, MSVC STL control blocks, operator<< safety
+{
+  assert.equal(isStlControlBlockClass('std::_Ref_count_obj2<PlayerHealth>'), true);
+  assert.equal(isStlControlBlockClass('std::_Func_impl_no_alloc<MyLambda, void>'), true);
+  assert.equal(isStlControlBlockClass('std::_Function_handler<void(), MyLambda>'), true);
+  const gccLambda = scoreQualifiedClassSpecificity({ primary: ['damage'], secondary: [] }, 'Combat::{lambda(int)#1}::damage');
+  const msvcLambda = scoreQualifiedClassSpecificity({ primary: ['damage'], secondary: [] }, 'Combat::<lambda_1>::damage');
+  const normal = scoreQualifiedClassSpecificity({ primary: ['damage'], secondary: [] }, 'Combat::DealDamage');
+  assert.ok(normal > gccLambda && normal > msvcLambda, 'non-lambda class must outrank GCC/MSVC lambdas');
+  const opScore = scoreQualifiedClassSpecificity({ primary: ['stream'], secondary: [] }, 'Stream::operator<<');
+  assert.ok(opScore > 0, 'operator<< must not corrupt stripTemplateArgs');
+}
+console.log('rtti-goal-seeder.test.mjs (cross-compiler): ALL PASS');
