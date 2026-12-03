@@ -3570,7 +3570,9 @@ export class App {
     const info = infoArg || this.store.get('fileInfo');
     const slice = sliceIndex >= 0 ? info.slices[sliceIndex] : null;
     const regions = slice ? slice.regions : [];
-    const capability = slice?.capability || info?.capability || { architecture:slice?.info?.architecture || (slice?.info?.isArm64?'arm64':'unknown'), canDisassemble:!!slice?.info?.isArm64, analysisLevel:!!slice?.info?.isArm64?'full':'data-only', limitations:[], instructionAlignment:slice?.info?.isArm64?4:1 };
+    const fallbackArch = slice?.info?.architecture || (slice?.info?.isArm64 ? 'arm64' : String(slice?.info?.cpu || 'unknown').toLowerCase());
+    const fallbackCanDisasm = !!(slice?.info?.isArm64 || /^(arm64|arm64e|arm64_32|x86_64|x86_64h|amd64|x64|riscv64)$/i.test(fallbackArch));
+    const capability = slice?.capability || info?.capability || { architecture:fallbackArch, canDisassemble:fallbackCanDisasm, analysisLevel:slice?.info?.isArm64?'full':fallbackCanDisasm?'partial':'data-only', limitations:[], instructionAlignment:slice?.info?.isArm64?4:(/^riscv64$/i.test(fallbackArch)?2:1) };
     const arch = capability.architecture || slice?.info?.architecture || slice?.info?.cpu || null;
     const canDisassemble = capability.canDisassemble === true || capability.viewerCanDisassemble === true;
     this.store.set({ sliceIndex, regions, architecture: arch, canDisassemble, capability, analysisLevel:capability.analysisLevel||'data-only', limitations:capability.limitations||[], instructionAlignment:Math.max(1,Number(capability.instructionAlignment||capability.fixedInstructionSize||1)) });
@@ -4251,6 +4253,21 @@ function friendly(message) {
 }
 
 /** バナー用の短い言い換え。知っている形だけ訳し、知らないものは原文のまま出す。 */
+function translateKnownWarning(message) {
+  const m = String(message || '');
+  if (/^対応していない実行ファイル形式です/.test(m)) {
+    const detail = /（([^）]+)）/.exec(m)?.[1] || '';
+    const enDetail = detail.replace(/を判定できませんでした$/, '').trim();
+    return pick(
+      m,
+      enDetail
+        ? `Unsupported executable format (could not detect ${enDetail}).`
+        : 'Unsupported executable format.',
+    );
+  }
+  return m;
+}
+
 function plainWarningText(message) {
   const m = String(message || '');
   const sig = /^code signature structure is (\w+); validity remains unknown$/.exec(m);
@@ -4258,7 +4275,7 @@ function plainWarningText(message) {
   if (/^chained-fixups: chained import table is incomplete/.test(m)) {
     return pick('外部関数の結び付け表が一部欠けています（chained-fixups）', m);
   }
-  return m;
+  return translateKnownWarning(m);
 }
 
 /** 読み込み時の注意（英語の技術文）を、ふつうの言葉にする。分からないものは原文を残す。 */
@@ -4272,7 +4289,8 @@ function friendlyWarning(message) {
     );
   }
   if (!m) return m;
-  return pick(`ファイルの一部に注意があります（解析は続けられます）: ${m}`, `Note about this file (analysis continues): ${m}`);
+  const localized = translateKnownWarning(m);
+  return pick(`ファイルの一部に注意があります（解析は続けられます）: ${localized}`, `Note about this file (analysis continues): ${localized}`);
 }
 
 /* ── 起動 ───────────────────────────────────────────────────── */

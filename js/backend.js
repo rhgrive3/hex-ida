@@ -2217,15 +2217,19 @@ function legacyFallbackFormatId(legacy) {
 
 function legacySliceCapability(slice) {
   const info = slice?.info || {};
-  const architecture = info.architecture || (info.ilp32 ? 'arm64_32' : info.cpuSub === 'arm64e' ? 'arm64e' : info.isArm64 ? 'arm64' : String(info.cpu || 'unknown').toLowerCase());
+  const rawArch = info.architecture || (info.ilp32 ? 'arm64_32' : info.cpuSub === 'arm64e' ? 'arm64e' : info.isArm64 ? 'arm64' : String(info.cpu || 'unknown').toLowerCase());
+  const architecture = rawArch === 'x86_64h' ? 'x86_64' : rawArch;
   const aarch64 = architecture === 'arm64' || architecture === 'arm64e' || architecture === 'arm64_32';
+  const x64 = architecture === 'x86_64' || architecture === 'amd64' || architecture === 'x64';
+  const rv64 = architecture === 'riscv64';
+  const canDisassemble = aarch64 || x64 || rv64;
   const partial = architecture === 'arm64e' || architecture === 'arm64_32';
   const limitations = architecture === 'arm64e' ? ['pointer-authentication'] : architecture === 'arm64_32' ? ['ilp32-pointer-abi'] : [];
   return Object.freeze({
-    format:'macho', architecture, endianness:'little', bits:info.is64===false?32:64,
+    format:'macho', architecture:rawArch, endianness:'little', bits:info.is64===false?32:64,
     pointerBits:info.pointerBits || (info.ilp32?32:(info.is64===false?32:64)), ilp32:!!info.ilp32,
-    canDisassemble:aarch64, canAnalyzeDataflow:aarch64, canEmulate:false, viewerCanDisassemble:aarch64,
-    instructionAlignment:aarch64?4:(architecture==='arm'?2:1), fixedInstructionSize:aarch64?4:null,
-    analysisLevel:partial?'partial':aarch64?'full':'data-only', limitations, engineVerified:false,
+    canDisassemble, canAnalyzeDataflow:aarch64, canEmulate:false, viewerCanDisassemble:canDisassemble,
+    instructionAlignment:aarch64?4:(architecture==='arm'||rv64?2:1), fixedInstructionSize:aarch64?4:null,
+    analysisLevel:partial?'partial':aarch64?'full':canDisassemble?'partial':'data-only', limitations, engineVerified:false,
   });
 }

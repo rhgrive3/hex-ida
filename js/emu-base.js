@@ -24,6 +24,7 @@
  */
 
 import { parseOperands } from './arm64.js';
+import { pick } from './i18n.js';
 
 const MASK64 = (1n << 64n) - 1n;
 const MASK32 = 0xFFFFFFFFn;
@@ -689,7 +690,7 @@ export class Emulator {
     const insn = this.io.fetch ? await awaitAbortable(this.io.fetch(at, { signal }), signal) : null;
     throwIfAborted(signal);
     if (!insn || !insn.mn) {
-      this.stopped = '0x' + at.toString(16).toUpperCase() + ' の命令が読めませんでした。';
+      this.stopped = pick('0x' + at.toString(16).toUpperCase() + ' の命令が読めませんでした。', 'Could not read instruction at 0x' + at.toString(16).toUpperCase() + '.');
       this.stopCode = 'instruction-fetch-failed';
       return { ok: false, text: '', reason: this.stopped };
     }
@@ -747,7 +748,7 @@ export class Emulator {
     }
     throwIfAborted(signal);
     if (n >= limit && !this.stopped) {
-      this.stopped = limit.toLocaleString() + ' 命令ぶん進んだので、いったん止めました。';
+      this.stopped = pick(limit.toLocaleString() + ' 命令ぶん進んだので、いったん止めました。', 'Paused after ' + limit.toLocaleString() + ' instructions.');
       this.stopCode = 'max-steps';
     }
     return { hitBreakpoint: false, steps: n, finalPc:this.pc, traceTruncated:this.traceTruncated, traceDropped:this.traceDropped };
@@ -767,18 +768,18 @@ export class Emulator {
     if (mn === 'hint') {
       const hint = ops.length === 1 && ops[0]?.k === 'imm' ? ops[0].value : null;
       if (hint != null && PAUTH_HINT_IMMS.has(hint)) {
-        throw new EmulatorFault('pointer-authentication-unsupported', `pointer authentication HINTはまだ実行できません: #${hint}`, { instruction: mn, hint });
+        throw new EmulatorFault('pointer-authentication-unsupported', pick(`pointer authentication HINTはまだ実行できません: #${hint}`, `Pointer authentication HINT cannot be emulated yet: #${hint}`), { instruction: mn, hint });
       }
       return null;
     }
     if (NOP_LIKE_MNEMONICS.has(mn)) return null;
     if (PAUTH_UNSUPPORTED_RE.test(mn)) {
-      throw new EmulatorFault('pointer-authentication-unsupported', `pointer authentication命令はまだ実行できません: ${mn}`, { instruction: mn });
+      throw new EmulatorFault('pointer-authentication-unsupported', pick(`pointer authentication命令はまだ実行できません: ${mn}`, `Pointer authentication instruction cannot be emulated yet: ${mn}`), { instruction: mn });
     }
 
     if (mn === 'b') {
       const target = this.branchTarget(ops, 0);
-      if (target == null) throw new EmulatorFault('unknown-branch-target', '分岐先が分かりませんでした。');
+      if (target == null) throw new EmulatorFault('unknown-branch-target', pick('分岐先が分かりませんでした。', 'Unknown branch target.'));
       return target;
     }
     if (mn.length >= 3 && mn.charCodeAt(0) === 98 && mn.charCodeAt(1) === 46) {
@@ -786,7 +787,7 @@ export class Emulator {
       if (bm) {
         const taken = this.cond(bm[1]);
         const target = this.branchTarget(ops, 0);
-        if (taken && target == null) throw new EmulatorFault('unknown-branch-target', '分岐先が分かりませんでした。');
+        if (taken && target == null) throw new EmulatorFault('unknown-branch-target', pick('分岐先が分かりませんでした。', 'Unknown branch target.'));
         this._recordConditionalBranch(ops, taken, 0);
         return taken ? target : null;
       }
@@ -796,7 +797,7 @@ export class Emulator {
       const zero = v === 0n;
       const taken = mn === 'cbz' ? zero : !zero;
       const target = this.branchTarget(ops, 1);
-      if (taken && target == null) throw new EmulatorFault('unknown-branch-target', '分岐先が分かりませんでした。');
+      if (taken && target == null) throw new EmulatorFault('unknown-branch-target', pick('分岐先が分かりませんでした。', 'Unknown branch target.'));
       this._recordConditionalBranch(ops, taken, 1);
       return taken ? target : null;
     }
@@ -807,13 +808,13 @@ export class Emulator {
       const set = ((v >> bit) & 1n) === 1n;
       const taken = mn === 'tbnz' ? set : !set;
       const target = this.branchTarget(ops, 2);
-      if (taken && target == null) throw new EmulatorFault('unknown-branch-target', '分岐先が分かりませんでした。');
+      if (taken && target == null) throw new EmulatorFault('unknown-branch-target', pick('分岐先が分かりませんでした。', 'Unknown branch target.'));
       this._recordConditionalBranch(ops, taken, 2);
       return taken ? target : null;
     }
     if (mn === 'bl' || mn === 'blr') {
       const target = mn === 'bl' ? this.branchTarget(ops, 0) : R(ops[0]);
-      if (target == null) throw new EmulatorFault('unknown-call-target', '呼び出し先が分かりませんでした。');
+      if (target == null) throw new EmulatorFault('unknown-call-target', pick('呼び出し先が分かりませんでした。', 'Unknown call target.'));
       if (this.trace.length < TRACE_MAX) {
         this.trace.push({ type:'call', addr:at, address:at, target, indirect:mn === 'blr', text:(mn + ' ' + opsStr).trim() });
       } else {
@@ -825,16 +826,16 @@ export class Emulator {
       if (hooked) return at + 4n;
       const executable = this.mapped(target);
       if (executable === false) return this.externalReturn(at, target);
-      if (executable == null) throw new EmulatorFault('unknown-executable', `0x${target.toString(16)} が実行可能か確認できません`, { target });
+      if (executable == null) throw new EmulatorFault('unknown-executable', pick(`0x${target.toString(16)} が実行可能か確認できません`, `Cannot verify whether 0x${target.toString(16)} is executable`), { target });
       this.callStack.push({ addr: target, ret: at + 4n });
-      if (this.callStack.length > 256) throw new Error('呼び出しが深くなりすぎました（無限に呼び合っている可能性）。');
+      if (this.callStack.length > 256) throw new Error(pick('呼び出しが深くなりすぎました（無限に呼び合っている可能性）。', 'Call stack too deep (possible infinite recursion).'));
       return target;
     }
     if (mn === 'br') {
       const target = R(ops[0]);
       const executable = this.mapped(target);
       if (executable !== true) {
-        throw new EmulatorFault(executable === false ? 'unmapped-tail-branch' : 'unknown-executable', `間接分岐先 0x${target.toString(16)} を安全に実行できません`, { target, branch:'br' });
+        throw new EmulatorFault(executable === false ? 'unmapped-tail-branch' : 'unknown-executable', pick(`間接分岐先 0x${target.toString(16)} を安全に実行できません`, `Cannot safely execute indirect branch target 0x${target.toString(16)}`), { target, branch:'br' });
       }
       return target;
     }
@@ -844,7 +845,7 @@ export class Emulator {
       const returnedToTopLevel = this.callStack.length === 1 && frame != null && frame.ret === target;
       this.callStack.pop();
       if (returnedToTopLevel) {
-        this.stopped = '最初の呼び出し元まで戻ってきました（実行おわり）。';
+        this.stopped = pick('最初の呼び出し元まで戻ってきました（実行おわり）。', 'Returned to initial caller (execution finished).');
         this.stopCode = 'program-return';
       }
       return target;
@@ -996,7 +997,7 @@ export class Emulator {
       return this.storeInsn(mn, ops);
     }
 
-    throw new Error('この命令はまだ実行できません: ' + mn + ' ' + opsStr);
+    throw new Error(pick('この命令はまだ実行できません: ' + mn + ' ' + opsStr, 'Unsupported instruction in emulator: ' + mn + ' ' + opsStr));
   }
 
   mapped(addr) {
@@ -1011,10 +1012,10 @@ export class Emulator {
 
   externalReturn(at, target) {
     const label = (target != null && this.io.labelFor && this.io.labelFor(target)) ||
-      (target != null ? '0x' + target.toString(16).toUpperCase() : '不明');
+      (target != null ? '0x' + target.toString(16).toUpperCase() : pick('不明', 'unknown'));
     this.log.push({
       call: label,
-      note: 'このファイルの外にある関数です。中身は動かせないので、戻り値 0 として先へ進みました。',
+      note: pick('このファイルの外にある関数です。中身は動かせないので、戻り値 0 として先へ進みました。', 'External function outside this binary; stepped over with return value 0.'),
     });
     this.x[0] = 0n;
     return this.x[30];
@@ -1095,7 +1096,7 @@ export class Emulator {
   async loadInsn(mn, ops) {
     refuseScalarBinary16(mn, ops); // #8734: no 16-bit FP format is modelled
     const mem = ops.find((o) => o.k === 'mem');
-    if (!mem) throw new Error('読み出し先が分かりませんでした: ' + mn);
+    if (!mem) throw new Error(pick('読み出し先が分かりませんでした: ' + mn, 'Unknown memory read target: ' + mn));
     const addr = this.effectiveAddress(mem, false);
     const signedWordPair = mn === 'ldpsw';
     const pair = signedWordPair || /^(ldp|ldnp)/.test(mn);
@@ -1135,7 +1136,7 @@ export class Emulator {
   async storeInsn(mn, ops) {
     refuseScalarBinary16(mn, ops); // #8734: no 16-bit FP format is modelled
     const mem = ops.find((o) => o.k === 'mem');
-    if (!mem) throw new Error('書き込み先が分かりませんでした: ' + mn);
+    if (!mem) throw new Error(pick('書き込み先が分かりませんでした: ' + mn, 'Unknown memory write target: ' + mn));
     const exclusive = /^(stxr|stlxr)/.test(mn);
     const first = exclusive ? 1 : 0;
     const addr = this.effectiveAddress(mem, false);
@@ -1348,7 +1349,7 @@ export class Emulator {
       }
       this.set(ops[0].text,result); return null;
     }
-    throw new Error('この小数命令はまだ実行できません: ' + mn);
+    throw new Error(pick('この小数命令はまだ実行できません: ' + mn, 'Unsupported floating-point instruction: ' + mn));
   }
 
   // AdvSIMD element-wise floating-point arithmetic. The arrangement names the
@@ -1490,37 +1491,37 @@ export class Emulator {
     };
     if (/^(malloc|operator new|Znwm|Znam)$/.test(plain)) {
       const size=this.x[0] || 16n, addr=await allocate(size,false); this.x[0]=addr;
-      this.log.push({call:plain,note:'メモリを '+size+' バイト確保したことにしました → 0x'+addr.toString(16)}); return true;
+      this.log.push({call:plain,note:pick('メモリを '+size+' バイト確保したことにしました → 0x'+addr.toString(16), 'Allocated '+size+' bytes (stub) → 0x'+addr.toString(16))}); return true;
     }
     if (plain === 'calloc') {
       const count=this.x[0], each=this.x[1]; if (count !== 0n && each > MASK64/count) throw new EmulatorFault('allocation-overflow','calloc size overflow');
-      const size=count*each, addr=await allocate(size,true); this.x[0]=addr; this.log.push({call:'calloc',note:size+' バイトをゼロ初期化して確保しました'}); return true;
+      const size=count*each, addr=await allocate(size,true); this.x[0]=addr; this.log.push({call:'calloc',note:pick(size+' バイトをゼロ初期化して確保しました', 'Allocated and zero-initialized '+size+' bytes')}); return true;
     }
-    if (/^(free|operator delete|ZdlPv|ZdaPv)$/.test(plain)) { this.log.push({call:plain,note:'解放は何もしません'}); return true; }
+    if (/^(free|operator delete|ZdlPv|ZdaPv)$/.test(plain)) { this.log.push({call:plain,note:pick('解放は何もしません', 'No-op free')}); return true; }
     if (plain === 'strlen') {
-      const p=this.x[0]; let n=0n; while (n<4096n) { await this.ensure(p+n); if (this.byteAt(p+n)===0) { this.x[0]=n; this.log.push({call:'strlen',note:'長さ '+n+' を返しました'}); return true; } n++; }
-      throw new EmulatorFault('unterminated-string','strlen: 4096 バイト以内に終端NULがありません',{address:p});
+      const p=this.x[0]; let n=0n; while (n<4096n) { await this.ensure(p+n); if (this.byteAt(p+n)===0) { this.x[0]=n; this.log.push({call:'strlen',note:pick('長さ '+n+' を返しました', 'Returned length '+n)}); return true; } n++; }
+      throw new EmulatorFault('unterminated-string',pick('strlen: 4096 バイト以内に終端NULがありません', 'strlen: no NUL terminator within 4096 bytes'),{address:p});
     }
     if (/^(memcpy|memmove)$/.test(plain)) {
-      const d=this.x[0],src=this.x[1],n=this.x[2]; if (n>MAX_HOOK_BYTES) throw new EmulatorFault('hook-copy-too-large',plain+': コピー長が安全上限65536バイトを超えました',{size:n});
+      const d=this.x[0],src=this.x[1],n=this.x[2]; if (n>MAX_HOOK_BYTES) throw new EmulatorFault('hook-copy-too-large',plain+pick(': コピー長が安全上限65536バイトを超えました', ': copy length exceeds 65536-byte safety limit'),{size:n});
       const snapshot=new Uint8Array(Number(n));
       for(let i=0;i<snapshot.length;i++){const sa=BigInt.asUintN(64,src+BigInt(i));await this.ensure(sa);snapshot[i]=this.byteAt(sa);}
       await prevalidateWriteRange(d, n);
       for(let i=0n;i<n;i++){this.writeByte(BigInt.asUintN(64,d+i),snapshot[Number(i)]);}
       invalidateExclusiveRange(d, n);
-      this.x[0]=d; this.log.push({call:plain,note:n+' バイトをコピーしました'}); return true;
+      this.x[0]=d; this.log.push({call:plain,note:pick(n+' バイトをコピーしました', 'Copied '+n+' bytes')}); return true;
     }
     if (/^(memset|bzero)$/.test(plain)) {
-      const d=this.x[0],c=plain==='bzero'?0n:this.x[1],n=plain==='bzero'?this.x[1]:this.x[2]; if(n>MAX_HOOK_BYTES) throw new EmulatorFault('hook-write-too-large',plain+': 書込長が安全上限65536バイトを超えました',{size:n});
+      const d=this.x[0],c=plain==='bzero'?0n:this.x[1],n=plain==='bzero'?this.x[1]:this.x[2]; if(n>MAX_HOOK_BYTES) throw new EmulatorFault('hook-write-too-large',plain+pick(': 書込長が安全上限65536バイトを超えました', ': write length exceeds 65536-byte safety limit'),{size:n});
       await prevalidateWriteRange(d, n);
       const byteVal=Number(c&0xffn);
       for(let i=0n;i<n;i++){this.writeByte(BigInt.asUintN(64,d+i),byteVal);}
       invalidateExclusiveRange(d, n);
-      this.x[0]=d; this.log.push({call:plain,note:n+' バイトを埋めました'}); return true;
+      this.x[0]=d; this.log.push({call:plain,note:pick(n+' バイトを埋めました', 'Filled '+n+' bytes')}); return true;
     }
-    if (/^(arc4random|rand|random)$/.test(plain)) { this.x[0]=4n; this.log.push({call:plain,note:'乱数は毎回 4 を返します（結果を比べられるように）'}); return true; }
-    if (plain === 'objc_storeStrong') { await this.store(this.x[0],8,this.x[1]); this.log.push({call:plain,note:'strong参照先へ新しいobject pointerを書き込みました'}); return true; }
-    if (/^objc_(retain|release|autorelease|retainAutoreleasedReturnValue)$/.test(plain)) { this.log.push({call:plain,note:'参照カウントの操作は素通りします'}); return true; }
+    if (/^(arc4random|rand|random)$/.test(plain)) { this.x[0]=4n; this.log.push({call:plain,note:pick('乱数は毎回 4 を返します（結果を比べられるように）', 'Stub RNG always returns 4 (for reproducible comparison)')}); return true; }
+    if (plain === 'objc_storeStrong') { await this.store(this.x[0],8,this.x[1]); this.log.push({call:plain,note:pick('strong参照先へ新しいobject pointerを書き込みました', 'Wrote new object pointer to strong reference')}); return true; }
+    if (/^objc_(retain|release|autorelease|retainAutoreleasedReturnValue)$/.test(plain)) { this.log.push({call:plain,note:pick('参照カウントの操作は素通りします', 'Reference-count operation passed through')}); return true; }
     return false;
   }
 

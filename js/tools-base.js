@@ -1702,10 +1702,21 @@ export function showPatches(app, targetAddr = null) {
       }));
     }
     body.append(more);
-    body.append(noteBox(pick(
-      'iOS の実行ファイルは署名されています。書き換えたものをそのまま実機で動かすには再署名が必要です。\n（このツールは解析と実験のためのものです。）',
-      'iOS executables are code-signed; a patched binary must be re-signed before it can run on a device.\n(This tool is intended for analysis and experimentation.)'
-    )));
+    const info = app?.store?.get?.('fileInfo');
+    const slice = app?.currentSlice?.();
+    const fmt = String(
+      info?.formatId
+      || info?.capability?.format
+      || slice?.capability?.format
+      || info?.detection?.formatId
+      || ''
+    ).toLowerCase();
+    if (fmt === 'macho') {
+      body.append(noteBox(pick(
+        'iOS の実行ファイルは署名されています。書き換えたものをそのまま実機で動かすには再署名が必要です。\n（このツールは解析と実験のためのものです。）',
+        'iOS executables are code-signed; a patched binary must be re-signed before it can run on a device.\n(This tool is intended for analysis and experimentation.)'
+      )));
+    }
   };
 
   function toggle(it) {
