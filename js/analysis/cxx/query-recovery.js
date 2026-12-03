@@ -1,4 +1,4 @@
-import { WorkBudget } from '../../pinpoint/work-budget.js';
+import { WorkBudget } from '../../platform/work-budget.js';
 // Explicit interactive recovery planning. This module does not recover,
 // publish, prove ownership, read binary bytes or call an external model.
 import { analyzeFunctionSymbol } from './object-evidence.js';

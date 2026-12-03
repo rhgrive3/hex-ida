@@ -23,7 +23,7 @@ import { evidenceFor as shapeEvidenceFor, byGoal as shapesByGoal } from '../shap
 import { describePurpose, changeAt } from '../purpose.js';
 import { collectCxxRttiGoalSeeds } from '../analysis/cxx/rtti-goal-seeder.js';
 import { expandVaLocalityCoreFunctions } from '../analysis/va-locality-expander.js';
-import { WorkBudget } from './work-budget.js';
+import { WorkBudget } from '../platform/work-budget.js';
 
 const STRINGS_BY_FN_CACHE = new WeakMap();
 /** @param {any} program @param {any} strings */

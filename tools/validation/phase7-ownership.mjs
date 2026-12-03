@@ -42,7 +42,6 @@ const EXACT_CROSS_LANE_BRANCHES = Object.freeze({
       'js/graphview-base.js',
       'js/pinpoint.js',
       'js/pinpoint/location-function.js',
-      'js/pinpoint/work-budget.js',
       'js/program.js',
       'js/rank.js',
       'js/report-legacy.js',

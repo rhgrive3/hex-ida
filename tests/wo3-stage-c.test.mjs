@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { WorkBudget, AbortError } from '../js/pinpoint/work-budget.js';
+import { WorkBudget, AbortError } from '../js/platform/work-budget.js';
 import {
   discoverCocitationHubClusters,
   discoverCocitationHubClustersAsync,
@@ -29,7 +29,7 @@ import { learnVendors, vendorOf } from '../js/vendors.js';
 // 2. T6: Zero wall-clock decision cutoffs in WO-3 Stage C modules
 {
   for (const rel of [
-    'js/pinpoint/work-budget.js',
+    'js/platform/work-budget.js',
     'js/pinpoint/location-function.js',
     'js/analysis/cocitation-clusters.js',
     'js/analysis/cxx/query-recovery.js',
