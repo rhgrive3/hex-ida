@@ -14,11 +14,14 @@ export function handleAICapabilities(request, env) {
   return jsonResponse({ configured: adapter.configured, capabilities: clientSafeCapabilities(adapter.capabilities) });
 }
 
-export async function handleAITurn(request, env) {
+export async function handleAITurn(request, env, auth = null) {
   if (request.method !== 'POST') return jsonError(405, 'method_not_allowed', 'Only POST is allowed.', { Allow: 'POST' });
   if (!isJsonRequest(request)) return jsonError(415, 'unsupported_media_type', 'Content-Type must be application/json.');
   const adapter = resolveInferenceAdapter(env);
   if (!adapter.configured) return jsonError(503, 'service_not_configured', `The ${adapter.id} analysis service is not configured.`);
+  if (auth && (typeof auth.sid !== 'string' || !auth.sid.trim())) {
+    return jsonError(401, 'invalid_session', 'Verified session identity is required.');
+  }
 
   let incoming;
   try { incoming = JSON.parse(await readLimitedText(request, MAX_REQUEST_BYTES)); }
@@ -32,7 +35,8 @@ export async function handleAITurn(request, env) {
     return jsonError(422, 'tool_budget_exceeded', `This provider accepts at most ${clientToolLimit} client tool(s) alongside the required final-result tool.`);
   }
 
-  const quota = await acquireDistributedQuota(request, env, payload.sessionId);
+  const quotaSid = auth?.sid ? auth.sid.trim() : payload.sessionId;
+  const quota = await acquireDistributedQuota(request, env, quotaSid);
   if (quota.response) return quota.response;
   let quotaReleased = false;
   const releaseQuota = async () => { if (quotaReleased) return; quotaReleased = true; await releaseDistributedQuota(quota.lease); };

@@ -471,8 +471,13 @@ uint32_t hex_scan_arm64_entry_arg_regs(const uint8_t* code, uint32_t byte_len) {
           else { mark_read_int(rd); mark_read_int(rt2); }
         }
       } else if (op28_29 == 3u) {
-        const uint32_t is_store = (((w >> 22) & 3u) == 0u) ? 1u : 0u;
+        const uint32_t opc = (w >> 22) & 3u;
+        const uint32_t size = (w >> 30) & 3u;
+        const uint32_t is_store = (opc == 0u || (is_fp && size == 0u && opc == 2u)) ? 1u : 0u;
         mark_read_int(rn);
+        if ((w & 0x3B200C00u) == 0x38200800u) {
+          mark_read_int(rm);
+        }
         if (is_store) {
           if (is_fp) mark_read_fp(rd);
           else mark_read_int(rd);

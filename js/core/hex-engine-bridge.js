@@ -1386,7 +1386,8 @@ export function classifySectionWasm(sec, hasElfMeta = false) {
           recordWasmCall('analysis');
           return cls;
         }
-      } catch {
+      } catch (err) {
+        if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) invalidateHexEngineInstanceOnTrap();
         // Fall through to JS fallback
       }
     }
@@ -1463,7 +1464,8 @@ export function lookupCallAbiWasm(rawName) {
             };
           }
         }
-      } catch {
+      } catch (err) {
+        if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) invalidateHexEngineInstanceOnTrap();
         // Fall through to JS fallback
       }
     }
@@ -1800,7 +1802,8 @@ export function parseFormatSpecifiers(fmt, kind, fmtRegIndex) {
             }
           }
         }
-      } catch {
+      } catch (err) {
+        if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) invalidateHexEngineInstanceOnTrap();
         // Fall through to JS fallback
       }
     }
@@ -7447,8 +7450,18 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
               nRefs > 0 ? new Uint8Array(outBuf, refKindPtr, nRefs) : null,
               nRefs,
             );
+          } catch (err) {
+            dispose();
+            if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
+              noteFallback('program_scan', 'wasm_exception');
+            }
+            throw err;
           } finally {
-            ex.hex_engine_scratch_reset();
+            try {
+              ex.hex_engine_scratch_reset();
+            } catch {
+              // ignore scratch reset failure after trap
+            }
           }
           pos += n;
         }
@@ -7564,7 +7577,8 @@ export function rewriteTypedPointersWasm(text, readableMode = false) {
     if (outLen === 0 || outLen >= dstCap) return null;
 
     return textDecoder.decode(new Uint8Array(ex.memory.buffer, dstPtr, outLen));
-  } catch {
+  } catch (err) {
+    if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) invalidateHexEngineInstanceOnTrap();
     return null;
   } finally {
     try {

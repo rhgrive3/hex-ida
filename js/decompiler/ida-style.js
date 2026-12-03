@@ -2311,6 +2311,29 @@ function dropElseAfterTerminator(recs) {
       let pp = p - 1;
       while (pp >= 0 && (out[pp].blank || out[pp].removed)) pp--;
       if (pp >= 0 && out[pp].indent === ind + 1 && BRACELESS_HEAD_RE.test(out[pp].code)) continue;
+      // Ensure this `else` is attached to an `if` (or an `else if` chain where EVERY earlier branch terminates)
+      let headIdx = p - 1;
+      let chainOk = false;
+      let curEnd = i;
+      while (true) {
+        let h = curEnd - 1;
+        while (h >= 0 && (out[h].blank || out[h].removed || out[h].indent > ind)) h--;
+        if (h < 0 || out[h].indent !== ind) break;
+        if (/^if\s*\(/.test(out[h].code)) { chainOk = true; break; }
+        if (/^\}\s*else\s+if\s*\(/.test(out[h].code)) {
+          let prevTerm = h - 1;
+          while (prevTerm >= 0 && (out[prevTerm].blank || out[prevTerm].removed)) prevTerm--;
+          if (prevTerm < 0 || out[prevTerm].indent !== ind + 1 || !isTerm(out[prevTerm].code)) break;
+          let prevHead = prevTerm - 1;
+          while (prevHead >= 0 && (out[prevHead].blank || out[prevHead].removed)) prevHead--;
+          if (prevHead >= 0 && out[prevHead].indent === ind + 1 && BRACELESS_HEAD_RE.test(out[prevHead].code)) break;
+          curEnd = h;
+          continue;
+        }
+        break;
+      }
+      void headIdx;
+      if (!chainOk) continue;
       // Find the matching closing `}` of this `else {`
       let close = -1;
       for (let k = i + 1; k < out.length; k++) {
@@ -6459,10 +6482,15 @@ function idaStyleCore(lines, options) {
     bodyIndent,
     options,
   }, out);
-  // a trailing `return;` in a void function is implicit
+  // a trailing `return;` in a void function is implicit (unless directly preceded by a label, which is invalid C11 before `}`)
   if (out.length && out[out.length - 1].code === 'return;' && out[out.length - 1].indent === bodyIndent) {
-    out[out.length - 1].removed = true;
-    out = out.filter((r) => !r.removed);
+    let prevNonBlank = out.length - 2;
+    while (prevNonBlank >= 0 && (out[prevNonBlank].blank || out[prevNonBlank].removed)) prevNonBlank--;
+    const afterLabel = prevNonBlank >= 0 && LABEL_RE.test(out[prevNonBlank].code);
+    if (!afterLabel) {
+      out[out.length - 1].removed = true;
+      out = out.filter((r) => !r.removed);
+    }
   }
   // compare chains on one value read like the switch they came from
   out = chainsToSwitch(flattenElseIf(out), (n) => renamedFloatNames.has(n));
@@ -6493,17 +6521,24 @@ function idaStyleCore(lines, options) {
   // drop redundant `else` after a braceless terminating `if` (`if (c) return a; else return b;`)
   {
     const cleaned = [];
+    const prevBranchIsPlainIf = (idx, ind) => {
+      let h = idx - 2;
+      while (h >= 0 && (out[h].blank || out[h].removed || out[h].indent > ind)) h--;
+      return h >= 0 && out[h].indent === ind && /^if\s*\(/.test(out[h].code);
+    };
     for (let i = 0; i < out.length; i++) {
       const r = out[i];
       if (r.code === 'else' && i >= 2 && out[i - 1].indent === r.indent + 1
         && /^(?:return\b|break\s*;|continue\s*;|goto\b)/.test(out[i - 1].code)
+        && prevBranchIsPlainIf(i, r.indent)
         && i + 1 < out.length && out[i + 1].indent === r.indent + 1
         && !/[{}]/.test(out[i + 1].code) && /;$/.test(out[i + 1].code)) {
         out[i + 1] = { ...out[i + 1], indent: r.indent };
         continue;
       }
       if (/^else\s+if\s*\(/.test(r.code) && i >= 2 && out[i - 1].indent === r.indent + 1
-        && /^(?:return\b|break\s*;|continue\s*;|goto\b)/.test(out[i - 1].code)) {
+        && /^(?:return\b|break\s*;|continue\s*;|goto\b)/.test(out[i - 1].code)
+        && prevBranchIsPlainIf(i, r.indent)) {
         cleaned.push({ ...r, code: r.code.replace(/^else\s+/, '') });
         continue;
       }

@@ -16,8 +16,21 @@ function projectedConstant(value, active = new Set(), depth = 0) {
   const input = (index) => projectedConstant(def.args[index]?.value, active, depth + 1);
   let result = null;
   if (def.op === OP.MOV && def.args.length === 1) {
-    const v = input(0);
-    if (v != null) result = BigInt.asUintN(bits, v);
+    if (def.args[0]?.shift == null && def.args[0]?.extend == null) {
+      const v = input(0);
+      if (v != null) {
+        const sub = def.sub;
+        if (sub === 'sext') {
+          const srcBits = Math.max(1, Math.min(64, Number(def.extra?.srcBits ?? def.extra?.sourceBits ?? def.args[0]?.bits ?? def.args[0]?.value?.bits ?? bits)));
+          result = BigInt.asUintN(bits, BigInt.asIntN(srcBits, v));
+        } else if (sub === 'zext') {
+          const srcBits = Math.max(1, Math.min(64, Number(def.extra?.srcBits ?? def.extra?.sourceBits ?? def.args[0]?.bits ?? def.args[0]?.value?.bits ?? bits)));
+          result = BigInt.asUintN(bits, BigInt.asUintN(srcBits, v));
+        } else if (sub == null || sub === 'copy' || sub === 'memory-forward' || sub === 'trunc') {
+          result = BigInt.asUintN(bits, v);
+        }
+      }
+    }
   } else if (def.op === OP.UN && (def.sub === 'sext' || def.extra?.castKind === 'sext') && def.args.length === 1) {
     const v = input(0);
     const sourceBits = Math.max(1, Math.min(64, Number(def.extra?.sourceBits || def.args[0]?.bits || def.args[0]?.value?.bits || bits)));
@@ -78,6 +91,8 @@ function comparisonOfBranch(branch) {
   const flags = branch.args?.[0]?.value;
   const cmp = flags?.def?.op === OP.CMP ? flags.def : null;
   if (!cmp?.args?.[0]?.value || !cmp.args?.[1]?.value) return null;
+  if ((cmp.sub && cmp.sub !== 'sub') || cmp.extra?.conditional === true || cmp.extra?.float === true
+    || cmp.args[0].shift != null || cmp.args[0].extend != null) return null;
   // Semantic-v2 compatibility can expose a 64-bit physical register view while
   // the machine comparison itself is width-exact W32. MachineEffects metadata
   // is the authoritative machine-width evidence; projected compatibility width

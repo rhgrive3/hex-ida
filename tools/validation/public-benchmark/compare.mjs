@@ -75,7 +75,7 @@ export function compareCase({ caseEntry, hexResult, suiteRoot }) {
     hexFunctions: hexFunctions.length,
     matchedByAddress: matched,
     hexPseudocode,
-    idaCoverage: rows.length ? ida.length / rows.length : 0,
+    idaCoverage: rows.length ? idaByAddress.size / rows.length : 0,
     hexCoverage: rows.length ? hexPseudocode / rows.length : 0,
     completeness: {
       completeStructuredCount,

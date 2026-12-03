@@ -178,7 +178,11 @@ const tmp = (id, bits) => createTemporaryValue(id, bv(bits));
 }
 
 {
-  const bundle = fixture({ controlEffect: { kind: 'indirect', target: { kind: 'register', registerId: 'dynamic-target', widthBits: 64 } } });
+  const bundle = fixture({
+    controlEffect: { kind: 'indirect', target: { kind: 'register', registerId: 'dynamic-target', widthBits: 64 } },
+    completeness: 'partial',
+    unknownEffects: { categories: ['control'], reason: 'indirect-target-unresolved' },
+  });
   const ir = lowerMachineEffectBundleToSemanticIr(bundle, context('indirect'));
   assert.equal(ir.completeness, 'partial');
   assert.ok(ir.nodes.some((node) => node.kind === 'unknown-control-effect'));

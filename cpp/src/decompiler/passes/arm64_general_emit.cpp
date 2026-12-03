@@ -16874,7 +16874,7 @@ HexStatus try_emit_arm64_general(
     const uint32_t keep_gpr = orig_gpr_used & (body_gpr_used | param_gpr_mask);
     const uint32_t keep_fp = orig_fp_used & (body_fp_used | param_fp_mask);
     if (keep_nzcv != orig_uses_nzcv || keep_gpr != orig_gpr_used || keep_fp != orig_fp_used) {
-      char decl_buf[8192];
+      static char decl_buf[8192];
       TextBuf decl_tb{decl_buf, sizeof(decl_buf), 0u, 1u, false, nullptr, 0u, 0u};
       emit_local_decls(decl_tb, keep_nzcv, keep_gpr, keep_fp, orig_q_used);
       const uint32_t old_decl_len = body_start_off - decls_start_off;
@@ -16925,7 +16925,7 @@ HexStatus try_emit_arm64_general(
     const bool u2 = body_has("__hex_f32_to_u32");
     const bool u3 = body_has("__hex_f64_to_u64");
     if (!(u0 && u1 && u2 && u3)) {
-      char fp_buf[512];
+      static char fp_buf[512];
       TextBuf fp_tb{fp_buf, sizeof(fp_buf), 0u, 1u, false, nullptr, 0u, 0u};
       bool first = true;
       auto add_h = [&](const char* h) {

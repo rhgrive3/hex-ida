@@ -642,7 +642,7 @@ export async function runCorpus(corpus, options = {}) {
     corpusId: normalizedCorpus.corpusId,
     results: Object.freeze(results),
     counts: Object.freeze({ total: results.length, pass, blocking, gaps }),
-    status: blocking > 0 ? 'mismatch' : results.length < normalizedCorpus.cases.length ? 'cancelled' : 'exact/equivalent',
+    status: blocking > 0 ? 'mismatch' : results.length < normalizedCorpus.cases.length ? 'cancelled' : gaps > 0 ? 'unavailable' : 'exact/equivalent',
     diagnostics: Object.freeze([]),
   });
 }

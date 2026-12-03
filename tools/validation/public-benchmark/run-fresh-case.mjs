@@ -133,9 +133,14 @@ export async function runFreshCase({
       ]);
       if (outcome.kind === 'closed') {
         const marker = readJson(inflightFile);
-        if ((outcome.value.signal || spawnError) && marker?.functionAddress != null) {
-          const state = spawnError ? 'CRASH' : 'CRASH';
-          persistHardFailure(receiptDir, marker, state, spawnError ? `function-process-error:${spawnError.code || spawnError.name || 'unknown'}` : `function-process-signal:${outcome.value.signal}`, performance.now() - launchAt);
+        const nonZeroExit = outcome.value.code != null && outcome.value.code !== 0;
+        if ((outcome.value.signal || spawnError || nonZeroExit) && marker?.functionAddress != null) {
+          const reason = spawnError
+            ? `function-process-error:${spawnError.code || spawnError.name || 'unknown'}`
+            : outcome.value.signal
+              ? `function-process-signal:${outcome.value.signal}`
+              : `function-process-exit:${outcome.value.code}`;
+          persistHardFailure(receiptDir, marker, 'CRASH', reason, performance.now() - launchAt);
           fs.rmSync(inflightFile, { force:true });
           restarts++;
           break;

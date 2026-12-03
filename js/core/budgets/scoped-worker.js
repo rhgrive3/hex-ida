@@ -14,7 +14,7 @@ export function remainingScopedWorkerLimits(work) {
 }
 
 /** Charge newly executed work before publication, not replayed store cost. */
-export function chargeScopedWorkerCost(work, value) {
+export function chargeScopedWorkerCost(work, value, { allowStopped = false } = {}) {
   assertScopedAnalysisWork(work);
   const cost = snapshotContractData(value, { maxBytes: 16384, maxNodes: 256 });
   recordFields(cost, ['schema', 'limits', 'used', 'elapsedMs'], 'scoped-worker-cost-fields');
@@ -27,13 +27,13 @@ export function chargeScopedWorkerCost(work, value) {
   // so a later overflow never leaves earlier debits partially applied.
   const entries = Object.entries(cost.used);
   for (const [, used] of entries) exactInteger(used, 'scoped-worker-resource-used');
-  work.checkpoint();
+  if (!allowStopped) work.checkpoint();
   for (const [key, used] of entries) {
     if (used > work.remaining(key)) {
       throw new AnalysisWorkStopped('budget-exhausted', `scoped-work-budget:${key}`, work.cost());
     }
   }
-  for (const [key, used] of entries) work.charge(key, used);
+  for (const [key, used] of entries) work.charge(key, used, { allowStopped });
   work.checkpoint();
 }
 
@@ -54,7 +54,7 @@ export function serializeScopedWorkerStop(error, binding) {
 /** Parent cost is charged once, before throwing and before any store publish. */
 export function throwIfScopedWorkerStopped(work, value, binding) {
   if (value == null) return;
-  assertScopedAnalysisWork(work); work.checkpoint();
+  assertScopedAnalysisWork(work);
   const stop = snapshotContractData(value, { maxBytes: 32768, maxNodes: 512 });
   recordFields(stop, ['schema', 'kind', 'worldId', 'snapshotId', 'binaryId', 'status', 'cost', 'exact'], 'scoped-worker-stop-fields');
   if (stop.schema !== 'scoped-worker-stop/v1' || stop.exact !== false) contractFail('scoped-worker-stop-schema');
@@ -63,6 +63,7 @@ export function throwIfScopedWorkerStopped(work, value, binding) {
     if (stop[key] !== binding[key]) contractFail('scoped-worker-stop-source-mismatch');
   }
   const status = exactEnum(stop.status, ['budget-exhausted', 'timeout', 'cancelled'], 'scoped-worker-stop-status');
-  chargeScopedWorkerCost(work, stop.cost);
+  chargeScopedWorkerCost(work, stop.cost, { allowStopped: true });
+  work.checkpoint();
   throw new AnalysisWorkStopped(status, `scoped-worker-${status}`, work.cost());
 }

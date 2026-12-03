@@ -363,7 +363,7 @@ HexStatus hex_engine_decompile_x86_64_semantic(
     return HEX_ERR_INVALID_ARG;
   }
 
-  HexX86Decoded insns[kMaxInsns];
+  static HexX86Decoded insns[kMaxInsns];
   uint32_t count = 0u;
   uint32_t off = 0u;
   while (off < byte_len) {

@@ -107,6 +107,7 @@ async function main() {
   const out = path.resolve(opt(args, '--out', ''));
   if (!opt(args, '--out')) throw new Error('--out is required');
   const jobs = Number(opt(args, '--jobs', String(os.availableParallelism?.() ?? 4)));
+  if (!Number.isSafeInteger(jobs) || jobs < 1) throw new Error(`invalid --jobs: ${jobs}`);
   const engine = opt(args, '--engine', 'ida');
   if (engine !== 'ida' && engine !== 'ghidra') throw new Error(`unknown engine ${engine}`);
   const corpusFile = path.resolve(opt(args, '--corpus', path.join(ROOT, 'benchmarks/public/humaneval-decompile/corpus.json')));

@@ -349,7 +349,17 @@ function parseArrayShape(bytes, offset, code) {
   if (lowerBounds > rank) fail(code);
   pos = parsed.nextOffset;
   for (let index = 0; index < lowerBounds; index++) {
-    pos = readSignatureCompressed(bytes, pos, code).nextOffset;
+    const startPos = pos;
+    const raw = readSignatureCompressed(bytes, pos, code);
+    const width = raw.nextOffset - startPos;
+    const u = raw.value;
+    const signed = width === 1
+      ? ((u & 1) ? ((u >> 1) | ~0x3f) : (u >> 1))
+      : width === 2
+        ? ((u & 1) ? ((u >> 1) | ~0x1fff) : (u >> 1))
+        : ((u & 1) ? ((u >>> 1) | ~0x0fffffff) : (u >>> 1));
+    if (!Number.isSafeInteger(signed)) fail(code);
+    pos = raw.nextOffset;
   }
   return pos;
 }

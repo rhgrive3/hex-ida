@@ -46,9 +46,15 @@ export function isRet(w) {
     w === 0xD65F0FFF;
 }
 
+export function isPauthBr(w) {
+  w = w >>> 0;
+  return ((w & 0xFFFFF81F) >>> 0) === 0xD61F081F ||
+    ((w & 0xFFFFF800) >>> 0) === 0xD71F0800;
+}
+
 export function decodeBrReg(w) {
   w = w >>> 0;
-  if (((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000) {
+  if (((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000 || isPauthBr(w)) {
     return (w >>> 5) & 31;
   }
   return -1;
@@ -82,11 +88,39 @@ export function isCondBranch(w) {
   return false;
 }
 
+export function isNeonStructLdst(w) {
+  w = w >>> 0;
+  return ((w & 0xBFBF0000) >>> 0) === 0x0C000000 ||
+    ((w & 0xBFA00000) >>> 0) === 0x0C800000 ||
+    ((w & 0xBF9F0000) >>> 0) === 0x0D000000 ||
+    ((w & 0xBF800000) >>> 0) === 0x0D800000;
+}
+
+export function isLdaprInsn(w) {
+  w = w >>> 0;
+  return ((w & 0x3FE0FC00) >>> 0) === 0x38A0C000;
+}
+
+export function isLdapurStlurInsn(w) {
+  w = w >>> 0;
+  if (((w & 0x3F200C00) >>> 0) !== 0x19000000) return false;
+  const size = (w >>> 30) & 3;
+  const opc = (w >>> 22) & 3;
+  return !(opc === 2 && size === 3) && !(opc === 3 && size >= 2);
+}
+
+export function isLdraaLdrabInsn(w) {
+  w = w >>> 0;
+  return ((w & 0xFF200400) >>> 0) === 0xF8200400;
+}
+
 export function decodeImmMem(w) {
   w = w >>> 0;
   const isUnsignedOff = ((w & 0x3B000000) >>> 0) === 0x39000000;
-  const isUnscaledOff = ((w & 0x3B200C00) >>> 0) === 0x38000000;
-  if (!isUnsignedOff && !isUnscaledOff) return null;
+  const idxMode = (w >>> 10) & 3;
+  const isImm9Off = ((w & 0x3B200000) >>> 0) === 0x38000000 &&
+    (idxMode === 0 || idxMode === 1 || idxMode === 3);
+  if (!isUnsignedOff && !isImm9Off) return null;
 
   const size = (w >>> 30) & 3;
   const v = (w >>> 26) & 1;
@@ -127,6 +161,7 @@ export function decodeImmMem(w) {
     disp = imm9 | 0;
   }
 
+  const effectiveIdxMode = isUnsignedOff ? 0 : idxMode;
   return {
     valid: true,
     isStore,
@@ -135,6 +170,9 @@ export function decodeImmMem(w) {
     rt: w & 31,
     rn: (w >>> 5) & 31,
     disp,
+    idxMode: effectiveIdxMode,
+    writeback: !isUnsignedOff && (idxMode === 1 || idxMode === 3),
+    isPostIndex: !isUnsignedOff && idxMode === 1,
   };
 }
 
@@ -411,9 +449,12 @@ export function decodeRegUsage(w) {
     return u;
   }
   if (((w & 0xFC000000) >>> 0) === 0x14000000) { u.isBranch = true; return u; }
-  if (((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000) {
+  if (((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000 || isPauthBr(w)) {
     u.isBranch = true;
     addGpR((w >>> 5) & 31);
+    if (isPauthBr(w) && (w & 0x01000000) !== 0) {
+      addGpR(w & 31);
+    }
     return u;
   }
   if (((w & 0xFF000010) >>> 0) === 0x54000000) { u.isBranch = true; return u; }
@@ -428,13 +469,17 @@ export function decodeRegUsage(w) {
     if (mem.rn < 31) {
       u.gpRead = (u.gpRead | (1 << mem.rn)) >>> 0;
       u.gpBaseRead = (u.gpBaseRead | (1 << mem.rn)) >>> 0;
+      if (mem.writeback) {
+        u.gpWrite = (u.gpWrite | (1 << mem.rn)) >>> 0;
+      }
     }
     if (mem.isStore) {
       if (mem.isFloat) addFpR(mem.rt);
       else addGpR(mem.rt);
     } else {
+      const isSigned64 = !mem.isFloat && (((w >>> 22) & 3) === 2);
       if (mem.isFloat) addFpW(mem.rt, mem.width >= 8);
-      else addGpW(mem.rt, mem.width >= 8);
+      else addGpW(mem.rt, mem.width >= 8 || isSigned64);
     }
     return u;
   }
@@ -446,7 +491,59 @@ export function decodeRegUsage(w) {
       u.gpBaseRead = (u.gpBaseRead | (1 << ro.rn)) >>> 0;
     }
     addGpR(ro.rm);
-    addGpW(ro.rt, ro.width >= 8);
+    const isSigned64 = ((w >>> 22) & 3) === 2;
+    addGpW(ro.rt, ro.width >= 8 || isSigned64);
+    return u;
+  }
+
+  if (isLdaprInsn(w)) {
+    const rn = (w >>> 5) & 31;
+    const rt = w & 31;
+    if (rn < 31) {
+      u.gpRead = (u.gpRead | (1 << rn)) >>> 0;
+      u.gpBaseRead = (u.gpBaseRead | (1 << rn)) >>> 0;
+    }
+    addGpW(rt, ((w >>> 30) & 3) === 3);
+    return u;
+  }
+  if (isLdapurStlurInsn(w)) {
+    const rn = (w >>> 5) & 31;
+    const rt = w & 31;
+    const size = (w >>> 30) & 3;
+    const opc = (w >>> 22) & 3;
+    if (rn < 31) {
+      u.gpRead = (u.gpRead | (1 << rn)) >>> 0;
+      u.gpBaseRead = (u.gpBaseRead | (1 << rn)) >>> 0;
+    }
+    if (opc === 0) addGpR(rt);
+    else addGpW(rt, size === 3 || opc === 2);
+    return u;
+  }
+  if (isLdraaLdrabInsn(w)) {
+    const rn = (w >>> 5) & 31;
+    const rt = w & 31;
+    if (rn < 31) {
+      u.gpRead = (u.gpRead | (1 << rn)) >>> 0;
+      u.gpBaseRead = (u.gpBaseRead | (1 << rn)) >>> 0;
+      if (((w >>> 11) & 1) !== 0) u.gpWrite = (u.gpWrite | (1 << rn)) >>> 0;
+    }
+    addGpW(rt, true);
+    return u;
+  }
+
+  if (isNeonStructLdst(w)) {
+    const rn = (w >>> 5) & 31;
+    const rt = w & 31;
+    const isLoad = ((w >>> 22) & 1) !== 0;
+    const isPost = ((w >>> 23) & 1) !== 0;
+    if (rn < 31) {
+      u.gpRead = (u.gpRead | (1 << rn)) >>> 0;
+      u.gpBaseRead = (u.gpBaseRead | (1 << rn)) >>> 0;
+      if (isPost) u.gpWrite = (u.gpWrite | (1 << rn)) >>> 0;
+    }
+    if (isPost) addGpR((w >>> 16) & 31);
+    if (isLoad) addFpW(rt, true);
+    else addFpR(rt);
     return u;
   }
 
@@ -463,6 +560,9 @@ export function decodeRegUsage(w) {
     if (rn < 31) {
       u.gpRead = (u.gpRead | (1 << rn)) >>> 0;
       u.gpBaseRead = (u.gpBaseRead | (1 << rn)) >>> 0;
+    }
+    if (mode === 1 || mode === 3) {
+      addGpW(rn, true);
     }
     if (isLoad) {
       if (isFp) { addFpW(rt, is64); addFpW(rt2, is64); }
@@ -512,12 +612,36 @@ export function decodeRegUsage(w) {
     return u;
   }
 
+  // ADC / ADCS / SBC / SBCS
+  if (((w & 0x1FE0FC00) >>> 0) === 0x1A000000) {
+    const is64 = ((w >>> 31) & 1) !== 0;
+    addGpR((w >>> 5) & 31);
+    addGpR((w >>> 16) & 31);
+    addGpW(w & 31, is64);
+    return u;
+  }
+
+  // EXTR (Extract register / ROR immediate)
+  if (((w & 0x7FA00000) >>> 0) === 0x13800000 && (((w >>> 31) & 1) === ((w >>> 22) & 1))) {
+    const is64 = ((w >>> 31) & 1) !== 0;
+    addGpR((w >>> 5) & 31);
+    addGpR((w >>> 16) & 31);
+    addGpW(w & 31, is64);
+    return u;
+  }
+
   if (((w & 0x1F000000) >>> 0) === 0x1B000000 ||
       ((w & 0x7FE0F800) >>> 0) === 0x1AC00800 ||
       ((w & 0x1FE00800) >>> 0) === 0x1A800000) {
     const is64 = ((w >>> 31) & 1) !== 0;
     addGpR((w >>> 5) & 31);
     addGpR((w >>> 16) & 31);
+    if (((w & 0x1F000000) >>> 0) === 0x1B000000) {
+      const op31 = (w >>> 21) & 7;
+      if (op31 === 0 || op31 === 1 || op31 === 5) {
+        addGpR((w >>> 10) & 31);
+      }
+    }
     addGpW(w & 31, is64);
     return u;
   }
@@ -534,7 +658,15 @@ export function decodeRegUsage(w) {
 
   if (((w & 0xFF207C00) >>> 0) === 0x1E204000) {
     const ftype = (w >>> 22) & 3;
-    if (ftype <= 1) {
+    const opcode = (w >>> 15) & 0x3F;
+    if (opcode >= 4 && opcode <= 7) {
+      const dstOpc = opcode & 3;
+      if (ftype !== dstOpc && ftype !== 2 && dstOpc !== 2) {
+        addFpR((w >>> 5) & 31);
+        addFpW(w & 31, dstOpc === 1);
+        return u;
+      }
+    } else if (ftype <= 1) {
       addFpR((w >>> 5) & 31);
       addFpW(w & 31, ftype === 1);
       return u;

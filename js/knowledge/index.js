@@ -355,12 +355,14 @@ export class KnowledgeDB {
     await Promise.all([done, requestPromise(tx.objectStore(storeName).put(record))]);
   }
   async #candidateRecords(fp,limit) {
-    const db=await this.#dbOpen(); const store=db.transaction('functions','readonly').objectStore('functions'); const out=new Map();
+    const db=await this.#dbOpen(); const out=new Map();
     let truncated=false;
     for (const [index,value] of [['normalizedBytesHash',fp.normalizedBytesHash],['semanticHash',fp.semanticHash],['instructionSequenceHash',fp.instructionSequenceHash]]) {
-      if (!value || !store.indexNames.contains(index)) continue;
+      if (!value) continue;
+      const idxStore=db.transaction('functions','readonly').objectStore('functions');
+      if (!idxStore.indexNames.contains(index)) continue;
       const cap=Math.min(limit,250);
-      const found=await requestPromise(store.index(index).getAll(value, cap + 1));
+      const found=await requestPromise(idxStore.index(index).getAll(value, cap + 1));
       if (found.length > cap) truncated=true;
       for (const r of found.slice(0,cap)) out.set(r.id,r);
       if (out.size>=limit) { truncated=true; break; }
@@ -368,8 +370,9 @@ export class KnowledgeDB {
     if (out.size) return candidateBatch([...out.values()].slice(0,limit), truncated || out.size > limit);
     // Bounded cursor fallback; scan one extra matching row so a cap can never be
     // mistaken for exhaustive evidence. A hard scan cap itself is truncation.
+    const cursorStore=db.transaction('functions','readonly').objectStore('functions');
     return new Promise((resolve,reject) => {
-      const rows=[]; let scanned=0; const scanCap=Math.max(2000,limit*20); const req=store.openCursor();
+      const rows=[]; let scanned=0; const scanCap=Math.max(2000,limit*20); const req=cursorStore.openCursor();
       req.onsuccess=()=>{ const c=req.result; if (!c || rows.length>limit || scanned>=scanCap) return resolve(candidateBatch(rows.slice(0,limit), rows.length>limit || (!!c && scanned>=scanCap))); scanned++; const r=c.value, sz=r.fingerprint?.size; if (sz && fp.size && Math.min(sz,fp.size)/Math.max(sz,fp.size)>=0.7) rows.push(r); c.continue(); };
       req.onerror=()=>reject(req.error);
     });
@@ -434,8 +437,10 @@ export class KnowledgeDB {
     // result and apply the exact same predicate locally.
     const candidates = new Map();
     const readIndex = async (indexName, value) => {
-      if (value == null || !store.indexNames?.contains?.(indexName)) return;
-      const rows = await requestPromise(store.index(indexName).getAll(value));
+      if (value == null) return;
+      const idxStore = db.transaction('negative', 'readonly').objectStore('negative');
+      if (!idxStore.indexNames?.contains?.(indexName)) return;
+      const rows = await requestPromise(idxStore.index(indexName).getAll(value));
       for (const row of rows || []) candidates.set(row.id, row);
     };
     await readIndex('candidateIdentity', identity);

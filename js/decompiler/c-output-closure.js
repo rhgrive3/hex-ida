@@ -174,6 +174,7 @@ const HEX_STATIC_INTRINSIC_DEFS = Object.freeze(new Map([
   ['ctz64', 'static inline uint64_t ctz64(uint64_t v) { return v ? (uint64_t)__builtin_ctzll(v) : 64ULL; }'],
   ['popcnt', 'static inline uint64_t popcnt(uint64_t v) { return (uint64_t)__builtin_popcountll(v); }'],
   ['hex_f64_to_u64', 'static inline uint64_t hex_f64_to_u64(double v) { union { double d; uint64_t u; } x; x.d = v; return x.u; }'],
+  ['__hex_f64_to_u64', 'static inline uint64_t __hex_f64_to_u64(double v) { union { double d; uint64_t u; } x; x.d = v; return x.u; }'],
 ]));
 
 const ARM64_NZCV_COND_EXPRS = Object.freeze(Object.assign(Object.create(null), {
@@ -2722,7 +2723,7 @@ function wrapBitwiseOperand(operand, ptrNames, intNames, floatNames = null, self
   const { lead, core, trail } = splitExprCommentAffixes(operand);
   if (!core) return operand;
   if (isFloatExpr(core, floatNames)) {
-    return `${lead}hex_f64_to_u64(${core})${trail}`;
+    return `${lead}__hex_f64_to_u64(${core})${trail}`;
   }
   if (classifyExprType(core, ptrNames, intNames, floatNames, selfCallSpec) === 'ptr') {
     return `${lead}(uintptr_t)(${core})${trail}`;

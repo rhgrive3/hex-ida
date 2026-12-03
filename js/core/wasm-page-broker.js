@@ -251,6 +251,8 @@ export function getPageBroker(memory, opts = {}) {
   if (!broker) {
     broker = new WasmPageBroker(memory, opts);
     BROKERS.set(memory, broker);
+  } else if (Number.isFinite(opts?.softLimitBytes) && opts.softLimitBytes > broker._softLimitBytes) {
+    broker._softLimitBytes = opts.softLimitBytes;
   }
   return broker;
 }

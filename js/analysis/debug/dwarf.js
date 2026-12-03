@@ -17,6 +17,7 @@
  */
 
 import { parseELF as parseELFImage } from '../../binary/elf.js';
+import { Unzlib } from '../../vendor/fflate.js';
 import { parseMachO as parseMachOImage } from '../../binary/macho-core.js';
 import { createAnalysisStatus } from '../status.js';
 import {
@@ -1386,7 +1387,7 @@ function resolveSpecificationChain(die, dies) {
   for (let depth = 0; current.attributes.has(DW_AT.specification) || current.attributes.has(DW_AT.abstract_origin); depth += 1) {
     if (depth >= 8) return { resolved: false, chain };
     const target = specificationTarget(current, dies);
-    if (!target || seen.has(target.offset)) return { resolved: false, chain };
+    if (!target || !target.complete || seen.has(target.offset)) return { resolved: false, chain };
     chain.push(target);
     seen.add(target.offset);
     current = target;
@@ -1418,7 +1419,8 @@ function effectiveAttribute(die, attribute, dies) {
 
 /** A DIE's specification chain must resolve completely before it is complete. */
 function specificationResolved(die, dies) {
-  return resolveSpecificationChain(die, dies).resolved;
+  const res = resolveSpecificationChain(die, dies);
+  return res.resolved && res.chain.every((entry) => entry.complete);
 }
 
 function referencedType(die, dies) {
@@ -1665,7 +1667,7 @@ export function companionDebugSections(companion) {
     }
     const out = {};
     for (const section of parsed.sections) {
-      if (!section.name?.startsWith('.debug_') || section.type === 8) continue;
+      if ((!section.name?.startsWith('.debug_') && !section.name?.startsWith('.zdebug_')) || section.type === 8) continue;
       const start = Number(section.fileOffset);
       const size = Number(section.fileSize);
       if (!Number.isSafeInteger(start) || !Number.isSafeInteger(size) || size <= 0 || start < 0 || start + size > companion.length) continue;
@@ -1810,11 +1812,10 @@ export class DwarfDebugInfoProvider extends DebugInfoProvider {
       }
     }
 
-    if (!parseSource.debug_info && !parseSource['.debug_info'] && !parseSource.__debug_info) {
+    const normalized = normalizeSections(parseSource, { endian, maxBytes: budget?.maxBytes });
+    if (!normalized.debug_info) {
       diagnostics.push('no .debug_info section');
     }
-
-    const normalized = normalizeSections(parseSource);
     const parsed = parseDebugInfo(normalized, budget, { signal, endian });
     diagnostics.push(...parsed.diagnostics);
     const budgetExhausted = parsed.diagnostics.some((diagnostic) => diagnostic.includes('budget exhausted'));
@@ -1956,14 +1957,133 @@ function page(items, cursor, pageSize, map) {
   });
 }
 
-/** Accepts `.debug_info`, `__debug_info` (Mach-O/dSYM), and `debug_info` spellings for section keys. */
-function normalizeSections(sections) {
+const ELF_SHF_COMPRESSED = 0x800;
+const ELFCOMPRESS_ZLIB = 1;
+const DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+
+function isZlibHeader(bytes, offset) {
+  if (!bytes || offset + 2 > bytes.length) return false;
+  const cmf = bytes[offset];
+  const flg = bytes[offset + 1];
+  if ((cmf & 0x0f) !== 8 || (cmf >>> 4) > 7) return false;
+  return (((cmf << 8) | flg) % 31) === 0;
+}
+
+function unzlibBounded(compressed, expectedSize, maxBytes) {
+  const cap = Math.max(1024, Math.min(Number(maxBytes) || DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES, DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES));
+  if (expectedSize != null && (expectedSize < 0 || expectedSize > cap)) return null;
+  const chunks = [];
+  let total = 0;
+  let failed = false;
+  try {
+    const inflater = new Unzlib((chunk) => {
+      if (failed) return;
+      total += chunk.length;
+      if (total > cap) {
+        failed = true;
+        return;
+      }
+      chunks.push(chunk);
+    });
+    inflater.push(compressed, true);
+  } catch {
+    return null;
+  }
+  if (failed) return null;
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.length;
+  }
+  return out;
+}
+
+function maybeDecompressDwarfSection(raw, { isZdebug = false, endian = 'little', maxBytes = DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES } = {}) {
+  if (raw == null) return null;
+  let bytes = null;
+  let forceShfCompressed = false;
+  if (raw instanceof Uint8Array) {
+    bytes = raw;
+  } else if (ArrayBuffer.isView(raw)) {
+    bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  } else if (raw instanceof ArrayBuffer) {
+    bytes = new Uint8Array(raw);
+  } else if (typeof raw === 'object' && raw.bytes != null) {
+    const inner = raw.bytes;
+    bytes = inner instanceof Uint8Array
+      ? inner
+      : (ArrayBuffer.isView(inner) ? new Uint8Array(inner.buffer, inner.byteOffset, inner.byteLength) : new Uint8Array(inner));
+    forceShfCompressed = raw.compressed === true || (Number(raw.flags ?? raw.sh_flags ?? 0) & ELF_SHF_COMPRESSED) !== 0;
+  } else {
+    return raw;
+  }
+  if (bytes.length === 0) return bytes;
+
+  // GNU .zdebug_* format: 'ZLIB' + uint64be uncompressedSize + zlib payload
+  if (
+    bytes.length >= 12
+    && bytes[0] === 0x5a && bytes[1] === 0x4c && bytes[2] === 0x49 && bytes[3] === 0x42
+  ) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const sizeBig = dv.getBigUint64(4, false);
+    if (sizeBig > BigInt(DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES)) return null;
+    const inflated = unzlibBounded(bytes.subarray(12), Number(sizeBig), maxBytes);
+    return inflated;
+  }
+  if (isZdebug) return null;
+
+  // ELF SHF_COMPRESSED: Elf64_Chdr (24B: u32 type, u32 rsv, u64 size, u64 align) or Elf32_Chdr (12B: u32 type, u32 size, u32 align)
+  const le = endian !== 'big';
+  const tryChdr = (hdrSize) => {
+    if (bytes.length <= hdrSize + 2) return null;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const chType = dv.getUint32(0, le);
+    if (chType !== ELFCOMPRESS_ZLIB) return null;
+    if (!isZlibHeader(bytes, hdrSize)) return null;
+    let uncompSize;
+    if (hdrSize === 24) {
+      const rsv = dv.getUint32(4, le);
+      if (rsv !== 0) return null;
+      const szBig = dv.getBigUint64(8, le);
+      if (szBig > BigInt(DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES)) return null;
+      uncompSize = Number(szBig);
+    } else {
+      uncompSize = dv.getUint32(4, le);
+    }
+    return unzlibBounded(bytes.subarray(hdrSize), uncompSize, maxBytes);
+  };
+
+  if (forceShfCompressed) {
+    return tryChdr(24) ?? tryChdr(12) ?? null;
+  }
+  // Auto-detect raw Elf64_Chdr / Elf32_Chdr when ch_type === ELFCOMPRESS_ZLIB and payload is valid zlib
+  if (bytes.length > 26 && isZlibHeader(bytes, 24)) {
+    const res64 = tryChdr(24);
+    if (res64) return res64;
+  }
+  if (bytes.length > 14 && isZlibHeader(bytes, 12)) {
+    const res32 = tryChdr(12);
+    if (res32) return res32;
+  }
+  return bytes;
+}
+
+/** Accepts `.debug_info`, `.zdebug_info`, `__debug_info` (Mach-O/dSYM), and `debug_info` spellings for section keys. */
+function normalizeSections(sections, { endian = 'little', maxBytes = DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES } = {}) {
   const out = {};
   for (const key of ['debug_info', 'debug_abbrev', 'debug_str', 'debug_line_str', 'debug_str_offsets', 'debug_line', 'debug_addr', 'debug_rnglists', 'debug_loclists']) {
-    out[key] = sections[key] ?? sections[`.${key}`] ?? sections[`__${key}`] ?? null;
+    const zkey = `z${key}`;
+    const raw = sections[key] ?? sections[`.${key}`] ?? sections[`__${key}`] ?? null;
+    if (raw != null) {
+      out[key] = maybeDecompressDwarfSection(raw, { isZdebug: false, endian, maxBytes });
+    } else {
+      const zraw = sections[zkey] ?? sections[`.${zkey}`] ?? sections[`__${zkey}`] ?? null;
+      out[key] = zraw != null ? maybeDecompressDwarfSection(zraw, { isZdebug: true, endian, maxBytes }) : null;
+    }
   }
   if (out.debug_str_offsets == null && sections.__debug_str_offs != null) {
-    out.debug_str_offsets = sections.__debug_str_offs;
+    out.debug_str_offsets = maybeDecompressDwarfSection(sections.__debug_str_offs, { isZdebug: false, endian, maxBytes });
   }
   return out;
 }

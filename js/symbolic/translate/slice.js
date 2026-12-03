@@ -228,7 +228,16 @@ export function backwardDependencySlice(target, options = {}) {
       const stores = canonicalStoreInstructions(inst, ir, storeIndex);
       if (stores.length === 0) {
         unresolvedMemoryLoad = true;
-        assumptions.push(`load:${instId || inst.row || 'unknown'}:unproven-memory-forwarding`);
+        assumptions.push(
+          createAssumption({
+            id: `load:${instId || inst.row || 'unknown'}:unproven-memory-forwarding`,
+            kind: 'unproven-memory-forwarding',
+            statement: `Memory load ${instId || inst.row || 'unknown'} has no proven canonical reaching store`,
+            source: 'slice',
+            originIds: inst.origin != null ? [String(inst.origin)] : [],
+            trust: ASSUMPTION_TRUST.QUERY_SCOPE,
+          })
+        );
       } else {
         for (const store of stores) {
           visitInstruction(store, depth + 1);

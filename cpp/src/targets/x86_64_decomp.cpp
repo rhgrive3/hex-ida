@@ -1545,14 +1545,14 @@ static void emit_cc_expr(GenTextBuf& tb, uint8_t cc) {
     case 0x5u: tb.put_str("__hex_cmp_l != __hex_cmp_r"); break;             // ne
     case 0x6u: tb.put_str("__hex_cmp_l <= __hex_cmp_r"); break;             // be / ule
     case 0x7u: tb.put_str("__hex_cmp_l > __hex_cmp_r"); break;              // a / ugt
-    case 0x8u: tb.put_str("(int64)(__hex_cmp_l - __hex_cmp_r) < 0"); break; // s
-    case 0x9u: tb.put_str("(int64)(__hex_cmp_l - __hex_cmp_r) >= 0"); break;// ns
+    case 0x8u: tb.put_str("(int64)((__hex_cmp_l - __hex_cmp_r) << (64u - __hex_cmp_w)) < 0"); break; // s
+    case 0x9u: tb.put_str("(int64)((__hex_cmp_l - __hex_cmp_r) << (64u - __hex_cmp_w)) >= 0"); break;// ns
     case 0xau: tb.put_str("((__hex_cmp_l ^ __hex_cmp_r) & 1ULL) == 0"); break; // p
     case 0xbu: tb.put_str("((__hex_cmp_l ^ __hex_cmp_r) & 1ULL) != 0"); break; // np
-    case 0xcu: tb.put_str("(int64)__hex_cmp_l < (int64)__hex_cmp_r"); break;   // l / slt
-    case 0xdu: tb.put_str("(int64)__hex_cmp_l >= (int64)__hex_cmp_r"); break;  // ge / sge
-    case 0xeu: tb.put_str("(int64)__hex_cmp_l <= (int64)__hex_cmp_r"); break;  // le / sle
-    case 0xfu: tb.put_str("(int64)__hex_cmp_l > (int64)__hex_cmp_r"); break;   // g / sgt
+    case 0xcu: tb.put_str("(int64)(__hex_cmp_l << (64u - __hex_cmp_w)) < (int64)(__hex_cmp_r << (64u - __hex_cmp_w))"); break;   // l / slt
+    case 0xdu: tb.put_str("(int64)(__hex_cmp_l << (64u - __hex_cmp_w)) >= (int64)(__hex_cmp_r << (64u - __hex_cmp_w))"); break;  // ge / sge
+    case 0xeu: tb.put_str("(int64)(__hex_cmp_l << (64u - __hex_cmp_w)) <= (int64)(__hex_cmp_r << (64u - __hex_cmp_w))"); break;  // le / sle
+    case 0xfu: tb.put_str("(int64)(__hex_cmp_l << (64u - __hex_cmp_w)) > (int64)(__hex_cmp_r << (64u - __hex_cmp_w))"); break;   // g / sgt
     default: tb.put_str("__hex_cmp_l == __hex_cmp_r"); break;
   }
 }
@@ -1994,7 +1994,7 @@ static void scan_body_used_locals(const char* data, uint32_t start, uint32_t end
     const uint32_t tlen = i - t0;
     const char* tok = data + t0;
     if (tok[0] == '_') {
-      if (tok_eq(tok, tlen, "__hex_cmp_l") || tok_eq(tok, tlen, "__hex_cmp_r")) {
+      if (tok_eq(tok, tlen, "__hex_cmp_l") || tok_eq(tok, tlen, "__hex_cmp_r") || tok_eq(tok, tlen, "__hex_cmp_w")) {
         used_hex_cmp = true;
       } else if (tok_eq(tok, tlen, "__hex_stack")) {
         used_hex_stack = true;
@@ -3058,7 +3058,7 @@ HexStatus try_emit_x86_64_general(
       emitted_decl = true;
     }
     if (keep_cmp) {
-      dst.put_str("    uint64 __hex_cmp_l = 0, __hex_cmp_r = 0;\n");
+      dst.put_str("    uint64 __hex_cmp_l = 0, __hex_cmp_r = 0; uint8 __hex_cmp_w = 64;\n");
       emitted_decl = true;
     }
     uint8_t zero_gprs[16];
@@ -3641,43 +3641,57 @@ HexStatus try_emit_x86_64_general(
         emit_rm_read(tb, d, w, globals, global_count);
         tb.put_str(") & (uint64)(");
         emit_gpr_read(tb, d.reg, w, is_high8_reg(d, d.reg, w));
-        tb.put_str("); __hex_cmp_r = 0;\n");
+        tb.put_str("); __hex_cmp_r = 0; __hex_cmp_w = ");
+        tb.put_u64_dec(w);
+        tb.put_str(";\n");
       } else if (d.opcode == 0xa8u || d.opcode == 0xa9u) {
         tb.put_str("__hex_cmp_l = (uint64)(");
         emit_gpr_read(tb, 0u, w);
         tb.put_str(") & ");
         tb.put_imm_u64(mask_imm_by_size(d.imm, w));
-        tb.put_str("; __hex_cmp_r = 0;\n");
+        tb.put_str("; __hex_cmp_r = 0; __hex_cmp_w = ");
+        tb.put_u64_dec(w);
+        tb.put_str(";\n");
       } else if (d.opcode == 0xf6u || d.opcode == 0xf7u) {
         tb.put_str("__hex_cmp_l = (uint64)(");
         emit_rm_read(tb, d, w, globals, global_count);
         tb.put_str(") & ");
         tb.put_imm_u64(mask_imm_by_size(d.imm, w));
-        tb.put_str("; __hex_cmp_r = 0;\n");
+        tb.put_str("; __hex_cmp_r = 0; __hex_cmp_w = ");
+        tb.put_u64_dec(w);
+        tb.put_str(";\n");
       } else if (d.opcode == 0x3cu || d.opcode == 0x3du) {
         tb.put_str("__hex_cmp_l = (uint64)(");
         emit_gpr_read(tb, 0u, w);
         tb.put_str("); __hex_cmp_r = ");
         tb.put_imm_u64(mask_imm_by_size(d.imm, w));
+        tb.put_str("; __hex_cmp_w = ");
+        tb.put_u64_dec(w);
         tb.put_str(";\n");
       } else if (d.opcode == 0x80u || d.opcode == 0x81u || d.opcode == 0x83u) {
         tb.put_str("__hex_cmp_l = (uint64)(");
         emit_rm_read(tb, d, w, globals, global_count);
         tb.put_str("); __hex_cmp_r = ");
         tb.put_imm_u64(mask_imm_by_size(d.imm, w));
+        tb.put_str("; __hex_cmp_w = ");
+        tb.put_u64_dec(w);
         tb.put_str(";\n");
       } else if (d.opcode == 0x38u || d.opcode == 0x39u) {
         tb.put_str("__hex_cmp_l = (uint64)(");
         emit_rm_read(tb, d, w, globals, global_count);
         tb.put_str("); __hex_cmp_r = (uint64)(");
         emit_gpr_read(tb, d.reg, w, is_high8_reg(d, d.reg, w));
-        tb.put_str(");\n");
+        tb.put_str("); __hex_cmp_w = ");
+        tb.put_u64_dec(w);
+        tb.put_str(";\n");
       } else {
         tb.put_str("__hex_cmp_l = (uint64)(");
         emit_gpr_read(tb, d.reg, w, is_high8_reg(d, d.reg, w));
         tb.put_str("); __hex_cmp_r = (uint64)(");
         emit_rm_read(tb, d, w, globals, global_count);
-        tb.put_str(");\n");
+        tb.put_str("); __hex_cmp_w = ");
+        tb.put_u64_dec(w);
+        tb.put_str(";\n");
       }
       last_was_return = false;
       continue;
@@ -3851,9 +3865,54 @@ HexStatus try_emit_x86_64_general(
 
     // ALU (add, sub, and, or, xor, adc, sbb, shifts, inc, dec, neg, not, div, idiv)
     if (d.kind == HEX_X86_KIND_ALU) {
-      tb.put_indent(indent);
       uint8_t flag_reg = kRegNone;
       bool flag_from_mem = false;
+      bool flags_already_emitted = false;
+      if (sets_live_flags[i] && needs_hex_cmp) {
+        // Capture pre-op operands for SUB so borrow/carry (jb/jae/jbe/ja) and signed (jl/jge/jle/jg) match hardware flags.
+        if (d.opcode < 0x40u && (((d.opcode >> 3u) & 7u) == 5u)) {
+          const uint8_t sub = static_cast<uint8_t>(d.opcode & 7u);
+          tb.put_indent(indent);
+          if (sub == 0u || sub == 1u) {
+            tb.put_str("__hex_cmp_l = (uint64)(");
+            emit_rm_read(tb, d, w, globals, global_count);
+            tb.put_str("); __hex_cmp_r = (uint64)(");
+            emit_gpr_read(tb, d.reg, w, is_high8_reg(d, d.reg, w));
+            tb.put_str("); __hex_cmp_w = ");
+            tb.put_u64_dec(w);
+            tb.put_str(";\n");
+          } else if (sub == 2u || sub == 3u) {
+            tb.put_str("__hex_cmp_l = (uint64)(");
+            emit_gpr_read(tb, d.reg, w, is_high8_reg(d, d.reg, w));
+            tb.put_str("); __hex_cmp_r = (uint64)(");
+            emit_rm_read(tb, d, w, globals, global_count);
+            tb.put_str("); __hex_cmp_w = ");
+            tb.put_u64_dec(w);
+            tb.put_str(";\n");
+          } else {
+            tb.put_str("__hex_cmp_l = (uint64)(");
+            emit_gpr_read(tb, 0u, w);
+            tb.put_str("); __hex_cmp_r = ");
+            tb.put_imm_u64(mask_imm_by_size(d.imm, w));
+            tb.put_str("; __hex_cmp_w = ");
+            tb.put_u64_dec(w);
+            tb.put_str(";\n");
+          }
+          flags_already_emitted = true;
+        } else if ((d.opcode == 0x80u || d.opcode == 0x81u || d.opcode == 0x83u) &&
+                   (((d.modrm >> 3u) & 7u) == 5u)) {
+          tb.put_indent(indent);
+          tb.put_str("__hex_cmp_l = (uint64)(");
+          emit_rm_read(tb, d, w, globals, global_count);
+          tb.put_str("); __hex_cmp_r = ");
+          tb.put_imm_u64(mask_imm_by_size(d.imm, w));
+          tb.put_str("; __hex_cmp_w = ");
+          tb.put_u64_dec(w);
+          tb.put_str(";\n");
+          flags_already_emitted = true;
+        }
+      }
+      tb.put_indent(indent);
 
       if (d.opcode < 0x40u) {
         const uint8_t grp = static_cast<uint8_t>((d.opcode >> 3u) & 7u);
@@ -4093,7 +4152,7 @@ HexStatus try_emit_x86_64_general(
           } else {
             tb.put_str("{ uint64 __d = (uint64)(");
             emit_rm_read(tb, d, 64u, globals, global_count);
-            tb.put_str("); if (__d != 0) { uint64 __q = rax / __d; rdx = rax % __d; rax = __q; } }\n");
+            tb.put_str("); if (__d != 0) { unsigned __int128 __n = (((unsigned __int128)rdx) << 64) | (unsigned __int128)rax; rax = (uint64)(__n / __d); rdx = (uint64)(__n % __d); } }\n");
           }
         } else if (grp == 7u) {
           // idiv r/m
@@ -4112,7 +4171,7 @@ HexStatus try_emit_x86_64_general(
           } else {
             tb.put_str("{ int64 __d = (int64)(");
             emit_rm_read(tb, d, 64u, globals, global_count);
-            tb.put_str("); if (__d != 0 && !((int64)rax == (int64)0x8000000000000000ULL && __d == -1)) { int64 __q = (int64)rax / __d; rdx = (uint64)((int64)rax % __d); rax = (uint64)__q; } }\n");
+            tb.put_str("); if (__d != 0) { __int128 __n = (((__int128)(int64)rdx) << 64) | (__int128)rax; if (!(__n == (__int128)((unsigned __int128)1 << 127) && __d == -1)) { rax = (uint64)(int64)(__n / __d); rdx = (uint64)(int64)(__n % __d); } } }\n");
           }
         } else {
           tb.put_str("/* alu */\n");
@@ -4121,16 +4180,20 @@ HexStatus try_emit_x86_64_general(
         tb.put_str("/* alu */\n");
       }
 
-      if (sets_live_flags[i]) {
+      if (sets_live_flags[i] && !flags_already_emitted) {
         tb.put_indent(indent);
         if (flag_reg < 16u) {
           tb.put_str("__hex_cmp_l = (uint64)(");
           emit_gpr_read(tb, flag_reg, w, is_high8_reg(d, flag_reg, w));
-          tb.put_str("); __hex_cmp_r = 0;\n");
+          tb.put_str("); __hex_cmp_r = 0; __hex_cmp_w = ");
+          tb.put_u64_dec(w);
+          tb.put_str(";\n");
         } else if (flag_from_mem) {
           tb.put_str("__hex_cmp_l = (uint64)(");
           emit_mem_deref(tb, d, w, globals, global_count);
-          tb.put_str("); __hex_cmp_r = 0;\n");
+          tb.put_str("); __hex_cmp_r = 0; __hex_cmp_w = ");
+          tb.put_u64_dec(w);
+          tb.put_str(";\n");
         }
       }
       last_was_return = false;

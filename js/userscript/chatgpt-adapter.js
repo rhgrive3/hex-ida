@@ -927,11 +927,31 @@ const NOOP = () => {};
 export function waitFor(probe, timeoutMs, signal) {
   const deadline = Date.now() + Math.max(1, Number(timeoutMs) || 1);
   return new Promise((resolve, reject) => {
+    let timer = null;
+    let settled = false;
+    const cleanup = () => {
+      if (timer != null) { clearTimeout(timer); timer = null; }
+      signal?.removeEventListener?.('abort', onAbort);
+    };
+    const finishResolve = (value) => { if (settled) return; settled = true; cleanup(); resolve(value); };
+    const finishReject = (error) => { if (settled) return; settled = true; cleanup(); reject(error); };
+    const onAbort = () => { finishReject(abortError(signal?.reason)); };
+    if (signal?.aborted) { finishReject(abortError(signal.reason)); return; }
+    signal?.addEventListener?.('abort', onAbort, { once: true });
     const check = async () => {
-      if (signal?.aborted) { reject(abortError(signal.reason)); return; }
-      try { const value = await probe(); if (value) { resolve(value); return; } } catch (error) { reject(error); return; }
-      if (Date.now() >= deadline) { resolve(null); return; }
-      setTimeout(check, 80);
+      if (settled) return;
+      if (signal?.aborted) { finishReject(abortError(signal.reason)); return; }
+      try {
+        const value = await probe();
+        if (settled) return;
+        if (signal?.aborted) { finishReject(abortError(signal.reason)); return; }
+        if (value) { finishResolve(value); return; }
+      } catch (error) {
+        finishReject(error);
+        return;
+      }
+      if (Date.now() >= deadline) { finishResolve(null); return; }
+      timer = setTimeout(check, 80);
     };
     check();
   });

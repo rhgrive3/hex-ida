@@ -688,8 +688,15 @@ export class ChangeLog {
       const drained = this.#drainPending();
       const drainRejection = drained.find((entry) => entry.status === 'rejected');
       if (drainRejection) {
+        this.state = stateSnapshot;
+        this.operations = operationsSnapshot;
+        this.pending = pendingSnapshot;
         surfaced = drainRejection;
       }
+    } else {
+      this.state = stateSnapshot;
+      this.operations = operationsSnapshot;
+      this.pending = pendingSnapshot;
     }
     return Object.freeze({ ...surfaced, operationId: surfaced.operationId ?? operation.operationId, stateDigest: this.digest() });
   }
@@ -1008,6 +1015,9 @@ export function mergeOperations(left = [], right = []) {
     if (existing) {
       // Same ID pinning different content must not first-wins silently (#5397).
       if (semanticDigest(existing) !== semanticDigest(operation)) throw new TypeError('operation-id-content-mismatch');
+      if (compareOperationId(payloadDigest(operation), payloadDigest(existing)) < 0) {
+        map.set(operation.operationId, operation);
+      }
       continue;
     }
     map.set(operation.operationId, operation);

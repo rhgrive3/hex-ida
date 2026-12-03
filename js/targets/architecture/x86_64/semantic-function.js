@@ -8,6 +8,7 @@ import { hasReceiverRevalidatedX86Row } from './runtime-provenance.js';
 
 let decoderRevalidationWorker = null;
 let decoderRevalidationSequence = 1;
+let decoderRevalidationGeneration = 1;
 const decoderRevalidationPending = new Map();
 
 function isDedicatedWorkerRealm() {
@@ -29,6 +30,7 @@ function revalidationAbortError(reason) {
 }
 
 function rejectDecoderRevalidation(error) {
+  decoderRevalidationGeneration += 1;
   for (const pending of decoderRevalidationPending.values()) pending.reject(error);
   decoderRevalidationPending.clear();
   try { decoderRevalidationWorker?.terminate?.(); } catch { /* best effort */ }
@@ -37,6 +39,7 @@ function rejectDecoderRevalidation(error) {
 
 export function releaseDecoderRevalidationWorker() {
   if (!decoderRevalidationWorker || decoderRevalidationPending.size > 0) return false;
+  decoderRevalidationGeneration += 1;
   try { decoderRevalidationWorker.terminate?.(); } catch { /* best effort */ }
   decoderRevalidationWorker = null;
   return true;
@@ -69,11 +72,16 @@ function decoderWorker() {
   const configured = globalThis.__HEX_X86_SEMANTIC_REVALIDATION_WORKER_URL__;
   const workerURL = resolveConfiguredWorkerURL(configured);
   const worker = new Worker(workerURL);
+  const workerGeneration = decoderRevalidationGeneration;
   worker.onmessage = (event) => {
-    if (decoderRevalidationWorker !== worker) return;
+    if (decoderRevalidationWorker !== worker || workerGeneration !== decoderRevalidationGeneration) return;
     const message = event.data;
     const pending = decoderRevalidationPending.get(message?.id);
     if (!pending) return;
+    if (pending.generation !== decoderRevalidationGeneration
+        || (message?.generation != null && message.generation !== pending.generation)) {
+      return;
+    }
     decoderRevalidationPending.delete(message.id);
     if (message.ok === true) pending.resolve(message.result);
     else pending.reject(new Error(message?.error || 'x86-semantic-function-decoder-revalidation-failed'));
@@ -100,23 +108,24 @@ function analyzeViaDecoderRevalidation(input, options = {}) {
     return Promise.reject(error);
   }
   const id = decoderRevalidationSequence++;
+  const generation = decoderRevalidationGeneration;
   return new Promise((resolve, reject) => {
     const cleanup = () => signal?.removeEventListener?.('abort', abort);
     const settle = (fn) => (value) => { cleanup(); fn(value); };
     const abort = () => {
       if (!decoderRevalidationPending.delete(id)) return;
-      try { worker.postMessage({ t:'cancel', id }); } catch { /* local rejection is authoritative */ }
+      try { worker.postMessage({ t:'cancel', id, generation }); } catch { /* local rejection is authoritative */ }
       cleanup();
       reject(revalidationAbortError(signal?.reason));
     };
-    decoderRevalidationPending.set(id, { resolve:settle(resolve), reject:settle(reject) });
+    decoderRevalidationPending.set(id, { generation, resolve:settle(resolve), reject:settle(reject) });
     signal?.addEventListener?.('abort', abort, { once:true });
     if (signal?.aborted) {
       abort();
       return;
     }
     try {
-      worker.postMessage({ t:'semanticFunction', id, input, priority:'current' });
+      worker.postMessage({ t:'semanticFunction', id, generation, input, priority:'current' });
     } catch (error) {
       decoderRevalidationPending.delete(id);
       cleanup();

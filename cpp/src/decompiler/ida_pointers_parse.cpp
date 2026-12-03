@@ -1434,8 +1434,31 @@ static bool match_safe64_or_signed_cast(Str t) {
   int32_t cl = match_paren(t, 0);
   if (cl < 2) return false;
   Str inner = t.slice(1, static_cast<uint32_t>(cl)).trim();
-  return is_int64_type(inner) || inner.eq_c("size_t") ||
-         inner.eq_c("int") || inner.eq_c("int32_t") || inner.eq_c("__int32");
+  bool type_ok = is_int64_type(inner) || inner.eq_c("size_t") ||
+                 inner.eq_c("int") || inner.eq_c("int32_t") || inner.eq_c("__int32");
+  if (!type_ok) return false;
+  Str rest = t.slice(static_cast<uint32_t>(cl) + 1u, t.n).trim();
+  return !rest.empty() && is_unary_expr(rest);
+}
+
+static bool has_lower_prec_than_shift(Str s) {
+  int32_t depth = 0;
+  for (uint32_t i = 0u; i < s.n; ++i) {
+    char c = s.p[i];
+    if (c == '(' || c == '[') ++depth;
+    else if (c == ')' || c == ']') { if (depth > 0) --depth; }
+    else if (depth == 0) {
+      if (c == '|' || c == '&' || c == '^' || c == '?' || c == ':' || c == ',' || c == '=') {
+        return true;
+      }
+      if (c == '<' || c == '>') {
+        bool is_shift = (i + 1u < s.n && s.p[i + 1u] == c) || (i > 0u && s.p[i - 1u] == c);
+        bool is_arrow = (c == '>' && i > 0u && s.p[i - 1u] == '-');
+        if (!is_shift && !is_arrow) return true;
+      }
+    }
+  }
+  return false;
 }
 
 static bool match_safe64_or_signed_deref(Str t) {
@@ -1633,7 +1656,7 @@ bool divide_term_by_size(VolatileArena& a, Str raw_term, uint64_t D,
 
   // 2. Left shift: E << s
   Str lhs, rhs;
-  if (split_top_binary_op(term, "<<", lhs, rhs)) {
+  if (!has_lower_prec_than_shift(term) && split_top_binary_op(term, "<<", lhs, rhs)) {
     uint64_t shift_amt = 0;
     if (parse_int_literal(rhs, shift_amt) && shift_amt < 64ULL &&
         is_safe_64_or_signed_expr(a, lhs, var_types)) {

@@ -155,15 +155,18 @@ export async function queryTerminalEffectEquivalence(request = {}) {
     const solverTimeoutMs = guard.deterministic() ? (request.timeoutMs ?? 1000) : Math.max(1, Math.floor(guard.remainingMilliseconds()));
     const deterministic = guard.deterministic();
     session = backend.createSession({ timeoutMs:solverTimeoutMs, signal:request.signal, deterministic });
-    if (typeof session?.check === 'function') {
-      const origCheck = session.check.bind(session);
-      session.check = (...args) => {
-        guard.take('solverCalls', 1);
-        return origCheck(...args);
-      };
-    }
+    const trackedSession = typeof session?.check === 'function'
+      ? Object.defineProperty(Object.create(session), 'check', {
+          value: (...args) => {
+            guard.take('solverCalls', 1);
+            return session.check(...args);
+          },
+          enumerable: true,
+          configurable: true,
+        })
+      : session;
     const proof = await verifyBoundedEquivalence({ beforeTarget:tautology, afterTarget:obligation,
-      correspondence:{ inputs:[] }, preconditions:preconditions.slice(), memoryRegions:[], session,
+      correspondence:{ inputs:[] }, preconditions:preconditions.slice(), memoryRegions:[], session:trackedSession,
       options:{ proofScope:scope, architecture:identity.architecture,
         timeoutMs:solverTimeoutMs, signal:request.signal, deterministic } });
     guard.check();

@@ -621,7 +621,8 @@ export function resolveStrippedObjcMethods(opts = {}) {
           if (impRel !== 0) {
             const impNum = entryNum + 8 + impRel;
             if (impNum >= codeLoNum && impNum < codeHiNum) {
-              const selOff = reader.vaToOffsetNum(entryNum + nameRel);
+              const selNum = entryNum + nameRel;
+              const selOff = selNum > 0 && selNum >= imageBaseNum ? reader.vaToOffsetNum(selNum) : -1;
               const selector = selOff >= 0 ? resolveSelectorAtOff(selOff, isDirectSelector) : null;
               recordMethodOnClass(rec, targetArr, BigInt(impNum), selector, isClassMethod, categoryName);
             }
@@ -644,7 +645,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
           const impVa = entryVa + 8n + BigInt(impRel);
           if (impVa >= codeLo && impVa < codeHi) {
             const selVa = entryVa + BigInt(nameRel);
-            const selOff = selVa > 0n ? reader.vaToOffset(selVa) : -1;
+            const selOff = selVa > 0n && selVa >= imageBase ? reader.vaToOffset(selVa) : -1;
             const selector = selOff >= 0 ? resolveSelectorAtOff(selOff, isDirectSelector) : null;
             recordMethodOnClass(rec, targetArr, impVa, selector, isClassMethod, categoryName);
           }

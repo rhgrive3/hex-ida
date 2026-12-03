@@ -257,6 +257,13 @@ export function evaluateTypecheckRatchet({
     currentTotalErrors += actual;
 
     if (Object.prototype.hasOwnProperty.call(baselineFiles, file)) {
+      const absPath = path.resolve(repoRoot, file);
+      if (fs.existsSync(absPath)) {
+        const { hasTsNoCheck } = inspectTsCheckDirective(fs.readFileSync(absPath, "utf8"));
+        if (hasTsNoCheck) {
+          globalErrors.push(`${file}: contains '// @ts-nocheck'`);
+        }
+      }
       const expected = baselineFiles[file];
       if (actual > expected) {
         regressions.push({
@@ -355,6 +362,7 @@ export function runTsc(repoRoot, tsconfigPath) {
 
   return {
     status: res.status,
+    signal: res.signal || null,
     output: `${res.stdout || ""}${res.stderr ? `\n${res.stderr}` : ""}`,
   };
 }
@@ -443,10 +451,14 @@ async function main() {
   }
 
   let tscOutput;
+  let tscStatus = null;
+  let tscSignal = null;
   if (opts.run) {
     try {
       const res = runTsc(opts.repoRoot, opts.tsconfigPath);
       tscOutput = res.output;
+      tscStatus = res.status;
+      tscSignal = res.signal;
     } catch (err) {
       console.error(`[typecheck-ratchet] FAIL: ${err.message}`);
       process.exit(1);
@@ -465,6 +477,13 @@ async function main() {
   const excludeMatchers = compileExcludeMatchers(excludePatterns);
   const targetFiles = collectTargetFiles(opts.repoRoot, excludeMatchers, DEFAULT_TARGET_DIR);
   const { counts, globalErrors } = parseTscOutput(tscOutput, opts.repoRoot, excludeMatchers);
+  if (opts.run && (tscSignal || (tscStatus !== 0 && counts.size === 0 && globalErrors.length === 0))) {
+    console.error(
+      `[typecheck-ratchet] FAIL: tsc exited abnormally (status=${tscStatus}, signal=${tscSignal || "none"}) without TypeScript diagnostics.`
+    );
+    if (tscOutput.trim()) console.error(tscOutput.trim().slice(0, 1000));
+    process.exit(1);
+  }
 
   if (opts.updateBaseline) {
     if (globalErrors.length > 0) {

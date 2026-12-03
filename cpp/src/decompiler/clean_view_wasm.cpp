@@ -698,12 +698,77 @@ static bool preserve_label_before_closing_brace(
 // Pass 2: Dead Stack Spill Elision (`elideDeadStackSpills`)
 // ============================================================================
 
+static bool is_simple_c_type_cast_inner(Str inner) {
+  Str s = str_trim(inner);
+  if (s.n == 0) return false;
+  if (s.p[0] == '*') return false;
+  for (uint32_t i = 0; i < s.n; ++i) {
+    char c = s.p[i];
+    if (c == '(' || c == ')' || c == '[' || c == ']' || c == '-' || c == '+' || c == '.' || c == ',') {
+      return false;
+    }
+  }
+  // Must either end with '*' (pointer cast) or contain only C type keywords/typedefs.
+  if (s.p[s.n - 1] == '*') return true;
+  uint32_t i = 0;
+  uint32_t words = 0;
+  while (i < s.n) {
+    while (i < s.n && is_ws(s.p[i])) ++i;
+    if (i >= s.n) break;
+    if (!is_ident_start(s.p[i])) return false;
+    uint32_t ws_s = i;
+    while (i < s.n && is_word(s.p[i])) ++i;
+    Str w{s.p + ws_s, i - ws_s};
+    ++words;
+    bool ok = str_eq_c(w, "const") || str_eq_c(w, "volatile") || str_eq_c(w, "unsigned") ||
+              str_eq_c(w, "signed") || str_eq_c(w, "void") || str_eq_c(w, "char") ||
+              str_eq_c(w, "short") || str_eq_c(w, "int") || str_eq_c(w, "long") ||
+              str_eq_c(w, "float") || str_eq_c(w, "double") || str_eq_c(w, "bool") ||
+              str_eq_c(w, "_Bool") || str_eq_c(w, "struct") || str_eq_c(w, "enum") ||
+              str_eq_c(w, "union") || str_eq_c(w, "size_t") || str_eq_c(w, "ssize_t") ||
+              str_eq_c(w, "intptr_t") || str_eq_c(w, "uintptr_t") || str_eq_c(w, "ptrdiff_t") ||
+              str_eq_c(w, "id") || str_eq_c(w, "SEL") || str_eq_c(w, "Class") ||
+              str_eq_c(w, "BOOL") || str_eq_c(w, "__int8") || str_eq_c(w, "__int16") ||
+              str_eq_c(w, "__int32") || str_eq_c(w, "__int64") || str_eq_c(w, "__int128") ||
+              (w.n > 2 && w.p[w.n - 2] == '_' && w.p[w.n - 1] == 't') ||
+              str_starts(w, "uint") || str_starts(w, "int");
+    if (!ok) return false;
+  }
+  return words > 0;
+}
+
+static bool has_indirect_call_in_expr(Str t) {
+  for (uint32_t i = 0; i < t.n; ++i) {
+    if (t.p[i] != '(') continue;
+    uint32_t p = i;
+    while (p > 0 && is_ws(t.p[p - 1])) --p;
+    if (p == 0) continue;
+    char prev = t.p[p - 1];
+    if (prev == ']') return true;
+    if (prev == ')') {
+      int32_t depth = 0;
+      int32_t open = -1;
+      for (uint32_t k = p; k > 0; --k) {
+        char ch = t.p[k - 1];
+        if (ch == ')') ++depth;
+        else if (ch == '(' && --depth == 0) { open = static_cast<int32_t>(k - 1); break; }
+      }
+      if (open >= 0) {
+        Str inner = str_trim({t.p + open + 1, (p - 1) - static_cast<uint32_t>(open + 1)});
+        if (!is_simple_c_type_cast_inner(inner)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 static bool is_pure_spill_rhs(Str rhs) {
   Str t = str_trim(rhs);
   if (t.n == 0) return false;
   if (str_find_char(t, '=') >= 0) return false;
   if (str_find_c(t, "++") >= 0 || str_find_c(t, "--") >= 0) return false;
   if (str_contains_word(t, "volatile")) return false;
+  if (has_indirect_call_in_expr(t)) return false;
   // CALL_IN_RHS_RE: /[A-Za-z_][\w:.$]*\s*\(/
   for (uint32_t i = 0; i < t.n; ++i) {
     if (is_ident_start(t.p[i])) {
@@ -1975,6 +2040,7 @@ static bool has_arc_arg_side_effects(Str arg) {
   Str s = str_trim(arg);
   if (s.n == 0) return false;
   if (str_find_c(s, "++") >= 0 || str_find_c(s, "--") >= 0) return true;
+  if (has_indirect_call_in_expr(s)) return true;
   // Call check: /[A-Za-z_][\w:.$]*\s*\(/
   for (uint32_t i = 0; i < s.n; ++i) {
     if (is_ident_start(s.p[i])) {
@@ -2014,11 +2080,30 @@ static bool match_arc_drop_stmt(Str code_only, Str* out_arg) {
   }
   while (p < t.n && is_ws(t.p[p])) ++p;
   if (p >= t.n || t.p[p] != '(') return false;
-  uint32_t arg_start = p + 1;
+  // Match balanced parentheses so `objc_release(a) + (b);` cannot match the outer `)`.
+  int32_t depth = 0;
+  char in_q = 0;
+  int32_t close_idx = -1;
+  for (uint32_t ci = p; ci < t.n; ++ci) {
+    char ch = t.p[ci];
+    if (in_q) {
+      if (ch == '\\' && ci + 1 < t.n) ++ci;
+      else if (ch == in_q) in_q = 0;
+      continue;
+    }
+    if (ch == '"' || ch == '\'') { in_q = ch; continue; }
+    if (ch == '(') ++depth;
+    else if (ch == ')') {
+      --depth;
+      if (depth == 0) { close_idx = static_cast<int32_t>(ci); break; }
+    }
+  }
+  if (close_idx < 0) return false;
   uint32_t end = t.n - 1;
-  while (end > arg_start && is_ws(t.p[end - 1])) --end;
-  if (end <= arg_start || t.p[end - 1] != ')') return false;
-  Str arg = {t.p + arg_start, (end - 1) - arg_start};
+  while (end > static_cast<uint32_t>(close_idx + 1) && is_ws(t.p[end - 1])) --end;
+  if (end != static_cast<uint32_t>(close_idx + 1)) return false;
+  uint32_t arg_start = p + 1;
+  Str arg = {t.p + arg_start, static_cast<uint32_t>(close_idx) - arg_start};
   if (str_find_char(arg, ';') >= 0) return false;
   *out_arg = arg;
   return true;

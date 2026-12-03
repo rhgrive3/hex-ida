@@ -72,8 +72,15 @@ export function mergeMachOAnalysisResults(legacy, normalized) {
   const sorted = [...entries.values()].sort((a,b) => a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0);
   const addrs = new BigUint64Array(sorted.length), kinds = new Uint8Array(sorted.length), flags = new Uint8Array(sorted.length);
   for (let i = 0; i < sorted.length; i++) { addrs[i] = sorted[i].addr; kinds[i] = sorted[i].kind; flags[i] = sorted[i].flag; }
+  const dwarfExtra = {};
+  if (normalized?.dwarfTypes != null) dwarfExtra.dwarfTypes = normalized.dwarfTypes;
+  else if (legacy?.dwarfTypes != null) dwarfExtra.dwarfTypes = legacy.dwarfTypes;
+  if (normalized?.functionDwarfTypes != null) dwarfExtra.functionDwarfTypes = normalized.functionDwarfTypes;
+  else if (legacy?.functionDwarfTypes != null) dwarfExtra.functionDwarfTypes = legacy.functionDwarfTypes;
+  if (normalized?.dwarfGlobals != null) dwarfExtra.dwarfGlobals = normalized.dwarfGlobals;
+  else if (legacy?.dwarfGlobals != null) dwarfExtra.dwarfGlobals = legacy.dwarfGlobals;
   return {
-    ...stripTransfer(legacy), addrs, kinds, flags, names:sorted.map((x)=>x.name), nameProvenance:sorted.map((x)=>x.provenance),
+    ...stripTransfer(legacy), ...dwarfExtra, addrs, kinds, flags, names:sorted.map((x)=>x.name), nameProvenance:sorted.map((x)=>x.provenance),
     funcPrototypes: { ...(legacy?.funcPrototypes || {}), ...(normalized?.funcPrototypes || {}) },
     symbolCount:sorted.length,
     symbolTruth:normalizedInvalid ? truthFallback('normalized-macho-symbol-record-invalid') : (normalized.symbolTruth || truthFallback('normalized-macho-completeness-unreported')),

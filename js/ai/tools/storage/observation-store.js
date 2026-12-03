@@ -290,7 +290,7 @@ export class ObservationStore {
     const key = this.cacheKey(tool, args, extra);
     const id = this.cache.get(key);
     if (!id) return null;
-    try { return this.get(id, requestedScope, requestedBoundary); } catch { this.cache.delete(key); return null; }
+    try { return this.get(id, requestedScope, requestedBoundary); } catch (error) { if (error?.message !== 'scope_violation') this.cache.delete(key); return null; }
   }
 
   put({ tool, arguments: args = {}, fullResult, functionIdentity = null, deterministic = true, cacheable = deterministic, extraBinding = {}, effectiveScope = null, scopeBoundary = null } = {}) {
@@ -314,7 +314,7 @@ export class ObservationStore {
     if (cacheKey) {
       const existing = this.cache.get(cacheKey);
       if (existing) {
-        try { return this.get(existing, effectiveScope, scopeBoundary); } catch { this.cache.delete(cacheKey); }
+        try { return this.get(existing, effectiveScope, scopeBoundary); } catch (error) { if (error?.message !== 'scope_violation') this.cache.delete(cacheKey); }
       }
     }
     this.sequence += 1;

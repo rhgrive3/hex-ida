@@ -492,7 +492,7 @@ static HexStatus try_emit_if_else(
         !ret_is_64,
         true,
         !cmp.is_64 && cmp_signed,
-        !cmp.is_64 && !cmp_signed,
+        (!cmp.is_64 && !cmp_signed) || (ret_is_64 && (!taken.is_64 || !fall.is_64)),
         cmp.is_64 && cmp_signed,
         cmp.is_64 && !cmp_signed);
   }
@@ -537,9 +537,9 @@ static HexStatus try_emit_if_else(
   // Taken branch body
   w.map_addr(1u, base_addr + 8u);
   w.map_addr(1u, base_addr + 16u);
-  w.put_cstr("        phi_46 = ");
+  w.put_cstr((taken.is_64 || !ret_is_64) ? "        phi_46 = " : "        phi_46 = (uint32)(");
   emit_arith_rhs_params(w, taken);
-  w.put_cstr(";\n");
+  w.put_cstr((taken.is_64 || !ret_is_64) ? ";\n" : ");\n");
 
   // } else {
   w.put_cstr("    } else {\n");
@@ -547,9 +547,9 @@ static HexStatus try_emit_if_else(
   // Fallthrough branch body
   w.map_addr(2u, base_addr + 8u);
   w.map_addr(2u, base_addr + 12u);
-  w.put_cstr("        phi_46 = ");
+  w.put_cstr((fall.is_64 || !ret_is_64) ? "        phi_46 = " : "        phi_46 = (uint32)(");
   emit_arith_rhs_params(w, fall);
-  w.put_cstr(";\n");
+  w.put_cstr((fall.is_64 || !ret_is_64) ? ";\n" : ");\n");
 
   w.put_cstr("    }\n");
 
@@ -700,7 +700,7 @@ static HexStatus try_emit_counting_while(
         !ret_is_64,
         true,
         !cmp.is_64 && cmp_signed,
-        !cmp.is_64 && !cmp_signed,
+        (!cmp.is_64 && !cmp_signed) || ((cmp.is_64 || ret_is_64) && (!body0.is_64 || !body1.is_64)),
         cmp.is_64 && cmp_signed,
         cmp.is_64 && !cmp_signed);
   }
@@ -761,7 +761,7 @@ static HexStatus try_emit_counting_while(
   w.map_addr(2u, base_addr + 24u);
   w.put_cstr("        ");
   emit_loop_reg_name(w, body0.rd, r_lo, r_hi);
-  w.put_cstr(" = ");
+  w.put_cstr((body0.is_64 || (!cmp.is_64 && !ret_is_64)) ? " = " : " = (uint32)(");
   emit_loop_reg_name(w, body0.rn, r_lo, r_hi);
   w.put_cstr(body0.is_sub ? " - " : " + ");
   if (body0.is_imm) {
@@ -769,7 +769,7 @@ static HexStatus try_emit_counting_while(
   } else {
     emit_loop_reg_name(w, body0.rm, r_lo, r_hi);
   }
-  w.put_cstr(";\n");
+  w.put_cstr((body0.is_64 || (!cmp.is_64 && !ret_is_64)) ? ";\n" : ");\n");
 
   // Loop body statement 2 (words[5])
   w.map_addr(2u, base_addr + 4u);
@@ -777,7 +777,7 @@ static HexStatus try_emit_counting_while(
   w.map_addr(2u, base_addr + 24u);
   w.put_cstr("        ");
   emit_loop_reg_name(w, body1.rd, r_lo, r_hi);
-  w.put_cstr(" = ");
+  w.put_cstr((body1.is_64 || (!cmp.is_64 && !ret_is_64)) ? " = " : " = (uint32)(");
   emit_loop_reg_name(w, body1.rn, r_lo, r_hi);
   w.put_cstr(body1.is_sub ? " - " : " + ");
   if (body1.is_imm) {
@@ -785,7 +785,7 @@ static HexStatus try_emit_counting_while(
   } else {
     emit_loop_reg_name(w, body1.rm, r_lo, r_hi);
   }
-  w.put_cstr(";\n");
+  w.put_cstr((body1.is_64 || (!cmp.is_64 && !ret_is_64)) ? ";\n" : ");\n");
 
   // continue;
   w.map_addr(2u, base_addr + 24u);

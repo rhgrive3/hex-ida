@@ -385,6 +385,7 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
     let memoryEffects = [];
     let callEffects = [];
     let controlEffects = [];
+    let possibleExceptions = [];
     let producedValues = [];
     let consumedValues = [];
     let unknownEffects = [];
@@ -626,6 +627,9 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
           mnemonic = names[opcode] || 'ibinop';
           consumedValues.push({ id: 'rhs', bits: 32 }, { id: 'lhs', bits: 32 });
           producedValues.push({ bits: 32 });
+          if (opcode === 0x6c || opcode === 0x70) {
+            possibleExceptions.push({ kind: 'integer-divide-by-zero', condition: 'rhs==0' });
+          }
           currentStackHeight--;
         }
         break;
@@ -1029,7 +1033,7 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
       memoryEffects,
       callEffects,
       controlEffects,
-      possibleExceptions: [],
+      possibleExceptions,
       origin,
       completeness,
       unknownEffects,

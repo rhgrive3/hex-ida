@@ -66,14 +66,22 @@ export class ScopedAnalysisWork {
     };
     if (signal?.aborted) this.#abortListener();
     else signal?.addEventListener('abort', this.#abortListener, { once: true });
-    this.#parentAbortListener = () => {
-      const reason = parentBudget.signal.reason instanceof AnalysisWorkStopped
-        ? (parentBudget.signal.reason.cost ? parentBudget.signal.reason : new AnalysisWorkStopped(parentBudget.signal.reason.status, parentBudget.signal.reason.message, this.cost()))
-        : (parentBudget.signal.reason ?? new AnalysisWorkStopped('cancelled', 'parent-query-cancelled', this.cost()));
-      this.#controller.abort(reason);
-    };
-    if (parentBudget?.signal?.aborted) this.#parentAbortListener();
-    else parentBudget?.signal?.addEventListener('abort', this.#parentAbortListener, { once: true });
+    this.#parentAbortListener = [];
+    const seenAncestorSignals = new Set();
+    for (let ancestor = parentBudget; ancestor != null; ancestor = ancestor.parent) {
+      const ancSignal = ancestor.signal;
+      if (!ancSignal || seenAncestorSignals.has(ancSignal)) continue;
+      seenAncestorSignals.add(ancSignal);
+      const listener = () => {
+        const reason = ancSignal.reason instanceof AnalysisWorkStopped
+          ? (ancSignal.reason.cost ? ancSignal.reason : new AnalysisWorkStopped(ancSignal.reason.status, ancSignal.reason.message, this.cost()))
+          : (ancSignal.reason ?? new AnalysisWorkStopped('cancelled', 'parent-query-cancelled', this.cost()));
+        if (!this.#controller.signal.aborted) this.#controller.abort(reason);
+      };
+      this.#parentAbortListener.push([ancSignal, listener]);
+      if (ancSignal.aborted) { listener(); break; }
+      ancSignal.addEventListener('abort', listener, { once: true });
+    }
     this.#timer = this.#controller.signal.aborted
       ? null
       : setTimeout(() => this.#controller.abort(new AnalysisWorkStopped('timeout', 'query-deadline', this.cost())), this.#limits.deadlineMs);
@@ -98,14 +106,22 @@ export class ScopedAnalysisWork {
       this.#controller.abort(error); throw error;
     }
   }
-  charge(resource = 'workUnits', amount = 1) {
-    this.checkpoint();
+  charge(resource = 'workUnits', amount = 1, { allowStopped = false } = {}) {
+    if (!allowStopped) this.checkpoint();
     if (!Object.hasOwn(MAXIMUM_QUERY_LIMITS, resource) || ['deadlineMs', 'yieldEvery'].includes(resource)) contractFail('query-budget-resource');
     exactInteger(amount, 'query-budget-charge');
     try { this.#budget.consume(resource, amount); }
     catch (error) {
       if (error instanceof BudgetExceededError) throw new AnalysisWorkStopped('budget-exhausted', error.message, this.cost());
-      throw error;
+      if (allowStopped) {
+        let curr = this.#budget;
+        while (curr) {
+          curr.used[resource] = (curr.used[resource] || 0) + amount;
+          curr = curr.parent;
+        }
+      } else {
+        throw error;
+      }
     }
     if (resource === 'workUnits') this.#sinceYield += amount;
     return this;
@@ -155,7 +171,12 @@ export class ScopedAnalysisWork {
     this.#disposed = true;
     clearTimeout(this.#timer);
     this.#externalSignal?.removeEventListener('abort', this.#abortListener);
-    this.#parent?.signal?.removeEventListener('abort', this.#parentAbortListener);
+    if (Array.isArray(this.#parentAbortListener)) {
+      for (const [ancSignal, listener] of this.#parentAbortListener) {
+        ancSignal.removeEventListener('abort', listener);
+      }
+      this.#parentAbortListener.length = 0;
+    }
     if (!this.signal.aborted) this.#controller.abort(new AnalysisWorkStopped('cancelled', 'query-work-disposed', this.cost()));
     // Parent totals remain charged; only the finished child registry entry is released.
     if (this.#parent?.children.get(this.#name) === this.#budget) this.#parent.children.delete(this.#name);

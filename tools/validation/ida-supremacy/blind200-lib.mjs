@@ -182,7 +182,7 @@ function stripPreambleLines(lines) {
       || /^\/\//.test(trimmed)
       || /^typedef\b/.test(trimmed)
       || /^extern\b/.test(trimmed)
-      || /^static\b/.test(trimmed)
+      || (/^static\b/.test(trimmed) && !trimmed.includes('('))
       || /^struct\s+[A-Za-z_]\w*\s*\{/.test(trimmed)
       || /^union\s+[A-Za-z_]\w*\s*\{/.test(trimmed)
       || /^enum\s+[A-Za-z_]\w*\s*\{/.test(trimmed)

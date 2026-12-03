@@ -502,10 +502,51 @@ function compareText(left, right) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-const FRAME_POINTER_REGISTER_IDS = new Set(['fp', 'x29', 'rbp', 'ebp', 'x8', 's0']);
+const FRAME_POINTER_REGISTER_IDS = new Set(['fp', 'x29', 'rbp', 'ebp', 's0']);
 const STACK_POINTER_ONLY_REGISTER_IDS = new Set(['sp', 'rsp', 'esp', 'x2']);
 const STACK_POINTER_REGISTER_IDS = new Set([...STACK_POINTER_ONLY_REGISTER_IDS, ...FRAME_POINTER_REGISTER_IDS]);
 const STACK_POINTER_REGISTER_SUFFIXES = ['_sp', '_fp'];
+
+const NUMBERED_STACK_POINTER_IDS = new Set(['x2']);
+const NUMBERED_FRAME_POINTER_IDS = new Set(['x8']);
+const NAMED_STACK_FRAME_MARKERS = new Set(['sp', 'wsp', 'x29', 'x30']);
+
+function functionAllowsNumberedFramePointer(irFunction) {
+  let sawNumberedSp = false;
+  let sawNamedMarker = false;
+  const checkReg = (raw) => {
+    const r = String(raw ?? '').toLowerCase();
+    if (NUMBERED_STACK_POINTER_IDS.has(r)) sawNumberedSp = true;
+    else if (NAMED_STACK_FRAME_MARKERS.has(r)) sawNamedMarker = true;
+  };
+  for (const node of irFunction?.nodes ?? []) {
+    checkReg(node?.variable?.physicalIdentity?.registerId);
+    const addr = node?.memory?.addressExpr;
+    if (addr && typeof addr === 'object') {
+      checkReg(addr.registerId ?? addr.physicalId ?? addr.name);
+      checkReg(addr.base?.registerId ?? addr.base?.physicalId);
+      checkReg(addr.left?.registerId ?? addr.left?.physicalId);
+    }
+  }
+  for (const val of irFunction?.values ?? []) {
+    if (val?.metadata?.machineValue?.kind === 'register') {
+      checkReg(val.metadata.machineValue.registerId ?? val.metadata.machineValue.physicalId);
+    }
+  }
+  return sawNumberedSp && !sawNamedMarker;
+}
+
+function isFramePointerRegisterId(registerId, allowNumberedFp = false) {
+  return FRAME_POINTER_REGISTER_IDS.has(registerId)
+    || registerId.endsWith('_fp')
+    || (allowNumberedFp && NUMBERED_FRAME_POINTER_IDS.has(registerId));
+}
+
+function isStackPointerOrFrameRegisterId(registerId, allowNumberedFp = false) {
+  return STACK_POINTER_REGISTER_IDS.has(registerId)
+    || STACK_POINTER_REGISTER_SUFFIXES.some((suffix) => registerId.endsWith(suffix))
+    || (allowNumberedFp && NUMBERED_FRAME_POINTER_IDS.has(registerId));
+}
 
 /*
  * x86-64 ABI argument register slots (SysV order; Win64 is a subset). Slot
@@ -533,18 +574,18 @@ const RISCV_FP_ARGUMENT_REGISTER_SLOTS = new Map([
   ['f14', 'arg4'], ['f15', 'arg5'], ['f16', 'arg6'], ['f17', 'arg7'],
 ]);
 
-function expressionContainsStackRegister(expression, active = new Set()) {
+function expressionContainsStackRegister(expression, active = new Set(), allowX8FramePointer = false) {
   if (!expression || typeof expression !== 'object' || active.has(expression)) return false;
   active.add(expression);
   const kind = String(expression.kind ?? '').toLowerCase();
   const role = String(expression.role ?? expression.storageRole ?? '').toLowerCase();
   const registerId = String(expression.physicalId ?? expression.registerId ?? expression.name ?? '').toLowerCase();
-  if (kind === 'register' && (role === 'stack-pointer' || role === 'frame-pointer' || STACK_POINTER_REGISTER_IDS.has(registerId) || STACK_POINTER_REGISTER_SUFFIXES.some((suffix) => registerId.endsWith(suffix)))) {
+  if (kind === 'register' && (role === 'stack-pointer' || role === 'frame-pointer' || isStackPointerOrFrameRegisterId(registerId, allowX8FramePointer))) {
     active.delete(expression);
     return true;
   }
   for (const value of Object.values(expression)) {
-    if (expressionContainsStackRegister(value, active)) {
+    if (expressionContainsStackRegister(value, active, allowX8FramePointer)) {
       active.delete(expression);
       return true;
     }
@@ -554,6 +595,7 @@ function expressionContainsStackRegister(expression, active = new Set()) {
 }
 
 function stackDerivedValueIds(irFunction) {
+  const allowX8FramePointer = functionAllowsNumberedFramePointer(irFunction);
   const valuesById = new Map((irFunction.values ?? []).map((value) => [String(value.id), value]));
   const nodesById = new Map((irFunction.nodes ?? []).map((node) => [String(node.id), node]));
   const stateWritesByVarKey = new Map();
@@ -591,21 +633,25 @@ function stackDerivedValueIds(irFunction) {
   }
   const memo = new Map();
   const active = new Set();
-  const derives = (valueId) => {
+  const derives = (valueId, cycleState = null) => {
     const id = String(valueId ?? '');
     if (!id) return false;
     if (memo.has(id)) return memo.get(id);
-    if (active.has(id)) return false;
+    if (active.has(id)) {
+      if (cycleState) cycleState.sawCycle = true;
+      return false;
+    }
     active.add(id);
+    const localState = { sawCycle: false };
     const value = valuesById.get(id);
     const machineValue = value?.metadata?.machineValue;
-    let result = expressionContainsStackRegister(machineValue);
-    result = result || expressionContainsStackRegister(value?.metadata?.machineAddressExpression);
+    let result = expressionContainsStackRegister(machineValue, new Set(), allowX8FramePointer);
+    result = result || expressionContainsStackRegister(value?.metadata?.machineAddressExpression, new Set(), allowX8FramePointer);
     const definition = value?.definitionNodeId == null
       ? null : nodesById.get(String(value.definitionNodeId));
     if (!result && definition?.variable?.physicalIdentity) {
-      const registerId = definition.variable.physicalIdentity.registerId;
-      result = STACK_POINTER_REGISTER_IDS.has(String(registerId ?? '').toLowerCase());
+      const registerId = String(definition.variable.physicalIdentity.registerId ?? '').toLowerCase();
+      result = isStackPointerOrFrameRegisterId(registerId, allowX8FramePointer);
     }
     if (!result && definition?.kind === 'state-read') {
       const varKey = definition.variable?.key;
@@ -614,28 +660,33 @@ function stackDerivedValueIds(irFunction) {
         ...(varKey != null ? (stateWritesByVarKey.get(varKey) ?? []) : []),
         ...(regId ? (stateWritesByRegisterId.get(regId) ?? []) : []),
       ];
-      result = writes.some((sw) => Array.isArray(sw.inputs) && sw.inputs.some((input) => derives(input)));
+      result = writes.some((sw) => Array.isArray(sw.inputs) && sw.inputs.some((input) => derives(input, localState)));
     }
     if (!result && definition?.kind === 'load') {
       const loadAddrId = memoryAddressExpr(definition.memory)?.valueId ?? definition.inputs?.[0];
-      if (loadAddrId != null && derives(loadAddrId)) {
+      if (loadAddrId != null && derives(loadAddrId, localState)) {
         result = stackStores.some((st) => st.storedValueId != null
-          && derives(st.storedValueId)
+          && derives(st.storedValueId, localState)
           && st.addressValueId != null
-          && derives(st.addressValueId));
+          && derives(st.addressValueId, localState));
       }
     }
     if (!result && Array.isArray(definition?.inputs)) {
-      result = definition.inputs.some((input) => derives(input));
+      result = definition.inputs.some((input) => derives(input, localState));
     }
     active.delete(id);
-    memo.set(id, result);
+    if (result || !localState.sawCycle) {
+      memo.set(id, result);
+    } else if (cycleState) {
+      cycleState.sawCycle = true;
+    }
     return result;
   };
   return {
     derives,
     valuesById,
     nodesById,
+    allowX8FramePointer,
     nodeHasStackDerivedArgument: (node) => [
       ...(node?.inputs ?? []),
       ...(node?.call?.targetValueIds ?? []),
@@ -844,13 +895,13 @@ function constantSignedOffset(valueId, stackValues) {
   }
 }
 
-function stackRootRegisterKind(identity) {
+function stackRootRegisterKind(identity, allowX8FramePointer = false) {
   if (!identity || typeof identity !== 'object') return null;
   const role = String(identity.role ?? identity.storageRole ?? '').toLowerCase();
   if (role === 'frame-pointer') return 'frame-pointer';
   if (role === 'stack-pointer') return 'stack-pointer';
   const registerId = String(identity.physicalId ?? identity.registerId ?? identity.name ?? '').toLowerCase();
-  if (FRAME_POINTER_REGISTER_IDS.has(registerId) || registerId.endsWith('_fp')) return 'frame-pointer';
+  if (isFramePointerRegisterId(registerId, allowX8FramePointer)) return 'frame-pointer';
   if (STACK_POINTER_ONLY_REGISTER_IDS.has(registerId) || registerId.endsWith('_sp')) return 'stack-pointer';
   return null;
 }
@@ -864,13 +915,13 @@ function provenStackRootOffset(valueId, stackValues, active = new Set()) {
   const def = value.definitionNodeId == null ? null : stackValues.nodesById.get(String(value.definitionNodeId));
   if (def == null) {
     if (value.kind === 'entry' && value.metadata?.machineValue?.kind === 'register') {
-      const rootKind = stackRootRegisterKind(value.metadata.machineValue);
+      const rootKind = stackRootRegisterKind(value.metadata.machineValue, stackValues.allowX8FramePointer);
       if (rootKind != null) return { rootKind, offset: 0n };
     }
     return null;
   }
   if (def.kind === 'state-read') {
-    const rootKind = stackRootRegisterKind(def.variable?.physicalIdentity);
+    const rootKind = stackRootRegisterKind(def.variable?.physicalIdentity, stackValues.allowX8FramePointer);
     if (rootKind != null) return { rootKind, offset: 0n };
   }
   if (def.kind === 'binary' && Array.isArray(def.inputs) && def.inputs.length === 2

@@ -30,9 +30,22 @@ const MANAGED_UNARY_OPERATORS = new Set(['neg', 'not', 'clz', 'ctz', 'popcnt', '
 
 function managedUnaryOperator(mnemonic) {
   const text = typeof mnemonic === 'string' ? mnemonic.trim().toLowerCase() : '';
-  if (text === 'neg' || text === 'not') return text;
+  if (MANAGED_UNARY_OPERATORS.has(text)) return text;
   const wasm = /^(?:i32|i64)\.(clz|ctz|popcnt)$/.exec(text);
-  return wasm?.[1] || null;
+  if (wasm) return wasm[1];
+  if (text === 'i32.wrap_i64' || /^conv\.i[124]$/.test(text) || /^int-to-(?:byte|char|short)$/.test(text) || /^l2i|i2[bcs]$/.test(text)) return 'trunc';
+  if (text === 'i64.extend_i32_s' || text === 'conv.i8' || text === 'i2l' || text === 'int-to-long') return 'sext';
+  if (text === 'i64.extend_i32_u' || /^conv\.u[1248]$/.test(text)) return 'zext';
+  return null;
+}
+
+const MANAGED_BINARY_MNEMONIC_RE = /^(?:[ilfd]|i32\.|i64\.|f32\.|f64\.)?(?:r?add|r?sub|mul|div|rem|and|or|xor|shl|shr|ushr|shr_s|shr_u|div_s|div_u|rem_s|rem_u)(?:$|[^a-z0-9])/;
+
+function managedMnemonicIsBinary(mnemonic) {
+  const text = typeof mnemonic === 'string' ? mnemonic.trim().toLowerCase() : '';
+  if (!text) return false;
+  if (text.includes('store') || text.includes('load')) return false;
+  return MANAGED_BINARY_MNEMONIC_RE.test(text);
 }
 
 const MANAGED_COMPARE_MNEMONIC_TOKENS = new Set(['cmp', 'cmpl', 'cmpg', 'eqz', 'ceq', 'clt', 'cgt', 'eq', 'ne', 'lt', 'gt', 'le', 'ge']);
@@ -127,6 +140,20 @@ function managedDivisionRemainderOperatorForNode(node, frontendId, mnemonic) {
     return canonical;
   }
   return null;
+}
+
+function managedBinaryOperator(frontendId, mnemonic) {
+  const divRem = managedDivisionRemainderOperator(frontendId, mnemonic);
+  if (divRem) return divRem;
+  const shift = managedRightShiftOperator(frontendId, mnemonic);
+  if (shift) return shift;
+  const text = typeof mnemonic === 'string' ? mnemonic.trim().toLowerCase() : '';
+  if (!text) return null;
+  const m = /^(?:[ilfd]|i32\.|i64\.|f32\.|f64\.)?(r?add|r?sub|mul|and|or|xor|shl)(?:$|[^a-z0-9])/.exec(text);
+  if (!m) return null;
+  if (m[1] === 'radd') return 'add';
+  if (m[1] === 'rsub') return 'sub';
+  return m[1];
 }
 
 const MANAGED_COMPARE_OPERATORS = new Map([
@@ -418,6 +445,32 @@ export function lowerVMEffectsToSemanticIr(vmEffectFunction, options = {}) {
       const numConsumed = (b.consumedValues || []).length;
       for (let ci = numConsumed - 1; ci >= 0; ci--) {
         const cv = b.consumedValues[ci];
+        if (cv && cv.constant != null) {
+          nodeCounter++;
+          const constNodeId = `node_${nodeCounter}`;
+          let cvType = resolveVMValueType(cv.type, cv.bits);
+          let cvMeta = { constant: String(cv.constant) };
+          if (cvType == null) {
+            cvType = UNRESOLVED_MACHINE_TYPE;
+            cvMeta = { ...cvMeta, reason: 'machine-type-unresolved' };
+            bundleFabricated = true;
+            fabricatedValueType = true;
+          }
+          const constVal = makeValue(cvType, nodeOrigin, constNodeId, cvMeta);
+          const constNode = createSemanticNode({
+            id: constNodeId,
+            blockId: blkId,
+            kind: 'const',
+            inputs: [],
+            outputs: [constVal.id],
+            origin: nodeOrigin,
+            sourceEffectIds: [b.operationId],
+          });
+          allNodes.push(constNode);
+          currentBlockNodeIds.push(constNode.id);
+          consumedInputs.unshift(constVal.id);
+          continue;
+        }
         if (evalStack.length > 0) {
           consumedInputs.unshift(evalStack.pop());
         } else {
@@ -526,7 +579,7 @@ export function lowerVMEffectsToSemanticIr(vmEffectFunction, options = {}) {
         }
       } else if (b.opcode != null || b.mnemonic) {
         const mn = (b.mnemonic || '').toLowerCase();
-        if (mn.includes('add') || mn.includes('sub') || mn.includes('mul') || mn.includes('div') || mn.includes('and') || mn.includes('or') || mn.includes('xor') || mn.includes('shl') || mn.includes('shr') || mn.includes('rem')) {
+        if (managedMnemonicIsBinary(mn)) {
           nodeKind = 'binary';
         } else if (managedMnemonicIsCompare(mn)) {
           nodeKind = 'compare';
@@ -544,9 +597,12 @@ export function lowerVMEffectsToSemanticIr(vmEffectFunction, options = {}) {
       }
 
       const completeness = b.completeness === 'exact' ? 'complete' : b.completeness === 'unknown' ? 'unknown' : 'partial';
+      const mnLower = (b.mnemonic || '').toLowerCase();
       const nodeInputs = nodeKind === 'select' && allInputs.length === 3
         ? [allInputs[2], allInputs[0], allInputs[1]]
-        : allInputs;
+        : (nodeKind === 'binary' && mnLower.startsWith('rsub-') && allInputs.length === 2
+          ? [allInputs[1], allInputs[0]]
+          : allInputs);
       const nodePayload = {
         id: mainNodeId,
         blockId: blkId,
@@ -611,6 +667,16 @@ export function lowerVMEffectsToSemanticIr(vmEffectFunction, options = {}) {
           endian: 'little',
           alignment: 1,
         });
+      }
+
+      if (nodeKind === 'binary') {
+        const binaryOp = managedBinaryOperator(frontendId, b.mnemonic);
+        if (binaryOp) {
+          nodePayload.operator = binaryOp;
+        } else if (nodePayload.completeness === 'complete') {
+          nodePayload.completeness = 'partial';
+          nodePayload.unknown = { reason: 'managed-binary-operator-unresolved', categories: ['other'] };
+        }
       }
 
       if (b.mnemonic) {

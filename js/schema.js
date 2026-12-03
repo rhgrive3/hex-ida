@@ -18,11 +18,14 @@ function addSubImm(w) {
 
 function moveWide(w) {
   if (!W.isMoveWide(w)) return null;
+  const is64 = ((w >>> 31) & 1) === 1;
   const opc = (w >>> 29) & 3;
   const shift = ((w >>> 21) & 3) * 16;
+  if (!is64 && shift >= 32) return null;
   const imm16 = (w >>> 5) & 0xffff;
-  if (opc === 2) return { d: rd(w), kind: 'movz', value: BigInt(imm16) << BigInt(shift) };
-  if (opc === 3) return { d: rd(w), kind: 'movk', imm16, shift };
+  if (opc === 0) return { d: rd(w), kind: 'movn', is64, value: BigInt.asUintN(is64 ? 64 : 32, ~(BigInt(imm16) << BigInt(shift))) };
+  if (opc === 2) return { d: rd(w), kind: 'movz', is64, value: BigInt(imm16) << BigInt(shift) };
+  if (opc === 3) return { d: rd(w), kind: 'movk', is64, imm16, shift };
   return null;
 }
 
@@ -64,6 +67,7 @@ export function normalizeSchemaRecoveryLimit(value) {
 }
 
 function writesRegister(w, reg) {
+  if (W.isCallImm(w) || W.isIndirectCall(w)) return reg <= 18;
   const kind = W.classifyWord ? W.classifyWord(w) : null;
   // Stores, branches, compares, calls and returns do not write Rd as a normal
   // destination. Everything else that decodes with Rd==reg conservatively
@@ -76,7 +80,6 @@ function writesRegister(w, reg) {
   const mem = W.memoryAccess(w);
   if (mem?.load && (mem.reg === reg || (mem.pair && mem.reg2 === reg))) return true;
   if (mem && !mem.load) return false;
-  if (W.isCallImm(w) || W.isIndirectCall(w)) return reg <= 18;
   if (W.compareImmediate(w) != null) return false;
   return rd(w) === reg;
 }
@@ -107,10 +110,11 @@ export function decodeSchema(words, base) {
       konst[mem.reg2] = 0n;
     }
     if (mw) {
-      if (mw.kind === 'movz') { konst[mw.d] = mw.value; known[mw.d] = 1; }
+      if (mw.kind === 'movz' || mw.kind === 'movn') { konst[mw.d] = mw.value; known[mw.d] = 1; }
       else if (known[mw.d]) {
         const lane = 0xffffn << BigInt(mw.shift);
-        konst[mw.d] = (konst[mw.d] & ~lane) | (BigInt(mw.imm16) << BigInt(mw.shift));
+        const updated = (konst[mw.d] & ~lane) | (BigInt(mw.imm16) << BigInt(mw.shift));
+        konst[mw.d] = mw.is64 ? updated : BigInt.asUintN(32, updated);
       }
       if (mw.d === 0) lastCall = -1;
       continue;

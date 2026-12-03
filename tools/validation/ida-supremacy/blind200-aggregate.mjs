@@ -210,7 +210,16 @@ export function computeFleissKappa(ratingsPerSubject) {
   // Keep subjects that share the modal rating count k >= 2
   const valid = ratingsPerSubject.filter((arr) => Array.isArray(arr) && arr.length >= 2);
   if (valid.length === 0) return null;
-  const k = valid[0].length;
+  const freqByK = new Map();
+  for (const arr of valid) freqByK.set(arr.length, (freqByK.get(arr.length) || 0) + 1);
+  let k = 0;
+  let bestFreq = -1;
+  for (const [len, freq] of freqByK.entries()) {
+    if (freq > bestFreq || (freq === bestFreq && len > k)) {
+      bestFreq = freq;
+      k = len;
+    }
+  }
   const uniform = valid.filter((arr) => arr.length === k);
   const N = uniform.length;
   if (N === 0 || k < 2) return null;
@@ -930,6 +939,9 @@ function main() {
       `Win+Tie=${t.hexWinPlusTieCount}/${t.judgedPairs} (${(t.hexWinPlusTieRate * 100).toFixed(1)}%) | ` +
       `Gate=${t.gatePass ? 'PASS' : 'FAIL'}`
     );
+  }
+  if (opts.strict && !summary.totals.gatePass) {
+    process.exitCode = 1;
   }
 }
 

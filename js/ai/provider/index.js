@@ -69,7 +69,16 @@ export class AIProvider {
     // public name; the owned state field is namespaced.
     this.providerCapabilities = { ...SAFE_PROVIDER_CAPABILITIES, ...(capabilities || {}) };
   }
-  getCapabilities() { return { ...this.providerCapabilities }; }
+  getCapabilities() {
+    return typeof this.configured === 'boolean'
+      ? { ...this.providerCapabilities, configured: this.configured }
+      : { ...this.providerCapabilities };
+  }
+  status() {
+    return this.configured === false
+      ? { ready: false, configured: false, reason: 'not-configured' }
+      : { ready: true, ...(typeof this.configured === 'boolean' ? { configured: this.configured } : {}) };
+  }
   turnTimeoutMs(mode) { return mode === 'agent' ? 120000 : 30000; }
   async prepareCapabilities() { return this.getCapabilities(); }
   async nextTurn() { throw new AIError('provider_error', 'AIProvider.nextTurn is not implemented.'); }

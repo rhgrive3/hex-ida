@@ -382,7 +382,11 @@ function foldInstruction(inst) {
   if (inst.op === V1_OP.UN && args.length === 1 && args[0] != null) {
     if (inst.sub === 'neg') return uint(-args[0], bits);
     if (inst.sub === 'not') return uint(~args[0], bits);
-    if (inst.sub === 'is-zero') return args[0] === 0n ? 1n : 0n;
+    if (inst.sub === 'is-zero') {
+      const argBits = Number(inst.args?.[0]?.value?.bits ?? bits);
+      const w = Number.isSafeInteger(argBits) && argBits > 0 ? argBits : bits;
+      return uint(args[0], w) === 0n ? 1n : 0n;
+    }
     if (inst.sub === 'sext') {
       const sourceBits = Number(inst.extra?.sourceBits ?? inst.args?.[0]?.value?.bits ?? bits);
       if (!Number.isSafeInteger(sourceBits) || sourceBits < 1 || sourceBits > bits) return null;
@@ -413,7 +417,13 @@ function foldInstruction(inst) {
       return uint(sint(a, bits) >> shift, bits);
     }
     if (inst.sub === 'ror') return ror(a, b, bits);
-    if (inst.sub === 'eq') return a === b ? 1n : 0n;
+    if (inst.sub === 'eq') {
+      const aBits = Number(inst.args?.[0]?.value?.bits ?? inst.args?.[1]?.value?.bits ?? bits);
+      const bBits = Number(inst.args?.[1]?.value?.bits ?? inst.args?.[0]?.value?.bits ?? bits);
+      const wA = Number.isSafeInteger(aBits) && aBits > 0 ? aBits : bits;
+      const wB = Number.isSafeInteger(bBits) && bBits > 0 ? bBits : bits;
+      return uint(a, wA) === uint(b, wB) ? 1n : 0n;
+    }
   }
   if (inst.op === V1_OP.BFX && args.length >= 1 && args[0] != null) {
     const lsb = Number(inst.extra?.lsb);

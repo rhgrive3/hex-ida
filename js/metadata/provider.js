@@ -117,6 +117,10 @@ function arrayField(value, code) {
 
 function optionalSizeBytes(value) {
   if (value == null) return null;
+  if (typeof value === 'bigint') {
+    if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) fail('metadata-record-invalid-size');
+    return Number(value);
+  }
   if (typeof value !== 'number' && typeof value !== 'string') fail('metadata-record-invalid-size');
   if (typeof value === 'string' && !value.trim()) fail('metadata-record-invalid-size');
   const size = Number(value);

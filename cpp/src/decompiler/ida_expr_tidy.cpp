@@ -1475,8 +1475,12 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
               if (fs.p[p] != '%') continue;
               if (fs.p[p + 1u] == '%') { ++p; continue; }
               uint32_t q = p + 1u;
+              uint32_t star_cnt = 0u;
               while (q < fs.n && (fs.p[q] == '-' || fs.p[q] == '+' || fs.p[q] == ' ' || fs.p[q] == '#' ||
-                                  fs.p[q] == '0' || is_digit(fs.p[q]) || fs.p[q] == '.' || fs.p[q] == '*')) ++q;
+                                  fs.p[q] == '0' || is_digit(fs.p[q]) || fs.p[q] == '.' || fs.p[q] == '*')) {
+                if (fs.p[q] == '*') ++star_cnt;
+                ++q;
+              }
               bool long_mod = false;
               while (q < fs.n && (fs.p[q] == 'l' || fs.p[q] == 'h' || fs.p[q] == 'j' || fs.p[q] == 'z' ||
                                   fs.p[q] == 't' || fs.p[q] == 'q' || fs.p[q] == 'L')) {
@@ -1490,7 +1494,12 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
                                    sp == 'g' || sp == 'G' || sp == 'a' || sp == 'A' ||
                                    sp == 's' || sp == 'p' || sp == 'n';
                 if (is_valid_sp) {
-                  fmt_is_32[fmt_spec_cnt++] = (!long_mod && is_int_sp) ? 1u : 0u;
+                  for (uint32_t sc = 0u; sc < star_cnt && fmt_spec_cnt < 32u; ++sc) {
+                    fmt_is_32[fmt_spec_cnt++] = 1u;
+                  }
+                  if (fmt_spec_cnt < 32u) {
+                    fmt_is_32[fmt_spec_cnt++] = (!long_mod && is_int_sp) ? 1u : 0u;
+                  }
                   p = q;
                 }
               }

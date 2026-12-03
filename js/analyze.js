@@ -262,13 +262,18 @@ export async function analyzeFunction(backend, region, startRow, endRow, symbols
 
   const prefetched = new Map();
   const PREFETCH_WINDOW = 4;
+  const startPrefetch = (chunkIdx) => {
+    const p = backend.fetchChunk(region.id, chunkIdx, true, { signal });
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+    return p;
+  };
   for (let pIdx = first; pIdx <= Math.min(last, first + PREFETCH_WINDOW - 1); pIdx++) {
-    prefetched.set(pIdx, backend.fetchChunk(region.id, pIdx, true, { signal }));
+    prefetched.set(pIdx, startPrefetch(pIdx));
   }
   for (let c = first; c <= last; c++) {
     throwIfAborted(signal);
     const nextPrefetch = c + PREFETCH_WINDOW;
-    if (nextPrefetch <= last) prefetched.set(nextPrefetch, backend.fetchChunk(region.id, nextPrefetch, true, { signal }));
+    if (nextPrefetch <= last) prefetched.set(nextPrefetch, startPrefetch(nextPrefetch));
     const req = prefetched.get(c) ?? backend.fetchChunk(region.id, c, true, { signal });
     prefetched.delete(c);
     const entry = await awaitAbortable(req, signal);

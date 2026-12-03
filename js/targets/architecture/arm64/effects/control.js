@@ -302,7 +302,13 @@ function liftArm64ControlEffectsCore(instruction, options = {}) {
     return ctx.finish({
       controlEffect: { kind: 'indirect', target },
       possibleFaults: indirectTargetFaults(ops[0]),
-      metadata: { family: 'control', operation: 'br', indirect: true },
+      completeness: 'partial',
+      unknownEffects: {
+        categories: ['control'],
+        reason: 'arm64-indirect-target-unresolved',
+        preservation: 'not-assumed',
+      },
+      metadata: { family: 'control', operation: 'br', indirect: true, failClosed: true },
     });
   }
 

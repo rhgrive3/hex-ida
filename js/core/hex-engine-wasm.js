@@ -232,8 +232,8 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
   }
 
   const gen = initGeneration;
-  let streamFailed = false;
   initPromise = (async () => {
+    let streamFailed = false;
     try {
       const resp = await fetch(url);
       if (!resp || !resp.ok) throw new Error(`HTTP ${resp ? resp.status : 'error'}`);
@@ -249,21 +249,20 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
       return cachedExports;
     } catch {
       streamFailed = true;
-      return null;
-    } finally {
-      if (gen === initGeneration) {
-        initPromise = null;
-      }
     }
-  })();
+    if (gen !== initGeneration) return null;
+    if (streamFailed) {
+      initPromise = null;
+      return initHexEngineWasmAsync(opts);
+    }
+    return cachedExports;
+  })().finally(() => {
+    if (gen === initGeneration) {
+      initPromise = null;
+    }
+  });
 
-  const streamed = await initPromise;
-  if (streamed) return streamed;
-  if (gen !== initGeneration) return null;
-  if (streamFailed) {
-    return initHexEngineWasmAsync(opts);
-  }
-  return cachedExports;
+  return initPromise;
 }
 
 export function invalidateHexEngineInstanceOnTrap() {
