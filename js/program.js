@@ -671,6 +671,46 @@ export class ProgramIndex {
 
     return completeness(Array.from(seen.values()), sourceCapped, 'indirect-calls', queryLimited, this.queryIncompleteReason);
   }
+  allCallersOf(target, limit = 200, options = {}) {
+    limit = queryLimit(limit, 200);
+    const direct = this.callersOf(target, limit);
+    const indirect = this.indirectCallersOf(target, limit, options);
+    const seen = new Map();
+    let queryLimited = Boolean(direct.queryLimited || indirect.queryLimited);
+    for (let i = 0; i < direct.length; i++) {
+      const row = direct[i];
+      const key = row.addr != null ? row.addr.toString() : 's' + String(row.site);
+      seen.set(key, {
+        ...row,
+        edgeKind: row.edgeKind || 'direct',
+        edgeKinds: [row.edgeKind || 'direct'],
+        candidate: false,
+      });
+    }
+    for (let i = 0; i < indirect.length; i++) {
+      const row = indirect[i];
+      const key = row.addr != null ? row.addr.toString() : 's' + String(row.site);
+      const existing = seen.get(key);
+      if (existing) {
+        existing.count += row.count || 1;
+        const kinds = Array.isArray(row.edgeKinds) ? row.edgeKinds : (row.edgeKind ? [row.edgeKind] : []);
+        for (const ek of kinds) {
+          if (ek && !existing.edgeKinds.includes(ek)) existing.edgeKinds.push(ek);
+        }
+        continue;
+      }
+      if (seen.size >= limit) {
+        queryLimited = true;
+        continue;
+      }
+      seen.set(key, {
+        ...row,
+        edgeKinds: Array.isArray(row.edgeKinds) ? row.edgeKinds.slice() : (row.edgeKind ? [row.edgeKind] : []),
+      });
+    }
+    const sourceCapped = Boolean(direct.capped || indirect.capped);
+    return completeness(Array.from(seen.values()), sourceCapped, 'all-calls', queryLimited, this.queryIncompleteReason);
+  }
   calleesOf(start, end, limit = 200) {
     limit = queryLimit(limit, 200);
     const out = new Map(); let i = lowerBoundDirect(this.callFrom, start), queryLimited = false;
