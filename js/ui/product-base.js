@@ -42,6 +42,7 @@ import { LRU } from '../lru.js';
 import { invalidateAnalysisCacheAt, clearAnalysisCache } from '../analyze.js';
 import { createLivePropagationController } from '../analysis/live-propagation.js';
 import { resolveUserFunctionPrototype } from '../analysis/query/app-adapter.js';
+import { applyWasmUserOverlay, hasOverlayWork } from '../decompiler/wasm-user-overlay.js';
 import { askAiMenuItem, functionAiItems } from '../ai/interaction/contextual.js';
 import { productDescriptor } from '../platform/product-descriptor.js';
 import * as explorerIndex from './explorer-index.js';
@@ -3843,7 +3844,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       if (app.analysisQueries) {
         const snapshot = await app.analysisQueries.snapshot({ signal: localSignal });
         if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
-        const res = await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal });
+        let res = await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal });
+        if (res?.value && hasOverlayWork({ notes: app.notes })) {
+          const overlaid = applyWasmUserOverlay(res.value, { addr, notes: app.notes });
+          if (overlaid && overlaid !== res.value) {
+            res = { ...res, value: overlaid };
+          }
+        }
         if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
         if (res.completeness === 'unsupported' || !res.value) {
           const reason = res?.status?.reason || '';
