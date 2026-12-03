@@ -2803,7 +2803,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
 
       // Integer unary & bitop constant folding
       if (((ins.op >= OP_NEG && ins.op <= OP_ZEXT) ||
-           ins.op == OP_CLZ || ins.op == OP_RBIT ||
+           (ins.op == OP_CLZ && ins.subop != BITOP_CLS) || ins.op == OP_RBIT ||
            (ins.op == OP_REV && ins.subop == BITOP_REV)) &&
           ins.src0 < ni) {
         const IrInst& s0 = fn.insts[ins.src0];

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { ProgramIndex } from '../js/program.js';
+import { ProgramIndex, EDGE_KINDS, PROVEN_EDGE_KINDS, CANDIDATE_EDGE_KINDS } from '../js/program.js';
 
 function mockSymbols(starts) {
   return {
@@ -16,7 +16,7 @@ function mockSymbols(starts) {
   };
 }
 
-// 1. allCallersOf merges direct BL/B calls + ADRP+ADD address-taken refs (excluding self)
+// 1. callersOf defaults to proven only; explicit include returns candidate address-taken in deterministic order
 {
   const prog = new ProgramIndex({
     vmAddr: 0x1000n,
@@ -32,34 +32,47 @@ function mockSymbols(starts) {
   const direct = prog.callersOf(0x1200n);
   assert.equal(direct.length, 1);
   assert.equal(direct[0].addr, 0x1100n);
+  assert.equal(direct[0].kind, 'direct');
   assert.equal(direct[0].edgeKind, 'direct');
+  assert.equal(direct[0].confidence, 'proven');
+  assert.equal(direct[0].evidence.site, 0x1104n);
+  assert.equal(direct[0].evidence.insnAddr, 0x1104n);
 
-  const indirect = prog.indirectCallersOf(0x1200n);
+  // Deprecated indirectCallersOf returns proven indirect-resolved only by default
+  const indirectProven = prog.indirectCallersOf(0x1200n);
+  assert.equal(indirectProven.length, 0);
+  assert.equal(indirectProven.complete, true);
+  assert.equal(prog.deprecatedApiUsage.indirectCallersOf, 1);
+
+  // Explicit include returns candidate address-taken edges in deterministic ascending address order
+  const indirect = prog.callersOf(0x1200n, { include: CANDIDATE_EDGE_KINDS });
   assert.deepEqual(
-    indirect.map((x) => ({ addr: x.addr, edgeKind: x.edgeKind })),
+    indirect.map((x) => ({ addr: x.addr, kind: x.kind, confidence: x.confidence })),
     [
-      { addr: 0x1300n, edgeKind: 'address-taken' },
-      { addr: 0x1100n, edgeKind: 'address-taken' },
+      { addr: 0x1100n, kind: 'address-taken', confidence: 'candidate' },
+      { addr: 0x1300n, kind: 'address-taken', confidence: 'candidate' },
     ],
   );
   assert.equal(indirect.complete, true);
 
-  // allCallersOf deduplicates 0x1100n (direct + address-taken) and includes 0x1300n (address-taken only)
-  const all = prog.allCallersOf(0x1200n);
+  // Deprecated allCallersOf returns proven edges only by default
+  const allProven = prog.allCallersOf(0x1200n);
   assert.deepEqual(
-    all.map((x) => ({ addr: x.addr, edgeKind: x.edgeKind, edgeKinds: x.edgeKinds, count: x.count })),
+    allProven.map((x) => ({ addr: x.addr, kind: x.kind, confidence: x.confidence, count: x.count })),
     [
-      { addr: 0x1100n, edgeKind: 'direct', edgeKinds: ['direct', 'address-taken'], count: 2 },
-      { addr: 0x1300n, edgeKind: 'address-taken', edgeKinds: ['address-taken'], count: 1 },
+      { addr: 0x1100n, kind: 'direct', confidence: 'proven', count: 1 },
     ],
   );
-  assert.equal(all.complete, true);
+  assert.equal(allProven.complete, true);
+  assert.equal(prog.deprecatedApiUsage.allCallersOf, 1);
 
-  // Accepts numeric target too
-  assert.equal(prog.allCallersOf(0x1200).length, 2);
+  // Explicit include of ALL returns proven + candidate edges deterministically
+  const allWithCand = prog.callersOf(0x1200n, { include: EDGE_KINDS.ALL });
+  assert.equal(allWithCand.length, 3);
+  assert.equal(prog.callersOf(0x1200, { include: EDGE_KINDS.ALL }).length, 3);
 
   // Respects limit and sets queryLimited
-  const limited = prog.allCallersOf(0x1200n, 1);
+  const limited = prog.callersOf(0x1200n, { limit: 1, include: EDGE_KINDS.ALL });
   assert.equal(limited.length, 1);
   assert.equal(limited.queryLimited, true);
   assert.equal(limited.complete, false);
@@ -77,15 +90,15 @@ function mockSymbols(starts) {
     kinds: new Uint8Array(256),
   }, mockSymbols([0x1100n, 0x1200n, 0x1300n]));
 
-  const res = prog.indirectCallersOf(0x1200n);
+  const res = prog.callersOf(0x1200n, { include: ['address-taken'] });
   assert.equal(res.length, 1);
-  assert.equal(res.complete, false, 'indirectCallersOf must report incomplete when refsCapped is true');
+  assert.equal(res.complete, false, 'callersOf with candidate include must report incomplete when refsCapped is true');
 
-  const all = prog.allCallersOf(0x1200n);
+  const all = prog.allCallersOf(0x1200n, 200, { include: ['direct', 'address-taken'] });
   assert.equal(all.length, 1);
   assert.equal(all.complete, false, 'allCallersOf must report incomplete when refsCapped is true');
+  assert.deepEqual(PROVEN_EDGE_KINDS, ['direct', 'indirect-resolved', 'tail']);
 }
-
 
 // 3. callCountOf O(log N) edge cases: 0, 1, high-fanout duplicates, boundary targets, numeric input
 {

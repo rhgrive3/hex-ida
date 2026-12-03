@@ -1,3 +1,4 @@
+import { WorkBudget } from '../../platform/work-budget.js';
 // Explicit interactive recovery planning. This module does not recover,
 // publish, prove ownership, read binary bytes or call an external model.
 import { analyzeFunctionSymbol } from './object-evidence.js';
@@ -236,37 +237,42 @@ export function createCxxQueryPlanner({symbols,classEvidence,isExecutable=()=>fa
 // owner. Keeping its canonical fields intact also keeps the captured local
 // baseline intact; more recovery is not counted as remote reranking gain.
 export async function recoverCxxQueryStages({enabled=false,query,primary,captureBaseline,owners,extend,
-  maxElapsedMs=15000,now=()=>performance.now(),isCurrent=()=>true}={}) {
+  maxElapsedMs=15000,now=null,budget=null,isCurrent=()=>true}={}) {
   if(!enabled)return {status:'disabled',attempted:[],elapsedMs:0};
   if(![primary,captureBaseline,owners,extend,isCurrent].every(value=>typeof value==='function')
     ||!Number.isFinite(maxElapsedMs)||maxElapsedMs<=0||maxElapsedMs>120000)throw new Error('bound interactive C++ stages required');
-  const start=now(),initial=await primary();
+  const clock=typeof now==='function'?now:()=>0;
+  const workBudget=budget instanceof WorkBudget?budget:null;
+  const start=clock(),initial=await primary();
   if(isCurrent()!==true)throw new Error('C++ staged recovery binding changed');
   const baseline=await captureBaseline();
   if(isCurrent()!==true)throw new Error('C++ staged recovery binding changed');
   const priorOwners=new Set(owners()),tokens=new Set(cxxRecoveryTokens(query));
   const represented=[...priorOwners].some(owner=>cxxRecoveryTokens(owner.split('::').at(-1)).some(token=>tokens.has(token)));
-  const remaining=maxElapsedMs-(now()-start);
+  const remaining=maxElapsedMs-(clock()-start);
+  const budgetExhausted=Boolean(workBudget?.exhausted)||remaining<=0;
   const reason=['confirmed','likely'].includes(baseline?.verdict)?'strong-local-result'
-    :represented?'requested-object-already-represented':remaining<=0?'recovery-budget-exhausted':null;
+    :represented?'requested-object-already-represented':budgetExhausted?'recovery-budget-exhausted':null;
   const extra=reason?null:await extend(priorOwners,remaining);
   if(isCurrent()!==true)throw new Error('C++ staged recovery binding changed');
   return {status:extra?.status??initial.status,attempted:[...(initial.attempted??[]),...(extra?.attempted??[])],
-    elapsedMs:now()-start,initial,extra,baseline,extensionReason:reason??'missing-requested-object'};
+    elapsedMs:clock()-start,initial,extra,baseline,extensionReason:reason??'missing-requested-object'};
 }
 
 // Reuses the existing scoped Fast decompiler. Callers supply the bound query
 // owner; no model or evidence is forged here. Default is off, even with a plan.
 export async function recoverCxxQueryMembers({enabled=false,plan=[],snapshot,decompile,signal,
-  maxFunctions=8,maxElapsedMs=15000,now=()=>performance.now(),onProgress=()=>{}}={}) {
+  maxFunctions=8,maxElapsedMs=15000,now=null,budget=null,onProgress=()=>{}}={}) {
   if(!enabled)return {status:'disabled',attempted:[],elapsedMs:0};
   if(!snapshot||typeof decompile!=='function')throw new Error('bound C++ recovery query required');
   if(!Number.isSafeInteger(maxFunctions)||maxFunctions<1||maxFunctions>32
     ||!Number.isFinite(maxElapsedMs)||maxElapsedMs<=0||maxElapsedMs>120000)throw new Error('invalid C++ recovery budget');
-  const started=now(),attempted=[],seen=new Set();let status='complete';
+  const clock=typeof now==='function'?now:()=>0;
+  const workBudget=budget instanceof WorkBudget?budget:null;
+  const started=clock(),attempted=[],seen=new Set();let status='complete';
   for(const entry of plan) {
     if(signal?.aborted)throw signal.reason instanceof Error?signal.reason:new DOMException('Aborted','AbortError');
-    if(attempted.length>=maxFunctions||now()-started>=maxElapsedMs){status='budget-exhausted';break;}
+    if(attempted.length>=maxFunctions||clock()-started>=maxElapsedMs||(workBudget&&!workBudget.trySpend(1))){status='budget-exhausted';break;}
     const key=String(entry.address);if(seen.has(key))continue;seen.add(key);
     // The scoped owner must enforce snapshot binding, cancellation and the
     // ordinary decompiler budgets. A stale snapshot is not a recoverable miss.
@@ -277,8 +283,8 @@ export async function recoverCxxQueryMembers({enabled=false,plan=[],snapshot,dec
     });
     onProgress({phase:'cxx-query-recovery',done:attempted.length,all:Math.min(plan.length,maxFunctions)});
   }
-  if(now()-started>=maxElapsedMs)status='budget-exhausted';
-  return {status,attempted,elapsedMs:now()-started};
+  if(clock()-started>=maxElapsedMs||workBudget?.exhausted)status='budget-exhausted';
+  return {status,attempted,elapsedMs:clock()-started};
 }
 
 export function cxxRecoveryMadeProgress(result) {

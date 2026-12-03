@@ -287,6 +287,26 @@
       "path": "tests/wave2-pinpoint-narrate-queue.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wo3-evidence-graph.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wo3-holdout-eval.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wo3-stage-b-contracts.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wo3-stage-c.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }

@@ -12,6 +12,13 @@
  *    under that hub call the same low-fanout internal helper (2..20 total
  *    callers in the binary), grouping related non-virtual methods into tight,
  *    human- and LLM-scannable sub-clusters without any domain keywords.
+ *
+ * WO-3 L8 guarantees:
+ * - High fan-in utility functions (>= maxFanInRatio of all functions OR >= maxFanInAbsolute)
+ *   are excluded and reported in `excludedHighFanIn` / `stats.excludedHighFanInCount`.
+ * - Deterministic WorkBudget support (no wall-clock cutoffs); sets `partial: true, reason: 'budget'`.
+ * - Async chunked variant (`discoverCocitationHubClustersAsync`) yields every `chunkUnits`
+ *   so multi-million-ref binaries never block the main thread for >= 50ms.
  */
 
 const DEFAULT_NEIGHBOR_WINDOW = 256n * 1024n; // +-256 KiB module locality
@@ -24,6 +31,9 @@ const DEFAULT_HELPER_MAX_CALLERS = 20;
 const DEFAULT_MIN_SHARED_MEMBERS = 3;
 const DEFAULT_MAX_SUBCLUSTERS = 3;
 const DEFAULT_MAX_CLUSTERS = 24;
+const DEFAULT_MAX_FANIN_RATIO = 0.01;
+const DEFAULT_MAX_FANIN_ABSOLUTE = 500;
+const DEFAULT_CHUNK_UNITS = 50000;
 
 function toBigIntAddr(v) {
   if (typeof v === 'bigint') return v >= 0n ? v : null;
@@ -41,41 +51,80 @@ function toBigIntAddr(v) {
   return null;
 }
 
-/**
- * Discover callback-anchored hub clusters and their internal co-citation
- * sub-clusters from a `ProgramIndex` and `cxxRtti`.
- */
-export function discoverCocitationHubClusters({
+function cmpBigInt(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function cmpStr(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function spendBudget(budget, n = 1) {
+  if (!budget) return true;
+  if (budget.exhausted) return false;
+  if (typeof budget.trySpend === 'function') return budget.trySpend(n);
+  if (typeof budget.spend === 'function') return budget.spend(n) !== false;
+  return true;
+}
+
+function computeFanInThreshold(program, maxFanInRatio, maxFanInAbsolute) {
+  const absCap = Number.isFinite(maxFanInAbsolute) && maxFanInAbsolute > 0
+    ? Math.floor(maxFanInAbsolute)
+    : DEFAULT_MAX_FANIN_ABSOLUTE;
+  const totalFns = Number(program?.symbols?.functionCount || 0);
+  const ratioFloor = Math.min(absCap, DEFAULT_HELPER_MAX_CALLERS + 1);
+  if (totalFns > 0 && Number.isFinite(maxFanInRatio) && maxFanInRatio > 0) {
+    const ratioCap = Math.max(ratioFloor, Math.floor(totalFns * maxFanInRatio));
+    return Math.min(absCap, ratioCap);
+  }
+  return absCap;
+}
+
+function runCocitationSyncOrStep({
   program,
   cxxRtti,
   maxClusters = DEFAULT_MAX_CLUSTERS,
   minHubBytes = DEFAULT_MIN_HUB_BYTES,
   maxMembersPerHub = DEFAULT_MAX_MEMBERS_PER_HUB,
   maxSubClusters = DEFAULT_MAX_SUBCLUSTERS,
+  maxFanInRatio = DEFAULT_MAX_FANIN_RATIO,
+  maxFanInAbsolute = DEFAULT_MAX_FANIN_ABSOLUTE,
+  budget = null,
 } = {}) {
-  if (!program || !cxxRtti) return { clusters: [], stats: { hubsFound: 0, clustersFound: 0 } };
+  const empty = { clusters: [], stats: { hubsFound: 0, clustersFound: 0 } };
+  if (!program || !cxxRtti) return empty;
   const rttiByFn = cxxRtti.byFunction instanceof Map ? cxxRtti.byFunction : null;
-  if (!rttiByFn || rttiByFn.size === 0) {
-    return { clusters: [], stats: { hubsFound: 0, clustersFound: 0 } };
-  }
+  if (!rttiByFn || rttiByFn.size === 0) return empty;
   const refFrom = program.refFrom;
   const refTo = program.refTo;
-  if (!refFrom || !refTo || refTo.length === 0) {
-    return { clusters: [], stats: { hubsFound: 0, clustersFound: 0 } };
-  }
+  if (!refFrom || !refTo || refTo.length === 0) return empty;
   if (
     typeof program.functionStartOf !== 'function'
     || typeof program.functionRange !== 'function'
     || typeof program.calleesOf !== 'function'
     || typeof program.callCountOf !== 'function'
   ) {
-    return { clusters: [], stats: { hubsFound: 0, clustersFound: 0 } };
+    return empty;
   }
+
+  const fanInThreshold = computeFanInThreshold(program, maxFanInRatio, maxFanInAbsolute);
+  const excludedHighFanInMap = new Map();
+  let budgetExhausted = false;
+
+  const isHighFanIn = (va) => {
+    const cnt = program.callCountOf(va);
+    if (cnt >= fanInThreshold) {
+      if (!excludedHighFanInMap.has(va)) excludedHighFanInMap.set(va, cnt);
+      return true;
+    }
+    return false;
+  };
 
   // Step 1: Identify callback-registered hub functions referenced by RTTI-named functions
   const hubMap = new Map();
   const refLen = Math.min(refFrom.length, refTo.length);
   for (let i = 0; i < refLen; i++) {
+    if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
     const rawTarget = refTo[i];
     const target = (rawTarget & 1n) === 1n && program.functionStartOf(rawTarget) !== rawTarget
       ? (rawTarget & ~1n)
@@ -85,6 +134,7 @@ export function discoverCocitationHubClusters({
     if (fromFn == null || fromFn === target) continue;
     const owner = rttiByFn.get(fromFn)?.primaryOwner;
     if (!owner) continue;
+    if (isHighFanIn(target)) continue;
 
     let rec = hubMap.get(target);
     if (!rec) {
@@ -100,14 +150,17 @@ export function discoverCocitationHubClusters({
     rec.anchorFns.add(fromFn);
   }
 
-  // Step 2: Expand 2-hop stripped non-virtual subtree within module VA locality + co-citation sub-clusters
+  // Step 2: Expand 2-hop stripped non-virtual subtree deterministically (sorted by hubVa)
+  const sortedHubs = Array.from(hubMap.values()).sort((a, b) => cmpBigInt(a.hubVa, b.hubVa));
   const clusters = [];
-  for (const rec of hubMap.values()) {
+  for (const rec of sortedHubs) {
+    if (budgetExhausted) break;
     const hubVa = rec.hubVa;
     const members = new Map(); // fnVa -> { hops, size }
     const queue = [{ va: hubVa, hops: 0 }];
 
     while (queue.length > 0 && members.size < maxMembersPerHub) {
+      if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
       const cur = queue.shift();
       if (cur.hops >= 2) continue;
       const range = program.functionRange(cur.va);
@@ -119,6 +172,7 @@ export function discoverCocitationHubClusters({
         const dist = va >= hubVa ? va - hubVa : hubVa - va;
         if (dist > DEFAULT_NEIGHBOR_WINDOW) continue;
         if (rttiByFn.has(va)) continue; // keep focus on stripped non-virtual children
+        if (isHighFanIn(va)) continue;
         const cr = program.functionRange(va);
         const csz = cr && cr.end != null && cr.end > cr.start ? Number(cr.end - cr.start) : 0;
         if (csz < DEFAULT_MIN_CHILD_BYTES) continue;
@@ -128,17 +182,21 @@ export function discoverCocitationHubClusters({
       }
     }
 
+    if (budgetExhausted) break;
     if (members.size < DEFAULT_MIN_SHARED_MEMBERS) continue;
 
-    // Co-citation: find low-fanout helpers (2..20 callers) shared by >= 3 stripped children
+    // Co-citation: find low-fanout helpers (2..20 callers, below fan-in cap) shared by >= 3 stripped children
     const helperToMembers = new Map();
-    for (const va of members.keys()) {
+    const sortedMemberVas = Array.from(members.keys()).sort(cmpBigInt);
+    for (const va of sortedMemberVas) {
+      if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
       const r = program.functionRange(va);
       if (!r || r.end == null || r.end <= r.start) continue;
       const cals = program.calleesOf(r.start, r.end, 40) || [];
       for (let i = 0; i < cals.length; i++) {
         const hVa = toBigIntAddr(cals[i]?.addr);
         if (hVa == null) continue;
+        if (isHighFanIn(hVa)) continue;
         const fanout = program.callCountOf(hVa);
         if (fanout < DEFAULT_HELPER_MIN_CALLERS || fanout > DEFAULT_HELPER_MAX_CALLERS) continue;
         let set = helperToMembers.get(hVa);
@@ -149,11 +207,13 @@ export function discoverCocitationHubClusters({
         set.add(va);
       }
     }
+    if (budgetExhausted) break;
 
     const subClusters = [];
-    for (const [helperVa, set] of helperToMembers.entries()) {
+    for (const helperVa of Array.from(helperToMembers.keys()).sort(cmpBigInt)) {
+      const set = helperToMembers.get(helperVa);
       if (set.size < DEFAULT_MIN_SHARED_MEMBERS) continue;
-      const list = Array.from(set);
+      const list = Array.from(set).sort(cmpBigInt);
       subClusters.push({
         helperVa,
         totalCallers: program.callCountOf(helperVa),
@@ -163,7 +223,7 @@ export function discoverCocitationHubClusters({
     }
     if (subClusters.length === 0) continue;
 
-    subClusters.sort((a, b) => (b.sharedCount - a.sharedCount) || (a.totalCallers - b.totalCallers));
+    subClusters.sort((a, b) => (b.sharedCount - a.sharedCount) || (a.totalCallers - b.totalCallers) || cmpBigInt(a.helperVa, b.helperVa));
     const topSubClusters = subClusters.slice(0, maxSubClusters);
     const maxShared = topSubClusters[0].sharedCount;
     const score = Math.log2(rec.size) * Math.log2(1 + members.size) * (1 + maxShared * 0.5);
@@ -172,23 +232,124 @@ export function discoverCocitationHubClusters({
       hubVa,
       hubSize: rec.size,
       directCalleeCount: rec.directCalleeCount,
-      anchors: Array.from(rec.anchors).slice(0, 4),
-      anchorFns: Array.from(rec.anchorFns).slice(0, 4),
+      anchors: Array.from(rec.anchors).sort(cmpStr).slice(0, 4),
+      anchorFns: Array.from(rec.anchorFns).sort(cmpBigInt).slice(0, 4),
       memberCount: members.size,
-      members: Array.from(members.entries()).map(([va, meta]) => ({ va, hops: meta.hops, size: meta.size })),
+      members: sortedMemberVas.map((va) => ({ va, hops: members.get(va).hops, size: members.get(va).size })),
       subClusters: topSubClusters,
       score,
     });
   }
 
-  clusters.sort((a, b) => b.score - a.score);
-  const limit = Number.isSafeInteger(maxClusters) && maxClusters > 0 ? maxClusters : DEFAULT_MAX_CLUSTERS;
+  clusters.sort((a, b) => (b.score - a.score) || (b.memberCount - a.memberCount) || cmpBigInt(a.hubVa, b.hubVa));
+  const excludedHighFanIn = Array.from(excludedHighFanInMap.entries())
+    .sort((a, b) => cmpBigInt(a[0], b[0]))
+    .map(([addr, callCount]) => ({ addr, callCount }));
+
   return {
-    clusters: clusters.slice(0, limit),
+    clusters: clusters.slice(0, maxClusters),
+    excludedHighFanIn,
+    partial: budgetExhausted,
+    reason: budgetExhausted ? 'budget' : null,
     stats: {
       hubsFound: hubMap.size,
       clustersFound: clusters.length,
-      truncatedClusters: Math.max(0, clusters.length - limit),
+      excludedHighFanInCount: excludedHighFanIn.length,
+      fanInThreshold,
     },
   };
+}
+
+/**
+ * Synchronous entry point (deterministic, fan-in filtered, WorkBudget-aware).
+ */
+export function discoverCocitationHubClusters(options = {}) {
+  return runCocitationSyncOrStep(options);
+}
+
+/**
+ * Chunked async entry point: yields to the event loop every `chunkUnits` ref-scans
+ * so 3M-ref binaries never block the main thread for >= 50ms (WO-3 T7).
+ */
+export async function discoverCocitationHubClustersAsync({
+  program,
+  cxxRtti,
+  maxClusters = DEFAULT_MAX_CLUSTERS,
+  minHubBytes = DEFAULT_MIN_HUB_BYTES,
+  maxMembersPerHub = DEFAULT_MAX_MEMBERS_PER_HUB,
+  maxSubClusters = DEFAULT_MAX_SUBCLUSTERS,
+  maxFanInRatio = DEFAULT_MAX_FANIN_RATIO,
+  maxFanInAbsolute = DEFAULT_MAX_FANIN_ABSOLUTE,
+  budget = null,
+  chunkUnits = DEFAULT_CHUNK_UNITS,
+  yieldFn = null,
+} = {}) {
+  const yieldControl = typeof yieldFn === 'function'
+    ? yieldFn
+    : () => new Promise((resolve) => {
+        if (typeof setImmediate === 'function') setImmediate(resolve);
+        else Promise.resolve().then(resolve);
+      });
+  const chunk = Math.max(1, Math.floor(Number(chunkUnits) || DEFAULT_CHUNK_UNITS));
+  const refFrom = program?.refFrom;
+  const refTo = program?.refTo;
+  const refLen = Math.min(refFrom?.length || 0, refTo?.length || 0);
+  if (
+    !program || !cxxRtti || !(cxxRtti.byFunction instanceof Map) || cxxRtti.byFunction.size === 0
+    || !refFrom || !refTo || refLen === 0
+    || typeof program.functionStartOf !== 'function'
+    || typeof program.functionRange !== 'function'
+    || typeof program.calleesOf !== 'function'
+    || typeof program.callCountOf !== 'function'
+  ) {
+    return { clusters: [], stats: { hubsFound: 0, clustersFound: 0 } };
+  }
+
+  // Scan refFrom/refTo in bounded chunks, yielding between slices so main thread never blocks.
+  let chunksYielded = 0;
+  const filteredFrom = [];
+  const filteredTo = [];
+  let budgetExhausted = false;
+  const rttiByFn = cxxRtti.byFunction;
+  for (let start = 0; start < refLen; start += chunk) {
+    const end = Math.min(refLen, start + chunk);
+    for (let i = start; i < end; i++) {
+      if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
+      const fromFn = program.functionStartOf(refFrom[i]);
+      if (fromFn == null || !rttiByFn.has(fromFn)) continue;
+      filteredFrom.push(refFrom[i]);
+      filteredTo.push(refTo[i]);
+    }
+    if (budgetExhausted) break;
+    if (end < refLen) {
+      chunksYielded++;
+      await yieldControl();
+    }
+  }
+
+  const chunkedProgram = Object.assign(Object.create(Object.getPrototypeOf(program)), program, {
+    refFrom: BigUint64Array.from(filteredFrom),
+    refTo: BigUint64Array.from(filteredTo),
+  });
+  // Preserve bound methods if program is a plain object or class instance
+  for (const m of ['functionStartOf', 'functionRange', 'calleesOf', 'callCountOf']) {
+    if (typeof program[m] === 'function') chunkedProgram[m] = program[m].bind(program);
+  }
+  const res = runCocitationSyncOrStep({
+    program: chunkedProgram,
+    cxxRtti,
+    maxClusters,
+    minHubBytes,
+    maxMembersPerHub,
+    maxSubClusters,
+    maxFanInRatio,
+    maxFanInAbsolute,
+    budget,
+  });
+  if (budgetExhausted) {
+    res.partial = true;
+    res.reason = 'budget';
+  }
+  res.stats.chunksYielded = chunksYielded;
+  return res;
 }

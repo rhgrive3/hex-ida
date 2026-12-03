@@ -23,6 +23,7 @@ import { evidenceFor as shapeEvidenceFor, byGoal as shapesByGoal } from '../shap
 import { describePurpose, changeAt } from '../purpose.js';
 import { collectCxxRttiGoalSeeds } from '../analysis/cxx/rtti-goal-seeder.js';
 import { expandVaLocalityCoreFunctions } from '../analysis/va-locality-expander.js';
+import { WorkBudget } from '../platform/work-budget.js';
 
 const STRINGS_BY_FN_CACHE = new WeakMap();
 /** @param {any} program @param {any} strings */
@@ -743,16 +744,17 @@ export async function pinpointFunction(opts) {
   candidates.sort((a, b) => b.fusion.logOdds - a.fusion.logOdds);
   let result = decide(candidates);
 
-  // Multi-hop BFS caller expansion (direct + indirect) up to 4 hops with node & time budgets.
+  // Multi-hop BFS caller expansion (direct + indirect) up to 4 hops with deterministic work budget.
   const expandedCallers = [];
   let callerBfsPartial = false;
   const callerBfsReasons = [];
   if (o.program && (typeof o.program.callersOf === 'function' || typeof o.program.indirectCallersOf === 'function')) {
     const maxHops = Math.max(1, Math.min(4, Number(o.maxCallerHops) || 4));
     const nodeBudget = Math.max(2, Number(o.callerNodeBudget) || 64);
-    const timeBudgetMs = Math.max(1, Number(o.callerTimeBudgetMs) || 250);
+    const bfsBudget = o.callerWorkBudget instanceof WorkBudget
+      ? o.callerWorkBudget
+      : new WorkBudget({ maxUnits: Math.max(16, Number(o.callerWorkBudget) || (nodeBudget * 32)) });
     const perNodeLimit = 16;
-    const bfsStart = Date.now();
 
     const seedPool = [
       ...candidates.filter((c) => (c.strings || []).length > 0),
@@ -778,14 +780,17 @@ export async function pinpointFunction(opts) {
     let nodesVisited = 0;
 
     for (let hop = 1; hop <= maxHops && frontier.length > 0; hop++) {
-      if (Date.now() - bfsStart >= timeBudgetMs) {
+      if (bfsBudget.exhausted) {
         callerBfsPartial = true;
-        callerBfsReasons.push('caller-time-budget');
+        callerBfsReasons.push('caller-work-budget');
         break;
       }
       const nextFrontier = [];
-      // Prioritize nodes with write stats first at each hop.
-      frontier.sort((a, b) => Number(b.hasWriteStats) - Number(a.hasWriteStats));
+      // Prioritize nodes with write stats first at each hop (deterministic tie-break by addr).
+      frontier.sort((a, b) => {
+        if (a.hasWriteStats !== b.hasWriteStats) return Number(b.hasWriteStats) - Number(a.hasWriteStats);
+        return a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0;
+      });
 
       for (const node of frontier) {
         if (cancelled() || spent(o)) {
@@ -793,9 +798,9 @@ export async function pinpointFunction(opts) {
           callerBfsReasons.push('caller-cancelled');
           break;
         }
-        if (Date.now() - bfsStart >= timeBudgetMs) {
+        if (!bfsBudget.trySpend(1)) {
           callerBfsPartial = true;
-          callerBfsReasons.push('caller-time-budget');
+          callerBfsReasons.push('caller-work-budget');
           break;
         }
         if (nodesVisited >= nodeBudget) {
@@ -807,9 +812,17 @@ export async function pinpointFunction(opts) {
         const direct = typeof o.program.callersOf === 'function'
           ? (o.program.callersOf(node.addr, perNodeLimit) || [])
           : [];
-        const indirect = typeof o.program.indirectCallersOf === 'function'
-          ? (o.program.indirectCallersOf(node.addr, perNodeLimit, { fields: o.fields, vtables: o.vtables, selRefs: o.selRefs }) || [])
-          : [];
+        const indirect = (o.program.edgeKinds && typeof o.program.callersOf === 'function')
+          ? (o.program.callersOf(node.addr, {
+              limit: perNodeLimit,
+              include: o.program.edgeKinds.CANDIDATE,
+              fields: o.fields,
+              vtables: o.vtables,
+              selRefs: o.selRefs,
+            }) || [])
+          : (typeof o.program.indirectCallersOf === 'function'
+              ? (o.program.indirectCallersOf(node.addr, perNodeLimit, { fields: o.fields, vtables: o.vtables, selRefs: o.selRefs }) || [])
+              : []);
         if (direct.complete === false || indirect.complete === false) {
           callerBfsPartial = true;
           if (direct.incompleteReason) callerBfsReasons.push(direct.incompleteReason);
@@ -817,8 +830,14 @@ export async function pinpointFunction(opts) {
         }
 
         const edges = [];
-        for (const c of direct) edges.push({ edge: c, edgeKind: (c && c.edgeKind) || 'direct' });
-        for (const c of indirect) edges.push({ edge: c, edgeKind: (c && c.edgeKind) || 'address-taken' });
+        for (const c of direct) {
+          const ek = (c && (c.kind || c.edgeKind)) || 'direct';
+          edges.push({ edge: c, edgeKind: ek, isProven: ek === 'direct' || ek === 'indirect-resolved' || ek === 'tail' });
+        }
+        for (const c of indirect) {
+          const ek = (c && (c.kind || c.edgeKind)) || 'address-taken';
+          edges.push({ edge: c, edgeKind: ek, isProven: ek === 'direct' || ek === 'indirect-resolved' || ek === 'tail' });
+        }
         if (edges.length > 0) {
           const nodeCand = candByKey.get(node.key);
           if (nodeCand) nodeCand.hasExpandedCallers = true;
@@ -826,7 +845,7 @@ export async function pinpointFunction(opts) {
 
         // Enrich edges with stats to prioritize store/RMW callers first.
         const enrichedEdges = [];
-        for (const { edge, edgeKind } of edges) {
+        for (const { edge, edgeKind, isProven } of edges) {
           const rawAddr = typeof edge === 'object' && edge != null ? edge.addr : edge;
           if (rawAddr == null) continue;
           let callerAddr;
@@ -839,11 +858,12 @@ export async function pinpointFunction(opts) {
             ? o.program.statsOf(range.start, range.end)
             : null;
           const hasWriteStats = !!(stats && (stats.store > 0 || stats.atomic > 0));
-          enrichedEdges.push({ edge, edgeKind, callerAddr, callerKey, stats, hasWriteStats });
+          enrichedEdges.push({ edge, edgeKind, isProven, callerAddr, callerKey, stats, hasWriteStats });
         }
         enrichedEdges.sort((a, b) => {
           if (a.hasWriteStats !== b.hasWriteStats) return Number(b.hasWriteStats) - Number(a.hasWriteStats);
-          return (a.edgeKind === 'direct' ? 0 : 1) - (b.edgeKind === 'direct' ? 0 : 1);
+          if (a.isProven !== b.isProven) return a.isProven ? -1 : 1;
+          return a.callerAddr < b.callerAddr ? -1 : a.callerAddr > b.callerAddr ? 1 : 0;
         });
 
         for (const item of enrichedEdges) {
@@ -858,19 +878,22 @@ export async function pinpointFunction(opts) {
 
           const callerName = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(item.callerAddr) || null) : null;
           let cand = candByKey.get(item.callerKey);
-          const rawStrength = Math.max(0.15, (item.edgeKind === 'direct' ? 0.52 : 0.44) - (hop - 1) * 0.05);
-          const decayFactor = item.edgeKind === 'direct' ? 0.78 : 0.72;
+          const rawStrength = Math.max(0.15, (item.isProven ? 0.52 : 0.44) - (hop - 1) * 0.05);
+          const decayFactor = item.isProven ? 0.78 : 0.72;
+          const evCode = item.isProven ? 'fn-callee-match' : 'fn-callee-candidate';
+          const baseLr = item.isProven ? 2.8 : 1.85;
           const maxTransitiveStrength = node.inheritedLogOdds > 0
-            ? (node.inheritedLogOdds * decayFactor) / Math.log(2.8)
+            ? (node.inheritedLogOdds * decayFactor) / Math.log(baseLr)
             : rawStrength;
           const evStrength = Math.max(0.08, Math.min(rawStrength, maxTransitiveStrength));
-          const evCode = item.edgeKind === 'direct' ? 'fn-callee-match' : 'fn-callee-match';
           const evItem = evidence(evCode, evStrength, {
             to: node.addr,
             toName: node.name || null,
             site: item.edge?.site ?? null,
             hop,
             edgeKind: item.edgeKind,
+            confidence: item.isProven ? 'proven' : 'candidate',
+            candidate: !item.isProven,
             via: `${hop}-hop-${item.edgeKind}`,
           });
 
@@ -1712,7 +1735,7 @@ async function verifyFunctionCandidate(c, goal, o) {
   const insns = model.instructions || [];
   if (!field && expects.store) {
     let set = new Set(['x0', 'rdi', 'rcx']);
-    try { const sr = selfRegisters(model); if (sr?.set) set = sr.set; } catch { /* lightweight model */ }
+    try { const sr = selfRegisters(model); if (sr?.set) set = sr.set; } catch (err) { set = new Set(['x0', 'rdi', 'rcx']); if (c && err) c._selfRegFallback = String(err.message || err); }
     const stores = insns.filter((i) => i.memory && i.memory.kind === 'store' &&
       !i.memory.stack && set.has(i.memory.base));
     if (stores.length) {
@@ -1789,7 +1812,7 @@ async function verifyFunctionCandidate(c, goal, o) {
       const fp = fingerprintArm64Func(fnRawBytes, { arch: fnArch });
       if (fp.valid) c.wasmFingerprint = fp;
     }
-  } catch { /* non-fatal: keep disassembly-based verification intact */ }
+  } catch (err) { if (c && err) c._verifyFallback = String(err.message || err); }
 
   if (expects.crypto || goal?.id === 'crypto') {
     const cd = analyzeCryptoInsnDensity(insns);

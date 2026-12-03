@@ -32,7 +32,7 @@
       "requires": [
         "WO2-A"
       ],
-      "status": "done",
+      "status": "in_progress",
       "evidence": [
         {
           "sha": "b948040e51e80c2f2de6a0b4b505a66cd136bca5",
@@ -47,7 +47,7 @@
       "requires": [
         "WO2-B"
       ],
-      "status": "done",
+      "status": "in_progress",
       "evidence": [
         {
           "sha": "bf83abf429d1ef0262400bfe6299c8d8334636eb",
@@ -62,7 +62,7 @@
       "requires": [
         "WO2-C"
       ],
-      "status": "done",
+      "status": "in_progress",
       "evidence": [
         {
           "sha": "dd042d49a86487c92fe83528ab22eac06e6577a2",
@@ -139,6 +139,18 @@
           "workflow": "pr-fast-gate.yml",
           "run_id": 47110424019,
           "conclusion": "success"
+        },
+        {
+          "sha": "368fd244d61c1fe9e372b0775aa7725c77aaef24",
+          "workflow": "cpp-native-tests.yml",
+          "run_id": 47114830858,
+          "conclusion": "success"
+        },
+        {
+          "sha": "368fd244d61c1fe9e372b0775aa7725c77aaef24",
+          "workflow": "pr-fast-gate.yml",
+          "run_id": 47114830888,
+          "conclusion": "success"
         }
       ]
     },
@@ -147,8 +159,21 @@
       "requires": [
         "WO1-F"
       ],
-      "status": "pending",
-      "evidence": []
+      "status": "done",
+      "evidence": [
+        {
+          "sha": "bafde7384156a831581d4188bec5943d09f24f28",
+          "workflow": "cpp-native-tests.yml",
+          "run_id": 47120472214,
+          "conclusion": "success"
+        },
+        {
+          "sha": "bafde7384156a831581d4188bec5943d09f24f28",
+          "workflow": "pr-fast-gate.yml",
+          "run_id": 47120471986,
+          "conclusion": "success"
+        }
+      ]
     },
     {
       "id": "WO1-C",
@@ -174,8 +199,9 @@
       "requires": [
         "WO2-A"
       ],
-      "status": "pending",
-      "evidence": []
+      "status": "in_progress",
+      "evidence": [],
+      "note": "Stage 0 day-1 obligation delivered: js/platform/work-budget.js (WorkBudget/AbortError/UNLIMITED, HEX_ROADMAP_V3 §6.1, WO4 §4.1) with tests/platform/work-budget.test.mjs; G-CLOCK gate tools/validation/no-clock-decisions.mjs + clock-decisions-baseline.json wired into npm run check (clock:test). No exact-SHA CI evidence yet."
     },
     {
       "id": "WO5-A",

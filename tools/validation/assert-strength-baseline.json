@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "totalAssertions": 117212,
+  "totalAssertions": 117439,
   "totalWeakenings": 4,
   "files": {
     "cpp/tests/test_arm64_abi_classifier_native.cpp": {
@@ -140,7 +140,7 @@
       "weakenings": 0
     },
     "cpp/tests/test_ir_c_backend_native.cpp": {
-      "assertions": 93,
+      "assertions": 94,
       "weakenings": 0
     },
     "cpp/tests/test_ir_c_validate_native.cpp": {
@@ -17683,6 +17683,10 @@
       "assertions": 24,
       "weakenings": 0
     },
+    "tests/platform/work-budget.test.mjs": {
+      "assertions": 83,
+      "weakenings": 0
+    },
     "tests/plugin-manifest-v2.mjs": {
       "assertions": 48,
       "weakenings": 0
@@ -19951,6 +19955,10 @@
       "assertions": 8,
       "weakenings": 0
     },
+    "tests/validation/no-clock-decisions.test.mjs": {
+      "assertions": 68,
+      "weakenings": 0
+    },
     "tests/validation/no-silent-catch.test.mjs": {
       "assertions": 25,
       "weakenings": 0
@@ -19964,7 +19972,7 @@
       "weakenings": 0
     },
     "tests/validation/wo2-gates.test.mjs": {
-      "assertions": 34,
+      "assertions": 109,
       "weakenings": 0
     },
     "tests/vendors-cpp-libs.test.mjs": {

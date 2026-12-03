@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "description": "G-ORDER path rules: a PR that changes a matching path belongs to `phase` and may merge only when every phase in `requires` is done with verified evidence in docs/ledger/phases.json. Applies with or without a `Phase:` line. Bypass only with the `fix-main` label or a `Phase-override: <reason>` line in the PR body; the bypass is printed.",
+  "rules": [
+    {
+      "id": "wo1-production-arm64-decompiler",
+      "phase": "WO1-F",
+      "requires": ["WO1-Q"],
+      "paths": [
+        "cpp/src/decompiler/**",
+        "cpp/src/engine_runtime.cpp",
+        "js/decompile.js"
+      ],
+      "reason": "Changes to the production ARM64 decompiler path are WO1-F work and need WO1-Q (quality measurement) done first (WO-1 §4-§5)."
+    },
+    {
+      "id": "wo1-golden-manifest",
+      "phase": "WO1-Q",
+      "gate": "G-GOLDEN",
+      "requires": ["WO1-Q"],
+      "paths": [
+        "tests/fixtures/decomp-golden/manifest.json"
+      ],
+      "reason": "Golden decompiler records may change only after WO1-Q (G-GOLDEN measurement) is done (WO-1 §4.4)."
+    }
+  ]
+}

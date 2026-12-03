@@ -781,7 +781,10 @@ static void test_call_abi_double_v0_and_return_type() {
   const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
   CHECK(res.ok);
   CHECK(res.guessed_call_count == 0u);
-  CHECK(std::strstr(res.printed.text, "g(a1)") != nullptr);
+  // v0 is the first FP argument register: parameters are named by ABI
+  // position (x0 -> a1, v0 -> fa1), not by order of use.
+  CHECK(std::strstr(res.printed.text, "g(fa1)") != nullptr);
+  CHECK(!res.validate_failed());
   CHECK(std::strstr(res.printed.text, "double ") != nullptr);
   CHECK(res.func_ast.local_count >= 1u);
   CHECK(res.func_ast.locals[0].type.kind == CTYPE_FLOAT);
