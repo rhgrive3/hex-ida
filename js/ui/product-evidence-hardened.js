@@ -10,6 +10,16 @@ const PAGE_SIZE = 100;
 const MAX_RENDERED_EVIDENCE = 5_000;
 const MAX_EVIDENCE_PAGES = 100;
 
+const PINPOINT_REASON_KIND_LABELS = {
+  'string-ref': ['文字列参照', 'string-ref'],
+  store: ['書き込み (store)', 'store'],
+  rmw: ['読み書き更新 (RMW)', 'rmw'],
+  'caller-hop': ['呼び出し元経由', 'caller-hop'],
+  'indirect-caller': ['間接呼び出し元', 'indirect-caller'],
+  'field-name': ['フィールド名', 'field-name'],
+  'type-fit': ['型の一致', 'type-fit'],
+};
+
 function addressText(value) {
   try { return addrHex(typeof value === 'bigint' ? value : BigInt(value)); }
   catch { return String(value ?? '—'); }
@@ -39,15 +49,32 @@ function rowTitle(item, index) {
   );
 }
 
+function summarizeEvidenceField(value) {
+  if (value == null || value === '') return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'bigint' || typeof value === 'boolean') return String(value);
+  if (typeof value === 'object') {
+    const candidate = value.summary ?? value.label ?? value.text ?? value.name ?? value.reason ?? value.kind ?? value.type ?? value.id ?? null;
+    if (candidate != null && candidate !== '' && typeof candidate !== 'object') return String(candidate);
+    return '';
+  }
+  return '';
+}
+
+function evidenceAddress(item) {
+  const evidence = item?.evidence ?? null;
+  return item?.address ?? evidence?.address ?? evidence?.addr ?? evidence?.target ?? evidence?.functionAddress ?? null;
+}
+
 function rowSubtitle(item) {
   const evidence = item?.evidence ?? null;
   const bits = [];
-  const address = item?.address ?? evidence?.address ?? evidence?.addr ?? null;
+  const address = evidenceAddress(item);
   if (address != null) bits.push(addressText(address));
-  const detail = item?.detail ?? evidence?.detail ?? null;
-  if (detail != null && detail !== '') bits.push(String(detail));
-  const source = item?.source ?? evidence?.source ?? null;
-  if (source != null && source !== '' && source !== detail) bits.push(String(source));
+  const detailText = summarizeEvidenceField(item?.detail ?? evidence?.detail ?? null);
+  if (detailText) bits.push(detailText);
+  const sourceText = summarizeEvidenceField(item?.source ?? evidence?.source ?? null);
+  if (sourceText && sourceText !== detailText) bits.push(sourceText);
   return bits.join(' · ');
 }
 
@@ -60,6 +87,109 @@ function functionTitle(actions, address) {
 
 function staleSnapshot(error) {
   return error?.name === 'AnalysisSnapshotStaleError' || error?.code === 'ANALYSIS_SNAPSHOT_STALE';
+}
+
+function currentAnalysisEpoch(app, snapshot) {
+  const candidates = [
+    app?.analysisEpoch,
+    app?.backend?.gen,
+    app?.backend?.analysisEpoch,
+    snapshot?.analysisEpoch,
+    snapshot?.epoch,
+    snapshot?.gen,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return val;
+  }
+  return null;
+}
+
+function pinpointKindLabel(kind) {
+  const raw = String(kind ?? '').trim();
+  if (!raw) return text('推定理由', 'inferred reason');
+  const pair = Object.hasOwn(PINPOINT_REASON_KIND_LABELS, raw) ? PINPOINT_REASON_KIND_LABELS[raw] : null;
+  return pair ? text(pair[0], pair[1]) : raw;
+}
+
+function buildPinpointEvidenceSection(app, router, entry, snapshot) {
+  const reasons = Array.isArray(entry?.reasons) ? entry.reasons : [];
+  if (!entry || reasons.length === 0) return null;
+
+  const metaBits = [];
+  if (entry.query) metaBits.push(text(`検索: 「${entry.query}」`, `Query: "${entry.query}"`));
+  if (Number.isFinite(entry.rank)) metaBits.push(text(`順位 #${entry.rank}`, `Rank #${entry.rank}`));
+  if (Number.isFinite(entry.score)) metaBits.push(text(`スコア ${entry.score}`, `Score ${entry.score}`));
+
+  const section = card(
+    text('目的検索の採点理由（推定）', 'Goal search scoring reasons (inferred)'),
+    /** @type {any} */ ({
+      className: 'ui-pinpoint-evidence-card',
+      subtitle: metaBits.join(' · ') || text('目的検索の候補ランキング根拠（未確認）', 'Candidate ranking reasons from goal search (unverified).'),
+    }),
+  );
+  section.root.classList.add('ui-pinpoint-evidence-section');
+
+  const nowEpoch = currentAnalysisEpoch(app, snapshot);
+  const entryEpoch = entry.epoch;
+  if (nowEpoch != null && typeof entryEpoch === 'number' && Number.isFinite(entryEpoch) && entryEpoch < nowEpoch) {
+    section.body.append(h(
+      'p',
+      'ui-partial-note ui-pinpoint-stale-note',
+      text(
+        '古い検索結果です（解析が進んだため、目的検索を再実行すると最新の根拠に更新されます）。',
+        'Stale search result (analysis has advanced; re-run goal search for current results).',
+      ),
+    ));
+  }
+
+  const stack = h('div', 'ui-evidence-stack ui-pinpoint-reason-list');
+  reasons.forEach((reason, index) => {
+    const kindRaw = String(reason?.kind ?? '');
+    const hopNum = Number.isFinite(reason?.hop) ? Math.max(0, Math.trunc(reason.hop)) : 0;
+    const hopLabel = hopNum === 0
+      ? text('直接 (hop 0)', 'direct (hop 0)')
+      : text(`呼び出し元 ${hopNum} 段 (hop ${hopNum})`, `caller hop ${hopNum}`);
+    const srcAddr = safeNonNegativeBigInt(reason?.sourceAddress);
+    const kindText = pinpointKindLabel(kindRaw);
+    const titleText = reason?.text
+      ? `${kindText}: ${reason.text}`
+      : (kindText || text(`採点理由 ${index + 1}`, `Scoring reason ${index + 1}`));
+    const subtitleParts = [
+      kindRaw && kindRaw !== kindText ? kindRaw : null,
+      hopLabel,
+      srcAddr != null ? addressText(srcAddr) : null,
+    ].filter(Boolean);
+
+    const navigateToSource = srcAddr != null
+      ? () => router.navigate(`/code/${srcAddr.toString()}`)
+      : null;
+
+    const actionBtn = srcAddr != null
+      ? uiButton(addressText(srcAddr), /** @type {any} */ ({
+          cls: 'ui-secondary-action ui-pinpoint-source-addr',
+          ariaLabel: text(`参照元アドレス ${addressText(srcAddr)} へ移動`, `Go to source address ${addressText(srcAddr)}`),
+          onClick: (event) => {
+            event?.stopPropagation?.();
+            navigateToSource();
+          },
+        }))
+      : null;
+
+    const reasonRow = listRow({
+      title: titleText,
+      subtitle: subtitleParts.join(' · '),
+      meta: `hop ${hopNum}`,
+      badge: evidenceBadge('unverified'),
+      action: actionBtn,
+      onClick: navigateToSource,
+    });
+    reasonRow.classList.add('ui-pinpoint-reason');
+    reasonRow.setAttribute('data-pinpoint-reason', 'true');
+    stack.append(reasonRow);
+  });
+
+  section.body.append(stack);
+  return section.root;
 }
 
 function prepareRouteShell(appRoot, routeHost, route) {
@@ -104,14 +234,14 @@ async function loadEvidencePages(app, address, rows, signal) {
       { signal },
     );
     finalResult = result;
-    if (signal?.aborted) return finalResult;
+    if (signal?.aborted) return { finalResult, snapshot };
     const pageRows = Array.isArray(result.value) ? result.value : [];
     rows.push(...pageRows);
     const next = result.page?.next;
     if (!Number.isSafeInteger(next) || next <= offset || pageRows.length === 0) break;
     offset = next;
   }
-  return finalResult;
+  return { finalResult, snapshot };
 }
 
 function renderCanonicalEvidence(app, router, route, meta, actions) {
@@ -143,13 +273,17 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
     try {
       const rows = [];
       let finalResult = null;
+      let snapshot = null;
       // Background discovery may advance the snapshot while pages load; start
       // over on the new snapshot instead of ending on a stale-snapshot error.
       for (let attempt = 1; ; attempt++) {
         rows.length = 0;
         finalResult = null;
+        snapshot = null;
         try {
-          finalResult = await loadEvidencePages(app, address, rows, meta.signal);
+          const loaded = await loadEvidencePages(app, address, rows, meta.signal);
+          finalResult = loaded?.finalResult ?? null;
+          snapshot = loaded?.snapshot ?? null;
           break;
         } catch (error) {
           if (!staleSnapshot(error) || attempt >= 3 || meta.signal?.aborted) throw error;
@@ -157,7 +291,10 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
       }
       if (disposed || meta.signal?.aborted) return;
 
-      if (!rows.length) {
+      const pinpointEntry = app.pinpointEvidence?.get?.(address.toString()) ?? null;
+      const pinpointSection = buildPinpointEvidenceSection(app, router, pinpointEntry, snapshot);
+
+      if (!rows.length && !pinpointSection) {
         const reason = finalResult?.status?.reason || null;
         content.replaceChildren(emptyState(
           text('表示できる根拠がありません', 'No evidence available'),
@@ -168,30 +305,41 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
         ));
         return;
       }
-      const stack = h('div', 'ui-evidence-stack');
-      rows.slice(0, MAX_RENDERED_EVIDENCE).forEach((item, index) => {
-        const verdict = typeof item?.verdict === 'string' ? item.verdict.toLowerCase() : 'unverified';
-        stack.append(listRow({
-          title:rowTitle(item, index),
-          subtitle:rowSubtitle(item),
-          meta:verdict,
-          badge:evidenceBadge(badgeVerdict(verdict)),
-        }));
-      });
 
-      const note = card(text('表示の意味', 'How to read this'), {
-        subtitle:text(
-          '各行の状態（確認済み・可能性が高い・未確認・矛盾あり）は、解析エンジンの判定をそのまま表示しています。画面側で判定を強めたり弱めたりはしません。',
-          'Statuses are projections of verdicts returned by the AnalysisQuery evidence producer; the UI does not derive certainty from proof or confidence.',
-        ),
-      });
-      const nodes = [note.root, stack];
-      if (finalResult?.completeness !== 'complete' || finalResult?.page?.next != null || rows.length > MAX_RENDERED_EVIDENCE) {
-        nodes.unshift(h('p', 'ui-partial-note', text(
-          '根拠集合は部分的です。未取得の根拠を「存在しない」とは扱いません。',
-          'The evidence set is partial; evidence outside the returned pages is not treated as absent.',
-        )));
+      const nodes = [];
+      if (rows.length) {
+        const stack = h('div', 'ui-evidence-stack');
+        rows.slice(0, MAX_RENDERED_EVIDENCE).forEach((item, index) => {
+          const verdict = typeof item?.verdict === 'string' ? item.verdict.toLowerCase() : 'unverified';
+          const rowAddr = safeNonNegativeBigInt(evidenceAddress(item));
+          stack.append(listRow({
+            title:rowTitle(item, index),
+            subtitle:rowSubtitle(item),
+            meta:verdict,
+            badge:evidenceBadge(badgeVerdict(verdict)),
+            ...(rowAddr != null ? { onClick:() => router.navigate(`/code/${rowAddr.toString()}`) } : {}),
+          }));
+        });
+
+        const note = card(text('表示の意味', 'How to read this'), {
+          subtitle:text(
+            '各行の状態（確認済み・可能性が高い・未確認・矛盾あり）は、解析エンジンの判定をそのまま表示しています。画面側で判定を強めたり弱めたりはしません。',
+            'Statuses are projections of verdicts returned by the AnalysisQuery evidence producer; the UI does not derive certainty from proof or confidence.',
+          ),
+        });
+        if (finalResult?.completeness !== 'complete' || finalResult?.page?.next != null || rows.length > MAX_RENDERED_EVIDENCE) {
+          nodes.push(h('p', 'ui-partial-note', text(
+            '根拠集合は部分的です。未取得の根拠を「存在しない」とは扱いません。',
+            'The evidence set is partial; evidence outside the returned pages is not treated as absent.',
+          )));
+        }
+        nodes.push(note.root, stack);
       }
+
+      if (pinpointSection) {
+        nodes.push(pinpointSection);
+      }
+
       content.replaceChildren(...nodes);
     } catch (error) {
       if (!disposed && !meta.signal?.aborted) {

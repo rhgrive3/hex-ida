@@ -1188,15 +1188,19 @@ export class DeltaSessionStore {
 
     let lsRecord = null;
     if (this.localStorage) {
+      const lsKey = this._lsKey(cleanKey);
       try {
-        const rawText = this.localStorage.getItem(this._lsKey(cleanKey));
+        const rawText = this.localStorage.getItem(lsKey);
         if (rawText) {
           const parsed = JSON.parse(rawText);
-          if (parsed && parsed.format === DELTA_SESSION_FORMAT && SUPPORTED_DELTA_VERSIONS.has(parsed.version)) {
+          if (parsed && !hasForbiddenJsonKeys(parsed) && parsed.format === DELTA_SESSION_FORMAT && SUPPORTED_DELTA_VERSIONS.has(parsed.version)) {
             lsRecord = hydrateDeltaRecord(parsed);
+          } else {
+            try { this.localStorage.removeItem(lsKey); } catch { /* ignore */ }
           }
         }
       } catch {
+        try { this.localStorage.removeItem(lsKey); } catch { /* ignore */ }
         lsRecord = null;
       }
     }

@@ -21,7 +21,7 @@ import { clearBriefCache } from './arm64.js';
 import { clearAnalysisCache, analyzeFunctionCached, supportsArm64SemanticAnalysis } from './analyze.js';
 import { proveFunctionEnd, trimModelToProvenEnd } from './analysis/function-end-proof.js';
 import { buildOverlay } from './narrate.js';
-import { buildObjcRuntimeModel, buildObjcRuntimeIndex } from './objc.js';
+import { buildObjcRuntimeModel, buildObjcRuntimeIndex, filterSharedImpNames } from './objc.js';
 import { buildSwiftMetadataModel, buildSwiftRuntimeIndex, resolveSwiftDispatch } from './swift.js';
 import { rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
@@ -37,12 +37,13 @@ import { uiRoot } from './ui-root.js';
 import { PluginHost } from './plugins.js';
 import { showTools, prettyName } from './tools.js';
 import { NavigationHistory } from './navigation.js';
-import { STRING_SCAN_BUDGET, StringCollectionBudget } from './string-budget.js';
+import { STRING_SCAN_BUDGET, CompactStringTable, computeStringBatchBudget, createStringCursor, isStringCursorStale, scanStringBatch } from './string-budget.js';
 import { productDescriptor } from './platform/product-descriptor.js';
 import { ProductWorkspace } from './workspace.js';
 import { isNotesIdbAvailable, NotesIdbBackend } from './platform/notes-idb.js';
 import { formatProjectError } from './project/errors.js';
 import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter.js';
+import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
 import { appProducerAbortError, waitForAppProducer } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
 import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState } from './cache/analysis-resume.js';
@@ -61,6 +62,7 @@ import {
 import { attachV6Workbench, formatStagedAutoAnalysisStatus } from './ui/v6-workbench-bridge.js';
 import { installFunctionAnalysisPresentation } from './ui/function-analysis-presentation.js';
 import { isStrippedFunctionName, normalizeVaHex } from './analysis/common/v6-auto-contracts.js';
+import { recordFallback } from './core/wasm-telemetry.js';
 
 
 let _panelsModulePromise = null;
@@ -265,6 +267,7 @@ export class App {
     this.cryptoScanBusyEpoch = -1;
     this.lastGoal = null;       // 直近に調べた目的
     this.lastGoalContext = null;
+    this.pinpointEvidence = createPinpointEvidenceStore();
     // Objective-C のクラスとフィールド。x0+0x20 を self.hp と言えるようにする索引。
     this.fields = EMPTY_FIELDS;
     this.objcModel = null;
@@ -1441,6 +1444,8 @@ export class App {
               this.symbols.addFunctions(objcNames.map((x) => x.addr), { source: 'objc-metadata', confidence: 1, confirmed: true });
               this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
             }
+          } else if (file && Number(file.size) > 64 * 1024 * 1024) {
+            recordFallback('objc_method_recovery:skipped_file_too_large');
           }
         } catch { /* best effort */ }
       }
@@ -1600,20 +1605,7 @@ export class App {
     return this.cryptoScanBusy;
   }
 
-  async ensureStrings(onProgress) {
-    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
-    // Positional `(onProgress)` is the canonical signature; an options object
-    // with an `onProgress` field is tolerated exactly like ensureProgram so a
-    // legacy caller can never register a non-function as the backend progress
-    // callback (#5719).
-    const progressFn = typeof onProgress === 'function'
-      ? onProgress
-      : (typeof onProgress === 'object' && typeof onProgress?.onProgress === 'function' ? onProgress.onProgress : null);
-    if (this.stringIndex) return this.stringIndex;
-    const epoch = this.backend.gen;
-    if (this.stringsBusy && this.stringsBusyEpoch === epoch) return this.stringsBusy;
-    this.stringsBusyEpoch = epoch;
-    this.stringsBusy = (async () => {
+  _stringTargets() {
     const regions = this.store.get('regions') || [];
     /*
      * 文字列の置き場は 6 か所とはかぎらない。上から 6 つだけ見ていたころは
@@ -1630,66 +1622,149 @@ export class App {
       (r.cstrings || /string|cstring|objc_methname|objc_method|objc_classname|objc_class|oslogstring|const|ustring|swift5_reflstr/i.test(r.section || '')))
       .sort((a, b) => priority(a) - priority(b));
     const current = this.store.get('currentRegion');
-    const collectionBudget = new StringCollectionBudget(STRING_SCAN_BUDGET);
-    const use = [];
-    const skipped = [];
-    for (const r of targets) {
-      const bytes = collectionBudget.requestBytes(Number(r.size));
-      if (bytes <= 0) { skipped.push(r); continue; }
-      use.push({ region: r, bytes });
-      if (bytes < Number(r.size)) skipped.push(r);
-    }
-    if (!use.length && current) {
-      const bytes = collectionBudget.requestBytes(Number(current.size));
-      if (bytes > 0) use.push({ region: current, bytes });
-    }
-    const out = [];
-    let scannedBytes = 0;
-    let backendIncomplete = false;
-    try {
-      for (let itemIndex = 0; itemIndex < use.length; itemIndex++) {
-        if (epoch !== this.backend.gen) return null;
-        if (collectionBudget.exhausted) {
-          for (const rest of use.slice(itemIndex)) if (!skipped.includes(rest.region)) skipped.push(rest.region);
-          break;
+    if (!targets.length && current && current.size > 0n) targets.push(current);
+    return targets;
+  }
+
+  async ensureStrings(onProgress) {
+    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
+    // Positional `(onProgress)` is the canonical signature; an options object
+    // with an `onProgress` field is tolerated exactly like ensureProgram so a
+    // legacy caller can never register a non-function as the backend progress
+    // callback (#5719).
+    const progressFn = typeof onProgress === 'function'
+      ? onProgress
+      : (typeof onProgress === 'object' && typeof onProgress?.onProgress === 'function' ? onProgress.onProgress : null);
+    if (this.stringIndex) return this.stringIndex;
+    const epoch = this.backend.gen;
+    if (this.stringsBusy && this.stringsBusyEpoch === epoch) return this.stringsBusy;
+    this.stringsBusyEpoch = epoch;
+    this.stringsBusy = (async () => {
+      const targets = this._stringTargets();
+      const totalInputBytes = targets.reduce((sum, r) => sum + Number(r?.size || 0), 0);
+      const batchConfig = computeStringBatchBudget(totalInputBytes, STRING_SCAN_BUDGET);
+      const sliceIndex = Number(this.store.get('sliceIndex') ?? -1);
+      const table = new CompactStringTable();
+      const cursor = createStringCursor({ regionIndex: 0, byteOffset: 0, acceptedInRegion: 0, epoch, sliceIndex });
+      let res;
+      try {
+        res = await scanStringBatch({
+          backend: this.backend,
+          targets,
+          table,
+          cursor,
+          batchConfig,
+          epoch,
+          onProgress: progressFn,
+          isStale: () => epoch !== this.backend.gen,
+        });
+      } catch (err) {
+        if (err?.stale) return null;
+        throw err;
+      } finally {
+        if (this.stringsBusyEpoch === epoch) {
+          this.stringsBusy = null;
+          this.stringsBusyEpoch = -1;
         }
-        const item = use[itemIndex];
-        const r = item.region;
-        const remaining = collectionBudget.requestLimit();
-        if (remaining <= 0) {
-          collectionBudget.truncationReason ||= 'result-budget';
-          for (const rest of use.slice(itemIndex)) if (!skipped.includes(rest.region)) skipped.push(rest.region);
-          break;
-        }
-        const res = await this.backend.strings({ regionId: r.id, min: 4, maxBytes: item.bytes, limit: remaining },
-          progressFn && ((p) => progressFn({ phase: 'strings', done: p.done, all: p.all, region: r.id })));
-        if (epoch !== this.backend.gen) return null;
-        scannedBytes += res.scannedBytes || 0;
-        if (!res.complete) { backendIncomplete = true; if (!skipped.includes(r)) skipped.push(r); }
-        for (const s of res.results || []) {
-          if (!collectionBudget.accept(s.text)) break;
-          out.push({ addr: s.addr, text: s.text, byteLength: s.byteLength, region: r });
-        }
-        if (res.capped && !collectionBudget.truncationReason) collectionBudget.truncationReason = res.truncationReason || 'result-budget';
       }
-    } finally {
-      if (this.stringsBusyEpoch === epoch) {
-        this.stringsBusy = null;
-        this.stringsBusyEpoch = -1;
-      }
-    }
-    const truncated = !!collectionBudget.truncationReason || skipped.length > 0 || backendIncomplete;
-    out.complete = !truncated;
-    out.truncated = truncated;
-    out.truncationReason = collectionBudget.truncationReason || (skipped.length ? 'input-budget' : backendIncomplete ? 'backend-partial' : null);
-    out.skippedRegions = skipped.map((r) => ({ id: r.id, name: r.name, section: r.section, size: r.size }));
-    out.unscannedRegions = out.skippedRegions;
-    out.scannedBytes = scannedBytes;
-    if (epoch === this.backend.gen) {
+      if (epoch !== this.backend.gen) return null;
+      const out = /** @type {any} */ (table.toArray());
+      out.complete = res.complete;
+      out.truncated = res.truncated;
+      out.truncationReason = res.truncationReason;
+      out.skippedRegions = res.skippedRegions.map((r) => ({ id: r.id, name: r.name, section: r.section, size: r.size }));
+      out.unscannedRegions = out.skippedRegions;
+      out.scannedBytes = res.scannedBytes;
+      out.scannedRegions = res.scannedRegions;
+      out.totalRegions = res.totalRegions;
+      out.cursor = res.cursor;
+      out.estimatedHeapBytes = res.estimatedHeapBytes;
+      out.epochReset = false;
+      this._stringScanState = {
+        table,
+        cursor,
+        targets,
+        batchConfig,
+        epoch,
+        sliceIndex,
+        scannedBytes: res.scannedBytes,
+        backendIncomplete: res.backendIncomplete,
+      };
       this.stringIndex = out;
       void this.persistAnalysisSession(['strings']);
+      return out;
+    })();
+    return this.stringsBusy;
+  }
+
+  async continueStrings(onProgress) {
+    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
+    const progressFn = typeof onProgress === 'function'
+      ? onProgress
+      : (typeof onProgress === 'object' && typeof onProgress?.onProgress === 'function' ? onProgress.onProgress : null);
+    const epoch = this.backend.gen;
+    const sliceIndex = Number(this.store.get('sliceIndex') ?? -1);
+    const state = this._stringScanState;
+    if (!state || isStringCursorStale(state.cursor, epoch, sliceIndex)) {
+      const hadPrevious = Boolean(state || this.stringIndex);
+      this.stringIndex = null;
+      this._stringScanState = null;
+      const fresh = await this.ensureStrings(progressFn);
+      if (fresh && hadPrevious) fresh.epochReset = true;
+      return fresh;
     }
-    return epoch === this.backend.gen ? out : null;
+    if (this.stringIndex?.complete) return this.stringIndex;
+    if (this.stringsBusy && this.stringsBusyEpoch === epoch) return this.stringsBusy;
+    this.stringsBusyEpoch = epoch;
+    this.stringsBusy = (async () => {
+      const prevLen = state.table.length;
+      const prevRegions = state.cursor.regionIndex;
+      let res = null;
+      try {
+        while (state.cursor.regionIndex < state.targets.length) {
+          res = await scanStringBatch({
+            backend: this.backend,
+            targets: state.targets,
+            table: state.table,
+            cursor: state.cursor,
+            batchConfig: state.batchConfig,
+            epoch,
+            onProgress: progressFn,
+            isStale: () => epoch !== this.backend.gen,
+          });
+          state.scannedBytes += res.scannedBytes;
+          if (res.backendIncomplete) state.backendIncomplete = true;
+          if (res.complete || state.table.length > prevLen || state.cursor.regionIndex > prevRegions) break;
+        }
+      } catch (err) {
+        if (err?.stale) return null;
+        throw err;
+      } finally {
+        if (this.stringsBusyEpoch === epoch) {
+          this.stringsBusy = null;
+          this.stringsBusyEpoch = -1;
+        }
+      }
+      if (epoch !== this.backend.gen) return null;
+      const out = Array.isArray(this.stringIndex) ? this.stringIndex : state.table.toArray();
+      if (Array.isArray(this.stringIndex) && state.table.length > prevLen) {
+        out.push(...state.table.sliceRows(prevLen));
+      }
+      const complete = Boolean(res?.complete) && !state.backendIncomplete;
+      out.complete = complete;
+      out.truncated = !complete;
+      out.truncationReason = complete ? null : (res?.truncationReason || 'input-budget');
+      out.skippedRegions = (res?.skippedRegions || []).map((r) => ({ id: r.id, name: r.name, section: r.section, size: r.size }));
+      out.unscannedRegions = out.skippedRegions;
+      out.scannedBytes = state.scannedBytes;
+      out.scannedRegions = Math.min(state.cursor.regionIndex, state.targets.length);
+      out.totalRegions = state.targets.length;
+      out.cursor = { ...state.cursor, epoch };
+      out.estimatedHeapBytes = state.table.estimatedHeapBytes;
+      out.epochReset = false;
+      this.stringIndex = out;
+      void this.persistAnalysisSession(['strings']);
+      return out;
     })();
     return this.stringsBusy;
   }
@@ -3366,7 +3441,7 @@ export class App {
         return this.workspace?.bind();
       })
       .then((project)=>{
-        if(!project || openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return null;
+        if(!project || this._lifecycleController?.signal?.aborted || openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return null;
         this.activeProject=project;
         return project;
       })
@@ -3597,13 +3672,23 @@ export class App {
     this.objcBusyEpoch = epoch;
     const producerController = new AbortController();
     const producerState = { controller:producerController, waiters:0, settled:false, promise:null };
-    const producerOptions = { ...opts, signal:producerController.signal };
+    const producerOptions = { ...opts, signal: producerController.signal, requireFunctionStartProof: true, strictSelectorArity: true };
     producerState.promise = (async () => {
+      const activeRequests = new Set();
+      const onProducerAbort = () => {
+        for (const req of activeRequests) {
+          try { req?.cancel?.(); } catch { /* ignore */ }
+        }
+        activeRequests.clear();
+      };
+      producerController.signal.addEventListener('abort', onProducerAbort, { once: true });
       const read = async (addr, len) => {
         if (producerController.signal.aborted) throw appProducerAbortError(producerController.signal, 'Objective-C metadata read aborted');
-        const request = this.backend.readAt(addr, len, false, { priority:producerOptions.priority === 'background' ? 'background' : 'current' });
-        const onAbort = () => request.cancel?.();
-        producerController.signal.addEventListener('abort', onAbort, { once:true });
+        const request = this.backend.readAt(addr, len, false, {
+          priority: producerOptions.priority === 'background' ? 'background' : 'current',
+          readAhead: true,
+        });
+        activeRequests.add(request);
         try {
           const r = await request;
           if (producerController.signal.aborted) throw appProducerAbortError(producerController.signal, 'Objective-C metadata read aborted');
@@ -3612,7 +3697,7 @@ export class App {
           if (producerController.signal.aborted || error?.name === 'AbortError') throw error;
           return null;
         } finally {
-          producerController.signal.removeEventListener('abort', onAbort);
+          activeRequests.delete(request);
         }
       };
       try {
@@ -3622,7 +3707,7 @@ export class App {
         const executableRanges=regions.filter((r)=>r?.exec===true&&r.size>0n).map((r)=>({vmAddr:r.vmAddr,size:r.size}));
         const architecture=sl?.name||sl?.info?.arch||sl?.info?.architecture||null;
         const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
-        const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, producerOptions);
+        const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { ...producerOptions, executableRanges });
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { /* best effort */ } }
         if (producerController.signal.aborted || epoch !== this.backend.gen || this.store.get('sliceIndex') !== slice) return this.fields;
         model.runtimeIndex = model.runtimeIndex || buildObjcRuntimeIndex(model);
@@ -3633,7 +3718,8 @@ export class App {
           if (!this.symbols || this.symbols === EMPTY_INDEX) {
             this.symbols = new SymbolIndex({ regions: this.store.get('regions') || [] });
           }
-          const added = this.symbols.addNames(model.names, { source: 'objc-runtime', confidence: 1, confirmed: true });
+          const uniqueNames = filterSharedImpNames(model.names);
+          const added = this.symbols.addNames(uniqueNames, { source: 'objc-runtime', confidence: 1, confirmed: true });
           this.symbols.addFunctions(model.names.map((n) => n.addr), { source: 'objc-runtime', confidence: 1, confirmed: true });
           this.viewer.setSymbols(this.symbols);
           this.syncSymbolsStore();
@@ -3651,7 +3737,11 @@ export class App {
         if (producerController.signal.aborted || error?.name === 'AbortError') throw error;
         /* fail-soft on partial Apple metadata */
       }
-      finally { if (this.objcBusyEpoch === epoch) { this.objcBusy=null; this.objcBusyEpoch=-1; this.objcBusyState=null; } }
+      finally {
+        producerController.signal.removeEventListener('abort', onProducerAbort);
+        activeRequests.clear();
+        if (this.objcBusyEpoch === epoch) { this.objcBusy=null; this.objcBusyEpoch=-1; this.objcBusyState=null; }
+      }
       return epoch === this.backend.gen ? this.fields : EMPTY_FIELDS;
     })();
     producerState.promise = producerState.promise.finally(() => { producerState.settled = true; });
@@ -3903,7 +3993,7 @@ export class App {
         return this.workspace?.bind();
       })
       .then((project)=>{
-        if(!project || epoch !== this.backend.gen || this.store.get('sliceIndex') !== index) return null;
+        if(!project || this._lifecycleController?.signal?.aborted || epoch !== this.backend.gen || this.store.get('sliceIndex') !== index) return null;
         this.activeProject=project;
         return project;
       })

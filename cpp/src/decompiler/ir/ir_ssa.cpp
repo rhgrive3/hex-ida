@@ -422,6 +422,7 @@ static void collect_block_slot_defs(
       case DEC_SUB_IMM:
       case DEC_ADD_EXT:
       case DEC_SUB_EXT:
+      case DEC_LOGIC_IMM:
         if (d.rd == 31u && (d.flags & DEC_FLAG_USES_SP) != 0u &&
             (d.flags & DEC_FLAG_SETS_FLAGS) == 0u) {
           mark_def(kSlotSP);
@@ -435,7 +436,6 @@ static void collect_block_slot_defs(
       case DEC_MSUB:
       case DEC_UDIV:
       case DEC_SDIV:
-      case DEC_LOGIC_IMM:
       case DEC_LOGIC_REG:
       case DEC_SHIFTV:
       case DEC_UBFM:
@@ -605,6 +605,8 @@ HexStatus build_arm64_ssa(
   out->base_addr = base_addr;
   out->word_count = word_count;
   out->num_slots = kNumArchSlots;
+  out->call_arg_roots = opts.call_arg_roots;
+  out->call_arg_roots_user = opts.call_arg_roots_user;
 
   // Stage 1: Decode all words into arena-allocated DecInsn array
   out->dec = arena.alloc<DecInsn>(word_count);
@@ -1540,7 +1542,10 @@ HexStatus build_arm64_ssa(
                 if (fl == kNoVal) return HEX_ERR_OOM;
                 if (!set_slot(kSlotFlags, fl)) return HEX_ERR_OOM;
               }
-              if (d.rd < kNumGpRegs) {
+              const bool dst_is_sp =
+                  (d.rd == 31u) && ((d.flags & DEC_FLAG_USES_SP) != 0u) &&
+                  ((d.flags & DEC_FLAG_SETS_FLAGS) == 0u);
+              if (d.rd < kNumGpRegs || dst_is_sp) {
                 uint32_t res = kNoVal;
                 if (d.subop == 1u && d.rn == 31u) {
                   res = rhs;
@@ -1549,8 +1554,9 @@ HexStatus build_arm64_ssa(
                   res = emit_bin(b, lop, d.width, lhs, rhs, d.pc);
                 }
                 if (res == kNoVal) return HEX_ERR_OOM;
-                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
-                if (d.rd == 0u) any_x0_written = true;
+                const uint32_t dst_slot = dst_is_sp ? kSlotSP : reg_slot_gp(d.rd);
+                if (!set_slot(dst_slot, res)) return HEX_ERR_OOM;
+                if (!dst_is_sp && d.rd == 0u) any_x0_written = true;
               }
               break;
             }
@@ -2935,6 +2941,23 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       if (!fn.cfg.reachable_mask[ins.block]) continue;
       if (ir_op_has_side_effect(ins.op)) {
         mark_live(i);
+      }
+    }
+    if (fn.call_arg_roots != nullptr) {
+      for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
+        const SsaCallRegSnapshot& sn = fn.call_snaps[c];
+        if (sn.call_inst >= ni) continue;
+        const IrInst& call_ins = fn.insts[sn.call_inst];
+        if (call_ins.dead) continue;
+        if (!fn.cfg.reachable_mask[call_ins.block]) continue;
+        const uint64_t target = (call_ins.op == OP_CALL) ? call_ins.imm : 0ULL;
+        const uint32_t mask = fn.call_arg_roots(fn.call_arg_roots_user, sn.call_inst, target);
+        for (uint32_t i = 0u; i <= 8u; ++i) {
+          if (mask & (1u << i)) mark_live(sn.gp[i]);
+        }
+        for (uint32_t j = 0u; j < 8u; ++j) {
+          if (mask & (1u << (16u + j))) mark_live(sn.vec[j]);
+        }
       }
     }
 

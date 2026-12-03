@@ -81,14 +81,17 @@ function isUnverifiedPath(file) {
 function getProductIdentity() {
   const commitSha = git(['rev-parse', 'HEAD']) || '0000000000000000000000000000000000000000';
   const treeSha = git(['rev-parse', 'HEAD^{tree}']) || '0000000000000000000000000000000000000000';
-  const status = git(['status', '--porcelain']) ?? '';
-  const dirtyFiles = status
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => line.slice(2).trim())
-    .filter((file) => !isUnverifiedPath(file));
-  return Object.freeze({ commitSha, treeSha, clean: dirtyFiles.length === 0, dirtyFiles });
+  const rawStatus = git(['status', '--porcelain']);
+  const statusFailed = rawStatus === null;
+  const dirtyFiles = statusFailed
+    ? ['git-status-failed']
+    : rawStatus
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => line.slice(2).trim())
+      .filter((file) => !isUnverifiedPath(file));
+  return Object.freeze({ commitSha, treeSha, clean: !statusFailed && dirtyFiles.length === 0, dirtyFiles });
 }
 
 function publishAtomic(file, payload) {

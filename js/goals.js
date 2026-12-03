@@ -299,9 +299,29 @@ export const GOALS = [
  * ここを見分けられるかどうかで「1 位が正解かどうか」が変わる。
  */
 
+/** 先頭のアンダースコアのみを除いた生の綴りを返す（大小文字・m_/s_/g_・末尾 _ は保持）。 */
+export function stripLeadingUnderscores(name) {
+  if (typeof name !== 'string') return '';
+  return name.trim().replace(/^_+/, '');
+}
+
 /** `_currentHP` → `current hp`。当てはめはすべてこの形に対してやる。 */
+const NORMALIZE_FIELD_NAME_CACHE = new Map();
+const NORMALIZE_FIELD_NAME_CACHE_MAX = 65536;
+
 export function normalizeFieldName(name) {
   if (typeof name !== 'string') return '';
+  const cached = NORMALIZE_FIELD_NAME_CACHE.get(name);
+  if (cached !== undefined) return cached;
+  const result = normalizeFieldNameUncached(name);
+  if (NORMALIZE_FIELD_NAME_CACHE.size >= NORMALIZE_FIELD_NAME_CACHE_MAX) {
+    NORMALIZE_FIELD_NAME_CACHE.clear();
+  }
+  NORMALIZE_FIELD_NAME_CACHE.set(name, result);
+  return result;
+}
+
+function normalizeFieldNameUncached(name) {
   let s = name;
   s = s.replace(/^_+/, '').replace(/^m_/i, '').replace(/^s_/i, '').replace(/^g_/i, '');
   // camelCase / PascalCase を分ける。HPValue → HP Value のように連続大文字も守る。
@@ -541,10 +561,31 @@ export function matchField(goal, name) {
    * `waterfallLifeCycleHolder` が出る（実際に出ていた）。
    */
   const blocked = avoidSpans(goal, norm);
-  const consider = (score, term, exact, literal, sequence, at, words, matchLength = null) => {
+  const consider = (
+    score,
+    term,
+    exact,
+    literal,
+    sequence,
+    at,
+    words,
+    matchLength = null,
+    exactTier = null,
+    isPluralMatch = false,
+  ) => {
     if (at != null && overlaps(blocked, at, matchLength ?? String(term).length)) return;
     if (!best || score > best.score) {
-      best = { score, term, exact: !!exact, role, literal: !!literal, sequence: !!sequence, words: !!words };
+      best = {
+        score,
+        term,
+        exact: !!exact,
+        role,
+        literal: !!literal,
+        sequence: !!sequence,
+        words: !!words,
+        exactTier: exactTier || null,
+        isPluralMatch: !!isPluralMatch,
+      };
     }
   };
 
@@ -576,8 +617,12 @@ export function matchField(goal, name) {
    */
   const asked = goal.isPreset ? '' : normalizeFieldName(goal.text);
   if (asked && asked.length >= 2) {
-    if (norm === asked) consider(1.2, goal.text, true, true, false, 0, false, asked.length);
-    else {
+    if (norm === asked) {
+      const rawName = stripLeadingUnderscores(name);
+      const rawQuery = stripLeadingUnderscores(goal.text);
+      const tier = rawName && rawName === rawQuery ? 'spelling' : 'normalized';
+      consider(1.2, goal.text, true, true, false, 0, false, asked.length, tier, false);
+    } else {
       let matchedSeq = false;
       // The exact typed words outrank a plural/singular variant (stem match,
       // since 2026-11-26): for `generic param`, `_auctionResponseGenericParam`
@@ -586,19 +631,20 @@ export function matchField(goal, name) {
       const exactWords = (' ' + norm + ' ').includes(' ' + asked + ' ');
       for (const askedAt of wordSequenceMatches(norm, asked)) {
         if (overlaps(blocked, askedAt, asked.length)) continue;
-        if (exactWords) consider(1.0, goal.text, false, true, true, askedAt, false, asked.length);
-        else consider(0.9, goal.text, false, false, false, askedAt, false, asked.length);
+        if (exactWords) consider(1.0, goal.text, false, true, true, askedAt, false, asked.length, null, false);
+        else consider(0.9, goal.text, false, false, false, askedAt, false, asked.length, null, true);
         matchedSeq = true;
         break;
       }
       if (!matchedSeq) {
         const cover = wordCoverage(norm, asked, blocked);
+        const exactCover = wordCoverage(norm, asked, blocked, false);
         // All typed words present only through a plural/singular variant
         // (`session tasks` vs `downloadTaskSession`) is a vocabulary-strength
         // match, not the literal typed words.
-        if (cover >= 0.99 && wordCoverage(norm, asked, blocked, false) >= 0.99) consider(0.95, goal.text, false, true, false, null, true);
-        else if (cover >= 0.99) consider(0.85, goal.text, false, false, false, null, false);
-        else if (cover >= 0.6) consider(0.45 * cover, goal.text, false, true);
+        if (cover >= 0.99 && exactCover >= 0.99) consider(0.95, goal.text, false, true, false, null, true, null, null, false);
+        else if (cover >= 0.99) consider(0.85, goal.text, false, false, false, null, false, null, null, true);
+        else if (cover >= 0.6) consider(0.45 * cover, goal.text, false, true, false, null, false, null, null, exactCover < 0.6);
       }
     }
   }
@@ -607,9 +653,10 @@ export function matchField(goal, name) {
   for (const term of goal.extraTerms || []) {
     const w = normalizeFieldName(term.word);
     if (!w || (w.length < 2 && !SINGLE_CHAR_CJK_CONCEPTS.has(w))) continue;
+    const exactTerm = (' ' + norm + ' ').includes(' ' + w + ' ');
     for (const at of wordSequenceMatches(norm, w)) {
       if (overlaps(blocked, at, w.length)) continue;
-      consider((norm === w ? 0.95 : 0.7) * (term.weight || 1), term.word, norm === w, false, false, at, false, w.length);
+      consider((norm === w ? 0.95 : 0.7) * (term.weight || 1), term.word, norm === w, false, false, at, false, w.length, null, !exactTerm);
       break;
     }
   }
@@ -625,7 +672,7 @@ export function matchField(goal, name) {
    * ただし打ち込まれた名前そのものが一致しているなら、上下しない
    * （`maxHp` を探している人に、`maxHp` を「上限だから」と下げる意味はない）。
    */
-  if (!best.literal) {
+  if (!best.literal && !(best.isPluralMatch && best.term === goal.text)) {
     const prefer = (vocab && vocab.prefer) || ['plain'];
     if (prefer.includes(best.role)) best.score *= 1;
     else if (best.role === 'max' || best.role === 'base' || best.role === 'min') best.score *= 0.45;
@@ -712,7 +759,7 @@ const SYNONYMS = [
   [/ジェム|(?:課金|魔法|魔晶|聖晶|有償|無償|ガチャ)石|(?:^|[\s、。])石(?:$|[\s、。をがはにのでへ])|\bgems?\b|jewel|diamond|crystal/i, ['gem', 'jewel', 'diamond', 'crystal', 'ジェム']],
   [/ガチャ|gacha|抽選|召喚/i, ['gacha', 'lottery', 'draw', 'summon', 'ガチャ']],
   [/プレミアム|サブスク|premium|\bvip\b|subscrib\w*|subscription/i, ['premium', 'vip', 'subscription', 'subscribe', 'entitlement', 'purchase', 'プレミアム']],
-  [/課金|購入|買|purchase|payment|iap|in-?app|sku|entitlement|storekit|receipt/i, ['purchase', 'payment', 'billing', 'receipt', 'iap', 'inapp', 'sku', 'entitlement', 'storekit', '購入']],
+  [/課金|購入|買|purchase|payment|\biap\b|in-?app|\bsku\b|entitlement|storekit|receipt/i, ['purchase', 'payment', 'billing', 'receipt', 'iap', 'inapp', 'sku', 'entitlement', 'storekit', '購入']],
   [/チート|改造|不正|cheat|jailbreak|frida(?!y)|tamper|\b(?:rooted|rooting|root[\s_-]*(?:detect|check|guard|jail|access|device|bypass))\b|magisk|ptrace|sslpinning/i, ['jailbreak', 'frida', 'tamper', 'cheat', 'rooted', 'rooting', 'magisk', 'ptrace', 'sslpinning', '改造', '不正']],
   [/ログイン|login|認証|\bauth(?:enticat\w*|oriz\w*|n|z)?\b/i, ['login', 'auth', 'signin', 'ログイン']],
   [/広告(?:を)?(?:消|非表示|削除|オフ|除去|なし|カット|ブロック)|remove[\s_-]*ads?|no[\s_-]*ads?|ad[\s_-]*free/i, ['noAds', 'removeAds', 'adFree', 'ad', 'ads', '広告']],
@@ -1629,4 +1676,45 @@ export function matchName(goal, name, precomputedNorm = undefined) {
   const mRaw = matchText(goal, name);
   if (mNorm && mRaw) return mNorm.score >= mRaw.score ? mNorm : mRaw;
   return mNorm || mRaw;
+}
+
+/** カテゴリ一覧の重複（同じ goalId / 同じラベル）を排除する。 */
+export function dedupeGoalCategories(goals = GOALS) {
+  if (!Array.isArray(goals)) return [];
+  const seenIds = new Set();
+  const seenLabels = new Set();
+  const out = [];
+  for (const g of goals) {
+    if (!g) continue;
+    const id = g.id != null ? String(g.id) : '';
+    const label = goalLabel(g).trim().toLowerCase();
+    if (id && seenIds.has(id)) continue;
+    if (label && seenLabels.has(label)) continue;
+    if (id) seenIds.add(id);
+    if (label) seenLabels.add(label);
+    out.push(g);
+  }
+  return out;
+}
+
+/** 同じ関数先頭アドレスの重複候補を排除する（先頭＝高順位を残す）。 */
+export function dedupeFunctionCandidates(candidates) {
+  if (!Array.isArray(candidates)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const c of candidates) {
+    if (!c) continue;
+    const rawAddr = c.addr ?? c.address;
+    if (rawAddr == null) {
+      out.push(c);
+      continue;
+    }
+    let key;
+    try { key = (typeof rawAddr === 'bigint' ? rawAddr : BigInt(rawAddr)).toString(); }
+    catch { key = String(rawAddr); }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(c);
+  }
+  return out;
 }

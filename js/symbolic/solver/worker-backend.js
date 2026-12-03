@@ -279,39 +279,41 @@ export class WorkerSolverBackend extends SolverBackend {
     const yieldEvery = requirePositiveSafeInteger(option('yieldEvery', 8192), 'yieldEvery');
     const exhaustiveMaxBvWidth = requirePositiveSafeInteger(option('exhaustiveMaxBvWidth', Math.min(8, maxBvWidth)), 'exhaustiveMaxBvWidth');
     if (exhaustiveMaxBvWidth > maxBvWidth) throw new TypeError('exhaustiveMaxBvWidth cannot exceed maxBvWidth');
-    super({ id, version, proofAuthority: PROOF_AUTHORITY.EXACT, isRemote: false, isWasm: false });
-    Object.assign(this, { maxBvWidth, maxAssignments, maxConstraints, maxExprNodes, maxExprDepth,
-      maxClauses, maxVariables, maxDecisions, maxPropagations, yieldEvery, exhaustiveMaxBvWidth, workerFactory });
-  }
-
-  baseCapabilities() {
-    const provider = this.maxBvWidth <= 8
+    const provider = maxBvWidth <= 8
       ? new ExhaustiveBvBackend({
-          maxBvWidth: this.maxBvWidth,
-          maxAssignments: this.maxAssignments,
-          maxConstraints: this.maxConstraints,
-          maxExprNodes: this.maxExprNodes,
-          maxExprDepth: this.maxExprDepth,
-          yieldEvery: this.yieldEvery,
+          maxBvWidth,
+          maxAssignments,
+          maxConstraints,
+          maxExprNodes,
+          maxExprDepth,
+          yieldEvery,
         })
       : new TieredBvBackend({
-          maxBvWidth: this.maxBvWidth,
-          exhaustiveMaxBvWidth: this.exhaustiveMaxBvWidth,
-          exhaustiveMaxAssignments: this.maxAssignments,
-          maxConstraints: this.maxConstraints,
-          maxExprNodes: this.maxExprNodes,
-          maxExprDepth: this.maxExprDepth,
-          maxVariables: this.maxVariables,
-          maxClauses: this.maxClauses,
-          maxDecisions: this.maxDecisions,
-          maxPropagations: this.maxPropagations,
-          yieldEvery: this.yieldEvery,
+          maxBvWidth,
+          exhaustiveMaxBvWidth,
+          exhaustiveMaxAssignments: maxAssignments,
+          maxConstraints,
+          maxExprNodes,
+          maxExprDepth,
+          maxVariables,
+          maxClauses,
+          maxDecisions,
+          maxPropagations,
+          yieldEvery,
         });
-    return {
+    const cachedBaseCapabilities = Object.freeze({
       ...provider.baseCapabilities(),
       executionIsolation: 'dedicated-worker',
       memoryBudgetClass: 'measured-only',
-    };
+    });
+    super({ id, version, proofAuthority: PROOF_AUTHORITY.EXACT, isRemote: false, isWasm: false });
+    Object.assign(this, { maxBvWidth, maxAssignments, maxConstraints, maxExprNodes, maxExprDepth,
+      maxClauses, maxVariables, maxDecisions, maxPropagations, yieldEvery, exhaustiveMaxBvWidth, workerFactory,
+      _cachedBaseCapabilities: cachedBaseCapabilities });
+  }
+
+  baseCapabilities() {
+    return { ...this._cachedBaseCapabilities };
   }
 
   createSession(options = {}) {

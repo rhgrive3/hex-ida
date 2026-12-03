@@ -111,8 +111,13 @@ function relationExpected(hypothesis, initial, input, bits, signed) {
   else if (op === 'or') result = x | v;
   else if (op === 'set' || op === 'assign') result = v;
   else return null;
-  if (hypothesis.clampMin != null && result < machineIntegerOrThrow(hypothesis.clampMin, 'clampMin')) result = machineIntegerOrThrow(hypothesis.clampMin, 'clampMin');
-  if (hypothesis.clampMax != null && result > machineIntegerOrThrow(hypothesis.clampMax, 'clampMax')) result = machineIntegerOrThrow(hypothesis.clampMax, 'clampMax');
+  const clampMin = hypothesis.clampMin != null ? machineIntegerOrThrow(hypothesis.clampMin, 'clampMin') : null;
+  const clampMax = hypothesis.clampMax != null ? machineIntegerOrThrow(hypothesis.clampMax, 'clampMax') : null;
+  if (clampMin != null && clampMax != null && clampMin > clampMax) {
+    throw new DebugAdapterError('invalid-hypothesis', 'clampMin must be less than or equal to clampMax');
+  }
+  if (clampMin != null && result < clampMin) result = clampMin;
+  if (clampMax != null && result > clampMax) result = clampMax;
   return normalizeInteger(result, bits, signed);
 }
 
@@ -134,6 +139,11 @@ export function compileExperiment(hypothesis, options = {}) {
   const initial = normalizeInteger(machineIntegerOrThrow(hypothesis.initial ?? options.initial ?? 100, 'initial'), fieldBits, signed);
   const argIndex = integerInRange(hypothesis.argumentIndex, 1, 0, 31, 'argumentIndex');
   if (fieldOffset != null && argIndex === 0) throw new DebugAdapterError('invalid-hypothesis', 'argumentIndex 0 conflicts with objectBase for field experiments');
+  if (hypothesis.clampMin != null && hypothesis.clampMax != null) {
+    const cMin = machineIntegerOrThrow(hypothesis.clampMin, 'clampMin');
+    const cMax = machineIntegerOrThrow(hypothesis.clampMax, 'clampMax');
+    if (cMin > cMax) throw new DebugAdapterError('invalid-hypothesis', 'clampMin must be less than or equal to clampMax');
+  }
   const pointerInput = hypothesis.argumentKind === 'pointer' || hypothesis.pointer === true;
   const customInputs = options.inputs != null;
   if (customInputs && !Array.isArray(options.inputs)) throw new DebugAdapterError('invalid-experiment-input', 'options.inputs must be an array');

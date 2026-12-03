@@ -953,14 +953,26 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
   currentEffectIndex = normalized.effects.length;
 
   if (normalized.unknown) {
-    emitUnknownEffects({
-      sourceEffectId: normalized.unknown.sourceEffectId,
-      origin: bundle.origin,
-      operation: null,
-    }, normalized.unknown.effect.reason, normalized.unknown.effect.categories, {
+    const indirectControlAlreadyEmitsUnknownControl =
+      bundle.controlEffect?.kind === 'indirect' &&
+      !(Array.isArray(bundle.controlEffect.targets) && bundle.controlEffect.targets.length > 0);
+    const categories = indirectControlAlreadyEmitsUnknownControl
+      ? normalized.unknown.effect.categories.filter((category) => category !== 'control')
+      : normalized.unknown.effect.categories;
+    const detail = {
       detail: normalized.unknown.effect.detail ?? null,
       preservation: normalized.unknown.effect.preservation,
-    }, bundle.completeness === 'unknown' ? 'unknown' : 'partial');
+    };
+    const severity = bundle.completeness === 'unknown' ? 'unknown' : 'partial';
+    if (categories.length) {
+      emitUnknownEffects({
+        sourceEffectId: normalized.unknown.sourceEffectId,
+        origin: bundle.origin,
+        operation: null,
+      }, normalized.unknown.effect.reason, categories, detail, severity);
+    } else {
+      addIssue(normalized.unknown.effect.reason, normalized.unknown.effect.categories, detail, severity);
+    }
   }
 
   function configuredTargetBlocks(target, role) {

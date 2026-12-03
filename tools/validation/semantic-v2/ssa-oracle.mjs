@@ -136,7 +136,7 @@ export function verifySsaCase(testCase, output) {
     if (String(reaching.variableKey ?? '') !== String(expectedUse.variableKey)) errors.push(`use ${expectedUse.sourceEntityId} reaches wrong variable`);
     if (expectedUse.reachingBlockId != null && String(reaching.blockId ?? '') !== String(expectedUse.reachingBlockId)) errors.push(`use ${expectedUse.sourceEntityId} reaches wrong block`);
     if (expectedUse.reachingKind != null && String(reaching.kind) !== String(expectedUse.reachingKind)) errors.push(`use ${expectedUse.sourceEntityId} reaches wrong definition kind`);
-    if (reaching.kind !== 'phi' && reaching.blockId != null && use.blockId != null) {
+    if (reaching.blockId != null && use.blockId != null) {
       const useDom = dominators.get(String(use.blockId));
       if (!useDom?.has(String(reaching.blockId))) errors.push(`reaching definition for ${expectedUse.sourceEntityId} does not dominate the use`);
     }

@@ -380,6 +380,7 @@ export function createPruningProxy(options = {}) {
 
   async function pruneRequestBody(rawBody) {
     // Returns the body to forward. Any failure returns the original bytes.
+    if (typeof pipeline.refreshMode === "function") pipeline.refreshMode();
     if (!config.usable) return rawBody;
     const isBuffer = Buffer.isBuffer(rawBody);
     const bodyText = isBuffer ? rawBody.toString("utf8") : rawBody;
@@ -405,7 +406,9 @@ export function createPruningProxy(options = {}) {
       });
 
       if (config.background && plan.stats.cacheMisses > 0) {
-        void pipeline.prewarm(extracted.items, { scope: `proxy:${upstreamUrl.host}`, taskText: lastUserText(parsed), mode: config.mode });
+        void Promise.resolve(
+          pipeline.prewarm(extracted.items, { scope: `proxy:${upstreamUrl.host}`, taskText: lastUserText(parsed), mode: config.mode }),
+        ).then(() => { saveProxyState(); }).catch(() => {});
       }
 
       if (config.mode !== "active") {
@@ -612,7 +615,7 @@ function lastUserText(body) {
   if (input) {
     for (let i = input.length - 1; i >= 0; i -= 1) {
       const entry = input[i];
-      if (entry && (entry.role === "user" || entry.type === "message")) {
+      if (entry && entry.role === "user" && (!entry.type || entry.type === "message")) {
         const content = entry.content;
         if (typeof content === "string") return content;
         if (Array.isArray(content)) {

@@ -51,6 +51,13 @@ struct SsaBuildOptions {
   bool run_optimize = true;
   const SsaSwitchHint* switch_hints = nullptr;
   uint32_t switch_hint_count = 0u;
+  // W3a: which pre-call registers are real call arguments and must stay live through DCE.
+  // Bits 0..8 = x0..x8 (x8 = indirect result / sret), bits 16..23 = v0..v7.
+  // Called once per OP_CALL / OP_ICALL with a snapshot; target = 0 for OP_ICALL.
+  // null (default) = old behavior (snapshots are not roots).
+  using SsaCallArgRootFn = uint32_t (*)(void* user, uint32_t call_inst_id, uint64_t target);
+  SsaCallArgRootFn call_arg_roots = nullptr;
+  void* call_arg_roots_user = nullptr;
 };
 
 // Register state reaching a call, captured immediately before each OP_CALL / OP_ICALL
@@ -126,6 +133,10 @@ struct SsaFunction {
   SsaCallRegSnapshot* call_snaps = nullptr;
   uint32_t num_call_snaps = 0u;
   uint32_t call_snap_cap = 0u;
+
+  // W3a: copied from SsaBuildOptions by build_arm64_ssa() for optimize_arm64_ssa().
+  SsaBuildOptions::SsaCallArgRootFn call_arg_roots = nullptr;
+  void* call_arg_roots_user = nullptr;
 
   bool dominates(int32_t d, int32_t n) const {
     if (d < 0 || n < 0) return false;

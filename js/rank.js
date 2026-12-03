@@ -595,10 +595,11 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     return list;
   };
   const getCallers = (addr) => {
-    if (!callersCache) return program.callersOf(addr, 40);
+    const query = (a) => (typeof program.allCallersOf === 'function' ? program.allCallersOf(a, 40) : program.callersOf(a, 40));
+    if (!callersCache) return query(addr);
     let list = callersCache.get(addr);
     if (list === undefined) {
-      list = program.callersOf(addr, 40);
+      list = query(addr);
       callersCache.set(addr, list);
     }
     return list;

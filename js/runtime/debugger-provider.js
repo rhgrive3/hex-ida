@@ -189,10 +189,13 @@ export class DebuggerProvider extends DebugAdapterRuntimeProvider {
       session.assertAdmissible();
       // #9008: next-generation events observed during the handoff window are
       // buffered for replay at commit instead of reaching the old-epoch normalizer.
-      if (epochHandoffCapture != null && rawEnvelopeEpoch(raw) === epochHandoffCapture.epoch) {
-        if (epochHandoffCapture.events.length >= normalizer.maxEvents) epochHandoffCapture.overflowed = true;
-        else epochHandoffCapture.events.push(raw);
-        return null;
+      if (epochHandoffCapture != null) {
+        const rawEpoch = rawEnvelopeEpoch(raw);
+        if (rawEpoch === epochHandoffCapture.epoch || rawEpoch == null) {
+          if (epochHandoffCapture.events.length >= normalizer.maxEvents) epochHandoffCapture.overflowed = true;
+          else epochHandoffCapture.events.push(raw);
+          return null;
+        }
       }
       const event = normalizer.push(raw);
       if (!event) return null;
@@ -278,7 +281,7 @@ export class DebuggerProvider extends DebugAdapterRuntimeProvider {
         // #8891: adapter-touching refresh is a stateful capability — revoke it for
         // a closing/closed session so a stale handle cannot drive the shared adapter.
         session.assertAdmissible();
-        if (!this.adapter.capabilities?.modules || typeof this.adapter.getModules !== 'function') return session.modules.active();
+        if (session.negotiated === false || !this.adapter.capabilities?.modules || typeof this.adapter.getModules !== 'function') return session.modules.active();
         // #8686: capture the epoch and claim publication authority before the
         // first await, and register a session-owned operation so
         // newProviderEpoch()/close() abort an in-flight request even if the
@@ -335,7 +338,9 @@ export class DebuggerProvider extends DebugAdapterRuntimeProvider {
         return modules;
       },
     });
-    session.facets = Object.freeze({ ...session.facets, debugger: debuggerFacet });
+    if (originalDebugger || session.negotiated !== false) {
+      session.facets = Object.freeze({ ...session.facets, debugger: debuggerFacet });
+    }
 
     const originalClose = session.close.bind(session);
     session.close = async () => {
@@ -344,33 +349,34 @@ export class DebuggerProvider extends DebugAdapterRuntimeProvider {
       return originalClose();
     };
     session.newProviderEpoch = (reason = 'debugger-provider-epoch-changed') => {
-      if (session.closed) throw new DebugAdapterError('runtime-session-closed', 'runtime provider session is closed');
+      session.assertAdmissible();
       const prevEpoch = session.epoch;
       const next = prevEpoch + 1;
       const capture = { epoch: next, events: [], overflowed: false };
       epochHandoffCapture = capture;
+      let committed;
       try {
         if (typeof this.adapter.setEpoch === 'function') this.adapter.setEpoch(next);
         else if (typeof this.adapter.nextEpoch === 'function') this.adapter.nextEpoch();
+        if (capture.overflowed) {
+          let rolledBack = false;
+          if (typeof this.adapter.setEpoch === 'function') {
+            try {
+              this.adapter.setEpoch(prevEpoch);
+              rolledBack = true;
+            } catch {}
+          }
+          if (!rolledBack) {
+            Promise.resolve(session.close()).catch(() => {});
+          }
+          throw new DebugAdapterError('runtime-epoch-handoff-overflow',
+            'next-generation events exceeded the handoff buffer; the epoch transition fails closed');
+        }
+        committed = session.newEpoch(reason);
+        normalizer.resetEpoch(committed);
       } finally {
         epochHandoffCapture = null;
       }
-      if (capture.overflowed) {
-        let rolledBack = false;
-        if (typeof this.adapter.setEpoch === 'function') {
-          try {
-            this.adapter.setEpoch(prevEpoch);
-            rolledBack = true;
-          } catch {}
-        }
-        if (!rolledBack) {
-          Promise.resolve(session.close()).catch(() => {});
-        }
-        throw new DebugAdapterError('runtime-epoch-handoff-overflow',
-          'next-generation events exceeded the handoff buffer; the epoch transition fails closed');
-      }
-      const committed = session.newEpoch(reason);
-      normalizer.resetEpoch(committed);
       // #9008: commit cleared the queue/epoch context; replay the captured
       // transition events first so the next epoch's canonical queue starts
       // with the handoff lifecycle the producer actually emitted.

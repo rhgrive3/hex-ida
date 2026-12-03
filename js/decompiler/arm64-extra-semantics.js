@@ -155,9 +155,9 @@ function lowerSbfizExpr(srcExpr, lsb, width, bits) {
   const sType = bits === 32 ? 'int32_t' : 'int64_t';
   if (width === bits) return `(${uType})(${srcExpr})`;
   const lshift = bits - width;
-  const rshift = bits - width - lsb;
-  if (rshift === 0) return `((${uType})(${srcExpr}) << ${lshift})`;
-  return `(${uType})((${sType})((${uType})(${srcExpr}) << ${lshift}) >> ${rshift})`;
+  const sext = `(${uType})((${sType})((${uType})(${srcExpr}) << ${lshift}) >> ${lshift})`;
+  if (lsb === 0) return sext;
+  return `(${sext} << ${lsb})`;
 }
 
 function lowerUbfxExpr(srcExpr, lsb, width, bits) {
@@ -790,13 +790,21 @@ function lowerOne(payload, { standardC = false, cmpCtx = null, canonicalGpNames 
         : lowerUbfizExpr(src.name, lsb, fieldWidth, dst.bits);
       return `${dst.name} = ${expr};`;
     }
+    const dstRaw = reg(operands[0]);
     const dst = gpFullWidthRegister(operands[0]);
     const src = gpFullWidthRegister(operands[1]);
     const lsb = parseImm(operands[2]);
     const fieldWidth = parseImm(operands[3]);
     if (!dst || !src) return null;
+    const widthBits = dstRaw?.bits === 32 ? 32 : 64;
     if (lsb == null || fieldWidth == null) return null;
-    if (lsb < 0 || fieldWidth < 1 || lsb + fieldWidth > 64) return null;
+    if (lsb < 0 || fieldWidth < 1 || lsb + fieldWidth > widthBits) return null;
+    if (widthBits === 32) {
+      const expr = mnemonic === 'sbfiz'
+        ? lowerSbfizExpr(src.name, lsb, fieldWidth, 32)
+        : lowerUbfizExpr(src.name, lsb, fieldWidth, 32);
+      return `${dst.name} = (uint64_t)${expr};`;
+    }
     return `${dst.name} = __a64_${mnemonic}_64(${src.name}, ${lsb}, ${fieldWidth});`;
   }
 
@@ -1013,8 +1021,8 @@ export function lowerArm64RawAssembly(result, options = {}) {
         lastCmp = null;
       }
     } else if (lastCmp) {
-      const wKey = asmWrittenRegKey(payload);
-      if (wKey && cmpReferencesAnyReg(lastCmp, [wKey])) lastCmp = null;
+      const wKeys = asmWrittenRegKeys(payload);
+      if (wKeys.length && cmpReferencesAnyReg(lastCmp, wKeys)) lastCmp = null;
     }
     line.text = semantic;
     line.note = line.note || 'Exact ARM64 instruction semantics lowered from the raw fallback.';

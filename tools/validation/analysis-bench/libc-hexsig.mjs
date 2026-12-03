@@ -267,7 +267,7 @@ export async function buildLibcHexSigIndex(workDir, archives = DEFAULT_ARCHIVE_P
   const byName = new Map();
   for (const e of allRawEntries) {
     const prev = byName.get(e.symbolName);
-    if (!prev || (e.bind === 1 && prev.bind !== 1) || (e.tailLen > prev.tailLen)) {
+    if (!prev || (e.bind === 1 && prev.bind !== 1) || (e.bind === prev.bind && e.tailLen > prev.tailLen)) {
       byName.set(e.symbolName, e);
     }
   }

@@ -234,7 +234,8 @@ export async function loadHexSigPack(packMeta, {
     compressed = new Uint8Array(compressed);
   }
 
-  if (verifySha256) {
+  const isGzip = compressed.byteLength >= 2 && compressed[0] === 0x1f && compressed[1] === 0x8b;
+  if (verifySha256 && isGzip) {
     const actualGzSha = await computeSha256Hex(compressed);
     if (actualGzSha.toLowerCase() !== packMeta.gzipSha256.toLowerCase()) {
       throw new Error(`hexsig-hub: gzip SHA-256 mismatch for ${packMeta.packId}`);

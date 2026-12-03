@@ -458,7 +458,7 @@ const TYPE_SPEC_KEYWORDS = new Set([
 // Stage 3 & 4: Recursive-Descent Parser + 2-Pass Layout Calculation
 // ---------------------------------------------------------------------------
 export function parseLocalTypesHeader(source, options = {}) {
-  const abi = { ...DEFAULT_ABI_ADAPTER, ...(options.abiAdapter || {}) };
+  const abi = { ...DEFAULT_ABI_ADAPTER, ...(options.abi || {}), ...(options.abiAdapter || {}) };
   const maxDepth = options.maxDepth ?? PARSER_MAX_DEPTH;
   const { code, defines, includes } = preprocessC11Header(source);
   const tokens = tokenizeC11(code);
@@ -496,12 +496,20 @@ export function parseLocalTypesHeader(source, options = {}) {
   }
 
   function skipAttributes() {
+    let isPacked = false;
     while (pos < tokens.length) {
       const t = peek();
       if (!t) break;
       if (t.value === '__attribute__' || t.value === '__declspec' || t.value === '__asm__' || t.value === '__asm' || t.value === '_Alignas' || t.value === 'alignas') {
         consume();
-        if (peek()?.value === '(') skipBalanced('(', ')');
+        if (peek()?.value === '(') {
+          const attrStart = pos;
+          skipBalanced('(', ')');
+          if (t.value === '__attribute__') {
+            const attrText = tokens.slice(attrStart, pos).map((tok) => tok.value).join('');
+            if (attrText.includes('packed')) isPacked = true;
+          }
+        }
         continue;
       }
       if (SKIP_QUALIFIERS.has(t.value)) {
@@ -511,6 +519,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
       break;
     }
+    return { isPacked };
   }
 
   function panicRecover() {
@@ -594,13 +603,14 @@ export function parseLocalTypesHeader(source, options = {}) {
 
   function parseStructOrUnionSpecifier(tagKind, depth = 0) {
     const startTok = consume(); // 'struct' or 'union'
-    skipAttributes();
-    let isPacked = false;
+    const preAttr1 = skipAttributes();
+    let isPacked = Boolean(preAttr1.isPacked);
     let name = null;
     if (peek()?.type === 'ident') {
       name = consume().value;
     }
-    skipAttributes();
+    const preAttr2 = skipAttributes();
+    if (preAttr2.isPacked) isPacked = true;
 
     const targetMap = tagKind === 'union' ? unions : structs;
     if (peek()?.value === '{') {
@@ -934,6 +944,20 @@ export function parseLocalTypesHeader(source, options = {}) {
               params.push({ name: pName, type: pType });
               continue;
             }
+          } else if (match(':')) {
+            selector += ':';
+            let pType = { kind: 'primitive', name: 'id', ptrDepth: 0, isConst: false };
+            if (match('(')) {
+              pType = parseTypeSpecifier(0) || pType;
+              while (pos < tokens.length && peek()?.value !== ')') {
+                if (peek()?.value === '*') pType.ptrDepth++;
+                consume();
+              }
+              match(')');
+            }
+            const pName = peek()?.type === 'ident' ? consume().value : `arg${params.length}`;
+            params.push({ name: pName, type: pType });
+            continue;
           } else {
             consume();
           }
@@ -1068,9 +1092,31 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (typeRef.kind === 'enum') {
       return { size: 4, align: 4 };
     }
+    const resolvePrimitiveForAbi = (primName) => {
+      const ptrSize = abi.ptrSize ?? 8;
+      const ptrAlign = abi.ptrAlign ?? ptrSize;
+      const longSize = abi.longSize ?? ptrSize;
+      const longAlign = abi.longAlign ?? longSize;
+      if (
+        primName === 'long' || primName === 'long int' || primName === 'signed long'
+        || primName === 'unsigned long' || primName === 'unsigned long int'
+      ) {
+        return { size: longSize, align: longAlign };
+      }
+      if (
+        primName === 'size_t' || primName === 'ssize_t' || primName === 'ptrdiff_t'
+        || primName === 'intptr_t' || primName === 'uintptr_t'
+        || primName === 'id' || primName === 'SEL' || primName === 'Class'
+        || primName === 'NSInteger' || primName === 'NSUInteger' || primName === 'CGFloat'
+      ) {
+        return { size: ptrSize, align: ptrAlign };
+      }
+      const prim = BUILTIN_PRIMITIVES.get(primName);
+      return prim ? { size: prim.size, align: prim.align } : null;
+    };
     if (typeRef.kind === 'primitive') {
-      const prim = BUILTIN_PRIMITIVES.get(typeRef.name);
-      if (prim) return { size: prim.size, align: prim.align };
+      const prim = resolvePrimitiveForAbi(typeRef.name);
+      if (prim) return prim;
       return { size: 4, align: 4 };
     }
     if (typeRef.kind === 'struct' || typeRef.kind === 'union') {
@@ -1082,8 +1128,8 @@ export function parseLocalTypesHeader(source, options = {}) {
       return { size: def.size, align: def.align };
     }
     if (typeRef.kind === 'named') {
-      const prim = BUILTIN_PRIMITIVES.get(typeRef.name);
-      if (prim) return { size: prim.size, align: prim.align };
+      const prim = resolvePrimitiveForAbi(typeRef.name);
+      if (prim) return prim;
       if (typedefs.has(typeRef.name) && !visiting.has(`td:${typeRef.name}`)) {
         const nextVisit = new Set(visiting);
         nextVisit.add(`td:${typeRef.name}`);
@@ -1236,6 +1282,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     defines,
     includes,
     diagnostics,
+    abi,
   };
 }
 
@@ -1314,15 +1361,6 @@ export function compileParsedHeaderToIr(parsed, {
     if (typeRef.kind === 'named') {
       const prim = BUILTIN_PRIMITIVES.get(typeRef.name);
       if (prim) return makeHexTypeId({ baseTilId: prim.tilId, ptrDepth, isConst });
-      if (typeNameToTid.has(typeRef.name)) {
-        const tid = typeNameToTid.get(typeRef.name);
-        const kindTag = parsed.unions.has(typeRef.name)
-          ? HEX_KIND.UNION
-          : parsed.structs.has(typeRef.name)
-            ? HEX_KIND.STRUCT
-            : HEX_KIND.SCALAR;
-        return makeHexTypeId({ baseTilId: tid, ptrDepth, isConst, kindTag });
-      }
       if (parsed.typedefs.has(typeRef.name)) {
         const target = parsed.typedefs.get(typeRef.name);
         const merged = {
@@ -1332,8 +1370,54 @@ export function compileParsedHeaderToIr(parsed, {
         };
         return typeRefToHexTypeId(merged, depth + 1);
       }
+      if (typeNameToTid.has(typeRef.name)) {
+        const tid = typeNameToTid.get(typeRef.name);
+        const kindTag = parsed.unions.has(typeRef.name)
+          ? HEX_KIND.UNION
+          : parsed.structs.has(typeRef.name)
+            ? HEX_KIND.STRUCT
+            : HEX_KIND.SCALAR;
+        return makeHexTypeId({ baseTilId: tid, ptrDepth, isConst, kindTag });
+      }
     }
     return makeHexTypeId({ baseTilId: TIL_PRIM.VOID, ptrDepth, isConst });
+  }
+
+  function resolveTypeRefBits(typeRef, depth = 0) {
+    const ptrBits = (parsed.abi?.ptrSize ?? 8) * 8;
+    const longBits = (parsed.abi?.longSize ?? parsed.abi?.ptrSize ?? 8) * 8;
+    if (!typeRef || depth > 12) return ptrBits;
+    if ((typeRef.ptrDepth || 0) > 0 || typeRef.isFuncPtr) return ptrBits;
+    if (typeRef.kind === 'primitive') {
+      if (
+        typeRef.name === 'long' || typeRef.name === 'long int' || typeRef.name === 'signed long'
+        || typeRef.name === 'unsigned long' || typeRef.name === 'unsigned long int'
+      ) return longBits;
+      const prim = BUILTIN_PRIMITIVES.get(typeRef.name);
+      return prim ? Math.min(255, prim.size * 8) : 32;
+    }
+    if (typeRef.kind === 'struct') {
+      return Math.min(255, (parsed.structs.get(typeRef.name)?.size || 0) * 8);
+    }
+    if (typeRef.kind === 'union') {
+      return Math.min(255, (parsed.unions.get(typeRef.name)?.size || 0) * 8);
+    }
+    if (typeRef.kind === 'enum') return 32;
+    if (typeRef.kind === 'named') {
+      const prim = BUILTIN_PRIMITIVES.get(typeRef.name);
+      if (prim) return Math.min(255, prim.size * 8);
+      if (parsed.typedefs.has(typeRef.name)) {
+        return resolveTypeRefBits(parsed.typedefs.get(typeRef.name), depth + 1);
+      }
+      if (parsed.structs.has(typeRef.name)) {
+        return Math.min(255, (parsed.structs.get(typeRef.name)?.size || 0) * 8);
+      }
+      if (parsed.unions.has(typeRef.name)) {
+        return Math.min(255, (parsed.unions.get(typeRef.name)?.size || 0) * 8);
+      }
+      if (parsed.enums.has(typeRef.name)) return 32;
+    }
+    return ptrBits;
   }
 
   for (const [name, td] of parsed.typedefs.entries()) {
@@ -1341,7 +1425,7 @@ export function compileParsedHeaderToIr(parsed, {
       const hex = typeRefToHexTypeId(td);
       allocTid(name, {
         kind: (hex >>> 21) & 0x07,
-        bits: 64,
+        bits: resolveTypeRefBits(td),
         qualifiers: td.isConst ? TYPE_QUAL.CONST : 0,
         pointeeTid: hex & 0xFFFF,
       });
@@ -1356,6 +1440,24 @@ export function compileParsedHeaderToIr(parsed, {
       name,
       totalSize: s.size,
       members: s.members.map((m) => ({
+        offset: m.offset,
+        name: m.name,
+        hexType: typeRefToHexTypeId(m.type),
+        size: m.size,
+        bfLsb: m.bfLsb || 0,
+        bfWidth: m.bfWidth || 0,
+      })),
+    });
+  }
+
+  for (const [name, u] of parsed.unions.entries()) {
+    if (u.layoutState !== 'defined') continue;
+    const tid = typeNameToTid.get(name);
+    structLayouts.push({
+      tid,
+      name,
+      totalSize: u.size,
+      members: u.members.map((m) => ({
         offset: m.offset,
         name: m.name,
         hexType: typeRefToHexTypeId(m.type),

@@ -190,8 +190,19 @@ export function createCxxQueryPlanner({symbols,classEvidence,isExecutable=()=>fa
         return Object.freeze(scoreRows(phrase).filter(row=>row.score>0&&!excludeOwners.has(row.className)).slice(0,maxFunctions).map(Object.freeze));
       }
       const ACCESSOR_VERB_RE = /^(?:get|set|add|sub|update|damage|spend|is|has)/i;
+      const maxSizeBig = maxDeclaredSizeBytes != null ? BigInt(maxDeclaredSizeBytes) : null;
       const eligible = scoreRows(phrase)
-        .filter(row=>row.score>0&&!excludeOwners.has(row.className)&&(row.sizeBytes==null||row.sizeBytes<=maxDeclaredSizeBytes))
+        .filter(row => {
+          if (!(row.score > 0 && !excludeOwners.has(row.className))) return false;
+          if (maxSizeBig != null) {
+            if (typeof row.declaredSizeBytes === 'bigint') {
+              if (row.declaredSizeBytes <= 0n || row.declaredSizeBytes > maxSizeBig) return false;
+            } else if (row.sizeBytes != null && Number(row.sizeBytes) > maxDeclaredSizeBytes) {
+              return false;
+            }
+          }
+          return true;
+        })
         .map(row => {
           const leaf = String(row.methodName || row.name || '').split('(')[0].split('::').at(-1) || '';
           const verbBoost = ACCESSOR_VERB_RE.test(leaf) ? 0.5 : 0;

@@ -86,7 +86,7 @@ test('worker-entry handleOpenJevSystemOne enforces full origin x method x status
     function assertAllowedCorsHeaders(res, origin) {
       assert.equal(res.headers.get('access-control-allow-origin'), origin);
       assert.equal(res.headers.get('access-control-allow-methods'), 'POST, OPTIONS');
-      assert.equal(res.headers.get('access-control-allow-headers'), 'Content-Type, Authorization');
+      assert.equal(res.headers.get('access-control-allow-headers'), 'Content-Type, Authorization, X-Hex-AI-Capability');
       assert.equal(res.headers.get('access-control-allow-credentials'), null);
       assertOpenJevVaryNoStore(res);
       assert.equal(res.headers.get('cross-origin-resource-policy'), 'cross-origin');

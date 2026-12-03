@@ -122,10 +122,13 @@ export default {
     if (url.pathname === '/runtime/bootstrap') return runtimeBootstrap(request, env, url);
     if (url.pathname.startsWith('/_runtime/')) return protectedRuntime(request, env, url);
     if (isPrivatePath(url.pathname)) return new Response('Not Found', { status: 404, headers: securityHeaders() });
-    if (url.pathname === '/api/jev/systemone') return handleOpenJevSystemOne(request, { env });
+    if (url.pathname === '/api/jev/systemone') {
+      return handleOpenJevSystemOne(request, { env, requireCapability: true, requireQuota: true });
+    }
     if (url.pathname.startsWith('/api/')) {
       const origin = request.headers.get('origin');
       if (request.method === 'OPTIONS') return apiPreflight(origin);
+      let verifiedAuth = null;
       if (isProviderSpendPath(url.pathname)) {
         const capability = request.headers.get(AI_CAPABILITY_HEADER);
         const verifyOptions = {
@@ -143,12 +146,30 @@ export default {
           verifyOptions.subject = hex;
           verifyOptions.requireSubject = true;
         }
-        const authorized = AI_CAPABILITY_SIGNING_KEY && await verifyAICapability(capability, verifyOptions);
-        if (!authorized) return withApiCors(json({ error: { code: 'unauthorized', message: 'A valid Hex AI capability is required.' } }, 401), origin);
+        const sessionHeader = request.headers.get('x-hex-session');
+        if (sessionHeader !== null && !/^[A-Za-z0-9._:-]{1,128}$/.test(sessionHeader.trim())) {
+          return withApiCors(json({ error: { code: 'invalid_session', message: 'Invalid X-Hex-Session header.' } }, 401), origin);
+        }
+        if (AI_CAPABILITY_SIGNING_KEY && typeof capability === 'string' && capability.length > 0) {
+          try {
+            const verifiedCap = await verifyAICapability(capability, verifyOptions);
+            if (verifiedCap && typeof verifiedCap.sid === 'string' && verifiedCap.sid.trim()) {
+              verifiedAuth = {
+                sid: verifiedCap.sid.trim(),
+                bid: verifiedCap.bid,
+                jti: verifiedCap.jti,
+                exp: verifiedCap.exp,
+              };
+            }
+          } catch {
+            verifiedAuth = null;
+          }
+        }
+        if (!verifiedAuth) return withApiCors(json({ error: { code: 'unauthorized', message: 'A valid Hex AI capability is required.' } }, 401), origin);
       }
-      return withApiCors(await worker.fetch(request, env, executionCtx), origin);
+      return withApiCors(await worker.fetch(request, env, executionCtx, verifiedAuth), origin);
     }
-    return worker.fetch(request, env, executionCtx);
+    return withStandaloneDocumentHeaders(await worker.fetch(request, env, executionCtx), url.pathname);
   },
 };
 
@@ -207,7 +228,7 @@ async function readBoundedOpenJevText(message, limit = OPENJEV_MAX_BODY_BYTES, {
   return new TextDecoder('utf-8', { fatal: false }).decode(joined);
 }
 
-async function handleOpenJevSystemOne(request, { fetchImpl = (...args) => fetch(...args), timeoutMs = OPENJEV_DEFAULT_TIMEOUT_MS, env = null } = {}) {
+async function handleOpenJevSystemOne(request, { fetchImpl = (...args) => fetch(...args), timeoutMs = OPENJEV_DEFAULT_TIMEOUT_MS, env = null, requireCapability = false, requireQuota = false } = {}) {
   const origin = request.headers.get('origin');
   const workerOrigin = new URL(request.url).origin;
   if (request.method === 'OPTIONS') return openJevPreflight(origin, workerOrigin);
@@ -215,6 +236,26 @@ async function handleOpenJevSystemOne(request, { fetchImpl = (...args) => fetch(
     return withOpenJevCors(json({ error: { code: 'origin_not_allowed', message: 'Origin not allowed.' } }, 403), origin, workerOrigin);
   }
   if (request.method !== 'POST') return withOpenJevCors(methodNotAllowed('POST, OPTIONS'), origin, workerOrigin);
+  if (requireCapability) {
+    if (!AI_CAPABILITY_SIGNING_KEY) {
+      return withOpenJevCors(json({ error: { code: 'auth_unavailable', message: 'Hex AI capability verification is unavailable.' } }, 503), origin, workerOrigin);
+    }
+    const capability = request.headers.get(AI_CAPABILITY_HEADER);
+    let verifiedCap = null;
+    if (typeof capability === 'string' && capability.length > 0) {
+      try {
+        verifiedCap = await verifyAICapability(capability, {
+          signingKey: AI_CAPABILITY_SIGNING_KEY,
+          buildId: RUNTIME_BUILD.manifest.buildId,
+        });
+      } catch {
+        verifiedCap = null;
+      }
+    }
+    if (!verifiedCap || typeof verifiedCap.sid !== 'string' || !verifiedCap.sid.trim()) {
+      return withOpenJevCors(json({ error: { code: 'unauthorized', message: 'A valid Hex AI capability is required.' } }, 401), origin, workerOrigin);
+    }
+  }
   const auth = request.headers.get('authorization') || '';
   const bearerMatch = /^Bearer[ \t]+([^\s\x00-\x1f\x7f]{12,512})$/i.exec(auth);
   if (!bearerMatch) {
@@ -231,7 +272,10 @@ async function handleOpenJevSystemOne(request, { fetchImpl = (...args) => fetch(
   }
   let quotaLease = null;
   const quotaBinding = env?.AI_QUOTA;
-  if (quotaBinding && (typeof quotaBinding.getByName === 'function' || (typeof quotaBinding.idFromName === 'function' && typeof quotaBinding.get === 'function'))) {
+  if ((requireQuota || env != null) && (!quotaBinding || (typeof quotaBinding.getByName !== 'function' && !(typeof quotaBinding.idFromName === 'function' && typeof quotaBinding.get === 'function')))) {
+    return withOpenJevCors(json({ error: { code: 'quota_unavailable', message: 'OpenJev rate limit enforcement is unavailable.' } }, 503), origin, workerOrigin);
+  }
+  if (quotaBinding) {
     try {
       const ip = (request.headers.get('cf-connecting-ip') || '').trim().slice(0, 128) || 'unknown';
       const tokenHash = await shortHash(bearerMatch[1]);
@@ -509,6 +553,18 @@ function isPrivatePath(path) {
 async function asset(env, url, path) { if (!env.ASSETS?.fetch) return new Response(null, { status: 503 }); return env.ASSETS.fetch(new Request(new URL(path, url.origin), { method: 'GET' })); }
 function methodNotAllowed(allow) { return new Response('Method Not Allowed', { status: 405, headers: { ...securityHeaders(), allow } }); }
 function securityHeaders() { return { 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cross-origin-resource-policy': 'same-site' }; }
+function withStandaloneDocumentHeaders(response, pathname) {
+  const ct = (response.headers.get('content-type') || '').toLowerCase();
+  const isHtmlDoc = ct.includes('text/html') || pathname === '/' || pathname === '/index.html';
+  if (!isHtmlDoc) return response;
+  const headers = new Headers(response.headers);
+  if (!headers.has('content-security-policy')) headers.set('content-security-policy', "frame-ancestors 'none'");
+  if (!headers.has('cache-control')) headers.set('cache-control', 'no-cache, no-store, must-revalidate');
+  for (const [k, v] of Object.entries(securityHeaders())) {
+    if (!headers.has(k)) headers.set(k, v);
+  }
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
 function embedDocumentHeaders() { return new Headers({ 'content-security-policy': 'frame-ancestors https://chatgpt.com https://chat.openai.com', 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' }); }
 function utf8(value) { return new TextEncoder().encode(String(value)); }
 async function shortHash(value) { const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', utf8(value))); return encodeBase64URL(digest.slice(0, 12)); }
@@ -551,7 +607,7 @@ function openJevPreflight(origin, workerOrigin) {
       ...securityHeaders(),
       'access-control-allow-origin': origin,
       'access-control-allow-methods': 'POST, OPTIONS',
-      'access-control-allow-headers': 'Content-Type, Authorization',
+      'access-control-allow-headers': 'Content-Type, Authorization, X-Hex-AI-Capability',
       'access-control-max-age': '86400',
       vary: 'Origin',
       'cache-control': 'no-store',
@@ -566,7 +622,7 @@ function withOpenJevCors(response, origin, workerOrigin) {
   if (isAllowedOpenJevOrigin(origin, workerOrigin)) {
     headers.set('access-control-allow-origin', origin);
     headers.set('access-control-allow-methods', 'POST, OPTIONS');
-    headers.set('access-control-allow-headers', 'Content-Type, Authorization');
+    headers.set('access-control-allow-headers', 'Content-Type, Authorization, X-Hex-AI-Capability');
     headers.set('cross-origin-resource-policy', 'cross-origin');
     headers.delete('access-control-allow-credentials');
   }

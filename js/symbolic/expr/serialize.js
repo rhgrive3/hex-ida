@@ -342,7 +342,13 @@ function plainNodeToExpr(plain, depth = 0, budget = { nodes: 0, bytes: 0 }) {
     case EXPR_KIND.FRESH_SYMBOL: {
       if (typeof plain.name === 'string') chargeScalarBytes(budget, plain.name.length);
       if (typeof plain.symbolId === 'string') chargeScalarBytes(budget, plain.symbolId.length);
-      const safeMeta = plain.meta && typeof plain.meta === 'object' ? admitDetailPayload(plain.meta, budget) : {};
+      let safeMeta = {};
+      if (plain.meta !== undefined && plain.meta !== null) {
+        if (typeof plain.meta !== 'object' || Array.isArray(plain.meta)) {
+          throw new TypeError('plainToExpr: fresh symbol meta must be a plain object when present');
+        }
+        safeMeta = admitDetailPayload(plain.meta, budget);
+      }
       // Restore the saved canonical symbolId. Discarding a present malformed ID
       // would silently rebind the serialized symbol to a fresh identity. Only
       // legacy payloads where the ID is missing or a blank string may allocate

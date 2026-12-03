@@ -26,12 +26,43 @@ if (document.readyState === 'loading') {
   stopSmartAppBannerSuppression();
 }
 
-if (isTopLevelWindow()) boot().catch(showFailure);
+if (isTopLevelWindow() || isAllowedEmbedFrame()) boot().catch(showFailure);
 else globalThis.__HEX_SECURE_LOADER_SKIPPED__ = 'nested-frame';
 
 function isTopLevelWindow() {
   try { return globalThis.self === globalThis.top; }
   catch { return false; }
+}
+
+function isAllowedEmbedFrame() {
+  try {
+    const pathname = RUNTIME_HOST_LOCATION?.pathname || globalThis.location?.pathname || '';
+    if (pathname !== '/embed/chatgpt') return false;
+    const frameOrigin = RUNTIME_HOST_LOCATION?.origin || globalThis.location?.origin || '';
+    if (!frameOrigin || !HEX_ORIGIN || !/^https?:\/\//.test(HEX_ORIGIN) || frameOrigin !== HEX_ORIGIN) {
+      return false;
+    }
+    const allowedParentOrigins = new Set(['https://chatgpt.com', 'https://chat.openai.com', HEX_ORIGIN]);
+    const ancestorOrigins = globalThis.location?.ancestorOrigins;
+    if (ancestorOrigins && ancestorOrigins.length > 0) {
+      return allowedParentOrigins.has(String(ancestorOrigins[0] || ''));
+    }
+    const referrer = typeof globalThis.document?.referrer === 'string' ? globalThis.document.referrer : '';
+    if (referrer) {
+      try {
+        return allowedParentOrigins.has(new URL(referrer).origin);
+      } catch {
+        return false;
+      }
+    }
+    try {
+      const parentOrigin = globalThis.parent?.location?.origin;
+      if (parentOrigin) return allowedParentOrigins.has(parentOrigin);
+    } catch {
+      // Cross-origin parent without ancestorOrigins/referrer (e.g., no-referrer); frame origin & path verified.
+    }
+    return true;
+  } catch { return false; }
 }
 
 async function boot() {
@@ -41,7 +72,11 @@ async function boot() {
   let error = null;
   for (let attempt = 0; attempt <= RETRIES; attempt++) {
     try { await loadRuntime(); status.remove(); return; }
-    catch (value) { error = value; if (attempt < RETRIES) await delay(400 * (attempt + 1)); }
+    catch (value) {
+      error = value;
+      if (value?.nonRetryable || value?.status === 409) break;
+      if (attempt < RETRIES) await delay(400 * (attempt + 1));
+    }
   }
   throw error;
 }
@@ -178,7 +213,17 @@ async function fetchJson(url, init = {}) {
     const response = await fetch(url, { ...init, signal: attempt.signal, method: init.method || 'GET', credentials: 'omit', mode: 'cors', cache: 'no-store' });
     if (response.status !== 200) {
       try { await response.body?.cancel?.(); } catch {}
-      throw new Error(`Hex runtime bootstrap failed (${response.status}).`);
+      /** @type {any} */ const err = new Error(
+        response.status === 409
+          ? 'Hex runtime loader build is outdated (409 wrong-build). Please update the userscript or reload.'
+          : `Hex runtime bootstrap failed (${response.status}).`,
+      );
+      err.status = response.status;
+      if (response.status === 409) {
+        err.code = 'wrong-build';
+        err.nonRetryable = true;
+      }
+      throw err;
     }
     return JSON.parse(await readBoundedText(response, {
       maxBytes: BOOTSTRAP_MAX_JSON_BYTES,
@@ -244,7 +289,21 @@ function launcher(text, busy) {
   if (!button) { button = document.createElement('button'); button.id = 'hex-secure-loader'; Object.assign(button.style, { position:'fixed',right:'12px',bottom:'12px',zIndex:'2147483647',minHeight:'44px',maxWidth:'min(92vw,520px)',padding:'8px 12px',border:'0',borderRadius:'12px',background:'#111827',color:'#fff',font:'600 13px system-ui',boxShadow:'0 4px 18px rgba(0,0,0,.28)' }); document.documentElement.append(button); }
   button.textContent = text; button.disabled = !!busy; button.dataset.hexLoaderVersion = LOADER_VERSION; return button;
 }
-function showFailure(error) { const message = String(error?.message || error || 'Unknown startup error.'); const button = launcher(`Hex ${LOADER_VERSION} failed — retry · ${message.slice(0, 120)}`, false); button.title = message; button.onclick = () => { button.remove(); boot().catch(showFailure); }; }
+function showFailure(error) {
+  const message = String(error?.message || error || 'Unknown startup error.');
+  const isWrongBuild = error?.status === 409 || error?.code === 'wrong-build' || /\(409\)|wrong-build/i.test(message);
+  if (isWrongBuild) {
+    const button = launcher(`Hex ${LOADER_VERSION} outdated — update required · ${message.slice(0, 100)}`, false);
+    button.title = message;
+    button.onclick = () => {
+      try { globalThis.location?.reload?.(); } catch {}
+    };
+    return;
+  }
+  const button = launcher(`Hex ${LOADER_VERSION} failed — retry · ${message.slice(0, 120)}`, false);
+  button.title = message;
+  button.onclick = () => { button.remove(); boot().catch(showFailure); };
+}
 function randomToken(size) { const bytes = crypto.getRandomValues(new Uint8Array(size)); return b64(bytes); }
 function b64(bytes) { let binary = ''; for (const value of bytes) binary += String.fromCharCode(value); return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/g, ''); }
 function fromB64(value) { const raw = String(value).replaceAll('-', '+').replaceAll('_', '/'); const binary = atob(raw + '='.repeat((4 - raw.length % 4) % 4)); return Uint8Array.from(binary, (char) => char.charCodeAt(0)); }

@@ -65,7 +65,9 @@ const UNVERIFIED_PATHS = Object.freeze([
 function productIdentity() {
   const commitSha = git(['rev-parse', 'HEAD']);
   const treeSha = git(['rev-parse', 'HEAD^{tree}']);
-  const status = git(['status', '--porcelain']) ?? '';
+  const rawStatus = git(['status', '--porcelain']);
+  const statusFailed = rawStatus === null;
+  const status = rawStatus ?? '';
   // A dirty tree means the reported commit does not describe what was tested
   // (EP-018), so exact-commit proof fails closed rather than being fudged.
   //
@@ -84,8 +86,8 @@ function productIdentity() {
   return Object.freeze({
     commitSha: commitSha ?? '0'.repeat(40),
     treeSha: treeSha ?? '0'.repeat(40),
-    workingTreeClean: dirty.length === 0,
-    dirtyPaths: dirty,
+    workingTreeClean: !statusFailed && dirty.length === 0,
+    dirtyPaths: statusFailed ? ['git-status-failed'] : dirty,
     branch: git(['rev-parse', '--abbrev-ref', 'HEAD']) ?? 'unknown',
   });
 }

@@ -175,9 +175,9 @@ export class SwiftMetadataProvider extends LanguageMetadataProvider {
       && model.completeness?.witnessTables?.complete === false
       && this.options.vtables == null && this.options.witnessTables == null;
     const identity = createLanguageMetadataIdentity({
-      verdict: isComplete
-        ? (hasIdentityBinding ? 'matched-authoritative' : 'identity-unavailable')
-        : 'matched-partial',
+      verdict: !hasIdentityBinding
+        ? 'identity-unavailable'
+        : (isComplete ? 'matched-authoritative' : 'matched-partial'),
       providerId: this.id,
       providerVersion: this.version,
       ecosystem: 'swift',

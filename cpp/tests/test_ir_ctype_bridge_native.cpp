@@ -1,0 +1,170 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "decompiler/ir/ir_ctype_bridge.hpp"
+
+using namespace hex::decompiler::ir;
+
+namespace {
+
+static uint32_t g_checks = 0u;
+
+#define CHECK(cond)                                                              \
+  do {                                                                           \
+    ++g_checks;                                                                  \
+    if (!(cond)) {                                                               \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);     \
+      std::exit(1);                                                              \
+    }                                                                            \
+  } while (0)
+
+static void test_unknown_and_unsupported_widths() {
+  uint8_t buf[4096];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  CAstBuilder builder(&arena);
+
+  IrType unk = IrType::unknown();
+  unk.is_const = 1u;  // UNKNOWN must remain unknown without constness.
+  const CType c_unk = ctype_from_ir_type(builder, unk);
+  CHECK(!c_unk.is_known());
+  CHECK(c_unk.kind == CTYPE_UNKNOWN);
+  CHECK(c_unk.is_const == 0u);
+
+  // Unsupported integer widths
+  CHECK(!ctype_from_ir_type(builder, IrType::int_n(128u)).is_known());
+  CHECK(!ctype_from_ir_type(builder, IrType::uint_n(128u)).is_known());
+  CHECK(!ctype_from_ir_type(builder, IrType::int_n(24u)).is_known());
+
+  IrType zero_int = {};
+  zero_int.kind = TypeKind::INT_N;
+  zero_int.bit_width = 0u;
+  CHECK(!ctype_from_ir_type(builder, zero_int).is_known());
+
+  // Unsupported float widths
+  CHECK(!ctype_from_ir_type(builder, IrType::float32(16u)).is_known());
+
+  IrType bad_dbl = IrType::float64();
+  bad_dbl.bit_width = 128u;
+  CHECK(!ctype_from_ir_type(builder, bad_dbl).is_known());
+
+  // VEC -> unknown
+  CHECK(!ctype_from_ir_type(builder, IrType::vec(128u)).is_known());
+}
+
+static void test_integers_and_floats() {
+  uint8_t buf[4096];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  CAstBuilder builder(&arena);
+
+  const uint16_t widths[4] = {8u, 16u, 32u, 64u};
+  for (uint32_t k = 0u; k < 4u; ++k) {
+    const uint16_t w = widths[k];
+    const CType ci = ctype_from_ir_type(builder, IrType::int_n(w));
+    CHECK(ci.kind == CTYPE_INT);
+    CHECK(ci.width_bits == w);
+    CHECK(ci.ptr_depth == 0u);
+    CHECK(ci.is_const == 0u);
+
+    const CType cu = ctype_from_ir_type(builder, IrType::uint_n(w));
+    CHECK(cu.kind == CTYPE_UINT);
+    CHECK(cu.width_bits == w);
+    CHECK(cu.ptr_depth == 0u);
+    CHECK(cu.is_const == 0u);
+  }
+
+  const CType cf = ctype_from_ir_type(builder, IrType::float32(32u));
+  CHECK(cf.kind == CTYPE_FLOAT);
+  CHECK(cf.width_bits == 32u);
+
+  const CType cd = ctype_from_ir_type(builder, IrType::float64());
+  CHECK(cd.kind == CTYPE_FLOAT);
+  CHECK(cd.width_bits == 64u);
+}
+
+static void test_pointers_and_arena_cloning() {
+  uint8_t buf[4096];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  CAstBuilder builder(&arena);
+
+  // Unnamed pointer -> void *
+  const CType vp1 = ctype_from_ir_type(builder, IrType::ptr(1u));
+  CHECK(vp1.kind == CTYPE_VOID);
+  CHECK(vp1.ptr_depth == 1u);
+
+  // Unnamed double pointer -> void **
+  const CType vp2 = ctype_from_ir_type(builder, IrType::ptr(2u));
+  CHECK(vp2.kind == CTYPE_VOID);
+  CHECK(vp2.ptr_depth == 2u);
+
+  // Named pointer -> custom("int32_t") with ptr_depth == 1, cloned into arena
+  IrType i32p = IrType::ptr(1u, "int32_t", 7u);
+  const CType ci32p = ctype_from_ir_type(builder, i32p);
+  std::memset(i32p.name, 'X', sizeof(i32p.name));  // Mutate original to verify arena copy.
+  CHECK(ci32p.kind == CTYPE_CUSTOM);
+  CHECK(ci32p.ptr_depth == 1u);
+  CHECK(ci32p.custom_name == hex::StringView("int32_t", 7u));
+
+  // Multi-level named pointer + const
+  const IrType sp3 = IrType::ptr(3u, "MyStruct", 8u, TIL_TYPE_UNKNOWN, 1u);
+  const CType csp3 = ctype_from_ir_type(builder, sp3);
+  CHECK(csp3.kind == CTYPE_CUSTOM);
+  CHECK(csp3.ptr_depth == 3u);
+  CHECK(csp3.is_const == 1u);
+  CHECK(csp3.custom_name == hex::StringView("MyStruct", 8u));
+}
+
+static void test_func_struct_offset_and_const() {
+  uint8_t buf[4096];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  CAstBuilder builder(&arena);
+
+  // FUNC -> void *
+  const CType ft = ctype_from_ir_type(builder, IrType::func("callback", 8u));
+  CHECK(ft.kind == CTYPE_VOID);
+  CHECK(ft.ptr_depth == 1u);
+
+  // STRUCT_OFFSET with valid bit_width -> integer of that width
+  const CType so32 = ctype_from_ir_type(
+      builder, IrType::struct_offset_type("Node", 4u, 8, 32u));
+  CHECK(so32.kind == CTYPE_UINT);
+  CHECK(so32.width_bits == 32u);
+
+  const CType so64 = ctype_from_ir_type(
+      builder, IrType::struct_offset_type("Node", 4u, 16, 64u));
+  CHECK(so64.kind == CTYPE_UINT);
+  CHECK(so64.width_bits == 64u);
+
+  // STRUCT_OFFSET with bit_width == 0 or unsupported width -> unknown
+  const CType so0 = ctype_from_ir_type(
+      builder, IrType::struct_offset_type("Node", 4u, 0, 0u));
+  CHECK(!so0.is_known());
+
+  const CType so128 = ctype_from_ir_type(
+      builder, IrType::struct_offset_type("Node", 4u, 0, 128u));
+  CHECK(!so128.is_known());
+
+  // is_const preserved on scalar
+  IrType ci = IrType::int_n(32u);
+  ci.is_const = 1u;
+  const CType c_ci = ctype_from_ir_type(builder, ci);
+  CHECK(c_ci.kind == CTYPE_INT);
+  CHECK(c_ci.width_bits == 32u);
+  CHECK(c_ci.is_const == 1u);
+}
+
+}  // namespace
+
+int main() {
+  test_unknown_and_unsupported_widths();
+  test_integers_and_floats();
+  test_pointers_and_arena_cloning();
+  test_func_struct_offset_and_const();
+
+  std::printf("[PASS] test_ir_ctype_bridge_native (%u checks)\n", g_checks);
+  return 0;
+}

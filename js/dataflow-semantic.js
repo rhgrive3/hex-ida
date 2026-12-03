@@ -7,6 +7,12 @@
 import { SCORE, ev, levelOf } from './blocks.js';
 import { irFor, OP, MK, originOf, pointerProvenance, mustAlias } from './ir.js';
 import { semanticFacts, FACT } from './semantic.js';
+import {
+  isArcIdentityHelper,
+  lookupPropertyHelper,
+  lookupPointerHelper,
+  lookupStructCopyHelper,
+} from './analysis/objc-runtime-helpers.js';
 
 const BIN_NAME = {
   add: 'add', sub: 'sub', mul: 'mul', sdiv: 'sdiv', udiv: 'udiv',
@@ -513,7 +519,7 @@ export function valueBefore(ir, inst, reg) {
     if (!block) break;
     let best = null;
     for (const p of block.phis || []) {
-      if (p.dst && p.dst.reg === reg && (b !== inst.block || p.row == null || p.row < beforeRow)) best = p.dst;
+      if (p.dst && p.dst.reg === reg && (b !== inst.block || p.row == null || p.row <= beforeRow)) best = p.dst;
     }
     for (const i of block.insts || []) {
       if (b === inst.block && i.row >= beforeRow) break;
@@ -556,26 +562,86 @@ function helperLocation(offsetValue) {
   return null;
 }
 
-const PROPERTY_HELPER_ABI = Object.freeze({
-  getProperty: Object.freeze({ kind: 'read', offsetReg: 'x2', valueReg: 'x0' }),
-  setProperty: Object.freeze({ kind: 'write', offsetReg: 'x2', valueReg: 'x3' }),
-  setProperty4: Object.freeze({ kind: 'write', offsetReg: 'x3', valueReg: 'x2' }),
-});
+function unwrapArcIdentity(ir, callMeta, value) {
+  let cur = unwrapMov(value);
+  for (let guard = 0; guard < 4 && cur?.def?.op === OP.CALL; guard++) {
+    const meta = callMeta.get(cur.def.row);
+    if (!isArcIdentityHelper(meta?.name)) break;
+    const prev = valueBefore(ir, cur.def, 'x0');
+    if (!prev || prev.id === cur.id) break;
+    cur = unwrapMov(prev);
+  }
+  return cur;
+}
 
-const PROPERTY_HELPER_FAMILY_BY_SYMBOL = new Map([
-  ['objc_getProperty', 'getProperty'],
-  ['_objc_getProperty', 'getProperty'],
-  ['objc_setProperty', 'setProperty'],
-  ['_objc_setProperty', 'setProperty'],
-  ['objc_setProperty_atomic', 'setProperty4'],
-  ['_objc_setProperty_atomic', 'setProperty4'],
-  ['objc_setProperty_nonatomic', 'setProperty4'],
-  ['_objc_setProperty_nonatomic', 'setProperty4'],
-  ['objc_setProperty_atomic_copy', 'setProperty4'],
-  ['_objc_setProperty_atomic_copy', 'setProperty4'],
-  ['objc_setProperty_nonatomic_copy', 'setProperty4'],
-  ['_objc_setProperty_nonatomic_copy', 'setProperty4'],
-]);
+function selfBaseOffset(ir, callMeta, value) {
+  const cur = unwrapArcIdentity(ir, callMeta, value);
+  if (!cur) return null;
+  const prov = pointerProvenance(cur);
+  if (prov && prov.root === 'arg:x0' && prov.must !== false) {
+    return prov.offset != null ? prov.offset : 0n;
+  }
+  return null;
+}
+
+function pointerSlotLocation(ir, callMeta, slotValue, size = 8) {
+  if (!slotValue) return null;
+  const directOff = selfBaseOffset(ir, callMeta, slotValue);
+  if (directOff != null) {
+    return {
+      base: 'x0', disp: directOff, size, stack: false,
+      key: 'x0@' + directOff.toString(), indexAddr: null, self: true,
+      irKey: null, irKind: MK.FIELD,
+    };
+  }
+  const unwrapped = unwrapMov(slotValue);
+  const def = unwrapped?.def;
+  if (def && def.op === OP.BIN && def.sub === 'add' && def.args?.length >= 2) {
+    const a = def.args[0]?.value || null;
+    const b = def.args[1]?.value || null;
+    for (const [baseVal, offVal] of [[a, b], [b, a]]) {
+      if (!baseVal || !offVal) continue;
+      const baseOff = selfBaseOffset(ir, callMeta, baseVal);
+      if (baseOff == null) continue;
+      const offLoc = helperLocation(offVal);
+      if (!offLoc) continue;
+      if (offLoc.indexAddr != null) {
+        return { ...offLoc, size };
+      }
+      if (offLoc.disp != null) {
+        const disp = baseOff + offLoc.disp;
+        return {
+          base: 'x0', disp, size, stack: false,
+          key: 'x0@' + disp.toString(), indexAddr: null, self: true,
+          irKey: null, irKind: MK.FIELD,
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function makeHelperUpdate(inst, name, kind, location, valueReg) {
+  const read = kind === 'read';
+  const detail = {
+    base: 'x0', disp: location.disp, indexAddr: location.indexAddr,
+    helper: name, engine: 'ir-semantic',
+  };
+  return {
+    kind: read ? 'read' : 'write',
+    engine: 'ir-semantic',
+    location,
+    from: read ? { row: inst.row, address: inst.address, base: 'x0', disp: location.disp, size: location.size ?? 8, key: location.key } : null,
+    steps: [],
+    store: { row: inst.row, address: inst.address, reg: valueReg },
+    register: valueReg,
+    helper: name,
+    confidence: SCORE.confirmed,
+    level: levelOf(SCORE.confirmed),
+    evidence: [ev(read ? 'load' : 'store', inst.row, detail)],
+    ir: { call: inst },
+  };
+}
 
 function propertyHelperUpdates(model, ir) {
   const out = [];
@@ -584,31 +650,41 @@ function propertyHelperUpdates(model, ir) {
     if (inst.op !== OP.CALL && inst.op !== OP.BR) continue;
     const meta = callMeta.get(inst.row);
     const name = meta && meta.name || null;
-    const family = PROPERTY_HELPER_FAMILY_BY_SYMBOL.get(name);
-    if (!family) continue;
-    const abi = PROPERTY_HELPER_ABI[family];
-    const read = abi.kind === 'read';
-    const offsetValue = valueBefore(ir, inst, abi.offsetReg);
-    const location = helperLocation(offsetValue);
-    if (!location) continue;
-    const detail = {
-      base: 'x0', disp: location.disp, indexAddr: location.indexAddr,
-      helper: name, engine: 'ir-semantic',
-    };
-    out.push({
-      kind: read ? 'read' : 'write',
-      engine: 'ir-semantic',
-      location,
-      from: read ? { row: inst.row, address: inst.address, base: 'x0', disp: location.disp, size: 8, key: location.key } : null,
-      steps: [],
-      store: { row: inst.row, address: inst.address, reg: abi.valueReg },
-      register: abi.valueReg,
-      helper: name,
-      confidence: SCORE.confirmed,
-      level: levelOf(SCORE.confirmed),
-      evidence: [ev(read ? 'load' : 'store', inst.row, detail)],
-      ir: { call: inst },
-    });
+    if (!name) continue;
+
+    const abi = lookupPropertyHelper(name);
+    if (abi) {
+      const offsetValue = valueBefore(ir, inst, abi.offsetReg);
+      const location = helperLocation(offsetValue);
+      if (location) out.push(makeHelperUpdate(inst, name, abi.kind, location, abi.valueReg));
+      continue;
+    }
+
+    const ptrAbi = lookupPointerHelper(name);
+    if (ptrAbi) {
+      const slotValue = valueBefore(ir, inst, ptrAbi.slotReg);
+      const location = pointerSlotLocation(ir, callMeta, slotValue);
+      if (location) out.push(makeHelperUpdate(inst, name, ptrAbi.kind, location, ptrAbi.valueReg));
+      if (ptrAbi.srcSlotReg) {
+        const srcSlotValue = valueBefore(ir, inst, ptrAbi.srcSlotReg);
+        const srcLocation = pointerSlotLocation(ir, callMeta, srcSlotValue);
+        if (srcLocation) out.push(makeHelperUpdate(inst, name, 'read', srcLocation, ptrAbi.slotReg));
+      }
+      continue;
+    }
+
+    const structAbi = lookupStructCopyHelper(name);
+    if (structAbi) {
+      const sizeVal = valueBefore(ir, inst, structAbi.sizeReg);
+      const size = sizeVal?.const != null && sizeVal.const > 0n ? Number(sizeVal.const) : 8;
+      const dstLoc = pointerSlotLocation(ir, callMeta, valueBefore(ir, inst, structAbi.destReg), size);
+      if (dstLoc) {
+        out.push(makeHelperUpdate(inst, name, 'write', dstLoc, structAbi.srcReg));
+        continue;
+      }
+      const srcLoc = pointerSlotLocation(ir, callMeta, valueBefore(ir, inst, structAbi.srcReg), size);
+      if (srcLoc) out.push(makeHelperUpdate(inst, name, 'read', srcLoc, structAbi.destReg));
+    }
   }
   return out;
 }

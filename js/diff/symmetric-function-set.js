@@ -106,7 +106,11 @@ function concat(parts, length) {
   if (parts.length === 1 && parts[0].length === length) return parts[0];
   const out = new Uint8Array(length);
   let cursor = 0;
-  for (const part of parts) { out.set(part, cursor); cursor += part.length; }
+  for (const part of parts) {
+    if (cursor + part.length > length) return new Uint8Array(0);
+    out.set(part, cursor);
+    cursor += part.length;
+  }
   return cursor === length ? out : out.subarray(0, cursor);
 }
 function finalize(descriptor, output) {

@@ -767,7 +767,7 @@ function installDemandQueryAPI(app, recognitionVersion) {
       const { offset, limit } = pageOf(page);
       const cumulativeLimit = cumulativePageLimit(offset, limit);
       if (cumulativeLimit == null) return paged([], page, 'unsupported', { reason:'page-range-overflow', scope:'active-neighborhood', scannedRegionIds, unscannedRegionIds });
-      const source = program.callersOf(addressOf(id), cumulativeLimit);
+      const source = typeof program.allCallersOf === 'function' ? program.allCallersOf(addressOf(id), cumulativeLimit) : program.callersOf(addressOf(id), cumulativeLimit);
       const queryLimited = source?.queryLimited === true;
       const relationReason = source?.incompleteReason ?? (queryLimited ? 'query-limit' : null) ?? reason ?? null;
       const incomplete = source?.complete === false || queryLimited || !!reason;

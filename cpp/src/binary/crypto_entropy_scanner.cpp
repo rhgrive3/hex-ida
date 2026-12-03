@@ -210,7 +210,7 @@ uint32_t hex_scan_high_entropy_windows(
   if (!data || !out_pairs || max_hits == 0u || window_size == 0u || len < window_size) return 0u;
   if (step == 0u) step = window_size;
 
-  double neg_p_log2_p[1025];
+  static double neg_p_log2_p[1025];
   const bool use_lut = (window_size <= 1024u && (len - window_size) / step >= 4u);
   if (use_lut) {
     const double inv_len = 1.0 / static_cast<double>(window_size);
@@ -221,7 +221,7 @@ uint32_t hex_scan_high_entropy_windows(
     }
   }
 
-  uint32_t hist[256];
+  static uint32_t hist[256];
   for (uint32_t i = 0; i < 256u; ++i) hist[i] = 0u;
   for (uint32_t i = 0; i < window_size; ++i) hist[data[i]]++;
 

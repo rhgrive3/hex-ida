@@ -10,8 +10,131 @@
  * This module NEVER claims or labels an edge as "globally unreachable".
  */
 
+import {
+  EXPR_KIND,
+  createUnary,
+  createBinary,
+  createCompare,
+  createConnective,
+  createIte,
+  createExtract,
+  createConcat,
+  createCast,
+} from '../expr/index.js';
 import { TRANSLATION_STATUS, COMPLETENESS_STATUS, createCompleteness } from '../translate/support-matrix.js';
 import { translateSemanticIR } from '../translate/semantic-ir.js';
+
+function symbolIdentityKey(sym) {
+  if (!sym || sym.kind !== EXPR_KIND.FRESH_SYMBOL) return null;
+  const meta = sym.meta && typeof sym.meta === 'object' ? sym.meta : {};
+  const sortKind = sym.sort?.kind ?? '';
+  const sortWidth = sym.sort?.width ?? '';
+  if (meta.source === 'argument') {
+    return `arg|${String(meta.reg ?? '')}|${String(meta.argIndex ?? '')}|${String(sym.name ?? '')}|${sortKind}|${sortWidth}`;
+  }
+  return `sym|${String(sym.name ?? '')}|${sortKind}|${sortWidth}`;
+}
+
+function collectExprSymbols(root, registry) {
+  if (!root || typeof root !== 'object') return;
+  const seen = new Set();
+  const stack = [root];
+  while (stack.length > 0) {
+    const expr = stack.pop();
+    if (!expr || typeof expr !== 'object' || seen.has(expr)) continue;
+    seen.add(expr);
+    if (expr.kind === EXPR_KIND.FRESH_SYMBOL) {
+      const key = symbolIdentityKey(expr);
+      if (key && !registry.has(key)) registry.set(key, expr);
+      continue;
+    }
+    if (expr.kind === EXPR_KIND.UNARY || expr.kind === EXPR_KIND.EXTRACT || expr.kind === EXPR_KIND.CAST) {
+      if (expr.arg) stack.push(expr.arg);
+    } else if (expr.kind === EXPR_KIND.BINARY || expr.kind === EXPR_KIND.COMPARE || expr.kind === EXPR_KIND.CONCAT) {
+      if (expr.left) stack.push(expr.left);
+      if (expr.right) stack.push(expr.right);
+    } else if (expr.kind === EXPR_KIND.CONNECTIVE && Array.isArray(expr.args)) {
+      for (const arg of expr.args) stack.push(arg);
+    } else if (expr.kind === EXPR_KIND.ITE) {
+      if (expr.cond) stack.push(expr.cond);
+      if (expr.thenExpr) stack.push(expr.thenExpr);
+      if (expr.elseExpr) stack.push(expr.elseExpr);
+    }
+  }
+}
+
+function unifyTranslatedSymbols(root, registry) {
+  if (!root || typeof root !== 'object' || registry.size === 0) return root;
+  const seen = new Map();
+  const stack = [[root, false]];
+  while (stack.length > 0) {
+    const [expr, expanded] = stack.pop();
+    if (!expr || typeof expr !== 'object' || seen.has(expr)) continue;
+    if (expr.kind === EXPR_KIND.FRESH_SYMBOL) {
+      const key = symbolIdentityKey(expr);
+      if (key && registry.has(key)) {
+        seen.set(expr, registry.get(key));
+      } else {
+        if (key) registry.set(key, expr);
+        seen.set(expr, expr);
+      }
+      continue;
+    }
+    if (!expanded) {
+      stack.push([expr, true]);
+      if (expr.kind === EXPR_KIND.UNARY || expr.kind === EXPR_KIND.EXTRACT || expr.kind === EXPR_KIND.CAST) {
+        if (expr.arg && !seen.has(expr.arg)) stack.push([expr.arg, false]);
+      } else if (expr.kind === EXPR_KIND.BINARY || expr.kind === EXPR_KIND.COMPARE || expr.kind === EXPR_KIND.CONCAT) {
+        if (expr.right && !seen.has(expr.right)) stack.push([expr.right, false]);
+        if (expr.left && !seen.has(expr.left)) stack.push([expr.left, false]);
+      } else if (expr.kind === EXPR_KIND.CONNECTIVE && Array.isArray(expr.args)) {
+        for (let i = expr.args.length - 1; i >= 0; i -= 1) {
+          if (expr.args[i] && !seen.has(expr.args[i])) stack.push([expr.args[i], false]);
+        }
+      } else if (expr.kind === EXPR_KIND.ITE) {
+        if (expr.elseExpr && !seen.has(expr.elseExpr)) stack.push([expr.elseExpr, false]);
+        if (expr.thenExpr && !seen.has(expr.thenExpr)) stack.push([expr.thenExpr, false]);
+        if (expr.cond && !seen.has(expr.cond)) stack.push([expr.cond, false]);
+      }
+      continue;
+    }
+    let next = expr;
+    if (expr.kind === EXPR_KIND.UNARY) {
+      const arg = seen.get(expr.arg) || expr.arg;
+      if (arg !== expr.arg) next = createUnary(expr.op, arg);
+    } else if (expr.kind === EXPR_KIND.BINARY) {
+      const left = seen.get(expr.left) || expr.left;
+      const right = seen.get(expr.right) || expr.right;
+      if (left !== expr.left || right !== expr.right) next = createBinary(expr.op, left, right);
+    } else if (expr.kind === EXPR_KIND.COMPARE) {
+      const left = seen.get(expr.left) || expr.left;
+      const right = seen.get(expr.right) || expr.right;
+      if (left !== expr.left || right !== expr.right) next = createCompare(expr.op, left, right);
+    } else if (expr.kind === EXPR_KIND.CONNECTIVE) {
+      const args = expr.args.map((a) => seen.get(a) || a);
+      if (args.some((a, idx) => a !== expr.args[idx])) next = createConnective(expr.op, ...args);
+    } else if (expr.kind === EXPR_KIND.ITE) {
+      const cond = seen.get(expr.cond) || expr.cond;
+      const thenExpr = seen.get(expr.thenExpr) || expr.thenExpr;
+      const elseExpr = seen.get(expr.elseExpr) || expr.elseExpr;
+      if (cond !== expr.cond || thenExpr !== expr.thenExpr || elseExpr !== expr.elseExpr) {
+        next = createIte(cond, thenExpr, elseExpr);
+      }
+    } else if (expr.kind === EXPR_KIND.EXTRACT) {
+      const arg = seen.get(expr.arg) || expr.arg;
+      if (arg !== expr.arg) next = createExtract(arg, expr.high, expr.low);
+    } else if (expr.kind === EXPR_KIND.CONCAT) {
+      const left = seen.get(expr.left) || expr.left;
+      const right = seen.get(expr.right) || expr.right;
+      if (left !== expr.left || right !== expr.right) next = createConcat(left, right);
+    } else if (expr.kind === EXPR_KIND.CAST) {
+      const arg = seen.get(expr.arg) || expr.arg;
+      if (arg !== expr.arg) next = createCast(expr.op, arg, expr.targetWidth);
+    }
+    seen.set(expr, next);
+  }
+  return seen.get(root) || root;
+}
 import { isValidSolverResult, SOLVER_STATUS } from '../solver/result.js';
 import {
   VERIFICATION_QUERY_KIND,
@@ -85,11 +208,19 @@ export async function verifyConditionalEdgeFeasibility({
     };
   } else {
     // IR instruction or value
-    translationRes = translateSemanticIR(edgeCondition, {
+    const rawTrans = translateSemanticIR(edgeCondition, {
       ir,
       fromBlock,
       ...translationOptions,
     });
+    translationRes = {
+      status: rawTrans.status,
+      expression: rawTrans.expression,
+      assumptions: [...(rawTrans.assumptions || [])],
+      unsupportedEntities: [...(rawTrans.unsupportedEntities || [])],
+      semanticUnknowns: rawTrans.semanticUnknowns || 0,
+      completeness: rawTrans.completeness,
+    };
     edgeExpr = translationRes.expression;
   }
 
@@ -163,17 +294,20 @@ export async function verifyConditionalEdgeFeasibility({
     solverResult: null,
     evidence: null,
   });
+  const sharedSymbols = new Map();
+  collectExprSymbols(edgeExpr, sharedSymbols);
   if (preconditions) {
     if (Array.isArray(preconditions)) {
       const normalized = [];
       for (const item of preconditions) {
         if (item && item.kind && item.sort) {
+          collectExprSymbols(item, sharedSymbols);
           normalized.push(item);
         } else {
           const pTrans = translateSemanticIR(item, { ir, fromBlock, ...translationOptions });
           mergePreconditionTranslation(pTrans);
           if (!pTrans.expression) return failPreconditionTranslation();
-          normalized.push(pTrans.expression);
+          normalized.push(unifyTranslatedSymbols(pTrans.expression, sharedSymbols));
         }
       }
       pExpr = normalized;
@@ -183,7 +317,7 @@ export async function verifyConditionalEdgeFeasibility({
       const pTrans = translateSemanticIR(preconditions, { ir, fromBlock, ...translationOptions });
       mergePreconditionTranslation(pTrans);
       if (!pTrans.expression) return failPreconditionTranslation();
-      pExpr = pTrans.expression;
+      pExpr = unifyTranslatedSymbols(pTrans.expression, sharedSymbols);
     }
   }
 

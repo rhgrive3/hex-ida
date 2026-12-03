@@ -751,7 +751,7 @@ function externalArrayPage(value, rows, { offset = 0, limit, localOffset = 0, cu
   const knownPosition = offset + page.length;
   const complete = explicitTotal != null ? knownPosition >= explicitTotal && !upstreamTruncated
     : upstreamComplete ? true
-      : !upstreamTruncated && !hasLookahead && page.length < limit;
+      : !upstreamTruncated && !hasLookahead;
   const total = explicitTotal ?? (complete ? knownPosition : null);
   const next = !complete && page.length ? knownPosition : null;
   const coverageRaw = finiteNumeric(value?.coverage ?? value?.completeness?.coverage);
@@ -958,8 +958,10 @@ export async function evidenceDetail(registry, evidenceId, cursor, limit, reques
     } catch (error) {
       // Small evidence rows are stored losslessly inline and do not need to stay
       // pinned in memory forever. Oversized rows are pinned and must never fall
-      // back to their compact semantic record.
+      // back to their compact semantic record. Explicit cursor, staleness, or
+      // scope errors must always propagate rather than returning inline data.
       if (record.sourceData?.oversized === true) throw error;
+      if (cursor != null || error?.message !== 'unknown-detail-ref') throw error;
       const data = record.sourceData ?? null;
       source = { data, completeness: { complete: true, returned: data == null ? 0 : 1, total: data == null ? 0 : 1, coverage: 1, reason: null }, continuation: null };
     }

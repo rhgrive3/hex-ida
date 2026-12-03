@@ -303,31 +303,32 @@ function tryWasmDecompile(model, opts) {
   const effectiveMode = getEngineMode(opts);
   if (effectiveMode === 'js') {
     recordFallback('decompile:wasm_disabled');
-    return null;
+    return { result: null, fallbackReason: 'wasm_disabled' };
   }
   if (opts?.forceLegacyDecompiler === true || opts?.semanticIR === false) {
     recordFallback('decompile:legacy_or_no_semantic_ir');
-    return null;
+    return { result: null, fallbackReason: 'legacy_or_no_semantic_ir' };
   }
   if (opts?.phase8PrepareProof === true || opts?.phase8ProofOnlyRewrites === true) {
     recordFallback('decompile:proof_mode');
-    return null;
+    return { result: null, fallbackReason: 'proof_mode' };
   }
   if (!isWasmEngineAvailable()) {
     recordFallback('decompile:wasm_unavailable');
-    return null;
+    return { result: null, fallbackReason: 'wasm_unavailable' };
   }
   const arch = detectModelArchitecture(model, opts);
   const isArm64Ilp32 = arch === 'arm64_32';
   const isArm64 = arch === 'arm64' || arch === 'aarch64' || isArm64Ilp32 || arch === 'arm64e';
   const isX86_64 = arch === 'x86_64' || arch === 'amd64';
   if (!isArm64 && !isX86_64) {
-    recordFallback(`decompile:non_arm64_arch:${arch}`);
-    return null;
+    const reason = `non_arm64_arch:${arch}`;
+    recordFallback(`decompile:${reason}`);
+    return { result: null, fallbackReason: reason };
   }
   if (opts?.ir) {
     recordFallback('decompile:explicit_js_ir');
-    return null;
+    return { result: null, fallbackReason: 'explicit_js_ir' };
   }
   const checkAbort = () => {
     if (typeof opts?.shouldAbort !== 'function') return false;
@@ -335,14 +336,17 @@ function tryWasmDecompile(model, opts) {
   };
   if (checkAbort()) {
     return {
-      pseudocode: '',
-      lines: [],
-      sourceMap: [],
-      warnings: ['aborted'],
-      evidence: [],
-      semantic: false,
-      wasmAccelerated: true,
-      aborted: true,
+      result: {
+        pseudocode: '',
+        lines: [],
+        sourceMap: [],
+        warnings: ['aborted'],
+        evidence: [],
+        semantic: false,
+        wasmAccelerated: true,
+        aborted: true,
+      },
+      fallbackReason: null,
     };
   }
   const insns = model?.instructions;
@@ -351,13 +355,13 @@ function tryWasmDecompile(model, opts) {
     baseAddr = toBigIntSafe(opts.addr);
     if (baseAddr === null) {
       recordFallback('decompile:invalid_base_addr');
-      return null;
+      return { result: null, fallbackReason: 'invalid_base_addr' };
     }
   } else if (insns?.[0]?.address != null) {
     baseAddr = toBigIntSafe(insns[0].address);
     if (baseAddr === null) {
       recordFallback('decompile:invalid_base_addr');
-      return null;
+      return { result: null, fallbackReason: 'invalid_base_addr' };
     }
   }
   const funcName = String(opts?.name ?? model?.name ?? '');
@@ -366,7 +370,7 @@ function tryWasmDecompile(model, opts) {
     const bytes = extractX86_64Bytes(insns);
     if (!bytes) {
       recordFallback('decompile:missing_x86_64_bytes');
-      return null;
+      return { result: null, fallbackReason: 'missing_x86_64_bytes' };
     }
     const rawAbiId = opts?.abiId ?? model?.abiId ?? null;
     const abiHintCandidates = [
@@ -391,17 +395,20 @@ function tryWasmDecompile(model, opts) {
       userOverlayOpts: overlayActive ? opts : null,
       _engine: opts?._engine ?? null,
     });
-    if (!wasmRes) return null;
+    if (!wasmRes) return { result: null, fallbackReason: 'wasm_rejected' };
     if (checkAbort()) {
       return {
-        pseudocode: '',
-        lines: [],
-        sourceMap: [],
-        warnings: ['aborted'],
-        evidence: [],
-        semantic: false,
-        wasmAccelerated: true,
-        aborted: true,
+        result: {
+          pseudocode: '',
+          lines: [],
+          sourceMap: [],
+          warnings: ['aborted'],
+          evidence: [],
+          semantic: false,
+          wasmAccelerated: true,
+          aborted: true,
+        },
+        fallbackReason: null,
       };
     }
     const baseOut = {
@@ -414,15 +421,21 @@ function tryWasmDecompile(model, opts) {
       wasmAccelerated: true,
     };
     if (overlayActive && !wasmRes.userContextApplied) {
-      return applyWasmUserOverlay(baseOut, { ...opts, addr: baseAddr, name: funcName });
+      return {
+        result: applyWasmUserOverlay(baseOut, { ...opts, addr: baseAddr, name: funcName }),
+        fallbackReason: null,
+      };
     }
-    return wasmRes.userContextApplied ? { ...baseOut, nativeWasmUserContext: true } : baseOut;
+    return {
+      result: wasmRes.userContextApplied ? { ...baseOut, nativeWasmUserContext: true } : baseOut,
+      fallbackReason: null,
+    };
   }
 
   const words = extractArm64Words(insns);
   if (!words) {
     recordFallback('decompile:missing_arm64_words');
-    return null;
+    return { result: null, fallbackReason: 'missing_arm64_words' };
   }
   const overlayActive = hasOverlayWork(opts);
   const pointerSizeBytes = isArm64Ilp32 ? 4 : 8;
@@ -443,17 +456,20 @@ function tryWasmDecompile(model, opts) {
     userOverlayOpts: overlayActive ? opts : null,
     allowGeneralObjcWasm: opts?.allowGeneralObjcWasm === true || opts?.objcSyntax === 'c',
   });
-  if (!wasmRes) return null;
+  if (!wasmRes) return { result: null, fallbackReason: 'wasm_rejected' };
   if (checkAbort()) {
     return {
-      pseudocode: '',
-      lines: [],
-      sourceMap: [],
-      warnings: ['aborted'],
-      evidence: [],
-      semantic: false,
-      wasmAccelerated: true,
-      aborted: true,
+      result: {
+        pseudocode: '',
+        lines: [],
+        sourceMap: [],
+        warnings: ['aborted'],
+        evidence: [],
+        semantic: false,
+        wasmAccelerated: true,
+        aborted: true,
+      },
+      fallbackReason: null,
     };
   }
   let finalPseudocode = wasmRes.pseudocode;
@@ -535,9 +551,15 @@ function tryWasmDecompile(model, opts) {
     ...(isArm64Ilp32 ? { arch: 'arm64_32', pointerSizeBytes: 4, abiModel: 'ilp32' } : {}),
   };
   if (overlayActive && !wasmRes.userContextApplied) {
-    return applyWasmUserOverlay(baseOut, { ...opts, addr: baseAddr, name: funcName });
+    return {
+      result: applyWasmUserOverlay(baseOut, { ...opts, addr: baseAddr, name: funcName }),
+      fallbackReason: null,
+    };
   }
-  return wasmRes.userContextApplied ? { ...baseOut, nativeWasmUserContext: true } : baseOut;
+  return {
+    result: wasmRes.userContextApplied ? { ...baseOut, nativeWasmUserContext: true } : baseOut,
+    fallbackReason: null,
+  };
 }
 
 function buildReexecutableLiftOpts(model, opts, { isArm64Ilp32 = false, baseAddr = null, funcName = '' } = {}) {
@@ -667,7 +689,8 @@ function applyFallbackStackFrameLift(res, model, opts) {
   }
 }
 
-// Final-result engine provenance (telemetry only, never published in the DTO):
+// Final-result engine provenance (telemetry counters plus DTO `engine` and
+// `fallbackReason` fields):
 // `decompile_result_wasm` counts results produced by the unified WASM engine,
 // `decompile_result:js` / `decompile_result:canonical` count the other routes.
 // Nested helper decompiles inside the WASM bridge never touch these counters,
@@ -676,19 +699,20 @@ export function decompile(model, opts = {}) {
   const canonical = canonicalSnapshot(model);
   if (canonical) {
     recordFallback('decompile_result:canonical');
-    return canonical;
+    return { ...canonical, engine: 'canonical' };
   }
-  const wasmRes = tryWasmDecompile(model, opts);
+  const { result: wasmRes, fallbackReason } = tryWasmDecompile(model, opts);
   if (wasmRes) {
     recordWasmCall('decompile_result_wasm');
-    return wasmRes;
+    return { ...wasmRes, engine: 'wasm' };
   }
   recordFallback('decompile_result:js');
+  let jsRes;
   if (getEngineMode(opts) === 'js') {
     const prevMode = globalThis.__HEX_ENGINE_MODE__;
     globalThis.__HEX_ENGINE_MODE__ = 'js';
     try {
-      return applyFallbackStackFrameLift(baseDecompile(model, opts), model, opts);
+      jsRes = applyFallbackStackFrameLift(baseDecompile(model, opts), model, opts);
     } finally {
       if (prevMode === undefined) {
         delete globalThis.__HEX_ENGINE_MODE__;
@@ -696,8 +720,14 @@ export function decompile(model, opts = {}) {
         globalThis.__HEX_ENGINE_MODE__ = prevMode;
       }
     }
+  } else {
+    jsRes = applyFallbackStackFrameLift(baseDecompile(model, opts), model, opts);
   }
-  return applyFallbackStackFrameLift(baseDecompile(model, opts), model, opts);
+  return {
+    ...jsRes,
+    engine: 'js',
+    fallbackReason: fallbackReason ?? 'wasm_rejected',
+  };
 }
 
 /** Explicit asynchronous optimization; the default decompile stays synchronous. */

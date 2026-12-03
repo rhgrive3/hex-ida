@@ -1286,6 +1286,40 @@ export function buildVirtualFolderTree(opts = {}) {
     return true;
   };
 
+  const assignCocitationClusters = () => {
+    const ccList = Array.isArray(o.cocitationClusters?.clusters) ? o.cocitationClusters.clusters : null;
+    if (!ccList || ccList.length === 0) return;
+    for (let ci = 0; ci < ccList.length; ci++) {
+      const cl = ccList[ci];
+      if (!cl || cl.hubVa == null) continue;
+      const rawAnchor = Array.isArray(cl.anchors) && cl.anchors[0] ? String(cl.anchors[0]) : `hub_0x${BigInt(cl.hubVa).toString(16)}`;
+      const cleaned = rawAnchor
+        .replace(/^Function::(?:[^:]+::)*LF::/, '')
+        .replace(/::\$_\d+.*$/, '')
+        .replace(/::lambda.*$/, '');
+      const segs = cleaned.split('::').filter(Boolean);
+      const label = segs.length >= 2 ? `${segs[0]}::${segs[1]}` : (segs[0] || `hub_0x${BigInt(cl.hubVa).toString(16)}`);
+      const folderId = ensureFolderPath(['Subsystems', label], 'namespace', 'callgraph', 'medium');
+      if (!folderId) continue;
+      assignFunction(cl.hubVa, folderId);
+      if (Array.isArray(cl.subClusters)) {
+        for (let si = 0; si < cl.subClusters.length; si++) {
+          const sc = cl.subClusters[si];
+          if (!sc || !Array.isArray(sc.memberVas)) continue;
+          for (let mi = 0; mi < sc.memberVas.length; mi++) {
+            assignFunction(sc.memberVas[mi], folderId);
+          }
+        }
+      }
+      if (Array.isArray(cl.members)) {
+        for (let mi = 0; mi < cl.members.length; mi++) {
+          const mVa = cl.members[mi]?.va ?? cl.members[mi];
+          if (mVa != null) assignFunction(mVa, folderId);
+        }
+      }
+    }
+  };
+
   const stringsMap = normalizeFunctionMap(o.stringsByFunc);
   const apisMap = normalizeFunctionMap(o.apisByFunc);
 
@@ -1981,6 +2015,8 @@ export function buildVirtualFolderTree(opts = {}) {
       }
     }
 
+    assignCocitationClusters();
+
     // Fast-path Tier 4 directly without building a 150k+ BigInt Set or re-hashing Unclassified into Map.
     let unclassifiedFolderId = null;
     let unclassifiedNode = null;
@@ -2406,6 +2442,8 @@ export function buildVirtualFolderTree(opts = {}) {
 
     // --- Tier 3b: Linker VA-locality (sandwich) pass before Tier 4 ---
     runVaLocalityPass(allFuncAddrs);
+
+    assignCocitationClusters();
 
     // --- Tier 4: Unclassified (lazily backed in LazyFolderMap, zero super.set overhead) ---
     let unclassifiedFolderId = null;

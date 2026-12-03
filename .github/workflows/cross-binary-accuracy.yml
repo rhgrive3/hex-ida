@@ -29,6 +29,7 @@ on:
       - 'scripts/fetch-real-fixtures.mjs'
       - 'scripts/accuracy-partition-cache-key.mjs'
       - 'tests/accuracy-partitions.json'
+      - 'wasm/hex_engine.wasm'
       - 'package.json'
       - '.github/workflows/cross-binary-accuracy.yml'
 
@@ -153,7 +154,7 @@ jobs:
             fixture: TsumTsum
             file: bainary-test
             oracle: tests/oracle.TsumTsum.ci.json.gz
-        partition: [core, pinpoint, pseudoc-0, pseudoc-1, pseudoc-2, pseudoc-3]
+        partition: [core, pinpoint, pinpoint-full, pinpoint-partial-full, pseudoc-0, pseudoc-1, pseudoc-2, pseudoc-3]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -247,7 +248,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - name: Require complete prepare and 18-job measurement matrices
+      - name: Require complete prepare and 24-job measurement matrices
         env:
           PREPARE_RESULT: ${{ needs.prepare.result }}
           MEASURE_RESULT: ${{ needs.measure.result }}
@@ -277,15 +278,17 @@ jobs:
         with:
           pattern: accuracy-part-*
           merge-multiple: true
-      - name: Validate all 18 raw partition results
+      - name: Validate all 24 raw partition results
         shell: bash
         run: |
           set -euo pipefail
           core='sections,funcs,funcs-guess,disasm,kinds,calls,refs,imports,objc,selstub,strings,xrefs,funcname,selffield,role,apimeaning,summary,expr,formula'
-          pinpoint='pinpoint,pinpoint-partial'
+          pinpoint='pinpoint,pinpoint-partial,pinpoint-exact-identity,pinpoint-typeclass,pinpoint-verdict,pinpoint-cxx,pinpoint-swift'
           for target in BattleCats YWP TsumTsum; do
             node tests/accuracy-result-validate.mjs "accuracy-part-${target}-core.json" --expect="$core"
             node tests/accuracy-result-validate.mjs "accuracy-part-${target}-pinpoint.json" --expect="$pinpoint"
+            node tests/accuracy-result-validate.mjs "accuracy-part-${target}-pinpoint-full.json" --expect='pinpoint-full'
+            node tests/accuracy-result-validate.mjs "accuracy-part-${target}-pinpoint-partial-full.json" --expect='pinpoint-partial-full'
             for shard in 0 1 2 3; do
               node tests/accuracy-result-validate.mjs "accuracy-part-${target}-pseudoc-${shard}.json" --expect='pseudoc'
             done
@@ -300,6 +303,7 @@ jobs:
               "accuracy-part-${target}-pseudoc-2.json" "accuracy-part-${target}-pseudoc-3.json"
             node tests/accuracy-merge.mjs "accuracy-${target}.json" \
               "accuracy-part-${target}-core.json" "accuracy-part-${target}-pinpoint.json" \
+              "accuracy-part-${target}-pinpoint-full.json" "accuracy-part-${target}-pinpoint-partial-full.json" \
               "accuracy-part-${target}-pseudoc.json"
           done
       - name: Accuracy regression gate

@@ -76,7 +76,7 @@ test('PINPOINT recall: exact literal query is still top-1 when several fields sh
   ]);
   const res = await pinpointField({ goal: parseGoal('wait time'), fields, limit: 400 });
   assert.equal(res.top && res.top.field && res.top.field.name, '_waitTime');
-  assert.equal(res.top.fusion.items.some((it) => it.code === 'field-name-asked'), true,
+  assert.equal(res.top.fusion.items.some((it) => it.code === 'field-name-exact-spelling' || it.code === 'field-name-exact-normalized' || it.code === 'field-name-asked'), true,
     'the exact literal must carry the exact-name evidence');
 
   const full = await pinpointField({ goal: parseGoal('total wait time'), fields, limit: 400 });
@@ -185,8 +185,8 @@ test('PINPOINT recall: the recall lane adds no evidence codes and preserves verd
   const exact = combinedRes.candidates.find(keyOf('APMAppMetadata', '_waitTime'));
   const rescued = combinedRes.candidates.find(keyOf('APMAppMetadata', '_totalWaitTime'));
   const codes = (c) => c.evidence.map((e) => e.code).sort();
-  assert.deepEqual(codes(exact), ['field-name-asked', 'sibling-fields', 'size-fits']);
-  assert.deepEqual(codes(rescued), ['field-name-contains', 'sibling-fields', 'size-fits']);
+  assert.deepEqual(codes(exact), ['field-name-exact-normalized', 'sibling-fields', 'storage-consistent']);
+  assert.deepEqual(codes(rescued), ['field-name-contains', 'sibling-fields', 'storage-consistent']);
 
   // Same candidate/evidence input under the preserved prior keeps exact candidate as top.
   assert.equal(combinedRes.priorCandidates, 1);
@@ -226,4 +226,162 @@ test('partial query: typed words beat a plural variant and are not hidden inside
   assert.equal(matchField(login, 'parserToken'), null);
   assert.equal(matchField(login, 'parseJsonToken'), null);
   assert.ok(matchField(login, '_lastToken'));
+});
+
+test('narrowFieldCandidates: unverified third-party SDK spelling match must not demote clean app-owned normalized match into recallLane', async () => {
+  const { narrowFieldCandidates } = await import('../js/pinpoint/candidates.js');
+  const { rankAndDecideFieldCandidates } = await import('../js/pinpoint/rank-core.js');
+  const { evidence } = await import('../js/evidence.js');
+
+  const sdkSpelling = {
+    key: 'FIRAnalytics._coin',
+    cls: 'FIRAnalytics',
+    askedByName: true,
+    askedBySpelling: true,
+    askedByIvarSpelling: true,
+    askedBySequence: false,
+    askedByWords: false,
+    askedByPlural: false,
+    recallLane: false,
+    verified: false,
+    evidence: [
+      evidence('field-name-exact-spelling', 1),
+      evidence('third-party-class', 1, { vendor: 'Firebase' }),
+    ],
+  };
+  const appNormalized = {
+    key: 'PlayerWallet.m_coin',
+    cls: 'PlayerWallet',
+    askedByName: true,
+    askedBySpelling: false,
+    askedByIvarSpelling: false,
+    askedBySequence: false,
+    askedByWords: false,
+    askedByPlural: false,
+    recallLane: false,
+    verified: true,
+    evidence: [
+      evidence('field-name-exact-normalized', 1),
+      evidence('access-verified', 1),
+    ],
+  };
+
+  const narrowed = narrowFieldCandidates([sdkSpelling, appNormalized], 500);
+  const appAfter = narrowed.candidates.find((c) => c.key === 'PlayerWallet.m_coin');
+  assert.equal(appAfter?.recallLane, false, 'clean app normalized match must stay out of recallLane');
+
+  const ranked = rankAndDecideFieldCandidates(narrowed.candidates, 500, {});
+  assert.equal(ranked.candidates[0]?.key, 'PlayerWallet.m_coin', 'verified app candidate must win rank 1 over unverified SDK spelling match');
+  assert.ok(ranked.margin > 0, `expected positive margin, got ${ranked.margin}`);
+});
+
+test('narrowFieldCandidates: stronger tier with heavier negative evidence (type-conflict + third-party) must not demote lighter library-prefix weaker tier', async () => {
+  const { narrowFieldCandidates } = await import('../js/pinpoint/candidates.js');
+  const { rankAndDecideFieldCandidates } = await import('../js/pinpoint/rank-core.js');
+  const { evidence } = await import('../js/evidence.js');
+
+  const terrible = {
+    key: 'Terrible#0#_retryCount',
+    cls: 'Terrible',
+    askedByName: true,
+    askedBySpelling: true,
+    askedByIvarSpelling: true,
+    askedBySequence: false,
+    askedByWords: false,
+    askedByPlural: false,
+    askedByPluralSequence: false,
+    recallLane: false,
+    verified: false,
+    evidence: [
+      evidence('field-name-exact-spelling', 1),
+      evidence('type-conflict', 1),
+      evidence('third-party-class', 1),
+    ],
+  };
+  const lib = {
+    key: 'Lib#0#_RetryCount',
+    cls: 'Lib',
+    askedByName: true,
+    askedBySpelling: false,
+    askedByIvarSpelling: false,
+    askedBySequence: false,
+    askedByWords: false,
+    askedByPlural: false,
+    askedByPluralSequence: false,
+    recallLane: false,
+    verified: true,
+    evidence: [
+      evidence('field-name-exact-normalized', 1),
+      evidence('library-prefix-class', 1),
+      evidence('getter-verified', 1),
+      evidence('setter-verified', 1),
+    ],
+  };
+
+  const narrowed = narrowFieldCandidates([terrible, lib], 500);
+  const libAfter = narrowed.candidates.find((c) => c.key === 'Lib#0#_RetryCount');
+  assert.equal(libAfter?.recallLane, false, 'lighter-penalty weaker tier must not be demoted by heavier-penalty stronger tier');
+
+  const ranked = rankAndDecideFieldCandidates(narrowed.candidates, 500, {});
+  assert.equal(ranked.candidates[0]?.key, 'Lib#0#_RetryCount');
+  assert.ok(ranked.margin > 0, `expected positive margin, got ${ranked.margin}`);
+});
+
+test('rankAndDecideFieldCandidates: margin uses highest logOdds rival even when placed in recallLane (no false confirmed)', async () => {
+  const { rankAndDecideFieldCandidates } = await import('../js/pinpoint/rank-core.js');
+  const { evidence } = await import('../js/evidence.js');
+
+  const top = {
+    key: 'App._top',
+    cls: 'App',
+    askedByName: false,
+    askedBySequence: false,
+    askedByWords: true,
+    recallLane: false,
+    verified: true,
+    evidence: [
+      evidence('field-name-words', 1),
+      evidence('storage-consistent', 1),
+      evidence('selector-match', 0.67),
+      evidence('accessor-name', 1),
+      evidence('getter-verified', 1),
+      evidence('setter-verified', 1),
+    ],
+  };
+  const weakPrimary = {
+    key: 'Sdk._weakPrimary',
+    cls: 'Sdk',
+    askedByName: false,
+    askedBySequence: true,
+    askedByWords: false,
+    recallLane: false,
+    verified: true,
+    evidence: [
+      evidence('field-name-contains', 1),
+      evidence('third-party-class', 1),
+      evidence('storage-consistent', 1),
+      evidence('getter-verified', 1),
+    ],
+  };
+  const strongRecall = {
+    key: 'Sdk._strongRecall',
+    cls: 'Sdk',
+    askedByName: false,
+    askedBySequence: false,
+    askedByWords: true,
+    recallLane: true,
+    verified: true,
+    evidence: [
+      evidence('field-name-words', 1),
+      evidence('storage-consistent', 1),
+      evidence('selector-match', 1),
+      evidence('accessor-name', 1),
+      evidence('getter-verified', 1),
+      evidence('setter-verified', 1),
+    ],
+  };
+
+  const ranked = rankAndDecideFieldCandidates([top, weakPrimary, strongRecall], 500, {});
+  assert.equal(ranked.candidates[0]?.key, 'App._top');
+  assert.notEqual(ranked.verdict, 'confirmed', 'strong rival in recallLane must prevent false confirmed');
 });

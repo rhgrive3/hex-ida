@@ -12,7 +12,7 @@ const foreign = [
   'js/narrate.js',
   'js/panels-base.js',
   'js/pinpoint-fields.js',
-  'js/pinpoint-legacy.js',
+  'js/pinpoint/rank-core.js',
   'js/pinpoint.js',
   'scripts/validate-pinpoint-cxx-members.mjs',
   'tests/auth/build-policy.test.mjs',

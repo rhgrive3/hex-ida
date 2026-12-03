@@ -114,8 +114,9 @@ function splitDexExceptionBlocks(fn, lowered, options = {}) {
   const bundleByEffect = new Map(bundles.map(b=>[b.operationId,b]));
   const offsets = new Set(bundles.map(b=>b.bytecodeOffset));
   const oldBlocks = lowered.cfg.blocks.map(b=>({ ...b, off:blockOffset(b.id) })).filter(b=>b.off!=null).sort((a,b)=>a.off-b.off);
+  const normRegions = fn.exceptionRegions;
   const starts = new Set(oldBlocks.map(b=>b.off));
-  for (const r of fn.exceptionRegions) for (const off of [r.startOffset,r.endOffset,r.handlerOffset]) if (offsets.has(off)) starts.add(off);
+  for (const r of normRegions) for (const off of [r.startOffset,r.endOffset,r.handlerOffset]) if (offsets.has(off)) starts.add(off);
   const sorted=[...starts].sort((a,b)=>a-b);
   if (sorted.length===oldBlocks.length && sorted.every((x,i)=>x===oldBlocks[i].off)) return lowered;
   const ownerOf = off => {
@@ -129,7 +130,7 @@ function splitDexExceptionBlocks(fn, lowered, options = {}) {
     let successors=[];
     if(next<oldEnd) successors=[{to:blockId(next),kind:'fallthrough'}];
     else successors=(old.successors??[]).filter(e=>e.kind!=='exception').map(e=>({...e,to:targetFirst(e.to)}));
-    for(const r of fn.exceptionRegions){if(off>=r.startOffset&&off<r.endOffset&&offsets.has(r.handlerOffset)){
+    for(const r of normRegions){if(off>=r.startOffset&&off<r.endOffset&&offsets.has(r.handlerOffset)){
       const to=blockId(r.handlerOffset); if(!successors.some(e=>e.to===to&&e.kind==='exception'))successors.push({to,kind:'exception'});
     }}
     cfgBlocks.push({id,predecessors:[],successors});

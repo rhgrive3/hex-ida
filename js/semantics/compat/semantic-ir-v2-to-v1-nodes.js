@@ -513,18 +513,28 @@ function constBitvectorForBitcopy(valueId, inputValue, context, widthBits) {
   if (direct != null) return direct;
   if (inputValue?.const != null) return safeBigInt(inputValue.const);
   let curId = valueId;
+  let narrowestBits = null;
   const visited = new Set();
-  for (let depth = 0; depth < 3 && curId != null && !visited.has(curId); depth++) {
+  for (let depth = 0; depth < 4 && curId != null && !visited.has(curId); depth++) {
     visited.add(curId);
     const producer = context.producerByValueId?.get(curId) ?? null;
     if (!producer) break;
     if (producer.kind === 'const') {
-      const val = constForValue(curId, context);
-      if (val != null) return widthBits ? BigInt.asUintN(widthBits, val) : val;
+      let val = constForValue(curId, context);
+      if (val != null) {
+        if (narrowestBits != null) val = BigInt.asUintN(narrowestBits, val);
+        return widthBits ? BigInt.asUintN(widthBits, val) : val;
+      }
       break;
     }
     if ((producer.kind === 'trunc' || producer.kind === 'zext' || producer.kind === 'copy' || producer.kind === 'bitcast')
         && producer.inputs?.length === 1) {
+      if (producer.kind === 'trunc') {
+        const outBits = Number(context.valuesById?.get(curId)?.machineType?.widthBits ?? 0);
+        if (Number.isSafeInteger(outBits) && outBits > 0) {
+          narrowestBits = narrowestBits == null ? outBits : Math.min(narrowestBits, outBits);
+        }
+      }
       curId = producer.inputs[0];
       continue;
     }

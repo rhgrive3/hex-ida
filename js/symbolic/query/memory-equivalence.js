@@ -18,7 +18,7 @@ import { semanticValueIdentity } from '../memory/value-identity.js';
 import { TERMINAL_CONTROL_SCHEMA } from '../memory/terminal-control.js';
 import { inspectMemoryExpressions, boundedExpressionEvaluationCost } from '../memory/expression-contract.js';
 import { symbolicExecute } from '../executor.js';
-import { createBool, createFreshSymbol, bvSort, createCompare, createConnective, computeStructuralHash, evaluateExpr } from '../expr/index.js';
+import { createBool, createFreshSymbol, restoreFreshSymbol, bvSort, createCompare, createConnective, computeStructuralHash, evaluateExpr } from '../expr/index.js';
 import { TieredBvBackend } from '../solver/tiered-backend.js';
 import { ExhaustiveBvBackend } from '../solver/exhaustive-backend.js';
 import { verifyBoundedEquivalence } from '../verify/equivalence.js';
@@ -130,11 +130,11 @@ export async function queryMemoryEquivalence(request={}) {
       const b=plainCopy(pair.before,guard),a=plainCopy(pair.after,guard);
       if(b.kind!=='arg'||a.kind!=='arg'||!Number.isSafeInteger(b.bits)||b.bits<1||b.bits>(wide?64:8)||b.bits!==a.bits
           ||argumentExpressions.has(pair.before)||argumentExpressions.has(pair.after))throw new QueryFailure('invalid-input-correspondence');
-      const expression=pair.expression??createFreshSymbol(bvSort(b.bits),`finite_input_${i}`,{source:'argument',queryId:guard.identity.queryId});
+      const expression=pair.expression??restoreFreshSymbol(bvSort(b.bits),`finite_input_${i}`,`sym_${i+1}_finite_input_${i}`,{source:'argument',queryId:guard.identity.queryId});
       assertMemoryExpr(expression,guard,b.bits);
       if(expression.kind!=='fresh_symbol')throw new QueryFailure('non-symbolic-input-binding');
       argumentExpressions.set(pair.before,expression);argumentExpressions.set(pair.after,expression);
-      inputBindings.push(Object.freeze({before:pair.before,after:pair.after,expression:pair.expression??null}));
+      inputBindings.push(Object.freeze({before:pair.before,after:pair.after,expression:pair.expression??null,resolvedExpression:expression}));
       inputRecords.push(Object.freeze({beforeValueId:semanticValueIdentity(pair.before),afterValueId:semanticValueIdentity(pair.after),expression}));
     }
     for(const condition of preconditions) {assertMemoryExpr(condition,guard);if(condition.sort.kind!=='bool')throw new QueryFailure('precondition-sort');}
@@ -299,7 +299,7 @@ export function isAdoptableMemoryEquivalence(result,current={}) {
     current = plainCopy(current);
     const identity=plainCopy(current.identity);
     if(receipt.beforeIr!==current.beforeIr||receipt.afterIr!==current.afterIr||!sameMemoryIdentity(identity,receipt.identity))return false;
-    const memory=plainCopy(current.memory);
+    const memory=plainCopy(current.memory??{});
     for(const key of Object.keys(memory))if(!['addressBits','endian','wrapping','alignment','initialBytes','limits','proofMode'].includes(key))return false;
     for(const [key,fallback]of [['addressBits',1],['endian','little'],['wrapping','modular'],['alignment','unaligned']]) {
       if((memory[key]??fallback)!==receipt.geometry[key])return false;
@@ -311,13 +311,13 @@ export function isAdoptableMemoryEquivalence(result,current={}) {
       const pair=arrayCopy(bytes[i],null,2),prior=receipt.initialBytes[i];
       if(pair.length!==prior.length||pair.some((value,index)=>value!==prior[index]))return false;
     }
-    const inputs=arrayCopy(current.inputs,null,64);
+    const inputs=arrayCopy(current.inputs??[],null,64);
     if(inputs.length!==receipt.inputBindings.length)return false;
     for(let i=0;i<inputs.length;i++) {
       const pair=plainCopy(inputs[i]),prior=receipt.inputBindings[i];
       if(pair.before!==prior.before||pair.after!==prior.after||(pair.expression??null)!==prior.expression)return false;
     }
-    const conditions=current.preconditions;
+    const conditions=current.preconditions??[];
     if(!Array.isArray(conditions)||conditions.length!==receipt.preconditions.length)return false;
     for(let i=0;i<conditions.length;i++) {
       const descriptor=Object.getOwnPropertyDescriptor(conditions,String(i));

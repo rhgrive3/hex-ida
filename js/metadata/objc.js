@@ -242,9 +242,9 @@ export class ObjcMetadataProvider extends LanguageMetadataProvider {
       ].find((reason) => typeof reason === 'string' && reason.startsWith('objc-pointer-abi'))
       ?? null;
     const identity = createLanguageMetadataIdentity({
-      verdict: isComplete
-        ? (hasIdentityBinding ? 'matched-authoritative' : 'identity-unavailable')
-        : 'matched-partial',
+      verdict: !hasIdentityBinding
+        ? 'identity-unavailable'
+        : (isComplete ? 'matched-authoritative' : 'matched-partial'),
       providerId: this.id,
       providerVersion: this.version,
       ecosystem: 'objc',

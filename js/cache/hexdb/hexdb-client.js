@@ -1,3 +1,4 @@
+const ACTIVE_BACKEND_ARBITRATION = new Map();
 /**
  * HEX-DB Main-Thread Async RPC Client
  *
@@ -217,6 +218,17 @@ export class HexDbClient {
   async open(options = {}, rpcOpts = {}) {
     const res = await this.call('open', options, rpcOpts);
     this._tier = res?.tier ?? null;
+    const bKey = res?.binaryKey ?? options?.binaryKey ?? null;
+    if (bKey && res && typeof res === 'object') {
+      const prev = ACTIVE_BACKEND_ARBITRATION.get(bKey);
+      const nextLsn = Math.max(Number(res.checkpointLsn || 0), Number(res.lastLsn || 0));
+      if (prev && prev.tier !== this._tier && nextLsn < prev.lsn) {
+        return { ...res, splitBrainDetected: true, authoritativeTier: prev.tier, authoritativeLsn: prev.lsn };
+      }
+      if (!prev || nextLsn >= prev.lsn) {
+        ACTIVE_BACKEND_ARBITRATION.set(bKey, { tier: this._tier, lsn: nextLsn });
+      }
+    }
     return res;
   }
 

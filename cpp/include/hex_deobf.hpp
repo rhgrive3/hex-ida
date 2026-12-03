@@ -204,6 +204,9 @@ struct alignas(8) HexArm64EmuStateV2 {
   uint32_t v_init_mask;                      // +0x1348: bit i = 1 if V[i] initialized
   uint32_t reserved;                         // +0x134C: explicit padding
 };
+#ifdef __cplusplus
+static_assert(sizeof(HexArm64EmuStateV2) == 0x1350u, "HexArm64EmuStateV2 must be 4944 bytes");
+#endif
 
 enum HexOpaqueOutcome : uint32_t {
   HEX_OPAQUE_UNKNOWN      = 0u,
@@ -250,7 +253,6 @@ static_assert(alignof(HexMbaProofResult) == 8, "HexMbaProofResult must be 8-byte
 static_assert(sizeof(HexArm64EmuState) == 0x1138u, "HexArm64EmuState must be 4408 bytes");
 static_assert(alignof(HexArm64EmuState) == 8, "HexArm64EmuState must be 8-byte aligned");
 
-static_assert(sizeof(HexArm64EmuStateV2) == 0x1350u, "HexArm64EmuStateV2 must be 4944 bytes");
 static_assert(alignof(HexArm64EmuStateV2) == 8, "HexArm64EmuStateV2 must be 8-byte aligned");
 static_assert(offsetof(HexArm64EmuStateV2, x) == 0x0008u, "HexArm64EmuStateV2::x offset");
 static_assert(offsetof(HexArm64EmuStateV2, stack) == 0x0140u, "HexArm64EmuStateV2::stack offset");

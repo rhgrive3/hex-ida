@@ -224,7 +224,7 @@ export class AnalysisScheduler {
     try {
       artifactId=requireArtifactId(descriptor?.artifactId,'artifact-request-descriptor-required');
       assertCanonicalArtifactDescriptor(descriptor);
-      priority=priorityValue(request.priority);
+      priority=options.inheritedPriority!=null?Math.min(priorityValue(request.priority),options.inheritedPriority):priorityValue(request.priority);
     } catch (error) { return Promise.reject(error); }
     const firstAttempt=options.retry!==true;
     if (firstAttempt) this.metrics.requests++;
@@ -305,12 +305,20 @@ export class AnalysisScheduler {
     return p;
   }
 
-  #upgradePriority(task, incomingPriority) {
-    if (incomingPriority >= task.priority || task.state === 'running') return false;
+  #upgradePriority(task, incomingPriority, visited = new Set()) {
+    if (incomingPriority >= task.priority || task.state === 'running' || visited.has(task.artifactId)) return false;
+    visited.add(task.artifactId);
     task.priority=incomingPriority;
     if (task.state === 'ready') {
       task.orderKey=BigInt(task.enqueuedEpoch)+(BigInt(task.priority)*BigInt(this.starvationInterval));
       if (!this.queue.refresh(task.artifactId)) throw new Error('scheduler-queue-missing');
+    }
+    const deps = this.dag?.get(task.artifactId);
+    if (deps) {
+      for (const depId of deps) {
+        const depTask = this.inflight.get(depId);
+        if (depTask) this.#upgradePriority(depTask, incomingPriority, visited);
+      }
     }
     return true;
   }
@@ -499,7 +507,7 @@ export class AnalysisScheduler {
       task.controller.signal.addEventListener('abort',onParentAbort,{once:true});
       if (task.controller.signal.aborted) onParentAbort();
     }
-    const promises=dependencies.map((dependency)=>this.#request(dependency,ancestry,waitController.signal));
+    const promises=dependencies.map((dependency)=>this.#request(dependency,ancestry,waitController.signal,{inheritedPriority:task.priority}));
     try { return await Promise.all(promises); }
     catch (error) {
       if (task.controller.signal.aborted) throw abortError(task.controller.signal);

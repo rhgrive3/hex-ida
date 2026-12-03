@@ -43,7 +43,8 @@ export function classifyArm64Insn(w) {
   if (((w & 0xfffffc1f) >>> 0) === 0xd63f0000 || ((w & 0xfffffc1f) >>> 0) === 0xd61f0000) return 5; // BLR/BR
   if (((w & 0x1f000000) >>> 0) === 0x10000000) return 6; // ADR/ADRP
   if (((w & 0x3a000000) >>> 0) === 0x28000000) return 7; // LDP/STP
-  if (((w & 0x3b000000) >>> 0) === 0x39000000 || ((w & 0x3b200c00) >>> 0) === 0x38000000 || ((w & 0x3b000000) >>> 0) === 0x18000000) {
+  if (((w & 0x3b000000) >>> 0) === 0x18000000) return 9; // LDR (literal)
+  if (((w & 0x3b000000) >>> 0) === 0x39000000 || ((w & 0x3b200c00) >>> 0) === 0x38000000) {
     return ((w >>> 22) & 3) === 0 ? 8 : 9; // STR vs LDR
   }
   if (((w & 0x1f800000) >>> 0) === 0x12800000) return 10; // MOVZ/MOVN/MOVK

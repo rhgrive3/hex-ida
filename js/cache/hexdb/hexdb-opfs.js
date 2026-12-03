@@ -410,24 +410,41 @@ export class HexDbOpfsBackend {
     this._lastCheckpointLsn = checkpointLsn;
   }
 
-  async _loadShardFile(shardName) {
-    const filename = `${sanitizeSegment(shardName)}.hdb`;
-    const handle = await this._getSyncHandle(filename);
-    const raw = this._readAllFromHandle(handle);
-    if (raw.byteLength < HEXDB_SHARD_HEADER_SIZE) {
-      return new Map();
-    }
+  _decodeValidShardBuffer(raw) {
+    if (!raw || raw.byteLength < HEXDB_SHARD_HEADER_SIZE) return null;
     const header = decodeShardHeader64(raw);
-    if (!header) return new Map();
+    if (!header) return null;
     const payloadEnd = HEXDB_SHARD_HEADER_SIZE + header.dataBytes;
-    if (payloadEnd > raw.byteLength) return new Map();
+    if (payloadEnd > raw.byteLength) return null;
     const payload = raw.subarray(HEXDB_SHARD_HEADER_SIZE, payloadEnd);
-    if (crc32c(payload) !== header.dataCrc32c) return new Map();
-    return decodeShardPayload(payload);
+    if (crc32c(payload) !== header.dataCrc32c) return null;
+    return { lsn: header.lsn, map: decodeShardPayload(payload) };
+  }
+
+  async _loadShardFile(shardName) {
+    const seg = sanitizeSegment(shardName);
+    const candidates = [`${seg}.a.hdb`, `${seg}.b.hdb`, `${seg}.hdb`];
+    let best = null;
+    for (const filename of candidates) {
+      let handle;
+      try {
+        handle = await this._getSyncHandle(filename);
+      } catch {
+        continue;
+      }
+      const raw = this._readAllFromHandle(handle);
+      const decoded = this._decodeValidShardBuffer(raw);
+      if (decoded && (!best || decoded.lsn >= best.lsn)) {
+        best = decoded;
+      }
+    }
+    return best ? best.map : new Map();
   }
 
   async _flushShardFile(shardName) {
-    const filename = `${sanitizeSegment(shardName)}.hdb`;
+    const seg = sanitizeSegment(shardName);
+    const slotSuffix = ((this._checkpointGeneration + 1) & 1) === 0 ? 'a' : 'b';
+    const filename = `${seg}.${slotSuffix}.hdb`;
     const handle = await this._getSyncHandle(filename);
     const map = this._shards.get(shardName) || new Map();
     const payload = encodeShardPayload(map);
@@ -532,6 +549,7 @@ export class HexDbOpfsBackend {
       const baseDir = await root.getDirectoryHandle('hex-db-v1', { create: true });
       this._storeDir = await baseDir.getDirectoryHandle(sanitizeSegment(this._binaryKey), { create: true });
 
+      try {
       this._checkpointHandle = await this._getSyncHandle(OPFS_CHECKPOINT_FILENAME);
       this._walHandle = await this._getSyncHandle(OPFS_WAL_FILENAME);
 
@@ -574,7 +592,7 @@ export class HexDbOpfsBackend {
         initialLsn: checkpointLsn,
       });
 
-      const replay = this._wal.replay();
+      const replay = this._wal.replay(null, { minLsnExclusive: checkpointLsn });
       let replayedMutations = 0;
       for (let i = 0; i < replay.entries.length; i++) {
         const entry = replay.entries[i];
@@ -611,6 +629,11 @@ export class HexDbOpfsBackend {
         corruptWalFrames: replay.corruptFrames,
         lastLsn: this._wal.lastLsn,
       };
+      } catch (openErr) {
+        this._releaseAllHandles();
+        this._open = false;
+        throw openErr;
+      }
     });
   }
 
@@ -865,21 +888,24 @@ export class HexDbOpfsBackend {
     };
   }
 
+  _releaseAllHandles() {
+    for (const handle of this._handles.values()) {
+      try {
+        handle.flush();
+        handle.close();
+      } catch {
+        // Best-effort close
+      }
+    }
+    this._handles.clear();
+    this._handlePromises.clear();
+    this._walHandle = null;
+    this._checkpointHandle = null;
+  }
+
   async close() {
     return this._enqueueWrite(async () => {
-      if (!this._open) return { closed: true };
-      for (const handle of this._handles.values()) {
-        try {
-          handle.flush();
-          handle.close();
-        } catch {
-          // Best-effort close
-        }
-      }
-      this._handles.clear();
-      this._handlePromises.clear();
-      this._walHandle = null;
-      this._checkpointHandle = null;
+      this._releaseAllHandles();
       this._open = false;
       return { closed: true };
     });

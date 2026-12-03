@@ -492,13 +492,22 @@ export function analyzeFunctionSymbol(name, rawMangled = null) {
   }
 
   const demangled = demangleCxx(sym);
-  if (!demangled) {
-    return { isCxx: false, reason: 'cxx-demangle-failed' };
+  // Check thunks (non-virtual _ZTh, virtual-base _ZTv, covariant-return _ZTc) before demangle failure
+  if (
+    sym.startsWith('_ZTh') || sym.startsWith('__ZTh')
+    || sym.startsWith('_ZTv') || sym.startsWith('__ZTv')
+    || sym.startsWith('_ZTc') || sym.startsWith('__ZTc')
+    || (typeof demangled === 'string' && (
+      demangled.startsWith('thunk to ')
+      || demangled.startsWith('virtual thunk to ')
+      || demangled.startsWith('covariant return thunk to ')
+    ))
+  ) {
+    return { isCxx: true, isThunk: true, isAdjustedThunk: true, demangled: demangled || sym, reason: 'this-adjusting-thunk' };
   }
 
-  // Check thunks
-  if (sym.startsWith('_ZTh') || sym.startsWith('__ZTh') || demangled.startsWith('thunk to ')) {
-    return { isCxx: true, isThunk: true, isAdjustedThunk: true, demangled, reason: 'this-adjusting-thunk' };
+  if (!demangled) {
+    return { isCxx: false, reason: 'cxx-demangle-failed' };
   }
 
   // Check free functions: mangled as _Z<len><name>... without 'N' (e.g. _Z6updateP6Player)
@@ -674,8 +683,8 @@ export function extractCppObjectEvidence(context = {}) {
     isAnonymous: !className,
   });
 
-  // Fail closed if secondary vtable (offsetToTop !== 0)
-  if (classIdentity.offsetToTop !== 0n) {
+  // Fail closed if any owning vtable is a secondary vtable (offsetToTop !== 0)
+  if (classIdentity.offsetToTop !== 0n || vtables.some((v) => v.offsetToTop !== 0n)) {
     return deepFreeze({
       schema: 'cpp-object-evidence-report/v1',
       functionId,

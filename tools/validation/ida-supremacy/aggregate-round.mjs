@@ -318,9 +318,10 @@ for (const b of Object.values(userStats.byCompilerOpt)) {
 const completeRate = userStats.totalUserFunctions > 0
   ? userStats.completeCount / userStats.totalUserFunctions
   : 0;
-const minCompilerOptCompleteRate = Math.min(
-  ...Object.values(userStats.byCompilerOpt).map(b => b.completeRate)
-);
+const bucketCompleteRates = Object.values(userStats.byCompilerOpt).map(b => b.completeRate);
+const minCompilerOptCompleteRate = bucketCompleteRates.length > 0
+  ? Math.min(...bucketCompleteRates)
+  : 0;
 
 const report = {
   sha: firstSummary?.provenance?.git?.sha ?? null,

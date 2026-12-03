@@ -232,7 +232,7 @@ HexAsmIslandEntry classify_arm64_word(uint64_t insn_va, uint32_t w) {
     const uint32_t rn = (w >> 5u) & 0x1Fu;
     e.kind = HEX_ASM_ISLAND_PAC;
     e.reg_read_mask = gpr_bit(rn);
-    e.reg_write_mask = is_link ? (1u << 30u) : 0u;
+    e.reg_write_mask = is_link ? ((1u << 30u) | 0x7FFFFu) : 0u;
     e.flags = HEX_ASM_FLAG_SIDE_EFFECT | (is_link ? HEX_ASM_FLAG_CLOBBERS_MEM : 0u);
     return e;
   }
@@ -243,7 +243,7 @@ HexAsmIslandEntry classify_arm64_word(uint64_t insn_va, uint32_t w) {
     const uint32_t rm = w & 0x1Fu;
     e.kind = HEX_ASM_ISLAND_PAC;
     e.reg_read_mask = gpr_bit(rn) | gpr_or_sp_bit(rm);
-    e.reg_write_mask = is_link ? (1u << 30u) : 0u;
+    e.reg_write_mask = is_link ? ((1u << 30u) | 0x7FFFFu) : 0u;
     e.flags = HEX_ASM_FLAG_SIDE_EFFECT | (is_link ? HEX_ASM_FLAG_CLOBBERS_MEM : 0u);
     return e;
   }

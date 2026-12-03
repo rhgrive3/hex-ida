@@ -414,6 +414,29 @@ function transparentTargetIndex(info, from, target) {
  * closes a construct the jump is inside, leaves it, or crosses a switch case
  * entry — none of which a plain wrap can express.
  */
+const LOCAL_DECL_NAME_RE = /^(?:(?:const|volatile|register|static)\s+)*(?:(?:unsigned|signed|struct|union|enum)\s+)*(?:int(?:8|16|32|64)_t|uint(?:8|16|32|64)_t|intptr_t|uintptr_t|size_t|ssize_t|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char|short|int|long|float|double|bool|_Bool|void|[A-Za-z_]\w*_t)\s+(?:\*\s*)*([A-Za-z_]\w*)\s*(?:=|;|\[)/;
+function regionHasEscapingDecl(info, start, end) {
+  let depth = 0;
+  const declNames = [];
+  for (let i = start; i < end; i += 1) {
+    const seq = info.braceCache[i];
+    if (depth === 0) {
+      const m = LOCAL_DECL_NAME_RE.exec(info.trim[i] || '');
+      if (m) declNames.push(m[1]);
+    }
+    if (seq) for (let s = 0; s < seq.length; s += 1) depth += seq[s];
+  }
+  if (!declNames.length) return false;
+  const tailCount = info.trim.length;
+  for (const name of declNames) {
+    const re = new RegExp(`\\b${name}\\b`);
+    for (let i = end; i < tailCount; i += 1) {
+      if (re.test(info.trim[i] || '')) return true;
+    }
+  }
+  return false;
+}
+
 function guardRegionIndex(info, from, target) {
   if ((info.occurrences.get(target) ?? 0) !== 1) return null;
   const end = info.labelAt.get(target)?.[0] ?? null;
@@ -445,6 +468,7 @@ function guardRegionIndex(info, from, target) {
   // Such a region is not wrappable; the jump stays explicit.
   const last = info.prevSig[end - 1];
   if (last >= from + 1 && info.labelLower[last] != null) return null;
+  if (regionHasEscapingDecl(info, from + 1, end)) return null;
   return end;
 }
 
@@ -663,6 +687,7 @@ function buildIfElse({ lines, info, index, cond, target }) {
   // walking the region.
   const joinAt = info.labelAt.get(join)?.[0] ?? null;
   if (joinAt == null || info.nextLabel[end] !== joinAt) return null;
+  if (regionHasEscapingDecl(info, index + 1, end) || regionHasEscapingDecl(info, end + 1, joinAt)) return null;
   if (joinAt - end > MAX_REGION_WALK) return null;
 
   const elseLines = [];

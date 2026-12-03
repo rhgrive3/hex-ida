@@ -588,6 +588,10 @@ export async function extractSwiftSymbolNames(model, opts = {}) {
           }
         }
       }
+    } else if (witnessUnwrapCandidates.length > 0) {
+      for (const w of witnessUnwrapCandidates) {
+        emit(w.thunkVa, w.targetName);
+      }
     }
   }
 

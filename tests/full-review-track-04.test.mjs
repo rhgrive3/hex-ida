@@ -15,7 +15,8 @@ import { autoAnalyze } from '../js/auto.js';
 import { rankCandidates } from '../js/rank.js';
 import { goalFromPreset } from '../js/goals.js';
 import { createSliceService } from '../js/analysis/slicing/slice-service.js';
-import { pinpointField, pinpointLocation, pinpointFunction } from '../js/pinpoint-legacy.js';
+import { pinpointField } from '../js/pinpoint.js';
+import { pinpointLocation, pinpointFunction } from '../js/pinpoint/location-function.js';
 import { foldShapes } from '../js/shapes.js';
 import { TypeConstraintGraph } from '../js/analysis/types/graph.js';
 

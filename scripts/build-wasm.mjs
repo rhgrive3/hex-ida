@@ -105,6 +105,10 @@ const HEX_ENGINE_CPP_SRCS = [
   'cpp/src/decompiler/ir/ir_naming.cpp',
   'cpp/src/decompiler/ir/ir_objc_swift.cpp',
   'cpp/src/decompiler/ir/ir_c_backend.cpp',
+  'cpp/src/decompiler/ir/ir_ssa_call_abi.cpp',
+  'cpp/src/decompiler/ir/ir_ssa_types.cpp',
+  'cpp/src/decompiler/ir/ir_ctype_bridge.cpp',
+  'cpp/src/decompiler/ir/ir_decompile.cpp',
   'cpp/src/decompiler/passes/arm64_ir_pipeline.cpp',
 ];
 
@@ -118,6 +122,7 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/core/byte_search.cpp',
   'cpp/src/core/sha256.cpp',
   'cpp/src/analysis/rmw_field_scanner.cpp',
+  'cpp/src/analysis/field_access_verifier.cpp',
   'cpp/src/analysis/vtable_rtti_scanner.cpp',
   'cpp/src/analysis/vtable_ref_scanner.cpp',
   'cpp/src/analysis/arm64_program_scan.cpp',
@@ -277,19 +282,9 @@ function buildHexEngineUnified(tmpDir) {
       srcs.push(abs);
     }
   }
-  let hasDecompPasses = false;
-  const decompPassesDir = path.join(ROOT, 'cpp/src/decompiler/passes');
-  if (fs.existsSync(decompPassesDir) && fs.statSync(decompPassesDir).isDirectory()) {
-    const passFiles = fs.readdirSync(decompPassesDir, { withFileTypes: true })
-      .filter((entry) => entry.isFile() && entry.name.endsWith('.cpp'))
-      .map((entry) => entry.name)
-      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    for (const name of passFiles) {
-      const full = path.join(decompPassesDir, name);
-      if (!srcs.includes(full)) srcs.push(full);
-    }
-    hasDecompPasses = passFiles.length > 0;
-  }
+  // Phase 6b: legacy specialized passes (kPasses[0..11], arm64_general_emit) are retired;
+  // only cpp/src/decompiler/passes/arm64_ir_pipeline.cpp is explicitly listed in HEX_ENGINE_CPP_SRCS.
+  const hasDecompPasses = true;
   for (const rel of OPTIONAL_RUNTIME_SRCS) {
     const abs = path.join(ROOT, rel);
     if (fs.existsSync(abs)) {

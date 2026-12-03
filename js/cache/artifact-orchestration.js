@@ -896,7 +896,9 @@ function isDenseStringArray(value) {
 
 function estimateStringArrayPackedBytes(arr) {
   let bytes = (arr.length + 1) * 4;
-  for (let i = 0; i < arr.length; i += 1) bytes += arr[i].length;
+  for (let i = 0; i < arr.length; i += 1) {
+    bytes += typeof arr[i] === 'string' ? arr[i].length : 8;
+  }
   return bytes;
 }
 
@@ -1280,7 +1282,7 @@ export class ArtifactAnalysisOrchestrator {
     };
   }
 
-  request({ descriptor, produce, signal = null, budget = null, priority = 'current', completeness = 'complete', validate = null, creation = null } = {}) {
+  request({ descriptor, produce, signal = null, budget = null, priority = 'current', completeness = 'complete', validate = null, creation = null, _chunkRegenerateRetry = false } = {}) {
     if (!descriptor?.artifactId) return Promise.reject(new TypeError('analysis-artifact-descriptor-required'));
     if (typeof produce !== 'function') return Promise.reject(new TypeError('analysis-artifact-producer-required'));
     this.metrics.requests++;
@@ -1353,24 +1355,38 @@ export class ArtifactAnalysisOrchestrator {
     });
 
     return request.then(async (result) => {
-      if (result.reused) this.metrics.warmReuses++;
-      else this.metrics.coldPublishes++;
       const useValidated = result.reused === true
         && hasValidated
         && validatedRecordId !== null
         && result.record?.artifactId === validatedRecordId
         && (validatedCreatedAt === undefined || result.record?.createdAt === validatedCreatedAt);
-      const payload = useValidated
-        ? validatedPayload
-        : isChunkedManifestEnvelope(result.payload)
-          ? await hydrateChunkedAnalysisManifest(this.store, descriptor, result.payload)
-          : decodeWorkerAnalysisPayload(result.payload, { rejectSparseArrays:true });
+      let payload;
+      if (useValidated) {
+        payload = validatedPayload;
+      } else if (isChunkedManifestEnvelope(result.payload)) {
+        try {
+          payload = await hydrateChunkedAnalysisManifest(this.store, descriptor, result.payload);
+        } catch (chunkErr) {
+          if (result.reused && !_chunkRegenerateRetry && chunkErr instanceof TypeError && String(chunkErr.message).includes('analysis-artifact-chunk-missing')) {
+            try { await this.store.delete(descriptor.artifactId); } catch {}
+            this.store.evictHot(descriptor.artifactId);
+            return this.request(/** @type {any} */ ({
+              descriptor, produce, signal, budget, priority, completeness, validate, creation, _chunkRegenerateRetry: true,
+            }));
+          }
+          throw chunkErr;
+        }
+      } else {
+        payload = decodeWorkerAnalysisPayload(result.payload, { rejectSparseArrays:true });
+      }
+      if (result.reused) this.metrics.warmReuses++;
+      else this.metrics.coldPublishes++;
       hasValidated = false;
       validatedPayload = undefined;
       validatedRecordId = null;
       validatedCreatedAt = undefined;
       return { ...result, payload };
-    }, (error) => {
+    }).catch((error) => {
       this.metrics.failures++;
       if (error?.name === 'AbortError') this.metrics.cancellations++;
       if (error instanceof BudgetExceededError || error?.code === 'budget-exhausted') this.metrics.budgetExhaustions++;

@@ -728,6 +728,7 @@ struct RamseyStruct {
     }
     pred_off = arena.alloc_zero<uint32_t>(nblk + 1u);
     child_off = arena.alloc_zero<uint32_t>(nblk + 1u);
+    if (!pred_off || !child_off || arena.oom) return false;
     for (uint32_t i = 0u; i < nblk; ++i) {
       pred_off[i + 1u] = pred_off[i] + pcnt[i];
       child_off[i + 1u] = child_off[i] + ccnt[i];

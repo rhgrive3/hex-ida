@@ -41,7 +41,7 @@ function asAddress(value) {
 }
 
 export function pageRows(value, limit, offset = 0) {
-  const meta = !Array.isArray(value) && value && typeof value === 'object' ? value : {};
+  const meta = value && typeof value === 'object' ? value : {};
   const rows = Array.isArray(value) ? value : (Array.isArray(meta.results) ? meta.results : []);
   const start = nonNegativeOffset(offset);
   const reportedRaw = meta.offset ?? meta.pageOffset ?? meta.pagination?.offset;
@@ -95,7 +95,25 @@ export function pageRows(value, limit, offset = 0) {
 }
 
 function sanitizeProducerPage(value, limit, offset = 0) {
-  if (Array.isArray(value) || !value || typeof value !== 'object') return value;
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    const arrMeta = /** @type {any} */ (value);
+    const hasMeta = ['complete', 'truncated', 'total', 'coverage', 'reason', 'offset', 'completeness', 'scanned', 'scanTotal']
+      .some((key) => arrMeta[key] !== undefined);
+    if (!hasMeta) return value;
+    return sanitizeProducerPage({
+      results: value,
+      complete: arrMeta.complete,
+      truncated: arrMeta.truncated,
+      total: arrMeta.total,
+      coverage: arrMeta.coverage,
+      reason: arrMeta.reason,
+      offset: arrMeta.offset,
+      completeness: arrMeta.completeness,
+      ...(arrMeta.scanned != null ? { scanned: arrMeta.scanned } : {}),
+      ...(arrMeta.scanTotal != null ? { scanTotal: arrMeta.scanTotal } : {}),
+    }, limit, offset);
+  }
   const meta = { ...value };
   const nested = meta.completeness && typeof meta.completeness === 'object' && !Array.isArray(meta.completeness)
     ? { ...meta.completeness } : null;

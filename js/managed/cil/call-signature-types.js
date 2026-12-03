@@ -56,11 +56,11 @@ function readCompressedSigned(bytes, offset, code) {
   const u = parsed.value;
   let value;
   if (width === 1) {
-    value = (u & 1) ? ((u >> 1) - 64) : (u >> 1);
+    value = (u & 1) ? ((u >> 1) | ~0x3f) : (u >> 1);
   } else if (width === 2) {
-    value = (u & 1) ? ((u >> 1) - 8192) : (u >> 1);
+    value = (u & 1) ? ((u >> 1) | ~0x1fff) : (u >> 1);
   } else {
-    value = (u & 1) ? ((u >>> 1) - 268435456) : (u >>> 1);
+    value = (u & 1) ? ((u >>> 1) | ~0x0fffffff) : (u >>> 1);
   }
   return { next: parsed.next, value };
 }

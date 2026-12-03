@@ -277,16 +277,10 @@ test('R2 regression: pinned DSDA location fixture stays ambiguous even with flag
 
 test('R3 regression: field-only scope is explicit in production sources', () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-  const legacy = fs.readFileSync(path.join(root, 'js/pinpoint-legacy.js'), 'utf8');
-  const facade = fs.readFileSync(path.join(root, 'js/pinpoint.js'), 'utf8');
-  const legacyTrue = (legacy.match(/allowTrustedTwoGroup: true/g) || []).length;
-  eq(legacyTrue, 1, 'legacy defines the field opts exactly once (shared FIELD_LIKELY_OPTS)');
-  ok(legacy.includes('decide(ranked, FIELD_LIKELY_OPTS)'), 'field path passes the flag');
-  ok(/decide\(list, \{ maxVerdict: VERDICT\.LIKELY \}\)/.test(legacy), 'location path must NOT pass the flag');
-  ok(!/allowTrustedTwoGroup/.test(legacy.replace(/const FIELD_LIKELY_OPTS[\s\S]*?\}\);?/, '')),
-    'no other legacy call site enables the exception');
-  const facadeTrue = (facade.match(/allowTrustedTwoGroup: true/g) || []).length;
-  eq(facadeTrue, 1, 'facade field decide passes the flag exactly once');
+  const rankCore = fs.readFileSync(path.join(root, 'js/pinpoint/rank-core.js'), 'utf8');
+  const locFn = fs.readFileSync(path.join(root, 'js/pinpoint/location-function.js'), 'utf8');
+  ok(rankCore.includes('allowTrustedTwoGroup'), 'field rank-core controls the trusted 2-group flag');
+  ok(!/allowTrustedTwoGroup\s*:\s*true/.test(locFn), 'location/function path must NOT enable allowTrustedTwoGroup');
 });
 
 test('R4 regression: replay shares the production core (P1/P4 parity)', () => {

@@ -179,7 +179,6 @@ export function parseArmntExceptionFunctions(r, dir, image, budget) {
       invalidExceptionRecord(image, budget, 'armnt-order-overlap', `Ignored out-of-order ARMNT exception entry at RVA 0x${begin.toString(16)}`);
       continue;
     }
-    previousBegin = begin;
     const descriptor = (unwindData & 3) === 0
       ? parseXdataDescriptor(r, image, unwindData >>> 0, budget)
       : parsePackedDescriptor(unwindData, image, begin, budget);
@@ -226,6 +225,7 @@ export function parseArmntExceptionFunctions(r, dir, image, budget) {
       image.functions.push(functionSeed(image.imageBase + BigInt(begin), { size:BigInt(size), source:'exception', confidence:0.995 }));
     }
     meta.count++;
+    previousBegin = begin;
     previousEnd = begin + size;
   }
 }
