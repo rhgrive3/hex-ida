@@ -6,11 +6,13 @@ on:
       - main
     paths:
       - 'cpp/**'
+      - 'wasm/**'
       - 'scripts/run-cpp-native-tests.mjs'
       - '.github/workflows/cpp-native-tests.yml'
   pull_request:
     paths:
       - 'cpp/**'
+      - 'wasm/**'
       - 'scripts/run-cpp-native-tests.mjs'
       - '.github/workflows/cpp-native-tests.yml'
   workflow_dispatch:
