@@ -41,10 +41,18 @@ uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::a
   if (op != OP_CALL && op != OP_ICALL) return kNoVal;
   // x0 is the call's own SSA value (ir_ssa.cpp DEC_BL / DEC_BLR set slot x0 := call).
   if (reg.bank == hex::abi::RegBank::GP && reg.index == 0u) return call_id;
-  // W1-MERGE: once W1 lands OP_CALL_CLOBBER (src0 = call id, imm = clobbered register),
-  // scan fn.insts for op == OP_CALL_CLOBBER && src0 == call_id && imm == <reg number>
-  // (GP: index; FP/SIMD: the register numbering W1 chooses for v0..v31) and return that id.
-  // Until then the SSA IR does not define x1 / v0..v3 at a call, so report "unknown".
+  // Other return registers are the OP_CALL_CLOBBER values that W1 defines right
+  // after the call (src0 = call id, imm = register index, reg_class = bank).
+  // A clobber with CLOBBER_KEEP_LO64 (v8..v15) is never a return register.
+  const uint8_t want_class = (reg.bank == hex::abi::RegBank::GP)
+                                 ? static_cast<uint8_t>(REG_CLASS_GP)
+                                 : static_cast<uint8_t>(REG_CLASS_VEC);
+  for (uint32_t i = call_id + 1u; i < fn.num_insts; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (ins.op != OP_CALL_CLOBBER || ins.src0 != call_id) continue;
+    if (ins.reg_class != want_class || ins.subop != CLOBBER_FULL) continue;
+    if (ins.imm == static_cast<uint64_t>(reg.index)) return i;
+  }
   return kNoVal;
 }
 

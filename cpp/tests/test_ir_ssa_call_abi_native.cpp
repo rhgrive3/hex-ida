@@ -370,21 +370,27 @@ static void test_doubles_and_hfa() {
   CHECK(f.arg_value_ids[0] == d0);
   CHECK(f.arg_value_ids[1] == d1);
 
-  // g: v0/v1 still hold d0/d1 (the callee f does not define them in the SSA IR yet).
+  // g: f clobbers v0..v7 (W1 OP_CALL_CLOBBER), so g's HFA pieces are f's post-call v0/v1.
+  const uint32_t fcall = call_at(b.fn, 4u), gcall = call_at(b.fn, 5u);
+  const uint32_t fv0 = find_call_defined_value(b.fn, fcall, hex::abi::RegRef{hex::abi::RegBank::FP, 0u});
+  const uint32_t fv1 = find_call_defined_value(b.fn, fcall, hex::abi::RegRef{hex::abi::RegBank::FP, 1u});
+  CHECK(fv0 != kNoVal && fv1 != kNoVal && fv0 != fv1 && fv0 != d0 && fv1 != d1);
+  CHECK(b.fn.insts[fv0].op == OP_CALL_CLOBBER && b.fn.insts[fv0].src0 == fcall);
   const SsaCallSite& g = b.table.sites[1];
-  CHECK(g.call_inst_id == call_at(b.fn, 5u));
+  CHECK(g.call_inst_id == gcall);
   CHECK(g.has_proto);
   CHECK(g.arg_count == 1u);
   CHECK(g.abi.args[0].reg_count == 2u);
-  CHECK(g.arg_value_ids[0] == d0);
-  CHECK(g.arg_piece_value_ids[0][0] == d0);
-  CHECK(g.arg_piece_value_ids[0][1] == d1);
+  CHECK(g.arg_value_ids[0] == fv0);
+  CHECK(g.arg_piece_value_ids[0][0] == fv0);
+  CHECK(g.arg_piece_value_ids[0][1] == fv1);
   CHECK(g.arg_piece_value_ids[0][2] == kNoVal);
-  // double return lives in v0: not modelled until W1 lands OP_CALL_CLOBBER -> partial.
+  // double return lives in v0: bound to g's own OP_CALL_CLOBBER of v0 -> exact.
   CHECK(g.abi.ret.kind == CallReturnKind::FP_SCALAR);
   CHECK(g.ret_value_count == 1u);
-  CHECK(g.ret_value_ids[0] == kNoVal);
-  CHECK(g.partial);
+  const uint32_t gv0 = find_call_defined_value(b.fn, gcall, hex::abi::RegRef{hex::abi::RegBank::FP, 0u});
+  CHECK(gv0 != kNoVal && g.ret_value_ids[0] == gv0);
+  CHECK(!g.partial);
 }
 
 // ---------------------------------------------------------------------------

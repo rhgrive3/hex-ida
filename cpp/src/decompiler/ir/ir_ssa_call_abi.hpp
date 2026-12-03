@@ -13,7 +13,7 @@
 //     call (SsaFunction::call_snaps). Missing snapshot -> kNoVal + partial.
 //   * Stack argument -> kNoVal + partial (stack slots are not resolved here).
 //   * Return piece in x0 -> the OP_CALL / OP_ICALL value itself. Other return registers
-//     -> find_call_defined_value() (see W1-MERGE note in the .cpp).
+//     -> find_call_defined_value(): x0 = the call itself, other pieces = W1 OP_CALL_CLOBBER values.
 
 #include <stddef.h>
 #include <stdint.h>
