@@ -927,6 +927,9 @@
   background: rgb(245 158 11 / 0.14);
 }
 .product-ui-ready .ui-quickstart-host {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: auto;
   width: min(100%, var(--ui-content));
   margin: var(--ui-space-3) auto;
   padding-inline: var(--ui-space-3);

@@ -5878,23 +5878,10 @@ export function installProductUI(app) {
     landingHost.replaceChildren();
   };
   const syncLandingCard = () => {
-    const onBareCode = router?.current?.route?.id === 'code' && !router?.current?.params?.address;
-    const hasFile = !!app.store?.get?.('fileInfo');
-    if (!onBareCode || !hasFile || userNavigatedSinceFileOpen || landingDismissed || hasActiveModalOverlay()) {
-      landingHost.hidden = true;
-      clearLandingHost();
-      return;
-    }
+    /* Code route owns #viewport and screen routes own .ui-route-host, so keep
+       .ui-quickstart-host hidden and cleared instead of displacing #viewport. */
+    landingHost.hidden = true;
     clearLandingHost();
-    landingHost.replaceChildren(buildInitialLandingCard(app, router, {
-      onDismiss: () => {
-        landingDismissed = true;
-        landingHost.hidden = true;
-        clearLandingHost();
-        restoreFocusIfMissing();
-      },
-    }));
-    landingHost.hidden = false;
   };
   let hadModalOverlay = hasActiveModalOverlay();
   const syncModalCoordination = () => {
