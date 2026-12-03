@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 /**
  * Architecture-independent Vtable and ARM64 ConstTable cross-reference linker.
  * Maps structural scanner outputs (vtables, constTables) back onto normalized
@@ -228,7 +229,7 @@ function ingestSymbolIndex(map, sym) {
       const list = sym.functionList(null, limit);
       if (Array.isArray(list)) ingestArrayLikeFunctions(map, list);
     } catch {
-      // Ignore failing mock/custom functionList and fall back to funcs array.
+      recordFallback('wasm-xref-linker:function_list_error');
     }
   } else if (Array.isArray(sym.functionList)) {
     ingestArrayLikeFunctions(map, sym.functionList);
@@ -272,7 +273,7 @@ function ingestSymbolIndex(map, sym) {
         }
       }
     } catch {
-      // Ignore failing iterator.
+      recordFallback('wasm-xref-linker:iterator_error');
     }
   }
 }
@@ -404,7 +405,7 @@ function tryNormalizeFromSymbolIndexFast(sym, hi, programRangeFn) {
           }
         }
       } catch {
-        // Ignore failing functionRange lookup and fall back to neighbor boundary.
+        recordFallback('wasm-xref-linker:function_range_error');
       }
     }
   }
@@ -527,7 +528,7 @@ export function normalizeFunctions(functions, textHi = null) {
           }
         }
       } catch {
-        // Ignore failing functionRange lookup and fall back to neighbor boundary.
+        recordFallback('wasm-xref-linker:function_range_error');
       }
     }
   }

@@ -14,6 +14,35 @@ const argumentBitsFor = context => (context.writtenArgumentBits??[]).slice(0,8)
 // (including descriptions, source labels, and oracle objects) are ignored.
 const JEV_MAX_RESPONSE_BYTES = 512 * 1024;
 const JEV_DEFAULT_ENDPOINT = 'https://api.openjev.sh/v1/systemone';
+
+function resolveJevAiCapability(options = {}) {
+  if (typeof options?.aiCapability === 'string' && options.aiCapability.trim()) {
+    return options.aiCapability.trim();
+  }
+  if (typeof options?.capability === 'string' && options.capability.trim()) {
+    return options.capability.trim();
+  }
+  const globalCap = typeof globalThis === 'object' && globalThis !== null
+    ? (globalThis.__HEX_AI_CAPABILITY__ ?? globalThis.__HEX_RUNTIME_AI_CAPABILITY__)
+    : null;
+  if (typeof globalCap === 'string' && globalCap.trim()) {
+    return globalCap.trim();
+  }
+  return null;
+}
+
+export function buildJevRequestHeaders(apiKey, options = {}) {
+  const headers = {
+    authorization: `Bearer ${String(apiKey || '').trim()}`,
+    'content-type': 'application/json',
+  };
+  const cap = resolveJevAiCapability(options);
+  if (cap) {
+    headers['x-hex-ai-capability'] = cap;
+  }
+  return headers;
+}
+
 const JEV_CACHE_MAX = 64;
 const jevSessionCache = new Map();
 const cmpCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -279,7 +308,7 @@ function memberRequestViews(candidates,contexts) {
   });
 }
 
-export function createJevMemberClient({apiKey,symbols,fetchImpl=fetch,representation='value-flow-v3',baseUrl=null}={}) {
+export function createJevMemberClient({apiKey,symbols,fetchImpl=fetch,representation='value-flow-v3',baseUrl=null,aiCapability=null}={}) {
   if(typeof apiKey!=='string'||!apiKey.trim()||apiKey.length>4096)return null;
   if(!['value-flow-v3','argument-flow-v4'].includes(representation))return null;
   const endpoint = resolveJevEndpoint(baseUrl);
@@ -293,7 +322,7 @@ export function createJevMemberClient({apiKey,symbols,fetchImpl=fetch,representa
     if (cached) return cached;
     const views=memberRequestViews(candidates,contexts);
     const response=await fetchImpl(endpoint,{
-      method:'POST',headers:{authorization:`Bearer ${apiKey.trim()}`,'content-type':'application/json'},
+      method:'POST',headers:buildJevRequestHeaders(apiKey, { aiCapability }),
       body:JSON.stringify((representation==='argument-flow-v4'?jevArgumentFlowRequest:jevValueFlowRequest)(query,views)),signal});
     if(!response.ok)return null;
     const payload = await readBoundedJevJson(response);
@@ -358,7 +387,7 @@ export async function requestJevAlternative(query, local, options = {}) {
       recoveredType: c.recoveredType, type: c.type ?? c.field.type,
       readCount: c.field.readCount, writeCount: c.field.writeCount }));
     const response = await (options.fetchImpl ?? fetch)(endpoint, {
-      method: 'POST', headers: { authorization: `Bearer ${options.apiKey.trim()}`, 'content-type': 'application/json' },
+      method: 'POST', headers: buildJevRequestHeaders(options.apiKey, options),
       body: JSON.stringify(jevAdvisoryRequest(phrase, views)), signal,
     });
     if (!response.ok) return null;
@@ -419,7 +448,7 @@ export async function requestJevFunctionAlternative(query, candidates, options =
     const fetchImpl = typeof options.fetchImpl === 'function' ? options.fetchImpl : fetch;
     const response = await fetchImpl(endpoint, {
       method: 'POST',
-      headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+      headers: buildJevRequestHeaders(apiKey, options),
       body: JSON.stringify(body),
       signal: controller.signal,
     });

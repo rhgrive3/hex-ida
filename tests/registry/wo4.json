@@ -640,6 +640,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/perf/long-task.spec.mjs",
+      "runner": "node-script",
+      "lane": "browser"
+    },
+    {
       "path": "tests/phase12/adversarial/issue-3644-agent-job-completed-tools.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -936,6 +941,11 @@
     },
     {
       "path": "tests/platform/stage-b-resumable-and-decompile.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/platform/stage-c-limitations-openjev-memory.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
