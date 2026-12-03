@@ -394,10 +394,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         (fn.ret_width == 8u || fn.ret_width == 16u || fn.ret_width == 32u || fn.ret_width == 64u)
             ? fn.ret_width
             : 64u;
-    backend_cfg.ret_type = CType::i(rw);
+    backend_cfg.ret_type = (rw == 32u) ? CType::u(32u) : CType::i(rw);
   } else {
     backend_cfg.ret_type = CType::void_t();
   }
+  backend_cfg.printer.indent_spaces = 4u;
 
   const IrCBackendResult res = run_ir_c_backend(out_arena, backend_in, backend_cfg);
   if (res.arena_oom) {
