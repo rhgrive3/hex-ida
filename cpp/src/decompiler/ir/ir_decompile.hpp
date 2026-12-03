@@ -28,7 +28,7 @@ enum IrV2Stage : uint8_t {
   IRV2_PRINT = 7,
   IRV2_BUDGET = 8,
   IRV2_OOM = 9,
-  IRV2_VALIDATE = 10,
+  IRV2_VALIDATE = 10,  // printed C failed the fail-closed validator (ir_c_backend.hpp)
 };
 
 struct IrV2Inputs {
