@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "wasm": {
+    "rawBytes": 2966371,
+    "gzip9Bytes": 1075209,
+    "gzipVarianceNote": "±0.5% across zlib versions",
+    "exports": 303,
+    "imports": 0
+  },
+  "testRegistry": {
+    "totalRegistered": 4890,
+    "unregisteredBaseline": 0,
+    "knownFailing": 149,
+    "byOwner": {
+      "COMMON": 3698,
+      "WO-1": 218,
+      "WO-2": 198,
+      "WO-3": 53,
+      "WO-4": 197,
+      "WO-5": 526
+    }
+  },
+  "assertStrength": {
+    "trackedFiles": 5082,
+    "totalAssertions": 117193,
+    "totalWeakenings": 4
+  },
+  "silentCatches": {
+    "total": 713,
+    "byOwner": {
+      "WO1": 125,
+      "WO2": 296,
+      "WO3": 20,
+      "WO4": 94,
+      "WO5": 178
+    }
+  },
+  "activeWo2Gates": [
+    "G-REGISTERED (tools/validation/test-registry-check.mjs)",
+    "G-STRENGTH (tools/validation/assert-strength.mjs)",
+    "G-ORDER (tools/validation/phase-order.mjs)",
+    "G-EVIDENCE (tools/validation/ledger-evidence.mjs)",
+    "G-GENERATED (tools/validation/generated-output-policy.mjs)",
+    "G-RED-FREEZE (tools/validation/red-main-freeze.mjs)",
+    "G-SILENT (tools/validation/silent-catch-owners.mjs)",
+    "runtime-size-gate (tools/validation/runtime-size-gate.mjs)"
+  ]
+}
