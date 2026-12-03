@@ -1411,7 +1411,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
     // Darwin ARM64 stack allocation (compact <8B for fixed args; 8B-aligned for anonymous variadic args).
     const uint32_t natural_stack_align = homogeneous
                                              ? u32_max(elem_bytes > 0u ? elem_bytes : 1u, explicit_align_bytes)
-                                             : (aggregate ? u32_max(8u, align_bytes) : align_bytes);
+                                             : (aggregate ? u32_max(1u, align_bytes) : align_bytes);
     const uint32_t stack_align = force_stack
                                      ? u32_max(kDarwinVariadicSlotAlign, natural_stack_align)
                                      : natural_stack_align;
