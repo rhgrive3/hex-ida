@@ -557,12 +557,12 @@ export function callGraph(program, symbols, addr, opts) {
   for (let d = 0; d < depth; d++) {
     const next = [];
     for (const a of frontier) {
-      const callers = program ? (typeof program.allCallersOf === 'function' ? program.allCallersOf(a, limit) : program.callersOf(a, limit)) : [];
+      const callers = program ? program.callersOf(a, limit) : [];
       for (const c of callers) {
         const start = c.addr;
         if (start == null) continue;
         const startId = add(start, 'caller');
-        addEdge(startId, idOf(a), 'call');
+        addEdge(startId, idOf(a), c.candidate || c.confidence === 'candidate' ? 'candidate-call' : 'call');
         if (!expandedCallers.has(startId)) {
           expandedCallers.add(startId);
           next.push(start);

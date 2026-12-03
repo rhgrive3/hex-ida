@@ -107,6 +107,42 @@ const DEFAULT_FAMILY_CAPS = Object.freeze({
 const ALLOWED_FAMILIES = new Set(REQUIRED_FAMILIES);
 const ALLOWED_KINDS = new Set(['verified', 'fact', 'inference']);
 
+/* WO-3 L7: Correlated observation groups — codes derived from the same underlying
+   call-graph / locality observation must not be double-counted multiplicatively. */
+export const CORRELATED_EVIDENCE_GROUPS = Object.freeze({
+  'call-graph-edge': Object.freeze(['fn-callee-match', 'fn-callee-candidate', 'fn-caller-match', 'fn-va-locality-core']),
+});
+
+export const WO3_SINGLE_EVIDENCE_MAX_LR = 200;
+
+export function poolCorrelatedEvidence(evidenceItems = []) {
+  const codeToGroup = new Map();
+  for (const [group, codes] of Object.entries(CORRELATED_EVIDENCE_GROUPS)) {
+    for (const c of codes) codeToGroup.set(c, group);
+  }
+  const bestByGroup = new Map();
+  const out = [];
+  for (const item of evidenceItems || []) {
+    if (!item || !item.code) continue;
+    const grp = codeToGroup.get(item.code);
+    if (!grp) {
+      out.push(item);
+      continue;
+    }
+    const lr = Number(item.lr ?? (Object.hasOwn(EVIDENCE, item.code) ? EVIDENCE[item.code].lr : 1));
+    const strength = item.strength != null ? Number(item.strength) : 1;
+    const score = (Number.isFinite(lr) && lr > 0 ? Math.log(lr) : 0) * (Number.isFinite(strength) ? strength : 1);
+    const prev = bestByGroup.get(grp);
+    if (!prev || score > prev.score || (score === prev.score && String(item.code) < String(prev.item.code))) {
+      bestByGroup.set(grp, { score, item });
+    }
+  }
+  for (const grp of Array.from(bestByGroup.keys()).sort(cmpStr)) {
+    out.push(bestByGroup.get(grp).item);
+  }
+  return out;
+}
+
 const FAMILY_TO_GROUP = Object.freeze({
   name: 'metadata',
   context: 'metadata',

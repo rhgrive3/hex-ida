@@ -2,12 +2,23 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { checkTestRegistry } from '../../tools/validation/test-registry-check.mjs';
 import { analyzeTestFileStrength, checkAssertStrength, collectMigratedCreditsFromDiff } from '../../tools/validation/assert-strength.mjs';
-import { checkPhaseOrder, extractDeclaredPhases } from '../../tools/validation/phase-order.mjs';
+import {
+  checkPhaseOrder,
+  checkPhaseStatusConsistency,
+  extractDeclaredPhases,
+  extractPhaseOverride,
+  globToRegExp,
+  loadPathRules,
+  matchPathRules,
+} from '../../tools/validation/phase-order.mjs';
 import { checkLedgerEvidence } from '../../tools/validation/ledger-evidence.mjs';
 import { validateGeneratedOutputPr } from '../../tools/validation/generated-output-policy.mjs';
 import { evaluateRedMainFreeze } from '../../tools/validation/red-main-freeze.mjs';
 import { checkOwnerBaselines, ownerForJsPath } from '../../tools/validation/silent-catch-owners.mjs';
-import { isKnownFailingExpired } from '../../tools/validation/run-registry.mjs';
+import { classifyResult, isKnownFailingExpired, runRegistry, selectEntries } from '../../tools/validation/run-registry.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 test('G-REGISTERED: passes on current repo and catches expired known-failing deadlines', () => {
   const res = checkTestRegistry();
@@ -151,4 +162,204 @@ test('G-SILENT: maps JS owners per Roadmap §5 and passes current per-owner base
 
   const res = checkOwnerBaselines();
   assert.equal(res.ok, true, res.failures.join('\n'));
+});
+
+const GOOD_EVIDENCE = [{ sha: 'a'.repeat(40), workflow: 'cpp-native-tests.yml', run_id: 12345, conclusion: 'success' }];
+
+function wo1Phases(qStatus) {
+  return {
+    phases: [
+      { id: 'WO1-R', requires: [], status: 'done', evidence: GOOD_EVIDENCE },
+      { id: 'WO1-Q', requires: ['WO1-R'], status: qStatus, evidence: qStatus === 'done' ? GOOD_EVIDENCE : [] },
+      { id: 'WO1-F', requires: ['WO1-Q'], status: 'pending', evidence: [] },
+    ],
+  };
+}
+
+test('G-ORDER path rules: glob matching and repo rule table', () => {
+  assert.equal(globToRegExp('cpp/src/decompiler/**').test('cpp/src/decompiler/ir/ssa.cpp'), true);
+  assert.equal(globToRegExp('cpp/src/decompiler/**').test('cpp/src/decompilerx.cpp'), false);
+  assert.equal(globToRegExp('cpp/src/engine_runtime.cpp').test('cpp/src/engine_runtime.cpp'), true);
+  assert.equal(globToRegExp('cpp/src/engine_runtime.cpp').test('cpp/src/engine_runtime_cpp'), false);
+  assert.equal(globToRegExp('tests/*.json').test('tests/a/b.json'), false);
+
+  const rules = loadPathRules();
+  const hits = matchPathRules([
+    'cpp/src/decompiler/c_emitter.cpp',
+    'cpp/src/engine_runtime.cpp',
+    'js/decompile.js',
+    'tests/fixtures/decomp-golden/manifest.json',
+    'README.md',
+  ], rules);
+  const byRule = Object.fromEntries(hits.map((h) => [h.rule.id, h]));
+  assert.deepEqual(Object.keys(byRule).sort(), ['wo1-golden-manifest', 'wo1-production-arm64-decompiler']);
+  assert.equal(byRule['wo1-production-arm64-decompiler'].rule.phase, 'WO1-F');
+  assert.deepEqual(byRule['wo1-production-arm64-decompiler'].files, ['cpp/src/decompiler/c_emitter.cpp', 'cpp/src/engine_runtime.cpp', 'js/decompile.js']);
+  assert.ok(byRule['wo1-production-arm64-decompiler'].rule.requires.includes('WO1-Q'));
+  assert.ok(byRule['wo1-golden-manifest'].rule.requires.includes('WO1-Q'));
+  assert.equal(byRule['wo1-golden-manifest'].rule.gate, 'G-GOLDEN');
+});
+
+test('G-ORDER path rules: blocks undeclared production decompiler / golden changes until WO1-Q is done', () => {
+  for (const file of ['cpp/src/decompiler/c_emitter.cpp', 'cpp/src/engine_runtime.cpp', 'js/decompile.js', 'tests/fixtures/decomp-golden/manifest.json']) {
+    const blocked = checkPhaseOrder({ title: 'fix: tweak', body: 'no phase line', changedFiles: [file], phasesData: wo1Phases('in_progress') });
+    assert.equal(blocked.ok, false, file);
+    assert.equal(blocked.declared.length, 0);
+    assert.equal(blocked.implied.length, 1);
+    assert.match(blocked.errors.join('\n'), /requires WO1-Q to be "done", but status is "in_progress"/);
+    assert.equal(blocked.bypass, null);
+  }
+
+  const allowed = checkPhaseOrder({ body: '', changedFiles: ['cpp/src/decompiler/c_emitter.cpp'], phasesData: wo1Phases('done') });
+  assert.equal(allowed.ok, true, allowed.errors.join('\n'));
+
+  const unrelated = checkPhaseOrder({ body: '', changedFiles: ['js/ui/app.js', 'cpp/src/loader.cpp'], phasesData: wo1Phases('in_progress') });
+  assert.equal(unrelated.ok, true);
+  assert.equal(unrelated.implied.length, 0);
+
+  // Evidence must be real-looking even when status is done.
+  const fakeEvidence = wo1Phases('done');
+  fakeEvidence.phases[1].evidence = [{ sha: 'abc', workflow: 'x.yml', run_id: 0, conclusion: 'failure' }];
+  const fake = checkPhaseOrder({ body: '', changedFiles: ['js/decompile.js'], phasesData: fakeEvidence });
+  assert.equal(fake.ok, false);
+  assert.match(fake.errors.join('\n'), /invalid\/non-passing evidence/);
+});
+
+test('G-ORDER path rules: fix-main label or Phase-override reason bypasses, and the bypass is reported', () => {
+  assert.equal(extractPhaseOverride('Summary\nPhase-override: hotfix for red main\n'), 'hotfix for red main');
+  assert.equal(extractPhaseOverride('Phase-override:   \n'), null);
+  assert.equal(extractPhaseOverride('no override'), null);
+
+  const files = ['cpp/src/decompiler/c_emitter.cpp'];
+  const byLabel = checkPhaseOrder({ body: '', labels: ['fix-main'], changedFiles: files, phasesData: wo1Phases('pending') });
+  assert.equal(byLabel.ok, true);
+  assert.equal(byLabel.bypass.by, 'label fix-main');
+  assert.ok(byLabel.bypass.bypassed.length >= 1);
+
+  const byOverride = checkPhaseOrder({ body: 'Phase-override: shadow-only IR v2 change', changedFiles: files, phasesData: wo1Phases('pending') });
+  assert.equal(byOverride.ok, true);
+  assert.equal(byOverride.bypass.by, 'Phase-override');
+  assert.equal(byOverride.bypass.reason, 'shadow-only IR v2 change');
+
+  const emptyOverride = checkPhaseOrder({ body: 'Phase-override:', changedFiles: files, phasesData: wo1Phases('pending') });
+  assert.equal(emptyOverride.ok, false);
+  assert.equal(emptyOverride.bypass, null);
+
+  // A bypass never hides a declared phase failure.
+  const declared = checkPhaseOrder({ body: 'Phase: WO1-F\nPhase-override: nope', labels: ['fix-main'], changedFiles: files, phasesData: wo1Phases('pending') });
+  assert.equal(declared.ok, false);
+});
+
+test('G-ORDER / G-EVIDENCE: a phase cannot be done while one of its requires is not done', () => {
+  const repoPhases = JSON.parse(fs.readFileSync(new URL('../../docs/ledger/phases.json', import.meta.url), 'utf8'));
+  assert.deepEqual(checkPhaseStatusConsistency(repoPhases), []);
+
+  const bad = {
+    phases: [
+      { id: 'WO2-A', requires: [], status: 'in_progress', evidence: [] },
+      { id: 'WO2-B', requires: ['WO2-A'], status: 'done', evidence: GOOD_EVIDENCE },
+      { id: 'WO2-C', requires: ['WO2-Z'], status: 'pending', evidence: [] },
+    ],
+  };
+  const errs = checkPhaseStatusConsistency(bad);
+  assert.equal(errs.length, 2);
+  assert.match(errs[0], /WO2-B is "done" but its prerequisite WO2-A is "in_progress"/);
+  assert.match(errs[1], /WO2-C requires unknown phase "WO2-Z"/);
+
+  const order = checkPhaseOrder({ body: '', phasesData: bad });
+  assert.equal(order.ok, false);
+  const order2 = checkPhaseOrder({ body: 'Phase-override: x', labels: ['fix-main'], phasesData: bad });
+  assert.equal(order2.ok, false, 'fix-main / Phase-override must not bypass ledger consistency');
+
+  const ev = checkLedgerEvidence({ offline: true, ledgerText: '# clean', phasesData: bad });
+  assert.equal(ev.ok, false);
+  assert.ok(ev.errors.some((e) => e.includes('WO2-B is "done" but its prerequisite WO2-A')));
+});
+
+test('run-registry: shards are a disjoint, complete partition of the lane', () => {
+  const lane = selectEntries({ lane: 'pr-fast' });
+  assert.ok(lane.length > 0);
+  const seen = new Set();
+  for (let i = 1; i <= 4; i++) {
+    for (const e of selectEntries({ lane: 'pr-fast', shard: `${i}/4` })) {
+      assert.equal(seen.has(e.path), false, `duplicate across shards: ${e.path}`);
+      seen.add(e.path);
+    }
+  }
+  assert.equal(seen.size, lane.length);
+  assert.throws(() => selectEntries({ lane: 'pr-fast', shard: '5/4' }), /Invalid shard range/);
+  assert.throws(() => selectEntries({ lane: 'pr-fast', shard: '1-4' }), /Invalid --shard format/);
+});
+
+test('run-registry: known-failing reports without failing, fails once expired, timeouts fail', async () => {
+  const now = new Date('2026-12-03T00:00:00Z');
+  const ok = { code: 0, timedOut: false, durationMs: 1, tail: '' };
+  const bad = { code: 1, timedOut: false, durationMs: 1, tail: 'boom' };
+  assert.equal(classifyResult({}, ok, now).status, 'passed');
+  assert.equal(classifyResult({}, bad, now).status, 'failed');
+  assert.equal(classifyResult({}, { ...ok, timedOut: true }, now).status, 'failed');
+  const kf = { knownFailing: { reason: 'r', owner: 'WO-2', expires: '2026-12-17' } };
+  assert.equal(classifyResult(kf, bad, now).status, 'known-failing');
+  assert.equal(classifyResult(kf, ok, now).status, 'xpass');
+  const expired = { knownFailing: { reason: 'r', owner: 'WO-2', expires: '2026-12-02' } };
+  assert.equal(classifyResult(expired, bad, now).status, 'expired-known-failing');
+  assert.equal(classifyResult(expired, ok, now).status, 'expired-known-failing');
+  assert.equal(classifyResult({ knownFailing: { reason: 'r' } }, bad, now).status, 'expired-known-failing');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wo2-registry-'));
+  try {
+    fs.mkdirSync(path.join(root, 'tests/registry'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'pass.mjs'), 'process.exit(0);\n');
+    fs.writeFileSync(path.join(root, 'fail.mjs'), 'console.error("first error line"); process.exit(1);\n');
+    fs.writeFileSync(path.join(root, 'hang.mjs'), 'setInterval(() => {}, 1000);\n');
+    const reg = (tests) => fs.writeFileSync(path.join(root, 'tests/registry/t.json'), JSON.stringify({ owner: 'WO-2', tests }));
+
+    reg([
+      { path: 'pass.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'fail.mjs', runner: 'node-script', lane: 'pr-fast', knownFailing: { reason: 'r', owner: 'WO-2', expires: '2026-12-17' } },
+      { path: 'needs.mjs', runner: 'node-script', lane: 'pr-fast', needs: ['fixtures:large'] },
+      { path: 'other-lane.mjs', runner: 'node-script', lane: 'nightly' },
+    ]);
+    const green = await runRegistry({ repoRoot: root, lane: 'pr-fast', jobs: 2, now });
+    assert.equal(green.selected, 3);
+    assert.equal(green.passed, 1);
+    assert.equal(green.knownFailing, 1);
+    assert.equal(green.skipped, 1);
+    assert.equal(green.failed, 0);
+
+    const later = await runRegistry({ repoRoot: root, lane: 'pr-fast', jobs: 2, now: new Date('2026-12-18T00:00:00Z') });
+    assert.equal(later.failed, 1);
+    assert.equal(later.expiredKnownFailing, 1);
+
+    reg([
+      { path: 'fail.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'hang.mjs', runner: 'node-script', lane: 'pr-fast', timeoutMs: 1500 },
+      { path: 'x.mjs', runner: 'bogus', lane: 'pr-fast' },
+    ]);
+    const red = await runRegistry({ repoRoot: root, lane: 'pr-fast', jobs: 3, now });
+    assert.equal(red.failed, 3);
+    const byPath = Object.fromEntries(red.details.map((d) => [d.path, d]));
+    assert.match(byPath['fail.mjs'].tail, /first error line/);
+    assert.match(byPath['hang.mjs'].reason, /timeout/);
+    assert.match(byPath['x.mjs'].reason, /unknown runner/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CI wiring: registry lanes, online G-EVIDENCE and path-based G-ORDER are invoked by workflows', () => {
+  const read = (p) => fs.readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8');
+  const fast = read('.github/workflows/pr-fast-gate.yml');
+  assert.match(fast, /run-registry\.mjs --lane pr-fast --shard/);
+  assert.match(fast, /actions: read/);
+  assert.match(fast, /node tools\/validation\/ledger-evidence\.mjs\s*$/m);
+  assert.match(fast, /GH_TOKEN is empty/);
+  assert.match(fast, /phase-order\.mjs --base/);
+
+  const reg = read('.github/workflows/test-registry.yml');
+  assert.match(reg, /run-registry\.mjs --lane pr-full --shard/);
+  assert.match(reg, /run-registry\.mjs --lane nightly/);
+  assert.match(reg, /schedule:/);
+  assert.match(reg, /workflow_dispatch:/);
+  assert.match(reg, /pull_request:/);
 });
