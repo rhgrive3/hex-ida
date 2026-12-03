@@ -54,7 +54,7 @@ export const GOALS = [
   {
     id: 'defense', ja: '防御力', en: 'Defence', icon: '🛡️',
     strong: [/defen[cs]e/i, /\bdef\b/i, /armor|armour/i, /resist/i, /防御/, /ぼうぎょ/, /耐性/],
-    weak: [/guard/i, /shield/i, /盾/],
+    weak: [/\bguard\b/i, /\bshield\b/i, /盾/],
     avoid: [
       /(?:scope|raii|unlock|lock)[\s_-]*guard/i,
       /driver[\s_-]*shield/i,
@@ -68,7 +68,7 @@ export const GOALS = [
   {
     id: 'damage', ja: 'ダメージ計算', en: 'Damage calculation', icon: '💥',
     strong: [/damage/i, /\bdmg\b/i, /ダメージ/, /被弾/],
-    weak: [/critical/i, /hit/i, /attack/i, /クリティカル/, /命中/],
+    weak: [/critical/i, /\bhit\b/i, /attack/i, /クリティカル/, /命中/],
     avoid: [
       /hit[\s_-]*(?:test|slop)/i,
       /white|hitch|match[\s_-]*iterator/i,
@@ -81,7 +81,7 @@ export const GOALS = [
     id: 'money', ja: '所持金・コイン', en: 'Money and coins', icon: '🪙',
     strong: [/\bcoin/i, /\bgold\b/i, /\bgems?\b/i, /diamond/i, /crystal/i, /jewel/i, /money/i, /currency/i, /wallet/i,
       /コイン/, /ゴールド/, /所持金/, /ジェム/, /石/, /通貨/],
-    weak: [/balance/i, /amount/i, /price/i, /cost/i, /残高/, /金額/],
+    weak: [/\bbalance\b/i, /\bamount\b/i, /\bprice\b/i, /\bcost\b/i, /残高/, /金額/],
     /*
      * `currency` は `concurrency` の中にも入っている。これを外さないと
      * 所持金を探した人の首位が IronSource の
@@ -102,7 +102,7 @@ export const GOALS = [
   {
     id: 'gacha', ja: 'ガチャ・抽選', en: 'Gacha / loot', icon: '🎰',
     strong: [/gacha/i, /lottery/i, /\bdraw\b/i, /summon/i, /ガチャ/, /抽選/, /召喚/],
-    weak: [/rate/i, /probability/i, /rare/i, /reward/i, /確率/, /レア/, /排出/],
+    weak: [/\brate\b/i, /probability/i, /\brare\b/i, /reward/i, /確率/, /レア/, /排出/],
     avoid: [
       /generat(?:e|ed|es|or)|iterat(?:e|ed|es|or)|operat(?:e|ed|es|or)|separat(?:e|ed|es)|accelerat(?:e|ed|es)|migrat(?:e|ed|es)|integrat(?:e|ed|es)|accurate|strategy|infrared|rarely/i,
       /(?:frame|sample|bit|refresh|baud|heart|tick|error|hit|miss|deceleration|data|sampling|polling)[\s_-]*rate/i,
@@ -157,7 +157,7 @@ export const GOALS = [
     id: 'save', ja: 'セーブ・保存', en: 'Save data', icon: '💾',
     strong: [/save_?data/i, /savefile/i, /autosave/i, /userdefault/i, /nskeyedarchiv/i,
       /セーブ/, /保存/, /記録/],
-    weak: [/write/i, /store/i, /persist/i, /progress/i, /進行/],
+    weak: [/\bwrite\b/i, /\bstore\b/i, /persist/i, /progress/i, /進行/],
     avoid: [
       /restore|store[\s_-]*kit|store[\s_-]*front|store[\s_-]*view/i,
       /(?:app|play)[\s_-]*store/i,
@@ -182,7 +182,7 @@ export const GOALS = [
   {
     id: 'score', ja: 'スコア', en: 'Score', icon: '🏆',
     strong: [/\bscore\b/i, /ranking/i, /leaderboard/i, /highscore/i, /スコア/, /得点/, /ランキング/],
-    weak: [/point/i, /result/i, /record/i, /順位/],
+    weak: [/\bpoint\b/i, /result/i, /record/i, /順位/],
     avoid: [
       /pointer|null[\s_-]*ptr|appoint/i,
       /(?:end|break|check|entry|floating|code|mid|cg|focal|touch)[\s_-]*point/i,
@@ -193,14 +193,14 @@ export const GOALS = [
   {
     id: 'level', ja: 'レベル・経験値', en: 'Level and EXP', icon: '⬆️',
     strong: [/level_?up/i, /\blevel\b/i, /\bexp\b/i, /experience/i, /レベル/, /経験値/, /ランクアップ/],
-    weak: [/upgrade/i, /grow/i, /rank/i, /強化/, /育成/],
+    weak: [/upgrade/i, /\bgrow\b/i, /\brank\b/i, /強化/, /育成/],
     avoid: [
       /(?:log|verbosity|battery|zoom|compression|mip(?:map)?|window|api|feature|debug|error|warning|trace|severity|nesting|indent|low)[\s_-]*level/i,
       /\b(?:Marketing[\s_-]*Ad|Ad|Log|Logger|Trace|Debug|Console|Severity)[\w\s_-]{0,32}?Error[^\r\n]{0,256}?level\b/i,
       /\b(?:alloc(?:ator)?|prev->levels|even one level|level\s*>=\s*1|skiplist\w*)\b|lla_skiplist\w*/i,
       /(?:crank|frank|prank|drank|shrank)/i,
       /^_*(?:exp|exp2|exp10|expm1|frexp|ldexp)$/i,
-      /\b(?:exp10|exp2|expm1|frexp|ldexp|exponent|expect|expand|export|explicit|expression|exception)\b/i,
+      /\b(?:exp\s*10|exp\s*2|expm1|frexp|ldexp|exponent|expect|expand|export|explicit|expression|exception)\b/i,
     ],
     expects: { numeric: true, store: true, compare: true },
   },
@@ -217,7 +217,7 @@ export const GOALS = [
   {
     id: 'item', ja: 'アイテム・所持品', en: 'Items', icon: '🎒',
     strong: [/inventory/i, /item_?id/i, /equipment/i, /アイテム/, /所持品/, /装備/],
-    weak: [/count/i, /quantity/i, /material/i, /個数/, /素材/],
+    weak: [/\bcount\b/i, /quantity/i, /material/i, /個数/, /素材/],
     avoid: [
       /account|country|discount|encounter/i,
       /(?:menu|tab[\s_-]*bar|bar[\s_-]*button|nav(?:igation)?|tool[\s_-]*bar|list|collection[\s_-]*view|status|accessibility)[\s_-]*items?/i,
@@ -535,7 +535,7 @@ const FIELD_VOCAB = {
   crypto: {
     strong: [/\bencrypt\w*\b/, /\bdecrypt\w*\b/, /\bcipher\b/, /\baes\b/, /\brsa\b/, /\blicen[cs]e\b/,
       /\bcrypto\b/, /暗号/, /復号/, /ライセンス/, /鍵/, /キー/],
-    weak: [/\bhmac\b/, /\bsha\d+\b/, /\bkey\b/, /\biv\b/, /\bsalt\b/, /\bserial\b/, /\bactivation\b/],
+    weak: [/\bhmac\b/, /\bsha\s*\d+\b/, /\bkey\b/, /\biv\b/, /\bsalt\b/, /\bserial\b/, /\bactivation\b/],
     type: 'any', prefer: ['plain'],
   },
 };

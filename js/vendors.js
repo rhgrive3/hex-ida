@@ -59,16 +59,16 @@ const VENDOR_PATTERNS = [
   { vendor: 'Meta Audience Network', kind: 'ads', re: /audiencenetwork|fbaudience|fbnativead|fbadwebkit/i },
   { vendor: 'Yandex Ads', kind: 'ads', re: /yandexmobileads/i },
 
-  { vendor: 'Adjust', kind: 'analytics', re: /\badjust(sdk)?\b|adjustattribution/i, textRe: /\badjust(?:sdk|attribution|event|config|tracker)\b|adjust\.com|com\.adjust\./i },
+  { vendor: 'Adjust', kind: 'analytics', re: /\badjust(?:sdk|attribution|event|config|tracker)\b|^_?ADJ[A-Z]/i, textRe: /\badjust(?:sdk|attribution|event|config|tracker)\b|adjust\.com|com\.adjust\./i },
   { vendor: 'AppsFlyer', kind: 'analytics', re: /appsflyer/i },
   { vendor: 'Branch', kind: 'analytics', re: /branchsdk|branchuniversal/i },
   { vendor: 'Singular', kind: 'analytics', re: /singularsdk/i },
   { vendor: 'Kochava', kind: 'analytics', re: /kochava/i },
   { vendor: 'Tenjin', kind: 'analytics', re: /tenjin/i },
-  { vendor: 'Amplitude', kind: 'analytics', re: /amplitude/i, textRe: /amplitude(?:\.com|[\s._-]?(?:sdk|analytics|client|api|event|ios|android))|com\.amplitude\./i },
+  { vendor: 'Amplitude', kind: 'analytics', re: /amplitude(?:sdk|analytics|client|ios|android|::)|^_?AMP[A-Z]/i, textRe: /amplitude(?:\.com|[\s._-]?(?:sdk|analytics|client|api|event|ios|android))|com\.amplitude\./i },
   { vendor: 'Mixpanel', kind: 'analytics', re: /mixpanel/i },
   { vendor: 'GameAnalytics', kind: 'analytics', re: /gameanalytics/i },
-  { vendor: 'Flurry', kind: 'analytics', re: /flurry/i, textRe: /flurry(?:\.com|[\s._-]?(?:sdk|analytics|session|agent|ad))|com\.flurry\./i },
+  { vendor: 'Flurry', kind: 'analytics', re: /flurry(?:sdk|analytics|session|agent|ad|::)|^_?Flurry[A-Z]/i, textRe: /flurry(?:\.com|[\s._-]?(?:sdk|analytics|session|agent|ad))|com\.flurry\./i },
   { vendor: 'Adobe', kind: 'analytics', re: /adobemobile|adbmobile/i },
   { vendor: 'Firebase', kind: 'analytics', re: /firebase|\bfirapp\b|firanalytics|googleutilities|googledatatransport/i },
   { vendor: 'Crashlytics', kind: 'analytics', re: /crashlytics/i },
@@ -552,7 +552,13 @@ export function learnVendors(classNames) {
     if ((prefixCount.get(p) || 0) < PREFIX_MIN) return;
     prefixes.set(p, Object.assign({}, hit, { via: 'prefix', prefix: p, confidence: 'high' }));
   };
+  const corroboratedVendors = new Set();
+  for (const n of names) {
+    const hit = matchPattern(n);
+    if (hit && hit.vendor) corroboratedVendors.add(hit.vendor);
+  }
   for (const [p, hit] of Object.entries(VENDOR_PREFIXES)) {
+    if (p.length <= 2 && !corroboratedVendors.has(hit.vendor)) continue;
     seed(p, hit);
   }
   for (const n of names) {
