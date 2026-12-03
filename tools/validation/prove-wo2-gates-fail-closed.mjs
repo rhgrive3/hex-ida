@@ -44,12 +44,28 @@ export function proveAllGatesFailClosed() {
     results.push({ gate: 'runtime-size-gate', failedAsExpected: rSize.status !== 0, status: rSize.status, detail: (rSize.stderr || rSize.stdout).trim().split('\n')[0] });
 
     // 4. G-REGISTERED, G-STRENGTH, G-EVIDENCE, G-GENERATED, G-SILENT via targeted negative CLI subprocesses
+    const regFixture = path.join(tmp, 'reg-fixture');
+    fs.mkdirSync(path.join(regFixture, 'tests/registry'), { recursive: true });
+    fs.mkdirSync(path.join(regFixture, 'tools/validation'), { recursive: true });
+    fs.writeFileSync(path.join(regFixture, 'tests/registered.test.mjs'), 'import assert from "node:assert/strict"; assert.equal(1, 1);\n');
+    fs.writeFileSync(path.join(regFixture, 'tests/unregistered.test.mjs'), 'import assert from "node:assert/strict"; assert.equal(1, 1);\n');
+    fs.writeFileSync(path.join(regFixture, 'tests/registry/sample.json'), JSON.stringify({
+      owner: 'WO-2',
+      tests: [{
+        path: 'tests/registered.test.mjs',
+        runner: 'node-test',
+        lane: 'pr-fast',
+        knownFailing: { reason: 'synthetic expired entry', owner: 'WO-2', expires: '2026-01-01' },
+      }],
+    }));
+    fs.writeFileSync(path.join(regFixture, 'tools/validation/unregistered-tests-baseline.json'), JSON.stringify({ maxUnregistered: 0, files: [] }));
+
     const inlineChecks = [
       ['G-REGISTERED', `
         import { checkTestRegistry } from './tools/validation/test-registry-check.mjs';
-        const r = checkTestRegistry({ baselinePath: '/nonexistent-zero-baseline.json', now: new Date('2027-02-01T00:00:00Z') });
-        if (r.ok) process.exit(0);
-        console.error('expired/unregistered rejected:', r.expiredKnownFailing.length);
+        const r = checkTestRegistry({ repoRoot: ${JSON.stringify(regFixture)}, now: new Date('2027-02-01T00:00:00Z') });
+        if (r.ok || r.expiredKnownFailing.length === 0 || r.unregisteredCount === 0) process.exit(0);
+        console.error('expired/unregistered rejected:', r.expiredKnownFailing.length, r.unregisteredCount);
         process.exit(1);
       `],
       ['G-STRENGTH', `

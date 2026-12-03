@@ -24,12 +24,16 @@ const C_TYPE_KEYWORDS = new Set([
   'id', 'SEL', 'Class', 'IMP', 'BOOL', 'NSInteger', 'NSUInteger', 'CGFloat',
 ]);
 
+const C_TAG_KEYWORDS = new Set(['struct', 'union', 'enum']);
+const C_QUALIFIERS = new Set(['const', 'volatile', 'restrict']);
+const C_NON_CAST_PREFIXES = new Set(['sizeof', '_Alignof', 'alignof']);
+
 const C_KEYWORDS = new Set([
   'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do', 'double',
   'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline', 'int', 'long',
   'register', 'restrict', 'return', 'short', 'signed', 'sizeof', 'static', 'struct',
   'switch', 'typedef', 'union', 'unsigned', 'void', 'volatile', 'while', '_Bool',
-  'bool', 'true', 'false', 'NULL', 'nullptr',
+  'bool', 'true', 'false', 'NULL', 'nullptr', '_Alignof', 'alignof',
   'int8_t', 'int16_t', 'int32_t', 'int64_t', 'uint8_t', 'uint16_t', 'uint32_t', 'uint64_t',
   'intptr_t', 'uintptr_t', 'size_t', 'ssize_t', 'ptrdiff_t', '__int128', '__uint128_t',
   '__int64', '__int32', '__int16', '__int8', 'uint', 'uchar', 'ushort', 'ulong',
@@ -50,17 +54,17 @@ export function lexC(source) {
     if (ch === '/' && source[i + 1] === '*') {
       i += 2;
       while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
-      i += 2;
+      if (i < n) i += 2;
       continue;
     }
     if (ch === '"' || ch === "'") {
       const q = ch;
       i++;
       while (i < n && source[i] !== q) {
-        if (source[i] === '\\') i += 2;
+        if (source[i] === '\\' && i + 1 < n) i += 2;
         else i++;
       }
-      i++;
+      if (i < n) i++;
       tokens.push({ kind: 'lit', text: q });
       continue;
     }
@@ -86,6 +90,33 @@ export function lexC(source) {
     i++;
   }
   return tokens;
+}
+
+function consumeTypeSpecifiers(tokens, startIdx) {
+  let j = startIdx;
+  let sawType = false;
+  while (j < tokens.length) {
+    const tok = tokens[j];
+    if (tok.kind === 'ident' && C_TAG_KEYWORDS.has(tok.text)) {
+      sawType = true;
+      j++;
+      if (tokens[j]?.kind === 'ident' && !C_KEYWORDS.has(tokens[j].text)) {
+        j++;
+      }
+      continue;
+    }
+    if (tok.kind === 'ident' && C_TYPE_KEYWORDS.has(tok.text)) {
+      sawType = true;
+      j++;
+      continue;
+    }
+    if (sawType && tok.kind === 'punct' && tok.text === '*') {
+      j++;
+      continue;
+    }
+    break;
+  }
+  return { endIdx: j, sawType };
 }
 
 export function analyzeDecompiledC(text, { runClang = false } = {}) {
@@ -123,27 +154,69 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
         emptyBlocks++;
       }
       if (t.kind === 'ident' && t.text === 'goto') gotoCount++;
-      // Detect C cast: `( type *? )`
-      if (t.kind === 'punct' && t.text === '(' && tokens[i + 1]?.kind === 'ident' && C_KEYWORDS.has(tokens[i + 1].text)) {
-        let j = i + 2;
-        while (j < tokens.length && tokens[j].kind === 'punct' && tokens[j].text === '*') j++;
-        if (tokens[j]?.kind === 'punct' && tokens[j]?.text === ')') castCount++;
+
+      // Detect C cast: `( <type-specifier>+ [*]* ) <expr>` (exclude sizeof/alignof & non-type keywords like true/false/NULL)
+      if (t.kind === 'punct' && t.text === '(') {
+        const prev = tokens[i - 1];
+        const isNonCastPrefix = prev?.kind === 'ident' && C_NON_CAST_PREFIXES.has(prev.text);
+        if (!isNonCastPrefix && tokens[i + 1]?.kind === 'ident' && C_TYPE_KEYWORDS.has(tokens[i + 1].text)) {
+          const { endIdx, sawType } = consumeTypeSpecifiers(tokens, i + 1);
+          const close = tokens[endIdx];
+          const afterClose = tokens[endIdx + 1];
+          const followedByExpr = Boolean(afterClose)
+            && !(afterClose.kind === 'punct' && (afterClose.text === ';' || afterClose.text === ',' || afterClose.text === ')' || afterClose.text === ']'));
+          if (sawType && close?.kind === 'punct' && close.text === ')' && followedByExpr) {
+            castCount++;
+          }
+        }
       }
+
       // Label: `ident :`
       if (t.kind === 'ident' && tokens[i + 1]?.kind === 'punct' && tokens[i + 1]?.text === ':') {
         declared.add(t.text);
       }
-      // Local declaration: `<type-kw> [*]* <ident> [;|=|[]`
+
+      // Local declaration(s): `<type-specifier>+ [*]* <ident> [;|=|[|,] ... ;`
       if (t.kind === 'ident' && C_TYPE_KEYWORDS.has(t.text)) {
-        let j = i + 1;
-        while (j < tokens.length && (
-          (tokens[j].kind === 'ident' && C_TYPE_KEYWORDS.has(tokens[j].text))
-          || (tokens[j].kind === 'punct' && tokens[j].text === '*')
-        )) j++;
-        if (tokens[j]?.kind === 'ident' && !C_KEYWORDS.has(tokens[j].text)) {
-          const after = tokens[j + 1];
-          if (after && after.kind === 'punct' && (after.text === ';' || after.text === '=' || after.text === '[' || after.text === ',')) {
-            declared.add(tokens[j].text);
+        const prev = tokens[i - 1];
+        const prevIsType = prev?.kind === 'ident' && C_TYPE_KEYWORDS.has(prev.text);
+        if (!prevIsType) {
+          const { endIdx } = consumeTypeSpecifiers(tokens, i);
+          if (tokens[endIdx]?.kind === 'ident' && !C_KEYWORDS.has(tokens[endIdx].text)) {
+            const after = tokens[endIdx + 1];
+            if (after && after.kind === 'punct' && (after.text === ';' || after.text === '=' || after.text === '[' || after.text === ',')) {
+              declared.add(tokens[endIdx].text);
+              // Collect additional declarators separated by top-level `,` until `;`
+              let k = endIdx + 1;
+              let depth = 0;
+              while (k < tokens.length) {
+                const tk = tokens[k];
+                if (tk.kind === 'punct') {
+                  if (tk.text === '(' || tk.text === '[' || tk.text === '{') {
+                    depth++;
+                  } else if (tk.text === ')' || tk.text === ']' || tk.text === '}') {
+                    if (depth === 0) break;
+                    depth--;
+                  } else if (depth === 0 && tk.text === ';') {
+                    break;
+                  } else if (depth === 0 && tk.text === ',') {
+                    let m = k + 1;
+                    while (m < tokens.length && (
+                      (tokens[m].kind === 'punct' && tokens[m].text === '*')
+                      || (tokens[m].kind === 'ident' && C_QUALIFIERS.has(tokens[m].text))
+                    )) m++;
+                    if (tokens[m]?.kind === 'ident' && !C_KEYWORDS.has(tokens[m].text)) {
+                      const nextAfter = tokens[m + 1];
+                      if (nextAfter && nextAfter.kind === 'punct' && (nextAfter.text === ';' || nextAfter.text === '=' || nextAfter.text === '[' || nextAfter.text === ',')) {
+                        declared.add(tokens[m].text);
+                        k = m;
+                      }
+                    }
+                  }
+                }
+                k++;
+              }
+            }
           }
         }
       }
@@ -171,27 +244,39 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
   let clangSyntaxOk = null;
   let clangError = null;
   if (runClang) {
-    const prelude = [
-      '#include <stdint.h>',
-      '#include <stdbool.h>',
-      '#include <stddef.h>',
-      'typedef unsigned int uint;',
-      'typedef unsigned char uchar;',
-      'typedef unsigned short ushort;',
-      'typedef unsigned long ulong;',
-      'typedef long long __int64;',
-      'typedef void* id;',
-      'typedef void* SEL;',
-      'typedef void* Class;',
-      src,
-    ].join('\n');
-    const r = spawnSync('clang', ['-x', 'c', '-fsyntax-only', '-std=gnu11', '-Wno-implicit-function-declaration', '-Wno-int-conversion', '-Wno-incompatible-pointer-types', '-'], {
-      input: prelude,
-      encoding: 'utf8',
-    });
-    clangSyntaxOk = r.status === 0;
-    if (!clangSyntaxOk) {
-      clangError = (r.stderr || '').split('\n').find((l) => l.includes('error:')) || 'syntax error';
+    if (!src.trim()) {
+      clangSyntaxOk = false;
+      clangError = 'empty C source';
+    } else {
+      const prelude = [
+        '#include <stdint.h>',
+        '#include <stdbool.h>',
+        '#include <stddef.h>',
+        'typedef unsigned int uint;',
+        'typedef unsigned char uchar;',
+        'typedef unsigned short ushort;',
+        'typedef unsigned long ulong;',
+        'typedef long long __int64;',
+        'typedef void* id;',
+        'typedef void* SEL;',
+        'typedef void* Class;',
+        src,
+      ].join('\n');
+      const r = spawnSync('clang', ['-x', 'c', '-fsyntax-only', '-std=gnu11', '-Wno-implicit-function-declaration', '-Wno-int-conversion', '-Wno-incompatible-pointer-types', '-'], {
+        input: prelude,
+        encoding: 'utf8',
+      });
+      if (r.error) {
+        clangSyntaxOk = false;
+        clangError = `clang invocation failed: ${r.error.message}`;
+      } else {
+        clangSyntaxOk = r.status === 0;
+        if (!clangSyntaxOk) {
+          clangError = (r.stderr || '').split('\n').find((l) => l.includes('error:'))
+            || (r.stderr || '').trim()
+            || `clang exited with status ${r.status}`;
+        }
+      }
     }
   }
 
@@ -221,6 +306,7 @@ export function measureGoldenManifest({ repoRoot = DEFAULT_ROOT, runClang = fals
   let totalEmptyBlocks = 0;
   let totalUndeclared = 0;
   let clangPass = 0;
+  let missingSourceCount = 0;
   const perFunction = [];
 
   for (const fn of entries) {
@@ -231,6 +317,24 @@ export function measureGoldenManifest({ repoRoot = DEFAULT_ROOT, runClang = fals
       if (fs.existsSync(cPath)) code = fs.readFileSync(cPath, 'utf8');
       else if (fs.existsSync(cPathAlt)) code = fs.readFileSync(cPathAlt, 'utf8');
     }
+    if (!code || !String(code).trim()) {
+      missingSourceCount++;
+      perFunction.push({
+        name: fn.name || fn.id,
+        missingSource: true,
+        bytes: 0,
+        lines: 0,
+        gotoCount: 0,
+        castCount: 0,
+        emptyBlocks: 0,
+        unknownArgCalls: 0,
+        undeclaredCount: 0,
+        undeclaredNames: [],
+        clangSyntaxOk: runClang ? false : null,
+        clangError: runClang ? 'missing decompiled C source' : null,
+      });
+      continue;
+    }
     const m = analyzeDecompiledC(code, { runClang });
     totalBytes += m.bytes;
     totalLines += m.lines;
@@ -239,11 +343,13 @@ export function measureGoldenManifest({ repoRoot = DEFAULT_ROOT, runClang = fals
     totalEmptyBlocks += m.emptyBlocks;
     totalUndeclared += m.undeclaredCount;
     if (m.clangSyntaxOk === true) clangPass++;
-    perFunction.push({ name: fn.name || fn.id, ...m });
+    perFunction.push({ name: fn.name || fn.id, missingSource: false, ...m });
   }
 
   return {
+    ok: missingSourceCount === 0,
     count: entries.length,
+    missingSourceCount,
     totalBytes,
     totalLines,
     totalGotos,
@@ -260,7 +366,9 @@ if (isMain) {
   const runClang = process.argv.includes('--clang');
   const res = measureGoldenManifest({ runClang });
   console.log(JSON.stringify({
+    ok: res.ok,
     count: res.count,
+    missingSourceCount: res.missingSourceCount,
     totalBytes: res.totalBytes,
     totalLines: res.totalLines,
     totalGotos: res.totalGotos,
@@ -269,4 +377,8 @@ if (isMain) {
     totalUndeclared: res.totalUndeclared,
     clangPass: res.clangPass,
   }, null, 2));
+  if (!res.ok) {
+    console.error(`[measure] FAIL: ${res.missingSourceCount}/${res.count} golden manifest entries are missing decompiled C source files.`);
+    process.exit(1);
+  }
 }

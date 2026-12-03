@@ -151,15 +151,22 @@ if (isMain) {
   if (process.argv.includes('--check-pr')) {
     const args = process.argv.slice(2);
     const getArg = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : ''; };
-    const baseRef = getArg('--base') || process.env.GITHUB_BASE_REF || '';
+    const rawBase = getArg('--base');
+    const baseRef = ((rawBase && !rawBase.startsWith('--') ? rawBase : '') || process.env.GITHUB_BASE_REF || '').trim();
     const labelsRaw = getArg('--labels') || process.env.PR_LABELS || '';
     const labels = labelsRaw ? labelsRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
-    let changedFiles = [];
-    if (baseRef) {
-      const ref = baseRef.startsWith('origin/') || /^[0-9a-f]{40}$/.test(baseRef) ? baseRef : `origin/${baseRef}`;
-      const diff = spawnSync('git', ['diff', '--name-only', `${ref}...HEAD`], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-      if (diff.status === 0) changedFiles = diff.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
+    if (!baseRef) {
+      console.error('[G-GENERATED] FAIL: --check-pr requires a non-empty --base ref or GITHUB_BASE_REF');
+      process.exit(1);
     }
+    const ref = baseRef.startsWith('origin/') || /^[0-9a-f]{40}$/.test(baseRef) ? baseRef : `origin/${baseRef}`;
+    const diff = spawnSync('git', ['diff', '--name-only', `${ref}...HEAD`], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+    if (diff.error || diff.status !== 0) {
+      const detail = (diff.stderr || diff.error?.message || '').trim();
+      console.error(`[G-GENERATED] FAIL: git diff failed for base "${ref}" (status=${diff.status}): ${detail}`);
+      process.exit(1);
+    }
+    const changedFiles = diff.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
     const res = validateGeneratedOutputPr({ changedFiles, labels });
     if (res.ok) {
       console.log(`[G-GENERATED] PASS: generatedTouched=${res.generatedTouched.length}, sourceTouched=${res.sourceTouched.length}`);

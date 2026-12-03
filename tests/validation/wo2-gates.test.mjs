@@ -13,7 +13,8 @@ import {
 } from '../../tools/validation/phase-order.mjs';
 import { checkLedgerEvidence } from '../../tools/validation/ledger-evidence.mjs';
 import { validateGeneratedOutputPr } from '../../tools/validation/generated-output-policy.mjs';
-import { evaluateRedMainFreeze } from '../../tools/validation/red-main-freeze.mjs';
+import { spawnSync } from 'node:child_process';
+import { REQUIRED_MAIN_CHECKS, evaluateRedMainFreeze } from '../../tools/validation/red-main-freeze.mjs';
 import { checkOwnerBaselines, ownerForJsPath } from '../../tools/validation/silent-catch-owners.mjs';
 import { classifyResult, isKnownFailingExpired, runRegistry, selectEntries } from '../../tools/validation/run-registry.mjs';
 import fs from 'node:fs';
@@ -362,4 +363,56 @@ test('CI wiring: registry lanes, online G-EVIDENCE and path-based G-ORDER are in
   assert.match(reg, /schedule:/);
   assert.match(reg, /workflow_dispatch:/);
   assert.match(reg, /pull_request:/);
+});
+
+test('G-STRENGTH: strips comments and detects t.skip / { skip: "..." } (#9920)', () => {
+  const commented = analyzeTestFileStrength(
+    'tests/example.test.mjs',
+    '// assert.equal(1, 2);\n/* test.skip("ignored"); */\nassert.ok(true);',
+  );
+  assert.equal(commented.assertions, 1);
+  assert.equal(commented.weakenings, 0);
+
+  const tSkip = analyzeTestFileStrength('tests/example.test.mjs', "test('x', (t) => { t.skip('later'); });");
+  assert.equal(tSkip.weakenings, 1);
+
+  const optSkip = analyzeTestFileStrength('tests/example.test.mjs', "test('x', { skip: 'temporary' }, () => {});");
+  assert.equal(optSkip.weakenings, 1);
+});
+
+test('G-RED-FREEZE: tracks actual C++ native check names and treats cancelled/startup_failure as red (#9918/#9928)', () => {
+  assert.ok(REQUIRED_MAIN_CHECKS.includes('Run C++20 native unit tests'));
+  assert.ok(REQUIRED_MAIN_CHECKS.includes('Run C++20 native unit tests (ASan + UBSan)'));
+
+  const cancelled = evaluateRedMainFreeze({
+    checkRuns: [{ id: 10, name: 'Run C++20 native unit tests', conclusion: 'cancelled' }],
+    prLabels: [],
+  });
+  assert.equal(cancelled.ok, false);
+
+  const startupFail = evaluateRedMainFreeze({
+    checkRuns: [{ id: 11, name: 'Run C++20 native unit tests (ASan + UBSan)', conclusion: 'startup_failure' }],
+    prLabels: [],
+  });
+  assert.equal(startupFail.ok, false);
+});
+
+test('G-GENERATED CLI: fails closed when --base is empty or git diff fails (#9918/#9928)', () => {
+  const emptyBase = spawnSync(process.execPath, ['tools/validation/generated-output-policy.mjs', '--check-pr', '--base', ''], {
+    encoding: 'utf8',
+    env: { ...process.env, GITHUB_BASE_REF: '' },
+  });
+  assert.notEqual(emptyBase.status, 0);
+
+  const badBase = spawnSync(process.execPath, ['tools/validation/generated-output-policy.mjs', '--check-pr', '--base', 'nonexistent-ref-999999'], {
+    encoding: 'utf8',
+    env: { ...process.env, GITHUB_BASE_REF: '' },
+  });
+  assert.notEqual(badBase.status, 0);
+});
+
+test('CI wiring: pr-fast-gate listens to label/edit events and passes --base to assert-strength (#9918/#9928)', () => {
+  const fast = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  assert.match(fast, /types:\s*\[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\bedited\b/);
+  assert.match(fast, /assert-strength\.mjs --base/);
 });

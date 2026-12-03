@@ -16,7 +16,16 @@ export const REQUIRED_MAIN_CHECKS = Object.freeze([
   'userscript',
   'embed-browser',
   'sync',
-  'C++ Native Tests',
+  'Run C++20 native unit tests',
+  'Run C++20 native unit tests (ASan + UBSan)',
+]);
+
+const FAILING_CONCLUSIONS = new Set([
+  'failure',
+  'timed_out',
+  'action_required',
+  'cancelled',
+  'startup_failure',
 ]);
 
 export function evaluateRedMainFreeze({ checkRuns = [], prLabels = [], requiredChecks = REQUIRED_MAIN_CHECKS } = {}) {
@@ -34,7 +43,7 @@ export function evaluateRedMainFreeze({ checkRuns = [], prLabels = [], requiredC
     const cr = byName.get(req);
     if (!cr) continue;
     const conclusion = cr.conclusion || cr.status;
-    if (conclusion === 'failure' || conclusion === 'timed_out' || conclusion === 'action_required') {
+    if (FAILING_CONCLUSIONS.has(conclusion)) {
       failing.push({ name: req, conclusion, url: cr.html_url || '' });
     }
   }

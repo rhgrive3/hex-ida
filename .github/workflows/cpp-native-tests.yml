@@ -9,11 +9,22 @@ on:
       - 'wasm/**'
       - 'scripts/run-cpp-native-tests.mjs'
       - '.github/workflows/cpp-native-tests.yml'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tests/fixtures/**'
+      - 'tests/scpa/fixtures/**'
+      - 'tests/phase4/binary/fixtures/**'
+      - 'tests/phase5/corpus/fixtures/**'
+      - 'tests/phase12/integration/fixtures/**'
+      - 'tests/phase12/rebuild/fixtures/**'
+      - 'tests/stage2/fixtures/**'
   # No path filter on pull_request: "Run C++20 native unit tests" is a required
   # status check on main, and a path-filtered workflow never reports on PRs that
   # do not touch cpp/**, which would block them forever. The job runs on every
   # PR and skips the build when no C++ input changed (it still reports success).
   pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -41,7 +52,7 @@ jobs:
           fi
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           changed="$(git diff --name-only "$BASE_SHA" HEAD)"
-          if printf '%s\n' "$changed" | grep -Eq '^(cpp/|scripts/run-cpp-native-tests\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$)'; then
+          if printf '%s\n' "$changed" | grep -Eq '^(cpp/|wasm/|scripts/run-cpp-native-tests\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -83,7 +94,7 @@ jobs:
           fi
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           changed="$(git diff --name-only "$BASE_SHA" HEAD)"
-          if printf '%s\n' "$changed" | grep -Eq '^(cpp/|scripts/run-cpp-native-tests\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$)'; then
+          if printf '%s\n' "$changed" | grep -Eq '^(cpp/|wasm/|scripts/run-cpp-native-tests\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
