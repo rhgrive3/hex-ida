@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "totalAssertions": 117208,
+  "totalAssertions": 117287,
   "totalWeakenings": 4,
   "files": {
     "cpp/tests/test_arm64_abi_classifier_native.cpp": {
@@ -3364,7 +3364,7 @@
       "weakenings": 0
     },
     "tests/issue-4637-parse-goal-avoid-preset.mjs": {
-      "assertions": 35,
+      "assertions": 36,
       "weakenings": 0
     },
     "tests/issue-4638-compact-snapshot-mutation-isolation.mjs": {
@@ -11776,7 +11776,7 @@
       "weakenings": 0
     },
     "tests/phase4/binary/issue-4336-macho-arm-thread-state-count.test.mjs": {
-      "assertions": 12,
+      "assertions": 15,
       "weakenings": 0
     },
     "tests/phase4/binary/issue-4349-gnu-property-p-align.test.mjs": {
@@ -19960,7 +19960,7 @@
       "weakenings": 0
     },
     "tests/validation/wo2-gates.test.mjs": {
-      "assertions": 34,
+      "assertions": 109,
       "weakenings": 0
     },
     "tests/vendors-cpp-libs.test.mjs": {
