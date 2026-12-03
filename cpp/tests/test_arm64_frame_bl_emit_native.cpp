@@ -54,7 +54,10 @@ int main() {
         0x97FFFFFCu, 0x91001C00u, 0xA8C37BFDu, 0xD65F03C0u};
     const std::string c = decompile_ir(w, 8u, 0x4000ULL, "frame_bl_neg");
     // 0x97FFFFFC at 0x4010 branches to 0x4000 (self-recursion -> frame_bl_neg).
-    assert(c.find("frame_bl_neg(") != std::string::npos);
+    const size_t body = c.find('{');
+    assert(body != std::string::npos);
+    assert(c.find("frame_bl_neg(", body + 1u) != std::string::npos);
+    assert(c.find("sub_4000(", body + 1u) == std::string::npos);
     assert(c.find("7") != std::string::npos);
   }
   // 4. Frame + stack spill/reload + bl (11 words)
