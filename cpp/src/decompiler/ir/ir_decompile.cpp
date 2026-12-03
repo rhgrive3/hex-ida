@@ -341,7 +341,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   IrTypeMap types{};
   TypePropStats type_stats{};
   const HexStatus type_st =
-      propagate_ssa_types(fn, *env, out_arena, scratch_arena, &types, &type_cfg, &type_stats);
+      propagate_ssa_types(fn, *env, scratch_arena, scratch_arena, &types, &type_cfg, &type_stats);
   if (type_st != HEX_OK && type_st != HEX_ERR_RESOURCE_LIMIT) {
     out->status = type_st;
     out->failed_stage = (type_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_TYPES;
@@ -403,8 +403,12 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     backend_cfg.ret_type = CType::void_t();
   }
   backend_cfg.printer.indent_spaces = 4u;
+  if (in.word_count > 512u) {
+    backend_cfg.printer.max_text_bytes = 1024u * 1024u;
+    backend_cfg.printer.max_linemap_entries = 32768u;
+  }
 
-  const IrCBackendResult res = run_ir_c_backend(out_arena, backend_in, backend_cfg);
+  const IrCBackendResult res = run_ir_c_backend(out_arena, scratch_arena, backend_in, backend_cfg);
   if (res.arena_oom) {
     out->status = HEX_ERR_OOM;
     out->failed_stage = IRV2_OOM;

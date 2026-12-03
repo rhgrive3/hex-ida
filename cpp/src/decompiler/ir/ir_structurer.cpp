@@ -181,17 +181,34 @@ class CfgStructurer {
       return res;
     }
 
+    // Compute a linear upper bound on emitted statements during region structuring
+    // to stop exponential tail-duplication on diamond/early-exit CFGs before arena exhaustion.
+    uint64_t total_input_stmts = 0u;
+    for (uint32_t b = 0u; b < n_; ++b) {
+      total_input_stmts += cfg_.blocks[b].stmt_count;
+    }
+    const uint64_t stmt_cap_raw = total_input_stmts * 8u + 4096u;
+    max_emitted_stmts_ = (stmt_cap_raw > 65536u) ? 65536u : static_cast<uint32_t>(stmt_cap_raw);
+    emitted_stmts_ = 0u;
+
     // Attempt region-based structuring with work-step & recursion-depth budgets.
+    // Reclaim any aborted AST allocations before falling back to linear goto emission.
+    const size_t region_mark = arena_->used();
     hex::Vec<CStmt*> root_stmts(arena_);
     if (!structure_region(static_cast<int32_t>(cfg_.entry_block), -1, -1, -1, -1, 0u, root_stmts)) {
       if (abort_reason_ != STRUCT_DEGRADE_NONE) {
+        arena_->restore(region_mark);
+        builder_.clear_oom();
         return emit_goto_fallback(abort_reason_);
       }
       if (builder_.oom()) {
+        arena_->restore(region_mark);
         res.ok = false;
         res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
         return res;
       }
+      arena_->restore(region_mark);
+      builder_.clear_oom();
       return emit_goto_fallback(STRUCT_DEGRADE_WORK_BUDGET);
     }
 
@@ -683,6 +700,11 @@ class CfgStructurer {
   bool emit_block_stmts(const StructurerBlock& blk, hex::Vec<CStmt*>& out) {
     for (uint32_t i = 0u; i < blk.stmt_count; ++i) {
       if (blk.stmts && blk.stmts[i]) {
+        if (emitted_stmts_ >= max_emitted_stmts_) {
+          abort_reason_ = STRUCT_DEGRADE_WORK_BUDGET;
+          return false;
+        }
+        ++emitted_stmts_;
         if (!out.push_back(blk.stmts[i])) return false;
       }
     }
@@ -1165,6 +1187,8 @@ class CfgStructurer {
   }
 
   StructurerResult emit_goto_fallback(StructurerDegradeReason reason) {
+    emitted_stmts_ = 0u;
+    max_emitted_stmts_ = UINT32_MAX;
     StructurerResult res{};
     res.degraded_to_goto = true;
     res.degrade_reason = reason;
@@ -1364,6 +1388,8 @@ class CfgStructurer {
   hex::Vec<LoopInfo> loops_{};
 
   uint32_t work_steps_ = 0u;
+  uint32_t emitted_stmts_ = 0u;
+  uint32_t max_emitted_stmts_ = 65536u;
   uint32_t max_depth_ = 0u;
   StructurerDegradeReason abort_reason_ = STRUCT_DEGRADE_NONE;
   StructurerResult stats_{};

@@ -89,10 +89,19 @@ struct IrCBackendResult {
   size_t arena_bytes_used = 0u;
 };
 
-// Runs the complete Phase 5 C backend pipeline on a single Arena and produces
-// deterministic C source text + HexLineMapEntry[] without heap allocations.
-IrCBackendResult run_ir_c_backend(hex::Arena& arena,
+// Runs the complete Phase 5 C backend pipeline separating persistent C output
+// (`out_arena`: printed text + linemap) from temporary lowering/AST buffers
+// (`scratch_arena`), avoiding heap allocations and keeping `out_arena` compact.
+IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
+                                  hex::Arena& scratch_arena,
                                   const IrCBackendInput& input,
                                   const IrCBackendConfig& config = {});
+
+// Convenience single-arena overload (delegates with out_arena == scratch_arena).
+inline IrCBackendResult run_ir_c_backend(hex::Arena& arena,
+                                         const IrCBackendInput& input,
+                                         const IrCBackendConfig& config = {}) {
+  return run_ir_c_backend(arena, arena, input, config);
+}
 
 }  // namespace hex::decompiler::ir

@@ -263,7 +263,9 @@ static void test_oom_1k_out_arena() {
 
   hex::Arena out_arena;
   hex::Arena scratch_arena;
-  out_arena.init_fixed(g_tiny_out_buf, sizeof(g_tiny_out_buf));  // 1 KiB
+  // After WO-5 arena separation, out_arena holds only printed text + linemap,
+  // so a 2-word function fits in 1 KiB; use 64 B to exercise out_arena OOM.
+  out_arena.init_fixed(g_tiny_out_buf, 64u);
   scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
 
   IrV2Inputs in{};

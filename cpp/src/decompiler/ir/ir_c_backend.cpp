@@ -826,15 +826,16 @@ static inline CExpr* build_term_cond(const LoweringCtx& lctx,
 
 }  // namespace
 
-IrCBackendResult run_ir_c_backend(hex::Arena& arena,
+IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
+                                  hex::Arena& scratch_arena,
                                   const IrCBackendInput& input,
                                   const IrCBackendConfig& config) {
   IrCBackendResult res{};
-  const size_t arena_start = arena.used();
+  const size_t arena_start = out_arena.used();
 
   if (!input.insts || !input.io_inst_count || !input.block_terms ||
       input.block_count == 0u || input.inst_cap == 0u) {
-    res.arena_bytes_used = arena.used() - arena_start;
+    res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
 
@@ -846,13 +847,15 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   // ---------------------------------------------------------------------------
   // Stage 1: Freestanding IR Expression Simplification (single Arena buffers)
   // ---------------------------------------------------------------------------
-  FoldedCmp* block_cmps = hex::arena_alloc_zeroed<FoldedCmp>(arena, input.block_count);
-  FoldedCmp* select_cmps = hex::arena_alloc_zeroed<FoldedCmp>(arena, input.inst_cap);
-  PtrAccessInfo* ptr_accesses = hex::arena_alloc_zeroed<PtrAccessInfo>(arena, input.inst_cap);
-  MagicDivMatch* magic_divs = hex::arena_alloc_zeroed<MagicDivMatch>(arena, input.inst_cap);
+  const uint32_t simp_cap =
+      (inst_count + 256u < input.inst_cap) ? (inst_count + 256u) : input.inst_cap;
+  FoldedCmp* block_cmps = hex::arena_alloc_zeroed<FoldedCmp>(scratch_arena, input.block_count);
+  FoldedCmp* select_cmps = hex::arena_alloc_zeroed<FoldedCmp>(scratch_arena, simp_cap);
+  PtrAccessInfo* ptr_accesses = hex::arena_alloc_zeroed<PtrAccessInfo>(scratch_arena, simp_cap);
+  MagicDivMatch* magic_divs = hex::arena_alloc_zeroed<MagicDivMatch>(scratch_arena, simp_cap);
   if (!block_cmps || !select_cmps || !ptr_accesses || !magic_divs) {
     res.arena_oom = true;
-    res.arena_bytes_used = arena.used() - arena_start;
+    res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
 
@@ -860,11 +863,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   simp_out.block_cmps = block_cmps;
   simp_out.block_cmp_cap = input.block_count;
   simp_out.select_cmps = select_cmps;
-  simp_out.select_cmp_cap = input.inst_cap;
+  simp_out.select_cmp_cap = simp_cap;
   simp_out.ptr_accesses = ptr_accesses;
-  simp_out.ptr_access_cap = input.inst_cap;
+  simp_out.ptr_access_cap = simp_cap;
   simp_out.magic_divs = magic_divs;
-  simp_out.magic_div_cap = input.inst_cap;
+  simp_out.magic_div_cap = simp_cap;
 
   simplify_ir_expressions(input.insts, &inst_count, input.inst_cap,
                           input.block_terms, input.block_count,
@@ -874,14 +877,27 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   // ---------------------------------------------------------------------------
   // Stage 2: IDA Naming + ObjC/Swift Lowering (single Arena tables)
   // ---------------------------------------------------------------------------
-  const uint32_t var_cap = inst_count + 16u;
-  const uint32_t call_cap = inst_count + 16u;
-  IrVarNameEntry* var_entries = hex::arena_alloc_zeroed<IrVarNameEntry>(arena, var_cap);
-  IrCallSymbolEntry* call_entries = hex::arena_alloc_zeroed<IrCallSymbolEntry>(arena, call_cap);
-  LoweredCallInfo* lowered_calls = hex::arena_alloc_zeroed<LoweredCallInfo>(arena, call_cap);
+  uint32_t live_val_count = 0u;
+  uint32_t live_call_count = 0u;
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    const IrInst& ins = input.insts[i];
+    if (ins.dead != 0u) continue;
+    if (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL || ins.op == OP_ADDR_GLOBAL) {
+      ++live_call_count;
+    }
+    if (ins.op == OP_PARAM || ins.op == OP_CALLEE_SAVED || ins.op == OP_PHI ||
+        ir_op_produces_value(ins.op)) {
+      ++live_val_count;
+    }
+  }
+  const uint32_t var_cap = live_val_count + 16u;
+  const uint32_t call_cap = live_call_count + 16u;
+  IrVarNameEntry* var_entries = hex::arena_alloc_zeroed<IrVarNameEntry>(scratch_arena, var_cap);
+  IrCallSymbolEntry* call_entries = hex::arena_alloc_zeroed<IrCallSymbolEntry>(scratch_arena, call_cap);
+  LoweredCallInfo* lowered_calls = hex::arena_alloc_zeroed<LoweredCallInfo>(scratch_arena, call_cap);
   if (!var_entries || !call_entries || !lowered_calls) {
     res.arena_oom = true;
-    res.arena_bytes_used = arena.used() - arena_start;
+    res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
 
@@ -924,11 +940,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   // ---------------------------------------------------------------------------
   // Stage 3: Recompute exact use counts & decide materialized SSA variables
   // ---------------------------------------------------------------------------
-  uint32_t* use_counts = hex::arena_alloc_zeroed<uint32_t>(arena, inst_count > 0u ? inst_count : 1u);
-  uint8_t* materialized = hex::arena_alloc_zeroed<uint8_t>(arena, inst_count > 0u ? inst_count : 1u);
+  uint32_t* use_counts = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
+  uint8_t* materialized = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
   if (!use_counts || !materialized) {
     res.arena_oom = true;
-    res.arena_bytes_used = arena.used() - arena_start;
+    res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
 
@@ -1022,8 +1038,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   bool promote_sp = false;
 
   if (entry_sp_id != kNoVal) {
-    has_sp_off = hex::arena_alloc_zeroed<uint8_t>(arena, inst_count > 0u ? inst_count : 1u);
-    sp_off = hex::arena_alloc_zeroed<int64_t>(arena, inst_count > 0u ? inst_count : 1u);
+    has_sp_off = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
+    sp_off = hex::arena_alloc_zeroed<int64_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
     if (has_sp_off && sp_off) {
       has_sp_off[entry_sp_id] = 1u;
       sp_off[entry_sp_id] = 0LL;
@@ -1123,7 +1139,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
       }
 
       if (!sp_escaped) {
-        stack_slots = hex::arena_alloc_zeroed<LoweringCtx::PromotedStackSlot>(arena, kMaxPromotedStackSlots);
+        stack_slots = hex::arena_alloc_zeroed<LoweringCtx::PromotedStackSlot>(scratch_arena, kMaxPromotedStackSlots);
         bool ok_slots = (stack_slots != nullptr);
         for (uint32_t i = 0u; i < inst_count && ok_slots; ++i) {
           const IrInst& ins = input.insts[i];
@@ -1199,7 +1215,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   // ---------------------------------------------------------------------------
   // Stage 4: Build C AST statements & StructurerBlock CFG on the same Arena
   // ---------------------------------------------------------------------------
-  CAstBuilder builder(&arena);
+  CAstBuilder builder(&scratch_arena);
   LoweringCtx lctx{};
   lctx.builder = &builder;
   lctx.insts = input.insts;
@@ -1226,11 +1242,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   lctx.stack_slots = stack_slots;
   lctx.stack_slot_count = stack_slot_count;
 
-  StructurerBlock* sblocks = hex::arena_alloc_zeroed<StructurerBlock>(arena, input.block_count);
-  uint32_t* blk_stmt_counts = hex::arena_alloc_zeroed<uint32_t>(arena, input.block_count);
+  StructurerBlock* sblocks = hex::arena_alloc_zeroed<StructurerBlock>(scratch_arena, input.block_count);
+  uint32_t* blk_stmt_counts = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, input.block_count);
   if (!sblocks || !blk_stmt_counts) {
     res.arena_oom = true;
-    res.arena_bytes_used = arena.used() - arena_start;
+    res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
 
@@ -1253,11 +1269,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
     }
   }
 
-  CStmt*** blk_stmts = hex::arena_alloc_zeroed<CStmt**>(arena, input.block_count);
-  uint32_t* blk_stmt_written = hex::arena_alloc_zeroed<uint32_t>(arena, input.block_count);
+  CStmt*** blk_stmts = hex::arena_alloc_zeroed<CStmt**>(scratch_arena, input.block_count);
+  uint32_t* blk_stmt_written = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, input.block_count);
   if (!blk_stmts || !blk_stmt_written) {
     res.arena_oom = true;
-    res.arena_bytes_used = arena.used() - arena_start;
+    res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
 
@@ -1266,10 +1282,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
     sblocks[b].addr = input.block_addrs ? input.block_addrs[b] : 0ULL;
     sblocks[b].term_addr = input.block_terms[b].pc;
     if (blk_stmt_counts[b] > 0u) {
-      blk_stmts[b] = hex::arena_alloc_zeroed<CStmt*>(arena, blk_stmt_counts[b] + 2u);
+      blk_stmts[b] = hex::arena_alloc_zeroed<CStmt*>(scratch_arena, blk_stmt_counts[b] + 2u);
       if (!blk_stmts[b]) {
         res.arena_oom = true;
-        res.arena_bytes_used = arena.used() - arena_start;
+        res.arena_bytes_used = out_arena.used() - arena_start;
         return res;
       }
     }
@@ -1328,7 +1344,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
       uint64_t pc;
       bool done;
     };
-    uint32_t* phi_emitted = hex::arena_alloc_zeroed<uint32_t>(arena, inst_count);
+    uint32_t* phi_emitted = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, inst_count);
     for (uint32_t pblk = 0u; pblk < input.block_count; ++pblk) {
       if (!blk_stmts[pblk]) continue;
       // Gather all non-trivial PHI copies outgoing from pblk.
@@ -1346,10 +1362,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
         }
       }
       if (copy_cnt == 0u) continue;
-      PendingPhiCopy* copies = hex::arena_alloc_zeroed<PendingPhiCopy>(arena, copy_cnt);
+      PendingPhiCopy* copies = hex::arena_alloc_zeroed<PendingPhiCopy>(scratch_arena, copy_cnt);
       if (!copies) {
         res.arena_oom = true;
-        res.arena_bytes_used = arena.used() - arena_start;
+        res.arena_bytes_used = out_arena.used() - arena_start;
         return res;
       }
       uint32_t ci = 0u;
@@ -1471,7 +1487,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
 
   if (builder.oom()) {
     res.arena_oom = true;
-    res.arena_bytes_used = arena.used() - arena_start;
+    res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
 
@@ -1486,7 +1502,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   res.structurer = structure_cfg(builder, scfg, config.structurer);
   if (builder.oom() || !res.structurer.ok) {
     res.arena_oom = builder.oom() || (res.structurer.degrade_reason == STRUCT_DEGRADE_ARENA_OOM);
-    res.arena_bytes_used = arena.used() - arena_start;
+    res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
 
@@ -1509,7 +1525,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   CDecl* locals = (local_count > 0u) ? builder.alloc_zero<CDecl>(local_count) : nullptr;
   if ((param_count > 0u && !params) || (local_count > 0u && !locals)) {
     res.arena_oom = true;
-    res.arena_bytes_used = arena.used() - arena_start;
+    res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
 
@@ -1580,7 +1596,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
 
   if (builder.oom()) {
     res.arena_oom = true;
-    res.arena_bytes_used = arena.used() - arena_start;
+    res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
 
@@ -1593,10 +1609,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   }
 
   res.func_ast = func_ast;
-  res.printed = print_c_function(arena, func_ast, config.printer);
+  res.printed = print_c_function(out_arena, func_ast, config.printer);
   res.ok = res.printed.ok;
   res.arena_oom = !res.printed.ok;
-  res.arena_bytes_used = arena.used() - arena_start;
+  res.arena_bytes_used = out_arena.used() - arena_start;
   return res;
 }
 

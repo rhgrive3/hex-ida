@@ -1,4 +1,5 @@
 #include "engine_runtime.hpp"
+#include "core/page_broker.hpp"
 #include "decompiler/arm64_ptr_array_pass.hpp"
 #include "decompiler/decomp_session.hpp"
 #include "decompiler/ir/ir_shadow.hpp"
@@ -33,6 +34,157 @@ hex::Arena g_emit_arena;
 hex::Arena g_cfg_arena;
 hex::Arena g_loop_arena;
 bool g_initialized = false;
+bool g_external_arenas_bound = false;
+
+constexpr uint32_t kDecompScratchLeaseTag = 0x574F3553u;  // "WO5S"
+constexpr uint32_t kDecompEmitLeaseTag = 0x574F3545u;     // "WO5E"
+constexpr uint32_t kMinDynamicScratchBytes = 2u * 1024u * 1024u;
+constexpr uint32_t kMaxDynamicScratchBytes = 36u * 1024u * 1024u;
+constexpr uint32_t kMaxDynamicEmitBytes = 4u * 1024u * 1024u;
+
+#if !defined(__wasm__)
+constexpr size_t kNativeDecompPoolBytes = 40u * 1024u * 1024u;
+alignas(64) uint8_t g_native_decomp_pool[kNativeDecompPoolBytes];
+#endif
+
+// Trivial BSS storage avoids emitting __wasm_call_ctors in freestanding wasm32.
+alignas(hex::core::PageBroker) uint8_t g_decomp_broker_storage[sizeof(hex::core::PageBroker)];
+hex::core::PageSpan g_dynamic_emit_lease{};
+hex::Arena g_dynamic_emit_arena;
+
+hex::core::PageBroker& decomp_broker() {
+  return *reinterpret_cast<hex::core::PageBroker*>(g_decomp_broker_storage);
+}
+
+void ensure_decomp_broker_initialized() {
+  hex::core::PageBroker& broker = decomp_broker();
+  if (broker.initialized()) return;
+#if defined(__wasm__)
+  (void)broker.init_wasm(HEX_PROFILE_MOBILE, hex::core::kDefaultMobileSoftLimitBytes);
+#else
+  (void)broker.init_native(
+      g_native_decomp_pool, sizeof(g_native_decomp_pool),
+      HEX_PROFILE_MOBILE, static_cast<uint32_t>(sizeof(g_native_decomp_pool)));
+#endif
+}
+
+void release_dynamic_emit_lease() {
+  if (g_dynamic_emit_lease.is_valid() && decomp_broker().initialized()) {
+    (void)decomp_broker().release_lease(&g_dynamic_emit_lease);
+  }
+  g_dynamic_emit_lease.clear();
+  g_dynamic_emit_arena.init_fixed(nullptr, 0u);
+}
+
+hex::core::PageSpan g_dynamic_scratch_lease{};
+hex::Arena g_dynamic_scratch_arena;
+
+uint32_t desired_decomp_scratch_bytes(uint32_t word_count) {
+  if (word_count <= 64u) return 0u;
+  if (word_count <= 512u) return 6u * 1024u * 1024u;
+  if (word_count <= 2048u) return 12u * 1024u * 1024u;
+  return kMaxDynamicScratchBytes;  // 24 MiB cap for 2049..8192 words
+}
+
+uint32_t desired_decomp_emit_bytes(uint32_t word_count) {
+  if (word_count <= 512u) return 0u;
+  return 2u * 1024u * 1024u;  // 2 MiB cap (out_arena holds printed text + linemap only)
+}
+
+void release_all_dynamic_decomp_leases() {
+  if (decomp_broker().initialized()) {
+    decomp_broker().reset_all();
+  }
+  g_dynamic_emit_lease.clear();
+  g_dynamic_emit_arena.init_fixed(nullptr, 0u);
+  g_dynamic_scratch_lease.clear();
+  g_dynamic_scratch_arena.init_fixed(nullptr, 0u);
+}
+
+struct ScopedPageLease {
+  hex::Arena* arena = nullptr;
+  ~ScopedPageLease() {
+    if (arena) arena->reset();
+  }
+};
+
+void ensure_dynamic_decomp_leases(uint32_t word_count) {
+  if (g_external_arenas_bound) return;
+  const uint32_t want_emit = desired_decomp_emit_bytes(word_count);
+  const uint32_t want_scratch = desired_decomp_scratch_bytes(word_count);
+  if (want_emit <= kEmitArenaBytes && want_scratch <= g_scratch_arena.capacity()) {
+    return;
+  }
+  ensure_decomp_broker_initialized();
+  if (!decomp_broker().initialized()) return;
+
+  const uint32_t cur_emit = g_dynamic_emit_lease.is_valid() ? g_dynamic_emit_lease.byte_len : 0u;
+  const uint32_t cur_scratch = g_dynamic_scratch_lease.is_valid() ? g_dynamic_scratch_lease.byte_len : 0u;
+  if (cur_emit >= want_emit && cur_scratch >= want_scratch) {
+    return;
+  }
+
+  // Upgrade cleanly without PageBroker fragmentation: reset_all() preserves committed
+  // WASM pages while reclaiming prior smaller tier spans for zero-fragmentation reuse.
+  const uint32_t target_emit = (want_emit > cur_emit) ? want_emit : cur_emit;
+  const uint32_t target_scratch = (want_scratch > cur_scratch) ? want_scratch : cur_scratch;
+  decomp_broker().reset_all();
+  g_dynamic_emit_lease.clear();
+  g_dynamic_scratch_lease.clear();
+
+  if (target_emit > kEmitArenaBytes) {
+    if (decomp_broker().acquire_lease(target_emit, kDecompEmitLeaseTag, &g_dynamic_emit_lease) != HEX_OK) {
+      g_dynamic_emit_lease.clear();
+    }
+  }
+  if (target_scratch > g_scratch_arena.capacity()) {
+    uint32_t try_bytes = target_scratch;
+    while (try_bytes >= kMinDynamicScratchBytes) {
+      if (decomp_broker().acquire_lease(try_bytes, kDecompScratchLeaseTag, &g_dynamic_scratch_lease) == HEX_OK) {
+        break;
+      }
+      g_dynamic_scratch_lease.clear();
+      try_bytes /= 2u;
+    }
+  }
+}
+
+hex::Arena* select_decomp_emit_arena(uint32_t word_count) {
+  if (g_external_arenas_bound) {
+    g_emit_arena.reset();
+    return &g_emit_arena;
+  }
+  ensure_dynamic_decomp_leases(word_count);
+  const uint32_t desired = desired_decomp_emit_bytes(word_count);
+  if (desired <= kEmitArenaBytes || !g_dynamic_emit_lease.is_valid()) {
+    g_emit_arena.reset();
+    return &g_emit_arena;
+  }
+  if (decomp_broker().bind_arena(g_dynamic_emit_lease, &g_dynamic_emit_arena) != HEX_OK) {
+    g_emit_arena.reset();
+    return &g_emit_arena;
+  }
+  return &g_dynamic_emit_arena;
+}
+
+hex::Arena* select_decomp_scratch_arena(uint32_t word_count,
+                                        ScopedPageLease& lease_guard,
+                                        hex::Arena& dynamic_scratch) {
+  (void)dynamic_scratch;
+  if (g_external_arenas_bound) {
+    return &g_scratch_arena;
+  }
+  ensure_dynamic_decomp_leases(word_count);
+  const uint32_t desired = desired_decomp_scratch_bytes(word_count);
+  if (desired <= g_scratch_arena.capacity() || !g_dynamic_scratch_lease.is_valid()) {
+    return &g_scratch_arena;
+  }
+  if (decomp_broker().bind_arena(g_dynamic_scratch_lease, &g_dynamic_scratch_arena) != HEX_OK) {
+    return &g_scratch_arena;
+  }
+  lease_guard.arena = &g_dynamic_scratch_arena;
+  return &g_dynamic_scratch_arena;
+}
 
 void reset_shared_scratch_arena() {
   g_scratch_arena.reset();
@@ -104,6 +256,8 @@ HexStatus bind_external_arenas(
   g_emit_arena.init_fixed(g_emit_storage, sizeof(g_emit_storage));
   g_cfg_arena.init_fixed(g_cfg_storage, sizeof(g_cfg_storage));
   g_loop_arena.init_fixed(g_loop_storage, sizeof(g_loop_storage));
+  release_all_dynamic_decomp_leases();
+  g_external_arenas_bound = true;
   bind_all_subsystems();
   clear_last_output();
   g_initialized = true;
@@ -135,6 +289,8 @@ HexStatus hex_engine_init(void) {
   g_emit_arena.init_fixed(g_emit_storage, sizeof(g_emit_storage));
   g_cfg_arena.init_fixed(g_cfg_storage, sizeof(g_cfg_storage));
   g_loop_arena.init_fixed(g_loop_storage, sizeof(g_loop_storage));
+  release_all_dynamic_decomp_leases();
+  g_external_arenas_bound = false;
   bind_all_subsystems();
   clear_last_output();
   g_initialized = true;
@@ -187,14 +343,20 @@ static HexStatus hex_engine_decompile_arm64_core(
     return HEX_ERR_UNSUPPORTED;
   }
 
-  g_emit_arena.reset();
-  hex::decompiler::passes::set_ir_pipeline_scratch_arena(&g_scratch_arena);
-  g_default_decomp_session.emit = &g_emit_arena;
-  g_default_decomp_session.scratch = &g_scratch_arena;
+  ScopedPageLease scratch_lease{};
+  hex::Arena dynamic_scratch_arena;
+  hex::Arena* active_emit = select_decomp_emit_arena(word_count);
+  hex::Arena* active_scratch = select_decomp_scratch_arena(word_count, scratch_lease, dynamic_scratch_arena);
+
+  hex::decompiler::passes::set_ir_pipeline_scratch_arena(active_scratch);
+  g_default_decomp_session.emit = active_emit;
+  g_default_decomp_session.scratch = active_scratch;
   g_default_decomp_session.emit_flags = arm64_emit_flags;
   const HexStatus ir_st = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
       g_default_decomp_session,
       words, word_count, base_addr, func_name_utf8, func_name_len);
+  hex::decompiler::passes::set_ir_pipeline_scratch_arena(&g_scratch_arena);
+  g_default_decomp_session.scratch = &g_scratch_arena;
   if (ir_st == HEX_OK &&
       g_default_decomp_session.result.text &&
       g_default_decomp_session.result.text_len > 0u) {
@@ -274,8 +436,11 @@ HEX_WASM_EXPORT("hex_engine_decompile_arm64_ir_v2_probe")
 uint32_t hex_engine_decompile_arm64_ir_v2_probe(
     const uint32_t* words, uint32_t n, uint32_t base_lo, uint32_t base_hi) {
   if (!g_initialized) return static_cast<uint32_t>(hex::decompiler::ir::IRV2_DECODE);
-  g_emit_arena.reset();
-  reset_shared_scratch_arena();
+  ScopedPageLease scratch_lease{};
+  hex::Arena dynamic_scratch_arena;
+  hex::Arena* active_emit = select_decomp_emit_arena(n);
+  hex::Arena* active_scratch = select_decomp_scratch_arena(n, scratch_lease, dynamic_scratch_arena);
+  hex::ArenaScope probe_scratch_scope(*active_scratch);
   hex::decompiler::ir::IrV2Inputs in{};
   in.words = words;
   in.word_count = n;
@@ -284,7 +449,7 @@ uint32_t hex_engine_decompile_arm64_ir_v2_probe(
   in.swift_abi = g_default_decomp_session.abi ? g_default_decomp_session.abi->swift_abi : false;
   in.user_ctx = g_default_decomp_session.uctx;
   hex::decompiler::ir::IrV2Result res{};
-  (void)hex::decompiler::ir::decompile_arm64_ir_v2(g_emit_arena, g_scratch_arena, in, &res);
+  (void)hex::decompiler::ir::decompile_arm64_ir_v2(*active_emit, *active_scratch, in, &res);
   return static_cast<uint32_t>(res.failed_stage);
 }
 

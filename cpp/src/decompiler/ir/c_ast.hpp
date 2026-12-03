@@ -296,6 +296,7 @@ class CAstBuilder {
 
   hex::Arena* arena() const { return arena_; }
   bool oom() const { return oom_; }
+  void clear_oom() { oom_ = false; }
 
   template <typename T>
   T* alloc_zero(size_t count = 1u) {
