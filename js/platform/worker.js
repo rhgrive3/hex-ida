@@ -1,4 +1,4 @@
-import { asByteSource, detectBinary, openBinarySource, parseMachOSource, scanUtf16Buffer } from '../binary/index.js';
+import { asByteSource, detectBinary, openBinarySource, parseMachOSource } from '../binary/index.js';
 import { CachedByteSource } from '../bytesource/cached.js';
 import { describeBinaryImage } from './describe.js';
 import { fingerprintVendors } from '../knowledge/index.js';
@@ -10,6 +10,7 @@ import { analysisFromBinaryImage, emptyAnalysis } from './analysis-result.js';
 import { analyzeDecodedSemanticFunction, releaseDecoderRevalidationWorker } from '../targets/architecture/x86_64/semantic-function.js';
 import { analyzeSemanticFunction } from '../analysis/semantic-function.js';
 import { resolveMachOPointer } from '../binary/macho-dyld.js';
+import { scanUtf16Buffer } from '../binary/strings.js';
 
 const ROW_BYTES = 4;
 const CHUNK_ROWS = 1024;
@@ -651,7 +652,7 @@ async function scanStrings(msg, signal) {
       i += n - 1;
     }
     if (blockRunStart >= 0 && runChars >= minLength) utf8Ranges.push([blockRunStart, i]);
-    if (msg.utf16 !== false && out.length <= cap && i >= 4) {
+    if (typeof scanUtf16Buffer === 'function' && msg.utf16 !== false && out.length <= cap && i >= 4) {
       const u16 = scanUtf16Buffer(buffer.subarray(0, i), {
         minLength, maxLength: MAX_STRING_CHARS, limit: cap + 1 - out.length,
         utf16: msg.utf16 ?? 'both', excludeRanges: utf8Ranges,
