@@ -405,7 +405,7 @@ export function createAgentTools(context, opts) {
       const addr = requiredAddress(address); const limit = bounded(options && options.limit, 100, 1, 1000);
       const offset = bounded(options && options.offset, 0, 0, 1000000);
       const request = Math.min(1000000, offset + limit + 1);
-      const q = programQuery(ctx, 'callersOf', [addr, request]);
+      const q = programQuery(ctx, typeof ctx?.program?.indirectCallersOf === 'function' ? 'indirectCallersOf' : 'callersOf', [addr, request]);
       const { rows: raw, meta, valid } = programResultRows(q);
       const page = raw.slice(offset, offset + limit);
       const results = page.map((r) => ({ ...r, name: nameFor(ctx, r.addr ?? r.function ?? r.functionAddress) }));

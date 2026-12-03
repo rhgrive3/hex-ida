@@ -49,6 +49,19 @@ function augmentLegacy(fallback, reason, semantic = null) {
   fallback.evidence = [...(semantic?.evidence || []), ...(fallback.evidence || [])];
   fallback.semantic = false;
   fallback.legacyFallback = true;
+  fallback.partial = true;
+  fallback.completeness = 'partial';
+  const rStr = String(reason || '');
+  const code = rStr.includes('detached exception regions')
+    ? 'detached-exception-regions'
+    : rStr.includes('disconnected or indirect targets')
+      ? 'disconnected-or-indirect-targets'
+      : rStr.includes('unsupported instruction')
+        ? 'unsupported-instructions'
+        : rStr.startsWith('Semantic IR decompiler fallback:')
+          ? 'semantic-ir-error'
+          : 'semantic-ir-unavailable';
+  fallback.lossReasons = [...new Set([...(fallback.lossReasons || []), code])];
   fallback.ctx = {
     ...(fallback.ctx || {}),
     semanticIRFallback: semantic ? {
@@ -357,8 +370,16 @@ function reachableBlockSet(ir) {
   return seen;
 }
 
+function isEmptySyntheticBlock(b) {
+  return !b || (!(b.insts?.length) && !(b.phis?.length) && !(b.memPhis?.length));
+}
+
 function detachedBlockComponents(ir, reachable) {
-  const detached = new Set((ir?.blocks || []).map((b) => b.index).filter((bi) => !reachable.has(bi)));
+  const detached = new Set(
+    (ir?.blocks || [])
+      .filter((b) => !reachable.has(b.index) && !isEmptySyntheticBlock(b))
+      .map((b) => b.index),
+  );
   if (!detached.size) return [];
   const reverse = new Map();
   for (const block of ir.blocks || []) {
@@ -644,8 +665,11 @@ function graftDetachedExceptionRegions(model, semanticModel, opts, semantic, cla
     for (const succ of semantic.ir.blocks[bi]?.succ || []) {
       if (!detachedBlocks.has(succ) && classification.reachable.has(succ)) {
         if (!ensureSemanticLabel(semantic, semanticModel, opts, succ)) {
-          semantic.lines = savedLines;
-          return null;
+          const succBlock = semantic.ir.blocks[succ];
+          if (succBlock && !isEmptySyntheticBlock(succBlock)) {
+            semantic.lines = savedLines;
+            return null;
+          }
         }
       }
     }
@@ -745,26 +769,39 @@ export function decompile(model, opts = {}) {
   try {
     let result = decompileSemantic(semanticModel, semanticOpts);
     if (result) {
-      const total = result.ir?.blocks?.length || 0;
+      let total = result.ir?.blocks?.length || 0;
       const reachable = result.coverage?.reachable ?? total;
       if (total > reachable) {
-        const detached = detachedExceptionComponents(result, semanticModel, semanticOpts);
-        if (detached.allException && detached.components.length) {
-          const mixed = graftDetachedExceptionRegions(model, semanticModel, semanticOpts, result, detached, getLegacy);
-          if (mixed) result = mixed;
-          else {
+        const reachableSet = reachableBlockSet(result.ir);
+        const nonEmptyUncovered = (result.ir?.blocks || []).filter(
+          (b) => !reachableSet.has(b.index) && !isEmptySyntheticBlock(b),
+        );
+        if (nonEmptyUncovered.length === 0) {
+          total = reachable;
+          if (result.coverage) {
+            result.coverage.total = reachable;
+            result.coverage.emitted = result.coverage.emitted ?? reachable;
+            result.coverage.missing = 0;
+          }
+        } else {
+          const detached = detachedExceptionComponents(result, semanticModel, semanticOpts);
+          if (detached.allException && detached.components.length) {
+            const mixed = graftDetachedExceptionRegions(model, semanticModel, semanticOpts, result, detached, getLegacy);
+            if (mixed) result = mixed;
+            else {
+              return finalize(augmentLegacy(
+                getLegacy({ consume: true }),
+                `Semantic IR covers ${reachable}/${total} Basic Blocks; detached exception regions could not be preserved losslessly, so the isolated faithful fallback was used.`,
+                result,
+              ), model, opts);
+            }
+          } else {
             return finalize(augmentLegacy(
               getLegacy({ consume: true }),
-              `Semantic IR covers ${reachable}/${total} Basic Blocks; detached exception regions could not be preserved losslessly, so the isolated faithful fallback was used.`,
+              `Semantic IR covers ${reachable}/${total} Basic Blocks; disconnected or indirect targets use the isolated faithful fallback.`,
               result,
             ), model, opts);
           }
-        } else {
-          return finalize(augmentLegacy(
-            getLegacy({ consume: true }),
-            `Semantic IR covers ${reachable}/${total} Basic Blocks; disconnected or indirect targets use the isolated faithful fallback.`,
-            result,
-          ), model, opts);
         }
       }
 

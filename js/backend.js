@@ -1256,8 +1256,8 @@ export class Backend {
         },
       });
     });
-    promise.requestId = outerId;
-    promise.cancel = () => this.cancel(outerId);
+    (/** @type {any} */ (promise)).requestId = outerId;
+    (/** @type {any} */ (promise)).cancel = () => this.cancel(outerId);
 
     (async () => {
       try {
@@ -1828,6 +1828,64 @@ export class Backend {
   xrefs(params, onProgress) { return this.call('xrefs', params, null, onProgress); }
   readAt(addr, len, text, options = {}) {
     const priority = options?.priority === 'background' ? 'background' : 'current';
+    if (options?.readAhead === true && !text && len === 65536 && addr != null) {
+      let at = null;
+      try { at = BigInt(addr); } catch { at = null; }
+      if (at != null && at >= 0n) {
+        const gen = this.gen;
+        if (!this._readAtAhead || this._readAtAhead.gen !== gen) {
+          this._readAtAhead = { gen, entries: new Map(), inflight: new Map() };
+        }
+        const cache = this._readAtAhead;
+        const pageKey = at.toString();
+        const cached = cache.entries.get(pageKey);
+        if (cached) {
+          cache.entries.delete(pageKey);
+          cache.entries.set(pageKey, cached);
+          const p = Promise.resolve(cached);
+          p.cancel = () => {};
+          return p;
+        }
+        const blockSize = 262144;
+        const blockBase = (at / BigInt(blockSize)) * BigInt(blockSize);
+        const blockKey = blockBase.toString();
+        let blockReq = cache.inflight.get(blockKey);
+        if (!blockReq) {
+          blockReq = this.call('readAt', { addr: blockBase, len: blockSize, text: false, priority });
+          cache.inflight.set(blockKey, blockReq);
+          blockReq.finally(() => {
+            if (cache.inflight.get(blockKey) === blockReq) cache.inflight.delete(blockKey);
+          });
+        }
+        const offset = Number(at - blockBase);
+        const mapped = blockReq.then((res) => {
+          if (!res || !res.found || !res.bytes || offset >= res.bytes.length) {
+            if (offset === 0) return res || { found: false };
+            return this.call('readAt', { addr: at, len, text: false, priority });
+          }
+          const sliceEnd = Math.min(offset + len, res.bytes.length);
+          const out = {
+            found: true,
+            region: res.region,
+            fileOffset: res.fileOffset != null ? res.fileOffset + offset : undefined,
+            bytes: res.bytes.subarray(offset, sliceEnd),
+          };
+          for (let off = 0; off < res.bytes.length; off += len) {
+            const k = (blockBase + BigInt(off)).toString();
+            const end = Math.min(off + len, res.bytes.length);
+            cache.entries.set(k, {
+              found: true,
+              region: res.region,
+              fileOffset: res.fileOffset != null ? res.fileOffset + off : undefined,
+              bytes: res.bytes.subarray(off, end),
+            });
+          }
+          while (cache.entries.size > 64) cache.entries.delete(cache.entries.keys().next().value);
+          return out;
+        });
+        return carryCancellation(mapped, blockReq);
+      }
+    }
     return this.call('readAt', { addr, len, text, priority });
   }
   resolvePointer(raw, context = {}) {

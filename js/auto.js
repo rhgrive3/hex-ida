@@ -735,6 +735,8 @@ export async function autoAnalyze(opts) {
         goal, fields, program, symbols, strings, region, map: report.map,
         matchedStrings: entry ? entry.ranked.matchedStrings : null,
         cxxFields: o.cxxFields || null,
+        wasmAnalysis: report.wasmAnalysis || null,
+        cxxRtti: report.wasmAnalysis?.cxxRtti || null,
         binaryContextPreference: true,
         shapes: o.shapes || null, analyze: memo, scanAccess: o.scanAccess || null,
         isCancelled: cancelled, limit: 12,
@@ -764,7 +766,7 @@ export async function autoAnalyze(opts) {
         if (beatsPin(locPin, best)) best = locPin;
       }
 
-      const canFindFunction = memo && (ranked.length || (common.shapes && common.shapes.size));
+      const canFindFunction = memo && (ranked.length || (common.shapes && common.shapes.size) || Boolean(common.cxxRtti?.classes?.length));
       if (canFindFunction && !(best && best.verdict === VERDICT.CONFIRMED && best.kind === 'field')) {
         let fieldHint = null;
         const named = alternatives.find((p) => p && p.kind === 'field' && p.top && p.top.source !== 'cxx' && settledPin(p));
@@ -905,7 +907,7 @@ export async function autoAnalyze(opts) {
       const role = inferRole({
         name: symbols ? symbols.nameAt(t.addr) : null, owner, updates,
         apis: f.apis || [], selectors,
-        strings: stringFacts.map((text) => ({ text })), callees: f.calledNames || [], callers: program?.callersOf ? program.callersOf(t.addr).slice(0, 12).map((a) => (a && a.addr != null ? symbols?.nameAt?.(a.addr) : null)).filter(Boolean) : [],
+        strings: stringFacts.map((text) => ({ text })), callees: f.calledNames || [], callers: (program?.indirectCallersOf || program?.callersOf) ? (typeof program.indirectCallersOf === 'function' ? program.indirectCallersOf(t.addr) : program.callersOf(t.addr)).slice(0, 12).map((a) => (a && a.addr != null ? symbols?.nameAt?.(a.addr) : null)).filter(Boolean) : [],
         comparisons: compares.length, conditionals: f.conditionals || 0,
         calls: f.calls || 0, stores: f.stores || 0, verified: true,
       });

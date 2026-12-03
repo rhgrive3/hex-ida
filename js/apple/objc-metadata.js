@@ -1,5 +1,5 @@
 /* Extended Objective-C runtime metadata. */
-import { pagedReader, sanitizePointer, decodeMethodListHeader, resolveRelativeMethodSelectorAddress, resolveObjcPointerBytes } from '../objc-legacy.js';
+import { pagedReader, sanitizePointer, decodeMethodListHeader, resolveRelativeMethodSelectorAddress, resolveObjcPointerBytes, validateObjcSelectorTypeArity, isSuspiciousMethodImp } from '../objc-legacy.js';
 
 const PTR = 8;
 const NAME_READ_INITIAL = 256;
@@ -204,6 +204,9 @@ async function methodList(get, listAddr, owner, classMethod, source, opts = {}) 
     return { items, completeness: { present: true, declared, scanned: 0, parsed: 0, capped: false, unreadableEntries: 0, invalidEntries: declared, complete: false } };
   }
   let scanned = 0, unreadableEntries = 0, invalidEntries = 0, budgetExhausted = false;
+  const reasons = [];
+  const addReason = (reason) => { if (reason && !reasons.includes(reason)) reasons.push(reason); };
+  const concrete = source !== 'protocol' && source !== 'protocol-optional';
   for (let i = 0; i < declared; i++) {
     if (opts?.signal?.aborted) break;
     if (ctx?.budget.exhausted) { budgetExhausted = true; break; }
@@ -218,29 +221,64 @@ async function methodList(get, listAddr, owner, classMethod, source, opts = {}) 
     scanned++;
     let nameAddr = null, typeAddr = null, imp = null;
     if (relative) {
-      const nameTarget = at + BigInt(i32(b, 0));
+      const nameOffset = i32(b, 0);
+      const typesOffset = i32(b, 4);
+      const impOffset = i32(b, 8);
+      if (nameOffset === 0) { invalidEntries++; addReason('method-selector-unresolved'); continue; }
+      const nameTarget = at + BigInt(nameOffset);
       nameAddr = await resolveRelativeMethodSelectorAddress(
         directSelector,
         nameTarget,
         (addr) => ptr(get, addr),
       );
-      if (nameAddr == null) { invalidEntries++; continue; }
-      typeAddr = at + 4n + BigInt(i32(b, 4)); imp = at + 8n + BigInt(i32(b, 8));
+      if (nameAddr == null) { invalidEntries++; addReason('method-selector-unresolved'); continue; }
+      typeAddr = typesOffset !== 0 ? at + 4n + BigInt(typesOffset) : null;
+      imp = impOffset !== 0 ? at + 8n + BigInt(impOffset) : null;
     } else {
       nameAddr = await decodedPointer(get, readWord(get, b, 0), at);
       typeAddr = await decodedPointer(get, readWord(get, b, pointerBytes), at + BigInt(pointerBytes));
       imp = await decodedPointer(get, readWord(get, b, pointerBytes * 2), at + BigInt(pointerBytes * 2));
     }
     const sel = await cstring(get, nameAddr);
-    if (!sel) { invalidEntries++; continue; }
+    if (!sel) { invalidEntries++; addReason('method-selector-invalid'); continue; }
     const types = await cstring(get, typeAddr);
+    if (get.strictSelectorArity === true) {
+      const arityCheck = validateObjcSelectorTypeArity(sel, types);
+      if (!arityCheck.ok) { invalidEntries++; addReason(arityCheck.reason); continue; }
+    }
+    let implementationProven = false, implementationValidationReason = null;
+    if (concrete) {
+      let proof = null;
+      if (imp != null && typeof get.validateImplementation === 'function') {
+        try {
+          proof = await get.validateImplementation(imp);
+          implementationProven = proof === true || proof?.ok === true;
+          if (!implementationProven) implementationValidationReason = proof?.reason || 'method-imp-not-executable';
+        } catch {
+          implementationValidationReason = 'method-imp-validation-error';
+        }
+      } else if (imp != null && !get.requireImplementationProof) {
+        implementationProven = true;
+      }
+      const impCheck = isSuspiciousMethodImp(get, imp, proof);
+      if (impCheck.suspicious) {
+        implementationProven = false;
+        implementationValidationReason = impCheck.reason;
+        if (get.requireImplementationProof) {
+          invalidEntries++;
+          addReason(impCheck.reason);
+          continue;
+        }
+      } else if (get.requireImplementationProof && !implementationProven) {
+        invalidEntries++;
+        addReason(implementationValidationReason || 'method-imp-unproven');
+      }
+    }
     // #8691 — reserve retained output before allocating the per-record object so a
     // sub-cap list cannot amplify the parse-wide ceiling; the derived display name
     // is interned so shared selector/owner combinations do not re-materialize.
     if (ctx && !ctx.budget.chargeRecords(1)) { budgetExhausted = true; break; }
     const displayName = internObjcName(ctx, owner ? `${classMethod ? '+' : '-'}[${owner} ${sel}]` : sel);
-    const concrete=source!=='protocol'&&source!=='protocol-optional';let implementationProven=false,implementationValidationReason=null;
-    if(concrete){if(imp!=null&&typeof get.validateImplementation==='function'){try{const proof=await get.validateImplementation(imp);implementationProven=proof===true||proof?.ok===true;if(!implementationProven)implementationValidationReason=proof?.reason||'method-imp-not-executable';}catch{implementationValidationReason='method-imp-validation-error';}}else if(imp!=null&&!get.requireImplementationProof)implementationProven=true;if(get.requireImplementationProof&&!implementationProven)invalidEntries++;}
     items.push({ sel, selector: sel, types, addr: imp, imp, className: owner || null, classMethod: !!classMethod, source, kind: classMethod ? '+' : '-', name: displayName, implementationProven, implementationValidationReason });
   }
   return {
@@ -253,6 +291,7 @@ async function methodList(get, listAddr, owner, classMethod, source, opts = {}) 
       capped: false,
       unreadableEntries,
       invalidEntries,
+      ...(reasons.length ? { reasons } : {}),
       ...(budgetExhausted ? { budgetExhausted: true, reason: ctx.budget.reason } : {}),
       complete: !opts?.signal?.aborted && !budgetExhausted && unreadableEntries === 0 && invalidEntries === 0 && scanned === declared && items.length === declared,
     },
@@ -598,6 +637,12 @@ export async function parseObjcExtendedMetadata(read, sections = {}, opts = {}) 
   get.resolvePointer = opts.resolvePointer || opts.binaryImage?.resolvePointer || opts.binaryImage?.decodePointer || null;
   get.validateImplementation = typeof opts.validateImplementation === 'function' ? opts.validateImplementation : null;
   get.requireImplementationProof = opts.requireImplementationProof === true;
+  get.executableRanges = Array.isArray(sections?.executableRanges)
+    ? sections.executableRanges
+    : (Array.isArray(opts?.executableRanges) ? opts.executableRanges : null);
+  get.knownFunctionStarts = opts?.knownFunctionStarts instanceof Set ? opts.knownFunctionStarts : null;
+  get.requireFunctionStartProof = opts?.requireFunctionStartProof === true;
+  get.strictSelectorArity = opts?.strictSelectorArity === true;
   if (typeof opts.resolveClassReference === 'function') get.resolveClassReference = opts.resolveClassReference;
   else if (typeof sections?.resolveClassReference === 'function') get.resolveClassReference = sections.resolveClassReference;
   else if (typeof opts.binaryImage?.resolveClassReference === 'function') get.resolveClassReference = opts.binaryImage.resolveClassReference;

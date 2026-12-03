@@ -133,9 +133,7 @@ HexStatus try_specialized_arm64_passes(
       continue;
     }
     if (kPasses[i].fn == &hex::decompiler::passes::try_emit_arm64_ir_pipeline &&
-        ((emit_flags & HEX_EMIT_FLAG_DISABLE_IR_PIPELINE) != 0u ||
-         ((emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u &&
-          (emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) == 0u))) {
+        (emit_flags & HEX_EMIT_FLAG_DISABLE_IR_PIPELINE) != 0u) {
       continue;
     }
     g_emit_arena.reset();
@@ -154,7 +152,12 @@ HexStatus try_specialized_arm64_passes(
       g_default_decomp_session.result.linemap_count = lm_cnt;
       g_default_decomp_session.result.loss_flags = hex::decompiler::passes::get_general_loss_flags();
       g_default_decomp_session.result.last_tier = static_cast<int32_t>(HEX_DECOMP_TIER_PASS_SIMPLE) + static_cast<int32_t>(i);
-      maybe_apply_user_ctx_to_arm64_output();
+      if (kPasses[i].fn == &hex::decompiler::passes::try_emit_arm64_ir_pipeline) {
+        g_default_decomp_session.result.user_ctx_applied =
+            hex::decompiler::user_context_is_active(hex::decompiler::active_user_decompile_context());
+      } else {
+        maybe_apply_user_ctx_to_arm64_output();
+      }
       return HEX_OK;
     }
   }
@@ -871,8 +874,43 @@ static HexStatus hex_engine_decompile_arm64_core(
   const size_t scratch_entry_mark = g_scratch_arena.used();
   hex::ArenaScope scratch_scope(g_scratch_arena);
 
-  // Stage 1: ARM64 capability gate (if primary straight-line SSA rejects, try specialized 0-diff passes).
-  const bool js_parity_mode = (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u;
+  // Phase 6a: HEX_EMIT_FLAG_JS_PARITY is a no-op on ARM64 (retained for x86_64 only).
+  const uint32_t arm64_emit_flags = emit_flags & ~HEX_EMIT_FLAG_JS_PARITY;
+
+#if defined(HEX_HAS_DECOMP_PASSES)
+  // Phase 6a IR Primary Cutover: try the unified ARM64 IR pipeline first for all word counts
+  // (1..HEX_ENGINE_MAX_DECOMP_WORDS). UserDecompileContext is applied natively inside the IR
+  // backend (ir_naming / ir_objc_swift), so maybe_apply_user_ctx_to_arm64_output() is NOT called.
+  if ((arm64_emit_flags & HEX_EMIT_FLAG_DISABLE_IR_PIPELINE) == 0u) {
+    g_scratch_arena.restore(scratch_entry_mark);
+    g_emit_arena.reset();
+    hex::decompiler::passes::reset_general_loss_flags();
+    hex::decompiler::passes::set_ir_pipeline_scratch_arena(&g_scratch_arena);
+    const char* txt = nullptr;
+    uint32_t txt_len = 0u;
+    const HexLineMapEntry* lm = nullptr;
+    uint32_t lm_cnt = 0u;
+    const HexStatus ir_st = hex::decompiler::passes::try_emit_arm64_ir_pipeline(
+        words, word_count, base_addr, func_name_utf8, func_name_len, arm64_emit_flags,
+        g_emit_arena, &txt, &txt_len, &lm, &lm_cnt);
+    if (ir_st == HEX_OK && txt && txt_len > 0u) {
+      g_default_decomp_session.result.text = txt;
+      g_default_decomp_session.result.text_len = txt_len;
+      g_default_decomp_session.result.linemap = lm;
+      g_default_decomp_session.result.linemap_count = lm_cnt;
+      g_default_decomp_session.result.loss_flags = HEX_DECOMP_LOSS_NONE;
+      g_default_decomp_session.result.last_tier = HEX_DECOMP_TIER_PASS_IR_PIPELINE;
+      g_default_decomp_session.result.user_ctx_applied =
+          hex::decompiler::user_context_is_active(hex::decompiler::active_user_decompile_context());
+      return HEX_OK;
+    }
+    g_scratch_arena.restore(scratch_entry_mark);
+    clear_last_output();
+  }
+#endif
+
+  // Explicit fallback path when IR pipeline fails or HEX_EMIT_FLAG_DISABLE_IR_PIPELINE is set.
+  const bool js_parity_mode = false;
   bool primary_supported = (word_count <= kMaxParityWords);
   if (primary_supported) {
     for (uint32_t i = 0u; i < word_count; ++i) {
@@ -905,8 +943,13 @@ static HexStatus hex_engine_decompile_arm64_core(
     g_scratch_arena.restore(scratch_entry_mark);
     hex::decompiler::passes::set_ir_pipeline_scratch_arena(&g_scratch_arena);
     hex::decompiler::passes::set_general_scratch_arena(&g_scratch_arena);
-    return try_specialized_arm64_passes(
-        words, word_count, base_addr, func_name_utf8, func_name_len, emit_flags);
+    const HexStatus fb_st = try_specialized_arm64_passes(
+        words, word_count, base_addr, func_name_utf8, func_name_len,
+        arm64_emit_flags | HEX_EMIT_FLAG_DISABLE_IR_PIPELINE);
+    if (fb_st == HEX_OK) {
+      g_default_decomp_session.result.loss_flags |= HEX_DECOMP_LOSS_IR_FALLBACK;
+    }
+    return fb_st;
 #else
     (void)scratch_entry_mark;
     return HEX_ERR_UNSUPPORTED;
@@ -1227,6 +1270,7 @@ static HexStatus hex_engine_decompile_arm64_core(
   g_default_decomp_session.result.text_len = hex_decomp_get_text_len();
   g_default_decomp_session.result.linemap = hex_decomp_get_linemap_ptr();
   g_default_decomp_session.result.linemap_count = hex_decomp_get_linemap_count();
+  g_default_decomp_session.result.loss_flags |= HEX_DECOMP_LOSS_IR_FALLBACK;
   g_default_decomp_session.result.last_tier = HEX_DECOMP_TIER_T0_RESIDENT_IR;
   maybe_apply_user_ctx_to_arm64_output();
   return HEX_OK;

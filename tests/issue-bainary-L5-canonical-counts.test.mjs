@@ -1,0 +1,216 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+/* Minimal DOM shim for testing UI surfaces in Node. */
+class FakeEl {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.children = [];
+    this.parentElement = null;
+    this.attributes = new Map();
+    this.dataset = {};
+    this.style = { setProperty() {} };
+    this._text = '';
+    this.className = '';
+    this.listeners = new Map();
+    this.hidden = false;
+    this.disabled = false;
+    this.id = '';
+    this.lang = 'ja';
+  }
+  get childNodes() { return this.children; }
+  get firstElementChild() { return this.children[0] || null; }
+  get classList() {
+    const self = this;
+    const tokens = () => self.className.split(/\s+/).filter(Boolean);
+    return {
+      add(...cls) { const s = new Set(tokens()); for (const c of cls) if (c) s.add(c); self.className = [...s].join(' '); },
+      remove(...cls) { const s = new Set(tokens()); for (const c of cls) s.delete(c); self.className = [...s].join(' '); },
+      contains(c) { return tokens().includes(c); },
+      toggle(c, force) { const next = force !== undefined ? !!force : !this.contains(c); if (next) this.add(c); else this.remove(c); return next; },
+    };
+  }
+  get textContent() {
+    if (!this.children.length) return this._text;
+    return this._text + this.children.map((c) => (typeof c === 'string' ? c : c.textContent)).join('');
+  }
+  set textContent(v) { this._text = String(v ?? ''); this.children = []; }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); if (k === 'lang') this.lang = String(v); }
+  getAttribute(k) { return this.attributes.get(k) ?? null; }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n == null) continue;
+      if (typeof n === 'string') {
+        const span = new FakeEl('span');
+        span.textContent = n;
+        span.parentElement = this;
+        this.children.push(span);
+      } else {
+        n.parentElement = this;
+        this.children.push(n);
+      }
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this._text = ''; this.append(...nodes); }
+  addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn); }
+  removeEventListener() {}
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  querySelectorAll(sel) {
+    const out = [];
+    const match = (n) => {
+      if (sel.startsWith('.')) return n.classList.contains(sel.slice(1));
+      if (sel.startsWith('#')) return n.id === sel.slice(1);
+      return n.tagName === sel.toUpperCase();
+    };
+    const walk = (node) => {
+      for (const c of node.children) {
+        if (match(c)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  closest() { return null; }
+  focus() {}
+  remove() {}
+  showModal() {}
+  close() {}
+}
+
+const rootEl = new FakeEl('html');
+const bodyEl = new FakeEl('body');
+const sheetHost = new FakeEl('div');
+sheetHost.id = 'overlays';
+bodyEl.append(sheetHost);
+const fakeDoc = {
+  documentElement: rootEl,
+  body: bodyEl,
+  createElement: (tag) => new FakeEl(tag),
+  createTextNode: (t) => { const n = new FakeEl('#text'); n._text = String(t); return n; },
+  getElementById: (id) => (id === 'overlays' ? sheetHost : null),
+  querySelector: (sel) => bodyEl.querySelector(sel),
+  querySelectorAll: (sel) => bodyEl.querySelectorAll(sel),
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+globalThis.document = fakeDoc;
+globalThis.window = globalThis;
+globalThis.requestAnimationFrame = () => 0;
+if (!globalThis.navigator) globalThis.navigator = { language: 'ja' };
+
+const { getCanonicalCounts } = await import('../js/ui/canonical-counts.js');
+const { isTruncatedWithoutFunctions, buildInitialLandingCard } = await import('../js/ui/product-base.js');
+const { showFileInfo } = await import('../js/ui/panels/file.js');
+const { V6Workbench } = await import('../js/ui/v6-workbench-bridge.js');
+const { setLang } = await import('../js/i18n.js');
+
+function makeSyntheticApp({ symbolsReady = true, truncated = false, fnCount = 420 } = {}) {
+  const regions = [
+    { id: 'r1', name: '__TEXT,__text', exec: true, vmAddr: 0x10000n, size: 0x20000n },
+    { id: 'r2', name: '__DATA,__data', exec: false, vmAddr: 0x30000n, size: 0x10000n },
+  ];
+  const fileInfo = {
+    name: 'sample-app.bin',
+    size: 0x50000n,
+    format: 'Mach-O',
+    truncated,
+    slices: [{ name: 'arm64', size: 0x40000n, offset: 0n, info: { filetypeName: 'MH_EXECUTE', cpu: 'arm64', cpuSub: 'all', magic: '0xFEEDFACF', flags: 0, ncmds: 2, sizeofcmds: 128, hasCodeSignature: false } }],
+  };
+  return {
+    store: {
+      get: (k) => {
+        if (k === 'fileInfo') return fileInfo;
+        if (k === 'sliceIndex') return 0;
+        if (k === 'regions') return regions;
+        if (k === 'symbolsReady') return symbolsReady;
+        if (k === 'canDisassemble') return true;
+        if (k === 'fileLoading') return false;
+        return null;
+      },
+    },
+    currentSlice: () => fileInfo.slices[0],
+    symbols: {
+      functionCount: fnCount,
+      symbolCount: 150,
+      funcs: new Array(fnCount),
+      addrs: new Array(150),
+    },
+    v6Workbench: {
+      getAutoAnalysisState: () => ({
+        staged: {
+          stages: {
+            callgraph: { status: 'done', functionCount: 380 },
+          },
+        },
+      }),
+    },
+  };
+}
+
+test('getCanonicalCounts returns distinct function and byte kinds with provenance', () => {
+  const app = makeSyntheticApp({ symbolsReady: false, fnCount: 420 });
+  const counts = getCanonicalCounts(app);
+
+  assert.equal(counts.functions.discovered, 420);
+  assert.equal(counts.functions.symbolTable, 150);
+  assert.equal(counts.functions.callGraph, 380);
+  assert.equal(counts.functions.inProgress, true);
+  assert.equal(counts.functions.sources.discovered, 'app.symbols.functionCount');
+  assert.equal(counts.functions.sources.symbolTable, 'app.symbols.symbolCount');
+  assert.equal(counts.functions.sources.callGraph, 'app.v6Workbench.staged.stages.callgraph.functionCount');
+
+  assert.equal(counts.bytes.file, 0x50000n);
+  assert.equal(counts.bytes.slice, 0x40000n);
+  assert.equal(counts.bytes.executable, 0x20000n);
+  assert.equal(counts.bytes.sources.file, 'store.fileInfo.size');
+  assert.equal(counts.bytes.sources.slice, 'currentSlice.size');
+  assert.equal(counts.bytes.sources.executable, 'store.regions[exec].size');
+});
+
+test('All UI consumers read consistent counts and include explicit kind labels', () => {
+  setLang('ja');
+  const app = makeSyntheticApp({ symbolsReady: false, truncated: true, fnCount: 420 });
+  const counts = getCanonicalCounts(app);
+
+  // isTruncatedWithoutFunctions uses canonical discovered count (420 !== 0)
+  assert.equal(isTruncatedWithoutFunctions(app), false);
+  const emptyApp = makeSyntheticApp({ symbolsReady: true, truncated: true, fnCount: 0 });
+  assert.equal(isTruncatedWithoutFunctions(emptyApp), true);
+
+  // buildInitialLandingCard displays labeled discovered count + file size + in-progress notice
+  const landing = buildInitialLandingCard(app, { navigate: () => {} });
+  const landingText = landing.textContent;
+  assert.ok(landingText.includes('関数（自動検出）'), 'landing card must label function kind');
+  assert.ok(landingText.includes('420'), 'landing card must show canonical discovered count');
+  assert.ok(landingText.includes('解析途中の値'), 'landing card must mark in-progress value');
+  assert.ok(landingText.includes('ファイルサイズ'), 'landing card must label file size');
+
+  // showFileInfo displays all count/byte kinds with explicit labels and matching values
+  sheetHost.replaceChildren();
+  showFileInfo(app);
+  const sheetText = sheetHost.textContent;
+  assert.ok(sheetText.includes('ファイルサイズ'), 'file panel must label file size');
+  assert.ok(sheetText.includes('選択中スライスのサイズ'), 'file panel must label slice size');
+  assert.ok(sheetText.includes('実行可能領域の合計サイズ'), 'file panel must label executable size');
+  assert.ok(sheetText.includes('関数（自動検出）'), 'file panel must label discovered functions');
+  assert.ok(sheetText.includes(counts.functions.discovered.toLocaleString()), 'file panel must show canonical discovered count');
+  assert.ok(sheetText.includes('シンボル表の関数・名前'), 'file panel must label symbol table entries');
+  assert.ok(sheetText.includes(counts.functions.symbolTable.toLocaleString()), 'file panel must show canonical symbol table count');
+  assert.ok(sheetText.includes('呼び出しグラフの関数ノード'), 'file panel must label callgraph nodes');
+  assert.ok(sheetText.includes(counts.functions.callGraph.toLocaleString()), 'file panel must show canonical callgraph count');
+
+  // V6Workbench.exportProject summary uses canonical counts
+  const fakeBridge = Object.create(V6Workbench.prototype);
+  fakeBridge.app = app;
+  fakeBridge.globalTypeMap = { list: () => [] };
+  fakeBridge.exportV2DeltaFields = () => ({});
+  fakeBridge.getVirtualTree = () => null;
+  fakeBridge._wasmAnalysis = null;
+  fakeBridge._wasmIndex = null;
+  const exported = fakeBridge._buildInteropState();
+  assert.equal(exported.summary.functionCount, counts.functions.discovered);
+  assert.equal(exported.summary.discoveredFunctionCount, counts.functions.discovered);
+  assert.equal(exported.summary.symbolTableFunctionCount, counts.functions.symbolTable);
+  assert.equal(exported.summary.callGraphFunctionCount, counts.functions.callGraph);
+});

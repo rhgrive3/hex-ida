@@ -252,27 +252,190 @@ function pagedBudgetInteger(value, fallback, min) {
   return fallback;
 }
 
+/** @returns {any} */
 export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}) {
   pageBytes = pagedBudgetInteger(pageBytes, 65536, 1);
   maxPages = pagedBudgetInteger(maxPages, 96, 0);
+  // バイト数上限の LRU キャッシュ（既定: 96 * 64KiB = 6 MiB）
+  const maxBytes = pagedBudgetInteger(options?.maxBytes, maxPages * pageBytes, 0);
   const signal = options?.signal ?? null;
-  const pages = new Map();
+  const pageSizeBig = BigInt(pageBytes);
+  const segments = new Map(); // key: start.toString() -> { start, end, bytes }
+  let totalBytes = 0;
+  const negRanges = new Map(); // key: start.toString() -> { start, end }
+  const MAX_NEG_ENTRIES = 8192;
+  const inflight = new Map(); // key -> Promise
   const MAX_DIRECT_CHUNKS = 1024;
-  const direct = async (addr, len, soft) => {
+
+  const touchSegment = (key, entry) => {
+    segments.delete(key);
+    segments.set(key, entry);
+  };
+
+  const putSegment = (start, bytes) => {
+    if (maxBytes <= 0 || !bytes || !bytes.length) return;
+    if (bytes.length > maxBytes) return;
+    const key = start.toString();
+    const existing = segments.get(key);
+    if (existing) {
+      if (existing.bytes.length >= bytes.length) {
+        touchSegment(key, existing);
+        return;
+      }
+      totalBytes -= existing.bytes.length;
+      segments.delete(key);
+    }
+    while (totalBytes + bytes.length > maxBytes && segments.size > 0) {
+      const oldestKey = segments.keys().next().value;
+      const oldest = segments.get(oldestKey);
+      segments.delete(oldestKey);
+      totalBytes -= oldest.bytes.length;
+    }
+    const entry = { start, end: start + BigInt(bytes.length), bytes };
+    segments.set(key, entry);
+    totalBytes += bytes.length;
+  };
+
+  const markNeg = (start, end = start + 1n) => {
+    if (maxBytes <= 0) return;
+    const key = start.toString();
+    const existing = negRanges.get(key);
+    if (existing && existing.end >= end) {
+      negRanges.delete(key);
+      negRanges.set(key, existing);
+      return;
+    }
+    if (existing) negRanges.delete(key);
+    while (negRanges.size >= MAX_NEG_ENTRIES) {
+      negRanges.delete(negRanges.keys().next().value);
+    }
+    negRanges.set(key, { start, end });
+  };
+
+  const isNegCached = (addr) => {
+    if (maxBytes <= 0) return false;
+    const exact = negRanges.get(addr.toString());
+    if (exact && addr >= exact.start && addr < exact.end) {
+      negRanges.delete(addr.toString());
+      negRanges.set(addr.toString(), exact);
+      return true;
+    }
+    for (const [k, r] of negRanges) {
+      if (addr >= r.start && addr < r.end) {
+        negRanges.delete(k);
+        negRanges.set(k, r);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const findCachedSlice = (addr, len, soft) => {
+    if (maxBytes <= 0) return null;
+    const exact = segments.get(addr.toString());
+    if (exact && addr >= exact.start && addr < exact.end) {
+      const off = Number(addr - exact.start);
+      touchSegment(addr.toString(), exact);
+      if (off + len <= exact.bytes.length) return { hit: exact.bytes.subarray(off, off + len) };
+      if (soft) return { hit: exact.bytes.subarray(off) };
+      return { partial: exact.bytes.subarray(off) };
+    }
+    const pageKey = ((addr / pageSizeBig) * pageSizeBig).toString();
+    const pageSeg = segments.get(pageKey);
+    if (pageSeg && addr >= pageSeg.start && addr < pageSeg.end) {
+      const off = Number(addr - pageSeg.start);
+      touchSegment(pageKey, pageSeg);
+      if (off + len <= pageSeg.bytes.length) return { hit: pageSeg.bytes.subarray(off, off + len) };
+      if (soft) return { hit: pageSeg.bytes.subarray(off) };
+      return { partial: pageSeg.bytes.subarray(off) };
+    }
+    let bestPartial = null;
+    for (const [k, seg] of segments) {
+      if (addr >= seg.start && addr < seg.end) {
+        const off = Number(addr - seg.start);
+        if (off + len <= seg.bytes.length) {
+          touchSegment(k, seg);
+          return { hit: seg.bytes.subarray(off, off + len) };
+        }
+        if (soft) {
+          touchSegment(k, seg);
+          return { hit: seg.bytes.subarray(off) };
+        }
+        if (!bestPartial || seg.bytes.length - off > bestPartial.length) {
+          bestPartial = seg.bytes.subarray(off);
+        }
+      }
+    }
+    return bestPartial ? { partial: bestPartial } : null;
+  };
+
+  const readShared = (readAddr, readLen, cacheKey) => {
+    if (signal?.aborted) return Promise.resolve(null);
+    if (isNegCached(readAddr)) return Promise.resolve(null);
+    const existing = inflight.get(cacheKey);
+    if (existing) return existing;
+    const promise = (async () => {
+      try {
+        if (signal?.aborted) return null;
+        const buf = await read(readAddr, readLen);
+        if (signal?.aborted) return null;
+        if (buf && buf.length) {
+          putSegment(readAddr, buf);
+          return buf;
+        }
+        markNeg(readAddr, readAddr + 1n);
+        return null;
+      } finally {
+        inflight.delete(cacheKey);
+      }
+    })();
+    inflight.set(cacheKey, promise);
+    return promise;
+  };
+
+  const direct = async (addr, len, soft, initialPartial = null) => {
     if (signal?.aborted) return null;
-    const got = await read(addr, len);
-    if (signal?.aborted) return null;
-    if (!got || !got.length) return null;
-    // soft: 短くても受け取る（0 で終わる文字列は、区画の端に置かれていることがある）
-    if (got.length >= len) return got.subarray(0, len);
-    if (soft) return got;
-    const combined = new Uint8Array(len);
-    let done = got.length;
-    combined.set(got, 0);
-    let cursor = BigInt(addr) + BigInt(done);
+    let combined = null;
+    let done = 0;
+    let cursor = addr;
+    if (initialPartial && initialPartial.length > 0) {
+      if (initialPartial.length >= len) return initialPartial.subarray(0, len);
+      if (soft) return initialPartial;
+      combined = new Uint8Array(len);
+      combined.set(initialPartial, 0);
+      done = initialPartial.length;
+      cursor = addr + BigInt(done);
+    } else {
+      const offInPage = Number(addr % pageSizeBig);
+      const want = soft ? Math.max(len, pageBytes - offInPage) : Math.max(len, Math.min(pageBytes, pageBytes - offInPage || pageBytes));
+      const got = await readShared(addr, want, `d:${addr.toString()}:${want}`);
+      if (signal?.aborted) return null;
+      if (!got || !got.length) return null;
+      if (got.length >= len) return got.subarray(0, len);
+      if (soft) return got;
+      combined = new Uint8Array(len);
+      done = got.length;
+      combined.set(got, 0);
+      cursor = addr + BigInt(done);
+    }
     for (let steps = 1; done < len && steps < MAX_DIRECT_CHUNKS; steps++) {
       if (signal?.aborted) return null;
-      const chunk = await read(cursor, len - done);
+      const cached = findCachedSlice(cursor, len - done, false);
+      if (cached?.hit) {
+        combined.set(cached.hit, done);
+        done += cached.hit.length;
+        cursor += BigInt(cached.hit.length);
+        continue;
+      }
+      if (cached?.partial && cached.partial.length > 0) {
+        const take = Math.min(cached.partial.length, len - done);
+        combined.set(cached.partial.subarray(0, take), done);
+        done += take;
+        cursor += BigInt(take);
+        continue;
+      }
+      const rem = len - done;
+      const chunk = await readShared(cursor, rem, `d:${cursor.toString()}:${rem}`);
       if (signal?.aborted) return null;
       if (!chunk || !chunk.length) return null;
       const take = Math.min(chunk.length, len - done);
@@ -280,8 +443,13 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
       done += take;
       cursor += BigInt(take);
     }
-    return done === len ? combined : null;
+    if (done === len) {
+      putSegment(addr, combined);
+      return combined;
+    }
+    return null;
   };
+
   return async function get(addr, len, soft) {
     if (signal?.aborted) return null;
     if (addr == null || !Number.isFinite(len) || len <= 0) return null;
@@ -293,30 +461,24 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
     } else {
       return null;
     }
-    const page = (addr / BigInt(pageBytes)) * BigInt(pageBytes);
+    const cached = findCachedSlice(addr, len, soft);
+    if (cached?.hit) return cached.hit;
+
+    const page = (addr / pageSizeBig) * pageSizeBig;
     const off = Number(addr - page);
     if (off + len <= pageBytes) {
-      const key = page.toString();
-      let buf = pages.get(key);
-      if (buf === undefined) {
+      if (!cached?.partial && !isNegCached(page)) {
+        const buf = await readShared(page, pageBytes, `p:${page.toString()}`);
         if (signal?.aborted) return null;
-        buf = await read(page, pageBytes);
-        if (signal?.aborted) return null;
-        if (maxPages > 0) {
-          if (pages.size >= maxPages) pages.delete(pages.keys().next().value);
-          pages.set(key, buf || null);
+        if (buf) {
+          if (off + len <= buf.length) return buf.subarray(off, off + len);
+          if (soft && off < buf.length) return buf.subarray(off);
+          if (off < buf.length) return direct(addr, len, soft, buf.subarray(off));
         }
       }
-      if (buf && off + len <= buf.length) return buf.subarray(off, off + len);
-      if (soft && buf && off < buf.length) return buf.subarray(off);
-      /*
-       * まとめ読みが途中で切れることがある（区画の境目をまたいだとき）。
-       * クラス表は区画をまたいで散らばっているので、その場合は
-       * 必要なぶんだけ読み直す。ここで諦めると、名前がまるごと取れなくなる。
-       */
-      return direct(addr, len, soft);
+      return direct(addr, len, soft, cached?.partial || null);
     }
-    return direct(addr, len, soft);
+    return direct(addr, len, soft, cached?.partial || null);
   };
 }
 
@@ -352,6 +514,124 @@ function markLegacyPartial(status, reason, field = null) {
   status.complete = false;
   if (field) status[field] = (status[field] || 0) + 1;
   if (reason && !status.reasons.includes(reason)) status.reasons.push(reason);
+}
+
+
+export function countObjcMethodTypeArgs(types) {
+  if (typeof types !== 'string') return null;
+  const s = types.trim();
+  if (!s) return null;
+  let i = 0;
+  const n = s.length;
+  const skipQualifiers = () => {
+    while (i < n && 'rnNoORVAj'.includes(s[i])) i++;
+  };
+  const skipBalanced = (open, close) => {
+    let depth = 0;
+    let quote = false;
+    while (i < n) {
+      const ch = s[i++];
+      if (ch === '"') quote = !quote;
+      else if (!quote) {
+        if (ch === open) depth++;
+        else if (ch === close) {
+          depth--;
+          if (depth === 0) return true;
+        }
+      }
+    }
+    return false;
+  };
+  const skipOneType = () => {
+    skipQualifiers();
+    if (i >= n) return false;
+    const ch = s[i++];
+    if ('cislqCISLQfdDBv*#:?'.includes(ch)) return true;
+    if (ch === '@') {
+      if (i < n && s[i] === '?') {
+        i++;
+        if (i < n && s[i] === '<') return skipBalanced('<', '>');
+        return true;
+      }
+      if (i < n && s[i] === '"') {
+        i++;
+        while (i < n && s[i] !== '"') i++;
+        if (i >= n) return false;
+        i++;
+        return true;
+      }
+      if (i < n && s[i] === '<') return skipBalanced('<', '>');
+      return true;
+    }
+    if (ch === '^') return skipOneType();
+    if (ch === '{') { i--; return skipBalanced('{', '}'); }
+    if (ch === '(') { i--; return skipBalanced('(', ')'); }
+    if (ch === '[') { i--; return skipBalanced('[', ']'); }
+    if (ch === 'b') {
+      while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+      return true;
+    }
+    return false;
+  };
+  const parsed = [];
+  while (i < n) {
+    const start = i;
+    skipQualifiers();
+    if (i >= n) return null;
+    const head = s[i];
+    if (!skipOneType()) return null;
+    parsed.push(head === ':' && i === start + 1 ? ':' : s.slice(start, i));
+    while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+  }
+  return parsed;
+}
+
+export function validateObjcSelectorTypeArity(sel, types) {
+  if (typeof sel !== 'string' || !sel) return { ok: false, reason: 'method-selector-invalid' };
+  const parsed = countObjcMethodTypeArgs(types);
+  if (parsed == null) return { ok: true, argCount: null };
+  if (parsed.length < 3 || parsed[2] !== ':') {
+    return { ok: false, reason: 'method-selector-arity-mismatch' };
+  }
+  let selArgs = 0;
+  for (let i = 0; i < sel.length; i++) {
+    if (sel.charCodeAt(i) === 58) selArgs++;
+  }
+  const typeArgs = parsed.length - 3;
+  if (selArgs !== typeArgs) {
+    return { ok: false, reason: 'method-selector-arity-mismatch', selArgs, typeArgs };
+  }
+  return { ok: true, argCount: selArgs };
+}
+
+export function filterSharedImpNames(entries = []) {
+  const namesByAddr = new Map();
+  for (const entry of entries) {
+    if (!entry || entry.addr == null || !entry.name) continue;
+    const key = BigInt(entry.addr).toString();
+    let set = namesByAddr.get(key);
+    if (!set) { set = new Set(); namesByAddr.set(key, set); }
+    set.add(entry.name);
+  }
+  return entries.filter((entry) => {
+    if (!entry || entry.addr == null || !entry.name) return false;
+    const set = namesByAddr.get(BigInt(entry.addr).toString());
+    return set && set.size === 1;
+  });
+}
+
+export function isSuspiciousMethodImp(get, imp, proof = null) {
+  if (imp == null || imp <= 0n) return { suspicious: true, reason: 'method-imp-unresolved' };
+  if (get?.base != null && imp === get.base) return { suspicious: true, reason: 'method-imp-image-base' };
+  const ranges = Array.isArray(get?.executableRanges) ? get.executableRanges : null;
+  if (get?.requireFunctionStartProof === true && ranges && ranges.length > 0) {
+    const isSectionStart = ranges.some((r) => r?.vmAddr != null && imp === BigInt(r.vmAddr));
+    if (isSectionStart) {
+      const proven = proof?.functionStartProven === true || get?.knownFunctionStarts?.has?.(imp.toString()) === true;
+      if (!proven) return { suspicious: true, reason: 'method-imp-section-start-unproven' };
+    }
+  }
+  return { suspicious: false, reason: null };
 }
 
 function cleanPointer(get, value) { return sanitizePointer(value, get.base, get.pointerFormat); }
@@ -401,9 +681,20 @@ async function readMethods(get, listAddr, out, className, prefix, budget, comple
       const nameField = entry + 0n;
       const typesField = entry + 4n;
       const impField = entry + 8n;
-      const nameTarget = nameField + BigInt(i32(b, 0));
-      typesAddr = typesField + BigInt(i32(b, 4));
-      imp = impField + BigInt(i32(b, 8));
+      const nameOffset = i32(b, 0);
+      const typesOffset = i32(b, 4);
+      const impOffset = i32(b, 8);
+      if (nameOffset === 0) {
+        markLegacyPartial(completeness, 'method-selector-unresolved', 'incompleteMethodLists');
+        continue;
+      }
+      if (impOffset === 0) {
+        markLegacyPartial(completeness, 'method-imp-unresolved', 'incompleteMethodLists');
+        continue;
+      }
+      const nameTarget = nameField + BigInt(nameOffset);
+      typesAddr = typesOffset !== 0 ? typesField + BigInt(typesOffset) : null;
+      imp = impField + BigInt(impOffset);
       nameAddr = await resolveRelativeMethodSelectorAddress(
         directSelector,
         nameTarget,
@@ -418,14 +709,40 @@ async function readMethods(get, listAddr, out, className, prefix, budget, comple
       typesAddr = cleanPointer(get, readWord(get, b, pointerBytes));
       imp = cleanPointer(get, readWord(get, b, pointerBytes * 2));
     }
-    if (imp == null) { markLegacyPartial(completeness, 'method-imp-unresolved', 'incompleteMethodLists'); continue; }
-    if (imp < 0n || imp > 0xffffffffffffffffn) { markLegacyPartial(completeness, 'method-imp-out-of-range', 'incompleteMethodLists'); continue; }
-    let implementationProven=!get.requireImplementationProof,implementationValidationReason=null;
-    if(typeof get.validateImplementation==='function'){try{const proof=await get.validateImplementation(imp);implementationProven=proof===true||proof?.ok===true;if(!implementationProven)implementationValidationReason=proof?.reason||'method-imp-not-executable';}catch{implementationProven=false;implementationValidationReason='method-imp-validation-error';}}
-    if(get.requireImplementationProof&&!implementationProven)markLegacyPartial(completeness,implementationValidationReason||'method-imp-unproven','incompleteMethodLists');
+    if (imp == null || imp <= 0n) { markLegacyPartial(completeness, 'method-imp-unresolved', 'incompleteMethodLists'); continue; }
+    if (imp > 0xffffffffffffffffn) { markLegacyPartial(completeness, 'method-imp-out-of-range', 'incompleteMethodLists'); continue; }
+    let implementationProven = !get.requireImplementationProof, implementationValidationReason = null;
+    let proof = null;
+    if (typeof get.validateImplementation === 'function') {
+      try {
+        proof = await get.validateImplementation(imp);
+        implementationProven = proof === true || proof?.ok === true;
+        if (!implementationProven) implementationValidationReason = proof?.reason || 'method-imp-not-executable';
+      } catch {
+        implementationProven = false;
+        implementationValidationReason = 'method-imp-validation-error';
+      }
+    }
+    const impCheck = isSuspiciousMethodImp(get, imp, proof);
+    if (impCheck.suspicious) {
+      implementationProven = false;
+      implementationValidationReason = impCheck.reason;
+      markLegacyPartial(completeness, impCheck.reason, 'incompleteMethodLists');
+      continue;
+    }
+    if (get.requireImplementationProof && !implementationProven) {
+      markLegacyPartial(completeness, implementationValidationReason || 'method-imp-unproven', 'incompleteMethodLists');
+    }
     const sel = await cstring(get, nameAddr);
     if (!sel) { markLegacyPartial(completeness, 'method-selector-invalid', 'incompleteMethodLists'); continue; }
     const types = await cstring(get, typesAddr);
+    if (get.strictSelectorArity === true) {
+      const arityCheck = validateObjcSelectorTypeArity(sel, types);
+      if (!arityCheck.ok) {
+        markLegacyPartial(completeness, arityCheck.reason, 'incompleteMethodLists');
+        continue;
+      }
+    }
     out.push({
       addr: imp,
       name: prefix + '[' + className + ' ' + sel + ']',
@@ -760,7 +1077,7 @@ async function readClass(get, classAddr, out, seen, meta, completeness = null) {
  *   chained fixups のポインタを組み立てるのに要る。渡されなければ
  *   クラス表の位置から推定する（iOS のアプリは 4 GiB 境界に置かれる）。
  */
-export async function buildObjcModel(read, classList, onProgress, imageBase, pointerFormat, options = {}) {
+export async function buildObjcModel(read, classList, onProgress, imageBase = undefined, pointerFormat = undefined, options = {}) {
   const names = [];
   const classes = [];
   const seen = new Set();
@@ -804,6 +1121,10 @@ export async function buildObjcModel(read, classList, onProgress, imageBase, poi
   get.pointerFormat = pointerFormat ?? classList.pointerFormat ?? classList.pointer_format ?? null;
   get.validateImplementation = typeof options.validateImplementation === 'function' ? options.validateImplementation : null;
   get.requireImplementationProof = options.requireImplementationProof === true;
+  get.executableRanges = Array.isArray(options.executableRanges) ? options.executableRanges : null;
+  get.knownFunctionStarts = options.knownFunctionStarts instanceof Set ? options.knownFunctionStarts : null;
+  get.requireFunctionStartProof = options.requireFunctionStartProof === true;
+  get.strictSelectorArity = options.strictSelectorArity === true;
   const total = Math.min(declared, MAX_CLASSES);
 
   for (let i = 0; i < total && names.length < MAX_METHODS; i++) {

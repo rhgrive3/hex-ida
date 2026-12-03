@@ -7,6 +7,8 @@
 #include "cfg/loop_engine.hpp"
 #include "decompiler/ir/arm64_decode.hpp"
 #include "decompiler/ir/ir_ssa.hpp"
+#include "decompiler/ir/ir_c_backend.hpp"
+#include "decompiler/user_context_apply.hpp"
 #include "hex_core/hex_core.hpp"
 
 namespace hex::decompiler::passes {
@@ -884,7 +886,8 @@ static bool normalize_func_name(const char* raw, uint32_t raw_len, uint64_t base
     *out_len = w.len;
     return true;
   }
-  if (raw_len >= 2u && (raw[0] == '-' || raw[0] == '+') && raw[1] == '[') return false;
+  // Allow ObjC method names like "-[Foo bar:]" by sanitizing into a valid C identifier
+  // (raw name is still forwarded to ir_objc_swift for ObjC lowering).
   uint32_t start = 0u;
   while (start < raw_len && raw[start] == '_') ++start;
   const uint32_t rem = raw_len - start;
@@ -4189,9 +4192,8 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   if (static_cast<uint64_t>(word_count) * 4ULL > UINT64_MAX - base_addr) {
     return HEX_ERR_UNSUPPORTED;
   }
-  if ((emit_flags & HEX_EMIT_FLAG_DISABLE_IR_PIPELINE) != 0u ||
-      ((emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u &&
-       (emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) == 0u)) {
+  // Phase 6: HEX_EMIT_FLAG_JS_PARITY is a no-op on ARM64.
+  if ((emit_flags & HEX_EMIT_FLAG_DISABLE_IR_PIPELINE) != 0u) {
     return HEX_ERR_UNSUPPORTED;
   }
 
@@ -4204,6 +4206,84 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
                            norm_name, sizeof(norm_name), &norm_name_len)) {
     return HEX_ERR_UNSUPPORTED;
   }
+
+  // Phase 6a Primary Unified IR Pipeline:
+  //   arm64_decode -> ir_ssa (up to 8192 words, irreducible CFG OK) -> ir_c_backend
+  // Applies UserDecompileContext natively inside ir_naming / ir_objc_swift (no post-hoc text pass).
+  {
+    hex::ArenaScope unified_scope(scratch);
+    const bool is_swift =
+        ((emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) != 0u) ||
+        is_swift_abi_symbol_name(func_name_utf8, func_name_len);
+    hex::decompiler::ir::SsaBuildOptions ssa_opts{};
+    ssa_opts.is_swift_abi = is_swift;
+    ssa_opts.run_optimize = true;
+
+    hex::decompiler::ir::SsaFunction ssa_fn{};
+    const HexStatus ssa_st = hex::decompiler::ir::build_and_optimize_arm64_ssa(
+        scratch, words, word_count, base_addr, &ssa_opts, &ssa_fn);
+    if (ssa_st == HEX_OK && ssa_fn.num_blocks > 0u) {
+      const auto& active_uctx = hex::decompiler::active_user_decompile_context();
+      const hex::decompiler::UserDecompileContext* uctx_ptr =
+          hex::decompiler::user_context_is_active(active_uctx) ? &active_uctx : nullptr;
+
+      hex::decompiler::ir::IrCBackendInput bin{};
+      bin.insts = ssa_fn.insts;
+      bin.io_inst_count = &ssa_fn.num_insts;
+      bin.inst_cap = ssa_fn.inst_cap;
+      bin.phi_args = ssa_fn.phi_args;
+      bin.phi_arg_count = ssa_fn.num_phi_args;
+      bin.block_terms = ssa_fn.terms;
+      bin.block_count = ssa_fn.num_blocks;
+      bin.entry_block = 0u;
+      bin.block_addrs = ssa_fn.blk_addr;
+      bin.user_ctx = uctx_ptr;
+
+      hex::decompiler::ir::IrCBackendConfig bcfg{};
+      bcfg.naming.is_swift_abi = is_swift;
+      bcfg.naming.default_func_name = norm_name;
+      bcfg.naming.default_func_name_len = norm_name_len;
+      bcfg.naming.func_addr = base_addr;
+      bcfg.objc_swift.func_name = (func_name_utf8 && func_name_len > 0u) ? func_name_utf8 : norm_name;
+      bcfg.objc_swift.func_name_len = (func_name_utf8 && func_name_len > 0u) ? func_name_len : norm_name_len;
+      if (!ssa_fn.has_ret_val) {
+        bcfg.ret_type = hex::decompiler::ir::CType::void_t();
+      } else if (ssa_fn.ret_width == 32u) {
+        bcfg.ret_type = hex::decompiler::ir::CType::i(32u);
+      } else {
+        bcfg.ret_type = hex::decompiler::ir::CType::i(64u);
+      }
+      bcfg.printer.max_text_bytes = kMaxTextBytes;
+      bcfg.printer.max_linemap_entries = kMaxLineMap;
+
+      const hex::decompiler::ir::IrCBackendResult bres =
+          hex::decompiler::ir::run_ir_c_backend(scratch, bin, bcfg);
+      if (bres.ok && bres.printed.ok && bres.printed.text && bres.printed.text_len > 0u) {
+        const size_t emit_mark = emit_arena.used();
+        char* out_buf = emit_arena.alloc<char>(bres.printed.text_len + 1u);
+        HexLineMapEntry* out_lm = nullptr;
+        if (bres.printed.linemap_count > 0u && bres.printed.linemap) {
+          out_lm = emit_arena.alloc<HexLineMapEntry>(bres.printed.linemap_count);
+        }
+        if (!out_buf || (bres.printed.linemap_count > 0u && bres.printed.linemap && !out_lm)) {
+          emit_arena.restore(emit_mark);
+          return HEX_ERR_OOM;
+        }
+        hex::mem_copy(out_buf, bres.printed.text, bres.printed.text_len);
+        out_buf[bres.printed.text_len] = '\0';
+        if (out_lm && bres.printed.linemap_count > 0u) {
+          hex::mem_copy(out_lm, bres.printed.linemap,
+                        static_cast<size_t>(bres.printed.linemap_count) * sizeof(HexLineMapEntry));
+        }
+        *out_text = out_buf;
+        *out_text_len = bres.printed.text_len;
+        if (out_linemap) *out_linemap = out_lm;
+        if (out_linemap_count) *out_linemap_count = bres.printed.linemap_count;
+        return HEX_OK;
+      }
+    }
+  }
+  return HEX_ERR_UNSUPPORTED;
 
   // Stage 1: Decode & strictly validate every instruction in the function
   DecInsn* dec = scratch.alloc<DecInsn>(word_count);

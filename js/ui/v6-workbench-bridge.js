@@ -73,6 +73,7 @@ import { createExportInteropController, renderExportInteropModal } from './expor
 import { createManualRecoveryPopoverController, renderManualRecoveryPopover } from './manual-recovery-popover.js';
 import { refineAppleSwiftDecompile } from '../decompiler/apple-arc-swift-pass.js';
 import { formatCleanViewLines, formatCleanViewText } from '../decompiler/clean-view.js';
+import { getCanonicalCounts } from './canonical-counts.js';
 
 const CALLGRAPH_ROLE_NAMES = Object.freeze({
   0: 'normal',
@@ -2207,8 +2208,13 @@ export class V6Workbench {
       ? this.app.bookmarks.list().length
       : (this.app?.bookmarks?.size ?? 0);
     const stringCount = Array.isArray(this.app?.strings) ? this.app.strings.length : 0;
+    const counts = getCanonicalCounts(this.app);
+    const callGraphCount = counts.functions.callGraph ?? (analysisFunctions.length || functions.length);
     const summary = {
-      functionCount: analysisFunctions.length || functions.length,
+      functionCount: counts.functions.discovered || callGraphCount,
+      discoveredFunctionCount: counts.functions.discovered,
+      symbolTableFunctionCount: counts.functions.symbolTable,
+      callGraphFunctionCount: callGraphCount,
       classCount: classes.length,
       stringCount,
       renameCount: serializedNotes.names.length,
@@ -3369,7 +3375,7 @@ export class V6Workbench {
           });
           if (!isStillCurrent()) return;
           if (cgRes && typeof cgRes === 'object') {
-            staged.stages.callgraph.functionCount = Number.isFinite(cgRes.functionCount) ? Math.max(0, Math.trunc(cgRes.functionCount)) : 0;
+            staged.stages.callgraph.functionCount = Number.isFinite(cgRes.functionCount) ? Math.max(0, Math.trunc(cgRes.functionCount)) : getCanonicalCounts(this.app).functions.discovered;
             staged.stages.callgraph.callCount = Number.isFinite(cgRes.callCount) ? Math.max(0, Math.trunc(cgRes.callCount)) : 0;
             staged.stages.callgraph.refCount = Number.isFinite(cgRes.refCount) ? Math.max(0, Math.trunc(cgRes.refCount)) : 0;
             staged.stages.callgraph.completed = staged.stages.callgraph.functionCount;
