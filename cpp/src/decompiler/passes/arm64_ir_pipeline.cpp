@@ -161,10 +161,11 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   if (!ssa_fn.has_ret_val) {
     bcfg.ret_type = hex::decompiler::ir::CType::void_t();
   } else if (ssa_fn.ret_width == 32u) {
-    bcfg.ret_type = hex::decompiler::ir::CType::i(32u);
+    bcfg.ret_type = hex::decompiler::ir::CType::u(32u);
   } else {
     bcfg.ret_type = hex::decompiler::ir::CType::i(64u);
   }
+  bcfg.printer.indent_spaces = 4u;
   bcfg.printer.max_text_bytes = kMaxTextBytes;
   bcfg.printer.max_linemap_entries = kMaxLineMap;
 

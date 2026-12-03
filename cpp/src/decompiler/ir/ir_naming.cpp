@@ -366,7 +366,9 @@ void assign_ir_names(
   uint32_t param_insts[kMaxParams];
   uint32_t n_params = 0u;
   for (uint32_t i = 0u; i < inst_count && n_params < kMaxParams; ++i) {
-    if (!insts[i].dead && insts[i].op == OP_PARAM) {
+    if (!insts[i].dead && insts[i].op == OP_PARAM &&
+        insts[i].reg_class != REG_CLASS_MEM &&
+        insts[i].reg_class != REG_CLASS_FLAGS) {
       param_insts[n_params++] = i;
     }
   }
