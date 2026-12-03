@@ -211,7 +211,7 @@ struct LoweringCtx {
   const SsaCallAbiTable* call_abi = nullptr;
   uint32_t* partial_call_count = nullptr;
   uint32_t* guessed_call_count = nullptr;
-  // Fail-closed validation counters (see IrCBackendResult::validate_*).
+  // Fail-closed validation counters (see IrCBackendResult validate counters).
   uint32_t* unhandled_op_count = nullptr;     // IR op with no C lowering
   uint32_t* undeclared_ref_count = nullptr;   // reference to a variable that has no declaration
   uint32_t* unknown_arg_count = nullptr;      // call argument printed as "?"
@@ -529,6 +529,26 @@ struct LoweringCtx {
     return builder->make_call(hex::StringView(fbuf, fn), arg_buf, argc, ret_ty, ins.pc, ins.block);
   }
 
+  // True when the value is a raw NZCV flags word (no C expression exists for it).
+  bool is_flags_value(uint32_t id) const {
+    if (id == kNoVal || id >= inst_count) return true;
+    const IrInst& f = insts[id];
+    switch (f.op) {
+      case OP_FLAG_ADD:
+      case OP_FLAG_SUB:
+      case OP_FLAG_TST:
+      case OP_FP_CMP:
+        return true;
+      case OP_PHI:
+      case OP_PARAM:
+      case OP_CALLEE_SAVED:
+      case OP_CALL_CLOBBER:
+        return f.slot == kSlotFlags;
+      default:
+        return false;
+    }
+  }
+
   CExpr* build_inst_rhs(uint32_t idx, uint32_t depth) const {
     if (idx == kNoVal || idx >= inst_count) {
       return builder->make_const_int(0ULL, CType::u(64u), false, false, 0ULL, kNoVal);
@@ -683,7 +703,7 @@ struct LoweringCtx {
         return builder->make_binary(CBIN_DIV, build_val_expr(ins.src0, depth + 1u),
                                     build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
       case OP_FP_MOV: {
-        if (ins.subop == FP_MOV_IMM) {
+        if (ins.subop == FP_MOV_IMM || ins.src0 == kNoVal) {
           if (ins.width == 32u || ins.width == 64u) {
             return builder->make_const_float_bits(ins.imm, ins.width == 32u, pc, blk);
           }
@@ -709,9 +729,15 @@ struct LoweringCtx {
           cond = build_folded_cmp_expr(select_cmps[idx], pc, blk, depth + 1u);
         }
         if (!cond) {
-          // Unfolded NZCV condition: there is no C expression for raw flags.
-          if (unhandled_op_count) ++*unhandled_op_count;
-          cond = make_var_for_inst(ins.src0, pc, blk);
+          const uint32_t cid = follow_copies(insts, inst_count, ins.src0);
+          if (is_flags_value(cid)) {
+            // Unfolded NZCV condition: there is no C expression for raw flags.
+            if (unhandled_op_count) ++*unhandled_op_count;
+            cond = make_var_for_inst(cid, pc, blk);
+          } else {
+            // A plain value used as the condition (truthiness).
+            cond = build_val_expr(ins.src0, depth + 1u);
+          }
         }
         // SSA operand order (ir_ssa.cpp DEC_COND_SEL / DEC_FP_CSEL):
         //   src0 = NZCV flags, src1 = value if cond holds, src2 = value otherwise.
@@ -727,6 +753,31 @@ struct LoweringCtx {
         const bool is_s = ((ins.mem_flags & IR_MEM_SIGNED) != 0u) || (ins.is_signed_hint != 0u);
         const bool is_fp = ((ins.mem_flags & IR_MEM_FP_SIMD) != 0u) || (ins.reg_class == REG_CLASS_VEC);
         return build_mem_lvalue(idx, ins.src0, bytes, is_s, is_fp, pc, blk, depth + 1u);
+      }
+
+      case OP_ATOMIC_RMW:
+      case OP_ATOMIC_CAS:
+      case OP_NEON_INTRINSIC:
+      case OP_SYS_INTRINSIC:
+      case OP_PAC_INTRINSIC: {
+        // No portable C operator: emit a named intrinsic. The first argument is the
+        // decoder sub-op so the exact instruction stays recoverable from the text.
+        const char* fn = (ins.op == OP_ATOMIC_RMW) ? "__hex_atomic_rmw"
+                       : (ins.op == OP_ATOMIC_CAS) ? "__hex_atomic_cas"
+                       : (ins.op == OP_NEON_INTRINSIC) ? "__hex_neon_op"
+                       : (ins.op == OP_SYS_INTRINSIC) ? "__hex_sys_op" : "__hex_pac_op";
+        CExpr* args[4];
+        uint32_t argc = 0u;
+        args[argc++] = builder->make_const_int(ins.subop, CType::u(32u), false, false, pc, blk);
+        if (ins.op == OP_SYS_INTRINSIC) {
+          args[argc++] = builder->make_const_int(ins.imm, CType::u(64u), false, true, pc, blk);
+        }
+        const uint32_t srcs[3] = {ins.src0, ins.src1, ins.src2};
+        for (uint32_t k = 0u; k < 3u && argc < 4u; ++k) {
+          if (srcs[k] == kNoVal) break;
+          args[argc++] = build_val_expr(srcs[k], depth + 1u);
+        }
+        return builder->make_call(hex::StringView(fn, cstr_len_bounded(fn, 32u)), args, argc, ty, pc, blk);
       }
 
       case OP_ROR: {
@@ -1328,9 +1379,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   lctx.call_abi = input.call_abi;
   lctx.partial_call_count = &res.partial_call_count;
   lctx.guessed_call_count = &res.guessed_call_count;
-  lctx.unhandled_op_count = &res.validate_unhandled_ops;
-  lctx.undeclared_ref_count = &res.validate_undeclared_refs;
-  lctx.unknown_arg_count = &res.validate_unknown_args;
+  lctx.unhandled_op_count = &res.unhandled_op_count;
+  lctx.undeclared_ref_count = &res.undeclared_ref_count;
+  lctx.unknown_arg_count = &res.unknown_arg_count;
   lctx.entry_sp_id = entry_sp_id;
   lctx.frame_size = frame_size;
   uint8_t* callee_in_used = hex::arena_alloc_zeroed<uint8_t>(arena, kSlotV0 + 32u);
@@ -1459,7 +1510,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
     } else if (term.op == TERM_RET && term.val != kNoVal) {
       if (ret_is_void) {
         // The return type was decided as void: x0 at the RET is not a result.
-        ++res.validate_void_ret_values;
+        ++res.void_ret_value_drops;
       } else {
         sblocks[b].ret_expr = lctx.build_val_expr(term.val, 0u);
       }
@@ -1633,11 +1684,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
           uint32_t first_tmp = res.phi_temp_count;
           for (uint32_t k = 0u; k < n; ++k) {
             if (res.phi_temp_count >= phi_temp_cap) {
-              ++res.validate_unlowered_phis;
+              ++res.unassigned_phi_count;
               continue;
             }
             PhiTemp& t = phi_temps[res.phi_temp_count++];
-            const char* pre = "phi_tmp_";
+            const char* pre = "__phi_tmp";
             uint32_t len = 0u;
             while (pre[len] != '\0') { t.name[len] = pre[len]; ++len; }
             uint32_t num = res.phi_temp_count;
@@ -1718,7 +1769,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
                 edge_copy_count(p, static_cast<uint32_t>(tg)) > 0u) {
               const int32_t e = split_edge(p, static_cast<uint32_t>(tg));
               if (e == -2) { oom = true; break; }
-              if (e >= 0) nt[t].target_block = e; else ++res.validate_unlowered_phis;
+              if (e >= 0) nt[t].target_block = e; else ++res.unassigned_phi_count;
             }
           }
           if (oom) break;
@@ -1726,7 +1777,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
               blk_has_phi[sb.switch_default] && edge_copy_count(p, static_cast<uint32_t>(sb.switch_default)) > 0u) {
             const int32_t e = split_edge(p, static_cast<uint32_t>(sb.switch_default));
             if (e == -2) { oom = true; break; }
-            if (e >= 0) sblocks[p].switch_default = e; else ++res.validate_unlowered_phis;
+            if (e >= 0) sblocks[p].switch_default = e; else ++res.unassigned_phi_count;
           }
           sblocks[p].switch_targets = nt;
         } else if (is_multi_succ(sb)) {
@@ -1738,14 +1789,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
               edge_copy_count(p, static_cast<uint32_t>(st)) > 0u) {
             const int32_t e = split_edge(p, static_cast<uint32_t>(st));
             if (e == -2) { oom = true; break; }
-            if (e >= 0) new_t = e; else ++res.validate_unlowered_phis;
+            if (e >= 0) new_t = e; else ++res.unassigned_phi_count;
             if (sf == st) new_f = new_t;
           }
           if (sf >= 0 && sf != st && static_cast<uint32_t>(sf) < bc && blk_has_phi[sf] &&
               edge_copy_count(p, static_cast<uint32_t>(sf)) > 0u) {
             const int32_t e = split_edge(p, static_cast<uint32_t>(sf));
             if (e == -2) { oom = true; break; }
-            if (e >= 0) new_f = e; else ++res.validate_unlowered_phis;
+            if (e >= 0) new_f = e; else ++res.unassigned_phi_count;
           }
           sblocks[p].succ_true = new_t;
           sblocks[p].succ_false = new_f;
@@ -1759,7 +1810,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
               const uint32_t a = ph.phi_off + k;
               if (a < input.phi_arg_count && input.phi_args[a].pred_blk == p &&
                   input.phi_args[a].val != kNoVal) {
-                ++res.validate_unlowered_phis;
+                ++res.unassigned_phi_count;
               }
             }
           }

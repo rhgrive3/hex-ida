@@ -37,9 +37,25 @@
 - 成功が減ったのは、検証器が壊れた出力を止めたから。止めた関数は JS に切り替わる。「成功」の数は下がったが、出す C は正しくなった。
 - OOM（status 2）198 件は前も後も同じ。WO-5 の範囲。
 
+## 2b. main の #9935 との統合
+
+main には同じ F 段の PR #9935 が先に入った。統合では、このブランチの lowering を土台にし、#9935 の API（`ir_c_validate.hpp` の `validate_ir_v2_c_output`、`IrCBackendResult::unhandled_op_count` / `unassigned_phi_count` / `phi_copy_count`、`IrV2Result::validate` / `loss_flags`）とテスト（`test_ir_c_validate_native.cpp`）をそのまま使う。検証器は宣言の無い名前と `?` 引数も数える。
+
+#9935 だけの版で残っていた誤り（統合で直した）:
+- 条件分岐の両方の道に PHI のコピーを置いていた（critical edge を分けていない）。
+- FNMADD / FNMSUB を FMADD / FMSUB として出していた。REV16 / REV32 を REV として、CLS を CLZ として出していた。
+- 宣言の無い名前を検証器が数えていなかった。
+- 呼び出しで壊されたレジスタを `__hex_clobber(n)` という引数にしていた。
+
+| 1,077 関数 | main（#9935） | 統合後 |
+|---|---|---|
+| 成功 | 710（65.9%） | 591（54.9%） |
+| 成功のうち clang が通る | 107（15.1%） | **249（42.1%）** |
+| 宣言の無い名前 | 3,439 | 822（ほぼ `unk_<addr>`） |
+
 ## 3. まだ残っていること
 
-1. 未対応のまま止めている op: アトミック（RMW/CAS）、NEON / SYS / PAC の intrinsic、FP_CMP と FLAG_* を畳めない場合。
+1. アトミック（RMW/CAS）と NEON / SYS / PAC は `__hex_*` の名前付き intrinsic（第 1 引数は sub-op）。意味のある C にはまだしていない。FP_CMP と FLAG_* を畳めない場合は止める。
 2. clang のエラーで多いもの: 整数とポインタの変換（型の推定）、`unk_<addr>` の extern 宣言が無い。
 3. 本番の WASM（`hex_engine.wasm`）はこのコンテナでは作れない（`wasm-opt` が無い）。generated-train で作り直し、golden の記録（`tests/fixtures/decomp-golden/manifest.json`）を G-GOLDEN の手順（CHANGE.json 付き）で更新する必要がある。
 4. G-ORDER の path rule が入ると、`cpp/src/decompiler/**` の PR は WO1-Q が `done` になるまで止まる。この変更の PR には `Phase-override:` の理由か、WO1-Q の完了が必要。

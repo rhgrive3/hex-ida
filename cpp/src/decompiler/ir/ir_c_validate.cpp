@@ -1,0 +1,65 @@
+#include "decompiler/ir/ir_c_validate.hpp"
+
+namespace hex::decompiler::ir {
+
+namespace {
+
+static constexpr uint32_t kMaxValidateDepth = 128u;
+
+static bool stmt_is_empty_block(const CStmt* s) {
+  if (!s) return true;
+  if (s->kind == CSTMT_BLOCK) {
+    return s->stmt_count == 0u;
+  }
+  return false;
+}
+
+static void walk_stmt(const CStmt* s, bool is_void_fn, uint32_t depth, IrCValidateResult* out) {
+  if (!s || depth >= kMaxValidateDepth) return;
+
+  if (s->kind == CSTMT_RETURN && is_void_fn && s->expr != nullptr) {
+    ++out->void_return_value_count;
+  }
+  if ((s->kind == CSTMT_WHILE || s->kind == CSTMT_DO_WHILE || s->kind == CSTMT_FOR) &&
+      stmt_is_empty_block(s->body)) {
+    ++out->empty_loop_body_count;
+  }
+
+  walk_stmt(s->body, is_void_fn, depth + 1u, out);
+  walk_stmt(s->else_body, is_void_fn, depth + 1u, out);
+  if (s->stmts) {
+    for (uint32_t i = 0u; i < s->stmt_count; ++i) {
+      walk_stmt(s->stmts[i], is_void_fn, depth + 1u, out);
+    }
+  }
+  if (s->cases) {
+    for (uint32_t i = 0u; i < s->case_count; ++i) {
+      walk_stmt(s->cases[i].body, is_void_fn, depth + 1u, out);
+    }
+  }
+}
+
+}  // namespace
+
+IrCValidateResult validate_ir_v2_c_output(const IrCBackendResult& backend) {
+  IrCValidateResult res{};
+  res.unhandled_op_count = backend.unhandled_op_count;
+  res.undeclared_ref_count = backend.undeclared_ref_count;
+  res.unknown_arg_count = backend.unknown_arg_count;
+  res.unassigned_phi_count = backend.unassigned_phi_count;
+  res.truncated_count = backend.printed.truncated ? 1u : 0u;
+
+  const bool is_void_fn = (backend.func_ast.ret_type.kind == CTYPE_VOID &&
+                           backend.func_ast.ret_type.ptr_depth == 0u);
+  walk_stmt(backend.func_ast.body, is_void_fn, 0u, &res);
+
+  res.ok = (res.unhandled_op_count == 0u &&
+            res.undeclared_ref_count == 0u &&
+            res.unknown_arg_count == 0u &&
+            res.void_return_value_count == 0u &&
+            res.unassigned_phi_count == 0u &&
+            res.truncated_count == 0u);
+  return res;
+}
+
+}  // namespace hex::decompiler::ir

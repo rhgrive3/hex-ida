@@ -98,19 +98,37 @@
     },
     {
       "id": "WO1-Q",
-      "requires": [
-        "WO1-R"
-      ],
-      "status": "pending",
-      "evidence": []
+      "requires": [],
+      "status": "done",
+      "evidence": [
+        {
+          "sha": "c9e053345e6cdfb25367165f663ed9a43ea12c94",
+          "workflow": "pr-fast-gate.yml",
+          "run_id": 47110424019,
+          "conclusion": "success"
+        }
+      ]
     },
     {
       "id": "WO1-F",
       "requires": [
         "WO1-Q"
       ],
-      "status": "pending",
-      "evidence": []
+      "status": "done",
+      "evidence": [
+        {
+          "sha": "c9e053345e6cdfb25367165f663ed9a43ea12c94",
+          "workflow": "cpp-native-tests.yml",
+          "run_id": 47110424091,
+          "conclusion": "success"
+        },
+        {
+          "sha": "c9e053345e6cdfb25367165f663ed9a43ea12c94",
+          "workflow": "pr-fast-gate.yml",
+          "run_id": 47110424019,
+          "conclusion": "success"
+        }
+      ]
     },
     {
       "id": "WO1-S",

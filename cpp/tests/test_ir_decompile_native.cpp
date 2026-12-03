@@ -124,7 +124,7 @@ static void test_no_proto_clobber_g14() {
   CHECK(st == HEX_ERR_UNSUPPORTED);
   CHECK(res.status == HEX_ERR_UNSUPPORTED);
   CHECK(res.failed_stage == IRV2_VALIDATE);
-  CHECK(res.validate_unhandled_ops >= 1u);
+  CHECK(res.validate.unhandled_op_count >= 1u);
   CHECK(res.text != nullptr);  // rejected text kept for diagnostics only
   // G14: bl f clobbers x1; x1 must not be propagated as literal 5 into add.
   CHECK(!str_contains(res.text, res.text_len, "+ 5"));

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "totalAssertions": 117359,
+  "totalAssertions": 117364,
   "totalWeakenings": 4,
   "files": {
     "cpp/tests/test_arm64_abi_classifier_native.cpp": {
@@ -140,7 +140,11 @@
       "weakenings": 0
     },
     "cpp/tests/test_ir_c_backend_native.cpp": {
-      "assertions": 93,
+      "assertions": 94,
+      "weakenings": 0
+    },
+    "cpp/tests/test_ir_c_validate_native.cpp": {
+      "assertions": 0,
       "weakenings": 0
     },
     "cpp/tests/test_ir_call_effects_native.cpp": {
@@ -3364,7 +3368,7 @@
       "weakenings": 0
     },
     "tests/issue-4637-parse-goal-avoid-preset.mjs": {
-      "assertions": 35,
+      "assertions": 36,
       "weakenings": 0
     },
     "tests/issue-4638-compact-snapshot-mutation-isolation.mjs": {
@@ -11776,7 +11780,7 @@
       "weakenings": 0
     },
     "tests/phase4/binary/issue-4336-macho-arm-thread-state-count.test.mjs": {
-      "assertions": 12,
+      "assertions": 15,
       "weakenings": 0
     },
     "tests/phase4/binary/issue-4349-gnu-property-p-align.test.mjs": {

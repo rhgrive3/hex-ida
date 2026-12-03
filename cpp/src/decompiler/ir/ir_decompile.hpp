@@ -6,6 +6,7 @@
 #include <hex_core/hex_core.hpp>
 
 #include "decompiler/ir/ir_c_backend.hpp"
+#include "decompiler/ir/ir_c_validate.hpp"
 #include "decompiler/ir/ir_ssa.hpp"
 #include "decompiler/ir/ir_ssa_call_abi.hpp"
 #include "decompiler/ir/ir_ssa_types.hpp"
@@ -63,11 +64,9 @@ struct IrV2Result {
   uint32_t goto_count = 0u;
   uint32_t cast_count = 0u;
   uint32_t line_count = 0u;
-  uint32_t validate_unhandled_ops = 0u;
-  uint32_t validate_undeclared_refs = 0u;
-  uint32_t validate_unknown_args = 0u;
-  uint32_t validate_unlowered_phis = 0u;
   bool user_ctx_applied = false;
+  uint32_t loss_flags = HEX_DECOMP_LOSS_NONE;
+  IrCValidateResult validate{};
 };
 
 HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
