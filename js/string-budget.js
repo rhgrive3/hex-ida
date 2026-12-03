@@ -353,10 +353,20 @@ function stringAbortError(signal, fallback = 'Aborted') {
   return error;
 }
 
+function cancelRequestBestEffort(request) {
+  if (typeof request?.cancel !== 'function') return null;
+  try {
+    request.cancel();
+    return null;
+  } catch (cancelError) {
+    return cancelError;
+  }
+}
+
 function awaitRequestWithSignal(request, signal) {
   if (signal?.aborted) {
     if (request && typeof request.then === 'function') Promise.resolve(request).catch(() => {});
-    try { request?.cancel?.(); } catch { /* best effort */ }
+    cancelRequestBestEffort(request);
     return Promise.reject(stringAbortError(signal));
   }
   if (!request || typeof request.then !== 'function') return Promise.resolve(request);
@@ -371,7 +381,7 @@ function awaitRequestWithSignal(request, signal) {
       fn(value);
     };
     const onAbort = () => {
-      try { request.cancel?.(); } catch { /* best effort */ }
+      cancelRequestBestEffort(request);
       finish(reject, stringAbortError(signal));
     };
     if (signal?.aborted) { onAbort(); return; }

@@ -37,8 +37,8 @@ test('A05-16: RemoteProtocolClient.close() cleans up pending requests if unsubsc
   assert.equal(client.pending.size, 0);
 });
 
-// A05-21: ChangeLog.applyOperation rolls back state/operations/pending when #drainPending rejects
-test('A05-21: ChangeLog.applyOperation rolls back atomically on drainPending rejection', () => {
+// #5467: ChangeLog.applyOperation keeps triggering parent applied and removes rejected pending child
+test('#5467: ChangeLog.applyOperation keeps triggering parent applied when drainPending rejects child', () => {
   const log = new ChangeLog({ projectIdentity: 'proj-1', binaryIdentity: 'bin-1' });
   const parent = createProjectOperation({
     operationId: 'op-parent',

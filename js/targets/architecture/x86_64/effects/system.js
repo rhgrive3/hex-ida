@@ -1311,7 +1311,8 @@ const CONTROL_TRANSFER_SYSTEM_SPECS = Object.freeze({
     faults: (f) => [invalidOpcodeFault(f, { rule: 'not in SMM' })],
   }),
   xbegin: Object.freeze({
-    controlKind: 'fallthrough',
+    controlKind: 'conditional-branch',
+    condition: Object.freeze({ kind: 'x86-rtm-transaction-aborted' }),
     targetSource: 'x86-rtm-abort-fallback-rel32',
     reads: ['sys:x86.RTM-state', EXECUTION_ENV],
     writes: ['rax', 'sys:x86.RTM-state', EXECUTION_ENV],
@@ -1429,7 +1430,9 @@ function liftControlTransferExtendedSystem(ctx, family, spec) {
   const target = Object.freeze({ kind: 'x86-system-target', source: spec.targetSource });
   const controlEffect = spec.controlKind === 'fallthrough'
     ? { kind: 'fallthrough' }
-    : { kind: spec.controlKind, target };
+    : spec.controlKind === 'conditional-branch'
+      ? { kind: 'conditional-branch', condition: spec.condition, target, fallthrough: Object.freeze({ kind: 'next-instruction' }) }
+      : { kind: spec.controlKind, target };
   const updatesRflags = writes.has('rflags');
   const outputWidths = [
     ...destOperands.map((d) => Number(d.widthBits || d.register?.viewBits || 64)),
