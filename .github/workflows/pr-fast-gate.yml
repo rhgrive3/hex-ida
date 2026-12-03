@@ -13,6 +13,7 @@ on:
 permissions:
   contents: read
   checks: read
+  actions: read
 
 concurrency:
   group: pr-fast-gate-${{ github.event.pull_request.number || github.ref }}
@@ -58,6 +59,13 @@ jobs:
           node tests/ci/final-head-admission-auto-reviewer-identity-6570.test.mjs
           node tests/ci/final-head-admission-default-base-selection.test.mjs
 
+      - name: Restore G-EVIDENCE run cache
+        uses: actions/cache@v6
+        with:
+          path: .cache/ledger-evidence-cache.json
+          key: ledger-evidence-${{ hashFiles('docs/ledger/phases.json') }}
+          restore-keys: ledger-evidence-
+
       - name: WO-2 quality gates (G-REGISTERED, G-STRENGTH, G-ORDER, G-EVIDENCE, G-SILENT)
         env:
           PR_TITLE: ${{ github.event.pull_request.title || '' }}
@@ -70,12 +78,60 @@ jobs:
           node tools/validation/generated-output-policy.mjs --check-pr --base "${{ github.event.pull_request.base.sha || '' }}"
           node --test tests/validation/runtime-size-gate.test.mjs
           node tools/validation/assert-strength.mjs
-          node tools/validation/phase-order.mjs
+          node tools/validation/phase-order.mjs --base "${{ github.event.pull_request.base.sha || '' }}"
           if [ "${{ github.event_name }}" = "pull_request" ]; then node tools/validation/red-main-freeze.mjs; fi
           node tools/validation/prove-wo2-gates-fail-closed.mjs
-          node tools/validation/ledger-evidence.mjs --offline
+          if [ -n "${GH_TOKEN:-}" ]; then
+            node tools/validation/ledger-evidence.mjs
+          else
+            echo "::warning title=G-EVIDENCE OFFLINE::GH_TOKEN is empty; run IDs in docs/ledger/phases.json are NOT verified against the GitHub API (offline schema check only)."
+            echo "############################################################"
+            echo "## WARNING: G-EVIDENCE running --offline (GH_TOKEN is empty)"
+            echo "## run_id / head_sha / conclusion are NOT verified online."
+            echo "############################################################"
+            node tools/validation/ledger-evidence.mjs --offline
+          fi
           node tools/validation/silent-catch-owners.mjs
           node tools/validation/golden-rebaseline-gate.mjs --base "${{ github.event.pull_request.base.sha || '' }}"
           node tools/validation/js-decompiler-freeze.mjs
           if [ -f docs/generated/facts.json ]; then node tools/docs/gen-facts.mjs --check; fi
           node --test tests/validation/wo2-gates.test.mjs tests/validation/gen-facts.test.mjs tests/validation/wo1-quality-gates.test.mjs
+
+  # Test registry: G-REGISTERED makes every test appear in tests/registry/*.json;
+  # this job makes the pr-fast lane actually run (4,555 entries, ~11 min on one
+  # 4-vCPU runner, so it is split into shards to stay inside 15 minutes).
+  # known-failing entries are reported but do not fail the job until their
+  # `expires` date has passed; then they fail it.
+  registry-pr-fast:
+    name: registry pr-fast (${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Assert exact target SHA
+        env:
+          TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Run registry lane pr-fast (shard ${{ matrix.shard }})
+        run: node tools/validation/run-registry.mjs --lane pr-fast --shard ${{ matrix.shard }}/${{ strategy.job-total }} --json-out .cache/registry/pr-fast-${{ matrix.shard }}.json
+      - name: Upload registry summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: registry-pr-fast-${{ matrix.shard }}
+          path: .cache/registry/pr-fast-${{ matrix.shard }}.json
+          if-no-files-found: warn
+          retention-days: 14
