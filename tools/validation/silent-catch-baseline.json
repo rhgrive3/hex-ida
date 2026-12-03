@@ -1,8 +1,8 @@
 {
   "version": 1,
   "targetDir": "js",
-  "totalSilentCatches": 710,
-  "totalFilesWithSilentCatches": 233,
+  "totalSilentCatches": 711,
+  "totalFilesWithSilentCatches": 234,
   "files": {
     "js/agent/runtime.js": 2,
     "js/agent/tools-core.js": 2,
@@ -216,6 +216,7 @@
     "js/ui/v6-workbench-bridge.js": 15,
     "js/ui/view-sync.js": 1,
     "js/userscript/chatgpt-iframe-host.js": 1,
+    "js/userscript/chatgpt-sandbox-host.js": 1,
     "js/userscript/decompress.js": 3,
     "js/userscript/dev/bootstrap-host.js": 2,
     "js/userscript/dev/parent-rpc.js": 1,

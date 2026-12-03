@@ -186,7 +186,7 @@ export function createChatGPTSandboxHost(options = {}) {
       setStatus(status, '', true);
       iframe.style.visibility = 'visible';
       if (wantedVisible) show(); else hide();
-      try { onReady(Object.freeze({ generation: currentGeneration, nonce, sandboxToken: token, childBootstrap })); } catch { recordFallback('chatgpt-sandbox-host:catch_L188'); }
+      try { onReady(Object.freeze({ generation: currentGeneration, nonce, sandboxToken: token, childBootstrap })); } catch {}
     } catch (error) {
       if (!isCurrent(currentGeneration) || isAbortError(error)) return;
       fail(currentGeneration, stageFor(error), error);
