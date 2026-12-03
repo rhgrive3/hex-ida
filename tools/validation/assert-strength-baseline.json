@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "totalAssertions": 117193,
+  "totalAssertions": 117208,
   "totalWeakenings": 4,
   "files": {
     "cpp/tests/test_arm64_abi_classifier_native.cpp": {
@@ -17636,7 +17636,7 @@
       "weakenings": 0
     },
     "tests/pinpoint-generic-ranking-hygiene.test.mjs": {
-      "assertions": 80,
+      "assertions": 81,
       "weakenings": 0
     },
     "tests/pinpoint-jev-eligibility.mjs": {
@@ -19953,6 +19953,10 @@
     },
     "tests/validation/runtime-size-gate.test.mjs": {
       "assertions": 8,
+      "weakenings": 0
+    },
+    "tests/validation/wo1-quality-gates.test.mjs": {
+      "assertions": 14,
       "weakenings": 0
     },
     "tests/validation/wo2-gates.test.mjs": {
