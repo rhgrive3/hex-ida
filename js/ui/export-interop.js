@@ -1163,6 +1163,7 @@ export const EXPORT_FORMATS = Object.freeze([
   'dwarf-json',
   'hexdb-delta-v2',
   'binexport2',
+  'frida-script',
   'html-report',
 ]);
 
@@ -1174,6 +1175,7 @@ const FORMAT_DOWNLOAD_META = Object.freeze({
   'dwarf-json': Object.freeze({ ext: '.dwarf.json', mime: 'application/json;charset=utf-8', binary: false }),
   'hexdb-delta-v2': Object.freeze({ ext: '.hexdelta.json', mime: 'application/json;charset=utf-8', binary: false }),
   binexport2: Object.freeze({ ext: '.BinExport', mime: 'application/octet-stream', binary: true }),
+  'frida-script': Object.freeze({ ext: '.frida.js', mime: 'text/javascript;charset=utf-8', binary: false }),
   'html-report': Object.freeze({ ext: '-report.html', mime: 'text/html;charset=utf-8', binary: false }),
 });
 
@@ -1236,6 +1238,11 @@ export function createExportInteropController(options = {}) {
       if (fmt === 'dwarf-json') return { text: JSON.stringify(exportDwarfSummaryJson(model), null, 2), error: null };
       if (fmt === 'hexdb-delta-v2') return { text: exportHexDbDeltaBundle(deltaState).json, error: null };
       if (fmt === 'binexport2') return { text: exportBinExport2(model).base64, error: null };
+      if (fmt === 'frida-script') {
+        const fns = Array.isArray(model?.functions) ? model.functions : [];
+        const targetFn = model?.selectedFunction || model?.currentFunction || fns[0] || {};
+        return { text: exportFridaSnippet(targetFn, model), error: null };
+      }
       if (fmt === 'html-report') return { text: exportHtmlReport(model).html, error: null };
       return { text: '', error: null };
     } catch (err) {
@@ -1398,6 +1405,7 @@ export function renderExportInteropModal(controller, options = {}) {
     'dwarf-json': pick('DWARF 要約 JSON', 'DWARF Summary JSON'),
     'hexdb-delta-v2': 'HEX-DB Delta v2',
     binexport2: 'BinExport v2 (.BinExport)',
+    'frida-script': pick('Frida フック (.js)', 'Frida Hook (.js)'),
     'html-report': pick('HTML 調査レポート (.html)', 'HTML Report (.html)'),
   };
   for (const fmt of EXPORT_FORMATS) {

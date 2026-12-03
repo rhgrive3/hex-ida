@@ -86,13 +86,43 @@ export function isWasmBulkMemorySupported() {
   }
 }
 
+let degradedNotified = false;
+
+function notifyHexEngineDegraded(errorOrStatus = null, opts = null) {
+  recordFallback('hex_engine_init:compile_failed');
+  const status = getHexEngineStatus();
+  const detail = {
+    failed: true,
+    error: status?.error || (errorOrStatus instanceof Error ? errorOrStatus.message : errorOrStatus?.error || null),
+    source: status?.source || null,
+  };
+  if (typeof opts?.onDegraded === 'function') {
+    try { opts.onDegraded(detail); } catch (err) { recordFallback('hex_engine_init:onDegraded_error'); if (typeof console !== 'undefined') console.warn(err); }
+  }
+  if (!degradedNotified) {
+    degradedNotified = true;
+    if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      try {
+        document.dispatchEvent(new CustomEvent('hex:wasm-degraded', { detail }));
+      } catch (err) { recordFallback('hex_engine_init:dispatch_error'); if (typeof console !== 'undefined') console.warn(err); }
+    }
+  }
+}
+
 export async function initHexEngineWasmAsync(opts = null) {
   if (!wasmModuleApi || typeof wasmModuleApi.initHexEngineWasmAsync !== 'function') {
+    notifyHexEngineDegraded({ error: 'hex-engine-wasm-unavailable' }, opts);
     return null;
   }
   try {
-    return (await wasmModuleApi.initHexEngineWasmAsync(opts)) || null;
-  } catch {
+    const exports = (await wasmModuleApi.initHexEngineWasmAsync(opts)) || null;
+    if (!exports) {
+      const status = getHexEngineStatus();
+      if (status?.failed) notifyHexEngineDegraded(status, opts);
+    }
+    return exports;
+  } catch (error) {
+    notifyHexEngineDegraded(error, opts);
     return null;
   }
 }
@@ -121,6 +151,7 @@ export function getHexEngineStatus() {
 
 export function resetHexEngineForTest() {
   activeProgramScanGeneration = 0;
+  degradedNotified = false;
   if (wasmModuleApi && typeof wasmModuleApi.resetHexEngineForTest === 'function') {
     wasmModuleApi.resetHexEngineForTest();
   }

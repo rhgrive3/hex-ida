@@ -8,7 +8,7 @@
 import { regionContainingAddress } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { scanBinaryRegionsCrypto } from './analysis/crypto-entropy.js';
-import { initHexEngineWasmAsync } from './core/hex-engine-bridge.js';
+import { initHexEngineWasmAsync, getHexEngineStatus } from './core/hex-engine-bridge.js';
 void initHexEngineWasmAsync();
 import { Backend } from './backend.js';
 import { CodeViewer } from './viewer.js';
@@ -434,6 +434,7 @@ export class App {
     this.workspace = new ProductWorkspace(this);
     this.workspace.setIdb?.(this.notesIdb);
     this.workspace.onAutosaveError = (err) => this._reportSaveError(err);
+    this.workspace.onRestoreError = (err) => this._reportRestoreError(err);
     this.workspace.onAutosaveSuccess = () => this._clearSaveError();
     if (this.workspace && typeof this.workspace.autosave === 'function' && !this.workspace.autosave.__deltaWrapped) {
       const origAutosave = this.workspace.autosave.bind(this.workspace);
@@ -600,6 +601,10 @@ export class App {
 
   bind() {
     const listenerOpts = this._lifecycleController?.signal ? { signal: this._lifecycleController.signal } : undefined;
+    if (getHexEngineStatus()?.failed) this._notifyWasmDegraded();
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('hex:wasm-degraded', () => this._notifyWasmDegraded(), listenerOpts);
+    }
     const pick2 = () => this.dom.fileInput.click();
     this.dom.open.addEventListener('click', pick2, listenerOpts);
     if (this.dom.open2) this.dom.open2.addEventListener('click', pick2, listenerOpts);
@@ -901,6 +906,30 @@ export class App {
       this._lastSaveErrorToastAt = now;
       toast(msg);
     }
+  }
+
+  _reportRestoreError(error) {
+    if (!error) return;
+    if (error.name === 'AbortError' || error.code === 'ABORT_ERR' || error.stale || error.name === 'StaleRequestError' || error.code === 'HEX_WORKSPACE_STALE') {
+      return;
+    }
+    const msg = formatProjectError(error, lang());
+    this.store?.set?.({ restoreError: msg || null });
+    const now = Date.now();
+    if (!this._lastRestoreErrorToastAt || now - this._lastRestoreErrorToastAt >= 10000) {
+      this._lastRestoreErrorToastAt = now;
+      toast(msg);
+    }
+  }
+
+  _notifyWasmDegraded() {
+    if (this._wasmDegradedNotified) return;
+    this._wasmDegradedNotified = true;
+    this.store?.set?.({ engineDegraded: true });
+    toast(pick(
+      'WASM 高速エンジンの初期化に失敗したため、JS 互換モードで動作します',
+      'WASM engine failed to initialize; running in JS compatibility mode',
+    ));
   }
 
   _clearSaveError() {
@@ -1452,7 +1481,11 @@ export class App {
       const hasSwift = allRegions.some((r) => /^__swift5_/.test(r.section || ''));
       if (hasSwift && this.symbols?.funcs?.length > 0 && !this.swiftModel) {
         try {
-          await this.ensureSwift({ bytes: fileBytes });
+          try {
+            await this.ensureSwift({ bytes: fileBytes });
+          } catch (err) {
+            if (!err?.stale && err?.name !== 'StaleRequestError' && err?.name !== 'AbortError') throw err;
+          }
           this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
         } catch { /* best effort */ }
       }
@@ -3224,7 +3257,8 @@ export class App {
     if (!deltaKey) return false;
     try {
       return await this.deltaSession.save(deltaKey, this._captureDeltaRecord());
-    } catch {
+    } catch (error) {
+      this._reportSaveError(error);
       return false;
     }
   }
@@ -3254,7 +3288,8 @@ export class App {
         try { this.onDeltaRestored(restoreInfo); } catch { /* observer isolation */ }
       }
       return restoreInfo;
-    } catch {
+    } catch (error) {
+      this._reportRestoreError(error);
       return null;
     } finally {
       if (epoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) {
@@ -3465,9 +3500,9 @@ export class App {
       if (openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
       if (!sampleOpen && !ephemeralMode) void this.analysisResume.updateLastFileMeta({ binaryId, sliceIndex }).catch(() => {});
       let restored = false;
-      try { restored = await this.restoreAnalysisSession(binaryId, sliceIndex, openEpoch); } catch { /* non-fatal */ }
+      try { restored = await this.restoreAnalysisSession(binaryId, sliceIndex, openEpoch); } catch (error) { this._reportRestoreError(error); }
       if (!sampleOpen) {
-        try { await this.restoreDeltaSession(openEpoch, sliceIndex); } catch { /* non-fatal */ }
+        try { await this.restoreDeltaSession(openEpoch, sliceIndex); } catch (error) { this._reportRestoreError(error); }
       }
       if (openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
       this._startV6AutoAnalysis(openEpoch, sliceIndex);

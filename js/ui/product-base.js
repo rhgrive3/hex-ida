@@ -3651,6 +3651,14 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     }, 500);
 
     try {
+      const currentArch = String(app.store?.get?.('architecture') || app.store?.get?.('capability')?.architecture || '').toLowerCase();
+      if (currentArch && currentArch !== 'arm64' && currentArch !== 'aarch64') {
+        content.replaceChildren(emptyState(
+          text('このアーキテクチャの疑似Cは未対応です', 'Pseudocode is unavailable for this architecture'),
+          text('疑似Cへの変換は、いまは ARM64 だけに対応しています。ほかの CPU の命令を ARM64 として読み違えないよう、表示を止めています。', 'The Semantic Decompiler currently targets ARM64; Hex will not reinterpret another CPU as ARM64.'),
+        ));
+        return;
+      }
       if (app.store?.get?.('symbolsReady') === false && app.analysisBaseSymbolsReady) {
         if (localSignal.aborted) return;
         const waitingLabel = text('シンボル復元を待機しています…', 'Waiting for symbol recovery…');
@@ -3849,7 +3857,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       pendingFallbackSignal = localSignal;
       renderPseudocode(res);
     } catch (err) {
-      if (cancelledByUser || localSignal.aborted || routeSignal.aborted) return;
+      if (cancelledByUser || localSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
       if (reasonText(err?.message)) {
         renderUnavailablePseudocode(err.message);
         return;
@@ -4056,7 +4064,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           return;
         }
       } catch (err) {
-        if (tabSignal.aborted || routeSignal.aborted) return;
+        if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
         throw err;
       }
     }
@@ -4173,7 +4181,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       shell.append(listsGrid);
       content.replaceChildren(shell);
     } catch (err) {
-      if (tabSignal.aborted || routeSignal.aborted) return;
+      if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
       throw err;
     }
   };
@@ -4296,7 +4304,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         content.replaceChildren(note.root, stack);
         return;
       } catch (err) {
-        if (tabSignal.aborted || routeSignal.aborted) return;
+        if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
         throw err;
       }
     }
@@ -5375,6 +5383,8 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       case 'patch': requireFile(app, () => showPatches(app)); return true;
       case 'export': requireFile(app, () => exportProjectFromProduct(app)); return true;
       case 'import': requireFile(app, () => importProjectFromProduct(app)); return true;
+      case 'interop': requireFile(app, () => app.v6?.openExportInteropModal?.()); return true;
+      case 'type': requireFile(app, () => app.v6?.openTypeEditPopover?.({ va: currentFunctionAddr(app) ?? currentAddress(app) })); return true;
       case 'diff': router.navigate('/diff'); return true;
       case 'pseudocode': requireFile(app, () => {
         const target = currentFunctionAddr(app);
@@ -6157,6 +6167,10 @@ export function installProductUI(app) {
       { label: text('レポートを書き出す (Markdown)', 'Export report (Markdown)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'md')) },
       { label: text('プロジェクトを書き出す (.hexproj)', 'Export project (.hexproj)'), action: () => requireFile(app, () => exportProjectFromProduct(app)) },
       { label: text('プロジェクトを読み込む', 'Import project'), action: () => requireFile(app, () => importProjectFromProduct(app)) },
+      ...(app.v6 ? [
+        { label: text('相互運用データの書き出し・読み込み (Interop)', 'Export / Import Interop'), action: () => requireFile(app, () => app.v6.openExportInteropModal()) },
+        { label: text('型・署名を編集 (Edit Type)', 'Edit Type'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: currentFunctionAddr(app) ?? currentAddress(app) })) },
+      ] : []),
       '-',
       { label: text('設定', 'Settings'), action: () => router.navigate('/settings') },
       { label: text('学ぶ', 'Learn'), action: () => router.navigate('/learn') },

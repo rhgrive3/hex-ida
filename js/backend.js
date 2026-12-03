@@ -338,7 +338,7 @@ export class Backend {
         worker.onmessage = null;
         worker.onerror = null;
         worker.onmessageerror = null;
-        try { worker.terminate(); } catch {}
+        if (typeof worker.terminate === 'function') worker.terminate();
         this._legacyWorker = null;
         const error = workerFailureError('legacy', event, 'The analysis worker failed.');
         this._rejectWorkerPending('legacy', error);
@@ -409,6 +409,17 @@ export class Backend {
     return this._artifactOrchestrator;
   }
 
+  _disposeWorker(workerName) {
+    const worker = workerName === 'legacy' ? this._legacyWorker : workerName === 'platform' ? this._platformWorker : null;
+    if (!worker) return;
+    worker.onmessage = null;
+    worker.onerror = null;
+    worker.onmessageerror = null;
+    try { worker.terminate(); } catch {}
+    if (workerName === 'legacy') this._legacyWorker = null;
+    else if (workerName === 'platform') this._platformWorker = null;
+  }
+
   _rejectWorkerPending(workerName, error) {
     const matched = [];
     for (const [id, pending] of this.pending) {
@@ -434,6 +445,7 @@ export class Backend {
       return;
     }
     if (message.t === 'fatal') {
+      this._disposeWorker(workerName);
       const error = workerFailureError(workerName, { message: message.error }, 'The analysis worker failed.');
       this._rejectWorkerPending(workerName, error);
       if (this.onFatal) this.onFatal(error.message);

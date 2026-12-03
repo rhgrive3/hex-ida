@@ -1792,8 +1792,9 @@ export class V6Workbench {
   openManualRecoveryPopover(target = {}, options = {}) {
     this.closeActivePopover();
     const tab = typeof target === 'string' ? target : (target?.tab || 'segment');
+    const targetVa = typeof target === 'object' && target ? (normalizeVaHex(target.va ?? target.address) || null) : null;
     this.manualRecoveryController.open(tab);
-    return this._mountPopover('manual-recovery', renderManualRecoveryPopover, this.manualRecoveryController, options);
+    return this._mountPopover('manual-recovery', renderManualRecoveryPopover, this.manualRecoveryController, { ...options, targetVa });
   }
 
   _computeSliceSteps(vaHex, direction = 'backward', rootTarget = null) {
@@ -1861,6 +1862,11 @@ export class V6Workbench {
       format: options.format || 'c-header',
       model: {
         functions: state.functions,
+        selectedFunction: state.selectedFunction,
+        binaryName: state.binaryName,
+        binarySha256: state.binarySha256,
+        arch: state.arch,
+        imageBase: state.imageBase,
         structs: state.structs,
         globals: state.globals,
         fileInfo: state.fileInfo,
@@ -1981,10 +1987,20 @@ export class V6Workbench {
   _buildInteropState() {
     const notes = this.app?.notes;
     const functions = [];
+    const functionsByVa = new Map();
     if (notes?.names instanceof Map) {
       for (const [va, name] of notes.names.entries()) {
         const vaHex = normalizeVaHex(va);
-        if (vaHex) functions.push({ va: vaHex, name: String(name), sig: notes.types?.get?.(va) ?? notes.types?.get?.(vaHex) ?? '' });
+        if (!vaHex) continue;
+        const vaBig = toBigIntVa(vaHex);
+        const entry = {
+          va: vaHex,
+          name: String(name),
+          sig: String(notes.types?.get?.(va) ?? notes.types?.get?.(vaHex) ?? notes.types?.get?.(vaBig) ?? ''),
+          comment: String(notes.comments?.get?.(va) ?? notes.comments?.get?.(vaHex) ?? notes.comments?.get?.(vaBig) ?? ''),
+        };
+        functionsByVa.set(vaHex, entry);
+        functions.push(entry);
       }
     }
 
@@ -2042,7 +2058,7 @@ export class V6Workbench {
     if (Array.isArray(this.app?.symbols?.funcs)) rawFnSources.push(...this.app.symbols.funcs);
     else if (Array.isArray(this.app?.symbols?.functions)) rawFnSources.push(...this.app.symbols.functions);
     for (const fn of rawFnSources) {
-      const rawAddr = fn?.addr ?? fn?.address ?? fn?.start ?? fn?.va;
+      const rawAddr = (typeof fn === 'bigint' || typeof fn === 'number' || typeof fn === 'string') ? fn : (fn?.addr ?? fn?.address ?? fn?.start ?? fn?.va);
       const vaHex = normalizeVaHex(rawAddr);
       if (!vaHex || seenFnAddrs.has(vaHex)) continue;
       seenFnAddrs.add(vaHex);
@@ -2213,6 +2229,26 @@ export class V6Workbench {
       ? this.app.bookmarks.list().length
       : (this.app?.bookmarks?.size ?? 0);
     const stringCount = Array.isArray(this.app?.strings) ? this.app.strings.length : 0;
+    for (const fn of analysisFunctions) {
+      const vaHex = normalizeVaHex(fn?.address);
+      if (!vaHex || functionsByVa.has(vaHex)) continue;
+      const vaBig = toBigIntVa(vaHex);
+      const entry = {
+        va: vaHex,
+        name: String(fn?.name ?? `sub_${vaHex.slice(2)}`),
+        sig: String((vaBig != null ? notes?.types?.get?.(vaBig) : null) ?? notes?.types?.get?.(vaHex) ?? ''),
+        comment: String((vaBig != null ? notes?.comments?.get?.(vaBig) : null) ?? notes?.comments?.get?.(vaHex) ?? ''),
+      };
+      functionsByVa.set(vaHex, entry);
+      functions.push(entry);
+    }
+    const rawCurrentAddr = this.app?.store?.get?.('currentAddress');
+    const currentVaHex = normalizeVaHex(rawCurrentAddr);
+    const selectedFunction = (currentVaHex && functionsByVa.get(currentVaHex)) || functions[0] || null;
+    const regions = this.app?.store?.get?.('regions') || [];
+    const codeRegion = typeof this.app?.codeRegion === 'function' ? this.app.codeRegion() : null;
+    const imageBase = normalizeVaHex(storeFileInfo?.imageBase ?? codeRegion?.vmAddr ?? regions[0]?.vmAddr ?? '0x0') || '0x0';
+
     const counts = getCanonicalCounts(this.app);
     const callGraphCount = counts.functions.callGraph ?? (analysisFunctions.length || functions.length);
     const summary = {
@@ -2229,6 +2265,11 @@ export class V6Workbench {
 
     return {
       functions,
+      selectedFunction,
+      binaryName: fileInfo.name,
+      binarySha256: resolvedSha256 || '',
+      arch: arch ? String(arch) : 'arm64',
+      imageBase,
       structs: Array.isArray(notes?.structs) ? notes.structs.slice() : [],
       globals: this.globalTypeMap.list ? this.globalTypeMap.list() : [],
       delta: this.exportV2DeltaFields(),

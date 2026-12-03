@@ -713,6 +713,41 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   const errorBanner = el('div', 'hex-recovery-error', '');
   errorBanner.setAttribute('data-role', 'error-banner');
 
+  const segmentForm = el('form', 'hex-recovery-segment-form');
+  segmentForm.setAttribute('data-role', 'segment-form');
+  const startVaInput = el('input', 'hex-recovery-input');
+  startVaInput.type = 'text';
+  startVaInput.placeholder = '0x100000000';
+  startVaInput.value = options.targetVa ? String(options.targetVa) : '';
+  startVaInput.setAttribute('aria-label', pick('開始アドレス (VA)', 'Start VA'));
+  const byteLenInput = el('input', 'hex-recovery-input');
+  byteLenInput.type = 'number';
+  byteLenInput.min = '1';
+  byteLenInput.value = '4';
+  byteLenInput.setAttribute('aria-label', pick('バイト長', 'Byte length'));
+  const kindSelect = el('select', 'hex-recovery-select');
+  kindSelect.setAttribute('aria-label', pick('種別', 'Kind'));
+  MANUAL_SEG_LABELS.forEach((labelText, idx) => {
+    const opt = el('option', null, labelText);
+    opt.value = String(idx);
+    if (idx === MANUAL_SEG_KINDS.CODE) opt.selected = true;
+    kindSelect.appendChild(opt);
+  });
+  const addSegBtn = el('button', 'hex-recovery-add', pick('追加', 'Add'));
+  addSegBtn.type = 'submit';
+  segmentForm.appendChild(startVaInput);
+  segmentForm.appendChild(byteLenInput);
+  segmentForm.appendChild(kindSelect);
+  segmentForm.appendChild(addSegBtn);
+  segmentForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    controller.addManualSegment({
+      startVa: startVaInput.value.trim(),
+      byteLen: Number(byteLenInput.value),
+      kind: Number(kindSelect.value),
+    });
+  }, { signal });
+
   const listEl = el('ul', 'hex-recovery-entry-list');
   listEl.setAttribute('data-role', 'entry-list');
 
@@ -729,6 +764,7 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   root.appendChild(header);
   root.appendChild(tabBar);
   root.appendChild(errorBanner);
+  root.appendChild(segmentForm);
   root.appendChild(listEl);
   root.appendChild(footer);
 
@@ -746,6 +782,7 @@ export function renderManualRecoveryPopover(controller, options = {}) {
     undoBtn.disabled = !snap.canUndo;
     redoBtn.disabled = !snap.canRedo;
 
+    segmentForm.hidden = snap.activeTab !== 'segment';
     clearChildren(listEl);
     let items = [];
     if (snap.activeTab === 'segment') {
@@ -760,8 +797,15 @@ export function renderManualRecoveryPopover(controller, options = {}) {
       items = snap.shiftedPtrs.map((p) => `${p.funcVa}: ${p.pathA} | C11: ${p.pathB}`);
     }
 
-    for (const line of items) {
-      listEl.appendChild(el('li', 'hex-recovery-entry', line));
+    if (items.length === 0) {
+      const emptyMsg = snap.activeTab === 'segment'
+        ? pick('手動セグメントの上書きはまだありません。上のフォームから追加できます。', 'No manual segment overrides yet. Add one using the form above.')
+        : pick('このタブの対話的編集は未実装です（インポート済みの上書きのみ表示します）。', 'Interactive editing for this tab is not yet available (only imported overrides are shown).');
+      listEl.appendChild(el('li', 'hex-recovery-empty', emptyMsg));
+    } else {
+      for (const line of items) {
+        listEl.appendChild(el('li', 'hex-recovery-entry', line));
+      }
     }
     if (wasOpen && !snap.open) {
       wasOpen = false;
