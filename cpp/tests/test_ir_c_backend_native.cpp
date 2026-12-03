@@ -1057,7 +1057,7 @@ static void test_coerce_cmp_u32_width_and_signed_const_and_ptr() {
           std::strstr(res.printed.text, "(int32_t)2147483648") != nullptr);
   }
 
-  // (c) Pointer operand in 32-bit comparison must not be narrowed with (int32_t) / (uint32_t)
+  // (c) W-register comparisons of inferred pointers use the low 32 address bits.
   {
     MiniIrBuilder b;
     BlockTerm terms[3];
@@ -1118,8 +1118,55 @@ static void test_coerce_cmp_u32_width_and_signed_const_and_ptr() {
 
     const IrCBackendResult res = run_ir_c_backend(arena, in, {});
     CHECK(res.ok);
-    CHECK(std::strstr(res.printed.text, "(int32_t)a1") == nullptr);
-    CHECK(std::strstr(res.printed.text, "(int32_t)a2") == nullptr);
+    CHECK(std::strstr(res.printed.text, "(int32_t)(uint64_t)a1") != nullptr);
+    CHECK(std::strstr(res.printed.text, "(int32_t)(uint64_t)a2") != nullptr);
+    CHECK(!res.validate_failed());
+  }
+}
+
+// A W-register comparison can have X-register SSA operands. Equality and
+// CBZ must compare their low words rather than the recovered full registers.
+static void test_word_equality_and_cbz_truncate_x_inputs() {
+  for (uint32_t kind = 0u; kind < 2u; ++kind) {
+    MiniIrBuilder b;
+    BlockTerm terms[3]{};
+    uint64_t addrs[3] = {0x9100ULL, 0x9110ULL, 0x9120ULL};
+    for (auto& t : terms) {
+      t.val = kNoVal;
+      t.succ_true = -1;
+      t.succ_false = -1;
+    }
+    const uint32_t p0 = b.param(reg_slot_gp(0u), 64u, addrs[0]);
+    const uint32_t p1 = b.param(reg_slot_gp(1u), 64u, addrs[0] + 4u);
+    terms[0].op = kind == 0u ? TERM_COND_FLAG : TERM_COND_ZERO;
+    terms[0].width = 32u;
+    terms[0].cond = 0u;
+    terms[0].val = kind == 0u ? b.add(OP_FLAG_SUB, 32u, p0, p1) : p0;
+    terms[0].succ_true = 1;
+    terms[0].succ_false = 2;
+    terms[0].pc = addrs[0] + 8u;
+    for (uint32_t i = 1u; i < 3u; ++i) {
+      b.cur_block = i;
+      terms[i].op = TERM_RET;
+      terms[i].val = b.konst(i == 1u ? 1ULL : 0ULL, 64u, addrs[i]);
+      terms[i].pc = addrs[i];
+    }
+    uint32_t ic = b.count;
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    IrCBackendInput in{};
+    in.insts = b.insts;
+    in.io_inst_count = &ic;
+    in.inst_cap = 128u;
+    in.block_terms = terms;
+    in.block_count = 3u;
+    in.block_addrs = addrs;
+    const IrCBackendResult res = run_ir_c_backend(arena, in, {});
+    CHECK(res.ok);
+    CHECK(!res.validate_failed());
+    CHECK(std::strstr(res.printed.text, "(uint32_t)a1") != nullptr);
+    if (kind == 0u) CHECK(std::strstr(res.printed.text, "(uint32_t)a2") != nullptr);
   }
 }
 
@@ -1349,6 +1396,7 @@ int main() {
   test_fcmp_float_no_int_cast();
   test_coerce_cmp_u32_width_and_signed_const_and_ptr();
   test_cmp_tst_add_sub_lt_zero_signed_cast();
+  test_word_equality_and_cbz_truncate_x_inputs();
   test_swift_self_non_struct_and_struct_ptr_field();
   test_self_recursion_c_ident_validation();
 
