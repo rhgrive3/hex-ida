@@ -10,6 +10,7 @@
  *   only per-row depth indentation and show/hide are set inline.
  */
 
+import { recordFallback } from '../../core/wasm-telemetry.js';
 import { Sheet, el, button, noteBox } from '../../ui.js';
 import { addrText } from '../../format.js';
 import { pick } from '../../i18n.js';
@@ -379,7 +380,7 @@ function navigateToAddress(app, sheet, addr) {
   // on raw assembly.
   const router = typeof window !== 'undefined' ? window.__hexUi?.router : null;
   if (router && typeof router.navigate === 'function') {
-    try { app?.goToAddress?.(addr, { announce: true }); } catch { /* cursor sync only */ }
+    try { app?.goToAddress?.(addr, { announce: true }); } catch { recordFallback('class-tree:catch_L382'); }
     let addrStr;
     try { addrStr = BigInt(addr).toString(); } catch { addrStr = String(addr); }
     const last = app?.uiResume?.lastFunctionTab;

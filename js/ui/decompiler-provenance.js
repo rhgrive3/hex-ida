@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { validateRenderProvenance, renderRecordWitnesses } from '../decompiler/phase8/render-provenance.js';
 import { addrHex, parseAddress } from '../format.js';
 import { decompiledText } from '../decompile.js';
@@ -712,7 +713,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     status.textContent = `${outcome.entities.length} ` + text('行が対応しています。', 'matching lines.');
     const addresses = [...new Set(outcome.entities.flatMap(entity => entity.origins.addresses).map(String))];
     currentSelectedAddr = addresses.length ? safeBigInt(addresses[0]) : null;
-    if (currentSelectedAddr != null) { try { options.onSelectAddress?.(currentSelectedAddr); } catch { /* observer only */ } }
+    if (currentSelectedAddr != null) { try { options.onSelectAddress?.(currentSelectedAddr); } catch { recordFallback('decompiler-provenance:catch_L715'); } }
     setToolbarAddresses(addresses, async (value) => {
       const serial = ++action;
       const addrBig = safeBigInt(value);
@@ -783,7 +784,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     if (!line || idx < sourcePrelude || line.kind === 'sig' || line.kind === 'decl' || line.kind === 'blank') return [];
     const raw = line?.source?.addresses?.length ? line.source.addresses : (line?.addr != null ? [line.addr] : []);
     const out = [];
-    for (const value of raw) { try { out.push(BigInt(value)); } catch { /* skip */ } }
+    for (const value of raw) { try { out.push(BigInt(value)); } catch { recordFallback('decompiler-provenance:catch_L786'); } }
     return out;
   };
   const sourceMap = !navigation.available && Array.isArray(sourceLines) && sourceLines.some((_line, i) => sourceAddrsOf(i).length > 0);
@@ -800,7 +801,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     }
     if (!addrs.length) return;
     currentSelectedAddr = addrs[0];
-    try { options.onSelectAddress?.(currentSelectedAddr); } catch { /* observer only */ }
+    try { options.onSelectAddress?.(currentSelectedAddr); } catch { recordFallback('decompiler-provenance:catch_L803'); }
     setToolbarAddresses(addrs, (value) => {
       if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate?.(value);
     });

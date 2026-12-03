@@ -7,7 +7,6 @@
  * MessagePort RPC API.
  */
 
-import { recordFallback } from './core/wasm-telemetry.js';
 const MAX_RPC_TOTAL = 1000;
 const MAX_RPC_CONCURRENT = 16;
 const MAX_RPC_INPUT_BYTES = 4 * 1024 * 1024;
@@ -41,7 +40,7 @@ function binaryTransportBytes(value, buffers, N) {
   } catch {
     if (!N.isView(value)) return null;
     try { backing = N.typedArrayBuffer(value); }
-    catch { try { backing = N.dataViewBuffer(value); } catch { recordFallback('sandbox:catch_L43'); } }
+    catch { try { backing = N.dataViewBuffer(value); } catch {} }
     if (backing == null) return -1;
     try { bytes = N.bufferByteLength(backing); } catch { return -1; }
   }
@@ -792,7 +791,7 @@ function sandboxOutputSize(value) {
         } catch {
           if (!ArrayBuffer.isView(x)) return null;
           try { backing = taBuffer(x); }
-          catch { try { backing = dvBuffer(x); } catch { recordFallback('sandbox:catch_L794'); } }
+          catch { try { backing = dvBuffer(x); } catch {} }
           if (backing == null) return -1;
           try { len = abByteLength(backing); } catch { return -1; }
         }
@@ -918,7 +917,7 @@ function validHttpOrigin(origin) {
     if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.origin === origin) {
       return parsed.origin;
     }
-  } catch { recordFallback('sandbox:catch_L920'); }
+  } catch { /* ignore */ }
   return '';
 }
 
@@ -982,7 +981,7 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
     let sandboxOutputWindowCount = 0;
 
     function terminate() {
-      try { channel.port1.postMessage({ t: 'terminate' }); } catch { recordFallback('sandbox:catch_L984'); }
+      try { channel.port1.postMessage({ t: 'terminate' }); } catch { /* ignore */ }
     }
 
     function onFrameReady(event) {
@@ -1019,7 +1018,7 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
       if (timer) clearTimeout(timer);
       if (abortSubscribed) {
         abortSubscribed = false;
-        try { signal.removeEventListener('abort', onAbort); } catch { recordFallback('sandbox:catch_L1021'); }
+        try { signal.removeEventListener('abort', onAbort); } catch { /* cleanup must continue */ }
       }
       window.removeEventListener('message', onFrameReady);
       window.removeEventListener('pagehide', onPageHide);
@@ -1078,7 +1077,7 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
           || sandboxOutputWindowCount > MAX_SANDBOX_OUTPUT_PER_SECOND) {
           return failBudget('出力が安全上限を超えたため停止しました。');
         }
-        try { out(...m.args); } catch { recordFallback('sandbox:catch_L1080'); }
+        try { out(...m.args); } catch { /* output must not stop the sandbox */ }
       } else if (m.t === 'budgetExceeded') {
         if (typeof m.error !== 'string' || m.error.length > 4096) return failBudget('不正なsandbox budget通知です。');
         failBudget(m.error || 'sandbox RPC budget exceeded');
