@@ -605,6 +605,8 @@ HexStatus build_arm64_ssa(
   out->base_addr = base_addr;
   out->word_count = word_count;
   out->num_slots = kNumArchSlots;
+  out->call_arg_roots = opts.call_arg_roots;
+  out->call_arg_roots_user = opts.call_arg_roots_user;
 
   // Stage 1: Decode all words into arena-allocated DecInsn array
   out->dec = arena.alloc<DecInsn>(word_count);
@@ -2935,6 +2937,23 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       if (!fn.cfg.reachable_mask[ins.block]) continue;
       if (ir_op_has_side_effect(ins.op)) {
         mark_live(i);
+      }
+    }
+    if (fn.call_arg_roots != nullptr) {
+      for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
+        const SsaCallRegSnapshot& sn = fn.call_snaps[c];
+        if (sn.call_inst >= ni) continue;
+        const IrInst& call_ins = fn.insts[sn.call_inst];
+        if (call_ins.dead) continue;
+        if (!fn.cfg.reachable_mask[call_ins.block]) continue;
+        const uint64_t target = (call_ins.op == OP_CALL) ? call_ins.imm : 0ULL;
+        const uint32_t mask = fn.call_arg_roots(fn.call_arg_roots_user, sn.call_inst, target);
+        for (uint32_t i = 0u; i <= 8u; ++i) {
+          if (mask & (1u << i)) mark_live(sn.gp[i]);
+        }
+        for (uint32_t j = 0u; j < 8u; ++j) {
+          if (mask & (1u << (16u + j))) mark_live(sn.vec[j]);
+        }
       }
     }
 
