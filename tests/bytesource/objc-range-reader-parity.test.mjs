@@ -114,3 +114,69 @@ test('WO-5 L3: resolveStrippedObjcMethodsFromReader works on >64 MiB virtual fil
   assert.ok(res.stats.packedBytes <= 4096, 'must not read 150 MiB __text');
   assert.ok(reader.stats().bytesRead <= 64 * 1024, 'must read at most 1 page (64 KiB) from 170 MiB file');
 });
+
+test('WO-5: demand paging recovers a class and method beyond a 64 MiB metadata section', async () => {
+  const size = 170 * 1024 * 1024;
+  const dataOff = 4 * 1024 * 1024;
+  const dataSize = 100 * 1024 * 1024;
+  const listOff = 128 * 1024;
+  const dataVa = 0x110000000n;
+  const textVa = 0x100004000n;
+  const classVa = dataVa + 95n * 1024n * 1024n;
+  const classOff = dataOff + Number(classVa - dataVa);
+  const roVa = classVa + 0x100n;
+  const methodVa = classVa + 0x200n;
+  const nameVa = classVa + 0x300n;
+  const selVa = classVa + 0x400n;
+  const imp = textVa + 0x100n;
+  const list = new Uint8Array(8);
+  new DataView(list.buffer).setBigUint64(0, classVa, true);
+  const data = new Uint8Array(0x500);
+  const dv = new DataView(data.buffer);
+  dv.setBigUint64(32, roVa, true);
+  dv.setBigUint64(0x100 + 24, nameVa, true);
+  dv.setBigUint64(0x100 + 32, methodVa, true);
+  dv.setUint32(0x200, 24, true);
+  dv.setUint32(0x204, 1, true);
+  dv.setBigUint64(0x208, selVa, true);
+  dv.setBigUint64(0x218, imp, true);
+  data.set(new TextEncoder().encode('LargeClass\0'), 0x300);
+  data.set(new TextEncoder().encode('performAction\0'), 0x400);
+  const chunks = [[listOff, list], [classOff, data]];
+  const reader = new RangeReader({
+    size,
+    async readRaw(off, length) {
+      const out = new Uint8Array(length);
+      for (const [start, bytes] of chunks) {
+        const lo = Math.max(start, off), hi = Math.min(start + bytes.length, off + length);
+        if (lo < hi) out.set(bytes.subarray(lo - start, hi - start), lo - off);
+      }
+      return out;
+    },
+  }, { maxCachedBytes: 128 * 1024 });
+  const sections = [
+    { name: '__text', segname: '__TEXT', addr: textVa, size: 4096n, offset: 0x4000, exec: true },
+    { name: '__objc_classlist', segname: '__DATA_CONST', addr: 0x108000000n, size: 8n, offset: listOff },
+    { name: '__data', segname: '__DATA', addr: dataVa, size: BigInt(dataSize), offset: dataOff },
+  ];
+  const opts = { sections, imageBase: 0x100000000n, textLo: textVa, textHi: textVa + 4096n };
+  const result = await resolveStrippedObjcMethodsFromReader({ ...opts, reader });
+  assert.equal(result.completeness, 'complete');
+  assert.equal(result.classes.length, 1);
+  assert.equal(result.classes[0].className, 'LargeClass');
+  assert.equal(result.methodsByIMP.get(imp)?.selector, 'performAction');
+  assert.equal(result.stats.packedBytes, 0);
+  assert.ok(result.stats.readerBytesRead <= 128 * 1024);
+  const compact = new Uint8Array(0x2000);
+  compact.set(list, 0x100);
+  compact.set(data, 0x1000);
+  const compactSections = [
+    { ...sections[0], offset: 0, size: 0x100n },
+    { ...sections[1], offset: 0x100 },
+    { ...sections[2], addr: classVa, offset: 0x1000, size: BigInt(data.length) },
+  ];
+  const full = resolveStrippedObjcMethods({ ...opts, bytes: compact, sections: compactSections });
+  assert.deepEqual(result.classes, full.classes);
+  assert.deepEqual(result.methodsByIMP, full.methodsByIMP);
+  assert.deepEqual(result.classSymbols, full.classSymbols);
+});
