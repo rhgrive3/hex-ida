@@ -8,6 +8,14 @@ const INSTALL_VERSION = 'shared-app-artifacts/v3';
 const STRING_ENTRIES = new WeakMap();
 const PROGRAM_ENTRIES = new WeakMap();
 const PROGRAM_SOURCES = new WeakMap();
+const SOURCE_OBJECT_IDS = new WeakMap();
+let nextSourceObjectId = 0;
+function sourceObjectId(value) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
+  let id = SOURCE_OBJECT_IDS.get(value);
+  if (id === undefined) { id = `source:${++nextSourceObjectId}`; SOURCE_OBJECT_IDS.set(value, id); }
+  return id;
+}
 const REF_YIELD_EVERY = 16_384;
 
 function abortError(signal, fallback = 'Analysis consumer aborted') {
@@ -169,11 +177,12 @@ function symbolsGenerationOf(app) { return app?.symbols?.gen ?? 0; }
 // backing File/worker is replaced. Keep in-flight AND completed program
 // entries scoped to the actual source, even during that transition.
 function programSourceGeneration(app) {
-  const backend = app.backend;
-  const file = storeValue(app, 'file');
-  const backendFile = backend?.file;
-  const patches = app.patches;
-  const patchVersion = patches?.version;
+  // Store weak identity tokens, not references that pin an old 170 MiB File.
+  const backend = sourceObjectId(app.backend);
+  const file = sourceObjectId(storeValue(app, 'file'));
+  const backendFile = sourceObjectId(app.backend?.file);
+  const patches = sourceObjectId(app.patches);
+  const patchVersion = app.patches?.version;
   const prev = PROGRAM_SOURCES.get(app);
   if (prev && prev.backend === backend && prev.file === file
     && prev.backendFile === backendFile && prev.patches === patches && prev.patchVersion === patchVersion) return prev.generation;

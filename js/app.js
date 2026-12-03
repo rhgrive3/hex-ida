@@ -272,11 +272,13 @@ export class App {
     // Objective-C のクラスとフィールド。x0+0x20 を self.hp と言えるようにする索引。
     this.fields = EMPTY_FIELDS;
     this.objcModel = null;
+    this.objcModelSource = null;
     this.objcRuntime = null;
     this.objcBusy = null;
     this.objcBusyEpoch = -1;
     this._lifecycleController = typeof AbortController === 'function' ? new AbortController() : null;
     this.swiftModel = null;
+    this.swiftModelSource = null;
     this.swiftRuntime = null;
     this.swiftBusy = null;
     this.swiftBusyAbort = null;
@@ -1213,9 +1215,11 @@ export class App {
       this.pinnedCache = null;
       this.fields = EMPTY_FIELDS;
       this.objcModel = null;
+      this.objcModelSource = null;
       this.objcRuntime = null;
       this.swiftBusyAbort?.abort('swift-reset');
       this.swiftModel = null;
+      this.swiftModelSource = null;
       this.swiftRuntime = null;
       this.swiftBusy = null;
       this.swiftBusyState = null;
@@ -3706,6 +3710,7 @@ export class App {
     if (!list && !protocolList && !categoryList) {
       this.fields = EMPTY_FIELDS;
       this.objcModel = null;
+      this.objcModelSource = null;
       this.objcRuntime = null;
       return this.fields;
     }
