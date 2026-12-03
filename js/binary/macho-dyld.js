@@ -1230,7 +1230,15 @@ export function decodeChainedPointer(raw, format, imageBase = null, options = {}
   }
   const invalidReason = chainedPointerReservedBitsReason(raw, format);
   if (invalidReason) return { invalidReason };
-  const maxValidPointer = options?.maxValidPointer ?? null;
+  let maxValidPointer = null;
+  if (options?.maxValidPointer != null) {
+    if (typeof options.maxValidPointer === 'number') {
+      if (!Number.isSafeInteger(options.maxValidPointer)) return null;
+      maxValidPointer = BigInt(options.maxValidPointer);
+    } else if (typeof options.maxValidPointer === 'bigint') maxValidPointer = options.maxValidPointer;
+    else return null;
+    if (maxValidPointer < 0n || maxValidPointer > 0xffffffffffffffffn) return null;
+  }
   const cacheBase = format === 4
     ? authoritativeDyldSharedCacheBase(
         options?.dyldCache,
@@ -1262,8 +1270,8 @@ export function decodeChainedPointer(raw, format, imageBase = null, options = {}
     const next = Number((raw >> 26n) & 0x1fn);
     if (!bind) {
       const target = raw & 0x3ffffffn;
-      if (maxValidPointer != null && target > BigInt(maxValidPointer)) {
-        const bias = (0x4000000n + BigInt(maxValidPointer)) / 2n;
+      if (maxValidPointer != null && target > maxValidPointer) {
+        const bias = (0x4000000n + maxValidPointer) / 2n;
         return { bind: false, ordinal: -1, addend: 0n, next, stride: 4, storageWidth: width, target: null,
           coOpted: true, coOptedValue: (target - bias) & 0xffffffffn, authenticated: false, authentication: null };
       }
@@ -1366,7 +1374,8 @@ export function parseClassicBindings(r,dc,image,segments,source,sharedBudget=nul
   // SET_SEGMENT_AND_OFFSET_ULEB has run, and normal/lazy binds must have set a
   // library ordinal explicitly (issues #5834/#5835/#5832).
   let libOrdinal = source === 'weak-bind' ? -3 : 0, symbol = '', symbolFlags = 0, type = source === 'lazy-bind' ? 1 : 0, addend = 0n, segIndex = 0, segOffset = 0n, locationSet = false;
-  const addSegOffset = (delta) => { segOffset = BigInt.asUintN(64, segOffset + BigInt(delta)); };
+  const segOffsetBits = ptrSize === 4n ? 32 : 64;
+  const addSegOffset = (delta) => { segOffset = BigInt.asUintN(segOffsetBits, segOffset + BigInt(delta)); };
   let libraryOrdinalSet = source === 'weak-bind';
   let threadedTable = null, threadedTableLimit = 0;
   let sawDone = false;
@@ -1706,18 +1715,18 @@ export function parseExportTrie(r,dc,image,sharedBudget=null){
              if (address == null || (resolverRequested && resolver == null)) {
                status.partialReason ||= 'export-address-overflow';
                markPartial(`${prefix} ${resolverRequested && address != null ? 'resolver ' : ''}address is outside the target address domain`);
-               return;
+             } else {
+               const ex = { name: prefix, address, kind, flags, source: 'exports-trie' };
+               if (resolverRequested) ex.resolver = resolver;
+               if(!budget.take({objects:1,operations:1,estimatedHeapBytes:160},'export-trie-output')){markPartial('shared metadata output budget exceeded','budgetExceeded');return;} image.exports.push(ex);
+               if (exportKind === 0) {
+                 const sec = image.sectionAt(address);
+                 if (sec && sec.perms.execute && image.addressToOffset(address) != null) {
+                   if(!budget.take({objects:1,operations:1,estimatedHeapBytes:128},'export-function')){markPartial('shared metadata function budget exceeded','budgetExceeded');return;}
+                   image.functions.push(functionSeed(address, { name: prefix, source: 'export', confidence: 0.9 }));
+                 }
+               }
              }
-             const ex = { name: prefix, address, kind, flags, source: 'exports-trie' };
-             if (resolverRequested) ex.resolver = resolver;
-             if(!budget.take({objects:1,operations:1,estimatedHeapBytes:160},'export-trie-output')){markPartial('shared metadata output budget exceeded','budgetExceeded');return;} image.exports.push(ex);
-            if (exportKind === 0) {
-              const sec = image.sectionAt(address);
-              if (sec && sec.perms.execute && image.addressToOffset(address) != null) {
-                if(!budget.take({objects:1,operations:1,estimatedHeapBytes:128},'export-function')){markPartial('shared metadata function budget exceeded','budgetExceeded');return;}
-                image.functions.push(functionSeed(address, { name: prefix, source: 'export', confidence: 0.9 }));
-              }
-            }
           }
         }
       }
