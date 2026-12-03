@@ -385,7 +385,14 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
   if ((w & 0x3B000000u) == 0x18000000u) {
     const uint32_t opc = (w >> 30u) & 3u;
     const uint32_t V = (w >> 26u) & 1u;
-    if (opc == 3u) return false;  // PRFM (V=0) or unallocated (V=1)
+    if (opc == 3u) {
+      if (V == 0u) {
+        // PRFM (literal) is a cache prefetch hint; semantically a no-op.
+        d->kind = DEC_NOP;
+        return true;
+      }
+      return false;  // unallocated (V=1)
+    }
     const int64_t delta = sign_extend((w >> 5u) & 0x7FFFFu, 19u) * 4LL;
     d->kind = DEC_LDR_LIT;
     d->rd = static_cast<uint8_t>(w & 31u);
@@ -586,7 +593,6 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     const uint32_t immr = (w >> 16u) & 0x3Fu;
     const uint32_t imms = (w >> 10u) & 0x3Fu;
     const uint8_t rd = static_cast<uint8_t>(w & 31u);
-    if (opc != 3u && rd == 31u) return false;
     uint64_t imm = 0ULL;
     if (!decode_arm64_bitmask_imm(sf, N, immr, imms, &imm)) return false;
     d->kind = DEC_LOGIC_IMM;
@@ -594,7 +600,8 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     d->rd = rd;
     d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
     d->subop = static_cast<uint8_t>(opc);
-    d->flags = static_cast<uint8_t>(opc == 3u ? DEC_FLAG_SETS_FLAGS : 0u);
+    d->flags = static_cast<uint8_t>((opc == 3u ? DEC_FLAG_SETS_FLAGS : 0u) |
+                                    ((opc != 3u && rd == 31u) ? DEC_FLAG_USES_SP : 0u));
     d->imm_u = imm;
     return true;
   }
@@ -884,7 +891,11 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
         is_load = true;
         width = (size == 3u) ? 64u : 32u;
       } else if (opc == 2u) {
-        if (size == 3u) return false;  // PRFM
+        if (size == 3u) {
+          // PRFM (prefetch memory hint): semantically a no-op.
+          d->kind = DEC_NOP;
+          return true;
+        }
         is_load = true;
         is_signed = true;
         width = 64u;
@@ -1119,13 +1130,16 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
       if (opcode == 2u) d->flags |= DEC_FLAG_SIGNED;
       return true;
     }
-    if (rmode == 3u && (opcode == 0u || opcode == 1u)) {
-      // FCVTZS / FCVTZU (FP -> GP)
+    if ((opcode == 0u || opcode == 1u) ||
+        (rmode == 0u && (opcode == 4u || opcode == 5u))) {
+      // FCVT{N,P,M,Z,A}{S,U} (FP -> GP)
+      const bool is_signed = (opcode == 0u || opcode == 4u);
       d->kind = DEC_FP_CVT_INT;
-      d->subop = (opcode == 0u) ? FP_FCVTZS : FP_FCVTZU;
+      d->subop = is_signed ? FP_FCVTZS : FP_FCVTZU;
       d->width = gp_bits;
       d->aux = fp_bits;
-      if (opcode == 0u) d->flags |= DEC_FLAG_SIGNED;
+      d->aux2 = static_cast<uint8_t>((rmode << 3u) | opcode);
+      if (is_signed) d->flags |= DEC_FLAG_SIGNED;
       return true;
     }
     if (rmode == 0u && (opcode == 6u || opcode == 7u)) {
