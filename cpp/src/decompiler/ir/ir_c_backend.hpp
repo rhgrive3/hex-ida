@@ -83,6 +83,23 @@ struct IrCBackendResult {
   uint32_t partial_call_count = 0u;
   uint32_t guessed_call_count = 0u;
   uint32_t typed_value_count = 0u;
+
+  // Fail-closed validation. Any non-zero value means the printed C is not a
+  // faithful rendering of the IR (an op without C lowering, a reference to a
+  // variable without a declaration, an unknown call argument, or a PHI that
+  // could not be turned into assignments). Callers must reject such output.
+  uint32_t validate_unhandled_ops = 0u;
+  uint32_t validate_undeclared_refs = 0u;
+  uint32_t validate_unknown_args = 0u;
+  uint32_t validate_unlowered_phis = 0u;
+  uint32_t validate_void_ret_values = 0u;  // informational: dropped x0 of a void function
+  uint32_t phi_copy_count = 0u;
+  uint32_t phi_split_edges = 0u;
+  uint32_t phi_temp_count = 0u;
+  bool validate_failed() const {
+    return validate_unhandled_ops != 0u || validate_undeclared_refs != 0u ||
+           validate_unknown_args != 0u || validate_unlowered_phis != 0u;
+  }
   size_t arena_bytes_used = 0u;
 };
 

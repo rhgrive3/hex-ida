@@ -118,11 +118,14 @@ static void test_no_proto_clobber_g14() {
 
   IrV2Result res{};
   const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
-  CHECK(st == HEX_OK);
-  CHECK(res.status == HEX_OK);
-  CHECK(res.failed_stage == IRV2_OK);
-  CHECK(res.text != nullptr);
-  CHECK(res.guessed_call_count >= 1u);
+  // `add x0, x0, x1` after the call reads x1, which the call clobbered. There
+  // is no C value for it, so the fail-closed validator rejects the output
+  // (IRV2_VALIDATE) instead of printing a guessed value.
+  CHECK(st == HEX_ERR_UNSUPPORTED);
+  CHECK(res.status == HEX_ERR_UNSUPPORTED);
+  CHECK(res.failed_stage == IRV2_VALIDATE);
+  CHECK(res.validate_unhandled_ops >= 1u);
+  CHECK(res.text != nullptr);  // rejected text kept for diagnostics only
   // G14: bl f clobbers x1; x1 must not be propagated as literal 5 into add.
   CHECK(!str_contains(res.text, res.text_len, "+ 5"));
   CHECK(!str_contains(res.text, res.text_len, "5 +"));

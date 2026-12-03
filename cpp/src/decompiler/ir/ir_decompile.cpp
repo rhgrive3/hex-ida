@@ -416,6 +416,19 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     out->failed_stage = IRV2_PRINT;
     return HEX_ERR_INTERNAL;
   }
+  out->validate_unhandled_ops = res.validate_unhandled_ops;
+  out->validate_undeclared_refs = res.validate_undeclared_refs;
+  out->validate_unknown_args = res.validate_unknown_args;
+  out->validate_unlowered_phis = res.validate_unlowered_phis;
+  if (res.validate_failed()) {
+    // Fail closed: never hand out C that does not match the IR.
+    // The rejected text stays available for diagnostics only.
+    out->text = res.printed.text;
+    out->text_len = res.printed.text_len;
+    out->status = HEX_ERR_UNSUPPORTED;
+    out->failed_stage = IRV2_VALIDATE;
+    return HEX_ERR_UNSUPPORTED;
+  }
 
   out->status = HEX_OK;
   out->failed_stage = IRV2_OK;
