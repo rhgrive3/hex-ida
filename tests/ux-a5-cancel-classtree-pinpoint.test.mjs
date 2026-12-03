@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { App } from '../js/app.js';
+import { installSharedAppArtifacts } from '../js/analysis/shared-app-artifacts.js';
 import { SymbolIndex } from '../js/symbols.js';
 import { V6Workbench } from '../js/ui/v6-workbench-bridge.js';
 import { reasonText } from '../js/ui/primitives.js';
@@ -313,4 +314,160 @@ test('A5-3c: Strongest answer with field target (address == null) provides repre
     assert.equal(jumpedTo, 0x100001000n);
     await new Promise((r) => setTimeout(r, 25));
   });
+});
+
+test('A5-1c: ensureProgram (App.prototype) keeps shared producer alive when no-signal waiter remains (both A->B and B->A order)', async () => {
+  // Order 1: A (with signal) starts first, B (no signal) joins, A aborts -> B must complete
+  {
+    const app = makeFakeApp();
+    let cancelCount = 0;
+    let resolveScan = null;
+    app.backend = {
+      gen: 1,
+      scanProgram() {
+        const pr = new Promise((r) => { resolveScan = r; });
+        pr.cancel = () => { cancelCount += 1; resolveScan?.({ cancelled: true, callFrom: [], callTo: [], refFrom: [], refTo: [] }); };
+        return pr;
+      },
+    };
+    const ctrlA = new AbortController();
+    const pA = app.ensureProgram({ signal: ctrlA.signal });
+    const pB = app.ensureProgram();
+    await new Promise((r) => setTimeout(r, 10));
+    ctrlA.abort();
+    await assert.rejects(pA, (err) => err?.name === 'AbortError');
+    assert.equal(cancelCount, 0, 'scanProgram must NOT be cancelled while no-signal waiter B remains');
+    assert.ok(app.programBusy, 'programBusy must remain active while B waits');
+    resolveScan({ cancelled: false, callFrom: [], callTo: [], refFrom: [], refTo: [] });
+    const progB = await pB;
+    assert.ok(progB, 'no-signal waiter B must resolve with ProgramIndex');
+    assert.equal(app.programBusy, null);
+  }
+
+  // Order 2: B (no signal) starts first, A (with signal) joins, A aborts -> B must complete
+  {
+    const app = makeFakeApp();
+    let cancelCount = 0;
+    let resolveScan = null;
+    app.backend = {
+      gen: 1,
+      scanProgram() {
+        const pr = new Promise((r) => { resolveScan = r; });
+        pr.cancel = () => { cancelCount += 1; resolveScan?.({ cancelled: true, callFrom: [], callTo: [], refFrom: [], refTo: [] }); };
+        return pr;
+      },
+    };
+    const pB = app.ensureProgram();
+    const ctrlA = new AbortController();
+    const pA = app.ensureProgram({ signal: ctrlA.signal });
+    await new Promise((r) => setTimeout(r, 10));
+    ctrlA.abort();
+    await assert.rejects(pA, (err) => err?.name === 'AbortError');
+    assert.equal(cancelCount, 0, 'scanProgram must NOT be cancelled while no-signal waiter B remains (B->A)');
+    resolveScan({ cancelled: false, callFrom: [], callTo: [], refFrom: [], refTo: [] });
+    const progB = await pB;
+    assert.ok(progB);
+    assert.equal(app.programBusy, null);
+  }
+});
+
+test('A5-1d: ensureProgram (App.prototype) cancels producer only when last signal waiter aborts', async () => {
+  const app = makeFakeApp();
+  let cancelCount = 0;
+  let resolveScan = null;
+  app.backend = {
+    gen: 1,
+    scanProgram() {
+      const pr = new Promise((r) => { resolveScan = r; });
+      pr.cancel = () => { cancelCount += 1; resolveScan?.({ cancelled: true, callFrom: [], callTo: [], refFrom: [], refTo: [] }); };
+      return pr;
+    },
+  };
+  const ctrlA = new AbortController();
+  const ctrlB = new AbortController();
+  const pA = app.ensureProgram({ signal: ctrlA.signal });
+  const pB = app.ensureProgram({ signal: ctrlB.signal });
+  await new Promise((r) => setTimeout(r, 10));
+
+  ctrlA.abort();
+  await assert.rejects(pA, (err) => err?.name === 'AbortError');
+  assert.equal(cancelCount, 0, 'producer must survive while B remains');
+  assert.ok(app.programBusy);
+
+  ctrlB.abort();
+  await assert.rejects(pB, (err) => err?.name === 'AbortError');
+  assert.equal(cancelCount, 1, 'last waiter abort must cancel scanProgram exactly once');
+  assert.equal(app.programBusy, null);
+  assert.equal(app.program, null);
+});
+
+test('A5-1e: ensureFunctions (App.prototype) preserves no-signal waiter and cancels on last waiter abort', async () => {
+  const app = makeFakeApp();
+  app.symbols.functionStartsComplete = false;
+  let cancelCount = 0;
+  let resolveGuess = null;
+  app.backend = {
+    gen: 1,
+    guessFunctions() {
+      const pr = new Promise((r) => { resolveGuess = r; });
+      pr.cancel = () => { cancelCount += 1; resolveGuess?.({ starts: [], complete: false }); };
+      return pr;
+    },
+  };
+  const region = app.store.get('regions')[0];
+  const ctrlA = new AbortController();
+  const pA = app.ensureFunctions(region, { signal: ctrlA.signal });
+  const pB = app.ensureFunctions(region);
+  await new Promise((r) => setTimeout(r, 10));
+  ctrlA.abort();
+  await assert.rejects(pA, (err) => err?.name === 'AbortError');
+  assert.equal(cancelCount, 0, 'guessFunctions must survive while no-signal waiter B remains');
+  resolveGuess({ starts: [0x100001200n], complete: true });
+  const symB = await pB;
+  assert.ok(symB);
+  assert.equal(app.functionsBusy, null);
+});
+
+test('A5-1f: installSharedAppArtifacts production path preserves no-signal waiter and cancels on last signal waiter abort', async () => {
+  const app = makeFakeApp();
+  installSharedAppArtifacts(app);
+  let cancelCount = 0;
+  let resolveScan = null;
+  app.backend = {
+    gen: 1,
+    scanProgram() {
+      const pr = new Promise((r) => { resolveScan = r; });
+      pr.cancel = () => { cancelCount += 1; resolveScan?.({ cancelled: true, callFrom: [], callTo: [], refFrom: [], refTo: [] }); };
+      return pr;
+    },
+  };
+  // A (with signal) + B (no signal) -> A abort keeps producer alive for B
+  const ctrlA = new AbortController();
+  const pA = app.ensureProgram({ signal: ctrlA.signal });
+  const pB = app.ensureProgram();
+  await new Promise((r) => setTimeout(r, 10));
+  ctrlA.abort();
+  await assert.rejects(pA, (err) => err?.name === 'AbortError');
+  assert.equal(cancelCount, 0, 'shared-app-artifacts must keep producer alive for no-signal waiter B');
+  resolveScan({ cancelled: false, callFrom: [], callTo: [], refFrom: [], refTo: [] });
+  const progB = await pB;
+  assert.ok(progB);
+
+  // New run with two signal waiters -> cancels only when last aborts
+  app.program = null;
+  app.programScan = null;
+  app.programKey = null;
+  const ctrlC = new AbortController();
+  const ctrlD = new AbortController();
+  const pC = app.ensureProgram({ signal: ctrlC.signal });
+  const pD = app.ensureProgram({ signal: ctrlD.signal });
+  await new Promise((r) => setTimeout(r, 10));
+  ctrlC.abort();
+  await assert.rejects(pC, (err) => err?.name === 'AbortError');
+  assert.equal(cancelCount, 0);
+  ctrlD.abort();
+  await assert.rejects(pD, (err) => err?.name === 'AbortError');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(cancelCount, 1);
+  assert.equal(app.programBusy, null);
 });
