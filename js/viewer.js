@@ -1086,6 +1086,7 @@ export class CodeViewer {
     let suppressTargetJumpUntil = 0;
     let lastTargetJump = 0;
     let lastRegToggle = 0;
+    let lastShiftPointerUp = 0;
 
     const rowFrom = (target) => {
       if (!this.totalRows) return -1;
@@ -1107,8 +1108,8 @@ export class CodeViewer {
       if (this.rangeMode) this.extendTo(row);
       else this.select(row, false);
     };
-    const activate = (row) => {
-      if (this.rangeMode) this.extendTo(row);
+    const activate = (row, shiftKey = false) => {
+      if (shiftKey || this.rangeMode) this.extendTo(row);
       else this.select(row, true);
     };
     const openContext = (row, x, y) => {
@@ -1180,6 +1181,12 @@ export class CodeViewer {
       }
       const row = rowFrom(e.target);
       if (row >= 0 && row === active.row) {
+        const shift = !!e.shiftKey;
+        if (shift) {
+          lastShiftPointerUp = Date.now();
+          activate(row, true);
+          return;
+        }
         const regEl = e.target?.closest ? e.target.closest('.tok-reg') : null;
         if (!this.rangeMode && regEl?.dataset?.reg) {
           lastRegToggle = Date.now();
@@ -1196,7 +1203,7 @@ export class CodeViewer {
             return;
           } catch { recordFallback('viewer:catch_L1196'); }
         }
-        activate(row);
+        activate(row, false);
       }
     }, passiveOpts);
 
@@ -1204,6 +1211,13 @@ export class CodeViewer {
       if (gesture?.moved || gesture?.longFired) {
         suppressTargetJumpUntil = Date.now() + 450;
         reset();
+        return;
+      }
+      if (e.shiftKey) {
+        if (Date.now() - lastShiftPointerUp >= 80) {
+          const row = rowFrom(e.target);
+          if (row >= 0) this.extendTo(row);
+        }
         return;
       }
       if (this.rangeMode) return;

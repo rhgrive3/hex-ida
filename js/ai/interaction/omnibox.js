@@ -18,7 +18,7 @@
  */
 import { parseGoal, goalLabel } from '../../goals.js';
 
-export const KINDS = Object.freeze(['empty', 'address', 'symbol', 'string', 'command', 'ai', 'search']);
+export const KINDS = Object.freeze(['empty', 'address', 'file-offset', 'invalid-address', 'symbol', 'string', 'command', 'ai', 'search']);
 
 export const SEARCH_CATEGORIES = Object.freeze({
   function: '関数',
@@ -274,8 +274,20 @@ export function classifyOmnibox(input) {
     return { kind: 'string', value: value.slice(1, -1), raw };
   }
 
+  const foMatch = /^(?:fo|file)\s*:\s*(.*)$/i.exec(value);
+  if (foMatch) {
+    const body = foMatch[1].trim();
+    if (/^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(body)) {
+      return { kind: 'file-offset', value: body, raw };
+    }
+    return { kind: 'invalid-address', value, raw, reason: 'invalid-file-offset' };
+  }
+
   if (/^0[xX][0-9a-fA-F]+$/.test(value) || (/^[0-9a-fA-F]{6,16}$/.test(value) && /[0-9]/.test(value)) || ADDR_EXPR.test(value)) {
     return { kind: 'address', value, raw };
+  }
+  if (/^0[xX]/.test(value)) {
+    return { kind: 'invalid-address', value, raw, reason: 'invalid-hex' };
   }
   if (/^sub_[0-9a-fA-F]+$/i.test(value) || OBJC_METHOD.test(value)) {
     return { kind: 'symbol', value, raw };
@@ -297,6 +309,8 @@ export function classifyOmnibox(input) {
 export function intentLabel(kind, ja = true) {
   switch (kind) {
     case 'address': return ja ? 'アドレスへ移動' : 'Go to address';
+    case 'file-offset': return ja ? 'ファイルオフセットへ移動' : 'Go to file offset';
+    case 'invalid-address': return ja ? '不正なアドレス形式' : 'Invalid address format';
     case 'symbol': return ja ? 'シンボルを開く' : 'Open symbol';
     case 'string': return ja ? '文字列を探す' : 'Find string';
     case 'command': return ja ? 'コマンド' : 'Command';

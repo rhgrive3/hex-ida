@@ -1106,6 +1106,10 @@ export class App {
 
   updateSelectionBar() {
     const sel = this.viewer.rangeMode ? this.viewer.selectionRange() : null;
+    if (sel) {
+      clearTimeout(this._detailTimer);
+      this._detailTimer = 0;
+    }
     this.dom.selbar.hidden = !sel;
     this.dom.select.setAttribute('aria-pressed', String(!!sel));
     this.store.set({
