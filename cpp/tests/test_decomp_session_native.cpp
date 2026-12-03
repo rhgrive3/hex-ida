@@ -76,7 +76,7 @@ static void test_default_session_exports_and_lifetime_contract() {
   // Call 1: T0 path (add w0, w0, w1; ret)
   const uint32_t t0_words[] = {0x0B010000u, 0xD65F03C0u};
   assert(hex_engine_decompile_arm64(t0_words, 2u, 0x1000u, "add_fn", 6u, HEX_EMIT_FLAG_NONE) == HEX_OK);
-  assert(hex_engine_decompile_last_tier() == HEX_DECOMP_TIER_T0_RESIDENT_IR);
+  assert(hex_engine_decompile_last_tier() == HEX_DECOMP_TIER_PASS_IR_PIPELINE);
   const char* p1 = hex_engine_decompile_get_text_ptr();
   const uint32_t l1 = hex_engine_decompile_get_text_len();
   assert(p1 != nullptr && l1 > 0u);

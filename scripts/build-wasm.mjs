@@ -277,19 +277,9 @@ function buildHexEngineUnified(tmpDir) {
       srcs.push(abs);
     }
   }
-  let hasDecompPasses = false;
-  const decompPassesDir = path.join(ROOT, 'cpp/src/decompiler/passes');
-  if (fs.existsSync(decompPassesDir) && fs.statSync(decompPassesDir).isDirectory()) {
-    const passFiles = fs.readdirSync(decompPassesDir, { withFileTypes: true })
-      .filter((entry) => entry.isFile() && entry.name.endsWith('.cpp'))
-      .map((entry) => entry.name)
-      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    for (const name of passFiles) {
-      const full = path.join(decompPassesDir, name);
-      if (!srcs.includes(full)) srcs.push(full);
-    }
-    hasDecompPasses = passFiles.length > 0;
-  }
+  // Phase 6b: legacy specialized passes (kPasses[0..11], arm64_general_emit) are retired;
+  // only cpp/src/decompiler/passes/arm64_ir_pipeline.cpp is explicitly listed in HEX_ENGINE_CPP_SRCS.
+  const hasDecompPasses = true;
   for (const rel of OPTIONAL_RUNTIME_SRCS) {
     const abs = path.join(ROOT, rel);
     if (fs.existsSync(abs)) {

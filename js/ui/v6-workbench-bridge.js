@@ -1462,6 +1462,10 @@ export class V6Workbench {
     return this._wasmIndex?.tinyFunctions ?? this._wasmAnalysis?.tinyFunctions ?? null;
   }
 
+  getCocitationClusters() {
+    return this._wasmIndex?.cocitationClusters ?? this._wasmAnalysis?.cocitationClusters ?? null;
+  }
+
   getSemanticName(va) {
     const idx = this._wasmIndex;
     if (!idx || va == null) return null;
