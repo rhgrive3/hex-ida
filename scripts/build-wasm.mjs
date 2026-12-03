@@ -83,6 +83,7 @@ const LEGACY_C_TARGETS = [
 // C++20 unified hex_engine.wasm sources.
 const HEX_ENGINE_CPP_SRCS = [
   'cpp/src/core/identity_engine.cpp',
+  'cpp/src/core/page_broker.cpp',
   'cpp/src/cfg/cfg_engine.cpp',
   'cpp/src/cfg/loop_engine.cpp',
   'cpp/src/binary/image_store.cpp',
@@ -96,6 +97,8 @@ const HEX_ENGINE_CPP_SRCS = [
   'cpp/src/decompiler/ir/ir_ssa.cpp',
   'cpp/src/decompiler/ir/ir_shadow.cpp',
   'cpp/src/decompiler/ir/ir_call_abi.cpp',
+  'cpp/src/decompiler/ir/ir_type_env.cpp',
+  'cpp/src/decompiler/ir/ir_types.cpp',
   'cpp/src/decompiler/ir/ir_structurer.cpp',
   'cpp/src/decompiler/ir/c_printer.cpp',
   'cpp/src/decompiler/ir/ir_expr_simplify.cpp',
