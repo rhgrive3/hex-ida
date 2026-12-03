@@ -2208,6 +2208,56 @@ function parseFormatSpecifiersJs(fmt, kind, fmtRegIndex) {
   return { args, regs, needUintptr };
 }
 
+
+function extractInlinePrefixStmts(line, callMarker) {
+  if (!callMarker || typeof line !== 'string') return [];
+  const pos = line.indexOf(callMarker);
+  if (pos <= 0) return [];
+  let prefix = line.slice(0, pos);
+  const bracePos = prefix.lastIndexOf('{');
+  if (bracePos >= 0) prefix = prefix.slice(bracePos + 1);
+  return prefix.split(';').map((s) => s.trim()).filter(Boolean).map((s) => `${s};`);
+}
+
+function resolveFormatStringBeforeLine(lines, lineIdx, fmtRegIndex, binaryCtx, callMarker = null) {
+  const regName = `x${fmtRegIndex}`;
+  const assignRe = new RegExp(`^\\s*${regName}\\s*=\\s*(.+);\\s*$`);
+  const inspectStmt = (trimmed) => {
+    if (!trimmed) return { done: false };
+    if (trimmed === '{' || trimmed === '}' || trimmed.startsWith('return ') || trimmed.startsWith('goto ')) return { done: true, value: null };
+    const m = trimmed.match(assignRe);
+    if (!m) {
+      if (trimmed.includes('sub_') && trimmed.includes('(')) return { done: true, value: null };
+      return { done: false };
+    }
+    const rhs = m[1].trim();
+    const litM = rhs.match(/"((?:\\.|[^"\\])*)"/);
+    if (litM) return { done: true, value: unescapeCStringLiteral(litM[1]) };
+    const globM = rhs.match(/(?:__hex_)?global_([0-9A-Fa-f]+)(?:_buf)?\b/);
+    if (globM) {
+      const s = readCStringFromBinary(BigInt(`0x${globM[1]}`), { ...binaryCtx, escape: false });
+      if (s != null) return { done: true, value: s };
+    }
+    const hexM = rhs.match(/\b0x([0-9A-Fa-f]+)(?:ULL|UL|LL|U|L)?\b/);
+    if (hexM) {
+      const s = readCStringFromBinary(BigInt(`0x${hexM[1]}`), { ...binaryCtx, escape: false });
+      if (s != null) return { done: true, value: s };
+    }
+    return { done: true, value: null };
+  };
+  const inlineStmts = extractInlinePrefixStmts(lines[lineIdx], callMarker);
+  for (let k = inlineStmts.length - 1; k >= 0; k -= 1) {
+    const res = inspectStmt(inlineStmts[k]);
+    if (res.done) return res.value;
+  }
+  const stopLine = Math.max(0, lineIdx - 16);
+  for (let i = lineIdx - 1; i >= stopLine; i -= 1) {
+    const res = inspectStmt(lines[i].trim());
+    if (res.done) return res.value;
+  }
+  return null;
+}
+
 export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
   if (Array.isArray(lines) && lineIdx >= 0 && lineIdx < lines.length && getEngineMode() !== 'js' && isWasmBulkMemorySupported()) {
     const ex = getHexEngineExportsSafe();

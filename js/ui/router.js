@@ -1,6 +1,18 @@
 /* Browser-backed navigation for canonical product screens. */
 
 import { recordFallback } from '../core/wasm-telemetry.js';
+function sameCanonicalPath(a, b) {
+  if (a === b) return true;
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const strip = (p) => {
+    const q = p.indexOf('?');
+    const pn = q >= 0 ? p.slice(0, q) : p;
+    const qs = q >= 0 ? p.slice(q) : '';
+    return (pn.length > 1 && pn.endsWith('/') ? pn.slice(0, -1) : pn) + qs;
+  };
+  return strip(a) === strip(b);
+}
+
 function normalize(path) {
   let value = String(path || '/investigate').trim();
   if (value.startsWith('#')) value = value.slice(1);
@@ -9,7 +21,6 @@ function normalize(path) {
   let pathname = queryIndex >= 0 ? value.slice(0, queryIndex) : value;
   if (!pathname.startsWith('/')) pathname = '/' + pathname;
   pathname = pathname.replace(/\/{2,}/g, '/');
-  if (pathname.length > 1 && pathname.endsWith('/')) pathname = pathname.slice(0, -1);
   return pathname + search;
 }
 
@@ -155,7 +166,7 @@ export class ProductRouter {
     };
     this.onHash = () => {
       const path = this.locationPath();
-      if (this.current?.fullPath === path) return;
+      if (sameCanonicalPath(this.current?.fullPath, path)) return;
       const prevDepth = this.depth;
       const prevMaxDepth = this.maxDepth;
       const prevStack = new Map(this._stack);
