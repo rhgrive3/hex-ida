@@ -220,9 +220,49 @@
 }
 
 
-@media (max-width: 899px) and (orientation: landscape) and (max-height: 300px) {
+@media (max-width: 899px) and (orientation: landscape) and (max-height: 320px) {
+  .product-ui-ready .titlebar,
+  .product-ui-ready .ui-code-route .colhead,
+  .product-ui-ready .ui-code-route .statusbar {
+    display: none;
+  }
+  .product-ui-ready .ui-code-route > .toolbar {
+    display: none !important;
+  }
+  .product-ui-ready .ui-product-chrome {
+    min-height: 34px;
+    padding-block: 1px;
+  }
+  .product-ui-ready .ui-global-command,
+  .product-ui-ready .ui-more-button,
+  .product-ui-ready .ui-chrome-back,
+  .product-ui-ready .ui-chrome-forward {
+    min-height: 30px;
+    height: 30px;
+  }
+  .product-ui-ready .toolbar {
+    min-height: 34px;
+    padding-block: 1px;
+  }
+  .product-ui-ready .toolbar .seg,
+  .product-ui-ready .toolbar .tb-btn,
+  .product-ui-ready #btn-explain {
+    min-height: 28px;
+    padding-block: 2px;
+  }
+  .product-ui-ready .ui-code-route .addrbar {
+    min-height: 30px;
+    padding-block: 1px;
+  }
+  .product-ui-ready .ui-code-route .addrbar .addr-pseudo,
+  .product-ui-ready .ui-code-route .addrbar .addr-xrefs,
+  .product-ui-ready .ui-code-route .addrbar .addr-search,
+  .product-ui-ready .ui-code-route .addrbar .addr-star {
+    min-height: 28px;
+    padding-block: 1px;
+  }
   .product-ui-ready .ui-bottom-nav {
-    top: calc(var(--ui-safe-top) + 82px);
+    top: calc(var(--ui-safe-top) + 40px);
     padding: 2px max(2px, var(--ui-safe-right)) 2px 2px;
     gap: 1px;
   }
@@ -234,8 +274,8 @@
     overflow: hidden;
   }
   .product-ui-ready .ui-nav-icon {
-    width: 13px;
-    height: 13px;
+    width: 14px;
+    height: 14px;
   }
   .product-ui-ready .ui-nav-label {
     font-size: 9px;

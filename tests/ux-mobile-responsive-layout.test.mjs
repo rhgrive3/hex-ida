@@ -9,7 +9,7 @@ const aiLauncherCss = fs.readFileSync(new URL('../css/ai/launcher.css', import.m
 
 test('A1-b [1]: landscape phone short-height nav rail prevents overlap and reserves .addrbar margin-right', () => {
   assert.match(mobileCss, /\.product-ui-ready\s+\.ui-code-route\s+\.addrbar\s*\{\s*margin-right:\s*calc\(66px\s*\+\s*var\(--ui-safe-right\)\);\s*\}/);
-  assert.match(mobileCss, /@media\s*\(max-width:\s*899px\)\s*and\s*\(orientation:\s*landscape\)\s*and\s*\(max-height:\s*300px\)/);
+  assert.match(mobileCss, /@media\s*\(max-width:\s*899px\)\s*and\s*\(orientation:\s*landscape\)\s*and\s*\(max-height:\s*320px\)/);
   assert.match(mobileCss, /\.product-ui-ready\s+\.ui-nav-item\s*\{[^}]*min-height:\s*0;/);
 });
 
@@ -40,4 +40,8 @@ test('A1-b [5]: floating .ai-launcher clears statusbar and reduces right-edge ov
   assert.match(aiLauncherCss, /--ai-launcher-offset,\s*30px/);
   assert.match(aiLauncherCss, /width:\s*44px;\s*\n\s*height:\s*44px;/);
   assert.match(aiLauncherCss, /--ai-launcher-offset:\s*28px;/);
+});
+
+test('A1-b [6]: short-height landscape (max-height: 320px) collapses secondary bars to preserve #viewport height', () => {
+  assert.match(mobileCss, /@media\s*\(max-width:\s*899px\)\s*and\s*\(orientation:\s*landscape\)\s*and\s*\(max-height:\s*320px\)[\s\S]*?\.product-ui-ready\s+\.titlebar,\s*\s*\.product-ui-ready\s+\.ui-code-route\s+\.colhead,\s*\.product-ui-ready\s+\.ui-code-route\s+\.statusbar\s*\{\s*display:\s*none;[\s\S]*?\.product-ui-ready\s+\.ui-code-route\s*>\s*\.toolbar\s*\{\s*display:\s*none\s*!important;/);
 });
