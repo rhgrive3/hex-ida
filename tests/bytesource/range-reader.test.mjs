@@ -11,6 +11,7 @@ import {
   IPAD_MAX_CACHED_BYTES,
   normalizeSafeOffset,
 } from '../../js/bytesource/range-reader.js';
+import { WorkBudget } from '../../js/platform/work-budget.js';
 import { resetAllTelemetry, getFallbackCount } from '../../js/core/wasm-telemetry.js';
 
 function makePatternBytes(len) {
@@ -393,4 +394,51 @@ test('RangeReader: direct prefetch still honors cancellation and budget', async 
   ac.abort();
   await assert.rejects(reader.prefetch([{ offset: 0, length: 1 }], { signal: ac.signal }), { reason: 'aborted' });
   await assert.rejects(reader.prefetch([{ offset: 0, length: 1 }], { budget: { spend: () => false } }), { reason: 'budget-exhausted' });
+});
+
+test('RangeReader: actual WorkBudget parent/child admits last unit and charges physical pages once', async () => {
+  const parent = new WorkBudget({ units: 2 });
+  const a = parent.child(1), b = parent.child(2);
+  const reader = new RangeReader({ size: 48, readRaw: async (off, len) => new Uint8Array(len).fill(off) },
+    { pageSize: 16, maxCachedBytes: 48 });
+  assert.equal((await reader.read(0, 1, { budget: a }))[0], 0);
+  assert.equal(a.used, 1);
+  assert.equal(parent.used, 1);
+  assert.equal((await reader.read(16, 1, { budget: b }))[0], 16);
+  assert.equal(parent.used, 2);
+  assert.equal(parent.exhausted, true);
+  await assert.rejects(reader.read(32, 1, { budget: b }), { reason: 'budget-exhausted' });
+});
+
+test('RangeReader: budget-only abort rejects warm cache and prefetch, even without explicit signal', async () => {
+  const reader = new RangeReader({ size: 16, readRaw: async (_off, len) => new Uint8Array(len) },
+    { pageSize: 16, maxCachedBytes: 16 });
+  await reader.read(0, 1);
+  const ac = new AbortController();
+  const budget = new WorkBudget({ units: 1, signal: ac.signal });
+  ac.abort();
+  await assert.rejects(reader.read(0, 1, { budget }), { reason: 'aborted' });
+  await assert.rejects(reader.prefetch([{ offset: 0, length: 1 }], { budget }), { reason: 'aborted' });
+  assert.equal(budget.used, 0);
+});
+
+test('RangeReader: budget-only abort detaches one inflight waiter while another survives', async () => {
+  let release, calls = 0;
+  const reader = new RangeReader({ size: 16, async readRaw(_off, len) {
+    calls++;
+    await new Promise(resolve => { release = resolve; });
+    return new Uint8Array(len).fill(5);
+  } }, { pageSize: 16, maxCachedBytes: 16 });
+  const ac = new AbortController(), explicit = new AbortController();
+  const budget = new WorkBudget({ units: 1, signal: ac.signal });
+  const first = reader.read(0, 1, { budget, signal: explicit.signal });
+  const secondBudget = new WorkBudget({ units: 1 });
+  const second = reader.read(1, 1, { budget: secondBudget });
+  ac.abort();
+  await assert.rejects(first, { reason: 'aborted' });
+  release();
+  assert.equal((await second)[0], 5);
+  assert.equal(calls, 1);
+  assert.equal(budget.used, 1);
+  assert.equal(secondBudget.used, 0);
 });

@@ -89,6 +89,30 @@ function throwIfAborted(signal) {
   throw err;
 }
 
+// WorkBudget cancellation is authoritative even if the read is served by
+// cache or joins an existing producer and therefore spends no new units.
+function bindReadSignal(signal, budget) {
+  const budgetSignal = budget?.signal;
+  if (!budgetSignal || budgetSignal === signal) return { signal, dispose() {} };
+  if (!signal) return { signal: budgetSignal, dispose() {} };
+  const controller = new AbortController();
+  const onSignal = () => controller.abort(signal.reason);
+  const onBudget = () => controller.abort(budgetSignal.reason);
+  const dispose = () => {
+    signal.removeEventListener('abort', onSignal);
+    budgetSignal.removeEventListener('abort', onBudget);
+  };
+  if (signal.aborted) onSignal();
+  else if (budgetSignal.aborted) onBudget();
+  else {
+    signal.addEventListener('abort', onSignal, { once: true });
+    budgetSignal.addEventListener('abort', onBudget, { once: true });
+    if (signal.aborted) onSignal();
+    else if (budgetSignal.aborted) onBudget();
+  }
+  return { signal: controller.signal, dispose };
+}
+
 function spendBudget(budget, units = 1) {
   if (!budget || typeof budget.spend !== 'function') return;
   const ok = budget.spend(units);
@@ -464,6 +488,15 @@ export class RangeReader {
    * or a stitched `Uint8Array` across shared pages, with bounded parallel I/O.
    */
   async read(offset, length, { signal, budget } = {}) {
+    const binding = bindReadSignal(signal, budget);
+    try {
+      return await this._read(offset, length, { signal: binding.signal, budget });
+    } finally {
+      binding.dispose();
+    }
+  }
+
+  async _read(offset, length, { signal, budget }) {
     const { offset: off, length: len } = this._validateRange(offset, length);
     throwIfAborted(signal);
     this._stats.reads++;
@@ -627,6 +660,16 @@ export class RangeReader {
    * in bounded batches (respecting `maxConcurrency`, `signal`, and `budget`).
    */
   async prefetch(ranges, opts = {}) {
+    const binding = bindReadSignal(opts.signal, opts.budget);
+    try {
+      return await this._prefetch(ranges, { ...opts, signal: binding.signal });
+    } finally {
+      binding.dispose();
+    }
+  }
+
+  async _prefetch(ranges, opts) {
+    throwIfAborted(opts.signal);
     if (!Array.isArray(ranges) || ranges.length === 0) return;
     const normalized = [];
     for (const r of ranges) {
