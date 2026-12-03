@@ -199,6 +199,9 @@ struct LiftBuilder {
   bool wrote_rax;
   uint8_t ret_width;
   bool oom;
+  uint64_t cur_pc;
+  // 1 = reg_val[r] is a 32-bit result that is not zero-extended to 64 bits yet (single-block only).
+  uint8_t reg32_raw[16];
 
   // Last CMP state in current basic block for Jcc
   bool has_cmp;
@@ -218,6 +221,7 @@ struct LiftBuilder {
         wrote_rax(false),
         ret_width(0u),
         oom(false),
+        cur_pc(0u),
         has_cmp(false),
         cmp_lhs(CEMIT_IR_NO_VAL),
         cmp_rhs(CEMIT_IR_NO_VAL),
@@ -225,6 +229,7 @@ struct LiftBuilder {
     for (uint32_t i = 0u; i < 16u; ++i) {
       reg_val[i] = CEMIT_IR_NO_VAL;
       reg_fixed_var[i] = CEMIT_IR_NO_VAL;
+      reg32_raw[i] = 0u;
     }
     for (uint32_t i = 0u; i < 6u; ++i) param_val[i] = CEMIT_IR_NO_VAL;
     for (uint32_t i = 0u; i < kMaxStackSlots; ++i) {
@@ -302,6 +307,17 @@ struct LiftBuilder {
 
   uint32_t read_reg(uint8_t reg) {
     if (reg >= 16u) return CEMIT_IR_NO_VAL;
+    if (reg_val[reg] != CEMIT_IR_NO_VAL && reg32_raw[reg] != 0u) {
+      const uint32_t lo = emit_inst(CEMIT_IR_UNOP, CEMIT_UN_ZEXT, 32u, reg_val[reg],
+                                    CEMIT_IR_NO_VAL, 0u, cur_pc, true);
+      if (oom) return CEMIT_IR_NO_VAL;
+      const uint32_t z64 = emit_inst(CEMIT_IR_UNOP, CEMIT_UN_ZEXT, 64u, lo,
+                                     CEMIT_IR_NO_VAL, 0u, cur_pc, true);
+      if (oom) return CEMIT_IR_NO_VAL;
+      reg_val[reg] = z64;
+      reg32_raw[reg] = 0u;
+      return z64;
+    }
     if (reg_val[reg] != CEMIT_IR_NO_VAL) return reg_val[reg];
     const int32_t pidx = abi_param_index(abi_id, reg);
     if (pidx < 0 || pidx >= 6) return CEMIT_IR_NO_VAL;
@@ -318,6 +334,12 @@ struct LiftBuilder {
     return reg_val[reg];
   }
 
+  // Operand read for a `width`-bit operation. Operations of 32 bits or fewer only use the low bits,
+  // so a raw 32-bit result is used as is; 64-bit operations get the zero-extended value.
+  uint32_t read_reg_w(uint8_t reg, uint8_t width) {
+    if (width <= 32u && reg < 16u && reg32_raw[reg] != 0u) return reg_val[reg];
+    return read_reg(reg);
+  }
   uint32_t alloc_dst_for_reg(uint8_t reg) {
     if (multi_block && reg < 16u && reg_fixed_var[reg] != CEMIT_IR_NO_VAL) {
       return reg_fixed_var[reg];
@@ -328,10 +350,39 @@ struct LiftBuilder {
   void write_reg(uint8_t reg, uint32_t ssa_id, uint8_t width) {
     if (reg >= 16u) return;
     reg_val[reg] = ssa_id;
+    reg32_raw[reg] = 0u;
     if (reg == 0u) {
       wrote_rax = true;
       ret_width = width;
     }
+  }
+  // Fresh SSA id for a register result of `width` bits. 64-bit results may go straight into the
+  // register's multi-block fixed variable; 32-bit results are computed first and then zero-extended.
+  uint32_t result_dst(uint8_t reg, uint8_t width) {
+    return (width == 64u) ? alloc_dst_for_reg(reg) : next_ssa++;
+  }
+  // Register write with x86-64 width semantics (Intel SDM Vol. 1, 3.4.1.1): a 32-bit write
+  // zero-extends into bits 63:32. Single-block: the 32-bit value is kept raw and zero-extended by
+  // read_reg() only when a 64-bit consumer needs it. Multi-block: zero-extend now, into the
+  // register's fixed variable, because blocks join through those variables.
+  // Callers must not pass 8/16-bit writes here.
+  void write_reg_result(uint8_t reg, uint32_t val, uint8_t width, uint64_t pc) {
+    if (reg >= 16u) return;
+    if (width == 32u && !multi_block) {
+      write_reg(reg, val, width);
+      reg32_raw[reg] = 1u;
+      return;
+    }
+    if (width == 32u) {
+      const uint32_t lo = emit_inst(CEMIT_IR_UNOP, CEMIT_UN_ZEXT, 32u, val, CEMIT_IR_NO_VAL, 0u, pc, true);
+      if (oom) return;
+      const uint32_t zv = emit_inst_dst(CEMIT_IR_UNOP, CEMIT_UN_ZEXT, 64u, alloc_dst_for_reg(reg),
+                                        lo, CEMIT_IR_NO_VAL, 0u, pc);
+      if (oom) return;
+      write_reg(reg, zv, width);
+      return;
+    }
+    write_reg(reg, val, width);
   }
 
   // Compute general memory effective address `[base + index*scale + disp]` (non-stack, non-RIP).
@@ -413,6 +464,7 @@ static inline uint8_t phys_gpr_index(const HexX86Decoded& d, uint8_t reg, uint8_
 }
 
 bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
+  b.cur_pc = d.pc;
   if (d.kind == HEX_X86_KIND_NOP) return true;
   if (is_frame_prologue_or_epilogue(d, b.rbp_delta)) {
     if (d.kind == HEX_X86_KIND_ALU) b.has_cmp = false;
@@ -446,7 +498,7 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
       else if (w == 16u) val &= 0xffffULL;
       else if (w == 32u) val &= 0xffffffffULL;
       if (mod == 3u) {
-        if (d.rm >= 16u || is_high8_reg(d, d.rm, d.op_size)) return false;
+        if (d.rm >= 16u || w < 32u || is_high8_reg(d, d.rm, d.op_size)) return false;
         const uint32_t cv = b.emit_inst_dst(
             CEMIT_IR_CONST, 0u, w, b.alloc_dst_for_reg(d.rm),
             CEMIT_IR_NO_VAL, CEMIT_IR_NO_VAL, val, d.pc);
@@ -465,8 +517,14 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
         const uint8_t dst = dst_is_rm ? d.rm : d.reg;
         const uint8_t src = dst_is_rm ? d.reg : d.rm;
         if (is_high8_reg(d, dst, d.op_size) || is_high8_reg(d, src, d.op_size)) return false;
-        const uint32_t sv = b.read_reg(src);
+        // 8/16-bit register writes merge with the old register bits: left to the general emitter.
+        if (w != 32u && w != 64u) return false;
+        const uint32_t sv = b.read_reg_w(src, w);
         if (sv == CEMIT_IR_NO_VAL) return false;
+        if (w == 32u) {
+          b.write_reg_result(dst, sv, d.op_size, d.pc);
+          return !b.oom;
+        }
         const uint32_t mv = b.emit_inst_dst(
             CEMIT_IR_COPY, 0u, w, b.alloc_dst_for_reg(dst),
             sv, CEMIT_IR_NO_VAL, 0u, d.pc);
@@ -480,8 +538,14 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
         if (sv == CEMIT_IR_NO_VAL) return false;
         return b.write_mem_operand(d, sv, w);
       } else {
+        // 8/16-bit loads into a register merge with the old bits: left to the general emitter.
+        if (w != 32u && w != 64u) return false;
         const uint32_t lv = b.read_mem_operand(d, w);
         if (lv == CEMIT_IR_NO_VAL) return false;
+        if (w == 32u) {
+          b.write_reg_result(d.reg, lv, d.op_size, d.pc);
+          return !b.oom;
+        }
         if (b.multi_block && d.reg < 16u && b.reg_fixed_var[d.reg] != CEMIT_IR_NO_VAL) {
           const uint32_t mv = b.emit_inst_dst(
               CEMIT_IR_COPY, 0u, w, b.reg_fixed_var[d.reg], lv, CEMIT_IR_NO_VAL, 0u, d.pc);
@@ -498,15 +562,25 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
 
   if (d.kind == HEX_X86_KIND_MOVZX) {
     if ((d.flags & HEX_X86_FLAG_HAS_MODRM) == 0u) return false;
+    // 16-bit destination merges with the old register bits: left to the general emitter.
+    if (w != 32u && w != 64u) return false;
     const uint16_t src_w = (d.opcode2 == 0xb6u) ? 8u : 16u;
     uint32_t sv = CEMIT_IR_NO_VAL;
     if (mod == 3u) {
       if (is_high8_reg(d, d.rm, static_cast<uint8_t>(src_w))) return false;
-      sv = b.read_reg(d.rm);
+      sv = b.read_reg_w(d.rm, static_cast<uint8_t>(src_w));
+      if (sv == CEMIT_IR_NO_VAL) return false;
+      // Only the low src_w bits of the source register are read (movzx eax, cl reads cl only).
+      sv = b.emit_inst(CEMIT_IR_UNOP, CEMIT_UN_ZEXT, src_w, sv, CEMIT_IR_NO_VAL, 0u, d.pc, true);
+      if (b.oom) return false;
     } else {
       sv = b.read_mem_operand(d, src_w);
     }
     if (sv == CEMIT_IR_NO_VAL) return false;
+    if (w == 32u) {
+      b.write_reg_result(d.reg, sv, d.op_size, d.pc);
+      return !b.oom;
+    }
     const uint32_t zv = b.emit_inst_dst(
         CEMIT_IR_UNOP, CEMIT_UN_ZEXT, w, b.alloc_dst_for_reg(d.reg),
         sv, CEMIT_IR_NO_VAL, 0u, d.pc);
@@ -617,24 +691,24 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
             b.write_reg(dst, zv, d.op_size);
             return true;
           }
-          const uint32_t lv = b.read_reg(dst);
-          const uint32_t rv = b.read_reg(rhs_reg);
+          const uint32_t lv = b.read_reg_w(dst, w);
+          const uint32_t rv = b.read_reg_w(rhs_reg, w);
           if (lv == CEMIT_IR_NO_VAL || rv == CEMIT_IR_NO_VAL) return false;
           const uint32_t ov = b.emit_inst_dst(
-              CEMIT_IR_BINOP, binop, w, b.alloc_dst_for_reg(dst), lv, rv, 0u, d.pc);
+              CEMIT_IR_BINOP, binop, w, b.result_dst(dst, d.op_size), lv, rv, 0u, d.pc);
           if (b.oom) return false;
-          b.write_reg(dst, ov, d.op_size);
+          b.write_reg_result(dst, ov, d.op_size, d.pc);
           return true;
         }
         // Memory operand form: e.g. `add eax, dword ptr [rbp - 0x10]` (sub == 3)
         if (sub == 3u) {
-          const uint32_t lv = b.read_reg(d.reg);
+          const uint32_t lv = b.read_reg_w(d.reg, w);
           const uint32_t rv = b.read_mem_operand(d, w);
           if (lv == CEMIT_IR_NO_VAL || rv == CEMIT_IR_NO_VAL) return false;
           const uint32_t ov = b.emit_inst_dst(
-              CEMIT_IR_BINOP, binop, w, b.alloc_dst_for_reg(d.reg), lv, rv, 0u, d.pc);
+              CEMIT_IR_BINOP, binop, w, b.result_dst(d.reg, d.op_size), lv, rv, 0u, d.pc);
           if (b.oom) return false;
-          b.write_reg(d.reg, ov, d.op_size);
+          b.write_reg_result(d.reg, ov, d.op_size, d.pc);
           return true;
         }
         // sub == 1 with memory destination: `add [rbp - 0x10], eax`
@@ -647,16 +721,16 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
       }
 
       if (sub == 5u && (d.flags & HEX_X86_FLAG_HAS_IMM) != 0u) {
-        const uint32_t lv = b.read_reg(0u);
+        const uint32_t lv = b.read_reg_w(0u, w);
         if (lv == CEMIT_IR_NO_VAL) return false;
         uint64_t imm_val = static_cast<uint64_t>(d.imm);
         if (w == 32u) imm_val &= 0xffffffffULL;
         const uint32_t iv = b.emit_const(w, imm_val, d.pc);
         if (b.oom) return false;
         const uint32_t ov = b.emit_inst_dst(
-            CEMIT_IR_BINOP, binop, w, b.alloc_dst_for_reg(0u), lv, iv, 0u, d.pc);
+            CEMIT_IR_BINOP, binop, w, b.result_dst(0u, d.op_size), lv, iv, 0u, d.pc);
         if (b.oom) return false;
-        b.write_reg(0u, ov, d.op_size);
+        b.write_reg_result(0u, ov, d.op_size, d.pc);
         return true;
       }
       return false;
@@ -672,12 +746,12 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
       const uint32_t iv = b.emit_const(w, imm_val, d.pc);
       if (b.oom) return false;
       if (mod == 3u) {
-        const uint32_t lv = b.read_reg(d.rm);
+        const uint32_t lv = b.read_reg_w(d.rm, w);
         if (lv == CEMIT_IR_NO_VAL) return false;
         const uint32_t ov = b.emit_inst_dst(
-            CEMIT_IR_BINOP, binop, w, b.alloc_dst_for_reg(d.rm), lv, iv, 0u, d.pc);
+            CEMIT_IR_BINOP, binop, w, b.result_dst(d.rm, d.op_size), lv, iv, 0u, d.pc);
         if (b.oom) return false;
-        b.write_reg(d.rm, ov, d.op_size);
+        b.write_reg_result(d.rm, ov, d.op_size, d.pc);
         return true;
       }
       const uint32_t lv = b.read_mem_operand(d, w);
@@ -695,27 +769,27 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
     if (w != 32u && w != 64u) return false;
     if (d.opcode == 0x0fu && d.opcode2 == 0xafu &&
         (d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u && mod == 3u) {
-      const uint32_t lv = b.read_reg(d.reg);
-      const uint32_t rv = b.read_reg(d.rm);
+      const uint32_t lv = b.read_reg_w(d.reg, w);
+      const uint32_t rv = b.read_reg_w(d.rm, w);
       if (lv == CEMIT_IR_NO_VAL || rv == CEMIT_IR_NO_VAL) return false;
       const uint32_t ov = b.emit_inst_dst(
-          CEMIT_IR_BINOP, CEMIT_BIN_MUL, w, b.alloc_dst_for_reg(d.reg), lv, rv, 0u, d.pc);
+          CEMIT_IR_BINOP, CEMIT_BIN_MUL, w, b.result_dst(d.reg, d.op_size), lv, rv, 0u, d.pc);
       if (b.oom) return false;
-      b.write_reg(d.reg, ov, d.op_size);
+      b.write_reg_result(d.reg, ov, d.op_size, d.pc);
       return true;
     }
     if ((d.opcode == 0x69u || d.opcode == 0x6bu) &&
         (d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u && mod == 3u) {
-      const uint32_t lv = b.read_reg(d.rm);
+      const uint32_t lv = b.read_reg_w(d.rm, w);
       if (lv == CEMIT_IR_NO_VAL) return false;
       uint64_t imm_val = static_cast<uint64_t>(d.imm);
       if (w == 32u) imm_val &= 0xffffffffULL;
       const uint32_t iv = b.emit_const(w, imm_val, d.pc);
       if (b.oom) return false;
       const uint32_t ov = b.emit_inst_dst(
-          CEMIT_IR_BINOP, CEMIT_BIN_MUL, w, b.alloc_dst_for_reg(d.reg), lv, iv, 0u, d.pc);
+          CEMIT_IR_BINOP, CEMIT_BIN_MUL, w, b.result_dst(d.reg, d.op_size), lv, iv, 0u, d.pc);
       if (b.oom) return false;
-      b.write_reg(d.reg, ov, d.op_size);
+      b.write_reg_result(d.reg, ov, d.op_size, d.pc);
       return true;
     }
     return false;
@@ -729,12 +803,12 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
 
     uint32_t acc = CEMIT_IR_NO_VAL;
     if (d.rm != kRegNone) {
-      const uint32_t bv = b.read_reg(d.rm);
+      const uint32_t bv = b.read_reg_w(d.rm, w);
       if (bv == CEMIT_IR_NO_VAL) return false;
       acc = bv;
     }
     if (d.index_reg != kRegNone) {
-      const uint32_t iv = b.read_reg(d.index_reg);
+      const uint32_t iv = b.read_reg_w(d.index_reg, w);
       if (iv == CEMIT_IR_NO_VAL) return false;
       uint32_t scaled = iv;
       if (d.scale > 1u) {
@@ -777,7 +851,7 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
       acc = b.emit_inst_dst(CEMIT_IR_COPY, 0u, w, b.reg_fixed_var[d.reg], acc, CEMIT_IR_NO_VAL, 0u, d.pc);
       if (b.oom) return false;
     }
-    b.write_reg(d.reg, acc, d.op_size);
+    b.write_reg_result(d.reg, acc, d.op_size, d.pc);
     return true;
   }
 
@@ -1272,6 +1346,7 @@ HexStatus try_emit_x86_64_strict(
       if (!lift_one_x86_insn(builder, d)) {
         return builder.oom ? HEX_ERR_OOM : HEX_ERR_UNSUPPORTED;
       }
+      if (builder.oom) return HEX_ERR_OOM;
     }
   }
   block_inst_off[num_blocks] = static_cast<uint32_t>(builder.insts.size());
@@ -2708,6 +2783,13 @@ static void mark_reg_write(uint8_t reg, uint32_t& gpr_used, uint32_t& gpr_writte
   gpr_written |= (1u << reg);
 }
 
+// 8/16-bit writes merge with the old register value, so the old value is a read (may be a param).
+static void mark_reg_write_w(uint8_t reg, uint8_t width, uint32_t abi_id, uint32_t& gpr_used,
+                             uint32_t& gpr_written, uint32_t& param_used) {
+  if (width == 8u || width == 16u) mark_reg_read(reg, abi_id, gpr_used, gpr_written, param_used);
+  mark_reg_write(reg, gpr_used, gpr_written);
+}
+
 static void mark_mem_regs_read(const HexX86Decoded& d, uint32_t abi_id,
                                uint32_t& gpr_used, uint32_t gpr_written,
                                uint32_t& param_used, bool& uses_stack) {
@@ -3008,7 +3090,7 @@ HexStatus try_emit_x86_64_general(
     if (d.kind == HEX_X86_KIND_POP) {
       uses_stack = true;
       gpr_used |= (1u << 4u);
-      if (d.rm < 16u) mark_reg_write(d.rm, gpr_used, gpr_written);
+      if (d.rm < 16u) mark_reg_write_w(d.rm, d.op_size, abi_id, gpr_used, gpr_written, param_used);
       continue;
     }
 
@@ -3097,13 +3179,14 @@ HexStatus try_emit_x86_64_general(
     if (is_cmovcc_insn(d)) {
       uses_flags = true;
       if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
+      mark_reg_read(d.reg, abi_id, gpr_used, gpr_written, param_used);
       mark_reg_write(d.reg, gpr_used, gpr_written);
       continue;
     }
 
     if (is_setcc_insn(d)) {
       uses_flags = true;
-      if (mod == 3u) mark_reg_write(phys_gpr_index(d, d.rm, 8u), gpr_used, gpr_written);
+      if (mod == 3u) mark_reg_write_w(phys_gpr_index(d, d.rm, 8u), 8u, abi_id, gpr_used, gpr_written, param_used);
       continue;
     }
 
@@ -3127,15 +3210,15 @@ HexStatus try_emit_x86_64_general(
 
     if (d.kind == HEX_X86_KIND_MOV) {
       if (d.opcode >= 0xb0u && d.opcode <= 0xbfu) {
-        mark_reg_write(phys_gpr_index(d, d.rm, d.op_size), gpr_used, gpr_written);
+        mark_reg_write_w(phys_gpr_index(d, d.rm, d.op_size), d.op_size, abi_id, gpr_used, gpr_written, param_used);
       } else if (d.opcode == 0xc6u || d.opcode == 0xc7u) {
-        if (mod == 3u) mark_reg_write(phys_gpr_index(d, d.rm, d.op_size), gpr_used, gpr_written);
+        if (mod == 3u) mark_reg_write_w(phys_gpr_index(d, d.rm, d.op_size), d.op_size, abi_id, gpr_used, gpr_written, param_used);
       } else if (d.opcode == 0x88u || d.opcode == 0x89u) {
         mark_reg_read(phys_gpr_index(d, d.reg, d.op_size), abi_id, gpr_used, gpr_written, param_used);
-        if (mod == 3u) mark_reg_write(phys_gpr_index(d, d.rm, d.op_size), gpr_used, gpr_written);
+        if (mod == 3u) mark_reg_write_w(phys_gpr_index(d, d.rm, d.op_size), d.op_size, abi_id, gpr_used, gpr_written, param_used);
       } else if (d.opcode == 0x8au || d.opcode == 0x8bu) {
         if (mod == 3u) mark_reg_read(phys_gpr_index(d, d.rm, d.op_size), abi_id, gpr_used, gpr_written, param_used);
-        mark_reg_write(phys_gpr_index(d, d.reg, d.op_size), gpr_used, gpr_written);
+        mark_reg_write_w(phys_gpr_index(d, d.reg, d.op_size), d.op_size, abi_id, gpr_used, gpr_written, param_used);
       }
       continue;
     }
@@ -3150,13 +3233,13 @@ HexStatus try_emit_x86_64_general(
       } else {
         const uint8_t src_w = (d.opcode == 0x63u) ? 32u : ((d.opcode2 == 0xb6u || d.opcode2 == 0xbeu) ? 8u : 16u);
         if (mod == 3u) mark_reg_read(phys_gpr_index(d, d.rm, src_w), abi_id, gpr_used, gpr_written, param_used);
-        mark_reg_write(d.reg, gpr_used, gpr_written);
+        mark_reg_write_w(d.reg, d.op_size, abi_id, gpr_used, gpr_written, param_used);
       }
       continue;
     }
 
     if (d.kind == HEX_X86_KIND_LEA) {
-      mark_reg_write(d.reg, gpr_used, gpr_written);
+      mark_reg_write_w(d.reg, d.op_size, abi_id, gpr_used, gpr_written, param_used);
       continue;
     }
 
@@ -3174,7 +3257,7 @@ HexStatus try_emit_x86_64_general(
         mark_reg_write(d.reg, gpr_used, gpr_written);
       } else {
         if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
-        mark_reg_write(d.reg, gpr_used, gpr_written);
+        mark_reg_write_w(d.reg, d.op_size, abi_id, gpr_used, gpr_written, param_used);
       }
       continue;
     }
@@ -4013,15 +4096,21 @@ HexStatus try_emit_x86_64_general(
     if (gi.is_xchg) {
       tb.record_line(d.pc);
       tb.put_indent(indent);
+      // 32-bit xchg reads the low 32 bits and zero-extends both results (SDM: XCHG).
+      const bool xchg32 = (d.op_size == 32u);
       tb.put_str("{ uint64 __t = ");
+      if (xchg32) tb.put_str("(uint32)");
       tb.put_gpr(d.reg);
       tb.put_str("; ");
       tb.put_gpr(d.reg);
       tb.put_str(" = ");
+      if (xchg32) tb.put_str("(uint32)");
       tb.put_gpr(d.rm);
       tb.put_str("; ");
       tb.put_gpr(d.rm);
-      tb.put_str(" = __t; }\n");
+      tb.put_str(" = ");
+      if (xchg32) tb.put_str("(uint32)");
+      tb.put_str("__t; }\n");
       last_was_return = false;
       prev_terminated = false;
       continue;
@@ -4069,11 +4158,31 @@ HexStatus try_emit_x86_64_general(
 
     // PUSH
     if (d.kind == HEX_X86_KIND_PUSH) {
+      const bool push16 = (d.op_size == 16u);
+      const bool has_imm = (d.flags & HEX_X86_FLAG_HAS_IMM) != 0u;
+      const bool has_mem = (d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u;
+      const uint8_t pw = push16 ? 16u : 64u;
       tb.put_indent(indent);
+      // The operand is read before rsp is decremented: `push rsp` stores the old rsp, and
+      // `push [rsp + x]` addresses memory with the old rsp (SDM: PUSH).
+      if (push16 || (!has_imm && (has_mem || d.rm == 4u))) {
+        tb.put_str(push16 ? "{ uint16 __v = " : "{ uint64 __v = ");
+        if (has_imm) {
+          tb.put_imm_u64(mask_imm_by_size(d.imm, pw));
+        } else if (has_mem) {
+          emit_rm_read(tb, d, pw, globals, global_count);
+        } else {
+          emit_gpr_read(tb, d.rm, pw);
+        }
+        tb.put_str(push16 ? "; rsp -= 2; *(uint16*)(uintptr_t)rsp = __v; }\n"
+                          : "; rsp -= 8; *(uint64*)(uintptr_t)rsp = __v; }\n");
+        last_was_return = false;
+        continue;
+      }
       tb.put_str("rsp -= 8; *(uint64*)(uintptr_t)rsp = ");
-      if ((d.flags & HEX_X86_FLAG_HAS_IMM) != 0u) {
+      if (has_imm) {
         tb.put_imm_u64(static_cast<uint64_t>(d.imm));
-      } else if ((d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u) {
+      } else if (has_mem) {
         emit_rm_read(tb, d, 64u, globals, global_count);
       } else if (d.rm < 16u) {
         tb.put_gpr(d.rm);
@@ -4087,12 +4196,25 @@ HexStatus try_emit_x86_64_general(
 
     // POP
     if (d.kind == HEX_X86_KIND_POP) {
+      const bool pop16 = (d.op_size == 16u);
       tb.put_indent(indent);
-      if (d.rm < 16u) {
-        tb.put_gpr(d.rm);
-        tb.put_str(" = *(uint64*)(uintptr_t)rsp; ");
+      if (d.rm == 4u) {
+        // pop rsp: the loaded value becomes rsp; the +8 increment is overwritten (SDM: POP ESP).
+        tb.put_str(pop16 ? "rsp = (rsp & ~0xFFFFULL) | *(uint16*)(uintptr_t)rsp;\n"
+                         : "rsp = *(uint64*)(uintptr_t)rsp;\n");
+      } else {
+        if (d.rm < 16u) {
+          tb.put_gpr(d.rm);
+          if (pop16) {
+            tb.put_str(" = (");
+            tb.put_gpr(d.rm);
+            tb.put_str(" & ~0xFFFFULL) | *(uint16*)(uintptr_t)rsp; ");
+          } else {
+            tb.put_str(" = *(uint64*)(uintptr_t)rsp; ");
+          }
+        }
+        tb.put_str(pop16 ? "rsp += 2;\n" : "rsp += 8;\n");
       }
-      tb.put_str("rsp += 8;\n");
       last_was_return = false;
       continue;
     }
@@ -4354,9 +4476,19 @@ HexStatus try_emit_x86_64_general(
         emit_cc_expr(tb, cc);
       }
       tb.put_str(") ");
-      emit_gpr_write_prefix(tb, d.reg, w, true);
-      emit_rm_read(tb, d, w, globals, global_count);
-      emit_gpr_write_suffix(tb, w, true);
+      if (w == 32u) {
+        // 32-bit CMOV zero-extends the destination even when the condition is false (SDM: CMOVcc).
+        emit_gpr_write_prefix(tb, d.reg, w, true);
+        emit_rm_read(tb, d, w, globals, global_count);
+        tb.put_str("; else ");
+        emit_gpr_write_prefix(tb, d.reg, w, true);
+        emit_gpr_read(tb, d.reg, w);
+        emit_gpr_write_suffix(tb, w, true);
+      } else {
+        emit_gpr_write_prefix(tb, d.reg, w, true);
+        emit_rm_read(tb, d, w, globals, global_count);
+        emit_gpr_write_suffix(tb, w, true);
+      }
       last_was_return = false;
       continue;
     }
@@ -4480,7 +4612,8 @@ HexStatus try_emit_x86_64_general(
           tb.put_str("rdx = (rdx & ~0xFFFFULL) | (((int16)rax < 0) ? 0xFFFFULL : 0ULL);\n");
         }
       } else {
-        const uint8_t src_w = (d.opcode == 0x63u) ? 32u : ((d.opcode2 == 0xbeu) ? 8u : 16u);
+        const uint8_t src_w = (d.opcode == 0x63u) ? ((w == 64u) ? 32u : w)
+                                                  : ((d.opcode2 == 0xbeu) ? 8u : 16u);
         emit_gpr_write_prefix(tb, d.reg, w);
         tb.put_str("(uint64)(int64)(");
         tb.put_str(width_to_int_type(src_w));

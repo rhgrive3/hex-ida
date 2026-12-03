@@ -1335,6 +1335,139 @@ void test_wave33_track_b_readability() {
   std::printf("  [PASS] Wave 33 Track B: B1 fusion/liveness/test-self, B2 clean casts, B3 decl pruning + linemap\n");
 }
 
+// --- Width / register-write regression tests (Intel SDM Vol. 2 + Vol. 1 3.4.1.1) ---
+// These compile and RUN the emitted C (clang) and compare its return value with the value the
+// x86-64 instruction sequence defines, so they check semantics, not just emitted text.
+
+// Decompile `code`, compile the emitted C with a driver that calls it with the SysV args in
+// `args` (only as many as the emitted signature declares), run it, and return the printed value.
+bool decompile_and_run_u64(const char* name, const uint8_t* code, uint32_t len,
+                           const uint64_t args[6], uint64_t* out_value) {
+  const HexStatus st = hex_engine_decompile_x86_64(
+      code, len, 0x401000ULL, name, static_cast<uint32_t>(std::strlen(name)),
+      HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY);
+  if (st != HEX_OK) return false;
+  const std::string text = get_emitted_text();
+  const std::string head = std::string(" ") + name + "(";
+  const size_t p = text.find(head);
+  if (p == std::string::npos) return false;
+  const size_t open = p + head.size();
+  const size_t close = text.find(')', open);
+  if (close == std::string::npos) return false;
+  const std::string params = text.substr(open, close - open);
+  size_t nparams = 0;
+  if (params != "void" && !params.empty()) {
+    nparams = 1;
+    for (char ch : params) {
+      if (ch == ',') ++nparams;
+    }
+  }
+  std::string call;
+  for (size_t i = 0; i < nparams && i < 6; ++i) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%s%lluULL", i == 0 ? "" : ", ",
+                  static_cast<unsigned long long>(args[i]));
+    call += buf;
+  }
+  char dir_tmpl[] = "/tmp/hex-x86-run-XXXXXX";
+  if (mkdtemp(dir_tmpl) == nullptr) return false;
+  const std::string dir = dir_tmpl;
+  const std::string src_path = dir + "/emitted.c";
+  const std::string bin_path = dir + "/emitted";
+  const std::string out_path = dir + "/out.txt";
+  const std::string prog = "#include <stdio.h>\n" + text +
+                           "\nint main(void) { printf(\"%llu\\n\", (unsigned long long)" + name +
+                           "(" + call + ")); return 0; }\n";
+  bool ok = false;
+  if (std::FILE* fp = std::fopen(src_path.c_str(), "wb")) {
+    ok = std::fwrite(prog.data(), 1, prog.size(), fp) == prog.size();
+    ok = (std::fclose(fp) == 0) && ok;
+  }
+  if (ok) {
+    const std::string cmd = "clang -std=c11 -w -o '" + bin_path + "' '" + src_path + "' && '" +
+                            bin_path + "' > '" + out_path + "'";
+    ok = (std::system(cmd.c_str()) == 0);
+  }
+  if (ok) {
+    if (std::FILE* fp = std::fopen(out_path.c_str(), "rb")) {
+      unsigned long long v = 0;
+      ok = (std::fscanf(fp, "%llu", &v) == 1);
+      std::fclose(fp);
+      if (ok) *out_value = static_cast<uint64_t>(v);
+    } else {
+      ok = false;
+    }
+  }
+  const std::string cleanup = "rm -rf '" + dir + "'";
+  (void)std::system(cleanup.c_str());
+  return ok;
+}
+
+void test_regression_width_semantics_run() {
+  const uint64_t args[6] = {0xf1e2d3c4b5a69788ULL, 0x0123456789abcdefULL, 0xfedcba9876543210ULL,
+                            0x8f7e6d5c4b3a2918ULL, 0x7fffffffULL << 32 | 0x80000001ULL, 0xffffffffULL};
+  struct Case {
+    const char* name;
+    std::vector<uint8_t> code;
+    uint64_t expected;
+  };
+  const std::vector<Case> cases = {
+      // movzx: the source is read at its own width (8 bits for 0F B6), then zero-extended.
+      {"rw_movzx_src8", {0x0f, 0xb6, 0xc1, 0x48, 0x6b, 0xc0, 0x1f, 0xc3},  // movzx eax, cl; imul rax, rax, 31
+       0x18ULL * 31ULL},
+      // 32-bit register write zero-extends bits 63:32 (mov eax, ecx; imul rax, rax, 31).
+      {"rw_mov32_zext", {0x89, 0xc8, 0x48, 0x6b, 0xc0, 0x1f, 0xc3},
+       static_cast<uint64_t>(static_cast<uint32_t>(0x4b3a2918u)) * 31ULL},
+      // 32-bit add zero-extends: 0xffffffff + 0x4b3a2918 truncated to 32 bits, then 64-bit copy.
+      {"rw_add32_zext", {0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, 0x01, 0xc8, 0x48, 0x89, 0xc0, 0xc3},
+       0x4b3a2917ULL},
+      // 8-bit write keeps the other 56 bits of rax: mov rax, -1; mov al, cl.
+      {"rw_mov8_keeps_hi", {0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x88, 0xc8, 0xc3},
+       0xffffffffffffff18ULL},
+      // 16-bit push/pop keeps the other 48 bits of rcx: push ax; pop cx; mov rax, rcx.
+      {"rw_push16_pop16", {0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x66, 0x50,
+                           0x66, 0x59, 0x48, 0x89, 0xc8, 0xc3},
+       0x8f7e6d5c4b3a7788ULL},
+      // xchg eax, ecx (91): both results zero-extended; then mov rax, rcx -> rcx == 1.
+      {"rw_xchg32_91", {0x48, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x91, 0x48, 0x89, 0xc8, 0xc3},
+       1ULL},
+      // xchg r8d, eax (41 90): zero-extends both; then mov rax, r8 -> 0xffffffff.
+      {"rw_xchg32_r8", {0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, 0x41, 0x90, 0x4c, 0x89, 0xc0, 0xc3},
+       0xffffffffULL},
+      // push rsp stores the OLD rsp: push rsp; pop rax; rax -= rsp -> 0.
+      {"rw_push_rsp", {0x54, 0x58, 0x48, 0x29, 0xe0, 0xc3}, 0ULL},
+      // pop rsp: rsp = [old rsp] with no extra +8. rsp moves from init to init-16, so rax = 16.
+      {"rw_pop_rsp", {0x48, 0x89, 0xe3, 0x48, 0x89, 0xe0, 0x48, 0x83, 0xe8, 0x10, 0x50, 0x5c,
+                      0x48, 0x89, 0xd8, 0x48, 0x29, 0xe0, 0x48, 0x83, 0xc4, 0x10, 0xc3},
+       16ULL},
+      // cmovne r32 with a false condition still zero-extends eax (cmp rdi, rdi -> ZF=1).
+      {"rw_cmov32_false", {0x48, 0xb8, 0x05, 0x00, 0x00, 0x00, 0xaa, 0xaa, 0xaa, 0xaa, 0x48, 0x39, 0xff,
+                           0x0f, 0x45, 0xc1, 0x48, 0x83, 0xc0, 0x00, 0xc3},
+       5ULL},
+      // cmove r32 with a true condition copies ecx zero-extended.
+      {"rw_cmov32_true", {0x48, 0xb8, 0x05, 0x00, 0x00, 0x00, 0xaa, 0xaa, 0xaa, 0xaa, 0x48, 0x39, 0xff,
+                          0x0f, 0x44, 0xc1, 0x48, 0x83, 0xc0, 0x00, 0xc3},
+       0x4b3a2918ULL},
+      // movsxd rax, edi (REX.W): sign-extend 32 -> 64.
+      {"rw_movsxd_rexw", {0x48, 0x63, 0xc7, 0xc3}, 0xffffffffb5a69788ULL},
+  };
+  for (const Case& c : cases) {
+    uint64_t got = 0;
+    const bool ok = decompile_and_run_u64(c.name, c.code.data(), static_cast<uint32_t>(c.code.size()), args, &got);
+    if (!ok) {
+      std::fprintf(stderr, "FAIL: %s could not be decompiled, compiled, and run\n", c.name);
+      ++g_failures;
+      continue;
+    }
+    if (got != c.expected) {
+      std::fprintf(stderr, "FAIL: %s expected 0x%llx got 0x%llx\n", c.name,
+                   static_cast<unsigned long long>(c.expected), static_cast<unsigned long long>(got));
+      ++g_failures;
+    }
+  }
+  std::printf("  [PASS] width/zero-extension/partial-register semantics (run emitted C, %zu cases)\n", cases.size());
+}
+
 }  // namespace
 
 int main() {
@@ -1354,6 +1487,7 @@ int main() {
   test_zero_goto_state_machine_and_main();
   test_wave32_readability_and_compare_fusion();
   test_wave33_track_b_readability();
+  test_regression_width_semantics_run();
 
   if (g_failures == 0) {
     std::printf("test_x86_64_decomp_native (ASan+UBSan): ALL PASS\n");
