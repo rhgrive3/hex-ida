@@ -144,8 +144,9 @@
       "requires": [
         "WO2-A"
       ],
-      "status": "pending",
-      "evidence": []
+      "status": "in_progress",
+      "evidence": [],
+      "note": "Stage 0 day-1 obligation delivered: js/platform/work-budget.js (WorkBudget/AbortError/UNLIMITED, HEX_ROADMAP_V3 §6.1, WO4 §4.1) with tests/platform/work-budget.test.mjs; G-CLOCK gate tools/validation/no-clock-decisions.mjs + clock-decisions-baseline.json wired into npm run check (clock:test). No exact-SHA CI evidence yet."
     },
     {
       "id": "WO5-A",

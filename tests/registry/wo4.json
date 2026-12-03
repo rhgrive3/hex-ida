@@ -930,6 +930,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/platform/work-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/query/issue-3940-reward-action-classification.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -1029,6 +1034,11 @@
     },
     {
       "path": "tests/v6-auto-analysis-queue.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/validation/no-clock-decisions.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
