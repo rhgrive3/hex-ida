@@ -107,7 +107,7 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
   };
 
   if (source.size < 16n) return [];
-  const headerPrefix = prefix.byteLength >= 64 ? prefix : await readChunk(0n, Math.min(64, Number(source.size)));
+  const headerPrefix = prefix && prefix.byteLength >= 64 ? prefix : await readChunk(0n, Math.min(64, Number(source.size)));
   if (headerPrefix.byteLength < 16 || headerPrefix[0] !== 0x7f || headerPrefix[1] !== 0x45 || headerPrefix[2] !== 0x4c || headerPrefix[3] !== 0x46) {
     return [];
   }
