@@ -1,3 +1,4 @@
+// @ts-check
 /* Shared line icons for product chrome.
  *
  * The primary navigation used to print Unicode glyphs (⌕ ⌘ ☷ ✓) as its icons.

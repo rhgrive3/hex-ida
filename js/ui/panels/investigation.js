@@ -1,6 +1,7 @@
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
 import { addrHex } from '../../format.js';
 import { goalLabel } from '../../goals.js';
+import { recordPinpointEvidence } from '../../analysis/pinpoint-evidence-store.js';
 import { VERDICT } from '../../evidence.js';
 import { investigationServiceFor } from '../../analysis/investigation-service.js';
 import { pick } from '../../i18n.js';
@@ -421,9 +422,14 @@ export function showCandidates(app, goal) {
     const candidates = result.ranked?.candidates || [];
     appendCompleteness(host, result, {
       app,
-      onContinue: () => { sheet.destroy(); showCandidates(app, goal); },
+      onContinue: async () => {
+        await investigationServiceFor(app).continueStrings?.({ signal:controller.signal }).catch(() => {});
+        sheet.destroy();
+        showCandidates(app, goal);
+      },
     });
     const pin = result.pin;
+    recordPinpointEvidence(app?.pinpointEvidence, { goal, query: goal?.text || goalLabel(goal) || '', epoch: initialGen ?? app?.backend?.gen ?? 0, candidates, pinpointResult: pin });
     const findCandidateByAddr = (targetAddr) => {
       if (targetAddr == null) return null;
       try {
@@ -550,7 +556,11 @@ export function showOverview(app) {
     void app.persistAnalysisSession?.(['autoReport', 'lastGoal']);
     appendCompleteness(host, result, {
       app,
-      onContinue: () => { sheet.destroy(); showOverview(app); },
+      onContinue: async () => {
+        await investigationServiceFor(app).continueStrings?.({ signal:controller.signal }).catch(() => {});
+        sheet.destroy();
+        showOverview(app);
+      },
     });
     const report = result.report;
     const summary = list();
