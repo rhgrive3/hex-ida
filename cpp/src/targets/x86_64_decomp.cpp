@@ -2881,6 +2881,33 @@ HexStatus try_emit_x86_64_general(
       continue;
     }
 
+    // XCHG r32/r64, r32/r64 (87 /r, register form only; [REX] 87 modrm with mod == 3).
+    // The memory form (an implicitly locked swap) and the 8/16-bit forms stay unsupported.
+    {
+      const bool x_rex = ((b0 & 0xf0u) == 0x40u);
+      const uint32_t x_op = x_rex ? off + 1u : off;
+      if (x_op + 1u < byte_len && bytes[x_op] == 0x87u && (bytes[x_op + 1u] >> 6u) == 3u) {
+        const uint8_t rex = x_rex ? b0 : 0u;
+        const uint8_t modrm = bytes[x_op + 1u];
+        hex::mem_set(&gi.d, 0, sizeof(HexX86Decoded));
+        gi.d.pc = cur_pc;
+        gi.d.length = static_cast<uint8_t>(x_rex ? 3u : 2u);
+        gi.d.opcode = 0x87u;
+        gi.d.modrm = modrm;
+        gi.d.op_size = (rex & 0x08u) ? 64u : 32u;
+        gi.d.kind = HEX_X86_KIND_MOV;
+        gi.d.valid = 1u;
+        gi.d.reg = static_cast<uint8_t>(((modrm >> 3u) & 7u) | ((rex & 4u) << 1u));
+        gi.d.rm = static_cast<uint8_t>((modrm & 7u) | ((rex & 1u) << 3u));
+        gi.d.index_reg = kRegNone;
+        gi.is_xchg = 1u;
+        off += gi.d.length;
+        ++insn_count;
+        ++valid_insn_count;
+        continue;
+      }
+    }
+
     // Special 1-byte `leave` (0xC9)
     if (b0 == 0xc9u) {
       gi.d.pc = cur_pc;
