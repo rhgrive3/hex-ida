@@ -55,7 +55,7 @@ test('WO-3 L1/L2: proven vs candidate edge kinds, ObjC override fail-closed, vta
     ],
     vtables: [{ addr: vtableAddr, className: 'GameState', slots: [fnTarget] }],
     vtableCallSites: [
-      { vtableAddr, slotIndex: 0, caller: fnVtableUnique, site: 0x1810n, overrideCount: 1 },
+      { vtableAddr, slotIndex: 0, caller: fnVtableUnique, site: 0x1810n, overrideCount: 1, hierarchyComplete: true },
       { vtableAddr, slotIndex: 0, caller: fnVtablePoly, site: 0x1a10n, overrideCount: 3 },
     ],
   }, symbols);

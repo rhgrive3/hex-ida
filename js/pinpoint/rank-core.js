@@ -399,8 +399,28 @@ export function rankAndDecideFieldCandidates(candidates, universe, opts = {}) {
   const unverifiedContenderCount = Number.isSafeInteger(o.unverifiedContenderCount) && o.unverifiedContenderCount > 0
     ? o.unverifiedContenderCount
     : 0;
+  let hasReachableUnverifiedContender = unverifiedContenderCount > 0;
+  if (!hasReachableUnverifiedContender && o.budgetExhausted === true && ranked.length >= 2) {
+    const topLo = decision.top?.fusion?.logOdds ?? -Infinity;
+    for (let i = 1; i < ranked.length; i++) {
+      const c = ranked[i];
+      if (!c || isCandidateVerified(c)) continue;
+      if (upperBoundLogOdds(c, o) > topLo - CONFIRM_MARGIN_LN) {
+        hasReachableUnverifiedContender = true;
+        break;
+      }
+    }
+  }
   if (o.budgetExhausted === true && !missing.includes('verification-budget')) {
     missing.push('verification-budget');
+  }
+  if (hasReachableUnverifiedContender) {
+    if (!missing.includes('unverified-contender')) missing.push('unverified-contender');
+    if (verdict === VERDICT.CONFIRMED) {
+      const pVal = decision.top?.fusion?.probability ?? 0;
+      const canLikely = pVal >= LIKELY_P_FLOOR && decision.margin >= LIKELY_MARGIN_LN;
+      verdict = canLikely ? VERDICT.LIKELY : VERDICT.AMBIGUOUS;
+    }
   }
 
   const top = decision.top || null;

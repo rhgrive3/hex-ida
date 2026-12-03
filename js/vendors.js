@@ -38,7 +38,6 @@ const VENDOR_PATTERNS = [
   { vendor: 'Crypto++', kind: 'crypto', re: /\bCryptoPP::/ },
   { vendor: 'Apple StoreKit', kind: 'purchase', re: /^_?\$s8StoreKit|^_+SK(?:Payment|Product|Receipt|Storefront|Store)/ },
   { vendor: 'AppLovin', kind: 'ads', re: /applovin|\bmax(mediation|adview|reward)/i },
-  { vendor: 'AppLovin MAX', kind: 'ads', re: /^MA(?:Banner|Rewarded|Interstitial|Native|AppOpen|Ad(?:View|Format|Info|Error|Load)?|Sdk|Mediation|Adapter)/ },
   /* Meta's FB-prefixed ad classes (FBInterstitialAd, FBAdView …) must not fall into the generic `interstitialad` rule below. */
   { vendor: 'Meta Audience Network', kind: 'ads', re: /^_?FB(?:Ad[A-Z]|NativeAd|NativeBannerAd|InterstitialAd|RewardedVideoAd|RewardedInterstitialAd|MediaView|AudienceNetwork)/ },
   { vendor: 'Google Mobile Ads', kind: 'ads', re: /admob|googlemobileads|gadmob|interstitialad|\bgad(?:rewarded|interstitial|banner|native|appopen|ad[a-z])/i, textRe: /admob|googlemobileads|gadmob|\bGAD(?:Ad[A-Z]|Rewarded|Interstitial|Banner|Native|AppOpen|MobileAds|Request)/ },
@@ -82,7 +81,7 @@ const VENDOR_PATTERNS = [
   { vendor: 'Leanplum', kind: 'marketing', re: /leanplum/i },
   { vendor: 'Swrve', kind: 'marketing', re: /swrve/i },
   { vendor: 'OneSignal', kind: 'marketing', re: /onesignal/i },
-  { vendor: 'Helpshift', kind: 'support', re: /helpshift|^HS(?:Chat|SDK|Session|Support|Core|FAQ|Conversation|Campaign)/i },
+  { vendor: 'Helpshift', kind: 'support', re: /helpshift/i },
   { vendor: 'Zendesk', kind: 'support', re: /zendesk/i },
 
   { vendor: 'Google Toolbox', kind: 'library', re: /gtmsession|gtmapp|googletoolbox/i },
@@ -559,6 +558,23 @@ export function learnVendors(classNames) {
   for (const n of names) {
     const hit = matchPattern(n);
     if (hit && hit.vendor) corroboratedVendors.add(hit.vendor);
+  }
+  const TWO_CHAR_CORROBORATION_PATTERNS = [
+    { vendor: 'AppLovin MAX', re: /^_?MA(?:Banner|Rewarded|Interstitial|Native|AppOpen|Ad(?:View|Format|Info|Error|Load)?|Sdk|Mediation|Adapter)/ },
+    { vendor: 'Helpshift', re: /^_?HS(?:Chat|SDK|Session|Support|Core|FAQ|Conversation|Campaign)/ },
+  ];
+  for (const rule of TWO_CHAR_CORROBORATION_PATTERNS) {
+    if (corroboratedVendors.has(rule.vendor)) continue;
+    let matches = 0;
+    for (const n of names) {
+      if (typeof n === 'string' && rule.re.test(n)) {
+        matches++;
+        if (matches >= 2) {
+          corroboratedVendors.add(rule.vendor);
+          break;
+        }
+      }
+    }
   }
   for (const [p, hit] of Object.entries(VENDOR_PREFIXES)) {
     if (p.length <= 2 && !corroboratedVendors.has(hit.vendor)) continue;

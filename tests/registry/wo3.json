@@ -307,6 +307,11 @@
       "path": "tests/wo3-stage-c.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wo3-structural-remediation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }

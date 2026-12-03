@@ -26,7 +26,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { EVIDENCE, FAMILY } from '../../js/evidence.js';
+import {
+  EVIDENCE,
+  FAMILY,
+  CORRELATED_EVIDENCE_GROUPS,
+  poolCorrelatedEvidence,
+  evidence as mintEvidence,
+  fuse,
+  decide,
+} from '../../js/evidence.js';
+
+export { CORRELATED_EVIDENCE_GROUPS, poolCorrelatedEvidence };
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..', '..');
@@ -107,41 +117,7 @@ const DEFAULT_FAMILY_CAPS = Object.freeze({
 const ALLOWED_FAMILIES = new Set(REQUIRED_FAMILIES);
 const ALLOWED_KINDS = new Set(['verified', 'fact', 'inference']);
 
-/* WO-3 L7: Correlated observation groups — codes derived from the same underlying
-   call-graph / locality observation must not be double-counted multiplicatively. */
-export const CORRELATED_EVIDENCE_GROUPS = Object.freeze({
-  'call-graph-edge': Object.freeze(['fn-callee-match', 'fn-callee-candidate', 'fn-caller-match', 'fn-va-locality-core']),
-});
-
 export const WO3_SINGLE_EVIDENCE_MAX_LR = 200;
-
-export function poolCorrelatedEvidence(evidenceItems = []) {
-  const codeToGroup = new Map();
-  for (const [group, codes] of Object.entries(CORRELATED_EVIDENCE_GROUPS)) {
-    for (const c of codes) codeToGroup.set(c, group);
-  }
-  const bestByGroup = new Map();
-  const out = [];
-  for (const item of evidenceItems || []) {
-    if (!item || !item.code) continue;
-    const grp = codeToGroup.get(item.code);
-    if (!grp) {
-      out.push(item);
-      continue;
-    }
-    const lr = Number(item.lr ?? (Object.hasOwn(EVIDENCE, item.code) ? EVIDENCE[item.code].lr : 1));
-    const strength = item.strength != null ? Number(item.strength) : 1;
-    const score = (Number.isFinite(lr) && lr > 0 ? Math.log(lr) : 0) * (Number.isFinite(strength) ? strength : 1);
-    const prev = bestByGroup.get(grp);
-    if (!prev || score > prev.score || (score === prev.score && String(item.code) < String(prev.item.code))) {
-      bestByGroup.set(grp, { score, item });
-    }
-  }
-  for (const grp of Array.from(bestByGroup.keys()).sort(cmpStr)) {
-    out.push(bestByGroup.get(grp).item);
-  }
-  return out;
-}
 
 const FAMILY_TO_GROUP = Object.freeze({
   name: 'metadata',
@@ -506,113 +482,46 @@ export function estimateFamilyCaps(records, lrTable) {
 
 /* ── Lightweight scorer using fitted table ────────────────────── */
 
-function scoreCandidateWithTable(cand, priorCandidates, lrTable, familyCaps) {
-  const n = Math.max(2, (priorCandidates || 200) + 40);
-  const prior = 1 / n;
-  let logOdds = LN(prior / (1 - prior));
-
-  const posPerFam = new Map();
-  const counted = new Map();
-  const groupNet = new Map();
-  let identifying = 0;
-  let nameScore = 0;
-  let verifiedCount = 0;
-
-  const items = [];
+function scoreCandidateWithTable(cand, priorCandidates, lrTable, familyCaps, calibration = null) {
+  const minted = [];
   for (const ev of cand.evidence || []) {
+    if (!ev?.code) continue;
     const entry = lrTable[ev.code];
     if (!entry) continue;
     const strength = ev.strength ?? 1;
-    const rawDelta = LN(Math.max(MIN_LR, entry.lr)) * strength;
-    items.push({
-      code: ev.code,
-      family: entry.family,
-      kind: entry.kind,
-      id: Boolean(entry.id),
-      rawDelta,
-      absDelta: Math.abs(rawDelta),
-    });
+    minted.push(mintEvidence(ev.code, strength, ev.detail || null, entry.lr));
   }
-  items.sort((a, b) => b.absDelta - a.absDelta || cmpStr(a.code, b.code));
-
-  for (const it of items) {
-    let delta = it.rawDelta;
-    if (delta > 0) {
-      const key = it.family + ':' + it.code;
-      const nth = counted.get(key) || 0;
-      counted.set(key, nth + 1);
-      if (nth > 0) delta /= (1 + nth * 1.2);
-      if (it.family === 'name') {
-        nameScore = Math.max(nameScore, it.rawDelta);
-      }
-      const cap = Object.hasOwn(familyCaps, it.family) ? LN(familyCaps[it.family]) : LN(20);
-      const used = posPerFam.get(it.family) || 0;
-      const room = Math.max(0, cap - used);
-      if (delta > room) delta = room;
-      posPerFam.set(it.family, used + delta);
+  const tableCaps = {};
+  if (familyCaps && typeof familyCaps === 'object') {
+    for (const [fam, capVal] of Object.entries(familyCaps)) {
+      if (Number.isFinite(capVal) && capVal > 1) tableCaps[fam] = capVal;
     }
-    logOdds += delta;
-    if (delta > 0 && it.id) identifying++;
-    if (delta > 0 && it.kind === 'verified') verifiedCount++;
-    const grp = FAMILY_TO_GROUP[it.family] || 'metadata';
-    groupNet.set(grp, (groupNet.get(grp) || 0) + delta);
   }
-
-  const isVerified = Boolean(cand.verified || verifiedCount > 0);
-  if (!isVerified) {
-    const unverifiedCeil = LN(0.97 / 0.03);
-    if (logOdds > unverifiedCeil) logOdds = unverifiedCeil;
-  }
-
-  const positiveGroups = [];
-  for (const [grp, net] of groupNet.entries()) {
-    if (net > 0) positiveGroups.push(grp);
-  }
-  positiveGroups.sort(cmpStr);
-
-  const probability = 1 / (1 + Math.exp(-logOdds));
+  const f = fuse(minted, {
+    candidates: Math.max(2, Number(priorCandidates || 200)),
+    familyCaps: tableCaps,
+    ...(Array.isArray(calibration) && calibration.length >= 2 ? { calibration } : {}),
+  });
   return {
-    logOdds,
-    probability,
-    verified: isVerified,
-    identifying,
-    nameScore,
-    independentGroups: positiveGroups.length,
-    groups: positiveGroups,
+    fusion: f,
+    logOdds: f.logOdds,
+    probability: f.probability,
+    verified: Boolean(cand.verified || f.verified),
+    identifying: f.identifying,
+    nameScore: 0,
+    independentGroups: f.independentGroups,
+    groups: f.groups || [],
   };
 }
 
 function decideScoredQuery(scored) {
   if (!scored.length) return 'none';
-  const top = scored[0];
-  const runner = scored[1] || null;
-  const margin = runner ? top.logOdds - runner.logOdds : Infinity;
-  const hasUnverifiedRival = Boolean(
-    top.nameScore > 0
-    && scored.slice(1).some((r) => !r.verified && r.nameScore >= top.nameScore - 1e-12)
-  );
-  const canConfirm = Boolean(
-    top.identifying > 0
-    && top.verified
-    && !hasUnverifiedRival
-    && top.independentGroups >= 3
-    && top.calP >= 0.99
-    && margin >= LN(20)
-  );
-  if (canConfirm) return 'confirmed';
-
-  const trustedTwoGroup = top.independentGroups === 2
-    && top.groups.includes('metadata')
-    && top.groups.includes('structural');
-  const canLikely = Boolean(
-    top.identifying > 0
-    && (top.independentGroups >= 3 || trustedTwoGroup)
-    && top.calP >= 0.85
-    && margin >= LN(4)
-  );
-  if (canLikely) return 'likely';
-  if (top.calP >= 0.05) return 'ambiguous';
-  return 'none';
+  const cands = scored.map((s) => ({
+    ...s.cand,
+    fusion: s.fusion,
+    verified: s.verified,
+  }));
+  return decide(cands, { allowTrustedTwoGroup: true }).verdict;
 }
 
 /* ── Monotone PAV isotonic calibration curve ──────────────────── */
@@ -848,12 +757,14 @@ function evaluateRecordsState(records, lrTable, familyCaps, calibrationCurve) {
     if (!cands.length) continue;
     state.queries++;
     const scored = cands.map((c) => {
-      const s = scoreCandidateWithTable(c, rec.priorCandidates || rec.universe || 200, lrTable, familyCaps);
+      const s = scoreCandidateWithTable(c, rec.priorCandidates || rec.universe || 200, lrTable, familyCaps, calibrationCurve);
+      const rawLo = typeof s.fusion?.rawLogOdds === 'number' ? s.fusion.rawLogOdds : s.logOdds;
+      const rawP = 1 / (1 + Math.exp(-rawLo));
       return {
         cand: c,
         ...s,
-        rawP: s.probability,
-        calP: applyCalibration(s.probability, calibrationCurve),
+        rawP,
+        calP: s.probability,
       };
     });
     scored.sort((a, b) => b.logOdds - a.logOdds || a.cand.rank - b.cand.rank);

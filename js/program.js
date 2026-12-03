@@ -681,7 +681,8 @@ export class ProgramIndex {
           const site = toBigIntAddr(item.site ?? item.insnAddr);
           const from = toBigIntAddr(item.from ?? item.caller) ?? (site != null ? this.functionStartOf(site) : null);
           if (from == null) continue;
-          const hasUniqueReceiver = Boolean(item.receiverClass && item.selector && !item.subclassOverrides && (item.overrideCount == null || item.overrideCount <= 1));
+          const hasExplicitNoOverride = item.subclassOverrides === false || (item.hierarchyComplete === true && item.overrideCount === 1);
+          const hasUniqueReceiver = Boolean(item.receiverClass && item.selector && hasExplicitNoOverride && item.subclassOverrides !== true && (item.overrideCount == null || item.overrideCount <= 1));
           const kind = hasUniqueReceiver ? EDGE_KINDS.INDIRECT_RESOLVED : EDGE_KINDS.OBJC_SELECTOR_NAME;
           const how = hasUniqueReceiver ? 'objc-resolved-receiver' : 'objc-selector-ambiguous-override';
           record(from, site ?? from, kind, {
@@ -878,7 +879,7 @@ export class ProgramIndex {
             const site = toBigIntAddr(cs.site ?? cs.addr);
             const fn = toBigIntAddr(cs.caller) ?? (site != null ? this.functionStartOf(site) : null);
             if (fn == null) continue;
-            const isUniqueOverride = Boolean(cs.uniqueOverride === true || cs.overrideCount === 1);
+            const isUniqueOverride = Boolean(cs.hierarchyComplete === true && (cs.uniqueOverride === true || cs.overrideCount === 1));
             const kind = isUniqueOverride ? EDGE_KINDS.INDIRECT_RESOLVED : EDGE_KINDS.VTABLE_SLOT;
             const how = isUniqueOverride ? 'vtable-unique-override' : 'vtable-blr-slot';
             record(fn, site ?? fn, kind, {
@@ -959,8 +960,20 @@ export class ProgramIndex {
     const includeSet = resolveIncludeSet(opts.include);
     const budget = opts.budget || null;
 
-    if (startAddr == null || limit <= 0 || includeSet.size === 0) {
+    if (startAddr == null || includeSet.size === 0) {
       return completeness([], this.callsCapped, 'calls', false, this.queryIncompleteReason, false);
+    }
+    if (limit <= 0) {
+      let hasAny = false;
+      for (let probe = lowerBoundDirect(this.callFrom, startAddr); probe < this.callFrom.length; probe++) {
+        const probeSite = this.callFrom[probe];
+        if (endAddr != null && probeSite >= endAddr) break;
+        if (includeSet.has(this._directEdgeKindAt(probe))) {
+          hasAny = true;
+          break;
+        }
+      }
+      return completeness([], this.callsCapped, 'calls', hasAny, this.queryIncompleteReason, false);
     }
 
     const outMap = new Map();

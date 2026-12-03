@@ -33,8 +33,8 @@ test('WO-3 L6: EVIDENCE table has zero inference entries with id=true; fn-callee
   assert.equal(EVIDENCE['fn-callee-candidate']?.id, false);
   assert.equal(EVIDENCE['fn-va-locality-core']?.kind, 'inference');
   assert.equal(EVIDENCE['fn-va-locality-core']?.id, false);
-  assert.equal(EVIDENCE['fn-callee-match']?.kind, 'fact');
-  assert.equal(EVIDENCE['fn-callee-match']?.id, true);
+  assert.equal(EVIDENCE['fn-callee-match']?.kind, 'inference');
+  assert.equal(EVIDENCE['fn-callee-match']?.id, false);
 
   for (const [code, meta] of Object.entries(EVIDENCE)) {
     if (meta.kind === 'inference') {
@@ -110,6 +110,7 @@ test('WO-3 L6: Pinpoint BFS emits fn-callee-candidate (inference, id:false) for 
 
   const allEv = res.candidates.flatMap((c) => c.evidence || []);
   const rate = computeFactFromCandidateRate(allEv);
+  assert.ok(rate.candidateDerived >= 1, 'denominator candidateDerived must be non-zero');
   assert.equal(rate.rate, 0, 'fact_from_candidate_rate must be 0');
 });
 

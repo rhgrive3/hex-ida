@@ -640,12 +640,24 @@ export function matchField(goal, name) {
       if (!matchedSeq) {
         const cover = wordCoverage(norm, asked, blocked);
         const exactCover = wordCoverage(norm, asked, blocked, false);
-        // All typed words present only through a plural/singular variant
-        // (`session tasks` vs `downloadTaskSession`) is a vocabulary-strength
-        // match, not the literal typed words.
-        if (cover >= 0.99 && exactCover >= 0.99) consider(0.95, goal.text, false, true, false, null, true, null, null, false);
-        else if (cover >= 0.99) consider(0.85, goal.text, false, false, false, null, false, null, null, true);
-        else if (cover >= 0.6) consider(0.45 * cover, goal.text, false, true, false, null, false, null, null, exactCover < 0.6);
+        const askedAllTokens = asked.split(' ').filter(Boolean);
+        const askedLongTokens = askedAllTokens.filter((w) => w.length >= 2);
+        const hasSingleCharPrefix = askedAllTokens.length > askedLongTokens.length && askedAllTokens[0].length === 1;
+        const normLongTokens = norm.split(' ').filter((w) => w.length >= 2);
+        if (hasSingleCharPrefix && askedLongTokens.length >= 1) {
+          if (cover >= 0.99 && normLongTokens.length <= askedLongTokens.length) {
+            consider(0.75, goal.text, false, false, false, null, false, null, null, exactCover < 0.99);
+          } else if (cover >= 0.99 && normLongTokens.length > askedLongTokens.length) {
+            consider(0.45 * (askedLongTokens.length / normLongTokens.length), goal.text, false, false, false, null, false, null, null, exactCover < 0.99);
+          }
+        } else {
+          // All typed words present only through a plural/singular variant
+          // (`session tasks` vs `downloadTaskSession`) is a vocabulary-strength
+          // match, not the literal typed words.
+          if (cover >= 0.99 && exactCover >= 0.99) consider(0.95, goal.text, false, true, false, null, true, null, null, false);
+          else if (cover >= 0.99) consider(0.85, goal.text, false, false, false, null, false, null, null, true);
+          else if (cover >= 0.6) consider(0.45 * cover, goal.text, false, true, false, null, false, null, null, exactCover < 0.6);
+        }
       }
     }
   }
