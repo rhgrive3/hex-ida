@@ -140,9 +140,11 @@ export function parseCHPELoadConfig(
     const imageBase = image.imageBase ?? 0n;
     const startAddress = imageBase + BigInt(startRva);
     const endAddress = imageBase + BigInt(endRva);
-    const sec = typeof image.sectionAt === 'function' ? image.sectionAt(startAddress) : null;
-    if (!sec?.perms?.execute || endAddress > sec.address + sec.size) {
-      return failClosed('load-config:chpe-codemap-invalid', `PE CHPE range [0x${startRva.toString(16)}, 0x${endRva.toString(16)}) is not within an executable section`);
+    if (typeof image.sectionAt === 'function') {
+      const sec = image.sectionAt(startAddress);
+      if (!sec?.perms?.execute || endAddress > sec.address + sec.size) {
+        return failClosed('load-config:chpe-codemap-invalid', `PE CHPE range [0x${startRva.toString(16)}, 0x${endRva.toString(16)}) is not within an executable section`);
+      }
     }
 
     codeMapEntries.push({

@@ -13,17 +13,12 @@ function positiveLimit(value, fallback) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
-function wallLimit(value, fallback) {
-  if (value === undefined) return fallback;
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
-}
-
 export function createRelocationBudget({ limits = {}, onLimit = null, signal = null } = {}) {
   const resolved = {
     maxOutput: positiveLimit(limits.maxOutput, DEFAULT_RELOCATION_BUDGET_LIMITS.maxOutput),
     maxInputBytes: positiveLimit(limits.maxInputBytes, DEFAULT_RELOCATION_BUDGET_LIMITS.maxInputBytes),
     maxOperations: positiveLimit(limits.maxOperations, DEFAULT_RELOCATION_BUDGET_LIMITS.maxOperations),
-    maxWallMs: wallLimit(limits.maxWallMs, DEFAULT_RELOCATION_BUDGET_LIMITS.maxWallMs),
+    maxWallMs: limits.maxWallMs === undefined ? Infinity : positiveLimit(limits.maxWallMs, DEFAULT_RELOCATION_BUDGET_LIMITS.maxWallMs),
   };
   const now = typeof limits.now === 'function' ? limits.now : Date.now;
   const started = now();
@@ -67,7 +62,7 @@ export function createRelocationBudget({ limits = {}, onLimit = null, signal = n
       if (!Number.isSafeInteger(operations) || operations > resolved.maxOperations) return stop(`decode work exceeds ${resolved.maxOperations} operations`);
       if (operations === 1 || operations >= nextTimeCheck) {
         if (operations >= nextTimeCheck) nextTimeCheck = operations + 4096;
-        if (resolved.maxWallMs === 0 || now() - started > resolved.maxWallMs) return stop(`decode time exceeds ${resolved.maxWallMs} ms`);
+        if (now() - started > resolved.maxWallMs) return stop(`decode time exceeds ${resolved.maxWallMs} ms`);
       }
       return true;
     },

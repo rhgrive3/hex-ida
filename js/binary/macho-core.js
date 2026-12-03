@@ -617,7 +617,6 @@ function parseThin(bytes, opts) {
       image.functions.push(functionSeed(image.entrypoint, { source: 'entrypoint', confidence: 0.9 }));
     } else {
       image.metadata.entrypointValid = false;
-      if (image.metadata.entrypointSource === 'LC_MAIN') markMachOMetadataPartial(image, 'entrypoint-invalid');
       image.warnings.push(`Ignored ${image.metadata.entrypointSource || 'Mach-O'} entrypoint 0x${image.entrypoint.toString(16)} outside executable/aligned mapping`);
     }
   } else if (linkeditData.main && image.entrypoint === 0n) {

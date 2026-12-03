@@ -152,8 +152,8 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
   // System / PAC / Trap / NOP
   // ---------------------------------------------------------------------------
 
-  // UDF #imm16 (0x00000000 is zero padding, not a valid instruction, matching targets/arm64_decode)
-  if ((w & 0xFFFF0000u) == 0x00000000u && w != 0u) {
+  // UDF #imm16
+  if ((w & 0xFFFF0000u) == 0x00000000u) {
     d->kind = DEC_TRAP;
     d->subop = TRAP_UDF;
     d->imm_u = static_cast<uint64_t>(w & 0xFFFFu);

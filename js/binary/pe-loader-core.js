@@ -917,7 +917,7 @@ export function parseBaseRelocations(r, dir, image, machine = null, sharedBudget
   const span=mappedFileSpanForRva(image,dir.rva,dir.size);if(!span){budget.partial('relocations:directory-span','PE base-relocation directory crosses a mapped boundary');return;}
   let off=span.start;const end=span.spanEnd,allowed=allowedBaseRelocationTypes(machine,image.bits);
   if((off&3)!==0){budget.partial('relocations:malformed-block',`Malformed PE base-relocation block at file offset 0x${off.toString(16)}`);return;}
-  const mappingOwners = [...(image.sections || []), ...(image.segments || [])].filter((owner) => peExactMappingOwner(owner) && owner?.source !== 'PE-headers');
+  const mappingOwners = [...(image.sections || []), ...(image.segments || [])].filter(peExactMappingOwner);
   const mergedOwners = buildMergedOwnerIntervals(mappingOwners);
   const sizeOfImage = image.metadata?.sizeOfImage;
   const hasSizeOfImage = Number.isSafeInteger(sizeOfImage) && sizeOfImage >= 0;
@@ -950,9 +950,7 @@ export function parseBaseRelocations(r, dir, image, machine = null, sharedBudget
       const targetWidth=baseRelocationTargetWidth(machine,type);
       const spanOk=Number.isSafeInteger(targetWidth)&&targetWidth>0&&(!hasSizeOfImage||targetRva<=sizeOfImage-targetWidth)&&(address+BigInt(targetWidth)<=mergedOwners[intervalIdx].end);
       if(!spanOk){budget.partial('relocations:target-span',`Ignored PE base relocation whose ${targetWidth}-byte target field crosses the loaded image at RVA 0x${targetRva.toString(16)}`);continue;}
-      const fileOffset=image.addressToOffset(address);
-      if(fileOffset==null||!mappedFileSpanForRva(image,targetRva,targetWidth)){budget.partial('relocations:unbacked-target',`Ignored PE base relocation targeting unbacked/BSS RVA 0x${targetRva.toString(16)}`);continue;}
-      image.relocations.push({address,fileOffset,type,symbol:null,addend,section:null,source:'PE-base-reloc'});
+      image.relocations.push({address,fileOffset:image.addressToOffset(address),type,symbol:null,addend,section:null,source:'PE-base-reloc'});
     }
     off+=blockSize;
   }
@@ -972,11 +970,11 @@ export function parseCoffSymbols(r, ptr, count, image, sharedBudget = null) {
     const p=ptr+i*18;let name;
     if(r.u32(p)===0){const noff=r.u32(p+4);if(noff>=4&&noff<strSize&&strBase+noff<strEnd){name=mappedCStringAtOffset(r,strBase+noff,strEnd,budget,'COFF symbol');}else{budget.partial('coff:string-offset-out-of-range',`Ignored PE COFF symbol with out-of-range string table offset 0x${noff.toString(16)} (string table size 0x${strSize.toString(16)})`);name='';}}else{name=r.ascii(p,8);if(name&&!budget.take({stringBytes:name.length*2,estimatedHeapBytes:name.length*2+32},'coff-inline-name'))name='';}
     const value=r.u32(p+8),secNo=r.i16(p+12),type=r.u16(p+14),storage=r.u8(p+16),aux=r.u8(p+17);const sec=sectionByIndex.get(secNo);const address=sec?sec.address+BigInt(value):0n;
-    const maxAddr=image.bits===64?0xffffffffffffffffn:0xffffffffn;
+    const maxAddr=image.bits===32?0xffffffffn:0xffffffffffffffffn;
     const valueInSection=!!(sec&&sec.size!=null&&BigInt(value)<BigInt(sec.size));
-    const valueOutOfBounds=!!(sec&&(!valueInSection||address>maxAddr));
-    if(valueOutOfBounds){budget.partial('coff:symbol-value-out-of-range',`Ignored PE COFF symbol ${name||`#${i}`} with Value 0x${value.toString(16)} outside section bounds or ${image.bits}-bit address space`);}
-    else if(name){const derivedFunction=((type>>>4)&0x3)===2,executable=!!(valueInSection&&sec.perms?.execute),fileBacked=!!(address&&mappedFileRangeForAddress(image,address)),executableExternal=!!(executable&&storage===2);image.symbols.push({name,address,size:null,kind:derivedFunction?'function':'symbol',binding:storage===2?'global':'local',defined:secNo>0&&!!sec,sectionIndex:secNo,source:'COFF'});if(derivedFunction&&executable&&fileBacked&&address)image.functions.push(functionSeed(address,{name,source:'symbol',confidence:0.98,exactFunctionStart:true,functionStartEvidence:'COFF derived function type'}));else if(executableExternal&&fileBacked&&address)image.functions.push(functionSeed(address,{name,source:'symbol-heuristic',confidence:0.55}));}
+    const addrOverflow=!!(sec&&address>maxAddr);
+    if(addrOverflow){budget.partial('coff:symbol-value-out-of-range',`Ignored PE COFF symbol ${name||`#${i}`} with Value 0x${value.toString(16)} exceeding ${image.bits}-bit address space`);}
+    else if(name){if(sec&&!valueInSection){budget.partial('coff:symbol-value-out-of-range',`PE COFF symbol ${name} has Value 0x${value.toString(16)} outside section bounds`);}const derivedFunction=((type>>>4)&0x3)===2,executable=!!(valueInSection&&sec.perms?.execute),fileBacked=!!(address&&mappedFileRangeForAddress(image,address)),executableExternal=!!(executable&&storage===2);image.symbols.push({name,address,size:null,kind:derivedFunction?'function':'symbol',binding:storage===2?'global':'local',defined:secNo>0&&!!sec&&valueInSection,sectionIndex:secNo,source:'COFF'});if(derivedFunction&&executable&&fileBacked&&address)image.functions.push(functionSeed(address,{name,source:'symbol',confidence:0.98,exactFunctionStart:true,functionStartEvidence:'COFF derived function type'}));else if(executableExternal&&fileBacked&&address)image.functions.push(functionSeed(address,{name,source:'symbol-heuristic',confidence:0.55}));}
     if(aux>count-i-1){budget.partial('coff:aux-overrun','PE COFF auxiliary symbol records exceed declared symbol count');break;}i+=1+aux;
   }
 }
