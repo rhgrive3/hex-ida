@@ -49,11 +49,15 @@ int main() {
     const std::string c = decompile_ir(w, 2u, 0x1020ULL, "ldar_x");
     assert(c.find("return") != std::string::npos);
   }
-  // 4. Load-exclusive / store-exclusive pair: ldxr x0, [x1]; stxr w2, x0, [x1]; ret
+  // 4. Load/store exclusive: the portable C backend cannot represent an
+  // architecture-owned reservation. It must reject rather than fabricate an
+  // ordinary load/store. ldxr x0, [x1]; stxr w2, x0, [x1]; ret.
   {
-    const uint32_t w[] = {0xC85FFC20u, 0xC802FC20u, 0xD65F03C0u};
-    const std::string c = decompile_ir(w, 3u, 0x1030ULL, "ldxr_stxr");
-    assert(c.find("return") != std::string::npos);
+    const uint32_t w[] = {0xC85F7C20u, 0xC8027C20u, 0xD65F03C0u};
+    constexpr char name[] = "ldxr_stxr";
+    assert(hex_engine_decompile_arm64(w, 3u, 0x1030ULL, name, sizeof(name) - 1u,
+                                      HEX_EMIT_FLAG_NONE) == HEX_ERR_UNSUPPORTED);
+    assert(hex_engine_decompile_get_text_len() == 0u);
   }
   // 5. FCVT rounding modes: fcvtau w3, d0; mov w0, w3; ret
   {

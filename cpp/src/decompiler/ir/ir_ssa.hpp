@@ -127,6 +127,7 @@ struct SsaFunction {
   uint32_t max_param_count = 0u;
   uint8_t ret_width = 0u;
   bool has_ret_val = false;
+  bool ret_is_fp = false;
   uint32_t live_inst_count = 0u;
 
   // Pre-call register snapshots (one per emitted OP_CALL / OP_ICALL, dominator-walk order).

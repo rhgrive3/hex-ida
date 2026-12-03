@@ -17,6 +17,7 @@ static inline uint8_t expr_precedence(const CExpr* e) {
     case CEXPR_CALL:
     case CEXPR_INDEX:
     case CEXPR_FIELD:
+    case CEXPR_BIT_CAST:
       return 15u;
     case CEXPR_UNARY: {
       const CUnaryOp op = static_cast<CUnaryOp>(e->op);
@@ -171,6 +172,34 @@ class CPrinter {
 
   void print_function(const CFuncAst& func) {
     if (opts_.emit_function_header) {
+      if (func.arm64_fp_to_int_helper) {
+        // Value semantics only: FPSR/FPCR exception side effects are not
+        // represented by this C backend. Never execute an out-of-range cast.
+        emit_c(
+            "#ifndef HEX_A64_FP_TO_INT_VALUE\n"
+            "#define HEX_A64_FP_TO_INT_VALUE\n"
+            "static inline uint64_t __hex_a64_fp_to_int(double x, unsigned bits, unsigned sign, unsigned mode)\n"
+            "{\n"
+            "    if (x != x) return 0;\n"
+            "    unsigned negative = x < 0;\n"
+            "    if (negative && !sign) return 0;\n"
+            "    double mag = negative ? -x : x;\n"
+            "    uint64_t high = (uint64_t)1 << (bits - 1);\n"
+            "    uint64_t limit = sign ? high - !negative : high | (high - 1);\n"
+            "    uint64_t value = limit;\n"
+            "    if (mag < 0x1p64) {\n"
+            "        value = (uint64_t)mag;\n"
+            "        if (value < limit) {\n"
+            "            double fraction = mag - (double)value;\n"
+            "            if ((mode == 1 && (fraction > 0.5 || (fraction == 0.5 && (value & 1)))) ||\n"
+            "                (mode == 4 && fraction >= 0.5) ||\n"
+            "                (fraction > 0 && ((mode == 2 && !negative) || (mode == 3 && negative)))) ++value;\n"
+            "        } else value = limit;\n"
+            "    }\n"
+            "    return negative ? (uint64_t)0 - value : value;\n"
+            "}\n"
+            "#endif\n");
+      }
       record_line(func.entry_addr, func.entry_block);
       emit_type(func.ret_type);
       emit_ch(' ');
@@ -674,6 +703,18 @@ class CPrinter {
         const bool need_p = opts_.minimal_parens ? (iprec < 14u) : (iprec < 15u);
         emit_ch('&');
         emit_child_expr(inner, need_p, depth);
+        break;
+      }
+
+      case CEXPR_BIT_CAST: {
+        // C union representation conversion evaluates the source exactly once.
+        emit_c("((union { ");
+        emit_type(e->lhs->type);
+        emit_c(" from; ");
+        emit_type(e->type);
+        emit_c(" to; }){ .from = ");
+        emit_expr(e->lhs, depth + 1u);
+        emit_c(" }).to");
         break;
       }
 

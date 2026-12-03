@@ -143,6 +143,8 @@ static bool is_name_used_in_scope(
 static bool inst_produces_local_var(const IrInst& ins) {
   if (ins.dead || ins.inlined) return false;
   switch (ins.op) {
+    case OP_ATOMIC_STORE:
+      return ins.reg_class == REG_CLASS_GP;
     case OP_NOP:
     case OP_PARAM:
     case OP_CALLEE_SAVED:
@@ -152,7 +154,6 @@ static bool inst_produces_local_var(const IrInst& ins) {
     case OP_FLAG_TST:
     case OP_FP_CMP:
     case OP_MEM_STORE:
-    case OP_ATOMIC_STORE:
     case OP_TAILCALL:
     case OP_SWITCH:
     case OP_TRAP:

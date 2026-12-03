@@ -1112,7 +1112,8 @@ HexStatus build_arm64_ssa(
                               call_sites * kMaxCallClobberSlots;
     DomFrame* dstack = arena.alloc<DomFrame>(nb + 1u);
     UndoEntry* undo_log = arena.alloc<UndoEntry>(undo_cap);
-    if (!dstack || !undo_log) return HEX_ERR_OOM;
+    uint32_t* ret_vec = arena.alloc<uint32_t>(nb);
+    if (!dstack || !undo_log || !ret_vec) return HEX_ERR_OOM;
     uint32_t undo_top = 0u;
     bool oom_hit = false;
 
@@ -1522,9 +1523,21 @@ HexStatus build_arm64_ssa(
 
             case DEC_SHIFTV: {
               if (d.rd < kNumGpRegs) {
-                const uint32_t vn = read_gp(b, d.rn, d.width, d.pc, false);
-                const uint32_t vm = read_gp(b, d.rm, d.width, d.pc, false);
+                uint32_t vn = read_gp(b, d.rn, d.width, d.pc, false);
+                uint32_t vm = read_gp(b, d.rm, d.width, d.pc, false);
                 const IrOp sop = (d.subop == 0u) ? OP_SHL : (d.subop == 1u ? OP_LSR : (d.subop == 2u ? OP_ASR : OP_ROR));
+                if (sop != OP_ROR) {
+                  // A64 variable shifts use UInt(Rm) MOD datasize. Carry this
+                  // into SSA so native C never evaluates an oversized shift.
+                  const uint32_t mask = make_const(b, d.width, d.width - 1u, d.pc);
+                  vm = emit_bin(b, OP_AND, d.width, vm, mask, d.pc);
+                  // The zero-shift fold can replace the shift with its input.
+                  // Preserve a W read even if the previous definition was X.
+                  if (d.width == 32u && vn < out->num_insts &&
+                      out->insts[vn].width != 32u) {
+                    vn = emit_un(b, OP_ZEXT, 32u, vn, 32ULL, d.pc);
+                  }
+                }
                 const uint32_t res = emit_bin(b, sop, d.width, vn, vm, d.pc);
                 if (res == kNoVal) return HEX_ERR_OOM;
                 if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
@@ -2062,13 +2075,20 @@ HexStatus build_arm64_ssa(
             case DEC_ATOMIC_LDXR: {
               const uint32_t addr = read_gp(b, d.rn, 64u, d.pc, true);
               if (addr == kNoVal) return HEX_ERR_OOM;
+              const bool is_pair = d.subop == ATOMIC_LDXP || d.subop == ATOMIC_LDAXP;
+              const bool discard = d.rd >= kNumGpRegs;
               IrInst at = make_base_inst(OP_ATOMIC_LOAD, d.width, b, d.pc);
-              at.reg_class = REG_CLASS_GP;
+              at.reg_class = discard ? REG_CLASS_MEM : REG_CLASS_GP;
               at.subop = d.subop;
               at.src0 = addr;
               at.mem_token = cur_val[kSlotMemToken];
               at.mem_bytes = d.aux;
               at.mem_flags = mem_flags_from_dec(d);
+              // An acquire load still accesses memory when its destination
+              // is ZR, but acquires only if at least one result is retained.
+              if (discard && (!is_pair || d.rm >= kNumGpRegs)) {
+                at.mem_flags &= static_cast<uint8_t>(~IR_MEM_ACQUIRE);
+              }
               const uint32_t aid = add_inst(*out, at);
               if (aid == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(kSlotMemToken, aid)) return HEX_ERR_OOM;
@@ -2076,18 +2096,18 @@ HexStatus build_arm64_ssa(
                 if (!set_slot(reg_slot_gp(d.rd), aid)) return HEX_ERR_OOM;
                 if (d.rd == 0u) any_x0_written = true;
               }
-              if ((d.subop == ATOMIC_LDXP || d.subop == ATOMIC_LDAXP) && d.rm < kNumGpRegs) {
+              if (is_pair && d.rm < kNumGpRegs) {
                 IrInst at2 = make_base_inst(OP_ATOMIC_LOAD, d.width, b, d.pc);
                 at2.reg_class = REG_CLASS_GP;
                 at2.subop = d.subop;
                 at2.src0 = addr;
-                at2.imm = d.aux;
+                at2.src1 = aid;  // second result of the same exclusive access
+                at2.imm = d.aux;  // byte offset, not an element index
                 at2.mem_token = aid;
                 at2.mem_bytes = d.aux;
-                at2.mem_flags = mem_flags_from_dec(d);
+                at2.mem_flags = at.mem_flags;
                 const uint32_t aid2 = add_inst(*out, at2);
                 if (aid2 == kNoVal) return HEX_ERR_OOM;
-                if (!set_slot(kSlotMemToken, aid2)) return HEX_ERR_OOM;
                 if (!set_slot(reg_slot_gp(d.rm), aid2)) return HEX_ERR_OOM;
                 if (d.rm == 0u) any_x0_written = true;
               }
@@ -2100,8 +2120,11 @@ HexStatus build_arm64_ssa(
               const bool is_pair = (d.subop == ATOMIC_STXP || d.subop == ATOMIC_STLXP);
               const uint32_t val1 = is_pair ? read_gp(b, d.rm, d.width, d.pc, false) : kNoVal;
               if (addr == kNoVal || val0 == kNoVal || (is_pair && val1 == kNoVal)) return HEX_ERR_OOM;
-              IrInst at = make_base_inst(OP_ATOMIC_STORE, d.width, b, d.pc);
-              at.reg_class = REG_CLASS_MEM;
+              // STXR/STLXR/STXP/STLXP write Ws, irrespective of the memory
+              // element width in mem_bytes. WZR discards the status.
+              const bool has_status = d.subop != ATOMIC_STLR && d.ra < kNumGpRegs;
+              IrInst at = make_base_inst(OP_ATOMIC_STORE, has_status ? 32u : d.width, b, d.pc);
+              at.reg_class = has_status ? REG_CLASS_GP : REG_CLASS_MEM;
               at.subop = d.subop;
               at.src0 = addr;
               at.src1 = val0;
@@ -2112,7 +2135,7 @@ HexStatus build_arm64_ssa(
               const uint32_t aid = add_inst(*out, at);
               if (aid == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(kSlotMemToken, aid)) return HEX_ERR_OOM;
-              if (d.subop != ATOMIC_STLR && d.ra < kNumGpRegs) {
+              if (has_status) {
                 if (!set_slot(reg_slot_gp(d.ra), aid)) return HEX_ERR_OOM;
                 if (d.ra == 0u) any_x0_written = true;
               }
@@ -2230,6 +2253,12 @@ HexStatus build_arm64_ssa(
               IrInst ins = make_base_inst(fop, d.width, b, d.pc);
               ins.vec_subview = d.vec_subview;
               ins.imm = d.aux;
+              // Zero is truncation (also the default for synthetic FCVTZ IR).
+              // 1/2/3 select nearest-even/+Inf/-Inf; 4 is ties-away.
+              if (!to_fp) {
+                const uint8_t rmode = d.aux2 >> 3u;
+                ins.subop = (d.aux2 & 4u) != 0u ? 4u : (rmode == 3u ? 0u : rmode + 1u);
+              }
               if (to_fp) {
                 ins.reg_class = REG_CLASS_VEC;
                 ins.src0 = read_gp(b, d.rn, d.aux, d.pc, false);
@@ -2239,7 +2268,7 @@ HexStatus build_arm64_ssa(
                 if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
               } else {
                 ins.reg_class = REG_CLASS_GP;
-                ins.src0 = read_vec(d.rn, 64u);
+                ins.src0 = read_vec(d.rn, d.aux);
                 if (d.rd < kNumGpRegs) {
                   const uint32_t res = add_inst(*out, ins);
                   if (res == kNoVal) return HEX_ERR_OOM;
@@ -2254,6 +2283,7 @@ HexStatus build_arm64_ssa(
               IrInst ins = make_base_inst(OP_FP_MOV, d.width, b, d.pc);
               ins.subop = d.subop;
               ins.vec_subview = d.vec_subview;
+              if (d.subop == FP_MOV_TO_GP || d.subop == FP_MOV_FROM_GP) ins.imm = d.aux;
               if (d.subop == FP_MOV_IMM) {
                 ins.reg_class = REG_CLASS_VEC;
                 ins.imm = d.imm_u;  // exact IEEE-754 bit pattern (no host float!)
@@ -2276,7 +2306,7 @@ HexStatus build_arm64_ssa(
               } else {
                 // FP_MOV_TO_GP
                 ins.reg_class = REG_CLASS_GP;
-                ins.src0 = read_vec(d.rn, 64u);
+                ins.src0 = read_vec(d.rn, d.aux);
                 if (d.rd < kNumGpRegs) {
                   const uint32_t res = add_inst(*out, ins);
                   if (res == kNoVal) return HEX_ERR_OOM;
@@ -2292,8 +2322,19 @@ HexStatus build_arm64_ssa(
               ins.reg_class = REG_CLASS_FLAGS;
               ins.vec_subview = d.vec_subview;
               ins.subop = d.subop;
-              ins.src0 = read_vec(d.rn, 64u);
-              ins.src1 = ((d.subop & 1u) != 0u) ? kNoVal : read_vec(d.rm, 64u);
+              ins.src0 = read_vec(d.rn, d.width);
+              if ((d.subop & 1u) != 0u) {
+                // FCMP/FCMPE #0.0 has an actual positive floating zero
+                // operand, not a missing SSA value or integer zero.
+                IrInst zero = make_base_inst(OP_FP_MOV, d.width, b, d.pc);
+                zero.reg_class = REG_CLASS_VEC;
+                zero.vec_subview = d.vec_subview;
+                zero.subop = FP_MOV_IMM;
+                ins.src1 = add_inst(*out, zero);
+              } else {
+                ins.src1 = read_vec(d.rm, d.width);
+              }
+              if (ins.src0 == kNoVal || ins.src1 == kNoVal) return HEX_ERR_OOM;
               const uint32_t res = add_inst(*out, ins);
               if (res == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(kSlotFlags, res)) return HEX_ERR_OOM;
@@ -2532,6 +2573,7 @@ HexStatus build_arm64_ssa(
         } else if (last.kind == DEC_RET || (last.kind == DEC_PAC && (last.subop == PAC_RETAA || last.subop == PAC_RETAB))) {
           tm.op = TERM_RET;
           tm.val = cur_val[reg_slot_gp(0u)];
+          ret_vec[b] = cur_val[reg_slot_vec(0u)];
         } else if (last.kind == DEC_B_TAIL ||
                    (last.kind == DEC_PAC && (last.subop == PAC_BRAA || last.subop == PAC_BRAB || last.subop == PAC_BRAAZ))) {
           tm.op = TERM_TAILCALL;
@@ -2581,6 +2623,84 @@ HexStatus build_arm64_ssa(
     }
 
     out->has_ret_val = any_x0_written;
+    // Without signature metadata, recover a scalar FP return only when
+    // there is no competing x0 result and every return reaches a consistent
+    // explicit scalar definition of v0 (possibly through PHIs). In particular,
+    // an untouched incoming v0, a clobber, and a vector result are not evidence.
+    // A value already consumed by a store might merely be a scratch value of a
+    // void routine; do not infer a return from that ambiguous register residue.
+    if (!any_x0_written) {
+      hex::ArenaScope ret_scope(arena);
+      const size_t store_words = (static_cast<size_t>(out->num_insts) + 31u) / 32u;
+      uint32_t* stored = hex::arena_alloc_zeroed<uint32_t>(arena, store_words);
+      if (stored) {
+        for (uint32_t i = 0u; i < out->num_insts; ++i) {
+          const IrInst& ins = out->insts[i];
+          if (ins.op != OP_MEM_STORE || !out->cfg.reachable_mask[ins.block]) continue;
+          uint32_t source = ins.src1;
+          for (uint32_t hop = 0u; source < out->num_insts && hop < 64u; ++hop) {
+            stored[source >> 5u] |= 1u << (source & 31u);
+            if (out->insts[source].op != OP_COPY) break;
+            source = out->insts[source].src0;
+          }
+        }
+      }
+      uint8_t fp_width = 0u;
+      bool consistent = stored != nullptr;
+      for (uint32_t b = 0u; b < nb && consistent; ++b) {
+        if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+        // Bounded graph walk: unusual long/large PHI networks stay ambiguous.
+        uint32_t defs[128] = {ret_vec[b]};
+        uint32_t count = 1u;
+        bool found_scalar_def = false;
+        for (uint32_t j = 0u; j < count && consistent; ++j) {
+          const uint32_t id = defs[j];
+          if (id >= out->num_insts || ((stored[id >> 5u] >> (id & 31u)) & 1u)) {
+            consistent = false;
+            break;
+          }
+          const IrInst& value = out->insts[id];
+          if (value.op == OP_PHI || value.op == OP_COPY) {
+            const uint32_t n = value.op == OP_PHI ? value.phi_cnt : 1u;
+            for (uint32_t k = 0u; k < n; ++k) {
+              const uint32_t incoming = value.op == OP_PHI
+                  ? out->phi_args[value.phi_off + k].val : value.src0;
+              uint32_t seen = 0u;
+              while (seen < count && defs[seen] != incoming) ++seen;
+              if (seen == count) {
+                if (count == sizeof(defs) / sizeof(defs[0])) {
+                  consistent = false;
+                  break;
+                }
+                defs[count++] = incoming;
+              }
+            }
+            continue;
+          }
+          if (value.reg_class != REG_CLASS_VEC ||
+              (value.vec_subview != VEC_SUB_S && value.vec_subview != VEC_SUB_D) ||
+              (value.width != 32u && value.width != 64u) ||
+              (fp_width != 0u && fp_width != value.width)) {
+            consistent = false;
+            break;
+          }
+          fp_width = value.width;
+          found_scalar_def = true;
+        }
+        if (!found_scalar_def) consistent = false;
+      }
+      if (consistent && fp_width != 0u) {
+        out->has_ret_val = true;
+        out->ret_is_fp = true;
+        out->ret_width = fp_width;
+        for (uint32_t b = 0u; b < nb; ++b) {
+          if (out->cfg.reachable_mask[b] && out->terms[b].op == TERM_RET) {
+            // Install the return root before SSA optimization/DCE.
+            out->terms[b].val = ret_vec[b];
+          }
+        }
+      }
+    }
   }
 
   // Build per-block instruction index arrays (PHIs first, then program order)
@@ -2707,6 +2827,14 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           ins.op = OP_CONST;
           ins.imm = mask_width(s0.imm, ins.width);
           ins.src0 = kNoVal;
+          changed = true;
+          continue;
+        }
+        if (ins.reg_class == REG_CLASS_GP && ins.width == 32u && s0.width > 32u) {
+          // Identity folds are not identity on the enclosing X register after
+          // a W write. Keep the zero-extending low word view explicit.
+          ins.op = OP_ZEXT;
+          ins.imm = 32ULL;
           changed = true;
           continue;
         }
@@ -3029,8 +3157,8 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
   fn.live_inst_count = live_cnt;
   fn.max_param_count = max_param;
 
-  fn.ret_width = 0u;
-  if (fn.has_ret_val) {
+  if (!fn.ret_is_fp) fn.ret_width = 0u;
+  if (fn.has_ret_val && !fn.ret_is_fp) {
     bool all_ret_32 = true;
     bool found_ret = false;
     for (uint32_t b = 0u; b < nb; ++b) {

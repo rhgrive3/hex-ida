@@ -398,7 +398,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         (fn.ret_width == 8u || fn.ret_width == 16u || fn.ret_width == 32u || fn.ret_width == 64u)
             ? fn.ret_width
             : 64u;
-    backend_cfg.ret_type = (rw == 32u) ? CType::u(32u) : CType::i(rw);
+    backend_cfg.ret_type = fn.ret_is_fp ? CType::f(rw)
+                                        : (rw == 32u ? CType::u(32u) : CType::i(rw));
   } else {
     backend_cfg.ret_type = CType::void_t();
   }
