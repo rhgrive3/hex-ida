@@ -92,7 +92,7 @@ function throwIfAborted(signal) {
 function spendBudget(budget, units = 1) {
   if (!budget || typeof budget.spend !== 'function') return;
   const ok = budget.spend(units);
-  if (ok === false || budget.exhausted) {
+  if (ok === false || (ok !== true && budget.exhausted)) {
     recordFallback('range_reader:budget-exhausted');
     throw new RangeReaderError('RangeReader work budget exhausted', 'budget-exhausted');
   }
@@ -358,6 +358,11 @@ export class RangeReader {
 
     this._stats.cacheMisses++;
     let entry = this._inflight.get(pageIndex);
+    // A cancelled producer cannot serve a new waiter while its I/O unwinds.
+    if (entry?.controller.signal.aborted) {
+      this._inflight.delete(pageIndex);
+      entry = null;
+    }
     if (!entry) {
       spendBudget(budget, 1);
       const offset = pageIndex * this.pageSize;
@@ -367,10 +372,13 @@ export class RangeReader {
       const created = { promise: null, controller, waiters: 0 };
       created.promise = this._limiter.run(async () => {
         const bytes = await this._readRaw(offset, length, controller.signal);
-        this._stats.bytesRead += bytes.byteLength;
-        if (gen === this._generation) {
-          this._storePage(pageIndex, bytes);
+        throwIfAborted(controller.signal);
+        if (!(bytes instanceof Uint8Array) || bytes.byteLength !== length) {
+          throw new RangeReaderError(`truncated page read at ${offset}: expected ${length}, got ${bytes?.byteLength}`, 'truncated-read', { offset, length, size: this._size });
         }
+        this._stats.bytesRead += bytes.byteLength;
+        if (gen !== this._generation) throw new RangeReaderError('RangeReader was cleared during read', 'aborted');
+        this._storePage(pageIndex, bytes);
         return bytes;
       }, controller.signal).finally(() => {
         if (this._inflight.get(pageIndex) === created) {
@@ -450,7 +458,7 @@ export class RangeReader {
    * Read `[offset, offset + length)` asynchronously.
    * For `fromBytes`, returns a zero-copy subarray view.
    * For paged sources, returns a subarray view when contained within a single page,
-   * or a stitched `Uint8Array` across pages (or direct bounded contiguous read up to `maxPageSize`).
+   * or a stitched `Uint8Array` across shared pages, with bounded parallel I/O.
    */
   async read(offset, length, { signal, budget } = {}) {
     const { offset: off, length: len } = this._validateRange(offset, length);
@@ -468,53 +476,34 @@ export class RangeReader {
     const lastPage = Math.floor((off + len - 1) / this.pageSize);
 
     if (firstPage === lastPage) {
+      const generation = this._generation;
       const page = await this._getPage(firstPage, { signal, budget });
+      throwIfAborted(signal);
+      if (generation !== this._generation) throw new RangeReaderError('RangeReader was cleared during read', 'aborted');
       const pageOff = off - firstPage * this.pageSize;
       return page.subarray(pageOff, pageOff + len);
     }
 
-    // Large contiguous read fast-path (up to maxPageSize): fetch contiguous chunk directly
-    // if none of the pages are cached, then populate page cache slices so view() works.
-    if (len >= this.pageSize * 4 && len <= this.maxPageSize) {
-      let anyCached = false;
-      for (let p = firstPage; p <= lastPage; p++) {
-        if (this._cache.has(p)) { anyCached = true; break; }
-      }
-      if (!anyCached) {
-        const alignedStart = firstPage * this.pageSize;
-        const alignedEnd = Math.min(this._size, (lastPage + 1) * this.pageSize);
-        const alignedLen = alignedEnd - alignedStart;
-        if (alignedLen <= this.maxPageSize) {
-          spendBudget(budget, lastPage - firstPage + 1);
-          const gen = this._generation;
-          const chunk = await this._limiter.run(() => this._readRaw(alignedStart, alignedLen, signal), signal);
-          this._stats.bytesRead += chunk.byteLength;
-          this._stats.cacheMisses += (lastPage - firstPage + 1);
-          if (gen === this._generation) {
-            for (let p = firstPage; p <= lastPage; p++) {
-              const relStart = (p - firstPage) * this.pageSize;
-              const relEnd = Math.min(chunk.byteLength, relStart + this.pageSize);
-              // Store independent page slice to avoid pinning large chunk if partially evicted
-              this._storePage(p, chunk.slice(relStart, relEnd));
-            }
-          }
-          const relOff = off - alignedStart;
-          return chunk.subarray(relOff, relOff + len);
-        }
-      }
-    }
-
+    // Every page goes through the same inflight table, including large reads.
+    // Bound each batch so a long range cannot enqueue millions of pending reads.
     const out = new Uint8Array(len);
     let done = 0;
-    let curPage = firstPage;
-    while (done < len) {
+    const generation = this._generation;
+    for (let p = firstPage; p <= lastPage;) {
       throwIfAborted(signal);
-      const page = await this._getPage(curPage, { signal, budget });
-      const pageOff = curPage === firstPage ? off - firstPage * this.pageSize : 0;
-      const take = Math.min(page.byteLength - pageOff, len - done);
-      out.set(page.subarray(pageOff, pageOff + take), done);
-      done += take;
-      curPage++;
+      if (generation !== this._generation) throw new RangeReaderError('RangeReader was cleared during read', 'aborted');
+      const count = Math.min(this.maxConcurrency, lastPage - p + 1);
+      const pages = await Promise.all(Array.from({ length: count }, (_, i) => this._getPage(p + i, { signal, budget })));
+      throwIfAborted(signal);
+      if (generation !== this._generation) throw new RangeReaderError('RangeReader was cleared during read', 'aborted');
+      for (let i = 0; i < pages.length; i++) {
+        const page = pages[i];
+        const pageOff = p + i === firstPage ? off - firstPage * this.pageSize : 0;
+        const take = Math.min(page.byteLength - pageOff, len - done);
+        out.set(page.subarray(pageOff, pageOff + take), done);
+        done += take;
+      }
+      p += count;
     }
     return out;
   }
@@ -657,7 +646,22 @@ export class RangeReader {
         merged.push({ ...r });
       }
     }
-    await Promise.all(merged.map((r) => this.read(r.offset, r.length, opts)));
+    if (this._directBytes) return;
+    const generation = this._generation;
+    // Prefetch populates pages only; never allocate an output buffer proportional
+    // to the requested range or enqueue an unbounded number of page promises.
+    for (const r of merged) {
+      const last = Math.floor((r.offset + r.length - 1) / this.pageSize);
+      for (let p = Math.floor(r.offset / this.pageSize); p <= last;) {
+        throwIfAborted(opts.signal);
+        if (generation !== this._generation) throw new RangeReaderError('RangeReader was cleared during prefetch', 'aborted');
+        const count = Math.min(this.maxConcurrency, last - p + 1);
+        await Promise.all(Array.from({ length: count }, (_, i) => this._getPage(p + i, opts)));
+        throwIfAborted(opts.signal);
+        if (generation !== this._generation) throw new RangeReaderError('RangeReader was cleared during prefetch', 'aborted');
+        p += count;
+      }
+    }
   }
 
   stats() {
@@ -676,7 +680,9 @@ export class RangeReader {
   clear() {
     this._generation++;
     this._cache.clear();
+    const entries = [...this._inflight.values()];
     this._inflight.clear();
+    for (const entry of entries) entry.controller.abort('range-reader-cleared');
     this._cachedBytes = 0;
   }
 
