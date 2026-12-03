@@ -629,6 +629,8 @@ function namesBehaviour(text) {
   // C++ 関数シグネチャ・Qt Signal/Slot
   if (/^(?:(?:virtual|static|inline|const|constexpr|extern|unsigned|signed|volatile|override)\s+)*(?:void|bool|char|short|int|long|float|double|size_t|u?int(?:8|16|32|64)_t|auto|[A-Z]\w*(?:<[^>]+>)?)\s*[*&]?\s*[A-Za-z_~]\w*\s*\([^)]*\)(?:\s*(?:const|noexcept|override|final))*\s*;?$/.test(stripped)) return false;
   if (/^(?:[12][A-Za-z_]\w*\([^)]*\)|(?:SIGNAL|SLOT)\s*\(.+\))$/.test(stripped)) return false;
+  // Objective-C メソッドシグネチャ・ブロック名
+  if (/^[-+]\[[A-Za-z_]\w*(?:\([^)]*\))?\s+[A-Za-z0-9_:]+\](?:_block_invoke\w*)?$/.test(stripped)) return false;
   // 日本語の会話文・確認ダイアログ・エラーログ・複数行UI説明文は処理名指しではない（計算式は残す）
   if (/[ぁ-んァ-ヶ一-龥]/.test(stripped) && !/[×÷]/.test(stripped)) {
     // 疑問文・感嘆文・丁寧語/口語終止（〜ますか？ / 〜です！ / 〜よ！ / 〜ください / 〜見つかりません 等）
