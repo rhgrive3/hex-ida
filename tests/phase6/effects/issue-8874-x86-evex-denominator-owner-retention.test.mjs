@@ -70,8 +70,8 @@ for (const family of ["valignq", "vcompresspd", "vexpandps", "vcvtudq2ps", "vbro
 // the same exact/exact-with-intrinsic totals as before the retention repair.
 assert.equal(
   matrix.exactCount + matrix.exactWithIntrinsicCount,
-  292,
-  "owner retention must not mint exactness for unbranded rows",
+  300,
+  "owner retention must not mint exactness for unbranded rows (292 baseline + 8 dedicated non-EVEX flag/bit-manipulation lifters)",
 );
 const provenancePartials = matrix.rows.filter((row) => row.partialReason === PROVENANCE_PARTIAL);
 assert.ok(

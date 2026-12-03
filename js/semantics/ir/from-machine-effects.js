@@ -5,6 +5,7 @@ import { SEMANTIC_RETURN_CONTROL_TARGET_SCHEMA } from './nodes.js';
 import {
   createLoweringOrigin,
   createPhysicalStateVariable,
+  createPhysicalStateVariableFromId,
   machineValueMachineType,
   machineValueReferenceKey,
   normalizeMachineEffectBundleForSemanticIr,
@@ -559,14 +560,21 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
     };
   }
 
-  function stateVariableFromRegisterId(registerId) {
-    const id = String(registerId);
-    return {
-      key: `physical-state:${stableDigest({ kind: 'register', registerId: id })}`,
-      kind: 'physical-state',
-      scope: 'function',
-      physicalIdentity: { kind: 'register', registerId: id },
-    };
+  function stateVariableFromPhysicalId(id) {
+    return createPhysicalStateVariableFromId(id);
+  }
+
+  function collectIntrinsicStateVariables(registerIds, flagIds) {
+    const byKey = new Map();
+    for (const id of registerIds ?? []) {
+      const variable = stateVariableFromPhysicalId(id);
+      byKey.set(variable.key, variable);
+    }
+    for (const flagId of flagIds ?? []) {
+      const variable = createPhysicalStateVariable({ kind: 'flag', flagId });
+      byKey.set(variable.key, variable);
+    }
+    return [...byKey.values()];
   }
 
   function lowerIntrinsicMemoryScope(effect, scope, role) {
@@ -864,8 +872,8 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
       intrinsic: {
         inputs,
         outputs,
-        stateReads: summary.registersRead.map(stateVariableFromRegisterId),
-        stateWrites: summary.registersWritten.map(stateVariableFromRegisterId),
+        stateReads: collectIntrinsicStateVariables(summary.registersRead, summary.flagsRead),
+        stateWrites: collectIntrinsicStateVariables(summary.registersWritten, summary.flagsWritten),
         memoryRead: memoryRead.scope,
         memoryWrite: memoryWrite.scope,
         controlEffects: summary.controlEffects,

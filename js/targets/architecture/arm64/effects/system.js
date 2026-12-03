@@ -1,5 +1,6 @@
 import {
   createBitVectorValue,
+  createFlagValue,
   createIntrinsicEffectSummary,
   createMachineEffectBundle,
   createMachineOperation,
@@ -243,7 +244,7 @@ function nzcvFlagId(flag) { return `NZCV.${flag}`; }
 function readNzcvFlags(operations, prefix) {
   return ['N','Z','C','V'].map((flag) => {
     const value=temp(`${prefix}:${flag}`,createBitVectorValue(1));
-    operations.push(createMachineOperation({kind:'register-read',register:createRegisterValue(nzcvFlagId(flag),1),value,metadata:{architecturalState:'PSTATE.NZCV',flag}}));
+    operations.push(createMachineOperation({kind:'flag-read',flag:createFlagValue(nzcvFlagId(flag),1),value,metadata:{architecturalState:'PSTATE.NZCV',flag}}));
     return value;
   });
 }
@@ -252,7 +253,7 @@ function writeNzcvFlags(operations, packed, prefix) {
   for (const flag of ['N','Z','C','V']) {
     const value=temp(`${prefix}:${flag}`,createBitVectorValue(1));
     operations.push(createMachineOperation({kind:'value',opcode:'extract-bit',inputs:[packed],outputs:[value],metadata:{bit:positions[flag],widthBits:64,architecturalState:'PSTATE.NZCV',flag}}));
-    operations.push(createMachineOperation({kind:'register-write',register:createRegisterValue(nzcvFlagId(flag),1),value,metadata:{architecturalState:'PSTATE.NZCV',flag}}));
+    operations.push(createMachineOperation({kind:'flag-write',flag:createFlagValue(nzcvFlagId(flag),1),value,metadata:{architecturalState:'PSTATE.NZCV',flag}}));
   }
 }
 

@@ -19,9 +19,7 @@ import {
 } from './extended-state.js';
 import { vectorPrefixOffset } from './extended-state-helpers.js';
 import { canonicalX86ConditionCode } from './flags.js';
-import { closeTrustedX86Partial } from './trusted-decoder-terminal.js';
 import { createX86EffectContext, normalizeX86Instruction, X86_64_MACHINE_EFFECTS_SEMANTIC_VERSION } from './common.js';
-import { hasReceiverRevalidatedX86Row } from '../runtime-provenance.js';
 
 function liftX86IntegerFamily(instruction, context) {
   return liftX86ImplicitSignExtensionEffects(instruction, context)
@@ -123,9 +121,7 @@ function rawVectorPrefixPartial(instruction, ownerId, result, context) {
   });
 }
 
-const STRUCTURED_FAIL_CLOSED_REASON = /^(?:x86-(?:fp-)?vector-prefix-metadata-malformed|x86-cmpxchg-structured-implicit-accumulator-missing|x86-string-(?:prefix-state-unmodelled|f2-repeat-prefix-not-proven-for-this-family|implicit-state-unmodelled|address-size-unmodelled|operand-shape-unmodelled))$/;
-
-function terminalize(instruction, ownerId, result, context, provenanceSource) {
+function terminalize(instruction, ownerId, result, context, _provenanceSource) {
   // Structured vector-prefix metadata is semantic authority for VEX/EVEX
   // register width, lane-zeroing, map and mandatory-prefix behavior. Exact
   // semantics are valid only when those bytes exist at the legal raw prefix
@@ -133,26 +129,11 @@ function terminalize(instruction, ownerId, result, context, provenanceSource) {
   // vector state while disagreeing with the instruction bytes.
   if (vectorPrefixRawMismatch(instruction)) return rawVectorPrefixPartial(instruction, ownerId, result, context);
 
-  // Decoder acceptance is not architectural validity. Family lifters mark
-  // byte/family combinations that fail their architectural encoding policy
-  // with encodingValidated:false; those records must remain fail-closed even
-  // when they came from the trusted Capstone decoder. Likewise, a trusted
-  // decoder provenance token cannot repair deliberately inconsistent structured
-  // evidence (missing implicit state, malformed prefix/operand shape, etc.).
-  const reason = String(result?.unknownEffects?.reason || '');
-  if (result?.completeness === 'partial' && (
-    reason === 'x86-feature-profile-mismatch'
-    || result?.metadata?.encodingValidated === false
-    || result?.metadata?.exactWideAtomicClaim === false
-    || result?.metadata?.structuredImplicitAccumulatorMissing === true
-    || (!context?.closureMatrixTerminal && STRUCTURED_FAIL_CLOSED_REASON.test(reason))
-  )) return result;
-
-  // Terminal exactness is allowed only for rows re-decoded from their raw bytes
-  // inside the dedicated receiver revalidation worker. Public structured parser
-  // calls and transported/copy-only records cannot mint this private brand.
-  if (!hasReceiverRevalidatedX86Row(provenanceSource)) return result;
-  return closeTrustedX86Partial(instruction, ownerId, result, context, provenanceSource);
+  // Decoder trust / worker revalidation provenance never alters semantic
+  // completeness. Unproven partial bundles stay fail-closed partial on both
+  // normal and worker paths, and extended-state MAXVL alias zeroing runs after
+  // finalization so intrinsic and register-write outputs both stay coherent.
+  return integrateX86ExtendedStateAliases(instruction, result, context);
 }
 
 function dispatchWithDecoderSource(decoded, context, provenanceSource) {
@@ -181,17 +162,13 @@ function dispatchWithDecoderSource(decoded, context, provenanceSource) {
     return Object.freeze({ ownerId:'system', result:terminalize(instruction, 'system', systemRegisterMove, context, provenanceSource) });
   }
 
-  // The terminal long-64 residual lane is deliberately provenance- and
-  // raw-encoding-gated. It owns only families for which the frozen decoder
-  // denominator exposed a concrete architectural surface that is not covered
-  // by the older broad family lifters. VEX results still pass through the
-  // canonical MAXVL alias integrator before they become externally visible.
+  // The terminal long-64 residual lane owns families for which a concrete
+  // architectural surface has been explicitly modeled.
   const terminalResidual = dispatchX86TerminalResidualEffects(instruction, context);
   if (terminalResidual != null && terminalResidual.result != null) {
-    const integrated = integrateX86ExtendedStateAliases(instruction, terminalResidual.result, context);
     return Object.freeze({
       ownerId:terminalResidual.ownerId,
-      result:terminalize(instruction, terminalResidual.ownerId, integrated, context, provenanceSource),
+      result:terminalize(instruction, terminalResidual.ownerId, terminalResidual.result, context, provenanceSource),
     });
   }
 
@@ -205,10 +182,9 @@ function dispatchWithDecoderSource(decoded, context, provenanceSource) {
   for (const family of FAMILIES) {
     const result = family.lift(instruction, context);
     if (result != null) {
-      const integrated = integrateX86ExtendedStateAliases(instruction, result, context);
       return Object.freeze({
         ownerId: family.id,
-        result: terminalize(instruction, family.id, integrated, context, provenanceSource),
+        result: terminalize(instruction, family.id, result, context, provenanceSource),
       });
     }
   }
@@ -220,8 +196,7 @@ export function dispatchX86MachineEffects(decoded, context = {}) {
 }
 
 // Only canonical identity/origin/mode metadata is rebound. Semantic fields
-// still come from the original row, which alone supplies receiver authority.
-// No brand is minted or transferred to this prepared copy.
+// still come from the original row.
 export function liftX86DecodedMachineEffects(decoded, context = {}) {
   const prepared = {
     ...decoded,

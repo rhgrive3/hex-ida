@@ -39,12 +39,15 @@ try {
       assert.equal(partial.result.completeness, 'partial');
       const bundle = closeTrustedX86Partial(decoded, partial.ownerId, partial.result);
       const summary = bundle.operations[0].effectSummary;
-      for (const flag of ['cf', 'pf', 'zf', 'of', 'sf', 'af']) {
-        assert.ok(summary.registersWritten.includes(`rflags.${flag}`), `${family}: ${flag} output`);
+      for (const flag of ['CF', 'PF', 'ZF', 'OF', 'SF', 'AF']) {
+        assert.ok((summary.flagsWritten || []).includes(`RFLAGS.${flag}`), `${family}: ${flag} output`);
       }
-      assert.ok(!summary.registersRead.some((name) => name === 'rflags' || name.startsWith('rflags.')),
+      assert.ok(!summary.registersRead.some((name) => name === 'rflags' || name.startsWith('rflags.'))
+        && !(summary.flagsRead || []).some((name) => name.startsWith('RFLAGS.')),
         `${family}: comparison must not consume prior arithmetic flags`);
-      for (const flag of ['c0', 'c1', 'c2', 'c3']) assert.ok(!summary.registersWritten.includes(`fpsw.${flag}`));
+      for (const flag of ['C0', 'C1', 'C2', 'C3']) {
+        assert.ok(!(summary.flagsWritten || []).includes(`FPSW.${flag}`) && !summary.registersWritten.includes(`fpsw.${flag.toLowerCase()}`));
+      }
     }
     if (family === 'fsqrt') {
       for (const row of [raw, decoded, structuredClone(raw)]) {

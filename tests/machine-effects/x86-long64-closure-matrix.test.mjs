@@ -11,8 +11,8 @@ import {
 } from '../../tools/validation/machine-effects/x86-long64-closure-matrix.mjs';
 
 // Exercise the default production path in BOTH engines before applying the
-// terminal acceptance assertions. No forged provenance, Node semantic evidence,
-// closureMatrixTerminal override, witness substitution or skipped partial row.
+// semantic quality gate assertions. No forged provenance, Node semantic evidence,
+// closureMatrixTerminal override, witness substitution or skipped row.
 const matrices=[];
 assert.equal(X86_LONG64_DECODER_WITNESSES.length,1487);
 await forEachX86BrowserSession(async ({engine,browserVersion,decodeAndLift})=>{
@@ -40,8 +40,10 @@ await forEachX86BrowserSession(async ({engine,browserVersion,decodeAndLift})=>{
   // Bounded diagnostics only; all 1487 rows still participate in the gate.
   console.log(JSON.stringify({engine,browserVersion,matrixId:matrix.matrixId,totalWitnessCount:matrix.totalWitnessCount,
     exactTotal:matrix.exactTotal,partialCount:matrix.partialCount,unownedCount:matrix.unownedCount,
+    semanticDefectCount:matrix.semanticDefectCount,semanticallySound:matrix.semanticallySound,
     blockingGapCount:matrix.blockingGapCount,closed:matrix.closed,byCompleteness:matrix.byCompleteness,
-    byOwner:matrix.byOwner,completenessByOwner:matrix.completenessByOwner,firstBlockingGaps:matrix.blockingGaps.slice(0,12)}));
+    byOwner:matrix.byOwner,completenessByOwner:matrix.completenessByOwner,
+    firstSemanticDefects:matrix.semanticDefects.slice(0,12),firstBlockingGaps:matrix.blockingGaps.slice(0,12)}));
 });
 assert.deepEqual(matrices.map(item=>item.engine),['chromium','webkit']);
 for(const {engine,matrix} of matrices) {
@@ -62,10 +64,12 @@ for(const {engine,matrix} of matrices) {
     assert.ok(Array.isArray(row.registersRead));
     assert.ok(Array.isArray(row.registersWritten));
     assert.ok(Array.isArray(row.faultKinds));
+    assert.ok(Array.isArray(row.semanticDefects));
+    assert.equal(row.semanticDefects.length,0,`${engine}: semantic defect on ${row.name}: ${JSON.stringify(row.semanticDefects)}`);
     assert.ok(typeof row.requiredFeature==='string');
   }
-  assert.equal(matrix.partialCount,0,`${engine}: no valid witness may remain partial (${matrix.partialCount}/1487)`);
-  assert.equal(matrix.blockingGapCount,0,`${engine}: no semantic closure gap may remain`);
-  assert.equal(matrix.closed,true,`${engine}: long-64 witness matrix must be terminal`);
+  assert.equal(matrix.semanticDefectCount,0,`${engine}: zero semantic defects required across all 1487 witnesses (${matrix.semanticDefectCount})`);
+  assert.equal(matrix.semanticallySound,true,`${engine}: long-64 witness matrix must be semantically sound`);
+  assert.ok(matrix.exactTotal>=300,`${engine}: proven exact total must remain at least 300 (got ${matrix.exactTotal})`);
 }
 console.log('x86 long-64 1487 semantic closure matrix: PASS (Chromium and WebKit)');

@@ -7,7 +7,7 @@ import {
   isX87RflagsInstruction,
   X87_FAMILIES,
 } from './extended-state-helpers.js';
-import { hasReceiverRevalidatedX86Row } from '../runtime-provenance.js';
+import { x86RegisterDescriptor } from '../registers.js';
 
 const CAPSTONE_ABI = 'capstone-5-wasm32-x86-detail/v1';
 const DECODER_SEMANTIC = 'capstone-5-x86-structured-v2';
@@ -44,6 +44,35 @@ const IO_WRITE = /^(?:out|outs|outsb|outsd|outsw)$/;
 const STACK_READ = new Map([['popf',16],['popfq',64]]);
 const STACK_WRITE = new Map([['pushf',16],['pushfq',64]]);
 const BIT_STRING = new Set(['bt','btc','btr','bts']);
+
+// Instructions whose implicit architectural side effects (implicit memory
+// reads/writes, mask updates, MXCSR/x87/system state, or known Capstone flag
+// omissions) cannot be proven complete from generic decoder metadata alone.
+const UNPROVEN_IMPLICIT_SIDE_EFFECT_FAMILIES = new Set([
+  'int', 'into', 'int1', 'int3', 'iret', 'iretd', 'iretq',
+  'leave', 'enter',
+  'maskmovdqu', 'vmaskmovdqu', 'maskmovq',
+  'xlat', 'xlatb',
+  'lzcnt', 'tzcnt',
+  'ldmxcsr', 'stmxcsr', 'vldmxcsr', 'vstmxcsr',
+  'fxsave', 'fxsave64', 'fxrstor', 'fxrstor64',
+  'xsave', 'xsave64', 'xsavec', 'xsavec64', 'xsaveopt', 'xsaveopt64',
+  'xsaves', 'xsaves64', 'xrstor', 'xrstor64', 'xrstors', 'xrstors64',
+  'saveprevssp', 'rstorssp', 'setssbsy', 'clrssbsy', 'incsspd', 'incsspq', 'rdsspd', 'rdsspq',
+  'wrssd', 'wrssq', 'wrussd', 'wrussq',
+  'enqcmd', 'enqcmds', 'movdir64b',
+]);
+
+const UNPROVEN_IMPLICIT_FAMILY_PATTERN = /^(?:v?p?(?:gather|scatter)|v?maskmov|xsave|xrstor|fxsave|fxrstor)/;
+
+// Instructions that genuinely perform no architectural register, flag, or
+// memory writes (pure hints, no-ops, and ordering fences).
+const GENUINE_NO_WRITE_FAMILIES = new Set([
+  'nop', 'fnop', 'pause', 'lfence', 'mfence', 'sfence',
+  'prefetch', 'prefetchnta', 'prefetcht0', 'prefetcht1', 'prefetcht2', 'prefetchw', 'prefetchwt1',
+  'cldemote',
+]);
+
 function isX87ByIdentity(instruction, family) {
   const normalizedFamily = String(
     family || instruction?.instructionFamily || instruction?.opcodeName || instruction?.mnemonic || '',
@@ -83,7 +112,16 @@ function trusted(instruction) {
 }
 
 function registerName(register) {
-  return String(register?.physicalId || register?.id || '').trim().toLowerCase();
+  if (typeof register === 'string') {
+    const raw = register.trim().toLowerCase();
+    if (!raw) return '';
+    const desc = x86RegisterDescriptor(raw);
+    return desc?.physicalId ? String(desc.physicalId).toLowerCase() : raw;
+  }
+  const raw = String(register?.physicalId || register?.id || '').trim().toLowerCase();
+  if (!raw) return '';
+  const desc = x86RegisterDescriptor(raw);
+  return desc?.physicalId ? String(desc.physicalId).toLowerCase() : raw;
 }
 
 function decoderRegisterSets(instruction) {
@@ -91,14 +129,23 @@ function decoderRegisterSets(instruction) {
   const reads = new Set((detail.registersRead || detail.implicitReads || []).map(registerName).filter(Boolean));
   const writes = new Set((detail.registersWritten || detail.implicitWrites || []).map(registerName).filter(Boolean));
 
-  // Older structured-v2 rows do not yet carry cs_regs_access output. Operand
-  // access remains authoritative when present and fills the explicit surface.
+  // Operand access fills explicit register surfaces AND memory effective-address
+  // dependencies (base, index, segment) which Capstone does not list in implicitReads.
   for (const operand of detail.operands || []) {
-    if (operand?.type !== 'register') continue;
-    const name = registerName(operand.register);
-    if (!name) continue;
-    if (operand.access === 'read' || operand.access === 'read-write') reads.add(name);
-    if (operand.access === 'write' || operand.access === 'read-write') writes.add(name);
+    if (operand?.type === 'register') {
+      const name = registerName(operand.register);
+      if (!name) continue;
+      if (operand.access === 'read' || operand.access === 'read-write') reads.add(name);
+      if (operand.access === 'write' || operand.access === 'read-write') writes.add(name);
+    } else if (operand?.type === 'memory') {
+      const memory = operand.memory || {};
+      const base = registerName(memory.base);
+      const index = registerName(memory.index);
+      const segment = registerName(memory.segment);
+      if (base) reads.add(base);
+      if (index) reads.add(index);
+      if (segment) reads.add(segment);
+    }
   }
   return { reads, writes };
 }
@@ -124,30 +171,22 @@ function flagSets(instruction, domain) {
   let nondeterministic = false;
 
   if (domain.writesComparisonRflags) {
-    // FCOMI[P]/FUCOMI[P] write arithmetic flags. Capstone 5's single
-    // union word is zero for some popping forms and contains FPU-mask bits
-    // for others; interpreting it as EFLAGS invents prior-flag dependencies.
-    // Comparison outputs ZF/PF/CF and clears OF/SF/AF. Do not infer a C1
-    // reset from SDM 253666-088US pp. 3-366/367: the native oracle (including
-    // FCOM controls) and independent QEMU hardware testing preserve C1.
-    // https://www.mail-archive.com/qemu-devel@nongnu.org/msg1222232.html
-    // This is a summary surface, not a numerical/fault-path evaluation.
-    for (const name of ['cf', 'pf', 'zf', 'of', 'sf', 'af']) writes.add(`rflags.${name}`);
+    for (const name of ['CF', 'PF', 'ZF', 'OF', 'SF', 'AF']) writes.add(`RFLAGS.${name}`);
     return { reads, writes, nondeterministic };
   }
 
   if (domain.usesFpuFlags) {
     for (const [name, modify, reset, set, undef, test] of FPU_FLAG_BITS) {
-      if (bit(raw, test)) reads.add(`fpsw.${name.toLowerCase()}`);
-      if (bit(raw, modify) || bit(raw, reset) || bit(raw, set) || bit(raw, undef)) writes.add(`fpsw.${name.toLowerCase()}`);
+      if (bit(raw, test)) reads.add(`FPSW.${name}`);
+      if (bit(raw, modify) || bit(raw, reset) || bit(raw, set) || bit(raw, undef)) writes.add(`FPSW.${name}`);
       if (bit(raw, undef)) nondeterministic = true;
     }
     return { reads, writes, nondeterministic };
   }
 
   for (const [name, modify, prior, reset, set, undef, test] of FLAG_BITS) {
-    if (bit(raw, prior) || bit(raw, test)) reads.add(`rflags.${name.toLowerCase()}`);
-    if (bit(raw, modify) || bit(raw, reset) || bit(raw, set) || bit(raw, undef)) writes.add(`rflags.${name.toLowerCase()}`);
+    if (bit(raw, prior) || bit(raw, test)) reads.add(`RFLAGS.${name}`);
+    if (bit(raw, modify) || bit(raw, reset) || bit(raw, set) || bit(raw, undef)) writes.add(`RFLAGS.${name}`);
     if (bit(raw, undef)) nondeterministic = true;
   }
   return { reads, writes, nondeterministic };
@@ -262,51 +301,25 @@ function memorySets(instruction, family) {
   return { reads, writes };
 }
 
-function memorySummary(accesses, { conservativeAll = false } = {}) {
+function memorySummary(accesses) {
   if (accesses.length) return { scope:'accesses', accesses };
-  return conservativeAll
-    ? { scope:'all', spaces:['memory'], detail:{ reason:'x86-trusted-receiver-implicit-memory-conservative' } }
-    : { scope:'none' };
+  return { scope:'none' };
 }
 
-function hiddenState(ownerId, family, registersRead, registersWritten, instruction) {
-  if (isX87ByIdentity(instruction, family)) {
-    registersRead.add('x86.x87.environment');
-    registersWritten.add('x86.x87.environment');
-  }
-  if (ownerId === 'system') {
-    const state = `x86.system.${family}.architectural-state`;
-    registersRead.add(state);
-    registersWritten.add(state);
-  }
-}
-
-function promotedControlEffect(partial, instruction, ownerId, receiverAuthorized) {
+function promotedControlEffect(partial, instruction, ownerId) {
   const current = partial?.controlEffect;
   if (current && current.kind !== 'unknown') return current;
   const groups = new Set((instruction.detail?.groups || []).map((group) => String(group?.name || '').toLowerCase()));
-  if (groups.has('call')) return { kind:'call', target:{ kind:'decoder-defined', family:instruction.instructionFamily } };
-  if (groups.has('ret')) return { kind:'return', target:{ kind:'decoder-defined', family:instruction.instructionFamily } };
-  if (groups.has('jump')) return { kind:'indirect', target:{ kind:'decoder-defined', family:instruction.instructionFamily } };
-  if (groups.has('int')) return { kind:'trap', reason:`x86-${instruction.instructionFamily}-architectural-control-transfer` };
-  // IRET/IRETD/IRETQ are interrupt returns, never traps. Only the dedicated
-  // receiver's private byte-revalidation authority may close their opaque
-  // stack/state restoration as a summary-only return. Unit/public projections
-  // remain fail-closed, preserving #5563.
-  if (groups.has('iret')) return receiverAuthorized
-    ? { kind:'return', target:{ kind:'decoder-defined', family:instruction.instructionFamily } }
-    : null;
-  if (ownerId === 'control') {
-    const family = String(instruction.instructionFamily || '').toLowerCase();
-    if (receiverAuthorized && (family === 'ud0' || family === 'ud1')) {
-      return { kind:'trap', reason:`x86-${family}-invalid-opcode` };
-    }
+  // Control-flow and interrupt-return instructions require dedicated semantic
+  // lifters; generic decoder metadata cannot prove their control/stack effects.
+  if (groups.has('iret') || groups.has('call') || groups.has('ret') || groups.has('jump') || groups.has('int')) {
     return null;
   }
+  if (ownerId === 'control') return null;
   return { kind:'fallthrough' };
 }
 
-function possibleFaults(partial, memory, ownerId, family) {
+function possibleFaults(partial, memory, family) {
   const faults = [...(partial?.possibleFaults || [])];
   if ((memory.reads.length || memory.writes.length) && !faults.some((fault) => fault?.kind === 'memory-access-fault')) {
     faults.push(Object.freeze({
@@ -315,52 +328,53 @@ function possibleFaults(partial, memory, ownerId, family) {
       detail:Object.freeze({ causes:Object.freeze(['segment','non-canonical-address','page','protection','alignment-check']) }),
     }));
   }
-  if (ownerId === 'system' && !faults.some((fault) => fault?.kind === 'x86-system-fault')) {
-    faults.push(Object.freeze({
-      kind:'x86-system-fault',
-      condition:Object.freeze({ kind:'architectural-precondition', operation:family }),
-      detail:Object.freeze({ authority:'Intel-SDM/AMD64-APM', summaryOnly:true }),
-    }));
-  }
   return faults;
 }
 
 /**
- * Terminalize a fail-closed family result only when it comes from the deployed
- * Capstone-5 structured decoder. The opaque intrinsic does not guess the
- * instruction value function: it freezes that computation behind a
- * summary-only intrinsic while deriving the complete architectural access
- * surface from decoder operand/register/flag metadata plus the small set of
- * architecturally implicit memory/state surfaces that Capstone does not encode
- * as ordinary operands.
+ * Decoder trust is strictly separate from semantic completeness.
+ *
+ * This helper NEVER promotes an instruction to exact-with-intrinsic merely
+ * because Capstone decoded it or because it ran inside a revalidation worker.
+ * Any instruction whose implicit memory, control, vector upper-lane, x87,
+ * system, or flag side effects cannot be proven complete from decoder metadata
+ * stays fail-closed `partial`, and `exactArchitecturalSummary` is never minted
+ * without dedicated lifter proof.
  */
-export function closeTrustedX86Partial(instruction, ownerId, partial, context = {}, provenanceSource = null) {
+export function closeTrustedX86Partial(instruction, ownerId, partial, context = {}) {
   if (!partial || partial.completeness !== 'partial' || !trusted(instruction)) return partial;
-  const receiverAuthorized = hasReceiverRevalidatedX86Row(provenanceSource);
 
   const family = String(instruction.instructionFamily || '').toLowerCase();
-  // Decoder metadata cannot authorize interrupt delivery. The dedicated INT
-  // lifter must validate its byte/operand evidence and declare the delivery
-  // state and accesses itself; a failed lift remains partial even for a
-  // receiver-revalidated row.
-  if (family === 'int') return partial;
+  if (!family) return partial;
+
+  // System, control, x87, and VEX/EVEX instructions carry implicit architectural
+  // state (privilege, shadow stacks, x87 TOP/tags, MAXVL upper-lane zeroing,
+  // EVEX opmasks/fault suppression) that generic decoder metadata cannot prove.
+  if (ownerId === 'control') return partial;
+  if (isX87ByIdentity(instruction, family) && !(isX87RflagsInstruction(instruction, family) && !family.startsWith('fcmov'))) return partial;
+  const vectorKind = String(instruction?.detail?.prefixes?.vector?.kind || '').toLowerCase();
+  if (vectorKind === 'vex2' || vectorKind === 'vex3' || vectorKind === 'evex') return partial;
+  if (UNPROVEN_IMPLICIT_SIDE_EFFECT_FAMILIES.has(family) || UNPROVEN_IMPLICIT_FAMILY_PATTERN.test(family)) {
+    return partial;
+  }
+
+  // Any operand with unknown access direction prevents proving completeness.
+  for (const operand of instruction.detail.operands || []) {
+    if ((operand?.type === 'register' || operand?.type === 'memory') && operand.access === 'unknown') {
+      return partial;
+    }
+  }
+
   const memory = memorySets(instruction, family);
   if (!memory) return partial;
-
-  // Operandless system instructions can carry implicit memory (shadow stack,
-  // interrupt frames, enclave/VM state, etc.). Empty decoder operands therefore
-  // cannot prove `memory:none`. Public/unit projections keep the historical
-  // fail-closed partial (#5569); only a byte-revalidated receiver row may close
-  // with a conservative all-memory summary.
-  const implicitMemoryUnproven = ownerId === 'system'
-    && memory.reads.length === 0 && memory.writes.length === 0;
-  if (implicitMemoryUnproven && !receiverAuthorized) return partial;
-  const conservativeImplicitMemory = implicitMemoryUnproven && receiverAuthorized;
+  // Operandless system instructions carry unproven implicit memory/system state
+  // (shadow stack, interrupt frames, enclave/VM state) and stay fail-closed partial.
+  if (ownerId === 'system' && memory.reads.length === 0 && memory.writes.length === 0) return partial;
 
   const domain = flagDomain(instruction, family);
   if (!domain.valid) return partial;
 
-  const controlEffect = promotedControlEffect(partial, instruction, ownerId, receiverAuthorized);
+  const controlEffect = promotedControlEffect(partial, instruction, ownerId);
   if (!controlEffect) return partial;
   if (controlEffect.kind === 'indirect' && controlEffect.target == null && !(Array.isArray(controlEffect.targets) && controlEffect.targets.length > 0)) {
     return partial;
@@ -370,16 +384,23 @@ export function closeTrustedX86Partial(instruction, ownerId, partial, context = 
   const flags = flagSets(instruction, domain);
   if (!flags) return partial;
   for (const value of flags.reads) {
-    if (domain.usesFpuFlags && value.startsWith('rflags.')) return partial;
-    if (!domain.usesFpuFlags && value.startsWith('fpsw.')) return partial;
-    registers.reads.add(value);
+    if (domain.usesFpuFlags && value.startsWith('RFLAGS.')) return partial;
+    if (!domain.usesFpuFlags && value.startsWith('FPSW.')) return partial;
   }
   for (const value of flags.writes) {
-    if (domain.usesFpuFlags && value.startsWith('rflags.')) return partial;
-    if (!domain.usesFpuFlags && value.startsWith('fpsw.')) return partial;
-    registers.writes.add(value);
+    if (domain.usesFpuFlags && value.startsWith('RFLAGS.')) return partial;
+    if (!domain.usesFpuFlags && value.startsWith('FPSW.')) return partial;
   }
-  hiddenState(ownerId, family, registers.reads, registers.writes, instruction);
+
+  // Non-NOP/non-hint/non-fence instructions with zero observable writes
+  // indicate missing decoder metadata for an implicit side effect: stay partial.
+  const hasAnyWrite = registers.writes.size > 0
+    || flags.writes.size > 0
+    || memory.writes.length > 0
+    || controlEffect.kind !== 'fallthrough';
+  if (!hasAnyWrite && !GENUINE_NO_WRITE_FAMILIES.has(family)) {
+    return partial;
+  }
 
   const determinism = NONDETERMINISTIC.has(family) || flags.nondeterministic ? 'nondeterministic' : 'input-dependent';
   const options = context.machineEffectsOptions ?? context.options ?? {};
@@ -388,8 +409,10 @@ export function closeTrustedX86Partial(instruction, ownerId, partial, context = 
     outputs:[],
     registersRead:[...registers.reads],
     registersWritten:[...registers.writes],
-    memoryRead:memorySummary(memory.reads, { conservativeAll:conservativeImplicitMemory }),
-    memoryWrite:memorySummary(memory.writes, { conservativeAll:conservativeImplicitMemory }),
+    ...(flags.reads.size ? { flagsRead:[...flags.reads] } : {}),
+    ...(flags.writes.size ? { flagsWritten:[...flags.writes] } : {}),
+    memoryRead:memorySummary(memory.reads),
+    memoryWrite:memorySummary(memory.writes),
     controlEffects:controlEffect.kind === 'fallthrough' ? [] : [controlEffect],
     determinism,
     symbolicDetail:'summary-only',
@@ -400,10 +423,10 @@ export function closeTrustedX86Partial(instruction, ownerId, partial, context = 
     intrinsicId:`x86.decoder.${ownerId}.${family}`,
     effectSummary:summary,
     metadata:{
-      summaryContractVersion:'x86-trusted-decoder-terminal/v1',
+      summaryContractVersion:'x86-trusted-decoder-terminal/v2',
       decoderSemanticVersion:instruction.decoderSemanticVersion,
       decoderAbiContractVersion:instruction.detail.abiContractVersion,
-      exactArchitecturalSummary:true,
+      exactArchitecturalSummary:false,
       priorFailClosedReason:partial.unknownEffects?.reason || null,
       category:ownerId,
     },
@@ -415,14 +438,14 @@ export function closeTrustedX86Partial(instruction, ownerId, partial, context = 
     mode:partial.mode,
     operations:[operation],
     controlEffect,
-    possibleFaults:possibleFaults(partial, memory, ownerId, family),
+    possibleFaults:possibleFaults(partial, memory, family),
     origin:partial.origin,
     completeness:'exact-with-intrinsic',
     metadata:{
       ...(partial.metadata || {}),
       category:ownerId,
       terminalizedBy:'trusted-capstone-structured-intrinsic',
-      terminalSummaryContractVersion:'x86-trusted-decoder-terminal/v1',
+      terminalSummaryContractVersion:'x86-trusted-decoder-terminal/v2',
       priorFailClosedReason:partial.unknownEffects?.reason || null,
     },
   }, options);

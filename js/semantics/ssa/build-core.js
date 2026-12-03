@@ -345,6 +345,54 @@ function collectModel(ir, options, tick) {
     }
   }
 
+  const registerKeysByUpperId = new Map();
+  const flagEntries = [];
+  for (const key of [...knownKeys].sort()) {
+    tick();
+    const physical = refsByKey.get(key)?.ref?.physicalIdentity;
+    if (!physical || typeof physical !== 'object') continue;
+    if (physical.kind === 'register' && typeof physical.registerId === 'string' && physical.registerId.length > 0) {
+      const upperId = physical.registerId.toUpperCase();
+      const list = registerKeysByUpperId.get(upperId) ?? [];
+      list.push(key);
+      registerKeysByUpperId.set(upperId, list);
+    } else if (physical.kind === 'flag' && typeof physical.flagId === 'string' && physical.flagId.length > 0) {
+      flagEntries.push({ key, upperId: physical.flagId.toUpperCase() });
+    }
+  }
+
+  const childFlagKeysByParentKey = new Map();
+  const parentRegisterKeysByChildKey = new Map();
+  if (registerKeysByUpperId.size > 0 && flagEntries.length > 0) {
+    for (const flagEntry of flagEntries) {
+      tick();
+      let dotIndex = flagEntry.upperId.indexOf('.');
+      while (dotIndex > 0) {
+        tick();
+        const parentUpper = flagEntry.upperId.slice(0, dotIndex);
+        const parentKeys = registerKeysByUpperId.get(parentUpper);
+        if (parentKeys) {
+          for (const parentKey of parentKeys) {
+            tick();
+            const children = childFlagKeysByParentKey.get(parentKey) ?? [];
+            children.push(flagEntry.key);
+            childFlagKeysByParentKey.set(parentKey, children);
+            const parents = parentRegisterKeysByChildKey.get(flagEntry.key) ?? [];
+            parents.push(parentKey);
+            parentRegisterKeysByChildKey.set(flagEntry.key, parents);
+          }
+        }
+        dotIndex = flagEntry.upperId.indexOf('.', dotIndex + 1);
+      }
+    }
+    for (const [parentKey, children] of childFlagKeysByParentKey) {
+      childFlagKeysByParentKey.set(parentKey, [...new Set(children)].sort());
+    }
+    for (const [childKey, parents] of parentRegisterKeysByChildKey) {
+      parentRegisterKeysByChildKey.set(childKey, [...new Set(parents)].sort());
+    }
+  }
+
   const variantFor = (key, machineType) => {
     const candidates = variantsByKey.get(String(key)) ?? [];
     if (!candidates.length) fail('semantic-ssa-variable-variant-missing');
@@ -391,6 +439,70 @@ function collectModel(ir, options, tick) {
               sourceSemanticValueId: null,
               definitionKind: 'unknown',
             });
+          }
+        }
+      }
+      const childFlagKeys = childFlagKeysByParentKey.get(String(raw.key));
+      if (childFlagKeys) {
+        for (const childKey of childFlagKeys) {
+          const childRef = refsByKey.get(childKey).ref;
+          for (const childVariant of variantsByKey.get(childKey) ?? []) {
+            tick();
+            if (raw.kind === 'write') {
+              expanded.push({
+                ...raw,
+                key: childKey,
+                ref: childRef,
+                variant: childVariant,
+                machineType: childVariant.machineType,
+                sourceSemanticValueId: null,
+                definitionKind: 'unknown',
+              });
+            } else if (raw.kind === 'read') {
+              if (readClobber) {
+                expanded.push({
+                  ...raw,
+                  key: childKey,
+                  ref: childRef,
+                  variant: childVariant,
+                  machineType: childVariant.machineType,
+                  node: readClobber,
+                  phase: -1,
+                  kind: 'write',
+                  sourceSemanticValueId: null,
+                  definitionKind: 'unknown',
+                  broadUnknown: true,
+                });
+              }
+              expanded.push({
+                ...raw,
+                key: childKey,
+                ref: childRef,
+                variant: childVariant,
+                machineType: childVariant.machineType,
+                sourceSemanticValueId: null,
+              });
+            }
+          }
+        }
+      }
+      if (raw.kind === 'write') {
+        const parentKeys = parentRegisterKeysByChildKey.get(String(raw.key));
+        if (parentKeys) {
+          for (const parentKey of parentKeys) {
+            const parentRef = refsByKey.get(parentKey).ref;
+            for (const parentVariant of variantsByKey.get(parentKey) ?? []) {
+              tick();
+              expanded.push({
+                ...raw,
+                key: parentKey,
+                ref: parentRef,
+                variant: parentVariant,
+                machineType: parentVariant.machineType,
+                sourceSemanticValueId: null,
+                definitionKind: 'unknown',
+              });
+            }
           }
         }
       }

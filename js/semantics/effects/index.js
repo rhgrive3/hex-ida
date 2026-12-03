@@ -203,7 +203,7 @@ const ALLOWED_FIELDS = Object.freeze({
   controlEffect: new Set(['kind', 'target', 'targets', 'condition', 'fallthrough', 'reason']),
   fault: new Set(['kind', 'condition', 'detail']),
   intrinsicMemoryScope: new Set(['scope', 'accesses', 'spaces', 'detail']),
-  intrinsicSummary: new Set(['inputs', 'outputs', 'registersRead', 'registersWritten', 'memoryRead', 'memoryWrite', 'controlEffects', 'determinism', 'symbolicDetail']),
+  intrinsicSummary: new Set(['inputs', 'outputs', 'registersRead', 'registersWritten', 'flagsRead', 'flagsWritten', 'memoryRead', 'memoryWrite', 'controlEffects', 'determinism', 'symbolicDetail']),
   unknownEffects: new Set(['categories', 'reason', 'detail', 'preservation']),
   statePreservation: new Set(['proven', 'reason']),
   undefinedResult: new Set(['schemaVersion', 'widthBits', 'mask', 'class', 'reason', 'condition']),
@@ -604,6 +604,18 @@ export function createIntrinsicEffectSummary(input, options = {}) {
     determinism: enumValue(input.determinism, SETS.intrinsicDeterminism, 'machine-effects-invalid-intrinsic-determinism'),
     symbolicDetail: enumValue(input.symbolicDetail, SETS.intrinsicSymbolicDetail, 'machine-effects-invalid-intrinsic-symbolic-detail'),
   };
+  if (input.flagsRead != null) {
+    out.flagsRead = uniqueSortedStrings(
+      boundedArray(input.flagsRead, 'machine-effects-intrinsic-flags-read-invalid', options, 'maxIntrinsicRegisters'),
+      'machine-effects-intrinsic-flags-read-invalid',
+    );
+  }
+  if (input.flagsWritten != null) {
+    out.flagsWritten = uniqueSortedStrings(
+      boundedArray(input.flagsWritten, 'machine-effects-intrinsic-flags-written-invalid', options, 'maxIntrinsicRegisters'),
+      'machine-effects-intrinsic-flags-written-invalid',
+    );
+  }
   return deepFreeze(out);
 }
 
