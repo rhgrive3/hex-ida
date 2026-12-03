@@ -146,7 +146,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     return HEX_ERR_INVALID_ARG;
   }
 
-  if (in.word_count > kMaxIrV2Words) {
+  const uint32_t word_limit =
+      (in.budget && in.budget->max_words > 0u && in.budget->max_words < kMaxIrV2Words)
+          ? in.budget->max_words
+          : kMaxIrV2Words;
+  if (in.word_count > word_limit) {
     out->status = HEX_ERR_RESOURCE_LIMIT;
     out->failed_stage = IRV2_BUDGET;
     return HEX_ERR_RESOURCE_LIMIT;
@@ -314,6 +318,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   if (in.user_ctx && !env->user_ctx) {
     env->attach_user_context(in.user_ctx);
   }
+  if (in.til && !env->has_til()) {
+    env->attach_til(*in.til);
+  } else if (!in.til && !in.type_env && !env->has_til()) {
+    env->attach_active_til();
+  }
 
   TypePropConfig type_cfg{};
   type_cfg.call_sites = metas;
@@ -367,6 +376,12 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.naming.default_func_name_len =
       (in.name && in.name_len == 0u) ? cstr_len_bounded(in.name, kIrSymbolCap) : in.name_len;
   backend_cfg.naming.func_addr = in.base_addr;
+  const char* objc_name = (in.raw_name && in.raw_name_len > 0u) ? in.raw_name : in.name;
+  const uint32_t objc_name_len =
+      (in.raw_name && in.raw_name_len > 0u) ? in.raw_name_len
+                                            : backend_cfg.naming.default_func_name_len;
+  backend_cfg.objc_swift.func_name = objc_name;
+  backend_cfg.objc_swift.func_name_len = objc_name_len;
   if (in.budget && in.budget->max_steps > 0u) {
     const uint32_t rem = budget_remaining_steps(in.budget);
     if (rem > 0u && rem < backend_cfg.structurer.max_work_steps) {
@@ -379,10 +394,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         (fn.ret_width == 8u || fn.ret_width == 16u || fn.ret_width == 32u || fn.ret_width == 64u)
             ? fn.ret_width
             : 64u;
-    backend_cfg.ret_type = CType::i(rw);
+    backend_cfg.ret_type = (rw == 32u) ? CType::u(32u) : CType::i(rw);
   } else {
     backend_cfg.ret_type = CType::void_t();
   }
+  backend_cfg.printer.indent_spaces = 4u;
 
   const IrCBackendResult res = run_ir_c_backend(out_arena, backend_in, backend_cfg);
   if (res.arena_oom) {

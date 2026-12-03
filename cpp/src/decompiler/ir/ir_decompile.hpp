@@ -44,6 +44,9 @@ struct IrV2Inputs {
   const hex::decompiler::UserDecompileContext* user_ctx = nullptr;
   TypeEnv* type_env = nullptr;
   hex::decompiler::WorkBudget* budget = nullptr;
+  const char* raw_name = nullptr;
+  uint32_t raw_name_len = 0u;
+  const hex::til::TilView* til = nullptr;
 };
 
 struct IrV2Result {

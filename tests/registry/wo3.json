@@ -1,0 +1,292 @@
+{
+  "owner": "WO-3",
+  "tests": [
+    {
+      "path": "tests/accuracy-merge.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "exit=2",
+        "owner": "WO-3",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/accuracy-pseudoc-shard-merge.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "exit=2",
+        "owner": "WO-3",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/accuracy-pseudoc-shard.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/bainary-test-rtti-e2e.test.mjs",
+      "runner": "node-test",
+      "lane": "nightly",
+      "needs": [
+        "fixtures:large"
+      ]
+    },
+    {
+      "path": "tests/browser-rtti-wiring.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/cocitation-clusters.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/indirect-callers.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ir-exact-constant-memo-and-pinpoint-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5109-pinpoint-cancel-unexamined.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5721-rtti-resolver-typed-contract.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-840-rtti-pointer-formats.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8910-callersaved-fail-closed.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9154-accuracy-partition-symlinks.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9199-accuracy-cache-key-broken-symlinks.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9250-accuracy-partition-cache-key-argv.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9294-accuracy-cache-key-read-failure.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9323-accuracy-cache-external-symlink.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9372-accuracy-js-root.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9411-accuracy-common-symlinks.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9433-accuracy-traversal-errors.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9463-accuracy-hash-provenance.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9612-accuracy-same-inode-mutation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9626-9628-rtti-demangle-regressions.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-bainary-L4-pinpoint.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-4100-vendor-prefix-kind.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/analysis-query-callers-pagination-6127.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/cxx/pinpoint-member-index.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/cxx/pinpoint-publication.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/cxx/rtti-evidence.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/issue-4305-demand-callers-pagination.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/ownership/pinpoint-cxx-cross-lane-route.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-accuracy-features.test.mjs",
+      "runner": "node-test",
+      "lane": "nightly",
+      "needs": [
+        "fixtures:large"
+      ]
+    },
+    {
+      "path": "tests/pinpoint-architecture-contracts.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-cxx-query-recovery-browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/pinpoint-generic-ranking-hygiene.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-jev-eligibility.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-jev-shortlist.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-legacy-hygiene.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/pinpoint-partial-query-recall.test.mjs",
+      "runner": "node-test",
+      "lane": "nightly",
+      "needs": [
+        "fixtures:large"
+      ]
+    },
+    {
+      "path": "tests/pinpoint-precision-tempo.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/pinpoint-rmw-structural.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-test-wiring.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-ui-runtime.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/rtti-goal-seeder.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-namer.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/stripped-rtti-resolver.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-2601-pinpoint-architecture-query.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/v6-rtti-tree-integration.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/vendors-cpp-libs.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/virtual-tree-va-locality.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/virtual-tree.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-rtti-xref-pipeline.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wave2-pinpoint-narrate-queue.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    }
+  ]
+}

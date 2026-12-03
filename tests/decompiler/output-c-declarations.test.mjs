@@ -675,9 +675,9 @@ test('postprocessWasmGeneralC clusters nearby writable .bss/.data globals into a
     '}',
   ].join('\n');
   const bssOut = postprocessWasmGeneralC(bssRaw, { sections: bssSections });
-  assert.match(bssOut.text, /static _Alignas\(16\) uint64 __hex_global_200A0_buf\[2048\] = \{0\};/);
+  assert.match(bssOut.text, /static _Alignas\(16\) uint8_t __hex_global_200A0_buf\[16384\] = \{0\};/);
   assert.match(bssOut.text, /#define global_200A0 \(__hex_global_200A0_buf\[0\]\)/);
-  assert.match(bssOut.text, /#define global_200D4 \(\*\(uint64 \*\)\(\(uint8_t \*\)__hex_global_200A0_buf \+ 52\)\)/);
+  assert.match(bssOut.text, /#define global_200D4 \(\*\(uint64 \*\)&__hex_global_200A0_buf\[52\]\)/);
   assert.doesNotMatch(bssOut.text, /__hex_global_200D4_buf/);
   assert.match(bssOut.text, /typedef __UINT8_TYPE__ uint8_t;/);
   const bssCheck = clangSyntaxOkHost(bssOut.text);
@@ -725,7 +725,7 @@ test('postprocessWasmGeneralC clusters nearby writable .bss/.data globals into a
   // .data globals 0x3000 and 0x3020 clustered with exact initial bytes (0x48='H', 0x69='i', ..., 0x2A at offset 32)
   assert.match(mixedOut.text, /static _Alignas\(16\) uint8_t __hex_global_3000_buf\[16384\] = \{ 0x48, 0x69, (?:0x00, ){30}0x2a \};/);
   assert.match(mixedOut.text, /#define global_3000 \(__hex_global_3000_buf\[0\]\)/);
-  assert.match(mixedOut.text, /#define global_3020 \(\*\(uint64 \*\)\(\(uint8_t \*\)__hex_global_3000_buf \+ 32\)\)/);
+  assert.match(mixedOut.text, /#define global_3020 \(\*\(uint64 \*\)&__hex_global_3000_buf\[32\]\)/);
   assert.doesNotMatch(mixedOut.text, /__hex_global_3020_buf/);
   // Far-apart .bss globals (> 65536 bytes apart) stay separate
   assert.match(mixedOut.text, /__hex_global_20000_buf/);

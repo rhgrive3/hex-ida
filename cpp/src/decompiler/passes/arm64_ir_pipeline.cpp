@@ -5,9 +5,10 @@
 #include <stdint.h>
 
 #include "decompiler/ir/arm64_decode.hpp"
-#include "decompiler/ir/ir_c_backend.hpp"
+#include "decompiler/ir/ir_decompile.hpp"
 #include "decompiler/ir/ir_ssa.hpp"
 #include "decompiler/user_context_apply.hpp"
+#include "engine_runtime.hpp"
 #include "hex_core/hex_core.hpp"
 
 namespace hex::decompiler::passes {
@@ -17,8 +18,6 @@ namespace {
 static hex::Arena* g_ir_scratch_arena = nullptr;
 
 static constexpr uint32_t kMaxWords = hex::decompiler::ir::kMaxSsaWords;
-static constexpr uint32_t kMaxTextBytes = 256u * 1024u;
-static constexpr uint32_t kMaxLineMap = 2048u;
 static constexpr uint32_t kMaxNormNameLen = 128u;
 
 static inline bool is_ascii_digit(char c) {
@@ -91,12 +90,17 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     const char* func_name_utf8,
     uint32_t func_name_len,
     uint32_t emit_flags,
+    const hex::decompiler::UserDecompileContext* session_uctx,
+    const hex::til::TilView* session_til,
+    const hex::decompiler::AbiProfile* session_abi,
+    hex::decompiler::WorkBudget* session_budget,
     hex::Arena& emit_arena,
     hex::Arena* scratch_arena,
     const char** out_text,
     uint32_t* out_text_len,
     const HexLineMapEntry** out_linemap,
-    uint32_t* out_linemap_count) {
+    uint32_t* out_linemap_count,
+    bool* out_user_ctx_applied) {
   if (!words || word_count == 0u || word_count > kMaxWords || !out_text || !out_text_len) {
     return HEX_ERR_UNSUPPORTED;
   }
@@ -108,9 +112,6 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     return HEX_ERR_UNSUPPORTED;
   }
 
-  hex::Arena& scratch = scratch_arena ? *scratch_arena : emit_arena;
-  hex::ArenaScope scratch_scope(scratch);
-
   char norm_name[kMaxNormNameLen + 1u];
   uint32_t norm_name_len = 0u;
   if (!normalize_func_name(func_name_utf8, func_name_len, base_addr,
@@ -118,83 +119,81 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     return HEX_ERR_UNSUPPORTED;
   }
 
-  // Unified ARM64 IR Pipeline:
-  //   arm64_decode -> ir_ssa (up to 8192 words, irreducible CFG OK) -> ir_c_backend
+  // Unified ARM64 IR v2 Pipeline:
+  //   build_and_optimize_arm64_ssa -> materialize_ssa_call_sites ->
+  //   propagate_ssa_types -> run_ir_c_backend (with types / call_abi / TypeEnv / user_context / til).
   // Applies UserDecompileContext natively inside ir_naming / ir_objc_swift (no post-hoc text pass).
   const bool is_swift =
       ((emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) != 0u) ||
+      (session_abi && session_abi->swift_abi) ||
       is_swift_abi_symbol_name(func_name_utf8, func_name_len);
-  hex::decompiler::ir::SsaBuildOptions ssa_opts{};
-  ssa_opts.is_swift_abi = is_swift;
-  ssa_opts.run_optimize = true;
-
-  hex::decompiler::ir::SsaFunction ssa_fn{};
-  const HexStatus ssa_st = hex::decompiler::ir::build_and_optimize_arm64_ssa(
-      scratch, words, word_count, base_addr, &ssa_opts, &ssa_fn);
-  if (ssa_st != HEX_OK || ssa_fn.num_blocks == 0u) {
-    return HEX_ERR_UNSUPPORTED;
+  hex::abi::Arm64AbiVariant abi_variant = hex::decompiler::abi_variant_of(session_abi);
+  if (is_swift) {
+    abi_variant = hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64;
   }
 
-  const auto& active_uctx = hex::decompiler::active_user_decompile_context();
-  const hex::decompiler::UserDecompileContext* uctx_ptr =
-      hex::decompiler::user_context_is_active(active_uctx) ? &active_uctx : nullptr;
-
-  hex::decompiler::ir::IrCBackendInput bin{};
-  bin.insts = ssa_fn.insts;
-  bin.io_inst_count = &ssa_fn.num_insts;
-  bin.inst_cap = ssa_fn.inst_cap;
-  bin.phi_args = ssa_fn.phi_args;
-  bin.phi_arg_count = ssa_fn.num_phi_args;
-  bin.block_terms = ssa_fn.terms;
-  bin.block_count = ssa_fn.num_blocks;
-  bin.entry_block = 0u;
-  bin.block_addrs = ssa_fn.blk_addr;
-  bin.user_ctx = uctx_ptr;
-
-  hex::decompiler::ir::IrCBackendConfig bcfg{};
-  bcfg.naming.is_swift_abi = is_swift;
-  bcfg.naming.default_func_name = norm_name;
-  bcfg.naming.default_func_name_len = norm_name_len;
-  bcfg.naming.func_addr = base_addr;
-  bcfg.objc_swift.func_name = (func_name_utf8 && func_name_len > 0u) ? func_name_utf8 : norm_name;
-  bcfg.objc_swift.func_name_len = (func_name_utf8 && func_name_len > 0u) ? func_name_len : norm_name_len;
-  if (!ssa_fn.has_ret_val) {
-    bcfg.ret_type = hex::decompiler::ir::CType::void_t();
-  } else if (ssa_fn.ret_width == 32u) {
-    bcfg.ret_type = hex::decompiler::ir::CType::u(32u);
-  } else {
-    bcfg.ret_type = hex::decompiler::ir::CType::i(64u);
+  const hex::decompiler::UserDecompileContext* uctx_ptr = session_uctx;
+  if (!uctx_ptr) {
+    const auto& active_uctx = hex::decompiler::active_user_decompile_context();
+    if (hex::decompiler::user_context_is_active(active_uctx)) {
+      uctx_ptr = &active_uctx;
+    }
   }
-  bcfg.printer.indent_spaces = 4u;
-  bcfg.printer.max_text_bytes = kMaxTextBytes;
-  bcfg.printer.max_linemap_entries = kMaxLineMap;
 
-  const hex::decompiler::ir::IrCBackendResult bres =
-      hex::decompiler::ir::run_ir_c_backend(scratch, bin, bcfg);
-  if (!bres.ok || !bres.printed.ok || !bres.printed.text || bres.printed.text_len == 0u) {
-    return HEX_ERR_UNSUPPORTED;
-  }
+  hex::decompiler::ir::IrV2Inputs v2_in{};
+  v2_in.words = words;
+  v2_in.word_count = word_count;
+  v2_in.base_addr = base_addr;
+  v2_in.name = norm_name;
+  v2_in.name_len = norm_name_len;
+  v2_in.raw_name = (func_name_utf8 && func_name_len > 0u) ? func_name_utf8 : norm_name;
+  v2_in.raw_name_len = (func_name_utf8 && func_name_len > 0u) ? func_name_len : norm_name_len;
+  v2_in.abi_variant = abi_variant;
+  v2_in.swift_abi = is_swift;
+  v2_in.user_ctx = uctx_ptr;
+  v2_in.til = session_til;
+  v2_in.budget = session_budget;
 
   const size_t emit_mark = emit_arena.used();
-  char* out_buf = emit_arena.alloc<char>(bres.printed.text_len + 1u);
-  HexLineMapEntry* out_lm = nullptr;
-  if (bres.printed.linemap_count > 0u && bres.printed.linemap) {
-    out_lm = emit_arena.alloc<HexLineMapEntry>(bres.printed.linemap_count);
+  hex::decompiler::ir::IrV2Result v2_res{};
+  HexStatus v2_st = HEX_ERR_UNSUPPORTED;
+
+  if (scratch_arena && scratch_arena != &emit_arena) {
+    hex::ArenaScope scratch_scope(*scratch_arena);
+    v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
+        emit_arena, *scratch_arena, v2_in, &v2_res);
+  } else {
+    // Disjoint sub-arena fallback when caller did not supply a separate scratch arena:
+    // decompile_arm64_ir_v2 uses ArenaScope on scratch_arena while persisting results in out_arena.
+    const size_t avail = (emit_arena.capacity() > emit_arena.used()) ? (emit_arena.capacity() - emit_arena.used()) : 0u;
+    const size_t scratch_bytes = (avail / 2u) & ~static_cast<size_t>(15u);
+    uint8_t* sub_buf = (scratch_bytes >= 1024u)
+                           ? static_cast<uint8_t*>(emit_arena.alloc_bytes(scratch_bytes, 16u))
+                           : nullptr;
+    if (!sub_buf) {
+      emit_arena.restore(emit_mark);
+      return HEX_ERR_OOM;
+    }
+    hex::Arena sub_scratch;
+    sub_scratch.init_fixed(sub_buf, scratch_bytes);
+    hex::ArenaScope scratch_scope(sub_scratch);
+    v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
+        emit_arena, sub_scratch, v2_in, &v2_res);
   }
-  if (!out_buf || (bres.printed.linemap_count > 0u && bres.printed.linemap && !out_lm)) {
+
+  if (v2_st != HEX_OK || !v2_res.text || v2_res.text_len == 0u) {
     emit_arena.restore(emit_mark);
-    return HEX_ERR_OOM;
+    if (v2_st == HEX_ERR_OOM || v2_st == HEX_ERR_RESOURCE_LIMIT) {
+      return v2_st;
+    }
+    return HEX_ERR_UNSUPPORTED;
   }
-  hex::mem_copy(out_buf, bres.printed.text, bres.printed.text_len);
-  out_buf[bres.printed.text_len] = '\0';
-  if (out_lm && bres.printed.linemap_count > 0u) {
-    hex::mem_copy(out_lm, bres.printed.linemap,
-                  static_cast<size_t>(bres.printed.linemap_count) * sizeof(HexLineMapEntry));
-  }
-  *out_text = out_buf;
-  *out_text_len = bres.printed.text_len;
-  if (out_linemap) *out_linemap = out_lm;
-  if (out_linemap_count) *out_linemap_count = bres.printed.linemap_count;
+
+  *out_text = v2_res.text;
+  *out_text_len = v2_res.text_len;
+  if (out_linemap) *out_linemap = v2_res.linemap;
+  if (out_linemap_count) *out_linemap_count = v2_res.linemap_count;
+  if (out_user_ctx_applied) *out_user_ctx_applied = v2_res.user_ctx_applied;
   return HEX_OK;
 }
 
@@ -217,15 +216,20 @@ HexStatus try_emit_arm64_ir_pipeline_session(
   uint32_t txt_len = 0u;
   const HexLineMapEntry* lm = nullptr;
   uint32_t lm_cnt = 0u;
+  bool uctx_applied = false;
   const HexStatus st = try_emit_arm64_ir_pipeline_impl(
       words, word_count, base_addr, func_name_utf8, func_name_len,
-      session.emit_flags, *session.emit, session.scratch,
-      &txt, &txt_len, &lm, &lm_cnt);
+      session.emit_flags, session.uctx, session.til, session.abi, &session.budget,
+      *session.emit, session.scratch,
+      &txt, &txt_len, &lm, &lm_cnt, &uctx_applied);
   if (st == HEX_OK && txt && txt_len > 0u) {
     session.result.text = txt;
     session.result.text_len = txt_len;
     session.result.linemap = lm;
     session.result.linemap_count = lm_cnt;
+    session.result.loss_flags = HEX_DECOMP_LOSS_NONE;
+    session.result.last_tier = HEX_DECOMP_TIER_PASS_IR_PIPELINE;
+    session.result.user_ctx_applied = uctx_applied;
   }
   return st;
 }
@@ -244,8 +248,9 @@ HexStatus try_emit_arm64_ir_pipeline(
     uint32_t* out_linemap_count) {
   return try_emit_arm64_ir_pipeline_impl(
       words, word_count, base_addr, func_name_utf8, func_name_len,
-      emit_flags, emit_arena, g_ir_scratch_arena,
-      out_text, out_text_len, out_linemap, out_linemap_count);
+      emit_flags, nullptr, nullptr, nullptr, nullptr,
+      emit_arena, g_ir_scratch_arena,
+      out_text, out_text_len, out_linemap, out_linemap_count, nullptr);
 }
 
 }  // namespace hex::decompiler::passes

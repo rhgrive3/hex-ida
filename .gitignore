@@ -74,3 +74,4 @@ __pycache__/
 .DS_Store
 /claude-handoff.txt
 /claude-session.jsonl
+.tmp-*/

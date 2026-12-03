@@ -182,6 +182,16 @@ test('A06-11: loader.js isAllowedEmbedFrame enforces HEX_ORIGIN and parent origi
     }),
     false,
   );
+
+  // Denied: unknown parent origin (no ancestorOrigins, no referrer, no parent.location.origin)
+  assert.equal(
+    runCheck({
+      hexOrigin: 'https://hex.example',
+      frameOrigin: 'https://hex.example',
+      pathname: '/embed/chatgpt',
+    }),
+    false,
+  );
 });
 
 // A06-12: js/app.js guards activeProject assignment against lifecycle abort / stale epoch

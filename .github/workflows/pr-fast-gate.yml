@@ -56,3 +56,19 @@ jobs:
           node tests/ci/final-head-admission-6570.test.mjs
           node tests/ci/final-head-admission-auto-reviewer-identity-6570.test.mjs
           node tests/ci/final-head-admission-default-base-selection.test.mjs
+
+      - name: WO-2 quality gates (G-REGISTERED, G-STRENGTH, G-ORDER, G-EVIDENCE, G-SILENT)
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title || '' }}
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          node tools/validation/test-registry-check.mjs
+          node tools/validation/runtime-size-gate.mjs
+          node tools/validation/generated-output-policy.mjs --check-pr --base "${{ github.event.pull_request.base.sha || '' }}"
+          node --test tests/validation/runtime-size-gate.test.mjs
+          node tools/validation/assert-strength.mjs
+          node tools/validation/phase-order.mjs
+          node tools/validation/ledger-evidence.mjs --offline
+          node tools/validation/silent-catch-owners.mjs
+          node --test tests/validation/wo2-gates.test.mjs

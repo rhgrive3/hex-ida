@@ -59,9 +59,10 @@ function isAllowedEmbedFrame() {
       const parentOrigin = globalThis.parent?.location?.origin;
       if (parentOrigin) return allowedParentOrigins.has(parentOrigin);
     } catch {
-      // Cross-origin parent without ancestorOrigins/referrer (e.g., no-referrer); frame origin & path verified.
+      // Cross-origin parent without ancestorOrigins/referrer cannot be verified; fail closed.
+      return false;
     }
-    return true;
+    return false;
   } catch { return false; }
 }
 

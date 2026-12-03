@@ -103,4 +103,15 @@ for (const probe of ['concurrent', 'concurrentRequests', 'bid_floor_currency', '
   }
 }
 
+
+// (8) Bare 'exp' resolves to 'level' preset while math/crypto exponent forms and audio volume levels stay avoided.
+{
+  const expGoal = parseGoal('exp');
+  assert.equal(expGoal.id, 'level', 'bare exp must resolve to level preset');
+  const lvl = goalById('level');
+  assert.equal(matchText(lvl, 'BN_mod_exp'), null, 'BN_mod_exp must be avoided by level preset');
+  assert.equal(matchText(lvl, 'Cannot use a negative exponent in BigNum ModExp.'), null, 'ModExp must be avoided');
+  assert.equal(matchText(lvl, 'notifyPercentageForAudioVolumeLevel:'), null, 'AudioVolumeLevel must be avoided');
+}
+
 console.log('issue #4637 parseGoal avoid-contract regressions PASS');

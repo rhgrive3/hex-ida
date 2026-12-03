@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 /*
@@ -95,8 +96,73 @@ export function shouldEnforceGeneratedOutput(context = {}) {
   return generatedOutputMode(context) === GENERATED_OUTPUT_MODE.ENFORCE;
 }
 
+
+export const ALL_GENERATED_ARTIFACT_PATHS = Object.freeze([
+  'wasm/hex_engine.wasm',
+  'js/core/hex-engine-wasm.js',
+  'userscript/hex.user.template.js',
+  'userscript/release-version.json',
+  'MANIFEST.json',
+]);
+
+export function isGeneratedArtifactPath(filePath) {
+  const norm = normalizeRepoPath(filePath);
+  return ALL_GENERATED_ARTIFACT_PATHS.includes(norm) || norm.startsWith('docs/generated/');
+}
+
+export function validateGeneratedOutputPr({ changedFiles = [], labels = [] } = {}) {
+  const normFiles = [...new Set((changedFiles || []).map(normalizeRepoPath).filter(Boolean))];
+  const labelSet = new Set((labels || []).map((l) => String(l).trim().toLowerCase()));
+  const generatedTouched = normFiles.filter(isGeneratedArtifactPath);
+  const sourceTouched = normFiles.filter((f) => !isGeneratedArtifactPath(f));
+  const errors = [];
+
+  if (generatedTouched.length === 0) {
+    return { ok: true, generatedTouched, sourceTouched, errors };
+  }
+
+  const isTrain = labelSet.has('generated-train');
+  const isR0Exception = labelSet.has('wo1-r0-restore');
+
+  if (!isTrain && !isR0Exception) {
+    errors.push(`Generated artifacts modified without "generated-train" label: ${generatedTouched.join(', ')}`);
+  }
+  if (isTrain && sourceTouched.length > 0) {
+    errors.push(`"generated-train" PR must not mix source edits with generated artifacts: ${sourceTouched.slice(0, 10).join(', ')}`);
+  }
+  if (generatedTouched.includes('wasm/hex_engine.wasm')) {
+    for (const coupled of ['js/core/hex-engine-wasm.js', 'userscript/hex.user.template.js', 'userscript/release-version.json']) {
+      if (!generatedTouched.includes(coupled)) {
+        errors.push(`wasm/hex_engine.wasm changed without coupled generated artifact: ${coupled}`);
+      }
+    }
+  }
+  return { ok: errors.length === 0, generatedTouched, sourceTouched, errors };
+}
+
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
+  if (process.argv.includes('--check-pr')) {
+    const args = process.argv.slice(2);
+    const getArg = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : ''; };
+    const baseRef = getArg('--base') || process.env.GITHUB_BASE_REF || '';
+    const labelsRaw = getArg('--labels') || process.env.PR_LABELS || '';
+    const labels = labelsRaw ? labelsRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+    let changedFiles = [];
+    if (baseRef) {
+      const ref = baseRef.startsWith('origin/') || /^[0-9a-f]{40}$/.test(baseRef) ? baseRef : `origin/${baseRef}`;
+      const diff = spawnSync('git', ['diff', '--name-only', `${ref}...HEAD`], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+      if (diff.status === 0) changedFiles = diff.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
+    }
+    const res = validateGeneratedOutputPr({ changedFiles, labels });
+    if (res.ok) {
+      console.log(`[G-GENERATED] PASS: generatedTouched=${res.generatedTouched.length}, sourceTouched=${res.sourceTouched.length}`);
+      process.exit(0);
+    }
+    console.error('[G-GENERATED] FAIL:');
+    for (const e of res.errors) console.error(`  - ${e}`);
+    process.exit(1);
+  }
   const mode = generatedOutputMode({
     eventName: process.env.GITHUB_EVENT_NAME,
     headRef: process.env.GITHUB_HEAD_REF,

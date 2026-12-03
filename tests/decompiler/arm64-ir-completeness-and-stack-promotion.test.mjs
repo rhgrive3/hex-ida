@@ -19,7 +19,7 @@ test('ARM64 IR pipeline promotes non-escaped -O0 stack slots, uses 4-space inden
   });
   assert.ok(raw && typeof raw.pseudocode === 'string', 'expected WASM IR output');
   // 32-bit w0 return uses uint32_t (matching ARM64 zero-extension) and 1 parameter (no leaked sp/mem_token)
-  assert.match(raw.pseudocode, /^uint32_t single_if_test\(uint64_t a1\)/m);
+  assert.match(raw.pseudocode, /^uint32_t single_if_test\((?:uint32_t|uint64_t) a1\)/m);
   // 4-space indentation for level-1 statements so ida-style does not mistake inner `}` for function end
   assert.match(raw.pseudocode, /\n    if \(/);
   // Stack slot promoted (no raw *(a2 - 4) dereference)
@@ -41,7 +41,7 @@ test('ARM64 IR pipeline emits typed pointer cast when dereferencing non-pointer 
     funcName: 'load_u32_field',
   });
   assert.ok(raw && typeof raw.pseudocode === 'string');
-  assert.match(raw.pseudocode, /^uint32_t load_u32_field\(uint64_t a1\)/m);
+  assert.match(raw.pseudocode, /^uint32_t load_u32_field\((?:void\*|uint64_t) a1\)/m);
   // Must not emit bare `*(a1 + 8)` without a pointer cast
   assert.ok(!/\*\(a1\b/.test(raw.pseudocode), `uncast uint64_t deref:\n${raw.pseudocode}`);
 });

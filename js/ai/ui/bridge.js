@@ -80,7 +80,7 @@ export function createAiEngine(app, options = {}) {
       return target ? createProposalExecutor({ store: target, capabilityExecutor, app }) : null;
     },
     async run(input) {
-      const { question, mode, style, scope, signal, onActivity, context } = input;
+      const { question, mode, style, scope, requestedScope, signal, onActivity, context } = input;
       const conversationKey = canonicalConversationId(input.conversationId);
       let sessionId = conversationKey ? (sessions.get(conversationKey) || null) : defaultSessionId;
       if (!sessionId) sessionId = persistedSessionForConversation(sessionPersistence, conversationKey, localContext);
@@ -88,7 +88,7 @@ export function createAiEngine(app, options = {}) {
       const engine = await runtime();
       if (engine && typeof engine.turn === 'function') {
         const runCore = () => engine.turn({
-          goal: question, mode, style, scope, sessionId, task: prompt.task,
+          goal: question, mode, style, scope: requestedScope || scope, sessionId, task: prompt.task,
           untrustedTarget: context?.untrustedTarget ?? null,
           conversationId: conversationKey, provider: input.provider || null,
           model: input.model || null, reasoning: input.reasoning || null,

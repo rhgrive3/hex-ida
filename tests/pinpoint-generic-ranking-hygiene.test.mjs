@@ -76,6 +76,14 @@ test('exclusiveLR filters array-indexed identifiers, bare code identifiers, and 
   assert.equal(exclusiveLR(50000, 1, 1, 'Error: cannot find a hex to attack hex %d from!'), 0);
   assert.equal(isDiagnosticString('cdef_y_pri_strength[i]'), true);
   assert.equal(isDiagnosticString('Error: invalid attack target'), true);
+  // Japanese UI dialogue, confirmation prompts, error logs, and multi-line help prose are not exclusive logic proofs
+  assert.equal(exclusiveLR(50000, 1, 1, 'HPを回復しますか？'), 0);
+  assert.equal(exclusiveLR(50000, 1, 1, '次に会うときはHPが全回復しているよ！'), 0);
+  assert.equal(exclusiveLR(50000, 1, 1, 'updateBtnImg: btn_coin01レイヤーが見つかりません'), 0);
+  assert.equal(exclusiveLR(50000, 1, 1, '1プレイでの敵に\n与えたダメージの最高'), 0);
+
+  assert.equal(exclusiveLR(50000, 1, 1, '-[AudioManager notifyVolumeLevel:]'), 0);
+  assert.equal(exclusiveLR(50000, 1, 1, '-[NetSender send:compressionLevel:]_block_invoke'), 0);
   // Real display/formula strings keep full exclusiveLR
   assert.ok(exclusiveLR(1000, 1, 1, 'damage %d') > 1);
   assert.ok(exclusiveLR(10000, 1, 1, '攻撃力アップ:%d 基ダ×(100+%d)÷100') > 100);
@@ -230,4 +238,30 @@ test('isGarbledBinaryString rejects UTF-16LE binary-as-text gibberish without af
   assert.ok(matchText(moneyGoal, '\ue001 100コイン'));
   assert.ok(matchText(moneyGoal, '\ue001コイン\ue002'));
   assert.ok(matchText(moneyGoal, '\ue001 魔法石 획득'));
+});
+
+test('transitive caller BFS attenuation keeps direct string-ref seed above unverified zero-string 1-hop caller', async () => {
+  const goal = parseGoal('customtoken');
+  const directFn = 0x4000n;
+  const callerFn = 0x5000n;
+  const program = {
+    callersOf(addr) {
+      return BigInt(addr) === directFn ? [{ addr: callerFn, site: 0x5010n, count: 1, edgeKind: 'direct' }] : [];
+    },
+    indirectCallersOf() { return []; },
+    functionRange(addr) {
+      const a = BigInt(addr);
+      return { start: a, end: a + 0x100n };
+    },
+  };
+  const symbols = { nameAt: () => null, functionCount: 100 };
+  const ranked = [{
+    addr: directFn,
+    name: null,
+    score: 5,
+    reasons: [{ code: 'string-ref', points: 5, detail: 'customtoken' }],
+    strings: [{ addr: 0x9000n, text: 'customtoken', score: 0.51, users: 1 }],
+  }];
+  const res = await pinpointFunction({ goal, ranked, program, symbols, functionCount: 100, limit: 5 });
+  assert.equal(res.candidates[0]?.addr, directFn, 'direct string-ref seed must outrank unverified zero-string 1-hop caller');
 });
