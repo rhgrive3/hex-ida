@@ -427,12 +427,13 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
      * offsets 0/4/8/12) and the next argument starts right after it, so the
      * per-member slot width is the element's own size, never a widened 8. */
     const homogeneousStackElementBytes = c.homogeneous ? (c.elementBytes ?? 0) : null;
-    /* Darwin aggregates occupy their natural layout size on the stack; only
-     * the next argument's own alignment moves the cursor. The former
-     * Math.max(8, …) widening padded every aggregate to a full slot, pushing
-     * later arguments past bytes the callee never reserved (#5607). */
+    /* WO-1 E18 (verified against clang --target=arm64-apple-darwin -O1 -S):
+     * Non-HFA composite (aggregate) arguments passed on the stack follow AAPCS64
+     * C.13/C.14: NSAA is aligned to max(8, align) and the composite occupies
+     * alignUp(size, 8) bytes on the stack (S3/S4 -> 8B, S12 -> 16B). Only
+     * fundamental sub-word scalars and HFA/HVA members pack compactly. */
     const stackBytes = c.homogeneous ? Math.max(c.bytes ?? 0, homogeneousStackElementBytes * c.members)
-      : c.aggregate ? Math.max(1, c.aggregateBytes ?? c.bytes)
+      : c.aggregate ? alignUp(Math.max(1, c.aggregateBytes ?? c.bytes), 8)
         : c.bits > 64 ? Math.max(8, Math.ceil(c.bits / 64) * 8) : c.bytes;
     const stackSlotBytes = forceStack
       ? alignUp(stackBytes, DARWIN_VARIADIC_STACK_SLOT_ALIGNMENT)

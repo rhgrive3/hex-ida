@@ -252,7 +252,7 @@ test('8. [P1] microsoft-vectorcall reserves rcx for indirect non-HVA struct retu
   assert.equal(res.arguments[2].reg, 'xmm2', 'second user fp arg shifts from xmm1 to xmm2');
 });
 
-test('9. [P1] darwin-arm64 (a) sets gp=8 on aggregate/integer spill and (b) does not over-align 4-byte struct to 8 bytes', () => {
+test('9. [P1] darwin-arm64 (a) sets gp=8 on aggregate/integer spill and (b) aligns 4-byte non-HFA struct to 8 bytes per clang arm64-apple-darwin (WO-1 E18)', () => {
   // (a) gp=7, 16-byte struct spills to stack -> gp becomes 8, so next 64-bit int also spills to stack instead of x7
   const argsA = Array.from({ length: 7 }, () => ({ type: 'long', bits: 64 }));
   argsA.push({
@@ -273,7 +273,8 @@ test('9. [P1] darwin-arm64 (a) sets gp=8 on aggregate/integer spill and (b) does
   assert.equal(resA.arguments[7].location, 'stack');
   assert.equal(resA.arguments[8].location, 'stack', 'int after spilled 16-byte struct must also spill to stack');
 
-  // (b) 4-byte struct with 4-byte member alignment should have alignmentBytes === 4, not 8
+  // (b) WO-1 E18: verified with `clang --target=arm64-apple-darwin -O1 -S`:
+  // non-HFA 4-byte struct after 1-byte char on Darwin stack aligns to 8 bytes.
   const resB = DARWIN_ARM64_ABI.classifyArguments({
     callPrototype: {
       args: [
@@ -292,7 +293,7 @@ test('9. [P1] darwin-arm64 (a) sets gp=8 on aggregate/integer spill and (b) does
       ],
     },
   });
-  assert.equal(resB.arguments[9].offset, 4, '4-byte struct after 1-byte char on Darwin stack should align to 4, not 8');
+  assert.equal(resB.arguments[9].offset, 8, 'WO-1 E18: 4-byte non-HFA struct after 1-byte char on Darwin stack aligns to 8 per clang arm64-apple-darwin');
 });
 
 test('10. [P2] x86-64 jump-table preserves upper bits on 8/16-bit write and respects lsb on ah/bh/ch/dh read', () => {
