@@ -71,8 +71,8 @@ function issue3598FunctionSeedConfidenceRegressions() {
 
 function peUnwindFragmentRegressions() {
   const makeImage = () => {
-    const bytes = new Uint8Array(0x400), image = new BinaryImage(bytes,{format:'pe',bits:64,imageBase:0x10000000n});
-    image.addSection({name:'.text',address:0x10001000n,size:0x4000n,fileOffset:0n,fileSize:0x80n,perms:{read:true,execute:true}});
+    const bytes = new Uint8Array(0x3000), image = new BinaryImage(bytes,{format:'pe',bits:64,imageBase:0x10000000n});
+    image.addSection({name:'.text',address:0x10001000n,size:0x4000n,fileOffset:0x400n,fileSize:0x2000n,perms:{read:true,execute:true}});
     image.addSection({name:'.pdata',address:0x10005000n,size:0x100n,fileOffset:0x100n,fileSize:0x100n,perms:{read:true}});
     image.addSection({name:'.xdata',address:0x10006000n,size:0x100n,fileOffset:0x200n,fileSize:0x100n,perms:{read:true}});
     return { bytes, view:new DataView(bytes.buffer), image };

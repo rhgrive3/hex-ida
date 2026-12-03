@@ -88,9 +88,16 @@ function encodeAny(value) {
   if (typeof value === 'number') {
     return Number.isFinite(value) ? `#${value === 0 ? 0 : value}` : 'n';
   }
+  if (typeof value === 'bigint') return `b${value.toString()}`;
   if (typeof value === 'string') return `s${value.length}:${value}`;
-  const serialized = JSON.stringify(value);
-  return serialized === undefined ? 'n' : `j${serialized.length}:${serialized}`;
+  try {
+    const serialized = JSON.stringify(value, (_key, item) => (
+      typeof item === 'bigint' ? { __phase8_bigint__: item.toString() } : item
+    ));
+    return serialized === undefined ? 'n' : `j${serialized.length}:${serialized}`;
+  } catch {
+    return null;
+  }
 }
 function argumentKey(argument, valueKey) {
   const value = argument?.value;
@@ -210,7 +217,11 @@ function loadCongruenceKey(instruction, produced, version) {
     return { ok: false, key: null, reason: 'load extension kind is unknown' };
   }
   const access = memoryAccessOf(instruction);
-  const key = `L|${encodeAny(instruction.loc.key)}|${produced.bits}|${widthBits}|${extension}|${encodeAny(access?.addressSpace ?? 'memory')}|${encodeAny(access?.volatility ?? null)}|${encodeAny(access?.atomic ?? null)}|${encodeAny(access?.ordering ?? null)}|${encodeAny(access?.endian ?? null)}|${instruction.extra?.float === true ? 'T' : 'F'}|${encodeAny(version)}`;
+  const encodedLoc = encodeAny(instruction.loc.key);
+  if (encodedLoc == null) {
+    return { ok: false, key: null, reason: 'load location key is not serializable' };
+  }
+  const key = `L|${encodedLoc}|${produced.bits}|${widthBits}|${extension}|${encodeAny(access?.addressSpace ?? 'memory')}|${encodeAny(access?.volatility ?? null)}|${encodeAny(access?.atomic ?? null)}|${encodeAny(access?.ordering ?? null)}|${encodeAny(access?.endian ?? null)}|${instruction.extra?.float === true ? 'T' : 'F'}|${encodeAny(version)}`;
   return { ok: true, key, widthBits, extension, reason: null };
 }
 
@@ -288,7 +299,8 @@ function memoryVersionKey(definition) {
   if (!Array.isArray(reaching) || reaching.length === 0) return null;
   const ids = reaching.map((entry) => entry?.inst?.id ?? entry?.id ?? null);
   if (ids.some((id) => id == null)) return null;
-  return ids.map(String).sort().join('|');
+  const normalized = ids.map(String).sort();
+  return `${normalized.length}|${normalized.map((id) => `${id.length}:${id}`).join('|')}`;
 }
 
 /**

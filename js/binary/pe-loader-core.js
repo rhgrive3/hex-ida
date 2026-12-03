@@ -326,8 +326,17 @@ function mappedMemorySpanForRva(image, rva, size, { writable = false } = {}) {
 
 function mappedFileRangeForAddress(image, address) {
   const a = BigInt(address);
-  if (a < image.imageBase || a - image.imageBase > 0xffffffffn) return null;
-  return mappedFileRangeForRva(image, Number(a - image.imageBase));
+  if (image.imageBase != null) {
+    const base = BigInt(image.imageBase);
+    if (a < base || a - base > 0xffffffffn) return null;
+    return mappedFileRangeForRva(image, Number(a - base));
+  }
+  for (const sec of image.sections || []) {
+    const start = BigInt(sec.address ?? 0n);
+    const fsize = BigInt(sec.fileSize ?? 0n);
+    if (fsize > 0n && a >= start && a < start + fsize) return { section: sec, address: a };
+  }
+  return null;
 }
 
 const PE_FAILED_STRING_SPANS = new WeakMap();
@@ -473,11 +482,16 @@ export function parseImports(r, dir, image, sharedBudget = null) {
     if (library) image.libraries.push(library);
     const thunkRva = originalFirstThunk || firstThunk;
     const thunkRange = mappedFileRangeForRva(image, thunkRva), iatRange = mappedFileRangeForRva(image, firstThunk);
-    if (!thunkRange || !iatRange) { markImportPartial(image, `PE import thunk table for ${library||'<unknown>'} is not fully file-backed`); continue; }
+    const hasVirtualIat = !!(originalFirstThunk && mappedMemorySpanForRva(image, firstThunk, ptrSize));
+    if (!thunkRange || (!iatRange && !hasVirtualIat)) { markImportPartial(image, `PE import thunk table for ${library||'<unknown>'} is not fully file-backed`); continue; }
     let terminated=false;
     for (let index=0; index<100000; index++) {
-      const thunkOff=thunkRange.start+index*ptrSize, iatOff=iatRange.start+index*ptrSize;
-      if (thunkOff+ptrSize>thunkRange.end || iatOff+ptrSize>iatRange.end || thunkOff+ptrSize>r.length || iatOff+ptrSize>r.length) break;
+      const thunkOff=thunkRange.start+index*ptrSize;
+      const iatOff=iatRange?iatRange.start+index*ptrSize:null;
+      const iatInFile=iatOff!==null&&iatOff+ptrSize<=iatRange.end&&iatOff+ptrSize<=r.length;
+      const iatSlotRva=firstThunk+index*ptrSize;
+      const iatInMemory=iatInFile||(originalFirstThunk&&mappedMemorySpanForRva(image,iatSlotRva,ptrSize));
+      if (thunkOff+ptrSize>thunkRange.end || thunkOff+ptrSize>r.length || !iatInMemory) break;
       if (!budget.take({inputBytes:ptrSize*2,records:1,objects:1,operations:2,estimatedHeapBytes:192},'import-thunk')) break;
       const raw=image.bits===64?r.u64(thunkOff):BigInt(r.u32(thunkOff));
       if(raw===0n){terminated=true;break;}
@@ -491,8 +505,8 @@ export function parseImports(r, dir, image, sharedBudget = null) {
         if(ibnRange && ibnRange.start+2<ibnRange.end){hint=r.u16(ibnRange.start);name=mappedCStringAtOffset(r,ibnRange.start+2,ibnRange.end,budget,'PE import name');}
         if(!name){markImportPartial(image,`Ignored malformed PE import thunk for ${library||'<unknown>'}`);continue;}
       }
-      const iatAddress=image.imageBase+BigInt(firstThunk+index*ptrSize);
-      image.imports.push({name:name||`#${ordinal}`,library,ordinal,hint,source:'PE-import',sites:[{address:iatAddress,offset:BigInt(iatOff),kind:'iat'}]});
+      const iatAddress=image.imageBase+BigInt(iatSlotRva);
+      image.imports.push({name:name||`#${ordinal}`,library,ordinal,hint,source:'PE-import',sites:[{address:iatAddress,offset:iatInFile?BigInt(iatOff):null,kind:'iat'}]});
     }
     if(!terminated)markImportPartial(image,`PE import thunk table for ${library||'<unknown>'} reached its mapped file boundary without a NUL terminator`);
   }
@@ -544,7 +558,7 @@ function parseX64UnwindDescriptor(r, image, runtimeFunction, budget, seen = new 
   }
   if (!budget.take({ inputBytes:4, operations:1, estimatedHeapBytes:32 }, 'x64-unwind-header')) return null;
   const first = r.u8(range.start), version = first & 7, flags = first >>> 3, count = r.u8(range.start + 2);
-  if (version !== 1 || (flags & ~7) !== 0 || ((flags & 4) && (flags & 3))) {
+  if ((version !== 1 && version !== 2) || (flags & ~7) !== 0 || ((flags & 4) && (flags & 3))) {
     return invalidExceptionRecord(image, kind, budget, 'x64-unwind-header', `Ignored unsupported/invalid x64 UNWIND_INFO version/flags at RVA 0x${unwind.toString(16)}`);
   }
   const tail = range.start + 4 + (((count + 1) & ~1) * 2);
@@ -557,7 +571,7 @@ function parseX64UnwindDescriptor(r, image, runtimeFunction, budget, seen = new 
     }
     if (!budget.take({ inputBytes:12, records:1, operations:2, estimatedHeapBytes:96 }, 'x64-chain-record')) return null;
     const chained = { begin:r.u32(tail), finish:r.u32(tail + 4), unwind:r.u32(tail + 8) };
-    if (!chained.begin || chained.finish <= chained.begin || !executableRvaRange(image, chained.begin, chained.finish - chained.begin)) {
+    if (!chained.begin || chained.finish <= chained.begin || !executableRvaRange(image, chained.begin, chained.finish - chained.begin) || !mappedFileSpanForRva(image, chained.begin, chained.finish - chained.begin)) {
       return invalidExceptionRecord(image, kind, budget, 'x64-chain-range', `Ignored invalid x64 chained primary range RVA 0x${chained.begin.toString(16)}..0x${chained.finish.toString(16)}`);
     }
     const nextSeen = new Set(seen); nextSeen.add(unwind);
@@ -700,6 +714,7 @@ function parseArm64XdataDescriptor(r, image, begin, xdataRva, budget) {
   }
   const bytes = functionLength * 4;
   if (!executableRvaRange(image, begin, bytes)) return invalidExceptionRecord(image, kind, budget, 'arm64-xdata-range', `Ignored ARM64 .xdata range outside executable mapping at RVA 0x${begin.toString(16)}`);
+  if (!mappedFileSpanForRva(image, begin, bytes)) return invalidExceptionRecord(image, kind, budget, 'arm64-xdata-backing', `Ignored ARM64 .xdata range at RVA 0x${begin.toString(16)} whose ${bytes}-byte extent is not fully file-backed`);
   if (!validateArm64XdataUnwindCodes(r, image, kind, xdataRva, recordSpan, headerBytes, packedEpilog, epilogCount, codeWords, budget)) return null;
   return { size:bytes, xdataRva, version, hasHandler, handlerRva, packedEpilog, epilogCount, codeWords };
 }
@@ -738,17 +753,18 @@ export function parseExceptionFunctions(r, dir, image, machine, sharedBudget = n
       }
       const ordered=previousBegin==null||(begin>previousBegin&&begin>=previousEnd);
       if(!begin||finish<=begin||!ordered||!executableRvaRange(image,begin,finish-begin)){if(begin||finish)pushPEWarning(image, `Ignored ${!ordered?'overlapping/out-of-order':'invalid/unmapped'} x64 exception range RVA 0x${begin.toString(16)}..0x${finish.toString(16)}`);meta.invalidRecords++;continue;}
+      if(!mappedFileSpanForRva(image,begin,finish-begin)){invalidExceptionRecord(image,'x64-pdata',budget,'x64-pdata-backing',`Ignored x64 exception range RVA 0x${begin.toString(16)}..0x${finish.toString(16)} whose ${finish-begin}-byte extent is not fully file-backed`);continue;}
       const decoded=parseX64UnwindDescriptor(r,image,{begin,finish,unwind},budget);
-      previousBegin=begin;previousEnd=finish;
       if(!decoded)continue;
+      previousBegin=begin;previousEnd=finish;
       if(decoded.fragments.length){
         for(const fragment of decoded.fragments)recordExceptionFragment(image,'x64-pdata',fragment.begin,fragment.finish-fragment.begin,{encoding:'chaininfo',unwindRva:fragment.unwind,primaryAddress:image.imageBase+BigInt(decoded.primary.begin)});
       }
       const primary=decoded.primary;
-      if(primary&&executableRvaRange(image,primary.begin,primary.finish-primary.begin))image.functions.push(functionSeed(image.imageBase+BigInt(primary.begin),{size:BigInt(primary.finish-primary.begin),source:'exception',confidence:0.999}));
+      if(primary&&executableRvaRange(image,primary.begin,primary.finish-primary.begin)&&mappedFileSpanForRva(image,primary.begin,primary.finish-primary.begin))image.functions.push(functionSeed(image.imageBase+BigInt(primary.begin),{size:BigInt(primary.finish-primary.begin),source:'exception',confidence:0.999}));
       meta.count++;
     }
-  }else if(machine===0xaa64||machine===0xa641){
+  }else if(machine===0xaa64||machine===0xa641||machine===0xa64e){
     const meta=exceptionDirectoryMetadata(image,'arm64-pdata'); let previousBegin=null,previousEnd=null,pendingZeroRecords=0;
     for(let p=off;p+8<=end;p+=8){
       if(!budget.take({inputBytes:8,records:1,objects:1,operations:2,estimatedHeapBytes:128},'exception-record'))break;
@@ -796,7 +812,7 @@ function allowedBaseRelocationTypes(machine) {
   if (machine === 0x014c) return new Set([1, 2, 3, 4]);
   if (machine === 0x8664) return new Set([1, 2, 3, 4, 10]);
   if (machine === 0x01c0 || machine === 0x01c4) return new Set([3, 5, 7]);
-  if (machine === 0xaa64 || machine === 0xa641) return new Set([4, 10]);
+  if (machine === 0xaa64 || machine === 0xa641 || machine === 0xa64e) return new Set([3, 4, 10]);
   return new Set([1, 2, 3, 4, 5, 6, 7, 8, 10]);
 }
 function buildMergedOwnerIntervals(mappingOwners) {
@@ -850,7 +866,6 @@ function baseRelocationTargetWidth(machine, type) {
   if (type === 10) return 8;
   if (type === 3) return 4;
   if ((machine === 0x01c0 || machine === 0x01c4) && (type === 5 || type === 7)) return 8;
-  if ((machine === 0xaa64 || machine === 0xa641) && type === 4) return 4;
   if ((machine === 0x5032 || machine === 0x5064) && (type === 5 || type === 7 || type === 8)) return 4;
   if (type === 1 || type === 2 || type === 4) return 2;
   return 1;
@@ -933,9 +948,9 @@ export function parseCoffSymbols(r, ptr, count, image, sharedBudget = null) {
   while(i<count){
     if(!budget.take({inputBytes:18,records:1,objects:2,operations:2,estimatedHeapBytes:256},'coff-symbol-record'))break;
     const p=ptr+i*18;let name;
-    if(r.u32(p)===0){const noff=r.u32(p+4);name=noff>=4&&noff<strSize&&strBase+noff<strEnd?mappedCStringAtOffset(r,strBase+noff,strEnd,budget,'COFF symbol'):'';}else{name=r.ascii(p,8);if(name&&!budget.take({stringBytes:name.length*2,estimatedHeapBytes:name.length*2+32},'coff-inline-name'))name='';}
+    if(r.u32(p)===0){const noff=r.u32(p+4);if(noff>=4&&noff<strSize&&strBase+noff<strEnd){name=mappedCStringAtOffset(r,strBase+noff,strEnd,budget,'COFF symbol');}else{budget.partial('coff:string-offset-out-of-range',`Ignored PE COFF symbol with out-of-range string table offset 0x${noff.toString(16)} (string table size 0x${strSize.toString(16)})`);name='';}}else{name=r.ascii(p,8);if(name&&!budget.take({stringBytes:name.length*2,estimatedHeapBytes:name.length*2+32},'coff-inline-name'))name='';}
     const value=r.u32(p+8),secNo=r.i16(p+12),type=r.u16(p+14),storage=r.u8(p+16),aux=r.u8(p+17);const sec=sectionByIndex.get(secNo);const address=sec?sec.address+BigInt(value):0n;
-    if(name){const derivedFunction=((type>>>4)&0x3)===2,valueInSection=!!(sec&&sec.size!=null&&BigInt(value)<BigInt(sec.size)),executable=!!(valueInSection&&sec.perms?.execute),executableExternal=!!(executable&&storage===2);image.symbols.push({name,address,size:null,kind:derivedFunction?'function':'symbol',binding:storage===2?'global':'local',defined:secNo>0,sectionIndex:secNo,source:'COFF'});if(derivedFunction&&executable&&address)image.functions.push(functionSeed(address,{name,source:'symbol',confidence:0.98,exactFunctionStart:true,functionStartEvidence:'COFF derived function type'}));else if(executableExternal&&address)image.functions.push(functionSeed(address,{name,source:'symbol-heuristic',confidence:0.55}));}
+    if(name){const derivedFunction=((type>>>4)&0x3)===2,valueInSection=!!(sec&&sec.size!=null&&BigInt(value)<BigInt(sec.size)),executable=!!(valueInSection&&sec.perms?.execute),fileBacked=!!(address&&mappedFileRangeForAddress(image,address)),executableExternal=!!(executable&&storage===2);image.symbols.push({name,address,size:null,kind:derivedFunction?'function':'symbol',binding:storage===2?'global':'local',defined:secNo>0,sectionIndex:secNo,source:'COFF'});if(derivedFunction&&executable&&fileBacked&&address)image.functions.push(functionSeed(address,{name,source:'symbol',confidence:0.98,exactFunctionStart:true,functionStartEvidence:'COFF derived function type'}));else if(executableExternal&&fileBacked&&address)image.functions.push(functionSeed(address,{name,source:'symbol-heuristic',confidence:0.55}));}
     if(aux>count-i-1){budget.partial('coff:aux-overrun','PE COFF auxiliary symbol records exceed declared symbol count');break;}i+=1+aux;
   }
 }
@@ -946,7 +961,7 @@ function rvaToOffset(image, rva) {
   return o == null || o > BigInt(Number.MAX_SAFE_INTEGER) ? null : Number(o);
 }
 export function peMachineName(m) {
-  return ({ 0x014c: 'x86', 0x8664: 'x86_64', 0x01c0: 'arm', 0x01c4: 'armv7', 0xaa64: 'arm64', 0xa641: 'arm64ec', 0x5032: 'riscv32', 0x5064: 'riscv64' })[m] || `machine-${m.toString(16)}`;
+  return ({ 0x014c: 'x86', 0x8664: 'x86_64', 0x01c0: 'arm', 0x01c4: 'armv7', 0xaa64: 'arm64', 0xa641: 'arm64ec', 0xa64e: 'arm64x', 0x5032: 'riscv32', 0x5064: 'riscv64' })[m] || `machine-${m.toString(16)}`;
 }
 
 export function resolveCoffSectionName(r, inlineName, ptrSymbols, count) {

@@ -151,7 +151,7 @@ export function parseExceptionFunctions(r, dir, image, machine, sharedBudget = n
   const directorySize = dir.size;
   const recordSize = machine === 0x8664
     ? 12
-    : (machine === 0x01c4 || machine === 0xaa64 || machine === 0xa641 ? 8 : null);
+    : (machine === 0x01c4 || machine === 0xaa64 || machine === 0xa641 || machine === 0xa64e ? 8 : null);
   const validDirectorySize = typeof directorySize === 'number'
     && Number.isSafeInteger(directorySize)
     && directorySize >= 0;
@@ -431,7 +431,13 @@ export function parseExports(r, dir, image, sharedBudget = null) {
       for(const name of publicNames)image.exports.push({name,address:0n,ordinal:baseOrdinal+i,kind:'forwarder',forwarder,source:'PE-export'});
       continue;
     }
+    const sizeOfImage=image.metadata?.sizeOfImage;
+    const domainLimit=1n<<BigInt(image.bits===64?64:32);
     const address=image.imageBase+BigInt(frva);
+    if((Number.isSafeInteger(sizeOfImage)&&sizeOfImage>=0&&frva>=sizeOfImage)||address<0n||address>=domainLimit){
+      budget.partial('exports:rva-out-of-range',`Ignored PE export RVA 0x${frva.toString(16)} outside loaded image bounds`);
+      continue;
+    }
     for(const name of publicNames)image.exports.push({name,address,ordinal:baseOrdinal+i,kind:'export',source:'PE-export'});
     const sec=image.sectionAt(address); if(sec&&sec.perms.execute)image.functions.push(functionSeed(address,{name:publicNames[0],source:'export',confidence:0.95}));
   }

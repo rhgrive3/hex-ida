@@ -115,9 +115,9 @@ test('#8059 machine-specific instruction relocations validate their complete ins
     assertSpanRejected({ machine, type, targetRva: SIZE_OF_IMAGE - 7 });
   }
 
-  // ARM64 PAGEBASE_REL21 and RISC-V HIGH20/LOW12I/LOW12S patch 4-byte instructions.
-  assertAccepted({ machine: 0xaa64, type: 4, targetRva: SIZE_OF_IMAGE - 4 });
-  assertSpanRejected({ machine: 0xaa64, type: 4, targetRva: SIZE_OF_IMAGE - 3 });
+  // ARM64 base relocation type 4 is IMAGE_REL_BASED_HIGHADJ (2-byte target field per PE/COFF spec; HEX-023).
+  assertAccepted({ machine: 0xaa64, type: 4, targetRva: SIZE_OF_IMAGE - 2 });
+  assertSpanRejected({ machine: 0xaa64, type: 4, targetRva: SIZE_OF_IMAGE - 1 });
   for (const type of [5, 7, 8]) {
     assertAccepted({ machine: 0x5064, type, targetRva: SIZE_OF_IMAGE - 4 });
     assertSpanRejected({ machine: 0x5064, type, targetRva: SIZE_OF_IMAGE - 3 });

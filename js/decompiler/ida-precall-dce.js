@@ -18,7 +18,7 @@ const IDENT_SCAN_RE = /[A-Za-z_][A-Za-z0-9_]*/g;
 const SIMPLE_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=][\s\S]*);\s*$/;
 const ATOMIC_BUILTIN_RE = /\b__atomic_[A-Za-z0-9_]*\s*\(/;
 const CALL_IN_EXPR_RE = /\b[A-Za-z_][A-Za-z0-9_]*\s*\(/;
-const INDIRECT_CALL_RE = /\)\s*\(/;
+const INDIRECT_CALL_RE = /[)\]]\s*\(/;
 
 function isWordChar(ch) {
   const c = ch.charCodeAt(0);
@@ -131,7 +131,7 @@ function collectAddrTaken(body) {
     const c = r.code;
     for (let k = 0; k < c.length; k++) {
       if (c[k] !== '&') continue;
-      if (k + 1 < c.length && c[k + 1] === '&') { k++; continue; }
+      if (k + 1 < c.length && (c[k + 1] === '&' || c[k + 1] === '=')) { k++; continue; }
       if (k > 0 && c[k - 1] === '&') continue;
       let j = k + 1;
       while (j < c.length && (c[j] === ' ' || c[j] === '\t' || c[j] === '(')) j++;
@@ -139,9 +139,6 @@ function collectAddrTaken(body) {
         const s = j;
         j++;
         while (j < c.length && isWordChar(c[j])) j++;
-        let after = j;
-        while (after < c.length && (c[after] === ' ' || c[after] === '\t')) after++;
-        if (after < c.length && (c[after] === '&' || c[after] === '=')) continue;
         taken.add(c.slice(s, j));
       }
     }

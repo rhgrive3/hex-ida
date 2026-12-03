@@ -4,6 +4,7 @@ import { riscv64RegisterDescriptor } from './registers.js';
 export const RISCV64_DECODED_INSTRUCTION_CONTRACT_VERSION = 'riscv64-decoded-instruction/v1';
 export const RISCV64_DECODER_SEMANTIC_VERSION = 'capstone-5-riscv64-word-exact-v1';
 export const RISCV64_DECODE_MODES = Object.freeze(['rv64im', 'rv64imc']);
+const ADDRESS_LIMIT = 1n << 64n;
 
 function text(value, code) {
   const out = String(value ?? '').trim();
@@ -19,15 +20,17 @@ function strictToken(value, code) {
   return out;
 }
 function addressValue(value, code) {
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value);
-  if (typeof value === 'string') {
+  let parsed = null;
+  if (typeof value === 'bigint') parsed = value;
+  else if (typeof value === 'number' && Number.isSafeInteger(value)) parsed = BigInt(value);
+  else if (typeof value === 'string') {
     const normalized = value.trim();
     if (/^(?:[+-]?\d+|0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+)$/.test(normalized)) {
-      try { return BigInt(normalized); } catch { /* fall through to the contract error */ }
+      try { parsed = BigInt(normalized); } catch { /* fall through to the contract error */ }
     }
   }
-  throw new TypeError(code);
+  if (parsed == null || parsed < 0n || parsed >= ADDRESS_LIMIT) throw new TypeError(code);
+  return parsed;
 }
 
 function exactInteger(value, code) {
@@ -129,6 +132,7 @@ export function createRiscv64DecodedInstruction(input = {}) {
   }
   if (mode === 'rv64im' && instructionAlignment !== 4) throw new TypeError('riscv64-decoded-instruction-mode-alignment-mismatch');
   if (mode === 'rv64imc' && instructionAlignment !== 2) throw new TypeError('riscv64-decoded-instruction-mode-alignment-mismatch');
+  if (address % BigInt(instructionAlignment) !== 0n) throw new TypeError('riscv64-decoded-instruction-unaligned-address');
 
   // ISA/profile evidence must agree: `rv64im` is the no-C profile and
   // `rv64imc` carries compressed capability. Do not booleanize structured

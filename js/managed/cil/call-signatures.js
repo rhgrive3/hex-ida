@@ -345,22 +345,46 @@ function isFieldListMonotonic(index) {
   return monotonic;
 }
 
+const fieldPtrSlotCache = new WeakMap();
+function resolveFieldPtrSlot(index, rid) {
+  const fieldPtrs = index.fieldPtrs;
+  if (!Array.isArray(fieldPtrs) || fieldPtrs.length === 0) return rid;
+  let map = fieldPtrSlotCache.get(index);
+  if (map === undefined) {
+    const fieldCount = index.fieldDefs.length;
+    if (fieldPtrs.length !== fieldCount) fail('cil-field-pointer-table-invalid');
+    map = new Map();
+    for (let i = 0; i < fieldPtrs.length; i++) {
+      const target = fieldPtrs[i];
+      if (!Number.isSafeInteger(target) || target < 1 || target > fieldCount || map.has(target)) {
+        fail('cil-field-pointer-table-invalid');
+      }
+      map.set(target, i + 1);
+    }
+    fieldPtrSlotCache.set(index, map);
+  }
+  const slot = map.get(rid);
+  if (slot == null) fail('cil-fielddef-owner-missing');
+  return slot;
+}
+
 function resolveFieldOwner(index, rid) {
   const typeDefs = index.typeDefs;
   const fieldCount = index.fieldDefs.length;
   if (typeDefs.length === 0) fail('cil-fielddef-owner-missing');
+  const fieldSlot = resolveFieldPtrSlot(index, rid);
   let owner = null;
   let ownerIndex = -1;
   if (isFieldListMonotonic(index)) {
     let lo = 0, hi = typeDefs.length - 1, best = -1;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
-      if (typeDefs[mid].fieldList <= rid) { best = mid; lo = mid + 1; }
+      if (typeDefs[mid].fieldList <= fieldSlot) { best = mid; lo = mid + 1; }
       else hi = mid - 1;
     }
     if (best >= 0) {
       const next = best + 1 < typeDefs.length ? typeDefs[best + 1].fieldList : fieldCount + 1;
-      if (rid < next) { owner = typeDefs[best]; ownerIndex = best; }
+      if (fieldSlot < next) { owner = typeDefs[best]; ownerIndex = best; }
     }
   } else {
     for (let position = 0; position < typeDefs.length; position++) {
@@ -369,7 +393,7 @@ function resolveFieldOwner(index, rid) {
       if (!Number.isSafeInteger(begin) || begin < 1 || begin > fieldCount + 1) fail('cil-typedef-fieldlist-invalid');
       const next = position + 1 < typeDefs.length ? typeDefs[position + 1].fieldList : fieldCount + 1;
       if (!Number.isSafeInteger(next) || next < begin || next > fieldCount + 1) fail('cil-typedef-fieldlist-invalid');
-      if (rid >= begin && rid < next) { owner = row; ownerIndex = position; break; }
+      if (fieldSlot >= begin && fieldSlot < next) { owner = row; ownerIndex = position; break; }
     }
   }
   if (!owner) fail('cil-fielddef-owner-missing');

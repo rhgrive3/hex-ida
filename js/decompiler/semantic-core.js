@@ -2174,7 +2174,8 @@ export function renderBranchCondition(inst, ctx, invert = false) {
     s = `${paren(val)} ${kind === 'cbz' ? '==' : '!='} 0`;
   } else if (kind === 'tbz' || kind === 'tbnz') {
     const bit = inst.extra?.bit ?? 0;
-    s = `((${renderValueAt(valueOf(inst.args?.[0]), inst, ctx)} >> ${bit}) & 1) ${kind === 'tbz' ? '==' : '!='} 0`;
+    const val = renderValueAt(valueOf(inst.args?.[0]), inst, ctx);
+    s = `((${paren(val)} >> ${bit}) & 1) ${kind === 'tbz' ? '==' : '!='} 0`;
   } else {
     let cond = inst.cond || inst.extra?.cond || null;
     if (!cond || !isNZCVCondition(cond)) {
@@ -2258,6 +2259,9 @@ function isPointerTypedOperand(val, renderedText, ctx, seen = new Set()) {
     }
   }
   if (!val) return false;
+  const ptrMemo = (renderedText == null && ctx) ? (ctx._ptrOperandMemo ??= new Map()) : null;
+  if (ptrMemo && val.id != null && ptrMemo.has(val.id)) return ptrMemo.get(val.id);
+  const memoResult = (res) => { if (ptrMemo && val.id != null) ptrMemo.set(val.id, res); return res; };
   if (val.id != null) {
     if (seen.has(val.id)) return false;
     seen.add(val.id);
@@ -2309,19 +2313,19 @@ function isPointerTypedOperand(val, renderedText, ctx, seen = new Set()) {
     if (d.sub === 'add') {
       const l = isPointerTypedOperand(valueOf(d.args?.[0]), null, ctx, seen);
       const r = isPointerTypedOperand(valueOf(d.args?.[1]), null, ctx, seen);
-      return l !== r;
+      return memoResult(l !== r);
     }
     if (d.sub === 'sub') {
       const l = isPointerTypedOperand(valueOf(d.args?.[0]), null, ctx, seen);
       const r = isPointerTypedOperand(valueOf(d.args?.[1]), null, ctx, seen);
-      return l && !r;
+      return memoResult(l && !r);
     }
-    return false;
+    return memoResult(false);
   }
   if (d.op === OP.PHI) {
-    return false;
+    return memoResult(false);
   }
-  return false;
+  return memoResult(false);
 }
 
 function wrapPtrAsUintptr(text) {

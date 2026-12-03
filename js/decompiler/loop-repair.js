@@ -120,6 +120,7 @@ function replacementRange(lines, term, label) {
   // Faithful/linear form: if (cond) goto header; goto exit;
   start = lines.findIndex((l) =>
     typeof l.text === 'string' && l.text.includes(`goto ${label}`) &&
+    !/\belse\b/.test(l.text) && !/[{}]/.test(l.text) &&
     (l.row === term.row || /^if\s*\(/.test(l.text)));
   if (start >= 0) {
     let end = start + 1;
@@ -139,12 +140,27 @@ function replacementRange(lines, term, label) {
   start = lines.findIndex((l) => l.row === term.row && /^if\s*\(.+\)\s*\{$/.test(l.text || ''));
   if (start < 0) return null;
   let hasBackEdge = false;
+  let inElse = false;
   let end = -1;
   const indent = lines[start].indent || 0;
+  const backEdgeRe = new RegExp(`^goto\\s+${label}\\s*;$`);
   for (let i = start + 1; i < lines.length; i++) {
-    const text = lines[i].text || '';
-    if (text.includes(`goto ${label}`)) hasBackEdge = true;
-    if ((lines[i].indent || 0) === indent && text === '}') { end = i + 1; break; }
+    const line = lines[i];
+    const text = line.text || '';
+    const trimmed = text.trim();
+    const lineIndent = line.indent || 0;
+    if (lineIndent === indent && /^\}\s*else\b/.test(trimmed)) {
+      inElse = true;
+      continue;
+    }
+    if (lineIndent === indent && trimmed === '}') { end = i + 1; break; }
+    if (!trimmed || line.kind === 'comment' || trimmed.startsWith('//') || /^\/\*[\s\S]*\*\/$/.test(trimmed)) continue;
+    if (inElse) return null;
+    if (backEdgeRe.test(trimmed)) {
+      hasBackEdge = true;
+    } else {
+      return null;
+    }
   }
   return hasBackEdge && end > start ? { start, end } : null;
 }

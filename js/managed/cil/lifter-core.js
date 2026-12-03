@@ -776,6 +776,7 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
             const token = view.getUint32(pc, true);
             pc += 4;
             mnemonic = 'ldstr';
+            if ((token >>> 24) !== 0x70) fail('cil-ldstr-token-invalid');
             // A string reference is an `O` native-size value (#7775). The
             // token's low bits byte-address the #US heap (II.24.2.4); when
             // that literal authority is available it must reach the canonical
@@ -1175,8 +1176,9 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
       }
     }
 
+    const bundleOpId = bundleStart === opOffset ? opId : createVMOperationId(methodId, bundleStart, opSeq);
     const origin = createOriginSet({
-      operationIds: [opId],
+      operationIds: [bundleOpId],
       byteRanges: [{ start: codeBase + bundleStart, end: codeBase + pc }],
     });
 
@@ -1187,8 +1189,8 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
       frontendSemanticVersion: '1.0.0',
       profileId: cilImage.vmSpecEdition,
       methodId,
-      operationId: opId,
-      bytecodeOffset: opOffset,
+      operationId: bundleOpId,
+      bytecodeOffset: bundleStart,
       opcode,
       mnemonic,
       consumedValues,

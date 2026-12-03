@@ -502,9 +502,18 @@ struct LoweringCtx {
         return builder->make_binary(CBIN_MUL, build_val_expr(ins.src0, depth + 1u),
                                     build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
       case OP_UDIV:
-      case OP_SDIV:
         return builder->make_binary(CBIN_DIV, build_val_expr(ins.src0, depth + 1u),
                                     build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_SDIV: {
+        const uint8_t bits =
+            (ins.width == 8u || ins.width == 16u || ins.width == 32u || ins.width == 64u)
+                ? ins.width
+                : 64u;
+        const CType sty = CType::i(bits);
+        CExpr* lhs = builder->make_cast(sty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+        CExpr* rhs = builder->make_cast(sty, build_val_expr(ins.src1, depth + 1u), pc, blk);
+        return builder->make_binary(CBIN_DIV, lhs, rhs, sty, pc, blk);
+      }
       case OP_AND:
         return builder->make_binary(CBIN_BIT_AND, build_val_expr(ins.src0, depth + 1u),
                                     build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
@@ -518,9 +527,18 @@ struct LoweringCtx {
         return builder->make_binary(CBIN_SHL, build_val_expr(ins.src0, depth + 1u),
                                     build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
       case OP_LSR:
-      case OP_ASR:
         return builder->make_binary(CBIN_SHR, build_val_expr(ins.src0, depth + 1u),
                                     build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_ASR: {
+        const uint8_t bits =
+            (ins.width == 8u || ins.width == 16u || ins.width == 32u || ins.width == 64u)
+                ? ins.width
+                : 64u;
+        const CType sty = CType::i(bits);
+        CExpr* lhs = builder->make_cast(sty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+        CExpr* rhs = build_val_expr(ins.src1, depth + 1u);
+        return builder->make_binary(CBIN_SHR, lhs, rhs, sty, pc, blk);
+      }
 
       case OP_NEG:
       case OP_FP_NEG:
@@ -529,8 +547,32 @@ struct LoweringCtx {
       case OP_NOT:
         return builder->make_unary(CUN_BIT_NOT, build_val_expr(ins.src0, depth + 1u), ty, pc, blk);
 
-      case OP_SEXT:
-      case OP_ZEXT:
+      case OP_SEXT: {
+        CExpr* src = build_val_expr(ins.src0, depth + 1u);
+        const uint8_t dst_bits =
+            (ins.width == 8u || ins.width == 16u || ins.width == 32u || ins.width == 64u)
+                ? ins.width
+                : 64u;
+        const uint8_t src_bits =
+            (ins.imm == 8ULL || ins.imm == 16ULL || ins.imm == 32ULL)
+                ? static_cast<uint8_t>(ins.imm)
+                : 0u;
+        if (src_bits > 0u && src_bits < dst_bits) {
+          src = builder->make_cast(CType::i(src_bits), src, pc, blk);
+        }
+        return builder->make_cast(CType::i(dst_bits), src, pc, blk);
+      }
+      case OP_ZEXT: {
+        CExpr* src = build_val_expr(ins.src0, depth + 1u);
+        const uint8_t src_bits =
+            (ins.imm == 8ULL || ins.imm == 16ULL || ins.imm == 32ULL)
+                ? static_cast<uint8_t>(ins.imm)
+                : 0u;
+        if (src_bits > 0u) {
+          return builder->make_cast(CType::u(src_bits), src, pc, blk);
+        }
+        return builder->make_cast(ty, src, pc, blk);
+      }
       case OP_FP_CVT:
       case OP_FP_SCVTF:
       case OP_FP_UCVTF:

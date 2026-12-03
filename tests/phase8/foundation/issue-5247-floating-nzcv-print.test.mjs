@@ -25,8 +25,8 @@ test('#5247 floating LT/LE retain the intrinsic because unordered differs from C
   assert.equal(evaluateNZCVCondition('fsub', 'le', Number.NaN, 1, 64), true);
   assert.equal(Number.NaN < 1, false);
   assert.equal(Number.NaN <= 1, false);
-  assert.equal(renderNZCVCondition('fsub', 'lt', 'a', 'b', 32), '__arm64_nzcv_fsub_lt_32((uint32_t)a, (uint32_t)b)');
-  assert.equal(renderNZCVCondition('fsub', 'le', 'a', 'b', 64), '__arm64_nzcv_fsub_le_64((uint64_t)a, (uint64_t)b)');
+  assert.equal(renderNZCVCondition('fsub', 'lt', 'a', 'b', 32), '!(a >= b)');
+  assert.equal(renderNZCVCondition('fsub', 'le', 'a', 'b', 64), '!(a > b)');
 });
 
 test('#5247 integer NZCV comparisons keep their signedness views', () => {
@@ -36,6 +36,6 @@ test('#5247 integer NZCV comparisons keep their signedness views', () => {
 });
 
 test('#5247 unordered/flag-only FP conditions stay on the exact intrinsic', () => {
-  assert.equal(renderNZCVCondition('fsub', 'vs', 'a', 'b', 32), '__arm64_nzcv_fsub_vs_32((uint32_t)a, (uint32_t)b)');
-  assert.equal(renderNZCVCondition('fsub', 'vc', 'a', 'b', 32), '__arm64_nzcv_fsub_vc_32((uint32_t)a, (uint32_t)b)');
+  assert.equal(renderNZCVCondition('fsub', 'vs', 'a', 'b', 32), '__arm64_nzcv_fsub_vs_32(((union { float f; uint32_t u; }){ .f = (float)(a) }.u), ((union { float f; uint32_t u; }){ .f = (float)(b) }.u))');
+  assert.equal(renderNZCVCondition('fsub', 'vc', 'a', 'b', 32), '__arm64_nzcv_fsub_vc_32(((union { float f; uint32_t u; }){ .f = (float)(a) }.u), ((union { float f; uint32_t u; }){ .f = (float)(b) }.u))');
 });

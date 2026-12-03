@@ -121,6 +121,8 @@ function resolveJvmLdcConstant(jvmClass, cpIndex, isCategory2) {
       }) : null;
     case 7: { // Class
       if (isCategory2) return null;
+      const versionMatch = /^class-(\d+)\./.exec(jvmClass?.formatVersion ?? '');
+      if (versionMatch && Number(versionMatch[1]) < 49) return null;
       const name = utf8(entry.nameIndex);
       if (name == null) return null;
       return reference({ valueType: 'class', constant: name });
@@ -315,7 +317,7 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
   const method = jvmClass.methods[methodIdx];
   if (!method) fail('jvm-invalid-method-index');
   const methodId = createManagedMethodId(jvmClass.moduleId, methodIdx, method.name);
-  const isNative = (method.accessFlags & 0x0100) !== 0; // ACC_NATIVE
+  const isNative = method.name !== '<clinit>' && (method.accessFlags & 0x0100) !== 0; // ACC_NATIVE
 
   if (isNative || !method.code) {
     const bundle = createVMEffectBundle({
@@ -474,6 +476,7 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
             unknownEffects.push({
               category: 'other',
               reason: `jvm-ldc-constant-unresolved:${cpIdx}`,
+              cpIndex: cpIdx,
             });
           }
         }
@@ -742,9 +745,9 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
             else producedValues.push({ id: 'field-value', typeUnknown: true });
             if (!isStatic) consumedValues.push(receiver);
             unknownEffects.push(
-              { category: 'types', reason: 'unresolved-jvm-field-reference' },
+              { category: 'types', reason: 'unresolved-jvm-field-reference', cpIndex: fieldIdx },
               { category: 'stack', reason: 'unresolved-jvm-field-width' },
-              { category: 'memory', reason: 'unresolved-jvm-field-reference' },
+              { category: 'memory', reason: 'unresolved-jvm-field-reference', cpIndex: fieldIdx },
             );
             break;
           }
@@ -824,7 +827,13 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
         {
           const methIdx = view.getUint16(pc, false);
           pc += 2;
-          if (opcode === 0xb9) pc += 2; // skip count, 0
+          let interfaceCount = null;
+          let interfaceReserved = null;
+          if (opcode === 0xb9) {
+            interfaceCount = bytecode[pc];
+            interfaceReserved = bytecode[pc + 1];
+            pc += 2;
+          }
           const kinds = { 0xb6: 'virtual', 0xb7: 'special', 0xb8: 'static', 0xb9: 'interface' };
           const dispatchKind = kinds[opcode];
           mnemonic = `invoke${dispatchKind}`;
@@ -843,6 +852,16 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
               { category: 'calls', reason: `jvm-invoke-descriptor-unresolved:${methIdx}` },
               { category: 'stack', reason: 'jvm-invoke-stack-effect-unresolved' },
             );
+            break;
+          }
+          if (opcode === 0xb9 && (interfaceReserved !== 0 || interfaceCount !== signature.consumedSlots)) {
+            completeness = 'partial';
+            stackModelTrusted = false;
+            callEffects.push({ cpIndex: methIdx, dispatchKind, descriptorUnresolved: true });
+            unknownEffects.push({
+              category: 'calls',
+              reason: `jvm-invokeinterface-count-mismatch:${interfaceCount}:${signature.consumedSlots}`,
+            });
             break;
           }
           callEffects.push({
@@ -874,7 +893,7 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
           // resolver introduced for #8848 (reqs 1, 2, 7). An out-of-range or
           // wrong-tag operand must not publish an exact allocation.
           const targetClassName = resolveJvmClassRefName(jvmClass, classIdx);
-          if (targetClassName == null) {
+          if (targetClassName == null || targetClassName.startsWith('[')) {
             completeness = 'partial';
             unknownEffects.push({ category: 'types', reason: 'jvm-new-cp-class-invalid' });
             producedValues.push({ bits: 64, cpClassIndex: classIdx });

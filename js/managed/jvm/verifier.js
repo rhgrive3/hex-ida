@@ -214,10 +214,23 @@ function readLocal(state, index, kind, slots, errors, offset) {
 
 function cpIndexFor(bundle) {
   const opcode = bundle.opcode;
-  if (opcode === 0x12 || opcode === 0x13 || opcode === 0x14)
-    return bundle.producedValues?.find((value) => value?.cpIndex != null)?.cpIndex ?? null;
-  if (opcode >= 0xb2 && opcode <= 0xb5)
-    return bundle.memoryEffects?.find((effect) => effect?.cpIndex != null)?.cpIndex ?? null;
+  if (opcode === 0x12 || opcode === 0x13 || opcode === 0x14) {
+    const fromProduced = bundle.producedValues?.find((value) => value?.cpIndex != null)?.cpIndex;
+    if (fromProduced != null) return fromProduced;
+    const fromUnknown = bundle.unknownEffects?.find((effect) => effect?.cpIndex != null)?.cpIndex;
+    if (fromUnknown != null) return fromUnknown;
+    const ldcReason = bundle.unknownEffects?.find((effect) => typeof effect?.reason === 'string' && effect.reason.startsWith('jvm-ldc-constant-unresolved:'))?.reason;
+    if (ldcReason) {
+      const parsed = Number(ldcReason.slice('jvm-ldc-constant-unresolved:'.length));
+      if (Number.isInteger(parsed)) return parsed;
+    }
+    return null;
+  }
+  if (opcode >= 0xb2 && opcode <= 0xb5) {
+    return bundle.memoryEffects?.find((effect) => effect?.cpIndex != null)?.cpIndex
+      ?? bundle.unknownEffects?.find((effect) => effect?.cpIndex != null)?.cpIndex
+      ?? null;
+  }
   if (opcode >= 0xb6 && opcode <= 0xb9)
     return bundle.callEffects?.find((effect) => effect?.cpIndex != null)?.cpIndex ?? null;
   if (opcode === 0xbb || opcode === 0xc0 || opcode === 0xc1)
@@ -242,7 +255,16 @@ function validateConstantPoolOperand(bundle, image, classMajor, errors, unsuppor
   }
   const tag = image.constantPool[cpIndex]?.tag ?? null;
   let allowed = null;
-  if (opcode === 0x12 || opcode === 0x13) allowed = new Set([3, 4, 7, 8, 15, 16, 17]);
+  if (opcode === 0x12 || opcode === 0x13) {
+    if (classMajor == null) {
+      allowed = new Set([3, 4, 7, 8, 15, 16, 17]);
+      if (tag === 7) unsupported.add(`ldc-class-version-unproven:${bundle.bytecodeOffset}`);
+    } else if (classMajor < 49) {
+      allowed = new Set([3, 4, 8]);
+    } else {
+      allowed = new Set([3, 4, 7, 8, 15, 16, 17]);
+    }
+  }
   else if (opcode === 0x14) allowed = new Set([5, 6, 17]);
   else if (opcode >= 0xb2 && opcode <= 0xb5) allowed = new Set([9]);
   else if (opcode === 0xb6) allowed = new Set([10]);
@@ -259,6 +281,15 @@ function validateConstantPoolOperand(bundle, image, classMajor, errors, unsuppor
   if (allowed && !allowed.has(tag)) {
     errors.push({ code: 'jvm-invalid-cp-operand-tag', offset: bundle.bytecodeOffset, cpIndex, tag });
   }
+  if (opcode === 0xbb && tag === 7) {
+    const nameIdx = image.constantPool[cpIndex]?.nameIndex;
+    const className = Number.isInteger(nameIdx) && nameIdx > 0 && nameIdx < image.constantPool.length
+      ? image.constantPool[nameIdx]?.value
+      : null;
+    if (typeof className === 'string' && className.startsWith('[')) {
+      errors.push({ code: 'jvm-new-array-class-forbidden', offset: bundle.bytecodeOffset, cpIndex });
+    }
+  }
   if (tag === 17) unsupported.add(`dynamic-constant-verification:${bundle.bytecodeOffset}`);
 }
 
@@ -271,9 +302,13 @@ function executeBundle(bundle, state, descriptor, errors, unsupported, budget = 
     if (readLocal(state, index, kind, slots, errors, offset)) push(kind);
   };
 
+  const isStackManip = opcode === 0x57 || opcode === 0x58 || opcode === 0x59;
   if (bundle.completeness !== 'exact' && bundle.completeness !== 'exact-with-intrinsic') {
     unsupported.add(`semantic-effect-${bundle.completeness}:${offset}`);
-    return false;
+    if (!isStackManip || bundle.completeness === 'unknown') return false;
+    const hasNonStackPartial = (bundle.unknownEffects ?? []).some((e) =>
+      e?.category !== 'stack' && e?.reason !== 'jvm-synchronized-method-monitor-unrepresented');
+    if (hasNonStackPartial) return false;
   }
 
   switch (opcode) {
@@ -432,8 +467,9 @@ export function verifyJvmMethod(decoded, options = {}) {
     }
   }
 
-  const isNative = accessFlags != null && (accessFlags & 0x0100) !== 0;
-  const isAbstract = accessFlags != null && (accessFlags & 0x0400) !== 0;
+  const isClinit = methodName === '<clinit>';
+  const isNative = !isClinit && accessFlags != null && (accessFlags & 0x0100) !== 0;
+  const isAbstract = !isClinit && accessFlags != null && (accessFlags & 0x0400) !== 0;
   if (accessFlags != null) {
     const classMajor = Number.isInteger(metadata.classMajorVersion) ? metadata.classMajorVersion : null;
     const flagValidation = validateJvmMethodFlags(accessFlags, {
@@ -490,8 +526,11 @@ export function verifyJvmMethod(decoded, options = {}) {
     // target and reports it as an unknown effect instead; the verifier owns
     // branch-target authority, so that finding fails the method closed.
     for (const unknown of bundle.unknownEffects ?? []) {
-      if (unknown?.reason !== 'invalid-jvm-branch-target') continue;
-      errors.push({ code: 'jvm-invalid-branch-target', offset: bundle.bytecodeOffset, target: null });
+      if (unknown?.reason === 'invalid-jvm-branch-target') {
+        errors.push({ code: 'jvm-invalid-branch-target', offset: bundle.bytecodeOffset, target: null });
+      } else if (typeof unknown?.reason === 'string' && unknown.reason.startsWith('jvm-invokeinterface-count-mismatch:')) {
+        errors.push({ code: 'jvm-invalid-invokeinterface-count', offset: bundle.bytecodeOffset });
+      }
     }
     // Same authority split for local-variable accesses (#5394): the lifter
     // withholds an out-of-frame location access and reports it as an unknown
@@ -525,11 +564,7 @@ export function verifyJvmMethod(decoded, options = {}) {
     }
   }
 
-  if (bundles.length > 0 && codeLength != null) {
-    const last = bundles[bundles.length - 1];
-    const terminal = (last.controlEffects ?? []).some((effect) => ['return', 'throw', 'trap', 'branch'].includes(effect?.kind));
-    if (!terminal && last.completeness === 'exact') errors.push({ code: 'jvm-code-falls-through-end', offset: last.bytecodeOffset });
-  }
+
 
   if ((decoded.exceptionRegions ?? []).length > 0) {
     unsupported.add('exception-handler-type-state-verification');
@@ -585,6 +620,12 @@ export function verifyJvmMethod(decoded, options = {}) {
         const canPropagate = executeBundle(entry.bundle, state, descriptor, errors, unsupported, stateCells);
         const usedStack = stackSlots(state.stack);
         if (usedStack > maxStack) errors.push({ code: 'jvm-max-stack-exceeded', offset, actual: usedStack, maxStack });
+        if (entry.index === bundles.length - 1 && codeLength != null && errors.length === 0) {
+          const terminal = (entry.bundle.controlEffects ?? []).some((effect) => ['return', 'throw', 'trap', 'branch'].includes(effect?.kind));
+          if (!terminal && entry.bundle.completeness === 'exact') {
+            errors.push({ code: 'jvm-code-falls-through-end', offset: entry.bundle.bytecodeOffset });
+          }
+        }
         if (!canPropagate || errors.length || stateCells.exceeded) continue;
         for (const successor of normalSuccessors(entry.bundle, bundles, entry.index)) {
           if (!starts.has(successor)) continue;

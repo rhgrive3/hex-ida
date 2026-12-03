@@ -708,7 +708,6 @@ static bool is_simple_c_type_cast_inner(Str inner) {
       return false;
     }
   }
-  // Must either end with '*' (pointer cast) or contain only C type keywords/typedefs.
   if (s.p[s.n - 1] == '*') return true;
   uint32_t i = 0;
   uint32_t words = 0;
@@ -762,16 +761,57 @@ static bool has_indirect_call_in_expr(Str t) {
   return false;
 }
 
+static bool is_simple_cast_type_inner(Str inner) {
+  Str s = str_trim(inner);
+  if (s.n == 0 || !is_ident_start(s.p[0])) return false;
+  uint32_t i = 0;
+  bool seen_star = false;
+  while (i < s.n) {
+    while (i < s.n && is_ws(s.p[i])) ++i;
+    if (i >= s.n) break;
+    if (s.p[i] == '*') { seen_star = true; ++i; continue; }
+    if (is_ident_start(s.p[i])) {
+      uint32_t start = i++;
+      while (i < s.n && is_word(s.p[i])) ++i;
+      if (seen_star) {
+        Str w{s.p + start, i - start};
+        if (!str_eq_c(w, "const") && !str_eq_c(w, "volatile")) return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 static bool is_pure_spill_rhs(Str rhs) {
   Str t = str_trim(rhs);
   if (t.n == 0) return false;
   if (str_find_char(t, '=') >= 0) return false;
   if (str_find_c(t, "++") >= 0 || str_find_c(t, "--") >= 0) return false;
   if (str_contains_word(t, "volatile")) return false;
-  if (has_indirect_call_in_expr(t)) return false;
-  // CALL_IN_RHS_RE: /[A-Za-z_][\w:.$]*\s*\(/
+  // Direct call /[A-Za-z_][\w:.$]*\s*\(/ and indirect call /[)\]]\s*\(/
   for (uint32_t i = 0; i < t.n; ++i) {
-    if (is_ident_start(t.p[i])) {
+    if (t.p[i] == ']') {
+      uint32_t k = i + 1;
+      while (k < t.n && is_ws(t.p[k])) ++k;
+      if (k < t.n && t.p[k] == '(') return false;
+    } else if (t.p[i] == ')') {
+      uint32_t k = i + 1;
+      while (k < t.n && is_ws(t.p[k])) ++k;
+      if (k < t.n && t.p[k] == '(') {
+        int32_t depth = 1;
+        int32_t j = static_cast<int32_t>(i) - 1;
+        while (j >= 0 && depth > 0) {
+          if (t.p[j] == ')') ++depth;
+          else if (t.p[j] == '(') --depth;
+          --j;
+        }
+        if (depth != 0) return false;
+        uint32_t inner_start = static_cast<uint32_t>(j + 2);
+        if (!is_simple_cast_type_inner({t.p + inner_start, i - inner_start})) return false;
+      }
+    } else if (is_ident_start(t.p[i])) {
       uint32_t j = i + 1;
       while (j < t.n && (is_word(t.p[j]) || t.p[j] == ':' || t.p[j] == '.' || t.p[j] == '$')) ++j;
       uint32_t k = j;
@@ -896,7 +936,9 @@ static bool run_elide_dead_stack_spills(
     if (trimmed.n == 0) continue;
 
     bool is_after_braceless = prev_braceless;
-    prev_braceless = match_braceless_ctrl(trimmed);
+    if (!(trimmed.n > 0 && trimmed.p[trimmed.n - 1] == ':' && match_apple_label_line(trimmed))) {
+      prev_braceless = match_braceless_ctrl(trimmed);
+    }
 
     if (str_find_c(clean, "var_") < 0) continue;
 
@@ -1737,7 +1779,12 @@ static bool run_fold_callee_saved_stack_spills(
           bool written_before = false;
           for (uint32_t j = static_cast<uint32_t>(ob) + 1; j < save_idx; ++j) {
             if (line_func_ob[j] != ob) continue;
-            if (line_writes_reg(sanitized[j], reg)) { written_before = true; break; }
+            Str sj = str_trim(sanitized[j]);
+            if ((sj.n > 0 && sj.p[sj.n - 1] == ':' && match_apple_label_line(sj)) ||
+                line_writes_reg(sanitized[j], reg)) {
+              written_before = true;
+              break;
+            }
           }
           if (written_before) continue;
 
@@ -1760,6 +1807,29 @@ static bool run_fold_callee_saved_stack_spills(
               for (uint32_t k = ridx + 1; k <= func_end_idx; ++k) {
                 if (line_func_ob[k] != ob) continue;
                 if (line_reads_reg(sanitized[k], reg)) { all_sound = false; break; }
+                if (is_top && str_contains_word(sanitized[k], "goto")) {
+                  Str sk = sanitized[k];
+                  int32_t gp = str_find_c(sk, "goto");
+                  if (gp >= 0) {
+                    uint32_t p = static_cast<uint32_t>(gp) + 4;
+                    while (p < sk.n && is_ws(sk.p[p])) ++p;
+                    uint32_t ls = p;
+                    while (p < sk.n && is_word(sk.p[p])) ++p;
+                    if (p > ls) {
+                      Str target{sk.p + ls, p - ls};
+                      for (uint32_t j = static_cast<uint32_t>(ob) + 1; j < ridx; ++j) {
+                        if (line_func_ob[j] != ob) continue;
+                        Str lt = str_trim(sanitized[j]);
+                        if (lt.n == target.n + 1 && lt.p[lt.n - 1] == ':' &&
+                            str_eq_str({lt.p, lt.n - 1}, target)) {
+                          all_sound = false;
+                          break;
+                        }
+                      }
+                    }
+                  }
+                  if (!all_sound) break;
+                }
               }
               if (!all_sound) break;
             }
@@ -3232,6 +3302,27 @@ static bool match_semantic_v2_asm(Str trimmed) {
   return true;
 }
 
+static bool advance_block_comment_state(Str line, bool in_block) {
+  bool in_blk = in_block;
+  char in_q = 0;
+  for (uint32_t p = 0; p < line.n; ++p) {
+    char ch = line.p[p];
+    if (in_blk) {
+      if (ch == '*' && p + 1 < line.n && line.p[p + 1] == '/') { in_blk = false; ++p; }
+      continue;
+    }
+    if (in_q) {
+      if (ch == '\\' && p + 1 < line.n) { ++p; continue; }
+      if (ch == in_q) in_q = 0;
+      continue;
+    }
+    if (ch == '"' || ch == '\'') { in_q = ch; continue; }
+    if (ch == '/' && p + 1 < line.n && line.p[p + 1] == '/') break;
+    if (ch == '/' && p + 1 < line.n && line.p[p + 1] == '*') { in_blk = true; ++p; }
+  }
+  return in_blk;
+}
+
 static bool run_collapse_dup_asm(
     WorkLine*& lines,
     uint32_t& len,
@@ -3240,10 +3331,22 @@ static bool run_collapse_dup_asm(
   if (len <= 1) return true;
   WorkLine* out = nullptr;
   uint32_t olen = 0;
+  bool in_block_cmt = false;
+  bool prev_braceless = false;
   uint32_t i = 0;
   while (i < len) {
     Str raw = wl_str(lines[i]);
-    if (str_find_c(raw, "__asm(\"semantic-v2") >= 0) {
+    bool started_in_cmt = in_block_cmt;
+    in_block_cmt = advance_block_comment_state(raw, in_block_cmt);
+    bool is_after_braceless = prev_braceless;
+    if (!started_in_cmt) {
+      Str clean = strip_line_comment_for_state(raw);
+      if (clean.n > 0 && !(clean.p[clean.n - 1] == ':' && match_apple_label_line(clean))) {
+        prev_braceless = match_braceless_ctrl(clean);
+      }
+    }
+    if (!started_in_cmt && !in_block_cmt && !is_after_braceless &&
+        str_find_c(raw, "__asm(\"semantic-v2") >= 0) {
       Str trimmed = str_trim(raw);
       if (match_semantic_v2_asm(trimmed)) {
         uint32_t j = i + 1;
@@ -3330,8 +3433,12 @@ int32_t hex_clean_view_run(struct HexCleanViewIo* io) {
   if (flags & HEX_CV_FLAG_HIDE_TYPEDEF_PRELUDE) {
     WorkLine* filt = nullptr;
     uint32_t flen = 0;
+    bool in_block_cmt = false;
     for (uint32_t i = 0; i < len; ++i) {
-      if (is_typedef_prelude_line_impl(wl_str(cur[i]))) {
+      Str line_s = wl_str(cur[i]);
+      bool started_in_cmt = in_block_cmt;
+      in_block_cmt = advance_block_comment_state(line_s, in_block_cmt);
+      if (!started_in_cmt && is_typedef_prelude_line_impl(line_s)) {
         if (!filt) {
           filt = salloc<WorkLine>(len);
           if (!filt) return HEX_ERR_OOM;
