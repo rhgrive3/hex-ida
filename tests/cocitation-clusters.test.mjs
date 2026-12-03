@@ -58,3 +58,19 @@ assert.deepEqual(c.subClusters[0].memberVas, [0x12000n, 0x12100n, 0x12200n]);
 assert.deepEqual(discoverCocitationHubClusters({}), { clusters: [], stats: { hubsFound: 0, clustersFound: 0 } });
 
 console.log('cocitation-clusters.test.mjs: ALL PASS');
+
+// End-to-end integration with buildVirtualFolderTree: rescues hub + members out of Unclassified
+import { buildVirtualFolderTree } from '../js/analysis/virtual-tree.js';
+{
+  const tree = buildVirtualFolderTree({
+    functions: starts.map((s, idx) => ({ start: s, end: idx + 1 < starts.length ? starts[idx + 1] : s + 0x100n })),
+    cxxRtti,
+    cocitationClusters: res,
+  });
+  const hubFolder = tree.functionToFolderId.get(0x11000n);
+  const childFolder = tree.functionToFolderId.get(0x12000n);
+  assert.ok(hubFolder && hubFolder.includes('Subsystems'), `hub should be in Subsystems folder, got: ${hubFolder}`);
+  assert.equal(childFolder, hubFolder, 'co-citation children should share the subsystem folder with their hub');
+  assert.ok(!hubFolder.includes('Unclassified'), 'hub must be rescued out of Unclassified');
+}
+console.log('cocitation-clusters.test.mjs (virtual-tree integration): ALL PASS');

@@ -1251,6 +1251,18 @@ export function runWasmStructuralAnalysis(opts = {}) {
     }
   }
 
+  if (o.program && out.cxxRtti) {
+    try {
+      const cc = discoverCocitationHubClusters({ program: o.program, cxxRtti: out.cxxRtti });
+      if (cc && cc.clusters.length > 0) {
+        out.cocitationClusters = cc;
+      }
+    } catch (err) {
+      out.cocitationClusters = null;
+      if (typeof o.onError === 'function') o.onError('cocitationClusters', err);
+    }
+  }
+
   const hasTreeInputs = Boolean(
     (out.unifiedMetadata && out.unifiedMetadata.classes?.length > 0)
     || (out.cxxRtti && (out.cxxRtti.classes?.length > 0 || out.cxxRtti.byFunction?.size > 0))
@@ -1271,6 +1283,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         callgraph: cgEdges,
         symbols: o.symbols ?? null,
         tinyFunctions: out.tinyFunctions,
+        cocitationClusters: out.cocitationClusters,
       });
       if (tree) {
         out.virtualTree = out.tinyFunctions && !tree.tinyFunctions
@@ -1339,18 +1352,6 @@ export function runWasmStructuralAnalysis(opts = {}) {
     } catch (err) {
       out.classFields = null;
       if (typeof o.onError === 'function') o.onError('classFields', err);
-    }
-  }
-
-  if (o.program && out.cxxRtti) {
-    try {
-      const cc = discoverCocitationHubClusters({ program: o.program, cxxRtti: out.cxxRtti });
-      if (cc && cc.clusters.length > 0) {
-        out.cocitationClusters = cc;
-      }
-    } catch (err) {
-      out.cocitationClusters = null;
-      if (typeof o.onError === 'function') o.onError('cocitationClusters', err);
     }
   }
 
