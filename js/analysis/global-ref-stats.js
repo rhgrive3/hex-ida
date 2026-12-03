@@ -1,11 +1,10 @@
-import { recordFallback } from '../core/wasm-telemetry.js';
 function abortError(signal) {
   let reason;
-  try { reason = signal?.reason; } catch { recordFallback('global-ref-stats:catch_L3'); }
+  try { reason = signal?.reason; } catch { /* unavailable reason uses fallback */ }
   let errorReason = false;
-  try { errorReason = reason instanceof Error; } catch { recordFallback('global-ref-stats:catch_L5'); }
+  try { errorReason = reason instanceof Error; } catch { /* hostile reason stays opaque */ }
   if (errorReason) {
-    try { if (reason.name === 'AbortError') return reason; } catch { recordFallback('global-ref-stats:catch_L7'); }
+    try { if (reason.name === 'AbortError') return reason; } catch { /* wrap below */ }
   }
 
   let message = 'Operation aborted';
@@ -14,9 +13,9 @@ function abortError(signal) {
       try {
         if (typeof reason.message === 'string') message = reason.message;
         else message = String(reason);
-      } catch { recordFallback('global-ref-stats:catch_L16'); }
+      } catch { /* preserve the reason as cause and keep fallback message */ }
     } else {
-      try { message = String(reason); } catch { recordFallback('global-ref-stats:catch_L18'); }
+      try { message = String(reason); } catch { /* preserve the reason as cause and keep fallback message */ }
     }
   }
 

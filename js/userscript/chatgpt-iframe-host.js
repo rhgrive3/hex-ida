@@ -234,7 +234,7 @@ export function createChatGPTIframeHost(options = {}) {
         if (!isCurrentGeneration(current.generation)) return;
         failure = null; statusBox.hidden = true; errorBox.hidden = true;
         lifecycle = desiredVisible ? 'visible' : 'hidden';
-        try { onReady?.(state()); } catch { recordFallback('chatgpt-iframe-host:catch_L236'); }
+        try { onReady?.(state()); } catch {}
       }).catch((error) => {
         if (!isCurrentGeneration(current.generation) || current.controller.signal.aborted) return;
         fail(current.generation, 'handshake/app-ready', error);
