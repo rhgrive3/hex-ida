@@ -3950,13 +3950,7 @@
     {
       "path": "tests/issue-6029-aggregate-alignment.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 6029: char-array struct is not 16-aligned by size -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/issue-6035-aapcs64-indirect-size.mjs",
@@ -12582,13 +12576,7 @@
     {
       "path": "tests/phase6/abi/issue-7348-darwin-explicit-alignment.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: \\#7348 direct aggregate alignment remains distinct from inferred member alignment -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase6/abi/issue-8366-aarch64-variant-pcs.test.mjs",
