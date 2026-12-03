@@ -1,3 +1,4 @@
+import { recordFallback } from '../../../core/wasm-telemetry.js';
 import { ChatGPTDOMAdapter } from '../../chatgpt-adapter.js';
 import { WorkerChatController } from '../worker-host/worker-chat-controller.js';
 import { DedicatedWorkerCoordinator } from './dedicated-worker-coordinator.js';
@@ -305,7 +306,7 @@ export class IframeWorkerPool {
       return null;
     }
     if (!this.isCurrentGeneration(generation)) {
-      try { handle?.close?.(); } catch { /* the retired frame is already unusable */ }
+      try { handle?.close?.(); } catch { recordFallback('iframe-worker-pool:catch_L308'); }
       return null;
     }
     if (!handle?.frame) {
@@ -575,8 +576,8 @@ export function defaultCreateFrame({ slot, documentRef = globalThis.document } =
     frame,
     async navigate(href) { frame.src = href; },
     close() {
-      try { frame.remove(); } catch { /* already detached */ }
-      try { if (!host.querySelector?.('iframe')) host.remove(); } catch { /* already detached */ }
+      try { frame.remove(); } catch { recordFallback('iframe-worker-pool:catch_L578'); }
+      try { if (!host.querySelector?.('iframe')) host.remove(); } catch { recordFallback('iframe-worker-pool:catch_L579'); }
     },
   };
 }
@@ -595,7 +596,7 @@ export function defaultCreateWorkerRuntime({ slot, frame, document, now = () => 
   return {
     slot, adapter, controller, coordinator, node,
     ready() { try { return !!adapter.composer(); } catch { return false; } },
-    close() { try { coordinator.close(); } catch { /* already closed */ } },
+    close() { try { coordinator.close(); } catch { recordFallback('iframe-worker-pool:catch_L598'); } },
   };
 }
 
@@ -611,14 +612,14 @@ function ensureFrameHost(doc) {
 }
 
 function closeRuntime(slot) {
-  try { slot.runtime?.close?.(); } catch { /* already closed */ }
+  try { slot.runtime?.close?.(); } catch { recordFallback('iframe-worker-pool:catch_L614'); }
   slot.runtime = null;
   slot.runtimeDocument = null;
   slot.client = null;
 }
 function closeSlot(slot) {
   closeRuntime(slot);
-  try { slot.handle?.close?.(); } catch { /* already detached */ }
+  try { slot.handle?.close?.(); } catch { recordFallback('iframe-worker-pool:catch_L621'); }
 }
 
 function createRetirement() {

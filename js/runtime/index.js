@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { DebugSessionManager } from './session.js';
 import { captureExperimentBinding, assertExperimentBinding } from './experiment-binding.js';
 import { ScopedExperimentBroker } from './scoped-experiment-broker.js';
@@ -54,7 +55,7 @@ function operationController(session, externalSignal) {
       else {
         listener = () => {
           let reason = 'cancelled';
-          try { reason = authority.signal.reason ?? 'cancelled'; } catch {}
+          try { reason = authority.signal.reason ?? 'cancelled'; } catch { recordFallback('index:catch_L57'); }
           controller.abort(reason);
         };
         Reflect.apply(authority.addEventListener, authority.signal, ['abort', listener, { once:true }]);
@@ -65,7 +66,7 @@ function operationController(session, externalSignal) {
     }
   } catch (error) {
     if (authority && listener) {
-      try { Reflect.apply(authority.removeEventListener, authority.signal, ['abort', listener]); } catch {}
+      try { Reflect.apply(authority.removeEventListener, authority.signal, ['abort', listener]); } catch { recordFallback('index:catch_L68'); }
     }
     session.releaseController(controller);
     if (error instanceof DebugAdapterError && error.code === 'invalid-signal') throw error;
@@ -82,7 +83,7 @@ function operationController(session, externalSignal) {
       // release() runs from consumer finally blocks.
       try {
         if (authority && listener) Reflect.apply(authority.removeEventListener, authority.signal, ['abort', listener]);
-      } catch {}
+      } catch { recordFallback('index:catch_L85'); }
       session.releaseController(controller);
     }
   };
@@ -112,7 +113,7 @@ function runtimeTimeout(value) {
 
 function runtimeAbortError(signal) {
   let reason = 'cancelled';
-  try { reason = signal?.reason ?? reason; } catch {}
+  try { reason = signal?.reason ?? reason; } catch { recordFallback('index:catch_L115'); }
   if (reason === 'disconnected') return new DebugAdapterError('disconnected', 'runtime field read session disconnected');
   if (reason === 'session-epoch-changed') return new DebugAdapterError('session-epoch-changed', 'runtime field read was invalidated by a newer session epoch');
   return new DebugAdapterError('cancelled', 'runtime field read cancelled');
@@ -132,7 +133,7 @@ function boundedRuntimeRead(read, { signal, timeoutMs, onTimeout }) {
     if (timer != null) clearTimeout(timer);
     timer = null;
     if (signal && abortHandler) {
-      try { signal.removeEventListener('abort', abortHandler); } catch {}
+      try { signal.removeEventListener('abort', abortHandler); } catch { recordFallback('index:catch_L135'); }
     }
     abortHandler = null;
   };
@@ -157,7 +158,7 @@ function boundedRuntimeRead(read, { signal, timeoutMs, onTimeout }) {
     if (timeoutMs != null) {
       timer = setTimeout(() => {
         finish(new DebugAdapterError('timeout', `runtime field read timed out after ${timeoutMs} ms`, { timeoutMs }));
-        try { if (typeof onTimeout === 'function') onTimeout(); } catch {}
+        try { if (typeof onTimeout === 'function') onTimeout(); } catch { recordFallback('index:catch_L160'); }
       }, timeoutMs);
     }
     Promise.resolve().then(() => {
@@ -169,7 +170,7 @@ function boundedRuntimeRead(read, { signal, timeoutMs, onTimeout }) {
 
 function runtimeTraceAbortError(signal, phase, timeoutMs) {
   let reason = 'cancelled';
-  try { reason = signal?.reason ?? reason; } catch {}
+  try { reason = signal?.reason ?? reason; } catch { recordFallback('index:catch_L172'); }
   if (reason === 'timeout') {
     return new DebugAdapterError('timeout', `runtime trace timed out during ${phase}`, { phase, timeoutMs });
   }
@@ -191,7 +192,7 @@ function boundedRuntimeTracePhase(operation, phase, deadline, timeoutMs, invoke)
   let rejectResult;
   const cleanup = () => {
     if (abortHandler) {
-      try { signal.removeEventListener('abort', abortHandler); } catch {}
+      try { signal.removeEventListener('abort', abortHandler); } catch { recordFallback('index:catch_L194'); }
       abortHandler = null;
     }
   };
@@ -282,7 +283,7 @@ export class RuntimeAnalysisPlatform {
     const session = this.sessions.create(instance,{binaryHash,trace});
     if (!connect) return session;
     try { await session.connect(); return session; }
-    catch (error) { try { await this.sessions.close(session.id); } catch {} throw error; }
+    catch (error) { try { await this.sessions.close(session.id); } catch { recordFallback('index:catch_L285'); } throw error; }
   }
   currentSession(required = true) {
     const session = this.sessions.current;

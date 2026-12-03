@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { TraceRingBuffer } from '../trace/ring-buffer.js';
 import { DebugAdapterError, boundedInteger } from '../debug/adapter.js';
 import { decodeWireValue, encodeWireValue } from '../debug/remote-protocol.js';
@@ -76,8 +77,8 @@ export class DebugSession {
   _connectIsCurrent(generation) { return !this.closed && this._lifecycleGeneration===generation; }
   async _cleanupStaleConnect() {
     const disconnecting=this._disconnecting;
-    if (disconnecting) { try { await disconnecting; } catch {} }
-    if (typeof this.adapter.disconnect==='function') { try { await this.adapter.disconnect(); } catch {} }
+    if (disconnecting) { try { await disconnecting; } catch { recordFallback('session:catch_L79'); } }
+    if (typeof this.adapter.disconnect==='function') { try { await this.adapter.disconnect(); } catch { recordFallback('session:catch_L80'); } }
   }
   async _connectOnce(options, generation) {
     if (typeof this.adapter.setEpoch === 'function') this.adapter.setEpoch(this.epoch);
@@ -103,11 +104,11 @@ export class DebugSession {
       if (!this._connectIsCurrent(generation)) throw new DebugAdapterError('stale-session-connect','debug session connect completed after the session lifecycle changed');
       return result;
     } catch (error) {
-      if (!published && typeof this._unsubscribe==='function') { try { this._unsubscribe(); } catch {} }
+      if (!published && typeof this._unsubscribe==='function') { try { this._unsubscribe(); } catch { recordFallback('session:catch_L106'); } }
       if (!published) this._unsubscribe=null;
       if (!published) this.connected=false;
       if (!staleCleanup && !published) {
-        try { if (this.adapter.connected && typeof this.adapter.disconnect==='function') await this.adapter.disconnect(); } catch {}
+        try { if (this.adapter.connected && typeof this.adapter.disconnect==='function') await this.adapter.disconnect(); } catch { recordFallback('session:catch_L110'); }
       }
       throw error;
     }
@@ -238,21 +239,21 @@ export class DebugSession {
         try {
           this.adapter.setEpoch(prevEpoch);
           rolledBack = true;
-        } catch {}
+        } catch { recordFallback('session:catch_L241'); }
       }
       if (!rolledBack) {
         this._lifecycleGeneration++;
         this.cancelAll('runtime-epoch-handoff-overflow');
-        if (typeof this._unsubscribe === 'function') { try { this._unsubscribe(); } catch {} }
+        if (typeof this._unsubscribe === 'function') { try { this._unsubscribe(); } catch { recordFallback('session:catch_L246'); } }
         this._unsubscribe = null;
         this.connected = false;
         this.closed = true;
         if (typeof this.adapter.disconnect === 'function') {
-          try { Promise.resolve(this.adapter.disconnect()).catch(() => {}); } catch {}
+          try { Promise.resolve(this.adapter.disconnect()).catch(() => {}); } catch { recordFallback('session:catch_L251'); }
         }
         const onClosed = this._onClosed;
         this._onClosed = null;
-        if (onClosed) { try { onClosed(this); } catch {} }
+        if (onClosed) { try { onClosed(this); } catch { recordFallback('session:catch_L255'); } }
       }
       throw new DebugAdapterError('runtime-epoch-handoff-overflow','next-generation events exceeded the handoff buffer; the epoch transition fails closed');
     }
@@ -287,12 +288,12 @@ export class DebugSession {
     this._disconnecting=attempt;
     try{
       await attempt;
-      if(typeof this._unsubscribe==='function') { try { this._unsubscribe(); } catch {} }
+      if(typeof this._unsubscribe==='function') { try { this._unsubscribe(); } catch { recordFallback('session:catch_L290'); } }
       this._unsubscribe=null; this.connected=false; this.closed=true;
     }
     finally{ if(this._disconnecting===attempt) this._disconnecting=null; }
     const onClosed=this._onClosed; this._onClosed=null;
-    if(onClosed) { try { onClosed(this); } catch {} }
+    if(onClosed) { try { onClosed(this); } catch { recordFallback('session:catch_L295'); } }
   }
 }
 
@@ -309,7 +310,7 @@ export class DebugSessionManager {
       do{ requested.id=`debug:${nextSession++}`; }while(this.sessions.has(requested.id));
     }
     const callerOnClosed=typeof options.onClosed==='function'?options.onClosed:null;
-    const session=new DebugSession(adapter,{...requested,onClosed:(closed)=>{this._sessionClosed(closed);if(callerOnClosed){try{callerOnClosed(closed);}catch{}}}});
+    const session=new DebugSession(adapter,{...requested,onClosed:(closed)=>{this._sessionClosed(closed);if(callerOnClosed){try{callerOnClosed(closed);}catch { recordFallback('session:catch_L312'); }}}});
     if(this.sessions.has(session.id)) throw new DebugAdapterError('duplicate-session-id',`debug session id already exists: ${session.id}`,{id:session.id});
     this.sessions.set(session.id,session);this.current=session;return session;
   }

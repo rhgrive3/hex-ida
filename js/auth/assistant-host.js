@@ -1,8 +1,9 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { getAuthContext } from './runtime-context.js';
 /** The Standard graph knows only this small extension interface, not Dev code. */
 export function createAssistantExtensionHost(standardEngine, context = getAuthContext()) {
   let mounted = null, destroyed = false;
-  const unsubscribe = context.auth.subscribe((identity) => { if (!identity.capabilities.canUseDevAgent) { try { mounted?.destroy?.(); } catch {} mounted = null; } });
+  const unsubscribe = context.auth.subscribe((identity) => { if (!identity.capabilities.canUseDevAgent) { try { mounted?.destroy?.(); } catch { recordFallback('assistant-host:catch_L5'); } mounted = null; } });
   // A fresh facade preserves frozen-property Proxy invariants of the delegate.
   const engine = {};
   for (const key of Reflect.ownKeys(standardEngine)) {
@@ -16,12 +17,12 @@ export function createAssistantExtensionHost(standardEngine, context = getAuthCo
     engine,
     get dev() { return mounted ? Object.freeze({ settings: mounted.settings, supervisor: mounted.supervisor }) : null; },
     mount(panel, session) {
-      if (mounted) { try { mounted.destroy?.(); } catch {} mounted = null; }
+      if (mounted) { try { mounted.destroy?.(); } catch { recordFallback('assistant-host:catch_L19'); } mounted = null; }
       if (destroyed || !context.childExtension || !context.auth.getIdentity().capabilities.canUseDevAgent) return;
       try { mounted = context.childExtension.mountAssistant({ standardEngine, panel, session }); }
-      catch { try { mounted?.destroy?.(); } catch {} mounted = null; }
+      catch { try { mounted?.destroy?.(); } catch { recordFallback('assistant-host:catch_L22'); } mounted = null; }
     },
-    destroy() { destroyed = true; unsubscribe(); try { mounted?.destroy?.(); } catch {} mounted = null; },
+    destroy() { destroyed = true; unsubscribe(); try { mounted?.destroy?.(); } catch { recordFallback('assistant-host:catch_L24'); } mounted = null; },
   });
 }
 export function installAccountControl(panel, context = getAuthContext()) {

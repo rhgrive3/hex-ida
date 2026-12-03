@@ -12,6 +12,7 @@
  * normalized with `{ code: 'QUOTA_EXCEEDED' | 'IDB_ERROR', message, cause }`.
  */
 
+import { recordFallback } from '../core/wasm-telemetry.js';
 export const NOTES_IDB_NAME = 'hex-notes-v1';
 export const NOTES_IDB_VERSION = 1;
 export const NOTES_STORE_ENTRIES = 'entries';
@@ -220,7 +221,7 @@ export class NotesIdbBackend {
       req.onsuccess = () => {
         const db = req.result;
         if (settled || this._closed) {
-          try { db?.close?.(); } catch { /* ignore */ }
+          try { db?.close?.(); } catch { recordFallback('notes-idb:catch_L223'); }
           if (!settled) {
             settled = true;
             this._openPromise = null;
@@ -233,7 +234,7 @@ export class NotesIdbBackend {
         this._openPromise = null;
         if (typeof db.onversionchange !== 'undefined' || 'onversionchange' in db) {
           db.onversionchange = () => {
-            try { db.close(); } catch { /* ignore */ }
+            try { db.close(); } catch { recordFallback('notes-idb:catch_L236'); }
             if (this._db === db) this._db = null;
           };
         }
@@ -241,7 +242,7 @@ export class NotesIdbBackend {
           db.onclose = () => {
             if (this._db === db) this._db = null;
           };
-        } catch { /* ignore */ }
+        } catch { recordFallback('notes-idb:catch_L244'); }
         resolve(db);
       };
 
@@ -388,7 +389,7 @@ export class NotesIdbBackend {
               });
               resolve(undefined);
             } catch (putErr) {
-              try { tx.abort(); } catch {}
+              try { tx.abort(); } catch { recordFallback('notes-idb:catch_L391'); }
               reject(putErr);
             }
           };
@@ -809,7 +810,7 @@ export class NotesIdbBackend {
               });
               resolve(undefined);
             } catch (putErr) {
-              try { tx.abort(); } catch {}
+              try { tx.abort(); } catch { recordFallback('notes-idb:catch_L812'); }
               reject(putErr);
             }
           };
@@ -865,10 +866,10 @@ export class NotesIdbBackend {
     this._closed = true;
     await this.flush();
     if (this._openPromise) {
-      try { await this._openPromise; } catch { /* ignore */ }
+      try { await this._openPromise; } catch { recordFallback('notes-idb:catch_L868'); }
     }
     if (this._db) {
-      try { this._db.close(); } catch { /* ignore */ }
+      try { this._db.close(); } catch { recordFallback('notes-idb:catch_L871'); }
       this._db = null;
     }
     this._openPromise = null;

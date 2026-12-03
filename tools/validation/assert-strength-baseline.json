@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "totalAssertions": 117166,
+  "totalAssertions": 117193,
   "totalWeakenings": 4,
   "files": {
     "cpp/tests/test_arm64_abi_classifier_native.cpp": {
@@ -652,7 +652,7 @@
       "weakenings": 0
     },
     "tests/audit-fix-lane09.test.mjs": {
-      "assertions": 69,
+      "assertions": 70,
       "weakenings": 0
     },
     "tests/audit-fix-lane10.test.mjs": {
@@ -3364,7 +3364,7 @@
       "weakenings": 0
     },
     "tests/issue-4637-parse-goal-avoid-preset.mjs": {
-      "assertions": 31,
+      "assertions": 35,
       "weakenings": 0
     },
     "tests/issue-4638-compact-snapshot-mutation-isolation.mjs": {
@@ -17636,7 +17636,7 @@
       "weakenings": 0
     },
     "tests/pinpoint-generic-ranking-hygiene.test.mjs": {
-      "assertions": 74,
+      "assertions": 80,
       "weakenings": 0
     },
     "tests/pinpoint-jev-eligibility.mjs": {
@@ -19943,8 +19943,16 @@
       "assertions": 10,
       "weakenings": 0
     },
+    "tests/validation/gen-facts.test.mjs": {
+      "assertions": 8,
+      "weakenings": 0
+    },
     "tests/validation/no-silent-catch.test.mjs": {
       "assertions": 25,
+      "weakenings": 0
+    },
+    "tests/validation/runtime-size-gate.test.mjs": {
+      "assertions": 8,
       "weakenings": 0
     },
     "tests/validation/wo2-gates.test.mjs": {

@@ -6,6 +6,7 @@
  *
  * 判定はすべて命令の並びからの推測で、証明ではない。断定的な言い方は避ける。
  */
+import { recordFallback } from './core/wasm-telemetry.js';
 import { CHUNK_ROWS } from './backend.js';
 import { stableDigest, jsonSafe } from './core/identity/index.js';
 import { parseOperands, isCall, isReturn, categoryOf, referenceTarget, arm64ReadsDestination } from './arm64.js';
@@ -95,7 +96,7 @@ function assertAbortSignalCompatible(signal) {
 async function awaitAbortable(operation, signal) {
   if (!signal) return operation;
   if (signal.aborted) {
-    try { operation?.cancel?.(); } catch { /* cancellation reason is authoritative */ }
+    try { operation?.cancel?.(); } catch { recordFallback('analyze:catch_L98'); }
     throw abortError(signal);
   }
   let settled = false;
@@ -104,11 +105,11 @@ async function awaitAbortable(operation, signal) {
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
-      try { signal.removeEventListener('abort', onAbort); } catch { /* settlement outcome is authoritative (#5402) */ }
+      try { signal.removeEventListener('abort', onAbort); } catch { recordFallback('analyze:catch_L107'); }
       fn(value);
     };
     onAbort = () => {
-      try { operation?.cancel?.(); } catch { /* cancellation reason is authoritative */ }
+      try { operation?.cancel?.(); } catch { recordFallback('analyze:catch_L111'); }
       finish(reject, abortError(signal));
     };
     signal.addEventListener('abort', onAbort, { once: true });
@@ -692,7 +693,7 @@ function waitShared(map, key, entry, signal, onProgress) {
         entry.progressListeners?.delete(onProgress);
       }
       if (subscription && onAbort) {
-        try { subscription.removeEventListener.call(subscription.signal, 'abort', onAbort); } catch { /* accounting is authoritative */ }
+        try { subscription.removeEventListener.call(subscription.signal, 'abort', onAbort); } catch { recordFallback('analyze:catch_L695'); }
       }
       entry.waiters = Math.max(0, entry.waiters - 1);
       abortSharedWithoutWaiters(map, key, entry);
@@ -750,7 +751,7 @@ function bumpAddrEpoch(va) {
 function cancelShared(map, reason) {
   for (const entry of map.values()) {
     void Promise.resolve(entry.promise).catch(() => {});
-    try { entry.controller.abort(reason); } catch { /* best effort */ }
+    try { entry.controller.abort(reason); } catch { recordFallback('analyze:catch_L753'); }
   }
   map.clear();
 }
@@ -760,7 +761,7 @@ function cancelSharedForAddr(map, targetVa, reason) {
     if (entry.fnAddr !== targetVa) continue;
     map.delete(k);
     void Promise.resolve(entry.promise).catch(() => {});
-    try { entry.controller.abort(reason); } catch { /* best effort */ }
+    try { entry.controller.abort(reason); } catch { recordFallback('analyze:catch_L763'); }
   }
 }
 

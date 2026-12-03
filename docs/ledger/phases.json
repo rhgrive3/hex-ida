@@ -12,6 +12,12 @@
           "workflow": "cpp-native-tests.yml",
           "run_id": 47065211251,
           "conclusion": "success"
+        },
+        {
+          "sha": "32ce513d8cbc2cbd927a9b047c92b577be7d7819",
+          "workflow": "pr-fast-gate.yml",
+          "run_id": 47073143950,
+          "conclusion": "success"
         }
       ]
     },
@@ -20,23 +26,37 @@
       "requires": [
         "WO2-A"
       ],
-      "status": "in_progress",
-      "evidence": []
+      "status": "done",
+      "evidence": [
+        {
+          "sha": "b948040e51e80c2f2de6a0b4b505a66cd136bca5",
+          "workflow": "pr-fast-gate.yml",
+          "run_id": 47074530430,
+          "conclusion": "success"
+        }
+      ]
     },
     {
       "id": "WO2-C",
       "requires": [
         "WO2-B"
       ],
-      "status": "pending",
-      "evidence": []
+      "status": "done",
+      "evidence": [
+        {
+          "sha": "bf83abf429d1ef0262400bfe6299c8d8334636eb",
+          "workflow": "pr-fast-gate.yml",
+          "run_id": 47076311043,
+          "conclusion": "success"
+        }
+      ]
     },
     {
       "id": "WO2-D",
       "requires": [
         "WO2-C"
       ],
-      "status": "pending",
+      "status": "in_progress",
       "evidence": []
     },
     {

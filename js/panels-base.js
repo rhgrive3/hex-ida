@@ -9,6 +9,7 @@
  *
  * どれも store を読んで app を呼び返すだけで、worker や Capstone には触らない。
  */
+import { recordFallback } from './core/wasm-telemetry.js';
 import { regionContainingAddress } from './binary/region-lookup.js';
 import {
   Sheet, el, button, list, groupRow, kvRow, tapRow, toast, copyText, alertDialog, menu,
@@ -309,7 +310,7 @@ function renderFunctionSummary(app, sheet, res, name, region) {
     });
     const role = roleFromReport(report, { apis: model.facts.apis });
     if (role) body.append(roleSection(app, role, sheet, region));
-  } catch { /* 名指しに失敗しても、下の説明は出す */ }
+  } catch { recordFallback('panels-base:catch_L312'); }
 
   /* 1. 日本語 — 命令を一切見せずに「何をしているか」 */
   body.append(storySection(app, model, name, sheet));
@@ -1016,7 +1017,7 @@ function renderDetail(app, sheet, root, d, row, region) {
                 const pri = priorityOf(r);
                 if (pri > bestPri) { best = r; bestPri = pri; }
               }
-            } catch { /* ignore */ }
+            } catch { recordFallback('panels-base:catch_L1019'); }
           }
         }
         if (best) {
@@ -1257,7 +1258,7 @@ function wordValue(hex) {
 function instructionJumpTarget(d) {
   if (!d) return null;
   if (d.target != null) {
-    try { return BigInt(d.target); } catch { /* ignore */ }
+    try { return BigInt(d.target); } catch { recordFallback('panels-base:catch_L1260'); }
   }
   const mn = String(d.mnemonic || '').trim().toLowerCase();
   const ops = String(d.operands || '').trim();
@@ -1613,10 +1614,10 @@ async function prepare(app, box) {
   if (box) box.say(pick('クラスと、その中の値の名前を読んでいます…', 'Reading classes and their fields…'));
   try {
     await (app.ensureObjcIndex?.() ?? app.ensureObjc?.(app.store?.get?.('sliceIndex')));
-  } catch { /* ObjC metadata is optional */ }
+  } catch { recordFallback('panels-base:catch_L1616'); }
   try {
     await app.ensureSwift?.();
-  } catch { /* Swift metadata is optional */ }
+  } catch { recordFallback('panels-base:catch_L1619'); }
   const strings = await app.ensureStrings((p) => {
     if (box) { box.set(p); box.say(pick('アプリの中の言葉を集めています…', 'Collecting text…')); }
   });

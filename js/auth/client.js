@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { ANONYMOUS_IDENTITY, safeIdentity } from './capabilities.js';
 import { createAuthTransport } from './transport.js';
 const STORAGE_KEY = 'hex.auth.userscript.session.v1';
@@ -21,7 +22,7 @@ export function createSessionClient({ apiOrigin, privilegedManifest, manager = n
     const next = safeIdentity(value);
     if (identity.authenticated && (!next.authenticated || next.discordId !== identity.discordId || next.role !== identity.role || (identity.admin && !next.admin))) epoch++;
     identity = next;
-    for (const listener of listeners) { try { listener(identity); } catch {} }
+    for (const listener of listeners) { try { listener(identity); } catch { recordFallback('client:catch_L24'); } }
     return identity;
   };
   const invalidate = () => { epoch++; return emit(ANONYMOUS_IDENTITY); };
@@ -134,7 +135,7 @@ export function createSessionClient({ apiOrigin, privilegedManifest, manager = n
       const result = await request('/api/auth/userscript/complete', { method: 'POST', body: { transactionId, pollSecret, completionProof }, signal });
       if (typeof result?.token !== 'string' || !SECRET.test(result.token)) throw new Error('Invalid HEX session.');
       if (closed || signal?.aborted || current !== epoch) {
-        try { await mutation('/auth/logout', {}, { tokenOverride: result.token }); } catch {}
+        try { await mutation('/auth/logout', {}, { tokenOverride: result.token }); } catch { recordFallback('client:catch_L137'); }
         throw new Error('Login was cancelled.');
       }
       const token = result.token;
@@ -155,14 +156,14 @@ export function createSessionClient({ apiOrigin, privilegedManifest, manager = n
             if (storageGeneration === persistence.generation) storageGeneration = null;
             invalidate();
           }
-          try { await privateStorageCleanup(manager, persistence.generation, () => manager.deleteValue(STORAGE_KEY)); } catch {}
+          try { await privateStorageCleanup(manager, persistence.generation, () => manager.deleteValue(STORAGE_KEY)); } catch { recordFallback('client:catch_L158'); }
         }
         throw new Error('Unable to save the private HEX session.');
       }
       if (closed || signal?.aborted || pairingEpoch !== epoch) {
         // Cancellation during asynchronous GM storage must not survive reload,
         // unless a newer lifecycle generation already owns the same storage.
-        try { await mutation('/auth/logout', {}, { tokenOverride: token }); } catch {}
+        try { await mutation('/auth/logout', {}, { tokenOverride: token }); } catch { recordFallback('client:catch_L165'); }
         try { await privateStorageCleanup(manager, persistence.generation, () => manager.deleteValue(STORAGE_KEY)); }
         finally {
           if (bearer === token) {

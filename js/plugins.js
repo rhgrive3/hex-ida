@@ -7,6 +7,7 @@
  * the startup module graph and load only when a plugin is actually installed
  * or run, so the startup boundary below is dynamic-import only.
  */
+import { recordFallback } from './core/wasm-telemetry.js';
 import { stableDigest } from './core/identity/index.js';
 
 const STORE_KEY = 'hex.plugins';
@@ -154,14 +155,14 @@ async function boundedResponseText(res, maxBytes = MAX_PLUGIN_SOURCE_BYTES) {
       if (done) break;
       total += value?.byteLength || 0;
       if (total > maxBytes) {
-        try { await reader.cancel('plugin source exceeds limit'); } catch {}
+        try { await reader.cancel('plugin source exceeds limit'); } catch { recordFallback('plugins:catch_L157'); }
         throw new Error('PLUGIN_TOO_LARGE');
       }
       text += decoder.decode(value, { stream: true });
     }
     text += decoder.decode();
   } finally {
-    try { reader.releaseLock?.(); } catch {}
+    try { reader.releaseLock?.(); } catch { recordFallback('plugins:catch_L164'); }
   }
   if (sourceBytes(text) > maxBytes) throw new Error('PLUGIN_TOO_LARGE');
   return text;
@@ -266,7 +267,7 @@ export class PluginHost {
           if (this._clearGeneration !== loadGeneration) return;
         } catch { continue; }
       }
-    } catch { /* corrupted plugin storage is isolated */ }
+    } catch { recordFallback('plugins:catch_L269'); }
   }
 
   save() {
@@ -432,12 +433,12 @@ export class PluginHost {
       if (finalUrl) {
         const finalChecked = validatePluginUrl(finalUrl);
         if (!finalChecked.ok) {
-          try { await res.body?.cancel?.(); } catch {}
+          try { await res.body?.cancel?.(); } catch { recordFallback('plugins:catch_L435'); }
           return { error: 'リダイレクト先の URL は https:// のみ使用できます。' };
         }
       }
       if (!res.ok) {
-        try { await res.body?.cancel?.(); } catch {}
+        try { await res.body?.cancel?.(); } catch { recordFallback('plugins:catch_L440'); }
         return { error: '取り寄せられませんでした（' + res.status + '）。' };
       }
       return { ok: true, source: await boundedResponseText(res), origin: finalUrl || checked.href, needsConfirmation: true };

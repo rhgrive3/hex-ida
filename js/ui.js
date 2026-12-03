@@ -4,6 +4,7 @@
  * so file names and disassembly text can never be interpreted as markup.
  */
 
+import { recordFallback } from './core/wasm-telemetry.js';
 import { t } from './i18n.js';
 import { uiRoot } from './ui-root.js';
 
@@ -110,7 +111,7 @@ export class Sheet {
     requestAnimationFrame(() => {
       if (!this.root.isConnected || openSheet !== this) return;
       const first = this.root.querySelector('input:not([disabled]), textarea:not([disabled])');
-      try { (first || this.root).focus({ preventScroll: true }); } catch { /* best effort */ }
+      try { (first || this.root).focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L113'); }
     });
   }
 
@@ -219,7 +220,7 @@ export class Sheet {
     this.updateHistoryChrome();
     requestAnimationFrame(() => {
       if (openSheet === this) {
-        try { this.root.focus({ preventScroll: true }); } catch { /* best effort */ }
+        try { this.root.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L222'); }
       }
     });
   }
@@ -235,7 +236,7 @@ export class Sheet {
     if (!openSheet && !parkedSheet && !overlays().querySelector('.sheet')) {
       uiRoot()?.classList.remove('sheet-open');
       if (this.returnFocus && this.returnFocus.isConnected && typeof this.returnFocus.focus === 'function') {
-        try { this.returnFocus.focus({ preventScroll: true }); } catch { /* best effort */ }
+        try { this.returnFocus.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L238'); }
       }
     }
   }
@@ -572,7 +573,7 @@ export function closeMenu() {
   entry.m.remove();
   entry.backdrop.remove();
   if (entry.returnFocus && entry.returnFocus.isConnected && typeof entry.returnFocus.focus === 'function') {
-    try { entry.returnFocus.focus({ preventScroll: true }); } catch { /* best effort */ }
+    try { entry.returnFocus.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L575'); }
   }
   return true;
 }
@@ -600,7 +601,7 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
     document.removeEventListener('keydown', key, true);
     backdrop.remove(); d.remove();
     if (returnFocus && returnFocus.isConnected && typeof returnFocus.focus === 'function') {
-      try { returnFocus.focus({ preventScroll: true }); } catch { /* best effort */ }
+      try { returnFocus.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L603'); }
     }
     return true;
   };
@@ -763,13 +764,13 @@ function legacyCopy(text) {
       try {
         selection.removeAllRanges();
         for (const range of ranges) selection.addRange(range);
-      } catch { /* selection restoration is best effort */ }
+      } catch { recordFallback('ui:catch_L766'); }
     }
     if (active && active !== document.body && typeof active.focus === 'function') {
-      try { active.focus({ preventScroll: true }); } catch { /* best effort */ }
+      try { active.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L769'); }
     }
     if (typeof window.scrollTo === 'function') {
-      try { window.scrollTo(scrollX, scrollY); } catch { /* best effort */ }
+      try { window.scrollTo(scrollX, scrollY); } catch { recordFallback('ui:catch_L772'); }
     }
   }
 }

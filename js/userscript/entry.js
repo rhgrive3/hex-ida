@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { PROTECTED_HOST } from '../../.runtime-build/embedded-assets.js';
 import { setUiRoot } from '../ui-root.js';
 import { installChatGPTWebBridge } from './chatgpt-bridge.js';
@@ -117,7 +118,7 @@ async function startSandbox(options) {
   // The protected Hex panel already owns its own visibility controls. The
   // full-screen host's extra floating emergency close button obscures ChatGPT
   // on iPad and is not needed for normal operation.
-  try { document.getElementById('hex-userscript-emergency-close')?.remove(); } catch {}
+  try { document.getElementById('hex-userscript-emergency-close')?.remove(); } catch { recordFallback('entry:catch_L120'); }
 
   installSessionCleanup(() => {
     bootstrapHost?.close();
@@ -145,15 +146,15 @@ async function startLegacy({ bridge, parentAuth, apiOrigin }) {
       workerClient: parentAuth.extension?.runtime,
     });
   } catch (error) {
-    try { host.remove(); } catch {}
-    try { launcher.remove(); } catch {}
-    try { document.getElementById('hex-userscript-style')?.remove(); } catch {}
+    try { host.remove(); } catch { recordFallback('entry:catch_L148'); }
+    try { launcher.remove(); } catch { recordFallback('entry:catch_L149'); }
+    try { document.getElementById('hex-userscript-style')?.remove(); } catch { recordFallback('entry:catch_L150'); }
     throw error;
   }
   installSessionCleanup(() => {
-    try { host.remove(); } catch {}
-    try { launcher.remove(); } catch {}
-    try { document.getElementById('hex-userscript-style')?.remove(); } catch {}
+    try { host.remove(); } catch { recordFallback('entry:catch_L154'); }
+    try { launcher.remove(); } catch { recordFallback('entry:catch_L155'); }
+    try { document.getElementById('hex-userscript-style')?.remove(); } catch { recordFallback('entry:catch_L156'); }
     authContext.close(); parentAuth.close();
   });
   try {
@@ -164,7 +165,7 @@ async function startLegacy({ bridge, parentAuth, apiOrigin }) {
     await revealLegacyWhenReady(host, launcher, bridge);
     return Object.freeze({ host, launcher, bridge });
   } catch (error) {
-    try { authContext.close(); } catch {}
+    try { authContext.close(); } catch { recordFallback('entry:catch_L167'); }
     showLegacyFailure(launcher, error);
     throw error;
   }
@@ -248,10 +249,10 @@ function cleanupPreviousSession() {
   try {
     const cleanup = globalThis[SESSION_CLEANUP_KEY];
     if (typeof cleanup === 'function') cleanup();
-  } catch {}
+  } catch { recordFallback('entry:catch_L251'); }
   try { delete globalThis[SESSION_CLEANUP_KEY]; } catch { globalThis[SESSION_CLEANUP_KEY] = null; }
   for (const id of ['hex-userscript-iframe-host', 'hex-userscript-iframe', 'hex-userscript-launcher', 'hex-userscript-emergency-close', 'hex-userscript-host', 'hex-dev-worker-frames']) {
-    try { document.getElementById(id)?.remove(); } catch {}
+    try { document.getElementById(id)?.remove(); } catch { recordFallback('entry:catch_L254'); }
   }
 }
 

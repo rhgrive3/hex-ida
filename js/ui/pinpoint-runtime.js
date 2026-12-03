@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../analyze.js';
 import { CHUNK_ROWS } from '../backend.js';
 
@@ -66,7 +67,7 @@ function bindCancellation(request, signals) {
   const cancel = () => {
     if (settled || cancelled) return;
     cancelled = true;
-    try { request.cancel?.(); } catch { /* cancellation remains best-effort */ }
+    try { request.cancel?.(); } catch { recordFallback('pinpoint-runtime:catch_L69'); }
   };
   for (const signal of signals.filter(Boolean)) {
     if (signal.aborted) {
@@ -185,7 +186,7 @@ export function createPinpointWorkerClient({
       if (!activeEntry && queue.length === 0 && worker) {
         const w = worker;
         worker = null;
-        try { w.terminate(); } catch { /* best-effort idle termination */ }
+        try { w.terminate(); } catch { recordFallback('pinpoint-runtime:catch_L188'); }
       }
     }, idleTimeoutMs);
     if (typeof idleTimer?.unref === 'function') idleTimer.unref();
@@ -200,7 +201,7 @@ export function createPinpointWorkerClient({
     const current = activeEntry;
     activeEntry = null;
     if (activeWorker) {
-      try { activeWorker.terminate(); } catch { /* best-effort hard termination */ }
+      try { activeWorker.terminate(); } catch { recordFallback('pinpoint-runtime:catch_L203'); }
     }
     if (current) {
       current.cleanup();
@@ -404,7 +405,7 @@ async function collectWorkerRows(app, owner, startRow, endRow, signal) {
     const bound = bindCancellation(request, [signal]);
     if (!signal) return bound;
     if (signal.aborted) {
-      try { bound?.cancel?.(); } catch { /* cancellation remains best-effort */ }
+      try { bound?.cancel?.(); } catch { recordFallback('pinpoint-runtime:catch_L407'); }
       return Promise.reject(abortError(signal));
     }
     return new Promise((resolve, reject) => {
@@ -455,7 +456,7 @@ async function collectWorkerRows(app, owner, startRow, endRow, signal) {
         const matches = opStr.match(/0x[0-9a-fA-F]+/g);
         if (!matches) continue;
         for (const hex of matches) {
-          try { recordSymbol(BigInt(hex)); } catch { /* ignore malformed hex */ }
+          try { recordSymbol(BigInt(hex)); } catch { recordFallback('pinpoint-runtime:catch_L458'); }
         }
       }
     }

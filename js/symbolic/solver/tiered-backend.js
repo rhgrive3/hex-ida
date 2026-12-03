@@ -1,4 +1,5 @@
 /** Exact QF_BV router with captured provider contracts and overlap agreement. */
+import { recordFallback } from '../../core/wasm-telemetry.js';
 import { stableDigest } from '../../core/identity/index.js';
 import { SORT_KIND } from '../expr/kinds.js';
 import { validateVerificationQuery } from '../verify/query.js';
@@ -306,7 +307,7 @@ function makeChildAbortController() {
         try {
           if (typeof listener === 'function') listener.call(signal);
           else if (typeof listener?.handleEvent === 'function') listener.handleEvent.call(listener);
-        } catch { /* listener errors are isolated */ }
+        } catch { recordFallback('tiered-backend:catch_L309'); }
       }
       listeners.clear();
     },
@@ -376,7 +377,7 @@ class TieredSolverSession extends SolverSession {
       checkCancelledFn(queryIsCancelled)
     );
     const childController = makeChildAbortController();
-    const onParentAbort = () => { try { childController.abort(); } catch { /* best effort */ } };
+    const onParentAbort = () => { try { childController.abort(); } catch { recordFallback('tiered-backend:catch_L379'); } };
     const detachListeners = [];
     const seenSignals = new Set();
     for (const parentSig of [signal, sessionSignal]) {
@@ -386,7 +387,7 @@ class TieredSolverSession extends SolverSession {
       else if (typeof parentSig.addEventListener === 'function') {
         parentSig.addEventListener('abort', onParentAbort, { once: true });
         detachListeners.push(() => {
-          try { parentSig.removeEventListener('abort', onParentAbort); } catch { /* best effort */ }
+          try { parentSig.removeEventListener('abort', onParentAbort); } catch { recordFallback('tiered-backend:catch_L389'); }
         });
       }
     }
@@ -474,7 +475,7 @@ class TieredSolverSession extends SolverSession {
           });
         } catch (error) {
           attempts.push({ backend: captured.id, status: SOLVER_STATUS.PROVIDER_FAILURE, reason: error?.message || 'provider-unavailable' });
-          try { await childSession?.dispose?.(); } catch { /* provider cleanup is best effort */ }
+          try { await childSession?.dispose?.(); } catch { recordFallback('tiered-backend:catch_L477'); }
           if (isCancelledNow()) {
             onParentAbort();
             return resultFor(this.backend, querySnapshot.queryHash, SOLVER_STATUS.CANCELLED,
@@ -482,7 +483,7 @@ class TieredSolverSession extends SolverSession {
           }
           continue;
         }
-        try { await childSession.dispose?.(); } catch { /* completed provider cleanup is best effort */ }
+        try { await childSession.dispose?.(); } catch { recordFallback('tiered-backend:catch_L485'); }
         if (isCancelledNow()) {
           onParentAbort();
           return resultFor(this.backend, querySnapshot.queryHash, SOLVER_STATUS.CANCELLED,

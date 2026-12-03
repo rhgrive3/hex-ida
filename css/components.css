@@ -1405,8 +1405,10 @@
 }
 .product-ui-ready .ui-route-host:has(> .ui-screen[data-screen="function"]) { padding-top: var(--ui-space-2); }
 @media (max-width: 899px) {
-  .product-ui-ready .ui-route-host:has(> .ui-screen[data-screen="function"]) { padding-top: 2px; }
-  .product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-head { padding-block: 2px; gap: 4px; }
+  .product-ui-ready .ui-route-host:has(> .ui-screen[data-screen="function"]) { padding-top: 0; }
+  .product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-head { padding-block: 0; gap: 2px; margin-bottom: 0; }
+  .product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-tabs { padding-block: 0; margin-block: 0; }
+  .product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-content { margin-top: 0; }
 }
 /* Toolbar, find bar, prelude fold bar and code read as one block (no grid gap between them). */
 .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child + .ui-pseudocode-find,

@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import {
   CHATGPT_PARENT_ORIGINS,
   EMBED_PROTOCOL,
@@ -185,7 +186,7 @@ export function createChatGPTSandboxHost(options = {}) {
       setStatus(status, '', true);
       iframe.style.visibility = 'visible';
       if (wantedVisible) show(); else hide();
-      try { onReady(Object.freeze({ generation: currentGeneration, nonce, sandboxToken: token, childBootstrap })); } catch {}
+      try { onReady(Object.freeze({ generation: currentGeneration, nonce, sandboxToken: token, childBootstrap })); } catch { recordFallback('chatgpt-sandbox-host:catch_L188'); }
     } catch (error) {
       if (!isCurrent(currentGeneration) || isAbortError(error)) return;
       fail(currentGeneration, stageFor(error), error);
@@ -201,7 +202,7 @@ export function createChatGPTSandboxHost(options = {}) {
     launcher.hidden = true;
     close.hidden = false;
     if (state === 'ready' || state === 'hidden') state = 'visible';
-    try { iframe?.contentWindow?.focus?.(); } catch {}
+    try { iframe?.contentWindow?.focus?.(); } catch { recordFallback('chatgpt-sandbox-host:catch_L204'); }
   }
 
   function hide() {
@@ -236,20 +237,20 @@ export function createChatGPTSandboxHost(options = {}) {
     state = 'destroyed';
     cleanupGeneration();
     new Uint8Array(protectedRuntimeSource).fill(0);
-    try { iframe?.remove(); } catch {}
+    try { iframe?.remove(); } catch { recordFallback('chatgpt-sandbox-host:catch_L239'); }
     iframe = null;
-    try { wrapper.remove(); } catch {}
-    try { launcher.remove(); } catch {}
-    try { close.remove(); } catch {}
+    try { wrapper.remove(); } catch { recordFallback('chatgpt-sandbox-host:catch_L241'); }
+    try { launcher.remove(); } catch { recordFallback('chatgpt-sandbox-host:catch_L242'); }
+    try { close.remove(); } catch { recordFallback('chatgpt-sandbox-host:catch_L243'); }
     restoreFocus(previousActive, documentRef);
   }
 
   function cleanupGeneration() {
-    try { generationAbort?.abort('superseded'); } catch {}
+    try { generationAbort?.abort('superseded'); } catch { recordFallback('chatgpt-sandbox-host:catch_L248'); }
     generationAbort = null;
-    try { sandboxMonitor?.close?.(); } catch {}
+    try { sandboxMonitor?.close?.(); } catch { recordFallback('chatgpt-sandbox-host:catch_L250'); }
     sandboxMonitor = null;
-    try { if (typeof portCleanup === 'function') portCleanup(); } catch {}
+    try { if (typeof portCleanup === 'function') portCleanup(); } catch { recordFallback('chatgpt-sandbox-host:catch_L252'); }
     portCleanup = null;
     closePort(port);
     port = null;
@@ -419,10 +420,10 @@ function stageFor(error) { return String(error?.stage || error?.code || 'sandbox
 function stageError(stage, message) { const error = new Error(String(message || 'failed')); error.stage = stage; return error; }
 function abortError(reason) { const error = new Error(typeof reason === 'string' && reason ? reason : 'Hex sandbox startup was aborted.'); error.name = 'AbortError'; return error; }
 function isAbortError(error) { return error?.name === 'AbortError'; }
-function closePort(value) { try { value?.close?.(); } catch {} }
+function closePort(value) { try { value?.close?.(); } catch { recordFallback('chatgpt-sandbox-host:catch_L422'); } }
 function escapeAttribute(value) { return String(value).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'); }
 function safeActiveElement(documentRef) { try { return documentRef.activeElement || null; } catch { return null; } }
-function restoreFocus(element, documentRef) { try { if (element && documentRef?.contains?.(element) && typeof element.focus === 'function') element.focus(); } catch {} }
+function restoreFocus(element, documentRef) { try { if (element && documentRef?.contains?.(element) && typeof element.focus === 'function') element.focus(); } catch { recordFallback('chatgpt-sandbox-host:catch_L425'); } }
 
 function ensureWrapper(documentRef) {
   let wrapper = documentRef.getElementById?.(HOST_ID);
