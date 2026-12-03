@@ -168,6 +168,8 @@ npm run test:cpp-native -- --filter "ir_call_effects|arm64_ir_ssa"
 **完了条件**: 既存の型テストの入力ベクタを SSA 版でも通す（同じ型が出る）。TIL 既知関数（`printf`、`memcpy`、`objc_msgSend`、`CFStringCreateWithCString` など各分類 1 つ以上）の呼び出しで、引数の型と数が SSA 版で出る。根拠が無い値は `UNKNOWN`（G9）。
 
 ### W3. IR v2 経路をつなぐ
+> 実装用の作業書（W3a〜W3d、W4a〜c、W5b、D8 ほか。W1/W2 で分かった落とし穴入り）は `docs/HEX_P5W_WORK_ORDERS.md`。食い違ったら作業書が優先。
+
 **対象**: 新規 `cpp/src/decompiler/ir/ir_decompile.{hpp,cpp}`、`ir_c_backend.{hpp,cpp}`、新規 `cpp/tests/test_ir_decompile_e2e_native.cpp`、`engine_runtime.cpp`（親）。
 
 **仕様**
