@@ -239,3 +239,29 @@ test('isGarbledBinaryString rejects UTF-16LE binary-as-text gibberish without af
   assert.ok(matchText(moneyGoal, '\ue001コイン\ue002'));
   assert.ok(matchText(moneyGoal, '\ue001 魔法石 획득'));
 });
+
+test('transitive caller BFS attenuation keeps direct string-ref seed above unverified zero-string 1-hop caller', async () => {
+  const goal = parseGoal('customtoken');
+  const directFn = 0x4000n;
+  const callerFn = 0x5000n;
+  const program = {
+    callersOf(addr) {
+      return BigInt(addr) === directFn ? [{ addr: callerFn, site: 0x5010n, count: 1, edgeKind: 'direct' }] : [];
+    },
+    indirectCallersOf() { return []; },
+    functionRange(addr) {
+      const a = BigInt(addr);
+      return { start: a, end: a + 0x100n };
+    },
+  };
+  const symbols = { nameAt: () => null, functionCount: 100 };
+  const ranked = [{
+    addr: directFn,
+    name: null,
+    score: 5,
+    reasons: [{ code: 'string-ref', points: 5, detail: 'customtoken' }],
+    strings: [{ addr: 0x9000n, text: 'customtoken', score: 0.51, users: 1 }],
+  }];
+  const res = await pinpointFunction({ goal, ranked, program, symbols, functionCount: 100, limit: 5 });
+  assert.equal(res.candidates[0]?.addr, directFn, 'direct string-ref seed must outrank unverified zero-string 1-hop caller');
+});
