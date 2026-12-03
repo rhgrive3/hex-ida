@@ -95,6 +95,50 @@ export function shouldEnforceGeneratedOutput(context = {}) {
   return generatedOutputMode(context) === GENERATED_OUTPUT_MODE.ENFORCE;
 }
 
+
+export const ALL_GENERATED_ARTIFACT_PATHS = Object.freeze([
+  'wasm/hex_engine.wasm',
+  'js/core/hex-engine-wasm.js',
+  'userscript/hex.user.template.js',
+  'userscript/release-version.json',
+  'MANIFEST.json',
+]);
+
+export function isGeneratedArtifactPath(filePath) {
+  const norm = normalizeRepoPath(filePath);
+  return ALL_GENERATED_ARTIFACT_PATHS.includes(norm) || norm.startsWith('docs/generated/');
+}
+
+export function validateGeneratedOutputPr({ changedFiles = [], labels = [] } = {}) {
+  const normFiles = [...new Set((changedFiles || []).map(normalizeRepoPath).filter(Boolean))];
+  const labelSet = new Set((labels || []).map((l) => String(l).trim().toLowerCase()));
+  const generatedTouched = normFiles.filter(isGeneratedArtifactPath);
+  const sourceTouched = normFiles.filter((f) => !isGeneratedArtifactPath(f));
+  const errors = [];
+
+  if (generatedTouched.length === 0) {
+    return { ok: true, generatedTouched, sourceTouched, errors };
+  }
+
+  const isTrain = labelSet.has('generated-train');
+  const isR0Exception = labelSet.has('wo1-r0-restore');
+
+  if (!isTrain && !isR0Exception) {
+    errors.push(`Generated artifacts modified without "generated-train" label: ${generatedTouched.join(', ')}`);
+  }
+  if (isTrain && sourceTouched.length > 0) {
+    errors.push(`"generated-train" PR must not mix source edits with generated artifacts: ${sourceTouched.slice(0, 10).join(', ')}`);
+  }
+  if (generatedTouched.includes('wasm/hex_engine.wasm')) {
+    for (const coupled of ['js/core/hex-engine-wasm.js', 'userscript/hex.user.template.js', 'userscript/release-version.json']) {
+      if (!generatedTouched.includes(coupled)) {
+        errors.push(`wasm/hex_engine.wasm changed without coupled generated artifact: ${coupled}`);
+      }
+    }
+  }
+  return { ok: errors.length === 0, generatedTouched, sourceTouched, errors };
+}
+
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   const mode = generatedOutputMode({

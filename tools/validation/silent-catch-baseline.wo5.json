@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "owner": "WO5",
+  "total": 178,
+  "fileCount": 25,
+  "files": {
+    "js/analysis/apple/unified-metadata-normalizer.js": 1,
+    "js/analysis/binary-identity-digest.js": 2,
+    "js/analysis/crypto-entropy.js": 1,
+    "js/app.js": 57,
+    "js/backend.js": 21,
+    "js/binary/elf-aarch64-mapping.js": 5,
+    "js/binary/elf-mapping.js": 1,
+    "js/binary/elf-prefetch.js": 4,
+    "js/binary/elf-unwind.js": 1,
+    "js/binary/macho-core.js": 3,
+    "js/binary/macho-source-cache.js": 2,
+    "js/binary/reader.js": 2,
+    "js/binary/source-loaders.js": 1,
+    "js/cache/analysis-cache.js": 4,
+    "js/cache/analysis-resume.js": 5,
+    "js/cache/artifact-orchestration.js": 3,
+    "js/cache/delta-session.js": 18,
+    "js/cache/hexdb/hexdb-client.js": 1,
+    "js/cache/hexdb/hexdb-converger.js": 3,
+    "js/cache/hexdb/hexdb-idb.js": 3,
+    "js/cache/hexdb/hexdb-opfs.js": 4,
+    "js/cache/hexdb/hexdb-worker.js": 2,
+    "js/cache/hexdb/session-persistence.js": 11,
+    "js/names.js": 19,
+    "js/scan-pool.js": 4
+  }
+}

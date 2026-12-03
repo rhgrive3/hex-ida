@@ -33,6 +33,8 @@
 
 ## 3. Size Budget Ledger (G2: raw <= 4 MiB, gzip <= 1.5 MiB, Phase 6 net <= 0 vs Baseline)
 
+> Note (WO-2 §4.5): Node gzip-9 byte counts vary by `±0.5%` across zlib versions.
+
 | Phase / Milestone | PR | Exact `main` SHA | Raw Bytes | Raw Delta vs Base | Gzip-9 Bytes (Node) | Gzip Delta vs Base | Exports | Imports | Status |
 |---|---|---|---:|---:|---:|---:|---:|---:|---|
 | Baseline (`main`) | — | `6ec81099643677c43ae72ad165f31fc5a8a2095e` | 2,787,853 | 0 | 956,072 | 0 | 292 (1 mem + 291 fn) | 0 | BASELINE |
@@ -106,8 +108,8 @@
 | P5 | A | [#9894](https://github.com/rhgrive3/hex-ida/pull/9894) | COMPLETED | `2231e9df5463e2f8e24703b0e2bd66642ff3f351` | PASS | AST structurer, C printer, expression naming / ObjC-Swift, IR C backend |
 | P4 | A | [#9896](https://github.com/rhgrive3/hex-ida/pull/9896) | COMPLETED | `6c62486f9b176d9bcb0139eaf441724b77f799da` | PASS | TIL internal C++ API, IR `TypeEnv` / `TypePropagation`, deterministic budget gates |
 | P8b/9bc | A/C | [#9897](https://github.com/rhgrive3/hex-ida/pull/9897) | COMPLETED | `6ab8cfd13755b3b786493d0c6fbf2d4a7c77a3af` | PASS | C++ `PageBroker`, `HexEngineCtx`, mutable-globals ratchet (136), ESM web bundle & WASM loader tests |
-| P6a | A | [#9900](https://github.com/rhgrive3/hex-ida/pull/9900) | COMPLETED | `358d96b4137140e95e4bc6be2c8e4d3b338e2617` | PASS (13 pass, 2 skipped) | ARM64 IR primary cutover, 45/45 Tier 13 & 45/45 shadow parity (`g8_byte_identical=true`) |
-| P6b | A | [#9903](https://github.com/rhgrive3/hex-ida/pull/9903) | COMPLETED | `6cc54d85957f8ee9cd7aaf7ba51b272984a007ef` | PASS (13 pass, 2 skipped) | Retired `kPasses[0..11]`, ARM64 T0, `arm64_general_emit.cpp`; WASM `-346,820 B` raw / `-79,385 B` gzip (`net <= 0`), mutable globals 136 → 131 |
+| P6a | A | [#9900](https://github.com/rhgrive3/hex-ida/pull/9900) | COMPLETED | `358d96b4137140e95e4bc6be2c8e4d3b338e2617` | UNVERIFIED-HISTORICAL (see `docs/work-orders/state/main-red-3b97ecdcb.md` & `docs/ledger/phases.json`) | ARM64 IR primary cutover, 45/45 Tier 13 & 45/45 shadow parity (`g8_byte_identical=true`) |
+| P6b | A | [#9903](https://github.com/rhgrive3/hex-ida/pull/9903) | COMPLETED | `6cc54d85957f8ee9cd7aaf7ba51b272984a007ef` | UNVERIFIED-HISTORICAL (see `docs/work-orders/state/main-red-3b97ecdcb.md` & `docs/ledger/phases.json`) | Retired `kPasses[0..11]`, ARM64 T0, `arm64_general_emit.cpp`; WASM `-346,820 B` raw / `-79,385 B` gzip (`net <= 0`), mutable globals 136 → 131 |
 
 ## 8. Final Full Regression Evidence (`main @ 6cc54d85957f8ee9cd7aaf7ba51b272984a007ef`)
 

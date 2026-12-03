@@ -1,0 +1,15 @@
+{
+  "owner": "COMMON",
+  "tests": [
+    {
+      "path": "tests/module-boundaries.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/legacy-evidence-writers.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    }
+  ]
+}

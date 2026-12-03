@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "owner": "WO3",
+  "total": 20,
+  "fileCount": 7,
+  "files": {
+    "js/analysis/cxx/class-field-aggregator.js": 3,
+    "js/analysis/cxx/object-evidence.js": 2,
+    "js/analysis/cxx/project.js": 2,
+    "js/analysis/semantic-namer.js": 2,
+    "js/analysis/virtual-tree.js": 2,
+    "js/pinpoint.js": 7,
+    "js/pinpoint/location-function.js": 2
+  }
+}

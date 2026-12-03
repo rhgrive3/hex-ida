@@ -1,0 +1,13 @@
+{
+  "owner": "WO-4",
+  "tests": [
+    {
+      "path": "tests/ai-ui-core-integration.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    }
+  ]
+}

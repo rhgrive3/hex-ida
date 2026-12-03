@@ -1,0 +1,20 @@
+{
+  "owner": "WO-2",
+  "tests": [
+    {
+      "path": "tests/dev-agent/sync-generated-userscript.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9355-sync-reset-tree-safety.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/validation/wo2-gates.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    }
+  ]
+}

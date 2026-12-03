@@ -1,0 +1,13 @@
+{
+  "owner": "WO-3",
+  "tests": [
+    {
+      "path": "tests/accuracy.mjs",
+      "runner": "node-script",
+      "lane": "nightly",
+      "needs": [
+        "fixtures:large"
+      ]
+    }
+  ]
+}
