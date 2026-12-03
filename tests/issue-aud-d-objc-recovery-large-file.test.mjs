@@ -242,3 +242,114 @@ for (const [label, mutate] of [
     assert.equal((await app.ensureProgram()).completeness.complete, true);
   });
 }
+
+function makeProgressFixture() {
+  const state = { file: {}, sliceIndex: 0 };
+  const regions = [
+    { id: 'text', section: '__text', vmAddr: 0x1000n, size: 0x100n, exec: true },
+    { id: 'str', section: '__cstring', vmAddr: 0x2000n, size: 0x100n, cstrings: true, exec: false },
+  ];
+  const app = {
+    store: { get: k => k === 'regions' ? regions : k === 'architecture' ? 'arm64' : state[k] },
+    backend: { file: state.file, gen: 1 },
+    symbols: new SymbolIndex({ funcs: BigUint64Array.of(0x1000n), regions, functionStartsComplete: true }),
+    patches: { version: 0, size: 0 },
+    ensureFunctions: async () => {},
+  };
+  app.backend.scanProgram = async () => ({
+    regionId: 'text', vmAddr: 0x1000n, words: 64, kindsCovered: 64, kinds: new Uint8Array(64),
+  });
+  app.backend.strings = async () => ({
+    complete: true, scannedBytes: 256, results: [{ addr: 0x2000n, text: 'current' }],
+  });
+  installSharedAppArtifacts(app);
+  return { app, state };
+}
+for (const producer of ['program', 'strings']) {
+  for (const [label, mutate] of [
+    ['file', (app, state) => { app.backend.file = state.file = {}; }],
+    ['slice', (_app, state) => { state.sliceIndex++; }],
+    ['patch', app => { app.patches.version++; }],
+    ['epoch', app => { app.backend.gen++; }],
+  ]) {
+    test(`WO-5: ${producer} suppresses retired ${label} progress before and after replacement`, async () => {
+      const { app, state } = makeProgressFixture();
+      const method = producer === 'program' ? 'ensureProgram' : 'ensureStrings';
+      const operation = producer === 'program' ? 'scanProgram' : 'strings';
+      const original = app.backend[operation];
+      let emit, started, release;
+      const entered = new Promise(r => { started = r; });
+      const gate = new Promise(r => { release = r; });
+      let calls = 0;
+      app.backend[operation] = async (arg, progress) => {
+        if (++calls === 1) { emit = progress; started(); await gate; }
+        return original(arg);
+      };
+      const oldProgress = [], newProgress = [];
+      const old = app[method]({ onProgress: p => oldProgress.push(p) });
+      const rejected = assert.rejects(old, e => e.stale === true || e.name === 'AbortError');
+      await entered;
+      emit({ done: 1, all: 4 });
+      assert.equal(oldProgress.length, 1, 'live progress must still be delivered');
+      mutate(app, state);
+      emit({ done: 2, all: 4 });
+      assert.equal(oldProgress.length, 1, 'switch alone retires progress, even before replacement request');
+      const next = await app[method]({ onProgress: p => newProgress.push(p) });
+      emit({ done: 3, all: 4 });
+      release();
+      await rejected;
+      assert.equal(oldProgress.length, 1);
+      assert.equal(newProgress.length, 0);
+      assert.strictEqual(await app[method](), next);
+      assert.equal(calls, 2);
+    });
+  }
+}
+test('WO-5: discovery callbacks stop at discovery boundary and scan callbacks stop on symbol refinement', async () => {
+  const { app } = makeProgressFixture();
+  let discoveryProgress, scanProgress, start, releaseDiscovery, releaseScan, enteredScan;
+  const discoveryStarted = new Promise(r => { start = r; });
+  const scanStarted = new Promise(r => { enteredScan = r; });
+  const discoveryGate = new Promise(r => { releaseDiscovery = r; });
+  const scanGate = new Promise(r => { releaseScan = r; });
+  app.ensureFunctions = async (_region, opts) => {
+    discoveryProgress = opts.onProgress; start(); await discoveryGate;
+  };
+  const scan = app.backend.scanProgram;
+  app.backend.scanProgram = async (arg, progress) => {
+    scanProgress = progress; enteredScan(); await scanGate; return scan(arg);
+  };
+  const events = [];
+  const pending = app.ensureProgram({ onProgress: p => events.push(p) });
+  const rejected = assert.rejects(pending, e => e.stale === true);
+  await discoveryStarted;
+  discoveryProgress({ done: 1, all: 2 });
+  releaseDiscovery();
+  await scanStarted;
+  discoveryProgress({ done: 2, all: 2 });
+  scanProgress({ done: 1, all: 2 });
+  assert.equal(events.length, 2);
+  app.symbols.gen++;
+  scanProgress({ done: 2, all: 2 });
+  releaseScan();
+  await rejected;
+  assert.equal(events.length, 2);
+});
+test('WO-5: progress observer switching source prevents delivery to later observers', async () => {
+  const { app, state } = makeProgressFixture();
+  let emit, start, release;
+  const entered = new Promise(r => { start = r; });
+  const gate = new Promise(r => { release = r; });
+  const scan = app.backend.scanProgram;
+  app.backend.scanProgram = async (arg, progress) => { emit = progress; start(); await gate; return scan(arg); };
+  const first = app.ensureProgram({ onProgress: () => { state.file = {}; } });
+  const firstRejected = assert.rejects(first, e => e.stale === true);
+  await entered;
+  let observed = 0;
+  const second = app.ensureProgram({ onProgress: () => { observed++; } });
+  const secondRejected = assert.rejects(second, e => e.stale === true);
+  emit({ done: 1, all: 2 });
+  release();
+  await Promise.all([firstRejected, secondRejected]);
+  assert.equal(observed, 0);
+});
