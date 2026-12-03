@@ -44,6 +44,19 @@ import { composePinpointFields } from './pinpoint-fields.js';
 import { vendorsOf, vendorOf, vendorConflicts } from './vendors.js';
 import { evidenceFor as shapeEvidenceFor, byGoal as shapesByGoal } from './shapes.js';
 import { describePurpose, changeAt } from './purpose.js';
+import { collectCxxRttiGoalSeeds } from './analysis/cxx/rtti-goal-seeder.js';
+
+const STRINGS_BY_FN_CACHE = new WeakMap();
+function getCachedStringsByFunction(program, strings) {
+  if (!program || typeof program.collectStringsByFunction !== 'function' || !Array.isArray(strings) || strings.length === 0) {
+    return null;
+  }
+  const hit = STRINGS_BY_FN_CACHE.get(program);
+  if (hit && hit.stringsRef === strings && hit.stringsLen === strings.length) return hit.map;
+  const map = program.collectStringsByFunction(strings);
+  STRINGS_BY_FN_CACHE.set(program, { stringsRef: strings, stringsLen: strings.length, map });
+  return map;
+}
 
 /* 目的 → 地図の部品。クラスの担当が目的と合っているかを見るために使う。 */
 const GOAL_TO_CATEGORY = {
@@ -1265,8 +1278,31 @@ export async function pinpointFunction(opts) {
   const progress = o.onProgress || (() => {});
   const cancelled = o.isCancelled || (() => false);
 
-  const shapeSeeds = goal ? collectShapeSeedFunctions(o, goal) : new Map();
-  if (!goal || (!ranked.length && !shapeSeeds.size)) {
+  if (!goal) {
+    return { goal, kind: 'function', verdict: VERDICT.NONE, top: null, candidates: [], checked: 0 };
+  }
+  const shapeSeeds = collectShapeSeedFunctions(o, goal);
+  const cxxRtti = o.cxxRtti || o.wasmAnalysis?.cxxRtti || null;
+  if (!ranked.length && !shapeSeeds.size && !cxxRtti?.classes?.length) {
+    return { goal, kind: 'function', verdict: VERDICT.NONE, top: null, candidates: [], checked: 0 };
+  }
+  const stringsByFunc = o.stringsByFunc instanceof Map
+    ? o.stringsByFunc
+    : getCachedStringsByFunction(o.program, o.strings);
+  const rttiSeeds = cxxRtti
+    ? collectCxxRttiGoalSeeds(goal, {
+      cxxRtti,
+      wasmAnalysis: o.wasmAnalysis,
+      program: o.program,
+      matchText,
+      vendorOf,
+      vendorConflicts,
+      stringsByFunc,
+      maxSeeds: 24,
+      maxPerClass: 3,
+    })
+    : [];
+  if (!ranked.length && !shapeSeeds.size && !rttiSeeds.length) {
     return { goal, kind: 'function', verdict: VERDICT.NONE, top: null, candidates: [], checked: 0 };
   }
 
@@ -1308,6 +1344,40 @@ export async function pinpointFunction(opts) {
       const name = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(seed.addr) || null) : null;
       const cand = buildFunctionCandidate({ addr: seed.addr, name, reasons: [], strings: [] }, goal, o);
       cand.evidence.push(evItem);
+      candidates.push(cand);
+      candByKey.set(key, cand);
+    }
+  }
+
+  // Attach C++ RTTI class/vtable seeds with monotonic strength scaling so relative
+  // IR specificity + structural complexity differentiation survives fuse().
+  const normalizeRttiStrength = (raw) => {
+    const s = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0.2;
+    return Math.max(0.12, Math.min(0.98, s / (s + 0.85)));
+  };
+  for (const seed of rttiSeeds) {
+    const key = seed.addr.toString();
+    const evOwner = evidence('fn-owner-class', normalizeRttiStrength(seed.rankScore), {
+      className: seed.className,
+      slotIndex: seed.slotIndex,
+      via: seed.via,
+    });
+    const existing = candByKey.get(key);
+    if (existing) {
+      const idx = existing.evidence.findIndex((e) => e.code === 'fn-owner-class' && e.detail?.via === 'cxx-rtti');
+      if (idx >= 0) existing.evidence[idx] = evOwner;
+      else if (!existing.evidence.some((e) => e.code === 'fn-owner-class' && e.detail?.className === seed.className)) {
+        existing.evidence.push(evOwner);
+      }
+    } else {
+      const name = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(seed.addr) || null) : null;
+      const fnStrs = stringsByFunc ? (stringsByFunc.get(seed.addr) || []).map((text) => ({ text })) : [];
+      const cand = buildFunctionCandidate({ addr: seed.addr, name, reasons: [], strings: fnStrs }, goal, o);
+      const idx = cand.evidence.findIndex((e) => e.code === 'fn-owner-class' && e.detail?.via === 'cxx-rtti');
+      if (idx >= 0) cand.evidence[idx] = evOwner;
+      else if (!cand.evidence.some((e) => e.code === 'fn-owner-class' && e.detail?.className === seed.className)) {
+        cand.evidence.push(evOwner);
+      }
       candidates.push(cand);
       candByKey.set(key, cand);
     }
@@ -2402,7 +2472,7 @@ export async function pinpoint(opts) {
   }
 
   let fn = null;
-  if (!cancelled() && ((o.ranked && o.ranked.length) || (o.shapes && o.shapes.size) || o.shapesByGoal)) {
+  if (!cancelled() && ((o.ranked && o.ranked.length) || (o.shapes && o.shapes.size) || o.shapesByGoal || Boolean(o.cxxRtti?.classes?.length || o.wasmAnalysis?.cxxRtti?.classes?.length))) {
     fn = await pinpointFunction(Object.assign({}, o, {
       // Offset-only function verification cannot establish a C++ owner.
       field: field.top && field.top.source !== 'cxx' ? {

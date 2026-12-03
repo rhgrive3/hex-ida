@@ -1,0 +1,467 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "decompiler/ir/ir_c_backend.hpp"
+
+using namespace hex::decompiler::ir;
+
+namespace {
+
+static uint32_t g_checks = 0u;
+
+#define CHECK(cond)                                                              \
+  do {                                                                           \
+    ++g_checks;                                                                  \
+    if (!(cond)) {                                                               \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);     \
+      std::exit(1);                                                              \
+    }                                                                            \
+  } while (0)
+
+struct MiniIrBuilder {
+  IrInst insts[128];
+  uint32_t count = 0u;
+  uint32_t cur_block = 0u;
+
+  MiniIrBuilder() { std::memset(insts, 0, sizeof(insts)); }
+
+  uint32_t add(IrOp op,
+               uint8_t width,
+               uint32_t s0 = kNoVal,
+               uint32_t s1 = kNoVal,
+               uint32_t s2 = kNoVal,
+               uint64_t imm = 0ULL,
+               uint64_t pc = 0ULL) {
+    const uint32_t idx = count++;
+    IrInst& ins = insts[idx];
+    std::memset(&ins, 0, sizeof(IrInst));
+    ins.op = op;
+    ins.width = width;
+    ins.block = cur_block;
+    ins.slot = kNoVal;
+    ins.src0 = s0;
+    ins.src1 = s1;
+    ins.src2 = s2;
+    ins.mem_token = kNoVal;
+    ins.imm = imm;
+    ins.pc = pc;
+    ins.var_idx = -1;
+    return idx;
+  }
+
+  uint32_t param(uint32_t slot, uint8_t width, uint64_t pc = 0ULL) {
+    const uint32_t idx = add(OP_PARAM, width, kNoVal, kNoVal, kNoVal, 0ULL, pc);
+    insts[idx].slot = slot;
+    return idx;
+  }
+
+  uint32_t konst(uint64_t val, uint8_t width, uint64_t pc = 0ULL) {
+    return add(OP_CONST, width, kNoVal, kNoVal, kNoVal, val, pc);
+  }
+};
+
+struct FullPipelineFixture {
+  MiniIrBuilder b;
+  BlockTerm terms[4];
+  uint64_t block_addrs[4];
+  uint32_t inst_count = 0u;
+  hex::decompiler::UserDecompileContext uctx{};
+  TilAddrSymbol syms[1];
+  TilSymbolTable til{};
+  ObjcSelectorEntry sels[1];
+  ObjcSelectorTable sel_tbl{};
+
+  void init() {
+    std::memset(terms, 0, sizeof(terms));
+    std::memset(block_addrs, 0, sizeof(block_addrs));
+    for (uint32_t i = 0u; i < 4u; ++i) {
+      terms[i].val = kNoVal;
+      terms[i].succ_true = -1;
+      terms[i].succ_false = -1;
+    }
+
+    // Block 0 (0x1000): params, MBA, magic div / 3, array load, NZCV compare -> if (b1) else (b2)
+    b.cur_block = 0u;
+    block_addrs[0] = 0x1000ULL;
+    const uint32_t p0 = b.param(reg_slot_gp(0u), 64u, 0x1000ULL);  // ctx / self_obj
+    const uint32_t p1 = b.param(reg_slot_gp(1u), 32u, 0x1000ULL);  // idx
+    const uint32_t p2 = b.param(reg_slot_gp(2u), 64u, 0x1000ULL);  // arr
+
+    // Linear MBA: (p0 ^ p2) + ((p0 & p2) << 1) -> p0 + p2
+    const uint32_t xr = b.add(OP_XOR, 64u, p0, p2, kNoVal, 0ULL, 0x1004ULL);
+    const uint32_t an = b.add(OP_AND, 64u, p0, p2, kNoVal, 0ULL, 0x1008ULL);
+    const uint32_t c1 = b.konst(1ULL, 64u, 0x100CULL);
+    const uint32_t sh = b.add(OP_SHL, 64u, an, c1, kNoVal, 0ULL, 0x100CULL);
+    const uint32_t mba_sum = b.add(OP_ADD, 64u, xr, sh, kNoVal, 0ULL, 0x1010ULL);
+
+    // Magic unsigned division by 3: ((uint64_t)p1 * 0xAAAAAAABULL) >> 33
+    const uint32_t p1z = b.add(OP_ZEXT, 64u, p1, kNoVal, kNoVal, 0ULL, 0x1014ULL);
+    const uint32_t m3 = b.konst(0xAAAAAAABULL, 64u, 0x1018ULL);
+    const uint32_t mul3 = b.add(OP_MUL, 64u, p1z, m3, kNoVal, 0ULL, 0x101CULL);
+    const uint32_t sh33 = b.konst(33ULL, 64u, 0x1020ULL);
+    const uint32_t q3 = b.add(OP_LSR, 64u, mul3, sh33, kNoVal, 0ULL, 0x1020ULL);
+
+    // Array load: arr[idx] (4-byte elements)
+    const uint32_t idx64 = b.add(OP_SEXT, 64u, p1, kNoVal, kNoVal, 0ULL, 0x1024ULL);
+    const uint32_t c2 = b.konst(2ULL, 64u, 0x1028ULL);
+    const uint32_t off = b.add(OP_SHL, 64u, idx64, c2, kNoVal, 0ULL, 0x1028ULL);
+    const uint32_t elem_addr = b.add(OP_ADD, 64u, p2, off, kNoVal, 0ULL, 0x102CULL);
+    const uint32_t elem_val = b.add(OP_MEM_LOAD, 32u, elem_addr, kNoVal, kNoVal, 0ULL, 0x1030ULL);
+    b.insts[elem_val].mem_bytes = 4u;
+
+    // Compare q3 < p1 (signed LT: ARM64 cond 0xB)
+    const uint32_t fl = b.add(OP_FLAG_SUB, 32u, q3, p1, kNoVal, 0ULL, 0x1034ULL);
+    terms[0].op = TERM_COND_FLAG;
+    terms[0].width = 32u;
+    terms[0].cond = 0xBu;  // SLT
+    terms[0].val = fl;
+    terms[0].succ_true = 1;
+    terms[0].succ_false = 2;
+    terms[0].pc = 0x1038ULL;
+
+    // Block 1 (0x1040): ObjC message send [self_obj updateWith:arr] & struct field store self_obj->score = elem_val
+    b.cur_block = 1u;
+    block_addrs[1] = 0x1040ULL;
+    const uint32_t sel_g = b.add(OP_ADDR_GLOBAL, 64u, kNoVal, kNoVal, kNoVal, 0x50001000ULL, 0x1040ULL);
+    (void)b.add(OP_CALL, 64u, p0, sel_g, p2, 0x50002000ULL, 0x1044ULL);
+    const uint32_t off16 = b.konst(16ULL, 64u, 0x1048ULL);
+    const uint32_t fld_addr = b.add(OP_ADD, 64u, p0, off16, kNoVal, 0ULL, 0x1048ULL);
+    const uint32_t st = b.add(OP_MEM_STORE, 32u, fld_addr, elem_val, kNoVal, 0ULL, 0x104CULL);
+    b.insts[st].mem_bytes = 4u;
+    terms[1].op = TERM_BR;
+    terms[1].succ_true = 3;
+    terms[1].pc = 0x1050ULL;
+
+    // Block 2 (0x1060): else branch writes mba_sum to self_obj->total (offset 24)
+    b.cur_block = 2u;
+    block_addrs[2] = 0x1060ULL;
+    const uint32_t off24 = b.konst(24ULL, 64u, 0x1060ULL);
+    const uint32_t fld2_addr = b.add(OP_ADD, 64u, p0, off24, kNoVal, 0ULL, 0x1060ULL);
+    const uint32_t st2 = b.add(OP_MEM_STORE, 64u, fld2_addr, mba_sum, kNoVal, 0ULL, 0x1064ULL);
+    b.insts[st2].mem_bytes = 8u;
+    terms[2].op = TERM_BR;
+    terms[2].succ_true = 3;
+    terms[2].pc = 0x1068ULL;
+
+    // Block 3 (0x1070): merge & return q3
+    b.cur_block = 3u;
+    block_addrs[3] = 0x1070ULL;
+    terms[3].op = TERM_RET;
+    terms[3].val = q3;
+    terms[3].pc = 0x1070ULL;
+
+    inst_count = b.count;
+
+    uctx.reset();
+    uctx.set_func("process_entity", 14u, "int64_t", 7u);
+    uctx.add_var_rename("a1", 2u, "self_obj", 8u);
+    uctx.add_var_rename("a2", 2u, "idx", 3u);
+    uctx.add_var_rename("a3", 2u, "arr", 3u);
+    uctx.bind_var_struct("self_obj", 8u, "Entity", 6u);
+    uctx.add_struct_field("Entity", 6u, 16u, "score", 5u, "uint32_t", 8u, 4u);
+    uctx.add_struct_field("Entity", 6u, 24u, "total", 5u, "uint64_t", 8u, 8u);
+
+    syms[0] = {0x50002000ULL, "_objc_msgSend", 13u};
+    til = {syms, 1u, nullptr, 0u, nullptr, 0u};
+    sels[0] = {0x50001000ULL, "updateWith:", 11u};
+    sel_tbl = {sels, 1u};
+  }
+};
+
+static void test_end_to_end_single_arena_pipeline() {
+  FullPipelineFixture fx;
+  fx.init();
+
+  static uint8_t arena_buf[512 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  IrCBackendInput in{};
+  in.insts = fx.b.insts;
+  in.io_inst_count = &fx.inst_count;
+  in.inst_cap = 128u;
+  in.block_terms = fx.terms;
+  in.block_count = 4u;
+  in.entry_block = 0u;
+  in.block_addrs = fx.block_addrs;
+  in.user_ctx = &fx.uctx;
+  in.til_syms = &fx.til;
+  in.sel_table = &fx.sel_tbl;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.func_addr = 0x1000ULL;
+  cfg.objc_c_syntax = false;
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok);
+  CHECK(!res.arena_oom);
+  CHECK(res.arena_bytes_used > 0u);
+  CHECK(res.arena_bytes_used <= sizeof(arena_buf));
+
+  // Verify all Phase 5 sub-stages contributed.
+  CHECK(res.simplify_stats.mba_simplifications >= 1u);
+  CHECK(res.simplify_stats.magic_div_recoveries == 1u);
+  CHECK(res.simplify_stats.ptr_array_matches >= 1u);
+  CHECK(res.simplify_stats.ptr_field_matches >= 2u);
+  CHECK(res.simplify_stats.nzcv_folds == 1u);
+  CHECK(res.lowered_objc_swift_count == 1u);
+  CHECK(res.structurer.ok);
+  CHECK(!res.structurer.degraded_to_goto);
+  CHECK(res.structurer.num_if == 1u);
+
+  // Verify C output text contains expected lowered constructs.
+  CHECK(res.printed.ok);
+  CHECK(res.printed.text != nullptr);
+  CHECK(res.printed.text_len > 0u);
+  CHECK(std::strstr(res.printed.text, "int64_t process_entity(") != nullptr);
+  CHECK(std::strstr(res.printed.text, "self_obj") != nullptr);
+  CHECK(std::strstr(res.printed.text, "if (") != nullptr);
+  CHECK(std::strstr(res.printed.text, "else") != nullptr);
+  CHECK(std::strstr(res.printed.text, "[self_obj updateWith:arr]") != nullptr);
+  CHECK(std::strstr(res.printed.text, "self_obj->score") != nullptr);
+  CHECK(std::strstr(res.printed.text, "self_obj->total") != nullptr);
+  CHECK(std::strstr(res.printed.text, "arr[idx]") != nullptr);
+  CHECK(std::strstr(res.printed.text, "/ 3") != nullptr);
+  CHECK(std::strstr(res.printed.text, "return ") != nullptr);
+
+  // Verify linemap integrity & coverage.
+  CHECK(res.printed.linemap != nullptr);
+  CHECK(res.printed.linemap_count > 0u);
+  bool saw_entry = false;
+  bool saw_objc_call = false;
+  bool saw_ret = false;
+  for (uint32_t i = 0u; i < res.printed.linemap_count; ++i) {
+    const HexLineMapEntry& lm = res.printed.linemap[i];
+    CHECK(lm.line_no >= 1u && lm.line_no <= res.printed.line_count);
+    if (lm.addr == 0x1000ULL) saw_entry = true;
+    if (lm.addr == 0x1044ULL) saw_objc_call = true;
+    if (lm.addr == 0x1070ULL) saw_ret = true;
+  }
+  CHECK(saw_entry);
+  CHECK(saw_objc_call);
+  CHECK(saw_ret);
+}
+
+static void test_two_run_byte_determinism() {
+  FullPipelineFixture fx1;
+  FullPipelineFixture fx2;
+  fx1.init();
+  fx2.init();
+
+  static uint8_t buf1[512 * 1024];
+  static uint8_t buf2[512 * 1024];
+  hex::Arena arena1;
+  arena1.init_fixed(buf1, sizeof(buf1));
+  hex::Arena arena2;
+  arena2.init_fixed(buf2, sizeof(buf2));
+
+  IrCBackendInput in1{};
+  in1.insts = fx1.b.insts;
+  in1.io_inst_count = &fx1.inst_count;
+  in1.inst_cap = 128u;
+  in1.block_terms = fx1.terms;
+  in1.block_count = 4u;
+  in1.entry_block = 0u;
+  in1.block_addrs = fx1.block_addrs;
+  in1.user_ctx = &fx1.uctx;
+  in1.til_syms = &fx1.til;
+  in1.sel_table = &fx1.sel_tbl;
+
+  IrCBackendInput in2{};
+  in2.insts = fx2.b.insts;
+  in2.io_inst_count = &fx2.inst_count;
+  in2.inst_cap = 128u;
+  in2.block_terms = fx2.terms;
+  in2.block_count = 4u;
+  in2.entry_block = 0u;
+  in2.block_addrs = fx2.block_addrs;
+  in2.user_ctx = &fx2.uctx;
+  in2.til_syms = &fx2.til;
+  in2.sel_table = &fx2.sel_tbl;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.func_addr = 0x1000ULL;
+
+  const IrCBackendResult r1 = run_ir_c_backend(arena1, in1, cfg);
+  const IrCBackendResult r2 = run_ir_c_backend(arena2, in2, cfg);
+
+  CHECK(r1.ok && r2.ok);
+  CHECK(r1.arena_bytes_used == r2.arena_bytes_used);
+  CHECK(r1.printed.text_len == r2.printed.text_len);
+  CHECK(std::memcmp(r1.printed.text, r2.printed.text, r1.printed.text_len) == 0);
+  CHECK(r1.printed.line_count == r2.printed.line_count);
+  CHECK(r1.printed.linemap_count == r2.printed.linemap_count);
+  for (uint32_t i = 0u; i < r1.printed.linemap_count; ++i) {
+    CHECK(r1.printed.linemap[i].line_no == r2.printed.linemap[i].line_no);
+    CHECK(r1.printed.linemap[i].addr == r2.printed.linemap[i].addr);
+  }
+}
+
+static void test_loop_structuring_with_linemap() {
+  MiniIrBuilder b;
+  BlockTerm terms[3];
+  uint64_t addrs[3] = {0x2000ULL, 0x2010ULL, 0x2020ULL};
+  std::memset(terms, 0, sizeof(terms));
+  for (uint32_t i = 0u; i < 3u; ++i) {
+    terms[i].val = kNoVal;
+    terms[i].succ_true = -1;
+    terms[i].succ_false = -1;
+  }
+
+  // B0 (header): cmp a1, a2; if a1 < a2 -> B1 else B2
+  b.cur_block = 0u;
+  const uint32_t p0 = b.param(reg_slot_gp(0u), 32u, 0x2000ULL);
+  const uint32_t p1 = b.param(reg_slot_gp(1u), 32u, 0x2000ULL);
+  const uint32_t fl = b.add(OP_FLAG_SUB, 32u, p0, p1, kNoVal, 0ULL, 0x2004ULL);
+  terms[0].op = TERM_COND_FLAG;
+  terms[0].width = 32u;
+  terms[0].cond = 0xBu;  // SLT
+  terms[0].val = fl;
+  terms[0].succ_true = 1;
+  terms[0].succ_false = 2;
+  terms[0].pc = 0x2008ULL;
+
+  // B1 (body): call step(a1), back-edge to B0
+  b.cur_block = 1u;
+  (void)b.add(OP_CALL, 32u, p0, kNoVal, kNoVal, 0x9000ULL, 0x2010ULL);
+  terms[1].op = TERM_BR;
+  terms[1].succ_true = 0;
+  terms[1].pc = 0x2014ULL;
+
+  // B2 (exit): return a1
+  b.cur_block = 2u;
+  terms[2].op = TERM_RET;
+  terms[2].val = p0;
+  terms[2].pc = 0x2020ULL;
+
+  uint32_t ic = b.count;
+  const TilAddrSymbol syms[] = {{0x9000ULL, "step_fn", 7u}};
+  const TilSymbolTable til{syms, 1u, nullptr, 0u, nullptr, 0u};
+
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  IrCBackendInput in{};
+  in.insts = b.insts;
+  in.io_inst_count = &ic;
+  in.inst_cap = 128u;
+  in.block_terms = terms;
+  in.block_count = 3u;
+  in.entry_block = 0u;
+  in.block_addrs = addrs;
+  in.til_syms = &til;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.default_func_name = "loop_test";
+  cfg.naming.default_func_name_len = 9u;
+  cfg.naming.func_addr = 0x2000ULL;
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok);
+  CHECK(res.structurer.num_while >= 1u);
+  CHECK(std::strstr(res.printed.text, "while (") != nullptr);
+  CHECK(std::strstr(res.printed.text, "step_fn(") != nullptr);
+  CHECK(res.printed.linemap_count >= 3u);
+}
+
+static void test_swift_abi_and_objc_c_syntax() {
+  MiniIrBuilder b;
+  BlockTerm terms[1];
+  uint64_t addrs[1] = {0x3000ULL};
+  std::memset(terms, 0, sizeof(terms));
+  terms[0].val = kNoVal;
+  terms[0].succ_true = -1;
+  terms[0].succ_false = -1;
+
+  b.cur_block = 0u;
+  const uint32_t x20 = b.add(OP_CALLEE_SAVED, 64u, kNoVal, kNoVal, kNoVal, 0ULL, 0x3000ULL);
+  b.insts[x20].slot = reg_slot_gp(20u);  // swift_self
+  const uint32_t x0 = b.param(reg_slot_gp(0u), 64u, 0x3000ULL);
+
+  // _swift_retain(x20)
+  (void)b.add(OP_CALL, 64u, x20, kNoVal, kNoVal, 0x70001000ULL, 0x3004ULL);
+  // _objc_msgSend(x20, "poke:", x0)
+  const uint32_t sel_g = b.add(OP_ADDR_GLOBAL, 64u, kNoVal, kNoVal, kNoVal, 0x70002000ULL, 0x3008ULL);
+  const uint32_t rv = b.add(OP_CALL, 64u, x20, sel_g, x0, 0x70003000ULL, 0x300CULL);
+
+  terms[0].op = TERM_RET;
+  terms[0].val = rv;
+  terms[0].pc = 0x3010ULL;
+
+  uint32_t ic = b.count;
+  const TilAddrSymbol syms[] = {
+      {0x70001000ULL, "_swift_retain", 13u},
+      {0x70003000ULL, "_objc_msgSend", 13u},
+  };
+  const TilSymbolTable til{syms, 2u, nullptr, 0u, nullptr, 0u};
+  const ObjcSelectorEntry sels[] = {{0x70002000ULL, "poke:", 5u}};
+  const ObjcSelectorTable sel_tbl{sels, 1u};
+
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  IrCBackendInput in{};
+  in.insts = b.insts;
+  in.io_inst_count = &ic;
+  in.inst_cap = 128u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+  in.block_addrs = addrs;
+  in.til_syms = &til;
+  in.sel_table = &sel_tbl;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.default_func_name = "_$s4Test3fooyyF";
+  cfg.naming.default_func_name_len = 15u;
+  cfg.naming.func_addr = 0x3000ULL;
+  cfg.objc_c_syntax = true;
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok);
+  CHECK(res.swift_abi.is_swift_abi);
+  CHECK(res.swift_abi.uses_swift_self);
+  CHECK(res.swift_abi.swift_retain_count == 1u);
+  CHECK(res.swift_abi.objc_msgsend_count == 1u);
+  CHECK(std::strstr(res.printed.text, "swift_self") != nullptr);
+  CHECK(std::strstr(res.printed.text, "objc_msgSend(") != nullptr);
+  CHECK(std::strstr(res.printed.text, "\"poke:\"") != nullptr);
+}
+
+static void test_arena_oom_fails_safely() {
+  FullPipelineFixture fx;
+  fx.init();
+
+  uint8_t tiny_buf[256];
+  hex::Arena tiny_arena;
+  tiny_arena.init_fixed(tiny_buf, sizeof(tiny_buf));
+
+  IrCBackendInput in{};
+  in.insts = fx.b.insts;
+  in.io_inst_count = &fx.inst_count;
+  in.inst_cap = 128u;
+  in.block_terms = fx.terms;
+  in.block_count = 4u;
+  in.entry_block = 0u;
+  in.block_addrs = fx.block_addrs;
+
+  const IrCBackendResult res = run_ir_c_backend(tiny_arena, in, {});
+  CHECK(!res.ok);
+  CHECK(res.arena_oom);
+}
+
+}  // namespace
+
+int main() {
+  test_end_to_end_single_arena_pipeline();
+  test_two_run_byte_determinism();
+  test_loop_structuring_with_linemap();
+  test_swift_abi_and_objc_c_syntax();
+  test_arena_oom_fails_safely();
+
+  std::printf("[PASS] test_ir_c_backend_native (%u checks)\n", g_checks);
+  return 0;
+}

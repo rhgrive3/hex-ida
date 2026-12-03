@@ -32,7 +32,7 @@ import { foldShapes } from './shapes.js';
 import { normalizeSchemaRecoveryLimit, recoverSchemas } from './schema.js';
 import { annotateSchemaResult, dependencyCompleteness, schemaDependencyGeneration, schemaResultSatisfies } from './analysis/schema-recovery-contract.js';
 import { NoteStore, noteKeyFromBinaryId, findLegacyV3NoteKey, legacyV2NoteKeyFor, legacyNoteKeyForSlice, EMPTY_NOTES } from './names.js';
-import { PatchSet } from './patch.js';
+import { PatchSet, patchedInstructionDisplay } from './patch.js';
 import { uiRoot } from './ui-root.js';
 import { PluginHost } from './plugins.js';
 import { showTools, prettyName } from './tools.js';
@@ -415,12 +415,20 @@ export class App {
       onTopChange: (row, addr) => this.onTopChange(row, addr),
       onSelect: (row) => this.onSelectRow(row),
       onLongPress: (row, x, y) => instructionMenu(this, row, x, y),
+      onEditRow: (row) => {
+        // ダブルクリック: 待っている「この 1 行の意味」は出さずに、行の上で書き換える
+        clearTimeout(this._detailTimer);
+        this._detailTimer = 0;
+        closeAllSheets();
+        import('./ui/inline-patch-entry.js').then((m) => m.inlinePatchRow(this, row)).catch(() => {});
+      },
       onRangeChange: () => this.updateSelectionBar(),
       onJumpTarget: (addr) => this.goToAddress(addr, { announce: true, label: this.symbols?.nameAt?.(addr) || null }),
       onVariableBoundaryNotice: ({ status }) => toast(pick(`前の命令境界を確定できませんでした（${status}）`, `Could not determine previous instruction boundary (${status})`)),
     });
     this.viewer.setBookmarks?.(this.bookmarks);
     this.viewer.setCommentProvider?.((addr) => this.notes?.comment?.(addr) || null);
+    this.viewer.setPatchProvider?.((addr) => patchedInstructionDisplay(this.patches, addr));
     this.viewer.attachScrubber(this.dom.scrubber, this.dom.thumb);
     this.workspace = new ProductWorkspace(this);
     this.workspace.setIdb?.(this.notesIdb);
@@ -1070,6 +1078,12 @@ export class App {
 
   onSelectRow(row) {
     this.store.set({ selectedRow: row });
+    clearTimeout(this._detailTimer);
+    // マウスのときは少しだけ待つ。ダブルクリック（その場で書き換え）なら説明画面は出さない。
+    if (this.viewer?.lastPointerType === 'mouse') {
+      this._detailTimer = setTimeout(() => { this._detailTimer = 0; showDetail(this, row); }, 260);
+      return;
+    }
     showDetail(this, row);
   }
 
@@ -2871,6 +2885,7 @@ export class App {
       const orig = patches[method].bind(patches);
       patches[method] = (...args) => {
         const result = orig(...args);
+        if (this.patches === patches) this.viewer?.invalidate?.();
         if (!this._applyingDelta && this.patches === patches) {
           this.store.set({ patches: this.patches.size });
           this.scheduleDeltaSave();
@@ -2881,6 +2896,8 @@ export class App {
     wrap('add');
     wrap('remove');
     wrap('clear');
+    if (typeof patches.setEnabled === 'function') wrap('setEnabled');
+    if (typeof patches.addDisabled === 'function') wrap('addDisabled');
     return patches;
   }
 
@@ -2927,7 +2944,10 @@ export class App {
     const currentRegion = this.store.get('currentRegion') || null;
     const currentAddress = this.store.get('currentAddress') ?? null;
     const currentFn = currentAddress != null ? (this.symbols?.functionAt?.(currentAddress)?.start ?? null) : null;
-    const patches = (this.patches?.list?.() || []).map((entry) => ({
+    const patchRows = typeof this.patches?.listAll === 'function'
+      ? this.patches.listAll()
+      : (this.patches?.list?.() || []);
+    const patches = patchRows.map((entry) => ({
       offset: entry.offset,
       before: Array.from(entry.before || [], (b) => Number(b) & 255),
       after: Array.from(entry.after || [], (b) => Number(b) & 255),
@@ -2935,6 +2955,9 @@ export class App {
       text: entry.text ?? null,
       label: entry.label ?? null,
       reason: entry.reason ?? null,
+      ...(Array.isArray(entry.lines) ? { lines: entry.lines.map(String) } : {}),
+      ...(typeof entry.source === 'string' ? { source: entry.source } : {}),
+      ...(entry.enabled === false ? { enabled: false } : {}),
     }));
     const delta = {
       names: hasNotes ? Object.fromEntries(notes.names) : {},
@@ -3016,12 +3039,19 @@ export class App {
         for (const entry of delta.patches || []) {
           if (entry?.offset == null) continue;
           try {
-            this.patches.add(BigInt(entry.offset), entry.before || [], entry.after || [], {
+            const meta = {
               addr: entry.addr ?? null,
               text: entry.text ?? null,
               label: entry.label ?? null,
               reason: entry.reason ?? null,
-            });
+              ...(Array.isArray(entry.lines) ? { lines: entry.lines.map(String) } : {}),
+              ...(typeof entry.source === 'string' ? { source: entry.source } : {}),
+            };
+            if (entry.enabled === false && typeof this.patches.addDisabled === 'function') {
+              this.patches.addDisabled(BigInt(entry.offset), entry.before || [], entry.after || [], meta);
+            } else {
+              this.patches.add(BigInt(entry.offset), entry.before || [], entry.after || [], meta);
+            }
           } catch { /* ignore invalid/overlapping patch entries */ }
         }
         this.store.set({ patches: this.patches.list().length });

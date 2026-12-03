@@ -15,8 +15,10 @@ import { formatProjectError } from '../project/errors.js';
 import { menu, copyText, toast, closeTopSheet, closeAllSheets, closeMenu, Sheet, el, button, alertDialog } from '../ui.js';
 import {
   currentFunctionAddr, showTools, showRename, showComment, showDebugger, showGlobals, showPatches, prettyName,
+  quickPatchAt,
 } from '../tools.js';
 import { findGlobals, importList } from '../linkage.js';
+import { inlinePatchAddress } from './inline-patch-entry.js';
 import { findCxxClasses } from '../rtti.js';
 import { compileGoal } from '../goalc.js';
 import { decompile, decompiledText } from '../decompile.js';
@@ -88,7 +90,7 @@ export function getCallersForApp(app, targetAddr, maxCallers = 256) {
   };
 
   try {
-    const progCallers = app?.program?.callersOf?.(va, maxCallers);
+    const progCallers = typeof app?.program?.indirectCallersOf === 'function' ? app.program.indirectCallersOf(va, maxCallers) : app?.program?.callersOf?.(va, maxCallers);
     if (progCallers && typeof progCallers[Symbol.iterator] === 'function') {
       for (const c of progCallers) {
         addCaller(c);
@@ -4127,7 +4129,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       shell.append(origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, {})), graphLegend('call'));
 
       const listsGrid = h('div', 'ui-card-grid');
-      const callers = typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, 50) || []) : [];
+      const callers = typeof app.program.indirectCallersOf === 'function' ? (app.program.indirectCallersOf(addr, 50) || []) : (typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, 50) || []) : []);
       const fnInfo = app.symbols?.functionAt?.(addr) || null;
       const callees = typeof app.program.calleesOf === 'function'
         ? (app.program.calleesOf(fnInfo?.start ?? addr, fnInfo?.end ?? null, 50) || [])
@@ -5007,7 +5009,32 @@ function installAddressBar(app, router, addrbar) {
     onClick: () => requireFile(app, () => showSearchPanel(app)),
   });
   search.title = text('命令・バイト列・数値を検索（コード内）', 'Search instructions, bytes, or numbers in code');
-  addrbar.append(pseudo, addrXrefs, search);
+  /* パッチの入口はここ 1 か所: 「書き換え」でその行を直し、件数ボタンで一覧へ。 */
+  const patchHere = uiButton(text('書き換え', 'Patch'), {
+    cls: 'addr-patch',
+    onClick: () => requireFile(app, () => {
+      if (curAddr == null) { toast(text('対象の命令が選択されていません。', 'No instruction selected.')); return; }
+      inlinePatchAddress(app, BigInt(curAddr));
+    }),
+  });
+  patchHere.title = text('この行をその場で書き換える (A)', 'Patch this line in place (A)');
+  patchHere.setAttribute('aria-label', patchHere.title);
+  const patchList = uiButton('', {
+    cls: 'addr-patches',
+    onClick: () => requireFile(app, () => showPatches(app, curAddr != null ? BigInt(curAddr) : null)),
+  });
+  const syncPatchButtons = () => {
+    const arch = String(app.store.get('architecture') || '').toLowerCase();
+    const region = app.store.get('currentRegion');
+    patchHere.hidden = !(region?.exec && (arch === 'arm64' || arch === 'arm64e'));
+    const total = app.patches?.totalSize ?? app.patches?.size ?? 0;
+    const on = app.patches?.size ?? 0;
+    patchList.hidden = total === 0;
+    patchList.textContent = text(`パッチ ${on}${on !== total ? '/' + total : ''}`, `Patches ${on}${on !== total ? '/' + total : ''}`);
+    patchList.title = text('パッチの一覧（オン/オフ・保存・書き出し）', 'Patch list (enable/disable, save, export)');
+    patchList.setAttribute('aria-label', patchList.title);
+  };
+  addrbar.append(pseudo, addrXrefs, patchHere, patchList, search);
 
   const refreshLanguage = () => {
     const jumpLabel = text('アドレスへジャンプ', 'Jump to address');
@@ -5028,6 +5055,8 @@ function installAddressBar(app, router, addrbar) {
     search.textContent = text('バイト検索', 'Find bytes');
     search.setAttribute('aria-label', searchTitle);
     search.title = searchTitle;
+    patchHere.textContent = text('書き換え', 'Patch');
+    syncPatchButtons();
   };
 
   let frame = 0;
@@ -5063,9 +5092,11 @@ function installAddressBar(app, router, addrbar) {
   };
   const scheduleUpdate = () => { if (!frame) frame = requestAnimationFrame(update); };
   const unsubscribe = app.store.subscribe((_state, patch) => {
+    if (patch && ('patches' in patch || 'currentRegion' in patch || 'architecture' in patch || 'fileInfo' in patch)) syncPatchButtons();
     if (!patch || !('currentAddress' in patch || 'selectedRow' in patch || 'currentRegion' in patch || 'fileInfo' in patch)) return;
     scheduleUpdate();
   });
+  syncPatchButtons();
   let unsubAddrNotes = null;
   const bindAddrNotes = () => {
     if (typeof unsubAddrNotes === 'function') { unsubAddrNotes(); unsubAddrNotes = null; }
@@ -5087,6 +5118,8 @@ function installAddressBar(app, router, addrbar) {
     star.remove();
     pseudo.remove();
     addrXrefs.remove();
+    patchHere.remove();
+    patchList.remove();
     search.remove();
   };
   return { refreshLanguage, destroy };
@@ -6330,6 +6363,18 @@ export function installProductUI(app) {
         const a = activeLineAddr();
         if (a != null) showComment(app, a);
         else toast(text('対象の行または関数が見つかりません。', 'No target line or function selected.'));
+      });
+      return;
+    }
+    // Patching on the listing: A = assemble / patch editor, Shift+I = invert
+    // branch, Shift+N = nop (never branch / skip call). ⌘Z / Ctrl+Z undoes.
+    if (routeId === 'code' && ((key === 'a' && !event.shiftKey) || (event.shiftKey && (key === 'i' || key === 'n')))) {
+      event.preventDefault();
+      requireFile(app, () => {
+        const lineAddr = activeLineAddr();
+        if (lineAddr == null) { toast(text('対象の命令が見つかりません。', 'No instruction selected.')); return; }
+        if (key === 'a') inlinePatchAddress(app, BigInt(lineAddr));
+        else quickPatchAt(app, lineAddr, key === 'i' ? 'invert' : 'nop');
       });
       return;
     }

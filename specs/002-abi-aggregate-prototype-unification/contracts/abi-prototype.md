@@ -63,3 +63,14 @@ architecture heuristics, majority-vote caller/callee inference, or hidden
 fallback classifiers. A consumer that cannot represent a canonical partial or
 unknown result must preserve the uncertainty and diagnostic rather than claim
 exactness.
+
+## WASM Classifier Verification and Authority Transition
+
+WASM 分類器は JS 正規分類器（`AAPCS64_ABI` / `DARWIN_ARM64_ABI`）のコンフォーマンスベクタ
+（`tests/fixtures/abi-vectors/arm64-aapcs64.json` および `arm64-darwin.json` の全 166 件）
+とのベクタ一致（`tests/abi/arm64-abi-wasm-js-conformance.test.mjs`）で検証され、正規の切替は
+Phase 6 で行う。
+
+移行期間中は JS 正規分類器を単一の意味的正（single semantic truth）とし、WASM 分類器の出力が
+ベクタと 1 件でも乖離した場合は WASM 側の不具合として扱う。JS 正規分類器側の規則変更が必要な
+場合は、本仕様（002）のレビューおよび回帰検証手順を通じた上でベクタを再生成し、WASM 側を追従させる。

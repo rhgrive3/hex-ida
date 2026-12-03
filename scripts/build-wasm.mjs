@@ -83,6 +83,7 @@ const LEGACY_C_TARGETS = [
 // C++20 unified hex_engine.wasm sources.
 const HEX_ENGINE_CPP_SRCS = [
   'cpp/src/core/identity_engine.cpp',
+  'cpp/src/core/page_broker.cpp',
   'cpp/src/cfg/cfg_engine.cpp',
   'cpp/src/cfg/loop_engine.cpp',
   'cpp/src/binary/image_store.cpp',
@@ -91,7 +92,19 @@ const HEX_ENGINE_CPP_SRCS = [
   'cpp/src/semantics/resident_ir.cpp',
   'cpp/src/decompiler/ir_optimizer.cpp',
   'cpp/src/decompiler/c_emitter.cpp',
+  'cpp/src/abi/arm64_abi_classifier.cpp',
   'cpp/src/decompiler/ir/arm64_decode.cpp',
+  'cpp/src/decompiler/ir/ir_ssa.cpp',
+  'cpp/src/decompiler/ir/ir_shadow.cpp',
+  'cpp/src/decompiler/ir/ir_call_abi.cpp',
+  'cpp/src/decompiler/ir/ir_type_env.cpp',
+  'cpp/src/decompiler/ir/ir_types.cpp',
+  'cpp/src/decompiler/ir/ir_structurer.cpp',
+  'cpp/src/decompiler/ir/c_printer.cpp',
+  'cpp/src/decompiler/ir/ir_expr_simplify.cpp',
+  'cpp/src/decompiler/ir/ir_naming.cpp',
+  'cpp/src/decompiler/ir/ir_objc_swift.cpp',
+  'cpp/src/decompiler/ir/ir_c_backend.cpp',
   'cpp/src/decompiler/passes/arm64_ir_pipeline.cpp',
 ];
 
@@ -134,6 +147,7 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/decompiler/user_context_apply.cpp',
   'cpp/src/cfg/cff_unflatten.cpp',
   'cpp/src/decompiler/mba_simplifier.cpp',
+  'cpp/src/analysis/arm64_softfloat.cpp',
   'cpp/src/analysis/mini_arm64_emu.cpp',
   'cpp/src/analysis/deobf_eval_arm64.cpp',
 ];

@@ -872,6 +872,8 @@ export class InvestigationService {
         goal,
         fields:context.fields,
         cxxFields:context.cxxFields,
+        wasmAnalysis:context.wasmAnalysis || null,
+        cxxRtti:context.cxxRtti || context.wasmAnalysis?.cxxRtti || null,
         binaryContextPreference:true,
         shapes:context.shapes,
         program:context.program,
@@ -903,7 +905,7 @@ export class InvestigationService {
           if (beats(location, candidate)) candidate = location;
         }
         abortIfNeeded(options.signal);
-        if (undecided(candidate) && ranked.candidates.length) {
+        if (undecided(candidate) && (ranked.candidates.length || common.cxxRtti?.classes?.length)) {
           const fn = await attempt(() => pinpointFunction({ ...common, ranked:ranked.candidates }));
           if (beats(fn, candidate)) candidate = fn;
         }

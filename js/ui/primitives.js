@@ -218,6 +218,10 @@ export function focusRouteHostSoon(routeHost) {
   });
 }
 
+/**
+ * @param {string} label
+ * @param {{ cls?: string, ariaLabel?: string, pressed?: boolean|null, onClick?: (event: any) => void }} [options]
+ */
 export function uiButton(label, { cls = '', ariaLabel, pressed, onClick } = {}) {
   const node = h('button', cls, label);
   node.type = 'button';

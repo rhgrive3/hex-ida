@@ -1,0 +1,544 @@
+#include "decompiler/ir/ir_naming.hpp"
+
+namespace hex::decompiler::ir {
+
+namespace {
+
+static inline bool is_alpha(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static inline bool is_digit(char c) {
+  return c >= '0' && c <= '9';
+}
+
+static inline bool is_ident_start(char c) {
+  return is_alpha(c) || c == '_';
+}
+
+static inline bool is_ident_char(char c) {
+  return is_ident_start(c) || is_digit(c);
+}
+
+static inline uint32_t cstr_len(const char* s) {
+  if (!s) return 0u;
+  uint32_t n = 0u;
+  while (s[n] != '\0') ++n;
+  return n;
+}
+
+static inline bool str_eq(const char* a, uint32_t alen, const char* b, uint32_t blen) {
+  if (alen != blen) return false;
+  for (uint32_t i = 0u; i < alen; ++i) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
+static inline bool str_eq_c(const char* a, uint32_t alen, const char* b) {
+  const uint32_t blen = cstr_len(b);
+  return str_eq(a, alen, b, blen);
+}
+
+static inline uint32_t copy_str(char* dst, uint32_t cap, const char* src, uint32_t len) {
+  if (!dst || cap == 0u) return 0u;
+  if (!src) {
+    dst[0] = '\0';
+    return 0u;
+  }
+  const uint32_t n = (len >= cap) ? (cap - 1u) : len;
+  for (uint32_t i = 0u; i < n; ++i) dst[i] = src[i];
+  dst[n] = '\0';
+  return n;
+}
+
+static inline uint32_t format_u32_dec(char* dst, uint32_t cap, uint32_t val) {
+  if (!dst || cap == 0u) return 0u;
+  char tmp[16];
+  uint32_t n = 0u;
+  if (val == 0u) {
+    tmp[n++] = '0';
+  } else {
+    while (val > 0u && n < sizeof(tmp)) {
+      tmp[n++] = static_cast<char>('0' + (val % 10u));
+      val /= 10u;
+    }
+  }
+  uint32_t out = 0u;
+  while (n > 0u && out + 1u < cap) {
+    dst[out++] = tmp[--n];
+  }
+  dst[out] = '\0';
+  return out;
+}
+
+static inline uint32_t format_prefixed_u32(char* dst, uint32_t cap, char prefix, uint32_t num) {
+  if (!dst || cap < 2u) {
+    if (dst && cap > 0u) dst[0] = '\0';
+    return 0u;
+  }
+  dst[0] = prefix;
+  const uint32_t dlen = format_u32_dec(dst + 1u, cap - 1u, num);
+  return 1u + dlen;
+}
+
+static inline uint32_t format_addr_fallback(
+    char* dst, uint32_t cap, const char* prefix, uint64_t addr) {
+  if (!dst || cap == 0u) return 0u;
+  uint32_t pos = copy_str(dst, cap, prefix, cstr_len(prefix));
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  char tmp[16];
+  uint32_t n = 0u;
+  if (addr == 0ULL) {
+    tmp[n++] = '0';
+  } else {
+    while (addr > 0ULL && n < 16u) {
+      tmp[n++] = kHex[addr & 0xFu];
+      addr >>= 4u;
+    }
+  }
+  while (n > 0u && pos + 1u < cap) {
+    dst[pos++] = tmp[--n];
+  }
+  dst[pos] = '\0';
+  return pos;
+}
+
+static const char* kReservedKeywords[] = {
+    // C keywords
+    "auto", "break", "case", "char", "const", "continue", "default", "do",
+    "double", "else", "enum", "extern", "float", "for", "goto", "if",
+    "inline", "int", "long", "register", "restrict", "return", "short",
+    "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
+    "unsigned", "void", "volatile", "while", "_Bool", "_Complex", "_Imaginary",
+    // C++ keywords
+    "alignas", "alignof", "asm", "bool", "catch", "class", "const_cast",
+    "constexpr", "decltype", "delete", "dynamic_cast", "explicit", "export",
+    "false", "friend", "mutable", "namespace", "new", "noexcept", "nullptr",
+    "operator", "private", "protected", "public", "reinterpret_cast",
+    "static_assert", "static_cast", "template", "this", "thread_local",
+    "throw", "true", "try", "typeid", "typename", "using", "virtual",
+    "wchar_t",
+    // Common fixed-width C/IDA type identifiers
+    "int8_t", "int16_t", "int32_t", "int64_t",
+    "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+    "intptr_t", "uintptr_t", "size_t", "ssize_t", "ptrdiff_t",
+    "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64",
+};
+
+static bool is_name_used_in_scope(
+    const IrNameTable& table, const char* cand, uint32_t cand_len) {
+  if (table.func_name_len > 0u && str_eq(table.func_name, table.func_name_len, cand, cand_len)) {
+    return true;
+  }
+  for (uint32_t i = 0u; i < table.var_count; ++i) {
+    if (str_eq(table.vars[i].final_name, table.vars[i].final_name_len, cand, cand_len)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool inst_produces_local_var(const IrInst& ins) {
+  if (ins.dead || ins.inlined) return false;
+  switch (ins.op) {
+    case OP_NOP:
+    case OP_PARAM:
+    case OP_CALLEE_SAVED:
+    case OP_CONST:
+    case OP_FLAG_SUB:
+    case OP_FLAG_ADD:
+    case OP_FLAG_TST:
+    case OP_FP_CMP:
+    case OP_MEM_STORE:
+    case OP_ATOMIC_STORE:
+    case OP_TAILCALL:
+    case OP_SWITCH:
+    case OP_TRAP:
+      return false;
+    default:
+      return true;
+  }
+}
+
+static const char* lookup_til_addr_sym(const TilSymbolTable* til, uint64_t addr, uint32_t* out_len) {
+  if (!til || !til->addr_syms || til->addr_sym_count == 0u) return nullptr;
+  for (uint32_t i = 0u; i < til->addr_sym_count; ++i) {
+    const TilAddrSymbol& e = til->addr_syms[i];
+    if (e.addr == addr && e.name && e.name_len > 0u) {
+      if (out_len) *out_len = e.name_len;
+      return e.name;
+    }
+  }
+  return nullptr;
+}
+
+static const char* lookup_til_param_name(
+    const TilSymbolTable* til, uint32_t ordinal, uint32_t* out_len) {
+  if (!til || !til->param_names || til->param_name_count == 0u) return nullptr;
+  for (uint32_t i = 0u; i < til->param_name_count; ++i) {
+    const TilParamName& e = til->param_names[i];
+    if (e.param_ordinal == ordinal && e.name && e.name_len > 0u) {
+      if (out_len) *out_len = e.name_len;
+      return e.name;
+    }
+  }
+  return nullptr;
+}
+
+static const char* lookup_til_local_name(
+    const TilSymbolTable* til, uint32_t slot, uint32_t* out_len) {
+  if (!til || !til->local_names || til->local_name_count == 0u || slot == kNoVal) return nullptr;
+  for (uint32_t i = 0u; i < til->local_name_count; ++i) {
+    const TilLocalName& e = til->local_names[i];
+    if (e.slot == slot && e.name && e.name_len > 0u) {
+      if (out_len) *out_len = e.name_len;
+      return e.name;
+    }
+  }
+  return nullptr;
+}
+
+// Compute deterministic ABI ordering key for OP_PARAM instructions:
+// GP x0..x7 first, then VEC v0..v7, then Swift x20/x21/x22, then other slots/stack args.
+static uint32_t param_sort_key(const IrInst& ins) {
+  const uint32_t s = ins.slot;
+  if (s <= kSlotX0 + 7u) return s;                        // 0..7   : x0..x7
+  if (s >= kSlotV0 && s <= kSlotV0 + 7u) return 16u + (s - kSlotV0);  // 16..23 : v0..v7
+  if (s == kSlotX0 + 20u) return 32u;                     // swift_self
+  if (s == kSlotX0 + 21u) return 33u;                     // swift_error
+  if (s == kSlotX0 + 22u) return 34u;                     // swift_async
+  if (s < kNoVal) return 64u + s;
+  return 0xFFFFFF00u;
+}
+
+// Resolve a candidate identifier against reserved keywords and existing scope names,
+// appending `_1`, `_2`, ... deterministically on any conflict.
+static uint32_t resolve_unique_ident(
+    const IrNameTable& table,
+    const char* raw_cand,
+    uint32_t raw_len,
+    char* out_buf,
+    uint32_t out_cap,
+    bool* out_had_collision) {
+  if (out_had_collision) *out_had_collision = false;
+  char clean[kIrNameCap];
+  uint32_t clean_len = sanitize_identifier(raw_cand, raw_len, clean, kIrNameCap);
+  if (clean_len == 0u) {
+    clean[0] = 'v';
+    clean[1] = '\0';
+    clean_len = 1u;
+  }
+
+  if (!is_reserved_c_cpp_keyword(clean, clean_len) &&
+      !is_name_used_in_scope(table, clean, clean_len)) {
+    return copy_str(out_buf, out_cap, clean, clean_len);
+  }
+
+  if (out_had_collision) *out_had_collision = true;
+  for (uint32_t suffix = 1u; suffix < 10000u; ++suffix) {
+    char num_buf[16];
+    const uint32_t num_len = format_u32_dec(num_buf, sizeof(num_buf), suffix);
+    const uint32_t max_base = (out_cap > num_len + 2u) ? (out_cap - num_len - 2u) : 1u;
+    const uint32_t kept = (clean_len > max_base) ? max_base : clean_len;
+
+    char trial[kIrNameCap];
+    uint32_t pos = 0u;
+    for (uint32_t i = 0u; i < kept && pos + 1u < kIrNameCap; ++i) trial[pos++] = clean[i];
+    if (pos + 1u < kIrNameCap) trial[pos++] = '_';
+    for (uint32_t i = 0u; i < num_len && pos + 1u < kIrNameCap; ++i) trial[pos++] = num_buf[i];
+    trial[pos] = '\0';
+
+    if (!is_reserved_c_cpp_keyword(trial, pos) &&
+        !is_name_used_in_scope(table, trial, pos)) {
+      return copy_str(out_buf, out_cap, trial, pos);
+    }
+  }
+  return copy_str(out_buf, out_cap, clean, clean_len);
+}
+
+}  // namespace
+
+// =============================================================================
+// Public API Implementations
+// =============================================================================
+
+const IrVarNameEntry* IrNameTable::find_var_by_inst(uint32_t inst_idx) const {
+  if (!vars) return nullptr;
+  for (uint32_t i = 0u; i < var_count; ++i) {
+    if (vars[i].inst_idx == inst_idx) return &vars[i];
+  }
+  return nullptr;
+}
+
+const IrCallSymbolEntry* IrNameTable::find_call_by_inst(uint32_t inst_idx) const {
+  if (!calls) return nullptr;
+  for (uint32_t i = 0u; i < call_count; ++i) {
+    if (calls[i].inst_idx == inst_idx) return &calls[i];
+  }
+  return nullptr;
+}
+
+bool is_reserved_c_cpp_keyword(const char* name, uint32_t len) {
+  if (!name || len == 0u) return false;
+  const uint32_t count = static_cast<uint32_t>(sizeof(kReservedKeywords) / sizeof(kReservedKeywords[0]));
+  for (uint32_t i = 0u; i < count; ++i) {
+    if (str_eq_c(name, len, kReservedKeywords[i])) return true;
+  }
+  return false;
+}
+
+uint32_t sanitize_identifier(const char* src, uint32_t src_len, char* dst, uint32_t dst_cap) {
+  if (!dst || dst_cap == 0u) return 0u;
+  dst[0] = '\0';
+  if (!src || src_len == 0u) return 0u;
+
+  uint32_t pos = 0u;
+  if (!is_ident_start(src[0]) && is_digit(src[0])) {
+    if (pos + 1u < dst_cap) dst[pos++] = '_';
+  }
+  for (uint32_t i = 0u; i < src_len && pos + 1u < dst_cap; ++i) {
+    const char c = src[i];
+    if (is_ident_char(c)) {
+      dst[pos++] = c;
+    } else {
+      dst[pos++] = '_';
+    }
+  }
+  dst[pos] = '\0';
+  return pos;
+}
+
+void assign_ir_names(
+    IrInst* insts,
+    uint32_t inst_count,
+    const hex::decompiler::UserDecompileContext* user_ctx,
+    const TilSymbolTable* til_syms,
+    const IrNamingConfig* config,
+    IrNameTable* out_table) {
+  if (!out_table) return;
+  const IrNamingConfig cfg = config ? *config : IrNamingConfig{};
+
+  out_table->var_count = 0u;
+  out_table->call_count = 0u;
+  out_table->func_name_len = 0u;
+  out_table->func_renamed_by_user = 0u;
+  out_table->func_named_by_til = 0u;
+  out_table->func_name[0] = '\0';
+  out_table->param_count = 0u;
+  out_table->local_count = 0u;
+  out_table->user_rename_count = 0u;
+  out_table->til_name_count = 0u;
+  out_table->collision_count = 0u;
+
+  // 1. Resolve function name (UserDecompileContext -> TIL -> default_func_name -> sub_<addr>).
+  if (user_ctx && user_ctx->has_func_name()) {
+    out_table->func_name_len = static_cast<uint16_t>(
+        copy_str(out_table->func_name, kIrSymbolCap, user_ctx->func_name, user_ctx->func_name_len));
+    out_table->func_renamed_by_user = 1u;
+  } else {
+    uint32_t til_len = 0u;
+    const char* til_fn = (cfg.func_addr != 0ULL) ? lookup_til_addr_sym(til_syms, cfg.func_addr, &til_len) : nullptr;
+    if (til_fn && til_len > 0u) {
+      out_table->func_name_len = static_cast<uint16_t>(
+          copy_str(out_table->func_name, kIrSymbolCap, til_fn, til_len));
+      out_table->func_named_by_til = 1u;
+      out_table->til_name_count++;
+    } else if (cfg.default_func_name && cfg.default_func_name_len > 0u) {
+      out_table->func_name_len = static_cast<uint16_t>(
+          copy_str(out_table->func_name, kIrSymbolCap, cfg.default_func_name, cfg.default_func_name_len));
+    } else {
+      out_table->func_name_len = static_cast<uint16_t>(
+          format_addr_fallback(out_table->func_name, kIrSymbolCap, "sub_", cfg.func_addr));
+    }
+  }
+
+  if (!insts || inst_count == 0u) return;
+
+  // Reset var_idx on all instructions before naming.
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    insts[i].var_idx = -1;
+  }
+
+  // 2. Collect OP_PARAM instructions and sort deterministically by ABI slot order.
+  static constexpr uint32_t kMaxParams = 64u;
+  uint32_t param_insts[kMaxParams];
+  uint32_t n_params = 0u;
+  for (uint32_t i = 0u; i < inst_count && n_params < kMaxParams; ++i) {
+    if (!insts[i].dead && insts[i].op == OP_PARAM) {
+      param_insts[n_params++] = i;
+    }
+  }
+  // Insertion sort (deterministic, stable on ties by inst_idx).
+  for (uint32_t i = 1u; i < n_params; ++i) {
+    const uint32_t cur = param_insts[i];
+    const uint32_t cur_key = param_sort_key(insts[cur]);
+    uint32_t j = i;
+    while (j > 0u) {
+      const uint32_t prev = param_insts[j - 1u];
+      const uint32_t prev_key = param_sort_key(insts[prev]);
+      if (prev_key < cur_key || (prev_key == cur_key && prev < cur)) break;
+      param_insts[j] = prev;
+      --j;
+    }
+    param_insts[j] = cur;
+  }
+
+  // 3. Name parameters (a1..aN or swift_self/swift_error/swift_async).
+  uint32_t a_ordinal = 0u;
+  for (uint32_t p = 0u; p < n_params; ++p) {
+    if (!out_table->vars || out_table->var_count >= out_table->var_cap) break;
+    const uint32_t idx = param_insts[p];
+    IrInst& ins = insts[idx];
+
+    IrVarNameEntry entry{};
+    entry.inst_idx = idx;
+    entry.slot = ins.slot;
+
+    bool is_swift_special = false;
+    if (cfg.is_swift_abi && (ins.slot == kSlotX0 + 20u || ins.slot == kSlotX0 + 21u || ins.slot == kSlotX0 + 22u)) {
+      is_swift_special = true;
+      entry.kind = IR_VAR_SWIFT_SPECIAL;
+      const char* sname = (ins.slot == kSlotX0 + 20u)
+                              ? "swift_self"
+                              : (ins.slot == kSlotX0 + 21u ? "swift_error" : "swift_async");
+      entry.base_name_len = static_cast<uint16_t>(copy_str(entry.base_name, kIrNameCap, sname, cstr_len(sname)));
+    } else {
+      ++a_ordinal;
+      entry.kind = IR_VAR_PARAM;
+      entry.base_name_len = static_cast<uint16_t>(format_prefixed_u32(entry.base_name, kIrNameCap, 'a', a_ordinal));
+    }
+
+    // Priority: UserDecompileContext rename > TIL parameter name > base IDA/Swift name.
+    const char* cand = entry.base_name;
+    uint32_t cand_len = entry.base_name_len;
+
+    const char* user_ren = user_ctx ? user_ctx->lookup_var_rename(entry.base_name, entry.base_name_len) : nullptr;
+    if (user_ren && user_ren[0] != '\0') {
+      cand = user_ren;
+      cand_len = cstr_len(user_ren);
+      entry.renamed_by_user = 1u;
+      out_table->user_rename_count++;
+    } else if (!is_swift_special) {
+      uint32_t til_plen = 0u;
+      const char* til_p = lookup_til_param_name(til_syms, a_ordinal, &til_plen);
+      if (til_p && til_plen > 0u) {
+        cand = til_p;
+        cand_len = til_plen;
+        entry.named_by_til = 1u;
+        out_table->til_name_count++;
+      }
+    }
+
+    bool collided = false;
+    entry.final_name_len = static_cast<uint16_t>(
+        resolve_unique_ident(*out_table, cand, cand_len, entry.final_name, kIrNameCap, &collided));
+    if (collided) {
+      entry.collision_resolved = 1u;
+      out_table->collision_count++;
+    }
+
+    const uint32_t var_idx = out_table->var_count++;
+    out_table->vars[var_idx] = entry;
+    ins.var_idx = static_cast<int32_t>(var_idx);
+    out_table->param_count++;
+  }
+
+  // 4. Name local variables (v1..vN) in deterministic IR definition order.
+  uint32_t v_ordinal = 0u;
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    if (!out_table->vars || out_table->var_count >= out_table->var_cap) break;
+    IrInst& ins = insts[i];
+    if (!inst_produces_local_var(ins)) continue;
+
+    ++v_ordinal;
+    IrVarNameEntry entry{};
+    entry.inst_idx = i;
+    entry.slot = ins.slot;
+    entry.kind = IR_VAR_LOCAL;
+    entry.base_name_len = static_cast<uint16_t>(format_prefixed_u32(entry.base_name, kIrNameCap, 'v', v_ordinal));
+
+    const char* cand = entry.base_name;
+    uint32_t cand_len = entry.base_name_len;
+
+    const char* user_ren = user_ctx ? user_ctx->lookup_var_rename(entry.base_name, entry.base_name_len) : nullptr;
+    if (user_ren && user_ren[0] != '\0') {
+      cand = user_ren;
+      cand_len = cstr_len(user_ren);
+      entry.renamed_by_user = 1u;
+      out_table->user_rename_count++;
+    } else {
+      uint32_t til_llen = 0u;
+      const char* til_l = lookup_til_local_name(til_syms, ins.slot, &til_llen);
+      if (til_l && til_llen > 0u) {
+        cand = til_l;
+        cand_len = til_llen;
+        entry.named_by_til = 1u;
+        out_table->til_name_count++;
+      }
+    }
+
+    bool collided = false;
+    entry.final_name_len = static_cast<uint16_t>(
+        resolve_unique_ident(*out_table, cand, cand_len, entry.final_name, kIrNameCap, &collided));
+    if (collided) {
+      entry.collision_resolved = 1u;
+      out_table->collision_count++;
+    }
+
+    const uint32_t var_idx = out_table->var_count++;
+    out_table->vars[var_idx] = entry;
+    ins.var_idx = static_cast<int32_t>(var_idx);
+    out_table->local_count++;
+  }
+
+  // 5. Resolve call target and global address symbol names directly on IR instructions.
+  if (out_table->calls && out_table->call_cap > 0u) {
+    for (uint32_t i = 0u; i < inst_count && out_table->call_count < out_table->call_cap; ++i) {
+      const IrInst& ins = insts[i];
+      if (ins.dead) continue;
+      if (ins.op != OP_CALL && ins.op != OP_TAILCALL && ins.op != OP_ADDR_GLOBAL) continue;
+
+      const uint64_t addr = ins.imm;
+      IrCallSymbolEntry cent{};
+      cent.inst_idx = i;
+      cent.target_addr = addr;
+
+      const char* user_sym = (user_ctx && addr != 0ULL) ? user_ctx->lookup_name(addr) : nullptr;
+      if (user_sym && user_sym[0] != '\0') {
+        cent.name_len = static_cast<uint16_t>(copy_str(cent.name, kIrSymbolCap, user_sym, cstr_len(user_sym)));
+        cent.from_user_ctx = 1u;
+      } else {
+        uint32_t til_slen = 0u;
+        const char* til_sym = (addr != 0ULL) ? lookup_til_addr_sym(til_syms, addr, &til_slen) : nullptr;
+        if (til_sym && til_slen > 0u) {
+          cent.name_len = static_cast<uint16_t>(copy_str(cent.name, kIrSymbolCap, til_sym, til_slen));
+          cent.from_til = 1u;
+          out_table->til_name_count++;
+        } else {
+          const char* pfx = (ins.op == OP_ADDR_GLOBAL) ? "unk_" : "sub_";
+          cent.name_len = static_cast<uint16_t>(format_addr_fallback(cent.name, kIrSymbolCap, pfx, addr));
+        }
+      }
+      out_table->calls[out_table->call_count++] = cent;
+    }
+  }
+}
+
+const char* resolve_ir_struct_field_name(
+    const hex::decompiler::UserDecompileContext* user_ctx,
+    const IrNameTable* table,
+    uint32_t base_inst_idx,
+    uint32_t offset) {
+  if (!user_ctx || !table) return nullptr;
+  const IrVarNameEntry* var = table->find_var_by_inst(base_inst_idx);
+  if (!var) return nullptr;
+  const StructFieldEntry* fe = user_ctx->lookup_struct_field(var->final_name, var->final_name_len, offset);
+  if (!fe) {
+    fe = user_ctx->lookup_struct_field(var->base_name, var->base_name_len, offset);
+  }
+  return (fe && fe->field_len > 0u) ? fe->field_name : nullptr;
+}
+
+}  // namespace hex::decompiler::ir
