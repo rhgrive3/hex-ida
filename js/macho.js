@@ -1450,6 +1450,13 @@
       if (fmt === 1 || fmt === 10) return target;
       return (imageBase != null && target < imageBase) ? imageBase + target : target;
     }
+    if (fmt === 2 || fmt === 6) {
+      if (((v >> 63n) & 1n) !== 0n) return null;
+      const target = v & 0xfffffffffn;
+      if (target === 0n) return null;
+      if (fmt === 6) return imageBase == null ? null : imageBase + target;
+      return target;
+    }
     if (imageBase != null && v < imageBase) return imageBase + v;
     if (v < 0x0001000000000000n) return v;
     const low = v & 0x0000000fffffffffn;

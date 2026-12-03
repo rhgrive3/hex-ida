@@ -150,11 +150,38 @@ function toNumber(v) {
   return null;
 }
 
-function toPercent(v) {
+export function toPercent(v, { isRatio = false } = {}) {
+  if (typeof v === 'string' && v.trim().endsWith('%')) {
+    const n = toNumber(v.trim().slice(0, -1));
+    return n === null ? null : +n.toFixed(4);
+  }
   const n = toNumber(v);
   if (n === null) return null;
-  // `aggregate-round.mjs` stores rates as [0, 1] ratios (e.g. 0.9929 -> 99.29%).
-  return n <= 1.0 ? +(n * 100).toFixed(4) : n;
+  // Ratio fields (`[0, 1]`) are scaled by 100; percent fields (`[0, 100]`) are kept verbatim.
+  return isRatio ? +(n * 100).toFixed(4) : +n.toFixed(4);
+}
+
+function pickPercent(sources, entries) {
+  for (const src of sources) {
+    if (!src || typeof src !== 'object') continue;
+    for (const entry of entries) {
+      const { path: keyPath, isRatio = false } = entry;
+      let cur = src;
+      let ok = true;
+      for (const seg of keyPath) {
+        if (cur && typeof cur === 'object' && seg in cur) {
+          cur = cur[seg];
+        } else {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+      const pct = toPercent(cur, { isRatio });
+      if (pct !== null) return pct;
+    }
+  }
+  return null;
 }
 
 function pickNumber(sources, paths) {
@@ -230,18 +257,18 @@ export function extractCiMetrics(primarySummary, companionSummaries = []) {
       ['summary', 'uncompilable_hex'],
       ['uncompilable_hex'],
     ]),
-    completeRate: toPercent(pickNumber(sources, [
-      ['derived', 'completeRate'],
-      ['metrics', 'completeRate'],
-      ['completeRate'],
-    ])),
-    minBucketCompleteRate: toPercent(pickNumber(sources, [
-      ['derived', 'minCompilerOptCompleteRate'],
-      ['derived', 'minBucketCompleteRate'],
-      ['metrics', 'minBucketCompleteRate'],
-      ['minCompilerOptCompleteRate'],
-      ['minBucketCompleteRate'],
-    ])),
+    completeRate: pickPercent(sources, [
+      { path: ['derived', 'completeRate'], isRatio: true },
+      { path: ['metrics', 'completeRate'], isRatio: false },
+      { path: ['completeRate'], isRatio: false },
+    ]),
+    minBucketCompleteRate: pickPercent(sources, [
+      { path: ['derived', 'minCompilerOptCompleteRate'], isRatio: true },
+      { path: ['derived', 'minBucketCompleteRate'], isRatio: true },
+      { path: ['metrics', 'minBucketCompleteRate'], isRatio: false },
+      { path: ['minCompilerOptCompleteRate'], isRatio: true },
+      { path: ['minBucketCompleteRate'], isRatio: false },
+    ]),
     registerLeakRatio: pickNumber(sources, [
       ['derived', 'registerLeakRatio'],
       ['metrics', 'registerLeakRatio'],

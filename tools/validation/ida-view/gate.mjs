@@ -256,7 +256,7 @@ export function evaluateAllMetricRegressions(metricsResults) {
       missing.push({ opt: item.opt, metric });
     }
   }
-  const pass = regressions.length === 0 && missing.length === 0;
+  const pass = list.length > 0 && regressions.length === 0 && missing.length === 0;
   return {
     pass,
     regressed: regressions.length > 0,

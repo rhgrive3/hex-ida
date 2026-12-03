@@ -124,6 +124,7 @@ function hasArcArgSideEffects(argExpr) {
   const s = String(argExpr ?? '').trim();
   if (!s) return false;
   if (ARC_SIDE_EFFECT_CALL_RE.test(s)) return true;
+  if (/\)\s*\(/.test(s)) return true;
   if (ARC_SIDE_EFFECT_INCDEC_RE.test(s)) return true;
   if (ARC_SIDE_EFFECT_ASSIGN_RE.test(s)) return true;
   return false;
@@ -315,7 +316,11 @@ function foldArcPassthroughInLine(line, stats, initialInBlockComment = false) {
       const inner = cur.slice(openIdx + 1, closeIdx).trim();
       const args = splitTopLevelArgs(inner);
       if (args.length === 1) {
-        cur = cur.slice(0, m.index) + args[0] + cur.slice(closeIdx + 1);
+        const innerArg = args[0].trim();
+        const nextCh = cur.slice(closeIdx + 1).trimStart()[0] || '';
+        const needsWrap = /[+\-*/%&|^<>?:=,]/.test(innerArg) && !/^\(.*\)$/.test(innerArg)
+          && (nextCh === '-' || nextCh === '.' || nextCh === '[' || nextCh === '(' || nextCh === '*' || nextCh === '/');
+        cur = cur.slice(0, m.index) + (needsWrap ? `(${innerArg})` : innerArg) + cur.slice(closeIdx + 1);
         stats.arcOpsFolded++;
         changed = true;
         break;

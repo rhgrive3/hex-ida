@@ -27,7 +27,7 @@ function registerWrites(bundle) { return bundle.operations.filter((operation) =>
 
 {
   const bundle = lift('br', 'x16');
-  assert.equal(bundle.completeness, 'exact');
+  assert.equal(bundle.completeness, 'partial');
   assert.equal(bundle.controlEffect.kind, 'indirect');
   assert.equal(bundle.operations.filter((operation) => operation.kind === 'register-read')[0].register.registerId, 'x16');
   assert.equal(bundle.possibleFaults[0].kind, 'pc-alignment-fault');
@@ -79,7 +79,7 @@ function registerWrites(bundle) { return bundle.operations.filter((operation) =>
 {
   for (const mnemonic of ['br','blr','ret']) {
     const bundle = lift(mnemonic, 'xzr');
-    assert.equal(bundle.completeness, 'exact');
+    assert.equal(bundle.completeness, mnemonic === 'br' ? 'partial' : 'exact');
     assert.deepEqual(bundle.possibleFaults, [], `${mnemonic.toUpperCase()} XZR has the fixed aligned target zero`);
   }
 }

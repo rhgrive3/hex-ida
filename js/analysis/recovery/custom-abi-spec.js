@@ -152,21 +152,104 @@ function parseLocationToken(locExpr, archAdapter) {
  * Parse IDA-compatible `__usercall` / `__userpurge` signature string using DI `archAdapter`.
  * Example: `int64_t __usercall f@<x0>(void *ctx@<x20>, uint64_t key@<0x10[sp]>)`
  */
+const C_TYPE_ONLY_KEYWORDS = new Set([
+  'void', 'char', 'short', 'int', 'long', 'float', 'double', 'signed', 'unsigned',
+  'bool', '_Bool', 'const', 'volatile', 'restrict', 'struct', 'union', 'enum',
+  'int8_t', 'uint8_t', 'int16_t', 'uint16_t', 'int32_t', 'uint32_t',
+  'int64_t', 'uint64_t', 'size_t', 'ssize_t', 'ptrdiff_t', 'intptr_t', 'uintptr_t',
+  '__int8', '__int16', '__int32', '__int64',
+]);
+
+const C_TYPE_QUALIFIER_PREFIX = new Set([
+  'const', 'volatile', 'restrict', 'signed', 'unsigned', 'long', 'short',
+  'struct', 'union', 'enum', 'typename',
+]);
+
+function splitTopLevelCommas(str) {
+  const parts = [];
+  let depthParen = 0;
+  let depthAngle = 0;
+  let depthBracket = 0;
+  let start = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === '(') depthParen++;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '<') depthAngle++;
+    else if (ch === '>') depthAngle = Math.max(0, depthAngle - 1);
+    else if (ch === '[') depthBracket++;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+    else if (ch === ',' && depthParen === 0 && depthAngle === 0 && depthBracket === 0) {
+      const piece = str.slice(start, i).trim();
+      if (piece) parts.push(piece);
+      start = i + 1;
+    }
+  }
+  const tail = str.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function splitArgDeclTypeAndName(decl, index) {
+  const fnPtrMatch = /\(\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/.exec(decl);
+  if (fnPtrMatch) {
+    return { argType: decl, argName: fnPtrMatch[1] };
+  }
+  const nameMatch = /([A-Za-z_][A-Za-z0-9_]*)$/.exec(decl);
+  if (!nameMatch) {
+    return { argType: decl, argName: `a${index}` };
+  }
+  const candidate = nameMatch[1];
+  const prefix = decl.slice(0, nameMatch.index).trim();
+  if (!prefix) {
+    return { argType: decl, argName: `a${index}` };
+  }
+  if (C_TYPE_ONLY_KEYWORDS.has(candidate)) {
+    return { argType: decl, argName: `a${index}` };
+  }
+  const prefixTokens = prefix.split(/\s+/).filter(Boolean);
+  if (prefixTokens.length > 0 && prefixTokens.every((t) => C_TYPE_QUALIFIER_PREFIX.has(t))) {
+    return { argType: decl, argName: `a${index}` };
+  }
+  return { argType: prefix, argName: candidate };
+}
+
 export function parseUsercallSignature(signatureStr, archAdapter) {
   const text = String(signatureStr || '').trim();
-  const sigRe =
-    /^(.+?)\s+(__usercall|__userpurge)\s+([A-Za-z_][A-Za-z0-9_]*)(?:@<([^>]+)>)?\s*\(([^)]*)\)(?:\s*__purge\(\s*(0x[0-9a-fA-F]+|\d+)\s*\))?\s*;?$/;
-  const m = sigRe.exec(text);
-  if (!m) {
+  const headRe = /^(.+?)\s+(__usercall|__userpurge)\s+([A-Za-z_][A-Za-z0-9_]*)(?:@<([^>]+)>)?\s*\(/;
+  const hm = headRe.exec(text);
+  if (!hm) {
+    return { ok: false, reason: 'invalid_usercall_syntax' };
+  }
+  const openIdx = hm[0].length - 1;
+  let depth = 0;
+  let closeIdx = -1;
+  for (let i = openIdx; i < text.length; i++) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')') {
+      depth--;
+      if (depth === 0) {
+        closeIdx = i;
+        break;
+      }
+    }
+  }
+  if (closeIdx < 0) {
+    return { ok: false, reason: 'invalid_usercall_syntax' };
+  }
+  const tail = text.slice(closeIdx + 1);
+  const tailRe = /^(?:\s*__purge\(\s*(0x[0-9a-fA-F]+|\d+)\s*\))?\s*;?$/;
+  const tm = tailRe.exec(tail);
+  if (!tm) {
     return { ok: false, reason: 'invalid_usercall_syntax' };
   }
 
-  const retTypeStr = m[1].trim();
-  const ccTok = m[2];
-  const funcName = m[3];
-  const retLocTok = m[4] ? m[4].trim() : null;
-  const argsStr = m[5].trim();
-  const purgeBytes = m[6] ? Number(m[6]) : 0;
+  const retTypeStr = hm[1].trim();
+  const ccTok = hm[2];
+  const funcName = hm[3];
+  const retLocTok = hm[4] ? hm[4].trim() : null;
+  const argsStr = text.slice(openIdx + 1, closeIdx).trim();
+  const purgeBytes = tm[1] ? Number(tm[1]) : 0;
 
   let retLoc = emptyAbiLoc();
   if (retLocTok) {
@@ -181,7 +264,7 @@ export function parseUsercallSignature(signatureStr, archAdapter) {
   let isVariadic = false;
 
   if (argsStr.length > 0 && argsStr !== 'void') {
-    const parts = argsStr.split(',').map((s) => s.trim()).filter(Boolean);
+    const parts = splitTopLevelCommas(argsStr);
     for (const part of parts) {
       if (part === '...') {
         isVariadic = true;
@@ -192,9 +275,7 @@ export function parseUsercallSignature(signatureStr, archAdapter) {
       const decl = am[1].trim();
       const locRes = parseLocationToken(am[2].trim(), archAdapter);
       if (!locRes.ok) return { ok: false, reason: `invalid_arg_loc:${locRes.reason}` };
-      const nameMatch = /([A-Za-z_][A-Za-z0-9_]*)$/.exec(decl);
-      const argName = nameMatch ? nameMatch[1] : `a${argLocs.length}`;
-      const argType = nameMatch ? decl.slice(0, nameMatch.index).trim() || 'uint64_t' : decl;
+      const { argType, argName } = splitArgDeclTypeAndName(decl, argLocs.length);
       argLocs.push(locRes.loc);
       argTypes.push(argType);
       argNames.push(argName);
@@ -363,6 +444,8 @@ export function projectCustomAbiToSig16(spec, inoutSig16 = {}, inoutPinMask = 0,
       spec.retLoc.locKind === ABI_LOC_KIND.FPR_PAIR
     ) {
       retKind = 3;
+    } else if (spec.retLoc.locKind === ABI_LOC_KIND.STACK) {
+      retKind = 4;
     }
   }
 

@@ -1436,9 +1436,20 @@ bool is_low32_masked_use(Str code, uint32_t at, uint32_t len) {
     while (q < after.n && (after.p[q] == 'u' || after.p[q] == 'U' || after.p[q] == 'l' || after.p[q] == 'L')) ++q;
     uint32_t r = q;
     while (r < after.n && is_ws(after.p[r])) ++r;
-    bool mask_end_ok = (r == after.n) || (after.p[r] == ')' || after.p[r] == '&' || after.p[r] == '|' ||
-                                          after.p[r] == '^' || after.p[r] == '?' || after.p[r] == ':' ||
-                                          after.p[r] == ',' || after.p[r] == ';');
+    auto rparen_followed_by_widening_op = [&](uint32_t rp_pos) -> bool {
+      uint32_t t = rp_pos;
+      while (t < after.n && (after.p[t] == ')' || is_ws(after.p[t]))) ++t;
+      if (t >= after.n) return false;
+      char tc = after.p[t];
+      if (tc == '<' && t + 1u < after.n && after.p[t + 1u] == '<') return true;
+      if (tc == '+' || tc == '-' || tc == '*' || tc == '/' || tc == '%') return true;
+      return false;
+    };
+    bool mask_end_ok = (r == after.n) ||
+                       ((after.p[r] == ')' && !rparen_followed_by_widening_op(r)) ||
+                        after.p[r] == '&' || after.p[r] == '|' ||
+                        after.p[r] == '^' || after.p[r] == '?' || after.p[r] == ':' ||
+                        after.p[r] == ',' || after.p[r] == ';');
     if (q > ms && mask_end_ok) {
       uint64_t mv = 0u;
       if (parse_u64_lit_val(after.slice(ms, q), &mv, nullptr, nullptr) && mv <= 0xFFFFFFFFULL) return true;
@@ -1548,8 +1559,19 @@ bool is_use_safe_as_u32(Str code, uint32_t at, uint32_t len) {
     while (q < after.n && (after.p[q] == 'u' || after.p[q] == 'U' || after.p[q] == 'l' || after.p[q] == 'L')) ++q;
     uint32_t r = q;
     while (r < after.n && is_ws(after.p[r])) ++r;
-    bool sh_end_ok = (r == after.n) || (after.p[r] == ')' || after.p[r] == '&' || after.p[r] == '|' ||
-                                        after.p[r] == '^' || after.p[r] == ',' || after.p[r] == ';');
+    auto rparen_followed_by_widening_op = [&](uint32_t rp_pos) -> bool {
+      uint32_t t = rp_pos;
+      while (t < after.n && (after.p[t] == ')' || is_ws(after.p[t]))) ++t;
+      if (t >= after.n) return false;
+      char tc = after.p[t];
+      if (tc == '<' && t + 1u < after.n && after.p[t + 1u] == '<') return true;
+      if (tc == '+' || tc == '-' || tc == '*' || tc == '/' || tc == '%') return true;
+      return false;
+    };
+    bool sh_end_ok = (r == after.n) ||
+                     ((after.p[r] == ')' && !rparen_followed_by_widening_op(r)) ||
+                      after.p[r] == '&' || after.p[r] == '|' ||
+                      after.p[r] == '^' || after.p[r] == ',' || after.p[r] == ';');
     if (ds > ns && sh_end_ok) {
       uint64_t sh = 0u;
       if (parse_u64_lit_val(after.slice(ns, ds), &sh, nullptr, nullptr) && sh < 32ULL) {

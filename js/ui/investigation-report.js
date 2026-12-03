@@ -108,7 +108,7 @@ function collectFunctions(app) {
   return [...rows.values()]
     .map((r) => {
       const lib = libraryInfoAt(app, r.addr);
-      return { ...r, name: nameAt(app, r.addr), library: isFoldable(lib) ? lib.vendor : null };
+      return { ...r, name: r.userName || nameAt(app, r.addr), library: isFoldable(lib) ? lib.vendor : null };
     })
     .sort((a, b) => (a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0));
 }
@@ -116,7 +116,7 @@ function collectFunctions(app) {
 function collectPatches(app) {
   try {
     return (app?.patches?.list?.() || []).map((p) => ({
-      offset: toBig(p.offset), addr: toBig(p.addr), before: bytesHex(p.before), after: bytesHex(p.after), label: p.label ? String(p.label) : '',
+      offset: toBig(p.offset), addr: toBig(p.addr), before: bytesHex(p.before), after: bytesHex(p.after), label: p.label ? String(p.label) : (p.text ? String(p.text) : ''),
     }));
   } catch { return []; }
 }

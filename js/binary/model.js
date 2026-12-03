@@ -1481,12 +1481,17 @@ export function functionSeed(address, opts = {}) {
 }
 
 
-function createMonotonicRegionLookup(regions) {
-  const ordered = regions.map((region, order) => {
+export function createMonotonicRegionLookup(regions) {
+  const ordered = [];
+  for (let order = 0; order < regions.length; order++) {
+    const region = regions[order];
+    if (!region || region.address == null || region.size == null) continue;
     const start = typeof region.address === 'bigint' ? region.address : BigInt(region.address);
     const size = typeof region.size === 'bigint' ? region.size : BigInt(region.size);
-    return { region, order, start, size, end: start + size };
-  }).sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : a.order - b.order);
+    if (size <= 0n) continue;
+    ordered.push({ region, order, start, size, end: start + size });
+  }
+  ordered.sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : a.order - b.order);
 
   const heap = createSizeOrderMinHeap();
   const len = ordered.length;
@@ -1977,6 +1982,7 @@ export function mergeFunctionSeeds(input, context = {}) {
   const hasRegions = regions.length > 0;
   const regionFor = hasRegions ? createMonotonicRegionLookup(regions) : null;
   let cachedRegionIdx = -1;
+  let cachedRegionAddr = null;
   let cachedRegionVal = null;
   let cachedEndRegion = null;
   let cachedEndVal = 0n;
@@ -2000,9 +2006,10 @@ export function mergeFunctionSeeds(input, context = {}) {
             let currentRegion = null;
             let sameCanonicalRegion = true;
             if (hasRegions) {
-              currentRegion = cachedRegionIdx === i ? cachedRegionVal : regionFor(f.address);
+              currentRegion = (cachedRegionIdx === i && cachedRegionAddr === f.address) ? cachedRegionVal : regionFor(f.address);
               const nextRegion = regionFor(next.address);
               cachedRegionIdx = i + 1;
+              cachedRegionAddr = next.address;
               cachedRegionVal = nextRegion;
               sameCanonicalRegion = currentRegion != null && currentRegion === nextRegion;
             }

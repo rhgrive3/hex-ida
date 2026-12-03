@@ -243,8 +243,9 @@ function terminalSwitchCasePlan(result, cases, defaultAddress, at) {
       const text = String(line?.text || "").trim();
       if (!text || line?.kind === "comment" || text.startsWith("//") || /^\/\*[\s\S]*\*\/$/.test(text)) continue;
       if (prev >= at.start && prev < at.end) return false;
-      if (line?.kind === "label" || /^loc_[0-9A-Fa-f]+:$/.test(text)) return false;
-      if (text === "{" || text === "}") return false;
+      if (line?.kind === "label" || /^loc_[0-9A-Fa-f]+:$/.test(text)) continue;
+      if (text === "{") return false;
+      if (text === "}") return true;
       if (/^(?:return(?:\s+[^;]+)?|goto\s+[^;]+|break|continue)\s*;$/.test(text)) return false;
       return true;
     }

@@ -638,9 +638,9 @@ export function validateMergedReceipts(receipts, { tasks, opt, expectedGit = nul
         `merge receipt ${expectedId}: provenance.git clean sha (${rGit.sha}) does not match checkout clean sha (${expectedGit.sha})`,
       );
     }
-    if (expectedCorpusSha256 && receipt.provenance?.corpusSha256 && receipt.provenance.corpusSha256 !== expectedCorpusSha256) {
+    if (expectedCorpusSha256 && receipt.provenance?.corpusSha256 !== expectedCorpusSha256) {
       throw new Error(
-        `merge receipt ${expectedId}: corpusSha256 mismatch (${receipt.provenance.corpusSha256} !== ${expectedCorpusSha256})`,
+        `merge receipt ${expectedId}: corpusSha256 mismatch (${receipt.provenance?.corpusSha256 ?? 'missing'} !== ${expectedCorpusSha256})`,
       );
     }
   }
@@ -667,6 +667,9 @@ async function main() {
     if (!m) throw new Error(`invalid --shard: ${shardArg}`);
     shardIndex = Number(m[1]);
     shardTotal = Number(m[2]);
+    if (!Number.isSafeInteger(shardTotal) || shardTotal < 1 || !Number.isSafeInteger(shardIndex) || shardIndex < 0 || shardIndex >= shardTotal) {
+      throw new Error(`invalid --shard range: ${shardArg}`);
+    }
   }
   const tasks = corpus.tasks.slice(0, limit);
   const casesDir = path.join(outDir, 'cases');

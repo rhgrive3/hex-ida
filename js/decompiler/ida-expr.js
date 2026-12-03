@@ -897,7 +897,11 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
           const kv = BigInt(km[1]);
           const maskNode = parent.l === node ? parent.r : parent.l;
           const mm = maskNode.k === 'num' ? /^(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*$/.exec(maskNode.text) : null;
-          if (mm && kv >= 0n && kv < 32n && BigInt(mm[1]) < (1n << (32n - kv))) return true;
+          if (mm && kv >= 0n && kv < 32n && BigInt(mm[1]) < (1n << (32n - kv))) {
+            j--;
+            mode = 'fits';
+            continue;
+          }
         }
       }
       if (node.k === 'tern' && node.c === child) return mode === 'fits';

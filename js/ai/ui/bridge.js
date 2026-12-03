@@ -38,7 +38,7 @@ export function createAiEngine(app, options = {}) {
   exposeRuntimeSessionBinding(localContext);
   const local = createLocalEngine(app, localContext);
   const capabilityCatalog = createCapabilityCatalog();
-  const capabilityExecutor = createCapabilityExecutor({ catalog: capabilityCatalog, app, binaryId: () => localContext.binaryId, runtimePlatform: () => localContext.runtime?.platform?.() });
+  const capabilityExecutor = createCapabilityExecutor({ catalog: capabilityCatalog, app, binaryId: () => localContext.binaryId, cachedRuntimePlatform: () => localContext.runtime?.cachedPlatform?.() ?? null, runtimePlatform: () => localContext.runtime?.platform?.() });
   const sessionPersistence = createLiveProjectSessionPersistence(app);
   const loadCore = options.loadCore || ((context) => loadCoreRuntime(context, sessionPersistence));
   let corePromise = null, core = null;
@@ -150,7 +150,9 @@ export function createAiEngine(app, options = {}) {
     async aiStatus() {
       const engine = await runtime();
       const provider = engine?.provider;
-      return typeof provider?.status === 'function' ? provider.status() : { ready: !!engine };
+      if (typeof provider?.status === 'function') return provider.status();
+      if (provider?.configured === false) return { ready: false, configured: false, reason: 'not-configured' };
+      return { ready: !!engine };
     },
     getAISelection() { return core?.provider?.getSelection?.() || null; },
     async setAISelection(selection, options = {}) {
@@ -193,7 +195,8 @@ async function discoverProviderCapabilities(provider, options) {
 function adaptProviderCapabilityState(capabilities) {
   const id = typeof capabilities?.provider === 'string' ? capabilities.provider.trim() : '';
   if (!id || id.toLowerCase() === 'unknown') return { providers: [] };
-  const entry = { id, available: true };
+  const available = capabilities?.configured !== false && capabilities?.available !== false;
+  const entry = { id, available, ...(capabilities?.configured === false ? { configured: false, reason: 'not-configured' } : {}) };
   if (typeof capabilities.displayName === 'string' && capabilities.displayName) entry.displayName = capabilities.displayName;
   if (capabilities.models != null) entry.models = capabilities.models;
   if (capabilities.reasoning != null) entry.reasoning = capabilities.reasoning;

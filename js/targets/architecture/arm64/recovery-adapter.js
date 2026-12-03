@@ -193,9 +193,12 @@ export function detectArm64TailCallOrThunk(insns, funcRange = null) {
     for (let i = 0; i < list.length - 1; i++) {
       const m = normMnem(list[i]);
       const ops = normOps(list[i]);
-      const adjMatch = /^(add|sub)$/.exec(m) && /^x0\s*,\s*x0\s*,\s*#(0x[0-9a-f]+|\d+)/i.exec(ops);
+      const adjMatch = /^(add|sub)$/.exec(m)
+        && /^x0\s*,\s*x0\s*,\s*#(0x[0-9a-f]+|\d+)(?:\s*,\s*lsl\s*#(0|12))?$/i.exec(ops);
       if (adjMatch) {
-        const imm = Number(adjMatch[1]);
+        const baseImm = Number(adjMatch[1]);
+        const shift = adjMatch[2] ? Number(adjMatch[2]) : 0;
+        const imm = shift === 12 ? baseImm * 4096 : baseImm;
         thunkDelta += m === 'sub' ? -imm : imm;
         isThunk = true;
       }

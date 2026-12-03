@@ -26,11 +26,29 @@ export function installDevAgentControls({ panel, session, settings } = {}) {
   const scopeChip = panel.root.querySelector('.ai-scope-chip');
   if (!contextBar || !scopeChip) throw new Error('Assistant context controls are unavailable.');
 
-  const profile = segmented(PROFILE_ITEMS.filter((item) => settings.profiles().includes(item.id)), settings.agentProfile,
-    (id) => { settings.setAgentProfile(id); panel.update({ stick: false }); }, pick('Agent 種別', 'Agent profile'));
+  const onSelectProfile = (id) => {
+    try {
+      settings.setAgentProfile(id);
+      panel.update({ stick: false });
+    } catch {
+      render();
+    }
+  };
+  const onSelectPolicy = (id) => {
+    try {
+      settings.setDecisionPolicy(id);
+      panel.update({ stick: false });
+    } catch {
+      render();
+    }
+  };
+  let renderedProfileKey = '';
+  let profile = segmented(PROFILE_ITEMS.filter((item) => settings.profiles().includes(item.id)), settings.agentProfile,
+    onSelectProfile, pick('Agent 種別', 'Agent profile'));
+  renderedProfileKey = settings.profiles().join(',');
   profile.classList.add('ai-agent-profile');
   const policy = segmented(POLICY_ITEMS, settings.decisionPolicy,
-    (id) => { settings.setDecisionPolicy(id); panel.update({ stick: false }); }, pick('Dev 方針', 'Dev policy'));
+    onSelectPolicy, pick('Dev 方針', 'Dev policy'));
   policy.classList.add('ai-dev-policy');
   contextBar.prepend(policy);
   contextBar.prepend(profile);
@@ -63,12 +81,29 @@ export function installDevAgentControls({ panel, session, settings } = {}) {
   let destroyed = false;
   function render() {
     if (destroyed) return;
+    const allowedProfiles = settings.profiles();
+    const nextProfileKey = allowedProfiles.join(',');
+    if (nextProfileKey !== renderedProfileKey) {
+      const rebuilt = segmented(PROFILE_ITEMS.filter((item) => allowedProfiles.includes(item.id)), settings.agentProfile,
+        onSelectProfile, pick('Agent 種別', 'Agent profile'));
+      rebuilt.classList.add('ai-agent-profile');
+      if (profile.parentNode) profile.parentNode.replaceChild(rebuilt, profile);
+      profile = rebuilt;
+      renderedProfileKey = nextProfileKey;
+    }
     const inAgent = session.mode === 'agent';
     const inDev = inAgent && settings.agentProfile === AGENT_PROFILE.DEV;
+    const canUseYolo = Boolean(settings.identity?.capabilities?.canUseDevYolo && allowedProfiles.includes(AGENT_PROFILE.DEV));
     profile.hidden = !inAgent;
     policy.hidden = !inDev;
     for (const button of profile.querySelectorAll('.ai-seg')) setSelected(button, settings.agentProfile);
-    for (const button of policy.querySelectorAll('.ai-seg')) setSelected(button, settings.decisionPolicy);
+    for (const button of policy.querySelectorAll('.ai-seg')) {
+      setSelected(button, settings.decisionPolicy);
+      if (button.dataset?.value === DEV_DECISION_POLICY.YOLO || button.getAttribute?.('data-value') === DEV_DECISION_POLICY.YOLO) {
+        button.disabled = !canUseYolo;
+        button.hidden = !canUseYolo;
+      }
+    }
     if (inDev) {
       const label = pick('解析範囲: ', 'Analysis scope: ') + devScopeLabel(settings.analysisScope.initial);
       if (scopeChip.textContent !== label) scopeChip.textContent = label;

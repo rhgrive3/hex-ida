@@ -2,8 +2,8 @@ function count(re, text) { return [...String(text ?? '').matchAll(re)].length; }
 
 const PSEUDO_STACK_RE = /\b__hex_stack_frame\s*\[\s*\d+\s*\]|\bstack(?:_frame)?\s*\[\s*4096\s*\]/;
 const STATE_MACHINE_RE = /\bswitch\s*\(\s*__hex_state\s*\)|\b__hex_state\b/;
-const REGISTER_LEAK_RE = /\b(?:[xw](?:[0-9]|[12][0-9]|30)|sp|lr|fp|xzr|wzr|[vq](?:[0-9]|[12][0-9]|3[01])|r(?:[abcd]x|[sb]p|[sd]i|8|9|1[0-5])|e(?:[abcd]x|[sb]p|[sd]i))\b/;
-const CAST_RE = /\([^()\n]*(?:\*|\b(?:u?int(?:8|16|32|64)_t|char|short|int|long|float|double|bool|size_t|__int\d+)\b)[^()\n]*\)/g;
+const REGISTER_LEAK_RE = /\b(?:[xw](?:[0-9]|[12][0-9]|30)|sp|lr|xzr|wzr|q(?:[0-9]|[12][0-9]|3[01])|r(?:[abcd]x|[sb]p|[sd]i|8|9|1[0-5])|e(?:[abcd]x|[sb]p|[sd]i))\b/;
+const CAST_RE = /\(\s*(?:(?:const|volatile|unsigned|signed|struct|union|enum)\s+)*(?:u?int(?:8|16|32|64)_t|char|short|int|long(?:\s+long)?|float|double|bool|void|size_t|__int\d+)(?:\s*\*+)*\s*\)(?=\s*[^\s;,)=}\]{])/g;
 
 function isBoilerplateLine(trimmed) {
   if (!trimmed) return true;

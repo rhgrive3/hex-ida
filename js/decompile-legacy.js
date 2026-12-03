@@ -2359,7 +2359,9 @@ function condText(cond, ctx) {
       }
     }
     if ((cond.cmp.op === 'fcmp' || cond.cmp.op === 'fcmpe') && (cond.cc === 'mi' || cond.cc === 'pl')) {
-      return cond.cmp.left + (cond.cc === 'mi' ? ' < ' : ' >= ') + cond.cmp.right;
+      return cond.cc === 'mi'
+        ? (cond.cmp.left + ' < ' + cond.cmp.right)
+        : ('!(' + cond.cmp.left + ' < ' + cond.cmp.right + ')');
     }
     if (cond.cmp.op === 'subs' && cond.cmp.inPlaceDst &&
         /^(eq|ne|mi|pl|lt|le|gt|ge)$/.test(cond.cc)) {
@@ -4341,7 +4343,9 @@ function isWrappedInBalancedParens(expr) {
 
 function needsParens(expr) {
   if (typeof expr !== 'string') return false;
-  return /[+\-*/&|^<>?]/.test(expr) && !isWrappedInBalancedParens(expr) && !/^\*\(/.test(expr) && !/^"/.test(expr);
+  if (!expr || isWrappedInBalancedParens(expr) || /^"/.test(expr)) return false;
+  if (/^\*\(/.test(expr) && isWrappedInBalancedParens(expr.slice(1))) return false;
+  return /[+\-*/%&|^<>?!=]/.test(expr);
 }
 
 function escapeRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
@@ -4356,32 +4360,52 @@ function hasWholeWord(text, word) {
   if (!word) return EMPTY_WHOLE_WORD_RE.test(text);
   const wLen = word.length;
   const tLen = text.length;
-  let pos = text.indexOf(word, 0);
-  while (pos !== -1) {
-    const leftOk = pos === 0 || (!isWordCode(text.charCodeAt(pos - 1)) && text.charCodeAt(pos - 1) !== 62);
-    const rightEnd = pos + wLen;
-    const rightOk = rightEnd === tLen || !isWordCode(text.charCodeAt(rightEnd));
-    if (leftOk && rightOk) return true;
-    pos = text.indexOf(word, pos + 1);
+  let inQuote = 0;
+  for (let i = 0; i < tLen; i++) {
+    const ch = text.charCodeAt(i);
+    if (inQuote) {
+      if (ch === 92) { i++; continue; }
+      if (ch === inQuote) inQuote = 0;
+      continue;
+    }
+    if (ch === 34 || ch === 39) { inQuote = ch; continue; }
+    if (i + wLen <= tLen && text.startsWith(word, i)) {
+      const leftOk = i === 0 || (!isWordCode(text.charCodeAt(i - 1)) && text.charCodeAt(i - 1) !== 62);
+      const rightEnd = i + wLen;
+      const rightOk = rightEnd === tLen || !isWordCode(text.charCodeAt(rightEnd));
+      if (leftOk && rightOk) return true;
+    }
   }
   return false;
 }
 
-const WHOLE_WORD_REPLACE_RE_CACHE = new Map();
-const WHOLE_WORD_REPLACE_RE_CACHE_LIMIT = 256;
-
 function replaceWholeWord(text, word, value) {
-  let re = WHOLE_WORD_REPLACE_RE_CACHE.get(word);
-  if (!re) {
-    re = new RegExp('(?<![\\w>])' + escapeRe(word) + '(?!\\w)', 'g');
-    if (WHOLE_WORD_REPLACE_RE_CACHE.size >= WHOLE_WORD_REPLACE_RE_CACHE_LIMIT) {
-      const oldest = WHOLE_WORD_REPLACE_RE_CACHE.keys().next().value;
-      WHOLE_WORD_REPLACE_RE_CACHE.delete(oldest);
+  if (!word || !text.includes(word)) return text;
+  const wLen = word.length;
+  const tLen = text.length;
+  let out = '';
+  let last = 0;
+  let inQuote = 0;
+  for (let i = 0; i < tLen; i++) {
+    const ch = text.charCodeAt(i);
+    if (inQuote) {
+      if (ch === 92) { i++; continue; }
+      if (ch === inQuote) inQuote = 0;
+      continue;
     }
-    WHOLE_WORD_REPLACE_RE_CACHE.set(word, re);
+    if (ch === 34 || ch === 39) { inQuote = ch; continue; }
+    if (i + wLen <= tLen && text.startsWith(word, i)) {
+      const leftOk = i === 0 || (!isWordCode(text.charCodeAt(i - 1)) && text.charCodeAt(i - 1) !== 62);
+      const rightEnd = i + wLen;
+      const rightOk = rightEnd === tLen || !isWordCode(text.charCodeAt(rightEnd));
+      if (leftOk && rightOk) {
+        out += text.slice(last, i) + value;
+        i = rightEnd - 1;
+        last = rightEnd;
+      }
+    }
   }
-  re.lastIndex = 0;
-  return text.replace(re, () => value);
+  return last === 0 ? text : out + text.slice(last);
 }
 
 /* ── 変数の宣言 ─────────────────────────────────────────── */

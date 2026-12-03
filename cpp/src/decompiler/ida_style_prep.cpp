@@ -862,13 +862,24 @@ static bool is_add_sub_zero_lookahead(Str s, uint32_t pos) {
 }
 
 static bool is_shift_zero_lookahead(Str s, uint32_t pos) {
-  // (?=\s*(?:[;),?:+\-&|^]|==|!=|<=|>=|<|>|&&|\|\||$))
+  // `+` and `-` bind tighter than `<<`/`>>`, so `x << 0 + y` is `x << (0 + y)` and must NOT strip `<< 0`.
   uint32_t i = pos;
   while (i < s.n && is_ws(s.p[i])) ++i;
   if (i >= s.n) return true;
   char c = s.p[i];
-  if (c == '&' || c == '|' || c == '^') return true;
-  return is_add_sub_zero_lookahead(s, pos);
+  if (c == ';' || c == ')' || c == ',' || c == '?' || c == ':' || c == '&' || c == '|' || c == '^') {
+    return true;
+  }
+  if (c == '<' || c == '>') {
+    // Only relational `<`/`>`/`<=`/`>=`, not chained `<<`/`>>`
+    if (i + 1u < s.n && s.p[i + 1u] == c) return false;
+    return true;
+  }
+  if (i + 1u < s.n) {
+    char c2 = s.p[i + 1u];
+    if ((c == '=' && c2 == '=') || (c == '!' && c2 == '=')) return true;
+  }
+  return false;
 }
 
 // ============================================================================
@@ -2659,8 +2670,16 @@ Str simplify_expr(StyleCtx& ctx, Str code, const SimplifyEnv& env) {
             if (match_num_lit_at(s, lit_s, lit_e) && lit_e + 3u <= s.n &&
                 (bytes_eq(s.p + lit_e, "ULL", 3u) || bytes_eq(s.p + lit_e, "ull", 3u)) &&
                 (lit_e + 3u == s.n || !is_word(s.p[lit_e + 3u]))) {
+              // Guard operator precedence: e.g. `u64_var | 1ULL << 40` must keep `ULL`
+              // because `<<` binds tighter than `|`, `&`, `^`, `+`, `-`.
+              uint32_t after_ull = lit_e + 3u;
+              while (after_ull < s.n && is_ws(s.p[after_ull])) ++after_ull;
+              bool safe_after_ull = (after_ull >= s.n) ||
+                                    s.p[after_ull] == ';' || s.p[after_ull] == ')' ||
+                                    s.p[after_ull] == ',' || s.p[after_ull] == '?' ||
+                                    s.p[after_ull] == ':' || s.p[after_ull] == ']';
               uint32_t ii = env.types ? c_int_info(env.types->get(id)) : 0u;
-              if (ii != 0u && c_int_width(ii) == 64u && !c_int_signed(ii)) {
+              if (safe_after_ull && ii != 0u && c_int_width(ii) == 64u && !c_int_signed(ii)) {
                 if (!sb.push_str(a, s.slice(i, lit_e))) { ctx.oom = true; return s; }
                 i = lit_e + 3u;
                 changed = true;
@@ -2682,9 +2701,13 @@ Str simplify_expr(StyleCtx& ctx, Str code, const SimplifyEnv& env) {
       uint32_t i = 0u;
       while (i < s.n) {
         uint32_t op_len = 0u;
-        if (i + 1u < s.n && ((s.p[i] == '<' || s.p[i] == '>' || s.p[i] == '=' || s.p[i] == '!') && s.p[i + 1u] == '=')) {
+        if (i + 1u < s.n && ((s.p[i] == '<' || s.p[i] == '>' || s.p[i] == '=' || s.p[i] == '!') && s.p[i + 1u] == '=') &&
+            !((s.p[i] == '<' || s.p[i] == '>') && i > 0u && s.p[i - 1u] == s.p[i])) {
           op_len = 2u;
-        } else if (s.p[i] == '<' || s.p[i] == '>') {
+        } else if ((s.p[i] == '<' || s.p[i] == '>') &&
+                   (i + 1u >= s.n || s.p[i + 1u] != s.p[i]) &&
+                   (i == 0u || s.p[i - 1u] != s.p[i]) &&
+                   !(s.p[i] == '>' && i > 0u && s.p[i - 1u] == '-')) {
           op_len = 1u;
         }
         if (op_len > 0u && i + op_len + 4u <= s.n && s.p[i + op_len] == ' ' &&
@@ -3052,6 +3075,12 @@ Str simplify_expr(StyleCtx& ctx, Str code, const SimplifyEnv& env) {
                 if (match_lit_c(s, q, ") != 0")) { is_ne = true; ok_op = true; }
                 else if (match_lit_c(s, q, ") == 0")) { is_ne = false; ok_op = true; }
                 if (ok_op) {
+                  // Consume any integer suffix (`u`/`U`/`l`/`L`, e.g. `0ULL`) so `< 0` stays signed,
+                  // and reject non-zero literals like `0x...` or `0123`.
+                  while (q < s.n && (s.p[q] == 'u' || s.p[q] == 'U' || s.p[q] == 'l' || s.p[q] == 'L')) ++q;
+                  if (q < s.n && (is_word(s.p[q]) || s.p[q] == '.')) ok_op = false;
+                }
+                if (ok_op) {
                   if (!sb.push_c(a, "(int32_t)") || !sb.push_str(a, atom) ||
                       !sb.push_c(a, is_ne ? " < 0" : " >= 0")) {
                     ctx.oom = true; return s;
@@ -3088,6 +3117,10 @@ Str simplify_expr(StyleCtx& ctx, Str code, const SimplifyEnv& env) {
               bool is_ne = false, ok_op = false;
               if (match_lit_c(s, q, ") != 0")) { is_ne = true; ok_op = true; }
               else if (match_lit_c(s, q, ") == 0")) { is_ne = false; ok_op = true; }
+              if (ok_op) {
+                while (q < s.n && (s.p[q] == 'u' || s.p[q] == 'U' || s.p[q] == 'l' || s.p[q] == 'L')) ++q;
+                if (q < s.n && (is_word(s.p[q]) || s.p[q] == '.')) ok_op = false;
+              }
               if (ok_op && width_of_env(env, atom) == 64u) {
                 if (!sb.push_c(a, "(int64_t)") || !sb.push_str(a, atom) ||
                     !sb.push_c(a, is_ne ? " < 0" : " >= 0")) {
@@ -3137,11 +3170,13 @@ Str simplify_expr(StyleCtx& ctx, Str code, const SimplifyEnv& env) {
             else if (c == ')' || c == ']') --depth;
             else if (depth == 0) {
               if (k + 1u < inner.n && inner.p[k + 1u] == '=' &&
-                  (c == '>' || c == '<' || c == '=' || c == '!')) {
+                  (c == '>' || c == '<' || c == '=' || c == '!') &&
+                  !((c == '<' || c == '>') && k > 0u && inner.p[k - 1u] == c)) {
                 op_k = k; op_len = 2u; ++op_cnt; ++k;
               } else if ((c == '<' || c == '>') &&
                          (k + 1u >= inner.n || inner.p[k + 1u] != c) &&
-                         (k == 0u || inner.p[k - 1u] != c)) {
+                         (k == 0u || inner.p[k - 1u] != c) &&
+                         !(c == '>' && k > 0u && inner.p[k - 1u] == '-')) {
                 op_k = k; op_len = 1u; ++op_cnt;
               }
             }

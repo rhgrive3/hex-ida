@@ -24,7 +24,8 @@ function explainedLine(app, architecture, row, data, ctx) {
   const mn = data?.mnemonic || '', ops = data?.operands || '', asm = asmText(mn, ops, true);
   let note = '';
   if (mn && supportsBeginnerInstructionNotes(architecture)) {
-    const previous = row > 0 ? app.viewer.rowData(row - 1) : null;
+    const prevRow = typeof row === 'bigint' ? (row > 0n ? row - 1n : null) : (row > 0 ? row - 1 : null);
+    const previous = prevRow != null ? app.viewer.rowData(prevRow) : null;
     note = instructionNote(architecture, { mnemonic:mn, operands:ops, address:data.address, style:'ja', context:ctx, previous:previous?.mnemonic ? { mnemonic:previous.mnemonic, operands:previous.operands || '' } : null });
   }
   return addrHex(data.address) + '  ' + asm.padEnd(34) + (note ? '  ; ' + note : '');

@@ -53,7 +53,9 @@ const UNVERIFIED_PATHS = Object.freeze([
 ]);
 
 function productIdentity() {
-  const status = git(['status', '--porcelain']) ?? '';
+  const rawStatus = git(['status', '--porcelain']);
+  const statusFailed = rawStatus === null;
+  const status = rawStatus ?? '';
   // A dirty tree means the reported commit does not describe what was tested
   // (EP-018), so exact-commit proof fails closed rather than being fudged.
   const dirty = status.split('\n').map((line) => line.trim()).filter(Boolean).filter((line) => {
@@ -63,8 +65,8 @@ function productIdentity() {
   return Object.freeze({
     commitSha: git(['rev-parse', 'HEAD']) ?? '0'.repeat(40),
     treeSha: git(['rev-parse', 'HEAD^{tree}']) ?? '0'.repeat(40),
-    workingTreeClean: dirty.length === 0,
-    dirtyPaths: dirty.slice(0, 10),
+    workingTreeClean: !statusFailed && dirty.length === 0,
+    dirtyPaths: statusFailed ? ['git-status-failed'] : dirty.slice(0, 10),
     branch: git(['rev-parse', '--abbrev-ref', 'HEAD']) ?? 'unknown',
   });
 }
@@ -173,7 +175,10 @@ export function verifyPhase8({ shadow = false, expectedSha = null, gates = false
   for (const [entry, direction] of Object.entries(PROFILE.quality.direction)) {
     const before = metrics.quality.baseline[entry];
     const after = metrics.quality.candidate[entry];
-    if (before == null || after == null) continue;
+    if (before == null || after == null || !Number.isFinite(before) || !Number.isFinite(after)) {
+      blocking('quality', `readability vector metric missing or non-finite: ${entry}`, `${direction} than ${before}`, after);
+      continue;
+    }
     const worse = direction === 'lower' ? after > before : after < before;
     if (worse) blocking('quality', `readability vector regressed: ${entry}`, `${direction} than ${before}`, after);
   }
@@ -209,7 +214,10 @@ export function verifyPhase8({ shadow = false, expectedSha = null, gates = false
 
   // Performance budgets.
   const coldMedian = metrics.performance?.coldActiveFunctionMs?.medianMs ?? null;
-  if (coldMedian != null && coldMedian > PROFILE.performance.budgetsMs.coldActiveFunction) {
+  if (metrics.performance != null && (coldMedian == null || !Number.isFinite(coldMedian))) {
+    blocking('performance', 'active-function latency metric missing or non-finite',
+      `<= ${PROFILE.performance.budgetsMs.coldActiveFunction} ms`, String(coldMedian));
+  } else if (coldMedian != null && coldMedian > PROFILE.performance.budgetsMs.coldActiveFunction) {
     blocking('performance', 'active-function latency budget exceeded',
       `<= ${PROFILE.performance.budgetsMs.coldActiveFunction} ms`, `${coldMedian.toFixed(1)} ms`);
   }

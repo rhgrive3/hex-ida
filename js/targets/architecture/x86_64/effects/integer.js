@@ -307,7 +307,13 @@ export function liftX86IntegerEffects(instruction, context = {}) {
     else emitX86ShiftFlags(ctx, operation, value, result, flagCountValue, destination.widthBits, { knownCount:knownFlagCount });
     return ctx.finish({
       family:'integer',
-      metadata:{ operation, widthBits:destination.widthBits, effectiveCount:count.knownCount, countSource:source.type },
+      metadata:{
+        operation,
+        widthBits:destination.widthBits,
+        effectiveCount:count.knownCount,
+        ...(rotate && knownFlagCount !== count.knownCount ? { flagCount:knownFlagCount } : {}),
+        countSource:source.type,
+      },
     });
   }
 

@@ -251,8 +251,12 @@ function nextNumericId(items) {
 function materializeExactPhiFieldSpills(projected) {
   let nextValueId = nextNumericId(projected?.values);
   let nextInstructionId = nextNumericId(projected?.instructions);
-  let nextVid = Math.max(0, ...(projected?.values ?? []).map((value) =>
-    Number.isSafeInteger(Number(value?.vid)) ? Number(value.vid) : 0)) + 1;
+  let maxVid = 0;
+  for (const value of projected?.values ?? []) {
+    const vid = Number(value?.vid);
+    if (Number.isSafeInteger(vid) && vid > maxVid) maxVid = vid;
+  }
+  let nextVid = maxVid + 1;
 
   for (const stackStore of projected?.instructions ?? []) {
     if (stackStore?.op !== 'store' || stackStore.loc?.kind !== 'stack') continue;

@@ -156,6 +156,7 @@ export const JevPrunePlugin = async () => {
 
     "experimental.chat.messages.transform": async (_hookInput, output) => {
       if (bootstrapError) return; // fail-open
+      if (pipeline && typeof pipeline.refreshMode === "function") pipeline.refreshMode();
       if (!pipeline || !pipeline.config.usable) return; // disabled / no key / off
       if (!output || !Array.isArray(output.messages) || output.messages.length === 0) return;
 
@@ -179,7 +180,9 @@ export const JevPrunePlugin = async () => {
         // Background classification of items that were kept only because their
         // judgement was not ready. Deliberately not awaited on this path.
         if (pipeline.config.background && plan.stats.cacheMisses > 0) {
-          void pipeline.prewarm(items, { scope: String(scope), taskText, mode: pipeline.config.mode });
+          void Promise.resolve(
+            pipeline.prewarm(items, { scope: String(scope), taskText, mode: pipeline.config.mode }),
+          ).then(() => { pipeline.saveState(); }).catch(() => {});
         }
 
         if (pipeline.config.mode !== "active") {

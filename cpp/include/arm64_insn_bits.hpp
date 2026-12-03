@@ -29,6 +29,9 @@ struct MemOp {
   uint8_t rt;
   uint8_t rn;
   int32_t disp;
+  uint8_t idx_mode = 0; // 0=offset, 1=post-index, 3=pre-index
+  bool writeback = false;
+  bool is_post_index = false;
 };
 
 struct RegUsage {
@@ -82,21 +85,24 @@ inline uint32_t gp_write_reg_mask(uint32_t w) {
     }
     return 0u;
   }
-  // LDP (integer load pair)
+  // LDP / STP (integer load pair + pre/post-index Rn writeback)
   if ((w & 0x3A000000u) == 0x28000000u) {
     const uint32_t opc = (w >> 30) & 3u;
     const bool is_fp = ((w >> 26) & 1u) != 0u;
     const uint32_t mode = (w >> 23) & 3u;
     if (opc == 3u || (!is_fp && opc == 1u && mode == 0u)) return 0u;
+    uint32_t mask = 0u;
+    if (mode == 1u || mode == 3u) {
+      const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+      if (rn < 31u) mask |= (1u << rn);
+    }
     if (((w >> 22) & 1u) != 0u && !is_fp) {
       const uint8_t rt = static_cast<uint8_t>(w & 31u);
       const uint8_t rt2 = static_cast<uint8_t>((w >> 10) & 31u);
-      uint32_t mask = 0u;
       if (rt < 31u) mask |= (1u << rt);
       if (rt2 < 31u) mask |= (1u << rt2);
-      return mask;
     }
-    return 0u;
+    return mask;
   }
   // MOVZ/MOVN/MOVK, ADRP/ADR, ADD/SUB imm/reg, Logical reg/imm, Bitfield, Mul/Div/CSEL
   const uint32_t op1 = w & 0x1F000000u;
@@ -256,6 +262,9 @@ inline MemOp decode_imm_mem(uint32_t w) {
   op.rt = static_cast<uint8_t>(w & 31u);
   op.rn = static_cast<uint8_t>((w >> 5) & 31u);
   op.disp = disp;
+  op.idx_mode = is_unsigned_off ? 0u : static_cast<uint8_t>(idx_mode);
+  op.writeback = !is_unsigned_off && (idx_mode == 1u || idx_mode == 3u);
+  op.is_post_index = !is_unsigned_off && (idx_mode == 1u);
   return op;
 }
 
@@ -676,6 +685,9 @@ inline RegUsage decode_reg_usage(uint32_t w) {
       u.gp_read |= (1u << rn);
       u.gp_base_read |= (1u << rn);
     }
+    if (mode == 1u || mode == 3u) {
+      add_gp_w(rn, true);
+    }
     if (is_load) {
       if (is_fp) { add_fp_w(rt, is64); add_fp_w(rt2, is64); }
       else { add_gp_w(rt, is64); add_gp_w(rt2, is64); }
@@ -898,12 +910,13 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
     const uint32_t w = read_u32_le(code_ptr, off);
 
     if (active_mask == 0u) {
-      // Fast path when no pending loads: only an immediate load can start a sequence
+      // Fast path when no pending loads: only a non-post-index immediate load can start a sequence
       const MemOp mem = decode_imm_mem(w);
-      if (mem.valid && !mem.is_store && mem.rn != 31u && mem.rn != 29u &&
+      if (mem.valid && !mem.is_store && !mem.is_post_index && mem.rn != 31u && mem.rn != 29u &&
           (mem.is_float || mem.rt != 31u)) {
+        const int32_t eff_disp = mem.writeback ? 0 : mem.disp;
         pending[0] = PendingLoad{
-          mem.is_float, mem.rt, mem.rn, mem.width, 0u, false, mem.disp, off, 0u
+          mem.is_float, mem.rt, mem.rn, mem.width, 0u, false, eff_disp, off, 0u
         };
         active_mask = 1u;
         modified_mask = 0u;
@@ -930,10 +943,11 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
         if (active_mask == 0u) {
           active_base_mask = 0u;
           const MemOp mem = decode_imm_mem(w);
-          if (mem.valid && !mem.is_store && mem.rn != 31u && mem.rn != 29u &&
+          if (mem.valid && !mem.is_store && !mem.is_post_index && mem.rn != 31u && mem.rn != 29u &&
               (mem.is_float || mem.rt != 31u)) {
+            const int32_t eff_disp = mem.writeback ? 0 : mem.disp;
             pending[0] = PendingLoad{
-              mem.is_float, mem.rt, mem.rn, mem.width, 0u, false, mem.disp, off, 0u
+              mem.is_float, mem.rt, mem.rn, mem.width, 0u, false, eff_disp, off, 0u
             };
             active_mask = 1u;
             modified_mask = 0u;
@@ -971,8 +985,12 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
         if (!mem.is_float && mem.rt < 31u) {
           invalidate_base_reg(mem.rt);
         }
-        // Exclude SP (31) and FP (29), and exclude integer XZR/WZR (31)
-        if (mem.rn != 31u && mem.rn != 29u && (mem.is_float || mem.rt != 31u)) {
+        // Pre/post-index writeback mutates Rn, invalidating any prior pending loads using Rn
+        if (mem.writeback && mem.rn < 31u) {
+          invalidate_base_reg(mem.rn);
+        }
+        // Exclude post-index loads (Rn moved past loaded address), SP (31), FP (29), and XZR/WZR (31)
+        if (!mem.is_post_index && mem.rn != 31u && mem.rn != 29u && (mem.is_float || mem.rt != 31u)) {
           int32_t slot = -1;
           uint16_t m = active_mask;
           while (m) {
@@ -1000,8 +1018,9 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
           }
           const uint16_t sbit = static_cast<uint16_t>(1u << slot);
           const bool was_active = (active_mask & sbit) != 0u;
+          const int32_t eff_disp = mem.writeback ? 0 : mem.disp;
           pending[slot] = PendingLoad{
-            mem.is_float, mem.rt, mem.rn, mem.width, 0u, false, mem.disp, off, 0u
+            mem.is_float, mem.rt, mem.rn, mem.width, 0u, false, eff_disp, off, 0u
           };
           active_mask |= sbit;
           modified_mask &= static_cast<uint16_t>(~sbit);
@@ -1011,14 +1030,16 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
             active_base_mask |= (1u << mem.rn);
           }
         }
-      } else if (modified_mask != 0u) {
-        // Store from mem.rt to [mem.rn + mem.disp]
+      } else {
+        if (modified_mask != 0u) {
+        // Store from mem.rt to [mem.rn + access_disp] (post-index accesses offset 0 before incrementing Rn)
+        const int32_t store_disp = mem.is_post_index ? 0 : mem.disp;
         uint16_t m = modified_mask;
         while (m) {
           const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
           m &= static_cast<uint16_t>(m - 1u);
           if (pending[i].is_float != mem.is_float) continue;
-          if (pending[i].base_reg != mem.rn || pending[i].disp != mem.disp) continue;
+          if (pending[i].base_reg != mem.rn || pending[i].disp != store_disp) continue;
           if (pending[i].val_reg != mem.rt) continue;
 
           bool clamped = pending[i].clamped;
@@ -1062,6 +1083,10 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
           if (active_mask == 0u) active_base_mask = 0u;
           else rebuild_base_mask();
           break;
+        }
+        }
+        if (mem.writeback && mem.rn < 31u) {
+          invalidate_base_reg(mem.rn);
         }
       }
       continue;

@@ -185,12 +185,6 @@ function liftCrossLaneShiftRotate(ctx, family) {
       metadata:{operation:family,widthBits:destination.widthBits,effectiveCount:0,flagsPreserved:true,destinationPreserved:true,memoryReadForFaultSemantics:true,rmwId:relationshipId,address:address.metadata},
     });
   }
-  if (count.knownCount === 0) {
-    return ctx.finish({
-      family:'memory', possibleFaults:x86MemoryFaults('read',destination.widthBits),
-      metadata:{operation:family,widthBits:destination.widthBits,effectiveCount:0,flagsPreserved:true,destinationPreserved:true,memoryReadForFaultSemantics:true,rmwId:relationshipId,address:address.metadata},
-    });
-  }
   const [result] = ctx.intrinsic(`x86.integer.${operation}`,[value,count.value],[destination.widthBits],{
     determinism:'input-dependent',symbolicDetail:'summary-only',
     metadata:{operation,widthBits:destination.widthBits,effectiveCountMask:Number(x86ShiftCountMask(destination.widthBits)),...(rotate?{effectiveCountModuloWidth:destination.widthBits}:{}),semanticRules:Object.freeze({result:x86ShiftResultRule(operation)}),exactArchitecturalSummary:true,rmwId:relationshipId},

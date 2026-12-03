@@ -755,7 +755,18 @@ function extractCallGraphFromProgram(program, symbols) {
       && (fbRegEnd === null || (fbRegEnd >= 0n && fbRegEnd <= MAX_SAFE_BI))
     ) {
       const cfU32 = new Uint32Array(callFrom.buffer, callFrom.byteOffset, callLen * 2);
-      if (cfU32[1] === minHi && cfU32[((callLen - 1) << 1) + 1] === minHi) {
+      let allSameHiAndSorted = true;
+      let prevLo = 0;
+      for (let i = 0; i < callLen; i++) {
+        const lo = cfU32[i << 1];
+        const hi = cfU32[(i << 1) + 1];
+        if (hi !== minHi || (i > 0 && lo < prevLo)) {
+          allSameHiAndSorted = false;
+          break;
+        }
+        prevLo = lo;
+      }
+      if (allSameHiAndSorted) {
         const ctU32 = new Uint32Array(callTo.buffer, callTo.byteOffset, callLen * 2);
         const { edgeSrc, edgeDst } = mergeCallsSameHiU32(
           funcsU32,

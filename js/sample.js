@@ -188,28 +188,28 @@ function assemble(textAddr, stubsAddr, strAddrs) {
     put(ldrImm(0, SP, 16, 64));          // ldr x0, [sp, #16]
     put(strImm(8, 0, 0x20, 32));         // str w8, [x0, #0x20]
     label.alive = here();
-    put(strImm(8, SP, 12, 32));          // str w8, [sp, #12]   … 呼び出しをまたいで残す
+    put(strImm(8, SP, 24, 32));          // str w8, [sp, #24]   … 呼び出しをまたいで残す
     const adrpDmg = here();
     put(adrp(0, adrpDmg, strAddrs[4]));  // adrp x0, "damage dealt…"
     put(addImm(0, 0, Number(strAddrs[4] & 0xfffn)));
     const bPutsDmg = out.length; put(0); // bl _puts
-    put(ldrImm(0, SP, 12, 32));          // ldr w0, [sp, #12]   … 残った HP を返す
+    put(ldrImm(0, SP, 24, 32));          // ldr w0, [sp, #24]   … 残った HP を返す
     put(ldp(29, 30, SP, 32, 'post'));
     put(RET);
 
     /* ── int main(void) — ローカル変数と、4 回の呼び出し ──── */
     label._main = here();
-    put(stp(29, 30, SP, -64, 'pre'));    // stp x29, x30, [sp, #-64]!
+    put(stp(29, 30, SP, -80, 'pre'));    // stp x29, x30, [sp, #-80]!
     put(movFromSp(29));                  // mov x29, sp
     put(movz(0, 3, 32));                 // mov w0, #3      … 第 1 引数
     put(movz(1, 4, 32));                 // mov w1, #4      … 第 2 引数
     const bAdd = out.length; put(0);     // bl _add
-    put(strImm(0, SP, 8, 32));           // str w0, [sp, #8]   … ローカル変数へ
+    put(strImm(0, SP, 64, 32));          // str w0, [sp, #64]  … ローカル変数へ
     put(movz(0, 10, 32));                // mov w0, #10
     const bSum = out.length; put(0);     // bl _sum_to
-    put(ldrImm(1, SP, 8, 32));           // ldr w1, [sp, #8]   … さっきの値を戻す
+    put(ldrImm(1, SP, 64, 32));          // ldr w1, [sp, #64]  … さっきの値を戻す
     put(addReg(0, 0, 1, 32));            // add w0, w0, w1
-    put(strImm(0, SP, 12, 32));          // str w0, [sp, #12]
+    put(strImm(0, SP, 68, 32));          // str w0, [sp, #68]
     const bGreet = out.length; put(0);   // bl _greet
     // 敵ユニットを 1 体こしらえて、殴ってみる（unit は sp+16 に置く）
     put(movz(0, 100, 32));               // mov w0, #100
@@ -219,8 +219,8 @@ function assemble(textAddr, stubsAddr, strAddrs) {
     put(addImm(0, SP, 16));              // add x0, sp, #16    … 第 1 引数 = unit
     put(movz(1, 7, 32));                 // mov w1, #7         … 第 2 引数 = 攻撃力
     const bDamage = out.length; put(0);  // bl _apply_damage
-    put(ldrImm(0, SP, 12, 32));          // ldr w0, [sp, #12]  … 戻り値
-    put(ldp(29, 30, SP, 64, 'post'));
+    put(ldrImm(0, SP, 68, 32));          // ldr w0, [sp, #68]  … 戻り値
+    put(ldp(29, 30, SP, 80, 'post'));
     put(RET);
 
     // 4 バイトの位置合わせ（本物のバイナリでも関数の間に入っています）

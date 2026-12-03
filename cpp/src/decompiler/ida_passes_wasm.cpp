@@ -235,6 +235,8 @@ __attribute__((noinline)) static bool is_pure_expr(Str e) {
       return false;
     }
     if ((c == '<' || c == '>' || c == '!' || c == '=') && i + 1 < e.n && e.p[i + 1] == '=') {
+      // Compound shift-assignments (`<<=` / `>>=`) have side effects and are NOT relational ops.
+      if ((c == '<' || c == '>') && i > 0 && e.p[i - 1] == c) return false;
       prev_masked = ' ';
       has_prev = true;
       i += 2;
@@ -1103,7 +1105,8 @@ static int32_t simplify_negations_impl(Str code, bool has_float_var, char* out_b
         if (c == '(' || c == '[') ++depth;
         else if (c == ')' || c == ']') --depth;
         else if (depth == 0) {
-          if (k + 1 < inner.n && inner.p[k + 1] == '=' && (c == '>' || c == '<' || c == '=' || c == '!')) {
+          if (k + 1 < inner.n && inner.p[k + 1] == '=' && (c == '>' || c == '<' || c == '=' || c == '!') &&
+              !((c == '<' || c == '>') && k > 0 && inner.p[k - 1] == c)) {
             op_k = k; op_len = 2; ++op_count;
             inv_op = (c == '>') ? "<" : (c == '<') ? ">" : (c == '=') ? "!=" : "==";
             ++k;

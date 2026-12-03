@@ -802,7 +802,7 @@ function enhancedAuthenticatedReturn(decoded, context, instructionId, descriptor
     intrinsicId:'arm64e.pointer.authenticate',
     inputs:[target, modifier, secondModifier, keyValue, architectureState],
     output:authenticatedTarget,
-    registersRead:['x30', 'sp', secondModifierRegister, keyId, PAUTH_STATE_ID].filter(Boolean),
+    registersRead:['x30', 'sp', secondModifierRegister, keyId, PAUTH_STATE_ID].filter((id) => Boolean(id) && id !== 'xzr'),
     metadata:{
       transform:'authenticate', use:'control-target', keyIdentity:keyId,
       modifier:{ kind:'register', registerId:'sp' },

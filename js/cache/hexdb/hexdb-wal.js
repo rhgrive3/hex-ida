@@ -372,9 +372,13 @@ export class HexDbWal {
    * Replay WAL frames from rawBytes (or the backing sink / internal buffer).
    * Automatically truncates any corrupt/torn tail and restores monotonic LSN state.
    */
-  replay(rawBytes = null) {
+  replay(rawBytes = null, opts = null) {
     const source = rawBytes != null ? toUint8Array(rawBytes) : this.exportBytes();
     const result = decodeWalStream(source);
+    const minLsnExclusive = Number.isFinite(opts?.minLsnExclusive) ? opts.minLsnExclusive : -1;
+    if (minLsnExclusive >= 0) {
+      result.entries = result.entries.filter((e) => e.lsn > minLsnExclusive);
+    }
 
     if (result.lastValidLsn > this._lastLsn) {
       this._lastLsn = result.lastValidLsn;

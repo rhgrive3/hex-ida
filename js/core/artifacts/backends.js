@@ -89,7 +89,10 @@ function cloneRaw(raw) {
   const result = { record:clone(raw.record) };
   if (Object.hasOwn(raw, 'storageEnvelopeSchemaVersion')) result.storageEnvelopeSchemaVersion = raw.storageEnvelopeSchemaVersion;
   if (Object.hasOwn(raw, 'recordChecksum')) result.recordChecksum = raw.recordChecksum;
-  if (Object.hasOwn(raw, 'payload')) result.payload = new Uint8Array(exactArrayBuffer(raw.payload));
+  if (Object.hasOwn(raw, 'payload')) {
+    const p = raw.payload;
+    result.payload = (p instanceof ArrayBuffer || ArrayBuffer.isView(p)) ? new Uint8Array(exactArrayBuffer(p)) : p;
+  }
   return result;
 }
 
@@ -326,30 +329,46 @@ export class IndexedDbArtifactBackend {
         }
       }
       const store = tx.objectStore('artifacts');
-      const previous = await requestPromise(store.get(id));
-      if (signalOrNull?.aborted) {
-        abortedBySignal = true;
-        try { tx.abort(); this.metrics.transactionAborts++; } catch {}
-        await absorbTransactionFailure(done);
-        throw abortError(signalOrNull);
-      }
-      if (previous) {
-        if (!compatiblePublishedArtifact(previous.record, record, previous.payload, buffer)) {
-          try { tx.abort(); this.metrics.transactionAborts++; } catch {}
-          await absorbTransactionFailure(done);
-          throw new ArtifactStorageError('artifact-immutable-conflict', `Artifact ${id} is already published with different content`);
-        }
-        await done;
-        this.metrics.duplicatePuts++;
-        return { duplicate:true, ...cloneRaw(previous) };
-      }
-      const row = storedRow(record, buffer, { ownPayloadBuffer:true });
-      await requestPromise(store.add(row));
+      const outcome = await new Promise((resolve, reject) => {
+        const getReq = store.get(id);
+        getReq.onerror = () => reject(getReq.error || new Error('IndexedDB artifact get failed'));
+        getReq.onsuccess = () => {
+          try {
+            if (signalOrNull?.aborted) {
+              abortedBySignal = true;
+              try { tx.abort(); this.metrics.transactionAborts++; } catch {}
+              reject(abortError(signalOrNull));
+              return;
+            }
+            const previous = getReq.result;
+            if (previous) {
+              if (!compatiblePublishedArtifact(previous.record, record, previous.payload, buffer)) {
+                try { tx.abort(); this.metrics.transactionAborts++; } catch {}
+                reject(new ArtifactStorageError('artifact-immutable-conflict', `Artifact ${id} is already published with different content`));
+                return;
+              }
+              resolve({ duplicate: true, row: previous });
+              return;
+            }
+            const row = storedRow(record, buffer, { ownPayloadBuffer:true });
+            const addReq = store.add(row);
+            addReq.onerror = () => reject(addReq.error || new Error('IndexedDB artifact add failed'));
+            addReq.onsuccess = () => resolve({ duplicate: false, row });
+          } catch (err) {
+            try { tx.abort(); this.metrics.transactionAborts++; } catch {}
+            reject(err);
+          }
+        };
+      });
       await done;
+      if (outcome.duplicate) {
+        this.metrics.duplicatePuts++;
+        return { duplicate:true, ...cloneRaw(outcome.row) };
+      }
       this.metrics.writes++;
       this.metrics.writeBytes += buffer.byteLength;
       this.metrics.bytesWritten += buffer.byteLength;
-      return { duplicate:false, ...cloneRaw(row) };
+      return { duplicate:false, ...cloneRaw(outcome.row) };
     } catch (error) {
       const callerAbort = abortedBySignal;
       if (signalOrNull && onAbort) {
@@ -380,14 +399,26 @@ export class IndexedDbArtifactBackend {
       const tx = db.transaction('artifacts', 'readwrite');
       done = transactionPromise(tx);
       const store = tx.objectStore('artifacts');
-      const existing = await requestPromise(store.getKey(id));
-      if (existing == null) {
-        await done;
+      const deleted = await new Promise((resolve, reject) => {
+        const keyReq = store.getKey(id);
+        keyReq.onerror = () => reject(keyReq.error || new Error('IndexedDB artifact getKey failed'));
+        keyReq.onsuccess = () => {
+          try {
+            if (keyReq.result == null) { resolve(false); return; }
+            const delReq = store.delete(id);
+            delReq.onerror = () => reject(delReq.error || new Error('IndexedDB artifact delete failed'));
+            delReq.onsuccess = () => resolve(true);
+          } catch (err) {
+            try { tx.abort(); } catch {}
+            reject(err);
+          }
+        };
+      });
+      await done;
+      if (!deleted) {
         this.metrics.deleteMisses++;
         return false;
       }
-      await requestPromise(store.delete(id));
-      await done;
       this.metrics.deletes++;
       return true;
     } catch (error) {
@@ -406,13 +437,27 @@ export class IndexedDbArtifactBackend {
       const tx = db.transaction('artifacts', 'readwrite');
       done = transactionPromise(tx);
       const store = tx.objectStore('artifacts');
-      const previous = await requestPromise(store.get(id));
-      if (!previous || !sameObservedArtifact(previous.record, record, previous.payload, expectedPayload)) {
-        await done;
-        return false;
-      }
-      await requestPromise(store.delete(id));
+      const deleted = await new Promise((resolve, reject) => {
+        const getReq = store.get(id);
+        getReq.onerror = () => reject(getReq.error || new Error('IndexedDB artifact get failed'));
+        getReq.onsuccess = () => {
+          try {
+            const previous = getReq.result;
+            if (!previous || !sameObservedArtifact(previous.record, record, previous.payload, expectedPayload)) {
+              resolve(false);
+              return;
+            }
+            const delReq = store.delete(id);
+            delReq.onerror = () => reject(delReq.error || new Error('IndexedDB artifact delete failed'));
+            delReq.onsuccess = () => resolve(true);
+          } catch (err) {
+            try { tx.abort(); } catch {}
+            reject(err);
+          }
+        };
+      });
       await done;
+      if (!deleted) return false;
       this.metrics.deletes++;
       return true;
     } catch (error) {

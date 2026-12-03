@@ -19,9 +19,9 @@ test('INT imm8 regression: lifts as exact-with-intrinsic with declared architect
       });
 
       const control = liftX86ControlEffects(instruction);
-      assert.equal(control.completeness, 'exact-with-intrinsic');
+      assert.equal(control.completeness, 'partial');
       assert.equal(control.controlEffect.kind, 'indirect');
-      assert.equal(control.unknownEffects, undefined);
+      assert.equal(control.unknownEffects?.reason, 'x86_64-indirect-target-unresolved');
       assert.equal(control.metadata?.operation, 'int');
       assert.equal(control.metadata?.vector, vector);
       assert.equal(control.metadata?.interruptDeliveryModeled, true);
@@ -49,12 +49,12 @@ test('INT imm8 regression: lifts as exact-with-intrinsic with declared architect
       assert.ok(intrinsic.effectSummary.registersWritten.includes('rflags'));
 
       const machine = liftX86MachineEffects(instruction);
-      assert.equal(machine.completeness, 'exact-with-intrinsic');
+      assert.equal(machine.completeness, 'partial');
       assert.equal(machine.controlEffect.kind, 'indirect');
 
       const dispatched = dispatchX86MachineEffects(instruction);
       assert.equal(dispatched.ownerId, 'control');
-      assert.equal(dispatched.result.completeness, 'exact-with-intrinsic');
+      assert.equal(dispatched.result.completeness, 'partial');
     }
   } finally {
     capstone.close();

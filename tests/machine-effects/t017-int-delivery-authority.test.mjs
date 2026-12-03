@@ -30,9 +30,9 @@ test('T017 INT witness 238 lifts as exact-with-intrinsic with typed interrupt de
       const dispatched = dispatchX86MachineEffects(instruction, context);
       assert.equal(dispatched.ownerId, 'control');
       const result = dispatched.result;
-      assert.equal(result.completeness, 'exact-with-intrinsic');
+      assert.equal(result.completeness, 'partial');
       assert.equal(result.controlEffect?.kind, 'indirect');
-      assert.equal(result.unknownEffects, undefined);
+      assert.equal(result.unknownEffects?.reason, 'x86_64-indirect-target-unresolved');
       assert.equal(result.metadata?.operation, 'int');
       assert.equal(result.metadata?.vector, 0);
       assert.equal(result.metadata?.interruptDeliveryModeled, true);
@@ -54,7 +54,7 @@ test('T017 negative tests: malformed encoding or operands stay fail-closed', asy
 
     // 1. Valid instruction lifts with typed intrinsic
     const validResult = dispatchX86MachineEffects(instruction, {}).result;
-    assert.equal(validResult.completeness, 'exact-with-intrinsic');
+    assert.equal(validResult.completeness, 'partial');
     assert.equal(validResult.controlEffect.kind, 'indirect');
 
     // 2. Mismatched rawBytes vs immediate operand must fail closed
@@ -108,7 +108,7 @@ test('INT delivery declares architectural state and control effects in a typed i
     });
 
     const direct = liftX86ControlEffects(instruction);
-    assert.equal(direct.completeness, 'exact-with-intrinsic');
+    assert.equal(direct.completeness, 'partial');
     assert.equal(direct.controlEffect.kind, 'indirect');
     assert.notEqual(direct.controlEffect.kind, 'trap', 'INT must not be modeled as a simple trap');
     assert.equal(direct.controlEffect.target?.kind, 'x86-interrupt-delivery-target');
@@ -136,7 +136,7 @@ test('INT delivery declares architectural state and control effects in a typed i
     // The intrinsic keeps unresolved machine state explicit in its read/write summary;
     // no caller-provided delivery-state object or matrix flag is required.
     const publicResult = liftX86MachineEffects(instruction);
-    assert.equal(publicResult.completeness, 'exact-with-intrinsic');
+    assert.equal(publicResult.completeness, 'partial');
   } finally {
     session.close();
   }

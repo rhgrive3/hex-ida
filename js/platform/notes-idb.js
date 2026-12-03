@@ -354,31 +354,44 @@ export class NotesIdbBackend {
         const metaStore = tx.objectStore(NOTES_STORE_META);
         const entryStore = tx.objectStore(NOTES_STORE_ENTRIES);
 
-        const existingMeta = await requestToPromise(metaStore.get(id));
-        const currentRev = Number.isFinite(existingMeta?.revision) ? existingMeta.revision : 0;
-        const requestedRev = Number.isFinite(rev) ? rev : 0;
-        const nextRevision = Math.max(currentRev + 1, requestedRev);
-        const ts = Number.isFinite(updatedAt) ? updatedAt : Date.now();
-        const deleted = value == null;
+        let nextRevision = 0;
+        await new Promise((resolve, reject) => {
+          const getReq = metaStore.get(id);
+          getReq.onerror = () => reject(getReq.error || new Error('IndexedDB meta get failed'));
+          getReq.onsuccess = () => {
+            try {
+              const existingMeta = getReq.result;
+              const currentRev = Number.isFinite(existingMeta?.revision) ? existingMeta.revision : 0;
+              const requestedRev = Number.isFinite(rev) ? rev : 0;
+              nextRevision = Math.max(currentRev + 1, requestedRev);
+              const ts = Number.isFinite(updatedAt) ? updatedAt : Date.now();
+              const deleted = value == null;
 
-        entryStore.put({
-          storeId: id,
-          kind: validKind,
-          key: entryKey,
-          value: deleted ? null : String(value),
-          deleted,
-          updatedAt: ts,
-          rev: nextRevision,
-        });
+              entryStore.put({
+                storeId: id,
+                kind: validKind,
+                key: entryKey,
+                value: deleted ? null : String(value),
+                deleted,
+                updatedAt: ts,
+                rev: nextRevision,
+              });
 
-        metaStore.put({
-          storeId: id,
-          revision: nextRevision,
-          generation: generation ?? existingMeta?.generation ?? '',
-          structs: Array.isArray(existingMeta?.structs) ? existingMeta.structs : [],
-          cleared: false,
-          updatedAt: ts,
-          migratedFromLocalStorage: Boolean(existingMeta?.migratedFromLocalStorage),
+              metaStore.put({
+                storeId: id,
+                revision: nextRevision,
+                generation: generation ?? existingMeta?.generation ?? '',
+                structs: Array.isArray(existingMeta?.structs) ? existingMeta.structs : [],
+                cleared: false,
+                updatedAt: ts,
+                migratedFromLocalStorage: Boolean(existingMeta?.migratedFromLocalStorage),
+              });
+              resolve();
+            } catch (putErr) {
+              try { tx.abort(); } catch {}
+              reject(putErr);
+            }
+          };
         });
 
         await done;
@@ -780,14 +793,26 @@ export class NotesIdbBackend {
         const tx = db.transaction([NOTES_STORE_PROJECTS], 'readwrite');
         const done = txDone(tx);
         const store = tx.objectStore(NOTES_STORE_PROJECTS);
-        const existing = await requestToPromise(store.get(projectKey));
-        const currentRev = Number.isFinite(existing?.revision) ? existing.revision : 0;
-        const nextRev = Number.isFinite(revision) ? Math.max(currentRev + 1, revision) : currentRev + 1;
-        store.put({
-          projectKey,
-          payload,
-          revision: nextRev,
-          updatedAt: Date.now(),
+        await new Promise((resolve, reject) => {
+          const getReq = store.get(projectKey);
+          getReq.onerror = () => reject(getReq.error || new Error('IndexedDB project get failed'));
+          getReq.onsuccess = () => {
+            try {
+              const existing = getReq.result;
+              const currentRev = Number.isFinite(existing?.revision) ? existing.revision : 0;
+              const nextRev = Number.isFinite(revision) ? Math.max(currentRev + 1, revision) : currentRev + 1;
+              store.put({
+                projectKey,
+                payload,
+                revision: nextRev,
+                updatedAt: Date.now(),
+              });
+              resolve();
+            } catch (putErr) {
+              try { tx.abort(); } catch {}
+              reject(putErr);
+            }
+          };
         });
         await done;
       } catch (err) {

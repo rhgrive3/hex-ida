@@ -23,7 +23,8 @@ function indirectBundle(decoded) {
     controlEffect:{ kind:'indirect', target:computedTarget },
     possibleFaults:[],
     origin:decoded.origin,
-    completeness:'exact',
+    completeness:'partial',
+    unknownEffects:{ categories:['control'], reason:'issue-949-indirect-target-unresolved' },
   });
 }
 

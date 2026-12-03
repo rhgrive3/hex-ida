@@ -44,7 +44,8 @@ assert.doesNotThrow(() => exact({
   condition,
   targets: [target(0x2000n), target(0x1004n)],
 }));
-assert.doesNotThrow(() => exact({ kind: 'indirect', target: target(0x2000n), reason: 'computed control transfer' }));
+assert.throws(() => exact({ kind: 'indirect', target: target(0x2000n), reason: 'computed control transfer' }), /machine-effects-exact-has-unresolved-effects/);
+assert.doesNotThrow(() => exact({ kind: 'indirect', target: target(0x2000n), targets: [target(0x2000n)], reason: 'computed control transfer' }));
 assert.throws(() => exact({ kind: 'fallthrough', target: target(0x2000n) }), /machine-effects-control-field-not-allowed/);
 assert.throws(() => exact({ kind: 'branch', target: target(0x2000n), condition }), /machine-effects-control-field-not-allowed/);
 assert.throws(() => exact({ kind: 'conditional-branch', condition, target: target(0x2000n), reason: 'ignored' }), /machine-effects-control-field-not-allowed/);

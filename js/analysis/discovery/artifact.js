@@ -1036,6 +1036,7 @@ function conflictRecordV2(candidate, conflict, index) {
     collisionId: `discovery-collision:${canonicalTypedDigest(payload)}`,
     kind: conflict.kind,
     candidateStart: candidate.start,
+    architectureId: candidate.architectureId ?? 'generic',
     detail: conflict.detail ?? null,
     alternatives: conflict.alternatives ?? [],
     resolution: 'unresolved',

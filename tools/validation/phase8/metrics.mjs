@@ -173,16 +173,38 @@ export function architectureBoundaryViolations(directory = PHASE8_SOURCE_DIRECTO
       // must not know what a flag register is gets reported as generic code
       // knowing what a flag register is.
       let inBlockComment = false;
+      let inTemplate = false;
       lines.forEach((line, index) => {
         let code = '';
+        let quote = inTemplate ? '`' : null;
         for (let position = 0; position < line.length; position += 1) {
+          const ch = line[position];
           if (inBlockComment) {
             if (line.startsWith('*/', position)) { inBlockComment = false; position += 1; }
             continue;
           }
+          if (quote !== null) {
+            code += ch;
+            if (ch === '\\' && position + 1 < line.length) {
+              position += 1;
+              code += line[position];
+              continue;
+            }
+            if (ch === quote) {
+              if (quote === '`') inTemplate = false;
+              quote = null;
+            }
+            continue;
+          }
+          if (ch === '"' || ch === "'" || ch === '`') {
+            quote = ch;
+            if (ch === '`') inTemplate = true;
+            code += ch;
+            continue;
+          }
           if (line.startsWith('/*', position)) { inBlockComment = true; position += 1; continue; }
           if (line.startsWith('//', position)) break;
-          code += line[position];
+          code += ch;
         }
         for (const pattern of patterns) {
           if (pattern.test(code)) {

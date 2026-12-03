@@ -249,6 +249,21 @@ function isU32RingWrappedUse(code, at) {
 }
 
 
+function hasWidenOpAfterCloseParen(afterText) {
+  let depth = 0;
+  for (let i = 0; i < afterText.length; i++) {
+    const c = afterText[i];
+    if (c === '(') depth++;
+    else if (c === ')') {
+      if (depth === 0) {
+        const rest = afterText.slice(i + 1).trimStart();
+        if (/^(?:<<|[+\-*/])/.test(rest)) return true;
+      } else depth--;
+    } else if (depth === 0 && (c === ';' || c === ',')) break;
+  }
+  return false;
+}
+
 function isLow32MaskedUse(code, at, len) {
   let start = at;
   let end = at + len;
@@ -267,6 +282,7 @@ function isLow32MaskedUse(code, at, len) {
   const after = code.slice(end).trimStart();
   const m1 = /^&\s*(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*(?:\s*[)&|^?:,;]|$)/.exec(after);
   if (m1) {
+    if (hasWidenOpAfterCloseParen(after)) return false;
     try {
       const mask = BigInt(m1[1]);
       return mask >= 0n && mask <= 0xFFFFFFFFn;
@@ -275,6 +291,8 @@ function isLow32MaskedUse(code, at, len) {
   if (/\(\s*$/.test(before)) {
     const m2 = /^>>\s*(\d+)[uUlL]*\s*\)\s*&\s*(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*(?:\s*[)&|^?:,;]|$)/.exec(after);
     if (m2) {
+      const afterM2 = after.slice(m2[0].length - (m2[0].endsWith(')') ? 1 : 0));
+      if (hasWidenOpAfterCloseParen(afterM2)) return false;
       const k = Number(m2[1]);
       if (k < 0 || k >= 32) return false;
       try {
@@ -300,7 +318,7 @@ function isUseSafeAsU32(code, at, len) {
   const before = code.slice(0, at).trimEnd();
   const after = code.slice(at + len).trimStart();
   const shM = /^>>\s*(\d+)[uUlL]*(?:\s*[)&|^,;]|$)/.exec(after);
-  if (shM && Number(shM[1]) < 32 && (before === '' || /[(=,&|^?:!]\s*$/.test(before))) return true;
+  if (shM && Number(shM[1]) < 32 && (before === '' || /[(=,&|^?:!]\s*$/.test(before)) && !hasWidenOpAfterCloseParen(after)) return true;
   // Non-negative 32-bit constant comparison (`v == 0`, `v < 10`, `v <= 3u`) is identical for u32 and zero-extended u64
   if (before === '' || /[(?&|!]\s*$/.test(before)) {
     const cmpM = /^(?:[!=]=|[<>]=?)\s*(0[xX][0-9A-Fa-f]+|\d+)([uU]?)([lL]{0,2})(?:\s*[)&|?:,;]|$)/.exec(after);

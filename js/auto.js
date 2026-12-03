@@ -506,7 +506,7 @@ export async function autoAnalyze(opts) {
       || o.objcModel
       || o.swiftModel
     );
-    if (hasWasmBinaryInputs && cancelled()) {
+    if ((hasWasmBinaryInputs || program) && cancelled()) {
       report.notes.push('cancelled');
       return report;
     }

@@ -328,16 +328,25 @@ HexStatus hex_bitfield_struct_scan(
       uint8_t flags = mop.is_store ? HEX_SF_FLAG_WRITE : HEX_SF_FLAG_READ;
       if (is_signed) flags |= HEX_SF_FLAG_SIGNED;
       const uint8_t thint = infer_mem_type_hint(mop.is_float, mop.width, is_signed);
-      emit_obs(off, mop.rn, mop.disp, mop.width, thint, flags);
+      const int32_t eff_disp = mop.is_post_index ? 0 : mop.disp;
+      emit_obs(off, mop.rn, eff_disp, mop.width, thint, flags);
+
+      if (mop.writeback && mop.rn < 31u) {
+        regs[mop.rn] = empty_reg_track();
+      }
 
       if (!mop.is_store && !mop.is_float && mop.rt < 31u) {
-        regs[mop.rt] = RegTrack{
-            is_trackable_struct_base(mop.rn),
-            is_trackable_struct_base(mop.rn) ? mop.rn : kNoReg,
-            is_trackable_struct_base(mop.rn) ? mop.disp : -1,
-            mop.width,
-            false, kNoReg, 0u, false,
-            false, kNoReg, 0u, 0u, false};
+        if (mop.writeback) {
+          regs[mop.rt] = empty_reg_track();
+        } else {
+          regs[mop.rt] = RegTrack{
+              is_trackable_struct_base(mop.rn),
+              is_trackable_struct_base(mop.rn) ? mop.rn : kNoReg,
+              is_trackable_struct_base(mop.rn) ? eff_disp : -1,
+              mop.width,
+              false, kNoReg, 0u, false,
+              false, kNoReg, 0u, 0u, false};
+        }
       }
       continue;
     }

@@ -43,7 +43,10 @@ static bool has_single_eq(Str s) {
   // (?<![=!<>])=(?!=)
   for (uint32_t i = 0u; i < s.n; ++i) {
     if (s.p[i] != '=') continue;
-    bool prev_cmp = (i > 0u && (s.p[i - 1u] == '=' || s.p[i - 1u] == '!' ||
+    bool prev_shift_assign = (i >= 2u && (s.p[i - 1u] == '<' || s.p[i - 1u] == '>') &&
+                              s.p[i - 2u] == s.p[i - 1u]);
+    bool prev_cmp = !prev_shift_assign &&
+                    (i > 0u && (s.p[i - 1u] == '=' || s.p[i - 1u] == '!' ||
                                 s.p[i - 1u] == '<' || s.p[i - 1u] == '>'));
     bool next_eq = (i + 1u < s.n && s.p[i + 1u] == '=');
     if (!prev_cmp && !next_eq) return true;

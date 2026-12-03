@@ -157,7 +157,7 @@ findXrefs = async function findXrefsHardened({ regionId, target, limit, requestI
       const pair = Words.pairedOffset(w);
       let propagated = -1;
       if (pair && pageOf[pair.rn] != null && index - pageAt[pair.rn] <= 8) {
-        const full = pageOf[pair.rn] + pair.imm;
+        const full = BigInt.asUintN(64, pageOf[pair.rn] + pair.imm);
         if (full === want) {
           out.push({
             row: byteOff / 4, addr: pc,
@@ -165,11 +165,11 @@ findXrefs = async function findXrefsHardened({ regionId, target, limit, requestI
           });
           if (out.length >= cap) break;
         }
-        if (!pair.load && !pair.store) {
+        if (!pair.load && !pair.store && !pair.prefetch) {
           pageOf[pair.rd] = full;
           pageAt[pair.rd] = index;
           propagated = pair.rd;
-        } else if (pair.load && pair.rd < 31) {
+        } else if (pair.load && pair.gpDest !== false && pair.rd < 31) {
           pageOf[pair.rd] = null;
           pageAt[pair.rd] = -1;
         }

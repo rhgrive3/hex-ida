@@ -788,13 +788,22 @@ static HexStatus try_emit_arm64_simple_cond_select(
   w.append_str("{\n");
   cur_line++;
 
+  // 32-bit affine expressions before cmp can wrap modulo 2^32 (e.g. INT32_MIN - 1);
+  // delegate to general emitter so 32-bit wraparound and signed comparison stay exact.
+  if (!cmp_is_64 && (cmp_lhs.coeff != 1 || cmp_lhs.bias != 0)) {
+    return HEX_ERR_UNSUPPORTED;
+  }
+
   w.append_str("    return ");
   if (is_unsigned_cond) {
     const bool need_parens = (cmp_lhs.coeff != 1 || cmp_lhs.bias != 0);
-    w.append_str(csel_is_64 ? "(uint64_t)" : "(uint32_t)");
+    w.append_str(cmp_is_64 ? "(uint64_t)" : "(uint32_t)");
     if (need_parens) w.append_char('(');
     emit_affine_val(w, cmp_lhs);
     if (need_parens) w.append_char(')');
+  } else if (!cmp_is_64 && csel_is_64) {
+    w.append_str("(int32_t)");
+    emit_affine_val(w, cmp_lhs);
   } else {
     emit_affine_val(w, cmp_lhs);
   }
@@ -802,7 +811,7 @@ static HexStatus try_emit_arm64_simple_cond_select(
   w.append_str(cond_op);
   w.append_char(' ');
   w.append_u64_dec(cmp_imm);
-  if (is_unsigned_cond) w.append_str(csel_is_64 ? "ULL" : "u");
+  if (is_unsigned_cond) w.append_str(cmp_is_64 ? "ULL" : "u");
   w.append_str(" ? ");
   emit_affine_val(w, csel_true);
   w.append_str(" : ");

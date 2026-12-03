@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { loadConfig, POLICY_VERSION } from "./config.mjs";
 import { estimateTokens, sumTokens } from "./tokens.mjs";
 import { redact, mustNotTransmit } from "./redact.mjs";
@@ -56,10 +57,35 @@ export function createPipeline(overrides = {}) {
   // A persisted runtime mode (from `jev-prune active|shadow|off`) overrides the
   // environment default, because hook/plugin processes are short-lived and
   // cannot carry a shell variable forward.
+  const defaultMode = config.mode;
   const settings = overrides.settings || createSettingsStore({ path: config.statePath });
-  const persisted = overrides.ignorePersistedMode ? {} : settings.load();
-  if (persisted.mode) config.mode = persisted.mode;
-  config.usable = config.enabled && config.mode !== "off" && config.apiKey.length > 0;
+  let lastSettingsSig = undefined;
+
+  function readSettingsSig() {
+    if (!config.statePath) return null;
+    try {
+      const stat = fs.statSync(config.statePath);
+      return `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
+    } catch (error) {
+      if (error && error.code === "ENOENT") return "ENOENT";
+      return null;
+    }
+  }
+
+  function refreshMode(force = false) {
+    if (!overrides.ignorePersistedMode && settings && typeof settings.load === "function") {
+      const sig = overrides.settings ? null : readSettingsSig();
+      if (force || sig === null || sig !== lastSettingsSig) {
+        const persisted = settings.load() || {};
+        config.mode = persisted.mode || defaultMode;
+        lastSettingsSig = sig;
+      }
+    }
+    config.usable = config.enabled && config.mode !== "off" && config.apiKey.length > 0;
+    return { mode: config.mode, usable: config.usable };
+  }
+
+  refreshMode(true);
   const cache =
     overrides.cache ||
     createDecisionCache({ path: config.cachePath, policyVersion: config.policyVersion });
@@ -93,6 +119,7 @@ export function createPipeline(overrides = {}) {
    * @returns {Promise<object>} plan with decisions and stats
    */
   async function plan(rawItems, options = {}) {
+    refreshMode();
     const scope = options.scope || "default";
     const mode = options.mode || config.mode;
     const allowBlocking = options.allowBlockingRequests !== false;
@@ -361,6 +388,7 @@ export function createPipeline(overrides = {}) {
    * critical path).
    */
   async function prewarm(rawItems, options = {}) {
+    refreshMode();
     if (!config.background || !config.usable) return { classified: 0, skipped: true };
     try {
       const scope = options.scope || "default";
@@ -476,6 +504,7 @@ export function createPipeline(overrides = {}) {
     cache,
     metrics,
     client,
+    refreshMode,
     plan,
     apply,
     run,

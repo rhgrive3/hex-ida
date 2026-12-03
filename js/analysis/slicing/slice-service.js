@@ -76,17 +76,19 @@ export class SliceService {
         signal: controller.signal,
       });
 
-      this._session = {
-        binding: binding ? {
-          epoch: binding.epoch ?? 0,
-          sliceIndex: binding.sliceIndex ?? 0,
-          symbolsGen: binding.symbolsGen ?? 0,
-          recoveredTypesRevision: binding.recoveredTypesRevision ?? 0,
-        } : { epoch: 0, sliceIndex: 0, symbolsGen: 0, recoveredTypesRevision: 0 },
-        arch,
-        result,
-        createdAt: Date.now(),
-      };
+      if (!controller.signal.aborted && !signal?.aborted && result?.stopReason !== 'aborted') {
+        this._session = {
+          binding: binding ? {
+            epoch: binding.epoch ?? 0,
+            sliceIndex: binding.sliceIndex ?? 0,
+            symbolsGen: binding.symbolsGen ?? 0,
+            recoveredTypesRevision: binding.recoveredTypesRevision ?? 0,
+          } : { epoch: 0, sliceIndex: 0, symbolsGen: 0, recoveredTypesRevision: 0 },
+          arch,
+          result,
+          createdAt: Date.now(),
+        };
+      }
 
       return result;
     } finally {

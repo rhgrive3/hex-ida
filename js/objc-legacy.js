@@ -419,6 +419,7 @@ async function readMethods(get, listAddr, out, className, prefix, budget, comple
       imp = cleanPointer(get, readWord(get, b, pointerBytes * 2));
     }
     if (imp == null) { markLegacyPartial(completeness, 'method-imp-unresolved', 'incompleteMethodLists'); continue; }
+    if (imp < 0n || imp > 0xffffffffffffffffn) { markLegacyPartial(completeness, 'method-imp-out-of-range', 'incompleteMethodLists'); continue; }
     let implementationProven=!get.requireImplementationProof,implementationValidationReason=null;
     if(typeof get.validateImplementation==='function'){try{const proof=await get.validateImplementation(imp);implementationProven=proof===true||proof?.ok===true;if(!implementationProven)implementationValidationReason=proof?.reason||'method-imp-not-executable';}catch{implementationProven=false;implementationValidationReason='method-imp-validation-error';}}
     if(get.requireImplementationProof&&!implementationProven)markLegacyPartial(completeness,implementationValidationReason||'method-imp-unproven','incompleteMethodLists');

@@ -38,7 +38,7 @@ function validSpImmediateRhs(op) {
   try { immediate = BigInt(op.value); } catch { return false; }
   if (immediate < 0n || immediate > 0xfffn) return false;
   if (op.shift == null) return true;
-  return String(op.shift.op || '').toLowerCase() === 'lsl' && Number(op.shift.amount) === 12;
+  return String(op.shift.op || '').toLowerCase() === 'lsl' && (Number(op.shift.amount) === 0 || Number(op.shift.amount) === 12);
 }
 
 function validRegisterRhs(mnemonic, lhs, rhs) {

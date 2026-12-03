@@ -39,15 +39,32 @@ function rowTitle(item, index) {
   );
 }
 
+function summarizeEvidenceField(value) {
+  if (value == null || value === '') return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'bigint' || typeof value === 'boolean') return String(value);
+  if (typeof value === 'object') {
+    const candidate = value.summary ?? value.label ?? value.text ?? value.name ?? value.reason ?? value.kind ?? value.type ?? value.id ?? null;
+    if (candidate != null && candidate !== '' && typeof candidate !== 'object') return String(candidate);
+    return '';
+  }
+  return '';
+}
+
+function evidenceAddress(item) {
+  const evidence = item?.evidence ?? null;
+  return item?.address ?? evidence?.address ?? evidence?.addr ?? evidence?.target ?? evidence?.functionAddress ?? null;
+}
+
 function rowSubtitle(item) {
   const evidence = item?.evidence ?? null;
   const bits = [];
-  const address = item?.address ?? evidence?.address ?? evidence?.addr ?? null;
+  const address = evidenceAddress(item);
   if (address != null) bits.push(addressText(address));
-  const detail = item?.detail ?? evidence?.detail ?? null;
-  if (detail != null && detail !== '') bits.push(String(detail));
-  const source = item?.source ?? evidence?.source ?? null;
-  if (source != null && source !== '' && source !== detail) bits.push(String(source));
+  const detailText = summarizeEvidenceField(item?.detail ?? evidence?.detail ?? null);
+  if (detailText) bits.push(detailText);
+  const sourceText = summarizeEvidenceField(item?.source ?? evidence?.source ?? null);
+  if (sourceText && sourceText !== detailText) bits.push(sourceText);
   return bits.join(' · ');
 }
 
@@ -171,11 +188,13 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
       const stack = h('div', 'ui-evidence-stack');
       rows.slice(0, MAX_RENDERED_EVIDENCE).forEach((item, index) => {
         const verdict = typeof item?.verdict === 'string' ? item.verdict.toLowerCase() : 'unverified';
+        const rowAddr = safeNonNegativeBigInt(evidenceAddress(item));
         stack.append(listRow({
           title:rowTitle(item, index),
           subtitle:rowSubtitle(item),
           meta:verdict,
           badge:evidenceBadge(badgeVerdict(verdict)),
+          ...(rowAddr != null ? { onClick:() => router.navigate(`/code/${rowAddr.toString()}`) } : {}),
         }));
       });
 

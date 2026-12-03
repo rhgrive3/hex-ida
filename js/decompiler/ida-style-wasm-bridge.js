@@ -181,10 +181,11 @@ function encodeDwarfStackVars(dwarfStackVars) {
     if (v.base === 'sp_post' || v.baseKind === HEX_FRAME_DWARF_BASE_SP_POST) baseKind = HEX_FRAME_DWARF_BASE_SP_POST;
     else if (v.base === 'fp' || v.baseKind === HEX_FRAME_DWARF_BASE_FP) baseKind = HEX_FRAME_DWARF_BASE_FP;
     let flags = 0;
-    if (v.kind === 'array' || (Array.isArray(v.dims) && v.dims.length > 0)) flags |= HEX_FRAME_DWARF_IS_ARRAY;
-    if (v.kind === 'struct' || Boolean(v.structName)) flags |= HEX_FRAME_DWARF_IS_STRUCT;
+    const kind = typeof v.kind === 'string' ? v.kind : '';
+    if (kind === 'array' || Boolean(v.isArray) || (Array.isArray(v.dims) && v.dims.length > 0)) flags |= HEX_FRAME_DWARF_IS_ARRAY;
+    if (kind === 'struct' || Boolean(v.isStruct) || Boolean(v.structName)) flags |= HEX_FRAME_DWARF_IS_STRUCT;
     if (v.isSigned === true) flags |= HEX_FRAME_DWARF_IS_SIGNED;
-    if (v.kind === 'pointer') flags |= HEX_FRAME_DWARF_IS_PTR;
+    if (kind === 'pointer' || Boolean(v.isPtr)) flags |= HEX_FRAME_DWARF_IS_PTR;
     entries.push({
       offset: Math.trunc(offset) | 0,
       byteSize: Math.trunc(byteSize) >>> 0,
@@ -797,10 +798,13 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
       .map((ln) => formatFinalLine(null, 0, ln, '', 'decl', ln.trim() === '', usesObjects));
     // Insert right before the function signature (after #include/typedef compile prelude) so stdint types are in scope.
     let insertAt = 0;
-    for (let i = finalLines.length - 1; i >= 1; i--) {
-      const t = rawLineText(finalLines[i]).trim();
-      const prev = rawLineText(finalLines[i - 1]).trim();
-      if (t === '{' && /\)\s*$/.test(prev)) {
+    const CTRL_HEAD_RE = /^(?:if|else\s+if|while|for|switch)\s*\(/;
+    for (let i = 1; i < finalLines.length; i++) {
+      const rawCur = rawLineText(finalLines[i]);
+      const rawPrev = rawLineText(finalLines[i - 1]);
+      const t = rawCur.trim();
+      const prev = rawPrev.trim();
+      if (t === '{' && !/^\s/.test(rawCur) && !/^\s/.test(rawPrev) && /\)\s*$/.test(prev) && !CTRL_HEAD_RE.test(prev)) {
         insertAt = i - 1;
         break;
       }
