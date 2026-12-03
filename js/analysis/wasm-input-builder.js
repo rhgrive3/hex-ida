@@ -11,6 +11,8 @@
  */
 
 import { SYM_STUB, SYM_POINTER } from '../symbols.js';
+import { RangeReader } from '../bytesource/range-reader.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 
 export const MAX_CODE_BYTES = 32 * 1024 * 1024;
 export const MAX_SECTION_BYTES = 16 * 1024 * 1024;
@@ -126,21 +128,30 @@ function sectionPackPriority(seg, sec) {
   return -1;
 }
 
-async function readBlobSlice(file, start, length, signal = null) {
+async function readBlobSlice(file, start, length, signal = null, reader = null) {
   if (signal?.aborted) return null;
-  if (!file || typeof file.slice !== 'function') return null;
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length) || start < 0 || length <= 0) {
     return null;
   }
+  const rr = reader instanceof RangeReader ? reader : (file instanceof RangeReader ? file : null);
+  if (rr) {
+    if (start >= rr.size) return null;
+    const clampedLen = Math.min(length, rr.size - start);
+    if (clampedLen <= 0) return null;
+    return await rr.read(start, clampedLen, { signal });
+  }
+  if (!file || typeof file.slice !== 'function') return null;
   const fileSize = toSafeNonNegInt(file.size);
   if (fileSize != null) {
     if (start >= fileSize) return null;
     const clampedLen = Math.min(length, fileSize - start);
     if (clampedLen <= 0) return null;
-    const blob = file.slice(start, start + clampedLen);
-    const buf = await blob.arrayBuffer();
-    if (signal?.aborted) return null;
-    return new Uint8Array(buf);
+    const tempReader = RangeReader.fromBlob(file);
+    try {
+      return await tempReader.read(start, clampedLen, { signal });
+    } finally {
+      tempReader.clear();
+    }
   }
   const blob = file.slice(start, start + length);
   const buf = await blob.arrayBuffer();
@@ -484,6 +495,9 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
     const rawLen = toSafeNonNegInt(toBigIntOrNull(primaryExec.size));
     if (absOff != null && rawLen != null && rawLen > 0) {
       const readLen = Math.min(rawLen, MAX_CODE_BYTES);
+      if (rawLen > MAX_CODE_BYTES) {
+        recordFallback('wasm_input_builder:size-limit');
+      }
       codeBytes = await readBlobSlice(file, absOff, readLen, signal);
     }
   }

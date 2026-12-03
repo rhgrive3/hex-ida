@@ -1,0 +1,154 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { open, writeFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  RangeReader,
+  RangeReaderError,
+  DEFAULT_PAGE_SIZE,
+  DEFAULT_MAX_CACHED_BYTES,
+  IPAD_MAX_CACHED_BYTES,
+} from '../../js/bytesource/range-reader.js';
+import { resetAllTelemetry, getFallbackCount } from '../../js/core/wasm-telemetry.js';
+
+function makePatternBytes(len) {
+  const u8 = new Uint8Array(len);
+  for (let i = 0; i < len; i++) u8[i] = (i * 31 + 17) & 0xff;
+  return u8;
+}
+
+test('RangeReader.fromBytes provides zero-copy view, read, scalars, and c-strings', async () => {
+  const buf = makePatternBytes(1024);
+  // Write known u32le at 16, u64le at 24, c-string at 64
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(16, 0xdeadbeef, true);
+  dv.setBigUint64(24, 0x1122334455667788n, true);
+  const strBytes = new TextEncoder().encode('hello_objc_selector\0trailing');
+  buf.set(strBytes, 64);
+
+  const reader = RangeReader.fromBytes(buf);
+  assert.equal(reader.size, 1024);
+
+  const slice = await reader.read(16, 4);
+  assert.equal(slice.buffer, buf.buffer, 'fromBytes must not copy underlying buffer');
+  assert.equal(await reader.readU32LE(16), 0xdeadbeef);
+  assert.equal(await reader.readU64LE(24), 0x1122334455667788n);
+  assert.equal(await reader.readCString(64, 128), 'hello_objc_selector');
+  assert.equal(await reader.readCString(64, 5), 'hello');
+
+  const syncView = reader.view(16, 4);
+  assert.ok(syncView instanceof Uint8Array);
+  assert.equal(syncView.byteLength, 4);
+  assert.equal(reader.view(2000, 4), null);
+});
+
+test('RangeReader.fromBlob reads via Blob.slice with LRU eviction and sync view()', async () => {
+  const raw = makePatternBytes(256 * 1024); // 256 KiB
+  const blob = new Blob([raw]);
+  const reader = RangeReader.fromBlob(blob, {
+    pageSize: 16 * 1024,
+    maxPageSize: 64 * 1024,
+    maxCachedBytes: 32 * 1024, // holds at most 2 pages
+    maxConcurrency: 2,
+  });
+  assert.equal(reader.size, raw.byteLength);
+  assert.equal(reader.view(0, 16), null, 'uncached range must return null synchronously');
+
+  const first = await reader.read(100, 64);
+  assert.deepEqual(first, raw.subarray(100, 164));
+  // Now page 0 is cached, so view() succeeds
+  const v0 = reader.view(100, 64);
+  assert.deepEqual(v0, raw.subarray(100, 164));
+
+  // Cross-page read spanning page 0 and page 1
+  const cross = await reader.read(16 * 1024 - 8, 16);
+  assert.deepEqual(cross, raw.subarray(16 * 1024 - 8, 16 * 1024 + 8));
+
+  // Reading pages 2 and 3 must evict pages 0 and 1 (maxCachedBytes = 32 KiB)
+  await reader.read(2 * 16 * 1024, 16);
+  await reader.read(3 * 16 * 1024, 16);
+  const st = reader.stats();
+  assert.ok(st.cachedBytes <= 32 * 1024, `cachedBytes (${st.cachedBytes}) must stay <= 32 KiB`);
+  assert.ok(st.evictions >= 2, `expected >=2 evictions, got ${st.evictions}`);
+  assert.equal(reader.view(0, 16), null, 'evicted page 0 must return null from view()');
+  assert.ok(reader.view(3 * 16 * 1024, 16) !== null, 'most recent page 3 must remain resident');
+});
+
+test('RangeReader.fromFileHandle reads accurately from disk and respects close()', async () => {
+  const tmpFile = path.join(os.tmpdir(), `hex-rr-test-${process.pid}-${Date.now()}.bin`);
+  const raw = makePatternBytes(96 * 1024);
+  await writeFile(tmpFile, raw);
+  const fh = await open(tmpFile, 'r');
+  try {
+    const reader = RangeReader.fromFileHandle(fh, raw.byteLength, { pageSize: 8 * 1024, maxCachedBytes: 32 * 1024 });
+    const mid = await reader.read(40960, 1024);
+    assert.deepEqual(mid, raw.subarray(40960, 41984));
+    const tail = await reader.read(raw.byteLength - 128, 128);
+    assert.deepEqual(tail, raw.subarray(raw.byteLength - 128));
+    assert.ok(reader.stats().bytesRead <= 24 * 1024, 'must only read touched pages, not whole file');
+  } finally {
+    await fh.close();
+    await rm(tmpFile, { force: true });
+  }
+});
+
+test('RangeReader enforces bounds, safe-integer limit, AbortSignal, and WorkBudget', async () => {
+  resetAllTelemetry();
+  const reader = RangeReader.fromBlob(new Blob([makePatternBytes(4096)]), {
+    pageSize: 1024,
+    maxCachedBytes: 4096,
+  });
+
+  // Out-of-range throws RangeReaderError with reason='out-of-range'
+  await assert.rejects(
+    () => reader.read(4090, 16),
+    (err) => err instanceof RangeReaderError && err instanceof RangeError && err.reason === 'out-of-range'
+  );
+
+  // tryRead returns structured { ok: false, reason }
+  const res = await reader.tryRead(5000, 4);
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'out-of-range');
+
+  // Size > 2^53 - 1 rejected with reason='size-exceeds-safe-integer' and fallback telemetry
+  assert.throws(
+    () => new RangeReader({ size: BigInt(Number.MAX_SAFE_INTEGER) + 1n, readRaw: async () => new Uint8Array(0) }),
+    (err) => err instanceof RangeReaderError && err.reason === 'size-exceeds-safe-integer'
+  );
+  assert.ok(getFallbackCount('range_reader:size-limit') >= 1);
+
+  // AbortSignal cancellation
+  const ac = new AbortController();
+  ac.abort(new Error('cancelled'));
+  await assert.rejects(
+    () => reader.read(0, 16, { signal: ac.signal }),
+    (err) => err instanceof RangeReaderError && err.reason === 'aborted'
+  );
+
+  // WorkBudget exhaustion
+  let remaining = 1;
+  const fakeBudget = {
+    get exhausted() { return remaining < 0; },
+    spend(n = 1) { remaining -= n; return remaining >= 0; },
+  };
+  await reader.read(0, 16, { budget: fakeBudget }); // spends 1 -> remaining 0 (ok)
+  await assert.rejects(
+    () => reader.read(1024, 16, { budget: fakeBudget }), // spends 1 -> remaining -1 (exhausted)
+    (err) => err instanceof RangeReaderError && err.reason === 'budget-exhausted'
+  );
+  assert.ok(getFallbackCount('range_reader:budget-exhausted') >= 1);
+});
+
+test('RangeReader.toByteSource shares cache with ByteSource consumers', async () => {
+  const raw = makePatternBytes(64 * 1024);
+  const reader = RangeReader.fromBlob(new Blob([raw]), { pageSize: 16 * 1024, maxCachedBytes: 64 * 1024 });
+  const bs = reader.toByteSource();
+  assert.equal(bs.size, BigInt(raw.byteLength));
+  const a = await bs.read(0n, 32);
+  assert.deepEqual(a, raw.subarray(0, 32));
+  assert.ok(reader.view(0, 32) !== null, 'ByteSource read must populate shared RangeReader cache');
+  assert.equal(DEFAULT_PAGE_SIZE, 64 * 1024);
+  assert.equal(DEFAULT_MAX_CACHED_BYTES, 64 * 1024 * 1024);
+  assert.equal(IPAD_MAX_CACHED_BYTES, 32 * 1024 * 1024);
+});

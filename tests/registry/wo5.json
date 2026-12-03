@@ -57,7 +57,27 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/bytesource/objc-range-reader-parity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/bytesource/range-reader.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/bytesource/worker-and-wasm-builder-wo5.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/cache/wave1-cache-runtime-hardening.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/fuzz/binary-header-fuzz.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -1033,6 +1053,11 @@
       "needs": [
         "playwright"
       ]
+    },
+    {
+      "path": "tests/perf/large-binary-wo5.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/performance/elf-sparse-symbol-termination-scan.test.mjs",

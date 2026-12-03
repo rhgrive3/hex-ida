@@ -97,7 +97,31 @@ function decodeAsciiUnrolled(bytes, off, end) {
   return out;
 }
 
-function createImageReader(bytes, sections) {
+function normalizeVaRanges(sections, totalFileSize = Infinity) {
+  if (!Array.isArray(sections)) return [];
+  const out = [];
+  for (let i = 0; i < sections.length; i++) {
+    const s = sections[i];
+    if (!s || typeof s !== 'object') continue;
+    const va = toBigIntSafe(s.address ?? s.vaddr ?? s.addr ?? s.vmAddr ?? s.va);
+    const foffRaw = s.fileOffset ?? s.offset ?? s.fileOff ?? s.foff;
+    const foff = typeof foffRaw === 'bigint' ? Number(foffRaw) : Number(foffRaw);
+    const sizeRaw = s.size ?? s.byteLength ?? s.fileSize ?? 0;
+    const size = typeof sizeRaw === 'bigint' ? Number(sizeRaw) : Number(sizeRaw);
+    const fsizeRaw = s.fileSize ?? s.size ?? s.byteLength ?? 0;
+    const fsize = typeof fsizeRaw === 'bigint' ? Number(fsizeRaw) : Number(fsizeRaw);
+    if (va == null || !Number.isFinite(foff) || foff < 0 || !Number.isFinite(size) || size <= 0) continue;
+    const clampedFsize = Math.min(Math.max(0, Number.isFinite(fsize) ? fsize : size), Math.max(0, totalFileSize - foff));
+    if (clampedFsize <= 0) continue;
+    const vaEnd = va + BigInt(size);
+    const safeNum = vaEnd <= MAX_SAFE_BIG;
+    out.push({ va, vaEnd, vaNum: safeNum ? Number(va) : NaN, vaEndNum: safeNum ? Number(vaEnd) : NaN, fsize: clampedFsize });
+  }
+  out.sort((a, b) => (a.va < b.va ? -1 : a.va > b.va ? 1 : 0));
+  return out;
+}
+
+function createImageReader(bytes, sections, vaSections = null, totalFileSize = Infinity) {
   const bytesLen = bytes.length;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const nodeBuf = HAS_NODE_BUFFER
@@ -245,6 +269,36 @@ function createImageReader(bytes, sections) {
     return readCStringAtOff(off, maxLen, false);
   };
 
+  const vaRanges = vaSections ? normalizeVaRanges(vaSections, totalFileSize) : secs;
+  const vaCount = vaRanges.length;
+  let lastVaRange = null;
+  const hasMappedVa = (va) => {
+    if (!vaSections) return vaToOffset(va) >= 0;
+    if (lastVaRange !== null && va >= lastVaRange.va && va < lastVaRange.vaEnd) return true;
+    let lo = 0, hi = vaCount - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const cur = vaRanges[mid];
+      if (va < cur.va) hi = mid - 1;
+      else if (va >= cur.vaEnd) lo = mid + 1;
+      else { lastVaRange = cur; return true; }
+    }
+    return false;
+  };
+  const hasMappedVaNum = (vaNum) => {
+    if (!vaSections) return vaToOffsetNum(vaNum) >= 0;
+    if (lastVaRange !== null && vaNum >= lastVaRange.vaNum && vaNum < lastVaRange.vaEndNum) return true;
+    let lo = 0, hi = vaCount - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const cur = vaRanges[mid];
+      if (vaNum < cur.vaNum) hi = mid - 1;
+      else if (vaNum >= cur.vaEndNum) lo = mid + 1;
+      else { lastVaRange = cur; return true; }
+    }
+    return false;
+  };
+
   return {
     secs,
     u32,
@@ -254,6 +308,8 @@ function createImageReader(bytes, sections) {
     findSection,
     vaToOffset,
     vaToOffsetNum,
+    hasMappedVa,
+    hasMappedVaNum,
     readU32Off,
     readI32Off,
     readU64Off,
@@ -284,16 +340,16 @@ function decodeObjcPointerFast(raw, imageBase, pointerFormat, stripPac, reader) 
     const target = raw & U43_MASK;
     if (target === 0n) return null;
     if (pointerFormat === 1 || pointerFormat === 10) {
-      if (!reader || reader.vaToOffset(target) >= 0) return target;
+      if (!reader || reader.hasMappedVa(target)) return target;
       if (imageBase > 0n) {
         const rebased = imageBase + target;
-        if (rebased <= U64_MAX && reader.vaToOffset(rebased) >= 0) return rebased;
+        if (rebased <= U64_MAX && reader.hasMappedVa(rebased)) return rebased;
       }
       return target;
     }
     const rebased = imageBase + target;
-    if (rebased <= U64_MAX && (!reader || reader.vaToOffset(rebased) >= 0)) return rebased;
-    if (reader && target >= imageBase && reader.vaToOffset(target) >= 0) return target;
+    if (rebased <= U64_MAX && (!reader || reader.hasMappedVa(rebased))) return rebased;
+    if (reader && target >= imageBase && reader.hasMappedVa(target)) return target;
     return rebased <= U64_MAX ? rebased : null;
   }
 
@@ -304,32 +360,32 @@ function decodeObjcPointerFast(raw, imageBase, pointerFormat, stripPac, reader) 
         const offset = raw & U32_MASK;
         if (offset > 0n) {
           const authRebase = imageBase + offset;
-          if (authRebase <= U64_MAX && (!reader || reader.vaToOffset(authRebase) >= 0)) {
+          if (authRebase <= U64_MAX && (!reader || reader.hasMappedVa(authRebase))) {
             return authRebase;
           }
         }
       }
       const stripped = raw & U48_MASK;
-      if (reader && reader.vaToOffset(stripped) >= 0) return stripped;
+      if (reader && reader.hasMappedVa(stripped)) return stripped;
     }
     return null;
   }
 
   // Raw VA in known section or code
   if (imageBase > 0n && raw >= imageBase) {
-    if (!reader || reader.vaToOffset(raw) >= 0) return raw;
+    if (!reader || reader.hasMappedVa(raw)) return raw;
   }
 
   // Chained offset rebase (low 36 bits relative to imageBase)
   if (imageBase > 0n) {
     const cand = imageBase + (raw & U36_MASK);
-    if (cand > imageBase && (!reader || reader.vaToOffset(cand) >= 0)) return cand;
+    if (cand > imageBase && (!reader || reader.hasMappedVa(cand))) return cand;
   }
 
   // PAC-stripped VA fallback
   if (stripPac) {
     const stripped = raw & U48_MASK;
-    if (stripped > 0n && (!reader || reader.vaToOffset(stripped) >= 0)) return stripped;
+    if (stripped > 0n && (!reader || reader.hasMappedVa(stripped))) return stripped;
   }
 
   return null;
@@ -360,16 +416,16 @@ function decodeObjcPointerNum(lo, hi, imageBaseNum, pointerFormat, stripPac, rea
     const target = ((hi & 0x7ff) * TWO_POW_32) + lo;
     if (target === 0) return -1;
     if (pointerFormat === 1 || pointerFormat === 10) {
-      if (reader.vaToOffsetNum(target) >= 0) return target;
+      if (reader.hasMappedVaNum(target)) return target;
       if (imageBaseNum > 0) {
         const rebased = imageBaseNum + target;
-        if (reader.vaToOffsetNum(rebased) >= 0) return rebased;
+        if (reader.hasMappedVaNum(rebased)) return rebased;
       }
       return target;
     }
     const rebased = imageBaseNum + target;
-    if (reader.vaToOffsetNum(rebased) >= 0) return rebased;
-    if (target >= imageBaseNum && reader.vaToOffsetNum(target) >= 0) return target;
+    if (reader.hasMappedVaNum(rebased)) return rebased;
+    if (target >= imageBaseNum && reader.hasMappedVaNum(target)) return target;
     return rebased;
   }
 
@@ -378,10 +434,10 @@ function decodeObjcPointerNum(lo, hi, imageBaseNum, pointerFormat, stripPac, rea
     if (stripPac && imageBaseNum > 0) {
       if (pointerFormat == null && (hi & 0x40000000) === 0 && lo > 0) {
         const authRebase = imageBaseNum + lo;
-        if (reader.vaToOffsetNum(authRebase) >= 0) return authRebase;
+        if (reader.hasMappedVaNum(authRebase)) return authRebase;
       }
       const stripped = ((hi & 0xffff) * TWO_POW_32) + lo;
-      if (reader.vaToOffsetNum(stripped) >= 0) return stripped;
+      if (reader.hasMappedVaNum(stripped)) return stripped;
     }
     return -1;
   }
@@ -389,7 +445,7 @@ function decodeObjcPointerNum(lo, hi, imageBaseNum, pointerFormat, stripPac, rea
   // Raw VA in known section (only representable accurately in Number when hi <= 0x1fffff)
   if (imageBaseNum > 0 && hi <= 0x1fffff) {
     const rawNum = (hi * TWO_POW_32) + lo;
-    if (rawNum >= imageBaseNum && reader.vaToOffsetNum(rawNum) >= 0) return rawNum;
+    if (rawNum >= imageBaseNum && reader.hasMappedVaNum(rawNum)) return rawNum;
   }
 
   // Chained offset rebase (low 36 bits relative to imageBase)
@@ -397,14 +453,14 @@ function decodeObjcPointerNum(lo, hi, imageBaseNum, pointerFormat, stripPac, rea
     const low36 = ((hi & 0xf) * TWO_POW_32) + lo;
     if (low36 > 0) {
       const cand = imageBaseNum + low36;
-      if (reader.vaToOffsetNum(cand) >= 0) return cand;
+      if (reader.hasMappedVaNum(cand)) return cand;
     }
   }
 
   // PAC-stripped VA fallback (low 48 bits)
   if (stripPac) {
     const stripped = ((hi & 0xffff) * TWO_POW_32) + lo;
-    if (stripped > 0 && reader.vaToOffsetNum(stripped) >= 0) return stripped;
+    if (stripped > 0 && reader.hasMappedVaNum(stripped)) return stripped;
   }
 
   return -1;
@@ -466,7 +522,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
   const stripPac = opts.stripPac !== false;
   const maxClasses = Number.isInteger(opts.maxClasses) && opts.maxClasses > 0 ? opts.maxClasses : DEFAULT_MAX_CLASSES;
 
-  const reader = createImageReader(rawBytes, sections);
+  const reader = createImageReader(rawBytes, sections, opts.vaSections || null, opts.totalFileSize ?? Infinity);
   const bytesLen = reader.bytesLen;
   const u32 = reader.u32;
   const i32 = reader.i32;
@@ -894,4 +950,192 @@ export function resolveStrippedObjcMethods(opts = {}) {
       elapsedMs: Number((t1 - t0).toFixed(2)),
     },
   };
+}
+
+import { RangeReader } from '../../bytesource/range-reader.js';
+import { recordFallback } from '../../core/wasm-telemetry.js';
+
+const OBJC_DEFAULT_MAX_PACKED_BYTES = 64 * 1024 * 1024;
+
+function objcSectionPriority(name, segname, sec) {
+  if (sec && sec.zerofill) return -1;
+  const n = String(name || '');
+  if (n.startsWith('__objc_')) return 0;
+  if (n === '__text' || (sec && sec.exec && n === '__text')) return -1;
+  if (n === '__stubs' || n === '__stub_helper' || n === '__unwind_info' || n === '__eh_frame' || n === '__gcc_except_tab') return -1;
+  if (sec && sec.exec) return -1;
+  if (n === '__cstring' || n === '__objc_methname' || n === '__objc_classname' || n === '__objc_methtype') return 1;
+  if (n === '__const' || n === '__data_const' || n === '__auth_const' || n === '__cfstring') return 2;
+  if (n === '__data' || n === '__got' || n === '__auth_got' || n === '__la_symbol_ptr' || n === '__nl_symbol_ptr') return 3;
+  // Include all remaining non-executable data/metadata sections (e.g., __swift5_*, __constg_swiftt)
+  return 4;
+}
+
+/**
+ * WO-5 L3: Resolve stripped ObjC methods via RangeReader without whole-file arrayBuffer().
+ * Reads only ObjC/const/cstring/data sections and packs them into a compact buffer so
+ * binaries of any size (including 170+ MiB) work with byte-identical results to whole-file mode.
+ */
+export async function resolveStrippedObjcMethodsFromReader(opts = {}) {
+  const {
+    reader: rawReader,
+    file,
+    sections,
+    imageBase,
+    textLo,
+    textHi,
+    pointerFormat,
+    stripPac = true,
+    maxClasses,
+    signal,
+    budget,
+    maxPackedBytes = OBJC_DEFAULT_MAX_PACKED_BYTES,
+  } = opts;
+
+  const ownsReader = !(rawReader instanceof RangeReader);
+  const reader = rawReader instanceof RangeReader
+    ? rawReader
+    : RangeReader.fromAny(rawReader || file);
+
+  const reasons = [];
+  let sizeTruncated = false;
+  try {
+    const fileSize = reader.size;
+    if (!Array.isArray(sections) || sections.length === 0 || fileSize <= 0) {
+      return {
+        classes: [],
+        methodsByIMP: new Map(),
+        classSymbols: new Map(),
+        ivarSymbols: new Map(),
+        completeness: 'complete',
+        truncated: false,
+        reasons,
+        stats: { classListCount: 0, catListCount: 0, classesRecovered: 0, methodsRecovered: 0, elapsedMs: 0, packedBytes: 0 },
+      };
+    }
+
+    const candidates = [];
+    for (let i = 0; i < sections.length; i++) {
+      const s = sections[i];
+      if (!s || typeof s !== 'object') continue;
+      const name = String(s.name || s.sectname || '');
+      const segname = String(s.segment || s.segname || '');
+      const prio = objcSectionPriority(name, segname, s);
+      if (prio < 0) continue;
+      const foffRaw = s.fileOffset ?? s.offset ?? s.fileOff ?? s.foff;
+      const foff = typeof foffRaw === 'bigint' ? Number(foffRaw) : Number(foffRaw);
+      const fsizeRaw = s.fileSize ?? s.size ?? s.byteLength ?? 0;
+      const fsize = typeof fsizeRaw === 'bigint' ? Number(fsizeRaw) : Number(fsizeRaw);
+      if (!Number.isSafeInteger(foff) || foff < 0 || !Number.isSafeInteger(fsize) || fsize <= 0) continue;
+      if (foff >= fileSize) continue;
+      const clamped = Math.min(fsize, fileSize - foff);
+      if (clamped <= 0) continue;
+      candidates.push({ sec: s, prio, foff, clamped });
+    }
+
+    // Select sections in priority order within maxPackedBytes, then lay out in file-offset order
+    // preserving relative spacing for adjacent sections (when total span <= maxPackedBytes)
+    // so reads match whole-file layout byte-for-byte without reading __text.
+    candidates.sort((a, b) => a.prio - b.prio || a.foff - b.foff);
+    const selected = [];
+    let selectedSum = 0;
+    for (const c of candidates) {
+      if (selectedSum + c.clamped > maxPackedBytes) {
+        sizeTruncated = true;
+        continue;
+      }
+      selected.push(c);
+      selectedSum += c.clamped;
+    }
+    selected.sort((a, b) => a.foff - b.foff);
+
+    const minFoff = selected.length ? selected[0].foff : 0;
+    const maxEnd = selected.length ? Math.max(...selected.map((c) => c.foff + c.clamped)) : 0;
+    const span = maxEnd - minFoff;
+    const useContiguousSpan = selected.length > 0 && span <= maxPackedBytes && (minFoff & 7) === 0;
+
+    const chosen = [];
+    let totalPacked = 0;
+    if (useContiguousSpan) {
+      totalPacked = span;
+      // Include every non-zerofill section whose file extent lies inside [minFoff, maxEnd)
+      // so vaToOffset matches whole-file resolution 100% identically without reading __text.
+      for (let i = 0; i < sections.length; i++) {
+        const s = sections[i];
+        if (!s || typeof s !== 'object' || s.zerofill) continue;
+        const foffRaw = s.fileOffset ?? s.offset ?? s.fileOff ?? s.foff;
+        const foff = typeof foffRaw === 'bigint' ? Number(foffRaw) : Number(foffRaw);
+        const fsizeRaw = s.fileSize ?? s.size ?? s.byteLength ?? 0;
+        const fsize = typeof fsizeRaw === 'bigint' ? Number(fsizeRaw) : Number(fsizeRaw);
+        if (!Number.isSafeInteger(foff) || foff < minFoff || !Number.isSafeInteger(fsize) || fsize <= 0) continue;
+        const clamped = Math.min(fsize, fileSize - foff);
+        if (clamped > 0 && foff + clamped <= maxEnd) {
+          chosen.push({ sec: s, foff, clamped, packedOff: foff - minFoff });
+        }
+      }
+    } else {
+      for (const c of selected) {
+        const alignedOff = (totalPacked + 7) & ~7;
+        if (alignedOff + c.clamped > maxPackedBytes) {
+          sizeTruncated = true;
+          continue;
+        }
+        chosen.push({ ...c, packedOff: alignedOff });
+        totalPacked = alignedOff + c.clamped;
+      }
+    }
+
+    if (sizeTruncated) {
+      recordFallback('objc_method_recovery:size-limit');
+      reasons.push('objc_method_recovery:size-limit');
+    }
+
+    const packed = new Uint8Array(totalPacked);
+    if (useContiguousSpan) {
+      // Stream contiguous metadata span in <= 2 MiB chunks via RangeReader
+      const CHUNK = 2 * 1024 * 1024;
+      for (let off = 0; off < span; off += CHUNK) {
+        const take = Math.min(CHUNK, span - off);
+        const slice = await reader.read(minFoff + off, take, { signal, budget });
+        packed.set(slice, off);
+      }
+    } else {
+      for (const item of chosen) {
+        const slice = await reader.read(item.foff, item.clamped, { signal, budget });
+        packed.set(slice, item.packedOff);
+      }
+    }
+
+    const packedSections = chosen.map((item) => ({
+      ...item.sec,
+      offset: item.packedOff,
+      fileOffset: item.packedOff,
+      fileSize: item.clamped,
+    }));
+
+    const result = resolveStrippedObjcMethods({
+      bytes: packed,
+      sections: packedSections,
+      vaSections: sections,
+      totalFileSize: fileSize,
+      imageBase,
+      textLo,
+      textHi,
+      pointerFormat,
+      stripPac,
+      maxClasses,
+    });
+    if (sizeTruncated) {
+      result.truncated = true;
+      result.completeness = 'partial';
+    }
+    result.reasons = reasons;
+    if (result.stats) {
+      result.stats.packedBytes = totalPacked;
+      result.stats.readerBytesRead = reader.stats().bytesRead;
+    }
+    return result;
+  } finally {
+    if (ownsReader) reader.clear();
+  }
 }

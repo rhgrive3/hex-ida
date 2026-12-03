@@ -5,6 +5,7 @@
  * store・worker・ビューアと、画面の枠（タイトルバー、ツールバー、状態表示）、
  * それに panels.js のシート群をつなぐ。
  */
+import { RangeReader } from './bytesource/range-reader.js';
 import { regionContainingAddress } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { scanBinaryRegionsCrypto } from './analysis/crypto-entropy.js';
@@ -1407,54 +1408,58 @@ export class App {
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
       this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
       const allRegions = this.store.get('regions') || [];
-      let fileBytes = null;
       const hasObjc = allRegions.some((r) => r.section === '__objc_classlist' || r.section === '__objc_catlist');
       if (hasObjc && this.symbols?.funcs?.length > 0) {
         try {
           const file = this.store.get('file');
-          if (file && Number(file.size) > 0 && Number(file.size) <= 64 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
-            const { resolveStrippedObjcMethods } = await import('./analysis/apple/objc-method-resolver.js');
-            fileBytes = new Uint8Array(await file.arrayBuffer());
-            const bytes = fileBytes;
-            const sl = this.currentSlice?.() || null;
-            const textRegion = allRegions.find((r) => r.section === '__text' && r.size > 0n) || allRegions.find((r) => r.exec && r.size > 0n) || null;
-            const imageBase = sl?.info?.textVM != null ? BigInt(sl.info.textVM) : (textRegion ? (BigInt(textRegion.vmAddr) & ~0xfffn) : 0x100000000n);
-            const sections = allRegions.map((r) => ({
-              name: r.section || r.name || '',
-              segname: r.segment || '',
-              addr: BigInt(r.vmAddr ?? 0n),
-              size: BigInt(r.size ?? 0n),
-              offset: Number(r.fileOffset ?? 0),
-            }));
-            const execRegs = allRegions.filter((r) => r.exec && r.size > 0n);
-            const textLo = execRegs.length ? execRegs.reduce((m, r) => (BigInt(r.vmAddr) < m ? BigInt(r.vmAddr) : m), BigInt(execRegs[0].vmAddr)) : 0n;
-            const textHi = execRegs.length ? execRegs.reduce((m, r) => { const e = BigInt(r.vmAddr) + BigInt(r.size); return e > m ? e : m; }, 0n) : 0n;
-            const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
-            const objc = resolveStrippedObjcMethods({ bytes, sections, imageBase, textLo, textHi, pointerFormat, stripPac: true });
-            const objcNames = [];
-            if (objc?.methodsByIMP?.size) {
-              for (const [imp, info] of objc.methodsByIMP) {
-                if (!info?.className || !info?.selector) continue;
-                const prefix = info.classMethod ? '+' : '-';
-                objcNames.push({ addr: imp, name: info.categoryName ? `${prefix}[${info.className}(${info.categoryName}) ${info.selector}]` : `${prefix}[${info.className} ${info.selector}]` });
+          if (file && Number(file.size) > 0 && (typeof file.slice === 'function' || file instanceof Uint8Array || typeof file.read === 'function')) {
+            const { resolveStrippedObjcMethodsFromReader } = await import('./analysis/apple/objc-method-resolver.js');
+            const reader = RangeReader.fromAny(file);
+            try {
+              const sl = this.currentSlice?.() || null;
+              const textRegion = allRegions.find((r) => r.section === '__text' && r.size > 0n) || allRegions.find((r) => r.exec && r.size > 0n) || null;
+              const imageBase = sl?.info?.textVM != null ? BigInt(sl.info.textVM) : (textRegion ? (BigInt(textRegion.vmAddr) & ~0xfffn) : 0x100000000n);
+              const sections = allRegions.map((r) => ({
+                name: r.section || r.name || '',
+                segname: r.segment || '',
+                addr: BigInt(r.vmAddr ?? 0n),
+                size: BigInt(r.size ?? 0n),
+                offset: Number(r.fileOffset ?? 0),
+              }));
+              const execRegs = allRegions.filter((r) => r.exec && r.size > 0n);
+              const textLo = execRegs.length ? execRegs.reduce((m, r) => (BigInt(r.vmAddr) < m ? BigInt(r.vmAddr) : m), BigInt(execRegs[0].vmAddr)) : 0n;
+              const textHi = execRegs.length ? execRegs.reduce((m, r) => { const e = BigInt(r.vmAddr) + BigInt(r.size); return e > m ? e : m; }, 0n) : 0n;
+              const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
+              const objc = await resolveStrippedObjcMethodsFromReader({ reader, sections, imageBase, textLo, textHi, pointerFormat, stripPac: true });
+              const objcNames = [];
+              if (objc?.methodsByIMP?.size) {
+                for (const [imp, info] of objc.methodsByIMP) {
+                  if (!info?.className || !info?.selector) continue;
+                  const prefix = info.classMethod ? '+' : '-';
+                  objcNames.push({ addr: imp, name: info.categoryName ? `${prefix}[${info.className}(${info.categoryName}) ${info.selector}]` : `${prefix}[${info.className} ${info.selector}]` });
+                }
               }
+              if (objcNames.length) {
+                this.symbols.addNames(objcNames, { source: 'objc-metadata', confidence: 1, confirmed: true });
+                this.symbols.addFunctions(objcNames.map((x) => x.addr), { source: 'objc-metadata', confidence: 1, confirmed: true });
+                this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
+              }
+            } finally {
+              reader.clear();
             }
-            if (objcNames.length) {
-              this.symbols.addNames(objcNames, { source: 'objc-metadata', confidence: 1, confirmed: true });
-              this.symbols.addFunctions(objcNames.map((x) => x.addr), { source: 'objc-metadata', confidence: 1, confirmed: true });
-              this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
-            }
-          } else if (file && Number(file.size) > 64 * 1024 * 1024) {
-            recordFallback('objc_method_recovery:skipped_file_too_large');
           }
-        } catch { /* best effort */ }
+        } catch (err) {
+          recordFallback('objc_method_recovery:error');
+        }
       }
       const hasSwift = allRegions.some((r) => /^__swift5_/.test(r.section || ''));
       if (hasSwift && this.symbols?.funcs?.length > 0 && !this.swiftModel) {
         try {
-          await this.ensureSwift({ bytes: fileBytes });
+          await this.ensureSwift();
           this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
-        } catch { /* best effort */ }
+        } catch (err) {
+          recordFallback('swift_metadata_recovery:error');
+        }
       }
       if(this.symbols?.funcs?.length>0){
         const fmt=String(this.store.get('fileInfo')?.formatId||this.store.get('fileInfo')?.format||'').toLowerCase();
@@ -3766,26 +3771,24 @@ export class App {
     this.swiftBusyEpoch = epoch;
     producerState.promise = (async () => {
       try {
-        let localBytes = null;
+        let localReader = null;
+        let ownsLocalReader = false;
         if (!this.patches?.size) {
-          if (opts.bytes instanceof Uint8Array && opts.bytes.byteLength > 0) {
-            localBytes = opts.bytes;
+          if (opts.reader instanceof RangeReader) {
+            localReader = opts.reader;
+          } else if (opts.bytes instanceof Uint8Array && opts.bytes.byteLength > 0) {
+            localReader = RangeReader.fromBytes(opts.bytes);
+            ownsLocalReader = true;
           } else {
             const file = this.store.get('file');
-            if (file && Number(file.size) > 0 && Number(file.size) <= 64 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
-              try {
-                const buf = await file.arrayBuffer();
-                if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
-                if (!this.patches?.size) localBytes = new Uint8Array(buf);
-              } catch (error) {
-                if (controller.signal.aborted || error?.name === 'AbortError') throw error;
-                localBytes = null;
-              }
+            if (file && Number(file.size) > 0 && (typeof file.slice === 'function' || file instanceof Uint8Array || typeof file.read === 'function')) {
+              localReader = RangeReader.fromAny(file);
+              ownsLocalReader = true;
             }
           }
         }
         const localRegions = [];
-        if (localBytes) {
+        if (localReader) {
           for (let i = 0; i < regions.length; i++) {
             const r = regions[i];
             if (!r || r.id === 'raw' || r.zerofill || r.fileOffset == null || r.vmAddr == null) continue;
@@ -3799,7 +3802,7 @@ export class App {
         }
         const read = async (addr, len) => {
           if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
-          if (localBytes && localRegions.length > 0 && !this.patches?.size && addr != null && typeof addr !== 'boolean' && !(typeof addr === 'string' && !addr.trim())) {
+          if (localReader && localRegions.length > 0 && !this.patches?.size && addr != null && typeof addr !== 'boolean' && !(typeof addr === 'string' && !addr.trim())) {
             try {
               const at = BigInt(addr);
               const want = Math.min(Number(len) || 256, 1 << 20);
@@ -3810,15 +3813,18 @@ export class App {
                   if (at >= r.vmAddr && at < r.vmEnd) {
                     if (at + wantBig <= r.vmEnd) {
                       const off = Number(r.fileOffset + (at - r.vmAddr));
-                      if (Number.isSafeInteger(off) && off >= 0 && off + want <= localBytes.length) {
-                        return localBytes.subarray(off, off + want);
+                      if (Number.isSafeInteger(off) && off >= 0 && off + want <= localReader.size) {
+                        return await localReader.read(off, want, { signal: controller.signal });
                       }
                     }
                     break;
                   }
                 }
               }
-            } catch { /* fall back to backend.readAt */ }
+            } catch (error) {
+              if (controller.signal.aborted || error?.name === 'AbortError' || error?.reason === 'aborted') throw error;
+              /* fall back to backend.readAt */
+            }
           }
           const request = this.backend.readAt(addr, len, false, { priority:opts.priority === 'background' ? 'background' : 'current' });
           const onAbort = () => request.cancel?.();

@@ -1,5 +1,7 @@
 import { asByteSource, detectBinary, openBinarySource, parseMachOSource } from '../binary/index.js';
 import { CachedByteSource } from '../bytesource/cached.js';
+import { RangeReader, DEFAULT_PAGE_SIZE, MAX_CONTIGUOUS_PAGE_SIZE, DEFAULT_MAX_CACHED_BYTES } from '../bytesource/range-reader.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { describeBinaryImage } from './describe.js';
 import { fingerprintVendors } from '../knowledge/index.js';
 import { hashByteSource } from './hash.js';
@@ -18,7 +20,7 @@ const SCAN_BLOCK = 256 * 1024;
 const SEARCH_LIMIT = 1000;
 const STRINGS_LIMIT = 500_000;
 const MAX_STRING_CHARS = 400;
-const SUBTLE_SHA256_MAX_BYTES = 64 * 1024 * 1024;
+const SUBTLE_SHA256_MAX_BYTES = 1 * 1024 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: false });
 
 let file = null;
@@ -292,11 +294,17 @@ async function handle(msg, signal) {
   }
 }
 
-function createSource(input) {
+function createSource(input, opts = {}) {
   const base = asByteSource(input, { maxReadLength: 8 * 1024 * 1024 });
-  const cached = new CachedByteSource(base, { pageSize: 256 * 1024, maxCachedBytes: 8 * 1024 * 1024 });
-  cached.__rawSource = base;
-  return cached;
+  const reader = RangeReader.fromByteSource(base, {
+    pageSize: opts.pageSize ?? DEFAULT_PAGE_SIZE,
+    maxPageSize: opts.maxPageSize ?? MAX_CONTIGUOUS_PAGE_SIZE,
+    maxCachedBytes: opts.maxCachedBytes ?? DEFAULT_MAX_CACHED_BYTES,
+  });
+  const adapted = reader.toByteSource({ maxReadLength: 8 * 1024 * 1024 });
+  adapted.__rawSource = base;
+  adapted.__rangeReader = reader;
+  return adapted;
 }
 
 function sha256BytesToHex(bytes) {
@@ -532,7 +540,10 @@ async function prefetchDwarfSections(selected, signal) {
       : BigInt(sec.fileSize ?? sec.size ?? 0);
     if (rawSize <= 0n) continue;
     totalBytes += rawSize;
-    if (totalBytes > BigInt(DWARF_PREFETCH_MAX_BYTES)) return null;
+    if (totalBytes > BigInt(DWARF_PREFETCH_MAX_BYTES)) {
+      recordFallback('dwarf_prefetch:size-limit');
+      return null;
+    }
     if (key === 'debug_info') hasDebugInfo = true;
     matched.push({ key, sec, size: Number(rawSize) });
   }
