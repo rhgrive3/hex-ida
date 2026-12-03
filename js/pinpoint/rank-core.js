@@ -366,7 +366,24 @@ export function rankAndDecideFieldCandidates(candidates, universe, opts = {}) {
     hasUnverifiedNameRival: unverifiedRival,
     ...(o.maxVerdict ? { maxVerdict: o.maxVerdict } : {}),
   };
-  const decision = decide(ranked, decideOpts);
+  // recallLane 降格は順位決定のみに使い、margin 計算では全候補中の最大 logOdds ライバルを必ず対抗馬とする。
+  // これにより recallLane 側により高い logOdds の競合が存在する場合の偽 confirmed（margin 過大評価）を防ぐ。
+  let decideList = ranked;
+  if (ranked.length >= 2) {
+    let bestRivalIdx = 1;
+    let bestRivalLo = ranked[1]?.fusion?.logOdds ?? -Infinity;
+    for (let i = 2; i < ranked.length; i++) {
+      const lo = ranked[i]?.fusion?.logOdds ?? -Infinity;
+      if (lo > bestRivalLo) {
+        bestRivalLo = lo;
+        bestRivalIdx = i;
+      }
+    }
+    if (bestRivalIdx !== 1) {
+      decideList = [ranked[0], ranked[bestRivalIdx]];
+    }
+  }
+  const decision = decide(decideList, decideOpts);
   const missing = Array.isArray(decision.missing) ? decision.missing.slice() : [];
   let verdict = decision.verdict;
 

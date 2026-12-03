@@ -326,3 +326,62 @@ test('narrowFieldCandidates: stronger tier with heavier negative evidence (type-
   assert.equal(ranked.candidates[0]?.key, 'Lib#0#_RetryCount');
   assert.ok(ranked.margin > 0, `expected positive margin, got ${ranked.margin}`);
 });
+
+test('rankAndDecideFieldCandidates: margin uses highest logOdds rival even when placed in recallLane (no false confirmed)', async () => {
+  const { rankAndDecideFieldCandidates } = await import('../js/pinpoint/rank-core.js');
+  const { evidence } = await import('../js/evidence.js');
+
+  const top = {
+    key: 'App._top',
+    cls: 'App',
+    askedByName: false,
+    askedBySequence: false,
+    askedByWords: true,
+    recallLane: false,
+    verified: true,
+    evidence: [
+      evidence('field-name-words', 1),
+      evidence('storage-consistent', 1),
+      evidence('selector-match', 0.67),
+      evidence('accessor-name', 1),
+      evidence('getter-verified', 1),
+      evidence('setter-verified', 1),
+    ],
+  };
+  const weakPrimary = {
+    key: 'Sdk._weakPrimary',
+    cls: 'Sdk',
+    askedByName: false,
+    askedBySequence: true,
+    askedByWords: false,
+    recallLane: false,
+    verified: true,
+    evidence: [
+      evidence('field-name-contains', 1),
+      evidence('third-party-class', 1),
+      evidence('storage-consistent', 1),
+      evidence('getter-verified', 1),
+    ],
+  };
+  const strongRecall = {
+    key: 'Sdk._strongRecall',
+    cls: 'Sdk',
+    askedByName: false,
+    askedBySequence: false,
+    askedByWords: true,
+    recallLane: true,
+    verified: true,
+    evidence: [
+      evidence('field-name-words', 1),
+      evidence('storage-consistent', 1),
+      evidence('selector-match', 1),
+      evidence('accessor-name', 1),
+      evidence('getter-verified', 1),
+      evidence('setter-verified', 1),
+    ],
+  };
+
+  const ranked = rankAndDecideFieldCandidates([top, weakPrimary, strongRecall], 500, {});
+  assert.equal(ranked.candidates[0]?.key, 'App._top');
+  assert.notEqual(ranked.verdict, 'confirmed', 'strong rival in recallLane must prevent false confirmed');
+});
