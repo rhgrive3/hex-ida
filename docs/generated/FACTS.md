@@ -4,24 +4,24 @@
 
 ## WASM Engine (`wasm/hex_engine.wasm`)
 
-- Raw bytes: **2,966,371 B**
-- Gzip-9 bytes (Node): **1,070,777 B** (±0.5% across zlib versions)
-- Exports: **303** / Imports: **0**
+- Raw bytes: **2,990,875 B**
+- Gzip-9 bytes (Node): **1,079,793 B** (±0.5% across zlib versions)
+- Exports: **304** / Imports: **0**
 
 ## Test Registry (`G-REGISTERED`)
 
-- Registered tests: **4896** (unregistered baseline: **0**)
-- Known-failing (with deadlines): **149**
-- By owner: COMMON=3698, WO-1=218, WO-2=198, WO-3=53, WO-4=203, WO-5=526
+- Registered tests: **4900** (unregistered baseline: **0**)
+- Known-failing (with deadlines): **270**
+- By owner: COMMON=3698, WO-1=222, WO-2=198, WO-3=57, WO-4=199, WO-5=526
 
 ## Assertion Strength (`G-STRENGTH`)
 
-- Tracked test files: **5082**
-- Total assertions: **117,193** (weakenings: 4)
+- Tracked test files: **5086**
+- Total assertions: **117,439** (weakenings: 4)
 
 ## Silent Catches (`G-SILENT`)
 
-- Total: **709** (WO1=125, WO2=296, WO3=20, WO4=90, WO5=178)
+- Total: **693** (WO1=125, WO2=296, WO3=0, WO4=94, WO5=178)
 
 ## Active WO-2 Quality Gates
 

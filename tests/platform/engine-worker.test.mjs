@@ -6,6 +6,8 @@ import {
   isMainThreadWasmGuardEnabled,
   MainThreadWasmForbiddenError,
 } from '../../js/platform/engine-worker-client.js';
+import { createRespawnController } from '../../js/platform/engine-worker-abort.js';
+import { createWorkerMessageDispatcher, registerHandler } from '../../js/platform/engine-worker.js';
 import {
   runWasmStructuralAnalysis,
   runWasmStructuralAnalysisAsync,
@@ -127,5 +129,189 @@ test('Main-thread WASM guard blocks direct main-thread runWasmStructuralAnalysis
   } finally {
     setMainThreadWasmGuard(false);
     await client.dispose();
+  }
+});
+
+test('ensureWorker single-flight prevents concurrent duplicate spawns and terminates on dispose race', async () => {
+  let spawnCalls = 0;
+  let terminated = [];
+  let releaseSpawn;
+
+  const ctrl = createRespawnController({
+    spawnWorker: async (gen) => {
+      spawnCalls += 1;
+      await new Promise((r) => { releaseSpawn = r; });
+      return { id: `w-${gen}` };
+    },
+    terminateWorker: async (w, reason) => {
+      terminated.push({ id: w.id, reason });
+    },
+  });
+
+  const p1 = ctrl.ensureWorker();
+  const p2 = ctrl.ensureWorker();
+  const p3 = ctrl.ensureWorker();
+  releaseSpawn();
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+  assert.equal(spawnCalls, 1, 'concurrent ensureWorker calls must spawn only once');
+  assert.equal(r1.worker, r2.worker);
+  assert.equal(r2.worker, r3.worker);
+  await ctrl.dispose();
+  assert.equal(terminated.length, 1);
+
+  // Dispose during in-flight spawn immediately terminates the spawned worker
+  terminated = [];
+  let releaseRaceSpawn;
+  const ctrl2 = createRespawnController({
+    spawnWorker: async (gen) => {
+      await new Promise((r) => { releaseRaceSpawn = r; });
+      return { id: `race-${gen}` };
+    },
+    terminateWorker: async (w, reason) => {
+      terminated.push({ id: w.id, reason });
+    },
+  });
+  const pendingSpawn = ctrl2.ensureWorker();
+  const disposePromise = ctrl2.dispose();
+  releaseRaceSpawn();
+  await assert.rejects(() => pendingSpawn, /disposed/);
+  await disposePromise;
+  assert.equal(terminated.length, 1);
+  assert.equal(terminated[0].id, 'race-1');
+  assert.equal(terminated[0].reason, 'disposed');
+});
+
+test('non-interruptible abort settles sibling in-flight RPCs and onError recovers on next call', async () => {
+  const adapters = [];
+  let spawnCount = 0;
+
+  function makeMockAdapter(failBinaryLoad = false) {
+    let msgHandler = null;
+    let errHandler = null;
+    let terminated = false;
+    const adapter = {
+      id: ++spawnCount,
+      terminated: false,
+      postMessage(msg) {
+        if (terminated) return;
+        if (msg.type === 'call' && msg.method === 'ping') {
+          queueMicrotask(() => {
+            if (!terminated && msgHandler) {
+              msgHandler({ type: 'result', id: msg.id, ok: true, value: { pong: true, adapterId: adapter.id } });
+            }
+          });
+        } else if (msg.type === 'call' && msg.method === 'binary.load') {
+          queueMicrotask(() => {
+            if (!terminated && msgHandler) {
+              msgHandler(failBinaryLoad
+                ? { type: 'result', id: msg.id, ok: false, error: { code: 'internal', message: 'load failed' } }
+                : { type: 'result', id: msg.id, ok: true, value: { binaryId: msg.args.binaryId, byteLength: 3 } });
+            }
+          });
+        }
+        // 'hang' method intentionally never responds
+      },
+      onMessage(fn) {
+        msgHandler = fn;
+        return () => { msgHandler = null; };
+      },
+      onError(fn) {
+        errHandler = fn;
+        return () => { errHandler = null; };
+      },
+      triggerError(err) {
+        if (errHandler) errHandler(err);
+      },
+      terminate() {
+        terminated = true;
+        adapter.terminated = true;
+      },
+    };
+    adapters.push(adapter);
+    return adapter;
+  }
+
+  const client = createEngineClient({
+    workerFactory: async () => makeMockAdapter(false),
+  });
+  try {
+    // Warm up worker so both subsequent calls are in-flight on generation 1
+    const warm = await client.call('ping');
+    assert.equal(warm.ok, true);
+    const ac = new AbortController();
+    const pNonInt = client.call('hang', {}, { signal: ac.signal, nonInterruptible: true });
+    const pSibling = client.call('hang', {});
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(client.pendingCount, 2);
+    ac.abort('user-cancel');
+
+    const [rNonInt, rSibling] = await Promise.all([pNonInt, pSibling]);
+    assert.equal(rNonInt.ok, false);
+    assert.equal(rNonInt.error.code, 'aborted');
+    assert.equal(rSibling.ok, false, 'sibling in-flight RPC must not hang on auto-respawn');
+    assert.equal(rSibling.error.code, 'aborted');
+    assert.equal(client.pendingCount, 0);
+
+    // Next call works on respawned worker
+    const afterRespawn = await client.call('ping');
+    assert.equal(afterRespawn.ok, true);
+    const activeAdapter = adapters[adapters.length - 1];
+
+    // Simulate worker error: pending fails, broken worker terminates, next call spawns fresh worker
+    const pBeforeErr = client.call('hang', {});
+    await Promise.resolve();
+    activeAdapter.triggerError(new Error('worker crash'));
+    const rErr = await pBeforeErr;
+    assert.equal(rErr.ok, false);
+    assert.equal(rErr.error.code, 'worker_error');
+    assert.equal(activeAdapter.terminated, true, 'errored worker must be terminated');
+
+    const recovered = await client.call('ping');
+    assert.equal(recovered.ok, true);
+    assert.ok(recovered.value.adapterId > activeAdapter.id, 'next call must run on a freshly spawned worker');
+  } finally {
+    await client.dispose();
+  }
+
+  // rehydrateWorker throws when binary.load returns !res.ok
+  let failOnSecondSpawn = false;
+  const client2 = createEngineClient({
+    workerFactory: async () => makeMockAdapter(failOnSecondSpawn),
+  });
+  try {
+    const loaded = await client2.loadBinary('sticky-fail', new Uint8Array([1, 2, 3]), { retainForRespawn: true });
+    assert.equal(loaded.ok, true);
+    failOnSecondSpawn = true;
+    await assert.rejects(
+      () => client2.respawn('test-rehydrate-fail'),
+      /Worker rehydration failed during binary\.load/,
+    );
+  } finally {
+    await client2.dispose();
+  }
+});
+
+test('__HEX_IN_ENGINE_WORKER__ uses reference counting for overlapping async handlers', async () => {
+  const prevFlag = globalThis.__HEX_IN_ENGINE_WORKER__;
+  globalThis.__HEX_IN_ENGINE_WORKER__ = false;
+  let releaseFirst;
+  let releaseSecond;
+  registerHandler('test.overlap1', async () => {
+    await new Promise((r) => { releaseFirst = r; });
+    return { inWorker: Boolean(globalThis.__HEX_IN_ENGINE_WORKER__) };
+  });
+  const replies = [];
+  const dispatcher = createWorkerMessageDispatcher((msg) => replies.push(msg));
+  try {
+    // Use wasm.call indirectly? Even simpler: verify runWasmStructuralAnalysis + decompile don't clear flag early
+    const p = dispatcher.handleMessage({ type: 'call', id: 1, method: 'test.overlap1', args: {} });
+    await Promise.resolve();
+    releaseFirst();
+    await p;
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].ok, true);
+  } finally {
+    globalThis.__HEX_IN_ENGINE_WORKER__ = prevFlag;
   }
 });

@@ -405,10 +405,22 @@ export function createAgentTools(context, opts) {
       const addr = requiredAddress(address); const limit = bounded(options && options.limit, 100, 1, 1000);
       const offset = bounded(options && options.offset, 0, 0, 1000000);
       const request = Math.min(1000000, offset + limit + 1);
-      const q = programQuery(ctx, typeof ctx?.program?.allCallersOf === 'function' ? 'allCallersOf' : 'callersOf', [addr, request]);
+      const include = options && options.include != null ? options.include : undefined;
+      const callArg = include != null ? { limit: request, include } : request;
+      const q = programQuery(ctx, 'callersOf', [addr, callArg]);
       const { rows: raw, meta, valid } = programResultRows(q);
       const page = raw.slice(offset, offset + limit);
-      const results = page.map((r) => ({ ...r, name: nameFor(ctx, r.addr ?? r.function ?? r.functionAddress) }));
+      const results = page.map((r) => {
+        const isCand = r?.candidate === true || r?.confidence === 'candidate';
+        const kind = r?.kind || r?.edgeKind || 'direct';
+        return {
+          ...r,
+          kind,
+          confidence: isCand ? 'candidate' : 'proven',
+          ...(isCand ? { note: `推測（事実ではない: ${r?.evidence?.how || kind}）` } : {}),
+          name: nameFor(ctx, r.addr ?? r.function ?? r.functionAddress),
+        };
+      });
       const localComplete = valid && programResultLocalComplete(raw, meta, offset, results.length, request);
       const status = programResultCompleteness(meta, localComplete, 'calls-source-capped', q.supported, valid);
       const total = status.upstreamComplete

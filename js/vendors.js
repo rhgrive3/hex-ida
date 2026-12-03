@@ -38,9 +38,10 @@ const VENDOR_PATTERNS = [
   { vendor: 'Crypto++', kind: 'crypto', re: /\bCryptoPP::/ },
   { vendor: 'Apple StoreKit', kind: 'purchase', re: /^_?\$s8StoreKit|^_+SK(?:Payment|Product|Receipt|Storefront|Store)/ },
   { vendor: 'AppLovin', kind: 'ads', re: /applovin|\bmax(mediation|adview|reward)/i },
+  { vendor: 'AppLovin MAX', kind: 'ads', re: /^MA(?:Banner|Rewarded|Interstitial|Native|AppOpen|Ad(?:View|Format|Info|Error|Load)?|Sdk|Mediation|Adapter)/ },
   /* Meta's FB-prefixed ad classes (FBInterstitialAd, FBAdView …) must not fall into the generic `interstitialad` rule below. */
   { vendor: 'Meta Audience Network', kind: 'ads', re: /^_?FB(?:Ad[A-Z]|NativeAd|NativeBannerAd|InterstitialAd|RewardedVideoAd|RewardedInterstitialAd|MediaView|AudienceNetwork)/ },
-  { vendor: 'Google Mobile Ads', kind: 'ads', re: /admob|googlemobileads|gadmob|interstitialad|\bgad(?:rewarded|interstitial|banner|native|appopen|ad[a-z])/i, textRe: /admob|googlemobileads|gadmob/i },
+  { vendor: 'Google Mobile Ads', kind: 'ads', re: /admob|googlemobileads|gadmob|interstitialad|\bgad(?:rewarded|interstitial|banner|native|appopen|ad[a-z])/i, textRe: /admob|googlemobileads|gadmob|\bGAD(?:Ad[A-Z]|Rewarded|Interstitial|Banner|Native|AppOpen|MobileAds|Request)/ },
   { vendor: 'Unity Ads', kind: 'ads', re: /unityads|unityservices|unityanalytics/i },
   { vendor: 'Vungle', kind: 'ads', re: /vungle|liftoff/i },
   { vendor: 'Tapjoy', kind: 'ads', re: /tapjoy/i },
@@ -81,7 +82,7 @@ const VENDOR_PATTERNS = [
   { vendor: 'Leanplum', kind: 'marketing', re: /leanplum/i },
   { vendor: 'Swrve', kind: 'marketing', re: /swrve/i },
   { vendor: 'OneSignal', kind: 'marketing', re: /onesignal/i },
-  { vendor: 'Helpshift', kind: 'support', re: /helpshift/i },
+  { vendor: 'Helpshift', kind: 'support', re: /helpshift|^HS(?:Chat|SDK|Session|Support|Core|FAQ|Conversation|Campaign)/i },
   { vendor: 'Zendesk', kind: 'support', re: /zendesk/i },
 
   { vendor: 'Google Toolbox', kind: 'library', re: /gtmsession|gtmapp|googletoolbox/i },

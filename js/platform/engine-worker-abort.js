@@ -72,8 +72,20 @@ export function createRespawnController({
   let worker = null;
   let generation = 0;
   let respawnCount = 0;
+  let spawningPromise = null;
   let respawningPromise = null;
   let disposed = false;
+
+  async function safeTerminate(target, reason) {
+    if (!target) return;
+    try {
+      await terminateWorker(target, reason);
+    } catch (err) {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn(`[engine-worker-abort] terminate error (${reason}):`, err);
+      }
+    }
+  }
 
   async function ensureWorker() {
     if (disposed) {
@@ -81,12 +93,30 @@ export function createRespawnController({
     }
     if (respawningPromise) {
       await respawningPromise;
+      if (disposed) {
+        throw new Error('Engine worker client has been disposed');
+      }
     }
-    if (!worker) {
-      generation += 1;
-      worker = await spawnWorker(generation);
+    if (worker) {
+      return { worker, generation };
     }
-    return { worker, generation };
+    if (!spawningPromise) {
+      spawningPromise = (async () => {
+        const nextGen = generation + 1;
+        const spawned = await spawnWorker(nextGen);
+        if (disposed) {
+          await safeTerminate(spawned, 'disposed');
+          throw new Error('Engine worker client has been disposed');
+        }
+        generation = nextGen;
+        worker = spawned;
+        return { worker, generation };
+      })();
+      spawningPromise.finally(() => {
+        spawningPromise = null;
+      }).catch(() => {});
+    }
+    return spawningPromise;
   }
 
   async function respawn(reason = 'aborted-long-wasm-call') {
@@ -95,23 +125,41 @@ export function createRespawnController({
       return respawningPromise;
     }
     respawningPromise = (async () => {
-      const prev = worker;
-      worker = null;
-      if (prev) {
+      if (spawningPromise) {
         try {
-          await terminateWorker(prev, reason);
+          await spawningPromise;
         } catch (err) {
           if (typeof console !== 'undefined' && typeof console.warn === 'function') {
-            console.warn('[engine-worker-abort] terminate error during respawn:', err);
+            console.warn('[engine-worker-abort] prior spawn failed before respawn:', err);
           }
         }
       }
+      const prev = worker;
+      worker = null;
+      await safeTerminate(prev, reason);
       if (disposed) return null;
-      generation += 1;
+      const nextGen = generation + 1;
+      generation = nextGen;
       respawnCount += 1;
-      worker = await spawnWorker(generation);
+      const spawned = await spawnWorker(nextGen);
+      if (disposed) {
+        await safeTerminate(spawned, 'disposed');
+        return null;
+      }
+      worker = spawned;
       if (typeof onRespawn === 'function') {
-        await onRespawn(worker, generation, reason);
+        try {
+          await onRespawn(spawned, nextGen, reason);
+        } catch (err) {
+          if (worker === spawned) worker = null;
+          await safeTerminate(spawned, 'rehydrate_failed');
+          throw err;
+        }
+        if (disposed) {
+          if (worker === spawned) worker = null;
+          await safeTerminate(spawned, 'disposed');
+          return null;
+        }
       }
       return { worker, generation };
     })();
@@ -123,24 +171,26 @@ export function createRespawnController({
     }
   }
 
+  async function invalidateWorker(targetWorker, reason = 'worker_error') {
+    if (!targetWorker) return false;
+    if (worker === targetWorker) {
+      worker = null;
+    }
+    await safeTerminate(targetWorker, reason);
+    return true;
+  }
+
   async function dispose() {
     disposed = true;
     const prev = worker;
     worker = null;
-    if (prev) {
-      try {
-        await terminateWorker(prev, 'disposed');
-      } catch (err) {
-        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
-          console.warn('[engine-worker-abort] terminate error during dispose:', err);
-        }
-      }
-    }
+    await safeTerminate(prev, 'disposed');
   }
 
   return {
     ensureWorker,
     respawn,
+    invalidateWorker,
     dispose,
     get currentWorker() { return worker; },
     get generation() { return generation; },

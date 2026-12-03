@@ -7,13 +7,15 @@
  *  2. Online mode (default unless --offline): verifies each run_id via
  *     `gh api repos/{owner}/{repo}/actions/runs/{run_id}` (head_sha, conclusion, workflow path)
  *     using a local cache (.cache/ledger-evidence-cache.json) to respect GitHub API rate limits.
- *  3. docs/ARCH_CONSOLIDATION_LEDGER.md contains no unverified fabricated claims
+ *  3. Phase status consistency: a `done` phase must not have a non-`done` prerequisite.
+ *  4. docs/ARCH_CONSOLIDATION_LEDGER.md contains no unverified fabricated claims
  *     (e.g. "13 pass, 2 skipped").
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { checkPhaseStatusConsistency } from './phase-order.mjs';
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const PHASES_REL = 'docs/ledger/phases.json';
@@ -65,6 +67,9 @@ export function checkLedgerEvidence({
   if (/13 pass,\s*2 skipped/i.test(md)) {
     errors.push(`${LEDGER_REL}: contains unbacked "13 pass, 2 skipped" claim (prohibited by WO-2 §4.5)`);
   }
+
+  // A phase may be `done` only when every phase it requires is `done`.
+  errors.push(...checkPhaseStatusConsistency(data));
 
   const cachePath = path.join(repoRoot, CACHE_REL);
   const cache = offline ? {} : loadCache(cachePath);

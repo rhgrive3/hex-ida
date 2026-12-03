@@ -18,6 +18,18 @@ export const STRUCTURAL_ANALYSIS_STAGES = Object.freeze([
   'goals',
 ]);
 
+const STAGE_REPORT_KEY = Object.freeze({
+  functions: 'functions',
+  calls: 'callEdges',
+  objc_swift: 'objcSwift',
+  class_hierarchy: 'classHierarchy',
+  notable: 'notable',
+  findings: 'findings',
+  goals: 'goals',
+});
+
+const REPORT_ARRAY_KEYS = Object.freeze(Object.values(STAGE_REPORT_KEY));
+
 function canonicalSortByKey(list, keyFn) {
   return list.slice().sort((a, b) => {
     const ka = String(keyFn(a));
@@ -26,13 +38,149 @@ function canonicalSortByKey(list, keyFn) {
   });
 }
 
+function itemsForStageFromInput(inp, stage) {
+  switch (stage) {
+    case 'functions':
+      return canonicalSortByKey(Array.isArray(inp.functions) ? inp.functions : [], (f) => f.addr ?? f.id ?? f.name ?? '');
+    case 'calls':
+      return canonicalSortByKey(Array.isArray(inp.calls) ? inp.calls : [], (e) => `${e.from ?? ''}->${e.to ?? ''}`);
+    case 'objc_swift':
+      return canonicalSortByKey(Array.isArray(inp.objcSwift) ? inp.objcSwift : [], (m) => m.name ?? m.selector ?? '');
+    case 'class_hierarchy':
+      return canonicalSortByKey(Array.isArray(inp.classes) ? inp.classes : [], (c) => c.name ?? '');
+    case 'notable':
+      return canonicalSortByKey(Array.isArray(inp.notable) ? inp.notable : [], (n) => n.addr ?? n.name ?? '');
+    case 'findings':
+      return canonicalSortByKey(Array.isArray(inp.findings) ? inp.findings : [], (f) => `${f.id ?? ''}:${f.text ?? ''}`);
+    case 'goals':
+      return canonicalSortByKey(Array.isArray(inp.goals) ? inp.goals : [], (g) => g.id ?? '');
+    default:
+      return [];
+  }
+}
+
+function fnv1aHex(str) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= (code + i) & 0xffff;
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
+function computeInputSignature(inp) {
+  const counts = {};
+  const canonical = {};
+  for (const stage of STRUCTURAL_ANALYSIS_STAGES) {
+    const items = itemsForStageFromInput(inp, stage);
+    counts[stage] = items.length;
+    canonical[stage] = items;
+  }
+  const digest = fnv1aHex(JSON.stringify(canonical));
+  return { counts, digest };
+}
+
+function validateCheckpoint(checkpoint, inputSignature) {
+  if (!checkpoint || typeof checkpoint !== 'object' || Array.isArray(checkpoint)) {
+    throw new TypeError('Invalid ResumableStructuralAnalysis checkpoint: expected a non-null object');
+  }
+  if (checkpoint.schemaVersion !== 1) {
+    throw new RangeError(
+      `Invalid checkpoint schemaVersion: expected 1, got ${String(checkpoint.schemaVersion)}`,
+    );
+  }
+  if (
+    !Number.isInteger(checkpoint.stageIndex)
+    || checkpoint.stageIndex < 0
+    || checkpoint.stageIndex > STRUCTURAL_ANALYSIS_STAGES.length
+  ) {
+    throw new RangeError(
+      `Invalid checkpoint stageIndex: expected integer in [0, ${STRUCTURAL_ANALYSIS_STAGES.length}], got ${String(checkpoint.stageIndex)}`,
+    );
+  }
+  if (!Number.isInteger(checkpoint.itemIndex) || checkpoint.itemIndex < 0) {
+    throw new RangeError(
+      `Invalid checkpoint itemIndex: expected non-negative integer, got ${String(checkpoint.itemIndex)}`,
+    );
+  }
+  if (!checkpoint.report || typeof checkpoint.report !== 'object' || Array.isArray(checkpoint.report)) {
+    throw new TypeError('Invalid checkpoint report: expected an object');
+  }
+  for (const key of REPORT_ARRAY_KEYS) {
+    if (!Array.isArray(checkpoint.report[key])) {
+      throw new TypeError(`Invalid checkpoint report: missing or non-array "${key}"`);
+    }
+  }
+  if (checkpoint.reasons !== undefined && !Array.isArray(checkpoint.reasons)) {
+    throw new TypeError('Invalid checkpoint reasons: expected an array');
+  }
+
+  // Verify input digest & per-stage count consistency
+  if (typeof checkpoint.inputDigest !== 'string' || !checkpoint.inputDigest) {
+    throw new Error('Invalid checkpoint: missing inputDigest');
+  }
+  if (checkpoint.inputDigest !== inputSignature.digest) {
+    throw new Error(
+      `Checkpoint inputDigest mismatch: expected ${inputSignature.digest}, got ${checkpoint.inputDigest}`,
+    );
+  }
+  if (!checkpoint.inputCounts || typeof checkpoint.inputCounts !== 'object' || Array.isArray(checkpoint.inputCounts)) {
+    throw new Error('Invalid checkpoint: missing inputCounts');
+  }
+  for (const stage of STRUCTURAL_ANALYSIS_STAGES) {
+    const expectedCount = inputSignature.counts[stage];
+    const actualCount = checkpoint.inputCounts[stage];
+    if (actualCount !== expectedCount) {
+      throw new Error(
+        `Checkpoint inputCounts mismatch for stage "${stage}": expected ${expectedCount}, got ${String(actualCount)}`,
+      );
+    }
+  }
+
+  // Verify stage/item cursor bounds and report array length alignment
+  if (checkpoint.stageIndex === STRUCTURAL_ANALYSIS_STAGES.length) {
+    if (checkpoint.itemIndex !== 0) {
+      throw new RangeError(
+        `Invalid checkpoint itemIndex for completed analysis: expected 0, got ${checkpoint.itemIndex}`,
+      );
+    }
+  } else {
+    const currentStage = STRUCTURAL_ANALYSIS_STAGES[checkpoint.stageIndex];
+    const maxItems = inputSignature.counts[currentStage];
+    if (checkpoint.itemIndex > maxItems) {
+      throw new RangeError(
+        `Invalid checkpoint itemIndex for stage "${currentStage}": ${checkpoint.itemIndex} exceeds input count ${maxItems}`,
+      );
+    }
+  }
+
+  for (let s = 0; s < STRUCTURAL_ANALYSIS_STAGES.length; s++) {
+    const stage = STRUCTURAL_ANALYSIS_STAGES[s];
+    const reportKey = STAGE_REPORT_KEY[stage];
+    const expectedLen = s < checkpoint.stageIndex
+      ? inputSignature.counts[stage]
+      : (s === checkpoint.stageIndex ? checkpoint.itemIndex : 0);
+    if (checkpoint.report[reportKey].length !== expectedLen) {
+      throw new Error(
+        `Checkpoint report.${reportKey} length mismatch: expected ${expectedLen}, got ${checkpoint.report[reportKey].length}`,
+      );
+    }
+  }
+}
+
 export class ResumableStructuralAnalysis {
   constructor(input = {}, checkpoint = null) {
     this._input = input || {};
-    if (checkpoint && typeof checkpoint === 'object') {
-      this._stageIndex = Number.isInteger(checkpoint.stageIndex) ? checkpoint.stageIndex : 0;
-      this._itemIndex = Number.isInteger(checkpoint.itemIndex) ? checkpoint.itemIndex : 0;
-      this._report = structuredClone(checkpoint.report || ResumableStructuralAnalysis._emptyReport());
+    this._inputSignature = computeInputSignature(this._input);
+    if (checkpoint !== null && checkpoint !== undefined) {
+      validateCheckpoint(checkpoint, this._inputSignature);
+      this._stageIndex = checkpoint.stageIndex;
+      this._itemIndex = checkpoint.itemIndex;
+      this._report = structuredClone(checkpoint.report);
       this._reasons = Array.isArray(checkpoint.reasons) ? structuredClone(checkpoint.reasons) : [];
     } else {
       this._stageIndex = 0;
@@ -55,6 +203,9 @@ export class ResumableStructuralAnalysis {
   }
 
   static fromJSON(checkpoint, input = {}) {
+    if (checkpoint === null || checkpoint === undefined) {
+      throw new TypeError('Invalid ResumableStructuralAnalysis checkpoint: expected a non-null object');
+    }
     return new ResumableStructuralAnalysis(input, checkpoint);
   }
 
@@ -72,31 +223,15 @@ export class ResumableStructuralAnalysis {
       stageIndex: this._stageIndex,
       itemIndex: this._itemIndex,
       complete: this.complete,
+      inputDigest: this._inputSignature.digest,
+      inputCounts: { ...this._inputSignature.counts },
       report: structuredClone(this._report),
       reasons: structuredClone(this._reasons),
     };
   }
 
   _itemsForStage(stage) {
-    const inp = this._input;
-    switch (stage) {
-      case 'functions':
-        return canonicalSortByKey(Array.isArray(inp.functions) ? inp.functions : [], (f) => f.addr ?? f.id ?? f.name ?? '');
-      case 'calls':
-        return canonicalSortByKey(Array.isArray(inp.calls) ? inp.calls : [], (e) => `${e.from ?? ''}->${e.to ?? ''}`);
-      case 'objc_swift':
-        return canonicalSortByKey(Array.isArray(inp.objcSwift) ? inp.objcSwift : [], (m) => m.name ?? m.selector ?? '');
-      case 'class_hierarchy':
-        return canonicalSortByKey(Array.isArray(inp.classes) ? inp.classes : [], (c) => c.name ?? '');
-      case 'notable':
-        return canonicalSortByKey(Array.isArray(inp.notable) ? inp.notable : [], (n) => n.addr ?? n.name ?? '');
-      case 'findings':
-        return canonicalSortByKey(Array.isArray(inp.findings) ? inp.findings : [], (f) => `${f.id ?? ''}:${f.text ?? ''}`);
-      case 'goals':
-        return canonicalSortByKey(Array.isArray(inp.goals) ? inp.goals : [], (g) => g.id ?? '');
-      default:
-        return [];
-    }
+    return itemsForStageFromInput(this._input, stage);
   }
 
   _processItem(stage, item) {
@@ -203,7 +338,7 @@ export class ResumableStructuralAnalysis {
 }
 
 export function runResumableStructuralAnalysis(input = {}, { budget = UNLIMITED, checkpoint = null } = {}) {
-  const session = checkpoint
+  const session = checkpoint !== null && checkpoint !== undefined
     ? ResumableStructuralAnalysis.fromJSON(checkpoint, input)
     : new ResumableStructuralAnalysis(input);
   return session.step(budget);

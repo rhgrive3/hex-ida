@@ -1,3 +1,4 @@
+#include "decompiler/ir/ir_decompile.hpp"
 #include "decompiler/ir/ir_shadow.hpp"
 
 #include "cfg/cfg_engine.hpp"
@@ -6,28 +7,123 @@
 
 namespace {
 
-HexIrShadowStats g_ir_shadow_stats = {
-    HEX_IR_SHADOW_STATS_MAGIC,
-    HEX_IR_SHADOW_STATS_VERSION,
-    static_cast<uint32_t>(sizeof(HexIrShadowStats)),
-    0u,
-    0u,
-    0u,
-    static_cast<int32_t>(HEX_OK),
-    static_cast<uint32_t>(HEX_IR_SHADOW_REASON_OK),
-    0u,
-    0u,
-    {0u},
-    {0u},
+struct IrShadowState {
+  HexIrShadowStats v1;
+  HexIrShadowStatsV2 v2;
+};
+
+IrShadowState g_ir_shadow_stats = {
+    {
+        HEX_IR_SHADOW_STATS_MAGIC,
+        HEX_IR_SHADOW_STATS_VERSION,
+        static_cast<uint32_t>(sizeof(HexIrShadowStats)),
+        0u, 0u, 0u,
+        static_cast<int32_t>(HEX_OK),
+        static_cast<uint32_t>(HEX_IR_SHADOW_REASON_OK),
+        0u, 0u, {0u}, {0u},
+    },
+    {
+        HEX_IR_SHADOW_STATS_V2_MAGIC,
+        HEX_IR_SHADOW_STATS_V2_VERSION,
+        static_cast<uint32_t>(sizeof(HexIrShadowStatsV2)),
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, {0u}, {0u}, {0u},
+    },
 };
 
 void reset_shadow_stats_internal() {
   hex::mem_set(&g_ir_shadow_stats, 0, sizeof(g_ir_shadow_stats));
-  g_ir_shadow_stats.magic = HEX_IR_SHADOW_STATS_MAGIC;
-  g_ir_shadow_stats.version = HEX_IR_SHADOW_STATS_VERSION;
-  g_ir_shadow_stats.size = static_cast<uint32_t>(sizeof(HexIrShadowStats));
-  g_ir_shadow_stats.last_status = static_cast<int32_t>(HEX_OK);
-  g_ir_shadow_stats.last_reason = static_cast<uint32_t>(HEX_IR_SHADOW_REASON_OK);
+  g_ir_shadow_stats.v1.magic = HEX_IR_SHADOW_STATS_MAGIC;
+  g_ir_shadow_stats.v1.version = HEX_IR_SHADOW_STATS_VERSION;
+  g_ir_shadow_stats.v1.size = static_cast<uint32_t>(sizeof(HexIrShadowStats));
+  g_ir_shadow_stats.v1.last_status = static_cast<int32_t>(HEX_OK);
+  g_ir_shadow_stats.v1.last_reason = static_cast<uint32_t>(HEX_IR_SHADOW_REASON_OK);
+  g_ir_shadow_stats.v2.magic = HEX_IR_SHADOW_STATS_V2_MAGIC;
+  g_ir_shadow_stats.v2.version = HEX_IR_SHADOW_STATS_V2_VERSION;
+  g_ir_shadow_stats.v2.size = static_cast<uint32_t>(sizeof(HexIrShadowStatsV2));
+}
+
+void record_shadow_v2_result(
+    int32_t adopted_tier,
+    bool ok,
+    uint32_t failed_stage,
+    uint32_t loss_flags,
+    uint32_t text_len) {
+  HexIrShadowStatsV2& v2 = g_ir_shadow_stats.v2;
+  v2.magic = HEX_IR_SHADOW_STATS_V2_MAGIC;
+  v2.version = HEX_IR_SHADOW_STATS_V2_VERSION;
+  v2.size = static_cast<uint32_t>(sizeof(HexIrShadowStatsV2));
+  v2.total_runs += 1u;
+  if (ok) {
+    v2.succeeded += 1u;
+    if (loss_flags != 0u) {
+      v2.partial_count += 1u;
+    }
+  } else {
+    v2.failed += 1u;
+    if (failed_stage < HEX_IR_SHADOW_V2_MAX_STAGES) {
+      v2.stage_failures[failed_stage] += 1u;
+    }
+  }
+  v2.last_failed_stage = failed_stage;
+  v2.last_loss_flags = loss_flags;
+  v2.last_text_len = text_len;
+  if (adopted_tier >= 0 &&
+      static_cast<uint32_t>(adopted_tier) < HEX_IR_SHADOW_MAX_TIERS) {
+    const uint32_t idx = static_cast<uint32_t>(adopted_tier);
+    v2.tier_runs[idx] += 1u;
+    if (ok) {
+      v2.tier_succeeded[idx] += 1u;
+    }
+  }
+}
+
+void run_shadow_v2_isolated(
+    hex::Arena& scratch,
+    int32_t adopted_tier,
+    const uint32_t* words,
+    uint32_t word_count,
+    uint64_t base_addr) {
+  hex::ArenaScope v2_scope(scratch);
+  if (!words || word_count == 0u) {
+    record_shadow_v2_result(
+        adopted_tier, false,
+        static_cast<uint32_t>(hex::decompiler::ir::IRV2_DECODE), 0u, 0u);
+    return;
+  }
+  const size_t cap = scratch.capacity();
+  const size_t used = scratch.used();
+  const size_t avail = (cap > used) ? (cap - used) : 0u;
+  size_t emit_cap = avail / 4u;
+  if (emit_cap > 262144u) emit_cap = 262144u;
+  if (emit_cap < 4096u) {
+    record_shadow_v2_result(
+        adopted_tier, false,
+        static_cast<uint32_t>(hex::decompiler::ir::IRV2_OOM), 0u, 0u);
+    return;
+  }
+  uint8_t* emit_buf = scratch.alloc<uint8_t>(emit_cap);
+  if (!emit_buf) {
+    record_shadow_v2_result(
+        adopted_tier, false,
+        static_cast<uint32_t>(hex::decompiler::ir::IRV2_OOM), 0u, 0u);
+    return;
+  }
+  hex::Arena tmp_emit;
+  tmp_emit.init_fixed(emit_buf, emit_cap);
+
+  hex::decompiler::ir::IrV2Inputs in{};
+  in.words = words;
+  in.word_count = word_count;
+  in.base_addr = base_addr;
+  hex::decompiler::ir::IrV2Result res{};
+  const HexStatus st = hex::decompiler::ir::decompile_arm64_ir_v2(
+      tmp_emit, scratch, in, &res);
+  record_shadow_v2_result(
+      adopted_tier,
+      st == HEX_OK,
+      static_cast<uint32_t>(res.failed_stage),
+      res.loss_flags,
+      res.text_len);
 }
 
 HexStatus record_shadow_result(
@@ -36,26 +132,27 @@ HexStatus record_shadow_result(
     HexIrShadowReason reason,
     uint32_t node_count,
     uint32_t work_used) {
-  g_ir_shadow_stats.magic = HEX_IR_SHADOW_STATS_MAGIC;
-  g_ir_shadow_stats.version = HEX_IR_SHADOW_STATS_VERSION;
-  g_ir_shadow_stats.size = static_cast<uint32_t>(sizeof(HexIrShadowStats));
-  g_ir_shadow_stats.total_runs += 1u;
+  HexIrShadowStats& v1 = g_ir_shadow_stats.v1;
+  v1.magic = HEX_IR_SHADOW_STATS_MAGIC;
+  v1.version = HEX_IR_SHADOW_STATS_VERSION;
+  v1.size = static_cast<uint32_t>(sizeof(HexIrShadowStats));
+  v1.total_runs += 1u;
   if (status == HEX_OK) {
-    g_ir_shadow_stats.succeeded += 1u;
+    v1.succeeded += 1u;
   } else {
-    g_ir_shadow_stats.failed += 1u;
+    v1.failed += 1u;
   }
-  g_ir_shadow_stats.last_status = static_cast<int32_t>(status);
-  g_ir_shadow_stats.last_reason = static_cast<uint32_t>(reason);
-  g_ir_shadow_stats.last_node_count = node_count;
-  g_ir_shadow_stats.last_work_used = work_used;
+  v1.last_status = static_cast<int32_t>(status);
+  v1.last_reason = static_cast<uint32_t>(reason);
+  v1.last_node_count = node_count;
+  v1.last_work_used = work_used;
 
   if (adopted_tier >= 0 &&
       static_cast<uint32_t>(adopted_tier) < HEX_IR_SHADOW_MAX_TIERS) {
     const uint32_t idx = static_cast<uint32_t>(adopted_tier);
-    g_ir_shadow_stats.tier_runs[idx] += 1u;
+    v1.tier_runs[idx] += 1u;
     if (status == HEX_OK) {
-      g_ir_shadow_stats.tier_succeeded[idx] += 1u;
+      v1.tier_succeeded[idx] += 1u;
     }
   }
   return status;
@@ -114,10 +211,22 @@ HexStatus hex_engine_ir_shadow_stats(HexIrShadowStats* out) {
   if (!out) {
     return HEX_ERR_INVALID_ARG;
   }
-  g_ir_shadow_stats.magic = HEX_IR_SHADOW_STATS_MAGIC;
-  g_ir_shadow_stats.version = HEX_IR_SHADOW_STATS_VERSION;
-  g_ir_shadow_stats.size = static_cast<uint32_t>(sizeof(HexIrShadowStats));
-  hex::mem_copy(out, &g_ir_shadow_stats, sizeof(HexIrShadowStats));
+  g_ir_shadow_stats.v1.magic = HEX_IR_SHADOW_STATS_MAGIC;
+  g_ir_shadow_stats.v1.version = HEX_IR_SHADOW_STATS_VERSION;
+  g_ir_shadow_stats.v1.size = static_cast<uint32_t>(sizeof(HexIrShadowStats));
+  hex::mem_copy(out, &g_ir_shadow_stats.v1, sizeof(HexIrShadowStats));
+  return HEX_OK;
+}
+
+HEX_WASM_EXPORT("hex_engine_ir_shadow_stats_v2")
+HexStatus hex_engine_ir_shadow_stats_v2(HexIrShadowStatsV2* out) {
+  if (!out) {
+    return HEX_ERR_INVALID_ARG;
+  }
+  g_ir_shadow_stats.v2.magic = HEX_IR_SHADOW_STATS_V2_MAGIC;
+  g_ir_shadow_stats.v2.version = HEX_IR_SHADOW_STATS_V2_VERSION;
+  g_ir_shadow_stats.v2.size = static_cast<uint32_t>(sizeof(HexIrShadowStatsV2));
+  hex::mem_copy(out, &g_ir_shadow_stats.v2, sizeof(HexIrShadowStatsV2));
   return HEX_OK;
 }
 
@@ -395,6 +504,7 @@ HexStatus run_ir_shadow_probe(
     }
   }
 
+  run_shadow_v2_isolated(scratch, adopted_tier, words, word_count, base_addr);
   return record_shadow_result(
       adopted_tier,
       HEX_OK,

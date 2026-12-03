@@ -92,15 +92,29 @@ export function createEngineClient({
   const pending = new Map();
   const retainedBinaries = new Map(); // binaryId -> Uint8Array (for re-hydration after respawn)
   let retainedWasmModule = null;
-  let unbindMessage = null;
-  let unbindError = null;
+  const adapterCleanups = new WeakMap(); // WeakMap<adapter, () => void>
 
-  function settlePending(id, response) {
+  function settlePending(id, response, expectedGen = null) {
     const entry = pending.get(id);
     if (!entry) return;
+    if (expectedGen !== null && entry.gen !== expectedGen) return;
     pending.delete(id);
     if (entry.cleanupAbort) entry.cleanupAbort();
     entry.resolve(response);
+  }
+
+  function failPendingForGeneration(targetGen, code, message, reason) {
+    for (const [id, entry] of [...pending.entries()]) {
+      if (entry.gen !== targetGen) continue;
+      pending.delete(id);
+      if (entry.cleanupAbort) entry.cleanupAbort();
+      entry.resolve({
+        ok: false,
+        error: { code, message, reason },
+        budget: { units: entry.budgetUnits, used: 0, exhausted: false },
+        reasons: [],
+      });
+    }
   }
 
   function failAllPending(code, message, reason) {
@@ -117,9 +131,11 @@ export function createEngineClient({
     }
   }
 
-  async function spawnAdapter() {
-    const adapter = workerFactory ? await workerFactory() : await createDefaultWorkerAdapter();
-    unbindMessage = adapter.onMessage((msg) => {
+  let lifecycle = null;
+
+  async function spawnAdapter(gen) {
+    const adapter = workerFactory ? await workerFactory(gen) : await createDefaultWorkerAdapter();
+    const unbindMessage = adapter.onMessage((msg) => {
       if (msg && msg.type === 'result' && msg.id != null) {
         settlePending(msg.id, {
           ok: Boolean(msg.ok),
@@ -128,26 +144,41 @@ export function createEngineClient({
           partial: Boolean(msg.partial),
           budget: msg.budget || { units: Infinity, used: 0, exhausted: false },
           reasons: Array.isArray(msg.reasons) ? msg.reasons : [],
+        }, gen);
+      }
+    });
+    const unbindError = adapter.onError((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      failPendingForGeneration(gen, 'worker_error', msg, 'worker_error');
+      if (lifecycle) {
+        lifecycle.invalidateWorker(adapter, 'worker_error').catch((termErr) => {
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn('[engine-worker-client] invalidateWorker error:', termErr);
+          }
         });
       }
     });
-    unbindError = adapter.onError((err) => {
-      failAllPending('worker_error', err instanceof Error ? err.message : String(err));
+    adapterCleanups.set(adapter, () => {
+      if (typeof unbindMessage === 'function') unbindMessage();
+      if (typeof unbindError === 'function') unbindError();
     });
     return adapter;
   }
 
   async function terminateAdapter(adapter) {
-    if (unbindMessage) { unbindMessage(); unbindMessage = null; }
-    if (unbindError) { unbindError(); unbindError = null; }
+    const cleanup = adapterCleanups.get(adapter);
+    if (cleanup) {
+      adapterCleanups.delete(adapter);
+      cleanup();
+    }
     await adapter.terminate();
   }
 
-  async function rehydrateWorker(adapter) {
+  async function rehydrateWorker(adapter, gen) {
     if (retainedWasmModule) {
       const id = nextId++;
-      await new Promise((resolve) => {
-        pending.set(id, { resolve, budgetUnits: Infinity, cleanupAbort: null });
+      const res = await new Promise((resolve) => {
+        pending.set(id, { resolve, budgetUnits: Infinity, cleanupAbort: null, gen });
         adapter.postMessage({
           type: 'call',
           id,
@@ -156,26 +187,32 @@ export function createEngineClient({
           budgetUnits: Infinity,
         });
       });
+      if (!res || !res.ok) {
+        throw new Error(`Worker rehydration failed during wasm.init: ${res?.error?.message || 'unknown error'}`);
+      }
     }
     for (const [binaryId, bytes] of retainedBinaries.entries()) {
       const id = nextId++;
       // Copy slice on respawn so main thread keeps authoritative copy if another respawn occurs
       const copy = bytes.slice();
-      await new Promise((resolve) => {
-        pending.set(id, { resolve, budgetUnits: Infinity, cleanupAbort: null });
+      const res = await new Promise((resolve) => {
+        pending.set(id, { resolve, budgetUnits: Infinity, cleanupAbort: null, gen });
         adapter.postMessage(
           { type: 'call', id, method: 'binary.load', args: { binaryId, bytes: copy }, budgetUnits: Infinity },
           [copy.buffer],
         );
       });
+      if (!res || !res.ok) {
+        throw new Error(`Worker rehydration failed during binary.load(${binaryId}): ${res?.error?.message || 'unknown error'}`);
+      }
     }
   }
 
-  const lifecycle = createRespawnController({
+  lifecycle = createRespawnController({
     spawnWorker: spawnAdapter,
     terminateWorker: terminateAdapter,
-    onRespawn: async (adapter) => {
-      await rehydrateWorker(adapter);
+    onRespawn: async (adapter, gen) => {
+      await rehydrateWorker(adapter, gen);
     },
   });
 
@@ -197,13 +234,26 @@ export function createEngineClient({
       };
     }
 
-    const { worker } = await lifecycle.ensureWorker();
+    const { worker, generation: callGen } = await lifecycle.ensureWorker();
     const id = nextId++;
 
     if (signal && signal.aborted) {
       return {
         ok: false,
         error: { code: 'aborted', message: 'aborted', reason: signal.reason ?? 'aborted' },
+        budget: { units: budgetUnits, used: 0, exhausted: false },
+        reasons: [],
+      };
+    }
+
+    if (lifecycle.isDisposed || lifecycle.currentWorker !== worker || lifecycle.generation !== callGen) {
+      return {
+        ok: false,
+        error: {
+          code: lifecycle.isDisposed ? 'disposed' : 'aborted',
+          message: lifecycle.isDisposed ? 'Engine worker client disposed' : 'worker generation changed before dispatch',
+          reason: lifecycle.isDisposed ? 'disposed' : 'worker_respawned',
+        },
         budget: { units: budgetUnits, used: 0, exhausted: false },
         reasons: [],
       };
@@ -231,6 +281,7 @@ export function createEngineClient({
           });
 
           if (shouldRespawnOnAbort({ nonInterruptible, estimatedUnits, respawnThresholdUnits })) {
+            failPendingForGeneration(callGen, 'aborted', 'worker respawned', reason);
             lifecycle.respawn(reason).catch((err) => {
               if (typeof console !== 'undefined' && typeof console.warn === 'function') {
                 console.warn('[engine-worker-client] respawn failed:', err);
@@ -242,7 +293,21 @@ export function createEngineClient({
         cleanupAbort = () => signal.removeEventListener('abort', onAbort);
       }
 
-      pending.set(id, { resolve, budgetUnits, cleanupAbort });
+      pending.set(id, { resolve, budgetUnits, cleanupAbort, gen: callGen });
+
+      if (lifecycle.isDisposed || lifecycle.currentWorker !== worker || lifecycle.generation !== callGen) {
+        settlePending(id, {
+          ok: false,
+          error: {
+            code: lifecycle.isDisposed ? 'disposed' : 'aborted',
+            message: lifecycle.isDisposed ? 'Engine worker client disposed' : 'worker generation changed before dispatch',
+            reason: lifecycle.isDisposed ? 'disposed' : 'worker_respawned',
+          },
+          budget: { units: budgetUnits, used: 0, exhausted: false },
+          reasons: [],
+        });
+        return;
+      }
 
       try {
         worker.postMessage(

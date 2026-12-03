@@ -6,6 +6,7 @@
 #include <hex_core/hex_core.hpp>
 
 #include "decompiler/ir/ir_c_backend.hpp"
+#include "decompiler/ir/ir_c_validate.hpp"
 #include "decompiler/ir/ir_ssa.hpp"
 #include "decompiler/ir/ir_ssa_call_abi.hpp"
 #include "decompiler/ir/ir_ssa_types.hpp"
@@ -27,6 +28,7 @@ enum IrV2Stage : uint8_t {
   IRV2_PRINT = 7,
   IRV2_BUDGET = 8,
   IRV2_OOM = 9,
+  IRV2_VALIDATE = 10,  // printed C failed the fail-closed validator (ir_c_backend.hpp)
 };
 
 struct IrV2Inputs {
@@ -63,6 +65,8 @@ struct IrV2Result {
   uint32_t cast_count = 0u;
   uint32_t line_count = 0u;
   bool user_ctx_applied = false;
+  uint32_t loss_flags = HEX_DECOMP_LOSS_NONE;
+  IrCValidateResult validate{};
 };
 
 HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,

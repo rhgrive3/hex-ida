@@ -539,7 +539,7 @@ function collectFunctionAddrs(functions, symbols) {
           const list = functions.functionList(null, 500000);
           if (Array.isArray(list)) ingestArrayLike(list);
         } catch {
-          // Fail closed on custom symbol/program mocks.
+          return out;
         }
       }
     }
@@ -911,7 +911,7 @@ function createSearch(nodes, functionToFolderId, symbols, explicitFnNames, metho
         const name = symbols.nameAt(fnVa);
         if (typeof name === 'string' && name) return name;
       } catch {
-        // Ignore failing nameAt lookup.
+        return null;
       }
     }
     if (methodsByFn !== null) {

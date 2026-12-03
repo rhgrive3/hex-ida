@@ -27,7 +27,11 @@ static uint32_t resolve_call_arg_roots(void* user, uint32_t call_inst_id, uint64
   hex::decomp::ir::materialize_call_abi(ctx->abi_variant, target, proto, mat);
 
   // Bits 0..8 = x0..x8 (including x8 sret), bits 16..23 = v0..v7.
-  const uint32_t gp_bits = mat.gp_arg_mask & 0x1FFu;
+  // E13: include Swift context/error/async registers (x20..x22 -> bits 20..22) on Swift ABI.
+  uint32_t gp_bits = mat.gp_arg_mask & 0x1FFu;
+  if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+    gp_bits |= (mat.gp_arg_mask & 0x00700000u) | 0x00700000u;
+  }
   const uint32_t fp_bits = (mat.fp_arg_mask & 0xFFu) << 16u;
   return gp_bits | fp_bits;
 }
@@ -415,6 +419,28 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     out->status = HEX_ERR_INTERNAL;
     out->failed_stage = IRV2_PRINT;
     return HEX_ERR_INTERNAL;
+  }
+  const IrCValidateResult val = validate_ir_v2_c_output(res);
+  out->validate = val;
+  uint32_t loss = HEX_DECOMP_LOSS_NONE;
+  if (res.partial_call_count > 0u || res.guessed_call_count > 0u) {
+    loss |= HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS;
+  }
+  if (res.printed.truncated) {
+    loss |= HEX_DECOMP_LOSS_TRUNCATED;
+  }
+  if (val.unhandled_op_count > 0u) {
+    loss |= HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+  }
+  out->loss_flags = loss;
+  if (!val.ok) {
+    // Fail closed: never hand out C that does not match the IR.
+    // The rejected text stays available for diagnostics only.
+    out->text = res.printed.text;
+    out->text_len = res.printed.text_len;
+    out->status = HEX_ERR_UNSUPPORTED;
+    out->failed_stage = IRV2_VALIDATE;
+    return HEX_ERR_UNSUPPORTED;
   }
 
   out->status = HEX_OK;

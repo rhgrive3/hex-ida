@@ -2,6 +2,7 @@ import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { buildOverlay } from '../../narrate.js';
 import { decompile } from '../../decompile.js';
+import { decompileOffThread } from '../../platform/decompile-rpc.js';
 import { irFor } from '../../ir.js';
 import { createCxxEvidenceProvider } from '../cxx/project.js';
 import { createCxxQueryPlanner, recoverCxxQueryMembers, recoverCxxQueryStages } from '../cxx/query-recovery.js';
@@ -1960,7 +1961,7 @@ export function createAppAnalysisQueryAdapter(app) {
       // offset beyond MAX_PAGE requires fetching the full prefix.
       const cumulativeLimit = cumulativePageLimit(offset, limit);
       if (cumulativeLimit == null) return unsupportedPage(id, page, 'page-range-overflow');
-      const source = typeof program.allCallersOf === 'function' ? program.allCallersOf(address, cumulativeLimit) : program.callersOf(address, cumulativeLimit);
+      const source = program.callersOf(address, cumulativeLimit);
       const sourceRows = Array.from(source || []);
       const queryLimited = source?.queryLimited === true;
       const result = paged(

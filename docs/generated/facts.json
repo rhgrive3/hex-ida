@@ -1,37 +1,37 @@
 {
   "schemaVersion": 1,
   "wasm": {
-    "rawBytes": 2966371,
-    "gzip9Bytes": 1070777,
+    "rawBytes": 2990875,
+    "gzip9Bytes": 1084698,
     "gzipVarianceNote": "±0.5% across zlib versions",
-    "exports": 303,
+    "exports": 304,
     "imports": 0
   },
   "testRegistry": {
-    "totalRegistered": 4896,
+    "totalRegistered": 4900,
     "unregisteredBaseline": 0,
-    "knownFailing": 149,
+    "knownFailing": 270,
     "byOwner": {
       "COMMON": 3698,
-      "WO-1": 218,
+      "WO-1": 222,
       "WO-2": 198,
-      "WO-3": 53,
-      "WO-4": 203,
+      "WO-3": 57,
+      "WO-4": 199,
       "WO-5": 526
     }
   },
   "assertStrength": {
-    "trackedFiles": 5082,
-    "totalAssertions": 117193,
+    "trackedFiles": 5086,
+    "totalAssertions": 117439,
     "totalWeakenings": 4
   },
   "silentCatches": {
-    "total": 709,
+    "total": 693,
     "byOwner": {
       "WO1": 125,
       "WO2": 296,
-      "WO3": 20,
-      "WO4": 90,
+      "WO3": 0,
+      "WO4": 94,
       "WO5": 178
     }
   },

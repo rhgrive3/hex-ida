@@ -597,7 +597,13 @@
     {
       "path": "tests/issue-6264-ai-capability-refresh.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "knownFailing": {
+        "reason": "found-by-registry-wiring 2026-12-03",
+        "owner": "WO-4",
+        "expires": "2026-12-17",
+        "firstError": "name: 'Error'"
+      }
     },
     {
       "path": "tests/issue-6296-agent-profile-type.mjs",

@@ -14,6 +14,23 @@ import { createWorkerAbortRegistry } from './engine-worker-abort.js';
 const handlers = new Map();
 const binaryStore = new Map();
 let compiledWasmModule = null;
+let engineWorkerRefCount = 0;
+let engineWorkerHostActive = false;
+
+function syncEngineWorkerFlag() {
+  globalThis.__HEX_IN_ENGINE_WORKER__ = engineWorkerHostActive || engineWorkerRefCount > 0;
+}
+
+async function withEngineWorkerFlag(fn) {
+  engineWorkerRefCount += 1;
+  syncEngineWorkerFlag();
+  try {
+    return await fn();
+  } finally {
+    engineWorkerRefCount = Math.max(0, engineWorkerRefCount - 1);
+    syncEngineWorkerFlag();
+  }
+}
 
 export function registerHandler(method, fn) {
   if (typeof method !== 'string' || !method) {
@@ -118,9 +135,7 @@ registerHandler('decompile', async (args, { budget, signal, reasons }) => {
     signal,
     budget,
   };
-  const prevWorkerFlag = globalThis.__HEX_IN_ENGINE_WORKER__;
-  globalThis.__HEX_IN_ENGINE_WORKER__ = true;
-  try {
+  return withEngineWorkerFlag(async () => {
     const result = args?.withProof
       ? await decompileWithProof(model, opts, args?.proofOptions || {})
       : decompile(model, opts);
@@ -138,9 +153,7 @@ registerHandler('decompile', async (args, { budget, signal, reasons }) => {
       }
     }
     return result;
-  } finally {
-    globalThis.__HEX_IN_ENGINE_WORKER__ = prevWorkerFlag;
-  }
+  });
 });
 
 registerHandler('wasm.runStructuralAnalysis', async (args, { budget, signal, reasons }) => {
@@ -154,18 +167,14 @@ registerHandler('wasm.runStructuralAnalysis', async (args, { budget, signal, rea
   opts.budget = budget;
   opts.signal = signal;
 
-  const prevWorkerFlag = globalThis.__HEX_IN_ENGINE_WORKER__;
-  globalThis.__HEX_IN_ENGINE_WORKER__ = true;
-  try {
+  return withEngineWorkerFlag(async () => {
     const result = runWasmStructuralAnalysis(opts);
     budget.throwIfAborted();
     if (result && Array.isArray(result.reasons)) {
       for (const r of result.reasons) reasons.push(r);
     }
     return result;
-  } finally {
-    globalThis.__HEX_IN_ENGINE_WORKER__ = prevWorkerFlag;
-  }
+  });
 });
 
 registerHandler('wasm.call', async (args, { budget, signal, reasons }) => {
@@ -184,18 +193,14 @@ registerHandler('wasm.call', async (args, { budget, signal, reasons }) => {
     const stored = binaryStore.get(String(args.binaryId));
     if (stored) callArgs[args.binaryArgIndex] = stored;
   }
-  const prevWorkerFlag = globalThis.__HEX_IN_ENGINE_WORKER__;
-  globalThis.__HEX_IN_ENGINE_WORKER__ = true;
-  try {
+  return withEngineWorkerFlag(async () => {
     const result = await fn(...callArgs);
     budget.throwIfAborted();
     if (result && Array.isArray(result.reasons)) {
       for (const r of result.reasons) reasons.push(r);
     }
     return result;
-  } finally {
-    globalThis.__HEX_IN_ENGINE_WORKER__ = prevWorkerFlag;
-  }
+  });
 });
 
 export function createWorkerMessageDispatcher(postMessageFn) {
@@ -287,7 +292,8 @@ export function createWorkerMessageDispatcher(postMessageFn) {
 // Auto-bind when executed inside a Browser Web Worker or Node worker_threads
 async function autoBindWorkerHost() {
   if (typeof globalThis.postMessage === 'function' && typeof globalThis.document === 'undefined' && typeof globalThis.self === 'object' && globalThis.self === globalThis) {
-    globalThis.__HEX_IN_ENGINE_WORKER__ = true;
+    engineWorkerHostActive = true;
+    syncEngineWorkerFlag();
     const dispatcher = createWorkerMessageDispatcher((payload, transfer) => {
       globalThis.postMessage(payload, transfer || []);
     });
@@ -301,7 +307,8 @@ async function autoBindWorkerHost() {
     try {
       const wt = await import('node:worker_threads');
       if (!wt.isMainThread && wt.parentPort) {
-        globalThis.__HEX_IN_ENGINE_WORKER__ = true;
+        engineWorkerHostActive = true;
+        syncEngineWorkerFlag();
         const dispatcher = createWorkerMessageDispatcher((payload, transfer) => {
           wt.parentPort.postMessage(payload, transfer || []);
         });

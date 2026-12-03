@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { classifyDarwinArm64Arguments } from '../../../js/targets/abi/darwin-arm64.js';
 
-// Issue #5607: Darwin ARM64 stack arguments must consume their natural layout
-// size ("Function arguments may consume slots on the stack that are not
-// multiples of 8 bytes"). The former aggregate path widened every aggregate
-// slot to Math.max(8, ceil(bytes/8)*8), pushing later arguments past bytes the
-// callee never reserved.
+// Issue #5607 / WO-1 E18: Verified against `clang --target=arm64-apple-darwin -O1 -S`
+// (arm64-apple-darwin, arm64-apple-macos11/14, arm64-apple-ios14/17).
+// On Apple ARM64, fundamental sub-word scalars pack compactly on the stack,
+// whereas non-HFA composite (aggregate) arguments follow AAPCS64 C.13/C.14:
+// NSAA aligns to max(8, align) and the aggregate occupies alignUp(size, 8) bytes
+// (S3 -> 8B slot, S12 -> 16B slot).
 
 const struct3 = {
   type:'struct S3', aggregate:true, bits:24, alignmentBytes:1,
@@ -40,31 +41,31 @@ const struct24 = {
 };
 const gprs = Array.from({ length:8 }, () => ({ type:'uint64_t', bits:64 }));
 
-test('#5607 a 3-byte aggregate consumes 3 stack bytes, not a widened 8-byte slot', () => {
+test('#5607 / WO-1 E18: a 3-byte non-HFA aggregate occupies an 8-byte aligned stack slot (clang arm64-apple-darwin)', () => {
   const result = classifyDarwinArm64Arguments({ callPrototype:{ args:[...gprs, struct3, { type:'char', bits:8 }] } });
   const s = result.arguments[8];
   const tail = result.arguments[9];
   assert.equal(s.location, 'stack');
   assert.equal(s.offset, 0);
-  assert.equal(s.bytes, 3);
-  assert.equal(tail.offset, 3, 'the following char must start right after the compact aggregate slot');
+  assert.equal(s.bytes, 8);
+  assert.equal(tail.offset, 8, 'clang --target=arm64-apple-darwin places the following char at +8 after S3');
   assert.equal(tail.bytes, 1);
 });
 
-test('#5607 a 12-byte aggregate occupies 12 bytes; next argument honors its own alignment', () => {
+test('#5607 / WO-1 E18: a 12-byte non-HFA aggregate occupies a 16-byte stack slot (clang arm64-apple-darwin)', () => {
   const result = classifyDarwinArm64Arguments({ callPrototype:{ args:[...gprs, struct12, { type:'char', bits:8 }] } });
   const s = result.arguments[8];
   const tail = result.arguments[9];
-  assert.equal(s.bytes, 12);
-  assert.equal(tail.offset, 12);
+  assert.equal(s.bytes, 16);
+  assert.equal(tail.offset, 16);
 });
 
-test('#5607 the next 8-aligned argument after a compact aggregate still gets alignment padding', () => {
+test('#5607 / WO-1 E18: the next 8-aligned argument after a 3-byte aggregate starts at offset 8', () => {
   const result = classifyDarwinArm64Arguments({ callPrototype:{ args:[...gprs, struct3, { type:'uint64_t', bits:64 }] } });
   const s = result.arguments[8];
   const next = result.arguments[9];
-  assert.equal(s.bytes, 3);
-  assert.equal(next.offset, 8, 'alignUp(3, 8) = 8 — natural padding for the next argument alignment');
+  assert.equal(s.bytes, 8);
+  assert.equal(next.offset, 8, 'next 8-byte arg starts at offset 8 after 8-byte aggregate slot');
   assert.equal(next.bytes, 8);
 });
 

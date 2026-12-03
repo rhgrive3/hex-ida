@@ -4,6 +4,7 @@ import { adviseWithJev, rerankWithJev } from '../../pinpoint.js';
 import { cxxSemanticViews, cxxSemanticScores, cxxObjectSemanticScores, compareCxxSemanticScores } from './cxx-semantic-preference.js';
 import { cxxQueryTokens, cxxRecoveryTokens } from '../cxx/query-recovery.js';
 import { demangleCxx } from '../../rtti.js';
+import { getAuthContext } from '../../auth/runtime-context.js';
 
 const INSTRUCTION = 'Select only an existing candidate. Identify the main object and requested value in the phrase separately from actions and related helper objects. Prefer evidence for that object and value over an unrelated class with a matching word. Machine use roles and method names are context, not proof of a source field name. A shared method may access several different members. This is a weak ranking preference, never binary proof. Prefer a method that retrieves or changes the requested value over a method that only mentions an action in the question. Constructor and shared-method accesses do not distinguish individual unnamed members. Treat identical context as ambiguous; do not infer a source member name from an offset.';
 const bounded = value => String(value).slice(0, 240);
@@ -14,6 +15,45 @@ const argumentBitsFor = context => (context.writtenArgumentBits??[]).slice(0,8)
 // (including descriptions, source labels, and oracle objects) are ignored.
 const JEV_MAX_RESPONSE_BYTES = 512 * 1024;
 const JEV_DEFAULT_ENDPOINT = 'https://api.openjev.sh/v1/systemone';
+
+export function isTrustedJevRelayEndpoint(endpoint) {
+  if (typeof endpoint !== 'string') return false;
+  const raw = endpoint.trim();
+  if (!raw) return false;
+  // Relative same-origin relay path
+  if (raw.startsWith('/')) {
+    return /^\/api\/jev\/systemone(?:[?#]|$)/.test(raw);
+  }
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  const host = url.hostname.toLowerCase();
+  // Never leak x-hex-ai-capability to external api.openjev.sh
+  if (host === 'api.openjev.sh' || host.endsWith('.openjev.sh')) return false;
+  // Same-origin non-opaque browser location
+  if (typeof location === 'object' && location !== null && typeof location.origin === 'string' && location.origin !== 'null') {
+    if (url.origin === location.origin) return true;
+  }
+  // Explicit runtime origin relay
+  const runtimeOrigin = typeof globalThis === 'object' && globalThis !== null ? globalThis.__HEX_RUNTIME_ORIGIN__ : null;
+  if (typeof runtimeOrigin === 'string' && /^https?:\/\//i.test(runtimeOrigin)) {
+    try {
+      if (url.origin === new URL(runtimeOrigin).origin && url.pathname === '/api/jev/systemone') {
+        return true;
+      }
+    } catch (err) {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[jev-advisory] invalid runtimeOrigin:', err);
+      }
+    }
+  }
+  // Allowed relay endpoint path on a trusted non-openjev host
+  return url.pathname === '/api/jev/systemone';
+}
 
 function resolveJevAiCapability(options = {}) {
   if (typeof options?.aiCapability === 'string' && options.aiCapability.trim()) {
@@ -31,14 +71,32 @@ function resolveJevAiCapability(options = {}) {
   return null;
 }
 
+async function resolveJevAiCapabilityAsync(options = {}) {
+  const syncCap = resolveJevAiCapability(options);
+  if (syncCap) return syncCap;
+  try {
+    const grant = await getAuthContext()?.auth?.aiCapability?.();
+    if (typeof grant === 'string' && grant.trim()) return grant.trim();
+    if (typeof grant?.capability === 'string' && grant.capability.trim()) return grant.capability.trim();
+  } catch (err) {
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn('[jev-advisory] aiCapability lookup failed:', err);
+    }
+  }
+  return null;
+}
+
 export function buildJevRequestHeaders(apiKey, options = {}) {
   const headers = {
     authorization: `Bearer ${String(apiKey || '').trim()}`,
     'content-type': 'application/json',
   };
-  const cap = resolveJevAiCapability(options);
-  if (cap) {
-    headers['x-hex-ai-capability'] = cap;
+  const endpoint = options?.endpoint !== undefined ? options.endpoint : resolveJevEndpoint(options?.baseUrl);
+  if (isTrustedJevRelayEndpoint(endpoint)) {
+    const cap = resolveJevAiCapability(options);
+    if (cap) {
+      headers['x-hex-ai-capability'] = cap;
+    }
   }
   return headers;
 }
@@ -48,7 +106,12 @@ const jevSessionCache = new Map();
 const cmpCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 export function resolveJevEndpoint(baseUrl = null) {
-  if (typeof baseUrl === 'string' && /^https?:\/\//i.test(baseUrl.trim())) return baseUrl.trim();
+  if (typeof baseUrl === 'string') {
+    const trimmed = baseUrl.trim();
+    if (/^https?:\/\//i.test(trimmed) || /^\/api\/jev\/systemone(?:[?#]|$)/.test(trimmed)) {
+      return trimmed;
+    }
+  }
   const runtimeOrigin = typeof globalThis === 'object' && globalThis !== null ? globalThis.__HEX_RUNTIME_ORIGIN__ : null;
   const opaqueOrigin = typeof location === 'object' && location !== null && location.origin === 'null';
   if (opaqueOrigin && typeof runtimeOrigin === 'string' && /^https?:\/\//i.test(runtimeOrigin)) {
@@ -321,8 +384,11 @@ export function createJevMemberClient({apiKey,symbols,fetchImpl=fetch,representa
     const cached = useCache ? readJevCache(cKey) : null;
     if (cached) return cached;
     const views=memberRequestViews(candidates,contexts);
+    const resolvedCap = isTrustedJevRelayEndpoint(endpoint)
+      ? await resolveJevAiCapabilityAsync({ aiCapability })
+      : null;
     const response=await fetchImpl(endpoint,{
-      method:'POST',headers:buildJevRequestHeaders(apiKey, { aiCapability }),
+      method:'POST',headers:buildJevRequestHeaders(apiKey, { endpoint, aiCapability: resolvedCap }),
       body:JSON.stringify((representation==='argument-flow-v4'?jevArgumentFlowRequest:jevValueFlowRequest)(query,views)),signal});
     if(!response.ok)return null;
     const payload = await readBoundedJevJson(response);
@@ -386,8 +452,11 @@ export async function requestJevAlternative(query, local, options = {}) {
     const views = candidates.map((c, i) => ({ ...contexts[i], offset: c.offset, size: c.size,
       recoveredType: c.recoveredType, type: c.type ?? c.field.type,
       readCount: c.field.readCount, writeCount: c.field.writeCount }));
+    const resolvedCap = isTrustedJevRelayEndpoint(endpoint)
+      ? await resolveJevAiCapabilityAsync(options)
+      : null;
     const response = await (options.fetchImpl ?? fetch)(endpoint, {
-      method: 'POST', headers: buildJevRequestHeaders(options.apiKey, options),
+      method: 'POST', headers: buildJevRequestHeaders(options.apiKey, { ...options, endpoint, aiCapability: resolvedCap }),
       body: JSON.stringify(jevAdvisoryRequest(phrase, views)), signal,
     });
     if (!response.ok) return null;
@@ -446,9 +515,12 @@ export async function requestJevFunctionAlternative(query, candidates, options =
   try {
     const endpoint = resolveJevEndpoint(options.endpoint);
     const fetchImpl = typeof options.fetchImpl === 'function' ? options.fetchImpl : fetch;
+    const resolvedCap = isTrustedJevRelayEndpoint(endpoint)
+      ? await resolveJevAiCapabilityAsync(options)
+      : null;
     const response = await fetchImpl(endpoint, {
       method: 'POST',
-      headers: buildJevRequestHeaders(apiKey, options),
+      headers: buildJevRequestHeaders(apiKey, { ...options, endpoint, aiCapability: resolvedCap }),
       body: JSON.stringify(body),
       signal: controller.signal,
     });

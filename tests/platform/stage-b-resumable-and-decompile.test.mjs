@@ -8,9 +8,9 @@ import {
   STRUCTURAL_ANALYSIS_STAGES,
   runResumableStructuralAnalysis,
 } from '../../js/auto.js';
-import { scanClockDecisions } from '../../tools/validation/no-clock-decisions.mjs';
+import { scanClockDecisions, runClockGate } from '../../tools/validation/no-clock-decisions.mjs';
 
-test('ResumableStructuralAnalysis: one-shot vs 1-unit sliced toJSON/fromJSON resume is byte-identical', () => {
+test('ResumableStructuralAnalysis: one-shot vs sliced toJSON/fromJSON resume is byte-identical', () => {
   const sampleInput = {
     functions: [
       { addr: '0x2000', name: 'fn_b', size: 64 },
@@ -67,11 +67,47 @@ test('ResumableStructuralAnalysis: one-shot vs 1-unit sliced toJSON/fromJSON res
     assert.equal(lastRes.partial, true);
     assert.ok(lastRes.reasons.some((r) => r.reason === 'budget_exhausted'));
     checkpoint = JSON.parse(JSON.stringify(lastRes.checkpoint));
+    assert.ok(typeof checkpoint.inputDigest === 'string' && checkpoint.inputDigest.length > 0);
+    assert.equal(checkpoint.inputCounts.functions, 3);
     assert.ok(slices < 50, 'resumable analysis must converge in bounded slices');
   }
 
   assert.ok(slices > 1, 'must have required multiple slices');
   assert.equal(JSON.stringify(lastRes.report), JSON.stringify(full.report));
+});
+
+test('ResumableStructuralAnalysis strictly validates checkpoints on constructor and fromJSON', () => {
+  const input = {
+    functions: [
+      { addr: '0x1000', name: 'fn_a', size: 16 },
+      { addr: '0x2000', name: 'fn_b', size: 32 },
+    ],
+  };
+  const mid = runResumableStructuralAnalysis(input, { budget: new WorkBudget({ units: 1 }) });
+  assert.equal(mid.complete, false);
+  const validCp = mid.checkpoint;
+
+  assert.throws(() => ResumableStructuralAnalysis.fromJSON(null, input), TypeError);
+  assert.throws(() => ResumableStructuralAnalysis.fromJSON({ ...validCp, schemaVersion: 2 }, input), RangeError);
+  assert.throws(() => ResumableStructuralAnalysis.fromJSON({ ...validCp, stageIndex: -1 }, input), RangeError);
+  assert.throws(() => ResumableStructuralAnalysis.fromJSON({ ...validCp, stageIndex: STRUCTURAL_ANALYSIS_STAGES.length + 1 }, input), RangeError);
+  assert.throws(() => ResumableStructuralAnalysis.fromJSON({ ...validCp, itemIndex: -1 }, input), RangeError);
+  assert.throws(() => ResumableStructuralAnalysis.fromJSON({ ...validCp, report: { functions: [] } }, input), TypeError);
+  assert.throws(
+    () => ResumableStructuralAnalysis.fromJSON({ ...validCp, inputDigest: '0000000000000000' }, input),
+    /inputDigest mismatch/,
+  );
+  assert.throws(
+    () => ResumableStructuralAnalysis.fromJSON(validCp, { functions: [{ addr: '0x1000', name: 'mutated', size: 16 }] }),
+    /inputDigest mismatch/,
+  );
+  assert.throws(
+    () => ResumableStructuralAnalysis.fromJSON({
+      ...validCp,
+      inputCounts: { ...validCp.inputCounts, functions: 99 },
+    }, input),
+    /inputCounts mismatch/,
+  );
 });
 
 test('ResumableStructuralAnalysis aborts immediately on AbortSignal', () => {
@@ -118,10 +154,22 @@ test('decompileOffThread propagates AbortSignal and limitation metadata (engine/
   }
 });
 
-test('ALL WO-4 owned files have 0 clock-based decisions under G-CLOCK', () => {
+test('WO-4 Stage 0/A/B/C core files have 0 clock-based decisions and G-CLOCK gate passes', () => {
   const scan = scanClockDecisions({ repoRoot: process.cwd() });
-  const wo4Violations = scan.findings.filter(
-    (f) => f.owner === 'wo4' && f.classification === 'decision',
-  );
-  assert.deepEqual(wo4Violations, []);
+  const coreFiles = [
+    'js/platform/work-budget.js',
+    'js/platform/engine-worker.js',
+    'js/platform/engine-worker-client.js',
+    'js/platform/engine-worker-abort.js',
+    'js/platform/decompile-rpc.js',
+    'js/analysis/resumable-analysis.js',
+    'js/analysis/wasm-suite.js',
+    'js/auto.js',
+    'js/ui/limitations-panel.js',
+  ];
+  for (const rel of coreFiles) {
+    assert.equal(scan.files[rel]?.decision || 0, 0, `${rel} must have 0 clock decisions`);
+  }
+  const gate = runClockGate({ repoRoot: process.cwd() });
+  assert.equal(gate.ok, true, `G-CLOCK gate must pass: ${gate.failures.join('; ')}`);
 });

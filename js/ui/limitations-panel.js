@@ -1,9 +1,10 @@
 /**
  * WO-4 Stage C (L9): Unified Result Limitations ("この結果の制限") UI component.
  *
- * Aggregates `partial` / `reasons[]`, `recordFallback()` telemetry from
- * `js/core/wasm-telemetry.js`, and ARM64 decompiler `engine: 'js'` /
- * `fallbackReason` / `loss_flags` into a single bilingual (ja/en) panel.
+ * Aggregates `partial` / `reasons[]`, optional `recordFallback()` telemetry from
+ * `js/core/wasm-telemetry.js` (opt-in per request), and ARM64 decompiler
+ * `engine: 'js'` / `fallbackReason` / `loss_flags` into a single bilingual
+ * (ja/en) panel with normalized deduplication.
  */
 import { getFallbackCounts } from '../core/wasm-telemetry.js';
 
@@ -59,28 +60,54 @@ export function describeLimitationReason(code, lang = 'ja') {
   return LIMITATION_REASON_CATALOG.default[locale];
 }
 
+function normalizeFeatureAndCode(feature, code) {
+  let normFeature = String(feature || 'analysis').trim().toLowerCase() || 'analysis';
+  let normCode = String(code || 'unknown').trim() || 'unknown';
+  const colonIdx = normCode.indexOf(':');
+  if (colonIdx > 0) {
+    const prefix = normCode.slice(0, colonIdx).trim().toLowerCase();
+    const rest = normCode.slice(colonIdx + 1).trim();
+    if (rest && (normFeature === 'analysis' || normFeature === 'telemetry' || prefix === normFeature)) {
+      normFeature = prefix;
+      normCode = rest;
+    }
+  }
+  return {
+    feature: normFeature,
+    code: normCode,
+    dedupeKey: `${normFeature}|${normCode.toLowerCase()}`,
+  };
+}
+
 export function collectResultLimitations({
   result = null,
   fallbacks = null,
-  includeTelemetry = true,
+  includeTelemetry = false,
   lang = 'ja',
 } = {}) {
   const items = [];
-  const seen = new Set();
+  const byKey = new Map();
 
   function addItem({ code, feature = 'analysis', count = 1, engine = null, detail = null }) {
-    const normCode = String(code || 'unknown');
-    const dedupeKey = `${feature}|${normCode}|${engine || ''}`;
-    if (seen.has(dedupeKey)) return;
-    seen.add(dedupeKey);
-    items.push({
-      code: normCode,
-      feature: String(feature || 'analysis'),
-      count: Number(count) || 1,
+    const norm = normalizeFeatureAndCode(feature, code);
+    const numCount = Number.isFinite(Number(count)) && Number(count) > 0 ? Number(count) : 1;
+    const existing = byKey.get(norm.dedupeKey);
+    if (existing) {
+      if (numCount > existing.count) existing.count = numCount;
+      if (!existing.engine && engine) existing.engine = engine;
+      if (!existing.detail && detail) existing.detail = detail;
+      return;
+    }
+    const item = {
+      code: norm.code,
+      feature: norm.feature,
+      count: numCount,
       engine,
       detail,
-      description: describeLimitationReason(normCode, lang),
-    });
+      description: describeLimitationReason(norm.code, lang),
+    };
+    byKey.set(norm.dedupeKey, item);
+    items.push(item);
   }
 
   if (result && typeof result === 'object') {
@@ -119,13 +146,15 @@ export function collectResultLimitations({
     }
   }
 
-  const fbSource = fallbacks || (includeTelemetry ? getFallbackCounts() : {});
-  for (const [key, count] of Object.entries(fbSource || {})) {
-    if (!count || count <= 0) continue;
-    const colon = key.indexOf(':');
-    const feature = colon > 0 ? key.slice(0, colon) : 'telemetry';
-    const code = colon > 0 ? key.slice(colon + 1) : key;
-    addItem({ code, feature, count });
+  const fbSource = fallbacks || (includeTelemetry === true ? getFallbackCounts() : null);
+  if (fbSource && typeof fbSource === 'object') {
+    for (const [key, count] of Object.entries(fbSource)) {
+      if (!count || count <= 0) continue;
+      const colon = key.indexOf(':');
+      const feature = colon > 0 ? key.slice(0, colon) : 'telemetry';
+      const code = colon > 0 ? key.slice(colon + 1) : key;
+      addItem({ code, feature, count });
+    }
   }
 
   const partial = Boolean(result?.partial === true || items.length > 0);

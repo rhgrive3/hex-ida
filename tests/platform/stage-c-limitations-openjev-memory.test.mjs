@@ -11,8 +11,10 @@ import {
 } from '../../js/core/wasm-telemetry.js';
 import {
   buildJevRequestHeaders,
+  isTrustedJevRelayEndpoint,
   requestJevFunctionAlternative,
 } from '../../js/analysis/query/jev-advisory.js';
+import { setAuthContext, getAuthContext } from '../../js/auth/runtime-context.js';
 import { createEngineClient } from '../../js/platform/engine-worker-client.js';
 import { WorkBudget } from '../../js/platform/work-budget.js';
 import { runResumableStructuralAnalysis } from '../../js/analysis/resumable-analysis.js';
@@ -35,20 +37,33 @@ function createMiniDom() {
   return { createElement: makeEl };
 }
 
-test('L9 Limitations UI collects partial/reasons, recordFallback telemetry, and ARM64 engine=js fallbackReason', () => {
+test('L9 Limitations UI collects partial/reasons, opt-in telemetry, ARM64 fallbackReason, and deduplicates normalized keys', () => {
   resetAllTelemetry();
   try {
     recordFallback('decompile:wasm_rejected');
     recordFallback('field_access_verifier:wasm_exception');
 
+    // By default (includeTelemetry omitted), global telemetry must NOT leak into a clean result
+    const cleanDefault = collectResultLimitations({
+      result: { engine: 'wasm', partial: false, reasons: [] },
+      lang: 'ja',
+    });
+    assert.equal(cleanDefault.hasLimitations, false);
+    assert.equal(cleanDefault.count, 0);
+
+    // Explicit opt-in includeTelemetry: true collects global telemetry AND deduplicates decompile:wasm_rejected
     const modelJa = collectResultLimitations({
       result: {
         engine: 'js',
         fallbackReason: 'wasm_rejected',
         loss_flags: 0x2,
         partial: true,
-        reasons: [{ feature: 'structural_analysis', reason: 'budget_exhausted', stage: 'goals' }],
+        reasons: [
+          { feature: 'structural_analysis', reason: 'budget_exhausted', stage: 'goals' },
+          { feature: 'decompile', reason: 'wasm_rejected' },
+        ],
       },
+      includeTelemetry: true,
       lang: 'ja',
     });
 
@@ -58,7 +73,9 @@ test('L9 Limitations UI collects partial/reasons, recordFallback telemetry, and 
     assert.equal(modelJa.engine, 'js');
     assert.equal(modelJa.fallbackReason, 'wasm_rejected');
     assert.equal(modelJa.loss_flags, 2);
-    assert.ok(modelJa.items.some((i) => i.code === 'wasm_rejected' && i.engine === 'js'));
+    const rejectedItems = modelJa.items.filter((i) => i.feature === 'decompile' && i.code === 'wasm_rejected');
+    assert.equal(rejectedItems.length, 1, 'duplicate decompile:wasm_rejected rows must be merged');
+    assert.equal(rejectedItems[0].engine, 'js');
     assert.ok(modelJa.items.some((i) => i.code === 'loss_flags_nonzero'));
     assert.ok(modelJa.items.some((i) => i.code === 'budget_exhausted'));
     assert.ok(modelJa.items.some((i) => i.feature === 'field_access_verifier' && i.code === 'wasm_exception'));
@@ -80,12 +97,28 @@ test('L9 Limitations UI collects partial/reasons, recordFallback telemetry, and 
   }
 });
 
-test('L10 OpenJev sends x-hex-ai-capability header in sandbox embed (origin === "null")', async () => {
-  const headersExplicit = buildJevRequestHeaders('test-key-12345678', {
+test('L10 OpenJev sends x-hex-ai-capability only to trusted relay, never to api.openjev.sh, and wires getAuthContext()', async () => {
+  // Trusted relay receives x-hex-ai-capability
+  assert.equal(isTrustedJevRelayEndpoint('/api/jev/systemone'), true);
+  assert.equal(isTrustedJevRelayEndpoint('https://hex.example/api/jev/systemone'), true);
+  assert.equal(isTrustedJevRelayEndpoint('https://api.openjev.sh/v1/systemone'), false);
+  assert.equal(isTrustedJevRelayEndpoint('https://api.openjev.sh/api/jev/systemone'), false);
+  assert.equal(isTrustedJevRelayEndpoint('https://untrusted.example/v1/systemone'), false);
+
+  const headersTrusted = buildJevRequestHeaders('test-key-12345678', {
+    endpoint: '/api/jev/systemone',
     aiCapability: 'cap-token-abc',
   });
-  assert.equal(headersExplicit.authorization, 'Bearer test-key-12345678');
-  assert.equal(headersExplicit['x-hex-ai-capability'], 'cap-token-abc');
+  assert.equal(headersTrusted.authorization, 'Bearer test-key-12345678');
+  assert.equal(headersTrusted['x-hex-ai-capability'], 'cap-token-abc');
+
+  // External api.openjev.sh must NEVER receive x-hex-ai-capability
+  const headersExternal = buildJevRequestHeaders('test-key-12345678', {
+    endpoint: 'https://api.openjev.sh/v1/systemone',
+    aiCapability: 'cap-token-abc',
+  });
+  assert.equal(headersExternal.authorization, 'Bearer test-key-12345678');
+  assert.equal(headersExternal['x-hex-ai-capability'], undefined);
 
   const captured = [];
   const fakeFetch = async (url, init) => {
@@ -101,6 +134,7 @@ test('L10 OpenJev sends x-hex-ai-capability header in sandbox embed (origin === 
     };
   };
 
+  // 1. Trusted relay with global __HEX_AI_CAPABILITY__
   const prevCap = globalThis.__HEX_AI_CAPABILITY__;
   globalThis.__HEX_AI_CAPABILITY__ = 'sandbox-null-origin-cap';
   try {
@@ -121,9 +155,57 @@ test('L10 OpenJev sends x-hex-ai-capability header in sandbox embed (origin === 
     assert.equal(captured[0].headers['x-hex-ai-capability'], 'sandbox-null-origin-cap');
     assert.equal(res.advisory?.source, 'jev');
     assert.equal(res.advisory?.candidate?.name, 'addGold');
+
+    // 2. External api.openjev.sh must NOT receive x-hex-ai-capability even when global cap is set
+    await requestJevFunctionAlternative(
+      'add gold',
+      [
+        { addr: 0x1000n, name: 'addGold', score: 0.8 },
+        { addr: 0x2000n, name: 'subGold', score: 0.4 },
+      ],
+      {
+        enabled: true,
+        apiKey: 'test-key-12345678',
+        endpoint: 'https://api.openjev.sh/v1/systemone',
+        fetchImpl: fakeFetch,
+      },
+    );
+    assert.equal(captured.length, 2);
+    assert.equal(captured[1].headers['x-hex-ai-capability'], undefined);
   } finally {
     if (prevCap === undefined) delete globalThis.__HEX_AI_CAPABILITY__;
     else globalThis.__HEX_AI_CAPABILITY__ = prevCap;
+  }
+
+  // 3. Production getAuthContext().auth.aiCapability() path on trusted relay
+  const prevAuth = getAuthContext();
+  setAuthContext({
+    ...prevAuth,
+    auth: {
+      ...prevAuth.auth,
+      async aiCapability() {
+        return { capability: 'auth-context-cap-xyz' };
+      },
+    },
+  });
+  try {
+    await requestJevFunctionAlternative(
+      'add gold',
+      [
+        { addr: 0x1000n, name: 'addGold', score: 0.8 },
+        { addr: 0x2000n, name: 'subGold', score: 0.4 },
+      ],
+      {
+        enabled: true,
+        apiKey: 'test-key-12345678',
+        endpoint: '/api/jev/systemone',
+        fetchImpl: fakeFetch,
+      },
+    );
+    assert.equal(captured.length, 3);
+    assert.equal(captured[2].headers['x-hex-ai-capability'], 'auth-context-cap-xyz');
+  } finally {
+    setAuthContext(prevAuth);
   }
 });
 
