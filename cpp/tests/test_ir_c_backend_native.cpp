@@ -453,6 +453,441 @@ static void test_arena_oom_fails_safely() {
   CHECK(res.arena_oom);
 }
 
+
+static void test_null_types_and_call_abi_match_unknown_tables() {
+  // 1) FullPipelineFixture
+  {
+    FullPipelineFixture fx1, fx2;
+    fx1.init();
+    fx2.init();
+
+    IrType unk_types[128];
+    TypeSource unk_srcs[128];
+    for (uint32_t i = 0u; i < 128u; ++i) {
+      unk_types[i] = IrType::unknown();
+      unk_srcs[i] = TypeSource::NONE;
+    }
+    IrTypeMap tmap{fx2.inst_count, unk_types, unk_srcs};
+    SsaCallAbiTable empty_abi{nullptr, 0u};
+
+    static uint8_t buf1[512 * 1024], buf2[512 * 1024];
+    hex::Arena a1, a2;
+    a1.init_fixed(buf1, sizeof(buf1));
+    a2.init_fixed(buf2, sizeof(buf2));
+
+    IrCBackendInput in1{};
+    in1.insts = fx1.b.insts;
+    in1.io_inst_count = &fx1.inst_count;
+    in1.inst_cap = 128u;
+    in1.block_terms = fx1.terms;
+    in1.block_count = 4u;
+    in1.entry_block = 0u;
+    in1.block_addrs = fx1.block_addrs;
+    in1.user_ctx = &fx1.uctx;
+    in1.til_syms = &fx1.til;
+    in1.sel_table = &fx1.sel_tbl;
+
+    IrCBackendInput in2 = in1;
+    in2.insts = fx2.b.insts;
+    in2.io_inst_count = &fx2.inst_count;
+    in2.user_ctx = &fx2.uctx;
+    in2.til_syms = &fx2.til;
+    in2.sel_table = &fx2.sel_tbl;
+    in2.types = &tmap;
+    in2.call_abi = &empty_abi;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.func_addr = 0x1000ULL;
+
+    const IrCBackendResult r1 = run_ir_c_backend(a1, in1, cfg);
+    const IrCBackendResult r2 = run_ir_c_backend(a2, in2, cfg);
+    CHECK(r1.ok && r2.ok);
+    CHECK(r1.partial_call_count == 0u);
+    CHECK(r1.guessed_call_count == 0u);
+    CHECK(r1.typed_value_count == 0u);
+    CHECK(r2.typed_value_count == 0u);
+    CHECK(r1.printed.text_len == r2.printed.text_len);
+    CHECK(std::memcmp(r1.printed.text, r2.printed.text, r1.printed.text_len) == 0);
+  }
+
+  // 2) Loop input without types/call_abi
+  {
+    auto run_loop = [](const IrTypeMap* tm, const SsaCallAbiTable* ca, hex::Arena& a) {
+      MiniIrBuilder b;
+      BlockTerm terms[3];
+      uint64_t addrs[3] = {0x2000ULL, 0x2010ULL, 0x2020ULL};
+      std::memset(terms, 0, sizeof(terms));
+      for (uint32_t i = 0u; i < 3u; ++i) {
+        terms[i].val = kNoVal;
+        terms[i].succ_true = -1;
+        terms[i].succ_false = -1;
+      }
+      b.cur_block = 0u;
+      const uint32_t p0 = b.param(reg_slot_gp(0u), 32u, 0x2000ULL);
+      const uint32_t p1 = b.param(reg_slot_gp(1u), 32u, 0x2000ULL);
+      const uint32_t fl = b.add(OP_FLAG_SUB, 32u, p0, p1, kNoVal, 0ULL, 0x2004ULL);
+      terms[0].op = TERM_COND_FLAG;
+      terms[0].width = 32u;
+      terms[0].cond = 0xBu;
+      terms[0].val = fl;
+      terms[0].succ_true = 1;
+      terms[0].succ_false = 2;
+      terms[0].pc = 0x2008ULL;
+      b.cur_block = 1u;
+      (void)b.add(OP_CALL, 32u, p0, kNoVal, kNoVal, 0x9000ULL, 0x2010ULL);
+      terms[1].op = TERM_BR;
+      terms[1].succ_true = 0;
+      terms[1].pc = 0x2014ULL;
+      b.cur_block = 2u;
+      terms[2].op = TERM_RET;
+      terms[2].val = p0;
+      terms[2].pc = 0x2020ULL;
+      uint32_t ic = b.count;
+      const TilAddrSymbol syms[] = {{0x9000ULL, "step_fn", 7u}};
+      const TilSymbolTable til{syms, 1u, nullptr, 0u, nullptr, 0u};
+      IrCBackendInput in{};
+      in.insts = b.insts;
+      in.io_inst_count = &ic;
+      in.inst_cap = 128u;
+      in.block_terms = terms;
+      in.block_count = 3u;
+      in.entry_block = 0u;
+      in.block_addrs = addrs;
+      in.til_syms = &til;
+      in.types = tm;
+      in.call_abi = ca;
+      IrCBackendConfig cfg{};
+      cfg.naming.default_func_name = "loop_test";
+      cfg.naming.default_func_name_len = 9u;
+      cfg.naming.func_addr = 0x2000ULL;
+      return run_ir_c_backend(a, in, cfg);
+    };
+
+    IrType unk_types[16];
+    TypeSource unk_srcs[16];
+    for (uint32_t i = 0u; i < 16u; ++i) {
+      unk_types[i] = IrType::unknown();
+      unk_srcs[i] = TypeSource::NONE;
+    }
+    IrTypeMap tmap{16u, unk_types, unk_srcs};
+    SsaCallAbiTable empty_abi{nullptr, 0u};
+
+    static uint8_t buf1[256 * 1024], buf2[256 * 1024];
+    hex::Arena a1, a2;
+    a1.init_fixed(buf1, sizeof(buf1));
+    a2.init_fixed(buf2, sizeof(buf2));
+    const IrCBackendResult r1 = run_loop(nullptr, nullptr, a1);
+    const IrCBackendResult r2 = run_loop(&tmap, &empty_abi, a2);
+    CHECK(r1.ok && r2.ok);
+    CHECK(r1.printed.text_len == r2.printed.text_len);
+    CHECK(std::memcmp(r1.printed.text, r2.printed.text, r1.printed.text_len) == 0);
+  }
+
+  // 3) Swift/ObjC input without types/call_abi
+  {
+    auto run_swift = [](const IrTypeMap* tm, const SsaCallAbiTable* ca, hex::Arena& a) {
+      MiniIrBuilder b;
+      BlockTerm terms[1];
+      uint64_t addrs[1] = {0x3000ULL};
+      std::memset(terms, 0, sizeof(terms));
+      terms[0].val = kNoVal;
+      terms[0].succ_true = -1;
+      terms[0].succ_false = -1;
+      b.cur_block = 0u;
+      const uint32_t x20 = b.add(OP_CALLEE_SAVED, 64u, kNoVal, kNoVal, kNoVal, 0ULL, 0x3000ULL);
+      b.insts[x20].slot = reg_slot_gp(20u);
+      const uint32_t x0 = b.param(reg_slot_gp(0u), 64u, 0x3000ULL);
+      (void)b.add(OP_CALL, 64u, x20, kNoVal, kNoVal, 0x70001000ULL, 0x3004ULL);
+      const uint32_t sel_g = b.add(OP_ADDR_GLOBAL, 64u, kNoVal, kNoVal, kNoVal, 0x70002000ULL, 0x3008ULL);
+      const uint32_t rv = b.add(OP_CALL, 64u, x20, sel_g, x0, 0x70003000ULL, 0x300CUL);
+      terms[0].op = TERM_RET;
+      terms[0].val = rv;
+      terms[0].pc = 0x3010ULL;
+      uint32_t ic = b.count;
+      const TilAddrSymbol syms[] = {
+          {0x70001000ULL, "_swift_retain", 13u},
+          {0x70003000ULL, "_objc_msgSend", 13u},
+      };
+      const TilSymbolTable til{syms, 2u, nullptr, 0u, nullptr, 0u};
+      const ObjcSelectorEntry sels[] = {{0x70002000ULL, "poke:", 5u}};
+      const ObjcSelectorTable sel_tbl{sels, 1u};
+      IrCBackendInput in{};
+      in.insts = b.insts;
+      in.io_inst_count = &ic;
+      in.inst_cap = 128u;
+      in.block_terms = terms;
+      in.block_count = 1u;
+      in.entry_block = 0u;
+      in.block_addrs = addrs;
+      in.til_syms = &til;
+      in.sel_table = &sel_tbl;
+      in.types = tm;
+      in.call_abi = ca;
+      IrCBackendConfig cfg{};
+      cfg.naming.default_func_name = "_$s4Test3fooyyF";
+      cfg.naming.default_func_name_len = 15u;
+      cfg.naming.func_addr = 0x3000ULL;
+      cfg.objc_c_syntax = true;
+      return run_ir_c_backend(a, in, cfg);
+    };
+
+    IrType unk_types[16];
+    TypeSource unk_srcs[16];
+    for (uint32_t i = 0u; i < 16u; ++i) {
+      unk_types[i] = IrType::unknown();
+      unk_srcs[i] = TypeSource::NONE;
+    }
+    IrTypeMap tmap{16u, unk_types, unk_srcs};
+    SsaCallAbiTable empty_abi{nullptr, 0u};
+
+    static uint8_t buf1[256 * 1024], buf2[256 * 1024];
+    hex::Arena a1, a2;
+    a1.init_fixed(buf1, sizeof(buf1));
+    a2.init_fixed(buf2, sizeof(buf2));
+    const IrCBackendResult r1 = run_swift(nullptr, nullptr, a1);
+    const IrCBackendResult r2 = run_swift(&tmap, &empty_abi, a2);
+    CHECK(r1.ok && r2.ok);
+    CHECK(r1.printed.text_len == r2.printed.text_len);
+    CHECK(std::memcmp(r1.printed.text, r2.printed.text, r1.printed.text_len) == 0);
+  }
+}
+
+static void test_call_abi_four_arg_prototype_and_partial() {
+  MiniIrBuilder b;
+  BlockTerm terms[1];
+  uint64_t addrs[1] = {0x4000ULL};
+  std::memset(terms, 0, sizeof(terms));
+  terms[0].val = kNoVal;
+  terms[0].succ_true = -1;
+  terms[0].succ_false = -1;
+
+  b.cur_block = 0u;
+  const uint32_t p0 = b.param(reg_slot_gp(0u), 64u, 0x4000ULL);
+  const uint32_t p1 = b.param(reg_slot_gp(1u), 64u, 0x4000ULL);
+  const uint32_t p2 = b.param(reg_slot_gp(2u), 64u, 0x4000ULL);
+  const uint32_t p3 = b.param(reg_slot_gp(3u), 64u, 0x4000ULL);
+  const uint32_t call_id = b.add(OP_CALL, 64u, p0, p1, p2, 0x8000ULL, 0x4004ULL);
+  terms[0].op = TERM_RET;
+  terms[0].pc = 0x4008ULL;
+
+  uint32_t ic = b.count;
+  const TilAddrSymbol syms[] = {{0x8000ULL, "f", 1u}};
+  const TilSymbolTable til{syms, 1u, nullptr, 0u, nullptr, 0u};
+
+  SsaCallSite site{};
+  site.call_inst_id = call_id;
+  site.target = 0x8000ULL;
+  site.has_proto = true;
+  site.abi.ret.kind = hex::decomp::ir::CallReturnKind::VOID;
+  site.arg_count = 4u;
+  site.arg_value_ids[0] = p0;
+  site.arg_value_ids[1] = p1;
+  site.arg_value_ids[2] = p2;
+  site.arg_value_ids[3] = p3;
+  SsaCallAbiTable call_abi{&site, 1u};
+
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  IrCBackendInput in{};
+  in.insts = b.insts;
+  in.io_inst_count = &ic;
+  in.inst_cap = 128u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+  in.block_addrs = addrs;
+  in.til_syms = &til;
+  in.call_abi = &call_abi;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.default_func_name = "caller4";
+  cfg.naming.default_func_name_len = 7u;
+  cfg.naming.func_addr = 0x4000ULL;
+  cfg.ret_type = CType::void_t();
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok);
+  CHECK(res.partial_call_count == 0u);
+  CHECK(res.guessed_call_count == 0u);
+  CHECK(std::strstr(res.printed.text, "f(a1, a2, a3, a4);") != nullptr);
+
+  // Also test partial call argument (kNoVal -> "?" and partial_call_count == 1).
+  site.arg_value_ids[3] = kNoVal;
+  site.partial = true;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+  const IrCBackendResult res_partial = run_ir_c_backend(arena, in, cfg);
+  CHECK(res_partial.ok);
+  CHECK(res_partial.partial_call_count == 1u);
+  CHECK(std::strstr(res_partial.printed.text, "f(a1, a2, a3, ?);") != nullptr);
+}
+
+static void test_call_abi_double_v0_and_return_type() {
+  MiniIrBuilder b;
+  BlockTerm terms[1];
+  uint64_t addrs[1] = {0x5000ULL};
+  std::memset(terms, 0, sizeof(terms));
+  terms[0].val = kNoVal;
+  terms[0].succ_true = -1;
+  terms[0].succ_false = -1;
+
+  b.cur_block = 0u;
+  const uint32_t v0 = b.param(reg_slot_vec(0u), 64u, 0x5000ULL);
+  b.insts[v0].reg_class = REG_CLASS_VEC;
+  const uint32_t call_id = b.add(OP_CALL, 64u, kNoVal, kNoVal, kNoVal, 0x8100ULL, 0x5004ULL);
+  // Use call result twice so it materializes as a local declaration.
+  const uint32_t doubled = b.add(OP_FP_ADD, 64u, call_id, call_id, kNoVal, 0ULL, 0x5008ULL);
+  b.insts[doubled].reg_class = REG_CLASS_VEC;
+  terms[0].op = TERM_RET;
+  terms[0].val = doubled;
+  terms[0].pc = 0x500CULL;
+
+  uint32_t ic = b.count;
+  const TilAddrSymbol syms[] = {{0x8100ULL, "g", 1u}};
+  const TilSymbolTable til{syms, 1u, nullptr, 0u, nullptr, 0u};
+
+  SsaCallSite site{};
+  site.call_inst_id = call_id;
+  site.target = 0x8100ULL;
+  site.has_proto = true;
+  site.abi.ret.kind = hex::decomp::ir::CallReturnKind::FP_SCALAR;
+  site.abi.ret.bits = 64u;
+  site.arg_count = 1u;
+  site.arg_value_ids[0] = v0;
+  SsaCallAbiTable call_abi{&site, 1u};
+
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  IrCBackendInput in{};
+  in.insts = b.insts;
+  in.io_inst_count = &ic;
+  in.inst_cap = 128u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+  in.block_addrs = addrs;
+  in.til_syms = &til;
+  in.call_abi = &call_abi;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.default_func_name = "call_g";
+  cfg.naming.default_func_name_len = 6u;
+  cfg.naming.func_addr = 0x5000ULL;
+  cfg.ret_type = CType::f(64u);
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok);
+  CHECK(res.guessed_call_count == 0u);
+  CHECK(std::strstr(res.printed.text, "g(a1)") != nullptr);
+  CHECK(std::strstr(res.printed.text, "double ") != nullptr);
+  CHECK(res.func_ast.local_count >= 1u);
+  CHECK(res.func_ast.locals[0].type.kind == CTYPE_FLOAT);
+  CHECK(res.func_ast.locals[0].type.width_bits == 64u);
+}
+
+static void test_call_abi_no_proto_guessed_count() {
+  MiniIrBuilder b;
+  BlockTerm terms[1];
+  uint64_t addrs[1] = {0x6000ULL};
+  std::memset(terms, 0, sizeof(terms));
+  terms[0].val = kNoVal;
+  terms[0].succ_true = -1;
+  terms[0].succ_false = -1;
+
+  b.cur_block = 0u;
+  const uint32_t p0 = b.param(reg_slot_gp(0u), 64u, 0x6000ULL);
+  const uint32_t call_id = b.add(OP_CALL, 64u, p0, kNoVal, kNoVal, 0x8200ULL, 0x6004ULL);
+  terms[0].op = TERM_RET;
+  terms[0].val = call_id;
+  terms[0].pc = 0x6008ULL;
+
+  uint32_t ic = b.count;
+  const TilAddrSymbol syms[] = {{0x8200ULL, "unknown_fn", 10u}};
+  const TilSymbolTable til{syms, 1u, nullptr, 0u, nullptr, 0u};
+
+  SsaCallSite site{};
+  site.call_inst_id = call_id;
+  site.target = 0x8200ULL;
+  site.has_proto = false;
+  site.partial = true;
+  SsaCallAbiTable call_abi{&site, 1u};
+
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  IrCBackendInput in{};
+  in.insts = b.insts;
+  in.io_inst_count = &ic;
+  in.inst_cap = 128u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+  in.block_addrs = addrs;
+  in.til_syms = &til;
+  in.call_abi = &call_abi;
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, {});
+  CHECK(res.ok);
+  CHECK(res.guessed_call_count == 1u);
+  CHECK(std::strstr(res.printed.text, "unknown_fn(a1)") != nullptr);
+}
+
+static void test_type_map_int32_ptr_decl() {
+  MiniIrBuilder b;
+  BlockTerm terms[1];
+  uint64_t addrs[1] = {0x7000ULL};
+  std::memset(terms, 0, sizeof(terms));
+  terms[0].val = kNoVal;
+  terms[0].succ_true = -1;
+  terms[0].succ_false = -1;
+
+  b.cur_block = 0u;
+  const uint32_t p0 = b.param(reg_slot_gp(0u), 64u, 0x7000ULL);
+  const uint32_t ld = b.add(OP_MEM_LOAD, 32u, p0, kNoVal, kNoVal, 0ULL, 0x7004ULL);
+  b.insts[ld].mem_bytes = 4u;
+  terms[0].op = TERM_RET;
+  terms[0].val = ld;
+  terms[0].pc = 0x7008ULL;
+
+  uint32_t ic = b.count;
+  IrType val_types[8];
+  TypeSource val_srcs[8];
+  for (uint32_t i = 0u; i < 8u; ++i) {
+    val_types[i] = IrType::unknown();
+    val_srcs[i] = TypeSource::NONE;
+  }
+  val_types[p0] = parse_c_type("int32_t *");
+  val_srcs[p0] = TypeSource::USER_CONTEXT;
+  IrTypeMap tmap{ic, val_types, val_srcs};
+
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  IrCBackendInput in{};
+  in.insts = b.insts;
+  in.io_inst_count = &ic;
+  in.inst_cap = 128u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+  in.block_addrs = addrs;
+  in.types = &tmap;
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, {});
+  CHECK(res.ok);
+  CHECK(res.typed_value_count == 1u);
+  CHECK(res.func_ast.param_count == 1u);
+  CHECK(res.func_ast.params[0].type.kind == CTYPE_CUSTOM);
+  CHECK(res.func_ast.params[0].type.ptr_depth == 1u);
+  CHECK(res.func_ast.params[0].type.custom_name == hex::StringView("int32_t", 7u));
+  CHECK(std::strstr(res.printed.text, "int32_t*") != nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -461,6 +896,11 @@ int main() {
   test_loop_structuring_with_linemap();
   test_swift_abi_and_objc_c_syntax();
   test_arena_oom_fails_safely();
+  test_null_types_and_call_abi_match_unknown_tables();
+  test_call_abi_four_arg_prototype_and_partial();
+  test_call_abi_double_v0_and_return_type();
+  test_call_abi_no_proto_guessed_count();
+  test_type_map_int32_ptr_decl();
 
   std::printf("[PASS] test_ir_c_backend_native (%u checks)\n", g_checks);
   return 0;

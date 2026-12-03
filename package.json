@@ -123,6 +123,7 @@
     "audit:bainary-test": "node scripts/bainary-test-audit.mjs",
     "test:cpp-native": "node scripts/run-cpp-native-tests.mjs",
     "typecheck:test": "node tools/validation/typecheck-ratchet.mjs --run",
+    "silent-catch:test": "node tools/validation/no-silent-catch.mjs",
     "wasm-memory:test": "node tools/validation/wasm-memory-access.mjs && node --test tests/wasm-page-broker.test.mjs",
     "perf:bainary": "node tests/perf/bainary-ux-probe.mjs",
     "bainary-remediation:test": "node --test tests/issue-bainary-L1-objc-io.test.mjs tests/issue-bainary-L2-strings-continuation.test.mjs tests/issue-bainary-L3-xrefs-api.test.mjs tests/ui/issue-bainary-L3-show-xrefs.test.mjs tests/ui/issue-bainary-L3-omnibox.test.mjs tests/issue-bainary-L4-pinpoint.test.mjs tests/issue-bainary-L5-canonical-counts.test.mjs tests/ui/issue-bainary-L5-evidence-tab.test.mjs tests/ui/issue-bainary-L5-overview-status.test.mjs tests/issue-bainary-L6-decompiler.test.mjs tests/issue-bainary-L6-prelude-fold.test.mjs"

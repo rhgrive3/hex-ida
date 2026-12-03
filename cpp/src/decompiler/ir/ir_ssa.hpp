@@ -43,9 +43,37 @@ struct SsaSwitchHint {
 
 struct SsaBuildOptions {
   bool is_swift_abi = false;
+  // Call-clobber model for x18. false (default) = generic AAPCS64: x18 is a
+  // caller-saved temporary and is clobbered by calls (the safe choice when
+  // the platform is unknown). true = Apple Darwin: x18 is reserved for the
+  // platform and never modified by user code, so it survives calls.
+  bool darwin_abi = false;
   bool run_optimize = true;
   const SsaSwitchHint* switch_hints = nullptr;
   uint32_t switch_hint_count = 0u;
+  // W3a: which pre-call registers are real call arguments and must stay live through DCE.
+  // Bits 0..8 = x0..x8 (x8 = indirect result / sret), bits 16..23 = v0..v7.
+  // Called once per OP_CALL / OP_ICALL with a snapshot; target = 0 for OP_ICALL.
+  // null (default) = old behavior (snapshots are not roots).
+  using SsaCallArgRootFn = uint32_t (*)(void* user, uint32_t call_inst_id, uint64_t target);
+  SsaCallArgRootFn call_arg_roots = nullptr;
+  void* call_arg_roots_user = nullptr;
+};
+
+// Register state reaching a call, captured immediately before each OP_CALL / OP_ICALL
+// (W2a). The SSA IR records only x0..x2 as call operands, and non-PHI definitions do
+// not carry a register slot, so the caller-side ABI binding needs this snapshot to
+// find the value live in each argument register. Values are canonicalized through
+// copy propagation by optimize_arm64_ssa(), but they are NOT uses: DCE may mark a
+// snapshot value dead when nothing else reads it (the IR C path must keep bound
+// arguments live).
+static constexpr uint32_t kCallSnapGpRegs = 31u;   // x0..x30
+static constexpr uint32_t kCallSnapVecRegs = 8u;   // v0..v7
+struct SsaCallRegSnapshot {
+  uint32_t call_inst;                 // OP_CALL / OP_ICALL instruction id
+  uint32_t gp[kCallSnapGpRegs];       // value in x0..x30 before the call (kNoVal if none)
+  uint32_t vec[kCallSnapVecRegs];     // value in v0..v7 before the call
+  uint32_t sp;                        // value in sp before the call
 };
 
 struct SsaFunction {
@@ -100,6 +128,15 @@ struct SsaFunction {
   uint8_t ret_width = 0u;
   bool has_ret_val = false;
   uint32_t live_inst_count = 0u;
+
+  // Pre-call register snapshots (one per emitted OP_CALL / OP_ICALL, dominator-walk order).
+  SsaCallRegSnapshot* call_snaps = nullptr;
+  uint32_t num_call_snaps = 0u;
+  uint32_t call_snap_cap = 0u;
+
+  // W3a: copied from SsaBuildOptions by build_arm64_ssa() for optimize_arm64_ssa().
+  SsaBuildOptions::SsaCallArgRootFn call_arg_roots = nullptr;
+  void* call_arg_roots_user = nullptr;
 
   bool dominates(int32_t d, int32_t n) const {
     if (d < 0 || n < 0) return false;

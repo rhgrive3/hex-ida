@@ -62,6 +62,7 @@ import {
 import { attachV6Workbench, formatStagedAutoAnalysisStatus } from './ui/v6-workbench-bridge.js';
 import { installFunctionAnalysisPresentation } from './ui/function-analysis-presentation.js';
 import { isStrippedFunctionName, normalizeVaHex } from './analysis/common/v6-auto-contracts.js';
+import { recordFallback } from './core/wasm-telemetry.js';
 
 
 let _panelsModulePromise = null;
@@ -1443,6 +1444,8 @@ export class App {
               this.symbols.addFunctions(objcNames.map((x) => x.addr), { source: 'objc-metadata', confidence: 1, confirmed: true });
               this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
             }
+          } else if (file && Number(file.size) > 64 * 1024 * 1024) {
+            recordFallback('objc_method_recovery:skipped_file_too_large');
           }
         } catch { /* best effort */ }
       }
