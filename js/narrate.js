@@ -2166,6 +2166,9 @@ export function proofText(item) {
       return pick('目的に合う名前の処理から呼ばれている', 'it is called by a matching function');
     case 'fn-callee-match':
       return pick('目的に合う名前の処理を呼んでいる', 'it calls a matching function');
+    case 'fn-va-locality-core':
+      return pick('目的に合う薄いラッパー関数の近傍（同一ライブラリ領域）にある中核処理候補',
+        'core function candidate in the same linked-library address neighborhood as a matching thin wrapper');
     default: return '';
   }
 }
