@@ -1,0 +1,340 @@
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "abi/arm64_abi_classifier.hpp"
+#include "decompiler/ir/ir_decompile.hpp"
+
+using namespace hex::decompiler::ir;
+using hex::abi::Arm64AbiVariant;
+using hex::abi::CallPrototype;
+using hex::abi::TriBool;
+using hex::abi::TypeDesc;
+
+namespace {
+
+static uint32_t g_checks = 0u;
+
+#define CHECK(cond)                                                          \
+  do {                                                                       \
+    ++g_checks;                                                              \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      assert(cond);                                                          \
+      return;                                                                \
+    }                                                                        \
+  } while (0)
+
+static constexpr uint64_t kBase = 0x100000ULL;
+
+static uint8_t g_out_buf1[1024u * 1024u];
+static uint8_t g_out_buf2[1024u * 1024u];
+static uint8_t g_scratch_buf1[2u * 1024u * 1024u];
+static uint8_t g_scratch_buf2[2u * 1024u * 1024u];
+static uint8_t g_tiny_out_buf[1024u];
+
+static inline uint32_t enc_ret() { return 0xD65F03C0u; }
+static inline uint32_t enc_movz_w(uint32_t rd, uint32_t imm16) {
+  return 0x52800000u | ((imm16 & 0xFFFFu) << 5u) | (rd & 31u);
+}
+static inline uint32_t enc_movz_x(uint32_t rd, uint32_t imm16) {
+  return 0xD2800000u | ((imm16 & 0xFFFFu) << 5u) | (rd & 31u);
+}
+static inline uint32_t enc_add_x(uint32_t rd, uint32_t rn, uint32_t rm) {
+  return 0x8B000000u | ((rm & 31u) << 16u) | ((rn & 31u) << 5u) | (rd & 31u);
+}
+static inline uint32_t enc_bl(int32_t delta_words) {
+  return 0x94000000u | (static_cast<uint32_t>(delta_words) & 0x03FFFFFFu);
+}
+// FMOV Dd, #1.0 (imm8 = 0x70)
+static inline uint32_t enc_fmov_d_one(uint32_t d) {
+  return 0x1E601000u | (0x70u << 13u) | (d & 31u);
+}
+
+static bool str_contains(const char* haystack, uint32_t len, const char* needle) {
+  if (!haystack || !needle) return false;
+  const size_t nlen = std::strlen(needle);
+  if (nlen == 0u) return true;
+  if (len < nlen) return false;
+  for (uint32_t i = 0u; i + nlen <= len; ++i) {
+    if (std::memcmp(haystack + i, needle, nlen) == 0) return true;
+  }
+  return false;
+}
+
+static void test_return_42() {
+  const uint32_t prog[] = {
+      enc_movz_w(0u, 42u),  // mov w0, #42
+      enc_ret(),            // ret
+  };
+
+  hex::Arena out_arena;
+  hex::Arena scratch_arena;
+  out_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = 2u;
+  in.base_addr = kBase;
+  in.name = "ret42";
+  in.name_len = 5u;
+  in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+
+  IrV2Result res{};
+  const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+  CHECK(st == HEX_OK);
+  CHECK(res.status == HEX_OK);
+  CHECK(res.failed_stage == IRV2_OK);
+  CHECK(res.text != nullptr);
+  CHECK(res.text_len > 0u);
+  CHECK(res.line_count > 0u);
+  CHECK(res.linemap != nullptr);
+  CHECK(res.linemap_count > 0u);
+  CHECK(res.goto_count == 0u);
+  CHECK(!res.user_ctx_applied);
+  CHECK(str_contains(res.text, res.text_len, "return 42;"));
+}
+
+static void test_no_proto_clobber_g14() {
+  const uint32_t prog[] = {
+      enc_movz_x(1u, 5u),   // mov x1, #5
+      enc_bl(16),           // bl f (no prototype)
+      enc_add_x(0u, 0u, 1u), // add x0, x0, x1
+      enc_ret(),            // ret
+  };
+
+  hex::Arena out_arena;
+  hex::Arena scratch_arena;
+  out_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = 4u;
+  in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+
+  IrV2Result res{};
+  const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+  CHECK(st == HEX_OK);
+  CHECK(res.status == HEX_OK);
+  CHECK(res.failed_stage == IRV2_OK);
+  CHECK(res.text != nullptr);
+  CHECK(res.guessed_call_count >= 1u);
+  // G14: bl f clobbers x1; x1 must not be propagated as literal 5 into add.
+  CHECK(!str_contains(res.text, res.text_len, "+ 5"));
+  CHECK(!str_contains(res.text, res.text_len, "5 +"));
+  CHECK(!str_contains(res.text, res.text_len, "(5)"));
+}
+
+struct DoubleProtoCtx {
+  uint64_t target;
+};
+
+static bool resolve_double_g(void* user, uint64_t target, uint32_t /*call_inst_id*/, CallPrototype* out) {
+  const DoubleProtoCtx* ctx = static_cast<const DoubleProtoCtx*>(user);
+  if (!ctx || !out || target != ctx->target) return false;
+  static const TypeDesc kDoubleDesc = []() {
+    TypeDesc t{};
+    t.type_name = "double";
+    t.bits = 64u;
+    t.bytes = 8u;
+    return t;
+  }();
+  *out = CallPrototype{};
+  out->has_args = true;
+  out->arg_count = 1u;
+  out->fixed_param_count = -1;
+  out->args = &kDoubleDesc;
+  out->ret = kDoubleDesc;
+  return true;
+}
+
+static const char* resolve_callee_g(void* user, uint64_t target, uint32_t* out_len) {
+  const DoubleProtoCtx* ctx = static_cast<const DoubleProtoCtx*>(user);
+  if (!ctx || target != ctx->target) return nullptr;
+  if (out_len) *out_len = 1u;
+  return "g";
+}
+
+static void test_double_proto_call_arg() {
+  const uint32_t prog[] = {
+      enc_fmov_d_one(0u),  // fmov d0, #1.0
+      enc_bl(16),          // bl g
+      enc_ret(),           // ret
+  };
+  const uint64_t g_addr = kBase + 4ULL + 16ULL * 4ULL;
+  DoubleProtoCtx pctx{g_addr};
+
+  SsaCallProtoLookup protos{};
+  protos.resolve = resolve_double_g;
+  protos.user = &pctx;
+
+  hex::Arena out_arena;
+  hex::Arena scratch_arena;
+  out_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = 3u;
+  in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+  in.protos = &protos;
+  in.callee_name = resolve_callee_g;
+  in.callee_name_user = &pctx;
+
+  IrV2Result res{};
+  const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+  CHECK(st == HEX_OK);
+  CHECK(res.status == HEX_OK);
+  CHECK(res.failed_stage == IRV2_OK);
+  CHECK(res.text != nullptr);
+  CHECK(res.partial_call_count == 0u);
+  // Expect call to g(...) with 1 argument (not empty g() and no comma inside g(...)).
+  const char* call_pos = std::strstr(res.text, "g(");
+  CHECK(call_pos != nullptr);
+  const char* close_pos = std::strchr(call_pos, ')');
+  CHECK(close_pos != nullptr);
+  CHECK(close_pos > call_pos + 2);
+  bool has_comma = false;
+  for (const char* p = call_pos + 2; p < close_pos; ++p) {
+    if (*p == ',') { has_comma = true; break; }
+  }
+  CHECK(!has_comma);
+}
+
+static void test_budget_and_empty_inputs() {
+  hex::Arena out_arena;
+  hex::Arena scratch_arena;
+  out_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+
+  // Empty words -> HEX_ERR_INVALID_ARG + IRV2_DECODE.
+  {
+    IrV2Inputs in{};
+    in.words = nullptr;
+    in.word_count = 0u;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+    CHECK(st == HEX_ERR_INVALID_ARG);
+    CHECK(res.status == HEX_ERR_INVALID_ARG);
+    CHECK(res.failed_stage == IRV2_DECODE);
+  }
+
+  // Zero word_count with non-null pointer -> HEX_ERR_INVALID_ARG + IRV2_DECODE.
+  {
+    const uint32_t dummy = enc_ret();
+    IrV2Inputs in{};
+    in.words = &dummy;
+    in.word_count = 0u;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+    CHECK(st == HEX_ERR_INVALID_ARG);
+    CHECK(res.status == HEX_ERR_INVALID_ARG);
+    CHECK(res.failed_stage == IRV2_DECODE);
+  }
+
+  // 8193 words -> HEX_ERR_RESOURCE_LIMIT + IRV2_BUDGET.
+  {
+    static uint32_t big_prog[8193u];
+    for (uint32_t i = 0u; i < 8192u; ++i) big_prog[i] = 0xD503201Fu;  // nop
+    big_prog[8192u] = enc_ret();
+
+    IrV2Inputs in{};
+    in.words = big_prog;
+    in.word_count = 8193u;
+    in.base_addr = kBase;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+    CHECK(st == HEX_ERR_RESOURCE_LIMIT);
+    CHECK(res.status == HEX_ERR_RESOURCE_LIMIT);
+    CHECK(res.failed_stage == IRV2_BUDGET);
+  }
+}
+
+static void test_oom_1k_out_arena() {
+  const uint32_t prog[] = {
+      enc_movz_w(0u, 42u),
+      enc_ret(),
+  };
+
+  hex::Arena out_arena;
+  hex::Arena scratch_arena;
+  out_arena.init_fixed(g_tiny_out_buf, sizeof(g_tiny_out_buf));  // 1 KiB
+  scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = 2u;
+  in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+
+  IrV2Result res{};
+  const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+  CHECK(st == HEX_ERR_OOM);
+  CHECK(res.status == HEX_ERR_OOM);
+  CHECK(res.failed_stage == IRV2_OOM);
+}
+
+static void test_determinism() {
+  const uint32_t prog[] = {
+      enc_fmov_d_one(0u),
+      enc_bl(16),
+      enc_ret(),
+  };
+  const uint64_t g_addr = kBase + 4ULL + 16ULL * 4ULL;
+  DoubleProtoCtx pctx{g_addr};
+
+  SsaCallProtoLookup protos{};
+  protos.resolve = resolve_double_g;
+  protos.user = &pctx;
+
+  hex::Arena out1, scratch1;
+  out1.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch1.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+
+  hex::Arena out2, scratch2;
+  out2.init_fixed(g_out_buf2, sizeof(g_out_buf2));
+  scratch2.init_fixed(g_scratch_buf2, sizeof(g_scratch_buf2));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = 3u;
+  in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+  in.protos = &protos;
+  in.callee_name = resolve_callee_g;
+  in.callee_name_user = &pctx;
+
+  IrV2Result r1{};
+  IrV2Result r2{};
+  CHECK(decompile_arm64_ir_v2(out1, scratch1, in, &r1) == HEX_OK);
+  CHECK(decompile_arm64_ir_v2(out2, scratch2, in, &r2) == HEX_OK);
+
+  CHECK(r1.text_len == r2.text_len);
+  CHECK(std::memcmp(r1.text, r2.text, r1.text_len) == 0);
+  CHECK(r1.linemap_count == r2.linemap_count);
+  CHECK(std::memcmp(r1.linemap, r2.linemap, r1.linemap_count * sizeof(HexLineMapEntry)) == 0);
+  CHECK(r1.line_count == r2.line_count);
+  CHECK(r1.cast_count == r2.cast_count);
+  CHECK(r1.goto_count == r2.goto_count);
+  CHECK(r1.partial_call_count == r2.partial_call_count);
+  CHECK(r1.guessed_call_count == r2.guessed_call_count);
+  CHECK(r1.unknown_type_count == r2.unknown_type_count);
+}
+
+}  // namespace
+
+int main() {
+  test_return_42();
+  test_no_proto_clobber_g14();
+  test_double_proto_call_arg();
+  test_budget_and_empty_inputs();
+  test_oom_1k_out_arena();
+  test_determinism();
+  std::printf("test_ir_decompile_native: %u checks passed\n", g_checks);
+  return 0;
+}
