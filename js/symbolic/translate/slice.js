@@ -191,7 +191,7 @@ export function backwardDependencySlice(target, options = {}) {
                 : `PHI ${instId || '(anonymous)'} has no usable incoming from predecessor ${String(fromBlock)}`,
               source: 'slice',
               originIds: inst.origin != null ? [String(inst.origin)] : [],
-              trust: ASSUMPTION_TRUST.QUERY_SCOPE,
+              trust: /** @type {any} */ (ASSUMPTION_TRUST.QUERY_SCOPE),
             })
           );
         }

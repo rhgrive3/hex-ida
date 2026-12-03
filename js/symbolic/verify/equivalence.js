@@ -269,7 +269,7 @@ export async function verifyBoundedEquivalence({
           if (item && item.kind && item.sort) {
             normalized.push(item);
           } else {
-            const itemTrans = translateSemanticIR(item, { ir: beforeIr, symbolicArgs: correspondence.beforeArgs || options.symbolicArgs || {}, ...options });
+            const itemTrans = translateSemanticIR(item, { ir: beforeIr, symbolicArgs: /** @type {any} */ (correspondence).beforeArgs || /** @type {any} */ (options).symbolicArgs || {}, ...options });
             if (!itemTrans.expression) {
               return Object.freeze({
                 verdict: VERDICT.UNKNOWN,
@@ -292,7 +292,7 @@ export async function verifyBoundedEquivalence({
       } else if (preconditions.kind && preconditions.sort) {
         sortPreconditionExpr = preconditions;
       } else {
-        const sortPreconditionTrans = translateSemanticIR(preconditions, { ir: beforeIr, symbolicArgs: correspondence.beforeArgs || options.symbolicArgs || {}, ...options });
+        const sortPreconditionTrans = translateSemanticIR(preconditions, { ir: beforeIr, symbolicArgs: /** @type {any} */ (correspondence).beforeArgs || /** @type {any} */ (options).symbolicArgs || {}, ...options });
         if (!sortPreconditionTrans.expression) {
           return Object.freeze({
             verdict: VERDICT.UNKNOWN,
@@ -414,7 +414,7 @@ export async function verifyBoundedEquivalence({
     }
     return remap.size > 0 ? replaceSymbols(expr, remap) : expr;
   };
-  const precondSymbolicArgs = correspondence.beforeArgs || options.symbolicArgs || {};
+  const precondSymbolicArgs = /** @type {any} */ (correspondence).beforeArgs || /** @type {any} */ (options).symbolicArgs || {};
   if (preconditions) {
     if (Array.isArray(preconditions)) {
       const normalized = [];

@@ -1387,7 +1387,7 @@ export function classifySectionWasm(sec, hasElfMeta = false) {
           return cls;
         }
       } catch (err) {
-        if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) invalidateHexEngineInstanceOnTrap();
+        if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) wasmModuleApi?.invalidateHexEngineInstanceOnTrap?.();
         // Fall through to JS fallback
       }
     }
@@ -1465,7 +1465,7 @@ export function lookupCallAbiWasm(rawName) {
           }
         }
       } catch (err) {
-        if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) invalidateHexEngineInstanceOnTrap();
+        if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) wasmModuleApi?.invalidateHexEngineInstanceOnTrap?.();
         // Fall through to JS fallback
       }
     }
@@ -1803,7 +1803,7 @@ export function parseFormatSpecifiers(fmt, kind, fmtRegIndex) {
           }
         }
       } catch (err) {
-        if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) invalidateHexEngineInstanceOnTrap();
+        if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) wasmModuleApi?.invalidateHexEngineInstanceOnTrap?.();
         // Fall through to JS fallback
       }
     }
@@ -7578,7 +7578,7 @@ export function rewriteTypedPointersWasm(text, readableMode = false) {
 
     return textDecoder.decode(new Uint8Array(ex.memory.buffer, dstPtr, outLen));
   } catch (err) {
-    if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) invalidateHexEngineInstanceOnTrap();
+    if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) wasmModuleApi?.invalidateHexEngineInstanceOnTrap?.();
     return null;
   } finally {
     try {

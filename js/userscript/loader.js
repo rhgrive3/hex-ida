@@ -213,7 +213,7 @@ async function fetchJson(url, init = {}) {
     const response = await fetch(url, { ...init, signal: attempt.signal, method: init.method || 'GET', credentials: 'omit', mode: 'cors', cache: 'no-store' });
     if (response.status !== 200) {
       try { await response.body?.cancel?.(); } catch {}
-      const err = new Error(
+      /** @type {any} */ const err = new Error(
         response.status === 409
           ? 'Hex runtime loader build is outdated (409 wrong-build). Please update the userscript or reload.'
           : `Hex runtime bootstrap failed (${response.status}).`,

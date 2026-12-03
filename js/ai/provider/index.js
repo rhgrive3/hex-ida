@@ -70,14 +70,16 @@ export class AIProvider {
     this.providerCapabilities = { ...SAFE_PROVIDER_CAPABILITIES, ...(capabilities || {}) };
   }
   getCapabilities() {
-    return typeof this.configured === 'boolean'
-      ? { ...this.providerCapabilities, configured: this.configured }
+    const self = /** @type {any} */ (this);
+    return typeof self.configured === 'boolean'
+      ? { ...this.providerCapabilities, configured: self.configured }
       : { ...this.providerCapabilities };
   }
   status() {
-    return this.configured === false
+    const self = /** @type {any} */ (this);
+    return self.configured === false
       ? { ready: false, configured: false, reason: 'not-configured' }
-      : { ready: true, ...(typeof this.configured === 'boolean' ? { configured: this.configured } : {}) };
+      : { ready: true, ...(typeof self.configured === 'boolean' ? { configured: self.configured } : {}) };
   }
   turnTimeoutMs(mode) { return mode === 'agent' ? 120000 : 30000; }
   async prepareCapabilities() { return this.getCapabilities(); }

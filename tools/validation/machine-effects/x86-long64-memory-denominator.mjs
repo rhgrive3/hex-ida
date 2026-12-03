@@ -90,7 +90,7 @@ for (const [family,ext] of [['rol',0],['ror',1],['shl',4],['shr',5],['sar',7]]) 
   for (const count of [0,1,Math.max(1,widthBits-1),widthBits,widthBits+1,0xff]) {
     const masked = count & (widthBits === 64 ? 0x3f : 0x1f);
     const effective = family === 'rol' || family === 'ror' ? masked % widthBits : masked;
-    const access = effective === 0 ? 'read' : 'read-write';
+    const access = masked === 0 ? 'read' : 'read-write';
     addForm(`${family}-imm-${widthBits}-${count}`,family,[...prefix,widthBits===8?0xc0:0xc1,modrm(ext),count&0xff],widthBits,access,{
       faultDirections:[access], note:`effective-count=${effective}`,
     });

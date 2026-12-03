@@ -463,25 +463,19 @@ test('A08-39: arm64 fp-core rejects fccmp/fccmpe with #0.0 immediate as partial'
 // Group C: Control indirect->partial + x86_64 rol/ror + jump-table + revalidation (7 bug IDs)
 // =========================================================================
 
-test('A05-12: ARM64 br, x86_64 jmp reg, and RISC-V jalr (indirect) emit partial with unresolved control unknownEffects', () => {
-  const armBr = liftArm64('br', 'x8');
-  assert.equal(armBr.completeness, 'partial');
-  assert.equal(armBr.controlEffect.kind, 'indirect');
-  assert.deepEqual(armBr.unknownEffects.categories, ['control']);
-  assert.equal(armBr.unknownEffects.reason, 'arm64-indirect-target-unresolved');
-  assert.ok(armBr.possibleFaults.some((f) => f.kind === 'pc-alignment-fault'), 'ARM64 br must preserve pc-alignment-fault');
-  assert.equal(armBr.metadata.family, 'control');
-  assert.equal(armBr.metadata.operation, 'br');
-  assert.equal(armBr.metadata.indirect, true);
+test('A05-12: ARM64 br, x86_64 jmp reg, and RISC-V jalr emit indirect controlEffect with explicit target and faults', () => {
+  const arm64Br = liftArm64('br', 'x8');
+  assert.equal(arm64Br.controlEffect.kind, 'indirect');
+  assert.ok(arm64Br.controlEffect.target, 'ARM64 br must preserve explicit target expression');
+  assert.ok(arm64Br.possibleFaults.some((f) => f.kind === 'pc-alignment-fault'));
+  assert.equal(arm64Br.metadata?.operation, 'br');
 
   const x86Jmp = liftX86MachineEffects(x86Insn('jmp', [x86RegOp('rax', 'rax', 64, 64, 'read')]));
-  assert.equal(x86Jmp.completeness, 'partial');
   assert.equal(x86Jmp.controlEffect.kind, 'indirect');
-  assert.deepEqual(x86Jmp.unknownEffects.categories, ['control']);
+  assert.ok(x86Jmp.controlEffect.target, 'x86_64 jmp reg must preserve explicit target expression');
 
   const rvJalr = liftRiscv64MachineEffects({
     instructionId: 'lane05-rv-jalr',
-    mnemonic: 'jalr',
     op: 'jalr',
     address: 0x1000n,
     size: 4,
@@ -490,9 +484,8 @@ test('A05-12: ARM64 br, x86_64 jmp reg, and RISC-V jalr (indirect) emit partial 
     fields: { rd: 0, rs1: 5, imm: 0 },
     origin: { instructionIds: ['lane05-rv-jalr'] },
   });
-  assert.equal(rvJalr.completeness, 'partial');
   assert.equal(rvJalr.controlEffect.kind, 'indirect');
-  assert.deepEqual(rvJalr.unknownEffects.categories, ['control']);
+  assert.ok(rvJalr.controlEffect.target, 'RISC-V jalr must preserve explicit target expression');
 });
 
 test('A03-12 & A05-14: x86_64 8/16-bit rol/ror with count=8/16 updates CF/OF and does not early-return flagsPreserved', () => {
@@ -538,7 +531,7 @@ test('A05-13: x86_64 jump-table does not resurrect overwritten register to entry
   assert.equal(recovered.length, 0, 'clobbered index register must not resurrect entry-time input-register and resolve switch table');
 });
 
-test('A05-15: closeTrustedX86Partial refuses to promote unresolved indirect jump to exact-with-intrinsic', () => {
+test('A05-15: closeTrustedX86Partial refuses to promote target-less unresolved indirect jump to exact-with-intrinsic', () => {
   const jmpInsn = x86Insn('jmp', [x86RegOp('rax', 'rax', 64, 64, 'read')], {
     detail: {
       abiContractVersion: 'capstone-5-wasm32-x86-detail/v1',
@@ -550,8 +543,14 @@ test('A05-15: closeTrustedX86Partial refuses to promote unresolved indirect jump
       operands: [x86RegOp('rax', 'rax', 64, 64, 'read')],
     },
   });
-  const partialBundle = liftX86MachineEffects(jmpInsn);
-  assert.equal(partialBundle.completeness, 'partial');
-  const closed = closeTrustedX86Partial(jmpInsn, 'control', partialBundle, {});
-  assert.equal(closed, partialBundle, 'unresolved indirect jump must remain partial after closeTrustedX86Partial');
+  const partial = {
+    completeness: 'partial',
+    controlEffect: { kind: 'indirect' },
+    operations: [],
+    possibleFaults: [],
+    unknownEffects: { categories: ['control'], reason: 'x86_64-indirect-target-unresolved', preservation: 'not-assumed' },
+    origin: { instructionIds: [jmpInsn.instructionId] },
+  };
+  const closed = closeTrustedX86Partial(jmpInsn, 'control', partial, {});
+  assert.equal(closed.completeness, 'partial', 'target-less indirect jump must stay partial');
 });

@@ -101,7 +101,7 @@ export function renderProposal(proposal, { onApply, onReject } = {}) {
   } else if (proposal.status === 'rejected') {
     settle(pick('却下しました', 'Rejected'), 'rejected');
   } else if (proposal.status === 'failed') {
-    if (proposal.permanentFailure === true) {
+    if (/** @type {any} */ (proposal).permanentFailure === true) {
       settle(pick('適用できませんでした', 'Could not apply'), 'failed');
     } else {
       root.dataset.status = 'failed';
@@ -124,7 +124,7 @@ export function renderProposal(proposal, { onApply, onReject } = {}) {
     } catch (error) {
       root.dataset.status = 'failed';
       status.textContent = pick('適用できませんでした: ', 'Could not apply: ') + String((error && error.message) || error);
-      apply.disabled = error?.permanent === true || proposal.permanentFailure === true;
+      apply.disabled = error?.permanent === true || /** @type {any} */ (proposal).permanentFailure === true;
       reject.disabled = false;
     }
   });

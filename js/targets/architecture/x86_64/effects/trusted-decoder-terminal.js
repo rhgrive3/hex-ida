@@ -362,7 +362,7 @@ export function closeTrustedX86Partial(instruction, ownerId, partial, context = 
 
   const controlEffect = promotedControlEffect(partial, instruction, ownerId, receiverAuthorized);
   if (!controlEffect) return partial;
-  if (controlEffect.kind === 'indirect' && !(Array.isArray(controlEffect.targets) && controlEffect.targets.length > 0)) {
+  if (controlEffect.kind === 'indirect' && controlEffect.target == null && !(Array.isArray(controlEffect.targets) && controlEffect.targets.length > 0)) {
     return partial;
   }
 

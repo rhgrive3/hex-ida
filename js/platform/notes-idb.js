@@ -386,7 +386,7 @@ export class NotesIdbBackend {
                 updatedAt: ts,
                 migratedFromLocalStorage: Boolean(existingMeta?.migratedFromLocalStorage),
               });
-              resolve();
+              resolve(undefined);
             } catch (putErr) {
               try { tx.abort(); } catch {}
               reject(putErr);
@@ -807,7 +807,7 @@ export class NotesIdbBackend {
                 revision: nextRev,
                 updatedAt: Date.now(),
               });
-              resolve();
+              resolve(undefined);
             } catch (putErr) {
               try { tx.abort(); } catch {}
               reject(putErr);

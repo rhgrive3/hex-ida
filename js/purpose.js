@@ -205,9 +205,10 @@ export function describePurpose(o) {
       loadAddress: u.from ? u.from.address : null,
       confidence: u.confidence,
     };
-    const ownerClass = typeof o.owner === 'string'
-      ? o.owner
-      : (o.owner ? (o.owner.className ?? o.owner.name ?? null) : null);
+    const rawOwner = /** @type {any} */ (o).owner;
+    const ownerClass = typeof rawOwner === 'string'
+      ? rawOwner
+      : (rawOwner ? (rawOwner.className ?? rawOwner.name ?? null) : null);
     if (o.fields && ownerClass != null) {
       /*
        * dataflow が証明した access provenance（self / 位置変数番地）を

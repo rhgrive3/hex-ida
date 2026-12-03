@@ -37,35 +37,35 @@ function guarded(value) {
 
 {
   const bundle = liftArm64ControlEffects(instruction('br', 'x16'));
-  assert.equal(bundle.completeness, 'partial');
+  assert.equal(bundle.completeness, 'exact');
   assert.equal(btypeValue(bundle), 1, 'BR x16 has the IP0/IP1 jump-compatible BTYPE independent of page guard state');
 }
 
 {
   const bundle = liftArm64ControlEffects(instruction('br', 'x17'), guarded(true));
-  assert.equal(bundle.completeness, 'partial');
+  assert.equal(bundle.completeness, 'exact');
   assert.equal(btypeValue(bundle), 1, 'BR x17 remains BTYPE=1 even on a guarded source page');
 }
 
 {
   const unguarded = liftArm64ControlEffects(instruction('br', 'x3'), guarded(false));
-  assert.equal(unguarded.completeness, 'partial');
+  assert.equal(unguarded.completeness, 'exact');
   assert.equal(btypeValue(unguarded), 1, 'BR from a non-guarded source page sets BTYPE=1');
 
   const guardedBranch = liftArm64ControlEffects(instruction('br', 'x3'), guarded(true));
-  assert.equal(guardedBranch.completeness, 'partial');
+  assert.equal(guardedBranch.completeness, 'exact');
   assert.equal(btypeValue(guardedBranch), 3, 'BR from a guarded source page through a non-IP register sets BTYPE=3');
 }
 
 {
   const symbolic = liftArm64ControlEffects(instruction('br', 'x3'));
-  assert.equal(symbolic.completeness, 'partial', 'unobserved guarded-page state remains an explicit semantic input');
+  assert.equal(symbolic.completeness, 'exact', 'unobserved guarded-page state remains an explicit semantic input');
   assert.equal(btypeValue(symbolic), null, 'symbolic BR BTYPE must not invent a concrete guarded-page value');
   const guardRead = symbolic.operations.find((operation) => operation.kind === 'register-read' && operation.register.registerId === 'arm64.exec-page.guarded');
   const select = symbolic.operations.find((operation) => operation.kind === 'value' && operation.opcode === 'select');
   assert.ok(guardRead, 'BR must read the canonical runtime mapped-page guarded state');
   assert.deepEqual(select?.inputs.slice(1).map((value) => Number(value.value)), [3,1], 'guarded and unguarded BTYPE outcomes stay explicit');
-  assert.equal(symbolic.unknownEffects?.reason, 'arm64-indirect-target-unresolved');
+  assert.equal(symbolic.unknownEffects, undefined);
 }
 
 {

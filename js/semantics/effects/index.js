@@ -545,7 +545,7 @@ function normalizeControlEffect(input, options = {}) {
 
 function controlEffectIsSemanticallyComplete(control) {
   if (control.kind === 'unknown') return false;
-  if (control.kind === 'indirect') return Array.isArray(control.targets) && control.targets.length > 0;
+  if (control.kind === 'indirect') return (Array.isArray(control.targets) && control.targets.length > 0) || control.target != null;
   if (control.kind === 'branch') return (control.targets?.length ?? 0) > 0 || control.target != null;
   if (control.kind === 'conditional-branch') {
     const targetCount = control.targets?.length ?? 0;

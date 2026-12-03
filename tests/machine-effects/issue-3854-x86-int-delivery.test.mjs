@@ -47,13 +47,13 @@ function intInstruction(vector = 0x20, bytes = [0xcd, vector]) {
 
 function assertIntDeliveryIntrinsic(bundle, label) {
   assert.ok(bundle, `${label}:owned`);
-  assert.equal(bundle.completeness, 'partial', `${label}:completeness`);
+  assert.equal(bundle.completeness, 'exact-with-intrinsic', `${label}:completeness`);
   assert.equal(bundle.controlEffect.kind, 'indirect', `${label}:control`);
   assert.equal(bundle.controlEffect.target?.kind, 'x86-interrupt-delivery-target', `${label}:control-target`);
   assert.equal(bundle.controlEffect.target?.vector, 0x20, `${label}:target-vector`);
   assert.equal(bundle.controlEffect.target?.contract, 'x86-long64-interrupt-delivery/v1', `${label}:target-contract`);
   assert.equal(bundle.controlEffect.target?.address, undefined, `${label}:no-invented-address`);
-  assert.equal(bundle.unknownEffects?.reason, 'x86_64-indirect-target-unresolved', `${label}:unknown-effects`);
+  assert.equal(bundle.unknownEffects, undefined, `${label}:no-unknown-effects`);
 
   assert.equal(bundle.metadata?.operation, 'int', `${label}:operation`);
   assert.equal(bundle.metadata?.vector, 0x20, `${label}:vector`);

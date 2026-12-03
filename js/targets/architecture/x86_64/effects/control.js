@@ -168,7 +168,7 @@ function trapEffect(ctx, family, featureMetadata) {
       },
     });
 
-    return ctx.partial('x86_64-indirect-target-unresolved', ['control'], {
+    return ctx.finish({
       family:'control',
       controlEffect:{ kind:'indirect', target },
       possibleFaults:[
@@ -418,7 +418,7 @@ export function liftX86ControlEffects(instruction, context = {}) {
     }
     const indirect = resolveIndirectTarget(ctx, operand, 'jmp');
     if (indirect) {
-      return ctx.partial('x86_64-indirect-target-unresolved', ['control'], {
+      return ctx.finish({
         family:'control',
         controlEffect:{ kind:'indirect', target:indirect.target },
         possibleFaults:[...indirect.faults,x86ControlTargetFault('jmp')],

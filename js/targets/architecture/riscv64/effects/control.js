@@ -101,16 +101,12 @@ export function liftRiscv64ControlEffects(decoded, context = {}) {
     const hasReturnAddressStackPopHint = riscv64HasReturnAddressStackPopHint(fields);
     const isSemanticReturn = riscv64IsStandardReturn(fields);
     const kind = isCallHint ? 'call' : isSemanticReturn ? 'return' : 'indirect';
-    const resultConfig = {
+    return ctx.finish({
       controlEffect: { kind, target, ...(kind === 'call' ? { fallthrough: addressRef(next) } : {}) },
       possibleFaults: runtimeTargetAlignmentFaults(ctx, target),
       family: 'control',
       metadata: { operation: op, indirect: true, linkRegister: linked ? fields.rd : null, returnAddressStackHint: hasReturnAddressStackPopHint ? fields.rs1 : null, jumpWithLinkage: linked && !isCallHint, abiSemantics: false },
-    };
-    if (kind === 'indirect') {
-      return ctx.partial('riscv64-indirect-target-unresolved', ['control'], resultConfig);
-    }
-    return ctx.finish(resultConfig);
+    });
   }
   return null;
 }

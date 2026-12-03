@@ -97,20 +97,21 @@ export function pageRows(value, limit, offset = 0) {
 function sanitizeProducerPage(value, limit, offset = 0) {
   if (!value || typeof value !== 'object') return value;
   if (Array.isArray(value)) {
+    const arrMeta = /** @type {any} */ (value);
     const hasMeta = ['complete', 'truncated', 'total', 'coverage', 'reason', 'offset', 'completeness', 'scanned', 'scanTotal']
-      .some((key) => value[key] !== undefined);
+      .some((key) => arrMeta[key] !== undefined);
     if (!hasMeta) return value;
     return sanitizeProducerPage({
       results: value,
-      complete: value.complete,
-      truncated: value.truncated,
-      total: value.total,
-      coverage: value.coverage,
-      reason: value.reason,
-      offset: value.offset,
-      completeness: value.completeness,
-      ...(value.scanned != null ? { scanned: value.scanned } : {}),
-      ...(value.scanTotal != null ? { scanTotal: value.scanTotal } : {}),
+      complete: arrMeta.complete,
+      truncated: arrMeta.truncated,
+      total: arrMeta.total,
+      coverage: arrMeta.coverage,
+      reason: arrMeta.reason,
+      offset: arrMeta.offset,
+      completeness: arrMeta.completeness,
+      ...(arrMeta.scanned != null ? { scanned: arrMeta.scanned } : {}),
+      ...(arrMeta.scanTotal != null ? { scanTotal: arrMeta.scanTotal } : {}),
     }, limit, offset);
   }
   const meta = { ...value };

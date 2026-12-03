@@ -1370,9 +1370,9 @@ export class ArtifactAnalysisOrchestrator {
           if (result.reused && !_chunkRegenerateRetry && chunkErr instanceof TypeError && String(chunkErr.message).includes('analysis-artifact-chunk-missing')) {
             try { await this.store.delete(descriptor.artifactId); } catch {}
             this.store.evictHot(descriptor.artifactId);
-            return this.request({
+            return this.request(/** @type {any} */ ({
               descriptor, produce, signal, budget, priority, completeness, validate, creation, _chunkRegenerateRetry: true,
-            });
+            }));
           }
           throw chunkErr;
         }

@@ -65,7 +65,7 @@ test('A10-03: typecheck-ratchet rejects @ts-nocheck on existing baseline files a
     fs.rmSync(tmp, { recursive: true, force: true });
   }
   // When tsc is unavailable/fails without diagnostics, --run must exit non-zero
-  const run = spawnSync(process.execPath, [path.join(ROOT, 'tools/validation/typecheck-ratchet.mjs'), '--run'], {
+  const run = spawnSync(process.execPath, [path.join(ROOT, 'tools/validation/typecheck-ratchet.mjs'), '--run', '--config', 'nonexistent-tsconfig-for-test.json'], {
     cwd: ROOT,
     encoding: 'utf8',
   });

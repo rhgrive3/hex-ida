@@ -38,7 +38,7 @@ export function createAiEngine(app, options = {}) {
   exposeRuntimeSessionBinding(localContext);
   const local = createLocalEngine(app, localContext);
   const capabilityCatalog = createCapabilityCatalog();
-  const capabilityExecutor = createCapabilityExecutor({ catalog: capabilityCatalog, app, binaryId: () => localContext.binaryId, cachedRuntimePlatform: () => localContext.runtime?.cachedPlatform?.() ?? null, runtimePlatform: () => localContext.runtime?.platform?.() });
+  const capabilityExecutor = createCapabilityExecutor({ catalog: capabilityCatalog, app, binaryId: () => localContext.binaryId, cachedRuntimePlatform: () => /** @type {any} */ (localContext).runtime?.cachedPlatform?.() ?? null, runtimePlatform: () => localContext.runtime?.platform?.() });
   const sessionPersistence = createLiveProjectSessionPersistence(app);
   const loadCore = options.loadCore || ((context) => loadCoreRuntime(context, sessionPersistence));
   let corePromise = null, core = null;
@@ -196,7 +196,7 @@ function adaptProviderCapabilityState(capabilities) {
   const id = typeof capabilities?.provider === 'string' ? capabilities.provider.trim() : '';
   if (!id || id.toLowerCase() === 'unknown') return { providers: [] };
   const available = capabilities?.configured !== false && capabilities?.available !== false;
-  const entry = { id, available, ...(capabilities?.configured === false ? { configured: false, reason: 'not-configured' } : {}) };
+  /** @type {any} */ const entry = { id, available, ...(capabilities?.configured === false ? { configured: false, reason: 'not-configured' } : {}) };
   if (typeof capabilities.displayName === 'string' && capabilities.displayName) entry.displayName = capabilities.displayName;
   if (capabilities.models != null) entry.models = capabilities.models;
   if (capabilities.reasoning != null) entry.reasoning = capabilities.reasoning;

@@ -20,7 +20,7 @@ const DEV_SCOPE_ITEMS = Object.freeze([
     : item),
 ]);
 
-export function installDevAgentControls({ panel, session, settings } = {}) {
+export function installDevAgentControls(/** @type {any} */ { panel, session, settings } = {}) {
   if (!panel?.root || !session || !settings) throw new TypeError('panel, session, and settings are required.');
   const contextBar = panel.root.querySelector('.ai-context-bar');
   const scopeChip = panel.root.querySelector('.ai-scope-chip');

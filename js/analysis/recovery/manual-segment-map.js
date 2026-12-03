@@ -104,7 +104,7 @@ export class ManualSegmentMap {
     if (!Number.isInteger(byteLen) || byteLen < 1 || byteLen > 0xffffffff) {
       return { ok: false, reason: 'invalid_byte_len' };
     }
-    const rawOffsetBaseRel = spec.offsetBaseRel ?? spec.offset_base_rel ?? 0;
+    const rawOffsetBaseRel = /** @type {any} */ (spec).offsetBaseRel ?? /** @type {any} */ (spec).offset_base_rel ?? 0;
     const offsetBaseRelNum = Number(rawOffsetBaseRel);
     if (!Number.isInteger(offsetBaseRelNum) || offsetBaseRelNum < -0x80000000 || offsetBaseRelNum > 0x7fffffff) {
       return { ok: false, reason: 'invalid_offset_base_rel' };
@@ -229,11 +229,12 @@ export class ManualSegmentMap {
     const dv = new DataView(buf);
     for (let i = 0; i < this.entries.length; i++) {
       const e = this.entries[i];
-      if (!Number.isInteger(e.byteLen) || e.byteLen < 1 || e.byteLen > 0xffffffff) {
-        throw new RangeError(`Slot 5A byteLen out of uint32 range: ${e.byteLen}`);
+      const eAny = /** @type {any} */ (e);
+      if (!Number.isInteger(eAny.byteLen) || eAny.byteLen < 1 || eAny.byteLen > 0xffffffff) {
+        throw new RangeError(`Slot 5A byteLen out of uint32 range: ${eAny.byteLen}`);
       }
-      if (!Number.isInteger(e.offsetBaseRel) || e.offsetBaseRel < -0x80000000 || e.offsetBaseRel > 0x7fffffff) {
-        throw new RangeError(`Slot 5A offsetBaseRel out of int32 range: ${e.offsetBaseRel}`);
+      if (!Number.isInteger(eAny.offsetBaseRel) || eAny.offsetBaseRel < -0x80000000 || eAny.offsetBaseRel > 0x7fffffff) {
+        throw new RangeError(`Slot 5A offsetBaseRel out of int32 range: ${eAny.offsetBaseRel}`);
       }
       const base = i * MANUAL_SEG_ENTRY_BYTES;
       dv.setBigUint64(base + 0x00, BigInt.asUintN(64, e.startVa), true);

@@ -1812,7 +1812,7 @@ export class DwarfDebugInfoProvider extends DebugInfoProvider {
       }
     }
 
-    const normalized = normalizeSections(parseSource, { endian, maxBytes: budget?.maxBytes });
+    const normalized = normalizeSections(parseSource, { endian, maxBytes: /** @type {any} */ (budget)?.maxBytes });
     if (!normalized.debug_info) {
       diagnostics.push('no .debug_info section');
     }
