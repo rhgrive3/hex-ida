@@ -427,6 +427,23 @@ export function structureKnownSwitches(result, model, opts = {}) {
       }
       lines.length = write;
     }
+    const pushTerminalBody = (rawBody, addr) => {
+      const firstSig = rawBody.find((line) => {
+        const t = String(line?.text || '').trim();
+        return t && line?.kind !== 'comment' && !t.startsWith('//') && !/^\/\*[\s\S]*\*\/$/.test(t);
+      });
+      const firstText = String(firstSig?.text || '').trim();
+      const startsWithDecl = firstSig?.kind === 'decl'
+        || (/^(?:(?:const|volatile|unsigned|signed|struct|union|enum|static|register|long|short)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+\s*|\s+)(?:\*+\s*)*[A-Za-z_][A-Za-z0-9_]*\s*(?:=|;|\[)/.test(firstText)
+            && !/^(?:return|goto|if|else|while|for|switch|case|default|do|break|continue)\b/.test(firstText));
+      if (startsWithDecl) {
+        repl.push({ kind: 'ctrl', indent: at.indent + 2, text: '{', row: sw.row, addr, note: null });
+        repl.push(...rawBody.map((line) => ({ ...line, indent: Math.max(line.indent || 0, at.indent + 3) })));
+        repl.push({ kind: 'ctrl', indent: at.indent + 2, text: '}', row: sw.row, addr, note: null });
+      } else {
+        repl.push(...rawBody.map((line) => ({ ...line, indent: Math.max(line.indent || 0, at.indent + 2) })));
+      }
+    };
     const generated = [{ kind: 'ctrl', indent: at.indent, text: `switch (${expr}) {`, row: sw.row, addr: null, note: null }];
     const repl = [generated[0]];
     for (let i = 0; i < cases.length; i++) {
@@ -435,10 +452,7 @@ export function structureKnownSwitches(result, model, opts = {}) {
         text: terminal ? `case ${values[i]}:` : `case ${values[i]}: goto ${cases[i].label};`,
         row: sw.row, addr: cases[i].address, note: null };
       generated.push(caseLine); repl.push(caseLine);
-      if (terminal) {
-        const body = terminal.byKey.get(key).body.map((line) => ({ ...line, indent: Math.max(line.indent || 0, at.indent + 2) }));
-        repl.push(...body);
-      }
+      if (terminal) pushTerminalBody(terminal.byKey.get(key).body, cases[i].address);
     }
     if (defaultAddress != null) {
       const label = labelForAddress(defaultAddress), key = label.toUpperCase();
@@ -446,10 +460,7 @@ export function structureKnownSwitches(result, model, opts = {}) {
         text: terminal ? 'default:' : `default: goto ${label};`,
         row: sw.row, addr: defaultAddress, note: null };
       generated.push(defaultLine); repl.push(defaultLine);
-      if (terminal) {
-        const body = terminal.byKey.get(key).body.map((line) => ({ ...line, indent: Math.max(line.indent || 0, at.indent + 2) }));
-        repl.push(...body);
-      }
+      if (terminal) pushTerminalBody(terminal.byKey.get(key).body, defaultAddress);
     }
     const close = { kind: 'ctrl', indent: at.indent, text: '}', row: sw.row, addr: null, note: null };
     generated.push(close); repl.push(close);

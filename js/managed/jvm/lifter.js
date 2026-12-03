@@ -63,7 +63,7 @@ function finalizeJvmSemantics(lifted, jvmClass, method, options = {}) {
 }
 
 function applySynchronizedMethodSemantics(lifted, method, options = {}) {
-  if ((method?.accessFlags & 0x0020) === 0) return lifted; // ACC_SYNCHRONIZED
+  if (method?.name === '<clinit>' || (method?.accessFlags & 0x0020) === 0) return lifted; // ACC_SYNCHRONIZED
 
   const firstBundle = lifted.bundles[0] ?? null;
   const alreadyMarked = firstBundle?.unknownEffects?.some((effect) =>

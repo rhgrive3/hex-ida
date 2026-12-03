@@ -39,6 +39,8 @@ function validateConstExpr(expr, expectedType, globals, functionCount) {
     resultType = 0x70;
   } else if (op?.opcode === 0xd0) {
     resultType = op.refType;
+  } else if (op?.opcode === 0xfd && op?.subopcode === 0x0c) {
+    resultType = 0x7b;
   }
   if (resultType == null || resultType !== expectedType) fail('wasm-invalid-const-expr-result-type');
 }

@@ -618,6 +618,9 @@ export function runSccpPass(context = {}, budget = {}, area = null) {
     }
 
     if (shape.kind === 'cast') {
+      if (operands.length < 1 || operandCells[0] == null) {
+        return { cell: overdefined('missing operand'), range: fullRange(bits) };
+      }
       const source = operands[0];
       const sourceRange = rangeOfValue(source);
       if (allConstant) {
@@ -647,6 +650,9 @@ export function runSccpPass(context = {}, budget = {}, area = null) {
     }
 
     if (shape.kind === 'unary') {
+      if (operands.length < 1 || operandCells[0] == null) {
+        return { cell: overdefined('missing operand'), range: fullRange(bits) };
+      }
       if (allConstant) {
         const folded = evaluateUnary(shape.operator, constants[0]);
         if (folded != null && folded.bits === bits) return { cell: constantCell(folded), range: singleton(folded) };
@@ -690,6 +696,9 @@ export function runSccpPass(context = {}, budget = {}, area = null) {
           fact: malformed,
         };
       }
+      if (operands.length < 2 || operandCells[0] == null || operandCells[1] == null) {
+        return { cell: overdefined('missing operand'), range: fullRange(resultBits) };
+      }
       if (allConstant) {
         const folded = evaluateBinary(shape.operator, constants[0], constants[1]);
         if (folded != null && folded.bits === resultBits) return { cell: constantCell(folded), range: singleton(folded) };
@@ -730,6 +739,9 @@ export function runSccpPass(context = {}, budget = {}, area = null) {
     }
 
     if (shape.kind === 'extract') {
+      if (operands.length < 1 || operandCells[0] == null) {
+        return { cell: overdefined('missing operand'), range: fullRange(bits) };
+      }
       if (allConstant) {
         const low = definition.extra?.lsb ?? definition.extra?.low ?? definition.extra?.offset;
         const folded = low == null ? null : extractField(constants[0], low, bits);
@@ -762,6 +774,9 @@ export function runSccpPass(context = {}, budget = {}, area = null) {
         const chosen = conditionCell.constant.value === 0n ? operandCells[2] : operandCells[1];
         const chosenValue = conditionCell.constant.value === 0n ? operands[2] : operands[1];
         if (chosen != null) {
+          if (chosen.state === CONSTANT && chosen.constant.bits !== bits) {
+            return { cell: overdefined('select arm changes width without a declared cast'), range: fullRange(bits) };
+          }
           const chosenFact = factOfValue(chosenValue);
           const chosenRange = chosenFact?.range ?? rangeOfValue(chosenValue);
           const resultFact = chosenFact && chosenFact.bits === bits
@@ -774,8 +789,12 @@ export function runSccpPass(context = {}, budget = {}, area = null) {
       }
       const armFacts = [factOfValue(operands[1]), factOfValue(operands[2])].filter((fact) => fact?.bits === bits);
       const armRanges = armFacts.map((fact) => fact.range);
+      const metCell = meet(operandCells[1] ?? overdefined('select arm missing'), operandCells[2] ?? overdefined('select arm missing'));
+      const selectCell = metCell.state === CONSTANT && metCell.constant.bits !== bits
+        ? overdefined('select arm changes width without a declared cast')
+        : metCell;
       return {
-        cell: meet(operandCells[1] ?? overdefined('select arm missing'), operandCells[2] ?? overdefined('select arm missing')),
+        cell: selectCell,
         range: armRanges.length === 2 ? join(armRanges[0], armRanges[1]) : fullRange(bits),
         fact: armFacts.length === 2 ? Object.freeze({ ...joinFacts(armFacts[0], armFacts[1], { provenance: false }), valueId: value.id }) : fullFact(bits, { valueId: value.id, reason: 'select arm fact missing' }),
       };

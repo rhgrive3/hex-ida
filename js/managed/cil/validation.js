@@ -429,7 +429,21 @@ export function validateCilEffectFunction(decoded, context = {}) {
 
     if (!hasUnconditionalTransfer(bundle) && !isTerminal(bundle)) {
       const next = bundles[index + 1]?.bytecodeOffset;
-      if (safeInteger(next)) enqueue(next, stack, offset);
+      if (!safeInteger(next)) {
+        errors.push({ code:'cil-method-fallthrough', operationId:bundle.operationId ?? null, bytecodeOffset:offset });
+      } else {
+        const sourceMembership = regionMembership(regions, offset);
+        const targetMembership = regionMembership(regions, next);
+        const targetSet = new Set(targetMembership);
+        const sourceSet = new Set(sourceMembership);
+        const exitsRegion = sourceMembership.some((entry) => !targetSet.has(entry));
+        const entersNonTry = targetMembership.some((entry) => !sourceSet.has(entry) && !entry.endsWith(':try'));
+        if (exitsRegion || entersNonTry) {
+          errors.push({ code:'cil-branch-crosses-protected-region', operationId:bundle.operationId ?? null,
+            sourceOffset:offset, targetOffset:next });
+        }
+        enqueue(next, stack, offset);
+      }
     }
   }
 

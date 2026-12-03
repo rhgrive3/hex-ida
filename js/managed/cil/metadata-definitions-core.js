@@ -813,6 +813,10 @@ export function readCilDefinitions(bytes, view, layout, stringsStream, blobStrea
   // (prolog + numNamed), so the same (value blob, constructor signature) pair
   // must decode exactly once per image. A failure is cached and replayed so
   // fail-closed semantics stay identical without rescanning the blob per row.
+  const nestedClasses = readRows(0x29, pos => ({
+    nested: index(pos, tableIndexSize(counts, 2)),
+    enclosing: index(pos + tableIndexSize(counts, 2), tableIndexSize(counts, 2)),
+  }));
   const customAttributeValueDecodes = new Map();
   const customAttributeParents = {
     0x01: typeRefs, 0x02: types, 0x04: fields, 0x06: methods, 0x08: params,
@@ -851,7 +855,7 @@ export function readCilDefinitions(bytes, view, layout, stringsStream, blobStrea
     const constructorSignatureBytes = readCilMetadataBlob(blobHeap, constructorSignatureBlobIndex,
       'cil-customattribute-constructor-signature-invalid');
     const customAttributeContext = {
-      assembly, assemblyRefs, types, typeRefs, fields, blobHeap,
+      assembly, assemblyRefs, types, typeRefs, fields, blobHeap, nestedClasses,
       typeDefOrRefRowCounts:typeSpecRowCounts(),
     };
     if (valueBlobIndex !== 0) {
@@ -927,10 +931,6 @@ export function readCilDefinitions(bytes, view, layout, stringsStream, blobStrea
     offset: view.getUint32(pos, true),
     field: index(pos + 4, tableIndexSize(counts, 4)),
   }));
-  const nestedClasses = readRows(0x29, pos => ({
-    nested: index(pos, tableIndexSize(counts, 2)),
-    enclosing: index(pos + tableIndexSize(counts, 2), tableIndexSize(counts, 2)),
-  }));
 
   return { types, methods, fields, manifestResources, typeSpecs, typeRefs, memberRefs, assemblyRefs, assembly, module, params, properties, events, methodSemantics, interfaceImpls, methodImpls, implMaps, moduleRefs, fieldRvas, fieldMarshals, customAttributes, constants, classLayouts, fieldLayouts, nestedClasses };
 }
@@ -968,14 +968,8 @@ export function bindCilMetadataTables(defs, blobHeap, admission = null) {
   const primitiveConstantTypes = new Set([0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e]);
   const enumUnderlyingTypes = new Set([0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b]);
   const coreLibraryNames = new Set(['mscorlib', 'System.Runtime', 'System.Private.CoreLib', 'netstandard']);
-  const enumUnderlyingElementType = (signature, element) => {
-    if (element.elementType !== 0x11) return null;
-    let encoded;
-    try {
-      encoded = readCompressedUnsigned(signature, element.offset + 1, 'cil-field-signature-invalid').value;
-    } catch {
-      return null;
-    }
+  const enumUnderlyingForEncodedToken = (encoded) => {
+    if (!Number.isSafeInteger(encoded)) return null;
     const tag = encoded & 0x3, rid = encoded >>> 2;
     if (tag !== 0 || rid < 1 || rid > types.length) return null;
     const enumType = types[rid - 1];
@@ -1000,6 +994,16 @@ export function bindCilMetadataTables(defs, blobHeap, admission = null) {
     } catch {
       return null;
     }
+  };
+  const enumUnderlyingElementType = (signature, element) => {
+    if (element.elementType !== 0x11) return null;
+    let encoded;
+    try {
+      encoded = readCompressedUnsigned(signature, element.offset + 1, 'cil-field-signature-invalid').value;
+    } catch {
+      return null;
+    }
+    return enumUnderlyingForEncodedToken(encoded);
   };
   // #8954: the Constant loop must never rescan a canonical table per row.
   // Owner resolution is token-indexed, enum `value__` resolution is indexed by
@@ -1057,6 +1061,9 @@ export function bindCilMetadataTables(defs, blobHeap, admission = null) {
         const primitiveCodes = { boolean: 0x02, char: 0x03, i1: 0x04, u1: 0x05, i2: 0x06, u2: 0x07, i4: 0x08, u4: 0x09, i8: 0x0a, u8: 0x0b, r4: 0x0c, r8: 0x0d };
         if (decoded?.primitive != null && primitiveCodes[decoded.primitive] != null) return primitiveCodes[decoded.primitive];
         if (decoded?.stackType === 'object-ref') return 'reference';
+        if (decoded?.stackType === 'value-type' && decoded?.typeToken != null && decoded?.genericArgs == null) {
+          return enumUnderlyingForEncodedToken(decoded.typeToken);
+        }
         return null;
       };
       let declared = null;

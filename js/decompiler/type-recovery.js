@@ -491,6 +491,7 @@ function applyRuntimeHints(ir, evidences, runtime) {
   const hints = runtime.valueTypes || runtime.typesByValue || null;
   if (hints && typeof hints.get === 'function') {
     for (const v of ir.values || []) {
+      if (!v) continue;
       const h = hints.get(v.id) || hints.get(v.vid) || hints.get(v);
       if (!h) continue;
       const e = evidences.get(v.id);
@@ -520,6 +521,7 @@ export function inferSemanticTypes(ir, model, opts = {}) {
   const eFor = (v) => { if (!v) return null; if (!ev.has(v.id)) ev.set(v.id, evidence()); return ev.get(v.id); };
   const lFor = (loc) => { if (!loc) return null; if (!locEv.has(loc.key)) locEv.set(loc.key, evidence()); return locEv.get(loc.key); };
   for (const v of ir.values || []) {
+    if (!v) continue;
     const e = eFor(v); width(e, v.bits || 64, 0.5, 'SSA value width');
     if (v.signed === true) score(e, 'signed', 3, 'IR signedness');
     if (v.signed === false) score(e, 'unsigned', 3, 'IR unsignedness');
@@ -1017,7 +1019,7 @@ export function inferSemanticTypes(ir, model, opts = {}) {
 
   applyRuntimeHints(ir, ev, opts.runtime || opts.appleRuntime);
   const values = new Map();
-  for (const v of ir.values || []) values.set(v.id, decide(eFor(v), v.bits || 64));
+  for (const v of ir.values || []) if (v) values.set(v.id, decide(eFor(v), v.bits || 64));
   const locations = new Map();
   for (const [key, e] of locEv) locations.set(key, decide(e, 64));
 
@@ -1341,7 +1343,7 @@ export function inferSemanticTypes(ir, model, opts = {}) {
     });
     if (filteredArgs.length !== args.length) {
       args.length = 0;
-      filteredArgs.forEach((a) => args.push(a));
+      filteredArgs.forEach((a, idx) => args.push({ ...a, index: idx }));
     }
   }
   const warnings = [];

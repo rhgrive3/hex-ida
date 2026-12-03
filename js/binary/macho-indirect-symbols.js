@@ -125,7 +125,8 @@ function readIndexedSymbol(r, st, bits, index, budget) {
   if (type & 0xe0) return { symbol:null };
   const ntype=type & 0x0e;
   const external=!!(type & 1);
-  if (ntype!==0 || !external) return { symbol:null };
+  const value=bits===64 ? r.u64(p+8) : BigInt(r.u32(p+8));
+  if (ntype!==0 || !external || value!==0n) return { symbol:null };
   if (strx>=st.strsize) return { error:'symbol-name-invalid' };
   const start=st.stroff+strx;
   const tableEnd=st.stroff+st.strsize;

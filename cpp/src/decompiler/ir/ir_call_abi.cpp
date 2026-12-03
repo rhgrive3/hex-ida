@@ -59,7 +59,9 @@ void materialize_call_abi(
 
   // Materialize return binding.
   out.ret.kind = classify_return_kind(classified_ret);
-  out.ret.reg_count = classified_ret.reg_count;
+  out.ret.reg_count = (classified_ret.reg_count <= hex::abi::kMaxClassifierPieces)
+                          ? classified_ret.reg_count
+                          : static_cast<uint8_t>(hex::abi::kMaxClassifierPieces);
   out.ret.bits = classified_ret.bits;
   out.ret.bytes = classified_ret.bytes;
   out.ret.sret_reg = classified_ret.hidden_result_ptr_reg;
@@ -87,7 +89,9 @@ void materialize_call_abi(
     }
     IrCallArgBinding b{};
     b.param_index = a.index;
-    b.reg_count = a.reg_count;
+    b.reg_count = (a.reg_count <= hex::abi::kMaxClassifierPieces)
+                      ? a.reg_count
+                      : static_cast<uint8_t>(hex::abi::kMaxClassifierPieces);
     b.stack_offset = a.stack_offset;
     b.bits = a.bits;
     b.bytes = a.bytes;
@@ -186,7 +190,7 @@ HexStatus emit_call_abi_to_ir(
       b.ir_value_id = val_var;
       if (call_arg_slot < 3u) call_args[call_arg_slot++] = val_var;
     } else if (b.reg_count > 0u) {
-      for (uint8_t r = 0u; r < b.reg_count; ++r) {
+      for (uint8_t r = 0u; r < b.reg_count && r < hex::abi::kMaxClassifierPieces; ++r) {
         const uint32_t reg_id = encode_ir_reg_id(b.regs[r]);
         const uint32_t val_var = next_var++;
         const uint16_t flags = (b.bits > 0u && b.bits <= 32u && b.reg_count == 1u)

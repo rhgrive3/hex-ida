@@ -180,9 +180,27 @@
     if (address !== expected) throw new Error(`riscv64-decoder-address-mismatch:${address}:${expected}`);
     const rawBytes = copyBytes(M, instructionPointer + ABI.instructionBytes, size);
     const mode = decodeMode(options.mode);
+    if (mode === 'rv64im' && size === 2) {
+      throw new TypeError('riscv64-decoder-compressed-disabled');
+    }
     const isaIdentity = optionalIdentity(options.isaIdentity, 'riscv64-decoder-invalid-isa-identity');
     const isaEvidence = optionalIdentity(options.isaEvidence, 'riscv64-decoder-invalid-isa-evidence');
     const instructionAlignment = optionalInstructionAlignment(options.instructionAlignment);
+    if (instructionAlignment != null) {
+      if (instructionAlignment !== 2 && instructionAlignment !== 4) {
+        throw new TypeError('riscv64-decoder-invalid-instruction-alignment');
+      }
+      if ((mode === 'rv64im' && instructionAlignment !== 4)
+          || (mode === 'rv64imc' && instructionAlignment !== 2)) {
+        throw new TypeError('riscv64-decoder-mode-alignment-mismatch');
+      }
+    }
+    if (options.mode != null || options.instructionAlignment != null || options.structured) {
+      const requiredAlignment = mode === 'rv64im' ? 4n : 2n;
+      if (address % requiredAlignment !== 0n) {
+        throw new TypeError('riscv64-decoder-unaligned-address');
+      }
+    }
     // Producer mirror of the canonical #5999 correlation: the declared C
     // capability must agree with the decode mode before it is published.
     let compressedInstructions = null;

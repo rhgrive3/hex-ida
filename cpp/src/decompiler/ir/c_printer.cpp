@@ -303,6 +303,10 @@ class CPrinter {
   }
 
   void emit_i64_dec(int64_t v) {
+    if (v == INT64_MIN) {
+      emit_c("(-9223372036854775807LL-1)");
+      return;
+    }
     if (v < 0) {
       emit_ch('-');
       const uint64_t mag = static_cast<uint64_t>(-(v + 1)) + 1ULL;
@@ -510,7 +514,8 @@ class CPrinter {
     }
     if (d.init) {
       emit_c(" = ");
-      emit_expr(d.init, 0u);
+      const CExpr* init_e = unwrap_cast(d.init, 0u);
+      emit_child_expr(init_e, expr_precedence(init_e) < 2u, 0u);
     }
     emit_ch(';');
     if (!d.comment.empty()) {
@@ -587,6 +592,7 @@ class CPrinter {
         emit_ch('"');
         for (size_t i = 0u; i < e->text.size(); ++i) {
           const char ch = e->text[i];
+          const unsigned char uch = static_cast<unsigned char>(ch);
           if (ch == '"' || ch == '\\') {
             emit_ch('\\');
             emit_ch(ch);
@@ -596,6 +602,11 @@ class CPrinter {
             emit_c("\\r");
           } else if (ch == '\t') {
             emit_c("\\t");
+          } else if (uch < 0x20u || uch >= 0x7fu) {
+            static constexpr char kHex[] = "0123456789abcdef";
+            emit_c("\\x");
+            emit_ch(kHex[(uch >> 4u) & 0xFu]);
+            emit_ch(kHex[uch & 0xFu]);
           } else {
             emit_ch(ch);
           }
@@ -612,7 +623,24 @@ class CPrinter {
         const CExpr* inner = unwrap_cast(e->lhs, depth + 1u);
         const uint8_t iprec = expr_precedence(inner);
         const bool postfix = (uop == CUN_POST_INC || uop == CUN_POST_DEC);
-        const bool need_p = opts_.minimal_parens ? (iprec < (postfix ? 15u : 14u)) : (iprec < 15u);
+        bool need_p = opts_.minimal_parens ? (iprec < (postfix ? 15u : 14u)) : (iprec < 15u);
+        if (uop == CUN_NEG && inner) {
+          if (inner->kind == CEXPR_UNARY &&
+              (inner->op == CUN_NEG || inner->op == CUN_PRE_DEC)) {
+            need_p = true;
+          } else if (inner->kind == CEXPR_CONST_INT &&
+                     (inner->flags & kCExprFlagSigned) != 0u &&
+                     (inner->flags & kCExprFlagPreferHex) == 0u &&
+                     static_cast<int64_t>(inner->int_val) < 0 &&
+                     static_cast<int64_t>(inner->int_val) != INT64_MIN) {
+            need_p = true;
+          } else if (inner->kind == CEXPR_CONST_FLOAT) {
+            const bool is_f32 = (inner->flags & kCExprFlagFloat32) != 0u;
+            const bool neg_fp = is_f32 ? (((static_cast<uint32_t>(inner->int_val) >> 31u) & 1u) != 0u)
+                                       : (((inner->int_val >> 63u) & 1ULL) != 0ULL);
+            if (neg_fp) need_p = true;
+          }
+        }
 
         if (postfix) {
           emit_child_expr(inner, need_p, depth);
@@ -702,7 +730,8 @@ class CPrinter {
         emit_ch('(');
         for (uint32_t i = 0u; i < e->arg_count; ++i) {
           if (i > 0u) emit_c(", ");
-          emit_expr(e->args[i], depth + 1u);
+          const CExpr* arg = unwrap_cast(e->args[i], depth + 1u);
+          emit_child_expr(arg, expr_precedence(arg) < 2u, depth);
         }
         emit_ch(')');
         break;
@@ -774,9 +803,11 @@ class CPrinter {
   void emit_for_init(const CStmt* init, uint32_t depth) {
     if (!init) return;
     if (init->kind == CSTMT_ASSIGN) {
-      emit_expr(init->expr, depth + 1u);
+      const CExpr* l = unwrap_cast(init->expr, depth + 1u);
+      const CExpr* r = unwrap_cast(init->rhs, depth + 1u);
+      emit_child_expr(l, expr_precedence(l) < 14u, depth);
       emit_c(assign_op_str(static_cast<CAssignOp>(init->assign_op)));
-      emit_expr(init->rhs, depth + 1u);
+      emit_child_expr(r, expr_precedence(r) < 2u, depth);
     } else if (init->kind == CSTMT_EXPR && init->expr) {
       emit_expr(init->expr, depth + 1u);
     }
@@ -944,16 +975,19 @@ class CPrinter {
         }
         break;
 
-      case CSTMT_ASSIGN:
+      case CSTMT_ASSIGN: {
         record_line(s->source_addr, s->source_block);
         emit_indent(indent);
-        emit_expr(s->expr, depth + 1u);
+        const CExpr* l = unwrap_cast(s->expr, depth + 1u);
+        const CExpr* r = unwrap_cast(s->rhs, depth + 1u);
+        emit_child_expr(l, expr_precedence(l) < 14u, depth);
         emit_c(assign_op_str(static_cast<CAssignOp>(s->assign_op)));
-        emit_expr(s->rhs, depth + 1u);
+        emit_child_expr(r, expr_precedence(r) < 2u, depth);
         emit_ch(';');
         emit_trailing_comment(s);
         emit_ch('\n');
         break;
+      }
 
       case CSTMT_EXPR:
         record_line(s->source_addr, s->source_block);
@@ -975,6 +1009,15 @@ class CPrinter {
   }
 
   void emit_else_if_chain(const CStmt* s, uint32_t indent, uint32_t depth) {
+    if (!s || oom_ || truncated_) return;
+    if (depth >= kMaxPrintDepth) {
+      emit_c("{\n");
+      emit_indent(indent + 1u);
+      emit_c("/* depth limit */\n");
+      emit_indent(indent);
+      emit_c("}\n");
+      return;
+    }
     emit_c("if (");
     emit_expr(s->cond, depth + 1u);
     emit_c(") {\n");

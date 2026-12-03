@@ -658,20 +658,56 @@ HexStatus parse_elf(
   out_info->entry_point = e_entry;
   out_info->image_base = 0u;
 
+  // Resolve ELF extended numbering (PN_XNUM, e_shnum == 0, SHN_XINDEX) from shdr[0]
+  uint32_t phnum = e_phnum;
+  uint64_t shnum = e_shnum;
+  uint32_t shstrndx = e_shstrndx;
+  const uint32_t min_shent = is64 ? 64u : 40u;
+  const bool need_shdr0 = (e_phnum == 0xFFFFu) || (e_shnum == 0u && e_shoff != 0u) || (e_shstrndx == 0xFFFFu);
+  if (need_shdr0 && e_shoff != 0u) {
+    uint64_t sh0_end = 0u;
+    if (e_shentsize < min_shent ||
+        !add_u64_checked(e_shoff, e_shentsize, &sh0_end) ||
+        sh0_end > len) {
+      return HEX_ERR_INVALID_ARG;
+    }
+    const uint32_t sh0_off = static_cast<uint32_t>(e_shoff);
+    uint64_t sh0_size = 0u;
+    uint32_t sh0_link = 0u, sh0_info = 0u;
+    if (is64) {
+      if (!read_u64(data, len, sh0_off + 32u, le, &sh0_size) ||
+          !read_u32(data, len, sh0_off + 40u, le, &sh0_link) ||
+          !read_u32(data, len, sh0_off + 44u, le, &sh0_info)) {
+        return HEX_ERR_INVALID_ARG;
+      }
+    } else {
+      uint32_t s32 = 0u;
+      if (!read_u32(data, len, sh0_off + 20u, le, &s32) ||
+          !read_u32(data, len, sh0_off + 24u, le, &sh0_link) ||
+          !read_u32(data, len, sh0_off + 28u, le, &sh0_info)) {
+        return HEX_ERR_INVALID_ARG;
+      }
+      sh0_size = s32;
+    }
+    if (e_phnum == 0xFFFFu) phnum = sh0_info;
+    if (e_shnum == 0u) shnum = sh0_size;
+    if (e_shstrndx == 0xFFFFu) shstrndx = sh0_link;
+  }
+
   // Parse PT_LOAD segments
   hex::Vec<ElfPtLoad> loads(g_active_scratch_arena);
-  if (e_phnum > 0u) {
-    if (e_phnum > kMaxElfPhdrs) return HEX_ERR_RESOURCE_LIMIT;
+  if (phnum > 0u) {
+    if (phnum > kMaxElfPhdrs) return HEX_ERR_RESOURCE_LIMIT;
     const uint32_t min_phent = is64 ? 56u : 32u;
     if (e_phentsize < min_phent) return HEX_ERR_INVALID_ARG;
     uint64_t ph_bytes = 0u, ph_end = 0u;
-    if (!mul_u64_checked(e_phnum, e_phentsize, &ph_bytes) ||
+    if (!mul_u64_checked(phnum, e_phentsize, &ph_bytes) ||
         !add_u64_checked(e_phoff, ph_bytes, &ph_end) ||
         ph_end > len) {
       return HEX_ERR_INVALID_ARG;
     }
     bool has_base = false;
-    for (uint32_t pi = 0u; pi < e_phnum; ++pi) {
+    for (uint32_t pi = 0u; pi < phnum; ++pi) {
       const uint32_t poff = static_cast<uint32_t>(e_phoff + static_cast<uint64_t>(pi) * e_phentsize);
       uint32_t p_type = 0u;
       if (!read_u32(data, len, poff, le, &p_type)) return HEX_ERR_INVALID_ARG;
@@ -716,52 +752,55 @@ HexStatus parse_elf(
   }
 
   // Parse Section Headers
-  if (e_shnum == 0u || e_shoff == 0u) return HEX_OK;
-  if (e_shnum > kMaxSections) return HEX_ERR_RESOURCE_LIMIT;
-  const uint32_t min_shent = is64 ? 64u : 40u;
+  if (shnum == 0u || e_shoff == 0u) return HEX_OK;
+  if (shnum > kMaxSections) return HEX_ERR_RESOURCE_LIMIT;
+  const uint32_t section_count = static_cast<uint32_t>(shnum);
   if (e_shentsize < min_shent) return HEX_ERR_INVALID_ARG;
 
   uint64_t sh_bytes = 0u, sh_end = 0u;
-  if (!mul_u64_checked(e_shnum, e_shentsize, &sh_bytes) ||
+  if (!mul_u64_checked(section_count, e_shentsize, &sh_bytes) ||
       !add_u64_checked(e_shoff, sh_bytes, &sh_end) ||
       sh_end > len) {
     return HEX_ERR_INVALID_ARG;
   }
 
-  // Locate .shstrtab if valid
+  // Locate .shstrtab if valid (skip SHN_UNDEF == 0 and require SHT_STRTAB == 3)
   uint64_t strtab_off = 0u, strtab_sz = 0u;
   bool has_strtab = false;
-  if (e_shstrndx < e_shnum) {
-    const uint32_t st_hdr = static_cast<uint32_t>(e_shoff + static_cast<uint64_t>(e_shstrndx) * e_shentsize);
-    if (is64) {
-      if (read_u64(data, len, st_hdr + 24u, le, &strtab_off) &&
-          read_u64(data, len, st_hdr + 32u, le, &strtab_sz)) {
-        uint64_t st_end = 0u;
-        if (add_u64_checked(strtab_off, strtab_sz, &st_end) && st_end <= len) {
-          has_strtab = true;
+  if (shstrndx > 0u && shstrndx < section_count) {
+    const uint32_t st_hdr = static_cast<uint32_t>(e_shoff + static_cast<uint64_t>(shstrndx) * e_shentsize);
+    uint32_t st_type = 0u;
+    if (read_u32(data, len, st_hdr + 4u, le, &st_type) && st_type == 3u) {
+      if (is64) {
+        if (read_u64(data, len, st_hdr + 24u, le, &strtab_off) &&
+            read_u64(data, len, st_hdr + 32u, le, &strtab_sz)) {
+          uint64_t st_end = 0u;
+          if (add_u64_checked(strtab_off, strtab_sz, &st_end) && st_end <= len) {
+            has_strtab = true;
+          }
         }
-      }
-    } else {
-      uint32_t o32 = 0u, s32 = 0u;
-      if (read_u32(data, len, st_hdr + 16u, le, &o32) &&
-          read_u32(data, len, st_hdr + 20u, le, &s32)) {
-        uint64_t st_end = 0u;
-        if (add_u64_checked(o32, s32, &st_end) && st_end <= len) {
-          strtab_off = o32;
-          strtab_sz = s32;
-          has_strtab = true;
+      } else {
+        uint32_t o32 = 0u, s32 = 0u;
+        if (read_u32(data, len, st_hdr + 16u, le, &o32) &&
+            read_u32(data, len, st_hdr + 20u, le, &s32)) {
+          uint64_t st_end = 0u;
+          if (add_u64_checked(o32, s32, &st_end) && st_end <= len) {
+            strtab_off = o32;
+            strtab_sz = s32;
+            has_strtab = true;
+          }
         }
       }
     }
   }
 
-  if (!out_secs.reserve(e_shnum)) return HEX_ERR_OOM;
+  if (!out_secs.reserve(section_count)) return HEX_ERR_OOM;
 
   // Synthetic placement cursor for ET_REL (e_type == 1) with overflow protection
   uint64_t rel_cursor = 0x100000ULL;
   const uint64_t rel_limit = is64 ? UINT64_MAX : 0xFFFFFFFFULL;
 
-  for (uint32_t si = 0u; si < e_shnum; ++si) {
+  for (uint32_t si = 0u; si < section_count; ++si) {
     const uint32_t soff = static_cast<uint32_t>(e_shoff + static_cast<uint64_t>(si) * e_shentsize);
     uint32_t sh_name = 0u, sh_type = 0u;
     uint64_t sh_flags = 0u, sh_addr = 0u, sh_offset = 0u, sh_size = 0u, sh_addralign = 0u;

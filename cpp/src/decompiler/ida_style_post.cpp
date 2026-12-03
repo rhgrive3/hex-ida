@@ -13280,7 +13280,7 @@ static void eliminate_post_tidy_dead_stores(
     if (c.find_char('&') >= 0) {
       for (uint32_t k = 0u; k < c.n; ++k) {
         if (c.p[k] != '&') continue;
-        if (k + 1u < c.n && c.p[k + 1u] == '&') { ++k; continue; }
+        if (k + 1u < c.n && (c.p[k + 1u] == '&' || c.p[k + 1u] == '=')) { ++k; continue; }
         if (k > 0u && c.p[k - 1u] == '&') continue;
         uint32_t j = k + 1u;
         while (j < c.n && is_ws(c.p[j])) ++j;
@@ -13297,10 +13297,7 @@ static void eliminate_post_tidy_dead_stores(
           while (after < c.n && is_ws(c.p[after])) ++after;
           if (had_lp) {
             if (after >= c.n || c.p[after] != ')') continue;
-            ++after;
-            while (after < c.n && is_ws(c.p[after])) ++after;
           }
-          if (after < c.n && (c.p[after] == '&' || c.p[after] == '=')) continue;
           if (!addr_taken.add(a, c.slice(s, j))) { ctx.oom = true; return; }
         }
       }
@@ -13455,18 +13452,14 @@ void run_post_tidy_polish(
       Str c = r.code;
       for (uint32_t k = 0u; k < c.n; ++k) {
         if (c.p[k] != '&') continue;
-        if (k + 1u < c.n && c.p[k + 1u] == '&') { ++k; continue; }
+        if (k + 1u < c.n && (c.p[k + 1u] == '&' || c.p[k + 1u] == '=')) { ++k; continue; }
         if (k > 0u && c.p[k - 1u] == '&') continue;
         uint32_t p = k + 1u;
         while (p < c.n && (is_ws(c.p[p]) || c.p[p] == '(')) ++p;
         if (p < c.n && is_ident_start(c.p[p])) {
           uint32_t ns = p;
           while (p < c.n && is_word(c.p[p])) ++p;
-          uint32_t q = p;
-          while (q < c.n && is_ws(c.p[q])) ++q;
-          if (q >= c.n || (c.p[q] != '&' && c.p[q] != '=')) {
-            if (!post_addr_taken.add(a, c.slice(ns, p))) { ctx.oom = true; return; }
-          }
+          if (!post_addr_taken.add(a, c.slice(ns, p))) { ctx.oom = true; return; }
         }
       }
     }

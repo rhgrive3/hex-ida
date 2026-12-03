@@ -923,7 +923,7 @@ function collectMatchedStrings({ candidate, pinpoint, pseudocode, disasm, goalKe
       normalizeDisasmLines(disasm).join('\n'),
     ].filter(Boolean).join('\n');
 
-    const literalRe = /"([^"\\\n]{2,120})"/g;
+    const literalRe = /"((?:\\.|[^"\\\n]){2,120})"/g;
     let m;
     while ((m = literalRe.exec(textBlob)) !== null) {
       const lit = m[1];
@@ -1286,7 +1286,7 @@ export function findGoalHighlightLines(pseudocode, context = {}) {
 
     // 3. String literal match
     if (!hit && targetStrings.size) {
-      const litRe = /"([^"\\]*)"/g;
+      const litRe = /"((?:\\.|[^"\\\n])*)"/g;
       let m;
       while ((m = litRe.exec(trimmed)) !== null) {
         const lowerLit = m[1].toLowerCase();

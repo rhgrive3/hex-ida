@@ -585,7 +585,7 @@ function parseThin(bytes, opts) {
     image.entrypoint = image.offsetToAddress(linkeditData.main.entryoff);
     image.metadata.entrypointSource = 'LC_MAIN';
   } else if (linkeditData.threadEntry != null) {
-    image.entrypoint = linkeditData.threadEntry;
+    image.entrypoint = image.arch === 'arm' ? (linkeditData.threadEntry & ~1n) : linkeditData.threadEntry;
     image.metadata.entrypointSource = 'LC_UNIXTHREAD';
   }
   if (image.entrypoint != null && image.entrypoint !== 0n) {
@@ -939,11 +939,11 @@ function parseObjectRelocations(r, symtabs, image, bits, sharedBudget = null) {
       const rAddress = r.i32(p);
       if (rAddress < 0) continue;
       const rInfo = r.u32(p + 4);
-      const symbolIndex = rInfo & 0xffffff;
-      const pcrel = !!((rInfo >>> 24) & 1);
-      const length = (rInfo >>> 25) & 3;
-      const extern = !!((rInfo >>> 27) & 1);
-      const type = (rInfo >>> 28) & 0xf;
+      const symbolIndex = r.littleEndian ? (rInfo & 0xffffff) : (rInfo >>> 8);
+      const pcrel = !!((rInfo >>> (r.littleEndian ? 24 : 7)) & 1);
+      const length = (rInfo >>> (r.littleEndian ? 25 : 5)) & 3;
+      const extern = !!((rInfo >>> (r.littleEndian ? 27 : 4)) & 1);
+      const type = r.littleEndian ? ((rInfo >>> 28) & 0xf) : (rInfo & 0xf);
       const isAddend = isArm64 && type === 10 && !extern;
       const addend = isAddend
         ? ((symbolIndex & 0x800000) ? (symbolIndex - 0x1000000) : symbolIndex)
@@ -1345,7 +1345,8 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
   const is32 = image.bits === 32;
   const maxAddress = is32 ? 0xffffffffn : 0xffffffffffffffffn;
   const maxSafeNum = is32 ? 0xffffffff : MAX_SAFE_NUM;
-  const alignment = (image.arch === 'arm64' || image.arch === 'arm64e' || image.arch === 'arm64_32') ? 4n : image.arch === 'arm' ? 2n : 1n;
+  const isArm32 = image.arch === 'arm';
+  const alignment = (image.arch === 'arm64' || image.arch === 'arm64e' || image.arch === 'arm64_32') ? 4n : isArm32 ? 2n : 1n;
   const alignMask = alignment > 1n ? alignment - 1n : 0n;
   const alignMaskNum = Number(alignMask);
   const width = instructionWidthForArch(image.arch);
@@ -1528,13 +1529,16 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
       break;
     }
     let inFastRun = false;
+    let fnAddr = addr;
     if (ulebSmall > 0 && addrIsSafe && addrNum <= maxSafeNum - ulebSmall) {
       addrNum += ulebSmall;
+      const fnAddrNum = isArm32 ? (addrNum - (addrNum & 1)) : addrNum;
       inFastRun = canFastPath
-        && addrNum >= fastRunLoNum
-        && addrNum + widthNum <= fastRunHiNum
-        && (alignMaskNum === 0 || (addrNum & alignMaskNum) === 0);
+        && fnAddrNum >= fastRunLoNum
+        && fnAddrNum + widthNum <= fastRunHiNum
+        && (alignMaskNum === 0 || (fnAddrNum & alignMaskNum) === 0);
       addr = BigInt(addrNum);
+      fnAddr = isArm32 ? (addr & ~1n) : addr;
     } else {
       const delta = ulebSmall > 0 ? BigInt(ulebSmall) : ulebVal;
       if (addr < 0n || addr > maxAddress || delta > maxAddress - addr) {
@@ -1546,44 +1550,45 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
         image.warnings.push('LC_FUNCTION_STARTS address overflow'); break;
       }
       addr = addr + delta;
+      fnAddr = isArm32 ? (addr & ~1n) : addr;
       addrIsSafe = addr >= 0n && addr <= MAX_SAFE_BIGINT;
       if (addrIsSafe) addrNum = Number(addr);
       inFastRun = canFastPath
-        && addr >= fastRunLo
-        && addr + width <= fastRunHi
-        && (alignMask === 0n || (addr & alignMask) === 0n);
+        && fnAddr >= fastRunLo
+        && fnAddr + width <= fastRunHi
+        && (alignMask === 0n || (fnAddr & alignMask) === 0n);
     }
     if (!inFastRun) {
-      const seg = image.segmentAt(addr);
-      const sec = image.sectionAt(addr);
-      if (!seg || !seg.perms.execute || (sec && !sec.perms?.execute) || (alignment > 1n && addr % alignment !== 0n)) {
+      const seg = image.segmentAt(fnAddr);
+      const sec = image.sectionAt(fnAddr);
+      if (!seg || !seg.perms.execute || (sec && !sec.perms?.execute) || (alignment > 1n && fnAddr % alignment !== 0n)) {
         if (inBatch) {
           flushBatch();
           if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
         }
         status.complete = false; status.partialReason = 'invalid-entry';
-        image.warnings.push(`invalid LC_FUNCTION_STARTS entry 0x${addr.toString(16)}`);
+        image.warnings.push(`invalid LC_FUNCTION_STARTS entry 0x${fnAddr.toString(16)}`);
         break;
       }
       // A segment's vm size may exceed its file size; the difference is loader
       // zero-fill. A start without contiguous file-backed instruction bytes is
       // not static evidence and must not become a 0.995-confidence seed (#5551).
-      if (!hasContiguousFileBackedInstruction(image, addr)) {
+      if (!hasContiguousFileBackedInstruction(image, fnAddr)) {
         if (inBatch) {
           flushBatch();
           if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
         }
         status.complete = false; status.partialReason = 'invalid-entry';
-        image.warnings.push(`invalid LC_FUNCTION_STARTS entry 0x${addr.toString(16)} (no file-backed instruction bytes)`);
+        image.warnings.push(`invalid LC_FUNCTION_STARTS entry 0x${fnAddr.toString(16)} (no file-backed instruction bytes)`);
         break;
       }
-      if (!image.isInstructionAllowed(addr)) {
+      if (!image.isInstructionAllowed(fnAddr)) {
         if (inBatch) {
           flushBatch();
           if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
         }
         status.complete = false; status.partialReason = 'invalid-entry';
-        image.warnings.push(`invalid LC_FUNCTION_STARTS entry 0x${addr.toString(16)}`);
+        image.warnings.push(`invalid LC_FUNCTION_STARTS entry 0x${fnAddr.toString(16)}`);
         break;
       }
       if (canFastPath) {
@@ -1595,14 +1600,14 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
           let hi = vRuns.starts.length;
           while (lo < hi) {
             const mid = (lo + hi) >>> 1;
-            if (vRuns.starts[mid] <= addr) lo = mid + 1;
+            if (vRuns.starts[mid] <= fnAddr) lo = mid + 1;
             else hi = mid;
           }
           if (lo > 0 && lo < vRuns.starts.length) {
             const runStart = vRuns.starts[lo - 1];
             const runEnd = vRuns.starts[lo];
-            const owner = image._virtualMappingAt(addr);
-            const sec = image.sectionAt(addr);
+            const owner = image._virtualMappingAt(fnAddr);
+            const sec = image.sectionAt(fnAddr);
             if (owner && (!sec || sec.perms?.execute)) {
               const ownerFileEnd = owner.address + (owner.fileSize ?? 0n);
               const segEnd = seg.address + seg.size;
@@ -1611,7 +1616,7 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
               if (sec && sec.address + sec.size < safeHi) safeHi = sec.address + sec.size;
               let safeLo = runStart > seg.address ? runStart : seg.address;
               if (sec && sec.address > safeLo) safeLo = sec.address;
-              if (addr >= safeLo && addr + width <= safeHi) {
+              if (fnAddr >= safeLo && fnAddr + width <= safeHi) {
                 fastRunLo = safeLo;
                 fastRunHi = safeHi;
                 if (safeLo >= 0n && safeHi <= MAX_SAFE_BIGINT) {
@@ -1635,7 +1640,7 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
       fnStartOutCost.inputBytes = ulebBytes;
       if (!budget.take(fnStartOutCost, 'function-start-output')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
     }
-    functions.push(functionSeed(addr, FUNC_STARTS_SEED_OPTS));
+    functions.push(functionSeed(fnAddr, FUNC_STARTS_SEED_OPTS));
     status.recovered++;
   }
   if (batchCount > 0 && !flushBatch()) {
@@ -1852,7 +1857,7 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
     const nextPhysical = physicalPageOffsets[i + 1] ?? fileSize;
     pageEndByOffset.set(pageOff, Math.min(fileSize, pageOff + 4096, nextPhysical));
   }
-  let candCap = Math.max(64, (indexCount - 1) * 64);
+  let candCap = 64;
   let candStarts = new Uint32Array(candCap);
   let candEnds = new Uint32Array(candCap);
   let candEncodings = new Uint32Array(candCap);

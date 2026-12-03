@@ -328,11 +328,29 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
   uint32_t base_n = n;
   for (;;) {
     trim_span(base_p, base_n);
-    if (base_n >= 5u &&
-        hex::mem_cmp(base_p + base_n - 5u, "const", 5u) == 0 &&
-        (base_n == 5u || ascii_is_space(base_p[base_n - 6u]) || base_p[base_n - 6u] == '*')) {
-      base_n -= 5u;
-      trim_span(base_p, base_n);
+    for (;;) {
+      if (base_n >= 5u &&
+          hex::mem_cmp(base_p + base_n - 5u, "const", 5u) == 0 &&
+          (base_n == 5u || ascii_is_space(base_p[base_n - 6u]) || base_p[base_n - 6u] == '*')) {
+        base_n -= 5u;
+        trim_span(base_p, base_n);
+        continue;
+      }
+      if (base_n >= 8u &&
+          hex::mem_cmp(base_p + base_n - 8u, "volatile", 8u) == 0 &&
+          (base_n == 8u || ascii_is_space(base_p[base_n - 9u]) || base_p[base_n - 9u] == '*')) {
+        base_n -= 8u;
+        trim_span(base_p, base_n);
+        continue;
+      }
+      if (base_n >= 8u &&
+          hex::mem_cmp(base_p + base_n - 8u, "restrict", 8u) == 0 &&
+          (base_n == 8u || ascii_is_space(base_p[base_n - 9u]) || base_p[base_n - 9u] == '*')) {
+        base_n -= 8u;
+        trim_span(base_p, base_n);
+        continue;
+      }
+      break;
     }
     if (base_n > 0u && base_p[base_n - 1u] == '*') {
       if (ptr_depth < 7u) ++ptr_depth;

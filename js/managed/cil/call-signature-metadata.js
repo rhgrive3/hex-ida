@@ -3,6 +3,7 @@ import { readCilMetadataStreams } from './metadata-streams.js';
 import { CLI_HEADER_SIZE, validateCliHeaderSize } from './cli-header.js';
 const TYPE_REF_TABLE = 0x01;
 export const TYPE_DEF_TABLE = 0x02;
+const FIELD_PTR_TABLE = 0x03;
 export const FIELD_DEF_TABLE = 0x04;
 const TYPE_SPEC_TABLE = 0x1b;
 const MODULE_REF_TABLE = 0x1a;
@@ -150,6 +151,7 @@ export function buildCilCallMetadataIndex(bytes) {
   const typeSpecs = [];
   const moduleRefs = [];
   const assemblyRefs = [];
+  const fieldPtrs = [];
   const fieldDefs = [];
   const stringIndexSize = (heapSizes & 0x01) !== 0 ? 4 : 2;
   const blobIndexSize = (heapSizes & 0x04) !== 0 ? 4 : 2;
@@ -190,9 +192,14 @@ export function buildCilCallMetadataIndex(bytes) {
           namespaceIndex: readIndex(view, rowPos + 4 + stringIndexSize, stringIndexSize,
             'cil-call-signature-typedef-truncated'),
           fieldList: readIndex(view, rowPos + 4 + 2 * stringIndexSize + extendsSize,
-            tableIndexSize(rowCounts, FIELD_DEF_TABLE),
+            tableIndexSize(rowCounts, rowCounts[FIELD_PTR_TABLE] ? FIELD_PTR_TABLE : FIELD_DEF_TABLE),
             'cil-call-signature-typedef-truncated'),
         }));
+      }
+    } else if (table === FIELD_PTR_TABLE) {
+      const fieldIndexSize = tableIndexSize(rowCounts, FIELD_DEF_TABLE);
+      for (let row = 0; row < rows; row++) {
+        fieldPtrs.push(readIndex(view, pos + row * rowSize, fieldIndexSize, 'cil-call-signature-fieldptr-truncated'));
       }
     } else if (table === FIELD_DEF_TABLE) {
       for (let row = 0; row < rows; row++) {
@@ -298,6 +305,7 @@ export function buildCilCallMetadataIndex(bytes) {
     typeSpecs:Object.freeze(typeSpecs),
     moduleRefs:Object.freeze(moduleRefs),
     assemblyRefs:Object.freeze(assemblyRefs),
+    fieldPtrs:Object.freeze(fieldPtrs),
     fieldDefs:Object.freeze(fieldDefs),
     typeDefOrRefRowCounts:Object.freeze([
       rowCounts[TYPE_DEF_TABLE],

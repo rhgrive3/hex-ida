@@ -11,7 +11,8 @@ function cilValidatedPipeline(bytes,options={}){
   const base=probeCilBase(bytes,{headerOnly:true}); if(!base.supported)return {supported:false,probe:base};
   try {
     const context=readCilMetadataContext(bytes,options);
-    return {supported:true,base,image:overlayCilManifestSecurity(bytes,overlayCilMetadata(bytes,parseCilBase(bytes,options),context),context)};
+    const baseOptions=context?.admission?{...options,metadataAdmission:context.admission}:options;
+    return {supported:true,base,image:overlayCilManifestSecurity(bytes,overlayCilMetadata(bytes,parseCilBase(bytes,baseOptions),context),context)};
   } catch (error) {
     if(isCilMetadataResourceLimit(error))return {supported:false,error};
     // An invalid budget describes the caller, not the image, so it is never

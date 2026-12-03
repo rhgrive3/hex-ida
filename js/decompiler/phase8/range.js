@@ -1271,8 +1271,12 @@ function restrictFactToRange(factInputValue, targetRange, reason = 'edge refinem
   // reachable value. Keep the input fact instead of manufacturing a hull.
   if (narrowed == null) return fact;
   if (sameRange(narrowed, fact.range)) return fact;
-  if (narrowed.kind !== 'empty' && (fact.knownZero !== 0n || fact.knownOne !== 0n)
-      && !rangeHasMaskValue(narrowed, fact.knownZero, fact.knownOne)) {
+  const unreachable = narrowed.kind === 'empty'
+    || ((fact.knownZero !== 0n || fact.knownOne !== 0n)
+      && !rangeHasMaskValue(narrowed, fact.knownZero, fact.knownOne))
+    || (fact.congruence != null && fact.congruence.modulus > 1n
+      && !rangeHasMaskAndCongruenceValue(narrowed, fact.knownZero, fact.knownOne, fact.congruence));
+  if (unreachable) {
     return emptyFact(fact.bits, {
       status: combinedFactStatus(fact, null, 'conservative'),
       reason,
@@ -1285,9 +1289,9 @@ function restrictFactToRange(factInputValue, targetRange, reason = 'edge refinem
     congruence: fact.congruence,
     alignment: fact.alignment,
     pointerOffset: fact.pointerOffset,
-    status: narrowed.kind === 'empty' ? combinedFactStatus(fact, null, 'conservative') : fact.status,
+    status: fact.status,
     reason,
-    deriveKnownBits: narrowed.kind !== 'empty',
+    deriveKnownBits: true,
     provenance: fact.provenance,
   });
 }
