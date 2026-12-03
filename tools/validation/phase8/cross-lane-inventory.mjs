@@ -62,6 +62,7 @@ export const CROSS_LANE_ROUTES = Object.freeze({
     "tests/phase11/fixtures/medium-dex.mjs",
     "tests/phase11/jvm/jvm-constant-pool-context-review-6902.test.mjs",
     "tests/phase11/jvm/jvm-method-flag-grammar-7264.test.mjs",
+    "tests/phase5/effects/fp-simd/system.test.mjs",
     "tests/phase5/helpers/capstone-session.mjs",
     "tests/phase5/integration/x86-cross-lane.test.mjs",
     "tests/phase6/browser/wasm-decode.browser.mjs",
