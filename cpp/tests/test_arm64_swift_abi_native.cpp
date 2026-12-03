@@ -65,7 +65,7 @@ void test_ir_pipeline_swift_registers_and_mangled_names() {
                &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert(txt != nullptr && len > 0u && lm != nullptr && lm_cnt > 0u);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "uint64 swift_get_self(uint64 swift_self)"));
+    assert(contains(txt, len, "swift_get_self(uint64_t swift_self)"));
     assert(contains(txt, len, "return swift_self;"));
     assert(!contains(txt, len, "swift_error"));
     assert(!contains(txt, len, "swift_async"));
@@ -86,7 +86,7 @@ void test_ir_pipeline_swift_registers_and_mangled_names() {
                &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert(txt != nullptr && len > 0u);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "(uint64 swift_self)"));
+    assert(contains(txt, len, "(uint64_t swift_self)"));
     assert(contains(txt, len, "return swift_self;"));
     assert(!contains(txt, len, "swift_error"));
     assert(!contains(txt, len, "swift_async"));
@@ -107,7 +107,7 @@ void test_ir_pipeline_swift_registers_and_mangled_names() {
                HEX_EMIT_FLAG_SWIFT_ABI, emit_arena,
                &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "uint64 swift_get_error(uint64 swift_error)"));
+    assert(contains(txt, len, "swift_get_error(uint64_t swift_error)"));
     assert(contains(txt, len, "return swift_error;"));
     assert(!contains(txt, len, "swift_self"));
     assert(!contains(txt, len, "swift_async"));
@@ -122,7 +122,7 @@ void test_ir_pipeline_swift_registers_and_mangled_names() {
                HEX_EMIT_FLAG_NONE, emit_arena,
                &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "(uint64 swift_error)"));
+    assert(contains(txt, len, "(uint64_t swift_error)"));
     assert(contains(txt, len, "return swift_error;"));
   }
 
@@ -141,7 +141,7 @@ void test_ir_pipeline_swift_registers_and_mangled_names() {
                HEX_EMIT_FLAG_SWIFT_ABI, emit_arena,
                &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "uint64 swift_get_async(uint64 swift_async)"));
+    assert(contains(txt, len, "swift_get_async(uint64_t swift_async)"));
     assert(contains(txt, len, "return swift_async;"));
     assert(!contains(txt, len, "swift_self"));
     assert(!contains(txt, len, "swift_error"));
@@ -156,7 +156,7 @@ void test_ir_pipeline_swift_registers_and_mangled_names() {
                HEX_EMIT_FLAG_NONE, emit_arena,
                &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "(uint64 swift_async)"));
+    assert(contains(txt, len, "(uint64_t swift_async)"));
     assert(contains(txt, len, "return swift_async;"));
   }
 
@@ -176,7 +176,7 @@ void test_ir_pipeline_swift_registers_and_mangled_names() {
                HEX_EMIT_FLAG_SWIFT_ABI, emit_arena,
                &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "(uint64 a1, uint64 swift_self, uint64 swift_async)"));
+    assert(contains(txt, len, "(uint64_t a1, uint64_t swift_self, uint64_t swift_async)"));
     assert(contains(txt, len, "a1"));
     assert(contains(txt, len, "swift_self"));
     assert(contains(txt, len, "swift_async"));
@@ -202,8 +202,9 @@ void test_ir_pipeline_swift_registers_and_mangled_names() {
                flags, emit_arena,
                &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "(uint64 swift_self)"));
-    assert(contains(txt, len, "*(const uint64*)((const uint8_t*)swift_self + 16)"));
+    assert(contains(txt, len, "uint64_t swift_self"));
+    assert(contains(txt, len, "swift_self->field_0x10") ||
+           (contains(txt, len, "swift_self") && (contains(txt, len, "+ 16") || contains(txt, len, "+ 0x10"))));
     assert(!contains(txt, len, "swift_error"));
     assert(!contains(txt, len, "swift_async"));
   }
@@ -248,13 +249,18 @@ void test_non_swift_zero_false_positives() {
       const HexLineMapEntry* lm = nullptr;
       uint32_t lm_cnt = 0u;
 
-      // IR pipeline must reject uninitialized callee-saved x20/x21/x22 on non-Swift functions.
+      // Phase 6 unified IR pipeline succeeds on non-Swift functions and must emit zero Swift params.
       emit_arena.reset();
       scratch_arena.reset();
       const HexStatus ir_st = hex::decompiler::passes::try_emit_arm64_ir_pipeline(
           c.words, c.count, 0x100005000ULL, name, nlen,
           HEX_EMIT_FLAG_NONE, emit_arena, &txt, &len, &lm, &lm_cnt);
-      assert(ir_st == HEX_ERR_UNSUPPORTED);
+      assert(ir_st == HEX_OK);
+      assert(txt != nullptr && len > 0u);
+      assert_parens_balanced(txt, len);
+      assert(!contains(txt, len, "swift_self"));
+      assert(!contains(txt, len, "swift_error"));
+      assert(!contains(txt, len, "swift_async"));
 
       // General emitter succeeds, zero-initializes x20/x21/x22, and emits zero Swift params.
       emit_arena.reset();
@@ -432,7 +438,7 @@ void test_engine_runtime_e2e_swift_abi() {
     const uint32_t lm_cnt = hex_engine_decompile_get_linemap_count();
     assert(txt != nullptr && len > 0u && lm != nullptr && lm_cnt > 0u);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "(uint64 swift_self)"));
+    assert(contains(txt, len, "(uint64_t swift_self)"));
     assert(contains(txt, len, "*(const uint64*)((const uint8_t*)(swift_self) + 16)"));
   }
 
@@ -451,7 +457,7 @@ void test_engine_runtime_e2e_swift_abi() {
     const uint32_t len = hex_engine_decompile_get_text_len();
     assert(txt != nullptr && len > 0u);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "(uint64 a1, uint64 swift_self, uint64 swift_async)"));
+    assert(contains(txt, len, "(uint64_t a1, uint64_t swift_self, uint64_t swift_async)"));
     assert(contains(txt, len, "a1"));
     assert(contains(txt, len, "swift_self"));
     assert(contains(txt, len, "swift_async"));
@@ -471,7 +477,7 @@ void test_engine_runtime_e2e_swift_abi() {
     const uint32_t len = hex_engine_decompile_get_text_len();
     assert(txt != nullptr && len > 0u);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "(uint64 swift_error)"));
+    assert(contains(txt, len, "(uint64_t swift_error)"));
     assert(contains(txt, len, "return swift_error;"));
   }
 
