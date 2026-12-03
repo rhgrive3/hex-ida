@@ -790,7 +790,7 @@ function normalizeFunctionsToIntervals(functions) {
         const list = functions.functionList(null, DEFAULT_MAX_FUNCTIONS);
         if (Array.isArray(list)) ingestList(list);
       } catch {
-        // Fail-closed on custom symbol provider errors.
+        return out;
       }
     }
   }
@@ -2163,7 +2163,7 @@ export function buildSemanticNames(opts = {}) {
           const list = o.functions.functionList(null, maxFunctions);
           if (Array.isArray(list)) scoreFnList(list);
         } catch {
-          // Fail-closed.
+          return scores;
         }
       }
     }

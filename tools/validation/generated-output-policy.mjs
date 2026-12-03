@@ -105,8 +105,14 @@ export const ALL_GENERATED_ARTIFACT_PATHS = Object.freeze([
   'MANIFEST.json',
 ]);
 
+const LIVE_SYNCED_GENERATED_DOCS = Object.freeze([
+  'docs/generated/facts.json',
+  'docs/generated/FACTS.md',
+]);
+
 export function isGeneratedArtifactPath(filePath) {
   const norm = normalizeRepoPath(filePath);
+  if (LIVE_SYNCED_GENERATED_DOCS.includes(norm)) return false;
   return ALL_GENERATED_ARTIFACT_PATHS.includes(norm) || norm.startsWith('docs/generated/');
 }
 

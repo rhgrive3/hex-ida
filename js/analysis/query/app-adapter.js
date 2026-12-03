@@ -1960,7 +1960,7 @@ export function createAppAnalysisQueryAdapter(app) {
       // offset beyond MAX_PAGE requires fetching the full prefix.
       const cumulativeLimit = cumulativePageLimit(offset, limit);
       if (cumulativeLimit == null) return unsupportedPage(id, page, 'page-range-overflow');
-      const source = typeof program.allCallersOf === 'function' ? program.allCallersOf(address, cumulativeLimit) : program.callersOf(address, cumulativeLimit);
+      const source = program.callersOf(address, cumulativeLimit);
       const sourceRows = Array.from(source || []);
       const queryLimited = source?.queryLimited === true;
       const result = paged(

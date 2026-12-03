@@ -170,7 +170,7 @@ function projectMembers({ receiver, ir, functionId, snapshotId, maxFields }) {
         reason: field.reason,
       }));
     } catch {
-      // A record the canonicaliser rejects is dropped, never repaired by hand.
+      continue;
     }
   }
   return Object.freeze(members);
@@ -507,7 +507,7 @@ export function createCxxEvidenceProvider(input = {}) {
       const publishOwner = symbolBindingValid && (owner?.kind === 'named'
         || (vtables.length === 1 && vtableClassNames.every((name) => !name)));
       if (publishOwner) {
-        try { memberIndex.publish(projection); } catch { /* publication only */ }
+        try { memberIndex.publish(projection); } catch { return bind(projection); }
       }
       return bind(projection);
     },

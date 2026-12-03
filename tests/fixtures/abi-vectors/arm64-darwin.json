@@ -3231,8 +3231,8 @@
             "index": 8,
             "location": "stack",
             "offset": 0,
-            "bytes": 3,
-            "alignmentBytes": 1,
+            "bytes": 8,
+            "alignmentBytes": 8,
             "abiClass": "aggregate",
             "pointer": false,
             "bits": 24,
@@ -3243,7 +3243,7 @@
                 "order": 0,
                 "stackOffset": 0,
                 "bits": 24,
-                "bytes": 3,
+                "bytes": 8,
                 "byteOffset": 0,
                 "abiClass": "aggregate"
               }
@@ -3255,7 +3255,7 @@
           {
             "index": 9,
             "location": "stack",
-            "offset": 3,
+            "offset": 8,
             "bytes": 1,
             "alignmentBytes": 1,
             "abiClass": "integer",
@@ -3268,9 +3268,9 @@
           {
             "index": 10,
             "location": "stack",
-            "offset": 4,
-            "bytes": 4,
-            "alignmentBytes": 4,
+            "offset": 16,
+            "bytes": 8,
+            "alignmentBytes": 8,
             "abiClass": "aggregate",
             "pointer": false,
             "bits": 32,
@@ -3279,9 +3279,9 @@
               {
                 "pieceIndex": 0,
                 "order": 0,
-                "stackOffset": 4,
+                "stackOffset": 16,
                 "bits": 32,
-                "bytes": 4,
+                "bytes": 8,
                 "byteOffset": 0,
                 "abiClass": "aggregate"
               }
@@ -3293,7 +3293,7 @@
           {
             "index": 11,
             "location": "stack",
-            "offset": 8,
+            "offset": 24,
             "bytes": 1,
             "alignmentBytes": 1,
             "abiClass": "integer",
@@ -3309,8 +3309,8 @@
             "index": 8,
             "location": "stack",
             "offset": 0,
-            "bytes": 3,
-            "alignmentBytes": 1,
+            "bytes": 8,
+            "alignmentBytes": 8,
             "abiClass": "aggregate",
             "pointer": false,
             "bits": 24,
@@ -3321,7 +3321,7 @@
                 "order": 0,
                 "stackOffset": 0,
                 "bits": 24,
-                "bytes": 3,
+                "bytes": 8,
                 "byteOffset": 0,
                 "abiClass": "aggregate"
               }
@@ -3333,7 +3333,7 @@
           {
             "index": 9,
             "location": "stack",
-            "offset": 3,
+            "offset": 8,
             "bytes": 1,
             "alignmentBytes": 1,
             "abiClass": "integer",
@@ -3346,9 +3346,9 @@
           {
             "index": 10,
             "location": "stack",
-            "offset": 4,
-            "bytes": 4,
-            "alignmentBytes": 4,
+            "offset": 16,
+            "bytes": 8,
+            "alignmentBytes": 8,
             "abiClass": "aggregate",
             "pointer": false,
             "bits": 32,
@@ -3357,9 +3357,9 @@
               {
                 "pieceIndex": 0,
                 "order": 0,
-                "stackOffset": 4,
+                "stackOffset": 16,
                 "bits": 32,
-                "bytes": 4,
+                "bytes": 8,
                 "byteOffset": 0,
                 "abiClass": "aggregate"
               }
@@ -3371,7 +3371,7 @@
           {
             "index": 11,
             "location": "stack",
-            "offset": 8,
+            "offset": 24,
             "bytes": 1,
             "alignmentBytes": 1,
             "abiClass": "integer",

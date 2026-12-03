@@ -29,6 +29,10 @@ export function proveAllGatesFailClosed() {
     const rOrder = runCli('tools/validation/phase-order.mjs', ['--title', 'bad PR', '--body', 'Phase: WO1-C']);
     results.push({ gate: 'G-ORDER', failedAsExpected: rOrder.status !== 0, status: rOrder.status, detail: (rOrder.stderr || rOrder.stdout).trim().split('\n')[0] });
 
+    // 1b. G-ORDER (path-based) is proved below with a synthetic ledger in which
+    // WO1-Q is not done: the real ledger may already have WO1-Q done, and then a
+    // production decompiler change is correctly allowed.
+
     // 2. G-RED-FREEZE: red main check-runs + PR without fix-main label
     const redJson = path.join(tmp, 'red-checks.json');
     fs.writeFileSync(redJson, JSON.stringify({ check_runs: [{ id: 1, name: 'invariant-gates', conclusion: 'failure', html_url: 'https://example.invalid/1' }] }));
@@ -63,6 +67,29 @@ export function proveAllGatesFailClosed() {
         const r = checkLedgerEvidence({ offline: true, ledgerText: '| P6a | PASS (13 pass, 2 skipped) |' });
         if (r.ok) process.exit(0);
         console.error('fabricated ledger rejected:', r.errors[0]);
+        process.exit(1);
+      `],
+      ['G-EVIDENCE(order)', `
+        import { checkLedgerEvidence } from './tools/validation/ledger-evidence.mjs';
+        const ev = [{ sha: 'a'.repeat(40), workflow: 'pr-fast-gate.yml', run_id: 1, conclusion: 'success' }];
+        const r = checkLedgerEvidence({ offline: true, ledgerText: '# ok', phasesData: { phases: [
+          { id: 'P-A', requires: [], status: 'in_progress', evidence: [] },
+          { id: 'P-B', requires: ['P-A'], status: 'done', evidence: ev },
+        ] } });
+        if (r.ok) process.exit(0);
+        console.error('done-before-prerequisite rejected:', r.errors[0]);
+        process.exit(1);
+      `],
+      ['G-ORDER(path)', `
+        import { checkPhaseOrder } from './tools/validation/phase-order.mjs';
+        const ev = [{ sha: 'a'.repeat(40), workflow: 'cpp-native-tests.yml', run_id: 1, conclusion: 'success' }];
+        const r = checkPhaseOrder({ title: 'bad PR', body: 'no phase line', changedFiles: ['cpp/src/decompiler/c_emitter.cpp'],
+          phasesData: { phases: [
+            { id: 'WO1-Q', requires: [], status: 'in_progress', evidence: [] },
+            { id: 'WO1-F', requires: ['WO1-Q'], status: 'pending', evidence: [] },
+          ] } });
+        if (r.ok) process.exit(0);
+        console.error('undeclared production decompiler change rejected:', r.errors[0]);
         process.exit(1);
       `],
       ['G-GENERATED', `

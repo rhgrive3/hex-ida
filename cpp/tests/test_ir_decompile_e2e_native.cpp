@@ -52,11 +52,13 @@ static void verify_ssa_g14_clobbers(const GoldenIrVector& v) {
       }
       // Verify the clobbered register is indeed a caller-saved register (or NZCV).
       const uint8_t r = static_cast<uint8_t>(inst.imm & 0xFFu);
-      const uint8_t kind = static_cast<uint8_t>((inst.imm >> 8) & 0xFFu);
-      if (kind == 0u) {
+      if (inst.reg_class == REG_CLASS_GP) {
         assert(is_caller_saved_gp(r));
-      } else if (kind == 1u) {
-        assert(is_caller_saved_vec(r));
+      } else if (inst.reg_class == REG_CLASS_VEC) {
+        // AAPCS64 v8..v15 low 64 bits are callee-saved (CLOBBER_KEEP_LO64), upper 64 bits clobbered.
+        if (inst.subop != CLOBBER_KEEP_LO64) {
+          assert(is_caller_saved_vec(r));
+        }
       }
     }
   }
@@ -128,6 +130,7 @@ int main() {
   uint32_t fail_print = 0u;
   uint32_t fail_budget = 0u;
   uint32_t fail_oom = 0u;
+  uint32_t fail_validate = 0u;
 
   for (uint32_t i = 0u; i < kGoldenIrVectorCount; ++i) {
     const GoldenIrVector& v = kGoldenIrVectors[i];
@@ -177,6 +180,7 @@ int main() {
         case IRV2_PRINT: ++fail_print; break;
         case IRV2_BUDGET: ++fail_budget; break;
         case IRV2_OOM: ++fail_oom; break;
+        case IRV2_VALIDATE: ++fail_validate; std::printf("  [validate-fail] %s unhandled=%u void_ret=%u phi=%u trunc=%u\n", v.id, r1.validate.unhandled_op_count, r1.validate.void_return_value_count, r1.validate.unassigned_phi_count, r1.validate.truncated_count); break;
         default: assert(false); break;
       }
     }

@@ -80,7 +80,7 @@ export const GOALS = [
   {
     id: 'money', ja: '所持金・コイン', en: 'Money and coins', icon: '🪙',
     strong: [/\bcoin/i, /\bgold\b/i, /\bgems?\b/i, /diamond/i, /crystal/i, /jewel/i, /money/i, /currency/i, /wallet/i,
-      /コイン/, /ゴールド/, /所持金/, /ジェム/, /石/, /通貨/],
+      /コイン/, /ゴールド/, /所持金/, /お金/, /ジェム/, /石/, /通貨/],
     weak: [/\bbalance\b/i, /\bamount\b/i, /\bprice\b/i, /\bcost\b/i, /残高/, /金額/],
     /*
      * `currency` は `concurrency` の中にも入っている。これを外さないと
@@ -726,11 +726,19 @@ export function accessorKind(sel, fieldName) {
   if (!sel || !fieldName) return null;
   const plain = String(fieldName).replace(/^_+/, '');
   const s = String(sel).replace(/:$/, '');
-  if (s === plain) return 'getter';
-  if (s.toLowerCase() === plain.toLowerCase()) return 'getter';
-  const setter = 'set' + plain.charAt(0).toUpperCase() + plain.slice(1);
-  if (s === setter || s.toLowerCase() === setter.toLowerCase()) return 'setter';
-  if (s === 'is' + plain.charAt(0).toUpperCase() + plain.slice(1)) return 'getter';
+  const sLower = s.toLowerCase();
+  const bases = [plain];
+  // Hungarian ivar naming: mMinor / m_minor -> minor
+  if (/^m(?=[A-Z])/.test(plain)) bases.push(plain.slice(1));
+  else if (/^m_+[A-Za-z]/.test(plain)) bases.push(plain.replace(/^m_+/, ''));
+  for (const base of bases) {
+    if (!base) continue;
+    if (s === base || sLower === base.toLowerCase()) return 'getter';
+    const cap = base.charAt(0).toUpperCase() + base.slice(1);
+    const setter = 'set' + cap;
+    if (s === setter || sLower === setter.toLowerCase()) return 'setter';
+    if (s === 'is' + cap || sLower === ('is' + cap).toLowerCase()) return 'getter';
+  }
   return null;
 }
 
