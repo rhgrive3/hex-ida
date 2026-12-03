@@ -136,6 +136,11 @@ fail(`could not publish generated userscript sync to ${branch} after ${maxAttemp
 
 function collectLocalOnlyCommitState(localTip, remoteTip) {
   const commits = gitRead(['rev-list', `${remoteTip}..${localTip}`]).split(/\s+/).filter(Boolean);
+  if (commits.length === 0) {
+    // localTip is an ancestor of remoteTip: reset --hard remoteTip is a pure
+    // fast-forward and discards zero local-only commits or source edits.
+    return { changed: [], deleted: [] };
+  }
   // Commit-by-commit history catches source edits that were later reverted.
   // The direct tree delta proves what reset --hard would actually discard even
   // when merge topology hides a source-side ancestor from remote..local.
