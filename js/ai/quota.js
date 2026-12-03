@@ -40,6 +40,7 @@ function normalizedSession(raw, windowStarted) {
   return { windowStarted, count: finiteInt(raw.count) };
 }
 
+// clock-ok: rate-limit quota window clock
 export function normalizeQuotaState(raw, now = Date.now(), config = AI_QUOTA) {
   const t = finiteInt(now);
   const windowMs = finiteInt(config.windowMs, AI_QUOTA.windowMs) || AI_QUOTA.windowMs;
@@ -112,6 +113,7 @@ function firstLeaseExpiry(leases, sessionId = null) {
 }
 
 export function acquireQuotaState(raw, request = {}, config = AI_QUOTA) {
+  // clock-ok: rate-limit quota window clock
   const now = finiteInt(request.now, Date.now());
   const state = normalizeQuotaState(raw, now, config);
   const sessionId = normalizeQuotaSessionId(request.sessionId);
@@ -180,6 +182,7 @@ export function acquireQuotaState(raw, request = {}, config = AI_QUOTA) {
   };
 }
 
+// clock-ok: rate-limit quota window clock
 export function releaseQuotaState(raw, token, now = Date.now(), config = AI_QUOTA) {
   const state = normalizeQuotaState(raw, now, config);
   const key = typeof token === 'string' ? token.trim() : '';

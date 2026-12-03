@@ -18,6 +18,7 @@ export const DEV_WORKER_EVENT_TYPES = Object.freeze([
   DEV_EVENT_TYPE.WORKER_CANCELLED,
 ]);
 
+// clock-ok: dev event timestamp metadata
 export function createDevEvent(type, data = {}, { now = () => new Date().toISOString() } = {}) {
   if (!DEV_EVENT_TYPES.includes(type)) throw new TypeError(`Unsupported Dev event: ${type}`);
   if (!isPlainRecord(data)) throw new TypeError('Dev event data must be a plain object.');

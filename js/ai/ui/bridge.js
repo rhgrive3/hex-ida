@@ -238,6 +238,7 @@ export function createLiveProjectSessionPersistence(app) {
       flush = { promise: new Promise((res, rej) => { resolve = res; reject = rej; }), resolve, reject };
     }
     if (saveTimer != null) return;
+    // clock-ok: UI autosave debounce timer
     saveTimer = setTimeout(() => { saveTimer = null; runAutosave(); }, 250);
   };
   const awaitFlush = () => (flush ? flush.promise : Promise.resolve());

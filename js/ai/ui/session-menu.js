@@ -81,10 +81,12 @@ export function trackExpanded(button) {
       return;
     }
     const stillOpen = menuNode ? menuNode.isConnected : !!document.querySelector('#overlays .menu');
+    // clock-ok: UI menu open-state poll timer
     if (stillOpen) { expandedTimer = setTimeout(poll, 150); return; }
     expand(button, false);
     expandedButton = null;
   };
+  // clock-ok: UI menu open-state poll timer
   expandedTimer = setTimeout(poll, 150);
 }
 

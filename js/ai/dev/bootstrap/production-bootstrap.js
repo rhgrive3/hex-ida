@@ -225,6 +225,7 @@ function safeRead(value, key) {
 }
 
 function status(globalObject, state, details = {}) {
+  // clock-ok: bootstrap state timestamp metadata
   const value = Object.freeze({ state, at: new Date().toISOString(), ...details });
   try { globalObject.__HEX_DEV_BOOTSTRAP_STATUS__ = value; } catch {}
   try { publishBootstrapDiagnostic(globalObject, value); } catch {}

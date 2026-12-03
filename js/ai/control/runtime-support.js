@@ -296,8 +296,10 @@ export function presentAnswer(answer, style, evidence, plan, claimAddresses = nu
 }
 export function defaultMonotonicNow() {
   try {
+    // clock-ok: telemetry-only monotonic elapsed clock
     if (typeof performance !== 'undefined' && typeof performance.now === 'function') return performance.now();
   } catch { /* fall through to the wall clock */ }
+  // clock-ok: telemetry-only monotonic elapsed clock
   return Date.now();
 }
 export function resolveMonotonicClock(...candidates) {

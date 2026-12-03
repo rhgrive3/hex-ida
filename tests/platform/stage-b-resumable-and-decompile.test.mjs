@@ -118,12 +118,10 @@ test('decompileOffThread propagates AbortSignal and limitation metadata (engine/
   }
 });
 
-test('WO-4 core analysis files have 0 clock-based decisions under G-CLOCK', () => {
+test('ALL WO-4 owned files have 0 clock-based decisions under G-CLOCK', () => {
   const scan = scanClockDecisions({ repoRoot: process.cwd() });
-  const coreViolations = scan.findings.filter(
-    (f) => f.owner === 'wo4'
-      && f.classification === 'decision'
-      && !f.file.startsWith('js/ai/'),
+  const wo4Violations = scan.findings.filter(
+    (f) => f.owner === 'wo4' && f.classification === 'decision',
   );
-  assert.deepEqual(coreViolations, []);
+  assert.deepEqual(wo4Violations, []);
 });

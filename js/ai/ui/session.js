@@ -362,9 +362,11 @@ export class AiSession {
 
     conversation.lastQuestion = text;
     if (!conversation.title) conversation.title = deriveTitle(text);
+    // clock-ok: turn timestamp metadata
     const userTurn = { id: nextId('u'), role: 'user', text, mode, style, scope, at: Date.now() };
     const turn = {
       id: nextId('a'), role: 'assistant', status: 'running', mode, style, scope,
+      // clock-ok: turn timestamp metadata
       effectiveScope, activity: [], response: null, error: null, text: '', at: Date.now(),
     };
     conversation.turns.push(userTurn, turn);

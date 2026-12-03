@@ -41,6 +41,7 @@ export function createInvestigationMemory(input = {}) {
 }
 
 export function createInvestigationSession(input = {}) {
+  // clock-ok: session creation timestamp / unique ID suffix
   const now = new Date().toISOString();
   const hasExplicitId = input.id != null;
   const confirmedFindings = Array.isArray(input.confirmedFindings) ? input.confirmedFindings.map(cloneRecord) : [];
@@ -50,6 +51,7 @@ export function createInvestigationSession(input = {}) {
   // This keeps generic create/register/update from becoming seal issuers.
   if (isPersistedConfirmedEnvelope(input.confirmedFindings)) sealPersistedConfirmedEnvelope(confirmedFindings);
   return {
+    // clock-ok: session creation timestamp / unique ID suffix
     id: hasExplicitId ? requireSessionId(input.id) : `ai_${Date.now().toString(36)}_${sessionSequence++}`,
     binaryId: requireBindingId(input.binaryId, 'binaryId'),
     binaryIdentity: input.binaryIdentity && typeof input.binaryIdentity === 'object' ? cloneOwned(input.binaryIdentity) : null,

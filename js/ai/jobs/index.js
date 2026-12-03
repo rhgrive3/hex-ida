@@ -341,6 +341,7 @@ function nonBudgetFailureReason(result) {
   return result?.limits?.exhausted !== true && typeof reason === 'string' && reason.trim() ? reason.trim() : null;
 }
 function monotonicNow() {
+  // clock-ok: telemetry-only elapsed clock / job ID suffix
   return typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
 }
 function collectRefs(result) {
@@ -519,6 +520,7 @@ function validateCheckpoint(value, expectedId = null) {
   if (!Array.isArray(value.evidenceIds) || !Array.isArray(value.hypothesisIds) || !Array.isArray(value.completedTools) || !Array.isArray(value.continuationRefs) || !Array.isArray(value.unresolvedWork)) return false;
   return true;
 }
+// clock-ok: telemetry-only elapsed clock / job ID suffix
 function autoJobId() { return `agent_job_${Date.now().toString(36)}_${randomId()}`; }
 function randomId() {
   const bytes = new Uint8Array(6);

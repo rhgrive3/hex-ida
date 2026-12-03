@@ -15,6 +15,7 @@ function randomSecret() {
       return Array.from(bytes, (n) => n.toString(36)).join('-');
     }
   } catch {}
+  // clock-ok: cursor ID suffix / pagination TTL expiry
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
 }
 
@@ -39,6 +40,7 @@ export class CursorCodec {
   }
 
   encode(payload) {
+    // clock-ok: cursor ID suffix / pagination TTL expiry
     const body = encodeBody({ ...payload, issuedAt: Date.now() });
     return `c1.${body}.${macFor(this.secret, body)}`;
   }
@@ -57,6 +59,7 @@ export class CursorCodec {
     if (kind != null && payload.kind !== kind) throw new Error('cursor-kind-mismatch');
     if (bindingKey != null && payload.bindingKey !== bindingKey) throw new Error('stale-cursor');
     const issuedAt = Number(payload.issuedAt || 0);
+    // clock-ok: cursor ID suffix / pagination TTL expiry
     if (!Number.isFinite(issuedAt) || Date.now() - issuedAt > this.maxAgeMs || issuedAt - Date.now() > 60_000) {
       throw new Error('stale-cursor');
     }

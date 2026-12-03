@@ -27,6 +27,7 @@ let counter = 0;
 /** Ids stay unique inside a page even when two conversations are made in the same millisecond. */
 export function newConversationId() {
   counter += 1;
+  // clock-ok: conversation ID suffix / turn timestamp metadata
   return 'c-' + Date.now().toString(36) + '-' + counter.toString(36);
 }
 
@@ -88,6 +89,7 @@ function persistedErrorDetail(value) {
 }
 
 function serializeTurn(turn) {
+  // clock-ok: conversation ID suffix / turn timestamp metadata
   const base = { role: turn.role, mode: turn.mode, style: turn.style, scope: turn.scope, at: turn.at || Date.now() };
   if (turn.role === 'user') return { ...base, text: String(turn.text || '').slice(0, MAX_PERSISTED_TEXT) };
   const answer = turn.response && turn.response.answerText ? turn.response.answerText : turn.text;
@@ -102,6 +104,7 @@ function reviveTurn(raw, index) {
   const style = raw.style || 'beginner';
   const scope = raw.scope || 'auto';
   const text = String(raw.text || '');
+  // clock-ok: conversation ID suffix / turn timestamp metadata
   const base = { id: 'r' + index + '-' + Math.random().toString(36).slice(2, 7), mode, style, scope, at: raw.at || Date.now() };
   if (raw.role === 'user') return { ...base, role: 'user', text };
   const status = raw.status === 'running' ? 'cancelled' : (raw.status || 'done');

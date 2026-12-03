@@ -241,6 +241,7 @@ function terminalReason(value) {
 }
 function timestamp(value) {
   if (value == null) return null;
+  // clock-ok: ISO date/timestamp value parsing
   const parsed = typeof value === 'number' ? new Date(value) : new Date(String(value));
   return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
 }

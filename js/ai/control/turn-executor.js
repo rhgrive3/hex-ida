@@ -222,6 +222,7 @@ export async function executeTurn(input = {}, options = {}) {
     this.activeControllers.add(turnController);
     const signal = turnController.signal;
     const addActivity = (event) => {
+      // clock-ok: activity event timestamp metadata
       const value = { ...event, timestamp: event.timestamp || new Date().toISOString() };
       activity.push(value); if (typeof options.onActivity === 'function') options.onActivity(value);
     };
