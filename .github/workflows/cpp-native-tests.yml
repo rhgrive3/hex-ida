@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'cpp/**'
+      - 'wasm/**'
       - 'scripts/run-cpp-native-tests.mjs'
       - '.github/workflows/cpp-native-tests.yml'
   # No path filter on pull_request: "Run C++20 native unit tests" is a required
