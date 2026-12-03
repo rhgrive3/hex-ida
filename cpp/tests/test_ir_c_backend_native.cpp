@@ -1138,11 +1138,12 @@ static void test_word_equality_and_cbz_truncate_x_inputs() {
     }
     const uint32_t p0 = b.param(reg_slot_gp(0u), 64u, addrs[0]);
     const uint32_t p1 = b.param(reg_slot_gp(1u), 64u, addrs[0] + 4u);
-    const uint32_t input = kind >= 2u ? b.add(OP_ADD, 32u, p0, p1) : p0;
+    const uint32_t input = kind >= 2u ? b.add(OP_XOR, 32u, p0, p1) : p0;
+    const uint32_t rhs = kind == 2u ? b.param(reg_slot_gp(2u), 64u, addrs[0] + 6u) : p1;
     terms[0].op = kind % 2u == 0u ? TERM_COND_FLAG : TERM_COND_ZERO;
     terms[0].width = 32u;
     terms[0].cond = 0u;
-    terms[0].val = kind % 2u == 0u ? b.add(OP_FLAG_SUB, 32u, input, p1) : input;
+    terms[0].val = kind % 2u == 0u ? b.add(OP_FLAG_SUB, 32u, input, rhs) : input;
     terms[0].succ_true = 1;
     terms[0].succ_false = 2;
     terms[0].pc = addrs[0] + 8u;
@@ -1170,7 +1171,7 @@ static void test_word_equality_and_cbz_truncate_x_inputs() {
       CHECK(std::strstr(res.printed.text, "(uint32_t)a1") != nullptr);
       if (kind == 0u) CHECK(std::strstr(res.printed.text, "(uint32_t)a2") != nullptr);
     } else {
-      CHECK(std::strstr(res.printed.text, "(uint32_t)(") != nullptr);
+      // An explicit cast is required unless simplification materialized the\n      // expression into a real uint32_t local before the condition.\n      if (std::strstr(res.printed.text, "(uint32_t)(") == nullptr) {\n        std::fprintf(stderr, "word expression kind=%u: %s\\n", kind, res.printed.text);\n        CHECK(false);\n      }
     }
   }
 }

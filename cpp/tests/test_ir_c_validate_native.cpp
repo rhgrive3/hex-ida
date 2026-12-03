@@ -6,6 +6,7 @@
 #include "decompiler/ir/ir_c_backend.hpp"
 #include "decompiler/ir/ir_c_validate.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/ir/ir_ctype_bridge.hpp"
 
 using namespace hex::decompiler::ir;
 
@@ -380,7 +381,9 @@ static void test_phi_typed_cycle() {
     in.block_count = 3u;
     in.types = &types;
     IrCBackendConfig cfg{};
-    cfg.ret_type = pointer_case ? CType::ptr_to(CType::i(32u)) : CType::f(64u);
+    CAstBuilder type_builder(&arena);
+    cfg.ret_type = pointer_case ? ctype_from_ir_type(type_builder, ty[3]) : CType::f(64u);
+    assert(!pointer_case || cfg.ret_type.ptr_depth == 1u);
     const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
     assert(res.ok && validate_ir_v2_c_output(res).ok);
     assert(res.phi_copy_count == 4u && res.phi_split_edges == 1u);
