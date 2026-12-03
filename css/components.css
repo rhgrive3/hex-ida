@@ -485,15 +485,20 @@
 .product-ui-ready .ui-state .ui-actions { justify-content: center; }
 
 /* Horizontal tab strips: fade the clipped edge so it reads as "scroll for more". */
+.product-ui-ready .ui-tabs,
+.product-ui-ready .ui-scope-tabs {
+  scroll-snap-type: x proximity;
+  scroll-padding-inline: 24px;
+}
 .product-ui-ready .ui-tabs.can-scroll-right,
 .product-ui-ready .ui-scope-tabs.can-scroll-right {
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
-  mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent);
 }
 .product-ui-ready .ui-tabs.can-scroll-left.can-scroll-right,
 .product-ui-ready .ui-scope-tabs.can-scroll-left.can-scroll-right {
-  -webkit-mask-image: linear-gradient(to right, transparent, #000 36px, #000 calc(100% - 36px), transparent);
-  mask-image: linear-gradient(to right, transparent, #000 36px, #000 calc(100% - 36px), transparent);
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 36px, #000 calc(100% - 48px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 36px, #000 calc(100% - 48px), transparent);
 }
 .product-ui-ready .ui-tabs.can-scroll-left:not(.can-scroll-right),
 .product-ui-ready .ui-scope-tabs.can-scroll-left:not(.can-scroll-right) {

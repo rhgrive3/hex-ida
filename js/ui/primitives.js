@@ -415,6 +415,7 @@ export function scrollStrip(root, activeSelector = '.active, [aria-selected="tru
     update();
   };
   root.addEventListener('scroll', update, { passive: true });
+  update();
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(reveal);
   let observer = null;
   if (typeof ResizeObserver === 'function') {

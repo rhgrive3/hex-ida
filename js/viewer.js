@@ -1084,6 +1084,7 @@ export class CodeViewer {
     let gesture = null;
     let suppressContextUntil = 0;
     let suppressTargetJumpUntil = 0;
+    let swallowTrailingClick = false;
     let lastTargetJump = 0;
     let lastRegToggle = 0;
 
@@ -1120,6 +1121,21 @@ export class CodeViewer {
     const passiveOpts = signal ? { passive: true, signal } : { passive: true };
     const plainOpts = signal ? { signal } : undefined;
 
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      const clearTrailing = () => { swallowTrailingClick = false; };
+      const swallowClick = (e) => {
+        if (!swallowTrailingClick) return;
+        swallowTrailingClick = false;
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+      };
+      const docOpts = signal ? { capture: true, signal } : { capture: true };
+      const docPassiveOpts = signal ? { capture: true, passive: true, signal } : { capture: true, passive: true };
+      document.addEventListener('pointerdown', clearTrailing, docPassiveOpts);
+      document.addEventListener('click', swallowClick, docOpts);
+    }
+
     this.vp.addEventListener('pointerdown', (e) => {
       if (e.pointerType === 'mouse' && e.button !== 0) return;
       if (e.isPrimary === false) {
@@ -1145,6 +1161,7 @@ export class CodeViewer {
         if (this.disposed || !gesture || gesture.pointerId !== e.pointerId) return;
         gesture.timer = 0;
         gesture.longFired = true;
+        swallowTrailingClick = true;
         suppressContextUntil = Date.now() + CONTEXT_SUPPRESS_MS;
         suppressTargetJumpUntil = Date.now() + 450;
         openContext(gesture.row, gesture.x, gesture.y);

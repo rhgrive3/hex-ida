@@ -1066,6 +1066,37 @@ function renderDetail(app, sheet, root, d, row, region) {
         showPatchEditor(app, d.address, { mnemonic: mn, operands: ops, address: d.address });
       },
     }));
+    if (canAsm && (architecture === 'arm64' || architecture === 'arm64e') && !d.patched) {
+      const insnObj = { mnemonic: mn, operands: ops, address: d.address };
+      const mnLow = String(mn || '').toLowerCase();
+      const isCond = /^b\.\w+$/.test(mnLow) || mnLow === 'cbz' || mnLow === 'cbnz' || mnLow === 'tbz' || mnLow === 'tbnz';
+      if (isCond) {
+        l.append(tapRow(pick('分岐条件を反対にする (Shift+I)', 'Branch: invert (Shift+I)'), {
+          onTap: () => { sheet.close(); quickPatchAt(app, d.address, 'invert', insnObj); },
+        }));
+      }
+      l.append(tapRow(pick('この命令を無効化（nop） (Shift+N)', 'Convert to nop (Shift+N)'), {
+        onTap: () => { sheet.close(); quickPatchAt(app, d.address, 'nop', insnObj); },
+      }));
+    }
+    l.append(tapRow(pick('関数に名前を付ける (N)', 'Rename function (N)'), {
+      onTap: () => { sheet.close(); showRename(app, functionStartOf(app, d.address)); },
+    }));
+    if (app.bookmarks) {
+      const hasBm = !!app.bookmarks.has?.(d.address);
+      l.append(tapRow(
+        hasBm ? pick('☆ ブックマークを解除 (B)', '☆ Remove bookmark (B)') : pick('★ このアドレスをブックマーク (B)', '★ Bookmark this address (B)'),
+        {
+          onTap: () => {
+            const bmName = app.symbols?.nameAt?.(d.address) || addrHex(d.address);
+            const added = app.bookmarks.toggle?.(d.address, { name: bmName });
+            app.updateChrome?.();
+            toast(added ? pick('ブックマークに追加しました', 'Bookmark added') : pick('ブックマークを解除しました', 'Bookmark removed'));
+            sheet.close();
+          },
+        },
+      ));
+    }
     root.append(l);
   }
 

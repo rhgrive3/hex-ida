@@ -5773,6 +5773,71 @@ export function installProductUI(app) {
     })), r.left + r.width / 2, r.bottom + 4);
   };
 
+  const historyMenuAc = typeof AbortController === 'function' ? new AbortController() : null;
+  const bindHistoryMenuTriggers = (btn, direction) => {
+    const LONG_PRESS_MS = 500;
+    const MOVE_TOLERANCE = 10;
+    let timer = 0;
+    let pointerId = null;
+    let startX = 0;
+    let startY = 0;
+    let longFired = false;
+    let suppressContextUntil = 0;
+    let swallowNextClick = false;
+    const clear = () => {
+      if (timer) { clearTimeout(timer); timer = 0; }
+      pointerId = null;
+    };
+    const clearSwallow = () => { swallowNextClick = false; };
+    const docDownOpts = historyMenuAc ? { capture: true, passive: true, signal: historyMenuAc.signal } : { capture: true, passive: true };
+    const docClickOpts = historyMenuAc ? { capture: true, signal: historyMenuAc.signal } : { capture: true };
+    document.addEventListener('pointerdown', clearSwallow, docDownOpts);
+    document.addEventListener('click', (e) => {
+      if (!swallowNextClick) return;
+      swallowNextClick = false;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+    }, docClickOpts);
+    btn.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (e.isPrimary === false) return;
+      clear();
+      pointerId = e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+      longFired = false;
+      timer = setTimeout(() => {
+        timer = 0;
+        longFired = true;
+        swallowNextClick = true;
+        suppressContextUntil = Date.now() + 800;
+        openHistoryMenu({ preventDefault: () => {}, currentTarget: btn }, direction);
+      }, LONG_PRESS_MS);
+    }, { passive: true });
+    btn.addEventListener('pointermove', (e) => {
+      if (pointerId !== e.pointerId || !timer) return;
+      if (Math.abs(e.clientX - startX) >= MOVE_TOLERANCE || Math.abs(e.clientY - startY) >= MOVE_TOLERANCE) {
+        clear();
+      }
+    }, { passive: true });
+    btn.addEventListener('pointerup', clear, { passive: true });
+    btn.addEventListener('pointercancel', clear, { passive: true });
+    btn.addEventListener('click', (e) => {
+      if (!longFired) return;
+      longFired = false;
+      e.preventDefault();
+      e.stopImmediatePropagation?.();
+    }, true);
+    btn.addEventListener('contextmenu', (e) => {
+      if (Date.now() < suppressContextUntil) {
+        e.preventDefault();
+        return;
+      }
+      openHistoryMenu(e, direction);
+    });
+  };
+
   const backBtn = uiButton(text('← 戻る', '← Back'), {
     cls: 'ui-chrome-back',
     ariaLabel: text('前の画面へ戻る', 'Go back'),
@@ -5780,7 +5845,7 @@ export function installProductUI(app) {
   });
   backBtn.title = text('前の画面へ戻る (Alt+← / Esc)', 'Go back (Alt+Left / Esc)');
   backBtn.hidden = true;
-  backBtn.addEventListener('contextmenu', (e) => openHistoryMenu(e, -1));
+  bindHistoryMenuTriggers(backBtn, -1);
   const forwardBtn = uiButton('→', {
     cls: 'ui-chrome-forward',
     ariaLabel: text('次の画面へ進む', 'Go forward'),
@@ -5788,7 +5853,7 @@ export function installProductUI(app) {
   });
   forwardBtn.title = text('次の画面へ進む (Alt+→)', 'Go forward (Alt+Right)');
   forwardBtn.hidden = true;
-  forwardBtn.addEventListener('contextmenu', (e) => openHistoryMenu(e, 1));
+  bindHistoryMenuTriggers(forwardBtn, 1);
   chrome.append(backBtn, forwardBtn, nav);
 
   const syncNavButtons = () => {
@@ -6510,7 +6575,7 @@ export function installProductUI(app) {
     overlayObserver?.disconnect?.();
     overlayObserver = null;
     document.removeEventListener('click', onSampleOrOpenCtaClick, true);
-    router.stop(); cleanupViewport(); addressBar.destroy(); commandCenter.destroy();
+    historyMenuAc?.abort?.(); router.stop(); cleanupViewport(); addressBar.destroy(); commandCenter.destroy();
     document.removeEventListener('keydown', captureShortcut, true);
     app?.v6?.closeActivePopover?.();
     livePropagation.dispose();
