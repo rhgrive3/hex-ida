@@ -177,3 +177,18 @@ test('WO-5: completed shared program cache is bound to the actual backing file',
   assert.notStrictEqual(next, first, 'a replaced file must not reuse a completed program');
   assert.equal(scans, 2);
 });
+
+test('WO-5: Swift resume wait cannot switch a pending consumer to a different file', async () => {
+  const { file } = makeSliceFile(170 * 1024 * 1024);
+  const app = makeMockAppForProgram(file);
+  const get = app.store.get;
+  let currentFile = file;
+  app.store.get = key => key === 'file' ? currentFile : get(key);
+  let release;
+  app.analysisResumeReady = new Promise(resolve => { release = resolve; });
+  const pending = app.ensureSwift();
+  const rejected = assert.rejects(pending, error => error.name === 'AbortError');
+  currentFile = makeSliceFile(170 * 1024 * 1024).file;
+  release();
+  await rejected;
+});

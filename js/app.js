@@ -3611,15 +3611,18 @@ export class App {
     const capturedFile = this.store.get('file');
     const slice = this.store.get('sliceIndex');
     const capturedSymbols = this.symbols;
+    const capturedPatches = this.patches;
+    const patchVersion = capturedPatches?.version;
     const isCurrent = () => !signal?.aborted && this.backend === backend && backend.gen === epoch
-      && this.store.get('file') === capturedFile && this.store.get('sliceIndex') === slice && this.symbols === capturedSymbols;
+      && this.store.get('file') === capturedFile && this.store.get('sliceIndex') === slice && this.symbols === capturedSymbols
+      && this.patches === capturedPatches && this.patches?.version === patchVersion;
     if (!isCurrent()) return;
     const allRegions = this.store.get('regions') || [];
     const hasObjc = allRegions.some((r) => r.section === '__objc_classlist' || r.section === '__objc_catlist');
     if (hasObjc && capturedSymbols?.funcs?.length > 0 && !this.patches?.size) {
       try {
         const file = capturedFile;
-        if (file && Number(file.size) > 0 && (typeof file.slice === 'function' || file instanceof Uint8Array || typeof file.read === 'function')) {
+        if (file && Number(file.size ?? file.byteLength) > 0 && (file instanceof RangeReader || ArrayBuffer.isView(file) || file instanceof ArrayBuffer || typeof file.slice === 'function' || typeof file.read === 'function')) {
           const { resolveStrippedObjcMethodsFromReader } = await import('./analysis/apple/objc-method-resolver.js');
           if (!isCurrent()) return;
           const reader = RangeReader.fromAny(file);
@@ -3656,7 +3659,7 @@ export class App {
               capturedSymbols.addFunctions(objcNames.map((x) => x.addr), { source: 'objc-metadata', confidence: 1, confirmed: true });
             }
           } finally {
-            reader.clear();
+            if (!(file instanceof RangeReader)) reader.clear();
           }
         }
       } catch (err) {
@@ -3681,9 +3684,21 @@ export class App {
 
   async ensureObjc(sliceIndex, options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
-    const epoch = this.backend.gen;
-    if (this.objcModel && this.objcRuntime) return this.fields;
-    if (this.objcBusy && this.objcBusyEpoch === epoch && this.objcBusyState && !this.objcBusyState.controller.signal.aborted) return waitForAppProducer(this.objcBusyState, opts.signal ?? null);
+    if (opts.signal?.aborted) throw appProducerAbortError(opts.signal);
+    const backend = this.backend;
+    const epoch = backend.gen;
+    const file = this.store.get('file');
+    const slice = sliceIndex != null ? sliceIndex : this.store.get('sliceIndex');
+    const patches = this.patches;
+    const patchVersion = patches?.version;
+    const sourceMatches = () => this.backend === backend && backend.gen === epoch
+      && this.store.get('file') === file && this.store.get('sliceIndex') === slice
+      && this.patches === patches && this.patches?.version === patchVersion;
+    if (!sourceMatches()) throw appProducerAbortError(null, 'stale Objective-C source');
+    const stamp = this.objcModelSource;
+    if (this.objcModel && this.objcRuntime && (stamp?.model !== this.objcModel || stamp.sourceMatches())) return this.fields;
+    if (this.objcBusy && this.objcBusyEpoch === epoch && this.objcBusyState?.sourceMatches?.() && !this.objcBusyState.controller.signal.aborted) return waitForAppProducer(this.objcBusyState, opts.signal ?? null);
+    this.objcBusyState?.controller.abort('objc-source-superseded');
     const regions = this.store.get('regions') || [];
     const list = regions.find((r) => r.section === '__objc_classlist' && r.size > 0n) || null;
     const protocolList = regions.find((r) => r.section === '__objc_protolist' && r.size > 0n) || null;
@@ -3694,10 +3709,10 @@ export class App {
       this.objcRuntime = null;
       return this.fields;
     }
-    const slice = sliceIndex != null ? sliceIndex : this.store.get('sliceIndex');
     this.objcBusyEpoch = epoch;
     const producerController = new AbortController();
-    const producerState = { controller:producerController, waiters:0, settled:false, promise:null };
+    const producerState = { controller:producerController, waiters:0, settled:false, promise:null, sourceMatches };
+    const isCurrent = () => !producerController.signal.aborted && sourceMatches();
     const producerOptions = { ...opts, signal: producerController.signal, requireFunctionStartProof: true, strictSelectorArity: true };
     producerState.promise = (async () => {
       const activeRequests = new Set();
@@ -3709,18 +3724,18 @@ export class App {
       };
       producerController.signal.addEventListener('abort', onProducerAbort, { once: true });
       const read = async (addr, len) => {
-        if (producerController.signal.aborted) throw appProducerAbortError(producerController.signal, 'Objective-C metadata read aborted');
-        const request = this.backend.readAt(addr, len, false, {
+        if (!isCurrent()) throw appProducerAbortError(producerController.signal, 'Objective-C metadata read aborted');
+        const request = backend.readAt(addr, len, false, {
           priority: producerOptions.priority === 'background' ? 'background' : 'current',
           readAhead: true,
         });
         activeRequests.add(request);
         try {
           const r = await request;
-          if (producerController.signal.aborted) throw appProducerAbortError(producerController.signal, 'Objective-C metadata read aborted');
+          if (!isCurrent()) throw appProducerAbortError(producerController.signal, 'Objective-C metadata read aborted');
           return r && r.found ? r.bytes : null;
         } catch (error) {
-          if (producerController.signal.aborted || error?.name === 'AbortError') throw error;
+          if (!isCurrent() || error?.name === 'AbortError') throw error;
           return null;
         } finally {
           activeRequests.delete(request);
@@ -3735,9 +3750,10 @@ export class App {
         const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
         const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { ...producerOptions, executableRanges });
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { /* best effort */ } }
-        if (producerController.signal.aborted || epoch !== this.backend.gen || this.store.get('sliceIndex') !== slice) return this.fields;
+        if (!isCurrent()) throw appProducerAbortError(producerController.signal, 'stale Objective-C metadata');
         model.runtimeIndex = model.runtimeIndex || buildObjcRuntimeIndex(model);
         this.objcModel = model;
+        this.objcModelSource = { model, sourceMatches };
         this.objcRuntime = model.runtimeIndex || null;
         this.fields = new FieldIndex(model);
         if (model.names.length) {
@@ -3760,7 +3776,7 @@ export class App {
           }
         }
       } catch (error) {
-        if (producerController.signal.aborted || error?.name === 'AbortError') throw error;
+        if (!isCurrent() || error?.name === 'AbortError') throw error;
         /* fail-soft on partial Apple metadata */
       }
       finally {
@@ -3768,7 +3784,8 @@ export class App {
         activeRequests.clear();
         if (this.objcBusyState === producerState) { this.objcBusy=null; this.objcBusyEpoch=-1; this.objcBusyState=null; }
       }
-      return epoch === this.backend.gen ? this.fields : EMPTY_FIELDS;
+      if (!isCurrent()) throw appProducerAbortError(producerController.signal, 'stale Objective-C metadata');
+      return this.fields;
     })();
     producerState.promise = producerState.promise.finally(() => { producerState.settled = true; });
     this.objcBusyState = producerState;
@@ -3778,22 +3795,29 @@ export class App {
 
   async ensureSwift(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
-    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
-    const epoch = this.backend.gen;
-    if (this.swiftModel && this.swiftRuntime) return this.swiftModel;
-    if (this.swiftBusy && this.swiftBusyEpoch === epoch && this.swiftBusyState && !this.swiftBusyState.controller.signal.aborted) return waitForAppProducer(this.swiftBusyState, opts.signal ?? null);
-    const regions = this.store.get('regions') || [];
-    if (!regions.some((r) => /^__swift5_/.test(r.section || ''))) return null;
+    if (opts.signal?.aborted) throw appProducerAbortError(opts.signal);
+    const capturedBackend = this.backend;
+    const epoch = capturedBackend.gen;
     const slice = this.store.get('sliceIndex');
     const capturedFile = this.store.get('file');
-    const capturedBackend = this.backend;
+    const patches = this.patches;
+    const patchVersion = patches?.version;
+    const sourceMatches = () => this.backend === capturedBackend && capturedBackend.gen === epoch
+      && this.store.get('sliceIndex') === slice && this.store.get('file') === capturedFile
+      && this.patches === patches && this.patches?.version === patchVersion;
+    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
+    if (opts.signal?.aborted || !sourceMatches()) throw appProducerAbortError(opts.signal, 'stale Swift source');
+    const stamp = this.swiftModelSource;
+    if (this.swiftModel && this.swiftRuntime && (stamp?.model !== this.swiftModel || stamp.sourceMatches())) return this.swiftModel;
+    if (this.swiftBusy && this.swiftBusyEpoch === epoch && this.swiftBusyState?.sourceMatches?.() && !this.swiftBusyState.controller.signal.aborted) return waitForAppProducer(this.swiftBusyState, opts.signal ?? null);
+    const regions = this.store.get('regions') || [];
+    if (!regions.some((r) => /^__swift5_/.test(r.section || ''))) return null;
     this.swiftBusyAbort?.abort('swift-slice-superseded');
     const controller = new AbortController();
-    const producerState = { controller, waiters:0, settled:false, promise:null };
+    const producerState = { controller, waiters:0, settled:false, promise:null, sourceMatches };
     this.swiftBusyAbort = controller;
     this.swiftBusyEpoch = epoch;
-    const isCurrent = () => !controller.signal.aborted && this.backend === capturedBackend
-      && capturedBackend.gen === epoch && this.store.get('sliceIndex') === slice && this.store.get('file') === capturedFile;
+    const isCurrent = () => !controller.signal.aborted && sourceMatches();
     producerState.promise = (async () => {
       let localReader = null;
       let ownsLocalReader = false;
@@ -3805,10 +3829,10 @@ export class App {
             localReader = RangeReader.fromBytes(opts.bytes);
             ownsLocalReader = true;
           } else {
-            const file = this.store.get('file');
-            if (file && Number(file.size) > 0 && (typeof file.slice === 'function' || file instanceof Uint8Array || typeof file.read === 'function')) {
+            const file = capturedFile;
+            if (file && Number(file.size ?? file.byteLength) > 0 && (file instanceof RangeReader || ArrayBuffer.isView(file) || file instanceof ArrayBuffer || typeof file.slice === 'function' || typeof file.read === 'function')) {
               localReader = RangeReader.fromAny(file);
-              ownsLocalReader = true;
+              ownsLocalReader = !(file instanceof RangeReader);
             }
           }
         }
@@ -3818,7 +3842,9 @@ export class App {
             const r = regions[i];
             if (!r || r.id === 'raw' || r.zerofill || r.fileOffset == null || r.vmAddr == null) continue;
             try {
-              const size = BigInt(r.size ?? 0);
+              const virtualSize = BigInt(r.size ?? 0);
+              const fileSize = BigInt(r.fileSize ?? virtualSize);
+              const size = fileSize < virtualSize ? fileSize : virtualSize;
               if (size <= 0n) continue;
               const vmAddr = BigInt(r.vmAddr);
               localRegions.push({ vmAddr, vmEnd: vmAddr + size, fileOffset: BigInt(r.fileOffset) });
@@ -3830,8 +3856,8 @@ export class App {
           if (localReader && localRegions.length > 0 && !this.patches?.size && addr != null && typeof addr !== 'boolean' && !(typeof addr === 'string' && !addr.trim())) {
             try {
               const at = BigInt(addr);
-              const want = Math.min(Number(len) || 256, 1 << 20);
-              if (Number.isSafeInteger(want) && want > 0) {
+              const want = Number(len ?? 256);
+              if (Number.isSafeInteger(want) && want > 0 && want <= (1 << 20)) {
                 const wantBig = BigInt(want);
                 for (let i = 0; i < localRegions.length; i++) {
                   const r = localRegions[i];
@@ -3853,7 +3879,7 @@ export class App {
               /* fall back to backend.readAt */
             }
           }
-          const request = this.backend.readAt(addr, len, false, { priority:opts.priority === 'background' ? 'background' : 'current' });
+          const request = capturedBackend.readAt(addr, len, false, { priority:opts.priority === 'background' ? 'background' : 'current' });
           const onAbort = () => request.cancel?.();
           controller.signal.addEventListener('abort', onAbort, { once:true });
           try {
@@ -3861,7 +3887,7 @@ export class App {
             if (!isCurrent()) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
             return r && r.found ? r.bytes : null;
           } catch (error) {
-            if (controller.signal.aborted || error?.name === 'AbortError') throw error;
+            if (!isCurrent() || error?.name === 'AbortError' || error?.reason === 'aborted' || error?.reason === 'budget-exhausted') throw error;
             return null;
           } finally {
             controller.signal.removeEventListener('abort', onAbort);
@@ -3870,14 +3896,17 @@ export class App {
         const model=await buildSwiftMetadataModel(read,regions,{
           budget:20000,
           signal:controller.signal,
-          resolvePointer:(raw,context)=>this.backend.resolvePointer(raw,{...context,sliceIndex:slice}),
+          resolvePointer:(raw,context)=>{
+            if (!isCurrent()) throw appProducerAbortError(controller.signal, 'stale Swift pointer resolution');
+            return capturedBackend.resolvePointer(raw,{...context,sliceIndex:slice});
+          },
           // ARM64_32 is a 64-bit Mach-O class with 4-byte native pointers: the
           // architecture is the canonical ABI authority for Swift pointer reads (#8309).
           architecture:this.store.get('architecture'),
           execRanges:this.executableRegions(),
         });
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { /* best effort */ } }
-        if (!isCurrent()) return null;
+        if (!isCurrent()) throw appProducerAbortError(controller.signal, 'stale Swift metadata');
         const exec = this.executableRegions();
         let names = [];
         try {
@@ -3889,11 +3918,15 @@ export class App {
             architecture: this.store.get('architecture'),
             read,
           });
-        } catch {
+        } catch (error) {
+          if (!isCurrent() || error?.name === 'AbortError' || error?.reason === 'aborted' || error?.reason === 'budget-exhausted') throw error;
           names = [];
         }
-        if (!isCurrent()) return null;
-        this.swiftModel = model; this.swiftRuntime = buildSwiftRuntimeIndex(model);
+        if (!isCurrent()) throw appProducerAbortError(controller.signal, 'stale Swift metadata');
+        if (!model) return null;
+        const runtime = buildSwiftRuntimeIndex(model);
+        this.swiftModel = model; this.swiftRuntime = runtime;
+        this.swiftModelSource = { model, sourceMatches };
         if (names.length) {
           if (!this.symbols || this.symbols === EMPTY_INDEX) {
             this.symbols = new SymbolIndex({ regions: this.store.get('regions') || [] });
@@ -3906,7 +3939,7 @@ export class App {
         }
         return model;
       } catch (error) {
-        if (controller.signal.aborted || error?.name === 'AbortError') throw error;
+        if (!isCurrent() || error?.name === 'AbortError' || error?.reason === 'aborted' || error?.reason === 'budget-exhausted') throw error;
         return null;
       }
       finally {
