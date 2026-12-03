@@ -1,0 +1,294 @@
+{
+  "version": 1,
+  "targetDir": "cpp/src",
+  "totalMutableGlobals": 136,
+  "totalFilesWithGlobals": 30,
+  "files": {
+    "cpp/src/analysis/arm64_program_scan.cpp": {
+      "count": 4,
+      "names": [
+        "g_branch_bits",
+        "g_entry_kill_idx",
+        "g_entry_kill_mask",
+        "g_scan"
+      ]
+    },
+    "cpp/src/analysis/hexsig_engine.cpp": {
+      "count": 7,
+      "names": [
+        "g_pack",
+        "g_index",
+        "g_index_count",
+        "g_len_spans",
+        "g_len_span_count",
+        "g_masked_indices",
+        "g_masked_count"
+      ]
+    },
+    "cpp/src/analysis/llvm_demangle_wasm.cpp": {
+      "count": 10,
+      "names": [
+        "g_out_buf",
+        "g_ast_arena",
+        "g_heap_arena",
+        "g_io_in_buf",
+        "g_io_out_buf",
+        "g_io_out_len",
+        "g_ast_cursor",
+        "g_heap_cursor",
+        "g_arena_oom",
+        "g_out_overflowed"
+      ]
+    },
+    "cpp/src/analysis/mini_arm64_emu.cpp": {
+      "count": 2,
+      "names": [
+        "g_shadows",
+        "g_shadow_next"
+      ]
+    },
+    "cpp/src/analysis/msvc_demangle_wasm.cpp": {
+      "count": 5,
+      "names": [
+        "g_heap_arena",
+        "g_out_buf",
+        "g_heap_cursor",
+        "g_arena_oom",
+        "g_out_overflow"
+      ]
+    },
+    "cpp/src/analysis/swift_demangle_wasm.cpp": {
+      "count": 3,
+      "names": [
+        "g_swift_heap_arena",
+        "g_swift_heap_cursor",
+        "g_swift_arena_oom"
+      ]
+    },
+    "cpp/src/analysis/til_engine.cpp": {
+      "count": 1,
+      "names": [
+        "g_til"
+      ]
+    },
+    "cpp/src/analysis/type_arena.cpp": {
+      "count": 2,
+      "names": [
+        "g_type_arena",
+        "g_host_arena_backing"
+      ]
+    },
+    "cpp/src/binary/image_store.cpp": {
+      "count": 10,
+      "names": [
+        "g_native_scratch_buf",
+        "g_native_image_buf",
+        "g_default_scratch_arena",
+        "g_default_image_arena",
+        "g_active_scratch_arena",
+        "g_active_image_arena",
+        "g_arenas_initialized",
+        "g_externally_bound",
+        "g_slots",
+        "g_active_slot_count"
+      ]
+    },
+    "cpp/src/cfg/cff_unflatten.cpp": {
+      "count": 1,
+      "names": [
+        "g_deobf_scratch"
+      ]
+    },
+    "cpp/src/cfg/cfg_engine.cpp": {
+      "count": 3,
+      "names": [
+        "g_bound_cfg_arena",
+        "g_wasm_arena",
+        "g_wasm_result"
+      ]
+    },
+    "cpp/src/cfg/loop_engine.cpp": {
+      "count": 4,
+      "names": [
+        "g_loop_arena",
+        "g_loop_result",
+        "g_bound_loop_arena",
+        "g_native_abi_buf"
+      ]
+    },
+    "cpp/src/core/identity_engine.cpp": {
+      "count": 6,
+      "names": [
+        "g_owned_arena",
+        "g_active_arena",
+        "g_external_arena_bound",
+        "g_owned_fixed_bound",
+        "g_owned_arena_ready",
+        "g_native_buf"
+      ]
+    },
+    "cpp/src/decompiler/arm64_ptr_array_pass.cpp": {
+      "count": 8,
+      "names": [
+        "g_strips",
+        "g_dvars",
+        "g_edits",
+        "g_vars",
+        "g_derefs",
+        "g_alloc_rewrites",
+        "g_free_rewrites",
+        "g_tmp_a"
+      ]
+    },
+    "cpp/src/decompiler/c_emitter.cpp": {
+      "count": 8,
+      "names": [
+        "g_fallback_storage",
+        "g_fallback_arena",
+        "g_fallback_initialized",
+        "g_bound_arena",
+        "g_out_text",
+        "g_out_text_len",
+        "g_out_linemap",
+        "g_out_linemap_count"
+      ]
+    },
+    "cpp/src/decompiler/ir/ir_shadow.cpp": {
+      "count": 1,
+      "names": [
+        "g_ir_shadow_stats"
+      ]
+    },
+    "cpp/src/decompiler/ir_optimizer.cpp": {
+      "count": 3,
+      "names": [
+        "g_opt_scratch_buf",
+        "g_opt_scratch_arena",
+        "g_opt_scratch_ready"
+      ]
+    },
+    "cpp/src/decompiler/passes/arm64_general_emit.cpp": {
+      "count": 5,
+      "names": [
+        "g_general_scratch_arena",
+        "g_rodata_va",
+        "g_rodata_ptr",
+        "g_rodata_len",
+        "g_general_loss_flags"
+      ]
+    },
+    "cpp/src/decompiler/passes/arm64_ir_pipeline.cpp": {
+      "count": 1,
+      "names": [
+        "g_ir_scratch_arena"
+      ]
+    },
+    "cpp/src/decompiler/region_decomp.cpp": {
+      "count": 1,
+      "names": [
+        "g_region_scratch"
+      ]
+    },
+    "cpp/src/decompiler/stack_web.cpp": {
+      "count": 1,
+      "names": [
+        "g_stack_scratch"
+      ]
+    },
+    "cpp/src/decompiler/user_context.cpp": {
+      "count": 1,
+      "names": [
+        "g_user_ctx"
+      ]
+    },
+    "cpp/src/decompiler/user_context_apply.cpp": {
+      "count": 1,
+      "names": [
+        "g_shared_user_ctx_out_buf"
+      ]
+    },
+    "cpp/src/engine_runtime.cpp": {
+      "count": 14,
+      "names": [
+        "g_image_storage",
+        "g_ir_storage",
+        "g_scratch_storage",
+        "g_emit_storage",
+        "g_cfg_storage",
+        "g_loop_storage",
+        "g_image_arena",
+        "g_ir_arena",
+        "g_scratch_arena",
+        "g_emit_arena",
+        "g_cfg_arena",
+        "g_loop_arena",
+        "g_initialized",
+        "g_default_decomp_session"
+      ]
+    },
+    "cpp/src/recovery/custom_abi_spec.cpp": {
+      "count": 6,
+      "names": [
+        "g_custom_abis",
+        "g_custom_abi_count",
+        "g_stack_overrides",
+        "g_stack_override_count",
+        "g_shifted_ptrs",
+        "g_shifted_ptr_count"
+      ]
+    },
+    "cpp/src/recovery/func_chunk_cfg.cpp": {
+      "count": 2,
+      "names": [
+        "g_func_chunks",
+        "g_func_chunk_count"
+      ]
+    },
+    "cpp/src/recovery/manual_segment_map.cpp": {
+      "count": 3,
+      "names": [
+        "g_manual_segs",
+        "g_manual_seg_count",
+        "g_recovery_scratch"
+      ]
+    },
+    "cpp/src/semantics/resident_ir.cpp": {
+      "count": 6,
+      "names": [
+        "g_default_scratch_arena",
+        "g_default_arena",
+        "g_default_store",
+        "g_default_ready",
+        "g_native_scratch_backing",
+        "g_native_backing"
+      ]
+    },
+    "cpp/src/targets/x86_64_decomp.cpp": {
+      "count": 10,
+      "names": [
+        "g_x86_work_storage",
+        "g_x86_emit_storage",
+        "g_x86_work_arena",
+        "g_x86_emit_arena",
+        "g_x86_arenas_init",
+        "g_x86_last_text",
+        "g_x86_last_text_len",
+        "g_x86_last_linemap",
+        "g_x86_last_linemap_count",
+        "g_x86_last_user_ctx_applied"
+      ]
+    },
+    "cpp/src/targets/x86_64_semantic_emit.cpp": {
+      "count": 7,
+      "names": [
+        "g_x86_sem_emit_storage",
+        "g_x86_sem_emit_arena",
+        "g_x86_sem_arena_ready",
+        "g_text_ptr",
+        "g_text_len",
+        "g_lm_ptr",
+        "g_lm_count"
+      ]
+    }
+  }
+}
