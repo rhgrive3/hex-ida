@@ -1327,6 +1327,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
       uint32_t src;
       uint64_t pc;
       bool done;
+      bool use_tmp;
     };
     uint32_t* phi_emitted = hex::arena_alloc_zeroed<uint32_t>(arena, inst_count);
     for (uint32_t pblk = 0u; pblk < input.block_count; ++pblk) {
@@ -1362,7 +1363,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
           if (input.phi_args[k].pred_blk == pblk) {
             const uint32_t sv = follow_copies(input.insts, inst_count, input.phi_args[k].val);
             if (sv != kNoVal && sv < inst_count && sv != i) {
-              copies[ci++] = PendingPhiCopy{i, sv, ins.pc, false};
+              copies[ci++] = PendingPhiCopy{i, sv, ins.pc, false, false};
             }
           }
         }
@@ -1375,14 +1376,16 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
           if (copies[j].done) continue;
           bool dst_used_as_src = false;
           for (uint32_t m = 0u; m < copy_cnt; ++m) {
-            if (!copies[m].done && m != j && copies[m].src == copies[j].dst) {
+            if (!copies[m].done && !copies[m].use_tmp && m != j && copies[m].src == copies[j].dst) {
               dst_used_as_src = true;
               break;
             }
           }
           if (!dst_used_as_src) {
             CExpr* lhs = lctx.make_var_for_inst(copies[j].dst, copies[j].pc, pblk);
-            CExpr* rhs = lctx.build_val_expr(copies[j].src, 0u);
+            CExpr* rhs = copies[j].use_tmp
+                ? builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), copies[j].pc, pblk)
+                : lctx.build_val_expr(copies[j].src, 0u);
             CStmt* st = builder.make_assign(lhs, rhs, CASSIGN_EQ, copies[j].pc, pblk);
             if (st) {
               blk_stmts[pblk][blk_stmt_written[pblk]++] = st;
@@ -1407,7 +1410,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
           if (save_st) blk_stmts[pblk][blk_stmt_written[pblk]++] = save_st;
           // Emit saved_id = copies[cyc].src
           CExpr* cyc_lhs = lctx.make_var_for_inst(saved_id, copies[cyc].pc, pblk);
-          CExpr* cyc_rhs = lctx.build_val_expr(copies[cyc].src, 0u);
+          CExpr* cyc_rhs = copies[cyc].use_tmp
+              ? builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), copies[cyc].pc, pblk)
+              : lctx.build_val_expr(copies[cyc].src, 0u);
           CStmt* cyc_st = builder.make_assign(cyc_lhs, cyc_rhs, CASSIGN_EQ, copies[cyc].pc, pblk);
           if (cyc_st) {
             blk_stmts[pblk][blk_stmt_written[pblk]++] = cyc_st;
@@ -1416,19 +1421,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
           }
           copies[cyc].done = true;
           --remaining;
-          // Any remaining copy reading saved_id now reads __phi_tmp directly.
+          // Rewrite remaining copies that read saved_id to read __phi_tmp instead,
+          // then let the topological loop emit them only after their dst is no longer read.
           for (uint32_t m = 0u; m < copy_cnt; ++m) {
-            if (!copies[m].done && copies[m].src == saved_id) {
-              CExpr* mlhs = lctx.make_var_for_inst(copies[m].dst, copies[m].pc, pblk);
-              CExpr* mrhs = builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), copies[m].pc, pblk);
-              CStmt* mst = builder.make_assign(mlhs, mrhs, CASSIGN_EQ, copies[m].pc, pblk);
-              if (mst) {
-                blk_stmts[pblk][blk_stmt_written[pblk]++] = mst;
-                ++res.phi_copy_count;
-                if (phi_emitted) ++phi_emitted[copies[m].dst];
-              }
-              copies[m].done = true;
-              --remaining;
+            if (!copies[m].done && !copies[m].use_tmp && copies[m].src == saved_id) {
+              copies[m].use_tmp = true;
             }
           }
         }
