@@ -106,10 +106,10 @@
 | P6 | A | PENDING | — | — | — | Starts after P5W; x86_64 の IR 化が無い限り、JS_PARITY ビットと ida_*.cpp を完全削除できない。 |
 | P7 | B | LANDED | `6c62486` | — | v2 state 0x1350, 91 vectors | D8: header `static_assert` for v2 and JS WASM path still on v1. |
 | P8a | C | LANDED | `6c62486` | — | 0 direct `memory.grow(` outside broker | None. |
-| P8b | A/C | PENDING (after P6) | — | — | — | Waiting on P6 and iPadOS Safari real-device memory-grow proof for raising `--max-memory`. |
+| P8b | A/C | LANDED (unwired) | `6ab8cfd` | — | `page_broker` / `engine_ctx` not included by production code; `no-mutable-globals` PASS (136/30) but not in `npm run check` or CI | Limit raising waits on P6 and iPadOS Safari real-device memory-grow proof. |
 | P9a | C | LANDED | `6c62486` | 46998635028 | typecheck ratchet PASS (5987/6138) | None. |
-| P9b | C | PENDING | — | — | — | Not started. |
-| P9c | C | PENDING (after P9b) | — | — | — | Waiting on P9b. |
+| P9b | C | LANDED (tests only) | `6ab8cfd` | — | `hex-engine-wasm.js` still embeds base64; `wasm-loader-init-order.test.mjs` not in any npm script | Loader generation in `build-wasm.mjs` not changed yet. |
+| P9c | C | LANDED (unwired) | `6ab8cfd` | — | `scripts/build-web.mjs` + test exist, not in any npm script | `index.html` still loads unbundled ESM. |
 
 ## 8. Checkpoints (EP-030)
 

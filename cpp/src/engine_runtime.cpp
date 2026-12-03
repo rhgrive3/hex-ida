@@ -126,7 +126,7 @@ HexStatus try_specialized_arm64_passes(
     {&hex::decompiler::passes::try_emit_arm64_ir_pipeline,      1u, HEX_ENGINE_MAX_DECOMP_WORDS},
     {&hex::decompiler::passes::try_emit_arm64_general,          1u,  HEX_ENGINE_MAX_DECOMP_WORDS},
   };
-  // O(1) pre-filter: passes 0..11 all reject word_count > 64; jump straight to general.
+  // O(1) pre-filter: passes 0..11 all reject word_count > 64; start at ir_pipeline (index 12), then general.
   const size_t start_idx = (word_count > 64u) ? 12u : 0u;
   for (size_t i = start_idx; i < sizeof(kPasses) / sizeof(kPasses[0]); ++i) {
     if (word_count < kPasses[i].min_words || word_count > kPasses[i].max_words) {

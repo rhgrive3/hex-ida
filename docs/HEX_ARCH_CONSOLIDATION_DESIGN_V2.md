@@ -1,9 +1,9 @@
 # Hex アーキテクチャ統合 — 詳細設計 v2（コード照合済みの改訂版）
 
 Status: **design**（この文書はコード変更を含まない）
-Base: `main` @ `6c62486`（2026-12-03。この SHA のコードを直接読み、ローカルで実行して確認した）
+Base: `main` @ `6c62486`（2026-12-03。この SHA のコードを直接読み、ローカルで実行して確認した）。P8b / P9b / P9c の行だけ `6ab8cfd` で再確認
 前版: `docs/HEX_ARCH_CONSOLIDATION_IMPLEMENTATION_PROMPT.md`（branch `claude/hex-ida-architecture-design-ev9u1w` @ `f486286`、以下 **v1**）
-対象: v1 の残りの作業（P5 の配線、P6、P8b、P9b、P9c）。完了したフェーズの仕様は v1 のまま有効。この文書と v1 が食い違う場合は、この文書が優先する。
+対象: v1 の残りの作業（P5 の配線、P6、P8b / P9b / P9c の配線）。完了したフェーズの仕様は v1 のまま有効。この文書と v1 が食い違う場合は、この文書が優先する。
 
 ---
 
@@ -31,9 +31,9 @@ Base: `main` @ `6c62486`（2026-12-03。この SHA のコードを直接読み�
 | P6 | 切替・退役 | 未着手 | — | `engine_runtime.cpp:113-128` に 14 段が残る |
 | P7 | エミュ FP/SIMD | `HexArm64EmuStateV2`（0x1350）、`*_v2` export、`arm64_softfloat`、ベクタ 91、WASM/JS 一致テスト | v2 の `static_assert` がヘッダに無い（テストだけ: `test_mini_arm64_emu_native.cpp:26`）。JS の WASM 経路は v1 状態サイズのまま（`mini-arm64-emu.js:2795`） | `hex_deobf.hpp:185,250` |
 | P8a | JS Page Broker | `js/core/wasm-page-broker.js`、lint `wasm-memory-access.mjs`。broker 以外の `memory.grow(` は 0 | — | `npm run check` に接続済み |
-| P8b | C++ 衛生・上限緩和 | 未着手 | `no-mutable-globals` ラチェットが無い | — |
+| P8b | C++ 衛生・上限緩和 | （main `6ab8cfd`）`cpp/src/core/page_broker.{hpp,cpp}`、`engine_ctx.hpp`、`tools/validation/no-mutable-globals.mjs` + baseline（136 個 / 30 ファイル、PASS）、`test_page_broker_native.cpp` | `page_broker.hpp` / `engine_ctx.hpp` を include する本番コードが 0（`--gc-sections` で消える）。ラチェットは `package.json` にも CI にも入っていない。上限緩和（8192 語、64 MiB、hexsig）は未着手 | `grep -rln page_broker.hpp cpp/src` |
 | P9a | 型検査ラチェット | `tsconfig.check.json`、`typecheck-ratchet.mjs`（CI で 5987/6138） | — | CI job 143885091513 のログ |
-| P9b/P9c | wasm ローダ / ESM バンドル | 未着手 | `js/core/hex-engine-wasm.js` は 3,945,062 B（base64 埋め込み）。`getHexEngineExports` の import 元は 33 ファイル | — |
+| P9b/P9c | wasm ローダ / ESM バンドル | （main `6ab8cfd`）`scripts/build-web.mjs`、`tests/build-web-bundle.test.mjs`、`tests/wasm-loader-init-order.test.mjs` | `js/core/hex-engine-wasm.js` はまだ base64 埋め込み（3,945,062 B）。新しい 2 つのテストと `build-web.mjs` はどの npm script にも CI にも入っていない。`getHexEngineExports` の import 元は 33 ファイル | `grep build-web package.json` = 0 |
 
 **生成物の今の数値**（Node で計測）: `wasm/hex_engine.wasm` raw 2,951,806 B / gzip-9 1,012,759 B / 299 exports（1 memory + 298 関数）/ 0 imports / 初期 189 ページ・最大 1024 ページ。`docs/HEX_MASTER_ARCHITECTURE.md:46`（293 exports、2,787,988 B）と `PROGRESS.md`（232 exports、1.28 MiB）は古い。
 
