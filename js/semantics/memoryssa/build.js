@@ -598,89 +598,149 @@ function stackDerivedValueIds(irFunction) {
   const allowX8FramePointer = functionAllowsNumberedFramePointer(irFunction);
   const valuesById = new Map((irFunction.values ?? []).map((value) => [String(value.id), value]));
   const nodesById = new Map((irFunction.nodes ?? []).map((node) => [String(node.id), node]));
-  const stateWritesByVarKey = new Map();
-  const stateWritesByRegisterId = new Map();
+
+  // Monotone least-fixed-point propagation in O(V + E) time:
+  // Avoids exponential re-traversal of cyclic state-read/state-write/phi graphs
+  // while remaining exact on cycles (no stale false memoization).
+  const derived = new Set();
+  const queue = [];
+  const markDerived = (key) => {
+    if (!key || derived.has(key)) return;
+    derived.add(key);
+    queue.push(key);
+  };
+
+  // Reverse dependency graph: sourceKey -> Array<targetKey>.
+  // Real value IDs use `v:${id}`; virtual hubs for state-write groups use
+  // `k:${varKey}` and `r:${regId}` so M reads x W writes stays O(M + W).
+  const dependents = new Map();
+  const addEdge = (fromKey, toKey) => {
+    if (!fromKey || !toKey || fromKey === toKey) return;
+    let list = dependents.get(fromKey);
+    if (!list) { list = []; dependents.set(fromKey, list); }
+    list.push(toKey);
+  };
+
   for (const node of irFunction.nodes ?? []) {
-    if (node?.kind !== 'state-write') continue;
+    if (node?.kind !== 'state-write' || !Array.isArray(node.inputs)) continue;
     const varKey = node.variable?.key;
-    if (varKey != null) {
-      let list = stateWritesByVarKey.get(varKey);
-      if (!list) { list = []; stateWritesByVarKey.set(varKey, list); }
-      list.push(node);
-    }
     const regId = String(node.variable?.physicalIdentity?.registerId ?? '').toLowerCase();
-    if (regId) {
-      let list = stateWritesByRegisterId.get(regId);
-      if (!list) { list = []; stateWritesByRegisterId.set(regId, list); }
-      list.push(node);
+    for (const input of node.inputs) {
+      const inId = String(input ?? '');
+      if (!inId) continue;
+      if (varKey != null) addEdge(`v:${inId}`, `k:${String(varKey)}`);
+      if (regId) addEdge(`v:${inId}`, `r:${regId}`);
     }
   }
+
   const stackStores = [];
+  const storeWaiters = new Map();
+  const registerStoreWaiter = (valId, storeIdx) => {
+    const key = `v:${valId}`;
+    let list = storeWaiters.get(key);
+    if (!list) { list = []; storeWaiters.set(key, list); }
+    list.push(storeIdx);
+  };
+  const recordStore = (addressValueId, storedValueId) => {
+    const addrStr = addressValueId == null ? '' : String(addressValueId);
+    const storedStr = storedValueId == null ? '' : String(storedValueId);
+    if (!addrStr || !storedStr) return;
+    const idx = stackStores.length;
+    stackStores.push({ addrKey: `v:${addrStr}`, storedKey: `v:${storedStr}` });
+    registerStoreWaiter(addrStr, idx);
+    registerStoreWaiter(storedStr, idx);
+  };
   for (const node of irFunction.nodes ?? []) {
     if (node?.kind === 'store') {
-      stackStores.push({
-        addressValueId: memoryAddressExpr(node.memory)?.valueId ?? node.inputs?.[0],
-        storedValueId: node.inputs?.[1],
-      });
+      recordStore(memoryAddressExpr(node.memory)?.valueId ?? node.inputs?.[0], node.inputs?.[1]);
     } else if (node?.intrinsic?.memoryWrite?.accesses) {
       for (const access of node.intrinsic.memoryWrite.accesses) {
-        stackStores.push({
-          addressValueId: access.addressExpr?.valueId,
-          storedValueId: access.valueId ?? null,
-        });
+        recordStore(access.addressExpr?.valueId, access.valueId ?? null);
       }
     }
   }
-  const memo = new Map();
-  const active = new Set();
-  const derives = (valueId, cycleState = null) => {
-    const id = String(valueId ?? '');
-    if (!id) return false;
-    if (memo.has(id)) return memo.get(id);
-    if (active.has(id)) {
-      if (cycleState) cycleState.sawCycle = true;
-      return false;
-    }
-    active.add(id);
-    const localState = { sawCycle: false };
-    const value = valuesById.get(id);
+
+  const loadNodes = [];
+  const loadsByAddr = new Map();
+
+  for (const [id, value] of valuesById) {
+    const targetKey = `v:${id}`;
     const machineValue = value?.metadata?.machineValue;
-    let result = expressionContainsStackRegister(machineValue, new Set(), allowX8FramePointer);
-    result = result || expressionContainsStackRegister(value?.metadata?.machineAddressExpression, new Set(), allowX8FramePointer);
+    let isBase = expressionContainsStackRegister(machineValue, new Set(), allowX8FramePointer);
+    isBase = isBase || expressionContainsStackRegister(value?.metadata?.machineAddressExpression, new Set(), allowX8FramePointer);
     const definition = value?.definitionNodeId == null
       ? null : nodesById.get(String(value.definitionNodeId));
-    if (!result && definition?.variable?.physicalIdentity) {
+    if (!isBase && definition?.variable?.physicalIdentity) {
       const registerId = String(definition.variable.physicalIdentity.registerId ?? '').toLowerCase();
-      result = isStackPointerOrFrameRegisterId(registerId, allowX8FramePointer);
+      isBase = isStackPointerOrFrameRegisterId(registerId, allowX8FramePointer);
     }
-    if (!result && definition?.kind === 'state-read') {
+    if (isBase) {
+      markDerived(targetKey);
+      continue;
+    }
+    if (definition?.kind === 'state-read') {
       const varKey = definition.variable?.key;
       const regId = String(definition.variable?.physicalIdentity?.registerId ?? '').toLowerCase();
-      const writes = [
-        ...(varKey != null ? (stateWritesByVarKey.get(varKey) ?? []) : []),
-        ...(regId ? (stateWritesByRegisterId.get(regId) ?? []) : []),
-      ];
-      result = writes.some((sw) => Array.isArray(sw.inputs) && sw.inputs.some((input) => derives(input, localState)));
+      if (varKey != null) addEdge(`k:${String(varKey)}`, targetKey);
+      if (regId) addEdge(`r:${regId}`, targetKey);
     }
-    if (!result && definition?.kind === 'load') {
+    if (definition?.kind === 'load') {
       const loadAddrId = memoryAddressExpr(definition.memory)?.valueId ?? definition.inputs?.[0];
-      if (loadAddrId != null && derives(loadAddrId, localState)) {
-        result = stackStores.some((st) => st.storedValueId != null
-          && derives(st.storedValueId, localState)
-          && st.addressValueId != null
-          && derives(st.addressValueId, localState));
+      const addrStr = loadAddrId == null ? '' : String(loadAddrId);
+      if (addrStr) {
+        const addrKey = `v:${addrStr}`;
+        loadNodes.push({ targetKey, addrKey });
+        let list = loadsByAddr.get(addrKey);
+        if (!list) { list = []; loadsByAddr.set(addrKey, list); }
+        list.push(targetKey);
       }
     }
-    if (!result && Array.isArray(definition?.inputs)) {
-      result = definition.inputs.some((input) => derives(input, localState));
+    if (Array.isArray(definition?.inputs)) {
+      for (const input of definition.inputs) {
+        const inId = String(input ?? '');
+        if (inId) addEdge(`v:${inId}`, targetKey);
+      }
     }
-    active.delete(id);
-    if (result || !localState.sawCycle) {
-      memo.set(id, result);
-    } else if (cycleState) {
-      cycleState.sawCycle = true;
+  }
+
+  let hasStackStore = false;
+  for (let head = 0; head < queue.length; head += 1) {
+    const cur = queue[head];
+    const nextList = dependents.get(cur);
+    if (nextList) {
+      for (let i = 0; i < nextList.length; i += 1) {
+        markDerived(nextList[i]);
+      }
     }
-    return result;
+    if (!hasStackStore) {
+      const waitingStores = storeWaiters.get(cur);
+      if (waitingStores) {
+        for (let i = 0; i < waitingStores.length; i += 1) {
+          const st = stackStores[waitingStores[i]];
+          if (derived.has(st.addrKey) && derived.has(st.storedKey)) {
+            hasStackStore = true;
+            for (let j = 0; j < loadNodes.length; j += 1) {
+              if (derived.has(loadNodes[j].addrKey)) {
+                markDerived(loadNodes[j].targetKey);
+              }
+            }
+            break;
+          }
+        }
+      }
+    } else {
+      const waitingLoads = loadsByAddr.get(cur);
+      if (waitingLoads) {
+        for (let i = 0; i < waitingLoads.length; i += 1) {
+          markDerived(waitingLoads[i]);
+        }
+      }
+    }
+  }
+
+  const derives = (valueId) => {
+    const id = String(valueId ?? '');
+    return id ? derived.has(`v:${id}`) : false;
   };
   return {
     derives,
