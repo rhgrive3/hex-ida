@@ -165,7 +165,7 @@ export class AgentJobManager {
         const externalControlStatus = (job.status === 'paused' || job.status === 'cancelled') ? job.status : null;
         const signalReason = String(options.signal?.reason?.code || options.signal?.reason || '').toLowerCase();
         const isPause = externalControlStatus === 'paused' || signalReason === 'pause' || signalReason === 'paused' || error?.code === 'paused';
-        const isCancel = externalControlStatus === 'cancelled' || signalReason === 'cancel' || signalReason === 'cancelled' || error?.code === 'cancelled';
+        const isCancel = externalControlStatus === 'cancelled';
         const isAborted = Boolean(options.signal?.aborted || turnOptions?.signal?.aborted || error?.name === 'AbortError' || error?.code === 'aborted');
         job.status = hardLimit(job)
           ? 'hard-limit'

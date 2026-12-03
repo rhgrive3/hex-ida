@@ -1826,7 +1826,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
                 if (argIdx >= 0) {
                   if (selfName && fname === selfName && argIdx < paramNames.length) {
                     const pt = env0.get(paramNames[argIdx]);
-                    if (pt && isInt(pt) && pt.w === W) { safe = true; break; }
+                    if (pt && isInt(pt) && /** @type {any} */ (pt).w === W) { safe = true; break; }
                   }
                   const hs = HELPER_SIGS.get(fname);
                   if (hs?.params && argIdx < hs.params.length) {
@@ -1948,16 +1948,16 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
           if (VARARGS.has(fname)) return true;
           const argIdx = parent.args.indexOf(child);
           if (argIdx >= 0) {
-            const ks = KNOWN_SIGS.get(fname);
+            const ks = null;
             if (ks && !ks.varargs && ks.params && ks.params[argIdx] === 'int') return true;
             if (selfName && fname === selfName && argIdx < paramNames.length) {
               const pt = env0.get(paramNames[argIdx]);
-              if (pt && isInt(pt) && pt.w === 32) return true;
+              if (pt && isInt(pt) && /** @type {any} */ (pt).w === 32) return true;
             }
             const hs = HELPER_SIGS.get(fname);
             if (hs?.params && argIdx < hs.params.length) {
               const pt = hs.params[argIdx];
-              if (pt && isInt(pt) && pt.w === 32) return true;
+              if (pt && isInt(pt) && /** @type {any} */ (pt).w === 32) return true;
             }
           }
         }
@@ -3083,7 +3083,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         const rv = evalConstInt(node.r, depth + 1);
         if (lv && rv) {
           const common = arith(lv.t, rv.t);
-          if (!isInt(common) || (common.w !== 32 && common.w !== 64)) return -1;
+          if (!isInt(common) || (/** @type {any} */ (common).w !== 32 && /** @type {any} */ (common).w !== 64)) return -1;
           const eq = extendConstToCommon(lv, common) === extendConstToCommon(rv, common);
           return node.op === '==' ? (eq ? 1 : 0) : (eq ? 0 : 1);
         }

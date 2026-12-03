@@ -877,8 +877,8 @@ function extractCallGraphFromProgram(program, symbols) {
  * available (`codeBytes`, `dataBytes`, `textConstBytes`, `dataSections`,
  * `program`/`symbols`, or explicit `callgraph`).
  *
- * @param {object} [opts]
- * @returns {object}
+ * @param {any} [opts]
+ * @returns {any}
  */
 export function runWasmStructuralAnalysis(opts = {}) {
   const o = opts || {};

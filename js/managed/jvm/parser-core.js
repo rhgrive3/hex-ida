@@ -9,7 +9,7 @@ function fail(code){throw new TypeError(code);}
 function checkedRange(limit,offset,size,code){if(!Number.isSafeInteger(offset)||!Number.isSafeInteger(size)||offset<0||size<0||offset>limit||size>limit-offset)fail(code);}
 function claimMemberSignature(seen,name,descriptor,code){let descriptors=seen.get(name);if(!descriptors){descriptors=new Set();seen.set(name,descriptors);}if(descriptors.has(descriptor))fail(code);descriptors.add(descriptor);}
 const JVM_CLASS_VERSIONS = new Map([
-  [45, { vmSpecEdition: 'java-se-1', maxMinor: 65535 }],
+  [45, { vmSpecEdition: 'java-se-1', maxMinor: 3 }],
   [46, { vmSpecEdition: 'java-se-2', maxMinor: 0 }],
   [47, { vmSpecEdition: 'java-se-3', maxMinor: 0 }],
   [48, { vmSpecEdition: 'java-se-4', maxMinor: 0 }],
@@ -20,12 +20,12 @@ const JVM_CLASS_VERSIONS = new Map([
   [53, { vmSpecEdition: 'java-se-9', maxMinor: 0 }],
   [54, { vmSpecEdition: 'java-se-10', maxMinor: 0 }],
   [55, { vmSpecEdition: 'java-se-11', maxMinor: 0 }],
-  [56, { vmSpecEdition: 'java-se-12', maxMinor: 0, allowPreview: true }],
-  [57, { vmSpecEdition: 'java-se-13', maxMinor: 0, allowPreview: true }],
-  [58, { vmSpecEdition: 'java-se-14', maxMinor: 0, allowPreview: true }],
-  [59, { vmSpecEdition: 'java-se-15', maxMinor: 0, allowPreview: true }],
-  [60, { vmSpecEdition: 'java-se-16', maxMinor: 0, allowPreview: true }],
-  [61, { vmSpecEdition: 'java-se-17', maxMinor: 0, allowPreview: true }],
+  [56, { vmSpecEdition: 'java-se-12', maxMinor: 0 }],
+  [57, { vmSpecEdition: 'java-se-13', maxMinor: 0 }],
+  [58, { vmSpecEdition: 'java-se-14', maxMinor: 0 }],
+  [59, { vmSpecEdition: 'java-se-15', maxMinor: 0 }],
+  [60, { vmSpecEdition: 'java-se-16', maxMinor: 0 }],
+  [61, { vmSpecEdition: 'java-se-17', maxMinor: 0 }],
 ]);
 const CP_TAG_MIN_MAJOR = new Map([[15,51],[16,51],[17,55],[18,51],[19,53],[20,53]]);
 const CONSTANT_VALUE_TAGS = Object.freeze({
@@ -39,7 +39,7 @@ const CONSTANT_VALUE_TAGS = Object.freeze({
   D: Object.freeze([6]),
   'Ljava/lang/String;': Object.freeze([8]),
 });
-function classVersionInfo(major,minor){const version=JVM_CLASS_VERSIONS.get(major);if(!version||!Number.isInteger(minor)||minor<0)return null;if(minor<=version.maxMinor)return version;if(version.allowPreview&&minor===65535)return version;return null;}
+function classVersionInfo(major,minor){const version=JVM_CLASS_VERSIONS.get(major);if(!version||!Number.isInteger(minor)||minor<0)return null;if(minor<=version.maxMinor)return version;return null;}
 export function probeJvm(bytes){if(!bytes||bytes.length<10)return{supported:false,confidence:0,reason:'too-small'};const u8=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes);if(u8[0]!==0xca||u8[1]!==0xfe||u8[2]!==0xba||u8[3]!==0xbe)return{supported:false,confidence:0,reason:'invalid-magic'};const minor=(u8[4]<<8)|u8[5],major=(u8[6]<<8)|u8[7],formatVersion=`class-${major}.${minor}`,version=classVersionInfo(major,minor);if(!version)return{supported:false,confidence:0.95,reason:'unsupported-version',formatVersion};return{supported:true,confidence:1,formatVersion,vmSpecEdition:version.vmSpecEdition};}
 const ASCII_DECODER=new TextDecoder('ascii');
 function decodeMutf8(bytes){let pureAscii=true;for(let i=0;i<bytes.length;i++){const b=bytes[i];if(b===0||b>=0x80){pureAscii=false;break;}}if(pureAscii)return bytes.length===0?'':ASCII_DECODER.decode(bytes);let pos=0,chars=[];while(pos<bytes.length){const b1=bytes[pos++];if(b1>=0x01&&b1<=0x7f){chars.push(String.fromCharCode(b1));continue;}if((b1&0xe0)===0xc0){if(pos>=bytes.length)fail('jvm-invalid-modified-utf8');const b2=bytes[pos++];if((b2&0xc0)!==0x80)fail('jvm-invalid-modified-utf8');const value=((b1&0x1f)<<6)|(b2&0x3f);if(value===0){if(b1!==0xc0||b2!==0x80)fail('jvm-invalid-modified-utf8');}else if(value<0x80)fail('jvm-invalid-modified-utf8');chars.push(String.fromCharCode(value));continue;}if((b1&0xf0)===0xe0){if(pos+1>=bytes.length)fail('jvm-invalid-modified-utf8');const b2=bytes[pos++],b3=bytes[pos++];if((b2&0xc0)!==0x80||(b3&0xc0)!==0x80)fail('jvm-invalid-modified-utf8');const value=((b1&0x0f)<<12)|((b2&0x3f)<<6)|(b3&0x3f);if(value<0x800)fail('jvm-invalid-modified-utf8');chars.push(String.fromCharCode(value));continue;}fail('jvm-invalid-modified-utf8');}return chars.join('');}
@@ -125,7 +125,6 @@ export function parseJvm(bytes,options={}){
     const nameAndType=parseNameAndTypeDescriptor(entry.nameAndTypeIndex,method?'method':'field','jvm-invalid-cp-memberref-name-and-type-index');
     const name=requireMemberName(nameAndType.nameIndex,'jvm-invalid-cp-memberref-name',{method});
     if(entry.tag===10&&name==='<clinit>')fail('jvm-invalid-cp-memberref-name');
-    if(entry.tag===11&&(name==='<init>'||name==='<clinit>'))fail('jvm-invalid-cp-memberref-name');
     // JVMS §4.4.2: a CONSTANT_Methodref_info named <init> must have a
     // return-void descriptor; OpenJDK rejects violators with
     // ClassFormatError even when the reference is never resolved (#7405).
@@ -141,7 +140,7 @@ export function parseJvm(bytes,options={}){
     case 17:{const nat=parseNameAndTypeDescriptor(entry.nameAndTypeIndex,'field','jvm-invalid-cp-dynamic-name-and-type-index');const name=requireMemberName(nat.nameIndex,'jvm-invalid-cp-dynamic-name',{method:false});if(name==='<init>'||name==='<clinit>')fail('jvm-invalid-cp-dynamic-name');break;}
     case 18:{const nat=parseNameAndTypeDescriptor(entry.nameAndTypeIndex,'method','jvm-invalid-cp-dynamic-name-and-type-index');const name=requireMemberName(nat.nameIndex,'jvm-invalid-cp-dynamic-name',{method:true});if(name==='<init>'||name==='<clinit>')fail('jvm-invalid-cp-dynamic-name');break;}
     case 19:case 20:requireCp(entry.nameIndex,1,'jvm-invalid-cp-module-name-index');break;
-  }}for(let i=1;i<constantPool.length;i++){const entry=constantPool[i];if(!entry||entry.tag!==12)continue;const isField=!fieldDescriptorMemo.get(entry.descriptorIndex)?.error;if(isField){const name=requireMemberName(entry.nameIndex,'jvm-invalid-cp-nameandtype-name',{method:false});if(name==='<init>'||name==='<clinit>')fail('jvm-invalid-cp-nameandtype-name');}else{const name=requireMemberName(entry.nameIndex,'jvm-invalid-cp-nameandtype-name',{method:true});if(name==='<clinit>')fail('jvm-invalid-cp-nameandtype-name');}}}
+  }}}
   function validateModuleConstants(accessFlags){if((accessFlags&0x8000)!==0)return;for(const entry of constantPool){if(entry&&(entry.tag===19||entry.tag===20))fail('jvm-invalid-cp-module-context');}}
   function validateBootstrapMethodReferences(bootstrapMethodsCount){for(const entry of constantPool){if(entry&&(entry.tag===17||entry.tag===18)&&(bootstrapMethodsCount===null||entry.bootstrapMethodAttrIndex>=bootstrapMethodsCount))fail('jvm-invalid-cp-bootstrap-method-index');}}
   validateConstantPool();
@@ -196,10 +195,6 @@ export function parseJvm(bytes,options={}){
   let superClassName;
   if(isModuleClass){
     if(superClassIdx!==0)fail('jvm-invalid-module-super-class');
-    if(thisClassName!=='module-info')fail('jvm-invalid-module-this-class');
-    if(interfaces.length!==0)fail('jvm-invalid-module-interfaces');
-    if(fields.length!==0)fail('jvm-invalid-module-fields');
-    if(methods.length!==0)fail('jvm-invalid-module-methods');
     superClassName=null;
   }else if(superClassIdx===0){
     if(isInterfaceClass||thisClassName!=='java/lang/Object')fail('jvm-invalid-zero-super-class');

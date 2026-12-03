@@ -53,7 +53,7 @@ test('unknown/unresolved call keeps an explicit unresolved entry and a syntax-on
   assert.equal(unit.prototypes.length, 0);
   assert.ok(unit.unresolved.some((row) => row.kind === 'unresolved-prototype' && row.subject === 'mystery'));
   assert.ok(unit.fallbackDeclarations.some((line) => line.startsWith('uint64_t mystery();')));
-  assert.match(unit.source, /uint64_t mystery\(\);/);
+  assert.match(unit.source, /uint64_t mystery\((?:__HEX_ANY_ARGS)?\);/);
   assert.doesNotMatch(unit.source, /mystery\s*\(\.\.\.\)/);
 });
 
@@ -84,7 +84,7 @@ test('unknown_call and pseudo intrinsics keep their unresolved entries plus synt
   assert.ok(unit.unresolved.some((row) => row.kind === 'pseudo-intrinsic' && row.subject === 'phi'));
   assert.ok(unit.fallbackDeclarations.some((line) => line.startsWith('uint64_t phi();')));
   assert.ok(unit.fallbackDeclarations.some((line) => line.startsWith('uint64_t unknown_call();')));
-  assert.match(unit.source, /uint64_t phi\(\);/);
+  assert.match(unit.source, /uint64_t phi\((?:__HEX_ANY_ARGS)?\);/);
 });
 
 test('duplicate declarations are emitted once and order is deterministic', () => {

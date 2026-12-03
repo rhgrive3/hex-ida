@@ -11,6 +11,12 @@ const adapter = {
     writeRegister: true,
     modules: false,
   },
+  async connect() {
+    this.connected = true;
+  },
+  async disconnect() {
+    this.connected = false;
+  },
   async writeRegister(register, value, threadId) {
     writes.push({ register, value, threadId });
     return { ok: true, threadId };
@@ -22,8 +28,6 @@ const session = await provider.openSession({
   binaryId: 'binary-4642',
   processKey: 'process-4642',
   sessionNonce: 'nonce-4642',
-}, {
-  connect: false,
 });
 
 const first = await session.facets.debugger.writeRegister('x0', 1n, {

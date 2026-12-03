@@ -378,7 +378,7 @@ function clock() {
  * result that is simply absent is indistinguishable from a Phase 8 that never
  * ran, and "unknown stays explicit" is a non-negotiable principle.
  */
-function withheldLedgerBase(status, reason, diagnostics, registryDigest, analysisVersions = null, rewriteCoverage = null, source = null) {
+function withheldLedgerBase(status, reason, diagnostics, registryDigest, analysisVersions = null, rewriteCoverage = null, source = null, enabledStages = null) {
   const ledger = {
     contractVersion: PHASE8_CONTRACT_VERSION,
     registryDigest,
@@ -386,6 +386,7 @@ function withheldLedgerBase(status, reason, diagnostics, registryDigest, analysi
     published: false,
     completeness: 'unknown',
     degraded: true,
+    enabledStages: Object.freeze(enabledStages == null ? [...PASS_STAGES] : [...enabledStages]),
     passes: Object.freeze([]),
     transformCount: 0,
     rewriteCoverage,
@@ -434,7 +435,7 @@ export function runPhase8Vertical(context = {}, budget = {}) {
   const passes = phase8Passes({ stages: enabledStages, proofRewritePlan, regionErasurePlan });
   const withheldLedger = (status, reason, diagnostics, digest, versions = null) =>
     withheldLedgerBase(status,reason,diagnostics,digest,versions,
-      rewriteCoverage(rewriteRegistry(),passes,[],false,reason), source);
+      rewriteCoverage(rewriteRegistry(),passes,[],false,reason), source, enabledStages);
   // The digest covers the passes and refinement providers that actually ran.
   // Disabled/custom provider sets therefore cannot reuse a provider artifact
   // produced under a different refinement registry. Provider-free stage sets

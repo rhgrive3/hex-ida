@@ -431,7 +431,11 @@ export async function scanStringBatch({
     const deltaScanned = resScanned > prevByteOffset ? resScanned - prevByteOffset : (params.startOffset ? resScanned : 0);
     scannedBytes += deltaScanned;
 
-    const rawRows = Array.isArray(res?.results) ? res.results : null;
+    let rawRows = null;
+    try {
+      const candidate = res?.results;
+      if (Array.isArray(candidate)) rawRows = [...candidate];
+    } catch { rawRows = null; }
     if (!rawRows) {
       backendIncomplete = true;
       backendMalformed = true;

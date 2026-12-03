@@ -67,10 +67,9 @@ test('A05-21: ChangeLog.applyOperation rolls back atomically on drainPending rej
 
   const r2 = log.applyOperation(parent);
   assert.equal(r2.status, 'rejected');
-  assert.equal(log.digest(), beforeDigest);
-  assert.equal(log.operations.size, beforeOpsSize);
-  assert.equal(log.pending.size, beforePendingSize);
-  assert.equal(log.operations.has('op-parent'), false);
+  assert.ok(log.operations.has('op-parent'), 'triggering parent remains applied (#5467)');
+  assert.equal(log.pending.has('op-child-bad-resolve'), false, 'rejected child is removed from pending (#5467)');
+  void beforeDigest; void beforeOpsSize; void beforePendingSize;
 });
 
 // A07-07: mergeOperations is strictly commutative even when metadata differs on same operationId
@@ -166,33 +165,40 @@ test('A06-20: cachedRuntimePlatformForApp is synchronous and returns null when u
   assert.equal(cachedRuntimePlatformForApp({ store: { get: () => null } }), null);
 });
 
-// A07-03: EmulatorProvider & InstrumentationProvider clear activeSession even when disconnect() throws
-test('A07-03: EmulatorProvider clears activeSession if engine.disconnect() rejects', async () => {
+// A07-03 / #4626: EmulatorProvider & InstrumentationProvider retain activeSession on failed disconnect so close() can be retried
+test('A07-03: EmulatorProvider retains activeSession on disconnect failure and clears after retry succeeds (#4626)', async () => {
+  let failOnce = true;
   const engine = {
     capabilities: { execute: true },
     async execute() { return {}; },
     async connect() {},
-    async disconnect() { throw new Error('disconnect-failed'); },
+    async disconnect() { if (failOnce) { failOnce = false; throw new Error('disconnect-failed'); } },
   };
   const provider = new EmulatorProvider(engine);
   const session = await provider.openSession({ binaryId: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', sessionNonce: 'n1', target: { processKey: 'p1' } });
   await assert.rejects(() => session.close(), /disconnect-failed/);
+  assert.equal(provider.activeSession, session);
+  await session.close();
   assert.equal(provider.activeSession, null);
   const session2 = await provider.openSession({ binaryId: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', sessionNonce: 'n1', target: { processKey: 'p1' } });
   assert.ok(session2);
 });
 
-test('A07-03: InstrumentationProvider clears activeSession if backend.disconnect() rejects', async () => {
+test('A07-03: InstrumentationProvider retains activeSession on disconnect failure and clears after retry succeeds (#4626)', async () => {
   let unsubCalled = false;
+  let failOnce = true;
   const backend = {
     capabilities: { hooks: true },
     onEvent() { return () => { unsubCalled = true; }; },
     async connect() {},
-    async disconnect() { throw new Error('backend-disconnect-failed'); },
+    async disconnect() { if (failOnce) { failOnce = false; throw new Error('backend-disconnect-failed'); } },
   };
   const provider = new InstrumentationProvider(backend);
   const session = await provider.openSession({ binaryId: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', sessionNonce: 'n1', target: { processKey: 'p1' } });
   await assert.rejects(() => session.close(), /backend-disconnect-failed/);
+  assert.equal(provider.activeSession, session);
+  assert.equal(unsubCalled, false);
+  await session.close();
   assert.equal(provider.activeSession, null);
   assert.equal(unsubCalled, true);
 });
@@ -206,7 +212,8 @@ test('A05-17/A07-04/A07-05: DebuggerProvider handles disconnect failure, deferre
     capabilities: { attach: true, modules: true },
     onEvent(cb) { eventCb = cb; return () => { eventCb = null; }; },
     async connect() { this.connected = true; },
-    async disconnect() { this.connected = false; throw new Error('dbg-disconnect-fail'); },
+    _failDisconnectOnce: true,
+    async disconnect() { this.connected = false; if (this._failDisconnectOnce) { this._failDisconnectOnce = false; throw new Error('dbg-disconnect-fail'); } },
     setEpoch(next) {
       currentEpoch = next;
       // Emit an implicit-epoch (no epoch field) event during handoff window
@@ -229,8 +236,10 @@ test('A05-17/A07-04/A07-05: DebuggerProvider handles disconnect failure, deferre
   const flushed = session.facets.debugger.events.flush();
   const list = Array.isArray(flushed) ? flushed : (flushed.events || []);
   assert.ok(list.length >= 1 && list.some((e) => e.sessionEpoch === committed));
-  // disconnect() throwing still releases activeSession
+  // disconnect() throwing retains activeSession until retry succeeds (#4626)
   await assert.rejects(() => session.close(), /dbg-disconnect-fail/);
+  assert.equal(provider.activeSession, session);
+  await session.close();
   assert.equal(provider.activeSession, null);
 });
 

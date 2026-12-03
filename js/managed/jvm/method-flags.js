@@ -93,10 +93,6 @@ export function validateJvmMethodFlags(flags, {
       if ((flags & (ACC_PUBLIC | ACC_ABSTRACT)) !== (ACC_PUBLIC | ACC_ABSTRACT)) {
         errors.push('jvm-interface-method-version-flags');
       }
-    } else if (major === 52) {
-      if ((flags & ACC_PUBLIC) === 0 || (flags & ACC_PRIVATE) !== 0) {
-        errors.push('jvm-interface-method-version-flags');
-      }
     } else {
       const visibility = flags & (ACC_PUBLIC | ACC_PRIVATE);
       if (visibility !== ACC_PUBLIC && visibility !== ACC_PRIVATE) {
