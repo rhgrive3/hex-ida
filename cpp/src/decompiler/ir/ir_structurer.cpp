@@ -191,9 +191,20 @@ class CfgStructurer {
     max_emitted_stmts_ = (stmt_cap_raw > 65536u) ? 65536u : static_cast<uint32_t>(stmt_cap_raw);
     emitted_stmts_ = 0u;
 
-    // Attempt region-based structuring with work-step & recursion-depth budgets.
+    // Direct arena byte budget covering ALL newly created AST nodes (if/while/for/switch/
+    // block/negate_cond) and Vec reallocations during region structuring.
+    const uint64_t byte_cap_raw = static_cast<uint64_t>(n_) * 4096ULL;
+    const size_t byte_cap_min = 512u * 1024u;
+    const size_t byte_cap_max = 4u * 1024u * 1024u;
+    max_region_bytes_ = (byte_cap_raw < byte_cap_min)
+                            ? byte_cap_min
+                            : ((byte_cap_raw > byte_cap_max) ? byte_cap_max
+                                                             : static_cast<size_t>(byte_cap_raw));
+
+    // Attempt region-based structuring with work-step, recursion-depth, and arena-byte budgets.
     // Reclaim any aborted AST allocations before falling back to linear goto emission.
     const size_t region_mark = arena_->used();
+    region_mark_ = region_mark;
     hex::Vec<CStmt*> root_stmts(arena_);
     if (!structure_region(static_cast<int32_t>(cfg_.entry_block), -1, -1, -1, -1, 0u, root_stmts)) {
       if (abort_reason_ != STRUCT_DEGRADE_NONE) {
@@ -233,9 +244,21 @@ class CfgStructurer {
   }
 
  private:
+  bool check_region_memory_budget() {
+    if (max_region_bytes_ > 0u && arena_->used() >= region_mark_ &&
+        (arena_->used() - region_mark_) > max_region_bytes_) {
+      abort_reason_ = STRUCT_DEGRADE_WORK_BUDGET;
+      return false;
+    }
+    return true;
+  }
+
   bool charge_work() {
     if (work_steps_ >= opts_.max_work_steps) {
       abort_reason_ = STRUCT_DEGRADE_WORK_BUDGET;
+      return false;
+    }
+    if (!check_region_memory_budget()) {
       return false;
     }
     ++work_steps_;
@@ -700,7 +723,7 @@ class CfgStructurer {
   bool emit_block_stmts(const StructurerBlock& blk, hex::Vec<CStmt*>& out) {
     for (uint32_t i = 0u; i < blk.stmt_count; ++i) {
       if (blk.stmts && blk.stmts[i]) {
-        if (emitted_stmts_ >= max_emitted_stmts_) {
+        if (emitted_stmts_ >= max_emitted_stmts_ || !check_region_memory_budget()) {
           abort_reason_ = STRUCT_DEGRADE_WORK_BUDGET;
           return false;
         }
@@ -1189,6 +1212,7 @@ class CfgStructurer {
   StructurerResult emit_goto_fallback(StructurerDegradeReason reason) {
     emitted_stmts_ = 0u;
     max_emitted_stmts_ = UINT32_MAX;
+    max_region_bytes_ = 0u;
     StructurerResult res{};
     res.degraded_to_goto = true;
     res.degrade_reason = reason;
@@ -1390,6 +1414,8 @@ class CfgStructurer {
   uint32_t work_steps_ = 0u;
   uint32_t emitted_stmts_ = 0u;
   uint32_t max_emitted_stmts_ = 65536u;
+  size_t region_mark_ = 0u;
+  size_t max_region_bytes_ = 0u;
   uint32_t max_depth_ = 0u;
   StructurerDegradeReason abort_reason_ = STRUCT_DEGRADE_NONE;
   StructurerResult stats_{};

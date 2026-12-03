@@ -312,3 +312,15 @@ void hex_type_arena_reset_all(void) {
 }
 
 }  // extern "C"
+
+extern "C" uint32_t hex_type_arena_reserved_end_page(void) {
+#if defined(__wasm__)
+  if (!g_type_arena.initialized) return 0u;
+  const uint64_t end_bytes =
+      static_cast<uint64_t>(g_type_arena.base_addr) +
+      static_cast<uint64_t>(g_type_arena.limits.type_arena_max_bytes);
+  return static_cast<uint32_t>((end_bytes + 65535ULL) / 65536ULL);
+#else
+  return 0u;
+#endif
+}

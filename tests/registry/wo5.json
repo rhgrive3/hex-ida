@@ -1035,6 +1035,11 @@
       ]
     },
     {
+      "path": "tests/perf/wo5-large-function-oom.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/performance/elf-sparse-symbol-termination-scan.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

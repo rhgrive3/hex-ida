@@ -43,24 +43,40 @@ constexpr uint32_t kMaxDynamicScratchBytes = 36u * 1024u * 1024u;
 constexpr uint32_t kMaxDynamicEmitBytes = 4u * 1024u * 1024u;
 
 #if !defined(__wasm__)
-constexpr size_t kNativeDecompPoolBytes = 40u * 1024u * 1024u;
+constexpr size_t kNativeDecompPoolBytes = 42u * 1024u * 1024u;
 alignas(64) uint8_t g_native_decomp_pool[kNativeDecompPoolBytes];
 #endif
 
-// Trivial BSS storage avoids emitting __wasm_call_ctors in freestanding wasm32.
-alignas(hex::core::PageBroker) uint8_t g_decomp_broker_storage[sizeof(hex::core::PageBroker)];
+extern "C" uint32_t hex_type_arena_reserved_end_page(void) __attribute__((weak));
+
+// PageBroker has a constexpr default constructor, so this global is constant-initialized
+// in BSS with a valid C++ object lifetime and zero __wasm_call_ctors overhead.
+hex::core::PageBroker g_decomp_broker{};
 hex::core::PageSpan g_dynamic_emit_lease{};
 hex::Arena g_dynamic_emit_arena;
 
 hex::core::PageBroker& decomp_broker() {
-  return *reinterpret_cast<hex::core::PageBroker*>(g_decomp_broker_storage);
+  return g_decomp_broker;
+}
+
+uint32_t query_external_reserved_end_page() {
+#if defined(__wasm__)
+  const uint32_t cur_pages = static_cast<uint32_t>(__builtin_wasm_memory_size(0));
+  const uint32_t ta_end =
+      (hex_type_arena_reserved_end_page != nullptr) ? hex_type_arena_reserved_end_page() : 0u;
+  return (ta_end > cur_pages) ? ta_end : cur_pages;
+#else
+  return 0u;
+#endif
 }
 
 void ensure_decomp_broker_initialized() {
   hex::core::PageBroker& broker = decomp_broker();
   if (broker.initialized()) return;
 #if defined(__wasm__)
-  (void)broker.init_wasm(HEX_PROFILE_MOBILE, hex::core::kDefaultMobileSoftLimitBytes);
+  const uint32_t start_page = query_external_reserved_end_page();
+  (void)broker.init_wasm_at(
+      start_page, HEX_PROFILE_MOBILE, hex::core::kDefaultMobileSoftLimitBytes);
 #else
   (void)broker.init_native(
       g_native_decomp_pool, sizeof(g_native_decomp_pool),
@@ -82,13 +98,13 @@ hex::Arena g_dynamic_scratch_arena;
 uint32_t desired_decomp_scratch_bytes(uint32_t word_count) {
   if (word_count <= 64u) return 0u;
   if (word_count <= 512u) return 6u * 1024u * 1024u;
-  if (word_count <= 2048u) return 12u * 1024u * 1024u;
+  if (word_count <= 2048u) return 18u * 1024u * 1024u;
   return kMaxDynamicScratchBytes;  // 24 MiB cap for 2049..8192 words
 }
 
 uint32_t desired_decomp_emit_bytes(uint32_t word_count) {
   if (word_count <= 512u) return 0u;
-  return 2u * 1024u * 1024u;  // 2 MiB cap (out_arena holds printed text + linemap only)
+  return kMaxDynamicEmitBytes;  // 4 MiB cap (covers 1 MiB text + 32K linemap Vec growth)
 }
 
 void release_all_dynamic_decomp_leases() {
@@ -124,11 +140,27 @@ void ensure_dynamic_decomp_leases(uint32_t word_count) {
     return;
   }
 
-  // Upgrade cleanly without PageBroker fragmentation: reset_all() preserves committed
-  // WASM pages while reclaiming prior smaller tier spans for zero-fragmentation reuse.
+  // Upgrade cleanly without PageBroker fragmentation or overlapping other WASM
+  // linear memory growers (e.g. type_arena). If no external grower advanced linear
+  // memory past our broker's committed_pages, reset_all() reuses our owned pages
+  // with zero fragmentation. Otherwise, re-anchor strictly past the external window.
   const uint32_t target_emit = (want_emit > cur_emit) ? want_emit : cur_emit;
   const uint32_t target_scratch = (want_scratch > cur_scratch) ? want_scratch : cur_scratch;
+#if defined(__wasm__)
+  const uint32_t cur_mem_pages = static_cast<uint32_t>(__builtin_wasm_memory_size(0));
+  const uint32_t ta_end =
+      (hex_type_arena_reserved_end_page != nullptr) ? hex_type_arena_reserved_end_page() : 0u;
+  if (cur_mem_pages > decomp_broker().committed_pages() ||
+      ta_end > decomp_broker().base_page()) {
+    const uint32_t next_start = (ta_end > cur_mem_pages) ? ta_end : cur_mem_pages;
+    (void)decomp_broker().init_wasm_at(
+        next_start, HEX_PROFILE_MOBILE, hex::core::kDefaultMobileSoftLimitBytes);
+  } else {
+    decomp_broker().reset_all();
+  }
+#else
   decomp_broker().reset_all();
+#endif
   g_dynamic_emit_lease.clear();
   g_dynamic_scratch_lease.clear();
 
@@ -352,9 +384,25 @@ static HexStatus hex_engine_decompile_arm64_core(
   g_default_decomp_session.emit = active_emit;
   g_default_decomp_session.scratch = active_scratch;
   g_default_decomp_session.emit_flags = arm64_emit_flags;
-  const HexStatus ir_st = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+  HexStatus ir_st = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
       g_default_decomp_session,
       words, word_count, base_addr, func_name_utf8, func_name_len);
+  // Cold-start outlier retry: if a function hit OOM on a lower size tier, retry once
+  // at the capped maximum tier (<= 38 MiB scratch / 2 MiB emit) so order-of-execution
+  // never causes a spurious OOM on an unusually dense smaller function.
+  if (ir_st == HEX_ERR_OOM && !g_external_arenas_bound &&
+      active_scratch->capacity() < kMaxDynamicScratchBytes) {
+    active_emit = select_decomp_emit_arena(HEX_ENGINE_MAX_DECOMP_WORDS);
+    active_scratch = select_decomp_scratch_arena(
+        HEX_ENGINE_MAX_DECOMP_WORDS, scratch_lease, dynamic_scratch_arena);
+    hex::decompiler::passes::set_ir_pipeline_scratch_arena(active_scratch);
+    g_default_decomp_session.emit = active_emit;
+    g_default_decomp_session.scratch = active_scratch;
+    g_default_decomp_session.emit_flags = arm64_emit_flags;
+    ir_st = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        g_default_decomp_session,
+        words, word_count, base_addr, func_name_utf8, func_name_len);
+  }
   hex::decompiler::passes::set_ir_pipeline_scratch_arena(&g_scratch_arena);
   g_default_decomp_session.scratch = &g_scratch_arena;
   if (ir_st == HEX_OK &&
