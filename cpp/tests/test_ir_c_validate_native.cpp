@@ -488,6 +488,129 @@ static void test_validator_fail_closed_and_void_return() {
   }
 }
 
+
+// A PHI with one missing incoming edge must not pass merely because a local
+// was declared or another predecessor happened to assign it.
+static void test_missing_phi_predecessor_rejected() {
+  hex::Arena arena;
+  arena.init_fixed(g_val_arena, sizeof(g_val_arena));
+  IrInst insts[8]{};
+  insts[0] = mk_inst(OP_PARAM, 64, 0, 0x7000);
+  insts[0].slot = reg_slot_gp(0u);
+  insts[1] = mk_inst(OP_CONST, 64, 1, 0x7008);
+  insts[1].imm = 42u;
+  insts[2] = mk_inst(OP_PHI, 64, 3, 0x7018);
+  insts[2].phi_cnt = 1u;
+  PhiArg phis[1] = {{1u, 1u}};
+  BlockTerm terms[4]{};
+  terms[0] = {TERM_COND_ZERO, 64, 1, 0, 0, 1, 2, 0x7004};
+  terms[1] = {TERM_BR, 64, 0, 0, kNoVal, 3, -1, 0x700c};
+  terms[2] = {TERM_BR, 64, 0, 0, kNoVal, 3, -1, 0x7014};
+  terms[3] = {TERM_RET, 64, 0, 0, 2, -1, -1, 0x701c};
+  uint32_t cnt = 3;
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &cnt;
+  in.inst_cap = 8u;
+  in.phi_args = phis;
+  in.phi_arg_count = 1u;
+  in.block_terms = terms;
+  in.block_count = 4u;
+  const auto res = run_ir_c_backend(arena, in);
+  assert(res.ok);
+  assert(res.unassigned_phi_count > 0u);
+  assert(!validate_ir_v2_c_output(res).ok);
+}
+
+static bool same_name(hex::StringView a, hex::StringView b) {
+  return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size()) == 0;
+}
+
+// Execute the limited straight-line AST subset of this fixture. In particular,
+// reading a local before its defining assignment is a test failure.
+static uint64_t eval_chain(const CFuncAst& fn, const CExpr* e, const uint64_t* args,
+                           const uint64_t* vals, const bool* initialized) {
+  assert(e);
+  switch (e->kind) {
+    case CEXPR_VAR: {
+      for (uint32_t i = 0; i < fn.param_count; ++i) {
+        if (same_name(fn.params[i].name, e->text)) return args[i];
+      }
+      const uint32_t i = local_index(fn, e->text);
+      assert(initialized[i]);
+      return vals[i];
+    }
+    case CEXPR_CONST_INT: return e->int_val;
+    case CEXPR_CAST: return eval_chain(fn, e->lhs, args, vals, initialized);
+    case CEXPR_BINARY: {
+      const auto a = eval_chain(fn, e->lhs, args, vals, initialized);
+      const auto b = eval_chain(fn, e->rhs, args, vals, initialized);
+      if (e->op == CBIN_ADD) return a + b;
+      if (e->op == CBIN_BIT_XOR) return a ^ b;
+      assert(false && "unexpected chain binary operation");
+      break;
+    }
+    default: assert(false && "unexpected chain expression");
+  }
+  return 0u;
+}
+
+static void test_long_ssa_chain_defined_before_use() {
+  hex::Arena arena;
+  arena.init_fixed(g_val_arena, sizeof(g_val_arena));
+  IrInst insts[96]{};
+  insts[0] = mk_inst(OP_PARAM, 64, 0, 0x8000);
+  insts[0].slot = reg_slot_gp(0u);
+  insts[1] = mk_inst(OP_PARAM, 64, 0, 0x8004);
+  insts[1].slot = reg_slot_gp(1u);
+  for (uint32_t i = 2u; i < 74u; ++i) {
+    insts[i] = mk_inst(i % 2u == 0u ? OP_ADD : OP_XOR, 64, 0, 0x8000 + 4u * i);
+    insts[i].src0 = i == 2u ? 0u : i - 1u;
+    insts[i].src1 = 1u;
+  }
+  uint32_t cnt = 74u;
+  BlockTerm term{TERM_RET, 64, 0, 0, 73, -1, -1, 0x8128};
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &cnt;
+  in.inst_cap = 96u;
+  in.block_terms = &term;
+  in.block_count = 1u;
+  IrCBackendConfig cfg{};
+  cfg.ret_type = CType::u(64u);
+  const auto res = run_ir_c_backend(arena, in, cfg);
+  assert(res.ok && validate_ir_v2_c_output(res).ok);
+  const auto& fn = res.func_ast;
+  assert(fn.param_count == 2u && fn.local_count > 0u && fn.local_count <= 96u);
+  assert(fn.body && fn.body->kind == CSTMT_BLOCK);
+  const uint64_t samples[][2] = {{0u, 1u}, {0xfffffffffffffff0ULL, 0x1020304050607080ULL},
+                                 {0x8000000000000000ULL, 0xffffffffffffffffULL}};
+  for (const auto& args : samples) {
+    uint64_t vals[96]{};
+    bool initialized[96]{};
+    uint64_t expected = args[0];
+    for (uint32_t i = 2u; i < 74u; ++i) {
+      expected = i % 2u == 0u ? expected + args[1] : expected ^ args[1];
+    }
+    bool returned = false;
+    for (uint32_t i = 0; i < fn.body->stmt_count; ++i) {
+      const auto* st = fn.body->stmts[i];
+      if (st->kind == CSTMT_ASSIGN) {
+        assert(st->expr && st->expr->kind == CEXPR_VAR);
+        const uint32_t dst = local_index(fn, st->expr->text);
+        vals[dst] = eval_chain(fn, st->rhs, args, vals, initialized);
+        initialized[dst] = true;
+      } else if (st->kind == CSTMT_RETURN) {
+        assert(eval_chain(fn, st->expr, args, vals, initialized) == expected);
+        returned = true;
+      } else {
+        assert(st->kind == CSTMT_COMMENT);
+      }
+    }
+    assert(returned);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -495,6 +618,8 @@ int main() {
   test_e4_fp_mov_immediate();
   test_e1_phi_diamond_and_cyclic_swap();
   test_phi_typed_cycle();
+  test_missing_phi_predecessor_rejected();
+  test_long_ssa_chain_defined_before_use();
   test_e3_explicit_ops_zero_unhandled();
   test_validator_fail_closed_and_void_return();
   std::printf("test_ir_c_validate_native: ALL PASS\n");

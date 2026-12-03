@@ -1127,7 +1127,7 @@ static void test_coerce_cmp_u32_width_and_signed_const_and_ptr() {
 // A W-register comparison can have X-register SSA operands. Equality and
 // CBZ must compare their low words rather than the recovered full registers.
 static void test_word_equality_and_cbz_truncate_x_inputs() {
-  for (uint32_t kind = 0u; kind < 2u; ++kind) {
+  for (uint32_t kind = 0u; kind < 4u; ++kind) {
     MiniIrBuilder b;
     BlockTerm terms[3]{};
     uint64_t addrs[3] = {0x9100ULL, 0x9110ULL, 0x9120ULL};
@@ -1138,10 +1138,11 @@ static void test_word_equality_and_cbz_truncate_x_inputs() {
     }
     const uint32_t p0 = b.param(reg_slot_gp(0u), 64u, addrs[0]);
     const uint32_t p1 = b.param(reg_slot_gp(1u), 64u, addrs[0] + 4u);
-    terms[0].op = kind == 0u ? TERM_COND_FLAG : TERM_COND_ZERO;
+    const uint32_t input = kind >= 2u ? b.add(OP_ADD, 32u, p0, p1) : p0;
+    terms[0].op = kind % 2u == 0u ? TERM_COND_FLAG : TERM_COND_ZERO;
     terms[0].width = 32u;
     terms[0].cond = 0u;
-    terms[0].val = kind == 0u ? b.add(OP_FLAG_SUB, 32u, p0, p1) : p0;
+    terms[0].val = kind % 2u == 0u ? b.add(OP_FLAG_SUB, 32u, input, p1) : input;
     terms[0].succ_true = 1;
     terms[0].succ_false = 2;
     terms[0].pc = addrs[0] + 8u;
@@ -1165,8 +1166,12 @@ static void test_word_equality_and_cbz_truncate_x_inputs() {
     const IrCBackendResult res = run_ir_c_backend(arena, in, {});
     CHECK(res.ok);
     CHECK(!res.validate_failed());
-    CHECK(std::strstr(res.printed.text, "(uint32_t)a1") != nullptr);
-    if (kind == 0u) CHECK(std::strstr(res.printed.text, "(uint32_t)a2") != nullptr);
+    if (kind < 2u) {
+      CHECK(std::strstr(res.printed.text, "(uint32_t)a1") != nullptr);
+      if (kind == 0u) CHECK(std::strstr(res.printed.text, "(uint32_t)a2") != nullptr);
+    } else {
+      CHECK(std::strstr(res.printed.text, "(uint32_t)(") != nullptr);
+    }
   }
 }
 
