@@ -30,6 +30,7 @@ static const uint32_t HEX_DECOMP_LOSS_DROPPED_TAIL_CALL = 1u << 2;
 static const uint32_t HEX_DECOMP_LOSS_UNSUPPORTED_INSN = 1u << 3;
 static const uint32_t HEX_DECOMP_LOSS_INDIRECT_CALL = 1u << 4;
 static const uint32_t HEX_DECOMP_LOSS_IR_FALLBACK = 1u << 5;
+static const uint32_t HEX_DECOMP_LOSS_TRUNCATED = 1u << 6;
 
 #ifdef __cplusplus
 }
