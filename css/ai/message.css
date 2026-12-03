@@ -210,3 +210,6 @@
   font-size: var(--ui-font-xs);
   cursor: pointer;
 }
+
+.ai-address-link { color: var(--ui-accent); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.ai-address-link:hover { opacity: 0.85; }

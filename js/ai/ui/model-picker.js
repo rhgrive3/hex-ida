@@ -74,6 +74,9 @@ export function normalizeCapabilities(raw) {
     if (!base) return null;
     const providerId = normalizeProviderId(base.id);
     if (!providerId) return null;
+    const label = (providerId === 'gemini' && base.label.toLowerCase() === 'worker') ? 'Gemini' : base.label;
+    const configured = item && typeof item === 'object' && item.configured === false ? false : true;
+    const reason = item && typeof item === 'object' ? text(item.reason || '') : '';
     const models = normalizeList(item && typeof item === 'object' ? (item.models || item.model) : null, (m) => {
       const model = normalizeEntry(m);
       if (!model) return null;
@@ -84,7 +87,7 @@ export function normalizeCapabilities(raw) {
     });
     const reasoning = normalizeList(item && typeof item === 'object' ? (item.reasoning || item.reasoningLevels || item.effort) : null, (r) => normalizeEntry(r));
     const defaultModel = item && typeof item === 'object' ? text(item.defaultModel || item.default) : '';
-    return { ...base, id: providerId, models, reasoning, defaultModel: defaultModel || null };
+    return { ...base, id: providerId, label, configured, reason, models, reasoning, defaultModel: defaultModel || null };
   });
   if (!providers.length) {
     return { known: false, providers: FALLBACK_PROVIDERS.map((item) => ({ ...item, available: false, models: [], reasoning: [], defaultModel: null })) };
@@ -160,9 +163,14 @@ export function selectionLabel(capabilities, selection = {}, ja = true) {
   const provider = findProvider(capabilities, selection.provider);
   if (selection.provider && !provider) return { text: String(selection.provider), unavailable: true, note: unknownLabel };
   if (!provider) {
-    return capabilities && capabilities.known
-      ? { text: ja ? 'モデルを選ぶ' : 'Choose model', unavailable: false, note: '' }
-      : { text: ja ? 'モデル未接続' : 'No model', unavailable: true, note: unknownLabel };
+    const hasAvailable = !!(capabilities && Array.isArray(capabilities.providers) && capabilities.providers.some((p) => p.available !== false));
+    if (capabilities && capabilities.known && hasAvailable) {
+      return { text: ja ? 'モデルを選ぶ' : 'Choose model', unavailable: false, note: '' };
+    }
+    if (capabilities && capabilities.known) {
+      return { text: ja ? '未接続（ログイン/設定）' : 'Disconnected (sign in)', unavailable: true, note: unknownLabel };
+    }
+    return { text: ja ? 'モデル未接続' : 'No model', unavailable: true, note: unknownLabel };
   }
   const model = findModel(provider, selection.model);
   if (selection.model && !model) return { text: String(selection.model), unavailable: true, note: unknownLabel };

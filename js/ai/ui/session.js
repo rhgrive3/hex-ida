@@ -382,7 +382,7 @@ export class AiSession {
       if (turn.status !== 'running') return;
       const item = typeof event === 'string' ? { label: event } : (event || {});
       if (turn.activity.length >= MAX_STREAM_ACTIVITY) turn.activity.shift();
-      turn.activity.push({ id: nextId('v'), label: String(item.label || ''), detail: item.detail == null ? '' : String(item.detail), state: item.state || 'done' });
+      turn.activity.push({ id: nextId('v'), label: String(item.label || ''), detail: item.detail == null ? '' : String(item.detail), state: item.state || 'done', ...(item.error || item.errorType ? { error: item.error || item.errorType } : {}) });
       this.emit({ type: 'activity', turn, conversation });
     };
     const onText = (chunk) => {
@@ -430,10 +430,13 @@ export class AiSession {
   historyFor(limit = 8, conversation = this.current) {
     const boundedLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
     if (boundedLimit === 0) return [];
-    return conversation.turns.slice(-boundedLimit * 2).map((turn) => ({
-      role: turn.role,
-      text: turn.role === 'user' ? turn.text : (turn.response ? turn.response.answerText : turn.text),
-    })).filter((item) => item.text);
+    return conversation.turns.slice(-boundedLimit * 2)
+      .filter((turn) => turn.role === 'user' || turn.status === 'done')
+      .map((turn) => ({
+        role: turn.role,
+        text: turn.role === 'user' ? turn.text : (turn.response ? turn.response.answerText : turn.text),
+      }))
+      .filter((item) => item.text);
   }
 
   /**

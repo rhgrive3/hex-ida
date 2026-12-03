@@ -93,10 +93,15 @@ export function createAiEngine(app, options = {}) {
           conversationId: conversationKey, provider: input.provider || null,
           model: input.model || null, reasoning: input.reasoning || null,
         }, { signal, onActivity: (event) => onActivity && onActivity(event) });
+        let coreTurnDispatched = false;
+        const dispatchCore = () => {
+          coreTurnDispatched = true;
+          return runCore();
+        };
         try {
           let result;
           try {
-            result = await runCore();
+            result = await dispatchCore();
           } catch (error) {
             if (!isSessionBindingMismatch(error)) throw error;
             // A new user turn after a binary/project switch must start a new
@@ -104,7 +109,7 @@ export function createAiEngine(app, options = {}) {
             sessionId = null;
             if (conversationKey) { sessions.delete(conversationKey); persistConversationBindings(sessions); } else defaultSessionId = null;
             onActivity?.({ type: 'session-rebind', label: pick('新しい解析対象へAIセッションを切り替え', 'Switched AI session to new analysis target') });
-            result = await runCore();
+            result = await dispatchCore();
           }
           if (result?.sessionId) {
             if (conversationKey) { sessions.set(conversationKey, result.sessionId); persistConversationBindings(sessions); }
@@ -112,14 +117,8 @@ export function createAiEngine(app, options = {}) {
           }
           return result;
         } catch (error) {
-          if (signal?.aborted) throw error;
-          // Scope/binding failures are safety boundaries. Falling through to a
-          // live local engine here would re-run the same turn against a newly
-          // visible function/binary and defeat TurnSnapshot semantics.
-          if (isSafetyBoundaryError(error)) throw error;
+          if (!canFallbackToLocal(error, { signal, coreTurnDispatched })) throw error;
           onActivity?.({ type: 'error', label: pick('AI コアを利用できません', 'AI core unavailable'), detail: String(error?.message || error).slice(0, 120) });
-          // Never label a local/Gemini fallback as a ChatGPT answer.
-          if (globalThis.__HEX_CHATGPT_BRIDGE__ && globalThis.__HEX_AI_PROVIDER__ !== 'gemini') throw error;
         }
       }
       return local.run(input);
@@ -484,6 +483,17 @@ function isSessionBindingMismatch(error) {
 }
 function isSafetyBoundaryError(error) {
   return error?.type === 'scope_violation' || error?.type === 'cancelled' || error?.type === 'context_too_large';
+}
+function canFallbackToLocal(error, { signal, coreTurnDispatched } = {}) {
+  if (signal?.aborted) return false;
+  if (isSafetyBoundaryError(error)) return false;
+  // Never label a local/Gemini fallback as a ChatGPT answer.
+  if (globalThis.__HEX_CHATGPT_BRIDGE__ && globalThis.__HEX_AI_PROVIDER__ !== 'gemini') return false;
+  // Once core turn execution has started or produced a typed AIError, core owns
+  // error reporting and deterministic fallback; falling through to local.run()
+  // would cause duplicate speech, duplicate activity, or duplicate history.
+  if (coreTurnDispatched || typeof error?.type === 'string') return false;
+  return true;
 }
 
 function bindJobSession(checkpoint, sessions, setDefault) {

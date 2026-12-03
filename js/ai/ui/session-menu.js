@@ -172,9 +172,14 @@ export function openModelMenu({ button, session, capabilities, ja = true, onChan
     }
   }
 
-  if (!capabilities.known) {
+  const hasAvailable = Array.isArray(capabilities?.providers) && capabilities.providers.some((entry) => entry.available !== false);
+  if (!capabilities.known || !hasAvailable) {
     items.push('-');
-    items.push({ label: ja ? 'モデル一覧を取得できません' : 'No model list advertised', disabled: true, action: () => {} });
+    items.push({
+      label: ja ? 'バックエンド未接続 — ログインまたは設定を確認してください' : 'Backend disconnected — sign in or check settings',
+      disabled: true,
+      action: () => {},
+    });
   }
 
   const point = anchorPoint(button);
