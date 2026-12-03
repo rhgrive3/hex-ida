@@ -23,6 +23,29 @@ const AGY_ISSUE_FOLLOWUP_LANE = 'codex/agy-issue-followup-20260918';
 // Each route fails closed on any undeclared foreign path before projecting the
 // Phase 7-owned subset into the canonical ownership validator.
 export const CROSS_LANE_ROUTES = Object.freeze({
+  // WO-5 (#9932): byte source, worker, and their regression evidence.
+  // Proposed for cross-owner review; no generic ownership exemption.
+  "wo5/large-binary-range-reader": Object.freeze([
+    ".circleci/config.yml",
+    "docs/work-orders/state/wo5-memory-baseline.md",
+    "docs/work-orders/state/wo5-size-limit-audit.md",
+    "js/bytesource/range-reader.js",
+    "js/platform/worker.js",
+    "tests/bytesource/objc-range-reader-parity.test.mjs",
+    "tests/bytesource/range-reader.test.mjs",
+    "tests/bytesource/worker-and-wasm-builder-wo5.test.mjs",
+    "tests/fuzz/binary-header-fuzz.test.mjs",
+    "tests/issue-4966-platform-metadata-pagination.test.mjs",
+    "tests/issue-aud-d-objc-recovery-large-file.test.mjs",
+    "tests/perf/large-binary-wo5.test.mjs",
+    "tests/phase4/issue-4507-platform-worker-queued-cancel.test.mjs",
+    "tests/phase4/issue-4959-platform-worker-open-chain-recovery.test.mjs",
+    "tests/phase5/vertical/issue-4956-platform-string-min-length.test.mjs",
+    "tests/registry/wo5.json",
+    "tests/tempo-startup-cache.test.mjs",
+    "tests/wave1-track-1.test.mjs",
+    "tools/perf/large-binary-memory.mjs",
+  ]),
   // Canonical C++ publication crosses the analysis, Pinpoint, and UI owners.
   // Keep the foreign surface exact; the Phase 7 manifest remains unchanged.
   // The final game study integrates A/B without widening canonical ownership.

@@ -1239,3 +1239,46 @@ assert.throws(
   'the #9263 Phase 7 route must reject an undeclared foreign path',
 );
 assert.ok(circleciWorkflow.includes(`              ${perfIndexBranch})`), 'CircleCI must route the #9263 Phase 7 subset');
+
+const wo5Branch = 'wo5/large-binary-range-reader';
+const wo5Owned = [
+  ".github/workflows/phase7-ownership.yml",
+  "js/analysis/apple/objc-method-resolver.js",
+  "js/analysis/binary-identity-digest.js",
+  "js/analysis/shared-app-artifacts.js",
+  "js/analysis/wasm-input-builder.js",
+  "js/app.js",
+  "tests/phase7/ownership/cross-lane-routing.test.mjs",
+  "tools/validation/phase7/cross-lane-inventory.mjs"
+];
+const wo5Foreign = [
+  ".circleci/config.yml",
+  "docs/work-orders/state/wo5-memory-baseline.md",
+  "docs/work-orders/state/wo5-size-limit-audit.md",
+  "js/bytesource/range-reader.js",
+  "js/platform/worker.js",
+  "tests/bytesource/objc-range-reader-parity.test.mjs",
+  "tests/bytesource/range-reader.test.mjs",
+  "tests/bytesource/worker-and-wasm-builder-wo5.test.mjs",
+  "tests/fuzz/binary-header-fuzz.test.mjs",
+  "tests/issue-4966-platform-metadata-pagination.test.mjs",
+  "tests/issue-aud-d-objc-recovery-large-file.test.mjs",
+  "tests/perf/large-binary-wo5.test.mjs",
+  "tests/phase4/issue-4507-platform-worker-queued-cancel.test.mjs",
+  "tests/phase4/issue-4959-platform-worker-open-chain-recovery.test.mjs",
+  "tests/phase5/vertical/issue-4956-platform-string-min-length.test.mjs",
+  "tests/registry/wo5.json",
+  "tests/tempo-startup-cache.test.mjs",
+  "tests/wave1-track-1.test.mjs",
+  "tools/perf/large-binary-memory.mjs"
+];
+assert.deepEqual(CROSS_LANE_ROUTES[wo5Branch], wo5Foreign);
+assert.deepEqual(validateCrossLaneInventory(wo5Branch, [...wo5Owned, ...wo5Foreign]), wo5Owned);
+assert.throws(() => validateCrossLaneInventory(wo5Branch, [...wo5Owned, ...wo5Foreign, 'js/semantics/ir/nodes.js']), /unexpected foreign paths/);
+assert.throws(() => validateCrossLaneInventory(wo5Branch + '-unapproved', [...wo5Owned, ...wo5Foreign]), /no exact Phase 7 cross-lane route/);
+assert.throws(() => validateCrossLaneInventory(wo5Branch, wo5Foreign), /no Phase 7-owned paths/);
+for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
+  const workflow = readFileSync(file, 'utf8');
+  assert.ok(workflow.includes(wo5Branch));
+  assert.ok(workflow.includes('tools/validation/phase7/cross-lane-inventory.mjs'));
+}
