@@ -23,6 +23,8 @@ const EXPECTED_LANES = Object.freeze(['p7']);
 const EXACT_CROSS_LANE_BRANCHES = Object.freeze({
   'feat/wo3-evidence-graph-pinpoint': Object.freeze({
     inventory: Object.freeze([
+      'docs/generated/FACTS.md',
+      'docs/generated/facts.json',
       'js/agent/tools-core.js',
       'js/analysis/cocitation-clusters.js',
       'js/analysis/cxx/class-field-aggregator.js',
