@@ -2,8 +2,2667 @@
   "owner": "WO-5",
   "tests": [
     {
+      "path": "tests/audit-track-r2-08-metadata-symbols.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/battlecats-objc-c-query.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "not ok 2 - 2. query.decompile forwards objcSyntax=\"c\" while default decompile() preserves ObjC bracket syntax",
+        "owner": "WO-5",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/binary-platform.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/binary/aarch64-plt-thunk-symbols.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/binary/elf-bti-and-tail-callees.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/binary/elf-eh-frame-section-parse.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/binary/elf-gnu-hash-empty-buckets-relocs.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/binary/elf-large-metadata-bounded-cache.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/binary/pass7-vm-region-rodata.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/bytesource-contract.mjs",
       "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/cache/wave1-cache-runtime-hardening.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ida-supremacy-elf-mapping-symbol.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-2233-node-bytesource-abort.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-2376-chained-incomplete-coverage.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-2376-swift-pointer-resolver.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-2377-swift-vtable-autoproject.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-2378-swift-witness-autoproject.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-2382-swift-completeness.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-2390-chained-bind-ordinal.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-2393-objc-imp-validation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-2394-objc-open-world-dispatch.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-2396-swift-symbolic-mangled-name.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-2399-objc-ivar-layout.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-2476-pe-raw-offset-rounding.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-2477-pe-raw-size-rounding.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-2516-macho-slice-parse-reuse.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-2630-pe-tls-zero-fill.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3640-dataflow-self-spill-overwrite.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3671-pe-highadj-relocation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3739-macho-symbol-merge-types.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3748-macho-nindr-address.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3760-elf-unwind-zero-address.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3786-slice-source-range-type-witness.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3787-chained-stub-section-containment.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3795-macho-section-exec-authority.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3806-macho-symbol-name-nul-termination.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3816-pe-base-reloc-trailing-bytes.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3825-elf-unmapped-version-tables.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3849-macho-load-command-alignment.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3978-swift-cancellation-propagation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3982-swift-relative-symbolic-base.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3983-objc-class-protocols.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3990-objc-metaclass-properties.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3992-swift-witness-table-representation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4002-objc-legacy-method-types.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4005-swift-generic-witness-table.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4039-abi-prototype-metadata-authority.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4088-pe-machine-magic.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4090-elf-pt-load-alignment.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4096-elf-header-table-presence.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4131-pe-low-alignment-raw-rva-identity.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4135-pe-section-virtual-layout.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4163-pe-image-base-alignment.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4216-chained-pointer-reserved-bits.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4246-macho-x86_64h.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4247-bytesource-max-read-length-authority.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4259-chained-bind-addend.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4273-auto-escape-liveness-order.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4296-macho-threaded-binding-span.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4343-metadata-provider-ecosystem-match.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4643-incomplete-debug-type-soft-not-hard.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4648-macho-zerofill-section-range.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4649-semantic-proof-metadata-types.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-465-macho-symbol-types.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4653-state-prototype-keys.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4661-elf-dynamic-rel-ent-stride.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4663-symbolic-evidence-scope-metadata.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4812-metadata-identity-authority-verification.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4816-hexproj-structured-metadata-binding.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4845-metadata-page-record-shape-validation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4875-go-abi-type-str-offset.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4888-riscv-elfclass-xlen-mismatch.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4926-objc-partial-coverage-method-authority.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4929-swift-bounded-subset.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4929-swift-partial-coverage-records.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-495-elf-relocation-budget.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4957-worker-budget-type-contract.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4965-node-file-bytesource-bigint-position.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4966-platform-metadata-pagination.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4978-objc-class-metadata-dispatch.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4994-macho-crypt-range.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5001-macho-section-vm-overlap.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5001-macho-segment-vm-range.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5008-metadata-record-address-validation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5009-elf-unknown-symbol-address.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5044-chained-got-read-budget.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-513-elf-symbol-budget.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5151-plugin-budget-scope-isolation.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5179-capability-id-type-boundary.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5183-slice-cache-typed-keys.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5188-pe-budget-typed-values.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5209-swift-enum-descriptor-tail.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5217-chained-import-name-termination.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5253-swift-member-entity-kind.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5263-slice-cache-waiter-registration-race.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5286-chained-fat-slice-index-coercion.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-529-objc-integration.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5341-swift-witness-table-abi-offset.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5347-go-rtype-nameoff.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5368-objc-block-null-invoke.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5374-swift-protocol-requirement-kinds.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5381-5376-string-scan-truncation-utf8.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5388-chained-fixups-chain-membership.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5421-self-update-gate-atomic-activation.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5496-query-metadata-budget.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5624-pe-image-section-names-literal.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5641-detail-scope-provenance.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5649-objc-imp-receiver-canonicalization.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5656-chained-import-name-utf8.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-567-elf-metadata-budget.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5681-objc-pagedreader-budget-strict.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-569-chained-segment-bounds.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-570-macho-metadata-budget.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5831-classic-bind-type-validation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5857-swift-section-descriptor-boundary.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5863-swift-dispatch-primitive-identity.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5871-swift-pointer-bytes-strict.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5879-swift-normalize-budget-strict.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5882-objc-stub-recovery-typed-limits.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5943-swift-field-descriptor-scan.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6106-elf-symbol-version-pairs.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6150-capability-scope-current.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6181-elf-symbol-version-revisions.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6220-metadata-result-status-validation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6247-explain-type-evidence-ingestion.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6270-objc-methodlist-cancellation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6274-macho-bridgeos-platform.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6279-dev-event-type-boundaries.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6282-pe-reloc-block-alignment.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6289-self-update-identity-types.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6293-analysis-scope-types.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6309-chained-stub-width.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6314-macho-fat-bigint-source-size.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6314-macho-fat-duplicate-arch.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6316-macho-fat-page-align.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6317-macho-fat-compat-arm64.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6319-pe-export-aliases.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-7064-macho-vm-segment-overlap.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-7108-observation-type-sensitive-identity.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-7611-elf-alloc-section-ptload-consistency.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8096-elf-unmapped-relocation-target.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8113-elf-dt-init-function-seed.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8309-swift-arm64-32-pointer-width.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8474-pe-arm64-xdata-unwind-codes.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8696-macho-nindr-target-budget.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8697-macho-segment-section-budget.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8722-go-metadata-resource-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8726-swift-nested-budget-families.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8726-swift-nested-budget.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8739-chained-import-name-budget.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8741-elf-section-zero-sentinel-authority.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8789-macho-unwind-starts-budget.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8794-runtime-intervention-type-alias.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8800-macho-stub-symbols-budget.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8816-macho-lsda-budget.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8822-macho-function-starts-terminator-clamp.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8824-macho-thread-zero-fill-and-empty-regions.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8835-macho-slice-range-containment.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8838-macho-data-in-code-exclusion.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8853-macho-threaded-apply-budget.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8865-fat-slice-cache-strict-page-alignment-key.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8965-annotation-set-type-rollback.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9203-elf-loader-entry-analysis-window.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9439-quiet-pipe-errors.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9486-elf64-header-bounds.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9489-cfg-outline-self-loop-depth.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9490-macho-coverage-assign-order.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9492-macho-encryption-info-cmdsize.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9493-chained-ptr-64-offset-high8.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9495-graph-self-loop-routing.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9496-fields-explicit-nonself.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9625-macho-classic-bind-wrap.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-971-macho-thread-entry.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-aud-d-objc-recovery-large-file.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-bainary-L1-objc-io.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issues-535-536-pe-bounds-budget.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issues-566-567-568-elf-trust.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /mappedELFFileSpanForVa\\(image, strtab, strSize\\)/. Input:",
+        "owner": "WO-5",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/issues-router-plugins-pe-2621-2630.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/machine-effects/arm64-btype-general-reset.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/machine-effects/arm64-btype-invalid-direct-encoding.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/machine-effects/arm64-btype-return-reset.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/machine-effects/issue-8617-elf-pac-gcs-evidence.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/macho-truncated-and-reloc.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/metadata-apple-consolidated-regressions.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/metadata-apple.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/metadata-downstream-integration.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/metadata-extractors-hygiene.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/metadata-go.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/metadata-provider-contract.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/metadata-rust-max-depth-3162.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/metadata-rust.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/objc-issue-2392-indirect-selector.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/objc-issue-2392-legacy-indirect-selector.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/objc-issues-2373-2374-2375.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "not ok 3 - \\#2374 runtime facade propagates arm64e chained-pointer decoding to categories and protocols",
+        "owner": "WO-5",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/objc-metadata.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/objc-method-resolver.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/objc-provider-cancellation-3808.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/objc-runtime.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/objc-stripped-arm64e-wiring.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pass3-track-a-macho-cxx.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pe-arm64-xdata-epilog-scope-reserved.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pe-arm64-xdata-header-layout.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/perf/bainary-ux-probe.selftest.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/performance/elf-sparse-symbol-termination-scan.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/performance/issue-8872-nested-escape-provenance-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/performance/issue-8899-objc-category-protocol-merge-linear.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/performance/memoryssa-stack-escape-indexing.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase10/debugger/issue-5366-require-prototype-capability.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase10/identity/entity-id-type-preservation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase10/runtime/issue-5631-objc-runtime-helper-direct-resolution.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase10/runtime/issue-7108-observation-type-sensitive-identity.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase10/runtime/runtime-instrumentation-envelope-provenance-4778.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase10/trace/issue-4396-trace-envelope-normalization.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/cil/cil-array-type-identity-7706.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/cil/cil-raw-metadata-alignment-3819.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/cil/cil-type-spec-identity-7673.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/cil/issue-7491-7506-7522-metadata-edges.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/cil/issue-7552-7554-metadata-tables.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/cil/issue-8048-cil-type-init.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/cil/issue-8699-cil-metadata-string-alias-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/cil/issue-8704-cil-metadata-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/cil/issue-8756-bridge-type-elision-fabrication.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/cil/issue-8791-cil-metadata-index-reuse.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/cil/issue-8956-metadata-relation-dedupe-scaling.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/dex/dex-return-value-type-7909.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/dex/issue-5302-array-type-core.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/dex/issue-8705-dex-aggregate-metadata-admission-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/dex/issue-8707-dex-shared-type-list-materialization.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/jvm/jvm-float-local-type-7971.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/jvm/jvm-type-opcode-stack-5243.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/wasm/issue-8943-wasm-address-type-authority.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/wasm/issue-8946-wasm-validator-block-type-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3973-elf-fixed-table-remainder.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4222-macho-symbol-section-index.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4456-session-id-type-boundary.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/apple/issue-8691-objc-extended-metadata-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/collaboration/issue-8819-remote-transport-type-witness-binding.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/foundation/issue-5188-pe-budget-typed-values.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/foundation/issue-5568-pe-directory-containment.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/foundation/issue-8280-objc-integration-ownership.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/integration/c3-03-metadata-provider-acceptance.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/integration/issue-5369-metadata-collection-shapes.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/integration/issue-6192-objc-pagedreader-signal.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/integration/issue-8280-objc-arm64-32-pointer-width.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/integration/metadata-rust.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/metadata/issue-8737-swift-conformance-join-index.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/pattern/compiled-envelope-authority-6236.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/pattern/issue-4897-async-bytesource.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/rebuild/f6-macho-layout-cell.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/rebuild/f6-pe-layout-cell.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/c1-elf-relocation-target-adversarial.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/candidate-c1-elf-relocation-target-evidence.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/elf-loader-linear-extent.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/elf-source-prefetch.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/elf-unmapped-section-navigation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3615-macho-arm64-32-indirect-pointer-width.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3670-elf-eh-aligned-address.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3673-pe-arm64-reloc-whitelist.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3700-pe-base-relocation-target-mapping.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3705-pe-coff-derived-function-section.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3719-pe-coff-string-table-size.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3737-elf-nonalloc-section-mapping.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3739-macho-symbol-merge-types.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3743-macho-load-command-size.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3744-macho-classic-bind-dylib-ordinal.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3746-macho-weak-bind-ordinal-opcodes.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3753-macho-dylib-name-validation.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3768-macho-build-version-ntools.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3772-macho-export-trie-reserved-kind.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3781-macho-export-trie-reexport-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3787-chained-stub-section-containment.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3796-pe-coff-section-number.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3835-elf-dynamic-string-table.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3845-elf-dynamic-hash-mapping.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3852-elf-dynamic-reloc-trailing-bytes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3886-macho-ncmds-sizeofcmds-tail.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3898-pe-base-relocation-unsupported-type.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3904-pe-delay-import-malformed-thunk.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3916-pe-tls-callback-completeness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3923-pe-guardcf-completeness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3952-elf-sht-dynamic-dt-null-terminator.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3961-elf-malformed-dynsym-fallback.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3968-elf-sht-dynamic-sh-link.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3973-elf-section-fixed-entry-remainder.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3977-elf-relocation-sh-link.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-3989-elf-string-table-reference-range.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4074-elf-riscv32-isa-attributes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4089-elf-anonymous-section-symbol.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4118-pe-section-file-alignment.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4120-macho-chained-ptr32-rebase.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4140-pe-export-forwarder-format.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4154-macho-export-trie-string-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4155-macho-source-cache-metadata-limits.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4161-metadata-budget-latch.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4162-pe-arm64-xdata-handler-rva.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4192-elf-version-symbol-index-collision.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4218-elf-gnu-hash-bloom-size.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4222-macho-n-sect-range.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4223-elf-section-file-span-authority.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4227-elf-et-rel-addralign.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4228-macho-arm64_32-thread-entry.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4236-macho-vm-range-overflow.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4244-elf-ptload-minimal-counterexample.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4244-elf-vm-range-overflow.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4261-elf-eh-indirect-span.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4276-elf-dynamic-relocation-identity.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4277-pe-size-of-headers-contract.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4281-pe-section-virtual-address-alignment.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4282-pe-number-of-sections-loader-limit.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4285-pe-size-of-image-layout.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4296-macho-threaded-binding-span.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4299-macho-zero-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4323-pe-coff-derived-type.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4333-macho-x86-thread-state-count.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4336-macho-arm-thread-state-count.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4358-elf-common-symbol-address.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4358-elf-dynamic-xindex-common.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4366-macho-thread-local-address.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4430-macho-symbol-completeness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4455-pe-gfids-suppression.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4472-elf-xindex-entsize.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4475-elf-xindex-large-section.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4488-elf-relocation-symbol-index.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4505-macho-fixed-command-size.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4659-elf-dt-syment-exact-size.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4746-pe-delay-import-reserved-attrs.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4994-macho-crypt-range.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-4994-macho-encryption-info.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-5009-elf-unknown-symbol-address.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-5044-chained-got-read-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-5134-macho-budget-typed-inputs.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-5562-elf-shstrndx-validation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-5584-elf-signal-dynamic.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-5624-pe-image-section-name.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-5667-pe-function-seed-alignment.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-567-elf-relocation-index-stop-linear.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-5673-pe-arm64-packed-regi.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-5682-elf-relocation-import-site-identity.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-5843-elf-stt-tls-offset-domain.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-5844-elf-stb-gnu-unique-export.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-5888-elf-section-file-span-mapping.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-6097-pe-section-virtual-range.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-6099-bytesource-abort-reason.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-6115-pe-export-ordinal-range.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-6118-pe-directory-count-validation.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-6166-elf-gnu-property-gcs.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-6297-elf-ehframe-hdr-decode-failure.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-7610-elf-ptload-overlap.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-7611-elf-section-ptload-relation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8058-pe-guardcf-order.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8059-pe-base-relocation-target-span.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8093-elf-aarch64-relocation-field-span.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8093-elf-relocation-field-span.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8100-pe-delay-import-hmod-span.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8102-pe-tls-index-destination.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8105-pe-tls-template-range.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8114-elf-aarch64-symbol-alignment.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8118-macho-mod-init.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8119-macho-routines-command.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8119-macho-routines-reserved-fields.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8119-macho-routines-review-remediation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8124-macho-data-in-code.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8133-macho-mod-term.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8150-macho-tlv-init.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8163-elf-riscv-symbol-alignment.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8166-pe-safeseh-load-config.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8168-elf-arm32-thumb-symbol-state.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8170-macho-dysymtab-budget-remediation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8170-macho-dysymtab-indirect-sites.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8175-pe-armnt-pdata-remainder.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8175-pe-armnt-pdata.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8184-pe-arm64ec-chpe-codemap.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8255-aarch64-elf-mapping-symbols.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8474-pe-arm64-xdata-unwind-codes.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8478-pe-arm64-packed-frame-size.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8495-macho-arm64_32-classic-bind-pointer-width.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8610-macho-fat-arm64-32-default.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8678-elf-shared-section-name-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8714-elf-pnxnum-program-header-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8727-elf-gnu-property-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8741-elf-section-zero-sentinel-authority.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8743-elf-etr-rel-synthetic-address-domain.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8745-legacy-macho-symbol-alias-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8757-pe-loaded-address-domain.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8758-macho-zero-entrypoint-file-backed.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8764-legacy-swift-vtable-alias-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8770-legacy-worker-metadata-alias-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8776-legacy-macho-dylib-name-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8787-pe-partial-instruction-span-seed.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8798-macho-objc-region-index.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8802-macho-export-trie-address-domain.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8803-elf-exact-function-file-backed-authority.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8805-legacy-macho-function-starts-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "nightly",
+      "needs": [
+        "fixtures:large"
+      ]
+    },
+    {
+      "path": "tests/phase4/binary/issue-8811-macho-objc-methlist-body-skip.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8821-elf-aliased-dynsym-name-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8828-legacy-macho-segment-vm-overlap.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8832-macho-ehframe-fde-containment.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8840-legacy-macho-fat-slice-overlap.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8853-macho-threaded-apply-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8867-chained-coverage-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8962-macho-section-parent-byte-provenance.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/issue-8963-elf-relocation-import-index-linear.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/macho-arm64e-userland-chain-stride.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/macho-zero-size-section.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/binary/pe-utf8-cstring-budget-6286.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/bytesource/cached-cancellation-lifecycle.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/bytesource/issue-3690-unicode-strings.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/bytesource/issue-6298-chunk-boundary-parity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/bytesource/string-scan-budget-strict.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/integration/issue-2516-macho-selected-slice-reuse.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3615-macho-pointer-symbol-width.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3630-elf-dynamic-section-authority.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3637-self-registers-orr-alias.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3645-elf-verdef-aux-contract.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3651-elf-gnu-hash-empty-buckets.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3659-elf-relr-leading-bitmap.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3661-chained-symbols-format.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3662-pe-armnt-entrypoint-alignment.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3663-elf-version-chain-count.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3671-pe-highadj-relocation.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3695-pe-import-descriptor-termination.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3698-elf-entrypoint-function-seed.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3699-elf-budget-limit-cost-types.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3714-pe-load-config-size-mismatch.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3730-elf-gnu-property-incomplete.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3778-chained-stub-base-provenance.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3784-pe-exception-directory-remainder.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-3895-pe-exception-invalid-record-completeness.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-4007-elf-relr-address-overflow.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-4397-platform-macho-symbol-truth.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-4510-macho-source-cache-result-ownership.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-4555-objc-superclass-depth.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-4628-appmap-string-scan-bound.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-4935-platform-macho-symbol-truth-positive-completeness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-4960-platform-metadata-slice.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-4966-platform-metadata-pagination.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-4978-objc-class-completeness.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-5177-objc-imp-class-method-constraint.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-5179-capability-id-type-boundary.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-5742-5740-5735-slice-cache-observer-isolation.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-5882-objc-stub-recovery-typed-limits.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-6104-elf-dynamic-termination.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-6181-elf-symbol-version-revisions.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/issue-6191-objc-runtime-index-immutability.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/macho-source-cache-cancellation.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/migration/large-macho-analysis-artifact-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/store/issue-8808-upstream-envelope-identity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase5/abi/issue-8885-elf-x32-ilp32-abi-authority.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/abi/issue-5612-vectorcall-hva-metadata-fail-closed.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/abi/issue-5985-pointer-type-not-aggregate.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/decoder/issue-5994-riscv64-capstone-metadata-authority.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/elf/dt-needed-scan-budget-actual-length.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/elf/issue-4077-riscv-zce-implication.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/elf/issue-4084-riscv-elf-isa-canonical-exact-evidence.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/elf/issue-4170-riscv-isa-versioned-single-letter.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/elf/issue-5684-riscv-mapping-identity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/elf/issue-5925-riscv-attribute-bytes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/elf/issue-6051-riscv-irelative.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/elf/issue-6054-riscv-attributes-section-type.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/elf/issue-6056-unknown-mandatory-tag.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/elf/issue-6060-arch-early-return-tail.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/elf/issue-6061-pt-dynamic-variant-cc.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/elf/issue-6071-variant-cc-tag-required.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/elf/issue-8688-dt-needed-aggregate-string-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/elf/issue-8688-prebudget-entry-limit.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/elf/riscv-target-routing.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/alias/issue-5215-stale-escape-cache.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/analysis-query-app-adapter-metadata-types.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/debug/debug-type-machine-layer-propagation-6190.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/debug/dwarf5-unit-type-header-3810.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/debug/issue-4069-dwarf-base-type-encoding-authority.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/debug/issue-4643-incomplete-debug-type-soft-not-hard.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/demand-driven/issue-4287-recognition-metadata-producer-signal.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/issue-3490-metadata-completeness-contract.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/issue-4179-macho-asm-search-arch-routing.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/issue-4235-macho-function-discovery-arch-routing.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/issue-5279-metadata-producer-completeness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/metadata/objc-protocol-class-properties-3979.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/pointsto/issue-5022-target-metadata-strict.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/summary/escape-fixed-point-6146-6212-3814-5783.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/summary/issue-4773-scalar-escape-flow.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/summary/issue-5274-escape-result-immutability.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/summary/issue-5752-intrinsic-scope-completeness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/summary/issue-5776-escape-instruction-evidence-strict.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/summary/issue-5892-escape-global-like-root-origin.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/types/issue-3876-type-scc-component-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/types/issue-3883-type-numeric-canonicalization.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/types/issue-4705-soft-evidence-weight-type-authority.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/types/issue-4733-type-result-certainty-authority.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/types/issue-5781-type-entity-identity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/integration/issue-2478-abi-prototype-recovery.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/provenance/stack-escape-history.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase9/evidence/issue-4663-symbolic-evidence-scope-metadata.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase9/evidence/issue-5277-compat-family-token-type-discipline.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase9/integration/dev-protocol-wait-scope-6200-6254.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase9/integration/issue-4106-function-scope-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/platform-bytesource.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/reopened-metadata-runtime-contracts.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "AssertionError [ERR_ASSERTION]: Swift metadata pages must be background priority",
+        "owner": "WO-5",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/scpa/swift-generic.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/scpa/x02-declared-metadata-boundaries.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/issue-3709-objc-property-helper-identity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/issue-4238-memoryssa-stack-escape-before-call.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/issue-4547-memoryssa-access-metadata-required.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/issue-4582-compat-bitfield-metadata-strict.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/issue-4649-semantic-proof-metadata-types.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/issue-5290-memoryssa-access-metadata-region-binding.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/issue-5419-memoryssa-metadata-kind-vocabulary.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/stage1/verifier-self-tests.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/stage2/objc-resolver-address-3447.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/stage2/swift-reader-completeness-3448.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/swift-abi-ir.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "Timeout (>15s)",
+        "owner": "WO-5",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/swift-class-vtable-singleton-init-and-overrides.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/swift-runtime-index-identity.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/swift-runtime.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/test-objc-metadata-demand-cancellation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/test-swift-metadata-paged-reader.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/issue-5481-call-graph-self-edge-dedupe.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/unified-metadata-normalizer.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/universal-binary-sectionless.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/universal-binary-source.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/universal-binary.mjs",
+      "runner": "node-script",
+      "lane": "nightly",
+      "needs": [
+        "fixtures:large"
+      ]
+    },
+    {
+      "path": "tests/v6-ios-til-swift-demangle.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-objc-swift-scanner.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-swift-method-resolver.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wave2-binary-strings-chained-program.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wave2-cxx-objc-symbols.test.mjs",
+      "runner": "node-test",
       "lane": "pr-fast"
     }
   ]
