@@ -1,0 +1,10 @@
+{
+  "owner": "WO-5",
+  "tests": [
+    {
+      "path": "tests/bytesource-contract.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    }
+  ]
+}
