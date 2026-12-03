@@ -62,6 +62,59 @@ static void verify_ssa_g14_clobbers(const GoldenIrVector& v) {
   }
 }
 
+
+static void verify_stack_promotion_and_typed_deref() {
+  // 1) Non-escaped -O0 stack slot promotion, 4-space indent, uint32_t 32-bit return, no leaked sp/mem_token params
+  {
+    const uint32_t words[] = {
+        0xd10043ffu, 0xb9000fe0u, 0xb9400fe0u, 0x7100001fu,
+        0x5400008du, 0xb9400fe0u, 0x531f7800u, 0xb9000fe0u,
+        0xb9400fe0u, 0x910043ffu, 0xd65f03c0u,
+    };
+    hex::Arena out, scr;
+    out.init_fixed(g_e2e_out1, sizeof(g_e2e_out1));
+    scr.init_fixed(g_e2e_scr1, sizeof(g_e2e_scr1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = 0x1000u;
+    in.name = "single_if_test";
+    in.abi_variant = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
+
+    IrV2Result r{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scr, in, &r);
+    assert(st == HEX_OK);
+    assert(r.text != nullptr && r.text_len > 0u);
+    assert(std::strstr(r.text, "uint32_t single_if_test(uint32_t a1)") != nullptr ||
+           std::strstr(r.text, "uint32_t single_if_test(uint64_t a1)") != nullptr);
+    assert(std::strstr(r.text, "\n    if (") != nullptr);
+    assert(std::strstr(r.text, "*(a2") == nullptr);
+    assert(std::strstr(r.text, "sv_4") != nullptr);
+  }
+
+  // 2) Typed pointer cast when dereferencing non-pointer uint64_t address
+  {
+    const uint32_t words[] = {0xb9400800u, 0xd65f03c0u};
+    hex::Arena out, scr;
+    out.init_fixed(g_e2e_out1, sizeof(g_e2e_out1));
+    scr.init_fixed(g_e2e_scr1, sizeof(g_e2e_scr1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = 0x2000u;
+    in.name = "load_u32_field";
+    in.abi_variant = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
+
+    IrV2Result r{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scr, in, &r);
+    assert(st == HEX_OK);
+    assert(r.text != nullptr && r.text_len > 0u);
+    assert(std::strstr(r.text, "uint32_t load_u32_field(void* a1)") != nullptr ||
+           std::strstr(r.text, "uint32_t load_u32_field(uint64_t a1)") != nullptr);
+    assert(std::strstr(r.text, "*(a1") == nullptr);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -137,5 +190,6 @@ int main() {
       "fail_types=%u fail_structure=%u fail_print=%u fail_budget=%u fail_oom=%u\n",
       kGoldenIrVectorCount, ok_cnt, fail_decode, fail_cfg, fail_ssa, fail_call_abi,
       fail_types, fail_structure, fail_print, fail_budget, fail_oom);
+  verify_stack_promotion_and_typed_deref();
   return 0;
 }

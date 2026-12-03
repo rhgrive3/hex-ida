@@ -1319,11 +1319,6 @@
       "path": "tests/wave4-decompile-cleanview-pretty.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
-    },
-    {
-      "path": "tests/decompiler/arm64-ir-completeness-and-stack-promotion.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
     }
   ]
 }
