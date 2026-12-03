@@ -83,6 +83,7 @@ const LEGACY_C_TARGETS = [
 // C++20 unified hex_engine.wasm sources.
 const HEX_ENGINE_CPP_SRCS = [
   'cpp/src/core/identity_engine.cpp',
+  'cpp/src/core/page_broker.cpp',
   'cpp/src/cfg/cfg_engine.cpp',
   'cpp/src/cfg/loop_engine.cpp',
   'cpp/src/binary/image_store.cpp',
