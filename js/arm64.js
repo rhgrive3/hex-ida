@@ -125,7 +125,7 @@ function referenceTargetFromOps(base, ops) {
     }
     return null;
   }
-  if (base === 'ldr' && ops.length === 2 && ops[1].k === 'imm' && ops[1].value != null && ops[1].value >= 0n) {
+  if ((base === 'ldr' || base === 'ldrsw') && ops.length === 2 && ops[1].k === 'imm' && ops[1].value != null && ops[1].value >= 0n) {
     return ops[1].value;   // リテラルプール読み込み
   }
   return null;
@@ -135,7 +135,7 @@ function referenceTargetFromOps(base, ops) {
 export function referenceTarget(mn, opsStr) {
   if (!mn) return null;
   const base = mn.toLowerCase();
-  if (!BRANCH_IMM.has(base) && !isCondBranchBase(base) && base !== 'adr' && base !== 'adrp' && base !== 'ldr') {
+  if (!BRANCH_IMM.has(base) && !isCondBranchBase(base) && base !== 'adr' && base !== 'adrp' && base !== 'ldr' && base !== 'ldrsw') {
     return null;
   }
   return referenceTargetFromOps(base, parseOperands(opsStr));
@@ -2480,8 +2480,11 @@ HANDLERS.scvtf = intToFloatHandler('scvtf', true);
 HANDLERS.ucvtf = intToFloatHandler('ucvtf', false);
 HANDLERS.fcvt = (o, ops) => {
   o.title = J('小数の精度を変える', 'Convert float precision');
-  o.pseudo = opShort(ops[0]) + ' = (' + (ops[0] && ops[0].bits === 64 ? 'double' : 'float') + ')' + opShort(ops[1]);
-  o.summary = J('小数の桁数（精度）を変換する。', 'Change between float and double precision.');
+  const dstType = ops[0] && ops[0].bits === 64 ? 'double' : (ops[0] && ops[0].bits === 16 ? 'half' : 'float');
+  o.pseudo = opShort(ops[0]) + ' = (' + dstType + ')' + opShort(ops[1]);
+  o.summary = (ops[0] && ops[0].bits === 16) || (ops[1] && ops[1].bits === 16)
+    ? J('16 ビット半精度（half）を含む小数の桁数（精度）を変換する。', 'Convert floating-point precision (including 16-bit half precision).')
+    : J('小数の桁数（精度）を変換する。', 'Change between float and double precision.');
   o.terms = ['float'];
 };
 
@@ -2880,16 +2883,78 @@ for (const n of ['casal', 'cas', 'casa', 'casl']) {
     o.terms = ['thread', 'atomic'];
   };
 }
-for (const n of ['ldadd', 'ldadda', 'ldaddl', 'ldaddal', 'ldset', 'ldclr', 'ldeor', 'swp', 'swpa', 'swpl', 'swpal']) {
-  HANDLERS[n] = (o, ops) => {
+const LSE_ATOMIC_OPS = Object.freeze({
+  add: { op: '+=', fn: 'atomic_add', ja: '加算', en: 'add' },
+  clr: { op: '&= ~', fn: 'atomic_clr', ja: 'ビットクリア', en: 'bit-clear' },
+  eor: { op: '^=', fn: 'atomic_eor', ja: 'XOR', en: 'XOR' },
+  set: { op: '|=', fn: 'atomic_set', ja: 'ビットセット', en: 'bit-set' },
+  smax: { op: null, fn: 'atomic_smax', ja: '符号付き最大値', en: 'signed max' },
+  smin: { op: null, fn: 'atomic_smin', ja: '符号付き最小値', en: 'signed min' },
+  umax: { op: null, fn: 'atomic_umax', ja: '符号なし最大値', en: 'unsigned max' },
+  umin: { op: null, fn: 'atomic_umin', ja: '符号なし最小値', en: 'unsigned min' },
+});
+
+function lseAtomicSizeLabel(sizeSuffix, regOp) {
+  if (sizeSuffix === 'b') return { bytes: 1, ja: '1 バイト', en: '1-byte' };
+  if (sizeSuffix === 'h') return { bytes: 2, ja: '2 バイト', en: '2-byte' };
+  const bits = regOp && regOp.bits ? regOp.bits : 64;
+  return bits === 32
+    ? { bytes: 4, ja: '4 バイト', en: '4-byte' }
+    : { bytes: 8, ja: '8 バイト', en: '8-byte' };
+}
+
+function lseLoadAtomicHandler(base) {
+  const m = /^(swp|ld(add|clr|eor|set|smax|smin|umax|umin))(?:al|a|l)?(b|h)?$/.exec(base);
+  if (!m) return null;
+  const kind = m[2] || 'swp';
+  const sizeSuffix = m[3] || '';
+  return (o, ops) => {
     const mem = ops.find((x) => x.k === 'mem');
+    const addr = mem ? memExpr(mem) : '';
+    const src = opShort(ops[0]);
+    const dst = opShort(ops[1]);
+    const sz = lseAtomicSizeLabel(sizeSuffix, ops[0]);
     o.title = J('割り込まれずに読み書きする', 'Atomic read-modify-write');
-    o.pseudo = opShort(ops[1]) + ' = atomic(' + (mem ? memExpr(mem) : '') + ', ' + opShort(ops[0]) + ')';
-    o.summary = J(
-      '他のスレッドに邪魔されずに、メモリの値を読んで書き換える。参照カウントの増減などで使われます。',
-      'Read and update memory without another thread getting in between — reference counting, for example.');
+    if (kind === 'swp') {
+      o.pseudo = dst + ' = atomic_swap(*(' + addr + '), ' + src + ')';
+      o.summary = J(
+        '他のスレッドに邪魔されずに、' + addr + ' の ' + sz.ja + 'を読んで ' + dst + ' に返し、' + src + ' と入れ替える。',
+        'Atomically swap the ' + sz.en + ' value at ' + addr + ' with ' + src + ', returning the old value in ' + dst + '.');
+    } else {
+      const info = LSE_ATOMIC_OPS[kind];
+      o.pseudo = dst + ' = ' + info.fn + '(' + addr + ', ' + src + ')';
+      o.summary = J(
+        '他のスレッドに邪魔されずに、' + addr + ' の ' + sz.ja + 'を読み込んで ' + dst + ' に返し、' + src + ' で' + info.ja + 'して書き戻す。',
+        'Atomically read the ' + sz.en + ' value at ' + addr + ' into ' + dst + ', apply ' + info.en + ' with ' + src + ', and store it back.');
+    }
     o.terms = ['thread', 'atomic'];
   };
+}
+
+function lseStoreAtomicHandler(base) {
+  const m = /^st(add|clr|eor|set|smax|smin|umax|umin)l?(b|h)?$/.exec(base);
+  if (!m) return null;
+  const kind = m[1];
+  const sizeSuffix = m[2] || '';
+  const info = LSE_ATOMIC_OPS[kind];
+  return (o, ops) => {
+    const mem = ops.find((x) => x.k === 'mem');
+    const addr = mem ? memExpr(mem) : '';
+    const src = opShort(ops[0]);
+    const sz = lseAtomicSizeLabel(sizeSuffix, ops[0]);
+    o.title = J('割り込まれずに書き換える', 'Atomic memory update');
+    o.pseudo = info.op
+      ? '*' + addr + ' ' + info.op + ' ' + src + ' /* atomic */'
+      : info.fn + '(' + addr + ', ' + src + ')';
+    o.summary = J(
+      '他のスレッドに邪魔されずに、' + addr + ' の ' + sz.ja + 'に ' + src + ' をアトミックに' + info.ja + 'する（元の値は捨てる）。',
+      'Atomically apply ' + info.en + ' with ' + src + ' to the ' + sz.en + ' value at ' + addr + ' (discarding the previous value).');
+    o.terms = ['thread', 'atomic'];
+  };
+}
+
+for (const n of ['ldadd', 'ldadda', 'ldaddl', 'ldaddal', 'ldset', 'ldclr', 'ldeor', 'swp', 'swpa', 'swpl', 'swpal']) {
+  HANDLERS[n] = lseLoadAtomicHandler(n);
 }
 
 /* データ ----------------------------------------------------- */
@@ -2915,6 +2980,11 @@ function familyHandler(base) {
   if (/^(braa|brab|braaz|brabz)$/.test(base)) return HANDLERS.br;
   if (/^(blraa|blrab|blraaz|blrabz)$/.test(base)) return HANDLERS.blr;
   if (/^(stz?2?gm?|ldg)/.test(base)) return mteUnknownHandler;
+  if (/^(?:casp(?:al|a|l)?|cas(?:al|a|l)?(?:b|h)?)$/.test(base)) return HANDLERS.cas;
+  const lseLoad = lseLoadAtomicHandler(base);
+  if (lseLoad) return lseLoad;
+  const lseStore = lseStoreAtomicHandler(base);
+  if (lseStore) return lseStore;
   if (/^ld/.test(base)) return loadStore(true);
   if (/^st/.test(base)) return loadStore(false);
   if (/^f/.test(base)) {

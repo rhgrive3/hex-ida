@@ -52,7 +52,7 @@ function instructionFact(view, start, pc, op, w, image) {
   const sword = (n) => view.getInt16(start + (pc + n) * 2, true);
   const regs = [];
   const reg = (index, words = 1) => regs.push({ index, words });
-  let reference = null, branch = null, invoke = null;
+  let reference = null, branch = null, invoke = null, filledNewArrayCount = null;
 
   if (op === 0x01 || op === 0x04 || op === 0x07) { const n = op === 0x04 ? 2 : 1; reg((fmt >> 4) & 15, n); reg(fmt & 15, n); }
   else if (op === 0x02 || op === 0x05 || op === 0x08) { const n = op === 0x05 ? 2 : 1; reg(word(1), n); reg(fmt, n); }
@@ -61,7 +61,7 @@ function instructionFact(view, start, pc, op, w, image) {
   else if (op === 0x12) reg(fmt & 15);
   else if (op === 0x13 || op === 0x14 || op === 0x1a || op === 0x1d || op === 0x1e || op === 0x1f || op === 0x22 || op === 0x26) reg(fmt);
   else if (op === 0x20 || op === 0x21 || op === 0x23) { reg(fmt & 15); reg((fmt >> 4) & 15); }
-  else if (op === 0x24) { const count=(fmt>>4)&15, packed=word(2), rs=[packed&15,(packed>>4)&15,(packed>>8)&15,(packed>>12)&15,fmt&15]; for(let i=0;i<Math.min(count,5);i++) reg(rs[i]); }
+  else if (op === 0x24) { const count=(fmt>>4)&15, packed=word(2), rs=[packed&15,(packed>>4)&15,(packed>>8)&15,(packed>>12)&15,fmt&15]; filledNewArrayCount = count; for(let i=0;i<Math.min(count,5);i++) reg(rs[i]); }
   else if (op === 0x25) { const count=fmt, first=word(2); for(let i=0;i<count;i++) reg(first+i); }
   else if (op >= 0x44 && op <= 0x51) { const packed=word(1), relative=op-0x44, variant=relative%7, wide=variant===1; reg(fmt, wide?2:1); reg(packed&255); reg(packed>>8); }
   else if (op === 0x16) reg(fmt, 2);
@@ -79,6 +79,9 @@ function instructionFact(view, start, pc, op, w, image) {
   else if (op >= 0x52 && op <= 0x6d) reference = { kind: 'field', index: word(1) };
   else if (op >= 0x6e && op <= 0x72) reference = { kind: 'method', index: word(1) };
 
+  const zeroBranchOffset = (op === 0x28 && fmt === 0) || ((op === 0x29 || (op >= 0x32 && op <= 0x3d)) && sword(1) === 0);
+  const reservedHighByteNonZero = (op === 0x0e || op === 0x29 || op === 0x2a) && fmt !== 0;
+
   if (op === 0x28) branch = (pc + (fmt >= 128 ? fmt - 256 : fmt)) * 2;
   else if (op === 0x29 || (op >= 0x32 && op <= 0x3d)) branch = (pc + sword(1)) * 2;
   else if (op === 0x2a) branch = (pc + view.getInt32(start + (pc + 1) * 2, true)) * 2;
@@ -87,10 +90,12 @@ function instructionFact(view, start, pc, op, w, image) {
     const count = (fmt >> 4) & 15, packed = word(2), methodIndex = word(1);
     const registers = [packed & 15, (packed >> 4) & 15, (packed >> 8) & 15, (packed >> 12) & 15, fmt & 15].slice(0, Math.min(count, 5));
     const target = image.methods?.[methodIndex] ?? null;
+    const targetDef = methodEntry(image, methodIndex);
     const params = Array.isArray(target?.proto?.params) ? target.proto.params : null;
     const isStatic = op === 0x71;
     invoke = {
       count, registers, methodIndex, params, isStatic,
+      targetIsStatic: targetDef ? !!(targetDef.accessFlags & ACC_STATIC) : null,
       expectedWords: params ? params.reduce((sum, type) => sum + typeWords(type), isStatic ? 0 : 1) : null,
       resultKind: returnKind(target?.proto?.returnType),
     };
@@ -98,6 +103,7 @@ function instructionFact(view, start, pc, op, w, image) {
 
   return {
     offset: pc * 2, opcode: op, width: w, regs, reference, branch, invoke,
+    filledNewArrayCount, zeroBranchOffset, reservedHighByteNonZero,
     moveResult: op === 0x0a ? 'single' : op === 0x0b ? 'wide' : op === 0x0c ? 'object' : null,
     moveException: op === 0x0d,
     returnKind: op === 0x0e ? 'void' : op === 0x0f ? 'single' : op === 0x10 ? 'wide' : op === 0x11 ? 'object' : null,
@@ -227,6 +233,9 @@ export function validateDexMethod(decoded) {
     const fact = facts[i];
     for (const r of fact.regs) if (!Number.isSafeInteger(r.index) || r.index < 0 || r.index + r.words > meta.registersSize) errors.push(finding(r.words === 2 ? 'dex-wide-register-pair-out-of-range' : 'dex-register-out-of-range', { offset: fact.offset, index: r.index, words: r.words, registersSize: meta.registersSize }));
     if (fact.reference) { const size = tableSize(meta, fact.reference.kind); if (!Number.isSafeInteger(size) || fact.reference.index < 0 || fact.reference.index >= size) errors.push(finding('dex-reference-index-out-of-range', { offset: fact.offset, ...fact.reference, size })); }
+    if (fact.reservedHighByteNonZero) errors.push(finding('dex-reserved-high-byte-nonzero', { offset: fact.offset, opcode: fact.opcode }));
+    if (fact.zeroBranchOffset) errors.push(finding('dex-zero-branch-offset', { offset: fact.offset, opcode: fact.opcode }));
+    if (fact.filledNewArrayCount != null && fact.filledNewArrayCount > 5) errors.push(finding('dex-filled-new-array-count-invalid', { offset: fact.offset, count: fact.filledNewArrayCount }));
     if (fact.branch != null && codeBytes != null) {
       if (!Number.isSafeInteger(fact.branch) || fact.branch < 0 || fact.branch >= codeBytes) errors.push(finding('dex-branch-target-out-of-range', { offset: fact.offset, targetOffset: fact.branch, codeBytes }));
       else if (meta.scanComplete && !boundaries.has(fact.branch)) errors.push(finding('dex-branch-target-not-instruction-boundary', { offset: fact.offset, targetOffset: fact.branch }));
@@ -236,6 +245,8 @@ export function validateDexMethod(decoded) {
       if (fact.invoke.count > 5) errors.push(finding('dex-invoke-argument-count-invalid', { offset: fact.offset, count: fact.invoke.count }));
       if (fact.invoke.count > meta.outsSize) errors.push(finding('dex-invoke-outs-size-exceeded', { offset: fact.offset, count: fact.invoke.count, outsSize: meta.outsSize }));
       if (fact.invoke.expectedWords != null && fact.invoke.count !== fact.invoke.expectedWords) errors.push(finding('dex-invoke-argument-count-mismatch', { offset: fact.offset, count: fact.invoke.count, expectedWords: fact.invoke.expectedWords }));
+      if (fact.invoke.isStatic && fact.invoke.targetIsStatic === false) errors.push(finding('dex-invoke-static-non-static-target', { offset: fact.offset, methodIndex: fact.invoke.methodIndex }));
+      if (!fact.invoke.isStatic && fact.invoke.targetIsStatic === true) errors.push(finding('dex-invoke-instance-static-target', { offset: fact.offset, methodIndex: fact.invoke.methodIndex }));
       if (fact.invoke.params && fact.invoke.count === fact.invoke.expectedWords) {
         let at = fact.invoke.isStatic ? 0 : 1;
         for (const type of fact.invoke.params) { if (typeWords(type) === 2 && fact.invoke.registers[at + 1] !== fact.invoke.registers[at] + 1) errors.push(finding('dex-invoke-wide-argument-register-pair-invalid', { offset: fact.offset, register: fact.invoke.registers[at] ?? null })); at += typeWords(type); }
@@ -249,7 +260,14 @@ export function validateDexMethod(decoded) {
       else if (producerKind && producerKind !== fact.moveResult) errors.push(finding('dex-move-result-category-mismatch', { offset: fact.offset, actual: fact.moveResult, expected: producerKind }));
       else if (!producerKind) partialReasons.push(finding('dex-move-result-category-unresolved', { offset: fact.offset }));
     }
-    if (fact.moveException && meta.exceptionComplete && !meta.handlers.some((h) => h.target === fact.offset)) errors.push(finding('dex-move-exception-not-handler-entry', { offset: fact.offset }));
+    if (fact.moveException) {
+      if (meta.exceptionComplete && !meta.handlers.some((h) => h.target === fact.offset)) errors.push(finding('dex-move-exception-not-handler-entry', { offset: fact.offset }));
+      if (i > 0) {
+        const prevOp = facts[i - 1].opcode;
+        const prevTerminates = prevOp === 0x27 || prevOp === 0x28 || prevOp === 0x29 || prevOp === 0x2a || (prevOp >= 0x0e && prevOp <= 0x11);
+        if (!prevTerminates) errors.push(finding('dex-move-exception-control-flow-entry-invalid', { offset: fact.offset }));
+      }
+    }
     if (fact.returnKind) { const expected = returnKind(meta.methodReturn); if (expected && expected !== fact.returnKind) errors.push(finding('dex-return-category-mismatch', { offset: fact.offset, actual: fact.returnKind, expected })); else if (!expected) partialReasons.push(finding('dex-return-category-unresolved', { offset: fact.offset })); }
   }
 

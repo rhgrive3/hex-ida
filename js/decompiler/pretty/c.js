@@ -93,7 +93,19 @@ function printPointerAsUintptr(node, opts, ptrSet, ptrMemo) {
 }
 
 export function integerText(v, bits = 64, signed = null) {
-  const n = BigInt(v);
+  let n;
+  if (typeof v === 'bigint') {
+    n = v;
+  } else if (typeof v === 'number') {
+    if (!Number.isFinite(v) || !Number.isInteger(v)) return '0';
+    try { n = BigInt(v); } catch { return '0'; }
+  } else if (typeof v === 'string') {
+    const trimmed = v.trim();
+    if (!trimmed) return '0';
+    try { n = BigInt(trimmed); } catch { return '0'; }
+  } else {
+    return '0';
+  }
   const width = Math.max(1, Number(bits || 64));
   const sv = BigInt.asIntN(width, n);
   if (signed === true && sv >= -9n && sv <= 99n) return sv.toString();
@@ -175,6 +187,15 @@ function moduloArithmeticExpression(n, opts, parentPrec, ptrSet, ptrMemo) {
     ? `(${arithmetic})${leftText} << ${rightText}`
     : `(${arithmetic})${leftText} ${OP_TEXT[n.op]} (${arithmetic})${rightText}`;
   const exactWidth = bits === 32 || bits === 64 || bits === 8 || bits === 16 || bits === 128;
+  if (!exactWidth) {
+    const mask = (1n << BigInt(bits)) - 1n;
+    const maskText = bits > 64
+      ? integerText(mask, 128, false)
+      : (mask <= 9n ? mask.toString() : `0x${mask.toString(16).toUpperCase()}${bits > 32 ? 'ULL' : ''}`);
+    const masked = `((${raw}) & ${maskText})`;
+    if (n.signed === true) return wrap(`(${exactSignedType(bits)})${masked}`, PREC.unary, parentPrec);
+    return wrap(masked, PREC.and, parentPrec);
+  }
   const needsTruncation = !(exactWidth && arithmetic === exactUnsignedType(bits));
   const truncated = needsTruncation ? `(${exactUnsignedType(bits)})(${raw})` : `(${raw})`;
   if (n.signed === true) return wrap(`(${exactSignedType(bits)})${truncated}`, PREC.unary, parentPrec);
@@ -474,15 +495,41 @@ function sanitizeCallableIdent(name, fallback = 'unknown_call') {
   return clean || fallback;
 }
 
+const MAX_PRINT_DEPTH = 256;
+let activePrintDepth = 0;
+let activePrintNodes = null;
+
 export function printExpression(n, parentPrec = 0, opts = {}) {
-  if (!n) return 'unknown';
+  if (!n || typeof n !== 'object') return 'unknown';
   const ptrSet = normalizePointerVarSet(opts?.pointerVarNames);
   const ptrMemo = new Map();
-  return printExpr(n, parentPrec, opts, ptrSet, ptrMemo);
+  const prevDepth = activePrintDepth;
+  const prevNodes = activePrintNodes;
+  activePrintDepth = 0;
+  activePrintNodes = new Set();
+  try {
+    return printExpr(n, parentPrec, opts, ptrSet, ptrMemo);
+  } finally {
+    activePrintDepth = prevDepth;
+    activePrintNodes = prevNodes;
+  }
 }
 
 function printExpr(n, parentPrec, opts, ptrSet, ptrMemo) {
-  if (!n) return 'unknown';
+  if (!n || typeof n !== 'object') return 'unknown';
+  if (activePrintDepth >= MAX_PRINT_DEPTH) return 'unknown';
+  if (activePrintNodes && activePrintNodes.has(n)) return 'unknown';
+  activePrintDepth += 1;
+  if (activePrintNodes) activePrintNodes.add(n);
+  try {
+    return printExprBody(n, parentPrec, opts, ptrSet, ptrMemo);
+  } finally {
+    activePrintDepth -= 1;
+    if (activePrintNodes) activePrintNodes.delete(n);
+  }
+}
+
+function printExprBody(n, parentPrec, opts, ptrSet, ptrMemo) {
   switch (n.kind) {
     case 'const': return integerText(n.value, n.bits, n.signed);
     case 'float-const': return floatText(n.value, n.bits);
@@ -540,6 +587,14 @@ function printExpr(n, parentPrec, opts, ptrSet, ptrMemo) {
       if (opLower === 'is-nonzero' || opLower === 'is_nonzero') {
         const inner = parenthesizeBitwiseOperand(printExpr(n.arg, PREC.ne, opts, ptrSet, ptrMemo));
         return wrap(`${inner} != 0`, PREC.ne, parentPrec);
+      }
+      if (opLower === 'fbitcast') {
+        const dstBits = normalizedIntegerWidth(n.bits);
+        const is32 = dstBits <= 32;
+        const ft = is32 ? 'float' : 'double';
+        const ut = is32 ? 'uint32_t' : 'uint64_t';
+        const inner = printExpr(n.arg, 0, opts, ptrSet, ptrMemo);
+        return `((union { ${ft} f; ${ut} u; }){ .f = (${ft})(${inner}) }.u)`;
       }
       if (opLower === 'trunc' || opLower === 'zext' || opLower === 'sext') {
         if (n.arg?.floating === true || n.arg?.float === true
@@ -642,6 +697,12 @@ function printExpr(n, parentPrec, opts, ptrSet, ptrMemo) {
         ? printPointerAsUintptr(effRight, opts, ptrSet, ptrMemo)
         : printExpr(effRight, p + (needsRightParens ? 1 : 0), opts, ptrSet, ptrMemo));
       return wrap(`${left} ${OP_TEXT[n.op] || n.op} ${right}`, p, parentPrec);
+    }
+    case 'cast': {
+      const typeStr = typeof n.type === 'string' && n.type.trim() ? n.type.trim() : null;
+      const inner = printExpr(n.arg ?? n.value ?? n.expr, PREC.unary, opts, ptrSet, ptrMemo);
+      if (!typeStr) return inner;
+      return wrap(`(${typeStr})${inner}`, PREC.unary, parentPrec);
     }
     case 'select': {
       const text = `${printExpr(n.condition, PREC.select + 1, opts, ptrSet, ptrMemo)} ? ${printExpr(n.whenTrue, PREC.select, opts, ptrSet, ptrMemo)} : ${printExpr(n.whenFalse, PREC.select, opts, ptrSet, ptrMemo)}`;

@@ -1282,22 +1282,53 @@ function signatureTypeNames(signature, precleanedSig = null) {
 }
 
 /* Parameter names of `returnType name(uint64 a1, uint32 a2)`, if any. */
+function findParamMatchingParen(text, openIndex) {
+  let depth = 0;
+  for (let i = openIndex; i < text.length; i++) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')') { depth--; if (depth === 0) return i; }
+  }
+  return -1;
+}
+
 export function parameterNames(signature) {
   const text = String(signature ?? '');
-  const open = text.indexOf('(');
-  if (open < 0) return [];
-  let depth = 0;
+  let pos = 0;
+  let open = -1;
   let close = -1;
-  for (let i = open; i < text.length; i++) {
-    if (text[i] === '(') depth++;
-    else if (text[i] === ')') { depth--; if (!depth) { close = i; break; } }
+  while (pos < text.length) {
+    const idx = text.indexOf('(', pos);
+    if (idx < 0) break;
+    const end = findParamMatchingParen(text, idx);
+    if (end < 0) return [];
+    const before = text.slice(pos, idx);
+    if (/(?:__attribute__|__declspec|__asm__|alignas|_Alignas)\s*$/.test(before)) {
+      pos = end + 1;
+      continue;
+    }
+    open = idx;
+    close = end;
+    break;
   }
-  if (close < 0) return [];
+  if (open < 0 || close < 0) return [];
   const names = [];
-  for (const group of text.slice(open + 1, close).split(',')) {
-    const tokens = [...declarationBearingSource(group).matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)].map((m) => m[0]);
-    const name = tokens.filter((token) => !KEYWORDS.has(token) && !FIXED_WIDTH_TYPES.has(token)).at(-1);
-    if (name) names.push(name);
+  const paramsSrc = text.slice(open + 1, close);
+  for (const rawGroup of splitTopLevelCommas(paramsSrc)) {
+    const cleaned = declarationBearingSource(rawGroup).trim();
+    if (!cleaned || cleaned === '...' || cleaned === 'void') continue;
+    const fnPtrMatch = /\(\s*(?:\*+|\^)\s*(?:(?:const|volatile|restrict)\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])*\s*\)\s*\(/.exec(cleaned);
+    if (fnPtrMatch) {
+      const candidate = fnPtrMatch[1];
+      if (!KEYWORDS.has(candidate) && !FIXED_WIDTH_TYPES.has(candidate)) names.push(candidate);
+      continue;
+    }
+    if (/\(\s*(?:\*+|\^)\s*(?:const|volatile|restrict|\s)*\)\s*\(/.test(cleaned)) continue;
+    const withoutArrays = cleaned.replace(/\[[^\]]*\]/g, '').trim();
+    if (/\*\s*(?:(?:const|volatile|restrict)\s*)*$/.test(withoutArrays)) continue;
+    const allTokens = [...withoutArrays.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)].map((m) => m[0]);
+    if (allTokens.length < 2) continue;
+    const last = allTokens[allTokens.length - 1];
+    if (!KEYWORDS.has(last) && !FIXED_WIDTH_TYPES.has(last)) names.push(last);
   }
   return names;
 }

@@ -250,7 +250,7 @@ static bool verify_sdiv32(int64_t magic_s, uint32_t post_shift, bool add_x_fixup
   const int32_t c32 = static_cast<int32_t>(C);
   const int32_t boundaries[] = {
       0, 1, -1, 2, -2,
-      c32 - 1, c32, c32 + 1,
+      c32 - 1, c32, (c32 < 0x7FFFFFFF) ? (c32 + 1) : c32,
       -c32 - 1, -c32, -c32 + 1,
       0x7FFFFFFE, 0x7FFFFFFF,
       static_cast<int32_t>(0x80000000u),

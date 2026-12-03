@@ -46,11 +46,11 @@ function decodeAddSubThisImm(bytes, off) {
 function decodeRelJmp(bytes, off, baseVa) {
   if (off + 2 <= bytes.length && bytes[off] === 0xeb) {
     const rel8 = readI8(bytes, off + 1);
-    return { targetVa: baseVa + BigInt(off + 2 + rel8), len: 2 };
+    return { targetVa: BigInt.asUintN(64, baseVa + BigInt(off + 2 + rel8)), len: 2 };
   }
   if (off + 5 <= bytes.length && bytes[off] === 0xe9) {
     const rel32 = readI32(bytes, off + 1);
-    return { targetVa: baseVa + BigInt(off + 5 + rel32), len: 5 };
+    return { targetVa: BigInt.asUintN(64, baseVa + BigInt(off + 5 + rel32)), len: 5 };
   }
   return null;
 }
@@ -72,12 +72,14 @@ export function matchX8664CxxThunk(codeBytes, funcVa = 0n) {
 
   let fixedDelta = 0;
   let hasFixed = false;
+  let fixedThisReg = null;
   let insnCount = off > 0 ? 1 : 0;
 
   const adj = decodeAddSubThisImm(bytes, off);
   if (adj) {
     fixedDelta = adj.delta;
     hasFixed = true;
+    fixedThisReg = adj.thisReg;
     off += adj.len;
     insnCount++;
   }
@@ -100,7 +102,7 @@ export function matchX8664CxxThunk(codeBytes, funcVa = 0n) {
 
   // Pattern 2/3: Virtual or Virtual-Mixed thunk:
   //   mov rax, [rdi] (48 8B 07) ; add rdi, [rax + disp8/disp32] (48 03 78 disp8 | 48 03 B8 disp32) ; jmp rel
-  if (off + 3 <= bytes.length && bytes[off] === 0x48 && bytes[off + 1] === 0x8b && bytes[off + 2] === 0x07) {
+  if ((!hasFixed || fixedThisReg === 'rdi') && off + 3 <= bytes.length && bytes[off] === 0x48 && bytes[off + 1] === 0x8b && bytes[off + 2] === 0x07) {
     off += 3;
     insnCount++;
     let vcallOffset = null;

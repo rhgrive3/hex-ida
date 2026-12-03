@@ -1,20 +1,20 @@
 function fail(code) { throw new TypeError(code); }
 
-function readCompressed(bytes, offset, code) {
+function readCompressed(bytes, offset, code, checkMinimal = true) {
   if (!Number.isSafeInteger(offset) || offset < 0 || offset >= bytes.length) fail(code);
   const b0 = bytes[offset];
   if ((b0 & 0x80) === 0) return { value:b0, next:offset + 1 };
   if ((b0 & 0xc0) === 0x80) {
     if (offset + 1 >= bytes.length) fail(code);
     const value = ((b0 & 0x3f) << 8) | bytes[offset + 1];
-    if (value < 0x80) fail(code);
+    if (checkMinimal && value < 0x80) fail(code);
     return { value, next:offset + 2 };
   }
   if ((b0 & 0xe0) === 0xc0) {
     if (offset + 3 >= bytes.length) fail(code);
     const value = ((b0 & 0x1f) * 0x1000000) + (bytes[offset + 1] << 16)
       + (bytes[offset + 2] << 8) + bytes[offset + 3];
-    if (value < 0x4000) fail(code);
+    if (checkMinimal && value < 0x4000) fail(code);
     return { value, next:offset + 4 };
   }
   fail(code);
@@ -51,7 +51,7 @@ function consumeCustomMods(bytes, offset, code, typeDefOrRefRowCounts = null) {
 }
 
 function readCompressedSigned(bytes, offset, code) {
-  const parsed = readCompressed(bytes, offset, code);
+  const parsed = readCompressed(bytes, offset, code, false);
   const width = parsed.next - offset;
   const u = parsed.value;
   let value;
@@ -59,8 +59,10 @@ function readCompressedSigned(bytes, offset, code) {
     value = (u & 1) ? ((u >> 1) - 64) : (u >> 1);
   } else if (width === 2) {
     value = (u & 1) ? ((u >> 1) - 8192) : (u >> 1);
+    if (value >= -64 && value <= 63) fail(code);
   } else {
     value = (u & 1) ? ((u >>> 1) - 268435456) : (u >>> 1);
+    if (value >= -8192 && value <= 8191) fail(code);
   }
   return { next: parsed.next, value };
 }

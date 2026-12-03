@@ -8,13 +8,16 @@ const RETURN_ADDRESS_HINT_REGISTERS = Object.freeze(['x1', 'x5']);
  */
 export function riscv64HasReturnAddressStackPopHint(fields) {
   return fields?.op === 'jalr'
-    && fields.rd === 'x0'
-    && RETURN_ADDRESS_HINT_REGISTERS.includes(fields.rs1);
+    && typeof fields.rd === 'string'
+    && fields.rd.length > 0
+    && RETURN_ADDRESS_HINT_REGISTERS.includes(fields.rs1)
+    && (!RETURN_ADDRESS_HINT_REGISTERS.includes(fields.rd) || fields.rd !== fields.rs1);
 }
 
 /** Standard LP64 return sequence represented by the frozen RV64 profile. */
 export function riscv64IsStandardReturn(fields) {
   return riscv64HasReturnAddressStackPopHint(fields)
+    && fields.rd === 'x0'
     && fields.rs1 === 'x1'
     && fields.imm === 0n;
 }

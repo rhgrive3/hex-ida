@@ -9,7 +9,7 @@
 // canonical machine `type` here, because naming the managed-heap address type is
 // #8836's owned scope.
 
-import { parseJvmMethodDescriptor } from './descriptors.js';
+import { parseJvmFieldDescriptor, parseJvmMethodDescriptor } from './descriptors.js';
 
 function cpEntry(jvmClass, index) {
   const pool = jvmClass?.constantPool;
@@ -34,6 +34,16 @@ function validUnqualifiedName(name) {
 function validInternalClassName(name) {
   if (typeof name !== 'string' || name.length === 0) return false;
   return name.split('/').every(validUnqualifiedName);
+}
+
+function validArrayClassName(name) {
+  if (typeof name !== 'string' || !name.startsWith('[')) return false;
+  try {
+    parseJvmFieldDescriptor(name);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const PRIMITIVE_VALUE_TYPES = Object.freeze(Object.assign(Object.create(null), {
@@ -122,7 +132,8 @@ export function resolveJvmMethodSignature(jvmClass, cpIndex, { dispatchKind } = 
   const owner = utf8Value(jvmClass, ownerClass.nameIndex);
   const name = utf8Value(jvmClass, nameAndType.nameIndex);
   const descriptor = utf8Value(jvmClass, nameAndType.descriptorIndex);
-  if (!validInternalClassName(owner) || !validUnqualifiedName(name)) return null;
+  const ownerValid = validInternalClassName(owner) || (dispatchKind === 'virtual' && validArrayClassName(owner));
+  if (!ownerValid || !validUnqualifiedName(name)) return null;
   // JVMS §4.4.2 / §6.5: `<clinit>` is never callable by any invoke instruction,
   // and `<init>` is only callable via `invokespecial` on a CONSTANT_Methodref_info (tag 10).
   if (name === '<clinit>') return null;

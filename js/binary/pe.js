@@ -419,15 +419,17 @@ export function parsePE(input, options = {}) {
     // would otherwise hide.
     const previous = prevSectionLayout;
     const misaligned = sectionAlignment > 0 && virtualAddress % sectionAlignment !== 0;
+    const overlapsHeaders = virtualAddress < sizeOfHeaders;
     const outOfOrder = previous !== null && startRva < previous.end;
-    if (!virtualRangeInvalid) {
+    if (!virtualRangeInvalid && !overlapsHeaders) {
       prevSectionLayout = previous === null || endRva > previous.end
         ? { start: startRva, end: endRva }
         : { start: startRva, end: previous.end };
     }
-    const violatesLayout = misaligned || outOfOrder;
+    const violatesLayout = misaligned || overlapsHeaders || outOfOrder;
     if (violatesLayout) {
       const layoutReason = misaligned ? 'pe:section-virtual-address-misaligned'
+        : overlapsHeaders ? 'pe:section-overlaps-headers'
         : startRva < previous.start ? 'pe:section-table-not-ascending'
         : 'pe:section-virtual-range-overlap';
       image.metadata.peMetadata ||= { complete: true, reasons: [] };

@@ -195,7 +195,7 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
           addr: null,
           note: null,
         };
-        if (oflags & HEX_CV_OUT_ORIG_IDX_NEG1) {
+        if (oflags & (HEX_CV_OUT_ORIG_IDX_NEG1 | HEX_CV_OUT_SYNTHETIC)) {
           obj._origIdx = -1;
         }
         outLines[i] = obj;
@@ -211,7 +211,40 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
       if (typeof orig === 'string') {
         outLines[i] = text;
       } else {
-        outLines[i] = orig.text === text ? orig : { ...orig, text };
+        let outObj = orig.text === text ? orig : { ...orig, text };
+        const mulM = / \/\* ×(\d+) \*\/$/.exec(text);
+        if (mulM && orig.text !== text) {
+          const count = Number(mulM[1]);
+          if (count > 1 && origIdx + count <= len) {
+            const addrList = [];
+            const addrSeen = new Set();
+            const rowList = [];
+            const rowSeen = new Set();
+            const addAddr = (a) => {
+              if (a === null || a === undefined || a === '') return;
+              const k = String(a);
+              if (!addrSeen.has(k)) { addrSeen.add(k); addrList.push(a); }
+            };
+            const addRow = (r) => {
+              if (r === null || r === undefined) return;
+              const k = String(r);
+              if (!rowSeen.has(k)) { rowSeen.add(k); rowList.push(r); }
+            };
+            for (let k = origIdx; k < origIdx + count; k++) {
+              const it = lines[k];
+              if (!it || typeof it !== 'object') continue;
+              if (Array.isArray(it.source?.addresses)) { for (const a of it.source.addresses) addAddr(a); }
+              addAddr(it.addr);
+              if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
+              addRow(it.row);
+            }
+            if (addrList.length > 0 || rowList.length > 0) {
+              const prevSrc = (outObj.source && typeof outObj.source === 'object') ? outObj.source : {};
+              outObj = { ...outObj, source: { ...prevSrc, addresses: addrList, rows: rowList } };
+            }
+          }
+        }
+        outLines[i] = outObj;
       }
     }
   }

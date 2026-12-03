@@ -21,14 +21,18 @@ const MAX_LOOKUP_PARSE_CACHE = 512;
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 const HAS_LETTER_DIGIT_PCT_RE = /[\p{L}\p{N}%]/u;
 const LITERAL_ADDR_RE = /\b(?:0[xX]|global_)([0-9A-Fa-f]{3,16})[uUlL]*\b/g;
-const C_ESCAPE_NEEDED_RE = /[\\"\n\r\t]/;
-const C_ESCAPE_GLOBAL_RE = /[\\"\n\r\t]/g;
+const C_ESCAPE_NEEDED_RE = /[\\"\x00-\x1f\x7f]/;
+const C_ESCAPE_GLOBAL_RE = /[\\"\x00-\x1f\x7f]/g;
 const C_ESCAPE_MAP = {
   '\\': '\\\\',
   '"': '\\"',
   '\n': '\\n',
   '\r': '\\r',
   '\t': '\\t',
+  '\x07': '\\a',
+  '\b': '\\b',
+  '\f': '\\f',
+  '\v': '\\v',
 };
 const GLOBAL_PREFIX_RE = /^&?\s*global_/;
 const INT_SUFFIX_RE = /[uUlL]+$/;
@@ -82,7 +86,7 @@ export function decodeCString(bytes, maxLen = MAX_STRING_BYTES) {
 export function cStringLiteral(text) {
   const s = String(text);
   if (!C_ESCAPE_NEEDED_RE.test(s)) return `"${s}"`;
-  return `"${s.replace(C_ESCAPE_GLOBAL_RE, (ch) => C_ESCAPE_MAP[ch])}"`;
+  return `"${s.replace(C_ESCAPE_GLOBAL_RE, (ch) => C_ESCAPE_MAP[ch] ?? `\\x${ch.charCodeAt(0).toString(16).padStart(2, '0')}`)}"`;
 }
 
 /** Hex literals in decompiled lines that could be data addresses. */
@@ -114,7 +118,12 @@ function toBig(v) {
     if (!Number.isInteger(v)) return null;
     try { return BigInt(v); } catch { return null; }
   }
-  try { return BigInt(v); } catch { return null; }
+  if (typeof v === 'string') {
+    const trimmed = v.trim();
+    if (!trimmed) return null;
+    try { return BigInt(trimmed); } catch { return null; }
+  }
+  return null;
 }
 
 function getRegionIndex(regions) {
@@ -152,6 +161,8 @@ function getRegionIndex(regions) {
 
 /** Read-only, non-executable, file-backed region holding `addr`, if any. */
 export function stringRegionFor(regions, addr) {
+  const target = toBig(addr);
+  if (target == null) return null;
   const idx = getRegionIndex(regions);
   if (!idx || idx.entries.length === 0) return null;
 
@@ -162,9 +173,9 @@ export function stringRegionFor(regions, addr) {
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
       const e = sorted[mid];
-      if (addr < e.start) {
+      if (target < e.start) {
         hi = mid - 1;
-      } else if (addr >= e.end) {
+      } else if (target >= e.end) {
         lo = mid + 1;
       } else {
         return { start: e.start, size: e.size, off: e.off };
@@ -177,7 +188,7 @@ export function stringRegionFor(regions, addr) {
   const entries = idx.entries;
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
-    if (addr >= e.start && addr < e.end) return { start: e.start, size: e.size, off: e.off };
+    if (target >= e.start && target < e.end) return { start: e.start, size: e.size, off: e.off };
   }
   return null;
 }

@@ -159,7 +159,11 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
 
   function labelTarget(frame, effect, field = 'targetOffset') {
     if (frame.kind === 'loop') { effect[field] = frame.bodyOffset; return; }
-    if (frame.kind === 'function') { effect[field] = null; effect.targetKind = 'function-exit'; return; }
+    if (frame.kind === 'function') {
+      effect.targetKind = 'function-exit';
+      frame.pendingBranches.push({ effect, field });
+      return;
+    }
     frame.pendingBranches.push({ effect, field });
   }
 
@@ -233,7 +237,8 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         const continuation = pos;
         frame.endOffset = opOffset;
         frame.continuationOffset = continuation;
-        for (const pending of frame.pendingBranches) pending.effect[pending.field] = continuation;
+        const branchTarget = frame.kind === 'function' ? opOffset : continuation;
+        for (const pending of frame.pendingBranches) pending.effect[pending.field] = branchTarget;
         if (frame.kind === 'if' && frame.ifEffect && !frame.elseSeen) frame.ifEffect.falseTargetOffset = continuation;
         if (frame.kind === 'function') {
           if (pos !== bytecode.length) fail('wasm-trailing-bytes-after-function-end');
@@ -258,11 +263,6 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         if (opcode === 0x0d) { consumedValues.push({ id: 'cond', bits: 32 }); consume(1); }
         const labelTypes = targetFrame.kind === 'loop' ? targetFrame.params : targetFrame.results;
         if (labelTypes.length) {
-          preChargedValues += labelTypes.length;
-          budget.chargeValues(labelTypes.length);
-          for (let i = labelTypes.length - 1; i >= 0; i--) {
-            consumedValues.push({ id: `branch_${i}`, bits: typeBits(labelTypes[i]), type: labelTypes[i] });
-          }
           consume(labelTypes.length, 'wasm-stack-underflow-branch');
           if (opcode === 0x0d) produce(labelTypes.length);
         }
@@ -289,11 +289,6 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         const defaultTargetFrame = controlStack[controlStack.length - 1 - labelDepths.at(-1)];
         const tableLabelTypes = defaultTargetFrame.kind === 'loop' ? defaultTargetFrame.params : defaultTargetFrame.results;
         if (tableLabelTypes.length) {
-          preChargedValues += tableLabelTypes.length;
-          budget.chargeValues(tableLabelTypes.length);
-          for (let i = tableLabelTypes.length - 1; i >= 0; i--) {
-            consumedValues.push({ id: `branch_${i}`, bits: typeBits(tableLabelTypes[i]), type: tableLabelTypes[i] });
-          }
           consume(tableLabelTypes.length, 'wasm-stack-underflow-branch');
         }
         const ce = { kind: 'switch', targetOffsets: new Array(labelDepths.length - 1).fill(null), defaultTargetOffset: null, labelDepths: labelDepths.slice(0, -1), defaultLabelDepth: labelDepths.at(-1) };
@@ -412,10 +407,10 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         else { mnemonic = 'global.set'; if (!globals[r.value].mutable) fail('wasm-write-immutable-global'); consumedValues.push({ id: 'value', bits: typeBits(t), type: t }); consume(1); locationWrites.push({ kind: 'global', index: r.value, bits: typeBits(t), type: t }); }
         break;
       }
-      case 0x28: case 0x29: case 0x2a: case 0x2b: case 0x2c: case 0x2d: case 0x2e: case 0x2f: {
+      case 0x28: case 0x29: case 0x2a: case 0x2b: case 0x2c: case 0x2d: case 0x2e: case 0x2f: case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: {
         const memarg = decodeWasmMemarg(bytecode, pos); pos = memarg.nextOffset;
         const memory = validateWasmMemoryInstruction(memoryContext, opcode, memarg.align, memarg.memoryIndex);
-        const bits = (opcode === 0x29 || opcode === 0x2b) ? 64 : 32; const byteWidth = opcode === 0x2c || opcode === 0x2d ? 1 : opcode === 0x2e || opcode === 0x2f ? 2 : bits / 8;
+        const bits = (opcode === 0x29 || opcode === 0x2b || (opcode >= 0x30 && opcode <= 0x35)) ? 64 : 32; const byteWidth = (opcode === 0x2c || opcode === 0x2d || opcode === 0x30 || opcode === 0x31) ? 1 : (opcode === 0x2e || opcode === 0x2f || opcode === 0x32 || opcode === 0x33) ? 2 : (opcode === 0x34 || opcode === 0x35) ? 4 : bits / 8;
         mnemonic = opcode === 0x28 ? 'i32.load' : opcode === 0x29 ? 'i64.load' : opcode === 0x2a ? 'f32.load' : opcode === 0x2b ? 'f64.load' : 'load';
         const resultType = opcode === 0x2a ? { kind: 'float', widthBits: 32, format: 'binary32' } : opcode === 0x2b ? { kind: 'float', widthBits: 64, format: 'binary64' } : null;
         consumedValues.push({ id: 'addr', bits: 32 }); consume(1); producedValues.push(resultType ? { bits, type: resultType } : { bits }); produce(1); memoryEffects.push({ space: 'linear-memory', memoryIndex: memory.memoryIndex, byteWidth, offset: memarg.offset, align: memarg.align, isWrite: false });

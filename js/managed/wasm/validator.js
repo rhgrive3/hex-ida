@@ -281,11 +281,11 @@ export function validateWasmFunctionTypes(funcIndex, wasmModule, options = {}) {
         }
         break;
       }
-      case 0x28: case 0x29: case 0x2a: case 0x2b: case 0x2c: case 0x2d: case 0x2e: case 0x2f: {
+      case 0x28: case 0x29: case 0x2a: case 0x2b: case 0x2c: case 0x2d: case 0x2e: case 0x2f: case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: {
         const memarg = decodeWasmMemarg(bytecode, pos); pos = memarg.nextOffset;
         const memory = validateWasmMemoryInstruction(memoryContext, opcode, memarg.align, memarg.memoryIndex);
         pop(memory.addressType, 'wasm-stack-underflow-load');
-        const resultType = opcode === 0x29 ? I64 : opcode === 0x2a ? F32 : opcode === 0x2b ? F64 : I32;
+        const resultType = (opcode === 0x29 || (opcode >= 0x30 && opcode <= 0x35)) ? I64 : opcode === 0x2a ? F32 : opcode === 0x2b ? F64 : I32;
         stack.push(resultType);
         break;
       }

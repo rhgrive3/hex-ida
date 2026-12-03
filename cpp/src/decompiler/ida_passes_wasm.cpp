@@ -1450,8 +1450,24 @@ __attribute__((noinline)) static int32_t mask_impl(
   uint32_t lit_cnt = 0;
   uint32_t cmt_off = 0;
   uint32_t cmt_len = 0;
+  bool has_hexlit = str_find_c(text, "__hexlit") >= 0;
 
   auto emit_lit = [&](uint32_t i, uint32_t j) -> bool {
+    if (has_hexlit) {
+      for (;;) {
+        char probe[32];
+        uint32_t plen = 8u;
+        __builtin_memcpy(probe, "__hexlit", 8u);
+        if (!push_u32_to_buf(probe, 30u, plen, lit_cnt)) break;
+        probe[plen++] = '_';
+        probe[plen++] = '_';
+        probe[plen] = '\0';
+        int32_t hit = str_find_c(text, probe);
+        if (hit < 0) break;
+        if (lit_cnt >= out_lits_cap) return false;
+        out_lits[lit_cnt++] = {static_cast<uint32_t>(hit), plen};
+      }
+    }
     if (lit_cnt >= out_lits_cap) return false;
     uint32_t idx = lit_cnt++;
     out_lits[idx] = {i, j - i};
@@ -1516,7 +1532,7 @@ __attribute__((noinline)) static int32_t unmask_impl(
     char* out_buf,
     uint32_t out_cap,
     uint32_t* out_len) {
-  if (str_find_c(code, "__hexlit") < 0) return 0;
+  if (lit_count == 0u || str_find_c(code, "__hexlit") < 0) return 0;
   for (uint32_t k = 0; k < lit_count; ++k) {
     if (lit_spans[k].off > lits_buf_len || lit_spans[k].len > lits_buf_len - lit_spans[k].off) {
       return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
@@ -1535,15 +1551,15 @@ __attribute__((noinline)) static int32_t unmask_impl(
         else idx = idx * 10u + d;
       }
       if (p + 2u <= code.n && code.p[p] == '_' && code.p[p + 1u] == '_') {
-        changed = true;
         if (!ovf && idx < lit_count) {
+          changed = true;
           uint32_t rlen = lit_spans[idx].len;
           if (rlen > out_cap - wp) return -static_cast<int32_t>(HEX_ERR_OOM);
           if (rlen > 0) __builtin_memcpy(out_buf + wp, lits_buf + lit_spans[idx].off, rlen);
           wp += rlen;
+          i = p + 2u;
+          continue;
         }
-        i = p + 2u;
-        continue;
       }
     }
     if (wp >= out_cap) return -static_cast<int32_t>(HEX_ERR_OOM);

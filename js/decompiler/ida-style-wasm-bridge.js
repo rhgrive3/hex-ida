@@ -249,14 +249,45 @@ function buildBaseOptFlags(options) {
   return { flags, bodyIndent, workBudget, maxVarsPerLine, reexecutable };
 }
 
-function formatFinalLine(src, indent, code, cmt, kind, blank, usesObjects) {
+function mergeFinalSources(base, extraSrcs) {
+  if (!Array.isArray(extraSrcs) || extraSrcs.length === 0) return base;
+  const addrList = [];
+  const addrSeen = new Set();
+  const rowList = [];
+  const rowSeen = new Set();
+  const addAddr = (a) => {
+    if (a === null || a === undefined || a === '') return;
+    const k = String(a);
+    if (!addrSeen.has(k)) { addrSeen.add(k); addrList.push(a); }
+  };
+  const addRow = (r) => {
+    if (r === null || r === undefined) return;
+    const k = String(r);
+    if (!rowSeen.has(k)) { rowSeen.add(k); rowList.push(r); }
+  };
+  const collect = (it) => {
+    if (!it || typeof it !== 'object') return;
+    if (Array.isArray(it.source?.addresses)) { for (const a of it.source.addresses) addAddr(a); }
+    addAddr(it.addr);
+    if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
+    addRow(it.row);
+  };
+  collect(base);
+  for (const s of extraSrcs) collect(s);
+  if (addrList.length === 0 && rowList.length === 0) return base;
+  const prevSrc = (base.source && typeof base.source === 'object') ? base.source : {};
+  return { ...base, source: { ...prevSrc, addresses: addrList, rows: rowList } };
+}
+
+function formatFinalLine(src, indent, code, cmt, kind, blank, usesObjects, extraSrcs = null) {
   const text = blank ? '' : code + (cmt ? (code ? ' ' : '') + cmt : '');
   if (!usesObjects) {
     return blank ? '' : '    '.repeat(Math.max(0, indent)) + text;
   }
-  const base = src && typeof src === 'object'
+  const rawBase = src && typeof src === 'object'
     ? src
     : { row: null, addr: null, note: null, _origIdx: -1 };
+  const base = extraSrcs ? mergeFinalSources(rawBase, extraSrcs) : rawBase;
   return {
     ...base,
     kind: blank ? 'blank' : (base.kind ?? kind ?? 'stmt'),
@@ -673,6 +704,7 @@ function invokeStyleCoreOnce(ex, params) {
 
       decodedRecs[i] = {
         src: srcRec ? srcRec.src : null,
+        _srcIdx: srcIdx,
         indent,
         code,
         cmt,
@@ -842,13 +874,34 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
   const { recs: recs1, meta: meta1 } = res1;
   const inferredTypedefsText = meta1.outTypedefsText || '';
 
+  const collectMergedSrcs = (recs) => {
+    const out = new Array(recs.length);
+    let prevIdx = -1;
+    for (let i = 0; i < recs.length; i++) {
+      const r = recs[i];
+      const curIdx = Number.isInteger(r._srcIdx) ? r._srcIdx : -1;
+      let extra = null;
+      if (usesObjects && curIdx > prevIdx + 1 && prevIdx >= 0 && curIdx < inRecs.length) {
+        const origRec = inRecs[curIdx];
+        if (origRec && r.code !== origRec.code) {
+          for (let k = prevIdx + 1; k < curIdx; k++) {
+            const skipped = inRecs[k];
+            if (skipped && !skipped.blank && skipped.kind !== 'decl' && skipped.src && typeof skipped.src === 'object') {
+              if (!extra) extra = [];
+              extra.push(skipped.src);
+            }
+          }
+        }
+      }
+      if (curIdx >= 0) prevIdx = curIdx;
+      out[i] = formatFinalLine(r.src, r.indent, r.code, r.cmt, r.kind, r.blank, usesObjects, extra);
+    }
+    return out;
+  };
+
   // Fast 1-shot completion: WASM already ran POST_NAMES + polishLayout + unmask
   if ((meta1.outFlags & HEX_STYLE_OUT_COMPLETED_ALL) !== 0) {
-    const finalLines = new Array(recs1.length);
-    for (let i = 0; i < recs1.length; i++) {
-      const r = recs1[i];
-      finalLines[i] = formatFinalLine(r.src, r.indent, r.code, r.cmt, r.kind, r.blank, usesObjects);
-    }
+    const finalLines = collectMergedSrcs(recs1);
     recordWasmCall('ida_style_full');
     return attachInferredTypedefs(finalLines, inferredTypedefsText);
   }
@@ -947,11 +1000,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     return null;
   }
 
-  const finalLines = new Array(res2.recs.length);
-  for (let i = 0; i < res2.recs.length; i++) {
-    const r = res2.recs[i];
-    finalLines[i] = formatFinalLine(r.src, r.indent, r.code, r.cmt, r.kind, r.blank, usesObjects);
-  }
+  const finalLines = collectMergedSrcs(res2.recs);
   recordWasmCall('ida_style_full');
   return attachInferredTypedefs(finalLines, inferredTypedefsText);
 }

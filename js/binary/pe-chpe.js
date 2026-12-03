@@ -96,11 +96,9 @@ export function parseCHPELoadConfig(
 
   let previousEndRva = 0;
   const codeMapEntries = [];
-  const archMap = {
-    0: 'arm64',
-    1: 'arm64ec',
-    2: 'x86_64',
-  };
+  const archMap = is64
+    ? { 0: 'arm64', 1: 'arm64ec', 2: 'x86_64' }
+    : { 0: 'arm64', 1: 'x86', 2: 'x86_64' };
 
   for (let i = 0; i < codeMapCount; i++) {
     if (!budget.take({ inputBytes: 8, records: 1, objects: 1, operations: 1, estimatedHeapBytes: 64 }, 'chpe-range-entry')) {

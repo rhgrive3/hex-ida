@@ -179,12 +179,24 @@ function lineText(item) {
 
 /** Masks string/char literals and comments so rewrites never touch them. */
 function mask(text) {
-  const wm = maskWasm(text);
-  if (wm !== null) return wm;
+  const hasHexlit = text.includes('__hexlit');
+  if (!hasHexlit) {
+    const wm = maskWasm(text);
+    if (wm !== null) return wm;
+  }
   if (!text.includes('"') && !text.includes("'") && !text.includes('//') && !text.includes('/*')) {
     return { code: text.trim(), lits: [], cmt: '' };
   }
   const lits = [];
+  const pushLit = (lit) => {
+    if (hasHexlit) {
+      while (text.includes(`__hexlit${lits.length}__`)) {
+        lits.push(`__hexlit${lits.length}__`);
+      }
+    }
+    lits.push(lit);
+    return `__hexlit${lits.length - 1}__`;
+  };
   let code = '';
   let cmt = '';
   for (let i = 0; i < text.length;) {
@@ -193,8 +205,7 @@ function mask(text) {
       let j = i + 1;
       while (j < text.length && text[j] !== c) j += text[j] === '\\' ? 2 : 1;
       j = Math.min(text.length, j + 1);
-      lits.push(text.slice(i, j));
-      code += `__hexlit${lits.length - 1}__`;
+      code += pushLit(text.slice(i, j));
       i = j;
       continue;
     }
@@ -202,8 +213,7 @@ function mask(text) {
     if (c === '/' && text[i + 1] === '*') {
       const end = text.indexOf('*/', i + 2);
       const j = end < 0 ? text.length : end + 2;
-      lits.push(text.slice(i, j));
-      code += `__hexlit${lits.length - 1}__`;
+      code += pushLit(text.slice(i, j));
       i = j;
       continue;
     }
@@ -214,10 +224,13 @@ function mask(text) {
 }
 
 function unmask(code, lits) {
-  if (!code.includes('__hexlit')) return code;
-  const wu = unmaskWasm(code, lits);
+  if (!Array.isArray(lits) || lits.length === 0 || !code.includes('__hexlit')) return code;
+  const wu = lits.some((l) => typeof l === 'string' && l.includes('__hexlit')) ? null : unmaskWasm(code, lits);
   if (wu !== null) return wu;
-  return code.replace(/__hexlit(\d+)__/g, (_, n) => lits?.[Number(n)] ?? '');
+  return code.replace(/__hexlit(\d+)__/g, (m, n) => {
+    const idx = Number(n);
+    return idx < lits.length ? lits[idx] : m;
+  });
 }
 
 /** Index of the `)` matching the `(` at `open`, or -1. */
@@ -646,10 +659,50 @@ function recFromLine(item) {
   return { src: item, indent, code, lits, cmt, kind: typeof item === 'object' ? item?.kind ?? null : null, blank };
 }
 
+function absorbRecSource(target, srcRec) {
+  if (!target || !srcRec || target === srcRec) return;
+  if (!target.mergedSrcs) target.mergedSrcs = [];
+  if (srcRec.src && typeof srcRec.src === 'object') target.mergedSrcs.push(srcRec.src);
+  if (Array.isArray(srcRec.mergedSrcs)) {
+    for (const s of srcRec.mergedSrcs) target.mergedSrcs.push(s);
+  }
+}
+
+function mergeSourceObjects(base, extraSrcs) {
+  if (!Array.isArray(extraSrcs) || extraSrcs.length === 0) return base;
+  const addrList = [];
+  const addrSeen = new Set();
+  const rowList = [];
+  const rowSeen = new Set();
+  const addAddr = (a) => {
+    if (a === null || a === undefined || a === '') return;
+    const k = String(a);
+    if (!addrSeen.has(k)) { addrSeen.add(k); addrList.push(a); }
+  };
+  const addRow = (r) => {
+    if (r === null || r === undefined) return;
+    const k = String(r);
+    if (!rowSeen.has(k)) { rowSeen.add(k); rowList.push(r); }
+  };
+  const collect = (it) => {
+    if (!it || typeof it !== 'object') return;
+    if (Array.isArray(it.source?.addresses)) { for (const a of it.source.addresses) addAddr(a); }
+    addAddr(it.addr);
+    if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
+    addRow(it.row);
+  };
+  collect(base);
+  for (const s of extraSrcs) collect(s);
+  if (addrList.length === 0 && rowList.length === 0) return base;
+  const prevSrc = (base.source && typeof base.source === 'object') ? base.source : {};
+  return { ...base, source: { ...prevSrc, addresses: addrList, rows: rowList } };
+}
+
 function recToLine(rec, usesObjects) {
   const text = rec.blank ? '' : unmask(rec.code, rec.lits) + (rec.cmt ? (rec.code ? ' ' : '') + rec.cmt : '');
   if (!usesObjects) return rec.blank ? '' : '    '.repeat(Math.max(0, rec.indent)) + text;
-  const base = rec.src && typeof rec.src === 'object' ? rec.src : { row: null, addr: null, note: null, _origIdx: -1 };
+  const rawBase = rec.src && typeof rec.src === 'object' ? rec.src : { row: null, addr: null, note: null, _origIdx: -1 };
+  const base = rec.mergedSrcs ? mergeSourceObjects(rawBase, rec.mergedSrcs) : rawBase;
   // Keep the decompiler's own line kind: provenance keys (`L<n>:<kind>`) depend on it.
   return { ...base, kind: rec.blank ? 'blank' : (base.kind ?? rec.kind ?? 'stmt'), indent: rec.indent, text };
 }
@@ -3232,7 +3285,7 @@ function eliminatePostTidyDeadStores(body, activeParams, postDecls, overBudgetSt
     if (c.includes('&')) {
       for (let k = 0; k < c.length; k++) {
         if (c[k] !== '&') continue;
-        if (k + 1 < c.length && c[k + 1] === '&') { k++; continue; }
+        if (k + 1 < c.length && (c[k + 1] === '&' || c[k + 1] === '=')) { k++; continue; }
         if (k > 0 && c[k - 1] === '&') continue;
         let j = k + 1;
         while (j < c.length && (c[j] === ' ' || c[j] === '\t')) j++;
@@ -3249,10 +3302,7 @@ function eliminatePostTidyDeadStores(body, activeParams, postDecls, overBudgetSt
           while (after < c.length && (c[after] === ' ' || c[after] === '\t')) after++;
           if (hadLp) {
             if (after >= c.length || c[after] !== ')') continue;
-            after++;
-            while (after < c.length && (c[after] === ' ' || c[after] === '\t')) after++;
           }
-          if (after < c.length && (c[after] === '&' || c[after] === '=')) continue;
           addrTaken.add(c.slice(s, j));
         }
       }
@@ -3869,8 +3919,8 @@ function idaStyleCore(lines, options) {
     for (let i = 0; i < body.length; i++) {
       const r = body[i];
       if (r.removed || r.blank || !r.code.includes('&')) continue;
-      const c = r.code.includes('&&') ? r.code.replace(/&&/g, '  ') : r.code;
-      for (const m of c.matchAll(/&[\s(]*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[&=])/g)) addrTakenSet.add(m[1]);
+      const c = (r.code.includes('&&') || r.code.includes('&=')) ? r.code.replace(/&&|&=/g, '  ') : r.code;
+      for (const m of c.matchAll(/&[\s(]*([A-Za-z_][A-Za-z0-9_]*)\b/g)) addrTakenSet.add(m[1]);
     }
   };
   refreshAddrTaken();
@@ -4546,6 +4596,7 @@ function idaStyleCore(lines, options) {
       else if (ustore) setRecCode(use, `${ustore[1]} = ${replaced};`);
       else if (/^return\b/.test(use.code)) setRecCode(use, `return ${replaced};`);
       else setRecCode(use, `${replaced};`);
+      absorbRecSource(use, r);
       markRecRemoved(r);
       changed = true;
     }
@@ -4557,7 +4608,7 @@ function idaStyleCore(lines, options) {
   if (!reexecutable && options.splitVariables !== false && !overBudget()) {
     const candidates = new Set();
     for (const [name, d] of decls) {
-      if (d.removed || sig.params.has(name) || !/^(?:[xwqdsbh]\d{1,2}|local_(?:sp|frame)_m?[0-9A-Fa-f]+_*)$/.test(name)) continue;
+      if (d.removed || sig.params.has(name) || addrTaken(name) || !/^(?:[xwqdsbh]\d{1,2}|local_(?:sp|frame)_m?[0-9A-Fa-f]+_*)$/.test(name)) continue;
       if (!intInfo(d.type) && !FLOAT_TYPES.has(d.type)) continue;
       candidates.add(name);
     }
@@ -5022,10 +5073,16 @@ function idaStyleCore(lines, options) {
       : [],
   );
   const declOrder = [...decls].sort((x, y) => (bodyIdxMap.get(x[1].rec) ?? -1) - (bodyIdxMap.get(y[1].rec) ?? -1));
+  const willRename = new Set();
   for (const [name, d] of declOrder) {
-    if (d.removed || !RENAMEABLE_RE.test(name) || sig.params.has(name) || protectedDwarfNames.has(name)) continue;
+    if (!d.removed && RENAMEABLE_RE.test(name) && !sig.params.has(name) && !protectedDwarfNames.has(name)) {
+      willRename.add(name);
+    }
+  }
+  for (const [name, d] of declOrder) {
+    if (!willRename.has(name)) continue;
     let v;
-    do { v = `v${next++}`; } while ((used.has(v) && !decls.has(v)) || sig.params.has(v));
+    do { v = `v${next++}`; } while ((used.has(v) && !willRename.has(v)) || sig.params.has(v));
     rename.set(name, v);
     if (REGISTER_NAME_RE.test(name.replace(/_\d+$/, ''))) d.regComment = `// ${name.replace(/_\d+$/, '')}`;
     else if (/^local_(?:sp|frame)_([0-9A-Fa-f]+)_*$/.test(name)) d.regComment = `// [sp+0x${/^local_(?:sp|frame)_([0-9A-Fa-f]+)_*$/.exec(name)[1].toUpperCase()}]`;
@@ -5304,8 +5361,8 @@ function idaStyleCore(lines, options) {
     const postAddrTakenSet = new Set();
     for (const r of live()) {
       if (!r.code.includes('&')) continue;
-      const c = r.code.includes('&&') ? r.code.replace(/&&/g, '  ') : r.code;
-      for (const m of c.matchAll(/&[\s(]*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[&=])/g)) postAddrTakenSet.add(m[1]);
+      const c = (r.code.includes('&&') || r.code.includes('&=')) ? r.code.replace(/&&|&=/g, '  ') : r.code;
+      for (const m of c.matchAll(/&[\s(]*([A-Za-z_][A-Za-z0-9_]*)\b/g)) postAddrTakenSet.add(m[1]);
     }
     const postAddrTaken = (name) => postAddrTakenSet.has(name);
     for (let pass = 0; pass < (body.length > 400 ? 2 : 3); pass++) {

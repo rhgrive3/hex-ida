@@ -3,10 +3,16 @@ import { validateWasmFunctionTypes } from './validator.js';
 import { createVMEffectFunction } from '../shared/vm-effects.js';
 
 const NARROW_I32_LOADS = Object.freeze({
-  0x2c: Object.freeze({ mnemonic: 'i32.load8_s', sourceBits: 8, extension: 'sign' }),
-  0x2d: Object.freeze({ mnemonic: 'i32.load8_u', sourceBits: 8, extension: 'zero' }),
-  0x2e: Object.freeze({ mnemonic: 'i32.load16_s', sourceBits: 16, extension: 'sign' }),
-  0x2f: Object.freeze({ mnemonic: 'i32.load16_u', sourceBits: 16, extension: 'zero' }),
+  0x2c: Object.freeze({ mnemonic: 'i32.load8_s', sourceBits: 8, resultBits: 32, extension: 'sign' }),
+  0x2d: Object.freeze({ mnemonic: 'i32.load8_u', sourceBits: 8, resultBits: 32, extension: 'zero' }),
+  0x2e: Object.freeze({ mnemonic: 'i32.load16_s', sourceBits: 16, resultBits: 32, extension: 'sign' }),
+  0x2f: Object.freeze({ mnemonic: 'i32.load16_u', sourceBits: 16, resultBits: 32, extension: 'zero' }),
+  0x30: Object.freeze({ mnemonic: 'i64.load8_s', sourceBits: 8, resultBits: 64, extension: 'sign' }),
+  0x31: Object.freeze({ mnemonic: 'i64.load8_u', sourceBits: 8, resultBits: 64, extension: 'zero' }),
+  0x32: Object.freeze({ mnemonic: 'i64.load16_s', sourceBits: 16, resultBits: 64, extension: 'sign' }),
+  0x33: Object.freeze({ mnemonic: 'i64.load16_u', sourceBits: 16, resultBits: 64, extension: 'zero' }),
+  0x34: Object.freeze({ mnemonic: 'i64.load32_s', sourceBits: 32, resultBits: 64, extension: 'sign' }),
+  0x35: Object.freeze({ mnemonic: 'i64.load32_u', sourceBits: 32, resultBits: 64, extension: 'zero' }),
 });
 
 function fail(code) { throw new TypeError(code); }
@@ -26,7 +32,7 @@ function preserveNarrowLoadExtensionSemantics(lifted, options) {
         || memory?.space !== 'linear-memory'
         || memory?.isWrite !== false
         || memory?.byteWidth * 8 !== rule.sourceBits
-        || produced?.bits !== 32) {
+        || produced?.bits !== rule.resultBits) {
       fail('wasm-narrow-load-extension-source-contract-mismatch');
     }
     changed = true;
@@ -34,7 +40,7 @@ function preserveNarrowLoadExtensionSemantics(lifted, options) {
       ...bundle,
       mnemonic: rule.mnemonic,
       producedValues: [{ ...produced, sourceBits: rule.sourceBits, extension: rule.extension }],
-      memoryEffects: [{ ...memory, sourceBits: rule.sourceBits, resultBits: 32, extension: rule.extension }],
+      memoryEffects: [{ ...memory, sourceBits: rule.sourceBits, resultBits: rule.resultBits, extension: rule.extension }],
     };
   });
   if (!changed) return lifted;

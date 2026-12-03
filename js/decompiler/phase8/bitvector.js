@@ -76,6 +76,7 @@ export function signExtend(constant, toBits) {
 }
 
 function requireSameWidth(left, right) {
+  if (left == null || right == null) return null;
   return left.bits === right.bits ? left.bits : null;
 }
 
@@ -87,6 +88,7 @@ function requireSameWidth(left, right) {
  * some targets and is not something a generic optimizer may fold away.
  */
 export function evaluateBinary(operator, left, right) {
+  if (left == null || right == null || !isSupportedWidth(left.bits) || !isSupportedWidth(right.bits)) return null;
   const bits = requireSameWidth(left, right);
   // Shifts are the one case where a different right-hand width is normal.
   const shiftAmount = () => right.value;
@@ -159,6 +161,7 @@ export function evaluateBinary(operator, left, right) {
 
 /** Unary operations. Returns null for anything not exactly modelled. */
 export function evaluateUnary(operator, operand) {
+  if (operand == null || !isSupportedWidth(operand.bits)) return null;
   switch (operator) {
     case 'not': return bitvector(~operand.value, operand.bits);
     case 'neg': return bitvector(-operand.value, operand.bits);

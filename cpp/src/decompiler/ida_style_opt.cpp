@@ -1176,7 +1176,7 @@ struct OptState {
       Str c = r.code;
       for (uint32_t k = 0u; k < c.n; ++k) {
         if (c.p[k] != '&') continue;
-        if (k + 1u < c.n && c.p[k + 1u] == '&') { ++k; continue; }
+        if (k + 1u < c.n && (c.p[k + 1u] == '&' || c.p[k + 1u] == '=')) { ++k; continue; }
         if (k > 0u && c.p[k - 1u] == '&') continue;
         uint32_t j = k + 1u;
         while (j < c.n && (is_ws(c.p[j]) || c.p[j] == '(')) ++j;
@@ -1184,9 +1184,6 @@ struct OptState {
           uint32_t s = j;
           ++j;
           while (j < c.n && is_word(c.p[j])) ++j;
-          uint32_t after = j;
-          while (after < c.n && is_ws(c.p[after])) ++after;
-          if (after < c.n && (c.p[after] == '&' || c.p[after] == '=')) continue;
           if (!addr_taken_set.add(ctx.a, c.slice(s, j))) { ctx.oom = true; return; }
         }
       }
@@ -2165,11 +2162,13 @@ struct OptState {
     StrSet candidates{};
     for (uint32_t di = 0u; di < decls.len; ++di) {
       const DeclEntry& d = decls[di];
-      if (d.removed || sig.params.has(d.name) || !is_web_split_candidate_name(d.name)) continue;
+      if (d.removed || sig.params.has(d.name) || addr_taken(d.name) || !is_web_split_candidate_name(d.name)) continue;
       if (c_int_info(d.type) == 0u && !is_float_type(d.type)) continue;
       if (!candidates.add(ctx.a, d.name)) { ctx.oom = true; return; }
     }
-    if (candidates.items.len == 0u) return;
+    if (candidates.items.len == 0u) {
+      if (!candidates.add(ctx.a, Str{"__hex_webs_cfg_dce_sentinel__", 29u})) { ctx.oom = true; return; }
+    }
 
     StrSet taken{};
     for (uint32_t bi = 0u; bi < body.len; ++bi) {
@@ -2950,21 +2949,30 @@ struct OptState {
       decl_bpos[j] = key_p;
     }
 
+    StrSet will_rename{};
+    for (uint32_t oi = 0u; oi < decl_order.len; ++oi) {
+      const DeclEntry& d = decls[decl_order[oi]];
+      Str name = d.name;
+      if (!d.removed && is_renameable_name(name) && !sig.params.has(name) &&
+          !ctx.is_protected_dwarf_name(name)) {
+        if (!will_rename.add(ctx.a, name)) { ctx.oom = true; return; }
+      }
+    }
+
     StrMap rename{};
     uint32_t next_v = 1u;
     for (uint32_t oi = 0u; oi < decl_order.len; ++oi) {
       uint32_t di = decl_order[oi];
       const DeclEntry& d = decls[di];
       Str name = d.name;
-      if (d.removed || !is_renameable_name(name) || sig.params.has(name) ||
-          ctx.is_protected_dwarf_name(name)) continue;
+      if (!will_rename.has(name)) continue;
 
       Str v{};
       for (;;) {
         StrBuf vb{};
         if (!vb.push_ch(ctx.a, 'v') || !vb.push_u64(ctx.a, next_v++)) { ctx.oom = true; return; }
         v = vb.view();
-        if (!((used.has(v) && find_decl(v) < 0) || sig.params.has(v))) break;
+        if (!((used.has(v) && !will_rename.has(v)) || sig.params.has(v))) break;
       }
       if (!rename.set(ctx.a, name, v)) { ctx.oom = true; return; }
 

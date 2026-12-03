@@ -356,6 +356,10 @@ struct TextBuf {
   }
 
   void put_i64_dec(int64_t v) {
+    if (v == INT64_MIN) {
+      put_str("(-9223372036854775807LL-1)");
+      return;
+    }
     if (v < 0) {
       put_char('-');
       const uint64_t mag = static_cast<uint64_t>(-(v + 1)) + 1u;
@@ -407,6 +411,10 @@ struct TextBuf {
     }
     if (is_signed) {
       const int64_t s64 = static_cast<int64_t>(imm);
+      if (s64 == INT64_MIN) {
+        put_str("(-9223372036854775807LL-1)");
+        return;
+      }
       if (s64 >= -999 && s64 <= 999) {
         put_i64_dec(s64);
         return;
@@ -465,6 +473,7 @@ struct EmitterCtx {
   uint8_t* declared;       // 1 if local variable has been declared
   uint8_t* block_emitted;  // 1 if basic block has already been emitted
   uint8_t* block_needs_label;  // 1 if targeted by a goto
+  uint8_t* label_emitted;      // 1 if L_bbN: was actually emitted
 
   uint32_t used_types;     // bitmask of TypeBit
   uint32_t indent;
@@ -503,6 +512,34 @@ struct EmitterCtx {
     const uint8_t sw = normalize_width(s.width);
     const bool ss = is_zext_unop ? false : ((s.flags & CEMIT_IR_FLAG_SIGNED) != 0u);
     return sw == target_w && ss == target_signed;
+  }
+
+  // True if emitting `vid` as an expression will start with a leading '-'.
+  bool src_starts_with_minus(uint32_t vid) const {
+    for (uint32_t step = 0u; step < 16u; ++step) {
+      if (vid == CEMIT_IR_NO_VAL || vid >= max_val_id || !def_inst) return false;
+      const int32_t di = def_inst[vid];
+      if (di < 0 || static_cast<uint32_t>(di) >= view.num_insts || !view.insts) return false;
+      const CEmitInst& s = view.insts[di];
+      if (s.op == CEMIT_IR_COPY && inlined && inlined[vid] != 0u) {
+        vid = s.src0;
+        continue;
+      }
+      if (s.op == CEMIT_IR_UNOP && inlined && inlined[vid] != 0u) {
+        const uint8_t sub = static_cast<uint8_t>(s.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+        return sub == CEMIT_UN_NEG;
+      }
+      if (s.op == CEMIT_IR_CONST && (s.flags & CEMIT_IR_FLAG_SIGNED) != 0u) {
+        if (s.width == 32u) {
+          const int32_t s32 = static_cast<int32_t>(static_cast<uint32_t>(s.imm));
+          return s32 >= -999 && s32 < 0;
+        }
+        const int64_t s64 = static_cast<int64_t>(s.imm);
+        return s64 >= -999 && s64 < 0;
+      }
+      return false;
+    }
+    return false;
   }
 
   // Iterative expression emission (zero recursion).
@@ -618,18 +655,43 @@ struct EmitterCtx {
         continue;
       }
       if (inst.op == CEMIT_IR_BINOP) {
+        const uint8_t sub = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+        const bool is_signed_div = (sub == CEMIT_BIN_SDIV || sub == CEMIT_BIN_SREM);
+        const uint8_t w = normalize_width(inst.width);
+        const bool cast_lhs = is_signed_div && !src_matches_type(inst.src0, w, true);
+        const bool cast_rhs = is_signed_div && !src_matches_type(inst.src1, w, true);
+        const char* scast_tname = is_signed_div ? type_name_for(w, true) : nullptr;
+        if (cast_lhs || cast_rhs) note_type(w, true);
+
         const uint8_t my_prec = binop_precedence(inst.flags);
         const bool need_parens = (tok.parent_prec > my_prec) || (tok.invert != 0u);
         if (need_parens) {
           ExprTok rp{}; rp.kind = ExprTok::TOK_RPAREN;
           if (!expr_stack.push_back(rp)) { out.oom = true; break; }
         }
-        ExprTok rhs{}; rhs.kind = ExprTok::TOK_VAL; rhs.parent_prec = my_prec + 1u; rhs.val_id = inst.src1;
+        ExprTok rhs{}; rhs.kind = ExprTok::TOK_VAL; rhs.parent_prec = cast_rhs ? 14u : static_cast<uint8_t>(my_prec + 1u); rhs.val_id = inst.src1;
+        if (!expr_stack.push_back(rhs)) { out.oom = true; break; }
+        if (cast_rhs) {
+          ExprTok rp_c{}; rp_c.kind = ExprTok::TOK_RPAREN;
+          ExprTok tn_c{}; tn_c.kind = ExprTok::TOK_STR; tn_c.str = scast_tname;
+          ExprTok lp_c{}; lp_c.kind = ExprTok::TOK_LPAREN;
+          if (!expr_stack.push_back(rp_c) || !expr_stack.push_back(tn_c) || !expr_stack.push_back(lp_c)) {
+            out.oom = true; break;
+          }
+        }
         ExprTok op{}; op.kind = ExprTok::TOK_STR; op.str = binop_symbol(inst.flags);
-        ExprTok lhs{}; lhs.kind = ExprTok::TOK_VAL; lhs.parent_prec = js_parity ? static_cast<uint8_t>(my_prec + 1u) : my_prec; lhs.val_id = inst.src0;
-        if (!expr_stack.push_back(rhs) || !expr_stack.push_back(op) || !expr_stack.push_back(lhs)) {
-          out.oom = true;
-          break;
+        if (!expr_stack.push_back(op)) { out.oom = true; break; }
+        ExprTok lhs{}; lhs.kind = ExprTok::TOK_VAL;
+        lhs.parent_prec = cast_lhs ? 14u : (js_parity ? static_cast<uint8_t>(my_prec + 1u) : my_prec);
+        lhs.val_id = inst.src0;
+        if (!expr_stack.push_back(lhs)) { out.oom = true; break; }
+        if (cast_lhs) {
+          ExprTok rp_c{}; rp_c.kind = ExprTok::TOK_RPAREN;
+          ExprTok tn_c{}; tn_c.kind = ExprTok::TOK_STR; tn_c.str = scast_tname;
+          ExprTok lp_c{}; lp_c.kind = ExprTok::TOK_LPAREN;
+          if (!expr_stack.push_back(rp_c) || !expr_stack.push_back(tn_c) || !expr_stack.push_back(lp_c)) {
+            out.oom = true; break;
+          }
         }
         if (need_parens) {
           ExprTok lp{}; lp.kind = ExprTok::TOK_LPAREN;
@@ -666,13 +728,23 @@ struct EmitterCtx {
                  : (w == 32u) ? "(uint32)"
                               : "(uint64)";
         }
+        const bool wrap_neg = (sub == CEMIT_UN_NEG) && src_starts_with_minus(inst.src0);
         if (tok.invert) {
           ExprTok rp{}; rp.kind = ExprTok::TOK_RPAREN;
           if (!expr_stack.push_back(rp)) { out.oom = true; break; }
         }
-        ExprTok inner{}; inner.kind = ExprTok::TOK_VAL; inner.parent_prec = 14u; inner.val_id = inst.src0;
+        if (wrap_neg) {
+          ExprTok rp{}; rp.kind = ExprTok::TOK_RPAREN;
+          if (!expr_stack.push_back(rp)) { out.oom = true; break; }
+        }
+        ExprTok inner{}; inner.kind = ExprTok::TOK_VAL; inner.parent_prec = wrap_neg ? 0u : 14u; inner.val_id = inst.src0;
+        if (!expr_stack.push_back(inner)) { out.oom = true; break; }
+        if (wrap_neg) {
+          ExprTok lp{}; lp.kind = ExprTok::TOK_LPAREN;
+          if (!expr_stack.push_back(lp)) { out.oom = true; break; }
+        }
         ExprTok pfx{}; pfx.kind = ExprTok::TOK_STR; pfx.str = prefix;
-        if (!expr_stack.push_back(inner) || !expr_stack.push_back(pfx)) {
+        if (!expr_stack.push_back(pfx)) {
           out.oom = true;
           break;
         }
@@ -918,12 +990,31 @@ struct EmitterCtx {
         } else if (inst.op == CEMIT_IR_COPY) {
           emit_expr(inst.src0);
         } else if (inst.op == CEMIT_IR_BINOP) {
+          const uint8_t sub = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+          const bool is_signed_div = (sub == CEMIT_BIN_SDIV || sub == CEMIT_BIN_SREM);
           const uint8_t prec = binop_precedence(inst.flags);
-          emit_expr(inst.src0, prec);
+          if (is_signed_div && !src_matches_type(inst.src0, w, true)) {
+            note_type(w, true);
+            out.put_char('(');
+            out.put_str(type_name_for(w, true));
+            out.put_char(')');
+            emit_expr(inst.src0, 14u);
+          } else {
+            emit_expr(inst.src0, prec);
+          }
           out.put_str(binop_symbol(inst.flags));
-          emit_expr(inst.src1, static_cast<uint8_t>(prec + 1u));
+          if (is_signed_div && !src_matches_type(inst.src1, w, true)) {
+            note_type(w, true);
+            out.put_char('(');
+            out.put_str(type_name_for(w, true));
+            out.put_char(')');
+            emit_expr(inst.src1, 14u);
+          } else {
+            emit_expr(inst.src1, static_cast<uint8_t>(prec + 1u));
+          }
         } else if (inst.op == CEMIT_IR_UNOP) {
           const uint8_t sub = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+          const bool wrap_neg = (sub == CEMIT_UN_NEG) && src_starts_with_minus(inst.src0);
           uint8_t arg_prec = 14u;
           if (sub == CEMIT_UN_NEG) out.put_char('-');
           else if (sub == CEMIT_UN_NOT) out.put_char('~');
@@ -938,7 +1029,13 @@ struct EmitterCtx {
               out.put_char(')');
             }
           }
-          emit_expr(inst.src0, arg_prec);
+          if (wrap_neg) {
+            out.put_char('(');
+            emit_expr(inst.src0, 0u);
+            out.put_char(')');
+          } else {
+            emit_expr(inst.src0, arg_prec);
+          }
         } else if (inst.op == CEMIT_IR_CMP) {
           emit_expr(inst.src0, 8u);
           out.put_str(cmp_symbol(inst.flags));
@@ -1226,6 +1323,7 @@ static void emit_body_iterative(EmitterCtx& ctx) {
     // Emit current basic block.
     ctx.block_emitted[bb] = 1u;
     if (ctx.block_needs_label[bb] != 0u) {
+      ctx.label_emitted[bb] = 1u;
       ctx.out.put_str("L_bb");
       ctx.out.put_u64_dec(bb);
       ctx.out.put_str(":\n");
@@ -1555,9 +1653,11 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
   uint8_t* declared = hex::arena_alloc_zeroed<uint8_t>(*arena, max_val);
   uint8_t* block_emitted = hex::arena_alloc_zeroed<uint8_t>(*arena, view->num_blocks);
   uint8_t* block_needs_label = hex::arena_alloc_zeroed<uint8_t>(*arena, view->num_blocks);
+  uint8_t* label_emitted = hex::arena_alloc_zeroed<uint8_t>(*arena, view->num_blocks);
+  uint8_t* cross_block_used = hex::arena_alloc_zeroed<uint8_t>(*arena, max_val);
 
   if (!def_inst || !def_block || !use_count || !inlined || !declared ||
-      !block_emitted || !block_needs_label) {
+      !block_emitted || !block_needs_label || !label_emitted || !cross_block_used) {
     return HEX_ERR_OOM;
   }
 
@@ -1602,6 +1702,24 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
     }
   }
 
+  // Identify values used in a block different from their defining block.
+  for (uint32_t bb = 0; bb < view->num_blocks; ++bb) {
+    const InstRange r = get_block_inst_range(*view, bb);
+    if (!r.valid) continue;
+    for (uint32_t i = r.start; i < r.end; ++i) {
+      const CEmitInst& inst = view->insts[i];
+      if (is_dead_inst(inst)) continue;
+      const uint32_t srcs[3] = {inst.src0, inst.src1, inst.src2};
+      for (uint32_t k = 0; k < 3u; ++k) {
+        const uint32_t sv = srcs[k];
+        if (sv == CEMIT_IR_NO_VAL || sv >= max_val) continue;
+        if (def_block[sv] >= 0 && def_block[sv] != static_cast<int32_t>(bb)) {
+          cross_block_used[sv] = 1u;
+        }
+      }
+    }
+  }
+
   bool func_has_call = false;
   for (uint32_t i = 0u; i < view->num_insts; ++i) {
     if (!is_dead_inst(view->insts[i]) && view->insts[i].op == CEMIT_IR_CALL) {
@@ -1614,12 +1732,53 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
   EmitterCtx ctx{*view, arena, TextBuf(), emit_flags, (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u,
                  func_has_call,
                  max_val, def_inst, def_block, use_count, inlined, declared,
-                 block_emitted, block_needs_label, 0u, 1u, inferred_params, hex::Vec<ExprTok>(arena)};
-  ctx.out.init(arena, max_bytes);
+                 block_emitted, block_needs_label, label_emitted, 0u, 1u, inferred_params,
+                 hex::Vec<ExprTok>(arena)};
 
-  emit_body_iterative(ctx);
-  if (ctx.out.oom) return HEX_ERR_OOM;
-  if (ctx.out.limit_hit) return HEX_ERR_RESOURCE_LIMIT;
+  auto emit_cross_block_decls = [&]() {
+    for (uint32_t v = 0u; v < max_val && !ctx.out.oom && !ctx.out.limit_hit; ++v) {
+      if (cross_block_used[v] == 0u || inlined[v] != 0u) continue;
+      if (def_inst[v] < 0 || def_block[v] == static_cast<int32_t>(view->entry_block)) continue;
+      const CEmitInst& def = view->insts[def_inst[v]];
+      if (def.op == CEMIT_IR_PARAM || def.op == CEMIT_IR_PHI || def.op == CEMIT_IR_CONST ||
+          def.op == CEMIT_IR_STORE || is_terminator(def.op)) {
+        continue;
+      }
+      const uint8_t w = normalize_width(def.width);
+      const bool is_s = (def.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
+      ctx.note_type(w, is_s);
+      ctx.put_indent();
+      ctx.out.put_str(type_name_for(w, is_s));
+      ctx.out.put_str(" v");
+      ctx.out.put_u64_dec(v);
+      ctx.out.put_str(";\n");
+      declared[v] = 1u;
+    }
+  };
+
+  for (uint32_t pass = 0u; pass < 2u; ++pass) {
+    ctx.out.init(arena, max_bytes);
+    ctx.used_types = 0u;
+    ctx.indent = 1u;
+    for (uint32_t v = 0u; v < max_val; ++v) declared[v] = 0u;
+    for (uint32_t b = 0u; b < view->num_blocks; ++b) {
+      block_emitted[b] = 0u;
+      label_emitted[b] = 0u;
+    }
+    emit_cross_block_decls();
+    emit_body_iterative(ctx);
+    if (ctx.out.oom) return HEX_ERR_OOM;
+    if (ctx.out.limit_hit) return HEX_ERR_RESOURCE_LIMIT;
+
+    bool missing_label = false;
+    for (uint32_t b = 0u; b < view->num_blocks; ++b) {
+      if (block_needs_label[b] != 0u && label_emitted[b] == 0u) {
+        missing_label = true;
+        break;
+      }
+    }
+    if (!missing_label) break;
+  }
 
   // Assemble final output: [JS-parity prelude] + signature + body + closing brace.
   TextBuf final_buf;

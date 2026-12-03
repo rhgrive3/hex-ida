@@ -384,13 +384,15 @@ const selectRules = [{
     // the result bitvector. This keeps WZR and #0 equivalent after width-aware
     // operand reconstruction while retaining strict structural matching for
     // non-constant expressions.
+    const constFitsResultWidth = (x, bits) => isConst(x) && widthOf(x) != null && bits != null
+      && u(constOperandValue(x), bits) === constOperandValue(x);
     const sameArm = (a, b) => {
       const ua = unwrapSameWidthCast(a), ub = unwrapSameWidthCast(b);
       if (sameExpr(a, b) && sameWidthDomain(n, a, b)) return true;
       if (sameExpr(ua, ub) && sameWidthDomain(n, a, b, ua, ub)) return true;
-      const cmpBits = Number(n.bits || q.left?.bits || 64);
-      return isConst(a) && isConst(b)
-        && BigInt.asUintN(cmpBits, constOperandValue(a)) === BigInt.asUintN(cmpBits, constOperandValue(b));
+      const cmpBits = widthOf(n);
+      return cmpBits != null && constFitsResultWidth(a, cmpBits) && constFitsResultWidth(b, cmpBits)
+        && constOperandValue(a) === constOperandValue(b);
     };
     const ta = sameArm(n.whenTrue, q.left), tb = sameArm(n.whenTrue, q.right);
     const fa = sameArm(n.whenFalse, q.left), fb = sameArm(n.whenFalse, q.right);
@@ -401,11 +403,15 @@ const selectRules = [{
     if ((q.op === 'lt' || q.op === 'le') && tb && fa) return { name: 'max' };
     return null;
   },
-  precondition: (n) => widthOf(n) != null
-    && (isConst(n.condition.left) || sameWidthDomain(n, n.condition.left))
-    && (isConst(n.condition.right) || sameWidthDomain(n, n.condition.right))
-    && (isConst(n.whenTrue) || sameWidthDomain(n, n.whenTrue))
-    && (isConst(n.whenFalse) || sameWidthDomain(n, n.whenFalse)),
+  precondition: (n) => {
+    const bits = widthOf(n);
+    const constFits = (x) => isConst(x) && widthOf(x) != null && u(constOperandValue(x), bits) === constOperandValue(x);
+    return bits != null
+      && (constFits(n.condition.left) || sameWidthDomain(n, n.condition.left))
+      && (constFits(n.condition.right) || sameWidthDomain(n, n.condition.right))
+      && (constFits(n.whenTrue) || sameWidthDomain(n, n.whenTrue))
+      && (constFits(n.whenFalse) || sameWidthDomain(n, n.whenFalse));
+  },
   // The ordering semantics come from the compare that guards the select, not
   // from the result storage type. This matters at -O0 where Clang spills both
   // arms to stack slots whose recovered value type can remain unsigned/unknown.

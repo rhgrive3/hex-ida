@@ -550,7 +550,7 @@ export function resolveX86SwitchTables(instructions, memorySegments, classifyCon
           if (!['write', 'read-write'].includes(item?.access)) continue;
           const written = register(item);
           if (written) {
-            state.registers.delete(written.physicalId);
+            state.registers.set(written.physicalId, { kind:'unresolved-write', instructionAddress:String(instruction.address) });
             if (written.physicalId === 'rbp') state.stack = [];
           } else if (item?.type === 'memory') {
             if (!storeStackValue(item, null, state)) state.stack = [];
@@ -564,7 +564,7 @@ export function resolveX86SwitchTables(instructions, memorySegments, classifyCon
               ? regItem.toLowerCase()
               : (typeof regItem?.physicalId === 'string' ? regItem.physicalId : null);
             if (physId) {
-              state.registers.delete(physId);
+              state.registers.set(physId, { kind:'unresolved-write', instructionAddress:String(instruction.address) });
               if (physId === 'rbp') state.stack = [];
             }
           }
