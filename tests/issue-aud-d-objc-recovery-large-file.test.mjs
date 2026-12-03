@@ -5,7 +5,8 @@ import { App } from '../js/app.js';
 import { SymbolIndex } from '../js/symbols.js';
 import { getFallbackCount, getFallbackCounts, resetAllTelemetry } from '../js/core/wasm-telemetry.js';
 
-const REASON_CODE = 'objc_method_recovery:skipped_file_too_large';
+const SKIPPED_REASON_CODE = 'objc_method_recovery:skipped_file_too_large';
+const ERROR_REASON_CODE = 'objc_method_recovery:error';
 const SIXTY_FOUR_MIB = 64 * 1024 * 1024;
 
 function makeMockAppForProgram(file) {
@@ -55,50 +56,59 @@ function makeMockAppForProgram(file) {
   return app;
 }
 
-test('AUD-D: records skipped_file_too_large fallback when file exceeds 64 MiB', async () => {
-  resetAllTelemetry();
-  let arrayBufferCalled = false;
-  const largeFile = {
-    size: SIXTY_FOUR_MIB + 1,
+function makeSliceFile(size) {
+  const state = { arrayBufferCalls: 0, sliceCalls: 0, bytesSliced: 0 };
+  const file = {
+    size,
+    slice(start = 0, end = size) {
+      state.sliceCalls += 1;
+      const len = Math.max(0, Math.min(size, Number(end)) - Math.max(0, Number(start)));
+      state.bytesSliced += len;
+      return {
+        async arrayBuffer() {
+          return new ArrayBuffer(len);
+        },
+      };
+    },
     arrayBuffer: async () => {
-      arrayBufferCalled = true;
+      state.arrayBufferCalls += 1;
       return new ArrayBuffer(0);
     },
   };
+  return { file, state };
+}
+
+test('AUD-D / WO-5: reads ObjC sections via RangeReader without whole-file arrayBuffer when file exceeds 64 MiB', async () => {
+  resetAllTelemetry();
+  const { file: largeFile, state } = makeSliceFile(SIXTY_FOUR_MIB + 1);
   const app = makeMockAppForProgram(largeFile);
   await app.ensureProgram();
 
-  assert.equal(arrayBufferCalled, false, 'should not read arrayBuffer for > 64 MiB file');
-  assert.equal(getFallbackCount(REASON_CODE), 1);
-  assert.equal(getFallbackCounts()[REASON_CODE], 1);
+  assert.equal(state.arrayBufferCalls, 0, 'must never call whole-file arrayBuffer() for > 64 MiB file');
+  assert.ok(state.sliceCalls >= 1, 'should read ObjC metadata via RangeReader slice() for > 64 MiB file');
+  assert.ok(state.bytesSliced <= 64 * 1024, `should read bounded page (<= 64 KiB), got ${state.bytesSliced}`);
+  assert.equal(getFallbackCount(SKIPPED_REASON_CODE), 0);
+  assert.equal(getFallbackCount(ERROR_REASON_CODE), 0);
+  assert.equal(getFallbackCounts()[SKIPPED_REASON_CODE] ?? 0, 0);
 });
 
-test('AUD-D: does not record skipped_file_too_large fallback when file is at or below 64 MiB', async () => {
+test('AUD-D / WO-5: reads ObjC sections via RangeReader at 64 MiB boundary and for small files without fallback', async () => {
   resetAllTelemetry();
-  let arrayBufferCalls = 0;
-  const boundaryFile = {
-    size: SIXTY_FOUR_MIB,
-    arrayBuffer: async () => {
-      arrayBufferCalls += 1;
-      return new ArrayBuffer(16);
-    },
-  };
+  const { file: boundaryFile, state: boundaryState } = makeSliceFile(SIXTY_FOUR_MIB);
   const appAtLimit = makeMockAppForProgram(boundaryFile);
   await appAtLimit.ensureProgram();
 
-  assert.equal(arrayBufferCalls, 1, 'should read arrayBuffer at exact 64 MiB boundary');
-  assert.equal(getFallbackCount(REASON_CODE), 0);
+  assert.equal(boundaryState.arrayBufferCalls, 0, 'must use RangeReader slice() instead of whole-file arrayBuffer at 64 MiB boundary');
+  assert.ok(boundaryState.sliceCalls >= 1, 'should read via slice() at exact 64 MiB boundary');
+  assert.equal(getFallbackCount(SKIPPED_REASON_CODE), 0);
+  assert.equal(getFallbackCount(ERROR_REASON_CODE), 0);
 
-  const smallFile = {
-    size: 1024,
-    arrayBuffer: async () => {
-      arrayBufferCalls += 1;
-      return new ArrayBuffer(16);
-    },
-  };
+  const { file: smallFile, state: smallState } = makeSliceFile(1024);
   const appSmall = makeMockAppForProgram(smallFile);
   await appSmall.ensureProgram();
 
-  assert.equal(arrayBufferCalls, 2, 'should read arrayBuffer for small file');
-  assert.equal(getFallbackCount(REASON_CODE), 0);
+  assert.equal(smallState.arrayBufferCalls, 0, 'must use RangeReader slice() for small file');
+  assert.ok(smallState.sliceCalls >= 1, 'should read via slice() for small file');
+  assert.equal(getFallbackCount(SKIPPED_REASON_CODE), 0);
+  assert.equal(getFallbackCount(ERROR_REASON_CODE), 0);
 });

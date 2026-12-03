@@ -20,6 +20,9 @@ const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
 const TWO_POW_32 = 4294967296;
 const MAX_METHODS_PER_LIST = 16384;
 const DEFAULT_MAX_CLASSES = 50000;
+const DEFAULT_MAX_TOTAL_METHODS = 500000;
+const DEFAULT_MAX_TOTAL_IVARS = 250000;
+const DEFAULT_MAX_TOTAL_LIST_ENTRIES = 1000000;
 const CLASS_NAME_RE = /^[A-Za-z_$.][A-Za-z0-9_$.:+<>-]*$/;
 const IVAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_$]*$/;
 
@@ -55,7 +58,7 @@ function normalizeSectionList(sections, bytesLen) {
     const size = typeof sizeRaw === 'bigint' ? Number(sizeRaw) : Number(sizeRaw);
     const fsizeRaw = s.fileSize ?? s.size ?? s.byteLength ?? 0;
     const fsize = typeof fsizeRaw === 'bigint' ? Number(fsizeRaw) : Number(fsizeRaw);
-    if (va == null || !Number.isFinite(foff) || foff < 0 || !Number.isFinite(size) || size <= 0) continue;
+    if (va == null || !Number.isFinite(foff) || foff < 0 || !Number.isSafeInteger(size) || size <= 0) continue;
     const clampedFsize = Math.min(Math.max(0, Number.isFinite(fsize) ? fsize : size), Math.max(0, bytesLen - foff));
     if (clampedFsize <= 0) continue;
     const vaEnd = va + BigInt(size);
@@ -110,7 +113,7 @@ function normalizeVaRanges(sections, totalFileSize = Infinity) {
     const size = typeof sizeRaw === 'bigint' ? Number(sizeRaw) : Number(sizeRaw);
     const fsizeRaw = s.fileSize ?? s.size ?? s.byteLength ?? 0;
     const fsize = typeof fsizeRaw === 'bigint' ? Number(fsizeRaw) : Number(fsizeRaw);
-    if (va == null || !Number.isFinite(foff) || foff < 0 || !Number.isFinite(size) || size <= 0) continue;
+    if (va == null || !Number.isFinite(foff) || foff < 0 || !Number.isSafeInteger(size) || size <= 0) continue;
     const clampedFsize = Math.min(Math.max(0, Number.isFinite(fsize) ? fsize : size), Math.max(0, totalFileSize - foff));
     if (clampedFsize <= 0) continue;
     const vaEnd = va + BigInt(size);
@@ -521,6 +524,9 @@ export function resolveStrippedObjcMethods(opts = {}) {
   const pointerFormat = opts.pointerFormat ?? null;
   const stripPac = opts.stripPac !== false;
   const maxClasses = Number.isInteger(opts.maxClasses) && opts.maxClasses > 0 ? opts.maxClasses : DEFAULT_MAX_CLASSES;
+  const maxTotalMethods = Number.isInteger(opts.maxTotalMethods) && opts.maxTotalMethods > 0 ? opts.maxTotalMethods : DEFAULT_MAX_TOTAL_METHODS;
+  const maxTotalIvars = Number.isInteger(opts.maxTotalIvars) && opts.maxTotalIvars > 0 ? opts.maxTotalIvars : DEFAULT_MAX_TOTAL_IVARS;
+  const maxTotalListEntries = Number.isInteger(opts.maxTotalListEntries) && opts.maxTotalListEntries > 0 ? opts.maxTotalListEntries : DEFAULT_MAX_TOTAL_LIST_ENTRIES;
 
   const reader = createImageReader(rawBytes, sections, opts.vaSections || null, opts.totalFileSize ?? Infinity);
   const bytesLen = reader.bytesLen;
@@ -589,6 +595,17 @@ export function resolveStrippedObjcMethods(opts = {}) {
   const classSymbols = new Map();
   const ivarSymbols = new Map();
   let truncated = false;
+  let totalMethods = 0;
+  let totalIvars = 0;
+  let totalListEntries = 0;
+  const consumeListEntry = () => {
+    if (totalListEntries >= maxTotalListEntries) {
+      truncated = true;
+      return false;
+    }
+    totalListEntries++;
+    return true;
+  };
 
   const getOrCreateClass = (className, superClass = null) => {
     let rec = classMap.get(className);
@@ -637,6 +654,11 @@ export function resolveStrippedObjcMethods(opts = {}) {
       }
     }
     if (!isDup) {
+      if (totalMethods >= maxTotalMethods) {
+        truncated = true;
+        return false;
+      }
+      totalMethods++;
       targetArr.push({ imp, selector });
     }
     if (!methodsByIMP.has(imp)) {
@@ -648,6 +670,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
         ...(categoryName ? { categoryName } : {}),
       });
     }
+    return true;
   };
 
   const ingestMethodList = (mlistVa, rec, isClassMethod, categoryName = null) => {
@@ -671,7 +694,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
         const stepU32 = entsize >>> 2;
         let idx = entryOff >>> 2;
         for (let i = 0; i < safeCount; i++) {
-          if (entryOff + 12 > bytesLen) break;
+          if (entryOff + 12 > bytesLen || !consumeListEntry()) break;
           const nameRel = i32[idx];
           const impRel = i32[idx + 2];
           if (impRel !== 0) {
@@ -680,7 +703,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
               const selNum = entryNum + nameRel;
               const selOff = selNum > 0 && selNum >= imageBaseNum ? reader.vaToOffsetNum(selNum) : -1;
               const selector = selOff >= 0 ? resolveSelectorAtOff(selOff, isDirectSelector) : null;
-              recordMethodOnClass(rec, targetArr, BigInt(impNum), selector, isClassMethod, categoryName);
+              if (!recordMethodOnClass(rec, targetArr, BigInt(impNum), selector, isClassMethod, categoryName)) break;
             }
           }
           entryNum += entsize;
@@ -694,7 +717,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
       let entryVa = mlistVa + 8n;
       let entryOff = mlistOff + 8;
       for (let i = 0; i < safeCount; i++) {
-        if (entryOff + 12 > bytesLen) break;
+        if (entryOff + 12 > bytesLen || !consumeListEntry()) break;
         const nameRel = reader.readI32Off(entryOff);
         const impRel = reader.readI32Off(entryOff + 8);
         if (nameRel !== null && impRel !== null && impRel !== 0) {
@@ -703,7 +726,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
             const selVa = entryVa + BigInt(nameRel);
             const selOff = selVa > 0n && selVa >= imageBase ? reader.vaToOffset(selVa) : -1;
             const selector = selOff >= 0 ? resolveSelectorAtOff(selOff, isDirectSelector) : null;
-            recordMethodOnClass(rec, targetArr, impVa, selector, isClassMethod, categoryName);
+            if (!recordMethodOnClass(rec, targetArr, impVa, selector, isClassMethod, categoryName)) break;
           }
         }
         entryVa += stepBig;
@@ -718,7 +741,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
       const stepU32 = entsize >>> 2;
       let idx = entryOff >>> 2;
       for (let i = 0; i < safeCount; i++) {
-        if (entryOff + 24 > bytesLen) break;
+        if (entryOff + 24 > bytesLen || !consumeListEntry()) break;
         const impLo = u32[idx + 4];
         const impHi = u32[idx + 5];
         let impNum = decodeObjcPointerNum(impLo, impHi, imageBaseNum, pointerFormat, stripPac, reader);
@@ -733,7 +756,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
             const strOff = reader.vaToOffsetNum(nameNum);
             if (strOff >= 0) selector = reader.readCStringAtOff(strOff, 256, false);
           }
-          recordMethodOnClass(rec, targetArr, BigInt(impNum), selector, isClassMethod, categoryName);
+          if (!recordMethodOnClass(rec, targetArr, BigInt(impNum), selector, isClassMethod, categoryName)) break;
         }
         entryOff += entsize;
         idx += stepU32;
@@ -743,7 +766,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
 
     let entryOff = mlistOff + 8;
     for (let i = 0; i < safeCount; i++) {
-      if (entryOff + 24 > bytesLen) break;
+      if (entryOff + 24 > bytesLen || !consumeListEntry()) break;
       const rawName = reader.readU64Off(entryOff);
       const rawImp = reader.readU64Off(entryOff + 16);
       if (rawName != null && rawImp != null) {
@@ -752,7 +775,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
         if (isCodeVa(impVa)) {
           const nameVa = decodeObjcPointerFast(rawName, imageBase, pointerFormat, stripPac, reader);
           const selector = nameVa ? reader.readCStringAtVa(nameVa, 256) : null;
-          recordMethodOnClass(rec, targetArr, impVa, selector, isClassMethod, categoryName);
+          if (!recordMethodOnClass(rec, targetArr, impVa, selector, isClassMethod, categoryName)) break;
         }
       }
       entryOff += entsize;
@@ -789,7 +812,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
     const safeCount = count < MAX_METHODS_PER_LIST ? count : MAX_METHODS_PER_LIST;
     let entryOff = ivarOff + 8;
     for (let i = 0; i < safeCount; i++) {
-      if (entryOff + 32 > bytesLen) break;
+      if (entryOff + 32 > bytesLen || !consumeListEntry()) break;
       const rawOffsetPtr = reader.readU64Off(entryOff);
       const rawNamePtr = reader.readU64Off(entryOff + 8);
       if (rawOffsetPtr != null && rawNamePtr != null) {
@@ -798,6 +821,11 @@ export function resolveStrippedObjcMethods(opts = {}) {
         if (offsetVa != null && nameVa != null && reader.vaToOffset(offsetVa) >= 0) {
           const ivarName = reader.readCStringAtVa(nameVa, 256);
           if (ivarName && IVAR_NAME_RE.test(ivarName) && !ivarSymbols.has(offsetVa)) {
+            if (totalIvars >= maxTotalIvars) {
+              truncated = true;
+              break;
+            }
+            totalIvars++;
             ivarSymbols.set(offsetVa, `_OBJC_IVAR_$_${className}.${ivarName}`);
           }
         }
@@ -814,6 +842,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
     classListCount += secCount;
     const baseFoff = classListSec.foff;
     for (let i = 0; i < secCount; i++) {
+      if (!consumeListEntry()) break;
       const rawPtr = reader.readU64Off(baseFoff + i * 8);
       if (rawPtr == null) continue;
       const clsVa = decodeObjcPointerFast(rawPtr, imageBase, pointerFormat, stripPac, reader);
@@ -880,6 +909,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
     catListCount += secCount;
     const baseFoff = catListSec.foff;
     for (let i = 0; i < secCount; i++) {
+      if (!consumeListEntry()) break;
       const rawPtr = reader.readU64Off(baseFoff + i * 8);
       if (rawPtr == null) continue;
       const catVa = decodeObjcPointerFast(rawPtr, imageBase, pointerFormat, stripPac, reader);
@@ -914,6 +944,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
     const refCount = Math.floor(classRefsSec.fsize / 8);
     const baseFoff = classRefsSec.foff;
     for (let i = 0; i < refCount; i++) {
+      if (!consumeListEntry()) break;
       const rawPtr = reader.readU64Off(baseFoff + i * 8);
       if (rawPtr == null) continue;
       const clsVa = decodeObjcPointerFast(rawPtr, imageBase, pointerFormat, stripPac, reader);
@@ -987,6 +1018,9 @@ export async function resolveStrippedObjcMethodsFromReader(opts = {}) {
     pointerFormat,
     stripPac = true,
     maxClasses,
+    maxTotalMethods,
+    maxTotalIvars,
+    maxTotalListEntries,
     signal,
     budget,
     maxPackedBytes = OBJC_DEFAULT_MAX_PACKED_BYTES,
@@ -1050,7 +1084,11 @@ export async function resolveStrippedObjcMethodsFromReader(opts = {}) {
     selected.sort((a, b) => a.foff - b.foff);
 
     const minFoff = selected.length ? selected[0].foff : 0;
-    const maxEnd = selected.length ? Math.max(...selected.map((c) => c.foff + c.clamped)) : 0;
+    let maxEnd = 0;
+    for (let i = 0; i < selected.length; i++) {
+      const end = selected[i].foff + selected[i].clamped;
+      if (end > maxEnd) maxEnd = end;
+    }
     const span = maxEnd - minFoff;
     const useContiguousSpan = selected.length > 0 && span <= maxPackedBytes && (minFoff & 7) === 0;
 
@@ -1075,7 +1113,7 @@ export async function resolveStrippedObjcMethodsFromReader(opts = {}) {
       }
     } else {
       for (const c of selected) {
-        const alignedOff = (totalPacked + 7) & ~7;
+        const alignedOff = Math.ceil(totalPacked / 8) * 8;
         if (alignedOff + c.clamped > maxPackedBytes) {
           sizeTruncated = true;
           continue;
@@ -1124,6 +1162,9 @@ export async function resolveStrippedObjcMethodsFromReader(opts = {}) {
       pointerFormat,
       stripPac,
       maxClasses,
+      maxTotalMethods,
+      maxTotalIvars,
+      maxTotalListEntries,
     });
     if (sizeTruncated) {
       result.truncated = true;

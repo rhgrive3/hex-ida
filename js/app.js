@@ -1425,6 +1425,8 @@ export class App {
                 addr: BigInt(r.vmAddr ?? 0n),
                 size: BigInt(r.size ?? 0n),
                 offset: Number(r.fileOffset ?? 0),
+                exec: !!r.exec,
+                zerofill: !!r.zerofill,
               }));
               const execRegs = allRegions.filter((r) => r.exec && r.size > 0n);
               const textLo = execRegs.length ? execRegs.reduce((m, r) => (BigInt(r.vmAddr) < m ? BigInt(r.vmAddr) : m), BigInt(execRegs[0].vmAddr)) : 0n;
@@ -3770,9 +3772,9 @@ export class App {
     this.swiftBusyAbort = controller;
     this.swiftBusyEpoch = epoch;
     producerState.promise = (async () => {
+      let localReader = null;
+      let ownsLocalReader = false;
       try {
-        let localReader = null;
-        let ownsLocalReader = false;
         if (!this.patches?.size) {
           if (opts.reader instanceof RangeReader) {
             localReader = opts.reader;
@@ -3882,6 +3884,7 @@ export class App {
         return null;
       }
       finally {
+        if (ownsLocalReader && localReader) localReader.clear();
         if (this.swiftBusyEpoch === epoch) { this.swiftBusy = null; this.swiftBusyEpoch = -1; this.swiftBusyState = null; }
         if (this.swiftBusyAbort === controller) { this.swiftBusyAbort = null; }
       }

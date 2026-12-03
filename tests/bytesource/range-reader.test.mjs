@@ -9,6 +9,7 @@ import {
   DEFAULT_PAGE_SIZE,
   DEFAULT_MAX_CACHED_BYTES,
   IPAD_MAX_CACHED_BYTES,
+  normalizeSafeOffset,
 } from '../../js/bytesource/range-reader.js';
 import { resetAllTelemetry, getFallbackCount } from '../../js/core/wasm-telemetry.js';
 
@@ -151,4 +152,125 @@ test('RangeReader.toByteSource shares cache with ByteSource consumers', async ()
   assert.equal(DEFAULT_PAGE_SIZE, 64 * 1024);
   assert.equal(DEFAULT_MAX_CACHED_BYTES, 64 * 1024 * 1024);
   assert.equal(IPAD_MAX_CACHED_BYTES, 32 * 1024 * 1024);
+});
+
+test('RangeReader: normalizeSafeOffset returns size-exceeds-safe-integer for number > MAX_SAFE_INTEGER', () => {
+  assert.throws(
+    () => normalizeSafeOffset(Number.MAX_SAFE_INTEGER + 2, 'offset'),
+    (err) => err instanceof RangeReaderError && err.reason === 'size-exceeds-safe-integer'
+  );
+});
+
+test('RangeReader: ConcurrencyLimiter enforces strict concurrency cap under handoff and removes queued abort listeners', async () => {
+  let inflight = 0;
+  let peakInflight = 0;
+  const gates = [];
+  const reader = new RangeReader({
+    size: 8 * 1024,
+    readRaw: async (offset, length) => {
+      inflight++;
+      if (inflight > peakInflight) peakInflight = inflight;
+      await new Promise((resolve) => { gates.push(resolve); });
+      inflight--;
+      return new Uint8Array(length).fill((offset / 1024) & 0xff);
+    },
+  }, { pageSize: 1024, maxCachedBytes: 8 * 1024, maxConcurrency: 2 });
+
+  let added = 0;
+  let removed = 0;
+  const makeTrackedSignal = () => {
+    const ac = new AbortController();
+    const origAdd = ac.signal.addEventListener.bind(ac.signal);
+    const origRem = ac.signal.removeEventListener.bind(ac.signal);
+    ac.signal.addEventListener = (...args) => { added++; return origAdd(...args); };
+    ac.signal.removeEventListener = (...args) => { removed++; return origRem(...args); };
+    return ac;
+  };
+
+  const acs = Array.from({ length: 6 }, makeTrackedSignal);
+  const reads = acs.map((ac, idx) => reader.read(idx * 1024, 16, { signal: ac.signal }));
+  // Drain gates one-by-one while racing a fresh read on handoff
+  for (let round = 0; round < 20 && gates.length > 0; round++) {
+    const wake = gates.shift();
+    wake();
+    await new Promise((r) => setImmediate(r));
+  }
+  const results = await Promise.all(reads);
+  assert.equal(results.length, 6);
+  assert.ok(peakInflight <= 2, `peak concurrency ${peakInflight} must never exceed maxConcurrency=2`);
+  assert.equal(removed, added, `all ${added} abort listeners must be cleaned up (removed=${removed})`);
+});
+
+test('RangeReader: _getPage isolates shared inflight abort until all waiters cancel', async () => {
+  let downstreamAborted = false;
+  let releaseRead;
+  const reader = new RangeReader({
+    size: 4096,
+    readRaw: async (offset, length, signal) => {
+      signal?.addEventListener('abort', () => { downstreamAborted = true; }, { once: true });
+      await new Promise((resolve, reject) => {
+        releaseRead = resolve;
+        signal?.addEventListener('abort', () => reject(new RangeReaderError('aborted', 'aborted')), { once: true });
+      });
+      return new Uint8Array(length).fill(0x5a);
+    },
+  }, { pageSize: 1024, maxCachedBytes: 4096 });
+
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+  const p1 = reader.read(0, 16, { signal: ac1.signal });
+  const p2 = reader.read(16, 16, { signal: ac2.signal });
+
+  // Abort caller 1 only -> caller 1 rejects, downstream stays alive, caller 2 succeeds
+  ac1.abort(new Error('caller-1-cancelled'));
+  await assert.rejects(p1, (err) => err instanceof RangeReaderError && err.reason === 'aborted');
+  assert.equal(downstreamAborted, false, 'downstream read must NOT abort while caller 2 is waiting');
+
+  releaseRead();
+  const b2 = await p2;
+  assert.equal(b2.byteLength, 16);
+  assert.equal(b2[0], 0x5a);
+
+  // Now test all waiters aborting -> downstream MUST abort
+  let downstreamAbortedAll = false;
+  const reader2 = new RangeReader({
+    size: 4096,
+    readRaw: async (_offset, _length, signal) => {
+      await new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          downstreamAbortedAll = true;
+          reject(new RangeReaderError('aborted', 'aborted'));
+        }, { once: true });
+      });
+    },
+  }, { pageSize: 1024, maxCachedBytes: 4096 });
+  const acA = new AbortController();
+  const acB = new AbortController();
+  const qA = reader2.read(0, 16, { signal: acA.signal });
+  const qB = reader2.read(16, 16, { signal: acB.signal });
+  acA.abort();
+  await assert.rejects(qA, (err) => err instanceof RangeReaderError && err.reason === 'aborted');
+  assert.equal(downstreamAbortedAll, false);
+  acB.abort();
+  await assert.rejects(qB, (err) => err instanceof RangeReaderError && err.reason === 'aborted');
+  assert.equal(downstreamAbortedAll, true, 'downstream read must abort once all waiters abort');
+});
+
+test('RangeReader.toByteSource exposes memoryStats() and preserves AbortError on abort', async () => {
+  const raw = makePatternBytes(32 * 1024);
+  const reader = RangeReader.fromBlob(new Blob([raw]), { pageSize: 8 * 1024, maxCachedBytes: 32 * 1024 });
+  const bs = reader.toByteSource();
+  await bs.read(0n, 16);
+  const ms = bs.memoryStats();
+  assert.equal(ms.bytesCached, reader.stats().cachedBytes);
+  assert.equal(ms.cachedBytes, 8 * 1024);
+  assert.ok(ms.bytesCached > 0);
+
+  const ac = new AbortController();
+  const reason = new DOMException('custom-abort', 'AbortError');
+  ac.abort(reason);
+  await assert.rejects(
+    () => bs.read(0n, 16, { signal: ac.signal }),
+    (err) => err === reason && err.name === 'AbortError'
+  );
 });

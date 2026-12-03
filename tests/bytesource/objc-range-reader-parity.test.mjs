@@ -64,19 +64,14 @@ for (const name of ['battlecats', 'bainary-test', 'YWP']) {
       assert.equal(rr.stats.catListCount, full.stats.catListCount, `${name}: catListCount mismatch`);
       assert.equal(rr.classSymbols.size, full.classSymbols.size, `${name}: classSymbols count mismatch`);
 
-      if (name === 'YWP') {
-        assert.equal(rr.methodsByIMP.size, full.methodsByIMP.size, 'YWP: exact methodsByIMP count');
-        for (const [imp, infoFull] of full.methodsByIMP) {
-          assert.deepEqual(rr.methodsByIMP.get(imp), infoFull, `YWP: mismatch at 0x${imp.toString(16)}`);
-        }
-      } else {
-        // Zero spurious methods invented by RangeReader mode
-        for (const [imp, infoRr] of rr.methodsByIMP) {
-          assert.ok(full.methodsByIMP.has(imp), `${name}: unexpected rr-only IMP 0x${imp.toString(16)}`);
-          if (infoRr.selector) {
-            assert.equal(infoRr.selector, full.methodsByIMP.get(imp).selector);
-          }
-        }
+      assert.equal(rr.methodsByIMP.size, full.methodsByIMP.size, `${name}: exact methodsByIMP count`);
+      // Bidirectional parity: every full-file IMP exists in RangeReader output and vice versa
+      for (const [imp, infoFull] of full.methodsByIMP) {
+        assert.deepEqual(rr.methodsByIMP.get(imp), infoFull, `${name}: missing/mismatched IMP 0x${imp.toString(16)} in RangeReader output`);
+      }
+      for (const [imp, infoRr] of rr.methodsByIMP) {
+        assert.ok(full.methodsByIMP.has(imp), `${name}: unexpected rr-only IMP 0x${imp.toString(16)}`);
+        assert.deepEqual(infoRr, full.methodsByIMP.get(imp), `${name}: reverse parity mismatch at 0x${imp.toString(16)}`);
       }
 
       // Must NOT read whole file (skips __text)

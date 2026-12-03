@@ -45,6 +45,15 @@ function createWorkerHarness({ openImage = fixtureImage(), sliceImage = openImag
     BigInt, Promise, Map, Set, URL, setTimeout, clearTimeout, console,
     asByteSource(input) { return { size: input.size, maxReadLength: 1024 }; },
     CachedByteSource: FakeCachedByteSource,
+    RangeReader: {
+      fromByteSource(base) {
+        return { toByteSource() { return new FakeCachedByteSource(base); } };
+      },
+    },
+    DEFAULT_PAGE_SIZE: 64 * 1024,
+    MAX_CONTIGUOUS_PAGE_SIZE: 2 * 1024 * 1024,
+    DEFAULT_MAX_CACHED_BYTES: 64 * 1024 * 1024,
+    recordFallback() {},
     detectBinary() { return { format: openImage.format, fat: !!openImage.metadata?.fat }; },
     async openBinarySource() { return openImage; },
     async parseMachOSource() { sliceParses += 1; return sliceImage; },

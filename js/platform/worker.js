@@ -1,5 +1,4 @@
 import { asByteSource, detectBinary, openBinarySource, parseMachOSource } from '../binary/index.js';
-import { CachedByteSource } from '../bytesource/cached.js';
 import { RangeReader, DEFAULT_PAGE_SIZE, MAX_CONTIGUOUS_PAGE_SIZE, DEFAULT_MAX_CACHED_BYTES } from '../bytesource/range-reader.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { describeBinaryImage } from './describe.js';
@@ -331,8 +330,11 @@ async function sha256File(msg, signal) {
     progress(msg, 'sha256', total, total);
     return { hex, sha256: hex, digest: hex, bytesRead: total };
   }
-  const chunkBytes = Number.isSafeInteger(msg.chunkBytes) && msg.chunkBytes > 0 ? msg.chunkBytes : 1024 * 1024;
   const raw = source?.__rawSource || asByteSource(file, { maxReadLength: 8 * 1024 * 1024 });
+  const requestedChunkBytes = Number.isSafeInteger(msg.chunkBytes) && msg.chunkBytes > 0 ? msg.chunkBytes : 1024 * 1024;
+  const chunkBytes = Number.isSafeInteger(raw?.maxReadLength) && raw.maxReadLength > 0
+    ? Math.min(requestedChunkBytes, raw.maxReadLength)
+    : requestedChunkBytes;
   const hash = new IncrementalSha256();
   let offset = 0;
   while (offset < total) {

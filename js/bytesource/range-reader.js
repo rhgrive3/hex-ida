@@ -51,6 +51,10 @@ export function normalizeSafeOffset(value, label = 'offset') {
     }
     return Number(value);
   }
+  if (typeof value === 'number' && Number.isFinite(value) && value > Number.MAX_SAFE_INTEGER) {
+    recordFallback('range_reader:size-limit');
+    throw new RangeReaderError(`${label} exceeds 2^53 - 1 safe integer limit`, 'size-exceeds-safe-integer', { offset: value });
+  }
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
     throw new RangeReaderError(`${label} must be a non-negative safe integer`, 'invalid-range', { offset: value });
   }
@@ -103,9 +107,11 @@ class ConcurrencyLimiter {
 
   async run(fn, signal) {
     throwIfAborted(signal);
-    if (this.active >= this.limit) {
+    if (this.active < this.limit) {
+      this.active++;
+    } else {
       await new Promise((resolve, reject) => {
-        const entry = { resolve, reject, onAbort: null };
+        const entry = { resolve, reject, signal, onAbort: null };
         if (signal) {
           entry.onAbort = () => {
             const idx = this.queue.indexOf(entry);
@@ -119,17 +125,16 @@ class ConcurrencyLimiter {
         this.queue.push(entry);
       });
     }
-    this.active++;
     try {
       throwIfAborted(signal);
       return await fn();
     } finally {
-      this.active--;
-      while (this.queue.length > 0) {
+      if (this.queue.length > 0) {
         const next = this.queue.shift();
-        if (signal && next.onAbort) signal.removeEventListener('abort', next.onAbort);
+        if (next.signal && next.onAbort) next.signal.removeEventListener('abort', next.onAbort);
         next.resolve();
-        break;
+      } else {
+        this.active--;
       }
     }
   }
@@ -352,31 +357,93 @@ export class RangeReader {
     }
 
     this._stats.cacheMisses++;
-    let inflight = this._inflight.get(pageIndex);
-    if (!inflight) {
+    let entry = this._inflight.get(pageIndex);
+    if (!entry) {
       spendBudget(budget, 1);
       const offset = pageIndex * this.pageSize;
       const length = Math.min(this.pageSize, this._size - offset);
       const gen = this._generation;
-      inflight = this._limiter.run(async () => {
-        const bytes = await this._readRaw(offset, length, signal);
+      const controller = new AbortController();
+      const created = { promise: null, controller, waiters: 0 };
+      created.promise = this._limiter.run(async () => {
+        const bytes = await this._readRaw(offset, length, controller.signal);
         this._stats.bytesRead += bytes.byteLength;
         if (gen === this._generation) {
           this._storePage(pageIndex, bytes);
         }
         return bytes;
-      }, signal).finally(() => {
-        if (this._inflight.get(pageIndex) === inflight) {
+      }, controller.signal).finally(() => {
+        if (this._inflight.get(pageIndex) === created) {
           this._inflight.delete(pageIndex);
         }
       });
-      // Prevent unhandled rejection if caller aborts before awaiting
-      inflight.catch(() => { /* handled by awaiting caller */ });
-      this._inflight.set(pageIndex, inflight);
+      // Prevent unhandled rejection if all callers abort before settling
+      created.promise.catch(() => { /* handled by awaiting callers */ });
+      this._inflight.set(pageIndex, created);
+      entry = created;
     }
-    const page = await inflight;
-    throwIfAborted(signal);
-    return page;
+
+    entry.waiters++;
+    let released = false;
+    const releaseWaiter = (shouldAbortDownstream, reason) => {
+      if (released) return;
+      released = true;
+      entry.waiters--;
+      if (shouldAbortDownstream && entry.waiters === 0) {
+        entry.controller.abort(reason);
+      }
+    };
+
+    if (!signal) {
+      try {
+        return await entry.promise;
+      } finally {
+        releaseWaiter(false);
+      }
+    }
+
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        signal.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        releaseWaiter(true, signal.reason);
+        const err = new RangeReaderError('RangeReader operation was aborted', 'aborted');
+        err.cause = signal.reason;
+        reject(err);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      entry.promise.then(
+        (page) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          releaseWaiter(false);
+          if (signal.aborted) {
+            const err = new RangeReaderError('RangeReader operation was aborted', 'aborted');
+            err.cause = signal.reason;
+            reject(err);
+            return;
+          }
+          resolve(page);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          releaseWaiter(false);
+          reject(err);
+        }
+      );
+    });
   }
 
   /**
@@ -635,6 +702,14 @@ export class RangeReader {
         try {
           return await reader.read(Number(range.offset), range.length, options);
         } catch (err) {
+          if (err instanceof RangeReaderError && err.reason === 'aborted') {
+            if (options?.signal?.reason !== undefined) throw options.signal.reason;
+            if (err.cause !== undefined) throw err.cause;
+            const abortErr = typeof DOMException === 'function'
+              ? new DOMException('ByteSource read was aborted', 'AbortError')
+              : Object.assign(new Error('ByteSource read was aborted'), { name: 'AbortError', code: 'ABORT_ERR' });
+            throw abortErr;
+          }
           if (err instanceof RangeReaderError && err.reason === 'out-of-range') {
             throw new ByteSourceRangeError(err.message, { offset: range.offset, length: BigInt(range.length), size: this.size });
           }
@@ -643,6 +718,10 @@ export class RangeReader {
           }
           throw err;
         }
+      }
+      memoryStats() {
+        const s = reader.stats();
+        return { bytesCached: s.cachedBytes, ...s };
       }
       clear() { reader.clear(); }
       async close() { await reader.close(); }
