@@ -14,6 +14,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { analyzeDecompiledC } from './quality/measure.mjs';
 
 export const METRIC_KEYS = Object.freeze([
   'goto',
@@ -213,6 +214,110 @@ export function compareQualityReports(shadowReport, adoptedReport) {
     comparable_function_count: comparableCount,
     worse_function_count: worseFunctions.length,
     worse_ratio: worseRatio,
+    worse_functions: worseFunctions,
+    functions,
+  };
+}
+
+
+export const WO1_METRIC_KEYS = Object.freeze([
+  'undeclared_count',
+  'empty_blocks',
+  'unknown_arg_calls',
+  'clang_fail',
+]);
+
+export function extractWo1FunctionMetrics(fnRecord, opts = {}) {
+  const base = extractFunctionMetrics(fnRecord);
+  const code = typeof fnRecord?.pseudocode === 'string'
+    ? fnRecord.pseudocode
+    : (typeof fnRecord?.c_code === 'string' ? fnRecord.c_code : null);
+  const measured = code !== null ? analyzeDecompiledC(code, { runClang: Boolean(opts.runClang) }) : null;
+  const q = fnRecord && typeof fnRecord.quality === 'object' && fnRecord.quality !== null ? fnRecord.quality : fnRecord;
+  const pick = (k, fallback) => {
+    if (q && Object.prototype.hasOwnProperty.call(q, k) && typeof q[k] === 'number' && Number.isFinite(q[k])) return q[k];
+    return fallback;
+  };
+  return {
+    ...base,
+    undeclared_count: pick('undeclared_count', measured ? measured.undeclaredCount : null),
+    empty_blocks: pick('empty_blocks', measured ? measured.emptyBlocks : null),
+    unknown_arg_calls: pick('unknown_arg_calls', measured ? measured.unknownArgCalls : null),
+    clang_fail: pick('clang_fail', measured && measured.clangSyntaxOk !== null ? (measured.clangSyntaxOk ? 0 : 1) : null),
+  };
+}
+
+export function compareQualityReportsV2(shadowReport, adoptedReport, opts = {}) {
+  const allMetricKeys = [...METRIC_KEYS, ...WO1_METRIC_KEYS];
+  const indexV2 = (report) => {
+    const map = new Map();
+    const list = report && Array.isArray(report.functions) ? report.functions : [];
+    for (const fn of list) {
+      if (!fn || typeof fn !== 'object') continue;
+      const id = typeof fn.id === 'string' && fn.id.length > 0 ? fn.id : null;
+      const name = typeof fn.name === 'string' && fn.name.length > 0 ? fn.name : null;
+      const key = id ?? name;
+      if (!key) continue;
+      map.set(key, { key, id, name, metrics: extractWo1FunctionMetrics(fn, opts) });
+    }
+    return map;
+  };
+  const shadowMap = indexV2(shadowReport);
+  const adoptedMap = indexV2(adoptedReport);
+  const allKeys = new Set([...shadowMap.keys(), ...adoptedMap.keys()]);
+  const emptyAll = () => Object.fromEntries(allMetricKeys.map((k) => [k, null]));
+  const entries = [];
+  for (const key of allKeys) {
+    const sEntry = shadowMap.get(key) || null;
+    const aEntry = adoptedMap.get(key) || null;
+    const shadow = sEntry ? sEntry.metrics : emptyAll();
+    const adopted = aEntry ? aEntry.metrics : emptyAll();
+    const diff = {};
+    let comparable = false;
+    const worseMetrics = [];
+    for (const metric of allMetricKeys) {
+      const sVal = shadow[metric];
+      const aVal = adopted[metric];
+      if (sVal === null || aVal === null) {
+        diff[metric] = null;
+      } else {
+        const d = sVal - aVal;
+        diff[metric] = d;
+        comparable = true;
+        if (d > 0) worseMetrics.push(metric);
+      }
+    }
+    entries.push({
+      _sortKey: key,
+      id: sEntry?.id ?? aEntry?.id ?? null,
+      name: sEntry?.name ?? aEntry?.name ?? null,
+      comparable,
+      worse: worseMetrics.length > 0,
+      worse_metrics: worseMetrics,
+      shadow,
+      adopted,
+      diff,
+    });
+  }
+  entries.sort((a, b) => compareStrings(a.id, b.id) || compareStrings(a.name, b.name) || compareStrings(a._sortKey, b._sortKey));
+  const functions = entries.map(({ _sortKey, ...rest }) => rest);
+  const comparableCount = functions.reduce((acc, fn) => acc + (fn.comparable ? 1 : 0), 0);
+  const worseFunctions = functions.filter((fn) => fn.worse).map((fn) => ({
+    id: fn.id,
+    name: fn.name,
+    worse_metrics: fn.worse_metrics,
+    shadow: fn.shadow,
+    adopted: fn.adopted,
+    diff: fn.diff,
+  }));
+  return {
+    schema_version: 2,
+    shadow_function_count: shadowMap.size,
+    adopted_function_count: adoptedMap.size,
+    total_function_count: functions.length,
+    comparable_function_count: comparableCount,
+    worse_function_count: worseFunctions.length,
+    worse_ratio: comparableCount > 0 ? Number((worseFunctions.length / comparableCount).toFixed(6)) : null,
     worse_functions: worseFunctions,
     functions,
   };

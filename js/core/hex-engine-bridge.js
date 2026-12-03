@@ -3887,7 +3887,21 @@ export function rewriteUniformGlobalBuffers(text, { fileBytes = null, sections =
   return { text: out, changed };
 }
 
-export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false, isGeneralOutput = null, emitterKind = null, emitMeta = null } = {}) {
+export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false, isGeneralOutput = null, emitterKind = null, emitterId = 0, emitMeta = null } = {}) {
+  // WO-1 E17 (P6-2): IR v2 output (emitter_id === 1) must bypass legacy JS
+  // text post-processing completely and pass through verbatim.
+  if (Number(emitterId) === 1 || Number(emitMeta?.emitterId) === 1) {
+    return {
+      text,
+      lines: typeof text === 'string' ? text.split('\n') : [],
+      addedLines: 0,
+      bodyAddedLines: 0,
+      rawSigLine: -1,
+      rawBodyStartLine: -1,
+      outerSigLine: -1,
+      bypassedForIrV2: true,
+    };
+  }
   const isObjcContext = (allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')))
     || text.includes('typedef void * SEL;');
   let preText = text;
@@ -6168,10 +6182,13 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     }
 
     const rawHadUnknownArgs = rawPseudocode.includes('/* arguments unknown */');
+    const wasmEmitterId = typeof ex.hex_engine_decompile_get_emitter_id === 'function'
+      ? Number(ex.hex_engine_decompile_get_emitter_id())
+      : 0;
     const wasmEmitterKind = typeof ex.hex_engine_decompile_get_emitter_kind === 'function'
       ? (ex.hex_engine_decompile_get_emitter_kind() === 1 ? 'general' : 'simple')
       : null;
-    const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind });
+    const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind, emitterId: wasmEmitterId });
     const pseudocode = post.text;
     if (!allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')) && !pseudocode.includes('typedef void * id;')) {
       return noteFallback('decompile', 'unsupported_objc_name');
@@ -6386,14 +6403,22 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       lossFlags |= 16;
       lossReasonSet.add('unresolved-indirect-call');
     }
+    if ((rawLossFlags & 32) !== 0) {
+      lossFlags |= 32;
+      lossReasonSet.add('cfg-incomplete');
+    }
+    if ((rawLossFlags & 64) !== 0) {
+      lossFlags |= 64;
+      lossReasonSet.add('output-truncated');
+    }
     const lossReasons = Array.from(lossReasonSet);
     const partial = lossReasons.length > 0;
     const completeness = partial ? 'partial' : 'complete';
 
     recordWasmCall('decompile');
     return isLegacyOutput
-      ? { pseudocode, lines, sourceMap: undefined, lossFlags, lossReasons, partial, completeness, userContextApplied }
-      : { pseudocode, lines, sourceMap, lossFlags, lossReasons, partial, completeness, userContextApplied };
+      ? { pseudocode, lines, sourceMap: undefined, lossFlags, lossReasons, partial, completeness, userContextApplied, emitterId: wasmEmitterId }
+      : { pseudocode, lines, sourceMap, lossFlags, lossReasons, partial, completeness, userContextApplied, emitterId: wasmEmitterId };
   } catch {
     return noteFallback('decompile', 'wasm_exception');
   }

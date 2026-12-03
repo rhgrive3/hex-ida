@@ -346,6 +346,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_ir_shadow_v2_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_ir_ssa_call_abi_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -1297,6 +1305,11 @@
     },
     {
       "path": "tests/v6-mini-arm64-emu-fp-simd.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/validation/wo1-e17-and-shadow-v2.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
