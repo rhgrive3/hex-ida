@@ -15,6 +15,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
+const C_TYPE_KEYWORDS = new Set([
+  'char', 'const', 'double', 'enum', 'float', 'int', 'long', 'restrict', 'short',
+  'signed', 'static', 'struct', 'union', 'unsigned', 'void', 'volatile', '_Bool', 'bool',
+  'int8_t', 'int16_t', 'int32_t', 'int64_t', 'uint8_t', 'uint16_t', 'uint32_t', 'uint64_t',
+  'intptr_t', 'uintptr_t', 'size_t', 'ssize_t', 'ptrdiff_t', '__int128', '__uint128_t',
+  '__int64', '__int32', '__int16', '__int8', 'uint', 'uchar', 'ushort', 'ulong',
+  'id', 'SEL', 'Class', 'IMP', 'BOOL', 'NSInteger', 'NSUInteger', 'CGFloat',
+]);
+
 const C_KEYWORDS = new Set([
   'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do', 'double',
   'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline', 'int', 'long',
@@ -125,10 +134,10 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
         declared.add(t.text);
       }
       // Local declaration: `<type-kw> [*]* <ident> [;|=|[]`
-      if (t.kind === 'ident' && C_KEYWORDS.has(t.text)) {
+      if (t.kind === 'ident' && C_TYPE_KEYWORDS.has(t.text)) {
         let j = i + 1;
         while (j < tokens.length && (
-          (tokens[j].kind === 'ident' && C_KEYWORDS.has(tokens[j].text))
+          (tokens[j].kind === 'ident' && C_TYPE_KEYWORDS.has(tokens[j].text))
           || (tokens[j].kind === 'punct' && tokens[j].text === '*')
         )) j++;
         if (tokens[j]?.kind === 'ident' && !C_KEYWORDS.has(tokens[j].text)) {
