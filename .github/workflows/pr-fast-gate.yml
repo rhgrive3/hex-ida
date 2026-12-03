@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: read
+  checks: read
 
 concurrency:
   group: pr-fast-gate-${{ github.event.pull_request.number || github.ref }}
@@ -62,6 +63,7 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title || '' }}
           PR_BODY: ${{ github.event.pull_request.body || '' }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           node tools/validation/test-registry-check.mjs
           node tools/validation/runtime-size-gate.mjs
@@ -69,6 +71,8 @@ jobs:
           node --test tests/validation/runtime-size-gate.test.mjs
           node tools/validation/assert-strength.mjs
           node tools/validation/phase-order.mjs
+          if [ "${{ github.event_name }}" = "pull_request" ]; then node tools/validation/red-main-freeze.mjs; fi
+          node tools/validation/prove-wo2-gates-fail-closed.mjs
           node tools/validation/ledger-evidence.mjs --offline
           node tools/validation/silent-catch-owners.mjs
           if [ -f docs/generated/facts.json ]; then node tools/docs/gen-facts.mjs --check; fi

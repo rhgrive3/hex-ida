@@ -329,7 +329,7 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
       remoteFontRequests.push(route.request().url());
       route.abort();
     });
-    await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await page.goto(baseUrl, { waitUntil: 'load' });
     await page.waitForFunction(() => !!window.__hexUi, null, { timeout: 10000 });
     check(`${browserName}/${viewportName}: startup makes zero remote Google Fonts requests`, remoteFontRequests.length === 0);
     const hasCspMeta = await page.evaluate(() => {
