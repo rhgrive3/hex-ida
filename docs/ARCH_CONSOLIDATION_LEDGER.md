@@ -92,22 +92,26 @@
 
 ## 7. Phase Status & Exact-SHA Evidence
 
+> Re-verified against code on `main @ 6c62486` (2026-12-03). Detail and evidence (`file:line`): `docs/HEX_ARCH_CONSOLIDATION_DESIGN_V2.md` §1–§2. "Landed" means merged to `main`; it does not mean the v1 completion criteria are met.
+
 | Phase | Track | Status | Exact SHA | CI Run ID(s) | Conclusion | Blocker (1 sentence) |
 |---|---|---|---|---|---|---|
-| P0 | All | IN_PROGRESS (local gates verifying) | *pending commit* | *pending push* | Local: 38/38 native, 38/38 ASan+UBSan, 0-import WASM, 45/45 golden, 166 ABI, 37 emu | None |
-| P1 | A | PENDING (blocked on P0 exact-SHA) | — | — | — | Waiting on P0 exact-SHA completion. |
-| P2 | A | PENDING | — | — | — | Waiting on P1. |
-| P3 | A | PENDING | — | — | — | Waiting on P2. |
-| P4 | A | PENDING | — | — | — | Waiting on P3. |
-| P5 | A | PENDING | — | — | — | Waiting on P4. |
-| P6 | A | PENDING | — | — | — | x86_64 の IR 化が無い限り、JS_PARITY ビットと ida_*.cpp を完全削除できない。 |
-| P7 | B | PENDING (after P0) | — | — | — | Waiting on P0 exact-SHA completion. |
-| P8a | C | PENDING (after P0) | — | — | — | Waiting on P0 exact-SHA completion. |
+| P0 | All | LANDED | `6c62486` (main) | 46998635028 | cpp-native-tests success; check-analysis-proof / check-repo-regression / invariant-gates failure on main | main is red (userscript template out of sync, semantic-v2 lane, 3 `liftReexecutable*` tests) — fix in W0. |
+| P1 | A | LANDED (partial) | `6c62486` | — | `DecompSession` exists; `uctx`/`til`/`abi`/`budget` are never read | Completed by W4. |
+| P2 | A | LANDED (partial) | `6c62486` | — | New decode/SSA exist; production IR pipeline still uses its private decoder; shadow measures decode+CFG only | Completed by W1/W5. |
+| P3 | A | LANDED (partial) | `6c62486` | — | C++ classifier 166/166 native; `ir_call_abi` targets Resident IR and is unreachable; no WASM classifier export | Completed by W2 and P6-8. |
+| P4 | A | LANDED (partial) | `6c62486` | — | Line gates removed; `propagate_ir_types` targets Resident IR and is unreachable | Completed by W2/W4. |
+| P5 | A | LANDED (unwired) | `6c62486` | — | C backend has native unit tests only; no production caller | Completed by W3. |
+| P5W | A | PENDING | — | — | — | New in v2 (W0–W7). |
+| P6 | A | PENDING | — | — | — | Starts after P5W; x86_64 の IR 化が無い限り、JS_PARITY ビットと ida_*.cpp を完全削除できない。 |
+| P7 | B | LANDED | `6c62486` | — | v2 state 0x1350, 91 vectors | D8: header `static_assert` for v2 and JS WASM path still on v1. |
+| P8a | C | LANDED | `6c62486` | — | 0 direct `memory.grow(` outside broker | None. |
 | P8b | A/C | PENDING (after P6) | — | — | — | Waiting on P6 and iPadOS Safari real-device memory-grow proof for raising `--max-memory`. |
-| P9a | C | PENDING (after P0) | — | — | — | Waiting on P0 exact-SHA completion. |
-| P9b | C | PENDING (after P9a) | — | — | — | Waiting on P9a. |
+| P9a | C | LANDED | `6c62486` | 46998635028 | typecheck ratchet PASS (5987/6138) | None. |
+| P9b | C | PENDING | — | — | — | Not started. |
 | P9c | C | PENDING (after P9b) | — | — | — | Waiting on P9b. |
 
 ## 8. Checkpoints (EP-030)
 
 - **2026-12-02 (P0 Local Integration)**: Verified all §1 facts on `main @ 6ec81099643677c43ae72ad165f31fc5a8a2095e`; confirmed 0 occurrences of 450-line gate; merged S3 (166 ABI vectors), S7 (37 emu vectors + conformance test), S10 (45-function golden snapshot); implemented `--sanitize` ASan+UBSan mode (38/38 PASS, 0 UB), `.github/workflows/cpp-native-tests.yml` sanitize job, `hex_engine_decompile_last_tier()` export (293 exports, 0 imports, +135 B raw / +75 B gzip), `test_mini_arm64_emu_native.cpp`, and `tier-telemetry.test.mjs`. Next: run full `npm run check`, capability-truth/preflight, userscript rebuild zero-diff check, push branch, and trigger exact-SHA CI.
+- **2026-12-03 (Design v2)**: Re-verified all phases against `main @ 6c62486`. Found: two decompiler IRs in use (Resident IR for types/call-ABI, SSA IR for structurer/C backend), P3–P5 components unreachable from any export, shadow success = decode+CFG only (golden 44/45 "success" vs 4 IR-adopted), and an SSA call-clobber bug (`mov x1,#5; bl; add x0,x0,x1` folds x1=5). Added P5W (W0–W7) before P6 in `docs/HEX_ARCH_CONSOLIDATION_DESIGN_V2.md`. Local: 49/49 native PASS, golden 45/45 byte-exact.
