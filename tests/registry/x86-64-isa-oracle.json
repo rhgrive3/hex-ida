@@ -1,0 +1,15 @@
+{
+  "owner": "x86-64-isa-oracle",
+  "tests": [
+    {
+      "path": "cpp/tests/test_x86_64_isa_exec_oracle_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "knownFailing": {
+        "reason": "baseline: 38 of 81 x86-64 ISA oracle cases mismatch or are rejected on the pre-fix decompiler; see reports/x86-64-isa-exec-oracle-baseline.md",
+        "owner": "x86-64-isa-oracle",
+        "expires": "2026-12-31"
+      }
+    }
+  ]
+}
