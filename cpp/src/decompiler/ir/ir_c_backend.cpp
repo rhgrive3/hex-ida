@@ -1293,7 +1293,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
       stmt = builder.make_assign(lhs, rhs, CASSIGN_EQ, ins.pc, b);
     } else if (ins.op == OP_TAILCALL) {
       CExpr* call_e = lctx.build_call_expr(i, 0u);
-      stmt = builder.make_return(call_e, ins.pc, b);
+      const bool void_fn = (config.ret_type.kind == CTYPE_VOID && config.ret_type.ptr_depth == 0u);
+      stmt = void_fn ? builder.make_expr_stmt(call_e, ins.pc, b)
+                     : builder.make_return(call_e, ins.pc, b);
     } else if (ins.op == OP_CALL || ins.op == OP_ICALL) {
       CExpr* call_e = lctx.build_call_expr(i, 0u);
       if (materialized[i] != 0u && use_counts[i] > 0u) {
