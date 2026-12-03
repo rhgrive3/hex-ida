@@ -106,6 +106,18 @@
           "workflow": "pr-fast-gate.yml",
           "run_id": 47110424019,
           "conclusion": "success"
+        },
+        {
+          "sha": "2e26348f6c844616f6890f56cd5e69ce6bd76d6f",
+          "workflow": "decompiler-quality.yml",
+          "run_id": 47123534448,
+          "conclusion": "success"
+        },
+        {
+          "sha": "2e26348f6c844616f6890f56cd5e69ce6bd76d6f",
+          "workflow": "pr-fast-gate.yml",
+          "run_id": 47123534370,
+          "conclusion": "success"
         }
       ]
     },
