@@ -2,6 +2,11 @@
   "owner": "COMMON",
   "tests": [
     {
+      "path": "tests/a3-type-var-edit-undo.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/abort-reason-preservation.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
@@ -387,7 +392,7 @@
       "runner": "node-test",
       "lane": "pr-full",
       "knownFailing": {
-        "reason": "not ok 4 - §1.2 accepts uint128/int128/vector128 with FIXED_WIDTH_PRELUDE_COMMENT, rejects bare uint128 without leaking typedef, and hoists ",
+        "reason": "not ok 4 - \u00a71.2 accepts uint128/int128/vector128 with FIXED_WIDTH_PRELUDE_COMMENT, rejects bare uint128 without leaking typedef, and hoists ",
         "owner": "COMMON",
         "expires": "2026-12-31"
       }
@@ -928,7 +933,7 @@
       "runner": "node-test",
       "lane": "pr-full",
       "knownFailing": {
-        "reason": "not ok 2 - WS-1: ARM64 general emitter — LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1, RORV, LSE LDSMAX, NEON MUL V17, SYSL",
+        "reason": "not ok 2 - WS-1: ARM64 general emitter \u2014 LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1, RORV, LSE LDSMAX, NEON MUL V17, SYSL",
         "owner": "COMMON",
         "expires": "2026-12-31"
       }

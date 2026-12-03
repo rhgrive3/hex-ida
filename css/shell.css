@@ -102,6 +102,8 @@
   color: var(--ui-text);
 }
 .product-ui-ready .ui-chrome-back,
+.product-ui-ready .ui-chrome-undo,
+.product-ui-ready .ui-chrome-redo,
 .product-ui-ready .ui-command-go,
 .product-ui-ready .ui-more-button {
   min-width: var(--ui-touch);
@@ -119,7 +121,23 @@
   white-space: nowrap;
   cursor: pointer;
 }
-.product-ui-ready .ui-chrome-back:hover { background: var(--ui-surface-2); }
+.product-ui-ready .ui-chrome-back:hover,
+.product-ui-ready .ui-chrome-undo:hover:not(:disabled),
+.product-ui-ready .ui-chrome-redo:hover:not(:disabled) { background: var(--ui-surface-2); }
+.product-ui-ready .ui-chrome-undo,
+.product-ui-ready .ui-chrome-redo {
+  flex: 0 0 auto;
+  padding-inline: 10px;
+  font-size: var(--ui-font-sm);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.product-ui-ready .ui-chrome-undo:disabled,
+.product-ui-ready .ui-chrome-redo:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
 .product-ui-ready .addrbar .addr-pseudo,
 .product-ui-ready .addrbar .addr-xrefs {
   -webkit-appearance: none;

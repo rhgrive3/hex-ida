@@ -312,6 +312,7 @@ export class App {
     this._redoStack = [];
     this._undoLimit = 20;
     this._applyingUndo = false;
+    this._editHistorySeq = 0;
     this.bookmarks = new BookmarkStore({
       onChange: () => {
         this.viewer?.invalidate?.();
@@ -2736,14 +2737,30 @@ export class App {
 
   /* ── 編集 Undo / Redo スタック ───────────────────────────── */
 
+  nextEditSeq() {
+    this._editHistorySeq = (this._editHistorySeq || 0) + 1;
+    return this._editHistorySeq;
+  }
+
+  _notifyUndoStateChanged() {
+    if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      document.dispatchEvent(new CustomEvent('hex:undo-state-changed'));
+    }
+  }
+
   recordUndo(entry) {
     if (this._applyingUndo || !entry || typeof entry !== 'object') return false;
-    if (entry.type !== 'name' && entry.type !== 'comment' && entry.type !== 'patch') return false;
-    this._undoStack.push(entry);
+    if (entry.type !== 'name' && entry.type !== 'comment' && entry.type !== 'patch' && entry.type !== 'var') return false;
+    const stamped = entry._seq != null ? entry : { ...entry, _seq: this.nextEditSeq() };
+    this._undoStack.push(stamped);
     if (this._undoStack.length > this._undoLimit) {
       this._undoStack.splice(0, this._undoStack.length - this._undoLimit);
     }
     this._redoStack.length = 0;
+    if (this.v6?.typeTx?.redoStack) {
+      this.v6.typeTx.redoStack.length = 0;
+    }
+    this._notifyUndoStateChanged();
     return true;
   }
 
@@ -2764,6 +2781,20 @@ export class App {
         }
       } catch { /* non-fatal */ }
       toast(isUndo ? pick('名前の変更を元に戻しました', 'Undid rename') : pick('名前の変更をやり直しました', 'Redid rename'));
+      return true;
+    }
+    if (entry.type === 'var') {
+      let funcAddr;
+      try { funcAddr = BigInt(entry.addr); } catch { return false; }
+      if (!entry.varKey) return false;
+      const value = isUndo ? (entry.before ?? '') : (entry.after ?? '');
+      if (this.notes && this.notes !== EMPTY_NOTES) this.notes.setVarName(funcAddr, entry.varKey, value);
+      this._pseudocodeCache?.delete?.('0x' + funcAddr.toString(16));
+      this.updateChrome?.();
+      if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        document.dispatchEvent(new CustomEvent('hex:var-renamed', { detail: { addr: funcAddr, varKey: entry.varKey, value } }));
+      }
+      toast(isUndo ? pick('変数名の変更を元に戻しました', 'Undid variable rename') : pick('変数名の変更をやり直しました', 'Redid variable rename'));
       return true;
     }
     if (entry.type === 'comment') {
@@ -2822,6 +2853,7 @@ export class App {
   clearUndoHistory() {
     this._undoStack.length = 0;
     this._redoStack.length = 0;
+    this._notifyUndoStateChanged();
   }
 
   undoEdit() {
@@ -2835,6 +2867,7 @@ export class App {
         if (this._redoStack.length > this._undoLimit) {
           this._redoStack.splice(0, this._redoStack.length - this._undoLimit);
         }
+        this._notifyUndoStateChanged();
       }
       return ok;
     } finally {
@@ -2853,6 +2886,7 @@ export class App {
         if (this._undoStack.length > this._undoLimit) {
           this._undoStack.splice(0, this._undoStack.length - this._undoLimit);
         }
+        this._notifyUndoStateChanged();
       }
       return ok;
     } finally {

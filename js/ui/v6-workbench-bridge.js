@@ -68,7 +68,7 @@ import { simplifyMbaDag } from '../analysis/deobf/mba-simplifier.js';
 import { createStlPatternRecognizer } from '../analysis/cxx/stl-pattern-recognizer.js';
 import { SliceService } from '../analysis/slicing/slice-service.js';
 import { JevQueryOverlay } from '../analysis/query/jev-overlay.js';
-import { createTypeEditPopoverController, renderTypeEditPopover } from './type-edit-popover.js';
+import { createTypeEditPopoverController, renderTypeEditPopover, validateCTypeSyntax } from './type-edit-popover.js';
 import { createSlicePanelController, renderSlicePanel } from './slice-panel.js';
 import { createExportInteropController, renderExportInteropModal } from './export-interop.js';
 import { createManualRecoveryPopoverController, renderManualRecoveryPopover } from './manual-recovery-popover.js';
@@ -663,6 +663,7 @@ export class V6Workbench {
         let began = false;
         let pendingEvent = null;
         const vaKey = normalizeVaHex(tx?.target?.va) || String(tx?.target?.va ?? '0x0');
+        const notesKey = tx?.target?.notesKey || vaKey;
         const hasBeforeType = tx?.beforeType != null && tx.beforeType !== '';
         const afterType = tx?.afterType != null && tx.afterType !== '' ? String(tx.afterType) : null;
         try {
@@ -673,42 +674,46 @@ export class V6Workbench {
             });
             began = true;
           }
-          if (tx.afterPinned) this.pinnedMasks[vaKey] = 1;
-          else delete this.pinnedMasks[vaKey];
+          if (tx.afterPinned) this.pinnedMasks[notesKey] = 1;
+          else delete this.pinnedMasks[notesKey];
           if (this.app?.notes?.types instanceof Map) {
-            if (afterType == null) this.app.notes.types.delete(vaKey);
-            else this.app.notes.types.set(vaKey, afterType);
+            if (afterType == null) this.app.notes.types.delete(notesKey);
+            else this.app.notes.types.set(notesKey, afterType);
           }
           if (began) {
             this.typeTx.recordDelta('pinMaskDelta', {
-              key: vaKey,
+              key: notesKey,
               before: tx.beforePinned ? 1 : 0,
               after: tx.afterPinned ? 1 : 0,
             });
             this.typeTx.recordDelta('notesDelta', {
-              key: vaKey,
+              key: notesKey,
               before: tx.beforeType,
               after: afterType,
             }, { requiresPathA2ReDecompile: Boolean(tx.requiresPathA2ReDecompile) });
             this.typeTx.commit();
+            this._stampLatestTypeTx();
           }
+          if (typeof this.app?.notes?._revCounter === 'number') this.app.notes._revCounter += 1;
+          this.app?._pseudocodeCache?.delete?.(vaKey);
           pendingEvent = {
             addr: vaKey,
+            notesKey,
             action: 'commit',
             targetKind: tx?.target?.kind ?? null,
             afterType,
             afterPinned: Boolean(tx.afterPinned),
             signature: tx?.signature ?? afterType ?? null,
-            deletedKeys: afterType ? [] : [vaKey],
+            deletedKeys: afterType ? [] : [notesKey],
             bulk: false,
           };
         } catch {
           pendingEvent = null;
-          if (tx?.beforePinned) this.pinnedMasks[vaKey] = 1;
-          else delete this.pinnedMasks[vaKey];
+          if (tx?.beforePinned) this.pinnedMasks[notesKey] = 1;
+          else delete this.pinnedMasks[notesKey];
           if (this.app?.notes?.types instanceof Map) {
-            if (hasBeforeType) this.app.notes.types.set(vaKey, tx.beforeType);
-            else this.app.notes.types.delete(vaKey);
+            if (hasBeforeType) this.app.notes.types.set(notesKey, tx.beforeType);
+            else this.app.notes.types.delete(notesKey);
           }
           if (began && this.typeTx.activeTx) {
             try { this.typeTx.rollback(); } catch { recordFallback('v6-workbench-bridge:catch_L713'); }
@@ -718,6 +723,7 @@ export class V6Workbench {
         }
         if (pendingEvent) {
           this._emitTypeChanged(pendingEvent);
+          this._notifyUndoStateChanged();
           this.sessionPersistence?.notifyDeltaChanged?.();
         }
       },
@@ -727,25 +733,29 @@ export class V6Workbench {
         let pendingEvent = null;
         try {
           const vaKey = normalizeVaHex(tx?.target?.va) || (tx?.target?.va != null ? String(tx.target.va) : null);
+          const notesKey = tx?.target?.notesKey || vaKey;
           const restoredType = tx?.beforeType != null && tx.beforeType !== '' ? String(tx.beforeType) : null;
-          if (vaKey) {
-            if (tx.beforePinned) this.pinnedMasks[vaKey] = 1;
-            else delete this.pinnedMasks[vaKey];
+          if (notesKey) {
+            if (tx.beforePinned) this.pinnedMasks[notesKey] = 1;
+            else delete this.pinnedMasks[notesKey];
             if (this.app?.notes?.types instanceof Map) {
-              if (restoredType == null) this.app.notes.types.delete(vaKey);
-              else this.app.notes.types.set(vaKey, restoredType);
+              if (restoredType == null) this.app.notes.types.delete(notesKey);
+              else this.app.notes.types.set(notesKey, restoredType);
             }
           }
           const topUndo = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1];
           if (this.typeTx.canUndo() && topUndo?.label === 'type-edit') this.typeTx.undo();
           if (vaKey) {
+            if (typeof this.app?.notes?._revCounter === 'number') this.app.notes._revCounter += 1;
+          this.app?._pseudocodeCache?.delete?.(vaKey);
             pendingEvent = {
               addr: vaKey,
+              notesKey,
               action: 'undo',
               targetKind: tx?.target?.kind ?? null,
               afterType: restoredType,
               afterPinned: Boolean(tx.beforePinned),
-              deletedKeys: restoredType ? [] : [vaKey],
+              deletedKeys: restoredType ? [] : [notesKey],
               bulk: false,
             };
           }
@@ -754,6 +764,7 @@ export class V6Workbench {
         }
         if (pendingEvent) {
           this._emitTypeChanged(pendingEvent);
+          this._notifyUndoStateChanged();
           this.sessionPersistence?.notifyDeltaChanged?.();
         }
       },
@@ -763,25 +774,29 @@ export class V6Workbench {
         let pendingEvent = null;
         try {
           const vaKey = normalizeVaHex(tx?.target?.va) || (tx?.target?.va != null ? String(tx.target.va) : null);
+          const notesKey = tx?.target?.notesKey || vaKey;
           const reappliedType = tx?.afterType != null && tx.afterType !== '' ? String(tx.afterType) : null;
-          if (vaKey) {
-            if (tx.afterPinned) this.pinnedMasks[vaKey] = 1;
-            else delete this.pinnedMasks[vaKey];
+          if (notesKey) {
+            if (tx.afterPinned) this.pinnedMasks[notesKey] = 1;
+            else delete this.pinnedMasks[notesKey];
             if (this.app?.notes?.types instanceof Map) {
-              if (reappliedType == null) this.app.notes.types.delete(vaKey);
-              else this.app.notes.types.set(vaKey, reappliedType);
+              if (reappliedType == null) this.app.notes.types.delete(notesKey);
+              else this.app.notes.types.set(notesKey, reappliedType);
             }
           }
           const topRedo = this.typeTx.redoStack?.[this.typeTx.redoStack.length - 1];
           if (this.typeTx.canRedo() && topRedo?.label === 'type-edit') this.typeTx.redo();
           if (vaKey) {
+            if (typeof this.app?.notes?._revCounter === 'number') this.app.notes._revCounter += 1;
+          this.app?._pseudocodeCache?.delete?.(vaKey);
             pendingEvent = {
               addr: vaKey,
+              notesKey,
               action: 'redo',
               targetKind: tx?.target?.kind ?? null,
               afterType: reappliedType,
               afterPinned: Boolean(tx.afterPinned),
-              deletedKeys: reappliedType ? [] : [vaKey],
+              deletedKeys: reappliedType ? [] : [notesKey],
               bulk: false,
             };
           }
@@ -790,6 +805,7 @@ export class V6Workbench {
         }
         if (pendingEvent) {
           this._emitTypeChanged(pendingEvent);
+          this._notifyUndoStateChanged();
           this.sessionPersistence?.notifyDeltaChanged?.();
         }
       },
@@ -877,6 +893,7 @@ export class V6Workbench {
           if (began) {
             this.typeTx.recordDelta('manualSegmentsDelta', { key: 'recovery', after: recoveryState });
             this.typeTx.commit();
+            this._stampLatestTypeTx();
           }
         } catch {
           if (began && this.typeTx.activeTx) {
@@ -1762,28 +1779,161 @@ export class V6Workbench {
     return { kind, controller, mounted: true, view: mounted };
   }
 
+  _nextEditSeq() {
+    if (typeof this.app?.nextEditSeq === 'function') return this.app.nextEditSeq();
+    if (this.app && typeof this.app === 'object') {
+      this.app._editHistorySeq = (this.app._editHistorySeq || 0) + 1;
+      return this.app._editHistorySeq;
+    }
+    this._localEditSeq = (this._localEditSeq || 0) + 1;
+    return this._localEditSeq;
+  }
+
+  _stampLatestTypeTx() {
+    const topTx = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1];
+    if (topTx && topTx._seq == null) {
+      topTx._seq = this._nextEditSeq();
+    }
+    if (Array.isArray(this.app?._redoStack)) {
+      this.app._redoStack.length = 0;
+    }
+  }
+
+  _notifyUndoStateChanged() {
+    if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      document.dispatchEvent(new CustomEvent('hex:undo-state-changed'));
+    }
+  }
+
+  _extractSigFromPseudocodeText(text) {
+    if (typeof text !== 'string' || !text.trim()) return null;
+    for (const rawLine of text.split('\n')) {
+      let line = rawLine.trim();
+      if (!line || line.startsWith('//') || line.startsWith('/*') || line.startsWith('*') || line.startsWith('#') || line.startsWith('typedef ') || line === '{' || line === '}') continue;
+      line = line.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '').replace(/\s*\{\s*$/, '').trim();
+      if (!line || !line.includes('(') || !line.endsWith(')')) continue;
+      if (validateCTypeSyntax(line, 'function').valid) return line;
+    }
+    return null;
+  }
+
+  _resolveInferredFunctionSignature(vaHex, vaBig, name) {
+    if (typeof document !== 'undefined' && vaBig != null) {
+      const fbCode = document.getElementById?.(`ui-pseudocode-fb-${vaBig.toString(16)}`);
+      const sigEl = fbCode?.querySelector?.('.ui-pseudocode-line.is-sig')
+        || document.querySelector?.('.ui-pseudocode .ui-pseudocode-line.is-sig');
+      if (sigEl) {
+        const curFn = this.app?.router?.current?.params?.address;
+        let matchesActive = true;
+        if (curFn) {
+          try { matchesActive = BigInt(curFn) === vaBig; } catch { matchesActive = false; }
+        }
+        if (matchesActive) {
+          const fromDom = this._extractSigFromPseudocodeText(sigEl.textContent || '');
+          if (fromDom) return fromDom;
+        }
+      }
+    }
+    if (vaHex && typeof this.app?._pseudocodeCache?.get === 'function') {
+      const cached = this.app._pseudocodeCache.get(vaHex);
+      const fromCache = this._extractSigFromPseudocodeText(cached);
+      if (fromCache) return fromCache;
+    }
+    if (vaBig != null && typeof this.app?.symbols?.functionPrototypeAt === 'function') {
+      const proto = this.app.symbols.functionPrototypeAt(vaBig);
+      if (proto && typeof proto === 'object') {
+        if (typeof proto.signature === 'string' && validateCTypeSyntax(proto.signature, 'function').valid) {
+          return proto.signature.trim();
+        }
+        const ret = proto.returnType || 'int64_t';
+        const params = Array.isArray(proto.params) ? proto.params : (Array.isArray(proto.parameters) ? proto.parameters : []);
+        const paramsText = params.length > 0
+          ? params.map((p, idx) => `${p?.type || 'int64_t'} ${p?.name || `a${idx + 1}`}`).join(', ')
+          : 'void';
+        const candidate = `${ret} ${name}(${paramsText})`;
+        if (validateCTypeSyntax(candidate, 'function').valid) return candidate;
+      }
+    }
+    return null;
+  }
+
+  _resolveInferredVarType(vaHex, varKey, displayName) {
+    if (!varKey && !displayName) return null;
+    const names = Array.from(new Set([displayName, varKey].filter(Boolean)));
+    const matchDeclInText = (text) => {
+      if (typeof text !== 'string' || !text) return null;
+      for (const ident of names) {
+        const esc = ident.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(`(?:^|[(,;\\n])\\s*([A-Za-z_][A-Za-z0-9_\\s*]*?)\\s+${esc}\\b`);
+        const m = re.exec(text);
+        if (m && m[1]) {
+          const candidate = m[1].trim().replace(/\s+/g, ' ');
+          if (candidate && candidate !== 'return' && validateCTypeSyntax(candidate, 'local').valid) {
+            return candidate;
+          }
+        }
+      }
+      return null;
+    };
+    if (typeof document !== 'undefined') {
+      const codeEl = document.querySelector?.('.ui-pseudocode');
+      if (codeEl?.textContent) {
+        const found = matchDeclInText(codeEl.textContent);
+        if (found) return found;
+      }
+    }
+    if (vaHex && typeof this.app?._pseudocodeCache?.get === 'function') {
+      const found = matchDeclInText(this.app._pseudocodeCache.get(vaHex));
+      if (found) return found;
+    }
+    return null;
+  }
+
   openTypeEditPopover(target = {}, options = {}) {
     this.closeActivePopover();
     const vaHex = normalizeVaHex(target.va ?? target.address);
+    const vaBig = toBigIntVa(vaHex);
     const kind = target.kind || 'function';
-    const name = target.name || (vaHex ? `sub_${vaHex.slice(2)}` : 'fn');
+    const isVarTarget = (kind === 'local' || kind === 'param') && Boolean(target.varKey);
+    const name = target.name
+      || (vaBig != null ? (this.app?.notes?.nameOf?.(vaBig) || this.app?.symbols?.nameAt?.(vaBig)) : null)
+      || (vaHex ? `sub_${vaHex.slice(2)}` : 'fn');
+    const notesKey = target.notesKey
+      ? String(target.notesKey)
+      : (isVarTarget && vaBig != null ? `${vaBig.toString()}:${target.varKey}` : (vaHex || '0x0'));
     const defaultType = kind === 'function' ? `int64_t ${name}(int64_t a1)` : 'int64_t';
     let savedType = null;
     if (!target.currentType && vaHex) {
       const typesMap = this.app?.notes?.types;
-      if (typesMap && typeof typesMap.get === 'function') {
-        const vaBig = toBigIntVa(vaHex);
+      if (isVarTarget) {
+        savedType = (vaBig != null && typeof this.app?.notes?.typeOf === 'function'
+          ? this.app.notes.typeOf(vaBig, target.varKey)
+          : null)
+          ?? (typesMap && typeof typesMap.get === 'function' ? (typesMap.get(notesKey) ?? null) : null);
+      } else if (typesMap && typeof typesMap.get === 'function') {
         savedType = typesMap.get(vaHex) ?? (vaBig != null ? (typesMap.get(vaBig) ?? typesMap.get(vaBig.toString())) : null) ?? null;
       }
     }
+    let inferredType = null;
+    if (!target.currentType && !savedType) {
+      inferredType = kind === 'function'
+        ? this._resolveInferredFunctionSignature(vaHex, vaBig, name)
+        : (isVarTarget ? (target.inferredType || this._resolveInferredVarType(vaHex, target.varKey, name)) : null);
+    }
+    const persistedType = savedType != null && savedType !== ''
+      ? String(savedType)
+      : (target.currentType != null && target.hasSavedType !== false ? String(target.currentType) : null);
     const resolvedPinned = target.pinned !== undefined
       ? Boolean(target.pinned)
-      : Boolean(vaHex && this.pinnedMasks && this.pinnedMasks[vaHex]);
+      : Boolean(notesKey && this.pinnedMasks && (this.pinnedMasks[notesKey] || (!isVarTarget && vaHex && this.pinnedMasks[vaHex])));
     this.typeEditController.openForTarget({
       kind,
       va: vaHex || '0x0',
       name,
-      currentType: target.currentType || savedType || defaultType,
+      varKey: target.varKey != null ? String(target.varKey) : null,
+      notesKey,
+      currentType: target.currentType || savedType || inferredType || defaultType,
+      persistedType,
       pinned: resolvedPinned,
     });
     return this._mountPopover('type-edit', renderTypeEditPopover, this.typeEditController, options);
@@ -1928,8 +2078,11 @@ export class V6Workbench {
     if (finalByKey.size === 1) {
       const [[onlyKey, nextVal]] = finalByKey.entries();
       const afterType = nextVal != null && nextVal !== '' ? String(nextVal) : null;
+      const addrPart = onlyKey.includes(':') ? onlyKey.split(':')[0] : onlyKey;
+      const resolvedAddr = normalizeVaHex(addrPart) || onlyKey;
       this._emitTypeChanged({
-        addr: onlyKey,
+        addr: resolvedAddr,
+        notesKey: onlyKey,
         action,
         afterType,
         deletedKeys,
@@ -1959,6 +2112,7 @@ export class V6Workbench {
         try { this.typeEditController.undo(); } finally { this._syncingTypeTx = false; }
       }
       this._emitNotesDeltaTypeChange(topTx, 'undo');
+      this._notifyUndoStateChanged();
     }
     return res;
   }
@@ -1974,6 +2128,7 @@ export class V6Workbench {
         try { this.typeEditController.redo(); } finally { this._syncingTypeTx = false; }
       }
       this._emitNotesDeltaTypeChange(topTx, 'redo');
+      this._notifyUndoStateChanged();
     }
     return res;
   }

@@ -463,12 +463,18 @@ export function createTypeEditPopoverController(options = {}) {
       throw new Error('openForTarget requires a target descriptor object');
     }
     const kind = VALID_TARGET_KIND_SET.has(target.kind) ? target.kind : 'local';
+    const persistedType = target.persistedType !== undefined
+      ? (target.persistedType == null || target.persistedType === '' ? null : String(target.persistedType))
+      : (target.currentType != null ? String(target.currentType) : null);
     const normalizedTarget = {
       kind,
       ref: String(target.ref ?? target.name ?? ''),
       name: String(target.name ?? target.ref ?? ''),
       va: String(target.va ?? '0x0'),
+      varKey: target.varKey != null ? String(target.varKey) : null,
+      notesKey: target.notesKey != null ? String(target.notesKey) : null,
       currentType: String(target.currentType ?? ''),
+      persistedType,
       pinned: Boolean(target.pinned),
       structName: target.structName != null ? String(target.structName) : null,
       fieldOffset: Number.isFinite(target.fieldOffset) ? target.fieldOffset : null,
@@ -530,7 +536,8 @@ export function createTypeEditPopoverController(options = {}) {
       emit();
       return { ok: false, errors: [...validation.errors] };
     }
-    const beforeType = state.target.currentType;
+    const beforeDisplayType = state.target.currentType;
+    const beforeType = state.target.persistedType !== undefined ? state.target.persistedType : beforeDisplayType;
     const afterType = validation.normalized;
     const beforePinned = state.target.pinned;
     const afterPinned = state.pinned;
@@ -539,6 +546,7 @@ export function createTypeEditPopoverController(options = {}) {
       id: `type-tx-${state.revision + 1}`,
       target: Object.freeze({ ...state.target }),
       beforeType,
+      beforeDisplayType,
       afterType,
       beforePinned,
       afterPinned,
@@ -552,12 +560,13 @@ export function createTypeEditPopoverController(options = {}) {
     while (undoStack.length > undoLimit) undoStack.shift();
     redoStack.length = 0;
 
+    const committedTarget = { ...state.target, currentType: afterType, persistedType: afterType, pinned: afterPinned };
     state = {
       ...state,
-      target: { ...state.target, currentType: afterType, pinned: afterPinned },
+      target: committedTarget,
       draftText: afterType,
       validation,
-      diffPreview: computeDiffPreview({ ...state.target, currentType: afterType, pinned: afterPinned }, afterType, afterPinned),
+      diffPreview: computeDiffPreview(committedTarget, afterType, afterPinned),
       revision: state.revision + 1,
     };
 
@@ -579,7 +588,7 @@ export function createTypeEditPopoverController(options = {}) {
       && state.target.va === tx.target.va,
     );
     const nextTarget = sameTarget
-      ? { ...state.target, currentType: tx.beforeType, pinned: tx.beforePinned }
+      ? { ...state.target, currentType: tx.beforeDisplayType ?? tx.beforeType ?? '', persistedType: tx.beforeType, pinned: tx.beforePinned }
       : state.target;
 
     state = {
@@ -610,7 +619,7 @@ export function createTypeEditPopoverController(options = {}) {
       && state.target.va === tx.target.va,
     );
     const nextTarget = sameTarget
-      ? { ...state.target, currentType: tx.afterType, pinned: tx.afterPinned }
+      ? { ...state.target, currentType: tx.afterType, persistedType: tx.afterType, pinned: tx.afterPinned }
       : state.target;
 
     state = {
@@ -805,6 +814,18 @@ export function renderTypeEditPopover(controller, options = {}) {
       if (val !== null) controller.setDraft(val);
     }, debounceMs);
   }, { signal });
+  input.addEventListener('keydown', (ev) => {
+    if (ev?.isComposing || ev?.keyCode === 229) return;
+    if (ev?.key === 'Enter') {
+      ev.preventDefault?.();
+      flushDebouncedDraft();
+      const res = controller.commit();
+      if (res?.ok && options.closeOnApply !== false) {
+        controller.close();
+        notifyClosed();
+      }
+    }
+  }, { signal });
 
   const pinRow = el('label', 'hex-pin-toggle-row');
   const pinCheckbox = el('input', 'hex-pin-checkbox');
@@ -845,7 +866,11 @@ export function renderTypeEditPopover(controller, options = {}) {
   applyBtn.type = 'button';
   applyBtn.addEventListener('click', () => {
     flushDebouncedDraft();
-    controller.commit();
+    const res = controller.commit();
+    if (res?.ok && options.closeOnApply !== false) {
+      controller.close();
+      notifyClosed();
+    }
   }, { signal });
 
   actions.appendChild(undoBtn);

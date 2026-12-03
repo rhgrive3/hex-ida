@@ -508,6 +508,145 @@ export function editBookmarkNote(app, addr, name) {
   setTimeout(() => input.focus(), 50);
 }
 
+function resolveVarKeyFromNotes(app, funcAddr, displayName) {
+  if (funcAddr == null || !displayName) return displayName;
+  const varsMap = app?.notes?.vars;
+  if (!(varsMap instanceof Map)) return displayName;
+  let funcDec = '';
+  try { funcDec = BigInt(funcAddr).toString(); } catch { return displayName; }
+  const prefix = `${funcDec}:`;
+  for (const [k, v] of varsMap.entries()) {
+    if (typeof k === 'string' && k.startsWith(prefix) && v === displayName) {
+      return k.slice(prefix.length);
+    }
+  }
+  return displayName;
+}
+
+export function resolvePseudocodeTokenTarget(app, funcAddr, explicitEl = null) {
+  if (typeof document === 'undefined') return null;
+  const tokEl = explicitEl?.closest?.('[data-tok]')
+    || document.activeElement?.closest?.('[data-tok]')
+    || document.querySelector('.ui-pseudocode .tok-hit-current[data-tok], .ui-pseudocode .tok-hit[data-tok]');
+  if (!tokEl) return null;
+  const tokName = tokEl.getAttribute('data-tok') || tokEl.textContent?.trim() || '';
+  if (!tokName || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(tokName)) return null;
+  if (tokEl.classList.contains('tok-fn-link')) {
+    const calleeAddr = symbolAddress(app, tokName);
+    if (calleeAddr != null) return { kind: 'function', va: calleeAddr, name: tokName };
+  }
+  if (tokEl.closest?.('.ui-pseudocode-line.is-sig') && tokEl.classList.contains('tok-fn')) {
+    return funcAddr != null ? { kind: 'function', va: funcAddr, name: tokName } : null;
+  }
+  if (tokEl.classList.contains('tok-fn')) {
+    const symAddr = symbolAddress(app, tokName);
+    return symAddr != null ? { kind: 'function', va: symAddr, name: tokName } : null;
+  }
+  if (tokEl.classList.contains('tok-id') || tokEl.classList.contains('tok-internal')) {
+    if (funcAddr == null) return null;
+    const fnName = functionName(app, funcAddr);
+    if (fnName && tokName === fnName) {
+      return { kind: 'function', va: funcAddr, name: tokName };
+    }
+    const varKey = resolveVarKeyFromNotes(app, funcAddr, tokName);
+    const isParam = Boolean(tokEl.closest?.('.ui-pseudocode-line.is-sig'));
+    let notesKey = `${varKey}`;
+    try { notesKey = `${BigInt(funcAddr).toString()}:${varKey}`; } catch { notesKey = `${funcAddr}:${varKey}`; }
+    return {
+      kind: isParam ? 'param' : 'local',
+      va: funcAddr,
+      varKey,
+      displayName: tokName,
+      notesKey,
+      gen: app?.backend?.gen ?? null,
+      sliceIndex: app?.store?.get?.('sliceIndex') ?? null,
+    };
+  }
+  return null;
+}
+
+export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = null, sliceIndex = null } = {}) {
+  if (!app || funcAddr == null || !varKey) return null;
+  let funcBig;
+  try { funcBig = BigInt(funcAddr); } catch { return null; }
+  const initialCustom = app.notes?.varName?.(funcBig, varKey) || '';
+  const sheet = new Sheet(text('変数の名前を変更', 'Rename Variable'));
+  sheet.body.append(el('div', 'hint',
+    `0x${funcBig.toString(16)} · ${varKey}` + (displayName && displayName !== varKey ? ` (${displayName})` : '') + '\n' +
+    text('疑似C上のローカル変数・引数に分かりやすい名前を付けます。Undo/Redo に対応しています。',
+      'Assign a custom name to this local variable or parameter. Supports Undo/Redo.')));
+  const fieldWrap = el('div', 'field');
+  const nameIn = el('input');
+  nameIn.type = 'text';
+  nameIn.value = initialCustom;
+  nameIn.placeholder = varKey;
+  const apply = () => {
+    if (gen != null && app.backend?.gen != null && app.backend.gen !== gen) {
+      toast(text('解析世代が変わったため変更を中断しました。', 'Analysis generation changed; rename cancelled.'));
+      sheet.close();
+      return;
+    }
+    const nextName = nameIn.value.trim();
+    const ok = app.notes?.setVarName?.(funcBig, varKey, nextName);
+    if (ok === false) {
+      toast(text('変数名の保存に失敗しました。', 'Failed to save variable name.'));
+      return;
+    }
+    app._pseudocodeCache?.delete?.('0x' + funcBig.toString(16));
+    if (nextName !== initialCustom) {
+      app.recordUndo?.({
+        type: 'var',
+        addr: funcBig,
+        varKey,
+        before: initialCustom,
+        after: nextName,
+        gen,
+        sliceIndex,
+      });
+    }
+    app.updateChrome?.();
+    sheet.close();
+    toast(nextName
+      ? text(`変数を「${nextName}」に変更しました。`, `Renamed variable to "${nextName}".`)
+      : text(`変数名を「${varKey}」に戻しました。`, `Restored variable name "${varKey}".`));
+  };
+  fieldWrap.append(nameIn, button(text('決定', 'Save'), 'chip', apply));
+  sheet.body.append(fieldWrap);
+  if (initialCustom) {
+    sheet.body.append(button(text('元の変数名に戻す', 'Restore original name'), 'tb-btn danger', () => {
+      nameIn.value = '';
+      apply();
+    }));
+  }
+  nameIn.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') apply();
+  });
+  setTimeout(() => { nameIn.focus(); nameIn.select?.(); }, 50);
+  return sheet;
+}
+
+function shouldUseTypeUndo(app) {
+  const canTypeUndo = Boolean(app?.v6?.typeTx?.canUndo?.() && typeof app.v6?.undoTypeEdit === 'function');
+  if (!canTypeUndo) return false;
+  const appUndoTop = app?._undoStack?.[app._undoStack.length - 1];
+  if (!appUndoTop) return true;
+  const typeUndoTop = app?.v6?.typeTx?.undoStack?.[app.v6.typeTx.undoStack.length - 1];
+  return (typeUndoTop?._seq ?? 0) >= (appUndoTop?._seq ?? 0);
+}
+
+function shouldUseTypeRedo(app) {
+  const canTypeRedo = Boolean(app?.v6?.typeTx?.canRedo?.() && typeof app.v6?.redoTypeEdit === 'function');
+  if (!canTypeRedo) return false;
+  const appRedoTop = app?._redoStack?.[app._redoStack.length - 1];
+  if (!appRedoTop) return true;
+  const typeRedoTop = app?.v6?.typeTx?.redoStack?.[app.v6.typeTx.redoStack.length - 1];
+  if (typeRedoTop?._seq != null && appRedoTop?._seq != null) {
+    return typeRedoTop._seq <= appRedoTop._seq;
+  }
+  return false;
+}
+
 export function makeStarButton(app, addr, name, { cls = 'ui-icon-action ui-star-btn', stopPropagation = false, onToggled = null } = {}) {
   const isSaved = () => !!app.bookmarks?.has?.(addr);
   const starTitle = (saved) => saved
@@ -2887,6 +3026,26 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     return addr;
   };
   s.root._selectedCodeAddress = selectedPseudocodeAddress;
+  const onPseudocodeContextMenu = (event) => {
+    const pseudoEl = event.target?.closest?.('.ui-pseudocode');
+    if (!pseudoEl || !content.contains(pseudoEl)) return;
+    if (event.target?.closest?.('.tok-addr-link')) return;
+    const tokTarget = resolvePseudocodeTokenTarget(app, addr, event.target);
+    if (!tokTarget) return;
+    event.preventDefault();
+    if (tokTarget.kind === 'local' || tokTarget.kind === 'param') {
+      menu([
+        { label: text('変数の名前を変更 (N)', 'Rename variable (N)'), action: () => showVarRename(app, tokTarget.va, tokTarget.varKey, tokTarget) },
+        { label: text('変数の型を編集 (Y)', 'Edit variable type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: tokTarget.kind, varKey: tokTarget.varKey, name: tokTarget.displayName, notesKey: tokTarget.notesKey }) },
+      ], event.clientX, event.clientY);
+    } else if (tokTarget.kind === 'function') {
+      menu([
+        { label: text('関数の名前を変更 (N)', 'Rename function (N)'), action: () => showRename(app, tokTarget.va) },
+        { label: text('関数の型を編集 (Y)', 'Edit function type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: 'function', name: tokTarget.name }) },
+      ], event.clientX, event.clientY);
+    }
+  };
+  content.addEventListener('contextmenu', onPseudocodeContextMenu);
 
   const createPseudocodeFindBar = (codeEl, { lookupAddress = null } = {}) => {
     const bar = h('div', 'ui-pseudocode-find');
@@ -4481,6 +4640,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       activeDecompileCleanup?.();
       activeDecompileCleanup = null;
       document.removeEventListener('hex:notes-attached', onNotesAttached);
+      content.removeEventListener('contextmenu', onPseudocodeContextMenu);
       document.removeEventListener('hex:symbol-renamed', onSymbolRenamed);
       document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated);
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
@@ -5789,7 +5949,39 @@ export function installProductUI(app) {
   forwardBtn.title = text('次の画面へ進む (Alt+→)', 'Go forward (Alt+Right)');
   forwardBtn.hidden = true;
   forwardBtn.addEventListener('contextmenu', (e) => openHistoryMenu(e, 1));
-  chrome.append(backBtn, forwardBtn, nav);
+  const undoBtn = uiButton('↶', {
+    cls: 'ui-chrome-undo',
+    ariaLabel: text('元に戻す (Ctrl+Z)', 'Undo (Ctrl+Z)'),
+    onClick: () => {
+      if (shouldUseTypeUndo(app)) app.v6?.undoTypeEdit?.call(app.v6);
+      else if (typeof app.undoEdit === 'function') app.undoEdit();
+      syncUndoRedoButtons();
+    },
+  });
+  undoBtn.title = text('元に戻す (Ctrl+Z)', 'Undo (Ctrl+Z)');
+  undoBtn.setAttribute('data-action', 'undo');
+  const redoBtn = uiButton('↷', {
+    cls: 'ui-chrome-redo',
+    ariaLabel: text('やり直す (Ctrl+Y)', 'Redo (Ctrl+Y)'),
+    onClick: () => {
+      if (shouldUseTypeRedo(app)) app.v6?.redoTypeEdit?.call(app.v6);
+      else if (typeof app.redoEdit === 'function') app.redoEdit();
+      syncUndoRedoButtons();
+    },
+  });
+  redoBtn.title = text('やり直す (Ctrl+Y)', 'Redo (Ctrl+Y)');
+  redoBtn.setAttribute('data-action', 'redo');
+  const syncUndoRedoButtons = () => {
+    const canUndo = Boolean(app?.v6?.typeTx?.canUndo?.() || app?._undoStack?.length > 0);
+    const canRedo = Boolean(app?.v6?.typeTx?.canRedo?.() || app?._redoStack?.length > 0);
+    undoBtn.disabled = !canUndo;
+    redoBtn.disabled = !canRedo;
+  };
+  syncUndoRedoButtons();
+  const onUndoStateChanged = () => syncUndoRedoButtons();
+  document.addEventListener('hex:undo-state-changed', onUndoStateChanged);
+  document.addEventListener('hex:var-renamed', onUndoStateChanged);
+  chrome.append(backBtn, forwardBtn, undoBtn, redoBtn, nav);
 
   const syncNavButtons = () => {
     backBtn.hidden = !canGoBack();
@@ -6228,18 +6420,18 @@ export function installProductUI(app) {
     if (!hasOverlay && (event.metaKey || event.ctrlKey) && !event.altKey) {
       if (key === 'z') {
         if (event.shiftKey) {
-          if (app?.v6?.typeTx?.canRedo?.() && typeof app.v6?.redoTypeEdit === 'function') {
+          if (shouldUseTypeRedo(app)) {
             event.preventDefault(); app.v6.redoTypeEdit(); return;
           }
           if (typeof app.redoEdit === 'function') { event.preventDefault(); app.redoEdit(); return; }
         } else {
-          if (app?.v6?.typeTx?.canUndo?.() && typeof app.v6?.undoTypeEdit === 'function') {
+          if (shouldUseTypeUndo(app)) {
             event.preventDefault(); app.v6.undoTypeEdit(); return;
           }
           if (typeof app.undoEdit === 'function') { event.preventDefault(); app.undoEdit(); return; }
         }
       } else if (event.ctrlKey && !event.metaKey && key === 'y') {
-        if (app?.v6?.typeTx?.canRedo?.() && typeof app.v6?.redoTypeEdit === 'function') {
+        if (shouldUseTypeRedo(app)) {
           event.preventDefault(); app.v6.redoTypeEdit(); return;
         }
         if (typeof app.redoEdit === 'function') { event.preventDefault(); app.redoEdit(); return; }
@@ -6323,8 +6515,24 @@ export function installProductUI(app) {
       event.preventDefault();
       requireFile(app, () => {
         const a = activeFnAddr();
-        if (event.shiftKey) app.v6.openManualRecoveryPopover({ va: a });
-        else app.v6.openTypeEditPopover({ va: a });
+        if (event.shiftKey) {
+          app.v6.openManualRecoveryPopover({ va: a });
+          return;
+        }
+        const tokTarget = routeId === 'function' ? resolvePseudocodeTokenTarget(app, a) : null;
+        if (tokTarget && (tokTarget.kind === 'local' || tokTarget.kind === 'param')) {
+          app.v6.openTypeEditPopover({
+            va: a,
+            kind: tokTarget.kind,
+            varKey: tokTarget.varKey,
+            name: tokTarget.displayName,
+            notesKey: tokTarget.notesKey,
+          });
+        } else if (tokTarget && tokTarget.kind === 'function' && tokTarget.va != null) {
+          app.v6.openTypeEditPopover({ va: tokTarget.va, kind: 'function', name: tokTarget.name });
+        } else {
+          app.v6.openTypeEditPopover({ va: a });
+        }
       });
       return;
     }
@@ -6345,14 +6553,22 @@ export function installProductUI(app) {
     if (key === 'n' && !event.shiftKey) {
       event.preventDefault();
       requireFile(app, () => {
-        let calleeAddr = null;
-        const focusedCallee = document.activeElement?.closest?.('.tok-fn-link')
-          || document.querySelector('.ui-pseudocode .tok-hit[data-tok]');
-        if (focusedCallee) {
-          const tok = focusedCallee.getAttribute('data-tok') || focusedCallee.textContent?.trim();
-          if (tok) calleeAddr = symbolAddress(app, tok);
+        const fnAddr = activeFnAddr();
+        const tokTarget = routeId === 'function' ? resolvePseudocodeTokenTarget(app, fnAddr) : null;
+        if (tokTarget && (tokTarget.kind === 'local' || tokTarget.kind === 'param')) {
+          showVarRename(app, tokTarget.va, tokTarget.varKey, tokTarget);
+          return;
         }
-        const a = calleeAddr ?? activeFnAddr();
+        let calleeAddr = tokTarget?.kind === 'function' ? tokTarget.va : null;
+        if (calleeAddr == null) {
+          const focusedCallee = document.activeElement?.closest?.('.tok-fn-link')
+            || document.querySelector('.ui-pseudocode .tok-hit[data-tok]');
+          if (focusedCallee) {
+            const tok = focusedCallee.getAttribute('data-tok') || focusedCallee.textContent?.trim();
+            if (tok) calleeAddr = symbolAddress(app, tok);
+          }
+        }
+        const a = calleeAddr ?? fnAddr;
         if (a != null) showRename(app, a);
         else toast(text('対象の関数またはアドレスが見つかりません。', 'No target function or address selected.'));
       });
@@ -6516,6 +6732,8 @@ export function installProductUI(app) {
     livePropagation.dispose();
     app._livePropagationActive = false;
     app._pseudocodeCache?.clear?.();
+    document.removeEventListener('hex:undo-state-changed', onUndoStateChanged);
+    document.removeEventListener('hex:var-renamed', onUndoStateChanged);
     document.removeEventListener('hex:symbol-renamed', onAppSymbolRenamed);
     document.removeEventListener('hex:type-changed', onAppTypeChanged);
     document.removeEventListener('hex:session-restored', onAppSessionRestored);
