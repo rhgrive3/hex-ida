@@ -64,3 +64,40 @@ Fixtures verified via `npm run fixtures:large` (exact SHA-256 match):
   - `tests/pinpoint-*.test.mjs`: PASS (`78/78`)
   - `tests/pinpoint-p4-field-2group-likely.mjs`: PASS (`19/19`)
   - `npm run module-boundaries:test`, `evidence-writers:test`, `migration:test`: ALL PASS
+
+## 4. 最終検証記録（`c9ef1b173eeb25bdd7e8b231c074da67105484a4` / 2026-12-03）
+
+### 4.1 コーパス・LR テーブル・WASM・単体テスト
+
+- **検証対象コード SHA**: `c9ef1b173eeb25bdd7e8b231c074da67105484a4`（`origin/main` `6c62486f9` マージ済み）
+- **Corpus SHA (`corpusSha256`)**: `8e57ad13520082a3d0f4bb2a184816a9497a5eb36d9098023ef39942ac76bb62`（115 queries、`build-labeled-corpus.mjs --check` PASS）
+- **LR Table SHA (`tableSha256`)**: `34fdadf4ffe5feb750e8c64191f0318fca59507e69cc113bd44fb2e90e8f4b4b`（`contentSha256: e0003a6d3a735fe6f84ae161f98671286d0d9a728c83a0cbeea14eafbc8b68eb`、`fit-evidence.mjs --check` PASS、`calibrated: true`）
+- **WASM (`wasm/hex_engine.wasm`)**: raw `2,982,716 B` (`2.84 MiB` ≤ 4 MiB) / gzip `1,017,526 B` (`0.97 MiB` ≤ 1.5 MiB)、0-import、301 exports（`hex_verify_field_access_batch` 公開）、78 C++20 units
+- **C++ ネイティブテスト (`scripts/run-cpp-native-tests.mjs`)**: **50/50 PASS**
+- **Pinpoint 単体テスト (`tests/pinpoint-*.test.mjs`)**: **81/81 PASS** / Pinpoint TypeScript エラー **0**
+- **境界要件**: 検証器は WASM のみ (`cpp/src/analysis/field_access_verifier.*`)、ランタイムヘルパ ABI 表は `js/analysis/objc-runtime-helpers.js` のみ、ランキング核は `js/pinpoint/rank-core.js` のみ、`js/pinpoint-legacy.js` 削除済み（参照 0）
+- **L10 反証再監査**: **承認（0 counterexamples）**
+
+### 4.2 実バイナリ 3 種 × 9 指標（Run 1 / Run 2 全 27 指標 100% 一致・全フロア PASS）
+
+- **PR fast gate**: `#47001695821` (**SUCCESS**) — `https://github.com/rhgrive3/hex-ida/actions/runs/47001695821`
+- **Cross-binary accuracy Run 1**: `#47001684131`（計測 27 ジョブ全 SUCCESS・Pinpoint 全フロア PASS）— `https://github.com/rhgrive3/hex-ida/actions/runs/47001684131`
+- **Cross-binary accuracy Run 2**: `#47017425580`（計測 27 ジョブ全 SUCCESS・Run 1 と **27/27 指標 0 差分完全一致**）— `https://github.com/rhgrive3/hex-ida/actions/runs/47017425580`
+
+| 指標 | BattleCats | TsumTsum | YWP |
+|---|---|---|---|
+| `pinpoint` | 1.0000 (40/40) | 1.0000 (40/40) | null (0/0) |
+| `pinpoint-partial` | 1.0000 (40/40) | 1.0000 (40/40) | null (0/0) |
+| `pinpoint-exact-identity` | 1.0000 (21/21) | 1.0000 (31/31) | 1.0000 (89/89) |
+| `pinpoint-typeclass` | 0.9833 (層間差 1.7%) | 1.0000 (層間差 0.0%) | 1.0000 (層間差 0.0%) |
+| `pinpoint-verdict` | 1.0000 (confirmed 85/85, FC=0) | 1.0000 (confirmed 97/97, FC=0) | 1.0000 (confirmed 106/106, FC=0) |
+| `pinpoint-cxx` | 0.9286 (26/28) | 1.0000 (2/2) | 1.0000 (3/3) |
+| `pinpoint-swift` | 1.0000 (628/628) | 0.9986 (733/734) | 1.0000 (370/370) |
+| `pinpoint-full` | 0.9998 (4461/4462) | 0.9996 (4570/4572) | 0.9992 (6241/6246) |
+| `pinpoint-partial-full` | 0.9861 (3977/4033) | 0.9836 (4029/4096) | 0.9805 (5790/5905) |
+
+### 4.3 `origin/main` (`6c62486f9`) 起因の非 Pinpoint 既知 CI 失敗（未緩和）
+
+1. `Cross-binary accuracy` `Current-main baseline regression gate`: `refs` (`0.999447` / `0.999656` / `0.999751`)・`expr` (`0.5556` / `0.5`) — `origin/main` (`#46998634994`) と同値。
+2. `Invariant Gates` (`#47001708153`) `check-analysis-proof`: `userscript-generated-template-out-of-sync` — `origin/main` (`#46998635028`) でも同一失敗。
+3. `Invariant Gates` (`#47001708153`) `check-repo-regression`: `tests/decompiler/ida-style.test.mjs` 4 件失敗 — `origin/main` (`6c62486f9`) worktree でも同一失敗。
