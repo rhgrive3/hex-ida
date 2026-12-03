@@ -1,0 +1,668 @@
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "../include/hex_abi.hpp"
+#include "../src/decompiler/ir/arm64_decode.hpp"
+#include "../src/decompiler/ir/ir_core.hpp"
+#include "../src/decompiler/ir/ir_ssa.hpp"
+
+using namespace hex::decompiler::ir;
+
+static uint32_t g_checks = 0u;
+static constexpr uint64_t kBase = 0x100000ULL;
+
+// =============================================================================
+// ARM64 instruction encoders for test programs
+// =============================================================================
+
+static inline uint32_t enc_nop() { return 0xD503201Fu; }
+static inline uint32_t enc_ret(uint32_t rn = 30u) { return 0xD65F0000u | ((rn & 31u) << 5u); }
+
+static inline uint32_t enc_movz(bool sf, uint32_t rd, uint32_t imm16, uint32_t hw = 0u) {
+  return (sf ? 0xD2800000u : 0x52800000u) | ((hw & 3u) << 21u) | ((imm16 & 0xFFFFu) << 5u) | (rd & 31u);
+}
+
+static inline uint32_t enc_add_imm(bool sf, bool S, uint32_t rd, uint32_t rn, uint32_t imm12, uint32_t sh = 0u) {
+  return (sf ? 0x91000000u : 0x11000000u) | (S ? (1u << 29u) : 0u) |
+         ((sh & 1u) << 22u) | ((imm12 & 0xFFFu) << 10u) | ((rn & 31u) << 5u) | (rd & 31u);
+}
+
+static inline uint32_t enc_sub_imm(bool sf, bool S, uint32_t rd, uint32_t rn, uint32_t imm12, uint32_t sh = 0u) {
+  return (sf ? 0xD1000000u : 0x51000000u) | (S ? (1u << 29u) : 0u) |
+         ((sh & 1u) << 22u) | ((imm12 & 0xFFFu) << 10u) | ((rn & 31u) << 5u) | (rd & 31u);
+}
+
+static inline uint32_t enc_add_reg(bool sf, bool S, uint32_t rd, uint32_t rn, uint32_t rm, uint32_t shift = 0u, uint32_t imm6 = 0u) {
+  return (sf ? 0x8B000000u : 0x0B000000u) | (S ? (1u << 29u) : 0u) |
+         ((shift & 3u) << 22u) | ((rm & 31u) << 16u) | ((imm6 & 0x3Fu) << 10u) |
+         ((rn & 31u) << 5u) | (rd & 31u);
+}
+
+static inline uint32_t enc_orr_reg(bool sf, uint32_t rd, uint32_t rn, uint32_t rm) {
+  return (sf ? 0xAA000000u : 0x2A000000u) | ((rm & 31u) << 16u) | ((rn & 31u) << 5u) | (rd & 31u);
+}
+
+static inline uint32_t enc_mov_reg(bool sf, uint32_t rd, uint32_t rm) {
+  return enc_orr_reg(sf, rd, 31u, rm);
+}
+
+static inline uint32_t enc_b(int32_t delta_words) {
+  return 0x14000000u | (static_cast<uint32_t>(delta_words) & 0x03FFFFFFu);
+}
+
+static inline uint32_t enc_bl(int32_t delta_words) {
+  return 0x94000000u | (static_cast<uint32_t>(delta_words) & 0x03FFFFFFu);
+}
+
+static inline uint32_t enc_blr(uint32_t rn) {
+  return 0xD63F0000u | ((rn & 31u) << 5u);
+}
+
+static inline uint32_t enc_br(uint32_t rn) {
+  return 0xD61F0000u | ((rn & 31u) << 5u);
+}
+
+static inline uint32_t enc_b_cond(uint32_t cond, int32_t delta_words) {
+  return 0x54000000u | ((static_cast<uint32_t>(delta_words) & 0x7FFFFu) << 5u) | (cond & 0xFu);
+}
+
+static inline uint32_t enc_cbz(bool sf, uint32_t rt, int32_t delta_words) {
+  return (sf ? 0xB4000000u : 0x34000000u) | ((static_cast<uint32_t>(delta_words) & 0x7FFFFu) << 5u) | (rt & 31u);
+}
+
+static inline uint32_t enc_cbnz(bool sf, uint32_t rt, int32_t delta_words) {
+  return (sf ? 0xB5000000u : 0x35000000u) | ((static_cast<uint32_t>(delta_words) & 0x7FFFFu) << 5u) | (rt & 31u);
+}
+
+static inline uint32_t enc_adrp(uint32_t rd, int32_t page_delta) {
+  const uint32_t u = static_cast<uint32_t>(page_delta) & 0x1FFFFFu;
+  const uint32_t immlo = u & 3u;
+  const uint32_t immhi = (u >> 2u) & 0x7FFFFu;
+  return 0x90000000u | (immlo << 29u) | (immhi << 5u) | (rd & 31u);
+}
+
+static inline uint32_t enc_str_uoff_x(uint32_t rt, uint32_t rn, uint32_t scaled_imm12) {
+  return 0xF9000000u | ((scaled_imm12 & 0xFFFu) << 10u) | ((rn & 31u) << 5u) | (rt & 31u);
+}
+
+static inline uint32_t enc_ldr_uoff_x(uint32_t rt, uint32_t rn, uint32_t scaled_imm12) {
+  return 0xF9400000u | ((scaled_imm12 & 0xFFFu) << 10u) | ((rn & 31u) << 5u) | (rt & 31u);
+}
+
+static inline uint32_t enc_str_uoff_q(uint32_t vt, uint32_t rn, uint32_t scaled_imm12) {
+  return 0x3D800000u | ((scaled_imm12 & 0xFFFu) << 10u) | ((rn & 31u) << 5u) | (vt & 31u);
+}
+
+// =============================================================================
+// Determinism comparator (bit-exact across two independent runs)
+// =============================================================================
+
+static void assert_ssa_equal(const SsaFunction& a, const SsaFunction& b) {
+  assert(a.base_addr == b.base_addr);
+  assert(a.word_count == b.word_count);
+  assert(a.num_slots == b.num_slots);
+  assert(a.num_blocks == b.num_blocks);
+  assert(a.num_edges == b.num_edges);
+  assert(a.irreducible_cfg == b.irreducible_cfg);
+  assert(a.num_insts == b.num_insts);
+  assert(a.num_phi_args == b.num_phi_args);
+  assert(a.total_blk_ir == b.total_blk_ir);
+  assert(a.entry_mem_token == b.entry_mem_token);
+  assert(a.max_param_count == b.max_param_count);
+  assert(a.ret_width == b.ret_width);
+  assert(a.has_ret_val == b.has_ret_val);
+  assert(a.live_inst_count == b.live_inst_count);
+
+  assert(std::memcmp(a.blk_start, b.blk_start, a.num_blocks * sizeof(uint32_t)) == 0);
+  assert(std::memcmp(a.blk_end, b.blk_end, a.num_blocks * sizeof(uint32_t)) == 0);
+  assert(std::memcmp(a.blk_addr, b.blk_addr, a.num_blocks * sizeof(uint64_t)) == 0);
+  assert(std::memcmp(a.succ_off, b.succ_off, (a.num_blocks + 1u) * sizeof(uint32_t)) == 0);
+  if (a.num_edges > 0u) {
+    assert(std::memcmp(a.succ_dst, b.succ_dst, a.num_edges * sizeof(int32_t)) == 0);
+    assert(std::memcmp(a.pred_src, b.pred_src, a.num_edges * sizeof(int32_t)) == 0);
+  }
+  assert(std::memcmp(a.pred_off, b.pred_off, (a.num_blocks + 1u) * sizeof(uint32_t)) == 0);
+  assert(std::memcmp(a.insts, b.insts, a.num_insts * sizeof(IrInst)) == 0);
+  if (a.num_phi_args > 0u) {
+    assert(std::memcmp(a.phi_args, b.phi_args, a.num_phi_args * sizeof(PhiArg)) == 0);
+  }
+  assert(std::memcmp(a.terms, b.terms, a.num_blocks * sizeof(BlockTerm)) == 0);
+  assert(std::memcmp(a.blk_ir_ids, b.blk_ir_ids, a.total_blk_ir * sizeof(uint32_t)) == 0);
+  ++g_checks;
+}
+
+static SsaFunction run_twice_deterministic(
+    uint8_t* buf1, size_t cap1,
+    uint8_t* buf2, size_t cap2,
+    const uint32_t* words, uint32_t count,
+    const SsaBuildOptions* opts = nullptr) {
+  hex::Arena a1;
+  hex::Arena a2;
+  a1.init_fixed(buf1, cap1);
+  a2.init_fixed(buf2, cap2);
+  SsaFunction fn1{};
+  SsaFunction fn2{};
+  const HexStatus st1 = build_and_optimize_arm64_ssa(a1, words, count, kBase, opts, &fn1);
+  const HexStatus st2 = build_and_optimize_arm64_ssa(a2, words, count, kBase, opts, &fn2);
+  assert(st1 == HEX_OK);
+  assert(st2 == HEX_OK);
+  assert_ssa_equal(fn1, fn2);
+  return fn1;
+}
+
+// Shared reusable arena backing buffers (4 MiB each)
+static uint8_t g_buf1[4u * 1024u * 1024u];
+static uint8_t g_buf2[4u * 1024u * 1024u];
+
+// =============================================================================
+// 1. Straight-line ALU: Constant folding, Copy propagation, DCE
+// =============================================================================
+
+static void test_straightline_alu_and_opt() {
+  // movz x1, #10
+  // movz x2, #32
+  // add  x3, x1, x2      ; folds to 42
+  // mov  x4, x3          ; copy prop -> 42
+  // add  x5, x0, #0      ; algebraic x + 0 -> x0
+  // movz x9, #999        ; dead code -> eliminated by DCE
+  // add  x0, x5, x4      ; x0 + 42
+  // ret
+  const uint32_t prog[] = {
+      enc_movz(true, 1u, 10u),
+      enc_movz(true, 2u, 32u),
+      enc_add_reg(true, false, 3u, 1u, 2u),
+      enc_mov_reg(true, 4u, 3u),
+      enc_add_imm(true, false, 5u, 0u, 0u),
+      enc_movz(true, 9u, 999u),
+      enc_add_reg(true, false, 0u, 5u, 4u),
+      enc_ret(),
+  };
+
+  const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                                 prog, static_cast<uint32_t>(sizeof(prog) / sizeof(prog[0])));
+  assert(fn.num_blocks == 1u);
+  assert(!fn.irreducible_cfg);
+  assert(fn.has_ret_val);
+  assert(fn.ret_width == 64u);
+  assert(fn.max_param_count == 1u);
+  assert(fn.terms[0].op == TERM_RET);
+  assert(fn.terms[0].val != kNoVal);
+
+  const IrInst& ret_ins = fn.insts[fn.terms[0].val];
+  assert(!ret_ins.dead);
+  assert(ret_ins.op == OP_ADD);
+  // One operand should be OP_PARAM(x0), the other folded OP_CONST(42)
+  const IrInst& lhs = fn.insts[ret_ins.src0];
+  const IrInst& rhs = fn.insts[ret_ins.src1];
+  assert(lhs.op == OP_PARAM && lhs.imm == 0ULL);
+  assert(rhs.op == OP_CONST && rhs.imm == 42ULL);
+
+  // Dead constant 999 must be eliminated
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    if (fn.insts[i].op == OP_CONST && fn.insts[i].imm == 999ULL) {
+      assert(fn.insts[i].dead == 1u);
+    }
+  }
+  ++g_checks;
+}
+
+// =============================================================================
+// 2. Branch (diamond) & Natural Loop (PHI placement + loop analysis)
+// =============================================================================
+
+static void test_branch_and_loop() {
+  // If-else diamond using B.EQ + B:
+  //   0: subs xzr, x0, #0
+  //   1: b.eq +3 -> idx 4
+  //   2: add  x0, x1, #10
+  //   3: b    +2 -> idx 5
+  //   4: add  x0, x1, #20
+  //   5: ret
+  {
+    const uint32_t diamond[] = {
+        enc_sub_imm(true, true, 31u, 0u, 0u),
+        enc_b_cond(0x0u, 3),
+        enc_add_imm(true, false, 0u, 1u, 10u),
+        enc_b(2),
+        enc_add_imm(true, false, 0u, 1u, 20u),
+        enc_ret(),
+    };
+    const SsaFunction dfn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                                    diamond, static_cast<uint32_t>(sizeof(diamond) / sizeof(diamond[0])));
+    assert(dfn.num_blocks == 4u);
+    assert(!dfn.irreducible_cfg);
+    assert(dfn.terms[3].op == TERM_RET);
+    assert(dfn.insts[dfn.terms[3].val].op == OP_PHI);
+    assert(dfn.insts[dfn.terms[3].val].phi_cnt == 2u);
+  }
+
+  // Loop sum:
+  //   0: movz x1, #0          (sum = 0)
+  //   1: cbz  x0, +4          (if n == 0 goto 5)
+  //   2: add  x1, x1, x0      (loop body: sum += n)
+  //   3: sub  x0, x0, #1      (n -= 1)
+  //   4: cbnz x0, -2          (if n != 0 goto 2)
+  //   5: mov  x0, x1
+  //   6: ret
+  const uint32_t prog[] = {
+      enc_movz(true, 1u, 0u),
+      enc_cbz(true, 0u, 4),
+      enc_add_reg(true, false, 1u, 1u, 0u),
+      enc_sub_imm(true, false, 0u, 0u, 1u),
+      enc_cbnz(true, 0u, -2),
+      enc_mov_reg(true, 0u, 1u),
+      enc_ret(),
+  };
+
+  const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                                 prog, static_cast<uint32_t>(sizeof(prog) / sizeof(prog[0])));
+  assert(fn.num_blocks == 3u);
+  assert(!fn.irreducible_cfg);
+  assert(fn.loops.num_loops == 1u);
+
+  // Verify live PHIs exist for loop header (x0 and x1) and merge block (x1)
+  uint32_t live_phis = 0u;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (!ins.dead && ins.op == OP_PHI) {
+      ++live_phis;
+      assert(ins.phi_cnt >= 2u);
+      for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+        assert(fn.phi_args[ins.phi_off + k].val != kNoVal);
+      }
+    }
+  }
+  assert(live_phis >= 3u);
+  ++g_checks;
+}
+
+// =============================================================================
+// 3. Irreducible CFG (2-entry loop): MUST succeed with irreducible_cfg == true
+// =============================================================================
+
+static void test_irreducible_cfg_two_entry_loop() {
+  // B0 [0..1]: cmp x0, #0; b.eq B2 (+5 -> idx 6)
+  // B1 [2..4]: add x1, x1, #1; subs x2, x2, #1; b.gt B2 (+2 -> idx 6)
+  // B3 [5..5]: ret (via x0 = x1; wait make B3 [5..6] mov x0, x1; ret)
+  // Let's lay out indices explicitly:
+  //   0: subs xzr, x0, #0       (B0)
+  //   1: b.eq +6  -> idx 7      (B0 -> B2=7, fallthrough B1=2)
+  //   2: add  x1, x1, #1        (B1)
+  //   3: subs x2, x2, #1        (B1)
+  //   4: b.gt +3  -> idx 7      (B1 -> B2=7, fallthrough B3=5)
+  //   5: mov  x0, x1            (B3)
+  //   6: ret                    (B3)
+  //   7: add  x1, x1, #2        (B2)
+  //   8: subs x2, x2, #1        (B2)
+  //   9: b.gt -7  -> idx 2      (B2 -> B1=2, fallthrough B4=10)
+  //  10: mov  x0, x1            (B4)
+  //  11: ret                    (B4)
+  const uint32_t prog[] = {
+      enc_sub_imm(true, true, 31u, 0u, 0u),   // 0: cmp x0, #0
+      enc_b_cond(0x0u, 6),                    // 1: b.eq 7
+      enc_add_imm(true, false, 1u, 1u, 1u),   // 2: add x1, x1, #1
+      enc_sub_imm(true, true, 2u, 2u, 1u),    // 3: subs x2, x2, #1
+      enc_b_cond(0xCu, 3),                    // 4: b.gt 7
+      enc_mov_reg(true, 0u, 1u),              // 5: mov x0, x1
+      enc_ret(),                              // 6: ret
+      enc_add_imm(true, false, 1u, 1u, 2u),   // 7: add x1, x1, #2
+      enc_sub_imm(true, true, 2u, 2u, 1u),    // 8: subs x2, x2, #1
+      enc_b_cond(0xCu, -7),                   // 9: b.gt 2
+      enc_mov_reg(true, 0u, 1u),              // 10: mov x0, x1
+      enc_ret(),                              // 11: ret
+  };
+
+  const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                                 prog, static_cast<uint32_t>(sizeof(prog) / sizeof(prog[0])));
+  assert(fn.num_blocks == 5u);
+  assert(fn.irreducible_cfg == true);
+
+  const uint32_t b1 = fn.insn_to_blk[2];
+  const uint32_t b2 = fn.insn_to_blk[7];
+  assert(b1 != b2);
+
+  // Both loop entries B1 and B2 must have valid live PHIs for x1 and x2 with no kNoVal incoming args
+  bool b1_phi_x1 = false, b1_phi_x2 = false;
+  bool b2_phi_x1 = false, b2_phi_x2 = false;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (ins.dead || ins.op != OP_PHI) continue;
+    assert(ins.phi_cnt == 2u);
+    for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+      assert(fn.phi_args[ins.phi_off + k].val != kNoVal);
+    }
+    if (ins.block == b1 && ins.slot == reg_slot_gp(1u)) b1_phi_x1 = true;
+    if (ins.block == b1 && ins.slot == reg_slot_gp(2u)) b1_phi_x2 = true;
+    if (ins.block == b2 && ins.slot == reg_slot_gp(1u)) b2_phi_x1 = true;
+    if (ins.block == b2 && ins.slot == reg_slot_gp(2u)) b2_phi_x2 = true;
+  }
+  assert(b1_phi_x1 && b1_phi_x2 && b2_phi_x1 && b2_phi_x2);
+  ++g_checks;
+}
+
+// =============================================================================
+// 4. Calls & Memory Token Ordering (including global store & branch mem-PHI)
+// =============================================================================
+
+static void test_calls_and_memory_token_ordering() {
+  //   0: adrp x9, #1           (OP_ADDR_GLOBAL)
+  //   1: add  x9, x9, #0x10
+  //   2: str  x0, [x9]         (store0: advances mem token)
+  //   3: ldr  x1, [x9]         (load0: uses store0 token)
+  //   4: cbz  x1, +3           (if == 0 skip call -> idx 7)
+  //   5: bl   +0x100           (call0: external direct call, advances mem token)
+  //   6: blr  x2               (icall0: indirect call, advances mem token)
+  //   7: ldr  x3, [x9]         (load1: uses Memory PHI merging store0 & icall0!)
+  //   8: str  x3, [x9, #8]     (store1: advances mem token from Memory PHI)
+  //   9: mov  x0, x3
+  //  10: ret
+  const uint32_t prog[] = {
+      enc_adrp(9u, 1),                        // 0
+      enc_add_imm(true, false, 9u, 9u, 0x10u),// 1
+      enc_str_uoff_x(0u, 9u, 0u),             // 2
+      enc_ldr_uoff_x(1u, 9u, 0u),             // 3
+      enc_cbz(true, 1u, 3),                   // 4 -> 7
+      enc_bl(0x40),                           // 5 (external)
+      enc_blr(2u),                            // 6
+      enc_ldr_uoff_x(3u, 9u, 0u),             // 7
+      enc_str_uoff_x(3u, 9u, 1u),             // 8 ([x9 + 8])
+      enc_mov_reg(true, 0u, 3u),              // 9
+      enc_ret(),                              // 10
+  };
+
+  const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                                 prog, static_cast<uint32_t>(sizeof(prog) / sizeof(prog[0])));
+  assert(!fn.irreducible_cfg);
+  assert(fn.num_blocks == 3u);
+
+  uint32_t addr_global_id = kNoVal;
+  uint32_t store0_id = kNoVal;
+  uint32_t load0_id = kNoVal;
+  uint32_t call_id = kNoVal;
+  uint32_t icall_id = kNoVal;
+  uint32_t mem_phi_id = kNoVal;
+  uint32_t load1_id = kNoVal;
+  uint32_t store1_id = kNoVal;
+
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (ins.dead) continue;
+    if (ins.op == OP_ADDR_GLOBAL) addr_global_id = i;
+    else if (ins.op == OP_MEM_STORE && ins.block == 0u) store0_id = i;
+    else if (ins.op == OP_MEM_LOAD && ins.block == 0u) load0_id = i;
+    else if (ins.op == OP_CALL) call_id = i;
+    else if (ins.op == OP_ICALL) icall_id = i;
+    else if (ins.op == OP_PHI && ins.slot == kSlotMemToken) mem_phi_id = i;
+    else if (ins.op == OP_MEM_LOAD && ins.block == 2u) load1_id = i;
+    else if (ins.op == OP_MEM_STORE && ins.block == 2u) store1_id = i;
+  }
+
+  assert(addr_global_id != kNoVal);
+  assert(store0_id != kNoVal);
+  assert(load0_id != kNoVal);
+  assert(call_id != kNoVal);
+  assert(icall_id != kNoVal);
+  assert(mem_phi_id != kNoVal);
+  assert(load1_id != kNoVal);
+  assert(store1_id != kNoVal);
+
+  // Verify strict memory token ordering chain:
+  // entry_mem_token -> store0 -> load0 (reads store0)
+  //                 -> call (reads store0) -> icall (reads call)
+  //                 -> mem_phi(store0, icall) -> load1 (reads mem_phi) & store1 (reads mem_phi)
+  assert(fn.insts[store0_id].mem_token == fn.entry_mem_token);
+  assert(fn.insts[load0_id].mem_token == store0_id);
+  assert(fn.insts[call_id].mem_token == store0_id);
+  assert(fn.insts[icall_id].mem_token == call_id);
+  assert(fn.insts[load1_id].mem_token == mem_phi_id);
+  assert(fn.insts[store1_id].mem_token == mem_phi_id);
+
+  // Verify mem_phi merges store0 and icall
+  const IrInst& mphi = fn.insts[mem_phi_id];
+  assert(mphi.phi_cnt == 2u);
+  bool saw_store0 = false, saw_icall = false;
+  for (uint32_t k = 0u; k < mphi.phi_cnt; ++k) {
+    if (fn.phi_args[mphi.phi_off + k].val == store0_id) saw_store0 = true;
+    if (fn.phi_args[mphi.phi_off + k].val == icall_id) saw_icall = true;
+  }
+  assert(saw_store0 && saw_icall);
+  ++g_checks;
+}
+
+// =============================================================================
+// 5. FP / SIMD / PAC / Atomic / Sys / Trap / Switch
+// =============================================================================
+
+static void test_fp_deterministic_bit_level_opt() {
+  // FMOV D0, #2.0 (imm8 = 0x00 -> 0x4000000000000000) : 0x1E601000
+  // FNEG D1, D0   (-> 0xC000000000000000)             : 0x1E614001
+  // FABS D2, D1   (-> 0x4000000000000000)             : 0x1E60C022
+  // FMOV X0, D2   (-> OP_CONST 0x4000000000000000)    : 0x9E660040
+  // RET
+  const uint32_t prog[] = {
+      0x1E601000u,  // fmov d0, #2.0
+      0x1E614001u,  // fneg d1, d0
+      0x1E60C022u,  // fabs d2, d1
+      0x9E660040u,  // fmov x0, d2
+      enc_ret(),
+  };
+
+  const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                                 prog, static_cast<uint32_t>(sizeof(prog) / sizeof(prog[0])));
+  assert(fn.terms[0].op == TERM_RET);
+  const IrInst& ret_val = fn.insts[fn.terms[0].val];
+  assert(!ret_val.dead);
+  assert(ret_val.op == OP_CONST);
+  assert(ret_val.imm == 0x4000000000000000ULL);  // exact IEEE-754 +2.0 bit pattern without host float!
+
+  // Also test non-constant FP ops (FADD, FCMP, FCSEL, FCVTZS) survive cleanly
+  const uint32_t prog2[] = {
+      0x1E612802u,  // fadd d2, d0, d1
+      0x1E612000u,  // fcmp d0, d1
+      0x1E610C43u,  // fcsel d3, d2, d1, eq
+      0x9E780060u,  // fcvtzs x0, d3
+      enc_ret(),
+  };
+  const SsaFunction fn2 = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                                  prog2, static_cast<uint32_t>(sizeof(prog2) / sizeof(prog2[0])));
+  bool saw_fadd = false, saw_fcmp = false, saw_fcsel = false, saw_fcvtzs = false;
+  for (uint32_t i = 0u; i < fn2.num_insts; ++i) {
+    if (fn2.insts[i].dead) continue;
+    if (fn2.insts[i].op == OP_FP_ADD) saw_fadd = true;
+    if (fn2.insts[i].op == OP_FP_CMP) saw_fcmp = true;
+    if (fn2.insts[i].op == OP_FP_SELECT) saw_fcsel = true;
+    if (fn2.insts[i].op == OP_FP_FCVTZS) saw_fcvtzs = true;
+  }
+  assert(saw_fadd && saw_fcmp && saw_fcsel && saw_fcvtzs);
+  ++g_checks;
+}
+
+static void test_simd_pac_atomic_sys_trap_switch() {
+  // SIMD + PAC + Atomic + Sys combined:
+  //   0: paciasp                 (0xD503233F)
+  //   1: movi v0.4s, #1          (0x4F000420)
+  //   2: dup  v1.4s, w0          (0x4E040C01)
+  //   3: add  v2.4s, v0.4s, v1.4s(0x4EA18402)
+  //   4: str  q2, [x1]           (store SIMD vector -> advances mem token)
+  //   5: ldar x3, [x1]           (0xC8DFFC23 -> OP_ATOMIC_LOAD, advances mem token)
+  //   6: ldaddal x2, x4, [x1]    (0xF8E20024 -> OP_ATOMIC_RMW, advances mem token)
+  //   7: casal x4, x3, [x1]      (0xC8E4FC23 -> OP_ATOMIC_CAS, advances mem token)
+  //   8: stlr x4, [x1]           (0xC89FFC24 -> OP_ATOMIC_STORE, advances mem token)
+  //   9: mrs x5, tpidr_el0       (0xD53BD045 -> OP_SYS_INTRINSIC)
+  //  10: add x0, x4, x5
+  //  11: xpaci x0                (0xDAC143E0 -> OP_PAC_INTRINSIC)
+  //  12: autiasp                 (0xD50323BF)
+  //  13: retaa                   (0xD65F0BFF)
+  const uint32_t prog[] = {
+      0xD503233Fu,  // paciasp
+      0x4F000420u,  // movi v0.4s, #1
+      0x4E040C01u,  // dup v1.4s, w0
+      0x4EA18402u,  // add v2.4s, v0.4s, v1.4s
+      enc_str_uoff_q(2u, 1u, 0u),
+      0xC8DFFC23u,  // ldar x3, [x1]
+      0xF8E20024u,  // ldaddal x2, x4, [x1]
+      0xC8E4FC23u,  // casal x4, x3, [x1]
+      0xC89FFC24u,  // stlr x4, [x1]
+      0xD53BD045u,  // mrs x5, tpidr_el0
+      enc_add_reg(true, false, 0u, 4u, 5u),
+      0xDAC143E0u,  // xpaci x0
+      0xD50323BFu,  // autiasp
+      0xD65F0BFFu,  // retaa
+  };
+
+  const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                                 prog, static_cast<uint32_t>(sizeof(prog) / sizeof(prog[0])));
+  assert(fn.num_blocks == 1u);
+  assert(fn.terms[0].op == TERM_RET);
+
+  uint32_t neon_cnt = 0u, pac_cnt = 0u, sys_cnt = 0u;
+  uint32_t str_id = kNoVal, aload_id = kNoVal, armw_id = kNoVal, acas_id = kNoVal, astore_id = kNoVal;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (ins.dead) continue;
+    if (ins.op == OP_NEON_INTRINSIC) {
+      ++neon_cnt;
+      assert(ins.vec_arrangement == ARR_4S);
+    } else if (ins.op == OP_PAC_INTRINSIC) {
+      ++pac_cnt;
+    } else if (ins.op == OP_SYS_INTRINSIC) {
+      ++sys_cnt;
+    } else if (ins.op == OP_MEM_STORE) {
+      str_id = i;
+    } else if (ins.op == OP_ATOMIC_LOAD) {
+      aload_id = i;
+    } else if (ins.op == OP_ATOMIC_RMW) {
+      armw_id = i;
+    } else if (ins.op == OP_ATOMIC_CAS) {
+      acas_id = i;
+    } else if (ins.op == OP_ATOMIC_STORE) {
+      astore_id = i;
+    }
+  }
+  assert(neon_cnt == 3u);
+  assert(pac_cnt >= 1u);  // xpaci x0 is live via ret
+  assert(sys_cnt == 1u);
+  assert(str_id != kNoVal && aload_id != kNoVal && armw_id != kNoVal && acas_id != kNoVal && astore_id != kNoVal);
+
+  // Strict memory token chain across store -> ldar -> ldaddal -> casal -> stlr
+  assert(fn.insts[str_id].mem_token == fn.entry_mem_token);
+  assert(fn.insts[aload_id].mem_token == str_id);
+  assert(fn.insts[armw_id].mem_token == aload_id);
+  assert(fn.insts[acas_id].mem_token == armw_id);
+  assert(fn.insts[astore_id].mem_token == acas_id);
+
+  // Test TRAP (BRK #0x1)
+  const uint32_t trap_prog[] = {
+      0xD4200020u,  // brk #1
+  };
+  const SsaFunction trap_fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                                      trap_prog, 1u);
+  assert(trap_fn.terms[0].op == TERM_TRAP);
+  assert(trap_fn.insts[trap_fn.terms[0].val].op == OP_TRAP);
+
+  // Test SWITCH (BR x8 with SsaSwitchHint -> 3 case targets)
+  const uint32_t sw_prog[] = {
+      enc_br(8u),                // 0: switch dispatch
+      enc_movz(true, 0u, 10u),   // 1: case 0
+      enc_ret(),                 // 2
+      enc_movz(true, 0u, 20u),   // 3: case 1
+      enc_ret(),                 // 4
+      enc_movz(true, 0u, 30u),   // 5: case 2
+      enc_ret(),                 // 6
+  };
+  const uint32_t sw_targets[3] = {1u, 3u, 5u};
+  const SsaSwitchHint sw_hint{0u, sw_targets, 3u};
+  SsaBuildOptions sw_opts{};
+  sw_opts.run_optimize = true;
+  sw_opts.switch_hints = &sw_hint;
+  sw_opts.switch_hint_count = 1u;
+
+  const SsaFunction sw_fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                                    sw_prog, 7u, &sw_opts);
+  assert(sw_fn.num_blocks == 4u);
+  assert(sw_fn.terms[0].op == TERM_SWITCH);
+  assert(sw_fn.insts[sw_fn.terms[0].val].op == OP_SWITCH);
+  assert(sw_fn.succ_off[1] - sw_fn.succ_off[0] == 3u);
+  ++g_checks;
+}
+
+// =============================================================================
+// 6. Large Function (>512 words, e.g., 640 words & 1200 words) + Limits
+// =============================================================================
+
+static void test_large_function_over_512_words() {
+  // Build a 640-word function with multiple loops, branches, and ALU ops (>512 words!)
+  constexpr uint32_t kLargeWords = 640u;
+  static uint32_t prog[kLargeWords];
+  uint32_t idx = 0u;
+  prog[idx++] = enc_movz(true, 1u, 0u);  // acc = 0
+  // Emit 80 blocks of 7-word diamond/loop segments (560 words) + linear tail
+  for (uint32_t k = 0u; k < 70u; ++k) {
+    // cbz x0, +2 -> skip add
+    prog[idx++] = enc_cbz(true, 0u, 2);
+    prog[idx++] = enc_add_imm(true, false, 1u, 1u, (k & 0xFFu) + 1u);
+    prog[idx++] = enc_add_reg(true, false, 1u, 1u, 0u);
+    prog[idx++] = enc_sub_imm(true, false, 0u, 0u, 1u);
+    prog[idx++] = enc_add_imm(true, false, 2u, 1u, 3u);
+    prog[idx++] = enc_add_reg(true, false, 1u, 1u, 2u);
+    prog[idx++] = enc_nop();
+  }
+  while (idx < kLargeWords - 2u) {
+    prog[idx++] = enc_add_imm(true, false, 1u, 1u, 1u);
+  }
+  prog[idx++] = enc_mov_reg(true, 0u, 1u);
+  prog[idx++] = enc_ret();
+  assert(idx == kLargeWords);
+
+  const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                                 prog, kLargeWords);
+  assert(fn.word_count == kLargeWords);
+  assert(fn.num_blocks > 70u);
+  assert(!fn.irreducible_cfg);
+  assert(fn.has_ret_val);
+  assert(fn.live_inst_count > 0u);
+
+  // Also test 1200-word straight+loop function to verify arena scaling well beyond 512
+  constexpr uint32_t kVeryLargeWords = 1200u;
+  static uint32_t prog2[kVeryLargeWords];
+  for (uint32_t i = 0u; i < kVeryLargeWords - 2u; ++i) {
+    prog2[i] = enc_add_imm(true, false, 0u, 0u, 1u);
+  }
+  prog2[kVeryLargeWords - 2u] = enc_add_reg(true, false, 0u, 0u, 1u);
+  prog2[kVeryLargeWords - 1u] = enc_ret();
+
+  const SsaFunction fn2 = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2),
+                                                  prog2, kVeryLargeWords);
+  assert(fn2.word_count == kVeryLargeWords);
+  assert(fn2.num_blocks == 1u);
+  assert(fn2.has_ret_val);
+
+  // Boundary & error handling checks
+  hex::Arena small_arena;
+  uint8_t tiny[64];
+  small_arena.init_fixed(tiny, sizeof(tiny));
+  SsaFunction err_fn{};
+  assert(build_and_optimize_arm64_ssa(small_arena, prog, 0u, kBase, nullptr, &err_fn) == HEX_ERR_INVALID_ARG);
+  assert(build_and_optimize_arm64_ssa(small_arena, prog, kMaxSsaWords + 1u, kBase, nullptr, &err_fn) == HEX_ERR_RESOURCE_LIMIT);
+  assert(build_and_optimize_arm64_ssa(small_arena, prog, 8u, kBase, nullptr, &err_fn) == HEX_ERR_OOM);
+
+  hex::Arena ok_arena;
+  ok_arena.init_fixed(g_buf1, sizeof(g_buf1));
+  const uint32_t bad_word[1] = {0xFFFFFFFFu};
+  assert(build_and_optimize_arm64_ssa(ok_arena, bad_word, 1u, kBase, nullptr, &err_fn) == HEX_ERR_UNSUPPORTED);
+  ++g_checks;
+}
+
+int main() {
+  test_straightline_alu_and_opt();
+  test_branch_and_loop();
+  test_irreducible_cfg_two_entry_loop();
+  test_calls_and_memory_token_ordering();
+  test_fp_deterministic_bit_level_opt();
+  test_simd_pac_atomic_sys_trap_switch();
+  test_large_function_over_512_words();
+  std::printf("[PASS] test_arm64_ir_ssa_native (%u check groups, >512 words & irreducible CFG verified)\n", g_checks);
+  return 0;
+}

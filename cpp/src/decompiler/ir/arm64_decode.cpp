@@ -1,0 +1,1300 @@
+#include "decompiler/ir/arm64_decode.hpp"
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace hex::decompiler::ir {
+
+namespace {
+
+static inline void zero_dec_insn(DecInsn* d) {
+  uint8_t* p = reinterpret_cast<uint8_t*>(d);
+  for (size_t i = 0; i < sizeof(*d); ++i) {
+    p[i] = 0u;
+  }
+}
+
+static inline int64_t sign_extend(uint32_t val, uint32_t bits) {
+  const uint64_t mask = (1ULL << bits) - 1ULL;
+  const uint64_t sign = 1ULL << (bits - 1u);
+  const uint64_t v = static_cast<uint64_t>(val) & mask;
+  return static_cast<int64_t>((v ^ sign) - sign);
+}
+
+static inline bool ftype_to_subview(uint32_t ftype, VecSubview* out_sub, uint8_t* out_bits) {
+  switch (ftype) {
+    case 0u:
+      *out_sub = VEC_SUB_S;
+      *out_bits = 32u;
+      return true;
+    case 1u:
+      *out_sub = VEC_SUB_D;
+      *out_bits = 64u;
+      return true;
+    case 3u:
+      *out_sub = VEC_SUB_H;
+      *out_bits = 16u;
+      return true;
+    default:
+      return false;
+  }
+}
+
+static inline bool int_vec_arrangement(uint32_t Q, uint32_t size, VecArrangement* out_arr) {
+  switch (size) {
+    case 0u:
+      *out_arr = Q ? ARR_16B : ARR_8B;
+      return true;
+    case 1u:
+      *out_arr = Q ? ARR_8H : ARR_4H;
+      return true;
+    case 2u:
+      *out_arr = Q ? ARR_4S : ARR_2S;
+      return true;
+    case 3u:
+      if (Q == 0u) return false;
+      *out_arr = ARR_2D;
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Expand ARM64 8-bit FP immediate (a:b:c:d:e:f:g:h) into IEEE-754 bit pattern.
+static inline uint64_t expand_fp_imm8(uint32_t imm8, VecSubview sub) {
+  const uint64_t sign = static_cast<uint64_t>((imm8 >> 7u) & 1u);
+  const uint64_t b = static_cast<uint64_t>((imm8 >> 6u) & 1u);
+  const uint64_t nb = b ^ 1ULL;
+  const uint64_t cdefgh = static_cast<uint64_t>(imm8 & 0x3Fu);
+  if (sub == VEC_SUB_S) {
+    const uint64_t exp = (nb << 7u) | (b ? 0x7Cu : 0x00u) | ((cdefgh >> 4u) & 3ULL);
+    const uint64_t frac = (cdefgh & 0xFULL) << 19u;
+    return (sign << 31u) | (exp << 23u) | frac;
+  }
+  if (sub == VEC_SUB_D) {
+    const uint64_t exp = (nb << 10u) | (b ? 0x3FCULL : 0x000ULL) | ((cdefgh >> 4u) & 3ULL);
+    const uint64_t frac = (cdefgh & 0xFULL) << 48u;
+    return (sign << 63u) | (exp << 52u) | frac;
+  }
+  if (sub == VEC_SUB_H) {
+    const uint64_t exp = (nb << 4u) | (b ? 0x0Cu : 0x00u) | ((cdefgh >> 4u) & 3ULL);
+    const uint64_t frac = (cdefgh & 0xFULL) << 6u;
+    return (sign << 15u) | (exp << 10u) | frac;
+  }
+  return 0ULL;
+}
+
+static inline uint64_t expand_movi_64_imm8(uint32_t imm8) {
+  uint64_t res = 0ULL;
+  for (uint32_t i = 0u; i < 8u; ++i) {
+    if ((imm8 & (1u << i)) != 0u) {
+      res |= (0xFFULL << (i * 8u));
+    }
+  }
+  return res;
+}
+
+static inline bool resolve_target_idx(uint64_t target, uint64_t base_addr, uint64_t code_end, uint32_t* out_idx) {
+  if (target >= base_addr && target < code_end && ((target - base_addr) & 3ULL) == 0ULL) {
+    *out_idx = static_cast<uint32_t>((target - base_addr) / 4ULL);
+    return true;
+  }
+  *out_idx = kInvalidTargetIdx;
+  return false;
+}
+
+}  // namespace
+
+bool decode_arm64_bitmask_imm(uint32_t sf, uint32_t N, uint32_t immr, uint32_t imms, uint64_t* out) {
+  if (!out) return false;
+  if (sf == 0u && N != 0u) return false;
+  const uint32_t comb = (N << 6u) | ((~imms) & 0x3Fu);
+  if (comb == 0u) return false;
+  uint32_t len = 0u;
+  for (uint32_t b = 6u; b >= 1u; --b) {
+    if ((comb & (1u << b)) != 0u) {
+      len = b;
+      break;
+    }
+  }
+  if (len < 1u) return false;
+  const uint32_t levels = (1u << len) - 1u;
+  if ((imms & levels) == levels) return false;
+  const uint32_t S = imms & levels;
+  const uint32_t R = immr & levels;
+  const uint32_t esize = 1u << len;
+  uint64_t welem = (esize == 64u) ? (~0ULL >> (63u - S)) : ((1ULL << (S + 1u)) - 1ULL);
+  if (R != 0u) {
+    const uint64_t emask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
+    welem = ((welem >> R) | (welem << (esize - R))) & emask;
+  }
+  uint64_t res = welem;
+  for (uint32_t sh = esize; sh < 64u; sh <<= 1u) {
+    res |= (res << sh);
+  }
+  if (sf == 0u) res &= 0xFFFFFFFFULL;
+  *out = res;
+  return true;
+}
+
+bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t word_count, DecInsn* d) {
+  if (!d) return false;
+  zero_dec_insn(d);
+  d->kind = DEC_INVALID;
+  d->target_idx = kInvalidTargetIdx;
+  d->pc = pc;
+
+  const uint64_t code_bytes = static_cast<uint64_t>(word_count) * 4ULL;
+  if (code_bytes > UINT64_MAX - base_addr) return false;
+  const uint64_t code_end = base_addr + code_bytes;
+
+  // ---------------------------------------------------------------------------
+  // System / PAC / Trap / NOP
+  // ---------------------------------------------------------------------------
+
+  // UDF #imm16
+  if ((w & 0xFFFF0000u) == 0x00000000u) {
+    d->kind = DEC_TRAP;
+    d->subop = TRAP_UDF;
+    d->imm_u = static_cast<uint64_t>(w & 0xFFFFu);
+    return true;
+  }
+
+  // Canonical NOP
+  if (w == 0xD503201Fu) {
+    d->kind = DEC_NOP;
+    return true;
+  }
+
+  // PAC hint encodings
+  if (w == 0xD503233Fu) {
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->subop = PAC_PACIASP;
+    return true;
+  }
+  if (w == 0xD50323BFu) {
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->subop = PAC_AUTIASP;
+    return true;
+  }
+  if (w == 0xD503237Fu) {
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->subop = PAC_PACIBSP;
+    return true;
+  }
+  if (w == 0xD50323FFu) {
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->subop = PAC_AUTIBSP;
+    return true;
+  }
+  if (w == 0xD50320FFu) {
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->subop = PAC_XPACLRI;
+    return true;
+  }
+
+  // RETAA / RETAB
+  if (w == 0xD65F0BFFu || w == 0xD65F0FFFu) {
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->subop = (w == 0xD65F0BFFu) ? PAC_RETAA : PAC_RETAB;
+    return true;
+  }
+
+  // BRAA / BRAB / BLRAA / BLRAB (with modifier Rm in bits [4:0])
+  if ((w & 0xFFDFF800u) == 0xD71F0800u) {
+    const bool is_link = ((w >> 21u) & 1u) != 0u;
+    const bool is_key_b = ((w >> 10u) & 1u) != 0u;
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>(w & 31u);
+    if (is_link) {
+      d->subop = is_key_b ? PAC_BLRAB : PAC_BLRAA;
+    } else {
+      d->subop = is_key_b ? PAC_BRAB : PAC_BRAA;
+      d->flags |= DEC_FLAG_TAILCALL;
+    }
+    return true;
+  }
+
+  // BRAAZ / BLRAAZ (modifier = 0)
+  if ((w & 0xFFDFFC1Fu) == 0xD61F081Fu) {
+    const bool is_link = ((w >> 21u) & 1u) != 0u;
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->subop = is_link ? PAC_BLRAAZ : PAC_BRAAZ;
+    if (!is_link) d->flags |= DEC_FLAG_TAILCALL;
+    return true;
+  }
+
+  // XPACI / XPACD
+  if ((w & 0xFFFFFBE0u) == 0xDAC143E0u) {
+    const bool is_data = ((w >> 10u) & 1u) != 0u;
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->subop = is_data ? PAC_XPACD : PAC_XPACI;
+    return true;
+  }
+
+  // BRK #imm16
+  if ((w & 0xFFE0001Fu) == 0xD4200000u) {
+    d->kind = DEC_TRAP;
+    d->subop = TRAP_BRK;
+    d->imm_u = static_cast<uint64_t>((w >> 5u) & 0xFFFFu);
+    return true;
+  }
+
+  // MRS Xt, <sysreg> / MSR <sysreg>, Xt
+  if ((w & 0xFFD00000u) == 0xD5100000u) {
+    const bool is_mrs = ((w >> 21u) & 1u) != 0u;
+    d->kind = is_mrs ? DEC_MRS : DEC_MSR;
+    d->width = 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->imm_u = static_cast<uint64_t>((w >> 5u) & 0xFFFFu);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Branches, Calls & Returns
+  // ---------------------------------------------------------------------------
+
+  // RET {Xn} (default X30)
+  if ((w & 0xFFFFFC1Fu) == 0xD65F0000u) {
+    d->kind = DEC_RET;
+    d->width = 64u;
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    return true;
+  }
+
+  // BR Xn
+  if ((w & 0xFFFFFC1Fu) == 0xD61F0000u) {
+    d->kind = DEC_BR;
+    d->width = 64u;
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->flags |= DEC_FLAG_TAILCALL;
+    return true;
+  }
+
+  // BLR Xn
+  if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) {
+    d->kind = DEC_BLR;
+    d->width = 64u;
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    return true;
+  }
+
+  // B #imm26 (internal branch or external tailcall candidate)
+  if ((w & 0xFC000000u) == 0x14000000u) {
+    const int64_t delta = sign_extend(w & 0x03FFFFFFu, 26u) * 4LL;
+    const uint64_t target = pc + static_cast<uint64_t>(delta);
+    d->width = 64u;
+    d->imm_s = delta;
+    d->target_addr = target;
+    if (resolve_target_idx(target, base_addr, code_end, &d->target_idx)) {
+      d->kind = DEC_B;
+    } else {
+      d->kind = DEC_B_TAIL;
+      d->flags |= DEC_FLAG_TAILCALL;
+    }
+    return true;
+  }
+
+  // BL #imm26
+  if ((w & 0xFC000000u) == 0x94000000u) {
+    const int64_t delta = sign_extend(w & 0x03FFFFFFu, 26u) * 4LL;
+    const uint64_t target = pc + static_cast<uint64_t>(delta);
+    d->kind = DEC_BL;
+    d->width = 64u;
+    d->imm_s = delta;
+    d->target_addr = target;
+    resolve_target_idx(target, base_addr, code_end, &d->target_idx);
+    return true;
+  }
+
+  // B.cc #imm19
+  if ((w & 0xFF000010u) == 0x54000000u) {
+    const int64_t delta = sign_extend((w >> 5u) & 0x7FFFFu, 19u) * 4LL;
+    const uint64_t target = pc + static_cast<uint64_t>(delta);
+    d->kind = DEC_B_COND;
+    d->subop = static_cast<uint8_t>(w & 0xFu);
+    d->imm_s = delta;
+    d->target_addr = target;
+    resolve_target_idx(target, base_addr, code_end, &d->target_idx);
+    return true;
+  }
+
+  // CBZ / CBNZ
+  if ((w & 0x7E000000u) == 0x34000000u) {
+    const int64_t delta = sign_extend((w >> 5u) & 0x7FFFFu, 19u) * 4LL;
+    const uint64_t target = pc + static_cast<uint64_t>(delta);
+    d->kind = ((w >> 24u) & 1u) ? DEC_CBNZ : DEC_CBZ;
+    d->width = ((w >> 31u) & 1u) ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->imm_s = delta;
+    d->target_addr = target;
+    resolve_target_idx(target, base_addr, code_end, &d->target_idx);
+    return true;
+  }
+
+  // TBZ / TBNZ
+  if ((w & 0x7E000000u) == 0x36000000u) {
+    const int64_t delta = sign_extend((w >> 5u) & 0x3FFFu, 14u) * 4LL;
+    const uint64_t target = pc + static_cast<uint64_t>(delta);
+    const uint32_t b5 = (w >> 31u) & 1u;
+    const uint32_t b40 = (w >> 19u) & 0x1Fu;
+    d->kind = ((w >> 24u) & 1u) ? DEC_TBNZ : DEC_TBZ;
+    d->width = b5 ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->aux = static_cast<uint8_t>((b5 << 5u) | b40);
+    d->imm_s = delta;
+    d->target_addr = target;
+    resolve_target_idx(target, base_addr, code_end, &d->target_idx);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // PC-Relative Addressing & Literal Loads
+  // ---------------------------------------------------------------------------
+
+  // ADR / ADRP
+  if ((w & 0x1F000000u) == 0x10000000u) {
+    const bool is_adrp = ((w >> 31u) & 1u) != 0u;
+    const uint32_t immlo = (w >> 29u) & 3u;
+    const uint32_t immhi = (w >> 5u) & 0x7FFFFu;
+    const uint32_t imm21 = (immhi << 2u) | immlo;
+    const int64_t raw = sign_extend(imm21, 21u);
+    const int64_t delta = is_adrp ? (raw * 4096LL) : raw;
+    const uint64_t base = is_adrp ? (pc & ~0xFFFULL) : pc;
+    d->kind = is_adrp ? DEC_ADRP : DEC_ADR;
+    d->width = 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->imm_s = delta;
+    d->target_addr = base + static_cast<uint64_t>(delta);
+    return true;
+  }
+
+  // LDR (literal): GP W/X/SW and FP/SIMD S/D/Q
+  if ((w & 0x3B000000u) == 0x18000000u) {
+    const uint32_t opc = (w >> 30u) & 3u;
+    const uint32_t V = (w >> 26u) & 1u;
+    if (opc == 3u) return false;  // PRFM (V=0) or unallocated (V=1)
+    const int64_t delta = sign_extend((w >> 5u) & 0x7FFFFu, 19u) * 4LL;
+    d->kind = DEC_LDR_LIT;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->mem_kind = MEM_LITERAL;
+    d->addr_mode = ADDR_LITERAL;
+    d->imm_s = delta;
+    d->target_addr = pc + static_cast<uint64_t>(delta);
+    if (V == 0u) {
+      if (opc == 0u) {
+        d->width = 32u;
+        d->aux = 4u;
+      } else if (opc == 1u) {
+        d->width = 64u;
+        d->aux = 8u;
+      } else {
+        // LDRSW (literal)
+        d->width = 64u;
+        d->aux = 4u;
+        d->aux2 = 1u;
+        d->flags |= DEC_FLAG_SIGNED;
+      }
+    } else {
+      d->flags |= DEC_FLAG_FP_SIMD;
+      if (opc == 0u) {
+        d->width = 32u;
+        d->aux = 4u;
+        d->vec_subview = VEC_SUB_S;
+      } else if (opc == 1u) {
+        d->width = 64u;
+        d->aux = 8u;
+        d->vec_subview = VEC_SUB_D;
+      } else {
+        d->width = 128u;
+        d->aux = 16u;
+        d->vec_subview = VEC_SUB_Q;
+      }
+    }
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Integer Data Processing
+  // ---------------------------------------------------------------------------
+
+  // ADD / ADDS / SUB / SUBS (immediate)
+  if ((w & 0x1F800000u) == 0x11000000u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t op = (w >> 30u) & 1u;
+    const uint32_t S = (w >> 29u) & 1u;
+    const uint32_t sh = (w >> 22u) & 1u;
+    const uint64_t imm = static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u);
+    const uint8_t rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    const uint8_t rd = static_cast<uint8_t>(w & 31u);
+    d->width = sf ? 64u : 32u;
+    d->rd = rd;
+    d->rn = rn;
+    d->imm_u = imm;
+    d->flags = static_cast<uint8_t>(S ? DEC_FLAG_SETS_FLAGS : 0u);
+
+    if (S == 0u) {
+      if (rn == 31u || rd == 31u) {
+        d->flags |= DEC_FLAG_USES_SP;
+        if (sf && rd == 31u && rn == 31u) {
+          d->kind = DEC_SP_ADD_IMM;
+          d->imm_s = op ? -static_cast<int64_t>(imm) : static_cast<int64_t>(imm);
+          return true;
+        }
+        if (sf && rd == 29u && rn == 31u && op == 0u) {
+          d->kind = DEC_FP_FROM_SP;
+          d->imm_s = static_cast<int64_t>(imm);
+          return true;
+        }
+        if (sf && rd == 31u && rn == 29u && op == 0u) {
+          d->kind = DEC_SP_FROM_FP;
+          d->imm_s = static_cast<int64_t>(imm);
+          return true;
+        }
+      }
+    } else {
+      if (rn == 31u) d->flags |= DEC_FLAG_USES_SP;
+    }
+
+    d->kind = op ? DEC_SUB_IMM : DEC_ADD_IMM;
+    return true;
+  }
+
+  // ADD / ADDS / SUB / SUBS (shifted register)
+  if ((w & 0x1F200000u) == 0x0B000000u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t op = (w >> 30u) & 1u;
+    const uint32_t S = (w >> 29u) & 1u;
+    const uint32_t shift = (w >> 22u) & 3u;
+    const uint32_t imm6 = (w >> 10u) & 0x3Fu;
+    if (shift == 3u) return false;
+    if (!sf && imm6 >= 32u) return false;
+    d->kind = op ? DEC_SUB_REG : DEC_ADD_REG;
+    d->width = sf ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = static_cast<uint8_t>(shift);
+    d->aux = static_cast<uint8_t>(imm6);
+    d->flags = static_cast<uint8_t>(S ? DEC_FLAG_SETS_FLAGS : 0u);
+    return true;
+  }
+
+  // ADD / ADDS / SUB / SUBS (extended register)
+  if ((w & 0x1F200000u) == 0x0B200000u) {
+    const uint32_t opt = (w >> 22u) & 3u;
+    const uint32_t imm3 = (w >> 10u) & 7u;
+    const uint32_t rn = (w >> 5u) & 31u;
+    const uint32_t rd = w & 31u;
+    const uint32_t S = (w >> 29u) & 1u;
+    if (opt != 0u || imm3 > 4u) return false;
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t op = (w >> 30u) & 1u;
+    const uint32_t option = (w >> 13u) & 7u;
+    d->kind = op ? DEC_SUB_EXT : DEC_ADD_EXT;
+    d->width = sf ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(rd);
+    d->rn = static_cast<uint8_t>(rn);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = static_cast<uint8_t>(option);
+    d->aux = static_cast<uint8_t>(imm3);
+    d->flags = static_cast<uint8_t>((S ? DEC_FLAG_SETS_FLAGS : 0u) |
+                                    ((rn == 31u || (!S && rd == 31u)) ? DEC_FLAG_USES_SP : 0u));
+    return true;
+  }
+
+  // MADD / MSUB (includes MUL / MNEG)
+  if ((w & 0x7FE00000u) == 0x1B000000u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t o0 = (w >> 15u) & 1u;
+    d->kind = o0 ? DEC_MSUB : DEC_MADD;
+    d->width = sf ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->ra = static_cast<uint8_t>((w >> 10u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    return true;
+  }
+
+  // UDIV / SDIV
+  if ((w & 0x7FE0F800u) == 0x1AC00800u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t o1 = (w >> 10u) & 1u;
+    d->kind = o1 ? DEC_SDIV : DEC_UDIV;
+    d->width = sf ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    return true;
+  }
+
+  // Variable shifts: LSLV / LSRV / ASRV / RORV
+  if ((w & 0x7FE0F000u) == 0x1AC02000u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t op2 = (w >> 10u) & 3u;
+    d->kind = DEC_SHIFTV;
+    d->width = sf ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = static_cast<uint8_t>(op2);
+    return true;
+  }
+
+  // 1-source bit ops: RBIT / REV16 / REV32 / REV / CLZ / CLS
+  if ((w & 0x7FFF0000u) == 0x5AC00000u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t opcode = (w >> 10u) & 0x3Fu;
+    DecBitOp bop = BITOP_RBIT;
+    switch (opcode) {
+      case 0u: bop = BITOP_RBIT; break;
+      case 1u: bop = BITOP_REV16; break;
+      case 2u: bop = sf ? BITOP_REV32 : BITOP_REV; break;
+      case 3u:
+        if (!sf) return false;
+        bop = BITOP_REV;
+        break;
+      case 4u: bop = BITOP_CLZ; break;
+      case 5u: bop = BITOP_CLS; break;
+      default: return false;
+    }
+    d->kind = DEC_BITOP;
+    d->width = sf ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->subop = static_cast<uint8_t>(bop);
+    return true;
+  }
+
+  // Logical (bitmask immediate): AND / ORR / EOR / ANDS (TST)
+  if ((w & 0x1F800000u) == 0x12000000u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t opc = (w >> 29u) & 3u;
+    const uint32_t N = (w >> 22u) & 1u;
+    const uint32_t immr = (w >> 16u) & 0x3Fu;
+    const uint32_t imms = (w >> 10u) & 0x3Fu;
+    const uint8_t rd = static_cast<uint8_t>(w & 31u);
+    if (opc != 3u && rd == 31u) return false;
+    uint64_t imm = 0ULL;
+    if (!decode_arm64_bitmask_imm(sf, N, immr, imms, &imm)) return false;
+    d->kind = DEC_LOGIC_IMM;
+    d->width = sf ? 64u : 32u;
+    d->rd = rd;
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->subop = static_cast<uint8_t>(opc);
+    d->flags = static_cast<uint8_t>(opc == 3u ? DEC_FLAG_SETS_FLAGS : 0u);
+    d->imm_u = imm;
+    return true;
+  }
+
+  // Logical (shifted register): AND / BIC / ORR / ORN / EOR / EON / ANDS / BICS
+  if ((w & 0x1F000000u) == 0x0A000000u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t opc = (w >> 29u) & 3u;
+    const uint32_t shift = (w >> 22u) & 3u;
+    const uint32_t N = (w >> 21u) & 1u;
+    const uint32_t imm6 = (w >> 10u) & 0x3Fu;
+    if (!sf && imm6 >= 32u) return false;
+    d->kind = DEC_LOGIC_REG;
+    d->width = sf ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = static_cast<uint8_t>((opc << 2u) | shift);
+    d->aux = static_cast<uint8_t>(imm6);
+    d->flags = static_cast<uint8_t>((opc == 3u ? DEC_FLAG_SETS_FLAGS : 0u) |
+                                    (N ? DEC_FLAG_INVERT_RM : 0u));
+    return true;
+  }
+
+  // Bitfield: SBFM (opc=0) / BFM (opc=1) / UBFM (opc=2)
+  if ((w & 0x1F800000u) == 0x13000000u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t opc = (w >> 29u) & 3u;
+    const uint32_t N = (w >> 22u) & 1u;
+    const uint32_t immr = (w >> 16u) & 0x3Fu;
+    const uint32_t imms = (w >> 10u) & 0x3Fu;
+    if (opc == 3u) return false;
+    if (N != sf) return false;
+    const uint32_t width = sf ? 64u : 32u;
+    if (immr >= width || imms >= width) return false;
+    d->kind = (opc == 0u) ? DEC_SBFM : (opc == 1u ? DEC_BFM : DEC_UBFM);
+    d->width = static_cast<uint8_t>(width);
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->aux = static_cast<uint8_t>(immr);
+    d->aux2 = static_cast<uint8_t>(imms);
+    return true;
+  }
+
+  // EXTR (includes ROR immediate)
+  if ((w & 0x7FA00000u) == 0x13800000u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t N = (w >> 22u) & 1u;
+    const uint32_t imms = (w >> 10u) & 0x3Fu;
+    if (N != sf) return false;
+    const uint32_t width = sf ? 64u : 32u;
+    if (imms >= width) return false;
+    d->kind = DEC_EXTR;
+    d->width = static_cast<uint8_t>(width);
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->aux = static_cast<uint8_t>(imms);
+    return true;
+  }
+
+  // MOVN / MOVZ / MOVK
+  if ((w & 0x1F800000u) == 0x12800000u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t opc = (w >> 29u) & 3u;
+    const uint32_t hw = (w >> 21u) & 3u;
+    if (opc == 1u) return false;
+    if (!sf && hw >= 2u) return false;
+    d->kind = (opc == 0u) ? DEC_MOVN : (opc == 2u ? DEC_MOVZ : DEC_MOVK);
+    d->width = sf ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->aux = static_cast<uint8_t>(hw);
+    d->imm_u = static_cast<uint64_t>((w >> 5u) & 0xFFFFu);
+    return true;
+  }
+
+  // Conditional select: CSEL / CSINC / CSINV / CSNEG
+  if ((w & 0x1FE00800u) == 0x1A800000u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t op = (w >> 30u) & 1u;
+    const uint32_t S = (w >> 29u) & 1u;
+    if (S != 0u) return false;
+    const uint32_t o2 = (w >> 10u) & 1u;
+    d->kind = DEC_COND_SEL;
+    d->width = sf ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = static_cast<uint8_t>((op << 1u) | o2);
+    d->aux = static_cast<uint8_t>((w >> 12u) & 0xFu);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Atomics (Exclusive, Load-Acquire/Store-Release, LSE CAS / LDADD* / SWP*)
+  // ---------------------------------------------------------------------------
+
+  // LSE CAS / CASA / CASL / CASAL (byte/half/32/64)
+  if ((w & 0x3FA07C00u) == 0x08A07C00u) {
+    const uint32_t size = (w >> 30u) & 3u;
+    const bool acq = ((w >> 22u) & 1u) != 0u;
+    const bool rel = ((w >> 15u) & 1u) != 0u;
+    d->kind = DEC_ATOMIC_CAS;
+    d->subop = ATOMIC_CAS;
+    d->mem_kind = MEM_ATOMIC;
+    d->aux = static_cast<uint8_t>(1u << size);
+    d->width = (size == 3u) ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->ra = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->flags = static_cast<uint8_t>((acq ? DEC_FLAG_ACQUIRE : 0u) | (rel ? DEC_FLAG_RELEASE : 0u));
+    return true;
+  }
+
+  // Load/Store Exclusive & Load-Acquire/Store-Release: LDXR/STXR/LDAXR/STLXR/LDXP/STXP/LDAR/STLR
+  if ((w & 0x3F000000u) == 0x08000000u) {
+    const uint32_t size = (w >> 30u) & 3u;
+    const uint32_t o2 = (w >> 23u) & 1u;
+    const uint32_t L = (w >> 22u) & 1u;
+    const uint32_t o1 = (w >> 21u) & 1u;
+    const uint32_t rs = (w >> 16u) & 31u;
+    const uint32_t o0 = (w >> 15u) & 1u;
+    const uint32_t rt2 = (w >> 10u) & 31u;
+    const uint8_t rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    const uint8_t rt = static_cast<uint8_t>(w & 31u);
+
+    if (o2 == 0u && o1 == 0u) {
+      // Single exclusive: LDXR/LDAXR or STXR/STLXR
+      if (rt2 != 31u) return false;
+      if (L != 0u && rs != 31u) return false;
+      d->kind = L ? DEC_ATOMIC_LDXR : DEC_ATOMIC_STXR;
+      d->subop = static_cast<uint8_t>(L ? (o0 ? ATOMIC_LDAXR : ATOMIC_LDXR)
+                                        : (o0 ? ATOMIC_STLXR : ATOMIC_STXR));
+      d->mem_kind = MEM_ATOMIC;
+      d->aux = static_cast<uint8_t>(1u << size);
+      d->width = (size == 3u) ? 64u : 32u;
+      d->rd = rt;
+      d->rn = rn;
+      d->ra = L ? 0u : static_cast<uint8_t>(rs);
+      d->flags = static_cast<uint8_t>(o0 ? (L ? DEC_FLAG_ACQUIRE : DEC_FLAG_RELEASE) : 0u);
+      return true;
+    }
+    if (o2 == 0u && o1 == 1u) {
+      // Pair exclusive: LDXP/LDAXP or STXP/STLXP (32/64 only)
+      if (size < 2u) return false;
+      if (L != 0u && rs != 31u) return false;
+      d->kind = L ? DEC_ATOMIC_LDXR : DEC_ATOMIC_STXR;
+      d->subop = static_cast<uint8_t>(L ? (o0 ? ATOMIC_LDAXP : ATOMIC_LDXP)
+                                        : (o0 ? ATOMIC_STLXP : ATOMIC_STXP));
+      d->mem_kind = MEM_ATOMIC;
+      d->aux = static_cast<uint8_t>(1u << size);
+      d->width = (size == 3u) ? 64u : 32u;
+      d->rd = rt;
+      d->rn = rn;
+      d->rm = static_cast<uint8_t>(rt2);
+      d->ra = L ? 0u : static_cast<uint8_t>(rs);
+      d->flags = static_cast<uint8_t>(o0 ? (L ? DEC_FLAG_ACQUIRE : DEC_FLAG_RELEASE) : 0u);
+      return true;
+    }
+    if (o2 == 1u && o1 == 0u && o0 == 1u && rs == 31u && rt2 == 31u) {
+      // Ordered non-exclusive: LDAR / STLR
+      d->kind = L ? DEC_ATOMIC_LDXR : DEC_ATOMIC_STXR;
+      d->subop = static_cast<uint8_t>(L ? ATOMIC_LDAR : ATOMIC_STLR);
+      d->mem_kind = MEM_ATOMIC;
+      d->aux = static_cast<uint8_t>(1u << size);
+      d->width = (size == 3u) ? 64u : 32u;
+      d->rd = rt;
+      d->rn = rn;
+      d->flags = static_cast<uint8_t>(L ? DEC_FLAG_ACQUIRE : DEC_FLAG_RELEASE);
+      return true;
+    }
+    return false;
+  }
+
+  // LSE Atomic RMW (LDADD*, LDCLR*, LDEOR*, LDSET*, LDSMAX*, LDSMIN*, LDUMAX*, LDUMIN*) & SWP*
+  if ((w & 0x3F200C00u) == 0x38200000u) {
+    const uint32_t size = (w >> 30u) & 3u;
+    const bool acq = ((w >> 23u) & 1u) != 0u;
+    const bool rel = ((w >> 22u) & 1u) != 0u;
+    const uint32_t o3 = (w >> 15u) & 1u;
+    const uint32_t opc = (w >> 12u) & 7u;
+    if (o3 == 1u && opc != 0u) return false;
+    d->kind = (o3 == 1u) ? DEC_ATOMIC_SWP : DEC_ATOMIC_RMW;
+    d->subop = static_cast<uint8_t>((o3 == 1u) ? ATOMIC_SWP : (ATOMIC_LDADD + opc));
+    d->mem_kind = MEM_ATOMIC;
+    d->aux = static_cast<uint8_t>(1u << size);
+    d->width = (size == 3u) ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->ra = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->flags = static_cast<uint8_t>((acq ? DEC_FLAG_ACQUIRE : 0u) | (rel ? DEC_FLAG_RELEASE : 0u));
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Load/Store Pair (GP 32/64/SW & FP/SIMD S/D/Q, stack & non-stack)
+  // ---------------------------------------------------------------------------
+
+  if ((w & 0x3A000000u) == 0x28000000u) {
+    const uint32_t opc = (w >> 30u) & 3u;
+    const uint32_t V = (w >> 26u) & 1u;
+    const uint32_t mode = (w >> 23u) & 3u;  // 0=non-temporal, 1=post, 2=signed, 3=pre
+    const bool is_load = ((w >> 22u) & 1u) != 0u;
+    if (opc == 3u) return false;
+
+    uint8_t bytes = 0u;
+    uint8_t width = 0u;
+    bool is_signed = false;
+    VecSubview sub = VEC_SUB_NONE;
+
+    if (V == 0u) {
+      if (opc == 0u) {
+        bytes = 4u;
+        width = 32u;
+      } else if (opc == 1u) {
+        // LDPSW only (no STPSW, no non-temporal LDNPSW)
+        if (!is_load || mode == 0u) return false;
+        bytes = 4u;
+        width = 64u;
+        is_signed = true;
+      } else {
+        bytes = 8u;
+        width = 64u;
+      }
+    } else {
+      if (opc == 0u) {
+        bytes = 4u;
+        width = 32u;
+        sub = VEC_SUB_S;
+      } else if (opc == 1u) {
+        bytes = 8u;
+        width = 64u;
+        sub = VEC_SUB_D;
+      } else {
+        bytes = 16u;
+        width = 128u;
+        sub = VEC_SUB_Q;
+      }
+    }
+
+    const uint8_t rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    const int64_t imm7 = sign_extend((w >> 15u) & 0x7Fu, 7u);
+    d->kind = is_load ? DEC_LDP : DEC_STP;
+    d->width = width;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = rn;
+    d->rm = static_cast<uint8_t>((w >> 10u) & 31u);
+    d->subop = static_cast<uint8_t>(mode == 3u ? 1u : (mode == 1u ? 2u : 0u));
+    d->aux = bytes;
+    d->aux2 = static_cast<uint8_t>(is_signed ? 1u : 0u);
+    d->flags = static_cast<uint8_t>((V ? DEC_FLAG_FP_SIMD : 0u) |
+                                    (is_signed ? DEC_FLAG_SIGNED : 0u));
+    d->mem_kind = (rn == 31u || rn == 29u) ? MEM_STACK_PAIR : MEM_PAIR;
+    d->addr_mode = (mode == 0u) ? ADDR_NON_TEMPORAL
+                 : (mode == 1u) ? ADDR_POST_INDEX
+                 : (mode == 2u) ? ADDR_SIGNED_OFFSET
+                                : ADDR_PRE_INDEX;
+    d->vec_subview = sub;
+    d->imm_s = imm7 * static_cast<int64_t>(bytes);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Scalar Load/Store (GP byte/half/32/64 signed/unsigned & FP/SIMD b/h/s/d/q)
+  // ---------------------------------------------------------------------------
+
+  const bool is_uoff = (w & 0x3B000000u) == 0x39000000u;
+  const bool is_imm9 = (w & 0x3B200000u) == 0x38000000u;
+  const bool is_regoff = (w & 0x3B200C00u) == 0x38200800u;
+  if (is_uoff || is_imm9 || is_regoff) {
+    const uint32_t size = (w >> 30u) & 3u;
+    const uint32_t V = (w >> 26u) & 1u;
+    const uint32_t opc = (w >> 22u) & 3u;
+
+    uint8_t bytes = 0u;
+    uint8_t width = 0u;
+    bool is_load = false;
+    bool is_signed = false;
+    VecSubview sub = VEC_SUB_NONE;
+
+    if (V == 0u) {
+      bytes = static_cast<uint8_t>(1u << size);
+      if (opc == 0u) {
+        is_load = false;
+        width = static_cast<uint8_t>(bytes * 8u);
+      } else if (opc == 1u) {
+        is_load = true;
+        width = (size == 3u) ? 64u : 32u;
+      } else if (opc == 2u) {
+        if (size == 3u) return false;  // PRFM
+        is_load = true;
+        is_signed = true;
+        width = 64u;
+      } else {
+        if (size >= 2u) return false;  // unallocated
+        is_load = true;
+        is_signed = true;
+        width = 32u;
+      }
+    } else {
+      if (opc == 0u || opc == 1u) {
+        is_load = (opc == 1u);
+        bytes = static_cast<uint8_t>(1u << size);
+        width = static_cast<uint8_t>(bytes * 8u);
+        sub = (size == 0u) ? VEC_SUB_B
+            : (size == 1u) ? VEC_SUB_H
+            : (size == 2u) ? VEC_SUB_S
+                           : VEC_SUB_D;
+      } else if (size == 0u) {
+        // 128-bit Q load/store (opc=2 store, opc=3 load)
+        is_load = (opc == 3u);
+        bytes = 16u;
+        width = 128u;
+        sub = VEC_SUB_Q;
+      } else {
+        return false;
+      }
+    }
+
+    int64_t disp = 0;
+    DecAddrMode amode = ADDR_NONE;
+    uint8_t rm = 0u;
+    uint8_t ext_opt = 0u;
+    uint8_t scale_shift = 0u;
+
+    if (is_uoff) {
+      amode = ADDR_UNSIGNED_OFFSET;
+      disp = static_cast<int64_t>(((w >> 10u) & 0xFFFu) * static_cast<uint32_t>(bytes));
+    } else if (is_imm9) {
+      const uint32_t mode2 = (w >> 10u) & 3u;
+      if (mode2 == 2u && V != 0u) return false;  // LDTR/STTR not valid for FP/SIMD
+      amode = (mode2 == 0u) ? ADDR_UNSCALED
+            : (mode2 == 1u) ? ADDR_POST_INDEX
+            : (mode2 == 2u) ? ADDR_UNPRIVILEGED
+                            : ADDR_PRE_INDEX;
+      disp = sign_extend((w >> 12u) & 0x1FFu, 9u);
+    } else {
+      const uint32_t option = (w >> 13u) & 7u;
+      if (option != 2u && option != 3u && option != 6u && option != 7u) return false;
+      amode = ADDR_REG_OFFSET;
+      rm = static_cast<uint8_t>((w >> 16u) & 31u);
+      ext_opt = static_cast<uint8_t>(option);
+      const uint32_t S = (w >> 12u) & 1u;
+      if (S != 0u) {
+        scale_shift = (bytes == 16u) ? 4u : static_cast<uint8_t>(size);
+      }
+    }
+
+    const uint8_t rt = static_cast<uint8_t>(w & 31u);
+    const uint8_t rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->kind = is_load ? DEC_MEM_LOAD : DEC_MEM_STORE;
+    d->width = width;
+    d->rd = rt;
+    d->rn = rn;
+    d->rm = rm;
+    d->subop = is_regoff ? scale_shift : 0u;
+    d->aux = bytes;
+    d->aux2 = is_regoff ? ext_opt : static_cast<uint8_t>(is_signed ? 1u : 0u);
+    d->flags = static_cast<uint8_t>((V ? DEC_FLAG_FP_SIMD : 0u) |
+                                    (is_signed ? DEC_FLAG_SIGNED : 0u));
+    d->mem_kind = (rn == 31u || rn == 29u) ? MEM_STACK : MEM_NON_STACK;
+    d->addr_mode = amode;
+    d->vec_subview = sub;
+    d->imm_s = disp;
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Floating-Point Scalar
+  // ---------------------------------------------------------------------------
+
+  // FP 3-source: FMADD / FMSUB / FNMADD / FNMSUB
+  if ((w & 0xFF000000u) == 0x1F000000u) {
+    VecSubview sub = VEC_SUB_NONE;
+    uint8_t bits = 0u;
+    if (!ftype_to_subview((w >> 22u) & 3u, &sub, &bits)) return false;
+    const uint32_t o1 = (w >> 21u) & 1u;
+    const uint32_t o0 = (w >> 15u) & 1u;
+    d->kind = DEC_FP_MADD;
+    d->width = bits;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->ra = static_cast<uint8_t>((w >> 10u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = static_cast<uint8_t>((o1 << 1u) | o0);
+    d->vec_subview = sub;
+    d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
+  }
+
+  // FP 2-source: FMUL / FDIV / FADD / FSUB
+  if ((w & 0xFF200C00u) == 0x1E200800u) {
+    VecSubview sub = VEC_SUB_NONE;
+    uint8_t bits = 0u;
+    if (!ftype_to_subview((w >> 22u) & 3u, &sub, &bits)) return false;
+    const uint32_t opcode = (w >> 12u) & 0xFu;
+    if (opcode > 3u) return false;
+    d->kind = DEC_FP_BINOP;
+    d->width = bits;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = static_cast<uint8_t>(opcode);  // 0=FMUL, 1=FDIV, 2=FADD, 3=FSUB
+    d->vec_subview = sub;
+    d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
+  }
+
+  // FP Conditional Select: FCSEL
+  if ((w & 0xFF200C00u) == 0x1E200C00u) {
+    VecSubview sub = VEC_SUB_NONE;
+    uint8_t bits = 0u;
+    if (!ftype_to_subview((w >> 22u) & 3u, &sub, &bits)) return false;
+    d->kind = DEC_FP_CSEL;
+    d->width = bits;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = static_cast<uint8_t>((w >> 12u) & 0xFu);  // cond
+    d->vec_subview = sub;
+    d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
+  }
+
+  // FP 1-source: FMOV (reg), FABS, FNEG, FSQRT, FCVT
+  if ((w & 0xFF207C00u) == 0x1E204000u) {
+    VecSubview src_sub = VEC_SUB_NONE;
+    uint8_t src_bits = 0u;
+    const uint32_t ftype = (w >> 22u) & 3u;
+    if (!ftype_to_subview(ftype, &src_sub, &src_bits)) return false;
+    const uint32_t opcode = (w >> 15u) & 0x3Fu;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->flags |= DEC_FLAG_FP_SIMD;
+    if (opcode == 0u) {
+      d->kind = DEC_FP_MOV;
+      d->subop = FP_MOV_REG;
+      d->width = src_bits;
+      d->vec_subview = src_sub;
+      return true;
+    }
+    if (opcode == 1u || opcode == 2u || opcode == 3u) {
+      d->kind = DEC_FP_UNOP;
+      d->subop = static_cast<uint8_t>(opcode - 1u);  // 0=FABS, 1=FNEG, 2=FSQRT
+      d->width = src_bits;
+      d->vec_subview = src_sub;
+      return true;
+    }
+    if (opcode == 4u || opcode == 5u || opcode == 7u) {
+      const uint32_t dst_ftype = opcode - 4u;  // 0=S, 1=D, 3=H
+      if (dst_ftype == ftype) return false;
+      VecSubview dst_sub = VEC_SUB_NONE;
+      uint8_t dst_bits = 0u;
+      if (!ftype_to_subview(dst_ftype, &dst_sub, &dst_bits)) return false;
+      d->kind = DEC_FP_CVT;
+      d->width = dst_bits;
+      d->aux = src_bits;
+      d->aux2 = static_cast<uint8_t>(src_sub);
+      d->vec_subview = dst_sub;
+      return true;
+    }
+    return false;
+  }
+
+  // FP Immediate: FMOV (imm)
+  if ((w & 0xFF201FE0u) == 0x1E201000u) {
+    VecSubview sub = VEC_SUB_NONE;
+    uint8_t bits = 0u;
+    if (!ftype_to_subview((w >> 22u) & 3u, &sub, &bits)) return false;
+    const uint32_t imm8 = (w >> 13u) & 0xFFu;
+    d->kind = DEC_FP_MOV;
+    d->subop = FP_MOV_IMM;
+    d->width = bits;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->aux = static_cast<uint8_t>(imm8);
+    d->imm_u = expand_fp_imm8(imm8, sub);
+    d->vec_subview = sub;
+    d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
+  }
+
+  // FP Compare: FCMP / FCMPE (reg or #0.0)
+  if ((w & 0xFF20FC07u) == 0x1E202000u) {
+    VecSubview sub = VEC_SUB_NONE;
+    uint8_t bits = 0u;
+    if (!ftype_to_subview((w >> 22u) & 3u, &sub, &bits)) return false;
+    const uint32_t rm = (w >> 16u) & 31u;
+    const uint32_t opc = (w >> 3u) & 3u;  // bit0=imm0, bit1=signaling(E)
+    if ((opc & 1u) != 0u && rm != 0u) return false;
+    d->kind = DEC_FP_CMP;
+    d->width = bits;
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>(rm);
+    d->subop = static_cast<uint8_t>(opc);
+    d->vec_subview = sub;
+    d->flags |= static_cast<uint8_t>(DEC_FLAG_SETS_FLAGS | DEC_FLAG_FP_SIMD);
+    return true;
+  }
+
+  // FP <-> Integer conversion & FMOV (GP <-> FP)
+  if ((w & 0x7F20FC00u) == 0x1E200000u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t ftype = (w >> 22u) & 3u;
+    const uint32_t rmode = (w >> 19u) & 3u;
+    const uint32_t opcode = (w >> 16u) & 7u;
+    VecSubview sub = VEC_SUB_NONE;
+    uint8_t fp_bits = 0u;
+    if (!ftype_to_subview(ftype, &sub, &fp_bits)) return false;
+    const uint8_t gp_bits = sf ? 64u : 32u;
+
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->vec_subview = sub;
+    d->flags |= DEC_FLAG_FP_SIMD;
+
+    if (rmode == 0u && (opcode == 2u || opcode == 3u)) {
+      // SCVTF / UCVTF (GP -> FP)
+      d->kind = DEC_FP_CVT_INT;
+      d->subop = (opcode == 2u) ? FP_SCVTF : FP_UCVTF;
+      d->width = fp_bits;
+      d->aux = gp_bits;
+      if (opcode == 2u) d->flags |= DEC_FLAG_SIGNED;
+      return true;
+    }
+    if (rmode == 3u && (opcode == 0u || opcode == 1u)) {
+      // FCVTZS / FCVTZU (FP -> GP)
+      d->kind = DEC_FP_CVT_INT;
+      d->subop = (opcode == 0u) ? FP_FCVTZS : FP_FCVTZU;
+      d->width = gp_bits;
+      d->aux = fp_bits;
+      if (opcode == 0u) d->flags |= DEC_FLAG_SIGNED;
+      return true;
+    }
+    if (rmode == 0u && (opcode == 6u || opcode == 7u)) {
+      // FMOV (GP <-> FP): width must match for S(32) and D(64); H(16) allows W or X
+      if (ftype == 0u && sf != 0u) return false;
+      if (ftype == 1u && sf != 1u) return false;
+      d->kind = DEC_FP_MOV;
+      d->subop = (opcode == 6u) ? FP_MOV_TO_GP : FP_MOV_FROM_GP;
+      d->width = (opcode == 6u) ? gp_bits : fp_bits;
+      d->aux = (opcode == 6u) ? fp_bits : gp_bits;
+      return true;
+    }
+    return false;
+  }
+
+  // ---------------------------------------------------------------------------
+  // SIMD Basic (Typed Vector with Arrangement)
+  // ---------------------------------------------------------------------------
+
+  // SIMD Integer ADD / SUB (vector)
+  if ((w & 0x9F20FC00u) == 0x0E208400u) {
+    const uint32_t Q = (w >> 30u) & 1u;
+    const uint32_t U = (w >> 29u) & 1u;
+    const uint32_t size = (w >> 22u) & 3u;
+    VecArrangement arr = ARR_NONE;
+    if (!int_vec_arrangement(Q, size, &arr)) return false;
+    d->kind = DEC_SIMD_BINOP;
+    d->subop = U ? SIMD_SUB : SIMD_ADD;
+    d->width = Q ? 128u : 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->vec_subview = Q ? VEC_SUB_Q : VEC_SUB_D;
+    d->vec_arrangement = arr;
+    d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
+  }
+
+  // SIMD Bitwise AND / ORR / EOR (vector, 8B / 16B)
+  if ((w & 0x9F20FC00u) == 0x0E201C00u) {
+    const uint32_t Q = (w >> 30u) & 1u;
+    const uint32_t U = (w >> 29u) & 1u;
+    const uint32_t size = (w >> 22u) & 3u;
+    DecSimdBinOp sop = SIMD_AND;
+    if (U == 0u && size == 0u) {
+      sop = SIMD_AND;
+    } else if (U == 0u && size == 2u) {
+      sop = SIMD_ORR;
+    } else if (U == 1u && size == 0u) {
+      sop = SIMD_EOR;
+    } else {
+      return false;
+    }
+    d->kind = DEC_SIMD_BINOP;
+    d->subop = sop;
+    d->width = Q ? 128u : 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->vec_subview = Q ? VEC_SUB_Q : VEC_SUB_D;
+    d->vec_arrangement = Q ? ARR_16B : ARR_8B;
+    d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
+  }
+
+  // SIMD FP FADD / FMUL (vector)
+  if ((w & 0xBFA0FC00u) == 0x0E20D400u || (w & 0xBFA0FC00u) == 0x2E20DC00u) {
+    const uint32_t Q = (w >> 30u) & 1u;
+    const uint32_t sz = (w >> 22u) & 1u;
+    if (Q == 0u && sz == 1u) return false;
+    const bool is_fmul = ((w >> 29u) & 1u) != 0u;
+    d->kind = DEC_SIMD_BINOP;
+    d->subop = is_fmul ? SIMD_FMUL : SIMD_FADD;
+    d->width = Q ? 128u : 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->vec_subview = Q ? VEC_SUB_Q : VEC_SUB_D;
+    d->vec_arrangement = sz ? ARR_2D : (Q ? ARR_4S : ARR_2S);
+    d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
+  }
+
+  // SIMD DUP (general register or vector element)
+  if ((w & 0xBFE0FC00u) == 0x0E000C00u || (w & 0xBFE0FC00u) == 0x0E000400u) {
+    const bool is_gen = ((w >> 11u) & 1u) != 0u;
+    const uint32_t Q = (w >> 30u) & 1u;
+    const uint32_t imm5 = (w >> 16u) & 0x1Fu;
+    uint32_t size = 0u;
+    uint32_t lane = 0u;
+    if ((imm5 & 1u) != 0u) {
+      size = 0u;
+      lane = imm5 >> 1u;
+    } else if ((imm5 & 2u) != 0u) {
+      size = 1u;
+      lane = imm5 >> 2u;
+    } else if ((imm5 & 4u) != 0u) {
+      size = 2u;
+      lane = imm5 >> 3u;
+    } else if ((imm5 & 8u) != 0u) {
+      size = 3u;
+      lane = imm5 >> 4u;
+    } else {
+      return false;
+    }
+    if (is_gen && lane != 0u) return false;  // DUP (general) requires upper bits of imm5 == 0
+    VecArrangement arr = ARR_NONE;
+    if (!int_vec_arrangement(Q, size, &arr)) return false;
+    d->kind = DEC_SIMD_DUP;
+    d->subop = is_gen ? SIMD_DUP_GEN : SIMD_DUP_ELEM;
+    d->width = Q ? 128u : 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->aux = static_cast<uint8_t>(lane);
+    d->vec_subview = Q ? VEC_SUB_Q : VEC_SUB_D;
+    d->vec_arrangement = arr;
+    d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
+  }
+
+  // SIMD MOVI (modified immediate)
+  if ((w & 0x9FF80C00u) == 0x0F000400u) {
+    const uint32_t Q = (w >> 30u) & 1u;
+    const uint32_t op = (w >> 29u) & 1u;
+    const uint32_t cmode = (w >> 12u) & 0xFu;
+    const uint32_t imm8 = (((w >> 16u) & 7u) << 5u) | ((w >> 5u) & 0x1Fu);
+
+    VecArrangement arr = ARR_NONE;
+    uint64_t val = 0ULL;
+    if (op == 0u && (cmode & 0x9u) == 0x0u) {
+      // 32-bit shifted immediate (cmode = 0, 2, 4, 6)
+      const uint32_t sh = (cmode >> 1u) * 8u;
+      arr = Q ? ARR_4S : ARR_2S;
+      val = static_cast<uint64_t>(imm8) << sh;
+    } else if (op == 0u && (cmode == 8u || cmode == 10u)) {
+      // 16-bit shifted immediate
+      const uint32_t sh = (cmode == 10u) ? 8u : 0u;
+      arr = Q ? ARR_8H : ARR_4H;
+      val = static_cast<uint64_t>(imm8) << sh;
+    } else if (op == 0u && (cmode == 12u || cmode == 13u)) {
+      // 32-bit shifting ones (MSL #8 or #16)
+      arr = Q ? ARR_4S : ARR_2S;
+      val = (cmode == 12u) ? ((static_cast<uint64_t>(imm8) << 8u) | 0xFFULL)
+                           : ((static_cast<uint64_t>(imm8) << 16u) | 0xFFFFULL);
+    } else if (op == 0u && cmode == 14u) {
+      // 8-bit immediate
+      arr = Q ? ARR_16B : ARR_8B;
+      val = static_cast<uint64_t>(imm8);
+    } else if (op == 1u && cmode == 14u) {
+      // 64-bit replicated-byte immediate
+      arr = Q ? ARR_2D : ARR_1D;
+      val = expand_movi_64_imm8(imm8);
+    } else {
+      return false;
+    }
+
+    d->kind = DEC_SIMD_MOVI;
+    d->subop = static_cast<uint8_t>(cmode);
+    d->width = Q ? 128u : 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->aux = static_cast<uint8_t>(imm8);
+    d->imm_u = val;
+    d->vec_subview = Q ? VEC_SUB_Q : VEC_SUB_D;
+    d->vec_arrangement = arr;
+    d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
+  }
+
+  return false;
+}
+
+}  // namespace hex::decompiler::ir
