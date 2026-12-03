@@ -1,4 +1,5 @@
 #include "decompiler/ir/ir_c_backend.hpp"
+#include "decompiler/ir/ir_ctype_bridge.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -74,6 +75,74 @@ static inline CType ctype_from_ir_inst(const IrInst& ins) {
   return CType::u(bits);
 }
 
+static inline const SsaCallSite* find_call_site(const SsaCallAbiTable* call_abi, uint32_t inst_idx) {
+  if (!call_abi || !call_abi->sites || call_abi->count == 0u) return nullptr;
+  uint32_t lo = 0u;
+  uint32_t hi = call_abi->count;
+  while (lo < hi) {
+    const uint32_t mid = lo + (hi - lo) / 2u;
+    const uint32_t cid = call_abi->sites[mid].call_inst_id;
+    if (cid == inst_idx) return &call_abi->sites[mid];
+    if (cid < inst_idx) lo = mid + 1u;
+    else hi = mid;
+  }
+  return nullptr;
+}
+
+static inline CType ctype_from_call_abi_ret(const IrInst& ins, const SsaCallSite& site) {
+  if (!site.has_proto) return CType::unknown();
+  using Kind = hex::decomp::ir::CallReturnKind;
+  switch (site.abi.ret.kind) {
+    case Kind::VOID:
+    case Kind::SRET_X8:
+      return CType::void_t();
+    case Kind::FP_SCALAR:
+    case Kind::HFA_HVA:
+      return CType::f(site.abi.ret.bits == 32u ? 32u : 64u);
+    case Kind::GPR1: {
+      const uint32_t b = site.abi.ret.bits;
+      const uint8_t bits = (b == 8u || b == 16u || b == 32u || b == 64u)
+                               ? static_cast<uint8_t>(b)
+                               : 64u;
+      return (ins.is_signed_hint != 0u) ? CType::i(bits) : CType::u(bits);
+    }
+    default:
+      return CType::unknown();
+  }
+}
+
+static inline CType resolve_inst_ctype(CAstBuilder& builder,
+                                       const IrInst* insts,
+                                       uint32_t inst_count,
+                                       uint32_t idx,
+                                       const IrTypeMap* types,
+                                       const SsaCallAbiTable* call_abi,
+                                       bool allow_void_ret = false) {
+  if (idx == kNoVal || idx >= inst_count) {
+    return CType::u(64u);
+  }
+  if (types != nullptr) {
+    const IrType it = types->type_of(idx);
+    if (!it.is_unknown()) {
+      const CType ct = ctype_from_ir_type(builder, it);
+      if (ct.is_known()) {
+        return ct;
+      }
+    }
+  }
+  if (call_abi != nullptr &&
+      (insts[idx].op == OP_CALL || insts[idx].op == OP_ICALL || insts[idx].op == OP_TAILCALL)) {
+    const SsaCallSite* site = find_call_site(call_abi, idx);
+    if (site && site->has_proto) {
+      const CType rty = ctype_from_call_abi_ret(insts[idx], *site);
+      if (rty.is_known() && (allow_void_ret || rty.kind != CTYPE_VOID)) {
+        return rty;
+      }
+    }
+  }
+  return ctype_from_ir_inst(insts[idx]);
+}
+
 static inline CType ctype_for_mem_bytes(uint8_t bytes, bool is_signed, bool is_fp) {
   if (is_fp) {
     return CType::f(bytes <= 4u ? 32u : 64u);
@@ -137,6 +206,10 @@ struct LoweringCtx {
   const LoweredCallInfo* lowered_calls = nullptr;
   uint32_t lowered_call_count = 0u;
   const uint8_t* materialized = nullptr;
+  const IrTypeMap* types = nullptr;
+  const SsaCallAbiTable* call_abi = nullptr;
+  uint32_t* partial_call_count = nullptr;
+  uint32_t* guessed_call_count = nullptr;
   bool objc_c_syntax = false;
 
   const LoweredCallInfo* find_lowered_call(uint32_t inst_idx) const {
@@ -151,8 +224,7 @@ struct LoweringCtx {
     if (idx == kNoVal || idx >= inst_count) {
       return builder->make_const_int(0ULL, CType::u(64u), false, false, addr, blk);
     }
-    const IrInst& ins = insts[idx];
-    const CType ty = ctype_from_ir_inst(ins);
+    const CType ty = resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, false);
     if (name_table) {
       const IrVarNameEntry* ve = name_table->find_var_by_inst(idx);
       if (ve && ve->final_name_len > 0u) {
@@ -278,7 +350,7 @@ struct LoweringCtx {
 
   CExpr* build_call_expr(uint32_t idx, uint32_t depth) const {
     const IrInst& ins = insts[idx];
-    const CType ret_ty = ctype_from_ir_inst(ins);
+    const CType ret_ty = resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, true);
     const LoweredCallInfo* lc = find_lowered_call(idx);
     if (lc && lc->selector_resolved != 0u &&
         (lc->kind == CALL_KIND_OBJC_MSG_SEND ||
@@ -309,21 +381,44 @@ struct LoweringCtx {
     }
 
     // Collect arguments for normal / indirect calls.
-    CExpr* arg_buf[16];
+    CExpr* arg_buf[hex::abi::kMaxClassifierArgs];
     uint32_t argc = 0u;
-    const uint32_t inline_srcs[3] = {ins.src0, ins.src1, ins.src2};
-    const uint32_t start_src = (ins.op == OP_ICALL) ? 1u : 0u;
-    for (uint32_t s = start_src; s < 3u && argc < 16u; ++s) {
-      if (inline_srcs[s] != kNoVal && inline_srcs[s] < inst_count) {
-        arg_buf[argc++] = build_val_expr(inline_srcs[s], depth + 1u);
+    const SsaCallSite* site = find_call_site(call_abi, idx);
+    if (site && site->has_proto) {
+      bool saw_partial = false;
+      const uint32_t max_args = (site->arg_count < hex::abi::kMaxClassifierArgs)
+                                    ? site->arg_count
+                                    : hex::abi::kMaxClassifierArgs;
+      for (uint32_t a = 0u; a < max_args; ++a) {
+        const uint32_t val_id = site->arg_value_ids[a];
+        if (val_id == kNoVal || val_id >= inst_count) {
+          arg_buf[argc++] = builder->make_var(hex::StringView("?", 1u), CType::unknown(), ins.pc, ins.block);
+          saw_partial = true;
+        } else {
+          arg_buf[argc++] = build_val_expr(val_id, depth + 1u);
+        }
       }
-    }
-    if (phi_args && ins.phi_cnt > 0u) {
-      for (uint32_t k = 0u; k < ins.phi_cnt && argc < 16u; ++k) {
-        const uint32_t p = ins.phi_off + k;
-        if (p >= phi_arg_count) break;
-        if (phi_args[p].val != kNoVal && phi_args[p].val < inst_count) {
-          arg_buf[argc++] = build_val_expr(phi_args[p].val, depth + 1u);
+      if (saw_partial && partial_call_count) {
+        ++(*partial_call_count);
+      }
+    } else {
+      if (site && !site->has_proto && guessed_call_count) {
+        ++(*guessed_call_count);
+      }
+      const uint32_t inline_srcs[3] = {ins.src0, ins.src1, ins.src2};
+      const uint32_t start_src = (ins.op == OP_ICALL) ? 1u : 0u;
+      for (uint32_t s = start_src; s < 3u && argc < hex::abi::kMaxClassifierArgs; ++s) {
+        if (inline_srcs[s] != kNoVal && inline_srcs[s] < inst_count) {
+          arg_buf[argc++] = build_val_expr(inline_srcs[s], depth + 1u);
+        }
+      }
+      if (phi_args && ins.phi_cnt > 0u) {
+        for (uint32_t k = 0u; k < ins.phi_cnt && argc < hex::abi::kMaxClassifierArgs; ++k) {
+          const uint32_t p = ins.phi_off + k;
+          if (p >= phi_arg_count) break;
+          if (phi_args[p].val != kNoVal && phi_args[p].val < inst_count) {
+            arg_buf[argc++] = build_val_expr(phi_args[p].val, depth + 1u);
+          }
         }
       }
     }
@@ -353,7 +448,7 @@ struct LoweringCtx {
     }
 
     const IrInst& ins = insts[idx];
-    const CType ty = ctype_from_ir_inst(ins);
+    const CType ty = resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, false);
     const uint64_t pc = ins.pc;
     const uint32_t blk = ins.block;
 
@@ -659,13 +754,28 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   for (uint32_t i = 0u; i < inst_count; ++i) {
     const IrInst& ins = input.insts[i];
     if (ins.dead != 0u || ins.op == OP_NOP) continue;
-    bump_use(ins.src0);
-    bump_use(ins.src1);
-    bump_use(ins.src2);
-    if (input.phi_args && ins.phi_cnt > 0u) {
-      for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
-        const uint32_t p = ins.phi_off + k;
-        if (p < input.phi_arg_count) bump_use(input.phi_args[p].val);
+    const SsaCallSite* call_site =
+        (input.call_abi != nullptr &&
+         (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL))
+            ? find_call_site(input.call_abi, i)
+            : nullptr;
+    if (call_site && call_site->has_proto) {
+      if (ins.op == OP_ICALL) bump_use(ins.src0);
+      const uint32_t max_args = (call_site->arg_count < hex::abi::kMaxClassifierArgs)
+                                    ? call_site->arg_count
+                                    : hex::abi::kMaxClassifierArgs;
+      for (uint32_t a = 0u; a < max_args; ++a) {
+        bump_use(call_site->arg_value_ids[a]);
+      }
+    } else {
+      bump_use(ins.src0);
+      bump_use(ins.src1);
+      bump_use(ins.src2);
+      if (input.phi_args && ins.phi_cnt > 0u) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          const uint32_t p = ins.phi_off + k;
+          if (p < input.phi_arg_count) bump_use(input.phi_args[p].val);
+        }
       }
     }
     if (magic_divs[i].matched != 0u && magic_divs[i].is_modulo != 0u) {
@@ -723,6 +833,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   lctx.lowered_calls = lowered_calls;
   lctx.lowered_call_count = lowered_count;
   lctx.materialized = materialized;
+  lctx.types = input.types;
+  lctx.call_abi = input.call_abi;
+  lctx.partial_call_count = &res.partial_call_count;
+  lctx.guessed_call_count = &res.guessed_call_count;
   lctx.objc_c_syntax = config.objc_c_syntax || (input.user_ctx && input.user_ctx->objc_c_syntax);
 
   StructurerBlock* sblocks = hex::arena_alloc_zeroed<StructurerBlock>(arena, input.block_count);
@@ -875,7 +989,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   for (uint32_t i = 0u; i < name_table.var_count; ++i) {
     const IrVarNameEntry& ve = name_table.vars[i];
     const uint32_t idx = ve.inst_idx;
-    const CType ty = (idx < inst_count) ? ctype_from_ir_inst(input.insts[idx]) : CType::u(64u);
+    const CType ty = resolve_inst_ctype(builder, input.insts, inst_count, idx, input.types, input.call_abi, false);
     const uint64_t pc = (idx < inst_count) ? input.insts[idx].pc : 0ULL;
     const uint32_t blk = (idx < inst_count) ? input.insts[idx].block : kNoVal;
     const hex::StringView nm(ve.final_name, ve.final_name_len);
@@ -909,6 +1023,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
     res.arena_oom = true;
     res.arena_bytes_used = arena.used() - arena_start;
     return res;
+  }
+
+  if (input.types != nullptr) {
+    for (uint32_t i = 0u; i < inst_count; ++i) {
+      if (input.insts[i].dead == 0u && !input.types->type_of(i).is_unknown()) {
+        ++res.typed_value_count;
+      }
+    }
   }
 
   res.func_ast = func_ast;

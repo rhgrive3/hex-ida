@@ -422,6 +422,15 @@ const STRINGS = {
     'pseudo.preludeHint': 'typedef・#pragma・#define・extern などの定義です。コピーやエクスポートには常に含まれます。',
     'pseudo.preludeFoldClassic': '// 型の定義など {n} 行をたたんでいます（押すと表示。コピーには含まれます）',
     'pseudo.preludeExpandedClassic': '// 型の定義など {n} 行を表示中（押すとたたみます）',
+
+    /* ── L5: 根拠・概要・件数表示 ── */
+    'l5.counts.fileSize': 'ファイルサイズ',
+    'l5.counts.sliceSize': '選択中スライスのサイズ',
+    'l5.counts.executableSize': '実行可能領域の合計サイズ',
+    'l5.counts.discoveredFunctions': '関数（自動検出）',
+    'l5.counts.symbolTableFunctions': 'シンボル表の関数・名前',
+    'l5.counts.callGraphFunctions': '呼び出しグラフの関数ノード',
+    'l5.counts.inProgressSuffix': '（解析途中の値）',
   },
 
   en: {
@@ -808,6 +817,14 @@ const STRINGS = {
     'pseudo.preludeHint': 'Includes typedef, #pragma, #define, and extern definitions. Always included in Copy and Export.',
     'pseudo.preludeFoldClassic': '// {n} preamble definition lines folded (tap to show; always included in Copy)',
     'pseudo.preludeExpandedClassic': '// Showing {n} preamble definition lines (tap to fold)',
+
+    'l5.counts.fileSize': 'File size',
+    'l5.counts.sliceSize': 'Selected slice size',
+    'l5.counts.executableSize': 'Executable regions total size',
+    'l5.counts.discoveredFunctions': 'Functions (auto-detected)',
+    'l5.counts.symbolTableFunctions': 'Symbol table entries',
+    'l5.counts.callGraphFunctions': 'Call-graph function nodes',
+    'l5.counts.inProgressSuffix': ' (in progress)',
   },
 };
 

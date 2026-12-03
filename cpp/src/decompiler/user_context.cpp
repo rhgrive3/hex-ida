@@ -8,6 +8,8 @@ namespace {
 // Zero-initialized static BSS storage (no dynamic constructor, freestanding safe).
 UserDecompileContext g_user_ctx;
 
+static const uint32_t kArenaInitialCap = 8u;
+
 inline uint32_t cstr_len(const char* s) {
   if (s == nullptr) return 0u;
   uint32_t n = 0u;
@@ -175,6 +177,55 @@ inline bool slice_equals(
   return true;
 }
 
+template <typename T>
+inline HexStatus ensure_table_capacity(
+    hex::Arena* arena,
+    T*& ptr,
+    uint32_t count,
+    uint32_t& cap,
+    T* static_buf,
+    uint32_t static_cap) {
+  if (arena == nullptr) {
+    if (ptr == nullptr) {
+      ptr = static_buf;
+      cap = static_cap;
+    }
+    if (count >= cap) {
+      return HEX_ERR_RESOURCE_LIMIT;
+    }
+    return HEX_OK;
+  }
+
+  if (count < cap && ptr != nullptr) {
+    return HEX_OK;
+  }
+
+  uint32_t new_cap = kArenaInitialCap;
+  if (cap != 0u) {
+    if (cap > (UINT32_MAX / 2u)) {
+      return HEX_ERR_OOM;
+    }
+    new_cap = cap * 2u;
+  }
+  if (new_cap <= count) {
+    if (count == UINT32_MAX) {
+      return HEX_ERR_OOM;
+    }
+    new_cap = count + 1u;
+  }
+
+  T* new_ptr = arena->alloc<T>(static_cast<size_t>(new_cap));
+  if (new_ptr == nullptr) {
+    return HEX_ERR_OOM;
+  }
+  for (uint32_t i = 0u; i < count; ++i) {
+    new_ptr[i] = ptr[i];
+  }
+  ptr = new_ptr;
+  cap = new_cap;
+  return HEX_OK;
+}
+
 }  // namespace
 
 void UserDecompileContext::reset() {
@@ -195,6 +246,38 @@ void UserDecompileContext::reset() {
   struct_field_count = 0u;
   var_struct_count = 0u;
   comment_count = 0u;
+
+  if (arena_ == nullptr) {
+    names = static_names_;
+    name_cap = HEX_USER_CTX_MAX_NAMES;
+    var_renames = static_var_renames_;
+    var_rename_cap = HEX_USER_CTX_MAX_VAR_RENAMES;
+    var_types = static_var_types_;
+    var_type_cap = HEX_USER_CTX_MAX_VAR_TYPES;
+    struct_fields = static_struct_fields_;
+    struct_field_cap = HEX_USER_CTX_MAX_STRUCT_FIELDS;
+    var_structs = static_var_structs_;
+    var_struct_cap = HEX_USER_CTX_MAX_VAR_STRUCTS;
+    comments = static_comments_;
+    comment_cap = HEX_USER_CTX_MAX_COMMENTS;
+  }
+}
+
+void UserDecompileContext::init_with_arena(hex::Arena* arena) {
+  arena_ = arena;
+  names = nullptr;
+  name_cap = 0u;
+  var_renames = nullptr;
+  var_rename_cap = 0u;
+  var_types = nullptr;
+  var_type_cap = 0u;
+  struct_fields = nullptr;
+  struct_field_cap = 0u;
+  var_structs = nullptr;
+  var_struct_cap = 0u;
+  comments = nullptr;
+  comment_cap = 0u;
+  reset();
 }
 
 HexStatus UserDecompileContext::set_flags(
@@ -253,8 +336,10 @@ HexStatus UserDecompileContext::add_name(
     }
   }
 
-  if (name_count >= HEX_USER_CTX_MAX_NAMES) {
-    return HEX_ERR_RESOURCE_LIMIT;
+  const HexStatus cap_st = ensure_table_capacity(
+      arena_, names, name_count, name_cap, static_names_, HEX_USER_CTX_MAX_NAMES);
+  if (cap_st != HEX_OK) {
+    return cap_st;
   }
 
   CallNameEntry& dst = names[name_count++];
@@ -287,8 +372,15 @@ HexStatus UserDecompileContext::add_var_rename(
     }
   }
 
-  if (var_rename_count >= HEX_USER_CTX_MAX_VAR_RENAMES) {
-    return HEX_ERR_RESOURCE_LIMIT;
+  const HexStatus cap_st = ensure_table_capacity(
+      arena_,
+      var_renames,
+      var_rename_count,
+      var_rename_cap,
+      static_var_renames_,
+      HEX_USER_CTX_MAX_VAR_RENAMES);
+  if (cap_st != HEX_OK) {
+    return cap_st;
   }
 
   VarRenameEntry& dst = var_renames[var_rename_count++];
@@ -321,8 +413,15 @@ HexStatus UserDecompileContext::add_var_type(
     }
   }
 
-  if (var_type_count >= HEX_USER_CTX_MAX_VAR_TYPES) {
-    return HEX_ERR_RESOURCE_LIMIT;
+  const HexStatus cap_st = ensure_table_capacity(
+      arena_,
+      var_types,
+      var_type_count,
+      var_type_cap,
+      static_var_types_,
+      HEX_USER_CTX_MAX_VAR_TYPES);
+  if (cap_st != HEX_OK) {
+    return cap_st;
   }
 
   VarTypeEntry& dst = var_types[var_type_count++];
@@ -379,8 +478,15 @@ HexStatus UserDecompileContext::add_struct_field(
     }
   }
 
-  if (struct_field_count >= HEX_USER_CTX_MAX_STRUCT_FIELDS) {
-    return HEX_ERR_RESOURCE_LIMIT;
+  const HexStatus cap_st = ensure_table_capacity(
+      arena_,
+      struct_fields,
+      struct_field_count,
+      struct_field_cap,
+      static_struct_fields_,
+      HEX_USER_CTX_MAX_STRUCT_FIELDS);
+  if (cap_st != HEX_OK) {
+    return cap_st;
   }
 
   StructFieldEntry& dst = struct_fields[struct_field_count++];
@@ -420,8 +526,15 @@ HexStatus UserDecompileContext::bind_var_struct(
     }
   }
 
-  if (var_struct_count >= HEX_USER_CTX_MAX_VAR_STRUCTS) {
-    return HEX_ERR_RESOURCE_LIMIT;
+  const HexStatus cap_st = ensure_table_capacity(
+      arena_,
+      var_structs,
+      var_struct_count,
+      var_struct_cap,
+      static_var_structs_,
+      HEX_USER_CTX_MAX_VAR_STRUCTS);
+  if (cap_st != HEX_OK) {
+    return cap_st;
   }
 
   VarStructBinding& dst = var_structs[var_struct_count++];
@@ -444,8 +557,15 @@ HexStatus UserDecompileContext::add_comment(
     }
   }
 
-  if (comment_count >= HEX_USER_CTX_MAX_COMMENTS) {
-    return HEX_ERR_RESOURCE_LIMIT;
+  const HexStatus cap_st = ensure_table_capacity(
+      arena_,
+      comments,
+      comment_count,
+      comment_cap,
+      static_comments_,
+      HEX_USER_CTX_MAX_COMMENTS);
+  if (cap_st != HEX_OK) {
+    return cap_st;
   }
 
   CommentEntry& dst = comments[comment_count++];
@@ -455,6 +575,7 @@ HexStatus UserDecompileContext::add_comment(
 }
 
 const char* UserDecompileContext::lookup_name(uint64_t addr) const {
+  if (names == nullptr) return nullptr;
   for (uint32_t i = 0u; i < name_count; ++i) {
     if (names[i].addr == addr) {
       return names[i].name;
@@ -470,7 +591,7 @@ const char* UserDecompileContext::lookup_var_rename(const char* orig_name) const
 
 const char* UserDecompileContext::lookup_var_rename(
     const char* orig_name, uint32_t orig_len) const {
-  if (orig_name == nullptr || orig_len == 0u) return nullptr;
+  if (orig_name == nullptr || orig_len == 0u || var_renames == nullptr) return nullptr;
   for (uint32_t i = 0u; i < var_rename_count; ++i) {
     if (slice_equals(
             var_renames[i].orig_name, var_renames[i].orig_len, orig_name, orig_len)) {
@@ -487,7 +608,7 @@ const char* UserDecompileContext::lookup_var_type(const char* var_name) const {
 
 const char* UserDecompileContext::lookup_var_type(
     const char* var_name, uint32_t var_len) const {
-  if (var_name == nullptr || var_len == 0u) return nullptr;
+  if (var_name == nullptr || var_len == 0u || var_types == nullptr) return nullptr;
   for (uint32_t i = 0u; i < var_type_count; ++i) {
     if (slice_equals(
             var_types[i].var_name, var_types[i].var_len, var_name, var_len)) {
@@ -504,7 +625,7 @@ const char* UserDecompileContext::lookup_var_struct(const char* var_name) const 
 
 const char* UserDecompileContext::lookup_var_struct(
     const char* var_name, uint32_t var_len) const {
-  if (var_name == nullptr || var_len == 0u) return nullptr;
+  if (var_name == nullptr || var_len == 0u || var_structs == nullptr) return nullptr;
   for (uint32_t i = 0u; i < var_struct_count; ++i) {
     if (slice_equals(
             var_structs[i].var_name, var_structs[i].var_len, var_name, var_len)) {
@@ -522,7 +643,7 @@ const StructFieldEntry* UserDecompileContext::lookup_struct_field(
 
 const StructFieldEntry* UserDecompileContext::lookup_struct_field(
     const char* var_name, uint32_t var_len, uint32_t offset) const {
-  if (var_name == nullptr || var_len == 0u) return nullptr;
+  if (var_name == nullptr || var_len == 0u || var_structs == nullptr) return nullptr;
   for (uint32_t i = 0u; i < var_struct_count; ++i) {
     if (slice_equals(
             var_structs[i].var_name, var_structs[i].var_len, var_name, var_len)) {
@@ -542,7 +663,7 @@ const StructFieldEntry* UserDecompileContext::lookup_struct_field_by_struct(
 
 const StructFieldEntry* UserDecompileContext::lookup_struct_field_by_struct(
     const char* struct_name, uint32_t struct_len, uint32_t offset) const {
-  if (struct_name == nullptr || struct_len == 0u) return nullptr;
+  if (struct_name == nullptr || struct_len == 0u || struct_fields == nullptr) return nullptr;
   for (uint32_t i = 0u; i < struct_field_count; ++i) {
     if (struct_fields[i].offset == offset &&
         slice_equals(
@@ -557,6 +678,7 @@ const StructFieldEntry* UserDecompileContext::lookup_struct_field_by_struct(
 }
 
 const char* UserDecompileContext::lookup_comment(uint64_t addr) const {
+  if (comments == nullptr) return nullptr;
   for (uint32_t i = 0u; i < comment_count; ++i) {
     if (comments[i].addr == addr) {
       return comments[i].comment;

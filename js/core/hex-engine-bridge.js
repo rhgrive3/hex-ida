@@ -3750,7 +3750,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         setBoundedCacheEntry(helperCache, key, null, MAX_CACHED_HELPERS_PER_BINARY);
         return null;
       }
-      const sigM = hRes.pseudocode.match(/^(void|int|uint64|float|double)\s+(sub_[0-9A-Fa-f]+)\(([^)]*)\)/m);
+      const sigM = hRes.pseudocode.match(/^(void|int|int32_t|uint32_t|int64_t|uint64_t|uint64|float|double)\s+(sub_[0-9A-Fa-f]+)\(([^)]*)\)/m);
       if (!sigM) {
         setBoundedCacheEntry(helperCache, key, null, MAX_CACHED_HELPERS_PER_BINARY);
         return null;

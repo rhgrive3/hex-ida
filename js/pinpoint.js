@@ -944,7 +944,7 @@ export async function pinpoint(opts = {}) {
   }
 
   let fn = null;
-  if (!cancelled() && ((o.ranked && o.ranked.length) || (o.shapes && o.shapes.size) || o.shapesByGoal)) {
+  if (!cancelled() && ((o.ranked && o.ranked.length) || (o.shapes && o.shapes.size) || o.shapesByGoal || Boolean(o.cxxRtti?.classes?.length || o.wasmAnalysis?.cxxRtti?.classes?.length))) {
     fn = await pinpointFunction(Object.assign({}, o, {
       // Offset-only function verification cannot establish a C++ owner.
       field: field.top && field.top.source !== 'cxx' ? {

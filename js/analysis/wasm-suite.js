@@ -33,6 +33,7 @@ import { aggregateClassFields } from './cxx/class-field-aggregator.js';
 import { classifyTinyFunctions } from './tiny-func-classifier.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
+import { discoverCocitationHubClusters } from './cocitation-clusters.js';
 
 export {
   scanArm64RmwFields,
@@ -74,6 +75,7 @@ export {
   HEX_FIELD_COMPLETENESS,
   HEX_FIELD_RES_FLAG,
   verifyFieldAccessBatch,
+  discoverCocitationHubClusters,
 };
 
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
@@ -897,6 +899,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
     semanticNames: null,
     classFields: null,
     tinyFunctions: null,
+    cocitationClusters: null,
     textVa: null,
   };
 
@@ -1259,6 +1262,18 @@ export function runWasmStructuralAnalysis(opts = {}) {
     }
   }
 
+  if (o.program && out.cxxRtti) {
+    try {
+      const cc = discoverCocitationHubClusters({ program: o.program, cxxRtti: out.cxxRtti });
+      if (cc && cc.clusters.length > 0) {
+        out.cocitationClusters = cc;
+      }
+    } catch (err) {
+      out.cocitationClusters = null;
+      if (typeof o.onError === 'function') o.onError('cocitationClusters', err);
+    }
+  }
+
   const hasTreeInputs = Boolean(
     (out.unifiedMetadata && out.unifiedMetadata.classes?.length > 0)
     || (out.cxxRtti && (out.cxxRtti.classes?.length > 0 || out.cxxRtti.byFunction?.size > 0))
@@ -1279,6 +1294,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         callgraph: cgEdges,
         symbols: o.symbols ?? null,
         tinyFunctions: out.tinyFunctions,
+        cocitationClusters: out.cocitationClusters,
       });
       if (tree) {
         out.virtualTree = out.tinyFunctions && !tree.tinyFunctions
@@ -1860,7 +1876,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
       }
     } finally {
-      try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+      try { ex.hex_engine_scratch_reset(); } catch { recordFallback('field_access_verifier:scratch_reset_failed'); }
     }
 
     cursor = chunkEnd;

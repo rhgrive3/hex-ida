@@ -1,0 +1,1041 @@
+// W2b: type propagation over the SSA IR (propagate_ssa_types).
+// Ports the ARM64-expressible scenarios of test_ir_types_native.cpp and adds
+// SSA-specific checks (loads, FP ops, calls, budget, determinism, unknown ops).
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <vector>
+
+#include "../include/hex_abi.hpp"
+#include "../src/analysis/til_engine.hpp"
+#include "../src/decompiler/ir/arm64_decode.hpp"
+#include "../src/decompiler/ir/ir_core.hpp"
+#include "../src/decompiler/ir/ir_ssa.hpp"
+#include "../src/decompiler/ir/ir_ssa_types.hpp"
+#include "../src/decompiler/ir/ir_type_env.hpp"
+#include "../src/decompiler/ir/ir_types.hpp"
+#include "../src/decompiler/user_context.hpp"
+
+namespace {
+
+using hex::Arena;
+using hex::decompiler::UserDecompileContext;
+using hex::decompiler::ir::build_and_optimize_arm64_ssa;
+using hex::decompiler::ir::IrCallSiteMeta;
+using hex::decompiler::ir::IrInst;
+using hex::decompiler::ir::IrOp;
+using hex::decompiler::ir::IrType;
+using hex::decompiler::ir::IrTypeMap;
+using hex::decompiler::ir::IrValueName;
+using hex::decompiler::ir::kNoVal;
+using hex::decompiler::ir::propagate_ssa_types;
+using hex::decompiler::ir::SsaFunction;
+using hex::decompiler::ir::TypeConflict;
+using hex::decompiler::ir::TypeEnv;
+using hex::decompiler::ir::TypeKind;
+using hex::decompiler::ir::TypePropConfig;
+using hex::decompiler::ir::TypePropStats;
+using hex::decompiler::ir::TypeSource;
+namespace sir = hex::decompiler::ir;
+
+constexpr uint64_t kBase = 0x100000ULL;
+uint32_t g_checks = 0u;
+
+// ---------------------------------------------------------------------------
+// ARM64 encoders
+// ---------------------------------------------------------------------------
+uint32_t enc_ret() { return 0xD65F03C0u; }
+uint32_t enc_b(int32_t d) { return 0x14000000u | (static_cast<uint32_t>(d) & 0x03FFFFFFu); }
+uint32_t enc_bl(int32_t d) { return 0x94000000u | (static_cast<uint32_t>(d) & 0x03FFFFFFu); }
+uint32_t enc_blr(uint32_t rn) { return 0xD63F0000u | ((rn & 31u) << 5u); }
+uint32_t enc_cbz_x(uint32_t rt, int32_t d) {
+  return 0xB4000000u | ((static_cast<uint32_t>(d) & 0x7FFFFu) << 5u) | (rt & 31u);
+}
+uint32_t enc_mov_x(uint32_t rd, uint32_t rm) {
+  return 0xAA0003E0u | ((rm & 31u) << 16u) | (rd & 31u);
+}
+uint32_t enc_add_x_imm(uint32_t rd, uint32_t rn, uint32_t imm12) {
+  return 0x91000000u | ((imm12 & 0xFFFu) << 10u) | ((rn & 31u) << 5u) | (rd & 31u);
+}
+uint32_t enc_add_x_reg(uint32_t rd, uint32_t rn, uint32_t rm) {
+  return 0x8B000000u | ((rm & 31u) << 16u) | ((rn & 31u) << 5u) | (rd & 31u);
+}
+uint32_t enc_adrp(uint32_t rd, int32_t page_delta) {
+  const uint32_t u = static_cast<uint32_t>(page_delta) & 0x1FFFFFu;
+  return 0x90000000u | ((u & 3u) << 29u) | (((u >> 2u) & 0x7FFFFu) << 5u) | (rd & 31u);
+}
+uint32_t mem_uoff(uint32_t opc, uint32_t rt, uint32_t rn, uint32_t imm_bytes, uint32_t scale) {
+  return opc | (((imm_bytes / scale) & 0xFFFu) << 10u) | ((rn & 31u) << 5u) | (rt & 31u);
+}
+uint32_t enc_ldr_x(uint32_t rt, uint32_t rn, uint32_t off = 0u) { return mem_uoff(0xF9400000u, rt, rn, off, 8u); }
+uint32_t enc_ldr_w(uint32_t rt, uint32_t rn, uint32_t off = 0u) { return mem_uoff(0xB9400000u, rt, rn, off, 4u); }
+uint32_t enc_ldrb_w(uint32_t rt, uint32_t rn, uint32_t off = 0u) { return mem_uoff(0x39400000u, rt, rn, off, 1u); }
+uint32_t enc_ldrsw_x(uint32_t rt, uint32_t rn, uint32_t off = 0u) { return mem_uoff(0xB9800000u, rt, rn, off, 4u); }
+uint32_t enc_ldrsh_w(uint32_t rt, uint32_t rn, uint32_t off = 0u) { return mem_uoff(0x79C00000u, rt, rn, off, 2u); }
+uint32_t enc_ldr_s(uint32_t rt, uint32_t rn, uint32_t off = 0u) { return mem_uoff(0xBD400000u, rt, rn, off, 4u); }
+uint32_t enc_ldr_q(uint32_t rt, uint32_t rn, uint32_t off = 0u) { return mem_uoff(0x3DC00000u, rt, rn, off, 16u); }
+uint32_t enc_str_x(uint32_t rt, uint32_t rn, uint32_t off = 0u) { return mem_uoff(0xF9000000u, rt, rn, off, 8u); }
+uint32_t enc_str_w(uint32_t rt, uint32_t rn, uint32_t off = 0u) { return mem_uoff(0xB9000000u, rt, rn, off, 4u); }
+uint32_t enc_strb_w(uint32_t rt, uint32_t rn, uint32_t off = 0u) { return mem_uoff(0x39000000u, rt, rn, off, 1u); }
+uint32_t enc_str_s(uint32_t rt, uint32_t rn, uint32_t off = 0u) { return mem_uoff(0xBD000000u, rt, rn, off, 4u); }
+uint32_t enc_str_d(uint32_t rt, uint32_t rn, uint32_t off = 0u) { return mem_uoff(0xFD000000u, rt, rn, off, 8u); }
+uint32_t enc_str_q(uint32_t rt, uint32_t rn, uint32_t off = 0u) { return mem_uoff(0x3D800000u, rt, rn, off, 16u); }
+uint32_t enc_sxtw(uint32_t rd, uint32_t rn) { return 0x93407C00u | ((rn & 31u) << 5u) | (rd & 31u); }
+uint32_t enc_uxth(uint32_t rd, uint32_t rn) { return 0x53003C00u | ((rn & 31u) << 5u) | (rd & 31u); }
+uint32_t enc_asr_w(uint32_t rd, uint32_t rn, uint32_t sh) {
+  return 0x13007C00u | ((sh & 31u) << 16u) | ((rn & 31u) << 5u) | (rd & 31u);
+}
+uint32_t enc_fadd_d(uint32_t rd, uint32_t rn, uint32_t rm) {
+  return 0x1E602800u | ((rm & 31u) << 16u) | ((rn & 31u) << 5u) | (rd & 31u);
+}
+uint32_t enc_scvtf_s_w(uint32_t rd, uint32_t rn) { return 0x1E220000u | ((rn & 31u) << 5u) | (rd & 31u); }
+uint32_t enc_fcvtzs_w_d(uint32_t rd, uint32_t rn) { return 0x1E780000u | ((rn & 31u) << 5u) | (rd & 31u); }
+
+// ---------------------------------------------------------------------------
+// TIL fixture (same blob as test_ir_types_native.cpp): malloc: (uint64_t) -> void*
+// ---------------------------------------------------------------------------
+uint32_t slen(const char* s) { return static_cast<uint32_t>(strlen(s)); }
+
+void write_u16_le(uint8_t* p, uint16_t v) {
+  p[0] = static_cast<uint8_t>(v & 0xFFu);
+  p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+}
+
+void write_u32_le(uint8_t* p, uint32_t v) {
+  p[0] = static_cast<uint8_t>(v & 0xFFu);
+  p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+  p[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+  p[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
+uint64_t fnv1a_64(const char* s, uint32_t n) {
+  uint64_t h = 0xcbf29ce484222325ULL;
+  for (uint32_t i = 0u; i < n; ++i) {
+    h ^= static_cast<uint8_t>(s[i]);
+    h *= 0x100000001b3ULL;
+  }
+  return h;
+}
+
+uint32_t fnv1a_32_til_blob(const uint8_t* data, uint32_t len) {
+  uint32_t h = 0x811c9dc5u;
+  for (uint32_t i = 0u; i < len; ++i) {
+    const uint8_t b = (i >= 0x20u && i <= 0x23u) ? 0u : data[i];
+    h ^= static_cast<uint32_t>(b);
+    h *= 0x01000193u;
+  }
+  return h;
+}
+
+uint32_t build_test_til_blob(uint8_t* buf, uint32_t cap) {
+  memset(buf, 0, cap);
+  const char* sym_name = "malloc";
+  const uint32_t sym_len = slen(sym_name);
+  const char* type_name = "MyStruct";
+  const uint32_t type_len = slen(type_name);
+
+  const uint32_t hash_off = HEX_TIL1_HASH_INDEX_OFFSET;
+  const uint32_t type_off = hash_off + 12u;
+  const uint32_t sig_off = type_off + 12u;
+  const uint32_t str_off = sig_off + 16u;
+  const uint32_t sym_name_off = 0u;
+  const uint32_t type_name_off = sym_len + 1u;
+  const uint32_t total_len = str_off + type_name_off + type_len + 1u;
+  assert(total_len <= cap);
+
+  buf[0] = HEX_TIL1_MAGIC_0;
+  buf[1] = HEX_TIL1_MAGIC_1;
+  buf[2] = HEX_TIL1_MAGIC_2;
+  buf[3] = HEX_TIL1_MAGIC_3;
+  write_u16_le(buf + 4u, HEX_TIL1_VERSION);
+  write_u16_le(buf + 6u, HEX_TIL_FLAG_IS_CORE);
+  write_u32_le(buf + 8u, 1u);
+  write_u32_le(buf + 12u, 0u);
+  write_u32_le(buf + 16u, 1u);
+  write_u32_le(buf + 20u, sig_off);
+  write_u32_le(buf + 24u, str_off);
+  write_u32_le(buf + 28u, 0u);
+
+  const uint64_t h = fnv1a_64(sym_name, sym_len);
+  const uint32_t bucket = static_cast<uint32_t>(h >> 56u);
+  for (uint32_t b = 0u; b <= 256u; ++b) {
+    write_u16_le(buf + HEX_TIL1_BUCKET_DIR_OFFSET + b * 2u, (b <= bucket) ? 0u : 1u);
+  }
+  write_u32_le(buf + hash_off + 0u, static_cast<uint32_t>(h & 0xFFFFFFFFu));
+  write_u32_le(buf + hash_off + 4u, static_cast<uint32_t>(h >> 32u));
+  write_u32_le(buf + hash_off + 8u, sig_off);
+
+  write_u16_le(buf + type_off + 0u, HEX_TYPE_KIND_STRUCT);
+  buf[type_off + 2u] = 128u;
+  buf[type_off + 3u] = 0u;
+  write_u16_le(buf + type_off + 4u, TIL_TYPE_UNKNOWN);
+  write_u16_le(buf + type_off + 6u, 0u);
+  write_u32_le(buf + type_off + 8u, type_name_off);
+
+  const HexTypeId ret_void_ptr = hex_type_make(TIL_TYPE_VOID, 1u, 0u, 0u, HEX_TYPE_KIND_SCALAR, 0u);
+  const HexTypeId param_u64 = hex_type_make(TIL_TYPE_U64, 0u, 0u, 0u, HEX_TYPE_KIND_SCALAR, 0u);
+  write_u32_le(buf + sig_off + 0u, sym_name_off);
+  write_u32_le(buf + sig_off + 4u, ret_void_ptr);
+  buf[sig_off + 8u] = 0x20u;
+  buf[sig_off + 9u] = 1u;
+  buf[sig_off + 10u] = 0xFFu;
+  buf[sig_off + 11u] = 0u;
+  write_u32_le(buf + sig_off + 12u, param_u64);
+
+  memcpy(buf + str_off + sym_name_off, sym_name, sym_len + 1u);
+  memcpy(buf + str_off + type_name_off, type_name, type_len + 1u);
+  write_u32_le(buf + 32u, fnv1a_32_til_blob(buf, total_len));
+  return total_len;
+}
+
+void mount_test_til() {
+  assert(hex_type_arena_init() == HEX_OK);
+  static uint8_t blob[1024];
+  const uint32_t blob_len = build_test_til_blob(blob, sizeof(blob));
+  assert(hex_til_load(blob, blob_len) == HEX_OK);
+}
+
+// ---------------------------------------------------------------------------
+// SSA harness
+// ---------------------------------------------------------------------------
+struct SsaHarness {
+  std::vector<uint8_t> ssa_buf;
+  std::vector<uint8_t> result_buf;
+  std::vector<uint8_t> scratch_buf;
+  Arena ssa_arena;
+  Arena result;
+  Arena scratch;
+  SsaFunction fn;
+
+  SsaHarness() : ssa_buf(8u << 20u), result_buf(1u << 20u), scratch_buf(1u << 20u) {
+    ssa_arena.init_fixed(ssa_buf.data(), ssa_buf.size());
+    result.init_fixed(result_buf.data(), result_buf.size());
+    scratch.init_fixed(scratch_buf.data(), scratch_buf.size());
+  }
+
+  void build(const uint32_t* words, uint32_t count) {
+    assert(build_and_optimize_arm64_ssa(ssa_arena, words, count, kBase, nullptr, &fn) == HEX_OK);
+  }
+
+  bool live(uint32_t i) const { return i < fn.num_insts && fn.insts[i].dead == 0u; }
+
+  uint32_t gp_param(uint32_t reg) const {
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      const IrInst& in = fn.insts[i];
+      if ((in.op == sir::OP_PARAM || in.op == sir::OP_CALLEE_SAVED) && in.block == 0u &&
+          in.reg_class == sir::REG_CLASS_GP && in.imm == reg) {
+        return i;
+      }
+    }
+    assert(false);
+    return kNoVal;
+  }
+
+  uint32_t vec_param(uint32_t v) const {
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      const IrInst& in = fn.insts[i];
+      if ((in.op == sir::OP_PARAM || in.op == sir::OP_CALLEE_SAVED) && in.block == 0u &&
+          in.reg_class == sir::REG_CLASS_VEC && in.imm == v) {
+        return i;
+      }
+    }
+    assert(false);
+    return kNoVal;
+  }
+
+  // n-th (0-based) live instruction with `op`.
+  uint32_t nth(IrOp op, uint32_t n = 0u) const {
+    uint32_t seen = 0u;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (live(i) && fn.insts[i].op == op) {
+        if (seen == n) return i;
+        ++seen;
+      }
+    }
+    assert(false);
+    return kNoVal;
+  }
+
+  uint32_t count_live(IrOp op) const {
+    uint32_t c = 0u;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (live(i) && fn.insts[i].op == op) ++c;
+    }
+    return c;
+  }
+
+  uint32_t phi_for_slot(uint32_t slot) const {
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (live(i) && fn.insts[i].op == sir::OP_PHI && fn.insts[i].slot == slot) return i;
+    }
+    assert(false);
+    return kNoVal;
+  }
+
+  uint32_t ret_val() const {
+    for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+      if (fn.terms[b].op == sir::TERM_RET) return fn.terms[b].val;
+    }
+    assert(false);
+    return kNoVal;
+  }
+};
+
+bool is_kind(const IrTypeMap& m, uint32_t v, TypeKind k, uint16_t bits = 0u) {
+  if (v >= m.value_count) return false;
+  const IrType& t = m.type_of(v);
+  return t.kind == k && (bits == 0u || t.bit_width == bits);
+}
+
+// ---------------------------------------------------------------------------
+// 1. user_context seeds (var types, struct fields, return type, G9 UNKNOWN)
+// ---------------------------------------------------------------------------
+void test_user_context_seed_propagation() {
+  hex_engine_user_ctx_reset();
+  UserDecompileContext& uctx = hex::decompiler::get_user_decompile_context();
+  assert(uctx.add_var_type("a1", 2u, "const char *", 12u) == HEX_OK);
+  assert(uctx.bind_var_struct("player", 6u, "Player", 6u) == HEX_OK);
+  assert(uctx.add_struct_field("Player", 6u, 0x10u, "hp", 2u, "int32_t", 7u, 4u) == HEX_OK);
+  assert(uctx.set_func("get_hp", 6u, "int32_t", 7u) == HEX_OK);
+
+  const uint32_t prog[] = {
+      enc_ldrb_w(3u, 0u),        // w3 = *(uint8*)a1        (a1 = x0, implicit name)
+      enc_strb_w(3u, 2u),        // *(x2) = w3
+      enc_ldr_w(0u, 1u, 0x10u),  // w0 = player->hp
+      enc_ret(),
+  };
+  SsaHarness h;
+  h.build(prog, 4u);
+  const uint32_t x0 = h.gp_param(0u);
+  const uint32_t x1 = h.gp_param(1u);
+  const uint32_t x5 = h.gp_param(5u);
+  const uint32_t hp = h.nth(sir::OP_MEM_LOAD, 1u);
+  assert(h.ret_val() == hp);
+
+  TypeEnv env;
+  env.reset();
+  env.attach_user_context(&uctx);
+  const IrValueName names[] = {{x1, "player", 6u}};
+  TypePropConfig cfg{};
+  cfg.value_names = names;
+  cfg.value_name_count = 1u;
+
+  IrTypeMap map{};
+  TypePropStats stats{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, &stats) == HEX_OK);
+  assert(map.value_count == h.fn.num_insts);
+  assert(stats.converged == 1u && stats.budget_exhausted == 0u);
+  assert(env.get_conflict_count() == 0u);
+
+  // a1 (x0, implicitly named) -> const char * from user_context.
+  assert(is_kind(map, x0, TypeKind::PTR) && map.type_of(x0).is_const == 1u);
+  assert(map.source_of(x0) == TypeSource::USER_CONTEXT);
+
+  // player -> STRUCT_OFFSET("Player", 0); [player + 0x10] -> int32_t (USER_CONTEXT).
+  assert(is_kind(map, x1, TypeKind::STRUCT_OFFSET));
+  assert(strcmp(map.type_of(x1).name, "Player") == 0);
+  assert(is_kind(map, hp, TypeKind::INT_N, 32u));
+  assert(map.source_of(hp) == TypeSource::USER_CONTEXT);
+  const uint32_t hp_addr = h.fn.insts[hp].src0;
+  assert(is_kind(map, hp_addr, TypeKind::STRUCT_OFFSET));
+  assert(map.type_of(hp_addr).struct_offset == 0x10);
+  assert(strcmp(map.type_of(hp_addr).name, "Player") == 0);
+
+  // G9: constants and unused params stay UNKNOWN.
+  const uint32_t c16 = h.fn.insts[hp_addr].src1;
+  assert(h.fn.insts[c16].op == sir::OP_CONST);
+  assert(map.type_of(c16).is_unknown() && map.source_of(c16) == TypeSource::NONE);
+  assert(map.type_of(x5).is_unknown() && map.source_of(x5) == TypeSource::NONE);
+  ++g_checks;
+  hex_engine_user_ctx_reset();
+}
+
+// ---------------------------------------------------------------------------
+// 1b. FP return type is not forced onto x0 (TERM_RET carries x0 only)
+// ---------------------------------------------------------------------------
+void test_fp_return_type_not_applied_to_x0() {
+  hex_engine_user_ctx_reset();
+  UserDecompileContext& uctx = hex::decompiler::get_user_decompile_context();
+  assert(uctx.set_func("get_d", 5u, "double", 6u) == HEX_OK);
+  const uint32_t prog[] = {enc_ldr_w(0u, 1u), enc_ret()};
+  SsaHarness h;
+  h.build(prog, 2u);
+  TypeEnv env;
+  env.reset();
+  env.attach_user_context(&uctx);
+  IrTypeMap map{};
+  TypePropStats stats{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, nullptr, &stats) == HEX_OK);
+  assert(is_kind(map, h.ret_val(), TypeKind::UINT_N, 32u));
+  assert(env.get_conflict_count() == 0u);
+  ++g_checks;
+  hex_engine_user_ctx_reset();
+}
+
+// ---------------------------------------------------------------------------
+// 2. TIL prototype via call_sites meta (args + result)
+// ---------------------------------------------------------------------------
+void test_til_call_from_call_site_meta() {
+  mount_test_til();
+  const uint32_t prog[] = {
+      enc_bl(16),             // x0 = malloc(x0)
+      enc_str_x(0u, 19u),     // *(x19) = x0
+      enc_ret(),
+  };
+  SsaHarness h;
+  h.build(prog, 3u);
+  const uint32_t call = h.nth(sir::OP_CALL);
+  const uint32_t x0 = h.gp_param(0u);
+  assert(h.fn.insts[call].src0 == x0);
+
+  TypeEnv env;
+  env.reset();
+  env.attach_active_til();
+  assert(env.has_til());
+
+  IrCallSiteMeta meta{};
+  meta.inst_id = call;
+  meta.callee_name = "malloc";
+  meta.callee_name_len = 6u;
+  meta.arg_count = 1u;
+  meta.arg_ssa_ids[0] = x0;
+  TypePropConfig cfg{};
+  cfg.call_sites = &meta;
+  cfg.call_site_count = 1u;
+
+  IrTypeMap map{};
+  TypePropStats stats{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, &stats) == HEX_OK);
+  assert(stats.converged == 1u);
+  assert(stats.til_calls_resolved == 1u && stats.til_calls_unmounted == 0u);
+  assert(env.get_conflict_count() == 0u);
+
+  assert(is_kind(map, call, TypeKind::PTR) && map.type_of(call).ptr_depth == 1u);
+  assert(map.source_of(call) == TypeSource::TIL);
+  assert(is_kind(map, x0, TypeKind::UINT_N, 64u));
+  assert(map.source_of(x0) == TypeSource::TIL);
+  // Returned value is also x0 at RET.
+  assert(h.ret_val() == call);
+  ++g_checks;
+
+  // Fallback without arg ids: args come from the call's ABI operands (x0..x2).
+  {
+    SsaHarness h2;
+    h2.build(prog, 3u);
+    const uint32_t call2 = h2.nth(sir::OP_CALL);
+    IrCallSiteMeta m2{};
+    m2.inst_id = call2;
+    m2.callee_name = "malloc";
+    m2.callee_name_len = 6u;
+    TypePropConfig cfg2{};
+    cfg2.call_sites = &m2;
+    cfg2.call_site_count = 1u;
+    TypeEnv env2;
+    env2.reset();
+    env2.attach_active_til();
+    IrTypeMap map2{};
+    assert(propagate_ssa_types(h2.fn, env2, h2.result, h2.scratch, &map2, &cfg2, nullptr) == HEX_OK);
+    assert(is_kind(map2, h2.gp_param(0u), TypeKind::UINT_N, 64u));
+    assert(map2.type_of(h2.gp_param(1u)).is_unknown());  // arity 1: x1 untouched
+    assert(is_kind(map2, call2, TypeKind::PTR));
+    ++g_checks;
+  }
+  assert(hex_til_unmount_pack(0u) == HEX_OK);
+}
+
+// ---------------------------------------------------------------------------
+// 3. PHI join: forward merge, backward propagation, named refinement, conflict
+// ---------------------------------------------------------------------------
+const uint32_t kPhiProg[] = {
+    enc_cbz_x(2u, 6),           // 0: if (x2 == 0) goto 6
+    enc_ldrsw_x(0u, 1u),        // 1: x0 = int32 load
+    enc_ldrsw_x(4u, 1u, 4u),    // 2: x4 = int32 load
+    enc_str_w(31u, 10u),        // 3: *(int*)x10 = 0     -> x10 is a pointer
+    enc_mov_x(7u, 10u),         // 4: x7 = x10
+    enc_b(4),                   // 5: goto 9
+    enc_mov_x(0u, 3u),          // 6: x0 = x3 (unknown)
+    enc_mov_x(4u, 5u),          // 7: x4 = x5 ("pinned", Player *)
+    enc_mov_x(7u, 9u),          // 8: x7 = x9 ("ptr_named", Player *)
+    enc_str_x(4u, 6u),          // 9: *(x6) = x4
+    enc_str_x(7u, 6u, 8u),      // 10: *(x6 + 8) = x7
+    enc_ret(),                  // 11: return x0
+};
+constexpr uint32_t kPhiProgLen = sizeof(kPhiProg) / sizeof(kPhiProg[0]);
+
+void test_phi_join_and_bidirectional_propagation() {
+  hex_engine_user_ctx_reset();
+  UserDecompileContext& uctx = hex::decompiler::get_user_decompile_context();
+  assert(uctx.add_var_type("pinned", 6u, "Player *", 8u) == HEX_OK);
+  assert(uctx.add_var_type("ptr_named", 9u, "Player *", 8u) == HEX_OK);
+
+  SsaHarness h;
+  h.build(kPhiProg, kPhiProgLen);
+  const uint32_t phi_x0 = h.phi_for_slot(sir::kSlotX0);
+  const uint32_t phi_x4 = h.phi_for_slot(4u);
+  const uint32_t phi_x7 = h.phi_for_slot(7u);
+  const uint32_t x3 = h.gp_param(3u);
+  const uint32_t x5 = h.gp_param(5u);
+  const uint32_t x9 = h.gp_param(9u);
+  const uint32_t x10 = h.gp_param(10u);
+  assert(h.ret_val() == phi_x0);
+
+  TypeEnv env;
+  env.reset();
+  env.attach_user_context(&uctx);
+  const IrValueName names[] = {
+      {x5, "pinned", 6u},
+      {x9, "ptr_named", 9u},
+      {phi_x4, "merged_conflict", 15u},
+  };
+  TypePropConfig cfg{};
+  cfg.value_names = names;
+  cfg.value_name_count = 3u;
+
+  IrTypeMap map{};
+  TypePropStats stats{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, &stats) == HEX_OK);
+  assert(stats.converged == 1u);
+
+  // Case A: int32 + UNKNOWN -> PHI int32 and the unknown incoming gets int32.
+  assert(is_kind(map, phi_x0, TypeKind::INT_N, 32u));
+  assert(is_kind(map, x3, TypeKind::INT_N, 32u));
+
+  // Case B: generic PTR (x10) + named PTR (x9) -> PHI refines to named, x10 refined too.
+  assert(is_kind(map, phi_x7, TypeKind::PTR) && map.type_of(phi_x7).name_len > 0u);
+  assert(is_kind(map, x10, TypeKind::PTR) && map.type_of(x10).name_len > 0u);
+
+  // Case C: USER_CONTEXT PTR vs INFERRED int32 -> PTR wins and a conflict is recorded.
+  assert(is_kind(map, phi_x4, TypeKind::PTR));
+  bool found = false;
+  for (uint32_t i = 0u; i < env.get_conflict_count(); ++i) {
+    const TypeConflict& c = env.get_conflicts()[i];
+    if (strcmp(c.symbol, "merged_conflict") == 0 && c.winner_source == TypeSource::USER_CONTEXT &&
+        c.loser_source == TypeSource::INFERRED && c.winner_type.kind == TypeKind::PTR &&
+        c.loser_type.kind == TypeKind::INT_N) {
+      found = true;
+    }
+  }
+  assert(found);
+  ++g_checks;
+  hex_engine_user_ctx_reset();
+}
+
+// ---------------------------------------------------------------------------
+// 4. Pointer + offset -> STRUCT_OFFSET, struct field loads, widths, SEXT/ZEXT/ASR
+// ---------------------------------------------------------------------------
+void test_pointer_offset_and_mem_ops() {
+  hex_engine_user_ctx_reset();
+  UserDecompileContext& uctx = hex::decompiler::get_user_decompile_context();
+  assert(uctx.bind_var_struct("entity", 6u, "Entity", 6u) == HEX_OK);
+  assert(uctx.add_struct_field("Entity", 6u, 0x18u, "vel_x", 5u, "float", 5u, 4u) == HEX_OK);
+
+  const uint32_t prog[] = {
+      enc_add_x_imm(1u, 0u, 0x10u),  // x1 = entity + 0x10
+      enc_ldr_s(0u, 1u, 8u),         // s0 = *(float*)(x1 + 8)    -> Entity.vel_x
+      enc_ldrsh_w(2u, 3u),           // w2 = *(int16*)x3
+      enc_ldr_q(1u, 3u, 16u),        // q1 = *(v128*)(x3 + 16)
+      enc_sxtw(4u, 5u),              // x4 = sext(w5)
+      enc_uxth(6u, 7u),              // w6 = zext16(w7)
+      enc_asr_w(8u, 9u, 3u),         // w8 = w9 >> 3 (arith)
+      enc_ldrsw_x(10u, 3u, 32u),     // x10 = *(int32*)(x3 + 32)
+      enc_str_s(0u, 12u),
+      enc_str_w(2u, 12u, 4u),
+      enc_str_q(1u, 12u, 16u),
+      enc_str_x(4u, 12u, 32u),
+      enc_str_w(6u, 12u, 40u),
+      enc_str_w(8u, 12u, 44u),
+      enc_str_x(10u, 12u, 48u),
+      enc_str_x(1u, 12u, 56u),       // keep x1 live
+      enc_ret(),
+  };
+  SsaHarness h;
+  h.build(prog, sizeof(prog) / sizeof(prog[0]));
+  const uint32_t x0 = h.gp_param(0u);
+  const uint32_t x3 = h.gp_param(3u);
+  const uint32_t x5 = h.gp_param(5u);
+  const uint32_t x7 = h.gp_param(7u);
+  const uint32_t x9 = h.gp_param(9u);
+  const uint32_t ld_vel = h.nth(sir::OP_MEM_LOAD, 0u);
+  const uint32_t ld_s16 = h.nth(sir::OP_MEM_LOAD, 1u);
+  const uint32_t ld_vec = h.nth(sir::OP_MEM_LOAD, 2u);
+  const uint32_t ld_s32 = h.nth(sir::OP_MEM_LOAD, 3u);
+  const uint32_t sext = h.nth(sir::OP_SEXT);
+  const uint32_t zext = h.nth(sir::OP_ZEXT);
+  const uint32_t asr = h.nth(sir::OP_ASR);
+
+  TypeEnv env;
+  env.reset();
+  env.attach_user_context(&uctx);
+  const IrValueName names[] = {{x0, "entity", 6u}};
+  TypePropConfig cfg{};
+  cfg.value_names = names;
+  cfg.value_name_count = 1u;
+
+  IrTypeMap map{};
+  TypePropStats stats{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, &stats) == HEX_OK);
+  assert(stats.converged == 1u);
+  assert(stats.struct_offsets_inferred >= 2u);
+  assert(env.get_conflict_count() == 0u);
+
+  // x1 = entity + 0x10 and the load address x1 + 8 are STRUCT_OFFSETs of Entity.
+  const uint32_t x1v = h.fn.insts[h.nth(sir::OP_MEM_STORE, 7u)].src1;
+  assert(is_kind(map, x1v, TypeKind::STRUCT_OFFSET));
+  assert(map.type_of(x1v).struct_offset == 0x10);
+  assert(strcmp(map.type_of(x1v).name, "Entity") == 0);
+  const uint32_t vel_addr = h.fn.insts[ld_vel].src0;
+  assert(is_kind(map, vel_addr, TypeKind::STRUCT_OFFSET));
+  assert(map.type_of(vel_addr).struct_offset == 0x18);
+  assert(map.type_of(vel_addr).bit_width == 32u);
+
+  // Struct field load -> float (USER_CONTEXT).
+  assert(is_kind(map, ld_vel, TypeKind::FLOAT, 32u));
+  assert(map.source_of(ld_vel) == TypeSource::USER_CONTEXT);
+
+  // Raw base -> PTR; ldrsh -> int16; ldr q -> vec128; ldrsw -> int32.
+  assert(is_kind(map, x3, TypeKind::PTR));
+  assert(is_kind(map, ld_s16, TypeKind::INT_N, 16u));
+  assert(is_kind(map, ld_vec, TypeKind::VEC, 128u));
+  assert(is_kind(map, ld_s32, TypeKind::INT_N, 32u));
+
+  // SEXT / ZEXT / ASR.
+  assert(is_kind(map, sext, TypeKind::INT_N, 64u));
+  assert(is_kind(map, x5, TypeKind::INT_N, 32u));
+  assert(is_kind(map, zext, TypeKind::UINT_N, 32u));
+  assert(is_kind(map, x7, TypeKind::UINT_N, 16u));
+  assert(is_kind(map, asr, TypeKind::INT_N, 32u));
+  assert(is_kind(map, x9, TypeKind::INT_N, 32u));
+  ++g_checks;
+  hex_engine_user_ctx_reset();
+}
+
+// ---------------------------------------------------------------------------
+// 5. Conflicts: user_context / DWARF seeds override inference and are recorded
+// ---------------------------------------------------------------------------
+void test_type_conflict_diagnostics() {
+  hex_engine_user_ctx_reset();
+  UserDecompileContext& uctx = hex::decompiler::get_user_decompile_context();
+  assert(uctx.add_var_type("pinned_ptr", 10u, "const char *", 12u) == HEX_OK);
+
+  const uint32_t prog[] = {
+      enc_sxtw(2u, 0u),        // wants x0 = int32
+      enc_uxth(3u, 1u),        // wants x1 = uint16
+      enc_str_x(2u, 4u),
+      enc_str_w(3u, 4u, 8u),
+      enc_ret(),
+  };
+  SsaHarness h;
+  h.build(prog, 5u);
+  const uint32_t x0 = h.gp_param(0u);
+  const uint32_t x1 = h.gp_param(1u);
+
+  TypeEnv env;
+  env.reset();
+  env.attach_user_context(&uctx);
+  assert(env.add_dwarf_hint_cstr("dwarf_fp", "double"));
+  const IrValueName names[] = {{x0, "pinned_ptr", 10u}, {x1, "dwarf_fp", 8u}};
+  TypePropConfig cfg{};
+  cfg.value_names = names;
+  cfg.value_name_count = 2u;
+
+  IrTypeMap map{};
+  TypePropStats stats{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, &stats) == HEX_OK);
+  assert(stats.converged == 1u);
+
+  assert(is_kind(map, x0, TypeKind::PTR) && map.source_of(x0) == TypeSource::USER_CONTEXT);
+  assert(is_kind(map, x1, TypeKind::DOUBLE) && map.source_of(x1) == TypeSource::DWARF);
+
+  assert(env.get_conflict_count() == 2u);
+  assert(stats.conflict_count == 2u);
+  const TypeConflict& c0 = env.get_conflicts()[0];
+  assert(strcmp(c0.symbol, "pinned_ptr") == 0);
+  assert(c0.winner_source == TypeSource::USER_CONTEXT && c0.loser_source == TypeSource::INFERRED);
+  assert(c0.winner_type.kind == TypeKind::PTR);
+  assert(c0.loser_type.kind == TypeKind::INT_N && c0.loser_type.bit_width == 32u);
+  const TypeConflict& c1 = env.get_conflicts()[1];
+  assert(strcmp(c1.symbol, "dwarf_fp") == 0);
+  assert(c1.winner_source == TypeSource::DWARF && c1.loser_source == TypeSource::INFERRED);
+  assert(c1.winner_type.kind == TypeKind::DOUBLE);
+  assert(c1.loser_type.kind == TypeKind::UINT_N && c1.loser_type.bit_width == 16u);
+  ++g_checks;
+  hex_engine_user_ctx_reset();
+}
+
+// ---------------------------------------------------------------------------
+// 6. Unmounted TIL: safe degradation (G9)
+// ---------------------------------------------------------------------------
+void test_unmounted_til_degradation() {
+  assert(hex_type_arena_init() == HEX_OK);
+  for (uint32_t s = 0u; s < 4u; ++s) assert(hex_til_unmount_pack(s) == HEX_OK);
+  assert(!hex::til::is_mounted());
+
+  const uint32_t prog[] = {enc_bl(16), enc_ret()};
+  SsaHarness h;
+  h.build(prog, 2u);
+  const uint32_t call = h.nth(sir::OP_CALL);
+  const uint32_t x0 = h.gp_param(0u);
+
+  TypeEnv env;
+  env.reset();
+  env.attach_active_til();
+  assert(!env.has_til());
+  IrCallSiteMeta meta{};
+  meta.inst_id = call;
+  meta.callee_name = "malloc";
+  meta.callee_name_len = 6u;
+  meta.arg_count = 1u;
+  meta.arg_ssa_ids[0] = x0;
+  TypePropConfig cfg{};
+  cfg.call_sites = &meta;
+  cfg.call_site_count = 1u;
+
+  IrTypeMap map{};
+  TypePropStats stats{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, &stats) == HEX_OK);
+  assert(stats.converged == 1u);
+  assert(stats.til_calls_resolved == 0u && stats.til_calls_unmounted == 1u);
+  assert(map.type_of(x0).is_unknown() && map.source_of(x0) == TypeSource::NONE);
+  assert(map.type_of(call).is_unknown() && map.source_of(call) == TypeSource::NONE);
+  assert(env.get_conflict_count() == 0u);
+  ++g_checks;
+}
+
+// ---------------------------------------------------------------------------
+// 7. Work budget: RESOURCE_LIMIT with deterministic partial results
+// ---------------------------------------------------------------------------
+void test_work_budget_cap() {
+  hex_engine_user_ctx_reset();
+  UserDecompileContext& uctx = hex::decompiler::get_user_decompile_context();
+  assert(uctx.add_var_type("seed0", 5u, "int64_t", 7u) == HEX_OK);
+
+  constexpr uint32_t kChain = 32u;
+  uint32_t prog[kChain + 1u];
+  for (uint32_t i = 0u; i < kChain; ++i) prog[i] = enc_add_x_reg(0u, 0u, 1u);  // x0 += x1
+  prog[kChain] = enc_ret();
+
+  auto run = [&](uint32_t budget, IrTypeMap* map, TypePropStats* stats, SsaHarness& h) {
+    h.build(prog, kChain + 1u);
+    TypeEnv env;
+    env.reset();
+    env.attach_user_context(&uctx);
+    const IrValueName names[] = {{h.gp_param(0u), "seed0", 5u}};
+    TypePropConfig cfg{};
+    cfg.work_budget = budget;
+    cfg.value_names = names;
+    cfg.value_name_count = 1u;
+    return propagate_ssa_types(h.fn, env, h.result, h.scratch, map, &cfg, stats);
+  };
+
+  {
+    SsaHarness h1, h2;
+    IrTypeMap m1{}, m2{};
+    TypePropStats s1{}, s2{};
+    assert(run(5u, &m1, &s1, h1) == HEX_ERR_RESOURCE_LIMIT);
+    assert(run(5u, &m2, &s2, h2) == HEX_ERR_RESOURCE_LIMIT);
+    assert(s1.budget_exhausted == 1u && s1.converged == 0u && s1.work_steps == 5u);
+    assert(memcmp(&s1, &s2, sizeof(s1)) == 0);
+    for (uint32_t v = 0u; v < m1.value_count; ++v) {
+      assert(m1.type_of(v).equals(m2.type_of(v)) && m1.source_of(v) == m2.source_of(v));
+    }
+    assert(is_kind(m1, h1.gp_param(0u), TypeKind::INT_N, 64u));  // seed applied
+    assert(m1.type_of(h1.ret_val()).is_unknown());                // chain end not reached
+    ++g_checks;
+  }
+  {
+    SsaHarness h;
+    IrTypeMap m{};
+    TypePropStats s{};
+    assert(run(4096u, &m, &s, h) == HEX_OK);
+    assert(s.converged == 1u && s.budget_exhausted == 0u);
+    assert(h.count_live(sir::OP_ADD) == kChain);
+    assert(is_kind(m, h.ret_val(), TypeKind::INT_N, 64u));
+    assert(is_kind(m, h.gp_param(1u), TypeKind::INT_N, 64u));
+    ++g_checks;
+  }
+  {
+    // max_iterations cap also yields RESOURCE_LIMIT.
+    SsaHarness h;
+    h.build(prog, kChain + 1u);
+    TypeEnv env;
+    env.reset();
+    env.attach_user_context(&uctx);
+    const IrValueName names[] = {{h.gp_param(0u), "seed0", 5u}};
+    TypePropConfig cfg{};
+    cfg.max_iterations = 1u;
+    cfg.value_names = names;
+    cfg.value_name_count = 1u;
+    IrTypeMap m{};
+    TypePropStats s{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &m, &cfg, &s) == HEX_ERR_RESOURCE_LIMIT);
+    assert(s.budget_exhausted == 1u && s.iterations == 1u);
+    ++g_checks;
+  }
+  hex_engine_user_ctx_reset();
+}
+
+// ---------------------------------------------------------------------------
+// 8. Loads through x0, pointer chasing, FP ops, globals, indirect calls
+// ---------------------------------------------------------------------------
+void test_load_makes_base_pointer() {
+  const uint32_t prog[] = {
+      enc_ldr_x(1u, 0u),       // x1 = *x0            -> x0 pointer
+      enc_ldr_x(2u, 1u, 8u),   // x2 = *(x1 + 8)      -> x1 pointer (absorbs uint64)
+      enc_str_x(2u, 3u),
+      enc_ret(),
+  };
+  SsaHarness h;
+  h.build(prog, 4u);
+  TypeEnv env;
+  env.reset();
+  IrTypeMap map{};
+  TypePropStats stats{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, nullptr, &stats) == HEX_OK);
+  const uint32_t x0 = h.gp_param(0u);
+  const uint32_t ld1 = h.nth(sir::OP_MEM_LOAD, 0u);
+  const uint32_t ld2 = h.nth(sir::OP_MEM_LOAD, 1u);
+  assert(is_kind(map, x0, TypeKind::PTR) && map.type_of(x0).ptr_depth == 1u);
+  assert(map.source_of(x0) == TypeSource::INFERRED);
+  assert(is_kind(map, ld1, TypeKind::PTR));
+  assert(is_kind(map, ld2, TypeKind::UINT_N, 64u));
+  assert(env.get_conflict_count() == 0u);
+  ++g_checks;
+}
+
+void test_fp_ops() {
+  const uint32_t prog[] = {
+      enc_fadd_d(13u, 14u, 15u),  // d13 = d14 + d15
+      enc_scvtf_s_w(16u, 17u),    // s16 = (float)(int32)w17
+      enc_fcvtzs_w_d(18u, 19u),   // w18 = (int32)d19
+      enc_str_d(13u, 0u),
+      enc_str_s(16u, 0u, 8u),
+      enc_str_w(18u, 0u, 12u),
+      enc_ret(),
+  };
+  SsaHarness h;
+  h.build(prog, 7u);
+  TypeEnv env;
+  env.reset();
+  IrTypeMap map{};
+  TypePropStats stats{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, nullptr, &stats) == HEX_OK);
+  const uint32_t fadd = h.nth(sir::OP_FP_ADD);
+  const uint32_t scvtf = h.nth(sir::OP_FP_SCVTF);
+  const uint32_t fcvtzs = h.nth(sir::OP_FP_FCVTZS);
+  assert(is_kind(map, fadd, TypeKind::DOUBLE));
+  assert(is_kind(map, h.vec_param(14u), TypeKind::DOUBLE));
+  assert(is_kind(map, h.vec_param(15u), TypeKind::DOUBLE));
+  assert(is_kind(map, scvtf, TypeKind::FLOAT, 32u));
+  assert(is_kind(map, h.gp_param(17u), TypeKind::INT_N, 32u));
+  assert(is_kind(map, fcvtzs, TypeKind::INT_N, 32u));
+  assert(is_kind(map, h.vec_param(19u), TypeKind::DOUBLE));
+  assert(env.get_conflict_count() == 0u);
+  ++g_checks;
+}
+
+void test_global_and_indirect_call() {
+  const uint32_t prog[] = {
+      enc_adrp(1u, 2),             // x1 = page(G)
+      enc_add_x_imm(1u, 1u, 0x40u),// x1 = &G
+      enc_ldr_x(8u, 1u),           // x8 = G (function pointer)
+      enc_blr(8u),                 // call x8
+      enc_ret(),
+  };
+  SsaHarness h;
+  h.build(prog, 5u);
+  TypeEnv env;
+  env.reset();
+  IrTypeMap map{};
+  TypePropStats stats{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, nullptr, &stats) == HEX_OK);
+  const uint32_t adrp = h.nth(sir::OP_ADDR_GLOBAL);
+  const uint32_t ld = h.nth(sir::OP_MEM_LOAD);
+  const uint32_t icall = h.nth(sir::OP_ICALL);
+  assert(is_kind(map, adrp, TypeKind::PTR));
+  const uint32_t addr = h.fn.insts[ld].src0;
+  assert(is_kind(map, addr, TypeKind::PTR));        // global address, not a struct offset
+  assert(h.fn.insts[icall].src0 == ld);
+  assert(is_kind(map, ld, TypeKind::FUNC));         // absorbs the width-only uint64
+  assert(env.get_conflict_count() == 0u);
+  ++g_checks;
+}
+
+// ---------------------------------------------------------------------------
+// 9. Unknown ops produce and propagate nothing
+// ---------------------------------------------------------------------------
+void test_unknown_op_stays_unknown() {
+  mount_test_til();
+  const uint32_t prog[] = {
+      enc_bl(16),              // x0 = malloc(x0)
+      enc_add_x_reg(5u, 0u, 6u),
+      enc_str_x(5u, 7u),
+      enc_ret(),
+  };
+  SsaHarness h;
+  h.build(prog, 4u);
+  const uint32_t call = h.nth(sir::OP_CALL);
+  const uint32_t add = h.nth(sir::OP_ADD);
+  assert(h.fn.insts[add].src0 == call);
+  // Turn the ADD into an op unknown to the solver.
+  h.fn.insts[add].op = static_cast<IrOp>(250u);
+
+  TypeEnv env;
+  env.reset();
+  env.attach_active_til();
+  IrCallSiteMeta meta{};
+  meta.inst_id = call;
+  meta.callee_name = "malloc";
+  meta.callee_name_len = 6u;
+  TypePropConfig cfg{};
+  cfg.call_sites = &meta;
+  cfg.call_site_count = 1u;
+  IrTypeMap map{};
+  TypePropStats stats{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, &stats) == HEX_OK);
+  assert(is_kind(map, call, TypeKind::PTR));
+  assert(map.type_of(h.gp_param(6u)).is_unknown());      // no flow through the unknown op
+  // The stored value gets only width evidence from the store, never the call's type.
+  assert(is_kind(map, add, TypeKind::UINT_N, 64u));
+  ++g_checks;
+  assert(hex_til_unmount_pack(0u) == HEX_OK);
+}
+
+// ---------------------------------------------------------------------------
+// 9b. OP_CALL_CLOBBER values stay UNKNOWN (no pre-call or return-type flow)
+// ---------------------------------------------------------------------------
+void test_call_clobber_stays_unknown() {
+  mount_test_til();
+  const uint32_t prog[] = {
+      enc_ldrsw_x(1u, 2u),     // x1 = int32 (pre-call value, passed as arg x1)
+      enc_bl(16),              // x0 = malloc(x0); x1 clobbered
+      enc_str_x(0u, 19u),      // keep the call result live
+      enc_mov_x(0u, 1u),       // return the clobbered x1
+      enc_ret(),
+  };
+  SsaHarness h;
+  h.build(prog, 5u);
+  const uint32_t call = h.nth(sir::OP_CALL);
+  const uint32_t pre = h.nth(sir::OP_MEM_LOAD);
+  const uint32_t rv = h.ret_val();
+  assert(h.fn.insts[rv].op == sir::OP_CALL_CLOBBER);
+  assert(h.fn.insts[rv].subop == sir::CLOBBER_FULL && h.fn.insts[rv].src0 == call);
+
+  TypeEnv env;
+  env.reset();
+  env.attach_active_til();
+  IrCallSiteMeta meta{};
+  meta.inst_id = call;
+  meta.callee_name = "malloc";
+  meta.callee_name_len = 6u;
+  meta.arg_count = 1u;
+  meta.arg_ssa_ids[0] = h.gp_param(0u);
+  TypePropConfig cfg{};
+  cfg.call_sites = &meta;
+  cfg.call_site_count = 1u;
+  IrTypeMap map{};
+  TypePropStats stats{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, &stats) == HEX_OK);
+  assert(is_kind(map, call, TypeKind::PTR) && map.source_of(call) == TypeSource::TIL);
+  assert(is_kind(map, pre, TypeKind::INT_N, 32u));
+  assert(map.type_of(rv).is_unknown() && map.source_of(rv) == TypeSource::NONE);
+  // Every clobber value of this call is UNKNOWN.
+  for (uint32_t i = 0u; i < h.fn.num_insts; ++i) {
+    if (h.live(i) && h.fn.insts[i].op == sir::OP_CALL_CLOBBER) {
+      assert(map.type_of(i).is_unknown());
+    }
+  }
+  assert(env.get_conflict_count() == 0u);
+  ++g_checks;
+  assert(hex_til_unmount_pack(0u) == HEX_OK);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Two-run determinism (types, sources, stats, conflicts)
+// ---------------------------------------------------------------------------
+void test_two_run_determinism() {
+  mount_test_til();
+  hex_engine_user_ctx_reset();
+  UserDecompileContext& uctx = hex::decompiler::get_user_decompile_context();
+  assert(uctx.add_var_type("pinned", 6u, "Player *", 8u) == HEX_OK);
+  assert(uctx.add_var_type("ptr_named", 9u, "Player *", 8u) == HEX_OK);
+
+  auto run_once = [&](SsaHarness& h, TypeEnv& env, IrTypeMap& map, TypePropStats& stats) {
+    h.build(kPhiProg, kPhiProgLen);
+    env.reset();
+    env.attach_active_til();
+    env.attach_user_context(&uctx);
+    const IrValueName names[] = {
+        {h.gp_param(5u), "pinned", 6u},
+        {h.gp_param(9u), "ptr_named", 9u},
+        {h.phi_for_slot(4u), "merged_conflict", 15u},
+    };
+    TypePropConfig cfg{};
+    cfg.value_names = names;
+    cfg.value_name_count = 3u;
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, &stats) == HEX_OK);
+  };
+
+  SsaHarness h1, h2;
+  TypeEnv env1, env2;
+  IrTypeMap m1{}, m2{};
+  TypePropStats s1{}, s2{};
+  run_once(h1, env1, m1, s1);
+  run_once(h2, env2, m2, s2);
+
+  assert(memcmp(&s1, &s2, sizeof(TypePropStats)) == 0);
+  assert(m1.value_count == m2.value_count);
+  for (uint32_t v = 0u; v < m1.value_count; ++v) {
+    assert(m1.type_of(v).equals(m2.type_of(v)));
+    assert(m1.source_of(v) == m2.source_of(v));
+  }
+  assert(env1.get_conflict_count() == env2.get_conflict_count());
+  assert(env1.get_conflict_count() >= 1u);
+  for (uint32_t i = 0u; i < env1.get_conflict_count(); ++i) {
+    const TypeConflict& a = env1.get_conflicts()[i];
+    const TypeConflict& b = env2.get_conflicts()[i];
+    assert(a.var_id == b.var_id);
+    assert(strcmp(a.symbol, b.symbol) == 0);
+    assert(a.winner_source == b.winner_source && a.loser_source == b.loser_source);
+    assert(a.winner_type.equals(b.winner_type) && a.loser_type.equals(b.loser_type));
+  }
+  ++g_checks;
+  hex_engine_user_ctx_reset();
+  assert(hex_til_unmount_pack(0u) == HEX_OK);
+}
+
+void test_invalid_and_empty() {
+  TypeEnv env;
+  env.reset();
+  SsaHarness h;
+  SsaFunction empty{};
+  assert(propagate_ssa_types(empty, env, h.result, h.scratch, nullptr) == HEX_ERR_INVALID_ARG);
+  IrTypeMap map{};
+  TypePropStats stats{};
+  assert(propagate_ssa_types(empty, env, h.result, h.scratch, &map, nullptr, &stats) == HEX_OK);
+  assert(map.value_count == 0u && stats.converged == 1u);
+  ++g_checks;
+}
+
+}  // namespace
+
+int main(void) {
+  test_user_context_seed_propagation();
+  test_fp_return_type_not_applied_to_x0();
+  test_til_call_from_call_site_meta();
+  test_phi_join_and_bidirectional_propagation();
+  test_pointer_offset_and_mem_ops();
+  test_type_conflict_diagnostics();
+  test_unmounted_til_degradation();
+  test_work_budget_cap();
+  test_load_makes_base_pointer();
+  test_fp_ops();
+  test_global_and_indirect_call();
+  test_unknown_op_stays_unknown();
+  test_call_clobber_stays_unknown();
+  test_two_run_determinism();
+  test_invalid_and_empty();
+  printf("test_ir_ssa_types_native: ALL PASS (%u checks)\n", g_checks);
+  return 0;
+}

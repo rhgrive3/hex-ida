@@ -375,6 +375,7 @@ export const EVIDENCE = deepFreeze({
   'fn-too-large':       { lr: 0.45, family: FAMILY.USAGE,    kind: 'inference' },
   'fn-caller-match':    { lr: 2.6,  family: FAMILY.CONTEXT,  kind: 'fact', id: true },
   'fn-callee-match':    { lr: 2.8,  family: FAMILY.CONTEXT,  kind: 'fact', id: true },
+  'fn-va-locality-core': { lr: 2.2, family: FAMILY.CONTEXT,  kind: 'inference', id: true },
 
   /* ── 関数の「役割」を名指しするための証拠（role.js） ──────
    *

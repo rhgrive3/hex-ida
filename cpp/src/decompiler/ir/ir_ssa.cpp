@@ -84,6 +84,52 @@ static inline bool ir_op_has_side_effect(IrOp op) {
   }
 }
 
+// -----------------------------------------------------------------------------
+// Call clobber model (AAPCS64 / Darwin / Swift)
+// -----------------------------------------------------------------------------
+// After OP_CALL / OP_ICALL every register the callee may change gets a fresh
+// OP_CALL_CLOBBER value, so no pre-call value is reused across the call (G14).
+//   GP:    x1..x17 and x30 clobbered (x0 is the call result itself).
+//          x18 clobbered for AAPCS64, preserved for Darwin (opts.darwin_abi).
+//          Swift calls: x21 (swifterror) is written by the callee -> clobbered;
+//          x20 (self) and x22 (async context) are callee-saved -> preserved.
+//          x19..x29 and sp preserved.
+//   VEC:   v0..v7 and v16..v31 fully clobbered.
+//          v8..v15: low 64 bits (d8..d15) preserved, upper 64 bits clobbered.
+//          The SSA keeps one 128-bit slot per V register, so this is a
+//          CLOBBER_KEEP_LO64 value whose src1 is the pre-call value; reads of
+//          <= 64 bits look through it (read_vec), 128-bit reads do not.
+//   FLAGS: NZCV clobbered.
+// Tail calls (OP_TAILCALL / BR) end the function and need no clobbers.
+static constexpr uint32_t kMaxCallClobberSlots = 17u + 1u + 1u + 1u + kNumVecRegs + 1u;
+
+enum SlotClobber : uint8_t {
+  SLOT_PRESERVED = 0u,
+  SLOT_CLOBBER_FULL = 1u,
+  SLOT_CLOBBER_KEEP_LO64 = 2u,
+};
+
+static inline SlotClobber call_clobber_for_slot(uint32_t slot, const SsaBuildOptions& opts) {
+  if (reg_slot_is_gp(slot)) {
+    const uint32_t r = slot - kSlotX0;
+    if (r >= 1u && r <= 17u) return SLOT_CLOBBER_FULL;
+    if (r == 18u) return opts.darwin_abi ? SLOT_PRESERVED : SLOT_CLOBBER_FULL;
+    if (r == 30u) return SLOT_CLOBBER_FULL;
+    if (r == 21u && opts.is_swift_abi) return SLOT_CLOBBER_FULL;
+    return SLOT_PRESERVED;
+  }
+  if (reg_slot_is_vec(slot)) {
+    const uint32_t v = slot - kSlotV0;
+    return (v >= 8u && v <= 15u) ? SLOT_CLOBBER_KEEP_LO64 : SLOT_CLOBBER_FULL;
+  }
+  if (slot == kSlotFlags) return SLOT_CLOBBER_FULL;
+  return SLOT_PRESERVED;
+}
+
+static inline bool dec_is_clobbering_call(const DecInsn& d) {
+  return d.kind == DEC_BL || d.kind == DEC_BLR || (d.kind == DEC_PAC && is_pac_call(d));
+}
+
 static inline uint32_t add_inst(SsaFunction& fn, const IrInst& ins) {
   if (fn.num_insts >= fn.inst_cap) return kNoVal;
   const uint32_t id = fn.num_insts++;
@@ -376,6 +422,7 @@ static void collect_block_slot_defs(
       case DEC_SUB_IMM:
       case DEC_ADD_EXT:
       case DEC_SUB_EXT:
+      case DEC_LOGIC_IMM:
         if (d.rd == 31u && (d.flags & DEC_FLAG_USES_SP) != 0u &&
             (d.flags & DEC_FLAG_SETS_FLAGS) == 0u) {
           mark_def(kSlotSP);
@@ -389,7 +436,6 @@ static void collect_block_slot_defs(
       case DEC_MSUB:
       case DEC_UDIV:
       case DEC_SDIV:
-      case DEC_LOGIC_IMM:
       case DEC_LOGIC_REG:
       case DEC_SHIFTV:
       case DEC_UBFM:
@@ -449,6 +495,9 @@ static void collect_block_slot_defs(
       case DEC_BLR:
         mark_gp(0u);
         mark_def(kSlotMemToken);
+        for (uint32_t s = 0u; s < kNumArchSlots; ++s) {
+          if (call_clobber_for_slot(s, opts) != SLOT_PRESERVED) mark_def(s);
+        }
         break;
       case DEC_B_TAIL:
         mark_def(kSlotMemToken);
@@ -515,6 +564,9 @@ static void collect_block_slot_defs(
         } else if (is_pac_call(d)) {
           mark_gp(0u);
           mark_def(kSlotMemToken);
+          for (uint32_t s = 0u; s < kNumArchSlots; ++s) {
+            if (call_clobber_for_slot(s, opts) != SLOT_PRESERVED) mark_def(s);
+          }
         } else if (d.subop == PAC_BRAA || d.subop == PAC_BRAB || d.subop == PAC_BRAAZ) {
           mark_def(kSlotMemToken);
         }
@@ -553,6 +605,8 @@ HexStatus build_arm64_ssa(
   out->base_addr = base_addr;
   out->word_count = word_count;
   out->num_slots = kNumArchSlots;
+  out->call_arg_roots = opts.call_arg_roots;
+  out->call_arg_roots_user = opts.call_arg_roots_user;
 
   // Stage 1: Decode all words into arena-allocated DecInsn array
   out->dec = arena.alloc<DecInsn>(word_count);
@@ -729,11 +783,38 @@ HexStatus build_arm64_ssa(
 
   // Stage 3: Cytron SSA construction with arena-scaled capacities
   const uint32_t nslots = out->num_slots;
-  const uint32_t inst_cap_raw = word_count * 10u + 256u;
-  out->inst_cap = (inst_cap_raw < 512u) ? 512u : inst_cap_raw;
-  const uint32_t phi_cap_a = word_count * 8u + 256u;
-  const uint32_t phi_cap_b = edge_cnt * 12u + 512u;
-  out->phi_arg_cap = (phi_cap_a > phi_cap_b) ? phi_cap_a : phi_cap_b;
+
+  // Call-clobber capacity (W1): each clobbering call defines up to
+  // kMaxCallClobberSlots fresh values, and those slots may need PHIs at every
+  // join block (bounded by join blocks / their predecessor edges).
+  uint32_t call_sites = 0u;
+  for (uint32_t i = 0u; i < word_count; ++i) {
+    if (dec_is_clobbering_call(out->dec[i])) ++call_sites;
+  }
+  uint64_t clobber_insts = 0u;
+  uint64_t clobber_phi_args = 0u;
+  if (call_sites > 0u) {
+    uint32_t join_blocks = 0u;
+    uint32_t join_edges = 0u;
+    for (uint32_t b = 0u; b < nb; ++b) {
+      const uint32_t np = out->pred_off[b + 1u] - out->pred_off[b];
+      if (np >= 2u) {
+        ++join_blocks;
+        join_edges += np;
+      }
+    }
+    clobber_insts = static_cast<uint64_t>(call_sites) * kMaxCallClobberSlots +
+                    static_cast<uint64_t>(join_blocks) * kMaxCallClobberSlots;
+    clobber_phi_args = static_cast<uint64_t>(join_edges) * kMaxCallClobberSlots;
+  }
+  const uint64_t inst_cap_raw = static_cast<uint64_t>(word_count) * 10u + 256u + clobber_insts;
+  if (inst_cap_raw > 0x0FFFFFFFULL) return HEX_ERR_RESOURCE_LIMIT;
+  out->inst_cap = (inst_cap_raw < 512u) ? 512u : static_cast<uint32_t>(inst_cap_raw);
+  const uint64_t phi_cap_a = static_cast<uint64_t>(word_count) * 8u + 256u;
+  const uint64_t phi_cap_b = static_cast<uint64_t>(edge_cnt) * 12u + 512u;
+  const uint64_t phi_cap_raw = ((phi_cap_a > phi_cap_b) ? phi_cap_a : phi_cap_b) + clobber_phi_args;
+  if (phi_cap_raw > 0x0FFFFFFFULL) return HEX_ERR_RESOURCE_LIMIT;
+  out->phi_arg_cap = static_cast<uint32_t>(phi_cap_raw);
 
   out->insts = arena.alloc<IrInst>(out->inst_cap);
   out->phi_args = arena.alloc<PhiArg>(out->phi_arg_cap);
@@ -742,6 +823,22 @@ HexStatus build_arm64_ssa(
   out->dom_child_dst = arena.alloc<uint32_t>(nb + 1u);
   if (!out->insts || !out->phi_args || !out->terms || !out->dom_child_off || !out->dom_child_dst) {
     return HEX_ERR_OOM;
+  }
+
+  // W2a: one pre-call register snapshot per potential call word (BL / BLR / BLRA*).
+  {
+    uint32_t call_words = 0u;
+    for (uint32_t i = 0u; i < word_count; ++i) {
+      const DecInsn& d = out->dec[i];
+      if (d.kind == DEC_BL || d.kind == DEC_BLR || d.kind == DEC_PAC) ++call_words;
+    }
+    out->num_call_snaps = 0u;
+    out->call_snap_cap = call_words;
+    out->call_snaps = nullptr;
+    if (call_words > 0u) {
+      out->call_snaps = arena.alloc<SsaCallRegSnapshot>(call_words);
+      if (!out->call_snaps) return HEX_ERR_OOM;
+    }
   }
 
   // Build dominator tree children CSR
@@ -1011,7 +1108,8 @@ HexStatus build_arm64_ssa(
       uint32_t prev_val;
     };
 
-    const uint32_t undo_cap = total_phis + word_count * 4u + nslots * 2u + 128u;
+    const uint32_t undo_cap = total_phis + word_count * 4u + nslots * 2u + 128u +
+                              call_sites * kMaxCallClobberSlots;
     DomFrame* dstack = arena.alloc<DomFrame>(nb + 1u);
     UndoEntry* undo_log = arena.alloc<UndoEntry>(undo_cap);
     if (!dstack || !undo_log) return HEX_ERR_OOM;
@@ -1043,8 +1141,54 @@ HexStatus build_arm64_ssa(
       return cur_val[reg_slot_gp(r)];
     };
 
-    auto read_vec = [&](uint8_t v) -> uint32_t {
-      return (v < kNumVecRegs) ? cur_val[reg_slot_vec(v)] : kNoVal;
+    // `bits` is the width actually read. Reads of <= 64 bits look through
+    // CLOBBER_KEEP_LO64 values (callee-saved d8..d15); 128-bit reads do not.
+    auto read_vec = [&](uint8_t v, uint8_t bits = 128u) -> uint32_t {
+      if (v >= kNumVecRegs) return kNoVal;
+      uint32_t val = cur_val[reg_slot_vec(v)];
+      if (bits <= 64u) {
+        uint32_t hops = 0u;
+        while (val != kNoVal && val < out->num_insts && hops < 64u) {
+          const IrInst& c = out->insts[val];
+          if (c.op != OP_CALL_CLOBBER || c.subop != CLOBBER_KEEP_LO64 || c.src1 == kNoVal) break;
+          val = c.src1;
+          ++hops;
+        }
+      }
+      return val;
+    };
+
+    // Define a fresh OP_CALL_CLOBBER value for every register the call at
+    // `call_id` does not preserve (see call_clobber_for_slot).
+    auto emit_call_clobbers = [&](uint32_t blk, uint32_t call_id, uint64_t pc) -> bool {
+      for (uint32_t slot = 0u; slot < kNumArchSlots; ++slot) {
+        const SlotClobber k = call_clobber_for_slot(slot, opts);
+        if (k == SLOT_PRESERVED) continue;
+        IrInst c = make_base_inst(OP_CALL_CLOBBER, 64u, blk, pc);
+        c.src0 = call_id;
+        c.subop = CLOBBER_FULL;
+        if (reg_slot_is_gp(slot)) {
+          c.reg_class = REG_CLASS_GP;
+          c.imm = slot - kSlotX0;
+        } else if (reg_slot_is_vec(slot)) {
+          c.reg_class = REG_CLASS_VEC;
+          c.width = 128u;
+          c.vec_subview = VEC_SUB_Q;
+          c.imm = slot - kSlotV0;
+          if (k == SLOT_CLOBBER_KEEP_LO64 && cur_val[slot] != kNoVal) {
+            c.subop = CLOBBER_KEEP_LO64;
+            c.src1 = cur_val[slot];
+          }
+        } else {
+          c.reg_class = REG_CLASS_FLAGS;
+          c.width = 32u;
+          c.imm = 0u;
+        }
+        const uint32_t id = add_inst(*out, c);
+        if (id == kNoVal) return false;
+        if (!set_slot(slot, id)) return false;
+      }
+      return true;
     };
 
     auto emit_bin = [&](uint32_t blk, IrOp op, uint8_t width, uint32_t s0, uint32_t s1, uint64_t pc) -> uint32_t {
@@ -1147,6 +1291,23 @@ HexStatus build_arm64_ssa(
         uint32_t last_term_inst = kNoVal;
         for (uint32_t i = out->blk_start[b]; i < out->blk_end[b]; ++i) {
           const DecInsn& d = out->dec[i];
+          // W2a: capture the register state reaching a potential call before it is lowered.
+          const uint32_t pre_insn_inst_count = out->num_insts;
+          SsaCallRegSnapshot* pending_snap = nullptr;
+          if ((d.kind == DEC_BL || d.kind == DEC_BLR || d.kind == DEC_PAC) &&
+              out->call_snaps && out->num_call_snaps < out->call_snap_cap) {
+            pending_snap = &out->call_snaps[out->num_call_snaps];
+            pending_snap->call_inst = kNoVal;
+            for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) {
+              const uint32_t s = reg_slot_gp(static_cast<uint8_t>(r));
+              pending_snap->gp[r] = (s < nslots) ? cur_val[s] : kNoVal;
+            }
+            for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
+              const uint32_t s = reg_slot_vec(static_cast<uint8_t>(v));
+              pending_snap->vec[v] = (s < nslots) ? cur_val[s] : kNoVal;
+            }
+            pending_snap->sp = (kSlotSP < nslots) ? cur_val[kSlotSP] : kNoVal;
+          }
           switch (d.kind) {
             case DEC_NOP:
             case DEC_B:
@@ -1381,7 +1542,10 @@ HexStatus build_arm64_ssa(
                 if (fl == kNoVal) return HEX_ERR_OOM;
                 if (!set_slot(kSlotFlags, fl)) return HEX_ERR_OOM;
               }
-              if (d.rd < kNumGpRegs) {
+              const bool dst_is_sp =
+                  (d.rd == 31u) && ((d.flags & DEC_FLAG_USES_SP) != 0u) &&
+                  ((d.flags & DEC_FLAG_SETS_FLAGS) == 0u);
+              if (d.rd < kNumGpRegs || dst_is_sp) {
                 uint32_t res = kNoVal;
                 if (d.subop == 1u && d.rn == 31u) {
                   res = rhs;
@@ -1390,8 +1554,9 @@ HexStatus build_arm64_ssa(
                   res = emit_bin(b, lop, d.width, lhs, rhs, d.pc);
                 }
                 if (res == kNoVal) return HEX_ERR_OOM;
-                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
-                if (d.rd == 0u) any_x0_written = true;
+                const uint32_t dst_slot = dst_is_sp ? kSlotSP : reg_slot_gp(d.rd);
+                if (!set_slot(dst_slot, res)) return HEX_ERR_OOM;
+                if (!dst_is_sp && d.rd == 0u) any_x0_written = true;
               }
               break;
             }
@@ -1680,7 +1845,8 @@ HexStatus build_arm64_ssa(
               const uint32_t addr = compute_mem_addr(b, d, &wb_base);
               if (addr == kNoVal) return HEX_ERR_OOM;
               const bool is_vec = (d.flags & DEC_FLAG_FP_SIMD) != 0u;
-              const uint32_t val = is_vec ? read_vec(d.rd) : read_gp(b, d.rd, d.width, d.pc, false);
+              const uint32_t val = is_vec ? read_vec(d.rd, static_cast<uint8_t>(d.aux <= 8u ? d.aux * 8u : 128u))
+                                          : read_gp(b, d.rd, d.width, d.pc, false);
               if (val == kNoVal) return HEX_ERR_OOM;
 
               IrInst st = make_base_inst(OP_MEM_STORE, d.width, b, d.pc);
@@ -1770,8 +1936,9 @@ HexStatus build_arm64_ssa(
               if (addr1 == kNoVal) return HEX_ERR_OOM;
 
               const bool is_vec = (d.flags & DEC_FLAG_FP_SIMD) != 0u;
-              const uint32_t val0 = is_vec ? read_vec(d.rd) : read_gp(b, d.rd, d.width, d.pc, false);
-              const uint32_t val1 = is_vec ? read_vec(d.rm) : read_gp(b, d.rm, d.width, d.pc, false);
+              const uint8_t vec_bits = static_cast<uint8_t>(d.aux <= 8u ? d.aux * 8u : 128u);
+              const uint32_t val0 = is_vec ? read_vec(d.rd, vec_bits) : read_gp(b, d.rd, d.width, d.pc, false);
+              const uint32_t val1 = is_vec ? read_vec(d.rm, vec_bits) : read_gp(b, d.rm, d.width, d.pc, false);
               if (val0 == kNoVal || val1 == kNoVal) return HEX_ERR_OOM;
               const uint8_t mf = mem_flags_from_dec(d);
 
@@ -1823,6 +1990,7 @@ HexStatus build_arm64_ssa(
               if (!set_slot(reg_slot_gp(0u), cid)) return HEX_ERR_OOM;
               if (!set_slot(kSlotMemToken, cid)) return HEX_ERR_OOM;
               any_x0_written = true;
+              if (!emit_call_clobbers(b, cid, d.pc)) return HEX_ERR_OOM;
               break;
             }
 
@@ -1840,6 +2008,7 @@ HexStatus build_arm64_ssa(
               if (!set_slot(reg_slot_gp(0u), cid)) return HEX_ERR_OOM;
               if (!set_slot(kSlotMemToken, cid)) return HEX_ERR_OOM;
               any_x0_written = true;
+              if (!emit_call_clobbers(b, cid, d.pc)) return HEX_ERR_OOM;
               break;
             }
 
@@ -2004,8 +2173,8 @@ HexStatus build_arm64_ssa(
               IrInst ins = make_base_inst(fop, d.width, b, d.pc);
               ins.reg_class = REG_CLASS_VEC;
               ins.vec_subview = d.vec_subview;
-              ins.src0 = read_vec(d.rn);
-              ins.src1 = read_vec(d.rm);
+              ins.src0 = read_vec(d.rn, 64u);
+              ins.src1 = read_vec(d.rm, 64u);
               const uint32_t res = add_inst(*out, ins);
               if (res == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
@@ -2018,9 +2187,9 @@ HexStatus build_arm64_ssa(
               ins.reg_class = REG_CLASS_VEC;
               ins.vec_subview = d.vec_subview;
               ins.subop = d.subop;
-              ins.src0 = read_vec(d.rn);
-              ins.src1 = read_vec(d.rm);
-              ins.src2 = read_vec(d.ra);
+              ins.src0 = read_vec(d.rn, 64u);
+              ins.src1 = read_vec(d.rm, 64u);
+              ins.src2 = read_vec(d.ra, 64u);
               const uint32_t res = add_inst(*out, ins);
               if (res == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
@@ -2033,7 +2202,7 @@ HexStatus build_arm64_ssa(
               IrInst ins = make_base_inst(fop, d.width, b, d.pc);
               ins.reg_class = REG_CLASS_VEC;
               ins.vec_subview = d.vec_subview;
-              ins.src0 = read_vec(d.rn);
+              ins.src0 = read_vec(d.rn, 64u);
               const uint32_t res = add_inst(*out, ins);
               if (res == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
@@ -2046,7 +2215,7 @@ HexStatus build_arm64_ssa(
               ins.vec_subview = d.vec_subview;
               ins.subop = d.aux2;  // src_subview
               ins.imm = d.aux;     // src_bits
-              ins.src0 = read_vec(d.rn);
+              ins.src0 = read_vec(d.rn, 64u);
               const uint32_t res = add_inst(*out, ins);
               if (res == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
@@ -2070,7 +2239,7 @@ HexStatus build_arm64_ssa(
                 if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
               } else {
                 ins.reg_class = REG_CLASS_GP;
-                ins.src0 = read_vec(d.rn);
+                ins.src0 = read_vec(d.rn, 64u);
                 if (d.rd < kNumGpRegs) {
                   const uint32_t res = add_inst(*out, ins);
                   if (res == kNoVal) return HEX_ERR_OOM;
@@ -2093,7 +2262,7 @@ HexStatus build_arm64_ssa(
                 if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
               } else if (d.subop == FP_MOV_REG) {
                 ins.reg_class = REG_CLASS_VEC;
-                ins.src0 = read_vec(d.rn);
+                ins.src0 = read_vec(d.rn, 64u);
                 const uint32_t res = add_inst(*out, ins);
                 if (res == kNoVal) return HEX_ERR_OOM;
                 if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
@@ -2107,7 +2276,7 @@ HexStatus build_arm64_ssa(
               } else {
                 // FP_MOV_TO_GP
                 ins.reg_class = REG_CLASS_GP;
-                ins.src0 = read_vec(d.rn);
+                ins.src0 = read_vec(d.rn, 64u);
                 if (d.rd < kNumGpRegs) {
                   const uint32_t res = add_inst(*out, ins);
                   if (res == kNoVal) return HEX_ERR_OOM;
@@ -2123,8 +2292,8 @@ HexStatus build_arm64_ssa(
               ins.reg_class = REG_CLASS_FLAGS;
               ins.vec_subview = d.vec_subview;
               ins.subop = d.subop;
-              ins.src0 = read_vec(d.rn);
-              ins.src1 = ((d.subop & 1u) != 0u) ? kNoVal : read_vec(d.rm);
+              ins.src0 = read_vec(d.rn, 64u);
+              ins.src1 = ((d.subop & 1u) != 0u) ? kNoVal : read_vec(d.rm, 64u);
               const uint32_t res = add_inst(*out, ins);
               if (res == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(kSlotFlags, res)) return HEX_ERR_OOM;
@@ -2137,8 +2306,8 @@ HexStatus build_arm64_ssa(
               ins.vec_subview = d.vec_subview;
               ins.subop = d.subop;  // cond
               ins.src0 = cur_val[kSlotFlags];
-              ins.src1 = read_vec(d.rn);
-              ins.src2 = read_vec(d.rm);
+              ins.src1 = read_vec(d.rn, 64u);
+              ins.src2 = read_vec(d.rm, 64u);
               const uint32_t res = add_inst(*out, ins);
               if (res == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
@@ -2270,6 +2439,7 @@ HexStatus build_arm64_ssa(
                 if (!set_slot(reg_slot_gp(0u), cid)) return HEX_ERR_OOM;
                 if (!set_slot(kSlotMemToken, cid)) return HEX_ERR_OOM;
                 any_x0_written = true;
+                if (!emit_call_clobbers(b, cid, d.pc)) return HEX_ERR_OOM;
               } else {
                 // PAC_BRAA / PAC_BRAB / PAC_BRAAZ (authenticated tailcall)
                 IrInst pac = make_base_inst(OP_PAC_INTRINSIC, 64u, b, d.pc);
@@ -2311,6 +2481,17 @@ HexStatus build_arm64_ssa(
               return HEX_ERR_UNSUPPORTED;
           }
           if (oom_hit) return HEX_ERR_OOM;
+          // W2a: commit the snapshot only if this word actually produced a call.
+          if (pending_snap) {
+            for (uint32_t id = pre_insn_inst_count; id < out->num_insts; ++id) {
+              const IrOp op = out->insts[id].op;
+              if (op == OP_CALL || op == OP_ICALL) {
+                pending_snap->call_inst = id;
+                ++out->num_call_snaps;
+                break;
+              }
+            }
+          }
         }
 
         // Build block terminator
@@ -2481,6 +2662,13 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         const uint32_t r = resolve(fn.terms[b].val);
         if (r != fn.terms[b].val) { fn.terms[b].val = r; changed = true; }
       }
+    }
+    // W2a: keep pre-call register snapshots pointing at canonical values (not uses; no liveness).
+    for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
+      SsaCallRegSnapshot& sn = fn.call_snaps[c];
+      for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) sn.gp[r] = resolve(sn.gp[r]);
+      for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) sn.vec[v] = resolve(sn.vec[v]);
+      sn.sp = resolve(sn.sp);
     }
 
     // 2. Trivial PHI elimination + Copy propagation + Int Const Fold + Deterministic Bit-Level FP
@@ -2755,6 +2943,23 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         mark_live(i);
       }
     }
+    if (fn.call_arg_roots != nullptr) {
+      for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
+        const SsaCallRegSnapshot& sn = fn.call_snaps[c];
+        if (sn.call_inst >= ni) continue;
+        const IrInst& call_ins = fn.insts[sn.call_inst];
+        if (call_ins.dead) continue;
+        if (!fn.cfg.reachable_mask[call_ins.block]) continue;
+        const uint64_t target = (call_ins.op == OP_CALL) ? call_ins.imm : 0ULL;
+        const uint32_t mask = fn.call_arg_roots(fn.call_arg_roots_user, sn.call_inst, target);
+        for (uint32_t i = 0u; i <= 8u; ++i) {
+          if (mask & (1u << i)) mark_live(sn.gp[i]);
+        }
+        for (uint32_t j = 0u; j < 8u; ++j) {
+          if (mask & (1u << (16u + j))) mark_live(sn.vec[j]);
+        }
+      }
+    }
 
     uint32_t wh = 0u;
     while (wh < wt) {
@@ -2779,6 +2984,14 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     }
 
     if (!changed) break;
+  }
+
+  // W2a: final canonicalization of pre-call snapshots (covers replacements made in the last round).
+  for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
+    SsaCallRegSnapshot& sn = fn.call_snaps[c];
+    for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) sn.gp[r] = resolve(sn.gp[r]);
+    for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) sn.vec[v] = resolve(sn.vec[v]);
+    sn.sp = resolve(sn.sp);
   }
 
   // Recompute use_count, live_inst_count, max_param_count, and return width

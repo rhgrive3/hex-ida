@@ -1,113 +1,138 @@
 # Hex Architecture Consolidation Ledger
 
-> Single source of truth for progress, fact verification, size budgets, telemetry, conformance vectors, exact-SHA CI evidence, and checkpoints (EP-030).
+> Single source of truth for progress, fact verification, size budgets, telemetry, conformance vectors, exact-SHA CI evidence, final regression results, and checkpoints (EP-030).
 > Design specification: `docs/HEX_ARCH_CONSOLIDATION_IMPLEMENTATION_PROMPT.md` (branch `claude/hex-ida-architecture-design-ev9u1w` @ `b6ebc12cfa1f792b1bf211cf366614ff1abd98b9`).
-> Base `main` SHA: `6ec81099643677c43ae72ad165f31fc5a8a2095e`.
+> Base `main` SHA: `6ec81099643677c43ae72ad165f31fc5a8a2095e` → Consolidated `main` SHA (through Phase 6b): `6cc54d85957f8ee9cd7aaf7ba51b272984a007ef`.
 
-## 1. §1 Fact Re-verification (`main @ 6ec81099643677c43ae72ad165f31fc5a8a2095e`)
+## 1. §1 Fact Re-verification & Post-Consolidation State
 
-| §1 Item | Design Doc Statement | Re-verified on `main @ 6ec8109` | Delta / Note |
+| §1 Item | Baseline (`main @ 6ec8109`) | Post-Phase 6b (`main @ 6cc54d859`) | Status / Note |
 |---|---|---|---|
-| ARM64 decompile paths | T0 (`kMaxParityWords=16`) + `kPasses[0..13]` + `ida_style_pipeline` + text-level `user_context` | Confirmed (`cpp/src/engine_runtime.cpp:45,76-90,113-128,856-`) | Exact match |
-| `arm64_general_emit.cpp` / `arm64_ir_pipeline.cpp` lines | 16,886 / 4,390 | 16,886 / 4,390 | Exact match |
-| `mini_arm64_emu.cpp` / `mini-arm64-emu.js` lines | 1,262 / 1,505 | 1,262 / 1,505 | Exact match |
-| 450-line gate | Not found in `cpp/src` or `js/decompiler` | **Confirmed: 0 line gates exist in the entire repo** (all 23 hits of `\b450\b`/`450u` across `cpp/`, `js/`, `userscript/`, `tools/`, `tests/`, `docs/` are UI click suppression ms, behavior/RMW weights, HexSig thresholds, or test literals) | Closed in Phase 0 |
-| 600 / 1500 / 2000 line gates | 600 (`ida_style_pipeline.cpp:1804,1808,1884`, JS `ida-style.js:5734,5834`, `ida-style-wasm-bridge.js:882`, `ida-names.js:1713`), 1500 (`:1767`), 2000 (`:1706`) | Confirmed (10 locations across C++/JS incl. `js/decompiler/ida-style.js:2973,4324` and `cpp/include/hex_ida_style.hpp:43`) | Exact match |
-| `cpp/tests/*_native.cpp` count | 37 (+ fuzz 1) | 37 on `main` → **38** after P0 (`test_mini_arm64_emu_native.cpp` added); 0 sanitizer jobs on `main` | +1 native test & `--sanitize` added in P0 |
-| Mutable `g_*` definitions in `cpp/src` | ~315 | **142** global-scope mutable `g_*` across 29 files (**135** WASM-active, 7 native-only `#if !defined(__wasm__)`, +1 fn-local `static` `g_rust_legacy_tmp` in `llvm_demangle_wasm.cpp:1054`). Top: `engine_runtime.cpp` (19), `image_store.cpp` (11), `llvm_demangle_wasm.cpp` (10), `x86_64_decomp.cpp` (10). 4-way split: (a) constexpr 0, (b) per-call session 37, (c) engine-lifetime cache 60, (d) BSS buffer 45. | Refined by AST/token audit (S2) |
-| `js/` file count & `getHexEngineExports` callers | 1,171 `.js` files; 33 importers | 1,171 `.js` files; 34 files reference `getHexEngineExports` | +1 reference |
-| Direct `memory.grow(` callers in `js/` | 7+ files | Exactly 7 files (`wasm-abi-scanner.js:125`, `wasm-behavior-classifier.js:127`, `wasm-callgraph-metrics.js:421`, `wasm-const-table-scanner.js:221`, `wasm-func-fingerprint.js:66`, `wasm-jumptable-scanner.js:122`, `wasm-x86-64-rmw-scanner.js:67`) | Exact match |
-| `wasm/hex_engine.wasm` size & exports | raw 2,787,853 B / gzip 956,072 B / 0 imports | Confirmed raw 2,787,853 B / Node gzip-9 956,072 B / 0 imports / **292 exports** (1 memory + 291 funcs), **189 initial pages** (11.81 MiB). `docs/HEX_MASTER_ARCHITECTURE.md:46` lagged at 288 exports & 168 initial pages → updated in P0 to **293 exports** (1 memory + 292 funcs) & 189 initial pages. | Doc synced in P0 |
-| `js/core/hex-engine-wasm.js` size | 3.73 MB | 3,726,130 B raw / 1,305,410 B gzip-9 | Exact match |
+| ARM64 decompile paths | T0 (`kMaxParityWords=16`) + `kPasses[0..13]` + `ida_style_pipeline` + text-level `user_context` | **Single unified ARM64 IR pipeline** (`arm64_ir_pipeline.cpp`, Tier 13) with native `UserDecompileContext` inside `ir_naming` / `ir_objc_swift`; `kPasses[0..11]`, T0 emitter, and `arm64_general_emit.cpp` retired | Consolidated (P6a/P6b) |
+| `arm64_general_emit.cpp` / `arm64_ir_pipeline.cpp` | 16,886 / 4,390 lines | `arm64_general_emit.cpp` **removed**; `arm64_ir_pipeline.cpp` delegates directly to unified IR (`arm64_decode` → `ir_ssa` → `ir_c_backend`) | Retired in P6b |
+| `mini_arm64_emu.cpp` / `mini-arm64-emu.js` | 1,262 / 1,505 lines (37 vectors; 19 P7 fail-closed) | 0-import softfloat FP/SIMD + `HexArm64EmuStateV2`, **91/91 vectors** (18 P0 + 73 P7) WASM/JS bit-exact parity | Completed (P7) |
+| 450-line gate | 0 line gates in repo (all 23 hits of `450` were non-gate constants) | 0 line gates | Closed in P0 |
+| 600 / 1500 / 2000 line gates | 10 locations across C++/JS (`ida_style_pipeline.cpp` / `ida-style.js` etc.) | ARM64 no longer routes through `ida_style_pipeline` text post-processing; `ida_*.cpp` retained strictly for `x86_64` | ARM64 closed; `x86_64` tracked in §9 |
+| `cpp/tests/*_native.cpp` count | 37 (+ fuzz 1), 0 sanitizer jobs | **51/51** native tests PASS + **51/51** ASan+UBSan (`--sanitize`) PASS in CI | Expanded & gated (P0–P6b) |
+| Mutable `g_*` definitions in `cpp/src` | 142 across 29 files (baseline ratchet 136 in P8b) | **131** mutable `g_*` across **29** files (`tools/validation/mutable-globals-baseline.json` ratcheted 136 → **131**, delta `-5` from retiring `arm64_general_emit.cpp`) | Ratcheted (P8b → P6b) |
+| Direct `memory.grow(` callers in `js/` | 7 files | **0** unauthorized callers across 1,185 JS files (`node tools/validation/wasm-memory-access.mjs` PASS; centralized via `WasmPageBroker`) | Closed (P8a/P8b) |
+| `wasm/hex_engine.wasm` size & exports | raw 2,787,853 B / gzip 956,072 B / 0 imports / 292 exports / 189 initial pages | **raw 2,441,033 B** (`-346,820 B` / `-338.7 KiB`) / **gzip 876,687 B** (`-79,385 B` / `-77.5 KiB`) / **0 imports** / **299 exports** (1 mem + 298 fn) / **188 initial pages** (11.75 MiB) / **65 compiled C++20 units** | `net <= 0` PASS; `docs/HEX_MASTER_ARCHITECTURE.md` synced |
 
-## 2. Engine Limits Inventory (Baseline `main @ 6ec8109`)
+## 2. Engine Limits Inventory (Post-Phase 6b `main @ 6cc54d859`)
 
-| Category | Constant / Flag | Location (`file:line`) | Value | Reason |
+| Category | Constant / Flag | Location | Value | Reason |
 |---|---|---|---|---|
-| Decompiler max words | `HEX_ENGINE_MAX_DECOMP_WORDS` | `cpp/src/engine_runtime.hpp:28` | `8192u` | `hex_engine_decompile_arm64` cap (`HEX_ERR_RESOURCE_LIMIT`) |
-| General emitter cap | `kMaxGeneralWords` | `cpp/src/decompiler/passes/arm64_general_emit.cpp:49` | `8192u` | `try_emit_arm64_general` input cap |
-| IR pipeline caps | `kMaxWords` / `kMaxBlocks` / `kMaxStackSlots` | `cpp/src/decompiler/passes/arm64_ir_pipeline.cpp:16-18` | `512u` / `512u` / `64u` | Fixed IR arrays (to be arena-sized in P2) |
-| IR pipeline caps | `kMaxInsts` / `kMaxPhiArgs` / `kMaxTextBytes` / `kMaxLineMap` | `cpp/src/decompiler/passes/arm64_ir_pipeline.cpp:23-26` | `4096u` / `4096u` / `256 KiB` / `2048u` | Scratch/output fixed caps |
-| T0 parity cap | `kMaxParityWords` | `cpp/src/engine_runtime.cpp:45` | `16u` | Straight-line strict T0 cap |
-| ABI scanner cap | `kMaxFuncInsns` | `cpp/src/analysis/abi_param_scanner.cpp:36` | `4096u` | Currently silent clamp → explicit `truncated` in P3 |
-| Runtime profile | `HEX_MOBILE_MAX_SIG_NODES` / `HEX_DESKTOP_MAX_SIG_NODES` | `cpp/include/hex_runtime_profile.hpp:31,40` | `8192u` / `65536u` | Mobile (8 MiB) vs Desktop (48 MiB) type arena |
-| HEX-SIG caps | `kMaxPackBytes` / `kMaxIndexEntries` / `kMaxBatchReqs` / `kMaxStructInsns` | `cpp/src/analysis/hexsig_engine.cpp:8-11` | `224 KiB` / `4096u` / `256u` / `4096u` | Slot 4 / static BSS caps |
-| User context caps | `NAMES`/`VAR_RENAMES`/`VAR_TYPES`/`STRUCT_FIELDS`/`VAR_STRUCTS`/`COMMENTS` | `cpp/src/decompiler/user_context.hpp:19-24` | `64/64/64/128/32/64` | Zero-heap fixed storage |
-| User context string caps | `IDENT`/`SYMBOL`/`TYPE`/`COMMENT` | `cpp/src/decompiler/user_context.hpp:27-30` | `64/128/96/192` | Security boundary NUL-terminated lengths |
-| User context out buf | `kUserContextOutBufCap` | `cpp/src/decompiler/user_context_apply.hpp:14` | `256 KiB` | Shared BSS buffer |
-| WASM link / budgets | `stack-size` / `max-memory` / `RAW` / `GZIP` | `scripts/build-wasm.mjs:518-519,541-542` | `1 MiB` / `64 MiB` / `4 MiB` / `1.5 MiB` | Linear memory & delivery budgets |
+| Decompiler max words | `HEX_ENGINE_MAX_DECOMP_WORDS` | `cpp/src/engine_runtime.hpp` | `8192u` | `hex_engine_decompile_arm64` cap (`HEX_ERR_RESOURCE_LIMIT`); unified IR SSA handles up to 8192 words & irreducible CFGs |
+| Legacy ARM64 caps | `kMaxGeneralWords` / `kMaxParityWords` | *(retired in P6b)* | N/A | `arm64_general_emit.cpp` and T0 Resident IR emitter retired |
+| IR pipeline output caps | `kMaxTextBytes` / `kMaxLineMap` | `cpp/src/decompiler/passes/arm64_ir_pipeline.cpp` | `256 KiB` / `2048u` | Arena-backed output bounds |
+| ABI scanner v2 | `kMaxFuncInsns` / 56 B record | `cpp/src/analysis/abi_param_scanner.cpp` | `4096u` | Explicit `truncated` completeness flag (no silent clamp; P3) |
+| Runtime profile | `HEX_MOBILE_MAX_SIG_NODES` / `HEX_DESKTOP_MAX_SIG_NODES` | `cpp/include/hex_runtime_profile.hpp` | `8192u` / `65536u` | Mobile (8 MiB) vs Desktop (48 MiB) type arena |
+| HEX-SIG caps | `kMaxPackBytes` / `kMaxIndexEntries` / `kMaxBatchReqs` / `kMaxStructInsns` | `cpp/src/analysis/hexsig_engine.cpp` | `224 KiB` / `4096u` / `256u` / `4096u` | Slot 4 / static BSS caps |
+| User context caps | `NAMES`/`VAR_RENAMES`/`VAR_TYPES`/`STRUCT_FIELDS`/`VAR_STRUCTS`/`COMMENTS` | `cpp/src/decompiler/user_context.hpp` | `64/64/64/128/32/64` | Zero-heap fixed storage, applied natively in IR naming/ObjC-Swift |
+| WASM link / budgets | `stack-size` / `max-memory` / `RAW` / `GZIP` | `scripts/build-wasm.mjs` | `1 MiB` / `64 MiB` / `4 MiB` / `1.5 MiB` | Linear memory & delivery budgets (`--max-memory` kept at 64 MiB pending iPadOS Safari real-device proof) |
 
-## 3. Size Budget Ledger (G2: raw <= 4 MiB, gzip <= 1.5 MiB, Phase 6 net <= 0 vs P0)
+## 3. Size Budget Ledger (G2: raw <= 4 MiB, gzip <= 1.5 MiB, Phase 6 net <= 0 vs Baseline)
 
-| Phase / Milestone | Exact SHA | Raw Bytes | Raw Delta vs Base | Gzip-9 Bytes (Node) | Gzip Delta vs Base | Exports | Imports | Status |
-|---|---|---:|---:|---:|---:|---:|---:|---|
-| Baseline (`main`) | `6ec81099643677c43ae72ad165f31fc5a8a2095e` | 2,787,853 | 0 | 956,072 | 0 | 292 (1 mem + 291 fn) | 0 | BASELINE |
-| Phase 0 (candidate) | *pending commit* | 2,787,988 | +135 | 956,147 | +75 | 293 (1 mem + 292 fn) | 0 | OK |
+| Phase / Milestone | PR | Exact `main` SHA | Raw Bytes | Raw Delta vs Base | Gzip-9 Bytes (Node) | Gzip Delta vs Base | Exports | Imports | Status |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|
+| Baseline (`main`) | — | `6ec81099643677c43ae72ad165f31fc5a8a2095e` | 2,787,853 | 0 | 956,072 | 0 | 292 (1 mem + 291 fn) | 0 | BASELINE |
+| Phase 0 | #9873 | `12b7d73519c7bad18498692b8d798022a278a234` | 2,810,148 | +22,295 | 964,470 | +8,398 | 293 (1 mem + 292 fn) | 0 | PASS |
+| Phase 1 | #9875 | `9ebd92cf25063fcb4edb1d8ab100a0c3c9d68cef` | 2,810,681 | +22,828 | 964,637 | +8,565 | 293 (1 mem + 292 fn) | 0 | PASS |
+| Phase 9a | #9876 | `35affbc3172cbf39ddf870ef0d47388a09dd7b72` | 2,794,436 | +6,583 | 962,929 | +6,857 | 293 (1 mem + 292 fn) | 0 | PASS |
+| Phase 8a | #9877 | `becb14f69f5798884614cd643103be8138a4539d` | 2,810,681 | +22,828 | 964,637 | +8,565 | 293 (1 mem + 292 fn) | 0 | PASS |
+| Phase 2a | #9881 | `4c50d85f0aeb27e6519e42ada4777e03ef1bfb9d` | 2,819,116 | +31,263 | 968,567 | +12,495 | 293 (1 mem + 292 fn) | 0 | PASS |
+| Phase 7 | #9880 | `74c205b046ad245e8b7e9cc5f15caed837d598b2` | 2,877,964 | +90,111 | 984,722 | +28,650 | 296 (1 mem + 295 fn) | 0 | PASS |
+| Phase 2b | #9892 | `f6bbb5d4852f6b7f4e0d8e031b1d0b540e12603e` | 2,949,386 | +161,533 | 1,006,839 | +50,767 | 298 (1 mem + 297 fn) | 0 | PASS |
+| Phase 3 | #9893 | `e9364b24b9a13a3c86d67a36105c3c1b97e9fbe6` | 2,951,403 | +163,550 | 1,007,766 | +51,694 | 299 (1 mem + 298 fn) | 0 | PASS |
+| Phase 5 | #9894 | `2231e9df5463e2f8e24703b0e2bd66642ff3f351` | 2,951,403 | +163,550 | 1,007,768 | +51,696 | 299 (1 mem + 298 fn) | 0 | PASS |
+| Phase 4 | #9896 | `6c62486f9b176d9bcb0139eaf441724b77f799da` | 2,951,806 | +163,953 | 1,007,845 | +51,773 | 299 (1 mem + 298 fn) | 0 | PASS |
+| Phase 8b/9bc | #9897 | `6ab8cfd13755b3b786493d0c6fbf2d4a7c77a3af` | 2,951,806 | +163,953 | 1,007,845 | +51,773 | 299 (1 mem + 298 fn) | 0 | PASS |
+| Phase 6a | #9900 | `358d96b4137140e95e4bc6be2c8e4d3b338e2617` | 2,996,263 | +208,410 | 1,026,078 | +70,006 | 299 (1 mem + 298 fn) | 0 | PASS (pre-retirement) |
+| **Phase 6b (Final)** | **#9903** | **`6cc54d85957f8ee9cd7aaf7ba51b272984a007ef`** | **2,441,033** | **-346,820 (-338.7 KiB)** | **876,687** | **-79,385 (-77.5 KiB)** | **299 (1 mem + 298 fn)** | **0** | **PASS (`net <= 0`)** |
 
-## 4. Golden Corpus Tier Distribution (Phase 0 Baseline — 45 Functions, 100% Deterministic)
+## 4. Golden Corpus Tier Distribution (Final — 45 Functions, 100% Unified IR)
 
-| Tier ID | Path | Functions |
-|---:|---|---:|
-| 0 | `T0` (Resident IR → `c_emitter`) | 4 |
-| 1 | `kPasses[0]` (`simple`) | 4 |
-| 2 | `kPasses[1]` (`memory`) | 5 |
-| 3 | `kPasses[2]` (`branch_loop`) | 2 |
-| 4 | `kPasses[3]` (`fp_atomic`) | 4 |
-| 5 | `kPasses[4]` (`calls`) | 2 |
-| 6 | `kPasses[5]` (`frame_bl`) | 3 |
-| 7 | `kPasses[6]` (`frame_vcall`) | 2 |
-| 8 | `kPasses[7]` (`frame_branch_bl`) | 1 |
-| 9 | `kPasses[8]` (`frame_multicall`) | 1 |
-| 10 | `kPasses[9]` (`objc`) | 3 |
-| 11 | `kPasses[10]` (`udf_tail`) | 2 |
-| 12 | `kPasses[11]` (`global_thunk`) | 2 |
-| 13 | `kPasses[12]` (`ir_pipeline`) | 4 |
-| 14 | `kPasses[13]` (`general`) | 6 |
-| **Total** | **All 15 tiers covered** | **45** |
+| Tier ID | Path | Phase 0 Baseline | Post-Phase 6b Final |
+|---:|---|---:|---:|
+| 0 | `T0` (Resident IR → `c_emitter`, retired in P6b) | 4 | 0 |
+| 1–12 | `kPasses[0..11]` (specialized passes, retired in P6b) | 31 | 0 |
+| **13** | **`ir_pipeline` (Unified ARM64 IR Pipeline)** | **4** | **45** |
+| 14 | `kPasses[13]` (`arm64_general_emit`, retired in P6b) | 6 | 0 |
+| **Total** | **All 15 original target categories preserved** | **45** | **45 (100% Tier 13)** |
+
+- Determinism (2× run byte match): **45/45 (100.0%)**
+- Shadow parity (`HEX_EMIT_FLAG_IR_SHADOW = 256`): **45/45 (100.0%)**, `g8_byte_identical=true`, `g8_mismatch_count=0`
+- Quality totals: `goto=0`, `cast=0`, `lines=415`, `unknown_insn=0`
 
 ## 5. Conformance Vector Counts & Shadow Metrics
 
-| Suite | File(s) | Vector Count | Status |
+| Suite | File(s) | Vector Count | Status (`main @ 6cc54d859`) |
 |---|---|---:|---|
-| Golden Decompiler Snapshot | `tests/fixtures/decomp-golden/manifest.json` | 45 functions (15 tiers) | PASS (2× byte-exact) |
-| ARM64 ABI Vectors (AAPCS64 + Darwin) | `tests/fixtures/abi-vectors/arm64-{aapcs64,darwin}.json` | 166 (83 + 83) | PASS (`--check` 2×) |
-| ARM64 Emulator Vectors | `tests/fixtures/emu-vectors/arm64-fp-simd.jsonl` | 37 (18 P0 + 19 P7 scaffold) | PASS (P0 bit-exact, P7 fail-closed) |
-| IR Shadow Mode (Phase 2+) | — | N/A (starts Phase 2) | PENDING |
+| Golden Decompiler Snapshot | `tests/fixtures/decomp-golden/manifest.json` | 45 functions (15 original categories → 100% Tier 13) | PASS (45/45, 2× byte-exact) |
+| IR Shadow Parity Gate | `tools/decompiler/golden-snapshot.mjs --verify --shadow-report` | 45/45 (100%) | PASS (`g8_byte_identical=true`, 0 mismatches) |
+| ARM64 ABI Vectors (AAPCS64 + Darwin) | `tests/fixtures/abi-vectors/arm64-{aapcs64,darwin}.json` | 166 (83 + 83) | PASS (`--check` + WASM === JS 166/166) |
+| ARM64 Emulator Vectors | `tests/fixtures/emu-vectors/arm64-fp-simd.jsonl` | 91 (18 P0 + 73 P7) | PASS (91/91 WASM v2 === JS bit-exact, 2× deterministic) |
 
 ## 6. `ida_style_pipeline` Stages → Phase 5 IR Module Mapping
 
-| Stage (`ida_style_pipeline.cpp`) | Current Gate | Phase 5 IR Owner |
-|---|---|---|
-| Input mask / signature parse / prelude | `<= 1 MiB` | `c_printer` + `ir_types` |
-| One-liner expand / decl split / NEON rewrite | `!reexecutable` | `c_printer` + `ir_expr_simplify` |
-| Stage 1a/1b: state-machine & loop structuring | `<= 2000` lines + budget | `ir_structurer` |
-| Frame canary drop & stack slot promotion | `opt_promote_frame` | `ir_ssa` + `ir_types` |
-| NZCV flag folding | none | `ir_expr_simplify` + `ir_ssa` |
-| Pre-tidy opt (webs, prop, DCE, 64→32 narrow, `v1..vN`, retype) | budget | `ir_ssa` + `ir_expr_simplify` + `ir_types` + `ir_naming` |
-| Stage: `tidyExpressions` | budget | `ir_expr_simplify` + `ir_types` |
-| Stage 2: `rewritePointers` | `<= 1500` lines + budget | `ir_types` + `ir_expr_simplify` + `c_printer` |
-| Post-tidy polish, const store coalesce, paren strip | budget | `ir_ssa` + `ir_expr_simplify` + `c_printer` |
-| Stage 4: `annotateNames` + `stringAt` | `<= 600` lines + budget | `ir_naming` + `ir_objc_swift` |
-| `PHASE_POST_NAMES` ctrl + Stage 5: `polishLayout` | `<= 600` lines + budget | `ir_structurer` + `c_printer` |
+| Stage (`ida_style_pipeline.cpp`) | Legacy Gate | Phase 5 IR Owner | ARM64 Status |
+|---|---|---|---|
+| Input mask / signature parse / prelude | `<= 1 MiB` | `c_printer` + `ir_types` | Migrated (P5/P6b) |
+| One-liner expand / decl split / NEON rewrite | `!reexecutable` | `c_printer` + `ir_expr_simplify` | Migrated (P5/P6b) |
+| Stage 1a/1b: state-machine & loop structuring | `<= 2000` lines + budget | `ir_structurer` | Migrated (P5/P6b) |
+| Frame canary drop & stack slot promotion | `opt_promote_frame` | `ir_ssa` + `ir_types` | Migrated (P5/P6b) |
+| NZCV flag folding | none | `ir_expr_simplify` + `ir_ssa` | Migrated (P5/P6b) |
+| Pre-tidy opt (webs, prop, DCE, 64→32 narrow, `v1..vN`, retype) | budget | `ir_ssa` + `ir_expr_simplify` + `ir_types` + `ir_naming` | Migrated (P5/P6b) |
+| Stage: `tidyExpressions` | budget | `ir_expr_simplify` + `ir_types` | Migrated (P5/P6b) |
+| Stage 2: `rewritePointers` | `<= 1500` lines + budget | `ir_types` + `ir_expr_simplify` + `c_printer` | Migrated (P5/P6b) |
+| Post-tidy polish, const store coalesce, paren strip | budget | `ir_ssa` + `ir_expr_simplify` + `c_printer` | Migrated (P5/P6b) |
+| Stage 4: `annotateNames` + `stringAt` | `<= 600` lines + budget | `ir_naming` + `ir_objc_swift` | Migrated (P5/P6b) |
+| `PHASE_POST_NAMES` ctrl + Stage 5: `polishLayout` | `<= 600` lines + budget | `ir_structurer` + `c_printer` | Migrated (P5/P6b) |
+
+> Note: `cpp/src/decompiler/ida_style_*.cpp` remains compiled solely for `x86_64` decompilation until `x86_64` is migrated onto the unified IR pipeline (see §9).
 
 ## 7. Phase Status & Exact-SHA Evidence
 
-| Phase | Track | Status | Exact SHA | CI Run ID(s) | Conclusion | Blocker (1 sentence) |
+| Phase | Track | PR | Status | Exact `main` SHA | CI Result | Summary / Residual Scope |
 |---|---|---|---|---|---|---|
-| P0 | All | IN_PROGRESS (local gates verifying) | *pending commit* | *pending push* | Local: 38/38 native, 38/38 ASan+UBSan, 0-import WASM, 45/45 golden, 166 ABI, 37 emu | None |
-| P1 | A | PENDING (blocked on P0 exact-SHA) | — | — | — | Waiting on P0 exact-SHA completion. |
-| P2 | A | PENDING | — | — | — | Waiting on P1. |
-| P3 | A | PENDING | — | — | — | Waiting on P2. |
-| P4 | A | PENDING | — | — | — | Waiting on P3. |
-| P5 | A | PENDING | — | — | — | Waiting on P4. |
-| P6 | A | PENDING | — | — | — | x86_64 の IR 化が無い限り、JS_PARITY ビットと ida_*.cpp を完全削除できない。 |
-| P7 | B | PENDING (after P0) | — | — | — | Waiting on P0 exact-SHA completion. |
-| P8a | C | PENDING (after P0) | — | — | — | Waiting on P0 exact-SHA completion. |
-| P8b | A/C | PENDING (after P6) | — | — | — | Waiting on P6 and iPadOS Safari real-device memory-grow proof for raising `--max-memory`. |
-| P9a | C | PENDING (after P0) | — | — | — | Waiting on P0 exact-SHA completion. |
-| P9b | C | PENDING (after P9a) | — | — | — | Waiting on P9a. |
-| P9c | C | PENDING (after P9b) | — | — | — | Waiting on P9b. |
+| P0 | All | [#9873](https://github.com/rhgrive3/hex-ida/pull/9873) | COMPLETED | `12b7d73519c7bad18498692b8d798022a278a234` | PASS | Fact audit, golden corpus (45), ABI vectors (166), emu vectors, ASan+UBSan CI, `last_tier` export |
+| P1 | A | [#9875](https://github.com/rhgrive3/hex-ida/pull/9875) | COMPLETED | `9ebd92cf25063fcb4edb1d8ab100a0c3c9d68cef` | PASS | `DecompSession` encapsulation & deterministic per-call session isolation |
+| P9a | C | [#9876](https://github.com/rhgrive3/hex-ida/pull/9876) | COMPLETED | `35affbc3172cbf39ddf870ef0d47388a09dd7b72` | PASS | TypeScript check ratchet & JS module boundary hardening |
+| P8a | C | [#9877](https://github.com/rhgrive3/hex-ida/pull/9877) | COMPLETED | `becb14f69f5798884614cd643103be8138a4539d` | PASS | JS `WasmPageBroker` & `wasm-memory-access.mjs` lint (0 unauthorized `memory.grow`) |
+| P2a | A | [#9881](https://github.com/rhgrive3/hex-ida/pull/9881) | COMPLETED | `4c50d85f0aeb27e6519e42ada4777e03ef1bfb9d` | PASS | ARM64 IR decode & `ir_core.hpp` expansion |
+| P7 | B | [#9880](https://github.com/rhgrive3/hex-ida/pull/9880) | COMPLETED | `74c205b046ad245e8b7e9cc5f15caed837d598b2` | PASS | ARM64 FP/SIMD 0-import softfloat, `HexArm64EmuStateV2`, 91/91 WASM/JS parity |
+| P2b | A | [#9892](https://github.com/rhgrive3/hex-ida/pull/9892) | COMPLETED | `f6bbb5d4852f6b7f4e0d8e031b1d0b540e12603e` | PASS | IR SSA builder/optimizer, shadow probe, 8192-word irreducible CFG support |
+| P3 | A | [#9893](https://github.com/rhgrive3/hex-ida/pull/9893) | COMPLETED | `e9364b24b9a13a3c86d67a36105c3c1b97e9fbe6` | PASS | ARM64 ABI classifier (166/166), scanner v2 (56 B, explicit `truncated`), IR call ABI |
+| P5 | A | [#9894](https://github.com/rhgrive3/hex-ida/pull/9894) | COMPLETED | `2231e9df5463e2f8e24703b0e2bd66642ff3f351` | PASS | AST structurer, C printer, expression naming / ObjC-Swift, IR C backend |
+| P4 | A | [#9896](https://github.com/rhgrive3/hex-ida/pull/9896) | COMPLETED | `6c62486f9b176d9bcb0139eaf441724b77f799da` | PASS | TIL internal C++ API, IR `TypeEnv` / `TypePropagation`, deterministic budget gates |
+| P8b/9bc | A/C | [#9897](https://github.com/rhgrive3/hex-ida/pull/9897) | COMPLETED | `6ab8cfd13755b3b786493d0c6fbf2d4a7c77a3af` | PASS | C++ `PageBroker`, `HexEngineCtx`, mutable-globals ratchet (136), ESM web bundle & WASM loader tests |
+| P6a | A | [#9900](https://github.com/rhgrive3/hex-ida/pull/9900) | COMPLETED | `358d96b4137140e95e4bc6be2c8e4d3b338e2617` | PASS (13 pass, 2 skipped) | ARM64 IR primary cutover, 45/45 Tier 13 & 45/45 shadow parity (`g8_byte_identical=true`) |
+| P6b | A | [#9903](https://github.com/rhgrive3/hex-ida/pull/9903) | COMPLETED | `6cc54d85957f8ee9cd7aaf7ba51b272984a007ef` | PASS (13 pass, 2 skipped) | Retired `kPasses[0..11]`, ARM64 T0, `arm64_general_emit.cpp`; WASM `-346,820 B` raw / `-79,385 B` gzip (`net <= 0`), mutable globals 136 → 131 |
 
-## 8. Checkpoints (EP-030)
+## 8. Final Full Regression Evidence (`main @ 6cc54d85957f8ee9cd7aaf7ba51b272984a007ef`)
 
-- **2026-12-02 (P0 Local Integration)**: Verified all §1 facts on `main @ 6ec81099643677c43ae72ad165f31fc5a8a2095e`; confirmed 0 occurrences of 450-line gate; merged S3 (166 ABI vectors), S7 (37 emu vectors + conformance test), S10 (45-function golden snapshot); implemented `--sanitize` ASan+UBSan mode (38/38 PASS, 0 UB), `.github/workflows/cpp-native-tests.yml` sanitize job, `hex_engine_decompile_last_tier()` export (293 exports, 0 imports, +135 B raw / +75 B gzip), `test_mini_arm64_emu_native.cpp`, and `tier-telemetry.test.mjs`. Next: run full `npm run check`, capability-truth/preflight, userscript rebuild zero-diff check, push branch, and trigger exact-SHA CI.
+| # | Command | Result | Exact Measured Output |
+|---:|---|---|---|
+| 1 | `npm run test:cpp-native` | **PASS** | `51/51 passed, 0 failed` (62 library units) |
+| 2 | `node scripts/run-cpp-native-tests.mjs --sanitize` | **PASS** | `51/51 passed, 0 failed` (clang++ ASan+UBSan) |
+| 3 | `node tools/decompiler/golden-snapshot.mjs --verify --shadow-report /tmp/final-shadow.json` | **PASS** | `45/45` PASS, determinism `45/45 (100.0%)`, tier `13: 45`, `g8_byte_identical=true (mismatches=0)`, `goto=0, cast=0, lines=415, unknown_insn=0` |
+| 4 | `node tools/abi/gen-abi-vectors.mjs --check` | **PASS** | `arm64-aapcs64.json` (83 vectors) + `arm64-darwin.json` (83 vectors) = `166/166` |
+| 5 | `node --test tests/abi/arm64-abi-wasm-js-conformance.test.mjs tests/wasm-abi-scanner.test.mjs` | **PASS** | `13/13 passed, 0 failed` (166/166 WASM === JS ABI conformance + scanner v2) |
+| 6 | `node --test tests/arm64-emu-wasm-js-conformance.test.mjs` | **PASS** | `4/4 passed, 0 failed` (91/91 P0+P7 vectors WASM v2 === JS bit-exact) |
+| 7 | `node --test tests/decompiler/tier-telemetry.test.mjs tests/decompiler/ir-shadow-gate.test.mjs tests/decompiler/x86_64-wasm-coverage.test.mjs tests/performance/wave7-expanded-parity.test.mjs` | **PASS** | `17/17 passed, 0 failed` |
+| 8 | `node tests/decompiler/run.mjs` | **PASS** | `19/19 files passed` |
+| 9 | `node tools/validation/no-mutable-globals.mjs` | **PASS** | `131 mutable g_* across 29 files (baseline: 131, delta: 0)` |
+| 10 | `node tools/validation/wasm-memory-access.mjs && node --test tests/wasm-page-broker.test.mjs` | **PASS** | `1185 js files checked, 0 unauthorized memory.grow calls` + `3/3 passed` |
+| 11 | `NODE_OPTIONS=--experimental-global-webcrypto node --test tests/phase6/foundation/capability-truth.test.mjs tests/phase9/foundation/preflight.test.mjs` | **PASS** | `13/13 passed, 0 failed` |
+
+## 9. Out-of-Scope Items, Residual Blockers & Checkpoints (EP-030)
+
+### Out-of-Scope / Residual Blockers (Fact-Based)
+1. **`x86_64` IR Migration (sole blocker for removing `HEX_EMIT_FLAG_JS_PARITY` & `ida_style_*.cpp`)**: On ARM64, `HEX_EMIT_FLAG_JS_PARITY` is a no-op and all 45 golden functions run on the unified IR pipeline (Tier 13). Complete deletion of the `HEX_EMIT_FLAG_JS_PARITY` flag bit and `cpp/src/decompiler/ida_style_*.cpp` remains blocked solely on migrating the `x86_64` decompiler to the unified IR pipeline.
+2. **WASM `--max-memory` Ceiling (`64 MiB` / 1024 pages)**: Raising `--max-memory` above `64 MiB` remains intentionally gated on real-device iPadOS Safari `WebAssembly.Memory.prototype.grow()` stability evidence; until then, `scripts/build-wasm.mjs` preserves the `64 MiB` ceiling and `WasmPageBroker` enforces structured soft-limit errors.
+3. **Remaining `cpp/src` Mutable Globals (131 across 29 files)**: Ratcheted down from 136 → 131 in Phase 6b (`arm64_general_emit.cpp` retirement) and enforced by `tools/validation/no-mutable-globals.mjs`; further reduction to zero requires migrating remaining engine-lifetime caches and BSS buffers into `HexEngineCtx` in follow-up work.
+
+### Checkpoints (EP-030)
+- **2026-12-02 (P0 Local Integration)**: Verified all §1 facts on `main @ 6ec81099643677c43ae72ad165f31fc5a8a2095e`; confirmed 0 occurrences of 450-line gate; merged S3 (166 ABI vectors), S7 (37 emu vectors + conformance test), S10 (45-function golden snapshot); added `--sanitize` ASan+UBSan mode and `hex_engine_decompile_last_tier()`.
+- **2026-12-03 (P0–P9c Consolidation Complete)**: Sequentially merged P0 (#9873), P1 (#9875), P9a (#9876), P8a (#9877), P2a (#9881), P7 (#9880), P2b (#9892), P3 (#9893), P5 (#9894), P4 (#9896), P8b/9bc (#9897), P6a (#9900 @ `358d96b41`), and P6b (#9903 @ `6cc54d859`) to `main` with green CI on every PR. Final `wasm/hex_engine.wasm`: raw `2,441,033 B` (`-346,820 B` vs baseline), gzip `876,687 B` (`-79,385 B` vs baseline), `0` imports, `299` exports, `65` C++20 units. All 11 final regression suites passed on `main @ 6cc54d859`.
+- **2026-12-03 (P5W W3a–d, W4a–c, W5b, D8, AUD-C/D, P66-prep, W3-INT + W7 via PR #9902)**: Landed Wave 1 (W3a call-arg DCE roots, W3b `ir_ctype_bridge` + `ir_c_backend` types/ABI, W4a real `TilView` + `AbiProfile`, D8 `HexArm64EmuStateV2` header `static_assert` + v1 comment, AUD-C `no-silent-catch` ratchet 998/265, AUD-D 64 MiB ObjC fallback telemetry, P66-prep `engine`/`fallbackReason` DTO), Wave 2 (W3c `decompile_arm64_ir_v2`, W4c session-arena `UserDecompileContext`, W5b `ir-quality-compare.mjs`), Wave 3 (W3d golden 45-function e2e vectors + native test, W4b `WorkBudget` across all IR v2 stages), and Wave 4 (W3-INT + W7: wired 4 IR v2 TUs into `build-wasm.mjs` + `hex_engine_decompile_get_emitter_id` / `hex_engine_decompile_arm64_ir_v2_probe` in `engine_runtime.cpp`). Post-Phase-6b WASM W7 measurement (69 C++20 units): raw `2,537,120 B` (`2477.7 KiB`), gzip `910,283 B` (`888.9 KiB` < `1.40 MiB` cap). Verified: C++ Native Tests CI (normal + ASan/UBSan, run `47033574259`) PASS, `no-mutable-globals` PASS (131/29, delta 0), `no-silent-catch` PASS (998/265, delta 0), `wasm-memory:test` PASS, `lint` PASS, `ui:test` PASS.

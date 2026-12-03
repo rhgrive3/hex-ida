@@ -76,7 +76,7 @@ static void test_default_session_exports_and_lifetime_contract() {
   // Call 1: T0 path (add w0, w0, w1; ret)
   const uint32_t t0_words[] = {0x0B010000u, 0xD65F03C0u};
   assert(hex_engine_decompile_arm64(t0_words, 2u, 0x1000u, "add_fn", 6u, HEX_EMIT_FLAG_NONE) == HEX_OK);
-  assert(hex_engine_decompile_last_tier() == HEX_DECOMP_TIER_T0_RESIDENT_IR);
+  assert(hex_engine_decompile_last_tier() == HEX_DECOMP_TIER_PASS_IR_PIPELINE);
   const char* p1 = hex_engine_decompile_get_text_ptr();
   const uint32_t l1 = hex_engine_decompile_get_text_len();
   assert(p1 != nullptr && l1 > 0u);
@@ -98,10 +98,42 @@ static void test_default_session_exports_and_lifetime_contract() {
   assert(budget.exceeded);
 }
 
+static void test_abi_variant_of_and_real_til_view() {
+  using hex::abi::Arm64AbiVariant;
+  using hex::decompiler::AbiProfile;
+  using hex::decompiler::abi_variant_of;
+
+  assert(abi_variant_of(nullptr) == Arm64AbiVariant::AAPCS64);
+
+  AbiProfile p0{};
+  p0.target_kind = 0u;
+  assert(abi_variant_of(&p0) == Arm64AbiVariant::AAPCS64);
+
+  AbiProfile p1{};
+  p1.target_kind = 1u;
+  assert(abi_variant_of(&p1) == Arm64AbiVariant::DARWIN_ARM64);
+
+  AbiProfile p2{};
+  p2.target_kind = 2u;
+  assert(abi_variant_of(&p2) == Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+
+  AbiProfile p_swift{};
+  p_swift.swift_abi = true;
+  assert(abi_variant_of(&p_swift) == Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+
+  const hex::til::TilView empty_til = hex::til::TilView::empty();
+  hex::decompiler::DecompSession s{};
+  s.til = &empty_til;
+  s.abi = &p1;
+  assert(s.til->is_empty());
+  assert(abi_variant_of(s.abi) == Arm64AbiVariant::DARWIN_ARM64);
+}
+
 int main() {
   test_session_direct_ir_pipeline();
   test_session_null_emit_fail_closed();
   test_default_session_exports_and_lifetime_contract();
+  test_abi_variant_of_and_real_til_view();
   std::puts("test_decomp_session_native: PASS");
   return 0;
 }
