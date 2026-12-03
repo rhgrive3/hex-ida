@@ -76,6 +76,12 @@ test('exclusiveLR filters array-indexed identifiers, bare code identifiers, and 
   assert.equal(exclusiveLR(50000, 1, 1, 'Error: cannot find a hex to attack hex %d from!'), 0);
   assert.equal(isDiagnosticString('cdef_y_pri_strength[i]'), true);
   assert.equal(isDiagnosticString('Error: invalid attack target'), true);
+  // Japanese UI dialogue, confirmation prompts, error logs, and multi-line help prose are not exclusive logic proofs
+  assert.equal(exclusiveLR(50000, 1, 1, 'HPを回復しますか？'), 0);
+  assert.equal(exclusiveLR(50000, 1, 1, '次に会うときはHPが全回復しているよ！'), 0);
+  assert.equal(exclusiveLR(50000, 1, 1, 'updateBtnImg: btn_coin01レイヤーが見つかりません'), 0);
+  assert.equal(exclusiveLR(50000, 1, 1, '1プレイでの敵に\n与えたダメージの最高'), 0);
+
   // Real display/formula strings keep full exclusiveLR
   assert.ok(exclusiveLR(1000, 1, 1, 'damage %d') > 1);
   assert.ok(exclusiveLR(10000, 1, 1, '攻撃力アップ:%d 基ダ×(100+%d)÷100') > 100);
