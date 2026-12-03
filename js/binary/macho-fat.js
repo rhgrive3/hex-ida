@@ -40,7 +40,7 @@ function sameArchitecture(cpuA, subtypeA, cpuB, subtypeB) {
 function uses16KPages(inner) {
   const cpu = inner.cpu >>> 0;
   if (cpu === CPU_TYPE_ARM64 || cpu === CPU_TYPE_ARM64_32) return true;
-  if (cpu === CPU_TYPE_ARM && (inner.subtype >>> 0) === CPU_SUBTYPE_ARM_V7K) {
+  if (cpu === CPU_TYPE_ARM && subtypeBase(inner.subtype) === CPU_SUBTYPE_ARM_V7K) {
     // Match UnsafeHeader::uses16KPages(): armv7k final images are 16K,
     // while the historical kext exception remains 4K-aligned.
     return inner.filetype !== MH_KEXT_BUNDLE;
