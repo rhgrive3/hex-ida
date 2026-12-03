@@ -557,7 +557,7 @@ export function callGraph(program, symbols, addr, opts) {
   for (let d = 0; d < depth; d++) {
     const next = [];
     for (const a of frontier) {
-      const callers = program ? (typeof program.indirectCallersOf === 'function' ? program.indirectCallersOf(a, limit) : program.callersOf(a, limit)) : [];
+      const callers = program ? (typeof program.allCallersOf === 'function' ? program.allCallersOf(a, limit) : program.callersOf(a, limit)) : [];
       for (const c of callers) {
         const start = c.addr;
         if (start == null) continue;

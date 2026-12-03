@@ -207,7 +207,7 @@ export function buildFunctionReport(opts) {
   let callees = [];
   if (program && startAddr != null) {
     const range = program.functionRange(startAddr) || { start: startAddr, end: endAddr };
-    callers = (typeof program.indirectCallersOf === 'function' ? program.indirectCallersOf(range.start, 60) : program.callersOf(range.start, 60)).map((c) => ({
+    callers = (typeof program.allCallersOf === 'function' ? program.allCallersOf(range.start, 60) : program.callersOf(range.start, 60)).map((c) => ({
       addr: c.addr, site: c.site, count: c.count,
       name: c.addr != null && symbols ? symbols.nameAt(c.addr) : null,
     }));
