@@ -758,6 +758,17 @@ jobs:
           command: |
             if [ "$RUN_UNIVERSAL_BENCHMARK" != 'true' ]; then exit 0; fi
             node tools/benchmark/compare.mjs --binary=universal-platform-benchmark.json
+      - run:
+          name: WO-5 exact-head real fixture acceptance measurements
+          command: |
+            if [ "${CIRCLE_BRANCH:-}" != 'wo5/large-binary-range-reader' ]; then exit 0; fi
+            set -euo pipefail
+            test "$(git rev-parse HEAD)" = "$CIRCLE_SHA1"
+            npm run fixtures:check
+            node tools/perf/large-binary-memory.mjs --objc-compare | tee wo5-objc-comparison.json
+      - store_artifacts:
+          path: wo5-objc-comparison.json
+          destination: wo5-objc-comparison.json
       - store_artifacts:
           path: universal-platform-benchmark.json
           destination: universal-platform-benchmark.json

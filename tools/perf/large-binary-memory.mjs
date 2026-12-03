@@ -14,7 +14,8 @@
  */
 
 import { createHash } from 'node:crypto';
-import { open, stat, writeFile, mkdir } from 'node:fs/promises';
+import { open, stat, writeFile, mkdir, readFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import v8 from 'node:v8';
 import { performance } from 'node:perf_hooks';
@@ -24,7 +25,7 @@ import { openBinarySource } from '../../js/binary/index.js';
 import { describeBinaryImage } from '../../js/platform/describe.js';
 import { scanSourceStrings } from '../../js/bytesource/strings.js';
 import { RangeReader } from '../../js/bytesource/range-reader.js';
-import { resolveStrippedObjcMethods } from '../../js/analysis/apple/objc-method-resolver.js';
+import { resolveStrippedObjcMethods, resolveStrippedObjcMethodsFromReader } from '../../js/analysis/apple/objc-method-resolver.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const FIXTURES_DIR = path.join(ROOT, 'tests', '.real-fixtures');
@@ -263,8 +264,117 @@ async function profileBinary(label, filePath) {
   }
 }
 
+// One process per fixture and mode: resourceUsage().maxRSS is a process
+// high-water mark, so measuring both modes in one process is not a comparison.
+const OBJC_FIXTURES = ['battlecats', 'bainary-test', 'YWP'];
+async function profileObjcMode(name, mode) {
+  if (!OBJC_FIXTURES.includes(name) || !['full', 'range'].includes(mode)) throw new Error('invalid ObjC comparison target');
+  const filePath = path.join(FIXTURES_DIR, name);
+  const info = await stat(filePath);
+  const fh = await open(filePath, 'r');
+  const reader = RangeReader.fromFileHandle(fh, info.size);
+  try {
+    const started = performance.now();
+    const image = await openBinarySource(reader.toByteSource(), {
+      ranges: { pageSize: 64 * 1024, maxPageSize: 2 * 1024 * 1024, maxCachedBytes: 64 * 1024 * 1024, maxReads: 4096 },
+    });
+    const slice = describeBinaryImage(image, { name }).slices?.[0];
+    if (!slice) throw new Error(name + ': missing image slice');
+    const regions = slice.regions || [];
+    const exec = regions.filter(r => r.exec && r.size > 0n);
+    if (!exec.length) throw new Error(name + ': missing executable regions');
+    const text = exec.find(r => r.section === '__text') || exec[0];
+    const sections = regions.filter(r => !r.zerofill).map(r => ({
+      name: r.section || r.name || '', segname: r.segment || '',
+      addr: BigInt(r.vmAddr ?? 0n), size: BigInt(r.size ?? 0n),
+      offset: Number(r.fileOffset ?? 0), fileSize: r.fileSize ?? r.size,
+      exec: !!r.exec,
+    }));
+    const opts = {
+      sections,
+      imageBase: BigInt(slice.info?.textVM ?? (BigInt(text.vmAddr) & ~0xfffn)),
+      textLo: exec.reduce((v, r) => BigInt(r.vmAddr) < v ? BigInt(r.vmAddr) : v, BigInt(exec[0].vmAddr)),
+      textHi: exec.reduce((v, r) => BigInt(r.vmAddr) + BigInt(r.size) > v ? BigInt(r.vmAddr) + BigInt(r.size) : v, 0n),
+      pointerFormat: slice.info?.pointerFormat ?? slice.pointerFormat ?? 6,
+      stripPac: true,
+    };
+    const openMs = performance.now() - started;
+    const openReadBytes = reader.stats().bytesRead;
+    reader.clear(); // identical cold metadata start for each mode
+    if (globalThis.gc) globalThis.gc();
+    const before = process.memoryUsage();
+    const peakBefore = process.resourceUsage().maxRSS;
+    const t0 = performance.now();
+    let result;
+    if (mode === 'full') {
+      const bytes = await readFile(filePath);
+      result = resolveStrippedObjcMethods({ ...opts, bytes });
+    } else {
+      result = await resolveStrippedObjcMethodsFromReader({ ...opts, reader });
+    }
+    const metadataMs = performance.now() - t0;
+    const after = process.memoryUsage();
+    // The OS peak captures short-lived allocations that a JS timer cannot
+    // observe during the synchronous baseline. Heap/ArrayBuffer are samples.
+    const peakRssKiB = process.resourceUsage().maxRSS;
+    const digest = createHash('sha256');
+    const json = value => JSON.stringify(value, (_, v) => typeof v === 'bigint' ? v.toString() : v);
+    for (const key of ['classes', 'methodsByIMP', 'classSymbols', 'ivarSymbols']) {
+      digest.update(key + '\n');
+      const value = result[key];
+      const entries = value instanceof Map
+        ? [...value.entries()].sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
+        : value;
+      for (const row of entries) digest.update(json(row) + '\n');
+    }
+    digest.update(json({ completeness: result.completeness, truncated: result.truncated,
+      classListCount: result.stats?.classListCount, catListCount: result.stats?.catListCount }));
+    return {
+      name, mode, fileBytes: info.size, openMs, openReadBytes, metadataMs,
+      metadataReadBytes: mode === 'full' ? info.size : reader.stats().bytesRead - openReadBytes,
+      rssBeforeBytes: before.rss, rssAfterBytes: after.rss,
+      peakRssBeforeKiB: peakBefore, peakRssKiB,
+      heapBeforeBytes: before.heapUsed, heapAfterBytes: after.heapUsed,
+      arrayBuffersBeforeBytes: before.arrayBuffers, arrayBuffersAfterBytes: after.arrayBuffers,
+      cachedBytes: reader.stats().cachedBytes,
+      classes: result.classes.length, methods: result.methodsByIMP.size,
+      completeness: result.completeness, digest: digest.digest('hex'),
+    };
+  } finally {
+    await reader.close();
+    await fh.close();
+  }
+}
+
+function compareObjcModes() {
+  const script = fileURLToPath(import.meta.url);
+  const rows = [];
+  for (const name of OBJC_FIXTURES) {
+    const run = mode => JSON.parse(execFileSync(process.execPath,
+      ['--expose-gc', script, '--objc-child', name, mode],
+      { encoding: 'utf8', timeout: 180_000, maxBuffer: 2 * 1024 * 1024 }));
+    const full = run('full'), range = run('range');
+    rows.push({ name, full, range, parity: full.digest === range.digest,
+      rangeReadRatio: range.metadataReadBytes / full.metadataReadBytes });
+  }
+  const evidence = { head: process.env.CIRCLE_SHA1 || process.env.GITHUB_SHA || null,
+    node: process.version, results: rows };
+  console.log(JSON.stringify(evidence, null, 2));
+  if (rows.some(r => !r.parity || r.range.completeness !== 'complete' || r.rangeReadRatio >= 0.5)) {
+    throw new Error('WO-5 ObjC real-fixture parity/completeness/read-volume gate failed');
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
+  if (args[0] === '--objc-child') {
+    console.log(JSON.stringify(await profileObjcMode(args[1], args[2])));
+    return;
+  }
+  if (args[0] === '--objc-compare') {
+    compareObjcModes();
+    return;
+  }
   const asJson = args.includes('--json');
   const includeSynth = args.includes('--synthetic-170mb') || !args.includes('--no-synthetic');
   const outIdx = args.indexOf('--out');

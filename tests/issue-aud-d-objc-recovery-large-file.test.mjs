@@ -192,3 +192,53 @@ test('WO-5: Swift resume wait cannot switch a pending consumer to a different fi
   release();
   await rejected;
 });
+
+for (const [label, mutate] of [
+  ['slice', state => { state.sliceIndex++; }],
+  ['patch version', (state, app) => { app.patches.version++; }],
+  ['backend', (state, app) => { app.backend = { ...app.backend }; }],
+]) {
+  function makeSourceSwitchApp() {
+    const { file } = makeSliceFile(170 * 1024 * 1024);
+    const app = makeMockAppForProgram(file);
+    const state = { sliceIndex: 0 };
+    const get = app.store.get;
+    app.store.get = key => key === 'sliceIndex' ? state.sliceIndex : get(key);
+    app.patches = { version: 0, size: 0 };
+    app.symbols.functionStartsComplete = true;
+    let scans = 0;
+    app.backend.scanProgram = async regionId => {
+      scans++;
+      return { regionId, vmAddr: 0x1000n, words: 64, kinds: new Uint8Array(64) };
+    };
+    installSharedAppArtifacts(app);
+    return { app, state, scans: () => scans };
+  }
+  test(`WO-5: completed program cache cannot cross a ${label} switch`, async () => {
+    const { app, state, scans } = makeSourceSwitchApp();
+    const first = await app.ensureProgram();
+    assert.equal(first.completeness.complete, true);
+    assert.strictEqual(await app.ensureProgram(), first);
+    mutate(state, app);
+    const second = await app.ensureProgram();
+    assert.notStrictEqual(second, first);
+    assert.equal(second.completeness.complete, true);
+    assert.equal(scans(), 2);
+  });
+  test(`WO-5: pending scan cannot publish across a ${label} switch`, async () => {
+    const { app, state } = makeSourceSwitchApp();
+    let notify, release;
+    const started = new Promise(resolve => { notify = resolve; });
+    const gate = new Promise(resolve => { release = resolve; });
+    const scan = app.backend.scanProgram;
+    app.backend.scanProgram = async (...args) => { notify(); await gate; return scan(...args); };
+    const pending = app.ensureProgram();
+    const rejected = assert.rejects(pending, error => error.stale === true || error.name === 'AbortError');
+    await started;
+    mutate(state, app);
+    release();
+    await rejected;
+    assert.equal(app.program, null);
+    assert.equal((await app.ensureProgram()).completeness.complete, true);
+  });
+}

@@ -51,6 +51,7 @@ for (const name of ['battlecats', 'bainary-test', 'YWP']) {
       const textHi = execRegs.length ? execRegs.reduce((m, r) => { const e = BigInt(r.vmAddr) + BigInt(r.size); return e > m ? e : m; }, 0n) : 0n;
       const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? 6;
 
+      reader.clear();
       const rr = await resolveStrippedObjcMethodsFromReader({
         reader, sections, imageBase, textLo, textHi, pointerFormat, stripPac: true,
       });
@@ -75,7 +76,7 @@ for (const name of ['battlecats', 'bainary-test', 'YWP']) {
       }
 
       // Must NOT read whole file (skips __text)
-      assert.ok(rr.stats.packedBytes < info.size * 0.5, `${name}: packedBytes (${rr.stats.packedBytes}) must be < 50% of file (${info.size})`);
+      assert.ok(rr.stats.readerBytesRead < info.size * 0.5, `${name}: actual read bytes (${rr.stats.readerBytesRead}) must be < 50% of file (${info.size})`);
     } finally {
       await reader.close();
       await fh.close();
