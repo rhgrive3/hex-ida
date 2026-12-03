@@ -482,7 +482,7 @@ export class ProgramIndex {
     if (targetAddr == null) {
       return completeness([], sourceCapped, 'indirect-calls', false, this.queryIncompleteReason);
     }
-    const opts = options && typeof options === 'object' ? options : {};
+    const opts = /** @type {any} */ (options && typeof options === 'object' ? options : {});
     const seen = new Map();
     let queryLimited = false;
     const record = (caller, site, edgeKind, extra = null) => {

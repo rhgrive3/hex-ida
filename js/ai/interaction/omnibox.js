@@ -253,7 +253,7 @@ function stripPrefix(value, re) {
 
 /**
  * @param {string} input raw omnibox text
- * @returns {{kind:string, value:string, raw:string, command?:string}}
+ * @returns {{kind:string, value:string, raw:string, command?:string, explicit?:boolean}}
  */
 export function classifyOmnibox(input) {
   const raw = String(input == null ? '' : input);

@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Canonical count and byte-size authority for UI surfaces.
  *
@@ -34,6 +35,7 @@ function toNullableNonNegBigInt(value) {
  *
  * @param {object|null|undefined} app
  */
+/** @param {any} app */
 export function getCanonicalCounts(app) {
   const store = app?.store || null;
   const fileInfo = store?.get?.('fileInfo') || null;

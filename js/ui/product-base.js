@@ -6487,6 +6487,6 @@ export function installProductUI(app) {
     landingHost.remove(); deltaStrip.remove(); chrome.remove(); nav.remove(); routeHost.remove();
     uiRoot()?.classList.remove('product-ui-ready');
   };
-  window.__hexUi = { router, actions, destroy, routes: ROUTES, assistant };
-  return window.__hexUi;
+  (/** @type {any} */ (window)).__hexUi = { router, actions, destroy, routes: ROUTES, assistant };
+  return (/** @type {any} */ (window)).__hexUi;
 }

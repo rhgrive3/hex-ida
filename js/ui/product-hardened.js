@@ -687,11 +687,11 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
           `一部の結果です（${scanned}/${total} 領域を検索済み）。まだ検索していない領域に「無い」とは判断しません。`,
           `Partial result: scanned ${scanned}/${total} regions; unscanned regions are not treated as negative evidence.`,
         );
-        return statusNotice(result.status?.reason || 'partial-strings', {
+        return statusNotice(result.status?.reason || 'partial-strings', /** @type {any} */ ({
           lead,
           actionLabel: text('続きを調べる', 'Continue scanning'),
           onAction: () => { pendingVirtualState = null; void run({ continueScan:true }); },
-        });
+        }));
       };
       if (!items.length) {
         if (result.completeness === 'complete') {
@@ -712,14 +712,14 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
         let rowAction = null;
         if (bigAddr != null) {
           const wrap = h('span', 'ui-row-actions');
-          const xrefBtn = uiButton(text('参照元', 'Xrefs'), {
+          const xrefBtn = uiButton(text('参照元', 'Xrefs'), /** @type {any} */ ({
             cls: 'ui-secondary-action ui-row-xrefs',
             ariaLabel: text('参照元を見る', 'Show cross-references'),
             onClick: (event) => {
               event.stopPropagation();
               import('../panels.js').then((panels) => panels.showXrefs?.(app, bigAddr));
             },
-          });
+          }));
           xrefBtn.title = text('参照元を見る (X)', 'Show cross-references (X)');
           const star = makeStarButton(app, bigAddr, bookmarkLabel(app, bigAddr), {
             cls: 'ui-icon-action ui-star-btn ui-row-star',

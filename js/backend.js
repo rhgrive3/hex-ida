@@ -1256,8 +1256,8 @@ export class Backend {
         },
       });
     });
-    promise.requestId = outerId;
-    promise.cancel = () => this.cancel(outerId);
+    (/** @type {any} */ (promise)).requestId = outerId;
+    (/** @type {any} */ (promise)).cancel = () => this.cancel(outerId);
 
     (async () => {
       try {

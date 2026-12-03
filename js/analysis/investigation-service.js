@@ -512,7 +512,7 @@ export class InvestigationService {
         rows,
         config,
       };
-      if (epoch === epochOf(this.app) && rows.complete === true) this.app.stringIndex = rows;
+      if (epoch === epochOf(this.app) && /** @type {any} */ (rows).complete === true) this.app.stringIndex = rows;
       return rows;
     }, options);
   }
@@ -570,7 +570,7 @@ export class InvestigationService {
         epochReset:false,
         unscannedRegions:[...new Set((res?.skippedRegions || []).map((r) => r.id))],
       });
-      if (epoch === epochOf(this.app) && state.rows.complete === true) this.app.stringIndex = state.rows;
+      if (epoch === epochOf(this.app) && (/** @type {any} */ (state.rows)).complete === true) this.app.stringIndex = state.rows;
       return state.rows;
     }, options);
   }

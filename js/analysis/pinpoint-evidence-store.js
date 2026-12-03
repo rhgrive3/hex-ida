@@ -1,3 +1,4 @@
+// @ts-check
 /*
  * L4 → L5 証拠ストア契約 (docs/lanes/bainary-test-remediation-prompts.md §0.3)。
  * 目的検索（Pinpoint）1 回分の上位候補と根拠を保持し、L5 がダックタイピングで読む。

@@ -62,6 +62,7 @@ export function computeStringBatchBudget(totalInputBytes, baseConfig = STRING_SC
 }
 
 export class StringCollectionBudget {
+  /** @param {any} [config] */
   constructor(config = STRING_SCAN_BUDGET) {
     const inputBytes = typeof config.inputBytes === 'number' ? config.inputBytes : NaN;
     const resultLimit = typeof config.resultLimit === 'number' ? config.resultLimit : NaN;
@@ -345,6 +346,7 @@ export function isStringCursorStale(cursor, epoch, sliceIndex = -1) {
 
 const BACKEND_HARD_STRING_LIMIT = 500_000;
 
+/** @param {any} [opts] */
 export async function scanStringBatch({
   backend,
   targets,
@@ -373,7 +375,7 @@ export async function scanStringBatch({
       throw err;
     }
     if (typeof isStale === 'function' && isStale()) {
-      const err = new Error('stale string scan');
+      const err = /** @type {any} */ (new Error('stale string scan'));
       err.stale = true;
       throw err;
     }

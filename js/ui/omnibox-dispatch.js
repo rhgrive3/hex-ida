@@ -1,3 +1,4 @@
+// @ts-check
 import {
   classifyOmnibox,
   COMMANDS,
@@ -9,9 +10,10 @@ import {
 } from '../ai/interaction/omnibox.js';
 import { compileGoal } from '../goalc.js';
 
-export function isGoalCompilationUseful(compiled) {
+export /** @param {any} compiled */
+function isGoalCompilationUseful(compiled) {
   if (!compiled?.goal) return false;
-  if (!compiled.goal.free) return true;
+  if (!(/** @type {any} */ (compiled)).goal.free) return true;
   if (compiled.confident) return true;
   const hasEntity = Array.isArray(compiled.entity?.terms) && compiled.entity.terms.length > 0;
   const hasActionOrEvent = Boolean(compiled.action || compiled.event);
@@ -249,7 +251,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
         title: ja ? `「${raw}」を自動解析で探す` : `Auto-investigate "${raw}"`,
         subtitle: ja ? '自動解析' : 'Auto',
         query: raw,
-        goal: compiled.goal,
+        goal: (/** @type {any} */ (compiled)).goal,
       });
       hasPrimaryAction = true;
     }

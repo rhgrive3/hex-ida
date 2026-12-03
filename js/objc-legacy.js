@@ -252,6 +252,7 @@ function pagedBudgetInteger(value, fallback, min) {
   return fallback;
 }
 
+/** @returns {any} */
 export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}) {
   pageBytes = pagedBudgetInteger(pageBytes, 65536, 1);
   maxPages = pagedBudgetInteger(maxPages, 96, 0);
@@ -1075,7 +1076,7 @@ async function readClass(get, classAddr, out, seen, meta, completeness = null) {
  *   chained fixups のポインタを組み立てるのに要る。渡されなければ
  *   クラス表の位置から推定する（iOS のアプリは 4 GiB 境界に置かれる）。
  */
-export async function buildObjcModel(read, classList, onProgress, imageBase, pointerFormat, options = {}) {
+export async function buildObjcModel(read, classList, onProgress, imageBase = undefined, pointerFormat = undefined, options = {}) {
   const names = [];
   const classes = [];
   const seen = new Set();

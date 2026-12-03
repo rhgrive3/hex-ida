@@ -105,10 +105,10 @@ function buildPinpointEvidenceSection(app, router, entry, snapshot) {
 
   const section = card(
     text('目的検索の採点理由（推定）', 'Goal search scoring reasons (inferred)'),
-    {
+    /** @type {any} */ ({
       className: 'ui-pinpoint-evidence-card',
       subtitle: metaBits.join(' · ') || text('目的検索の候補ランキング根拠（未確認）', 'Candidate ranking reasons from goal search (unverified).'),
-    },
+    }),
   );
   section.root.classList.add('ui-pinpoint-evidence-section');
 
@@ -148,14 +148,14 @@ function buildPinpointEvidenceSection(app, router, entry, snapshot) {
       : null;
 
     const actionBtn = srcAddr != null
-      ? uiButton(addressText(srcAddr), {
+      ? uiButton(addressText(srcAddr), /** @type {any} */ ({
           cls: 'ui-secondary-action ui-pinpoint-source-addr',
           ariaLabel: text(`参照元アドレス ${addressText(srcAddr)} へ移動`, `Go to source address ${addressText(srcAddr)}`),
           onClick: (event) => {
             event?.stopPropagation?.();
             navigateToSource();
           },
-        })
+        }))
       : null;
 
     const reasonRow = listRow({
