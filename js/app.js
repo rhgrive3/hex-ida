@@ -1355,12 +1355,12 @@ export class App {
         try{
           const guessReq = this.backend.guessFunctions(r.id,share,progressFn&&((p)=>{ if(!signal?.aborted) progressFn({phase:'functions',done:i+(p.all?Math.min(1,p.done/p.all):0),all:targets.length,region:r.id}); }));
           const res = await new Promise((resolve, reject) => {
-            if (signal?.aborted) { try { guessReq?.cancel?.(); } catch {} resolve(null); return; }
+            if (signal?.aborted) { try { guessReq?.cancel?.(); } catch { recordFallback('app:guess_functions_cancel'); } resolve(null); return; }
             let settled = false;
             const onAbort = () => {
               if (settled) return;
               settled = true;
-              try { guessReq?.cancel?.(); } catch {}
+              try { guessReq?.cancel?.(); } catch { recordFallback('app:guess_functions_cancel'); }
               resolve(null);
             };
             signal?.addEventListener?.('abort', onAbort, { once: true });
