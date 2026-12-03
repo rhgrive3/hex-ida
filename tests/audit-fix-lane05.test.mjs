@@ -365,7 +365,7 @@ test('A09-19: backwardDependencySlice emits Assumption object (not raw string) f
 // Group B: ABI + ARM64 (8 bug IDs)
 // =========================================================================
 
-test('A03-03: Darwin ARM64 non-HFA aggregate on stack uses natural alignment (not forced 8-byte)', () => {
+test('A03-03 / WO-1 E18: Darwin ARM64 <=16B aggregate on stack uses 8-byte alignment (verified by clang --target=arm64-apple-darwin)', () => {
   const params = [];
   for (let i = 0; i < 8; i++) params.push({ type: 'uint64_t', bits: 64 });
   params.push({ type: 'uint8_t', bits: 8 });
@@ -382,7 +382,7 @@ test('A03-03: Darwin ARM64 non-HFA aggregate on stack uses natural alignment (no
   const res = classifyDarwinArm64Arguments({ callPrototype: { parameters: params } });
   const aggArg = res.arguments[9];
   assert.equal(aggArg.location, 'stack');
-  assert.equal((aggArg.offset ?? aggArg.stackOffset), 4, '4-byte-aligned aggregate after 1-byte arg must start at offset 4, not 8');
+  assert.equal((aggArg.offset ?? aggArg.stackOffset), 8, 'WO-1 E18: clang --target=arm64-apple-darwin places struct{int} after uint8 at sp+8');
 });
 
 test('A03-15: Microsoft x64 recognizes f32 and f64 as floating-point for params and returns', () => {
