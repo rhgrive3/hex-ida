@@ -61,8 +61,12 @@ jobs:
         env:
           PR_TITLE: ${{ github.event.pull_request.title || '' }}
           PR_BODY: ${{ github.event.pull_request.body || '' }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           node tools/validation/test-registry-check.mjs
+          node tools/validation/runtime-size-gate.mjs
+          node tools/validation/generated-output-policy.mjs --check-pr --base "${{ github.event.pull_request.base.sha || '' }}"
+          node --test tests/validation/runtime-size-gate.test.mjs
           node tools/validation/assert-strength.mjs
           node tools/validation/phase-order.mjs
           node tools/validation/ledger-evidence.mjs --offline

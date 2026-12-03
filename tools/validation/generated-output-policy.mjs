@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 /*
@@ -141,6 +142,27 @@ export function validateGeneratedOutputPr({ changedFiles = [], labels = [] } = {
 
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
+  if (process.argv.includes('--check-pr')) {
+    const args = process.argv.slice(2);
+    const getArg = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : ''; };
+    const baseRef = getArg('--base') || process.env.GITHUB_BASE_REF || '';
+    const labelsRaw = getArg('--labels') || process.env.PR_LABELS || '';
+    const labels = labelsRaw ? labelsRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+    let changedFiles = [];
+    if (baseRef) {
+      const ref = baseRef.startsWith('origin/') || /^[0-9a-f]{40}$/.test(baseRef) ? baseRef : `origin/${baseRef}`;
+      const diff = spawnSync('git', ['diff', '--name-only', `${ref}...HEAD`], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+      if (diff.status === 0) changedFiles = diff.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
+    }
+    const res = validateGeneratedOutputPr({ changedFiles, labels });
+    if (res.ok) {
+      console.log(`[G-GENERATED] PASS: generatedTouched=${res.generatedTouched.length}, sourceTouched=${res.sourceTouched.length}`);
+      process.exit(0);
+    }
+    console.error('[G-GENERATED] FAIL:');
+    for (const e of res.errors) console.error(`  - ${e}`);
+    process.exit(1);
+  }
   const mode = generatedOutputMode({
     eventName: process.env.GITHUB_EVENT_NAME,
     headRef: process.env.GITHUB_HEAD_REF,

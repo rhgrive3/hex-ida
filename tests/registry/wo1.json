@@ -2,11 +2,6 @@
   "owner": "WO-1",
   "tests": [
     {
-      "path": "tests/decompiler/ir-shadow-gate.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
       "path": "cpp/tests/test_arm64_abi_classifier_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -493,6 +488,837 @@
       "needs": [
         "clang"
       ]
+    },
+    {
+      "path": "tests/abi/arm64-abi-wasm-js-conformance.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/arm64-emu-wasm-js-conformance.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-10parallel-decompiler-regressions.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "Timeout (>15s)",
+        "owner": "WO-1",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/codefuse-functionality/artifact-hygiene.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/codefuse-functionality/artifact-separation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/codefuse-functionality/functionality-states.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/codefuse-functionality/llm-fail-closed.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/codefuse-functionality/selection-and-accounting.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/codefuse-functionality/timeouts.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/compiler-truth/extended.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "Timeout (>15s)",
+        "owner": "WO-1",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/compiler-truth/language-matrix.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "Timeout (>15s)",
+        "owner": "WO-1",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/compiler-truth/run-core.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "Timeout (>15s)",
+        "owner": "WO-1",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/decompile-cfg.mjs",
+      "runner": "node-script",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/decompiler-pipeline.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler-rewrite.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler-semantic.mjs",
+      "runner": "node-script",
+      "lane": "nightly",
+      "needs": [
+        "fixtures:large"
+      ]
+    },
+    {
+      "path": "tests/decompiler-switch.mjs",
+      "runner": "node-script",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/decompiler/arm64-extra-semantics-c-lowering.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/arm64-signature-recovery.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/audit-brace-balance.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/audit-closure-pretty-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/audit-core-passes-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/audit-decompile-entry-ir-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/audit-entry-tu-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/audit-memberbase-global-closure.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/avoidable-goto-closure.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/brace-balance-and-labels.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/c-output-blockers.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/c-output-closure-review-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/call-materialization-and-labels.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/call-prototypes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/clean-view.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/closure-faithful-hygiene.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/closure-intrinsics-and-arrow.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/closure-memory-init-and-globals.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/decompile-engine-field.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/faithful-emitter-hygiene.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/flag-semantics-precedence.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/general-c-correctness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/humaneval-974-1202-regressions.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/humaneval-arity-and-closure.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/humaneval-closure-got-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/humaneval-legacy-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/humaneval-semantic-runtime-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/humaneval-v2-compat-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ida-expr.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ida-frame.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ida-integration.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ida-layout.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ida-meaning-audit.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ida-metrics.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ida-names.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ida-pointers.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ida-structure.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ida-style.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ida-webs.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ios-legacy-objc-c-compat.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ios-semantic-c-and-batch.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ios-wint-closure-regressions.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ir-quality-compare.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ir-shadow-gate.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/legacy-pretty-review-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/legacy-stdlib-arity-and-fp.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/line-notes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/measure-g-tu-reconstruct.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/memory-unknown-and-call-alias.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/noise-parens-neon.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/out-of-ssa-phi-elimination.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/output-c-declarations.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass10-app-adapter-wiring.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass10-fp-flags-casts-projection.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass10-legacy-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass10-semantic-core.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass10-v2-fp-bitcopy-abi.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass11-gcc13-general-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass5-closure-prototypes-types.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass5-legacy-fp-postindex.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass5-phi-cycle-memo.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass5-semantic-ir-tailcall-args.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass6-legacy-expr-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass6-pipeline-field-rodata.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass6-pretty-closure-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass6-semantic-budget-barrier.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass7-ir-types-highvars.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass7-legacy-hardening.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass7-pipeline-pretty-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass7-semantic-closure-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass8-ir-finalize-fp.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass8-legacy-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass8-pipeline-pretty.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass8-rodata-closure.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass8-semantic-core.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass9-fp-fcmp-typerecovery.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass9-legacy-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass9-pretty-pipeline.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass9-semantic-core.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/pass9-wiring-ir-closure.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/perf-memory.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/practical-faithful-decompiler.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/practical-faithful-tu.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/recompilation-watchdog.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/semantic-arm64-review-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/stdlib-header-closure.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/string-literals.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/tail-latency-stack-recovery.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/tempo-pass-manager.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/tier-telemetry.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/type-recovery-flag-review-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/value-dependency.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/wasm-first-migration.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/wasm-user-overlay.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/x86_64-wasm-coverage.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3811-decompiler-call-prototype-arity.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3815-decompiler-call-prototype-symbol.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-bainary-L6-decompiler.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issues-decompiler-ir-open-1.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /succ\\.length !== 2/. Input:",
+        "owner": "WO-1",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/pass3-track-c-decompiler.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/performance/e2e-decompile-differential.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/shared/issue-4016-managed-decompiler-right-shift.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/shared/issue-4025-managed-decompiler-branch-goto.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/shared/m5-decompiler.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/analysis-query/analysis-query-decompiler-dto.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/analysis-query/analysis-query-decompiler-projection.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/analysis/analysis-query-decompiler-profile.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/cxx-object-decompiler-projection.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/decompiler-side-effect-order.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/integration/issue-5533-decompiler-source-gutter.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/substrate/decompiler-fast-profile.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/bringup-bench.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/direct-recompilability-g.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/fresh-runner.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/g-timeout-incomplete-regression.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/gate-e-live-truth.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/ida-parser.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/manifest.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/mbpp-and-exebench.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/normalization.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/path-containment.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/prepare.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/product-cli.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/product-path.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/reexec-harness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/resumable-measurement-concurrency.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/resumable-measurement-duplicate-manifest.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/resumable-measurement-g-regression.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/resumable-measurement.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/runner-hardening.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/smoke.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/public-benchmark/stripped-analysis-bench.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/decompiler-induction-v2.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/decompiler-provenance-initial-jump.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "Timeout (>15s)",
+        "owner": "WO-1",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/v6-clean-view-ui.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "AssertionError [ERR_ASSERTION]: showDecompiler copy button must copy the active view text (Clean View or raw)",
+        "owner": "WO-1",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/v6-mini-arm64-emu-fp-simd.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-phase15-ida-style-full-parity.test.mjs",
+      "runner": "node-test",
+      "lane": "nightly",
+      "needs": [
+        "fixtures:large"
+      ]
+    },
+    {
+      "path": "tests/wasm-phase5-ida-style-parity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "Timeout (>15s)",
+        "owner": "WO-1",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/wave3-arm64-emu-effects-deobf.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wave4-decompile-cleanview-pretty.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }

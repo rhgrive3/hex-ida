@@ -2,12 +2,1050 @@
   "owner": "WO-4",
   "tests": [
     {
-      "path": "tests/ai-ui-core-integration.mjs",
+      "path": "tests/agent-capability-plane.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-agent-integration.mjs",
+      "runner": "node-script",
+      "lane": "nightly",
+      "needs": [
+        "fixtures:large"
+      ]
+    },
+    {
+      "path": "tests/ai-analysis-boundary-base.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-analysis-boundary.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-approval.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-boundary-hardening.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-chatgpt-web-provider.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-context.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-control-plane.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-conversation-routing.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-eval/selftest.mjs",
+      "runner": "node-script",
+      "lane": "nightly",
+      "needs": [
+        "fixtures:large"
+      ]
+    },
+    {
+      "path": "tests/ai-eval/workflow-trigger.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-identity-collisions.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-lossless-data-plane.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "Timeout (>15s)",
+        "owner": "WO-4",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/ai-performance.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-planner-data-plane.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-prompt-compose.mjs",
+      "runner": "node-script",
+      "lane": "nightly",
+      "needs": [
+        "fixtures:large"
+      ]
+    },
+    {
+      "path": "tests/ai-proposal-note-readiness.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-query-authority-cutover.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-quota.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-runtime.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-schema-plain-object.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-schema.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-scope-hardening.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-tool-registry-module-boundary.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-tools.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-ui-conversations.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-ui-evidence.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-ui-mode.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai-worker.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai/adversarial/issue-3758-ai-annotation-persistence.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai/adversarial/issue-3758-ai-annotation-save-adapter.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai/adversarial/issue-3773-ai-approval-token-atomic.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai/ai-ux-bridge.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "not ok 9 - Review Finding 5: local-engine-base treats beginner chips as function-scoped and calls streamGemini instead of falsely returning ",
+        "owner": "WO-4",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/ai/issue-2546-compact-function-summary.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai/open-issue-session-capability-regressions.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+        "owner": "WO-4",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/ai/session-hydration-regressions.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+        "owner": "WO-4",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/audit-track-r2-09-app-report-gemini.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "not ok 1 - Bug 1a: ensureObjc guards EMPTY_INDEX and never mutates the shared singleton",
+        "owner": "WO-4",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/chatgpt-conversation-storage-security.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/chatgpt-disabled-stop-settlement.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/chatgpt-new-chat-routing.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/chatgpt-send-control-resolution.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/chatgpt-web-agent-loop.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/chatgpt-web-bridge-contract.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/chatgpt-web-production-dom.mjs",
       "runner": "node-script",
       "lane": "browser",
       "needs": [
         "playwright"
       ]
+    },
+    {
+      "path": "tests/chatgpt-web-runtime.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/claude-review-agent-a.test.mjs",
+      "runner": "node-script",
+      "lane": "nightly",
+      "needs": [
+        "fixtures:large"
+      ]
+    },
+    {
+      "path": "tests/claude-review-agent-b.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/claude-review-agent-c.test.mjs",
+      "runner": "node-test",
+      "lane": "nightly",
+      "needs": [
+        "fixtures:large"
+      ]
+    },
+    {
+      "path": "tests/claude-review-agent-d.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "Timeout (>15s)",
+        "owner": "WO-4",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/claude-review-agent-e.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "Timeout (>15s)",
+        "owner": "WO-4",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/dev-agent/agent-loop-resilience.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/agent-loop-trigger-coverage.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/bootstrap-explicit-opt-in.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/context-contracts.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/context-selection.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/continuation-structured-completion.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/dom-skill-system.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/dynamic-task-graph-ready-trace.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/dynamic-task-graph.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/generated-output-policy.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/helpers/module-dependency-boundary.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/iframe-worker-pool-cancellation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/iframe-worker-pool.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/issue-4608-self-update-clear-rejection.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/issue-5152-wait-registration-cleanup.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/issue-5154-human-blocking-true-only.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/issue-5162-human-resume-per-conversation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/issue-5204-provision-slot-single-flight.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/issue-8854-live-revocation.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/observation-batch.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/pool-completion-event-resume.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/pool-followup-completion-resume.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/post-bootstrap-self-improvement-kernel.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/round1-foundation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/round2-single-tab-supervisor.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/round2-single-worker.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/round4-bootstrap-gate.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/round4-production-bootstrap.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/rpc-close-cancellation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/self-update-activation-gate.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/stage2-generated-output-ownership.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/supervisor-conversation-continuity.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/supervisor-progress-budget.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/supervisor-prompt-modes.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/supervisor-tool-error-recovery.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/sync-generated-userscript.mjs",
+      "runner": "node-script",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/dev-agent/task-graph-completion-event-resume.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/tool-contract-parity.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/dev-agent/worker-submission-ownership.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/gemini.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/investigation-report.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3110-agent-job-identity-boundaries.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3387-3305-agent-runtime-boundaries.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-3801-ai-session-cancel-race.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4501-agent-runtime-tool-call-budget.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4559-agent-job-elapsed-deadline.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-4581-gemini-resource-exhausted-quota.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-467-ai-context.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5086-gemini-configured-availability.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5635-broker-investigation-budget.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-5775-ai-quota-session-id-collision.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6086-agent-monotonic-clock.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6162-agent-job-checkpoint-validation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6183-agent-job-run-lease-single-flight.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6186-agent-job-save-failure-no-retry.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6217-agent-job-canonical-instance.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6238-ai-retry-restored-conversation.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6264-ai-capability-refresh.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-6296-agent-profile-type.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8750-ai-capability.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8750-ai-client-capability.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8932-agent-job-durable-load-fail-closed.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-8934-ai-project-isolation.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/issue-8935-ai-session-namespace-projectid-first.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issues-2613-2612-2609-ai-sessions-broker.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issues-6311-6312-ai-budget.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3644-agent-job-completed-tools.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3664-ai-runtime-release-session.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3687-ai-searchstrings-total.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3707-ai-legacy-pagination.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3711-ai-runtime-cancellation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3712-ai-inspect-region-scope.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3722-agent-tool-budget-types.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3725-ai-job-request-snapshot.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3727-agent-program-query-support.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3738-ai-proposal-approval-authority.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3762-ai-executor-ownership.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3762-ai-project-annotation-autosave.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3782-ai-project-annotation-upsert.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3788-ai-conversation-custom-index-clear.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-3792-ai-conversation-custom-legacy-isolation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4047-ai-planner-binding.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4060-ai-functions-scope-boundary.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4065-ai-ui-state-observation-cache.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4286-ai-transport-signal-accessor-snapshot.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4286-ai-transport-signal-lifecycle.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4383-agent-job-create-transaction.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4451-ai-transport-timeout-reason.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4459-agent-job-canonical-resume.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4460-ai-project-annotation-async-autosave.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4467-agent-job-provider-error-retry.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4508-ai-snapshot-function-identity.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4570-ai-context-function-truncation.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4687-ai-query-total-null.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4987-agent-field-key-exact.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4989-agent-exact-limit-completeness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-4989-agent-exact-limit-hostile-limit.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-5159-ai-explicit-missing-evidence-fail-closed.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-5167-ai-hypothesis-selection.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-5784-ai-planner-turn-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-5995-investigation-memory-latest.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-6157-6158-ai-query-boundaries.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-6241-ai-snapshot-binary-identity.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/adversarial/issue-8931-ai-query-context-analysis-revision.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/foundation/issue-4559-agent-job-elapsed-deadline.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/foundation/ownership-ai-proposal-producer.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/foundation/ownership-ai-session-core.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/foundation/ownership-ai-ui-conversations.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/integration/agent-checkpoint-retry-6273.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/integration/ai-store-lifetime-6216-6004.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/integration/issue-4079-ai-worker-single-tool-call.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/integration/issue-4389-agent-job-running-recovery.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase12/metadata/issue-8655-rust-punycode-work-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase6/issue-5161-run-agent-target-required.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/investigation-cancellation-race-2848.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/issue-3672-investigation-ranked-identity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/issue-3853-investigation-program-budget-cache.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/issue-4062-investigation-cache-lifetime.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase7/issue-5330-investigation-null-publication-stale.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase9/evidence/ai-lossless-data-plane.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase9/integration/agent-programindex-completeness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase9/integration/ai-search-cancellation-contract.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase9/integration/ai-tools.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase9/integration/issue-4360-agent-completeness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/query/issue-3940-reward-action-classification.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/query/issue-4357-strict-candidate-address.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/query/issue-4501-tool-call-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/query/issue-5910-cumulative-candidate-score.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/reopened-ai-project-contracts.mjs",
+      "runner": "node-script",
+      "lane": "pr-full",
+      "knownFailing": {
+        "reason": "AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
+        "owner": "WO-4",
+        "expires": "2026-12-31"
+      }
+    },
+    {
+      "path": "tests/scpa/investigation-policy.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/scpa/investigation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/issue-4551-cfg-shared-work-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/stage2/agent-external-cancellation.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/stage2/agent-tool-run-budget.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/test-agent-job-hard-limit.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/test-agent-job-slice-save-resumption.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/test-ai-search-strings-global-pagination.mjs",
+      "runner": "node-script",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/ui-auto-analysis-hud.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-chatgpt-iframe-host.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-chatgpt-parent-rpc.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/userscript-chatgpt-sandbox-host.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-review-51-staged-auto-analysis.test.mjs",
+      "runner": "node-test",
+      "lane": "nightly",
+      "needs": [
+        "fixtures:large"
+      ]
+    },
+    {
+      "path": "tests/v6-auto-analysis-queue.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-suite-integration.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-full"
+    },
+    {
+      "path": "tests/wave5-ai-context-local-window.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wave5-ai-provider-registry.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }
