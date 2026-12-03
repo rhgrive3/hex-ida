@@ -1630,3 +1630,44 @@ export function matchName(goal, name, precomputedNorm = undefined) {
   if (mNorm && mRaw) return mNorm.score >= mRaw.score ? mNorm : mRaw;
   return mNorm || mRaw;
 }
+
+/** カテゴリ一覧の重複（同じ goalId / 同じラベル）を排除する。 */
+export function dedupeGoalCategories(goals = GOALS) {
+  if (!Array.isArray(goals)) return [];
+  const seenIds = new Set();
+  const seenLabels = new Set();
+  const out = [];
+  for (const g of goals) {
+    if (!g) continue;
+    const id = g.id != null ? String(g.id) : '';
+    const label = goalLabel(g).trim().toLowerCase();
+    if (id && seenIds.has(id)) continue;
+    if (label && seenLabels.has(label)) continue;
+    if (id) seenIds.add(id);
+    if (label) seenLabels.add(label);
+    out.push(g);
+  }
+  return out;
+}
+
+/** 同じ関数先頭アドレスの重複候補を排除する（先頭＝高順位を残す）。 */
+export function dedupeFunctionCandidates(candidates) {
+  if (!Array.isArray(candidates)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const c of candidates) {
+    if (!c) continue;
+    const rawAddr = c.addr ?? c.address;
+    if (rawAddr == null) {
+      out.push(c);
+      continue;
+    }
+    let key;
+    try { key = (typeof rawAddr === 'bigint' ? rawAddr : BigInt(rawAddr)).toString(); }
+    catch { key = String(rawAddr); }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(c);
+  }
+  return out;
+}

@@ -1,0 +1,1431 @@
+{
+  "meta": {
+    "timestamp": "2026-12-02T15:57:20.281Z",
+    "gitSha": "4c50d85",
+    "binary": "/tmp/bainary-test/bainary-test",
+    "binarySizeBytes": 46402912,
+    "seed": 1,
+    "durationMs": 12000,
+    "timeoutMs": 240000,
+    "scenarios": [
+      "load-io",
+      "functions-search",
+      "strings-scan",
+      "xrefs-stress",
+      "omnibox-matrix",
+      "pinpoint",
+      "evidence",
+      "counts",
+      "decompile-sample"
+    ]
+  },
+  "scenarios": {
+    "load-io": {
+      "abortListenerAdds": 68271,
+      "abortListenerPeak": 6,
+      "abortListenerTopStacks": [
+        {
+          "frame": "read (http://hex.test:33319/js/app.js:3576:35)",
+          "count": 183
+        },
+        {
+          "frame": "read (http://hex.test:33319/js/app.js:3705:29)",
+          "count": 5
+        },
+        {
+          "frame": "http://hex.test:33319/js/cache/artifact-orchestration.js:1170:12",
+          "count": 3
+        },
+        {
+          "frame": "CodeViewer.attachScrubber (http://hex.test:33319/js/viewer.js:1043:39)",
+          "count": 1
+        },
+        {
+          "frame": "http://hex.test:33319/js/analysis/shared-binary-identity.js:63:13",
+          "count": 1
+        },
+        {
+          "frame": "#loadCapabilities (http://hex.test:33319/js/ai/provider/index.js:184:42)",
+          "count": 1
+        },
+        {
+          "frame": "http://hex.test:33319/js/analysis/binary-identity-digest.js:46:30",
+          "count": 1
+        },
+        {
+          "frame": "#request (http://hex.test:33319/js/core/scheduler/analysis-scheduler.js:287:23)",
+          "count": 1
+        },
+        {
+          "frame": "http://hex.test:33319/js/core/scheduler/analysis-scheduler.js:364:53",
+          "count": 1
+        },
+        {
+          "frame": "IndexedDbArtifactBackend.putAtomic (http://hex.test:33319/js/core/artifacts/backends.js:314:24)",
+          "count": 1
+        }
+      ],
+      "workerOps": {
+        "open": 2,
+        "cancel": 2,
+        "probe": 1,
+        "hash": 1,
+        "chunk": 2,
+        "sha256": 1,
+        "analyze": 2,
+        "readAt": 68258,
+        "resolvePointer": 9995
+      },
+      "readAtCalls": 68258,
+      "heapPeakBytes": 114616668,
+      "objcReadyMs": null
+    },
+    "functions-search": {
+      "earlySearch": {
+        "query": "setPosterImage",
+        "hits": 0,
+        "ms": 30776,
+        "uiState": "zero-hits"
+      },
+      "lateSearch": {
+        "query": ".cxx_destruct",
+        "hits": 20,
+        "ms": 2288
+      }
+    },
+    "strings-scan": {
+      "rounds": [
+        {
+          "scannedRegions": 2,
+          "totalRegions": 15,
+          "count": 20
+        }
+      ],
+      "finalCount": 20,
+      "finalScanned": 2,
+      "finalTotal": 15,
+      "continueButtonEffective": false,
+      "heapPeakBytes": 67067624
+    },
+    "xrefs-stress": {
+      "trials": 20,
+      "staleErrors": 0,
+      "emptyResults": 20,
+      "nonEmptyResults": 0,
+      "medianMs": 20
+    },
+    "omnibox-matrix": {
+      "cases": [
+        {
+          "kind": "address",
+          "query": "0x1000f056c",
+          "topItem": {
+            "title": "sub_1000F056C",
+            "badge": "→",
+            "addr": "0x1000F056C"
+          },
+          "enter": {
+            "route": "/code/4295951724",
+            "screenKind": "code",
+            "hits": 0,
+            "isEmpty": false,
+            "hasNextAction": false
+          },
+          "go": {
+            "route": "/code/4295951724",
+            "screenKind": "code",
+            "hits": 0,
+            "isEmpty": false,
+            "hasNextAction": false
+          },
+          "consistent": true
+        },
+        {
+          "kind": "uniqueFunction",
+          "query": "sub_10015f358",
+          "topItem": {
+            "title": "sub_10015F358",
+            "badge": "→",
+            "addr": "0x10015F358"
+          },
+          "enter": {
+            "route": "/code/4296405848",
+            "screenKind": "code",
+            "hits": 0,
+            "isEmpty": false,
+            "hasNextAction": false
+          },
+          "go": {
+            "route": "/function/4296405848/pseudocode",
+            "screenKind": "function",
+            "hits": 0,
+            "isEmpty": false,
+            "hasNextAction": false
+          },
+          "consistent": false
+        },
+        {
+          "kind": "goalJa",
+          "query": "アイテム・所持品",
+          "topItem": null,
+          "enter": {
+            "route": "/investigate",
+            "screenKind": "sheet:Items",
+            "hits": 6,
+            "isEmpty": false,
+            "hasNextAction": true
+          },
+          "go": {
+            "route": "/investigate",
+            "screenKind": "sheet:Items",
+            "hits": 6,
+            "isEmpty": false,
+            "hasNextAction": true
+          },
+          "consistent": true
+        },
+        {
+          "kind": "goalEn",
+          "query": "Server communication",
+          "topItem": {
+            "title": "Auto-investigate \"Server communication\"",
+            "badge": "◎",
+            "addr": "Auto"
+          },
+          "enter": {
+            "route": "/investigate",
+            "screenKind": "sheet:Server communication",
+            "hits": 6,
+            "isEmpty": false,
+            "hasNextAction": true
+          },
+          "go": {
+            "route": "/explorer/functions?q=Server%20communication",
+            "screenKind": "explorer",
+            "hits": 0,
+            "isEmpty": false,
+            "hasNextAction": false
+          },
+          "consistent": false
+        },
+        {
+          "kind": "japaneseFreeText",
+          "query": "このプログラムの初期設定と通信処理を確認したい",
+          "topItem": null,
+          "enter": {
+            "route": "/investigate",
+            "screenKind": "sheet:Server communication",
+            "hits": 6,
+            "isEmpty": false,
+            "hasNextAction": true
+          },
+          "go": {
+            "route": "/investigate",
+            "screenKind": "sheet:Server communication",
+            "hits": 6,
+            "isEmpty": false,
+            "hasNextAction": true
+          },
+          "consistent": true
+        },
+        {
+          "kind": "externalSymbol",
+          "query": "Foundation.URLResourceValues.fileSize   [getter]",
+          "topItem": {
+            "title": "Auto-investigate \"Foundation.URLResourceValues.fileSize   [getter]\"",
+            "badge": "◎",
+            "addr": "Auto"
+          },
+          "enter": {
+            "route": "/investigate",
+            "screenKind": "sheet:Foundation.URLResourceValues.fileSize   [getter]",
+            "hits": 6,
+            "isEmpty": false,
+            "hasNextAction": true
+          },
+          "go": {
+            "route": "/explorer/functions?q=Foundation.URLResourceValues.fileSize%20%20%20%5Bgetter%5D",
+            "screenKind": "explorer",
+            "hits": 0,
+            "isEmpty": false,
+            "hasNextAction": false
+          },
+          "consistent": false
+        }
+      ],
+      "inconsistentCount": 3,
+      "zeroHitJapaneseCount": 0
+    },
+    "pinpoint": {
+      "goals": [
+        {
+          "goalId": "hp",
+          "ms": 20000,
+          "top10": [],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 0,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "attack",
+          "ms": 20031,
+          "top10": [],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 0,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "defense",
+          "ms": 14749,
+          "top10": [
+            {
+              "address": "0x10056a698",
+              "name": "sub_10056a698",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x10056a820",
+              "name": "sub_10056a820",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x10056aa30",
+              "name": "sub_10056aa30",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100569a7c",
+              "name": "-[AppController application:didFinishLaunchingWithOptions:]",
+              "reasons": [
+                "inference"
+              ]
+            },
+            {
+              "address": "0x10056a208",
+              "name": "-[AppController applicationDidBecomeActive:]",
+              "reasons": [
+                "inference"
+              ]
+            }
+          ],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 5,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "damage",
+          "ms": 13078,
+          "top10": [
+            {
+              "address": "0x10033fdf8",
+              "name": "sub_10033fdf8",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100113c80",
+              "name": "sub_100113c80",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1003414a0",
+              "name": "sub_1003414a0",
+              "reasons": [
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100341d68",
+              "name": "sub_100341d68",
+              "reasons": [
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100388b6c",
+              "name": "+[UICKeyChainStore allKeysWithItemClass:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100388e44",
+              "name": "+[UICKeyChainStore allItemsWithItemClass:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1014dd5ec",
+              "name": "+[AppleUtils deviceArchitecture]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x10036b4cc",
+              "name": "sub_10036b4cc",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x10065733c",
+              "name": "sub_10065733c",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x101aacf14",
+              "name": "sub_101aacf14",
+              "reasons": [
+                "fact"
+              ]
+            }
+          ],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 10,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "money",
+          "ms": 11770,
+          "top10": [
+            {
+              "address": "0x1009cdaf8",
+              "name": "sub_1009cdaf8",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100981140",
+              "name": "sub_100981140",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100424fc8",
+              "name": "sub_100424fc8",
+              "reasons": [
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100243f00",
+              "name": "sub_100243f00",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100876610",
+              "name": "sub_100876610",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1007a8a10",
+              "name": "sub_1007a8a10",
+              "reasons": [
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100ccb1ec",
+              "name": "-[BillingPluginProxy purchaseWithOrderId:userKey:productId:currency:price:location:returnParam:billingGWUrl:isSubscription:completionBlock:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1014722ec",
+              "name": "-[MarketingAdServiceProxy onPaidValue:paidType:currency:paidValue:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x10147ab44",
+              "name": "-[MarketingAdProxyDelegate onPaidValue:currency:paidValue:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x10147dd78",
+              "name": "-[MarketingAdNetworkManager requestPaid:paidType:currency:paidValue:meta:durationTime:success:error:]",
+              "reasons": [
+                "fact"
+              ]
+            }
+          ],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 10,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "gacha",
+          "ms": 20005,
+          "top10": [],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 0,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "purchase",
+          "ms": 15554,
+          "top10": [
+            {
+              "address": "0x100a7e190",
+              "name": "+[AnalyticsPaymentProductRequestor initialize]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100a7e1ec",
+              "name": "-[AnalyticsPaymentProductRequestor initWithTransaction:service:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100a7e280",
+              "name": "-[AnalyticsPaymentProductRequestor resolveProducts]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100a7e424",
+              "name": "-[AnalyticsPaymentProductRequestor productsRequest:didReceiveResponse:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100a7ed30",
+              "name": "-[AnalyticsPaymentProductRequestor requestDidFinish:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100a7ed34",
+              "name": "-[AnalyticsPaymentProductRequestor request:didFailWithError:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100a7ed38",
+              "name": "-[AnalyticsPaymentProductRequestor removePendingRequest]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100a7eda4",
+              "name": "-[AnalyticsPaymentProductRequestor transaction]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100a7edac",
+              "name": "-[AnalyticsPaymentProductRequestor setTransaction:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100a7edb8",
+              "name": "-[AnalyticsPaymentProductRequestor productRequest]",
+              "reasons": [
+                "fact"
+              ]
+            }
+          ],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 10,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "login",
+          "ms": 20004,
+          "top10": [],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 0,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "ads",
+          "ms": 14227,
+          "top10": [
+            {
+              "address": "0x101479848",
+              "name": "-[MarketingAdProviderManager removeAd:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x101485478",
+              "name": "-[MarketingAdUnitGAMReward rewardedAd]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x101485488",
+              "name": "-[MarketingAdUnitGAMReward setRewardedAd:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1014863a4",
+              "name": "-[MarketingAdUnitGAMInterstital interstitial]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1014863b4",
+              "name": "-[MarketingAdUnitGAMInterstital setInterstitial:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100ce1ba8",
+              "name": "-[UMPConsentInformation canRequestAds]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1010cec98",
+              "name": "+[SKAdImpressionProxy newProxy]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1010cee5c",
+              "name": "+[SKAdImpressionProxy className]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1010cee68",
+              "name": "+[SKAdNetworkFacade sharedInstance]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1010cef84",
+              "name": "-[SKAdNetworkFacade endImpression:completionHandler:]",
+              "reasons": [
+                "fact"
+              ]
+            }
+          ],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 10,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "save",
+          "ms": 15462,
+          "top10": [
+            {
+              "address": "0x100fe3d9c",
+              "name": "-[SSADataManager setCurrentSdkVersionInUserDefaults]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100ce1ab0",
+              "name": "-[UMPConsentInformation initializeUserDefaultsKeys]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100ce6700",
+              "name": "-[UMPAnalytics handleAnalyticsUpdateWithUserDefaults:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x10106d0c8",
+              "name": "-[FADFileReference saveData:outError:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x10109d26c",
+              "name": "-[FADTCFConsentDataProvider userDefaultsDidChange:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1009aa554",
+              "name": "sub_1009aa554",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x10010e10c",
+              "name": "sub_10010e10c",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1008c851c",
+              "name": "sub_1008c851c",
+              "reasons": [
+                "fact",
+                "inference"
+              ]
+            },
+            {
+              "address": "0x1008cf268",
+              "name": "sub_1008cf268",
+              "reasons": [
+                "fact",
+                "inference"
+              ]
+            },
+            {
+              "address": "0x1008c8688",
+              "name": "sub_1008c8688",
+              "reasons": [
+                "fact",
+                "fact"
+              ]
+            }
+          ],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 10,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "network",
+          "ms": 15570,
+          "top10": [
+            {
+              "address": "0x1003898dc",
+              "name": "+[UICKeyChainStore requestSharedWebCredentialWithCompletion:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1003898ec",
+              "name": "+[UICKeyChainStore requestSharedWebCredentialForDomain:account:completion:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1005245f8",
+              "name": "-[CDBufferLoadRequest init:filePath:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x10052465c",
+              "name": "-[CDBufferLoadRequest dealloc]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1005246a4",
+              "name": "-[CDBufferLoadRequest filePath]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100a7e190",
+              "name": "+[AnalyticsPaymentProductRequestor initialize]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100a7e1ec",
+              "name": "-[AnalyticsPaymentProductRequestor initWithTransaction:service:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100a7e280",
+              "name": "-[AnalyticsPaymentProductRequestor resolveProducts]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100a7e424",
+              "name": "-[AnalyticsPaymentProductRequestor productsRequest:didReceiveResponse:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100a7ed30",
+              "name": "-[AnalyticsPaymentProductRequestor requestDidFinish:]",
+              "reasons": [
+                "fact"
+              ]
+            }
+          ],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 10,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "score",
+          "ms": 17563,
+          "top10": [
+            {
+              "address": "0x1008aef8c",
+              "name": "sub_1008aef8c",
+              "reasons": [
+                "fact",
+                "fact",
+                "inference",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x10087fe44",
+              "name": "sub_10087fe44",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100027e14",
+              "name": "sub_100027e14",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1008aa18c",
+              "name": "sub_1008aa18c",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100486704",
+              "name": "sub_100486704",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x10040607c",
+              "name": "sub_10040607c",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100310eac",
+              "name": "sub_100310eac",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1004868c0",
+              "name": "sub_1004868c0",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1008806dc",
+              "name": "sub_1008806dc",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100424fc8",
+              "name": "sub_100424fc8",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            }
+          ],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 10,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "level",
+          "ms": 13074,
+          "top10": [
+            {
+              "address": "0x100025110",
+              "name": "sub_100025110",
+              "reasons": [
+                "fact",
+                "inference",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100862590",
+              "name": "sub_100862590",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1000255bc",
+              "name": "sub_1000255bc",
+              "reasons": [
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100850f48",
+              "name": "sub_100850f48",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1000c0d8c",
+              "name": "sub_1000c0d8c",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1000c13dc",
+              "name": "sub_1000c13dc",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100248034",
+              "name": "sub_100248034",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100310eac",
+              "name": "sub_100310eac",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1000256f8",
+              "name": "sub_1000256f8",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100852a54",
+              "name": "sub_100852a54",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            }
+          ],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 10,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "stamina",
+          "ms": 17551,
+          "top10": [
+            {
+              "address": "0x100024328",
+              "name": "sub_100024328",
+              "reasons": [
+                "fact"
+              ]
+            }
+          ],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 1,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "item",
+          "ms": 11134,
+          "top10": [
+            {
+              "address": "0x1014808ec",
+              "name": "-[MarketingAdInventory setInventoryId:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1014808e4",
+              "name": "-[MarketingAdInventory inventoryId]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1002439a0",
+              "name": "sub_1002439a0",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1002e29d0",
+              "name": "sub_1002e29d0",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1009683ec",
+              "name": "sub_1009683ec",
+              "reasons": [
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1009a7540",
+              "name": "sub_1009a7540",
+              "reasons": [
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100c88d84",
+              "name": "-[PionPRNewsIndexStatus setContentCountOfTotal:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100c88d94",
+              "name": "-[PionPRNewsIndexStatus setContentCountOfNew:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100c88da4",
+              "name": "-[PionPRNewsIndexStatus setContentCountOfUnreadNew:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1014771fc",
+              "name": "-[AdUserStatus setTodayViewCount:]",
+              "reasons": [
+                "fact"
+              ]
+            }
+          ],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 10,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "anticheat",
+          "ms": 20006,
+          "top10": [],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 0,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "speed",
+          "ms": 20002,
+          "top10": [],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 0,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "cooldown",
+          "ms": 13189,
+          "top10": [
+            {
+              "address": "0x1008ad178",
+              "name": "sub_1008ad178",
+              "reasons": [
+                "fact",
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x10186be00",
+              "name": "-[CCDirectorCaller setInterval:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1008ab078",
+              "name": "sub_1008ab078",
+              "reasons": [
+                "fact",
+                "fact"
+              ]
+            },
+            {
+              "address": "0x101479c14",
+              "name": "-[MarketingAdProxyDelegate onLoaded:options:identifier:reload:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x10147cfc0",
+              "name": "-[MarketingAdNetworkManager requestAdLoaded:meta:options:identifier:reload:durationTime:success:error:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1014801f0",
+              "name": "-[MarketingAdInventory onLoaded:options:identifier:reload:]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x10186bdf8",
+              "name": "-[CCDirectorCaller interval]",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x100411efc",
+              "name": "sub_100411efc",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1008ab15c",
+              "name": "sub_1008ab15c",
+              "reasons": [
+                "fact"
+              ]
+            },
+            {
+              "address": "0x1008ad46c",
+              "name": "sub_1008ad46c",
+              "reasons": [
+                "fact"
+              ]
+            }
+          ],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 10,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        },
+        {
+          "goalId": "crypto",
+          "ms": 20002,
+          "top10": [],
+          "duplicateAddresses": 0,
+          "distinctFunctions": 0,
+          "writeEvidenceCount": 0,
+          "maxHop": 0
+        }
+      ],
+      "duplicateCategoryLabels": 0
+    },
+    "evidence": {
+      "opened": {
+        "address": "0x1005b0554"
+      },
+      "evidenceRows": 0,
+      "pinpointReasonRows": 0,
+      "overview": {
+        "classification": null,
+        "status": null
+      },
+      "contradictory": false
+    },
+    "counts": {
+      "observations": [
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "28030100 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "21216 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "622016 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "864 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "553040 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "77897 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "917103 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "135068 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "2291270 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "760804 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "1793365 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "138884 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "83292 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "114148 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "7300 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "85303 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "16888 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "3280 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "26080 bytes"
+        },
+        {
+          "route": "/explorer/sections",
+          "label": "セクションサイズ",
+          "value": "1100 bytes"
+        },
+        {
+          "route": "/advanced#file-info",
+          "label": "サイズ",
+          "value": "44.3 MB"
+        },
+        {
+          "route": "/advanced#file-info",
+          "label": "関数",
+          "value": "153,492"
+        }
+      ],
+      "conflicts": [
+        {
+          "label": "セクションサイズ",
+          "values": [
+            "28030100 bytes",
+            "21216 bytes",
+            "622016 bytes",
+            "864 bytes",
+            "553040 bytes",
+            "77897 bytes",
+            "917103 bytes",
+            "135068 bytes",
+            "2291270 bytes",
+            "760804 bytes",
+            "1793365 bytes",
+            "138884 bytes",
+            "83292 bytes",
+            "114148 bytes",
+            "7300 bytes",
+            "85303 bytes",
+            "16888 bytes",
+            "3280 bytes",
+            "26080 bytes",
+            "1100 bytes"
+          ]
+        }
+      ],
+      "unlabeledAmbiguous": 2
+    },
+    "decompile-sample": {
+      "sampled": 200,
+      "fallbackCount": 200,
+      "fallbackByReason": {
+        "unknown-call-arguments": 33,
+        "Fallback decompiler": 160,
+        "function-end-unproven": 7
+      },
+      "objcClassMethodFallbackCount": 0,
+      "preludeVisibleByDefault": 0
+    }
+  }
+}

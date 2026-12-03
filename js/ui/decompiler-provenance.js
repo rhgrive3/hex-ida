@@ -268,9 +268,16 @@ function isStaticInlineHelperLine(trimmed) {
 }
 
 function isTypeBlockStart(trimmed) {
-  return /^(?:typedef\s+(?:struct|union|enum)\b|(?:struct|union|enum)\b)/.test(trimmed)
+  if (/^(?:typedef\s+(?:struct|union|enum)\b|(?:struct|union|enum)\b)/.test(trimmed)
     && trimmed.includes('{')
-    && !/;\s*$/.test(trimmed);
+    && !/;\s*$/.test(trimmed)) {
+    return true;
+  }
+  return /^(?:static|extern)\b/.test(trimmed)
+    && trimmed.includes('=')
+    && trimmed.includes('{')
+    && !/;\s*$/.test(trimmed)
+    && !/\)\s*\{?\s*$/.test(trimmed);
 }
 
 function isPreludeLine(line, hasSigAhead) {
@@ -337,7 +344,7 @@ export function findSignatureLineIndex(rawLines) {
 export function preludeLength(lines) {
   if (!Array.isArray(lines) || !lines.length) return 0;
   let firstSig = lines.findIndex((line) => typeof line === 'object' && line?.kind === 'sig');
-  if (firstSig < 0 && typeof lines[0] === 'string') {
+  if (firstSig < 0) {
     firstSig = findSignatureLineIndex(lines);
   }
   const limit = firstSig >= 0 ? firstSig : lines.length;
