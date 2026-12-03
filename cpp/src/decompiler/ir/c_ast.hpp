@@ -196,6 +196,9 @@ static constexpr uint8_t kCExprFlagSigned = 1u << 0u;
 static constexpr uint8_t kCExprFlagPreferHex = 1u << 1u;
 static constexpr uint8_t kCExprFlagArrow = 1u << 0u;
 static constexpr uint8_t kCExprFlagFloat32 = 1u << 0u;
+// CAST: a machine-width coercion, not merely inferred C type decoration.
+// It must survive the printer's redundant-cast elision.
+static constexpr uint8_t kCExprFlagKeepCast = 1u << 2u;
 
 // -----------------------------------------------------------------------------
 // C Declaration & Statement AST Nodes

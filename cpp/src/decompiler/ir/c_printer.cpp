@@ -529,6 +529,7 @@ class CPrinter {
   const CExpr* unwrap_cast(const CExpr* e, uint32_t depth) const {
     if (!opts_.elide_redundant_casts || !e) return e;
     while (e && e->kind == CEXPR_CAST && e->lhs && depth < kMaxPrintDepth) {
+      if ((e->flags & kCExprFlagKeepCast) != 0u) break;
       if (e->type.is_known() && e->lhs->type.is_known() && e->type.equals(e->lhs->type)) {
         e = e->lhs;
         ++depth;

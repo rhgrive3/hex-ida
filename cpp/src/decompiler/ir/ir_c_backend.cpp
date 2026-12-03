@@ -378,6 +378,27 @@ struct LoweringCtx {
     return builder->make_var(hex::StringView(buf, n), ty, addr, blk);
   }
 
+  CExpr* required_cast(CType target, CExpr* value, uint64_t addr, uint32_t blk) const {
+    CExpr* cast = builder->make_cast(target, value, addr, blk);
+    if (cast) cast->flags |= kCExprFlagKeepCast;
+    return cast;
+  }
+
+  CExpr* integer_register_bits(CExpr* e, uint64_t addr, uint32_t blk) const {
+    if (!e) return e;
+    if (e->type.ptr_depth > 0u || e->type.kind == CTYPE_PTR) {
+      return required_cast(CType::u(64u), e, addr, blk);
+    }
+    if (e->type.kind == CTYPE_FLOAT) {
+      const bool f32 = e->type.width_bits == 32u;
+      const char* fn = f32 ? "__hex_f32_to_bits" : "__hex_f64_to_bits";
+      CExpr* args[1] = {e};
+      return builder->make_call(hex::StringView(fn, cstr_len_bounded(fn, 32u)), args, 1u,
+                                CType::u(f32 ? 32u : 64u), addr, blk);
+    }
+    return e;
+  }
+
   CExpr* build_folded_cmp_expr(const FoldedCmp& fc, uint64_t addr, uint32_t blk, uint32_t depth) const {
     if (fc.op == CMP_NONE) return nullptr;
     if (fc.is_const != 0u || fc.op == CMP_ALWAYS_TRUE || fc.op == CMP_ALWAYS_FALSE) {
@@ -404,17 +425,11 @@ struct LoweringCtx {
                                           fc.is_signed != 0u, false, addr, blk);
     auto coerce_cmp = [&](CExpr* e, bool want_signed) -> CExpr* {
       if (!e) return e;
-      const bool is_ptr = (e->type.ptr_depth > 0u || e->type.kind == CTYPE_PTR);
-      if (is_fp_cmp || (e->type.kind == CTYPE_FLOAT && !is_ptr)) return e;
-      if (is_ptr) {
-        // A W-register comparison observes only the low 32 bits, even
-        // when type propagation has recovered a pointer for the X register.
-        // Convert through the AArch64 pointer width before narrowing.
-        CExpr* bits = builder->make_cast(CType::u(64u), e, addr, blk);
-        if (!want_signed && cmp_w == 64u) return bits;
-        return builder->make_cast(want_signed ? CType::i(cmp_w) : CType::u(cmp_w),
-                                  bits, addr, blk);
-      }
+      if (is_fp_cmp) return e;
+      // Integer NZCV comparisons observe register bits, not a recovered
+      // pointer ordering or a numerical float-to-integer conversion.
+      e = integer_register_bits(e, addr, blk);
+      if (!e) return e;
       if (e->kind == CEXPR_CONST_INT) {
         const uint64_t mask = (cmp_w == 64u) ? ~0ULL : ((1ULL << cmp_w) - 1ULL);
         const uint64_t sign_bit = 1ULL << (cmp_w - 1u);
@@ -423,36 +438,37 @@ struct LoweringCtx {
           const bool msb_set = (trunc & sign_bit) != 0ULL;
           const bool out_of_width = e->int_val != trunc;
           if (msb_set || out_of_width) {
-            return builder->make_cast(CType::i(cmp_w), e, addr, blk);
+            return required_cast(CType::i(cmp_w), e, addr, blk);
           }
           return e;
         } else {
           const bool neg_signed =
               ((e->flags & kCExprFlagSigned) != 0u) && (static_cast<int64_t>(e->int_val) < 0);
           if (neg_signed || e->int_val > mask) {
-            return builder->make_cast(CType::u(cmp_w), e, addr, blk);
+            return required_cast(CType::u(cmp_w), e, addr, blk);
           }
           return e;
         }
       }
-      if (want_signed) {
-        if (e->type.kind == CTYPE_INT && e->type.ptr_depth == 0u && e->type.width_bits == cmp_w) return e;
-        return builder->make_cast(CType::i(cmp_w), e, addr, blk);
-      } else {
-        if (e->type.kind == CTYPE_UINT && e->type.ptr_depth == 0u && e->type.width_bits == cmp_w) return e;
-        return builder->make_cast(CType::u(cmp_w), e, addr, blk);
-      }
+      const CType target = want_signed ? CType::i(cmp_w) : CType::u(cmp_w);
+      // An operator's inferred IR type does not constrain C's promotions.
+      // Only a declared variable or an already explicit register coercion
+      // is known to have the requested width in the printed C.
+      if (e->type.equals(target) &&
+          (e->kind == CEXPR_VAR ||
+           (e->kind == CEXPR_CAST && (e->flags & kCExprFlagKeepCast) != 0u))) return e;
+      return required_cast(target, e, addr, blk);
     };
     // Perform flag arithmetic in an unsigned type before truncating.
     // C signed overflow and the promotions of uint8_t/uint16_t must not
     // change the modulo-2^width result observed by NZCV.
     auto flag_arith = [&](CBinaryOp op, bool want_signed) -> CExpr* {
-      CExpr* a = builder->make_cast(CType::u(64u), coerce_cmp(lhs, false), addr, blk);
-      CExpr* b = builder->make_cast(CType::u(64u), coerce_cmp(rhs, false), addr, blk);
+      CExpr* a = required_cast(CType::u(64u), coerce_cmp(lhs, false), addr, blk);
+      CExpr* b = required_cast(CType::u(64u), coerce_cmp(rhs, false), addr, blk);
       CExpr* value = builder->make_binary(op, a, b, CType::u(64u), addr, blk);
       if (!want_signed && cmp_w == 64u) return value;
-      return builder->make_cast(want_signed ? CType::i(cmp_w) : CType::u(cmp_w),
-                                value, addr, blk);
+      return required_cast(want_signed ? CType::i(cmp_w) : CType::u(cmp_w),
+                           value, addr, blk);
     };
     switch (fc.op) {
       case CMP_EQ: return builder->make_compare(CCMP_EQ, coerce_cmp(lhs, false), coerce_cmp(rhs, false), addr, blk);
@@ -1049,13 +1065,12 @@ static inline CExpr* build_term_cond(const LoweringCtx& lctx,
   if (term.op == TERM_COND_ZERO) {
     CExpr* v = lctx.build_val_expr(term.val, 0u);
     const uint8_t w = term.width ? term.width : 64u;
-    if (v && (v->type.ptr_depth > 0u || v->type.kind == CTYPE_PTR)) {
-      if (w != 64u) {
-        v = lctx.builder->make_cast(CType::u(w),
-            lctx.builder->make_cast(CType::u(64u), v, pc, blk_id), pc, blk_id);
+    const bool is_ptr = v && (v->type.ptr_depth > 0u || v->type.kind == CTYPE_PTR);
+    if (v && !(is_ptr && w == 64u)) {
+      v = lctx.integer_register_bits(v, pc, blk_id);
+      if (v && w < 64u && (v->kind != CEXPR_VAR || v->type.width_bits != w)) {
+        v = lctx.required_cast(CType::u(w), v, pc, blk_id);
       }
-    } else if (v && w < 64u && v->type.width_bits != w) {
-      v = lctx.builder->make_cast(CType::u(w), v, pc, blk_id);
     }
     CExpr* z = lctx.builder->make_const_int(0ULL, CType::u(w), false, false, pc, blk_id);
     return lctx.builder->make_compare(term.cond != 0u ? CCMP_NE : CCMP_EQ, v, z, pc, blk_id);
@@ -1064,6 +1079,10 @@ static inline CExpr* build_term_cond(const LoweringCtx& lctx,
     CExpr* v = lctx.build_val_expr(term.val, 0u);
     const uint8_t w = term.width ? term.width : 64u;
     const CType uty = CType::u(w);
+    v = lctx.integer_register_bits(v, pc, blk_id);
+    if (v && (v->kind != CEXPR_VAR || !v->type.equals(uty))) {
+      v = lctx.required_cast(uty, v, pc, blk_id);
+    }
     CExpr* shifted = v;
     if (term.bit_pos != 0u) {
       CExpr* sh = lctx.builder->make_const_int(term.bit_pos, CType::u(32u), false, false, pc, blk_id);
