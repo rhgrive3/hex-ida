@@ -1448,6 +1448,7 @@ struct GeneralInsn {
   uint8_t is_leave;
   uint8_t is_f3_movq;
   uint8_t is_trap;  // int3 / hlt / ud2: execution never continues past this instruction
+  uint8_t is_flagop;  // clc (F8) / stc (F9) / cmc (F5): only CF changes
 };
 
 // Decomp-local segment-override markers stored in HexX86Decoded::flags (the decoder only
@@ -1814,6 +1815,7 @@ static bool is_adc_sbb_rcl_rcr(const GeneralInsn& gi) {
 }
 
 static bool reads_flags_conservatively(const GeneralInsn& gi) {
+  if (gi.is_flagop) return true;  // treat CF-only writers as observers (never fuse across them)
   return is_flag_reading_insn(gi) || is_adc_sbb_rcl_rcr(gi);
 }
 
@@ -2233,6 +2235,11 @@ static uint8_t alu_binary_group(const HexX86Decoded& d) {
 
 static FlagFx flag_effects(const GeneralInsn& gi, bool fused_reader) {
   FlagFx fx{0u, 0u, 0u, false};
+  if (gi.is_flagop) {
+    fx.def = kFlCF;
+    if (gi.d.opcode == 0xf5u) fx.use = kFlCF;  // cmc
+    return fx;
+  }
   if (gi.is_raw || gi.is_xchg || gi.is_leave) return fx;
   const HexX86Decoded& d = gi.d;
   if (is_sse2_insn(d)) return fx;
@@ -2775,6 +2782,23 @@ HexStatus try_emit_x86_64_general(
     const uint64_t cur_pc = base_addr + static_cast<uint64_t>(off);
     const uint8_t b0 = bytes[off];
 
+    // CLC / STC / CMC (F8 / F9 / F5): carry-flag only instructions.
+    if (b0 == 0xf8u || b0 == 0xf9u || b0 == 0xf5u) {
+      gi.d.pc = cur_pc;
+      gi.d.length = 1u;
+      gi.d.opcode = b0;
+      gi.d.kind = HEX_X86_KIND_UNKNOWN;
+      gi.d.valid = 1u;
+      gi.d.reg = kRegNone;
+      gi.d.rm = kRegNone;
+      gi.d.index_reg = kRegNone;
+      gi.is_flagop = 1u;
+      off += 1u;
+      ++insn_count;
+      ++valid_insn_count;
+      continue;
+    }
+
     // Special 1-byte `leave` (0xC9)
     if (b0 == 0xc9u) {
       gi.d.pc = cur_pc;
@@ -2968,7 +2992,7 @@ HexStatus try_emit_x86_64_general(
       mark_mem_regs_read(d, abi_id, gpr_used, gpr_written, param_used, uses_stack);
     }
 
-    if (d.kind == HEX_X86_KIND_NOP) continue;
+    if (d.kind == HEX_X86_KIND_NOP || gi.is_flagop) continue;
 
     if (d.kind == HEX_X86_KIND_PUSH) {
       uses_stack = true;
@@ -4000,6 +4024,20 @@ HexStatus try_emit_x86_64_general(
       tb.put_str(" = __t; }\n");
       last_was_return = false;
       prev_terminated = false;
+      continue;
+    }
+
+    if (gi.is_flagop) {
+      if ((sets_live_flags[i] & kFlCF) != 0u) {
+        tb.put_indent(indent);
+        tb.put_str(d.opcode == 0xf9u ? "__hex_cf = 1;\n"
+                   : d.opcode == 0xf8u ? "__hex_cf = 0;\n"
+                                       : "__hex_cf = (uint8)(__hex_cf ^ 1U);\n");
+      } else if (!use_state_machine && label_refs[i] > 0u) {
+        tb.put_indent(indent);
+        tb.put_str("(void)0;\n");
+      }
+      last_was_return = false;
       continue;
     }
 
