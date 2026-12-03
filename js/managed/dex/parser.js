@@ -427,6 +427,7 @@ export function parseDex(bytes, options = {}) {
     const classType = requireFieldOwnerType(requireIndex(types,classIdx,'dex-invalid-field-class-index'));
     const name = requireDexMemberName(requireIndex(strings,nameIdx,'dex-invalid-field-name-index'),dexVersion,'dex-invalid-field-name');
     const fieldType = requireIndex(types,typeIdx,'dex-invalid-field-type-index');
+    dexTypeInfo(fieldType);
     const fieldKey = [classIdx,nameIdx,typeIdx];
     if (previousFieldKey !== null && compareDexIndexTuples(previousFieldKey, fieldKey) >= 0) {
       fail('dex-field-ids-order-invalid');
@@ -488,6 +489,7 @@ export function parseDex(bytes, options = {}) {
           const field = requireIndex(fields,lastFieldIdx,'dex-invalid-class-data-field-index');
           if ((f > 0 && delta.value === 0) || fieldDefinitions.has(lastFieldIdx)) fail('dex-field-definition-order-invalid');
           if (field.classType !== classType) fail('dex-field-definition-owner-mismatch');
+          if (Boolean(flags.value & 0x0008) !== expectStatic) fail('dex-invalid-field-access-flags');
           fieldDefinitions.add(lastFieldIdx);
           output.push({ fieldIdx:lastFieldIdx, accessFlags:flags.value });
         }
@@ -504,12 +506,12 @@ export function parseDex(bytes, options = {}) {
       let lastMethodIdx=0;
       for(let m=0;m<directMethodsSize;m++) {
         const {value:delta,nextOffset:m1}=readUleb128(dataBytes,cPos); const {value:mFlags,nextOffset:m2}=readUleb128(dataBytes,m1); const {value:codeOff,nextOffset:m3}=readUleb128(dataBytes,m2); cPos=m3;
-        lastMethodIdx+=delta; requireIndex(methods,lastMethodIdx,'dex-invalid-class-data-method-index'); validateCode(codeOff,mFlags); directMethods.push({methodIdx:lastMethodIdx,accessFlags:mFlags,codeOff});
+        lastMethodIdx+=delta; requireIndex(methods,lastMethodIdx,'dex-invalid-class-data-method-index'); if((mFlags&(0x0002|0x0008|0x10000))===0) fail('dex-invalid-direct-method-access-flags'); validateCode(codeOff,mFlags); directMethods.push({methodIdx:lastMethodIdx,accessFlags:mFlags,codeOff});
       }
       lastMethodIdx=0;
       for(let m=0;m<virtualMethodsSize;m++) {
         const {value:delta,nextOffset:m1}=readUleb128(dataBytes,cPos); const {value:mFlags,nextOffset:m2}=readUleb128(dataBytes,m1); const {value:codeOff,nextOffset:m3}=readUleb128(dataBytes,m2); cPos=m3;
-        lastMethodIdx+=delta; requireIndex(methods,lastMethodIdx,'dex-invalid-class-data-method-index'); validateCode(codeOff,mFlags); virtualMethods.push({methodIdx:lastMethodIdx,accessFlags:mFlags,codeOff});
+        lastMethodIdx+=delta; requireIndex(methods,lastMethodIdx,'dex-invalid-class-data-method-index'); if((mFlags&(0x0002|0x0008|0x10000))!==0) fail('dex-invalid-virtual-method-access-flags'); validateCode(codeOff,mFlags); virtualMethods.push({methodIdx:lastMethodIdx,accessFlags:mFlags,codeOff});
       }
     }
     // class_def_item.interfaces_off is the authority for implemented

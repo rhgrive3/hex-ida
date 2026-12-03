@@ -808,116 +808,664 @@ const EXTENDED_SYSTEM_NAMES = new Set([
   'montmul', 'xcryptcbc', 'xcryptcfb', 'xcryptctr', 'xcryptecb', 'xcryptofb', 'xsha1', 'xsha256', 'xstore',
   'prefetch', 'prefetchnta', 'prefetcht0', 'prefetcht1', 'prefetcht2', 'prefetchw', 'prefetchwt1',
 ]);
-const PROVEN_EXTENDED_SYSTEM_FAMILIES = new Set([]);
+const REGISTER_ONLY_SYSTEM_SPECS = Object.freeze({
+  clac: Object.freeze({
+    reads: [EXECUTION_ENV],
+    writes: ['rflags.ac'],
+    flagWrites: Object.freeze([['AC', 0n]]),
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0' }), invalidOpcodeFault(f, { rule: 'CR4.SMAP=0' })],
+  }),
+  stac: Object.freeze({
+    reads: [EXECUTION_ENV],
+    writes: ['rflags.ac'],
+    flagWrites: Object.freeze([['AC', 1n]]),
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0' }), invalidOpcodeFault(f, { rule: 'CR4.SMAP=0' })],
+  }),
+  clts: Object.freeze({
+    reads: ['sys:x86.CR0', EXECUTION_ENV],
+    writes: ['sys:x86.CR0'],
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0' })],
+  }),
+  clgi: Object.freeze({
+    reads: ['sys:x86.SVM-state', EXECUTION_ENV],
+    writes: ['sys:x86.SVM-state'],
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0' }), invalidOpcodeFault(f, { rule: 'SVM disabled or EFER.SVME=0' })],
+  }),
+  stgi: Object.freeze({
+    reads: ['sys:x86.SVM-state', EXECUTION_ENV],
+    writes: ['sys:x86.SVM-state'],
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0' }), invalidOpcodeFault(f, { rule: 'SVM disabled or EFER.SVME=0' })],
+  }),
+  endbr32: Object.freeze({
+    reads: [CET_STATE, EXECUTION_ENV],
+    writes: [CET_STATE],
+    faults: () => [],
+  }),
+  endbr64: Object.freeze({
+    reads: [CET_STATE, EXECUTION_ENV],
+    writes: [CET_STATE],
+    faults: () => [],
+  }),
+  xtest: Object.freeze({
+    reads: ['sys:x86.RTM-state', EXECUTION_ENV],
+    writes: ['rflags.zf', 'rflags.cf', 'rflags.of', 'rflags.sf', 'rflags.af', 'rflags.pf'],
+    flagOutputs: Object.freeze(['ZF']),
+    clearFlags: Object.freeze(['CF', 'OF', 'SF', 'AF', 'PF']),
+    faults: () => [],
+  }),
+  rdmsr: Object.freeze({
+    reads: ['rcx', 'sys:x86.MSR', EXECUTION_ENV],
+    writes: ['rax', 'rdx'],
+    fixedOutputs: Object.freeze(['eax', 'edx']),
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0 or reserved/unimplemented MSR' })],
+  }),
+  wrmsr: Object.freeze({
+    reads: ['rax', 'rcx', 'rdx', EXECUTION_ENV],
+    writes: ['sys:x86.MSR'],
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0 or reserved/read-only MSR' })],
+  }),
+  rdpmc: Object.freeze({
+    reads: ['rcx', 'sys:x86.PMC', EXECUTION_ENV],
+    writes: ['rax', 'rdx'],
+    fixedOutputs: Object.freeze(['eax', 'edx']),
+    faults: (f) => [privilegeFault(f, { rule: 'CR4.PCE=0 and CPL>0, or invalid PMC index' })],
+  }),
+  xgetbv: Object.freeze({
+    reads: ['rcx', 'sys:x86.XCR', EXECUTION_ENV],
+    writes: ['rax', 'rdx'],
+    fixedOutputs: Object.freeze(['eax', 'edx']),
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'CR4.OSXSAVE=0' }), privilegeFault(f, { rule: 'invalid XCR index' })],
+  }),
+  xsetbv: Object.freeze({
+    reads: ['rax', 'rcx', 'rdx', EXECUTION_ENV],
+    writes: ['sys:x86.XCR'],
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'CR4.OSXSAVE=0' }), privilegeFault(f, { rule: 'CPL>0 or invalid XCR0 value' })],
+  }),
+  rdpkru: Object.freeze({
+    reads: ['rcx', 'sys:x86.PKRU', EXECUTION_ENV],
+    writes: ['rax', 'rdx'],
+    fixedOutputs: Object.freeze(['eax', 'edx']),
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'CR4.PKE=0' }), privilegeFault(f, { rule: 'ECX!=0' })],
+  }),
+  wrpkru: Object.freeze({
+    reads: ['rax', 'rcx', 'rdx', EXECUTION_ENV],
+    writes: ['sys:x86.PKRU'],
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'CR4.PKE=0' }), privilegeFault(f, { rule: 'ECX!=0 or EDX!=0' })],
+  }),
+  rdpid: Object.freeze({
+    reads: ['sys:x86.IA32_TSC_AUX', EXECUTION_ENV],
+    writes: [],
+    operandWriteIndex: 0,
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'RDPID feature unavailable' })],
+  }),
+  rdfsbase: Object.freeze({
+    reads: ['sys:x86.FS.base', EXECUTION_ENV],
+    writes: [],
+    operandWriteIndex: 0,
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'CR4.FSGSBASE=0' })],
+  }),
+  rdgsbase: Object.freeze({
+    reads: ['sys:x86.GS.base', EXECUTION_ENV],
+    writes: [],
+    operandWriteIndex: 0,
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'CR4.FSGSBASE=0' })],
+  }),
+  wrfsbase: Object.freeze({
+    reads: [EXECUTION_ENV],
+    writes: ['sys:x86.FS.base'],
+    operandReadIndex: 0,
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'CR4.FSGSBASE=0' }), privilegeFault(f, { rule: 'non-canonical FS.base' })],
+  }),
+  wrgsbase: Object.freeze({
+    reads: [EXECUTION_ENV],
+    writes: ['sys:x86.GS.base'],
+    operandReadIndex: 0,
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'CR4.FSGSBASE=0' }), privilegeFault(f, { rule: 'non-canonical GS.base' })],
+  }),
+  rdsspd: Object.freeze({
+    reads: ['sys:x86.SSP', CET_STATE, EXECUTION_ENV],
+    writes: [],
+    operandWriteIndex: 0,
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'CET shadow stack disabled' })],
+  }),
+  rdsspq: Object.freeze({
+    reads: ['sys:x86.SSP', CET_STATE, EXECUTION_ENV],
+    writes: [],
+    operandWriteIndex: 0,
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'CET shadow stack disabled' })],
+  }),
+  tpause: Object.freeze({
+    reads: ['rax', 'rdx', EXECUTION_ENV],
+    writes: ['rflags.cf', 'rflags.of', 'rflags.sf', 'rflags.zf', 'rflags.af', 'rflags.pf', EXECUTION_ENV],
+    operandReadIndex: 0,
+    flagOutputs: Object.freeze(['CF']),
+    clearFlags: Object.freeze(['OF', 'SF', 'ZF', 'AF', 'PF']),
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'WAITPKG unavailable' }), privilegeFault(f, { rule: 'invalid control bits' })],
+  }),
+});
 
-function liftExtendedSystem(ctx, family) {
-  if (!PROVEN_EXTENDED_SYSTEM_FAMILIES.has(family)) {
-    return ctx.partial('x86-extended-system-family-requires-dedicated-semantics', ['memory', 'registers', 'flags', 'control', 'faults', 'other'], {
-      controlEffect:{ kind:'unknown', reason:'x86-extended-system-control-effect-unproven' },
-      metadata:{ family:'system', operation:family, exactArchitecturalSummary:false, requiresDedicatedOperandRoles:true },
-    });
-  }
-  const operands = ctx.operands;
-  const inputs = [], registersRead = [], registersWritten = [], memoryReads = [], memoryWrites = [];
-  const faults = [];
+const IMPLICIT_MEMORY_SYSTEM_SPECS = Object.freeze({
+  incsspd: Object.freeze({
+    reads: ['sys:x86.SSP', SHADOW_STACK_STATE, CET_STATE, EXECUTION_ENV],
+    writes: ['sys:x86.SSP', SHADOW_STACK_STATE],
+    operandReadIndex: 0,
+    memRead: 'implicit-shadow-stack-read',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'CET shadow stack disabled' }), ...x86MemoryFaults('read', 32)],
+  }),
+  incsspq: Object.freeze({
+    reads: ['sys:x86.SSP', SHADOW_STACK_STATE, CET_STATE, EXECUTION_ENV],
+    writes: ['sys:x86.SSP', SHADOW_STACK_STATE],
+    operandReadIndex: 0,
+    memRead: 'implicit-shadow-stack-read',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'CET shadow stack disabled' }), ...x86MemoryFaults('read', 64)],
+  }),
+  saveprevssp: Object.freeze({
+    reads: ['sys:x86.SSP', SHADOW_STACK_STATE, CET_STATE, EXECUTION_ENV],
+    writes: ['sys:x86.SSP', SHADOW_STACK_STATE, CET_STATE],
+    memRead: 'implicit-shadow-stack-previous-ssp-token-read',
+    memWrite: 'implicit-shadow-stack-restore-token-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'CET shadow stack disabled' }), privilegeFault(f, { rule: 'invalid shadow-stack token' }), ...x86MemoryFaults('write', 64)],
+  }),
+  setssbsy: Object.freeze({
+    reads: ['sys:x86.IA32_PL0_SSP', SHADOW_STACK_STATE, CET_STATE, EXECUTION_ENV],
+    writes: ['sys:x86.SSP', SHADOW_STACK_STATE, CET_STATE],
+    memRead: 'implicit-supervisor-shadow-stack-token-read',
+    memWrite: 'implicit-supervisor-shadow-stack-token-busy-write',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0 or invalid supervisor shadow-stack token' }), invalidOpcodeFault(f, { rule: 'CET shadow stack disabled' }), ...x86MemoryFaults('write', 64)],
+  }),
+  clzero: Object.freeze({
+    reads: ['rax', CACHE_STATE, EXECUTION_ENV],
+    writes: [CACHE_STATE],
+    memWrite: 'implicit-cache-line-zero',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'CLZERO unsupported' }), ...x86MemoryFaults('write', 512)],
+  }),
+  wbnoinvd: Object.freeze({
+    reads: [CACHE_STATE, EXECUTION_ENV],
+    writes: [CACHE_STATE, EXECUTION_ENV],
+    memWrite: 'write-back-modified-cache-lines',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0' })],
+  }),
+  monitor: Object.freeze({
+    reads: ['rax', 'rcx', 'rdx', EXECUTION_ENV],
+    writes: [EXECUTION_ENV],
+    memRead: 'implicit-monitor-address-range',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0 or invalid extension' }), invalidOpcodeFault(f, { rule: 'MONITOR unsupported' }), ...x86MemoryFaults('read', 64)],
+  }),
+  monitorx: Object.freeze({
+    reads: ['rax', 'rcx', 'rdx', EXECUTION_ENV],
+    writes: [EXECUTION_ENV],
+    memRead: 'implicit-monitor-address-range',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'MONITORX unsupported' }), ...x86MemoryFaults('read', 64)],
+  }),
+  umonitor: Object.freeze({
+    reads: [EXECUTION_ENV],
+    writes: [EXECUTION_ENV],
+    operandReadIndex: 0,
+    memRead: 'implicit-user-monitor-address-range',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'WAITPKG unsupported' }), ...x86MemoryFaults('read', 64)],
+  }),
+  mwait: Object.freeze({
+    reads: ['rax', 'rcx', EXECUTION_ENV],
+    writes: [EXECUTION_ENV],
+    memRead: 'implicit-monitor-wait-state',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0 or invalid hint/extension' }), invalidOpcodeFault(f, { rule: 'MWAIT unsupported' })],
+  }),
+  mwaitx: Object.freeze({
+    reads: ['rax', 'rbx', 'rcx', EXECUTION_ENV],
+    writes: [EXECUTION_ENV],
+    memRead: 'implicit-monitor-wait-state',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'MWAITX unsupported' }), privilegeFault(f, { rule: 'invalid extension' })],
+  }),
+  umwait: Object.freeze({
+    reads: ['rax', 'rdx', EXECUTION_ENV],
+    writes: ['rflags.cf', 'rflags.of', 'rflags.sf', 'rflags.zf', 'rflags.af', 'rflags.pf', EXECUTION_ENV],
+    operandReadIndex: 0,
+    flagOutputs: Object.freeze(['CF']),
+    clearFlags: Object.freeze(['OF', 'SF', 'ZF', 'AF', 'PF']),
+    memRead: 'implicit-user-monitor-wait-state',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'WAITPKG unsupported' }), privilegeFault(f, { rule: 'invalid control bits' })],
+  }),
+  llwpcb: Object.freeze({
+    reads: [EXECUTION_ENV],
+    writes: ['sys:x86.LWP-state', EXECUTION_ENV],
+    operandReadIndex: 0,
+    memRead: 'implicit-lwp-control-block-read',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'LWP disabled' }), ...x86MemoryFaults('read', 64)],
+  }),
+  slwpcb: Object.freeze({
+    reads: ['sys:x86.LWP-state', EXECUTION_ENV],
+    writes: ['sys:x86.LWP-state', EXECUTION_ENV],
+    operandReadIndex: 0,
+    memWrite: 'implicit-lwp-control-block-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'LWP disabled' }), ...x86MemoryFaults('write', 64)],
+  }),
+  vmcall: Object.freeze({
+    reads: [EXECUTION_ENV],
+    writes: [EXECUTION_ENV],
+    memRead: 'implicit-vmcs-state-read',
+    memWrite: 'implicit-vmcs-state-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'not in VMX operation' }), privilegeFault(f, { rule: 'VMX non-root/root transition fault' })],
+  }),
+  vmmcall: Object.freeze({
+    reads: [EXECUTION_ENV],
+    writes: [EXECUTION_ENV],
+    memRead: 'implicit-vmcb-state-read',
+    memWrite: 'implicit-vmcb-state-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'SVM disabled' })],
+  }),
+  vmfunc: Object.freeze({
+    reads: ['rax', 'rcx', EXECUTION_ENV],
+    writes: [EXECUTION_ENV],
+    memRead: 'implicit-eptp-list-read',
+    memWrite: 'implicit-vmcs-state-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'VM functions disabled or invalid function' })],
+  }),
+  vmlaunch: Object.freeze({
+    reads: [EXECUTION_ENV],
+    writes: ['rflags', EXECUTION_ENV],
+    memRead: 'implicit-vmcs-launch-read',
+    memWrite: 'implicit-vmcs-launch-write',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0' }), invalidOpcodeFault(f, { rule: 'not in VMX root operation' })],
+  }),
+  vmresume: Object.freeze({
+    reads: [EXECUTION_ENV],
+    writes: ['rflags', EXECUTION_ENV],
+    memRead: 'implicit-vmcs-resume-read',
+    memWrite: 'implicit-vmcs-resume-write',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0' }), invalidOpcodeFault(f, { rule: 'not in VMX root operation' })],
+  }),
+  vmxoff: Object.freeze({
+    reads: [EXECUTION_ENV],
+    writes: ['rflags', EXECUTION_ENV],
+    memRead: 'implicit-vmxon-region-read',
+    memWrite: 'implicit-vmxon-region-write',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0' }), invalidOpcodeFault(f, { rule: 'not in VMX root operation' })],
+  }),
+  vmload: Object.freeze({
+    reads: ['rax', EXECUTION_ENV],
+    writes: [SEGMENT_STATE, EXECUTION_ENV],
+    memRead: 'implicit-vmcb-state-read',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0' }), invalidOpcodeFault(f, { rule: 'SVM disabled' }), ...x86MemoryFaults('read', 64)],
+  }),
+  vmrun: Object.freeze({
+    reads: ['rax', EXECUTION_ENV],
+    writes: ['rflags', SEGMENT_STATE, EXECUTION_ENV],
+    memRead: 'implicit-vmcb-guest-state-read',
+    memWrite: 'implicit-vmcb-host-guest-state-write',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0' }), invalidOpcodeFault(f, { rule: 'SVM disabled' }), ...x86MemoryFaults('write', 64)],
+  }),
+  vmsave: Object.freeze({
+    reads: ['rax', SEGMENT_STATE, EXECUTION_ENV],
+    writes: [EXECUTION_ENV],
+    memWrite: 'implicit-vmcb-state-write',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0' }), invalidOpcodeFault(f, { rule: 'SVM disabled' }), ...x86MemoryFaults('write', 64)],
+  }),
+  invlpga: Object.freeze({
+    reads: ['rax', 'rcx', EXECUTION_ENV],
+    writes: [EXECUTION_ENV],
+    memRead: 'implicit-asid-tlb-invalidation',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0' }), invalidOpcodeFault(f, { rule: 'SVM disabled' })],
+  }),
+  skinit: Object.freeze({
+    reads: ['rax', EXECUTION_ENV],
+    writes: ['rflags', SEGMENT_STATE, EXECUTION_ENV],
+    memRead: 'implicit-slb-read',
+    memWrite: 'implicit-slb-init-write',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0' }), invalidOpcodeFault(f, { rule: 'SKINIT disabled' })],
+  }),
+  encls: Object.freeze({
+    reads: ['rax', 'rbx', 'rcx', 'rdx', EXECUTION_ENV],
+    writes: ['rax', 'rflags', EXECUTION_ENV],
+    memRead: 'implicit-sgx-epc-read',
+    memWrite: 'implicit-sgx-epc-write',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0 or invalid SGX leaf/enclave state' }), invalidOpcodeFault(f, { rule: 'SGX disabled' })],
+  }),
+  enclu: Object.freeze({
+    reads: ['rax', 'rbx', 'rcx', 'rdx', EXECUTION_ENV],
+    writes: ['rax', 'rflags', EXECUTION_ENV],
+    memRead: 'implicit-sgx-epc-read',
+    memWrite: 'implicit-sgx-epc-write',
+    faults: (f) => [privilegeFault(f, { rule: 'invalid SGX user leaf/enclave state' }), invalidOpcodeFault(f, { rule: 'SGX disabled' })],
+  }),
+  enclv: Object.freeze({
+    reads: ['rax', 'rbx', 'rcx', 'rdx', EXECUTION_ENV],
+    writes: ['rax', 'rflags', EXECUTION_ENV],
+    memRead: 'implicit-sgx-epc-read',
+    memWrite: 'implicit-sgx-epc-write',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0 or invalid SGX virt leaf' }), invalidOpcodeFault(f, { rule: 'SGX virt disabled' })],
+  }),
+  getsec: Object.freeze({
+    reads: ['rax', 'rbx', 'rcx', 'rdx', EXECUTION_ENV],
+    writes: ['rax', 'rbx', 'rcx', EXECUTION_ENV],
+    memRead: 'implicit-smx-acm-read',
+    memWrite: 'implicit-smx-state-write',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0 or invalid GETSEC leaf' }), invalidOpcodeFault(f, { rule: 'CR4.SMXE=0' })],
+  }),
+  pconfig: Object.freeze({
+    reads: ['rax', 'rbx', 'rcx', 'rdx', EXECUTION_ENV],
+    writes: ['rax', 'rflags', EXECUTION_ENV],
+    memRead: 'implicit-pconfig-key-read',
+    memWrite: 'implicit-pconfig-key-write',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0 or invalid PCONFIG leaf' }), invalidOpcodeFault(f, { rule: 'PCONFIG unsupported' })],
+  }),
+  xabort: Object.freeze({
+    reads: ['sys:x86.RTM-state', EXECUTION_ENV],
+    writes: ['rax', 'sys:x86.RTM-state', EXECUTION_ENV],
+    memRead: 'implicit-rtm-transaction-rollback-read',
+    memWrite: 'implicit-rtm-transaction-rollback-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'RTM unsupported' })],
+  }),
+  xend: Object.freeze({
+    reads: ['sys:x86.RTM-state', EXECUTION_ENV],
+    writes: ['sys:x86.RTM-state', EXECUTION_ENV],
+    memRead: 'implicit-rtm-transaction-commit-read',
+    memWrite: 'implicit-rtm-transaction-commit-write',
+    faults: (f) => [privilegeFault(f, { rule: 'not inside RTM transaction' }), invalidOpcodeFault(f, { rule: 'RTM unsupported' })],
+  }),
+  montmul: Object.freeze({
+    reads: ['rax', 'rsi', EXECUTION_ENV],
+    writes: ['rax', 'rdx', 'rsi', EXECUTION_ENV],
+    memRead: 'implicit-padlock-montmul-buffer-read',
+    memWrite: 'implicit-padlock-montmul-buffer-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'PadLock PHE unsupported' }), ...x86MemoryFaults('write', 64)],
+  }),
+  xcryptcbc: Object.freeze({
+    reads: ['rbx', 'rcx', 'rdx', 'rsi', 'rdi', EXECUTION_ENV],
+    writes: ['rcx', 'rsi', 'rdi', EXECUTION_ENV],
+    memRead: 'implicit-padlock-aes-buffer-read',
+    memWrite: 'implicit-padlock-aes-buffer-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'PadLock ACE unsupported' }), ...x86MemoryFaults('write', 128)],
+  }),
+  xcryptcfb: Object.freeze({
+    reads: ['rbx', 'rcx', 'rdx', 'rsi', 'rdi', EXECUTION_ENV],
+    writes: ['rcx', 'rsi', 'rdi', EXECUTION_ENV],
+    memRead: 'implicit-padlock-aes-buffer-read',
+    memWrite: 'implicit-padlock-aes-buffer-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'PadLock ACE unsupported' }), ...x86MemoryFaults('write', 128)],
+  }),
+  xcryptctr: Object.freeze({
+    reads: ['rbx', 'rcx', 'rdx', 'rsi', 'rdi', EXECUTION_ENV],
+    writes: ['rcx', 'rsi', 'rdi', EXECUTION_ENV],
+    memRead: 'implicit-padlock-aes-buffer-read',
+    memWrite: 'implicit-padlock-aes-buffer-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'PadLock ACE unsupported' }), ...x86MemoryFaults('write', 128)],
+  }),
+  xcryptecb: Object.freeze({
+    reads: ['rbx', 'rcx', 'rdx', 'rsi', 'rdi', EXECUTION_ENV],
+    writes: ['rcx', 'rsi', 'rdi', EXECUTION_ENV],
+    memRead: 'implicit-padlock-aes-buffer-read',
+    memWrite: 'implicit-padlock-aes-buffer-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'PadLock ACE unsupported' }), ...x86MemoryFaults('write', 128)],
+  }),
+  xcryptofb: Object.freeze({
+    reads: ['rbx', 'rcx', 'rdx', 'rsi', 'rdi', EXECUTION_ENV],
+    writes: ['rcx', 'rsi', 'rdi', EXECUTION_ENV],
+    memRead: 'implicit-padlock-aes-buffer-read',
+    memWrite: 'implicit-padlock-aes-buffer-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'PadLock ACE unsupported' }), ...x86MemoryFaults('write', 128)],
+  }),
+  xsha1: Object.freeze({
+    reads: ['rax', 'rcx', 'rsi', 'rdi', EXECUTION_ENV],
+    writes: ['rax', 'rcx', 'rsi', 'rdi', EXECUTION_ENV],
+    memRead: 'implicit-padlock-sha1-buffer-read',
+    memWrite: 'implicit-padlock-sha1-digest-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'PadLock PHE unsupported' }), ...x86MemoryFaults('write', 128)],
+  }),
+  xsha256: Object.freeze({
+    reads: ['rax', 'rcx', 'rsi', 'rdi', EXECUTION_ENV],
+    writes: ['rax', 'rcx', 'rsi', 'rdi', EXECUTION_ENV],
+    memRead: 'implicit-padlock-sha256-buffer-read',
+    memWrite: 'implicit-padlock-sha256-digest-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'PadLock PHE unsupported' }), ...x86MemoryFaults('write', 256)],
+  }),
+  xstore: Object.freeze({
+    reads: ['rdx', 'rdi', EXECUTION_ENV],
+    writes: ['rax', 'rdi', EXECUTION_ENV],
+    memRead: 'implicit-padlock-rng-state-read',
+    memWrite: 'implicit-padlock-rng-buffer-write',
+    determinism: 'nondeterministic',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'PadLock RNG unsupported' }), ...x86MemoryFaults('write', 64)],
+  }),
+});
 
-  if (['lcall', 'ljmp', 'retf', 'retfq', 'iret', 'iretd', 'iretq'].includes(family)) {
-    const isCall = family === 'lcall';
-    const isRet = ['retf', 'retfq', 'iret', 'iretd', 'iretq'].includes(family);
-    const target = Object.freeze({ kind: 'indirect', source: `x86-far-${family}` });
-    return ctx.finish({
-      family: 'system',
-      controlEffect: { kind: isCall ? 'call' : (isRet ? 'return' : 'indirect'), target },
-      possibleFaults: [Object.freeze({ kind: 'general-protection', condition: { kind: 'x86-far-transfer-fault' }, detail: { fault: '#GP(0)' } })],
-      metadata: { operation: family, farControlTransfer: true },
-    });
-  }
+const CONTROL_TRANSFER_SYSTEM_SPECS = Object.freeze({
+  iret: Object.freeze({
+    controlKind: 'return',
+    targetSource: 'x86-interrupt-return-stack-frame-iret',
+    reads: ['rsp', 'rflags', SEGMENT_STATE, SHADOW_STACK_STATE, CET_STATE, EXECUTION_ENV],
+    writes: ['rsp', 'rflags', SEGMENT_STATE, SHADOW_STACK_STATE, CET_STATE],
+    memRead: 'x86-interrupt-stack-frame-read',
+    memWrite: 'conditional-shadow-stack-token-update',
+    faults: (f) => [privilegeFault(f, { rule: 'invalid interrupt return privilege or selector' }), ...x86MemoryFaults('read', 64)],
+  }),
+  iretd: Object.freeze({
+    controlKind: 'return',
+    targetSource: 'x86-interrupt-return-stack-frame-iretd',
+    reads: ['rsp', 'rflags', SEGMENT_STATE, SHADOW_STACK_STATE, CET_STATE, EXECUTION_ENV],
+    writes: ['rsp', 'rflags', SEGMENT_STATE, SHADOW_STACK_STATE, CET_STATE],
+    memRead: 'x86-interrupt-stack-frame-read',
+    memWrite: 'conditional-shadow-stack-token-update',
+    faults: (f) => [privilegeFault(f, { rule: 'invalid interrupt return privilege or selector' }), ...x86MemoryFaults('read', 64)],
+  }),
+  iretq: Object.freeze({
+    controlKind: 'return',
+    targetSource: 'x86-interrupt-return-stack-frame-iretq',
+    reads: ['rsp', 'rflags', SEGMENT_STATE, SHADOW_STACK_STATE, CET_STATE, EXECUTION_ENV],
+    writes: ['rsp', 'rflags', SEGMENT_STATE, SHADOW_STACK_STATE, CET_STATE],
+    memRead: 'x86-interrupt-stack-frame-read',
+    memWrite: 'conditional-shadow-stack-token-update',
+    faults: (f) => [privilegeFault(f, { rule: 'invalid interrupt return privilege or selector' }), ...x86MemoryFaults('read', 64)],
+  }),
+  retf: Object.freeze({
+    controlKind: 'return',
+    targetSource: 'x86-far-return-stack-retf',
+    reads: ['rsp', SEGMENT_STATE, SHADOW_STACK_STATE, CET_STATE, EXECUTION_ENV],
+    writes: ['rsp', SEGMENT_STATE, SHADOW_STACK_STATE, CET_STATE],
+    memRead: 'x86-far-return-stack-read',
+    memWrite: 'conditional-shadow-stack-verify',
+    faults: (f) => [privilegeFault(f, { rule: 'invalid far return selector or privilege' }), ...x86MemoryFaults('read', 64)],
+  }),
+  retfq: Object.freeze({
+    controlKind: 'return',
+    targetSource: 'x86-far-return-stack-retfq',
+    reads: ['rsp', SEGMENT_STATE, SHADOW_STACK_STATE, CET_STATE, EXECUTION_ENV],
+    writes: ['rsp', SEGMENT_STATE, SHADOW_STACK_STATE, CET_STATE],
+    memRead: 'x86-far-return-stack-read',
+    memWrite: 'conditional-shadow-stack-verify',
+    faults: (f) => [privilegeFault(f, { rule: 'invalid far return selector or privilege' }), ...x86MemoryFaults('read', 64)],
+  }),
+  sysenter: Object.freeze({
+    controlKind: 'indirect',
+    targetSource: 'IA32_SYSENTER_EIP',
+    reads: ['rflags', 'sys:x86.IA32_SYSENTER_CS', 'sys:x86.IA32_SYSENTER_ESP', 'sys:x86.IA32_SYSENTER_EIP', SHADOW_STACK_STATE, CET_STATE, EXECUTION_ENV],
+    writes: ['rsp', 'rflags', SEGMENT_STATE, SHADOW_STACK_STATE, CET_STATE],
+    memRead: 'conditional-shadow-stack-entry-read',
+    memWrite: 'conditional-shadow-stack-entry-write',
+    faults: (f) => [privilegeFault(f, { rule: 'IA32_SYSENTER_CS null' }), invalidOpcodeFault(f, { rule: 'SYSENTER unsupported in compatibility/long mode' })],
+  }),
+  sysexit: Object.freeze({
+    controlKind: 'return',
+    targetSource: 'EDX',
+    reads: ['rcx', 'rdx', 'rflags', 'sys:x86.IA32_SYSENTER_CS', SHADOW_STACK_STATE, CET_STATE, EXECUTION_ENV],
+    writes: ['rsp', 'rflags', SEGMENT_STATE, SHADOW_STACK_STATE, CET_STATE],
+    memRead: 'conditional-shadow-stack-exit-read',
+    memWrite: 'conditional-shadow-stack-exit-write',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0 or invalid IA32_SYSENTER_CS' }), invalidOpcodeFault(f, { rule: 'SYSEXIT unsupported' })],
+  }),
+  sysexitq: Object.freeze({
+    controlKind: 'return',
+    targetSource: 'RDX',
+    reads: ['rcx', 'rdx', 'rflags', 'sys:x86.IA32_SYSENTER_CS', SHADOW_STACK_STATE, CET_STATE, EXECUTION_ENV],
+    writes: ['rsp', 'rflags', SEGMENT_STATE, SHADOW_STACK_STATE, CET_STATE],
+    memRead: 'conditional-shadow-stack-exit-read',
+    memWrite: 'conditional-shadow-stack-exit-write',
+    faults: (f) => [privilegeFault(f, { rule: 'CPL>0 or invalid IA32_SYSENTER_CS' }), invalidOpcodeFault(f, { rule: 'SYSEXITQ unsupported' })],
+  }),
+  rsm: Object.freeze({
+    controlKind: 'return',
+    targetSource: 'SMRAM-state-save-area',
+    reads: [EXECUTION_ENV, SEGMENT_STATE, DESCRIPTOR_STATE],
+    writes: ['rflags', 'rsp', SEGMENT_STATE, DESCRIPTOR_STATE, EXECUTION_ENV],
+    memRead: 'implicit-smram-state-save-read',
+    memWrite: 'implicit-smram-state-save-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'not in SMM' })],
+  }),
+  xbegin: Object.freeze({
+    controlKind: 'fallthrough',
+    targetSource: 'x86-rtm-abort-fallback-rel32',
+    reads: ['sys:x86.RTM-state', EXECUTION_ENV],
+    writes: ['rax', 'sys:x86.RTM-state', EXECUTION_ENV],
+    fixedOutputs: Object.freeze(['eax']),
+    memRead: 'implicit-rtm-transaction-start-read',
+    memWrite: 'implicit-rtm-transaction-start-write',
+    faults: (f) => [invalidOpcodeFault(f, { rule: 'RTM unsupported' })],
+  }),
+});
 
-  if (family === 'lahf') {
-    const ah = x86RegisterOperand('ah');
-    const flagsVal = ctx.valueOp('flags-to-ah', [ctx.readFlag('SF'), ctx.readFlag('ZF'), ctx.readFlag('AF'), ctx.readFlag('PF'), ctx.readFlag('CF')], 8);
-    ctx.writeRegister(ah, flagsVal);
-    return ctx.finish({ family: 'system', metadata: { operation: 'lahf', ahWritten: true } });
-  }
-  if (family === 'sahf') {
-    const ah = x86RegisterOperand('ah');
-    const ahVal = ctx.readRegister(ah);
-    if (!ahVal) return ctx.partial('x86-sahf-ah-unmodelled', ['registers']);
-    ctx.writeFlag('SF', ctx.valueOp('extract', [ahVal], 1, { lsb: 7 }), { operation: 'sahf' });
-    ctx.writeFlag('ZF', ctx.valueOp('extract', [ahVal], 1, { lsb: 6 }), { operation: 'sahf' });
-    ctx.writeFlag('AF', ctx.valueOp('extract', [ahVal], 1, { lsb: 4 }), { operation: 'sahf' });
-    ctx.writeFlag('PF', ctx.valueOp('extract', [ahVal], 1, { lsb: 2 }), { operation: 'sahf' });
-    ctx.writeFlag('CF', ctx.valueOp('extract', [ahVal], 1, { lsb: 0 }), { operation: 'sahf' });
-    return ctx.finish({ family: 'system', metadata: { operation: 'sahf', flagsWritten: ['SF', 'ZF', 'AF', 'PF', 'CF'] } });
-  }
+function collectSpecInputsAndRegisters(ctx, spec) {
+  const inputs = [];
+  const reads = new Set(spec.reads || []);
+  const writes = new Set(spec.writes || []);
 
-  for (let i = 0; i < operands.length; i += 1) {
-    const op = operands[i];
+  if (spec.operandReadIndex != null) {
+    const op = ctx.operands[spec.operandReadIndex];
     if (op?.type === 'register') {
       const val = ctx.readRegister(op);
-      if (val) { inputs.push(val); registersRead.push(op.register.physicalId); }
-    } else if (op?.type === 'immediate') {
-      inputs.push(ctx.constant(Number(op.widthBits || op.encodedWidthBits || 8), op.value));
-    } else if (op?.type === 'memory') {
-      const addr = x86EffectiveAddressExpression(ctx.instruction, op);
-      const width = Number(op.widthBits || 32);
-      if (addr) {
-        inputs.push(ctx.readMemory(addr.expression, width, { space: addr.space, metadata: { ...addr.metadata, operation: family } }));
-        memoryReads.push({ space: addr.space, addressExpr: addr.expression, widthBits: width, endian: 'little' });
-        faults.push(...x86MemoryFaults('read', width));
-        for (const reg of [op.memory?.base, op.memory?.index]) {
-          if (reg?.physicalId) registersRead.push(reg.physicalId);
-        }
-      }
+      if (val) inputs.push(val);
+      if (op.register?.physicalId) reads.add(op.register.physicalId);
     }
   }
-
-  for (const reg of ctx.instruction.detail?.implicitReads || []) {
-    const op = x86RegisterOperand(reg.id);
+  for (const regName of spec.reads || []) {
+    if (regName.startsWith('sys:') || regName === 'rflags') continue;
+    const op = x86RegisterOperand(regName);
     if (op) {
       const val = ctx.readRegister(op);
-      if (val) { inputs.push(val); registersRead.push(reg.physicalId); }
+      if (val) inputs.push(val);
     }
   }
-
   const destOperands = [];
-  for (let i = 0; i < operands.length; i += 1) {
-    const op = operands[i];
-    if (op?.type === 'register' && (i === 0 || ['rdfsbase', 'rdgsbase', 'rdpid', 'rdpkru', 'rdpmc', 'rdmsr', 'rdsspd', 'rdsspq', 'smsw', 'sldt', 'str', 'lar', 'lsl', 'vmread'].includes(family))) {
-      destOperands.push(op);
-    }
-  }
-  for (const reg of ctx.instruction.detail?.implicitWrites || []) {
-    const op = x86RegisterOperand(reg.id);
-    if (op) destOperands.push(op);
-  }
-
-  const outputWidths = destOperands.map((d) => Number(d.widthBits || d.register?.viewBits || 32));
-  const outputs = ctx.intrinsic(`x86.system.${family}`, inputs, outputWidths, {
-    registersRead: [...new Set(registersRead)].sort(),
-    registersWritten: [...new Set(destOperands.filter((d) => d.type === 'register').map((d) => d.register.physicalId))].sort(),
-    memoryRead: memoryReads.length ? { scope: 'accesses', accesses: memoryReads } : { scope: 'none' },
-    memoryWrite: memoryWrites.length ? { scope: 'accesses', accesses: memoryWrites } : { scope: 'none' },
-    determinism: 'input-dependent',
-    symbolicDetail: 'summary-only',
-    metadata: { operation: family, systemPrivileged: true, exactArchitecturalSummary: true },
-  });
-
-  for (let i = 0; i < destOperands.length; i += 1) {
-    const dest = destOperands[i];
+  if (spec.operandWriteIndex != null) {
+    const dest = ctx.operands[spec.operandWriteIndex];
     if (dest?.type === 'register') {
-      ctx.writeRegister(dest, outputs[i]);
+      destOperands.push(dest);
+      if (dest.register?.physicalId) writes.add(dest.register.physicalId);
     }
   }
-
-  if (['lar', 'lsl', 'verr', 'verw', 'xtest'].includes(family)) {
-    ctx.writeFlag('ZF', ctx.constant(1, 1n), { operation: family });
+  for (const regName of spec.fixedOutputs || []) {
+    const dest = x86RegisterOperand(regName);
+    if (dest) destOperands.push(dest);
   }
+  return { inputs, reads, writes, destOperands };
+}
 
+function applyExtendedOutputsAndFlags(ctx, family, spec, destOperands, outputs) {
+  let cursor = 0;
+  for (const dest of destOperands) {
+    ctx.writeRegister(dest, outputs[cursor++]);
+  }
+  for (const [flag, bitVal] of spec.flagWrites || []) {
+    ctx.writeFlag(flag, ctx.constant(1, bitVal), { operation: family, widthBits: 1, definedness: 'fixed', fixedValue: Number(bitVal) });
+  }
+  for (const flag of spec.flagOutputs || []) {
+    ctx.writeFlag(flag, outputs[cursor++], { operation: family, widthBits: 1, definedness: 'defined' });
+  }
+  for (const flag of spec.clearFlags || []) {
+    ctx.writeFlag(flag, ctx.constant(1, 0n), { operation: family, widthBits: 1, definedness: 'fixed', fixedValue: 0 });
+  }
+}
+
+function liftRegisterOnlyExtendedSystem(ctx, family, spec) {
+  const { inputs, reads, writes, destOperands } = collectSpecInputsAndRegisters(ctx, spec);
+  const outputWidths = [
+    ...destOperands.map((d) => Number(d.widthBits || d.register?.viewBits || 32)),
+    ...(spec.flagOutputs || []).map(() => 1),
+  ];
+  const outputs = systemIntrinsic(ctx, `x86.system.${family}`, inputs, outputWidths, {
+    registersRead: [...reads].sort(),
+    registersWritten: [...writes].sort(),
+    memoryRead: { scope: 'none' },
+    memoryWrite: { scope: 'none' },
+    determinism: spec.determinism || 'input-dependent',
+    metadata: { ...virtualizationMetadata(family), systemCategory: 'register-only', noHostConstant: true },
+  });
+  applyExtendedOutputsAndFlags(ctx, family, spec, destOperands, outputs);
   return ctx.finish({
     family: 'system',
-    possibleFaults: faults,
-    metadata: { operation: family, systemPrivileged: true },
+    possibleFaults: spec.faults(family),
+    metadata: { operation: family, systemCategory: 'register-only', environmentExact: true },
+  });
+}
+
+function liftImplicitMemoryExtendedSystem(ctx, family, spec) {
+  const { inputs, reads, writes, destOperands } = collectSpecInputsAndRegisters(ctx, spec);
+  const outputWidths = [
+    ...destOperands.map((d) => Number(d.widthBits || d.register?.viewBits || 32)),
+    ...(spec.flagOutputs || []).map(() => 1),
+  ];
+  const memoryRead = spec.memRead
+    ? { scope: 'all', spaces: ['memory'], detail: { kind: spec.memRead, operation: family } }
+    : { scope: 'none' };
+  const memoryWrite = spec.memWrite
+    ? { scope: 'all', spaces: ['memory'], detail: { kind: spec.memWrite, operation: family } }
+    : { scope: 'none' };
+  const outputs = systemIntrinsic(ctx, `x86.system.${family}`, inputs, outputWidths, {
+    registersRead: [...reads].sort(),
+    registersWritten: [...writes].sort(),
+    memoryRead,
+    memoryWrite,
+    determinism: spec.determinism || 'input-dependent',
+    metadata: { ...virtualizationMetadata(family), systemCategory: 'implicit-memory', noHostConstant: true },
+  });
+  applyExtendedOutputsAndFlags(ctx, family, spec, destOperands, outputs);
+  return ctx.finish({
+    family: 'system',
+    possibleFaults: spec.faults(family),
+    metadata: { operation: family, systemCategory: 'implicit-memory', environmentExact: true },
+  });
+}
+
+function liftControlTransferExtendedSystem(ctx, family, spec) {
+  const { inputs, reads, writes, destOperands } = collectSpecInputsAndRegisters(ctx, spec);
+  const target = Object.freeze({ kind: 'x86-system-target', source: spec.targetSource });
+  const controlEffect = spec.controlKind === 'fallthrough'
+    ? { kind: 'fallthrough' }
+    : { kind: spec.controlKind, target };
+  const updatesRflags = writes.has('rflags');
+  const outputWidths = [
+    ...destOperands.map((d) => Number(d.widthBits || d.register?.viewBits || 64)),
+    ...(updatesRflags ? [64] : []),
+  ];
+  const outputs = systemIntrinsic(ctx, `x86.system.${family}`, inputs, outputWidths, {
+    registersRead: [...reads].sort(),
+    registersWritten: [...writes].sort(),
+    memoryRead: { scope: 'all', spaces: ['memory'], detail: { kind: spec.memRead, operation: family } },
+    memoryWrite: { scope: 'all', spaces: ['memory'], detail: { kind: spec.memWrite, operation: family } },
+    controlEffects: spec.controlKind === 'fallthrough' ? [] : [controlEffect],
+    determinism: 'input-dependent',
+    metadata: { ...virtualizationMetadata(family), systemCategory: 'control-transfer', noHostConstant: true },
+  });
+  let cursor = 0;
+  for (const dest of destOperands) ctx.writeRegister(dest, outputs[cursor++]);
+  if (updatesRflags) ctx.writeRegister(x86RegisterOperand('rflags'), outputs[cursor++]);
+  return ctx.finish({
+    family: 'system',
+    controlEffect,
+    possibleFaults: spec.faults(family),
+    metadata: { operation: family, systemCategory: 'control-transfer', environmentExact: true },
+  });
+}
+
+function liftExtendedSystem(ctx, family) {
+  const regSpec = REGISTER_ONLY_SYSTEM_SPECS[family];
+  if (regSpec) return liftRegisterOnlyExtendedSystem(ctx, family, regSpec);
+  const memSpec = IMPLICIT_MEMORY_SYSTEM_SPECS[family];
+  if (memSpec) return liftImplicitMemoryExtendedSystem(ctx, family, memSpec);
+  const ctrlSpec = CONTROL_TRANSFER_SYSTEM_SPECS[family];
+  if (ctrlSpec) return liftControlTransferExtendedSystem(ctx, family, ctrlSpec);
+
+  return ctx.partial('x86-extended-system-family-requires-dedicated-semantics', ['memory', 'registers', 'flags', 'control', 'faults', 'other'], {
+    controlEffect:{ kind:'unknown', reason:'x86-extended-system-control-effect-unproven' },
+    metadata:{ family:'system', operation:family, exactArchitecturalSummary:false, requiresDedicatedOperandRoles:true },
   });
 }
 

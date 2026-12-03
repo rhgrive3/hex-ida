@@ -1948,8 +1948,8 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
           if (VARARGS.has(fname)) return true;
           const argIdx = parent.args.indexOf(child);
           if (argIdx >= 0) {
-            const ks = null;
-            if (ks && !ks.varargs && ks.params && ks.params[argIdx] === 'int') return true;
+            const ks = knownCallSignature(fname);
+            if (ks && !ks.variadic && Array.isArray(ks.paramTypes) && ks.paramTypes[argIdx] === 'int') return true;
             if (selfName && fname === selfName && argIdx < paramNames.length) {
               const pt = env0.get(paramNames[argIdx]);
               if (pt && isInt(pt) && /** @type {any} */ (pt).w === 32) return true;

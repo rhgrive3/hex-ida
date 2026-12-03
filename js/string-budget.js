@@ -346,6 +346,41 @@ export function isStringCursorStale(cursor, epoch, sliceIndex = -1) {
 
 const BACKEND_HARD_STRING_LIMIT = 500_000;
 
+function stringAbortError(signal, fallback = 'Aborted') {
+  const error = signal?.reason instanceof Error ? signal.reason : new Error(String(signal?.reason || fallback));
+  if (!error.name || error.name === 'Error') error.name = 'AbortError';
+  if (!error.code) error.code = 'ABORT_ERR';
+  return error;
+}
+
+function awaitRequestWithSignal(request, signal) {
+  if (signal?.aborted) {
+    if (request && typeof request.then === 'function') Promise.resolve(request).catch(() => {});
+    try { request?.cancel?.(); } catch { /* best effort */ }
+    return Promise.reject(stringAbortError(signal));
+  }
+  if (!request || typeof request.then !== 'function') return Promise.resolve(request);
+  const settledRequest = Promise.resolve(request);
+  settledRequest.catch(() => {});
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener?.('abort', onAbort);
+      fn(value);
+    };
+    const onAbort = () => {
+      try { request.cancel?.(); } catch { /* best effort */ }
+      finish(reject, stringAbortError(signal));
+    };
+    if (signal?.aborted) { onAbort(); return; }
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+    if (signal?.aborted) { onAbort(); return; }
+    settledRequest.then((value) => finish(resolve, value), (error) => finish(reject, error));
+  });
+}
+
 /** @param {any} [opts] */
 export async function scanStringBatch({
   backend,
@@ -422,7 +457,7 @@ export async function scanStringBatch({
       : null;
 
     const req = backend.strings(params, progressCb);
-    const res = typeof awaitRequest === 'function' ? await awaitRequest(req, signal) : await req;
+    const res = typeof awaitRequest === 'function' ? await awaitRequest(req, signal) : await awaitRequestWithSignal(req, signal);
     checkStale();
 
     const prevByteOffset = cursor.byteOffset;
@@ -494,7 +529,16 @@ export async function scanStringBatch({
       continue;
     }
 
-    if (maxBytes < regionSize || res?.complete === false) {
+    if (res?.complete === false && maxBytes >= regionSize) {
+      backendIncomplete = true;
+      if (!skippedRegions.includes(region)) skippedRegions.push(region);
+      cursor.regionIndex += 1;
+      cursor.byteOffset = 0;
+      cursor.acceptedInRegion = 0;
+      continue;
+    }
+
+    if (maxBytes < regionSize) {
       const advancedOffset = Math.max(cursor.byteOffset, resScanned);
       cursor.byteOffset = advancedOffset;
       if (cursor.byteOffset >= regionSize && res?.complete === true) {
@@ -502,7 +546,6 @@ export async function scanStringBatch({
         cursor.byteOffset = 0;
         cursor.acceptedInRegion = 0;
       } else {
-        if (res?.complete === false && maxBytes >= regionSize) backendIncomplete = true;
         if (!skippedRegions.includes(region)) skippedRegions.push(region);
         if (budget.inputRemaining <= 0) {
           budget.truncationReason ||= 'input-budget';

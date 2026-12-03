@@ -68,8 +68,10 @@ test('A05-21: ChangeLog.applyOperation rolls back atomically on drainPending rej
   const r2 = log.applyOperation(parent);
   assert.equal(r2.status, 'rejected');
   assert.ok(log.operations.has('op-parent'), 'triggering parent remains applied (#5467)');
+  assert.equal(log.operations.size, beforeOpsSize + 1);
   assert.equal(log.pending.has('op-child-bad-resolve'), false, 'rejected child is removed from pending (#5467)');
-  void beforeDigest; void beforeOpsSize; void beforePendingSize;
+  assert.equal(log.pending.size, beforePendingSize - 1);
+  assert.notEqual(log.digest(), beforeDigest);
 });
 
 // A07-07: mergeOperations is strictly commutative even when metadata differs on same operationId
@@ -177,8 +179,12 @@ test('A07-03: EmulatorProvider retains activeSession on disconnect failure and c
   const provider = new EmulatorProvider(engine);
   const session = await provider.openSession({ binaryId: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', sessionNonce: 'n1', target: { processKey: 'p1' } });
   await assert.rejects(() => session.close(), /disconnect-failed/);
+  assert.equal(session.closed, false);
+  assert.equal(session.state, 'closing');
   assert.equal(provider.activeSession, session);
   await session.close();
+  assert.equal(session.closed, true);
+  assert.equal(session.state, 'closed');
   assert.equal(provider.activeSession, null);
   const session2 = await provider.openSession({ binaryId: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', sessionNonce: 'n1', target: { processKey: 'p1' } });
   assert.ok(session2);
@@ -196,9 +202,13 @@ test('A07-03: InstrumentationProvider retains activeSession on disconnect failur
   const provider = new InstrumentationProvider(backend);
   const session = await provider.openSession({ binaryId: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', sessionNonce: 'n1', target: { processKey: 'p1' } });
   await assert.rejects(() => session.close(), /backend-disconnect-failed/);
+  assert.equal(session.closed, false);
+  assert.equal(session.state, 'closing');
   assert.equal(provider.activeSession, session);
   assert.equal(unsubCalled, false);
   await session.close();
+  assert.equal(session.closed, true);
+  assert.equal(session.state, 'closed');
   assert.equal(provider.activeSession, null);
   assert.equal(unsubCalled, true);
 });
@@ -238,8 +248,12 @@ test('A05-17/A07-04/A07-05: DebuggerProvider handles disconnect failure, deferre
   assert.ok(list.length >= 1 && list.some((e) => e.sessionEpoch === committed));
   // disconnect() throwing retains activeSession until retry succeeds (#4626)
   await assert.rejects(() => session.close(), /dbg-disconnect-fail/);
+  assert.equal(session.closed, false);
+  assert.equal(session.state, 'closing');
   assert.equal(provider.activeSession, session);
   await session.close();
+  assert.equal(session.closed, true);
+  assert.equal(session.state, 'closed');
   assert.equal(provider.activeSession, null);
 });
 

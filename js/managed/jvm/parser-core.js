@@ -140,7 +140,7 @@ export function parseJvm(bytes,options={}){
     case 17:{const nat=parseNameAndTypeDescriptor(entry.nameAndTypeIndex,'field','jvm-invalid-cp-dynamic-name-and-type-index');const name=requireMemberName(nat.nameIndex,'jvm-invalid-cp-dynamic-name',{method:false});if(name==='<init>'||name==='<clinit>')fail('jvm-invalid-cp-dynamic-name');break;}
     case 18:{const nat=parseNameAndTypeDescriptor(entry.nameAndTypeIndex,'method','jvm-invalid-cp-dynamic-name-and-type-index');const name=requireMemberName(nat.nameIndex,'jvm-invalid-cp-dynamic-name',{method:true});if(name==='<init>'||name==='<clinit>')fail('jvm-invalid-cp-dynamic-name');break;}
     case 19:case 20:requireCp(entry.nameIndex,1,'jvm-invalid-cp-module-name-index');break;
-  }}}
+  }}for(let i=1;i<constantPool.length;i++){const entry=constantPool[i];if(!entry||entry.tag!==12)continue;const isField=!fieldDescriptorMemo.get(entry.descriptorIndex)?.error;if(isField){const name=requireMemberName(entry.nameIndex,'jvm-invalid-cp-nameandtype-name',{method:false});if(name==='<init>'||name==='<clinit>')fail('jvm-invalid-cp-nameandtype-name');}else{requireMemberName(entry.nameIndex,'jvm-invalid-cp-nameandtype-name',{method:true});}}}
   function validateModuleConstants(accessFlags){if((accessFlags&0x8000)!==0)return;for(const entry of constantPool){if(entry&&(entry.tag===19||entry.tag===20))fail('jvm-invalid-cp-module-context');}}
   function validateBootstrapMethodReferences(bootstrapMethodsCount){for(const entry of constantPool){if(entry&&(entry.tag===17||entry.tag===18)&&(bootstrapMethodsCount===null||entry.bootstrapMethodAttrIndex>=bootstrapMethodsCount))fail('jvm-invalid-cp-bootstrap-method-index');}}
   validateConstantPool();
@@ -195,6 +195,10 @@ export function parseJvm(bytes,options={}){
   let superClassName;
   if(isModuleClass){
     if(superClassIdx!==0)fail('jvm-invalid-module-super-class');
+    if(thisClassName!=='module-info')fail('jvm-invalid-module-this-class');
+    if(interfaces.length!==0)fail('jvm-invalid-module-interfaces');
+    if(fields.length!==0)fail('jvm-invalid-module-fields');
+    if(methods.length!==0)fail('jvm-invalid-module-methods');
     superClassName=null;
   }else if(superClassIdx===0){
     if(isInterfaceClass||thisClassName!=='java/lang/Object')fail('jvm-invalid-zero-super-class');
