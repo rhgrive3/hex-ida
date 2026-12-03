@@ -8,21 +8,21 @@
     "imports": 0
   },
   "testRegistry": {
-    "totalRegistered": 4894,
+    "totalRegistered": 4890,
     "unregisteredBaseline": 0,
     "knownFailing": 149,
     "byOwner": {
       "COMMON": 3698,
-      "WO-1": 220,
+      "WO-1": 218,
       "WO-2": 198,
       "WO-3": 53,
-      "WO-4": 199,
+      "WO-4": 197,
       "WO-5": 526
     }
   },
   "assertStrength": {
-    "trackedFiles": 5086,
-    "totalAssertions": 117364,
+    "trackedFiles": 5082,
+    "totalAssertions": 117193,
     "totalWeakenings": 4
   },
   "silentCatches": {
