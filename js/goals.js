@@ -1397,7 +1397,12 @@ function findExtraTermMatches(s, word) {
       if (!isTokenBoundaryStart(s, i)) continue;
       const end = i + needle.length;
       if (requireEnd && !isTokenBoundaryEnd(s, end)) continue;
-      if (requireEndOrPlural && !isTokenBoundaryEnd(s, end) && !(lower[end] === 's' && isTokenBoundaryEnd(s, end + 1))) continue;
+      if (
+        requireEndOrPlural
+        && !isTokenBoundaryEnd(s, end)
+        && !(lower[end] === 's' && isTokenBoundaryEnd(s, end + 1))
+        && !(lower[end] === 'e' && lower[end + 1] === 's' && isTokenBoundaryEnd(s, end + 2))
+      ) continue;
     }
     out.push(i);
     if (out.length >= 8) break;

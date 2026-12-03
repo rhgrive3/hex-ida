@@ -774,6 +774,7 @@ export async function pinpointFunction(opts) {
       key: s.key,
       name: s.name || null,
       hop: 0,
+      pathProven: true,
       inheritedLogOdds: directLogOddsOf(s),
       hasWriteStats: !!(s.stats && (s.stats.store > 0 || s.stats.atomic > 0)),
     }));
@@ -810,23 +811,27 @@ export async function pinpointFunction(opts) {
         }
 
         const direct = typeof o.program.callersOf === 'function'
-          ? (o.program.callersOf(node.addr, perNodeLimit) || [])
+          ? (o.program.callersOf(node.addr, { limit: perNodeLimit, budget: bfsBudget }) || [])
           : [];
         const indirect = (o.program.edgeKinds && typeof o.program.callersOf === 'function')
           ? (o.program.callersOf(node.addr, {
               limit: perNodeLimit,
               include: o.program.edgeKinds.CANDIDATE,
+              budget: bfsBudget,
               fields: o.fields,
               vtables: o.vtables,
               selRefs: o.selRefs,
             }) || [])
           : (typeof o.program.indirectCallersOf === 'function'
-              ? (o.program.indirectCallersOf(node.addr, perNodeLimit, { fields: o.fields, vtables: o.vtables, selRefs: o.selRefs }) || [])
+              ? (o.program.indirectCallersOf(node.addr, perNodeLimit, { budget: bfsBudget, fields: o.fields, vtables: o.vtables, selRefs: o.selRefs }) || [])
               : []);
-        if (direct.complete === false || indirect.complete === false) {
+        if (direct.complete === false || indirect.complete === false || direct.budgetExhausted || indirect.budgetExhausted || bfsBudget.exhausted) {
           callerBfsPartial = true;
           if (direct.incompleteReason) callerBfsReasons.push(direct.incompleteReason);
           if (indirect.incompleteReason) callerBfsReasons.push(indirect.incompleteReason);
+          if (direct.budgetExhausted || indirect.budgetExhausted || bfsBudget.exhausted) {
+            callerBfsReasons.push('caller-work-budget');
+          }
         }
 
         const edges = [];
@@ -878,22 +883,23 @@ export async function pinpointFunction(opts) {
 
           const callerName = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(item.callerAddr) || null) : null;
           let cand = candByKey.get(item.callerKey);
-          const rawStrength = Math.max(0.15, (item.isProven ? 0.52 : 0.44) - (hop - 1) * 0.05);
-          const decayFactor = item.isProven ? 0.78 : 0.72;
-          const evCode = item.isProven ? 'fn-callee-match' : 'fn-callee-candidate';
-          const baseLr = item.isProven ? 2.8 : 1.85;
+          const effectiveProven = Boolean(node.pathProven && item.isProven);
+          const rawStrength = Math.max(0.15, (effectiveProven ? 0.52 : 0.44) - (hop - 1) * 0.05);
+          const decayFactor = effectiveProven ? 0.78 : 0.72;
+          const evCode = effectiveProven ? 'fn-callee-match' : 'fn-callee-candidate';
+          const baseLr = effectiveProven ? 2.8 : 1.85;
           const maxTransitiveStrength = node.inheritedLogOdds > 0
             ? (node.inheritedLogOdds * decayFactor) / Math.log(baseLr)
-            : rawStrength;
-          const evStrength = Math.max(0.08, Math.min(rawStrength, maxTransitiveStrength));
+            : 0;
+          const evStrength = Math.max(0, Math.min(rawStrength, maxTransitiveStrength));
           const evItem = evidence(evCode, evStrength, {
             to: node.addr,
             toName: node.name || null,
             site: item.edge?.site ?? null,
             hop,
             edgeKind: item.edgeKind,
-            confidence: item.isProven ? 'proven' : 'candidate',
-            candidate: !item.isProven,
+            confidence: effectiveProven ? 'proven' : 'candidate',
+            candidate: !effectiveProven,
             via: `${hop}-hop-${item.edgeKind}`,
           });
 
@@ -928,7 +934,8 @@ export async function pinpointFunction(opts) {
             key: item.callerKey,
             name: callerName,
             hop,
-            inheritedLogOdds: Math.log(2.8) * evStrength,
+            pathProven: effectiveProven,
+            inheritedLogOdds: Math.log(baseLr) * evStrength,
             hasWriteStats: item.hasWriteStats,
           });
         }

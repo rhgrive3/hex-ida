@@ -790,6 +790,7 @@ export class ProgramIndex {
           const callersCallingMsgSend = new Set();
           if (msgSendAddrs.size > 0) {
             for (let ci = 0; ci < this.callTo.length; ci++) {
+              if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
               if (msgSendAddrs.has(this.callTo[ci])) {
                 const fn = this.functionStartOf(this.callFrom[ci]);
                 if (fn != null) callersCallingMsgSend.add(fn);
@@ -862,7 +863,7 @@ export class ProgramIndex {
         }
       }
       const vtableCallSites = opts.vtableCallSites || this.vtableCallSites;
-      if (!budgetExhausted && Array.isArray(vtableCallSites) && vtableRefs.length > 0) {
+      if (!budgetExhausted && Array.isArray(vtableCallSites) && vtableCallSites.length > 0) {
         const matchedBySlot = new Map();
         for (const v of vtableRefs) {
           if (v.slotIndex != null) matchedBySlot.set(`${v.vtableAddr}:${v.slotIndex}`, v);
@@ -874,11 +875,18 @@ export class ProgramIndex {
           const csTarget = toBigIntAddr(cs.target ?? cs.callee);
           const csVt = toBigIntAddr(cs.vtableAddr ?? cs.vtable);
           const slotInfo = csVt != null && cs.slotIndex != null ? matchedBySlot.get(`${csVt}:${cs.slotIndex}`) : null;
-          if ((csTarget != null && matchedTargetAddrs.has(csTarget)) || slotInfo) {
+          const targetMatches = csTarget != null ? matchedTargetAddrs.has(csTarget) : Boolean(slotInfo);
+          if (targetMatches) {
             const site = toBigIntAddr(cs.site ?? cs.addr);
             const fn = toBigIntAddr(cs.caller) ?? (site != null ? this.functionStartOf(site) : null);
             if (fn == null) continue;
-            const isUniqueOverride = Boolean(cs.uniqueOverride === true || cs.overrideCount === 1);
+            const isUniqueOverride = Boolean(
+              (cs.uniqueOverride === true || cs.overrideCount === 1)
+              && cs.uniqueOverride !== false
+              && !cs.subclassOverrides
+              && (cs.overrideCount == null || cs.overrideCount === 1)
+              && (csTarget === targetAddr || slotInfo != null)
+            );
             const kind = isUniqueOverride ? EDGE_KINDS.INDIRECT_RESOLVED : EDGE_KINDS.VTABLE_SLOT;
             const how = isUniqueOverride ? 'vtable-unique-override' : 'vtable-blr-slot';
             record(fn, site ?? fn, kind, {
@@ -941,10 +949,11 @@ export class ProgramIndex {
       limit = queryLimit(opts.limit, 200);
       if (startAddr != null) {
         const range = this.functionRange(startAddr);
-        if (range) {
-          startAddr = range.start;
-          endAddr = range.end;
+        if (!range) {
+          return completeness([], this.callsCapped, 'calls', false, this.queryIncompleteReason, false);
         }
+        startAddr = range.start;
+        endAddr = range.end;
       }
     } else {
       endAddr = endOrOptions != null ? toBigIntAddr(endOrOptions) : null;
@@ -959,7 +968,7 @@ export class ProgramIndex {
     const includeSet = resolveIncludeSet(opts.include);
     const budget = opts.budget || null;
 
-    if (startAddr == null || limit <= 0 || includeSet.size === 0) {
+    if (startAddr == null || includeSet.size === 0) {
       return completeness([], this.callsCapped, 'calls', false, this.queryIncompleteReason, false);
     }
 

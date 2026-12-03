@@ -8,6 +8,7 @@ import {
 import { accessorKind, parseGoal } from '../js/goals.js';
 import { pinpoint } from '../js/pinpoint.js';
 import { learnVendors, vendorOf } from '../js/vendors.js';
+import { recoverCxxQueryMembers } from '../js/analysis/cxx/query-recovery.js';
 
 // 1. T6: WorkBudget determinism & AbortError
 {
@@ -118,6 +119,59 @@ import { learnVendors, vendorOf } from '../js/vendors.js';
   assert.equal(asyncRes.clusters.length, syncRes.clusters.length);
   assert.equal(asyncRes.clusters[0].hubVa, syncRes.clusters[0].hubVa);
   assert.equal(asyncRes.stats.excludedHighFanInCount, syncRes.stats.excludedHighFanInCount);
+
+  // #9933: Async WorkBudget must not double-charge refs (matches sync budget.used)
+  const syncBudget = new WorkBudget({ maxUnits: 100 });
+  const asyncBudget = new WorkBudget({ maxUnits: 100 });
+  discoverCocitationHubClusters({ program, cxxRtti, budget: syncBudget });
+  await discoverCocitationHubClustersAsync({ program, cxxRtti, chunkUnits: 1, budget: asyncBudget, yieldFn: async () => {} });
+  assert.equal(asyncBudget.used, syncBudget.used, 'async cocitation must not double-charge WorkBudget');
+
+  // #9933: Budget exhaustion during async ref scan preserves discovered hubs/excludedHighFanIn
+  const partialAsync = await discoverCocitationHubClustersAsync({
+    program,
+    cxxRtti,
+    chunkUnits: 1,
+    budget: new WorkBudget({ maxUnits: 1 }),
+    yieldFn: async () => {},
+  });
+  assert.equal(partialAsync.partial, true);
+  assert.equal(partialAsync.reason, 'budget');
+  assert.equal(partialAsync.stats.hubsFound, 1, 'partial hub discovered before budget exhaustion must not be discarded');
+
+  // #9933: maxClusters defense and stats.truncatedClusters restored
+  const badCap = discoverCocitationHubClusters({ program, cxxRtti, maxClusters: 0 });
+  assert.equal(badCap.clusters.length, 1, 'invalid maxClusters<=0 falls back to default cap');
+  assert.equal(badCap.stats.truncatedClusters, 0);
+}
+
+// 6. #9933: recoverCxxQueryMembers WorkBudget exact-fit (no off-by-one budget-exhausted)
+{
+  const plan = [
+    { address: 0x1000n, className: 'Player' },
+    { address: 0x1100n, className: 'Player' },
+  ];
+  const exactBudget = new WorkBudget({ units: 2 });
+  const exactRes = await recoverCxxQueryMembers({
+    enabled: true,
+    plan,
+    snapshot: { id: 'snap-1' },
+    budget: exactBudget,
+    decompile: async () => ({ status: 'ok', value: { pseudocode: 'int f(){return 1;}' } }),
+  });
+  assert.equal(exactRes.attempted.length, 2);
+  assert.equal(exactRes.status, 'complete', 'consuming exact budget for full plan must complete cleanly');
+
+  const shortBudget = new WorkBudget({ units: 1 });
+  const shortRes = await recoverCxxQueryMembers({
+    enabled: true,
+    plan,
+    snapshot: { id: 'snap-1' },
+    budget: shortBudget,
+    decompile: async () => ({ status: 'ok', value: { pseudocode: 'int f(){return 1;}' } }),
+  });
+  assert.equal(shortRes.attempted.length, 1);
+  assert.equal(shortRes.status, 'budget-exhausted', 'exhausting budget before finishing plan must report budget-exhausted');
 }
 
 // 4. L9: Hungarian mFoo accessor matching & TsumTsum mMinor ranking

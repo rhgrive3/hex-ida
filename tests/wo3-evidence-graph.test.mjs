@@ -107,3 +107,69 @@ test('WO-3 L1/L2: proven vs candidate edge kinds, ObjC override fail-closed, vta
   assert.equal(budgeted.reason, 'budget');
   assert.equal(budgeted.complete, false);
 });
+
+test('WO-3 #9933: calleesOf limit<=0 sets queryLimited, unknown functionRange fails closed; callersOf vtableCallSites & msgSend budget', () => {
+  const fnA = 0x1000n;
+  const fnB = 0x2000n;
+  const fnTarget = 0x3000n;
+  const fnMsgSend = 0x8000n;
+  const fnSelCaller = 0x4000n;
+  const selRefAddr = 0x9000n;
+
+  const symbols = makeSymbols([
+    { start: fnA, end: 0x1100n, name: 'fn_a' },
+    { start: fnB, end: 0x2100n, name: 'fn_b' },
+    { start: fnTarget, end: 0x3100n, name: '-[Hero takeDamage:]' },
+    { start: fnSelCaller, end: 0x4100n, name: 'sel_caller' },
+    { start: fnMsgSend, end: 0x8040n, name: '_objc_msgSend' },
+  ]);
+
+  const prog = new ProgramIndex({
+    vmAddr: 0x1000n,
+    callFrom: BigUint64Array.from([0x1010n, 0x2010n, 0x4010n]),
+    callTo: BigUint64Array.from([fnTarget, fnTarget, fnMsgSend]),
+    callKind: Uint8Array.from([0, 0, 0]),
+    refFrom: BigUint64Array.from([0x4020n]),
+    refTo: BigUint64Array.from([selRefAddr]),
+    refKind: Uint8Array.from([0]),
+    selRefs: new Map([['takeDamage:', selRefAddr]]),
+    // No vtables passed — vtableCallSites alone must still match by target
+    vtableCallSites: [
+      { target: fnTarget, caller: fnA, site: 0x1030n, uniqueOverride: true },
+      { target: fnTarget, caller: fnB, site: 0x2030n, uniqueOverride: true, overrideCount: 3 },
+      { target: fnTarget, caller: 0x5000n, site: 0x5010n, uniqueOverride: false, overrideCount: 1 },
+      { target: fnTarget, caller: 0x6000n, site: 0x6010n, overrideCount: 1, subclassOverrides: true },
+    ],
+  }, symbols);
+
+  // calleesOf with limit <= 0 must still set queryLimited=true / complete=false when edges exist
+  const zeroLim = prog.calleesOf(fnA, { limit: 0 });
+  assert.equal(zeroLim.length, 0);
+  assert.equal(zeroLim.queryLimited, true);
+  assert.equal(zeroLim.complete, false);
+
+  // calleesOf with unknown function address (functionRange === null) must fail closed to empty
+  const unknownOut = prog.calleesOf(0x0500n, { limit: 50 });
+  assert.equal(unknownOut.length, 0, 'unknown functionRange must not scan subsequent functions');
+
+  // vtableCallSites works without vtables and enforces strict proven promotion
+  const provenVtable = prog.callersOf(fnTarget, { include: [EDGE_KINDS.INDIRECT_RESOLVED] });
+  assert.deepEqual(provenVtable.map((e) => e.from), [fnA], 'only unambiguous uniqueOverride promotes to indirect-resolved');
+
+  const candVtable = prog.callersOf(fnTarget, { include: [EDGE_KINDS.VTABLE_SLOT] });
+  assert.deepEqual(
+    candVtable.map((e) => e.from),
+    [fnB, 0x5000n, 0x6000n],
+    'contradictory or subclassOverrides vtableCallSites must stay candidate vtable-slot',
+  );
+
+  // callersCallingMsgSend loop must spend budget and report partial=true, reason='budget' on exhaustion
+  let units = 4; // enough to pass first scan (3 calls) + 1 step into callersCallingMsgSend loop, then exhaust
+  const tightBudget = {
+    get exhausted() { return units <= 0; },
+    spend(n = 1) { if (units < n) { units = 0; return false; } units -= n; return true; },
+  };
+  const objcBudgeted = prog.callersOf(fnTarget, { include: [EDGE_KINDS.OBJC_SELECTOR_NAME], budget: tightBudget });
+  assert.equal(objcBudgeted.partial, true);
+  assert.equal(objcBudgeted.reason, 'budget');
+});

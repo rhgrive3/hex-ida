@@ -240,4 +240,25 @@ describe('class-field-aggregator (Track T8)', () => {
     assert.equal(f.width, 8);
     assert.equal(f.confidence, 'medium');
   });
+
+  it('survives throwing functions.functionList() and functions.functions() without ReferenceError', () => {
+    const fn1 = 0x1000n;
+    const cxxRtti = {
+      classes: [{ className: 'SafeClass', methods: [{ fnVa: fn1 }] }],
+      byFunction: new Map([[fn1, { fnVa: fn1, primaryOwner: 'SafeClass' }]]),
+    };
+    const res = aggregateClassFields({
+      cxxRtti,
+      rmw: { hits: [{ loadOff: 0x20, disp: 0x18, width: 4 }] },
+      textVa: 0x1000n,
+      functions: {
+        funcs: new BigUint64Array([fn1]),
+        funcEnds: new BigUint64Array([0x1100n]),
+        functionList() { throw new Error('boom functionList'); },
+        functions() { throw new Error('boom functions'); },
+      },
+    });
+    assert.equal(res.layouts.get('SafeClass')?.fields.length, 1);
+    assert.equal(res.layouts.get('SafeClass')?.fields[0].offset, 0x18);
+  });
 });
