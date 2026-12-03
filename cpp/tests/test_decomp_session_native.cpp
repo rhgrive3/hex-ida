@@ -129,11 +129,56 @@ static void test_abi_variant_of_and_real_til_view() {
   assert(abi_variant_of(s.abi) == Arm64AbiVariant::DARWIN_ARM64);
 }
 
+static void test_session_uctx_and_budget_forwarding() {
+  alignas(16) static uint8_t emit_buf[1024u * 1024u];
+  alignas(16) static uint8_t scratch_buf[1536u * 1024u];
+
+  hex::Arena emit_arena;
+  hex::Arena scratch_arena;
+  emit_arena.init_fixed(emit_buf, sizeof(emit_buf));
+  scratch_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+
+  // add w0, w0, w1; ret
+  const uint32_t words[] = {0x0B010000u, 0xD65F03C0u};
+
+  // (a) Explicit session.uctx is forwarded to decompile_arm64_ir_v2 and sets user_ctx_applied.
+  hex::decompiler::UserDecompileContext uctx{};
+  uctx.reset();
+  assert(uctx.set_func("custom_add_v2", 13u, nullptr, 0u) == HEX_OK);
+
+  hex::decompiler::DecompSession s{};
+  s.emit = &emit_arena;
+  s.scratch = &scratch_arena;
+  s.uctx = &uctx;
+
+  const HexStatus st = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+      s, words, 2u, 0x2000u, "orig_fn", 7u);
+  assert(st == HEX_OK);
+  assert(s.result.user_ctx_applied == true);
+  assert(s.result.last_tier == HEX_DECOMP_TIER_PASS_IR_PIPELINE);
+  assert(s.result.text != nullptr && std::strstr(s.result.text, "custom_add_v2") != nullptr);
+  assert(scratch_arena.used() == 0u);
+
+  // (b) Tight WorkBudget triggers HEX_ERR_RESOURCE_LIMIT through ir_v2.
+  emit_arena.reset();
+  hex::decompiler::DecompSession s_budget{};
+  s_budget.emit = &emit_arena;
+  s_budget.scratch = &scratch_arena;
+  s_budget.budget.max_steps = 1u;
+  const HexStatus st_lim = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+      s_budget, words, 2u, 0x2000u, "orig_fn", 7u);
+  assert(st_lim == HEX_ERR_RESOURCE_LIMIT);
+  assert(s_budget.budget.exceeded == true);
+  assert(s_budget.result.text == nullptr);
+  assert(scratch_arena.used() == 0u);
+}
+
 int main() {
   test_session_direct_ir_pipeline();
   test_session_null_emit_fail_closed();
   test_default_session_exports_and_lifetime_contract();
   test_abi_variant_of_and_real_til_view();
+  test_session_uctx_and_budget_forwarding();
   std::puts("test_decomp_session_native: PASS");
   return 0;
 }
