@@ -83,6 +83,9 @@ struct IrCBackendResult {
   uint32_t partial_call_count = 0u;
   uint32_t guessed_call_count = 0u;
   uint32_t typed_value_count = 0u;
+  uint32_t unhandled_op_count = 0u;
+  uint32_t phi_copy_count = 0u;
+  uint32_t unassigned_phi_count = 0u;
   size_t arena_bytes_used = 0u;
 };
 

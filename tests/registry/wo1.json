@@ -282,6 +282,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_ir_c_validate_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_ir_call_effects_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
