@@ -405,8 +405,33 @@ function collectModel(ir, options, tick) {
 
   const eventsByBlock = new Map(ir.blocks.map((block) => [block.id, []]));
   for (const block of ir.blocks) {
+    const rawEvents = rawEventsByBlock.get(block.id);
+    const explicitDefWriteKeysByInstruction = new Map();
+    for (const raw of rawEvents) {
+      tick();
+      if (raw.kind !== 'write' || raw.definitionKind !== 'definition') continue;
+      const instIds = raw.node.origin?.instructionIds;
+      if (!instIds || instIds.length === 0) continue;
+      const key = String(raw.key);
+      for (const instId of instIds) {
+        let keys = explicitDefWriteKeysByInstruction.get(instId);
+        if (!keys) {
+          keys = new Set();
+          explicitDefWriteKeysByInstruction.set(instId, keys);
+        }
+        keys.add(key);
+      }
+    }
+    const hasSameInstructionExplicitDefWrite = (node, targetKey) => {
+      const instIds = node.origin?.instructionIds;
+      if (!instIds || instIds.length === 0) return false;
+      for (const instId of instIds) {
+        if (explicitDefWriteKeysByInstruction.get(instId)?.has(targetKey)) return true;
+      }
+      return false;
+    };
     const expanded = [];
-    for (const raw of rawEventsByBlock.get(block.id)) {
+    for (const raw of rawEvents) {
       tick();
       // Without position evidence, the missing region may follow any write or
       // lie between successive reads. Give each state observation its own
@@ -445,6 +470,7 @@ function collectModel(ir, options, tick) {
       const childFlagKeys = childFlagKeysByParentKey.get(String(raw.key));
       if (childFlagKeys) {
         for (const childKey of childFlagKeys) {
+          if (raw.kind === 'write' && hasSameInstructionExplicitDefWrite(raw.node, childKey)) continue;
           const childRef = refsByKey.get(childKey).ref;
           for (const childVariant of variantsByKey.get(childKey) ?? []) {
             tick();
@@ -490,6 +516,7 @@ function collectModel(ir, options, tick) {
         const parentKeys = parentRegisterKeysByChildKey.get(String(raw.key));
         if (parentKeys) {
           for (const parentKey of parentKeys) {
+            if (hasSameInstructionExplicitDefWrite(raw.node, parentKey)) continue;
             const parentRef = refsByKey.get(parentKey).ref;
             for (const parentVariant of variantsByKey.get(parentKey) ?? []) {
               tick();

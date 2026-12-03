@@ -69,20 +69,24 @@ export function classifyEvexCategory(name) {
   if (SIMD_EVEX_BASES.has(base)) return 'simd';
   // VBLENDMPD/VBLENDMPS select elements under an opmask and perform no
   // floating-point arithmetic (Intel SDM: SIMD Floating-Point Exceptions:
-  // None). Classifying them as fp minted architecturally nonexistent MXCSR
-  // dependencies and #XM candidates.
+  // None). VBROADCAST* (including VBROADCASTF32X4/F32X8/F64X4) and
+  // VGATHERPF*/VSCATTERPF* prefetches likewise perform no FP arithmetic and
+  // raise no SIMD FP exceptions.
   if (/^vblendmp[ds]$/.test(lower)) return 'simd';
-  if (/^vp(?!er[\w]*p[sd])/.test(lower) || /^valign|^vbroadcasti|^vextracti|^vinserti|^vshufi|^vcompress[bwdq]|^vexpand[bwdq]/.test(lower) || /^k[a-z]/.test(lower)) {
+  if (/^vp(?!er[\w]*p[sd])/.test(lower) || /^valign|^vbroadcast|^vextracti|^vinserti|^vshufi|^vcompress[bwdq]|^vexpand[bwdq]|^v(?:gather|scatter)pf/.test(lower) || /^k[a-z]/.test(lower)) {
     return 'simd';
   }
   return 'fp';
 }
 
-function inferredEvexAccess(operand, index, { compare, isPrefetch, family, base, info }) {
+function inferredEvexAccess(operand, index, { compare, isPrefetch, isFourRegAccumulate, family, base, info }) {
   if (isPrefetch) return Object.freeze({ read: true, write: false, inferred: true });
   if (/^vu?comi/.test(family)) return Object.freeze({ read: true, write: false, inferred: true });
-  if (index === 0 && (/2m$/.test(family) || /qmb$/.test(family) || /^vp(?:testm|cmp)/.test(family))) {
+  if (index === 0 && (/2m$/.test(family) || /qmb$/.test(family) || /^vp(?:testn?m|cmp)/.test(family))) {
     return Object.freeze({ read: false, write: true, inferred: true });
+  }
+  if (isFourRegAccumulate && index === 0) {
+    return Object.freeze({ read: true, write: true, inferred: true });
   }
   const access = String(operand?.access || 'unknown');
   if (access !== 'unknown') {
@@ -137,6 +141,7 @@ export function liftEvex(instruction, context, family, provenanceSource = instru
   const category = classifyEvexCategory(family);
   const base = baseFamily(family);
   const isPrefetch = /gatherpf|scatterpf/.test(family);
+  const isFourRegAccumulate = /^v(?:4fn?madd(?:ps|ss)|p4dpwssds?)$/.test(family);
   const compare = /^v(?:p?cmp|ptest|fpclass|u?comi)/.test(family);
 
   // A synthetic/unqualified `v*` spelling that is not in the frozen decoder
@@ -186,13 +191,28 @@ export function liftEvex(instruction, context, family, provenanceSource = instru
 
   for (let index = 0; index < operands.length; index += 1) {
     const operand = operands[index];
-    const role = inferredEvexAccess(operand, index, { compare, isPrefetch, family, base, info });
+    const role = inferredEvexAccess(operand, index, { compare, isPrefetch, isFourRegAccumulate, family, base, info });
     if (operand?.type === 'register') {
       if (role.read) {
         const value = ctx.readRegister(operand);
         if (!value) return ctx.partial('x86-evex-register-read-unmodelled', ['registers'], { metadata: { family: category, operation: family, operandIndex: index } });
         inputs.push(value);
         registersRead.push(...physicalIds(operand.register));
+        if (isFourRegAccumulate && index > 0 && isVectorOperand(operand)) {
+          const regIdx = vectorIndex(operand);
+          const regPrefix = registerName(operand).replace(/\d+$/, '') || 'zmm';
+          const groupBase = regIdx & ~3;
+          for (let offset = 0; offset < 4; offset += 1) {
+            const siblingIdx = groupBase + offset;
+            if (siblingIdx === regIdx) continue;
+            const sibling = x86RegisterOperand(`${regPrefix}${siblingIdx}`) || x86RegisterOperand(`zmm${siblingIdx}`);
+            if (!sibling) continue;
+            const siblingValue = ctx.readRegister(sibling);
+            if (!siblingValue) continue;
+            inputs.push(siblingValue);
+            registersRead.push(...physicalIds(sibling.register));
+          }
+        }
       }
       if (role.write) registerTargets.push({ operand, index });
     } else if (operand?.type === 'immediate') {
@@ -215,6 +235,17 @@ export function liftEvex(instruction, context, family, provenanceSource = instru
     if (!value) continue;
     inputs.push(value);
     registersRead.push(...physicalIds(register));
+  }
+
+  if (info.maskRegister && !registersRead.includes(info.maskRegister)) {
+    const maskOperand = x86RegisterOperand(info.maskRegister);
+    if (maskOperand) {
+      const maskValue = ctx.readRegister(maskOperand);
+      if (maskValue) {
+        inputs.push(maskValue);
+        registersRead.push(...physicalIds(maskOperand.register));
+      }
+    }
   }
 
   const outputKinds = [];
