@@ -10,14 +10,14 @@
 
 ## Test Registry (`G-REGISTERED`)
 
-- Registered tests: **4890** (unregistered baseline: **0**)
+- Registered tests: **4893** (unregistered baseline: **0**)
 - Known-failing (with deadlines): **149**
-- By owner: COMMON=3698, WO-1=218, WO-2=198, WO-3=53, WO-4=197, WO-5=526
+- By owner: COMMON=3698, WO-1=219, WO-2=198, WO-3=53, WO-4=199, WO-5=526
 
 ## Assertion Strength (`G-STRENGTH`)
 
-- Tracked test files: **5082**
-- Total assertions: **117,193** (weakenings: 4)
+- Tracked test files: **5085**
+- Total assertions: **117,359** (weakenings: 4)
 
 ## Silent Catches (`G-SILENT`)
 
