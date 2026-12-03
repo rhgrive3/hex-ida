@@ -1419,7 +1419,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
     const uint32_t stack_bytes = homogeneous
                                      ? u32_max(bytes, elem_bytes * members)
                                      : (aggregate
-                                            ? u32_max(1u, bytes)
+                                            ? align_up(u32_max(1u, bytes), 8u)
                                             : (bits > 64u ? u32_max(8u, ceil_div(bits, 64u) * 8u) : bytes));
     const uint32_t stack_slot_bytes = force_stack
                                           ? align_up(stack_bytes, kDarwinVariadicSlotAlign)
