@@ -40,7 +40,7 @@ static const uint32_t HEX_STYLE_OPT_SORT_DECLS         = 1u << 12;
 static const uint32_t HEX_STYLE_OPT_GROUP_INIT_DECLS   = 1u << 13;
 static const uint32_t HEX_STYLE_OPT_HAS_BODY_INDENT    = 1u << 14;
 static const uint32_t HEX_STYLE_OPT_INPUT_PREMASKED    = 1u << 15; // true for POST_NAMES call
-static const uint32_t HEX_STYLE_OPT_CAN_SKIP_NAMES     = 1u << 16; // allow PRE_NAMES to auto-chain POST_NAMES if out.len > 600 or overBudget
+static const uint32_t HEX_STYLE_OPT_CAN_SKIP_NAMES     = 1u << 16; // allow PRE_NAMES to auto-chain POST_NAMES when the deterministic work budget is exceeded (no line-count gate)
 static const uint32_t HEX_STYLE_OPT_HAS_WORK_BUDGET    = 1u << 17;
 static const uint32_t HEX_STYLE_OPT_INFER_STRUCTS      = 1u << 18;
 

@@ -2792,6 +2792,7 @@ export function runMiniArm64EmuWasm(codeBytes, cfg = {}) {
   try {
     const base = ex.hex_deobf_scratch_ptr();
     const scratchSize = ex.hex_deobf_scratch_size();
+    // Uses v1 state because this fast path calls the v1 WASM exports (hex_arm64_emu_init/run) and only reads GPR/NZCV state, falling back to JS on unsupported instructions.
     const stateSize = EMU_STATE_V1_SIZE;
     const codeAligned = (codeBytes.length + 7) & ~7;
     if (scratchSize < stateSize + codeAligned + 16) {

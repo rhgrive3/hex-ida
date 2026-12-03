@@ -1,0 +1,76 @@
+#pragma once
+
+// W2a: caller-side ARM64 call ABI binding on the SSA IR (hex::decompiler::ir).
+//
+// Classifies each OP_CALL / OP_ICALL of an SsaFunction with the single canonical
+// classifier (cpp/src/abi/arm64_abi_classifier.*) through
+// hex::decomp::ir::materialize_call_abi(), and binds every register argument and
+// return piece to an SSA value id. No new ABI rules live here.
+//
+// Rules (G9 — never invent facts):
+//   * No prototype -> has_proto = false, partial = true, arg_count = 0, ret_value_count = 0.
+//   * Register argument -> the SSA value live in that register immediately before the
+//     call (SsaFunction::call_snaps). Missing snapshot -> kNoVal + partial.
+//   * Stack argument -> kNoVal + partial (stack slots are not resolved here).
+//   * Return piece in x0 -> the OP_CALL / OP_ICALL value itself. Other return registers
+//     -> find_call_defined_value(): x0 = the call itself, other pieces = W1 OP_CALL_CLOBBER values.
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "abi/arm64_abi_classifier.hpp"
+#include "decompiler/ir/ir_call_abi.hpp"
+#include "decompiler/ir/ir_core.hpp"
+#include "decompiler/ir/ir_ssa.hpp"
+#include "decompiler/ir/ir_types.hpp"
+#include "hex_abi.hpp"
+
+namespace hex::decompiler::ir {
+
+// Caller-supplied prototype resolver.
+struct SsaCallProtoLookup {
+  // Returns true and fills `out` if a prototype is known for this call.
+  bool (*resolve)(void* user, uint64_t target, uint32_t call_inst_id, hex::abi::CallPrototype* out);
+  void* user;
+};
+
+struct SsaCallSite {
+  uint32_t call_inst_id;
+  uint64_t target;                     // 0 for OP_ICALL
+  bool has_proto;
+  bool partial;                        // no proto, or some arg/ret value could not be bound
+  hex::decomp::ir::IrCallSiteMaterialization abi;   // valid when has_proto
+  uint32_t arg_count;
+  uint32_t arg_value_ids[hex::abi::kMaxClassifierArgs];   // SSA value feeding each arg (kNoVal if unbound)
+  uint32_t ret_value_count;
+  uint32_t ret_value_ids[hex::abi::kMaxClassifierPieces]; // SSA values defined by the call for each return piece
+  // Extensions beyond the frozen API (additive):
+  // per-arg register piece values (multi-register args: HFA / 128-bit ints / composites).
+  uint32_t arg_piece_value_ids[hex::abi::kMaxClassifierArgs][hex::abi::kMaxClassifierPieces];
+  uint32_t sret_value_id;              // value in x8 before the call when abi.uses_x8_sret, else kNoVal
+};
+
+struct SsaCallAbiTable {
+  SsaCallSite* sites;
+  uint32_t count;
+};
+
+// Value defined by call `call_id` in register `reg` (GP x0..x30 or FP v0..v31).
+// Returns kNoVal when the SSA IR does not (yet) model that definition.
+uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::abi::RegRef reg);
+
+// Sites are emitted for every live OP_CALL / OP_ICALL, in instruction-id order.
+// `lookup` may be null (every site is then has_proto = false / partial).
+// Returns HEX_ERR_OOM if `out_arena` is exhausted, HEX_ERR_INVALID_ARG on null `out`.
+HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVariant variant,
+                                     const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
+                                     SsaCallAbiTable* out);
+
+// Adapter for ir_types' TypePropConfig::call_sites. `callee_names` is indexed by site
+// index (table.sites[i]) and may be null (then every callee_name is null). Sites
+// without a prototype get arg_count = 0 (note: ir_types then falls back to src0..src2).
+// Returns the number of entries written (<= out_cap).
+uint32_t build_type_call_site_meta(const SsaCallAbiTable& table, const char* const* callee_names,
+                                   IrCallSiteMeta* out, uint32_t out_cap);
+
+}  // namespace hex::decompiler::ir
