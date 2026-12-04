@@ -386,10 +386,17 @@ function inferredRelocationWidth(raw, architecture = 'unknown') {
   return null;
 }
 
+function safeIterable(value) {
+  if (value == null || typeof value === 'string') return [];
+  return typeof value[Symbol.iterator] === 'function' ? value : [];
+}
+
 function normalizeRelocationsDetailed(bytes, relocationOffsets = [], relocationRanges = [], architecture = 'unknown', { copyIfUnmodified = true } = {}) {
   if (!bytes || !bytes.length) return { bytes:null, unknown:[], masked:[] };
-  const hasOffsets = relocationOffsets != null && (Array.isArray(relocationOffsets) ? relocationOffsets.length > 0 : true);
-  const hasRanges = relocationRanges != null && (Array.isArray(relocationRanges) ? relocationRanges.length > 0 : true);
+  const iterOffsets = safeIterable(relocationOffsets);
+  const iterRanges = safeIterable(relocationRanges);
+  const hasOffsets = Array.isArray(iterOffsets) ? iterOffsets.length > 0 : true;
+  const hasRanges = Array.isArray(iterRanges) ? iterRanges.length > 0 : true;
   if (!hasOffsets && !hasRanges) {
     const out = copyIfUnmodified
       ? (bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes))
@@ -401,8 +408,8 @@ function normalizeRelocationsDetailed(bytes, relocationOffsets = [], relocationR
     : (bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
   let copied = copyIfUnmodified || !(bytes instanceof Uint8Array);
   const ranges = [];
-  for (const raw of relocationOffsets || []) ranges.push(isRelocationRecord(raw) ? raw : { offset:raw });
-  for (const raw of relocationRanges || []) ranges.push(isRelocationRecord(raw) ? raw : { offset:raw });
+  for (const raw of iterOffsets) ranges.push(isRelocationRecord(raw) ? raw : { offset:raw });
+  for (const raw of iterRanges) ranges.push(isRelocationRecord(raw) ? raw : { offset:raw });
   const unknown = [], masked = [];
   for (const raw of ranges) {
     const offset = safeRelocationNumber(raw.offset);
@@ -498,7 +505,8 @@ export function fingerprintFunction(fn = {}, options = {}) {
   const runtimeMetadata = freezeSorted(uniq(fn.runtimeMetadata)), stack = stackShape(fn);
   const objc = { class: fn.objcClass || fn.objc?.class || null, selector: fn.objcSelector || fn.objc?.selector || null, methodKind: fn.objcMethodKind || fn.objc?.methodKind || null, selectors: uniq([...(selectors || []), ...(fn.objc?.selectors || [])]), ivars: uniq(fn.objcIvars || fn.objc?.ivars), protocols: uniq(fn.objcProtocols || fn.objc?.protocols), categories: uniq(fn.objcCategories || fn.objc?.categories), messageSendProfile: uniq(fn.objcMessageSendProfile || fn.messageSendProfile || fn.objc?.messageSendProfile) };
   const swift = { typeDescriptor: fn.swiftTypeDescriptor || fn.swift?.typeDescriptor || null, conformances: uniq(fn.swiftConformances || fn.swift?.conformances), witnessUsage: uniq(fn.swiftWitnessUsage || fn.swift?.witnessUsage), vtableUsage: uniq(fn.swiftVtableUsage || fn.swift?.vtableUsage), metadataAccessors: uniq(fn.swiftMetadataAccessors || fn.swift?.metadataAccessors), runtimeCalls: uniq(fn.swiftRuntimeCalls || fn.swift?.runtimeCalls), metadata: uniq([...(swiftMetadata || []), ...(fn.swift?.metadata || [])]) };
-  const size = Math.max(0, Number(fn.size ?? bytes?.length ?? 0));
+  const rawSize = fn.size != null ? Number(fn.size) : NaN;
+  const size = Number.isFinite(rawSize) && rawSize >= 0 ? rawSize : Math.max(0, Number(bytes?.length ?? 0));
   const exactBytesHash = bytes?.length ? hashBytes(bytes) : (fn.exactBytesHash || fn.byteHash || null);
   const normalizedBytesHash = normalizedBytes?.length
     ? (relocation.masked.length === 0 ? exactBytesHash : hashBytes(normalizedBytes))
@@ -559,7 +567,8 @@ export function fingerprintFunctionFast(fn = {}) {
   const mnemonics = instructions.map((x) => x.mnemonic), operands = instructions.map((x) => `${x.mnemonic} ${x.operands}`.trim());
   const bagOperands = structuredOperandsValid ? normalizeInstructionBag(instructionInput, fn.normalization).map((x) => `${x.mnemonic} ${x.operands}`.trim()) : [];
   const cfg = cfgShape(fn.cfg), blocks = blockHashes(fn.cfg);
-  const size = Math.max(0, Number(fn.size ?? bytes?.length ?? 0));
+  const rawSize = fn.size != null ? Number(fn.size) : NaN;
+  const size = Number.isFinite(rawSize) && rawSize >= 0 ? rawSize : Math.max(0, Number(bytes?.length ?? 0));
   const exactBytesHash = bytes?.length ? hashBytes(bytes) : (fn.exactBytesHash || fn.byteHash || null);
   const normalizedBytesHash = normalizedBytes?.length
     ? (relocation.masked.length === 0 ? exactBytesHash : hashBytes(normalizedBytes))
@@ -658,12 +667,12 @@ export function compareFingerprints(left, right) {
   if (a.architecture !== 'unknown' && b.architecture !== 'unknown' && a.architecture !== b.architecture) {
     return { confidence: 0, identity: 'unrelated', reasons: ['architecture-mismatch'], evidence: [{ signal: 'architecture-mismatch', value: 0, weight: 1, group: 'hard' }] };
   }
-  if (a.exactBytesHash && b.exactBytesHash && a.size > 0 && a.size === b.size && a.exactBytesHash === b.exactBytesHash) {
+  if (a.exactBytesHash && b.exactBytesHash && Number.isFinite(a.size) && a.size > 0 && a.size === b.size && a.exactBytesHash === b.exactBytesHash) {
     return { confidence: 1, identity: 'exact', reasons: ['exact-bytes'], evidence: [{ signal: 'exact-bytes', value: 1, weight: 1, group: 'bytes', exact: true }] };
   }
   const evidence = [];
   const relocationConfidence = Math.min(a.relocationNormalization?.confidence ?? 1, b.relocationNormalization?.confidence ?? 1);
-  const normalizedExact = !!a.normalizedBytesHash && a.normalizedBytesHash === b.normalizedBytesHash && a.size > 0 && a.size === b.size;
+  const normalizedExact = !!a.normalizedBytesHash && a.normalizedBytesHash === b.normalizedBytesHash && Number.isFinite(a.size) && a.size > 0 && a.size === b.size;
   add(evidence, 'normalized-bytes', normalizedExact ? relocationConfidence : null, 0.46, 'bytes', normalizedExact && relocationConfidence === 1);
   if (!normalizedExact) add(evidence, 'byte-similarity', byteSampleSimilarity(a.byteSample, b.byteSample), 0.16, 'byte-sample');
   add(evidence, 'instruction-sequence', a.instructionSequenceHash && b.instructionSequenceHash ? (a.instructionSequenceHash === b.instructionSequenceHash ? 1 : 0) : null, 0.24, 'instruction');

@@ -483,6 +483,7 @@ export class AnalysisScheduler {
     if (task.controller.signal.aborted) throw abortError(task.controller.signal);
     if (cached.status==='hit'&&cachedCompletenessCompatible(cached.record,task.request)) {
       this.metrics.cacheHits++;
+      task.phase='completed';
       task.state='completed'; this.states.set(task.artifactId,'completed');
       this.#emit('cache.hit', task, { source:'store' });
       return {...cached,state:'completed',reused:true};

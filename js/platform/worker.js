@@ -164,8 +164,16 @@ self.onmessage = async (event) => {
     notifyForegroundWaiters();
     return;
   }
+  if (!Number.isSafeInteger(msg.epoch)) {
+    post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Invalid platform request epoch.' });
+    return;
+  }
   const serialized = msg.t === 'open' || msg.t === 'detect';
   if (serialized) {
+    if (typeof msg.epoch !== 'number' || !Number.isSafeInteger(msg.epoch) || msg.epoch < 0 || msg.epoch < currentEpoch) {
+      post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Stale or invalid platform epoch.' });
+      return;
+    }
     currentEpoch = msg.epoch;
     for (const entry of active.values()) if (entry.epoch !== currentEpoch) entry.controller.abort();
     notifyForegroundWaiters();

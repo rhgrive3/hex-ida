@@ -133,9 +133,10 @@ function sanitizeKeyArray(list) {
 
 export function encodeSessionSnapshot(snapshot, { maxBytes = MAX_SESSION_BYTES } = {}) {
   const cap = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : MAX_SESSION_BYTES;
+  const replacer = (_k, v) => (typeof v === 'bigint' ? v.toString() : v);
   let bytes;
   try {
-    bytes = TEXT_ENCODER.encode(JSON.stringify(snapshot));
+    bytes = TEXT_ENCODER.encode(JSON.stringify(snapshot, replacer));
   } catch (err) {
     return { ok: false, bytes: null, reason: 'serialize_error', error: err };
   }
@@ -145,7 +146,7 @@ export function encodeSessionSnapshot(snapshot, { maxBytes = MAX_SESSION_BYTES }
   if (snapshot && typeof snapshot === 'object' && snapshot.meta != null) {
     try {
       const withoutMeta = { ...snapshot, meta: null };
-      const trimmedBytes = TEXT_ENCODER.encode(JSON.stringify(withoutMeta));
+      const trimmedBytes = TEXT_ENCODER.encode(JSON.stringify(withoutMeta, replacer));
       if (trimmedBytes.byteLength <= cap) {
         return { ok: true, bytes: trimmedBytes, byteLength: trimmedBytes.byteLength, trimmedMeta: true };
       }
@@ -167,6 +168,8 @@ export function decodeSessionSnapshot(raw) {
   } else if (ArrayBuffer.isView(raw)) {
     bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
   } else if (typeof raw === 'string') {
+    if (raw.length === 0 || raw.length > MAX_SESSION_BYTES * 2) return null;
+    if (TEXT_ENCODER.encode(raw).byteLength > MAX_SESSION_BYTES * 2) return null;
     try {
       const parsed = JSON.parse(raw);
       return isPlainObject(parsed) && parsed.version === SESSION_SCHEMA_VERSION ? parsed : null;
@@ -198,7 +201,7 @@ function makeEmptyTombstones() {
 }
 
 function makeZeroCounts() {
-  return { renames: 0, types: 0, comments: 0, bookmarks: 0, v2Delta: 0 };
+  return { renames: 0, types: 0, comments: 0, vars: 0, bookmarks: 0, v2Delta: 0 };
 }
 
 function mergeV2DeltaNonDestructive(current, incoming) {
@@ -648,11 +651,11 @@ export class HexDbSessionPersistence {
   takePendingSavePayload() {
     if (!this.hasPendingSave()) return null;
     this._clearSaveTimer();
-    this._dirtyPending = false;
     const binaryKey = this._binaryKey;
     const snapshot = this.captureSnapshot({ binaryKey });
     const encoded = encodeSessionSnapshot(snapshot, { maxBytes: this._maxBytes });
     if (!encoded.ok || !encoded.bytes) return null;
+    this._dirtyPending = false;
     return {
       binaryKey,
       shard: SESSION_SHARD,
@@ -807,6 +810,7 @@ export class HexDbSessionPersistence {
               if (typeof v !== 'string' || !v) continue;
               if (!canApplyEntry('vars', k) || notes.vars.has(k)) continue;
               notes.vars.set(k, v);
+              counts.vars++;
             }
           }
           if (notes.types instanceof Map && isPlainObject(snapNotes.types)) {
@@ -888,7 +892,7 @@ export class HexDbSessionPersistence {
       this._isRestoring = false;
     }
 
-    const total = counts.renames + counts.types + counts.comments + counts.bookmarks + counts.v2Delta;
+    const total = counts.renames + counts.types + counts.comments + counts.vars + counts.bookmarks + counts.v2Delta;
     if (total > 0) {
       this._emitRestoredEvent(key, counts);
       return { restored: true, counts };

@@ -278,11 +278,12 @@ export class AnalysisResumeStore {
     if (!binaryId) return false;
     const db = await this.db();
     if (!db) return false;
-    const prefix = `${SESSION_PREFIX}${String(binaryId)}:`;
+    const targetBinaryId = String(binaryId);
+    const prefix = `${SESSION_PREFIX}${targetBinaryId}:`;
     const tx = db.transaction(STORE, 'readwrite');
     const store = tx.objectStore(STORE);
     const txPromise = txDone(tx);
-    const request = store.openKeyCursor();
+    const request = store.openCursor();
     const cursorDone = new Promise((resolve, reject) => {
       request.onsuccess = () => {
         try {
@@ -292,7 +293,13 @@ export class AnalysisResumeStore {
             return;
           }
           const key = cursor.primaryKey !== undefined ? cursor.primaryKey : cursor.key;
-          if (key != null && String(key).startsWith(prefix)) {
+          const rec = cursor.value;
+          const matchesRecord = rec && typeof rec === 'object' && rec.binaryId === targetBinaryId;
+          const matchesKeyOnly = (!rec || typeof rec !== 'object' || rec.binaryId == null)
+            && key != null
+            && String(key).startsWith(prefix)
+            && /^\d+$/.test(String(key).slice(prefix.length));
+          if (matchesRecord || matchesKeyOnly) {
             store.delete(key);
           }
           cursor.continue();
@@ -444,11 +451,11 @@ export class AnalysisResumeStore {
         const latest = await this.get(key);
         if (latest == null || isValid(latest)) return false;
         if (
-          latest.savedAt !== value.savedAt
-          || latest.schemaVersion !== value.schemaVersion
-          || latest.analysisIdentity !== value.analysisIdentity
-          || latest.binaryId !== value.binaryId
-          || latest.sliceIndex !== value.sliceIndex
+          !Object.is(latest.savedAt, value.savedAt)
+          || !Object.is(latest.schemaVersion, value.schemaVersion)
+          || !Object.is(latest.analysisIdentity, value.analysisIdentity)
+          || !Object.is(latest.binaryId, value.binaryId)
+          || !Object.is(latest.sliceIndex, value.sliceIndex)
         ) {
           return false;
         }

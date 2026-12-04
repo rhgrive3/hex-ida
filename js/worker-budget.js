@@ -23,10 +23,12 @@
     SUPPLEMENTAL_WALL_MS: Infinity,
     createSupplementalBudget(options = {}) {
       const limits = options?.limits || options || {};
-      const now = typeof limits.now === 'function' ? limits.now : Date.now;
+      const now = typeof limits.now === 'function'
+        ? limits.now
+        : (typeof options?.now === 'function' ? options.now : Date.now);
       const start = now();
-      const maxWallMs = limits.maxWallMs !== undefined && typeof limits.maxWallMs === 'number' && limits.maxWallMs >= 0
-        ? limits.maxWallMs
+      const maxWallMs = limits.maxWallMs !== undefined && typeof limits.maxWallMs === 'number' && Number.isFinite(limits.maxWallMs)
+        ? (limits.maxWallMs < 0 ? 0 : limits.maxWallMs)
         : Infinity;
       const numLimit = (val, fallback) => (typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : fallback);
       const maxRead = numLimit(limits.read, 32 * MiB);

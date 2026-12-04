@@ -138,7 +138,9 @@ export class HexDbMemoryBackend {
   }
 
   _compositeKey(shard, key) {
-    return `${shard}\u0000${key}`;
+    const s = String(shard);
+    const k = String(key);
+    return `${s.length}:${s}:${k}`;
   }
 
   _touchLru(shard, key, bytes) {
@@ -246,9 +248,10 @@ export class HexDbMemoryBackend {
    */
   evictToBytes(targetBytes) {
     this._assertOpen();
+    const target = Number.isFinite(Number(targetBytes)) ? Math.max(0, Number(targetBytes)) : 0;
     let freed = 0;
-    for (const [ck, entry] of this._lru) {
-      if (this._totalBytes <= targetBytes) break;
+    for (const [ck, entry] of [...this._lru]) {
+      if (target > 0 && this._totalBytes <= target) break;
       const shardMap = this._shards.get(entry.shard);
       if (shardMap && shardMap.has(entry.key)) {
         const val = shardMap.get(entry.key);
@@ -342,7 +345,7 @@ export class HexDbMemoryBackend {
   }
 
   async stats() {
-    const shards = {};
+    const shards = Object.create(null);
     let entryCount = 0;
     for (const [name, map] of this._shards) {
       let bytes = 0;

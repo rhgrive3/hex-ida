@@ -66,6 +66,7 @@ let csError = null;
 let currentEpoch = 0;
 let openChain = Promise.resolve();
 const activeRequests = new Map();             // "${epoch}:${id}" -> { id, epoch }
+const scheduledRequests = new Set();          // { id, epoch, key, cancelled }
 const cancelledRequests = new Set();          // "${epoch}:${id}"
 const requestKey = (epoch, id) => `${epoch}:${id}`;
 
@@ -78,33 +79,60 @@ self.onmessage = async (e) => {
   const msg = e.data;
   if (!msg || typeof msg.t !== 'string') return;
   if (msg.t === 'cancel' || msg.t === 'cancelSearch') {
+    for (const entry of scheduledRequests) {
+      if ((msg.requestId == null || msg.requestId === entry.id) &&
+          (msg.epoch == null || msg.epoch === entry.epoch)) {
+        entry.cancelled = true;
+        if (entry.key != null) cancelledRequests.add(entry.key);
+      }
+    }
     for (const [key, entry] of activeRequests) {
       if ((msg.requestId == null || msg.requestId === entry.id) &&
           (msg.epoch == null || msg.epoch === entry.epoch)) cancelledRequests.add(key);
     }
     return;
   }
-  const isOpen = msg.t === 'open';
-  if (isOpen) {
-    currentEpoch = msg.epoch;
+  const hasEpoch = msg.epoch !== undefined;
+  if (hasEpoch && !Number.isSafeInteger(msg.epoch)) {
+    if (msg.id != null) post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Invalid analysis request epoch.' });
+    else post({ t: 'fatal', error: 'Invalid analysis request epoch.' });
+    return;
   }
-  const reqKey = msg.id != null ? requestKey(msg.epoch, msg.id) : null;
+  const reqEpoch = hasEpoch ? msg.epoch : currentEpoch;
+  const isOpen = msg.t === 'open';
+  if (isOpen && hasEpoch) {
+    currentEpoch = reqEpoch;
+  }
+  const reqKey = msg.id != null ? requestKey(reqEpoch, msg.id) : null;
+  const scheduledEntry = { id: msg.id, epoch: reqEpoch, key: reqKey, cancelled: false };
+  scheduledRequests.add(scheduledEntry);
+  let activeEntry = null;
   const run = async () => {
-    if (msg.epoch !== currentEpoch) throw new Error('Stale analysis request.');
-    if (reqKey != null) activeRequests.set(reqKey, { id: msg.id, epoch: msg.epoch });
-    return handle(msg);
+    if (reqEpoch !== currentEpoch) throw new Error('Stale analysis request.');
+    if (scheduledEntry.cancelled || (reqKey != null && cancelledRequests.has(reqKey))) {
+      throw new Error('Analysis request cancelled.');
+    }
+    if (reqKey != null) {
+      if (activeRequests.has(reqKey)) {
+        throw new Error(`Duplicate active request id ${msg.id} for epoch ${reqEpoch}.`);
+      }
+      activeEntry = { id: msg.id, epoch: reqEpoch };
+      activeRequests.set(reqKey, activeEntry);
+    }
+    return handle(hasEpoch ? msg : { ...msg, epoch: reqEpoch });
   };
   try {
     /* File opens mutate all worker state, so serialize them and chain dependent requests. */
     const task = isOpen ? openChain.then(run, run) : openChain.then(run);
     if (isOpen) openChain = task.then(() => undefined, () => undefined);
     const result = await task;
-    if (msg.id != null) post({ t: 'ok', id: msg.id, epoch: msg.epoch, result }, result && result.__transfer);
+    if (msg.id != null) post({ t: 'ok', id: msg.id, epoch: reqEpoch, result }, result && result.__transfer);
   } catch (err) {
-    if (msg.id != null) post({ t: 'err', id: msg.id, epoch: msg.epoch, error: errText(err) });
+    if (msg.id != null) post({ t: 'err', id: msg.id, epoch: reqEpoch, error: errText(err) });
     else post({ t: 'fatal', error: errText(err) });
   } finally {
-    if (reqKey != null) {
+    scheduledRequests.delete(scheduledEntry);
+    if (reqKey != null && activeEntry != null && activeRequests.get(reqKey) === activeEntry) {
       activeRequests.delete(reqKey);
       cancelledRequests.delete(reqKey);
     }

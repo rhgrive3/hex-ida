@@ -24,10 +24,18 @@ export const PROJECT_MIGRATIONS = Object.freeze({
   },
 });
 
+const DEFAULT_PROJECT_VERSION = Math.max(1, ...Object.keys(PROJECT_MIGRATIONS).map((k) => Number(k) + 1));
+
 export function migrateHexProject(raw, {
-  currentVersion,
+  currentVersion = DEFAULT_PROJECT_VERSION,
   migrations = PROJECT_MIGRATIONS,
 } = {}) {
+  if (!Number.isInteger(currentVersion) || currentVersion < 1) {
+    throw new ProjectMigrationError(
+      `invalid target project version: ${currentVersion}`,
+      { code: "HEX_PROJECT_MIGRATION_INVALID", toVersion: currentVersion }
+    );
+  }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
   const rawVersion = raw.version;
   if (!Number.isInteger(rawVersion) || rawVersion < 1) return raw;
