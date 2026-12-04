@@ -450,14 +450,6 @@ export class Backend {
       return;
     }
     if (message.t === 'fatal') {
-      if (currentWorker) {
-        currentWorker.onmessage = null;
-        currentWorker.onerror = null;
-        currentWorker.onmessageerror = null;
-        try { currentWorker.terminate(); } catch (err) { console.warn('[backend] worker terminate failed:', err?.message || String(err)); }
-        if (workerName === 'platform') this._platformWorker = null;
-        else this._legacyWorker = null;
-      }
       const error = workerFailureError(workerName, { message: message.error }, 'The analysis worker failed.');
       this._rejectWorkerPending(workerName, error);
       if (this.onFatal) this.onFatal(error.message);
