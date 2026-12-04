@@ -3035,7 +3035,7 @@ export function rewriteDwarfStructsOnLines(lines, options = {}) {
  * (with optional `.calleeArgs` array on the returned array for caller->callee propagation).
  */
 export function extractInferredParamStructs(lines, rawTypedefStrings = []) {
-  const out = [];
+  /** @type {any} */ const out = [];
   out.calleeArgs = [];
   if (!Array.isArray(lines) || lines.length === 0) return out;
 

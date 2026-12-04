@@ -31,7 +31,7 @@ import {
   identityPassObservation,
   runIdentityPass,
 } from './identity-pass.js';
-import { commitAnalysisState, forkAnalysisState, runPassTransaction, seedAnalysisState } from './transaction.js';
+import { commitAnalysisState, createAnalysisState, forkAnalysisState, runPassTransaction, seedAnalysisState } from './transaction.js';
 import { SCCP_PASS, runSccpPass } from './sccp.js';
 import { GVN_PASS, runGvnPass } from './valuenumber.js';
 import { DCE_PASS, runDcePass } from './dce.js';
@@ -378,7 +378,7 @@ function clock() {
  * result that is simply absent is indistinguishable from a Phase 8 that never
  * ran, and "unknown stays explicit" is a non-negotiable principle.
  */
-function withheldLedgerBase(status, reason, diagnostics, registryDigest, analysisVersions = null, rewriteCoverage = null, source = null) {
+function withheldLedgerBase(status, reason, diagnostics, registryDigest, analysisVersions = null, rewriteCoverage = null, source = null, enabledStages = null) {
   const ledger = {
     contractVersion: PHASE8_CONTRACT_VERSION,
     registryDigest,
@@ -386,6 +386,7 @@ function withheldLedgerBase(status, reason, diagnostics, registryDigest, analysi
     published: false,
     completeness: 'unknown',
     degraded: true,
+    enabledStages: Object.freeze(enabledStages == null ? [...PASS_STAGES] : [...enabledStages]),
     passes: Object.freeze([]),
     transformCount: 0,
     rewriteCoverage,
@@ -434,7 +435,7 @@ export function runPhase8Vertical(context = {}, budget = {}) {
   const passes = phase8Passes({ stages: enabledStages, proofRewritePlan, regionErasurePlan });
   const withheldLedger = (status, reason, diagnostics, digest, versions = null) =>
     withheldLedgerBase(status,reason,diagnostics,digest,versions,
-      rewriteCoverage(rewriteRegistry(),passes,[],false,reason), source);
+      rewriteCoverage(rewriteRegistry(),passes,[],false,reason), source, enabledStages);
   // The digest covers the passes and refinement providers that actually ran.
   // Disabled/custom provider sets therefore cannot reuse a provider artifact
   // produced under a different refinement registry. Provider-free stage sets
@@ -451,18 +452,35 @@ export function runPhase8Vertical(context = {}, budget = {}) {
       ? defaultCanonicalProviders()
       : Object.freeze([...configuredProviders].map(canonicalProviderSnapshot));
   const registryDigest = passRegistryDigest(passes, providers);
+  const cancelledBeforeStart = (analysis, versions) => ({
+    ledger: withheldLedger('cancelled', 'cancelled-before-start', [{
+      severity: 'info',
+      code: 'phase8.cancelled',
+      message: 'Phase 8 was cancelled before any pass started.',
+      reason: 'The decompiler budget was already exhausted when the Phase 8 stage was reached.',
+    }], registryDigest, versions),
+    timings: Object.freeze([]),
+    analysis,
+  });
+  const suppliedAnalysis = context.analysis;
+  const externallyProvidedAnalysis = suppliedAnalysis != null;
+  // A cancelled request needs no new facts. In particular, seeding can scan a
+  // large function's values to discover provenance before the first pass runs.
+  if (!externallyProvidedAnalysis && aborted(budget)) {
+    const empty = createAnalysisState();
+    return cancelledBeforeStart(empty, empty.snapshot());
+  }
   const contextDescriptors = Object.getOwnPropertyDescriptors(context);
   delete contextDescriptors.providers;
   const providerContext = Object.create(Object.getPrototypeOf(context), {
     ...contextDescriptors,
     providers: { value: providers, enumerable: true, configurable: true },
   });
-  const externallyProvidedAnalysis = context.analysis != null;
   let authoritative;
   try {
     const ir = context.ir;
     source = sourceKnowledge(ir);
-    authoritative = externallyProvidedAnalysis ? context.analysis : seedAnalysisState(ir, { types: context.types ?? null });
+    authoritative = externallyProvidedAnalysis ? suppliedAnalysis : seedAnalysisState(ir, { types: context.types ?? null });
   } catch (error) {
     // Seeding reads upstream facts. If reading them throws, Phase 8 knows
     // nothing about this function and must say so rather than proceeding with a
@@ -480,18 +498,7 @@ export function runPhase8Vertical(context = {}, budget = {}) {
   }
   const before = authoritative.snapshot();
 
-  if (aborted(budget)) {
-    return {
-      ledger: withheldLedger('cancelled', 'cancelled-before-start', [{
-        severity: 'info',
-        code: 'phase8.cancelled',
-        message: 'Phase 8 was cancelled before any pass started.',
-        reason: 'The decompiler budget was already exhausted when the Phase 8 stage was reached.',
-      }], registryDigest, before),
-      timings: Object.freeze([]),
-      analysis: authoritative,
-    };
-  }
+  if (aborted(budget)) return cancelledBeforeStart(authoritative, before);
 
   let analysis;
   const forkPrivateAnalysis = () => {
