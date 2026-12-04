@@ -58,6 +58,7 @@ const EXACT_CROSS_LANE_BRANCHES = Object.freeze({
       'tests/machine-effects/arm64-system-barrier-domain.test.mjs',
       'tests/machine-effects/issue-8603-arm64-atomic-zr-acquire.test.mjs',
       'tests/run.js',
+      'tests/semantic-v2/lowering-memory-control.test.mjs',
       'tools/validation/phase7-ownership.mjs',
     ]),
     owned: Object.freeze([

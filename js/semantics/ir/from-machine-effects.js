@@ -1024,6 +1024,13 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
     return unique(matches);
   }
 
+  function sameControlTargetEvidence(left, right, role) {
+    if (stableStringify(left) === stableStringify(right)) return true;
+    const leftBlocks = configuredTargetBlocks(left, role);
+    const rightBlocks = configuredTargetBlocks(right, role);
+    return leftBlocks.length === 1 && rightBlocks.length === 1 && leftBlocks[0] === rightBlocks[0];
+  }
+
   function configuredTargetBlock(target, role) {
     const matches = configuredTargetBlocks(target, role);
     if (matches.length) return matches[0];
@@ -1119,8 +1126,17 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
       return;
     }
     if (control.kind === 'conditional-branch') {
-      const conditionId = resolveControlCondition(effect, control.condition);
       const rawTargets = control.targets?.length ? [...control.targets] : control.target == null ? [] : [control.target];
+      // The array may encode both arms directly. When separate arm evidence
+      // is also present, don't silently choose the array over a conflict.
+      if ((rawTargets.length > 0 && control.target != null
+          && !sameControlTargetEvidence(rawTargets[0], control.target, 'branch-0'))
+          || (rawTargets.length === 2 && control.fallthrough != null
+            && !sameControlTargetEvidence(rawTargets[1], control.fallthrough, 'fallthrough'))) {
+        emitUnknownEffects(effect, 'conditional-branch-conflicting-target-evidence', ['control'], { control });
+        return;
+      }
+      const conditionId = resolveControlCondition(effect, control.condition);
       if (rawTargets.length < 2) {
         if (control.fallthrough != null) rawTargets.push(control.fallthrough);
         else rawTargets.push({ kind: 'fallthrough-continuation', instructionId: bundle.instructionId });
