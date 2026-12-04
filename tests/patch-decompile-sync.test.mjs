@@ -222,14 +222,16 @@ function makeRealUndoApp(mockApp) {
   mockApp._redoStack = [];
   mockApp._undoLimit = 50;
   mockApp._applyingUndo = false;
-  mockApp._undoSeq = 0;
+  mockApp._editHistorySeq = 0;
   mockApp.__hexDecompileCache = new Map();
   mockApp.viewer = { invalidateCount: 0, invalidate() { this.invalidateCount++; } };
   mockApp.scheduleDeltaSave = () => {};
+  mockApp.nextEditSeq = App.prototype.nextEditSeq.bind(mockApp);
+  mockApp._notifyUndoStateChanged = App.prototype._notifyUndoStateChanged.bind(mockApp);
   mockApp.recordUndo = App.prototype.recordUndo.bind(mockApp);
   mockApp._applyUndoEntry = App.prototype._applyUndoEntry.bind(mockApp);
-  mockApp._shouldUndoTypeTxFirst = App.prototype._shouldUndoTypeTxFirst.bind(mockApp);
-  mockApp._shouldRedoTypeTxFirst = App.prototype._shouldRedoTypeTxFirst.bind(mockApp);
+  mockApp._shouldUseTypeUndo = App.prototype._shouldUseTypeUndo.bind(mockApp);
+  mockApp._shouldUseTypeRedo = App.prototype._shouldUseTypeRedo.bind(mockApp);
   mockApp.undoEdit = App.prototype.undoEdit.bind(mockApp);
   mockApp.redoEdit = App.prototype.redoEdit.bind(mockApp);
   mockApp.patches = App.prototype._createPatchSet.call(mockApp, mockApp.patches);
@@ -297,6 +299,7 @@ test('App.undoEdit/redoEdit orders patch edits and v6.typeTx edits chronological
   typeTx.begin({ label: 'type-edit' });
   typeTx.recordDelta('notesDelta', { key: '0x100000440', after: 'int add(int, int)' });
   typeTx.commit();
+  typeTx.undoStack.at(-1)._seq = app.nextEditSeq();
 
   // First undoEdit() MUST undo Type edit B, not Patch A
   assert.equal(app.undoEdit(), true);
@@ -320,4 +323,49 @@ test('App.undoEdit/redoEdit orders patch edits and v6.typeTx edits chronological
   assert.equal(app.patches.isEnabled(0x440n), true);
   assert.equal(app.undoEdit(), true);
   assert.equal(app.patches.size, 0);
+}));
+
+
+test('parked patch removal and replacement restore disabled state and metadata', () => withMinimalDom(() => {
+  const app = makeRealUndoApp(makeMockApp());
+  const before = new Uint8Array([0, 0, 1, 11]);
+  const after = new Uint8Array([31, 32, 3, 213]);
+  app.patches.addDisabled(0x440n, before, after, { text: 'nop', lines: ['nop'] });
+  const prev = app.patches.listAll()[0];
+  app.patches.remove(0x440n);
+  app.recordUndo({ type: 'patch', action: 'remove', offset: 0x440n, before: prev, after: null });
+  assert.equal(app.undoEdit(), true);
+  assert.equal(app.patches.size, 0);
+  assert.equal(app.patches.totalSize, 1);
+  assert.deepEqual(app.patches.listDisabled()[0].lines, ['nop']);
+  assert.equal(app.redoEdit(), true);
+  assert.equal(app.patches.totalSize, 0);
+  assert.equal(app.undoEdit(), true);
+  app.patches.add(0x440n, before, after);
+  app.recordUndo({ type: 'patch', action: 'add', offset: 0x440n, before, after, prevPatch: prev });
+  assert.equal(app.undoEdit(), true);
+  assert.equal(app.patches.size, 0);
+  assert.equal(app.patches.totalSize, 1);
+  assert.equal(app.redoEdit(), true);
+  assert.equal(app.patches.size, 1);
+}));
+
+test('conflicting bulk toggle Undo is atomic and retains the transaction', () => withMinimalDom(() => {
+  const app = makeRealUndoApp(makeMockApp());
+  const b = new Uint8Array(4);
+  const a = new Uint8Array([31, 32, 3, 213]);
+  app.patches.addDisabled(0x440n, b, a);
+  app.patches.addDisabled(0x448n, b, a);
+  app.recordUndo({ type: 'patch-toggle', changes: [
+    { offset: 0x440n, beforeEnabled: true, afterEnabled: false },
+    { offset: 0x448n, beforeEnabled: true, afterEnabled: false },
+  ] });
+  app.patches.add(0x442n, b, a);
+  const version = app.patches.version;
+  assert.equal(app.undoEdit(), false);
+  assert.equal(app.patches.version, version);
+  assert.equal(app.patches.size, 1);
+  assert.equal(app.patches.isEnabled(0x448n), false);
+  assert.equal(app._undoStack.length, 1);
+  assert.equal(app._redoStack.length, 0);
 }));

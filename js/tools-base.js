@@ -2133,10 +2133,10 @@ async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = 
       ? validatePatchRange(region, addr, bytes.length, file && file.size, true)
       : validateMultiInstructionPatchRange(region, addr, bytes.length, file && file.size));
   if (valid.error) return { ok: false, error: pick(valid.error, valid.errorEn || valid.error) };
-  const prevPatch = app.patches?.at?.(valid.fileOffset) || null;
+  const prevPatch = app.patches?.listAll?.().find((item) => item.offset === valid.fileOffset) || app.patches?.at?.(valid.fileOffset) || null;
   // Replacing our own patch at the same start: drop it first so "before"
   // stays the original file bytes and the new patch may change length.
-  const replaced = replacing && replacing.offset === valid.fileOffset ? replacing : (prevPatch || null);
+  const replaced = prevPatch || (replacing && replacing.offset === valid.fileOffset ? replacing : null);
   const before = await app.backend.readAt(addr, bytes.length)
     .then((r) => (r && r.found ? r.bytes : null)).catch(() => null);
   if (snap && !isAppEpochCurrent(app, snap, sheet)) return { stale: true };
@@ -2149,7 +2149,10 @@ async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = 
     try {
       app.patches.add(valid.fileOffset, before, bytes, meta);
     } catch (err) {
-      if (replaced) app.patches.add(replaced.offset, replaced.before, replaced.after, replaced);
+      if (replaced) {
+        if (replaced.enabled === false) app.patches.addDisabled(replaced.offset, replaced.before, replaced.after, replaced);
+        else app.patches.add(replaced.offset, replaced.before, replaced.after, replaced);
+      }
       throw err;
     }
     app.recordUndo?.({ type: 'patch', action: 'add', offset: valid.fileOffset, before, after: bytes, prevPatch: replaced, meta });

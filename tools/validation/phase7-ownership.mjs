@@ -21,6 +21,41 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const MANIFEST_PATH = path.join(ROOT, 'tools/validation/phase-ownership/phase7.json');
 const EXPECTED_LANES = Object.freeze(['p7']);
 const EXACT_CROSS_LANE_BRANCHES = Object.freeze({
+  'fix/ux-patch-decompile-sync': Object.freeze({
+    inventory: Object.freeze([
+      'js/analysis/query/app-adapter.js',
+      'js/app.js',
+      'js/patch.js',
+      'js/tools-base.js',
+      'tests/patch-decompile-sync.test.mjs',
+      'tests/patch-studio-ui.test.mjs',
+      'tests/registry/common.json',
+      'tools/validation/phase7-ownership.mjs',
+    ]),
+    owned: Object.freeze([
+      'js/analysis/query/app-adapter.js',
+      'js/app.js',
+      'tools/validation/phase7-ownership.mjs',
+    ]),
+  }),
+  'fix/ux-type-var-edit-undo': Object.freeze({
+    inventory: Object.freeze([
+      'css/shell.css',
+      'js/analysis/query/app-adapter.js',
+      'js/app.js',
+      'js/ui/product-base.js',
+      'js/ui/type-edit-popover.js',
+      'js/ui/v6-workbench-bridge.js',
+      'tests/a3-type-var-edit-undo.test.mjs',
+      'tests/registry/common.json',
+      'tools/validation/phase7-ownership.mjs',
+    ]),
+    owned: Object.freeze([
+      'js/analysis/query/app-adapter.js',
+      'js/app.js',
+      'tools/validation/phase7-ownership.mjs',
+    ]),
+  }),
   'feat/wo3-evidence-graph-pinpoint': Object.freeze({
     inventory: Object.freeze([
       '.github/workflows/cpp-native-tests.yml',

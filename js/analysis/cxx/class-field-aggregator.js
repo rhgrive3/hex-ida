@@ -140,7 +140,7 @@ function normalizeFunctionRanges(functions, textHiBig = null) {
         const list = sym.functionList(null, Math.max(hasFuncs ? sym.funcs.length : 0, 500000));
         if (Array.isArray(list)) ingestArrayLike(list);
       } catch (err) {
-        if (err && typeof err === 'object') out.clear();
+        if (err && typeof err === 'object') byStart.clear();
       }
     } else if (Array.isArray(sym.functionList)) {
       ingestArrayLike(sym.functionList);
@@ -162,7 +162,7 @@ function normalizeFunctionRanges(functions, textHiBig = null) {
           }
         }
       } catch (err) {
-        if (err && out.size === 0) return [];
+        if (err && byStart.size === 0) return [];
       }
     }
   };
@@ -642,8 +642,9 @@ function finalizeFieldBuckets(fieldBuckets) {
  *   },
  * }}
  */
+/** @param {any} [opts] */
 export function aggregateClassFields(opts = {}) {
-  const o = opts && typeof opts === 'object' ? opts : {};
+  /** @type {any} */ const o = opts && typeof opts === 'object' ? opts : {};
   const maxClasses = (typeof o.maxClasses === 'number' && Number.isFinite(o.maxClasses) && o.maxClasses >= 0)
     ? Math.floor(o.maxClasses)
     : DEFAULT_MAX_CLASSES;

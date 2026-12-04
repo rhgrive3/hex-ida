@@ -312,6 +312,7 @@ export class App {
     this._redoStack = [];
     this._undoLimit = 20;
     this._applyingUndo = false;
+    this._editHistorySeq = 0;
     this.bookmarks = new BookmarkStore({
       onChange: () => {
         this.viewer?.invalidate?.();
@@ -504,14 +505,25 @@ export class App {
     this.updateChrome();
 
     const startupRestore = this.restoreLastAnalysisFile().catch(() => false);
-    if (!this.prefs.guideSeen) this._welcomeTimer = setTimeout(() => {
-      this._welcomeTimer = null;
-      if (this._lifecycleController?.signal?.aborted) return;
-      startupRestore.then((restored) => {
+    if (!this.prefs.guideSeen) {
+      const scheduleWelcome = () => {
         if (this._lifecycleController?.signal?.aborted) return;
-        if (!restored && !this.store.get('fileInfo') && !this.store.get('fileLoading')) showWelcome(this);
-      }).catch(() => {});
-    }, 300);
+        this._welcomeTimer = setTimeout(() => {
+          this._welcomeTimer = null;
+          if (this._lifecycleController?.signal?.aborted) return;
+          startupRestore.then((restored) => {
+            if (this._lifecycleController?.signal?.aborted) return;
+            if (!restored && !this.store.get('fileInfo') && !this.store.get('fileLoading')) showWelcome(this);
+          }).catch(() => {});
+        }, 300);
+      };
+      if (typeof window !== 'undefined' && typeof document !== 'undefined' && document.readyState !== 'complete') {
+        const lifecycleSignal = this._lifecycleController?.signal;
+        window.addEventListener('load', scheduleWelcome, { once: true, ...(lifecycleSignal ? { signal: lifecycleSignal } : {}) });
+      } else {
+        scheduleWelcome();
+      }
+    }
     if (typeof window !== 'undefined') {
       const lifecycleSignal = this._lifecycleController?.signal;
       this._analysisResumePageHide = () => {
@@ -2739,21 +2751,31 @@ export class App {
 
   /* ── 編集 Undo / Redo スタック ───────────────────────────── */
 
+  nextEditSeq() {
+    this._editHistorySeq = (this._editHistorySeq || 0) + 1;
+    return this._editHistorySeq;
+  }
+
+  _notifyUndoStateChanged() {
+    if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      document.dispatchEvent(new CustomEvent('hex:undo-state-changed'));
+    }
+  }
+
   recordUndo(entry) {
     if (this._applyingUndo || !entry || typeof entry !== 'object') return false;
-    if (entry.type !== 'name' && entry.type !== 'comment' && entry.type !== 'patch' && entry.type !== 'patch-toggle') return false;
-    const seq = (this._undoSeq = (this._undoSeq || 0) + 1);
-    if (typeof entry._seq !== 'number' || !Number.isFinite(entry._seq)) entry._seq = seq;
-    entry._ts = Date.now();
-    entry._typeTxRevisionAtRecord = this.v6?.typeTx?.revision ?? null;
-    this._undoStack.push(entry);
+    if (entry.type !== 'name' && entry.type !== 'comment' && entry.type !== 'patch' && entry.type !== 'var' && entry.type !== 'patch-toggle') return false;
+    const stamped = entry._seq != null ? entry : { ...entry, _seq: this.nextEditSeq() };
+    this._undoStack.push(stamped);
     if (this._undoStack.length > this._undoLimit) {
       this._undoStack.splice(0, this._undoStack.length - this._undoLimit);
     }
     this._redoStack.length = 0;
-    if (Array.isArray(this.v6?.typeTx?.redoStack)) {
+    if (this.v6?.typeTx?.redoStack) {
       this.v6.typeTx.redoStack.length = 0;
     }
+    this.v6?.typeEditController?.notifyHistoryChanged?.();
+    this._notifyUndoStateChanged();
     return true;
   }
 
@@ -2776,6 +2798,20 @@ export class App {
       toast(isUndo ? pick('名前の変更を元に戻しました', 'Undid rename') : pick('名前の変更をやり直しました', 'Redid rename'));
       return true;
     }
+    if (entry.type === 'var') {
+      let funcAddr;
+      try { funcAddr = BigInt(entry.addr); } catch { return false; }
+      if (!entry.varKey) return false;
+      const value = isUndo ? (entry.before ?? '') : (entry.after ?? '');
+      if (this.notes && this.notes !== EMPTY_NOTES) this.notes.setVarName(funcAddr, entry.varKey, value);
+      this._pseudocodeCache?.delete?.('0x' + funcAddr.toString(16));
+      this.updateChrome?.();
+      if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        document.dispatchEvent(new CustomEvent('hex:var-renamed', { detail: { addr: funcAddr, varKey: entry.varKey, value } }));
+      }
+      toast(isUndo ? pick('変数名の変更を元に戻しました', 'Undid variable rename') : pick('変数名の変更をやり直しました', 'Redid variable rename'));
+      return true;
+    }
     if (entry.type === 'comment') {
       let addr;
       try { addr = BigInt(entry.addr); } catch { return false; }
@@ -2796,16 +2832,27 @@ export class App {
             ? { addr: p.addr ?? null, text: p.text ?? null, label: p.label ?? null, reason: p.reason ?? null }
             : fallback
         );
+        const restore = (prev) => {
+          const metadata = { ...prev };
+          for (const key of ['offset', 'before', 'after', 'enabled', 'meta']) delete metadata[key];
+          const meta = { ...metadata, ...metaOf(prev, entry.meta) };
+          if (prev.enabled === false) {
+            this.patches.remove(offset);
+            this.patches.addDisabled(offset, prev.before, prev.after, meta);
+          } else {
+            this.patches.add(offset, prev.before, prev.after, meta);
+          }
+        };
         if (isUndo) {
           if (isRemoval && entry.before) {
             const prev = entry.before;
             if (prev && typeof prev === 'object' && !ArrayBuffer.isView(prev) && !Array.isArray(prev) && prev.before && prev.after) {
-              this.patches.add(offset, prev.before, prev.after, metaOf(prev, entry.meta));
+              restore(prev);
             } else if (entry.origBytes) {
               this.patches.add(offset, entry.origBytes, prev, entry.meta);
             }
           } else if (entry.prevPatch && entry.prevPatch.before && entry.prevPatch.after) {
-            this.patches.add(offset, entry.prevPatch.before, entry.prevPatch.after, metaOf(entry.prevPatch, entry.meta));
+            restore(entry.prevPatch);
           } else {
             this.patches.remove(offset);
           }
@@ -2831,11 +2878,21 @@ export class App {
       if (!changes.length) return false;
       const ordered = isUndo ? changes.slice().reverse() : changes;
       try {
+        // Preflight the complete operation before changing live patches.
+        const probe = new PatchSet();
+        probe.items = new Map(this.patches.items);
+        probe.disabled = new Map(this.patches.disabled);
         for (const item of ordered) {
-          if (!item || item.offset == null) continue;
+          if (!item || item.offset == null) throw new Error('invalid patch toggle');
           const offset = BigInt(item.offset);
-          const targetEnabled = isUndo ? Boolean(item.beforeEnabled) : Boolean(item.afterEnabled);
-          this.patches.setEnabled?.(offset, targetEnabled);
+          const expected = isUndo ? Boolean(item.afterEnabled) : Boolean(item.beforeEnabled);
+          const target = isUndo ? Boolean(item.beforeEnabled) : Boolean(item.afterEnabled);
+          if (!probe.anyAt(offset) || probe.isEnabled(offset) !== expected || !probe.setEnabled(offset, target)) {
+            throw new Error('patch toggle no longer matches history');
+          }
+        }
+        for (const item of ordered) {
+          this.patches.setEnabled(BigInt(item.offset), isUndo ? Boolean(item.beforeEnabled) : Boolean(item.afterEnabled));
         }
       } catch {
         toast(pick('パッチの元に戻す/やり直しが競合しました', 'Patch undo/redo conflicted with another patch'));
@@ -2850,52 +2907,51 @@ export class App {
     return false;
   }
 
+  canUndoEdit() {
+    return Boolean(this._undoStack.length || this.v6?.typeTx?.canUndo?.());
+  }
+
+  canRedoEdit() {
+    return Boolean(this._redoStack.length || this.v6?.typeTx?.canRedo?.());
+  }
+
+  _shouldUseTypeUndo() {
+    const canTypeUndo = Boolean(this.v6?.typeTx?.canUndo?.() && typeof this.v6?.undoTypeEdit === 'function');
+    if (!canTypeUndo) return false;
+    const appUndoTop = this._undoStack[this._undoStack.length - 1];
+    if (!appUndoTop) return true;
+    const typeUndoTop = this.v6.typeTx.undoStack?.[this.v6.typeTx.undoStack.length - 1];
+    return (typeUndoTop?._seq ?? 0) >= (appUndoTop?._seq ?? 0);
+  }
+
+  _shouldUseTypeRedo() {
+    const canTypeRedo = Boolean(this.v6?.typeTx?.canRedo?.() && typeof this.v6?.redoTypeEdit === 'function');
+    if (!canTypeRedo) return false;
+    const appRedoTop = this._redoStack[this._redoStack.length - 1];
+    if (!appRedoTop) return true;
+    const typeRedoTop = this.v6.typeTx.redoStack?.[this.v6.typeTx.redoStack.length - 1];
+    if (typeRedoTop?._seq != null && appRedoTop?._seq != null) {
+      return typeRedoTop._seq <= appRedoTop._seq;
+    }
+    return false;
+  }
+
   clearUndoHistory() {
     this._undoStack.length = 0;
     this._redoStack.length = 0;
-  }
-
-  _shouldUndoTypeTxFirst() {
-    const typeTx = this.v6?.typeTx;
-    if (!typeTx?.canUndo?.() || typeof this.v6?.undoTypeEdit !== 'function') return false;
-    if (!this._undoStack.length) return true;
-    const appTop = this._undoStack[this._undoStack.length - 1];
-    const typeTop = typeTx.undoStack?.[typeTx.undoStack.length - 1] || null;
-    if (!typeTop) return false;
-    if (typeof appTop._seq === 'number' && typeof typeTop._seq === 'number') {
-      return typeTop._seq > appTop._seq;
-    }
-    if (appTop._typeTxRevisionAtRecord != null && typeof typeTx.revision === 'number' && typeTx.revision > appTop._typeTxRevisionAtRecord) {
-      return true;
-    }
-    const typeTs = Number(typeTop.committedAt ?? typeTop.startedAt ?? 0);
-    const appTs = Number(appTop._ts ?? appTop.startedAt ?? 0);
-    return typeTs > appTs;
-  }
-
-  _shouldRedoTypeTxFirst() {
-    const typeTx = this.v6?.typeTx;
-    if (!typeTx?.canRedo?.() || typeof this.v6?.redoTypeEdit !== 'function') return false;
-    if (!this._redoStack.length) return true;
-    const appTop = this._redoStack[this._redoStack.length - 1];
-    const typeTop = typeTx.redoStack?.[typeTx.redoStack.length - 1] || null;
-    if (!typeTop) return false;
-    if (typeof appTop._undoneSeq === 'number' && typeof typeTop._undoneSeq === 'number') {
-      return typeTop._undoneSeq > appTop._undoneSeq;
-    }
-    const typeTs = Number(typeTop.committedAt ?? typeTop.startedAt ?? 0);
-    const appTs = Number(appTop._ts ?? appTop.startedAt ?? 0);
-    return typeTs > appTs;
+    this.v6?.typeTx?.clear?.();
+    this.v6?.typeEditController?.reset?.();
+    this._notifyUndoStateChanged();
   }
 
   undoEdit() {
-    if (this._shouldUndoTypeTxFirst()) {
-      const topTx = this.v6.typeTx.undoStack?.[this.v6.typeTx.undoStack.length - 1] || null;
-      const res = this.v6.undoTypeEdit();
-      if (res?.ok && topTx) {
-        topTx._undoneSeq = (this._undoSeq = (this._undoSeq || 0) + 1);
+    if (!this._applyingTypeTx && this._shouldUseTypeUndo()) {
+      this._applyingTypeTx = true;
+      try {
+        return Boolean(this.v6.undoTypeEdit()?.ok);
+      } finally {
+        this._applyingTypeTx = false;
       }
-      return Boolean(res?.ok);
     }
     if (!this._undoStack.length) return false;
     const entry = this._undoStack.pop();
@@ -2903,11 +2959,13 @@ export class App {
     try {
       const ok = this._applyUndoEntry(entry, 'undo');
       if (ok) {
-        entry._undoneSeq = (this._undoSeq = (this._undoSeq || 0) + 1);
         this._redoStack.push(entry);
         if (this._redoStack.length > this._undoLimit) {
           this._redoStack.splice(0, this._redoStack.length - this._undoLimit);
         }
+        this._notifyUndoStateChanged();
+      } else {
+        this._undoStack.push(entry);
       }
       return ok;
     } finally {
@@ -2916,13 +2974,13 @@ export class App {
   }
 
   redoEdit() {
-    if (this._shouldRedoTypeTxFirst()) {
-      const topTx = this.v6.typeTx.redoStack?.[this.v6.typeTx.redoStack.length - 1] || null;
-      const res = this.v6.redoTypeEdit();
-      if (res?.ok && topTx) {
-        topTx._seq = (this._undoSeq = (this._undoSeq || 0) + 1);
+    if (!this._applyingTypeTx && this._shouldUseTypeRedo()) {
+      this._applyingTypeTx = true;
+      try {
+        return Boolean(this.v6.redoTypeEdit()?.ok);
+      } finally {
+        this._applyingTypeTx = false;
       }
-      return Boolean(res?.ok);
     }
     if (!this._redoStack.length) return false;
     const entry = this._redoStack.pop();
@@ -2930,12 +2988,13 @@ export class App {
     try {
       const ok = this._applyUndoEntry(entry, 'redo');
       if (ok) {
-        entry._seq = (this._undoSeq = (this._undoSeq || 0) + 1);
-        entry._typeTxRevisionAtRecord = this.v6?.typeTx?.revision ?? null;
         this._undoStack.push(entry);
         if (this._undoStack.length > this._undoLimit) {
           this._undoStack.splice(0, this._undoStack.length - this._undoLimit);
         }
+        this._notifyUndoStateChanged();
+      } else {
+        this._redoStack.push(entry);
       }
       return ok;
     } finally {
@@ -3425,8 +3484,7 @@ export class App {
     this._applyingDelta = true;
     try {
       if (this.notes && this.notes !== EMPTY_NOTES) this.notes.clear();
-      this._undoStack.length = 0;
-      this._redoStack.length = 0;
+      this.clearUndoHistory();
       this.bookmarks?.clear?.({ silent: false });
       if (this.patches?.clear) {
         this.patches.clear();
@@ -3506,8 +3564,7 @@ export class App {
       }
       this._resetDeltaReadiness();
       this.noteAttachController?.abort();
-      this._undoStack.length = 0;
-      this._redoStack.length = 0;
+      this.clearUndoHistory();
       this.notes?.dispose?.();
       this.notes=EMPTY_NOTES;
       this.projectAnnotations = [];
@@ -4067,8 +4124,7 @@ export class App {
     this.symbols=EMPTY_INDEX;
     this.viewer.setSymbols(EMPTY_INDEX);
     this.store.set({ symbolsGen: 0, symbolsReady: false });
-    this._undoStack.length = 0;
-    this._redoStack.length = 0;
+    this.clearUndoHistory();
     this.notes?.dispose?.();
     this.notes=EMPTY_NOTES;
     this.projectAnnotations = [];

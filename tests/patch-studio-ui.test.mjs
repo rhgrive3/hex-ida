@@ -401,12 +401,14 @@ test('manager: disable-all / enable-all and individual toggle record patch-toggl
     app._redoStack = [];
     app._undoLimit = 50;
     app._applyingUndo = false;
-    app._undoSeq = 0;
+    app._editHistorySeq = 0;
     app.viewer = { invalidate() {} };
+    app.nextEditSeq = App.prototype.nextEditSeq.bind(app);
+    app._notifyUndoStateChanged = App.prototype._notifyUndoStateChanged.bind(app);
     app.recordUndo = App.prototype.recordUndo.bind(app);
     app._applyUndoEntry = App.prototype._applyUndoEntry.bind(app);
-    app._shouldUndoTypeTxFirst = App.prototype._shouldUndoTypeTxFirst.bind(app);
-    app._shouldRedoTypeTxFirst = App.prototype._shouldRedoTypeTxFirst.bind(app);
+    app._shouldUseTypeUndo = App.prototype._shouldUseTypeUndo.bind(app);
+    app._shouldUseTypeRedo = App.prototype._shouldUseTypeRedo.bind(app);
     app.undoEdit = App.prototype.undoEdit.bind(app);
     app.redoEdit = App.prototype.redoEdit.bind(app);
 
@@ -455,12 +457,14 @@ test('undoToast button routes through shared chronological app.undoEdit() path',
     app._redoStack = [];
     app._undoLimit = 50;
     app._applyingUndo = false;
-    app._undoSeq = 0;
+    app._editHistorySeq = 0;
     app.viewer = { invalidate() {} };
+    app.nextEditSeq = App.prototype.nextEditSeq.bind(app);
+    app._notifyUndoStateChanged = App.prototype._notifyUndoStateChanged.bind(app);
     app.recordUndo = App.prototype.recordUndo.bind(app);
     app._applyUndoEntry = App.prototype._applyUndoEntry.bind(app);
-    app._shouldUndoTypeTxFirst = App.prototype._shouldUndoTypeTxFirst.bind(app);
-    app._shouldRedoTypeTxFirst = App.prototype._shouldRedoTypeTxFirst.bind(app);
+    app._shouldUseTypeUndo = App.prototype._shouldUseTypeUndo.bind(app);
+    app._shouldUseTypeRedo = App.prototype._shouldUseTypeRedo.bind(app);
     app.undoEdit = App.prototype.undoEdit.bind(app);
     app.redoEdit = App.prototype.redoEdit.bind(app);
 
@@ -483,6 +487,7 @@ test('undoToast button routes through shared chronological app.undoEdit() path',
     typeTx.begin({ label: 'type-edit' });
     typeTx.recordDelta('notesDelta', { key: '0x1000', after: 'void f()' });
     typeTx.commit();
+    typeTx.undoStack.at(-1)._seq = app.nextEditSeq();
 
     // 3. Clicking residual Patch A toast Undo button must undo latest edit (Type edit B) first, then Patch A on second click
     toastUndoBtn.click();

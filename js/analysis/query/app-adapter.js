@@ -340,10 +340,32 @@ function prototypeSignatureKey(proto) {
   });
 }
 
+function hasUserFuncNotesOverlay(notes, address) {
+  if (!notes || address == null) return false;
+  let decPrefix = null;
+  try { decPrefix = BigInt(address).toString() + ':'; } catch { decPrefix = null; }
+  if (decPrefix && notes.vars instanceof Map) {
+    for (const k of notes.vars.keys()) {
+      if (typeof k === 'string' && k.startsWith(decPrefix)) return true;
+    }
+  }
+  if (decPrefix && notes.types instanceof Map) {
+    for (const k of notes.types.keys()) {
+      if (typeof k === 'string' && k.startsWith(decPrefix)) return true;
+    }
+  }
+  return false;
+}
+
+function notesOverlayCacheKey(notes) {
+  if (!notes) return '0:0';
+  return `${notes._revCounter ?? 0}:${notes.count ?? 0}`;
+}
+
 function shouldBypassCachedDecompiler(app, result, address, cachedDecompiler) {
   if (!result?.value?.model) return false;
   if (result?.status?.producer === 'canonical-semantic-function') return false;
-  if (address != null && hasUserFunctionPrototype(app?.notes?.types, address)) return true;
+  if (address != null && (hasUserFunctionPrototype(app?.notes?.types, address) || hasUserFuncNotesOverlay(app?.notes, address))) return true;
   const cachedName = cachedDecompiler?.name ?? result?.value?.name ?? null;
   const currentSymName = address == null ? null : (app?.symbols?.nameAt?.(address) ?? null);
   if (currentSymName != null && cachedName !== currentSymName) return true;
@@ -2266,6 +2288,7 @@ export function createAppAnalysisQueryAdapter(app) {
         const objcSyntaxKey = requestedObjcSyntax ?? 'default';
         const queryOptsKey = decompilerQueryOptionsKey(options);
         const cxxKey = cxxIndexCacheKey(app, options);
+        const notesKey = notesOverlayCacheKey(app?.notes);
         const cachedRebuild = rebuiltDecompilerByCached.get(cachedDecompiler);
         if (
           cachedRebuild
@@ -2278,10 +2301,11 @@ export function createAppAnalysisQueryAdapter(app) {
           && cachedRebuild.objcSyntax === objcSyntaxKey
           && cachedRebuild.queryOptsKey === queryOptsKey
           && cachedRebuild.cxxKey === cxxKey
+          && cachedRebuild.notesKey === notesKey
         ) {
           return publish(cachedRebuild.projection, result.status?.completeness, functionStatus);
         }
-        rebuildCacheMeta = { epoch: liveEpoch, symGen, projRev, patchVersion: startPatchVersion, patchSize: startPatchSize, protoSig, objcSyntax: objcSyntaxKey, queryOptsKey, cxxKey };
+        rebuildCacheMeta = { epoch: liveEpoch, symGen, projRev, patchVersion: startPatchVersion, patchSize: startPatchSize, protoSig, objcSyntax: objcSyntaxKey, queryOptsKey, cxxKey, notesKey };
       }
       if (!result?.value?.model) return unsupported(id, result?.status?.reason || 'decompiler-projection-unavailable');
       // Only positive return evidence is forwarded: `false` would force a void
@@ -2305,8 +2329,9 @@ export function createAppAnalysisQueryAdapter(app) {
       const dwarfGlobals = app?.symbols?.dwarfGlobals?.size ? app.symbols.allDwarfGlobals() : null;
       const postCxxKey = cxxIndexCacheKey(app, options);
       if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
+      const notesKey = notesOverlayCacheKey(app?.notes);
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
-        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${postCxxKey}`
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${startPatchVersion}:${startPatchSize}|${notesKey}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${postCxxKey}`
         : null;
       const decCache = app ? (app.__hexDecompileCache ||= new Map()) : null;
       if (cacheKey && decCache?.has(cacheKey)) {
@@ -2324,6 +2349,7 @@ export function createAppAnalysisQueryAdapter(app) {
         addr:address,
         symbolFor:(a)=>app?.symbols?.nameAt?.(a)??null,
         allowGeneralObjcWasm: true,
+        ...(app?.notes ? { notes: app.notes } : {}),
         ...(functionPrototype ? { functionPrototype } : {}),
         ...(dwarfTypes ? { dwarfTypes } : {}),
         ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
