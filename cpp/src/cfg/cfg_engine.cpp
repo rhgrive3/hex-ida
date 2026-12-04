@@ -1,5 +1,9 @@
 #include "cfg_engine.hpp"
 
+#if defined(__wasm__) && defined(HEX_UNIFIED_WASM)
+#include "engine_runtime.hpp"
+#endif
+
 namespace {
 
 constexpr uint32_t kMaxCfgNodes = static_cast<uint32_t>(INT32_MAX / 4);
@@ -620,7 +624,11 @@ extern "C" {
 
 HEX_WASM_EXPORT("get_heap_base")
 uint32_t get_heap_base(void) {
+#if defined(HEX_UNIFIED_WASM)
+  return static_cast<uint32_t>(hex::runtime::wasm_heap_after_shared_scratch());
+#else
   return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&__heap_base));
+#endif
 }
 
 HEX_WASM_EXPORT("cfg_reset")

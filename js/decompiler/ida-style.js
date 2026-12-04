@@ -10127,10 +10127,8 @@ function idaStyleCore(lines, options) {
       }
       if (!touched) break;
     }
-  }
 
   // Round 10 Lane 3: Strip (void *) in mem*/free/bzero, redundant (uint32_t)(expr), and ((T *)stack_buf)[idx] (1:1 with C++ ida_style_opt.cpp)
-  {
     const curSigR10 = parseSignature(sigRec.code) ?? sig;
     const scalarElemSize = (ty) => {
       const t = String(ty ?? '').trim().replace(/^(?:(?:const|register|volatile)\s+)+/, '').trim();
