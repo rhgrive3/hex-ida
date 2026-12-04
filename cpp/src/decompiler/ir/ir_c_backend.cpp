@@ -171,10 +171,12 @@ static inline bool ir_op_has_side_effect(IrOp op) {
     case OP_ATOMIC_STORE:
     case OP_ATOMIC_RMW:
     case OP_ATOMIC_CAS:
+    case OP_EXCLUSIVE_CLEAR:
     case OP_CALL:
     case OP_TAILCALL:
     case OP_ICALL:
     case OP_SYS_INTRINSIC:
+    case OP_PAC_INTRINSIC:
     case OP_TRAP:
       return true;
     default:
@@ -189,6 +191,7 @@ static inline bool ir_op_produces_value(const IrInst& ins) {
       return ins.reg_class == REG_CLASS_GP;
     case OP_NOP:
     case OP_MEM_STORE:
+    case OP_EXCLUSIVE_CLEAR:
     case OP_FLAG_SUB:
     case OP_FLAG_ADD:
     case OP_FLAG_TST:
@@ -441,7 +444,8 @@ struct LoweringCtx {
     return builder->make_deref(ptr, elem_ty, pc, blk);
   }
 
-  CExpr* build_atomic_access(const IrInst& ins, uint32_t depth) const {
+  CExpr* build_atomic_access(uint32_t idx, uint32_t depth) const {
+    const IrInst& ins = insts[idx];
     const uint64_t pc = ins.pc;
     const uint32_t blk = ins.block;
     const uint8_t bytes = ins.mem_bytes;
@@ -483,16 +487,31 @@ struct LoweringCtx {
     if (unhandled_op_count) ++*unhandled_op_count;
     const bool pair_load = ins.subop == ATOMIC_LDXP || ins.subop == ATOMIC_LDAXP;
     const bool pair_store = ins.subop == ATOMIC_STXP || ins.subop == ATOMIC_STLXP;
+    // IDs denote static SSA provenance, not synthetic reservations. A load
+    // establishes a candidate; it does not guarantee success even if the next
+    // store uses the same address and width (external invalidation is possible).
+    const uint32_t monitor = !load ? static_cast<uint32_t>(ins.imm)
+                                 : (ins.imm != 0ULL ? ins.src1 : idx);
+    // A preceding store-exclusive is action provenance, not proof of a
+    // clear: mismatched LoadExcl/StoreExcl address or size can leave monitor
+    // state architecturally unknown (Arm ARM B2.12.5).
+    const bool cleared = !load && monitor < inst_count &&
+                         insts[monitor].op == OP_EXCLUSIVE_CLEAR;
+    // Known-cleared operations cannot succeed, but keep the store as an
+    // explicit diagnostic effect (fault/status and monitor handling are ISA
+    // semantics, not an ordinary assignment or a removable C expression).
     const char* name = load ? (pair_load ? (ins.imm != 0ULL ? "__hex_exclusive_pair_second"
                                                           : "__hex_exclusive_pair_load")
                                         : "__hex_exclusive_load")
-                            : (pair_store ? "__hex_exclusive_pair_store" : "__hex_exclusive_store");
-    CExpr* args[6] = {
+                            : (cleared ? "__hex_exclusive_store_cleared"
+                                       : (pair_store ? "__hex_exclusive_pair_store" : "__hex_exclusive_store"));
+    CExpr* args[7] = {
         builder->make_const_int(ins.subop, CType::u(32u), false, false, pc, blk),
         builder->make_const_int(bytes, CType::u(32u), false, false, pc, blk),
         builder->make_const_int(ins.mem_flags, CType::u(32u), false, false, pc, blk),
+        builder->make_const_int(monitor, CType::u(32u), false, false, pc, blk),
         ptr, nullptr, nullptr};
-    uint32_t argc = 4u;
+    uint32_t argc = 5u;
     if (!load) {
       args[argc++] = builder->make_cast(elem_ty, build_val_expr(ins.src1, depth + 1u), pc, blk);
       if (pair_store) args[argc++] = builder->make_cast(elem_ty, build_val_expr(ins.src2, depth + 1u), pc, blk);
@@ -709,6 +728,19 @@ struct LoweringCtx {
     return combine(combine(n, z), combine(c, flag(CCMP_NE, overflow, bits(0u), 1u)));
   }
 
+  CExpr* build_gp_input_for_fp(uint32_t raw_id, uint8_t read_bits, uint64_t pc,
+                              uint32_t blk, uint32_t depth) const {
+    CExpr* value = build_val_expr(raw_id, depth);
+    const uint32_t id = follow_copies(insts, inst_count, raw_id);
+    if (read_bits == 64u && id < inst_count &&
+        insts[id].reg_class == REG_CLASS_GP && insts[id].width == 32u) {
+      // A write to Wn zeros the upper half of Xn even if the result's
+      // recovered C type happens to be signed.
+      return builder->make_cast(CType::u(32u), value, pc, blk);
+    }
+    return value;
+  }
+
   CExpr* build_inst_rhs(uint32_t idx, uint32_t depth) const {
     if (idx == kNoVal || idx >= inst_count) {
       return builder->make_const_int(0ULL, CType::u(64u), false, false, 0ULL, kNoVal);
@@ -874,7 +906,7 @@ struct LoweringCtx {
           if (unhandled_op_count) ++*unhandled_op_count;
           return make_var_for_inst(idx, pc, blk);
         }
-        CExpr* src = build_val_expr(ins.src0, depth + 1u);
+        CExpr* src = build_gp_input_for_fp(ins.src0, gp_bits, pc, blk, depth + 1u);
         // The opcode fixes the interpretation; type inference is only a hint.
         if (is_signed && gp_bits == 32u) {
           src = builder->make_cast(CType::u(32u), src, pc, blk);
@@ -944,7 +976,8 @@ struct LoweringCtx {
           if (unhandled_op_count) ++*unhandled_op_count;
           return make_var_for_inst(idx, pc, blk);
         }
-        CExpr* src = build_val_expr(ins.src0, depth + 1u);
+        CExpr* src = to_fp ? build_gp_input_for_fp(ins.src0, fp_bits, pc, blk, depth + 1u)
+                           : build_val_expr(ins.src0, depth + 1u);
         if (!src) return nullptr;
         const CType from = to_fp ? CType::u(fp_bits) : CType::f(fp_bits);
         const CType to = to_fp ? CType::f(fp_bits) : CType::u(fp_bits);
@@ -981,7 +1014,7 @@ struct LoweringCtx {
 
       case OP_ATOMIC_LOAD:
       case OP_ATOMIC_STORE:
-        return build_atomic_access(ins, depth);
+        return build_atomic_access(idx, depth);
 
       case OP_MEM_LOAD:
       case OP_LOAD: {
@@ -993,15 +1026,25 @@ struct LoweringCtx {
 
       case OP_ATOMIC_RMW:
       case OP_ATOMIC_CAS:
-      case OP_NEON_INTRINSIC:
-      case OP_SYS_INTRINSIC:
       case OP_PAC_INTRINSIC: {
+        // Diagnostic only. The ISA's key and feature state, authenticated
+        // target, and failure behavior are deliberately not simulated.
+        CExpr* args[3];
+        uint32_t argc = 0u;
+        args[argc++] = builder->make_const_int(ins.imm, CType::u(32u), false, true, pc, blk);
+        if (ins.src0 != kNoVal) args[argc++] = build_val_expr(ins.src0, depth + 1u);
+        if (ins.src1 != kNoVal) args[argc++] = build_val_expr(ins.src1, depth + 1u);
+        return builder->make_call(hex::StringView("__hex_pac_op", 12u), args, argc, ty, pc, blk);
+      }
+
+      case OP_NEON_INTRINSIC:
+      case OP_SYS_INTRINSIC: {
         // No portable C operator: emit a named intrinsic. The first argument is the
         // decoder sub-op so the exact instruction stays recoverable from the text.
         const char* fn = (ins.op == OP_ATOMIC_RMW) ? "__hex_atomic_rmw"
                        : (ins.op == OP_ATOMIC_CAS) ? "__hex_atomic_cas"
                        : (ins.op == OP_NEON_INTRINSIC) ? "__hex_neon_op"
-                       : (ins.op == OP_SYS_INTRINSIC) ? "__hex_sys_op" : "__hex_pac_op";
+                       : "__hex_sys_op";
         CExpr* args[4];
         uint32_t argc = 0u;
         args[argc++] = builder->make_const_int(ins.subop, CType::u(32u), false, false, pc, blk);
@@ -1695,11 +1738,21 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
         continue;
       }
     }
-    if (ins.op == OP_ATOMIC_STORE || ins.op == OP_ATOMIC_LOAD) {
+    if (ins.op == OP_EXCLUSIVE_CLEAR) {
+      // CLREX is an observable monitor effect, not a NOP or a portable C
+      // fence. Keep it explicit in diagnostic text and reject executable C.
+      ++res.unhandled_op_count;
+      CExpr* args[2] = {
+          builder.make_const_int(ins.imm, CType::u(32u), false, false, ins.pc, b),
+          builder.make_const_int(i, CType::u(32u), false, false, ins.pc, b)};
+      CExpr* expr = builder.make_call(hex::StringView("__hex_clrex", 11u),
+                                     args, 2u, CType::void_t(), ins.pc, b);
+      stmt = builder.make_expr_stmt(expr, ins.pc, b);
+    } else if (ins.op == OP_ATOMIC_STORE || ins.op == OP_ATOMIC_LOAD) {
       // Emit the transaction exactly once even when its result is discarded.
       // A pair's unused second value has no additional side effect.
       if (ins.op == OP_ATOMIC_LOAD && ins.imm != 0ULL && use_counts[i] == 0u) continue;
-      CExpr* expr = lctx.build_atomic_access(ins, 0u);
+      CExpr* expr = lctx.build_atomic_access(i, 0u);
       if (materialized[i] != 0u && use_counts[i] != 0u) {
         stmt = builder.make_assign(lctx.make_var_for_inst(i, ins.pc, b), expr, CASSIGN_EQ, ins.pc, b);
       } else {
@@ -1734,6 +1787,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
       } else {
         stmt = builder.make_expr_stmt(call_e, ins.pc, b);
       }
+    } else if (ins.op == OP_PAC_INTRINSIC) {
+      // Opaque operations must not disappear when their result is unused.
+      // Reject the complete C result even for an otherwise dead output,
+      // such as a standalone authenticate+return or an LR signing hint.
+      ++res.unhandled_op_count;
+      CExpr* effect = lctx.build_inst_rhs(i, 0u);
+      if (materialized[i] != 0u && use_counts[i] != 0u) {
+        stmt = builder.make_assign(lctx.make_var_for_inst(i, ins.pc, b), effect, CASSIGN_EQ, ins.pc, b);
+      } else {
+        stmt = builder.make_expr_stmt(effect, ins.pc, b);
+      }
     } else if (ins.op == OP_TRAP) {
       CExpr* trap_call = builder.make_call(hex::StringView("__builtin_trap", 14u),
                                            nullptr, 0u, CType::void_t(), ins.pc, b);
@@ -1749,131 +1813,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
     }
   }
 
-  // Stage 4b (E1): Out-of-SSA PHI parallel copy materialization at predecessor ends.
-  bool used_phi_tmp = false;
-  if (input.phi_args && input.phi_arg_count > 0u) {
-    struct PendingPhiCopy {
-      uint32_t dst;
-      uint32_t src;
-      uint64_t pc;
-      bool done;
-      bool use_tmp;
-    };
-    uint32_t* phi_emitted = hex::arena_alloc_zeroed<uint32_t>(arena, inst_count);
-    for (uint32_t pblk = 0u; pblk < input.block_count; ++pblk) {
-      if (!blk_stmts[pblk]) continue;
-      // Gather all non-trivial PHI copies outgoing from pblk.
-      uint32_t copy_cnt = 0u;
-      for (uint32_t i = 0u; i < inst_count; ++i) {
-        const IrInst& ins = input.insts[i];
-        if (ins.dead != 0u || ins.op != OP_PHI || materialized[i] == 0u || use_counts[i] == 0u ||
-            ins.slot == kSlotFlags) continue;  // NZCV copies need real CFG edges (below).
-        const uint32_t end = ins.phi_off + ins.phi_cnt;
-        if (end > input.phi_arg_count) continue;
-        for (uint32_t k = ins.phi_off; k < end; ++k) {
-          if (input.phi_args[k].pred_blk == pblk) {
-            const uint32_t sv = follow_copies(input.insts, inst_count, input.phi_args[k].val);
-            if (sv != kNoVal && sv < inst_count && sv != i) ++copy_cnt;
-          }
-        }
-      }
-      if (copy_cnt == 0u) continue;
-      PendingPhiCopy* copies = hex::arena_alloc_zeroed<PendingPhiCopy>(arena, copy_cnt);
-      if (!copies) {
-        res.arena_oom = true;
-        res.arena_bytes_used = arena.used() - arena_start;
-        return res;
-      }
-      uint32_t ci = 0u;
-      for (uint32_t i = 0u; i < inst_count; ++i) {
-        const IrInst& ins = input.insts[i];
-        if (ins.dead != 0u || ins.op != OP_PHI || materialized[i] == 0u || use_counts[i] == 0u ||
-            ins.slot == kSlotFlags) continue;  // NZCV copies need real CFG edges (below).
-        const uint32_t end = ins.phi_off + ins.phi_cnt;
-        if (end > input.phi_arg_count) continue;
-        for (uint32_t k = ins.phi_off; k < end; ++k) {
-          if (input.phi_args[k].pred_blk == pblk) {
-            const uint32_t sv = follow_copies(input.insts, inst_count, input.phi_args[k].val);
-            if (sv != kNoVal && sv < inst_count && sv != i) {
-              copies[ci++] = PendingPhiCopy{i, sv, ins.pc, false, false};
-            }
-          }
-        }
-      }
-      // Sequentialize parallel copies; break cycles (e.g. a, b = b, a) with __phi_tmp.
-      uint32_t remaining = copy_cnt;
-      while (remaining > 0u) {
-        bool progressed = false;
-        for (uint32_t j = 0u; j < copy_cnt; ++j) {
-          if (copies[j].done) continue;
-          bool dst_used_as_src = false;
-          for (uint32_t m = 0u; m < copy_cnt; ++m) {
-            if (!copies[m].done && !copies[m].use_tmp && m != j && copies[m].src == copies[j].dst) {
-              dst_used_as_src = true;
-              break;
-            }
-          }
-          if (!dst_used_as_src) {
-            CExpr* lhs = lctx.make_var_for_inst(copies[j].dst, copies[j].pc, pblk);
-            CExpr* rhs = copies[j].use_tmp
-                ? builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), copies[j].pc, pblk)
-                : lctx.build_val_expr(copies[j].src, 0u);
-            CStmt* st = builder.make_assign(lhs, rhs, CASSIGN_EQ, copies[j].pc, pblk);
-            if (st) {
-              blk_stmts[pblk][blk_stmt_written[pblk]++] = st;
-              ++res.phi_copy_count;
-              if (phi_emitted) ++phi_emitted[copies[j].dst];
-            }
-            copies[j].done = true;
-            --remaining;
-            progressed = true;
-          }
-        }
-        if (!progressed) {
-          // Cycle detected: pick first pending copy, save its dst to __phi_tmp, rewrite uses.
-          uint32_t cyc = 0u;
-          while (cyc < copy_cnt && copies[cyc].done) ++cyc;
-          if (cyc >= copy_cnt) break;
-          used_phi_tmp = true;
-          const uint32_t saved_id = copies[cyc].dst;
-          CExpr* tmp_lhs = builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), copies[cyc].pc, pblk);
-          CExpr* saved_var = lctx.make_var_for_inst(saved_id, copies[cyc].pc, pblk);
-          CStmt* save_st = builder.make_assign(tmp_lhs, saved_var, CASSIGN_EQ, copies[cyc].pc, pblk);
-          if (save_st) blk_stmts[pblk][blk_stmt_written[pblk]++] = save_st;
-          // Emit saved_id = copies[cyc].src
-          CExpr* cyc_lhs = lctx.make_var_for_inst(saved_id, copies[cyc].pc, pblk);
-          CExpr* cyc_rhs = copies[cyc].use_tmp
-              ? builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), copies[cyc].pc, pblk)
-              : lctx.build_val_expr(copies[cyc].src, 0u);
-          CStmt* cyc_st = builder.make_assign(cyc_lhs, cyc_rhs, CASSIGN_EQ, copies[cyc].pc, pblk);
-          if (cyc_st) {
-            blk_stmts[pblk][blk_stmt_written[pblk]++] = cyc_st;
-            ++res.phi_copy_count;
-            if (phi_emitted) ++phi_emitted[saved_id];
-          }
-          copies[cyc].done = true;
-          --remaining;
-          // Rewrite remaining copies that read saved_id to read __phi_tmp instead,
-          // then let the topological loop emit them only after their dst is no longer read.
-          for (uint32_t m = 0u; m < copy_cnt; ++m) {
-            if (!copies[m].done && !copies[m].use_tmp && copies[m].src == saved_id) {
-              copies[m].use_tmp = true;
-            }
-          }
-        }
-      }
-    }
-    if (phi_emitted) {
-      for (uint32_t i = 0u; i < inst_count; ++i) {
-        const IrInst& ins = input.insts[i];
-        if (ins.dead == 0u && ins.op == OP_PHI && materialized[i] != 0u && use_counts[i] > 0u &&
-            ins.slot != kSlotFlags && ins.phi_cnt > 0u && phi_emitted[i] == 0u) {
-          ++res.unassigned_phi_count;
-        }
-      }
-    }
-  }
-
+  // PHI copies belong exclusively to the edge-aware pass below. Placing
+  // them here, before the branch reads the old value, corrupts loop latches.
   const bool ret_is_void = !(input.user_ctx && input.user_ctx->has_ret_type()) &&
                            config.ret_type.kind == CTYPE_VOID && config.ret_type.ptr_depth == 0u;
   for (uint32_t b = 0u; b < input.block_count; ++b) {

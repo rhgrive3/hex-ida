@@ -10,6 +10,22 @@
       ]
     },
     {
+      "path": "cpp/tests/test_arm64_atomic_monitor_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_atomic_semantics_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_arm64_branch_emit_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -35,6 +51,38 @@
     },
     {
       "path": "cpp/tests/test_arm64_fp_atomic_emit_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_fp_conversion_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_fp_environment_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_fp_gp_width_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_fp_nzcv_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
       "needs": [
@@ -98,6 +146,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_arm64_integer_widths_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_arm64_ir_decode_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -123,6 +179,14 @@
     },
     {
       "path": "cpp/tests/test_arm64_objc_emit_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_pac_partial_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
       "needs": [

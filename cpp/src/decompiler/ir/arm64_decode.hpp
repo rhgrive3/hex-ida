@@ -91,6 +91,7 @@ enum DecKind : uint8_t {
   DEC_MSR,
   DEC_PAC,          // PACIASP / AUTIASP / PACIBSP / AUTIBSP / RETAA / RETAB / BRAA / BRAB / BLRAA / BLRAB / BRAAZ / BLRAAZ / XPACI / XPACD / XPACLRI
   DEC_TRAP,         // BRK / UDF
+  DEC_CLREX,        // CLREX {#imm}, clears the local exclusive monitor
 
   // Compatibility aliases matching arm64_ir_pipeline.cpp naming
   DK_INVALID = DEC_INVALID,
@@ -263,6 +264,11 @@ enum DecPacOp : uint8_t {
   PAC_XPACI = 12,
   PAC_XPACD = 13,
   PAC_XPACLRI = 14,
+  PAC_BRABZ = 15,
+  PAC_BLRABZ = 16,
+  PAC_DATA = 17,  // Opaque; raw word identifies the authentication operation.
+  PAC_DATA_Z = 18,
+  PAC_GA = 19,
 };
 
 enum DecTrapOp : uint8_t {

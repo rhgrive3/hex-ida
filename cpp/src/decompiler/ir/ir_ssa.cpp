@@ -27,12 +27,12 @@ static inline uint64_t fp_sign_bit_mask(uint8_t width) {
 static inline bool is_pac_terminator(const DecInsn& d) {
   if (d.kind != DEC_PAC) return false;
   return d.subop == PAC_RETAA || d.subop == PAC_RETAB ||
-         d.subop == PAC_BRAA || d.subop == PAC_BRAB || d.subop == PAC_BRAAZ;
+         d.subop == PAC_BRAA || d.subop == PAC_BRAB || d.subop == PAC_BRAAZ || d.subop == PAC_BRABZ;
 }
 
 static inline bool is_pac_call(const DecInsn& d) {
   if (d.kind != DEC_PAC) return false;
-  return d.subop == PAC_BLRAA || d.subop == PAC_BLRAB || d.subop == PAC_BLRAAZ;
+  return d.subop == PAC_BLRAA || d.subop == PAC_BLRAB || d.subop == PAC_BLRAAZ || d.subop == PAC_BLRABZ;
 }
 
 static inline bool is_block_terminator(const DecInsn& d) {
@@ -65,17 +65,20 @@ static inline const SsaSwitchHint* find_switch_hint(const SsaBuildOptions& opts,
   return nullptr;
 }
 
-static inline bool ir_op_has_side_effect(IrOp op) {
-  switch (op) {
+static inline bool ir_op_has_side_effect(const IrInst& ins) {
+  switch (ins.op) {
+    case OP_ATOMIC_LOAD:
+      return ins.imm == 0ULL;  // a pair result projection is not another access
+    case OP_EXCLUSIVE_CLEAR:
     case OP_MEM_STORE:
     case OP_CALL:
     case OP_ICALL:
     case OP_TAILCALL:
-    case OP_ATOMIC_LOAD:
     case OP_ATOMIC_STORE:
     case OP_ATOMIC_RMW:
     case OP_ATOMIC_CAS:
     case OP_SYS_INTRINSIC:
+    case OP_PAC_INTRINSIC:
     case OP_TRAP:
     case OP_SWITCH:
       return true;
@@ -400,6 +403,7 @@ static void collect_block_slot_defs(
     if ((d.flags & DEC_FLAG_SETS_FLAGS) != 0u) {
       mark_def(kSlotFlags);
     }
+    if (dec_is_clobbering_call(d)) mark_def(kSlotExclusiveMonitor);
     switch (d.kind) {
       case DEC_NOP:
       case DEC_B:
@@ -509,6 +513,7 @@ static void collect_block_slot_defs(
         break;
       case DEC_ATOMIC_LDXR:
         mark_def(kSlotMemToken);
+        if (d.subop != ATOMIC_LDAR) mark_def(kSlotExclusiveMonitor);
         mark_gp(d.rd);
         if (d.subop == ATOMIC_LDXP || d.subop == ATOMIC_LDAXP) {
           mark_gp(d.rm);
@@ -518,8 +523,13 @@ static void collect_block_slot_defs(
         mark_def(kSlotMemToken);
         if (d.subop == ATOMIC_STXR || d.subop == ATOMIC_STLXR ||
             d.subop == ATOMIC_STXP || d.subop == ATOMIC_STLXP) {
+          mark_def(kSlotExclusiveMonitor);
           mark_gp(d.ra);
         }
+        break;
+      case DEC_CLREX:
+        mark_def(kSlotMemToken);
+        mark_def(kSlotExclusiveMonitor);
         break;
       case DEC_ATOMIC_RMW:
       case DEC_ATOMIC_SWP:
@@ -559,7 +569,8 @@ static void collect_block_slot_defs(
             d.subop == PAC_PACIBSP || d.subop == PAC_AUTIBSP ||
             d.subop == PAC_XPACLRI) {
           mark_gp(30u);
-        } else if (d.subop == PAC_XPACI || d.subop == PAC_XPACD) {
+        } else if (d.subop == PAC_XPACI || d.subop == PAC_XPACD ||
+                   d.subop == PAC_DATA || d.subop == PAC_DATA_Z || d.subop == PAC_GA) {
           mark_gp(d.rd);
         } else if (is_pac_call(d)) {
           mark_gp(0u);
@@ -567,7 +578,7 @@ static void collect_block_slot_defs(
           for (uint32_t s = 0u; s < kNumArchSlots; ++s) {
             if (call_clobber_for_slot(s, opts) != SLOT_PRESERVED) mark_def(s);
           }
-        } else if (d.subop == PAC_BRAA || d.subop == PAC_BRAB || d.subop == PAC_BRAAZ) {
+        } else if (d.subop == PAC_BRAA || d.subop == PAC_BRAB || d.subop == PAC_BRAAZ || d.subop == PAC_BRABZ) {
           mark_def(kSlotMemToken);
         }
         break;
@@ -604,7 +615,8 @@ HexStatus build_arm64_ssa(
   *out = SsaFunction{};
   out->base_addr = base_addr;
   out->word_count = word_count;
-  out->num_slots = kNumArchSlots;
+  // Do not add a definition or PHI budget to functions without exclusives.
+  out->num_slots = kSlotExclusiveMonitor;
   out->call_arg_roots = opts.call_arg_roots;
   out->call_arg_roots_user = opts.call_arg_roots_user;
 
@@ -616,6 +628,12 @@ HexStatus build_arm64_ssa(
     const uint64_t pc = base_addr + static_cast<uint64_t>(i) * 4ULL;
     if (!decode_arm64_word(words[i], pc, base_addr, word_count, &out->dec[i])) {
       return HEX_ERR_UNSUPPORTED;
+    }
+    const DecInsn& d = out->dec[i];
+    if (d.kind == DEC_CLREX ||
+        (d.kind == DEC_ATOMIC_LDXR && d.subop != ATOMIC_LDAR) ||
+        (d.kind == DEC_ATOMIC_STXR && d.subop != ATOMIC_STLR)) {
+      out->num_slots = kNumArchSlots;
     }
   }
 
@@ -995,7 +1013,7 @@ HexStatus build_arm64_ssa(
             phi.width = 128u;
             phi.reg_class = REG_CLASS_VEC;
             phi.vec_subview = VEC_SUB_Q;
-          } else if (s == kSlotMemToken) {
+          } else if (s == kSlotMemToken || s == kSlotExclusiveMonitor) {
             phi.width = 64u;
             phi.reg_class = REG_CLASS_MEM;
           } else if (s == kSlotSP) {
@@ -1095,6 +1113,16 @@ HexStatus build_arm64_ssa(
       cur_val[kSlotMemToken] = id;
       out->entry_mem_token = id;
     }
+    // The incoming reservation is unknown, not cleared: it can be established
+    // before function entry. This pseudo parameter is not a C argument.
+    if (kSlotExclusiveMonitor < nslots) {
+      IrInst p = make_base_inst(OP_PARAM, 64u, 0u, base_addr);
+      p.slot = kSlotExclusiveMonitor;
+      p.reg_class = REG_CLASS_MEM;
+      const uint32_t id = add_inst(*out, p);
+      if (id == kNoVal) return HEX_ERR_OOM;
+      cur_val[kSlotExclusiveMonitor] = id;
+    }
 
     // Iterative Dominator Tree walk with undo log (O(defs) memory instead of O(nb * nslots))
     struct DomFrame {
@@ -1189,7 +1217,9 @@ HexStatus build_arm64_ssa(
         if (id == kNoVal) return false;
         if (!set_slot(slot, id)) return false;
       }
-      return true;
+      // Unknown callee effects: a call cannot preserve a proof of a reaching
+      // reservation, and may establish one. Its definition represents unknown.
+      return kSlotExclusiveMonitor >= nslots || set_slot(kSlotExclusiveMonitor, call_id);
     };
 
     auto emit_bin = [&](uint32_t blk, IrOp op, uint8_t width, uint32_t s0, uint32_t s1, uint64_t pc) -> uint32_t {
@@ -2092,6 +2122,7 @@ HexStatus build_arm64_ssa(
               const uint32_t aid = add_inst(*out, at);
               if (aid == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(kSlotMemToken, aid)) return HEX_ERR_OOM;
+              if (d.subop != ATOMIC_LDAR && !set_slot(kSlotExclusiveMonitor, aid)) return HEX_ERR_OOM;
               if (d.rd < kNumGpRegs) {
                 if (!set_slot(reg_slot_gp(d.rd), aid)) return HEX_ERR_OOM;
                 if (d.rd == 0u) any_x0_written = true;
@@ -2130,15 +2161,31 @@ HexStatus build_arm64_ssa(
               at.src1 = val0;
               at.src2 = val1;
               at.mem_token = cur_val[kSlotMemToken];
+              if (d.subop != ATOMIC_STLR) at.imm = cur_val[kSlotExclusiveMonitor];
               at.mem_bytes = d.aux;
               at.mem_flags = mem_flags_from_dec(d);
               const uint32_t aid = add_inst(*out, at);
               if (aid == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(kSlotMemToken, aid)) return HEX_ERR_OOM;
+              // Record the STX* attempt as new provenance even when Ws is
+              // discarded. This is not proof of a cleared monitor: a
+              // mismatched transfer may leave its state unknown.
+              if (d.subop != ATOMIC_STLR && !set_slot(kSlotExclusiveMonitor, aid)) return HEX_ERR_OOM;
               if (has_status) {
                 if (!set_slot(reg_slot_gp(d.ra), aid)) return HEX_ERR_OOM;
                 if (d.ra == 0u) any_x0_written = true;
               }
+              break;
+            }
+
+            case DEC_CLREX: {
+              IrInst clear = make_base_inst(OP_EXCLUSIVE_CLEAR, 64u, b, d.pc);
+              clear.reg_class = REG_CLASS_MEM;
+              clear.imm = d.imm_u;
+              clear.mem_token = cur_val[kSlotMemToken];
+              const uint32_t cid = add_inst(*out, clear);
+              if (cid == kNoVal || !set_slot(kSlotMemToken, cid) ||
+                  !set_slot(kSlotExclusiveMonitor, cid)) return HEX_ERR_OOM;
               break;
             }
 
@@ -2434,37 +2481,47 @@ HexStatus build_arm64_ssa(
                 IrInst ins = make_base_inst(OP_PAC_INTRINSIC, 64u, b, d.pc);
                 ins.reg_class = REG_CLASS_GP;
                 ins.subop = d.subop;
+                ins.imm = d.imm_u;
                 ins.src0 = cur_val[reg_slot_gp(30u)];
-                ins.src1 = cur_val[kSlotSP];
+                if (d.subop != PAC_XPACLRI) ins.src1 = cur_val[kSlotSP];
                 const uint32_t res = add_inst(*out, ins);
                 if (res == kNoVal) return HEX_ERR_OOM;
                 if (!set_slot(reg_slot_gp(30u), res)) return HEX_ERR_OOM;
-              } else if (d.subop == PAC_XPACI || d.subop == PAC_XPACD) {
-                if (d.rd < kNumGpRegs) {
-                  IrInst ins = make_base_inst(OP_PAC_INTRINSIC, 64u, b, d.pc);
-                  ins.reg_class = REG_CLASS_GP;
-                  ins.subop = d.subop;
+              } else if (d.subop == PAC_XPACI || d.subop == PAC_XPACD ||
+                         d.subop == PAC_DATA || d.subop == PAC_DATA_Z || d.subop == PAC_GA) {
+                IrInst ins = make_base_inst(OP_PAC_INTRINSIC, 64u, b, d.pc);
+                ins.reg_class = REG_CLASS_GP;
+                ins.subop = d.subop;
+                ins.imm = d.imm_u;
+                if (d.subop == PAC_GA) {
+                  ins.src0 = read_gp(b, d.rn, 64u, d.pc, false);
+                  ins.src1 = read_gp(b, d.rm, 64u, d.pc, true);
+                } else {
                   ins.src0 = read_gp(b, d.rd, 64u, d.pc, false);
-                  const uint32_t res = add_inst(*out, ins);
-                  if (res == kNoVal) return HEX_ERR_OOM;
-                  if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
-                  if (d.rd == 0u) any_x0_written = true;
+                  if (d.subop == PAC_DATA) ins.src1 = read_gp(b, d.rn, 64u, d.pc, true);
                 }
+                const uint32_t res = add_inst(*out, ins);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (d.rd < kNumGpRegs && !set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
               } else if (d.subop == PAC_RETAA || d.subop == PAC_RETAB) {
                 IrInst ins = make_base_inst(OP_PAC_INTRINSIC, 64u, b, d.pc);
                 ins.reg_class = REG_CLASS_GP;
                 ins.subop = d.subop;
+                ins.imm = d.imm_u;
                 ins.src0 = cur_val[reg_slot_gp(30u)];
                 ins.src1 = cur_val[kSlotSP];
                 const uint32_t res = add_inst(*out, ins);
                 if (res == kNoVal) return HEX_ERR_OOM;
-                if (!set_slot(reg_slot_gp(30u), res)) return HEX_ERR_OOM;
+                // An authenticated return consumes LR and SP but does not
+                // write the authenticated target back to LR.
               } else if (is_pac_call(d)) {
                 IrInst pac = make_base_inst(OP_PAC_INTRINSIC, 64u, b, d.pc);
                 pac.reg_class = REG_CLASS_GP;
                 pac.subop = d.subop;
+                pac.imm = d.imm_u;
                 pac.src0 = read_gp(b, d.rn, 64u, d.pc, false);
-                if (d.subop != PAC_BLRAAZ) {
+                if (d.subop != PAC_BLRAAZ && d.subop != PAC_BLRABZ) {
                   pac.src1 = read_gp(b, d.rm, 64u, d.pc, true);
                 }
                 const uint32_t pid = add_inst(*out, pac);
@@ -2486,8 +2543,9 @@ HexStatus build_arm64_ssa(
                 IrInst pac = make_base_inst(OP_PAC_INTRINSIC, 64u, b, d.pc);
                 pac.reg_class = REG_CLASS_GP;
                 pac.subop = d.subop;
+                pac.imm = d.imm_u;
                 pac.src0 = read_gp(b, d.rn, 64u, d.pc, false);
-                if (d.subop != PAC_BRAAZ) {
+                if (d.subop != PAC_BRAAZ && d.subop != PAC_BRABZ) {
                   pac.src1 = read_gp(b, d.rm, 64u, d.pc, true);
                 }
                 const uint32_t pid = add_inst(*out, pac);
@@ -2575,7 +2633,7 @@ HexStatus build_arm64_ssa(
           tm.val = cur_val[reg_slot_gp(0u)];
           ret_vec[b] = cur_val[reg_slot_vec(0u)];
         } else if (last.kind == DEC_B_TAIL ||
-                   (last.kind == DEC_PAC && (last.subop == PAC_BRAA || last.subop == PAC_BRAB || last.subop == PAC_BRAAZ))) {
+                   (last.kind == DEC_PAC && (last.subop == PAC_BRAA || last.subop == PAC_BRAB || last.subop == PAC_BRAAZ || last.subop == PAC_BRABZ))) {
           tm.op = TERM_TAILCALL;
           tm.val = last_term_inst;
         } else if (last.kind == DEC_BR) {
@@ -2766,6 +2824,10 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       if (ins.mem_token != kNoVal) {
         const uint32_t r = resolve(ins.mem_token);
         if (r != ins.mem_token) { ins.mem_token = r; changed = true; }
+      }
+      if (ins.op == OP_ATOMIC_STORE && ins.subop != ATOMIC_STLR) {
+        const uint32_t r = resolve(static_cast<uint32_t>(ins.imm));
+        if (r != ins.imm) { ins.imm = r; changed = true; }
       }
       if (ins.op == OP_PHI) {
         for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
@@ -3067,7 +3129,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       const IrInst& ins = fn.insts[i];
       if (ins.dead) continue;
       if (!fn.cfg.reachable_mask[ins.block]) continue;
-      if (ir_op_has_side_effect(ins.op)) {
+      if (ir_op_has_side_effect(ins)) {
         mark_live(i);
       }
     }
@@ -3097,6 +3159,9 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       mark_live(ins.src1);
       mark_live(ins.src2);
       mark_live(ins.mem_token);
+      if (ins.op == OP_ATOMIC_STORE && ins.subop != ATOMIC_STLR) {
+        mark_live(static_cast<uint32_t>(ins.imm));
+      }
       if (ins.op == OP_PHI) {
         for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
           mark_live(fn.phi_args[ins.phi_off + k].val);
@@ -3140,6 +3205,9 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     add_use(ins.src1);
     add_use(ins.src2);
     add_use(ins.mem_token);
+    if (ins.op == OP_ATOMIC_STORE && ins.subop != ATOMIC_STLR) {
+      add_use(static_cast<uint32_t>(ins.imm));
+    }
     if (ins.op == OP_PHI) {
       for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
         add_use(fn.phi_args[ins.phi_off + k].val);

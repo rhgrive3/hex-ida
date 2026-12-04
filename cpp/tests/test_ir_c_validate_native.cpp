@@ -200,7 +200,7 @@ static void test_e1_phi_diamond_and_cyclic_swap() {
     assert(validate_ir_v2_c_output(res).ok);
   }
 
-  // 3c: 3-cycle PHI permutation (a <- b, b <- c, c <- a) must emit b = c BEFORE c = __phi_tmp
+  // 3c: 3-cycle PHI permutation (a <- b, b <- c, c <- a) must save every incoming value before writing any destination
   {
     hex::Arena arena;
     arena.init_fixed(g_val_arena, sizeof(g_val_arena));
@@ -247,31 +247,28 @@ static void test_e1_phi_diamond_and_cyclic_swap() {
 
     const IrCBackendResult res = run_ir_c_backend(arena, in);
     assert(res.ok);
-    assert(res.phi_copy_count >= 6u);
+    assert(res.phi_copy_count == 6u);
+    assert(res.phi_temp_count == 3u);
     assert(res.unassigned_phi_count == 0u);
     assert(contains(res.printed, "__phi_tmp"));
     assert(validate_ir_v2_c_output(res).ok);
 
-    // Verify ordering: __phi_tmp = v... precedes `= __phi_tmp`, and `v... = v...;` for b <- c
-    // precedes `= __phi_tmp` (i.e. c is not overwritten before b reads c).
+    // All three typed temporary assignments precede the first copy back.
     const char* txt = res.printed.text;
     assert(txt != nullptr);
-    const char* save_ptr = std::strstr(txt, "__phi_tmp = ");
-    const char* read_ptr = std::strstr(txt, "= __phi_tmp;");
-    assert(save_ptr != nullptr);
-    assert(read_ptr != nullptr);
-    assert(save_ptr < read_ptr);
-    // Between save_ptr and read_ptr there must be at least 3 semicolons:
-    // __phi_tmp = a; a = b; b = c; (before c = __phi_tmp;)
-    size_t semis = 0;
-    for (const char* q = save_ptr; q < read_ptr; ++q) {
-      if (*q == ';') ++semis;
-    }
-    assert(semis >= 3u);
+    const char* save1 = std::strstr(txt, "__phi_tmp1 = ");
+    const char* save2 = std::strstr(txt, "__phi_tmp2 = ");
+    const char* save3 = std::strstr(txt, "__phi_tmp3 = ");
+    const char* read1 = std::strstr(txt, "= __phi_tmp1;");
+    const char* read2 = std::strstr(txt, "= __phi_tmp2;");
+    const char* read3 = std::strstr(txt, "= __phi_tmp3;");
+    assert(save1 && save2 && save3 && read1 && read2 && read3);
+    assert(save1 < save2 && save2 < save3);
+    assert(save3 < read1 && save3 < read2 && save3 < read3);
   }
 }
 
-// 4. E3: Explicit handling for ROR, CLZ, RBIT, REV, EXTR, BFM, FP_ABS, FP_SQRT, NEON/SYS/PAC
+// 4. E3: Explicit lowering; opaque PAC remains diagnostic-only.
 static void test_e3_explicit_ops_zero_unhandled() {
   const IrOp ops[] = {
       OP_ROR, OP_CLZ, OP_RBIT, OP_REV, OP_EXTR, OP_BFM,
@@ -309,8 +306,14 @@ static void test_e3_explicit_ops_zero_unhandled() {
 
     const IrCBackendResult res = run_ir_c_backend(arena, in);
     assert(res.ok);
-    assert(res.unhandled_op_count == 0u);
-    assert(validate_ir_v2_c_output(res).ok);
+    if (op == OP_PAC_INTRINSIC) {
+      assert(res.unhandled_op_count == 1u);
+      assert(contains(res.printed, "__hex_pac_op"));
+      assert(!validate_ir_v2_c_output(res).ok);
+    } else {
+      assert(res.unhandled_op_count == 0u);
+      assert(validate_ir_v2_c_output(res).ok);
+    }
   }
 }
 

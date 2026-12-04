@@ -48,7 +48,8 @@ enum VecArrangement : uint8_t {
 //   [32]      flags (NZCV)
 //   [33..64]  v0..v31 (128-bit SIMD/FP bank)
 //   [65]      memory token
-//   [66..]    promoted stack slots
+//   [66]      exclusive monitor provenance (only when decoded)
+//   [67..]    promoted stack slots
 static constexpr uint32_t kNumGpRegs = 31u;
 static constexpr uint32_t kNumVecRegs = 32u;
 static constexpr uint32_t kSlotX0 = 0u;
@@ -58,7 +59,8 @@ static constexpr uint32_t kSlotFlags = 32u;
 static constexpr uint32_t kSlotV0 = 33u;
 static constexpr uint32_t kSlotV31 = 64u;
 static constexpr uint32_t kSlotMemToken = 65u;
-static constexpr uint32_t kNumArchSlots = 66u;
+static constexpr uint32_t kSlotExclusiveMonitor = 66u;
+static constexpr uint32_t kNumArchSlots = 67u;
 static constexpr uint32_t kSlotStackBase = kNumArchSlots;
 
 static inline constexpr uint32_t reg_slot_gp(uint8_t idx) {
@@ -268,6 +270,9 @@ enum IrOp : uint8_t {
   //   subop    = CallClobberKind
   //   pc       = call pc
   OP_CALL_CLOBBER,
+
+  // Clear the local exclusive monitor (CLREX, imm = CRm hint).
+  OP_EXCLUSIVE_CLEAR,
 };
 
 // IrInst::subop for OP_CALL_CLOBBER.
@@ -314,6 +319,9 @@ struct IrInst {
   uint32_t src1;
   uint32_t src2;
   uint32_t mem_token;       // input memory SSA token (kNoVal if non-memory)
+  // For ARM64 STXR/STLXR/STXP/STLXP this is the reaching SSA monitor
+  // definition (not a known-success value). For LD(A)XP lane 1 it is the
+  // byte offset; src1 identifies the transaction that produced both lanes.
   uint64_t imm;
   uint64_t pc;
   uint32_t phi_off;         // offset into phi_args[] (or call/switch extra args)
@@ -359,6 +367,7 @@ static inline constexpr bool ir_op_has_mem_token(IrOp op) {
     case OP_ATOMIC_STORE:
     case OP_ATOMIC_RMW:
     case OP_ATOMIC_CAS:
+    case OP_EXCLUSIVE_CLEAR:
     case OP_CALL:
     case OP_ICALL:
     case OP_TAILCALL:

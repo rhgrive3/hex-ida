@@ -9,6 +9,23 @@ namespace {
 static constexpr uint32_t kMaxIrV2Words = 8192u;
 static constexpr uint32_t kMaxAstWalkDepth = 128u;
 
+// A64 MRS/MSR system register selector, bits [20:5]. FPCR is S3_3_C4_C4_0;
+// FPSR is S3_3_C4_C4_1. Match only these registers, not generic system ops.
+static constexpr uint64_t kSysRegFpcr = 0xda20u;
+static constexpr uint64_t kSysRegFpsr = 0xda21u;
+
+static bool accesses_fp_environment(const SsaFunction& fn) {
+  for (uint32_t i = 0u; i < fn.word_count; ++i) {
+    const DecInsn& ins = fn.dec[i];
+    if ((ins.kind == DEC_MRS || ins.kind == DEC_MSR) &&
+        (ins.imm_u == kSysRegFpcr || ins.imm_u == kSysRegFpsr)) {
+      const uint32_t block = fn.insn_to_blk[i];
+      if (block < fn.num_blocks && fn.cfg.reachable_mask[block]) return true;
+    }
+  }
+  return false;
+}
+
 struct CallArgRootCtx {
   hex::abi::Arm64AbiVariant abi_variant;
   const SsaCallProtoLookup* protos;
@@ -182,6 +199,20 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     out->status = ssa_st;
     out->failed_stage = (ssa_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_SSA;
     return ssa_st;
+  }
+
+  // Scalar C lowering assumes the default ARM FP environment (round to
+  // nearest/even, no flush-to-zero, default-NaN mode off and traps disabled).
+  // It does not carry FPCR as an SSA input or model cumulative FPSR effects.
+  // Reject an explicit reachable access rather than publish a disconnected
+  // __hex_sys_op next to FP expressions or equate the host fenv to ARM FPSR.
+  if (accesses_fp_environment(fn)) {
+    out->status = HEX_ERR_UNSUPPORTED;
+    out->failed_stage = IRV2_VALIDATE;
+    out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+    out->validate.ok = false;
+    out->validate.unhandled_op_count = 1u;
+    return out->status;
   }
 
   if (!consume_stage_budget(in.budget, fn.num_call_snaps > 0u ? fn.num_call_snaps : 1u, out)) {
