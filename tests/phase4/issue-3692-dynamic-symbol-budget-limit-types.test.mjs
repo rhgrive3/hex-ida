@@ -35,11 +35,10 @@ for (const value of invalidValues) {
   const limits = Object.fromEntries(fields.map((field) => [field, value]));
   const budget = createDynamicSymbolBudget({ limits: { ...limits, now: () => 0 } });
   for (const field of fields) {
-    const expected = field === 'maxWallMs' && value === 0 ? 0 : DEFAULT_DYNAMIC_SYMBOL_LIMITS[field];
     assert.equal(
       budget.limits[field],
-      expected,
-      `${field} should ${expected === 0 ? 'accept 0' : `reject ${Object.prototype.toString.call(value)}`}`,
+      DEFAULT_DYNAMIC_SYMBOL_LIMITS[field],
+      `${field} should reject ${Object.prototype.toString.call(value)}`,
     );
   }
 }
