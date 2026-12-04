@@ -397,6 +397,7 @@ test('InvestigationService.investigate() disposes pinpoint analyzer and terminat
     constructor() {
       super();
       spawned++;
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: { type: 'pinpoint-ready' } })));
     }
     postMessage(msg) {
       queueMicrotask(() => {
