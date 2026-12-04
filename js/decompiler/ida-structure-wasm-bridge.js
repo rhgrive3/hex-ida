@@ -1,8 +1,8 @@
 // Phase 6: WASM bridge for `ida-structure.js` hot kernels.
 // INV-005 compliant: ZERO imports from `js/targets/architecture/`.
 
-import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
-import { getEngineMode, recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
+import { getWasmExports as sharedGetWasmExports } from './ida-stages-wasm-bridge.js';
+import { recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
 
 export const HEX_STRUCT_NEG_FORCE_FLOAT   = 1 << 0;
 export const HEX_STRUCT_NEG_HAS_CUSTOM_CB = 1 << 1;
@@ -22,23 +22,7 @@ const CMP_OP_STR = [null, '==', '!=', '<', '<=', '>', '>='];
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-function getWasmExports(opts = null, exportName = 'hex_struct_negate_cond') {
-  const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
-  if (forced === 'js' || (forced !== 'wasm' && getEngineMode() === 'js')) {
-    recordFallback('ida_structure:wasm_disabled');
-    return null;
-  }
-  if (!isWasmBulkMemorySupported()) {
-    recordFallback('ida_structure:wasm_unavailable');
-    return null;
-  }
-  const ex = getHexEngineExports(opts);
-  if (!ex || typeof ex[exportName] !== 'function' || !ex.memory) {
-    recordFallback('ida_structure:wasm_unavailable');
-    return null;
-  }
-  return ex;
-}
+const getWasmExports = (opts = null, exportName = 'hex_struct_negate_cond') => sharedGetWasmExports('ida_structure', exportName, opts);
 
 export function findTopComparisonWasm(expr, opts = null) {
   const ex = getWasmExports(opts, 'hex_struct_find_top_cmp');

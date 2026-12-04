@@ -14,7 +14,7 @@ export const HEX_WEBS_NODE_IS_FOR  = 1 << 1;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-function getWasmExports(domain, exportName, opts = null) {
+export function getWasmExports(domain, exportName, opts = null, requireScratch = false) {
   const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
   if (forced === 'js' || (forced !== 'wasm' && getEngineMode() === 'js')) {
     recordFallback(`${domain}:wasm_disabled`);
@@ -25,7 +25,9 @@ function getWasmExports(domain, exportName, opts = null) {
     return null;
   }
   const ex = getHexEngineExports(opts);
-  if (!ex || typeof ex[exportName] !== 'function' || !ex.memory) {
+  if (!ex || typeof ex[exportName] !== 'function' || !ex.memory
+      || (requireScratch && (typeof ex.hex_engine_scratch_alloc !== 'function'
+        || typeof ex.hex_engine_scratch_reset !== 'function'))) {
     recordFallback(`${domain}:wasm_unavailable`);
     return null;
   }

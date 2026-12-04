@@ -1,8 +1,8 @@
 // Phase 11: 1-shot WASM bridge for full `ida-webs.js` (`splitWebs`).
 // INV-005 compliant: ZERO imports from `js/targets/architecture/`.
 
-import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
-import { getEngineMode, recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
+import { getWasmExports as sharedGetWasmExports } from './ida-stages-wasm-bridge.js';
+import { recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
 
 const HEX_WEBS_IN_BLANK   = 1 << 0;
 const HEX_WEBS_IN_REMOVED = 1 << 1;
@@ -23,25 +23,7 @@ const SCRATCH_BUDGET = 1_300_000;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-function getWasmExports(opts = null) {
-  const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
-  if (forced === 'js' || (forced !== 'wasm' && getEngineMode() === 'js')) {
-    recordFallback('ida_webs_full:wasm_disabled');
-    return null;
-  }
-  if (!isWasmBulkMemorySupported()) {
-    recordFallback('ida_webs_full:wasm_unavailable');
-    return null;
-  }
-  const ex = getHexEngineExports(opts);
-  if (!ex || typeof ex.hex_webs_split !== 'function' || !ex.memory ||
-      typeof ex.hex_engine_scratch_alloc !== 'function' ||
-      typeof ex.hex_engine_scratch_reset !== 'function') {
-    recordFallback('ida_webs_full:wasm_unavailable');
-    return null;
-  }
-  return ex;
-}
+const getWasmExports = (opts = null) => sharedGetWasmExports('ida_webs_full', 'hex_webs_split', opts, true);
 
 function encodeNulList(items) {
   if (!items || items.length === 0) return new Uint8Array(0);

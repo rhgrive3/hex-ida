@@ -486,22 +486,21 @@ function transparentTargetIndex(info, from, target) {
 const LOCAL_DECL_NAME_RE = /^(?:(?:const|volatile|register|static)\s+)*(?:(?:unsigned|signed|struct|union|enum)\s+)*(?:int(?:8|16|32|64)_t|uint(?:8|16|32|64)_t|intptr_t|uintptr_t|size_t|ssize_t|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char|short|int|long|float|double|bool|_Bool|void|[A-Za-z_]\w*_t)\s+(?:\*\s*)*([A-Za-z_]\w*)\s*(?:=|;|\[)/;
 function regionHasEscapingDecl(info, start, end) {
   let depth = 0;
-  const declNames = [];
+  const declNames = new Set();
   for (let i = start; i < end; i += 1) {
     const seq = info.braceCache[i];
-    if (depth === 0) {
-      const m = LOCAL_DECL_NAME_RE.exec(info.trim[i] || '');
-      if (m) declNames.push(m[1]);
+    if (depth === 0 && !info.blank[i] && !info.comment[i] && info.labelLower[i] == null) {
+      const trimmed = info.trim[i] || '';
+      const name = declaredIdentifierOnLine(info.lines[i], trimmed) || LOCAL_DECL_NAME_RE.exec(trimmed)?.[1];
+      if (name) declNames.add(name);
     }
     if (seq) for (let s = 0; s < seq.length; s += 1) depth += seq[s];
   }
-  if (!declNames.length) return false;
-  const tailCount = info.trim.length;
-  for (const name of declNames) {
-    const re = new RegExp(`\\b${name}\\b`);
-    for (let i = end; i < tailCount; i += 1) {
-      if (re.test(info.trim[i] || '')) return true;
-    }
+  if (!declNames.size) return false;
+  const escapedRe = new RegExp(`\\b(?:${[...declNames].join('|')})\\b`);
+  for (let i = end; i < info.count; i += 1) {
+    if (info.blank[i] || info.comment[i]) continue;
+    if (escapedRe.test(info.trim[i] || '')) return true;
   }
   return false;
 }
@@ -514,7 +513,6 @@ function guardRegionIndex(info, from, target) {
   const base = info.indent[from];
   let depth = 0;
   let statements = 0;
-  let declared = null;
   for (let index = from + 1; index < end; index += 1) {
     info.steps += 1;
     if (info.blank[index]) continue;
@@ -523,13 +521,6 @@ function guardRegionIndex(info, from, target) {
     if (info.comment[index]) continue;
     if (info.caseLine[index]) return null;
     if (!info.labelKind[index] && info.indent[index] < base) return null;
-    if (depth === 0) {
-      const declName = declaredIdentifierOnLine(info.lines[index], info.trim[index]);
-      if (declName) {
-        if (!declared) declared = new Set();
-        declared.add(declName);
-      }
-    }
     const seq = info.braceCache[index];
     if (seq) {
       for (let s = 0; s < seq.length; s += 1) {
@@ -540,13 +531,6 @@ function guardRegionIndex(info, from, target) {
     statements += 1;
   }
   if (depth !== 0 || statements <= 0) return null;
-  if (declared && declared.size > 0) {
-    const escapedRe = new RegExp(`\\b(?:${[...declared].join('|')})\\b`);
-    for (let after = end + 1; after < info.count; after += 1) {
-      if (info.blank[after] || info.comment[after]) continue;
-      if (escapedRe.test(info.trim[after])) return null;
-    }
-  }
   // The generated `}` closes right after the region, so a region whose tail
   // is a label would leave `L: }` — a label that introduces no statement.
   // Such a region is not wrappable; the jump stays explicit.
@@ -939,7 +923,6 @@ function loopWrapCandidate(info, labelIndex) {
   shift = body === base ? 1 : 0;
   if (jumpIndex - labelIndex - 1 > MAX_REGION_WALK) return null;
   let depth = 0;
-  let declared = null;
   for (let index = labelIndex + 1; index < jumpIndex; index += 1) {
     info.steps += 1;
     if (info.blank[index]) continue;
@@ -948,13 +931,6 @@ function loopWrapCandidate(info, labelIndex) {
     if (info.caseLine[index]) return null;
     if (!info.labelKind[index] && info.indent[index] < body) return null;
     if (info.keywordLine[index]) return null;
-    if (depth === 0) {
-      const declName = declaredIdentifierOnLine(info.lines[index], info.trim[index]);
-      if (declName) {
-        if (!declared) declared = new Set();
-        declared.add(declName);
-      }
-    }
     const seq = info.braceCache[index];
     if (seq) {
       for (let s = 0; s < seq.length; s += 1) {
@@ -964,13 +940,6 @@ function loopWrapCandidate(info, labelIndex) {
     }
   }
   if (depth !== 0) return null;
-  if (declared && declared.size > 0) {
-    const escapedRe = new RegExp(`\\b(?:${[...declared].join('|')})\\b`);
-    for (let after = jumpIndex + 1; after < info.count; after += 1) {
-      if (info.blank[after] || info.comment[after]) continue;
-      if (escapedRe.test(info.trim[after])) return null;
-    }
-  }
   if (regionHasEscapingDecl(info, labelIndex + 1, jumpIndex)) return null;
   const last = info.prevSig[jumpIndex - 1];
   if (last >= labelIndex + 1 && info.labelLower[last] != null) return null;

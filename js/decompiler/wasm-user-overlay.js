@@ -34,7 +34,6 @@ const C_KEYWORDS = new Set([
   'false', 'NULL', 'nil', 'nullptr', 'class', 'namespace', 'template',
 ]);
 
-const SIG_LINE_RE = /^(\s*)(.+?(?:\s+|\s*\*+\s*))([-+]\[[^\]]+\]|[A-Za-z_$~][A-Za-z0-9_$:<>~-]*)\s*\(([^)]*)\)\s*(\{?\s*(?:\/\/.*|\/\*.*\*\/)?)$/;
 const SIG_HEAD_RE = /^(\s*)(.+?(?:\s+|\s*\*+\s*))([-+]\[[^\]]+\]|[A-Za-z_$~][A-Za-z0-9_$:<>~-]*)\s*\(/;
 const SIG_TAIL_RE = /^\s*(\{?\s*(?:\/\/.*|\/\*.*\*\/)?)$/;
 
@@ -420,7 +419,7 @@ function lookupType(index, funcAddrBig, rawFuncAddr, slot) {
 
 /* ── String / Comment / Hex-Literal Safe Scanner ────────────────────────── */
 
-function scanLineCodeState(str, initialInBlockComment = false) {
+export function scanLineCodeState(str, initialInBlockComment = false, preserveQuotes = false) {
   const mask = new Uint8Array(str.length);
   let codeOnly = '';
   let inBlockComment = initialInBlockComment;
@@ -438,9 +437,9 @@ function scanLineCodeState(str, initialInBlockComment = false) {
       continue;
     }
     if (inQuote) {
-      codeOnly += ' ';
+      codeOnly += preserveQuotes ? ch : ' ';
       if (ch === '\\' && i + 1 < str.length) {
-        codeOnly += ' ';
+        codeOnly += preserveQuotes ? str[i + 1] : ' ';
         i += 1;
       } else if (ch === inQuote) {
         inQuote = null;
@@ -449,7 +448,7 @@ function scanLineCodeState(str, initialInBlockComment = false) {
     }
     if (ch === '"' || ch === "'") {
       inQuote = ch;
-      codeOnly += ' ';
+      codeOnly += preserveQuotes ? ch : ' ';
       continue;
     }
     if (ch === '/' && str[i + 1] === '/') {
@@ -948,7 +947,7 @@ function collectOriginalNonBytePtrVars(rawLines, sigIdx, varRenameMap) {
     if (renamed) out.add(renamed);
   };
   if (sigIdx >= 0 && rawLines[sigIdx]) {
-    const sm = SIG_LINE_RE.exec(rawLines[sigIdx]);
+    const sm = matchSignatureLine(rawLines[sigIdx]);
     if (sm && sm[4]) {
       for (const param of splitTopLevelCommas(sm[4])) {
         const parsed = parseParamEntry(param);
@@ -1402,7 +1401,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   if (cxxInfo.active) {
     const sigParamNames = new Set();
     if (sigIdx >= 0) {
-      const m = SIG_LINE_RE.exec(rawLines[sigIdx]);
+      const m = matchSignatureLine(rawLines[sigIdx]);
       if (m && m[4]) {
         for (const p of splitTopLevelCommas(m[4])) {
           const parsed = parseParamEntry(p);

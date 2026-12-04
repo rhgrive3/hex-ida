@@ -3,7 +3,7 @@
  * INV-005 compliant: ZERO imports from js/targets/architecture/.
  */
 
-import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
+import { getWasmExports as sharedGetWasmExports } from './ida-stages-wasm-bridge.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
 export const HEX_IDA_EXPR_IS_TYPE_NAME        = 1 << 0;
@@ -22,23 +22,7 @@ export const HEX_IDA_SUBST_SKIP_MEMBER = 1 << 0;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-function getWasmExports(opts = null, exportName = 'hex_ida_classify_expr') {
-  const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
-  if (forced === 'js' || (forced !== 'wasm' && getEngineMode() === 'js')) {
-    recordFallback('ida_passes:wasm_disabled');
-    return null;
-  }
-  if (!isWasmBulkMemorySupported()) {
-    recordFallback('ida_passes:wasm_unavailable');
-    return null;
-  }
-  const ex = getHexEngineExports(opts);
-  if (!ex || typeof ex[exportName] !== 'function' || !ex.memory) {
-    recordFallback('ida_passes:wasm_unavailable');
-    return null;
-  }
-  return ex;
-}
+const getWasmExports = (opts = null, exportName = 'hex_ida_classify_expr') => sharedGetWasmExports('ida_passes', exportName, opts);
 
 export function magicDivisorWasm(M, S, kind, opts = null) {
   const ex = getWasmExports(opts, 'hex_ida_magic_divisor');
