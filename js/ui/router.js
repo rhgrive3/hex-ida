@@ -115,7 +115,7 @@ const MAX_STACK_ENTRIES = 40;
 export class ProductRouter {
   constructor(routes, { defaultPath = '/investigate', onRoute, onState, onError } = {}) {
     this.routes = routes; this.defaultPath = normalize(defaultPath); this.onRoute = onRoute || (() => null); this.onState = onState || (() => {}); this.onError = onError || (() => {});
-    this.current = null; this.view = null; this.serial = 0; this.started = false; this.renderGeneration = 0; this.depth = 0; this.maxDepth = 0;
+    this.current = null; this.view = null; this.serial = 0; this.started = false; this._stopped = false; this.renderGeneration = 0; this.depth = 0; this.maxDepth = 0;
     this.routeController = null;
     this._stack = new Map();
     this._pendingPath = null;
@@ -223,6 +223,7 @@ export class ProductRouter {
   start() {
     if (this.started) return;
     this.started = true;
+    this._stopped = false;
     window.addEventListener('popstate', this.onPop);
     window.addEventListener('hashchange', this.onHash);
     const path = this.locationPath();
@@ -239,7 +240,7 @@ export class ProductRouter {
     window.removeEventListener('popstate', this.onPop); window.removeEventListener('hashchange', this.onHash);
     this.routeController?.abort('router-stopped');
     this.routeController = null;
-    this.disposeView(); this.started = false; this.renderGeneration++;
+    this.disposeView(); this.started = false; this._stopped = true; this.renderGeneration++;
   }
 
   capture() {
@@ -251,7 +252,7 @@ export class ProductRouter {
   }
 
   navigate(rawPath, { replace = false, forcePush = false } = {}) {
-    if (!this.started) return false;
+    if (this._stopped) return false;
     this._lastPopPath = null;
     this._lastPopKey = null;
     const requestedPath = normalize(rawPath);
