@@ -15,6 +15,27 @@ const ACTIONS_GROUP_LANE = 'dependabot/github_actions/github-actions-436ea2ae3a'
 // candidate. Phase 8 validates only its own subset; every foreign path is
 // enumerated so this route cannot become a general ownership exemption.
 export const CROSS_LANE_ROUTES = Object.freeze({
+  'fix/audit-rescue-js-decompiler': Object.freeze([
+    '.circleci/config.yml',
+    '.github/workflows/phase8-ownership.yml',
+    'js/cfg.js',
+    'js/controlflow.js',
+    'js/dataflow-ir-compare.js',
+    'js/dataflow-legacy.js',
+    'js/dataflow-semantic.js',
+    'js/decompile-base.js',
+    'js/decompile-legacy.js',
+    'js/decompile.js',
+    'js/expr.js',
+    'js/ir-base.js',
+    'js/ir-core.js',
+    'js/ir-public-base.js',
+    'js/symbolic/solver/tiered-worker-backend.js',
+    'js/symbolic/solver/tiered-worker-entry.js',
+    'js/symbolic/solver/worker-backend.js',
+    'js/symbolic/solver/worker-entry.js',
+    'tools/validation/phase8/cross-lane-inventory.mjs',
+  ]),
   // Actual reviewed integration inventory, including the native SSA repair.
   // Only Phase 8-owned paths reach its canonical validator.
   "integration/jev-realgame-final": Object.freeze([
