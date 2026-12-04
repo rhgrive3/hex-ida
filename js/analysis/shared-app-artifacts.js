@@ -413,7 +413,7 @@ function createStringEntry(app, key, initialOptions = {}) {
       __hexEpoch: { value: epoch, enumerable: false, configurable: true },
       __hexArtifact: { value: artifact, enumerable: false, configurable: true },
     });
-    entry.retryableIncomplete = res.backendIncomplete === true && !res.backendMalformed && res.truncationReason === 'backend-partial';
+    entry.retryableIncomplete = res.backendIncomplete === true && (res.truncationReason === 'backend-partial' || res.truncationReason === 'backend-malformed');
     app.stringIndex = rows;
     entry.result = rows;
     return rows;
