@@ -1606,6 +1606,25 @@ void test_round2_semantics_and_output_hygiene() {
     CHECK(hex_x86_64_decomp_get_text_ptr() == nullptr);
     CHECK(hex_x86_64_decomp_get_linemap_count() == 0u);
   }
+  // A large function keeps one line-map entry per emitted instruction (none dropped).
+  {
+    std::vector<uint8_t> many;
+    for (int k = 0; k < 4000; ++k) {
+      many.push_back(0x48);
+      many.push_back(0x83);
+      many.push_back(0xc0);
+      many.push_back(static_cast<uint8_t>(1 + (k % 100)));  // add rax, imm8
+    }
+    many.push_back(0xc3);
+    CHECK(hex_engine_decompile_x86_64(many.data(), static_cast<uint32_t>(many.size()), 0x401000ULL, "many", 4u,
+                                      HEX_X86_ABI_SYSV_AMD64, 0u) == HEX_OK);
+    const HexLineMapEntry* lm = hex_x86_64_decomp_get_linemap_ptr();
+    const uint32_t cnt = hex_x86_64_decomp_get_linemap_count();
+    CHECK(lm != nullptr && cnt >= 4000u);
+    if (lm != nullptr && cnt >= 4000u) {
+      CHECK(lm[cnt - 1u].addr >= 0x401000ULL + 4ULL * 3999ULL);
+    }
+  }
   std::printf("  [PASS] round 2: #DE traps, POPCNT, REP MOVS/STOS, IMUL16, prefixes, stale output, truncation\n");
 }
 

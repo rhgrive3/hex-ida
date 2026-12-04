@@ -182,3 +182,13 @@ The result would be a new contract, not the route's output. Not allowed under th
 4. Linemap silently drops entries above 4096 (`x86_64_decomp.cpp:1506`).
 5. Default name case differs: JS lowercase (`semantic-function.js:630`), C++ uppercase (`x86_64_decomp.cpp:912-941`). Matters only if ever served.
 6. Each unnamed x86 call records `x86_64_decompile:wasm_status_4` fallback telemetry (`js/core/hex-engine-bridge.js:6759-6761`). Harmless.
+
+## 8. Status of the findings (follow-up on this branch)
+
+1. `wave12` call-count asserts: checked by running the test; it passes (3/3). The counter records the WASM call even when the export fails closed. No change needed.
+2. `e2e-decompile-differential` x86 check: fixed. It now reads `decompiler.pseudocode`, requires a non-empty string and validates it. The x86 part passes. The same file has two failures that also fail on the base commit (ARM64 WASM decompile count 37/40, `reg_fmov_imm` telemetry); they are outside x86-64 scope.
+3. Truncated text with `HEX_OK`: fixed. The general emitter returns `HEX_ERR_RESOURCE_LIMIT` with no text or line map (native test `round 2 ... truncation`).
+4. Line map drop above 4096 entries: fixed. The cap is 8192 (above the 4096-instruction limit), and an overflow now fails closed with `HEX_ERR_RESOURCE_LIMIT` instead of dropping entries.
+5. and 6.: unchanged (matter only if C++ text is ever served on the semantic route).
+
+Decision for this round: no switch to option B. The semantic export stays fail-closed (option A); the JS route stays the only semantic owner.

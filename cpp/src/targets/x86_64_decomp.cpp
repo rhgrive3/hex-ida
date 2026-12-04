@@ -1402,7 +1402,7 @@ HexStatus try_emit_x86_64_strict(
 constexpr uint32_t kMaxGeneralX86Bytes = 32768u;
 constexpr uint32_t kMaxGeneralX86Insns = 4096u;
 constexpr uint32_t kMaxGeneralTextCap = 512u * 1024u;
-constexpr uint32_t kMaxGeneralLineMapCap = 4096u;
+constexpr uint32_t kMaxGeneralLineMapCap = 8192u;  // >= one entry per instruction, with margin
 constexpr uint32_t kMaxGeneralCallees = 512u;
 constexpr uint32_t kMaxGeneralGlobals = 512u;
 
@@ -1420,6 +1420,7 @@ struct GenTextBuf {
   HexLineMapEntry* lm;
   uint32_t lm_cap;
   uint32_t lm_count;
+  bool lm_overflow = false;  // a line-map entry did not fit (never drop one silently)
 
   void put_char(char c) {
     if (overflow) return;
@@ -1503,9 +1504,13 @@ struct GenTextBuf {
   }
 
   void record_line(uint64_t addr) {
-    if (!lm || lm_count >= lm_cap) return;
+    if (!lm) return;
     if (lm_count > 0u && lm[lm_count - 1u].line_no == line_no &&
         lm[lm_count - 1u].addr == addr) {
+      return;
+    }
+    if (lm_count >= lm_cap) {
+      lm_overflow = true;
       return;
     }
     lm[lm_count].line_no = line_no;
@@ -5346,6 +5351,11 @@ HexStatus try_emit_x86_64_general(
   if (tb.overflow || tb.len == 0u) {
     clear_x86_last_output();
     return HEX_ERR_OOM;
+  }
+  if (tb.lm_overflow) {
+    // An incomplete line map would point the UI at wrong or missing addresses: fail closed.
+    clear_x86_last_output();
+    return HEX_ERR_RESOURCE_LIMIT;
   }
 
   // Post-body dead local declaration pruning: omit unused zero-init / stack / cmp locals
