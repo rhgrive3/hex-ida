@@ -54,11 +54,27 @@ test('cancellation before the first pass publishes nothing', () => {
   assert.ok(ledger.diagnostics.length > 0, 'a withheld ledger must say why');
 });
 
+test('an already cancelled vertical does not read or seed new source facts', () => {
+  let reads = 0;
+  const { ledger, analysis } = runPhase8Vertical({
+    ...CONTEXT,
+    get ir() { reads += 1; return CONTEXT.ir; },
+  }, { shouldAbort: () => true });
+  assert.equal(reads, 0);
+  assert.equal(ledger.published, false);
+  assert.equal(ledger.status, 'cancelled');
+  assert.equal(ledger.sourceCompleteness, 'unknown');
+  assert.deepEqual([...analysis.available()], []);
+  assert.deepEqual(ledger.analysisVersions.before, analysis.snapshot());
+});
+
 test('cancellation observed after a pass still withholds the whole ledger', () => {
   // The predicate returns false on the pre-flight check and true afterwards,
   // which is exactly the case where a partial optimizer set could be published.
   let calls = 0;
-  const { ledger } = runPhase8Vertical(CONTEXT, { shouldAbort: () => (calls += 1) > 1 });
+  const { ledger } = runPhase8Vertical({
+    ...CONTEXT, analysis: seedAnalysisState(CONTEXT.ir),
+  }, { shouldAbort: () => (calls += 1) > 1 });
   assert.equal(ledger.published, false);
   assert.equal(ledger.status, 'cancelled');
   assert.deepEqual(ledger.passes, []);

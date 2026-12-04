@@ -861,7 +861,7 @@ function createGetChildren(nodes) {
         hasMore: false,
       };
     }
-    const co = childOpts && typeof childOpts === 'object' ? childOpts : {};
+    /** @type {any} */ const co = childOpts && typeof childOpts === 'object' ? childOpts : {};
     const offset = normalizeNonNegativeInt(co.offset, 0);
     const limit = normalizeNonNegativeInt(co.limit, 100);
 
@@ -927,7 +927,7 @@ function createSearch(nodes, functionToFolderId, symbols, explicitFnNames, metho
     if (typeof query !== 'string') return { matches: [] };
     const needle = query.trim().toLowerCase();
     if (!needle) return { matches: [] };
-    const so = searchOpts && typeof searchOpts === 'object' ? searchOpts : {};
+    /** @type {any} */ const so = searchOpts && typeof searchOpts === 'object' ? searchOpts : {};
     const limit = normalizeNonNegativeInt(so.limit, 50);
     if (limit === 0) return { matches: [] };
 
@@ -980,7 +980,7 @@ function createSearch(nodes, functionToFolderId, symbols, explicitFnNames, metho
 /**
  * Build a unified UI-independent virtual folder tree over binary functions.
  *
- * @param {object} [opts]
+ * @param {any} [opts]
  * @returns {{
  *   rootId: string,
  *   nodes: Map<string, object>,
@@ -1287,7 +1287,7 @@ export function buildVirtualFolderTree(opts = {}) {
   };
 
   const assignCocitationClusters = () => {
-    const ccList = Array.isArray(o.cocitationClusters?.clusters) ? o.cocitationClusters.clusters : null;
+    const ccList = Array.isArray(/** @type {any} */ (o).cocitationClusters?.clusters) ? /** @type {any} */ (o).cocitationClusters.clusters : null;
     if (!ccList || ccList.length === 0) return;
     for (let ci = 0; ci < ccList.length; ci++) {
       const cl = ccList[ci];

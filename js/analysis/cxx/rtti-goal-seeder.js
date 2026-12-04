@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Generic C++ RTTI Class/Method Seeder for Pinpoint.
  *

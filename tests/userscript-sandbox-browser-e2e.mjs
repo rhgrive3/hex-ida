@@ -217,8 +217,8 @@ async function run(name, browserType) {
       .some((value) => value === 'rflags' || value.startsWith('rflags.')), `${name}: FSQRT cannot write RFLAGS`);
     assert.deepEqual(x86WorkerState.system.map((row) => row.family), ['iretq', 'saveprevssp']);
     for (const row of x86WorkerState.system) {
-      assert.equal(row.completeness, 'partial', `${name}:${row.family}: no unproved terminal promotion`);
-      assert.equal(row.controlKind, 'unknown', `${name}:${row.family}: no invented trap/fallthrough`);
+      assert.equal(row.completeness, 'exact-with-intrinsic', `${name}:${row.family}: dedicated system semantics`);
+      assert.equal(row.controlKind, row.family === 'iretq' ? 'return' : 'fallthrough', `${name}:${row.family}: dedicated control effect`);
       assert.equal(row.terminalizedBy, null);
       assert.notEqual(row.memoryReadScope, 'none');
       assert.notEqual(row.memoryWriteScope, 'none');

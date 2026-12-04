@@ -3,13 +3,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { threadId } from 'node:worker_threads';
 
 import '../../../js/targets/architecture/x86_64/capstone-structured.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+let sessionSeq = 0;
 
 export async function createCapstoneX86Session() {
-  const modulePath = path.join(os.tmpdir(), `hex-p5-capstone-session-${process.pid}-${Date.now()}.cjs`);
+  const modulePath = path.join(os.tmpdir(), `hex-p5-capstone-session-${process.pid}-${threadId}-${Date.now()}-${++sessionSeq}.cjs`);
   fs.copyFileSync(path.join(root, 'capstone.js'), modulePath);
   const require = createRequire(import.meta.url);
   const factory = require(modulePath);
