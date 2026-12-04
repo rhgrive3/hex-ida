@@ -78,6 +78,104 @@ async function runPinpointShardPool(targetPath, cases, opts = {}) {
   return { hit, decided, miss, byKind };
 }
 
+/*
+ * Records pool for the seven pinpoint partition features. The workers are
+ * long-lived: each one opens the binary once and then answers shards for every
+ * feature that asks. Cases are dealt round-robin and the replies are written
+ * back by original index, so the scorer sees the same case order as the
+ * sequential loop it replaces. A failed shard tears the pool down, so a stale
+ * reply cannot be mistaken for the next feature's answer.
+ */
+const PINPOINT_RECORD_WORKERS = [];
+
+function pinpointWorkerLimit() {
+  return Math.max(
+    1,
+    Math.min(10, Number(process.env.HEX_PINPOINT_WORKERS) || Math.min(10, Math.max(2, os.cpus().length))),
+  );
+}
+
+function pinpointRecordWorkers() {
+  if (PINPOINT_RECORD_WORKERS.length === 0) {
+    const workerPath = path.join(HERE, 'accuracy-pinpoint-shard-worker.mjs');
+    for (let i = 0; i < pinpointWorkerLimit(); i++) {
+      PINPOINT_RECORD_WORKERS.push(fork(workerPath, [], {
+        execArgv: ['--max-old-space-size=1536'],
+        stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+      }));
+    }
+  }
+  return PINPOINT_RECORD_WORKERS;
+}
+
+function closePinpointRecordPool() {
+  for (const child of PINPOINT_RECORD_WORKERS.splice(0)) {
+    try { child.kill(); } catch {}
+  }
+}
+
+function sendRecordsJob(child, job) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      child.off('message', onMessage);
+      child.off('error', onError);
+      child.off('exit', onExit);
+    };
+    const onMessage = (msg) => {
+      cleanup();
+      if (msg && msg.ok) resolve(msg.records);
+      else reject(new Error(msg?.error || 'pinpoint-shard-worker-failed'));
+    };
+    const onError = (err) => { cleanup(); reject(err); };
+    const onExit = (code) => { cleanup(); reject(new Error(`pinpoint-shard-worker exited with ${code}`)); };
+    child.on('message', onMessage);
+    child.on('error', onError);
+    child.on('exit', onExit);
+    child.send(job);
+  });
+}
+
+/*
+ * Returns one record per query, in query order. A record is { dropped: true } for
+ * a query the caller drops (only when opts.skipNullGoal is not false), otherwise
+ * { top, verdict } holding just the fields the scorers read.
+ */
+async function runPinpointRecords(targetPath, queries, opts = {}) {
+  if (!queries.length) return [];
+  const workers = pinpointRecordWorkers();
+  const n = Math.min(workers.length, queries.length);
+  const indexes = Array.from({ length: n }, () => []);
+  const shards = Array.from({ length: n }, () => []);
+  for (let i = 0; i < queries.length; i++) {
+    indexes[i % n].push(i);
+    shards[i % n].push(queries[i]);
+  }
+  const settled = await Promise.allSettled(shards.map((list, k) => sendRecordsJob(workers[k], {
+    mode: 'records',
+    targetPath,
+    queries: list,
+    includeScanAccess: opts.includeScanAccess === true,
+    includeStrings: true,
+    skipNullGoal: opts.skipNullGoal !== false,
+    extraOpts: opts.extraOpts || null,
+  })));
+  const failed = settled.find((s) => s.status === 'rejected');
+  if (failed) {
+    closePinpointRecordPool();
+    throw failed.reason;
+  }
+  const out = new Array(queries.length);
+  for (let k = 0; k < n; k++) {
+    const records = settled[k].value;
+    if (!Array.isArray(records) || records.length !== indexes[k].length) {
+      closePinpointRecordPool();
+      throw new Error('pinpoint-record-shape-mismatch');
+    }
+    indexes[k].forEach((gi, j) => { out[gi] = records[j]; });
+  }
+  return out;
+}
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 
@@ -482,8 +580,6 @@ feature('role', 'この関数が何をしているかを言う', async ({ w, o }
 
 /* 15. 目的から値を 1 個に決める */
 feature('pinpoint', '目的から場所を 1 個に決める', async ({ w, o }) => {
-  const { pinpointField } = await import('../js/pinpoint.js');
-  const { parseGoal } = await import('../js/goals.js');
   // 名前がバイナリ中で一意な変数だけを問題にする（一意でないものは正解が定義できない）
   const count = new Map();
   const owner = new Map();
@@ -497,16 +593,14 @@ feature('pinpoint', '目的から場所を 1 個に決める', async ({ w, o }) 
   }
   const unique = [...count.entries()].filter(([, n]) => n === 1).map(([n]) => n);
   const samples = stride(unique.sort(), 40);
+  const records = await runPinpointRecords(TARGET, samples, { includeScanAccess: true });
   let hit = 0, decided = 0;
   const miss = [];
-  for (const n of samples) {
+  for (let i = 0; i < samples.length; i++) {
+    const n = samples[i];
     const [cls, ivName] = owner.get(n);
-    const goal = parseGoal(n);
-    if (!goal) continue;
-    const res = await pinpointField({
-      goal, fields: w.fields, program: w.program, symbols: w.symbols,
-      strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
-    });
+    const res = records[i];
+    if (res.dropped) continue;
     const top = res && res.top;
     if (!top) { if (miss.length < 3) miss.push(n + ' → 決まらず'); continue; }
     decided++;
@@ -521,8 +615,7 @@ feature('pinpoint', '目的から場所を 1 個に決める', async ({ w, o }) 
 
 /* 15b. うろ覚えの名前で探す（名前の一部しか覚えていない、いちばん普通の使い方） */
 feature('pinpoint-partial', 'うろ覚えの名前から場所を決める', async ({ w, o }) => {
-  const { pinpointField } = await import('../js/pinpoint.js');
-  const { parseGoal, normalizeFieldName } = await import('../js/goals.js');
+  const { normalizeFieldName } = await import('../js/goals.js');
   /*
    * 「_adShowTime」を「show time」と打つ。丸ごと一致の近道は使えないので、
    * ここが本当の意味での「1 個に決められるか」になる。
@@ -559,15 +652,14 @@ feature('pinpoint-partial', 'うろ覚えの名前から場所を決める', asy
   }
   unique.sort();
   const samples = stride(unique, 40);
+  /* この機能は null の goal もそのまま pinpointField に渡す（従来どおり、読み飛ばさない）。 */
+  const records = await runPinpointRecords(TARGET, samples, { includeScanAccess: true, skipNullGoal: false });
   let hit = 0, decided = 0;
   const miss = [];
-  for (const tail of samples) {
+  for (let i = 0; i < samples.length; i++) {
+    const tail = samples[i];
     const [cls, ivName] = owner.get(tail);
-    const goal = parseGoal(tail);
-    const res = await pinpointField({
-      goal, fields: w.fields, program: w.program, symbols: w.symbols,
-      strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
-    });
+    const res = records[i];
     const top = res && res.top;
     if (!top) { if (miss.length < 3) miss.push(tail + ' → 決まらず'); continue; }
     decided++;
@@ -962,8 +1054,7 @@ feature('pinpoint-partial-full', '部分一致・語順逆転・複数形を全�
 
 /* 21. Pinpoint 完全一致アイデンティティ（大文字小文字・m_/s_/g_ 接頭辞違い D11） */
 feature('pinpoint-exact-identity', '大小文字・接頭辞違いがある完全一致', async ({ w, o }) => {
-  const { pinpointField } = await import('../js/pinpoint.js');
-  const { parseGoal, normalizeFieldName } = await import('../js/goals.js');
+  const { normalizeFieldName } = await import('../js/goals.js');
   const classes = collectPinpointClasses(w, o);
   const byNorm = new Map();
   const exactCount = new Map();
@@ -989,15 +1080,13 @@ feature('pinpoint-exact-identity', '大小文字・接頭辞違いがある完�
   }
   cases.sort((a, b) => a.exact.localeCompare(b.exact));
   if (!cases.length) return { score: 0, detail: '0/0（対象衝突なし）' };
+  const records = await runPinpointRecords(TARGET, cases.map((tc) => tc.exact), { includeScanAccess: true });
   let hit = 0;
   const miss = [];
-  for (const tc of cases) {
-    const goal = parseGoal(tc.exact);
-    if (!goal) continue;
-    const res = await pinpointField({
-      goal, fields: w.fields, program: w.program, symbols: w.symbols,
-      strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
-    });
+  for (let i = 0; i < cases.length; i++) {
+    const tc = cases[i];
+    const res = records[i];
+    if (res.dropped) continue;
     const top = res && res.top;
     if (top && top.className === tc.cls && top.field && top.field.name === tc.ivName) {
       hit++;
@@ -1013,8 +1102,6 @@ feature('pinpoint-exact-identity', '大小文字・接頭辞違いがある完�
 
 /* 22. Pinpoint 型クラス層別（primitive / pointer / objc-object の正解率と層間差 D1） */
 feature('pinpoint-typeclass', '型クラス別の正解率と層間差', async ({ w, o }) => {
-  const { pinpointField } = await import('../js/pinpoint.js');
-  const { parseGoal } = await import('../js/goals.js');
   const classes = collectPinpointClasses(w, o);
   const count = new Map();
   const owner = new Map();
@@ -1039,6 +1126,9 @@ feature('pinpoint-typeclass', '型クラス別の正解率と層間差', async (
   const rates = [];
   const parts = [];
   let totalAsked = 0;
+  const flatItems = Object.values(buckets).flat();
+  const records = await runPinpointRecords(TARGET, flatItems.map((item) => item.query), { includeScanAccess: true });
+  let r = 0;
   for (const [tc, list] of Object.entries(buckets)) {
     if (!list.length) {
       parts.push(`${tc}:0/0`);
@@ -1047,12 +1137,8 @@ feature('pinpoint-typeclass', '型クラス別の正解率と層間差', async (
     let hit = 0;
     for (const item of list) {
       totalAsked++;
-      const goal = parseGoal(item.query);
-      if (!goal) continue;
-      const res = await pinpointField({
-        goal, fields: w.fields, program: w.program, symbols: w.symbols,
-        strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
-      });
+      const res = records[r++];
+      if (res.dropped) continue;
       const top = res && res.top;
       if (top && top.className === item.cls && top.field && top.field.name === item.ivName) hit++;
     }
@@ -1073,8 +1159,7 @@ feature('pinpoint-typeclass', '型クラス別の正解率と層間差', async (
 
 /* 23. Pinpoint Verdict 精度（confirmed precision = 1.0, false-confident = 0 D12） */
 feature('pinpoint-verdict', 'confirmed/likely 判定の適合率', async ({ w, o }) => {
-  const { pinpointField } = await import('../js/pinpoint.js');
-  const { parseGoal, normalizeFieldName } = await import('../js/goals.js');
+  const { normalizeFieldName } = await import('../js/goals.js');
   const classes = collectPinpointClasses(w, o);
   const exactCount = new Map();
   const exactOwner = new Map();
@@ -1116,13 +1201,11 @@ feature('pinpoint-verdict', 'confirmed/likely 判定の適合率', async ({ w, o
   let confirmedHit = 0, confirmedWrong = 0;
   let likelyHit = 0, likelyWrong = 0;
   const falseConfident = [];
-  for (const s of samples) {
-    const goal = parseGoal(s.query);
-    if (!goal) continue;
-    const res = await pinpointField({
-      goal, fields: w.fields, program: w.program, symbols: w.symbols,
-      strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
-    });
+  const records = await runPinpointRecords(TARGET, samples.map((s) => s.query), { includeScanAccess: true });
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    const res = records[i];
+    if (res.dropped) continue;
     const top = res && res.top;
     const ok = Boolean(top && top.className === s.cls && top.field && top.field.name === s.ivName);
     if (res && res.verdict === 'confirmed') {
@@ -1151,8 +1234,6 @@ feature('pinpoint-verdict', 'confirmed/likely 判定の適合率', async ({ w, o
 
 /* 24. Pinpoint C++ 名前付きメンバ（出題 0 件は score = 0 として合格扱いしない） */
 feature('pinpoint-cxx', 'C++ 名前付きメンバを決める', async ({ w, o }) => {
-  const { pinpointField } = await import('../js/pinpoint.js');
-  const { parseGoal } = await import('../js/goals.js');
   const { demangleSymbol } = await import('../js/analysis/types/core/symbol-demangler.js');
   const cxxFields = w.cxxFields || null;
   const cxxClasses = [];
@@ -1217,17 +1298,19 @@ feature('pinpoint-cxx', 'C++ 名前付きメンバを決める', async ({ w, o }
   }
   const unique = [...count.entries()].filter(([, n]) => n === 1).map(([n]) => n).sort();
   if (!unique.length) return { score: 0, detail: '0/0（C++ 名前付きメンバ出題 0 件 = 不合格）' };
+  /* cxxFields は Map を含みうるので IPC に載せられない。いまは常に null（w.cxxFields は未設定）。 */
+  if (cxxFields != null) throw new Error('pinpoint-cxx: cxxFields must be null on the pinpoint worker pool');
+  const records = await runPinpointRecords(TARGET, unique, {
+    includeScanAccess: false,
+    extraOpts: { cxxFields: null, ...(extractedCxxMembers.length ? { cxxMembers: extractedCxxMembers } : {}) },
+  });
   let hit = 0, decided = 0;
   const miss = [];
-  for (const n of unique) {
+  for (let i = 0; i < unique.length; i++) {
+    const n = unique[i];
     const [cls, ivName] = owner.get(n);
-    const goal = parseGoal(n);
-    if (!goal) continue;
-    const res = await pinpointField({
-      goal, fields: w.fields, cxxFields,
-      ...(extractedCxxMembers.length ? { cxxMembers: extractedCxxMembers } : {}),
-      program: w.program, symbols: w.symbols, strings: w.strings, analyze: w.analyze,
-    });
+    const res = records[i];
+    if (res.dropped) continue;
     const top = res && res.top;
     if (!top) { if (miss.length < 3) miss.push(n + ' → 決まらず'); continue; }
     decided++;
@@ -1242,8 +1325,6 @@ feature('pinpoint-cxx', 'C++ 名前付きメンバを決める', async ({ w, o }
 
 /* 25. Pinpoint Swift stored property（YWP ゲート対象、出題 0 件は score = 0 として合格扱いしない） */
 feature('pinpoint-swift', 'Swift stored property を決める', async ({ w }) => {
-  const { pinpointField } = await import('../js/pinpoint.js');
-  const { parseGoal } = await import('../js/goals.js');
   const fieldClasses = w.fields && w.fields.classes instanceof Map ? w.fields.classes : new Map();
   const globalCount = new Map();
   const swiftOwner = new Map();
@@ -1258,16 +1339,14 @@ feature('pinpoint-swift', 'Swift stored property を決める', async ({ w }) =>
   }
   const unique = [...swiftOwner.keys()].filter((n) => globalCount.get(n) === 1).sort();
   if (!unique.length) return { score: 0, detail: '0/0（Swift stored property 出題 0 件 = 不合格）' };
+  const records = await runPinpointRecords(TARGET, unique, { includeScanAccess: true });
   let hit = 0, decided = 0;
   const miss = [];
-  for (const n of unique) {
+  for (let i = 0; i < unique.length; i++) {
+    const n = unique[i];
     const [cls, ivName] = swiftOwner.get(n);
-    const goal = parseGoal(n);
-    if (!goal) continue;
-    const res = await pinpointField({
-      goal, fields: w.fields, program: w.program, symbols: w.symbols,
-      strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
-    });
+    const res = records[i];
+    if (res.dropped) continue;
     const top = res && res.top;
     if (!top) { if (miss.length < 3) miss.push(n + ' → 決まらず'); continue; }
     decided++;
@@ -1339,6 +1418,7 @@ async function main() {
     const over90 = rows.filter((r) => r.score >= 0.9).length;
     console.log('\n  ' + rows.length + ' 機能中、50% 超え ' + over50 + ' / 90% 超え ' + over90);
   }
+  closePinpointRecordPool();
   process.exit(0);
 }
 
