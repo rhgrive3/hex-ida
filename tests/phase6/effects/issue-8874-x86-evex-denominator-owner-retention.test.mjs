@@ -67,12 +67,17 @@ for (const family of ["valignq", "vcompresspd", "vexpandps", "vcvtudq2ps", "vbro
 }
 
 // (3) No promotion without the receiver brand: unbranded canonical rows keep
-// the same exact/exact-with-intrinsic totals as before the retention repair.
+// the exact/exact-with-intrinsic total for non-EVEX canonical owners (292 + 74
+// extended system lifters = 366) and zero unbranded EVEX rows gain exactness.
 assert.equal(
   matrix.exactCount + matrix.exactWithIntrinsicCount,
-  292,
+  366,
   "owner retention must not mint exactness for unbranded rows",
 );
+const evexExactRows = matrix.rows.filter(
+  (row) => evexFamiliesFromDenominator.has(row.name) && (row.completeness === "exact" || row.completeness === "exact-with-intrinsic"),
+);
+assert.equal(evexExactRows.length, 0, "unbranded EVEX rows must never acquire exactness");
 const provenancePartials = matrix.rows.filter((row) => row.partialReason === PROVENANCE_PARTIAL);
 assert.ok(
   provenancePartials.every((row) => row.completeness === "partial" && OWNER_SET.has(row.ownerId)),

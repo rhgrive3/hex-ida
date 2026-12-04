@@ -1705,7 +1705,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   // PHI copies are emitted only by the edge-aware Stage 4b below. Emitting
   // them here would clobber values before conditional branches and duplicate
   // assignments (including cyclic copies).
-  
+
   const bool ret_is_void = !(input.user_ctx && input.user_ctx->has_ret_type()) &&
                            config.ret_type.kind == CTYPE_VOID && config.ret_type.ptr_depth == 0u;
   for (uint32_t b = 0u; b < input.block_count; ++b) {

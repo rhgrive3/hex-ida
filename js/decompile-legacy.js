@@ -3888,6 +3888,15 @@ function normalizeKnownCallArgs(calleeName, rawArgMap, ctx, row, readRegs = null
   const out = [];
   for (let i = 0; i < arity; i++) {
     const text = gpArgAt(i);
+    if (paramTypes && paramTypes[i] === 'ptr' && ctx?.types?.args) {
+      const incoming = Array.isArray(ctx.model?.argRegs) && ctx.model.argRegs.includes(i);
+      if (incoming && text === argName(i, ctx)) {
+        const argRec = ctx.types.args.find((a) => a && a.reg === 'x' + i);
+        if (argRec && (argRec.type === 'int64' || argRec.type === 'uint64' || argRec.type === 'unknown')) {
+          argRec.type = 'void *';
+        }
+      }
+    }
     // A computed or redefined GP value may still be represented as an integer.
     // free has a known pointer parameter; preserve address bits explicitly
     // rather than relying on an invalid implicit integer-to-pointer conversion.

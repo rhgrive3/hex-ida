@@ -60,7 +60,8 @@ function dynamicFixture(tag,descriptor,bootstrapIndex=0){
 for(const tag of [19,20]){
   const entries=[...base,utf8(tag===19?'m':'p'),cpModule(tag,5)];
   assert.throws(()=>parseJvm(buildClass(entries,{major:53})),/jvm-invalid-cp-module-context/);
-  assert.doesNotThrow(()=>parseJvm(buildClass(entries,{major:53,accessFlags:0x8000})));
+  const modEntries=[utf8('module-info'),cpClass(1),utf8('java/lang/Object'),cpClass(3),utf8(tag===19?'m':'p'),cpModule(tag,5)];
+  assert.doesNotThrow(()=>parseJvm(buildClass(modEntries,{major:53,accessFlags:0x8000,superClass:0})));
 }
 
 // Boundary-positive MethodType at Java 7 / class 51.

@@ -449,7 +449,7 @@ export function createProductSurfaceQueries(app) {
         cursor:{ ...state.cursor },
         epochReset,
         partiallyScannedRegions:partiallyScanned,
-        unscannedRegions:state.targets.slice(state.cursor.regionIndex).map((region) => region.id),
+        unscannedRegions:state.targets.slice(state.cursor.regionIndex + (partiallyScanned.length > 0 ? 1 : 0)).map((region) => region.id),
       }, { offset, limit, returned:value.length, total:globallyComplete ? totalMatches : null, next });
     },
 
