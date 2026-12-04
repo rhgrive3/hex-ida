@@ -122,7 +122,10 @@ function collectPatches(app) {
   } catch { return []; }
 }
 
-export function collectReport(app, { now = new Date() } = {}) {
+/** @param {any} app @param {any} [opts] */
+export function collectReport(app, opts = {}) {
+  const { now } = (opts && typeof opts === 'object') ? opts : {};
+  const safeNow = (now instanceof Date && Number.isFinite(now.getTime())) ? now : new Date();
   const info = app?.store?.get?.('fileInfo') || {};
   const sliceIndex = app?.store?.get?.('sliceIndex');
   const slice = Array.isArray(info.slices) ? info.slices[sliceIndex] : null;
@@ -133,7 +136,7 @@ export function collectReport(app, { now = new Date() } = {}) {
       architecture: String(app?.store?.get?.('architecture') || slice?.capability?.architecture || ''),
       size: info.size != null && Number.isFinite(Number(info.size)) ? Number(info.size) : null,
     },
-    generatedAt: now.toISOString(),
+    generatedAt: safeNow.toISOString(),
     findings: collectFindings(app),
     functions: collectFunctions(app),
     patches: collectPatches(app),
@@ -142,8 +145,17 @@ export function collectReport(app, { now = new Date() } = {}) {
 
 function L(ja, en, isJa) { return isJa ? ja : en; }
 
-export function reportMarkdown(model, { ja = true } = {}) {
+/** @param {any} model @param {any} [opts] */
+export function reportMarkdown(model, opts = {}) {
+  const { ja = true } = (opts && typeof opts === 'object') ? opts : {};
+  model = (model && typeof model === 'object') ? model : {};
+  const file = (model.file && typeof model.file === 'object') ? model.file : {};
+  const findings = Array.isArray(model.findings) ? model.findings : [];
+  const functions = Array.isArray(model.functions) ? model.functions : [];
+  const patches = Array.isArray(model.patches) ? model.patches : [];
+  model = { ...model, file, findings, functions, patches, generatedAt: model.generatedAt ?? '' };
   const md = (s) => String(s ?? '').replace(/[\\`*_[\]<>|#]/g, (c) => '\\' + c).replace(/\r?\n/g, ' ');
+  const mdCode = (s) => String(s ?? '').replace(/`/g, "'").replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
   const out = [];
   out.push(`# ${md(model.file.name || 'Hex')} — ${L('調査レポート', 'Investigation report', ja)}`);
   out.push('');
@@ -171,7 +183,7 @@ export function reportMarkdown(model, { ja = true } = {}) {
   if (model.patches.length) {
     out.push('', `## ${L('パッチ', 'Patches', ja)}`, '');
     out.push(`| ${L('アドレス', 'Address', ja)} | ${L('ファイル位置', 'File offset', ja)} | ${L('元', 'Before', ja)} | ${L('後', 'After', ja)} | ${L('メモ', 'Label', ja)} |`, '|---|---|---|---|---|');
-    for (const p of model.patches) out.push(`| \`${hex(p.addr)}\` | \`${hex(p.offset)}\` | \`${p.before}\` | \`${p.after}\` | ${md(p.label)} |`);
+    for (const p of model.patches) out.push(`| \`${hex(p.addr)}\` | \`${hex(p.offset)}\` | \`${mdCode(p.before)}\` | \`${mdCode(p.after)}\` | ${md(p.label)} |`);
   }
   if (!model.findings.length && !model.functions.length && !model.patches.length) out.push('', L('記録はまだありません。', 'Nothing recorded yet.', ja));
   out.push('');
@@ -180,7 +192,15 @@ export function reportMarkdown(model, { ja = true } = {}) {
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-export function reportHtml(model, { ja = true } = {}) {
+/** @param {any} model @param {any} [opts] */
+export function reportHtml(model, opts = {}) {
+  const { ja = true } = (opts && typeof opts === 'object') ? opts : {};
+  model = (model && typeof model === 'object') ? model : {};
+  const file = (model.file && typeof model.file === 'object') ? model.file : {};
+  const findings = Array.isArray(model.findings) ? model.findings : [];
+  const functions = Array.isArray(model.functions) ? model.functions : [];
+  const patches = Array.isArray(model.patches) ? model.patches : [];
+  model = { ...model, file, findings, functions, patches, generatedAt: model.generatedAt ?? '' };
   const title = `${model.file.name || 'Hex'} — ${L('調査レポート', 'Investigation report', ja)}`;
   const table = (heads, rows) => `<div class="t"><table><thead><tr>${heads.map((x) => `<th>${esc(x)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
   const parts = [];
@@ -218,9 +238,10 @@ export function reportHtml(model, { ja = true } = {}) {
   return `<!doctype html>\n<html lang="${ja ? 'ja' : 'en'}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>${esc(title)}</title><style>${css}</style></head><body>${parts.join('\n')}</body></html>\n`;
 }
 
-export function reportFile(app, format = 'html', { ja = true, now = new Date() } = {}) {
+export function reportFile(app, format = 'html', opts = {}) {
+  const { ja = true, now } = /** @type {any} */ ((opts && typeof opts === 'object') ? opts : {});
   const model = collectReport(app, { now });
-  const base = (model.file.name || 'hex').replace(/[\\/:*?"<>|]+/g, '_');
+  const base = String(model.file.name || 'hex').replace(/[\u0000-\u001F\u007F]/g, '').replace(/[\\/:*?"<>|]+/g, '_').replace(/^\.+/, '').replace(/\.\.+/g, '_').trim() || 'hex';
   if (format === 'md') {
     return { name: `${base}-report.md`, blob: new Blob([reportMarkdown(model, { ja })], { type: 'text/markdown;charset=utf-8' }) };
   }

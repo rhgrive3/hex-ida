@@ -7,6 +7,7 @@ const MANAGED_RUNTIME_PROVIDER_PROFILE_VERSION = 'provider-bound-runtime-v1';
 const VALID_MANAGED_RUNTIME_SUPPORT = new WeakSet();
 const VALID_MANAGED_RUNTIME_BINDINGS = new WeakSet();
 const MAX_TOTAL_FRAMES = 65536;
+const MAX_TOTAL_SLOTS = 262144;
 
 // Keep this denominator at the managed boundary.  The generic runtime
 // authority can validate an arbitrary capability subset, but M6 cannot be
@@ -73,7 +74,11 @@ function isManagedRuntimeBinding(binding) {
   return bindingId === `managed-runtime:${stableDigest(payload)}`;
 }
 
+/** @param {any} [input] */
 export function createManagedRuntimeBinding(input = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new TypeError('managed-runtime-binding-input-invalid');
+  }
   const frontendId = required(input.frontendId, 'managed-runtime-frontend-required').toLowerCase();
   if (!FRONTENDS.has(frontendId)) throw new TypeError('managed-runtime-frontend-unsupported');
   const targetProfileId = managedRuntimeTargetProfileId(frontendId);
@@ -128,6 +133,7 @@ export function validateManagedRuntimeState(binding, state = {}) {
   const threads = state.threads;
   if (threads.length > binding.maxThreads) return { ok: false, reason: 'managed-runtime-thread-budget-exceeded' };
   let totalFrames = 0;
+  let totalSlots = 0;
   const validatedThreads = [];
   for (const thread of threads) {
     if (!thread || typeof thread !== 'object' || Array.isArray(thread)) return { ok: false, reason: 'managed-runtime-thread-invalid' };
@@ -147,6 +153,8 @@ export function validateManagedRuntimeState(binding, state = {}) {
       if (!Array.isArray(operandStack)) return { ok: false, reason: 'managed-runtime-operand-stack-invalid' };
       if (locals.length > binding.maxLocalsPerFrame) return { ok: false, reason: 'managed-runtime-local-budget-exceeded' };
       if (operandStack.length > binding.maxOperandStack) return { ok: false, reason: 'managed-runtime-stack-budget-exceeded' };
+      totalSlots += locals.length + operandStack.length;
+      if (totalSlots > MAX_TOTAL_SLOTS) return { ok: false, reason: 'managed-runtime-total-slot-budget-exceeded' };
       validatedFrames.push(Object.freeze({
         ...frame,
         locals: Object.freeze(locals.slice()),
@@ -177,7 +185,12 @@ export function validateManagedRuntimeObservation(binding, observation, options 
   return { ok: true, observation };
 }
 
-export function managedRuntimeProfileSupport({ binding, runtimeProfileProof = null, proof = {} } = {}) {
+/** @param {any} [input] */
+export function managedRuntimeProfileSupport(input = {}) {
+  const opts = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const binding = opts.binding ?? null;
+  const runtimeProfileProof = opts.runtimeProfileProof ?? null;
+  const proof = opts.proof && typeof opts.proof === 'object' && !Array.isArray(opts.proof) ? opts.proof : {};
   const valid = isManagedRuntimeBinding(binding);
   const runtimeBound = valid
     && isValidatedRuntimeProfileSupport(runtimeProfileProof)

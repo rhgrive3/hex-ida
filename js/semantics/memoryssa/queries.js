@@ -1010,8 +1010,18 @@ function forwardingValueForDefinition(definition, metadata, memorySsa, options) 
         || stableDigest(semanticValue) !== String(proof.semanticValueDigest)
         || String(semanticValue.machineType?.kind ?? '') !== String(proof.valueKind)
         || Number(semanticValue.machineType?.widthBits) !== Number(proof.widthBits)
-        || (parsedValue != null && !hasResolvedValue && (semanticValue.metadata?.constant?.value == null
-          || String(semanticValue.metadata.constant.value) !== String(proof.value)))
+        || (parsedValue != null && !hasResolvedValue && (() => {
+          const rawConst = semanticValue.metadata?.constant?.value;
+          if (rawConst == null) return true;
+          if (String(rawConst) === String(proof.value)) return false;
+          try {
+            const w = Number(proof.widthBits);
+            if (!Number.isSafeInteger(w) || w <= 0) return true;
+            return BigInt.asUintN(w, BigInt(rawConst)) !== BigInt.asUintN(w, BigInt(proof.value));
+          } catch {
+            return true;
+          }
+        })())
         || !resolvedValueValid) {
       throw new ForwardingStop('unknown', 'memory-forwarding-store-canonical-value-mismatch');
     }

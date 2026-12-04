@@ -114,6 +114,7 @@ function splitDexExceptionBlocks(fn, lowered, options = {}) {
   const bundleByEffect = new Map(bundles.map(b=>[b.operationId,b]));
   const offsets = new Set(bundles.map(b=>b.bytecodeOffset));
   const oldBlocks = lowered.cfg.blocks.map(b=>({ ...b, off:blockOffset(b.id) })).filter(b=>b.off!=null).sort((a,b)=>a.off-b.off);
+  if (!oldBlocks.length) return lowered;
   const normRegions = fn.exceptionRegions;
   const starts = new Set(oldBlocks.map(b=>b.off));
   for (const r of normRegions) for (const off of [r.startOffset,r.endOffset,r.handlerOffset]) if (offsets.has(off)) starts.add(off);
@@ -146,7 +147,19 @@ function splitDexExceptionBlocks(fn, lowered, options = {}) {
     }
     return ans;
   };
-  const nodes = lowered.semanticIr.nodes.map(n => ({ ...n, blockId: blockId(floorOffset(nodeOffset(n))) }));
+  const oldNodeById = new Map(lowered.semanticIr.nodes.map(n => [n.id, n]));
+  const orderedOldNodes = [];
+  const seenNodeIds = new Set();
+  for (const blk of lowered.semanticIr.blocks) {
+    for (const id of blk.nodeIds ?? []) {
+      const n = oldNodeById.get(id);
+      if (n && !seenNodeIds.has(id)) { seenNodeIds.add(id); orderedOldNodes.push(n); }
+    }
+  }
+  for (const n of lowered.semanticIr.nodes) {
+    if (!seenNodeIds.has(n.id)) { seenNodeIds.add(n.id); orderedOldNodes.push(n); }
+  }
+  const nodes = orderedOldNodes.map(n => ({ ...n, blockId: blockId(floorOffset(nodeOffset(n))) }));
   const nodeIdsByBlock = new Map();
   for (const n of nodes) {
     let list = nodeIdsByBlock.get(n.blockId);
@@ -154,7 +167,7 @@ function splitDexExceptionBlocks(fn, lowered, options = {}) {
     list.push(n.id);
   }
   const blockOrigin=new Map(lowered.semanticIr.blocks.map(b=>[b.id,b.origin]));
-  const irBlocks=cfgBlocks.map(b=>({id:b.id,nodeIds:nodeIdsByBlock.get(b.id)??[],origin:blockOrigin.get(ownerOf(blockOffset(b.id)).id)}));
+  const irBlocks=cfgBlocks.map(b=>({id:b.id,nodeIds:nodeIdsByBlock.get(b.id)??[],origin:blockOrigin.get(ownerOf(blockOffset(b.id))?.id)}));
   const cfg={...lowered.cfg,blocks:cfgBlocks};
   const semanticIr=createSemanticIrFunction({...lowered.semanticIr,blocks:irBlocks,nodes}, options);
   return {...lowered,cfg,semanticIr,ssa:buildSemanticSsa(semanticIr,cfg,options)};
@@ -186,20 +199,34 @@ function repairDexFieldMemory(fn, lowered, options = {}) {
     const addressType=valueType('address',32,memory.space), addressValue=makeValue(addressValueId,addressType,addressNodeId,node.origin);
     const addressNode={id:addressNodeId,kind:'intrinsic',blockId:node.blockId,inputs:addressInputs,outputs:[addressValue.id],operator:`managed.dex.${memory.addressKind}-address`,variable:null,memory:null,call:null,intrinsic:{inputs:addressInputs,outputs:[addressValue.id],stateReads:[],stateWrites:[],memoryRead:{scope:'none'},memoryWrite:{scope:'none'},controlEffects:[],determinism:'input-dependent',symbolicDetail:'summary-only'},targets:[],attributes:{fieldIdentity:memory.fieldIdentity,descriptor:memory.descriptor},unknown:null,completeness:'complete',sourceEffectIds:[effectId],origin:node.origin};
     additionsBefore.set(node.id,[addressNode]);
-    const mem={...node.memory,addressSpace:memory.space,addressExpr:{valueId:addressValue.id},widthBits:memory.byteWidth*8,volatility:memory.volatility??'unknown',atomic:memory.atomic??'unknown',ordering:memory.ordering??'unknown'};
-    let updated={...node,memory:mem};
-    if(memory.isWrite){let valueId=getRead(memory.valueReadIndex);if(valueId==null){additionsBefore.delete(node.id);continue;}const extras=[];if(memory.valueBits>memory.byteWidth*8){const id=`${node.id}:field-truncate`,out=`${id}:value`;makeValue(out,valueType('bitvector',memory.byteWidth*8),id,node.origin);extras.push({id,kind:'trunc',blockId:node.blockId,inputs:[valueId],outputs:[out],operator:null,variable:null,memory:null,call:null,intrinsic:null,targets:[],attributes:{},unknown:null,completeness:'complete',sourceEffectIds:[effectId],origin:node.origin});valueId=out}additionsBefore.set(node.id,[addressNode,...extras]);updated={...updated,inputs:[addressValue.id,valueId]}}
-    else {updated={...updated,inputs:[addressValue.id]};if(memory.extension){const id=`${node.id}:field-extend`,out=`${id}:value`,kind=memory.extension==='sign'?'sext':'zext';makeValue(out,memory.valueType,id,node.origin);const fromBits=memory.byteWidth*8,toBits=memory.valueBits??memory.valueType?.widthBits;const ext={id,kind,blockId:node.blockId,inputs:[node.outputs[0]],outputs:[out],operator:null,variable:null,memory:null,call:null,intrinsic:null,targets:[],attributes:{fromBits,toBits},unknown:null,completeness:'complete',sourceEffectIds:[effectId],origin:node.origin};additionsAfter.set(node.id,[ext]);for(const w of writesByEffect.get(effectId)??NO_NODES){if(w.inputs?.[0]===node.outputs[0])replacement.set(w.id,{...w,inputs:[out]})}}}
+    const validByteWidth=Number.isSafeInteger(memory.byteWidth)&&memory.byteWidth>0;
+    const effWidthBits=validByteWidth?memory.byteWidth*8:(node.memory?.widthBits>0?node.memory.widthBits:32);
+    const mem={...node.memory,addressSpace:memory.space,addressExpr:{valueId:addressValue.id},widthBits:effWidthBits,volatility:memory.volatility??'unknown',atomic:memory.atomic??'unknown',ordering:memory.ordering??'unknown'};
+    let updated={...node,memory:mem,...(!validByteWidth?{completeness:'partial',unknown:node.unknown||{reason:'managed-memory-width-unresolved',categories:['memory']}}:{})};
+    if(memory.isWrite){let valueId=getRead(memory.valueReadIndex);if(valueId==null){additionsBefore.delete(node.id);continue;}const extras=[];if(validByteWidth&&memory.valueBits>effWidthBits){const id=`${node.id}:field-truncate`,out=`${id}:value`;makeValue(out,valueType('bitvector',effWidthBits),id,node.origin);extras.push({id,kind:'trunc',blockId:node.blockId,inputs:[valueId],outputs:[out],operator:null,variable:null,memory:null,call:null,intrinsic:null,targets:[],attributes:{},unknown:null,completeness:'complete',sourceEffectIds:[effectId],origin:node.origin});valueId=out}additionsBefore.set(node.id,[addressNode,...extras]);updated={...updated,inputs:[addressValue.id,valueId]}}
+    else {updated={...updated,inputs:[addressValue.id]};if(validByteWidth&&memory.extension){const id=`${node.id}:field-extend`,out=`${id}:value`,kind=memory.extension==='sign'?'sext':'zext';makeValue(out,memory.valueType,id,node.origin);const fromBits=effWidthBits,toBits=memory.valueBits??memory.valueType?.widthBits;const ext={id,kind,blockId:node.blockId,inputs:[node.outputs[0]],outputs:[out],operator:null,variable:null,memory:null,call:null,intrinsic:null,targets:[],attributes:{fromBits,toBits},unknown:null,completeness:'complete',sourceEffectIds:[effectId],origin:node.origin};additionsAfter.set(node.id,[ext]);for(const w of writesByEffect.get(effectId)??NO_NODES){if(w.inputs?.[0]===node.outputs[0])replacement.set(w.id,{...w,inputs:[out]})}}}
     replacement.set(node.id,updated);
   }
-  const nodes=[];for(const n of old.nodes){nodes.push(...(additionsBefore.get(n.id)??[]));nodes.push(replacement.get(n.id)??n);nodes.push(...(additionsAfter.get(n.id)??[]))}
-  const byBlock=new Map();for(const n of nodes){if(!byBlock.has(n.blockId))byBlock.set(n.blockId,[]);byBlock.get(n.blockId).push(n.id)}
-  const blocks=old.blocks.map(b=>({...b,nodeIds:byBlock.get(b.id)??[]}));
+  const oldNodeById=new Map(old.nodes.map(n=>[n.id,n]));
+  const nodes=[];const seenIds=new Set();
+  const blocks=old.blocks.map(b=>{
+    const nodeIds=[];
+    for(const id of b.nodeIds??[]){
+      const n=oldNodeById.get(id);if(!n)continue;
+      seenIds.add(id);
+      for(const x of additionsBefore.get(id)??[]){nodes.push(x);nodeIds.push(x.id);}
+      const cur=replacement.get(id)??n;nodes.push(cur);nodeIds.push(cur.id);
+      for(const x of additionsAfter.get(id)??[]){nodes.push(x);nodeIds.push(x.id);}
+    }
+    return {...b,nodeIds};
+  });
+  for(const n of old.nodes){if(seenIds.has(n.id))continue;nodes.push(...(additionsBefore.get(n.id)??[]));nodes.push(replacement.get(n.id)??n);nodes.push(...(additionsAfter.get(n.id)??[]));}
   const retainedValues=values.filter(v=>!repairedUnknownAddressValues.has(v.id));
   const stillMissingAddress=retainedValues.some(v=>v.kind==='unknown'&&v.metadata?.reason==='memory-address-unavailable');
-  const unknowns=(old.unknowns??[]).filter(u=>u?.reason!=='memory-address-unavailable'||stillMissingAddress);
+  const hasUnresolvedWidth=nodes.some(n=>n.unknown?.reason==='managed-memory-width-unresolved');
+  const unknowns=[...(old.unknowns??[]).filter(u=>u?.reason!=='memory-address-unavailable'||stillMissingAddress),...(hasUnresolvedWidth&&!(old.unknowns??[]).some(u=>u?.reason==='managed-memory-width-unresolved')?[{reason:'managed-memory-width-unresolved',categories:['memory']}]:[])];
   const allNodesComplete=nodes.every(n=>n.completeness==='complete');
-  const completeness=fn.aggregateCompleteness==='exact'&&unknowns.length===0&&allNodesComplete?'complete':old.completeness;
+  const completeness=hasUnresolvedWidth?'partial':(fn.aggregateCompleteness==='exact'&&unknowns.length===0&&allNodesComplete?'complete':old.completeness);
   const semanticIr=createSemanticIrFunction({...old,blocks,nodes,values:retainedValues,unknowns,completeness}, options);
   return {...lowered,semanticIr,ssa:buildSemanticSsa(semanticIr,lowered.cfg,options)};
 }
@@ -223,25 +250,41 @@ function repairDexArrayMemory(fn, lowered, options = {}) {
     if(!base)continue;
     const addressNodeId=`${node.id}:array-address`,addressValueId=`${addressNodeId}:value`,addressInputs=[base,index].filter(Boolean);
     makeValue(addressValueId,{kind:'address',widthBits:32,addressSpace:'array-element'},addressNodeId,node.origin);
-    const addressNode={id:addressNodeId,kind:'intrinsic',blockId:node.blockId,inputs:addressInputs,outputs:[addressValueId],operator:'managed.dex.array-element-address',variable:null,memory:null,call:null,intrinsic:{inputs:addressInputs,outputs:[addressValueId],stateReads:[],stateWrites:[],memoryRead:{scope:'none'},memoryWrite:{scope:'none'},controlEffects:[],determinism:'input-dependent',symbolicDetail:'summary-only'},targets:[],attributes:{variant:memory.variant??null,elementWidth:memory.elementWidth??memory.byteWidth,elementCount:memory.elementCount??1,bulk:memory.bulk===true},unknown:null,completeness:'complete',sourceEffectIds:[effectId],origin:node.origin};
+    const addressNode={id:addressNodeId,kind:'intrinsic',blockId:node.blockId,inputs:addressInputs,outputs:[addressValueId],operator:'managed.dex.array-element-address',variable:null,memory:null,call:null,intrinsic:{inputs:addressInputs,outputs:[addressValueId],stateReads:[],stateWrites:[],memoryRead:{scope:'none'},memoryWrite:{scope:'none'},controlEffects:[],determinism:'input-dependent',symbolicDetail:'summary-only'},targets:[],attributes:{variant:memory.variant??null,elementWidth:memory.elementWidth??memory.byteWidth??null,elementCount:memory.elementCount??1,bulk:memory.bulk===true},unknown:null,completeness:'complete',sourceEffectIds:[effectId],origin:node.origin};
     const extras=[addressNode];
-    const faults=[...(memory.receiverNullException===true?[{kind:'null-reference',condition:{valueId:base},detail:{exceptionType:'java/lang/NullPointerException',receiver:true}}]:[]),...(memory.boundsException===true&&index?[{kind:'array-bounds',condition:{valueId:index},detail:{exceptionType:'java/lang/ArrayIndexOutOfBoundsException'}}]:[])];const mem={...node.memory,addressSpace:'array-element',addressExpr:{valueId:addressValueId},widthBits:(memory.byteWidth||4)*8,faults};
-    let updated={...node,memory:mem};
+    const validByteWidth=Number.isSafeInteger(memory.byteWidth)&&memory.byteWidth>0;
+    const effWidthBits=validByteWidth?memory.byteWidth*8:(node.memory?.widthBits>0?node.memory.widthBits:32);
+    const faults=[...(memory.receiverNullException===true?[{kind:'null-reference',condition:{valueId:base},detail:{exceptionType:'java/lang/NullPointerException',receiver:true}}]:[]),...(memory.boundsException===true&&index?[{kind:'array-bounds',condition:{valueId:index},detail:{exceptionType:'java/lang/ArrayIndexOutOfBoundsException'}}]:[])];const mem={...node.memory,addressSpace:'array-element',addressExpr:{valueId:addressValueId},widthBits:effWidthBits,faults};
+    let updated={...node,memory:mem,...(!validByteWidth?{completeness:'partial',unknown:node.unknown||{reason:'managed-memory-width-unresolved',categories:['memory']}}:{})};
     if(memory.isWrite){
       let stored=memory.valueReadIndex==null?null:getRead(memory.valueReadIndex);
-      if(stored&&memory.valueBits>memory.byteWidth*8){const id=`${node.id}:array-truncate`,out=`${id}:value`;makeValue(out,{kind:'bitvector',widthBits:memory.byteWidth*8},id,node.origin);extras.push({id,kind:'trunc',blockId:node.blockId,inputs:[stored],outputs:[out],operator:null,variable:null,memory:null,call:null,intrinsic:null,targets:[],attributes:{fromBits:memory.valueBits,toBits:memory.byteWidth*8},unknown:null,completeness:'complete',sourceEffectIds:[effectId],origin:node.origin});stored=out}
-      if(!stored&&memory.bulk===true){const id=`${node.id}:array-payload`,out=`${id}:value`;makeValue(out,{kind:'bitvector',widthBits:memory.byteWidth*8},id,node.origin,{payloadOffset:String(memory.payloadOffset??0),elementCount:String(memory.elementCount??0)});extras.push({id,kind:'intrinsic',blockId:node.blockId,inputs:[],outputs:[out],operator:'managed.dex.fill-array-data-payload',variable:null,memory:null,call:null,intrinsic:{inputs:[],outputs:[out],stateReads:[],stateWrites:[],memoryRead:{scope:'none'},memoryWrite:{scope:'none'},controlEffects:[],determinism:'deterministic',symbolicDetail:'summary-only'},targets:[],attributes:{payloadOffset:memory.payloadOffset??null,elementCount:memory.elementCount??0,elementWidth:memory.elementWidth??memory.byteWidth},unknown:node.unknown,completeness:node.completeness,sourceEffectIds:[effectId],origin:node.origin});stored=out}
+      if(validByteWidth&&stored&&memory.valueBits>effWidthBits){const id=`${node.id}:array-truncate`,out=`${id}:value`;makeValue(out,{kind:'bitvector',widthBits:effWidthBits},id,node.origin);extras.push({id,kind:'trunc',blockId:node.blockId,inputs:[stored],outputs:[out],operator:null,variable:null,memory:null,call:null,intrinsic:null,targets:[],attributes:{fromBits:memory.valueBits,toBits:effWidthBits},unknown:null,completeness:'complete',sourceEffectIds:[effectId],origin:node.origin});stored=out}
+      if(!stored&&memory.bulk===true){const id=`${node.id}:array-payload`,out=`${id}:value`;makeValue(out,{kind:'bitvector',widthBits:effWidthBits},id,node.origin,{payloadOffset:String(memory.payloadOffset??0),elementCount:String(memory.elementCount??0)});extras.push({id,kind:'intrinsic',blockId:node.blockId,inputs:[],outputs:[out],operator:'managed.dex.fill-array-data-payload',variable:null,memory:null,call:null,intrinsic:{inputs:[],outputs:[out],stateReads:[],stateWrites:[],memoryRead:{scope:'none'},memoryWrite:{scope:'none'},controlEffects:[],determinism:'deterministic',symbolicDetail:'summary-only'},targets:[],attributes:{payloadOffset:memory.payloadOffset??null,elementCount:memory.elementCount??0,elementWidth:memory.elementWidth??memory.byteWidth??null},unknown:updated.unknown,completeness:updated.completeness,sourceEffectIds:[effectId],origin:node.origin});stored=out}
       updated={...updated,inputs:stored?[addressValueId,stored]:[addressValueId]};
     }else{
       updated={...updated,inputs:[addressValueId]};
-      if(memory.extension){const id=`${node.id}:array-extend`,out=`${id}:value`,kind=memory.extension==='sign'?'sext':'zext';makeValue(out,memory.valueType,id,node.origin);const ext={id,kind,blockId:node.blockId,inputs:[node.outputs[0]],outputs:[out],operator:null,variable:null,memory:null,call:null,intrinsic:null,targets:[],attributes:{fromBits:memory.byteWidth*8,toBits:memory.valueBits},unknown:null,completeness:'complete',sourceEffectIds:[effectId],origin:node.origin};after.set(node.id,[ext]);for(const w of writesByEffect.get(effectId)??NO){if(w.inputs?.[0]===node.outputs[0])replacement.set(w.id,{...w,inputs:[out]})}}
+      if(validByteWidth&&memory.extension){const id=`${node.id}:array-extend`,out=`${id}:value`,kind=memory.extension==='sign'?'sext':'zext';makeValue(out,memory.valueType,id,node.origin);const ext={id,kind,blockId:node.blockId,inputs:[node.outputs[0]],outputs:[out],operator:null,variable:null,memory:null,call:null,intrinsic:null,targets:[],attributes:{fromBits:effWidthBits,toBits:memory.valueBits},unknown:null,completeness:'complete',sourceEffectIds:[effectId],origin:node.origin};after.set(node.id,[ext]);for(const w of writesByEffect.get(effectId)??NO){if(w.inputs?.[0]===node.outputs[0])replacement.set(w.id,{...w,inputs:[out]})}}
     }
     before.set(node.id,extras);replacement.set(node.id,updated);
   }
-  const nodes=[];for(const n of old.nodes){nodes.push(...(before.get(n.id)??[]));nodes.push(replacement.get(n.id)??n);nodes.push(...(after.get(n.id)??[]))}
-  const byBlock=new Map();for(const n of nodes){if(!byBlock.has(n.blockId))byBlock.set(n.blockId,[]);byBlock.get(n.blockId).push(n.id)}
-  const blocks=old.blocks.map(b=>({...b,nodeIds:byBlock.get(b.id)??[]}));
-  const semanticIr=createSemanticIrFunction({...old,blocks,nodes,values}, options);
+  const oldNodeById=new Map(old.nodes.map(n=>[n.id,n]));
+  const nodes=[];const seenIds=new Set();
+  const blocks=old.blocks.map(b=>{
+    const nodeIds=[];
+    for(const id of b.nodeIds??[]){
+      const n=oldNodeById.get(id);if(!n)continue;
+      seenIds.add(id);
+      for(const x of before.get(id)??[]){nodes.push(x);nodeIds.push(x.id);}
+      const cur=replacement.get(id)??n;nodes.push(cur);nodeIds.push(cur.id);
+      for(const x of after.get(id)??[]){nodes.push(x);nodeIds.push(x.id);}
+    }
+    return {...b,nodeIds};
+  });
+  for(const n of old.nodes){if(seenIds.has(n.id))continue;nodes.push(...(before.get(n.id)??[]));nodes.push(replacement.get(n.id)??n);nodes.push(...(after.get(n.id)??[]));}
+  const hasUnresolvedWidth=nodes.some(n=>n.unknown?.reason==='managed-memory-width-unresolved');
+  const unknowns=[...(old.unknowns??[]),...(hasUnresolvedWidth&&!(old.unknowns??[]).some(u=>u?.reason==='managed-memory-width-unresolved')?[{reason:'managed-memory-width-unresolved',categories:['memory']}]:[])];
+  const completeness=hasUnresolvedWidth?'partial':old.completeness;
+  const semanticIr=createSemanticIrFunction({...old,blocks,nodes,values,unknowns,completeness}, options);
   return {...lowered,semanticIr,ssa:buildSemanticSsa(semanticIr,lowered.cfg,options)};
 }
 

@@ -265,3 +265,34 @@ test('transitive caller BFS attenuation keeps direct string-ref seed above unver
   const res = await pinpointFunction({ goal, ranked, program, symbols, functionCount: 100, limit: 5 });
   assert.equal(res.candidates[0]?.addr, directFn, 'direct string-ref seed must outrank unverified zero-string 1-hop caller');
 });
+
+test('#9922: transitive caller BFS does not bypass attenuation when seed inheritedLogOdds <= 0', async () => {
+  const goal = parseGoal('customtoken');
+  const zeroSeedFn = 0x7000n;
+  const callerFn = 0x7100n;
+  const program = {
+    callersOf(addr) {
+      return BigInt(addr) === zeroSeedFn ? [{ addr: callerFn, site: 0x7110n, count: 1, edgeKind: 'direct' }] : [];
+    },
+    indirectCallersOf() { return []; },
+    functionRange(addr) {
+      const a = BigInt(addr);
+      return { start: a, end: a + 0x100n };
+    },
+  };
+  const symbols = { nameAt: () => null, functionCount: 100 };
+  // Zero direct positive evidence -> directLogOddsOf(seed) === 0
+  const ranked = [{
+    addr: zeroSeedFn,
+    name: null,
+    score: 0,
+    reasons: [],
+    strings: [],
+  }];
+  const res = await pinpointFunction({ goal, ranked, program, symbols, functionCount: 100, limit: 5 });
+  const callerCand = res.candidates.find((c) => c.addr === callerFn);
+  assert.ok(callerCand, 'caller candidate should be discovered');
+  const calleeEv = callerCand.evidence.find((e) => e.code === 'fn-callee-match');
+  assert.ok(calleeEv, 'fn-callee-match item should be present');
+  assert.equal(calleeEv.strength, 0, 'inheritedLogOdds <= 0 must not bypass decay to rawStrength');
+});

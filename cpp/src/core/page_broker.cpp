@@ -21,10 +21,6 @@ bool is_valid_profile_tier(uint32_t profile_tier) {
 
 }  // namespace
 
-PageBroker::PageBroker() {
-  clear_tracking_tables();
-}
-
 uint32_t PageBroker::default_soft_limit_for_profile(uint32_t profile_tier) {
   return (profile_tier == HEX_PROFILE_DESKTOP) ? kDefaultDesktopSoftLimitBytes
                                                : kDefaultMobileSoftLimitBytes;
@@ -108,6 +104,12 @@ HexStatus PageBroker::init_native(uint8_t* backing,
 }
 
 HexStatus PageBroker::init_wasm(uint32_t profile_tier, uint32_t soft_limit_bytes) {
+  return init_wasm_at(0u, profile_tier, soft_limit_bytes);
+}
+
+HexStatus PageBroker::init_wasm_at(uint32_t min_start_page,
+                                   uint32_t profile_tier,
+                                   uint32_t soft_limit_bytes) {
   if (!is_valid_profile_tier(profile_tier)) {
     return HEX_ERR_INVALID_ARG;
   }
@@ -118,12 +120,27 @@ HexStatus PageBroker::init_wasm(uint32_t profile_tier, uint32_t soft_limit_bytes
 
 #if defined(__wasm__)
   const uint32_t cur_pages = static_cast<uint32_t>(__builtin_wasm_memory_size(0));
+  uint32_t start_page = (min_start_page > cur_pages) ? min_start_page : cur_pages;
+  if (start_page > limit_pages) {
+    return HEX_ERR_OOM;
+  }
+  if (start_page > cur_pages) {
+    const uint32_t delta = start_page - cur_pages;
+    if (__builtin_wasm_memory_grow(0, static_cast<int32_t>(delta)) < 0) {
+      return HEX_ERR_OOM;
+    }
+    const uint32_t after = static_cast<uint32_t>(__builtin_wasm_memory_size(0));
+    if (after < start_page) {
+      return HEX_ERR_OOM;
+    }
+    start_page = after;
+  }
   aligned_base_ = nullptr;
   profile_tier_ = profile_tier;
   soft_limit_pages_ = limit_pages;
-  base_page_ = cur_pages;
-  committed_pages_ = cur_pages;
-  next_page_ = cur_pages;
+  base_page_ = start_page;
+  committed_pages_ = start_page;
+  next_page_ = start_page;
   capacity_pages_ = 65536u;  // 4 GiB wasm32 architectural ceiling
   grow_count_ = 0u;
   wasm_mode_ = true;
@@ -131,6 +148,7 @@ HexStatus PageBroker::init_wasm(uint32_t profile_tier, uint32_t soft_limit_bytes
   clear_tracking_tables();
   return HEX_OK;
 #else
+  (void)min_start_page;
   (void)limit_pages;
   return HEX_ERR_UNSUPPORTED;
 #endif

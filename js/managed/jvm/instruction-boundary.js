@@ -21,7 +21,7 @@ function fixedLength(opcode) {
     opcode === 0xa9 || opcode === 0xbc
   ) return 2;
 
-  if (opcode <= 0xca || opcode === 0xfe || opcode === 0xff) return 1;
+  if (opcode <= 0xc9) return 1;
   return null;
 }
 
@@ -51,6 +51,12 @@ function decodeLookupSwitch(bytecode, view, start) {
   const pairs = readI32(view, pos + 4);
   const remaining = bytecode.length - (pos + 8);
   if (pairs < 0 || pairs > Math.floor(remaining / 8)) return malformedBoundary(bytecode, start);
+  let prevMatch = null;
+  for (let i = 0; i < pairs; i++) {
+    const match = readI32(view, pos + 8 + i * 8);
+    if (prevMatch !== null && match <= prevMatch) return malformedBoundary(bytecode, start);
+    prevMatch = match;
+  }
   return Object.freeze({ end: pos + 8 + pairs * 8, complete: true, start });
 }
 
@@ -88,6 +94,9 @@ export function decodeJvmInstructionBoundary(bytecode, start) {
     return malformedBoundary(bytecode, start);
   }
   if (opcode === 0xba && (bytecode[start + 3] !== 0 || bytecode[start + 4] !== 0)) {
+    return malformedBoundary(bytecode, start);
+  }
+  if (opcode === 0xbc && (bytecode[start + 1] < 4 || bytecode[start + 1] > 11)) {
     return malformedBoundary(bytecode, start);
   }
 

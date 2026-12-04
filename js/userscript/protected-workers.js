@@ -6,6 +6,7 @@ const HEX_ENGINE_WASM_BOOTSTRAP = '__hex_engine_wasm__';
 const PROTECTED_LOGICAL_ORIGIN = 'https://hex.invalid';
 const NESTED_WORKER_BOOTSTRAP = '__hex_nested_worker_runtime__';
 const PLATFORM_WORKER = 'js/platform/worker.js';
+const ENGINE_WORKER = 'js/platform/engine-worker.js';
 const X86_REVALIDATION_WORKER = 'js/targets/architecture/x86_64/semantic-revalidation-worker.js';
 const CAPSTONE_CLASSIC_WORKERS = new Set([
   'js/worker.js',
@@ -72,7 +73,12 @@ export function installProtectedWorkers() {
     function HexWorker(value, options) {
       const path = logicalPath(value, hostLocation);
       const local = path && urls.get(path);
-      const worker = new NativeWorker(local || value, options);
+      // Only this integrity-bound asset is an IIFE. Keep caller options
+      // unchanged for every unbound/remote Worker and other embedded Workers.
+      const resolvedOptions = local && path === ENGINE_WORKER
+        ? { ...options, type: 'classic' }
+        : options;
+      const worker = new NativeWorker(local || value, resolvedOptions);
 
       /* In the ChatGPT sandbox these workers themselves run from blob: URLs.
          WebKit has repeatedly been fragile when Emscripten then fetches another

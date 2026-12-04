@@ -31,8 +31,14 @@ function toBigInt(value) {
   return null;
 }
 
-function intervalRelation(startA, sizeA, startB, sizeB) {
+const U64_LIMIT = 1n << 64n;
+
+function intervalRelation(startA, sizeA, startB, sizeB, wrapLimit = null) {
   if (startA == null || startB == null || sizeA == null || sizeB == null) return 'unknown';
+  if (wrapLimit != null && (startA < 0n || startB < 0n || sizeA <= 0n || sizeB <= 0n
+      || startA + sizeA > wrapLimit || startB + sizeB > wrapLimit)) {
+    return 'may';
+  }
   if (startA === startB && sizeA === sizeB) return 'must';
   if (startA + sizeA <= startB || startB + sizeB <= startA) return 'no';
   return 'may';
@@ -99,7 +105,7 @@ export function aliasMemoryRegions(a, b) {
       return intervalRelation(toBigInt(a.offset), widthBytes(a), toBigInt(b.offset), widthBytes(b));
     }
     if (a.kind === 'global-absolute') {
-      return intervalRelation(toBigInt(a.address), widthBytes(a), toBigInt(b.address), widthBytes(b));
+      return intervalRelation(toBigInt(a.address), widthBytes(a), toBigInt(b.address), widthBytes(b), U64_LIMIT);
     }
     if (a.kind === 'rooted-offset') {
       if (!a.rootEntityId || !b.rootEntityId) return 'unknown';

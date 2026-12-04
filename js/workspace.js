@@ -28,6 +28,8 @@ const MAX_PROJECT_FINDINGS=1000;
 const MAX_DIFF_FUNCTIONS=350000;
 const PROJECT_LANGUAGES=new Set(['ja','en']);
 const PROJECT_TEXT_SIZES=new Set(['s','m','l','xl']);
+const PROJECT_THEMES=new Set(['system','light','dark']);
+const PROJECT_NOTE_STYLES=new Set(['ja','pseudo','both']);
 
 function safeLocalStorage(){
   try{return globalThis.localStorage??null;}catch{return null;}
@@ -94,6 +96,24 @@ function applyWorkspaceAnalysisSettings(app,settings){
   if(PROJECT_TEXT_SIZES.has(settings.textSize)){
     if(typeof app?.setTextSize==='function')app.setTextSize(settings.textSize);
     else if(app?.prefs)app.prefs.textSize=settings.textSize;
+  }
+  if(PROJECT_THEMES.has(settings.theme)){
+    if(typeof app?.setTheme==='function')app.setTheme(settings.theme);
+    else{
+      if(app?.prefs)app.prefs.theme=settings.theme;
+      app?.store?.set?.({theme:settings.theme});
+    }
+  }
+  if(typeof settings.hexJoined==='boolean'){
+    if(typeof app?.setHexJoined==='function')app.setHexJoined(settings.hexJoined);
+    else{
+      if(app?.prefs)app.prefs.hexJoined=settings.hexJoined;
+      app?.store?.set?.({hexJoined:settings.hexJoined});
+    }
+  }
+  if(PROJECT_NOTE_STYLES.has(settings.noteStyle)){
+    if(typeof app?.setNoteStyle==='function')app.setNoteStyle(settings.noteStyle);
+    else if(app?.prefs)app.prefs.noteStyle=settings.noteStyle;
   }
 }
 
@@ -246,7 +266,7 @@ export function snapshotWorkspace(app, identity){
     evidence:safeEvidence(app),
     investigationSessions:safeSessions,
     agentAnswers:safeTurns.filter((t)=>t.role==='assistant'&&t.status==='done'),
-    analysisSettings:{ language:app?.prefs?.lang||null, explain:app?.prefs?.explain??null, textSize:app?.prefs?.textSize||null },
+    analysisSettings:{ language:app?.prefs?.lang||null, explain:app?.prefs?.explain??null, textSize:app?.prefs?.textSize||null, theme:app?.prefs?.theme??app?.store?.get?.('theme')??null, hexJoined:typeof app?.prefs?.hexJoined==='boolean'?app.prefs.hexJoined:(typeof app?.store?.get?.('hexJoined')==='boolean'?app.store.get('hexJoined'):null), noteStyle:app?.prefs?.noteStyle||null },
     navigation:{
       currentFunction:app?.store?.get?.('currentAddress')??null,
       history:(navigation?.entries||[]).slice(-500),
@@ -638,6 +658,7 @@ export class ProductWorkspace{
     idb=null,
     onAutosaveError=null,
     onAutosaveSuccess=null,
+    onRestoreError=null,
     autosaveDebounceMs=250,
   }={}){
     this.app=app;
@@ -646,6 +667,7 @@ export class ProductWorkspace{
     this.idb=idb||null;
     this.onAutosaveError=typeof onAutosaveError==='function'?onAutosaveError:null;
     this.onAutosaveSuccess=typeof onAutosaveSuccess==='function'?onAutosaveSuccess:null;
+    this.onRestoreError=typeof onRestoreError==='function'?onRestoreError:null;
     this.autosaveDebounceMs=Number.isFinite(autosaveDebounceMs)&&autosaveDebounceMs>=0?autosaveDebounceMs:250;
     this.lastAutosaveError=null;
     this._autosaveTimer=null;
@@ -715,7 +737,7 @@ export class ProductWorkspace{
     const saved=await this._loadLocal(nextIdentity);
     if(isSuperseded()){if(sequence===this.bindSequence){this._resetBoundState({flushPending:false});this.identity=null;}return null;}
     this.identity=nextIdentity;
-    if(saved){const ok=sameProjectIdentity(saved,this.identity);if(ok.ok){try{applyWorkspaceProject(this.app,saved);this.project=saved;this.app.project=saved;}catch { recordFallback('workspace:catch_L717'); }}}
+    if(saved){const ok=sameProjectIdentity(saved,this.identity);if(ok.ok){try{applyWorkspaceProject(this.app,saved);this.project=saved;this.app.project=saved;}catch(error){ recordFallback('workspace:catch_L717'); this.onRestoreError?.(error); }}}
     if(!this.project)this.project=snapshotWorkspace(this.app,this.identity);
     this.app.project=this.project;
     return this.project;
@@ -823,7 +845,13 @@ export class ProductWorkspace{
     }
     const result=await this._autosavePromise;
     if(this.idb&&typeof this.idb.flush==='function'){
-      await this.idb.flush();
+      try{
+        await this.idb.flush();
+      }catch(error){
+        this.lastAutosaveError=error;
+        this.onAutosaveError?.(error);
+        return false;
+      }
     }
     return result;
   }
@@ -863,7 +891,7 @@ export class ProductWorkspace{
           const rec=await this.idb.loadProject(key);
           const raw=typeof rec==='string'?rec:rec?.payload;
           if(raw)return parseHexProject(raw);
-        }catch { recordFallback('workspace:catch_L865'); }
+        }catch(error){ recordFallback('workspace:catch_L865'); this.onRestoreError?.(error); }
       }
     }
     if(!this.storage)return null;
@@ -871,7 +899,7 @@ export class ProductWorkspace{
       try{
         const raw=this.storage.getItem(key);
         if(raw)return parseHexProject(raw);
-      }catch { recordFallback('workspace:catch_L873'); }
+      }catch(error){ recordFallback('workspace:catch_L873'); this.onRestoreError?.(error); }
     }
     return null;
   }

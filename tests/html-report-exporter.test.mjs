@@ -335,9 +335,9 @@ test('exportHtmlReport: UTF-8 byte budget truncates cleanly with well-formed HTM
   assert.equal((res.html.match(/<main\b/g) || []).length, (res.html.match(/<\/main>/g) || []).length);
 });
 
-test('export-interop.js: html-report format, read-only applyImport, downloadBaseName, all 6 downloads & 64 KiB DOM cap', () => {
+test('export-interop.js: html-report format, read-only applyImport, downloadBaseName, all 7 downloads & 64 KiB DOM cap', () => {
   assert.ok(EXPORT_FORMATS.includes('html-report'));
-  assert.equal(EXPORT_FORMATS.length, 6);
+  assert.equal(EXPORT_FORMATS.length, 7);
 
   // Build a model large enough that html-report exceeds 64 KiB
   const manyFuncs = [];
@@ -397,13 +397,14 @@ test('export-interop.js: html-report format, read-only applyImport, downloadBase
   assert.equal(downloads[0].mimeType, 'text/html;charset=utf-8');
   assert.equal(downloads[0].text, snapHtml.previewText);
 
-  // Verify all other 5 formats download cleanly (including binary decode for binexport2)
+  // Verify all other 6 formats download cleanly (including binary decode for binexport2)
   const expectedExt = {
     'c-header': '.h',
     'interop-json': '.interop.json',
     'dwarf-json': '.dwarf.json',
     'hexdb-delta-v2': '.hexdelta.json',
     binexport2: '.BinExport',
+    'frida-script': '.frida.js',
   };
   for (const [fmt, ext] of Object.entries(expectedExt)) {
     ctrl.setFormat(fmt);

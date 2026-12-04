@@ -37,6 +37,22 @@ export function plainFieldName(name) {
   return String(name || '').replace(/^_+/, '');
 }
 
+/** 同一クラス内で plainFieldName が衝突する ivar を判別し、衝突時は元の名前を保持する。 */
+export function ivarDisplayName(ivars, iv) {
+  const raw = String(iv?.name || '');
+  const plain = plainFieldName(raw);
+  if (!plain) return raw;
+  if (!Array.isArray(ivars) || ivars.length < 2) return plain;
+  let count = 0;
+  for (const item of ivars) {
+    if (plainFieldName(item?.name) === plain) {
+      count++;
+      if (count > 1) return raw || plain;
+    }
+  }
+  return plain;
+}
+
 function normalizeAddressKey(value) {
   if (value == null) return null;
   if (typeof value === 'bigint') return value.toString();
@@ -111,10 +127,12 @@ export class FieldIndex {
       const ivars = (c.ivars || []).filter((iv) =>
         objcIvarRangeWithinInstance(iv?.offset, iv?.size ?? null, c.instanceSize));
       for (const iv of ivars) {
-        const ivOff = Number(iv.offset);
-        byOffset.set(ivOff, iv);
-        if (iv.offset != null && Number.isFinite(ivOff)) {
-          if (ivOff < minOwnOffset) minOwnOffset = ivOff;
+        if (iv.offset != null) {
+          const ivOff = Number(iv.offset);
+          if (Number.isFinite(ivOff)) {
+            byOffset.set(ivOff, iv);
+            if (ivOff < minOwnOffset) minOwnOffset = ivOff;
+          }
         }
         if (iv.offsetVar != null) {
           const offsetKey = normalizeAddressKey(iv.offsetVar);
@@ -184,6 +202,7 @@ export class FieldIndex {
         byOffset,
         methods: c.methods || [],
         classMethods: c.classMethods || [],
+        protocols: Array.isArray(c.protocols) ? c.protocols : [],
         addr: c.addr,
       };
       this.classes.set(c.name, entry);

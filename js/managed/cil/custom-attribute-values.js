@@ -67,6 +67,25 @@ function fullTypeName(row) {
 }
 
 const NESTED_ENCLOSING_CACHE = new WeakMap();
+const TYPE_DEF_NAME_INDEX_CACHE = new WeakMap();
+
+function typeDefNameIndex(context) {
+  const types = context?.types;
+  if (!Array.isArray(types)) return new Map();
+  let index = TYPE_DEF_NAME_INDEX_CACHE.get(types);
+  if (index === undefined) {
+    index = new Map();
+    for (const type of types) {
+      context.admission?.chargeOperations(1);
+      const name = typeDefFullName(type, context);
+      if (name == null) continue;
+      if (index.has(name)) index.set(name, null);
+      else index.set(name, type);
+    }
+    TYPE_DEF_NAME_INDEX_CACHE.set(types, index);
+  }
+  return index;
+}
 function enclosingRidForTypeDef(type, context) {
   if (typeof type?.enclosingTypeToken === 'string' && /^0x02[0-9a-f]{6}$/i.test(type.enclosingTypeToken)) {
     return Number.parseInt(type.enclosingTypeToken.slice(4), 16);
@@ -178,9 +197,10 @@ function enumBySerializedName(serializedName, context, cache) {
     return coreEnum;
   }
   if (assemblyName != null && assemblyName !== context.assembly?.name) fail('cil-customattribute-value-invalid');
-  const matches = context.types.filter(type => typeDefFullName(type, context) === name);
-  if (matches.length !== 1) fail('cil-customattribute-value-invalid');
-  try { return enumUnderlyingForTypeDef({ table:0x02, rid:matches[0].rid, row:matches[0] }, context, cache); }
+  context.admission?.chargeOperations(1);
+  const match = typeDefNameIndex(context).get(name) ?? null;
+  if (match == null) fail('cil-customattribute-value-invalid');
+  try { return enumUnderlyingForTypeDef({ table:0x02, rid:match.rid, row:match }, context, cache); }
   catch { fail('cil-customattribute-value-invalid'); }
 }
 
@@ -266,6 +286,7 @@ function parseFieldOrPropType(bytes, position, context, enumCache, allowArray = 
 }
 
 function consumeValue(bytes, position, type, context, enumCache, depth = 0) {
+  context.admission?.chargeOperations(1);
   if (depth > 32) fail('cil-customattribute-value-invalid');
   if (type.kind === 'scalar' || type.kind === 'enum') {
     if (type.width > bytes.length - position) fail('cil-customattribute-value-invalid');
@@ -308,6 +329,7 @@ export function decodeCilCustomAttributeValue(rawValue, constructorSignatureByte
   position += 2;
   if (numNamed > rawValue.length - position) fail('cil-customattribute-value-invalid');
   for (let i = 0; i < numNamed; i++) {
+    context.admission?.chargeOperations(1);
     if (rawValue[position] !== 0x53 && rawValue[position] !== 0x54) fail('cil-customattribute-value-invalid');
     position++;
     const namedType = parseFieldOrPropType(rawValue, position, context, enumCache);

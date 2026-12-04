@@ -209,7 +209,7 @@ export async function executeTurn(input = {}, options = {}) {
       : budget.timeoutMs;
     const monotonicNow = createMonotonicClock(resolveMonotonicClock(options.clock, options.monotonicNow, options.now));
     const started = monotonicNow(), activity = [], observations = [];
-    let modelCalls = 0, toolCalls = 0, contextBytes = 0, plan = null, decision = null, limitReason = null;
+    let modelCalls = 0, toolCalls = 0, contextBytes = 0, plan = null, decision = null, limitReason = null, turnFailure = null;
     let providerControlledDecision = false;
     let deterministicDecisionProvenance = false;
     let wireUsage = { semanticContextBytes: 0, toolSchemaBytes: 0, historyBytes: 0, wireBytes: 0, estimatedInputTokens: 0 };
@@ -222,6 +222,7 @@ export async function executeTurn(input = {}, options = {}) {
     this.activeControllers.add(turnController);
     const signal = turnController.signal;
     const addActivity = (event) => {
+      // clock-ok: activity event timestamp metadata
       const value = { ...event, timestamp: event.timestamp || new Date().toISOString() };
       activity.push(value); if (typeof options.onActivity === 'function') options.onActivity(value);
     };
@@ -450,6 +451,7 @@ export async function executeTurn(input = {}, options = {}) {
         const hadDecisionBeforeFallback = decision != null;
         if (!decision) decision = deterministicDecision(plan, request, normalized);
         if (!hadDecisionBeforeFallback) deterministicDecisionProvenance = true;
+        if (!plan?.best) turnFailure = normalized;
       }
 
       assertLiveBindingsUnchanged(this.localContext, snapshot);
@@ -487,7 +489,13 @@ export async function executeTurn(input = {}, options = {}) {
           assertTurnFresh();
         }
       };
-      await persistWithBindingCheck(() => this.sessionStore.appendMessage(session.id, { role: 'assistant', content: result.answer }));
+      if (turnFailure) {
+        const failureText = humanError(turnFailure);
+        // The presented answer already carries this label plus the evidence note.
+        result.error = failureText;
+      } else {
+        await persistWithBindingCheck(() => this.sessionStore.appendMessage(session.id, { role: 'assistant', content: result.answer }));
+      }
       const confirmedAnswerEvidence = finalAnswerAuthorityEvidence(
         result.evidence,
         claimedAddresses(decision.answer, request.goal),

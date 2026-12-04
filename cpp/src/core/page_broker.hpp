@@ -84,7 +84,7 @@ struct PageBrokerStats {
 //   up to a 64 KiB boundary so the identical API is unit-testable natively.
 class PageBroker {
  public:
-  PageBroker();
+  constexpr PageBroker() = default;
 
   // Initialize broker over a native backing buffer (aligned up to 64 KiB internally).
   // `soft_limit_bytes == 0` selects the profile default (64 MiB Mobile / 256 MiB Desktop).
@@ -96,6 +96,12 @@ class PageBroker {
   // Initialize broker over WASM linear memory 0 (no-op error on native builds).
   HexStatus init_wasm(uint32_t profile_tier = HEX_PROFILE_MOBILE,
                       uint32_t soft_limit_bytes = 0u);
+
+  // Initialize broker over WASM linear memory 0 starting at or above `min_start_page`
+  // so the broker region is strictly disjoint from prior reserved windows.
+  HexStatus init_wasm_at(uint32_t min_start_page,
+                         uint32_t profile_tier = HEX_PROFILE_MOBILE,
+                         uint32_t soft_limit_bytes = 0u);
 
   // Configure runtime profile tier and optional soft limit override (bytes, >= 64 KiB).
   // If `soft_limit_bytes == 0`, uses profile default (64 MiB Mobile / 256 MiB Desktop).
@@ -162,7 +168,7 @@ class PageBroker {
     uint32_t start_page = 0u;
     uint32_t page_count = 0u;
     uint32_t tag_id = 0u;
-    uint32_t generation = 0u;
+    uint32_t generation = 1u;
     RegionKind kind = RegionKind::LEASE;
     uint8_t active = 0u;
   };

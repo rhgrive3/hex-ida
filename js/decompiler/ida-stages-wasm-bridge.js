@@ -14,7 +14,7 @@ export const HEX_WEBS_NODE_IS_FOR  = 1 << 1;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-function getWasmExports(domain, exportName, opts = null) {
+export function getWasmExports(domain, exportName, opts = null, requireScratch = false) {
   const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
   if (forced === 'js' || (forced !== 'wasm' && getEngineMode() === 'js')) {
     recordFallback(`${domain}:wasm_disabled`);
@@ -25,7 +25,9 @@ function getWasmExports(domain, exportName, opts = null) {
     return null;
   }
   const ex = getHexEngineExports(opts);
-  if (!ex || typeof ex[exportName] !== 'function' || !ex.memory) {
+  if (!ex || typeof ex[exportName] !== 'function' || !ex.memory
+      || (requireScratch && (typeof ex.hex_engine_scratch_alloc !== 'function'
+        || typeof ex.hex_engine_scratch_reset !== 'function'))) {
     recordFallback(`${domain}:wasm_unavailable`);
     return null;
   }
@@ -253,6 +255,14 @@ export function frameSlotRefMatchesWasm(code, base, off, opts = null) {
   const ex = getWasmExports('ida_frame', 'hex_frame_slot_ref_matches', opts);
   if (!ex) return null;
   if (base !== 'sp' && base !== 'x29') return null;
+  let offBig;
+  if (typeof off === 'bigint') {
+    offBig = BigInt.asIntN(64, off);
+  } else if (typeof off === 'number' && Number.isFinite(off)) {
+    offBig = BigInt.asIntN(64, BigInt(Math.trunc(off)));
+  } else {
+    return null;
+  }
   const s = String(code ?? '');
   try {
     const bytes = textEncoder.encode(s);
@@ -263,7 +273,7 @@ export function frameSlotRefMatchesWasm(code, base, off, opts = null) {
       return null;
     }
     if (bytes.length > 0) new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
-    const hit = ex.hex_frame_slot_ref_matches(ptr, bytes.length >>> 0, base === 'x29' ? 1 : 0, BigInt(Math.trunc(off))) >>> 0;
+    const hit = ex.hex_frame_slot_ref_matches(ptr, bytes.length >>> 0, base === 'x29' ? 1 : 0, offBig) >>> 0;
     recordWasmCall('ida_frame');
     return hit !== 0;
   } catch {
@@ -334,7 +344,7 @@ export function ptrScanSpansWasm(code, elemTypeFn, opts = null) {
     recordWasmCall('ida_pointers');
     if (rc === 0) return [];
     const dv = new DataView(ex.memory.buffer, outPtr, rc * 20);
-    const spans = new Array(rc);
+    const rawSpans = new Array(rc);
     for (let i = 0; i < rc; i++) {
       const base = i * 20;
       const start = dv.getUint32(base, true);
@@ -344,18 +354,22 @@ export function ptrScanSpansWasm(code, elemTypeFn, opts = null) {
       const typeLen = dv.getUint16(base + 16, true);
       const flags = dv.getUint8(base + 19);
       const rawType = s.slice(typeOff, typeOff + typeLen).replace(/\s+/g, ' ').trim();
-      spans[i] = {
+      rawSpans[i] = {
         kind: (flags & HEX_PTR_SPAN_DEREF) ? 'deref' : 'cast',
         start,
         end,
         opStart,
         opEnd: end,
         rawType,
-        elem: elemTypeFn(rawType),
         isConst: (flags & HEX_PTR_SPAN_CONST) !== 0,
         operand: s.slice(opStart, end),
         parenthesized: (flags & HEX_PTR_SPAN_PARENS) !== 0,
       };
+    }
+    const spans = new Array(rc);
+    for (let i = 0; i < rc; i++) {
+      const rs = rawSpans[i];
+      spans[i] = { ...rs, elem: elemTypeFn(rs.rawType) };
     }
     return spans;
   } catch {

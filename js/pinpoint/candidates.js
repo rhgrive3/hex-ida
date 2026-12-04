@@ -94,11 +94,12 @@ function normalizeSwiftIvar(className, f, index, swiftKind = null) {
     ? f.name
     : (typeof f.fieldName === 'string' && f.fieldName ? f.fieldName : null);
   if (!name) return null;
-  const offset = Number.isSafeInteger(f.offset) ? f.offset : null;
+  const offset = Number.isSafeInteger(f.offset) && f.offset >= 0 ? f.offset : null;
   const size = Number.isSafeInteger(f.size) && f.size > 0 ? f.size : null;
   return {
     name,
     offset,
+    physicalOffsetKnown: offset !== null,
     size,
     type: f.type || { kind: 'unknown', raw: f.mangledType || f.rawType || null },
     mangledType: f.mangledType || f.rawType || null,
@@ -209,11 +210,12 @@ function normalizeCxxMemberIvar(className, m, index) {
       ? m.memberName
       : (typeof m.fieldName === 'string' && m.fieldName ? m.fieldName : null));
   if (!name) return null;
-  const offset = Number.isSafeInteger(m.offset) ? m.offset : null;
+  const offset = Number.isSafeInteger(m.offset) && m.offset >= 0 ? m.offset : null;
   const size = Number.isSafeInteger(m.size) && m.size > 0 ? m.size : null;
   const iv = {
     name,
     offset,
+    physicalOffsetKnown: offset !== null,
     size,
     type: m.type || { kind: 'unknown', raw: m.rawType || null },
     property: m.property || null,

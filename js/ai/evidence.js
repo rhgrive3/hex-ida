@@ -34,6 +34,7 @@ function firstAddress(value) {
  * （fail-closed）。canonical 側の createdAt は string しか受理しない。
  */
 function evidenceTimestamp(value) {
+  // clock-ok: evidence timestamp serialization/cloning
   if (value == null || value === '') return new Date().toISOString();
   if (typeof value !== 'string') throw new TypeError('evidence-invalid-timestamp');
   return value;
@@ -128,6 +129,7 @@ function cloneOwned(value, seen = new WeakMap()) {
     copy = new SharedArrayBuffer(length);
     new Uint8Array(copy).set(new Uint8Array(value));
   } else if (tag === '[object Date]') {
+    // clock-ok: evidence timestamp serialization/cloning
     copy = new Date(Date.prototype.getTime.call(value));
   } else if (tag === '[object Map]') {
     copy = new Map();

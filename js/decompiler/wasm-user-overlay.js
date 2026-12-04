@@ -34,7 +34,36 @@ const C_KEYWORDS = new Set([
   'false', 'NULL', 'nil', 'nullptr', 'class', 'namespace', 'template',
 ]);
 
-const SIG_LINE_RE = /^(\s*)(.+?(?:\s+|\s*\*+\s*))([-+]\[[^\]]+\]|[A-Za-z_$~][A-Za-z0-9_$:<>~-]*)\s*\(([^)]*)\)\s*(\{?\s*(?:\/\/.*|\/\*.*\*\/)?)$/;
+const SIG_HEAD_RE = /^(\s*)(.+?(?:\s+|\s*\*+\s*))([-+]\[[^\]]+\]|[A-Za-z_$~][A-Za-z0-9_$:<>~-]*)\s*\(/;
+const SIG_TAIL_RE = /^\s*(\{?\s*(?:\/\/.*|\/\*.*\*\/)?)$/;
+
+function matchSignatureLine(line) {
+  if (typeof line !== 'string') return null;
+  const hm = SIG_HEAD_RE.exec(line);
+  if (!hm) return null;
+  const openIdx = hm[0].length - 1;
+  let depth = 0;
+  let closeIdx = -1;
+  let inQuote = null;
+  for (let i = openIdx; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inQuote) {
+      if (ch === '\\' && i + 1 < line.length) { i += 1; continue; }
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { inQuote = ch; continue; }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) { closeIdx = i; break; }
+    }
+  }
+  if (closeIdx < 0) return null;
+  const tm = SIG_TAIL_RE.exec(line.slice(closeIdx + 1));
+  if (!tm) return null;
+  return [line, hm[1], hm[2], hm[3], line.slice(openIdx + 1, closeIdx), tm[1]];
+}
 const CALLING_CONV_RE = /\b(__fastcall|__cdecl|__stdcall|__thiscall|__swiftcall|__swiftthrows|__usercall)\b/g;
 
 const MAX_OBJC_DEPTH = 12;
@@ -64,6 +93,7 @@ function sanitizeIdentifier(raw) {
   if (!trimmed || /[\r\n]/.test(trimmed) || trimmed.includes('/*') || trimmed.includes('*/')) {
     return null;
   }
+  if (C_KEYWORDS.has(trimmed)) return null;
   return VALID_IDENT_RE.test(trimmed) ? trimmed : null;
 }
 
@@ -389,7 +419,7 @@ function lookupType(index, funcAddrBig, rawFuncAddr, slot) {
 
 /* ── String / Comment / Hex-Literal Safe Scanner ────────────────────────── */
 
-function scanLineCodeState(str, initialInBlockComment = false) {
+export function scanLineCodeState(str, initialInBlockComment = false, preserveQuotes = false) {
   const mask = new Uint8Array(str.length);
   let codeOnly = '';
   let inBlockComment = initialInBlockComment;
@@ -407,9 +437,9 @@ function scanLineCodeState(str, initialInBlockComment = false) {
       continue;
     }
     if (inQuote) {
-      codeOnly += ' ';
+      codeOnly += preserveQuotes ? ch : ' ';
       if (ch === '\\' && i + 1 < str.length) {
-        codeOnly += ' ';
+        codeOnly += preserveQuotes ? str[i + 1] : ' ';
         i += 1;
       } else if (ch === inQuote) {
         inQuote = null;
@@ -418,7 +448,7 @@ function scanLineCodeState(str, initialInBlockComment = false) {
     }
     if (ch === '"' || ch === "'") {
       inQuote = ch;
-      codeOnly += ' ';
+      codeOnly += preserveQuotes ? ch : ' ';
       continue;
     }
     if (ch === '/' && str[i + 1] === '/') {
@@ -568,7 +598,7 @@ function collectCodeIdentifiers(rawLines) {
 
 function findSignatureLineIndex(rawLines, metaLines) {
   if (Array.isArray(metaLines) && metaLines.length === rawLines.length) {
-    const sigIdx = metaLines.findIndex((l, idx) => l && l.kind === 'sig' && SIG_LINE_RE.test(rawLines[idx]));
+    const sigIdx = metaLines.findIndex((l, idx) => l && l.kind === 'sig' && matchSignatureLine(rawLines[idx]) !== null);
     if (sigIdx >= 0) return sigIdx;
   }
   let inBlockComment = false;
@@ -578,7 +608,7 @@ function findSignatureLineIndex(rawLines, metaLines) {
     const trimmed = codeOnly.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('typedef ')) continue;
     if (trimmed.endsWith(';')) continue;
-    if (SIG_LINE_RE.test(rawLines[i])) return i;
+    if (matchSignatureLine(rawLines[i]) !== null) return i;
   }
   return -1;
 }
@@ -630,6 +660,9 @@ function parseParamEntry(paramStr) {
   const typePart = m[1].trim();
   const namePart = m[2];
   const arrSuffix = m[3] || '';
+  if (C_KEYWORDS.has(namePart)) {
+    return { raw: trimmed, type: trimmed, name: null };
+  }
   if (!typePart) return { raw: trimmed, type: '', name: namePart };
   return { raw: trimmed, type: typePart, name: namePart, arrSuffix };
 }
@@ -641,7 +674,7 @@ function formatTypedDecl(typeStr, name, arrSuffix = '') {
 }
 
 function rewriteSignatureLine(line, { funcNameOverride, retTypeOverride, paramTypeResolver }) {
-  const m = SIG_LINE_RE.exec(line);
+  const m = matchSignatureLine(line);
   if (!m) return { line, paramTypes: new Map(), paramNames: [] };
   const [, leadWs, retPrefixRaw, origFnName, paramsRaw, trail] = m;
   let retPrefix = retPrefixRaw.trim();
@@ -914,7 +947,7 @@ function collectOriginalNonBytePtrVars(rawLines, sigIdx, varRenameMap) {
     if (renamed) out.add(renamed);
   };
   if (sigIdx >= 0 && rawLines[sigIdx]) {
-    const sm = SIG_LINE_RE.exec(rawLines[sigIdx]);
+    const sm = matchSignatureLine(rawLines[sigIdx]);
     if (sm && sm[4]) {
       for (const param of splitTopLevelCommas(sm[4])) {
         const parsed = parseParamEntry(param);
@@ -1054,6 +1087,17 @@ function splitObjcReceiverAndMessage(inner) {
       i += 1;
       continue;
     }
+    if (ch === '/' && s[i + 1] === '*') {
+      const endCmt = s.indexOf('*/', i + 2);
+      if (endCmt < 0) return null;
+      if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+        const receiver = s.slice(0, i).trim();
+        const rest = s.slice(endCmt + 2).trim();
+        if (receiver && rest) return { receiver, rest };
+      }
+      i = endCmt + 2;
+      continue;
+    }
     if (ch === '(') depthParen += 1;
     else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
     else if (ch === '[') depthBracket += 1;
@@ -1062,7 +1106,18 @@ function splitObjcReceiverAndMessage(inner) {
     else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
     else if ((ch === ' ' || ch === '\t') && depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
       const receiver = s.slice(0, i).trim();
-      const rest = s.slice(i).trim();
+      let j = i;
+      while (j < len) {
+        if (s[j] === ' ' || s[j] === '\t') { j += 1; continue; }
+        if (s[j] === '/' && s[j + 1] === '*') {
+          const endCmt = s.indexOf('*/', j + 2);
+          if (endCmt < 0) return null;
+          j = endCmt + 2;
+          continue;
+        }
+        break;
+      }
+      const rest = s.slice(j).trim();
       if (!receiver || !rest) return null;
       return { receiver, rest };
     }
@@ -1071,8 +1126,18 @@ function splitObjcReceiverAndMessage(inner) {
   return null;
 }
 
+function stripLeadingObjcComments(str) {
+  let s = str.trim();
+  while (s.startsWith('/*')) {
+    const end = s.indexOf('*/', 2);
+    if (end < 0) break;
+    s = s.slice(end + 2).trim();
+  }
+  return s;
+}
+
 function parseObjcSelectorAndArgs(msgPart) {
-  const s = msgPart.trim();
+  const s = stripLeadingObjcComments(msgPart);
   if (!s) return null;
 
   // Zero-argument selector: `[recv sel]`
@@ -1099,6 +1164,12 @@ function parseObjcSelectorAndArgs(msgPart) {
       inQuote = ch;
       continue;
     }
+    if (ch === '/' && s[i + 1] === '*') {
+      const endCmt = s.indexOf('*/', i + 2);
+      if (endCmt < 0) return null;
+      i = endCmt + 1;
+      continue;
+    }
     if (ch === '(') depthParen += 1;
     else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
     else if (ch === '[') depthBracket += 1;
@@ -1120,7 +1191,8 @@ function parseObjcSelectorAndArgs(msgPart) {
         const kwStart = j + 1;
         const kw = s.slice(kwStart, i);
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(kw)) continue;
-        if (kwStart === 0 || s[kwStart - 1] === ' ' || s[kwStart - 1] === '\t') {
+        const prevCh = kwStart > 0 ? s[kwStart - 1] : '';
+        if (kwStart === 0 || prevCh === ' ' || prevCh === '\t' || (prevCh === '/' && kwStart >= 2 && s[kwStart - 2] === '*')) {
           kwPositions.push({ kw, start: kwStart, colonIdx: i });
         }
       }
@@ -1329,7 +1401,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   if (cxxInfo.active) {
     const sigParamNames = new Set();
     if (sigIdx >= 0) {
-      const m = SIG_LINE_RE.exec(rawLines[sigIdx]);
+      const m = matchSignatureLine(rawLines[sigIdx]);
       if (m && m[4]) {
         for (const p of splitTopLevelCommas(m[4])) {
           const parsed = parseParamEntry(p);
@@ -1455,10 +1527,19 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
     const isSigLine = i === sigIdx;
 
     if (isSigLine) {
-      const sigMatch = SIG_LINE_RE.exec(line);
+      const sigMatch = matchSignatureLine(line);
       if (sigMatch) {
         const [, leadWs, retPrefix, origFnName, paramsRaw, trail] = sigMatch;
-        const renamedParams = replaceIdentifiersSafe(paramsRaw, varRenameMap, false);
+        const renamedParams = varRenameMap.size > 0
+          ? splitTopLevelCommas(paramsRaw).map((rawParam) => {
+            const parsed = parseParamEntry(rawParam);
+            if (parsed.name && varRenameMap.has(parsed.name)) {
+              const newName = varRenameMap.get(parsed.name);
+              return parsed.type ? formatTypedDecl(parsed.type, newName, parsed.arrSuffix || '') : `${newName}${parsed.arrSuffix || ''}`;
+            }
+            return rawParam.trim();
+          }).join(', ')
+          : paramsRaw;
         const sep = retPrefix.trimEnd().endsWith('*') ? '' : ' ';
         line = `${leadWs}${retPrefix.trimEnd()}${sep}${origFnName}(${renamedParams})${trail}`;
       }

@@ -166,35 +166,62 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return true;
   }
 
+  // CLREX #imm (all four CRm bits are the architecturally ignored hint).
+  if ((w & 0xFFFFF0FFu) == 0xD503305Fu) {
+    d->kind = DEC_CLREX;
+    d->imm_u = static_cast<uint64_t>((w >> 8u) & 15u);
+    return true;
+  }
+
   // PAC hint encodings
   if (w == 0xD503233Fu) {
     d->kind = DEC_PAC;
     d->width = 64u;
+    d->imm_u = w;
     d->subop = PAC_PACIASP;
     return true;
   }
   if (w == 0xD50323BFu) {
     d->kind = DEC_PAC;
     d->width = 64u;
+    d->imm_u = w;
     d->subop = PAC_AUTIASP;
     return true;
   }
   if (w == 0xD503237Fu) {
     d->kind = DEC_PAC;
     d->width = 64u;
+    d->imm_u = w;
     d->subop = PAC_PACIBSP;
     return true;
   }
   if (w == 0xD50323FFu) {
     d->kind = DEC_PAC;
     d->width = 64u;
+    d->imm_u = w;
     d->subop = PAC_AUTIBSP;
     return true;
   }
   if (w == 0xD50320FFu) {
     d->kind = DEC_PAC;
     d->width = 64u;
+    d->imm_u = w;
     d->subop = PAC_XPACLRI;
+    return true;
+  }
+
+  // Zero-modifier LR and x17/x16 HINT encodings. On targets supporting
+  // pointer authentication these are not plain HINT/NOP. Preserve the word
+  // and the explicit register roles, not a guessed address calculation.
+  if (w == 0xD503231Fu || w == 0xD503235Fu || w == 0xD503239Fu || w == 0xD50323DFu ||
+      w == 0xD503211Fu || w == 0xD503215Fu || w == 0xD503219Fu || w == 0xD50321DFu) {
+    const bool uses_ip = (w & 0x200u) == 0u;
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->imm_u = w;
+    d->rd = uses_ip ? 17u : 30u;
+    d->rn = uses_ip ? 16u : 31u;
+    d->subop = uses_ip ? PAC_DATA : PAC_DATA_Z;
     return true;
   }
 
@@ -202,6 +229,7 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
   if (w == 0xD65F0BFFu || w == 0xD65F0FFFu) {
     d->kind = DEC_PAC;
     d->width = 64u;
+    d->imm_u = w;
     d->subop = (w == 0xD65F0BFFu) ? PAC_RETAA : PAC_RETAB;
     return true;
   }
@@ -212,6 +240,7 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     const bool is_key_b = ((w >> 10u) & 1u) != 0u;
     d->kind = DEC_PAC;
     d->width = 64u;
+    d->imm_u = w;
     d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
     d->rm = static_cast<uint8_t>(w & 31u);
     if (is_link) {
@@ -223,13 +252,16 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return true;
   }
 
-  // BRAAZ / BLRAAZ (modifier = 0)
-  if ((w & 0xFFDFFC1Fu) == 0xD61F081Fu) {
+  // BRAAZ / BRABZ / BLRAAZ / BLRABZ (modifier = 0)
+  if ((w & 0xFFDFF81Fu) == 0xD61F081Fu) {
     const bool is_link = ((w >> 21u) & 1u) != 0u;
+    const bool is_key_b = ((w >> 10u) & 1u) != 0u;
     d->kind = DEC_PAC;
     d->width = 64u;
+    d->imm_u = w;
     d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
-    d->subop = is_link ? PAC_BLRAAZ : PAC_BRAAZ;
+    d->subop = is_link ? (is_key_b ? PAC_BLRABZ : PAC_BLRAAZ)
+                       : (is_key_b ? PAC_BRABZ : PAC_BRAAZ);
     if (!is_link) d->flags |= DEC_FLAG_TAILCALL;
     return true;
   }
@@ -239,8 +271,31 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     const bool is_data = ((w >> 10u) & 1u) != 0u;
     d->kind = DEC_PAC;
     d->width = 64u;
+    d->imm_u = w;
     d->rd = static_cast<uint8_t>(w & 31u);
     d->subop = is_data ? PAC_XPACD : PAC_XPACI;
+    return true;
+  }
+
+  // Two-operand PAC/AUT and their fixed zero-modifier variants.
+  if ((w & 0xFFFFE000u) == 0xDAC10000u || (w & 0xFFFFE3E0u) == 0xDAC123E0u) {
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->imm_u = w;
+    d->subop = (w & 0x2000u) != 0u ? PAC_DATA_Z : PAC_DATA;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    return true;
+  }
+
+  if ((w & 0xFFE0FC00u) == 0x9AC03000u) {
+    d->kind = DEC_PAC;
+    d->width = 64u;
+    d->imm_u = w;
+    d->subop = PAC_GA;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
     return true;
   }
 

@@ -31,8 +31,10 @@ function retain(trace, records) {
   }
 }
 
-function exactStoredExpression(value, astById, result, stores, localHistories, trace, active = new Set()) {
-  if (!value) return null;
+const MAX_EXACT_STORE_DEPTH = 64;
+
+function exactStoredExpression(value, astById, result, stores, localHistories, trace, active = new Set(), depth = 0) {
+  if (!value || depth >= MAX_EXACT_STORE_DEPTH) return null;
   const key = value.id ?? value;
   if (active.has(key)) return null;
   const entry = astById.get(value.id);
@@ -59,7 +61,7 @@ function exactStoredExpression(value, astById, result, stores, localHistories, t
   }
 
   active.add(key);
-  const resolved = exactStoredExpression(stored, astById, result, stores, localHistories, trace, active);
+  const resolved = exactStoredExpression(stored, astById, result, stores, localHistories, trace, active, depth + 1);
   active.delete(key);
   if (resolved && resolved !== node) {
     if (trace.records.size >= trace.maximum || trace.remainingNew <= 0) trace.truncated = true;

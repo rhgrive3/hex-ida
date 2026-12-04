@@ -53,8 +53,12 @@ int main() {
         0xD503237Fu,  // pacibsp
         0xD10043FFu, 0xAA0003E8u, 0xB9000FE8u, 0xAA0103E8u,
         0xB9000BE8u, 0x52800540u, 0x910043FFu, 0xD65F03C0u};
-    const std::string c = decompile_ir(w, 9u, 0x3000ULL, "+[Baz sharedCount]");
-    assert(c.find("42") != std::string::npos);
+    // The body may look ordinary, but returning complete C after erasing
+    // the signed LR write is not sound. Ordinary getters above still pass.
+    constexpr char name[] = "+[Baz sharedCount]";
+    assert(hex_engine_decompile_arm64(w, 9u, 0x3000ULL, name, sizeof(name) - 1u,
+                                      HEX_EMIT_FLAG_NONE) == HEX_ERR_UNSUPPORTED);
+    assert(hex_engine_decompile_get_text_len() == 0u);
   }
   std::printf("test_arm64_objc_emit_native (unified IR): ALL PASS\n");
   return 0;

@@ -464,4 +464,34 @@ describe('semantic-namer (Track T4)', () => {
     assert.equal(res2.byFunction.size, 3);
     assert.equal([...res2.byFunction.entries()].length, 3);
   });
+
+  it('handles throwing functions.functionList() without ReferenceError and records fallback', () => {
+    const fnExisting = 0x1000n;
+    const res = buildSemanticNames({
+      cxxRtti: { byFunction: new Map([[fnExisting, { fnVa: fnExisting, primaryOwner: 'Game::CoinManager', slotIndex: 0 }]]) },
+      functions: {
+        functionList() {
+          throw new Error('functionList unavailable');
+        },
+      },
+    });
+    assert.ok(res && res.byFunction instanceof Map && res.stats && typeof res.stats === 'object');
+    assert.equal(res.byFunction.has(fnExisting), true);
+    assert.equal(res.stats.functionListFallback, true);
+    assert.equal(res.stats.totalScored, res.byFunction.size);
+
+    // Also verify normalizeFunctionsToIntervals catch path (when RMW input is present)
+    const resWithRmw = buildSemanticNames({
+      cxxRtti: { byFunction: new Map([[fnExisting, { fnVa: fnExisting, primaryOwner: 'Game::CoinManager', slotIndex: 0 }]]) },
+      rmw: { hits: [{ loadOff: 0x10, disp: 0x8 }] },
+      textVa: 0x1000n,
+      functions: {
+        functionList() {
+          throw new Error('interval functionList unavailable');
+        },
+      },
+    });
+    assert.ok(resWithRmw && resWithRmw.byFunction instanceof Map);
+    assert.equal(resWithRmw.byFunction.has(fnExisting), true);
+  });
 });

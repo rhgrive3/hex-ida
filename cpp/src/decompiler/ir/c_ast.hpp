@@ -122,6 +122,7 @@ enum CExprKind : uint8_t {
   CEXPR_ADDR_OF,  // &operand
   CEXPR_TERNARY,  // cond ? then_expr : else_expr
   CEXPR_ASSIGN,   // inline assignment (e.g. for-step)
+  CEXPR_BIT_CAST, // same-width scalar object representation
 };
 
 enum CUnaryOp : uint8_t {
@@ -196,6 +197,9 @@ static constexpr uint8_t kCExprFlagSigned = 1u << 0u;
 static constexpr uint8_t kCExprFlagPreferHex = 1u << 1u;
 static constexpr uint8_t kCExprFlagArrow = 1u << 0u;
 static constexpr uint8_t kCExprFlagFloat32 = 1u << 0u;
+// CAST: a machine-width coercion, not merely inferred C type decoration.
+// It must survive the printer's redundant-cast elision.
+static constexpr uint8_t kCExprFlagKeepCast = 1u << 2u;
 
 // -----------------------------------------------------------------------------
 // C Declaration & Statement AST Nodes
@@ -278,7 +282,8 @@ struct CFuncAst {
   uint32_t entry_block = 0u;
   uint8_t degraded_to_goto = 0u;
   uint8_t degrade_reason = 0u;
-  uint16_t reserved = 0u;
+  bool arm64_fp_to_int_helper = false;
+  uint8_t reserved = 0u;
 };
 
 // -----------------------------------------------------------------------------
@@ -296,6 +301,7 @@ class CAstBuilder {
 
   hex::Arena* arena() const { return arena_; }
   bool oom() const { return oom_; }
+  void clear_oom() { oom_ = false; }
 
   template <typename T>
   T* alloc_zero(size_t count = 1u) {
@@ -474,6 +480,16 @@ class CAstBuilder {
     e->lhs = inner;
     e->source_addr = source_addr != 0ULL ? source_addr : (inner ? inner->source_addr : 0ULL);
     e->source_block = source_block != kNoVal ? source_block : (inner ? inner->source_block : kNoVal);
+    return e;
+  }
+
+  CExpr* make_bit_cast(CType target_type,
+                       CExpr* inner,
+                       uint64_t source_addr,
+                       uint32_t source_block) {
+    if (!inner) return nullptr;
+    CExpr* e = make_cast(target_type, inner, source_addr, source_block);
+    if (e) e->kind = CEXPR_BIT_CAST;
     return e;
   }
 

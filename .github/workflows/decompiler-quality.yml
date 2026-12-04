@@ -1,0 +1,147 @@
+name: Decompiler Quality (G-RECOMPILE)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'cpp/**'
+      - 'tools/decompiler/**'
+      - 'tests/fixtures/decomp-golden/**'
+      - 'benchmarks/public/codefuse-arm64/**'
+      - '.github/workflows/decompiler-quality.yml'
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'cpp/**'
+      - 'tools/decompiler/**'
+      - 'tests/fixtures/decomp-golden/**'
+      - 'benchmarks/public/codefuse-arm64/**'
+      - '.github/workflows/decompiler-quality.yml'
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'Exact commit SHA to measure'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: decompiler-quality-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  g-recompile:
+    name: G-RECOMPILE corpus quality gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Assert exact target SHA
+        env:
+          TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+        run: |
+          HEAD_SHA="$(git rev-parse HEAD)"
+          echo "HEAD_SHA=$HEAD_SHA"
+          test "$HEAD_SHA" = "$TARGET_SHA"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install clang and clang++
+        run: |
+          if ! command -v clang >/dev/null 2>&1 || ! command -v clang++ >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang
+          fi
+          clang --version
+          clang++ --version
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Fetch large iOS fixtures and verify deterministic corpus SHA-256
+        run: |
+          npm run fixtures:large
+          node tools/decompiler/corpus/build-corpus.mjs --verify-sha
+
+      - name: Fetch previous main baseline artifact
+        id: baseline
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          mkdir -p reports/wo1-quality/baseline
+          PREV_RUN_ID="$(gh run list \
+            --repo "${{ github.repository }}" \
+            --workflow decompiler-quality.yml \
+            --branch main \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId // empty' 2>/dev/null || true)"
+          if [ -n "$PREV_RUN_ID" ]; then
+            echo "Found previous main run: $PREV_RUN_ID"
+            if gh run download "$PREV_RUN_ID" \
+              --repo "${{ github.repository }}" \
+              --name decompiler-quality-report \
+              --dir reports/wo1-quality/baseline; then
+              if [ -f reports/wo1-quality/baseline/decompiler-quality-report.json ]; then
+                echo "has_baseline=true" >> "$GITHUB_OUTPUT"
+                echo "baseline_run_id=$PREV_RUN_ID" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "::error::G-RECOMPILE fail-closed: failed to fetch prior main baseline artifact on pull_request event."
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || { [ "$EVENT_NAME" = "push" ] && [ "$REF_NAME" = "main" ]; }; then
+            echo "No prior main baseline artifact found; explicitly bootstrapping baseline for ${EVENT_NAME} (${REF_NAME})."
+            echo "has_baseline=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error::G-RECOMPILE fail-closed: baseline artifact unavailable for event ${EVENT_NAME}."
+          exit 1
+
+      - name: Run native decompiler and clang quality measurement (G-RECOMPILE)
+        env:
+          TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          mkdir -p reports/wo1-quality
+          COMPARE_ARGS=()
+          if [ "${{ steps.baseline.outputs.has_baseline }}" = "true" ]; then
+            COMPARE_ARGS=(--compare reports/wo1-quality/baseline/decompiler-quality-report.json)
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "::error::G-RECOMPILE fail-closed: refusing uncompared PASS on pull_request event."
+            exit 1
+          fi
+          node tools/decompiler/quality/measure.mjs \
+            --corpus tools/decompiler/corpus/corpus-v1.json \
+            --out reports/wo1-quality/decompiler-quality-report.json \
+            --sha "$TARGET_SHA" \
+            "${COMPARE_ARGS[@]}"
+
+      - name: Upload G-RECOMPILE quality report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: decompiler-quality-report
+          path: |
+            reports/wo1-quality/decompiler-quality-report.json
+            tools/decompiler/corpus/corpus-v1.sha256.json
+          if-no-files-found: error
+          retention-days: 90

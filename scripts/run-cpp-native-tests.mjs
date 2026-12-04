@@ -10,6 +10,27 @@ const CPP_SRC_DIR = path.join(ROOT, 'cpp', 'src');
 const CPP_INC_DIR = path.join(ROOT, 'cpp', 'include');
 const CPP_TESTS_DIR = path.join(ROOT, 'cpp', 'tests');
 
+/*
+ * A test that drives external compilers (for example the x86-64 ISA execution
+ * oracle) may declare a longer run budget in its source:
+ *   // hex-native-timeout-ms: 240000
+ * The budget only extends the run time limit; it never lowers the global
+ * --timeout-ms and is capped so that a hung test still fails.
+ */
+const MAX_DECLARED_TEST_TIMEOUT_MS = 600_000;
+function resolveTestTimeoutMs(testPath, defaultTimeoutMs) {
+  let src = '';
+  try {
+    src = fs.readFileSync(testPath, 'utf8');
+  } catch {
+    return defaultTimeoutMs;
+  }
+  const m = /^\s*\/\/\s*hex-native-timeout-ms:\s*(\d+)\s*$/m.exec(src);
+  if (!m) return defaultTimeoutMs;
+  const declared = Math.min(Number.parseInt(m[1], 10), MAX_DECLARED_TEST_TIMEOUT_MS);
+  return Number.isFinite(declared) && declared > defaultTimeoutMs ? declared : defaultTimeoutMs;
+}
+
 function parseArgs(argv) {
   let filter = null;
   let jobs = Math.max(1, Math.min(os.cpus().length || 4, 8));
@@ -160,9 +181,15 @@ async function mapPool(items, concurrency, fn) {
   return results;
 }
 
-function formatSnippet(text, maxLines = 10) {
+function formatSnippet(text, maxLines = 10, { tail = false } = {}) {
   const lines = text.trim().split(/\r?\n/).filter(Boolean);
   if (lines.length === 0) return '';
+  if (tail) {
+    // A timed-out test is killed mid-run: its last lines show where it stalled.
+    const shown = lines.slice(-maxLines).map((l) => `    ${l}`);
+    if (lines.length > maxLines) shown.unshift(`    ... (${lines.length - maxLines} earlier lines)`);
+    return shown.join('\n');
+  }
   const shown = lines.slice(0, maxLines).map((l) => `    ${l}`);
   if (lines.length > maxLines) {
     shown.push(`    ... (${lines.length - maxLines} more lines)`);
@@ -258,6 +285,7 @@ async function main() {
     const testResults = await mapPool(selectedTests, jobs, async (testPath) => {
       const name = path.basename(testPath, '.cpp');
       const binPath = path.join(binDir, name);
+      const testTimeoutMs = resolveTestTimeoutMs(testPath, timeoutMs);
 
       const buildRes = await execAsync(cxx, [...commonFlags, testPath, libArchive, '-o', binPath]);
       if (buildRes.code !== 0) {
@@ -272,7 +300,7 @@ async function main() {
 
       let runRes;
       try {
-        runRes = await execAsync(binPath, [], { cwd: ROOT, env: runEnv, timeoutMs });
+        runRes = await execAsync(binPath, [], { cwd: ROOT, env: runEnv, timeoutMs: testTimeoutMs });
       } finally {
         try { fs.rmSync(binPath, { force: true }); } catch {}
       }
@@ -289,7 +317,7 @@ async function main() {
         return {
           name,
           status: 'TIMEOUT',
-          detail: `>${timeoutMs}ms`,
+          detail: `>${testTimeoutMs}ms`,
           durationMs: runRes.durationMs,
           output: runRes.stderr || runRes.stdout,
         };
@@ -324,7 +352,9 @@ async function main() {
       } else {
         failCount++;
         console.log(`  [FAIL] ${r.name} (${r.status}${r.detail ? ` ${r.detail}` : ''}, ${r.durationMs}ms)`);
-        const snippet = formatSnippet(r.output);
+        const snippet = r.status === 'TIMEOUT'
+          ? formatSnippet(r.output, 40, { tail: true })
+          : formatSnippet(r.output);
         if (snippet) console.log(snippet);
       }
     }

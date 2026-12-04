@@ -121,7 +121,7 @@ export function renderUserTurn(turn) {
 }
 
 /**
- * @param {object} turn session turn
+ * @param {any} turn session turn
  * @param {{onAction:function,onFollowup:function,onRetry:function,onVerify:function,proposalsFor:function}} handlers
  */
 export function renderAssistantTurn(turn, handlers) {
@@ -132,7 +132,10 @@ export function renderAssistantTurn(turn, handlers) {
 
   const running = turn.status === 'running';
   if (turn.mode === 'agent' || running) {
-    const activity = renderActivity(turn.activity, { running });
+    const activityItems = turn.status === 'error'
+      ? (turn.activity || []).filter((item) => !item?.error && (!turn.error || item?.label !== turn.error))
+      : turn.activity;
+    const activity = renderActivity(activityItems, { running });
     if (activity) root.append(activity);
   }
 
@@ -156,7 +159,9 @@ export function renderAssistantTurn(turn, handlers) {
   if (!response) return root;
   const analyst = response.style === 'analyst';
 
-  const answer = renderAnswer(response.answer);
+  const answer = renderAnswer(response.answer, {
+    onAddressClick: (address) => handlers?.onAction?.({ kind: 'open-address', target: address, address }),
+  });
   if (!analyst) {
     answer.classList.add('ai-lead');
     /* Beginner style explains the jargon it could not avoid, in place. */

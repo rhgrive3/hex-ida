@@ -1701,20 +1701,24 @@ export class NoteStore {
     if (names) {
       for (const [k, v] of Object.entries(names)) {
         if (typeof v !== 'string') continue;
+        const nk = key(k);
+        if (!nk) continue;
         const clean = cleanName(v);
         if (!clean) continue;
-        this.names.set(k, clean);
-        this._markLocalDirty('names', k, clean);
+        this.names.set(nk, clean);
+        this._markLocalDirty('names', nk, clean);
         n++;
       }
     }
     if (comments) {
       for (const [k, v] of Object.entries(comments)) {
         if (typeof v !== 'string') continue;
+        const nk = key(k);
+        if (!nk) continue;
         const clean = v.slice(0, MAX_COMMENT_LENGTH).trim();
         if (!clean) continue;
-        this.comments.set(k, clean);
-        this._markLocalDirty('comments', k, clean);
+        this.comments.set(nk, clean);
+        this._markLocalDirty('comments', nk, clean);
         n++;
       }
     }

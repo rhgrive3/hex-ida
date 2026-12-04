@@ -24,7 +24,7 @@ const APPLE_FRAMEWORK_BASE_RE = new RegExp(`^(?:${APPLE_SYSTEM_FRAMEWORKS})$`, '
 const APPLE_FRAMEWORK_PATH_RE = new RegExp(`(?:^|/)(${APPLE_SYSTEM_FRAMEWORKS})\\.framework/(?:Versions/[A-Za-z0-9._-]+/)?\\1$`, 'i');
 
 function isAppleSystemLibrary(value) {
-  const text = String(value || '').replace(/\\/g, '/');
+  const text = String(value || '').replace(/\\/g, '/').replace(/\/+$/, '');
   const base = libraryBasename(text);
   /* #5438: macOS keeps every framework binary under
      <Name>.framework/Versions/<V>/<Name> (otool -L output), so the version
@@ -124,7 +124,7 @@ const SUBSYSTEM_RULES = {
   'security/integrity': { strings: [/integrity|jailbreak|tamper|signature|checksum|receipt/i], calls: [/seccode|crypto|hash|verify|attest/i] },
   ads: { strings: [/rewarded.?ad|interstitial|admob|applovin|ironsource|unityads/i], calls: [/loadad|showad|adrequest/i] },
   analytics: { strings: [/analytics|event|telemetry|firebase|appsflyer|adjust(?:sdk|\.com|attribution)/i], calls: [/logevent|track|telemetry/i] },
-  crypto: { strings: [/aes[-_]?\d*|sha[-_]?\d+|hmac|chacha|rsa|cipher|decrypt|encrypt|secret[_-]?key/i], calls: [/cccrypt|evp_|aes_|sha\d+_|hmac|chacha|cipher|encrypt|decrypt/i] },
+  crypto: { strings: [/aes[-_]?\d*|sha[-_]?\d+|hmac|chacha|\brsa\b|cipher|decrypt|encrypt|secret[_-]?key/i], calls: [/cccrypt|evp_|aes_|sha\d+_|hmac|chacha|cipher|encrypt|decrypt/i] },
   serialization: { strings: [/protobuf|flatbuffers|msgpack|json|base64|zlib/i], calls: [/parsefrom|serializeto|tojson|fromjson|base64|inflate|deflate/i] },
 };
 function discoverSubsystemsFromFingerprint(fp) {

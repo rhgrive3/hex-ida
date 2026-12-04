@@ -206,7 +206,7 @@ function stripHeavyIrRefs(item) {
 }
 
 function readAccessGroup(groups, offset, size) {
-  if (!groups) return null;
+  if (!groups || offset == null) return null;
   const offKey = offset.toString();
   const wanted = Number(size) || 0;
   const compKey = wanted > 0 ? `${offKey}:${wanted}` : offKey;
@@ -399,8 +399,37 @@ export function rankAndDecideFieldCandidates(candidates, universe, opts = {}) {
   const unverifiedContenderCount = Number.isSafeInteger(o.unverifiedContenderCount) && o.unverifiedContenderCount > 0
     ? o.unverifiedContenderCount
     : 0;
+  let hasReachableUnverifiedContender = unverifiedContenderCount > 0;
+  if (!hasReachableUnverifiedContender && o.budgetExhausted === true && ranked.length >= 2) {
+    const topLo = decision.top?.fusion?.logOdds ?? -Infinity;
+    for (let i = 1; i < ranked.length; i++) {
+      const c = ranked[i];
+      if (!c || isCandidateVerified(c)) continue;
+      if (upperBoundLogOdds(c, o) > topLo - CONFIRM_MARGIN_LN) {
+        hasReachableUnverifiedContender = true;
+        break;
+      }
+    }
+  }
   if (o.budgetExhausted === true && !missing.includes('verification-budget')) {
     missing.push('verification-budget');
+  }
+  if (hasReachableUnverifiedContender) {
+    if (!missing.includes('unverified-contender')) missing.push('unverified-contender');
+    if (verdict === VERDICT.CONFIRMED) {
+      const pVal = decision.top?.fusion?.probability ?? 0;
+      const canLikely = pVal >= LIKELY_P_FLOOR && decision.margin >= LIKELY_MARGIN_LN;
+      verdict = canLikely ? VERDICT.LIKELY : VERDICT.AMBIGUOUS;
+    }
+  }
+
+  if (decision.top && (decision.top.physicalOffsetKnown === false || decision.top.offset === null)) {
+    if (!missing.includes('no-physical-offset')) missing.push('no-physical-offset');
+    if (verdict === VERDICT.CONFIRMED) {
+      const pVal = decision.top?.fusion?.probability ?? 0;
+      const canLikely = pVal >= LIKELY_P_FLOOR && decision.margin >= LIKELY_MARGIN_LN;
+      verdict = canLikely ? VERDICT.LIKELY : VERDICT.AMBIGUOUS;
+    }
   }
 
   const top = decision.top || null;
@@ -562,7 +591,8 @@ function selectDeepContenders(ranked, deepChecked, opts) {
   const eps = 1e-9;
 
   const contenders = [];
-  if (!isCandidateVerified(top) && !deepChecked.has(top.key)) {
+  if (!isCandidateVerified(top) && !deepChecked.has(top.key)
+    && top.offset !== null && top.physicalOffsetKnown !== false) {
     contenders.push({ candidate: top, priority: 0, upper: upperBoundLogOdds(top, opts) });
   }
 
@@ -570,6 +600,7 @@ function selectDeepContenders(ranked, deepChecked, opts) {
     const c = ranked[i];
     if (!c || !c.fusion) continue;
     if (isCandidateVerified(c) || deepChecked.has(c.key)) continue;
+    if (c.offset === null || c.physicalOffsetKnown === false) continue;
 
     const upper = upperBoundLogOdds(c, opts);
     const isNameRival = topName > 0 && (nameEvidenceLogOdds(c) + eps >= topName);
@@ -793,6 +824,9 @@ export async function runFieldPinpointCore(opts = {}) {
       source: r.source,
       className: r.cls.name,
       offset: r.iv.offset,
+      physicalOffsetKnown: r.iv.physicalOffsetKnown !== undefined
+        ? Boolean(r.iv.physicalOffsetKnown)
+        : (Number.isSafeInteger(r.iv.offset) && r.iv.offset >= 0),
       size: r.iv.size,
       type: r.iv.type,
       plain: r.plain,
@@ -861,7 +895,7 @@ export async function runFieldPinpointCore(opts = {}) {
   // 変更箇所収集（legacy の Step 5 契約を保持）
   let changeSites = [];
   const top = finalDecision.top;
-  if (top && top.source !== 'cxx' && typeof o.scanAccess === 'function' && !isCancelled()) {
+  if (top && top.source !== 'cxx' && top.offset != null && typeof o.scanAccess === 'function' && !isCancelled()) {
     try {
       changeSites = await collectChangeSites(top, o, collected.fields);
     } catch {

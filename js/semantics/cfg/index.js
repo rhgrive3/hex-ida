@@ -394,6 +394,7 @@ export function analyzeSemanticDominance(cfg, options = {}) {
   const domChains = new Array(rpoCount);
   domChains[0] = [entry];
   for (let i = 1; i < rpoCount; i += 1) {
+    tick();
     const id = rpo[i];
     const parentIdx = idomIdx[i];
     const parentChain = parentIdx >= 0 ? domChains[parentIdx] : null;
@@ -407,9 +408,9 @@ export function analyzeSemanticDominance(cfg, options = {}) {
     }
     const len = parentChain.length;
     const chain = new Array(len + 1);
-    for (let k = 0; k < low; k += 1) chain[k] = parentChain[k];
+    for (let k = 0; k < low; k += 1) { tick(); chain[k] = parentChain[k]; }
     chain[low] = id;
-    for (let k = low; k < len; k += 1) chain[k + 1] = parentChain[k];
+    for (let k = low; k < len; k += 1) { tick(); chain[k + 1] = parentChain[k]; }
     domChains[i] = chain;
   }
   idomIdx[0] = -1;

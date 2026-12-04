@@ -1,3 +1,5 @@
+import { RangeReader } from '../../bytesource/range-reader.js';
+
 /**
  * Stripped Mach-O Objective-C Method Resolver
  *
@@ -20,6 +22,9 @@ const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
 const TWO_POW_32 = 4294967296;
 const MAX_METHODS_PER_LIST = 16384;
 const DEFAULT_MAX_CLASSES = 50000;
+const DEFAULT_MAX_TOTAL_METHODS = 500000;
+const DEFAULT_MAX_TOTAL_IVARS = 250000;
+const DEFAULT_MAX_TOTAL_LIST_ENTRIES = 1000000;
 const CLASS_NAME_RE = /^[A-Za-z_$.][A-Za-z0-9_$.:+<>-]*$/;
 const IVAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_$]*$/;
 
@@ -55,7 +60,7 @@ function normalizeSectionList(sections, bytesLen) {
     const size = typeof sizeRaw === 'bigint' ? Number(sizeRaw) : Number(sizeRaw);
     const fsizeRaw = s.fileSize ?? s.size ?? s.byteLength ?? 0;
     const fsize = typeof fsizeRaw === 'bigint' ? Number(fsizeRaw) : Number(fsizeRaw);
-    if (va == null || !Number.isFinite(foff) || foff < 0 || !Number.isFinite(size) || size <= 0) continue;
+    if (va == null || !Number.isFinite(foff) || foff < 0 || !Number.isSafeInteger(size) || size <= 0) continue;
     const clampedFsize = Math.min(Math.max(0, Number.isFinite(fsize) ? fsize : size), Math.max(0, bytesLen - foff));
     if (clampedFsize <= 0) continue;
     const vaEnd = va + BigInt(size);
@@ -97,16 +102,40 @@ function decodeAsciiUnrolled(bytes, off, end) {
   return out;
 }
 
-function createImageReader(bytes, sections) {
-  const bytesLen = bytes.length;
+function normalizeVaRanges(sections, totalFileSize = Infinity) {
+  if (!Array.isArray(sections)) return [];
+  const out = [];
+  for (let i = 0; i < sections.length; i++) {
+    const s = sections[i];
+    if (!s || typeof s !== 'object') continue;
+    const va = toBigIntSafe(s.address ?? s.vaddr ?? s.addr ?? s.vmAddr ?? s.va);
+    const foffRaw = s.fileOffset ?? s.offset ?? s.fileOff ?? s.foff;
+    const foff = typeof foffRaw === 'bigint' ? Number(foffRaw) : Number(foffRaw);
+    const sizeRaw = s.size ?? s.byteLength ?? s.fileSize ?? 0;
+    const size = typeof sizeRaw === 'bigint' ? Number(sizeRaw) : Number(sizeRaw);
+    const fsizeRaw = s.fileSize ?? s.size ?? s.byteLength ?? 0;
+    const fsize = typeof fsizeRaw === 'bigint' ? Number(fsizeRaw) : Number(fsizeRaw);
+    if (va == null || !Number.isFinite(foff) || foff < 0 || !Number.isSafeInteger(size) || size <= 0) continue;
+    const clampedFsize = Math.min(Math.max(0, Number.isFinite(fsize) ? fsize : size), Math.max(0, totalFileSize - foff));
+    if (clampedFsize <= 0) continue;
+    const vaEnd = va + BigInt(size);
+    const safeNum = vaEnd <= MAX_SAFE_BIG;
+    out.push({ va, vaEnd, vaNum: safeNum ? Number(va) : NaN, vaEndNum: safeNum ? Number(vaEnd) : NaN, fsize: clampedFsize });
+  }
+  out.sort((a, b) => (a.va < b.va ? -1 : a.va > b.va ? 1 : 0));
+  return out;
+}
+
+function createImageReader(bytes, sections, vaSections = null, totalFileSize = Infinity, rangeSource = null, readOptions = {}) {
+  const bytesLen = rangeSource ? rangeSource.size : bytes.length;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const nodeBuf = HAS_NODE_BUFFER
     ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
     : null;
-  const aligned4 = IS_LITTLE_ENDIAN && ((bytes.byteOffset & 3) === 0);
+  const aligned4 = !rangeSource && IS_LITTLE_ENDIAN && ((bytes.byteOffset & 3) === 0);
   const u32 = aligned4 ? new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2) : null;
   const i32 = aligned4 ? new Int32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2) : null;
-  const aligned8 = IS_LITTLE_ENDIAN && ((bytes.byteOffset & 7) === 0) && typeof BigUint64Array !== 'undefined';
+  const aligned8 = !rangeSource && IS_LITTLE_ENDIAN && ((bytes.byteOffset & 7) === 0) && typeof BigUint64Array !== 'undefined';
   const u64 = aligned8 ? new BigUint64Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 3) : null;
 
   const secs = normalizeSectionList(sections, bytesLen);
@@ -245,6 +274,64 @@ function createImageReader(bytes, sections) {
     return readCStringAtOff(off, maxLen, false);
   };
 
+  const vaRanges = vaSections ? normalizeVaRanges(vaSections, totalFileSize) : secs;
+  const vaCount = vaRanges.length;
+  let lastVaRange = null;
+  const hasMappedVa = (va) => {
+    if (!vaSections) return vaToOffset(va) >= 0;
+    if (lastVaRange !== null && va >= lastVaRange.va && va < lastVaRange.vaEnd) return true;
+    let lo = 0, hi = vaCount - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const cur = vaRanges[mid];
+      if (va < cur.va) hi = mid - 1;
+      else if (va >= cur.vaEnd) lo = mid + 1;
+      else { lastVaRange = cur; return true; }
+    }
+    return false;
+  };
+  const hasMappedVaNum = (vaNum) => {
+    if (!vaSections) return vaToOffsetNum(vaNum) >= 0;
+    if (lastVaRange !== null && vaNum >= lastVaRange.vaNum && vaNum < lastVaRange.vaEndNum) return true;
+    let lo = 0, hi = vaCount - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const cur = vaRanges[mid];
+      if (vaNum < cur.vaNum) hi = mid - 1;
+      else if (vaNum >= cur.vaEndNum) lo = mid + 1;
+      else { lastVaRange = cur; return true; }
+    }
+    return false;
+  };
+
+
+  // Keep original file offsets; the RangeReader is the sole page cache.
+  // Cache hits stay synchronous. Only a miss suspends the shared parser.
+  const readRange = (off, len, decode) => {
+    if (!Number.isSafeInteger(off) || off < 0 || len > bytesLen - off) return null;
+    const cached = !readOptions.signal?.aborted && !readOptions.budget
+      ? rangeSource.view(off, len) : null;
+    return cached ? decode(cached) : rangeSource.read(off, len, readOptions).then(decode);
+  };
+  const readRangeNumber = (off, len, method) => readRange(off, len,
+    (b) => new DataView(b.buffer, b.byteOffset, b.byteLength)[method](0, true));
+  const readRangeCString = (off, maxLen = 256, noSpace = false) => {
+    if (!Number.isSafeInteger(off) || off < 0 || off >= bytesLen) return null;
+    // The in-memory parser accepts a terminator exactly at maxLen.
+    const len = Math.min(maxLen + 1, bytesLen - off);
+    return readRange(off, len, (b) => {
+      const end = b.indexOf(0);
+      if (end <= 0 || end > maxLen) return null;
+      const minByte = noSpace ? 0x21 : 0x20;
+      for (let i = 0; i < end; i++) if (b[i] < minByte || b[i] > 0x7e) return null;
+      return decodeAsciiUnrolled(b, 0, end);
+    });
+  };
+  const readRangeCStringAtVa = (va, maxLen = 256) => {
+    const off = vaToOffset(va);
+    return off < 0 ? null : readRangeCString(off, maxLen);
+  };
+
   return {
     secs,
     u32,
@@ -254,11 +341,13 @@ function createImageReader(bytes, sections) {
     findSection,
     vaToOffset,
     vaToOffsetNum,
-    readU32Off,
-    readI32Off,
-    readU64Off,
-    readCStringAtOff,
-    readCStringAtVa,
+    hasMappedVa,
+    hasMappedVaNum,
+    readU32Off: rangeSource ? (off) => readRangeNumber(off, 4, 'getUint32') : readU32Off,
+    readI32Off: rangeSource ? (off) => readRangeNumber(off, 4, 'getInt32') : readI32Off,
+    readU64Off: rangeSource ? (off) => readRangeNumber(off, 8, 'getBigUint64') : readU64Off,
+    readCStringAtOff: rangeSource ? readRangeCString : readCStringAtOff,
+    readCStringAtVa: rangeSource ? readRangeCStringAtVa : readCStringAtVa,
   };
 }
 
@@ -284,16 +373,16 @@ function decodeObjcPointerFast(raw, imageBase, pointerFormat, stripPac, reader) 
     const target = raw & U43_MASK;
     if (target === 0n) return null;
     if (pointerFormat === 1 || pointerFormat === 10) {
-      if (!reader || reader.vaToOffset(target) >= 0) return target;
+      if (!reader || reader.hasMappedVa(target)) return target;
       if (imageBase > 0n) {
         const rebased = imageBase + target;
-        if (rebased <= U64_MAX && reader.vaToOffset(rebased) >= 0) return rebased;
+        if (rebased <= U64_MAX && reader.hasMappedVa(rebased)) return rebased;
       }
       return target;
     }
     const rebased = imageBase + target;
-    if (rebased <= U64_MAX && (!reader || reader.vaToOffset(rebased) >= 0)) return rebased;
-    if (reader && target >= imageBase && reader.vaToOffset(target) >= 0) return target;
+    if (rebased <= U64_MAX && (!reader || reader.hasMappedVa(rebased))) return rebased;
+    if (reader && target >= imageBase && reader.hasMappedVa(target)) return target;
     return rebased <= U64_MAX ? rebased : null;
   }
 
@@ -304,32 +393,32 @@ function decodeObjcPointerFast(raw, imageBase, pointerFormat, stripPac, reader) 
         const offset = raw & U32_MASK;
         if (offset > 0n) {
           const authRebase = imageBase + offset;
-          if (authRebase <= U64_MAX && (!reader || reader.vaToOffset(authRebase) >= 0)) {
+          if (authRebase <= U64_MAX && (!reader || reader.hasMappedVa(authRebase))) {
             return authRebase;
           }
         }
       }
       const stripped = raw & U48_MASK;
-      if (reader && reader.vaToOffset(stripped) >= 0) return stripped;
+      if (reader && reader.hasMappedVa(stripped)) return stripped;
     }
     return null;
   }
 
   // Raw VA in known section or code
   if (imageBase > 0n && raw >= imageBase) {
-    if (!reader || reader.vaToOffset(raw) >= 0) return raw;
+    if (!reader || reader.hasMappedVa(raw)) return raw;
   }
 
   // Chained offset rebase (low 36 bits relative to imageBase)
   if (imageBase > 0n) {
     const cand = imageBase + (raw & U36_MASK);
-    if (cand > imageBase && (!reader || reader.vaToOffset(cand) >= 0)) return cand;
+    if (cand > imageBase && (!reader || reader.hasMappedVa(cand))) return cand;
   }
 
   // PAC-stripped VA fallback
   if (stripPac) {
     const stripped = raw & U48_MASK;
-    if (stripped > 0n && (!reader || reader.vaToOffset(stripped) >= 0)) return stripped;
+    if (stripped > 0n && (!reader || reader.hasMappedVa(stripped))) return stripped;
   }
 
   return null;
@@ -360,16 +449,16 @@ function decodeObjcPointerNum(lo, hi, imageBaseNum, pointerFormat, stripPac, rea
     const target = ((hi & 0x7ff) * TWO_POW_32) + lo;
     if (target === 0) return -1;
     if (pointerFormat === 1 || pointerFormat === 10) {
-      if (reader.vaToOffsetNum(target) >= 0) return target;
+      if (reader.hasMappedVaNum(target)) return target;
       if (imageBaseNum > 0) {
         const rebased = imageBaseNum + target;
-        if (reader.vaToOffsetNum(rebased) >= 0) return rebased;
+        if (reader.hasMappedVaNum(rebased)) return rebased;
       }
       return target;
     }
     const rebased = imageBaseNum + target;
-    if (reader.vaToOffsetNum(rebased) >= 0) return rebased;
-    if (target >= imageBaseNum && reader.vaToOffsetNum(target) >= 0) return target;
+    if (reader.hasMappedVaNum(rebased)) return rebased;
+    if (target >= imageBaseNum && reader.hasMappedVaNum(target)) return target;
     return rebased;
   }
 
@@ -378,10 +467,10 @@ function decodeObjcPointerNum(lo, hi, imageBaseNum, pointerFormat, stripPac, rea
     if (stripPac && imageBaseNum > 0) {
       if (pointerFormat == null && (hi & 0x40000000) === 0 && lo > 0) {
         const authRebase = imageBaseNum + lo;
-        if (reader.vaToOffsetNum(authRebase) >= 0) return authRebase;
+        if (reader.hasMappedVaNum(authRebase)) return authRebase;
       }
       const stripped = ((hi & 0xffff) * TWO_POW_32) + lo;
-      if (reader.vaToOffsetNum(stripped) >= 0) return stripped;
+      if (reader.hasMappedVaNum(stripped)) return stripped;
     }
     return -1;
   }
@@ -389,7 +478,7 @@ function decodeObjcPointerNum(lo, hi, imageBaseNum, pointerFormat, stripPac, rea
   // Raw VA in known section (only representable accurately in Number when hi <= 0x1fffff)
   if (imageBaseNum > 0 && hi <= 0x1fffff) {
     const rawNum = (hi * TWO_POW_32) + lo;
-    if (rawNum >= imageBaseNum && reader.vaToOffsetNum(rawNum) >= 0) return rawNum;
+    if (rawNum >= imageBaseNum && reader.hasMappedVaNum(rawNum)) return rawNum;
   }
 
   // Chained offset rebase (low 36 bits relative to imageBase)
@@ -397,14 +486,14 @@ function decodeObjcPointerNum(lo, hi, imageBaseNum, pointerFormat, stripPac, rea
     const low36 = ((hi & 0xf) * TWO_POW_32) + lo;
     if (low36 > 0) {
       const cand = imageBaseNum + low36;
-      if (reader.vaToOffsetNum(cand) >= 0) return cand;
+      if (reader.hasMappedVaNum(cand)) return cand;
     }
   }
 
   // PAC-stripped VA fallback (low 48 bits)
   if (stripPac) {
     const stripped = ((hi & 0xffff) * TWO_POW_32) + lo;
-    if (stripped > 0 && reader.vaToOffsetNum(stripped) >= 0) return stripped;
+    if (stripped > 0 && reader.hasMappedVaNum(stripped)) return stripped;
   }
 
   return -1;
@@ -416,10 +505,16 @@ function isValidClassName(name) {
   return CLASS_NAME_RE.test(name);
 }
 
+// Share the actual parser rather than maintaining separate ObjC algorithms.
+// The synchronous fast path never yields a promise.
+function* resolveRead(value) {
+  return value && typeof value.then === 'function' ? yield value : value;
+}
+
 /**
  * Resolve Objective-C classes and method IMP VAs from a stripped Mach-O image.
  *
- * @param {object} opts
+ * @param {any} [opts]
  * @returns {{
  *   classes: Array<{ className: string, superClass: string|null, methods: Array<{ imp: bigint, selector: string|null }>, classMethods: Array<{ imp: bigint, selector: string|null }> }>,
  *   methodsByIMP: Map<bigint, { imp: bigint, className: string, selector: string|null, classMethod: boolean }>,
@@ -429,6 +524,18 @@ function isValidClassName(name) {
  * }}
  */
 export function resolveStrippedObjcMethods(opts = {}) {
+  const step = parseObjcMethods(opts).next();
+  if (!step.done) throw new Error('unexpected asynchronous in-memory ObjC read');
+  return step.value;
+}
+
+/**
+ * @param {any} [opts]
+ * @param {any} [rangeSource]
+ * @returns {Generator<any, any, any>}
+ */
+function* parseObjcMethods(opts = {}, rangeSource = null) {
+  const rangeMode = rangeSource !== null;
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const empty = () => ({
     classes: [],
@@ -451,7 +558,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
   const rawBytes = (opts.bytes instanceof Uint8Array)
     ? opts.bytes
     : (image?.bytes instanceof Uint8Array ? image.bytes : null);
-  if (!(rawBytes instanceof Uint8Array) || rawBytes.length < 16) return empty();
+  if (rangeMode ? rangeSource.size < 16 : (!(rawBytes instanceof Uint8Array) || rawBytes.length < 16)) return empty();
 
   const sections = Array.isArray(image?.sections) ? image.sections : (Array.isArray(opts.sections) ? opts.sections : []);
   if (sections.length === 0) return empty();
@@ -465,8 +572,13 @@ export function resolveStrippedObjcMethods(opts = {}) {
   const pointerFormat = opts.pointerFormat ?? null;
   const stripPac = opts.stripPac !== false;
   const maxClasses = Number.isInteger(opts.maxClasses) && opts.maxClasses > 0 ? opts.maxClasses : DEFAULT_MAX_CLASSES;
+  const maxTotalMethods = Number.isInteger(opts.maxTotalMethods) && opts.maxTotalMethods > 0 ? opts.maxTotalMethods : DEFAULT_MAX_TOTAL_METHODS;
+  const maxTotalIvars = Number.isInteger(opts.maxTotalIvars) && opts.maxTotalIvars > 0 ? opts.maxTotalIvars : DEFAULT_MAX_TOTAL_IVARS;
+  const maxTotalListEntries = Number.isInteger(opts.maxTotalListEntries) && opts.maxTotalListEntries > 0 ? opts.maxTotalListEntries : DEFAULT_MAX_TOTAL_LIST_ENTRIES;
 
-  const reader = createImageReader(rawBytes, sections);
+  const reader = createImageReader(rangeMode ? new Uint8Array(0) : rawBytes, sections,
+    opts.vaSections || null, opts.totalFileSize ?? Infinity, rangeSource,
+    { signal: opts.signal, budget: opts.budget });
   const bytesLen = reader.bytesLen;
   const u32 = reader.u32;
   const i32 = reader.i32;
@@ -496,35 +608,35 @@ export function resolveStrippedObjcMethods(opts = {}) {
 
   const isCodeVa = (va) => va != null && va >= codeLo && va < codeHi;
 
-  const resolveIndirectSelectorAtOff = (off) => {
+  const resolveIndirectSelectorAtOff = function* (off) {
     if (fastNumMode && (off & 3) === 0 && off + 8 <= bytesLen) {
       const idx = off >>> 2;
       const targetNum = decodeObjcPointerNum(u32[idx], u32[idx + 1], imageBaseNum, pointerFormat, stripPac, reader);
       if (targetNum <= 0) return null;
       const strOff = reader.vaToOffsetNum(targetNum);
-      return strOff >= 0 ? reader.readCStringAtOff(strOff, 256, true) : null;
+      return strOff >= 0 ? (rangeMode ? yield* resolveRead(reader.readCStringAtOff(strOff, 256, true)) : reader.readCStringAtOff(strOff, 256, true)) : null;
     }
-    const rawPtr = reader.readU64Off(off);
+    const rawPtr = (rangeMode ? yield* resolveRead(reader.readU64Off(off)) : reader.readU64Off(off));
     if (rawPtr == null) return null;
     const targetVa = decodeObjcPointerFast(rawPtr, imageBase, pointerFormat, stripPac, reader);
     if (targetVa == null) return null;
     const strOff = reader.vaToOffset(targetVa);
-    return strOff >= 0 ? reader.readCStringAtOff(strOff, 256, true) : null;
+    return strOff >= 0 ? (rangeMode ? yield* resolveRead(reader.readCStringAtOff(strOff, 256, true)) : reader.readCStringAtOff(strOff, 256, true)) : null;
   };
 
-  const resolveSelectorAtOff = (off, isDirectSelector = false) => {
+  const resolveSelectorAtOff = function* (off, isDirectSelector = false) {
     if (off < 0) return null;
     if (isDirectSelector) {
-      const direct = reader.readCStringAtOff(off, 256, true);
+      const direct = (rangeMode ? yield* resolveRead(reader.readCStringAtOff(off, 256, true)) : reader.readCStringAtOff(off, 256, true));
       if (direct !== null) return direct;
-      return resolveIndirectSelectorAtOff(off);
+      return (yield* resolveIndirectSelectorAtOff(off));
     }
     // When 0x40000000 is clear, name_rel points to an indirect selref pointer
     // (e.g. __objc_selrefs). Dereference first so chained offsets whose low bytes
     // happen to be printable ASCII are never misread as selector strings.
-    const indirect = resolveIndirectSelectorAtOff(off);
+    const indirect = (yield* resolveIndirectSelectorAtOff(off));
     if (indirect !== null) return indirect;
-    return reader.readCStringAtOff(off, 256, true);
+    return (rangeMode ? yield* resolveRead(reader.readCStringAtOff(off, 256, true)) : reader.readCStringAtOff(off, 256, true));
   };
 
   const classMap = new Map(); // className -> record
@@ -533,6 +645,17 @@ export function resolveStrippedObjcMethods(opts = {}) {
   const classSymbols = new Map();
   const ivarSymbols = new Map();
   let truncated = false;
+  let totalMethods = 0;
+  let totalIvars = 0;
+  let totalListEntries = 0;
+  const consumeListEntry = () => {
+    if (totalListEntries >= maxTotalListEntries) {
+      truncated = true;
+      return false;
+    }
+    totalListEntries++;
+    return true;
+  };
 
   const getOrCreateClass = (className, superClass = null) => {
     let rec = classMap.get(className);
@@ -581,6 +704,11 @@ export function resolveStrippedObjcMethods(opts = {}) {
       }
     }
     if (!isDup) {
+      if (totalMethods >= maxTotalMethods) {
+        truncated = true;
+        return false;
+      }
+      totalMethods++;
       targetArr.push({ imp, selector });
     }
     if (!methodsByIMP.has(imp)) {
@@ -592,14 +720,15 @@ export function resolveStrippedObjcMethods(opts = {}) {
         ...(categoryName ? { categoryName } : {}),
       });
     }
+    return true;
   };
 
-  const ingestMethodList = (mlistVa, rec, isClassMethod, categoryName = null) => {
+  const ingestMethodList = function* (mlistVa, rec, isClassMethod, categoryName = null) {
     if (mlistVa == null || mlistVa <= 0n || !rec) return;
     const mlistOff = reader.vaToOffset(mlistVa);
     if (mlistOff < 0 || mlistOff + 8 > bytesLen) return;
-    const entsizeAndFlags = reader.readU32Off(mlistOff);
-    const count = reader.readU32Off(mlistOff + 4);
+    const entsizeAndFlags = (rangeMode ? yield* resolveRead(reader.readU32Off(mlistOff)) : reader.readU32Off(mlistOff));
+    const count = (rangeMode ? yield* resolveRead(reader.readU32Off(mlistOff + 4)) : reader.readU32Off(mlistOff + 4));
     if (entsizeAndFlags == null || count == null || count === 0) return;
     const isRelative = (entsizeAndFlags & 0x80000000) !== 0;
     const isDirectSelector = (entsizeAndFlags & 0x40000000) !== 0;
@@ -615,7 +744,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
         const stepU32 = entsize >>> 2;
         let idx = entryOff >>> 2;
         for (let i = 0; i < safeCount; i++) {
-          if (entryOff + 12 > bytesLen) break;
+          if (entryOff + 12 > bytesLen || !consumeListEntry()) break;
           const nameRel = i32[idx];
           const impRel = i32[idx + 2];
           if (impRel !== 0) {
@@ -623,8 +752,8 @@ export function resolveStrippedObjcMethods(opts = {}) {
             if (impNum >= codeLoNum && impNum < codeHiNum) {
               const selNum = entryNum + nameRel;
               const selOff = selNum > 0 && selNum >= imageBaseNum ? reader.vaToOffsetNum(selNum) : -1;
-              const selector = selOff >= 0 ? resolveSelectorAtOff(selOff, isDirectSelector) : null;
-              recordMethodOnClass(rec, targetArr, BigInt(impNum), selector, isClassMethod, categoryName);
+              const selector = selOff >= 0 ? (yield* resolveSelectorAtOff(selOff, isDirectSelector)) : null;
+              if (!recordMethodOnClass(rec, targetArr, BigInt(impNum), selector, isClassMethod, categoryName)) break;
             }
           }
           entryNum += entsize;
@@ -638,16 +767,16 @@ export function resolveStrippedObjcMethods(opts = {}) {
       let entryVa = mlistVa + 8n;
       let entryOff = mlistOff + 8;
       for (let i = 0; i < safeCount; i++) {
-        if (entryOff + 12 > bytesLen) break;
-        const nameRel = reader.readI32Off(entryOff);
-        const impRel = reader.readI32Off(entryOff + 8);
+        if (entryOff + 12 > bytesLen || !consumeListEntry()) break;
+        const nameRel = (rangeMode ? yield* resolveRead(reader.readI32Off(entryOff)) : reader.readI32Off(entryOff));
+        const impRel = (rangeMode ? yield* resolveRead(reader.readI32Off(entryOff + 8)) : reader.readI32Off(entryOff + 8));
         if (nameRel !== null && impRel !== null && impRel !== 0) {
           const impVa = entryVa + 8n + BigInt(impRel);
           if (impVa >= codeLo && impVa < codeHi) {
             const selVa = entryVa + BigInt(nameRel);
             const selOff = selVa > 0n && selVa >= imageBase ? reader.vaToOffset(selVa) : -1;
-            const selector = selOff >= 0 ? resolveSelectorAtOff(selOff, isDirectSelector) : null;
-            recordMethodOnClass(rec, targetArr, impVa, selector, isClassMethod, categoryName);
+            const selector = selOff >= 0 ? (yield* resolveSelectorAtOff(selOff, isDirectSelector)) : null;
+            if (!recordMethodOnClass(rec, targetArr, impVa, selector, isClassMethod, categoryName)) break;
           }
         }
         entryVa += stepBig;
@@ -662,7 +791,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
       const stepU32 = entsize >>> 2;
       let idx = entryOff >>> 2;
       for (let i = 0; i < safeCount; i++) {
-        if (entryOff + 24 > bytesLen) break;
+        if (entryOff + 24 > bytesLen || !consumeListEntry()) break;
         const impLo = u32[idx + 4];
         const impHi = u32[idx + 5];
         let impNum = decodeObjcPointerNum(impLo, impHi, imageBaseNum, pointerFormat, stripPac, reader);
@@ -675,9 +804,9 @@ export function resolveStrippedObjcMethods(opts = {}) {
           let selector = null;
           if (nameNum > 0) {
             const strOff = reader.vaToOffsetNum(nameNum);
-            if (strOff >= 0) selector = reader.readCStringAtOff(strOff, 256, false);
+            if (strOff >= 0) selector = (rangeMode ? yield* resolveRead(reader.readCStringAtOff(strOff, 256, false)) : reader.readCStringAtOff(strOff, 256, false));
           }
-          recordMethodOnClass(rec, targetArr, BigInt(impNum), selector, isClassMethod, categoryName);
+          if (!recordMethodOnClass(rec, targetArr, BigInt(impNum), selector, isClassMethod, categoryName)) break;
         }
         entryOff += entsize;
         idx += stepU32;
@@ -687,61 +816,66 @@ export function resolveStrippedObjcMethods(opts = {}) {
 
     let entryOff = mlistOff + 8;
     for (let i = 0; i < safeCount; i++) {
-      if (entryOff + 24 > bytesLen) break;
-      const rawName = reader.readU64Off(entryOff);
-      const rawImp = reader.readU64Off(entryOff + 16);
+      if (entryOff + 24 > bytesLen || !consumeListEntry()) break;
+      const rawName = (rangeMode ? yield* resolveRead(reader.readU64Off(entryOff)) : reader.readU64Off(entryOff));
+      const rawImp = (rangeMode ? yield* resolveRead(reader.readU64Off(entryOff + 16)) : reader.readU64Off(entryOff + 16));
       if (rawName != null && rawImp != null) {
         let impVa = decodeObjcPointerFast(rawImp, imageBase, pointerFormat, stripPac, reader);
         if (impVa == null && rawImp >= codeLo && rawImp < codeHi) impVa = rawImp;
         if (isCodeVa(impVa)) {
           const nameVa = decodeObjcPointerFast(rawName, imageBase, pointerFormat, stripPac, reader);
-          const selector = nameVa ? reader.readCStringAtVa(nameVa, 256) : null;
-          recordMethodOnClass(rec, targetArr, impVa, selector, isClassMethod, categoryName);
+          const selector = nameVa ? (rangeMode ? yield* resolveRead(reader.readCStringAtVa(nameVa, 256)) : reader.readCStringAtVa(nameVa, 256)) : null;
+          if (!recordMethodOnClass(rec, targetArr, impVa, selector, isClassMethod, categoryName)) break;
         }
       }
       entryOff += entsize;
     }
   };
 
-  const readClassNameFromClassVa = (clsVa) => {
+  const readClassNameFromClassVa = function* (clsVa) {
     if (clsVa == null) return null;
     const cached = classVaToName.get(clsVa);
     if (cached !== undefined) return cached;
     const clsOff = reader.vaToOffset(clsVa);
     if (clsOff < 0 || clsOff + 40 > bytesLen) return null;
-    const rawRo = reader.readU64Off(clsOff + 32);
+    const rawRo = (rangeMode ? yield* resolveRead(reader.readU64Off(clsOff + 32)) : reader.readU64Off(clsOff + 32));
     if (rawRo == null) return null;
     const roVa = decodeObjcPointerFast(rawRo & ~7n, imageBase, pointerFormat, stripPac, reader);
     if (roVa == null) return null;
     const roOff = reader.vaToOffset(roVa);
     if (roOff < 0 || roOff + 40 > bytesLen) return null;
-    const rawName = reader.readU64Off(roOff + 24);
+    const rawName = (rangeMode ? yield* resolveRead(reader.readU64Off(roOff + 24)) : reader.readU64Off(roOff + 24));
     const nameVa = decodeObjcPointerFast(rawName, imageBase, pointerFormat, stripPac, reader);
-    const className = nameVa ? reader.readCStringAtVa(nameVa, 256) : null;
+    const className = nameVa ? (rangeMode ? yield* resolveRead(reader.readCStringAtVa(nameVa, 256)) : reader.readCStringAtVa(nameVa, 256)) : null;
     if (!isValidClassName(className)) return null;
     classVaToName.set(clsVa, className);
     return className;
   };
 
-  const ingestIvarList = (ivarsVa, className) => {
+  const ingestIvarList = function* (ivarsVa, className) {
     if (ivarsVa == null || ivarsVa <= 0n || !className) return;
     const ivarOff = reader.vaToOffset(ivarsVa);
     if (ivarOff < 0 || ivarOff + 8 > bytesLen) return;
-    const entsize = reader.readU32Off(ivarOff);
-    const count = reader.readU32Off(ivarOff + 4);
+    const entsize = (rangeMode ? yield* resolveRead(reader.readU32Off(ivarOff)) : reader.readU32Off(ivarOff));
+    const count = (rangeMode ? yield* resolveRead(reader.readU32Off(ivarOff + 4)) : reader.readU32Off(ivarOff + 4));
     if (entsize == null || count == null || entsize < 32 || count === 0) return;
     const safeCount = count < MAX_METHODS_PER_LIST ? count : MAX_METHODS_PER_LIST;
     let entryOff = ivarOff + 8;
     for (let i = 0; i < safeCount; i++) {
-      if (entryOff + 32 > bytesLen) break;
-      const rawOffsetPtr = reader.readU64Off(entryOff);
-      const rawNamePtr = reader.readU64Off(entryOff + 8);
+      if (entryOff + 32 > bytesLen || !consumeListEntry()) break;
+      const rawOffsetPtr = (rangeMode ? yield* resolveRead(reader.readU64Off(entryOff)) : reader.readU64Off(entryOff));
+      const rawNamePtr = (rangeMode ? yield* resolveRead(reader.readU64Off(entryOff + 8)) : reader.readU64Off(entryOff + 8));
       if (rawOffsetPtr != null && rawNamePtr != null) {
         const offsetVa = decodeObjcPointerFast(rawOffsetPtr, imageBase, pointerFormat, stripPac, reader);
         const nameVa = decodeObjcPointerFast(rawNamePtr, imageBase, pointerFormat, stripPac, reader);
         if (offsetVa != null && nameVa != null && reader.vaToOffset(offsetVa) >= 0) {
-          const ivarName = reader.readCStringAtVa(nameVa, 256);
+          const ivarName = (rangeMode ? yield* resolveRead(reader.readCStringAtVa(nameVa, 256)) : reader.readCStringAtVa(nameVa, 256));
           if (ivarName && IVAR_NAME_RE.test(ivarName) && !ivarSymbols.has(offsetVa)) {
+            if (totalIvars >= maxTotalIvars) {
+              truncated = true;
+              break;
+            }
+            totalIvars++;
             ivarSymbols.set(offsetVa, `_OBJC_IVAR_$_${className}.${ivarName}`);
           }
         }
@@ -758,41 +892,42 @@ export function resolveStrippedObjcMethods(opts = {}) {
     classListCount += secCount;
     const baseFoff = classListSec.foff;
     for (let i = 0; i < secCount; i++) {
-      const rawPtr = reader.readU64Off(baseFoff + i * 8);
+      if (!consumeListEntry()) break;
+      const rawPtr = (rangeMode ? yield* resolveRead(reader.readU64Off(baseFoff + i * 8)) : reader.readU64Off(baseFoff + i * 8));
       if (rawPtr == null) continue;
       const clsVa = decodeObjcPointerFast(rawPtr, imageBase, pointerFormat, stripPac, reader);
       if (clsVa == null) continue;
       const clsOff = reader.vaToOffset(clsVa);
       if (clsOff < 0 || clsOff + 40 > bytesLen) continue;
 
-      const rawMeta = reader.readU64Off(clsOff);
-      const rawSuper = reader.readU64Off(clsOff + 8);
-      const rawRo = reader.readU64Off(clsOff + 32);
+      const rawMeta = (rangeMode ? yield* resolveRead(reader.readU64Off(clsOff)) : reader.readU64Off(clsOff));
+      const rawSuper = (rangeMode ? yield* resolveRead(reader.readU64Off(clsOff + 8)) : reader.readU64Off(clsOff + 8));
+      const rawRo = (rangeMode ? yield* resolveRead(reader.readU64Off(clsOff + 32)) : reader.readU64Off(clsOff + 32));
       if (rawRo == null) continue;
       const roVa = decodeObjcPointerFast(rawRo & ~7n, imageBase, pointerFormat, stripPac, reader);
       if (roVa == null) continue;
       const roOff = reader.vaToOffset(roVa);
       if (roOff < 0 || roOff + 40 > bytesLen) continue;
 
-      const nameVa = decodeObjcPointerFast(reader.readU64Off(roOff + 24), imageBase, pointerFormat, stripPac, reader);
-      const className = nameVa ? reader.readCStringAtVa(nameVa, 256) : null;
+      const nameVa = decodeObjcPointerFast((rangeMode ? yield* resolveRead(reader.readU64Off(roOff + 24)) : reader.readU64Off(roOff + 24)), imageBase, pointerFormat, stripPac, reader);
+      const className = nameVa ? (rangeMode ? yield* resolveRead(reader.readCStringAtVa(nameVa, 256)) : reader.readCStringAtVa(nameVa, 256)) : null;
       if (!isValidClassName(className)) continue;
       classVaToName.set(clsVa, className);
       if (!classSymbols.has(clsVa)) classSymbols.set(clsVa, `_OBJC_CLASS_$_${className}`);
 
       const superVa = decodeObjcPointerFast(rawSuper, imageBase, pointerFormat, stripPac, reader);
-      const superClass = superVa ? readClassNameFromClassVa(superVa) : null;
+      const superClass = superVa ? (yield* readClassNameFromClassVa(superVa)) : null;
       const rec = getOrCreateClass(className, superClass);
       if (!rec) break;
 
-      const mlistVa = decodeObjcPointerFast(reader.readU64Off(roOff + 32), imageBase, pointerFormat, stripPac, reader);
+      const mlistVa = decodeObjcPointerFast((rangeMode ? yield* resolveRead(reader.readU64Off(roOff + 32)) : reader.readU64Off(roOff + 32)), imageBase, pointerFormat, stripPac, reader);
       if (mlistVa) {
-        ingestMethodList(mlistVa, rec, false);
+        (yield* ingestMethodList(mlistVa, rec, false));
       }
 
       if (roOff + 56 <= bytesLen) {
-        const ivarsVa = decodeObjcPointerFast(reader.readU64Off(roOff + 48), imageBase, pointerFormat, stripPac, reader);
-        if (ivarsVa) ingestIvarList(ivarsVa, className);
+        const ivarsVa = decodeObjcPointerFast((rangeMode ? yield* resolveRead(reader.readU64Off(roOff + 48)) : reader.readU64Off(roOff + 48)), imageBase, pointerFormat, stripPac, reader);
+        if (ivarsVa) (yield* ingestIvarList(ivarsVa, className));
       }
 
       // MetaClass -> class methods (+[Class selector])
@@ -800,14 +935,14 @@ export function resolveStrippedObjcMethods(opts = {}) {
       if (metaVa != null) {
         const metaOff = reader.vaToOffset(metaVa);
         if (metaOff >= 0 && metaOff + 40 <= bytesLen) {
-          const rawMetaRo = reader.readU64Off(metaOff + 32);
+          const rawMetaRo = (rangeMode ? yield* resolveRead(reader.readU64Off(metaOff + 32)) : reader.readU64Off(metaOff + 32));
           if (rawMetaRo != null) {
             const metaRoVa = decodeObjcPointerFast(rawMetaRo & ~7n, imageBase, pointerFormat, stripPac, reader);
             const metaRoOff = metaRoVa != null ? reader.vaToOffset(metaRoVa) : -1;
             if (metaRoOff >= 0 && metaRoOff + 40 <= bytesLen) {
-              const metaMlistVa = decodeObjcPointerFast(reader.readU64Off(metaRoOff + 32), imageBase, pointerFormat, stripPac, reader);
+              const metaMlistVa = decodeObjcPointerFast((rangeMode ? yield* resolveRead(reader.readU64Off(metaRoOff + 32)) : reader.readU64Off(metaRoOff + 32)), imageBase, pointerFormat, stripPac, reader);
               if (metaMlistVa) {
-                ingestMethodList(metaMlistVa, rec, true);
+                (yield* ingestMethodList(metaMlistVa, rec, true));
               }
             }
           }
@@ -824,31 +959,32 @@ export function resolveStrippedObjcMethods(opts = {}) {
     catListCount += secCount;
     const baseFoff = catListSec.foff;
     for (let i = 0; i < secCount; i++) {
-      const rawPtr = reader.readU64Off(baseFoff + i * 8);
+      if (!consumeListEntry()) break;
+      const rawPtr = (rangeMode ? yield* resolveRead(reader.readU64Off(baseFoff + i * 8)) : reader.readU64Off(baseFoff + i * 8));
       if (rawPtr == null) continue;
       const catVa = decodeObjcPointerFast(rawPtr, imageBase, pointerFormat, stripPac, reader);
       if (catVa == null) continue;
       const catOff = reader.vaToOffset(catVa);
       if (catOff < 0 || catOff + 32 > bytesLen) continue;
 
-      const catNameVa = decodeObjcPointerFast(reader.readU64Off(catOff), imageBase, pointerFormat, stripPac, reader);
-      const rawCatName = catNameVa ? reader.readCStringAtVa(catNameVa, 256) : null;
+      const catNameVa = decodeObjcPointerFast((rangeMode ? yield* resolveRead(reader.readU64Off(catOff)) : reader.readU64Off(catOff)), imageBase, pointerFormat, stripPac, reader);
+      const rawCatName = catNameVa ? (rangeMode ? yield* resolveRead(reader.readCStringAtVa(catNameVa, 256)) : reader.readCStringAtVa(catNameVa, 256)) : null;
       const categoryName = isValidClassName(rawCatName) ? rawCatName : null;
 
-      const clsVa = decodeObjcPointerFast(reader.readU64Off(catOff + 8), imageBase, pointerFormat, stripPac, reader);
+      const clsVa = decodeObjcPointerFast((rangeMode ? yield* resolveRead(reader.readU64Off(catOff + 8)) : reader.readU64Off(catOff + 8)), imageBase, pointerFormat, stripPac, reader);
       if (clsVa == null) continue;
-      const className = readClassNameFromClassVa(clsVa);
+      const className = (yield* readClassNameFromClassVa(clsVa));
       if (!className) continue;
       if (!classSymbols.has(clsVa)) classSymbols.set(clsVa, `_OBJC_CLASS_$_${className}`);
 
       const rec = getOrCreateClass(className, null);
       if (!rec) break;
 
-      const instMlistVa = decodeObjcPointerFast(reader.readU64Off(catOff + 16), imageBase, pointerFormat, stripPac, reader);
-      if (instMlistVa) ingestMethodList(instMlistVa, rec, false, categoryName);
+      const instMlistVa = decodeObjcPointerFast((rangeMode ? yield* resolveRead(reader.readU64Off(catOff + 16)) : reader.readU64Off(catOff + 16)), imageBase, pointerFormat, stripPac, reader);
+      if (instMlistVa) (yield* ingestMethodList(instMlistVa, rec, false, categoryName));
 
-      const clsMlistVa = decodeObjcPointerFast(reader.readU64Off(catOff + 24), imageBase, pointerFormat, stripPac, reader);
-      if (clsMlistVa) ingestMethodList(clsMlistVa, rec, true, categoryName);
+      const clsMlistVa = decodeObjcPointerFast((rangeMode ? yield* resolveRead(reader.readU64Off(catOff + 24)) : reader.readU64Off(catOff + 24)), imageBase, pointerFormat, stripPac, reader);
+      if (clsMlistVa) (yield* ingestMethodList(clsMlistVa, rec, true, categoryName));
     }
   }
 
@@ -858,11 +994,12 @@ export function resolveStrippedObjcMethods(opts = {}) {
     const refCount = Math.floor(classRefsSec.fsize / 8);
     const baseFoff = classRefsSec.foff;
     for (let i = 0; i < refCount; i++) {
-      const rawPtr = reader.readU64Off(baseFoff + i * 8);
+      if (!consumeListEntry()) break;
+      const rawPtr = (rangeMode ? yield* resolveRead(reader.readU64Off(baseFoff + i * 8)) : reader.readU64Off(baseFoff + i * 8));
       if (rawPtr == null) continue;
       const clsVa = decodeObjcPointerFast(rawPtr, imageBase, pointerFormat, stripPac, reader);
       if (clsVa == null || classSymbols.has(clsVa)) continue;
-      const className = readClassNameFromClassVa(clsVa);
+      const className = (yield* readClassNameFromClassVa(clsVa));
       if (className) classSymbols.set(clsVa, `_OBJC_CLASS_$_${className}`);
     }
   }
@@ -894,4 +1031,33 @@ export function resolveStrippedObjcMethods(opts = {}) {
       elapsedMs: Number((t1 - t0).toFixed(2)),
     },
   };
+}
+
+
+/**
+ * Resolve ObjC metadata directly through bounded, demand-paged reads.
+ * No packed image, size-based section omission or whole-file allocation.
+ * Existing class/method/ivar/list-entry work limits still apply.
+ */
+export async function resolveStrippedObjcMethodsFromReader(opts = {}) {
+  const ownsReader = !(opts.reader instanceof RangeReader);
+  const reader = ownsReader ? RangeReader.fromAny(opts.reader || opts.file) : opts.reader;
+  const before = reader.stats().bytesRead;
+  try {
+    if (opts.signal?.aborted) await reader.read(0, 0, { signal: opts.signal });
+    const sections = Array.isArray(opts.sections) ? opts.sections.filter(s => s && !s.zerofill) : [];
+    const parser = parseObjcMethods({ ...opts, image: null, sections,
+      vaSections: sections, totalFileSize: reader.size }, reader);
+    let step = parser.next();
+    while (!step.done) step = parser.next(await step.value);
+    const result = step.value;
+    result.reasons = [];
+    if (result.stats) {
+      result.stats.packedBytes = 0; // legacy metric: no packed allocation
+      result.stats.readerBytesRead = reader.stats().bytesRead - before;
+    }
+    return result;
+  } finally {
+    if (ownsReader) reader.clear();
+  }
 }

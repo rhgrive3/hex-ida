@@ -8,7 +8,7 @@
 import { regionContainingAddress } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { scanBinaryRegionsCrypto } from './analysis/crypto-entropy.js';
-import { initHexEngineWasmAsync } from './core/hex-engine-bridge.js';
+import { initHexEngineWasmAsync, getHexEngineStatus } from './core/hex-engine-bridge.js';
 void initHexEngineWasmAsync();
 import { Backend } from './backend.js';
 import { CodeViewer } from './viewer.js';
@@ -32,7 +32,7 @@ import { foldShapes } from './shapes.js';
 import { normalizeSchemaRecoveryLimit, recoverSchemas } from './schema.js';
 import { annotateSchemaResult, dependencyCompleteness, schemaDependencyGeneration, schemaResultSatisfies } from './analysis/schema-recovery-contract.js';
 import { NoteStore, noteKeyFromBinaryId, findLegacyV3NoteKey, legacyV2NoteKeyFor, legacyNoteKeyForSlice, EMPTY_NOTES } from './names.js';
-import { PatchSet, patchedInstructionDisplay } from './patch.js';
+import { PatchSet, patchedInstructionDisplay, patchedBackendFor } from './patch.js';
 import { uiRoot } from './ui-root.js';
 import { PluginHost } from './plugins.js';
 import { showTools, prettyName } from './tools.js';
@@ -251,6 +251,8 @@ export class App {
     this.programKey = null;     // 索引がどのセクションのものか
     this.programBusy = null;    // 走査中の Promise（二重に走らせない）
     this.programBusyEpoch = -1;
+    this._programBusyControl = null;
+    this._functionsBusyControl = null;
     this.shapes = null;         // 値のふるまい（shapes.js）。名前のないアプリ向けの土台。
     this.shapesBusy = null;
     this.shapesBusyEpoch = -1;
@@ -271,11 +273,13 @@ export class App {
     // Objective-C のクラスとフィールド。x0+0x20 を self.hp と言えるようにする索引。
     this.fields = EMPTY_FIELDS;
     this.objcModel = null;
+    this.objcModelSource = null;
     this.objcRuntime = null;
     this.objcBusy = null;
     this.objcBusyEpoch = -1;
     this._lifecycleController = typeof AbortController === 'function' ? new AbortController() : null;
     this.swiftModel = null;
+    this.swiftModelSource = null;
     this.swiftRuntime = null;
     this.swiftBusy = null;
     this.swiftBusyAbort = null;
@@ -312,6 +316,7 @@ export class App {
     this._redoStack = [];
     this._undoLimit = 20;
     this._applyingUndo = false;
+    this._editHistorySeq = 0;
     this.bookmarks = new BookmarkStore({
       onChange: () => {
         this.viewer?.invalidate?.();
@@ -434,6 +439,7 @@ export class App {
     this.workspace = new ProductWorkspace(this);
     this.workspace.setIdb?.(this.notesIdb);
     this.workspace.onAutosaveError = (err) => this._reportSaveError(err);
+    this.workspace.onRestoreError = (err) => this._reportRestoreError(err);
     this.workspace.onAutosaveSuccess = () => this._clearSaveError();
     if (this.workspace && typeof this.workspace.autosave === 'function' && !this.workspace.autosave.__deltaWrapped) {
       const origAutosave = this.workspace.autosave.bind(this.workspace);
@@ -611,6 +617,10 @@ export class App {
 
   bind() {
     const listenerOpts = this._lifecycleController?.signal ? { signal: this._lifecycleController.signal } : undefined;
+    if (getHexEngineStatus()?.failed) this._notifyWasmDegraded();
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('hex:wasm-degraded', () => this._notifyWasmDegraded(), listenerOpts);
+    }
     const pick2 = () => this.dom.fileInput.click();
     this.dom.open.addEventListener('click', pick2, listenerOpts);
     if (this.dom.open2) this.dom.open2.addEventListener('click', pick2, listenerOpts);
@@ -708,6 +718,11 @@ export class App {
   dispose() {
     this._lifecycleController?.abort('app-disposed');
     this._openSequence = (this._openSequence || 0) + 1;
+    this.store?.set?.({ fileLoading: false });
+    this.dom?.app?.classList?.remove?.('is-file-loading');
+    this.dom?.app?.removeAttribute?.('aria-busy');
+    if (typeof document !== 'undefined') document.body?.classList?.remove?.('is-file-loading');
+    this.setBusy?.(false);
     clearTimeout(this._welcomeTimer);
     this._welcomeTimer = null;
     clearTimeout(this._resizeTimer);
@@ -914,6 +929,30 @@ export class App {
     }
   }
 
+  _reportRestoreError(error) {
+    if (!error) return;
+    if (error.name === 'AbortError' || error.code === 'ABORT_ERR' || error.stale || error.name === 'StaleRequestError' || error.code === 'HEX_WORKSPACE_STALE') {
+      return;
+    }
+    const msg = formatProjectError(error, lang());
+    this.store?.set?.({ restoreError: msg || null });
+    const now = Date.now(); // clock-ok: rate-limits the restore-error toast (UI notification only)
+    if (!this._lastRestoreErrorToastAt || now - this._lastRestoreErrorToastAt >= 10000) {
+      this._lastRestoreErrorToastAt = now;
+      toast(msg);
+    }
+  }
+
+  _notifyWasmDegraded() {
+    if (this._wasmDegradedNotified) return;
+    this._wasmDegradedNotified = true;
+    this.store?.set?.({ engineDegraded: true });
+    toast(pick(
+      'WASM 高速エンジンの初期化に失敗したため、JS 互換モードで動作します',
+      'WASM engine failed to initialize; running in JS compatibility mode',
+    ));
+  }
+
   _clearSaveError() {
     if (!this._saveErrorActive) return;
     this._saveErrorActive = false;
@@ -1117,6 +1156,10 @@ export class App {
 
   updateSelectionBar() {
     const sel = this.viewer.rangeMode ? this.viewer.selectionRange() : null;
+    if (sel) {
+      clearTimeout(this._detailTimer);
+      this._detailTimer = 0;
+    }
     this.dom.selbar.hidden = !sel;
     this.dom.select.setAttribute('aria-pressed', String(!!sel));
     this.store.set({
@@ -1223,11 +1266,14 @@ export class App {
       this.pinnedCache = null;
       this.fields = EMPTY_FIELDS;
       this.objcModel = null;
+      this.objcModelSource = null;
       this.objcRuntime = null;
       this.swiftBusyAbort?.abort('swift-reset');
       this.swiftModel = null;
+      this.swiftModelSource = null;
       this.swiftRuntime = null;
       this.swiftBusy = null;
+      this.swiftBusyState = null;
       this.swiftBusyAbort = null;
       this.swiftBusyEpoch = -1;
       this.recognitionBusy?.controller?.abort('recognition-reset');
@@ -1238,6 +1284,8 @@ export class App {
       this.program = null;
       this.programScan = null;
       this.programKey = null;
+      this._programBusyControl?.controller?.abort?.('program-reset');
+      this._programBusyControl = null;
       this.programBusy = null;
       this.programBusyEpoch = -1;
       this.shapes = null;
@@ -1247,6 +1295,8 @@ export class App {
       this.schemasBusy = null;
       this.schemasBusyEpoch = -1;
       this.schemasBusyGeneration = -1;
+      this._functionsBusyControl?.controller?.abort?.('functions-reset');
+      this._functionsBusyControl = null;
       this.functionsBusy = null;
       this.functionsBusyEpoch = -1;
       this.stringsBusy = null;
@@ -1261,6 +1311,8 @@ export class App {
       this.lastGoal = null;
       this.lastGoalContext = null;
       clearAnalysisCache();
+      /** @type {any} */ (this).__hexDecompileCache?.clear?.();
+      /** @type {any} */ (this)._pseudocodeCache?.clear?.();
     }
     if (this.viewer) this.viewer.clearBlockOverlay();
   }
@@ -1331,13 +1383,21 @@ export class App {
     const progressFn = typeof onProgress === 'function'
       ? onProgress
       : (typeof onProgress === 'object' && typeof onProgress?.onProgress === 'function' ? onProgress.onProgress : null);
+    const signal = (onProgress && typeof onProgress === 'object' && onProgress.signal) ? onProgress.signal : null;
+    if (signal?.aborted) throw appProducerAbortError(signal);
     const epoch=this.backend.gen;
     if(this.symbolsReady){try{await this.symbolsReady;}catch{/* names are optional */}}
+    if(signal?.aborted) throw appProducerAbortError(signal);
     if(epoch!==this.backend.gen)return null;
     if(this.symbols===EMPTY_INDEX){this.symbols = new SymbolIndex({ regions: this.store.get('regions') || [] });this.viewer.setSymbols(this.symbols);this.syncSymbolsStore();}
     const sym=this.symbols;
     if(!sym || sym.functionStartsComplete===true || sym.functionDiscovery?.complete===true)return sym;
-    if(this.functionsBusy && this.functionsBusyEpoch===epoch)return this.functionsBusy;
+    if(this.functionsBusy && this.functionsBusyEpoch===epoch){
+      if(this._functionsBusyControl && !this._functionsBusyControl.controller.signal.aborted){
+        return waitForAppProducer(this._functionsBusyControl, signal);
+      }
+      return this.functionsBusy;
+    }
     const targets=this.programRegions();
     const totalExecBytes = targets.reduce((n, r) => n + BigInt(r.size || 0n), 0n);
     if ((sym.functionCount || 0) >= 500 && totalExecBytes >= 256n * 1024n) {
@@ -1348,26 +1408,58 @@ export class App {
     if(region && region.exec && !targets.some((r)=>r.id===region.id))targets.push(region);
     if(!targets.length)return sym;
     const regionSetKey=targets.map((r)=>r.id).join('|');
+    const fnController = new AbortController();
+    const fnControl = { controller: fnController, waiters: 0, settled: false, promise: null };
+    const onFnProducerAbort = () => {
+      if (this._functionsBusyControl === fnControl) this._functionsBusyControl = null;
+      if (this.functionsBusyEpoch === epoch && this.functionsBusy === fnControl.promise) {
+        this.functionsBusy = null;
+        this.functionsBusyEpoch = -1;
+      }
+    };
+    fnController.signal.addEventListener('abort', onFnProducerAbort, { once: true });
     this.functionsBusyEpoch=epoch;
-    this.functionsBusy=(async()=>{
+    this._functionsBusyControl=fnControl;
+    fnControl.promise=(async()=>{
       let remaining= Math.max(0, FUNCTION_DISCOVERY_GLOBAL_CAP - Math.min(FUNCTION_DISCOVERY_GLOBAL_CAP, sym.functionCount||0));
       let remainingBytes=targets.reduce((n,r)=>n+BigInt(r.size),0n);
       const results=[], reasons=[];
       for(let i=0;i<targets.length;i++){
+        if(fnController.signal.aborted) throw appProducerAbortError(fnController.signal);
         if(epoch!==this.backend.gen)return null;
         const r=targets[i], size=BigInt(r.size), share=remaining>0&&remainingBytes>0n
           ? Math.max(1,Math.min(remaining,Number((BigInt(remaining)*size+remainingBytes-1n)/remainingBytes))) : 0;
         if(share<=0){reasons.push(`function-global-budget:${r.id}`);results.push({regionId:r.id,complete:false,skipped:true});remainingBytes-=size;continue;}
         try{
-          const res=await this.backend.guessFunctions(r.id,share,progressFn&&((p)=>progressFn({phase:'functions',done:i+(p.all?Math.min(1,p.done/p.all):0),all:targets.length,region:r.id})));
+          const guessReq = this.backend.guessFunctions(r.id,share,progressFn&&((p)=>{ if(!fnController.signal.aborted) progressFn({phase:'functions',done:i+(p.all?Math.min(1,p.done/p.all):0),all:targets.length,region:r.id}); }));
+          const res = await new Promise((resolve, reject) => {
+            if (fnController.signal.aborted) { try { /** @type {any} */ (guessReq)?.cancel?.(); } catch { recordFallback('app:guess_functions_cancel'); } reject(appProducerAbortError(fnController.signal)); return; }
+            let settled = false;
+            const onAbort = () => {
+              if (settled) return;
+              settled = true;
+              try { /** @type {any} */ (guessReq)?.cancel?.(); } catch { recordFallback('app:guess_functions_cancel'); }
+              reject(appProducerAbortError(fnController.signal));
+            };
+            fnController.signal.addEventListener('abort', onAbort, { once: true });
+            Promise.resolve(guessReq).then(
+              (v) => { if (!settled) { settled = true; fnController.signal.removeEventListener('abort', onAbort); resolve(v); } },
+              (e) => { if (!settled) { settled = true; fnController.signal.removeEventListener('abort', onAbort); reject(e); } },
+            );
+          });
+          if(fnController.signal.aborted) throw appProducerAbortError(fnController.signal);
           if(epoch!==this.backend.gen)return null;
           if(res?.starts?.length){sym.addFunctions(res.starts,{source:'heuristic',confidence:0.55,confirmed:false});sym.guessed=true;remaining=Math.max(0,remaining-res.starts.length);}
           const complete=res?.discoveryComplete===true || res?.completeness?.complete===true || res?.complete===true;
           results.push({regionId:r.id,complete,capped:!!res?.capped,discovered:res?.starts?.length||0});
           if(!complete)reasons.push(`${r.id}:${res?.completeness?.reason||res?.truncationReason||'function-discovery-incomplete'}`);
-        }catch{results.push({regionId:r.id,complete:false,error:true});reasons.push(`${r.id}:function-discovery-failed`);}
+        }catch(err){
+          if(fnController.signal.aborted || err?.name==='AbortError') throw err;
+          results.push({regionId:r.id,complete:false,error:true});reasons.push(`${r.id}:function-discovery-failed`);
+        }
         remainingBytes-=size;
       }
+      if(fnController.signal.aborted) throw appProducerAbortError(fnController.signal);
       if(epoch!==this.backend.gen)return null;
       const complete=results.length===targets.length && results.every((x)=>x.complete===true);
       sym.functionDiscovery={complete,attempted:true,regionSetKey,regions:results,reasons:[...new Set(reasons)],capped:results.some((x)=>x.capped)};
@@ -1377,14 +1469,30 @@ export class App {
       this.syncSymbolsStore();
       void this.persistAnalysisSession(['symbols']);
       return sym;
-    })().finally(()=>{if(this.functionsBusyEpoch===epoch){this.functionsBusy=null;this.functionsBusyEpoch=-1;}});
-    return this.functionsBusy;
+    })().finally(()=>{
+      fnControl.settled=true;
+      fnController.signal.removeEventListener('abort', onFnProducerAbort);
+      if(this._functionsBusyControl===fnControl)this._functionsBusyControl=null;
+      if(this.functionsBusyEpoch===epoch&&this.functionsBusy===fnControl.promise){this.functionsBusy=null;this.functionsBusyEpoch=-1;}
+    });
+    fnControl.promise.catch(()=>{});
+    this.functionsBusy=fnControl.promise;
+    return waitForAppProducer(fnControl, signal);
   }
 
   /** Build one global ProgramIndex from every executable region. */
   async ensureProgram(onProgress) {
     if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
-    const progressFn = typeof onProgress === 'function' ? onProgress : (typeof onProgress === 'object' && typeof onProgress?.onProgress === 'function' ? onProgress.onProgress : null);
+    const options = (onProgress && typeof onProgress === 'object') ? onProgress : {};
+    const progressFn = typeof onProgress === 'function' ? onProgress : (typeof options.onProgress === 'function' ? options.onProgress : null);
+    const signal = options.signal || null;
+    const makeAbortError = (sig) => {
+      const reason = sig?.reason;
+      const err = new Error(typeof reason === 'string' && reason ? reason : 'aborted');
+      err.name = 'AbortError';
+      return err;
+    };
+    if (signal?.aborted) throw makeAbortError(signal);
     const regions=this.programRegions();
     if(!regions.length)return null;
     const key=regions.map((r)=>r.id).join('|');
@@ -1392,82 +1500,92 @@ export class App {
     if(this.program&&this.programKey===key&&this.program.gen===this.symbols.gen)return this.program;
     if(this.programScan&&this.programKey===key){this.program=new ProgramIndex(this.programScan,this.symbols,primary);return this.program;}
     const epoch=this.backend.gen;
-    if(this.programBusy&&this.programBusyEpoch===epoch)return this.programBusy;
+    if (this.programBusy && this.programBusyEpoch === epoch) {
+      if (this._programBusyControl && !this._programBusyControl.controller.signal.aborted) {
+        return waitForAppProducer(this._programBusyControl, signal);
+      }
+      return this.programBusy;
+    }
+    const controller = new AbortController();
+    const control = { controller, waiters: 0, settled: false, promise: null };
+    const onProducerAbort = () => {
+      if (this._programBusyControl === control) this._programBusyControl = null;
+      if (this.programBusyEpoch === epoch && this.programBusy === control.promise) {
+        this.programBusy = null;
+        this.programBusyEpoch = -1;
+      }
+    };
+    controller.signal.addEventListener('abort', onProducerAbort, { once: true });
+    const throwIfAborted = () => {
+      if (controller.signal.aborted) throw makeAbortError(controller.signal);
+    };
+    const awaitScanWithSignal = (req) => {
+      if (controller.signal.aborted) {
+        if (req && typeof req.then === 'function') Promise.resolve(req).catch(() => {});
+        try { req?.cancel?.(); } catch { /* best effort */ }
+        return Promise.reject(makeAbortError(controller.signal));
+      }
+      if (!req || typeof req.then !== 'function') return Promise.resolve(req);
+      Promise.resolve(req).catch(() => {});
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (fn, value) => {
+          if (settled) return;
+          settled = true;
+          controller.signal.removeEventListener?.('abort', onAbort);
+          fn(value);
+        };
+        const onAbort = () => {
+          try { req.cancel?.(); } catch { /* best effort */ }
+          finish(reject, makeAbortError(controller.signal));
+        };
+        if (controller.signal.aborted) { onAbort(); return; }
+        controller.signal.addEventListener?.('abort', onAbort, { once: true });
+        if (controller.signal.aborted) { onAbort(); return; }
+        Promise.resolve(req).then((val) => finish(resolve, val), (err) => finish(reject, err));
+      });
+    };
     this.programBusyEpoch=epoch;
-    this.programBusy=(async()=>{
-      await this.ensureFunctions(primary,progressFn);
+    this._programBusyControl=control;
+    control.promise=(async()=>{
+      throwIfAborted();
+      await this.ensureFunctions(primary,{ signal: controller.signal, onProgress: progressFn });
+      throwIfAborted();
       if(epoch!==this.backend.gen)return null;
       const scans=[], failures=[];
       let calls=PROGRAM_MERGE_LIMITS.calls, refs=PROGRAM_MERGE_LIMITS.refs, kinds=PROGRAM_MERGE_LIMITS.kindWords;
       let remainingBytes=regions.reduce((n,r)=>n+BigInt(r.size),0n);
       const share=(remaining,size,total)=>remaining>0&&total>0n?Math.max(1,Math.min(remaining,Number((BigInt(remaining)*size+total-1n)/total))):0;
       for(let i=0;i<regions.length;i++){
+        throwIfAborted();
         const r=regions[i], size=BigInt(r.size);
         if(epoch!==this.backend.gen)return null;
         try{
-          const scan=await this.backend.scanProgram(r.id,progressFn&&((p)=>progressFn({phase:'scan',done:i+(p.all?Math.min(1,p.done/p.all):0),all:regions.length,region:r.id})),{
+          const scanReq=this.backend.scanProgram(r.id,progressFn&&((p)=>{ if(!controller.signal.aborted) progressFn({phase:'scan',done:i+(p.all?Math.min(1,p.done/p.all):0),all:regions.length,region:r.id}); }),{
             architecture:this.store.get('architecture') || this.currentSlice?.()?.capability?.architecture || 'unknown',
             callLimit:share(calls,size,remainingBytes),refLimit:share(refs,size,remainingBytes),kindLimit:share(kinds,size,remainingBytes),
           });
+          const scan=await awaitScanWithSignal(scanReq);
+          throwIfAborted();
           if(scan&&!scan.cancelled){scans.push(scan);calls=Math.max(0,calls-(scan.callCount??scan.callFrom?.length??0));refs=Math.max(0,refs-(scan.refCount??scan.refFrom?.length??0));kinds=Math.max(0,kinds-(scan.kindsCovered??scan.kinds?.length??0));}
           else failures.push(`${r.id}:program-scan-cancelled`);
-        }catch{failures.push(`${r.id}:program-scan-failed`);}
+        }catch(err){
+          if(controller.signal.aborted || err?.name==='AbortError') throw err;
+          failures.push(`${r.id}:program-scan-failed`);
+        }
         remainingBytes-=size;
       }
+      throwIfAborted();
       if(epoch!==this.backend.gen)return null;
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
+      throwIfAborted();
+      if(epoch!==this.backend.gen)return null;
       this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
-      const allRegions = this.store.get('regions') || [];
-      let fileBytes = null;
-      const hasObjc = allRegions.some((r) => r.section === '__objc_classlist' || r.section === '__objc_catlist');
-      if (hasObjc && this.symbols?.funcs?.length > 0) {
-        try {
-          const file = this.store.get('file');
-          if (file && Number(file.size) > 0 && Number(file.size) <= 64 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
-            const { resolveStrippedObjcMethods } = await import('./analysis/apple/objc-method-resolver.js');
-            fileBytes = new Uint8Array(await file.arrayBuffer());
-            const bytes = fileBytes;
-            const sl = this.currentSlice?.() || null;
-            const textRegion = allRegions.find((r) => r.section === '__text' && r.size > 0n) || allRegions.find((r) => r.exec && r.size > 0n) || null;
-            const imageBase = sl?.info?.textVM != null ? BigInt(sl.info.textVM) : (textRegion ? (BigInt(textRegion.vmAddr) & ~0xfffn) : 0x100000000n);
-            const sections = allRegions.map((r) => ({
-              name: r.section || r.name || '',
-              segname: r.segment || '',
-              addr: BigInt(r.vmAddr ?? 0n),
-              size: BigInt(r.size ?? 0n),
-              offset: Number(r.fileOffset ?? 0),
-            }));
-            const execRegs = allRegions.filter((r) => r.exec && r.size > 0n);
-            const textLo = execRegs.length ? execRegs.reduce((m, r) => (BigInt(r.vmAddr) < m ? BigInt(r.vmAddr) : m), BigInt(execRegs[0].vmAddr)) : 0n;
-            const textHi = execRegs.length ? execRegs.reduce((m, r) => { const e = BigInt(r.vmAddr) + BigInt(r.size); return e > m ? e : m; }, 0n) : 0n;
-            const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
-            const objc = resolveStrippedObjcMethods({ bytes, sections, imageBase, textLo, textHi, pointerFormat, stripPac: true });
-            const objcNames = [];
-            if (objc?.methodsByIMP?.size) {
-              for (const [imp, info] of objc.methodsByIMP) {
-                if (!info?.className || !info?.selector) continue;
-                const prefix = info.classMethod ? '+' : '-';
-                objcNames.push({ addr: imp, name: info.categoryName ? `${prefix}[${info.className}(${info.categoryName}) ${info.selector}]` : `${prefix}[${info.className} ${info.selector}]` });
-              }
-            }
-            if (objcNames.length) {
-              this.symbols.addNames(objcNames, { source: 'objc-metadata', confidence: 1, confirmed: true });
-              this.symbols.addFunctions(objcNames.map((x) => x.addr), { source: 'objc-metadata', confidence: 1, confirmed: true });
-              this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
-            }
-          } else if (file && Number(file.size) > 64 * 1024 * 1024) {
-            recordFallback('objc_method_recovery:skipped_file_too_large');
-          }
-        } catch { /* best effort */ }
-      }
-      const hasSwift = allRegions.some((r) => /^__swift5_/.test(r.section || ''));
-      if (hasSwift && this.symbols?.funcs?.length > 0 && !this.swiftModel) {
-        try {
-          await this.ensureSwift({ bytes: fileBytes });
-          this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
-        } catch { /* best effort */ }
-      }
-      if(this.symbols?.funcs?.length>0){
+      await this.recoverRangeAppleMetadata({ signal: controller.signal });
+      throwIfAborted();
+      if (epoch !== this.backend.gen) return null;
+      this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
+      if(this.symbols?.funcs?.length>0 && !controller.signal.aborted){
         const fmt=String(this.store.get('fileInfo')?.formatId||this.store.get('fileInfo')?.format||'').toLowerCase();
         const arch=String(this.store.get('architecture')||this.currentSlice?.()?.capability?.architecture||'').toLowerCase();
         if(fmt==='elf'&&(arch==='arm64'||arch==='aarch64')){
@@ -1484,15 +1602,26 @@ export class App {
             try{
               const { runLocalHexSigScan } = await import('./analysis/signature/hexsig-wasm-runner.js');
               await runLocalHexSigScan(this);
-              this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
+              if (!controller.signal.aborted && epoch === this.backend.gen) {
+                this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
+              }
             }catch{/* optional signature pack */}
           }
         }
       }
+      throwIfAborted();
+      if(epoch!==this.backend.gen)return null;
       void this.persistAnalysisSession(['symbols', 'programScan', 'programKey']);
       return this.program;
-    })().finally(()=>{if(this.programBusyEpoch===epoch){this.programBusy=null;this.programBusyEpoch=-1;}});
-    return this.programBusy;
+    })().finally(()=>{
+      control.settled=true;
+      controller.signal.removeEventListener('abort', onProducerAbort);
+      if(this._programBusyControl===control)this._programBusyControl=null;
+      if(this.programBusyEpoch===epoch&&this.programBusy===control.promise){this.programBusy=null;this.programBusyEpoch=-1;}
+    });
+    control.promise.catch(()=>{});
+    this.programBusy=control.promise;
+    return waitForAppProducer(control, signal);
   }
 
   /**
@@ -1761,7 +1890,8 @@ export class App {
       if (Array.isArray(this.stringIndex) && state.table.length > prevLen) {
         out.push(...state.table.sliceRows(prevLen));
       }
-      const complete = Boolean(res?.complete) && !state.backendIncomplete;
+      const allRegionsDone = state.cursor.regionIndex >= state.targets.length;
+      const complete = (res ? Boolean(res.complete) : allRegionsDone) && !state.backendIncomplete;
       out.complete = complete;
       out.truncated = !complete;
       out.truncationReason = complete ? null : (res?.truncationReason || 'input-budget');
@@ -1815,7 +1945,8 @@ export class App {
     const epoch = this.backend.gen;
     const seq = this._analyzeSeq = (Number.isSafeInteger(this._analyzeSeq) ? this._analyzeSeq : 0) + 1;
     try {
-      const res=await analyzeFunctionCached(this.backend,region,startRow,endRow,sym);
+      const effectiveBackend = patchedBackendFor(this.backend, this.patches, this.store.get('regions') || [region]);
+      const res=await analyzeFunctionCached(effectiveBackend,region,startRow,endRow,sym);
       if(epoch!==this.backend.gen || this.store.get('sliceIndex')<0 || this.executableRegionFor(range.start)!==region)return null;
       let out=res;
       let completeness={complete:range.complete!==false,reason:range.reason||null,provenance:range.provenance,regionId:region.id};
@@ -1991,16 +2122,20 @@ export class App {
       const st = String(stages[id]?.status || 'idle');
       let part = 0;
       if (st === 'running') {
-        const done = Number(stages[id]?.completed || 0);
-        const total = Number(stages[id]?.total || 0);
-        part = total > 0 ? Math.max(0.05, Math.min(0.95, done / total)) : 0.05;
-      } else if (st !== 'idle') {
+        const rawDone = Number(stages[id]?.completed ?? 0);
+        const done = Number.isFinite(rawDone) ? Math.max(0, rawDone) : 0;
+        const rawTotal = Number(stages[id]?.total ?? 0);
+        const total = Number.isFinite(rawTotal) ? rawTotal : 0;
+        const ratio = total > 0 ? done / total : NaN;
+        part = Number.isFinite(ratio) ? Math.max(0.05, Math.min(0.95, ratio)) : 0.05;
+      } else if (st === 'done' || st === 'complete' || st === 'completed' || st === 'skipped') {
         part = 1;
       }
       sum += part;
       return { id, label, status: st };
     });
-    return { items, fraction: Math.max(0, Math.min(1, sum / order.length)) };
+    const rawFraction = sum / order.length;
+    return { items, fraction: Number.isFinite(rawFraction) ? Math.max(0, Math.min(1, rawFraction)) : 0 };
   }
 
   _renderAutoHudSteps(items) {
@@ -2067,10 +2202,21 @@ export class App {
           ? pick('関数を探しています…', 'Finding functions…')
           : pick('自動解析を準備しています…', 'Preparing auto-analysis…');
       }
-      if (this.dom.stAutoCancel) this.dom.stAutoCancel.hidden = true;
+      const canCancelPrepare = !findingFunctions && typeof this.v6Workbench?.cancelStagedAutoAnalysis === 'function';
+      if (this.dom.stAutoCancel) {
+        this.dom.stAutoCancel.hidden = !canCancelPrepare;
+        if (canCancelPrepare) {
+          this.dom.stAutoCancel.textContent = pick('停止', 'Stop');
+          this.dom.stAutoCancel.setAttribute('aria-label', pick('バックグラウンド解析を停止', 'Stop background analysis'));
+        }
+      }
       if (this.dom.stAutoFill?.style) this.dom.stAutoFill.style.width = '';
       this._renderAutoHudSteps(this._autoAnalysisStageView(state).items);
       return model;
+    }
+    if (this._autoHudPrepareTimer) {
+      clearTimeout(this._autoHudPrepareTimer);
+      this._autoHudPrepareTimer = null;
     }
     if (!hasFile || !model.visible || (finishedKey && this._autoHudHiddenKey === finishedKey)) {
       wrap.hidden = true;
@@ -2090,7 +2236,9 @@ export class App {
       this.dom.stAutoCancel.setAttribute('aria-label', pick('バックグラウンド解析を停止', 'Stop background analysis'));
     }
     const view = this._autoAnalysisStageView(state);
-    const fraction = Math.max(this._autoHudMaxFraction || 0, model.done ? 1 : view.fraction);
+    const prevMax = Number.isFinite(this._autoHudMaxFraction) ? Math.max(0, Math.min(1, this._autoHudMaxFraction)) : 0;
+    const nextFraction = Number.isFinite(view.fraction) ? Math.max(0, Math.min(1, view.fraction)) : 0;
+    const fraction = Math.max(prevMax, model.done ? 1 : nextFraction);
     this._autoHudMaxFraction = fraction;
     if (this.dom.stAutoFill?.style) {
       this.dom.stAutoFill.style.width = `${Math.round(fraction * 100)}%`;
@@ -2109,6 +2257,9 @@ export class App {
   }
 
   cancelBackgroundAutoAnalysis() {
+    clearTimeout(this._autoHudPrepareTimer);
+    this._autoHudPrepareTimer = null;
+    this._programBusyControl?.controller?.abort?.('user-cancelled');
     return this.v6Workbench?.cancelStagedAutoAnalysis?.() ?? false;
   }
 
@@ -2600,9 +2751,12 @@ export class App {
         let program = this.program || null;
         if (!program && (regions.length > 0 || hasCustomProgram) && typeof this.ensureProgram === 'function') {
           try {
-            program = await this.ensureProgram((p) => {
-              if (signal?.aborted || !isCurrent()) return;
-              onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
+            program = await this.ensureProgram({
+              signal,
+              onProgress: (p) => {
+                if (signal?.aborted || !isCurrent()) return;
+                onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
+              },
             });
           } catch {
             program = null;
@@ -2747,14 +2901,33 @@ export class App {
 
   /* ── 編集 Undo / Redo スタック ───────────────────────────── */
 
+  nextEditSeq() {
+    this._editHistorySeq = (this._editHistorySeq || 0) + 1;
+    return this._editHistorySeq;
+  }
+
+  _notifyUndoStateChanged() {
+    if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      document.dispatchEvent(new CustomEvent('hex:undo-state-changed'));
+    }
+  }
+
   recordUndo(entry) {
     if (this._applyingUndo || !entry || typeof entry !== 'object') return false;
-    if (entry.type !== 'name' && entry.type !== 'comment' && entry.type !== 'patch') return false;
-    this._undoStack.push(entry);
+    if (entry.type !== 'name' && entry.type !== 'comment' && entry.type !== 'patch' && entry.type !== 'patch-toggle' && entry.type !== 'var') return false;
+    const stamped = entry._seq != null ? entry : { ...entry, _seq: this.nextEditSeq() };
+    stamped._ts = Date.now();
+    stamped._typeTxRevisionAtRecord = this.v6?.typeTx?.revision ?? null;
+    this._undoStack.push(stamped);
     if (this._undoStack.length > this._undoLimit) {
       this._undoStack.splice(0, this._undoStack.length - this._undoLimit);
     }
     this._redoStack.length = 0;
+    if (this.v6?.typeTx?.redoStack) {
+      this.v6.typeTx.redoStack.length = 0;
+    }
+    this.v6?.typeEditController?.notifyHistoryChanged?.();
+    this._notifyUndoStateChanged();
     return true;
   }
 
@@ -2775,6 +2948,20 @@ export class App {
         }
       } catch { /* non-fatal */ }
       toast(isUndo ? pick('名前の変更を元に戻しました', 'Undid rename') : pick('名前の変更をやり直しました', 'Redid rename'));
+      return true;
+    }
+    if (entry.type === 'var') {
+      let funcAddr;
+      try { funcAddr = BigInt(entry.addr); } catch { return false; }
+      if (!entry.varKey) return false;
+      const value = isUndo ? (entry.before ?? '') : (entry.after ?? '');
+      if (this.notes && this.notes !== EMPTY_NOTES) this.notes.setVarName(funcAddr, entry.varKey, value);
+      /** @type {any} */ (this)._pseudocodeCache?.delete?.('0x' + funcAddr.toString(16));
+      this.updateChrome?.();
+      if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        document.dispatchEvent(new CustomEvent('hex:var-renamed', { detail: { addr: funcAddr, varKey: entry.varKey, value } }));
+      }
+      toast(isUndo ? pick('変数名の変更を元に戻しました', 'Undid variable rename') : pick('変数名の変更をやり直しました', 'Redid variable rename'));
       return true;
     }
     if (entry.type === 'comment') {
@@ -2827,15 +3014,87 @@ export class App {
       toast(isUndo ? pick('パッチを元に戻しました', 'Undid patch') : pick('パッチをやり直しました', 'Redid patch'));
       return true;
     }
+    if (entry.type === 'patch-toggle') {
+      const changes = Array.isArray(entry.changes) ? entry.changes : [];
+      if (!changes.length) return false;
+      const ordered = isUndo ? changes.slice().reverse() : changes;
+      try {
+        for (const item of ordered) {
+          if (!item || item.offset == null) continue;
+          const offset = BigInt(item.offset);
+          const targetEnabled = isUndo ? Boolean(item.beforeEnabled) : Boolean(item.afterEnabled);
+          this.patches.setEnabled?.(offset, targetEnabled);
+        }
+      } catch {
+        toast(pick('パッチの元に戻す/やり直しが競合しました', 'Patch undo/redo conflicted with another patch'));
+        return false;
+      }
+      this.store.set({ patches: this.patches.size });
+      this.viewer?.invalidate?.();
+      this.updateChrome?.();
+      toast(isUndo ? pick('パッチの有効/無効を元に戻しました', 'Undid patch toggle') : pick('パッチの有効/無効をやり直しました', 'Redid patch toggle'));
+      return true;
+    }
+    return false;
+  }
+
+  canUndoEdit() {
+    return Boolean(this._undoStack?.length || this.v6?.typeTx?.canUndo?.());
+  }
+
+  canRedoEdit() {
+    return Boolean(this._redoStack?.length || this.v6?.typeTx?.canRedo?.());
+  }
+
+  _shouldUseTypeUndo() {
+    const canTypeUndo = Boolean(this.v6?.typeTx?.canUndo?.() && typeof this.v6?.undoTypeEdit === 'function');
+    if (!canTypeUndo) return false;
+    const appUndoTop = this._undoStack[this._undoStack.length - 1];
+    if (!appUndoTop) return true;
+    const typeTx = this.v6.typeTx;
+    const typeUndoTop = typeTx.undoStack?.[typeTx.undoStack.length - 1];
+    if (typeof typeUndoTop?._seq === 'number' && typeof appUndoTop?._seq === 'number') {
+      return typeUndoTop._seq >= appUndoTop._seq;
+    }
+    // Type transactions committed outside the bridge carry no edit sequence:
+    // order them by the typeTx revision observed when the app entry was recorded.
+    if (appUndoTop._typeTxRevisionAtRecord != null && typeof typeTx.revision === 'number') {
+      return typeTx.revision > appUndoTop._typeTxRevisionAtRecord;
+    }
+    const typeTs = Number(typeUndoTop?.committedAt ?? typeUndoTop?.startedAt ?? 0);
+    const appTs = Number(appUndoTop._ts ?? 0);
+    return typeTs > appTs;
+  }
+
+  _shouldUseTypeRedo() {
+    const canTypeRedo = Boolean(this.v6?.typeTx?.canRedo?.() && typeof this.v6?.redoTypeEdit === 'function');
+    if (!canTypeRedo) return false;
+    const appRedoTop = this._redoStack[this._redoStack.length - 1];
+    if (!appRedoTop) return true;
+    const typeRedoTop = this.v6.typeTx.redoStack?.[this.v6.typeTx.redoStack.length - 1];
+    if (typeRedoTop?._seq != null && appRedoTop?._seq != null) {
+      return typeRedoTop._seq <= appRedoTop._seq;
+    }
     return false;
   }
 
   clearUndoHistory() {
     this._undoStack.length = 0;
     this._redoStack.length = 0;
+    this.v6?.typeTx?.clear?.();
+    this.v6?.typeEditController?.reset?.();
+    this._notifyUndoStateChanged();
   }
 
   undoEdit() {
+    if (!this._applyingTypeTx && this._shouldUseTypeUndo()) {
+      this._applyingTypeTx = true;
+      try {
+        return Boolean(this.v6.undoTypeEdit()?.ok);
+      } finally {
+        this._applyingTypeTx = false;
+      }
+    }
     if (!this._undoStack.length) return false;
     const entry = this._undoStack.pop();
     this._applyingUndo = true;
@@ -2846,6 +3105,7 @@ export class App {
         if (this._redoStack.length > this._undoLimit) {
           this._redoStack.splice(0, this._redoStack.length - this._undoLimit);
         }
+        this._notifyUndoStateChanged();
       }
       return ok;
     } finally {
@@ -2854,16 +3114,28 @@ export class App {
   }
 
   redoEdit() {
+    if (!this._applyingTypeTx && this._shouldUseTypeRedo()) {
+      this._applyingTypeTx = true;
+      try {
+        return Boolean(this.v6.redoTypeEdit()?.ok);
+      } finally {
+        this._applyingTypeTx = false;
+      }
+    }
     if (!this._redoStack.length) return false;
     const entry = this._redoStack.pop();
     this._applyingUndo = true;
     try {
       const ok = this._applyUndoEntry(entry, 'redo');
       if (ok) {
+        entry._seq = this.nextEditSeq();
+        entry._ts = Date.now(); // clock-ok: undo/redo timestamp fallback for UI ordering; not an analysis result
+        entry._typeTxRevisionAtRecord = this.v6?.typeTx?.revision ?? null;
         this._undoStack.push(entry);
         if (this._undoStack.length > this._undoLimit) {
           this._undoStack.splice(0, this._undoStack.length - this._undoLimit);
         }
+        this._notifyUndoStateChanged();
       }
       return ok;
     } finally {
@@ -2899,7 +3171,20 @@ export class App {
       const orig = patches[method].bind(patches);
       patches[method] = (...args) => {
         const result = orig(...args);
-        if (this.patches === patches) this.viewer?.invalidate?.();
+        if (this.patches === patches) {
+          this.viewer?.invalidate?.();
+          /** @type {any} */ (this).__hexDecompileCache?.clear?.();
+          /** @type {any} */ (this)._pseudocodeCache?.clear?.();
+          clearAnalysisCache();
+          if (/** @type {any} */ (this)._livePropagation?.notifyBulk) {
+            /** @type {any} */ (this)._livePropagation.notifyBulk('patches');
+          } else if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function') {
+            this._livePropagationEpoch = (this._livePropagationEpoch || 0) + 1;
+            document.dispatchEvent(new CustomEvent('hex:analysis-propagated', {
+              detail: { bulk: true, kind: 'patches', epoch: this._livePropagationEpoch },
+            }));
+          }
+        }
         if (!this._applyingDelta && this.patches === patches) {
           this.store.set({ patches: this.patches.size });
           this.scheduleDeltaSave();
@@ -3235,7 +3520,8 @@ export class App {
     if (!deltaKey) return false;
     try {
       return await this.deltaSession.save(deltaKey, this._captureDeltaRecord());
-    } catch {
+    } catch (error) {
+      this._reportSaveError(error);
       return false;
     }
   }
@@ -3265,7 +3551,8 @@ export class App {
         try { this.onDeltaRestored(restoreInfo); } catch { /* observer isolation */ }
       }
       return restoreInfo;
-    } catch {
+    } catch (error) {
+      this._reportRestoreError(error);
       return null;
     } finally {
       if (epoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) {
@@ -3340,8 +3627,7 @@ export class App {
     this._applyingDelta = true;
     try {
       if (this.notes && this.notes !== EMPTY_NOTES) this.notes.clear();
-      this._undoStack.length = 0;
-      this._redoStack.length = 0;
+      this.clearUndoHistory();
       this.bookmarks?.clear?.({ silent: false });
       if (this.patches?.clear) {
         this.patches.clear();
@@ -3378,7 +3664,8 @@ export class App {
     if (!file || this._lifecycleController?.signal?.aborted) return;
     void this.flushDeltaSave();
     void this.persistAnalysisSession();
-    if (file.size === 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText')); return; }
+    const fileSize = Number(file.size);
+    if (!Number.isFinite(fileSize) || fileSize <= 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText')); return; }
     const sampleOpen = !!(opts && opts.sample);
     const restoredOpen = !!(opts && opts.restored);
     this.workspace?.autosave({ immediate: true });
@@ -3421,8 +3708,7 @@ export class App {
       }
       this._resetDeltaReadiness();
       this.noteAttachController?.abort();
-      this._undoStack.length = 0;
-      this._redoStack.length = 0;
+      this.clearUndoHistory();
       this.notes?.dispose?.();
       this.notes=EMPTY_NOTES;
       this.projectAnnotations = [];
@@ -3476,9 +3762,9 @@ export class App {
       if (openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
       if (!sampleOpen && !ephemeralMode) void this.analysisResume.updateLastFileMeta({ binaryId, sliceIndex }).catch(() => {});
       let restored = false;
-      try { restored = await this.restoreAnalysisSession(binaryId, sliceIndex, openEpoch); } catch { /* non-fatal */ }
+      try { restored = await this.restoreAnalysisSession(binaryId, sliceIndex, openEpoch); } catch (error) { this._reportRestoreError(error); }
       if (!sampleOpen) {
-        try { await this.restoreDeltaSession(openEpoch, sliceIndex); } catch { /* non-fatal */ }
+        try { await this.restoreDeltaSession(openEpoch, sliceIndex); } catch (error) { this._reportRestoreError(error); }
       }
       if (openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
       this._startV6AutoAnalysis(openEpoch, sliceIndex);
@@ -3581,7 +3867,9 @@ export class App {
     const info = infoArg || this.store.get('fileInfo');
     const slice = sliceIndex >= 0 ? info.slices[sliceIndex] : null;
     const regions = slice ? slice.regions : [];
-    const capability = slice?.capability || info?.capability || { architecture:slice?.info?.architecture || (slice?.info?.isArm64?'arm64':'unknown'), canDisassemble:!!slice?.info?.isArm64, analysisLevel:!!slice?.info?.isArm64?'full':'data-only', limitations:[], instructionAlignment:slice?.info?.isArm64?4:1 };
+    const fallbackArch = slice?.info?.architecture || (slice?.info?.isArm64 ? 'arm64' : String(slice?.info?.cpu || 'unknown').toLowerCase());
+    const fallbackCanDisasm = !!(slice?.info?.isArm64 || /^(arm64|arm64e|arm64_32|x86_64|x86_64h|amd64|x64|riscv64)$/i.test(fallbackArch));
+    const capability = slice?.capability || info?.capability || { architecture:fallbackArch, canDisassemble:fallbackCanDisasm, analysisLevel:slice?.info?.isArm64?'full':fallbackCanDisasm?'partial':'data-only', limitations:[], instructionAlignment:slice?.info?.isArm64?4:(/^riscv64$/i.test(fallbackArch)?2:1) };
     const arch = capability.architecture || slice?.info?.architecture || slice?.info?.cpu || null;
     const canDisassemble = capability.canDisassemble === true || capability.viewerCanDisassemble === true;
     this.store.set({ sliceIndex, regions, architecture: arch, canDisassemble, capability, analysisLevel:capability.analysisLevel||'data-only', limitations:capability.limitations||[], instructionAlignment:Math.max(1,Number(capability.instructionAlignment||capability.fixedInstructionSize||1)) });
@@ -3660,15 +3948,103 @@ export class App {
    *
    * 裏で走らせて、できたところで画面を差し替える。失敗しても表示は続く。
    */
+  // Shared and legacy program producers use the same bounded Apple metadata path.
+  async recoverRangeAppleMetadata({ signal = null, budget = null, priority = 'user-visible' } = {}) {
+    const epoch = this.backend.gen;
+    const backend = this.backend;
+    const capturedFile = this.store.get('file');
+    const slice = this.store.get('sliceIndex');
+    const capturedSymbols = this.symbols;
+    const capturedPatches = this.patches;
+    const patchVersion = capturedPatches?.version;
+    const isCurrent = () => !signal?.aborted && this.backend === backend && backend.gen === epoch
+      && this.store.get('file') === capturedFile && this.store.get('sliceIndex') === slice && this.symbols === capturedSymbols
+      && this.patches === capturedPatches && this.patches?.version === patchVersion;
+    if (!isCurrent()) return;
+    const allRegions = this.store.get('regions') || [];
+    const hasObjc = allRegions.some((r) => r.section === '__objc_classlist' || r.section === '__objc_catlist');
+    if (hasObjc && capturedSymbols?.funcs?.length > 0 && !this.patches?.size) {
+      try {
+        // #8712: keep the range reader out of the startup module graph.
+        const { RangeReader } = await import('./bytesource/range-reader.js');
+        const file = capturedFile;
+        if (file && Number(file.size ?? file.byteLength) > 0 && (file instanceof RangeReader || ArrayBuffer.isView(file) || file instanceof ArrayBuffer || typeof file.slice === 'function' || typeof file.read === 'function')) {
+          const { resolveStrippedObjcMethodsFromReader } = await import('./analysis/apple/objc-method-resolver.js');
+          if (!isCurrent()) return;
+          const reader = RangeReader.fromAny(file);
+          try {
+            const sl = this.currentSlice?.() || null;
+            const textRegion = allRegions.find((r) => r.section === '__text' && r.size > 0n) || allRegions.find((r) => r.exec && r.size > 0n) || null;
+            const imageBase = sl?.info?.textVM != null ? BigInt(sl.info.textVM) : (textRegion ? (BigInt(textRegion.vmAddr) & ~0xfffn) : 0x100000000n);
+            const sections = allRegions.map((r) => ({
+              name: r.section || r.name || '',
+              segname: r.segment || '',
+              addr: BigInt(r.vmAddr ?? 0n),
+              size: BigInt(r.size ?? 0n),
+              offset: r.fileOffset,
+              fileSize: r.fileSize ?? r.size,
+              exec: !!r.exec,
+              zerofill: !!r.zerofill,
+            }));
+            const execRegs = allRegions.filter((r) => r.exec && r.size > 0n);
+            const textLo = execRegs.length ? execRegs.reduce((m, r) => (BigInt(r.vmAddr) < m ? BigInt(r.vmAddr) : m), BigInt(execRegs[0].vmAddr)) : 0n;
+            const textHi = execRegs.length ? execRegs.reduce((m, r) => { const e = BigInt(r.vmAddr) + BigInt(r.size); return e > m ? e : m; }, 0n) : 0n;
+            const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
+            const objc = await resolveStrippedObjcMethodsFromReader({ reader, sections, imageBase, textLo, textHi, pointerFormat, stripPac: true, signal, budget });
+            if (!isCurrent() || this.patches?.size) return;
+            const objcNames = [];
+            if (objc?.methodsByIMP?.size) {
+              for (const [imp, info] of objc.methodsByIMP) {
+                if (!info?.className || !info?.selector) continue;
+                const prefix = info.classMethod ? '+' : '-';
+                objcNames.push({ addr: imp, name: info.categoryName ? `${prefix}[${info.className}(${info.categoryName}) ${info.selector}]` : `${prefix}[${info.className} ${info.selector}]` });
+              }
+            }
+            if (objcNames.length) {
+              capturedSymbols.addNames(objcNames, { source: 'objc-metadata', confidence: 1, confirmed: true });
+              capturedSymbols.addFunctions(objcNames.map((x) => x.addr), { source: 'objc-metadata', confidence: 1, confirmed: true });
+            }
+          } finally {
+            if (!(file instanceof RangeReader)) reader.clear();
+          }
+        }
+      } catch (err) {
+        if (signal?.aborted || !isCurrent()) throw appProducerAbortError(signal, 'stale Objective-C metadata');
+        recordFallback('objc_method_recovery:error');
+      }
+    }
+    if (!isCurrent()) return;
+    if (allRegions.some(r => /^__swift5_/.test(r.section || '')) && capturedSymbols?.funcs?.length > 0 && !this.swiftModel) {
+      try {
+        await this.ensureSwift({ signal, budget, priority });
+      } catch (error) {
+        if (signal?.aborted || !isCurrent()) throw error;
+        recordFallback('swift_metadata_recovery:error');
+      }
+    }
+  }
+
   async ensureObjcIndex(options = {}) {
     return this.ensureObjc(this.store?.get?.('sliceIndex'), options);
   }
 
   async ensureObjc(sliceIndex, options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
-    const epoch = this.backend.gen;
-    if (this.objcModel && this.objcRuntime) return this.fields;
-    if (this.objcBusy && this.objcBusyEpoch === epoch && this.objcBusyState) return waitForAppProducer(this.objcBusyState, opts.signal ?? null);
+    if (opts.signal?.aborted) throw appProducerAbortError(opts.signal);
+    const backend = this.backend;
+    const epoch = backend.gen;
+    const file = this.store.get('file');
+    const slice = sliceIndex != null ? sliceIndex : this.store.get('sliceIndex');
+    const patches = this.patches;
+    const patchVersion = patches?.version;
+    const sourceMatches = () => this.backend === backend && backend.gen === epoch
+      && this.store.get('file') === file && this.store.get('sliceIndex') === slice
+      && this.patches === patches && this.patches?.version === patchVersion;
+    if (!sourceMatches()) throw appProducerAbortError(null, 'stale Objective-C source');
+    const stamp = this.objcModelSource;
+    if (this.objcModel && this.objcRuntime && (stamp?.model !== this.objcModel || stamp.sourceMatches())) return this.fields;
+    if (this.objcBusy && this.objcBusyEpoch === epoch && this.objcBusyState?.sourceMatches?.() && !this.objcBusyState.controller.signal.aborted) return waitForAppProducer(this.objcBusyState, opts.signal ?? null);
+    this.objcBusyState?.controller.abort('objc-source-superseded');
     const regions = this.store.get('regions') || [];
     const list = regions.find((r) => r.section === '__objc_classlist' && r.size > 0n) || null;
     const protocolList = regions.find((r) => r.section === '__objc_protolist' && r.size > 0n) || null;
@@ -3676,13 +4052,14 @@ export class App {
     if (!list && !protocolList && !categoryList) {
       this.fields = EMPTY_FIELDS;
       this.objcModel = null;
+      this.objcModelSource = null;
       this.objcRuntime = null;
       return this.fields;
     }
-    const slice = sliceIndex != null ? sliceIndex : this.store.get('sliceIndex');
     this.objcBusyEpoch = epoch;
     const producerController = new AbortController();
-    const producerState = { controller:producerController, waiters:0, settled:false, promise:null };
+    const producerState = { controller:producerController, waiters:0, settled:false, promise:null, sourceMatches };
+    const isCurrent = () => !producerController.signal.aborted && sourceMatches();
     const producerOptions = { ...opts, signal: producerController.signal, requireFunctionStartProof: true, strictSelectorArity: true };
     producerState.promise = (async () => {
       const activeRequests = new Set();
@@ -3694,18 +4071,18 @@ export class App {
       };
       producerController.signal.addEventListener('abort', onProducerAbort, { once: true });
       const read = async (addr, len) => {
-        if (producerController.signal.aborted) throw appProducerAbortError(producerController.signal, 'Objective-C metadata read aborted');
-        const request = this.backend.readAt(addr, len, false, {
+        if (!isCurrent()) throw appProducerAbortError(producerController.signal, 'Objective-C metadata read aborted');
+        const request = backend.readAt(addr, len, false, {
           priority: producerOptions.priority === 'background' ? 'background' : 'current',
           readAhead: true,
         });
         activeRequests.add(request);
         try {
           const r = await request;
-          if (producerController.signal.aborted) throw appProducerAbortError(producerController.signal, 'Objective-C metadata read aborted');
+          if (!isCurrent()) throw appProducerAbortError(producerController.signal, 'Objective-C metadata read aborted');
           return r && r.found ? r.bytes : null;
         } catch (error) {
-          if (producerController.signal.aborted || error?.name === 'AbortError') throw error;
+          if (!isCurrent() || error?.name === 'AbortError') throw error;
           return null;
         } finally {
           activeRequests.delete(request);
@@ -3720,9 +4097,10 @@ export class App {
         const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
         const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { ...producerOptions, executableRanges });
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { /* best effort */ } }
-        if (producerController.signal.aborted || epoch !== this.backend.gen || this.store.get('sliceIndex') !== slice) return this.fields;
+        if (!isCurrent()) throw appProducerAbortError(producerController.signal, 'stale Objective-C metadata');
         model.runtimeIndex = model.runtimeIndex || buildObjcRuntimeIndex(model);
         this.objcModel = model;
+        this.objcModelSource = { model, sourceMatches };
         this.objcRuntime = model.runtimeIndex || null;
         this.fields = new FieldIndex(model);
         if (model.names.length) {
@@ -3745,15 +4123,16 @@ export class App {
           }
         }
       } catch (error) {
-        if (producerController.signal.aborted || error?.name === 'AbortError') throw error;
+        if (!isCurrent() || error?.name === 'AbortError') throw error;
         /* fail-soft on partial Apple metadata */
       }
       finally {
         producerController.signal.removeEventListener('abort', onProducerAbort);
         activeRequests.clear();
-        if (this.objcBusyEpoch === epoch) { this.objcBusy=null; this.objcBusyEpoch=-1; this.objcBusyState=null; }
+        if (this.objcBusyState === producerState) { this.objcBusy=null; this.objcBusyEpoch=-1; this.objcBusyState=null; }
       }
-      return epoch === this.backend.gen ? this.fields : EMPTY_FIELDS;
+      if (!isCurrent()) throw appProducerAbortError(producerController.signal, 'stale Objective-C metadata');
+      return this.fields;
     })();
     producerState.promise = producerState.promise.finally(() => { producerState.settled = true; });
     this.objcBusyState = producerState;
@@ -3761,85 +4140,105 @@ export class App {
     return waitForAppProducer(producerState, opts.signal ?? null);
   }
 
+  /** @param {any} [options] */
   async ensureSwift(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
+    if (opts.signal?.aborted) throw appProducerAbortError(opts.signal);
+    const capturedBackend = this.backend;
+    const epoch = capturedBackend.gen;
+    const slice = this.store.get('sliceIndex');
+    const capturedFile = this.store.get('file');
+    const patches = this.patches;
+    const patchVersion = patches?.version;
+    const sourceMatches = () => this.backend === capturedBackend && capturedBackend.gen === epoch
+      && this.store.get('sliceIndex') === slice && this.store.get('file') === capturedFile
+      && this.patches === patches && this.patches?.version === patchVersion;
     if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
-    const epoch = this.backend.gen;
-    if (this.swiftModel && this.swiftRuntime) return this.swiftModel;
-    if (this.swiftBusy && this.swiftBusyEpoch === epoch && this.swiftBusyState) return waitForAppProducer(this.swiftBusyState, opts.signal ?? null);
+    if (opts.signal?.aborted || !sourceMatches()) throw appProducerAbortError(opts.signal, 'stale Swift source');
+    const stamp = this.swiftModelSource;
+    if (this.swiftModel && this.swiftRuntime && (stamp?.model !== this.swiftModel || stamp.sourceMatches())) return this.swiftModel;
+    if (this.swiftBusy && this.swiftBusyEpoch === epoch && this.swiftBusyState?.sourceMatches?.() && !this.swiftBusyState.controller.signal.aborted) return waitForAppProducer(this.swiftBusyState, opts.signal ?? null);
     const regions = this.store.get('regions') || [];
     if (!regions.some((r) => /^__swift5_/.test(r.section || ''))) return null;
-    const slice = this.store.get('sliceIndex');
     this.swiftBusyAbort?.abort('swift-slice-superseded');
     const controller = new AbortController();
-    const producerState = { controller, waiters:0, settled:false, promise:null };
+    const producerState = { controller, waiters:0, settled:false, promise:null, sourceMatches };
     this.swiftBusyAbort = controller;
     this.swiftBusyEpoch = epoch;
+    const isCurrent = () => !controller.signal.aborted && sourceMatches();
     producerState.promise = (async () => {
+      let localReader = null;
+      let ownsLocalReader = false;
       try {
-        let localBytes = null;
         if (!this.patches?.size) {
-          if (opts.bytes instanceof Uint8Array && opts.bytes.byteLength > 0) {
-            localBytes = opts.bytes;
+          // #8712: keep the range reader out of the startup module graph.
+          const { RangeReader } = await import('./bytesource/range-reader.js');
+          if (opts.reader instanceof RangeReader) {
+            localReader = opts.reader;
+          } else if (opts.bytes instanceof Uint8Array && opts.bytes.byteLength > 0) {
+            localReader = RangeReader.fromBytes(opts.bytes);
+            ownsLocalReader = true;
           } else {
-            const file = this.store.get('file');
-            if (file && Number(file.size) > 0 && Number(file.size) <= 64 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
-              try {
-                const buf = await file.arrayBuffer();
-                if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
-                if (!this.patches?.size) localBytes = new Uint8Array(buf);
-              } catch (error) {
-                if (controller.signal.aborted || error?.name === 'AbortError') throw error;
-                localBytes = null;
-              }
+            const file = capturedFile;
+            if (file && Number(file.size ?? file.byteLength) > 0 && (file instanceof RangeReader || ArrayBuffer.isView(file) || file instanceof ArrayBuffer || typeof file.slice === 'function' || typeof file.read === 'function')) {
+              localReader = RangeReader.fromAny(file);
+              ownsLocalReader = !(file instanceof RangeReader);
             }
           }
         }
         const localRegions = [];
-        if (localBytes) {
+        if (localReader) {
           for (let i = 0; i < regions.length; i++) {
             const r = regions[i];
             if (!r || r.id === 'raw' || r.zerofill || r.fileOffset == null || r.vmAddr == null) continue;
             try {
-              const size = BigInt(r.size ?? 0);
+              const virtualSize = BigInt(r.size ?? 0);
+              const fileSize = BigInt(r.fileSize ?? virtualSize);
+              const size = fileSize < virtualSize ? fileSize : virtualSize;
               if (size <= 0n) continue;
               const vmAddr = BigInt(r.vmAddr);
               localRegions.push({ vmAddr, vmEnd: vmAddr + size, fileOffset: BigInt(r.fileOffset) });
             } catch { /* skip malformed region */ }
           }
         }
+        /** @param {any} addr @param {any} len */
         const read = async (addr, len) => {
-          if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
-          if (localBytes && localRegions.length > 0 && !this.patches?.size && addr != null && typeof addr !== 'boolean' && !(typeof addr === 'string' && !addr.trim())) {
+          if (!isCurrent()) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
+          if (localReader && localRegions.length > 0 && !this.patches?.size && addr != null && typeof addr !== 'boolean' && !(typeof addr === 'string' && !addr.trim())) {
             try {
               const at = BigInt(addr);
-              const want = Math.min(Number(len) || 256, 1 << 20);
-              if (Number.isSafeInteger(want) && want > 0) {
+              const want = Number(len ?? 256);
+              if (Number.isSafeInteger(want) && want > 0 && want <= (1 << 20)) {
                 const wantBig = BigInt(want);
                 for (let i = 0; i < localRegions.length; i++) {
                   const r = localRegions[i];
                   if (at >= r.vmAddr && at < r.vmEnd) {
                     if (at + wantBig <= r.vmEnd) {
                       const off = Number(r.fileOffset + (at - r.vmAddr));
-                      if (Number.isSafeInteger(off) && off >= 0 && off + want <= localBytes.length) {
-                        return localBytes.subarray(off, off + want);
+                      if (Number.isSafeInteger(off) && off >= 0 && off + want <= localReader.size) {
+                        const bytes = await localReader.read(off, want, { signal: controller.signal, budget: opts.budget });
+                        if (!isCurrent()) throw appProducerAbortError(controller.signal, 'stale Swift metadata read');
+                        return bytes;
                       }
                     }
                     break;
                   }
                 }
               }
-            } catch { /* fall back to backend.readAt */ }
+            } catch (error) {
+              if (!isCurrent() || error?.name === 'AbortError' || error?.reason === 'aborted' || error?.reason === 'budget-exhausted') throw error;
+              /* fall back to backend.readAt */
+            }
           }
-          const request = this.backend.readAt(addr, len, false, { priority:opts.priority === 'background' ? 'background' : 'current' });
-          const onAbort = () => request.cancel?.();
+          const request = capturedBackend.readAt(addr, len, false, { priority:opts.priority === 'background' ? 'background' : 'current' });
+          const onAbort = () => /** @type {any} */ (request).cancel?.();
           controller.signal.addEventListener('abort', onAbort, { once:true });
           try {
             const r = await request;
-            if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
+            if (!isCurrent()) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
             return r && r.found ? r.bytes : null;
           } catch (error) {
-            if (controller.signal.aborted || error?.name === 'AbortError') throw error;
+            if (!isCurrent() || error?.name === 'AbortError' || error?.reason === 'aborted' || error?.reason === 'budget-exhausted') throw error;
             return null;
           } finally {
             controller.signal.removeEventListener('abort', onAbort);
@@ -3848,6 +4247,7 @@ export class App {
         const model=await buildSwiftMetadataModel(read,regions,{
           budget:20000,
           signal:controller.signal,
+          // Stale pointer results are discarded by the isCurrent() check after the build.
           resolvePointer:(raw,context)=>this.backend.resolvePointer(raw,{...context,sliceIndex:slice}),
           // ARM64_32 is a 64-bit Mach-O class with 4-byte native pointers: the
           // architecture is the canonical ABI authority for Swift pointer reads (#8309).
@@ -3855,8 +4255,7 @@ export class App {
           execRanges:this.executableRegions(),
         });
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { /* best effort */ } }
-        if (controller.signal.aborted || epoch !== this.backend.gen || this.store.get('sliceIndex') !== slice) return null;
-        this.swiftModel = model; this.swiftRuntime = buildSwiftRuntimeIndex(model);
+        if (!isCurrent()) throw appProducerAbortError(controller.signal, 'stale Swift metadata');
         const exec = this.executableRegions();
         let names = [];
         try {
@@ -3868,9 +4267,15 @@ export class App {
             architecture: this.store.get('architecture'),
             read,
           });
-        } catch {
+        } catch (error) {
+          if (!isCurrent() || error?.name === 'AbortError' || error?.reason === 'aborted' || error?.reason === 'budget-exhausted') throw error;
           names = [];
         }
+        if (!isCurrent()) throw appProducerAbortError(controller.signal, 'stale Swift metadata');
+        if (!model) return null;
+        const runtime = buildSwiftRuntimeIndex(model);
+        this.swiftModel = model; this.swiftRuntime = runtime;
+        this.swiftModelSource = { model, sourceMatches };
         if (names.length) {
           if (!this.symbols || this.symbols === EMPTY_INDEX) {
             this.symbols = new SymbolIndex({ regions: this.store.get('regions') || [] });
@@ -3883,11 +4288,12 @@ export class App {
         }
         return model;
       } catch (error) {
-        if (controller.signal.aborted || error?.name === 'AbortError') throw error;
+        if (!isCurrent() || error?.name === 'AbortError' || error?.reason === 'aborted' || error?.reason === 'budget-exhausted') throw error;
         return null;
       }
       finally {
-        if (this.swiftBusyEpoch === epoch) { this.swiftBusy = null; this.swiftBusyEpoch = -1; this.swiftBusyState = null; }
+        if (ownsLocalReader && localReader) localReader.clear();
+        if (this.swiftBusyState === producerState) { this.swiftBusy = null; this.swiftBusyEpoch = -1; this.swiftBusyState = null; }
         if (this.swiftBusyAbort === controller) { this.swiftBusyAbort = null; }
       }
     })();
@@ -3982,8 +4388,7 @@ export class App {
     this.symbols=EMPTY_INDEX;
     this.viewer.setSymbols(EMPTY_INDEX);
     this.store.set({ symbolsGen: 0, symbolsReady: false });
-    this._undoStack.length = 0;
-    this._redoStack.length = 0;
+    this.clearUndoHistory();
     this.notes?.dispose?.();
     this.notes=EMPTY_NOTES;
     this.projectAnnotations = [];
@@ -4262,6 +4667,21 @@ function friendly(message) {
 }
 
 /** バナー用の短い言い換え。知っている形だけ訳し、知らないものは原文のまま出す。 */
+function translateKnownWarning(message) {
+  const m = String(message || '');
+  if (/^対応していない実行ファイル形式です/.test(m)) {
+    const detail = /（([^）]+)）/.exec(m)?.[1] || '';
+    const enDetail = detail.replace(/を判定できませんでした$/, '').trim();
+    return pick(
+      m,
+      enDetail
+        ? `Unsupported executable format (could not detect ${enDetail}).`
+        : 'Unsupported executable format.',
+    );
+  }
+  return m;
+}
+
 function plainWarningText(message) {
   const m = String(message || '');
   const sig = /^code signature structure is (\w+); validity remains unknown$/.exec(m);
@@ -4269,7 +4689,7 @@ function plainWarningText(message) {
   if (/^chained-fixups: chained import table is incomplete/.test(m)) {
     return pick('外部関数の結び付け表が一部欠けています（chained-fixups）', m);
   }
-  return m;
+  return translateKnownWarning(m);
 }
 
 /** 読み込み時の注意（英語の技術文）を、ふつうの言葉にする。分からないものは原文を残す。 */
@@ -4283,7 +4703,8 @@ function friendlyWarning(message) {
     );
   }
   if (!m) return m;
-  return pick(`ファイルの一部に注意があります（解析は続けられます）: ${m}`, `Note about this file (analysis continues): ${m}`);
+  const localized = translateKnownWarning(m);
+  return pick(`ファイルの一部に注意があります（解析は続けられます）: ${localized}`, `Note about this file (analysis continues): ${localized}`);
 }
 
 /* ── 起動 ───────────────────────────────────────────────────── */

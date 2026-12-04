@@ -152,7 +152,7 @@ struct IrPhiIncoming {
 struct IrUse {
   uint32_t user_index;
   uint8_t user_kind;
-  uint8_t operand_slot;
+  uint32_t operand_slot;
   uint16_t reserved;
 };
 

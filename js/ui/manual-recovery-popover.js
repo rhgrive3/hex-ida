@@ -94,7 +94,8 @@ export function validateManualSegment(entry, options = {}) {
   }
   const startNum = parseVa(entry.startVa);
   if (startNum == null) errors.push('startVa must be a non-negative integer or hex VA');
-  const byteLen = Number(entry.byteLen);
+  // Match ManualSegmentMap's legacy size alias, but store only canonical byteLen.
+  const byteLen = Number(entry.byteLen ?? entry.size);
   if (!Number.isSafeInteger(byteLen) || byteLen < 1) errors.push('byteLen must be an integer >= 1');
   const kind = Number(entry.kind);
   if (!Number.isSafeInteger(kind) || kind < 0 || kind > 7) errors.push('kind must be between 0 (UNDEF) and 7 (ALIGN)');
@@ -166,7 +167,9 @@ function classifyAbiLocation(locStr) {
     return { ok: true, locKind: ABI_LOC_KINDS.STACK, reg: null, spOffset };
   }
   if (s.includes(':')) {
-    const [hi, lo] = s.split(':').map((p) => p.trim());
+    const parts = s.split(':').map((p) => p.trim());
+    if (parts.length !== 2) return { ok: false, error: `Invalid register pair: ${s}` };
+    const [hi, lo] = parts;
     if (!hi || !lo || hi.toLowerCase() === lo.toLowerCase()) {
       return { ok: false, error: `Invalid register pair: ${s}` };
     }
@@ -206,8 +209,23 @@ export function parseUsercallSignature(decl) {
 
   const args = [];
   if (argsStr && argsStr !== 'void') {
-    const rawParts = argsStr.split(',').map((p) => p.trim()).filter(Boolean);
+    const rawParts = [];
+    let depth = 0;
+    let cur = '';
+    for (let i = 0; i < argsStr.length; i += 1) {
+      const ch = argsStr[i];
+      if (ch === '(' || ch === '[') depth += 1;
+      else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+      if (ch === ',' && depth === 0) {
+        rawParts.push(cur.trim());
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    rawParts.push(cur.trim());
     for (const part of rawParts) {
+      if (!part) return { ok: false, error: 'Empty argument in usercall signature' };
       const am = part.match(/^(.+?)@<([^<>]+)>$/);
       if (!am) return { ok: false, error: `Argument missing @<loc>: ${part}` };
       args.push({ decl: am[1].trim(), loc: am[2].trim() });
@@ -475,6 +493,18 @@ export function createManualRecoveryPopoverController(options = {}) {
   function addOrUpdateManualSegment(entry) {
     const res = validateManualSegment(entry, { arch });
     if (!res.valid) return fail(res.errors);
+    const newStart = parseVa(res.normalized.startVa);
+    const newEnd = newStart + BigInt(res.normalized.byteLen);
+    const overlaps = state.manualSegments.some((s) => {
+      if (s.startVa === res.normalized.startVa) return false;
+      const sStart = parseVa(s.startVa);
+      if (sStart == null) return false;
+      const sEnd = sStart + BigInt(s.byteLen);
+      return newStart < sEnd && sStart < newEnd;
+    });
+    if (overlaps) {
+      return fail([`Manual segment overlaps an existing segment: ${res.normalized.startVa}`]);
+    }
     const exists = state.manualSegments.some((s) => s.startVa === res.normalized.startVa);
     if (!exists && state.manualSegments.length >= MAX_MANUAL_SEGMENTS) {
       return fail([`Manual segment limit reached (${MAX_MANUAL_SEGMENTS})`]);
@@ -597,15 +627,48 @@ export function createManualRecoveryPopoverController(options = {}) {
     const src = snapshot && typeof snapshot === 'object' ? snapshot : {};
     undoStack.length = 0;
     redoStack.length = 0;
+    const validSegs = [];
+    if (Array.isArray(src.manualSegments)) {
+      for (const item of src.manualSegments) {
+        const v = validateManualSegment(item, { arch });
+        if (v.valid) validSegs.push(v.normalized);
+      }
+    }
+    const validChunks = [];
+    if (Array.isArray(src.funcChunks)) {
+      for (const item of src.funcChunks) {
+        const v = validateFuncChunk(item, { arch });
+        if (v.valid) validChunks.push(v.normalized);
+      }
+    }
+    const validAbis = [];
+    if (Array.isArray(src.customAbis)) {
+      for (const item of src.customAbis) {
+        const v = validateCustomAbi(item);
+        if (v.valid) validAbis.push(v.normalized);
+      }
+    }
+    const validSlots = [];
+    if (Array.isArray(src.stackSlotOverrides)) {
+      for (const item of src.stackSlotOverrides) {
+        const v = validateStackSlotOverride(item);
+        if (v.valid) validSlots.push(v.normalized);
+      }
+    }
+    const validShifted = [];
+    if (Array.isArray(src.shiftedPtrs)) {
+      for (const item of src.shiftedPtrs) {
+        const v = validateShiftedPtr(item);
+        if (v.valid) validShifted.push(v.normalized);
+      }
+    }
     state = {
       ...state,
-      manualSegments: Array.isArray(src.manualSegments) ? src.manualSegments.map((x) => ({ ...x })) : [],
-      funcChunks: Array.isArray(src.funcChunks) ? src.funcChunks.map((x) => ({ ...x })) : [],
-      customAbis: Array.isArray(src.customAbis)
-        ? src.customAbis.map((x) => ({ ...x, args: Array.isArray(x?.args) ? x.args.map((a) => ({ ...a })) : [] }))
-        : [],
-      stackSlotOverrides: Array.isArray(src.stackSlotOverrides) ? src.stackSlotOverrides.map((x) => ({ ...x })) : [],
-      shiftedPtrs: Array.isArray(src.shiftedPtrs) ? src.shiftedPtrs.map((x) => ({ ...x })) : [],
+      manualSegments: validSegs,
+      funcChunks: validChunks,
+      customAbis: validAbis,
+      stackSlotOverrides: validSlots,
+      shiftedPtrs: validShifted,
       lastError: null,
       revision: state.revision + 1,
     };
@@ -713,6 +776,41 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   const errorBanner = el('div', 'hex-recovery-error', '');
   errorBanner.setAttribute('data-role', 'error-banner');
 
+  const segmentForm = el('form', 'hex-recovery-segment-form');
+  segmentForm.setAttribute('data-role', 'segment-form');
+  const startVaInput = el('input', 'hex-recovery-input');
+  startVaInput.type = 'text';
+  startVaInput.placeholder = '0x100000000';
+  startVaInput.value = options.targetVa ? String(options.targetVa) : '';
+  startVaInput.setAttribute('aria-label', pick('開始アドレス (VA)', 'Start VA'));
+  const byteLenInput = el('input', 'hex-recovery-input');
+  byteLenInput.type = 'number';
+  byteLenInput.min = '1';
+  byteLenInput.value = '4';
+  byteLenInput.setAttribute('aria-label', pick('バイト長', 'Byte length'));
+  const kindSelect = el('select', 'hex-recovery-select');
+  kindSelect.setAttribute('aria-label', pick('種別', 'Kind'));
+  MANUAL_SEG_LABELS.forEach((labelText, idx) => {
+    const opt = el('option', null, labelText);
+    opt.value = String(idx);
+    if (idx === MANUAL_SEG_KINDS.CODE) opt.selected = true;
+    kindSelect.appendChild(opt);
+  });
+  const addSegBtn = el('button', 'hex-recovery-add', pick('追加', 'Add'));
+  addSegBtn.type = 'submit';
+  segmentForm.appendChild(startVaInput);
+  segmentForm.appendChild(byteLenInput);
+  segmentForm.appendChild(kindSelect);
+  segmentForm.appendChild(addSegBtn);
+  segmentForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    controller.addManualSegment({
+      startVa: startVaInput.value.trim(),
+      byteLen: Number(byteLenInput.value),
+      kind: Number(kindSelect.value),
+    });
+  }, { signal });
+
   const listEl = el('ul', 'hex-recovery-entry-list');
   listEl.setAttribute('data-role', 'entry-list');
 
@@ -729,6 +827,7 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   root.appendChild(header);
   root.appendChild(tabBar);
   root.appendChild(errorBanner);
+  root.appendChild(segmentForm);
   root.appendChild(listEl);
   root.appendChild(footer);
 
@@ -746,6 +845,7 @@ export function renderManualRecoveryPopover(controller, options = {}) {
     undoBtn.disabled = !snap.canUndo;
     redoBtn.disabled = !snap.canRedo;
 
+    segmentForm.hidden = snap.activeTab !== 'segment';
     clearChildren(listEl);
     let items = [];
     if (snap.activeTab === 'segment') {
@@ -760,8 +860,15 @@ export function renderManualRecoveryPopover(controller, options = {}) {
       items = snap.shiftedPtrs.map((p) => `${p.funcVa}: ${p.pathA} | C11: ${p.pathB}`);
     }
 
-    for (const line of items) {
-      listEl.appendChild(el('li', 'hex-recovery-entry', line));
+    if (items.length === 0) {
+      const emptyMsg = snap.activeTab === 'segment'
+        ? pick('手動セグメントの上書きはまだありません。上のフォームから追加できます。', 'No manual segment overrides yet. Add one using the form above.')
+        : pick('このタブの対話的編集は未実装です（インポート済みの上書きのみ表示します）。', 'Interactive editing for this tab is not yet available (only imported overrides are shown).');
+      listEl.appendChild(el('li', 'hex-recovery-empty', emptyMsg));
+    } else {
+      for (const line of items) {
+        listEl.appendChild(el('li', 'hex-recovery-entry', line));
+      }
     }
     if (wasOpen && !snap.open) {
       wasOpen = false;

@@ -16,7 +16,7 @@ export const STL_CONTAINER_KIND = Object.freeze({
 });
 
 function hasFieldAt(fields, offset, size) {
-  return fields.some((f) => f.offset === offset && (size === undefined || f.size === size));
+  return fields.some((f) => f != null && f.offset === offset && (size === undefined || f.size === size));
 }
 
 function hasSymbolMatch(symbols, re) {
@@ -71,16 +71,17 @@ function evaluateStlCandidates(input) {
     }
   }
 
-  // 2. std::string (libc++ 24B SSO)
+  // 2. std::string (libc++ SSO: 3*ptrSize -> 24B on 64-bit, 12B on 32-bit)
   {
     const evidence = [];
-    if (totalSize === 24 && (hasFieldAt(fields, 0, 8) || hasFieldAt(fields, 0, 1))) {
+    const expectedLibcxxSize = ptrSize * 3;
+    if (totalSize === expectedLibcxxSize && (hasFieldAt(fields, 0, ptrSize) || hasFieldAt(fields, 0, 1))) {
       evidence.push('layout_24b_libcxx_sso');
     }
     if (hasAccessPattern(accesses, 'sso_lsb_or_msb_flag_test') || hasAccessPattern(accesses, 'sso_short_len_shift1')) {
       evidence.push('sso_bit_discriminator');
     }
-    if (hasSymbolMatch(symbols, /std::__1::basic_string|__grow_by|__init/)) {
+    if (hasSymbolMatch(symbols, /std::__1::basic_string|(?:^|::|basic_string[^\s]*::)(?:__grow_by|__init)\b/)) {
       evidence.push('symbol_libcxx_string');
     }
     if (evidence.length >= 2) {
@@ -90,24 +91,27 @@ function evaluateStlCandidates(input) {
         confidence: Math.min(0.99, 0.65 + 0.15 * evidence.length),
         evidence,
         pathA1Overlay: {
-          fieldNames: { 0: '__r_.cap_or_len', 8: '__r_.size', 16: '__r_.data' },
+          fieldNames: { 0: '__r_.cap_or_len', [ptrSize]: '__r_.size', [ptrSize * 2]: '__r_.data' },
           methodHint: 'str.c_str()',
         },
-        pathBC11Struct: `struct hex_libcxx_string { uint64_t w0; uint64_t w1; uint64_t w2; };`,
+        pathBC11Struct: ptrSize === 4
+          ? `struct hex_libcxx_string { uint32_t w0; uint32_t w1; uint32_t w2; };`
+          : `struct hex_libcxx_string { uint64_t w0; uint64_t w1; uint64_t w2; };`,
       });
     }
   }
 
-  // 3. std::string (libstdc++ 32B SSO: _M_p (+0), _M_string_length (+8), _M_local_buf[16] (+16))
+  // 3. std::string (libstdc++ SSO: _M_p (+0), _M_string_length (+ptrSize), _M_local_buf[16] (+2*ptrSize))
   {
     const evidence = [];
-    if (totalSize === 32 && hasFieldAt(fields, 0, 8) && hasFieldAt(fields, 8, 8)) {
+    const expectedLibstdcxxSize = ptrSize * 2 + 16;
+    if (totalSize === expectedLibstdcxxSize && hasFieldAt(fields, 0, ptrSize) && hasFieldAt(fields, ptrSize, ptrSize)) {
       evidence.push('layout_32b_libstdcxx_sso');
     }
-    if (hasAccessPattern(accesses, 'ptr_eq_self_plus_16_sso_check')) {
+    if (hasAccessPattern(accesses, 'ptr_eq_self_plus_16_sso_check') || hasAccessPattern(accesses, 'ptr_eq_self_plus_8_sso_check')) {
       evidence.push('libstdcxx_local_buf_cmp');
     }
-    if (hasSymbolMatch(symbols, /std::__cxx11::basic_string|_M_create|_M_dispose/)) {
+    if (hasSymbolMatch(symbols, /std::__cxx11::basic_string|(?:^|::|_M_)_?(?:M_create|M_dispose)\b/)) {
       evidence.push('symbol_libstdcxx_string');
     }
     if (evidence.length >= 2) {
@@ -117,10 +121,12 @@ function evaluateStlCandidates(input) {
         confidence: Math.min(0.99, 0.65 + 0.15 * evidence.length),
         evidence,
         pathA1Overlay: {
-          fieldNames: { 0: '_M_dataplus._M_p', 8: '_M_string_length', 16: '_M_local_buf' },
+          fieldNames: { 0: '_M_dataplus._M_p', [ptrSize]: '_M_string_length', [ptrSize * 2]: '_M_local_buf' },
           methodHint: 'str.c_str()',
         },
-        pathBC11Struct: `struct hex_libstdcxx_string { char* ptr; uint64_t len; char local_buf[16]; };`,
+        pathBC11Struct: ptrSize === 4
+          ? `struct hex_libstdcxx_string { char* ptr; uint32_t len; char local_buf[16]; };`
+          : `struct hex_libstdcxx_string { char* ptr; uint64_t len; char local_buf[16]; };`,
       });
     }
   }
@@ -139,7 +145,7 @@ function evaluateStlCandidates(input) {
     if (hasAccessPattern(accesses, 'rb_tree_walk')) {
       evidence.push('tree_traversal_idiom');
     }
-    if (hasSymbolMatch(symbols, /std::(__1::)?(__tree|map|set)|_Rb_tree/)) {
+    if (hasSymbolMatch(symbols, /std::(?:__1::)?(?:__tree|map|set)\b|_Rb_tree\b/)) {
       evidence.push('symbol_rb_tree');
     }
     if (evidence.length >= 2) {
@@ -259,9 +265,22 @@ function evaluateStlCandidates(input) {
 /**
  * LRU-cached STL pattern recognizer (default max 4,096 functions per §12.3).
  */
+function computeInputSignature(input) {
+  if (!input || typeof input !== 'object') return '';
+  const fields = Array.isArray(input.fields)
+    ? input.fields.map((f) => (f == null ? 'n' : `${f.offset}:${f.size}`)).join(',')
+    : '';
+  const symbols = Array.isArray(input.symbols) ? input.symbols.map(String).join('|') : '';
+  const accesses = Array.isArray(input.accessPatterns)
+    ? input.accessPatterns.map((a) => (typeof a === 'string' ? a : String(a?.kind ?? ''))).join('|')
+    : '';
+  return `${input.structSize ?? 0}#${input.ptrSize ?? 8}#${fields}#${symbols}#${accesses}`;
+}
+
 export class StlPatternRecognizer {
   constructor(maxEntries = STL_LRU_CAPACITY) {
-    this.maxEntries = Math.max(1, maxEntries);
+    const cap = Number(maxEntries);
+    this.maxEntries = Number.isFinite(cap) && cap >= 1 ? Math.floor(cap) : STL_LRU_CAPACITY;
     this._cache = new Map();
   }
 
@@ -269,11 +288,15 @@ export class StlPatternRecognizer {
     const key = input?.binaryKey != null
       ? `${String(input.binaryKey)}:${String(funcKey)}`
       : String(funcKey);
+    const sig = computeInputSignature(input);
     if (this._cache.has(key)) {
       const hit = this._cache.get(key);
+      if (hit.sig === sig) {
+        this._cache.delete(key);
+        this._cache.set(key, hit);
+        return hit.result;
+      }
       this._cache.delete(key);
-      this._cache.set(key, hit);
-      return hit;
     }
 
     const matches = evaluateStlCandidates(input || {});
@@ -288,7 +311,7 @@ export class StlPatternRecognizer {
       const oldestKey = this._cache.keys().next().value;
       this._cache.delete(oldestKey);
     }
-    this._cache.set(key, result);
+    this._cache.set(key, { sig, result });
     return result;
   }
 

@@ -3,13 +3,72 @@
  * WO-1 E18: Clang Darwin ARM64 Stack Layout Oracle.
  *
  * Compiles canonical C test cases with `clang --target=arm64-apple-darwin -O1 -S`,
- * extracts the actual `[sp, #offset]` store offsets from generated ARM64 assembly,
- * and verifies that Hex's JS Darwin ABI classifier agrees with Apple/LLVM clang.
+ * extracts the actual `[sp, #offset]` store offsets from generated ARM64 assembly
+ * within `caller` before `bl _callee`, and verifies that Hex's JS Darwin ABI
+ * classifier agrees with Apple/LLVM clang.
+ *
+ * Fails closed if `clang` is unavailable unless `--allow-no-clang` is explicitly passed.
  */
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { classifyDarwinArm64Arguments } from '../../js/targets/abi/darwin-arm64.js';
+
+const FRAME_REGS = new Set(['x29', 'x30', 'w29', 'w30', 'fp', 'lr']);
+
+function regStrideBytes(reg) {
+  const prefix = String(reg || '').toLowerCase()[0];
+  if (prefix === 'q') return 16;
+  if (prefix === 'w') return 4;
+  return 8;
+}
+
+export function extractCallerStackStoreOffsets(asm, { callerSymbol = 'caller', calleeSymbol = 'callee' } = {}) {
+  const lines = String(asm || '').split('\n');
+  const callerLabelRe = new RegExp(`^\\s*_?${callerSymbol}:\\s*(?:;.*|//.*)?$`);
+  const nextGlobalLabelRe = /^\s*[A-Za-z_][A-Za-z0-9_$.]*:\s*(?:;.*|\/\/.*)?$/;
+  const calleeCallRe = new RegExp(`\\b(?:bl|b)\\s+_?${calleeSymbol}\\b`);
+  const stpRe = /\bstn?p\s+([wxdq]\d+|wzr|xzr|fp|lr),\s*([wxdq]\d+|wzr|xzr|fp|lr),\s*\[sp(?:,\s*#(-?\d+))?\](?!\s*!)/i;
+  const strRe = /\bst(?:r|ur)[bh]?\s+([wxdq]\d+|wzr|xzr|fp|lr),\s*\[sp(?:,\s*#(-?\d+))?\](?!\s*!)/i;
+
+  let inCaller = false;
+  const offsets = [];
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!inCaller) {
+      if (callerLabelRe.test(rawLine)) inCaller = true;
+      continue;
+    }
+    if (line === '.cfi_endproc') break;
+    if (nextGlobalLabelRe.test(rawLine) && !line.startsWith('L') && !line.startsWith('.L')) {
+      break;
+    }
+    if (calleeCallRe.test(line)) break;
+
+    const mStp = line.match(stpRe);
+    if (mStp) {
+      const r1 = mStp[1].toLowerCase();
+      const r2 = mStp[2].toLowerCase();
+      const base = mStp[3] !== undefined ? Number(mStp[3]) : 0;
+      if (!FRAME_REGS.has(r1) && !FRAME_REGS.has(r2) && base >= 0) {
+        const stride = regStrideBytes(r1);
+        offsets.push(base, base + stride);
+      }
+      continue;
+    }
+
+    const mStr = line.match(strRe);
+    if (mStr) {
+      const r1 = mStr[1].toLowerCase();
+      const base = mStr[2] !== undefined ? Number(mStr[2]) : 0;
+      if (!FRAME_REGS.has(r1) && base >= 0) {
+        offsets.push(base);
+      }
+    }
+  }
+  offsets.sort((a, b) => a - b);
+  return offsets;
+}
 
 export function compileDarwinOracleOffsets() {
   const cSrc = `
@@ -28,23 +87,18 @@ void caller(void) {
     input: cSrc,
     encoding: 'utf8',
   });
-  if (r.status !== 0) {
-    return { available: false, error: (r.stderr || '').trim() };
+  if (r.error || r.status !== 0) {
+    const detail = (r.stderr || r.error?.message || '').trim() || `clang exited with status ${r.status}`;
+    return { available: false, error: detail };
   }
   const asm = r.stdout;
-  const offsets = [];
-  for (const line of asm.split('\n')) {
-    const m = line.match(/\bstr[bh]?\s+[wx]\d+,\s*\[sp(?:,\s*#(\d+))?\]/);
-    if (m) offsets.push(m[1] ? Number(m[1]) : 0);
-  }
-  offsets.sort((a, b) => a - b);
+  const offsets = extractCallerStackStoreOffsets(asm);
   return { available: true, offsets, asm };
 }
 
-export function verifyDarwinOracle() {
+export function verifyDarwinOracle({ allowNoClang = false, compileFn = compileDarwinOracleOffsets } = {}) {
   const expectedOffsets = [0, 8, 16];
-  const clangRes = compileDarwinOracleOffsets();
-  const oracleOffsets = clangRes.available ? clangRes.offsets : expectedOffsets;
+  const clangRes = compileFn();
 
   const params = [
     ...Array.from({ length: 8 }, () => ({ type: 'uint64_t', bits: 64 })),
@@ -56,18 +110,36 @@ export function verifyDarwinOracle() {
   const stackArgs = (classified.arguments || []).filter((a) => a.location === 'stack');
   const hexOffsets = stackArgs.map((a) => a.offset ?? a.stackOffset);
 
+  if (!clangRes.available) {
+    if (!allowNoClang) {
+      return {
+        ok: false,
+        clangAvailable: false,
+        error: clangRes.error || 'clang unavailable (pass --allow-no-clang to permit fallback)',
+        oracleOffsets: null,
+        hexOffsets,
+      };
+    }
+    const ok = hexOffsets.length === expectedOffsets.length
+      && hexOffsets.every((v, i) => v === expectedOffsets[i]);
+    return { ok, clangAvailable: false, fallbackUsed: true, oracleOffsets: expectedOffsets, hexOffsets };
+  }
+
+  const oracleOffsets = clangRes.offsets;
   const ok = hexOffsets.length === oracleOffsets.length
     && hexOffsets.every((v, i) => v === oracleOffsets[i]);
-  return { ok, clangAvailable: clangRes.available, oracleOffsets, hexOffsets };
+  return { ok, clangAvailable: true, oracleOffsets, hexOffsets };
 }
 
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
-  const res = verifyDarwinOracle();
+  const allowNoClang = process.argv.includes('--allow-no-clang');
+  const res = verifyDarwinOracle({ allowNoClang });
   if (res.ok) {
     console.log(`[darwin-oracle] PASS (clang=${res.clangAvailable}): offsets=${JSON.stringify(res.hexOffsets)} === oracle=${JSON.stringify(res.oracleOffsets)}`);
   } else {
-    console.error(`[darwin-oracle] FAIL (clang=${res.clangAvailable}): hex=${JSON.stringify(res.hexOffsets)} !== oracle=${JSON.stringify(res.oracleOffsets)}`);
+    const detail = res.error ? ` (${res.error})` : '';
+    console.error(`[darwin-oracle] FAIL (clang=${res.clangAvailable}): hex=${JSON.stringify(res.hexOffsets)} !== oracle=${JSON.stringify(res.oracleOffsets)}${detail}`);
     process.exit(1);
   }
 }

@@ -2,18 +2,46 @@
 /**
  * WO-1 Stage Q: Decompiler C Output Quality Measurement (§4.2).
  *
- * Uses a lightweight C lexer (not naive regex) to measure:
- *  - bytes, lines, gotoCount, castCount, unknownArgCalls
- *  - emptyBlocks (`{ }` with no statements)
- *  - undeclaredNames (identifiers used as expressions without prior decl/param/call/member/label)
- *  - clangSyntaxOk (via `clang -fsyntax-only -std=gnu11` when enabled)
+ * Supports two modes:
+ *  1. Golden manifest mode (default CLI / `measureGoldenManifest`):
+ *     Measures `tests/fixtures/decomp-golden/manifest.json` using a lightweight C lexer.
+ *  2. Corpus mode (`--corpus <corpus.json>` / `measureCorpus`):
+ *     Runs the native C++20 decompiler runner (`native-decompile-runner.cpp`) over
+ *     every function in the corpus (in bounded chunks with per-chunk timeouts),
+ *     prepends `"#include <stdint.h>\n"` to `status === 0` outputs, runs
+ *     `clang -fsyntax-only -x c -std=gnu11 -w -Wno-implicit-function-declaration`,
+ *     and reports per-stratum & overall:
+ *       - success rate (`status === 0`)
+ *       - clang syntax pass rate (rejecting empty / bodyless outputs as `empty_output`)
+ *       - undeclared name count & per-success rate
+ *       - empty block count & per-success rate
+ *       - empty output count
+ *       - clang error kind counts
+ *     Supports `--compare <baseline.json>` for fail-closed G-RECOMPILE regression gating.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+
+export const CLANG_CORPUS_PRELUDE = '#include <stdint.h>\n';
+export const CLANG_CORPUS_ARGS = [
+  '-fsyntax-only',
+  '-x', 'c',
+  '-std=gnu11',
+  '-w',
+  '-Wno-implicit-function-declaration',
+  '-',
+];
+export const DEFAULT_NATIVE_CHUNK_SIZE = 250;
+export const DEFAULT_NATIVE_CHUNK_TIMEOUT_MS = 120_000;
+export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
+export const MAX_TOTAL_BYTES_DROP_RATIO = 0.15;
+export const MAX_STRATUM_RATE_DROP = 0.05;
 
 const C_TYPE_KEYWORDS = new Set([
   'char', 'const', 'double', 'enum', 'float', 'int', 'long', 'restrict', 'short',
@@ -24,12 +52,16 @@ const C_TYPE_KEYWORDS = new Set([
   'id', 'SEL', 'Class', 'IMP', 'BOOL', 'NSInteger', 'NSUInteger', 'CGFloat',
 ]);
 
+const C_TAG_KEYWORDS = new Set(['struct', 'union', 'enum']);
+const C_QUALIFIERS = new Set(['const', 'volatile', 'restrict']);
+const C_NON_CAST_PREFIXES = new Set(['sizeof', '_Alignof', 'alignof']);
+
 const C_KEYWORDS = new Set([
   'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do', 'double',
   'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline', 'int', 'long',
   'register', 'restrict', 'return', 'short', 'signed', 'sizeof', 'static', 'struct',
   'switch', 'typedef', 'union', 'unsigned', 'void', 'volatile', 'while', '_Bool',
-  'bool', 'true', 'false', 'NULL', 'nullptr',
+  'bool', 'true', 'false', 'NULL', 'nullptr', '_Alignof', 'alignof',
   'int8_t', 'int16_t', 'int32_t', 'int64_t', 'uint8_t', 'uint16_t', 'uint32_t', 'uint64_t',
   'intptr_t', 'uintptr_t', 'size_t', 'ssize_t', 'ptrdiff_t', '__int128', '__uint128_t',
   '__int64', '__int32', '__int16', '__int8', 'uint', 'uchar', 'ushort', 'ulong',
@@ -50,17 +82,17 @@ export function lexC(source) {
     if (ch === '/' && source[i + 1] === '*') {
       i += 2;
       while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
-      i += 2;
+      if (i < n) i += 2;
       continue;
     }
     if (ch === '"' || ch === "'") {
       const q = ch;
       i++;
       while (i < n && source[i] !== q) {
-        if (source[i] === '\\') i += 2;
+        if (source[i] === '\\' && i + 1 < n) i += 2;
         else i++;
       }
-      i++;
+      if (i < n) i++;
       tokens.push({ kind: 'lit', text: q });
       continue;
     }
@@ -86,6 +118,33 @@ export function lexC(source) {
     i++;
   }
   return tokens;
+}
+
+function consumeTypeSpecifiers(tokens, startIdx) {
+  let j = startIdx;
+  let sawType = false;
+  while (j < tokens.length) {
+    const tok = tokens[j];
+    if (tok.kind === 'ident' && C_TAG_KEYWORDS.has(tok.text)) {
+      sawType = true;
+      j++;
+      if (tokens[j]?.kind === 'ident' && !C_KEYWORDS.has(tokens[j].text)) {
+        j++;
+      }
+      continue;
+    }
+    if (tok.kind === 'ident' && C_TYPE_KEYWORDS.has(tok.text)) {
+      sawType = true;
+      j++;
+      continue;
+    }
+    if (sawType && tok.kind === 'punct' && tok.text === '*') {
+      j++;
+      continue;
+    }
+    break;
+  }
+  return { endIdx: j, sawType };
 }
 
 export function analyzeDecompiledC(text, { runClang = false } = {}) {
@@ -123,27 +182,69 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
         emptyBlocks++;
       }
       if (t.kind === 'ident' && t.text === 'goto') gotoCount++;
-      // Detect C cast: `( type *? )`
-      if (t.kind === 'punct' && t.text === '(' && tokens[i + 1]?.kind === 'ident' && C_KEYWORDS.has(tokens[i + 1].text)) {
-        let j = i + 2;
-        while (j < tokens.length && tokens[j].kind === 'punct' && tokens[j].text === '*') j++;
-        if (tokens[j]?.kind === 'punct' && tokens[j]?.text === ')') castCount++;
+
+      // Detect C cast: `( <type-specifier>+ [*]* ) <expr>` (exclude sizeof/alignof & non-type keywords like true/false/NULL)
+      if (t.kind === 'punct' && t.text === '(') {
+        const prev = tokens[i - 1];
+        const isNonCastPrefix = prev?.kind === 'ident' && C_NON_CAST_PREFIXES.has(prev.text);
+        if (!isNonCastPrefix && tokens[i + 1]?.kind === 'ident' && C_TYPE_KEYWORDS.has(tokens[i + 1].text)) {
+          const { endIdx, sawType } = consumeTypeSpecifiers(tokens, i + 1);
+          const close = tokens[endIdx];
+          const afterClose = tokens[endIdx + 1];
+          const followedByExpr = Boolean(afterClose)
+            && !(afterClose.kind === 'punct' && (afterClose.text === ';' || afterClose.text === ',' || afterClose.text === ')' || afterClose.text === ']'));
+          if (sawType && close?.kind === 'punct' && close.text === ')' && followedByExpr) {
+            castCount++;
+          }
+        }
       }
+
       // Label: `ident :`
       if (t.kind === 'ident' && tokens[i + 1]?.kind === 'punct' && tokens[i + 1]?.text === ':') {
         declared.add(t.text);
       }
-      // Local declaration: `<type-kw> [*]* <ident> [;|=|[]`
+
+      // Local declaration(s): `<type-specifier>+ [*]* <ident> [;|=|[|,] ... ;`
       if (t.kind === 'ident' && C_TYPE_KEYWORDS.has(t.text)) {
-        let j = i + 1;
-        while (j < tokens.length && (
-          (tokens[j].kind === 'ident' && C_TYPE_KEYWORDS.has(tokens[j].text))
-          || (tokens[j].kind === 'punct' && tokens[j].text === '*')
-        )) j++;
-        if (tokens[j]?.kind === 'ident' && !C_KEYWORDS.has(tokens[j].text)) {
-          const after = tokens[j + 1];
-          if (after && after.kind === 'punct' && (after.text === ';' || after.text === '=' || after.text === '[' || after.text === ',')) {
-            declared.add(tokens[j].text);
+        const prev = tokens[i - 1];
+        const prevIsType = prev?.kind === 'ident' && C_TYPE_KEYWORDS.has(prev.text);
+        if (!prevIsType) {
+          const { endIdx } = consumeTypeSpecifiers(tokens, i);
+          if (tokens[endIdx]?.kind === 'ident' && !C_KEYWORDS.has(tokens[endIdx].text)) {
+            const after = tokens[endIdx + 1];
+            if (after && after.kind === 'punct' && (after.text === ';' || after.text === '=' || after.text === '[' || after.text === ',')) {
+              declared.add(tokens[endIdx].text);
+              // Collect additional declarators separated by top-level `,` until `;`
+              let k = endIdx + 1;
+              let depth = 0;
+              while (k < tokens.length) {
+                const tk = tokens[k];
+                if (tk.kind === 'punct') {
+                  if (tk.text === '(' || tk.text === '[' || tk.text === '{') {
+                    depth++;
+                  } else if (tk.text === ')' || tk.text === ']' || tk.text === '}') {
+                    if (depth === 0) break;
+                    depth--;
+                  } else if (depth === 0 && tk.text === ';') {
+                    break;
+                  } else if (depth === 0 && tk.text === ',') {
+                    let m = k + 1;
+                    while (m < tokens.length && (
+                      (tokens[m].kind === 'punct' && tokens[m].text === '*')
+                      || (tokens[m].kind === 'ident' && C_QUALIFIERS.has(tokens[m].text))
+                    )) m++;
+                    if (tokens[m]?.kind === 'ident' && !C_KEYWORDS.has(tokens[m].text)) {
+                      const nextAfter = tokens[m + 1];
+                      if (nextAfter && nextAfter.kind === 'punct' && (nextAfter.text === ';' || nextAfter.text === '=' || nextAfter.text === '[' || nextAfter.text === ',')) {
+                        declared.add(tokens[m].text);
+                        k = m;
+                      }
+                    }
+                  }
+                }
+                k++;
+              }
+            }
           }
         }
       }
@@ -171,27 +272,39 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
   let clangSyntaxOk = null;
   let clangError = null;
   if (runClang) {
-    const prelude = [
-      '#include <stdint.h>',
-      '#include <stdbool.h>',
-      '#include <stddef.h>',
-      'typedef unsigned int uint;',
-      'typedef unsigned char uchar;',
-      'typedef unsigned short ushort;',
-      'typedef unsigned long ulong;',
-      'typedef long long __int64;',
-      'typedef void* id;',
-      'typedef void* SEL;',
-      'typedef void* Class;',
-      src,
-    ].join('\n');
-    const r = spawnSync('clang', ['-x', 'c', '-fsyntax-only', '-std=gnu11', '-Wno-implicit-function-declaration', '-Wno-int-conversion', '-Wno-incompatible-pointer-types', '-'], {
-      input: prelude,
-      encoding: 'utf8',
-    });
-    clangSyntaxOk = r.status === 0;
-    if (!clangSyntaxOk) {
-      clangError = (r.stderr || '').split('\n').find((l) => l.includes('error:')) || 'syntax error';
+    if (!src.trim()) {
+      clangSyntaxOk = false;
+      clangError = 'empty C source';
+    } else {
+      const prelude = [
+        '#include <stdint.h>',
+        '#include <stdbool.h>',
+        '#include <stddef.h>',
+        'typedef unsigned int uint;',
+        'typedef unsigned char uchar;',
+        'typedef unsigned short ushort;',
+        'typedef unsigned long ulong;',
+        'typedef long long __int64;',
+        'typedef void* id;',
+        'typedef void* SEL;',
+        'typedef void* Class;',
+        src,
+      ].join('\n');
+      const r = spawnSync('clang', ['-x', 'c', '-fsyntax-only', '-std=gnu11', '-Wno-implicit-function-declaration', '-Wno-int-conversion', '-Wno-incompatible-pointer-types', '-'], {
+        input: prelude,
+        encoding: 'utf8',
+      });
+      if (r.error) {
+        clangSyntaxOk = false;
+        clangError = `clang invocation failed: ${r.error.message}`;
+      } else {
+        clangSyntaxOk = r.status === 0;
+        if (!clangSyntaxOk) {
+          clangError = (r.stderr || '').split('\n').find((l) => l.includes('error:'))
+            || (r.stderr || '').trim()
+            || `clang exited with status ${r.status}`;
+        }
+      }
     }
   }
 
@@ -221,6 +334,7 @@ export function measureGoldenManifest({ repoRoot = DEFAULT_ROOT, runClang = fals
   let totalEmptyBlocks = 0;
   let totalUndeclared = 0;
   let clangPass = 0;
+  let missingSourceCount = 0;
   const perFunction = [];
 
   for (const fn of entries) {
@@ -231,6 +345,24 @@ export function measureGoldenManifest({ repoRoot = DEFAULT_ROOT, runClang = fals
       if (fs.existsSync(cPath)) code = fs.readFileSync(cPath, 'utf8');
       else if (fs.existsSync(cPathAlt)) code = fs.readFileSync(cPathAlt, 'utf8');
     }
+    if (!code || !String(code).trim()) {
+      missingSourceCount++;
+      perFunction.push({
+        name: fn.name || fn.id,
+        missingSource: true,
+        bytes: 0,
+        lines: 0,
+        gotoCount: 0,
+        castCount: 0,
+        emptyBlocks: 0,
+        unknownArgCalls: 0,
+        undeclaredCount: 0,
+        undeclaredNames: [],
+        clangSyntaxOk: runClang ? false : null,
+        clangError: runClang ? 'missing decompiled C source' : null,
+      });
+      continue;
+    }
     const m = analyzeDecompiledC(code, { runClang });
     totalBytes += m.bytes;
     totalLines += m.lines;
@@ -239,11 +371,13 @@ export function measureGoldenManifest({ repoRoot = DEFAULT_ROOT, runClang = fals
     totalEmptyBlocks += m.emptyBlocks;
     totalUndeclared += m.undeclaredCount;
     if (m.clangSyntaxOk === true) clangPass++;
-    perFunction.push({ name: fn.name || fn.id, ...m });
+    perFunction.push({ name: fn.name || fn.id, missingSource: false, ...m });
   }
 
   return {
+    ok: missingSourceCount === 0,
     count: entries.length,
+    missingSourceCount,
     totalBytes,
     totalLines,
     totalGotos,
@@ -255,18 +389,740 @@ export function measureGoldenManifest({ repoRoot = DEFAULT_ROOT, runClang = fals
   };
 }
 
+// ---------------------------------------------------------------------------
+// Corpus & Native Decompiler Quality Measurement (WO-1 Stage Q)
+// ---------------------------------------------------------------------------
+
+export function isEmptyDecompiledOutput(text) {
+  const src = String(text ?? '');
+  if (src.trim().length === 0) return true;
+  if (!src.includes('{')) return true;
+  return false;
+}
+
+export function classifyClangError(stderr) {
+  const lines = String(stderr || '').split('\n');
+  const errLine = lines.find((l) => /\berror:\s*/.test(l));
+  if (!errLine) return 'other_error';
+  let msg = errLine.replace(/^.*?\berror:\s*/, '').trim();
+  // Strip trailing `; did you mean '...'?` suggestion suffix
+  msg = msg.replace(/;\s*did you mean '[^']*'\?$/, '');
+  // Normalize quoted identifiers/types/tokens and numeric literals for stable grouping
+  msg = msg.replace(/'[^']*'/g, "'...'");
+  msg = msg.replace(/\b0x[0-9a-fA-F]+\b/g, '0x...');
+  msg = msg.replace(/\b\d+\b/g, 'N');
+  return msg || 'other_error';
+}
+
+export function checkClangSyntaxC(text, {
+  clangBin = 'clang',
+  timeoutMs = DEFAULT_CLANG_TIMEOUT_MS,
+} = {}) {
+  if (isEmptyDecompiledOutput(text)) {
+    return { ok: false, errorKind: 'empty_output' };
+  }
+  const input = `${CLANG_CORPUS_PRELUDE}${String(text)}`;
+  const r = spawnSync(clangBin, CLANG_CORPUS_ARGS, {
+    input,
+    encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
+    timeout: timeoutMs,
+  });
+  if (r.error) {
+    throw new Error(`Failed to execute ${clangBin}: ${r.error.message}`);
+  }
+  if (r.signal !== null && r.signal !== undefined) {
+    throw new Error(`${clangBin} terminated abnormally by signal ${r.signal}`);
+  }
+  const ok = r.status === 0;
+  return {
+    ok,
+    errorKind: ok ? null : classifyClangError(r.stderr),
+  };
+}
+
+export function checkClangSyntaxCAsync(text, {
+  clangBin = 'clang',
+  timeoutMs = DEFAULT_CLANG_TIMEOUT_MS,
+} = {}) {
+  if (isEmptyDecompiledOutput(text)) {
+    return Promise.resolve({ ok: false, errorKind: 'empty_output' });
+  }
+  const input = `${CLANG_CORPUS_PRELUDE}${String(text)}`;
+  return new Promise((resolve, reject) => {
+    const child = spawn(clangBin, CLANG_CORPUS_ARGS, {
+      stdio: ['pipe', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    let settled = false;
+    let timedOut = false;
+
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          child.kill('SIGKILL');
+        }, timeoutMs)
+      : null;
+
+    child.stdin.on('error', () => {});
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < 16384) stderr += chunk.toString('utf8');
+    });
+    child.on('error', (err) => finish(new Error(`Failed to execute ${clangBin}: ${err.message}`)));
+    child.on('close', (code, signal) => {
+      if (timedOut) {
+        finish(new Error(`${clangBin} timed out after ${timeoutMs}ms`));
+        return;
+      }
+      if (signal !== null && signal !== undefined) {
+        finish(new Error(`${clangBin} terminated abnormally by signal ${signal}`));
+        return;
+      }
+      const ok = code === 0;
+      finish(null, {
+        ok,
+        errorKind: ok ? null : classifyClangError(stderr),
+      });
+    });
+    child.stdin.end(input);
+  });
+}
+
+function collectCppSources(dir, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectCppSources(full, out);
+    } else if (entry.isFile() && entry.name.endsWith('.cpp')) {
+      if (entry.name.endsWith('_wasm.cpp')) continue;
+      if (entry.name.startsWith('ida_')) continue;
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+export function compileNativeRunner({
+  repoRoot = DEFAULT_ROOT,
+  outBin = path.join(repoRoot, 'tools/decompiler/quality/native-decompile-runner'),
+  cxx = 'clang++',
+} = {}) {
+  const cppSrcDir = path.join(repoRoot, 'cpp/src');
+  const runnerSrc = path.join(repoRoot, 'tools/decompiler/quality/native-decompile-runner.cpp');
+  const sources = collectCppSources(cppSrcDir).sort();
+  fs.mkdirSync(path.dirname(outBin), { recursive: true });
+  const tmpBin = `${outBin}.tmp.${process.pid}`;
+  const args = [
+    '-std=c++20',
+    '-O2',
+    `-I${path.join(repoRoot, 'cpp/include')}`,
+    `-I${cppSrcDir}`,
+    runnerSrc,
+    ...sources,
+    '-o',
+    tmpBin,
+  ];
+  const r = spawnSync(cxx, args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  if (r.error || r.status !== 0) {
+    fs.rmSync(tmpBin, { force: true });
+    throw new Error(`Native runner compile failed (exit ${r.status}): ${r.stderr || r.error?.message || ''}`);
+  }
+  fs.renameSync(tmpBin, outBin);
+  return outBin;
+}
+
+export function runNativeCorpus({
+  corpus,
+  nativeBin,
+  chunkSize = DEFAULT_NATIVE_CHUNK_SIZE,
+  chunkTimeoutMs = DEFAULT_NATIVE_CHUNK_TIMEOUT_MS,
+}) {
+  const fns = corpus.functions || [];
+  const byIdx = new Map();
+  if (fns.length === 0) return byIdx;
+
+  const effectiveChunkSize = Math.max(1, Math.floor(Number(chunkSize) || DEFAULT_NATIVE_CHUNK_SIZE));
+  for (let offset = 0, chunkIdx = 0; offset < fns.length; offset += effectiveChunkSize, chunkIdx++) {
+    const slice = fns.slice(offset, offset + effectiveChunkSize);
+    const startPos = offset;
+    const endPos = offset + slice.length - 1;
+    const firstFnIdx = slice[0]?.idx ?? startPos;
+    const lastFnIdx = slice[slice.length - 1]?.idx ?? endPos;
+
+    const tsvLines = new Array(slice.length);
+    for (let i = 0; i < slice.length; i++) {
+      const fn = slice[i];
+      const idx = fn.idx ?? (offset + i);
+      const base = String(fn.base ?? '0');
+      const name = String(fn.name || `sub_${idx}`).replace(/[\t\r\n]/g, '_');
+      const hex = Array.isArray(fn.words_hex) ? fn.words_hex.join(',') : String(fn.words_hex || '');
+      tsvLines[i] = `${idx}\t${base}\t${name}\t${hex}`;
+    }
+    const input = `${tsvLines.join('\n')}\n`;
+    const r = spawnSync(nativeBin, [], {
+      input,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+      timeout: chunkTimeoutMs,
+    });
+    if (r.error || (r.signal !== null && r.signal !== undefined) || r.status !== 0) {
+      const detail = r.error?.code === 'ETIMEDOUT'
+        ? `timed out after ${chunkTimeoutMs}ms`
+        : r.signal
+          ? `terminated by signal ${r.signal}`
+          : `exit ${r.status}: ${r.stderr || r.error?.message || ''}`;
+      throw new Error(
+        `Native runner failed on chunk ${chunkIdx} (items ${startPos}..${endPos}, idx ${firstFnIdx}..${lastFnIdx}): ${detail}`,
+      );
+    }
+    for (const line of r.stdout.split('\n')) {
+      if (!line.trim()) continue;
+      const rec = JSON.parse(line);
+      byIdx.set(rec.idx, rec);
+    }
+  }
+  return byIdx;
+}
+
+function createAccumulator() {
+  return {
+    total: 0,
+    successCount: 0,
+    emptyOutputCount: 0,
+    clangCheckedCount: 0,
+    clangPassCount: 0,
+    undeclaredNames: 0,
+    emptyBlocks: 0,
+    totalGotos: 0,
+    totalCasts: 0,
+    totalBytes: 0,
+    totalLines: 0,
+    statusCounts: {},
+    errorKinds: {},
+  };
+}
+
+function sortErrorKinds(obj) {
+  const entries = Object.entries(obj).sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : 1));
+  return Object.fromEntries(entries);
+}
+
+function finalizeAccumulator(acc, runClang) {
+  const successRate = acc.total > 0 ? Number((acc.successCount / acc.total).toFixed(6)) : 0;
+  const clangPassRate = runClang && acc.clangCheckedCount > 0
+    ? Number((acc.clangPassCount / acc.clangCheckedCount).toFixed(6))
+    : (runClang ? 0 : null);
+  const clangPassRateOfTotal = runClang && acc.total > 0
+    ? Number((acc.clangPassCount / acc.total).toFixed(6))
+    : (runClang ? 0 : null);
+  const undeclaredPerSuccess = acc.successCount > 0
+    ? Number((acc.undeclaredNames / acc.successCount).toFixed(6))
+    : 0;
+  const emptyBlocksPerSuccess = acc.successCount > 0
+    ? Number((acc.emptyBlocks / acc.successCount).toFixed(6))
+    : 0;
+  return {
+    total: acc.total,
+    successCount: acc.successCount,
+    successRate,
+    emptyOutputCount: acc.emptyOutputCount,
+    clangCheckedCount: runClang ? acc.clangCheckedCount : 0,
+    clangPassCount: runClang ? acc.clangPassCount : 0,
+    clangPassRate,
+    clangPassRateOfTotal,
+    undeclaredNames: acc.undeclaredNames,
+    undeclaredPerSuccess,
+    emptyBlocks: acc.emptyBlocks,
+    emptyBlocksPerSuccess,
+    totalGotos: acc.totalGotos,
+    totalCasts: acc.totalCasts,
+    totalBytes: acc.totalBytes,
+    totalLines: acc.totalLines,
+    statusCounts: acc.statusCounts,
+    errorKinds: sortErrorKinds(acc.errorKinds),
+  };
+}
+
+export async function measureCorpus({
+  corpus = null,
+  corpusPath = null,
+  nativeBin = null,
+  nativeResults = null,
+  repoRoot = DEFAULT_ROOT,
+  runClang = true,
+  clangBin = 'clang',
+  clangTimeoutMs = DEFAULT_CLANG_TIMEOUT_MS,
+  chunkSize = DEFAULT_NATIVE_CHUNK_SIZE,
+  chunkTimeoutMs = DEFAULT_NATIVE_CHUNK_TIMEOUT_MS,
+  concurrency = Math.max(1, Math.min(8, os.cpus().length || 4)),
+  commitSha = null,
+} = {}) {
+  let loadedCorpus = corpus;
+  let computedCorpusSha256 = null;
+  if (!loadedCorpus) {
+    const rawBytes = fs.readFileSync(corpusPath);
+    computedCorpusSha256 = crypto.createHash('sha256').update(rawBytes).digest('hex');
+    loadedCorpus = JSON.parse(rawBytes.toString('utf8'));
+  } else if (loadedCorpus.corpusSha256) {
+    computedCorpusSha256 = loadedCorpus.corpusSha256;
+  } else {
+    computedCorpusSha256 = crypto.createHash('sha256').update(`${JSON.stringify(loadedCorpus)}\n`).digest('hex');
+  }
+  const fns = loadedCorpus.functions || [];
+
+  let resultsByIdx = nativeResults;
+  if (!resultsByIdx) {
+    let binPath = nativeBin;
+    if (!binPath || !fs.existsSync(binPath)) {
+      binPath = compileNativeRunner({
+        repoRoot,
+        outBin: binPath || path.join(repoRoot, 'tools/decompiler/quality/native-decompile-runner'),
+      });
+    }
+    resultsByIdx = runNativeCorpus({
+      corpus: loadedCorpus,
+      nativeBin: binPath,
+      chunkSize,
+      chunkTimeoutMs,
+    });
+  }
+
+  const overallAcc = createAccumulator();
+  const stratumAccs = new Map();
+  const clangJobs = [];
+  const functionMetrics = {};
+
+  for (let i = 0; i < fns.length; i++) {
+    const fn = fns[i];
+    const idx = fn.idx ?? i;
+    const stratum = fn.stratum || 'unknown';
+    if (!stratumAccs.has(stratum)) stratumAccs.set(stratum, createAccumulator());
+    const sAcc = stratumAccs.get(stratum);
+
+    const rec = resultsByIdx.get(idx) || { idx, status: -1, text: '' };
+    const statusKey = String(rec.status);
+    overallAcc.total++;
+    sAcc.total++;
+    overallAcc.statusCounts[statusKey] = (overallAcc.statusCounts[statusKey] || 0) + 1;
+    sAcc.statusCounts[statusKey] = (sAcc.statusCounts[statusKey] || 0) + 1;
+
+    if (rec.status === 0) {
+      overallAcc.successCount++;
+      sAcc.successCount++;
+      const text = String(rec.text || '');
+      if (isEmptyDecompiledOutput(text)) {
+        overallAcc.emptyOutputCount++;
+        sAcc.emptyOutputCount++;
+      }
+      const m = analyzeDecompiledC(text, { runClang: false });
+      functionMetrics[String(idx)] = [m.undeclaredCount, m.emptyBlocks];
+      overallAcc.undeclaredNames += m.undeclaredCount;
+      overallAcc.emptyBlocks += m.emptyBlocks;
+      overallAcc.totalGotos += m.gotoCount;
+      overallAcc.totalCasts += m.castCount;
+      overallAcc.totalBytes += m.bytes;
+      overallAcc.totalLines += m.lines;
+
+      sAcc.undeclaredNames += m.undeclaredCount;
+      sAcc.emptyBlocks += m.emptyBlocks;
+      sAcc.totalGotos += m.gotoCount;
+      sAcc.totalCasts += m.castCount;
+      sAcc.totalBytes += m.bytes;
+      sAcc.totalLines += m.lines;
+
+      if (runClang) {
+        clangJobs.push({ stratum, text });
+      }
+    }
+  }
+
+  if (runClang && clangJobs.length > 0) {
+    let cursor = 0;
+    const workerCount = Math.max(1, Math.min(concurrency, clangJobs.length));
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const jobIdx = cursor++;
+        if (jobIdx >= clangJobs.length) break;
+        const job = clangJobs[jobIdx];
+        const res = await checkClangSyntaxCAsync(job.text, { clangBin, timeoutMs: clangTimeoutMs });
+        const sAcc = stratumAccs.get(job.stratum);
+        overallAcc.clangCheckedCount++;
+        sAcc.clangCheckedCount++;
+        if (res.ok) {
+          overallAcc.clangPassCount++;
+          sAcc.clangPassCount++;
+        } else {
+          const kind = res.errorKind || 'other_error';
+          overallAcc.errorKinds[kind] = (overallAcc.errorKinds[kind] || 0) + 1;
+          sAcc.errorKinds[kind] = (sAcc.errorKinds[kind] || 0) + 1;
+        }
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  const byStratum = {};
+  for (const [sid, acc] of stratumAccs.entries()) {
+    byStratum[sid] = finalizeAccumulator(acc, runClang);
+  }
+  const overall = finalizeAccumulator(overallAcc, runClang);
+
+  return {
+    schemaVersion: 1,
+    commitSha,
+    corpusVersion: loadedCorpus.version || 'v1',
+    corpusSha256: computedCorpusSha256,
+    totalFunctions: fns.length,
+    clangCommand: runClang ? `${clangBin} ${CLANG_CORPUS_ARGS.join(' ')}` : null,
+    overall,
+    byStratum,
+    functionMetrics,
+    errorKinds: overall.errorKinds,
+  };
+}
+
+function computePairedQuality(curFnMetrics, baseFnMetrics) {
+  if (!curFnMetrics || !baseFnMetrics || typeof curFnMetrics !== 'object' || typeof baseFnMetrics !== 'object') {
+    return null;
+  }
+  let pairedCount = 0;
+  let curUndeclared = 0;
+  let baseUndeclared = 0;
+  let curEmptyBlocks = 0;
+  let baseEmptyBlocks = 0;
+  for (const key of Object.keys(baseFnMetrics)) {
+    if (!Object.prototype.hasOwnProperty.call(curFnMetrics, key)) continue;
+    const c = curFnMetrics[key];
+    const b = baseFnMetrics[key];
+    if (!Array.isArray(c) || !Array.isArray(b)) continue;
+    pairedCount++;
+    curUndeclared += Number(c[0]) || 0;
+    baseUndeclared += Number(b[0]) || 0;
+    curEmptyBlocks += Number(c[1]) || 0;
+    baseEmptyBlocks += Number(b[1]) || 0;
+  }
+  if (pairedCount === 0) return null;
+  return {
+    pairedCount,
+    curUndeclared,
+    baseUndeclared,
+    curEmptyBlocks,
+    baseEmptyBlocks,
+  };
+}
+
+export function compareCorpusReports(current, baseline) {
+  const cur = current?.overall;
+  const base = baseline?.overall;
+  if (!cur || !base) {
+    throw new Error('Invalid report structure: missing overall metrics');
+  }
+  const eps = 1e-9;
+  const regressions = [];
+
+  // 1. Corpus SHA-256 identity check
+  const curSha = current?.corpusSha256 ?? null;
+  const baseSha = baseline?.corpusSha256 ?? null;
+  if (curSha !== baseSha) {
+    regressions.push({
+      metric: 'corpusSha256',
+      baseline: baseSha,
+      current: curSha,
+      reason: 'corpus SHA-256 mismatch',
+    });
+  }
+
+  // 2. Empty / bodyless decompiler output gate (must be strictly 0)
+  const curEmptyOutput = cur.emptyOutputCount ?? 0;
+  const baseEmptyOutput = base.emptyOutputCount ?? 0;
+  if (curEmptyOutput > 0) {
+    regressions.push({
+      metric: 'emptyOutputCount',
+      baseline: baseEmptyOutput,
+      current: curEmptyOutput,
+      delta: curEmptyOutput - baseEmptyOutput,
+    });
+  }
+
+  // 3. Total output bytes drop guard (>= 15% drop fails closed)
+  let totalBytesDelta = null;
+  if (typeof cur.totalBytes === 'number' && typeof base.totalBytes === 'number') {
+    totalBytesDelta = cur.totalBytes - base.totalBytes;
+    if (base.totalBytes > 0) {
+      const dropRatio = (base.totalBytes - cur.totalBytes) / base.totalBytes;
+      if (dropRatio >= MAX_TOTAL_BYTES_DROP_RATIO - eps) {
+        regressions.push({
+          metric: 'totalBytes',
+          baseline: base.totalBytes,
+          current: cur.totalBytes,
+          delta: totalBytesDelta,
+          dropRatio: Number(dropRatio.toFixed(6)),
+        });
+      }
+    }
+  }
+
+  // 4. Overall successRate & clangPassRate
+  if (cur.successRate + eps < base.successRate) {
+    regressions.push({
+      metric: 'successRate',
+      baseline: base.successRate,
+      current: cur.successRate,
+      delta: Number((cur.successRate - base.successRate).toFixed(6)),
+    });
+  }
+  if (cur.clangPassRate !== null && base.clangPassRate !== null && cur.clangPassRate + eps < base.clangPassRate) {
+    regressions.push({
+      metric: 'clangPassRate',
+      baseline: base.clangPassRate,
+      current: cur.clangPassRate,
+      delta: Number((cur.clangPassRate - base.clangPassRate).toFixed(6)),
+    });
+  }
+
+  // 5. undeclaredNames & emptyBlocks: prefer paired common-success comparison,
+  //    then per-success rate comparison (to prevent false positives when coverage improves),
+  //    falling back to absolute counts when successCount is absent or zero.
+  const paired = computePairedQuality(current?.functionMetrics, baseline?.functionMetrics);
+  let qualityMode = 'absolute';
+  if (paired) {
+    qualityMode = 'paired';
+    if (paired.curUndeclared > paired.baseUndeclared) {
+      regressions.push({
+        metric: 'undeclaredNames',
+        mode: 'paired',
+        pairedCount: paired.pairedCount,
+        baseline: paired.baseUndeclared,
+        current: paired.curUndeclared,
+        delta: paired.curUndeclared - paired.baseUndeclared,
+      });
+    }
+    if (paired.curEmptyBlocks > paired.baseEmptyBlocks) {
+      regressions.push({
+        metric: 'emptyBlocks',
+        mode: 'paired',
+        pairedCount: paired.pairedCount,
+        baseline: paired.baseEmptyBlocks,
+        current: paired.curEmptyBlocks,
+        delta: paired.curEmptyBlocks - paired.baseEmptyBlocks,
+      });
+    }
+  } else if (
+    typeof cur.successCount === 'number'
+    && typeof base.successCount === 'number'
+    && cur.successCount > 0
+    && base.successCount > 0
+  ) {
+    qualityMode = 'rate';
+    const curUndeclaredRate = cur.undeclaredNames / cur.successCount;
+    const baseUndeclaredRate = base.undeclaredNames / base.successCount;
+    if (curUndeclaredRate > baseUndeclaredRate + eps) {
+      regressions.push({
+        metric: 'undeclaredNames',
+        mode: 'rate',
+        baseline: base.undeclaredNames,
+        current: cur.undeclaredNames,
+        baselineRate: Number(baseUndeclaredRate.toFixed(6)),
+        currentRate: Number(curUndeclaredRate.toFixed(6)),
+        delta: Number((curUndeclaredRate - baseUndeclaredRate).toFixed(6)),
+      });
+    }
+    const curEmptyRate = cur.emptyBlocks / cur.successCount;
+    const baseEmptyRate = base.emptyBlocks / base.successCount;
+    if (curEmptyRate > baseEmptyRate + eps) {
+      regressions.push({
+        metric: 'emptyBlocks',
+        mode: 'rate',
+        baseline: base.emptyBlocks,
+        current: cur.emptyBlocks,
+        baselineRate: Number(baseEmptyRate.toFixed(6)),
+        currentRate: Number(curEmptyRate.toFixed(6)),
+        delta: Number((curEmptyRate - baseEmptyRate).toFixed(6)),
+      });
+    }
+  } else {
+    if (cur.undeclaredNames > base.undeclaredNames) {
+      regressions.push({
+        metric: 'undeclaredNames',
+        mode: 'absolute',
+        baseline: base.undeclaredNames,
+        current: cur.undeclaredNames,
+        delta: cur.undeclaredNames - base.undeclaredNames,
+      });
+    }
+    if (cur.emptyBlocks > base.emptyBlocks) {
+      regressions.push({
+        metric: 'emptyBlocks',
+        mode: 'absolute',
+        baseline: base.emptyBlocks,
+        current: cur.emptyBlocks,
+        delta: cur.emptyBlocks - base.emptyBlocks,
+      });
+    }
+  }
+
+  // 6. Per-stratum severe regression guard
+  if (current?.byStratum && baseline?.byStratum) {
+    for (const [stratumId, bStratum] of Object.entries(baseline.byStratum)) {
+      const cStratum = current.byStratum[stratumId];
+      if (!cStratum) {
+        regressions.push({
+          metric: `byStratum.${stratumId}`,
+          baseline: bStratum.total ?? null,
+          current: null,
+          reason: 'missing stratum',
+        });
+        continue;
+      }
+      if ((bStratum.total ?? 0) === 0) continue;
+      if (
+        typeof cStratum.successRate === 'number'
+        && typeof bStratum.successRate === 'number'
+        && cStratum.successRate + MAX_STRATUM_RATE_DROP + eps < bStratum.successRate
+      ) {
+        regressions.push({
+          metric: `byStratum.${stratumId}.successRate`,
+          baseline: bStratum.successRate,
+          current: cStratum.successRate,
+          delta: Number((cStratum.successRate - bStratum.successRate).toFixed(6)),
+        });
+      }
+      if (
+        cStratum.clangPassRate !== null
+        && bStratum.clangPassRate !== null
+        && typeof cStratum.clangPassRate === 'number'
+        && typeof bStratum.clangPassRate === 'number'
+        && cStratum.clangPassRate + MAX_STRATUM_RATE_DROP + eps < bStratum.clangPassRate
+      ) {
+        regressions.push({
+          metric: `byStratum.${stratumId}.clangPassRate`,
+          baseline: bStratum.clangPassRate,
+          current: cStratum.clangPassRate,
+          delta: Number((cStratum.clangPassRate - bStratum.clangPassRate).toFixed(6)),
+        });
+      }
+    }
+  }
+
+  return {
+    ok: regressions.length === 0,
+    qualityMode,
+    regressions,
+    deltas: {
+      successRate: Number((cur.successRate - base.successRate).toFixed(6)),
+      clangPassRate: (cur.clangPassRate !== null && base.clangPassRate !== null)
+        ? Number((cur.clangPassRate - base.clangPassRate).toFixed(6))
+        : null,
+      undeclaredNames: cur.undeclaredNames - base.undeclaredNames,
+      emptyBlocks: cur.emptyBlocks - base.emptyBlocks,
+      emptyOutputCount: curEmptyOutput - baseEmptyOutput,
+      totalBytes: totalBytesDelta,
+    },
+  };
+}
+
+function writeJsonAtomic(filePath, obj) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+function parseCliArgs(argv) {
+  const opts = {
+    runClang: false,
+    corpusPath: null,
+    nativeBin: null,
+    outPath: null,
+    compareSpecified: false,
+    comparePath: null,
+    noClang: false,
+    concurrency: undefined,
+    chunkSize: undefined,
+    chunkTimeoutMs: undefined,
+    commitSha: null,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--clang') opts.runClang = true;
+    else if (a === '--no-clang') opts.noClang = true;
+    else if (a === '--corpus') opts.corpusPath = path.resolve(argv[++i]);
+    else if (a === '--native-bin') opts.nativeBin = path.resolve(argv[++i]);
+    else if (a === '--out') opts.outPath = path.resolve(argv[++i]);
+    else if (a === '--compare') {
+      opts.compareSpecified = true;
+      const next = argv[++i];
+      opts.comparePath = next ? path.resolve(next) : null;
+    } else if (a === '--concurrency') opts.concurrency = Number(argv[++i]);
+    else if (a === '--chunk-size') opts.chunkSize = Number(argv[++i]);
+    else if (a === '--chunk-timeout-ms') opts.chunkTimeoutMs = Number(argv[++i]);
+    else if (a === '--sha') opts.commitSha = argv[++i];
+  }
+  return opts;
+}
+
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
-  const runClang = process.argv.includes('--clang');
-  const res = measureGoldenManifest({ runClang });
-  console.log(JSON.stringify({
-    count: res.count,
-    totalBytes: res.totalBytes,
-    totalLines: res.totalLines,
-    totalGotos: res.totalGotos,
-    totalCasts: res.totalCasts,
-    totalEmptyBlocks: res.totalEmptyBlocks,
-    totalUndeclared: res.totalUndeclared,
-    clangPass: res.clangPass,
-  }, null, 2));
+  const opts = parseCliArgs(process.argv.slice(2));
+  if (opts.corpusPath) {
+    if (opts.compareSpecified) {
+      if (!opts.comparePath || !fs.existsSync(opts.comparePath)) {
+        console.error(`G-RECOMPILE fail-closed: baseline file not found for --compare: ${opts.comparePath || '(missing path)'}`);
+        process.exit(1);
+      }
+    }
+    const report = await measureCorpus({
+      corpusPath: opts.corpusPath,
+      nativeBin: opts.nativeBin,
+      runClang: !opts.noClang,
+      concurrency: opts.concurrency,
+      chunkSize: opts.chunkSize,
+      chunkTimeoutMs: opts.chunkTimeoutMs,
+      commitSha: opts.commitSha,
+    });
+    if (opts.outPath) {
+      writeJsonAtomic(opts.outPath, report);
+    }
+    if (opts.compareSpecified) {
+      const baseline = JSON.parse(fs.readFileSync(opts.comparePath, 'utf8'));
+      const cmp = compareCorpusReports(report, baseline);
+      report.comparison = cmp;
+      if (opts.outPath) {
+        writeJsonAtomic(opts.outPath, report);
+      }
+      console.log(JSON.stringify(report, null, 2));
+      if (!cmp.ok) {
+        console.error('G-RECOMPILE regression detected:', JSON.stringify(cmp.regressions));
+        process.exit(1);
+      }
+    } else {
+      console.log(JSON.stringify(report, null, 2));
+    }
+  } else {
+    const res = measureGoldenManifest({ runClang: opts.runClang });
+    console.log(JSON.stringify({
+      ok: res.ok,
+      count: res.count,
+      missingSourceCount: res.missingSourceCount,
+      totalBytes: res.totalBytes,
+      totalLines: res.totalLines,
+      totalGotos: res.totalGotos,
+      totalCasts: res.totalCasts,
+      totalEmptyBlocks: res.totalEmptyBlocks,
+      totalUndeclared: res.totalUndeclared,
+      clangPass: res.clangPass,
+    }, null, 2));
+    if (!res.ok) {
+      console.error(`[measure] FAIL: ${res.missingSourceCount}/${res.count} golden manifest entries are missing decompiled C source files.`);
+      process.exit(1);
+    }
+  }
 }

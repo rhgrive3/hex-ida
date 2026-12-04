@@ -51,6 +51,10 @@ const REASONS = {
     '表示の途中で解析結果が更新されました。もう一度開いてください。',
     'The analysis changed while this was loading. Open it again.',
   ],
+  'investigation-analysis-binding-changed': [
+    '表示の途中で別のファイルまたは解析結果に切り替わりました。もう一度お試しください。',
+    'The active binary or analysis changed while this was running. Please try again.',
+  ],
   'analysis-product-function-id-invalid': [
     '関数のアドレスが正しくありません。',
     'The function address is invalid.',
@@ -415,6 +419,7 @@ export function scrollStrip(root, activeSelector = '.active, [aria-selected="tru
     update();
   };
   root.addEventListener('scroll', update, { passive: true });
+  update();
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(reveal);
   let observer = null;
   if (typeof ResizeObserver === 'function') {
@@ -510,7 +515,8 @@ export class VirtualList {
   constructor({ items = [], rowHeight = 60, overscan = 6, renderRow, ariaLabel = isJa() ? '一覧' : 'List' } = {}) {
     this.items = items;
     this.rowHeight = Number.isFinite(Number(rowHeight)) ? Math.max(44, Number(rowHeight)) : 44;
-    this.overscan = overscan;
+    const rawOverscan = Number(overscan);
+    this.overscan = Number.isFinite(rawOverscan) ? Math.max(0, Math.min(100, Math.floor(rawOverscan))) : 6;
     this.renderRow = renderRow;
     this.root = h('div', 'ui-virtual-list');
     this.root.setAttribute('role', 'list');
@@ -528,7 +534,7 @@ export class VirtualList {
   setItems(items) {
     this.items = Array.isArray(items) || validLazySource(items) ? items : [];
     const totalHeight = sourceLength(this.items) * this.rowHeight;
-    const spacerHeight = Math.min(totalHeight, MAX_SPACER_HEIGHT);
+    const spacerHeight = Number.isFinite(totalHeight) ? Math.min(totalHeight, MAX_SPACER_HEIGHT) : MAX_SPACER_HEIGHT;
     this.totalHeight = totalHeight;
     this.spacerHeight = spacerHeight;
     this.spacer.style.height = spacerHeight + 'px'; // runtime geometry
@@ -554,24 +560,31 @@ export class VirtualList {
     if (reset) this.root.scrollTop = 0;
     const height = this.root.clientHeight || 480;
     const length = sourceLength(this.items);
+    const overscan = Number.isFinite(Number(this.overscan)) ? Math.max(0, Math.min(100, Math.floor(Number(this.overscan)))) : 0;
     const totalHeight = length * this.rowHeight;
-    const spacerHeight = Math.min(totalHeight, MAX_SPACER_HEIGHT);
+    const spacerHeight = Number.isFinite(totalHeight) ? Math.min(totalHeight, MAX_SPACER_HEIGHT) : MAX_SPACER_HEIGHT;
     const maxScroll = Math.max(0, spacerHeight - height);
-    const scrollTop = Math.max(0, Math.min(maxScroll, Number(this.root.scrollTop) || 0));
+    const rawScrollTop = Number(this.root.scrollTop);
+    const scrollTop = Number.isFinite(rawScrollTop) ? Math.max(0, Math.min(maxScroll, rawScrollTop)) : 0;
     let first;
     let translateY;
-    if (totalHeight > MAX_SPACER_HEIGHT) {
-      const maxVirtualScroll = Math.max(0, totalHeight - height);
+    let offsetInRow = 0;
+    if (!Number.isFinite(totalHeight) || totalHeight > MAX_SPACER_HEIGHT) {
       const ratio = maxScroll > 0 ? scrollTop / maxScroll : 0;
-      const virtualTop = ratio * maxVirtualScroll;
-      const rawFirst = Math.floor(virtualTop / this.rowHeight);
-      first = Math.max(0, rawFirst - this.overscan);
-      translateY = Math.max(0, Math.round(scrollTop - (virtualTop - first * this.rowHeight)));
+      const visibleRows = height / this.rowHeight;
+      const maxVirtualRow = Math.max(0, length - visibleRows);
+      const virtualRow = ratio * maxVirtualRow;
+      const rawFirst = length > 0 ? Math.min(length - 1, Math.max(0, Math.floor(virtualRow))) : 0;
+      offsetInRow = (virtualRow - rawFirst) * this.rowHeight;
+      first = Math.max(0, rawFirst - overscan);
+      translateY = Math.round(scrollTop - ((rawFirst - first) * this.rowHeight + offsetInRow));
     } else {
-      first = Math.max(0, Math.floor(scrollTop / this.rowHeight) - this.overscan);
+      const rawFirst = Math.floor(scrollTop / this.rowHeight);
+      offsetInRow = scrollTop - rawFirst * this.rowHeight;
+      first = Math.max(0, rawFirst - overscan);
       translateY = first * this.rowHeight;
     }
-    const count = Math.ceil(height / this.rowHeight) + this.overscan * 2;
+    const count = Math.max(1, Math.ceil((height + offsetInRow) / this.rowHeight) + overscan * 2);
     const last = Math.min(length, first + count);
     if (first === this.first && last === this.last) {
       if (translateY !== this._lastTranslateY) {

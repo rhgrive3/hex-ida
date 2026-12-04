@@ -77,9 +77,9 @@ jobs:
         run: |
           node tools/validation/test-registry-check.mjs
           node tools/validation/runtime-size-gate.mjs
-          node tools/validation/generated-output-policy.mjs --check-pr --base "${{ github.event.pull_request.base.sha || '' }}"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then node tools/validation/generated-output-policy.mjs --check-pr --base "${{ github.event.pull_request.base.sha || '' }}"; fi
           node --test tests/validation/runtime-size-gate.test.mjs
-          node tools/validation/assert-strength.mjs
+          node tools/validation/assert-strength.mjs --base "${{ github.event.pull_request.base.sha || '' }}"
           node tools/validation/phase-order.mjs --base "${{ github.event.pull_request.base.sha || '' }}"
           node tools/validation/prove-wo2-gates-fail-closed.mjs
           if [ -n "${GH_TOKEN:-}" ]; then
@@ -94,9 +94,9 @@ jobs:
           fi
           node tools/validation/silent-catch-owners.mjs
           node tools/validation/golden-rebaseline-gate.mjs --base "${{ github.event.pull_request.base.sha || '' }}"
-          node tools/validation/js-decompiler-freeze.mjs
+          node tools/validation/js-decompiler-freeze.mjs --base "${{ github.event.pull_request.base.sha || '' }}"
           if [ -f docs/generated/facts.json ] && { [ "${{ github.event_name }}" != "pull_request" ] || echo ",$PR_LABELS," | grep -q ",generated-train,"; }; then node tools/docs/gen-facts.mjs --check; fi
-          node --test tests/validation/wo2-gates.test.mjs tests/validation/gen-facts.test.mjs tests/validation/wo1-quality-gates.test.mjs
+          node --test tests/validation/wo2-gates.test.mjs tests/validation/gen-facts.test.mjs tests/validation/wo1-quality-gates.test.mjs tests/validation/wo1-q-corpus-and-measure.test.mjs
 
       # Kept as the last step of the ruleset-required `fast` job so a red main
       # still blocks merges, but isolated so (a) it reports even when an

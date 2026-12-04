@@ -62,9 +62,17 @@ struct BoundedWriter {
         case '\t':
           if (!write_bytes("\\t", 2u)) return false;
           break;
-        default:
-          if (!write_char(ch)) return false;
+        default: {
+          const unsigned char uch = static_cast<unsigned char>(ch);
+          if (uch < 0x20u || uch >= 0x7fu) {
+            static const char kHex[] = "0123456789abcdef";
+            char esc[4] = {'\\', 'x', kHex[(uch >> 4u) & 0xFu], kHex[uch & 0xFu]};
+            if (!write_bytes(esc, 4u)) return false;
+          } else {
+            if (!write_char(ch)) return false;
+          }
           break;
+        }
       }
     }
     return true;

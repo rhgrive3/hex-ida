@@ -176,6 +176,9 @@ export function validateMemorySsa(memorySsa, options = {}) {
         if (seenRegions.size !== regionIds.size) fail('memory-ssa-validate-incomplete-block-state');
       }
     }
+    if (memorySsa.blockStates.length === 0 && (blockIds.size > 0 || contract.definitions.length > 0 || contract.uses.length > 0)) {
+      fail('memory-ssa-validate-incomplete-block-state');
+    }
   }
 
   const validated = deepFreeze({

@@ -342,3 +342,55 @@ test('Fix 7: reachingRegisterTypeValue prefers latest definition in the same dom
   const picked = reachingRegisterTypeValue(ir, atInst, 'x0');
   assert.equal(picked?.id, 2, `expected latest row def v2 (row 5), got id ${picked?.id}`);
 });
+
+test('C output closure: null options preserve default output and explicit callbacks', () => {
+  const fixture = () => ({ lines: [
+    { kind: 'sig', indent: 0, text: 'uint64 closure_options(void)', row: 0, addr: 0x1000n },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'stmt', indent: 1, text: 'x = 1;', row: 1, addr: 0x1004n },
+    { kind: 'ctrl', indent: 1, text: 'return x;', row: 2, addr: 0x1008n },
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ] });
+  const defaults = closeFunctionOutput(fixture());
+  const withUndefined = closeFunctionOutput(fixture(), undefined);
+  const nullable = fixture();
+  const closed = closeFunctionOutput(nullable, null);
+  assert.strictEqual(closed, nullable);
+  assert.deepEqual(closed, defaults);
+  assert.deepEqual(withUndefined, defaults);
+  assert.match(closed.pseudocode, /\bx\s*;/);
+  assert.equal(closed.lines.find(line => line.text === 'x = 1;').addr, 0x1004n);
+
+  const seen = [];
+  const opts = Object.freeze({
+    render: lines => 'custom:\n' + renderLines(lines),
+    onLinesChanged(result) {
+      assert.strictEqual(this, opts);
+      seen.push(result);
+    },
+  });
+  const custom = fixture();
+  assert.strictEqual(closeFunctionOutput(custom, opts), custom);
+  assert.deepEqual(seen, [custom]);
+  assert.deepEqual(custom.lines, defaults.lines);
+  assert.equal(custom.pseudocode, 'custom:\n' + renderLines(defaults.lines));
+
+  const unchanged = { lines: [
+    { kind: 'sig', indent: 0, text: 'void already_closed(void)' },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'ctrl', indent: 1, text: 'return;' },
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ] };
+  assert.strictEqual(closeFunctionOutput(unchanged, opts), unchanged);
+  assert.deepEqual(seen, [custom], 'no spurious refresh when the output lines are already closed');
+
+  const withUnusedHelper = () => ({ lines: [
+    { kind: 'decl', indent: 0, text: 'static inline int __hex_unused_options_fixture(void) { return 0; }' },
+    ...unchanged.lines,
+  ] });
+  const prunedDefault = closeFunctionOutput(withUnusedHelper(), null);
+  const prunedCustom = closeFunctionOutput(withUnusedHelper(), opts);
+  assert.deepEqual(prunedDefault.lines, unchanged.lines);
+  assert.deepEqual(prunedCustom.lines, unchanged.lines);
+  assert.deepEqual(seen, [custom, prunedCustom], 'a prune-only change refreshes exactly once');
+});

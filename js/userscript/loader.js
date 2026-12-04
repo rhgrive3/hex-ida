@@ -45,7 +45,7 @@ function isAllowedEmbedFrame() {
     const allowedParentOrigins = new Set(['https://chatgpt.com', 'https://chat.openai.com', HEX_ORIGIN]);
     const ancestorOrigins = globalThis.location?.ancestorOrigins;
     if (ancestorOrigins && ancestorOrigins.length > 0) {
-      return allowedParentOrigins.has(String(ancestorOrigins[0] || ''));
+      return Array.from(ancestorOrigins).every((origin) => allowedParentOrigins.has(String(origin || '')));
     }
     const referrer = typeof globalThis.document?.referrer === 'string' ? globalThis.document.referrer : '';
     if (referrer) {

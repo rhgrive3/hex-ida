@@ -283,6 +283,22 @@ export function parsePE(input, options = {}) {
     imageBase, entrypoint: entryRva ? peCanonicalVirtualAddress(bits, imageBase, entryRva) : null,
     metadata: { machine, timestamp, characteristics, subsystem, sectionAlignment, fileAlignment, sizeOfImage, sizeOfHeaders, directories, peSectionRawMappings: [], peSectionRawSizes: [] },
   });
+  if (!isPowerOfTwo(sectionAlignment)) {
+    image.metadata.peMetadata ||= { complete: true, reasons: [] };
+    image.metadata.peMetadata.complete = false;
+    if (!image.metadata.peMetadata.reasons.includes('pe:section-alignment-not-power-of-two')) {
+      image.metadata.peMetadata.reasons.push('pe:section-alignment-not-power-of-two');
+    }
+    image.warnings.push(`PE SectionAlignment 0x${sectionAlignment.toString(16)} is not a power of two`);
+  }
+  if (!isPowerOfTwo(fileAlignment)) {
+    image.metadata.peMetadata ||= { complete: true, reasons: [] };
+    image.metadata.peMetadata.complete = false;
+    if (!image.metadata.peMetadata.reasons.includes('pe:file-alignment-not-power-of-two')) {
+      image.metadata.peMetadata.reasons.push('pe:file-alignment-not-power-of-two');
+    }
+    image.warnings.push(`PE FileAlignment 0x${fileAlignment.toString(16)} is not a power of two`);
+  }
   if (directoryShortfall > 0) {
     image.metadata.peDataDirectoriesTruncated = true;
     image.metadata.peDataDirectoryShortfall = directoryShortfall;
@@ -421,7 +437,7 @@ export function parsePE(input, options = {}) {
     const misaligned = sectionAlignment > 0 && virtualAddress % sectionAlignment !== 0;
     const lowAlignment = sectionAlignment > 0 && sectionAlignment < 0x1000 && sectionAlignment === fileAlignment;
     const overlapsHeaders = virtualAddress === 0 || (!lowAlignment && virtualAddress < sizeOfHeaders);
-    const outOfOrder = previous !== null && startRva < previous.end;
+    const outOfOrder = previous !== null && (startRva < previous.end || startRva <= previous.start);
     if (!virtualRangeInvalid && !overlapsHeaders) {
       prevSectionLayout = previous === null || endRva > previous.end
         ? { start: startRva, end: endRva }

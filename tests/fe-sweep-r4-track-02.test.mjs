@@ -6,77 +6,81 @@ import { setLang, t } from '../js/i18n.js';
 import { SymbolIndex } from '../js/symbols.js';
 import { PatchSet } from '../js/patch.js';
 
-test('R4-T2-01: openFile aborts cleanly without error dialog or state mutation when App is disposed mid-open', async () => {
-  // Case 1: backend.open rejects with BACKEND_DISPOSED (no err.stale) when dispose() runs mid-open
-  let rejectOpen;
-  let storeUpdates = 0;
-  let applySliceCalls = 0;
-  const fakeAppReject = {
-    _lifecycleController: new AbortController(),
-    _openSequence: 0,
-    store: {
-      get: () => null,
-      set: () => { storeUpdates++; },
-    },
-    dom: { app: { classList: { add() {}, remove() {} } } },
-    backend: {
-      gen: 1,
-      open: () => new Promise((_resolve, reject) => { rejectOpen = reject; }),
-      dispose() {
-        const err = new Error('Backend has been disposed.');
-        err.code = 'BACKEND_DISPOSED';
-        rejectOpen(err);
-      },
-    },
-    flushDeltaSave: async () => false,
-    persistAnalysisSession: async () => false,
-    setBusy() {},
-    updateChrome() {},
-    applySlice() { applySliceCalls++; },
-    _resetDeltaReadiness() {},
-    forgetSemantics() {},
-  };
+test('R4-T2-01: dispose clears loading synchronously; a settled open cannot mutate the App again', async (testContext) => {
+  for (const settlement of ['disposed-error', 'ordinary-error', 'resolve']) {
+    await testContext.test(settlement, async () => {
+      const effects = [];
+      const state = { fileLoading: false };
+      const loadingClasses = new Set();
+      let ariaBusy = true;
+      let busy = false;
+      let resolveOpen;
+      let rejectOpen;
+      const fakeApp = {
+        _lifecycleController: new AbortController(),
+        _openSequence: 0,
+        store: {
+          get: (key) => state[key],
+          set(patch) { Object.assign(state, patch); effects.push(['store', patch]); },
+        },
+        dom: {
+          app: {
+            classList: {
+              add(name) { loadingClasses.add(name); effects.push(['class.add', name]); },
+              remove(name) { loadingClasses.delete(name); effects.push(['class.remove', name]); },
+            },
+            removeAttribute(name) {
+              if (name === 'aria-busy') ariaBusy = false;
+              effects.push(['removeAttribute', name]);
+            },
+          },
+        },
+        backend: {
+          gen: 1,
+          open: () => new Promise((resolve, reject) => { resolveOpen = resolve; rejectOpen = reject; }),
+          dispose() {
+            if (settlement === 'disposed-error') {
+              rejectOpen(Object.assign(new Error('Backend has been disposed.'), { code: 'BACKEND_DISPOSED' }));
+            }
+          },
+        },
+        flushDeltaSave: async () => false,
+        persistAnalysisSession: async () => false,
+        setBusy(value) { busy = value; effects.push(['busy', value]); },
+        updateChrome() { effects.push(['chrome']); },
+        applySlice() { effects.push(['slice']); },
+        _resetDeltaReadiness() {},
+        forgetSemantics() {},
+      };
 
-  const pReject = App.prototype.openFile.call(fakeAppReject, { name: 'a.bin', size: 64 });
-  const updatesBeforeDispose = storeUpdates;
-  App.prototype.dispose.call(fakeAppReject);
-  await pReject;
+      const pending = App.prototype.openFile.call(fakeApp, { name: 'a.bin', size: 64 });
+      assert.equal(typeof resolveOpen, 'function', 'open must already be pending at the backend');
+      assert.equal(state.fileLoading, true);
+      assert.equal(loadingClasses.has('is-file-loading'), true);
+      assert.equal(busy, true);
 
-  assert.equal(fakeAppReject._lifecycleController.signal.aborted, true);
-  assert.equal(storeUpdates, updatesBeforeDispose, 'finally block must not mutate store after dispose');
-  assert.equal(applySliceCalls, 0);
+      const beforeDispose = effects.length;
+      App.prototype.dispose.call(fakeApp);
+      assert.equal(fakeApp._lifecycleController.signal.aborted, true);
+      assert.deepEqual(effects.slice(beforeDispose), [
+        ['store', { fileLoading: false }],
+        ['class.remove', 'is-file-loading'],
+        ['removeAttribute', 'aria-busy'],
+        ['busy', false],
+      ], 'dispose performs exactly one immediate cleanup');
+      assert.equal(state.fileLoading, false);
+      assert.equal(loadingClasses.has('is-file-loading'), false);
+      assert.equal(ariaBusy, false);
+      assert.equal(busy, false);
 
-  // Case 2: backend.open resolves just as dispose() runs
-  let resolveOpen;
-  let applySliceCalls2 = 0;
-  const fakeAppResolve = {
-    _lifecycleController: new AbortController(),
-    _openSequence: 0,
-    store: {
-      get: () => null,
-      set() {},
-    },
-    dom: { app: { classList: { add() {}, remove() {} } } },
-    backend: {
-      gen: 1,
-      open: () => new Promise((resolve) => { resolveOpen = resolve; }),
-      dispose() {},
-    },
-    flushDeltaSave: async () => false,
-    persistAnalysisSession: async () => false,
-    setBusy() {},
-    updateChrome() {},
-    applySlice() { applySliceCalls2++; },
-    _resetDeltaReadiness() {},
-    forgetSemantics() {},
-  };
-
-  const pResolve = App.prototype.openFile.call(fakeAppResolve, { name: 'b.bin', size: 64 });
-  App.prototype.dispose.call(fakeAppResolve);
-  resolveOpen({ name: 'b.bin', size: 64, slices: [] });
-  await pResolve;
-
-  assert.equal(applySliceCalls2, 0, 'resolved open must not applySlice on a disposed App');
+      const afterDispose = effects.length;
+      if (settlement === 'ordinary-error') rejectOpen(new Error('late backend error'));
+      if (settlement === 'resolve') resolveOpen({ name: 'a.bin', size: 64, slices: [] });
+      // A late alertDialog would also make this reject: there is no document in this fixture.
+      await assert.doesNotReject(pending);
+      assert.deepEqual(effects.slice(afterDispose), [], 'late open must not update store, classes, busy UI, chrome or slice');
+    });
+  }
 });
 
 test('R4-T2-02: restoreNavigation and _applyDeltaRecord resolve fileInfo.raw when regionId is raw', () => {

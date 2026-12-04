@@ -1,0 +1,179 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { ProductWorkspace, snapshotWorkspace, applyWorkspaceProject } from '../js/workspace.js';
+import { Backend } from '../js/backend.js';
+import { EXPORT_FORMATS, createExportInteropController } from '../js/ui/export-interop.js';
+import { V6Workbench } from '../js/ui/v6-workbench-bridge.js';
+import { COMMANDS, classifyOmnibox } from '../js/ai/interaction/omnibox.js';
+
+function makeMockApp(overrides = {}) {
+  const storeMap = new Map(Object.entries({
+    fileInfo: { name: 'sample.bin', size: 1024, format: 'elf', sha256: 'deadbeef' },
+    file: { name: 'sample.bin', size: 1024 },
+    sliceIndex: 0,
+    architecture: 'arm64',
+    theme: 'dark',
+    hexJoined: true,
+    currentAddress: 0x401000n,
+  }));
+  const prefs = { lang: 'en', explain: true, textSize: 'l', theme: 'dark', hexJoined: true, noteStyle: 'pseudo' };
+  const notes = {
+    id: 'test-notes',
+    names: new Map([[0x401000n, 'entry_fn']]),
+    comments: new Map(),
+    types: new Map([['0x401000', 'int entry_fn(void)']]),
+    vars: new Map(),
+    structs: [],
+    replaceAll(data) {
+      this.names = new Map(data.names || []);
+      this.comments = new Map(data.comments || []);
+      this.types = new Map(data.types || []);
+      this.vars = new Map(data.vars || []);
+      this.structs = Array.isArray(data.structs) ? data.structs : [];
+    },
+    nameEntries() { return [...this.names.entries()]; },
+    save() { return true; },
+  };
+  return {
+    prefs,
+    notes,
+    bookmarks: { clear() {}, list() { return []; }, size: 0 },
+    patches: { clear() {}, replaceAll() {}, list() { return []; } },
+    backend: { binaryId: 'bin-1', contentHash: 'bin-1', gen: 1 },
+    store: {
+      get: (k) => storeMap.get(k),
+      set: (obj) => { for (const [k, v] of Object.entries(obj)) storeMap.set(k, v); },
+    },
+    setLanguage(l) { prefs.lang = l; },
+    setExplain(v) { prefs.explain = v; },
+    setTextSize(s) { prefs.textSize = s; },
+    setTheme(t) { prefs.theme = t; storeMap.set('theme', t); },
+    setHexJoined(h) { prefs.hexJoined = h; storeMap.set('hexJoined', h); },
+    setNoteStyle(ns) { prefs.noteStyle = ns; },
+    ...overrides,
+  };
+}
+
+test('workspace .hexproj analysisSettings round-trips theme, hexJoined, noteStyle', () => {
+  const app = makeMockApp();
+  const project = snapshotWorkspace(app, { hash: 'bin-1', metadata: { name: 'sample.bin', size: 1024, sliceIndex: 0, architecture: 'arm64' } });
+  assert.equal(project.analysis.settings.theme, 'dark');
+  assert.equal(project.analysis.settings.hexJoined, true);
+  assert.equal(project.analysis.settings.noteStyle, 'pseudo');
+
+  const targetApp = makeMockApp();
+  targetApp.prefs.theme = 'light';
+  targetApp.prefs.hexJoined = false;
+  targetApp.prefs.noteStyle = 'ja';
+  applyWorkspaceProject(targetApp, project);
+
+  assert.equal(targetApp.prefs.theme, 'dark');
+  assert.equal(targetApp.prefs.hexJoined, true);
+  assert.equal(targetApp.prefs.noteStyle, 'pseudo');
+});
+
+test('ProductWorkspace reports IDB restore errors and catches flush() QuotaExceededError', async () => {
+  const app = makeMockApp();
+  const restoreErrors = [];
+  const saveErrors = [];
+  const quotaErr = Object.assign(new Error('quota'), { name: 'QuotaExceededError', code: 'QUOTA_EXCEEDED' });
+  const idbErr = Object.assign(new Error('corrupt'), { name: 'NotesIdbError', code: 'IDB_ERROR' });
+
+  const ws = new ProductWorkspace(app, {
+    storage: null,
+    idb: {
+      loadProject: async () => { throw idbErr; },
+      saveProject: async () => true,
+      flush: async () => { throw quotaErr; },
+    },
+    onRestoreError: (e) => restoreErrors.push(e),
+    onAutosaveError: (e) => saveErrors.push(e),
+  });
+
+  await ws.bind();
+  assert.equal(restoreErrors.length, 1);
+  assert.equal(restoreErrors[0], idbErr);
+
+  const flushed = await ws.flushAutosave();
+  assert.equal(flushed, false);
+  assert.equal(saveErrors.length, 1);
+  assert.equal(saveErrors[0], quotaErr);
+});
+
+test('Backend disposes failed legacy worker on fatal message so next _worker() recreates it', () => {
+  const backend = new Backend();
+  let terminated = false;
+  const fakeWorker = {
+    onmessage: null,
+    onerror: null,
+    onmessageerror: null,
+    terminate() { terminated = true; },
+    postMessage() {},
+  };
+  backend.legacyWorker = fakeWorker;
+  let fatalMsg = null;
+  backend.onFatal = (msg) => { fatalMsg = msg; };
+
+  backend._onMessage({ t: 'fatal', error: 'capstone.wasm failed 500' }, 'legacy');
+  assert.equal(terminated, true);
+  assert.equal(backend.legacyWorker, null);
+  assert.match(fatalMsg, /capstone\.wasm failed 500/);
+});
+
+test('V6Workbench._buildInteropState includes all analyzed functions and metadata, and Frida tab works', () => {
+  const app = makeMockApp({
+    symbols: {
+      funcs: [
+        { addr: 0x401000n, name: 'entry_fn' },
+        { addr: 0x401100n, name: 'helper_fn' },
+      ],
+      nameAt: (a) => (a === 0x401000n ? 'entry_fn' : a === 0x401100n ? 'helper_fn' : null),
+    },
+  });
+  const wb = new V6Workbench(app);
+  const state = wb._buildInteropState();
+  assert.equal(state.functions.length, 2);
+  assert.equal(state.functions[0].va, '0x401000');
+  assert.equal(state.functions[1].va, '0x401100');
+  assert.equal(state.functions[1].name, 'helper_fn');
+  assert.equal(state.binaryName, 'sample.bin');
+  assert.equal(state.binarySha256, 'deadbeef');
+
+  assert.ok(EXPORT_FORMATS.includes('frida-script'));
+  const ctrl = createExportInteropController({ model: state });
+  ctrl.setFormat('frida-script');
+  const snap = ctrl.getState();
+  assert.match(snap.previewText, /Interceptor\.attach/);
+  assert.match(snap.previewText, /sample\.bin/);
+});
+
+test('Omnibox COMMANDS and product-base.js expose interop, type, and immediate non-ARM64 Pseudo-C check', () => {
+  assert.ok(COMMANDS.some((c) => c.id === 'interop'));
+  assert.ok(COMMANDS.some((c) => c.id === 'type'));
+  assert.equal(classifyOmnibox('>interop').command, 'interop');
+  assert.equal(classifyOmnibox('>Edit Type').command, 'type');
+
+  const pbSrc = fs.readFileSync(new URL('../js/ui/product-base.js', import.meta.url), 'utf8');
+  assert.match(pbSrc, /currentArch !== 'arm64' && currentArch !== 'aarch64'/);
+  assert.match(pbSrc, /openExportInteropModal/);
+  assert.match(pbSrc, /openTypeEditPopover/);
+});
+
+test('V6Workbench._buildInteropState handles BigUint64Array symbols.funcs and sets selectedFunction', () => {
+  const app = makeMockApp({
+    symbols: {
+      funcs: new BigUint64Array([0x100000440n, 0x100000500n]),
+      nameAt: (a) => (a === 0x100000440n ? '_main' : a === 0x100000500n ? '_helper' : null),
+    },
+  });
+  app.store.set({ currentAddress: 0x100000500n });
+  const wb = new V6Workbench(app);
+  const state = wb._buildInteropState();
+  assert.equal(state.analysisFunctions.length, 2);
+  assert.equal(state.functions.length, 3);
+  assert.ok(state.analysisFunctions.some((f) => f.address === '0x100000440' && f.name === '_main'));
+  assert.ok(state.analysisFunctions.some((f) => f.address === '0x100000500' && f.name === '_helper'));
+  assert.equal(state.selectedFunction?.va, '0x100000500');
+  assert.equal(state.selectedFunction?.name, '_helper');
+});

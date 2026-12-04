@@ -178,7 +178,8 @@ function demangleRustV0Js(sym) {
   };
 
   const result = parsePath();
-  return result || null;
+  if (!result || pos !== s.length) return null;
+  return result;
 }
 
 function demangleItaniumBasicJs(sym) {
@@ -218,7 +219,7 @@ function demangleItaniumBasicJs(sym) {
   if (pos < s.length && s[pos] === 'N') {
     pos++;
     while (pos < s.length && s[pos] !== 'E') {
-      if (s[pos] === 'K' || s[pos] === 'V' || s[pos] === 'R') {
+      if (s[pos] === 'K' || s[pos] === 'V' || s[pos] === 'R' || s[pos] === 'O') {
         pos++;
         continue;
       }
@@ -227,11 +228,24 @@ function demangleItaniumBasicJs(sym) {
         pos += 2;
         continue;
       }
+      if (s[pos] === 'C' && pos + 1 < s.length && (s[pos + 1] === '1' || s[pos + 1] === '2' || s[pos + 1] === '3')) {
+        if (parts.length === 0) return null;
+        parts.push(parts[parts.length - 1]);
+        pos += 2;
+        continue;
+      }
+      if (s[pos] === 'D' && pos + 1 < s.length && (s[pos + 1] === '0' || s[pos + 1] === '1' || s[pos + 1] === '2')) {
+        if (parts.length === 0) return null;
+        parts.push('~' + parts[parts.length - 1]);
+        pos += 2;
+        continue;
+      }
       const id = readLenIdent();
       if (!id) return null;
       parts.push(id);
     }
-    if (pos < s.length && s[pos] === 'E') pos++;
+    if (pos >= s.length || s[pos] !== 'E' || parts.length === 0) return null;
+    pos++;
   } else {
     const id = readLenIdent();
     if (!id) return null;
@@ -243,17 +257,212 @@ function demangleItaniumBasicJs(sym) {
     return baseName;
   }
 
+  const parseType = (depth = 0) => {
+    if (depth > 16 || pos >= s.length) return null;
+    const ch = s[pos];
+    if (ch === 'P') {
+      pos++;
+      const inner = parseType(depth + 1);
+      return inner ? `${inner}*` : null;
+    }
+    if (ch === 'R') {
+      pos++;
+      const inner = parseType(depth + 1);
+      return inner ? `${inner}&` : null;
+    }
+    if (ch === 'O') {
+      pos++;
+      const inner = parseType(depth + 1);
+      return inner ? `${inner}&&` : null;
+    }
+    if (ch === 'K') {
+      pos++;
+      const inner = parseType(depth + 1);
+      return inner ? `const ${inner}` : null;
+    }
+    if (ch === 'V') {
+      pos++;
+      const inner = parseType(depth + 1);
+      return inner ? `volatile ${inner}` : null;
+    }
+    if (ch === 'z') {
+      pos++;
+      return '...';
+    }
+    if (ch === 'N') {
+      pos++;
+      const np = [];
+      while (pos < s.length && s[pos] !== 'E') {
+        if (s[pos] === 'S' && pos + 1 < s.length && s[pos + 1] === 't') {
+          np.push('std');
+          pos += 2;
+          continue;
+        }
+        const id = readLenIdent();
+        if (!id) return null;
+        np.push(id);
+      }
+      if (pos >= s.length || s[pos] !== 'E' || np.length === 0) return null;
+      pos++;
+      return np.join('::');
+    }
+    if (s.charCodeAt(pos) >= 48 && s.charCodeAt(pos) <= 57) {
+      return readLenIdent();
+    }
+    if (Object.prototype.hasOwnProperty.call(ITANIUM_PRIMITIVES, ch)) {
+      pos++;
+      return ITANIUM_PRIMITIVES[ch];
+    }
+    return null;
+  };
+
   const params = [];
   while (pos < s.length) {
-    const ch = s[pos++];
-    if (ch === 'v' && params.length === 0 && pos === s.length) break;
-    if (Object.prototype.hasOwnProperty.call(ITANIUM_PRIMITIVES, ch)) {
-      params.push(ITANIUM_PRIMITIVES[ch]);
-    } else {
-      return baseName;
+    if (s[pos] === 'v' && params.length === 0 && pos + 1 === s.length) {
+      pos++;
+      break;
     }
+    const ty = parseType(0);
+    if (!ty) return baseName;
+    params.push(ty);
   }
   return `${baseName}(${params.join(', ')})`;
+}
+
+const MSVC_PRIMITIVES = Object.freeze({
+  X: 'void',
+  D: 'char',
+  C: 'signed char',
+  E: 'unsigned char',
+  F: 'short',
+  G: 'unsigned short',
+  H: 'int',
+  I: 'unsigned int',
+  J: 'long',
+  K: 'unsigned long',
+  M: 'float',
+  N: 'double',
+  O: 'long double',
+});
+
+const MSVC_EXT_PRIMITIVES = Object.freeze({
+  N: 'bool',
+  J: '__int64',
+  K: 'unsigned __int64',
+  W: 'wchar_t',
+});
+
+function demangleMsvcBasicJs(sym) {
+  if (typeof sym !== 'string' || !sym.startsWith('?') || sym.length < 4) return null;
+  let pos = 1;
+  let special = null;
+  if (sym[pos] === '?') {
+    pos++;
+    if (pos >= sym.length) return null;
+    if (sym[pos] === '0') { special = 'ctor'; pos++; }
+    else if (sym[pos] === '1') { special = 'dtor'; pos++; }
+    else return null;
+  }
+
+  const readIdent = () => {
+    const start = pos;
+    while (pos < sym.length && sym[pos] !== '@') pos++;
+    if (pos >= sym.length || pos === start) return null;
+    const out = sym.slice(start, pos);
+    pos++; // consume '@'
+    return out;
+  };
+
+  let baseName = null;
+  if (!special) {
+    baseName = readIdent();
+    if (!baseName) return null;
+  }
+
+  const scopes = [];
+  while (pos < sym.length && sym[pos] !== '@') {
+    const seg = readIdent();
+    if (!seg) return null;
+    scopes.push(seg);
+  }
+  if (pos >= sym.length || sym[pos] !== '@') return null;
+  pos++; // consume terminating '@' of scope list
+
+  const qual = scopes.slice().reverse();
+  if (special) {
+    if (qual.length === 0) return null;
+    const cls = qual[qual.length - 1];
+    qual.push(special === 'ctor' ? cls : `~${cls}`);
+  } else {
+    qual.push(baseName);
+  }
+  const fullName = qual.join('::');
+
+  if (pos >= sym.length) return null;
+  const access = sym[pos++];
+  // Global function ('Y') or member function ('Q','S','A','E','I','M','U')
+  let isMember = false;
+  if (access === 'Y') {
+    isMember = false;
+  } else if ('QSAEIMU'.includes(access)) {
+    isMember = true;
+    // Optional 64-bit __ptr64 ('E') and cv-qualifier ('A','B','C','D') on this
+    if (pos < sym.length && sym[pos] === 'E') pos++;
+    if (pos < sym.length && 'ABCD'.includes(sym[pos])) pos++;
+  } else {
+    return null;
+  }
+
+  // Calling convention ('A' __cdecl, 'E' __thiscall, 'G' __stdcall, 'I' __fastcall, 'Q' __vectorcall)
+  if (pos >= sym.length || !'AEGIQ'.includes(sym[pos])) return null;
+  pos++;
+
+  const parseType = (depth = 0) => {
+    if (depth > 12 || pos >= sym.length) return null;
+    const ch = sym[pos++];
+    if (ch === '_') {
+      if (pos >= sym.length) return null;
+      const ext = sym[pos++];
+      return Object.prototype.hasOwnProperty.call(MSVC_EXT_PRIMITIVES, ext) ? MSVC_EXT_PRIMITIVES[ext] : null;
+    }
+    if (Object.prototype.hasOwnProperty.call(MSVC_PRIMITIVES, ch)) {
+      return MSVC_PRIMITIVES[ch];
+    }
+    if (ch === 'P' || ch === 'Q' || ch === 'A' || ch === 'B') {
+      if (pos < sym.length && sym[pos] === 'E') pos++; // __ptr64
+      if (pos >= sym.length) return null;
+      const cv = sym[pos++];
+      const inner = parseType(depth + 1);
+      if (!inner) return null;
+      const cvPrefix = cv === 'B' ? 'const ' : (cv === 'C' ? 'volatile ' : (cv === 'D' ? 'const volatile ' : ''));
+      const sigil = (ch === 'P' || ch === 'Q') ? '*' : '&';
+      return `${cvPrefix}${inner}${sigil}`;
+    }
+    return null;
+  };
+
+  let retType = null;
+  if (special && pos < sym.length && sym[pos] === '@') {
+    pos++;
+  } else {
+    retType = parseType(0);
+    if (!retType) return null;
+  }
+
+  const params = [];
+  if (pos < sym.length && sym[pos] === 'X') {
+    pos++;
+  } else {
+    while (pos < sym.length && sym[pos] !== '@' && sym[pos] !== 'Z') {
+      const ty = parseType(0);
+      if (!ty) return null;
+      params.push(ty);
+    }
+    if (pos < sym.length && sym[pos] === '@') pos++;
+  }
+  if (pos >= sym.length || sym[pos] !== 'Z' || pos + 1 !== sym.length) return null;
+  const sig = `${fullName}(${params.join(', ')})`;
+  return retType ? `${retType} ${sig}` : sig;
 }
 
 
@@ -671,7 +880,7 @@ function demangleSwift5Js(sym) {
 }
 
 function demangleSwiftBasicJs(sym) {
-  const s = sym.startsWith('_') ? sym.slice(1) : sym;
+  const s = sym.replace(/^_+/, '');
   const body = s.startsWith('$s') || s.startsWith('$S') || s.startsWith('$e')
     ? s.slice(2)
     : (s.startsWith('T0') ? s.slice(2) : null);
@@ -704,6 +913,7 @@ export function demangleSymbolJsFallback(name) {
   if (kind === DEMANGLE_KIND.RUST_LEGACY) return demangleRustLegacyJs(name);
   if (kind === DEMANGLE_KIND.RUST_V0) return demangleRustV0Js(name);
   if (kind === DEMANGLE_KIND.ITANIUM_CPP) return demangleItaniumBasicJs(name);
+  if (kind === DEMANGLE_KIND.MSVC_CPP) return demangleMsvcBasicJs(name);
   return null;
 }
 
@@ -775,7 +985,7 @@ export function demangleSymbol(name, opts = null) {
         return textDecoder.decode(new Uint8Array(ex.memory.buffer, outPtr, written));
       }
     }
-    return null;
+    return demangleSymbolJsFallback(name);
   } catch {
     recordFallback(`${DOMAIN}:wasm_exception`);
     return demangleSymbolJsFallback(name);

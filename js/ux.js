@@ -54,7 +54,7 @@ function migrateRootControls(ui) {
      keeps the old browser-regression selector on a real, visible canonical action. */
   const oldOpen = document.getElementById('btn-open');
   if (oldOpen) {
-    const open = oldOpen.cloneNode(true); // clone intentionally drops app.js listeners
+    const open = /** @type {HTMLElement} */ (oldOpen.cloneNode(true)); // clone intentionally drops app.js listeners
     open.id = 'btn-open-2';
     oldOpen.replaceWith(open);
     ui.actions.register('file.open', () => document.getElementById('file-input')?.click());
@@ -67,13 +67,13 @@ function migrateRootControls(ui) {
 
 function boot() {
   if (!window.__app) return;
+  retireLegacyActionDom();
   installDemandDrivenAnalysis(window.__app);
   installSharedAppArtifacts(window.__app);
   installAutoReportIdentityBoundary(window.__app);
   installSharedWorkerBinaryIdentity(window.__app);
   installSymmetricWorkspaceDiff(window.__app);
   installViewerDragReturnGuard(window.__app.viewer);
-  retireLegacyActionDom();
   const ui = installCanonicalProductEvidence(window.__app, installProductUI(window.__app));
   if (ui) {
     migrateRootControls(ui);
@@ -81,8 +81,16 @@ function boot() {
   }
 }
 
+const scheduleBoot = () => {
+  if (window.__app) {
+    boot();
+  } else {
+    requestAnimationFrame(boot);
+  }
+};
+
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => requestAnimationFrame(boot), { once: true });
+  document.addEventListener('DOMContentLoaded', scheduleBoot, { once: true });
 } else {
-  requestAnimationFrame(boot);
+  scheduleBoot();
 }

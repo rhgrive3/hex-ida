@@ -283,7 +283,7 @@ export async function recoverCxxQueryMembers({enabled=false,plan=[],snapshot,dec
     });
     onProgress({phase:'cxx-query-recovery',done:attempted.length,all:Math.min(plan.length,maxFunctions)});
   }
-  if(clock()-started>=maxElapsedMs||workBudget?.exhausted)status='budget-exhausted';
+  if(clock()-started>=maxElapsedMs)status='budget-exhausted';
   return {status,attempted,elapsedMs:clock()-started};
 }
 

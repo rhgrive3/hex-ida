@@ -59,7 +59,6 @@ function blockReachability(ir) {
   const cache = new Map();
   const canReach = (from, to) => {
     if (from == null || to == null || from < 0 || to < 0) return false;
-    if (from === to) return true;
     const key = from + '>' + to;
     if (cache.has(key)) return cache.get(key);
     const seen = new Set([from]);
@@ -79,12 +78,6 @@ function blockReachability(ir) {
   return canReach;
 }
 
-function orderedBefore(a, b, canReach) {
-  if (!a || !b) return false;
-  if (a.block === b.block) return (a.row == null ? -1 : a.row) < (b.row == null ? -1 : b.row);
-  return canReach(a.block, b.block);
-}
-
 function unknownStores(ir) {
   // This is semantic data derived from the current instruction list, not
   // runtime state owned by the IR. Recompute it so direct queries observe
@@ -97,8 +90,34 @@ function unknownStoreBetween(ir, from, to, knownBarriers = null) {
   const barriers = knownBarriers ?? unknownStores(ir);
   if (!barriers.length || !from || !to) return null;
   const canReach = blockReachability(ir);
+  const fb = from.block;
+  const tb = to.block;
+  const fromRow = from.row == null ? -1 : from.row;
+  const toRow = to.row == null ? -1 : to.row;
+  const canReachTo = canReach(fb, tb);
   for (const candidate of barriers) {
-    if (orderedBefore(from, candidate, canReach) && orderedBefore(candidate, to, canReach)) return candidate;
+    if (!candidate) continue;
+    const cb = candidate.block;
+    const candRow = candidate.row == null ? -1 : candidate.row;
+    if (fb === tb) {
+      if (cb === fb) {
+        if (fromRow < toRow) {
+          if (fromRow < candRow && candRow < toRow) return candidate;
+        } else if (canReachTo && (candRow > fromRow || candRow < toRow)) {
+          return candidate;
+        }
+      } else if (canReach(fb, cb) && canReach(cb, fb)) {
+        return candidate;
+      }
+    } else if (canReachTo) {
+      if (cb === fb) {
+        if (fromRow < candRow) return candidate;
+      } else if (cb === tb) {
+        if (candRow < toRow) return candidate;
+      } else if (canReach(fb, cb) && canReach(cb, tb)) {
+        return candidate;
+      }
+    }
   }
   return null;
 }
@@ -126,8 +145,6 @@ function buildBarrierReachabilityIndex(ir, barriers) {
   const work = new Int32Array(blockCount);
   for (let start = 0; start < blockCount; start += 1) {
     const bits = reachFrom[start];
-    bits[start >>> 5] |= (1 << (start & 31));
-    reachTo[start][start >>> 5] |= (1 << (start & 31));
     let top = 0;
     work[top++] = start;
     while (top > 0) {
@@ -142,7 +159,7 @@ function buildBarrierReachabilityIndex(ir, barriers) {
         if ((bits[w] & m) === 0) {
           bits[w] |= m;
           reachTo[s][start >>> 5] |= (1 << (start & 31));
-          work[top++] = s;
+          if (s !== start) work[top++] = s;
         }
       }
     }
@@ -183,13 +200,25 @@ function buildBarrierReachabilityIndex(ir, barriers) {
       const fromList = barriersByBlock.get(fb);
       if (fromList) {
         if (fb === tb) {
-          for (let i = 0; i < fromList.length; i += 1) {
-            const item = fromList[i];
-            if (item.idx >= bestIdx) break;
-            if (fromRow < item.row && item.row < toRow) {
-              bestInst = item.inst;
-              bestIdx = item.idx;
-              break;
+          if (fromRow < toRow) {
+            for (let i = 0; i < fromList.length; i += 1) {
+              const item = fromList[i];
+              if (item.idx >= bestIdx) break;
+              if (fromRow < item.row && item.row < toRow) {
+                bestInst = item.inst;
+                bestIdx = item.idx;
+                break;
+              }
+            }
+          } else if (canReachTo) {
+            for (let i = 0; i < fromList.length; i += 1) {
+              const item = fromList[i];
+              if (item.idx >= bestIdx) break;
+              if (item.row > fromRow || item.row < toRow) {
+                bestInst = item.inst;
+                bestIdx = item.idx;
+                break;
+              }
             }
           }
         } else if (canReachTo) {
@@ -504,9 +533,11 @@ export function rangeOnBranch(ir, branch, taken = true) {
       : c.lhs.signed === true ? 'signed'
         : c.lhs.signed === false ? 'unsigned' : 'unknown';
   const compareBits = c.bits || c.lhs.bits || 64;
+  const valueBits = c.lhs?.bits || compareBits;
+  const narrowerCompare = compareBits < valueBits;
   const rhs = normalizeIntegerValue(c.rhs, compareBits, signedForBounds);
-  const range = constrainedRange(c.lhs, relation, rhs, signedForBounds, compareBits);
-  const zero = zeroFactOnEdge(relation, rhs);
+  const range = narrowerCompare ? null : constrainedRange(c.lhs, relation, rhs, signedForBounds, compareBits);
+  const zero = narrowerCompare ? 'unknown' : zeroFactOnEdge(relation, rhs);
   return {
     value: c.lhs,
     condition: relation,

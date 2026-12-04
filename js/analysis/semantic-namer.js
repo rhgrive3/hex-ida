@@ -786,12 +786,14 @@ function normalizeFunctionsToIntervals(functions) {
     if (Array.isArray(functions.functions)) {
       ingestList(functions.functions);
     } else if (typeof functions.functionList === 'function') {
+      let functionListFallback = false;
       try {
         const list = functions.functionList(null, DEFAULT_MAX_FUNCTIONS);
         if (Array.isArray(list)) ingestList(list);
       } catch {
-        return [];
+        functionListFallback = true;
       }
+      if (functionListFallback && byStart.size === 0) return [];
     }
   }
 
@@ -2089,6 +2091,7 @@ export function buildSemanticNames(opts = {}) {
     }
   }
 
+  let functionListFallback = false;
   if (hasRmwInput) {
     // intervals is sorted ascending: check sorted _unclassifiedAddrs first via O(1) two-pointer.
     const uAddrs = byFunction._unclassifiedAddrs;
@@ -2163,7 +2166,7 @@ export function buildSemanticNames(opts = {}) {
           const list = o.functions.functionList(null, maxFunctions);
           if (Array.isArray(list)) scoreFnList(list);
         } catch {
-          return { byFunction, stats: { totalScored: byFunction.size } };
+          functionListFallback = true;
         }
       }
     }
@@ -2177,6 +2180,7 @@ export function buildSemanticNames(opts = {}) {
       mediumCount,
       lowCount,
       elapsedMs: Math.round((nowMs() - started) * 100) / 100,
+      ...(functionListFallback ? { functionListFallback: true } : {}),
     },
   };
 }

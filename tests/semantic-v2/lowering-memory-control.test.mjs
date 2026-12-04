@@ -106,6 +106,48 @@ const tmp = (id, bits) => createTemporaryValue(id, bv(bits));
 }
 
 {
+  const taken = bv(64, 0x7000n);
+  const next = bv(64, 0x7004n);
+  const different = bv(64, 0x7100n);
+  const condition = createFlagValue('listed-arm-condition', 1);
+  const lower = (arms, targetContext = {}) => lowerMachineEffectBundleToSemanticIr(
+    fixture({ controlEffect: { kind:'conditional-branch', condition, ...arms } }),
+    { ...context('listed-conditional-arms'), ...targetContext },
+  );
+  for (const arms of [
+    { targets:[taken, next] },
+    { target:taken, targets:[taken], fallthrough:next },
+    { target:taken, targets:[taken, next], fallthrough:next },
+  ]) {
+    const result = lower(arms);
+    assert.equal(result.completeness, 'complete', 'coherent conditional shapes must remain complete');
+    const branch = result.nodes.find((node) => node.kind === 'conditional-branch');
+    assert.equal(branch?.targets.length, 2);
+    assert.notEqual(branch.targets[0], branch.targets[1], 'distinct arms retain distinct successors');
+  }
+
+  for (const arms of [
+    { targets:[taken, next], fallthrough:different },
+    { target:different, targets:[taken, next] },
+    { target:different, targets:[taken], fallthrough:next },
+  ]) {
+    const result = lower(arms);
+    assert.equal(result.completeness, 'partial');
+    assert.ok(result.nodes.some((node) => node.kind === 'unknown-control-effect'));
+    assert.ok(!result.nodes.some((node) => node.kind === 'conditional-branch'));
+    assert.ok(result.unknowns.some((issue) => issue.reason === 'conditional-branch-conflicting-target-evidence'));
+  }
+
+  const nextAbsolute = { kind:'absolute-address', widthBits:64, value:next.value };
+  const canonical = lower({ targets:[taken, next], fallthrough:nextAbsolute }, { controlTargets:[
+    { target:next, role:'fallthrough', blockId:'same_next' },
+    { target:nextAbsolute, role:'fallthrough', blockId:'same_next' },
+  ] });
+  assert.equal(canonical.completeness, 'complete');
+  assert.equal(canonical.nodes.find((node) => node.kind === 'conditional-branch')?.targets[1], 'same_next');
+}
+
+{
   const target = { kind:'bitvector', widthBits:64, value:'28672' };
   const condition = createFlagValue('same-successor-condition', 1);
   const bundle = fixture({

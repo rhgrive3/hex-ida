@@ -42,6 +42,7 @@ const random = () => {
   if (!globalThis.crypto?.getRandomValues) contractFail('scoped-service-secure-random-required');
   return [...globalThis.crypto.getRandomValues(new Uint32Array(4))].map((n) => n.toString(16).padStart(8, '0')).join('');
 };
+// clock-ok: session TTL eviction timer (never alters analysis results)
 const clock = () => globalThis.performance?.now?.() ?? Date.now();
 
 export class ScopedAnalysisService {

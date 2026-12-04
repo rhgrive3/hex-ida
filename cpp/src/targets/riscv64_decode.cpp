@@ -577,14 +577,17 @@ static uint32_t decode_rv32_word(uint32_t w, uint64_t pc, HexRiscv64Decoded& d) 
       break;
     }
 
-    case 0x0fu: {  // MISC-MEM (FENCE / FENCE.I)
-      if (funct3 == 0u) {
-        d.kind = HEX_RISCV64_KIND_SYSTEM;
+    case 0x0fu: {  // MISC-MEM (FENCE / FENCE.I / PAUSE)
+      d.kind = HEX_RISCV64_KIND_SYSTEM;
+      if (w == 0x0100000fu) {
+        copy_mn(d.mn, "pause");
+        return 4u;
+      }
+      if (funct3 == 0u && rd == 0u && rs1 == 0u && ((w >> 28) & 0xfu) == 0u) {
         copy_mn(d.mn, "fence");
         return 4u;
       }
-      if (funct3 == 1u) {
-        d.kind = HEX_RISCV64_KIND_SYSTEM;
+      if (funct3 == 1u && rd == 0u && rs1 == 0u && imm_i == 0) {
         copy_mn(d.mn, "fence.i");
         return 4u;
       }
@@ -594,12 +597,15 @@ static uint32_t decode_rv32_word(uint32_t w, uint64_t pc, HexRiscv64Decoded& d) 
     case 0x73u: {  // SYSTEM
       d.kind = HEX_RISCV64_KIND_SYSTEM;
       if (funct3 == 0u) {
-        if (w == 0x00000073u) {
-          copy_mn(d.mn, "ecall");
-          return 4u;
-        }
-        if (w == 0x00100073u) {
-          copy_mn(d.mn, "ebreak");
+        if (w == 0x00000073u) { copy_mn(d.mn, "ecall"); return 4u; }
+        if (w == 0x00100073u) { copy_mn(d.mn, "ebreak"); return 4u; }
+        if (w == 0x10200073u) { copy_mn(d.mn, "sret"); return 4u; }
+        if (w == 0x30200073u) { copy_mn(d.mn, "mret"); return 4u; }
+        if (w == 0x10500073u) { copy_mn(d.mn, "wfi"); return 4u; }
+        if (funct7 == 0x09u && rd == 0u) {
+          d.rs1 = rs1;
+          d.rs2 = rs2;
+          copy_mn(d.mn, "sfence.vma");
           return 4u;
         }
         break;
@@ -637,8 +643,7 @@ static uint32_t decode_rv32_word(uint32_t w, uint64_t pc, HexRiscv64Decoded& d) 
 
 extern "C" {
 
-HEX_WASM_EXPORT("hex_riscv64_insn_length")
-uint32_t hex_riscv64_insn_length(const uint8_t* bytes, uint32_t len) {
+static uint32_t raw_insn_length(const uint8_t* bytes, uint32_t len) {
   if (bytes == nullptr || len == 0u) return 0u;
   const uint8_t b0 = bytes[0];
   if ((b0 & 0x3u) != 0x3u) {
@@ -654,6 +659,13 @@ uint32_t hex_riscv64_insn_length(const uint8_t* bytes, uint32_t len) {
   }
   // 48-bit / 64-bit / >64-bit extended lengths are unsupported -> fail-closed 0
   return 0u;
+}
+
+HEX_WASM_EXPORT("hex_riscv64_insn_length")
+uint32_t hex_riscv64_insn_length(const uint8_t* bytes, uint32_t len) {
+  HexRiscv64Decoded d;
+  const uint32_t ilen = hex_riscv64_decode_one(bytes, len, 0u, &d);
+  return (d.valid != 0u) ? ilen : 0u;
 }
 
 HEX_WASM_EXPORT("hex_riscv64_decode_one")
@@ -672,7 +684,7 @@ uint32_t hex_riscv64_decode_one(
   }
   if (bytes == nullptr || len == 0u || out == nullptr) return 0u;
 
-  const uint32_t ilen = hex_riscv64_insn_length(bytes, len);
+  const uint32_t ilen = raw_insn_length(bytes, len);
   if (ilen == 0u || ilen > len) {
     out->valid = 0u;
     out->length = 0u;

@@ -142,7 +142,17 @@ function instructionEndOffset(bundle) {
   const range = bundle?.origin?.byteRanges?.[0];
   const start = rangeInteger(range?.start);
   const end = rangeInteger(range?.end);
-  if (start != null && end != null && end > start) return offset + (end - start);
+  if (start != null && end != null && end > start) {
+    let baseOffset = offset;
+    const meta = bundle?.metadata;
+    if (meta && typeof meta === 'object') {
+      for (const k of ['volatile', 'readonly', 'unaligned', 'constrained', 'tail']) {
+        const mo = meta[k]?.bytecodeOffset;
+        if (safeInteger(mo) && mo < baseOffset) baseOffset = mo;
+      }
+    }
+    return baseOffset + (end - start);
+  }
   return offset + 1;
 }
 
@@ -197,12 +207,25 @@ export function validateCilEffectFunction(decoded, context = {}) {
       continue;
     }
     offsets.set(offset, i);
+    const meta = bundles[i]?.metadata;
+    if (meta && typeof meta === 'object') {
+      let prefixStart = offset;
+      for (const k of ['volatile', 'readonly', 'unaligned', 'constrained', 'tail']) {
+        const mo = meta[k]?.bytecodeOffset;
+        if (safeInteger(mo) && mo < prefixStart) prefixStart = mo;
+      }
+      if (prefixStart < offset && !offsets.has(prefixStart)) offsets.set(prefixStart, i);
+    }
     endOffset = Math.max(endOffset, instructionEndOffset(bundles[i]) ?? (offset + 1));
   }
 
   const maxStack = decoded?.entryState?.maxStack;
   const maxStackKnown = safeInteger(maxStack);
   if (!maxStackKnown) warnings.push({ code:'cil-max-stack-unavailable' });
+
+  if (bundles.length === 0) {
+    errors.push({ code:'cil-empty-method-body' });
+  }
 
   const regions = Array.isArray(decoded?.exceptionRegions) ? decoded.exceptionRegions : [];
   const validBoundary = (offset, allowEnd = false) => safeInteger(offset) && (offsets.has(offset) || (allowEnd && offset === endOffset));
@@ -212,6 +235,8 @@ export function validateCilEffectFunction(decoded, context = {}) {
       || !validBoundary(region?.handlerOffset) || !validBoundary(handlerEnd, true)
       || region.endOffset <= region.startOffset || handlerEnd <= region.handlerOffset) {
       errors.push({ code:'cil-invalid-exception-region-boundary', regionId:region?.id ?? null });
+    } else if (region.startOffset < handlerEnd && region.handlerOffset < region.endOffset) {
+      errors.push({ code:'cil-invalid-exception-region-overlap', regionId:region?.id ?? null });
     }
     if (region?.filterOffset != null
       && (!validBoundary(region.filterOffset) || !safeInteger(region?.handlerOffset) || region.filterOffset >= region.handlerOffset)) {
@@ -254,10 +279,13 @@ export function validateCilEffectFunction(decoded, context = {}) {
     }
   };
 
+  const is32NativeVal = (v) => (v?.stackType === 'object-ref' || v?.stackType === 'native-int') && v?.bits === 32;
   const has32BitNative = (decoded?.bundles || []).some((b) =>
-    (b.consumedValues || []).some((v) => (v?.stackType === 'object-ref' || v?.stackType === 'native-int') && v?.bits === 32)
+    (b.consumedValues || []).some(is32NativeVal)
+    || (b.producedValues || []).some(is32NativeVal)
   );
   const nativePointerBits = decoded?.nativePointerBits
+    ?? decoded?.metadata?.nativePointerBits
     ?? (decoded?.image?.requires32Bit ? 32 : null)
     ?? (context?.requires32Bit ? 32 : null)
     ?? (context?.nativePointerBits ?? (has32BitNative ? 32 : 64));
@@ -266,9 +294,18 @@ export function validateCilEffectFunction(decoded, context = {}) {
   if (bundles.length > 0 && safeInteger(bundles[0]?.bytecodeOffset)) enqueue(bundles[0].bytecodeOffset, [], null);
   for (const region of regions) {
     if (safeInteger(region?.handlerOffset) && offsets.has(region.handlerOffset)) {
-      enqueue(region.handlerOffset, handlerEntryStack(region, handlerBits), null);
+      const entryStack = handlerEntryStack(region, handlerBits);
+      if (maxStackKnown && entryStack.length > maxStack) {
+        errors.push({ code:'cil-max-stack-exceeded', operationId:null, bytecodeOffset:region.handlerOffset,
+          stackHeight:entryStack.length, maxStack });
+      }
+      enqueue(region.handlerOffset, entryStack, null);
     }
     if (safeInteger(region?.filterOffset) && offsets.has(region.filterOffset)) {
+      if (maxStackKnown && 1 > maxStack) {
+        errors.push({ code:'cil-max-stack-exceeded', operationId:null, bytecodeOffset:region.filterOffset,
+          stackHeight:1, maxStack });
+      }
       enqueue(region.filterOffset, [{ bits: handlerBits }], null);
     }
   }

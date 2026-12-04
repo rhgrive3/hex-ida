@@ -1,8 +1,8 @@
 // Phase 12 + Prompt 3: 1-shot WASM bridge for full `ida-frame.js` (`dropStackProtector` & `promoteStackSlots`).
 // INV-005 compliant: ZERO imports from `js/targets/architecture/`.
 
-import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
-import { getEngineMode, recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
+import { getWasmExports as sharedGetWasmExports } from './ida-stages-wasm-bridge.js';
+import { recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
 
 const HEX_FRAME_IN_BLANK   = 1 << 0;
 const HEX_FRAME_IN_REMOVED = 1 << 1;
@@ -41,25 +41,7 @@ const SCRATCH_BUDGET    = 1_300_000;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-function getWasmExports(opts, fnName, tag) {
-  const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
-  if (forced === 'js' || (forced !== 'wasm' && getEngineMode() === 'js')) {
-    recordFallback(`${tag}:wasm_disabled`);
-    return null;
-  }
-  if (!isWasmBulkMemorySupported()) {
-    recordFallback(`${tag}:wasm_unavailable`);
-    return null;
-  }
-  const ex = getHexEngineExports(opts);
-  if (!ex || typeof ex[fnName] !== 'function' || !ex.memory ||
-      typeof ex.hex_engine_scratch_alloc !== 'function' ||
-      typeof ex.hex_engine_scratch_reset !== 'function') {
-    recordFallback(`${tag}:wasm_unavailable`);
-    return null;
-  }
-  return ex;
-}
+const getWasmExports = (opts, fnName, tag) => sharedGetWasmExports(tag, fnName, opts, true);
 
 /**
  * Normalize and pre-encode `opts.dwarfStackVars` into POD records + UTF-8 string pool

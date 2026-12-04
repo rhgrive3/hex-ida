@@ -352,7 +352,7 @@ export function detectRuntimeProfile(options = {}) {
   if (platform === 'MacIntel' && maxTouchPoints > 1) {
     return { ...MOBILE_RUNTIME_PROFILE, reason: 'ipados-touch' };
   }
-  if (isSafariWebKit(ua) && deviceMemory === undefined) {
+  if (isSafariWebKit(ua) && deviceMemory == null) {
     return { ...MOBILE_RUNTIME_PROFILE, reason: 'safari-no-device-memory' };
   }
 

@@ -207,6 +207,7 @@ async function runChat({ app, question, mode, style, scope, context, signal, onA
     mode, style, confidence: null, evidence,
     actions: openTarget == null ? [] : [{ kind: 'open-function', target: openTarget, label: pick('関数を開く', 'Open function') }],
     followups: [],
+    usage: { toolCalls: 0, elapsedMs: 0, candidateCount: 0 },
   };
 
   if (!activeFn) {
@@ -315,6 +316,7 @@ async function runAgent({ app, localContext, question, mode, style, signal, onAc
   // strings or ProgramIndex here; those unrelated global producers were the
   // dominant first-answer cost and could outlive a cancelled Assistant turn.
   emitActivity({ label: pick('候補を探索', 'Searching candidates'), state: 'running' });
+  // clock-ok: telemetry-only elapsed timing
   const started = Date.now();
   const plannerGoal = plannerGoalWithTargetHint(question, context?.untrustedTarget);
   const result = await runDeterministicAgent(plannerGoal, localContext || {}, {

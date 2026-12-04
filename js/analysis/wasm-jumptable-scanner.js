@@ -11,7 +11,7 @@ import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engi
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import {
   readU32LE,
-  isRet,
+  isCallOrRet,
   decodeBrReg,
   decodeRegOffsetLoad,
   decodeArithAddSub,
@@ -20,6 +20,7 @@ import {
   decodeAdrp,
   decodeAdr,
   decodeAddImm,
+  decodeRegUsage,
 } from './arm64-insn-bits.js';
 
 const SCRATCH_CHUNK_MAX = 1280 * 1024;
@@ -161,6 +162,43 @@ function scanChunkWasm(ex, chunkBytes, chunkTextVa, chunkMaxOut) {
   }
 }
 
+function extractAddShift(w) {
+  w = w >>> 0;
+  if (((w & 0x1F200000) >>> 0) === 0x0B000000 && ((w >>> 22) & 3) === 0) {
+    return (w >>> 10) & 0x3F;
+  }
+  if (((w & 0x1FE00000) >>> 0) === 0x0B200000) {
+    return (w >>> 10) & 0x7;
+  }
+  return 0;
+}
+
+function setsNzcvFlags(w) {
+  w = w >>> 0;
+  if (((w & 0x3F800000) >>> 0) === 0x31000000) return true;
+  if (((w & 0x3F000000) >>> 0) === 0x2B000000) return true;
+  if (((w & 0x7F800000) >>> 0) === 0x72000000 || ((w & 0x7F000000) >>> 0) === 0x6A000000) return true;
+  if (((w & 0x3FE0FC00) >>> 0) === 0x3A000000) return true;
+  if (((w & 0x3FE00000) >>> 0) === 0x3A400000) return true;
+  if (((w & 0xFF20FC07) >>> 0) === 0x1E202000) return true;
+  return false;
+}
+
+function indexCopyOrExtendSrc(w, targetReg) {
+  w = w >>> 0;
+  // MOV reg alias: ORR Xd/Wd, XZR/WZR, Xm/Wm (shift=0, imm6=0)
+  if (((w & 0x7FE0FFE0) >>> 0) === 0x2A0003E0 && (w & 31) === targetReg) {
+    const src = (w >>> 16) & 31;
+    return src < 31 ? src : -1;
+  }
+  // UBFM / SBFM (UXTB/UXTH/UXTW/SXTB/SXTH/SXTW/LSL/LSR/ASR imm)
+  if (((w & 0x1F800000) >>> 0) === 0x13000000 && (w & 31) === targetReg) {
+    const src = (w >>> 5) & 31;
+    return src < 31 ? src : -1;
+  }
+  return -1;
+}
+
 function scanChunkJs(chunkBytes, chunkTextVa, chunkMaxOut) {
   const limit = chunkBytes.length & ~3;
   const results = [];
@@ -171,13 +209,22 @@ function scanChunkJs(chunkBytes, chunkTextVa, chunkMaxOut) {
     if (target < 0 || target === 30) continue;
 
     const curReg = target;
+    let curClobbered = false;
     let hasRelAdd = false;
     let addRn = UNKNOWN_REG;
     let addRm = UNKNOWN_REG;
+    let addShift = 0;
+
+    let hasBasePendingAdd = false;
+    let basePendingAddImm = 0;
+    let baseAdrpReg = UNKNOWN_REG;
+    let hasBaseVa = false;
+    let baseVa = 0n;
 
     let hasLoad = false;
     let tableReg = UNKNOWN_REG;
     let indexReg = UNKNOWN_REG;
+    let indexClobbered = false;
     let elemWidth = 0;
 
     let hasPendingAdd = false;
@@ -197,35 +244,98 @@ function scanChunkJs(chunkBytes, chunkTextVa, chunkMaxOut) {
       if (off < deltaBytes) break;
       const insnOff = off - deltaBytes;
       const iw = readU32LE(chunkBytes, insnOff);
-      if (isRet(iw)) break;
+      if (isCallOrRet(iw)) break;
 
-      if (!hasLoad && !hasRelAdd) {
+      // 1. Relative jump-table target add: add Xcur, Xrn, Xrm [, lsl/ext #shift]
+      if (!hasLoad && !hasRelAdd && !curClobbered) {
         const arith = decodeArithAddSub(iw);
         if (arith && !arith.isSub && !arith.isFloat && arith.hasRm && arith.rd === curReg) {
           hasRelAdd = true;
           addRn = arith.rn;
           addRm = arith.rm;
+          addShift = extractAddShift(iw);
           flags |= FLAG_RELATIVE_ADD;
           continue;
         }
       }
 
-      if (!hasLoad) {
+      // 2. Indexed table load: ldr/ldrsw/ldrh/ldrb Rt, [Rn, Rm, ...]
+      if (!hasLoad && !curClobbered) {
         const ro = decodeRegOffsetLoad(iw);
         if (ro) {
-          const rtMatch = (ro.rt === curReg) || (hasRelAdd && (ro.rt === addRn || ro.rt === addRm));
+          const rtMatch = (!hasRelAdd && ro.rt === curReg) ||
+            (hasRelAdd && ((addRn !== UNKNOWN_REG && ro.rt === addRn) ||
+                           (addRm !== UNKNOWN_REG && ro.rt === addRm)));
           if (rtMatch) {
             hasLoad = true;
             tableReg = ro.rn;
             indexReg = ro.rm;
             elemWidth = ro.width;
             tableAdrpReg = tableReg;
+            if (hasRelAdd) {
+              if (ro.rt === addRn) addRn = UNKNOWN_REG;
+              if (ro.rt === addRm) addRm = UNKNOWN_REG;
+            }
             continue;
           }
         }
       }
 
-      if (hasLoad && !hasTableVa) {
+      // 2b. Relative base VA resolution for addRn / addRm (computed jump table without load)
+      if (hasRelAdd && !hasLoad && !hasBaseVa) {
+        const candBaseReg = baseAdrpReg !== UNKNOWN_REG ? baseAdrpReg : UNKNOWN_REG;
+        if (!hasBasePendingAdd) {
+          const addImmB = decodeAddImm(iw);
+          if (addImmB && ((addRn !== UNKNOWN_REG && addImmB.rd === addRn) ||
+                          (addRm !== UNKNOWN_REG && addImmB.rd === addRm))) {
+            hasBasePendingAdd = true;
+            basePendingAddImm = addImmB.imm;
+            baseAdrpReg = addImmB.rn;
+            if (addImmB.rd === addRn) addRn = UNKNOWN_REG;
+            if (addImmB.rd === addRm) addRm = UNKNOWN_REG;
+            continue;
+          }
+        }
+
+        const adrpB = decodeAdrp(iw);
+        if (adrpB) {
+          const matchB = (candBaseReg !== UNKNOWN_REG && adrpB.rd === candBaseReg) ||
+            (!hasBasePendingAdd &&
+              ((addRn !== UNKNOWN_REG && adrpB.rd === addRn) ||
+               (addRm !== UNKNOWN_REG && adrpB.rd === addRm)));
+          if (matchB) {
+            const pc = BigInt.asUintN(64, chunkTextVa + BigInt(insnOff));
+            const addOff = hasBasePendingAdd ? BigInt(basePendingAddImm) : 0n;
+            baseVa = BigInt.asUintN(64, (pc & ~0xFFFn) + adrpB.pageDelta + addOff);
+            hasBaseVa = true;
+            if (adrpB.rd === addRn) addRn = UNKNOWN_REG;
+            if (adrpB.rd === addRm) addRm = UNKNOWN_REG;
+            baseAdrpReg = UNKNOWN_REG;
+            continue;
+          }
+        }
+
+        const adrB = decodeAdr(iw);
+        if (adrB) {
+          const matchB = (candBaseReg !== UNKNOWN_REG && adrB.rd === candBaseReg) ||
+            (!hasBasePendingAdd &&
+              ((addRn !== UNKNOWN_REG && adrB.rd === addRn) ||
+               (addRm !== UNKNOWN_REG && adrB.rd === addRm)));
+          if (matchB) {
+            const pc = BigInt.asUintN(64, chunkTextVa + BigInt(insnOff));
+            const addOff = hasBasePendingAdd ? BigInt(basePendingAddImm) : 0n;
+            baseVa = BigInt.asUintN(64, pc + adrB.delta + addOff);
+            hasBaseVa = true;
+            if (adrB.rd === addRn) addRn = UNKNOWN_REG;
+            if (adrB.rd === addRm) addRm = UNKNOWN_REG;
+            baseAdrpReg = UNKNOWN_REG;
+            continue;
+          }
+        }
+      }
+
+      // 3. Table base VA resolution: (adrp + add_imm) or standalone adrp / adr
+      if (hasLoad && !hasTableVa && tableAdrpReg !== UNKNOWN_REG) {
         if (!hasPendingAdd) {
           const addImm = decodeAddImm(iw);
           if (addImm && addImm.rd === tableReg) {
@@ -257,35 +367,93 @@ function scanChunkJs(chunkBytes, chunkTextVa, chunkMaxOut) {
         }
       }
 
-      if (!hasBounds) {
+      // 4. Bounds check: cmp X/Windex, #imm followed within 1..4 insns by b.hi / b.hs
+      if (!hasBounds && !indexClobbered) {
         const bCond = decodeBHiHs(iw);
         if (bCond) {
+          const expectedIdx =
+            indexReg !== UNKNOWN_REG ? indexReg
+            : (hasRelAdd && hasBaseVa) ? (addRm !== UNKNOWN_REG ? addRm : addRn)
+            : UNKNOWN_REG;
           for (let k = 1; k <= MAX_CMP_LOOKBACK_INSNS; k++) {
             const cmpDelta = k * 4;
             if (insnOff < cmpDelta) break;
             const cmpInsnOff = insnOff - cmpDelta;
             const cw = readU32LE(chunkBytes, cmpInsnOff);
-            if (isRet(cw)) break;
+            if (isCallOrRet(cw)) break;
             const cmp = decodeCmpImm(cw);
-            if (cmp && (!hasLoad || cmp.rn === indexReg)) {
-              const ec = bCond.isHi ? (cmp.imm + 1) : cmp.imm;
-              if (ec >= 2 && ec <= 4097) {
-                hasBounds = true;
-                cmpOff = cmpInsnOff;
-                entryCount = ec;
-                if (!hasLoad && indexReg === UNKNOWN_REG) {
-                  indexReg = cmp.rn;
+            if (cmp) {
+              if (expectedIdx === UNKNOWN_REG || cmp.rn === expectedIdx) {
+                const ec = bCond.isHi ? (cmp.imm + 1) : cmp.imm;
+                if (ec >= 2 && ec <= 4097) {
+                  hasBounds = true;
+                  cmpOff = cmpInsnOff;
+                  entryCount = ec;
+                  if (indexReg === UNKNOWN_REG) {
+                    indexReg = cmp.rn;
+                  }
+                  flags |= FLAG_HAS_BOUNDS;
                 }
-                flags |= FLAG_HAS_BOUNDS;
-                break;
               }
+              break;
             }
+            if (setsNzcvFlags(cw)) break;
+          }
+          continue;
+        }
+      }
+
+      // 5. Clobber tracking for active lookback registers
+      const ru = decodeRegUsage(iw);
+      const gw = ru.gpWrite >>> 0;
+      if (gw !== 0) {
+        if (!hasLoad && !hasRelAdd && curReg < 31 && ((gw >>> curReg) & 1) !== 0) {
+          curClobbered = true;
+          break;
+        }
+        if (hasRelAdd && !hasLoad) {
+          if (addRn < 31 && ((gw >>> addRn) & 1) !== 0) {
+            const srcR = indexCopyOrExtendSrc(iw, addRn);
+            addRn = srcR >= 0 ? srcR : UNKNOWN_REG;
+          }
+          if (addRm < 31 && ((gw >>> addRm) & 1) !== 0) {
+            const srcR = indexCopyOrExtendSrc(iw, addRm);
+            addRm = srcR >= 0 ? srcR : UNKNOWN_REG;
+          }
+          if (baseAdrpReg < 31 && ((gw >>> baseAdrpReg) & 1) !== 0) {
+            baseAdrpReg = UNKNOWN_REG;
+          }
+        }
+        if (hasLoad && !hasTableVa && tableAdrpReg < 31 && ((gw >>> tableAdrpReg) & 1) !== 0) {
+          tableAdrpReg = UNKNOWN_REG;
+        }
+        if (hasLoad && !hasBounds && indexReg < 31 && ((gw >>> indexReg) & 1) !== 0) {
+          const srcR = indexCopyOrExtendSrc(iw, indexReg);
+          if (srcR >= 0) {
+            indexReg = srcR;
+          } else {
+            indexClobbered = true;
           }
         }
       }
     }
 
-    if (!hasLoad && !hasBounds && !hasTableVa) continue;
+    // Fallback for computed jump tables (adr/adrp base + shifted add + br without memory load)
+    if (!hasLoad && hasRelAdd && hasBaseVa) {
+      tableVa = baseVa;
+      hasTableVa = true;
+      flags |= FLAG_HAS_TABLE_VA;
+      if (elemWidth === 0 && addShift > 0 && addShift <= 4) {
+        elemWidth = 1 << addShift;
+      }
+      if (indexReg === UNKNOWN_REG) {
+        if (addRm !== UNKNOWN_REG) indexReg = addRm;
+        else if (addRn !== UNKNOWN_REG) indexReg = addRn;
+      }
+    }
+
+    // 6. Require table/load evidence (never emit false positives when ONLY hasBounds is true)
+    if (!hasLoad && !hasTableVa) continue;
 
     results.push({
       brOff: off,
@@ -410,7 +578,28 @@ export function scanArm64JumpTables(bytes, opts = {}) {
     };
   }
 
-  const baseTextVa = BigInt.asUintN(64, BigInt(textVa ?? 0n));
+  let baseTextVa;
+  try {
+    if (textVa == null) {
+      baseTextVa = 0n;
+    } else if (typeof textVa === 'bigint') {
+      baseTextVa = BigInt.asUintN(64, textVa);
+    } else if (typeof textVa === 'number') {
+      if (!Number.isSafeInteger(textVa)) throw new RangeError('invalid-text-va');
+      baseTextVa = BigInt.asUintN(64, BigInt(textVa));
+    } else if (typeof textVa === 'string' && textVa.trim() !== '') {
+      baseTextVa = BigInt.asUintN(64, BigInt(textVa.trim()));
+    } else {
+      throw new TypeError('invalid-text-va');
+    }
+  } catch {
+    return {
+      tables: [],
+      engine: ex ? 'wasm' : 'js',
+      truncated: false,
+      unsupportedArch: false,
+    };
+  }
   let effectiveChunkSize = SCRATCH_CHUNK_MAX;
   if (chunkSize != null && Number.isFinite(Number(chunkSize))) {
     const requested = Math.floor(Number(chunkSize)) & ~3;

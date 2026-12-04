@@ -16,10 +16,25 @@ export function getWasmCallCount(moduleName) {
 export function getWasmCallCounts() {
   return { ...counts };
 }
-export function recordFallback(reasonCode) {
+function isWasmRuntimeError(err) {
+  return typeof WebAssembly === 'object' && WebAssembly !== null
+    && typeof WebAssembly.RuntimeError === 'function'
+    && err instanceof WebAssembly.RuntimeError;
+}
+export function recordFallback(reasonCode, errOrOpts = undefined) {
   const key = String(reasonCode || 'UNKNOWN');
   fallbacks[key] = (fallbacks[key] || 0) + 1;
-  if (WASM_TRAP_REASON_RE.test(key)) {
+  let shouldNotifyTrap;
+  if (errOrOpts !== undefined && errOrOpts !== null) {
+    if (typeof errOrOpts === 'object' && 'isWasmTrap' in errOrOpts) {
+      shouldNotifyTrap = Boolean(errOrOpts.isWasmTrap);
+    } else {
+      shouldNotifyTrap = isWasmRuntimeError(errOrOpts);
+    }
+  } else {
+    shouldNotifyTrap = WASM_TRAP_REASON_RE.test(key);
+  }
+  if (shouldNotifyTrap) {
     for (const fn of trapObservers) {
       try { fn(key); } catch { /* ignore observer errors */ }
     }

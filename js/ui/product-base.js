@@ -20,7 +20,7 @@ import {
 } from '../tools.js';
 import { findGlobals, importList } from '../linkage.js';
 import { inlinePatchAddress } from './inline-patch-entry.js';
-import { findCxxClasses } from '../rtti.js';
+import { findCxxClasses, demangleSwiftObjcBridgeName } from '../rtti.js';
 import { compileGoal } from '../goalc.js';
 import { decompile, decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
@@ -506,6 +506,145 @@ export function editBookmarkNote(app, addr, name) {
   sheet.body.append(field);
   input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') save(); });
   setTimeout(() => input.focus(), 50);
+}
+
+function resolveVarKeyFromNotes(app, funcAddr, displayName) {
+  if (funcAddr == null || !displayName) return displayName;
+  const varsMap = app?.notes?.vars;
+  if (!(varsMap instanceof Map)) return displayName;
+  let funcDec = '';
+  try { funcDec = BigInt(funcAddr).toString(); } catch { return displayName; }
+  const prefix = `${funcDec}:`;
+  for (const [k, v] of varsMap.entries()) {
+    if (typeof k === 'string' && k.startsWith(prefix) && v === displayName) {
+      return k.slice(prefix.length);
+    }
+  }
+  return displayName;
+}
+
+export function resolvePseudocodeTokenTarget(app, funcAddr, explicitEl = null) {
+  if (typeof document === 'undefined') return null;
+  const tokEl = explicitEl?.closest?.('[data-tok]')
+    || document.activeElement?.closest?.('[data-tok]')
+    || document.querySelector('.ui-pseudocode .tok-hit-current[data-tok], .ui-pseudocode .tok-hit[data-tok]');
+  if (!tokEl) return null;
+  const tokName = tokEl.getAttribute('data-tok') || tokEl.textContent?.trim() || '';
+  if (!tokName || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(tokName)) return null;
+  if (tokEl.classList.contains('tok-fn-link')) {
+    const calleeAddr = symbolAddress(app, tokName);
+    if (calleeAddr != null) return { kind: 'function', va: calleeAddr, name: tokName };
+  }
+  if (tokEl.closest?.('.ui-pseudocode-line.is-sig') && tokEl.classList.contains('tok-fn')) {
+    return funcAddr != null ? { kind: 'function', va: funcAddr, name: tokName } : null;
+  }
+  if (tokEl.classList.contains('tok-fn')) {
+    const symAddr = symbolAddress(app, tokName);
+    return symAddr != null ? { kind: 'function', va: symAddr, name: tokName } : null;
+  }
+  if (tokEl.classList.contains('tok-id') || tokEl.classList.contains('tok-internal')) {
+    if (funcAddr == null) return null;
+    const fnName = functionName(app, funcAddr);
+    if (fnName && tokName === fnName) {
+      return { kind: 'function', va: funcAddr, name: tokName };
+    }
+    const varKey = resolveVarKeyFromNotes(app, funcAddr, tokName);
+    const isParam = Boolean(tokEl.closest?.('.ui-pseudocode-line.is-sig'));
+    let notesKey = `${varKey}`;
+    try { notesKey = `${BigInt(funcAddr).toString()}:${varKey}`; } catch { notesKey = `${funcAddr}:${varKey}`; }
+    return {
+      kind: isParam ? 'param' : 'local',
+      va: funcAddr,
+      varKey,
+      displayName: tokName,
+      notesKey,
+      gen: app?.backend?.gen ?? null,
+      sliceIndex: app?.store?.get?.('sliceIndex') ?? null,
+    };
+  }
+  return null;
+}
+
+export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = null, sliceIndex = null } = {}) {
+  if (!app || funcAddr == null || !varKey) return null;
+  let funcBig;
+  try { funcBig = BigInt(funcAddr); } catch { return null; }
+  const initialCustom = app.notes?.varName?.(funcBig, varKey) || '';
+  const sheet = new Sheet(text('変数の名前を変更', 'Rename Variable'));
+  sheet.body.append(el('div', 'hint',
+    `0x${funcBig.toString(16)} · ${varKey}` + (displayName && displayName !== varKey ? ` (${displayName})` : '') + '\n' +
+    text('疑似C上のローカル変数・引数に分かりやすい名前を付けます。Undo/Redo に対応しています。',
+      'Assign a custom name to this local variable or parameter. Supports Undo/Redo.')));
+  const fieldWrap = el('div', 'field');
+  const nameIn = el('input');
+  nameIn.type = 'text';
+  nameIn.value = initialCustom;
+  nameIn.placeholder = varKey;
+  const apply = () => {
+    if (gen != null && app.backend?.gen != null && app.backend.gen !== gen) {
+      toast(text('解析世代が変わったため変更を中断しました。', 'Analysis generation changed; rename cancelled.'));
+      sheet.close();
+      return;
+    }
+    const nextName = nameIn.value.trim();
+    const ok = app.notes?.setVarName?.(funcBig, varKey, nextName);
+    if (ok === false) {
+      toast(text('変数名の保存に失敗しました。', 'Failed to save variable name.'));
+      return;
+    }
+    app._pseudocodeCache?.delete?.('0x' + funcBig.toString(16));
+    if (nextName !== initialCustom) {
+      app.recordUndo?.({
+        type: 'var',
+        addr: funcBig,
+        varKey,
+        before: initialCustom,
+        after: nextName,
+        gen,
+        sliceIndex,
+      });
+    }
+    app.updateChrome?.();
+    sheet.close();
+    toast(nextName
+      ? text(`変数を「${nextName}」に変更しました。`, `Renamed variable to "${nextName}".`)
+      : text(`変数名を「${varKey}」に戻しました。`, `Restored variable name "${varKey}".`));
+  };
+  fieldWrap.append(nameIn, button(text('決定', 'Save'), 'chip', apply));
+  sheet.body.append(fieldWrap);
+  if (initialCustom) {
+    sheet.body.append(button(text('元の変数名に戻す', 'Restore original name'), 'tb-btn danger', () => {
+      nameIn.value = '';
+      apply();
+    }));
+  }
+  nameIn.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') apply();
+  });
+  setTimeout(() => { nameIn.focus(); nameIn.select?.(); }, 50); // clock-ok: defers input focus after the rename sheet opens (UI only)
+  return sheet;
+}
+
+function shouldUseTypeUndo(app) {
+  const canTypeUndo = Boolean(app?.v6?.typeTx?.canUndo?.() && typeof app.v6?.undoTypeEdit === 'function');
+  if (!canTypeUndo) return false;
+  const appUndoTop = app?._undoStack?.[app._undoStack.length - 1];
+  if (!appUndoTop) return true;
+  const typeUndoTop = app?.v6?.typeTx?.undoStack?.[app.v6.typeTx.undoStack.length - 1];
+  return (typeUndoTop?._seq ?? 0) >= (appUndoTop?._seq ?? 0);
+}
+
+function shouldUseTypeRedo(app) {
+  const canTypeRedo = Boolean(app?.v6?.typeTx?.canRedo?.() && typeof app.v6?.redoTypeEdit === 'function');
+  if (!canTypeRedo) return false;
+  const appRedoTop = app?._redoStack?.[app._redoStack.length - 1];
+  if (!appRedoTop) return true;
+  const typeRedoTop = app?.v6?.typeTx?.redoStack?.[app.v6.typeTx.redoStack.length - 1];
+  if (typeRedoTop?._seq != null && appRedoTop?._seq != null) {
+    return typeRedoTop._seq <= appRedoTop._seq;
+  }
+  return false;
 }
 
 export function makeStarButton(app, addr, name, { cls = 'ui-icon-action ui-star-btn', stopPropagation = false, onToggled = null } = {}) {
@@ -1034,7 +1173,10 @@ function recentQueriesKey(app) {
 }
 
 function recentQueries(app) {
-  try { return JSON.parse(sessionStorage.getItem(recentQueriesKey(app)) || '[]'); } catch { return []; }
+  try {
+    const parsed = JSON.parse(sessionStorage.getItem(recentQueriesKey(app)) || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch { return []; }
 }
 
 function rememberQuery(query, app) {
@@ -1415,6 +1557,13 @@ async function matchingFunctionItems(app, query, options = {}) {
             configurable: true,
           });
         }
+        if (Number.isSafeInteger(fast.excludedCount)) {
+          Object.defineProperty(rows, 'hiddenCount', {
+            value: fast.excludedCount,
+            enumerable: false,
+            configurable: true,
+          });
+        }
         return rows;
       }
     } catch (err) {
@@ -1435,9 +1584,39 @@ function sectionItems(app, query) {
   }));
 }
 
-async function stringItems(app, query, options) {
-  const rows = await app.ensureStrings();
-  return explorerIndex.queryStrings(rows || [], query, options);
+async function stringItems(app, query, options = {}) {
+  const signal = options?.signal;
+  const onProgress = typeof options?.onProgress === 'function' ? options.onProgress : null;
+  let rows = await app.ensureStrings(onProgress);
+  if (signal?.aborted) {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
+  const q = String(query || '').trim();
+  let result = await explorerIndex.queryStrings(rows || [], query, options);
+  if (q && rows && rows.complete === false && typeof app.continueStrings === 'function') {
+    const offset = Number.isSafeInteger(options?.offset) ? options.offset : 0;
+    const limit = Number.isSafeInteger(options?.limit) ? options.limit : 200;
+    while (rows && rows.complete === false && !signal?.aborted) {
+      const hasEnough = result.length >= limit && result.queryPage?.next != null;
+      if (hasEnough) break;
+      const prevLen = rows.length;
+      const prevBytes = rows.scannedBytes ?? 0;
+      const prevRegions = rows.scannedRegions ?? 0;
+      const nextRows = await app.continueStrings(onProgress);
+      if (signal?.aborted) {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (!nextRows) break;
+      rows = nextRows;
+      result = await explorerIndex.queryStrings(rows, query, options);
+      if (rows.length === prevLen && (rows.scannedBytes ?? 0) === prevBytes && (rows.scannedRegions ?? 0) === prevRegions) break;
+    }
+  }
+  return result;
 }
 let cachedClassesRef = null;
 let cachedClassEntities = null;
@@ -1489,6 +1668,17 @@ function getClassEntities(app) {
   const items = [];
   const seen = new Set();
 
+  const swiftNameSet = new Set();
+  const swiftBridgeByName = new Map();
+  if (Array.isArray(swiftTypes)) {
+    for (const t of swiftTypes) {
+      const qn = t?.qualifiedName || t?.fullName || (t?.moduleName && t?.name ? `${t.moduleName}.${t.name}` : null);
+      if (qn) swiftNameSet.add(qn);
+      if (t?.name) swiftNameSet.add(t.name);
+      if (t?.typeName) swiftNameSet.add(t.typeName);
+    }
+  }
+
   if (classes) {
     const entries = (classes instanceof Map)
       ? classes.entries()
@@ -1496,19 +1686,31 @@ function getClassEntities(app) {
         ? classes.map((c) => [c.name, c])
         : Object.entries(classes);
     for (const [name, info] of entries) {
-      if (!name || seen.has('objc:' + name)) continue;
-      seen.add('objc:' + name);
+      if (!name) continue;
+      const strName = String(name);
+      const swiftBridge = demangleSwiftObjcBridgeName(strName);
+      if (swiftBridge && (swiftNameSet.has(swiftBridge) || swiftNameSet.has(swiftBridge.split('.').at(-1)))) {
+        swiftBridgeByName.set(swiftBridge, { rawName: strName, info });
+        swiftBridgeByName.set(swiftBridge.split('.').at(-1), { rawName: strName, info });
+        continue;
+      }
+      const keyPrefix = swiftBridge ? 'swift:' : 'objc:';
+      if (seen.has(keyPrefix + strName)) continue;
+      seen.add(keyPrefix + strName);
       const methods = (info?.methods?.length || info?.methodList?.length || 0);
       const ivars = (info?.ivars?.length || 0);
       const superName = info?.superName || info?.superclass || '';
-      const metaParts = [text('Objective-C クラス', 'Objective-C Class')];
+      const metaParts = [swiftBridge
+        ? text('Swift クラス (ObjCブリッジ)', 'Swift Class (ObjC Bridge)')
+        : text('Objective-C クラス', 'Objective-C Class')];
+      if (swiftBridge && swiftBridge !== strName) metaParts.push(swiftBridge);
       if (methods) metaParts.push(text(`${methods} メソッド`, `${methods} methods`));
       if (ivars) metaParts.push(text(`${ivars} フィールド`, `${ivars} fields`));
       if (superName) metaParts.push(text(`${superName} を継承`, `extends ${superName}`));
       items.push({
-        name: String(name),
-        normalizedName: String(name).toLowerCase(),
-        kind: 'objc',
+        name: strName,
+        normalizedName: (swiftBridge ? `${strName} ${swiftBridge}` : strName).toLowerCase(),
+        kind: swiftBridge ? 'swift' : 'objc',
         methods,
         ivars,
         superName,
@@ -1520,19 +1722,28 @@ function getClassEntities(app) {
 
   if (Array.isArray(swiftTypes)) {
     for (const t of swiftTypes) {
-      const name = t?.name || t?.typeName;
+      const name = t?.qualifiedName || t?.fullName || (t?.moduleName && t?.name ? `${t.moduleName}.${t.name}` : (t?.name || t?.typeName));
       if (!name || seen.has('swift:' + name)) continue;
       seen.add('swift:' + name);
-      const kindLabel = t.kind === 'struct' ? text('Swift 構造体', 'Swift Struct') : t.kind === 'enum' ? text('Swift 列挙型', 'Swift Enum') : text('Swift クラス', 'Swift Class');
-      const fields = t.fields?.length || 0;
+      const bridge = swiftBridgeByName.get(name) || (t?.name ? swiftBridgeByName.get(t.name) : null);
+      const kindLabel = t.kind === 'struct'
+        ? text('Swift 構造体', 'Swift Struct')
+        : t.kind === 'enum'
+          ? text('Swift 列挙型', 'Swift Enum')
+          : (bridge ? text('Swift クラス (ObjCブリッジ)', 'Swift Class (ObjC Bridge)') : text('Swift クラス', 'Swift Class'));
+      const fields = t.fields?.length || bridge?.info?.ivars?.length || 0;
+      const methods = t.vtable?.length || t.methods?.length || bridge?.info?.methods?.length || 0;
       const metaParts = [kindLabel];
+      if (methods) metaParts.push(text(`${methods} メソッド`, `${methods} methods`));
       if (fields) metaParts.push(text(`${fields} フィールド`, `${fields} fields`));
       items.push({
         name: String(name),
         normalizedName: String(name).toLowerCase(),
         kind: 'swift',
+        methods,
+        ivars: fields,
         meta: metaParts.join(' · '),
-        addr: t?.addr ?? t?.address ?? null,
+        addr: t?.address ?? t?.addr ?? bridge?.info?.addr ?? null,
       });
     }
   }
@@ -1544,12 +1755,13 @@ function getClassEntities(app) {
       seen.add('cxx:' + name);
       const metaParts = [text('C++ クラス (RTTI/vtable)', 'C++ Class (RTTI/vtable)')];
       if (c.vtable != null) metaParts.push('vtable ' + addressText(c.vtable));
+      else if (c.typeinfo != null) metaParts.push('typeinfo ' + addressText(c.typeinfo));
       items.push({
         name: String(name),
         normalizedName: String(name).toLowerCase(),
         kind: 'cxx',
         meta: metaParts.join(' · '),
-        addr: c.vtable ?? c.typeinfo ?? null,
+        addr: c.vtable ?? c.typeinfo ?? c.typeName ?? null,
       });
     }
   }
@@ -2155,17 +2367,37 @@ function renderExplorer(app, router, route, routeContext = {}) {
         ? rawCodes.filter((c) => !String(c).includes('function-discovery-incomplete') && c !== 'functions-partial')
         : rawCodes;
       if (codes.length > 0) {
-        const canContinue = codes.some((c) => String(c).includes('function-discovery-incomplete'))
-          && (typeof app.discoverMoreFunctions === 'function' || typeof app.resumeDiscovery === 'function' || typeof app.ensureFunctions === 'function' || scope === 'functions');
-        content.append(statusNotice(codes, {
-          actionLabel: text('続きを調べる', 'Continue scanning'),
-          onAction: canContinue ? () => {
-            if (typeof app.discoverMoreFunctions === 'function') Promise.resolve(app.discoverMoreFunctions()).finally(() => void update());
-            else if (typeof app.resumeDiscovery === 'function') Promise.resolve(app.resumeDiscovery()).finally(() => void update());
-            else if (typeof app.ensureFunctions === 'function') Promise.resolve(app.ensureFunctions()).finally(() => void update());
-            else void update();
-          } : null,
-        }));
+        if (scope === 'strings') {
+          const scannedRegs = Number(items?.scannedRegions ?? 0);
+          const totalRegs = Number(items?.totalRegions ?? 0);
+          const hasUnscanned = (Array.isArray(items?.unscannedRegions) && items.unscannedRegions.length > 0)
+            || (totalRegs > 0 && scannedRegs < totalRegs);
+          const canContinueStrings = hasUnscanned && typeof app.continueStrings === 'function';
+          const lead = totalRegs > 0
+            ? (hasUnscanned
+              ? text(`一部の結果です（${scannedRegs}/${totalRegs} 領域を検索済み）。`, `Partial result (${scannedRegs}/${totalRegs} regions scanned).`)
+              : text(`全領域を検索済み（${scannedRegs}/${totalRegs} 領域）。表示件数の上限により一部のみ表示しています。`, `Scanned all ${scannedRegs}/${totalRegs} regions; results capped by display limit.`))
+            : '';
+          content.append(statusNotice(codes, {
+            lead,
+            actionLabel: text('続きを調べる', 'Continue scanning'),
+            onAction: canContinueStrings ? () => {
+              Promise.resolve(app.continueStrings()).finally(() => void update());
+            } : null,
+          }));
+        } else {
+          const canContinue = codes.some((c) => String(c).includes('function-discovery-incomplete'))
+            && (typeof app.discoverMoreFunctions === 'function' || typeof app.resumeDiscovery === 'function' || typeof app.ensureFunctions === 'function' || scope === 'functions');
+          content.append(statusNotice(codes, {
+            actionLabel: text('続きを調べる', 'Continue scanning'),
+            onAction: canContinue ? () => {
+              if (typeof app.discoverMoreFunctions === 'function') Promise.resolve(app.discoverMoreFunctions()).finally(() => void update());
+              else if (typeof app.resumeDiscovery === 'function') Promise.resolve(app.resumeDiscovery()).finally(() => void update());
+              else if (typeof app.ensureFunctions === 'function') Promise.resolve(app.ensureFunctions()).finally(() => void update());
+              else void update();
+            } : null,
+          }));
+        }
       }
     }
     if (!items || !Number(items.length)) {
@@ -2322,7 +2554,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           return listRow({
             title: prettyName(item.name) || item.name,
             subtitle: buildFnSubtitle(itemAddr),
-            meta: item.size != null ? String(item.size) + ' B' : '',
+            meta: item.size != null ? String(item.size) + ' B' : (sortMode === 'size' ? text('サイズ未確定', 'Size unknown') : ''),
             badge: makeEditedBadge(itemAddr.toString()),
             action,
             onClick: () => openAddressTarget(app, router, itemAddr),
@@ -2340,23 +2572,22 @@ function renderExplorer(app, router, route, routeContext = {}) {
         const excludeSet = hideLibrary && library?.folded?.size ? library.folded : null;
         const items = await matchingFunctionItems(app, q, { signal, offset: queryOffset, limit: pageSize, sort: sortMode, excludeSet });
         if (!current()) return;
-        let hiddenCount = 0;
-        if (excludeSet && typeof explorerIndex.queryFunctionsFast === 'function' && app.symbols?.funcs) {
-          try {
-            const shownTotal = Number(items?.queryPage?.total);
-            const all = await explorerIndex.queryFunctionsFast(app, q, { signal, offset: 0, limit: 0, sort: 'address' });
-            if (Number.isSafeInteger(shownTotal) && Number.isSafeInteger(all?.total)) hiddenCount = Math.max(0, all.total - shownTotal);
-          } catch (err) { if (err?.name === 'AbortError') throw err; }
-          if (!current()) return;
-        }
+        let hiddenCount = Number(items?.hiddenCount || 0);
         const libraryLabel = (addrBig) => {
           const info = library?.byAddr?.get(addrBig.toString());
           if (!isFoldable(info)) return '';
           return `${text('ライブラリ', 'Library')}: ${info.vendor}`;
         };
-        if (!items?.length && app.store?.get?.('symbolsReady') === false && Boolean(app.analysisBaseSymbolsReady)) {
+        const discoveryInProgress = app.store?.get?.('symbolsReady') === false
+          || app.store?.get?.('fileLoading') === true
+          || Boolean(app.functionsBusy);
+        if (!items?.length && discoveryInProgress) {
           virtual?.dispose(); virtual = null;
           content.replaceChildren(loadingState(text('関数一覧をバックグラウンドで復元しています…', 'Recovering functions in the background…')));
+          const pending = app.analysisBaseSymbolsReady || app.functionsBusy;
+          if (pending && typeof pending.then === 'function') {
+            Promise.resolve(pending).then(() => { if (!disposed && !routeSignal.aborted && scope === 'functions') void update(); }, () => {});
+          }
           return;
         }
         showRows(items, (item) => {
@@ -2367,7 +2598,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           return listRow({
             title: prettyName(item.name) || item.name,
             subtitle: [buildFnSubtitle(itemAddr), libraryLabel(itemAddr)].filter(Boolean).join(' · '),
-            meta: item.size != null ? String(item.size) + ' B' : '',
+            meta: item.size != null ? String(item.size) + ' B' : (sortMode === 'size' ? text('サイズ未確定', 'Size unknown') : ''),
             badge: makeEditedBadge(itemAddr.toString()),
             action,
             onClick: () => openAddressTarget(app, router, itemAddr),
@@ -2427,22 +2658,41 @@ function renderExplorer(app, router, route, routeContext = {}) {
     }
     if (scope === 'strings') {
       virtual?.dispose(); virtual = null;
-      content.replaceChildren(loadingState(text('文字列を集めています…', 'Collecting strings…')));
+      const loadingEl = loadingState(text('文字列を集めています…', 'Collecting strings…'));
+      content.replaceChildren(loadingEl);
       try {
-        const items = await stringItems(app, q, { signal, offset:queryOffset, limit:pageSize });
+        const items = await stringItems(app, q, {
+          signal,
+          offset: queryOffset,
+          limit: pageSize,
+          onProgress: (p) => {
+            if (!current() || !p?.totalRegions) return;
+            const msgEl = loadingEl.querySelector?.('.ui-state-text');
+            if (msgEl) msgEl.textContent = text(`文字列を走査しています… (${p.regionIndex + 1}/${p.totalRegions} 領域)`, `Scanning strings… (${p.regionIndex + 1}/${p.totalRegions} regions)`);
+          },
+        });
         if (!current()) return;
+        const scannedRegs = Number(items?.scannedRegions ?? 0);
+        const totalRegs = Number(items?.totalRegions ?? 0);
+        const hasUnscanned = items?.complete === false && ((Array.isArray(items?.unscannedRegions) && items.unscannedRegions.length > 0) || (totalRegs > 0 && scannedRegs < totalRegs));
+        const emptyMsg = hasUnscanned
+          ? text(`未走査の領域があります（${scannedRegs}/${totalRegs} 領域を検索済み）。「続きを調べる」で残りを走査できます。`, `Unscanned regions remain (${scannedRegs}/${totalRegs} scanned). Use Continue scanning to search remaining regions.`)
+          : (items?.complete === false
+            ? text('走査上限に達したため一部の文字列のみ検索しました。', 'Scan limit reached; only partial strings were searched.')
+            : text('文字列が見つかりません（全領域を走査済み）。', 'No strings were found (all regions scanned).'));
         showRows(items, (item) => listRow({
           title: item.text,
           subtitle: addressText(item.addr),
           action: makeAddrRowAction(item.addr, bookmarkLabel(app, item.addr)),
           onClick: () => { void openDataOrXrefTarget(app, router, item.addr, { region: item.region, label: item.text }); },
-        }), text('文字列が見つかりません。', 'No strings were found.'));
+        }), emptyMsg);
       } catch (err) {
         if (err?.name !== 'AbortError' && current()) { virtual?.dispose(); virtual = null; content.replaceChildren(errorState(text('文字列を表示できません', 'Could not show strings'), String(err && err.message || err))); }
       }
       return;
     }
     if (scope === 'classes') {
+      try { app._syncAutoReportWasmAnalysis?.(); } catch { recordFallback('product-base:catch_L2454'); }
       syncClassTreeAction?.();
       const items = classItems(app, q);
       showRows(items, (item) => listRow({
@@ -2452,7 +2702,6 @@ function renderExplorer(app, router, route, routeContext = {}) {
       }), text('クラス情報がありません。', 'No class information is available.'));
       // The namespace / class folder tree used to be reachable only from a chip
       // inside the search sheet. It belongs with the classes it organises.
-      try { app._syncAutoReportWasmAnalysis?.(); } catch { recordFallback('product-base:catch_L2454'); }
       const virtualTree = app.v6Workbench?.getVirtualTree?.();
       if ((!virtualTree || typeof virtualTree.getChildren !== 'function') && current() && app.store?.get?.('fileInfo') && typeof app.openOverview === 'function') {
         // The tree is built by the whole-app analysis. Say so, and offer it.
@@ -2513,7 +2762,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const isSymbolReactiveScope = scope === 'functions' || scope === 'classes' || scope === 'data' || scope === 'external';
   const unsubStore = isSymbolReactiveScope ? (app.store?.subscribe?.((_state, patch) => {
     if (disposed || !patch) return;
-    if ('symbolsGen' in patch || 'symbolsReady' in patch) {
+    if ('symbolsGen' in patch || 'symbolsReady' in patch || 'fileLoading' in patch) {
       if (scope === 'functions') syncFilterChips();
       void update();
       return;
@@ -2887,6 +3136,26 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     return addr;
   };
   s.root._selectedCodeAddress = selectedPseudocodeAddress;
+  const onPseudocodeContextMenu = (event) => {
+    const pseudoEl = event.target?.closest?.('.ui-pseudocode');
+    if (!pseudoEl || !content.contains(pseudoEl)) return;
+    if (event.target?.closest?.('.tok-addr-link')) return;
+    const tokTarget = resolvePseudocodeTokenTarget(app, addr, event.target);
+    if (!tokTarget) return;
+    event.preventDefault();
+    if (tokTarget.kind === 'local' || tokTarget.kind === 'param') {
+      menu([
+        { label: text('変数の名前を変更 (N)', 'Rename variable (N)'), action: () => showVarRename(app, tokTarget.va, tokTarget.varKey, tokTarget) },
+        { label: text('変数の型を編集 (Y)', 'Edit variable type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: tokTarget.kind, varKey: tokTarget.varKey, name: tokTarget.displayName, notesKey: tokTarget.notesKey }) },
+      ], event.clientX, event.clientY);
+    } else if (tokTarget.kind === 'function') {
+      menu([
+        { label: text('関数の名前を変更 (N)', 'Rename function (N)'), action: () => showRename(app, tokTarget.va) },
+        { label: text('関数の型を編集 (Y)', 'Edit function type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: 'function', name: tokTarget.name }) },
+      ], event.clientX, event.clientY);
+    }
+  };
+  content.addEventListener('contextmenu', onPseudocodeContextMenu);
 
   const createPseudocodeFindBar = (codeEl, { lookupAddress = null } = {}) => {
     const bar = h('div', 'ui-pseudocode-find');
@@ -3651,6 +3920,14 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     }, 500);
 
     try {
+      const currentArch = String(app.store?.get?.('architecture') || app.store?.get?.('capability')?.architecture || '').toLowerCase();
+      if (currentArch && currentArch !== 'arm64' && currentArch !== 'aarch64') {
+        content.replaceChildren(emptyState(
+          text('このアーキテクチャの疑似Cは未対応です', 'Pseudocode is unavailable for this architecture'),
+          text('疑似Cへの変換は、いまは ARM64 だけに対応しています。ほかの CPU の命令を ARM64 として読み違えないよう、表示を止めています。', 'The Semantic Decompiler currently targets ARM64; Hex will not reinterpret another CPU as ARM64.'),
+        ));
+        return;
+      }
       if (app.store?.get?.('symbolsReady') === false && app.analysisBaseSymbolsReady) {
         if (localSignal.aborted) return;
         const waitingLabel = text('シンボル復元を待機しています…', 'Waiting for symbol recovery…');
@@ -3849,7 +4126,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       pendingFallbackSignal = localSignal;
       renderPseudocode(res);
     } catch (err) {
-      if (cancelledByUser || localSignal.aborted || routeSignal.aborted) return;
+      if (cancelledByUser || localSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
       if (reasonText(err?.message)) {
         renderUnavailablePseudocode(err.message);
         return;
@@ -4056,7 +4333,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           return;
         }
       } catch (err) {
-        if (tabSignal.aborted || routeSignal.aborted) return;
+        if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
         throw err;
       }
     }
@@ -4071,6 +4348,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     renderFlow(res);
   };
 
+  let callDepth = 2;
+  let callersLimit = 50;
+  let calleesLimit = 50;
   const renderCalls = async () => {
     const tabSignal = tabRenderScope.spawn('render-calls');
     content.replaceChildren(loadingState(text('呼び出し関係を集めています…', 'Mapping calls…')));
@@ -4085,12 +4365,28 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         return;
       }
       const graph = callGraph(app.program, app.symbols, addr, {
-        depth: 2, limit: 8, label: (a) => functionName(app, a),
+        depth: callDepth, limit: 8, label: (a) => functionName(app, a),
         onNode: (a) => openAddressTarget(app, router, a),
       });
       const shell = h('div', 'ui-graph-shell');
       const callsActions = h('div', 'ui-actions');
-      callsActions.append(uiButton(text('すべての参照元 (Xrefs)', 'All cross-references (Xrefs)'), {
+      const depthGroup = h('div', 'ui-segmented');
+      depthGroup.setAttribute('role', 'group');
+      depthGroup.setAttribute('aria-label', text('呼び出しグラフの深さ', 'Call graph depth'));
+      for (const d of [1, 2, 3]) {
+        const dBtn = uiButton(text(`深さ ${d}`, `${d} hop${d > 1 ? 's' : ''}`), {
+          cls: 'ui-seg' + (callDepth === d ? ' is-active' : ''),
+          pressed: callDepth === d,
+          onClick: () => {
+            if (callDepth === d) return;
+            callDepth = d;
+            void renderCalls();
+          },
+        });
+        dBtn.dataset.depth = String(d);
+        depthGroup.append(dBtn);
+      }
+      callsActions.append(depthGroup, uiButton(text('すべての参照元 (Xrefs)', 'All cross-references (Xrefs)'), {
         cls: 'ui-secondary-action',
         onClick: () => requireFile(app, () => showXrefs(app, addr)),
       }));
@@ -4130,15 +4426,22 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       shell.append(origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, {})), graphLegend('call'));
 
       const listsGrid = h('div', 'ui-card-grid');
-      const callers = typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, 50) || []) : [];
+      const rawCallers = typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, callersLimit + 1) || []) : [];
+      const callersTruncated = rawCallers.length > callersLimit;
+      const callers = callersTruncated ? rawCallers.slice(0, callersLimit) : rawCallers;
       const fnInfo = app.symbols?.functionAt?.(addr) || null;
-      const callees = typeof app.program.calleesOf === 'function'
-        ? (app.program.calleesOf(fnInfo?.start ?? addr, fnInfo?.end ?? null, 50) || [])
+      const rawCallees = typeof app.program.calleesOf === 'function'
+        ? (app.program.calleesOf(fnInfo?.start ?? addr, fnInfo?.end ?? null, calleesLimit + 1) || [])
         : [];
-      const callersCard = card(text(`呼び出し元 (${callers.length})`, `Callers (${callers.length})`));
+      const calleesTruncated = rawCallees.length > calleesLimit;
+      const callees = calleesTruncated ? rawCallees.slice(0, calleesLimit) : rawCallees;
+      const callersCard = card(text(`呼び出し元 (${callers.length}${callersTruncated ? '+' : ''})`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
       if (!callers.length) {
         callersCard.body.append(h('p', 'ui-sub', text('呼び出し元は見つかりませんでした。', 'No callers found.')));
       } else {
+        if (callersTruncated) {
+          callersCard.body.append(h('p', 'ui-hint', text(`先頭 ${callersLimit} 件を表示しています（さらに呼び出し元があります）。`, `Showing first ${callersLimit} callers; more exist.`)));
+        }
         const list = h('div', 'ui-list');
         for (const item of callers) {
           const target = safeBigInt(item.addr) ?? safeBigInt(item.site);
@@ -4151,11 +4454,20 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           }));
         }
         callersCard.body.append(list);
+        if (callersTruncated) {
+          callersCard.body.append(uiButton(text('さらに読み込む (+50)', 'Load more (+50)'), {
+            cls: 'ui-secondary-action',
+            onClick: () => { callersLimit += 50; void renderCalls(); },
+          }));
+        }
       }
-      const calleesCard = card(text(`呼び出し先 (${callees.length})`, `Callees (${callees.length})`));
+      const calleesCard = card(text(`呼び出し先 (${callees.length}${calleesTruncated ? '+' : ''})`, `Callees (${callees.length}${calleesTruncated ? '+' : ''})`));
       if (!callees.length) {
         calleesCard.body.append(h('p', 'ui-sub', text('呼び出し先は見つかりませんでした。', 'No callees found.')));
       } else {
+        if (calleesTruncated) {
+          calleesCard.body.append(h('p', 'ui-hint', text(`先頭 ${calleesLimit} 件を表示しています（さらに呼び出し先があります）。`, `Showing first ${calleesLimit} callees; more exist.`)));
+        }
         const list = h('div', 'ui-list');
         for (const item of callees) {
           const target = safeBigInt(item.addr);
@@ -4168,12 +4480,18 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           }));
         }
         calleesCard.body.append(list);
+        if (calleesTruncated) {
+          calleesCard.body.append(uiButton(text('さらに読み込む (+50)', 'Load more (+50)'), {
+            cls: 'ui-secondary-action',
+            onClick: () => { calleesLimit += 50; void renderCalls(); },
+          }));
+        }
       }
       listsGrid.append(callersCard.root, calleesCard.root);
       shell.append(listsGrid);
       content.replaceChildren(shell);
     } catch (err) {
-      if (tabSignal.aborted || routeSignal.aborted) return;
+      if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
       throw err;
     }
   };
@@ -4296,7 +4614,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         content.replaceChildren(note.root, stack);
         return;
       } catch (err) {
-        if (tabSignal.aborted || routeSignal.aborted) return;
+        if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
         throw err;
       }
     }
@@ -4481,6 +4799,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       activeDecompileCleanup?.();
       activeDecompileCleanup = null;
       document.removeEventListener('hex:notes-attached', onNotesAttached);
+      content.removeEventListener('contextmenu', onPseudocodeContextMenu);
       document.removeEventListener('hex:symbol-renamed', onSymbolRenamed);
       document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated);
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
@@ -5375,6 +5694,8 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       case 'patch': requireFile(app, () => showPatches(app)); return true;
       case 'export': requireFile(app, () => exportProjectFromProduct(app)); return true;
       case 'import': requireFile(app, () => importProjectFromProduct(app)); return true;
+      case 'interop': requireFile(app, () => app.v6?.openExportInteropModal?.()); return true;
+      case 'type': requireFile(app, () => app.v6?.openTypeEditPopover?.({ va: currentFunctionAddr(app) ?? currentAddress(app) })); return true;
       case 'diff': router.navigate('/diff'); return true;
       case 'pseudocode': requireFile(app, () => {
         const target = currentFunctionAddr(app);
@@ -5591,8 +5912,17 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   };
   document.addEventListener('pointerdown', onDocPointerDown);
 
+  let submitSerial = 0;
+  let submitController = null;
+  const cancelPendingSubmit = () => {
+    submitSerial++;
+    submitController?.abort?.('submit-superseded');
+    submitController = null;
+  };
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
+    cancelPendingSubmit();
+    const mySerial = submitSerial;
     const rawValue = input.value;
     const rawTrimmed = rawValue.trim();
     if (!rawTrimmed) { hideResults(); return; }
@@ -5609,8 +5939,12 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       }
       return;
     }
-    const res = await buildOmniboxCandidates(app, rawValue, candidateDeps());
-    const top = res.items[0];
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    submitController = controller;
+    const res = await buildOmniboxCandidates(app, rawValue, { ...candidateDeps(), ...(controller ? { signal: controller.signal } : {}) });
+    if (mySerial !== submitSerial || controller?.signal?.aborted) return;
+    submitController = null;
+    const top = res?.items?.[0];
     if (!top) return;
     dispatchOmniboxItem(top, { ...dispatchCtx, toCode: top.kind === 'address' });
     if (top.kind === 'ai-ask' || top.kind === 'investigate') {
@@ -5628,6 +5962,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     refreshHint();
   };
   const destroy = () => {
+    cancelPendingSubmit();
     hideResults();
     document.removeEventListener('pointerdown', onDocPointerDown);
     window.removeEventListener('resize', onViewportOmniboxSync);
@@ -5771,6 +6106,103 @@ export function installProductUI(app) {
       label: e.label,
       action: () => { router.capture?.(); history.go(e.delta); },
     })), r.left + r.width / 2, r.bottom + 4);
+    return true;
+  };
+
+  const historyMenuAc = typeof AbortController === 'function' ? new AbortController() : null;
+  const bindHistoryMenuTriggers = (btn, direction) => {
+    const LONG_PRESS_MS = 500;
+    const MOVE_TOLERANCE = 10;
+    let timer = 0;
+    let pointerId = null;
+    let pointerType = '';
+    let startX = 0;
+    let startY = 0;
+    let longFired = false;
+    let pendingNativeContext = null;
+    let swallowNextClick = false;
+    const clear = () => {
+      if (timer) { clearTimeout(timer); timer = 0; }
+      pointerId = null;
+    };
+    const clearGestureTail = () => {
+      clear();
+      pendingNativeContext = null;
+      swallowNextClick = false;
+      longFired = false;
+    };
+    const comesFrom = (event, gesture) => {
+      if (!gesture || event.pointerId === -1) return false; // keyboard context menu
+      if (event.pointerType && Number.isInteger(event.pointerId)) {
+        return event.pointerId === gesture.id && event.pointerType === gesture.type;
+      }
+      // Compatibility MouseEvents can carry explicit touch provenance even
+      // when they do not expose a pointer identity. Otherwise don't guess.
+      return gesture.type === 'touch' && event.sourceCapabilities?.firesTouchEvents === true;
+    };
+    const docDownOpts = historyMenuAc ? { capture: true, passive: true, signal: historyMenuAc.signal } : { capture: true, passive: true };
+    const docClickOpts = historyMenuAc ? { capture: true, signal: historyMenuAc.signal } : { capture: true };
+    document.addEventListener('pointerdown', clearGestureTail, docDownOpts);
+    document.addEventListener('keydown', clearGestureTail, docDownOpts);
+    document.addEventListener('click', (e) => {
+      if (!swallowNextClick) return;
+      swallowNextClick = false;
+      longFired = false;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+    }, docClickOpts);
+    btn.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (e.isPrimary === false) return;
+      clear();
+      pointerId = e.pointerId;
+      pointerType = e.pointerType;
+      startX = e.clientX;
+      startY = e.clientY;
+      longFired = false;
+      timer = setTimeout(() => { // clock-ok: long-press gesture timer for the history menu (UI input only)
+        timer = 0;
+        if (!btn.isConnected || historyMenuAc?.signal.aborted) return;
+        if (openHistoryMenu({ preventDefault: () => {}, currentTarget: btn }, direction)) {
+          longFired = true;
+          swallowNextClick = true;
+          pendingNativeContext = { id: pointerId, type: pointerType };
+        }
+      }, LONG_PRESS_MS);
+    }, { passive: true });
+    btn.addEventListener('pointermove', (e) => {
+      if (pointerId !== e.pointerId || !timer) return;
+      if (Math.abs(e.clientX - startX) >= MOVE_TOLERANCE || Math.abs(e.clientY - startY) >= MOVE_TOLERANCE) {
+        clear();
+      }
+    }, { passive: true });
+    btn.addEventListener('pointerup', (e) => {
+      if (e.pointerId === pointerId) clear();
+    }, { passive: true });
+    btn.addEventListener('pointercancel', (e) => {
+      if (e.pointerId === pointerId) clearGestureTail();
+    }, { passive: true });
+    btn.addEventListener('click', (e) => {
+      if (!longFired) return;
+      longFired = false;
+      e.preventDefault();
+      e.stopImmediatePropagation?.();
+    }, true);
+    btn.addEventListener('contextmenu', (e) => {
+      const paired = comesFrom(e, pendingNativeContext);
+      pendingNativeContext = null;
+      if (paired) {
+        e.preventDefault();
+        return;
+      }
+      const nativeFirst = timer && comesFrom(e, { id: pointerId, type: pointerType });
+      if (nativeFirst) clear();
+      if (openHistoryMenu(e, direction) && nativeFirst) {
+        longFired = true;
+        swallowNextClick = true;
+      }
+    });
   };
 
   const backBtn = uiButton(text('← 戻る', '← Back'), {
@@ -5780,7 +6212,7 @@ export function installProductUI(app) {
   });
   backBtn.title = text('前の画面へ戻る (Alt+← / Esc)', 'Go back (Alt+Left / Esc)');
   backBtn.hidden = true;
-  backBtn.addEventListener('contextmenu', (e) => openHistoryMenu(e, -1));
+  bindHistoryMenuTriggers(backBtn, -1);
   const forwardBtn = uiButton('→', {
     cls: 'ui-chrome-forward',
     ariaLabel: text('次の画面へ進む', 'Go forward'),
@@ -5788,8 +6220,44 @@ export function installProductUI(app) {
   });
   forwardBtn.title = text('次の画面へ進む (Alt+→)', 'Go forward (Alt+Right)');
   forwardBtn.hidden = true;
-  forwardBtn.addEventListener('contextmenu', (e) => openHistoryMenu(e, 1));
-  chrome.append(backBtn, forwardBtn, nav);
+  bindHistoryMenuTriggers(forwardBtn, 1);
+  const undoBtn = uiButton('↶', {
+    cls: 'ui-chrome-undo',
+    ariaLabel: text('元に戻す (Ctrl+Z)', 'Undo (Ctrl+Z)'),
+    onClick: () => {
+      if (typeof app.undoEdit === 'function') app.undoEdit();
+      else if (shouldUseTypeUndo(app)) app.v6?.undoTypeEdit?.call(app.v6);
+      syncUndoRedoButtons();
+    },
+  });
+  undoBtn.title = text('元に戻す (Ctrl+Z)', 'Undo (Ctrl+Z)');
+  undoBtn.setAttribute('data-action', 'undo');
+  const redoBtn = uiButton('↷', {
+    cls: 'ui-chrome-redo',
+    ariaLabel: text('やり直す (Ctrl+Y)', 'Redo (Ctrl+Y)'),
+    onClick: () => {
+      if (typeof app.redoEdit === 'function') app.redoEdit();
+      else if (shouldUseTypeRedo(app)) app.v6?.redoTypeEdit?.call(app.v6);
+      syncUndoRedoButtons();
+    },
+  });
+  redoBtn.title = text('やり直す (Ctrl+Y)', 'Redo (Ctrl+Y)');
+  redoBtn.setAttribute('data-action', 'redo');
+  const syncUndoRedoButtons = () => {
+    const canUndo = typeof app?.canUndoEdit === 'function'
+      ? app.canUndoEdit()
+      : Boolean(app?.v6?.typeTx?.canUndo?.() || app?._undoStack?.length > 0);
+    const canRedo = typeof app?.canRedoEdit === 'function'
+      ? app.canRedoEdit()
+      : Boolean(app?.v6?.typeTx?.canRedo?.() || app?._redoStack?.length > 0);
+    undoBtn.disabled = !canUndo;
+    redoBtn.disabled = !canRedo;
+  };
+  syncUndoRedoButtons();
+  const onUndoStateChanged = () => syncUndoRedoButtons();
+  document.addEventListener('hex:undo-state-changed', onUndoStateChanged);
+  document.addEventListener('hex:var-renamed', onUndoStateChanged);
+  chrome.append(backBtn, forwardBtn, undoBtn, redoBtn, nav);
 
   const syncNavButtons = () => {
     backBtn.hidden = !canGoBack();
@@ -5878,23 +6346,10 @@ export function installProductUI(app) {
     landingHost.replaceChildren();
   };
   const syncLandingCard = () => {
-    const onBareCode = router?.current?.route?.id === 'code' && !router?.current?.params?.address;
-    const hasFile = !!app.store?.get?.('fileInfo');
-    if (!onBareCode || !hasFile || userNavigatedSinceFileOpen || landingDismissed || hasActiveModalOverlay()) {
-      landingHost.hidden = true;
-      clearLandingHost();
-      return;
-    }
+    /* Code route owns #viewport and screen routes own .ui-route-host, so keep
+       .ui-quickstart-host hidden and cleared instead of displacing #viewport. */
+    landingHost.hidden = true;
     clearLandingHost();
-    landingHost.replaceChildren(buildInitialLandingCard(app, router, {
-      onDismiss: () => {
-        landingDismissed = true;
-        landingHost.hidden = true;
-        clearLandingHost();
-        restoreFocusIfMissing();
-      },
-    }));
-    landingHost.hidden = false;
   };
   let hadModalOverlay = hasActiveModalOverlay();
   const syncModalCoordination = () => {
@@ -6157,6 +6612,10 @@ export function installProductUI(app) {
       { label: text('レポートを書き出す (Markdown)', 'Export report (Markdown)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'md')) },
       { label: text('プロジェクトを書き出す (.hexproj)', 'Export project (.hexproj)'), action: () => requireFile(app, () => exportProjectFromProduct(app)) },
       { label: text('プロジェクトを読み込む', 'Import project'), action: () => requireFile(app, () => importProjectFromProduct(app)) },
+      ...(app.v6 ? [
+        { label: text('相互運用データの書き出し・読み込み (Interop)', 'Export / Import Interop'), action: () => requireFile(app, () => app.v6.openExportInteropModal()) },
+        { label: text('型・署名を編集 (Edit Type)', 'Edit Type'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: currentFunctionAddr(app) ?? currentAddress(app) })) },
+      ] : []),
       '-',
       { label: text('設定', 'Settings'), action: () => router.navigate('/settings') },
       { label: text('学ぶ', 'Learn'), action: () => router.navigate('/learn') },
@@ -6228,18 +6687,18 @@ export function installProductUI(app) {
     if (!hasOverlay && (event.metaKey || event.ctrlKey) && !event.altKey) {
       if (key === 'z') {
         if (event.shiftKey) {
-          if (app?.v6?.typeTx?.canRedo?.() && typeof app.v6?.redoTypeEdit === 'function') {
+          if (shouldUseTypeRedo(app)) {
             event.preventDefault(); app.v6.redoTypeEdit(); return;
           }
           if (typeof app.redoEdit === 'function') { event.preventDefault(); app.redoEdit(); return; }
         } else {
-          if (app?.v6?.typeTx?.canUndo?.() && typeof app.v6?.undoTypeEdit === 'function') {
+          if (shouldUseTypeUndo(app)) {
             event.preventDefault(); app.v6.undoTypeEdit(); return;
           }
           if (typeof app.undoEdit === 'function') { event.preventDefault(); app.undoEdit(); return; }
         }
       } else if (event.ctrlKey && !event.metaKey && key === 'y') {
-        if (app?.v6?.typeTx?.canRedo?.() && typeof app.v6?.redoTypeEdit === 'function') {
+        if (shouldUseTypeRedo(app)) {
           event.preventDefault(); app.v6.redoTypeEdit(); return;
         }
         if (typeof app.redoEdit === 'function') { event.preventDefault(); app.redoEdit(); return; }
@@ -6323,8 +6782,24 @@ export function installProductUI(app) {
       event.preventDefault();
       requireFile(app, () => {
         const a = activeFnAddr();
-        if (event.shiftKey) app.v6.openManualRecoveryPopover({ va: a });
-        else app.v6.openTypeEditPopover({ va: a });
+        if (event.shiftKey) {
+          app.v6.openManualRecoveryPopover({ va: a });
+          return;
+        }
+        const tokTarget = routeId === 'function' ? resolvePseudocodeTokenTarget(app, a) : null;
+        if (tokTarget && (tokTarget.kind === 'local' || tokTarget.kind === 'param')) {
+          app.v6.openTypeEditPopover({
+            va: a,
+            kind: tokTarget.kind,
+            varKey: tokTarget.varKey,
+            name: tokTarget.displayName,
+            notesKey: tokTarget.notesKey,
+          });
+        } else if (tokTarget && tokTarget.kind === 'function' && tokTarget.va != null) {
+          app.v6.openTypeEditPopover({ va: tokTarget.va, kind: 'function', name: tokTarget.name });
+        } else {
+          app.v6.openTypeEditPopover({ va: a });
+        }
       });
       return;
     }
@@ -6345,14 +6820,22 @@ export function installProductUI(app) {
     if (key === 'n' && !event.shiftKey) {
       event.preventDefault();
       requireFile(app, () => {
-        let calleeAddr = null;
-        const focusedCallee = document.activeElement?.closest?.('.tok-fn-link')
-          || document.querySelector('.ui-pseudocode .tok-hit[data-tok]');
-        if (focusedCallee) {
-          const tok = focusedCallee.getAttribute('data-tok') || focusedCallee.textContent?.trim();
-          if (tok) calleeAddr = symbolAddress(app, tok);
+        const fnAddr = activeFnAddr();
+        const tokTarget = routeId === 'function' ? resolvePseudocodeTokenTarget(app, fnAddr) : null;
+        if (tokTarget && (tokTarget.kind === 'local' || tokTarget.kind === 'param')) {
+          showVarRename(app, tokTarget.va, tokTarget.varKey, tokTarget);
+          return;
         }
-        const a = calleeAddr ?? activeFnAddr();
+        let calleeAddr = tokTarget?.kind === 'function' ? tokTarget.va : null;
+        if (calleeAddr == null) {
+          const focusedCallee = document.activeElement?.closest?.('.tok-fn-link')
+            || document.querySelector('.ui-pseudocode .tok-hit[data-tok]');
+          if (focusedCallee) {
+            const tok = focusedCallee.getAttribute('data-tok') || focusedCallee.textContent?.trim();
+            if (tok) calleeAddr = symbolAddress(app, tok);
+          }
+        }
+        const a = calleeAddr ?? fnAddr;
         if (a != null) showRename(app, a);
         else toast(text('対象の関数またはアドレスが見つかりません。', 'No target function or address selected.'));
       });
@@ -6510,12 +6993,14 @@ export function installProductUI(app) {
     overlayObserver?.disconnect?.();
     overlayObserver = null;
     document.removeEventListener('click', onSampleOrOpenCtaClick, true);
-    router.stop(); cleanupViewport(); addressBar.destroy(); commandCenter.destroy();
+    historyMenuAc?.abort?.(); router.stop(); cleanupViewport(); addressBar.destroy(); commandCenter.destroy();
     document.removeEventListener('keydown', captureShortcut, true);
     app?.v6?.closeActivePopover?.();
     livePropagation.dispose();
     app._livePropagationActive = false;
     app._pseudocodeCache?.clear?.();
+    document.removeEventListener('hex:undo-state-changed', onUndoStateChanged);
+    document.removeEventListener('hex:var-renamed', onUndoStateChanged);
     document.removeEventListener('hex:symbol-renamed', onAppSymbolRenamed);
     document.removeEventListener('hex:type-changed', onAppTypeChanged);
     document.removeEventListener('hex:session-restored', onAppSessionRestored);

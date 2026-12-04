@@ -24,7 +24,8 @@
  */
 
 import { regionContainingAddress } from './binary/region-lookup.js';
-import { decompile, decompiledText } from './decompile.js';
+import { decompiledText } from './decompile.js';
+import { decompileOffThread } from './platform/decompile-rpc.js';
 import { readableName } from './rtti.js';
 import { inferTypes, recoverStruct } from './types.js';
 import { parseHexBytes, isHexBytes, validatePatchRange, decodeArm64PatchWord } from './patch.js';
@@ -390,13 +391,13 @@ export function createApi(app, out, options = {}) {
         rowOfAddress: (a) => a,
         addrOfRow: (row) => row,
       };
-      const out2 = decompile(res.model, {
+      const out2 = await decompileOffThread(res.model, {
         name: api.name(a), addr:a,
         rowOfAddress: map.rowOfAddress,
         addrOfRow: map.addrOfRow,
         symbolFor: (a) => app.symbols.nameAt(a),
         notes: app.notes,
-      });
+      }, { signal });
       return decompiledText(out2);
     },
 
@@ -529,6 +530,7 @@ export function createApi(app, out, options = {}) {
           if (results.length >= max) break;
         }
         if (scanned % 256 === 0) {
+          // clock-ok: cooperative event-loop yield (never alters results)
           await new Promise((resolve) => setTimeout(resolve, 0));
           throwIfAborted(signal);
         }

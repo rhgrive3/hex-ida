@@ -245,10 +245,13 @@ HexStatus run_ir_shadow_probe(
     const uint32_t* words,
     uint32_t word_count,
     uint64_t base_addr) {
-  // Always rewind scratch on every return path (G8 isolation guarantee).
-  hex::ArenaScope scratch_scope(scratch);
+  uint32_t covered_nodes = 0u;
+  uint32_t work_used = 0u;
+  {
+    // Always rewind v1 scratch allocations before v2 runs (G8 isolation guarantee).
+    hex::ArenaScope scratch_scope(scratch);
 
-  if (!words || word_count == 0u) {
+    if (!words || word_count == 0u) {
     return record_shadow_result(
         adopted_tier,
         HEX_ERR_INVALID_ARG,
@@ -276,7 +279,6 @@ HexStatus run_ir_shadow_probe(
         0u);
   }
 
-  uint32_t work_used = 0u;
   auto consume_work = [&](uint32_t cost) -> bool {
     if (cost > kShadowMaxWorkSteps - work_used) {
       work_used = kShadowMaxWorkSteps;
@@ -496,14 +498,15 @@ HexStatus run_ir_shadow_probe(
         work_used);
   }
 
-  // Phase 5: Deterministic IR coverage / node count accounting over reachable blocks.
-  uint32_t covered_nodes = 0u;
-  for (uint32_t b = 0u; b < num_blocks; ++b) {
-    if (cfg.reachable_mask && cfg.reachable_mask[b] != 0u) {
-      covered_nodes += (blk_end[b] - blk_start[b]);
+    // Phase 5: Deterministic IR coverage / node count accounting over reachable blocks.
+    for (uint32_t b = 0u; b < num_blocks; ++b) {
+      if (cfg.reachable_mask && cfg.reachable_mask[b] != 0u) {
+        covered_nodes += (blk_end[b] - blk_start[b]);
+      }
     }
   }
 
+  // v1 ArenaScope has rewound scratch; v2 runs independently with full scratch capacity.
   run_shadow_v2_isolated(scratch, adopted_tier, words, word_count, base_addr);
   return record_shadow_result(
       adopted_tier,

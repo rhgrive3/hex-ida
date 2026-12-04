@@ -1,8 +1,8 @@
 // Phase 6: WASM bridge for `ida-structure.js` hot kernels.
 // INV-005 compliant: ZERO imports from `js/targets/architecture/`.
 
-import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
-import { getEngineMode, recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
+import { getWasmExports as sharedGetWasmExports } from './ida-stages-wasm-bridge.js';
+import { recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
 
 export const HEX_STRUCT_NEG_FORCE_FLOAT   = 1 << 0;
 export const HEX_STRUCT_NEG_HAS_CUSTOM_CB = 1 << 1;
@@ -22,23 +22,7 @@ const CMP_OP_STR = [null, '==', '!=', '<', '<=', '>', '>='];
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-function getWasmExports(opts = null, exportName = 'hex_struct_negate_cond') {
-  const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
-  if (forced === 'js' || (forced !== 'wasm' && getEngineMode() === 'js')) {
-    recordFallback('ida_structure:wasm_disabled');
-    return null;
-  }
-  if (!isWasmBulkMemorySupported()) {
-    recordFallback('ida_structure:wasm_unavailable');
-    return null;
-  }
-  const ex = getHexEngineExports(opts);
-  if (!ex || typeof ex[exportName] !== 'function' || !ex.memory) {
-    recordFallback('ida_structure:wasm_unavailable');
-    return null;
-  }
-  return ex;
-}
+const getWasmExports = (opts = null, exportName = 'hex_struct_negate_cond') => sharedGetWasmExports('ida_structure', exportName, opts);
 
 export function findTopComparisonWasm(expr, opts = null) {
   const ex = getWasmExports(opts, 'hex_struct_find_top_cmp');
@@ -123,16 +107,17 @@ export function negateConditionWasm(cond, isFloat, customNegate = null, opts = n
     if (rc === 0) return s;
     const outLen = new DataView(ex.memory.buffer, lenPtr, 4).getUint32(0, true);
     const outStr = textDecoder.decode(new Uint8Array(ex.memory.buffer, outPtr, outLen));
-    if (rc === 2 && typeof customNegate === 'function') {
-      return customNegate(outStr);
+    if (rc !== 2 || typeof customNegate !== 'function') {
+      return outStr;
     }
-    return outStr;
+    var customInput = outStr;
   } catch {
     recordFallback('ida_structure:wasm_exception');
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}
   }
+  return customNegate(customInput);
 }
 
 export function analyseCfgWasm(blocks, entry, hasSideEffectCondFn, opts = null) {
@@ -372,7 +357,12 @@ function runStructFullWasm(exportName, recs, bodyIndent, opts = null) {
       if (r.removed) flags |= IN_REMOVED;
       if (r.lits && r.lits.length > 0) flags |= IN_HAS_LITS;
       if (r.synthetic) flags |= IN_SYNTHETIC;
-      const ind = Math.max(0, Math.min(r.indent ?? 0, 255));
+      const rawInd = r.indent ?? 0;
+      if (!Number.isInteger(rawInd) || rawInd < 0 || rawInd > 240) {
+        recordFallback('ida_structure_full:indent_limit');
+        return undefined;
+      }
+      const ind = rawInd;
       meta[i] = [cOff, cLen, mOff, mLen, ind, flags];
     }
 
@@ -398,6 +388,12 @@ function runStructFullWasm(exportName, recs, bodyIndent, opts = null) {
         }
       }
     }
+    for (const fn of floatSet) {
+      if (String(fn).includes('\0')) {
+        recordFallback('ida_structure_full:embedded_nul');
+        return undefined;
+      }
+    }
     const floatBytes = floatSet.size > 0
       ? textEncoder.encode([...floatSet].join('\0') + '\0')
       : new Uint8Array(0);
@@ -407,7 +403,13 @@ function runStructFullWasm(exportName, recs, bodyIndent, opts = null) {
     if (opts?.sig?.params instanceof Map && opts.sig.params.size > 0) {
       const parts = [];
       for (const [k, v] of opts.sig.params) {
-        parts.push(String(k), String(v));
+        const ks = String(k);
+        const vs = String(v);
+        if (ks.includes('\0') || vs.includes('\0')) {
+          recordFallback('ida_structure_full:embedded_nul');
+          return undefined;
+        }
+        parts.push(ks, vs);
       }
       sigBytes = textEncoder.encode(parts.join('\0') + '\0');
     }
@@ -501,7 +503,7 @@ function runStructFullWasm(exportName, recs, bodyIndent, opts = null) {
     const outAdv = new DataView(outBuf, argsPtr, 64);
     const outRecCount = outAdv.getUint32(60, true);
     const outRdv = new DataView(outBuf, outRecsPtr, outRecCount * 20);
-    const out = new Array(outRecCount);
+    const decoded = new Array(outRecCount);
 
     for (let i = 0; i < outRecCount; i++) {
       const base = i * 20;
@@ -512,6 +514,16 @@ function runStructFullWasm(exportName, recs, bodyIndent, opts = null) {
       const indent = outRdv.getUint8(base + 16);
       const kindCode = outRdv.getUint8(base + 17);
       const flags = outRdv.getUint16(base + 18, true);
+      const needsCode = (flags & OF_SYNTHETIC) || (flags & OF_MODIFIED_CODE);
+      const code = (needsCode && codeLen > 0)
+        ? textDecoder.decode(new Uint8Array(outBuf, outCodePtr + codeOff, codeLen))
+        : '';
+      decoded[i] = { origIdx, litsIdx, code, indent, kindCode, flags };
+    }
+
+    const out = new Array(outRecCount);
+    for (let i = 0; i < outRecCount; i++) {
+      const { origIdx, litsIdx, code, indent, kindCode, flags } = decoded[i];
       const orig = (origIdx >= 0 && origIdx < n) ? recs[origIdx] : null;
       const litsSrc = (litsIdx >= 0 && litsIdx < n) ? recs[litsIdx] : null;
 
@@ -520,9 +532,6 @@ function runStructFullWasm(exportName, recs, bodyIndent, opts = null) {
         continue;
       }
       if (flags & OF_SYNTHETIC) {
-        const code = codeLen > 0
-          ? textDecoder.decode(new Uint8Array(outBuf, outCodePtr + codeOff, codeLen))
-          : '';
         const lits = litsSrc && litsSrc.lits ? [...litsSrc.lits] : [];
         const extra = {};
         const ks = KIND_STR[kindCode];
@@ -534,13 +543,10 @@ function runStructFullWasm(exportName, recs, bodyIndent, opts = null) {
         out[i] = makeRec(orig?.src ?? null, indent, code, lits, cmt, extra);
         continue;
       }
-      // Clone from orig (optionally modifying code, indent, cmt, synthetic)
       const clone = orig ? { ...orig } : defaultMakeRecBridge(null, indent, '');
       clone.indent = indent;
       if (flags & OF_MODIFIED_CODE) {
-        clone.code = codeLen > 0
-          ? textDecoder.decode(new Uint8Array(outBuf, outCodePtr + codeOff, codeLen))
-          : '';
+        clone.code = code;
       }
       if (litsIdx >= 0 && litsSrc && litsSrc !== orig) {
         clone.lits = litsSrc.lits ? [...litsSrc.lits] : [];

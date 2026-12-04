@@ -302,26 +302,83 @@ export function createSearchPager(queries, snapshot, query) {
   let offset = 0;
   let done = false;
   let completeness = 'complete';
+  let inflight = null;
+  const runNext = async (options = {}) => {
+    if (done) return { value:[], completeness, done:true };
+    const currentOffset = offset;
+    const response = await queries.search(snapshot, query, { offset:currentOffset, limit:SEARCH_PAGE_LIMIT }, options);
+    const value = Array.isArray(response?.value) ? response.value : [];
+    if (response?.completeness === 'unsupported') {
+      completeness = 'unsupported';
+      done = true;
+      return { value, completeness, done };
+    }
+    if (!Array.isArray(response?.value) || response?.completeness !== 'complete') completeness = 'partial';
+    const page = response?.page;
+    if (!page || !Object.hasOwn(page, 'next')) {
+      completeness = 'partial'; done = true;
+    } else if (page.next === null) {
+      done = true;
+    } else {
+      const expectedNext = currentOffset + value.length;
+      if (!Number.isSafeInteger(page.next) || page.next <= currentOffset || page.next !== expectedNext) {
+        completeness = 'partial'; done = true;
+      } else offset = page.next;
+    }
+    return { value, completeness, done };
+  };
+  return {
+    get hasMore() { return !done; },
+    get completeness() { return completeness; },
+    next(options = {}) {
+      const prev = inflight;
+      const task = prev ? prev.then(() => runNext(options), () => runNext(options)) : runNext(options);
+      const settled = task.then(() => { if (inflight === settled) inflight = null; }, () => { if (inflight === settled) inflight = null; });
+      inflight = settled;
+      return task;
+    },
+  };
+}
+
+export function createMultiRegionSearchPager(queries, snapshot, regions, baseQuery) {
+  const listRegions = Array.isArray(regions) ? regions.filter((r) => r && r.id != null) : [];
+  let idx = 0;
+  let currentPager = null;
+  let completeness = 'complete';
+  let done = listRegions.length === 0;
   return {
     get hasMore() { return !done; },
     get completeness() { return completeness; },
     async next(options = {}) {
-      if (done) return { value:[], completeness, done:true };
-      const currentOffset = offset;
-      const response = await queries.search(snapshot, query, { offset:currentOffset, limit:SEARCH_PAGE_LIMIT }, options);
-      const value = Array.isArray(response?.value) ? response.value : [];
-      if (!Array.isArray(response?.value) || response?.completeness !== 'complete') completeness = 'partial';
-      const page = response?.page;
-      if (!page || !Object.hasOwn(page, 'next')) {
-        completeness = 'partial'; done = true;
-      } else if (page.next === null) {
-        done = true;
-      } else {
-        const expectedNext = currentOffset + value.length;
-        if (!Number.isSafeInteger(page.next) || page.next <= currentOffset || page.next !== expectedNext) {
-          completeness = 'partial'; done = true;
-        } else offset = page.next;
+      if (done) return { value: [], completeness, done: true };
+      const value = [];
+      while (idx < listRegions.length && value.length < SEARCH_PAGE_LIMIT) {
+        const reg = listRegions[idx];
+        if (!currentPager) {
+          currentPager = createSearchPager(queries, snapshot, { ...baseQuery, regionId: reg.id });
+        }
+        const regLabel = reg.section || reg.name || '';
+        const res = await currentPager.next({
+          ...options,
+          onProgress: options.onProgress
+            ? (p) => {
+                const frac = p?.all ? Math.min(1, (p.done || 0) / p.all) : 0;
+                options.onProgress({ done: idx + frac, all: listRegions.length, hits: (p?.hits || 0) + value.length });
+              }
+            : undefined,
+        });
+        if (currentPager.completeness !== 'complete') completeness = 'partial';
+        for (const item of res.value || []) {
+          value.push(item && typeof item === 'object' ? { ...item, regionName: item.regionName || regLabel, region: item.region || reg } : item);
+        }
+        if (!currentPager.hasMore) {
+          idx += 1;
+          currentPager = null;
+        } else if (value.length >= SEARCH_PAGE_LIMIT) {
+          break;
+        }
       }
+      if (idx >= listRegions.length && !currentPager) done = true;
       return { value, completeness, done };
     },
   };
@@ -383,6 +440,7 @@ export function showSearch(app) {
     },
   });
   let kind = app.store?.get?.('searchKind') || 'unified';
+  let searchScope = app.store?.get?.('searchScope') || 'current';
   const chips = el('div', 'chips');
   const defs = [
     ['unified', pick('すべて', 'All')],
@@ -409,22 +467,48 @@ export function showSearch(app) {
     analyzeTreeBtn.dataset.action = 'analyze-class-tree';
     chips.append(analyzeTreeBtn);
   }
+  const scopeRow = el('div', 'chips');
+  scopeRow.dataset.role = 'search-scope';
+  const scopeChips = new Map();
+  const scopeDefs = [
+    ['current', pick('現在セクション', 'Current section')],
+    ['all', pick('全コード・全データ領域', 'All code & data')],
+  ];
+  const setScope = (nextScope) => {
+    const safe = scopeChips.has(nextScope) ? nextScope : 'current';
+    searchScope = safe;
+    app.store?.set?.({ searchScope: safe });
+    for (const [k, chip] of scopeChips) chip.setAttribute('aria-pressed', String(k === safe));
+    if (kind !== 'unified' && kind !== 'addr') {
+      const scopeLabel = safe === 'all' ? pick('全コード・全データ領域', 'All code & data') : (region?.name || '');
+      status.textContent = t('search.help.' + kind, { region: scopeLabel });
+    }
+  };
+  for (const [key, label] of scopeDefs) {
+    const chip = button(label, 'chip', () => setScope(key));
+    chip.dataset.scope = key;
+    chip.setAttribute('aria-pressed', String(key === searchScope));
+    scopeChips.set(key, chip);
+    scopeRow.append(chip);
+  }
   const field = el('div', 'field'); const input = el('input'); input.type='search'; input.autocapitalize='off'; input.autocomplete='off'; input.spellcheck=false; input.value=app.store?.get?.('searchQuery') || '';
   const goBtn = button(t('btn.find'), 'chip', () => (runs.active ? stop() : run())); field.append(input, goBtn);
   const bar = el('div','progress'); const fill = el('i'); bar.append(fill); const status = el('div','hint',''); const results=list();
-  sheet.body.append(chips, field, bar, status, results); setKind(kind);
-  focusTimer = setTimeout(() => { focusTimer = null; if (sheet.root.isConnected) input.focus(); }, 50);
+  sheet.body.append(chips, scopeRow, field, bar, status, results); setKind(kind);
+  focusTimer = setTimeout(() => { focusTimer = null; if (sheet.root.isConnected) input.focus(); }, 50); // clock-ok: defers input focus after the search sheet opens (UI only)
   input.addEventListener('keydown', (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') run(); });
 
   function setKind(next) {
     const safeKind = chipEls.has(next) ? next : 'unified';
     kind = safeKind; app.store?.set?.({ searchKind: safeKind });
     for (const [key, chip] of chipEls) chip.setAttribute('aria-pressed', String(key === safeKind));
+    scopeRow.hidden = safeKind === 'unified' || safeKind === 'addr';
     if (safeKind === 'unified') {
       input.placeholder = pick('例: HP, 攻撃, Player, _hp', 'e.g. HP, attack, Player, _hp');
       status.textContent = pick('関数・文字列・クラス・フィールドを関連度順で検索します。', 'Search functions, strings, classes, and fields ranked by relevance.');
     } else {
-      input.placeholder = t('search.ph.' + safeKind); status.textContent = t('search.help.' + safeKind, { region: region?.name || '' });
+      const scopeLabel = searchScope === 'all' ? pick('全コード・全データ領域', 'All code & data') : (region?.name || '');
+      input.placeholder = t('search.ph.' + safeKind); status.textContent = t('search.help.' + safeKind, { region: scopeLabel });
     }
   }
   function createGoalBridgeRow(goalAction) {
@@ -509,7 +593,12 @@ export function showSearch(app) {
     });
   };
   const updateStatus = (items, pager) => {
-    status.textContent=!items.length?t('search.none',{region:region?.name || ''}):t('search.count',{n:items.length})+(pager.completeness!=='complete'?t('search.capped',{n:items.length}):'');
+    if (pager.completeness === 'unsupported') {
+      status.textContent = pick('この領域または形式では検索に対応していません', 'Search is not supported for this region or format');
+      return;
+    }
+    const scopeLabel = searchScope === 'all' ? pick('全コード・全データ領域', 'All code & data') : (region?.name || '');
+    status.textContent=!items.length?t('search.none',{region:scopeLabel}):t('search.count',{n:items.length})+(pager.completeness!=='complete'?t('search.capped',{n:items.length}):'');
   };
   function renderUnified(searchResult) {
     results.replaceChildren();
@@ -556,8 +645,10 @@ export function showSearch(app) {
       renderUnified(unifiedSearch(app, text));
       return;
     }
-    if(!region) return;
-    const query={regionId:region.id,kind,from:0};
+    const allRegions = (app.store?.get?.('regions') || []).filter((r) => r && r.size > 0n && !r.zerofill && (kind !== 'asm' || r.exec));
+    const targetRegions = searchScope === 'all' && allRegions.length ? allRegions : (region ? [region] : allRegions);
+    if (!targetRegions.length) return;
+    const query={regionId:targetRegions[0].id,kind,from:0};
     if(kind==='hex'||kind==='num') {
       const patternText=kind==='num'?numberPattern(text):text; const pattern=patternText?parseHexPattern(patternText):null;
       if(!pattern){toast(t(kind==='num'?'search.badNum':'search.badHex'));return;}
@@ -567,7 +658,9 @@ export function showSearch(app) {
     results.replaceChildren(); fill.style.width='0%'; status.textContent=t('search.searching'); goBtn.textContent=t('btn.stop');
     try {
       const snapshot=await app.analysisQueries.snapshot({signal:controller.signal});
-      const pager=createSearchPager(app.analysisQueries,snapshot,query);
+      const pager=targetRegions.length > 1
+        ? createMultiRegionSearchPager(app.analysisQueries,snapshot,targetRegions,query)
+        : createSearchPager(app.analysisQueries,snapshot,query);
       const response=await pager.next({ signal:controller.signal, onProgress:progressFor(controller) });
       if (!isCurrentBinary() || !sheet.root.isConnected) return;
       runs.runIfActive(controller, () => {
@@ -658,7 +751,7 @@ export function showSearch(app) {
       }
       more.remove();
       const frag=document.createDocumentFragment();const end=Math.min(items.length,shown+PAGE);
-      for(;shown<end;shown++){const item=items[shown];frag.append(tapRow(item?.addr!=null?addrText(item.addr):'—',{sub:item?.text??'',onTap:()=>navigateToAddress(item)}));}
+      for(;shown<end;shown++){const item=items[shown];const subText=item?.regionName?(item.regionName+(item?.text?' · '+item.text:'')):(item?.text??'');frag.append(tapRow(item?.addr!=null?addrText(item.addr):'—',{sub:subText,onTap:()=>navigateToAddress(item)}));}
       results.append(frag);addMore();
     };
     if(items.length)void page();

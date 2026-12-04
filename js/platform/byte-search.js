@@ -42,7 +42,10 @@ export function compileBytePattern(pattern, mask = null, foldAscii = false) {
     // A nonzero literal under a zero mask was impossible in the old predicate.
     const matches = expected.every((byte) => byte === 0);
     return Object.freeze({
-      find(bytes, from = 0) { return matches && from <= bytes.length - length ? from : -1; },
+      find(bytes, from = 0) {
+        const start = !Number.isFinite(from) ? (from === Infinity ? bytes.length : 0) : Math.max(0, Math.trunc(from));
+        return matches && start <= bytes.length - length ? start : -1;
+      },
     });
   }
   const skip = new Uint32Array(256).fill(length);
@@ -59,24 +62,25 @@ export function compileBytePattern(pattern, mask = null, foldAscii = false) {
   }
   return Object.freeze({
     find(bytes, from = 0) {
+      const start = !Number.isFinite(from) ? (from === Infinity ? bytes.length : 0) : Math.max(0, Math.trunc(from));
       const mode = typeof hexEngineBridge.getEngineMode === 'function'
         ? hexEngineBridge.getEngineMode()
         : 'js';
       const wasmByteSearchFind = hexEngineBridge.wasmByteSearchFind;
       if (
         bytes instanceof Uint8Array
-        && Number.isInteger(from)
-        && from >= 0
+        && Number.isInteger(start)
+        && start >= 0
         && mode !== 'js'
-        && (bytes.length - Math.max(0, from) >= WASM_MIN_SEARCH_BYTES || mode === 'wasm')
+        && (bytes.length - start >= WASM_MIN_SEARCH_BYTES || mode === 'wasm')
         && typeof wasmByteSearchFind === 'function'
       ) {
-        const wasmResult = wasmByteSearchFind(bytes, from, expected, masks, foldAscii);
+        const wasmResult = wasmByteSearchFind(bytes, start, expected, masks, foldAscii);
         if (typeof wasmResult === 'number') return wasmResult;
       }
       const last = length - 1;
       const end = bytes.length - length;
-      for (let at = from; at <= end;) {
+      for (let at = start; at <= end;) {
         const tail = foldAscii ? lower(bytes[at + last]) : bytes[at + last];
         let index = last;
         for (; index >= 0; index -= 1) {

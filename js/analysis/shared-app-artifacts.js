@@ -7,6 +7,15 @@ import { commitFunctionTopologyRefinement } from './discovery/topology-refinemen
 const INSTALL_VERSION = 'shared-app-artifacts/v3';
 const STRING_ENTRIES = new WeakMap();
 const PROGRAM_ENTRIES = new WeakMap();
+const ARTIFACT_SOURCES = new WeakMap();
+const SOURCE_OBJECT_IDS = new WeakMap();
+let nextSourceObjectId = 0;
+function sourceObjectId(value) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
+  let id = SOURCE_OBJECT_IDS.get(value);
+  if (id === undefined) { id = `source:${++nextSourceObjectId}`; SOURCE_OBJECT_IDS.set(value, id); }
+  return id;
+}
 const REF_YIELD_EVERY = 16_384;
 
 function abortError(signal, fallback = 'Analysis consumer aborted') {
@@ -45,10 +54,11 @@ function evictSettledEntry(root, app, key, entry) {
   const map = mapFor(root, app);
   if (map.get(key) === entry) map.delete(key);
 }
-function pruneStaleEntries(root, app, epoch, artifact) {
+function pruneStaleEntries(root, app, epoch, artifact, sourceGeneration = null) {
   const map = mapFor(root, app);
   for (const [key, entry] of map) {
-    if (entry.epoch === epoch && entry.artifact === artifact) continue;
+    if (entry.epoch === epoch && entry.artifact === artifact
+      && (sourceGeneration === null || entry.sourceGeneration === sourceGeneration)) continue;
     entry.evictWhenSettled = true;
     if (entry.settled) {
       map.delete(key);
@@ -76,13 +86,20 @@ function liveEntry(map, key, entry) {
   return entry;
 }
 function publishProgress(entry, value) {
+  // Observers may synchronously switch the session while other observers
+  // remain subscribed. Recheck before each delivery.
+  const canPublish = () => !entry.settled && !entry.controller.signal.aborted
+    && entry.progressIsCurrent();
+  if (!canPublish()) return;
   for (const subscriber of entry.subscribers) {
+    if (!canPublish()) break;
+    if (subscriber.signal?.aborted) continue;
     try { subscriber.onProgress?.(value); } catch { /* observer only */ }
   }
 }
 function attach(entry, options) {
   if (options.signal?.aborted) return Promise.reject(abortError(options.signal));
-  const subscriber = { onProgress:options.onProgress, priority:options.priority, budget:options.budget };
+  const subscriber = { onProgress:options.onProgress, priority:options.priority, budget:options.budget, signal:options.signal };
   entry.subscribers.add(subscriber);
   entry.waiters++;
   return new Promise((resolve, reject) => {
@@ -163,8 +180,25 @@ function sameArtifactOrSettled(initial, current) {
   return typeof initial === 'string' && initial.startsWith('|slice:') && typeof current === 'string' && current.endsWith(initial);
 }
 function symbolsGenerationOf(app) { return app?.symbols?.gen ?? 0; }
-function programCacheKey(epoch, artifact, symbolsGeneration, key) {
-  return `${epoch}:${artifact}:${symbolsGeneration}:${key}`;
+// Epoch and persistent binary ID can temporarily be identical while the
+// backing File/worker is replaced. Keep in-flight AND completed artifact
+// entries scoped to the actual source, even during that transition.
+function artifactSourceGeneration(app) {
+  // Store weak identity tokens, not references that pin an old 170 MiB File.
+  const backend = sourceObjectId(app.backend);
+  const file = sourceObjectId(storeValue(app, 'file'));
+  const backendFile = sourceObjectId(app.backend?.file);
+  const patches = sourceObjectId(app.patches);
+  const patchVersion = app.patches?.version;
+  const prev = ARTIFACT_SOURCES.get(app);
+  if (prev && prev.backend === backend && prev.file === file
+    && prev.backendFile === backendFile && prev.patches === patches && prev.patchVersion === patchVersion) return prev.generation;
+  const generation = (prev?.generation ?? 0) + 1;
+  ARTIFACT_SOURCES.set(app, { backend, file, backendFile, patches, patchVersion, generation });
+  return generation;
+}
+function programCacheKey(epoch, artifact, symbolsGeneration, key, sourceGeneration) {
+  return `${epoch}:${artifact}:${symbolsGeneration}:${key}:${sourceGeneration}`;
 }
 async function ensureCurrentProgramForInvestigation(app, options = {}) {
   // A shared ProgramIndex is intentionally generation-bound: if another
@@ -355,10 +389,13 @@ function createStringEntry(app, key, initialOptions = {}) {
   const controller = new AbortController();
   const epoch = epochOf(app);
   const artifact = artifactIdentityOf(app);
+  const sourceGeneration = artifactSourceGeneration(app);
+  const isCurrent = () => sourceGeneration === artifactSourceGeneration(app)
+    && epoch === epochOf(app) && sameArtifactOrSettled(artifact, artifactIdentityOf(app));
   const entry = {
     controller, waiters:0, settled:false, subscribers:new Set(), result:null, promise:null,
     producerOptions:producerOptions(initialOptions), retryableIncomplete:false,
-    epoch, artifact, evictWhenSettled:false,
+    epoch, artifact, sourceGeneration, progressIsCurrent:isCurrent, evictWhenSettled:false,
   };
   entry.promise = (async () => {
     const targets = stringTargets(app);
@@ -380,14 +417,14 @@ function createStringEntry(app, key, initialOptions = {}) {
       validateRow: canonicalStringResultRow,
       analysisPriority: String(entry.producerOptions.priority || 'user-visible'),
       awaitRequest: requestWithSignal,
-      isStale: () => epoch !== epochOf(app) || !sameArtifactOrSettled(artifact, artifactIdentityOf(app)),
+      isStale: () => !isCurrent(),
       onProgress: (progress) => publishProgress(entry, {
         phase:'strings', region:progress.region,
         done:progress.regionIndex + (progress?.all ? Math.min(1, progress.done / progress.all) : 0), all:targets.length,
       }),
     });
     throwIfAborted(controller.signal);
-    if (epoch !== epochOf(app) || !sameArtifactOrSettled(artifact, artifactIdentityOf(app))) throw Object.assign(new Error('stale shared strings'), { stale:true });
+    if (!isCurrent()) throw Object.assign(new Error('stale shared strings'), { stale:true });
     const rows = table.toArray();
     const skippedIds = [...new Set(res.skippedRegions.map((region) => region.id))];
     Object.assign(rows, {
@@ -412,6 +449,7 @@ function createStringEntry(app, key, initialOptions = {}) {
     Object.defineProperties(rows, {
       __hexEpoch: { value: epoch, enumerable: false, configurable: true },
       __hexArtifact: { value: artifact, enumerable: false, configurable: true },
+      __hexSourceGeneration: { value: sourceGeneration, enumerable: false, configurable: true },
     });
     entry.retryableIncomplete = res.backendIncomplete === true && (res.truncationReason === 'backend-partial' || res.truncationReason === 'backend-malformed');
     app.stringIndex = rows;
@@ -422,6 +460,7 @@ function createStringEntry(app, key, initialOptions = {}) {
     evictSettledEntry(STRING_ENTRIES, app, key, entry);
     return value;
   }).catch((error) => {
+    entry.settled = true;
     const live = mapFor(STRING_ENTRIES, app);
     if (live.get(key) === entry) live.delete(key);
     throw error;
@@ -441,19 +480,25 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
   const controller = new AbortController();
   const epoch = epochOf(app);
   const artifact = artifactIdentityOf(app);
+  const sourceGeneration = artifactSourceGeneration(app);
+  const isCurrent = () => sourceGeneration === artifactSourceGeneration(app)
+    && epoch === epochOf(app) && sameArtifactOrSettled(artifact, artifactIdentityOf(app));
+  let boundSymbolsGeneration = null;
   const entry = {
     controller, waiters:0, settled:false, subscribers:new Set(), result:null, promise:null,
     producerOptions:producerOptions(initialOptions), retryableIncomplete:false,
-    epoch, artifact, evictWhenSettled:false,
+    epoch, artifact, sourceGeneration, evictWhenSettled:false,
+    progressIsCurrent: () => isCurrent() && (boundSymbolsGeneration === null || boundSymbolsGeneration === symbolsGenerationOf(app)),
   };
   const requestedSymbolsGeneration = symbolsGenerationOf(app);
-  const initialCacheKey = programCacheKey(epoch, artifact, requestedSymbolsGeneration, key);
+  const initialCacheKey = programCacheKey(epoch, artifact, requestedSymbolsGeneration, key, sourceGeneration);
   let cacheKey = initialCacheKey;
   entry.promise = (async () => {
     const primary = regions.find((region) => region.section === '__text') || regions[0];
+    let discoveryProgressOpen = true;
     const discovery = app.ensureFunctions?.(primary, {
       signal:controller.signal,
-      onProgress:(progress) => publishProgress(entry, progress),
+      onProgress:(progress) => { if (discoveryProgressOpen) publishProgress(entry, progress); },
       priority:entry.producerOptions.priority,
       budget:entry.producerOptions.budget,
     });
@@ -467,11 +512,21 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
     // Changes after this boundary are still rejected below, so a refinement
     // racing the actual program scan cannot publish a projection against stale
     // symbols (#4487).
-    await discovery;
+    try { await discovery; } finally { discoveryProgressOpen = false; }
     throwIfAborted(controller.signal);
-    if (epoch !== epochOf(app) || !sameArtifactOrSettled(artifact, artifactIdentityOf(app))) throw Object.assign(new Error('stale shared program'), { stale:true });
+    if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
+    // Apple symbol recovery must precede the generation binding and program
+    // scan. The production UX replaces App.ensureProgram with this producer.
+    await app.recoverRangeAppleMetadata?.({
+      signal:controller.signal,
+      priority:entry.producerOptions.priority,
+      budget:entry.producerOptions.budget,
+    });
+    throwIfAborted(controller.signal);
+    if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
     const symbolsGeneration = symbolsGenerationOf(app);
-    const nextCacheKey = programCacheKey(epoch, artifact, symbolsGeneration, key);
+    boundSymbolsGeneration = symbolsGeneration;
+    const nextCacheKey = programCacheKey(epoch, artifact, symbolsGeneration, key, sourceGeneration);
     if (nextCacheKey !== initialCacheKey) {
       const live = mapFor(PROGRAM_ENTRIES, app);
       const existing = live.get(nextCacheKey);
@@ -493,13 +548,14 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
     let remainingBytes = regions.reduce((sum, region) => sum + BigInt(region.size), 0n);
     for (let index = 0; index < regions.length; index++) {
       throwIfAborted(controller.signal);
-      if (epoch !== epochOf(app) || !sameArtifactOrSettled(artifact, artifactIdentityOf(app))) throw Object.assign(new Error('stale shared program'), { stale:true });
+      if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
       if (symbolsGeneration !== symbolsGenerationOf(app)) throw Object.assign(new Error('stale shared program symbols'), { stale:true });
       const region = regions[index], size = BigInt(region.size);
-      const request = app.backend.scanProgram(region.id, (progress) => publishProgress(entry, {
+      let scanProgressOpen = true;
+      const request = app.backend.scanProgram(region.id, (progress) => { if (scanProgressOpen) publishProgress(entry, {
         phase:'program', region:region.id,
         done:index + (progress?.all ? Math.min(1, progress.done / progress.all) : 0), all:regions.length,
-      }), {
+      }); }, {
         architecture:storeValue(app, 'architecture') || app.currentSlice?.()?.capability?.architecture || 'unknown',
         callLimit:splitLimit(calls, size, remainingBytes),
         refLimit:splitLimit(refs, size, remainingBytes),
@@ -508,6 +564,7 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
       });
       try {
         const scan = await requestWithSignal(request, controller.signal);
+        scanProgressOpen = false;
         if (scan && !scan.cancelled) {
           scans.push(scan);
           scannedRefs += await accumulateGlobalRefs(counts, scan, ranges, { signal:controller.signal });
@@ -518,12 +575,14 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
       } catch (error) {
         if (controller.signal.aborted) throw error;
         failures.push(`${region.id}:program-scan-failed`);
+      } finally {
+        scanProgressOpen = false;
       }
       remainingBytes -= size;
     }
     if (app.symbols?.functionStartsComplete !== true) failures.push('function-discovery-incomplete');
     throwIfAborted(controller.signal);
-    if (epoch !== epochOf(app) || !sameArtifactOrSettled(artifact, artifactIdentityOf(app))) throw Object.assign(new Error('stale shared program'), { stale:true });
+    if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
     if (symbolsGeneration !== symbolsGenerationOf(app)) {
       throw Object.assign(new Error('stale shared program symbols'), { stale:true });
     }
@@ -534,6 +593,7 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
     Object.defineProperties(program, {
       __hexEpoch: { value: epoch, enumerable: false, configurable: true },
       __hexArtifact: { value: artifact, enumerable: false, configurable: true },
+      __hexSourceGeneration: { value: sourceGeneration, enumerable: false, configurable: true },
     });
     Object.defineProperty(merged, 'globalReferenceStats', { value:stats, enumerable:false, configurable:true });
     // Permanent caps stay cached, but transient producer failures must not
@@ -550,6 +610,7 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
     evictSettledEntry(PROGRAM_ENTRIES, app, cacheKey, entry);
     return value;
   }).catch((error) => {
+    entry.settled = true;
     const live = mapFor(PROGRAM_ENTRIES, app);
     if (live.get(cacheKey) === entry) live.delete(cacheKey);
     throw error;
@@ -659,15 +720,18 @@ export function installSharedAppArtifacts(app) {
     if (options.signal?.aborted) return Promise.reject(abortError(options.signal));
     const epoch = epochOf(app);
     const artifact = artifactIdentityOf(app);
-    const key = `${epoch}:${artifact}`;
-    const map = pruneStaleEntries(STRING_ENTRIES, app, epoch, artifact);
+    const sourceGeneration = artifactSourceGeneration(app);
+    const key = `${epoch}:${artifact}:${sourceGeneration}`;
+    const map = pruneStaleEntries(STRING_ENTRIES, app, epoch, artifact, sourceGeneration);
     // Only a complete artifact short-circuits: a pinned partial would make a
     // transient backend gap permanent (#5337). External preset caches without
     // stamps remain compatible (#5279); stamped caches must match epoch & artifact.
     const cachedStrings = app.stringIndex;
     const stringsStampMatches = (cachedStrings?.__hexEpoch === undefined && cachedStrings?.__hexArtifact === undefined)
       || (cachedStrings?.__hexEpoch === epoch && cachedStrings?.__hexArtifact === artifact);
-    if (cachedStrings?.complete === true && stringsStampMatches) return Promise.resolve(cachedStrings);
+    const stringsSourceMatches = cachedStrings?.__hexSourceGeneration === sourceGeneration
+      || (cachedStrings?.__hexSourceGeneration === undefined && sourceGeneration === 1);
+    if (cachedStrings?.complete === true && stringsStampMatches && stringsSourceMatches) return Promise.resolve(cachedStrings);
     let entry = liveEntry(map, key, map.get(key));
     if (!entry) {
       entry = createStringEntry(app, key, options);
@@ -693,13 +757,16 @@ export function installSharedAppArtifacts(app) {
     const epoch = epochOf(app);
     const artifact = artifactIdentityOf(app);
     const key = regions.map((region) => region.id).join('|');
-    const mapKey = programCacheKey(epoch, artifact, symbolsGenerationOf(app), key);
-    const map = pruneStaleEntries(PROGRAM_ENTRIES, app, epoch, artifact);
+    const sourceGeneration = artifactSourceGeneration(app);
+    const mapKey = programCacheKey(epoch, artifact, symbolsGenerationOf(app), key, sourceGeneration);
+    const map = pruneStaleEntries(PROGRAM_ENTRIES, app, epoch, artifact, sourceGeneration);
     const cachedProgram = app.program;
     const programStampMatches = (cachedProgram?.__hexEpoch === undefined && cachedProgram?.__hexArtifact === undefined)
       || (cachedProgram?.__hexEpoch === epoch && cachedProgram?.__hexArtifact === artifact);
+    const programSourceMatches = cachedProgram?.__hexSourceGeneration === sourceGeneration
+      || (cachedProgram?.__hexSourceGeneration === undefined && sourceGeneration === 1);
     if (cachedProgram && app.programKey === key && cachedProgram.gen === app.symbols?.gen && cachedProgram.globalReferenceStats
-      && cachedProgram.completeness?.complete === true && programStampMatches) return Promise.resolve(cachedProgram);
+      && cachedProgram.completeness?.complete === true && programStampMatches && programSourceMatches) return Promise.resolve(cachedProgram);
     let entry = liveEntry(map, mapKey, map.get(mapKey));
     if (!entry) {
       entry = createProgramEntry(app, key, regions, options);

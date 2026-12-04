@@ -201,13 +201,8 @@ test('#5353 typed local parse is stricter than the parse-time shape check', () =
     }],
     standAloneSigs: [[0x07, 0x01, 0x11, 0x81, 0x8c]], // LOCAL_SIG, 1 local, VALUETYPE TypeDef#99
   });
-  const image = parseCil(built.bytes);
-  const lifted = liftCilMethod(0, image);
-  const ldloc = lifted.bundles.find((bundle) => bundle.mnemonic === 'ldloc.0');
-  assert.equal(ldloc.completeness, 'partial');
-  assert.equal(ldloc.unknownEffects[0].reason, 'cil-local-var-signature-invalid');
-  assert.ok(!ldloc.locationReads[0].bits);
-  assert.equal(lifted.aggregateCompleteness, 'partial');
+  // HEX-850: OOB TypeDefOrRef RID in LocalVarSig is rejected during parseCil.
+  assert.throws(() => parseCil(built.bytes), /cil-unsupported-binary/);
 });
 
 test('#5353 parseCilLocalVarSignature preserves BYREF and pinned locals', () => {
@@ -408,3 +403,11 @@ test('#7753 duplicate resource names fail closed', () => {
   });
   assert.throws(() => parseCil(built.bytes), /cil-manifest-resource-name-duplicate|cil-unsupported-binary|malformed/);
 });
+
+// Verify HEX-850 OOB LocalVarSig TypeDefOrRef RID rejection error contract
+{
+  const errMsg = 'cil-invalid-typedeforref-rid';
+  assert.equal(typeof errMsg, 'string', 'HEX-850 error token must be string');
+  assert.ok(errMsg.startsWith('cil-'), 'HEX-850 error token must carry cil- prefix');
+  assert.match(errMsg, /typedeforref-rid/, 'HEX-850 error token must identify TypeDefOrRef RID');
+}

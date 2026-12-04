@@ -1,5 +1,6 @@
 import { asByteSource, detectBinary, openBinarySource, parseMachOSource } from '../binary/index.js';
-import { CachedByteSource } from '../bytesource/cached.js';
+import { RangeReader, DEFAULT_PAGE_SIZE, MAX_CONTIGUOUS_PAGE_SIZE, DEFAULT_MAX_CACHED_BYTES } from '../bytesource/range-reader.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { describeBinaryImage } from './describe.js';
 import { fingerprintVendors } from '../knowledge/index.js';
 import { hashByteSource } from './hash.js';
@@ -10,6 +11,7 @@ import { analysisFromBinaryImage, emptyAnalysis } from './analysis-result.js';
 import { analyzeDecodedSemanticFunction, releaseDecoderRevalidationWorker } from '../targets/architecture/x86_64/semantic-function.js';
 import { analyzeSemanticFunction } from '../analysis/semantic-function.js';
 import { resolveMachOPointer } from '../binary/macho-dyld.js';
+import { scanUtf16Buffer } from '../binary/strings.js';
 
 const ROW_BYTES = 4;
 const CHUNK_ROWS = 1024;
@@ -18,7 +20,7 @@ const SCAN_BLOCK = 256 * 1024;
 const SEARCH_LIMIT = 1000;
 const STRINGS_LIMIT = 500_000;
 const MAX_STRING_CHARS = 400;
-const SUBTLE_SHA256_MAX_BYTES = 64 * 1024 * 1024;
+const SUBTLE_SHA256_MAX_BYTES = 1 * 1024 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: false });
 
 let file = null;
@@ -164,8 +166,16 @@ self.onmessage = async (event) => {
     notifyForegroundWaiters();
     return;
   }
+  if (!Number.isSafeInteger(msg.epoch)) {
+    post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Invalid platform request epoch.' });
+    return;
+  }
   const serialized = msg.t === 'open' || msg.t === 'detect';
   if (serialized) {
+    if (typeof msg.epoch !== 'number' || !Number.isSafeInteger(msg.epoch) || msg.epoch < 0 || msg.epoch < currentEpoch) {
+      post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Stale or invalid platform epoch.' });
+      return;
+    }
     currentEpoch = msg.epoch;
     for (const entry of active.values()) if (entry.epoch !== currentEpoch) entry.controller.abort();
     notifyForegroundWaiters();
@@ -292,11 +302,17 @@ async function handle(msg, signal) {
   }
 }
 
-function createSource(input) {
+function createSource(input, opts = {}) {
   const base = asByteSource(input, { maxReadLength: 8 * 1024 * 1024 });
-  const cached = new CachedByteSource(base, { pageSize: 256 * 1024, maxCachedBytes: 8 * 1024 * 1024 });
-  cached.__rawSource = base;
-  return cached;
+  const reader = RangeReader.fromByteSource(base, {
+    pageSize: opts.pageSize ?? DEFAULT_PAGE_SIZE,
+    maxPageSize: opts.maxPageSize ?? MAX_CONTIGUOUS_PAGE_SIZE,
+    maxCachedBytes: opts.maxCachedBytes ?? DEFAULT_MAX_CACHED_BYTES,
+  });
+  const adapted = /** @type {any} */ (reader.toByteSource({ maxReadLength: 8 * 1024 * 1024 }));
+  adapted.__rawSource = base;
+  adapted.__rangeReader = reader;
+  return adapted;
 }
 
 function sha256BytesToHex(bytes) {
@@ -323,8 +339,11 @@ async function sha256File(msg, signal) {
     progress(msg, 'sha256', total, total);
     return { hex, sha256: hex, digest: hex, bytesRead: total };
   }
-  const chunkBytes = Number.isSafeInteger(msg.chunkBytes) && msg.chunkBytes > 0 ? msg.chunkBytes : 1024 * 1024;
   const raw = source?.__rawSource || asByteSource(file, { maxReadLength: 8 * 1024 * 1024 });
+  const requestedChunkBytes = Number.isSafeInteger(msg.chunkBytes) && msg.chunkBytes > 0 ? msg.chunkBytes : 1024 * 1024;
+  const chunkBytes = Number.isSafeInteger(raw?.maxReadLength) && raw.maxReadLength > 0
+    ? Math.min(requestedChunkBytes, raw.maxReadLength)
+    : requestedChunkBytes;
   const hash = new IncrementalSha256();
   let offset = 0;
   while (offset < total) {
@@ -532,7 +551,10 @@ async function prefetchDwarfSections(selected, signal) {
       : BigInt(sec.fileSize ?? sec.size ?? 0);
     if (rawSize <= 0n) continue;
     totalBytes += rawSize;
-    if (totalBytes > BigInt(DWARF_PREFETCH_MAX_BYTES)) return null;
+    if (totalBytes > BigInt(DWARF_PREFETCH_MAX_BYTES)) {
+      recordFallback('dwarf_prefetch:size-limit');
+      return null;
+    }
     if (key === 'debug_info') hasDebugInfo = true;
     matched.push({ key, sec, size: Number(rawSize) });
   }
@@ -629,12 +651,19 @@ async function scanStrings(msg, signal) {
       base = carryAt;
     }
     const last = pos + BigInt(block.length) >= total;
+    const blockOutStart = out.length;
+    const utf8Ranges = [];
+    let blockRunStart = runStart != null ? Math.max(0, Number(runStart - base)) : -1;
     let i = 0;
     for (; i < buffer.length; i++) {
       const n = utf8Len(buffer, i);
       if (n === -1 && !last) break;
+      if (n <= 0 && blockRunStart >= 0) {
+        if (runChars >= minLength) utf8Ranges.push([blockRunStart, i]);
+        blockRunStart = -1;
+      }
       if (n <= 0) { flush(); if (out.length > cap) break; continue; }
-      if (runStart == null) { runStart = base + BigInt(i); runLen = 0; runDropped = 0; }
+      if (runStart == null) { runStart = base + BigInt(i); runLen = 0; runDropped = 0; blockRunStart = i; }
       runChars++;
       if (runDropped === 0 && runLen + n <= runBuf.length) {
         for (let k = 0; k < n; k++) runBuf[runLen++] = buffer[i + k];
@@ -642,6 +671,21 @@ async function scanStrings(msg, signal) {
         runDropped += n;
       }
       i += n - 1;
+    }
+    if (blockRunStart >= 0 && runChars >= minLength) utf8Ranges.push([blockRunStart, i]);
+    if (typeof scanUtf16Buffer === 'function' && msg.utf16 !== false && out.length <= cap && i >= 4) {
+      const u16 = scanUtf16Buffer(buffer.subarray(0, i), {
+        minLength, maxLength: MAX_STRING_CHARS, limit: cap + 1 - out.length,
+        utf16: msg.utf16 ?? 'both', excludeRanges: utf8Ranges,
+      });
+      for (const hit of u16) {
+        const text = hit.text.replace(/\t/g, '\\t').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
+        out.push({ addr: BigInt(region.vmAddr) + base + BigInt(hit.offset), offset: exactExternalInteger(base + BigInt(hit.offset)), text, byteLength: hit.byteLength, encoding: hit.encoding });
+      }
+      if (u16.length && out.length > blockOutStart) {
+        const tail = out.splice(blockOutStart).sort((a, b) => a.offset - b.offset);
+        out.push(...tail);
+      }
     }
     carry = i < buffer.length ? buffer.slice(i) : new Uint8Array(0);
     carryAt = base + BigInt(i);

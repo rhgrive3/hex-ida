@@ -65,7 +65,6 @@ export function createMachOMetadataBudget(image, options = {}) {
   };
   const meta = metadataOf(image);
   meta.limits = { ...limits }; meta.used = used;
-  let nextTimeCheck = 1024;
   // Budget exhaustion is irreversible for this instance, unlike partial metadata.
   let stopped = options.stopped === true;
   const stop = (reason) => { stopped = true; markMachOMetadataPartial(image, `budget:${reason}`); return false; };
@@ -92,10 +91,8 @@ export function createMachOMetadataBudget(image, options = {}) {
       const cEstimatedHeapBytes = metadataCost(cost.estimatedHeapBytes);
       if (cEstimatedHeapBytes === null) return stop(`${reason}:estimatedHeapBytes`);
 
-      if (used.operations + cOperations >= nextTimeCheck) {
-        nextTimeCheck = used.operations + cOperations + 1024;
-        if (limits.wallClockMs !== Infinity && Date.now() - started > limits.wallClockMs) return stop('wall-clock');
-      }
+      // An explicitly enabled deadline is checked against one elapsed sample.
+      if (limits.wallClockMs !== Infinity && Date.now() - started > limits.wallClockMs) return stop('wall-clock');
 
       const nInputBytes = used.inputBytes + cInputBytes;
       if (!Number.isSafeInteger(nInputBytes) || nInputBytes > limits.inputBytes) return stop(`${reason}:inputBytes`);

@@ -359,6 +359,7 @@ export const EVIDENCE = deepFreeze({
    * クラス表の無いアプリ（ゲーム本体が C++）で、裏取りの手段はこれしかない。
    */
   'fn-formula-verified': { lr: 20,  family: FAMILY.VERIFIED, kind: 'verified', id: true },
+  'fn-formula-imm-match': { lr: 2.2, family: FAMILY.USAGE,   kind: 'inference', id: false },
   // すでに特定できている値を触っている＝目的に結びついている
   'fn-touches-field':   { lr: 14,   family: FAMILY.VERIFIED, kind: 'verified', id: true },
   'fn-writes-field':    { lr: 26,   family: FAMILY.VERIFIED, kind: 'verified', id: true },
@@ -373,8 +374,8 @@ export const EVIDENCE = deepFreeze({
   'fn-numeric':         { lr: 2.2,  family: FAMILY.USAGE,    kind: 'fact' },
   'fn-called-often':    { lr: 1.7,  family: FAMILY.USAGE,    kind: 'fact' },
   'fn-too-large':       { lr: 0.45, family: FAMILY.USAGE,    kind: 'inference' },
-  'fn-caller-match':    { lr: 2.6,  family: FAMILY.CONTEXT,  kind: 'fact', id: true },
-  'fn-callee-match':    { lr: 2.8,  family: FAMILY.CONTEXT,  kind: 'fact', id: true },
+  'fn-caller-match':    { lr: 2.6,  family: FAMILY.CONTEXT,  kind: 'inference', id: false },
+  'fn-callee-match':    { lr: 2.8,  family: FAMILY.CONTEXT,  kind: 'inference', id: false },
   'fn-callee-candidate':{ lr: 1.85, family: FAMILY.CONTEXT,  kind: 'inference', id: false },
   'fn-va-locality-core': { lr: 2.2, family: FAMILY.CONTEXT,  kind: 'inference', id: false },
 
@@ -631,17 +632,18 @@ function namesBehaviour(text) {
   if (/^(?:(?:virtual|static|inline|const|constexpr|extern|unsigned|signed|volatile|override)\s+)*(?:void|bool|char|short|int|long|float|double|size_t|u?int(?:8|16|32|64)_t|auto|[A-Z]\w*(?:<[^>]+>)?)\s*[*&]?\s*[A-Za-z_~]\w*\s*\([^)]*\)(?:\s*(?:const|noexcept|override|final))*\s*;?$/.test(stripped)) return false;
   if (/^(?:[12][A-Za-z_]\w*\([^)]*\)|(?:SIGNAL|SLOT)\s*\(.+\))$/.test(stripped)) return false;
   // Objective-C メソッドシグネチャ・ブロック名
-  if (/^[-+]\[[A-Za-z_]\w*(?:\([^)]*\))?\s+[A-Za-z0-9_:]+\](?:_block_invoke\w*)?$/.test(stripped)) return false;
-  // 日本語の会話文・確認ダイアログ・エラーログ・複数行UI説明文は処理名指しではない（計算式は残す）
-  if (/[ぁ-んァ-ヶ一-龥]/.test(stripped) && !/[×÷]/.test(stripped)) {
+  if (/^(?:_+\d+)?[-+]\[[A-Za-z_]\w*(?:\([^)]*\))?\s+[A-Za-z0-9_:]+\](?:_block_invoke\w*)?$/.test(stripped)) return false;
+  const printfSpecRe = /(?<!%)%(?:[1-9]\d*\$)?[-+#0]*(?:\*|\d+)?(?:\.(?:\*|\d+))?(?:(?:hh|ll|[hlztjL])?[diuoxXfFeEgGsc]|@)(?![A-Za-z0-9_])/;
+  // 日本語の会話文・確認ダイアログ・エラーログ・複数行UI説明文は処理名指しではない（計算式・書式指定子付きは残す）
+  if (/[ぁ-んァ-ヶ一-龥]/.test(stripped) && !/[×÷]/.test(stripped) && !printfSpecRe.test(stripped)) {
     // 疑問文・感嘆文・丁寧語/口語終止（〜ますか？ / 〜です！ / 〜よ！ / 〜ください / 〜見つかりません 等）
     if (/(?:ますか|ませんか|でしょうか|ください|ですよ|だよ|いるよ|ないよ|見つかりません|できません|ありません|上がりません|足りません|足りないよ|ませんでした|でした|です|ます)(?:[。！!？?]|（[^）]{1,40}）|\([^)]{1,40}\))*$/.test(stripped)) return false;
     if (/[？?！!]$/.test(stripped) && /[ぁ-ん]{2,}/.test(stripped)) return false;
     // 改行を含む複数行の日本語説明文・ヘルプ文（書式指定子を含まない）
-    if (/\r?\n/.test(stripped) && !/%[0-9.*hlLzjt]*[diuoxXfFeEgGsc@]/.test(stripped)) return false;
+    if (/\r?\n/.test(stripped)) return false;
   }
   // 実 printf / ObjC 書式指定子があれば人に見せる文言（%20p 等の URL エンコード・ポインタ指定子は除外）
-  if (/(?<!%)%(?:[1-9]\d*\$)?[-+#0]*(?:\*|\d+)?(?:\.(?:\*|\d+))?(?:(?:hh|ll|[hlztjL])?[diuoxXfFeEgGsc]|@)(?![A-Za-z0-9_])/.test(s)) return true;
+  if (printfSpecRe.test(s)) return true;
   // 配列添字付きコード識別子（例: cdef_y_pri_strength[i]）
   if (/^[A-Za-z_][\w.]*\[[^\]]+\]$/.test(s)) return false;
   // 空白も日本語も持たない単一のコード識別子・ドット/スラッシュキー・マングル名・URL エンコード片
@@ -745,7 +747,17 @@ const REGISTERED_CODE_GROUP = (() => {
 export function fuse(items, opts) {
   const o = opts || {};
   const evidenceTable = resolveEvidenceTableV2(o.evidenceTable);
-  const familyLogCapMap = evidenceTable ? evidenceTable.familyLogCaps : FAMILY_LOG_CAP;
+  const familyLogCapMap = (() => {
+    const base = evidenceTable ? { ...evidenceTable.familyLogCaps } : { ...FAMILY_LOG_CAP };
+    if (o.familyCaps && typeof o.familyCaps === 'object') {
+      for (const [fam, capVal] of Object.entries(o.familyCaps)) {
+        if (typeof capVal === 'number' && Number.isFinite(capVal) && capVal > 1) {
+          base[fam] = LN(capVal);
+        }
+      }
+    }
+    return base;
+  })();
   /*
    * 事前オッズは候補の数から決める。ここで大事なのは、選択肢の中に
    * **「どれでもない」** を必ず入れておくこと。値が 5 個しかないバイナリで
@@ -814,9 +826,33 @@ export function fuse(items, opts) {
       };
       const rawDelta = LN(Math.max(1e-6, item.lr)) * strength;
       const entry = { item, rawDelta, absDelta: Math.abs(rawDelta) };
-      if (item.id) identifying.push(entry);
-      else corroborating.push(entry);
+      identifying.push(entry); // temporary staging for pre-pooling
     }
+  }
+
+  // Pre-pool positive entries by strongest rawDelta first (independent of id flag), preserving all counter-evidence (rawDelta <= 0).
+  const staged = identifying.splice(0, identifying.length);
+  const posStaged = staged.filter((e) => e.rawDelta > 0).sort((a, b) => (b.rawDelta - a.rawDelta) || (a.item.code < b.item.code ? -1 : a.item.code > b.item.code ? 1 : 0));
+  const negStaged = staged.filter((e) => e.rawDelta <= 0);
+  const preSeenSourceKeys = new Set();
+  const preSeenCorrGroups = new Set();
+  const keptEntries = [...negStaged];
+  for (const e of posStaged) {
+    const srcKey = typeof e.item.detail?.sourceKey === 'string' && e.item.detail.sourceKey ? e.item.detail.sourceKey : null;
+    if (srcKey) {
+      if (preSeenSourceKeys.has(srcKey)) continue;
+      preSeenSourceKeys.add(srcKey);
+    }
+    const corrGrp = CODE_TO_CORRELATED_GROUP.get(e.item.code);
+    if (corrGrp) {
+      if (preSeenCorrGroups.has(corrGrp)) continue;
+      preSeenCorrGroups.add(corrGrp);
+    }
+    keptEntries.push(e);
+  }
+  for (const e of keptEntries) {
+    if (e.item.id) identifying.push(e);
+    else corroborating.push(e);
   }
   /*
    * 目的に結びつける証拠を先に処理する。そのあとで、裏打ちの証拠を
@@ -827,15 +863,34 @@ export function fuse(items, opts) {
   identifying.sort(byAbsDelta);
   corroborating.sort(byAbsDelta);
 
+  const posPerGroup = new Map();
+  const seenSourceKeys = new Set();
+  const seenCorrelatedGroups = new Set();
+  const GROUP_LOG_CAP = {
+    [GROUP.METADATA]: Math.log(9600),
+    [GROUP.DATAFLOW]: Math.log(6000),
+  };
+
   const apply = (entry, scale) => {
     const it = entry.item;
     const family = it.family || FAMILY.CONTEXT;
     const key = family + ':' + it.code;
+    const sourceKey = typeof it.detail?.sourceKey === 'string' && it.detail.sourceKey ? it.detail.sourceKey : null;
 
     // 1 件の効き（対数オッズ）。打ち消す証拠（delta <= 0）は重複割引・上限の消費を行わない。
     let delta = entry.rawDelta;
     let nth = 0;
     if (delta > 0) {
+      // 同一観測出所（sourceKey）または同一相関グループから派生した複数の正証拠は最強の1件にプーリングし、独立グループ水増しを防ぐ。
+      if (sourceKey) {
+        if (seenSourceKeys.has(sourceKey)) return 0;
+        seenSourceKeys.add(sourceKey);
+      }
+      const corrGrp = CODE_TO_CORRELATED_GROUP.get(it.code);
+      if (corrGrp) {
+        if (seenCorrelatedGroups.has(corrGrp)) return 0;
+        seenCorrelatedGroups.add(corrGrp);
+      }
       nth = counted.get(key) || 0;
       counted.set(key, nth + 1);
       delta *= damping(nth, family) * scale;
@@ -845,6 +900,15 @@ export function fuse(items, opts) {
       const posAlready = posPerFamily.get(family) || 0;
       const room = Math.max(0, cap - posAlready);
       if (delta > room) delta = room;
+
+      // 同一出どころグループ（例: METADATA の NAME+CONTEXT 跨ぎ）の上限を強制し、相関証拠の積算膨張を防ぐ。
+      const g = canonicalRegisteredGroup(it.code);
+      if (g && Object.hasOwn(GROUP_LOG_CAP, g)) {
+        const gAlready = posPerGroup.get(g) || 0;
+        const gRoom = Math.max(0, GROUP_LOG_CAP[g] - gAlready);
+        if (delta > gRoom) delta = gRoom;
+        posPerGroup.set(g, gAlready + delta);
+      }
       posPerFamily.set(family, posAlready + delta);
     }
     perFamily.set(family, (perFamily.get(family) || 0) + delta);
@@ -1487,4 +1551,51 @@ function resolveEvidenceTableV2(tableObj) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Shared correlated-evidence pooling helper (production + training parity).
+ * Positive items sharing the same observation provenance (`detail.sourceKey`)
+ * or correlation group keep only the strongest positive log-odds contribution;
+ * counter-evidence (lr < 1) is always preserved without suppression.
+ */
+export const CORRELATED_EVIDENCE_GROUPS = Object.freeze({
+  'call-graph-edge': Object.freeze(['fn-callee-match', 'fn-callee-candidate', 'fn-caller-match', 'fn-va-locality-core', 'fn-caller-write-target']),
+});
+
+const CODE_TO_CORRELATED_GROUP = (() => {
+  const m = new Map();
+  for (const [grp, codes] of Object.entries(CORRELATED_EVIDENCE_GROUPS)) {
+    for (const c of codes) m.set(c, grp);
+  }
+  return m;
+})();
+
+export function poolCorrelatedEvidence(items = [], { groupOfCode = (code) => CODE_TO_CORRELATED_GROUP.get(code) || null, maxSingleLr = 200 } = {}) {
+  const bestByKey = new Map();
+  const preserved = [];
+  const wrapPreservingProvenance = (it, lr) => {
+    if (lr === it.lr || !FACTORY_PROVENANCE.has(it)) return it;
+    return evidence(it.code, it.strength, it.detail, lr);
+  };
+  for (const it of items || []) {
+    if (!it || typeof it !== 'object') continue;
+    const rawLr = typeof it.lr === 'number' && Number.isFinite(it.lr) ? it.lr : 1;
+    const lr = rawLr > 1 ? Math.min(rawLr, maxSingleLr) : rawLr;
+    const outItem = wrapPreservingProvenance(it, lr);
+    if (lr <= 1) {
+      preserved.push(outItem);
+      continue;
+    }
+    const provKey = typeof it.detail?.sourceKey === 'string' && it.detail.sourceKey
+      ? `src:${it.detail.sourceKey}`
+      : (typeof groupOfCode === 'function' ? groupOfCode(it.code) : null);
+    if (!provKey) {
+      preserved.push(outItem);
+      continue;
+    }
+    const prev = bestByKey.get(provKey);
+    if (!prev || lr > prev.lr) bestByKey.set(provKey, { lr, item: outItem });
+  }
+  return preserved.concat([...bestByKey.values()].map((x) => x.item));
 }

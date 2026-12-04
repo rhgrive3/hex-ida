@@ -687,10 +687,15 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
           `一部の結果です（${scanned}/${total} 領域を検索済み）。まだ検索していない領域に「無い」とは判断しません。`,
           `Partial result: scanned ${scanned}/${total} regions; unscanned regions are not treated as negative evidence.`,
         );
+        const hasMoreRegions = scanned < total
+          || (Array.isArray(result.status?.unscannedRegions) && result.status.unscannedRegions.length > 0)
+          || (Array.isArray(result.status?.partiallyScannedRegions) && result.status.partiallyScannedRegions.length > 0);
         return statusNotice(result.status?.reason || 'partial-strings', /** @type {any} */ ({
           lead,
-          actionLabel: text('続きを調べる', 'Continue scanning'),
-          onAction: () => { pendingVirtualState = null; void run({ continueScan:true }); },
+          ...(hasMoreRegions ? {
+            actionLabel: text('続きを調べる', 'Continue scanning'),
+            onAction: () => { pendingVirtualState = null; void run({ continueScan:true }); },
+          } : {}),
         }));
       };
       if (!items.length) {

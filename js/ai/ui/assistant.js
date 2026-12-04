@@ -272,6 +272,7 @@ export function installAssistant(app, ui) {
   let resizeTimer = 0;
   const onResize = () => {
     clearTimeout(resizeTimer);
+    // clock-ok: UI resize debounce timer
     resizeTimer = setTimeout(applyLayout, 100);
   };
   window.addEventListener('resize', onResize, { passive: true });

@@ -55,7 +55,12 @@ export async function startParentDevWorkerRuntime(options = {}) {
       skillList:()=>skillRegistry.list(), skillDescribe:(args)=>skillRegistry.describe(args), skillInstallCandidate:(args)=>skillRegistry.installCandidate(args?.manifest??args), skillValidateCandidate:(args,opts={})=>skillRegistry.validateCandidate({...args,signal:opts.signal}), skillActivate:(args)=>skillRegistry.activate(args), skillRollback:(args)=>skillRegistry.rollback(args), skillRun:(args,opts={})=>skillRegistry.run({...args,signal:opts.signal}),
       poolStatus:()=>workerPool.status(), poolProvision:(args)=>workerPool.provision(args), poolClaim:(args,opts={})=>poolCompletionBridge.claim(args,opts), poolCreateChat:(args)=>workerPool.createChat(args), poolStart:(args)=>workerPool.start(args), poolObserve:(args)=>workerPool.observe(args), poolResult:(args)=>workerPool.result(args), poolFollowup:(args)=>workerPool.followup(args), poolNudge:(args)=>workerPool.nudge(args), poolStop:(args)=>workerPool.stop(args), poolRelease:(args)=>poolCompletionBridge.release(args),
       taskGraphStart:(args)=>taskGraphHost.start(args), taskGraphStatus:(args)=>taskGraphHost.status(args), taskGraphTaskResult:(args)=>taskGraphHost.taskResult(args), taskGraphCancel:(args)=>taskGraphHost.cancel(args),
-      close(){poolCompletionBridge.close();taskGraphHost.close();workerPool.close();coordinator.close();},
+      close(){
+        try { poolCompletionBridge.close(); } catch { recordFallback('parent-worker-runtime:close_bridge'); }
+        if (ownsTaskGraphHost && taskGraphHost) { try { taskGraphHost.close(); } catch { recordFallback('parent-worker-runtime:close_graph'); } }
+        if (ownsWorkerPool && workerPool) { try { workerPool.close(); } catch { recordFallback('parent-worker-runtime:close_pool'); } }
+        try { coordinator.close(); } catch { recordFallback('parent-worker-runtime:close_coordinator'); }
+      },
     });
   } catch(error) {
     if (ownsTaskGraphHost && taskGraphHost) try { taskGraphHost.close(); } catch { recordFallback('parent-worker-runtime:catch_L60'); }

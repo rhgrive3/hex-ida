@@ -1,0 +1,665 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import {
+  STRATA,
+  buildCorpus,
+  extractElfFunctions,
+  extractMachoFunctions,
+  stratumOf,
+} from '../../tools/decompiler/corpus/build-corpus.mjs';
+import {
+  checkClangSyntaxC,
+  checkClangSyntaxCAsync,
+  classifyClangError,
+  compareCorpusReports,
+  isEmptyDecompiledOutput,
+  measureCorpus,
+  runNativeCorpus,
+} from '../../tools/decompiler/quality/measure.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+
+function encodeUleb128(value) {
+  const bytes = [];
+  let v = value;
+  do {
+    let b = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) b |= 0x80;
+    bytes.push(b);
+  } while (v !== 0);
+  return bytes;
+}
+
+function buildSyntheticMacho64() {
+  // Header (32) + LC_SEGMENT_64 with 1 section (72 + 80 = 152) + LC_FUNCTION_STARTS (16) = 200 bytes
+  const headerSize = 32;
+  const segCmdSize = 72 + 80;
+  const fnStartsCmdSize = 16;
+  const textOff = 256;
+  const textWords = [
+    0xd65f03c0, // func0: ret (1 word)
+    0x52800020, 0xd65f03c0, // func1: mov w0, #1; ret (2 words)
+  ];
+  const textSize = textWords.length * 4;
+  const fnStartsOff = 320;
+  const uleb = [
+    ...encodeUleb128(textOff), // func0 at file offset 256
+    ...encodeUleb128(4), // func1 at file offset 260
+    0x00,
+  ];
+  const buf = Buffer.alloc(400);
+
+  // mach_header_64
+  buf.writeUInt32LE(0xfeedfacf, 0); // MH_MAGIC_64
+  buf.writeUInt32LE(0x0100000c, 4); // CPU_TYPE_ARM64
+  buf.writeUInt32LE(2, 16); // ncmds = 2
+  buf.writeUInt32LE(segCmdSize + fnStartsCmdSize, 20); // sizeofcmds
+
+  // LC_SEGMENT_64 (__TEXT)
+  let o = headerSize;
+  buf.writeUInt32LE(0x19, o); // LC_SEGMENT_64
+  buf.writeUInt32LE(segCmdSize, o + 4);
+  buf.write('__TEXT', o + 8, 'ascii');
+  buf.writeBigUInt64LE(0x100000000n, o + 24); // vmaddr
+  buf.writeBigUInt64LE(0x4000n, o + 32); // vmsize
+  buf.writeBigUInt64LE(0n, o + 40); // fileoff
+  buf.writeBigUInt64LE(400n, o + 48); // filesize
+  buf.writeUInt32LE(1, o + 64); // nsects
+
+  // section_64 (__text, __TEXT)
+  const s = o + 72;
+  buf.write('__text', s, 'ascii');
+  buf.write('__TEXT', s + 16, 'ascii');
+  buf.writeBigUInt64LE(0x100000000n + BigInt(textOff), s + 32); // addr
+  buf.writeBigUInt64LE(BigInt(textSize), s + 40); // size
+  buf.writeUInt32LE(textOff, s + 48); // offset
+
+  // LC_FUNCTION_STARTS
+  const f = o + segCmdSize;
+  buf.writeUInt32LE(0x26, f); // LC_FUNCTION_STARTS
+  buf.writeUInt32LE(fnStartsCmdSize, f + 4);
+  buf.writeUInt32LE(fnStartsOff, f + 8); // dataoff
+  buf.writeUInt32LE(uleb.length, f + 12); // datasize
+
+  for (let i = 0; i < textWords.length; i++) {
+    buf.writeUInt32LE(textWords[i], textOff + i * 4);
+  }
+  for (let i = 0; i < uleb.length; i++) {
+    buf[fnStartsOff + i] = uleb[i];
+  }
+  return buf;
+}
+
+function buildSyntheticElf64({ eShentsize = 64, duplicateSameAddr = false } = {}) {
+  // Layout:
+  // 0..63: ELF64 header
+  // 64..79: .text (16 bytes = 4 words)
+  // 80..127: .strtab ("", "fn_a", "fn_a_alias", "fn_b")
+  // 128..199: .symtab (3 symbols * 24 bytes = 72 bytes)
+  // 256..511: 4 section headers * 64 bytes (null, .text, .strtab, .symtab)
+  const buf = Buffer.alloc(600);
+  // e_ident
+  buf[0] = 0x7f; buf[1] = 0x45; buf[2] = 0x4c; buf[3] = 0x46;
+  buf[4] = 2; // ELFCLASS64
+  buf[5] = 1; // ELFDATA2LSB
+  buf.writeUInt16LE(183, 18); // EM_AARCH64
+  buf.writeBigUInt64LE(256n, 40); // e_shoff
+  buf.writeUInt16LE(eShentsize, 58); // e_shentsize
+  buf.writeUInt16LE(4, 60); // e_shnum
+
+  // .text instructions at offset 64 (addr 0x1000)
+  for (let i = 0; i < 4; i++) {
+    buf.writeUInt32LE(0xd65f03c0, 64 + i * 4);
+  }
+
+  // .strtab at offset 80
+  const strtab = '\0fn_a\0fn_a_alias\0fn_b\0';
+  buf.write(strtab, 80, 'utf8');
+
+  // .symtab at offset 128 (entries of 24 bytes)
+  const writeSym = (idx, stName, stInfo, stShndx, stValue, stSize) => {
+    const o = 128 + idx * 24;
+    buf.writeUInt32LE(stName, o);
+    buf[o + 4] = stInfo;
+    buf.writeUInt16LE(stShndx, o + 6);
+    buf.writeBigUInt64LE(stValue, o + 8);
+    buf.writeBigUInt64LE(stSize, o + 16);
+  };
+  writeSym(0, 1, 0x12, 1, 0x1000n, 8n); // fn_a at 0x1000, size 8
+  if (duplicateSameAddr) {
+    // Same stValue (0x1000) with different size (4): must be deduplicated
+    writeSym(1, 6, 0x12, 1, 0x1000n, 4n);
+  } else {
+    writeSym(1, 17, 0x12, 1, 0x1008n, 8n);
+  }
+  writeSym(2, 17, 0x12, 1, 0x1008n, 8n); // fn_b at 0x1008
+
+  // Section headers at offset 256
+  const writeShdr = (idx, type, flags, addr, offset, size, link, entsize) => {
+    const o = 256 + idx * 64;
+    buf.writeUInt32LE(type, o + 4);
+    buf.writeBigUInt64LE(flags, o + 8);
+    buf.writeBigUInt64LE(addr, o + 16);
+    buf.writeBigUInt64LE(offset, o + 24);
+    buf.writeBigUInt64LE(size, o + 32);
+    buf.writeUInt32LE(link, o + 40);
+    buf.writeBigUInt64LE(entsize, o + 56);
+  };
+  writeShdr(0, 0, 0n, 0n, 0n, 0n, 0, 0n); // SHT_NULL
+  writeShdr(1, 1, 0x6n, 0x1000n, 64n, 16n, 0, 0n); // .text (SHF_EXECINSTR)
+  writeShdr(2, 3, 0n, 0n, 80n, BigInt(strtab.length), 0, 0n); // .strtab
+  writeShdr(3, 2, 0n, 0n, 128n, 72n, 2, 24n); // .symtab (SHT_SYMTAB)
+  return buf;
+}
+
+test('WO1-Q: stratumOf maps all 5 WO1 §4.1 strata accurately', () => {
+  assert.equal(stratumOf(0), null);
+  assert.equal(stratumOf(1), '1-16');
+  assert.equal(stratumOf(16), '1-16');
+  assert.equal(stratumOf(17), '17-64');
+  assert.equal(stratumOf(64), '17-64');
+  assert.equal(stratumOf(65), '65-512');
+  assert.equal(stratumOf(512), '65-512');
+  assert.equal(stratumOf(513), '513-2048');
+  assert.equal(stratumOf(2048), '513-2048');
+  assert.equal(stratumOf(2049), '2049-8192');
+  assert.equal(stratumOf(8192), '2049-8192');
+  assert.equal(stratumOf(8193), null);
+});
+
+test('WO1-Q: extractMachoFunctions parses LC_FUNCTION_STARTS ULEB128 table', () => {
+  const buf = buildSyntheticMacho64();
+  const fns = extractMachoFunctions(buf, 'ios:synthetic');
+  assert.equal(fns.length, 2);
+  assert.equal(fns[0].wordCount, 1);
+  assert.equal(fns[0].stratum, '1-16');
+  assert.equal(fns[0].base, '0x100000100');
+  assert.equal(fns[1].wordCount, 2);
+  assert.equal(fns[1].stratum, '1-16');
+  assert.equal(fns[1].base, '0x100000104');
+});
+
+test('WO1-Q: buildCorpus is deterministic across repeated runs (golden + codefuse ELF)', () => {
+  const a = buildCorpus({ repoRoot: REPO_ROOT, includeLarge: false });
+  const b = buildCorpus({ repoRoot: REPO_ROOT, includeLarge: false });
+  assert.equal(a.shaManifest.corpusSha256, b.shaManifest.corpusSha256);
+  assert.equal(a.shaManifest.sourceCounts.golden, 45);
+  assert.ok(a.shaManifest.sourceCounts.codefuse > 0, 'must extract CodeFuse ARM64 ELF STT_FUNC functions');
+  const validStrata = new Set(STRATA.map((s) => s.id));
+  for (const fn of a.corpus.functions) {
+    assert.ok(validStrata.has(fn.stratum), `unexpected stratum ${fn.stratum}`);
+    assert.ok(Array.isArray(fn.words_hex));
+    assert.equal(fn.words_hex.length, fn.wordCount);
+  }
+});
+
+test('WO1-Q: committed corpus-v1.sha256.json records 5,000 functions without app bytes', () => {
+  const shaPath = path.join(REPO_ROOT, 'tools/decompiler/corpus/corpus-v1.sha256.json');
+  assert.ok(fs.existsSync(shaPath), 'corpus-v1.sha256.json must exist');
+  const raw = fs.readFileSync(shaPath, 'utf8');
+  assert.ok(!raw.includes('words_hex'), 'SHA manifest must not contain app instruction bytes');
+  const manifest = JSON.parse(raw);
+  assert.equal(manifest.targetCount, 5000);
+  assert.equal(manifest.actualCount, 5000);
+  assert.match(manifest.corpusSha256, /^[0-9a-f]{64}$/);
+  for (const st of STRATA) {
+    assert.ok(manifest.strataCounts[st.id] > 0, `stratum ${st.id} must be populated`);
+  }
+});
+
+test('WO1-Q: classifyClangError and checkClangSyntaxC verify C with stdint.h prelude', () => {
+  const ok = checkClangSyntaxC('uint64_t f(uint64_t a1) { return a1 + 1; }\n');
+  assert.equal(ok.ok, true);
+  assert.equal(ok.errorKind, null);
+
+  const bad = checkClangSyntaxC('uint64_t f(uint64_t a1) { return undeclared_xyz + a1; }\n');
+  assert.equal(bad.ok, false);
+  assert.equal(bad.errorKind, "use of undeclared identifier '...'");
+  assert.equal(
+    classifyClangError("<stdin>:2:10: error: use of undeclared identifier 'v42'; did you mean 'v4'?\n"),
+    "use of undeclared identifier '...'",
+  );
+});
+
+test('WO1-Q: measureCorpus aggregates per-stratum rates, undeclared names, empty blocks, and error kinds', async () => {
+  const corpus = {
+    version: 'v1-test',
+    corpusSha256: '0'.repeat(64),
+    functions: [
+      { idx: 0, stratum: '1-16', name: 'f0', base: '4096', wordCount: 2, words_hex: 'd65f03c0d65f03c0' },
+      { idx: 1, stratum: '1-16', name: 'f1', base: '4104', wordCount: 2, words_hex: 'd65f03c0d65f03c0' },
+      { idx: 2, stratum: '17-64', name: 'f2', base: '4112', wordCount: 20, words_hex: 'd65f03c0'.repeat(20) },
+    ],
+  };
+  const nativeResults = new Map([
+    [0, { idx: 0, status: 0, text: 'uint64_t f0(uint64_t a1) {\n    return a1;\n}\n' }],
+    [1, { idx: 1, status: 0, text: 'void f1(uint64_t a1) {\n    if (a1) {}\n    return missing_var;\n}\n' }],
+    [2, { idx: 2, status: 2, text: '' }],
+  ]);
+
+  const report = await measureCorpus({ corpus, nativeResults, runClang: true, concurrency: 2 });
+  assert.equal(report.totalFunctions, 3);
+  assert.equal(report.overall.successCount, 2);
+  assert.equal(report.overall.clangPassCount, 1);
+  assert.equal(report.overall.clangPassRate, 0.5);
+  assert.equal(report.overall.emptyBlocks, 1);
+  assert.equal(report.overall.undeclaredNames, 1);
+  assert.equal(report.byStratum['1-16'].successRate, 1);
+  assert.equal(report.byStratum['1-16'].clangPassRate, 0.5);
+  assert.equal(report.byStratum['17-64'].successRate, 0);
+  assert.ok(report.errorKinds["use of undeclared identifier '...'"] === 1);
+});
+
+test('WO1-Q: compareCorpusReports fails closed on every G-RECOMPILE regression axis', () => {
+  const base = {
+    overall: {
+      successRate: 0.525,
+      clangPassRate: 0.146667,
+      undeclaredNames: 13226,
+      emptyBlocks: 16,
+    },
+  };
+  assert.equal(compareCorpusReports(base, base).ok, true);
+  assert.equal(compareCorpusReports({
+    overall: { successRate: 0.6, clangPassRate: 0.2, undeclaredNames: 12000, emptyBlocks: 10 },
+  }, base).ok, true);
+
+  const r1 = compareCorpusReports({ overall: { ...base.overall, successRate: 0.5 } }, base);
+  assert.equal(r1.ok, false);
+  assert.equal(r1.regressions[0].metric, 'successRate');
+
+  const r2 = compareCorpusReports({ overall: { ...base.overall, clangPassRate: 0.1 } }, base);
+  assert.equal(r2.ok, false);
+  assert.equal(r2.regressions[0].metric, 'clangPassRate');
+
+  const r3 = compareCorpusReports({ overall: { ...base.overall, undeclaredNames: 13227 } }, base);
+  assert.equal(r3.ok, false);
+  assert.equal(r3.regressions[0].metric, 'undeclaredNames');
+
+  const r4 = compareCorpusReports({ overall: { ...base.overall, emptyBlocks: 17 } }, base);
+  assert.equal(r4.ok, false);
+  assert.equal(r4.regressions[0].metric, 'emptyBlocks');
+});
+
+test('WO1-Q: G-RECOMPILE workflow checks exact SHA, verifies corpus SHA, fails closed on PR missing baseline, and uploads artifact', () => {
+  const wfPath = path.join(REPO_ROOT, '.github/workflows/decompiler-quality.yml');
+  assert.ok(fs.existsSync(wfPath), 'decompiler-quality.yml must exist');
+  const wf = fs.readFileSync(wfPath, 'utf8');
+  assert.match(wf, /Assert exact target SHA/);
+  assert.match(wf, /build-corpus\.mjs --verify-sha/);
+  assert.match(wf, /measure\.mjs/);
+  assert.match(wf, /--compare/);
+  assert.match(wf, /actions\/upload-artifact@/);
+  assert.match(wf, /"\$EVENT_NAME" = "pull_request"/);
+  assert.match(wf, /G-RECOMPILE fail-closed/);
+  assert.match(wf, /workflow_dispatch/);
+
+  const prGatePath = path.join(REPO_ROOT, '.github/workflows/pr-fast-gate.yml');
+  const prGate = fs.readFileSync(prGatePath, 'utf8');
+  assert.match(prGate, /tests\/validation\/wo1-q-corpus-and-measure\.test\.mjs/);
+});
+
+test('WO1-Q: empty and bodyless outputs are rejected as empty_output and gated in compareCorpusReports', async () => {
+  assert.equal(isEmptyDecompiledOutput(''), true);
+  assert.equal(isEmptyDecompiledOutput('   \n\t '), true);
+  assert.equal(isEmptyDecompiledOutput('int f(void);'), true);
+  assert.equal(isEmptyDecompiledOutput('// comment only\n'), true);
+  assert.equal(isEmptyDecompiledOutput('void f(void) { return; }'), false);
+
+  const syncEmpty = checkClangSyntaxC('');
+  assert.equal(syncEmpty.ok, false);
+  assert.equal(syncEmpty.errorKind, 'empty_output');
+
+  const syncDeclOnly = checkClangSyntaxC('uint64_t f(uint64_t a1);');
+  assert.equal(syncDeclOnly.ok, false);
+  assert.equal(syncDeclOnly.errorKind, 'empty_output');
+
+  const asyncEmpty = await checkClangSyntaxCAsync('   \n');
+  assert.equal(asyncEmpty.ok, false);
+  assert.equal(asyncEmpty.errorKind, 'empty_output');
+
+  const asyncDeclOnly = await checkClangSyntaxCAsync('void stub(void);');
+  assert.equal(asyncDeclOnly.ok, false);
+  assert.equal(asyncDeclOnly.errorKind, 'empty_output');
+
+  const corpus = {
+    version: 'v1-empty-test',
+    corpusSha256: 'a'.repeat(64),
+    functions: [
+      { idx: 0, stratum: '1-16', name: 'f0', base: '0x1000', wordCount: 1, words_hex: ['0xd65f03c0'] },
+      { idx: 1, stratum: '1-16', name: 'f1', base: '0x1004', wordCount: 1, words_hex: ['0xd65f03c0'] },
+    ],
+  };
+  const nativeResults = new Map([
+    [0, { idx: 0, status: 0, text: '' }],
+    [1, { idx: 1, status: 0, text: 'void f1(void);' }],
+  ]);
+  const report = await measureCorpus({ corpus, nativeResults, runClang: true, concurrency: 2 });
+  assert.equal(report.overall.emptyOutputCount, 2);
+  assert.equal(report.overall.clangPassCount, 0);
+  assert.equal(report.overall.clangPassRate, 0);
+  assert.equal(report.errorKinds.empty_output, 2);
+
+  const base = {
+    corpusSha256: 'b'.repeat(64),
+    overall: {
+      successRate: 0.8,
+      clangPassRate: 0.5,
+      undeclaredNames: 10,
+      emptyBlocks: 0,
+      emptyOutputCount: 0,
+      totalBytes: 10000,
+    },
+  };
+  const rEmpty = compareCorpusReports({
+    corpusSha256: base.corpusSha256,
+    overall: { ...base.overall, emptyOutputCount: 1 },
+  }, base);
+  assert.equal(rEmpty.ok, false);
+  assert.ok(rEmpty.regressions.some((r) => r.metric === 'emptyOutputCount'));
+
+  const rBytes14 = compareCorpusReports({
+    corpusSha256: base.corpusSha256,
+    overall: { ...base.overall, totalBytes: 8600 },
+  }, base);
+  assert.equal(rBytes14.ok, true);
+
+  const rBytes15 = compareCorpusReports({
+    corpusSha256: base.corpusSha256,
+    overall: { ...base.overall, totalBytes: 8500 },
+  }, base);
+  assert.equal(rBytes15.ok, false);
+  assert.ok(rBytes15.regressions.some((r) => r.metric === 'totalBytes'));
+});
+
+test('WO1-Q: CLI --compare fails closed when baseline file does not exist', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wo1-q-cli-'));
+  try {
+    const corpusPath = path.join(tmpDir, 'corpus.json');
+    const missingBaseline = path.join(tmpDir, 'does-not-exist.json');
+    fs.writeFileSync(corpusPath, JSON.stringify({ version: 'v1-cli', functions: [] }), 'utf8');
+
+    const r = spawnSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, 'tools/decompiler/quality/measure.mjs'),
+        '--corpus', corpusPath,
+        '--compare', missingBaseline,
+        '--no-clang',
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(r.status, 0, 'CLI must exit non-zero when --compare file is missing');
+    assert.match(r.stderr, /fail-closed/i);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('WO1-Q: measureCorpus computes real SHA-256 from corpus file bytes and compareCorpusReports rejects mismatch', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wo1-q-sha-'));
+  try {
+    const corpusPath = path.join(tmpDir, 'corpus.json');
+    const payload = `${JSON.stringify({
+      version: 'v1-sha-test',
+      functions: [
+        { idx: 0, stratum: '1-16', name: 'f0', base: '0x1000', wordCount: 1, words_hex: ['0xd65f03c0'] },
+      ],
+    })}\n`;
+    fs.writeFileSync(corpusPath, payload, 'utf8');
+    const expectedSha = crypto.createHash('sha256').update(Buffer.from(payload, 'utf8')).digest('hex');
+
+    const nativeResults = new Map([
+      [0, { idx: 0, status: 0, text: 'void f0(void) { return; }\n' }],
+    ]);
+    const report = await measureCorpus({ corpusPath, nativeResults, runClang: false });
+    assert.equal(report.corpusSha256, expectedSha);
+
+    const cmpSame = compareCorpusReports(report, { ...report });
+    assert.equal(cmpSame.ok, true);
+
+    const cmpMismatch = compareCorpusReports(report, { ...report, corpusSha256: 'f'.repeat(64) });
+    assert.equal(cmpMismatch.ok, false);
+    assert.ok(cmpMismatch.regressions.some((r) => r.metric === 'corpusSha256'));
+
+    const cmpNullBase = compareCorpusReports(report, { ...report, corpusSha256: null });
+    assert.equal(cmpNullBase.ok, false);
+    assert.ok(cmpNullBase.regressions.some((r) => r.metric === 'corpusSha256'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('WO1-Q: compareCorpusReports uses paired and per-success rate comparisons to avoid false positives on coverage gain', () => {
+  // 1. Paired comparison: function 0 unchanged, new function 1 succeeds with 5 undeclared & 1 empty block
+  const basePaired = {
+    corpusSha256: 'c'.repeat(64),
+    overall: {
+      successCount: 1,
+      successRate: 0.5,
+      clangPassRate: 0.5,
+      undeclaredNames: 2,
+      emptyBlocks: 0,
+      emptyOutputCount: 0,
+      totalBytes: 200,
+    },
+    functionMetrics: {
+      0: [2, 0],
+    },
+  };
+  const improvedCoveragePaired = {
+    corpusSha256: 'c'.repeat(64),
+    overall: {
+      successCount: 2,
+      successRate: 1.0,
+      clangPassRate: 0.5,
+      undeclaredNames: 7,
+      emptyBlocks: 1,
+      emptyOutputCount: 0,
+      totalBytes: 400,
+    },
+    functionMetrics: {
+      0: [2, 0],
+      1: [5, 1],
+    },
+  };
+  const rPairedOk = compareCorpusReports(improvedCoveragePaired, basePaired);
+  assert.equal(rPairedOk.ok, true);
+  assert.equal(rPairedOk.qualityMode, 'paired');
+
+  const regressedPaired = {
+    ...improvedCoveragePaired,
+    functionMetrics: {
+      0: [3, 0],
+      1: [5, 1],
+    },
+  };
+  const rPairedFail = compareCorpusReports(regressedPaired, basePaired);
+  assert.equal(rPairedFail.ok, false);
+  assert.ok(rPairedFail.regressions.some((r) => r.metric === 'undeclaredNames' && r.mode === 'paired'));
+
+  // 2. Per-success rate comparison (no functionMetrics): coverage jumps 100 -> 150, undeclared 200 -> 250 (rate 2.0 -> 1.667)
+  const baseRate = {
+    corpusSha256: 'd'.repeat(64),
+    overall: {
+      successCount: 100,
+      successRate: 0.5,
+      clangPassRate: 0.2,
+      undeclaredNames: 200,
+      emptyBlocks: 10,
+      emptyOutputCount: 0,
+      totalBytes: 10000,
+    },
+  };
+  const improvedCoverageRate = {
+    corpusSha256: 'd'.repeat(64),
+    overall: {
+      successCount: 150,
+      successRate: 0.75,
+      clangPassRate: 0.2,
+      undeclaredNames: 250,
+      emptyBlocks: 15,
+      emptyOutputCount: 0,
+      totalBytes: 15000,
+    },
+  };
+  const rRateOk = compareCorpusReports(improvedCoverageRate, baseRate);
+  assert.equal(rRateOk.ok, true);
+  assert.equal(rRateOk.qualityMode, 'rate');
+
+  const regressedRate = {
+    corpusSha256: 'd'.repeat(64),
+    overall: {
+      ...improvedCoverageRate.overall,
+      undeclaredNames: 301, // 301/150 > 200/100
+    },
+  };
+  const rRateFail = compareCorpusReports(regressedRate, baseRate);
+  assert.equal(rRateFail.ok, false);
+  assert.ok(rRateFail.regressions.some((r) => r.metric === 'undeclaredNames' && r.mode === 'rate'));
+});
+
+test('WO1-Q: compareCorpusReports guards against severe per-stratum regression', () => {
+  const base = {
+    corpusSha256: 'e'.repeat(64),
+    overall: {
+      successCount: 100,
+      successRate: 0.8,
+      clangPassRate: 0.5,
+      undeclaredNames: 10,
+      emptyBlocks: 0,
+      emptyOutputCount: 0,
+      totalBytes: 10000,
+    },
+    byStratum: {
+      '1-16': { total: 80, successRate: 0.85, clangPassRate: 0.6 },
+      '2049-8192': { total: 20, successRate: 0.6, clangPassRate: 0.3 },
+    },
+  };
+  const stratumDrop = {
+    ...base,
+    byStratum: {
+      '1-16': { total: 80, successRate: 0.9, clangPassRate: 0.65 },
+      '2049-8192': { total: 20, successRate: 0.5, clangPassRate: 0.3 },
+    },
+  };
+  const rDrop = compareCorpusReports(stratumDrop, base);
+  assert.equal(rDrop.ok, false);
+  assert.ok(rDrop.regressions.some((r) => r.metric === 'byStratum.2049-8192.successRate'));
+
+  const stratumMissing = {
+    ...base,
+    byStratum: {
+      '1-16': { total: 80, successRate: 0.9, clangPassRate: 0.65 },
+    },
+  };
+  const rMissing = compareCorpusReports(stratumMissing, base);
+  assert.equal(rMissing.ok, false);
+  assert.ok(rMissing.regressions.some((r) => r.metric === 'byStratum.2049-8192'));
+});
+
+test('WO1-Q: runNativeCorpus executes in chunks and reports failing chunk range on crash or timeout', () => {
+  const tmpDir = fs.mkdtempSync(path.join(REPO_ROOT, '.tmp-wo1-q-runner-'));
+  try {
+    const corpus = {
+      functions: [0, 1, 2, 3, 4].map((idx) => ({
+        idx,
+        base: `0x${(0x1000 + idx * 4).toString(16)}`,
+        name: `fn_${idx}`,
+        words_hex: ['0xd65f03c0'],
+      })),
+    };
+
+    const okRunner = path.join(tmpDir, 'ok-runner.sh');
+    fs.writeFileSync(
+      okRunner,
+      `#!/bin/sh\nwhile IFS='\t' read -r idx base name hex; do\n  [ -z "$idx" ] && continue\n  printf '{"idx":%s,"status":0,"tier":1,"text":"void %s(void) { return; }"}\\n' "$idx" "$name"\ndone\n`,
+      { mode: 0o755 },
+    );
+    const okMap = runNativeCorpus({ corpus, nativeBin: okRunner, chunkSize: 2, chunkTimeoutMs: 5000 });
+    assert.equal(okMap.size, 5);
+    assert.equal(okMap.get(4).status, 0);
+
+    const crashRunner = path.join(tmpDir, 'crash-runner.sh');
+    fs.writeFileSync(
+      crashRunner,
+      `#!/bin/sh\nwhile IFS='\t' read -r idx base name hex; do\n  if [ "$idx" = "3" ]; then exit 139; fi\n  printf '{"idx":%s,"status":0,"tier":1,"text":"void f(void){}"}\\n' "$idx"\ndone\n`,
+      { mode: 0o755 },
+    );
+    assert.throws(
+      () => runNativeCorpus({ corpus, nativeBin: crashRunner, chunkSize: 2, chunkTimeoutMs: 5000 }),
+      /chunk 1 \(items 2\.\.3, idx 2\.\.3\)/,
+    );
+
+    const hangRunner = path.join(tmpDir, 'hang-runner.sh');
+    fs.writeFileSync(hangRunner, '#!/bin/sh\nexec sleep 5\n', { mode: 0o755 });
+    assert.throws(
+      () => runNativeCorpus({ corpus, nativeBin: hangRunner, chunkSize: 2, chunkTimeoutMs: 100 }),
+      /chunk 0 \(items 0\.\.1, idx 0\.\.1\): timed out/,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('WO1-Q: checkClangSyntaxCAsync handles timeout, signal termination, and stdin EPIPE', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(REPO_ROOT, '.tmp-wo1-q-clang-'));
+  try {
+    const hangBin = path.join(tmpDir, 'hang-clang.sh');
+    fs.writeFileSync(hangBin, '#!/bin/sh\nexec sleep 5\n', { mode: 0o755 });
+    await assert.rejects(
+      () => checkClangSyntaxCAsync('void f(void) { return; }\n', { clangBin: hangBin, timeoutMs: 100 }),
+      /timed out/,
+    );
+
+    const sigBin = path.join(tmpDir, 'sig-clang.sh');
+    fs.writeFileSync(sigBin, '#!/bin/sh\nkill -9 $$\n', { mode: 0o755 });
+    await assert.rejects(
+      () => checkClangSyntaxCAsync('void f(void) { return; }\n', { clangBin: sigBin, timeoutMs: 5000 }),
+      /signal SIGKILL/,
+    );
+
+    const epipeBin = path.join(tmpDir, 'epipe-clang.sh');
+    fs.writeFileSync(epipeBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const bigBody = `void f(void) {\n${'  int x = 0;\n'.repeat(20000)}}\n`;
+    const res = await checkClangSyntaxCAsync(bigBody, { clangBin: epipeBin, timeoutMs: 5000 });
+    assert.equal(res.ok, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('WO1-Q: build-corpus enforces Fat Mach-O and ELF64 bounds and deduplicates same stValue', () => {
+  // Fat Mach-O with out-of-bounds nfat
+  const badFatNfat = Buffer.alloc(40);
+  badFatNfat.writeUInt32BE(0xcafebabe, 0);
+  badFatNfat.writeUInt32BE(100, 4); // 8 + 100*20 > 40
+  assert.deepEqual(extractMachoFunctions(badFatNfat, 'ios:bad-nfat'), []);
+
+  // Fat Mach-O with out-of-bounds sliceOff + sliceSize
+  const badFatSlice = Buffer.alloc(64);
+  badFatSlice.writeUInt32BE(0xcafebabe, 0);
+  badFatSlice.writeUInt32BE(1, 4);
+  badFatSlice.writeUInt32BE(0x0100000c, 8); // CPU_TYPE_ARM64
+  badFatSlice.writeUInt32BE(32, 16); // sliceOff
+  badFatSlice.writeUInt32BE(128, 20); // sliceOff + sliceSize = 160 > 64
+  assert.deepEqual(extractMachoFunctions(badFatSlice, 'ios:bad-slice'), []);
+
+  // ELF64 with eShentsize < 64
+  const badElfSh = buildSyntheticElf64({ eShentsize: 32 });
+  assert.deepEqual(extractElfFunctions(badElfSh, 'elf:bad-shentsize'), []);
+
+  // ELF64 deduplicating same stValue across different sizes
+  const dupElf = buildSyntheticElf64({ eShentsize: 64, duplicateSameAddr: true });
+  const fns = extractElfFunctions(dupElf, 'elf:dup-addr');
+  assert.equal(fns.length, 2, 'duplicate symbols sharing stValue must be deduplicated');
+  assert.deepEqual(fns.map((f) => f.base), ['0x1000', '0x1008']);
+});

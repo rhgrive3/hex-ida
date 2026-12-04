@@ -4253,9 +4253,11 @@ function applyLabelHygiene(lines, bodyOpen, existingTypes, entrySource) {
   return { lines: changed ? out : lines, changed };
 }
 
+/** @param {any} result @param {any} [options] */
 export function closeFunctionOutput(result, options = {}) {
   if (!result || !Array.isArray(result.lines) || !result.lines.length) return result;
-  const render = typeof options.render === 'function' ? options.render : renderedText;
+  const safeOptions = options && typeof options === 'object' ? options : {};
+  const render = typeof safeOptions.render === 'function' ? safeOptions.render : renderedText;
   const lines = result.lines;
   const sigIndex = lines.findIndex((item) => item?.kind === 'sig');
   if (sigIndex < 0) return result;
@@ -4679,7 +4681,7 @@ export function closeFunctionOutput(result, options = {}) {
       }
       return false;
     };
-    const globalData = createGlobalDataResolver(result, options);
+    const globalData = createGlobalDataResolver(result, safeOptions);
     const binaryPreludeLines = [];
     const unresolvedPreludeLines = [];
     const binaryEvidenceEntries = [];
@@ -5118,6 +5120,7 @@ export function closeFunctionOutput(result, options = {}) {
 
   const prelude = fixedWidthPreludeLines(render(withPostFixedPrelude), existingTypes)
     .map((item) => ({ ...item, source: entrySource }));
+  /** @param {any} arr */
   const pruneUnusedHexInlineHelpers = (arr) => {
     const helperRe = /^static inline (?:__HEX_UNUSED\s+)?(?:float|double|uint128|uint32_t|uint64_t|int32_t|int64_t|uint64|int)\s+(__hex_[A-Za-z0-9_]+)\s*\(/;
     let hasHexHelper = false;
@@ -5176,7 +5179,7 @@ export function closeFunctionOutput(result, options = {}) {
     if (!prunedOnly.changed) return result;
     result.lines = prunedOnly.lines;
     result.pseudocode = render(prunedOnly.lines);
-    if (typeof options.onLinesChanged === 'function') options.onLinesChanged(result);
+    if (typeof safeOptions.onLinesChanged === 'function') safeOptions.onLinesChanged(result);
     return result;
   }
 
@@ -5186,6 +5189,6 @@ export function closeFunctionOutput(result, options = {}) {
   const pruned = pruneUnusedHexInlineHelpers(next);
   result.lines = pruned.lines;
   result.pseudocode = render(pruned.lines);
-  if (typeof options.onLinesChanged === 'function') options.onLinesChanged(result);
+  if (typeof safeOptions.onLinesChanged === 'function') safeOptions.onLinesChanged(result);
   return result;
 }

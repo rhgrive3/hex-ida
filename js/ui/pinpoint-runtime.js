@@ -184,7 +184,7 @@ export function createPinpointWorkerClient({
     clearIdleTimer();
     if (!worker || !workerReady || activeEntry || queue.length > 0) return;
     if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return;
-    idleTimer = setTimeout(() => {
+    idleTimer = setTimeout(() => { // clock-ok: reclaims an idle worker; no analysis result depends on it
       idleTimer = null;
       if (!activeEntry && queue.length === 0 && worker) {
         const w = worker;
@@ -196,6 +196,8 @@ export function createPinpointWorkerClient({
     if (typeof idleTimer?.unref === 'function') idleTimer.unref();
   };
 
+  const MAX_CONSECUTIVE_WORKER_FAILURES = 3;
+  let consecutiveFailures = 0;
   let drainQueue = () => {};
 
   const clearStartupTimer = () => {
@@ -259,6 +261,7 @@ export function createPinpointWorkerClient({
       if (!workerReady || !activeEntry || activeEntry.id !== data.id) return;
       const entry = activeEntry;
       activeEntry = null;
+      consecutiveFailures = 0;
       entry.cleanup();
       if (data.ok) {
         if (data.result?.model) hydrateModelBlockOfRow(data.result.model);
@@ -270,12 +273,16 @@ export function createPinpointWorkerClient({
     };
     const handleError = (event) => {
       if (worker !== created) return;
+      consecutiveFailures += 1;
       const msg = event?.message || event?.error?.message || 'Pinpoint worker runtime error.';
-      terminateWorker(markWorkerFallbackError(new Error(msg)), { rejectQueued: !workerReady });
+      const rejectQueued = !workerReady || consecutiveFailures >= MAX_CONSECUTIVE_WORKER_FAILURES;
+      terminateWorker(markWorkerFallbackError(new Error(msg)), { rejectQueued });
     };
     const handleMessageError = () => {
       if (worker !== created) return;
-      terminateWorker(markWorkerFallbackError(new Error('Pinpoint worker message deserialization error.')), { rejectQueued: !workerReady });
+      consecutiveFailures += 1;
+      const rejectQueued = !workerReady || consecutiveFailures >= MAX_CONSECUTIVE_WORKER_FAILURES;
+      terminateWorker(markWorkerFallbackError(new Error('Pinpoint worker message deserialization error.')), { rejectQueued });
     };
     if (typeof created.addEventListener === 'function') {
       created.addEventListener('message', handleMessage);
@@ -310,14 +317,18 @@ export function createPinpointWorkerClient({
       try {
         activeWorker = ensureWorker();
       } catch (err) {
-        queue.shift();
-        entry.cleanup();
-        entry.reject(err);
+        if (queue[0] === entry) {
+          queue.shift();
+          entry.cleanup();
+          entry.reject(err);
+        }
         continue;
       }
       // Thread creation does not mean its static module graph has loaded.
       // Keep the job cancellable in the queue until the worker can execute it.
       if (!workerReady) return;
+      // Worker creation can synchronously abort/remove the queue head.
+      if (entry.signal?.aborted || queue[0] !== entry) continue;
       queue.shift();
       activeEntry = entry;
       try {

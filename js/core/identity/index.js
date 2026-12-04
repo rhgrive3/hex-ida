@@ -158,7 +158,10 @@ function sortCanonicalJsonKeys(keys) {
   return keys;
 }
 
-export function jsonSafe(value, seen = null) {
+const MAX_JSON_SAFE_DEPTH = 512;
+
+export function jsonSafe(value, seen = null, depth = 0) {
+  if (depth > MAX_JSON_SAFE_DEPTH) fail('identity-max-depth-exceeded');
   if (value == null) return value;
   const t = typeof value;
   if (t === 'string' || t === 'boolean') return value;
@@ -193,23 +196,23 @@ export function jsonSafe(value, seen = null) {
     if (Array.isArray(value)) {
       const mapFn = value.map;
       if (mapFn !== Array.prototype.map) {
-        out = mapFn.call(value, (item) => jsonSafe(item, active));
+        out = mapFn.call(value, (item) => jsonSafe(item, active, depth + 1));
       } else {
         const len = value.length;
         out = new Array(len);
         for (let i = 0; i < len; i += 1) {
-          if (i in value) out[i] = jsonSafe(value[i], active);
+          if (i in value) out[i] = jsonSafe(value[i], active, depth + 1);
         }
       }
     } else if (value instanceof Map) {
-      const entries = canonicalMapEntries(value, active);
+      const entries = canonicalMapEntries(value, active, depth + 1);
       const pairs = new Array(entries.length);
       for (let i = 0; i < entries.length; i += 1) {
         pairs[i] = [entries[i].keyParts.normalized, entries[i].valueParts.normalized];
       }
       out = { $map: pairs };
     } else if (value instanceof Set) {
-      const entries = canonicalSetEntries(value, active);
+      const entries = canonicalSetEntries(value, active, depth + 1);
       const items = new Array(entries.length);
       for (let i = 0; i < entries.length; i += 1) items[i] = entries[i].parts.normalized;
       out = { $set: items };
@@ -220,7 +223,7 @@ export function jsonSafe(value, seen = null) {
       for (let i = 0; i < keys.length; i += 1) {
         const key = keys[i];
         const raw = value[key];
-        const normalized = jsonSafe(raw, active);
+        const normalized = jsonSafe(raw, active, depth + 1);
         if (normalized !== null || raw === null) {
           // Assignment creates the same own data descriptor for a fresh key,
           // without allocating a descriptor on every property. Inherited names
@@ -622,10 +625,11 @@ export function stableDigestBytes(bytes, start = 0, end = bytes == null ? 0 : by
   return fnv64Hex(aLow, aHigh) + fnv64Hex(bLow, bHigh);
 }
 
-function canonicalWitnessParts(value, seen = new WeakSet()) {
+function canonicalWitnessParts(value, seen = new WeakSet(), depth = 0) {
+  if (depth > MAX_JSON_SAFE_DEPTH) fail('identity-max-depth-exceeded');
   return {
-    normalized: jsonSafe(value, seen),
-    witness: lossyTypeWitness(value, '', seen),
+    normalized: jsonSafe(value, seen, depth),
+    witness: lossyTypeWitness(value, '', seen, null, depth),
   };
 }
 
@@ -638,11 +642,12 @@ export function sameCanonicalIdentityValue(left, right) {
   return compareCanonicalWitnessParts(canonicalWitnessParts(left), canonicalWitnessParts(right)) === 0;
 }
 
-function canonicalMapEntries(value, seen = new WeakSet()) {
+function canonicalMapEntries(value, seen = new WeakSet(), depth = 0) {
+  if (depth > MAX_JSON_SAFE_DEPTH) fail('identity-max-depth-exceeded');
   const entries = [];
   for (const [key, entryValue] of value.entries()) {
-    const keyParts = canonicalWitnessParts(key, seen);
-    const valueParts = canonicalWitnessParts(entryValue, seen);
+    const keyParts = canonicalWitnessParts(key, seen, depth);
+    const valueParts = canonicalWitnessParts(entryValue, seen, depth);
     entries.push({
       key,
       value: entryValue,
@@ -663,10 +668,11 @@ function canonicalMapEntries(value, seen = new WeakSet()) {
   return entries;
 }
 
-function canonicalSetEntries(value, seen = new WeakSet()) {
+function canonicalSetEntries(value, seen = new WeakSet(), depth = 0) {
+  if (depth > MAX_JSON_SAFE_DEPTH) fail('identity-max-depth-exceeded');
   const entries = [];
   for (const entryValue of value) {
-    const parts = canonicalWitnessParts(entryValue, seen);
+    const parts = canonicalWitnessParts(entryValue, seen, depth);
     entries.push({
       value: entryValue,
       parts,
@@ -764,7 +770,8 @@ export function createArtifactId(input = {}) {
   });
 }
 
-export function lossyTypeWitness(value, path = '', seen = null, out = null) {
+export function lossyTypeWitness(value, path = '', seen = null, out = null, depth = 0) {
+  if (depth > MAX_JSON_SAFE_DEPTH) fail('identity-max-depth-exceeded');
   const type = typeof value;
   if (type === 'string' || type === 'boolean' || value === null) {
     return path === '' ? (out && out.length ? out : null) : (out ?? []);
@@ -789,15 +796,15 @@ export function lossyTypeWitness(value, path = '', seen = null, out = null) {
     if (value instanceof Map) {
       if (out === null) out = [];
       out.push([path, 'map']);
-      canonicalMapEntries(value, seen).forEach((entry, index) => {
-        lossyTypeWitness(entry.key, `${path}.$map[${index}].<key>`, seen, out);
-        lossyTypeWitness(entry.value, `${path}.$map[${index}].<val>`, seen, out);
+      canonicalMapEntries(value, seen, depth + 1).forEach((entry, index) => {
+        lossyTypeWitness(entry.key, `${path}.$map[${index}].<key>`, seen, out, depth + 1);
+        lossyTypeWitness(entry.value, `${path}.$map[${index}].<val>`, seen, out, depth + 1);
       });
     } else if (value instanceof Set) {
       if (out === null) out = [];
       out.push([path, 'set']);
-      canonicalSetEntries(value, seen).forEach((entry, index) => {
-        lossyTypeWitness(entry.value, `${path}.$set[${index}]`, seen, out);
+      canonicalSetEntries(value, seen, depth + 1).forEach((entry, index) => {
+        lossyTypeWitness(entry.value, `${path}.$set[${index}]`, seen, out, depth + 1);
       });
     } else if (ArrayBuffer.isView(value)) push([path, 'bytes']);
     else if (value instanceof ArrayBuffer) push([path, 'bytes']);
@@ -807,7 +814,7 @@ export function lossyTypeWitness(value, path = '', seen = null, out = null) {
       for (let index = 0; index < value.length; index++) {
         const itemPath = `${path}[${index}]`;
         if (!Object.hasOwn(value, index)) out.push([itemPath, 'array-hole']);
-        else lossyTypeWitness(value[index], itemPath, seen, out);
+        else lossyTypeWitness(value[index], itemPath, seen, out, depth + 1);
       }
     }
     else {
@@ -816,7 +823,7 @@ export function lossyTypeWitness(value, path = '', seen = null, out = null) {
       const keys = sortKeysIfNeeded(Object.keys(value));
       for (let i = 0; i < keys.length; i += 1) {
         const key = keys[i];
-        lossyTypeWitness(value[key], `${path}.${key}`, seen, out);
+        lossyTypeWitness(value[key], `${path}.${key}`, seen, out, depth + 1);
       }
     }
     seen.delete(value);

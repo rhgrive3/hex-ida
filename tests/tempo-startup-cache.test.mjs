@@ -253,7 +253,7 @@ test('Goal 3: AnalysisResumeStore.updateLastFileMeta avoids rewriting the multi-
 
   // Verify app.js guards
   const appSource = fs.readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
-  assert.match(appSource, /if \(!sampleOpen && !restoredOpen\) void this\.analysisResume\.saveLastFile\(file/);
+  assert.match(appSource, /if \(!sampleOpen && !restoredOpen(?:\s*&&\s*!ephemeralMode)?\) void this\.analysisResume\.saveLastFile\(file/);
   assert.match(appSource, /this\.ensureSwift\(\{ priority: 'background' \}\)/);
 });
 

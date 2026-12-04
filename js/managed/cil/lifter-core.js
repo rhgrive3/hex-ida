@@ -367,6 +367,7 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
     let unknownEffects = [];
     let compare = null;
     let stackEffectUnmodeled = false;
+    let producedIsIntegral = false;
 
     if (!isPrefixFE) {
       switch (opcode) {
@@ -701,7 +702,7 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
             const floatKind = floatCapable ? floatOperandWidths(pushWidthRun, pushFloatRun, 2) : null;
             const widths = hasFloatOperand
               ? (floatKind == null ? null : floatKind)
-              : operandWidths(pushWidthRun, 2);
+              : integerOperandWidths(pushWidthRun, pushIntegerRun, 2);
             const lhsBits = widths ? widths[0] : null;
             const rhsBits = widths ? widths[1] : null;
             const resultBits = widths
@@ -720,6 +721,7 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
               // authority instead of collapsing to an integer bitvector (#8924).
               const produced = { bits: resultBits };
               if (floatKind != null && floatKind[0] === resultBits) produced.type = floatMachineType(resultBits);
+              else producedIsIntegral = true;
               producedValues.push(produced);
             }
             currentStackHeight--;
@@ -746,9 +748,12 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
         case 0x65: case 0x66:
           {
             mnemonic = opcode === 0x65 ? 'neg' : 'not';
-            const widths = operandWidths(pushWidthRun, 1);
             const topFloat = pushFloatRun.length > 0 && pushFloatRun[pushFloatRun.length - 1] != null;
-            if (widths == null || (opcode === 0x66 && topFloat)) {
+            const floatKind = opcode === 0x65 ? floatOperandWidths(pushWidthRun, pushFloatRun, 1) : null;
+            const widths = topFloat
+              ? (opcode === 0x65 ? floatKind : null)
+              : integerOperandWidths(pushWidthRun, pushIntegerRun, 1);
+            if (widths == null) {
               consumedValues.push({ id: 'val' });
               producedValues.push({});
               completeness = 'partial';
@@ -761,10 +766,8 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
               const produced = { bits: widths[0] };
               // `neg` is defined on the evaluation-stack type; preserve float
               // authority for an `r4`/`r8` operand (#8924). `not` is integer-only.
-              if (opcode === 0x65) {
-                const floatKind = floatOperandWidths(pushWidthRun, pushFloatRun, 1);
-                if (floatKind != null && floatKind[0] === widths[0]) produced.type = floatMachineType(widths[0]);
-              }
+              if (floatKind != null && floatKind[0] === widths[0]) produced.type = floatMachineType(widths[0]);
+              else producedIsIntegral = true;
               producedValues.push(produced);
             }
           }
@@ -1125,7 +1128,7 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
       pushFloatRun.length -= consumedValues.length;
       for (const value of producedValues) {
         pushWidthRun.push(cilStackValueWidth(value));
-        pushIntegerRun.push(cilStackValueIsIntegral(value));
+        pushIntegerRun.push(producedIsIntegral || cilStackValueIsIntegral(value));
         pushFloatRun.push(cilFloatStackWidth(value));
       }
     }

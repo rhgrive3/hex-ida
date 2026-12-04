@@ -51,12 +51,12 @@ function normalizeEngineOpts(opts) {
 function getStandaloneHeapBase(ex) {
   const hb = ex.__heap_base;
   let base = 65536;
-  if (typeof hb === 'number' && Number.isFinite(hb) && hb > 0) {
+  if (typeof hb === 'number' && Number.isFinite(hb) && (hb >>> 0) > 0) {
     base = hb >>> 0;
-  } else if (hb && typeof hb.value === 'number' && Number.isFinite(hb.value) && hb.value > 0) {
+  } else if (hb && typeof hb.value === 'number' && Number.isFinite(hb.value) && (hb.value >>> 0) > 0) {
     base = hb.value >>> 0;
   }
-  return (base + 7) & ~7;
+  return ((base + 7) & ~7) >>> 0;
 }
 
 function ensureWasmMemory(memory, neededEnd) {
@@ -186,7 +186,7 @@ function decodeX86_64Insn(code, codeLen, pos) {
   let needModrm = false;
   let immSize = 0;
   let checkGrp3Imm = false;
-  const immZ = d.has66 ? 2 : 4;
+  const immZ = (!d.rexW && d.has66) ? 2 : 4;
   const immV = d.rexW ? 8 : (d.has66 ? 2 : 4);
 
   // 3. VEX 2-byte (0xC5) / 3-byte (0xC4)
@@ -1084,7 +1084,7 @@ export function scanX86_64RmwFields(bytes, opts = {}) {
           } else {
             const base = getStandaloneHeapBase(ex);
             inPtr = base;
-            outPtr = (inPtr + chunk.length + 7) & ~7;
+            outPtr = ((inPtr + chunk.length + 7) & ~7) >>> 0;
             if (!ensureWasmMemory(ex.memory, outPtr + outBytes)) {
               recordFallback('x86_64_rmw_scanner:oom');
               return null;
@@ -1389,7 +1389,7 @@ export function classifyX86_64Behavior(bytes, opts = {}) {
       } else {
         const base = getStandaloneHeapBase(ex);
         inPtr = base;
-        outPtr = (inPtr + u8.length + 7) & ~7;
+        outPtr = ((inPtr + u8.length + 7) & ~7) >>> 0;
         if (!ensureWasmMemory(ex.memory, outPtr + BEHAVIOR_OUT_BYTES)) {
           recordFallback('x86_64_behavior_classifier:oom');
           return classifyX86_64BehaviorJs(u8, truncated);

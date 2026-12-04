@@ -60,13 +60,13 @@ static uint32_t call_at(const SsaFunction& fn, uint32_t word_idx) {
 }
 
 struct CallbackRecord {
-  uint32_t fixed_mask = 0u;
+  uint64_t fixed_mask = 0ULL;
   uint32_t call_count = 0u;
   uint32_t last_call_inst = kNoVal;
   uint64_t last_target = 0xDEADDEADULL;
 };
 
-static uint32_t cb_record(void* user, uint32_t call_inst_id, uint64_t target) {
+static uint64_t cb_record(void* user, uint32_t call_inst_id, uint64_t target) {
   CallbackRecord* rec = static_cast<CallbackRecord*>(user);
   ++rec->call_count;
   rec->last_call_inst = call_inst_id;
@@ -133,7 +133,7 @@ static void test_vec_arg_v0_kept_alive() {
   a_cb.init_fixed(g_buf2, sizeof(g_buf2));
   SsaFunction fn_cb{};
   CallbackRecord rec{};
-  rec.fixed_mask = (1u << 16u);
+  rec.fixed_mask = (1ULL << SsaBuildOptions::kCallArgRootVecShift);
   SsaBuildOptions opts_cb{};
   opts_cb.call_arg_roots = cb_record;
   opts_cb.call_arg_roots_user = &rec;
@@ -256,7 +256,7 @@ static void test_determinism() {
   };
 
   CallbackRecord rec1{};
-  rec1.fixed_mask = (1u << 3u) | (1u << 8u) | (1u << 16u);
+  rec1.fixed_mask = (1ULL << 3u) | (1ULL << 8u) | (1ULL << SsaBuildOptions::kCallArgRootVecShift);
   SsaBuildOptions opts1{};
   opts1.call_arg_roots = cb_record;
   opts1.call_arg_roots_user = &rec1;
@@ -266,7 +266,7 @@ static void test_determinism() {
   CHECK(build_and_optimize_arm64_ssa(a1, prog, 5u, kBase, &opts1, &fn1) == HEX_OK);
 
   CallbackRecord rec2{};
-  rec2.fixed_mask = (1u << 3u) | (1u << 8u) | (1u << 16u);
+  rec2.fixed_mask = (1ULL << 3u) | (1ULL << 8u) | (1ULL << SsaBuildOptions::kCallArgRootVecShift);
   SsaBuildOptions opts2{};
   opts2.call_arg_roots = cb_record;
   opts2.call_arg_roots_user = &rec2;
@@ -284,6 +284,60 @@ static void test_determinism() {
   }
 }
 
+// 7. Regression (#9935): Swift x20..x22 (bits 20..22) must NOT collide with v4..v6 (bits 36..38).
+static void test_swift_x20_x22_no_collision_with_v4_v6() {
+  const uint32_t prog[] = {
+      enc_movz(20u, 11u),  // 0: mov x20, #11 (Swift self/context)
+      enc_movz(21u, 22u),  // 1: mov x21, #22 (Swift error)
+      enc_movz(22u, 33u),  // 2: mov x22, #33 (Swift async)
+      enc_fmov_d_one(4u),  // 3: fmov d4, #1.0 (v4)
+      enc_fmov_d_one(5u),  // 4: fmov d5, #1.0 (v5)
+      enc_fmov_d_one(6u),  // 5: fmov d6, #1.0 (v6)
+      enc_bl(16),          // 6: bl f
+      enc_ret(),           // 7: ret
+  };
+
+  // Mark only x20..x22 live -> x20..x22 stay live, v4..v6 are eliminated.
+  {
+    hex::Arena a;
+    a.init_fixed(g_buf1, sizeof(g_buf1));
+    SsaFunction fn{};
+    CallbackRecord rec{};
+    rec.fixed_mask = 0x00700000ULL;  // bits 20..22 = x20..x22
+    SsaBuildOptions opts{};
+    opts.is_swift_abi = true;
+    opts.call_arg_roots = cb_record;
+    opts.call_arg_roots_user = &rec;
+    CHECK(build_and_optimize_arm64_ssa(a, prog, 8u, kBase, &opts, &fn) == HEX_OK);
+    CHECK(fn.insts[def_at(fn, 0u)].dead == 0u);  // x20 live
+    CHECK(fn.insts[def_at(fn, 1u)].dead == 0u);  // x21 live
+    CHECK(fn.insts[def_at(fn, 2u)].dead == 0u);  // x22 live
+    CHECK(fn.insts[def_at(fn, 3u)].dead == 1u);  // v4 dead (no collision!)
+    CHECK(fn.insts[def_at(fn, 4u)].dead == 1u);  // v5 dead
+    CHECK(fn.insts[def_at(fn, 5u)].dead == 1u);  // v6 dead
+  }
+
+  // Mark only v4..v6 live -> v4..v6 stay live, x20..x22 are eliminated.
+  {
+    hex::Arena a;
+    a.init_fixed(g_buf2, sizeof(g_buf2));
+    SsaFunction fn{};
+    CallbackRecord rec{};
+    rec.fixed_mask = (0x70ULL << SsaBuildOptions::kCallArgRootVecShift);  // v4..v6
+    SsaBuildOptions opts{};
+    opts.is_swift_abi = true;
+    opts.call_arg_roots = cb_record;
+    opts.call_arg_roots_user = &rec;
+    CHECK(build_and_optimize_arm64_ssa(a, prog, 8u, kBase, &opts, &fn) == HEX_OK);
+    CHECK(fn.insts[def_at(fn, 0u)].dead == 1u);  // x20 dead
+    CHECK(fn.insts[def_at(fn, 1u)].dead == 1u);  // x21 dead
+    CHECK(fn.insts[def_at(fn, 2u)].dead == 1u);  // x22 dead
+    CHECK(fn.insts[def_at(fn, 3u)].dead == 0u);  // v4 live
+    CHECK(fn.insts[def_at(fn, 4u)].dead == 0u);  // v5 live
+    CHECK(fn.insts[def_at(fn, 5u)].dead == 0u);  // v6 live
+  }
+}
+
 int main() {
   test_gp_arg_x3_kept_alive();
   test_vec_arg_v0_kept_alive();
@@ -291,6 +345,7 @@ int main() {
   test_icall_target_is_zero();
   test_null_callback_matches_zero_mask();
   test_determinism();
+  test_swift_x20_x22_no_collision_with_v4_v6();
   std::printf("test_ir_ssa_call_roots_native: %u checks passed\n", g_checks);
   return 0;
 }

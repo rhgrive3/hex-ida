@@ -3,7 +3,7 @@
  * INV-005 compliant: ZERO imports from js/targets/architecture/.
  */
 
-import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
+import { getWasmExports as sharedGetWasmExports } from './ida-stages-wasm-bridge.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
 export const HEX_CV_FLAG_HIDE_TYPEDEF_PRELUDE = 1 << 0;
@@ -34,23 +34,7 @@ function getLineText(item) {
   return typeof item === 'string' ? item : String(item?.text ?? '');
 }
 
-function getWasmExports(opts = null) {
-  const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
-  if (forced === 'js' || (forced !== 'wasm' && getEngineMode() === 'js')) {
-    recordFallback('clean_view:wasm_disabled');
-    return null;
-  }
-  if (!isWasmBulkMemorySupported()) {
-    recordFallback('clean_view:wasm_unavailable');
-    return null;
-  }
-  const ex = getHexEngineExports(opts);
-  if (!ex || typeof ex.hex_clean_view_run !== 'function' || !ex.memory) {
-    recordFallback('clean_view:wasm_unavailable');
-    return null;
-  }
-  return ex;
-}
+const getWasmExports = (opts = null) => sharedGetWasmExports('clean_view', 'hex_clean_view_run', opts);
 
 export function isTypedefPreludeLineWasm(text, opts = null) {
   const ex = getWasmExports(opts);

@@ -64,8 +64,10 @@ test('#5758 tie-break is independent of the resolved default locale', () => {
 test('#5758 code-unit order is stable for ASCII and mixed-case region ids', () => {
   const merged = mergeProgramScans([scan('B', 0x1n), scan('a', 0x2n), scan('A', 0x3n)], { limits: { calls: 2, refs: 0, kindWords: 0 } });
   assert.equal(merged.callFrom.length, 2);
-  assert.equal(merged.callFrom[0], 0x3n, "'A' < 'B' < 'a' in code-unit order");
-  assert.equal(merged.callFrom[1], 0x1n);
+  // 'A' < 'B' < 'a' in code-unit order: the cap keeps the A and B regions and
+  // drops 'a' (0x2). The merged edge list is then address-sorted for lookups.
+  assert.equal(merged.callFrom[0], 0x1n, "'B' region kept by code-unit order");
+  assert.equal(merged.callFrom[1], 0x3n, "'A' < 'B' < 'a' in code-unit order");
 });
 
 test('#5758 refs cap keeps the same code-unit-first region', () => {

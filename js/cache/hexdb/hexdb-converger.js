@@ -141,7 +141,7 @@ export class HexDbConverger {
       throw new Error('HEXDB_CONVERGER_DISPOSED');
     }
     const kind = String(task.kind ?? 'sig-prop');
-    const priority = typeof task.priority === 'number'
+    const priority = typeof task.priority === 'number' && Number.isFinite(task.priority)
       ? task.priority
       : (KIND_DEFAULT_PRIORITY[kind] ?? CONVERGER_PRIORITY.LOW);
     const seq = this._nextSeq++;
@@ -172,12 +172,14 @@ export class HexDbConverger {
         this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
       } else if (this._pressurePaused) {
         this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
+      } else if (this._manualPaused) {
+        this._setState(CONVERGER_STATE.PAUSED_MANUAL);
       } else {
         this._setState(KIND_TO_PHASE[kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
       }
     }
 
-    if (this._running) {
+    if (this._running && !this._manualPaused && !this._pressurePaused && this._foregroundDepth === 0) {
       this._scheduleNextSlice();
     }
 
@@ -245,15 +247,30 @@ export class HexDbConverger {
   }
 
   pause() {
+    if (this._disposed) return;
     this._manualPaused = true;
     this._clearTimer();
+    if (this._foregroundDepth === 0 && !this._pressurePaused) {
+      this._setState(CONVERGER_STATE.PAUSED_MANUAL);
+    }
   }
 
   resume() {
     if (this._disposed) return;
     this._manualPaused = false;
-    if (this._running && this._queue.length > 0) {
-      this._scheduleNextSlice();
+    if (this._foregroundDepth > 0) {
+      this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
+      return;
+    }
+    if (this._pressurePaused) {
+      this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
+      return;
+    }
+    if (this._queue.length > 0) {
+      this._setState(KIND_TO_PHASE[this._queue[0].kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
+      if (this._running) this._scheduleNextSlice();
+    } else {
+      this._setState(this._completedCount > 0 ? CONVERGER_STATE.CONVERGED : CONVERGER_STATE.IDLE);
     }
   }
 

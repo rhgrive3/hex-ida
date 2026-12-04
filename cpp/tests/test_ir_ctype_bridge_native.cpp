@@ -32,9 +32,14 @@ static void test_unknown_and_unsupported_widths() {
   CHECK(c_unk.kind == CTYPE_UNKNOWN);
   CHECK(c_unk.is_const == 0u);
 
+  // HEX-649: 128-bit integer widths map natively to CType::i(128) / CType::u(128)
+  {
+    const CType i128 = ctype_from_ir_type(builder, IrType::int_n(128u));
+    CHECK(i128.is_known() && i128.kind == CTYPE_INT && i128.width_bits == 128u);
+    const CType u128 = ctype_from_ir_type(builder, IrType::uint_n(128u));
+    CHECK(u128.is_known() && u128.kind == CTYPE_UINT && u128.width_bits == 128u);
+  }
   // Unsupported integer widths
-  CHECK(!ctype_from_ir_type(builder, IrType::int_n(128u)).is_known());
-  CHECK(!ctype_from_ir_type(builder, IrType::uint_n(128u)).is_known());
   CHECK(!ctype_from_ir_type(builder, IrType::int_n(24u)).is_known());
 
   IrType zero_int = {};

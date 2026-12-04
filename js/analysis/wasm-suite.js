@@ -22,7 +22,7 @@ import {
   scanSwift5FieldMd,
   scanObjcSwiftMetadataFromImage,
 } from './wasm-objc-swift-scanner.js';
-import { linkWasmStructuralHints, normalizeFunctions } from './wasm-xref-linker.js';
+import { linkWasmStructuralHints, normalizeFunctions, setXrefFallbackObserver } from './wasm-xref-linker.js';
 import { resolveStrippedCxxRtti } from './cxx/stripped-rtti-resolver.js';
 import { resolveVtableRefOwners } from './cxx/vtable-ref-resolver.js';
 import { resolveStrippedObjcMethods } from './apple/objc-method-resolver.js';
@@ -34,6 +34,9 @@ import { classifyTinyFunctions } from './tiny-func-classifier.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { discoverCocitationHubClusters } from './cocitation-clusters.js';
+import { assertNotMainThreadWasm, getSharedEngineClient } from '../platform/engine-worker-client.js';
+
+setXrefFallbackObserver((reasonCode) => recordFallback(reasonCode));
 
 export {
   scanArm64RmwFields,
@@ -249,6 +252,15 @@ function buildHtFromNodes(nodes, numNodes, minNodeNum, htMask) {
   return ht;
 }
 
+// ProgramIndex accepts an omitted kind column as legacy direct calls, but
+// a missing or unknown row in an explicit column is not a proven edge.
+function isProvenCallRow(callKind, index) {
+  if (callKind == null) return true;
+  const kind = callKind[index];
+  return kind === 0 || kind === 1 || kind === 2
+    || kind === 'direct' || kind === 'tail' || kind === 'indirect-resolved';
+}
+
 /**
  * Small, monomorphic hot loop for V8 OSR/TurboFan: merges sorted `callFrom`/`callTo`
  * when all function starts and call sources lie within the same 32-bit `hi` word.
@@ -271,6 +283,7 @@ function mergeCallsSameHiU32(
   b0StartNum,
   b0EndNum,
   fbRegEndNum,
+  callKind,
 ) {
   const baseHiScaled = minHi * U32_SCALE;
   const allInsideB0 = hasProgSym && hasB0 && b0Valid
@@ -330,6 +343,7 @@ function mergeCallsSameHiU32(
 
     if (cEnd - cStart <= CALLEE_LIMIT) {
       for (let k = cStart; k < cEnd; k++) {
+        if (!isProvenCallRow(callKind, k)) continue;
         const k2 = k << 1;
         if (ctU32[k2 + 1] === minHi) {
           const toLo = ctU32[k2];
@@ -367,6 +381,7 @@ function mergeCallsSameHiU32(
       // Exact ProgramIndex.calleesOf(..., 200) parity for functions with >200 call sites.
       const seenAll = new Set();
       for (let k = cStart; k < cEnd; k++) {
+        if (!isProvenCallRow(callKind, k)) continue;
         const k2 = k << 1;
         const toLo = ctU32[k2];
         const toHi = ctU32[k2 + 1];
@@ -433,6 +448,7 @@ function mergeCallsGeneral(
   regLen,
   b0,
   fbRegEnd,
+  callKind,
 ) {
   const seenStamp = new Uint16Array(numNodes);
   let stamp = 0;
@@ -510,6 +526,7 @@ function mergeCallsGeneral(
     }
     if (cEnd - cStart <= CALLEE_LIMIT) {
       for (let k = cStart; k < cEnd; k++) {
+        if (!isProvenCallRow(callKind, k)) continue;
         const to = callTo[k];
         let v = -1;
         if (useInt32Hash) {
@@ -549,6 +566,7 @@ function mergeCallsGeneral(
       // Exact ProgramIndex.calleesOf(..., 200) parity for functions with >200 call sites.
       const seenAll = new Set();
       for (let k = cStart; k < cEnd; k++) {
+        if (!isProvenCallRow(callKind, k)) continue;
         const to = callTo[k];
         if (seenAll.has(to)) continue;
         if (seenAll.size >= CALLEE_LIMIT) continue;
@@ -596,7 +614,7 @@ function mergeCallsGeneral(
   };
 }
 
-function extractCallGraphFromProgram(program, symbols) {
+export function extractCallGraphFromProgram(program, symbols) {
   if (!program || typeof program.calleesOf !== 'function') return null;
   const limit = 262144;
   let nodes = null;
@@ -684,6 +702,7 @@ function extractCallGraphFromProgram(program, symbols) {
   // Fast 1-pass 2-pointer merge for ProgramIndex with sorted BigUint64Array callFrom/callTo.
   const callFrom = program.callFrom;
   const callTo = program.callTo;
+  const callKind = program.callKind;
   const canUseFastCallMerge = (
     callFrom instanceof BigUint64Array
     && callTo instanceof BigUint64Array
@@ -691,7 +710,12 @@ function extractCallGraphFromProgram(program, symbols) {
     && (typeof program.functionRange !== 'function' || Array.isArray(program._regionBounds))
   );
 
-  if (canUseFastCallMerge) {
+  const hasIndirectMeta = Boolean(
+    (Array.isArray(program.indirectResolvedCalls) && program.indirectResolvedCalls.length > 0)
+    || (Array.isArray(program.objcResolvedCalls) && program.objcResolvedCalls.length > 0)
+    || (Array.isArray(program.vtableCallSites) && program.vtableCallSites.length > 0)
+  );
+  if (canUseFastCallMerge && !hasIndirectMeta) {
     const callLen = typeof program.callCount === 'number'
       ? Math.min(program.callCount, callFrom.length, callTo.length)
       : callFrom.length;
@@ -799,6 +823,7 @@ function extractCallGraphFromProgram(program, symbols) {
           b0 !== null ? Number(b0.vmAddr) : -1,
           b0 !== null ? Number(b0.vmEnd) : -1,
           fbRegEnd !== null ? Number(fbRegEnd) : -1,
+          callKind,
         );
         return { numNodes, nodes, edgeSrc, edgeDst };
       }
@@ -825,6 +850,7 @@ function extractCallGraphFromProgram(program, symbols) {
       regLen,
       b0,
       fbRegEnd,
+      callKind,
     );
     return { numNodes, nodes, edgeSrc, edgeDst };
   }
@@ -881,7 +907,9 @@ function extractCallGraphFromProgram(program, symbols) {
  * @returns {any}
  */
 export function runWasmStructuralAnalysis(opts = {}) {
+  assertNotMainThreadWasm('runWasmStructuralAnalysis');
   const o = opts || {};
+  if (o.budget && typeof o.budget.throwIfAborted === 'function') o.budget.throwIfAborted();
   const arch = o.arch || 'arm64';
   const common = {};
   if (o.engine) common.engine = o.engine;
@@ -1717,6 +1745,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
   }
 
   let cursor = 0;
+  let lastFailureReason = null;
   while (cursor < normTasks.length) {
     let chunkEnd = cursor;
     let chunkCodeBytes = 0;
@@ -1729,6 +1758,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       if (needed > chunkBudget) {
         if (chunkEnd === cursor) {
           // Single task exceeds scratch budget: fail-closed for this task.
+          lastFailureReason = lastFailureReason || 'scratch-budget-exceeded';
           results[chunkEnd] = makeUnavailableFieldVerifyResult('wasm-unavailable');
           chunkEnd++;
         }
@@ -1765,6 +1795,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         || (helperBytes > 0 && helperPtr === 0)
         || (ivarBytes > 0 && ivarPtr === 0)
       ) {
+        lastFailureReason = lastFailureReason || 'scratch-oom';
         recordFallback('field_access_verifier:scratch_oom');
         for (let i = cursor; i < chunkEnd; i++) {
           results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
@@ -1882,6 +1913,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       }
       recordWasmCall('field_access_verifier');
     } catch {
+      lastFailureReason = lastFailureReason || 'wasm-exception';
       recordFallback('field_access_verifier:wasm_exception');
       for (let i = cursor; i < chunkEnd; i++) {
         results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
@@ -1893,11 +1925,57 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     cursor = chunkEnd;
   }
 
+  const allFailed = normTasks.length > 0 && results.every((r) => !r || r.engine === 'none');
+  if (allFailed) {
+    return {
+      ok: false,
+      engine: 'none',
+      reason: lastFailureReason || 'wasm-unavailable',
+      detail: null,
+      results,
+    };
+  }
+
   return {
     ok: true,
     engine: 'wasm',
-    reason: null,
+    reason: lastFailureReason,
     detail: null,
     results,
   };
+}
+
+/**
+ * WO-4 Stage A (L5): Off-main-thread structural analysis RPC wrapper.
+ */
+export async function runWasmStructuralAnalysisAsync(opts = {}, rpcOpts = {}) {
+  const client = rpcOpts.client || getSharedEngineClient();
+  const res = await client.call('wasm.runStructuralAnalysis', {
+    opts,
+    binaryId: rpcOpts.binaryId ?? null,
+  }, {
+    signal: rpcOpts.signal ?? opts?.signal ?? null,
+    budgetUnits: rpcOpts.budgetUnits ?? opts?.budgetUnits ?? Infinity,
+    estimatedUnits: rpcOpts.estimatedUnits ?? 0,
+    nonInterruptible: Boolean(rpcOpts.nonInterruptible),
+  });
+  return res;
+}
+
+/**
+ * WO-4 Stage A (L5): Off-main-thread single WASM scanner RPC wrapper.
+ */
+export async function callWasmEngineAsync(fnName, fnArgs = [], rpcOpts = {}) {
+  const client = rpcOpts.client || getSharedEngineClient();
+  return client.call('wasm.call', {
+    fnName,
+    fnArgs,
+    binaryId: rpcOpts.binaryId ?? null,
+    binaryArgIndex: rpcOpts.binaryArgIndex ?? null,
+  }, {
+    signal: rpcOpts.signal ?? null,
+    budgetUnits: rpcOpts.budgetUnits ?? Infinity,
+    estimatedUnits: rpcOpts.estimatedUnits ?? 0,
+    nonInterruptible: Boolean(rpcOpts.nonInterruptible),
+  });
 }

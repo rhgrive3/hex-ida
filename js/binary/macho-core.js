@@ -262,6 +262,7 @@ const S_MOD_TERM_FUNC_POINTERS = 0xa;
 const S_INIT_FUNC_OFFSETS = 0x16;
 const S_ATTR_PURE_INSTRUCTIONS = 0x80000000;
 const S_INTERPOSING = 0x0d;
+const N_PBUD = 0x0c;
 const N_SECT = 0x0e;
 
 export const DICE_KIND_DATA = 1;
@@ -311,6 +312,9 @@ const ARM_THREAD_STATE_PC_OFFSET = 60;
 const ARM_THREAD_STATE64 = 6;
 const ARM_THREAD_STATE64_COUNT = 68;
 const ARM_THREAD_STATE64_PC_OFFSET = 256;
+const X86_THREAD_STATE32 = 1;
+const X86_THREAD_STATE32_COUNT = 16;
+const X86_THREAD_STATE32_EIP_OFFSET = 40;
 const X86_THREAD_STATE64 = 4;
 const X86_THREAD_STATE64_COUNT = 42;
 const X86_THREAD_STATE64_RIP_OFFSET = 128;
@@ -445,8 +449,17 @@ function parseThin(bytes, opts) {
     commands.push({ cmd, offset: p, size: cmdsize });
     processedLoadCommands++;
     try {
-      if (cmd === LC_SEGMENT_64 && bits === 64) parseSegment64(r, p, cmdsize, image, segmentOrder, metadataBudget);
-      else if (cmd === LC_SEGMENT && bits === 32) parseSegment32(r, p, cmdsize, image, segmentOrder, metadataBudget);
+      if (cmd === LC_SEGMENT_64) {
+        if (bits !== 64) {
+          markMachOMetadataPartial(image, 'segment-command-bitwidth-mismatch');
+          image.warnings.push('LC_SEGMENT_64 is not valid in a 32-bit Mach-O image');
+        } else parseSegment64(r, p, cmdsize, image, segmentOrder, metadataBudget);
+      } else if (cmd === LC_SEGMENT) {
+        if (bits !== 32) {
+          markMachOMetadataPartial(image, 'segment-command-bitwidth-mismatch');
+          image.warnings.push('LC_SEGMENT is not valid in a 64-bit Mach-O image');
+        } else parseSegment32(r, p, cmdsize, image, segmentOrder, metadataBudget);
+      }
       else if (cmd === LC_SYMTAB) {
         requireExactCommandSize(cmdsize, 24, 'LC_SYMTAB');
         symtabs.push({ symoff: r.u32(p + 8), nsyms: r.u32(p + 12), stroff: r.u32(p + 16), strsize: r.u32(p + 20) });
@@ -584,6 +597,11 @@ function parseThin(bytes, opts) {
   if (linkeditData.main) {
     image.entrypoint = image.offsetToAddress(linkeditData.main.entryoff);
     image.metadata.entrypointSource = 'LC_MAIN';
+    if (image.entrypoint == null) {
+      image.metadata.entrypointValid = false;
+      markMachOMetadataPartial(image, 'entrypoint-unmapped');
+      image.warnings.push(`Ignored LC_MAIN entrypoint offset 0x${linkeditData.main.entryoff.toString(16)} outside mapped file segments`);
+    }
   } else if (linkeditData.threadEntry != null) {
     image.entrypoint = image.arch === 'arm' ? (linkeditData.threadEntry & ~1n) : linkeditData.threadEntry;
     image.metadata.entrypointSource = 'LC_UNIXTHREAD';
@@ -601,6 +619,10 @@ function parseThin(bytes, opts) {
       image.metadata.entrypointValid = false;
       image.warnings.push(`Ignored ${image.metadata.entrypointSource || 'Mach-O'} entrypoint 0x${image.entrypoint.toString(16)} outside executable/aligned mapping`);
     }
+  } else if (linkeditData.main && image.entrypoint === 0n) {
+    image.metadata.entrypointValid = false;
+    markMachOMetadataPartial(image, 'entrypoint-invalid');
+    image.warnings.push('Ignored LC_MAIN entrypoint 0x0 outside executable/aligned mapping');
   }
 
   for (const st of symtabs) parseSymbolTable(r, st, image, bits, metadataBudget);
@@ -612,6 +634,10 @@ function parseThin(bytes, opts) {
   if (linkeditData.chainedFixups) chainedImports = parseChainedImports(r, linkeditData.chainedFixups, image, metadataBudget);
   if (linkeditData.chainedFixups && chainedImports) parseChainedBindingSites(r, linkeditData.chainedFixups, image, chainedImports, segmentOrder, metadataBudget);
   for (const info of dyldInfos) {
+    if (info.rebase.size > 0 && BigInt(info.rebase.offset) + BigInt(info.rebase.size) > r.lengthBigInt) {
+      markMachOMetadataPartial(image, 'dyld-info-rebase-out-of-range');
+      image.warnings.push(`LC_DYLD_INFO rebase range ${info.rebase.offset}+${info.rebase.size} exceeds ${r.lengthBigInt}-byte image`);
+    }
     parseClassicBindings(r, info.bind, image, segmentOrder, 'bind', metadataBudget);
     parseClassicBindings(r, info.weakBind, image, segmentOrder, 'weak-bind', metadataBudget);
     parseClassicBindings(r, info.lazyBind, image, segmentOrder, 'lazy-bind', metadataBudget);
@@ -815,6 +841,12 @@ function validateSectionRange(label, saddr, ssize, fileOffset, fileSize, seg, im
       }
     }
     validateMappedRange(label, saddr, ssize, fileOffset, fileSize, image);
+  } else if (!zeroFill && fileOffset > 0n) {
+    const inputSize = BigInt(image.bytes?.length ?? image.fileSize ?? 0);
+    if (fileOffset > inputSize) {
+      markMachOMetadataPartial(image, 'section-file-offset-out-of-range');
+      image.warnings.push(`${label} file offset 0x${fileOffset.toString(16)} exceeds input size`);
+    }
   }
 }
 
@@ -931,6 +963,8 @@ function parseObjectRelocations(r, symtabs, image, bits, sharedBudget = null) {
     }
     const count = Math.min(declared, maxFitting, MAX_OBJECT_SECTION_RELOCS);
     const baseAddr = typeof sec.address === 'bigint' ? sec.address : BigInt(sec.address ?? 0);
+    const secSize = typeof sec.size === 'bigint' ? sec.size : BigInt(sec.size ?? 0);
+    const maxAddr = is64 ? 0xffffffffffffffffn : 0xffffffffn;
     for (let i = 0; i < count; i++) {
       if (!budget.take({ records: 1, objects: 1, operations: 1, estimatedHeapBytes: 96 }, 'object-relocation')) break;
       const p = reloff + i * 8;
@@ -938,6 +972,12 @@ function parseObjectRelocations(r, symtabs, image, bits, sharedBudget = null) {
       if (!is64 && (rawAddrU32 & 0x80000000) !== 0) continue;
       const rAddress = r.i32(p);
       if (rAddress < 0) continue;
+      const rAddrBig = BigInt(rAddress);
+      if (rAddrBig >= secSize || baseAddr + rAddrBig > maxAddr) {
+        markMachOMetadataPartial(image, 'object-relocation-address-out-of-range');
+        budget.warn(`section ${sec.name} relocation ${i} r_address 0x${rAddress.toString(16)} exceeds section bounds or ${bits}-bit address space`);
+        continue;
+      }
       const rInfo = r.u32(p + 4);
       const symbolIndex = r.littleEndian ? (rInfo & 0xffffff) : (rInfo >>> 8);
       const pcrel = !!((rInfo >>> (r.littleEndian ? 24 : 7)) & 1);
@@ -1002,6 +1042,11 @@ function parseSegment64(r, p, cmdsize, image, order, sharedBudget = null) {
     const saddr = r.u64(q + 32);
     const ssize = r.u64(q + 40);
     const offset = r.u32(q + 48);
+    const align = r.u32(q + 52);
+    if (align >= 64) {
+      markMachOMetadataPartial(image, 'section-align-invalid');
+      image.warnings.push(`section ${sectname} has invalid alignment exponent ${align}`);
+    }
     const reloff = r.u32(q + 56);
     const nreloc = r.u32(q + 60);
     const sflags = r.u32(q + 64);
@@ -1047,6 +1092,11 @@ function parseSegment32(r, p, cmdsize, image, order, sharedBudget = null) {
     const saddr = BigInt(r.u32(q + 32));
     const ssize = BigInt(r.u32(q + 36));
     const offset = r.u32(q + 40);
+    const align = r.u32(q + 44);
+    if (align >= 64) {
+      markMachOMetadataPartial(image, 'section-align-invalid');
+      image.warnings.push(`section ${sectname} has invalid alignment exponent ${align}`);
+    }
     const reloff = r.u32(q + 48);
     const nreloc = r.u32(q + 52);
     const sflags = r.u32(q + 56);
@@ -1112,6 +1162,7 @@ function parseThreadEntrypoint(r, p, cmdsize, cpu, bits) {
     const arch = cpuName(cpu);
     if ((arch === 'arm64' || arch === 'arm64_32') && flavor === ARM_THREAD_STATE64 && count === ARM_THREAD_STATE64_COUNT) return r.u64(state + ARM_THREAD_STATE64_PC_OFFSET);
     if (arch === 'x86_64' && flavor === X86_THREAD_STATE64 && count === X86_THREAD_STATE64_COUNT) return r.u64(state + X86_THREAD_STATE64_RIP_OFFSET);
+    if (arch === 'x86' && bits === 32 && flavor === X86_THREAD_STATE32 && count >= X86_THREAD_STATE32_COUNT) return BigInt(r.u32(state + X86_THREAD_STATE32_EIP_OFFSET));
     if (arch === 'arm' && bits === 32 && flavor === ARM_THREAD_STATE && count === ARM_THREAD_STATE_COUNT) return BigInt(r.u32(state + ARM_THREAD_STATE_PC_OFFSET));
     q = state + stateBytes;
   }
@@ -1218,25 +1269,41 @@ function parseSymbolTable(r, st, image, bits, sharedBudget = null) {
       const targetIndex = Number(value);
       let cached = indirectTargets.get(targetIndex);
       if (cached === undefined) {
-        const targetStart = st.stroff + targetIndex;
-        let targetEnd;
-        if (isResident) {
-          const idx = rBytes.indexOf(0, targetStart);
-          targetEnd = (idx < 0 || idx >= strEnd) ? -1 : idx;
-        } else {
-          targetEnd = r.findZero(targetStart, strEnd);
-        }
-        if (targetEnd < 0) {
+        if (targetIndex >= minUnterminatedStrx) {
           cached = INDIRECT_TARGET_INVALID;
         } else {
-          const target = isResident ? decodeResidentUtf8(rBytes, targetStart, targetEnd, rNodeBuf) : r.decodeString(targetStart, targetEnd);
-          if (target && !budget.take({
-            stringBytes: target.length * 2,
-            estimatedHeapBytes: target.length * 2 + 32,
-          }, 'symbol-indirect-target')) cached = INDIRECT_TARGET_STOP;
-          else cached = target;
+          const targetStart = st.stroff + targetIndex;
+          const maxScan = Math.min(strEnd - targetStart, budget.remaining('inputBytes'));
+          let targetEnd = -1;
+          if (maxScan > 0) {
+            if (isResident) {
+              const idx = rBytes.indexOf(0, targetStart);
+              targetEnd = (idx < 0 || idx >= targetStart + maxScan) ? -1 : idx;
+            } else {
+              targetEnd = r.findZero(targetStart, targetStart + maxScan);
+            }
+          }
+          const scannedBytes = targetEnd < 0 ? maxScan : (targetEnd - targetStart + 1);
+          symScanCost.inputBytes = scannedBytes;
+          if (targetEnd < 0 && targetStart + maxScan < strEnd) {
+            if (scannedBytes > 0) budget.take(symScanCost, 'symbol-indirect-target-scan');
+            if (!budget.stopped) budget.take({ inputBytes: 1 }, 'symbol-indirect-target-scan');
+            cached = INDIRECT_TARGET_STOP;
+          } else if (!budget.take(symScanCost, 'symbol-indirect-target-scan')) {
+            cached = INDIRECT_TARGET_STOP;
+          } else if (targetEnd < 0) {
+            if (targetIndex < minUnterminatedStrx) minUnterminatedStrx = targetIndex;
+            cached = INDIRECT_TARGET_INVALID;
+          } else {
+            const target = isResident ? decodeResidentUtf8(rBytes, targetStart, targetEnd, rNodeBuf) : r.decodeString(targetStart, targetEnd);
+            if (target && !budget.take({
+              stringBytes: target.length * 2,
+              estimatedHeapBytes: target.length * 2 + 32,
+            }, 'symbol-indirect-target')) cached = INDIRECT_TARGET_STOP;
+            else cached = target;
+          }
         }
-        indirectTargets.set(targetIndex, cached);
+        if (cached !== INDIRECT_TARGET_STOP) indirectTargets.set(targetIndex, cached);
       }
       if (cached === INDIRECT_TARGET_STOP) break;
       if (cached === INDIRECT_TARGET_INVALID) {
@@ -1258,6 +1325,7 @@ function parseSymbolTable(r, st, image, bits, sharedBudget = null) {
       continue;
     }
     const isUndefinedType = ntype === 0;
+    const isPreboundUndefined = ntype === N_PBUD;
     const sectionOrdinalKnown = sect >= 1 && knownSectionOrdinals.has(sect);
     if (ntype === N_SECT && !sectionOrdinalKnown) {
       // Keep the newer specific reason while retaining the historical reason
@@ -1273,19 +1341,19 @@ function parseSymbolTable(r, st, image, bits, sharedBudget = null) {
     const undefinedSymbol = isUndefinedType && !commonSymbol;
     const sym = {
       name,
-      address: isUndefinedType ? 0n : value,
+      address: (isUndefinedType || isPreboundUndefined) ? 0n : value,
       size: commonSymbol ? value : null,
       common: commonSymbol,
-      kind: ntype === 0x0e ? 'section' : commonSymbol ? 'common' : undefinedSymbol ? 'undefined' : 'other',
+      kind: ntype === 0x0e ? 'section' : commonSymbol ? 'common' : (undefinedSymbol || isPreboundUndefined) ? 'undefined' : 'other',
       binding: external ? 'global' : 'local',
-      defined: !isUndefinedType,
+      defined: !isUndefinedType && !isPreboundUndefined,
       sectionIndex: sect, desc, source: 'LC_SYMTAB',
     };
     image.symbols.push(sym);
     if (undefinedSymbol && external) {
       const ordinal = (desc >>> 8) & 0xff;
       image.imports.push({ name, library: dylibForOrdinal(image, ordinal), ordinal, weak: !!(desc & 0x40), source: 'symbol-table', sites: [] });
-    } else if (!isUndefinedType && external && value !== 0n) {
+    } else if (!isUndefinedType && !isPreboundUndefined && external && (ntype === N_SECT || value !== 0n)) {
       image.exports.push({ name, address: value, kind: 'symbol', source: 'symbol-table' });
     }
     void sect;
@@ -1710,6 +1778,8 @@ function selectFatSlice(bytes, kind, preferredArch, opts = {}) {
   }
 
   // #6316: validate each slice
+  const tableEnd = 8n + BigInt(n) * BigInt(kind.bits === 64 ? 32 : 20);
+  const sliceOpts = { ...opts, tableEnd };
   for (const s of all) {
     const start = Number(s.offset);
     const headerLength = Math.min(32, Number(s.size));
@@ -1717,7 +1787,7 @@ function selectFatSlice(bytes, kind, preferredArch, opts = {}) {
       ? bytes.subarray(start, start + headerLength)
       : null;
     const inner = parseInnerMachOHeader(headerBytes);
-    validateFatSlice(s, inner, bytes.length, opts);
+    validateFatSlice(s, inner, bytes.length, sliceOpts);
   }
 
   // #6314: validate container (duplicate architectures and slice range overlap)

@@ -121,6 +121,7 @@ function scanObjcPtrChunkJs(chunk, chunkStart, imageBase, inFlags, maxOut) {
   const stripPac = (inFlags & 1) !== 0;
   const allowChainedOffset = (inFlags & 2) !== 0;
   const allowChainedVmaddr = (inFlags & 4) !== 0;
+  const allowChainedArm64e = (inFlags & 8) !== 0;
   const anyChained = (inFlags & 6) !== 0;
   const out = [];
 
@@ -129,31 +130,66 @@ function scanObjcPtrChunkJs(chunk, chunkStart, imageBase, inFlags, maxOut) {
     const raw = dv.getBigUint64(off, true);
     if (raw === 0n) continue;
 
-    if (anyChained && (raw >> 63n) === 1n) {
-      continue;
-    }
-
     let va = 0n;
     let outFlags = 0;
-    const chainedHiZero = ((raw >> 44n) & 0x7fn) === 0n && ((raw >> 36n) & 0xffn) === 0n;
-    const target = raw & TARGET_MASK_36;
 
-    if (allowChainedOffset && imageBase > 0n
-      && chainedHiZero && target !== 0n
-      && target < imageBase && target <= U64_MAX - imageBase) {
-      va = imageBase + target;
-      outFlags = 2;
-    } else if (allowChainedVmaddr
-      && chainedHiZero && target !== 0n
-      && target >= imageBase) {
-      va = target;
-      outFlags = 4;
-    } else if (stripPac) {
-      va = raw & PAC_MASK_48;
-      outFlags = va !== raw ? 1 : 0;
+    if (allowChainedArm64e) {
+      const auth = ((raw >> 63n) & 1n) !== 0n;
+      const bind = ((raw >> 62n) & 1n) !== 0n;
+      if (bind) continue;
+      if (auth) {
+        const target32 = raw & 0xffffffffn;
+        if (imageBase === 0n || target32 === 0n || target32 > U64_MAX - imageBase) {
+          continue;
+        }
+        va = imageBase + target32;
+        outFlags = 3;
+      } else {
+        const high8Zero = ((raw >> 43n) & 0xffn) === 0n;
+        const target43 = raw & 0x7ffffffffffn;
+        if (allowChainedOffset && imageBase > 0n
+          && high8Zero && target43 !== 0n
+          && target43 < imageBase && target43 <= U64_MAX - imageBase) {
+          va = imageBase + target43;
+          outFlags = 2;
+        } else if (allowChainedVmaddr
+          && high8Zero && target43 !== 0n
+          && target43 >= imageBase) {
+          va = target43;
+          outFlags = 4;
+        } else if (stripPac) {
+          va = raw & PAC_MASK_48;
+          outFlags = va !== raw ? 1 : 0;
+        } else {
+          va = raw;
+          outFlags = 0;
+        }
+      }
     } else {
-      va = raw;
-      outFlags = 0;
+      if (anyChained && (raw >> 63n) === 1n) {
+        continue;
+      }
+
+      const chainedHiZero = ((raw >> 44n) & 0x7fn) === 0n && ((raw >> 36n) & 0xffn) === 0n;
+      const target = raw & TARGET_MASK_36;
+
+      if (allowChainedOffset && imageBase > 0n
+        && chainedHiZero && target !== 0n
+        && target < imageBase && target <= U64_MAX - imageBase) {
+        va = imageBase + target;
+        outFlags = 2;
+      } else if (allowChainedVmaddr
+        && chainedHiZero && target !== 0n
+        && target >= imageBase) {
+        va = target;
+        outFlags = 4;
+      } else if (stripPac) {
+        va = raw & PAC_MASK_48;
+        outFlags = va !== raw ? 1 : 0;
+      } else {
+        va = raw;
+        outFlags = 0;
+      }
     }
 
     if (va !== 0n && (va & 3n) === 0n) {
@@ -175,8 +211,8 @@ function scanObjcPtrChunkWasm(ex, chunk, chunkStart, imageBaseLo, imageBaseHi, i
   if (len < 8 || maxOut <= 0) return [];
   ex.hex_engine_scratch_reset();
   try {
-    const inPtr = ex.hex_engine_scratch_alloc(len);
-    const outPtr = ex.hex_engine_scratch_alloc(maxOut * PTR_RECORD_BYTES);
+    const inPtr = ex.hex_engine_scratch_alloc(len) >>> 0;
+    const outPtr = ex.hex_engine_scratch_alloc(maxOut * PTR_RECORD_BYTES) >>> 0;
     if (!inPtr || !outPtr) {
       throw new Error('objc_ptr_scanner:scratch_alloc_failed');
     }
@@ -335,8 +371,8 @@ function scanSwift5Rel32ChunkWasm(ex, chunk, chunkStart, chunkSecVa, inFlags, ma
   if (len < 4 || maxOut <= 0) return [];
   ex.hex_engine_scratch_reset();
   try {
-    const inPtr = ex.hex_engine_scratch_alloc(len);
-    const outPtr = ex.hex_engine_scratch_alloc(maxOut * REL32_RECORD_BYTES);
+    const inPtr = ex.hex_engine_scratch_alloc(len) >>> 0;
+    const outPtr = ex.hex_engine_scratch_alloc(maxOut * REL32_RECORD_BYTES) >>> 0;
     if (!inPtr || !outPtr) {
       throw new Error('swift5_rel32_scanner:scratch_alloc_failed');
     }
@@ -522,9 +558,9 @@ function scanSwift5FieldMdChunkWasm(ex, chunk, baseOffset, chunkSecVa, maxOut) {
   if (len < 16 || maxOut <= 0) return { descriptors: [], consumed: 0 };
   ex.hex_engine_scratch_reset();
   try {
-    const inPtr = ex.hex_engine_scratch_alloc(len);
-    const outPtr = ex.hex_engine_scratch_alloc(maxOut * FIELDMD_RECORD_BYTES);
-    const consumedPtr = ex.hex_engine_scratch_alloc(4);
+    const inPtr = ex.hex_engine_scratch_alloc(len) >>> 0;
+    const outPtr = ex.hex_engine_scratch_alloc(maxOut * FIELDMD_RECORD_BYTES) >>> 0;
+    const consumedPtr = ex.hex_engine_scratch_alloc(4) >>> 0;
     if (!inPtr || !outPtr || !consumedPtr) {
       throw new Error('swift5_fieldmd_scanner:scratch_alloc_failed');
     }

@@ -226,7 +226,10 @@ class ProtoWriter {
   }
 
   writeBytes(fieldNumber, bytes) {
-    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (!(bytes instanceof Uint8Array)) {
+      throw new TypeError(`field ${fieldNumber} bytes must be a Uint8Array`);
+    }
+    const u8 = bytes;
     this.writeTag(fieldNumber, WIRE_TYPE.LEN);
     this.writeVarintBigInt(BigInt(u8.byteLength));
     this._ensure(u8.byteLength);
@@ -300,6 +303,7 @@ class ProtoReader {
     const dv = new DataView(this.buf.buffer, this.buf.byteOffset + this.pos, 8);
     const val = dv.getFloat64(0, true);
     this.pos += 8;
+    if (!Number.isFinite(val)) throw new RangeError(`Non-finite Protobuf double: ${val}`);
     return val;
   }
 
@@ -902,7 +906,8 @@ export function decodeBinExport2(input) {
   while (!r.eof()) {
     const { fieldNumber, wireType } = r.readTag();
     if (fieldNumber === BINEXPORT2_FIELDS.META_INFORMATION && wireType === WIRE_TYPE.LEN) {
-      out.metaInformation = decodeMeta(r.readSubReader());
+      const nextMeta = decodeMeta(r.readSubReader());
+      out.metaInformation = out.metaInformation ? { ...out.metaInformation, ...nextMeta } : nextMeta;
     } else if (fieldNumber === BINEXPORT2_FIELDS.EXPRESSION && wireType === WIRE_TYPE.LEN) {
       out.expression.push(decodeExpression(r.readSubReader()));
     } else if (fieldNumber === BINEXPORT2_FIELDS.OPERAND && wireType === WIRE_TYPE.LEN) {

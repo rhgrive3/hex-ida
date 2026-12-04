@@ -77,7 +77,7 @@ struct RawUse {
   uint32_t ssa_val;
   uint32_t user_index;
   uint8_t user_kind;
-  uint8_t operand_slot;
+  uint32_t operand_slot;
   uint16_t pad;
 };
 
@@ -802,9 +802,10 @@ HexStatus IrStore::get_stats(HexIrHandle handle, HexIrStats* out_stats) const {
                               ? static_cast<uint32_t>(fn->succ_dst.size())
                               : static_cast<uint32_t>(fn->raw_edges.size());
   out_stats->inst_count = fn->header.inst_count;
-  out_stats->value_count = fn->header.value_count;
-  out_stats->phi_count = static_cast<uint32_t>(fn->phis.size());
-  out_stats->use_count = static_cast<uint32_t>(fn->uses.size());
+  const bool ssa_ok = fn->header.ssa_ready != 0u;
+  out_stats->value_count = ssa_ok ? fn->header.value_count : 0u;
+  out_stats->phi_count = ssa_ok ? static_cast<uint32_t>(fn->phis.size()) : 0u;
+  out_stats->use_count = ssa_ok ? static_cast<uint32_t>(fn->uses.size()) : 0u;
   out_stats->reachable_block_count = fn->reachable_count;
   out_stats->scc_count = fn->scc_count;
   out_stats->cfg_ready = fn->header.cfg_ready;
@@ -1342,7 +1343,7 @@ HexStatus IrStore::run_cfg_and_ssa(HexIrHandle handle) {
   };
 
   Vec<RawUse> raw_uses(scratch);
-  auto record_use = [&](uint32_t ssa_val, uint32_t user_idx, HexIrUserKind kind, uint8_t slot) -> HexStatus {
+  auto record_use = [&](uint32_t ssa_val, uint32_t user_idx, HexIrUserKind kind, uint32_t slot) -> HexStatus {
     if (ssa_val == kNone) return HEX_OK;
     if (raw_uses.size() >= kMaxUses) return HEX_ERR_RESOURCE_LIMIT;
     RawUse u{ssa_val, user_idx, static_cast<uint8_t>(kind), slot, 0u};
@@ -1577,7 +1578,7 @@ HexStatus IrStore::run_cfg_and_ssa(HexIrHandle handle) {
     }
     for (uint32_t k = 0; k < cnt; ++k) {
       const HexStatus ust = record_use(
-          slice[k].ssa_value_id, p, HEX_IR_USER_PHI, static_cast<uint8_t>(k & 0xffu));
+          slice[k].ssa_value_id, p, HEX_IR_USER_PHI, k);
       if (ust != HEX_OK) return ust;
     }
   }

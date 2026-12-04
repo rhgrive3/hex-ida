@@ -173,15 +173,15 @@ uint32_t hex_scan_arm64_jumptables(
         }
       }
 
-      // 2b. Relative base VA resolution for add_rn / add_rm (computed jump table or PIC base)
-      if (has_rel_add && !has_base_va) {
+      // 2b. Relative base VA resolution for add_rn / add_rm (computed jump table without load)
+      if (has_rel_add && !has_load && !has_base_va) {
         const uint8_t cand_base_reg = (base_adrp_reg != kUnknownReg) ? base_adrp_reg : kUnknownReg;
         uint8_t rd_b = 0u;
         uint8_t rn_b = 0u;
         uint32_t imm_b = 0u;
         if (!has_base_pending_add && hex::arm64::is_add_imm(iw, rd_b, rn_b, imm_b)) {
-          const bool match_add = (!has_load && ((add_rn != kUnknownReg && rd_b == add_rn) ||
-                                                (add_rm != kUnknownReg && rd_b == add_rm)));
+          const bool match_add = ((add_rn != kUnknownReg && rd_b == add_rn) ||
+                                  (add_rm != kUnknownReg && rd_b == add_rm));
           if (match_add) {
             has_base_pending_add = true;
             base_pending_add_imm = imm_b;

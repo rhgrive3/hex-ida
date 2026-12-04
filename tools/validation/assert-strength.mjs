@@ -18,15 +18,134 @@ const BASELINE_REL = 'tools/validation/assert-strength-baseline.json';
 
 const JS_ASSERT_RE = /\b(?:assert(?:\.[A-Za-z_$][\w$]*)?|expect|t\.assert(?:\.[A-Za-z_$][\w$]*)?)\s*\(/g;
 const CPP_ASSERT_RE = /\b(?:CHECK|REQUIRE|EXPECT_[A-Z0-9_]+|ASSERT_[A-Z0-9_]+)\s*\(/g;
-const WEAKEN_RE = /(?:\b(?:test|it|describe)\.(?:skip|todo)\s*\(|\{\s*(?:skip|todo)\s*:\s*true\b|\bif\s*\(\s*false\s*\)|\|\|\s*true\b)/g;
+const WEAKEN_RE = /(?:\b(?:test|it|describe|t)\.(?:skip|todo)\s*\(|[{,]\s*(?:skip|todo)\s*:\s*(?:true\b|['"`][^'"`]+['"`])|\bif\s*\(\s*false\s*\)|\|\|\s*true\b)/g;
 const MIGRATED_FROM_RE = /MIGRATED-FROM:\s*([^\s:]+)(?::\d+)?/g;
 
 function cmp(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
 
+const REGEX_PREV_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'typeof', 'void', 'delete',
+  'in', 'instanceof', 'new', 'of', 'await', 'yield', 'else', 'do',
+]);
+const REGEX_PREV_PUNCT = new Set([
+  '', '(', '[', '{', ',', ';', ':', '=', '?', '!', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>', '=>',
+]);
+
+export function stripComments(source, { allowRegex = true } = {}) {
+  const src = String(source || '');
+  const n = src.length;
+  let out = '';
+  let i = 0;
+  let prevToken = '';
+
+  while (i < n) {
+    const ch = src[i];
+
+    // Comments first (before regex check so // and /* are always comments)
+    if (ch === '/' && src[i + 1] === '/') {
+      i += 2;
+      while (i < n && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n') out += '\n';
+        i++;
+      }
+      if (i < n) i += 2;
+      out += ' ';
+      continue;
+    }
+
+    // String / template literals
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const q = ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        const c = src[i];
+        out += c;
+        if (c === '\\' && i + 1 < n) {
+          out += src[i + 1];
+          i += 2;
+          continue;
+        }
+        i++;
+        if (c === q) break;
+      }
+      prevToken = 'lit';
+      continue;
+    }
+
+    // JS RegExp literal
+    if (allowRegex && ch === '/' && (REGEX_PREV_PUNCT.has(prevToken) || REGEX_PREV_KEYWORDS.has(prevToken))) {
+      out += ch;
+      i++;
+      let inClass = false;
+      while (i < n) {
+        const c = src[i];
+        out += c;
+        if (c === '\\' && i + 1 < n) {
+          out += src[i + 1];
+          i += 2;
+          continue;
+        }
+        i++;
+        if (c === '[') inClass = true;
+        else if (c === ']') inClass = false;
+        else if (c === '/' && !inClass) break;
+        else if (c === '\n') break;
+      }
+      while (i < n && /[a-z]/i.test(src[i])) {
+        out += src[i++];
+      }
+      prevToken = 'regex';
+      continue;
+    }
+
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      while (i < n && /[A-Za-z0-9_$]/.test(src[i])) i++;
+      const ident = src.slice(start, i);
+      out += ident;
+      prevToken = ident;
+      continue;
+    }
+
+    if (/[0-9]/.test(ch)) {
+      const start = i;
+      while (i < n && /[0-9a-zA-Z_.]/.test(src[i])) i++;
+      out += src.slice(start, i);
+      prevToken = 'num';
+      continue;
+    }
+
+    if (ch <= ' ') {
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === '=' && src[i + 1] === '>') {
+      out += '=>';
+      prevToken = '=>';
+      i += 2;
+      continue;
+    }
+
+    out += ch;
+    prevToken = ch;
+    i++;
+  }
+  return out;
+}
+
 export function analyzeTestFileStrength(relPath, content) {
   const isCpp = relPath.endsWith('.cpp') || relPath.endsWith('.cc') || relPath.endsWith('.hpp');
-  const assertMatches = content.match(isCpp ? CPP_ASSERT_RE : JS_ASSERT_RE);
-  const weakenMatches = content.match(WEAKEN_RE);
+  const stripped = stripComments(content, { allowRegex: !isCpp });
+  const assertMatches = stripped.match(isCpp ? CPP_ASSERT_RE : JS_ASSERT_RE);
+  const weakenMatches = stripped.match(WEAKEN_RE);
   return {
     assertions: assertMatches ? assertMatches.length : 0,
     weakenings: weakenMatches ? weakenMatches.length : 0,

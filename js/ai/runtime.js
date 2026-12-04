@@ -141,6 +141,7 @@ export class AIRuntime {
     const hasExplicitEvidenceSelection = requestedEvidence.length > 0;
     const evidence = requestedEvidence.map((id) => evidenceStore.get(id)).filter(Boolean);
     const missingIds = requestedEvidence.filter((id) => !evidenceStore.has(id));
+    // clock-ok: activity event timestamp metadata
     if (missingIds.length) activity.push({ type: 'consistency-check', label: `${missingIds.length} 件の存在しない evidence 参照を除外`, timestamp: new Date().toISOString() });
     // A non-empty model citation set is authoritative: if none of those IDs
     // resolve, never silently bind an unrelated deterministic/store fallback.

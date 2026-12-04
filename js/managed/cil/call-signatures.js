@@ -35,9 +35,9 @@ function readOwnerString(heap, index, code) {
   return index === 0 ? '' : readCilMetadataString(heap, index, code);
 }
 
-function resolveOwnerScope(index, scopeEncoded, depth) {
+function resolveOwnerScope(index, scopeEncoded, depth, seenTypeRefs = new Set()) {
   if (scopeEncoded === 0) return null;
-  if (depth > 2) fail('cil-call-signature-memberref-owner-scope-invalid');
+  if (depth > 32) fail('cil-call-signature-memberref-owner-scope-invalid');
   const tag = scopeEncoded & 0x03;
   const rid = scopeEncoded >>> 2;
   const table = [SCOPE_MODULE, SCOPE_MODULE_REF, SCOPE_ASSEMBLY_REF, SCOPE_TYPE_REF][tag];
@@ -82,15 +82,18 @@ function resolveOwnerScope(index, scopeEncoded, depth) {
     });
   }
   if (table === SCOPE_TYPE_REF) {
+    if (seenTypeRefs.has(rid)) fail('cil-call-signature-memberref-owner-scope-invalid');
     const row = index.typeRefs[rid - 1];
     if (!row) fail('cil-call-signature-memberref-owner-scope-row-missing');
+    const nextSeen = new Set(seenTypeRefs);
+    nextSeen.add(rid);
     return Object.freeze({
       table:'TypeRef',
       rid,
       name:readOwnerString(index.stringsHeap, row.nameIndex, 'cil-call-signature-memberref-owner-scope-name-invalid'),
       namespace:readOwnerString(index.stringsHeap, row.namespaceIndex,
         'cil-call-signature-memberref-owner-scope-namespace-invalid'),
-      scope:resolveOwnerScope(index, row.scopeEncoded, depth + 1),
+      scope:resolveOwnerScope(index, row.scopeEncoded, depth + 1, nextSeen),
     });
   }
   return Object.freeze({ table:'Module', rid });
@@ -118,7 +121,7 @@ function resolveMemberRefOwner(index, row) {
         name:readOwnerString(index.stringsHeap, owner.nameIndex, 'cil-call-signature-memberref-owner-name-invalid'),
         namespace:readOwnerString(index.stringsHeap, owner.namespaceIndex,
           'cil-call-signature-memberref-owner-namespace-invalid'),
-        scope:resolveOwnerScope(index, owner.scopeEncoded, 0),
+        scope:resolveOwnerScope(index, owner.scopeEncoded, 0, new Set([row.parentRid])),
       });
     }
     case OWNER_TYPE_SPEC: {
@@ -289,24 +292,26 @@ function buildResolverIndex(cilImage) {
 // several times) per method. The parsed image is deep-frozen, and the cached
 // entry additionally pins the exact `rawBytes` identity it was built from, so a
 // stale index can never be served for different bytes.
+const CIL_IMAGE_CACHE_OWNER = Symbol.for('hex.cil.imageCacheOwner');
 const metadataIndexCache = new WeakMap();
 const metadataIndexBuilds = new WeakMap();
 
 function resolverIndex(cilImage) {
-  const cacheable = cilImage !== null && typeof cilImage === 'object';
+  const cacheKey = cilImage !== null && typeof cilImage === 'object' ? (cilImage[CIL_IMAGE_CACHE_OWNER] ?? cilImage) : null;
+  const cacheable = cacheKey !== null && typeof cacheKey === 'object';
   const rawBytes = cilImage?.rawBytes;
   if (cacheable && rawBytes instanceof Uint8Array) {
-    const cached = metadataIndexCache.get(cilImage);
+    const cached = metadataIndexCache.get(cacheKey);
     if (cached !== undefined && cached.rawBytes === rawBytes) return cached;
   }
-  if (cacheable) metadataIndexBuilds.set(cilImage, (metadataIndexBuilds.get(cilImage) ?? 0) + 1);
+  if (cacheable) metadataIndexBuilds.set(cacheKey, (metadataIndexBuilds.get(cacheKey) ?? 0) + 1);
   const { index, reason } = buildResolverIndex(cilImage);
   const entry = {
     rawBytes: rawBytes instanceof Uint8Array ? rawBytes : null,
     index,
     reason,
   };
-  if (cacheable) metadataIndexCache.set(cilImage, entry);
+  if (cacheable) metadataIndexCache.set(cacheKey, entry);
   return entry;
 }
 

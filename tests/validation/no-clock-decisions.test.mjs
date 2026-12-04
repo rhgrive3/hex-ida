@@ -87,9 +87,38 @@ test('module-level reads follow names across the whole file', () => {
   assert.equal(used[0].decision, true);
 });
 
-test('timers: numeric literal delay is a decision, 0 is a yield (report), non-literal delay is not a read', () => {
-  const reads = classify('function f(){ setTimeout(() => ctrl.abort(), 15000); setTimeout(next, 0); setTimeout(next, delay); window.setInterval(poll, 1_000); }');
-  assert.deepEqual(reads.map((r) => [r.kind, r.decision]), [['setTimeout', true], ['setTimeout', false], ['setInterval', true]]);
+test('timers: numeric literal and variable delays are decisions, setTimeout(..., 0) is a yield (report)', () => {
+  const reads = classify('function f(){ setTimeout(() => ctrl.abort(), 15000); setTimeout(next, 0); setTimeout(next, delay); window.setInterval(poll, 1_000); setInterval(poll, intervalMs); }');
+  assert.deepEqual(
+    reads.map((r) => [r.kind, r.decision]),
+    [
+      ['setTimeout', true],
+      ['setTimeout', false],
+      ['setTimeout', true],
+      ['setInterval', true],
+      ['setInterval', true],
+    ],
+  );
+});
+
+test('block-comment opener inside string literal does not blind scanner, and performance?.now?.() is detected', () => {
+  const src = [
+    'const s = "/* not a block comment";',
+    'const s2 = \'/* also not a block comment\';',
+    'function f(d) {',
+    '  if (performance?.now?.() > d) return 1;',
+    '  setTimeout(() => {}, delayVar);',
+    '  return 0;',
+    '}',
+  ].join('\n');
+  const reads = classify(src);
+  assert.deepEqual(
+    reads.map((r) => [r.kind, r.decision]),
+    [
+      ['performance.now', true],
+      ['setTimeout', true],
+    ],
+  );
 });
 
 test('no false reads in strings, comments, regex literals; new Date(arg) reads no clock', () => {

@@ -19,7 +19,11 @@ function exactU64(value, label) {
   return out;
 }
 
-/** Normalize a browser/API supplied dyld shared-cache runtime slide. */
+/**
+ * Normalize a browser/API supplied dyld shared-cache runtime slide.
+ * @param {any} value
+ * @returns {bigint}
+ */
 export function normalizeDyldRuntimeSlide(value) {
   return exactU64(value, 'dyld runtime slide');
 }
@@ -54,18 +58,32 @@ export function mapDyldRuntimeAddress(image, value, slideValue = null) {
   const segmentAddress = BigInt(segment.address);
   const fileOffset = BigInt(segment.fileOffset ?? 0n) + (lookupAddress - segmentAddress);
   const slideDelta = slide - imageSlide;
+  const shiftRebaseAddress = (baseAddr, preserveNull = false) => {
+    const base = BigInt(baseAddr);
+    if (preserveNull && base === 0n) return 0n;
+    const shifted = base + slideDelta;
+    if (shifted < 0n || shifted > MAX_U64) {
+      throw new RangeError('dyld runtime rebase address is outside the 64-bit address range');
+    }
+    return shifted;
+  };
   let rebase = null;
   for (const mapping of metadata.mappingWithSlide || []) {
     for (const record of mapping?.slideInfo?.rebases || []) {
+      const isNullTarget = record.targetAddress === 0n;
       if (record.runtimeStorageAddress === lookupAddress) {
+        const nextStorage = shiftRebaseAddress(record.runtimeStorageAddress, false);
+        const nextTarget = isNullTarget ? 0n : shiftRebaseAddress(record.runtimeTargetAddress, false);
         rebase = { role:'storage', storageAddress:record.storageAddress, targetAddress:record.targetAddress,
-          runtimeStorageAddress:record.runtimeStorageAddress + slideDelta, runtimeTargetAddress:record.runtimeTargetAddress + slideDelta,
+          runtimeStorageAddress:nextStorage, runtimeTargetAddress:nextTarget,
           authenticated:record.authenticated === true };
         break;
       }
-      if (record.runtimeTargetAddress === lookupAddress) {
+      if (!isNullTarget && record.runtimeTargetAddress === lookupAddress) {
+        const nextStorage = shiftRebaseAddress(record.runtimeStorageAddress, false);
+        const nextTarget = shiftRebaseAddress(record.runtimeTargetAddress, false);
         rebase = { role:'target', storageAddress:record.storageAddress, targetAddress:record.targetAddress,
-          runtimeStorageAddress:record.runtimeStorageAddress + slideDelta, runtimeTargetAddress:record.runtimeTargetAddress + slideDelta,
+          runtimeStorageAddress:nextStorage, runtimeTargetAddress:nextTarget,
           authenticated:record.authenticated === true };
         break;
       }

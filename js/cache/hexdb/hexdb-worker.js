@@ -392,7 +392,12 @@ export class HexDbWorkerHost {
         return;
       }
       const transfer = [];
-      if (result instanceof Uint8Array && result.byteOffset === 0 && result.byteLength === result.buffer.byteLength) {
+      if (
+        result instanceof Uint8Array &&
+        result.buffer instanceof ArrayBuffer &&
+        result.byteOffset === 0 &&
+        result.byteLength === result.buffer.byteLength
+      ) {
         transfer.push(result.buffer);
       }
       reply?.({ type: HEXDB_RPC_RES, id, ok: true, result }, transfer);

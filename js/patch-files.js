@@ -18,7 +18,9 @@ function hexBytes(bytes) { return Array.from(bytes || [], (b) => (Number(b) & 25
 function addrText(v) { if (v == null) return null; try { return '0x' + BigInt(v).toString(16); } catch { return null; } }
 
 function bytesFromHex(text, name) {
-  const clean = String(text ?? '').replace(/0x/gi, '').replace(/[\s,]+/g, '');
+  const tokens = String(text ?? '').trim().split(/[\s,]+/).filter(Boolean);
+  if (!tokens.length || tokens.some((t) => !/^(?:0x)?[0-9a-f]+$/i.test(t))) throw new TypeError(`${name} must be hex bytes`);
+  const clean = tokens.map((t) => t.replace(/^0x/i, '')).join('');
   if (!clean || clean.length % 2 || !/^[0-9a-f]+$/i.test(clean)) throw new TypeError(`${name} must be hex bytes`);
   if (clean.length / 2 > MAX_PATCH_BYTES) throw new RangeError(`${name} is too large`);
   const out = new Uint8Array(clean.length / 2);
@@ -116,7 +118,8 @@ export function formatPatchList(entries, { imageBase = null } = {}) {
       if (base != null && addr >= base) cols.push('rva=0x' + (addr - base).toString(16));
     }
     cols.push(hexBytes(it.after));
-    const text = typeof it.text === 'string' && it.text.trim() ? '  // ' + it.text.trim() : '';
+    const safeText = typeof it.text === 'string' ? it.text.replace(/[\r\n\u2028\u2029]+/g, ' ').replace(/[\u0000-\u001F\u007F]/g, '').trim() : '';
+    const text = safeText ? '  // ' + safeText : '';
     rows.push(cols.join('  ') + text + (it.enabled === false ? '  (disabled)' : ''));
   }
   return rows.join('\n') + (rows.length ? '\n' : '');

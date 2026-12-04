@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "totalAssertions": 117439,
-  "totalWeakenings": 4,
+  "totalAssertions": 117585,
+  "totalWeakenings": 24,
   "files": {
     "cpp/tests/test_arm64_abi_classifier_native.cpp": {
       "assertions": 0,
@@ -172,6 +172,10 @@
       "weakenings": 0
     },
     "cpp/tests/test_ir_shadow_native.cpp": {
+      "assertions": 0,
+      "weakenings": 0
+    },
+    "cpp/tests/test_ir_shadow_v2_native.cpp": {
       "assertions": 0,
       "weakenings": 0
     },
@@ -656,7 +660,7 @@
       "weakenings": 0
     },
     "tests/audit-fix-lane09.test.mjs": {
-      "assertions": 70,
+      "assertions": 72,
       "weakenings": 0
     },
     "tests/audit-fix-lane10.test.mjs": {
@@ -853,7 +857,7 @@
     },
     "tests/bainary-test-rtti-e2e.test.mjs": {
       "assertions": 51,
-      "weakenings": 0
+      "weakenings": 1
     },
     "tests/batch1-binary-regressions.test.mjs": {
       "assertions": 20,
@@ -973,7 +977,7 @@
     },
     "tests/c2-c3-c5-c6-regressions.test.mjs": {
       "assertions": 263,
-      "weakenings": 0
+      "weakenings": 1
     },
     "tests/cache-consolidated-regressions.test.mjs": {
       "assertions": 8,
@@ -1249,7 +1253,7 @@
     },
     "tests/decompiler/arm64-extra-semantics-c-lowering.test.mjs": {
       "assertions": 8,
-      "weakenings": 0
+      "weakenings": 1
     },
     "tests/decompiler/arm64-signature-recovery.test.mjs": {
       "assertions": 28,
@@ -1397,7 +1401,7 @@
     },
     "tests/decompiler/ida-style.test.mjs": {
       "assertions": 130,
-      "weakenings": 0
+      "weakenings": 2
     },
     "tests/decompiler/ida-webs.test.mjs": {
       "assertions": 189,
@@ -1445,7 +1449,7 @@
     },
     "tests/decompiler/noise-parens-neon.test.mjs": {
       "assertions": 34,
-      "weakenings": 0
+      "weakenings": 1
     },
     "tests/decompiler/out-of-ssa-phi-elimination.test.mjs": {
       "assertions": 22,
@@ -2381,14 +2385,14 @@
     },
     "tests/ida-supremacy-structure.test.mjs": {
       "assertions": 65,
-      "weakenings": 0
+      "weakenings": 2
     },
     "tests/index-csp-and-fonts.test.mjs": {
       "assertions": 42,
       "weakenings": 0
     },
     "tests/indirect-callers.test.mjs": {
-      "assertions": 22,
+      "assertions": 32,
       "weakenings": 0
     },
     "tests/integrated-issues-hardening.mjs": {
@@ -3092,7 +3096,7 @@
       "weakenings": 0
     },
     "tests/issue-4137-sandbox-heap-range-parity.mjs": {
-      "assertions": 13,
+      "assertions": 12,
       "weakenings": 0
     },
     "tests/issue-4139-verify-accessor-max-instructions-strict.mjs": {
@@ -4321,7 +4325,7 @@
     },
     "tests/issue-5445-epilogue-stack-load-role.mjs": {
       "assertions": 4,
-      "weakenings": 1
+      "weakenings": 0
     },
     "tests/issue-5447-recognition-budget-strict.mjs": {
       "assertions": 8,
@@ -6488,7 +6492,7 @@
       "weakenings": 0
     },
     "tests/issue-bainary-L4-pinpoint.test.mjs": {
-      "assertions": 35,
+      "assertions": 36,
       "weakenings": 0
     },
     "tests/issue-bainary-L5-canonical-counts.test.mjs": {
@@ -8237,7 +8241,7 @@
     },
     "tests/performance/wave7-expanded-parity.test.mjs": {
       "assertions": 43,
-      "weakenings": 0
+      "weakenings": 1
     },
     "tests/performance/wave7-identity-wasm-parity.test.mjs": {
       "assertions": 41,
@@ -10460,7 +10464,7 @@
       "weakenings": 0
     },
     "tests/phase12/adversarial/issue-4137-sandbox-heap-range-parity.test.mjs": {
-      "assertions": 13,
+      "assertions": 12,
       "weakenings": 0
     },
     "tests/phase12/adversarial/issue-4139-verify-accessor-max-instructions-strict.test.mjs": {
@@ -14189,7 +14193,7 @@
     },
     "tests/phase7/analysis-query/issue-5915-value-isolation.test.mjs": {
       "assertions": 65,
-      "weakenings": 0
+      "weakenings": 1
     },
     "tests/phase7/analysis-query/issue-7413-legacy-model-clone.test.mjs": {
       "assertions": 16,
@@ -17781,7 +17785,7 @@
     },
     "tests/public-benchmark/path-containment.test.mjs": {
       "assertions": 3,
-      "weakenings": 0
+      "weakenings": 1
     },
     "tests/public-benchmark/prepare.test.mjs": {
       "assertions": 13,
@@ -18365,7 +18369,7 @@
     },
     "tests/scpa/portable-checker.test.mjs": {
       "assertions": 54,
-      "weakenings": 0
+      "weakenings": 1
     },
     "tests/scpa/post-b.test.mjs": {
       "assertions": 12,
@@ -19952,7 +19956,7 @@
       "weakenings": 0
     },
     "tests/validation/gen-facts.test.mjs": {
-      "assertions": 8,
+      "assertions": 16,
       "weakenings": 0
     },
     "tests/validation/no-clock-decisions.test.mjs": {
@@ -19967,13 +19971,17 @@
       "assertions": 8,
       "weakenings": 0
     },
+    "tests/validation/wo1-e17-and-shadow-v2.test.mjs": {
+      "assertions": 18,
+      "weakenings": 0
+    },
     "tests/validation/wo1-quality-gates.test.mjs": {
-      "assertions": 14,
+      "assertions": 29,
       "weakenings": 0
     },
     "tests/validation/wo2-gates.test.mjs": {
-      "assertions": 109,
-      "weakenings": 0
+      "assertions": 122,
+      "weakenings": 4
     },
     "tests/vendors-cpp-libs.test.mjs": {
       "assertions": 77,
@@ -20001,7 +20009,7 @@
     },
     "tests/w12-w13-selective-port.test.mjs": {
       "assertions": 88,
-      "weakenings": 0
+      "weakenings": 1
     },
     "tests/wasm-abi-scanner.test.mjs": {
       "assertions": 69,
@@ -20013,7 +20021,7 @@
     },
     "tests/wasm-c2-c3-c5-perfection.test.mjs": {
       "assertions": 86,
-      "weakenings": 0
+      "weakenings": 1
     },
     "tests/wasm-callgraph-metrics.test.mjs": {
       "assertions": 93,
@@ -20025,7 +20033,7 @@
     },
     "tests/wasm-func-fingerprint.test.mjs": {
       "assertions": 89,
-      "weakenings": 0
+      "weakenings": 1
     },
     "tests/wasm-hexsig-unification.test.mjs": {
       "assertions": 57,
@@ -20077,7 +20085,7 @@
     },
     "tests/wasm-phase15-ida-style-full-parity.test.mjs": {
       "assertions": 38,
-      "weakenings": 0
+      "weakenings": 1
     },
     "tests/wasm-phase2-cleanview-parity.test.mjs": {
       "assertions": 13,
@@ -20109,7 +20117,7 @@
     },
     "tests/wasm-refine-metrics.test.mjs": {
       "assertions": 93,
-      "weakenings": 0
+      "weakenings": 1
     },
     "tests/wasm-rmw-scanner.test.mjs": {
       "assertions": 89,
@@ -20333,6 +20341,22 @@
     },
     "tests/wave5-ui-workbench-css.test.mjs": {
       "assertions": 90,
+      "weakenings": 0
+    },
+    "tests/wo3-evidence-graph.test.mjs": {
+      "assertions": 13,
+      "weakenings": 0
+    },
+    "tests/wo3-holdout-eval.test.mjs": {
+      "assertions": 14,
+      "weakenings": 0
+    },
+    "tests/wo3-stage-b-contracts.test.mjs": {
+      "assertions": 18,
+      "weakenings": 0
+    },
+    "tests/wo3-stage-c.test.mjs": {
+      "assertions": 36,
       "weakenings": 0
     },
     "tests/words.mjs": {

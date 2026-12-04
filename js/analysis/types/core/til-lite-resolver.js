@@ -121,12 +121,13 @@ export function normalizeSymbolForTil(rawName, lookupFlags = LOOKUP_FLAG.DEFAULT
   const candidates = [];
   candidates.push(clean);
 
-  const rawOnly = (lookupFlags & LOOKUP_FLAG.RAW_ONLY) !== 0 && (lookupFlags & (LOOKUP_FLAG.ALLOW_STRIP1 | LOOKUP_FLAG.ALLOW_STRIP_ALL)) === 0;
+  const effFlags = lookupFlags === 0 ? LOOKUP_FLAG.DEFAULT : lookupFlags;
+  const rawOnly = (effFlags & LOOKUP_FLAG.RAW_ONLY) !== 0;
   if (!rawOnly) {
-    if ((lookupFlags & LOOKUP_FLAG.ALLOW_STRIP1) !== 0 && clean.startsWith('_')) {
+    if ((effFlags & LOOKUP_FLAG.ALLOW_STRIP1) !== 0 && clean.startsWith('_')) {
       candidates.push(clean.slice(1));
     }
-    if ((lookupFlags & LOOKUP_FLAG.ALLOW_STRIP_ALL) !== 0 && clean.startsWith('_')) {
+    if ((effFlags & LOOKUP_FLAG.ALLOW_STRIP_ALL) !== 0 && clean.startsWith('_')) {
       const strippedAll = clean.replace(/^_+/, '');
       if (strippedAll) candidates.push(strippedAll);
     }
@@ -191,64 +192,97 @@ export class TilLiteResolver {
     this._pinViewTypes(view);
 
     const entry = { packId, view, meta };
+    let replacedView = null;
     if (slot === SLOT_ID.PACK_A || slot === 'A') {
+      replacedView = this.packA?.view || null;
       this.packA = entry;
     } else if (slot === SLOT_ID.PACK_B || slot === 'B') {
+      replacedView = this.packB?.view || null;
       this.packB = entry;
     } else if (slot === SLOT_ID.USER_HEADER || slot === 'USER') {
+      replacedView = this.userHeader?.view || null;
       this.userHeader = { ...entry, deferredTable: meta.deferredTable || null };
     } else {
-      // JS LRU overflow pack
+      const existing = this.jsLruPacks.find((p) => p.packId === packId);
+      replacedView = existing?.view || null;
       this.jsLruPacks = [entry, ...this.jsLruPacks.filter((p) => p.packId !== packId)].slice(0, 6);
     }
+    if (replacedView && replacedView !== view) this._unpinViewTypes(replacedView);
+    this._pinViewTypes(view);
     return entry;
   }
 
   unmountPack(slotOrPackId) {
     if (slotOrPackId === SLOT_ID.PACK_A || slotOrPackId === 'A') {
+      const old = this.packA?.view || null;
       this.packA = null;
+      if (old) this._unpinViewTypes(old);
       return true;
     }
     if (slotOrPackId === SLOT_ID.PACK_B || slotOrPackId === 'B') {
+      const old = this.packB?.view || null;
       this.packB = null;
+      if (old) this._unpinViewTypes(old);
       return true;
     }
     if (slotOrPackId === SLOT_ID.USER_HEADER || slotOrPackId === 'USER') {
+      const old = this.userHeader?.view || null;
       this.userHeader = null;
+      if (old) this._unpinViewTypes(old);
       return true;
     }
+    const removed = this.jsLruPacks.filter((p) => p.packId === slotOrPackId);
     const before = this.jsLruPacks.length;
     this.jsLruPacks = this.jsLruPacks.filter((p) => p.packId !== slotOrPackId);
+    for (const p of removed) if (p.view) this._unpinViewTypes(p.view);
     return this.jsLruPacks.length !== before;
   }
 
   purgePacks() {
+    const oldViews = [this.packA?.view, this.packB?.view, ...this.jsLruPacks.map((p) => p.view)].filter(Boolean);
     this.packA = null;
     this.packB = null;
     this.jsLruPacks = [];
+    for (const v of oldViews) this._unpinViewTypes(v);
   }
 
   setUserHeader(tilBufferOrView, deferredTable = null, meta = {}) {
+    const oldView = this.userHeader?.view || null;
     const view = tilBufferOrView
       ? (tilBufferOrView instanceof Til1View
         ? tilBufferOrView
         : new Til1View(tilBufferOrView, { tidBase: TIL_NS.LOCAL_MIN, tidCap: 8192, packId: meta.packId || 'user-header' }))
       : null;
-    if (view) this._pinViewTypes(view);
     this.userHeader = {
       packId: meta.packId || 'user-header',
       view,
       deferredTable,
       meta,
     };
+    if (oldView && oldView !== view) this._unpinViewTypes(oldView);
+    if (view) this._pinViewTypes(view);
   }
 
   _pinViewTypes(view) {
     if (!view || !view.typesByTid) return;
     for (const [tid, desc] of view.typesByTid.entries()) {
-      if (!this.pinnedTypes.has(tid)) {
-        this.pinnedTypes.set(tid, desc);
+      this.pinnedTypes.set(tid, desc);
+    }
+  }
+
+  _unpinViewTypes(view) {
+    if (!view || !view.typesByTid) return;
+    const liveSources = this._orderedSources(SLOT_MASK.ALL);
+    for (const tid of view.typesByTid.keys()) {
+      let replacement = null;
+      for (const src of liveSources) {
+        if (src.view && src.view.typesByTid && src.view.typesByTid.has(tid)) {
+          replacement = src.view.typesByTid.get(tid);
+          break;
+        }
       }
+      if (replacement) this.pinnedTypes.set(tid, replacement);
+      else this.pinnedTypes.delete(tid);
     }
   }
 
@@ -360,11 +394,19 @@ export class TilLiteResolver {
         }
       }
     }
-    // Bare selector fallback (e.g. "alloc", "init" from __objc_methname without class prefix)
+    // Bare selector fallback (e.g. "alloc", "init", "+MyCls:mySel:" -> "mySel:")
     const rawBare = sel || (typeof clsOrKey === 'string'
-      ? (clsOrKey.includes(':') && !clsOrKey.endsWith(':')
-        ? clsOrKey.slice(clsOrKey.indexOf(':') + 1)
-        : (clsOrKey.startsWith('*:') ? clsOrKey.slice(2) : clsOrKey))
+      ? (clsOrKey.startsWith('*:')
+        ? clsOrKey.slice(2)
+        : (() => {
+          // Only a "+Cls:sel" / "-Cls:sel" key carries a class prefix; a bare
+          // multi-part selector such as "arrayWithObjects:count:" is kept whole.
+          if (!/^[+-]/.test(clsOrKey)) return clsOrKey;
+          const colonIdx = clsOrKey.indexOf(':');
+          return colonIdx > 0 && colonIdx < clsOrKey.length - 1
+            ? clsOrKey.slice(colonIdx + 1)
+            : clsOrKey;
+        })())
       : null);
     if (rawBare) {
       for (const src of sources) {

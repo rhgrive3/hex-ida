@@ -1437,7 +1437,7 @@ export function projectNode(node, context) {
     }
     case 'intrinsic': {
       const carrier = comparisonCarrierByNodeId.get(node.id) ?? null;
-      const addSub = intrinsicDeclaresSideEffects(node.intrinsic) ? null : addWithCarryOperands(node, context);
+      const addSub = (undefinedResult != null || intrinsicDeclaresSideEffects(node.intrinsic)) ? null : addWithCarryOperands(node, context);
       if (addSub) {
         const resultValueId = node.outputs?.[0] ?? null;
         const resultIsWritten = resultValueId != null && hasRegisterStateWriteForValue(resultValueId, context);
@@ -1473,8 +1473,9 @@ export function projectNode(node, context) {
         }
         appendAddWithCarryResults(node, context, primaryOutput, outputValues,
           extraInstructions, representedExtraValueIds);
-      } else if (!deterministicIntrinsicProjection(node, context, inst, setBasic, primaryOutput, inputValues)
-          && !scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues, outputValues, representedExtraValueIds)) {
+      } else if (undefinedResult != null
+          || (!deterministicIntrinsicProjection(node, context, inst, setBasic, primaryOutput, inputValues)
+              && !scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues, outputValues, representedExtraValueIds))) {
         setBasic(V1_OP.CLOBBER, null);
         inst.extra.intrinsic = node.intrinsic;
         inst.intrinsicId = attrs.intrinsicId ?? node.operator ?? node.id;
@@ -1490,6 +1491,10 @@ export function projectNode(node, context) {
       inst.dst = primaryOutput;
       attachArgs(inst, inputValues);
       if (node.kind === 'unknown-memory-effect') inst.memoryBarrier = true;
+      if (node.kind === 'unknown-state-write' || node.kind === 'incomplete') {
+        if (node.variable != null) clearPhysicalState(node.variable, context);
+        else context.physicalStateCurrent?.clear();
+      }
       break;
     }
   }

@@ -16,6 +16,7 @@ import { applyDexIntegrity } from '../fixtures/dex-integrity.mjs';
 console.log('[phase11] running dex synchronized native monitor regression #7896...');
 
 const ACC_PUBLIC = 0x0001;
+const ACC_PRIVATE = 0x0002;
 const ACC_STATIC = 0x0008;
 const ACC_SYNCHRONIZED = 0x0020;
 const ACC_NATIVE = 0x0100;
@@ -32,12 +33,14 @@ function uleb(n) {
   return out;
 }
 
-// class_data_item: static=0, instance=0, direct=1, virtual=0;
-// encoded_method: idx_diff=0, access_flags=flags, code_off=codeOff.
-function fixture(flags, codeOff = 0) {
+// A native implementation does not change how the method is dispatched.
+function fixture(flags, codeOff = 0, direct = Boolean(flags & (ACC_PRIVATE | ACC_STATIC))) {
   const b = buildMinimalDex();
   b.fill(0, 0x120, 0x140);
-  b.set([0, 0, 1, 0, 0, ...uleb(flags), ...uleb(codeOff)], 0x120);
+  b.set([0, 0, direct ? 1 : 0, direct ? 0 : 1, 0, ...uleb(flags), ...uleb(codeOff)], 0x120);
+  if (codeOff !== 0 && (flags & ACC_STATIC) === 0) {
+    new DataView(b.buffer, b.byteOffset, b.byteLength).setUint16(codeOff + 2, 1, true); // incoming receiver
+  }
   return applyDexIntegrity(b);
 }
 
@@ -46,6 +49,21 @@ function lift(flags, codeOff = 0) {
 }
 
 const REASON = 'dex-synchronized-method-monitor-unrepresented';
+
+{
+  const flags = ACC_PUBLIC | ACC_SYNCHRONIZED | ACC_NATIVE;
+  const image = parseDex(fixture(flags));
+  assert.deepEqual(image.classes[0].directMethods, []);
+  assert.deepEqual(image.classes[0].virtualMethods, [{ methodIdx: 0, accessFlags: flags, codeOff: 0 }]);
+  assert.throws(() => parseDex(fixture(flags, 0, true)), /dex-invalid-direct-method-access-flags/);
+
+  for (const directFlags of [ACC_PUBLIC | ACC_STATIC | ACC_NATIVE, ACC_PRIVATE | ACC_NATIVE]) {
+    const directImage = parseDex(fixture(directFlags));
+    assert.deepEqual(directImage.classes[0].directMethods, [{ methodIdx: 0, accessFlags: directFlags, codeOff: 0 }]);
+    assert.deepEqual(directImage.classes[0].virtualMethods, []);
+    assert.throws(() => parseDex(fixture(directFlags, 0, false)), /dex-invalid-virtual-method-access-flags/);
+  }
+}
 
 {
   const plain = lift(ACC_PUBLIC | ACC_STATIC | ACC_NATIVE);
@@ -81,10 +99,11 @@ const REASON = 'dex-synchronized-method-monitor-unrepresented';
   assert.ok(declared.bundles[0].unknownEffects.some((e) => e.reason === REASON));
 }
 
-// Synchronized methods with bytecode fail closed too: the interpreter/JIT
-// acquires the monitor on entry regardless of the body's opcodes.
+// ACC_SYNCHRONIZED is native-only. For bytecode the declaration is
+// ACC_DECLARED_SYNCHRONIZED; that flag alone does not implement a monitor.
+// Preserve the existing conservative incomplete result for those methods.
 {
-  const withCode = lift(ACC_PUBLIC | ACC_SYNCHRONIZED, 0x140);
+  const withCode = lift(ACC_PUBLIC | ACC_DECLARED_SYNCHRONIZED, 0x140);
   assert.equal(withCode.bundles.length > 0, true);
   assert.equal(withCode.aggregateCompleteness, 'partial');
   assert.ok(withCode.bundles[0].unknownEffects.some((e) => e.reason === REASON));

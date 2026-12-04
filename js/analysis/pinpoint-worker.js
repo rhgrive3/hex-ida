@@ -148,7 +148,14 @@ export async function handlePinpointWorkerMessage(payload) {
 if (typeof self !== 'undefined' && typeof self.document === 'undefined' && typeof self.postMessage === 'function') {
   self.onmessage = async (event) => {
     const response = await handlePinpointWorkerMessage(event?.data);
-    self.postMessage(response);
+    try {
+      self.postMessage(response);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err ?? 'Failed to post pinpoint worker response');
+      const rawId = response?.id ?? event?.data?.id;
+      const safeId = (typeof rawId === 'string' || typeof rawId === 'number') ? rawId : undefined;
+      self.postMessage({ id: safeId, ok: false, error: message });
+    }
   };
   // Static dependencies have finished loading and the receiver is installed.
   self.postMessage({ type: 'pinpoint-ready' });

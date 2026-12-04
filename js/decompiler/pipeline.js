@@ -490,12 +490,12 @@ function attachSourceBoundRenderProvenance(result, analysis, analysisIdentityBin
     opts._onDeferRenderProvenance?.(snapshotId);
     return result;
   }
-  const renderProvenance = buildRenderProvenance({
+  const renderProvenance = buildRenderProvenance(/** @type {any} */ ({
     result,
     snapshotId,
     budget:opts.renderProvenanceBudget,
     shouldAbort:opts.shouldAbort,
-  });
+  }));
   return { ...result, renderProvenance };
 }
 
@@ -522,10 +522,10 @@ function fullPhase8Projection(result, model, opts, interactiveStage) {
         shouldAbort: opts.shouldAbort,
         budgetClass: 'standard',
       };
-      const structuringStage = runPhase8Stage(
+      const structuringStage = /** @type {any} */ (runPhase8Stage(
         { ir: result.ir, types: result.types, opts },
         structuringBudget,
-      );
+      ));
       if (structuringStage.ledger?.published === true && structuringStage.analysis
           && structuringStage.ledger.sourceCompleteness === 'complete') {
         const beforeStructuring = projected;
@@ -553,7 +553,7 @@ function fullPhase8Projection(result, model, opts, interactiveStage) {
       },
     } : projected;
   }
-  const stage = runPhase8Stage(
+  const stage = /** @type {any} */ (runPhase8Stage(
     { ir:result.ir, types:result.types, opts },
     {
       stages:opts.phase8RegionErasurePlan ? ['rendering'] : PHASE8_ALL_STAGES,
@@ -562,7 +562,7 @@ function fullPhase8Projection(result, model, opts, interactiveStage) {
       shouldAbort:opts.shouldAbort,
       budgetClass:'standard',
     },
-  );
+  ));
   const priorPipeline = result.ctx?.decompilerPipeline || {};
   const phase8ExecutionComplete = stage.ledger?.published === true
     && stage.ledger?.completeness === 'complete';
@@ -630,7 +630,7 @@ function fullPhase8Projection(result, model, opts, interactiveStage) {
 }
 
 export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
-  const opts = applyDecompilerProfile(rawOpts);
+  const opts = /** @type {any} */ (applyDecompilerProfile(rawOpts));
   const proofOnlyRewrites = opts.phase8ProofOnlyRewrites === true;
   const restore = normalizeConditionalSelectAliases(result?.ir);
   let core, interactiveStage;
@@ -716,7 +716,7 @@ async function optimizeConditionalPredicate(result, submitted, proofOnlyRewrites
     if (structure.status !== 'complete') return fail(structure.reason ?? 'condition-structure-unavailable');
     const conditionPlan = await prepareConditionalRegionCondition(structure, result, { ...lifecycle(), ...semantic });
     guard.check();
-    if (conditionPlan.status !== 'complete') return fail(conditionPlan.reason ?? 'condition-proof-unavailable');
+    if (conditionPlan.status !== 'complete') return fail(/** @type {any} */ (conditionPlan).reason ?? 'condition-proof-unavailable');
     const reachability = await prepareConditionalRegionReachability(structure, result.ir, { ...lifecycle(), ...semantic });
     guard.check();
     if (reachability.status !== 'complete') return fail(reachability.reason ?? 'condition-reachability-unavailable');

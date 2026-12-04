@@ -146,6 +146,12 @@ HexStatus emit_call_abi_to_ir(
     uint32_t next_var_id_start,
     IrCallSiteMaterialization& mat,
     uint32_t* out_next_var_id) {
+  if (mat.arg_count > hex::abi::kMaxClassifierArgs) return HEX_ERR_INVALID_ARG;
+  if (mat.ret.reg_count > hex::abi::kMaxClassifierPieces) return HEX_ERR_INVALID_ARG;
+  for (uint32_t i = 0u; i < mat.arg_count; ++i) {
+    if (mat.args[i].reg_count > hex::abi::kMaxClassifierPieces) return HEX_ERR_INVALID_ARG;
+  }
+
   uint32_t next_var = next_var_id_start;
   uint32_t call_args[3] = {HEX_IR_NONE, HEX_IR_NONE, HEX_IR_NONE};
   uint32_t call_arg_slot = 0u;
@@ -239,8 +245,9 @@ HexStatus emit_call_abi_to_ir(
       const uint32_t ret_val = (r == 0u) ? primary_ret_var : next_var++;
       mat.ret.ir_value_ids[r] = ret_val;
       uint32_t wr_inst = HEX_IR_NONE;
+      const uint16_t wr_flags = (r == 0u) ? call_flags : 0u;
       const HexStatus st = store.add_inst(
-          ir_handle, block_id, HEX_IR_OP_STATE_WRITE, 0u,
+          ir_handle, block_id, HEX_IR_OP_STATE_WRITE, wr_flags,
           HEX_IR_NONE, ret_val, HEX_IR_NONE, HEX_IR_NONE,
           static_cast<uint64_t>(reg_id), &wr_inst);
       if (st != HEX_OK) return st;

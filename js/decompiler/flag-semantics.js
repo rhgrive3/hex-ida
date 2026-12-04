@@ -109,6 +109,7 @@ export function evaluateNZCVCondition(sub, cond, left, right, bits) {
   }
   const width = canonicalBits(bits, bits === undefined ? 64 : null);
   if (width === null || !WIDTH_BITS.has(width)) return null;
+  if (producer === 'fsub' && width !== 32 && width !== 64) return null;
   const f = flagsFor(producer, left, right, width);
   if (!f || !CONDITIONS.has(condition)) return null;
   switch (condition) {
@@ -151,13 +152,16 @@ function withSignedWidth(node, bits, source) {
 }
 
 function directCompare(op, left, right, signed, bits, source, comparisonDomain = 'integer') {
-  // The AST comparison carries signedness/width semantics. Do not inject
-  // redundant textual casts here: recovered fields/locals already have their
-  // declared C type, and double-casts make otherwise readable predicates noisy.
-  // Architecture-specific cases that cannot be represented by a normal C
-  // comparison are retained as explicit NZCV intrinsics below.
-  void bits;
-  return left && right ? expr.compare(op, left, right, signed, source, { comparisonDomain }) : null;
+  if (!left || !right) return null;
+  if (comparisonDomain === 'integer' && bits != null) {
+    const w = widthOf(bits);
+    const lBits = Number(left.bits || 64);
+    const rBits = Number(right.bits || 64);
+    const narrowedLeft = lBits > w ? withUnsignedWidth(left, w, source) : left;
+    const narrowedRight = rBits > w ? withUnsignedWidth(right, w, source) : right;
+    return expr.compare(op, narrowedLeft, narrowedRight, signed, source, { comparisonDomain, bits: w });
+  }
+  return expr.compare(op, left, right, signed, source, { comparisonDomain });
 }
 
 const COMPARE_INVERSE = Object.freeze({ eq: 'ne', ne: 'eq', lt: 'ge', le: 'gt', gt: 'le', ge: 'lt' });
@@ -217,6 +221,7 @@ export function buildNZCVConditionExpression(sub, cond, left, right, bits, sourc
   if (condition === null) return null;
   const width = canonicalBits(bits, bits === undefined ? 64 : null);
   if (width === null || !WIDTH_BITS.has(width)) return null;
+  if (producer === 'fsub' && width !== 32 && width !== 64) return null;
   if (!isExpressionNode(left) || !isExpressionNode(right)) return null;
   sub = producer;
   cond = condition;

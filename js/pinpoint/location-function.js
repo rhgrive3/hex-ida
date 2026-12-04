@@ -340,7 +340,7 @@ export async function pinpointLocation(opts) {
         diagnostics.push({ phase: 'scan-access', cancelled: true, message: String(err?.message || err) });
         return {
           kind: 'location',
-          verdict: VERDICT.UNKNOWN,
+          verdict: VERDICT.NONE,
           winner: null,
           candidates: [],
           cancelled: true,
@@ -774,6 +774,7 @@ export async function pinpointFunction(opts) {
       key: s.key,
       name: s.name || null,
       hop: 0,
+      pathProven: true,
       inheritedLogOdds: directLogOddsOf(s),
       hasWriteStats: !!(s.stats && (s.stats.store > 0 || s.stats.atomic > 0)),
     }));
@@ -810,23 +811,27 @@ export async function pinpointFunction(opts) {
         }
 
         const direct = typeof o.program.callersOf === 'function'
-          ? (o.program.callersOf(node.addr, perNodeLimit) || [])
+          ? (o.program.callersOf(node.addr, { limit: perNodeLimit, budget: bfsBudget }) || [])
           : [];
         const indirect = (o.program.edgeKinds && typeof o.program.callersOf === 'function')
           ? (o.program.callersOf(node.addr, {
               limit: perNodeLimit,
               include: o.program.edgeKinds.CANDIDATE,
+              budget: bfsBudget,
               fields: o.fields,
               vtables: o.vtables,
               selRefs: o.selRefs,
             }) || [])
           : (typeof o.program.indirectCallersOf === 'function'
-              ? (o.program.indirectCallersOf(node.addr, perNodeLimit, { fields: o.fields, vtables: o.vtables, selRefs: o.selRefs }) || [])
+              ? (o.program.indirectCallersOf(node.addr, perNodeLimit, { budget: bfsBudget, fields: o.fields, vtables: o.vtables, selRefs: o.selRefs }) || [])
               : []);
-        if (direct.complete === false || indirect.complete === false) {
+        if (direct.complete === false || indirect.complete === false || direct.budgetExhausted || indirect.budgetExhausted || bfsBudget.exhausted) {
           callerBfsPartial = true;
           if (direct.incompleteReason) callerBfsReasons.push(direct.incompleteReason);
           if (indirect.incompleteReason) callerBfsReasons.push(indirect.incompleteReason);
+          if (direct.budgetExhausted || indirect.budgetExhausted || bfsBudget.exhausted) {
+            callerBfsReasons.push('caller-work-budget');
+          }
         }
 
         const edges = [];
@@ -878,22 +883,23 @@ export async function pinpointFunction(opts) {
 
           const callerName = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(item.callerAddr) || null) : null;
           let cand = candByKey.get(item.callerKey);
-          const rawStrength = Math.max(0.15, (item.isProven ? 0.52 : 0.44) - (hop - 1) * 0.05);
-          const decayFactor = item.isProven ? 0.78 : 0.72;
-          const evCode = item.isProven ? 'fn-callee-match' : 'fn-callee-candidate';
-          const baseLr = item.isProven ? 2.8 : 1.85;
+          const effectiveProven = Boolean(node.pathProven && item.isProven);
+          const rawStrength = Math.max(0.15, (effectiveProven ? 0.52 : 0.44) - (hop - 1) * 0.05);
+          const decayFactor = effectiveProven ? 0.78 : 0.72;
+          const evCode = effectiveProven ? 'fn-callee-match' : 'fn-callee-candidate';
+          const baseLr = effectiveProven ? 2.8 : 1.85;
           const maxTransitiveStrength = node.inheritedLogOdds > 0
             ? (node.inheritedLogOdds * decayFactor) / Math.log(baseLr)
-            : rawStrength;
-          const evStrength = Math.max(0.08, Math.min(rawStrength, maxTransitiveStrength));
+            : 0;
+          const evStrength = Math.max(0, Math.min(rawStrength, maxTransitiveStrength));
           const evItem = evidence(evCode, evStrength, {
             to: node.addr,
             toName: node.name || null,
             site: item.edge?.site ?? null,
             hop,
             edgeKind: item.edgeKind,
-            confidence: item.isProven ? 'proven' : 'candidate',
-            candidate: !item.isProven,
+            confidence: effectiveProven ? 'proven' : 'candidate',
+            candidate: !effectiveProven,
             via: `${hop}-hop-${item.edgeKind}`,
           });
 
@@ -928,7 +934,8 @@ export async function pinpointFunction(opts) {
             key: item.callerKey,
             name: callerName,
             hop,
-            inheritedLogOdds: Math.log(2.8) * evStrength,
+            pathProven: effectiveProven,
+            inheritedLogOdds: Math.log(baseLr) * evStrength,
             hasWriteStats: item.hasWriteStats,
           });
         }
@@ -947,11 +954,13 @@ export async function pinpointFunction(opts) {
 
   let checked = 0;
   const diagnostics = [];
+  let aborted = false;
   if (o.analyze) {
     const seen = new Set();
-    let aborted = false;
     for (let round = 0; round < MAX_ROUNDS; round++) {
-      if (aborted || result.verdict === VERDICT.CONFIRMED) break;
+      const topLo = candidates[0]?.fusion?.logOdds ?? -Infinity;
+      const hasChallengingUnverified = candidates.some((cand, idx) => idx > 0 && !seen.has(cand.key) && !cand.verified && ((cand.fusion?.rawLogOdds ?? cand.fusion?.logOdds ?? -Infinity) + Math.log(4000)) >= (topLo - Math.log(20)));
+      if (aborted || (result.verdict === VERDICT.CONFIRMED && !hasChallengingUnverified)) break;
       if (cancelled() || spent(o)) break;
       const targets = candidates.filter((c) => !seen.has(c.key)).slice(0, VERIFY_ROUND);
       if (!targets.length) break;
@@ -1046,6 +1055,31 @@ export async function pinpointFunction(opts) {
     for (const c of candidates) c.fusion = fuse(c.evidence, { candidates: universe });
     candidates.sort((a, b) => b.fusion.logOdds - a.fusion.logOdds);
     result = decide(candidates);
+  }
+
+  if (o.analyze && result.verdict === VERDICT.CONFIRMED && candidates.length >= 2) {
+    const topLo = candidates[0]?.fusion?.logOdds ?? -Infinity;
+    const unverifiedKeys = new Set();
+    for (let i = 1; i < candidates.length; i++) {
+      const cand = candidates[i];
+      if (!cand || cand.verified || cand.verifications?.length) continue;
+      const candUpper = (cand.fusion?.rawLogOdds ?? cand.fusion?.logOdds ?? -Infinity) + Math.log(4000);
+      if (candUpper >= topLo - Math.log(20)) {
+        unverifiedKeys.add(cand.key);
+      }
+    }
+    if (unverifiedKeys.size > 0) {
+      const missing = Array.isArray(result.missing) ? result.missing.slice() : [];
+      if (!missing.includes('unverified-contender')) missing.push('unverified-contender');
+      if ((spent(o) || aborted) && !missing.includes('verification-budget')) missing.push('verification-budget');
+      const pTop = result.top?.fusion?.probability ?? 0;
+      const canLikely = pTop >= 0.85 && (result.margin ?? 0) >= Math.log(4);
+      result = {
+        ...result,
+        verdict: canLikely ? VERDICT.LIKELY : VERDICT.AMBIGUOUS,
+        missing,
+      };
+    }
   }
 
   const dedupedCandidates = dedupeFunctionCandidates(candidates);
@@ -1285,7 +1319,8 @@ function buildFunctionCandidate(c, goal, o) {
     if (code === 'fn-numeric' && ev.some((e) => e.code === 'fn-numeric')) continue;
     // 元の配点を 0..1 の濃さに直す（配点の最大で割る）
     const strength = Math.max(0.2, Math.min(1, Math.abs(r.points) / 25));
-    ev.push(evidence(code, strength, r.detail));
+    const detailObj = code === 'fn-string-ref' && r.detail?.text ? { ...r.detail, sourceKey: `string:${r.detail.text}` } : r.detail;
+    ev.push(evidence(code, strength, detailObj));
   }
 
   /*
@@ -1316,7 +1351,7 @@ function buildFunctionCandidate(c, goal, o) {
     named.sort((a, b) => b.lr - a.lr);
     for (const { s, lr } of named.slice(0, EXCLUSIVE_MAX_STRINGS)) {
       ev.push(evidence('fn-string-exclusive', 1,
-        { text: s.text, addr: s.addr, site: s.site, users: s.users, of: total }, lr));
+        { text: s.text, addr: s.addr, site: s.site, users: s.users, of: total, sourceKey: `string:${s.text}` }, lr));
     }
   }
   if (owner) {
@@ -1646,8 +1681,10 @@ function verifyFormula(c, insns, goal) {
   }
   if (!wanted.size) return null;
 
+  const FORMULA_ARITH_RE = /^(?:add|adds|sub|subs|mul|madd|msub|smull|umull|sdiv|udiv|fadd|fsub|fmul|fdiv|fmadd|fmsub|lsl|lsr|asr|imul|idiv|div|shl|shr|sar|addss|addsd|subss|subsd|mulss|mulsd|divss|divsd)$/i;
   const seen = new Map();
   const adrpRegs = new Set();
+  let arithmeticInsns = 0;
   for (const i of insns || []) {
     const mn = String(i?.mnemonic || '').trim();
     const ops = operandListOf(i);
@@ -1687,6 +1724,7 @@ function verifyFormula(c, insns, goal) {
       const v = Number(op.value);
       if (!wanted.has(v)) continue;
       seen.set(v, (seen.get(v) || 0) + 1);
+      if (FORMULA_ARITH_RE.test(mn)) arithmeticInsns += 1;
     }
     if (dstKey && dstKey !== 'zr') adrpRegs.delete(dstKey);
   }
@@ -1694,10 +1732,25 @@ function verifyFormula(c, insns, goal) {
 
   const hits = [...seen.entries()].sort((a, b) => b[1] - a[1]);
   const [value, count] = hits[0];
+  // Check if any arithmetic instruction exists in the function alongside the matched constant
+  if (arithmeticInsns === 0) {
+    for (const i of insns || []) {
+      const mn = String(i?.mnemonic || '').trim();
+      if (!FORMULA_ARITH_RE.test(mn)) continue;
+      const ops = operandListOf(i);
+      const d = regIdentity(ops[0]);
+      const s1 = regIdentity(ops[1]);
+      if (/^(?:add|adds|sub|subs)$/i.test(mn) && (d === 'sp' || d === 'fp' || s1 === 'sp' || s1 === 'fp')) continue;
+      arithmeticInsns += 1;
+      break;
+    }
+  }
+  const hasArithmetic = arithmeticInsns > 0;
   return {
+    verified: hasArithmetic,
     // 何度も出てくるほど、たまたま同じ数字だった見込みは薄い
     strength: Math.min(1, 0.5 + 0.1 * count),
-    detail: { value, count, text: wanted.get(value), constants: hits.length },
+    detail: { value, count, text: wanted.get(value), constants: hits.length, hasArithmetic, arithmeticInsns },
   };
 }
 
@@ -1718,7 +1771,7 @@ async function verifyFunctionCandidate(c, goal, o) {
     c.owner.className !== field.className &&
     !isRelated(o.fields, c.owner.className, field.className)
   );
-  if (field && field.source !== 'cxx' && !ownerMismatch) {
+  if (field && field.source !== 'cxx' && field.offset != null && !ownerMismatch) {
     const use = verifyFunctionHandlesField(model, BigInt(field.offset));
     if (use.touches) {
       c.evidence.push(evidence(use.writes ? 'fn-writes-field' : 'fn-touches-field', 1, {
@@ -1836,9 +1889,14 @@ async function verifyFunctionCandidate(c, goal, o) {
    */
   const formula = verifyFormula(c, insns, goal);
   if (formula) {
-    c.evidence.push(evidence('fn-formula-verified', formula.strength, formula.detail));
-    c.verifications.push(Object.assign({ what: 'formula' }, formula.detail));
-    c.verified = true;
+    if (formula.verified) {
+      c.evidence.push(evidence('fn-formula-verified', formula.strength, formula.detail));
+      c.verifications.push(Object.assign({ what: 'formula' }, formula.detail));
+      c.verified = true;
+    } else {
+      c.evidence.push(evidence('fn-formula-imm-match', formula.strength, formula.detail));
+      c.verifications.push(Object.assign({ what: 'formula-imm-only' }, formula.detail));
+    }
   }
 
   c.verifications.push({ what: 'instructions', instructions: c.instructions });

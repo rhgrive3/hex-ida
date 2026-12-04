@@ -9,30 +9,47 @@ namespace {
 static constexpr uint32_t kMaxIrV2Words = 8192u;
 static constexpr uint32_t kMaxAstWalkDepth = 128u;
 
+// A64 MRS/MSR system register selector, bits [20:5]. FPCR is S3_3_C4_C4_0;
+// FPSR is S3_3_C4_C4_1. Match only these registers, not generic system ops.
+static constexpr uint64_t kSysRegFpcr = 0xda20u;
+static constexpr uint64_t kSysRegFpsr = 0xda21u;
+
+static bool accesses_fp_environment(const SsaFunction& fn) {
+  for (uint32_t i = 0u; i < fn.word_count; ++i) {
+    const DecInsn& ins = fn.dec[i];
+    if ((ins.kind == DEC_MRS || ins.kind == DEC_MSR) &&
+        (ins.imm_u == kSysRegFpcr || ins.imm_u == kSysRegFpsr)) {
+      const uint32_t block = fn.insn_to_blk[i];
+      if (block < fn.num_blocks && fn.cfg.reachable_mask[block]) return true;
+    }
+  }
+  return false;
+}
+
 struct CallArgRootCtx {
   hex::abi::Arm64AbiVariant abi_variant;
   const SsaCallProtoLookup* protos;
 };
 
-static uint32_t resolve_call_arg_roots(void* user, uint32_t call_inst_id, uint64_t target) {
+static uint64_t resolve_call_arg_roots(void* user, uint32_t call_inst_id, uint64_t target) {
   const CallArgRootCtx* ctx = static_cast<const CallArgRootCtx*>(user);
-  if (!ctx || !ctx->protos || !ctx->protos->resolve) return 0u;
+  if (!ctx || !ctx->protos || !ctx->protos->resolve) return 0ULL;
 
   hex::abi::CallPrototype proto{};
   if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto) || !proto.has_args) {
-    return 0u;
+    return 0ULL;
   }
 
   hex::decomp::ir::IrCallSiteMaterialization mat{};
   hex::decomp::ir::materialize_call_abi(ctx->abi_variant, target, proto, mat);
 
-  // Bits 0..8 = x0..x8 (including x8 sret), bits 16..23 = v0..v7.
-  // E13: include Swift context/error/async registers (x20..x22 -> bits 20..22) on Swift ABI.
-  uint32_t gp_bits = mat.gp_arg_mask & 0x1FFu;
+  // Bits 0..30 = x0..x30 (x0..x8 + E13 Swift x20..x22), bits 32..39 = v0..v7.
+  uint64_t gp_bits = static_cast<uint64_t>(mat.gp_arg_mask & 0x1FFu);
   if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
-    gp_bits |= (mat.gp_arg_mask & 0x00700000u) | 0x00700000u;
+    gp_bits |= static_cast<uint64_t>((mat.gp_arg_mask & 0x00700000u) | 0x00700000u);
   }
-  const uint32_t fp_bits = (mat.fp_arg_mask & 0xFFu) << 16u;
+  const uint64_t fp_bits =
+      static_cast<uint64_t>(mat.fp_arg_mask & 0xFFu) << SsaBuildOptions::kCallArgRootVecShift;
   return gp_bits | fp_bits;
 }
 
@@ -182,6 +199,20 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     out->status = ssa_st;
     out->failed_stage = (ssa_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_SSA;
     return ssa_st;
+  }
+
+  // Scalar C lowering assumes the default ARM FP environment (round to
+  // nearest/even, no flush-to-zero, default-NaN mode off and traps disabled).
+  // It does not carry FPCR as an SSA input or model cumulative FPSR effects.
+  // Reject an explicit reachable access rather than publish a disconnected
+  // __hex_sys_op next to FP expressions or equate the host fenv to ARM FPSR.
+  if (accesses_fp_environment(fn)) {
+    out->status = HEX_ERR_UNSUPPORTED;
+    out->failed_stage = IRV2_VALIDATE;
+    out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+    out->validate.ok = false;
+    out->validate.unhandled_op_count = 1u;
+    return out->status;
   }
 
   if (!consume_stage_budget(in.budget, fn.num_call_snaps > 0u ? fn.num_call_snaps : 1u, out)) {
@@ -341,7 +372,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   IrTypeMap types{};
   TypePropStats type_stats{};
   const HexStatus type_st =
-      propagate_ssa_types(fn, *env, out_arena, scratch_arena, &types, &type_cfg, &type_stats);
+      propagate_ssa_types(fn, *env, scratch_arena, scratch_arena, &types, &type_cfg, &type_stats);
   if (type_st != HEX_OK && type_st != HEX_ERR_RESOURCE_LIMIT) {
     out->status = type_st;
     out->failed_stage = (type_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_TYPES;
@@ -398,13 +429,18 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         (fn.ret_width == 8u || fn.ret_width == 16u || fn.ret_width == 32u || fn.ret_width == 64u)
             ? fn.ret_width
             : 64u;
-    backend_cfg.ret_type = (rw == 32u) ? CType::u(32u) : CType::i(rw);
+    backend_cfg.ret_type = fn.ret_is_fp ? CType::f(rw)
+                                        : (rw == 32u ? CType::u(32u) : CType::i(rw));
   } else {
     backend_cfg.ret_type = CType::void_t();
   }
   backend_cfg.printer.indent_spaces = 4u;
+  if (in.word_count > 512u) {
+    backend_cfg.printer.max_text_bytes = 1024u * 1024u;
+    backend_cfg.printer.max_linemap_entries = 32768u;
+  }
 
-  const IrCBackendResult res = run_ir_c_backend(out_arena, backend_in, backend_cfg);
+  const IrCBackendResult res = run_ir_c_backend(out_arena, scratch_arena, backend_in, backend_cfg);
   if (res.arena_oom) {
     out->status = HEX_ERR_OOM;
     out->failed_stage = IRV2_OOM;

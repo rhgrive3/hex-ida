@@ -551,6 +551,7 @@ async function runSetProjectAnnotation(app, args) {
   // Upsert-by-id (#3782) with fail-closed autosave rollback (#3762). Existing
   // append-only duplicates are collapsed only after full array snapshots are
   // captured so failed persistence can restore the exact prior state.
+  // clock-ok: metadata timestamp / annotation ID suffix (not analysis cutoff)
   const id = String(args.id || `annotation:${Date.now()}`);
   const existingIndex = projectAnnotations.findIndex((item) => item?.id === id);
   const previousRecord = existingIndex >= 0 ? projectAnnotations[existingIndex] : undefined;
@@ -567,6 +568,7 @@ async function runSetProjectAnnotation(app, args) {
     } else report.confirmed = previousConfirmed;
   };
 
+  // clock-ok: metadata timestamp / annotation ID suffix (not analysis cutoff)
   const record = { id, kind: String(args.kind || 'note'), value: args.value, createdAt: previousRecord?.createdAt || new Date().toISOString() };
   if (existingIndex >= 0) {
     projectAnnotations[existingIndex] = record;
@@ -603,6 +605,7 @@ async function previewPatch(app, args) {
 }
 async function createPatch(app, args) {
   const validated = await validatePatchTarget(app, args), after = byteArray(args.after);
+  // clock-ok: metadata timestamp / annotation ID suffix (not analysis cutoff)
   app.patches?.add?.(validated.fileOffset, validated.before, after, { addr: validated.address, label: args.label || null, reason: args.reason || null, expectedBefore: validated.before, createdAt: new Date().toISOString() });
   const stored = app.patches?.at?.(validated.fileOffset);
   if (!stored || !equalBytes(stored.before, validated.before) || !equalBytes(stored.after, after)) throw new AIError('tool_failed', 'Patch postcondition verification failed.');

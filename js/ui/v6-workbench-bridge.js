@@ -68,13 +68,14 @@ import { simplifyMbaDag } from '../analysis/deobf/mba-simplifier.js';
 import { createStlPatternRecognizer } from '../analysis/cxx/stl-pattern-recognizer.js';
 import { SliceService } from '../analysis/slicing/slice-service.js';
 import { JevQueryOverlay } from '../analysis/query/jev-overlay.js';
-import { createTypeEditPopoverController, renderTypeEditPopover } from './type-edit-popover.js';
+import { createTypeEditPopoverController, renderTypeEditPopover, validateCTypeSyntax } from './type-edit-popover.js';
 import { createSlicePanelController, renderSlicePanel } from './slice-panel.js';
 import { createExportInteropController, renderExportInteropModal } from './export-interop.js';
 import { createManualRecoveryPopoverController, renderManualRecoveryPopover } from './manual-recovery-popover.js';
 import { refineAppleSwiftDecompile } from '../decompiler/apple-arc-swift-pass.js';
 import { formatCleanViewLines, formatCleanViewText } from '../decompiler/clean-view.js';
 import { getCanonicalCounts } from './canonical-counts.js';
+import { buildVirtualFolderTree } from '../analysis/virtual-tree.js';
 
 const CALLGRAPH_ROLE_NAMES = Object.freeze({
   0: 'normal',
@@ -657,12 +658,44 @@ export class V6Workbench {
     });
 
     this.typeEditController = createTypeEditPopoverController({
+      history: {
+        canUndo: () => (typeof this.app?.canUndoEdit === 'function' ? this.app.canUndoEdit() : this.typeTx.canUndo()),
+        canRedo: () => (typeof this.app?.canRedoEdit === 'function' ? this.app.canRedoEdit() : this.typeTx.canRedo()),
+        undoDepth: () => (this.app?._undoStack?.length ?? 0) + (this.typeTx.undoStack?.length ?? 0),
+        redoDepth: () => (this.app?._redoStack?.length ?? 0) + (this.typeTx.redoStack?.length ?? 0),
+        undo: () => {
+          if (typeof this.app?.undoEdit === 'function' && !this.app._applyingTypeTx) {
+            return { ok: Boolean(this.app.undoEdit()) };
+          }
+          const topUndo = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1];
+          if (topUndo?.label === 'type-edit') return this.undoTypeEdit();
+          for (let i = (this.typeTx.undoStack?.length ?? 0) - 1; i >= 0; i--) {
+            const tx = this.typeTx.undoStack[i];
+            if (tx?.label === 'type-edit') {
+              this._applyNotesDelta(tx, 'undo');
+              this._emitNotesDeltaTypeChange(tx, 'undo');
+              this._notifyUndoStateChanged();
+              return { ok: true };
+            }
+          }
+          return { ok: false, reason: 'nothing-to-undo' };
+        },
+        redo: () => {
+          if (typeof this.app?.redoEdit === 'function' && !this.app._applyingTypeTx) {
+            return { ok: Boolean(this.app.redoEdit()) };
+          }
+          const topRedo = this.typeTx.redoStack?.[this.typeTx.redoStack.length - 1];
+          if (topRedo?.label === 'type-edit') return this.redoTypeEdit();
+          return { ok: false, reason: 'nothing-to-redo' };
+        },
+      },
       onCommit: (tx) => {
         if (this._syncingTypeTx || !tx?.target) return;
         this._syncingTypeTx = true;
         let began = false;
         let pendingEvent = null;
         const vaKey = normalizeVaHex(tx?.target?.va) || String(tx?.target?.va ?? '0x0');
+        const notesKey = tx?.target?.notesKey || vaKey;
         const hasBeforeType = tx?.beforeType != null && tx.beforeType !== '';
         const afterType = tx?.afterType != null && tx.afterType !== '' ? String(tx.afterType) : null;
         try {
@@ -673,42 +706,46 @@ export class V6Workbench {
             });
             began = true;
           }
-          if (tx.afterPinned) this.pinnedMasks[vaKey] = 1;
-          else delete this.pinnedMasks[vaKey];
+          if (tx.afterPinned) this.pinnedMasks[notesKey] = 1;
+          else delete this.pinnedMasks[notesKey];
           if (this.app?.notes?.types instanceof Map) {
-            if (afterType == null) this.app.notes.types.delete(vaKey);
-            else this.app.notes.types.set(vaKey, afterType);
+            if (afterType == null) this.app.notes.types.delete(notesKey);
+            else this.app.notes.types.set(notesKey, afterType);
           }
           if (began) {
             this.typeTx.recordDelta('pinMaskDelta', {
-              key: vaKey,
+              key: notesKey,
               before: tx.beforePinned ? 1 : 0,
               after: tx.afterPinned ? 1 : 0,
             });
             this.typeTx.recordDelta('notesDelta', {
-              key: vaKey,
+              key: notesKey,
               before: tx.beforeType,
               after: afterType,
             }, { requiresPathA2ReDecompile: Boolean(tx.requiresPathA2ReDecompile) });
             this.typeTx.commit();
+            this._stampLatestTypeTx();
           }
+          if (typeof this.app?.notes?._revCounter === 'number') this.app.notes._revCounter += 1;
+          this.app?._pseudocodeCache?.delete?.(vaKey);
           pendingEvent = {
             addr: vaKey,
+            notesKey,
             action: 'commit',
             targetKind: tx?.target?.kind ?? null,
             afterType,
             afterPinned: Boolean(tx.afterPinned),
             signature: tx?.signature ?? afterType ?? null,
-            deletedKeys: afterType ? [] : [vaKey],
+            deletedKeys: afterType ? [] : [notesKey],
             bulk: false,
           };
         } catch {
           pendingEvent = null;
-          if (tx?.beforePinned) this.pinnedMasks[vaKey] = 1;
-          else delete this.pinnedMasks[vaKey];
+          if (tx?.beforePinned) this.pinnedMasks[notesKey] = 1;
+          else delete this.pinnedMasks[notesKey];
           if (this.app?.notes?.types instanceof Map) {
-            if (hasBeforeType) this.app.notes.types.set(vaKey, tx.beforeType);
-            else this.app.notes.types.delete(vaKey);
+            if (hasBeforeType) this.app.notes.types.set(notesKey, tx.beforeType);
+            else this.app.notes.types.delete(notesKey);
           }
           if (began && this.typeTx.activeTx) {
             try { this.typeTx.rollback(); } catch { recordFallback('v6-workbench-bridge:catch_L713'); }
@@ -718,78 +755,7 @@ export class V6Workbench {
         }
         if (pendingEvent) {
           this._emitTypeChanged(pendingEvent);
-          this.sessionPersistence?.notifyDeltaChanged?.();
-        }
-      },
-      onUndo: (tx) => {
-        if (this._syncingTypeTx) return;
-        this._syncingTypeTx = true;
-        let pendingEvent = null;
-        try {
-          const vaKey = normalizeVaHex(tx?.target?.va) || (tx?.target?.va != null ? String(tx.target.va) : null);
-          const restoredType = tx?.beforeType != null && tx.beforeType !== '' ? String(tx.beforeType) : null;
-          if (vaKey) {
-            if (tx.beforePinned) this.pinnedMasks[vaKey] = 1;
-            else delete this.pinnedMasks[vaKey];
-            if (this.app?.notes?.types instanceof Map) {
-              if (restoredType == null) this.app.notes.types.delete(vaKey);
-              else this.app.notes.types.set(vaKey, restoredType);
-            }
-          }
-          const topUndo = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1];
-          if (this.typeTx.canUndo() && topUndo?.label === 'type-edit') this.typeTx.undo();
-          if (vaKey) {
-            pendingEvent = {
-              addr: vaKey,
-              action: 'undo',
-              targetKind: tx?.target?.kind ?? null,
-              afterType: restoredType,
-              afterPinned: Boolean(tx.beforePinned),
-              deletedKeys: restoredType ? [] : [vaKey],
-              bulk: false,
-            };
-          }
-        } finally {
-          this._syncingTypeTx = false;
-        }
-        if (pendingEvent) {
-          this._emitTypeChanged(pendingEvent);
-          this.sessionPersistence?.notifyDeltaChanged?.();
-        }
-      },
-      onRedo: (tx) => {
-        if (this._syncingTypeTx) return;
-        this._syncingTypeTx = true;
-        let pendingEvent = null;
-        try {
-          const vaKey = normalizeVaHex(tx?.target?.va) || (tx?.target?.va != null ? String(tx.target.va) : null);
-          const reappliedType = tx?.afterType != null && tx.afterType !== '' ? String(tx.afterType) : null;
-          if (vaKey) {
-            if (tx.afterPinned) this.pinnedMasks[vaKey] = 1;
-            else delete this.pinnedMasks[vaKey];
-            if (this.app?.notes?.types instanceof Map) {
-              if (reappliedType == null) this.app.notes.types.delete(vaKey);
-              else this.app.notes.types.set(vaKey, reappliedType);
-            }
-          }
-          const topRedo = this.typeTx.redoStack?.[this.typeTx.redoStack.length - 1];
-          if (this.typeTx.canRedo() && topRedo?.label === 'type-edit') this.typeTx.redo();
-          if (vaKey) {
-            pendingEvent = {
-              addr: vaKey,
-              action: 'redo',
-              targetKind: tx?.target?.kind ?? null,
-              afterType: reappliedType,
-              afterPinned: Boolean(tx.afterPinned),
-              deletedKeys: reappliedType ? [] : [vaKey],
-              bulk: false,
-            };
-          }
-        } finally {
-          this._syncingTypeTx = false;
-        }
-        if (pendingEvent) {
-          this._emitTypeChanged(pendingEvent);
+          this._notifyUndoStateChanged();
           this.sessionPersistence?.notifyDeltaChanged?.();
         }
       },
@@ -877,6 +843,7 @@ export class V6Workbench {
           if (began) {
             this.typeTx.recordDelta('manualSegmentsDelta', { key: 'recovery', after: recoveryState });
             this.typeTx.commit();
+            this._stampLatestTypeTx();
           }
         } catch {
           if (began && this.typeTx.activeTx) {
@@ -896,6 +863,8 @@ export class V6Workbench {
     this._stlByFunc = new Map();
     this._wasmAnalysis = null;
     this._wasmIndex = null;
+    this._progressiveVirtualTree = null;
+    this._progressiveVirtualTreeKey = null;
 
     this._activePopoverCleanup = null;
     this._activePopoverKind = null;
@@ -1475,8 +1444,64 @@ export class V6Workbench {
     return this._wasmIndex?.objcMethods ?? this._wasmAnalysis?.objcMethods ?? null;
   }
 
+  refreshProgressiveVirtualTree({ force = false } = {}) {
+    const app = this.app;
+    const sym = app?.symbols || null;
+    const funcs = sym?.funcs || null;
+    const fnCount = sym?.functionCount ?? funcs?.length ?? 0;
+    const cxxRtti = this._wasmIndex?.cxxRtti ?? this._wasmAnalysis?.cxxRtti ?? app?.cxxRtti ?? null;
+    const objcSwift = this._wasmIndex?.objcSwift ?? this._wasmAnalysis?.objcSwift ?? null;
+    const unifiedMetadata = this._wasmIndex?.unifiedMetadata ?? this._wasmAnalysis?.unifiedMetadata ?? null;
+    const hasInputs = Boolean(
+      (funcs && funcs.length > 0)
+      || fnCount > 0
+      || (cxxRtti && (cxxRtti.classes?.length > 0 || cxxRtti.byFunction?.size > 0))
+      || (objcSwift && objcSwift.counts?.total > 0)
+      || (unifiedMetadata && unifiedMetadata.classes?.length > 0)
+    );
+    if (!hasInputs) {
+      this._progressiveVirtualTree = null;
+      this._progressiveVirtualTreeKey = null;
+      return null;
+    }
+    const key = [
+      app?.backend?.gen ?? 0,
+      sym?.gen ?? 0,
+      fnCount,
+      this._autoNamedFunctions?.size ?? 0,
+      Boolean(app?.objcModel || app?.objcRuntime),
+      Boolean(app?.swiftModel || app?.swiftRuntime),
+      Boolean(cxxRtti),
+      Boolean(objcSwift),
+      Boolean(unifiedMetadata),
+    ].join(':');
+    if (!force && this._progressiveVirtualTree && this._progressiveVirtualTreeKey === key) {
+      return this._progressiveVirtualTree;
+    }
+    try {
+      const tree = buildVirtualFolderTree({
+        symbols: sym,
+        functions: funcs,
+        cxxRtti,
+        objcSwift,
+        unifiedMetadata,
+      });
+      if (tree && typeof tree.getChildren === 'function' && ((tree.nodes?.size ?? 0) > 1 || (tree.functionToFolderId?.size ?? 0) > 0)) {
+        tree.isProgressive = true;
+        this._progressiveVirtualTree = tree;
+        this._progressiveVirtualTreeKey = key;
+        return tree;
+      }
+    } catch {
+      recordFallback('v6-workbench-bridge:progressive_virtual_tree');
+    }
+    return null;
+  }
+
   getVirtualTree() {
-    return this._wasmIndex?.virtualTree ?? this._wasmAnalysis?.virtualTree ?? null;
+    const full = this._wasmIndex?.virtualTree ?? this._wasmAnalysis?.virtualTree ?? null;
+    if (full) return full;
+    return this.refreshProgressiveVirtualTree();
   }
 
   getTinyFunctions() {
@@ -1762,38 +1787,174 @@ export class V6Workbench {
     return { kind, controller, mounted: true, view: mounted };
   }
 
+  _nextEditSeq() {
+    if (typeof this.app?.nextEditSeq === 'function') return this.app.nextEditSeq();
+    if (this.app && typeof this.app === 'object') {
+      this.app._editHistorySeq = (this.app._editHistorySeq || 0) + 1;
+      return this.app._editHistorySeq;
+    }
+    this._localEditSeq = (this._localEditSeq || 0) + 1;
+    return this._localEditSeq;
+  }
+
+  _stampLatestTypeTx() {
+    const topTx = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1];
+    if (topTx && topTx._seq == null) {
+      topTx._seq = this._nextEditSeq();
+    }
+    if (Array.isArray(this.app?._redoStack)) {
+      this.app._redoStack.length = 0;
+    }
+  }
+
+  _notifyUndoStateChanged() {
+    this.typeEditController?.notifyHistoryChanged?.();
+    if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      document.dispatchEvent(new CustomEvent('hex:undo-state-changed'));
+    }
+  }
+
+  _extractSigFromPseudocodeText(text) {
+    if (typeof text !== 'string' || !text.trim()) return null;
+    for (const rawLine of text.split('\n')) {
+      let line = rawLine.trim();
+      if (!line || line.startsWith('//') || line.startsWith('/*') || line.startsWith('*') || line.startsWith('#') || line.startsWith('typedef ') || line === '{' || line === '}') continue;
+      line = line.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '').replace(/\s*\{\s*$/, '').trim();
+      if (!line || !line.includes('(') || !line.endsWith(')')) continue;
+      if (validateCTypeSyntax(line, 'function').valid) return line;
+    }
+    return null;
+  }
+
+  _resolveInferredFunctionSignature(vaHex, vaBig, name) {
+    if (typeof document !== 'undefined' && vaBig != null) {
+      const fbCode = document.getElementById?.(`ui-pseudocode-fb-${vaBig.toString(16)}`);
+      const sigEl = fbCode?.querySelector?.('.ui-pseudocode-line.is-sig')
+        || document.querySelector?.('.ui-pseudocode .ui-pseudocode-line.is-sig');
+      if (sigEl) {
+        const curFn = this.app?.router?.current?.params?.address;
+        let matchesActive = true;
+        if (curFn) {
+          try { matchesActive = BigInt(curFn) === vaBig; } catch { matchesActive = false; }
+        }
+        if (matchesActive) {
+          const fromDom = this._extractSigFromPseudocodeText(sigEl.textContent || '');
+          if (fromDom) return fromDom;
+        }
+      }
+    }
+    if (vaHex && typeof this.app?._pseudocodeCache?.get === 'function') {
+      const cached = this.app._pseudocodeCache.get(vaHex);
+      const fromCache = this._extractSigFromPseudocodeText(cached);
+      if (fromCache) return fromCache;
+    }
+    if (vaBig != null && typeof this.app?.symbols?.functionPrototypeAt === 'function') {
+      const proto = this.app.symbols.functionPrototypeAt(vaBig);
+      if (proto && typeof proto === 'object') {
+        if (typeof proto.signature === 'string' && validateCTypeSyntax(proto.signature, 'function').valid) {
+          return proto.signature.trim();
+        }
+        const ret = proto.returnType || 'int64_t';
+        const params = Array.isArray(proto.params) ? proto.params : (Array.isArray(proto.parameters) ? proto.parameters : []);
+        const paramsText = params.length > 0
+          ? params.map((p, idx) => `${p?.type || 'int64_t'} ${p?.name || `a${idx + 1}`}`).join(', ')
+          : 'void';
+        const candidate = `${ret} ${name}(${paramsText})`;
+        if (validateCTypeSyntax(candidate, 'function').valid) return candidate;
+      }
+    }
+    return null;
+  }
+
+  _resolveInferredVarType(vaHex, varKey, displayName) {
+    if (!varKey && !displayName) return null;
+    const names = Array.from(new Set([displayName, varKey].filter(Boolean)));
+    const matchDeclInText = (text) => {
+      if (typeof text !== 'string' || !text) return null;
+      for (const ident of names) {
+        const esc = ident.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(`(?:^|[(,;\\n])\\s*([A-Za-z_][A-Za-z0-9_\\s*]*?)\\s+${esc}\\b`);
+        const m = re.exec(text);
+        if (m && m[1]) {
+          const candidate = m[1].trim().replace(/\s+/g, ' ');
+          if (candidate && candidate !== 'return' && validateCTypeSyntax(candidate, 'local').valid) {
+            return candidate;
+          }
+        }
+      }
+      return null;
+    };
+    if (typeof document !== 'undefined') {
+      const codeEl = document.querySelector?.('.ui-pseudocode');
+      if (codeEl?.textContent) {
+        const found = matchDeclInText(codeEl.textContent);
+        if (found) return found;
+      }
+    }
+    if (vaHex && typeof this.app?._pseudocodeCache?.get === 'function') {
+      const found = matchDeclInText(this.app._pseudocodeCache.get(vaHex));
+      if (found) return found;
+    }
+    return null;
+  }
+
   openTypeEditPopover(target = {}, options = {}) {
     this.closeActivePopover();
     const vaHex = normalizeVaHex(target.va ?? target.address);
+    const vaBig = toBigIntVa(vaHex);
     const kind = target.kind || 'function';
-    const name = target.name || (vaHex ? `sub_${vaHex.slice(2)}` : 'fn');
+    const isVarTarget = (kind === 'local' || kind === 'param') && Boolean(target.varKey);
+    const name = target.name
+      || (vaBig != null ? (this.app?.notes?.nameOf?.(vaBig) || this.app?.symbols?.nameAt?.(vaBig)) : null)
+      || (vaHex ? `sub_${vaHex.slice(2)}` : 'fn');
+    const notesKey = target.notesKey
+      ? String(target.notesKey)
+      : (isVarTarget && vaBig != null ? `${vaBig.toString()}:${target.varKey}` : (vaHex || '0x0'));
     const defaultType = kind === 'function' ? `int64_t ${name}(int64_t a1)` : 'int64_t';
     let savedType = null;
     if (!target.currentType && vaHex) {
       const typesMap = this.app?.notes?.types;
-      if (typesMap && typeof typesMap.get === 'function') {
-        const vaBig = toBigIntVa(vaHex);
+      if (isVarTarget) {
+        savedType = (vaBig != null && typeof this.app?.notes?.typeOf === 'function'
+          ? this.app.notes.typeOf(vaBig, target.varKey)
+          : null)
+          ?? (typesMap && typeof typesMap.get === 'function' ? (typesMap.get(notesKey) ?? null) : null);
+      } else if (typesMap && typeof typesMap.get === 'function') {
         savedType = typesMap.get(vaHex) ?? (vaBig != null ? (typesMap.get(vaBig) ?? typesMap.get(vaBig.toString())) : null) ?? null;
       }
     }
+    let inferredType = null;
+    if (!target.currentType && !savedType) {
+      inferredType = kind === 'function'
+        ? this._resolveInferredFunctionSignature(vaHex, vaBig, name)
+        : (isVarTarget ? (target.inferredType || this._resolveInferredVarType(vaHex, target.varKey, name)) : null);
+    }
+    const persistedType = savedType != null && savedType !== ''
+      ? String(savedType)
+      : (target.currentType != null && target.hasSavedType !== false ? String(target.currentType) : null);
     const resolvedPinned = target.pinned !== undefined
       ? Boolean(target.pinned)
-      : Boolean(vaHex && this.pinnedMasks && this.pinnedMasks[vaHex]);
+      : Boolean(notesKey && this.pinnedMasks && (this.pinnedMasks[notesKey] || (!isVarTarget && vaHex && this.pinnedMasks[vaHex])));
     this.typeEditController.openForTarget({
       kind,
       va: vaHex || '0x0',
       name,
-      currentType: target.currentType || savedType || defaultType,
+      varKey: target.varKey != null ? String(target.varKey) : null,
+      notesKey,
+      currentType: target.currentType || savedType || inferredType || defaultType,
+      persistedType,
       pinned: resolvedPinned,
     });
     return this._mountPopover('type-edit', renderTypeEditPopover, this.typeEditController, options);
   }
 
+  /** @param {any} [target] @param {any} [options] */
   openManualRecoveryPopover(target = {}, options = {}) {
     this.closeActivePopover();
     const tab = typeof target === 'string' ? target : (target?.tab || 'segment');
+    const targetVa = typeof target === 'object' && target ? (normalizeVaHex(target.va ?? target.address) || null) : null;
     this.manualRecoveryController.open(tab);
-    return this._mountPopover('manual-recovery', renderManualRecoveryPopover, this.manualRecoveryController, options);
+    return this._mountPopover('manual-recovery', renderManualRecoveryPopover, this.manualRecoveryController, { ...options, targetVa });
   }
 
   _computeSliceSteps(vaHex, direction = 'backward', rootTarget = null) {
@@ -1861,6 +2022,11 @@ export class V6Workbench {
       format: options.format || 'c-header',
       model: {
         functions: state.functions,
+        selectedFunction: state.selectedFunction,
+        binaryName: state.binaryName,
+        binarySha256: state.binarySha256,
+        arch: state.arch,
+        imageBase: state.imageBase,
         structs: state.structs,
         globals: state.globals,
         fileInfo: state.fileInfo,
@@ -1877,6 +2043,16 @@ export class V6Workbench {
   }
 
   _applyNotesDelta(tx, direction) {
+    const pinEntries = tx?.deltas?.pinMaskDelta;
+    if (Array.isArray(pinEntries) && this.pinnedMasks) {
+      const list = direction === 'undo' ? [...pinEntries].reverse() : pinEntries;
+      for (const entry of list) {
+        if (!entry?.key) continue;
+        const val = direction === 'undo' ? entry.before : entry.after;
+        if (val) this.pinnedMasks[entry.key] = 1;
+        else delete this.pinnedMasks[entry.key];
+      }
+    }
     const entries = tx?.deltas?.notesDelta;
     if (!Array.isArray(entries) || !(this.app?.notes?.types instanceof Map)) return;
     if (direction === 'undo') {
@@ -1900,6 +2076,7 @@ export class V6Workbench {
         }
       }
     }
+    if (typeof this.app?.notes?._revCounter === 'number') this.app.notes._revCounter += 1;
   }
 
   _emitNotesDeltaTypeChange(tx, action) {
@@ -1928,8 +2105,11 @@ export class V6Workbench {
     if (finalByKey.size === 1) {
       const [[onlyKey, nextVal]] = finalByKey.entries();
       const afterType = nextVal != null && nextVal !== '' ? String(nextVal) : null;
+      const addrPart = onlyKey.includes(':') ? onlyKey.split(':')[0] : onlyKey;
+      const resolvedAddr = normalizeVaHex(addrPart) || onlyKey;
       this._emitTypeChanged({
-        addr: onlyKey,
+        addr: resolvedAddr,
+        notesKey: onlyKey,
         action,
         afterType,
         deletedKeys,
@@ -1954,11 +2134,22 @@ export class V6Workbench {
     const res = this.typeTx.undo();
     if (res?.ok && topTx) {
       this._applyNotesDelta(topTx, 'undo');
-      if (topTx.label === 'type-edit' && !this._syncingTypeTx && this.typeEditController?.getState?.()?.canUndo) {
-        this._syncingTypeTx = true;
-        try { this.typeEditController.undo(); } finally { this._syncingTypeTx = false; }
+      const noteEntry = topTx.deltas?.notesDelta?.[0];
+      const pinEntry = topTx.deltas?.pinMaskDelta?.[0];
+      if (noteEntry?.key) {
+        const addrPart = String(noteEntry.key).includes(':') ? String(noteEntry.key).split(':')[0] : String(noteEntry.key);
+        const vaHex = normalizeVaHex(addrPart) || String(noteEntry.key);
+        this.app?._pseudocodeCache?.delete?.(vaHex);
+        this.typeEditController?.syncFromExternal?.({
+          va: vaHex,
+          notesKey: String(noteEntry.key),
+          currentType: noteEntry.before ?? '',
+          persistedType: noteEntry.before ?? null,
+          pinned: Boolean(pinEntry?.before),
+        });
       }
       this._emitNotesDeltaTypeChange(topTx, 'undo');
+      this._notifyUndoStateChanged();
     }
     return res;
   }
@@ -1969,11 +2160,22 @@ export class V6Workbench {
     const res = this.typeTx.redo();
     if (res?.ok && topTx) {
       this._applyNotesDelta(topTx, 'redo');
-      if (topTx.label === 'type-edit' && !this._syncingTypeTx && this.typeEditController?.getState?.()?.canRedo) {
-        this._syncingTypeTx = true;
-        try { this.typeEditController.redo(); } finally { this._syncingTypeTx = false; }
+      const noteEntry = topTx.deltas?.notesDelta?.[0];
+      const pinEntry = topTx.deltas?.pinMaskDelta?.[0];
+      if (noteEntry?.key) {
+        const addrPart = String(noteEntry.key).includes(':') ? String(noteEntry.key).split(':')[0] : String(noteEntry.key);
+        const vaHex = normalizeVaHex(addrPart) || String(noteEntry.key);
+        this.app?._pseudocodeCache?.delete?.(vaHex);
+        this.typeEditController?.syncFromExternal?.({
+          va: vaHex,
+          notesKey: String(noteEntry.key),
+          currentType: noteEntry.after ?? '',
+          persistedType: noteEntry.after ?? null,
+          pinned: Boolean(pinEntry?.after),
+        });
       }
       this._emitNotesDeltaTypeChange(topTx, 'redo');
+      this._notifyUndoStateChanged();
     }
     return res;
   }
@@ -1981,10 +2183,21 @@ export class V6Workbench {
   _buildInteropState() {
     const notes = this.app?.notes;
     const functions = [];
+    const functionsByVa = new Map();
     if (notes?.names instanceof Map) {
       for (const [va, name] of notes.names.entries()) {
         const vaHex = normalizeVaHex(va);
-        if (vaHex) functions.push({ va: vaHex, name: String(name), sig: notes.types?.get?.(va) ?? notes.types?.get?.(vaHex) ?? '' });
+        if (!vaHex) continue;
+        const vaBig = toBigIntVa(vaHex);
+        const entry = {
+          va: vaHex,
+          name: String(name),
+          sig: String(notes.types?.get?.(va) ?? notes.types?.get?.(vaHex) ?? notes.types?.get?.(vaBig) ?? ''),
+        };
+        const comment = notes.comments?.get?.(va) ?? notes.comments?.get?.(vaHex) ?? notes.comments?.get?.(vaBig);
+        if (comment != null && String(comment) !== '') entry.comment = String(comment);
+        functionsByVa.set(vaHex, entry);
+        functions.push(entry);
       }
     }
 
@@ -2037,12 +2250,18 @@ export class V6Workbench {
     const analysisFunctions = [];
     const seenFnAddrs = new Set();
     const rawFnSources = [];
-    if (Array.isArray(this.app?.program?.funcs)) rawFnSources.push(...this.app.program.funcs);
-    else if (this.app?.program?.funcs instanceof Map) rawFnSources.push(...this.app.program.funcs.values());
-    if (Array.isArray(this.app?.symbols?.funcs)) rawFnSources.push(...this.app.symbols.funcs);
-    else if (Array.isArray(this.app?.symbols?.functions)) rawFnSources.push(...this.app.symbols.functions);
+    const pushFnSource = (src) => {
+      if (!src) return;
+      if (Array.isArray(src) || ArrayBuffer.isView(src)) {
+        for (const item of /** @type {any} */ (src)) rawFnSources.push(item);
+      } else if (src instanceof Map) {
+        for (const item of src.values()) rawFnSources.push(item);
+      }
+    };
+    pushFnSource(this.app?.program?.funcs);
+    pushFnSource(this.app?.symbols?.funcs ?? this.app?.symbols?.functions);
     for (const fn of rawFnSources) {
-      const rawAddr = fn?.addr ?? fn?.address ?? fn?.start ?? fn?.va;
+      const rawAddr = (typeof fn === 'bigint' || typeof fn === 'number' || typeof fn === 'string') ? fn : (fn?.addr ?? fn?.address ?? fn?.start ?? fn?.va);
       const vaHex = normalizeVaHex(rawAddr);
       if (!vaHex || seenFnAddrs.has(vaHex)) continue;
       seenFnAddrs.add(vaHex);
@@ -2213,6 +2432,26 @@ export class V6Workbench {
       ? this.app.bookmarks.list().length
       : (this.app?.bookmarks?.size ?? 0);
     const stringCount = Array.isArray(this.app?.strings) ? this.app.strings.length : 0;
+    for (const fn of analysisFunctions) {
+      const vaHex = normalizeVaHex(fn?.address);
+      if (!vaHex || functionsByVa.has(vaHex)) continue;
+      const vaBig = toBigIntVa(vaHex);
+      const entry = {
+        va: vaHex,
+        name: String(fn?.name ?? `sub_${vaHex.slice(2)}`),
+        sig: String((vaBig != null ? notes?.types?.get?.(vaBig) : null) ?? notes?.types?.get?.(vaHex) ?? ''),
+        comment: String((vaBig != null ? notes?.comments?.get?.(vaBig) : null) ?? notes?.comments?.get?.(vaHex) ?? ''),
+      };
+      functionsByVa.set(vaHex, entry);
+      functions.push(entry);
+    }
+    const rawCurrentAddr = this.app?.store?.get?.('currentAddress');
+    const currentVaHex = normalizeVaHex(rawCurrentAddr);
+    const selectedFunction = (currentVaHex && functionsByVa.get(currentVaHex)) || functions[0] || null;
+    const regions = this.app?.store?.get?.('regions') || [];
+    const codeRegion = typeof this.app?.codeRegion === 'function' ? this.app.codeRegion() : null;
+    const imageBase = normalizeVaHex(storeFileInfo?.imageBase ?? codeRegion?.vmAddr ?? regions[0]?.vmAddr ?? '0x0') || '0x0';
+
     const counts = getCanonicalCounts(this.app);
     const callGraphCount = counts.functions.callGraph ?? (analysisFunctions.length || functions.length);
     const summary = {
@@ -2229,6 +2468,11 @@ export class V6Workbench {
 
     return {
       functions,
+      selectedFunction,
+      binaryName: fileInfo.name,
+      binarySha256: resolvedSha256 || '',
+      arch: arch ? String(arch) : 'arm64',
+      imageBase,
       structs: Array.isArray(notes?.structs) ? notes.structs.slice() : [],
       globals: this.globalTypeMap.list ? this.globalTypeMap.list() : [],
       delta: this.exportV2DeltaFields(),
@@ -2277,6 +2521,8 @@ export class V6Workbench {
   }
 
   _resetBinaryScopedState({ clearInjectedHexSigLoader = false } = {}) {
+    this._progressiveVirtualTree = null;
+    this._progressiveVirtualTreeKey = null;
     this._clearRecoveryStores();
     if (this.globalTypeMap) {
       this.globalTypeMap.entries?.clear?.();
@@ -2563,6 +2809,8 @@ export class V6Workbench {
       this.hexsigIndex = new HexSigIndex();
       this._wasmAnalysis = null;
       this._wasmIndex = null;
+      this._progressiveVirtualTree = null;
+      this._progressiveVirtualTreeKey = null;
       this._resetBinaryScopedState({ clearInjectedHexSigLoader: false });
 
       if (typeof this.tilPackManager?.purgeAllSlots === 'function') {
@@ -3303,6 +3551,7 @@ export class V6Workbench {
     if (!isStillCurrent()) return;
     if (hasStagedHooks && !namesAlreadyDone) {
       syncHexSigToStagedNames();
+      this.refreshProgressiveVirtualTree();
 
       if (namesStageFailed) {
         staged.stages.names.status = AUTO_ANALYSIS_STATUS.ERROR;

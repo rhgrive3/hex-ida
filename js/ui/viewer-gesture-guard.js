@@ -15,13 +15,17 @@ export function installViewerDragReturnGuard(viewer, { moveTolerance = DEFAULT_M
     if (!row || row._row == null || row._row < 0) { gesture = null; return; }
     gesture = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
   };
+  const exceedsTolerance = (event, start) => (
+    Math.abs(event.clientX - start.x) >= tolerance || Math.abs(event.clientY - start.y) >= tolerance
+  );
   const pointermove = (event) => {
     if (!gesture || event.pointerId !== gesture.pointerId || gesture.moved) return;
-    if (Math.abs(event.clientX - gesture.x) > tolerance || Math.abs(event.clientY - gesture.y) > tolerance) gesture.moved = true;
+    if (exceedsTolerance(event, gesture)) gesture.moved = true;
   };
   const pointerup = (event) => {
     if (!gesture || event.pointerId !== gesture.pointerId) return;
-    const moved = gesture.moved;
+    const active = gesture;
+    const moved = active.moved || exceedsTolerance(event, active);
     gesture = null;
     if (moved) {
       viewer._resetPointerGesture?.({ suppressClick: true });

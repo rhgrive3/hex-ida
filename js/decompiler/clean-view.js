@@ -237,7 +237,7 @@ function sanitizeLinesForAnalysis(lines) {
   return sanitized;
 }
 
-const SIMPLE_CAST_TYPE_RE = /^\s*(?:(?:const|volatile|struct|union|enum|unsigned|signed|long|short)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+\*+|\s*\*+\s*(?:const|volatile)?)*\s*$/;
+const SIMPLE_CAST_TYPE_RE = /^\s*(?:(?:const|volatile|struct|union|enum|unsigned|signed|long|short)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*(?:\s*(?:const|volatile))?)*\s*$/;
 
 function hasIndirectCallInRhs(rhs) {
   if (/\]\s*\(/.test(rhs)) return true;

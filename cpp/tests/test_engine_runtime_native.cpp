@@ -411,6 +411,54 @@ void test_wave8_shifts_and_mov_alias() {
   std::printf("  [PASS] Wave 8 variable shifts & MOV alias + unallocated rejection\n");
 }
 
+
+void test_wo5_large_function_scaled_arenas_zero_oom() {
+  assert(hex_engine_init() == HEX_OK);
+
+  // Synthesize large ARM64 functions (512, 2048, and 4096 words) with repeated
+  // ALU ops, conditional branches, and BL calls that previously triggered HEX_ERR_OOM
+  // on fixed 1 MiB emit / 1.5 MiB scratch arenas.
+  const uint32_t sizes[] = {512u, 2048u, 4096u};
+  for (uint32_t wc : sizes) {
+    std::vector<uint32_t> words;
+    words.reserve(wc);
+    // Prologue: stp x29, x30, [sp, #-16]!; mov x29, sp
+    words.push_back(0xa9bf7bfdu);
+    words.push_back(0x910003fdu);
+    while (words.size() + 16u < wc) {
+      // Realistic ARM64 block (~16 words): ALU ops + conditional branch
+      for (int k = 0; k < 12; ++k) words.push_back(0x91000400u);  // add x0, x0, #1
+      words.push_back(0xb4000060u);  // cbz x0, +12 (skip 2 adds)
+      words.push_back(0x91000800u);  // add x0, x0, #2
+      words.push_back(0x91000c00u);  // add x0, x0, #3
+      words.push_back(0x91000400u);  // add x0, x0, #1
+    }
+    while (words.size() + 2u < wc) {
+      words.push_back(0x91000400u);  // add x0, x0, #1
+    }
+    // Epilogue: ldp x29, x30, [sp], #16; ret
+    words.push_back(0xa8c17bfdu);
+    words.push_back(0xd65f03c0u);
+    assert(words.size() == wc);
+
+    const HexStatus st1 = hex_engine_decompile_arm64(
+        words.data(), wc, 0x100000000ULL, "wo5_large_fn", 12u, HEX_EMIT_FLAG_NONE);
+    assert(st1 == HEX_OK);
+    const std::string out1(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    assert(!out1.empty());
+    assert(out1.find("wo5_large_fn") != std::string::npos);
+
+    // Repeat to verify deterministic byte-identical output and lease reuse.
+    const HexStatus st2 = hex_engine_decompile_arm64(
+        words.data(), wc, 0x100000000ULL, "wo5_large_fn", 12u, HEX_EMIT_FLAG_NONE);
+    assert(st2 == HEX_OK);
+    const std::string out2(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    assert(out1 == out2);
+  }
+
+  std::printf("  [PASS] WO-5 large functions (512/2048/4096 words) zero OOM & lease reuse\n");
+}
+
 }  // namespace
 
 int main() {
@@ -422,6 +470,7 @@ int main() {
   test_three_arena_isolation_and_zero_leak();
   test_wave7_expanded_arm64_lifting();
   test_wave8_shifts_and_mov_alias();
+  test_wo5_large_function_scaled_arenas_zero_oom();
   std::printf("test_engine_runtime_native (ASan+UBSan): ALL PASS\n");
   return 0;
 }

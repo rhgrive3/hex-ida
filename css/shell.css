@@ -1,6 +1,7 @@
 .product-ui-ready .app {
   min-width: 0;
-  min-height: var(--ui-visual-height);
+  height: var(--ui-visual-height);
+  min-height: 0;
   background: var(--ui-bg);
 }
 
@@ -102,6 +103,8 @@
   color: var(--ui-text);
 }
 .product-ui-ready .ui-chrome-back,
+.product-ui-ready .ui-chrome-undo,
+.product-ui-ready .ui-chrome-redo,
 .product-ui-ready .ui-command-go,
 .product-ui-ready .ui-more-button {
   min-width: var(--ui-touch);
@@ -119,7 +122,23 @@
   white-space: nowrap;
   cursor: pointer;
 }
-.product-ui-ready .ui-chrome-back:hover { background: var(--ui-surface-2); }
+.product-ui-ready .ui-chrome-back:hover,
+.product-ui-ready .ui-chrome-undo:hover:not(:disabled),
+.product-ui-ready .ui-chrome-redo:hover:not(:disabled) { background: var(--ui-surface-2); }
+.product-ui-ready .ui-chrome-undo,
+.product-ui-ready .ui-chrome-redo {
+  flex: 0 0 auto;
+  padding-inline: 10px;
+  font-size: var(--ui-font-sm);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.product-ui-ready .ui-chrome-undo:disabled,
+.product-ui-ready .ui-chrome-redo:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
 .product-ui-ready .addrbar .addr-pseudo,
 .product-ui-ready .addrbar .addr-xrefs {
   -webkit-appearance: none;
@@ -200,7 +219,10 @@
   display: none !important;
 }
 
-.product-ui-ready .ui-code-route > .ui-route-host { display: none !important; }
+.product-ui-ready .ui-code-route > .ui-route-host,
+.product-ui-ready .ui-code-route > .ui-quickstart-host { display: none !important; }
+.product-ui-ready .ui-code-route > .viewwrap { flex: 1 1 auto; min-height: 0; }
+.product-ui-ready .ui-code-route > .viewwrap > .viewport { min-height: 0; }
 
 .product-ui-ready .ui-bottom-nav {
   position: fixed;
@@ -284,9 +306,13 @@
  * does not exist, so they stay out of the way until one is loaded. `:has()`
  * keeps this in CSS; where it is unsupported the rows simply render empty.
  */
+.app:has(#empty:not([hidden])) > .addrbar,
+.app:has(#empty:not([hidden])) > .colhead,
+.app:has(#empty:not([hidden])) > .statusbar,
 .product-ui-ready .app:has(#empty:not([hidden])) .addrbar,
 .product-ui-ready .app:has(#empty:not([hidden])) .colhead,
 .product-ui-ready .app:has(#empty:not([hidden])) .statusbar { display: none; }
+.app:has(#empty:not([hidden])) > .toolbar,
 .product-ui-ready .app:has(#empty:not([hidden])) .toolbar { display: none !important; }
 
 /* The floating assistant button sits over the bottom-right corner; keep the
@@ -309,9 +335,10 @@ html:not(.product-ui-ready) .app > .nav-history,
 html:not(.product-ui-ready) .titlebar #btn-help,
 html:not(.product-ui-ready) .titlebar #btn-more {
   visibility: hidden;
-  animation: hex-boot-reveal 0s linear 4s forwards;
+  pointer-events: none;
+  animation: hex-boot-reveal 0s linear 10s forwards;
 }
-@keyframes hex-boot-reveal { to { visibility: visible; } }
+@keyframes hex-boot-reveal { to { visibility: visible; pointer-events: auto; } }
 .product-ui-ready .addrbar .addr-patch,
 .product-ui-ready .addrbar .addr-patches {
   -webkit-appearance: none;

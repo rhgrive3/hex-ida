@@ -169,7 +169,7 @@ function semanticIndexFor(memorySsa, ir) {
         }
         for (const successor of node?.targets ?? []) {
           const target = String(successor ?? '');
-          if (target && target !== blockId) explicitIncomingTargets.add(target);
+          if (target) explicitIncomingTargets.add(target);
         }
       }
       index = Object.freeze({ nodes, values, useCounts, explicitIncomingTargets, callBlocks });
@@ -366,12 +366,35 @@ function semanticPublicationHasCallRisk(ir, storeNode, loadNode, index) {
   if (!storeBlockId || !loadBlockId) return true;
 
   if (storeBlockId !== loadBlockId) {
-    // Cross-block identity publication is permitted only for a canonical entry
-    // spill. The entry block cannot be a CFG join, and all callers reaching this
-    // point have already established that this exact store is the load's
-    // must-alias reaching definition with complete byte coverage. This admits
-    // ordinary clang -O0 argument spills without admitting branch/join stores.
-    return storeBlockId !== String(ir.entryBlockId ?? '');
+    if (storeBlockId !== String(ir.entryBlockId ?? '')) return true;
+    if (index.explicitIncomingTargets.has(storeBlockId)) return true;
+    if (index.callBlocks.size > 0) {
+      // Check if any call can intervene after storeNode in entry, before loadNode in loadBlock, or in any other block.
+      for (const callBlockId of index.callBlocks) {
+        if (callBlockId !== storeBlockId && callBlockId !== loadBlockId) return true;
+      }
+      if (index.callBlocks.has(storeBlockId)) {
+        const entryBlock = Array.isArray(ir?.blocks) ? ir.blocks.find((item) => String(item?.id ?? '') === storeBlockId) : null;
+        const nodeIds = Array.isArray(entryBlock?.nodeIds) ? entryBlock.nodeIds : null;
+        if (!nodeIds) return true;
+        const storePos = nodeIds.findIndex((id) => String(id) === String(storeNode.id));
+        if (storePos < 0) return true;
+        for (let i = storePos + 1; i < nodeIds.length; i++) {
+          if (index.nodes.get(String(nodeIds[i]))?.kind === 'call') return true;
+        }
+      }
+      if (index.callBlocks.has(loadBlockId)) {
+        const loadBlock = Array.isArray(ir?.blocks) ? ir.blocks.find((item) => String(item?.id ?? '') === loadBlockId) : null;
+        const nodeIds = Array.isArray(loadBlock?.nodeIds) ? loadBlock.nodeIds : null;
+        if (!nodeIds) return true;
+        const loadPos = nodeIds.findIndex((id) => String(id) === String(loadNode.id));
+        if (loadPos < 0) return true;
+        for (let i = 0; i < loadPos; i++) {
+          if (index.nodes.get(String(nodeIds[i]))?.kind === 'call') return true;
+        }
+      }
+    }
+    return false;
   }
 
   if (!index.callBlocks.has(storeBlockId)) return false;

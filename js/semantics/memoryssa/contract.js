@@ -378,6 +378,7 @@ export function createMemorySsaContract(input, options = {}) {
     if (blocks && definition.blockId != null && !blocks.has(definition.blockId)) fail('memory-ssa-invalid-definition-block');
     for (const previousId of definition.previousDefinitionIds) {
       work();
+      if (previousId === definition.id) fail('memory-ssa-cyclic-definition');
       const previous = definitionById.get(previousId);
       if (!previous) fail('memory-ssa-dangling-previous-definition');
       if (previous.regionId !== definition.regionId) fail('memory-ssa-cross-region-definition-link');
@@ -421,15 +422,37 @@ export function createMemorySsaContract(input, options = {}) {
     // (which it does not dominate) is not canonical MemorySSA. Definitions
     // without a block stay unpinned.
     const dominance = dominanceFor(cfg, dominanceCache);
+    const reachableBlocks = dominance ? new Set(dominance.reachable ?? []) : null;
     if (dominance) for (const incoming of definition.incoming) {
       const prior = definitionById.get(incoming.definitionId);
       if (prior?.blockId == null || prior.blockId === incoming.predecessorBlockId) continue;
+      if (reachableBlocks && !reachableBlocks.has(incoming.predecessorBlockId)) continue;
       if (!dominatesBlock(dominance, prior.blockId, incoming.predecessorBlockId)) {
         fail('memory-ssa-phi-incoming-edge-mismatch');
       }
     }
   }
 
+  // Reject self-cyclic and multi-step cyclic non-phi definition chains (HEX-590).
+  const nonPhiVisit = new Map();
+  const checkNonPhiAcyclic = (def) => {
+    if (!def || def.kind === 'memory-phi') return;
+    const state = nonPhiVisit.get(def.id);
+    if (state === 1) fail('memory-ssa-cyclic-definition');
+    if (state === 2) return;
+    nonPhiVisit.set(def.id, 1);
+    for (const prevId of def.previousDefinitionIds) {
+      work();
+      if (prevId === def.id) fail('memory-ssa-cyclic-definition');
+      const prev = definitionById.get(prevId);
+      if (prev && prev.kind !== 'memory-phi') checkNonPhiAcyclic(prev);
+    }
+    nonPhiVisit.set(def.id, 2);
+  };
+  for (const definition of definitions) checkNonPhiAcyclic(definition);
+
+  const dominanceForUses = dominanceFor(cfg, dominanceCache);
+  const reachableForUses = dominanceForUses ? new Set(dominanceForUses.reachable ?? []) : null;
   const useIds = new Set();
   const reachingDefinitionLinks = [];
   for (const use of uses) {
@@ -442,6 +465,12 @@ export function createMemorySsaContract(input, options = {}) {
     if (!definition) fail('memory-ssa-dangling-reaching-definition');
     if (definition.regionId !== use.regionId) fail('memory-ssa-cross-region-reaching-definition');
     if (blocks && use.blockId != null && !blocks.has(use.blockId)) fail('memory-ssa-invalid-use-block');
+    if (dominanceForUses && use.blockId != null && definition.blockId != null
+        && definition.blockId !== use.blockId
+        && reachableForUses.has(use.blockId)
+        && !dominatesBlock(dominanceForUses, definition.blockId, use.blockId)) {
+      fail('memory-ssa-definition-does-not-dominate-use');
+    }
     reachingDefinitionLinks.push(deepFreeze({
       useId: use.id,
       definitionId: definition.id,

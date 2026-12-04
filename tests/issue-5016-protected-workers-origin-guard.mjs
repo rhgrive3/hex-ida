@@ -17,6 +17,7 @@ const ASSETS = {
   },
   modules: {
     'js/platform/worker.js': '// synthetic embedded module worker\n',
+    'js/platform/engine-worker.js': '// synthetic embedded engine IIFE worker\n',
     'js/targets/architecture/x86_64/semantic-revalidation-worker.js': '// synthetic\n',
   },
 };
@@ -112,6 +113,20 @@ try {
     assert.equal(ownedRelative.messages.length, 1, 'same-origin platform worker receives its nested bootstrap');
     assert.equal(ownedRelative.messages[0].message.t, '__hex_nested_worker_runtime__');
     assert.equal(ownedRelative.messages[0].message.semanticURL, runtime.workers.get('js/targets/architecture/x86_64/semantic-revalidation-worker.js'), 'absent optional asset lookup must not leak a stale bootstrap');
+
+    const engineOptions = { type: 'module', name: 'engine-rpc' };
+    const engine = new Worker(`${PROTECTED_BUILD_ORIGIN}/js/platform/engine-worker.js`, engineOptions);
+    assert.equal(engine.value, runtime.workers.get('js/platform/engine-worker.js'));
+    assert.deepEqual(engine.options, { type: 'classic', name: 'engine-rpc' },
+      'the integrity-bound Engine Worker starts as a classic IIFE');
+    assert.equal(engineOptions.type, 'module', 'do not mutate caller-supplied options');
+    assert.equal(ownedRelative.options.type, 'module', 'other local module workers stay module workers');
+    const foreignEngine = 'https://example.invalid/js/platform/engine-worker.js';
+    const foreignEngineWorker = new Worker(foreignEngine, engineOptions);
+    assert.equal(foreignEngineWorker.value, foreignEngine);
+    assert.equal(foreignEngineWorker.options, engineOptions);
+    assert.deepEqual(foreignEngineWorker.messages, []);
+
 
     // 4. Same-origin URL that is not an owned asset passes through untouched.
     const unowned = `${PAGE.origin}/js/some-other-worker.js`;

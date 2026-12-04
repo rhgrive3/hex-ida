@@ -586,6 +586,10 @@ export function showXrefs(app, target) {
   const initialFile = app?.store?.get?.('fileInfo');
   const isCurrentBinary = () => (initialGen == null || app?.backend?.gen === initialGen) && (app?.store?.get?.('fileInfo') === initialFile || (initialGen == null && initialFile != null && app?.store?.get?.('fileInfo')?.name === initialFile?.name));
   const controller = new AbortController();
+  let autoRefreshCleanup = null;
+  controller.signal.addEventListener('abort', () => {
+    if (typeof autoRefreshCleanup === 'function') { autoRefreshCleanup(); autoRefreshCleanup = null; }
+  }, { once: true });
   const sheet = new Sheet(t('xref.title'), { onClose:() => controller.abort('xrefs-sheet-closed') });
   const status = el('div', 'hint', t('xref.scanning'));
   const results = list();
@@ -621,15 +625,28 @@ export function showXrefs(app, target) {
   );
   sheet.body.append(el('div', 'hint', `${addrHex(target)}\n${t('xref.hint')}`), openTargetBtn, status, retryBtn, results);
 
+  const isIndexingInProgress = () => Boolean(
+    app?.programBusy
+    || app?.functionsBusy
+    || app?.store?.get?.('symbolsReady') === false
+    || (app?.store?.get?.('programReady') === false)
+  );
   const updateStatus = () => {
     const state = completeness || 'unknown';
     if (!loaded && nextOffset == null) {
-      status.textContent = state === 'complete'
-        ? t('xref.none')
-        : pick(
+      if (state === 'complete') {
+        status.textContent = t('xref.none');
+      } else if (isIndexingInProgress()) {
+        status.textContent = pick(
+          `解析索引を構築中です（解析状態: ${state}）。完了すると自動で再取得します…`,
+          `Building analysis index (analysis state: ${state}); results will refresh automatically…`,
+        );
+      } else {
+        status.textContent = pick(
           `この時点では参照を確認できません（解析状態: ${state}）。`,
           `No references confirmed yet (analysis state: ${state}).`,
         );
+      }
       return;
     }
     const count = exactTotal != null && exactTotal >= loaded
@@ -662,7 +679,23 @@ export function showXrefs(app, target) {
         sub:`${addrHex(site)} · ${String(row.kind || row.refKind || 'reference')}`,
         onTap:() => {
           sheet.close();
-          app.goToAddress(site, { announce:true, preferPseudocode:true, functionStart:callerStart });
+          const router = typeof window !== 'undefined' ? window.__hexUi?.router : null;
+          if (router && router.current?.route?.id !== 'code' && typeof router.navigate === 'function') {
+            router.navigate('/code/' + site.toString());
+          }
+          const navigated = app.goToAddress(site, { announce:true, preferPseudocode:true, functionStart:callerStart });
+          if (navigated !== false) {
+            const row = app.viewer?.rowOfAddress?.(site);
+            if (row != null) {
+              app.viewer?.mark?.(row);
+              app.viewer?.select?.(row, false);
+              app.store?.set?.({ selectedRow: row, currentAddress: site });
+            } else {
+              app.store?.set?.({ currentAddress: site });
+            }
+            const addrEl = app.dom?.addrCur || (typeof document !== 'undefined' ? document.getElementById('addr-cur') : null);
+            if (addrEl) addrEl.textContent = addrHex(site);
+          }
         },
       }));
     }
@@ -857,11 +890,59 @@ export function showXrefs(app, target) {
     }
   }
 
+  let autoRefreshTimer = null;
+  let lastAutoSnapshotId = null;
+  const scheduleAutoRefresh = () => {
+    if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
+    if (completeness === 'complete') return;
+    if (loading) {
+      if (autoRefreshTimer == null) {
+        autoRefreshTimer = setTimeout(() => { autoRefreshTimer = null; scheduleAutoRefresh(); }, 120); // clock-ok: UI debounce for xref auto-refresh; analysis results do not depend on it
+      }
+      return;
+    }
+    if (lastAutoSnapshotId != null && snapshot?.snapshotId != null && lastAutoSnapshotId === snapshot.snapshotId && !app?.program) return;
+    lastAutoSnapshotId = snapshot?.snapshotId ?? null;
+    void restartFromLatest();
+  };
+  const setupAutoRefreshWatchers = () => {
+    if (completeness === 'complete' || autoRefreshCleanup || controller.signal.aborted || !sheet.root.isConnected) return;
+    const unsubs = [];
+    if (typeof app?.store?.subscribe === 'function') {
+      unsubs.push(app.store.subscribe((_s, patch) => {
+        if (!patch) return;
+        if ('programReady' in patch || 'symbolsReady' in patch || 'symbolsGen' in patch) scheduleAutoRefresh();
+      }));
+    }
+    const onStage = () => scheduleAutoRefresh();
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('hex:auto-analysis-stage', onStage);
+      document.addEventListener('hex:wasm-analysis-updated', onStage);
+      unsubs.push(() => {
+        document.removeEventListener('hex:auto-analysis-stage', onStage);
+        document.removeEventListener('hex:wasm-analysis-updated', onStage);
+      });
+    }
+    if (app?.programBusy && typeof app.programBusy.then === 'function') {
+      app.programBusy.then(onStage, onStage);
+    } else if (!app?.program && typeof app?.ensureProgram === 'function') {
+      Promise.resolve(app.ensureProgram()).then(onStage, () => {});
+    }
+    if (app?.analysisBaseSymbolsReady && typeof app.analysisBaseSymbolsReady.then === 'function') {
+      app.analysisBaseSymbolsReady.then(onStage, onStage);
+    }
+    autoRefreshCleanup = () => {
+      if (autoRefreshTimer != null) { clearTimeout(autoRefreshTimer); autoRefreshTimer = null; }
+      for (const fn of unsubs) { try { if (typeof fn === 'function') fn(); } catch { recordFallback('navigation:xrefs_cleanup'); } }
+    };
+  };
+
   void (async () => {
     try {
       snapshot = await api.snapshot({ signal:controller.signal });
       if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
       await loadNext();
+      if (completeness !== 'complete') setupAutoRefreshWatchers();
     } catch (error) {
       if (controller.signal.aborted || error?.name === 'AbortError' || !isCurrentBinary()) return;
       status.textContent = isStaleError(error)

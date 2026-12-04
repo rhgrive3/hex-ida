@@ -58,6 +58,7 @@ export function createTurnSnapshot(local = {}, request = {}) {
   const runtimeKnown = local.runtimeSessionKnown === true || runtimeId != null;
   const requestedScope = String(request.scope || 'auto');
   return deepFreeze({
+    // clock-ok: unique turn ID suffix
     id: `turn_${Date.now().toString(36)}_${turnSequence++}`,
     createdAt: new Date().toISOString(),
     binaryIdentity: identity,

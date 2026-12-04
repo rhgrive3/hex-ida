@@ -42,7 +42,15 @@ export function scorePackAgainstFingerprint(pack, fp) {
   const packCategory = String(pack.category || 'os').toLowerCase();
   const isOssOrEngine = packCategory === 'oss' || packCategory === 'engine';
 
-  // 1. Platform score [0..250]
+  const normArch = (a) => {
+    const v = String(a || '').trim().toLowerCase();
+    if (v === 'aarch64' || v === 'arm64e' || v === 'arm64') return 'arm64';
+    if (v === 'x86_64' || v === 'amd64' || v === 'x64') return 'x86_64';
+    if (v === 'i386' || v === 'i686' || v === 'x86') return 'x86';
+    return v;
+  };
+
+  // 1. Platform score [0..250] (HEX-758: enforce explicit platform mismatch for ALL categories)
   let sPlatform = 0;
   const platforms = Array.isArray(rules.platforms) ? rules.platforms : [];
   if (platforms.length === 0 || platforms.includes('any')) {
@@ -54,13 +62,32 @@ export function scorePackAgainstFingerprint(pack, fp) {
     (fp.platform === 'mac-catalyst' && platforms.includes('macos'))
   ) {
     sPlatform = 220;
-  } else if (!isOssOrEngine) {
-    // Hard platform mismatch for OS/runtime packs
+  } else if (!isOssOrEngine || (fp.platform && fp.platform !== 'unknown')) {
+    // Hard platform mismatch when pack explicitly specifies incompatible platforms
     return {
       score: 0,
       breakdown: { platform: 0, version: 0, dylib: 0, hint: 0 },
       qualified: false,
+      incompatible: true,
     };
+  }
+
+  // Optional arch check (HEX-758)
+  const rawArchs = Array.isArray(rules.archs)
+    ? rules.archs
+    : Array.isArray(pack.archs)
+      ? pack.archs
+      : (rules.arch ? [rules.arch] : pack.arch ? [pack.arch] : []);
+  if (rawArchs.length > 0 && fp.arch) {
+    const normPackArchs = rawArchs.map(normArch).filter(Boolean);
+    if (normPackArchs.length > 0 && !normPackArchs.includes('any') && !normPackArchs.includes(normArch(fp.arch))) {
+      return {
+        score: 0,
+        breakdown: { platform: 0, version: 0, dylib: 0, hint: 0 },
+        qualified: false,
+        incompatible: true,
+      };
+    }
   }
 
   // Optional libc check for runtime packs
@@ -69,6 +96,7 @@ export function scorePackAgainstFingerprint(pack, fp) {
       score: 0,
       breakdown: { platform: 0, version: 0, dylib: 0, hint: 0 },
       qualified: false,
+      incompatible: true,
     };
   }
 
@@ -143,15 +171,19 @@ export function scorePackAgainstFingerprint(pack, fp) {
 
 function compareCandidates(a, b, fpSdkVersion) {
   if (a.score !== b.score) return b.score - a.score;
-  const srcA = SOURCE_PRIORITY[a.pack.source || 'official'] || 0;
-  const srcB = SOURCE_PRIORITY[b.pack.source || 'official'] || 0;
+  const srcKeyA = a.pack.source || 'official';
+  const srcKeyB = b.pack.source || 'official';
+  const srcA = Object.hasOwn(SOURCE_PRIORITY, srcKeyA) ? SOURCE_PRIORITY[srcKeyA] : 0;
+  const srcB = Object.hasOwn(SOURCE_PRIORITY, srcKeyB) ? SOURCE_PRIORITY[srcKeyB] : 0;
   if (srcA !== srcB) return srcB - srcA;
-  // Prefer highest sdkVersion <= binary sdkVersion
+  // Prefer highest sdkVersion <= binary sdkVersion; if both are future, prefer lowest (closest)
   if (fpSdkVersion && a.pack.sdkVersion && b.pack.sdkVersion) {
     const aLe = compareVersionStr(a.pack.sdkVersion, fpSdkVersion) <= 0;
     const bLe = compareVersionStr(b.pack.sdkVersion, fpSdkVersion) <= 0;
     if (aLe !== bLe) return aLe ? -1 : 1;
-    const vCmp = compareVersionStr(b.pack.sdkVersion, a.pack.sdkVersion);
+    const vCmp = aLe
+      ? compareVersionStr(b.pack.sdkVersion, a.pack.sdkVersion)
+      : compareVersionStr(a.pack.sdkVersion, b.pack.sdkVersion);
     if (vCmp !== 0) return vCmp;
   }
   const semCmp = compareVersionStr(b.pack.version || '0', a.pack.version || '0');
@@ -170,8 +202,9 @@ export function matchSdkPacks(fingerprint, catalogPacks = [], { maxPacks = 8 } =
     if (p && p.id) packById.set(p.id, p);
   }
 
-  // Score all packs
-  const scored = catalogPacks.map((pack) => {
+  // Score all valid packs
+  const validPacks = (Array.isArray(catalogPacks) ? catalogPacks : []).filter((p) => p && typeof p === 'object');
+  const scored = validPacks.map((pack) => {
     const res = scorePackAgainstFingerprint(pack, fingerprint);
     return { pack, ...res };
   });
@@ -185,40 +218,78 @@ export function matchSdkPacks(fingerprint, catalogPacks = [], { maxPacks = 8 } =
   const selectedIds = new Set();
   const excludedIds = new Set();
 
-  function addWithDependencies(entry, visiting = new Set()) {
-    const id = entry.pack.id;
-    if (selectedIds.has(id) || excludedIds.has(id) || visiting.has(id)) return;
+  const scoredById = new Map(scored.map((s) => [s.pack.id, s]));
+
+  function hasConflictWith(entryA, entryB) {
+    const idA = entryA.pack.id;
+    const idB = entryB.pack.id;
+    return (entryA.pack.conflicts || []).includes(idB) || (entryB.pack.conflicts || []).includes(idA);
+  }
+
+  function addWithDependencies(entry) {
+    const rootId = entry.pack.id;
+    if (selectedIds.has(rootId) || excludedIds.has(rootId)) return;
     if (selected.length >= maxPacks) return;
 
-    // Check conflicts with already selected packs
-    const packConflicts = new Set(entry.pack.conflicts || []);
-    for (const chosen of selected) {
-      if (packConflicts.has(chosen.pack.id) || (chosen.pack.conflicts || []).includes(id)) {
-        excludedIds.add(id);
-        return;
+    const toAdd = [];
+    const toAddIds = new Set();
+    const visiting = new Set();
+
+    function collect(cur) {
+      const cid = cur.pack.id;
+      if (selectedIds.has(cid) || toAddIds.has(cid)) return true;
+      if (excludedIds.has(cid) || visiting.has(cid)) return false;
+      if (cur.incompatible) {
+        excludedIds.add(cid);
+        return false;
       }
+      for (const chosen of selected) {
+        if (hasConflictWith(cur, chosen)) {
+          excludedIds.add(cid);
+          return false;
+        }
+      }
+      for (const pending of toAdd) {
+        if (hasConflictWith(cur, pending)) {
+          return false;
+        }
+      }
+
+      visiting.add(cid);
+      for (const reqId of (cur.pack.requires || [])) {
+        if (selectedIds.has(reqId) || toAddIds.has(reqId)) continue;
+        if (excludedIds.has(reqId) || !packById.has(reqId)) {
+          visiting.delete(cid);
+          return false;
+        }
+        const reqScore = scoredById.get(reqId);
+        if (!reqScore || reqScore.incompatible) {
+          excludedIds.add(reqId);
+          visiting.delete(cid);
+          return false;
+        }
+        if (!collect({ ...reqScore, addedViaRequires: !reqScore.qualified })) {
+          visiting.delete(cid);
+          return false;
+        }
+      }
+      visiting.delete(cid);
+
+      if (!selectedIds.has(cid) && !toAddIds.has(cid)) {
+        toAddIds.add(cid);
+        toAdd.push(cur);
+      }
+      return true;
     }
 
-    visiting.add(id);
-    // Expand requires DAG first (dependencies must be present)
-    for (const reqId of (entry.pack.requires || [])) {
-      if (!selectedIds.has(reqId) && packById.has(reqId)) {
-        const reqPack = packById.get(reqId);
-        const reqScore = scored.find((s) => s.pack.id === reqId) || {
-          pack: reqPack,
-          score: entry.score,
-          breakdown: { platform: 0, version: 0, dylib: 0, hint: 0 },
-          qualified: true,
-          addedViaRequires: true,
-        };
-        addWithDependencies(reqScore, visiting);
-      }
+    if (!collect(entry)) {
+      excludedIds.add(rootId);
+      return;
     }
-    visiting.delete(id);
-
-    if (selected.length < maxPacks && !selectedIds.has(id)) {
-      selectedIds.add(id);
-      selected.push(entry);
+    if (selected.length + toAdd.length > maxPacks) return;
+    for (const item of toAdd) {
+      selectedIds.add(item.pack.id);
+      selected.push(item);
     }
   }
 

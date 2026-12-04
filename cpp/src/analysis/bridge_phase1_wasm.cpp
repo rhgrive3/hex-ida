@@ -884,6 +884,7 @@ HexStatus hex_rewrite_void_tail_returns(
     uint32_t flags,
     char* out_buf, uint32_t out_cap,
     uint32_t* out_len) {
+  if (out_len) *out_len = 0u;
   if (!out_len || (src_len > 0u && !src_utf8) || (old_call_len > 0u && !old_call_utf8) ||
       (new_call_len > 0u && !new_call_utf8) || (tail_ret_len > 0u && !tail_ret_utf8) ||
       (out_cap > 0u && !out_buf)) {

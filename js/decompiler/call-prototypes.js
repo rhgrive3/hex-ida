@@ -662,6 +662,9 @@ const SIGNATURES = new Map([
   ['objc_autorelease', { retType: 'ptr', paramTypes: ['ptr'] }],
   ['objc_retainAutorelease', { retType: 'ptr', paramTypes: ['ptr'] }],
   ['objc_retainAutoreleaseReturnValue', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['objc_retain', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['objc_release', { retType: 'void', paramTypes: ['ptr'] }],
+  ['objc_loadWeak', { retType: 'ptr', paramTypes: ['ptr'] }],
   ['objc_storeStrong', { retType: 'void', paramTypes: ['ptr', 'ptr'] }],
   ['objc_loadWeakRetained', { retType: 'ptr', paramTypes: ['ptr'] }],
   ['objc_destroyWeak', { retType: 'void', paramTypes: ['ptr'] }],
@@ -702,12 +705,10 @@ const SIGNATURES = new Map([
 export function normalizeExternalSymbol(name) {
   if (typeof name !== 'string') return '';
   let s = name.trim();
-  // Decoration stacks: `j__puts` / `imp__printf` carry a calling-side thunk or
-  // import prefix over the usual C underscore decoration. Strip prefixes and
-  // leading underscores repeatedly until neither applies, so the inner
-  // decoration left behind by one removal is still normalized (#4143).
+  s = s.replace(/\([^)]*\)\s*$/, '').trim();
+  // Decoration stacks: `j__puts` / `imp__printf` / `imp.printf` / `imp___stubs__printf`
   for (;;) {
-    const next = s.replace(/^_+/, '').replace(/^(?:imp_|j_)/, '');
+    const next = s.replace(/^_+/, '').replace(/^(?:imp___stubs__|imp_|imp\.|j_)/, '');
     if (next === s) break;
     s = next;
   }

@@ -192,7 +192,9 @@ inline bool is_power_of_two(uint32_t v) {
 }
 
 inline uint32_t ceil_div(uint32_t a, uint32_t b) {
-  return (b == 0u) ? 0u : ((a + b - 1u) / b);
+  return (b == 0u) ? 0u
+                   : static_cast<uint32_t>((static_cast<uint64_t>(a) + static_cast<uint64_t>(b) - 1ULL) /
+                                           static_cast<uint64_t>(b));
 }
 
 inline uint32_t align_up(uint32_t value, uint32_t alignment) {
@@ -232,11 +234,12 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
   if (total_bytes == 0u || ceil_div(bits, 8u) > total_bytes) return out;
 
   static constexpr uint32_t kMaxSpans = 64u;
-  if (desc.member_count + desc.padding_count > kMaxSpans) return out;
+  if (desc.member_count > kMaxSpans || desc.padding_count > kMaxSpans - desc.member_count) return out;
+  if (desc.padding_count > 0u && !desc.padding) return out;
   SpanPair spans[kMaxSpans];
   uint32_t span_count = 0u;
 
-  uint32_t member_bits_total = 0u;
+  uint64_t member_bits_total = 0ULL;
   uint32_t prev_offset = 0u;
   uint32_t max_align = 1u;
   bool all_have_align = true;
@@ -266,14 +269,17 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
       first_bits = m.bits;
       first_bytes = m_bytes;
     } else {
-      if (m.bits != first_bits || m_bytes != first_bytes || m_off != i * first_bytes) {
+      if (m.bits != first_bits || m_bytes != first_bytes ||
+          static_cast<uint64_t>(m_off) != static_cast<uint64_t>(i) * static_cast<uint64_t>(first_bytes)) {
         homogeneous = false;
       }
     }
-    if (m_off != i * first_bytes) homogeneous = false;
+    if (static_cast<uint64_t>(m_off) != static_cast<uint64_t>(i) * static_cast<uint64_t>(first_bytes)) {
+      homogeneous = false;
+    }
     spans[span_count++] = SpanPair{m_off, m_end};
     prev_offset = m_off;
-    member_bits_total += m.bits;
+    member_bits_total += static_cast<uint64_t>(m.bits);
   }
 
   for (uint32_t i = 0u; i < desc.padding_count; ++i) {
@@ -301,7 +307,7 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
     cursor = spans[i].end;
   }
   if (cursor != total_bytes) return out;
-  if (member_bits_total > bits) return out;
+  if (member_bits_total > static_cast<uint64_t>(bits)) return out;
 
   out.valid = true;
   out.bits = bits;
@@ -312,7 +318,8 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
   out.max_member_alignment = max_align;
   out.all_members_have_alignment = all_have_align;
   out.members_homogeneous = homogeneous && (desc.padding_count == 0u) &&
-                            (total_bytes == desc.member_count * first_bytes);
+                            (static_cast<uint64_t>(total_bytes) ==
+                             static_cast<uint64_t>(desc.member_count) * static_cast<uint64_t>(first_bytes));
   return out;
 }
 
@@ -332,7 +339,12 @@ bool flatten_recursive(
                                 ? m.element_stride
                                 : (m.bytes > 0u ? m.bytes : ceil_div(m.bits, 8u));
     for (uint32_t r = 0u; r < repeat; ++r) {
-      const uint32_t elem_off = base_offset + m.byte_offset + r * stride;
+      if (stride > 0u && r > UINT32_MAX / stride) return false;
+      const uint32_t step = r * stride;
+      if (m.byte_offset > UINT32_MAX - base_offset) return false;
+      const uint32_t base_plus = base_offset + m.byte_offset;
+      if (step > UINT32_MAX - base_plus) return false;
+      const uint32_t elem_off = base_plus + step;
       if (m.sub_members != nullptr && m.sub_member_count > 0u) {
         if (!flatten_recursive(
                 m.sub_members, m.sub_member_count, elem_off, depth + 1u,
@@ -499,7 +511,7 @@ void fill_conservative_args(Arm64AbiVariant variant, ClassifiedCallArgs& out) {
 
 void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& out) {
   init_default_call_args(out);
-  if (!proto.has_args) {
+  if (!proto.has_args || (proto.arg_count > 0u && !proto.args)) {
     fill_conservative_args(Arm64AbiVariant::AAPCS64, out);
     return;
   }
@@ -574,7 +586,7 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
       } else if (param.bytes > 0u && param.bytes != ceil_div(scalar_bits, 8u)) {
         scalar_proven = false;
       } else {
-        scalar_bytes = pointer ? 8u : param.bytes;
+        scalar_bytes = pointer ? 8u : (param.bytes > 0u ? param.bytes : ceil_div(scalar_bits, 8u));
       }
     }
 
@@ -1031,7 +1043,7 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
 
 void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& out) {
   init_default_call_args(out);
-  if (!proto.has_args) {
+  if (!proto.has_args || (proto.arg_count > 0u && !proto.args)) {
     fill_conservative_args(Arm64AbiVariant::DARWIN_ARM64, out);
     return;
   }
@@ -1357,7 +1369,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
         push_arg(out, a, false);
         continue;
       }
-      if (gp + regs_needed <= 8u && !force_stack) {
+      if (regs_needed <= 4u && gp + regs_needed <= 8u && !force_stack) {
         ClassifiedArg a{};
         a.index = static_cast<int32_t>(index);
         a.location = ArgLocation::REGISTER;
@@ -1496,7 +1508,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
 
 void classify_darwin_swift_arguments(const CallPrototype& proto, ClassifiedCallArgs& out) {
   init_default_call_args(out);
-  if (!proto.has_args) {
+  if (!proto.has_args || (proto.arg_count > 0u && !proto.args)) {
     fill_conservative_args(Arm64AbiVariant::DARWIN_SWIFT_ARM64, out);
     return;
   }
@@ -1529,6 +1541,15 @@ void classify_darwin_swift_arguments(const CallPrototype& proto, ClassifiedCallA
       }
     }
     if (role != SwiftParamRole::NONE) {
+      if (role != SwiftParamRole::SWIFT_SELF &&
+          role != SwiftParamRole::SWIFT_ERROR &&
+          role != SwiftParamRole::SWIFT_ASYNC) {
+        fill_conservative_args(Arm64AbiVariant::DARWIN_SWIFT_ARM64, out);
+        out.swift_self = false;
+        out.swift_throws = false;
+        out.swift_async = false;
+        return;
+      }
       if (proto.fixed_param_count >= 0 && static_cast<int32_t>(i) < proto.fixed_param_count) {
         ++extracted_before_fixed;
       }
@@ -1746,8 +1767,9 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
     const uint32_t elem_bytes = layout.valid ? layout.first_member_bytes : ceil_div(elem_bits, 8u);
     const bool ok = members >= 1u && members <= 4u && elem_bits > 0u &&
                     return_bits == members * elem_bits &&
-                    (!layout.valid || (layout.members_homogeneous &&
-                                       !(ret.is_hfa == TriBool::TRUE_VAL && ret.is_hva == TriBool::TRUE_VAL)));
+                    !(is_hfa && is_hva) &&
+                    ret.is_hfa != TriBool::INVALID && ret.is_hva != TriBool::INVALID &&
+                    (!layout.valid || layout.members_homogeneous);
     if (!ok) {
       out.is_void = false;
       out.bits = return_bits;

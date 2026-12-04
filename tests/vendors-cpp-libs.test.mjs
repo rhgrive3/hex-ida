@@ -328,3 +328,22 @@ test('learnVendors suppresses auto-promotion of unregistered 2-char prefixes dur
   const registered = learnVendors(['ISBannerAdapter', 'ISBaseAdUnit', 'ISConfig']);
   assert.equal(registered.prefixes.get('IS')?.vendor, 'IronSource');
 });
+
+test('#9926/#9927/#9934: Google Mobile Ads textRe, PubMatic, and FiveAd match case-insensitive brand names while keeping GAD/POB/FAD uppercase-only', () => {
+  // Google Mobile Ads (textRe)
+  assert.equal(vendorInText('AdMob SDK initialized')?.vendor, 'Google Mobile Ads');
+  assert.equal(vendorInText('GoogleMobileAds version 11')?.vendor, 'Google Mobile Ads');
+  assert.equal(vendorInText('GADMobileAds sharedInstance')?.vendor, 'Google Mobile Ads');
+  assert.equal(vendorInText('gadRequest helper'), null, 'lowercase gadRequest in text must not false-positive');
+
+  // PubMatic
+  assert.equal(vendorOf('PubMaticAdapter')?.vendor, 'PubMatic');
+  assert.equal(vendorOf('OpenWrapSDK')?.vendor, 'PubMatic');
+  assert.equal(vendorOf('POBBannerView')?.vendor, 'PubMatic');
+  assert.equal(vendorOf('pobBannerHelper'), null, 'lowercase pobBanner must not false-positive');
+
+  // FiveAd
+  assert.equal(vendorOf('FiveAdCustomLayout')?.vendor, 'FiveAd');
+  assert.equal(vendorOf('FADInterstitial')?.vendor, 'FiveAd');
+  assert.equal(vendorOf('fadVideoPlayer'), null, 'lowercase fadVideo must not false-positive');
+});

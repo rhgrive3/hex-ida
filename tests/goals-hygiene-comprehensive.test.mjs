@@ -287,3 +287,15 @@ test('numericSymbolRole blocks non-value owner exact-core boost and allows gacha
   assert.equal(numericSymbolRole(gacha, '-[GachaManager drawGacha]'), 'value');
   assert.equal(numericSymbolRole(gacha, '-[MyView drawRect:]'), 'neutral');
 });
+
+test('#9927: 5-char token boundary in findExtraTermMatches accepts -es plurals while rejecting non-boundary suffixes', () => {
+  const bonusGoal = parseGoal('bonus');
+  assert.ok(matchText(bonusGoal, 'bonuses'), '5-char word + -es plural must match');
+  assert.ok(matchText(bonusGoal, 'bonuses_total'), '5-char word + -es before underscore boundary must match');
+  assert.ok(matchText(bonusGoal, 'bonusesCount'), '5-char word + -es before CamelCase boundary must match');
+  assert.equal(matchText(bonusGoal, 'bonusesx'), null, 'non-boundary suffix after -es must not match');
+
+  const matchGoal = parseGoal('match');
+  assert.ok(matchText(matchGoal, 'matches'), '5-char ch-stem + -es plural must match');
+  assert.equal(matchText(matchGoal, 'matchesup'), null, 'non-boundary suffix after matches must not match');
+});

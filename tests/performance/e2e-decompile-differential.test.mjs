@@ -415,10 +415,12 @@ test('E2E WASM-first: 13 real multi-arch binaries decompile to valid C pseudocod
 
           const semAuto = withEngineEnv('auto', () => analyzeSemanticFunction(semInput, { _engine: 'auto' }));
           assert.ok(semAuto && typeof semAuto === 'object', `${spec.id}:${fn.name}: x86_64 semantic decompile must return result object`);
-          const semCode = semAuto?.pseudocode ?? semAuto?.text ?? '';
-          if (semCode.trim().length > 0) {
-            assertValidCPseudocode(semCode, `${spec.id}:${fn.name}:x86_64`);
-          }
+          // The semantic route returns its text in decompiler.pseudocode (the old top-level
+          // fields do not exist, so this check never ran).
+          const semCode = semAuto?.decompiler?.pseudocode;
+          assert.equal(typeof semCode, 'string', `${spec.id}:${fn.name}: x86_64 semantic pseudocode must be a string`);
+          assert.ok(semCode.trim().length > 0, `${spec.id}:${fn.name}: x86_64 semantic pseudocode must not be empty`);
+          assertValidCPseudocode(semCode, `${spec.id}:${fn.name}:x86_64`);
         }
       }
     }

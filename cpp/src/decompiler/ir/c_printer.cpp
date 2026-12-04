@@ -17,6 +17,7 @@ static inline uint8_t expr_precedence(const CExpr* e) {
     case CEXPR_CALL:
     case CEXPR_INDEX:
     case CEXPR_FIELD:
+    case CEXPR_BIT_CAST:
       return 15u;
     case CEXPR_UNARY: {
       const CUnaryOp op = static_cast<CUnaryOp>(e->op);
@@ -171,6 +172,34 @@ class CPrinter {
 
   void print_function(const CFuncAst& func) {
     if (opts_.emit_function_header) {
+      if (func.arm64_fp_to_int_helper) {
+        // Value semantics only: FPSR/FPCR exception side effects are not
+        // represented by this C backend. Never execute an out-of-range cast.
+        emit_c(
+            "#ifndef HEX_A64_FP_TO_INT_VALUE\n"
+            "#define HEX_A64_FP_TO_INT_VALUE\n"
+            "static inline uint64_t __hex_a64_fp_to_int(double x, unsigned bits, unsigned sign, unsigned mode)\n"
+            "{\n"
+            "    if (x != x) return 0;\n"
+            "    unsigned negative = x < 0;\n"
+            "    if (negative && !sign) return 0;\n"
+            "    double mag = negative ? -x : x;\n"
+            "    uint64_t high = (uint64_t)1 << (bits - 1);\n"
+            "    uint64_t limit = sign ? high - !negative : high | (high - 1);\n"
+            "    uint64_t value = limit;\n"
+            "    if (mag < 0x1p64) {\n"
+            "        value = (uint64_t)mag;\n"
+            "        if (value < limit) {\n"
+            "            double fraction = mag - (double)value;\n"
+            "            if ((mode == 1 && (fraction > 0.5 || (fraction == 0.5 && (value & 1)))) ||\n"
+            "                (mode == 4 && fraction >= 0.5) ||\n"
+            "                (fraction > 0 && ((mode == 2 && !negative) || (mode == 3 && negative)))) ++value;\n"
+            "        } else value = limit;\n"
+            "    }\n"
+            "    return negative ? (uint64_t)0 - value : value;\n"
+            "}\n"
+            "#endif\n");
+      }
       record_line(func.entry_addr, func.entry_block);
       emit_type(func.ret_type);
       emit_ch(' ');
@@ -488,9 +517,22 @@ class CPrinter {
         emit_sv(t.custom_name.empty() ? hex::StringView("int64_t") : t.custom_name);
         break;
       case CTYPE_PTR:
-        emit_c("void*");
+        emit_c("void");
+        if (t.ptr_depth == 0u) emit_ch('*');
         break;
       case CTYPE_ARRAY:
+        if (!t.custom_name.empty()) {
+          emit_sv(t.custom_name);
+        } else {
+          switch (t.width_bits) {
+            case 8u: emit_c("uint8_t"); break;
+            case 16u: emit_c("uint16_t"); break;
+            case 32u: emit_c("uint32_t"); break;
+            case 64u: emit_c("uint64_t"); break;
+            default: emit_c("int64_t"); break;
+          }
+        }
+        break;
       case CTYPE_UNKNOWN:
       default:
         emit_c("int64_t");
@@ -520,7 +562,7 @@ class CPrinter {
     emit_ch(';');
     if (!d.comment.empty()) {
       emit_c(" // ");
-      emit_sv(d.comment);
+      emit_comment_inline(d.comment);
     }
     emit_ch('\n');
   }
@@ -529,6 +571,7 @@ class CPrinter {
   const CExpr* unwrap_cast(const CExpr* e, uint32_t depth) const {
     if (!opts_.elide_redundant_casts || !e) return e;
     while (e && e->kind == CEXPR_CAST && e->lhs && depth < kMaxPrintDepth) {
+      if ((e->flags & kCExprFlagKeepCast) != 0u) break;
       if (e->type.is_known() && e->lhs->type.is_known() && e->type.equals(e->lhs->type)) {
         e = e->lhs;
         ++depth;
@@ -607,6 +650,13 @@ class CPrinter {
             emit_c("\\x");
             emit_ch(kHex[(uch >> 4u) & 0xFu]);
             emit_ch(kHex[uch & 0xFu]);
+            if (i + 1u < e->text.size()) {
+              const char nxt = e->text[i + 1u];
+              if ((nxt >= '0' && nxt <= '9') || (nxt >= 'a' && nxt <= 'f') ||
+                  (nxt >= 'A' && nxt <= 'F')) {
+                emit_c("\"\"");
+              }
+            }
           } else {
             emit_ch(ch);
           }
@@ -677,6 +727,18 @@ class CPrinter {
         break;
       }
 
+      case CEXPR_BIT_CAST: {
+        // C union representation conversion evaluates the source exactly once.
+        emit_c("((union { ");
+        emit_type(e->lhs->type);
+        emit_c(" from; ");
+        emit_type(e->type);
+        emit_c(" to; }){ .from = ");
+        emit_expr(e->lhs, depth + 1u);
+        emit_c(" }).to");
+        break;
+      }
+
       case CEXPR_CAST: {
         const CExpr* inner = unwrap_cast(e->lhs, depth + 1u);
         const uint8_t iprec = expr_precedence(inner);
@@ -690,7 +752,12 @@ class CPrinter {
 
       case CEXPR_BINARY: {
         const uint8_t pprec = expr_precedence(e);
-        const CExpr* l = unwrap_cast(e->lhs, depth + 1u);
+        // Keep a shift operand's cast only when it is not redundant: it fixes
+        // the logical-shift width/signedness. An identity cast is elided.
+        const bool keep_shr_cast =
+            (static_cast<CBinaryOp>(e->op) == CBIN_SHR && e->lhs && e->lhs->kind == CEXPR_CAST &&
+             unwrap_cast(e->lhs, depth + 1u) == e->lhs);
+        const CExpr* l = keep_shr_cast ? e->lhs : unwrap_cast(e->lhs, depth + 1u);
         const CExpr* r = unwrap_cast(e->rhs, depth + 1u);
         const uint8_t lprec = expr_precedence(l);
         const uint8_t rprec = expr_precedence(r);
@@ -699,7 +766,19 @@ class CPrinter {
         bool rp = opts_.minimal_parens
                       ? (rprec < pprec || (rprec == pprec && !is_associative_same_binary_op(e, r)))
                       : (rprec < 15u);
-        emit_child_expr(l, lp, depth);
+        if (keep_shr_cast) {
+          const CExpr* inner = unwrap_cast(l->lhs, depth + 2u);
+          const uint8_t iprec = expr_precedence(inner);
+          const bool need_p = opts_.minimal_parens ? (iprec < 14u) : (iprec < 15u);
+          if (lp) emit_ch('(');
+          emit_ch('(');
+          emit_type(l->type);
+          emit_ch(')');
+          emit_child_expr(inner, need_p, depth + 1u);
+          if (lp) emit_ch(')');
+        } else {
+          emit_child_expr(l, lp, depth);
+        }
         emit_c(binary_op_str(static_cast<CBinaryOp>(e->op)));
         emit_child_expr(r, rp, depth);
         break;
@@ -782,10 +861,18 @@ class CPrinter {
     }
   }
 
+  void emit_comment_inline(hex::StringView sv) {
+    for (size_t i = 0u; i < sv.size(); ++i) {
+      const char ch = sv[i];
+      if (ch == '\n' || ch == '\r') emit_ch(' ');
+      else emit_ch(ch);
+    }
+  }
+
   void emit_trailing_comment(const CStmt* s) {
     if (s && !s->comment.empty()) {
       emit_c(" // ");
-      emit_sv(s->comment);
+      emit_comment_inline(s->comment);
     }
   }
 
@@ -905,22 +992,24 @@ class CPrinter {
         emit_c("switch (");
         emit_expr(s->cond, depth + 1u);
         emit_c(") {\n");
-        for (uint32_t i = 0u; i < s->case_count; ++i) {
-          const CSwitchCase& sc = s->cases[i];
-          if (sc.is_default) {
-            record_line(sc.source_addr, sc.source_block);
-            emit_indent(indent + 1u);
-            emit_c("default:\n");
-          } else {
-            for (uint32_t v = 0u; v < sc.value_count; ++v) {
+        if (s->cases) {
+          for (uint32_t i = 0u; i < s->case_count; ++i) {
+            const CSwitchCase& sc = s->cases[i];
+            if (sc.is_default) {
               record_line(sc.source_addr, sc.source_block);
               emit_indent(indent + 1u);
-              emit_c("case ");
-              emit_i64_dec(sc.values[v]);
-              emit_c(":\n");
+              emit_c("default:\n");
+            } else if (sc.values) {
+              for (uint32_t v = 0u; v < sc.value_count; ++v) {
+                record_line(sc.source_addr, sc.source_block);
+                emit_indent(indent + 1u);
+                emit_c("case ");
+                emit_i64_dec(sc.values[v]);
+                emit_c(":\n");
+              }
             }
+            emit_block_body(sc.body, indent + 2u, depth);
           }
-          emit_block_body(sc.body, indent + 2u, depth);
         }
         emit_indent(indent);
         emit_c("}\n");
@@ -1002,7 +1091,17 @@ class CPrinter {
         record_line(s->source_addr, s->source_block);
         emit_indent(indent);
         emit_c("// ");
-        emit_sv(s->text);
+        for (size_t i = 0u; i < s->text.size(); ++i) {
+          const char ch = s->text[i];
+          if (ch == '\r') continue;
+          if (ch == '\n') {
+            emit_ch('\n');
+            emit_indent(indent);
+            emit_c("// ");
+          } else {
+            emit_ch(ch);
+          }
+        }
         emit_ch('\n');
         break;
     }

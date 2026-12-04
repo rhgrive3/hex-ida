@@ -1,0 +1,18 @@
+{
+  "owner": "x86-64-isa-oracle",
+  "tests": [
+    {
+      "path": "cpp/tests/test_x86_64_isa_exec_oracle_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/x86-64-rip-global-extern.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    }
+  ]
+}

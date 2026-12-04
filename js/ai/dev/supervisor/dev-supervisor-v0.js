@@ -16,6 +16,7 @@ const RUN_SCOPED_ADMIN_TOOLS = new Set([
 ]);
 
 export class DevSupervisorV0 {
+  // clock-ok: event timestamp / unique ID suffix
   constructor({ availableTools = [], workerTools = null, adminTools = null, workerClient = null, adminAuthProvider = null, idFactory = defaultIdFactory, now = () => new Date().toISOString() } = {}) {
     const client = workerClient || globalThis.__HEX_DEV_WORKER_CLIENT__ || null;
     this.workerTools = workerTools || createDevWorkerToolSurface(client);
@@ -164,5 +165,6 @@ function defaultIdFactory(kind) {
   const prefix = String(kind || 'id').replace(/[^a-z0-9-]/gi, '-').toLowerCase();
   if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') return `${prefix}-${globalThis.crypto.randomUUID()}`;
   fallbackSequence += 1;
+  // clock-ok: event timestamp / unique ID suffix
   return `${prefix}-${Date.now().toString(36)}-${fallbackSequence.toString(36)}`;
 }

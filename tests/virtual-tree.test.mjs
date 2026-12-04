@@ -391,4 +391,23 @@ describe('virtual-tree (Track T3)', () => {
     // Unambiguous Security role classified cleanly
     assert.equal(tree.functionToFolderId.get(fSecurity), 'Roles/Security');
   });
+
+  it('falls back to unifiedMetadata methodName when symbols.nameAt throws and survives throwing functions.functionList()', () => {
+    const fnVa = 0x5000n;
+    const tree = buildVirtualFolderTree({
+      unifiedMetadata: {
+        methodsByFn: new Map([[fnVa, { className: 'Game::Wallet', methodName: 'addCoins', language: 'cpp' }]]),
+      },
+      functions: {
+        functionList() { throw new Error('functionList failed'); },
+      },
+      symbols: {
+        funcs: new BigUint64Array([fnVa]),
+        nameAt() { throw new Error('nameAt failed'); },
+      },
+    });
+    assert.equal(tree.functionToFolderId.get(fnVa), 'Game/Wallet');
+    const found = tree.search('addCoins');
+    assert.ok(found.matches.some((m) => m.kind === 'function' && m.addr === fnVa && m.label === 'Game::Wallet::addCoins'));
+  });
 });

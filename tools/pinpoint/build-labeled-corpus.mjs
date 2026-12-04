@@ -342,8 +342,19 @@ function extractCxxNamedMembers(oracle, world) {
   }
 
   const unique = [];
+  const allCxxMembers = [];
   for (const fieldName of [...memberCandidates.keys()].sort(cmpStr)) {
     const byClass = memberCandidates.get(fieldName);
+    for (const entry of byClass.values()) {
+      allCxxMembers.push({
+        className: entry.className,
+        name: entry.fieldName,
+        offset: null,
+        size: null,
+        rawType: entry.rawType || null,
+        source: 'cxx',
+      });
+    }
     if (byClass.size !== 1) continue;
     const entry = [...byClass.values()][0];
     unique.push({
@@ -355,6 +366,7 @@ function extractCxxNamedMembers(oracle, world) {
   return {
     totalCxxSymbols: sortedRaw.length,
     uniqueMembers: unique,
+    cxxMembers: allCxxMembers,
   };
 }
 
@@ -406,6 +418,7 @@ async function extractSwiftStoredProperties(world) {
     });
   }
   return {
+    swiftModel,
     totalTypes: types.length,
     totalStoredProperties: allFields.length,
     uniqueStoredProperties: unique,
@@ -732,6 +745,9 @@ function serializeCandidate(cand, rank, isTruth) {
     className: cand.className || null,
     fieldName: cand.field?.name || cand.fieldName || null,
     offset: cand.offset ?? null,
+    physicalOffsetKnown: cand.physicalOffsetKnown !== undefined
+      ? Boolean(cand.physicalOffsetKnown)
+      : (cand.offset != null),
     size: cand.size ?? null,
     typeClass: classifyTypeClass(typeObj, rawType),
     source: cand.source || 'objc',
@@ -1065,6 +1081,8 @@ async function buildSingleTarget(target, options) {
       const res = await pinpointField({
         goal,
         fields: world.fields,
+        swiftModel: swiftData.swiftModel,
+        cxxMembers: cxxMembers.cxxMembers,
         program: world.program,
         symbols: world.symbols,
         strings: world.strings,

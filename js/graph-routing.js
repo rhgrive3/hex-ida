@@ -46,13 +46,20 @@ export function layoutNodes(nodes, edges, byId) {
     }
   }
   for (const n of nodes) if (!rank.has(n.id)) rank.set(n.id, 0);
+  if (nodes.length) {
+    let minRank = Infinity;
+    for (const r of rank.values()) if (r < minRank) minRank = r;
+    if (Number.isFinite(minRank) && minRank > 0) {
+      for (const [id, r] of rank) rank.set(id, r - minRank);
+    }
+  }
 
   const size = new Map();
   for (const n of nodes) {
     const lines = (n.lines || []).slice(0, MAX_LINES + 1);
     const longest = Math.max(
-      n.title ? n.title.length : 0,
-      ...lines.map((l) => Math.min(l.length, MAX_CHARS)), 8);
+      n.title ? String(n.title).length : 0,
+      ...lines.map((l) => Math.min(String(l ?? '').length, MAX_CHARS)), 8);
     size.set(n.id, {
       w: Math.round(longest * CHAR_W + PAD_X * 2),
       h: PAD_Y * 2 + (n.title ? LINE_H : 0) + Math.max(1, lines.length) * LINE_H + 4,
@@ -261,15 +268,18 @@ function assignEndpointTracks(items, sourcePort, targetPort, layout) {
     corridors.get(key).push({ item, endpoint, baseX });
   };
 
-  for (const item of items) {
-    add('gap:' + item.a.rank, item, 'source', sourcePort.get(item).x);
-    const targetKey = item.b.rank > 0 ? 'gap:' + (item.b.rank - 1) : 'top';
-    add(targetKey, item, 'target', targetPort.get(item).x);
-  }
-
   const nextRankMap = new Map();
+  const prevRankMap = new Map();
   for (let i = 0; i < layout.ranksSorted.length - 1; i++) {
     nextRankMap.set(layout.ranksSorted[i], layout.ranksSorted[i + 1]);
+    prevRankMap.set(layout.ranksSorted[i + 1], layout.ranksSorted[i]);
+  }
+
+  for (const item of items) {
+    add('gap:' + item.a.rank, item, 'source', sourcePort.get(item).x);
+    const prevRank = prevRankMap.get(item.b.rank);
+    const targetKey = prevRank != null ? 'gap:' + prevRank : 'top';
+    add(targetKey, item, 'target', targetPort.get(item).x);
   }
 
   for (const [key, records] of corridors) {
