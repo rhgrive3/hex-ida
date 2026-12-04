@@ -302,7 +302,7 @@ export function createSearchPager(queries, snapshot, query) {
   let offset = 0;
   let done = false;
   let completeness = 'complete';
-  let queue = Promise.resolve();
+  let inflight = null;
   const runNext = async (options = {}) => {
     if (done) return { value:[], completeness, done:true };
     const currentOffset = offset;
@@ -331,8 +331,10 @@ export function createSearchPager(queries, snapshot, query) {
     get hasMore() { return !done; },
     get completeness() { return completeness; },
     next(options = {}) {
-      const task = queue.then(() => runNext(options));
-      queue = task.catch(() => {});
+      const prev = inflight;
+      const task = prev ? prev.then(() => runNext(options), () => runNext(options)) : runNext(options);
+      const settled = task.then(() => { if (inflight === settled) inflight = null; }, () => { if (inflight === settled) inflight = null; });
+      inflight = settled;
       return task;
     },
   };
