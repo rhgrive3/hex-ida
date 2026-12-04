@@ -16,17 +16,13 @@ function positiveLimit(value, fallback) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
-function nonNegativeLimit(value, fallback) {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
-}
-
 export function createDynamicSymbolBudget({ limits = {}, onLimit = null, signal = null } = {}) {
   const resolved = {
     maxSymbolRecords: positiveLimit(limits.maxSymbolRecords, DEFAULT_DYNAMIC_SYMBOL_LIMITS.maxSymbolRecords),
     maxOutputObjects: positiveLimit(limits.maxOutputObjects, DEFAULT_DYNAMIC_SYMBOL_LIMITS.maxOutputObjects),
     maxInputBytes: positiveLimit(limits.maxInputBytes, DEFAULT_DYNAMIC_SYMBOL_LIMITS.maxInputBytes),
     maxOperations: positiveLimit(limits.maxOperations, DEFAULT_DYNAMIC_SYMBOL_LIMITS.maxOperations),
-    maxWallMs: limits.maxWallMs === undefined ? Infinity : nonNegativeLimit(limits.maxWallMs, DEFAULT_DYNAMIC_SYMBOL_LIMITS.maxWallMs),
+    maxWallMs: limits.maxWallMs === undefined ? Infinity : positiveLimit(limits.maxWallMs, DEFAULT_DYNAMIC_SYMBOL_LIMITS.maxWallMs),
     maxEstimatedBytes: positiveLimit(limits.maxEstimatedBytes, DEFAULT_DYNAMIC_SYMBOL_LIMITS.maxEstimatedBytes),
     maxStringBytes: positiveLimit(limits.maxStringBytes, DEFAULT_DYNAMIC_SYMBOL_LIMITS.maxStringBytes),
   };

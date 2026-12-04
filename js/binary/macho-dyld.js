@@ -1699,7 +1699,16 @@ export function parseExportTrie(r,dc,image,sharedBudget=null){
     status.complete = false;
     if (field) status[field] = true;
     const warning = `exports trie: ${message}`;
-    if (!budget.warn(warning) && budget.stopped) status.budgetExceeded = true;
+    if (!budget.warn(warning)) {
+      if (budget.stopped) {
+        status.budgetExceeded = true;
+        const maxWarnings = budget.limits?.warnings ?? 2048;
+        if (image.warnings && image.warnings.length < maxWarnings && budget.used.warnings < maxWarnings) {
+          image.warnings.push(warning);
+          budget.used.warnings++;
+        }
+      }
+    }
   };
   // #8802: Mach-O canonical export VAs must stay inside the target width domain.
   const maxExportAddress = image.bits === 32 ? 0xffffffffn : 0xffffffffffffffffn;
