@@ -689,11 +689,11 @@ export function elfExactFunctionStartRejection(image, address, options = {}) {
 function elfExecutableFunctionExtent(image, address, bytes, sectionIndex) {
   const canonical = executableELFRange(image, address, bytes, sectionIndex);
   if (canonical) return canonical;
-  if (Array.isArray(image?.segments) && image.segments.length > 0) return null;
   const start = typeof address === 'bigint' ? address : strictELFInteger(address, 'address');
   const extent = typeof bytes === 'bigint' ? bytes : strictELFInteger(bytes ?? 0n, 'bytes');
   if (extent < 0n) return null;
   const cache = ensureExecMappingCache(getELFMappingCache(image));
+  if (cache.execSegments.length > 0) return null;
   if (Number.isInteger(sectionIndex)) {
     const entry = cache.sectionByIndex.get(sectionIndex) ?? null;
     if (!entry) return null;
