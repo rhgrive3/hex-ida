@@ -135,12 +135,7 @@ test('hex-sig-index: prevents small-func AUTO_NAME promotion when entry.libId is
         arch: HEXSIG_ARCH_ARM64,
         symbolName: '_unassigned_med',
         libId: 0xffff,
-        pattern,
-        mask,
-        prologueLen: 32,
-        tailLen: 8,
-        crc16: 0x1234,
-        fingerprint: { l1Minhash: minhash, l2BbCount: 1 },
+        fingerprint: { l1Minhash: minhash, l2BbCount: 1, l3CryptoMask: 1 },
       },
     ],
     [{ libId: 0, name: 'libfoo' }],
@@ -148,9 +143,7 @@ test('hex-sig-index: prevents small-func AUTO_NAME promotion when entry.libId is
   const medHit = medIndex.match(
     {
       arch: HEXSIG_ARCH_ARM64,
-      pattern,
-      crc16: 0x9999, // crc mismatch -> patternMatched only (score 680 -> VENDOR_FOLD_ONLY)
-      fingerprint: { l1Minhash: minhash, l2BbCount: 1 },
+      fingerprint: { l1Minhash: minhash, l2BbCount: 1, l3CryptoMask: 1 },
     },
     { neighborAnchorLibIds: [0xffff, 0xffff, 0xffff] },
   );
@@ -187,6 +180,7 @@ test('hex-sig-index: matchWasm maps all statuses (0,1,2,3,unknown) and survives 
         pattern: codeBytes.subarray(0, 32),
         mask: new Uint8Array(32).fill(0xff),
         prologueLen: 32,
+        tailLen: 8,
         patternHash64: fnv1a64(codeBytes.subarray(0, 32)),
       },
     ],

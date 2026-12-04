@@ -268,6 +268,19 @@ export async function analyzeFunction(backend, region, startRow, endRow, symbols
     if (p && typeof p.catch === 'function') p.catch(() => {});
     return p;
   };
+  const cancelPrefetched = () => {
+    for (const p of prefetched.values()) {
+      if (typeof p?.cancel === 'function') {
+        try {
+          p.cancel();
+        } catch (err) {
+          console.warn('[analyze] prefetch cancel failed:', err);
+        }
+      }
+    }
+    prefetched.clear();
+  };
+  try {
   for (let pIdx = first; pIdx <= Math.min(last, first + PREFETCH_WINDOW - 1); pIdx++) {
     prefetched.set(pIdx, startPrefetch(pIdx));
   }
@@ -275,7 +288,7 @@ export async function analyzeFunction(backend, region, startRow, endRow, symbols
     throwIfAborted(signal);
     const nextPrefetch = c + PREFETCH_WINDOW;
     if (nextPrefetch <= last) prefetched.set(nextPrefetch, startPrefetch(nextPrefetch));
-    const req = prefetched.get(c) ?? backend.fetchChunk(region.id, c, true, { signal });
+    const req = prefetched.get(c) ?? startPrefetch(c);
     prefetched.delete(c);
     const entry = await awaitAbortable(req, signal);
     throwIfAborted(signal);
@@ -431,6 +444,7 @@ export async function analyzeFunction(backend, region, startRow, endRow, symbols
       if (nextPage) pageOf.set(nextPage.reg, { value: nextPage.value, row: nextPage.row });
     }
   }
+  } finally { cancelPrefetched(); }
 
   throwIfAborted(signal);
   const spRowSet = new Set(spRows);

@@ -25,10 +25,21 @@ export const DEFAULT_MAX_CHUNKS_MOBILE = 16;
 export const DEFAULT_MAX_CHUNKS_DESKTOP = 64;
 
 function toBigIntVa(v) {
-  if (typeof v === 'bigint') return v;
-  if (typeof v === 'number') return BigInt(Math.trunc(v));
-  if (typeof v === 'string') return BigInt(v.trim());
-  throw new TypeError(`Invalid VA: ${v}`);
+  let out;
+  if (typeof v === 'bigint') {
+    out = v;
+  } else if (typeof v === 'number') {
+    if (!Number.isSafeInteger(v)) throw new RangeError(`Invalid VA: ${v}`);
+    out = BigInt(v);
+  } else if (typeof v === 'string') {
+    const trimmed = v.trim();
+    if (!trimmed) throw new TypeError(`Invalid VA: ${v}`);
+    out = BigInt(trimmed);
+  } else {
+    throw new TypeError(`Invalid VA: ${v}`);
+  }
+  if (out < 0n) throw new RangeError(`Negative VA not allowed: ${v}`);
+  return out;
 }
 
 function rangeKey(startVa, endVa) {
@@ -211,18 +222,9 @@ export class FuncChunkTable {
     for (let i = 1; i < sortedByVa.length; i++) {
       const prev = merged[merged.length - 1];
       const curr = sortedByVa[i];
-      if (prev.endVa === curr.startVa) {
+      if (prev.endVa === curr.startVa && !curr.isPrimary) {
         prev.endVa = curr.endVa;
         prev.chunkFlags = (prev.chunkFlags | curr.chunkFlags) >>> 0;
-        const currAny = /** @type {any} */ (curr);
-        const prevAny = /** @type {any} */ (prev);
-        if (currAny.isPrimary && !prevAny.isPrimary) {
-          prevAny.isPrimary = true;
-          prevAny.chunkKind = currAny.chunkKind ?? FUNC_CHUNK_KIND.PRIMARY;
-          prevAny.kind = 'primary';
-        } else {
-          prevAny.isPrimary = prevAny.isPrimary || currAny.isPrimary;
-        }
         mergedCount += 1;
       } else {
         merged.push(curr);
@@ -320,7 +322,16 @@ export class FuncChunkTable {
   }
 
   static importChunksWasm32(bytes, options = {}) {
-    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    let u8;
+    if (bytes instanceof Uint8Array) {
+      u8 = bytes;
+    } else if (ArrayBuffer.isView(bytes)) {
+      u8 = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    } else if (bytes instanceof ArrayBuffer) {
+      u8 = new Uint8Array(bytes);
+    } else {
+      throw new TypeError('Invalid HexFuncChunk 32B buffer');
+    }
     if (u8.byteLength % FUNC_CHUNK_BYTES !== 0) {
       throw new Error(`Invalid HexFuncChunk 32B buffer size: ${u8.byteLength}`);
     }

@@ -21,10 +21,18 @@ export const DELTA_PORT_CONFLICT_MARGIN = 30;
  * into lowercase `0x...` key via BigInt.
  */
 export function toVaKey(va) {
-  if (typeof va === 'bigint') return `0x${va.toString(16)}`;
-  if (typeof va === 'number' && Number.isFinite(va)) return `0x${BigInt(Math.trunc(va)).toString(16)}`;
+  if (va === null || va === undefined) return '';
+  if (typeof va === 'bigint') {
+    if (va < 0n) throw new RangeError(`Negative VA not allowed: ${va}`);
+    return `0x${va.toString(16)}`;
+  }
+  if (typeof va === 'number' && Number.isFinite(va)) {
+    if (va < 0) throw new RangeError(`Negative VA not allowed: ${va}`);
+    return `0x${BigInt(Math.trunc(va)).toString(16)}`;
+  }
   if (typeof va === 'string') {
     const trimmed = va.trim();
+    if (trimmed.startsWith('-')) throw new RangeError(`Negative VA not allowed: ${trimmed}`);
     if (/^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(trimmed)) {
       return `0x${BigInt(trimmed).toString(16)}`;
     }
@@ -105,7 +113,7 @@ function buildSparseNewIndex(newFuncs) {
       arr = [];
       map.set(key, arr);
     }
-    if (arr.length < 64) arr.push(idx);
+    if (arr.length < 256) arr.push(idx);
   };
 
   for (let j = 0; j < newFuncs.length; j++) {
@@ -266,13 +274,17 @@ export function matchFunctionsCrossVersion(oldFuncs = [], newFuncs = [], opts = 
     const oldFn = oldFuncs[oi];
     const newFn = newFuncs[nj];
 
+    const oldCallers = [...new Set((oldFn.callers || []).map((v) => toVaKey(v)))];
+    const oldCallees = [...new Set((oldFn.callees || []).map((v) => toVaKey(v)))];
+    const newCallers = [...new Set((newFn.callers || []).map((v) => toVaKey(v)))];
+    const newCallees = [...new Set((newFn.callees || []).map((v) => toVaKey(v)))];
     const oldNeighbors = [
-      ...(oldFn.callers || []).map((v) => ({ va: toVaKey(v), dir: 'caller' })),
-      ...(oldFn.callees || []).map((v) => ({ va: toVaKey(v), dir: 'callee' })),
+      ...oldCallers.map((va) => ({ va, dir: 'caller' })),
+      ...oldCallees.map((va) => ({ va, dir: 'callee' })),
     ];
     const newNeighbors = [
-      ...(newFn.callers || []).map((v) => ({ va: toVaKey(v), dir: 'caller' })),
-      ...(newFn.callees || []).map((v) => ({ va: toVaKey(v), dir: 'callee' })),
+      ...newCallers.map((va) => ({ va, dir: 'caller' })),
+      ...newCallees.map((va) => ({ va, dir: 'callee' })),
     ];
 
     for (const on of oldNeighbors) {
@@ -400,7 +412,7 @@ export function portDeltaAnnotations(oldDelta = {}, oldFuncs = [], newFuncs = []
     comments: {},
     vars: {},
     types: {},
-    structs: Array.isArray(oldDelta.structs) ? structuredClone(oldDelta.structs) : [],
+    structs: Array.isArray(oldDelta?.structs) ? structuredClone(oldDelta.structs) : [],
     confidenceByVa: {},
     portedCount: 0,
     skippedCount: 0,
@@ -449,10 +461,10 @@ export function portDeltaAnnotations(oldDelta = {}, oldFuncs = [], newFuncs = []
     }
   }
 
-  portRecord(oldDelta.names, ported.names);
-  portRecord(oldDelta.comments, ported.comments);
-  portRecord(oldDelta.vars, ported.vars);
-  portRecord(oldDelta.types, ported.types);
+  portRecord(oldDelta?.names, ported.names);
+  portRecord(oldDelta?.comments, ported.comments);
+  portRecord(oldDelta?.vars, ported.vars);
+  portRecord(oldDelta?.types, ported.types);
 
   return {
     ported,

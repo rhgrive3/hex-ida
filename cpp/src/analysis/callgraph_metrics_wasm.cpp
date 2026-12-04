@@ -88,6 +88,13 @@ uint32_t hex_analyze_callgraph(
   }
 
   if ((reinterpret_cast<uintptr_t>(scratch_ptr) & 3u) != 0u) return 0u;
+  if ((num_edges > 0u &&
+       (((reinterpret_cast<uintptr_t>(edge_src) & 3u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(edge_dst) & 3u) != 0u))) ||
+      ((reinterpret_cast<uintptr_t>(out_scc) & 3u) != 0u) ||
+      ((reinterpret_cast<uintptr_t>(out_score) & 3u) != 0u)) {
+    return 0u;
+  }
   const uint32_t need = hex_callgraph_scratch_bytes(num_nodes, num_edges);
   if (need == 0u || scratch_bytes < need) return 0u;
 

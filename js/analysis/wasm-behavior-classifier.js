@@ -111,12 +111,12 @@ function getWasmExports(opts) {
 function getStandaloneHeapBase(ex) {
   const hb = ex.__heap_base;
   let base = 65536;
-  if (typeof hb === 'number' && Number.isFinite(hb) && hb > 0) {
+  if (typeof hb === 'number' && Number.isFinite(hb) && (hb >>> 0) > 0) {
     base = hb >>> 0;
-  } else if (hb && typeof hb.value === 'number' && Number.isFinite(hb.value) && hb.value > 0) {
+  } else if (hb && typeof hb.value === 'number' && Number.isFinite(hb.value) && (hb.value >>> 0) > 0) {
     base = hb.value >>> 0;
   }
-  return (base + 7) & ~7;
+  return ((base + 7) & ~7) >>> 0;
 }
 
 function ensureWasmMemory(memory, neededEnd) {
@@ -133,13 +133,13 @@ function runWasmClassifier(ex, u8, truncated) {
   try {
   if (hasScratch) {
     ex.hex_engine_scratch_reset();
-    inPtr = ex.hex_engine_scratch_alloc(len);
-    outPtr = ex.hex_engine_scratch_alloc(OUT_STRUCT_BYTES);
+    inPtr = ex.hex_engine_scratch_alloc(len) >>> 0;
+    outPtr = ex.hex_engine_scratch_alloc(OUT_STRUCT_BYTES) >>> 0;
     if (!inPtr || !outPtr) return null;
   } else {
     const base = getStandaloneHeapBase(ex);
     inPtr = base;
-    outPtr = (inPtr + len + 7) & ~7;
+    outPtr = ((inPtr + len + 7) & ~7) >>> 0;
     if (!ensureWasmMemory(ex.memory, outPtr + OUT_STRUCT_BYTES)) return null;
   }
 

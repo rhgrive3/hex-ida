@@ -5,6 +5,8 @@
 import {
   HEXSIG_PATTERN_LEN,
   HEXSIG_ARCH_ARM64,
+  HEXSIG_ENTRY_FLAGS,
+  fnv1a64,
   scoreHexSigPair,
 } from './hex-sig-extractor.js';
 import {
@@ -34,12 +36,15 @@ function countLayers(layerMask) {
   return ((layerMask & 1) ? 1 : 0) + ((layerMask & 2) ? 1 : 0) + ((layerMask & 4) ? 1 : 0);
 }
 
-function maskedPatternMatches(queryPattern, entryPattern, entryMask, length) {
+function maskedPatternMatches(queryPattern, entryPattern, entryMask, length, queryLen) {
   if (!queryPattern || !entryPattern || !entryMask || length <= 0) return false;
-  const n = Math.min(HEXSIG_PATTERN_LEN, length, queryPattern.length, entryPattern.length, entryMask.length);
-  if (n <= 0) return false;
+  const reqLen = Math.min(HEXSIG_PATTERN_LEN, length);
+  const availQueryLen = typeof queryLen === 'number' ? Math.min(queryLen, queryPattern.length) : queryPattern.length;
+  if (reqLen <= 0 || availQueryLen < reqLen || entryPattern.length < reqLen || entryMask.length < reqLen) {
+    return false;
+  }
   let activeBytes = 0;
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i < reqLen; i++) {
     const m = entryMask[i] & 0xff;
     if (m === 0) continue;
     activeBytes++;
@@ -57,6 +62,8 @@ export class HexSigIndex {
     this.byWlHash = new Map();
     this.byMinHash = new Map();
     this.byArch = new Map();
+    this.prologueLensByArch = new Map();
+    this.unindexedPatternByArch = new Map();
     this._wasmPackCache = null;
 
     for (const entry of entries) {
@@ -73,10 +80,45 @@ export class HexSigIndex {
     if (!this.byArch.has(archId)) this.byArch.set(archId, []);
     this.byArch.get(archId).push(idx);
 
+    let indexedByHash = false;
     if (typeof entry.patternHash64 === 'bigint' && entry.patternHash64 !== 0n) {
       const key = `${archId}:${entry.patternHash64}`;
       if (!this.byPatternHash.has(key)) this.byPatternHash.set(key, []);
       this.byPatternHash.get(key).push(idx);
+      indexedByHash = true;
+    }
+
+    if (entry.pattern && entry.mask) {
+      const plen = Math.min(
+        HEXSIG_PATTERN_LEN,
+        entry.prologueLen ?? entry.length ?? entry.pattern.length,
+        entry.pattern.length,
+        entry.mask.length,
+      );
+      if (plen > 0) {
+        let hasWildcard = ((entry.flags ?? 0) & (HEXSIG_ENTRY_FLAGS.HAS_WILDCARDS | HEXSIG_ENTRY_FLAGS.VERSION_MASKED)) !== 0;
+        if (!hasWildcard) {
+          for (let b = 0; b < plen; b++) {
+            if ((entry.mask[b] & 0xff) !== 0xff) {
+              hasWildcard = true;
+              break;
+            }
+          }
+        }
+        if (hasWildcard) {
+          if (!this.unindexedPatternByArch.has(archId)) this.unindexedPatternByArch.set(archId, []);
+          this.unindexedPatternByArch.get(archId).push(idx);
+        } else {
+          if (!this.prologueLensByArch.has(archId)) this.prologueLensByArch.set(archId, new Set());
+          this.prologueLensByArch.get(archId).add(plen);
+          const derivedHash = fnv1a64(entry.pattern.subarray(0, plen));
+          if (!indexedByHash || derivedHash !== entry.patternHash64) {
+            const key = `${archId}:${derivedHash}`;
+            if (!this.byPatternHash.has(key)) this.byPatternHash.set(key, []);
+            this.byPatternHash.get(key).push(idx);
+          }
+        }
+      }
     }
 
     const fp = entry.fingerprint || {};
@@ -157,11 +199,20 @@ export class HexSigIndex {
       recordWasmCall('hexsig');
       const res = decodeMatchResult32(new Uint8Array(ex.memory.buffer, outPtr, HSIG1_MATCH_RESULT_SIZE));
       const hasCandidate = res.status !== 0 && res.entryIndex < this.entries.length;
+      const candEntry = hasCandidate ? this.entries[res.entryIndex] : null;
+      const wasmMargin = Math.max(0, res.confidence - res.runnerUpConf);
       let verdict = HEXSIG_VERDICT.REJECT;
       if (hasCandidate) {
         switch (res.status) {
           case 1:
-            verdict = HEXSIG_VERDICT.VENDOR_FOLD_ONLY;
+            verdict = (
+              candEntry
+              && !(candEntry.tailLen > 0)
+              && res.confidence >= HEXSIG_THRESHOLDS.AUTO_NAME_SCORE
+              && wasmMargin >= HEXSIG_THRESHOLDS.AUTO_NAME_MARGIN
+            )
+              ? HEXSIG_VERDICT.AUTO_NAME
+              : HEXSIG_VERDICT.VENDOR_FOLD_ONLY;
             break;
           case 2:
             verdict = HEXSIG_VERDICT.AUTO_NAME;
@@ -238,6 +289,27 @@ export class HexSigIndex {
         for (const i of exactBucket) candidateIndices.add(i);
       }
     }
+    if (query.pattern && query.pattern.length > 0) {
+      const qPatLen = typeof query.length === 'number'
+        ? Math.min(query.length, query.pattern.length)
+        : query.pattern.length;
+      const plens = this.prologueLensByArch.get(archId);
+      if (plens) {
+        for (const plen of plens) {
+          if (plen <= qPatLen) {
+            const h = fnv1a64(query.pattern.subarray(0, plen));
+            const bucket = this.byPatternHash.get(`${archId}:${h}`);
+            if (bucket) {
+              for (const i of bucket) candidateIndices.add(i);
+            }
+          }
+        }
+      }
+      const unindexed = this.unindexedPatternByArch.get(archId);
+      if (unindexed) {
+        for (const i of unindexed) candidateIndices.add(i);
+      }
+    }
 
     const qFp = query.fingerprint || {};
     for (const a of [qFp.l3StrHash64, qFp.l3ConstHash64]) {
@@ -277,21 +349,37 @@ export class HexSigIndex {
     let secondIdx = -1;
     let secondScore = 0;
 
+    const queryFuncLen = query.funcSize
+      ?? (query.codeBytes ? query.codeBytes.length : undefined)
+      ?? (typeof query.length === 'number' ? query.length : undefined)
+      ?? (query.pattern ? query.pattern.length : undefined);
+
+    let bestPatternLen = 0;
     for (const idx of candidateIndices) {
       const entry = this.entries[idx];
       if (!entry) continue;
 
+      if (entry.minFuncLen > 0 && queryFuncLen !== undefined && queryFuncLen < entry.minFuncLen) {
+        continue;
+      }
+
+      const entryPrologueLen = entry.prologueLen ?? entry.length ?? HEXSIG_PATTERN_LEN;
       const patternMatched = Boolean(
         query.pattern
         && entry.pattern
         && entry.mask
-        && maskedPatternMatches(query.pattern, entry.pattern, entry.mask, entry.prologueLen ?? entry.length ?? HEXSIG_PATTERN_LEN)
+        && maskedPatternMatches(query.pattern, entry.pattern, entry.mask, entryPrologueLen, query.length)
       );
+      const entryTailLen = entry.tailLen ?? 0;
+      const entryCrc16 = entry.crc16 ?? entry.tailCrc16;
+      if (patternMatched && entryTailLen > 0) {
+        if (query.crc16 === undefined || entryCrc16 === undefined || query.crc16 !== entryCrc16) {
+          continue;
+        }
+      }
       const crcMatched = patternMatched && (
-        !(entry.tailLen > 0)
-        || query.crc16 === undefined
-        || entry.crc16 === undefined
-        || query.crc16 === entry.crc16
+        !(entryTailLen > 0)
+        || (query.crc16 !== undefined && entryCrc16 !== undefined && query.crc16 === entryCrc16)
       );
 
       const scored = scoreHexSigPair(qFp, entry.fingerprint || {});
@@ -301,20 +389,27 @@ export class HexSigIndex {
       if (patternMatched && crcMatched) {
         score = Math.min(1000, Math.max(score, 650) + 250);
         layerMask |= 1;
-      } else if (patternMatched) {
-        score = Math.min(1000, Math.max(score, 500) + 180);
-        layerMask |= 1;
       }
 
-      if (score > bestScore) {
-        secondIdx = bestIdx;
-        secondScore = bestScore;
+      const patLen = patternMatched ? Math.min(HEXSIG_PATTERN_LEN, entryPrologueLen) : 0;
+      const bestSym = bestIdx >= 0 ? this.entries[bestIdx]?.symbolName : null;
+      const sameAsBest = bestSym != null && entry.symbolName === bestSym;
+
+      if (patLen > bestPatternLen || (patLen === bestPatternLen && score > bestScore)) {
+        if (patLen > bestPatternLen) {
+          secondIdx = -1;
+          secondScore = 0;
+        } else if (!sameAsBest) {
+          secondIdx = bestIdx;
+          secondScore = bestScore;
+        }
+        bestPatternLen = patLen;
         bestIdx = idx;
         bestScore = score;
         bestLayerMask = layerMask;
         bestSL1 = Math.max(scored.sL1, patternMatched ? 300 : 0);
         bestExactPattern = patternMatched && crcMatched;
-      } else if (score > secondScore) {
+      } else if (patLen === bestPatternLen && !sameAsBest && score > secondScore) {
         secondIdx = idx;
         secondScore = score;
       }

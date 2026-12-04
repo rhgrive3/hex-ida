@@ -81,21 +81,19 @@ function iterEntries(source) {
 /** BigInt でも Number でも同じ鍵になるように、10 進の文字列にそろえる。 */
 function key(addr) {
   if (addr == null) return '';
-  if (typeof addr === 'bigint') return addr.toString();
+  if (typeof addr === 'bigint') return addr >= 0n ? addr.toString() : '';
   if (typeof addr === 'number') {
-    if (!Number.isSafeInteger(addr)) return '';
+    if (!Number.isSafeInteger(addr) || addr < 0) return '';
     return BigInt(addr).toString();
   }
   if (typeof addr === 'string') {
     // Decimal/hex strings are exact identities and must not pass through
     // Number, which silently rounds > 2^53 addresses into each other (#5909).
     const text = addr.trim();
-    if (!text) return '';
+    if (!text || text.startsWith('-')) return '';
     try {
-      if (/^-?(?:0x[0-9a-f]+|\d+)$/i.test(text)) {
-        const negative = text.startsWith('-');
-        const parsed = BigInt(negative ? text.slice(1) : text);
-        return (negative ? -parsed : parsed).toString();
+      if (/^(?:0x[0-9a-f]+|\d+)$/i.test(text)) {
+        return BigInt(text).toString();
       }
     } catch { /* fall through: not an address */ }
     return '';
@@ -1701,20 +1699,24 @@ export class NoteStore {
     if (names) {
       for (const [k, v] of Object.entries(names)) {
         if (typeof v !== 'string') continue;
+        const nk = key(k);
+        if (!nk) continue;
         const clean = cleanName(v);
         if (!clean) continue;
-        this.names.set(k, clean);
-        this._markLocalDirty('names', k, clean);
+        this.names.set(nk, clean);
+        this._markLocalDirty('names', nk, clean);
         n++;
       }
     }
     if (comments) {
       for (const [k, v] of Object.entries(comments)) {
         if (typeof v !== 'string') continue;
+        const nk = key(k);
+        if (!nk) continue;
         const clean = v.slice(0, MAX_COMMENT_LENGTH).trim();
         if (!clean) continue;
-        this.comments.set(k, clean);
-        this._markLocalDirty('comments', k, clean);
+        this.comments.set(nk, clean);
+        this._markLocalDirty('comments', nk, clean);
         n++;
       }
     }

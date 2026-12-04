@@ -1717,6 +1717,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
   }
 
   let cursor = 0;
+  let lastFailureReason = null;
   while (cursor < normTasks.length) {
     let chunkEnd = cursor;
     let chunkCodeBytes = 0;
@@ -1729,6 +1730,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       if (needed > chunkBudget) {
         if (chunkEnd === cursor) {
           // Single task exceeds scratch budget: fail-closed for this task.
+          lastFailureReason = lastFailureReason || 'scratch-budget-exceeded';
           results[chunkEnd] = makeUnavailableFieldVerifyResult('wasm-unavailable');
           chunkEnd++;
         }
@@ -1765,6 +1767,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         || (helperBytes > 0 && helperPtr === 0)
         || (ivarBytes > 0 && ivarPtr === 0)
       ) {
+        lastFailureReason = lastFailureReason || 'scratch-oom';
         recordFallback('field_access_verifier:scratch_oom');
         for (let i = cursor; i < chunkEnd; i++) {
           results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
@@ -1882,6 +1885,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       }
       recordWasmCall('field_access_verifier');
     } catch {
+      lastFailureReason = lastFailureReason || 'wasm-exception';
       recordFallback('field_access_verifier:wasm_exception');
       for (let i = cursor; i < chunkEnd; i++) {
         results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
@@ -1893,10 +1897,21 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     cursor = chunkEnd;
   }
 
+  const allFailed = normTasks.length > 0 && results.every((r) => !r || r.engine === 'none');
+  if (allFailed) {
+    return {
+      ok: false,
+      engine: 'none',
+      reason: lastFailureReason || 'wasm-unavailable',
+      detail: null,
+      results,
+    };
+  }
+
   return {
     ok: true,
     engine: 'wasm',
-    reason: null,
+    reason: lastFailureReason,
     detail: null,
     results,
   };

@@ -543,35 +543,42 @@ export function countObjcMethodTypeArgs(types) {
     return false;
   };
   const skipOneType = () => {
-    skipQualifiers();
-    if (i >= n) return false;
-    const ch = s[i++];
-    if ('cislqCISLQfdDBv*#:?'.includes(ch)) return true;
-    if (ch === '@') {
-      if (i < n && s[i] === '?') {
-        i++;
+    let ptrDepth = 0;
+    for (;;) {
+      skipQualifiers();
+      if (i >= n) return false;
+      const ch = s[i++];
+      if (ch === '^') {
+        ptrDepth += 1;
+        if (ptrDepth > 256) return false;
+        continue;
+      }
+      if ('cislqCISLQfdDBv*#:?'.includes(ch)) return true;
+      if (ch === '@') {
+        if (i < n && s[i] === '?') {
+          i++;
+          if (i < n && s[i] === '<') return skipBalanced('<', '>');
+          return true;
+        }
+        if (i < n && s[i] === '"') {
+          i++;
+          while (i < n && s[i] !== '"') i++;
+          if (i >= n) return false;
+          i++;
+          return true;
+        }
         if (i < n && s[i] === '<') return skipBalanced('<', '>');
         return true;
       }
-      if (i < n && s[i] === '"') {
-        i++;
-        while (i < n && s[i] !== '"') i++;
-        if (i >= n) return false;
-        i++;
+      if (ch === '{') { i--; return skipBalanced('{', '}'); }
+      if (ch === '(') { i--; return skipBalanced('(', ')'); }
+      if (ch === '[') { i--; return skipBalanced('[', ']'); }
+      if (ch === 'b') {
+        while (i < n && s[i] >= '0' && s[i] <= '9') i++;
         return true;
       }
-      if (i < n && s[i] === '<') return skipBalanced('<', '>');
-      return true;
+      return false;
     }
-    if (ch === '^') return skipOneType();
-    if (ch === '{') { i--; return skipBalanced('{', '}'); }
-    if (ch === '(') { i--; return skipBalanced('(', ')'); }
-    if (ch === '[') { i--; return skipBalanced('[', ']'); }
-    if (ch === 'b') {
-      while (i < n && s[i] >= '0' && s[i] <= '9') i++;
-      return true;
-    }
-    return false;
   };
   const parsed = [];
   while (i < n) {

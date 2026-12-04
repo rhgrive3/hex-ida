@@ -321,14 +321,34 @@ export function mergeProgramScans(scans = [], options = {}) {
       if (rt>0) { refFrom.set(sliceView(scan.refFrom,rt),ri); refTo.set(sliceView(scan.refTo,rt),ri); refKind.set(sliceView(scan.refKind,rt),ri); ri+=rt; }
     }
   }
+  const isSortedBigUint = (arr, len) => {
+    for (let i = 1; i < len; i++) if (arr[i] < arr[i - 1]) return false;
+    return true;
+  };
+  if (ci > 1 && !isSortedBigUint(callFrom, ci)) {
+    const order = sortBigUint64Order(callFrom.subarray(0, ci));
+    const sf = new BigUint64Array(ci), st = new BigUint64Array(ci);
+    for (let i = 0; i < ci; i++) { sf[i] = callFrom[order[i]]; st[i] = callTo[order[i]]; }
+    callFrom = sf; callTo = st;
+  }
+  if (ri > 1 && !isSortedBigUint(refFrom, ri)) {
+    const order = sortBigUint64Order(refFrom.subarray(0, ri));
+    const sf = new BigUint64Array(ri), st = new BigUint64Array(ri), sk = new Uint8Array(ri);
+    for (let i = 0; i < ri; i++) { sf[i] = refFrom[order[i]]; st[i] = refTo[order[i]]; sk[i] = refKind[order[i]]; }
+    refFrom = sf; refTo = st; refKind = sk;
+  }
   if (callAvailable > callCap) reasons.push('global-call-edge-budget');
   if (refAvailable > refCap) reasons.push('global-reference-budget');
 
+  const safeNonNegInt = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+  };
   let remainingKinds=Math.max(0, kindWordsLimit), words=0, kindsCovered=0;
   const kindRegions=[];
   for (const scan of ordered) {
-    const regionWords=Math.max(0,Number(scan.words)||0), src=scan.kinds || new Uint8Array(0);
-    const sourceCovered=Math.max(0,Math.min(Number(scan.kindsCovered ?? src.length)||0,src.length,regionWords));
+    const regionWords=safeNonNegInt(scan.words), src=scan.kinds || new Uint8Array(0);
+    const sourceCovered=Math.min(safeNonNegInt(scan.kindsCovered ?? src.length),src.length,regionWords);
     const take=Math.min(sourceCovered,remainingKinds);
     let kinds;
     if (singleScan) {
@@ -427,23 +447,30 @@ export class ProgramIndex {
     this.refFrom = rawRefFrom.subarray(0, refCount);
     this.refTo = rawRefTo.subarray(0, refCount);
     this.refKind = rawRefKind.subarray(0, refCount);
+    const safeCount = (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+    };
     const singleKinds=s.kinds || new Uint8Array(0);
     this.kindRegions = Array.isArray(s.kindRegions) && s.kindRegions.length
       ? s.kindRegions.map((k) => {
           const vmAddr = BigInt(k.vmAddr ?? 0);
-          const words = Math.max(0, Number(k.words) || 0);
-          return { regionId: k.regionId ?? null, vmAddr, words, vmEnd: vmAddr + BigInt(words) * 4n, kinds: k.kinds || new Uint8Array(0), kindsCovered: Math.max(0, Number(k.kindsCovered) || 0) };
+          const words = safeCount(k.words);
+          const kinds = k.kinds || new Uint8Array(0);
+          const covered = Math.min(safeCount(k.kindsCovered), kinds.length);
+          return { regionId: k.regionId ?? null, vmAddr, words, vmEnd: vmAddr + BigInt(words) * 4n, kinds, kindsCovered: covered };
         })
-      : (singleKinds.length || s.words ? (() => {
+      : (singleKinds.length || safeCount(s.words) ? (() => {
           const vmAddr = BigInt(s.vmAddr ?? region?.vmAddr ?? 0);
-          const words = Math.max(0, Number(s.words) || 0);
-          return [{ regionId: s.regionId ?? region?.id ?? null, vmAddr, words, vmEnd: vmAddr + BigInt(words) * 4n, kinds: singleKinds, kindsCovered: Math.max(0, Number(s.kindsCovered) || 0) }];
+          const words = safeCount(s.words);
+          const covered = Math.min(safeCount(s.kindsCovered), singleKinds.length);
+          return [{ regionId: s.regionId ?? region?.id ?? null, vmAddr, words, vmEnd: vmAddr + BigInt(words) * 4n, kinds: singleKinds, kindsCovered: covered }];
         })() : []);
     this.kinds = this.kindRegions.length===1 ? this.kindRegions[0].kinds : singleKinds;
-    this.kindsCovered = this.kindRegions.length ? this.kindRegions.reduce((n,k)=>n+k.kindsCovered,0) : (s.kindsCovered || 0);
+    this.kindsCovered = this.kindRegions.length ? this.kindRegions.reduce((n,k)=>n+k.kindsCovered,0) : Math.min(safeCount(s.kindsCovered), this.kinds.length);
     this.callsCapped = !!s.callsCapped;
     this.refsCapped = !!s.refsCapped;
-    this.words = this.kindRegions.length ? this.kindRegions.reduce((n,k)=>n+k.words,0) : (s.words || 0);
+    this.words = this.kindRegions.length ? this.kindRegions.reduce((n,k)=>n+k.words,0) : safeCount(s.words);
     this.unsupported = !!s.unsupported;
     this.architecture = s.architecture || s.arch || null;
     const suppliedCompleteness = s.completeness && typeof s.completeness === 'object' ? s.completeness : null;
@@ -537,11 +564,15 @@ export class ProgramIndex {
   }
   callSitesTo(target, limit = 500) {
     limit = queryLimit(limit, 500);
+    const targetAddr = toBigIntAddr(target);
+    if (targetAddr == null) {
+      return completeness([], this.callsCapped, 'calls', false, this.queryIncompleteReason);
+    }
     const order = this._callToOrder(), out = [];
-    let i = lowerBound(this.callTo, order, target), queryLimited = false;
+    let i = lowerBound(this.callTo, order, targetAddr), queryLimited = false;
     for (; i < order.length; i++) {
       const k = order[i];
-      if (this.callTo[k] !== target) break;
+      if (this.callTo[k] !== targetAddr) break;
       if (out.length >= limit) { queryLimited = true; break; }
       out.push({ site: this.callFrom[k], caller: this.functionStartOf(this.callFrom[k]) });
     }
@@ -1034,9 +1065,13 @@ export class ProgramIndex {
   }
   refSitesTo(addr, span = 1n, limit = 500) {
     limit = queryLimit(limit, 500);
-    const order = this._refToOrder(), out = []; let i = lowerBound(this.refTo, order, addr), queryLimited = false;
+    const targetAddr = toBigIntAddr(addr);
+    if (targetAddr == null) {
+      return completeness([], this.refsCapped, 'refs', false, this.queryIncompleteReason);
+    }
+    const order = this._refToOrder(), out = []; let i = lowerBound(this.refTo, order, targetAddr), queryLimited = false;
     const spanBig = typeof span === 'bigint' ? span : (Number.isSafeInteger(span) ? BigInt(span) : 1n);
-    const hi = addr + (spanBig > 0n ? spanBig : 1n);
+    const hi = targetAddr + (spanBig > 0n ? spanBig : 1n);
     for (; i < order.length; i++) {
       const k = order[i]; if (this.refTo[k] >= hi) break;
       if (out.length >= limit) { queryLimited = true; break; }
@@ -1046,10 +1081,14 @@ export class ProgramIndex {
   }
   functionsReferencing(addr, span = 1n, limit = 200) {
     limit = queryLimit(limit, 200);
+    const targetAddr = toBigIntAddr(addr);
+    if (targetAddr == null) {
+      return completeness([], this.refsCapped, 'refs', false, this.queryIncompleteReason);
+    }
     const order = this._refToOrder(), seen = new Map();
-    let i = lowerBound(this.refTo, order, addr), queryLimited = false;
+    let i = lowerBound(this.refTo, order, targetAddr), queryLimited = false;
     const spanBig = typeof span === 'bigint' ? span : (Number.isSafeInteger(span) ? BigInt(span) : 1n);
-    const hi = addr + (spanBig > 0n ? spanBig : 1n);
+    const hi = targetAddr + (spanBig > 0n ? spanBig : 1n);
     for (; i < order.length; i++) {
       const k = order[i];
       if (this.refTo[k] >= hi) break;
@@ -1162,7 +1201,8 @@ export class ProgramIndex {
     const first=Number((s-span.vmAddr)/4n);
     let last=Number((boundedEnd-span.vmAddr+3n)/4n);
     if(!(first>=0)){stats.covered=false;return stats;}
-    if(last>span.kindsCovered){last=span.kindsCovered;stats.covered=false;}
+    const maxCovered = Math.min(span.kindsCovered, span.kinds.length);
+    if(last>maxCovered){last=maxCovered;stats.covered=false;}
     for (let i = first; i < last; i++) {
       const k = span.kinds[i]; stats.total++;
       switch (k) {

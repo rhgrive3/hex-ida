@@ -26,7 +26,7 @@ export const TOPOLOGY_REFINEMENT_FORBIDDEN_DEPENDENCY = 'js/rebuild/transaction-
 
 function proposalDigest(proposal) {
   const rows = [];
-  for (const candidate of proposal?.candidates || []) {
+  for (const candidate of Array.isArray(proposal?.candidates) ? proposal.candidates : []) {
     rows.push(`${candidate?.start?.toString?.() ?? ''}>${candidate?.callSite?.toString?.() ?? ''}`);
   }
   rows.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -60,7 +60,8 @@ function waveKey(proposal) {
 export function commitFunctionTopologyRefinement({
   proposal, symbols, bindingIsCurrent, wave, validateCandidate = null, invalidate = null,
 } = {}) {
-  if (!proposal || typeof proposal !== 'object' || proposal.status?.completeness !== 'complete') {
+  if (!proposal || typeof proposal !== 'object' || proposal.status?.completeness !== 'complete'
+      || (proposal.candidates != null && !Array.isArray(proposal.candidates))) {
     return Object.freeze({ status: 'incomplete', added: 0, revision: null });
   }
   if (!symbols || typeof symbols.applyFunctionTopologyRefinement !== 'function' || typeof bindingIsCurrent !== 'function') {

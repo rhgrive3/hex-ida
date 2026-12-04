@@ -51,14 +51,15 @@ function createScratchAllocator(ex) {
     ? rawBase
     : (rawBase && typeof rawBase.value === 'number' ? rawBase.value : 0);
   if (!heapBase || !(ex.memory instanceof WebAssembly.Memory)) return null;
-  let cursor = (heapBase + 7) & ~7;
+  const baseAligned = (((heapBase >>> 0) + 7) & ~7) >>> 0;
+  let cursor = baseAligned;
   return {
     reset() {
-      cursor = (heapBase + 7) & ~7;
+      cursor = baseAligned;
     },
     alloc(bytes) {
       const size = bytes >>> 0;
-      const aligned = (cursor + 7) & ~7;
+      const aligned = ((cursor + 7) & ~7) >>> 0;
       const next = aligned + size;
       const memBytes = ex.memory.buffer.byteLength;
       if (next > memBytes) {
@@ -149,7 +150,18 @@ function splitSimhash64(val) {
       hi: (val.hi ?? val.simhashHi ?? 0) >>> 0,
     };
   }
-  const u = BigInt.asUintN(64, BigInt(val ?? 0));
+  let big = 0n;
+  try {
+    if (typeof val === 'number') {
+      if (!Number.isFinite(val)) return { lo: 0, hi: 0 };
+      big = BigInt(Math.trunc(val));
+    } else {
+      big = BigInt(val ?? 0);
+    }
+  } catch {
+    return { lo: 0, hi: 0 };
+  }
+  const u = BigInt.asUintN(64, big);
   return {
     lo: Number(u & 0xffffffffn) >>> 0,
     hi: Number((u >> 32n) & 0xffffffffn) >>> 0,
@@ -320,8 +332,14 @@ export function simhashHamming64(a, b, opts = {}) {
 }
 
 export function matchFingerprints(querySimhash, dbSimhashes, opts = {}) {
-  const maxHamming = Math.max(0, Math.min(64, Math.floor(opts?.maxHamming ?? 12)));
-  const limit = Math.max(0, Math.floor(opts?.limit ?? 32));
+  const rawMaxHamming = Number(opts?.maxHamming ?? 12);
+  const maxHamming = Number.isFinite(rawMaxHamming)
+    ? Math.max(0, Math.min(64, Math.floor(rawMaxHamming)))
+    : 12;
+  const rawLimit = Number(opts?.limit ?? 32);
+  const limit = Number.isFinite(rawLimit)
+    ? Math.max(0, Math.floor(rawLimit))
+    : 32;
 
   const isBigUint = dbSimhashes instanceof BigUint64Array;
   const dbCount = isBigUint

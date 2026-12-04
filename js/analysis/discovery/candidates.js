@@ -155,9 +155,13 @@ export function createDiscoveryEvidence(input = {}) {
   const extentRole = input.extentRole == null ? 'complete' : (typeof input.extentRole === 'string' ? input.extentRole : '');
   if (!EXTENT_ROLES.includes(extentRole)) fail('discovery-evidence-invalid-extent-role');
   const evidenceIds = input.evidenceIds ?? [];
-  if (!Array.isArray(evidenceIds)
-      || evidenceIds.some((id) => typeof id !== 'string' || id.length === 0)) {
+  if (!Array.isArray(evidenceIds)) {
     fail('discovery-evidence-invalid-evidence-id');
+  }
+  for (let i = 0; i < evidenceIds.length; i++) {
+    if (!(i in evidenceIds) || typeof evidenceIds[i] !== 'string' || evidenceIds[i].length === 0) {
+      fail('discovery-evidence-invalid-evidence-id');
+    }
   }
   return deepFreeze({
     kind,

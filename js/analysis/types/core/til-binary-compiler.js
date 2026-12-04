@@ -31,6 +31,8 @@ export const TIL1_FLAG = Object.freeze({
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 
 // ---------------------------------------------------------------------------
 // Deterministic FNV-1a 32-bit (checksum) & 64-bit (symbol/selector hash)
@@ -132,13 +134,7 @@ export function compileTil1(ir) {
 
   const isCore = Boolean(ir.isCore);
   const localTidRelative = ir.localTidRelative !== undefined ? Boolean(ir.localTidRelative) : !isCore;
-  const hasExtChunk = enums.length > 0 || structLayouts.length > 0;
   const abiMask = (ir.abiMask ?? 0x01) & 0x1F;
-
-  let headerFlags = (abiMask << 3) & 0xFF;
-  if (isCore) headerFlags |= TIL1_FLAG.IS_CORE;
-  if (localTidRelative) headerFlags |= TIL1_FLAG.LOCAL_TID_RELATIVE;
-  if (hasExtChunk) headerFlags |= TIL1_FLAG.HAS_EXT_CHUNK;
 
   const strPool = new StringPoolBuilder();
 
@@ -156,6 +152,8 @@ export function compileTil1(ir) {
   }
   const uniqueSelectors = Array.from(selMap.values());
 
+  const existingLayoutTids = new Set(structLayouts.map((l) => (l?.tid ?? 0) & 0xFFFF));
+  const synthesizedLayouts = [];
   const typeList = [];
   const seenTids = new Set();
   for (const t of types) {
@@ -163,15 +161,39 @@ export function compileTil1(ir) {
     const tid = (t.tid ?? 0) & 0xFFFF;
     if (tid !== 0 && seenTids.has(tid)) continue;
     if (tid !== 0) seenTids.add(tid);
+    const rawBits = Number.isFinite(t.bits) ? Math.max(0, Math.trunc(t.bits)) : 0;
+    const explicitByteSize = Number.isFinite(t.byteSize) && t.byteSize > 0
+      ? Math.trunc(t.byteSize)
+      : (rawBits > 255 ? Math.ceil(rawBits / 8) : 0);
+    const needsExtSize = rawBits > 255 || explicitByteSize > 31;
+    const encodedBits = needsExtSize ? 0xFF : (rawBits & 0xFF);
+    const idx = typeList.length;
+    if (needsExtSize) {
+      const effectiveTid = tid !== 0 ? tid : (isCore ? TIL_NS.CORE_MIN + idx : TIL_NS.PACK_MIN + idx);
+      if (!existingLayoutTids.has(effectiveTid)) {
+        existingLayoutTids.add(effectiveTid);
+        synthesizedLayouts.push({ tid: effectiveTid, totalSize: explicitByteSize, members: [] });
+      }
+    }
     typeList.push({
       tid,
       kind: (t.kind ?? 0) & 0xFFFF,
-      bits: (t.bits ?? 0) & 0xFF,
+      bits: encodedBits,
       qualifiers: (t.qualifiers ?? 0) & 0xFF,
       pointeeTid: (t.pointeeTid ?? 0) & 0xFFFF,
       nameOff: strPool.intern(t.name),
     });
   }
+
+  const allStructLayouts = synthesizedLayouts.length > 0
+    ? [...structLayouts, ...synthesizedLayouts]
+    : structLayouts;
+  const hasExtChunk = enums.length > 0 || allStructLayouts.length > 0;
+
+  let headerFlags = (abiMask << 3) & 0xFF;
+  if (isCore) headerFlags |= TIL1_FLAG.IS_CORE;
+  if (localTidRelative) headerFlags |= TIL1_FLAG.LOCAL_TID_RELATIVE;
+  if (hasExtChunk) headerFlags |= TIL1_FLAG.HAS_EXT_CHUNK;
 
   const sigBlobs = [];
   let sigPoolSize = 0;
@@ -214,6 +236,9 @@ export function compileTil1(ir) {
   selEntries.sort((a, b) => compareHash64(a.hi, a.lo, b.hi, b.lo));
 
   // Bucket Dir (257 x u16)
+  if (hashEntries.length > 0xFFFF) {
+    throw new RangeError(`compileTil1: entry count (${hashEntries.length}) exceeds uint16 bucket directory limit (65535)`);
+  }
   const buckets = new Uint16Array(257);
   let cursor = 0;
   for (let b = 0; b < 256; b++) {
@@ -225,15 +250,33 @@ export function compileTil1(ir) {
   buckets[256] = hashEntries.length;
 
   // ExtChunk entries
+  const parseEnumBigInt = (raw) => {
+    if (raw === undefined || raw === null) return 0n;
+    if (typeof raw === 'bigint') return raw;
+    if (typeof raw === 'number') {
+      if (!Number.isFinite(raw) || !Number.isInteger(raw)) {
+        throw new RangeError(`compileTil1: non-integer enum value '${raw}'`);
+      }
+      return BigInt(raw);
+    }
+    if (typeof raw === 'string') {
+      const s = raw.trim();
+      if (!/^[+-]?(?:0x[0-9a-fA-F]+|\d+)$/.test(s)) {
+        throw new RangeError(`compileTil1: non-integer enum value '${raw}'`);
+      }
+      return BigInt(s);
+    }
+    throw new TypeError(`compileTil1: invalid enum value type '${typeof raw}'`);
+  };
   const compiledEnums = enums.map((e) => ({
     tid: (e.tid ?? 0) & 0xFFFF,
     items: (e.items || []).map((item) => ({
-      value: BigInt(item.value ?? 0),
+      value: parseEnumBigInt(item.value),
       nameOff: strPool.intern(item.name || ''),
     })),
   }));
 
-  const compiledLayouts = structLayouts.map((s) => ({
+  const compiledLayouts = allStructLayouts.map((s) => ({
     tid: (s.tid ?? 0) & 0xFFFF,
     totalSize: (s.totalSize ?? 0) >>> 0,
     members: (s.members || []).map((m) => ({
@@ -359,13 +402,15 @@ export function compileTil1(ir) {
       view.setUint32(defPos + 4, payloadOff - extChunkOff, true);
 
       for (const item of e.items) {
-        const val = BigInt.asIntN(64, item.value);
+        const raw = BigInt(item.value ?? 0);
+        const isUnsigned64 = raw > 0x7fffffffffffffffn;
+        const val = BigInt.asUintN(64, raw);
         const lo = Number(val & 0xffffffffn) >>> 0;
         const hi = Number((val >> 32n) & 0xffffffffn) >>> 0;
         view.setUint32(payloadOff, lo, true);
         view.setUint32(payloadOff + 4, hi, true);
         view.setUint32(payloadOff + 8, item.nameOff, true);
-        view.setUint32(payloadOff + 12, 0, true);
+        view.setUint32(payloadOff + 12, isUnsigned64 ? 1 : 0, true);
         payloadOff += 16;
       }
     }
@@ -432,8 +477,8 @@ export function validateTil1Buffer(input) {
   const extChunkOff = view.getUint32(0x1C, true);
   const storedChecksum = view.getUint32(0x20, true);
 
-  if (entryCount > 65535) {
-    return { ok: false, error: `entry_count (${entryCount}) exceeds 65535` };
+  if (entryCount > 65535 || selCount > 65535) {
+    return { ok: false, error: `entry_count (${entryCount}) or sel_count (${selCount}) exceeds 65535` };
   }
 
   const computedChecksum = fnv1a32(bytes, 0x20, 0x24);
@@ -636,7 +681,7 @@ export function validateTil1Buffer(input) {
 // Zero-Copy TIL1 View (O(1) bucketed lookup + relative TID remapping)
 // ---------------------------------------------------------------------------
 export class Til1View {
-  constructor(buffer, { tidBase = TIL_NS.PACK_MIN, tidCap = 2560, packId = '' } = {}) {
+  constructor(buffer, { tidBase = undefined, tidCap = 2560, packId = '' } = {}) {
     const validation = validateTil1Buffer(buffer);
     if (!validation.ok) {
       throw new Error(`Til1View: ${validation.error}`);
@@ -644,7 +689,8 @@ export class Til1View {
     this.bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
     this.view = new DataView(this.bytes.buffer, this.bytes.byteOffset, this.bytes.byteLength);
     this.header = validation.header;
-    this.tidBase = tidBase & 0xFFFF;
+    const defaultBase = validation.header.isCore ? TIL_NS.CORE_MIN : TIL_NS.PACK_MIN;
+    this.tidBase = (tidBase !== undefined ? tidBase : defaultBase) & 0xFFFF;
     this.tidCap = tidCap;
     this.packId = packId;
 
@@ -698,20 +744,51 @@ export class Til1View {
   }
 
   _indexTypes() {
+    const extSizes = new Map();
+    if (this.header.hasExtChunk) {
+      const base = this.header.extChunkOff;
+      const enumCount = this.view.getUint32(base, true);
+      const layoutCount = this.view.getUint32(base + 4, true);
+      const layoutDefsOff = base + 8 + enumCount * 8;
+      for (let i = 0; i < layoutCount; i++) {
+        const lp = layoutDefsOff + i * 12;
+        const ltid = this.remapTid(this.view.getUint16(lp, true));
+        const totalSize = this.view.getUint32(lp + 4, true);
+        if (ltid !== TIL_TYPE_INVALID) {
+          extSizes.set(ltid, totalSize);
+        }
+      }
+    }
+
     const count = this.header.typeCount;
     for (let i = 0; i < count; i++) {
       const p = this.typeDescOff + i * 12;
       const kind = this.view.getUint16(p, true);
-      const bits = this.view.getUint8(p + 2);
+      const rawBits = this.view.getUint8(p + 2);
       const qualifiers = this.view.getUint8(p + 3);
       const rawPointee = this.view.getUint16(p + 4, true);
       const rawTid = this.view.getUint16(p + 6, true);
       const nameOff = this.view.getUint32(p + 8, true);
       const name = this.readString(nameOff);
-      const localTid = rawTid !== 0 ? rawTid : (this.header.isCore ? TIL_NS.CORE_MIN + i : TIL_NS.PACK_MIN + i);
-      const tid = this.remapTid(localTid);
+      let localTid;
+      let tid;
+      if (rawTid === 0) {
+        localTid = this.header.isCore ? TIL_NS.CORE_MIN + i : TIL_NS.PACK_MIN + i;
+        if (this.tidCap > 0 && i >= this.tidCap) {
+          tid = TIL_TYPE_INVALID;
+        } else {
+          const cand = this.tidBase + i;
+          tid = cand >= TIL_TYPE_INVALID ? TIL_TYPE_INVALID : (cand & 0xFFFF);
+        }
+      } else {
+        localTid = rawTid;
+        tid = this.remapTid(rawTid);
+      }
       const pointeeTid = this.remapTid(rawPointee);
-      const desc = { tid, localTid, name, kind, bits, qualifiers, pointeeTid };
+      const hasExtSize = extSizes.has(tid);
+      const byteSize = hasExtSize ? extSizes.get(tid) : (rawBits >>> 3);
+      const bits = hasExtSize && (rawBits === 0xFF || byteSize * 8 > 255) ? byteSize * 8 : rawBits;
+      const desc = { tid, localTid, name, kind, bits, byteSize, qualifiers, pointeeTid };
       if (tid !== TIL_TYPE_INVALID) {
         this.typesByTid.set(tid, desc);
       }
@@ -861,9 +938,16 @@ export class Til1View {
         const ip = itemsOff + j * 16;
         const lo = BigInt(this.view.getUint32(ip, true));
         const hi = BigInt(this.view.getUint32(ip + 4, true));
-        const signedVal = BigInt.asIntN(64, (hi << 32n) | lo);
+        const raw64 = (hi << 32n) | lo;
         const nameOff = this.view.getUint32(ip + 8, true);
-        items.push({ name: this.readString(nameOff), value: Number(signedVal) });
+        const itemFlags = this.view.getUint32(ip + 12, true);
+        const bigVal = (itemFlags & 1) !== 0
+          ? BigInt.asUintN(64, raw64)
+          : BigInt.asIntN(64, raw64);
+        const value = (bigVal >= MIN_SAFE_BIGINT && bigVal <= MAX_SAFE_BIGINT)
+          ? Number(bigVal)
+          : bigVal;
+        items.push({ name: this.readString(nameOff), value });
       }
       const desc = this.typesByTid.get(tid);
       enums.push({ tid, name: desc ? desc.name : '', items });
