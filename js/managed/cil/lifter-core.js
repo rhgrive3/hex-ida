@@ -1176,9 +1176,8 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
       }
     }
 
-    const bundleOpId = bundleStart === opOffset ? opId : createVMOperationId(methodId, bundleStart, opSeq);
     const origin = createOriginSet({
-      operationIds: [bundleOpId],
+      operationIds: [opId],
       byteRanges: [{ start: codeBase + bundleStart, end: codeBase + pc }],
     });
 
@@ -1189,8 +1188,8 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
       frontendSemanticVersion: '1.0.0',
       profileId: cilImage.vmSpecEdition,
       methodId,
-      operationId: bundleOpId,
-      bytecodeOffset: bundleStart,
+      operationId: opId,
+      bytecodeOffset: opOffset,
       opcode,
       mnemonic,
       consumedValues,

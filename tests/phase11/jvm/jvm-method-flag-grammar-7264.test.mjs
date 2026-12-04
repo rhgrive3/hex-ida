@@ -149,7 +149,7 @@ assert.equal(directValidation({
 
 const NEW_INTERFACE = ACC_PUBLIC | ACC_ABSTRACT | ACC_INTERFACE;
 assert.equal(parseJvm(makeClass(ACC_PRIVATE, {
-  majorVersion: 52,
+  majorVersion: 53,
   classAccessFlags: NEW_INTERFACE,
   hasCode: true,
   maxLocals: 1,
@@ -157,7 +157,7 @@ assert.equal(parseJvm(makeClass(ACC_PRIVATE, {
 assert.equal(directValidation({
   accessFlags: ACC_PRIVATE,
   ownerAccessFlags: NEW_INTERFACE,
-  classMajorVersion: 52,
+  classMajorVersion: 53,
   hasCode: true,
   bundles: [{ bytecodeOffset: 0, opcode: 0xb1, completeness: 'exact', controlEffects: [{ kind: 'return' }] }],
 }).status, 'valid');
@@ -280,7 +280,7 @@ await assert.rejects(
   (error) => error?.message === 'jvm-method-abstract-flag-conflict',
 );
 const interfaceImage = await frontend.open(makeClass(ACC_PRIVATE, {
-  majorVersion: 52,
+  majorVersion: 53,
   classAccessFlags: NEW_INTERFACE,
   methodName: 'privateMethod',
   descriptor: '()V',

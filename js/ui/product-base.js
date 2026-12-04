@@ -5771,6 +5771,7 @@ export function installProductUI(app) {
       label: e.label,
       action: () => { router.capture?.(); history.go(e.delta); },
     })), r.left + r.width / 2, r.bottom + 4);
+    return true;
   };
 
   const historyMenuAc = typeof AbortController === 'function' ? new AbortController() : null;
@@ -5779,22 +5780,39 @@ export function installProductUI(app) {
     const MOVE_TOLERANCE = 10;
     let timer = 0;
     let pointerId = null;
+    let pointerType = '';
     let startX = 0;
     let startY = 0;
     let longFired = false;
-    let suppressContextUntil = 0;
+    let pendingNativeContext = null;
     let swallowNextClick = false;
     const clear = () => {
       if (timer) { clearTimeout(timer); timer = 0; }
       pointerId = null;
     };
-    const clearSwallow = () => { swallowNextClick = false; };
+    const clearGestureTail = () => {
+      clear();
+      pendingNativeContext = null;
+      swallowNextClick = false;
+      longFired = false;
+    };
+    const comesFrom = (event, gesture) => {
+      if (!gesture || event.pointerId === -1) return false; // keyboard context menu
+      if (event.pointerType && Number.isInteger(event.pointerId)) {
+        return event.pointerId === gesture.id && event.pointerType === gesture.type;
+      }
+      // Compatibility MouseEvents can carry explicit touch provenance even
+      // when they do not expose a pointer identity. Otherwise don't guess.
+      return gesture.type === 'touch' && event.sourceCapabilities?.firesTouchEvents === true;
+    };
     const docDownOpts = historyMenuAc ? { capture: true, passive: true, signal: historyMenuAc.signal } : { capture: true, passive: true };
     const docClickOpts = historyMenuAc ? { capture: true, signal: historyMenuAc.signal } : { capture: true };
-    document.addEventListener('pointerdown', clearSwallow, docDownOpts);
+    document.addEventListener('pointerdown', clearGestureTail, docDownOpts);
+    document.addEventListener('keydown', clearGestureTail, docDownOpts);
     document.addEventListener('click', (e) => {
       if (!swallowNextClick) return;
       swallowNextClick = false;
+      longFired = false;
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation?.();
@@ -5804,15 +5822,18 @@ export function installProductUI(app) {
       if (e.isPrimary === false) return;
       clear();
       pointerId = e.pointerId;
+      pointerType = e.pointerType;
       startX = e.clientX;
       startY = e.clientY;
       longFired = false;
       timer = setTimeout(() => {
         timer = 0;
-        longFired = true;
-        swallowNextClick = true;
-        suppressContextUntil = Date.now() + 800;
-        openHistoryMenu({ preventDefault: () => {}, currentTarget: btn }, direction);
+        if (!btn.isConnected || historyMenuAc?.signal.aborted) return;
+        if (openHistoryMenu({ preventDefault: () => {}, currentTarget: btn }, direction)) {
+          longFired = true;
+          swallowNextClick = true;
+          pendingNativeContext = { id: pointerId, type: pointerType };
+        }
       }, LONG_PRESS_MS);
     }, { passive: true });
     btn.addEventListener('pointermove', (e) => {
@@ -5821,8 +5842,12 @@ export function installProductUI(app) {
         clear();
       }
     }, { passive: true });
-    btn.addEventListener('pointerup', clear, { passive: true });
-    btn.addEventListener('pointercancel', clear, { passive: true });
+    btn.addEventListener('pointerup', (e) => {
+      if (e.pointerId === pointerId) clear();
+    }, { passive: true });
+    btn.addEventListener('pointercancel', (e) => {
+      if (e.pointerId === pointerId) clearGestureTail();
+    }, { passive: true });
     btn.addEventListener('click', (e) => {
       if (!longFired) return;
       longFired = false;
@@ -5830,11 +5855,18 @@ export function installProductUI(app) {
       e.stopImmediatePropagation?.();
     }, true);
     btn.addEventListener('contextmenu', (e) => {
-      if (Date.now() < suppressContextUntil) {
+      const paired = comesFrom(e, pendingNativeContext);
+      pendingNativeContext = null;
+      if (paired) {
         e.preventDefault();
         return;
       }
-      openHistoryMenu(e, direction);
+      const nativeFirst = timer && comesFrom(e, { id: pointerId, type: pointerType });
+      if (nativeFirst) clear();
+      if (openHistoryMenu(e, direction) && nativeFirst) {
+        longFired = true;
+        swallowNextClick = true;
+      }
     });
   };
 
