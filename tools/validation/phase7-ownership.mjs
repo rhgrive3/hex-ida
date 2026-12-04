@@ -30,6 +30,7 @@ const EXACT_CROSS_LANE_BRANCHES = Object.freeze({
       'js/ui/primitives.js',
       'js/ui/product-base.js',
       'js/ui/v6-workbench-bridge.js',
+      'tests/phase4/issue-4631-app-function-discovery-retry.test.mjs',
       'tests/registry/common.json',
       'tests/ux-a5-cancel-classtree-pinpoint.test.mjs',
       'tools/validation/phase7-ownership.mjs',
