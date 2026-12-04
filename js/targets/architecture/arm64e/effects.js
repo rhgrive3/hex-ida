@@ -391,15 +391,15 @@ function transformPointer(decoded, context, instructionId, descriptor, transform
   const operands = operandList(decoded);
   const hasImplicitDest = Boolean(descriptor.destination && descriptor.destination !== 'operand');
   const expectedCount = (hasImplicitDest ? 0 : 1) + (descriptor.modifier === 'operand' ? 1 : 0);
-  if (operands.length !== expectedCount) {
-    return partialMissing(decoded, context, instructionId, `${transform}: operand shape is invalid`);
-  }
   const destination = hasImplicitDest
     ? descriptor.destination
     : pointerRegisterId(operands[0]);
   const modifierIndex = hasImplicitDest ? 0 : 1;
   if (!destination || (!hasImplicitDest && destination === 'sp')) {
     return partialMissing(decoded, context, instructionId, `${transform}: destination register is unavailable`);
+  }
+  if (operands.length > expectedCount) {
+    return partialMissing(decoded, context, instructionId, `${transform}: operand shape is invalid`);
   }
 
   const operations = [];

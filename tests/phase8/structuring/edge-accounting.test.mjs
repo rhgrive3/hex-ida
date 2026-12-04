@@ -160,9 +160,10 @@ test('a loop with two break targets keeps one as an explicit jump', () => {
   assert.deepEqual(edgeAccountingFailures(ir, facts), []);
   const guardExit = facts.edges.find((edge) => edge.from === 1 && edge.to === 5);
   assert.equal(guardExit.construct, 'loop-guard-exit');
-  // One break target besides the guard exit is a plain break.
+  // HEX-1212: an exit to a different target (6) than the guard exit (5) cannot
+  // be represented by a plain C `break` (which transfers to the loop's exit target 5).
   const breakEdge = facts.edges.find((edge) => edge.from === 2 && edge.to === 6);
-  assert.equal(breakEdge.construct, 'loop-break');
+  assert.equal(breakEdge.construct, 'residual-goto');
 });
 
 test('an edge whose kind this pass does not know becomes a constraint, never a construct', () => {

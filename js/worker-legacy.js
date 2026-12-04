@@ -85,8 +85,12 @@ self.onmessage = async (e) => {
     return;
   }
   const isOpen = msg.t === 'open';
-  if (isOpen && typeof msg.epoch === 'number' && Number.isFinite(msg.epoch) && msg.epoch > currentEpoch) {
-    currentEpoch = msg.epoch;
+  if (isOpen) {
+    if (msg.epoch == null || typeof currentEpoch !== 'number') {
+      currentEpoch = msg.epoch;
+    } else if (typeof msg.epoch === 'number' && Number.isFinite(msg.epoch) && msg.epoch >= currentEpoch) {
+      currentEpoch = msg.epoch;
+    }
   }
   const reqKey = msg.id != null ? requestKey(msg.epoch, msg.id) : null;
   const run = async () => {

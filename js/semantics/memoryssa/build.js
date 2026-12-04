@@ -1819,12 +1819,10 @@ export function buildMemorySsa(irFunction, cfg, options = {}) {
           inCurrent[b] = 0;
           tick();
           const preds = predIndices[b];
-          const selfPhi = phiSentinels[b];
           let firstVal = null;
           let hasMultiple = false;
           for (let p = 0; p < preds.length; p += 1) {
             const val = outDefs[preds[p]];
-            if (val === selfPhi) continue;
             if (firstVal === null) firstVal = val;
             else if (val !== firstVal) {
               hasMultiple = true;

@@ -38,9 +38,16 @@ export function liftEmms(instruction, context) {
     return ctx.partial(`x86-${family === 'femms' ? 'femms' : 'emms'}-lock-prefix-invalid`, ['registers', 'other']);
   }
   if (family === 'femms' || raw[raw.length - 1] === 0x0e) {
-    return ctx.partial('x86-femms-3dnow-undefined-mmx-state', ['registers', 'faults', 'other'], {
+    const fptw = x86RegisterOperand('fptw');
+    if (!fptw || !ctx.writeRegister(fptw, ctx.constant(16, 0xffffn))) return ctx.partial('x86-femms-tag-write-failed', ['registers']);
+    ctx.intrinsic('x86.femms.clear_x87_mmx_undefined', [], [], {
+      determinism: 'architecture-undefined',
+      metadata: { x87TagWord: 'all-empty', mmxDataPreserved: false, requires3DNowFeature: true },
+    });
+    return ctx.finish({
+      family: 'simd',
       possibleFaults: [possibleFeatureFault('invalid-opcode'), possibleFeatureFault('device-not-available')],
-      metadata: { family: 'simd', operation: 'femms', x87TagWord: 'all-empty', mmxDataPreserved: false, requires3DNowFeature: true },
+      metadata: { operation: 'femms', x87TagWord: 'all-empty', mmxDataPreserved: false, requires3DNowFeature: true },
     });
   }
   const fptw = x86RegisterOperand('fptw');

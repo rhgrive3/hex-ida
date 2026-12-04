@@ -204,7 +204,7 @@ export function liftEvex(instruction, context, family, provenanceSource = instru
           for (let offset = 0; offset < 4; offset += 1) {
             const regIdx = groupBase + offset;
             if (regIdx === baseIdx) continue;
-            const extraOp = x86RegisterOperand(`${prefix}${regIdx}`);
+            const extraOp = x86RegisterOperand(`${prefix}${regIdx}`) || x86RegisterOperand(`zmm${regIdx}`);
             const extraVal = extraOp ? ctx.readRegister(extraOp) : null;
             if (!extraVal) return ctx.partial('x86-evex-register-read-unmodelled', ['registers'], { metadata: { family: category, operation: family, operandIndex: index } });
             inputs.push(extraVal);
