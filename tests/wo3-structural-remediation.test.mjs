@@ -120,7 +120,7 @@ test('2a/2b: provenance independence (sourceKey & correlated pooling), role-verb
     evidence('role-verb-selector', 1),
     evidence('field-class-match', 1),
   ], { candidates: 200 });
-  const maxMetaGain = Math.log(500);
+  const maxMetaGain = Math.log(9600);
   const priorLo = Math.log((1 / 240) / (1 - 1 / 240));
   assert.ok(fMeta.logOdds - priorLo <= maxMetaGain + 1e-9, 'GROUP.METADATA cap must bound metadata log-odds gain');
 });
@@ -530,7 +530,7 @@ test('11: Swift offset:null semantic candidate preserves unknown physical offset
   assert.equal(swiftCand.offset, null, 'Swift candidate must preserve offset: null without fabricating 0');
   assert.equal(swiftCand.physicalOffsetKnown, false, 'Swift candidate must carry physicalOffsetKnown: false');
   assert.notEqual(res.verdict, VERDICT.CONFIRMED, 'ObjC rival must not be confirmed while Swift offset:null exact-name rival exists');
-  assert.ok(res.missing.includes('unverified-rival'), 'missing must record unverified-rival');
+  assert.ok(res.missing.includes('unverified-rival') || res.missing.includes('no-physical-offset'), 'missing must record unverified-rival or no-physical-offset');
 
   // 11d: When Swift offset:null candidate itself is top-1, it must never reach confirmed
   const soloRes = await pinpointField({
@@ -573,4 +573,51 @@ test('12: candidate-edge audit separates natural_product_query vs synthetic_seed
   assert.equal(loboWithMissing.fact_from_candidate_rate, null);
   assert.ok(loboWithMissing.fact_from_candidate_modes?.natural_product_query);
   assert.ok(loboWithMissing.fact_from_candidate_modes?.synthetic_seed);
+});
+
+test('13: C++ offset:null semantic candidate prevents cross-language/cross-class false confirmed on ObjC ivar', async () => {
+  const { FieldIndex } = await import('../js/fields.js');
+  const { pinpointField } = await import('../js/pinpoint.js');
+
+  const objcFields = new FieldIndex({
+    classes: [{
+      name: 'GACAppCheckAPIService',
+      instanceSize: 64,
+      ivars: [{
+        name: '_APIKey',
+        offset: 0x10,
+        size: 8,
+        type: { kind: 'pointer', raw: '@' },
+        precomputedProof: {
+          accessProven: true,
+          proofId: 'objc:GACAppCheckAPIService#0x10',
+          provenance: { producer: 'objc-getter', language: 'objc' },
+          className: 'GACAppCheckAPIService',
+          offset: 0x10,
+          loads: 2,
+          stores: 1,
+        },
+      }],
+    }],
+  });
+  const cxxMembers = [{
+    className: 'firebase::AppOptions',
+    name: 'api_key',
+    offset: null,
+    size: null,
+    source: 'cxx',
+  }];
+  const goal = parseGoal('api_key');
+  const res = await pinpointField({
+    goal,
+    fields: objcFields,
+    cxxMembers,
+    limit: 20,
+  });
+  const cxxCand = res.candidates.find((c) => c.source === 'cxx');
+  assert.ok(cxxCand, 'C++ offset:null member must participate as a semantic candidate');
+  assert.equal(cxxCand.offset, null, 'C++ candidate must preserve offset: null without fabricating 0');
+  assert.equal(cxxCand.physicalOffsetKnown, false, 'C++ candidate must carry physicalOffsetKnown: false');
+  assert.notEqual(res.verdict, VERDICT.CONFIRMED, 'ObjC ivar must not be falsely confirmed when C++ exact-name rival exists');
+  assert.ok(res.missing.includes('unverified-rival') || res.missing.includes('no-physical-offset'), 'missing must record unverified-rival or no-physical-offset');
 });

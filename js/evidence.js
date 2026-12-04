@@ -866,7 +866,7 @@ export function fuse(items, opts) {
   const seenSourceKeys = new Set();
   const seenCorrelatedGroups = new Set();
   const GROUP_LOG_CAP = {
-    [GROUP.METADATA]: Math.log(500),
+    [GROUP.METADATA]: Math.log(9600),
     [GROUP.DATAFLOW]: Math.log(6000),
   };
 

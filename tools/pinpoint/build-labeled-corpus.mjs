@@ -342,8 +342,19 @@ function extractCxxNamedMembers(oracle, world) {
   }
 
   const unique = [];
+  const allCxxMembers = [];
   for (const fieldName of [...memberCandidates.keys()].sort(cmpStr)) {
     const byClass = memberCandidates.get(fieldName);
+    for (const entry of byClass.values()) {
+      allCxxMembers.push({
+        className: entry.className,
+        name: entry.fieldName,
+        offset: null,
+        size: null,
+        rawType: entry.rawType || null,
+        source: 'cxx',
+      });
+    }
     if (byClass.size !== 1) continue;
     const entry = [...byClass.values()][0];
     unique.push({
@@ -355,6 +366,7 @@ function extractCxxNamedMembers(oracle, world) {
   return {
     totalCxxSymbols: sortedRaw.length,
     uniqueMembers: unique,
+    cxxMembers: allCxxMembers,
   };
 }
 
@@ -1070,6 +1082,7 @@ async function buildSingleTarget(target, options) {
         goal,
         fields: world.fields,
         swiftModel: swiftData.swiftModel,
+        cxxMembers: cxxMembers.cxxMembers,
         program: world.program,
         symbols: world.symbols,
         strings: world.strings,

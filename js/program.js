@@ -286,7 +286,7 @@ export function mergeProgramScans(scans = [], options = {}) {
   const singleScan = ordered.length === 1 && callAvailable <= callsLimit && refAvailable <= refsLimit ? ordered[0] : null;
   let callFrom, callTo, callKind = null, refFrom, refTo, refKind;
   let callKindIncomplete = false;
-  const anyHasCallKind = ordered.some((s) => s.callKind != null && s.callKind.length > 0);
+  const anyHasCallKind = ordered.some((s) => s.callKind != null);
   const encodeCallKind = (ck) => (ck === 1 || ck === 'tail' ? 1 : (ck === 2 || ck === 'indirect-resolved' ? 2 : (ck === 0 || ck === 'direct' ? 0 : 255)));
   let ci=0, ri=0;
   if (singleScan) {
@@ -613,10 +613,13 @@ export class ProgramIndex {
     return completeness(out, this.callsCapped, 'calls', queryLimited, this.queryIncompleteReason);
   }
   _directEdgeKindAt(index) {
-    if (this.callKind && index < this.callKind.length) {
+    if (this.callKind != null) {
+      if (index >= this.callKind.length) return null;
       const ck = this.callKind[index];
+      if (ck === 0 || ck === 'direct') return EDGE_KINDS.DIRECT;
       if (ck === 1 || ck === 'tail') return EDGE_KINDS.TAIL;
       if (ck === 2 || ck === 'indirect-resolved') return EDGE_KINDS.INDIRECT_RESOLVED;
+      return null;
     }
     return EDGE_KINDS.DIRECT;
   }
@@ -705,6 +708,7 @@ export class ProgramIndex {
         const site = this.callFrom[k];
         const caller = this.functionStartOf(site);
         const kind = this._directEdgeKindAt(k);
+        if (!kind) continue;
         const how = kind === EDGE_KINDS.TAIL
           ? 'tail-branch'
           : (kind === EDGE_KINDS.INDIRECT_RESOLVED ? 'indirect-resolved-call' : 'direct-call');
@@ -1129,7 +1133,7 @@ export class ProgramIndex {
         if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
         const to = this.callTo[i];
         const kind = this._directEdgeKindAt(i);
-        if (!includeSet.has(kind)) continue;
+        if (!kind || !includeSet.has(kind)) continue;
         const how = kind === EDGE_KINDS.TAIL
           ? 'tail-branch'
           : (kind === EDGE_KINDS.INDIRECT_RESOLVED ? 'indirect-resolved-call' : 'direct-call');
