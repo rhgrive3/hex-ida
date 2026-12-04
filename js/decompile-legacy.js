@@ -3908,6 +3908,15 @@ function normalizeKnownCallArgs(calleeName, rawArgMap, ctx, row, readRegs = null
   const out = [];
   for (let i = 0; i < arity; i++) {
     const text = gpArgAt(i);
+    if (paramTypes && paramTypes[i] === 'ptr' && ctx?.types?.args) {
+      const incoming = Array.isArray(ctx.model?.argRegs) && ctx.model.argRegs.includes(i);
+      if (incoming && text === argName(i, ctx)) {
+        const argRec = ctx.types.args.find((a) => a && a.reg === 'x' + i);
+        if (argRec && (argRec.type === 'int64' || argRec.type === 'uint64' || argRec.type === 'unknown')) {
+          argRec.type = 'void *';
+        }
+      }
+    }
     out.push(text);
     if (readRegs && text === varOf('x' + i, ctx)) readRegs.push('x' + i);
   }

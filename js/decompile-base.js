@@ -371,7 +371,11 @@ function reachableBlockSet(ir) {
 }
 
 function isEmptySyntheticBlock(b) {
-  return !b || (!(b.insts?.length) && !(b.phis?.length) && !(b.memPhis?.length));
+  if (!b) return true;
+  if (b.insts?.length || b.phis?.length || b.memPhis?.length) return false;
+  if (b.isExit && !(b.succ?.length) && !(b.pred?.length)) return true;
+  if (Number.isInteger(b.startRow) && Number.isInteger(b.endRow) && b.endRow >= b.startRow) return false;
+  return true;
 }
 
 function detachedBlockComponents(ir, reachable) {

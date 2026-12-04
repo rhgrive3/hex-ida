@@ -42,12 +42,13 @@ test('#4159 commutative inner operand order preserves value and bound roles', ()
   assert.equal(maxResult.high.value, 100n);
 });
 
-test('#4159 the redundant shared-argument spelling keeps its historical result', () => {
-  const inner = expr.intrinsic('max', [x, low], 32, true);
-  const root = expr.intrinsic('min', [x, inner], 32, true);
-  const result = recognizeClamp(root);
-  assert.equal(result?.kind, 'clamp');
-  assert.equal(result.value.name, 'x');
+test('#4159 absorption law min(x, max(x, low)) and max(x, min(x, high)) are rejected as non-clamp (A04-28)', () => {
+  const innerMin = expr.intrinsic('max', [x, low], 32, true);
+  const rootMin = expr.intrinsic('min', [x, innerMin], 32, true);
+  assert.equal(recognizeClamp(rootMin), null);
+  const innerMax = expr.intrinsic('min', [x, high], 32, true);
+  const rootMax = expr.intrinsic('max', [x, innerMax], 32, true);
+  assert.equal(recognizeClamp(rootMax), null);
 });
 
 test('#4159 ambiguous structures fail closed', () => {

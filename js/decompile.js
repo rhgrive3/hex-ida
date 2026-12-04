@@ -729,6 +729,11 @@ export function decompile(model, opts = {}) {
   } else {
     jsRes = applyFallbackStackFrameLift(baseDecompile(model, opts), model, opts);
   }
+  if (jsRes && typeof jsRes === 'object' && !Object.isFrozen(jsRes)) {
+    jsRes.engine = 'js';
+    jsRes.fallbackReason = fallbackReason ?? 'wasm_rejected';
+    return jsRes;
+  }
   return {
     ...jsRes,
     engine: 'js',

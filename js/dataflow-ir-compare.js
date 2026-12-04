@@ -173,7 +173,7 @@ export function findIrConstantComparisons(model, opts, precomputedIr = null) {
   const out = [];
   for (const inst of ir.instructions || []) {
     if (inst.op !== OP.CMP) continue;
-    if ((inst.sub && inst.sub !== 'sub') || inst.extra?.conditional === true || inst.extra?.float === true) continue;
+    if ((inst.sub && inst.sub !== 'sub') || inst.extra?.float === true) continue;
     const pair = (inst.args || []).slice(0, 2).filter((a) => a && a.value);
     if (pair.length !== 2) continue;
 
