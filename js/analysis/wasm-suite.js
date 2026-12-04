@@ -249,6 +249,15 @@ function buildHtFromNodes(nodes, numNodes, minNodeNum, htMask) {
   return ht;
 }
 
+// ProgramIndex accepts an omitted kind column as legacy direct calls, but
+// a missing or unknown row in an explicit column is not a proven edge.
+function isProvenCallRow(callKind, index) {
+  if (callKind == null) return true;
+  const kind = callKind[index];
+  return kind === 0 || kind === 1 || kind === 2
+    || kind === 'direct' || kind === 'tail' || kind === 'indirect-resolved';
+}
+
 /**
  * Small, monomorphic hot loop for V8 OSR/TurboFan: merges sorted `callFrom`/`callTo`
  * when all function starts and call sources lie within the same 32-bit `hi` word.
@@ -271,6 +280,7 @@ function mergeCallsSameHiU32(
   b0StartNum,
   b0EndNum,
   fbRegEndNum,
+  callKind,
 ) {
   const baseHiScaled = minHi * U32_SCALE;
   const allInsideB0 = hasProgSym && hasB0 && b0Valid
@@ -330,6 +340,7 @@ function mergeCallsSameHiU32(
 
     if (cEnd - cStart <= CALLEE_LIMIT) {
       for (let k = cStart; k < cEnd; k++) {
+        if (!isProvenCallRow(callKind, k)) continue;
         const k2 = k << 1;
         if (ctU32[k2 + 1] === minHi) {
           const toLo = ctU32[k2];
@@ -367,6 +378,7 @@ function mergeCallsSameHiU32(
       // Exact ProgramIndex.calleesOf(..., 200) parity for functions with >200 call sites.
       const seenAll = new Set();
       for (let k = cStart; k < cEnd; k++) {
+        if (!isProvenCallRow(callKind, k)) continue;
         const k2 = k << 1;
         const toLo = ctU32[k2];
         const toHi = ctU32[k2 + 1];
@@ -433,6 +445,7 @@ function mergeCallsGeneral(
   regLen,
   b0,
   fbRegEnd,
+  callKind,
 ) {
   const seenStamp = new Uint16Array(numNodes);
   let stamp = 0;
@@ -510,6 +523,7 @@ function mergeCallsGeneral(
     }
     if (cEnd - cStart <= CALLEE_LIMIT) {
       for (let k = cStart; k < cEnd; k++) {
+        if (!isProvenCallRow(callKind, k)) continue;
         const to = callTo[k];
         let v = -1;
         if (useInt32Hash) {
@@ -549,6 +563,7 @@ function mergeCallsGeneral(
       // Exact ProgramIndex.calleesOf(..., 200) parity for functions with >200 call sites.
       const seenAll = new Set();
       for (let k = cStart; k < cEnd; k++) {
+        if (!isProvenCallRow(callKind, k)) continue;
         const to = callTo[k];
         if (seenAll.has(to)) continue;
         if (seenAll.size >= CALLEE_LIMIT) continue;
@@ -684,6 +699,7 @@ export function extractCallGraphFromProgram(program, symbols) {
   // Fast 1-pass 2-pointer merge for ProgramIndex with sorted BigUint64Array callFrom/callTo.
   const callFrom = program.callFrom;
   const callTo = program.callTo;
+  const callKind = program.callKind;
   const canUseFastCallMerge = (
     callFrom instanceof BigUint64Array
     && callTo instanceof BigUint64Array
@@ -804,6 +820,7 @@ export function extractCallGraphFromProgram(program, symbols) {
           b0 !== null ? Number(b0.vmAddr) : -1,
           b0 !== null ? Number(b0.vmEnd) : -1,
           fbRegEnd !== null ? Number(fbRegEnd) : -1,
+          callKind,
         );
         return { numNodes, nodes, edgeSrc, edgeDst };
       }
@@ -830,6 +847,7 @@ export function extractCallGraphFromProgram(program, symbols) {
       regLen,
       b0,
       fbRegEnd,
+      callKind,
     );
     return { numNodes, nodes, edgeSrc, edgeDst };
   }

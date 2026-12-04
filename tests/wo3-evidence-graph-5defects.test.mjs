@@ -158,3 +158,55 @@ test('Defect 5: WASM callgraph extraction & attachStructuralIndirectData preserv
   assert.equal(cg.nodes[cg.edgeSrc[0]], fnA);
   assert.equal(cg.nodes[cg.edgeDst[0]], fnB);
 });
+
+for (const mode of ['same-high-word', 'general']) {
+  for (const rawCount of [5, 205]) {
+    test(`typed WASM projection only keeps proven rows: ${mode}, ${rawCount} call sites`, () => {
+      const caller = 0x1000n;
+      // Distinct high words for the generic merger, small offsets for the U32 merger.
+      const startTargets = mode === 'general' ? 0x100000000n : 0x2000n;
+      const targets = Array.from({ length: rawCount }, (_, i) => startTargets + BigInt(i * 4));
+      const functions = [caller, ...targets].map(start => ({ start, end: start + 4n }));
+      functions[0].end = caller + 0x1000n;
+      const symbols = {
+        ...makeSymbols(functions),
+        funcs: BigUint64Array.of(caller, ...targets),
+      };
+      const region = { id: 'text', vmAddr: caller, size: 0x1000n };
+      const scan = {
+        callFrom: BigUint64Array.from(targets, (_, i) => caller + BigInt(4 + i * 4)),
+        callTo: BigUint64Array.from(targets),
+        callKind: Array(rawCount - 1).fill(255),
+      };
+      // The last row is missing a kind; large fixtures put proven rows after
+      // more than 200 untyped rows so those may not consume the edge allowance.
+      const valid = [0, rawCount - 3, rawCount - 2];
+      scan.callKind[valid[0]] = 1;
+      scan.callKind[valid[1]] = 'direct';
+      scan.callKind[valid[2]] = 'indirect-resolved';
+      const graph = new ProgramIndex(scan, symbols, region);
+      const expected = valid.map(i => targets[i]);
+      const outgoing = graph.edgesOf(caller, { direction: 'out' });
+      assert.deepEqual(outgoing.map(edge => edge.to), expected);
+      assert.equal(outgoing.complete, false);
+      const projected = extractCallGraphFromProgram(graph, symbols);
+      assert.deepEqual(Array.from(projected.edgeSrc, i => projected.nodes[i]), [caller, caller, caller]);
+      assert.deepEqual(Array.from(projected.edgeDst, i => projected.nodes[i]), expected);
+    });
+  }
+}
+
+test('typed projection preserves the legacy implicit-direct contract when the entire kind column is absent', () => {
+  const caller = 0x1000n, target = 0x2000n;
+  const symbols = {
+    ...makeSymbols([{ start: caller, end: caller + 0x40n }, { start: target, end: target + 0x40n }]),
+    funcs: BigUint64Array.of(caller, target),
+  };
+  const region = { id: 'text', vmAddr: caller, size: 0x40n };
+  const graph = new ProgramIndex({
+    callFrom: BigUint64Array.of(caller + 4n), callTo: BigUint64Array.of(target),
+  }, symbols, region);
+  const projected = extractCallGraphFromProgram(graph, symbols);
+  assert.deepEqual(Array.from(projected.edgeSrc, i => projected.nodes[i]), [caller]);
+  assert.deepEqual(Array.from(projected.edgeDst, i => projected.nodes[i]), [target]);
+});
