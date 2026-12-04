@@ -18,6 +18,8 @@ export const CROSS_LANE_ROUTES = Object.freeze({
   // PR #9944 restores main green across Phase 8, Phase 7, Phase 6, Phase 11, and runtime owners.
   // Keep the foreign surface exact; the Phase 8 manifest remains unchanged.
   "fix/main-green": Object.freeze([
+    "tests/decompiler/tier-telemetry.test.mjs",
+    "tests/registry/common.json",
     ".circleci/config.yml",
     "cpp/src/engine_runtime.hpp",
     "js/analysis/cocitation-clusters.js",
