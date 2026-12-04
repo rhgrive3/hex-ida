@@ -427,9 +427,18 @@ test('E2E WASM-first: 13 real multi-arch binaries decompile to valid C pseudocod
 
     assert.ok(totalFunctions > 0 && arm64Functions > 0 && x86Functions > 0);
     const wasmCalls = getWasmCallCounts();
-    assert.ok(
-      getWasmCallCount('decompile') >= arm64Functions,
-      `expected getWasmCallCount('decompile') >= ${arm64Functions}, got ${JSON.stringify(wasmCalls)}`,
+    const fallbacks = getFallbackCounts();
+    // PR #9987 IR v2 fail-closed contracts:
+    // - 2 load/store-exclusive functions return HEX_ERR_UNSUPPORTED (decompile:wasm_status_4)
+    // - 3 ObjC method names without allowGeneralObjcWasm fall back via decompile:unsupported_objc_name
+    const expectedFailClosed = (fallbacks['decompile:wasm_status_4'] || 0)
+      + (fallbacks['decompile:unsupported_objc_name'] || 0);
+    assert.equal(fallbacks['decompile:wasm_status_4'] || 0, 2, `expected 2 fail-closed exclusive fallbacks, got ${JSON.stringify(fallbacks)}`);
+    assert.equal(fallbacks['decompile:unsupported_objc_name'] || 0, 3, `expected 3 default-mode ObjC fallbacks, got ${JSON.stringify(fallbacks)}`);
+    assert.equal(
+      getWasmCallCount('decompile') + expectedFailClosed,
+      arm64Functions,
+      `expected WASM + fail-closed == ${arm64Functions}, got wasm=${JSON.stringify(wasmCalls)} fallbacks=${JSON.stringify(fallbacks)}`,
     );
     assert.ok(
       getWasmCallCount('cfg') >= 1 || getWasmCallCount('arm64_decode') >= 1,
@@ -473,8 +482,8 @@ test('E2E regression: ORR / FMOV / MNEG / SMULL / MOVN WASM-first valid C output
     const cases = [
       { name: 'reg_add_w_wasm', words: [0x0b010000, 0xd65f03c0], expectWasm: true },
       { name: 'reg_orr_imm', words: [0xb2401fe0, 0xd65f03c0], expectFallback: true },
-      { name: 'reg_fmov_imm', words: [0x1e6e1000, 0xd65f03c0], expectFallback: true },
-      { name: 'reg_mneg', words: [0x1b01fc00, 0xd65f03c0], expectFallback: true },
+      { name: 'reg_fmov_imm', words: [0x1e6e1000, 0xd65f03c0], expectWasm: true },
+      { name: 'reg_mneg', words: [0x1b01fc00, 0xd65f03c0], expectWasm: true },
       { name: 'reg_smull', words: [0x9b217c00, 0xd65f03c0], expectFallback: true },
       { name: 'reg_movn_w', words: [0x12800000, 0xd65f03c0], expectFallback: true },
       { name: 'reg_movn_x', words: [0x92800000, 0xd65f03c0], expectFallback: true },
