@@ -939,9 +939,10 @@ export class CodeViewer {
     }
 
     this._selLo=this.selAnchor<0?-1:bigMin(this.selAnchor,this.selFocus); this._selHi=this.selAnchor<0?-1:bigMax(this.selAnchor,this.selFocus);
-    const maxLocal=Math.max(0,(this.windowRows||1)-1);
-    const firstLocal=Math.max(0,Math.min(maxLocal,Math.floor(scrollTop/rowH)-OVERSCAN));
-    const count=Math.max(0,Math.min(this.windowRows-firstLocal,Math.ceil(vpH/rowH)+OVERSCAN*2));
+    const windowRows=Number.isSafeInteger(this.windowRows)?Math.max(0,this.windowRows):0;
+    // One past the window is an empty interval, not its last visible row.
+    const firstLocal=Math.max(0,Math.min(windowRows,Math.floor(scrollTop/rowH)-OVERSCAN));
+    const count=Math.min(windowRows-firstLocal,Math.ceil(vpH/rowH)+OVERSCAN*2);
     let startRow,endRow;
     if(this._bigRows()){
       startRow=this.pageRow+BigInt(this.baseRow+firstLocal);

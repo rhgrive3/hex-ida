@@ -232,9 +232,11 @@ export function exportHtmlReport(model = {}, options = {}) {
     ? options.maxBytes
     : DEFAULT_MAX_HTML_BYTES;
 
-  const generatedAt = options.generatedAt instanceof Date
-    ? (Number.isFinite(options.generatedAt.getTime()) ? options.generatedAt.toISOString() : new Date().toISOString())
-    : (options.generatedAt ? String(options.generatedAt) : new Date().toISOString());
+  const providedTime = options.generatedAt;
+  const explicitTime = providedTime instanceof Date
+    ? (Number.isFinite(providedTime.getTime()) ? providedTime.toISOString() : null)
+    : (providedTime ? String(providedTime) : null);
+  const generatedAt = explicitTime ?? new Date().toISOString();
 
   const fileInfo = {
     name: String(model?.fileInfo?.name || model?.binaryName || 'untitled'),

@@ -123,7 +123,7 @@ function collectPatches(app) {
 }
 
 export function collectReport(app, opts = {}) {
-  const { now = new Date() } = (opts && typeof opts === 'object') ? opts : {};
+  const { now } = (opts && typeof opts === 'object') ? opts : {};
   const safeNow = (now instanceof Date && Number.isFinite(now.getTime())) ? now : new Date();
   const info = app?.store?.get?.('fileInfo') || {};
   const sliceIndex = app?.store?.get?.('sliceIndex');
@@ -236,7 +236,7 @@ export function reportHtml(model, opts = {}) {
 }
 
 export function reportFile(app, format = 'html', opts = {}) {
-  const { ja = true, now = new Date() } = (opts && typeof opts === 'object') ? opts : {};
+  const { ja = true, now } = (opts && typeof opts === 'object') ? opts : {};
   const model = collectReport(app, { now });
   const base = String(model.file.name || 'hex').replace(/[\u0000-\u001F\u007F]/g, '').replace(/[\\/:*?"<>|]+/g, '_').replace(/^\.+/, '').replace(/\.\.+/g, '_').trim() || 'hex';
   if (format === 'md') {
