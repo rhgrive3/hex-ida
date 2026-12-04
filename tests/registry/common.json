@@ -8839,13 +8839,7 @@
     {
       "path": "tests/phase11/dex/dex-class-data-field-index-3729.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/dex-class-def-offsets-3751.test.mjs",
@@ -9083,13 +9077,7 @@
     {
       "path": "tests/phase11/dex/issue-7896-synchronized-native-monitor.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/issue-7975-div-int-exception-authority.test.mjs",
