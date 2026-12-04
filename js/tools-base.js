@@ -2108,7 +2108,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
     if (committing) return;
     committing = true;
     try {
-      const staged = await stageInstructionPatch(app, { addr, region, bytes, text, rawHex, lines, source, replacing: activePatch, snap, sheet });
+      const staged = await stageInstructionPatch(app, { addr, region, bytes, text, rawHex, lines, source, snap, sheet });
       if (staged.stale) return;
       if (!staged.ok) { alertDialog(pick('登録できません', 'Cannot stage patch'), staged.error); return; }
       onChange?.();
@@ -2219,16 +2219,13 @@ export async function stagePatchText(app, addr, text, { hex = null } = {}) {
   const asmSupported = capability.supported === true;
   const built = buildPatchInput(mode, text, a, { resolveSymbol: symbolResolver(app), alignment: asmSupported ? 4 : 1 });
   if (!built.ok) return { ok: false, error: built.error };
-  const file = app.store.get('file');
-  const range = validatePatchRange(region, a, asmSupported ? 4 : 1, file && file.size, asmSupported);
-  const replacing = !range.error ? (app.patches?.at?.(range.fileOffset) || null) : null;
   const staged = await stageInstructionPatch(app, {
     addr: a, region, bytes: built.bytes,
     text: mode === 'hex' ? hexOf(built.bytes) : built.lines.join('; '),
     rawHex: mode === 'hex' && !asmSupported,
     lines: mode === 'asm' ? built.lines : null,
     source: mode === 'asm' ? String(text).trim() : null,
-    replacing, snap,
+    snap,
   });
   if (staged.stale) return staged;
   if (!staged.ok) return staged;

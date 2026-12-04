@@ -369,3 +369,28 @@ test('conflicting bulk toggle Undo is atomic and retains the transaction', () =>
   assert.equal(app._undoStack.length, 1);
   assert.equal(app._redoStack.length, 0);
 }));
+
+
+test('direct function analysis does not publish a result after patches changed during a chunk read', async () => {
+  const app = makeMockApp();
+  const fetchChunk = app.backend.fetchChunk.bind(app.backend);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let started;
+  const reading = new Promise((resolve) => { started = resolve; });
+  app.backend.fetchChunk = async (...args) => {
+    started();
+    await gate;
+    return fetchChunk(...args);
+  };
+  app.store.set({ sliceIndex: 0 });
+  app._presentationMatchesFunction = () => true;
+  let overlays = 0;
+  app.viewer = { setBlockOverlay() { overlays++; } };
+  const pending = App.prototype.analyzeFunctionAt.call(app, 0x100000440n);
+  await reading;
+  app.patches.add(0x440n, new Uint8Array([0, 0, 1, 11]), new Uint8Array([31, 32, 3, 213]));
+  release();
+  assert.equal(await pending, null);
+  assert.equal(overlays, 0);
+});

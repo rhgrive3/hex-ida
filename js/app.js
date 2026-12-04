@@ -1817,10 +1817,12 @@ export class App {
     if(endRow<startRow)return null;
     const epoch = this.backend.gen;
     const seq = this._analyzeSeq = (Number.isSafeInteger(this._analyzeSeq) ? this._analyzeSeq : 0) + 1;
+    const patches = this.patches;
+    const patchVersion = patches?.version;
     try {
-      const effectiveBackend = patchedBackendFor(this.backend, this.patches, this.store.get('regions') || [region]);
+      const effectiveBackend = patchedBackendFor(this.backend, patches, this.store.get('regions') || [region]);
       const res=await analyzeFunctionCached(effectiveBackend,region,startRow,endRow,sym);
-      if(epoch!==this.backend.gen || this.store.get('sliceIndex')<0 || this.executableRegionFor(range.start)!==region)return null;
+      if(epoch!==this.backend.gen || this.store.get('sliceIndex')<0 || this.executableRegionFor(range.start)!==region || this.patches!==patches || patches?.version!==patchVersion)return null;
       let out=res;
       let completeness={complete:range.complete!==false,reason:range.reason||null,provenance:range.provenance,regionId:region.id};
       if(!res?.truncated && range.complete===false && range.reason==='function-end-unproven' && res?.model){
@@ -3029,8 +3031,12 @@ export class App {
     const wrap = (method) => {
       const orig = patches[method].bind(patches);
       patches[method] = (...args) => {
+        const previousVersion = patches.version;
         const result = orig(...args);
+        if (patches.version === previousVersion) return result;
         if (this.patches === patches) {
+          this.semantic = null;
+          this.viewer?.clearBlockOverlay?.();
           this.viewer?.invalidate?.();
           this.__hexDecompileCache?.clear?.();
           this._pseudocodeCache?.clear?.();
