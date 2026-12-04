@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { buildSemanticModel } from '../js/blocks.js';
 import { decompile } from '../js/decompile.js';
 import { decompile as baseDecompile } from '../js/decompile-base.js';
 import { idaStyleLines } from '../js/decompiler/ida-style.js';
@@ -99,6 +100,40 @@ test('baseDecompile does not fall back to legacyDecompile when an unreachable IR
   assert.equal(res.semantic, true, res.warnings?.join('\n'));
   assert.equal(res.legacyFallback, undefined);
   assert.doesNotMatch((res.warnings || []).join('\n'), /disconnected or indirect targets/);
+});
+
+test('baseDecompile does not elide a real detached exit with an empty legacy IR block', () => {
+  const raw = [
+    { mn: 'mov', ops: 'w0, #1' },
+    { mn: 'ret', ops: '' },
+    { mn: 'mov', ops: 'w0, #2' },
+    { mn: 'ret', ops: '' },
+  ].map((insn, row) => ({ ...insn, row, address: BASE + BigInt(row * 4) }));
+  const rowOfAddress = (addr) => {
+    const offset = BigInt(addr) - BASE;
+    return offset >= 0n && offset < BigInt(raw.length * 4) ? Number(offset / 4n) : null;
+  };
+  const addrOfRow = (row) => raw[row]?.address ?? null;
+  const model = buildSemanticModel(raw, { startRow: 0, endRow: raw.length - 1, rowOfAddress, addrOfRow });
+  assert.deepEqual(model.basicBlocks.map((b) => [b.startRow, b.endRow]), [[0, 1], [2, 3]]);
+  const entryReturn = { id: 'i0', op: 'RET', row: 1, address: BASE + 4n };
+  const ir = {
+    entry: 0,
+    blocks: [
+      { index: 0, startRow: 0, endRow: 1, succ: [], pred: [], insts: [entryReturn], phis: [], memPhis: [], isEntry: true, isExit: true },
+      { index: 1, startRow: 2, endRow: 3, succ: [], pred: [], insts: [], phis: [], memPhis: [], isEntry: false, isExit: true },
+    ],
+    instructions: [entryReturn],
+  };
+  const res = baseDecompile(model, {
+    addr: BASE,
+    ir,
+    rowOfAddress,
+    addrOfRow,
+  });
+  assert.equal(res.semantic, false);
+  assert.equal(res.legacyFallback, true);
+  assert.match((res.warnings || []).join('\n'), /disconnected or indirect targets use the isolated faithful fallback/);
 });
 
 test('decompile handles ObjC class method with allowGeneralObjcWasm without fallback', () => {

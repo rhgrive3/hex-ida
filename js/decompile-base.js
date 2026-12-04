@@ -370,18 +370,27 @@ function reachableBlockSet(ir) {
   return seen;
 }
 
-function isEmptySyntheticBlock(b) {
-  if (!b) return true;
-  if (b.insts?.length || b.phis?.length || b.memPhis?.length) return false;
-  if (b.isExit && !(b.succ?.length) && !(b.pred?.length)) return true;
-  if (Number.isInteger(b.startRow) && Number.isInteger(b.endRow) && b.endRow >= b.startRow) return false;
-  return true;
+function sourceBlockExtentKey(block) {
+  if (!Number.isInteger(block?.startRow) || !Number.isInteger(block?.endRow) || block.endRow < block.startRow) return null;
+  return `${block.startRow}:${block.endRow}`;
 }
 
-function detachedBlockComponents(ir, reachable) {
+function isEmptySyntheticBlock(b, physicalBlockExtents) {
+  if (!b) return true;
+  if (b.insts?.length || b.phis?.length || b.memPhis?.length) return false;
+  const extent = sourceBlockExtentKey(b);
+  if (b.isExit && !(b.succ?.length) && !(b.pred?.length)) {
+    // Legacy lowering can leave an unreachable physical exit without IR.
+    // A synthetic exit may reuse a row number, but has no source block extent.
+    return extent == null || !physicalBlockExtents.has(extent);
+  }
+  return extent == null;
+}
+
+function detachedBlockComponents(ir, reachable, physicalBlockExtents) {
   const detached = new Set(
     (ir?.blocks || [])
-      .filter((b) => !reachable.has(b.index) && !isEmptySyntheticBlock(b))
+      .filter((b) => !reachable.has(b.index) && !isEmptySyntheticBlock(b, physicalBlockExtents))
       .map((b) => b.index),
   );
   if (!detached.size) return [];
@@ -450,11 +459,11 @@ function componentRows(ir, component) {
  * components with explicit runtime EH evidence as exception-only. Any other
  * disconnected component keeps the historical whole-function safe fallback.
  */
-function detachedExceptionComponents(result, model, opts) {
+function detachedExceptionComponents(result, model, opts, physicalBlockExtents) {
   const ir = result?.ir;
   if (!ir?.blocks?.length) return { reachable: new Set(), components: [], allException: true };
   const reachable = reachableBlockSet(ir);
-  const components = detachedBlockComponents(ir, reachable);
+  const components = detachedBlockComponents(ir, reachable, physicalBlockExtents);
   if (!components.length) return { reachable, components: [], allException: true };
   const classified = components.map((blocks) => {
     const rows = componentRows(ir, blocks);
@@ -626,7 +635,7 @@ export function hasBalancedBracesForTesting(lines) {
   return hasBalancedBraces(lines);
 }
 
-function graftDetachedExceptionRegions(model, semanticModel, opts, semantic, classification, getLegacy) {
+function graftDetachedExceptionRegions(model, semanticModel, opts, semantic, classification, getLegacy, physicalBlockExtents) {
   if (!classification.components.length || !classification.allException) return null;
   const closeCheck = semantic.lines?.findLastIndex?.((l) => l.kind === 'ctrl' && l.text === '}') ?? -1;
   if (closeCheck < 0) return null;
@@ -670,7 +679,7 @@ function graftDetachedExceptionRegions(model, semanticModel, opts, semantic, cla
       if (!detachedBlocks.has(succ) && classification.reachable.has(succ)) {
         if (!ensureSemanticLabel(semantic, semanticModel, opts, succ)) {
           const succBlock = semantic.ir.blocks[succ];
-          if (succBlock && !isEmptySyntheticBlock(succBlock)) {
+          if (succBlock && !isEmptySyntheticBlock(succBlock, physicalBlockExtents)) {
             semantic.lines = savedLines;
             return null;
           }
@@ -777,8 +786,10 @@ export function decompile(model, opts = {}) {
       const reachable = result.coverage?.reachable ?? total;
       if (total > reachable) {
         const reachableSet = reachableBlockSet(result.ir);
+        const sourceBlocks = Array.isArray(semanticModel?.basicBlocks) ? semanticModel.basicBlocks : [];
+        const physicalBlockExtents = new Set(sourceBlocks.map(sourceBlockExtentKey).filter((key) => key != null));
         const nonEmptyUncovered = (result.ir?.blocks || []).filter(
-          (b) => !reachableSet.has(b.index) && !isEmptySyntheticBlock(b),
+          (b) => !reachableSet.has(b.index) && !isEmptySyntheticBlock(b, physicalBlockExtents),
         );
         if (nonEmptyUncovered.length === 0) {
           total = reachable;
@@ -788,9 +799,9 @@ export function decompile(model, opts = {}) {
             result.coverage.missing = 0;
           }
         } else {
-          const detached = detachedExceptionComponents(result, semanticModel, semanticOpts);
+          const detached = detachedExceptionComponents(result, semanticModel, semanticOpts, physicalBlockExtents);
           if (detached.allException && detached.components.length) {
-            const mixed = graftDetachedExceptionRegions(model, semanticModel, semanticOpts, result, detached, getLegacy);
+            const mixed = graftDetachedExceptionRegions(model, semanticModel, semanticOpts, result, detached, getLegacy, physicalBlockExtents);
             if (mixed) result = mixed;
             else {
               return finalize(augmentLegacy(
