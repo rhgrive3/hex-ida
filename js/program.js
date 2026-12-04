@@ -950,7 +950,14 @@ export class ProgramIndex {
             const site = toBigIntAddr(cs.site ?? cs.addr);
             const fn = toBigIntAddr(cs.caller) ?? (site != null ? this.functionStartOf(site) : null);
             if (fn == null) continue;
-            const isUniqueOverride = Boolean(cs.hierarchyComplete === true && (cs.uniqueOverride === true || cs.overrideCount === 1));
+            const isUniqueOverride = Boolean(
+              (cs.uniqueOverride === true || (cs.hierarchyComplete === true && cs.overrideCount === 1))
+              && cs.uniqueOverride !== false
+              && cs.hierarchyComplete !== false
+              && !cs.subclassOverrides
+              && (cs.overrideCount == null || cs.overrideCount === 1)
+              && (csTarget === targetAddr || slotInfo != null)
+            );
             const kind = isUniqueOverride ? EDGE_KINDS.INDIRECT_RESOLVED : EDGE_KINDS.VTABLE_SLOT;
             const how = isUniqueOverride ? 'vtable-unique-override' : 'vtable-blr-slot';
             record(fn, site ?? fn, kind, {
@@ -1207,7 +1214,13 @@ export class ProgramIndex {
           const slotInfo = (csVt != null && cs.slotIndex != null) ? vtSlotMap.get(`${csVt}:${cs.slotIndex}`) : null;
           const to = toBigIntAddr(cs.target ?? cs.callee) ?? slotInfo?.target ?? null;
           if (to == null) continue;
-          const isUniqueOverride = Boolean(cs.hierarchyComplete === true && (cs.uniqueOverride === true || cs.overrideCount === 1));
+          const isUniqueOverride = Boolean(
+            (cs.uniqueOverride === true || (cs.hierarchyComplete === true && cs.overrideCount === 1))
+            && cs.uniqueOverride !== false
+            && cs.hierarchyComplete !== false
+            && !cs.subclassOverrides
+            && (cs.overrideCount == null || cs.overrideCount === 1)
+          );
           const kind = isUniqueOverride ? EDGE_KINDS.INDIRECT_RESOLVED : EDGE_KINDS.VTABLE_SLOT;
           const how = isUniqueOverride ? 'vtable-unique-override' : 'vtable-blr-slot';
           recordOut(to, site ?? startAddr, kind, {
