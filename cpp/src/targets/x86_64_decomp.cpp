@@ -340,6 +340,13 @@ struct LiftBuilder {
     if (width <= 32u && reg < 16u && reg32_raw[reg] != 0u) return reg_val[reg];
     return read_reg(reg);
   }
+  // Register operand of a CMP/TEST at width `width`: an 8/16/32-bit compare reads only the
+  // low bits (SDM CMP: the operands have the instruction's operand size).
+  uint32_t read_reg_cmp(uint8_t reg, uint16_t width) {
+    const uint32_t v = read_reg_w(reg, static_cast<uint8_t>(width));
+    if (v == CEMIT_IR_NO_VAL || width >= 64u) return v;
+    return emit_inst(CEMIT_IR_UNOP, CEMIT_UN_ZEXT, width, v, CEMIT_IR_NO_VAL, 0u, cur_pc, true);
+  }
   uint32_t alloc_dst_for_reg(uint8_t reg) {
     if (multi_block && reg < 16u && reg_fixed_var[reg] != CEMIT_IR_NO_VAL) {
       return reg_fixed_var[reg];
@@ -594,8 +601,8 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
     if ((d.opcode == 0x80u || d.opcode == 0x81u || d.opcode == 0x83u) &&
         (d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u) {
       if (mod == 3u && is_high8_reg(d, d.rm, d.op_size)) return false;
-      uint32_t lv = (mod == 3u) ? b.read_reg(d.rm) : b.read_mem_operand(d, w);
-      if (lv == CEMIT_IR_NO_VAL) return false;
+      uint32_t lv = (mod == 3u) ? b.read_reg_cmp(d.rm, w) : b.read_mem_operand(d, w);
+      if (b.oom || lv == CEMIT_IR_NO_VAL) return false;
       uint64_t imm_val = static_cast<uint64_t>(d.imm);
       if (w == 8u) imm_val &= 0xffULL;
       else if (w == 16u) imm_val &= 0xffffULL;
@@ -617,16 +624,16 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
       uint32_t lv = CEMIT_IR_NO_VAL;
       uint32_t rv = CEMIT_IR_NO_VAL;
       if (mod == 3u) {
-        lv = b.read_reg(lhs_is_rm ? d.rm : d.reg);
-        rv = b.read_reg(lhs_is_rm ? d.reg : d.rm);
+        lv = b.read_reg_cmp(lhs_is_rm ? d.rm : d.reg, w);
+        rv = b.read_reg_cmp(lhs_is_rm ? d.reg : d.rm, w);
       } else if (lhs_is_rm) {
         lv = b.read_mem_operand(d, w);
-        rv = b.read_reg(d.reg);
+        rv = b.read_reg_cmp(d.reg, w);
       } else {
-        lv = b.read_reg(d.reg);
+        lv = b.read_reg_cmp(d.reg, w);
         rv = b.read_mem_operand(d, w);
       }
-      if (lv == CEMIT_IR_NO_VAL || rv == CEMIT_IR_NO_VAL) return false;
+      if (b.oom || lv == CEMIT_IR_NO_VAL || rv == CEMIT_IR_NO_VAL) return false;
       b.has_cmp = true;
       b.cmp_lhs = lv;
       b.cmp_rhs = rv;
@@ -635,8 +642,8 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
     }
     // cmp al/rax, imm (3C/3D)
     if ((d.opcode == 0x3cu || d.opcode == 0x3du) && (d.flags & HEX_X86_FLAG_HAS_IMM) != 0u) {
-      const uint32_t lv = b.read_reg(0u);
-      if (lv == CEMIT_IR_NO_VAL) return false;
+      const uint32_t lv = b.read_reg_cmp(0u, w);
+      if (b.oom || lv == CEMIT_IR_NO_VAL) return false;
       uint64_t imm_val = static_cast<uint64_t>(d.imm);
       if (w == 8u) imm_val &= 0xffULL;
       else if (w == 16u) imm_val &= 0xffffULL;
@@ -653,8 +660,8 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
     if ((d.opcode == 0x84u || d.opcode == 0x85u) &&
         (d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u && mod == 3u && d.reg == d.rm) {
       if (is_high8_reg(d, d.reg, d.op_size)) return false;
-      const uint32_t lv = b.read_reg(d.reg);
-      if (lv == CEMIT_IR_NO_VAL) return false;
+      const uint32_t lv = b.read_reg_cmp(d.reg, w);
+      if (b.oom || lv == CEMIT_IR_NO_VAL) return false;
       const uint32_t rv = b.emit_const(w, 0u, d.pc);
       if (b.oom) return false;
       b.has_cmp = true;
