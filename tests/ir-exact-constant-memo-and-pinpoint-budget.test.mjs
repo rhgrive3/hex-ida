@@ -8,7 +8,7 @@ import {
   PER_FUNCTION_BUDGET_EXCEEDED_REASON,
 } from '../js/pinpoint.js';
 import { compileGoal } from '../js/goalc.js';
-import { makePinpointAnalyzer } from '../js/ui/pinpoint-runtime.js';
+import { createPinpointWorkerClient, makePinpointAnalyzer } from '../js/ui/pinpoint-runtime.js';
 
 test('propagateExactLegacyConstants memoizes 60-level diamond DAG (< 50ms) with exact constants and preserved observations', () => {
   const levels = 60;
@@ -387,6 +387,55 @@ function createPinpointFixture(region, backend) {
   return { symbols, program, app };
 }
 
+
+test('pinpoint cold-start abort drops undispatched work, then reuses the ready worker', async () => {
+  const workers = [];
+  class FakeWorker extends EventTarget {
+    constructor() { super(); this.sent = []; this.killed = 0; workers.push(this); }
+    emit(data) { this.dispatchEvent(new MessageEvent('message', { data })); }
+    postMessage(data) { this.sent.push(data); }
+    terminate() { this.killed++; }
+  }
+  const client = createPinpointWorkerClient({ WorkerCtor: FakeWorker, idleTimeoutMs: 0 });
+  const ac = new AbortController();
+  const aborted = client.run({ addr: 0x10n, rows: {}, signal: ac.signal });
+  const survivor = client.run({ addr: 0x20n, rows: {} });
+  assert.equal(workers.length, 1);
+  const [worker] = workers;
+  assert.deepEqual(worker.sent, []);
+  ac.abort('cancel-before-ready');
+  await assert.rejects(aborted, err => err?.reason === 'cancel-before-ready');
+  assert.equal(worker.killed, 0);
+  worker.emit({ type: 'pinpoint-ready' });
+  assert.deepEqual(worker.sent.map(message => message.addr), [0x20n]);
+  worker.emit({ id:worker.sent[0].id, ok:true, result:'finished' });
+  assert.equal(await survivor, 'finished');
+  client.dispose();
+  assert.equal(worker.killed, 1);
+});
+
+test('closing the sheet during module boot rejects promptly and only kills the idle worker once ready', async () => {
+  let worker;
+  class FakeWorker extends EventTarget {
+    constructor() { super(); this.sent = []; this.killed = 0; worker = this; }
+    emit(data) { this.dispatchEvent(new MessageEvent('message', { data })); }
+    postMessage(data) { this.sent.push(data); }
+    terminate() { this.killed++; }
+  }
+  const client = createPinpointWorkerClient({ WorkerCtor: FakeWorker, idleTimeoutMs: 0 });
+  const first = client.run({ addr: 0x10n, rows: {} });
+  const second = client.run({ addr: 0x20n, rows: {} });
+  client.dispose('sheet-destroyed');
+  await Promise.all([first,second].map(pending => assert.rejects(pending, err => err?.reason === 'sheet-destroyed')));
+  assert.deepEqual(worker.sent, []);
+  assert.equal(worker.killed, 0);
+  worker.emit({ type: 'pinpoint-ready' });
+  worker.emit({ type: 'pinpoint-ready' });
+  assert.equal(worker.killed, 1);
+  assert.deepEqual(worker.sent, []);
+  await assert.rejects(client.run({ addr: 0x30n, rows: {} }), err => err?.name === 'AbortError');
+});
+
 test('pinpoint worker happy path: executes real pinpoint-worker.js off-thread over structuredClone and returns exact IR model', async () => {
   const region = { id: 'text', vmAddr: 0x1000n, size: 0x4000n };
   const backend = createArm64CryptoBackend(region);
@@ -402,6 +451,7 @@ test('pinpoint worker happy path: executes real pinpoint-worker.js off-thread ov
       workerEvents.push({ type: 'spawn', url: this.url, opts });
     }
     addEventListener(type, fn) {
+      if (type === 'message') queueMicrotask(() => fn({ data:{ type:'pinpoint-ready' } }));
       if (!this.listeners.has(type)) this.listeners.set(type, new Set());
       this.listeners.get(type).add(fn);
     }
@@ -472,6 +522,7 @@ test('pinpoint worker hard timeout: perFunctionBudgetMs calls worker.terminate()
       spawnedWorkers.push(this);
     }
     addEventListener(type, fn) {
+      if (type === 'message') queueMicrotask(() => fn({ data:{ type:'pinpoint-ready' } }));
       if (!this.listeners.has(type)) this.listeners.set(type, new Set());
       this.listeners.get(type).add(fn);
     }
@@ -548,7 +599,9 @@ test('pinpoint worker caller AbortSignal immediately calls worker.terminate() an
 
   let terminated = 0;
   class HangingWorker {
-    addEventListener() {}
+    addEventListener(type, fn) {
+      if (type === 'message') queueMicrotask(() => fn({ data:{ type:'pinpoint-ready' } }));
+    }
     postMessage() {}
     terminate() { terminated++; }
   }
@@ -593,7 +646,9 @@ test('pinpoint worker fallback: gracefully falls back to in-thread analyzeFuncti
 
   // Case 2: Worker postMessage throws DataCloneError
   class UncloneableWorker {
-    addEventListener() {}
+    addEventListener(type, fn) {
+      if (type === 'message') queueMicrotask(() => fn({ data:{ type:'pinpoint-ready' } }));
+    }
     postMessage() {
       throw new Error('DataCloneError: could not be cloned');
     }
@@ -635,6 +690,7 @@ test('pinpoint worker FIFO serialization: concurrent call #1 timeout terminates 
       spawnedWorkers.push(this);
     }
     addEventListener(type, fn) {
+      if (type === 'message') queueMicrotask(() => fn({ data:{ type:'pinpoint-ready' } }));
       if (!this.listeners.has(type)) this.listeners.set(type, new Set());
       this.listeners.get(type).add(fn);
     }
@@ -703,6 +759,7 @@ test('pinpoint worker queued abort, abortable collectWorkerRows, and parentSigna
         spawnedWorkers.push(this);
       }
       addEventListener(type, fn) {
+        if (type === 'message') queueMicrotask(() => fn({ data:{ type:'pinpoint-ready' } }));
         if (!this.listeners.has(type)) this.listeners.set(type, new Set());
         this.listeners.get(type).add(fn);
       }

@@ -380,7 +380,7 @@ function wordSequenceMatches(haystack, needle) {
 
 /** needle の語のうち、avoid 範囲の外で何割が haystack に入っているか。 */
 function wordCoverage(haystack, needle, blocked = [], stems = true) {
-  const words = needle.split(' ').filter((w) => w.length >= 2);
+  const words = needle.split(' ').filter(Boolean);
   if (!words.length) return 0;
   const have = new Set();
   for (const match of haystack.matchAll(/\S+/g)) {

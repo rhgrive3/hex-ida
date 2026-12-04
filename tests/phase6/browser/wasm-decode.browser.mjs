@@ -362,13 +362,20 @@ try {
       assert.equal(row.completeness, 'exact-with-intrinsic');
       assert.equal(row.memoryWrite?.scope, 'accesses', 'retain the explicit SGDT memory evidence');
       assert.ok(row.memoryWrite.accesses.some((access) => access.widthBits === 80));
-    } else {
+    } else if (row.family === 'sgdt') {
       assert.equal(row.completeness, 'partial', `${engine}:${row.family}: unproven system state`);
       assert.equal(row.controlKind, 'unknown', `${row.family}: no invented trap/fallthrough`);
       assert.equal(row.terminalizedBy, null);
       assert.equal(row.reason, 'x86-extended-system-family-requires-dedicated-semantics');
-      assert.notEqual(row.memoryRead?.scope, 'none', `${row.family}: no invented memory absence`);
-      assert.notEqual(row.memoryWrite?.scope, 'none', `${row.family}: no invented memory absence`);
+    } else {
+      assert.equal(row.completeness, 'exact-with-intrinsic', `${engine}:${row.family}: dedicated system semantics`);
+      assert.notEqual(row.controlKind, 'unknown', `${row.family}: dedicated control effect`);
+      assert.notEqual(row.controlKind, 'trap', `${row.family}: no invented trap`);
+      assert.equal(row.terminalizedBy, null);
+      if (['iret', 'iretd', 'iretq', 'saveprevssp'].includes(row.family)) {
+        assert.notEqual(row.memoryRead?.scope, 'none', `${row.family}: no invented memory absence`);
+        assert.notEqual(row.memoryWrite?.scope, 'none', `${row.family}: no invented memory absence`);
+      }
     }
   }
   assert.equal(result.flagTransfers.length, FLAG_TRANSFER_CASES.length);

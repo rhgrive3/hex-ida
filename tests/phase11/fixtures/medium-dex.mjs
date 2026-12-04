@@ -122,7 +122,8 @@ export function buildDex(options = {}) {
     const ownedFields=fields.map((f,i)=>({f,i})).filter(({f})=>f.owner==null?f.classType===name:f.owner===name);
     const statics=ownedFields.filter(({f})=>f.static!==false), instances=ownedFields.filter(({f})=>f.static===false);
     const ownedMethods=methods.map((m,i)=>({m,i})).filter(({m})=>m.defined!==false && m.classType===name);
-    const direct=ownedMethods.filter(({m})=>!m.virtual), virtual=ownedMethods.filter(({m})=>m.virtual);
+    const isVirtual = (m) => m.virtual != null ? Boolean(m.virtual) : (((m.flags ?? 9) & 0x1000a) === 0);
+    const direct=ownedMethods.filter(({m})=>!isVirtual(m)), virtual=ownedMethods.filter(({m})=>isVirtual(m));
     emit([...uleb(statics.length),...uleb(instances.length),...uleb(direct.length),...uleb(virtual.length)]);
     for(const list of [statics,instances]) {let previous=0; for(const {f,i}of list){emit([...uleb(i-previous),...uleb(f.flags??(f.static===false?1:9))]);previous=i;}}
     for(const list of [direct,virtual]) {let previous=0; for(const {m,i}of list){emit([...uleb(i-previous),...uleb(m.flags??9),...uleb(codeOffsets[i])]);previous=i;}}

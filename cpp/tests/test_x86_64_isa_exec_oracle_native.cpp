@@ -393,6 +393,25 @@ struct OracleSlot {
   uint8_t mem[kMemSize];
 };
 
+// Preserve the CPU's SIGFPE at the machine-code boundary. ASan may inherit a
+// SIGFPE handler in this forked child that converts an architectural trap to an
+// ordinary exit; waitpid() then cannot distinguish the trap from a harness error.
+// Limit the default disposition to this call and restore it on ordinary returns.
+uint64_t call_oracle_instruction(OracleFn fn, uint64_t a, const Input& in) {
+  struct sigaction raw_fpe {};
+  struct sigaction saved_fpe {};
+  raw_fpe.sa_handler = SIG_DFL;
+  if (sigemptyset(&raw_fpe.sa_mask) != 0 ||
+      sigaction(SIGFPE, &raw_fpe, &saved_fpe) != 0) {
+    _exit(1);
+  }
+  const uint64_t value = fn(a, in.v[1], in.v[2], in.v[3]);
+  if (sigaction(SIGFPE, &saved_fpe, nullptr) != 0) {
+    _exit(1);
+  }
+  return value;
+}
+
 // Child side of one oracle run. Never returns.
 [[noreturn]] void oracle_child(OracleFn fn, const Input& in, bool mem, OracleSlot* slot) {
   struct rlimit no_core = {0, 0};
@@ -401,10 +420,10 @@ struct OracleSlot {
   if (mem) {
     alignas(16) uint8_t buf[kMemSize];
     fill_mem_pattern(buf);
-    slot->rax = fn(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf)), in.v[1], in.v[2], in.v[3]);
+    slot->rax = call_oracle_instruction(fn, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf)), in);
     std::memcpy(slot->mem, buf, kMemSize);
   } else {
-    slot->rax = fn(in.v[0], in.v[1], in.v[2], in.v[3]);
+    slot->rax = call_oracle_instruction(fn, in.v[0], in);
   }
   _exit(0);
 }

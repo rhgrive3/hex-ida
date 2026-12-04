@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { getHexEngineExports } from '../../js/core/hex-engine-wasm.js';
 
 const HEX_OK = 0;
+const HEX_ERR_UNSUPPORTED = 4;
 const HEX_EMIT_FLAG_NONE = 0;
 const HEX_EMIT_FLAG_JS_PARITY = 1;
 const HEX_EMIT_FLAG_DISABLE_IR_PIPELINE = 2;
@@ -144,8 +145,11 @@ test('tier telemetry reports unified PASS_IR_PIPELINE (13) across all ARM64 cate
       expectedTier: TIER.PASS_IR_PIPELINE,
     },
     {
+      // sdiv x0, x0, x1; cmp x0, x1; csel x0, x0, x1, eq; ret
+      // Explicit NZCV flag definition before csel so IR v2 validator admits clean C.
+      // (ARM64 division edge-case semantics such as div-by-zero / signed overflow are verified separately.)
       label: 'mixed_general_ops',
-      words: [0x9ac10c00, 0x9a810000, 0xd65f03c0],
+      words: [0x9ac10c00, 0xeb01001f, 0x9a810000, 0xd65f03c0],
       expectedTier: TIER.PASS_IR_PIPELINE,
     },
     {
@@ -196,4 +200,18 @@ test('tier telemetry resets to NONE (-1) on invalid input and when IR pipeline i
   });
   assert.notEqual(noIr.status, HEX_OK);
   assert.equal(noIr.tier, TIER.NONE);
+});
+
+test('tier telemetry fails closed when csel reads NZCV flags with no reaching definition', () => {
+  const ex = getHexEngineExports();
+  ex.hex_engine_init();
+
+  // sdiv x0, x0, x1; csel x0, x0, x1, eq; ret
+  // No flag-setting instruction precedes csel, so the condition has no reaching definition.
+  // The fail-closed IR v2 validator must reject this rather than returning broken/undeclared C as HEX_OK.
+  const res = decompile(ex, [0x9ac10c00, 0x9a810000, 0xd65f03c0]);
+  assert.notEqual(res.status, HEX_OK, 'undefined NZCV flag read must not return HEX_OK');
+  assert.equal(res.status, HEX_ERR_UNSUPPORTED, 'undefined NZCV flag read must fail closed with HEX_ERR_UNSUPPORTED');
+  assert.equal(res.tier, TIER.NONE, 'rejected decompilation must reset tier telemetry to NONE (-1)');
+  assert.equal(res.text, '', 'rejected decompilation must not emit broken C text');
 });

@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Generic Callback-Anchored Hub & Co-Citation Cluster Discovery.
  *
@@ -80,6 +81,7 @@ function computeFanInThreshold(program, maxFanInRatio, maxFanInAbsolute) {
   return absCap;
 }
 
+/** @param {any} [opts] */
 function runCocitationSyncOrStep({
   program,
   cxxRtti,
@@ -271,6 +273,7 @@ export function discoverCocitationHubClusters(options = {}) {
  * Chunked async entry point: yields to the event loop every `chunkUnits` ref-scans
  * so 3M-ref binaries never block the main thread for >= 50ms (WO-3 T7).
  */
+/** @param {any} [opts] */
 export async function discoverCocitationHubClustersAsync({
   program,
   cxxRtti,
@@ -287,7 +290,7 @@ export async function discoverCocitationHubClustersAsync({
   const yieldControl = typeof yieldFn === 'function'
     ? yieldFn
     : () => new Promise((resolve) => {
-        if (typeof setImmediate === 'function') setImmediate(resolve);
+        if (typeof /** @type {any} */ (globalThis).setImmediate === 'function') /** @type {any} */ (globalThis).setImmediate(resolve);
         else Promise.resolve().then(resolve);
       });
   const chunk = Math.max(1, Math.floor(Number(chunkUnits) || DEFAULT_CHUNK_UNITS));

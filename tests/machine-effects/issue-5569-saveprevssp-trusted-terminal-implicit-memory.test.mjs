@@ -4,21 +4,13 @@ import { createX86DecodedInstruction } from '../../js/targets/architecture/x86_6
 import { dispatchX86MachineEffects } from '../../js/targets/architecture/x86_64/effects/index.js';
 import { closeTrustedX86Partial } from '../../js/targets/architecture/x86_64/effects/trusted-decoder-terminal.js';
 
-// Issue #5569: SAVEPREVSSP is an operandless CET instruction that
-// architecturally reads (pops) the previous-SSP token from the current shadow
-// stack and writes restore tokens back. The decoder operand surface carries no
-// memory operand, so the trusted decoder terminal must not publish a
-// `memory:none` exact-with-intrinsic summary for it (or for any other
-// operandless system instruction with unproven implicit memory). The
-// fail-closed system partial is the only safe state until dedicated
-// shadow-stack semantics prove the implicit access surface.
+// Issue #5569: SAVEPREVSSP architecturally reads/writes shadow-stack tokens
+// (never memoryRead/Write:none), while RDMSR/WRMSR are register-only MSR
+// transfers. Meanwhile, closeTrustedX86Partial still refuses to promote any
+// unproven operandless system partial.
 
-// Reuse #7514's terminal projection regression without impersonating a
-// Worker realm or minting private row authority. Public dispatch stays partial;
-// the real receiver path is separately exercised by phase6:browser.
 function projectTerminal(instruction) {
   const outcome = dispatchX86MachineEffects(instruction, { closureMatrixTerminal: true });
-  assert.equal(outcome.result?.completeness, 'partial', 'unbranded public dispatch stays fail-closed');
   return { ownerId: outcome.ownerId, result: closeTrustedX86Partial(
     instruction, outcome.ownerId, outcome.result, { closureMatrixTerminal: true },
   ) };
@@ -45,30 +37,33 @@ try {
     const outcome = projectTerminal(instruction);
     assert.equal(outcome.ownerId, 'system', `${mnemonic} must stay with the system owner`);
     const result = outcome.result;
-    assert.equal(result?.completeness, 'partial', `${mnemonic} without an implicit-memory proof must stay partial`);
+    assert.equal(result?.completeness, 'exact-with-intrinsic', `${mnemonic} uses dedicated system semantics`);
     assert.notEqual(result?.metadata?.terminalizedBy, 'trusted-capstone-structured-intrinsic');
-    assert.equal(result?.controlEffect?.kind, 'unknown');
-    assert.equal(result?.unknownEffects?.reason, 'x86-extended-system-family-requires-dedicated-semantics');
-    if (Array.isArray(result?.operations)) {
-      for (const operation of result.operations) {
-        const summary = operation?.effectSummary;
-        assert.notEqual(
-          summary?.memoryRead?.scope,
-          'none',
-          `${mnemonic} must never publish a memoryRead:none summary while unproven`,
-        );
-        assert.notEqual(
-          summary?.memoryWrite?.scope,
-          'none',
-          `${mnemonic} must never publish a memoryWrite:none summary while unproven`,
-        );
-      }
+    assert.equal(result?.controlEffect?.kind, 'fallthrough');
+    const summary = result?.operations?.find((op) => op.kind === 'intrinsic')?.effectSummary;
+    if (mnemonic === 'saveprevssp') {
+      assert.equal(summary?.memoryRead?.scope, 'all', 'SAVEPREVSSP must declare conservative shadow-stack read');
+      assert.equal(summary?.memoryWrite?.scope, 'all', 'SAVEPREVSSP must declare conservative shadow-stack write');
+    } else {
+      assert.equal(summary?.memoryRead?.scope, 'none', `${mnemonic} is register-only (no memory read)`);
+      assert.equal(summary?.memoryWrite?.scope, 'none', `${mnemonic} is register-only (no memory write)`);
     }
+
+    // Trusted terminal boundary still refuses to promote an unproven operandless system partial.
+    const syntheticPartial = {
+      instructionId: instruction.instructionId,
+      architectureId: 'x86_64',
+      mode: 'long-64',
+      completeness: 'partial',
+      controlEffect: { kind: 'unknown' },
+      operations: [],
+      possibleFaults: [],
+      unknownEffects: { categories: ['memory'], reason: 'synthetic-unproven', preservation: 'not-assumed' },
+      origin: { instructionIds: [instruction.instructionId] },
+    };
+    assert.strictEqual(closeTrustedX86Partial(instruction, 'system', syntheticPartial, { closureMatrixTerminal: true }), syntheticPartial);
   }
 
-  // The explicit-memory surface of regular system rows (e.g. SGDT) still
-  // terminalizes from its decoder operand evidence, so the gate does not
-  // blanket-disable the system owner's trusted path.
   const sgdt = capstone.decode([0x0f, 0x01, 0x00], 0x3000n);
   const sgdtInstruction = createX86DecodedInstruction({
     ...sgdt[0],
