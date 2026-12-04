@@ -96,6 +96,18 @@ export function shouldEnforceGeneratedOutput(context = {}) {
   return generatedOutputMode(context) === GENERATED_OUTPUT_MODE.ENFORCE;
 }
 
+/**
+ * Three-way G-GENERATED path classification:
+ *   A. SOURCE                — source code (everything outside B and C)
+ *   B. TRAIN_GENERATED       — generated-train-only artifacts (WASM, userscript, MANIFEST, other docs/generated/**)
+ *   C. SYNCED_GENERATED_DOC  — generated docs that may be live-synced in both source PRs and generated-train PRs
+ *                              (content integrity remains strictly enforced by `gen-facts.mjs --check`)
+ */
+export const GENERATED_OUTPUT_FILE_CLASS = Object.freeze({
+  SOURCE: 'source',
+  TRAIN_GENERATED: 'generated-train-only',
+  SYNCED_GENERATED_DOC: 'synced-generated-doc',
+});
 
 export const ALL_GENERATED_ARTIFACT_PATHS = Object.freeze([
   'wasm/hex_engine.wasm',
@@ -105,26 +117,52 @@ export const ALL_GENERATED_ARTIFACT_PATHS = Object.freeze([
   'MANIFEST.json',
 ]);
 
-const LIVE_SYNCED_GENERATED_DOCS = Object.freeze([
+export const SYNCED_GENERATED_DOC_PATHS = Object.freeze([
   'docs/generated/facts.json',
   'docs/generated/FACTS.md',
 ]);
 
-export function isGeneratedArtifactPath(filePath) {
+export function classifyGeneratedOutputPath(filePath) {
   const norm = normalizeRepoPath(filePath);
-  if (LIVE_SYNCED_GENERATED_DOCS.includes(norm)) return false;
-  return ALL_GENERATED_ARTIFACT_PATHS.includes(norm) || norm.startsWith('docs/generated/');
+  if (SYNCED_GENERATED_DOC_PATHS.includes(norm)) {
+    return GENERATED_OUTPUT_FILE_CLASS.SYNCED_GENERATED_DOC;
+  }
+  if (ALL_GENERATED_ARTIFACT_PATHS.includes(norm) || norm.startsWith('docs/generated/')) {
+    return GENERATED_OUTPUT_FILE_CLASS.TRAIN_GENERATED;
+  }
+  return GENERATED_OUTPUT_FILE_CLASS.SOURCE;
+}
+
+export function isGeneratedArtifactPath(filePath) {
+  return classifyGeneratedOutputPath(filePath) === GENERATED_OUTPUT_FILE_CLASS.TRAIN_GENERATED;
+}
+
+export function isSyncedGeneratedDocPath(filePath) {
+  return classifyGeneratedOutputPath(filePath) === GENERATED_OUTPUT_FILE_CLASS.SYNCED_GENERATED_DOC;
 }
 
 export function validateGeneratedOutputPr({ changedFiles = [], labels = [] } = {}) {
   const normFiles = [...new Set((changedFiles || []).map(normalizeRepoPath).filter(Boolean))];
   const labelSet = new Set((labels || []).map((l) => String(l).trim().toLowerCase()));
-  const generatedTouched = normFiles.filter(isGeneratedArtifactPath);
-  const sourceTouched = normFiles.filter((f) => !isGeneratedArtifactPath(f));
+  const generatedTouched = [];
+  const syncedDocsTouched = [];
+  const sourceTouched = [];
+
+  for (const file of normFiles) {
+    const fileClass = classifyGeneratedOutputPath(file);
+    if (fileClass === GENERATED_OUTPUT_FILE_CLASS.TRAIN_GENERATED) {
+      generatedTouched.push(file);
+    } else if (fileClass === GENERATED_OUTPUT_FILE_CLASS.SYNCED_GENERATED_DOC) {
+      syncedDocsTouched.push(file);
+    } else {
+      sourceTouched.push(file);
+    }
+  }
+
   const errors = [];
 
   if (generatedTouched.length === 0) {
-    return { ok: true, generatedTouched, sourceTouched, errors };
+    return { ok: true, generatedTouched, syncedDocsTouched, sourceTouched, errors };
   }
 
   const isTrain = labelSet.has('generated-train');
@@ -143,33 +181,75 @@ export function validateGeneratedOutputPr({ changedFiles = [], labels = [] } = {
       }
     }
   }
-  return { ok: errors.length === 0, generatedTouched, sourceTouched, errors };
+  return { ok: errors.length === 0, generatedTouched, syncedDocsTouched, sourceTouched, errors };
+}
+
+export function collectChangedFilesFromGit({ baseRef = '', cwd = process.cwd() } = {}) {
+  const trimmedBase = String(baseRef || '').trim();
+  if (!trimmedBase) {
+    return {
+      ok: false,
+      changedFiles: [],
+      error: 'Missing base ref for --check-pr (pass --base <ref> or set GITHUB_BASE_REF).',
+    };
+  }
+  const ref = trimmedBase.startsWith('origin/') || /^[0-9a-f]{40}$/i.test(trimmedBase)
+    ? trimmedBase
+    : `origin/${trimmedBase}`;
+  const diff = spawnSync('git', ['diff', '--name-only', `${ref}...HEAD`], {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (diff.error) {
+    return {
+      ok: false,
+      changedFiles: [],
+      error: `Failed to execute git diff for ${ref}...HEAD: ${diff.error.message}`,
+    };
+  }
+  if (diff.status !== 0) {
+    const detail = String(diff.stderr || diff.stdout || '').trim().split('\n')[0] || `exit ${diff.status}`;
+    return {
+      ok: false,
+      changedFiles: [],
+      error: `git diff --name-only ${ref}...HEAD failed (${detail}).`,
+    };
+  }
+  const changedFiles = String(diff.stdout || '')
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return { ok: true, changedFiles, error: null };
 }
 
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   if (process.argv.includes('--check-pr')) {
     const args = process.argv.slice(2);
-    const getArg = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : ''; };
-    const rawBase = getArg('--base');
-    const baseRef = ((rawBase && !rawBase.startsWith('--') ? rawBase : '') || process.env.GITHUB_BASE_REF || '').trim();
+    const getArg = (flag) => {
+      const i = args.indexOf(flag);
+      if (i < 0 || i + 1 >= args.length) return '';
+      const next = args[i + 1];
+      return next.startsWith('--') ? '' : next;
+    };
+    const baseRef = getArg('--base') || process.env.GITHUB_BASE_REF || '';
+    const eventName = String(process.env.GITHUB_EVENT_NAME || '').trim();
+    if (!baseRef && eventName === 'workflow_dispatch') {
+      console.log('[G-GENERATED] SKIP: workflow_dispatch without base ref');
+      process.exit(0);
+    }
     const labelsRaw = getArg('--labels') || process.env.PR_LABELS || '';
     const labels = labelsRaw ? labelsRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
-    if (!baseRef) {
-      console.error('[G-GENERATED] FAIL: --check-pr requires a non-empty --base ref or GITHUB_BASE_REF');
+    const diffResult = collectChangedFilesFromGit({ baseRef });
+    if (!diffResult.ok) {
+      console.error('[G-GENERATED] FAIL:');
+      console.error(`  - ${diffResult.error}`);
       process.exit(1);
     }
-    const ref = baseRef.startsWith('origin/') || /^[0-9a-f]{40}$/.test(baseRef) ? baseRef : `origin/${baseRef}`;
-    const diff = spawnSync('git', ['diff', '--name-only', `${ref}...HEAD`], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-    if (diff.error || diff.status !== 0) {
-      const detail = (diff.stderr || diff.error?.message || '').trim();
-      console.error(`[G-GENERATED] FAIL: git diff failed for base "${ref}" (status=${diff.status}): ${detail}`);
-      process.exit(1);
-    }
-    const changedFiles = diff.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
-    const res = validateGeneratedOutputPr({ changedFiles, labels });
+    const res = validateGeneratedOutputPr({ changedFiles: diffResult.changedFiles, labels });
     if (res.ok) {
-      console.log(`[G-GENERATED] PASS: generatedTouched=${res.generatedTouched.length}, sourceTouched=${res.sourceTouched.length}`);
+      console.log(`[G-GENERATED] PASS: generatedTouched=${res.generatedTouched.length}, syncedDocsTouched=${res.syncedDocsTouched.length}, sourceTouched=${res.sourceTouched.length}`);
       process.exit(0);
     }
     console.error('[G-GENERATED] FAIL:');
