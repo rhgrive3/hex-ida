@@ -144,6 +144,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ci/final-head-admission-controller.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ci/final-head-admission-default-base-selection.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
@@ -755,7 +760,8 @@
     {
       "path": "tests/semantic-v2/integration-userscript-sync.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "serial": true
     },
     {
       "path": "tests/stage2/local-sandbox-pause.test.mjs",
@@ -1062,6 +1068,16 @@
     },
     {
       "path": "tests/validation/no-silent-catch.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/validation/red-main-freeze-release.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/validation/run-registry-lpt.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

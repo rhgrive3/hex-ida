@@ -24,7 +24,7 @@ import { providerAuthorityFailures, providerView } from '../../../js/decompiler/
 import { createPhase8ArtifactDescriptor } from '../../../js/decompiler/phase8/artifact-identity.js';
 
 import { loadCorpus } from './build-corpus.mjs';
-import { decompileEntry, observeCorpus } from './decompile-corpus.mjs';
+import { decompileEntry, observationOf, observeCorpus } from './decompile-corpus.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const FROZEN_BASELINE = path.join(ROOT, 'tests/phase8/corpus/pre-phase8-observations.json');
@@ -465,6 +465,36 @@ export function determinismFailures({ corpus = loadCorpus(), decompilerTimeBudge
   return failures;
 }
 
+// Retained outcomes are only usable when they cover exactly this corpus.
+function retainedOutcomes(corpus, outcomes) {
+  return Array.isArray(outcomes) && outcomes.length === corpus.functions.length ? outcomes : null;
+}
+
+/**
+ * The first corpus run, keeping the part of each decompile the structural
+ * proof passes read.
+ *
+ * Accounting, certainty and provider evidence each used to decompile the whole
+ * corpus again with exactly the observation run's inputs (same entry, index,
+ * time budget, toolchain and the default deep/deterministic/optimized options)
+ * only to read `ir` and `types` off the result. Decompilation is deterministic
+ * for identical inputs, and the stage run does not mutate `ir`/`types` (the
+ * providers pass already runs it twice on one context), so those three passes
+ * may consume this run's `{ ir, types }` through their `outcomes` argument.
+ * Determinism and performance stay genuinely independent re-runs: they exist to
+ * prove repeatability and timing, so they never read these outcomes.
+ */
+export function observeCorpusRetaining({ corpus = loadCorpus(), decompilerTimeBudgetMs = MEASUREMENT_TIME_BUDGET_MS } = {}) {
+  const observations = [];
+  const outcomes = [];
+  for (const [index, entry] of corpus.functions.entries()) {
+    const outcome = decompileEntry(entry, { index, decompilerTimeBudgetMs, toolchain:corpus.toolchain ?? null });
+    observations.push(observationOf(entry, outcome));
+    outcomes.push({ id:outcome.id, result:{ ir:outcome?.result?.ir ?? null, types:outcome?.result?.types ?? null } });
+  }
+  return { observations, outcomes };
+}
+
 /**
  * Edge accounting over the whole corpus.
  *
@@ -478,7 +508,8 @@ export function determinismFailures({ corpus = loadCorpus(), decompilerTimeBudge
  * coverage. It is never counted as zero: an edge nobody looked at is not an edge
  * nobody lost.
  */
-export function structuringAccounting({ corpus = loadCorpus(), decompilerTimeBudgetMs = MEASUREMENT_TIME_BUDGET_MS } = {}) {
+export function structuringAccounting({ corpus = loadCorpus(), decompilerTimeBudgetMs = MEASUREMENT_TIME_BUDGET_MS, outcomes = null } = {}) {
+  const retained = retainedOutcomes(corpus, outcomes);
   const failures = [];
   const withoutIr = [];
   const withoutFacts = [];
@@ -488,7 +519,7 @@ export function structuringAccounting({ corpus = loadCorpus(), decompilerTimeBud
   let unknownEdgeCount = 0;
   let covered = 0;
   for (const [index, entry] of corpus.functions.entries()) {
-    const outcome = decompileEntry(entry, { index, decompilerTimeBudgetMs, toolchain:corpus.toolchain ?? null });
+    const outcome = retained?.[index] ?? decompileEntry(entry, { index, decompilerTimeBudgetMs, toolchain:corpus.toolchain ?? null });
     const ir = outcome?.result?.ir ?? null;
     if (ir == null) { withoutIr.push(entry.id); continue; }
     const { ledger, analysis } = runPhase8Stage({ ir }, { stages: PASS_STAGES, timeBudgetMs: Math.max(decompilerTimeBudgetMs, 10000) });
@@ -528,7 +559,8 @@ export function structuringAccounting({ corpus = loadCorpus(), decompilerTimeBud
  * recomputed here from the published evidence rather than read off a counter the
  * pass keeps about itself.
  */
-export function aggregateCertainty({ corpus = loadCorpus(), decompilerTimeBudgetMs = MEASUREMENT_TIME_BUDGET_MS } = {}) {
+export function aggregateCertainty({ corpus = loadCorpus(), decompilerTimeBudgetMs = MEASUREMENT_TIME_BUDGET_MS, outcomes = null } = {}) {
+  const retained = retainedOutcomes(corpus, outcomes);
   const forced = [];
   const withoutFacts = [];
   let regionCount = 0;
@@ -537,7 +569,7 @@ export function aggregateCertainty({ corpus = loadCorpus(), decompilerTimeBudget
   let conflictCount = 0;
   let confirmedCount = 0;
   for (const [index, entry] of corpus.functions.entries()) {
-    const outcome = decompileEntry(entry, { index, decompilerTimeBudgetMs, toolchain:corpus.toolchain ?? null });
+    const outcome = retained?.[index] ?? decompileEntry(entry, { index, decompilerTimeBudgetMs, toolchain:corpus.toolchain ?? null });
     const ir = outcome?.result?.ir ?? null;
     if (ir == null) { withoutFacts.push(`${entry.id}: no semantic IR`); continue; }
     const { ledger, analysis } = runPhase8Stage({ ir, types: outcome.result.types ?? null }, { stages: PASS_STAGES, timeBudgetMs: Math.max(decompilerTimeBudgetMs, 10000) });
@@ -575,7 +607,8 @@ export function aggregateCertainty({ corpus = loadCorpus(), decompilerTimeBudget
  * appear, and none of them may have been granted more authority than the generic
  * evidence supports.
  */
-export function providerEvidence({ corpus = loadCorpus(), decompilerTimeBudgetMs = MEASUREMENT_TIME_BUDGET_MS } = {}) {
+export function providerEvidence({ corpus = loadCorpus(), decompilerTimeBudgetMs = MEASUREMENT_TIME_BUDGET_MS, outcomes = null } = {}) {
+  const retained = retainedOutcomes(corpus, outcomes);
   const genericDivergences = [];
   const authorityFailures = [];
   const withoutFacts = [];
@@ -586,7 +619,7 @@ export function providerEvidence({ corpus = loadCorpus(), decompilerTimeBudgetMs
   let functionsWithHints = 0;
   let providerFailureCount = 0;
   for (const [index, entry] of corpus.functions.entries()) {
-    const outcome = decompileEntry(entry, { index, decompilerTimeBudgetMs, toolchain:corpus.toolchain ?? null });
+    const outcome = retained?.[index] ?? decompileEntry(entry, { index, decompilerTimeBudgetMs, toolchain:corpus.toolchain ?? null });
     const ir = outcome?.result?.ir ?? null;
     if (ir == null) { withoutFacts.push(`${entry.id}: no semantic IR`); continue; }
     const context = { ir, types: outcome.result.types ?? null };
@@ -711,15 +744,15 @@ export function collectPhase8Metrics({ repetitions = 3, includePerformance = tru
   const corpus = loadCorpus();
   const baseline = loadFrozenBaseline();
   const frozenProvenance = loadFrozenProvenance(undefined, baseline);
-  const observations = observeCorpus({ corpus, decompilerTimeBudgetMs: MEASUREMENT_TIME_BUDGET_MS });
+  const { observations, outcomes } = observeCorpusRetaining({ corpus, decompilerTimeBudgetMs: MEASUREMENT_TIME_BUDGET_MS });
   const quality = qualityVector(observations);
   const baselineQuality = qualityVector(baseline.observations);
   const boundary = architectureBoundaryViolations();
   const artifactFailures = artifactIdentityFailures();
   const determinism = determinismFailures({ corpus, first: observations, decompilerTimeBudgetMs: MEASUREMENT_TIME_BUDGET_MS });
-  const accounting = structuringAccounting({ corpus });
-  const certainty = aggregateCertainty({ corpus });
-  const providers = providerEvidence({ corpus });
+  const accounting = structuringAccounting({ corpus, outcomes });
+  const certainty = aggregateCertainty({ corpus, outcomes });
+  const providers = providerEvidence({ corpus, outcomes });
   const performance = includePerformance ? performanceMetrics({ repetitions, corpus }) : null;
   const productionDivergences = performance ? completeResultDivergences(performance.runs) : null;
   return {
