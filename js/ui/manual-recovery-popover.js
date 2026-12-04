@@ -94,7 +94,8 @@ export function validateManualSegment(entry, options = {}) {
   }
   const startNum = parseVa(entry.startVa);
   if (startNum == null) errors.push('startVa must be a non-negative integer or hex VA');
-  const byteLen = Number(entry.byteLen);
+  // Match ManualSegmentMap's legacy size alias, but store only canonical byteLen.
+  const byteLen = Number(entry.byteLen ?? entry.size);
   if (!Number.isSafeInteger(byteLen) || byteLen < 1) errors.push('byteLen must be an integer >= 1');
   const kind = Number(entry.kind);
   if (!Number.isSafeInteger(kind) || kind < 0 || kind > 7) errors.push('kind must be between 0 (UNDEF) and 7 (ALIGN)');
@@ -493,12 +494,12 @@ export function createManualRecoveryPopoverController(options = {}) {
     const res = validateManualSegment(entry, { arch });
     if (!res.valid) return fail(res.errors);
     const newStart = parseVa(res.normalized.startVa);
-    const newEnd = newStart + BigInt(res.normalized.size);
+    const newEnd = newStart + BigInt(res.normalized.byteLen);
     const overlaps = state.manualSegments.some((s) => {
       if (s.startVa === res.normalized.startVa) return false;
       const sStart = parseVa(s.startVa);
       if (sStart == null) return false;
-      const sEnd = sStart + BigInt(s.size || 0);
+      const sEnd = sStart + BigInt(s.byteLen);
       return newStart < sEnd && sStart < newEnd;
     });
     if (overlaps) {
