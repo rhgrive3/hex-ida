@@ -330,13 +330,14 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
     return false;
   };
 
-  const findCachedSlice = (addr, len) => {
+  const findCachedSlice = (addr, len, stopAtNul = false) => {
     if (maxBytes <= 0) return null;
     const exact = segments.get(addr.toString());
     if (exact && addr >= exact.start && addr < exact.end) {
       const off = Number(addr - exact.start);
       touchSegment(addr.toString(), exact);
       if (off + len <= exact.bytes.length) return { hit: exact.bytes.subarray(off, off + len) };
+      if (stopAtNul && exact.bytes.indexOf(0, off) !== -1) return { hit: exact.bytes.subarray(off) };
       return { partial: exact.bytes.subarray(off) };
     }
     const pageKey = ((addr / pageSizeBig) * pageSizeBig).toString();
@@ -345,6 +346,7 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
       const off = Number(addr - pageSeg.start);
       touchSegment(pageKey, pageSeg);
       if (off + len <= pageSeg.bytes.length) return { hit: pageSeg.bytes.subarray(off, off + len) };
+      if (stopAtNul && pageSeg.bytes.indexOf(0, off) !== -1) return { hit: pageSeg.bytes.subarray(off) };
       return { partial: pageSeg.bytes.subarray(off) };
     }
     let bestPartial = null;
@@ -354,6 +356,10 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
         if (off + len <= seg.bytes.length) {
           touchSegment(k, seg);
           return { hit: seg.bytes.subarray(off, off + len) };
+        }
+        if (stopAtNul && seg.bytes.indexOf(0, off) !== -1) {
+          touchSegment(k, seg);
+          return { hit: seg.bytes.subarray(off) };
         }
         if (!bestPartial || seg.bytes.length - off > bestPartial.length) {
           bestPartial = seg.bytes.subarray(off);
@@ -389,22 +395,26 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
 
   const direct = async (addr, len, soft, initialPartial = null) => {
     if (signal?.aborted) return null;
+    const isSoft = Boolean(soft);
+    const stopAtNul = soft === true;
     let combined = null;
     let done = 0;
     let cursor = addr;
     if (initialPartial && initialPartial.length > 0) {
       if (initialPartial.length >= len) return initialPartial.subarray(0, len);
+      if (stopAtNul && initialPartial.indexOf(0) !== -1) return initialPartial;
       combined = new Uint8Array(len);
       combined.set(initialPartial, 0);
       done = initialPartial.length;
       cursor = addr + BigInt(done);
     } else {
       const offInPage = Number(addr % pageSizeBig);
-      const want = soft ? Math.max(len, pageBytes - offInPage) : Math.max(len, Math.min(pageBytes, pageBytes - offInPage || pageBytes));
+      const want = isSoft ? Math.max(len, pageBytes - offInPage) : Math.max(len, Math.min(pageBytes, pageBytes - offInPage || pageBytes));
       const got = await readShared(addr, want, `d:${addr.toString()}:${want}`);
       if (signal?.aborted) return null;
       if (!got || !got.length) return null;
       if (got.length >= len) return got.subarray(0, len);
+      if (stopAtNul && got.indexOf(0) !== -1) return got;
       combined = new Uint8Array(len);
       done = got.length;
       combined.set(got, 0);
@@ -412,11 +422,13 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
     }
     for (let steps = 1; done < len && steps < MAX_DIRECT_CHUNKS; steps++) {
       if (signal?.aborted) return null;
-      const cached = findCachedSlice(cursor, len - done);
+      const cached = findCachedSlice(cursor, len - done, stopAtNul);
       if (cached?.hit) {
-        combined.set(cached.hit, done);
-        done += cached.hit.length;
-        cursor += BigInt(cached.hit.length);
+        const take = Math.min(cached.hit.length, len - done);
+        combined.set(cached.hit.subarray(0, take), done);
+        done += take;
+        cursor += BigInt(take);
+        if (stopAtNul && combined.subarray(0, done).indexOf(0) !== -1) return combined.subarray(0, done);
         continue;
       }
       if (cached?.partial && cached.partial.length > 0) {
@@ -424,18 +436,23 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
         combined.set(cached.partial.subarray(0, take), done);
         done += take;
         cursor += BigInt(take);
+        if (stopAtNul && combined.subarray(0, done).indexOf(0) !== -1) return combined.subarray(0, done);
         continue;
       }
       const rem = len - done;
-      const chunk = await readShared(cursor, rem, `d:${cursor.toString()}:${rem}`);
+      const isPageAligned = (cursor % pageSizeBig) === 0n;
+      const chunk = (isPageAligned && rem <= pageBytes)
+        ? await readShared(cursor, pageBytes, `p:${cursor.toString()}`)
+        : await readShared(cursor, rem, `d:${cursor.toString()}:${rem}`);
       if (signal?.aborted) return null;
       if (!chunk || !chunk.length) {
-        return (soft && done > 0) ? combined.subarray(0, done) : null;
+        return (isSoft && done > 0) ? combined.subarray(0, done) : null;
       }
       const take = Math.min(chunk.length, len - done);
       combined.set(chunk.subarray(0, take), done);
       done += take;
       cursor += BigInt(take);
+      if (stopAtNul && combined.subarray(0, done).indexOf(0) !== -1) return combined.subarray(0, done);
     }
     if (done === len) {
       putSegment(addr, combined);
@@ -456,7 +473,8 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
     } else {
       return null;
     }
-    const cached = findCachedSlice(addr, len, soft);
+    const stopAtNul = soft === true;
+    const cached = findCachedSlice(addr, len, stopAtNul);
     if (cached?.hit) return cached.hit;
 
     const page = (addr / pageSizeBig) * pageSizeBig;
@@ -467,6 +485,7 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
         if (signal?.aborted) return null;
         if (buf) {
           if (off + len <= buf.length) return buf.subarray(off, off + len);
+          if (stopAtNul && off < buf.length && buf.indexOf(0, off) !== -1) return buf.subarray(off);
           if (off < buf.length) return direct(addr, len, soft, buf.subarray(off));
         }
       }
@@ -997,7 +1016,7 @@ async function readClass(get, classAddr, out, seen, meta, completeness = null) {
    * 載っていない表もある。「プロパティが読めない」を理由にクラスごと
    * 捨ててしまうと、いちばん大事な ivar の名前まで失う。
    */
-  const ro = await get(roAddr, layout.roSize, true);
+  const ro = await get(roAddr, layout.roSize, 'bytes');
   if (!ro || ro.length < layout.roIvars + layout.pointerBytes) { markLegacyPartial(completeness, 'class-ro-unreadable'); return null; }
 
   const name = await cstring(get, cleanPointer(get, readWord(get, ro, layout.roName)));

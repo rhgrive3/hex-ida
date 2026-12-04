@@ -129,3 +129,34 @@ test('direct() fails closed on MAX_DIRECT_CHUNKS exhaustion instead of mistaking
   assert.equal(model.classes.length, 0);
   assert.equal(model.completeness.complete, false);
 });
+
+test('pagedReader soft read does not fetch next page when cached page already contains NUL terminator (O(pages))', async () => {
+  const PAGE = 65536;
+  const page0 = new Uint8Array(PAGE);
+  const label = new TextEncoder().encode('ShortNearEnd');
+  const off = PAGE - 32; // within 32 bytes of page end, well below len=256
+  page0.set(label, off);
+  page0[off + label.length] = 0;
+
+  let reads = 0;
+  const read = async (addr, len) => {
+    reads++;
+    if (addr >= 0n && addr < BigInt(PAGE)) {
+      const o = Number(addr);
+      return page0.subarray(o, Math.min(PAGE, o + len));
+    }
+    return new Uint8Array(len);
+  };
+
+  const { pagedReader } = await import('../js/objc-legacy.js');
+  const get = pagedReader(read, PAGE, 8);
+  // First read caches page 0
+  const first = await get(0n, 4, false);
+  assert.equal(first.length, 4);
+  assert.equal(reads, 1);
+
+  // Soft read near page end whose NUL terminator is already in cached page 0 must trigger 0 extra reads
+  const s = await get(BigInt(off), 256, true);
+  assert.ok(s && s.indexOf(0) === label.length);
+  assert.equal(reads, 1, 'cached NUL-terminated soft read must not trigger additional page reads');
+});
