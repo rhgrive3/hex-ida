@@ -73,7 +73,27 @@ try {
     const row = witnessByName.get(name);
     assert.ok(row, `expected witness '${name}' to exist`);
     const dispatched = dispatchX86MachineEffects(row.instruction);
-    const closed = closeTrustedX86Partial(row.instruction, dispatched.ownerId, dispatched.result);
+    const causeHasDedicatedLifter = name === 'iret' || name === 'saveprevssp';
+    if (causeHasDedicatedLifter) {
+      // The dedicated system lifter was added by #9944. Its exact summary is
+      // not a generic decoder promotion; require its state/control contract.
+      assert.equal(dispatched.ownerId, 'system');
+      assert.equal(dispatched.result.completeness, 'exact-with-intrinsic');
+      const effect = dispatched.result.operations.find(op => op.kind === 'intrinsic');
+      assert.equal(effect?.intrinsicId, `x86.system.${name}`);
+      assert.equal(effect.metadata?.terminalizedBy, undefined);
+      assert.equal(dispatched.result.controlEffect.kind, name === 'iret' ? 'return' : 'fallthrough');
+      assert.notEqual(effect.effectSummary.memoryRead?.scope, 'none');
+      assert.notEqual(effect.effectSummary.memoryWrite?.scope, 'none');
+      assert.ok(effect.effectSummary.registersRead.length > 0);
+      assert.ok(effect.effectSummary.registersWritten.length > 0);
+      assert.equal(closeTrustedX86Partial(row.instruction, dispatched.ownerId, dispatched.result),
+        dispatched.result, 'generic terminalization must leave a dedicated result unchanged');
+    }
+    const input = causeHasDedicatedLifter
+      ? { completeness: 'partial', operations: [], controlEffect: { kind: 'unknown' } }
+      : dispatched.result;
+    const closed = closeTrustedX86Partial(row.instruction, dispatched.ownerId, input);
     assert.equal(
       closed.completeness,
       'partial',

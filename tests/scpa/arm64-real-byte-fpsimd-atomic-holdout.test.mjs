@@ -147,6 +147,10 @@ function fpCompareFailClosed(pipeline, fcmp, branch) {
     'NZCV.Z SSA definition must originate from FCMP');
   const zUses = pipeline.ssa.uses.filter(use => use.proof?.variableIdentity?.physicalIdentity?.flagId === 'NZCV.Z');
   assert.ok(zUses.length >= 1);
+  assert.ok(zUses.some(use => use.origin?.instructionIds?.includes(branch.instructionId)
+    && zDefs.some(def => def.origin?.instructionIds?.includes(fcmp.instructionId)
+      && def.valueId === use.valueId)),
+  'B.EQ must use the reaching NZCV.Z value from FCMP, not just a cell with the same name');
   for (const use of zUses) {
     assert.equal(use.proof?.variableIdentity?.key,
       zDefs[0].proof.variableIdentity.key, 'the flag read must resolve to the explicit-undefined state cell');

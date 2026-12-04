@@ -36,7 +36,7 @@ test('#4676 enumerateMethods yields only class_data-defined methods', async () =
 
 test('#4676 a real ACC_ABSTRACT definition keeps abstract/exact semantics', () => {
   const image = parseDex(buildDex({
-    methods: [{ classType: 'LTest;', name: 'abs', returnType: 'V', defined: true, words: null, flags: ACC_ABSTRACT }],
+    methods: [{ classType: 'LTest;', name: 'abs', returnType: 'V', defined: true, virtual: true, words: null, flags: ACC_ABSTRACT }],
   }).bytes);
   const lifted = liftDexMethod(0, image);
   assert.ok(lifted.bundles.some((b) => b.mnemonic === 'abstract_method'));
@@ -45,7 +45,7 @@ test('#4676 a real ACC_ABSTRACT definition keeps abstract/exact semantics', () =
 
 test('#4676 a real ACC_NATIVE definition keeps the JNI boundary', () => {
   const image = parseDex(buildDex({
-    methods: [{ classType: 'LTest;', name: 'nat', returnType: 'V', defined: true, words: null, flags: ACC_NATIVE }],
+    methods: [{ classType: 'LTest;', name: 'nat', returnType: 'V', defined: true, virtual: true, words: null, flags: ACC_NATIVE }],
   }).bytes);
   const lifted = liftDexMethod(0, image);
   assert.ok(lifted.bundles.some((b) => b.mnemonic === 'jni_native_method'));

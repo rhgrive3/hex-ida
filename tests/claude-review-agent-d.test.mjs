@@ -279,6 +279,10 @@ test('pinpoint-runtime prioritizes Worker before canonicalPinpointModel ONLY for
   let workerCalls = 0;
 
   class MockWorker extends EventTarget {
+    constructor() {
+      super();
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data:{ type:'pinpoint-ready' } })));
+    }
     postMessage(msg) {
       workerCalls++;
       queueMicrotask(() => {

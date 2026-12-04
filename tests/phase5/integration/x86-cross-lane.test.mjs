@@ -80,6 +80,10 @@ test('memory rotate count rules mask/modulo correctly and define only CF/OF for 
   assert.equal(writes(maskedZero).length, 0);
   assert.equal(flagWrites(maskedZero).length, 0);
 
+  const modZeroNonZeroMask = lift({ family:'rol', operands:[mem({ base:'rax', widthBits:8, access:'read-write' }), imm(8n, 8, 8)] }).bundle;
+  assert.equal(modZeroNonZeroMask.metadata.effectiveCount, 0);
+  assert.ok(flagWrites(modZeroNonZeroMask).some((operation) => operation.flag.flagId === 'RFLAGS.CF'));
+
   const one = lift({ family:'ror', operands:[mem({ base:'rax', widthBits:64, access:'read-write' }), imm(1n, 8, 8)] }).bundle;
   assert.equal(one.completeness, 'exact-with-intrinsic');
   assert.equal(one.metadata.effectiveCount, 1);

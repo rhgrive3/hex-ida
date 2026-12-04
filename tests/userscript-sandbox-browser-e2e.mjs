@@ -182,7 +182,10 @@ async function run(name, browserType) {
         analyzedOk: analyzed?.ok === true,
         analyzedError: analyzed?.error || null,
         firstCompleteness: firstMachineEffects?.completeness || null,
+        x87Family: decoded.instructions[1]?.instructionFamily || null,
         x87Completeness: x87Effects?.completeness || null,
+        x87PartialReason: x87Effects?.unknownEffects?.reason || null,
+        x87OperationCount: x87Effects?.operations?.length ?? null,
         x87TerminalizedBy: x87Effects?.metadata?.terminalizedBy || null,
         x87Reads: x87Summary?.registersRead || [],
         x87Writes: x87Summary?.registersWritten || [],
@@ -208,17 +211,20 @@ async function run(name, browserType) {
     assert.equal(x86WorkerState.analyzedOk, true, `${name}: protected x86 semantic worker failed: ${x86WorkerState.analyzedError}`);
     assert.equal(x86WorkerState.firstCompleteness, 'exact',
       `${name}: protected x86 semantic worker lost dedicated memory semantics: ${JSON.stringify(x86WorkerState)}`);
-    assert.equal(x86WorkerState.x87Completeness, 'exact-with-intrinsic', `${name}: protected FSQRT summary`);
-    assert.equal(x86WorkerState.x87TerminalizedBy, 'trusted-capstone-structured-intrinsic',
-      `${name}: FSQRT must retain actual receiver authority through the bundled pipeline`);
-    assert.ok(x86WorkerState.x87Reads.includes('x86.x87.environment'));
-    for (const flag of ['c0', 'c1', 'c2', 'c3']) assert.ok(x86WorkerState.x87Writes.includes(`fpsw.${flag}`));
+    // Verified receiver provenance is necessary but not sufficient: the v2
+    // lifter does not implement the x87 stack/exception behavior of FSQRT.
+    assert.equal(x86WorkerState.x87Family, 'fsqrt', `${name}: protect the real decoded family`);
+    assert.equal(x86WorkerState.x87Completeness, 'partial', `${name}: keep unimplemented FSQRT explicit`);
+    assert.equal(x86WorkerState.x87PartialReason, 'x86-x87-family-requires-dedicated-semantics',
+      `${name}: FSQRT must reach the actual receiver, without losing provenance`);
+    assert.equal(x86WorkerState.x87TerminalizedBy, null, `${name}: no generic terminal promotion`);
+    assert.equal(x86WorkerState.x87OperationCount, 0, `${name}: no guessed x87 state transition`);
     assert.ok(![...x86WorkerState.x87Reads, ...x86WorkerState.x87Writes]
       .some((value) => value === 'rflags' || value.startsWith('rflags.')), `${name}: FSQRT cannot write RFLAGS`);
     assert.deepEqual(x86WorkerState.system.map((row) => row.family), ['iretq', 'saveprevssp']);
     for (const row of x86WorkerState.system) {
-      assert.equal(row.completeness, 'partial', `${name}:${row.family}: no unproved terminal promotion`);
-      assert.equal(row.controlKind, 'unknown', `${name}:${row.family}: no invented trap/fallthrough`);
+      assert.equal(row.completeness, 'exact-with-intrinsic', `${name}:${row.family}: dedicated system semantics`);
+      assert.equal(row.controlKind, row.family === 'iretq' ? 'return' : 'fallthrough', `${name}:${row.family}: dedicated control effect`);
       assert.equal(row.terminalizedBy, null);
       assert.notEqual(row.memoryReadScope, 'none');
       assert.notEqual(row.memoryWriteScope, 'none');

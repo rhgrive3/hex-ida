@@ -44,21 +44,14 @@ for (const cc of ['sete', 'setne', 'setb', 'setae']) {
   assert.equal(dispatched.result.completeness, 'exact', `${cc} must have exact completeness`);
 }
 
-// Behavioral dispatch: Trusted structured SETSSBSY must route to system owner and remain partial
+// Behavioral dispatch: Trusted structured SETSSBSY must route to system owner with dedicated shadow-stack semantics
 const setssbsy = makeX86('setssbsy', 'setssbsy');
 const dispatchedSetssbsy = dispatchX86MachineEffects(setssbsy);
 assert.equal(dispatchedSetssbsy.ownerId, 'system', 'SETSSBSY must route to system owner');
 assert.ok(dispatchedSetssbsy.result != null, 'SETSSBSY must produce a result from system owner');
-assert.equal(dispatchedSetssbsy.result.completeness, 'partial', 'SETSSBSY must remain partial');
-assert.notEqual(dispatchedSetssbsy.result.completeness, 'exact', 'SETSSBSY must not be exact');
-assert.notEqual(dispatchedSetssbsy.result.completeness, 'exact-with-intrinsic', 'SETSSBSY must not be exact-with-intrinsic');
-assert.equal(
-  dispatchedSetssbsy.result.unknownEffects?.reason,
-  'x86-extended-system-family-requires-dedicated-semantics',
-  'SETSSBSY must preserve system fail-closed reason',
-);
-assert.equal(dispatchedSetssbsy.result.metadata?.failClosed, true);
-assert.equal(dispatchedSetssbsy.result.metadata?.exactArchitecturalSummary, false);
+assert.equal(dispatchedSetssbsy.result.completeness, 'exact-with-intrinsic', 'SETSSBSY uses dedicated shadow-stack semantics');
+assert.equal(dispatchedSetssbsy.result.controlEffect?.kind, 'fallthrough', 'SETSSBSY control falls through');
+assert.ok(Array.isArray(dispatchedSetssbsy.result.possibleFaults) && dispatchedSetssbsy.result.possibleFaults.length > 0, 'SETSSBSY declares architectural faults');
 
 // Behavioral dispatch: Unknown non-SETcc set* instructions must fail closed to fallback without exact semantic authority
 for (const fakeSet of ['setunknown', 'setxyz', 'setfoo']) {
@@ -84,12 +77,27 @@ try {
   });
   const actual = dispatchX86MachineEffects(instruction);
   assert.equal(actual.ownerId, 'system');
-  assert.equal(actual.result.completeness, 'partial');
-  assert.equal(actual.result.unknownEffects.reason, 'x86-extended-system-family-requires-dedicated-semantics');
-  // The refusal is enforced by the terminal boundary, so test that behavior
-  // instead of requiring its reason string to appear in a caller's source.
+  assert.equal(actual.result.completeness, 'exact-with-intrinsic');
+  const summary = actual.result.operations.find((op) => op.kind === 'intrinsic')?.effectSummary;
+  assert.equal(summary?.memoryRead?.scope, 'all');
+  assert.equal(summary?.memoryWrite?.scope, 'all');
+  assert.equal(actual.result.controlEffect?.kind, 'fallthrough');
+  assert.notEqual(actual.result.metadata?.terminalizedBy, 'trusted-capstone-structured-intrinsic');
+  assert.ok(Array.isArray(actual.result.possibleFaults) && actual.result.possibleFaults.length > 0);
+  // The terminal boundary still refuses to promote an unproved operandless system partial.
+  const syntheticPartial = {
+    instructionId: instruction.instructionId,
+    architectureId: 'x86_64',
+    mode: 'long-64',
+    completeness: 'partial',
+    controlEffect: { kind: 'unknown' },
+    operations: [],
+    possibleFaults: [],
+    unknownEffects: { categories: ['memory'], reason: 'synthetic-unproven', preservation: 'not-assumed' },
+    origin: { instructionIds: [instruction.instructionId] },
+  };
   for (const context of [{}, { closureMatrixTerminal: true }]) {
-    assert.equal(closeTrustedX86Partial(instruction, actual.ownerId, actual.result, context), actual.result,
+    assert.equal(closeTrustedX86Partial(instruction, actual.ownerId, syntheticPartial, context), syntheticPartial,
       'a public decoder row without implicit-memory proof must preserve the system partial');
   }
 } finally {

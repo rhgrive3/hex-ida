@@ -21,7 +21,19 @@ constexpr uint32_t kEmitArenaBytes = 1024u * 1024u;
 
 alignas(16) uint8_t g_image_storage[HEX_ENGINE_IMAGE_ARENA_BYTES];
 alignas(16) uint8_t g_ir_storage[HEX_ENGINE_IR_ARENA_BYTES];
+#if defined(__wasm__) && defined(HEX_UNIFIED_WASM)
+extern "C" uint8_t __heap_base;
+constexpr uintptr_t kWasmPageBytes = 65536u;
+
+// Reserve a stable logical range immediately above linked data. Commit just
+// the used prefix via Arena rather than adding the full capacity to WASM BSS.
+uintptr_t wasm_shared_scratch_begin() {
+  const auto linked_end = reinterpret_cast<uintptr_t>(&__heap_base);
+  return (linked_end + kWasmPageBytes - 1u) & ~(kWasmPageBytes - 1u);
+}
+#else
 alignas(16) uint8_t g_scratch_storage[HEX_ENGINE_SCRATCH_ARENA_BYTES];
+#endif
 alignas(16) uint8_t g_emit_storage[kEmitArenaBytes];
 alignas(16) uint8_t g_cfg_storage[HEX_ENGINE_CFG_ARENA_BYTES];
 alignas(16) uint8_t g_loop_storage[HEX_ENGINE_LOOP_ARENA_BYTES];
@@ -78,6 +90,12 @@ void ensure_initialized() {
 namespace hex {
 namespace runtime {
 
+#if defined(__wasm__) && defined(HEX_UNIFIED_WASM)
+uintptr_t wasm_heap_after_shared_scratch() {
+  return wasm_shared_scratch_begin() + HEX_ENGINE_SCRATCH_ARENA_BYTES;
+}
+#endif
+
 hex::Arena* shared_emit_arena() {
   ensure_initialized();
   return &g_emit_arena;
@@ -131,7 +149,17 @@ HEX_WASM_EXPORT("hex_engine_init")
 HexStatus hex_engine_init(void) {
   g_image_arena.init_fixed(g_image_storage, sizeof(g_image_storage));
   g_ir_arena.init_fixed(g_ir_storage, sizeof(g_ir_storage));
+#if defined(__wasm__) && defined(HEX_UNIFIED_WASM)
+  const uintptr_t begin = wasm_shared_scratch_begin();
+  const uintptr_t memory_end = __builtin_wasm_memory_size(0) * kWasmPageBytes;
+  const uintptr_t region_end = hex::runtime::wasm_heap_after_shared_scratch();
+  const uintptr_t committed_end = memory_end < region_end ? memory_end : region_end;
+  const size_t committed = committed_end > begin ? committed_end - begin : 0u;
+  g_scratch_arena.init_external(
+      reinterpret_cast<uint8_t*>(begin), committed, true, HEX_ENGINE_SCRATCH_ARENA_BYTES);
+#else
   g_scratch_arena.init_fixed(g_scratch_storage, sizeof(g_scratch_storage));
+#endif
   g_emit_arena.init_fixed(g_emit_storage, sizeof(g_emit_storage));
   g_cfg_arena.init_fixed(g_cfg_storage, sizeof(g_cfg_storage));
   g_loop_arena.init_fixed(g_loop_storage, sizeof(g_loop_storage));
