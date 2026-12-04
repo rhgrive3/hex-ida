@@ -77,7 +77,9 @@
 
 #if defined(__linux__) && defined(__x86_64__)
 #define HEX_X86_ORACLE_NATIVE 1
+#include <cerrno>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -892,10 +894,59 @@ std::string describe_input(const Input& in, bool mem) {
   return s + " rsi=" + hex64(in.v[1]) + " rdx=" + hex64(in.v[2]) + " rcx=" + hex64(in.v[3]);
 }
 
-// Compiles the candidate in one mode, runs every input and compares with the oracle values.
-ModeVerdict run_mode(size_t mode_index, const Case& c, const std::string& text, const std::string& ret, int width,
-                     const std::vector<Input>& inputs, const std::vector<OracleVal>& oracle, const std::string& tmp) {
+// A compiler has no shared writable source/log/binary with the other modes.
+// Run at most two compilers per case; wait for all before executing any driver.
+struct ModeBuild {
+  std::string bin_path;
+  std::string cc_log;
+  ModeVerdict failure;
+  pid_t compiler = -1;
+};
+
+void start_mode_build(ModeBuild& build, size_t mode_index, const Case& c,
+                      const std::string& text, const std::string& ret, int width,
+                      const std::vector<Input>& inputs, const std::string& tmp) {
   const CompileMode& mode = kModes[mode_index];
+  const std::string base = tmp + "/" + c.name + "." + mode.id;
+  const std::string src_path = base + ".c";
+  build.bin_path = base + ".bin";
+  build.cc_log = base + ".cc.log";
+  if (!write_text(src_path, make_driver(text, c.name, ret, width, inputs, c.mem))) {
+    build.failure = {true, true, "RUN_FAIL", "cannot write driver source"};
+    return;
+  }
+  std::string command = compiler_name() + " -std=c11 " + mode.flags + " -o '" +
+                         build.bin_path + "' '" + src_path + "' 2> '" + build.cc_log + "'";
+  // Keep the existing CC command contract, including arguments accepted by the shell.
+  char sh[] = "sh";
+  char arg[] = "-c";
+  char* const argv[] = {sh, arg, command.data(), nullptr};
+  pid_t child = -1;
+  const int result = posix_spawn(&child, "/bin/sh", nullptr, nullptr, argv, environ);
+  if (result != 0) {
+    build.failure = {true, true, "COMPILE_FAIL", "cannot start C compiler: " + std::to_string(result)};
+    return;
+  }
+  build.compiler = child;
+}
+
+void wait_mode_build(ModeBuild& build) {
+  if (build.compiler < 0) return;
+  int status = 0;
+  pid_t result;
+  do {
+    result = waitpid(build.compiler, &status, 0);
+  } while (result < 0 && errno == EINTR);
+  if (result != build.compiler || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    build.failure = {true, true, "COMPILE_FAIL", first_error_line(read_file(build.cc_log))};
+  }
+  build.compiler = -1;
+}
+
+ModeVerdict run_mode(const ModeBuild& build, const Case& c, const std::string& ret, int width,
+                     const std::vector<Input>& inputs, const std::vector<OracleVal>& oracle,
+                     const std::string& out_path) {
+  if (build.failure.failure) return build.failure;
   ModeVerdict mv;
   mv.ran = true;
   mv.tag = "PASS";
@@ -905,22 +956,7 @@ ModeVerdict run_mode(size_t mode_index, const Case& c, const std::string& text, 
     mv.detail = detail;
     return mv;
   };
-
-  const std::string base = tmp + "/" + c.name + "." + mode.id;
-  const std::string src_path = base + ".c";
-  const std::string bin_path = base + ".bin";
-  const std::string cc_log = base + ".cc.log";
-  const std::string out_path = base + ".out";
-  if (!write_text(src_path, make_driver(text, c.name, ret, width, inputs, c.mem))) {
-    return mode_fail("RUN_FAIL", "cannot write driver source");
-  }
-  const std::string compile = compiler_name() + " -std=c11 " + mode.flags + " -o '" + bin_path + "' '" +
-                              src_path + "' 2> '" + cc_log + "'";
-  if (std::system(compile.c_str()) != 0) {
-    return mode_fail("COMPILE_FAIL", first_error_line(read_file(cc_log)));
-  }
-
-  const std::string run = "'" + bin_path + "' > '" + out_path + "' 2>&1";
+  const std::string run = "'" + build.bin_path + "' > '" + out_path + "' 2>&1";
   const int rc = std::system(run.c_str());
   const std::string output = read_file(out_path);
   const std::string ub = first_ubsan_line(output);
@@ -1059,12 +1095,20 @@ Row evaluate(const Case& c, const std::vector<Input>& inputs, const std::string&
     return row;
   }
 
+  ModeBuild builds[kNumModes];
+  constexpr size_t kMaxConcurrentCompilers = 2;
+  for (size_t mi = 0; mi < kNumModes; ++mi) {
+    if (mi >= kMaxConcurrentCompilers) wait_mode_build(builds[mi - kMaxConcurrentCompilers]);
+    if (mode_enabled[mi]) start_mode_build(builds[mi], mi, c, text, ret, row.width, inputs, tmp);
+  }
+  for (ModeBuild& build : builds) wait_mode_build(build);
   for (size_t mi = 0; mi < kNumModes; ++mi) {
     if (!mode_enabled[mi]) {
       row.modes[mi].tag = "SKIP";
       continue;
     }
-    row.modes[mi] = run_mode(mi, c, text, ret, row.width, inputs, row.oracle, tmp);
+    row.modes[mi] = run_mode(builds[mi], c, ret, row.width, inputs, row.oracle,
+                             tmp + "/" + c.name + "." + kModes[mi].id + ".out");
     if (row.modes[mi].failure) {
       if (!row.failure) {
         row.failure = true;
