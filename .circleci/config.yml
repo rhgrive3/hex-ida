@@ -544,9 +544,9 @@ jobs:
                   --head-sha "$OWNERSHIP_HEAD_SHA")"
                 node tools/validation/phase7-ownership.mjs --files-json "$FILES_JSON"
                 ;;
-              fix/main-green)
-                # PR #9944 restores main green across Phase 7, Phase 8, Phase 6, Phase 11, and runtime owners.
-                # Enumerate every foreign path exactly before projecting the Phase 7-owned subset.
+              fix/main-green|fix/main-webkit-pinpoint-worker-ready)
+                # Main recovery PRs #9944 and #9981 have independent literal foreign inventories.
+                # Reject undeclared foreign paths before projecting the Phase 7-owned subset.
                 FILES_JSON="$(node tools/validation/phase7/cross-lane-inventory.mjs \
                   --branch "$CIRCLE_BRANCH" \
                   --base-sha "$OWNERSHIP_BASE_SHA" \
