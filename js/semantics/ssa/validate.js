@@ -414,6 +414,29 @@ export function validateSemanticSsa(ssaInput, irInput, cfgInput, options = {}) {
     }
   }
 
+  const irNodeById = new Map(ir.nodes.map((node) => [node.id, node]));
+  const defsByVarAndBlock = new Map();
+  for (const def of ssa.definitions) {
+    if (!def.variableKey || def.blockId == null) continue;
+    let byBlock = defsByVarAndBlock.get(def.variableKey);
+    if (!byBlock) {
+      byBlock = new Map();
+      defsByVarAndBlock.set(def.variableKey, byBlock);
+    }
+    let list = byBlock.get(def.blockId);
+    if (!list) {
+      list = [];
+      byBlock.set(def.blockId, list);
+    }
+    const isPhi = def.kind === 'phi';
+    const isSeed = def.kind === 'entry' || def.kind === 'undef';
+    const pos = (!isPhi && !isSeed)
+      ? nodePosition.get(def.proof?.sourceDefinitionNodeId ?? def.sourceEntityId) ?? null
+      : null;
+    list.push({ def, isPhi, isSeed, posIndex: pos ? pos.index : null });
+  }
+
+  const useCountBySourceNode = new Map();
   for (const use of ssa.uses) {
     tick();
     if (!originHasContent(use.origin)) fail('semantic-ssa-empty-use-origin');
@@ -425,12 +448,81 @@ export function validateSemanticSsa(ssaInput, irInput, cfgInput, options = {}) {
     const definition = definitionByValue.get(use.valueId);
     if (!definition) fail('semantic-ssa-dangling-value-id');
     if (!sameMachineType(definition.proof?.machineType, use.proof.machineType)) fail('semantic-ssa-use-type-mismatch');
+    const irNode = irNodeById.get(use.sourceEntityId);
+    if (use.proof?.variableIdentity != null && definition.proof?.variableIdentity != null
+        && stableStringify(use.proof.variableIdentity) !== stableStringify(definition.proof.variableIdentity)) {
+      fail('semantic-ssa-use-variable-mismatch');
+    }
+    if (irNode?.kind === 'state-read' && irNode.variable?.key != null) {
+      const defVarKey = definition.proof?.variableIdentity?.key ?? definition.variableKey;
+      if (defVarKey != null && defVarKey !== irNode.variable.key && !String(defVarKey).startsWith(`${irNode.variable.key}::`)) {
+        fail('semantic-ssa-use-variable-mismatch');
+      }
+    }
     if (definition.blockId == null || use.blockId == null || !hasDominator(use.blockId, definition.blockId)) {
       fail('semantic-ssa-definition-does-not-dominate-use');
     }
-    if (definition.blockId === use.blockId && definition.kind !== 'phi' && !['entry', 'undef'].includes(definition.kind)) {
-      const defPos = nodePosition.get(definition.proof?.sourceDefinitionNodeId ?? definition.sourceEntityId);
+    const defIsPhi = definition.kind === 'phi';
+    const defIsSeed = definition.kind === 'entry' || definition.kind === 'undef';
+    const defPos = (!defIsPhi && !defIsSeed)
+      ? nodePosition.get(definition.proof?.sourceDefinitionNodeId ?? definition.sourceEntityId) ?? null
+      : null;
+    if (definition.blockId === use.blockId && !defIsPhi && !defIsSeed) {
       if (defPos && defPos.blockId === usePosition.blockId && defPos.index >= usePosition.index) fail('semantic-ssa-definition-after-use');
+    }
+    if (definition.variableKey != null) {
+      const varBlocks = defsByVarAndBlock.get(definition.variableKey);
+      if (varBlocks) {
+        const sameBlockDefs = varBlocks.get(use.blockId) ?? [];
+        for (const other of sameBlockDefs) {
+          if (other.def.valueId === definition.valueId) continue;
+          if (other.isPhi && definition.blockId !== use.blockId) {
+            fail('semantic-ssa-stale-reaching-definition');
+          }
+          if (!other.isPhi && !other.isSeed && other.posIndex != null && other.posIndex < usePosition.index) {
+            if (definition.blockId !== use.blockId || defIsPhi || defIsSeed) {
+              fail('semantic-ssa-stale-reaching-definition');
+            } else if (defPos && defPos.index < other.posIndex) {
+              fail('semantic-ssa-stale-reaching-definition');
+            }
+          }
+        }
+        if (definition.blockId !== use.blockId) {
+          const defBlockDefs = varBlocks.get(definition.blockId) ?? [];
+          for (const other of defBlockDefs) {
+            if (other.def.valueId === definition.valueId) continue;
+            if (!other.isPhi && !other.isSeed && other.posIndex != null) {
+              if (defIsPhi || defIsSeed || (defPos && defPos.index < other.posIndex)) {
+                fail('semantic-ssa-stale-reaching-definition');
+              }
+            }
+          }
+          let cur = dominance.immediateDominators[use.blockId];
+          while (cur != null && cur !== definition.blockId) {
+            tick();
+            const curDefs = varBlocks.get(cur);
+            if (curDefs && curDefs.some((d) => !d.isSeed)) {
+              fail('semantic-ssa-stale-reaching-definition');
+            }
+            cur = dominance.immediateDominators[cur];
+          }
+        }
+      }
+    }
+    useCountBySourceNode.set(use.sourceEntityId, (useCountBySourceNode.get(use.sourceEntityId) ?? 0) + 1);
+  }
+
+  for (const node of ir.nodes) {
+    tick();
+    let expectedUses = 0;
+    if (node.kind === 'state-read') {
+      expectedUses = Math.max(1, Array.isArray(node.outputs) ? node.outputs.length : 0);
+    } else if (node.kind === 'call' || node.kind === 'intrinsic') {
+      const summary = node.kind === 'call' ? node.call : node.intrinsic;
+      expectedUses = Array.isArray(summary?.stateReads) ? summary.stateReads.length : 0;
+    }
+    if (expectedUses > 0 && (useCountBySourceNode.get(node.id) ?? 0) < expectedUses) {
+      fail('semantic-ssa-missing-use');
     }
   }
 

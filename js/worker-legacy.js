@@ -76,7 +76,11 @@ const blockInflight = new Map();       // blockIndex -> { epoch, file, promise }
 
 self.onmessage = async (e) => {
   const msg = e.data;
-  if (!msg || typeof msg.t !== 'string') return;
+  if (!msg || typeof msg !== 'object') return;
+  if (typeof msg.t !== 'string') {
+    if (msg.id != null) post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Invalid request.' });
+    return;
+  }
   if (msg.t === 'cancel' || msg.t === 'cancelSearch') {
     for (const [key, entry] of activeRequests) {
       if ((msg.requestId == null || msg.requestId === entry.id) &&
@@ -85,13 +89,18 @@ self.onmessage = async (e) => {
     return;
   }
   const isOpen = msg.t === 'open';
+  const prevEpoch = currentEpoch;
   if (isOpen) {
+    if (typeof msg.epoch === 'number' && msg.epoch < currentEpoch) {
+      if (msg.id != null) post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Stale analysis request.' });
+      return;
+    }
     currentEpoch = msg.epoch;
   }
   const reqKey = msg.id != null ? requestKey(msg.epoch, msg.id) : null;
+  if (reqKey != null) activeRequests.set(reqKey, { id: msg.id, epoch: msg.epoch });
   const run = async () => {
     if (msg.epoch !== currentEpoch) throw new Error('Stale analysis request.');
-    if (reqKey != null) activeRequests.set(reqKey, { id: msg.id, epoch: msg.epoch });
     return handle(msg);
   };
   try {
@@ -101,6 +110,7 @@ self.onmessage = async (e) => {
     const result = await task;
     if (msg.id != null) post({ t: 'ok', id: msg.id, epoch: msg.epoch, result }, result && result.__transfer);
   } catch (err) {
+    if (isOpen && currentEpoch === msg.epoch) currentEpoch = prevEpoch;
     if (msg.id != null) post({ t: 'err', id: msg.id, epoch: msg.epoch, error: errText(err) });
     else post({ t: 'fatal', error: errText(err) });
   } finally {
@@ -387,7 +397,7 @@ function num(v) { return typeof v === 'bigint' ? Number(v) : v; }
 
 async function readRange(offset, length) {
   const start = num(offset);
-  if (length <= 0) return new Uint8Array(0);
+  if (!Number.isFinite(start) || start < 0 || !Number.isFinite(length) || length <= 0) return new Uint8Array(0);
   const out = new Uint8Array(length);
   let written = 0;
   let bi = Math.floor(start / BLOCK_BYTES);
@@ -405,6 +415,7 @@ async function readRange(offset, length) {
 }
 
 async function getBlock(bi) {
+  if (!Number.isInteger(bi) || bi < 0) return new Uint8Array(0);
   const hit = blocks.get(bi);
   if (hit) { blocks.delete(bi); blocks.set(bi, hit); return hit; }
   const epoch = currentEpoch;
@@ -434,6 +445,10 @@ async function getBlock(bi) {
 async function openFile(f) {
   const previous = { file, fileSize, regions, slices, blocks: new Map(blocks) };
   try {
+    if (!f || typeof f.size !== 'number' || !Number.isSafeInteger(f.size) || f.size < 0) {
+      throw new Error('Invalid file size.');
+    }
+    if (f.size === 0) throw new Error('This file is empty (0 bytes).');
     file = f;
   fileSize = BigInt(f.size);
   blocks.clear();
@@ -441,8 +456,6 @@ async function openFile(f) {
   __metaReadCacheByReq.clear();
   regions = new Map();
   slices = [];
-
-  if (f.size === 0) throw new Error('This file is empty (0 bytes).');
 
   const head = await readRange(0, Math.min(4096, f.size));
   const det = MachO.detect(head.buffer.slice(head.byteOffset, head.byteOffset + head.byteLength));
@@ -628,9 +641,11 @@ function setRegions(list) {
 async function getChunk({ regionId, chunk, wantAsm }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
-  const start = region.fileOffset + BigInt(chunk) * BigInt(CHUNK_BYTES);
-  const remaining = region.size - BigInt(chunk) * BigInt(CHUNK_BYTES);
-  if (remaining <= 0n) return { regionId, chunk, bytes: new Uint8Array(0), mn: '', ops: '', rows: 0 };
+  const chunkIdx = typeof chunk === 'bigint' ? chunk : (Number.isInteger(chunk) ? BigInt(chunk) : null);
+  if (chunkIdx == null || chunkIdx < 0n) return { regionId, chunk, bytes: new Uint8Array(0), mn: '', ops: '', rows: 0 };
+  const start = region.fileOffset + chunkIdx * BigInt(CHUNK_BYTES);
+  const remaining = region.size - chunkIdx * BigInt(CHUNK_BYTES);
+  if (start < 0n || remaining <= 0n) return { regionId, chunk, bytes: new Uint8Array(0), mn: '', ops: '', rows: 0 };
   const len = Number(remaining < BigInt(CHUNK_BYTES) ? remaining : BigInt(CHUNK_BYTES));
   const bytes = await readRange(start, len);
 
@@ -3384,15 +3399,23 @@ async function runSearch({ regionId, kind, query, hex, from, requestId, epoch })
   const results = [];
   const total = Number(region.size);
   const rawFrom = Number(from ?? 0);
-  const startByte = Math.max(0, Math.min(total, Number.isFinite(rawFrom) ? rawFrom : 0));
+  const startByte = Math.max(0, Math.min(total, Number.isFinite(rawFrom) ? Math.trunc(rawFrom) : 0));
   let scanned = 0;
   let capped = false;
 
   if (kind === 'hex') {
     const pat = hex;
-    if (!pat || !pat.bytes.length) throw new Error('Enter a hex pattern such as “FD 7B” or “D1??00”.');
+    if (!pat || !pat.bytes || !pat.bytes.length) throw new Error('Enter a hex pattern such as “FD 7B” or “D1??00”.');
     const plen = pat.bytes.length;
-    const matcher = compileLegacyBytePattern(pat.bytes, pat.mask, false);
+    let mask;
+    if (pat.mask == null) {
+      mask = new Uint8Array(plen).fill(0xff);
+    } else if ((Array.isArray(pat.mask) || ArrayBuffer.isView(pat.mask)) && pat.mask.length >= plen) {
+      mask = pat.mask;
+    } else {
+      throw new Error('Invalid hex pattern mask.');
+    }
+    const matcher = compileLegacyBytePattern(pat.bytes, mask, false);
     let pos = startByte;
     let carry = new Uint8Array(0);
     while (pos < total) {
@@ -3410,7 +3433,7 @@ async function runSearch({ regionId, kind, query, hex, from, requestId, epoch })
         } else {
           let ok = true;
           for (let j = 0; j < plen; j++) {
-            if ((joined[i + j] & pat.mask[j]) !== pat.bytes[j]) { ok = false; break; }
+            if ((joined[i + j] & mask[j]) !== pat.bytes[j]) { ok = false; break; }
           }
           if (!ok) continue;
         }

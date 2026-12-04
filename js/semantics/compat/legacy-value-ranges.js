@@ -110,8 +110,14 @@ export function annotateValueRanges(ir) {
       let next = null;
       if (inst.op === OP.MOV && inst.args[0]) next = argumentRange(inst.args[0], bits, inst.dst.signed);
       else if (inst.op === OP.UN && inst.args[0] && /^(uxt8|uxt16|uxt32)$/.test(inst.sub || '')) {
-        const b = Number((inst.sub.match(/\d+/) || ['64'])[0]);
-        next = rangeWithDomain(0n, (1n << BigInt(b)) - 1n, bits, false);
+        const b = Math.min(bits, Number((inst.sub.match(/\d+/) || ['64'])[0]));
+        const bounds = typeBounds(bits, inst.dst.signed);
+        const uMax = (1n << BigInt(b)) - 1n;
+        if (inst.dst.signed === true && b >= bits) {
+          next = rangeWithDomain(bounds.min, bounds.max, bits, true);
+        } else {
+          next = rangeWithDomain(0n, uMax <= bounds.max ? uMax : bounds.max, bits, inst.dst.signed);
+        }
       } else if (inst.op === OP.BIN && inst.args.length >= 2) {
         const a = argumentRange(inst.args[0], bits, inst.dst.signed);
         const b = argumentRange(inst.args[1], bits, inst.dst.signed);

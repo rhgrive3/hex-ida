@@ -491,11 +491,13 @@ export function runAggregatePass(context = {}, budget = {}, area = null) {
     // Gaps between fields are padding. They are reported as gaps, never filled
     // in with a field nobody observed.
     const padding = [];
+    let maxEnd = fields.length > 0 ? fields[0].offset + BigInt(fields[0].byteWidth) : null;
     for (let index = 1; index < fields.length; index += 1) {
-      const previousEnd = fields[index - 1].offset + BigInt(fields[index - 1].byteWidth);
-      if (fields[index].offset > previousEnd) {
-        padding.push(Object.freeze({ from: previousEnd, to: fields[index].offset, bytes: fields[index].offset - previousEnd }));
+      if (fields[index].offset > maxEnd) {
+        padding.push(Object.freeze({ from: maxEnd, to: fields[index].offset, bytes: fields[index].offset - maxEnd }));
       }
+      const end = fields[index].offset + BigInt(fields[index].byteWidth);
+      if (end > maxEnd) maxEnd = end;
     }
 
     const offsets = accesses.map((access) => access.offset).filter((offset) => offset != null);

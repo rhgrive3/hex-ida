@@ -148,8 +148,7 @@ export function dropStackProtectorWasm(body, opts = null) {
       codeBytes[i] = null;
       continue;
     }
-    const ind = r.indent ?? 0;
-    if (ind < 0 || ind > 0xFFFF) {
+    if (!Number.isInteger(r.indent) || r.indent < 0 || r.indent > 0xFFFF) {
       recordFallback('ida_frame_drop_full:indent_range');
       return undefined;
     }
@@ -196,7 +195,7 @@ export function dropStackProtectorWasm(body, opts = null) {
         dv.setUint32(base + 0, off, true);
         dv.setUint32(base + 4, 0, true);
       }
-      dv.setUint16(base + 8, (r && r.indent) ? (r.indent & 0xFFFF) : 0, true);
+      dv.setUint16(base + 8, (r && Number.isInteger(r.indent) && r.indent >= 0) ? (r.indent & 0xFFFF) : 0, true);
       dv.setUint8(base + 10, flags);
       dv.setUint8(base + 11, 0);
     }
@@ -233,7 +232,8 @@ export function dropStackProtectorWasm(body, opts = null) {
       if (act === HEX_FRAME_ACT_DROP) continue;
       const r = body[i];
       if (act === HEX_FRAME_ACT_DEDENT) {
-        out.push({ ...r, indent: Math.max(0, r.indent - 1) });
+        const curInd = Number.isFinite(r?.indent) ? r.indent : 0;
+        out.push({ ...r, indent: Math.max(0, curInd - 1) });
       } else {
         out.push(r);
       }
@@ -428,7 +428,7 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
       const sOff   = dvAfter.getUint32(base + 0x04, true);
       const sLen   = dvAfter.getUint32(base + 0x08, true);
       const eFlags = dvAfter.getUint8(base + 0x0C);
-      if (recIdx >= n) {
+      if (recIdx >= n || ((eFlags & (HEX_FRAME_EF_CODE | HEX_FRAME_EF_REMOVED)) && !body[recIdx])) {
         recordFallback('ida_frame_promote_full:corrupt_edit_idx');
         return undefined;
       }
@@ -491,7 +491,7 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
         for (let d = 0; d < declCount; d++) out.push(decls[d]);
         continue;
       }
-      if (r.removed || omitSet.has(i)) continue;
+      if (!r || r.removed || omitSet.has(i)) continue;
       out.push(r);
     }
     recordWasmCall('ida_frame_promote_full');

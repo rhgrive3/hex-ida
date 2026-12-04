@@ -106,7 +106,8 @@ export function integerText(v, bits = 64, signed = null) {
   } else {
     return '0';
   }
-  const width = Math.max(1, Number(bits || 64));
+  const rawBits = Number(bits);
+  const width = Number.isFinite(rawBits) && rawBits >= 1 ? Math.trunc(rawBits) : 64;
   const sv = BigInt.asIntN(width, n);
   if (signed === true && sv >= -9n && sv <= 99n) return sv.toString();
   if (width <= 64) {

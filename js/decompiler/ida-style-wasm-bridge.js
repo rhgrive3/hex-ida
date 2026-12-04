@@ -880,19 +880,19 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
   const { recs: recs1, meta: meta1 } = res1;
   const inferredTypedefsText = meta1.outTypedefsText || '';
 
-  /** @param {any[]} recs */
-  const collectMergedSrcs = (recs) => {
+  /** @param {any[]} recs @param {any[]} origInRecs */
+  const collectMergedSrcs = (recs, origInRecs) => {
     const out = new Array(recs.length);
     let prevIdx = -1;
     for (let i = 0; i < recs.length; i++) {
       const r = recs[i];
       const curIdx = Number.isInteger(r._srcIdx) ? r._srcIdx : -1;
       let extra = null;
-      if (usesObjects && curIdx > prevIdx + 1 && prevIdx >= 0 && curIdx < inRecs.length) {
-        const origRec = inRecs[curIdx];
+      if (usesObjects && origInRecs && curIdx > prevIdx + 1 && prevIdx >= 0 && curIdx < origInRecs.length) {
+        const origRec = origInRecs[curIdx];
         if (origRec && r.code !== origRec.code) {
           for (let k = prevIdx + 1; k < curIdx; k++) {
-            const skipped = inRecs[k];
+            const skipped = origInRecs[k];
             if (skipped && !skipped.blank && skipped.kind !== 'decl' && skipped.src && typeof skipped.src === 'object') {
               if (!extra) extra = [];
               extra.push(skipped.src);
@@ -908,7 +908,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
 
   // Fast 1-shot completion: WASM already ran POST_NAMES + polishLayout + unmask
   if ((meta1.outFlags & HEX_STYLE_OUT_COMPLETED_ALL) !== 0) {
-    const finalLines = collectMergedSrcs(recs1);
+    const finalLines = collectMergedSrcs(recs1, inRecs1);
     recordWasmCall('ida_style_full');
     return attachInferredTypedefs(finalLines, inferredTypedefsText);
   }
@@ -1007,7 +1007,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     return null;
   }
 
-  const finalLines = collectMergedSrcs(res2.recs);
+  const finalLines = collectMergedSrcs(res2.recs, inRecs2);
   recordWasmCall('ida_style_full');
   return attachInferredTypedefs(finalLines, inferredTypedefsText);
 }

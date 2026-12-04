@@ -426,14 +426,14 @@ HexStatus optimize_ir(
   for (uint32_t b = 0; b < n; ++b) {
     if (!fn.reachable_mask[b]) continue;
     const uint32_t idom = fn.blocks[b].idom;
-    if (idom != kNone && idom < n) dom_child_off[idom + 1u]++;
+    if (idom != kNone && idom < n && idom != b) dom_child_off[idom + 1u]++;
   }
   for (uint32_t b = 0; b < n; ++b) dom_child_off[b + 1u] += dom_child_off[b];
   for (uint32_t b = 0; b < n; ++b) dom_child_cur[b] = dom_child_off[b];
   for (uint32_t b = 0; b < n; ++b) {
     if (!fn.reachable_mask[b]) continue;
     const uint32_t idom = fn.blocks[b].idom;
-    if (idom != kNone && idom < n) dom_child_list[dom_child_cur[idom]++] = b;
+    if (idom != kNone && idom < n && idom != b) dom_child_list[dom_child_cur[idom]++] = b;
   }
 
   // Reusable per-iteration work arrays on scratch.

@@ -303,7 +303,7 @@ const compareRules = [{
 const compareCanonicalRules = [{
   name:'compare-constant-right', phase:'boolean',
   match:(n)=>n?.kind==='compare' && isConst(n.left) && !isConst(n.right) && ['eq','ne','lt','le','gt','ge'].includes(n.op) ? {} : null,
-  precondition:(n)=>isStable(n.right),
+  precondition:(n)=>isStable(n.right) && sameWidthDomain(n.left, n.right),
   rewrite:(n)=>expr.compare(({eq:'eq',ne:'ne',lt:'gt',le:'ge',gt:'lt',ge:'le'})[n.op], n.right, n.left, n.compareSigned, n.source, { comparisonDomain: n.comparisonDomain }),
   proof:proof('comparison-symmetry','swap operands and invert ordering'), cost,
 }, {
@@ -327,7 +327,8 @@ const rangeRules = [{
     if (relational && compareSigned == null) return null;
     const r=normalizeRangeDomain(source,bits,compareSigned);
     if (!r) return null;
-    const rightVal=BigInt(n.right.value);
+    const rightVal=constOperandValue(n.right);
+    if (rightVal == null) return null;
     const c=normalizeIntegerValue(rightVal,bits,compareSigned);
     if (rightVal !== c) return null;
     let value=null;
@@ -385,6 +386,7 @@ const selectRules = [{
     // operand reconstruction while retaining strict structural matching for
     // non-constant expressions.
     const constFitsResultWidth = (x, bits) => isConst(x) && widthOf(x) != null && bits != null
+      && widthOf(x) >= bits
       && u(constOperandValue(x), bits) === constOperandValue(x);
     const sameArm = (a, b) => {
       const ua = unwrapSameWidthCast(a), ub = unwrapSameWidthCast(b);
@@ -405,10 +407,13 @@ const selectRules = [{
   },
   precondition: (n) => {
     const bits = widthOf(n);
-    const constFits = (x) => isConst(x) && widthOf(x) != null && u(constOperandValue(x), bits) === constOperandValue(x);
+    const q = n.condition;
+    const constFits = (x) => isConst(x) && widthOf(x) != null && widthOf(x) >= bits && u(constOperandValue(x), bits) === constOperandValue(x);
+    const bothConst = isConst(q.left) && isConst(q.right);
+    if (bothConst && !sameWidthDomain(n, q.left, q.right)) return false;
     return bits != null
-      && (constFits(n.condition.left) || sameWidthDomain(n, n.condition.left))
-      && (constFits(n.condition.right) || sameWidthDomain(n, n.condition.right))
+      && (constFits(q.left) || sameWidthDomain(n, q.left))
+      && (constFits(q.right) || sameWidthDomain(n, q.right))
       && (constFits(n.whenTrue) || sameWidthDomain(n, n.whenTrue))
       && (constFits(n.whenFalse) || sameWidthDomain(n, n.whenFalse));
   },

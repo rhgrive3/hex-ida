@@ -18,6 +18,7 @@ export const MAX_TOTAL_IMAGE_BYTES = 64 * 1024 * 1024;
 const WHOLE_SLICE_LIMIT = 32 * 1024 * 1024;
 const MAX_API_EDGE_SCAN = 200_000;
 const MAX_APIS_PER_FUNC = 16;
+const U64_MAX = 0xffffffffffffffffn;
 
 function toBigIntOrNull(value) {
   if (value == null) return null;
@@ -268,8 +269,9 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
   for (const r of execRegions) {
     const vm = toBigIntOrNull(r.vmAddr ?? r.address ?? r.va);
     const sz = toBigIntOrNull(r.size);
-    if (vm == null || sz == null || sz <= 0n) continue;
-    const hi = vm + sz;
+    if (vm == null || vm < 0n || vm > U64_MAX || sz == null || sz <= 0n) continue;
+    const rawHi = vm + sz;
+    const hi = rawHi > U64_MAX ? U64_MAX : rawHi;
     if (textLo == null || vm < textLo) textLo = vm;
     if (textHi == null || hi > textHi) textHi = hi;
   }
@@ -285,9 +287,10 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
 
   const primaryVm = toBigIntOrNull(primaryExec?.vmAddr ?? primaryExec?.address ?? primaryExec?.va);
   const primarySz = toBigIntOrNull(primaryExec?.size);
-  if (textLo == null && primaryVm != null) textLo = primaryVm;
-  if (textHi == null && primaryVm != null && primarySz != null && primarySz > 0n) {
-    textHi = primaryVm + primarySz;
+  if (textLo == null && primaryVm != null && primaryVm >= 0n && primaryVm <= U64_MAX) textLo = primaryVm;
+  if (textHi == null && primaryVm != null && primaryVm >= 0n && primaryVm <= U64_MAX && primarySz != null && primarySz > 0n) {
+    const rawHi = primaryVm + primarySz;
+    textHi = rawHi > U64_MAX ? U64_MAX : rawHi;
   }
   const textVa = primaryVm ?? textLo ?? null;
 

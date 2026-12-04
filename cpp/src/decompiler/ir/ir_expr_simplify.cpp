@@ -113,6 +113,9 @@ static inline uint32_t resolve_copy(const IrInst* insts, uint32_t inst_count, ui
     if (id == kNoVal || id >= inst_count) return kNoVal;
     const IrInst& ins = insts[id];
     if (ins.op == OP_COPY && ins.src0 != kNoVal && ins.src0 < inst_count && ins.src0 != id) {
+      const uint8_t cur_w = ins.width ? ins.width : 64u;
+      const uint8_t src_w = insts[ins.src0].width ? insts[ins.src0].width : 64u;
+      if (cur_w < src_w) break;
       id = ins.src0;
       continue;
     }
@@ -1341,17 +1344,25 @@ bool match_magic_div_mod(
     bool is_asr = false;
     uint8_t mul_subop = kMulSubopNormal;
     if (match_mul_shift_chain(insts, inst_count, inst_idx, &raw_var, &magic, &total_shift, &is_asr, &mul_subop)) {
-      const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, nullptr, nullptr);
+      bool was_sext = false;
+      bool was_zext = false;
+      const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, &was_sext, &was_zext);
       if (mul_subop == kMulSubopNormal && !is_asr && total_shift >= 32u && total_shift <= 63u) {
-        const uint64_t C = ceil_pow2_div(total_shift, magic);
-        if (C >= 2ULL && verify_udiv32_direct(magic, total_shift, C)) {
-          out->matched = 1u;
-          out->is_signed = 0u;
-          out->is_modulo = 0u;
-          out->width = 32u;
-          out->dividend = base_x;
-          out->divisor = C;
-          return true;
+        const uint32_t r_id = resolve_copy(insts, inst_count, raw_var);
+        const bool proven_u32 = !was_sext &&
+            ((was_zext && base_x != kNoVal && base_x < inst_count && insts[base_x].width <= 32u) ||
+             (r_id != kNoVal && r_id < inst_count && insts[r_id].width <= 32u));
+        if (proven_u32) {
+          const uint64_t C = ceil_pow2_div(total_shift, magic);
+          if (C >= 2ULL && verify_udiv32_direct(magic, total_shift, C)) {
+            out->matched = 1u;
+            out->is_signed = 0u;
+            out->is_modulo = 0u;
+            out->width = 32u;
+            out->dividend = base_x;
+            out->divisor = C;
+            return true;
+          }
         }
       } else if (mul_subop == kMulSubopUmulh && !is_asr && total_shift <= 63u) {
         const uint64_t C = ceil_pow2_div(64u + total_shift, magic);
@@ -1487,22 +1498,54 @@ bool try_simplify_ir_mba(
     return false;
   }
 
-  // Rewrite root_idx in place as OP_COPY -> new_id (or directly copy the op if new_id was freshly appended).
+  // Rewrite root_idx in place without leaving newly materialized defs after root_idx
+  // (preserves SSA topological order def_idx < use_idx and blk_ir_ids membership).
   if (new_id >= saved_count && new_id < *io_inst_count) {
+    const uint32_t extra = new_id - saved_count;
+    uint32_t remap[kMbaMaxNodes];
+    if (extra > 0u) {
+      if (extra > kMbaMaxNodes) {
+        *io_inst_count = saved_count;
+        return false;
+      }
+      uint32_t found = 0u;
+      for (uint32_t s = 0u; s < root_idx && found < extra; ++s) {
+        if (insts[s].dead && insts[s].block == root.block) {
+          remap[found++] = s;
+        }
+      }
+      if (found < extra) {
+        *io_inst_count = saved_count;
+        return false;
+      }
+      auto remap_ref = [&](uint32_t ref) -> uint32_t {
+        if (ref >= saved_count && ref < new_id) return remap[ref - saved_count];
+        return ref;
+      };
+      for (uint32_t j = 0u; j < extra; ++j) {
+        IrInst moved = insts[saved_count + j];
+        moved.src0 = remap_ref(moved.src0);
+        moved.src1 = remap_ref(moved.src1);
+        moved.src2 = remap_ref(moved.src2);
+        moved.dead = 0u;
+        insts[remap[j]] = moved;
+      }
+    }
+    auto remap_ref = [&](uint32_t ref) -> uint32_t {
+      if (extra > 0u && ref >= saved_count && ref < new_id) return remap[ref - saved_count];
+      return ref;
+    };
     const IrInst replacement = insts[new_id];
     insts[root_idx].op = replacement.op;
     insts[root_idx].subop = replacement.subop;
-    insts[root_idx].src0 = replacement.src0;
-    insts[root_idx].src1 = replacement.src1;
-    insts[root_idx].src2 = replacement.src2;
+    insts[root_idx].src0 = remap_ref(replacement.src0);
+    insts[root_idx].src1 = remap_ref(replacement.src1);
+    insts[root_idx].src2 = remap_ref(replacement.src2);
     insts[root_idx].imm = replacement.imm;
-    if (new_id + 1u == *io_inst_count) {
-      *io_inst_count = new_id;
-    } else {
-      insts[new_id].dead = 1u;
-    }
+    *io_inst_count = saved_count;
     if (out_new_root) *out_new_root = root_idx;
   } else {
+    *io_inst_count = saved_count;
     insts[root_idx].op = OP_COPY;
     insts[root_idx].src0 = new_id;
     insts[root_idx].src1 = kNoVal;
@@ -1693,9 +1736,50 @@ void simplify_ir_expressions(
       if (cfg.enable_magic_div) {
         MagicDivMatch md{};
         if (match_magic_div_mod(insts, *io_inst_count, i, &md) && md.matched && !md.is_modulo) {
-          IrInst c_ins = make_blank_inst(OP_CONST, md.width, ins.block, ins.pc);
-          c_ins.imm = md.divisor;
-          const uint32_t c_id = append_inst(insts, io_inst_count, inst_cap, c_ins);
+          // Place divisor constant at an index < i to preserve SSA topological order & blk_ir_ids.
+          uint32_t c_id = kNoVal;
+          for (uint32_t j = 0u; j < i; ++j) {
+            if (!insts[j].dead && insts[j].op == OP_CONST &&
+                insts[j].width == md.width && insts[j].imm == md.divisor &&
+                (insts[j].block == ins.block || insts[j].block == 0u)) {
+              c_id = j;
+              break;
+            }
+          }
+          if (c_id == kNoVal) {
+            for (uint32_t j = 0u; j < i; ++j) {
+              if (insts[j].dead && insts[j].block == ins.block) {
+                c_id = j;
+                break;
+              }
+            }
+            if (c_id == kNoVal) {
+              const uint32_t cands[2] = {ins.src1, ins.src0};
+              for (uint32_t ci = 0u; ci < 2u && c_id == kNoVal; ++ci) {
+                const uint32_t cand = cands[ci];
+                if (cand == kNoVal || cand >= i || cand == md.dividend || insts[cand].block != ins.block) continue;
+                bool used_elsewhere = false;
+                for (uint32_t u = 0u; u < *io_inst_count; ++u) {
+                  if (u == i || insts[u].dead) continue;
+                  if (insts[u].src0 == cand || insts[u].src1 == cand || insts[u].src2 == cand) {
+                    used_elsewhere = true;
+                    break;
+                  }
+                }
+                if (!used_elsewhere && block_terms) {
+                  for (uint32_t b = 0u; b < block_count; ++b) {
+                    if (block_terms[b].val == cand) { used_elsewhere = true; break; }
+                  }
+                }
+                if (!used_elsewhere) c_id = cand;
+              }
+            }
+            if (c_id != kNoVal) {
+              IrInst c_ins = make_blank_inst(OP_CONST, md.width, ins.block, ins.pc);
+              c_ins.imm = md.divisor;
+              insts[c_id] = c_ins;
+            }
+          }
           if (c_id != kNoVal) {
             ins.op = md.is_signed ? OP_SDIV : OP_UDIV;
             ins.width = md.width;

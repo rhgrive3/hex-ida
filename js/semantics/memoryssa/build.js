@@ -1477,11 +1477,46 @@ export function buildMemorySsa(irFunction, cfg, options = {}) {
     };
   }
 
-  const regionMetaById = new Map(regions.map((region) => [region.id, {
-    base: memoryRegionBase(region),
-    domain: memoryRegionDomain(region),
-    byteRange: memoryRegionByteRange(region),
-  }]));
+  const regionAccessedBounds = new Map();
+  for (const descriptor of descriptors) {
+    for (const region of descriptor.regions) {
+      let entry = regionAccessedBounds.get(region.id);
+      if (!entry) {
+        entry = { unbounded: false, minStart: null, maxEnd: null };
+        regionAccessedBounds.set(region.id, entry);
+      }
+      if (entry.unbounded) continue;
+      if (!descriptor.memory || descriptor.broad) {
+        entry.unbounded = true;
+        continue;
+      }
+      const base = memoryRegionBase(region);
+      const widthBits = Number(descriptor.memory.widthBits);
+      const disp = memoryAccessDisplacement(region, descriptor.node);
+      if (base == null || disp == null || !Number.isSafeInteger(widthBits) || widthBits <= 0 || widthBits % 8 !== 0) {
+        entry.unbounded = true;
+        continue;
+      }
+      const start = base + disp;
+      const end = start + BigInt(widthBits / 8);
+      if (entry.minStart === null || start < entry.minStart) entry.minStart = start;
+      if (entry.maxEnd === null || end > entry.maxEnd) entry.maxEnd = end;
+    }
+  }
+  const regionMetaById = new Map(regions.map((region) => {
+    const base = memoryRegionBase(region);
+    const domain = memoryRegionDomain(region);
+    const bounds = regionAccessedBounds.get(region.id);
+    let byteRange;
+    if (bounds) {
+      byteRange = (!bounds.unbounded && domain != null && bounds.minStart !== null && bounds.maxEnd !== null)
+        ? { domain, start: bounds.minStart, end: bounds.maxEnd }
+        : null;
+    } else {
+      byteRange = memoryRegionByteRange(region);
+    }
+    return [region.id, { base, domain, byteRange }];
+  }));
   const aliasCache = new Map();
   const aliasNoProofCache = new Map();
   const queryAlias = (left, right, purpose, skipProofIfNo = false) => {

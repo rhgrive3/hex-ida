@@ -234,9 +234,22 @@ function addWithCarryOperands(operation, options) {
   if (carry !== (subtract ? 1n : 0n)) return null;
 
   let rhsValue = inputs[1];
-  if (subtract && rhsValue?.kind === 'temporary') {
-    const producer = options.producerByTemporary?.get(String(rhsValue.temporaryId));
-    if (producer && opcodeHead(normalizeOpcode(producer.opcode)) === 'not' && producer.inputs?.[0]) rhsValue = producer.inputs[0];
+  if (subtract) {
+    if (rhsValue?.kind === 'temporary') {
+      const producer = options.producerByTemporary?.get(String(rhsValue.temporaryId));
+      if (producer && opcodeHead(normalizeOpcode(producer.opcode)) === 'not' && producer.inputs?.[0]) {
+        rhsValue = producer.inputs[0];
+      } else {
+        return null;
+      }
+    } else if (rhsValue?.kind === 'bitvector' && rhsValue.value != null) {
+      const raw = safeBigInt(rhsValue.value);
+      const w = Number.isSafeInteger(rhsValue.widthBits) && rhsValue.widthBits > 0 ? rhsValue.widthBits : 64;
+      if (raw == null) return null;
+      rhsValue = { ...rhsValue, value: BigInt.asUintN(w, ~raw) };
+    } else {
+      return null;
+    }
   }
   const lhs = sourceOf(inputs[0]);
   const rhs = sourceOf(rhsValue);
@@ -418,13 +431,25 @@ function lowerAddressExpr(addressExpr, access) {
     const left = lowerAddressExpr(addressExpr.left, access);
     const rightImmediate = signedBv(addressExpr.right);
     if (rightImmediate != null && (left.base || left.index || left.absolute != null)) {
-      return { ...left, rawAddressExpr:addressExpr, disp:(left.disp ?? 0n) + rightImmediate };
+      const nextDisp = (left.disp ?? 0n) + rightImmediate;
+      return {
+        ...left,
+        rawAddressExpr: addressExpr,
+        disp: nextDisp,
+        ...(left.absolute != null ? { absolute: left.absolute + rightImmediate } : {}),
+      };
     }
     const leftImmediate = signedBv(addressExpr.left);
     if (leftImmediate != null) {
       const right = lowerAddressExpr(addressExpr.right, access);
       if (right.base || right.index || right.absolute != null) {
-        return { ...right, rawAddressExpr:addressExpr, disp:(right.disp ?? 0n) + leftImmediate };
+        const nextDisp = (right.disp ?? 0n) + leftImmediate;
+        return {
+          ...right,
+          rawAddressExpr: addressExpr,
+          disp: nextDisp,
+          ...(right.absolute != null ? { absolute: right.absolute + leftImmediate } : {}),
+        };
       }
     }
     const rightIndex = addressIndexTerm(addressExpr.right);
@@ -604,8 +629,13 @@ function lowerControl(bundle, options, unknownControlAlreadyRepresented) {
       const cond = effect.condition;
       const condSrc = controlSource(cond);
       const conditionCode = cond && typeof cond === 'object' ? (cond.conditionCode ?? cond.cond ?? cond.code ?? null) : null;
+      const cbrTargets = Array.isArray(effect.targets) ? effect.targets : [];
+      const cbrTarget = target ?? (cbrTargets.length > 0 ? directTargetOf(cbrTargets[0]) : null);
+      const cbrFallthrough = effect.fallthrough ?? (cbrTargets.length >= 2 ? cbrTargets[1] : null);
       return [{ ...base, op: OP.CBR, kind: conditionCode ? 'cond' : 'cbnz', cond: conditionCode,
-        target, srcs: condSrc ? [condSrc] : [], fallthrough: effect.fallthrough ?? null,
+        target: cbrTarget,
+        ...(cbrTargets.length > 0 ? { targets: cbrTargets } : {}),
+        srcs: condSrc ? [condSrc] : [], fallthrough: cbrFallthrough,
         rawCondition: cond ?? null, architectureControlEffect: effect }];
     }
     case 'trap':
@@ -639,6 +669,9 @@ function loweringContext(bundle, options) {
     addTemporaryUse(usedTemporaryIds, operation.access?.addressExpr);
   }
   addTemporaryUse(usedTemporaryIds, bundle.controlEffect?.target);
+  if (Array.isArray(bundle.controlEffect?.targets)) {
+    for (const t of bundle.controlEffect.targets) addTemporaryUse(usedTemporaryIds, t);
+  }
   addTemporaryUse(usedTemporaryIds, bundle.controlEffect?.condition);
   addTemporaryUse(usedTemporaryIds, bundle.controlEffect?.fallthrough);
   return { ...options, producerByTemporary, usedTemporaryIds };

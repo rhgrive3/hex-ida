@@ -43,8 +43,25 @@ export class Store {
   constructor() {
     this.state = defaultState();
     this.listeners = new Set();
+    this._notifying = false;
+    this._pendingPatches = [];
   }
   get(key) { return this.state[key]; }
+  _notify(patch) {
+    this._pendingPatches.push(patch);
+    if (this._notifying) return;
+    this._notifying = true;
+    try {
+      while (this._pendingPatches.length) {
+        const currentPatch = this._pendingPatches.shift();
+        for (const fn of [...this.listeners]) {
+          if (this.listeners.has(fn)) invokeListener(fn, this.state, currentPatch);
+        }
+      }
+    } finally {
+      this._notifying = false;
+    }
+  }
   set(patch) {
     if (!patch || typeof patch !== 'object') return;
     const keys = Object.keys(patch);
@@ -56,14 +73,32 @@ export class Store {
     for (const k of keys) {
       if (!Object.is(this.state[k], patch[k])) { this.state[k] = patch[k]; changed = true; }
     }
-    if (changed) for (const fn of this.listeners) invokeListener(fn, this.state, patch);
+    if (changed) this._notify(patch);
   }
   subscribe(fn) {
     if (typeof fn !== 'function') throw new TypeError('state-listener-invalid');
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }
-  reset() { this.set(defaultState()); }
+  reset() {
+    const next = defaultState();
+    const patch = { ...next };
+    let changed = false;
+    for (const k of Object.keys(this.state)) {
+      if (!Object.prototype.hasOwnProperty.call(next, k)) {
+        delete this.state[k];
+        patch[k] = undefined;
+        changed = true;
+      }
+    }
+    for (const k of Object.keys(next)) {
+      if (!Object.is(this.state[k], next[k])) {
+        this.state[k] = next[k];
+        changed = true;
+      }
+    }
+    if (changed) this._notify(patch);
+  }
 }
 
 /* ── Persisted preferences (theme, hex grouping) ─────────────── */

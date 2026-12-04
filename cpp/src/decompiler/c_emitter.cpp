@@ -135,6 +135,16 @@ static uint8_t binop_precedence(uint8_t flags) {
   }
 }
 
+static uint8_t cmp_precedence(uint8_t sub) {
+  switch (sub) {
+    case CEMIT_CMP_EQ:
+    case CEMIT_CMP_NE:
+      return 8u;
+    default:
+      return 9u;
+  }
+}
+
 static const char* cmp_symbol(uint8_t flags) {
   const uint8_t sub = static_cast<uint8_t>(flags & CEMIT_IR_FLAG_SUBOP_MASK);
   switch (sub) {
@@ -635,7 +645,7 @@ struct EmitterCtx {
         if (tok.invert) {
           subop = invert_cmp_subop(subop);
         }
-        const uint8_t my_prec = 8u;
+        const uint8_t my_prec = cmp_precedence(subop);
         const bool need_parens = tok.parent_prec > my_prec;
         const bool is_signed_cmp =
             (subop == CEMIT_CMP_SLT || subop == CEMIT_CMP_SLE ||
@@ -1062,9 +1072,30 @@ struct EmitterCtx {
             emit_expr(inst.src0, arg_prec);
           }
         } else if (inst.op == CEMIT_IR_CMP) {
-          emit_expr(inst.src0, 8u);
-          out.put_str(cmp_symbol(inst.flags));
-          emit_expr(inst.src1, 9u);
+          const uint8_t subop = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+          const bool is_signed_cmp =
+              (subop == CEMIT_CMP_SLT || subop == CEMIT_CMP_SLE ||
+               subop == CEMIT_CMP_SGT || subop == CEMIT_CMP_SGE);
+          if (is_signed_cmp) {
+            uint8_t op_w = 64u;
+            if (inst.src0 != CEMIT_IR_NO_VAL && inst.src0 < max_val_id && def_inst[inst.src0] >= 0) {
+              op_w = normalize_width(view.insts[def_inst[inst.src0]].width);
+            } else if (inst.src1 != CEMIT_IR_NO_VAL && inst.src1 < max_val_id && def_inst[inst.src1] >= 0) {
+              op_w = normalize_width(view.insts[def_inst[inst.src1]].width);
+            }
+            used_types |= type_bit_for(op_w, true);
+            const char* cast_str = (op_w == 8u) ? "(int8)" : (op_w == 16u) ? "(int16)" : (op_w == 32u) ? "(int32)" : "(int64)";
+            out.put_str(cast_str);
+            emit_expr(inst.src0, 14u);
+            out.put_str(cmp_symbol(inst.flags));
+            out.put_str(cast_str);
+            emit_expr(inst.src1, 14u);
+          } else {
+            const uint8_t prec = cmp_precedence(subop);
+            emit_expr(inst.src0, prec);
+            out.put_str(cmp_symbol(inst.flags));
+            emit_expr(inst.src1, static_cast<uint8_t>(prec + 1u));
+          }
         } else if (inst.op == CEMIT_IR_SELECT) {
           emit_expr(inst.src0, 3u);
           out.put_str(" ? ");
@@ -1820,6 +1851,7 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
     ctx.used_types = 0u;
     ctx.indent = 1u;
     ctx.out.init(arena, max_bytes);
+    emit_cross_block_decls();
     emit_body_iterative(ctx);
     if (ctx.out.oom) return HEX_ERR_OOM;
     if (ctx.out.limit_hit) return HEX_ERR_RESOURCE_LIMIT;

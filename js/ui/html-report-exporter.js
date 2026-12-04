@@ -306,7 +306,7 @@ export function exportHtmlReport(model = {}, options = {}) {
 
   const baseBytes = utf8ByteLength(prefix) + utf8ByteLength(suffix);
   const bannerBytes = utf8ByteLength(truncBanner);
-  const contentBudget = maxBytes - baseBytes - bannerBytes;
+  const contentBudget = Math.max(0, maxBytes - baseBytes - bannerBytes);
 
   const stats = {
     totalFunctions: functions.length,
@@ -419,7 +419,29 @@ export function exportHtmlReport(model = {}, options = {}) {
   );
 
   if (baseBytes > maxBytes) truncated = true;
-  const html = prefix + bodyChunks.join('') + (truncated ? truncBanner : '') + suffix;
+  let html;
+  if (baseBytes <= maxBytes) {
+    const includeBanner = truncated && (baseBytes + usedContentBytes + bannerBytes <= maxBytes);
+    html = prefix + bodyChunks.join('') + (includeBanner ? truncBanner : '') + suffix;
+  } else {
+    const compactNotice = `<div class="trunc-banner" data-role="truncation-notice">Truncated (${escapeHtml(maxBytes)}B budget).</div>`;
+    const minimalWithNotice = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${HTML_REPORT_CSP}"><title>Report</title></head><body>${compactNotice}</body></html>`;
+    const minimalTiny = '<!doctype html><html><body>Truncated</body></html>';
+    if (utf8ByteLength(minimalWithNotice) <= maxBytes) {
+      html = minimalWithNotice;
+    } else if (utf8ByteLength(minimalTiny) <= maxBytes) {
+      html = minimalTiny;
+    } else {
+      let lo = 0;
+      let hi = minimalTiny.length;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >>> 1;
+        if (utf8ByteLength(minimalTiny.slice(0, mid)) <= maxBytes) lo = mid;
+        else hi = mid - 1;
+      }
+      html = minimalTiny.slice(0, lo);
+    }
+  }
   const bytes = utf8ByteLength(html);
 
   return { html, bytes, truncated, stats };

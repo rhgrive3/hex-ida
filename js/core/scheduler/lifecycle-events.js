@@ -98,8 +98,7 @@ export function createSchedulerEventBuffer({ capacity = 128 } = {}) {
   return Object.freeze({
     onEvent(event) {
       if (!event || typeof event !== 'object') throw new TypeError('event must be an object');
-      const details = snapshotEventValue(event.details ?? {});
-      const item = Object.freeze({ ...event, details });
+      const item = snapshotEventValue({ ...event, details: event.details ?? {} });
       if (items.length >= cap) {
         items.shift();
         droppedCount++;

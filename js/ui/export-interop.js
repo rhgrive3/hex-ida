@@ -285,25 +285,68 @@ export function exportCHeader(model = {}, options = {}) {
     lines.push(`${kw} ${st._cleanName} {`);
     let cursor = 0;
     let padIdx = 0;
-    for (const m of posMembers) {
-      const rawOff = toSafeOffsetNumber(m.offset, cursor);
-      const off = Number.isSafeInteger(rawOff) ? rawOff : cursor;
-      const mSize = Number.isSafeInteger(m.size) && m.size > 0 ? m.size : 4;
-      if (kw === 'struct' && off > cursor) {
-        const gap = off - cursor;
-        lines.push(`  uint8_t _pad_0x${cursor.toString(16)}[${gap}]; /* +0x${cursor.toString(16)} */`);
-        padIdx += 1;
-        cursor = off;
-      }
+    const isBitfield = (m) => Number.isSafeInteger(m.bfWidth) && m.bfWidth > 0 && m.bfWidth <= 64;
+    const emitFieldLine = (m, off, indent) => {
       const mType = sanitizeCTypeStrict(m.type, 'uint32_t');
       const mName = sanitizeCIdent(m.name, `field_0x${off.toString(16)}`);
-      if (Number.isSafeInteger(m.bfWidth) && m.bfWidth > 0 && m.bfWidth <= 64) {
-        lines.push(`  ${mType} ${mName} : ${m.bfWidth}; /* +0x${off.toString(16)} bit ${Number.isSafeInteger(m.bfLsb) ? m.bfLsb : 0} */`);
-      } else {
-        lines.push(`  ${mType} ${mName}; /* +0x${off.toString(16)} */`);
+      if (isBitfield(m)) {
+        return `${indent}${mType} ${mName} : ${m.bfWidth}; /* +0x${off.toString(16)} bit ${Number.isSafeInteger(m.bfLsb) ? m.bfLsb : 0} */`;
       }
-      if (kw === 'struct') {
-        cursor = Math.max(cursor, off + mSize);
+      return `${indent}${mType} ${mName}; /* +0x${off.toString(16)} */`;
+    };
+    if (kw === 'union') {
+      for (const m of posMembers) {
+        const rawOff = toSafeOffsetNumber(m.offset, 0);
+        const off = Number.isSafeInteger(rawOff) ? rawOff : 0;
+        lines.push(emitFieldLine(m, off, '  '));
+      }
+    } else {
+      for (let i = 0; i < posMembers.length;) {
+        const first = posMembers[i];
+        const rawOff = toSafeOffsetNumber(first.offset, cursor);
+        const firstOff = Number.isSafeInteger(rawOff) ? rawOff : cursor;
+        const firstSize = Number.isSafeInteger(first.size) && first.size > 0 ? first.size : 4;
+        if (firstOff > cursor) {
+          const gap = firstOff - cursor;
+          lines.push(`  uint8_t _pad_0x${cursor.toString(16)}[${gap}]; /* +0x${cursor.toString(16)} */`);
+          padIdx += 1;
+          cursor = firstOff;
+        }
+        const group = [{ m: first, off: firstOff, size: firstSize }];
+        let groupEnd = firstOff + firstSize;
+        let j = i + 1;
+        while (j < posMembers.length) {
+          const next = posMembers[j];
+          const nextRaw = toSafeOffsetNumber(next.offset, groupEnd);
+          const nextOff = Number.isSafeInteger(nextRaw) ? nextRaw : groupEnd;
+          const nextSize = Number.isSafeInteger(next.size) && next.size > 0 ? next.size : 4;
+          const prev = group[group.length - 1];
+          const sameUnitBitfields = isBitfield(prev.m) && isBitfield(next) && prev.off === nextOff && prev.m.bfLsb !== next.bfLsb;
+          if (sameUnitBitfields || nextOff >= groupEnd) break;
+          group.push({ m: next, off: nextOff, size: nextSize });
+          groupEnd = Math.max(groupEnd, nextOff + nextSize);
+          j += 1;
+        }
+        if (group.length === 1) {
+          lines.push(emitFieldLine(first, firstOff, '  '));
+          cursor = Math.max(cursor, firstOff + firstSize);
+        } else {
+          lines.push(`  union { /* overlapping members at +0x${firstOff.toString(16)} */`);
+          for (const entry of group) {
+            const relOff = entry.off - firstOff;
+            if (relOff > 0) {
+              const mType = sanitizeCTypeStrict(entry.m.type, 'uint32_t');
+              const mName = sanitizeCIdent(entry.m.name, `field_0x${entry.off.toString(16)}`);
+              const fieldDecl = isBitfield(entry.m) ? `${mType} ${mName} : ${entry.m.bfWidth}` : `${mType} ${mName}`;
+              lines.push(`    struct { uint8_t _pad_0x${firstOff.toString(16)}[${relOff}]; ${fieldDecl}; }; /* +0x${entry.off.toString(16)} */`);
+            } else {
+              lines.push(emitFieldLine(entry.m, entry.off, '    '));
+            }
+          }
+          lines.push(`  }; /* +0x${firstOff.toString(16)}..+0x${groupEnd.toString(16)} */`);
+          cursor = Math.max(cursor, groupEnd);
+        }
+        i = j;
       }
     }
     if (kw === 'struct' && Number.isSafeInteger(st.size) && st.size > cursor) {
@@ -666,6 +709,16 @@ export function validateDwarfSummaryJson(input) {
     } catch (err) {
       return { valid: false, errors: [`Invalid JSON: ${err.message}`], data: null };
     }
+  } else if (data && typeof data === 'object' && !Array.isArray(data)) {
+    let serialized;
+    try {
+      serialized = JSON.stringify(data);
+    } catch (err) {
+      return { valid: false, errors: [`Unserializable payload: ${err.message}`], data: null };
+    }
+    if (utf8ByteLength(serialized) > MAX_INTEROP_JSON_BYTES) {
+      return { valid: false, errors: ['DWARF summary exceeds size cap'], data: null };
+    }
   }
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
     return { valid: false, errors: ['DWARF summary must be a JSON object'], data: null };
@@ -714,8 +767,9 @@ export function exportHexDbDeltaBundle(state = {}, options = {}) {
   const srcDelta = extractDeltaBody(state);
   const sha256 = String(state.fingerprint?.sha256 ?? state.binarySha256 ?? '');
   const binaryName = String(state.fingerprint?.name ?? state.binaryName ?? '');
-  const updatedAt = Number.isFinite(Number(options.updatedAt ?? state.updatedAt))
-    ? Number(options.updatedAt ?? state.updatedAt)
+  const rawUpdatedAt = options.updatedAt ?? state.updatedAt;
+  const updatedAt = (typeof rawUpdatedAt === 'number' || (typeof rawUpdatedAt === 'string' && rawUpdatedAt.trim() !== '')) && Number.isFinite(Number(rawUpdatedAt))
+    ? Number(rawUpdatedAt)
     : Date.now();
 
   const delta = {
@@ -924,6 +978,11 @@ export function importHexDbDeltaBundle(input) {
 
   const sha256 = String(d.fingerprint?.sha256 ?? d.binarySha256 ?? '');
   const binaryName = String(d.fingerprint?.name ?? d.binaryName ?? '');
+  const architecture = d.fingerprint?.architecture ?? d.arch ?? null;
+  const rawUpdatedAt = d.updatedAt;
+  const updatedAt = (typeof rawUpdatedAt === 'number' || (typeof rawUpdatedAt === 'string' && rawUpdatedAt.trim() !== '')) && Number.isFinite(Number(rawUpdatedAt))
+    ? Number(rawUpdatedAt)
+    : Date.now();
   const namesObj = deepCloneSafe(body.names ?? body.renames ?? {});
 
   return {
@@ -935,7 +994,9 @@ export function importHexDbDeltaBundle(input) {
       version: HEXDB_DELTA_VERSION,
       binarySha256: sha256,
       binaryName,
-      fingerprint: { sha256: sha256 || null, name: binaryName || null },
+      fingerprint: { sha256: sha256 || null, name: binaryName || null, architecture },
+      updatedAt,
+      resume: d.resume && typeof d.resume === 'object' && !Array.isArray(d.resume) ? deepCloneSafe(d.resume) : {},
       renames: namesObj,
       names: namesObj,
       comments: deepCloneSafe(body.comments ?? {}),
@@ -944,6 +1005,7 @@ export function importHexDbDeltaBundle(input) {
       structs: Array.isArray(body.structs) ? deepCloneSafe(body.structs) : [],
       bookmarks: Array.isArray(body.bookmarks) ? deepCloneSafe(body.bookmarks) : [],
       patches: Array.isArray(body.patches) ? deepCloneSafe(body.patches) : [],
+      projectAnnotations: Array.isArray(body.projectAnnotations) ? deepCloneSafe(body.projectAnnotations) : [],
       displayHints: deepCloneSafe(body.displayHints ?? {}),
       manualSegments,
       funcChunks: Array.isArray(body.funcChunks) ? deepCloneSafe(body.funcChunks) : [],
@@ -1140,13 +1202,16 @@ export function importBinExport2(input) {
         demangledName: v.demangledName ?? '',
         type: v.type,
       })),
-      sections: data.section.map((s) => ({
-        address: `0x${(s.address ?? 0n).toString(16)}`,
-        size: Number(s.size ?? 0n),
-        flagR: s.flagR,
-        flagW: s.flagW,
-        flagX: s.flagX,
-      })),
+      sections: data.section.map((s) => {
+        const sizeBig = s.size ?? 0n;
+        return {
+          address: `0x${(s.address ?? 0n).toString(16)}`,
+          size: sizeBig <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(sizeBig) : sizeBig,
+          flagR: s.flagR,
+          flagW: s.flagW,
+          flagX: s.flagX,
+        };
+      }),
       libraries: data.library,
     };
     return { ok: true, errors: [], data, model };

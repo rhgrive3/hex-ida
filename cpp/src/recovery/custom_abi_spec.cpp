@@ -32,8 +32,19 @@ uint32_t g_shifted_ptr_count = 0u;
 // Validation Helpers (§15.3 / §15.4 Fail-Closed Rules)
 // ============================================================================
 
-bool is_valid_abi_width(uint8_t w) {
-  return w == 1u || w == 2u || w == 4u || w == 8u || w == 16u;
+bool is_valid_abi_width_for_kind(uint8_t kind, uint8_t w) {
+  switch (kind) {
+    case HEX_ABILOC_GPR:
+      return w == 1u || w == 2u || w == 4u || w == 8u;
+    case HEX_ABILOC_GPR_PAIR:
+    case HEX_ABILOC_FPR_PAIR:
+      return w == 8u || w == 16u;
+    case HEX_ABILOC_FPR_SIMD:
+    case HEX_ABILOC_STACK:
+      return w == 1u || w == 2u || w == 4u || w == 8u || w == 16u;
+    default:
+      return false;
+  }
 }
 
 bool is_fp_or_lr(uint8_t reg_id) {
@@ -47,7 +58,7 @@ bool validate_abi_loc(
     uint32_t* used_fp_mask) {
   if (loc.loc_kind > static_cast<uint8_t>(HEX_ABILOC_STACK)) return false;
   if (loc.loc_kind == static_cast<uint8_t>(HEX_ABILOC_NONE)) return allow_none;
-  if (!is_valid_abi_width(loc.byte_width)) return false;
+  if (!is_valid_abi_width_for_kind(loc.loc_kind, loc.byte_width)) return false;
 
   const bool allow_fp_lr = (loc.loc_flags & HEX_ABILOC_FLAG_ALLOW_FP_LR) != 0u;
 
@@ -130,12 +141,25 @@ bool validate_custom_abi_spec(const HexCustomAbiSpec* spec) {
     return false;
   }
 
-  // Validate argument locations and reject duplicate physical registers across arguments.
+  // Validate argument locations and reject duplicate physical registers or overlapping stack slots.
   uint32_t used_gp = 0u;
   uint32_t used_fp = 0u;
   for (uint32_t i = 0u; i < spec->arg_count; ++i) {
     if (!validate_abi_loc(spec->arg_locs[i], /*allow_none=*/false, &used_gp, &used_fp)) {
       return false;
+    }
+    if (spec->arg_locs[i].loc_kind == static_cast<uint8_t>(HEX_ABILOC_STACK)) {
+      const int32_t a_lo = static_cast<int32_t>(spec->arg_locs[i].sp_offset);
+      const int32_t a_hi = a_lo + static_cast<int32_t>(spec->arg_locs[i].byte_width);
+      for (uint32_t j = 0u; j < i; ++j) {
+        if (spec->arg_locs[j].loc_kind == static_cast<uint8_t>(HEX_ABILOC_STACK)) {
+          const int32_t b_lo = static_cast<int32_t>(spec->arg_locs[j].sp_offset);
+          const int32_t b_hi = b_lo + static_cast<int32_t>(spec->arg_locs[j].byte_width);
+          if (a_lo < b_hi && b_lo < a_hi) {
+            return false;
+          }
+        }
+      }
     }
   }
   return true;

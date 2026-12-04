@@ -68,7 +68,7 @@ function collectFindings(app) {
   const out = [];
   const seen = new Set();
   const push = (goal, pin) => {
-    if (!goal || !pin?.top || !VERDICT_TEXT[pin.verdict]) return;
+    if (!goal || !pin?.top || !Object.hasOwn(VERDICT_TEXT, pin.verdict)) return;
     const target = targetOf(app, pin);
     if (!target) return;
     const key = `${goal.id ?? goalLabel(goal)}|${target.label}`;
@@ -143,13 +143,13 @@ export function collectReport(app, { now = new Date() } = {}) {
 function L(ja, en, isJa) { return isJa ? ja : en; }
 
 export function reportMarkdown(model, { ja = true } = {}) {
-  const md = (s) => String(s ?? '').replace(/[\\`*_[\]<>|#]/g, (c) => '\\' + c).replace(/\r?\n/g, ' ');
+  const md = (s) => String(s ?? '').replace(/[\\`*_[\]<>|#()!]/g, (c) => '\\' + c).replace(/\r\n|\r|\n/g, ' ');
   const out = [];
   out.push(`# ${md(model.file.name || 'Hex')} — ${L('調査レポート', 'Investigation report', ja)}`);
   out.push('');
   out.push(`- ${L('形式', 'Format', ja)}: ${md([model.file.format, model.file.architecture].filter(Boolean).join(' · '))}`);
   if (model.file.size != null) out.push(`- ${L('サイズ', 'Size', ja)}: ${model.file.size.toLocaleString()} bytes`);
-  out.push(`- ${L('作成', 'Created', ja)}: ${model.generatedAt}`);
+  out.push(`- ${L('作成', 'Created', ja)}: ${md(model.generatedAt)}`);
   if (model.findings.length) {
     out.push('', `## ${L('調べた結果', 'Findings', ja)}`, '');
     out.push(`| ${L('目的', 'Goal', ja)} | ${L('答え', 'Answer', ja)} | ${L('判定', 'Verdict', ja)} | ${L('根拠', 'Evidence', ja)} |`, '|---|---|---|---|');
@@ -171,7 +171,7 @@ export function reportMarkdown(model, { ja = true } = {}) {
   if (model.patches.length) {
     out.push('', `## ${L('パッチ', 'Patches', ja)}`, '');
     out.push(`| ${L('アドレス', 'Address', ja)} | ${L('ファイル位置', 'File offset', ja)} | ${L('元', 'Before', ja)} | ${L('後', 'After', ja)} | ${L('メモ', 'Label', ja)} |`, '|---|---|---|---|---|');
-    for (const p of model.patches) out.push(`| \`${hex(p.addr)}\` | \`${hex(p.offset)}\` | \`${p.before}\` | \`${p.after}\` | ${md(p.label)} |`);
+    for (const p of model.patches) out.push(`| \`${hex(p.addr)}\` | \`${hex(p.offset)}\` | \`${md(p.before)}\` | \`${md(p.after)}\` | ${md(p.label)} |`);
   }
   if (!model.findings.length && !model.functions.length && !model.patches.length) out.push('', L('記録はまだありません。', 'Nothing recorded yet.', ja));
   out.push('');

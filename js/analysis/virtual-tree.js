@@ -312,6 +312,23 @@ function normalizeNonNegativeInt(value, fallback) {
  * Normalize an external function-keyed map (`Map<bigint, T>`, `Map<string, T>`,
  * or plain `Record<string, T>`) into a `Map<bigint, T>`.
  */
+function hasOnlyBigIntKeys(map) {
+  for (const k of map.keys()) {
+    if (typeof k !== 'bigint') return false;
+  }
+  return true;
+}
+
+function ensureBigIntFunctionMap(input) {
+  if (input instanceof Map) {
+    if (typeof input._forEachUnified === 'function' || typeof input._forEachPrimary === 'function') {
+      return input;
+    }
+    if (hasOnlyBigIntKeys(input)) return input;
+  }
+  return normalizeFunctionMap(input);
+}
+
 function normalizeFunctionMap(input) {
   const out = new Map();
   if (!input || typeof input !== 'object') return out;
@@ -539,7 +556,7 @@ function collectFunctionAddrs(functions, symbols) {
           const list = functions.functionList(null, 500000);
           if (Array.isArray(list)) ingestArrayLike(list);
         } catch {
-          return out;
+          return { addrSet, explicitFnNames };
         }
       }
     }
@@ -556,6 +573,7 @@ function collectFunctionAddrs(functions, symbols) {
 
 function commonNamespacePrefix(ownerNames, maxDepth) {
   if (!Array.isArray(ownerNames) || ownerNames.length === 0) return [];
+  if (typeof maxDepth === 'number' && (!Number.isFinite(maxDepth) || maxDepth <= 0)) return [];
   const first = splitCppSegments(ownerNames[0], maxDepth);
   if (first.length <= 1) return [];
   let prefixLen = first.length - 1;
@@ -1291,30 +1309,32 @@ export function buildVirtualFolderTree(opts = {}) {
     if (!ccList || ccList.length === 0) return;
     for (let ci = 0; ci < ccList.length; ci++) {
       const cl = ccList[ci];
-      if (!cl || cl.hubVa == null) continue;
-      const rawAnchor = Array.isArray(cl.anchors) && cl.anchors[0] ? String(cl.anchors[0]) : `hub_0x${BigInt(cl.hubVa).toString(16)}`;
+      const hubVa = toBigIntOrNull(cl?.hubVa);
+      if (!cl || hubVa == null) continue;
+      const rawAnchor = Array.isArray(cl.anchors) && cl.anchors[0] ? String(cl.anchors[0]) : `hub_0x${hubVa.toString(16)}`;
       const cleaned = rawAnchor
         .replace(/^Function::(?:[^:]+::)*LF::/, '')
         .replace(/::\$_\d+.*$/, '')
         .replace(/::lambda.*$/, '');
       const segs = cleaned.split('::').filter(Boolean);
-      const label = segs.length >= 2 ? `${segs[0]}::${segs[1]}` : (segs[0] || `hub_0x${BigInt(cl.hubVa).toString(16)}`);
+      const label = segs.length >= 2 ? `${segs[0]}::${segs[1]}` : (segs[0] || `hub_0x${hubVa.toString(16)}`);
       const folderId = ensureFolderPath(['Subsystems', label], 'namespace', 'callgraph', 'medium');
       if (!folderId) continue;
-      assignFunction(cl.hubVa, folderId);
+      if (assignFunction(hubVa, folderId)) tier3Count++;
       if (Array.isArray(cl.subClusters)) {
         for (let si = 0; si < cl.subClusters.length; si++) {
           const sc = cl.subClusters[si];
           if (!sc || !Array.isArray(sc.memberVas)) continue;
           for (let mi = 0; mi < sc.memberVas.length; mi++) {
-            assignFunction(sc.memberVas[mi], folderId);
+            const mVa = toBigIntOrNull(sc.memberVas[mi]);
+            if (mVa != null && assignFunction(mVa, folderId)) tier3Count++;
           }
         }
       }
       if (Array.isArray(cl.members)) {
         for (let mi = 0; mi < cl.members.length; mi++) {
-          const mVa = cl.members[mi]?.va ?? cl.members[mi];
-          if (mVa != null) assignFunction(mVa, folderId);
+          const mVa = toBigIntOrNull(cl.members[mi]?.va ?? cl.members[mi]);
+          if (mVa != null && assignFunction(mVa, folderId)) tier3Count++;
         }
       }
     }
@@ -1541,9 +1561,7 @@ export function buildVirtualFolderTree(opts = {}) {
     const um = o.unifiedMetadata;
     if (um.completeness === 'partial' || um.truncated === true) inputPartial = true;
 
-    const methodsByFn = um.methodsByFn instanceof Map
-      ? um.methodsByFn
-      : normalizeFunctionMap(um.methodsByFn);
+    const methodsByFn = ensureBigIntFunctionMap(um.methodsByFn);
     if (methodsByFn.size > 0) searchMethodsByFn = methodsByFn;
 
     let lazyUnifiedCount = 0;
@@ -1803,9 +1821,7 @@ export function buildVirtualFolderTree(opts = {}) {
       const rtti = o.cxxRtti;
       if (rtti.completeness === 'partial' || rtti.truncated === true) inputPartial = true;
 
-      const byFn = rtti.byFunction instanceof Map
-        ? rtti.byFunction
-        : normalizeFunctionMap(rtti.byFunction);
+      const byFn = ensureBigIntFunctionMap(rtti.byFunction);
 
       if (functionToFolderId.size === 0 && byFn.size > 0) {
         let lazyRttiCount = 0;

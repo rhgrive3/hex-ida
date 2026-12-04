@@ -5,6 +5,7 @@ namespace hex::decompiler::ir {
 namespace {
 
 const SsaCallRegSnapshot* find_snapshot(const SsaFunction& fn, uint32_t call_id) {
+  if (!fn.call_snaps) return nullptr;
   for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
     if (fn.call_snaps[c].call_inst == call_id) return &fn.call_snaps[c];
   }
@@ -36,7 +37,8 @@ void clear_site(SsaCallSite& s) {
 }  // namespace
 
 uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::abi::RegRef reg) {
-  if (call_id == kNoVal || call_id >= fn.num_insts || !reg.valid()) return kNoVal;
+  if (!fn.insts || call_id == kNoVal || call_id >= fn.num_insts || !reg.valid()) return kNoVal;
+  if (fn.insts[call_id].dead) return kNoVal;
   const IrOp op = fn.insts[call_id].op;
   if (op != OP_CALL && op != OP_ICALL) return kNoVal;
   // x0 is the call's own SSA value (ir_ssa.cpp DEC_BL / DEC_BLR set slot x0 := call).
@@ -44,12 +46,17 @@ uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::a
   // Other return registers are the OP_CALL_CLOBBER values that W1 defines right
   // after the call (src0 = call id, imm = register index, reg_class = bank).
   // A clobber with CLOBBER_KEEP_LO64 (v8..v15) is never a return register.
-  const uint8_t want_class = (reg.bank == hex::abi::RegBank::GP)
-                                 ? static_cast<uint8_t>(REG_CLASS_GP)
-                                 : static_cast<uint8_t>(REG_CLASS_VEC);
+  uint8_t want_class = 0u;
+  if (reg.bank == hex::abi::RegBank::GP) {
+    want_class = static_cast<uint8_t>(REG_CLASS_GP);
+  } else if (reg.bank == hex::abi::RegBank::FP) {
+    want_class = static_cast<uint8_t>(REG_CLASS_VEC);
+  } else {
+    return kNoVal;
+  }
   for (uint32_t i = call_id + 1u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
-    if (ins.op != OP_CALL_CLOBBER || ins.src0 != call_id) continue;
+    if (ins.dead || ins.op != OP_CALL_CLOBBER || ins.src0 != call_id) continue;
     if (ins.reg_class != want_class || ins.subop != CLOBBER_FULL) continue;
     if (ins.imm == static_cast<uint64_t>(reg.index)) return i;
   }
@@ -63,6 +70,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   out->sites = nullptr;
   out->count = 0u;
 
+  if (!fn.insts) return (fn.num_insts == 0u) ? HEX_OK : HEX_ERR_INVALID_ARG;
   uint32_t n = 0u;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];

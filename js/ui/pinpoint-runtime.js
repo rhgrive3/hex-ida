@@ -545,21 +545,23 @@ export function makePinpointAnalyzer(
       const resolveLegacyArm64Window = () => {
         if (resolvedWindow !== undefined) return resolvedWindow;
         const owner = analysisRegionFor(app, addr, region);
-        if (!owner) { resolvedWindow = null; return null; }
-        const totalRows = Number(owner.size / 4n);
+        if (!owner || owner.size == null || owner.vmAddr == null) { resolvedWindow = null; return null; }
+        const ownerSize = typeof owner.size === 'bigint' ? owner.size : BigInt(owner.size);
+        const ownerVmAddr = typeof owner.vmAddr === 'bigint' ? owner.vmAddr : BigInt(owner.vmAddr);
+        const totalRows = Number(ownerSize / 4n);
         const target = BigInt(addr);
-        const delta = target - owner.vmAddr;
+        const delta = target - ownerVmAddr;
         if (delta < 0n || delta % 4n !== 0n) { resolvedWindow = null; return null; }
         const startRow = Number(delta / 4n);
         if (startRow >= totalRows) { resolvedWindow = null; return null; }
         /* end が未証明でも隣接関数へは伸びない: 局所的な境界（証明済み end か
            次の関数開始、#464 ガード付き）で窓を締める。 */
         const stop = end != null ? BigInt(end) : app.symbols?.functionWindowBound?.(target) ?? null;
-        const ownerEnd = owner.vmAddr + owner.size;
+        const ownerEnd = ownerVmAddr + ownerSize;
         const boundedStop = stop != null && stop > ownerEnd ? ownerEnd : stop;
         if (boundedStop != null && boundedStop <= target) { resolvedWindow = null; return null; }
         const endRow = boundedStop != null
-          ? Math.min(totalRows - 1, Number((boundedStop - owner.vmAddr) / 4n) - 1)
+          ? Math.min(totalRows - 1, Number((boundedStop - ownerVmAddr) / 4n) - 1)
           : Math.min(totalRows - 1, startRow + 512);
         if (endRow < startRow) { resolvedWindow = null; return null; }
         resolvedWindow = { owner, target, startRow, endRow };

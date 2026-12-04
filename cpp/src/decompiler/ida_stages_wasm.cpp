@@ -128,10 +128,11 @@ __attribute__((noinline)) static int32_t webs_run_rd_impl(const HexWebsRdArgs* a
       if (d >= 0) {
         if (!a->def_var) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
         uint32_t ud = static_cast<uint32_t>(d);
+        uint32_t dw = ud >> 5;
+        if (dw >= W) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
         uint32_t vi = a->def_var[ud];
         if (vi >= V) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
         uint32_t m_off = vi * W;
-        uint32_t dw = ud >> 5;
         uint32_t dm = 1u << (ud & 31u);
         for (uint32_t w = 0u; w < W; ++w) {
           uint32_t val = a->in_bits[in_off + w] & ~a->var_mask[m_off + w];
@@ -683,6 +684,7 @@ __attribute__((noinline)) static int32_t ptr_scan_spans_impl(
       continue;
     }
 
+    if (t_end - t_start > 0xFFFFu) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
     if (count >= out_cap) return -static_cast<int32_t>(HEX_ERR_OOM);
     uint8_t flags = (is_deref ? HEX_PTR_SPAN_DEREF : 0u) |
                     (is_const ? HEX_PTR_SPAN_CONST : 0u) |

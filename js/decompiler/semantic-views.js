@@ -486,15 +486,23 @@ function projectCommittedComparisonViews(ir, writer) {
     for (let index = 0; index < (cmp.args?.length ?? 0); index++) {
       const value = cmp.args[index]?.value;
       if (!value) continue;
-      const stores = (block.insts || [])
-        .filter((store) => store.op === OP.STORE && store.loc?.kind !== MK.UNKNOWN
-          && store.row != null && Number(store.row) < Number(cmp.row)
-          && sameExactView(store.args?.[0]?.value, value))
-        .sort((left, right) => Number(right.row) - Number(left.row));
-      const store = stores[0] ?? null;
-      if (!store) continue;
-      const blocked = (block.insts || []).some((candidate) => Number(candidate.row) > Number(store.row) && Number(candidate.row) < Number(cmp.row)
-        && (candidate.op === OP.STORE || candidate.op === OP.CALL || candidate.op === OP.UNKNOWN));
+      const insts = block.insts || [];
+      const cmpPos = insts.indexOf(cmp);
+      const stores = insts
+        .map((inst, pos) => ({ inst, pos }))
+        .filter(({ inst, pos }) => inst.op === OP.STORE && inst.loc?.kind !== MK.UNKNOWN
+          && inst.row != null && (cmpPos >= 0 ? pos < cmpPos : Number(inst.row) < Number(cmp.row))
+          && sameExactView(inst.args?.[0]?.value, value))
+        .sort((left, right) => right.pos - left.pos);
+      const storeEntry = stores[0] ?? null;
+      if (!storeEntry) continue;
+      const store = storeEntry.inst;
+      const storePos = storeEntry.pos;
+      const blocked = insts.some((candidate, pos) => (
+        cmpPos >= 0
+          ? (pos > storePos && pos < cmpPos)
+          : (Number(candidate.row) > Number(store.row) && Number(candidate.row) < Number(cmp.row))
+      ) && (candidate.op === OP.STORE || candidate.op === OP.CALL || candidate.op === OP.UNKNOWN));
       if (blocked) continue;
       performView(ir, writer, cmp, 'project-committed-comparison-view', value, store.args[0].value,
         [value, store.args[0].value], [store], [block], () => {

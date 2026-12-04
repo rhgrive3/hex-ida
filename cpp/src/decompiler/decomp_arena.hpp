@@ -283,6 +283,11 @@ struct BitSet {
   uint32_t nwords = 0u;
 
   bool init(VolatileArena& a, uint32_t bits) {
+    if (bits > 0xFFFFFFFFu - 63u) {
+      words = nullptr;
+      nwords = 0u;
+      return false;
+    }
     nwords = (bits + 63u) >> 6;
     if (nwords == 0u) nwords = 1u;
     words = a.alloc_zero<uint64_t>(nwords);

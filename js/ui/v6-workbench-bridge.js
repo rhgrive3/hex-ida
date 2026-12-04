@@ -1700,26 +1700,35 @@ export class V6Workbench {
       overlayAc.abort();
     };
     let mounted = null;
-    mounted = renderFn(controller, {
-      document: doc,
-      container,
-      ...options,
-      onClose: () => {
-        teardownOverlay();
-        if (this._activePopoverKind === kind) {
-          this._activePopoverCleanup = null;
-          this._activePopoverKind = null;
-        }
-        invokeUserOnClose();
-      },
-    });
-    if (
-      mounted?.element
-      && typeof container.appendChild === 'function'
-      && !mounted.element.isConnected
-      && mounted.element.parentNode !== container
-    ) {
-      container.appendChild(mounted.element);
+    try {
+      mounted = renderFn(controller, {
+        document: doc,
+        container,
+        ...options,
+        onClose: () => {
+          teardownOverlay();
+          if (this._activePopoverKind === kind) {
+            this._activePopoverCleanup = null;
+            this._activePopoverKind = null;
+          }
+          invokeUserOnClose();
+        },
+      });
+      if (
+        mounted?.element
+        && typeof container.appendChild === 'function'
+        && !mounted.element.isConnected
+        && mounted.element.parentNode !== container
+      ) {
+        container.appendChild(mounted.element);
+      }
+    } catch (err) {
+      teardownOverlay();
+      if (this._activePopoverKind === kind) {
+        this._activePopoverCleanup = null;
+        this._activePopoverKind = null;
+      }
+      throw err;
     }
     if (typeof doc.addEventListener === 'function') {
       doc.addEventListener('keydown', (ev) => {

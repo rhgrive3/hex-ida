@@ -175,8 +175,14 @@ export function installDyldRuntimeNavigation(app) {
       const unslid = result.unslidAddress == null ? null : BigInt(result.unslidAddress);
       let opened = false;
       if (unslid != null) {
-        const target = (app.store.get('regions') || []).find((region) =>
-          region?.size > 0n && unslid >= region.vmAddr && unslid < region.vmAddr + region.size);
+        const target = (app.store.get('regions') || []).find((region) => {
+          if (region?.size == null || region?.vmAddr == null) return false;
+          try {
+            const size = typeof region.size === 'bigint' ? region.size : BigInt(region.size);
+            const vmAddr = typeof region.vmAddr === 'bigint' ? region.vmAddr : BigInt(region.vmAddr);
+            return size > 0n && unslid >= vmAddr && unslid < vmAddr + size;
+          } catch { return false; }
+        });
         if (target) {
           app.selectRegion(target, { silent:true });
           opened = app.goToAddress(unslid, { announce:true, label:pick('実行時アドレス', 'Runtime address') });

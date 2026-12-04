@@ -53,7 +53,8 @@ void PageBroker::clear_tracking_tables() {
     regions_[i].start_page = 0u;
     regions_[i].page_count = 0u;
     regions_[i].tag_id = 0u;
-    regions_[i].generation = 1u;
+    regions_[i].generation += 1u;
+    if (regions_[i].generation == 0u) regions_[i].generation = 1u;
     regions_[i].kind = RegionKind::LEASE;
     regions_[i].active = 0u;
   }
@@ -314,7 +315,7 @@ HexStatus PageBroker::alloc_pages(RegionKind kind,
 
   uint32_t start_page = 0u;
   bool reused_lease = false;
-  if (kind == RegionKind::LEASE) {
+  if (kind == RegionKind::LEASE || kind == RegionKind::PROFILE) {
     reused_lease = pop_free_lease_range(page_count, &start_page);
   }
 
@@ -404,12 +405,24 @@ void PageBroker::release_profile_regions() {
   if (!initialized_) return;
   for (uint32_t i = 0u; i < kMaxTrackedRegions; ++i) {
     if (regions_[i].active != 0u && regions_[i].kind == RegionKind::PROFILE) {
+      (void)push_free_lease_range(regions_[i].start_page, regions_[i].page_count);
       regions_[i].active = 0u;
       regions_[i].start_page = 0u;
       regions_[i].page_count = 0u;
       regions_[i].tag_id = 0u;
       regions_[i].generation += 1u;
       if (regions_[i].generation == 0u) regions_[i].generation = 1u;
+    }
+  }
+  while (free_lease_count_ > 0u) {
+    const FreeRange& tail = free_leases_[free_lease_count_ - 1u];
+    if (tail.start_page + tail.page_count == next_page_) {
+      next_page_ = tail.start_page;
+      free_lease_count_ -= 1u;
+      free_leases_[free_lease_count_].start_page = 0u;
+      free_leases_[free_lease_count_].page_count = 0u;
+    } else {
+      break;
     }
   }
 }

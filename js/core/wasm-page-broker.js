@@ -37,9 +37,23 @@ function makeBrokerError(code, message, extra = {}) {
  * @param {number} align
  * @returns {number}
  */
+function isPowerOfTwoAlign(align) {
+  return Number.isSafeInteger(align) && align >= 1 && align <= 0x40000000 && (align & (align - 1)) === 0;
+}
+
 function alignUp(value, align) {
-  const mask = align - 1;
-  return ((value + mask) & ~mask) >>> 0;
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw makeBrokerError('WASM_MEMORY_INVALID_SIZE', `Invalid alignment value: ${value}`);
+  }
+  if (!isPowerOfTwoAlign(align)) {
+    throw makeBrokerError('WASM_MEMORY_INVALID_ALIGN', `Invalid alignment: ${align}`);
+  }
+  const rem = value % align;
+  const aligned = rem === 0 ? value : value + (align - rem);
+  if (!Number.isSafeInteger(aligned) || aligned < value) {
+    throw makeBrokerError('WASM_MEMORY_INVALID_SIZE', `Alignment overflow: ${value} (align ${align})`);
+  }
+  return aligned;
 }
 
 export class WasmPageBroker {
@@ -52,12 +66,12 @@ export class WasmPageBroker {
       throw makeBrokerError('WASM_MEMORY_INVALID', 'WasmPageBroker requires a valid WebAssembly.Memory');
     }
     this._memory = memory;
-    this._heapBase = alignUp(
-      Number.isFinite(opts.heapBase) && /** @type {number} */ (opts.heapBase) > 0
-        ? /** @type {number} */ (opts.heapBase)
-        : WASM_PAGE_BYTES,
-      8,
-    );
+    const defaultHeapBase = Math.max(WASM_PAGE_BYTES, memory.buffer.byteLength);
+    const rawHeapBase =
+      opts.heapBase != null && Number.isFinite(opts.heapBase) && /** @type {number} */ (opts.heapBase) > 0
+        ? Math.floor(/** @type {number} */ (opts.heapBase))
+        : defaultHeapBase;
+    this._heapBase = alignUp(rawHeapBase, 8);
     this._softLimitBytes =
       Number.isFinite(opts.softLimitBytes) && /** @type {number} */ (opts.softLimitBytes) >= WASM_PAGE_BYTES
         ? /** @type {number} */ (opts.softLimitBytes)
@@ -181,13 +195,20 @@ export class WasmPageBroker {
    * @param {number} [align]
    */
   acquire(bytes, tag = 'lease', align = 8) {
-    const size = Math.max(0, Math.ceil(Number(bytes)));
-    if (!Number.isFinite(size)) {
-      throw makeBrokerError('WASM_MEMORY_INVALID_SIZE', `Invalid lease size: ${bytes}`, { tag });
+    const rawSize = Number(bytes);
+    if (!Number.isFinite(rawSize) || rawSize < 0) {
+      throw makeBrokerError('WASM_MEMORY_INVALID_SIZE', `Invalid lease size: ${bytes}`, { tag, requestedBytes: bytes });
     }
-    const powerAlign = align >= 1 && (align & (align - 1)) === 0 ? align : 8;
+    const size = Math.ceil(rawSize);
+    if (!Number.isSafeInteger(size)) {
+      throw makeBrokerError('WASM_MEMORY_INVALID_SIZE', `Invalid lease size: ${bytes}`, { tag, requestedBytes: bytes });
+    }
+    const powerAlign = isPowerOfTwoAlign(align) ? align : 8;
     const ptr = alignUp(this._cursor, powerAlign);
     const end = ptr + size;
+    if (!Number.isSafeInteger(end) || ptr < this._heapBase || end < ptr) {
+      throw makeBrokerError('WASM_MEMORY_INVALID_SIZE', `Lease address overflow for ${tag}`, { tag, requestedBytes: size });
+    }
     this.ensureCapacity(end, tag);
     this._cursor = end;
 
@@ -231,6 +252,13 @@ export class WasmPageBroker {
         broker._activeLeases.delete(record);
         if (broker._activeLeases.size === 0) {
           broker._cursor = broker._heapBase;
+        } else {
+          let maxEnd = broker._heapBase;
+          for (const active of broker._activeLeases) {
+            const activeEnd = active.ptr + active.len;
+            if (activeEnd > maxEnd) maxEnd = activeEnd;
+          }
+          broker._cursor = maxEnd;
         }
       },
     };
@@ -251,8 +279,21 @@ export function getPageBroker(memory, opts = {}) {
   if (!broker) {
     broker = new WasmPageBroker(memory, opts);
     BROKERS.set(memory, broker);
-  } else if (Number.isFinite(opts?.softLimitBytes) && opts.softLimitBytes > broker._softLimitBytes) {
-    broker._softLimitBytes = opts.softLimitBytes;
+  } else {
+    if (Number.isFinite(opts?.softLimitBytes) && opts.softLimitBytes > broker._softLimitBytes) {
+      broker._softLimitBytes = opts.softLimitBytes;
+    }
+    if (
+      broker._activeLeases.size === 0 &&
+      opts?.heapBase != null &&
+      Number.isFinite(opts.heapBase) &&
+      opts.heapBase > broker._heapBase
+    ) {
+      broker._heapBase = alignUp(Math.floor(opts.heapBase), 8);
+      if (broker._cursor < broker._heapBase) {
+        broker._cursor = broker._heapBase;
+      }
+    }
   }
   return broker;
 }

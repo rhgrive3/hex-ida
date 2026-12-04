@@ -26,7 +26,7 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
   if (!app?.analysisQueries) return [];
   const q = String(query || '').trim().toLowerCase();
   if (signal?.aborted) throw abortError();
-  const addressMatch = /^sub_?([0-9a-f]+)$/i.exec(q);
+  const addressMatch = /^sub_([0-9a-f]+)$/i.exec(q);
   const filter = addressMatch ? { address:BigInt('0x' + addressMatch[1]) } : (q ? { text:q } : {});
   let result;
   // Lazy function discovery can advance the canonical identity during the
@@ -45,10 +45,15 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
       if (attempt || !isStale) throw error;
     }
   }
-  const rows = (result?.value || []).map((row) => {
-    const addr = BigInt(row.address ?? row.startAddress ?? row.start ?? row.id);
-    return { addr, name:row.name || `sub_${addr.toString(16).toUpperCase()}`, size:row.size ?? null };
-  });
+  const rows = [];
+  for (const row of (result?.value || [])) {
+    if (!row) continue;
+    const rawAddr = row.address ?? row.startAddress ?? row.start ?? row.id;
+    if (rawAddr == null || typeof rawAddr === 'boolean' || (typeof rawAddr === 'string' && !rawAddr.trim())) continue;
+    let addr;
+    try { addr = typeof rawAddr === 'bigint' ? rawAddr : BigInt(rawAddr); } catch { continue; }
+    rows.push({ addr, name:row.name || `sub_${addr.toString(16).toUpperCase()}`, size:row.size ?? null });
+  }
   let alreadySorted = true;
   for (let i = 1; i < rows.length; i++) {
     if (rows[i - 1].addr > rows[i].addr) { alreadySorted = false; break; }
@@ -87,9 +92,15 @@ function getFunctionSearchIndex(symbols) {
     if (!name) name = `sub_${hexLower.toUpperCase()}`;
     let end = null;
     if (hasFnEnd) {
-      end = symbols._functionEnd(i);
-    } else if (funcEnds && i < funcEnds.length && funcEnds[i] != null && funcEnds[i] > addr) {
-      end = funcEnds[i];
+      const rawEnd = symbols._functionEnd(i);
+      if (rawEnd != null) {
+        try { end = typeof rawEnd === 'bigint' ? rawEnd : BigInt(rawEnd); } catch { end = null; }
+      }
+    } else if (funcEnds && i < funcEnds.length && funcEnds[i] != null) {
+      try {
+        const rawEnd = typeof funcEnds[i] === 'bigint' ? funcEnds[i] : BigInt(funcEnds[i]);
+        if (rawEnd > addr) end = rawEnd;
+      } catch { end = null; }
     }
     const size = end != null && end > addr ? end - addr : null;
     let demangledLower = '';
@@ -271,27 +282,44 @@ export function stringQueryIndexStats(rows) {
   const state = stringCache.get(rows || []);
   return { normalizedRows:state?.normalized || 0, estimatedHeapBytes:state?.heapBytes || 0 };
 }
-export async function queryStrings(rows, query, { signal, offset = 0, limit = 200 } = {}) {
+export async function queryStrings(rows, query, options = {}) {
+  const { signal, offset, limit } = options || {};
   if (signal?.aborted) throw abortError();
   const sourceRows = rows || [];
+  const hasExplicitPaging = offset !== undefined || limit !== undefined;
+  const rawOffset = offset === undefined ? 0 : Number(offset);
+  const safeOffset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
+  const rawLimit = limit === undefined ? 200 : Number(limit);
+  const safeLimit = Number.isFinite(rawLimit) ? Math.max(0, Math.trunc(rawLimit)) : 200;
   const q = String(query || '').trim().toLowerCase();
-  if (!q) return sourceRows;
+  if (!q) {
+    if (!hasExplicitPaging) return sourceRows;
+    const out = safeLimit > 0 ? sourceRows.slice(safeOffset, safeOffset + safeLimit) : [];
+    const hasMore = safeLimit > 0 && safeOffset + out.length < sourceRows.length;
+    Object.defineProperty(out, 'queryPage', { value:{ offset:safeOffset, limit:safeLimit, returned:out.length,
+      total:sourceRows.complete === false ? null : sourceRows.length,
+      next:hasMore ? safeOffset + out.length : null }, configurable:true });
+    for (const key of ['complete','truncated','truncationReason','scannedBytes','unscannedRegions']) {
+      if (key in sourceRows) Object.defineProperty(out, key, { value:sourceRows[key], enumerable:false, configurable:true });
+    }
+    return out;
+  }
   const state = stringIndexState(sourceRows);
   const out = [];
   let matched = 0;
   let scanned = 0;
-  for (let i = 0; i < sourceRows.length && out.length < limit; i++) {
+  for (let i = 0; i < sourceRows.length && out.length < safeLimit; i++) {
     if (signal?.aborted) throw abortError();
     const record = await normalizedStringRecord(sourceRows, state, i, signal);
     scanned = i + 1;
     if (!record.lower.includes(q)) continue;
-    if (matched++ < offset) continue;
+    if (matched++ < safeOffset) continue;
     out.push(record.row);
   }
-  const hasMore = scanned < sourceRows.length;
-  Object.defineProperty(out, 'queryPage', { value:{ offset, limit, returned:out.length,
+  const hasMore = safeLimit > 0 && scanned < sourceRows.length;
+  Object.defineProperty(out, 'queryPage', { value:{ offset:safeOffset, limit:safeLimit, returned:out.length,
     total:hasMore || sourceRows.complete === false ? null : matched,
-    next:hasMore ? offset + out.length : null }, configurable:true });
+    next:hasMore ? safeOffset + out.length : null }, configurable:true });
   for (const key of ['complete','truncated','truncationReason','scannedBytes','unscannedRegions']) {
     if (key in sourceRows) Object.defineProperty(out, key, { value:sourceRows[key], enumerable:false, configurable:true });
   }

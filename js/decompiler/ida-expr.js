@@ -248,6 +248,12 @@ const ASSIGN_OPS = new Set(['=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=',
 function parseExpr(text, isVar) {
   const toks = tokenize(text);
   let i = 0;
+  let depth = 0;
+  const MAX_PARSE_DEPTH = 256;
+  const guard = (fn) => {
+    if (++depth > MAX_PARSE_DEPTH) fail();
+    try { return fn(); } finally { depth--; }
+  };
   const peek = (o = 0) => toks[i + o];
   const isOp = (v, o = 0) => peek(o)?.t === 'op' && peek(o).v === v;
   const take = (v) => { if (!isOp(v)) fail(); i++; };
@@ -298,7 +304,7 @@ function parseExpr(text, isVar) {
     }
     if (isOp('(')) {
       i++;
-      const e = expr();
+      const e = guard(expr);
       take(')');
       return e;
     }
@@ -311,13 +317,13 @@ function parseExpr(text, isVar) {
         i++;
         const args = [];
         if (!isOp(')')) {
-          for (;;) { args.push(assign()); if (isOp(',')) { i++; continue; } break; }
+          for (;;) { args.push(guard(assign)); if (isOp(',')) { i++; continue; } break; }
         }
         take(')');
         e = { k: 'call', f: e, args };
       } else if (isOp('[')) {
         i++;
-        const ix = expr();
+        const ix = guard(expr);
         take(']');
         e = { k: 'idx', e, i: ix };
       } else if (isOp('.') || isOp('->')) {
@@ -343,11 +349,11 @@ function parseExpr(text, isVar) {
           ? rawType.replace(/\(\s*\*\s*\)\s*\(/g, '(*)(').replace(/\s*,\s*/g, ', ').replace(/\(\s+/g, '(').replace(/\s+\)/g, ')').replace(/\s+\*/g, ' *').replace(/\* \*/g, '**').replace(/\* \(\*\)/g, '*(*)').trim()
           : rawType.replace(/\s*\*\s*/g, ' *').replace(/\* \*/g, '**').replace(/\s+\*/g, ' *').trim();
         i = close + 1;
-        return { k: 'cast', type: typeText, e: unary() };
+        return { k: 'cast', type: typeText, e: guard(unary) };
       }
     }
     for (const op of ['-', '+', '~', '!', '*', '&', '++', '--']) {
-      if (isOp(op)) { i++; return { k: 'un', op, e: unary() }; }
+      if (isOp(op)) { i++; return { k: 'un', op, e: guard(unary) }; }
     }
     if (peek()?.t === 'id' && peek().v === 'sizeof') {
       i++;
@@ -368,7 +374,7 @@ function parseExpr(text, isVar) {
       const p = BIN_PREC.get(tk.v);
       if (p == null || p < minPrec) break;
       i++;
-      const r = binary(p + 1);
+      const r = guard(() => binary(p + 1));
       l = { k: 'bin', op: tk.v, l, r };
     }
     return l;
@@ -377,9 +383,9 @@ function parseExpr(text, isVar) {
     const c = binary(4);
     if (!isOp('?')) return c;
     i++;
-    const a = assign();
+    const a = guard(assign);
     take(':');
-    const b = ternary();
+    const b = guard(ternary);
     return { k: 'tern', c, a, b };
   };
   const assign = () => {
@@ -387,7 +393,7 @@ function parseExpr(text, isVar) {
     const tk = peek();
     if (tk?.t === 'op' && ASSIGN_OPS.has(tk.v)) {
       i++;
-      return { k: 'asg', op: tk.v, l, r: assign() };
+      return { k: 'asg', op: tk.v, l, r: guard(assign) };
     }
     return l;
   };
@@ -2802,7 +2808,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         const beforeC = arith(t, ot);
         const afterC = arith(et, ot);
         if (!isInt(beforeC) || !sameType(beforeC, afterC)) return side;
-        if (!(sameType(t, beforeC) || !et.s || t.s)) return side;
+        if (!(sameType(t, beforeC) || sameType(t, et) || (t.w > et.w && (!et.s || t.s)))) return side;
         return side.e;
       };
       r = stripUac(r, l, false);

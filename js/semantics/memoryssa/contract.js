@@ -421,11 +421,38 @@ export function createMemorySsaContract(input, options = {}) {
     // (which it does not dominate) is not canonical MemorySSA. Definitions
     // without a block stay unpinned.
     const dominance = dominanceFor(cfg, dominanceCache);
-    if (dominance) for (const incoming of definition.incoming) {
-      const prior = definitionById.get(incoming.definitionId);
-      if (prior?.blockId == null || prior.blockId === incoming.predecessorBlockId) continue;
-      if (!dominatesBlock(dominance, prior.blockId, incoming.predecessorBlockId)) {
-        fail('memory-ssa-phi-incoming-edge-mismatch');
+    if (dominance) {
+      const reachableSet = new Set(dominance.reachable ?? []);
+      const canReachUnreachable = (fromId, targetId) => {
+        if (fromId === targetId) return true;
+        const visited = new Set([fromId]);
+        const stack = [fromId];
+        while (stack.length > 0) {
+          work();
+          const cur = stack.pop();
+          const curBlock = blocks.get(cur);
+          if (!curBlock || !Array.isArray(curBlock.successors)) continue;
+          for (const edge of curBlock.successors) {
+            const next = edge?.to;
+            if (next === targetId) return true;
+            if (next != null && !visited.has(next) && !reachableSet.has(next)) {
+              visited.add(next);
+              stack.push(next);
+            }
+          }
+        }
+        return false;
+      };
+      for (const incoming of definition.incoming) {
+        const prior = definitionById.get(incoming.definitionId);
+        if (prior?.blockId == null || prior.blockId === incoming.predecessorBlockId) continue;
+        if (reachableSet.has(incoming.predecessorBlockId)) {
+          if (!dominatesBlock(dominance, prior.blockId, incoming.predecessorBlockId)) {
+            fail('memory-ssa-phi-incoming-edge-mismatch');
+          }
+        } else if (reachableSet.has(prior.blockId) || !canReachUnreachable(prior.blockId, incoming.predecessorBlockId)) {
+          fail('memory-ssa-phi-incoming-edge-mismatch');
+        }
       }
     }
   }

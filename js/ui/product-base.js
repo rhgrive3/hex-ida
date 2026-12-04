@@ -293,10 +293,21 @@ function functionName(app, addr) {
   return raw || ('sub_' + BigInt(addr).toString(16).toUpperCase());
 }
 
+function toBigIntStrict(value) {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return Number.isInteger(value) ? BigInt(value) : null;
+  if (typeof value === 'string') {
+    const s = value.trim();
+    if (!s) return null;
+    try { return BigInt(s); } catch { return null; }
+  }
+  return null;
+}
+
 export function isFunctionStart(app, rawAddr) {
   if (rawAddr == null) return false;
-  let big;
-  try { big = BigInt(rawAddr); } catch { return false; }
+  const big = toBigIntStrict(rawAddr);
+  if (big == null) return false;
   const regions = app?.store?.get?.('regions') || [];
   const region = regionContainingAddress(regions, big);
   if (region && !region.exec) return false;
@@ -319,8 +330,8 @@ export function isFunctionStart(app, rawAddr) {
 
 export function bookmarkLabel(app, rawAddr) {
   if (rawAddr == null) return text('アドレス', 'Address');
-  let big;
-  try { big = BigInt(rawAddr); } catch { return String(rawAddr); }
+  const big = toBigIntStrict(rawAddr);
+  if (big == null) return String(rawAddr);
   const regions = app?.store?.get?.('regions') || [];
   const region = regionContainingAddress(regions, big);
   const sym = app?.symbols;
@@ -343,8 +354,8 @@ export function bookmarkLabel(app, rawAddr) {
 
 export function openAddressTarget(app, router, rawAddr, { preferTab } = {}) {
   if (rawAddr == null || !router) return false;
-  let big;
-  try { big = BigInt(rawAddr); } catch { return false; }
+  const big = toBigIntStrict(rawAddr);
+  if (big == null) return false;
   const regions = app?.store?.get?.('regions') || [];
   const region = regionContainingAddress(regions, big);
   const isExec = !region || !!region.exec;
@@ -361,8 +372,8 @@ export function openAddressTarget(app, router, rawAddr, { preferTab } = {}) {
 
 export function openAddressInPseudocode(app, router, rawAddr, { functionStart = null } = {}) {
   if (rawAddr == null || !router) return false;
-  let big;
-  try { big = BigInt(rawAddr); } catch { return false; }
+  const big = toBigIntStrict(rawAddr);
+  if (big == null) return false;
   const regions = app?.store?.get?.('regions') || [];
   const region = regionContainingAddress(regions, big);
   const isExec = !region || !!region.exec;

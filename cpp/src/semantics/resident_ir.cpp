@@ -77,7 +77,7 @@ struct RawUse {
   uint32_t ssa_val;
   uint32_t user_index;
   uint8_t user_kind;
-  uint8_t operand_slot;
+  uint32_t operand_slot;
   uint16_t pad;
 };
 
@@ -1142,6 +1142,28 @@ HexStatus IrStore::run_cfg_and_ssa(HexIrHandle handle) {
 
   fn->header.cfg_ready = 1u;
 
+  // Clear partial SSA state if Phase 3-5 fails (e.g. OOM).
+  struct SsaFailureGuard {
+    IrFunction* fn;
+    bool committed;
+    ~SsaFailureGuard() {
+      if (!committed && fn) {
+        fn->block_phi_off.clear();
+        fn->phis.clear();
+        fn->phi_incoming.clear();
+        fn->values.clear();
+        fn->use_off.clear();
+        fn->uses.clear();
+        fn->inst_ssa_dst.clear();
+        fn->inst_ssa_arg0.clear();
+        fn->inst_ssa_arg1.clear();
+        fn->inst_ssa_arg2.clear();
+        fn->header.value_count = 0u;
+        fn->header.ssa_ready = 0u;
+      }
+    }
+  } ssa_fail_guard{fn, false};
+
   // -------------------------------------------------------------------------
   // Phase 3-5: All temporaries on scratch_ with O(1) ScratchGuard reclamation
   // -------------------------------------------------------------------------
@@ -1173,6 +1195,7 @@ HexStatus IrStore::run_cfg_and_ssa(HexIrHandle handle) {
   if (var_count == 0u) {
     if (!fn->use_off.resize(1, 0u)) return HEX_ERR_OOM;
     fn->header.ssa_ready = 1u;
+    ssa_fail_guard.committed = true;
     compute_structural_digest(*fn);
     return HEX_OK;
   }
@@ -1342,7 +1365,7 @@ HexStatus IrStore::run_cfg_and_ssa(HexIrHandle handle) {
   };
 
   Vec<RawUse> raw_uses(scratch);
-  auto record_use = [&](uint32_t ssa_val, uint32_t user_idx, HexIrUserKind kind, uint8_t slot) -> HexStatus {
+  auto record_use = [&](uint32_t ssa_val, uint32_t user_idx, HexIrUserKind kind, uint32_t slot) -> HexStatus {
     if (ssa_val == kNone) return HEX_OK;
     if (raw_uses.size() >= kMaxUses) return HEX_ERR_RESOURCE_LIMIT;
     RawUse u{ssa_val, user_idx, static_cast<uint8_t>(kind), slot, 0u};
@@ -1577,7 +1600,7 @@ HexStatus IrStore::run_cfg_and_ssa(HexIrHandle handle) {
     }
     for (uint32_t k = 0; k < cnt; ++k) {
       const HexStatus ust = record_use(
-          slice[k].ssa_value_id, p, HEX_IR_USER_PHI, static_cast<uint8_t>(k & 0xffu));
+          slice[k].ssa_value_id, p, HEX_IR_USER_PHI, k);
       if (ust != HEX_OK) return ust;
     }
   }
@@ -1607,6 +1630,7 @@ HexStatus IrStore::run_cfg_and_ssa(HexIrHandle handle) {
   }
 
   fn->header.ssa_ready = 1u;
+  ssa_fail_guard.committed = true;
   compute_structural_digest(*fn);
   return HEX_OK;
 }

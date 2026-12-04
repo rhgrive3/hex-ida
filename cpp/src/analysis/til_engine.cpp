@@ -705,12 +705,22 @@ HexStatus hex_til_get_type_name(
     while (abs_off + slen < slot.str_pool_end && slot.data[abs_off + slen] != 0u) {
       slen += 1u;
     }
-    *out_len = slen;
-    if (out_utf8 != nullptr && cap > 0u) {
-      const uint32_t copy_len = (slen < cap) ? slen : cap;
+    if (out_utf8 == nullptr) {
+      *out_len = slen;
+      return HEX_OK;
+    }
+    if (cap == 0u) {
+      *out_len = 0u;
+      return HEX_ERR_OOM;
+    }
+    const uint32_t max_copy = cap - 1u;
+    const uint32_t copy_len = (slen < max_copy) ? slen : max_copy;
+    if (copy_len > 0u) {
       hex::mem_copy(out_utf8, slot.data + abs_off, copy_len);
     }
-    return HEX_OK;
+    out_utf8[copy_len] = 0u;
+    *out_len = copy_len;
+    return (slen > max_copy) ? HEX_ERR_OOM : HEX_OK;
   }
   return HEX_ERR_RESOURCE_LIMIT;
 }

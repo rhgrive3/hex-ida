@@ -151,13 +151,19 @@ function withSignedWidth(node, bits, source) {
 }
 
 function directCompare(op, left, right, signed, bits, source, comparisonDomain = 'integer') {
-  // The AST comparison carries signedness/width semantics. Do not inject
-  // redundant textual casts here: recovered fields/locals already have their
-  // declared C type, and double-casts make otherwise readable predicates noisy.
-  // Architecture-specific cases that cannot be represented by a normal C
-  // comparison are retained as explicit NZCV intrinsics below.
-  void bits;
-  return left && right ? expr.compare(op, left, right, signed, source, { comparisonDomain }) : null;
+  // The AST comparison carries signedness/width semantics. Only narrow operands
+  // whose declared width exceeds the comparison width (e.g. 32-bit W-register
+  // compare on 64-bit values) so truncation semantics are preserved without
+  // injecting redundant casts when widths already match.
+  if (!left || !right) return null;
+  let a = left;
+  let b = right;
+  if (comparisonDomain === 'integer' && bits != null) {
+    const w = widthOf(bits);
+    if (Number(a.bits || 64) > w) a = withUnsignedWidth(a, w, source);
+    if (Number(b.bits || 64) > w) b = withUnsignedWidth(b, w, source);
+  }
+  return a && b ? expr.compare(op, a, b, signed, source, { comparisonDomain }) : null;
 }
 
 const COMPARE_INVERSE = Object.freeze({ eq: 'ne', ne: 'eq', lt: 'ge', le: 'gt', gt: 'le', ge: 'lt' });

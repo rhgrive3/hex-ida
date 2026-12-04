@@ -763,8 +763,57 @@ bool is_itanium_nesting_safe(const char* s, uint32_t len) {
     } else if (c == 'E') {
       if (depth > 0u) depth -= 1u;
       chain = 0u;
+    } else if (c == 'U' || c == 'M') {
+      chain += 1u;
+      if (depth + chain > hex_demangle_detail::kMaxItaniumDepth) return false;
+      ++i;
+      // Consume immediate <source-name> (or substitution for M) without resetting chain.
+      if (i < len && s[i] >= '1' && s[i] <= '9') {
+        uint32_t num = 0u;
+        bool overflow = false;
+        while (i < len && s[i] >= '0' && s[i] <= '9') {
+          if (!overflow) {
+            const uint32_t digit = static_cast<uint32_t>(s[i] - '0');
+            if (digit > len || num > (len - digit) / 10u) {
+              overflow = true;
+            } else {
+              num = num * 10u + digit;
+            }
+          }
+          ++i;
+        }
+        if (!overflow && num <= len - i && i < len && s[i] != '_' && s[i] != 'E') {
+          i += num;
+        }
+      } else if (c == 'M' && i < len && (s[i] == 'S' || s[i] == 'T')) {
+        subst_refs += 1u;
+        if (subst_refs > hex_demangle_detail::kMaxItaniumSubstRefs) return false;
+        const char sc = s[i++];
+        if (sc == 'S' && i < len && (s[i] == 't' || s[i] == 'a' || s[i] == 'b' ||
+                                     s[i] == 's' || s[i] == 'i' || s[i] == 'o' || s[i] == 'd')) {
+          ++i;
+        } else {
+          uint32_t j = i;
+          while (j < len && ((s[j] >= '0' && s[j] <= '9') || (s[j] >= 'A' && s[j] <= 'Z'))) ++j;
+          if (j < len && s[j] == '_') i = j + 1u;
+        }
+      }
+      continue;
+    } else if (c == 'D') {
+      chain += 1u;
+      if (depth + chain > hex_demangle_detail::kMaxItaniumDepth) return false;
+      ++i;
+      if (i < len && s[i] == 'p') {
+        ++i;
+      } else if (i < len && (s[i] == 't' || s[i] == 'T')) {
+        depth += 1u;
+        chain = 0u;
+        if (depth > hex_demangle_detail::kMaxItaniumDepth) return false;
+        ++i;
+      }
+      continue;
     } else if (c == 'P' || c == 'R' || c == 'O' || c == 'K' || c == 'V' || c == 'r' ||
-               c == 'U' || c == 'D' || c == 'M' || c == 'C' || c == 'G' || c == 'J') {
+               c == 'C' || c == 'G' || c == 'J') {
       chain += 1u;
       if (depth + chain > hex_demangle_detail::kMaxItaniumDepth) return false;
     } else if (c == 'S' || c == 'T') {
@@ -1046,6 +1095,7 @@ int32_t hex_demangle_symbol(
     uint32_t out_cap,
     uint32_t* out_len) {
   if (out_len != nullptr) *out_len = 0u;
+  if (out_ptr != nullptr && out_cap > 0u) out_ptr[0] = '\0';
   if (in_ptr == nullptr || in_len == 0u || out_ptr == nullptr || out_len == nullptr) {
     return HEX_ERR_INVALID_ARG;
   }
@@ -1054,6 +1104,11 @@ int32_t hex_demangle_symbol(
   }
   if (in_len > hex_demangle_detail::kMaxInputLen) {
     return HEX_ERR_RESOURCE_LIMIT;
+  }
+  for (uint32_t i = 0u; i < in_len; ++i) {
+    if (in_ptr[i] == 0u) {
+      return HEX_ERR_INVALID_ARG;
+    }
   }
 
   const uint32_t kind = hex_demangle_detect_kind(in_ptr, in_len);

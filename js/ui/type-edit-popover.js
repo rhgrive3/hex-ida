@@ -65,6 +65,35 @@ function checkBalancedDelimiters(str) {
   return stack.length === 0;
 }
 
+function canonicalizeVa(va) {
+  if (typeof va === 'bigint') {
+    return va >= 0n ? `0x${va.toString(16)}` : `-0x${(-va).toString(16)}`;
+  }
+  if (typeof va === 'number' && Number.isSafeInteger(va)) {
+    return va >= 0 ? `0x${va.toString(16)}` : `-0x${(-va).toString(16)}`;
+  }
+  const s = String(va ?? '0x0').trim();
+  if (!s) return '0x0';
+  if (/^0x[0-9a-f]+$/i.test(s)) return `0x${BigInt(s).toString(16)}`;
+  if (/^\d+$/.test(s)) return `0x${BigInt(s).toString(16)}`;
+  return s;
+}
+
+function physicalRegKey(reg) {
+  const r = String(reg ?? '').trim().toLowerCase();
+  let m = /^[xw](\d+)$/.exec(r);
+  if (m) return `arm64:gp:${m[1]}`;
+  m = /^[vqdshb](\d+)$/.exec(r);
+  if (m) return `arm64:fp:${m[1]}`;
+  m = /^[re](ax|bx|cx|dx|si|di|bp)$/.exec(r);
+  if (m) return `x64:gp:${m[1]}`;
+  m = /^r(8|9|1[0-5])$/.exec(r);
+  if (m) return `x64:gp:${m[1]}`;
+  m = /^xmm(\d+)$/.exec(r);
+  if (m) return `x64:fp:${m[1]}`;
+  return r;
+}
+
 function validateUsercallLocation(locRaw) {
   const loc = String(locRaw ?? '').trim();
   if (!loc) return { ok: false, error: 'Empty @<...> register/stack location' };
@@ -77,12 +106,19 @@ function validateUsercallLocation(locRaw) {
     const parts = loc.split(':').map((p) => p.trim());
     if (parts.length !== 2) return { ok: false, error: `Invalid register pair: ${loc}` };
     const [hi, lo] = parts;
-    if (hi.toLowerCase() === lo.toLowerCase()) {
-      return { ok: false, error: `Duplicate register in pair: ${loc}` };
+    const hiArm = VALID_ARM64_REG_RE.test(hi);
+    const loArm = VALID_ARM64_REG_RE.test(lo);
+    const hiX64 = VALID_X64_REG_RE.test(hi);
+    const loX64 = VALID_X64_REG_RE.test(lo);
+    if (!(hiArm || hiX64) || !(loArm || loX64)) {
+      return { ok: false, error: `Unknown register in pair: ${loc}` };
     }
-    const okHi = VALID_ARM64_REG_RE.test(hi) || VALID_X64_REG_RE.test(hi);
-    const okLo = VALID_ARM64_REG_RE.test(lo) || VALID_X64_REG_RE.test(lo);
-    if (!okHi || !okLo) return { ok: false, error: `Unknown register in pair: ${loc}` };
+    if ((hiArm && !loArm) || (hiX64 && !loX64)) {
+      return { ok: false, error: `Cross-architecture register pair: ${loc}` };
+    }
+    if (hi.toLowerCase() === lo.toLowerCase() || physicalRegKey(hi) === physicalRegKey(lo)) {
+      return { ok: false, error: `Duplicate or aliased register in pair: ${loc}` };
+    }
     return { ok: true, kind: 'pair', loc, regs: [hi.toLowerCase(), lo.toLowerCase()] };
   }
   if (VALID_ARM64_REG_RE.test(loc) || VALID_X64_REG_RE.test(loc)) {
@@ -194,6 +230,10 @@ export function validateCTypeSyntax(input, targetKind = 'local') {
     return ` @LOC_${locIndex - 1} `;
   });
 
+  if (targetKind !== 'function' && abiLocations.length > 0) {
+    errors.push('ABI @<...> locations are only allowed on function signatures');
+  }
+
   if (UNSAFE_HTML_RE.test(withoutValidAbiLocs)) {
     errors.push('Invalid characters (< or >) in C type');
     return { valid: false, normalized, errors };
@@ -289,8 +329,9 @@ export function validateCTypeSyntax(input, targetKind = 'local') {
               ? info.regs
               : [info.loc.toLowerCase()];
             for (const key of regs) {
-              if (seenRegs.has(key)) errors.push(`Duplicate ABI register: ${key}`);
-              seenRegs.add(key);
+              const phys = physicalRegKey(key);
+              if (seenRegs.has(phys)) errors.push(`Duplicate or aliased ABI register: ${key}`);
+              seenRegs.add(phys);
             }
           }
           return '';
@@ -364,7 +405,7 @@ export function validateCTypeSyntax(input, targetKind = 'local') {
  * (`fn:<va>:ret`, `fn:<va>:arg<i>`, `fn:<va>:cc`).
  */
 export function buildNotesTypeSlots(va, validationResult) {
-  const vaKey = String(va ?? '0x0');
+  const vaKey = canonicalizeVa(va);
   const slots = Object.create(null);
   if (!validationResult?.valid || !validationResult.parsed) return slots;
   const p = validationResult.parsed;
@@ -467,7 +508,7 @@ export function createTypeEditPopoverController(options = {}) {
       kind,
       ref: String(target.ref ?? target.name ?? ''),
       name: String(target.name ?? target.ref ?? ''),
-      va: String(target.va ?? '0x0'),
+      va: canonicalizeVa(target.va),
       currentType: String(target.currentType ?? ''),
       pinned: Boolean(target.pinned),
       structName: target.structName != null ? String(target.structName) : null,
@@ -576,7 +617,7 @@ export function createTypeEditPopoverController(options = {}) {
       state.target
       && state.target.kind === tx.target.kind
       && state.target.ref === tx.target.ref
-      && state.target.va === tx.target.va,
+      && canonicalizeVa(state.target.va) === canonicalizeVa(tx.target.va),
     );
     const nextTarget = sameTarget
       ? { ...state.target, currentType: tx.beforeType, pinned: tx.beforePinned }
@@ -607,7 +648,7 @@ export function createTypeEditPopoverController(options = {}) {
       state.target
       && state.target.kind === tx.target.kind
       && state.target.ref === tx.target.ref
-      && state.target.va === tx.target.va,
+      && canonicalizeVa(state.target.va) === canonicalizeVa(tx.target.va),
     );
     const nextTarget = sameTarget
       ? { ...state.target, currentType: tx.afterType, pinned: tx.afterPinned }

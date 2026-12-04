@@ -510,7 +510,8 @@ export class VirtualList {
   constructor({ items = [], rowHeight = 60, overscan = 6, renderRow, ariaLabel = isJa() ? '一覧' : 'List' } = {}) {
     this.items = items;
     this.rowHeight = Number.isFinite(Number(rowHeight)) ? Math.max(44, Number(rowHeight)) : 44;
-    this.overscan = overscan;
+    const rawOverscan = Number(overscan);
+    this.overscan = Number.isFinite(rawOverscan) ? Math.max(0, Math.trunc(rawOverscan)) : 6;
     this.renderRow = renderRow;
     this.root = h('div', 'ui-virtual-list');
     this.root.setAttribute('role', 'list');
@@ -560,18 +561,20 @@ export class VirtualList {
     const scrollTop = Math.max(0, Math.min(maxScroll, Number(this.root.scrollTop) || 0));
     let first;
     let translateY;
+    const rawOverscan = Number(this.overscan);
+    const overscan = Number.isFinite(rawOverscan) ? Math.max(0, Math.trunc(rawOverscan)) : 0;
     if (totalHeight > MAX_SPACER_HEIGHT) {
       const maxVirtualScroll = Math.max(0, totalHeight - height);
       const ratio = maxScroll > 0 ? scrollTop / maxScroll : 0;
       const virtualTop = ratio * maxVirtualScroll;
       const rawFirst = Math.floor(virtualTop / this.rowHeight);
-      first = Math.max(0, rawFirst - this.overscan);
+      first = Math.max(0, rawFirst - overscan);
       translateY = Math.max(0, Math.round(scrollTop - (virtualTop - first * this.rowHeight)));
     } else {
-      first = Math.max(0, Math.floor(scrollTop / this.rowHeight) - this.overscan);
+      first = Math.max(0, Math.floor(scrollTop / this.rowHeight) - overscan);
       translateY = first * this.rowHeight;
     }
-    const count = Math.ceil(height / this.rowHeight) + this.overscan * 2;
+    const count = Math.ceil(height / this.rowHeight) + overscan * 2;
     const last = Math.min(length, first + count);
     if (first === this.first && last === this.last) {
       if (translateY !== this._lastTranslateY) {

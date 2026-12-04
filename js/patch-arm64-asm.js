@@ -96,7 +96,11 @@ function field(v, bits) { return Number(BigInt.asUintN(bits, BigInt(v))); }
 /* ── bitmask immediates (AND / ORR / EOR / ANDS / TST / MOV) ─── */
 
 export function encodeBitmaskImmediate(value, regBits) {
-  let imm = BigInt.asUintN(regBits, BigInt(value));
+  const v = BigInt(value);
+  const min = -(1n << BigInt(regBits - 1));
+  const max = (1n << BigInt(regBits)) - 1n;
+  if (v < min || v > max) return null;
+  let imm = BigInt.asUintN(regBits, v);
   if (regBits === 32) imm = imm | (imm << 32n);
   const all = (1n << 64n) - 1n;
   if (imm === 0n || imm === all) return null;
@@ -189,7 +193,18 @@ const ADDSUB = Object.freeze({ add: [0, 0], adds: [0, 1], sub: [1, 0], subs: [1,
 const EXTEND = Object.freeze({ uxtb: 0, uxth: 1, uxtw: 2, uxtx: 3, sxtb: 4, sxth: 5, sxtw: 6, sxtx: 7 });
 const SHIFT = Object.freeze({ lsl: 0, lsr: 1, asr: 2, ror: 3 });
 
+function rejectShift(mn, ...opsList) {
+  for (const op of opsList) {
+    if (op && op.shift) {
+      return fail(`${mn} ではシフト・拡張指定（${op.shift.op}）は使えません。`, `${mn}: shift/extend (${op.shift.op}) is not allowed on this operand.`);
+    }
+  }
+  return null;
+}
+
 function addSub(mn, rdOp, rnOp, rmOp) {
+  const shErr = rejectShift(mn, rdOp, rnOp);
+  if (shErr) return shErr;
   const [op, S] = ADDSUB[mn];
   const imm = rmOp && (rmOp.k === 'imm' || rmOp.k === 'other') ? immValue(rmOp) : null;
   if (imm != null) {
@@ -255,13 +270,19 @@ const LOGIC = Object.freeze({
 });
 
 function logical(mn, rdOp, rnOp, rmOp) {
+  const shErr = rejectShift(mn, rdOp, rnOp);
+  if (shErr) return shErr;
   const spec = LOGIC[mn];
   const imm = rmOp && (rmOp.k === 'imm' || rmOp.k === 'other') ? immValue(rmOp) : null;
   if (imm != null) {
+    if (rmOp.shift) return fail(`${mn} の即値形式ではシフト指定は使えません。`, `${mn}: shift is not allowed with an immediate operand.`);
     if (!spec.imm) return fail(`${mn} は即値を取れません。`, `${mn} does not take an immediate.`);
     const rd = spec.opc === 3 ? regZ(rdOp) : regS(rdOp);
     const rn = regZ(rnOp);
     if (!rd || !rn || !sameWidth(rd, rn)) return widthMismatch(mn);
+    const min = -(1n << BigInt(rd.bits - 1));
+    const max = (1n << BigInt(rd.bits)) - 1n;
+    if (imm < min || imm > max) return fail(`${rd.bits}bit レジスタに入らない即値です（${hex(imm)}）。`, `Immediate ${hex(imm)} does not fit a ${rd.bits}-bit register.`);
     const bm = encodeBitmaskImmediate(imm, rd.bits);
     if (!bm) return fail(`${hex(imm)} は ${mn} の即値（ビットマスク）として表せません。mov で別レジスタに入れてから使ってください。`, `${hex(imm)} is not encodable as a ${mn} bitmask immediate. Load it with mov first.`);
     return { word: (sf(rd) << 31) | (spec.opc << 29) | 0x12000000 | (bm.n << 22) | (bm.immr << 16) | (bm.imms << 10) | (rn.num << 5) | rd.num };
@@ -327,12 +348,15 @@ const LS_MNEMONICS = new Set(['ldr', 'str', 'ldrb', 'strb', 'ldrh', 'strh', 'ldr
 function loadStore(mn, ops, at, ctx) {
   const unscaledOnly = /^(ld|st)ur/.test(mn);
   if (ops.length !== 2) return fail(`${mn} はレジスタとメモリ（[x1, #8] など）の 2 つで指定してください。`, `${mn} takes a register and a memory operand such as [x1, #8].`);
+  const shErr = rejectShift(mn, ops[0]);
+  if (shErr) return shErr;
   const normalized = unscaledOnly ? mn.replace(/^(ld|st)ur/, '$1r') : mn;
   const spec = lsSpec(normalized, ops[0]);
   if (!spec) return fail(`${mn} にこのレジスタ（${ops[0]?.text || '?'}）は使えません。`, `${mn}: register ${ops[0]?.text || '?'} is not valid here.`);
   const rt = ops[0].num;
   const mem = ops[1];
   if (mem.k !== 'mem') {
+    if (mem.shift) return rejectShift(mn, mem);
     if (unscaledOnly || !mn.startsWith('ldr') || mn === 'ldrb' || mn === 'ldrh' || mn === 'ldrsb' || mn === 'ldrsh') {
       return fail(`${mn} の 2 つ目は [x1, #8] のようなメモリで書いてください。`, `${mn}: second operand must be memory such as [x1, #8].`);
     }
@@ -369,6 +393,7 @@ function loadStore(mn, ops, at, ctx) {
     }
     return { word: common | 0x38200800 | (idx.num << 16) | (option << 13) | (s << 12) };
   }
+  if (mem.shift) return rejectShift(mn, mem);
   if (mem.mode === 'pre' || mem.mode === 'post') {
     if (unscaledOnly) return fail(`${mn} は書き戻し（! や事後加算）を使えません。`, `${mn} does not support writeback.`);
     const disp = mem.mode === 'pre' ? (mem.disp?.value ?? 0n) : (mem.writebackDisp?.value ?? null);
@@ -388,6 +413,8 @@ function loadStore(mn, ops, at, ctx) {
 function loadStorePair(mn, ops) {
   const load = mn.startsWith('ldp');
   if (ops.length !== 3 || ops[2].k !== 'mem') return fail(`${mn} はレジスタ 2 個とメモリ（[sp, #16] など）で指定してください。`, `${mn} takes two registers and memory such as [sp, #16].`);
+  const shErr = rejectShift(mn, ops[0], ops[1], ops[2]);
+  if (shErr) return shErr;
   let opc; let v; let scale;
   const g1 = regZ(ops[0]); const g2 = regZ(ops[1]);
   const f1 = fpr(ops[0]); const f2 = fpr(ops[1]);
@@ -444,6 +471,8 @@ export function encodeArm64Extended(mnRaw, ops, at, ctx = {}, line = '') {
   const mn = String(mnRaw || '').toLowerCase();
   const pc = BigInt.asUintN(64, BigInt(at ?? 0n));
   let e;
+  const shiftAllowed = ADDSUB[mn] || LOGIC[mn] || mn === 'cmp' || mn === 'cmn' || mn === 'neg' || mn === 'negs' || mn === 'tst' || mn === 'mvn' || mn === 'movk' || LS_MNEMONICS.has(mn);
+  if (!shiftAllowed && (e = rejectShift(mn, ...ops))) return e;
 
   if (mn === '.word' || mn === '.inst' || mn === '.long') {
     if ((e = arity(mn, ops, 1))) return e;
@@ -483,6 +512,7 @@ export function encodeArm64Extended(mnRaw, ops, at, ctx = {}, line = '') {
     if (!rd || rd.zr || rd.bits !== 64) return fail(`${mn} の書き込み先は x0〜x30 です。`, `${mn}: destination must be x0–x30.`);
     const target = targetValue(ops[1], ctx);
     if (target == null) return fail('アドレスが読めません（0x… の形で書いてください）。', 'Cannot read the address (write it as 0x…).');
+    if (target < 0n || target > 0xffffffffffffffffn) return fail(`${mn} のアドレスが 64bit の範囲外です。`, `${mn}: target address is outside the 64-bit address space.`);
     let delta;
     if (mn === 'adrp') {
       delta = (BigInt.asUintN(64, target) >> 12n) - (pc >> 12n);
@@ -498,6 +528,7 @@ export function encodeArm64Extended(mnRaw, ops, at, ctx = {}, line = '') {
   }
   if (mn === 'movk') {
     if ((e = arity(mn, ops, 2))) return e;
+    if ((e = rejectShift(mn, ops[0]))) return e;
     const rd = regZ(ops[0]);
     const v = immValue(ops[1], ctx);
     if (!rd || v == null || v < 0n || v > 0xffffn) return fail('movk はレジスタと 0〜65535 の即値（lsl #0/16/32/48）です。', 'movk takes a register and 0–65535 (lsl #0/16/32/48).');

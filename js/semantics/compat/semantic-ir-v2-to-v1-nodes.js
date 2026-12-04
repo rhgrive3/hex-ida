@@ -976,7 +976,7 @@ export function projectNode(node, context) {
   };
 
   const undefinedResult = undefinedResultAttribute(attrs);
-  if (undefinedResult != null && node.kind !== 'intrinsic') {
+  if (undefinedResult != null) {
     const isMemoryRead = node.kind === 'load';
     const unknown = defaultUnknownInstruction(node, blockIndex, row, options, {
       reason:`architecturally-undefined-result:${undefinedResult.reason ?? 'unspecified'}`,
@@ -993,6 +993,17 @@ export function projectNode(node, context) {
     });
     inst.dst = primaryOutput;
     attachArgs(inst, inputValues);
+    if (node.kind === 'intrinsic' && node.intrinsic) {
+      inst.extra.intrinsic = node.intrinsic;
+      inst.intrinsicId = attrs.intrinsicId ?? node.operator ?? node.id;
+      if (Array.isArray(node.intrinsic.stateWrites) && node.intrinsic.stateWrites.length > 0) {
+        inst.clobbers = node.intrinsic.stateWrites.map((state) => legacyPublicStateIdentity(state) ?? state.key);
+        for (const state of node.intrinsic.stateWrites) clearPhysicalState(state, context);
+      }
+      if (node.intrinsic.memoryWrite?.scope && node.intrinsic.memoryWrite.scope !== 'none') {
+        inst.memoryBarrier = true;
+      }
+    }
     if (isMemoryRead) {
       inst.memoryAccess = node.memory;
       inst.memoryBarrier = true;
@@ -1236,7 +1247,14 @@ export function projectNode(node, context) {
       inst.op = V1_OP.STORE; inst.sub = null; inst.dst = null;
       const addressValueId = node.memory.addressExpr.valueId;
       const addressValue = valuesById.get(addressValueId) ?? null;
-      const stored = inputValues.filter((value) => value !== addressValue);
+      let skippedAddressValue = false;
+      const stored = inputValues.filter((value) => {
+        if (!skippedAddressValue && value === addressValue) {
+          skippedAddressValue = true;
+          return false;
+        }
+        return true;
+      });
       attachArgs(inst, stored);
       if (addressValue) addUse(addressValue, inst);
       inst.addr = projectLegacyAddressWithTruncView(addressValueId, node.memory, context);
@@ -1251,7 +1269,14 @@ export function projectNode(node, context) {
       if (inst.addr.base && inst.addr.base !== addressValue) addUse(inst.addr.base, inst);
       if (inst.addr.index) addUse(inst.addr.index, inst);
       const storeWidthBits = Number(node.memory.widthBits || 0);
-      const storedValueIds = (node.inputs || []).filter((id) => id !== addressValueId);
+      let skippedAddressId = false;
+      const storedValueIds = (node.inputs || []).filter((id) => {
+        if (!skippedAddressId && id === addressValueId) {
+          skippedAddressId = true;
+          return false;
+        }
+        return true;
+      });
       const isScalarFpStore = (storeWidthBits === 32 || storeWidthBits === 64) && (
         attrs.float === true
         || opMeta.float === true

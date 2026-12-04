@@ -45,7 +45,7 @@ function buildDefUseMaps(ssa) {
       const phi = ssa.phis[i];
       const id = phi.id ?? `phi${i}`;
       const srcs = Array.isArray(phi.incoming)
-        ? phi.incoming.map((inc) => (inc && typeof inc === 'object' ? inc.value : inc))
+        ? phi.incoming.map((inc) => (inc && typeof inc === 'object' ? (inc.value ?? inc.valueId) : inc))
         : (phi.srcs || []);
       const norm = { ...phi, id, op: 'phi', srcs };
       nodeById.set(id, norm);
@@ -61,6 +61,82 @@ function buildDefUseMaps(ssa) {
     }
   }
 
+  // Support canonical `{ definitions, uses }` SSA contract schema
+  if (Array.isArray(ssa?.definitions)) {
+    const usesBySource = new Map();
+    if (Array.isArray(ssa?.uses)) {
+      for (let i = 0; i < ssa.uses.length; i++) {
+        const u = ssa.uses[i];
+        if (!u || u.valueId == null) continue;
+        const srcEntity = u.sourceEntityId ?? u.useId ?? `use${i}`;
+        if (!usesBySource.has(srcEntity)) usesBySource.set(srcEntity, []);
+        usesBySource.get(srcEntity).push(String(u.valueId));
+      }
+    }
+    const pushUse = (valKey, consumerId) => {
+      let list = usesByValue.get(valKey);
+      if (!list) {
+        list = [];
+        usesByValue.set(valKey, list);
+      }
+      if (!list.includes(consumerId)) list.push(consumerId);
+    };
+    const defSourceEntities = new Set();
+    for (let i = 0; i < ssa.definitions.length; i++) {
+      const def = ssa.definitions[i];
+      if (!def) continue;
+      const valId = def.valueId ?? def.dst ?? null;
+      const id = def.definitionId ?? def.id ?? (valId != null ? String(valId) : `def${i}`);
+      if (def.sourceEntityId != null) defSourceEntities.add(def.sourceEntityId);
+      let srcs;
+      if (def.kind === 'phi' && Array.isArray(def.incoming)) {
+        srcs = def.incoming
+          .map((inc) => (inc && typeof inc === 'object' ? (inc.valueId ?? inc.value) : inc))
+          .filter((s) => s !== undefined && s !== null)
+          .map(String);
+      } else if (def.sourceEntityId != null && usesBySource.has(def.sourceEntityId)) {
+        srcs = usesBySource.get(def.sourceEntityId).slice();
+      } else {
+        srcs = [];
+      }
+      const norm = {
+        ...def,
+        id,
+        op: def.op ?? def.kind ?? 'definition',
+        dst: valId,
+        srcs,
+        blockId: def.blockId ?? null,
+      };
+      if (!nodeById.has(id)) nodeById.set(id, norm);
+      if (valId !== undefined && valId !== null && !defByValue.has(String(valId))) {
+        defByValue.set(String(valId), id);
+      }
+      for (const s of srcs) pushUse(String(s), id);
+    }
+    if (Array.isArray(ssa?.uses)) {
+      for (let i = 0; i < ssa.uses.length; i++) {
+        const u = ssa.uses[i];
+        if (!u || u.valueId == null) continue;
+        const srcEntity = u.sourceEntityId ?? u.useId ?? `use${i}`;
+        if (defSourceEntities.has(srcEntity)) continue;
+        const valKey = String(u.valueId);
+        let consumer = nodeById.get(srcEntity);
+        if (!consumer) {
+          consumer = {
+            id: srcEntity,
+            op: 'use',
+            dst: null,
+            srcs: [],
+            blockId: u.blockId ?? null,
+          };
+          nodeById.set(srcEntity, consumer);
+        }
+        if (!consumer.srcs.includes(valKey)) consumer.srcs.push(valKey);
+        pushUse(valKey, srcEntity);
+      }
+    }
+  }
+
   return { defByValue, usesByValue, nodeById };
 }
 
@@ -71,7 +147,10 @@ export function computeIntraSsaSlice(ssa, seedValue, opts = {}) {
   const direction = opts.direction === SLICE_DIRECTION.FORWARD
     ? SLICE_DIRECTION.FORWARD
     : SLICE_DIRECTION.BACKWARD;
-  const maxNodes = Math.max(1, Math.min(MAX_INTRA_SSA_NODES, opts.maxNodes ?? MAX_INTRA_SSA_NODES));
+  const rawMaxNodes = opts.maxNodes === undefined || opts.maxNodes === null ? MAX_INTRA_SSA_NODES : Number(opts.maxNodes);
+  const maxNodes = Number.isFinite(rawMaxNodes)
+    ? Math.max(1, Math.min(MAX_INTRA_SSA_NODES, Math.floor(rawMaxNodes)))
+    : MAX_INTRA_SSA_NODES;
 
   const { defByValue, usesByValue, nodeById } = buildDefUseMaps(ssa);
   const visitedValues = new Set();

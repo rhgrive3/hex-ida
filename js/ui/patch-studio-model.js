@@ -123,8 +123,14 @@ export function buildPatchInput(mode, text, addr, { resolveSymbol = null, alignm
   if (!raw.trim()) return { ok: false, empty: true, error: pick('命令を入力してください。', 'Type an instruction.') };
   if (mode === 'hex') {
     // Accept "1F 20 03 D5", "1F2003D5 C0035FD6", "0x1F,0x20,…": bytes in file order.
-    const compact = raw.replace(/0x/gi, '').replace(/[\s,]+/g, '');
-    if (!/^[0-9a-f]+$/i.test(compact) || compact.length % 2 || !isHexBytes(compact)) return { ok: false, error: pick('16 進のバイト列として読めません（例: 1F 20 03 D5）。', 'Not valid hex bytes (e.g. 1F 20 03 D5).') };
+    const tokens = raw.trim().split(/[\s,]+/).filter(Boolean);
+    if (!tokens.length || tokens.some((tok) => {
+      if (!/^(?:0x)?[0-9a-f]+$/i.test(tok)) return true;
+      const body = tok.replace(/^0x/i, '');
+      return !body.length || body.length % 2 !== 0;
+    })) return { ok: false, error: pick('16 進のバイト列として読めません（例: 1F 20 03 D5）。', 'Not valid hex bytes (e.g. 1F 20 03 D5).') };
+    const compact = tokens.map((tok) => tok.replace(/^0x/i, '')).join('');
+    if (!isHexBytes(compact)) return { ok: false, error: pick('16 進のバイト列として読めません（例: 1F 20 03 D5）。', 'Not valid hex bytes (e.g. 1F 20 03 D5).') };
     const bytes = parseHexBytes(compact);
     if (!bytes || !bytes.length) return { ok: false, error: pick('16 進のバイト列として読めません。', 'Not valid hex bytes.') };
     if (alignment > 1 && bytes.length % alignment !== 0) {

@@ -699,6 +699,33 @@ export function getHexEngineStatus() {
   };
 }
 
+async function compileAndInstantiateFallbackAsync(gen) {
+  let mod = cachedModule || readInjectedWasmModule();
+  let nextSource = cachedSource;
+  if (mod && !cachedModule) {
+    nextSource = 'injected-module';
+  }
+  if (!mod) {
+    const bytes = resolveWasmBytes();
+    if (!bytes) return null;
+    nextSource = cachedSource;
+    mod = await WebAssembly.compile(bytes);
+    if (gen !== initGeneration) return null;
+    if (cachedExports !== null) return cachedExports;
+  }
+  const inst = await WebAssembly.instantiate(mod, {});
+  if (gen !== initGeneration) return null;
+  if (cachedExports !== null) return cachedExports;
+  const finalized = finalizeExports(inst);
+  cachedModule = mod;
+  cachedSource = nextSource;
+  cachedExports = finalized;
+  cachedBytes = null;
+  cachedInitFailed = false;
+  lastInitError = null;
+  return cachedExports;
+}
+
 export function getHexEngineExports(opts = null) {
   const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
   if (forced === 'js' || (forced !== 'wasm' && forced !== 'auto' && isJsEngineForced())) return null;
@@ -708,19 +735,23 @@ export function getHexEngineExports(opts = null) {
   if (typeof WebAssembly !== 'object' || WebAssembly === null) return null;
   try {
     let mod = cachedModule || readInjectedWasmModule();
+    let nextSource = cachedSource;
     if (mod && !cachedModule) {
-      cachedModule = mod;
-      cachedSource = 'injected-module';
+      nextSource = 'injected-module';
     }
     if (!mod) {
       const bytes = resolveWasmBytes();
       if (!bytes) return null;
+      nextSource = cachedSource;
       mod = new WebAssembly.Module(bytes);
-      cachedModule = mod;
     }
     const inst = new WebAssembly.Instance(mod, {});
-    cachedExports = finalizeExports(inst);
+    const finalized = finalizeExports(inst);
+    cachedModule = mod;
+    cachedSource = nextSource;
+    cachedExports = finalized;
     cachedBytes = null;
+    cachedInitFailed = false;
     lastInitError = null;
     return cachedExports;
   } catch (err) {
@@ -741,27 +772,7 @@ export async function initHexEngineWasmAsync(opts = null) {
   const gen = initGeneration;
   initPromise = (async () => {
     try {
-      let mod = cachedModule || readInjectedWasmModule();
-      if (mod && !cachedModule) {
-        cachedModule = mod;
-        cachedSource = 'injected-module';
-      }
-      if (!mod) {
-        const bytes = resolveWasmBytes();
-        if (!bytes) return null;
-        mod = await WebAssembly.compile(bytes);
-        if (gen !== initGeneration) return null;
-        if (cachedExports !== null) return cachedExports;
-        cachedModule = mod;
-      }
-      const inst = await WebAssembly.instantiate(mod, {});
-      if (gen !== initGeneration) return null;
-      if (cachedExports !== null) return cachedExports;
-      cachedExports = finalizeExports(inst);
-      cachedBytes = null;
-      cachedInitFailed = false;
-      lastInitError = null;
-      return cachedExports;
+      return await compileAndInstantiateFallbackAsync(gen);
     } catch (err) {
       if (gen === initGeneration) {
         cachedInitFailed = true;
@@ -795,23 +806,31 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
   }
 
   const gen = initGeneration;
-  let streamFailed = false;
   initPromise = (async () => {
     try {
-      const resp = await fetch(url);
-      if (!resp || !resp.ok) throw new Error(\`HTTP \${resp ? resp.status : 'error'}\`);
-      const result = await WebAssembly.instantiateStreaming(resp, {});
-      if (gen !== initGeneration) return null;
-      if (cachedExports !== null) return cachedExports;
-      cachedModule = result.module;
-      cachedExports = finalizeExports(result.instance);
-      cachedSource = 'streaming-fetch';
-      cachedBytes = null;
-      cachedInitFailed = false;
-      lastInitError = null;
-      return cachedExports;
-    } catch {
-      streamFailed = true;
+      try {
+        const resp = await fetch(url);
+        if (!resp || !resp.ok) throw new Error(\`HTTP \${resp ? resp.status : 'error'}\`);
+        const result = await WebAssembly.instantiateStreaming(resp, {});
+        if (gen !== initGeneration) return null;
+        if (cachedExports !== null) return cachedExports;
+        const finalized = finalizeExports(result.instance);
+        cachedModule = result.module;
+        cachedExports = finalized;
+        cachedSource = 'streaming-fetch';
+        cachedBytes = null;
+        cachedInitFailed = false;
+        lastInitError = null;
+        return cachedExports;
+      } catch {
+        if (gen !== initGeneration) return null;
+        return await compileAndInstantiateFallbackAsync(gen);
+      }
+    } catch (err) {
+      if (gen === initGeneration) {
+        cachedInitFailed = true;
+        lastInitError = formatInitError(err);
+      }
       return null;
     } finally {
       if (gen === initGeneration) {
@@ -820,18 +839,14 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
     }
   })();
 
-  const streamed = await initPromise;
-  if (streamed) return streamed;
-  if (gen !== initGeneration) return null;
-  if (streamFailed) {
-    return initHexEngineWasmAsync(opts);
-  }
-  return cachedExports;
+  return initPromise;
 }
 
 export function invalidateHexEngineInstanceOnTrap() {
   initGeneration += 1;
   cachedExports = null;
+  cachedInitFailed = false;
+  lastInitError = null;
   initPromise = null;
 }
 registerWasmTrapObserver(invalidateHexEngineInstanceOnTrap);

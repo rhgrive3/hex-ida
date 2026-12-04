@@ -171,7 +171,17 @@ export function createSemanticCfg(input, options = {}) {
   }
 
   const rawBlocks = array(input.blocks, 'semantic-cfg-blocks-required');
-  if (rawBlocks.length > limit(options, 'maxBlocks')) fail('semantic-cfg-budget-exceeded-maxBlocks');
+  const maxBlocks = limit(options, 'maxBlocks');
+  const maxEdges = limit(options, 'maxEdges');
+  if (rawBlocks.length > maxBlocks) fail('semantic-cfg-budget-exceeded-maxBlocks');
+  let rawEdgeCount = 0;
+  for (const rawBlock of rawBlocks) {
+    assertNotAborted(options);
+    if (rawBlock && typeof rawBlock === 'object' && !Array.isArray(rawBlock) && Array.isArray(rawBlock.successors)) {
+      rawEdgeCount += rawBlock.successors.length;
+      if (rawEdgeCount > maxEdges) fail('semantic-cfg-budget-exceeded-maxEdges');
+    }
+  }
   const blocks = rawBlocks.map(normalizeBlock).sort((a, b) => compareCanonicalText(a.id, b.id));
   const blockById = new Map();
   for (const block of blocks) {
@@ -222,15 +232,22 @@ export function predecessorsOf(cfg, blockId) {
 }
 
 function sortedSuccessorTargets(block) {
+  if (!block || typeof block !== 'object') fail('semantic-cfg-invalid-successor');
   const succs = block.successors;
+  if (!Array.isArray(succs)) fail('semantic-cfg-invalid-successors');
   const len = succs.length;
   if (len === 0) return [];
-  if (len === 1) return [succs[0].to];
+  if (len === 1) {
+    if (!succs[0] || typeof succs[0].to !== 'string') fail('semantic-cfg-invalid-successor');
+    return [succs[0].to];
+  }
   const targets = new Array(len);
   let needsSort = false;
+  if (!succs[0] || typeof succs[0].to !== 'string') fail('semantic-cfg-invalid-successor');
   let prev = succs[0].to;
   targets[0] = prev;
   for (let i = 1; i < len; i += 1) {
+    if (!succs[i] || typeof succs[i].to !== 'string') fail('semantic-cfg-invalid-successor');
     const cur = succs[i].to;
     targets[i] = cur;
     if (cur < prev) needsSort = true;
@@ -347,7 +364,9 @@ export function analyzeSemanticDominance(cfg, options = {}) {
   }
   const reachablePredIndices = new Array(rpoCount);
   for (let index = 0; index < rpoCount; index += 1) {
-    const preds = byId.get(rpo[index]).predecessors;
+    const block = byId.get(rpo[index]);
+    if (!block || !Array.isArray(block.predecessors)) fail('semantic-cfg-invalid-predecessors');
+    const preds = block.predecessors;
     const list = [];
     for (let p = 0; p < preds.length; p += 1) {
       const pIdx = order.get(preds[p]);
@@ -394,6 +413,7 @@ export function analyzeSemanticDominance(cfg, options = {}) {
   const domChains = new Array(rpoCount);
   domChains[0] = [entry];
   for (let i = 1; i < rpoCount; i += 1) {
+    tick();
     const id = rpo[i];
     const parentIdx = idomIdx[i];
     const parentChain = parentIdx >= 0 ? domChains[parentIdx] : null;
@@ -407,9 +427,15 @@ export function analyzeSemanticDominance(cfg, options = {}) {
     }
     const len = parentChain.length;
     const chain = new Array(len + 1);
-    for (let k = 0; k < low; k += 1) chain[k] = parentChain[k];
+    for (let k = 0; k < low; k += 1) {
+      tick();
+      chain[k] = parentChain[k];
+    }
     chain[low] = id;
-    for (let k = low; k < len; k += 1) chain[k + 1] = parentChain[k];
+    for (let k = low; k < len; k += 1) {
+      tick();
+      chain[k + 1] = parentChain[k];
+    }
     domChains[i] = chain;
   }
   idomIdx[0] = -1;
@@ -452,6 +478,7 @@ export function analyzeSemanticDominance(cfg, options = {}) {
     const bIdx = order.get(block.id);
     dominanceFrontier[block.id] = bIdx === undefined ? [] : [...frontierSets[bIdx]].sort();
   }
+  assertNotAborted(options);
   const result = deepFreeze({
     reachable: [...reachable].sort(),
     reversePostOrder: rpo,

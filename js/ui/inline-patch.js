@@ -33,6 +33,20 @@ function supported(app) {
   return arch === 'arm64' || arch === 'arm64e';
 }
 
+function symbolResolver(app, hookResolve) {
+  if (typeof hookResolve === 'function') return hookResolve;
+  let map = null;
+  return (name) => {
+    if (!map) {
+      map = new Map();
+      const names = app?.symbols?.names || [];
+      const addrs = app?.symbols?.addrs || [];
+      for (let i = 0; i < names.length; i++) if (!map.has(names[i])) map.set(names[i], addrs[i]);
+    }
+    return map.has(name) ? map.get(name) : null;
+  };
+}
+
 /** 開いているなら閉じる。 */
 export function closeInlinePatch(refocus = false) {
   if (active) active.close(refocus);
@@ -114,11 +128,13 @@ export async function openInlinePatch(app, row, hooks = {}) {
   const onScroll = () => close(false);
   active = { close, row };
 
+  const resolveSymbol = symbolResolver(app, hooks.resolveSymbol);
+
   /** いまの入力を組み立てて、✓/✗ とヒントを出す。 */
   const render = () => {
     const text = input.value;
     const hex = looksLikeHexInput(text);
-    const built = buildPatchInput(hex ? 'hex' : 'asm', text, addr, {});
+    const built = buildPatchInput(hex ? 'hex' : 'asm', text, addr, { resolveSymbol });
     hint.replaceChildren();
     completions = [];
     if (!hex) {
@@ -184,7 +200,8 @@ export async function openInlinePatch(app, row, hooks = {}) {
   };
 
   const moveTo = (delta) => {
-    const target = typeof row === 'bigint' ? row + BigInt(delta) : row + delta;
+    const step = Number.isFinite(delta) ? Math.trunc(delta) : 0;
+    const target = typeof row === 'bigint' ? row + BigInt(step) : row + step;
     close(false);
     openInlinePatch(app, target, hooks);
   };
@@ -195,7 +212,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
     if (!text) { close(true); return; }
     // 何も変えずに Enter → 書き換えずに次の行へ（続けて直すときに便利）
     if (text === seed && !data.patched) { moveTo(1); return; }
-    if (text === seed && data.patched) { moveTo(Math.max(1, (patchHere?.after?.length || 4) / 4)); return; }
+    if (text === seed && data.patched) { moveTo(Math.max(1, Math.ceil((patchHere?.after?.length || 4) / 4))); return; }
     const built = render();
     if (!built.ok) { input.focus(); return; }
     busy = true;
@@ -210,7 +227,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
         input.focus();
         return;
       }
-      moveTo(Math.max(1, res.bytes.length / 4));
+      moveTo(Math.max(1, Math.ceil((res.bytes?.length || 4) / 4)));
     } finally {
       busy = false;
     }

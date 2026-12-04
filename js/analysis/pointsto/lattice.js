@@ -175,6 +175,9 @@ export function addRange(range, delta, widthBits) {
   if (!bounds) {
     return { range: UNBOUNDED_RANGE, lost: 'width-overflow' };
   }
+  if ((range.max == null && d > 0n) || (range.min == null && d < 0n)) {
+    return { range: UNBOUNDED_RANGE, lost: 'width-overflow' };
+  }
   const min = range.min == null ? null : range.min + d;
   const max = range.max == null ? null : range.max + d;
   if ((min != null && (min < bounds.min || min > bounds.max))
@@ -210,7 +213,8 @@ export function rangeRelation(a, sizeA, b, sizeB) {
   const wb = big(sizeB);
   if (wa == null || wb == null || wa <= 0n || wb <= 0n) return 'unknown';
   if (rangeIsUnbounded(a) || rangeIsUnbounded(b)) return 'may';
-  if (a.exact && b.exact) {
+  if (a.min > a.max || b.min > b.max) return 'may';
+  if (a.exact === true && b.exact === true && a.min === a.max && b.min === b.max) {
     if (a.min === b.min && wa === wb) return 'must';
     if (a.min + wa <= b.min || b.min + wb <= a.min) return 'no';
     return 'may';

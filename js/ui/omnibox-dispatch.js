@@ -26,7 +26,9 @@ function clipNote(val) {
 }
 
 function safeBigInt(val) {
-  if (val == null) return null;
+  if (val == null || typeof val === 'boolean') return null;
+  if (typeof val === 'string' && !val.trim()) return null;
+  if (typeof val === 'number' && !Number.isInteger(val)) return null;
   try { return BigInt(val); } catch { return null; }
 }
 
@@ -192,9 +194,10 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   const parsed = deps.parseAddressInput
     ? deps.parseAddressInput(app, raw, { allowBareSymbol: false })
     : null;
-  if (parsed != null) {
-    const label = deps.bookmarkLabel ? deps.bookmarkLabel(app, parsed) : `0x${BigInt(parsed).toString(16)}`;
-    if (pushAddrItem({ kind: 'address', badge: '→', title: label, addr: parsed })) {
+  const parsedBig = safeBigInt(parsed);
+  if (parsedBig != null) {
+    const label = deps.bookmarkLabel ? deps.bookmarkLabel(app, parsedBig) : `0x${parsedBig.toString(16)}`;
+    if (pushAddrItem({ kind: 'address', badge: '→', title: label, addr: parsedBig })) {
       hasPrimaryAction = true;
     }
   }
@@ -263,16 +266,18 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   const bookmarks = deps.bookmarkListOf ? deps.bookmarkListOf(app) : [];
   for (const bm of bookmarks) {
     if (bm?.addr == null) continue;
+    const bigAddr = safeBigInt(bm.addr);
+    if (bigAddr == null) continue;
     const tags = Array.isArray(bm?.tags) ? bm.tags.join(' ') : String(bm?.tag || '');
-    const addrStr = '0x' + safeBigInt(bm.addr)?.toString(16);
+    const addrStr = '0x' + bigAddr.toString(16);
     const hay = [bm?.name, bm?.note, tags, addrStr].filter(Boolean).join(' ').toLowerCase();
     if (hay.includes(ql)) {
       bookmarkHits.push({
         kind: 'saved',
         badge: '★',
-        title: bm.name || deps.bookmarkLabel?.(app, bm.addr) || addrStr,
+        title: bm.name || deps.bookmarkLabel?.(app, bigAddr) || addrStr,
         note: clipNote(bm.note),
-        addr: bm.addr,
+        addr: bigAddr,
       });
     }
   }
@@ -426,6 +431,7 @@ export function dispatchOmniboxItem(item, ctx) {
         assistant.ask(item.query);
         return true;
       }
+      if (typeof router?.navigate !== 'function') return false;
       router.navigate('/investigate?q=' + encodeURIComponent(item.query));
       return true;
     }
@@ -438,9 +444,11 @@ export function dispatchOmniboxItem(item, ctx) {
       }
       return true;
     case 'search-strings':
+      if (typeof router?.navigate !== 'function') return false;
       router.navigate('/explorer/strings?q=' + encodeURIComponent(item.query));
       return true;
     case 'search-all': {
+      if (typeof router?.navigate !== 'function') return false;
       const scope = item.preferScope || 'functions';
       router.navigate('/explorer/' + scope + '?q=' + encodeURIComponent(item.query));
       return true;
@@ -448,15 +456,16 @@ export function dispatchOmniboxItem(item, ctx) {
     case 'no-results-next':
       if (typeof ctx.showNoResultsNextActions === 'function') {
         ctx.showNoResultsNextActions(item.query);
-      } else {
-        router.navigate('/investigate?q=' + encodeURIComponent(item.query));
+        return true;
       }
+      if (typeof router?.navigate !== 'function') return false;
+      router.navigate('/investigate?q=' + encodeURIComponent(item.query));
       return true;
     case 'address': {
       const addr = safeBigInt(item.addr);
       if (addr == null) return false;
       if (app.goToAddress?.(addr, { announce: true })) {
-        router.navigate('/code/' + addr.toString());
+        router?.navigate?.('/code/' + addr.toString());
         return true;
       }
       return false;
@@ -464,6 +473,7 @@ export function dispatchOmniboxItem(item, ctx) {
     case 'recent': {
       const addr = safeBigInt(item.addr);
       if (addr == null) return false;
+      if (typeof router?.navigate !== 'function') return false;
       router.navigate('/code/' + addr.toString());
       return true;
     }
@@ -477,12 +487,13 @@ export function dispatchOmniboxItem(item, ctx) {
     case 'external': {
       const addr = safeBigInt(item.addr);
       if (addr == null) {
+        if (typeof router?.navigate !== 'function') return false;
         router.navigate('/explorer/external?q=' + encodeURIComponent(item.title || item.query || ''));
         return true;
       }
       if (ctx.toCode) {
         if (app.goToAddress?.(addr, { announce: true })) {
-          router.navigate('/code/' + addr.toString());
+          router?.navigate?.('/code/' + addr.toString());
           return true;
         }
         return false;

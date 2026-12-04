@@ -193,6 +193,8 @@ bool propagate_single_caller(
     bool site_contributed = false;
 
     const bool has_ext = (ext_sig_pool != nullptr &&
+                          caller.ext_sig_idx != 0xFFFFu &&
+                          callee.ext_sig_idx != 0xFFFFu &&
                           caller.ext_sig_idx < ext_sig_count &&
                           callee.ext_sig_idx < ext_sig_count);
     uint32_t* caller_ext = has_ext ? (ext_sig_pool + static_cast<size_t>(caller.ext_sig_idx) * 9u)

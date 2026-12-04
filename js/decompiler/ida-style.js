@@ -4816,6 +4816,46 @@ function idaStyleCore(lines, options) {
       const a = parseAssign(r.code);
       if (!a || !(isLocal(a.lhs) || sig.params.has(a.lhs)) || addrTaken(a.lhs)) continue;
       const v = a.lhs;
+      const vType = types.get(v);
+      const vInfo = vType ? intInfo(vType) : null;
+      if (vInfo && vInfo.w < 64) {
+        const rhsTrim = a.rhs.trim();
+        let preservesNarrowing = false;
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(rhsTrim)) {
+          const rInfo = intInfo(types.get(rhsTrim) ?? '');
+          if (rInfo && ((rInfo.w === vInfo.w && rInfo.s === vInfo.s) || (rInfo.w < vInfo.w && (!rInfo.s || vInfo.s)))) {
+            preservesNarrowing = true;
+          }
+        } else if (/^-?(?:0x[0-9A-Fa-f]+|\d+)$/.test(rhsTrim)) {
+          try {
+            const litVal = BigInt(rhsTrim);
+            const minV = vInfo.s ? -(1n << BigInt(vInfo.w - 1)) : 0n;
+            const maxV = vInfo.s ? (1n << BigInt(vInfo.w - 1)) - 1n : (1n << BigInt(vInfo.w)) - 1n;
+            if (litVal >= minV && litVal <= maxV) preservesNarrowing = true;
+          } catch {}
+        } else {
+          // Check if rhs is an explicit cast to the exact same integer width & signedness wrapping the whole expr
+          const cm = /^\(\s*([^()]+?)\s*\)\s*(.+)$/.exec(rhsTrim);
+          if (cm) {
+            const cInfo = intInfo(cm[1]);
+            const rest = cm[2].trim();
+            if (cInfo && cInfo.w === vInfo.w && cInfo.s === vInfo.s && (isAtom(rest) || (rest.startsWith('(') && rest.endsWith(')') && splitTop(rest.slice(1, -1), ',').length === 1))) {
+              // Ensure outer parens in rest actually match from index 0 to rest.length - 1
+              if (isAtom(rest)) {
+                preservesNarrowing = true;
+              } else {
+                let d = 0, closedEarly = false;
+                for (let ci = 0; ci < rest.length - 1; ci++) {
+                  if (rest[ci] === '(') d++;
+                  else if (rest[ci] === ')') { d--; if (d === 0) { closedEarly = true; break; } }
+                }
+                if (!closedEarly) preservesNarrowing = true;
+              }
+            }
+          }
+        }
+        if (!preservesNarrowing) continue;
+      }
       const pure = isPureExpr(a.rhs);
       const atom = isAtom(a.rhs);
       if (!pure && !bareCall(a.rhs)) continue;

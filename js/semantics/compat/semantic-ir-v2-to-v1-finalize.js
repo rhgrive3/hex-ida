@@ -379,6 +379,7 @@ function foldInstruction(inst) {
       }
     }
   }
+  if (inst.extra?.undefinedResult != null || inst.undefinedResult != null) return null;
   if (inst.op === V1_OP.UN && args.length === 1 && args[0] != null) {
     if (inst.sub === 'neg') return uint(-args[0], bits);
     if (inst.sub === 'not') return uint(~args[0], bits);

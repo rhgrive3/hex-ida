@@ -96,7 +96,7 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
 
   // Reserve reasonable output buffers while leaving scratch headroom for internal analysis arrays
   const outLineCap = Math.max(len * 2 + 16, 64);
-  const outTextCap = Math.min(384 * 1024, Math.max(totalBytes * 3 + 4096, 32768));
+  const outTextCap = Math.min(16 * 1024 * 1024, Math.max(totalBytes * 3 + 4096, 32768));
 
   try {
   ex.hex_engine_scratch_reset();
@@ -215,7 +215,28 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
         const mulM = / \/\* ×(\d+) \*\/$/.exec(text);
         if (mulM && orig.text !== text) {
           const count = Number(mulM[1]);
-          if (count > 1 && origIdx + count <= len) {
+          if (count > 1 && origIdx < len) {
+            let boundEnd = len;
+            for (let j = i + 1; j < outCount; j++) {
+              const nextOrig = outDv.getInt32(outLinesPtr + j * 16, true);
+              if (nextOrig > origIdx && nextOrig <= len) { boundEnd = nextOrig; break; }
+            }
+            const baseTrim = text.slice(0, mulM.index).trim();
+            const origTrim = getLineText(orig).trim();
+            const matchedIdxs = [origIdx];
+            for (let k = origIdx + 1; k < boundEnd && matchedIdxs.length < count; k++) {
+              const kt = getLineText(lines[k]).trim();
+              if (kt === baseTrim || kt === origTrim) matchedIdxs.push(k);
+            }
+            if (matchedIdxs.length < count) {
+              const matchedSet = new Set(matchedIdxs);
+              for (let k = origIdx + 1; k < boundEnd && matchedIdxs.length < count; k++) {
+                if (matchedSet.has(k)) continue;
+                const kt = getLineText(lines[k]).trim();
+                if (!kt || kt.startsWith('//')) continue;
+                matchedIdxs.push(k);
+              }
+            }
             const addrList = [];
             const addrSeen = new Set();
             const rowList = [];
@@ -230,8 +251,8 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
               const k = String(r);
               if (!rowSeen.has(k)) { rowSeen.add(k); rowList.push(r); }
             };
-            for (let k = origIdx; k < origIdx + count; k++) {
-              const it = lines[k];
+            for (let m = 0; m < matchedIdxs.length; m++) {
+              const it = lines[matchedIdxs[m]];
               if (!it || typeof it !== 'object') continue;
               if (Array.isArray(it.source?.addresses)) { for (const a of it.source.addresses) addAddr(a); }
               addAddr(it.addr);
@@ -240,7 +261,7 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
             }
             if (addrList.length > 0 || rowList.length > 0) {
               const prevSrc = (outObj.source && typeof outObj.source === 'object') ? outObj.source : {};
-              outObj = { ...outObj, source: { ...prevSrc, addresses: addrList, rows: rowList } };
+              outObj = { ...outObj, _origIdxs: matchedIdxs, source: { ...prevSrc, addresses: addrList, rows: rowList } };
             }
           }
         }

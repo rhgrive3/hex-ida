@@ -444,7 +444,17 @@ export function runSccpPass(context = {}, budget = {}, area = null) {
       }
       if (effectiveFact.valueId !== valueId) effectiveFact = Object.freeze({ ...effectiveFact, valueId });
     }
-    const effectiveRange = effectiveFact?.range ?? proposedRange;
+    const dstBits = valueById.get(valueId)?.bits;
+    if (isSupportedWidth(dstBits) && effectiveFact?.range?.bits != null && effectiveFact.range.bits !== dstBits) {
+      effectiveFact = effectiveFact.range.bits > dstBits
+        ? truncateFact(effectiveFact, dstBits, { provenance: false })
+        : factFromRange(fullRange(dstBits), { valueId });
+      if (effectiveFact.valueId !== valueId) effectiveFact = Object.freeze({ ...effectiveFact, valueId });
+    }
+    let effectiveRange = effectiveFact?.range ?? proposedRange;
+    if (isSupportedWidth(dstBits) && effectiveRange?.bits != null && effectiveRange.bits !== dstBits) {
+      effectiveRange = effectiveFact?.range?.bits === dstBits ? effectiveFact.range : fullRange(dstBits);
+    }
 
     // Two cells are equal when the state matches and either both carry no
     // constant or they carry the same one. `sameBitvector(null, null)` is false
@@ -726,15 +736,20 @@ export function runSccpPass(context = {}, budget = {}, area = null) {
         rightFact ?? factFromRange(rightRange, {
           valueId: operands[1]?.id ?? null,
         }), { provenance: false });
-      const provenConst = combined.constant != null
-        && (combined.status === 'exact' || combined.status === 'conservative')
-        && combined.range.bits === resultBits
-        ? combined.constant
+      const bounded = combined.range.bits === resultBits
+        ? combined
+        : combined.range.bits > resultBits
+          ? truncateFact(combined, resultBits, { provenance: false })
+          : factFromRange(fullRange(resultBits), { valueId: value.id });
+      const provenConst = bounded.constant != null
+        && (bounded.status === 'exact' || bounded.status === 'conservative')
+        && bounded.range.bits === resultBits
+        ? bounded.constant
         : null;
       return {
         cell: provenConst != null ? constantCell(provenConst) : overdefined(`operands of ${shape.operator} are not both constant`),
-        range: combined.range.bits === resultBits ? combined.range : fullRange(resultBits),
-        fact: Object.freeze({ ...combined, valueId: value.id }),
+        range: bounded.range.bits === resultBits ? bounded.range : fullRange(resultBits),
+        fact: Object.freeze({ ...bounded, valueId: value.id }),
       };
     }
 

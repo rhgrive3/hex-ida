@@ -34,7 +34,7 @@ const C_KEYWORDS = new Set([
   'false', 'NULL', 'nil', 'nullptr', 'class', 'namespace', 'template',
 ]);
 
-const SIG_LINE_RE = /^(\s*)(.+?(?:\s+|\s*\*+\s*))([-+]\[[^\]]+\]|[A-Za-z_$~][A-Za-z0-9_$:<>~-]*)\s*\(([^)]*)\)\s*(\{?\s*(?:\/\/.*|\/\*.*\*\/)?)$/;
+const SIG_LINE_RE = /^(\s*)(.+?(?:\s+|\s*\*+\s*))([-+]\[[^\]]+\]|[A-Za-z_$~][A-Za-z0-9_$:<>~-]*)\s*\(([^)]*)\)(\s*\{?\s*(?:\/\/.*|\/\*.*\*\/)?)$/;
 const CALLING_CONV_RE = /\b(__fastcall|__cdecl|__stdcall|__thiscall|__swiftcall|__swiftthrows|__usercall)\b/g;
 
 const MAX_OBJC_DEPTH = 12;
@@ -687,8 +687,15 @@ function rewriteLocalDeclarationLine(line, typeResolver, varTypeMap, initialInBl
     return line;
   }
 
-  const commentSuffix = lineCommentStart >= 0 ? line.slice(lineCommentStart) : '';
-  const codePart = lineCommentStart >= 0 ? line.slice(0, lineCommentStart) : line;
+  let commentSuffix = lineCommentStart >= 0 ? line.slice(lineCommentStart) : '';
+  let codePart = lineCommentStart >= 0 ? line.slice(0, lineCommentStart) : line;
+  if (lineCommentStart < 0 && !codePart.trimEnd().endsWith(';')) {
+    const semiIdx = codeOnly.lastIndexOf(';');
+    if (semiIdx >= 0) {
+      commentSuffix = line.slice(semiIdx + 1).trimStart();
+      codePart = line.slice(0, semiIdx + 1);
+    }
+  }
   const leadWs = /^(\s*)/.exec(codePart)?.[1] ?? '';
   const body = codePart.trim();
 
@@ -922,10 +929,15 @@ function collectOriginalNonBytePtrVars(rawLines, sigIdx, varRenameMap) {
       }
     }
   }
+  const DECL_START_KWS = new Set(['const', 'volatile', 'static', 'register', 'restrict', 'unsigned', 'signed', 'struct', 'union', 'enum', 'class', 'int', 'long', 'short', 'char', 'float', 'double', 'void', 'bool', '_Bool']);
   const localPtrDeclRe = /^\s*([A-Za-z_][A-Za-z0-9_\s*]*?\*)\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:=|;|,)/;
   for (let i = Math.max(0, sigIdx + 1); i < rawLines.length; i += 1) {
     const m = localPtrDeclRe.exec(rawLines[i]);
-    if (m) record(m[1], m[2]);
+    if (m) {
+      const firstWord = m[1].trim().split(/[\s*]+/)[0];
+      if (C_KEYWORDS.has(firstWord) && !DECL_START_KWS.has(firstWord)) continue;
+      record(m[1], m[2]);
+    }
   }
   return out;
 }
@@ -1038,6 +1050,7 @@ function splitObjcReceiverAndMessage(inner) {
   let depthBracket = 0;
   let depthBrace = 0;
   let inQuote = null;
+  let splitIdx = -1;
 
   while (i < len) {
     const ch = s[i];
@@ -1060,15 +1073,18 @@ function splitObjcReceiverAndMessage(inner) {
     else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
     else if (ch === '{') depthBrace += 1;
     else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
-    else if ((ch === ' ' || ch === '\t') && depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
-      const receiver = s.slice(0, i).trim();
-      const rest = s.slice(i).trim();
-      if (!receiver || !rest) return null;
-      return { receiver, rest };
+    else if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+      // C++ lambda capture lists use top-level commas (`[x, y]`, `[=, &x]`)
+      if (ch === ',') return null;
+      if (splitIdx < 0 && (ch === ' ' || ch === '\t')) splitIdx = i;
     }
     i += 1;
   }
-  return null;
+  if (splitIdx < 0) return null;
+  const receiver = s.slice(0, splitIdx).trim();
+  const rest = s.slice(splitIdx).trim();
+  if (!receiver || !rest || receiver === '=' || receiver === '&' || receiver.endsWith(',')) return null;
+  return { receiver, rest };
 }
 
 function parseObjcSelectorAndArgs(msgPart) {
@@ -1155,6 +1171,8 @@ function rewriteObjcToCInLine(line, depth = 0, initialInBlockComment = false) {
     if (isSubscriptPrefix(line, i)) continue;
     const closeIdx = findMatchingBracket(line, i);
     if (closeIdx === -1) continue;
+    const afterBracket = line.slice(closeIdx + 1).trimStart();
+    if (afterBracket.startsWith('{') || (afterBracket.startsWith('(') && /^\([^)]*\)\s*(?:->|\{|mutable\b|noexcept\b|constexpr\b)/.test(afterBracket))) continue;
     const inner = line.slice(i + 1, closeIdx);
     const split = splitObjcReceiverAndMessage(inner);
     if (!split) continue;
@@ -1233,15 +1251,44 @@ function extractLineAddresses(lineIdx, metaLines, sourceMap, sigIdx) {
   }
 
   if (Array.isArray(sourceMap)) {
-    const bodyLineNo = sigIdx > 0 ? (lineIdx - sigIdx + 1) : (lineIdx + 1);
-    for (const entry of sourceMap) {
-      if (!entry || typeof entry !== 'object') continue;
-      const start = entry.outputStartLine;
-      const end = entry.outputEndLine ?? start;
-      if (typeof start === 'number' && bodyLineNo >= start && bodyLineNo <= end) {
-        if (Array.isArray(entry.source?.addresses)) {
-          for (const a of entry.source.addresses) pushAddr(a);
+    let idxCache = extractLineAddresses._cache;
+    if (!idxCache) {
+      idxCache = new WeakMap();
+      extractLineAddresses._cache = idxCache;
+    }
+    let index = idxCache.get(sourceMap);
+    if (!index) {
+      const byLine = new Map();
+      const wideEntries = [];
+      for (let ei = 0; ei < sourceMap.length; ei += 1) {
+        const entry = sourceMap[ei];
+        if (!entry || typeof entry !== 'object') continue;
+        const start = entry.outputStartLine;
+        const end = entry.outputEndLine ?? start;
+        const addrs = entry.source?.addresses;
+        if (typeof start !== 'number' || !Array.isArray(addrs) || addrs.length === 0) continue;
+        if (end - start <= 64) {
+          for (let ln = start; ln <= end; ln += 1) {
+            let bucket = byLine.get(ln);
+            if (!bucket) { bucket = []; byLine.set(ln, bucket); }
+            for (let ai = 0; ai < addrs.length; ai += 1) bucket.push(addrs[ai]);
+          }
+        } else {
+          wideEntries.push({ start, end, addrs });
         }
+      }
+      index = { byLine, wideEntries };
+      idxCache.set(sourceMap, index);
+    }
+    const bodyLineNo = sigIdx > 0 ? (lineIdx - sigIdx + 1) : (lineIdx + 1);
+    const direct = index.byLine.get(bodyLineNo);
+    if (direct) {
+      for (let ai = 0; ai < direct.length; ai += 1) pushAddr(direct[ai]);
+    }
+    for (let wi = 0; wi < index.wideEntries.length; wi += 1) {
+      const w = index.wideEntries[wi];
+      if (bodyLineNo >= w.start && bodyLineNo <= w.end) {
+        for (let ai = 0; ai < w.addrs.length; ai += 1) pushAddr(w.addrs[ai]);
       }
     }
   }

@@ -145,14 +145,24 @@ function attachNormalizedMeta(out, hi) {
   let safe53 = false;
   let startsNum = null;
   let endsNum = null;
-  if (len > 0 && out[0].start >= 0n && out[len - 1].end <= MAX_SAFE_BIGINT) {
-    safe53 = true;
-    startsNum = new Float64Array(len);
-    endsNum = new Float64Array(len);
+  if (len > 0 && out[0].start >= 0n) {
+    let allSafe = true;
     for (let i = 0; i < len; i++) {
       const fn = out[i];
-      startsNum[i] = Number(fn.start);
-      endsNum[i] = Number(fn.end);
+      if (fn.start < 0n || fn.start > MAX_SAFE_BIGINT || fn.end < 0n || fn.end > MAX_SAFE_BIGINT) {
+        allSafe = false;
+        break;
+      }
+    }
+    if (allSafe) {
+      safe53 = true;
+      startsNum = new Float64Array(len);
+      endsNum = new Float64Array(len);
+      for (let i = 0; i < len; i++) {
+        const fn = out[i];
+        startsNum[i] = Number(fn.start);
+        endsNum[i] = Number(fn.end);
+      }
     }
   }
   Object.defineProperty(out, NORMALIZED_FNS_META, {
@@ -781,19 +791,35 @@ function gpWriteMaskArm64(w) {
     || ((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000
     || (((w & 0xFFFFF81F) >>> 0) === 0xD63F081F || ((w & 0xFFFFF800) >>> 0) === 0xD73F0800)
     || ((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000
+    || (((w & 0xFFFFF81F) >>> 0) === 0xD61F081F || ((w & 0xFFFFF800) >>> 0) === 0xD71F0800)
   ) {
     return 0;
   }
 
-  // ImmMem (unsigned offset / unscaled offset)
-  if (((w & 0x3B000000) >>> 0) === 0x39000000 || ((w & 0x3B200C00) >>> 0) === 0x38000000) {
-    if (((w >>> 26) & 1) !== 0) return 0; // FP/SIMD
+  // ImmMem (unsigned offset / unscaled / pre-index / post-index)
+  const isUnsignedOff = ((w & 0x3B000000) >>> 0) === 0x39000000;
+  const idxMode = (w >>> 10) & 3;
+  const isImm9Off = !isUnsignedOff && ((w & 0x3B200000) >>> 0) === 0x38000000 && (idxMode === 0 || idxMode === 1 || idxMode === 3);
+  if (isUnsignedOff || isImm9Off) {
+    const v = (w >>> 26) & 1;
     const opc = (w >>> 22) & 3;
-    if (opc === 0) return 0; // store
     const size = (w >>> 30) & 3;
-    if ((opc === 2 && size === 3) || (opc === 3 && size >= 2)) return 0;
-    const rt = w & 31;
-    return rt < 31 ? (1 << rt) : 0;
+    if (v === 0) {
+      if ((opc === 2 && size === 3) || (opc === 3 && size >= 2)) return 0;
+    } else {
+      const scale = size | ((opc & 2) ? 4 : 0);
+      if (scale > 4) return 0;
+    }
+    let mask = 0;
+    if (isImm9Off && (idxMode === 1 || idxMode === 3)) {
+      const rn = (w >>> 5) & 31;
+      if (rn < 31) mask |= (1 << rn);
+    }
+    if (v === 0 && opc !== 0) {
+      const rt = w & 31;
+      if (rt < 31) mask |= (1 << rt);
+    }
+    return mask;
   }
 
   // Reg-offset load
@@ -805,14 +831,55 @@ function gpWriteMaskArm64(w) {
     return rt < 31 ? (1 << rt) : 0;
   }
 
+  // LDAPR / LDAPUR / LDRAA / LDRAB / NEON post-index
+  if (((w & 0x3FE0FC00) >>> 0) === 0x38A0C000) {
+    const rt = w & 31;
+    return rt < 31 ? (1 << rt) : 0;
+  }
+  if (((w & 0x3F200C00) >>> 0) === 0x19000000) {
+    const size = (w >>> 30) & 3;
+    const opc = (w >>> 22) & 3;
+    if (opc === 0 || (opc === 2 && size === 3) || (opc === 3 && size >= 2)) return 0;
+    const rt = w & 31;
+    return rt < 31 ? (1 << rt) : 0;
+  }
+  if (((w & 0xFF200400) >>> 0) === 0xF8200400) {
+    let mask = 0;
+    const rt = w & 31;
+    if (rt < 31) mask |= (1 << rt);
+    if (((w >>> 11) & 1) !== 0) {
+      const rn = (w >>> 5) & 31;
+      if (rn < 31) mask |= (1 << rn);
+    }
+    return mask;
+  }
+  if (
+    ((w & 0xBFA00000) >>> 0) === 0x0C800000
+    || ((w & 0xBF800000) >>> 0) === 0x0D800000
+  ) {
+    const rn = (w >>> 5) & 31;
+    return rn < 31 ? (1 << rn) : 0;
+  }
+
   // LDP / STP
   if (((w & 0x3A000000) >>> 0) === 0x28000000) {
     const opc = (w >>> 30) & 3;
+    const isFp = ((w >>> 26) & 1) !== 0;
     const mode = (w >>> 23) & 3;
-    if (((w >>> 22) & 1) === 0 || ((w >>> 26) & 1) !== 0 || opc === 3 || (opc === 1 && mode === 0)) return 0;
-    const rt = w & 31;
-    const rt2 = (w >>> 10) & 31;
-    return (rt < 31 ? (1 << rt) : 0) | (rt2 < 31 ? (1 << rt2) : 0);
+    const isLoad = ((w >>> 22) & 1) !== 0;
+    if (opc === 3 || (!isFp && opc === 1 && mode === 0)) return 0;
+    let mask = 0;
+    if (mode === 1 || mode === 3) {
+      const rn = (w >>> 5) & 31;
+      if (rn < 31) mask |= (1 << rn);
+    }
+    if (isLoad && !isFp) {
+      const rt = w & 31;
+      const rt2 = (w >>> 10) & 31;
+      if (rt < 31) mask |= (1 << rt);
+      if (rt2 < 31) mask |= (1 << rt2);
+    }
+    return mask;
   }
 
   // MOVZ / MOVN / MOVK, ADR / ADRP, ADD/SUB imm, ADD/SUB/Logic reg, Logic/Bitfield imm, MADD/DIV/CSEL
@@ -1317,6 +1384,7 @@ export function linkWasmStructuralHints(opts = {}) {
             || ((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000
             || (((w & 0xFFFFF81F) >>> 0) === 0xD63F081F || ((w & 0xFFFFF800) >>> 0) === 0xD73F0800)
             || ((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000
+            || (((w & 0xFFFFF81F) >>> 0) === 0xD61F081F || ((w & 0xFFFFF800) >>> 0) === 0xD71F0800)
           ))
         ) {
           activeMask = 0;
@@ -1355,10 +1423,11 @@ export function linkWasmStructuralHints(opts = {}) {
             }
           }
         } else if (((w & 0x7F800000) >>> 0) !== 0x11000000) {
-          // ImmMem load (unsigned offset or unscaled offset)
+          // ImmMem load (unsigned offset, unscaled, pre-index, or post-index)
           const isUnsignedOff = ((w & 0x3B000000) >>> 0) === 0x39000000;
-          const isUnscaledOff = !isUnsignedOff && (((w & 0x3B200C00) >>> 0) === 0x38000000);
-          if (isUnsignedOff || isUnscaledOff) {
+          const idxMode = (w >>> 10) & 3;
+          const isImm9Off = !isUnsignedOff && (((w & 0x3B200000) >>> 0) === 0x38000000) && (idxMode === 0 || idxMode === 1 || idxMode === 3);
+          if (isUnsignedOff || isImm9Off) {
             const rn = (w >>> 5) & 31;
             if (rn < 31 && (activeMask & (1 << rn)) !== 0 && (insnIdx - regPageInsn[rn]) <= ADRP_MAX_WINDOW) {
               const size = (w >>> 30) & 3;

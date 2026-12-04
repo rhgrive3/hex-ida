@@ -627,6 +627,22 @@ static bool preserve_label_before_closing_brace(
     bool uses_line_objects,
     OutBuf& out_buf) {
   // Count how many synthetic `;` lines are needed
+  auto is_comment_only_line = [](Str nt) -> bool {
+    uint32_t p = 0;
+    while (p < nt.n) {
+      while (p < nt.n && is_ws(nt.p[p])) ++p;
+      if (p >= nt.n) return true;
+      if (p + 1 < nt.n && nt.p[p] == '/' && nt.p[p + 1] == '/') return true;
+      if (p + 1 < nt.n && nt.p[p] == '/' && nt.p[p + 1] == '*') {
+        int32_t end = str_find_c(nt, "*/", p + 2);
+        if (end < 0) return true;
+        p = static_cast<uint32_t>(end) + 2;
+        continue;
+      }
+      return false;
+    }
+    return true;
+  };
   uint32_t inserts = 0;
   for (uint32_t i = 0; i < len; ++i) {
     Str raw = wl_str(lines[i]);
@@ -636,7 +652,7 @@ static bool preserve_label_before_closing_brace(
     uint32_t next = i + 1;
     while (next < len) {
       Str nt = str_trim(wl_str(lines[next]));
-      if (nt.n == 0 || str_starts(nt, "//") || (nt.n >= 4 && str_starts(nt, "/*") && str_ends(nt, "*/"))) {
+      if (nt.n == 0 || is_comment_only_line(nt)) {
         ++next;
         continue;
       }
@@ -661,7 +677,7 @@ static bool preserve_label_before_closing_brace(
     uint32_t next = i + 1;
     while (next < len) {
       Str nt = str_trim(wl_str(lines[next]));
-      if (nt.n == 0 || str_starts(nt, "//") || (nt.n >= 4 && str_starts(nt, "/*") && str_ends(nt, "*/"))) {
+      if (nt.n == 0 || is_comment_only_line(nt)) {
         ++next;
         continue;
       }
@@ -765,23 +781,39 @@ static bool is_simple_cast_type_inner(Str inner) {
   Str s = str_trim(inner);
   if (s.n == 0 || !is_ident_start(s.p[0])) return false;
   uint32_t i = 0;
+  bool seen_word = false;
+  bool seen_non_qual = false;
   bool seen_star = false;
   while (i < s.n) {
     while (i < s.n && is_ws(s.p[i])) ++i;
     if (i >= s.n) break;
-    if (s.p[i] == '*') { seen_star = true; ++i; continue; }
+    if (s.p[i] == '*') {
+      if (!seen_word) return false;
+      seen_star = true;
+      ++i;
+      continue;
+    }
     if (is_ident_start(s.p[i])) {
       uint32_t start = i++;
       while (i < s.n && is_word(s.p[i])) ++i;
+      Str w{s.p + start, i - start};
       if (seen_star) {
-        Str w{s.p + start, i - start};
         if (!str_eq_c(w, "const") && !str_eq_c(w, "volatile")) return false;
+      } else {
+        if (seen_non_qual) return false;
+        seen_word = true;
+        bool is_qual = str_eq_c(w, "const") || str_eq_c(w, "volatile") ||
+                       str_eq_c(w, "struct") || str_eq_c(w, "union") ||
+                       str_eq_c(w, "enum") || str_eq_c(w, "unsigned") ||
+                       str_eq_c(w, "signed") || str_eq_c(w, "long") ||
+                       str_eq_c(w, "short");
+        if (!is_qual) seen_non_qual = true;
       }
       continue;
     }
     return false;
   }
-  return true;
+  return seen_word;
 }
 
 static bool is_pure_spill_rhs(Str rhs) {
@@ -883,15 +915,49 @@ static bool run_elide_dead_stack_spills(
   VarEntry* vars = salloc<VarEntry>(max_vars);
   uint32_t var_count = 0;
 
+  uint32_t hash_cap = 64u;
+  while (hash_cap < max_vars * 2u && hash_cap < 0x40000000u) hash_cap <<= 1;
+  uint32_t* var_buckets = salloc<uint32_t>(hash_cap);
+
   // Per-line classification: 0=none, 1=decl, 2=assign
   uint8_t* line_role = salloc<uint8_t>(len);
   uint32_t* line_var_idx = salloc<uint32_t>(len);
-  if (!vars || !line_role || !line_var_idx) return false;
+  if (!vars || !var_buckets || !line_role || !line_var_idx) return false;
+  for (uint32_t bi = 0; bi < hash_cap; ++bi) var_buckets[bi] = 0xFFFFFFFFu;
   mem_zero(line_role, len);
 
-  auto find_or_add_var = [&](Str name) -> uint32_t {
+  auto hash_str = [](Str s) -> uint32_t {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < s.n; ++i) {
+      h ^= static_cast<uint8_t>(s.p[i]);
+      h *= 16777619u;
+    }
+    return h;
+  };
+
+  auto rehash_vars = [&](uint32_t new_hcap) -> bool {
+    uint32_t* nb = salloc<uint32_t>(new_hcap);
+    if (!nb) return false;
+    for (uint32_t bi = 0; bi < new_hcap; ++bi) nb[bi] = 0xFFFFFFFFu;
+    uint32_t mask = new_hcap - 1u;
     for (uint32_t i = 0; i < var_count; ++i) {
-      if (str_eq_str(vars[i].name, name)) return i;
+      uint32_t slot = hash_str(vars[i].name) & mask;
+      while (nb[slot] != 0xFFFFFFFFu) slot = (slot + 1u) & mask;
+      nb[slot] = i;
+    }
+    var_buckets = nb;
+    hash_cap = new_hcap;
+    return true;
+  };
+
+  auto find_or_add_var = [&](Str name) -> uint32_t {
+    uint32_t h = hash_str(name);
+    uint32_t mask = hash_cap - 1u;
+    uint32_t slot = h & mask;
+    while (var_buckets[slot] != 0xFFFFFFFFu) {
+      uint32_t idx = var_buckets[slot];
+      if (str_eq_str(vars[idx].name, name)) return idx;
+      slot = (slot + 1u) & mask;
     }
     if (var_count >= max_vars) {
       if (max_vars > 0x7FFFFFFFu) return 0xFFFFFFFFu;
@@ -902,8 +968,16 @@ static bool run_elide_dead_stack_spills(
       vars = grown;
       max_vars = new_cap;
     }
-    vars[var_count] = {name, false, false};
-    return var_count++;
+    if ((var_count + 1u) * 2u > hash_cap) {
+      if (hash_cap >= 0x40000000u || !rehash_vars(hash_cap * 2u)) return 0xFFFFFFFFu;
+      mask = hash_cap - 1u;
+      slot = h & mask;
+      while (var_buckets[slot] != 0xFFFFFFFFu) slot = (slot + 1u) & mask;
+    }
+    uint32_t idx = var_count++;
+    vars[idx] = {name, false, false};
+    var_buckets[slot] = idx;
+    return idx;
   };
 
   auto mark_reads = [&](Str code) -> bool {
@@ -1809,21 +1883,36 @@ static bool run_fold_callee_saved_stack_spills(
                 if (line_reads_reg(sanitized[k], reg)) { all_sound = false; break; }
                 if (is_top && str_contains_word(sanitized[k], "goto")) {
                   Str sk = sanitized[k];
-                  int32_t gp = str_find_c(sk, "goto");
-                  if (gp >= 0) {
-                    uint32_t p = static_cast<uint32_t>(gp) + 4;
+                  uint32_t search_pos = 0;
+                  while (search_pos + 4 <= sk.n && all_sound) {
+                    int32_t gp = str_find_c(sk, "goto", search_pos);
+                    if (gp < 0) break;
+                    uint32_t g = static_cast<uint32_t>(gp);
+                    search_pos = g + 4;
+                    bool lb = (g == 0 || !is_word(sk.p[g - 1]));
+                    bool rb = (g + 4 < sk.n && is_ws(sk.p[g + 4]));
+                    if (!lb || !rb) continue;
+                    uint32_t p = g + 4;
                     while (p < sk.n && is_ws(sk.p[p])) ++p;
                     uint32_t ls = p;
-                    while (p < sk.n && is_word(sk.p[p])) ++p;
-                    if (p > ls) {
-                      Str target{sk.p + ls, p - ls};
-                      for (uint32_t j = static_cast<uint32_t>(ob) + 1; j < ridx; ++j) {
-                        if (line_func_ob[j] != ob) continue;
-                        Str lt = str_trim(sanitized[j]);
-                        if (lt.n == target.n + 1 && lt.p[lt.n - 1] == ':' &&
-                            str_eq_str({lt.p, lt.n - 1}, target)) {
-                          all_sound = false;
-                          break;
+                    if (p < sk.n && is_ident_start(sk.p[p])) {
+                      ++p;
+                      while (p < sk.n && is_word(sk.p[p])) ++p;
+                    }
+                    uint32_t le = p;
+                    while (p < sk.n && is_ws(sk.p[p])) ++p;
+                    if (le > ls && p < sk.n && sk.p[p] == ';') {
+                      Str target{sk.p + ls, le - ls};
+                      for (uint32_t lj = static_cast<uint32_t>(ob) + 1; lj < ridx; ++lj) {
+                        if (line_func_ob[lj] != ob) continue;
+                        Str lt = str_trim(sanitized[lj]);
+                        if (lt.n > target.n && str_eq_str({lt.p, target.n}, target)) {
+                          uint32_t cp = target.n;
+                          while (cp < lt.n && is_ws(lt.p[cp])) ++cp;
+                          if (cp < lt.n && lt.p[cp] == ':' && (cp + 1 >= lt.n || lt.p[cp + 1] != ':')) {
+                            all_sound = false;
+                            break;
+                          }
                         }
                       }
                     }

@@ -228,7 +228,7 @@ function decide(e, fallbackBits = 64) {
   if (e.bool) push('bool', 'bool', e.bool + Math.max(0, 2 - Math.max(signed, unsigned)));
   if (e.enumName) push(e.enumName, 'enum', 7, { enumName:e.enumName });
   if (e.structName) push(e.structName, 'struct', 7, { structName:e.structName });
-  const signKnown = Math.max(signed, unsigned) >= 2 || Math.abs(signed - unsigned) >= 2;
+  const signKnown = signed !== unsigned && (Math.max(signed, unsigned) >= 2 || Math.abs(signed - unsigned) >= 2);
   const isSigned = signKnown ? signed > unsigned : null;
   const intName = INTEGER_NAMES.get(`${bits}:${isSigned === false ? 'u' : 's'}`) || (bits > 32 ? 'int64' : 'int32');
   push(intName, 'integer', Math.max(1, signed, unsigned), { bits, signed:isSigned });

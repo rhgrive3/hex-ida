@@ -192,13 +192,18 @@ inline bool is_power_of_two(uint32_t v) {
 }
 
 inline uint32_t ceil_div(uint32_t a, uint32_t b) {
-  return (b == 0u) ? 0u : ((a + b - 1u) / b);
+  if (b == 0u) return 0u;
+  const uint64_t num = static_cast<uint64_t>(a) + static_cast<uint64_t>(b) - 1ULL;
+  return static_cast<uint32_t>(num / static_cast<uint64_t>(b));
 }
 
 inline uint32_t align_up(uint32_t value, uint32_t alignment) {
   if (alignment <= 1u) return value;
   const uint32_t rem = value % alignment;
-  return rem == 0u ? value : (value + (alignment - rem));
+  if (rem == 0u) return value;
+  const uint32_t add = alignment - rem;
+  if (value > 0xFFFFFFFFu - add) return 0xFFFFFFFFu;
+  return value + add;
 }
 
 inline uint32_t u32_min(uint32_t a, uint32_t b) { return a < b ? a : b; }
@@ -232,11 +237,12 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
   if (total_bytes == 0u || ceil_div(bits, 8u) > total_bytes) return out;
 
   static constexpr uint32_t kMaxSpans = 64u;
-  if (desc.member_count + desc.padding_count > kMaxSpans) return out;
+  if (desc.member_count > kMaxSpans || desc.padding_count > kMaxSpans - desc.member_count) return out;
+  if (desc.padding_count > 0u && !desc.padding) return out;
   SpanPair spans[kMaxSpans];
   uint32_t span_count = 0u;
 
-  uint32_t member_bits_total = 0u;
+  uint64_t member_bits_total = 0ULL;
   uint32_t prev_offset = 0u;
   uint32_t max_align = 1u;
   bool all_have_align = true;
@@ -266,14 +272,17 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
       first_bits = m.bits;
       first_bytes = m_bytes;
     } else {
-      if (m.bits != first_bits || m_bytes != first_bytes || m_off != i * first_bytes) {
+      if (m.bits != first_bits || m_bytes != first_bytes ||
+          static_cast<uint64_t>(m_off) != static_cast<uint64_t>(i) * static_cast<uint64_t>(first_bytes)) {
         homogeneous = false;
       }
     }
-    if (m_off != i * first_bytes) homogeneous = false;
+    if (static_cast<uint64_t>(m_off) != static_cast<uint64_t>(i) * static_cast<uint64_t>(first_bytes)) {
+      homogeneous = false;
+    }
     spans[span_count++] = SpanPair{m_off, m_end};
     prev_offset = m_off;
-    member_bits_total += m.bits;
+    member_bits_total += static_cast<uint64_t>(m.bits);
   }
 
   for (uint32_t i = 0u; i < desc.padding_count; ++i) {
@@ -301,7 +310,7 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
     cursor = spans[i].end;
   }
   if (cursor != total_bytes) return out;
-  if (member_bits_total > bits) return out;
+  if (member_bits_total > static_cast<uint64_t>(bits)) return out;
 
   out.valid = true;
   out.bits = bits;
@@ -312,7 +321,8 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
   out.max_member_alignment = max_align;
   out.all_members_have_alignment = all_have_align;
   out.members_homogeneous = homogeneous && (desc.padding_count == 0u) &&
-                            (total_bytes == desc.member_count * first_bytes);
+                            (static_cast<uint64_t>(total_bytes) ==
+                             static_cast<uint64_t>(desc.member_count) * static_cast<uint64_t>(first_bytes));
   return out;
 }
 
@@ -499,7 +509,7 @@ void fill_conservative_args(Arm64AbiVariant variant, ClassifiedCallArgs& out) {
 
 void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& out) {
   init_default_call_args(out);
-  if (!proto.has_args) {
+  if (!proto.has_args || (proto.arg_count > 0u && proto.args == nullptr)) {
     fill_conservative_args(Arm64AbiVariant::AAPCS64, out);
     return;
   }
@@ -561,7 +571,7 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
     const bool hom_proven = (!homogeneous && !agg_meta_invalid) ||
                             (layout.valid && members >= 1u && members <= 4u && elem_bits >= 8u &&
                              elem_bytes > 0u && hom_size_matches && layout.members_homogeneous &&
-                             !(param.is_hfa == TriBool::TRUE_VAL && param.is_hva == TriBool::TRUE_VAL));
+                             !(hfa && hva));
     const bool agg_proven = !agg_meta_invalid && (!aggregate || layout.valid);
 
     bool scalar_proven = true;
@@ -584,8 +594,13 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
     const bool wide_integral = !pointer && !aggregate && !fp_class && bits == 128u;
     const bool alignment_invalid =
         (homogeneous || aggregate) && param.alignment > 0u && !is_power_of_two(param.alignment);
-    const uint32_t alignment = (param.alignment > 0u && is_power_of_two(param.alignment))
-                                   ? u32_min(16u, u32_max(1u, param.alignment))
+    uint32_t effective_align =
+        (param.alignment > 0u && is_power_of_two(param.alignment)) ? param.alignment : 0u;
+    if ((aggregate || homogeneous) && layout.valid && layout.max_member_alignment > effective_align) {
+      effective_align = layout.max_member_alignment;
+    }
+    const uint32_t alignment = (effective_align > 0u)
+                                   ? u32_min(16u, u32_max(1u, effective_align))
                                    : (wide_integral ? 16u : 8u);
     const uint32_t aggregate_bytes = aggregate
                                          ? (layout.valid ? layout.bytes : (bits > 0u ? ceil_div(bits, 8u) : 0u))
@@ -1031,7 +1046,7 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
 
 void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& out) {
   init_default_call_args(out);
-  if (!proto.has_args) {
+  if (!proto.has_args || (proto.arg_count > 0u && proto.args == nullptr)) {
     fill_conservative_args(Arm64AbiVariant::DARWIN_ARM64, out);
     return;
   }
@@ -1117,7 +1132,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
     const bool hom_proven = !homogeneous ||
                             (layout.valid && members > 0u && elem_bits > 0u && hom_size_matches &&
                              layout.members_homogeneous && !agg_meta_invalid &&
-                             !(param.is_hfa == TriBool::TRUE_VAL && param.is_hva == TriBool::TRUE_VAL));
+                             !(hfa && hva));
     const bool agg_proven = !agg_meta_invalid && (!aggregate || layout.valid);
 
     uint32_t bits = 0u;
@@ -1126,7 +1141,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
                  ? u32_max(8u, u32_min(512u, elem_bits * members))
                  : u32_max(8u, u32_min(512u, explicit_bits_proven ? declared_bits : 64u));
     } else if (aggregate) {
-      bits = agg_proven ? u32_max(8u, u32_min(512u, declared_bits)) : 0u;
+      bits = agg_proven ? u32_max(8u, declared_bits) : 0u;
     } else {
       bits = u32_max(8u, u32_min(512u, explicit_bits_proven ? declared_bits : 64u));
     }
@@ -1342,6 +1357,21 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
       if (homogeneous) fp = 8u;
     } else if (!fp_class && !hva) {
       const uint32_t regs_needed = u32_max(1u, ceil_div(bits, 64u));
+      if (regs_needed > kMaxClassifierPieces) {
+        aggregate_partial = true;
+        allocation_uncertain = true;
+        ClassifiedArg a{};
+        a.index = static_cast<int32_t>(index);
+        a.location = ArgLocation::UNKNOWN;
+        a.abi_class = aggregate ? AbiClass::AGGREGATE_UNPROVEN : AbiClass::SCALAR_LAYOUT_UNPROVEN;
+        a.aggregate = aggregate;
+        a.bits = bits;
+        a.partial = true;
+        a.possible = true;
+        a.reason = "darwin-arm64-scalar-width-exceeds-register-pieces";
+        push_arg(out, a, false);
+        continue;
+      }
       if (!force_stack && align_bytes >= 16u && (gp & 1u) != 0u) gp += 1u;
       if (aggregate && bytes > ceil_div(bits, 8u) && gp + regs_needed <= 8u && !force_stack) {
         aggregate_partial = true;
@@ -1409,12 +1439,14 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
     }
 
     // Darwin ARM64 stack allocation (compact <8B for fixed args; 8B-aligned for anonymous variadic args).
-    const uint32_t natural_stack_align = homogeneous
-                                             ? u32_max(elem_bytes > 0u ? elem_bytes : 1u, explicit_align_bytes)
-                                             : (aggregate ? u32_max(8u, align_bytes) : align_bytes);
-    const uint32_t stack_align = force_stack
-                                     ? u32_max(kDarwinVariadicSlotAlign, natural_stack_align)
-                                     : natural_stack_align;
+    const uint32_t natural_stack_align = u32_min(
+        16u,
+        homogeneous
+            ? u32_max(elem_bytes > 0u ? elem_bytes : 1u, explicit_align_bytes)
+            : (aggregate ? u32_max(8u, align_bytes) : align_bytes));
+    const uint32_t stack_align = u32_min(
+        16u,
+        force_stack ? u32_max(kDarwinVariadicSlotAlign, natural_stack_align) : natural_stack_align);
     stack_offset = align_up(stack_offset, stack_align);
     const uint32_t stack_bytes = homogeneous
                                      ? u32_max(bytes, elem_bytes * members)
@@ -1496,7 +1528,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
 
 void classify_darwin_swift_arguments(const CallPrototype& proto, ClassifiedCallArgs& out) {
   init_default_call_args(out);
-  if (!proto.has_args) {
+  if (!proto.has_args || (proto.arg_count > 0u && proto.args == nullptr)) {
     fill_conservative_args(Arm64AbiVariant::DARWIN_SWIFT_ARM64, out);
     return;
   }
@@ -1744,10 +1776,10 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
                                    ? ret.element_bits
                                    : (layout.valid ? layout.first_member_bits : 0u);
     const uint32_t elem_bytes = layout.valid ? layout.first_member_bytes : ceil_div(elem_bits, 8u);
-    const bool ok = members >= 1u && members <= 4u && elem_bits > 0u &&
+    const bool ok = !(is_hfa && is_hva) &&
+                    members >= 1u && members <= 4u && elem_bits > 0u &&
                     return_bits == members * elem_bits &&
-                    (!layout.valid || (layout.members_homogeneous &&
-                                       !(ret.is_hfa == TriBool::TRUE_VAL && ret.is_hva == TriBool::TRUE_VAL)));
+                    (!layout.valid || layout.members_homogeneous);
     if (!ok) {
       out.is_void = false;
       out.bits = return_bits;

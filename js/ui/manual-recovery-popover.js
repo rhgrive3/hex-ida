@@ -84,6 +84,36 @@ function toHexVa(big) {
   return `0x${BigInt(big).toString(16)}`;
 }
 
+function toStrictSafeInt(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? value : NaN;
+  if (typeof value === 'bigint') {
+    const n = Number(value);
+    return BigInt(n) === value && Number.isSafeInteger(n) ? n : NaN;
+  }
+  if (typeof value === 'string') {
+    const s = value.trim();
+    if (!s || !/^-?(?:0x[0-9a-f]+|\d+)$/i.test(s)) return NaN;
+    const n = Number(s);
+    return Number.isSafeInteger(n) ? n : NaN;
+  }
+  return NaN;
+}
+
+function physicalRegKey(reg) {
+  const r = String(reg ?? '').trim().toLowerCase();
+  let m = /^[xw](\d+)$/.exec(r);
+  if (m) return `arm64:gp:${m[1]}`;
+  m = /^[vqdshb](\d+)$/.exec(r);
+  if (m) return `arm64:fp:${m[1]}`;
+  m = /^[re](ax|bx|cx|dx|si|di|bp)$/.exec(r);
+  if (m) return `x64:gp:${m[1]}`;
+  m = /^r(8|9|1[0-5])$/.exec(r);
+  if (m) return `x64:gp:${m[1]}`;
+  m = /^xmm(\d+)$/.exec(r);
+  if (m) return `x64:fp:${m[1]}`;
+  return r;
+}
+
 /* ── Validators (Fail-Closed per §15) ────────────────────────── */
 
 export function validateManualSegment(entry, options = {}) {
@@ -94,9 +124,9 @@ export function validateManualSegment(entry, options = {}) {
   }
   const startNum = parseVa(entry.startVa);
   if (startNum == null) errors.push('startVa must be a non-negative integer or hex VA');
-  const byteLen = Number(entry.byteLen);
+  const byteLen = toStrictSafeInt(entry.byteLen);
   if (!Number.isSafeInteger(byteLen) || byteLen < 1) errors.push('byteLen must be an integer >= 1');
-  const kind = Number(entry.kind);
+  const kind = toStrictSafeInt(entry.kind);
   if (!Number.isSafeInteger(kind) || kind < 0 || kind > 7) errors.push('kind must be between 0 (UNDEF) and 7 (ALIGN)');
 
   // §15.1 Fail-Closed ARM64 4-byte alignment requirement for CODE segments
@@ -166,8 +196,12 @@ function classifyAbiLocation(locStr) {
     return { ok: true, locKind: ABI_LOC_KINDS.STACK, reg: null, spOffset };
   }
   if (s.includes(':')) {
-    const [hi, lo] = s.split(':').map((p) => p.trim());
-    if (!hi || !lo || hi.toLowerCase() === lo.toLowerCase()) {
+    const parts = s.split(':').map((p) => p.trim());
+    if (parts.length !== 2) {
+      return { ok: false, error: `Invalid register pair: ${s}` };
+    }
+    const [hi, lo] = parts;
+    if (!hi || !lo || hi.toLowerCase() === lo.toLowerCase() || physicalRegKey(hi) === physicalRegKey(lo)) {
       return { ok: false, error: `Invalid register pair: ${s}` };
     }
     const isGpPair = (VALID_ARM64_GP_RE.test(hi) && VALID_ARM64_GP_RE.test(lo))
@@ -270,8 +304,9 @@ export function validateCustomAbi(spec) {
     }
     if (Array.isArray(lc.regs)) {
       for (const r of lc.regs) {
-        if (seenRegs.has(r)) errors.push(`Duplicate physical register across arguments: ${r}`);
-        seenRegs.add(r);
+        const phys = physicalRegKey(r);
+        if (seenRegs.has(phys)) errors.push(`Duplicate physical register across arguments: ${r}`);
+        seenRegs.add(phys);
       }
     }
     normalizedArgs.push({
@@ -304,11 +339,11 @@ export function validateStackSlotOverride(entry) {
   }
   const funcVaNum = parseVa(entry.funcVa ?? '0x0');
   if (funcVaNum == null) errors.push('funcVa must be a valid VA');
-  const spOffset = Number(entry.spOffset);
+  const spOffset = toStrictSafeInt(entry.spOffset);
   if (!Number.isSafeInteger(spOffset)) errors.push('spOffset must be a safe integer');
-  const byteSize = Number(entry.byteSize);
+  const byteSize = toStrictSafeInt(entry.byteSize);
   if (!Number.isSafeInteger(byteSize) || byteSize < 1) errors.push('byteSize must be an integer >= 1');
-  const arrayLen = Number(entry.arrayLen ?? 0);
+  const arrayLen = entry.arrayLen === undefined ? 0 : toStrictSafeInt(entry.arrayLen);
   if (!Number.isSafeInteger(arrayLen) || arrayLen < 0) errors.push('arrayLen must be >= 0');
   if (entry.forceSplit && entry.forceMerge) {
     errors.push('forceSplit and forceMerge cannot both be enabled');
@@ -354,7 +389,7 @@ export function validateShiftedPtr(entry) {
   if (!varKey || /[<>]/.test(varKey)) errors.push('varKey must be a non-empty variable key (e.g. arg:0, loc:sp+0x20)');
   const parentType = String(entry.parentType ?? '').trim();
   if (!C_IDENT_RE.test(parentType)) errors.push('parentType must be a valid C struct/type identifier');
-  const shiftOffset = Number(entry.shiftOffset);
+  const shiftOffset = toStrictSafeInt(entry.shiftOffset);
   if (!Number.isSafeInteger(shiftOffset)) errors.push('shiftOffset must be a safe integer');
   if (shiftOffset === 0 && !entry.allowZeroShift) errors.push('shiftOffset must be non-zero');
 
@@ -597,15 +632,28 @@ export function createManualRecoveryPopoverController(options = {}) {
     const src = snapshot && typeof snapshot === 'object' ? snapshot : {};
     undoStack.length = 0;
     redoStack.length = 0;
+    const manualSegments = Array.isArray(src.manualSegments)
+      ? src.manualSegments.map((x) => validateManualSegment(x, { arch })).filter((r) => r.valid).map((r) => r.normalized)
+      : [];
+    const funcChunks = Array.isArray(src.funcChunks)
+      ? src.funcChunks.map((x) => validateFuncChunk(x, { arch })).filter((r) => r.valid).map((r) => r.normalized)
+      : [];
+    const customAbis = Array.isArray(src.customAbis)
+      ? src.customAbis.map((x) => validateCustomAbi(x)).filter((r) => r.valid).map((r) => r.normalized)
+      : [];
+    const stackSlotOverrides = Array.isArray(src.stackSlotOverrides)
+      ? src.stackSlotOverrides.map((x) => validateStackSlotOverride(x)).filter((r) => r.valid).map((r) => r.normalized)
+      : [];
+    const shiftedPtrs = Array.isArray(src.shiftedPtrs)
+      ? src.shiftedPtrs.map((x) => validateShiftedPtr(x)).filter((r) => r.valid).map((r) => r.normalized)
+      : [];
     state = {
       ...state,
-      manualSegments: Array.isArray(src.manualSegments) ? src.manualSegments.map((x) => ({ ...x })) : [],
-      funcChunks: Array.isArray(src.funcChunks) ? src.funcChunks.map((x) => ({ ...x })) : [],
-      customAbis: Array.isArray(src.customAbis)
-        ? src.customAbis.map((x) => ({ ...x, args: Array.isArray(x?.args) ? x.args.map((a) => ({ ...a })) : [] }))
-        : [],
-      stackSlotOverrides: Array.isArray(src.stackSlotOverrides) ? src.stackSlotOverrides.map((x) => ({ ...x })) : [],
-      shiftedPtrs: Array.isArray(src.shiftedPtrs) ? src.shiftedPtrs.map((x) => ({ ...x })) : [],
+      manualSegments,
+      funcChunks,
+      customAbis,
+      stackSlotOverrides,
+      shiftedPtrs,
       lastError: null,
       revision: state.revision + 1,
     };

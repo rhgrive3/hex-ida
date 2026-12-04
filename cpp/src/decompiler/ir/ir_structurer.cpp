@@ -1088,9 +1088,11 @@ class CfgStructurer {
         // General if / if-else with merge = ipdom[cur] (or stop_block).
         int32_t merge = ipdom_[cur];
         if (merge < 0) merge = stop_block;
-        // If merge is outside current stop_block (e.g. loop exit), clamp to stop_block.
+        // If merge is outside current stop_block (e.g. loop exit), clamp to stop_block,
+        // but only when stop_block follows cur in RPO (not a dominating loop header).
         if (stop_block >= 0 && merge != stop_block && t != merge && f != merge &&
             is_valid_block(merge) && is_valid_block(stop_block) &&
+            rpo_index_[stop_block] > rpo_index_[cur] &&
             rpo_index_[merge] > rpo_index_[stop_block]) {
           merge = stop_block;
         }
@@ -1334,6 +1336,18 @@ class CfgStructurer {
       }
     }
 
+    // C99/C11/C17 forbids a trailing label before '}' without a statement.
+    if (!stmts.empty() && stmts[stmts.size() - 1u] &&
+        stmts[stmts.size() - 1u]->kind == CSTMT_LABEL &&
+        stmts[stmts.size() - 1u]->body == nullptr) {
+      const CStmt* last_lbl = stmts[stmts.size() - 1u];
+      CStmt* empty_st = builder_.make_expr_stmt(nullptr, last_lbl->source_addr, last_lbl->source_block);
+      if (!empty_st || !stmts.push_back(empty_st)) {
+        res.ok = false;
+        res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
+        return res;
+      }
+    }
     res.root_block = builder_.make_block(stmts.data(), static_cast<uint32_t>(stmts.size()),
                                          cfg_.blocks[cfg_.entry_block].addr, cfg_.entry_block);
     res.ok = (res.root_block != nullptr && !builder_.oom());

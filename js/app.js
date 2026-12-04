@@ -712,6 +712,14 @@ export class App {
     if (this.dom?.stAuto?.classList?.contains?.('auto-hud')) this.dom.stAuto.remove?.();
     clearTimeout(this._sampleGuideTimer);
     this._sampleGuideTimer = null;
+    clearTimeout(this._v6AutoDeferTimer);
+    this._v6AutoDeferTimer = null;
+    clearTimeout(this._detailTimer);
+    this._detailTimer = 0;
+    this.store?.set?.({ fileLoading: false });
+    this.dom?.app?.classList?.remove('is-file-loading');
+    if (typeof document !== 'undefined') document.body?.classList?.remove('is-file-loading');
+    this.setBusy?.(false);
     this._unsubAutoAnalysisStatus?.();
     this._unsubAutoAnalysisStatus = null;
     this._resetDeltaReadiness();
@@ -1125,27 +1133,31 @@ export class App {
   saveSettings() { savePrefs(this.prefs); }
 
   setTheme(theme) {
+    if (theme !== 'system' && theme !== 'light' && theme !== 'dark') return;
     this.applyTheme(theme);
     this.prefs.theme = theme;
     this.saveSettings();
   }
 
   applyTheme(theme) {
-    this.store.set({ theme });
-    if (theme === 'system') uiRoot()?.removeAttribute('data-theme');
-    else uiRoot()?.setAttribute('data-theme', theme);
+    const safe = (theme === 'system' || theme === 'light' || theme === 'dark') ? theme : 'system';
+    this.store.set({ theme: safe });
+    if (safe === 'system') uiRoot()?.removeAttribute('data-theme');
+    else uiRoot()?.setAttribute('data-theme', safe);
   }
 
   setTextSize(size) {
+    if (size !== 's' && size !== 'm' && size !== 'l' && size !== 'xl') return;
     this.applyTextSize(size);
     this.prefs.textSize = size;
     this.saveSettings();
   }
 
   applyTextSize(size) {
+    const safe = (size === 's' || size === 'm' || size === 'l' || size === 'xl') ? size : 'm';
     const root = uiRoot();
     if (root) {
-      for (const s of ['s', 'm', 'l', 'xl']) root.classList.toggle('size-' + s, s === size);
+      for (const s of ['s', 'm', 'l', 'xl']) root.classList.toggle('size-' + s, s === safe);
     }
     if (this.viewer) this.viewer.measure();
   }
@@ -1165,6 +1177,7 @@ export class App {
   }
 
   setNoteStyle(style) {
+    if (style !== 'ja' && style !== 'pseudo' && style !== 'both') return;
     this.prefs.noteStyle = style;
     this.viewer.setNotes(this.prefs.explain, style);
     this.saveSettings();
@@ -1414,7 +1427,9 @@ export class App {
           const file = this.store.get('file');
           if (file && Number(file.size) > 0 && Number(file.size) <= 64 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
             const { resolveStrippedObjcMethods } = await import('./analysis/apple/objc-method-resolver.js');
+            if (epoch !== this.backend.gen) return null;
             fileBytes = new Uint8Array(await file.arrayBuffer());
+            if (epoch !== this.backend.gen) return null;
             const bytes = fileBytes;
             const sl = this.currentSlice?.() || null;
             const textRegion = allRegions.find((r) => r.section === '__text' && r.size > 0n) || allRegions.find((r) => r.exec && r.size > 0n) || null;
@@ -1453,6 +1468,7 @@ export class App {
       if (hasSwift && this.symbols?.funcs?.length > 0 && !this.swiftModel) {
         try {
           await this.ensureSwift({ bytes: fileBytes });
+          if (epoch !== this.backend.gen) return null;
           this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
         } catch { /* best effort */ }
       }
@@ -1472,12 +1488,15 @@ export class App {
           if(checked>0 && unnamed*2>=checked){
             try{
               const { runLocalHexSigScan } = await import('./analysis/signature/hexsig-wasm-runner.js');
+              if (epoch !== this.backend.gen) return null;
               await runLocalHexSigScan(this);
+              if (epoch !== this.backend.gen) return null;
               this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
             }catch{/* optional signature pack */}
           }
         }
       }
+      if (epoch !== this.backend.gen) return null;
       void this.persistAnalysisSession(['symbols', 'programScan', 'programKey']);
       return this.program;
     })().finally(()=>{if(this.programBusyEpoch===epoch){this.programBusy=null;this.programBusyEpoch=-1;}});
@@ -3425,12 +3444,12 @@ export class App {
       this.applySlice(sliceIndex,info);
       this._renderIntegrityBanner(info, sliceIndex >= 0 ? info.slices?.[sliceIndex] : null);
     } finally {
-      if (openSeq === this._openSequence && !this._lifecycleController?.signal?.aborted) {
+      if (openSeq === this._openSequence || this._lifecycleController?.signal?.aborted) {
         this.store.set({ fileLoading: false });
         this.dom?.app?.classList?.remove('is-file-loading');
         if (typeof document !== 'undefined') document.body?.classList?.remove('is-file-loading');
         this.setBusy(false);
-        this.updateChrome();
+        if (!this._lifecycleController?.signal?.aborted) this.updateChrome();
       }
     }
     const openEpoch = resolvedOpenEpoch;

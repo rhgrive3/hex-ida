@@ -1177,11 +1177,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
             if (s0 != kNoVal && s0 < inst_count && s1 != kNoVal && s1 < inst_count) {
               if (has_sp_off[s0] != 0u && input.insts[s1].op == OP_CONST) {
                 has_sp_off[i] = 1u;
-                sp_off[i] = sp_off[s0] + static_cast<int64_t>(input.insts[s1].imm);
+                sp_off[i] = static_cast<int64_t>(static_cast<uint64_t>(sp_off[s0]) + input.insts[s1].imm);
                 changed = true;
               } else if (has_sp_off[s1] != 0u && input.insts[s0].op == OP_CONST) {
                 has_sp_off[i] = 1u;
-                sp_off[i] = sp_off[s1] + static_cast<int64_t>(input.insts[s0].imm);
+                sp_off[i] = static_cast<int64_t>(static_cast<uint64_t>(sp_off[s1]) + input.insts[s0].imm);
                 changed = true;
               }
             }
@@ -1191,7 +1191,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
             if (s0 != kNoVal && s0 < inst_count && s1 != kNoVal && s1 < inst_count &&
                 has_sp_off[s0] != 0u && input.insts[s1].op == OP_CONST) {
               has_sp_off[i] = 1u;
-              sp_off[i] = sp_off[s0] - static_cast<int64_t>(input.insts[s1].imm);
+              sp_off[i] = static_cast<int64_t>(static_cast<uint64_t>(sp_off[s0]) - input.insts[s1].imm);
               changed = true;
             }
           }
@@ -1300,7 +1300,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
             sl.offset = off;
             sl.mem_bytes = bytes;
             sl.type = ctype_for_mem_bytes(bytes, is_s, is_fp);
-            const uint64_t abs_off = static_cast<uint64_t>(-off);
+            const uint64_t abs_off = (off < 0LL) ? (0ULL - static_cast<uint64_t>(off)) : static_cast<uint64_t>(off);
             char num[20];
             uint32_t nd = 0u;
             uint64_t v = abs_off;
@@ -1493,128 +1493,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
     }
   }
 
-  // Stage 4b (E1): Out-of-SSA PHI parallel copy materialization at predecessor ends.
-  bool used_phi_tmp = false;
-  if (input.phi_args && input.phi_arg_count > 0u) {
-    struct PendingPhiCopy {
-      uint32_t dst;
-      uint32_t src;
-      uint64_t pc;
-      bool done;
-      bool use_tmp;
-    };
-    uint32_t* phi_emitted = hex::arena_alloc_zeroed<uint32_t>(arena, inst_count);
-    for (uint32_t pblk = 0u; pblk < input.block_count; ++pblk) {
-      if (!blk_stmts[pblk]) continue;
-      // Gather all non-trivial PHI copies outgoing from pblk.
-      uint32_t copy_cnt = 0u;
-      for (uint32_t i = 0u; i < inst_count; ++i) {
-        const IrInst& ins = input.insts[i];
-        if (ins.dead != 0u || ins.op != OP_PHI || materialized[i] == 0u || use_counts[i] == 0u) continue;
-        const uint32_t end = ins.phi_off + ins.phi_cnt;
-        if (end > input.phi_arg_count) continue;
-        for (uint32_t k = ins.phi_off; k < end; ++k) {
-          if (input.phi_args[k].pred_blk == pblk) {
-            const uint32_t sv = follow_copies(input.insts, inst_count, input.phi_args[k].val);
-            if (sv != kNoVal && sv < inst_count && sv != i) ++copy_cnt;
-          }
-        }
-      }
-      if (copy_cnt == 0u) continue;
-      PendingPhiCopy* copies = hex::arena_alloc_zeroed<PendingPhiCopy>(arena, copy_cnt);
-      if (!copies) {
-        res.arena_oom = true;
-        res.arena_bytes_used = arena.used() - arena_start;
-        return res;
-      }
-      uint32_t ci = 0u;
-      for (uint32_t i = 0u; i < inst_count; ++i) {
-        const IrInst& ins = input.insts[i];
-        if (ins.dead != 0u || ins.op != OP_PHI || materialized[i] == 0u || use_counts[i] == 0u) continue;
-        const uint32_t end = ins.phi_off + ins.phi_cnt;
-        if (end > input.phi_arg_count) continue;
-        for (uint32_t k = ins.phi_off; k < end; ++k) {
-          if (input.phi_args[k].pred_blk == pblk) {
-            const uint32_t sv = follow_copies(input.insts, inst_count, input.phi_args[k].val);
-            if (sv != kNoVal && sv < inst_count && sv != i) {
-              copies[ci++] = PendingPhiCopy{i, sv, ins.pc, false, false};
-            }
-          }
-        }
-      }
-      // Sequentialize parallel copies; break cycles (e.g. a, b = b, a) with __phi_tmp.
-      uint32_t remaining = copy_cnt;
-      while (remaining > 0u) {
-        bool progressed = false;
-        for (uint32_t j = 0u; j < copy_cnt; ++j) {
-          if (copies[j].done) continue;
-          bool dst_used_as_src = false;
-          for (uint32_t m = 0u; m < copy_cnt; ++m) {
-            if (!copies[m].done && !copies[m].use_tmp && m != j && copies[m].src == copies[j].dst) {
-              dst_used_as_src = true;
-              break;
-            }
-          }
-          if (!dst_used_as_src) {
-            CExpr* lhs = lctx.make_var_for_inst(copies[j].dst, copies[j].pc, pblk);
-            CExpr* rhs = copies[j].use_tmp
-                ? builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), copies[j].pc, pblk)
-                : lctx.build_val_expr(copies[j].src, 0u);
-            CStmt* st = builder.make_assign(lhs, rhs, CASSIGN_EQ, copies[j].pc, pblk);
-            if (st) {
-              blk_stmts[pblk][blk_stmt_written[pblk]++] = st;
-              ++res.phi_copy_count;
-              if (phi_emitted) ++phi_emitted[copies[j].dst];
-            }
-            copies[j].done = true;
-            --remaining;
-            progressed = true;
-          }
-        }
-        if (!progressed) {
-          // Cycle detected: pick first pending copy, save its dst to __phi_tmp, rewrite uses.
-          uint32_t cyc = 0u;
-          while (cyc < copy_cnt && copies[cyc].done) ++cyc;
-          if (cyc >= copy_cnt) break;
-          used_phi_tmp = true;
-          const uint32_t saved_id = copies[cyc].dst;
-          CExpr* tmp_lhs = builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), copies[cyc].pc, pblk);
-          CExpr* saved_var = lctx.make_var_for_inst(saved_id, copies[cyc].pc, pblk);
-          CStmt* save_st = builder.make_assign(tmp_lhs, saved_var, CASSIGN_EQ, copies[cyc].pc, pblk);
-          if (save_st) blk_stmts[pblk][blk_stmt_written[pblk]++] = save_st;
-          // Emit saved_id = copies[cyc].src
-          CExpr* cyc_lhs = lctx.make_var_for_inst(saved_id, copies[cyc].pc, pblk);
-          CExpr* cyc_rhs = copies[cyc].use_tmp
-              ? builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), copies[cyc].pc, pblk)
-              : lctx.build_val_expr(copies[cyc].src, 0u);
-          CStmt* cyc_st = builder.make_assign(cyc_lhs, cyc_rhs, CASSIGN_EQ, copies[cyc].pc, pblk);
-          if (cyc_st) {
-            blk_stmts[pblk][blk_stmt_written[pblk]++] = cyc_st;
-            ++res.phi_copy_count;
-            if (phi_emitted) ++phi_emitted[saved_id];
-          }
-          copies[cyc].done = true;
-          --remaining;
-          // Rewrite remaining copies that read saved_id to read __phi_tmp instead,
-          // then let the topological loop emit them only after their dst is no longer read.
-          for (uint32_t m = 0u; m < copy_cnt; ++m) {
-            if (!copies[m].done && !copies[m].use_tmp && copies[m].src == saved_id) {
-              copies[m].use_tmp = true;
-            }
-          }
-        }
-      }
-    }
-    if (phi_emitted) {
-      for (uint32_t i = 0u; i < inst_count; ++i) {
-        const IrInst& ins = input.insts[i];
-        if (ins.dead == 0u && ins.op == OP_PHI && materialized[i] != 0u && use_counts[i] > 0u &&
-            ins.phi_cnt > 0u && phi_emitted[i] == 0u) {
-          ++res.unassigned_phi_count;
-        }
-      }
-    }
-  }
 
   const bool ret_is_void = !(input.user_ctx && input.user_ctx->has_ret_type()) &&
                            config.ret_type.kind == CTYPE_VOID && config.ret_type.ptr_depth == 0u;
@@ -1662,6 +1540,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   //     another PHI variable of the same batch, all values go through temps.
   // ---------------------------------------------------------------------------
   uint32_t total_blocks = input.block_count;
+  uint32_t effective_entry_block = input.entry_block;
   struct PhiTemp {
     char name[24];
     uint16_t name_len;
@@ -1708,8 +1587,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
              sb.term_op == TERM_COND_BIT || sb.term_op == TERM_SWITCH;
     };
 
-    // Pass A: count split blocks.
+    // Pass A: count split blocks (plus 1 if entry block has synthetic-entry PHI copies).
     uint32_t split_needed = 0u;
+    const bool need_pre_entry =
+        (phi_total > 0u && input.entry_block < bc && blk_has_phi[input.entry_block] &&
+         edge_copy_count(kNoVal, input.entry_block) > 0u);
+    if (need_pre_entry) ++split_needed;
     if (phi_total > 0u) {
       for (uint32_t p = 0u; p < bc; ++p) {
         const StructurerBlock& sb = sblocks[p];
@@ -1735,7 +1618,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
 
     if (phi_total > 0u) {
       StructurerBlock* nb = hex::arena_alloc_zeroed<StructurerBlock>(arena, bc + split_needed);
-      phi_temp_cap = phi_total * 2u;
+      phi_temp_cap = input.phi_arg_count + phi_total * 2u;
       phi_temps = hex::arena_alloc_zeroed<PhiTemp>(arena, phi_temp_cap);
       uint32_t* batch_dst = hex::arena_alloc_zeroed<uint32_t>(arena, phi_total);
       uint32_t* batch_val = hex::arena_alloc_zeroed<uint32_t>(arena, phi_total);
@@ -1804,32 +1687,114 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
             arr[w++] = builder.make_assign(lhs, rhs, CASSIGN_EQ, pc, stmt_blk);
           }
         } else {
-          uint32_t first_tmp = res.phi_temp_count;
+          // Check if every conflicting batch value is a direct variable (no compound inlined expr
+          // reading another batch_dst); if so, sequentialize with topological sort + single __phi_tmp.
+          bool all_plain_vars = true;
           for (uint32_t k = 0u; k < n; ++k) {
-            if (res.phi_temp_count >= phi_temp_cap) {
-              ++res.unassigned_phi_count;
-              continue;
+            const IrInst& vi = input.insts[batch_val[k]];
+            if (materialized[batch_val[k]] == 0u && vi.op != OP_CONST && vi.op != OP_ADDR_GLOBAL &&
+                vi.op != OP_PARAM && vi.op != OP_CALLEE_SAVED && vi.op != OP_PHI) {
+              all_plain_vars = false;
+              break;
             }
-            PhiTemp& t = phi_temps[res.phi_temp_count++];
-            const char* pre = "__phi_tmp";
-            uint32_t len = 0u;
-            while (pre[len] != '\0') { t.name[len] = pre[len]; ++len; }
-            uint32_t num = res.phi_temp_count;
-            char digits[12];
-            uint32_t nd = 0u;
-            do { digits[nd++] = static_cast<char>('0' + (num % 10u)); num /= 10u; } while (num != 0u && nd < 10u);
-            while (nd > 0u && len + 1u < sizeof(t.name)) t.name[len++] = digits[--nd];
-            t.name[len] = '\0';
-            t.name_len = static_cast<uint16_t>(len);
-            t.type = resolve_inst_ctype(builder, input.insts, inst_count, batch_dst[k], input.types, input.call_abi, false);
-            CExpr* tv = builder.make_var(hex::StringView(t.name, t.name_len), t.type, pc, stmt_blk);
-            arr[w++] = builder.make_assign(tv, lctx.build_val_expr(batch_val[k], 0u), CASSIGN_EQ, pc, stmt_blk);
           }
-          for (uint32_t k = 0u; k < n && first_tmp + k < res.phi_temp_count; ++k) {
-            const PhiTemp& t = phi_temps[first_tmp + k];
-            CExpr* lhs = lctx.make_var_for_inst(batch_dst[k], pc, stmt_blk);
-            CExpr* tv = builder.make_var(hex::StringView(t.name, t.name_len), t.type, pc, stmt_blk);
-            arr[w++] = builder.make_assign(lhs, tv, CASSIGN_EQ, pc, stmt_blk);
+          if (all_plain_vars) {
+            bool* done = hex::arena_alloc_zeroed<bool>(arena, n);
+            bool* use_tmp = hex::arena_alloc_zeroed<bool>(arena, n);
+            if (!done || !use_tmp) return nullptr;
+            auto ensure_shared_phi_tmp = [&](uint32_t dst_id) -> CType {
+              for (uint32_t ti = 0u; ti < res.phi_temp_count; ++ti) {
+                if (phi_temps[ti].name_len == 9u) {
+                  static constexpr char kPhiTmp[9] = {'_','_','p','h','i','_','t','m','p'};
+                  bool eq = true;
+                  for (uint32_t ci = 0u; ci < 9u; ++ci) {
+                    if (phi_temps[ti].name[ci] != kPhiTmp[ci]) { eq = false; break; }
+                  }
+                  if (eq) return phi_temps[ti].type;
+                }
+              }
+              CType ty = resolve_inst_ctype(builder, input.insts, inst_count, dst_id, input.types, input.call_abi, false);
+              if (res.phi_temp_count < phi_temp_cap) {
+                PhiTemp& t = phi_temps[res.phi_temp_count++];
+                __builtin_memcpy(t.name, "__phi_tmp", 10u);
+                t.name_len = 9u;
+                t.type = ty;
+              }
+              return ty;
+            };
+            uint32_t remaining = n;
+            while (remaining > 0u) {
+              bool progressed = false;
+              for (uint32_t j = 0u; j < n; ++j) {
+                if (done[j]) continue;
+                bool dst_read = false;
+                for (uint32_t m = 0u; m < n; ++m) {
+                  if (!done[m] && !use_tmp[m] && m != j && batch_val[m] == batch_dst[j]) {
+                    dst_read = true;
+                    break;
+                  }
+                }
+                if (!dst_read) {
+                  CExpr* lhs = lctx.make_var_for_inst(batch_dst[j], pc, stmt_blk);
+                  CExpr* rhs = use_tmp[j]
+                      ? builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), pc, stmt_blk)
+                      : lctx.build_val_expr(batch_val[j], 0u);
+                  arr[w++] = builder.make_assign(lhs, rhs, CASSIGN_EQ, pc, stmt_blk);
+                  done[j] = true;
+                  --remaining;
+                  progressed = true;
+                }
+              }
+              if (!progressed) {
+                uint32_t cyc = 0u;
+                while (cyc < n && done[cyc]) ++cyc;
+                if (cyc >= n) break;
+                const uint32_t saved_id = batch_dst[cyc];
+                const CType ty = ensure_shared_phi_tmp(saved_id);
+                CExpr* tv = builder.make_var(hex::StringView("__phi_tmp", 9u), ty, pc, stmt_blk);
+                arr[w++] = builder.make_assign(tv, lctx.make_var_for_inst(saved_id, pc, stmt_blk), CASSIGN_EQ, pc, stmt_blk);
+                CExpr* cyc_lhs = lctx.make_var_for_inst(saved_id, pc, stmt_blk);
+                CExpr* cyc_rhs = use_tmp[cyc]
+                    ? builder.make_var(hex::StringView("__phi_tmp", 9u), ty, pc, stmt_blk)
+                    : lctx.build_val_expr(batch_val[cyc], 0u);
+                arr[w++] = builder.make_assign(cyc_lhs, cyc_rhs, CASSIGN_EQ, pc, stmt_blk);
+                done[cyc] = true;
+                --remaining;
+                for (uint32_t m = 0u; m < n; ++m) {
+                  if (!done[m] && !use_tmp[m] && batch_val[m] == saved_id) {
+                    use_tmp[m] = true;
+                  }
+                }
+              }
+            }
+          } else {
+            uint32_t first_tmp = res.phi_temp_count;
+            for (uint32_t k = 0u; k < n; ++k) {
+              if (res.phi_temp_count >= phi_temp_cap) {
+                ++res.unassigned_phi_count;
+                continue;
+              }
+              PhiTemp& t = phi_temps[res.phi_temp_count++];
+              const char* pre = "__phi_tmp";
+              uint32_t len = 0u;
+              while (pre[len] != '\0') { t.name[len] = pre[len]; ++len; }
+              uint32_t num = res.phi_temp_count;
+              char digits[12];
+              uint32_t nd = 0u;
+              do { digits[nd++] = static_cast<char>('0' + (num % 10u)); num /= 10u; } while (num != 0u && nd < 10u);
+              while (nd > 0u && len + 1u < sizeof(t.name)) t.name[len++] = digits[--nd];
+              t.name[len] = '\0';
+              t.name_len = static_cast<uint16_t>(len);
+              t.type = resolve_inst_ctype(builder, input.insts, inst_count, batch_dst[k], input.types, input.call_abi, false);
+              CExpr* tv = builder.make_var(hex::StringView(t.name, t.name_len), t.type, pc, stmt_blk);
+              arr[w++] = builder.make_assign(tv, lctx.build_val_expr(batch_val[k], 0u), CASSIGN_EQ, pc, stmt_blk);
+            }
+            for (uint32_t k = 0u; k < n && first_tmp + k < res.phi_temp_count; ++k) {
+              const PhiTemp& t = phi_temps[first_tmp + k];
+              CExpr* lhs = lctx.make_var_for_inst(batch_dst[k], pc, stmt_blk);
+              CExpr* tv = builder.make_var(hex::StringView(t.name, t.name_len), t.type, pc, stmt_blk);
+              arr[w++] = builder.make_assign(lhs, tv, CASSIGN_EQ, pc, stmt_blk);
+            }
           }
         }
         res.phi_copy_count += n;
@@ -1858,6 +1823,26 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
       };
 
       bool oom = false;
+      if (need_pre_entry) {
+        const uint32_t e = total_blocks++;
+        StructurerBlock& eb = sblocks[e];
+        eb = StructurerBlock{};
+        eb.id = e;
+        const uint64_t pc = sblocks[input.entry_block].addr;
+        eb.addr = pc;
+        eb.term_addr = pc;
+        eb.term_op = TERM_BR;
+        eb.succ_true = static_cast<int32_t>(input.entry_block);
+        uint32_t cnt = 0u;
+        CStmt** arr = build_edge_copies(kNoVal, input.entry_block, e, pc, nullptr, 0u, &cnt);
+        if (!arr) {
+          oom = true;
+        } else {
+          eb.stmts = arr;
+          eb.stmt_count = cnt;
+          effective_entry_block = e;
+        }
+      }
       for (uint32_t p = 0u; p < bc && !oom; ++p) {
         StructurerBlock& sb = sblocks[p];
         if (sb.term_op == TERM_BR) {
@@ -1953,7 +1938,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
   StructurerCfg scfg{};
   scfg.blocks = sblocks;
   scfg.block_count = total_blocks;
-  scfg.entry_block = input.entry_block;
+  scfg.entry_block = effective_entry_block;
 
   res.structurer = structure_cfg(builder, scfg, config.structurer);
   if (builder.oom() || !res.structurer.ok) {

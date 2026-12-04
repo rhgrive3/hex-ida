@@ -21,6 +21,7 @@ export const HEX_IDA_SUBST_SKIP_MEMBER = 1 << 0;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+const NON_ASCII_WS_RE = /[\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]/;
 
 function getWasmExports(opts = null, exportName = 'hex_ida_classify_expr') {
   const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
@@ -73,6 +74,10 @@ export function matchMagicDivisionWasm(expanded, opts = null) {
   }
   try {
     const bytes = textEncoder.encode(s);
+    if (bytes.length > 1024) {
+      recordFallback('ida_passes:len_limit');
+      return undefined;
+    }
     const outCap = Math.max(bytes.length + 64, 128);
     ex.hex_engine_scratch_reset();
     const inPtr = ex.hex_engine_scratch_alloc(Math.max(bytes.length, 1)) >>> 0;
@@ -471,6 +476,10 @@ export function maskWasm(text, opts = null) {
   const ex = getWasmExports(opts, 'hex_ida_mask');
   if (!ex) return null;
   const s = String(text ?? '');
+  if (NON_ASCII_WS_RE.test(s)) {
+    recordFallback('ida_passes:non_ascii_ws');
+    return null;
+  }
   if (!s.includes('"') && !s.includes("'") && !s.includes('//') && !s.includes('/*')) {
     recordWasmCall('ida_passes');
     return { code: s.trim(), lits: [], cmt: '' };
@@ -657,6 +666,10 @@ export function simplifyStatementWasm(code, ctx, opts = null) {
     if (ctx && ctx.types && typeof ctx.types.entries === 'function') {
       for (const [k, v] of ctx.types.entries()) {
         const kb = textEncoder.encode(String(k));
+        if (kb.length > 0xFFFF) {
+          recordFallback('ida_passes:var_name_too_long');
+          return null;
+        }
         const ii = packIntInfoFast(v);
         const isFloat = v === 'float' || v === 'double';
         entries.push({ kb, ii, isFloat });

@@ -35,7 +35,8 @@ export function formatVaHex(va) {
   if (typeof va === 'number' && Number.isSafeInteger(va) && va >= 0) {
     return `0x${va.toString(16)}`;
   }
-  const s = String(va ?? '').trim();
+  if (typeof va !== 'string') return '0x0';
+  const s = va.trim();
   if (/^0x[0-9a-f]+$/i.test(s)) return s.toLowerCase();
   if (/^\d+$/.test(s)) return `0x${BigInt(s).toString(16)}`;
   return '0x0';
@@ -306,7 +307,6 @@ export function renderSlicePanel(controller, options = {}) {
   };
   const closeDrawer = () => {
     controller.close();
-    destroy();
     if (typeof options.onClose === 'function') options.onClose();
     restoreFocusIfMissing();
   };

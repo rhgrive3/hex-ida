@@ -334,6 +334,7 @@ struct SsaSolverCtx {
     const IrInst& d = fn->insts[addr];
     if (d.op != OP_ADD && d.op != OP_SUB) return;
     if (valid_val(d.src0) && is_const(d.src1) && !is_const(d.src0)) {
+      if (d.op == OP_SUB && const_val[d.src1] == INT64_MIN) return;
       *out_base = d.src0;
       *out_off = (d.op == OP_ADD) ? const_val[d.src1] : -const_val[d.src1];
     } else if (d.op == OP_ADD && valid_val(d.src1) && is_const(d.src0) && !is_const(d.src1)) {
@@ -389,8 +390,12 @@ struct SsaSolverCtx {
     uint32_t base_v = kNoVal;
     int64_t delta = 0;
     if (a0_ptr && is_const(a1)) {
-      base_v = a0;
-      delta = is_add ? const_val[a1] : -const_val[a1];
+      if (!is_add && const_val[a1] == INT64_MIN) {
+        // Avoid signed overflow UB on -INT64_MIN.
+      } else {
+        base_v = a0;
+        delta = is_add ? const_val[a1] : -const_val[a1];
+      }
     } else if (a1_ptr && is_const(a0)) {
       base_v = a1;
       delta = const_val[a0];

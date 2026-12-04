@@ -2,6 +2,14 @@ import { sameCanonicalIdentityValue } from '../../core/identity/index.js';
 import { FLAT_MEMORY_SPACE, provenAddressSpaceToken } from './address-space.js';
 import { isPreciseMemoryRegion } from './regions-v2.js';
 
+const UINT64_SPACE = 1n << 64n;
+
+function exactWidthBits(region) {
+  const bits = region?.widthBits;
+  if (typeof bits !== 'number' || !Number.isSafeInteger(bits) || bits <= 0) return null;
+  return bits;
+}
+
 function widthBytes(region) {
   // Width authority must match the canonical MemoryRegionRef contract: only a
   // primitive positive safe-integer bit width may prove interval separation or
@@ -9,8 +17,8 @@ function widthBytes(region) {
   // === 1), so a structured/malformed width would launder a strong alias
   // relation out of a lookalike region (#5223). Malformed widths fail closed
   // to the weak relation instead.
-  const bits = region?.widthBits;
-  if (typeof bits !== 'number' || !Number.isSafeInteger(bits) || bits <= 0) return null;
+  const bits = exactWidthBits(region);
+  if (bits == null) return null;
   return BigInt(Math.ceil(bits / 8));
 }
 
@@ -31,9 +39,12 @@ function toBigInt(value) {
   return null;
 }
 
-function intervalRelation(startA, sizeA, startB, sizeB) {
+function intervalRelation(startA, sizeA, startB, sizeB, bitsA = null, bitsB = null) {
   if (startA == null || startB == null || sizeA == null || sizeB == null) return 'unknown';
-  if (startA === startB && sizeA === sizeB) return 'must';
+  if (startA === startB && sizeA === sizeB) {
+    if (bitsA != null && bitsB != null && bitsA !== bitsB) return 'may';
+    return 'must';
+  }
   if (startA + sizeA <= startB || startB + sizeB <= startA) return 'no';
   return 'may';
 }
@@ -96,10 +107,18 @@ export function aliasMemoryRegions(a, b) {
   if (a.kind === b.kind) {
     if (!sameScope(a, b)) return 'unknown';
     if (a.kind === 'stack-fixed') {
-      return intervalRelation(toBigInt(a.offset), widthBytes(a), toBigInt(b.offset), widthBytes(b));
+      return intervalRelation(toBigInt(a.offset), widthBytes(a), toBigInt(b.offset), widthBytes(b), exactWidthBits(a), exactWidthBits(b));
     }
     if (a.kind === 'global-absolute') {
-      return intervalRelation(toBigInt(a.address), widthBytes(a), toBigInt(b.address), widthBytes(b));
+      const startA = toBigInt(a.address);
+      const startB = toBigInt(b.address);
+      const sizeA = widthBytes(a);
+      const sizeB = widthBytes(b);
+      if (startA == null || startB == null || sizeA == null || sizeB == null) return 'unknown';
+      if (startA < 0n || startB < 0n || startA + sizeA > UINT64_SPACE || startB + sizeB > UINT64_SPACE) {
+        return 'may';
+      }
+      return intervalRelation(startA, sizeA, startB, sizeB, exactWidthBits(a), exactWidthBits(b));
     }
     if (a.kind === 'rooted-offset') {
       if (!a.rootEntityId || !b.rootEntityId) return 'unknown';
@@ -115,7 +134,7 @@ export function aliasMemoryRegions(a, b) {
       const spaceB = b.addressSpace == null ? FLAT_MEMORY_SPACE : addressSpaceString(b.addressSpace);
       if (!spaceA || !spaceB) return 'may';
       if (spaceA !== spaceB) return 'no';
-      return intervalRelation(toBigInt(a.offset), widthBytes(a), toBigInt(b.offset), widthBytes(b));
+      return intervalRelation(toBigInt(a.offset), widthBytes(a), toBigInt(b.offset), widthBytes(b), exactWidthBits(a), exactWidthBits(b));
     }
     if (a.kind === 'tls' || a.kind === 'io' || a.kind === 'physical-space') {
       const spaceA = physicalAddressSpace(a);
@@ -124,7 +143,7 @@ export function aliasMemoryRegions(a, b) {
       if (spaceA !== spaceB) return 'no';
       if (a.rootIdentity == null || b.rootIdentity == null) return 'unknown';
       if (!sameCanonicalIdentityValue(a.rootIdentity, b.rootIdentity)) return 'unknown';
-      const wa = widthBytes(a), wb = widthBytes(b);
+      const wa = exactWidthBits(a), wb = exactWidthBits(b);
       return wa != null && wb != null && wa === wb ? 'must' : 'may';
     }
     return 'unknown';

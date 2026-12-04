@@ -7,7 +7,17 @@
  * INV-005 compliant: ZERO imports from `js/targets/architecture/` (zero external imports).
  */
 
-const BRACELESS_HEAD_RE = /^(?:\}\s*)?(?:else\s+if|if|while|for)\s*\(.*\)$|^(?:\}\s*)?else$/;
+const BRACELESS_HEAD_RE = /^(?:\}\s*)?(?:else\s+if|if|while|for)\s*\(.*\)$|^(?:\}\s*)?(?:else|do)$/;
+function precededByBracelessHead(list, idx) {
+  for (let p = idx - 1; p >= 0; p--) {
+    const prev = list[p];
+    if (!prev || prev.removed || prev.blank) continue;
+    const t = (prev.code || '').trim();
+    if (!t || t.startsWith('//') || /^\/\*[\s\S]*\*\/$/.test(t)) continue;
+    return BRACELESS_HEAD_RE.test(t);
+  }
+  return false;
+}
 const LABEL_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*)\s*:$/;
 const CONTROL_KW_RE = /^(?:goto|break|continue|case|default)\b/;
 const RETURN_KW_RE = /^return\b/;
@@ -281,9 +291,9 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
     const r = ss[i];
     if (!r || r.removed) continue;
     if (!isSimpleStmtRec(r, declRecs) || CTRL_KW_RE.test(r.code)) continue;
-    if (i > 0 && ss[i - 1] && BRACELESS_HEAD_RE.test(ss[i - 1].code)) continue;
+    if (precededByBracelessHead(ss, i)) continue;
     const bi = bodyIdxMap.get(r);
-    if (bi !== undefined && bi > 0 && body[bi - 1] && BRACELESS_HEAD_RE.test(body[bi - 1].code)) continue;
+    if (bi !== undefined && precededByBracelessHead(body, bi)) continue;
     const a = parseSimpleAssign(r.code);
     if (!a) continue;
     if (!isLocal(a.lhs) || addrTakenSet.has(a.lhs)) continue;
@@ -315,7 +325,9 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
       if (!a) break;
 
       // Mandatory safety guards
-      if (i > 0 && ss[i - 1] && BRACELESS_HEAD_RE.test(ss[i - 1].code)) continue;
+      if (precededByBracelessHead(ss, i)) continue;
+      const rbi = bodyIdxMap.get(r);
+      if (rbi !== undefined && precededByBracelessHead(body, rbi)) continue;
       if (!isLocal(a.lhs) || addrTakenSet.has(a.lhs)) continue;
       if (!isPureExpr(a.rhs) || hasAtomicBuiltinCall(a.rhs)) continue;
 

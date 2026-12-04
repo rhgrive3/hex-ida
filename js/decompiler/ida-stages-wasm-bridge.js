@@ -1,7 +1,7 @@
 // Phase 8: WASM bridge for `ida-webs.js`, `ida-frame.js`, `ida-pointers.js`, `ida-names.js`.
 // INV-005 compliant: ZERO imports from `js/targets/architecture/`.
 
-import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
+import { getHexEngineExports, invalidateHexEngineInstanceOnTrap, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
 
 export const HEX_PTR_SPAN_DEREF  = 1 << 0;
@@ -61,6 +61,13 @@ export function websRunRdWasm({
     for (let i = 0; i < rpoLen; i++) rpoArr[i] = rpoNoEntry[i].id;
 
     const D = defVar.length;
+    for (let i = 0; i < N; i++) {
+      const d = nodeDefId[i];
+      if (d >= 0 && (d >= D || (d >>> 5) >= W)) {
+        recordFallback('ida_webs:invalid_def_id');
+        return null;
+      }
+    }
     ex.hex_engine_scratch_reset();
     const rpoPtr = ex.hex_engine_scratch_alloc(Math.max(rpoLen * 4, 4)) >>> 0;
     const predOffPtr = ex.hex_engine_scratch_alloc((N + 1) * 4) >>> 0;
@@ -120,7 +127,10 @@ export function websRunRdWasm({
     IN.set(new Uint32Array(outBuf, inPtr, N * W));
     OUT.set(new Uint32Array(outBuf, outPtr, N * W));
     return rc; // 0 converged, 1 not converged -> bail()
-  } catch {
+  } catch (err) {
+    if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
+      invalidateHexEngineInstanceOnTrap();
+    }
     recordFallback('ida_webs:wasm_exception');
     return null;
   } finally {
@@ -342,6 +352,10 @@ export function ptrScanSpansWasm(code, elemTypeFn, opts = null) {
       const opStart = dv.getUint32(base + 8, true);
       const typeOff = dv.getUint32(base + 12, true);
       const typeLen = dv.getUint16(base + 16, true);
+      if (opStart < typeOff || (opStart - typeOff) > 0xFFFF) {
+        recordFallback('ida_pointers:type_len_overflow');
+        return null;
+      }
       const flags = dv.getUint8(base + 19);
       const rawType = s.slice(typeOff, typeOff + typeLen).replace(/\s+/g, ' ').trim();
       spans[i] = {

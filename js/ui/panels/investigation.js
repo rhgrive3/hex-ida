@@ -50,7 +50,10 @@ function clipDetail(value, max = 36) {
 }
 function safeAddrHex(value) {
   if (value == null) return '';
-  try { return addrHex(BigInt(value)); } catch { return String(value); }
+  if (typeof value === 'boolean') return String(value);
+  if (typeof value === 'string' && !value.trim()) return '';
+  if (typeof value === 'number' && !Number.isInteger(value)) return String(value);
+  try { return addrHex(typeof value === 'bigint' ? value : BigInt(value)); } catch { return String(value); }
 }
 function reasonLabel(code) {
   const entry = Object.hasOwn(REASON_LABELS, code) ? REASON_LABELS[code] : null;
@@ -310,7 +313,7 @@ export function progressView(body, onCancel = null, { note = '' } = {}) {
         deep:pick('有力な関数を詳しく読んでいます…', 'Reading strong candidates…'),
         done:pick('結果をまとめています…', 'Summarising results…'),
       };
-      const nextLabel = names[phase] || pick('解析しています…', 'Analysing…');
+      const nextLabel = (Object.hasOwn(names, phase) ? names[phase] : null) || pick('解析しています…', 'Analysing…');
       const index = analysisStepIndex(phase);
       if (index >= 0 && index >= bestIndex) {
         bestIndex = index;
@@ -394,7 +397,12 @@ function openAddress(app, sheet, address) {
    step is every instruction that reads or writes the field. */
 function fieldOf(top) {
   const field = top?.field;
-  return field && top?.className && Number.isFinite(Number(field.offset)) ? { className:String(top.className), field } : null;
+  const off = field?.offset;
+  const validOffset = off != null
+    && typeof off !== 'boolean'
+    && !(typeof off === 'string' && !off.trim())
+    && Number.isFinite(Number(off));
+  return field && top?.className && validOffset ? { className:String(top.className), field } : null;
 }
 function fieldLabel(target) {
   return `${target.className}.${String(target.field.name || '').replace(/^_/, '') || '?'}`;

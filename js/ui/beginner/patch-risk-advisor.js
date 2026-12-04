@@ -102,7 +102,10 @@ function nonEmptyString(value) {
 function parseFirstMnemonicToken(raw) {
   const trimmed = nonEmptyString(raw);
   if (!trimmed) return null;
-  const tokens = trimmed.split(/[\s,]+/);
+  // Strip leading address or label prefixes even without trailing whitespace (e.g. "0x1000:paciasp")
+  const stripped = trimmed.replace(/^(?:(?:0x[0-9a-f]+|[0-9a-f]+|[A-Za-z_][A-Za-z0-9_]*):\s*)+/i, '');
+  if (!stripped) return null;
+  const tokens = stripped.split(/[\s,]+/);
   for (const token of tokens) {
     if (!token) continue;
     // Skip leading address or label prefixes like "0x1000:" or "loc_1000:"

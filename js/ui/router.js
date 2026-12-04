@@ -49,7 +49,13 @@ export function matchRoute(routes, rawPath) {
     if (!hit) continue;
     const params = {};
     let valid = true;
-    matcher.names.forEach((name, index) => { const value = decodeSegment(hit[index + 1]); if (value == null) valid = false; else params[name] = value; });
+    matcher.names.forEach((name, index) => {
+      const raw = hit[index + 1];
+      if (raw === undefined) { params[name] = undefined; return; }
+      const value = decodeSegment(raw);
+      if (value == null) valid = false;
+      else params[name] = value;
+    });
     if (!valid) continue;
     return { route, params, path };
   }
@@ -113,6 +119,8 @@ export class ProductRouter {
     this.routeController = null;
     this._stack = new Map();
     this._pendingPath = null;
+    this._lastPopPath = null;
+    this._lastPopKey = null;
     const syncExternalHash = (path) => {
       if (!this.current || this.current.fullPath === path) return;
       this.depth += 1;
@@ -134,10 +142,19 @@ export class ProductRouter {
       } else {
         syncExternalHash(path);
       }
+      this._lastPopPath = path;
+      this._lastPopKey = history.state?.key ?? null;
       this._render(path, { historyNavigation: true });
     };
     this.onHash = () => {
       const path = this.locationPath();
+      if (this._lastPopPath === path && ownedState(history.state) && (this._lastPopKey == null || history.state.key === this._lastPopKey)) {
+        this._lastPopPath = null;
+        this._lastPopKey = null;
+        return;
+      }
+      this._lastPopPath = null;
+      this._lastPopKey = null;
       if (this.current?.fullPath === path) return;
       if (!ownedState(history.state)) syncExternalHash(path);
       this._render(path, { historyNavigation: true, hashNavigation: true });
@@ -184,18 +201,22 @@ export class ProductRouter {
   }
 
   historyEntries() {
-    const back = [];
-    for (let d = this.depth - 1; d >= 0; d--) {
-      const entry = this._stack.get(d);
-      if (!entry) continue;
-      back.push({ delta: d - this.depth, path: entry.path, label: entry.label || entry.path });
+    const backDepths = [];
+    const forwardDepths = [];
+    for (const d of this._stack.keys()) {
+      if (d < this.depth && d >= 0) backDepths.push(d);
+      else if (d > this.depth && d <= this.maxDepth) forwardDepths.push(d);
     }
-    const forward = [];
-    for (let d = this.depth + 1; d <= this.maxDepth; d++) {
+    backDepths.sort((a, b) => b - a);
+    forwardDepths.sort((a, b) => a - b);
+    const back = backDepths.map((d) => {
       const entry = this._stack.get(d);
-      if (!entry) continue;
-      forward.push({ delta: d - this.depth, path: entry.path, label: entry.label || entry.path });
-    }
+      return { delta: d - this.depth, path: entry.path, label: entry.label || entry.path };
+    });
+    const forward = forwardDepths.map((d) => {
+      const entry = this._stack.get(d);
+      return { delta: d - this.depth, path: entry.path, label: entry.label || entry.path };
+    });
     return { back, forward };
   }
 
@@ -230,6 +251,9 @@ export class ProductRouter {
   }
 
   navigate(rawPath, { replace = false, forcePush = false } = {}) {
+    if (!this.started) return false;
+    this._lastPopPath = null;
+    this._lastPopKey = null;
     const requestedPath = normalize(rawPath);
     const path = matchRoute(this.routes, requestedPath) ? requestedPath : this.defaultPath;
     if (!forcePush && this.current && this.current.fullPath === path) return false;

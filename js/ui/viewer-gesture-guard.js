@@ -32,12 +32,27 @@ export function installViewerDragReturnGuard(viewer, { moveTolerance = DEFAULT_M
     if (!gesture || event?.pointerId == null || event.pointerId === gesture.pointerId) gesture = null;
   };
 
+  const outsideTarget = typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+    ? window
+    : (typeof document !== 'undefined' && typeof document.addEventListener === 'function' ? document : null);
+  const outsideEnd = (event) => {
+    if (!gesture || (event?.pointerId != null && event.pointerId !== gesture.pointerId)) return;
+    const moved = gesture.moved;
+    gesture = null;
+    viewer._resetPointerGesture?.({ suppressClick: moved });
+  };
+
   const ac = typeof AbortController === 'function' ? new AbortController() : null;
   const opts = ac ? { capture: true, passive: true, signal: ac.signal } : { capture: true, passive: true };
+  const outsideOpts = ac ? { passive: true, signal: ac.signal } : { passive: true };
   viewport.addEventListener('pointerdown', pointerdown, opts);
   viewport.addEventListener('pointermove', pointermove, opts);
   viewport.addEventListener('pointerup', pointerup, opts);
   viewport.addEventListener('pointercancel', pointercancel, opts);
+  if (outsideTarget) {
+    outsideTarget.addEventListener('pointerup', outsideEnd, outsideOpts);
+    outsideTarget.addEventListener('pointercancel', outsideEnd, outsideOpts);
+  }
   let disposed = false;
   const cleanup = () => {
     if (disposed) return;
@@ -48,6 +63,8 @@ export function installViewerDragReturnGuard(viewer, { moveTolerance = DEFAULT_M
     viewport.removeEventListener?.('pointermove', pointermove, true);
     viewport.removeEventListener?.('pointerup', pointerup, true);
     viewport.removeEventListener?.('pointercancel', pointercancel, true);
+    outsideTarget?.removeEventListener?.('pointerup', outsideEnd);
+    outsideTarget?.removeEventListener?.('pointercancel', outsideEnd);
     delete viewer.__dragReturnGuardInstalled;
     delete viewer.__disposeDragReturnGuard;
   };

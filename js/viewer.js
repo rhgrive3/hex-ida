@@ -26,7 +26,12 @@ const HEX_TARGET_RE = /^#?0x[0-9a-f]+$/i;
 const MAX_SAFE_ROW = BigInt(Number.MAX_SAFE_INTEGER);
 
 function rowIdentity(rowBig) { return rowBig <= MAX_SAFE_ROW ? Number(rowBig) : rowBig; }
-function toRowBig(row) { return typeof row === 'bigint' ? row : BigInt(row); }
+function toRowBig(row) {
+  if (typeof row === 'bigint') return row;
+  const n = Number(row);
+  if (!Number.isFinite(n)) return n === Infinity ? MAX_SAFE_ROW : 0n;
+  return BigInt(Math.trunc(n));
+}
 function sameRow(a, b) { if (a == null || b == null) return false; if (typeof a === 'bigint' || typeof b === 'bigint') return toRowBig(a) === toRowBig(b); return a === b; }
 function bigMin(a, b) { return a < b ? a : b; }
 function bigMax(a, b) { return a > b ? a : b; }
@@ -149,6 +154,7 @@ export class CodeViewer {
     return this.fixedInstructionSize() == null && decode !== 'unsupported' && this.architectureId() !== 'unknown';
   }
 
+  _fixedWidth() { return this.mode === 'hex' ? HEX_ROW_BYTES : (this.fixedInstructionSize() || HEX_ROW_BYTES); }
   _bigRows() { return this.totalRowsBig > MAX_SAFE_ROW; }
 
   _setTotalRows(totalBig) {
@@ -225,11 +231,15 @@ export class CodeViewer {
   }
 
   rowAddress(row) {
-    if (!this.region) return null;
-    if (this.isVariableAsm()) return this.variableRows[row]?.address ?? (row === 0 ? this.variableError?.address ?? null : null);
+    if (!this.region || row == null) return null;
+    if (this.isVariableAsm()) {
+      const idx = typeof row === 'bigint' ? Number(row) : (Number.isFinite(row) ? Math.trunc(row) : -1);
+      return this.variableRows[idx]?.address ?? (idx === 0 ? this.variableError?.address ?? null : null);
+    }
+    if (typeof row !== 'bigint' && !Number.isFinite(row)) return null;
     const width = this.mode === 'hex' ? HEX_ROW_BYTES : this.fixedInstructionSize();
     if (!width) return null;
-    return this.region.vmAddr + BigInt(row) * BigInt(width);
+    return this.region.vmAddr + toRowBig(row) * BigInt(width);
   }
 
   setRegion(region) {
@@ -532,8 +542,20 @@ export class CodeViewer {
 
   clampRow(row) {
     if (!this.totalRows) return 0;
-    if (this._bigRows()) return rowIdentity(bigMax(0n, bigMin(this.totalRowsBig - 1n, toRowBig(row))));
-    return Math.max(0, Math.min(this.totalRows - 1, row));
+    if (this._bigRows()) {
+      if (typeof row !== 'bigint') {
+        const n = Number(row);
+        if (n === Infinity) return rowIdentity(this.totalRowsBig - 1n);
+        if (!Number.isFinite(n)) return 0;
+        return rowIdentity(bigMax(0n, bigMin(this.totalRowsBig - 1n, BigInt(Math.trunc(n)))));
+      }
+      return rowIdentity(bigMax(0n, bigMin(this.totalRowsBig - 1n, row)));
+    }
+    if (typeof row === 'bigint') return Number(bigMax(0n, bigMin(BigInt(this.totalRows - 1), row)));
+    const n = Number(row);
+    if (Number.isNaN(n) || n === -Infinity) return 0;
+    if (n === Infinity) return this.totalRows - 1;
+    return Math.max(0, Math.min(this.totalRows - 1, Math.trunc(n)));
   }
 
   goToRow(row, where = 'third') {
@@ -556,7 +578,7 @@ export class CodeViewer {
   }
 
   _goToRowPaged(row, where) {
-    const target = bigMax(0n, bigMin(this.totalRowsBig - 1n, toRowBig(row)));
+    const target = toRowBig(this.clampRow(row));
     const vpH = this.vp.clientHeight;
     let lead = 0;
     if (where === 'center') lead = Math.max(0, Math.floor((vpH - this.rowH) / 2));
@@ -768,7 +790,13 @@ export class CodeViewer {
     this.goToRow(this._rowPlus(this.topRow(), n), 'top');
   }
   scrollByPages(n) { this.scrollByRows(n * Math.max(1, this.visibleRows() - 2)); }
-  _rowPlus(row, n) { return typeof row === 'bigint' ? row + BigInt(n) : row + n; }
+  _rowPlus(row, n) {
+    if (typeof row === 'bigint' || this._bigRows()) {
+      const delta = Number(n);
+      return toRowBig(row) + BigInt(Number.isFinite(delta) ? Math.trunc(delta) : 0);
+    }
+    return row + n;
+  }
   _chunkOf(row) { return typeof row === 'bigint' ? Number(row / BigInt(CHUNK_ROWS)) : Math.floor(row / CHUNK_ROWS); }
   revealRow(row) {
     if (!this.totalRows) return;
@@ -840,7 +868,8 @@ export class CodeViewer {
     const { chunk, idx } = this._rowChunk(row);
     const entry=this.backend.peek(this.region.id,chunk,false);
     const out={ row, address:this.rowAddress(row), bytes:null, mnemonic:null, operands:null };
-    if (entry?.bytes) { const off=idx*4, n=Math.min(4,entry.bytes.length-off); if(n>0) out.bytes=bytesHex(entry.bytes,off,n,true); }
+    const width = this._fixedWidth();
+    if (entry?.bytes) { const off=idx*width, n=Math.min(width,entry.bytes.length-off); if(n>0) out.bytes=bytesHex(entry.bytes,off,n,true); }
     const asm=this.backend.peek(this.region.id,chunk,true);
     if (asm?.mn) { out.mnemonic=asm.mn[idx]||''; out.operands=asm.ops[idx]||''; }
     const patch = out.address != null && this.patchFor ? this.patchFor(out.address) : null;
@@ -975,7 +1004,8 @@ export class CodeViewer {
   }
 
   _paintFixedRow(el,row,entry,asmEntry,top) {
-    const { idx } = this._rowChunk(row),off=idx*4,avail=entry?.bytes?Math.min(4,entry.bytes.length-off):0;
+    const width = this._fixedWidth();
+    const { idx } = this._rowChunk(row),off=idx*width,avail=entry?.bytes?Math.min(width,entry.bytes.length-off):0;
     const bytes=avail>0?entry.bytes.subarray(off,off+avail):null;
     let mn='',ops='';if(this.mode==='asm'){if(asmEntry?.mn){mn=asmEntry.mn[idx]||'';ops=asmEntry.ops[idx]||'';}else if(entry?.error)mn='???';else mn='…';}
     this._paintBase(el,row,top,this.rowAddress(row),bytes,mn,ops,{idx,asmEntry});
@@ -1074,7 +1104,7 @@ export class CodeViewer {
     const thumbH=this._thumbHeight(trackH,visible);let frac=0;
     if(this.isVariableAsm()){const address=this.rowAddress(top)??this.region.vmAddr;frac=this.region.size>0n?Number(((address-this.region.vmAddr)*1_000_000n)/this.region.size)/1_000_000:0;}
     else if(this.totalRows){if(this._bigRows()){const address=this.rowAddress(top);frac=address!=null&&this.region.size>0n?Number(((address-this.region.vmAddr)*1_000_000n)/this.region.size)/1_000_000:0;}else{const span=Math.max(1,this.totalRows-visible);frac=Math.max(0,Math.min(1,top/span));}}
-    const y=Math.round(Math.max(0,Math.min(1,frac))*(trackH-thumbH)),style=this.thumb.style,h=thumbH+'px',t=y+'px';if(style.height!==h)style.height=h;if(style.top!==t)style.top=t;
+    const y=Math.round(Math.max(0,Math.min(1,frac))*Math.max(0,trackH-thumbH)),style=this.thumb.style,h=thumbH+'px',t=y+'px';if(style.height!==h)style.height=h;if(style.top!==t)style.top=t;
   }
 
   _bindPointer() {
@@ -1243,6 +1273,21 @@ export class CodeViewer {
       suppressTargetJumpUntil = Date.now() + 450;
       reset();
     }, plainOpts);
+    this.vp.addEventListener('pointerleave', (e) => {
+      if (!gesture || (e?.pointerId != null && e.pointerId !== gesture.pointerId)) return;
+      clearTimer();
+    }, passiveOpts);
+    const outsideTarget = typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+      ? window
+      : (typeof document !== 'undefined' && typeof document.addEventListener === 'function' ? document : null);
+    if (outsideTarget) {
+      const onOutsideEnd = (e) => {
+        if (!gesture || (e?.pointerId != null && e.pointerId !== gesture.pointerId)) return;
+        reset({ suppressClick: gesture.moved || gesture.longFired });
+      };
+      outsideTarget.addEventListener('pointerup', onOutsideEnd, passiveOpts);
+      outsideTarget.addEventListener('pointercancel', onOutsideEnd, passiveOpts);
+    }
     // ダブルクリックで、その行をその場で書き換える（行内エディタ）
     this.vp.addEventListener('dblclick', (e) => {
       if (typeof this.onEditRow !== 'function' || this.mode !== 'asm') return;

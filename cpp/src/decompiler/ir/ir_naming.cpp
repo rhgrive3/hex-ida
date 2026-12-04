@@ -215,6 +215,40 @@ static uint32_t param_sort_key(const IrInst& ins) {
 
 // Resolve a candidate identifier against reserved keywords and existing scope names,
 // appending `_1`, `_2`, ... deterministically on any conflict.
+static bool is_objc_msgsend_stub_sym(const char* s, uint32_t len) {
+  if (!s || len == 0u) return false;
+  uint32_t off = (s[0] == '_') ? 1u : 0u;
+  static constexpr char kPfx[] = "objc_msgSend$";
+  constexpr uint32_t kPfxLen = 13u;
+  if (len <= off + kPfxLen) return false;
+  for (uint32_t i = 0u; i < kPfxLen; ++i) {
+    if (s[off + i] != kPfx[i]) return false;
+  }
+  return true;
+}
+
+static uint32_t sanitize_symbol_ident(
+    const char* raw, uint32_t raw_len, char* out, uint32_t out_cap) {
+  if (!out || out_cap == 0u) return 0u;
+  char clean[kIrSymbolCap];
+  const uint32_t cap = (out_cap < kIrSymbolCap) ? out_cap : kIrSymbolCap;
+  uint32_t len = sanitize_identifier(raw, raw_len, clean, cap);
+  if (len == 0u) {
+    out[0] = '\0';
+    return 0u;
+  }
+  if (is_reserved_c_cpp_keyword(clean, len)) {
+    const uint32_t max_base = (cap > 3u) ? (cap - 3u) : 1u;
+    if (len > max_base) len = max_base;
+    if (len + 2u < cap) {
+      clean[len++] = '_';
+      clean[len++] = '1';
+      clean[len] = '\0';
+    }
+  }
+  return copy_str(out, out_cap, clean, len);
+}
+
 static uint32_t resolve_unique_ident(
     const IrNameTable& table,
     const char* raw_cand,
@@ -335,23 +369,27 @@ void assign_ir_names(
   // 1. Resolve function name (UserDecompileContext -> TIL -> default_func_name -> sub_<addr>).
   if (user_ctx && user_ctx->has_func_name()) {
     out_table->func_name_len = static_cast<uint16_t>(
-        copy_str(out_table->func_name, kIrSymbolCap, user_ctx->func_name, user_ctx->func_name_len));
+        sanitize_symbol_ident(user_ctx->func_name, user_ctx->func_name_len, out_table->func_name, kIrSymbolCap));
     out_table->func_renamed_by_user = 1u;
   } else {
     uint32_t til_len = 0u;
     const char* til_fn = (cfg.func_addr != 0ULL) ? lookup_til_addr_sym(til_syms, cfg.func_addr, &til_len) : nullptr;
     if (til_fn && til_len > 0u) {
       out_table->func_name_len = static_cast<uint16_t>(
-          copy_str(out_table->func_name, kIrSymbolCap, til_fn, til_len));
+          sanitize_symbol_ident(til_fn, til_len, out_table->func_name, kIrSymbolCap));
       out_table->func_named_by_til = 1u;
       out_table->til_name_count++;
     } else if (cfg.default_func_name && cfg.default_func_name_len > 0u) {
       out_table->func_name_len = static_cast<uint16_t>(
-          copy_str(out_table->func_name, kIrSymbolCap, cfg.default_func_name, cfg.default_func_name_len));
+          sanitize_symbol_ident(cfg.default_func_name, cfg.default_func_name_len, out_table->func_name, kIrSymbolCap));
     } else {
       out_table->func_name_len = static_cast<uint16_t>(
           format_addr_fallback(out_table->func_name, kIrSymbolCap, "sub_", cfg.func_addr));
     }
+  }
+  if (out_table->func_name_len == 0u) {
+    out_table->func_name_len = static_cast<uint16_t>(
+        format_addr_fallback(out_table->func_name, kIrSymbolCap, "sub_", cfg.func_addr));
   }
 
   if (!insts || inst_count == 0u) return;
@@ -537,19 +575,30 @@ void assign_ir_names(
 
       const char* user_sym = (user_ctx && addr != 0ULL) ? user_ctx->lookup_name(addr) : nullptr;
       if (user_sym && user_sym[0] != '\0') {
-        cent.name_len = static_cast<uint16_t>(copy_str(cent.name, kIrSymbolCap, user_sym, cstr_len(user_sym)));
+        const uint32_t ulen = cstr_len(user_sym);
+        cent.name_len = static_cast<uint16_t>(
+            is_objc_msgsend_stub_sym(user_sym, ulen)
+                ? copy_str(cent.name, kIrSymbolCap, user_sym, ulen)
+                : sanitize_symbol_ident(user_sym, ulen, cent.name, kIrSymbolCap));
         cent.from_user_ctx = 1u;
       } else {
         uint32_t til_slen = 0u;
         const char* til_sym = (addr != 0ULL) ? lookup_til_addr_sym(til_syms, addr, &til_slen) : nullptr;
         if (til_sym && til_slen > 0u) {
-          cent.name_len = static_cast<uint16_t>(copy_str(cent.name, kIrSymbolCap, til_sym, til_slen));
+          cent.name_len = static_cast<uint16_t>(
+              is_objc_msgsend_stub_sym(til_sym, til_slen)
+                  ? copy_str(cent.name, kIrSymbolCap, til_sym, til_slen)
+                  : sanitize_symbol_ident(til_sym, til_slen, cent.name, kIrSymbolCap));
           cent.from_til = 1u;
           out_table->til_name_count++;
         } else {
           const char* pfx = (ins.op == OP_ADDR_GLOBAL) ? "unk_" : "sub_";
           cent.name_len = static_cast<uint16_t>(format_addr_fallback(cent.name, kIrSymbolCap, pfx, addr));
         }
+      }
+      if (cent.name_len == 0u) {
+        const char* pfx = (ins.op == OP_ADDR_GLOBAL) ? "unk_" : "sub_";
+        cent.name_len = static_cast<uint16_t>(format_addr_fallback(cent.name, kIrSymbolCap, pfx, addr));
       }
       out_table->calls[out_table->call_count++] = cent;
     }

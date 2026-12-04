@@ -25,10 +25,14 @@
       const limits = options?.limits || options || {};
       const now = typeof limits.now === 'function' ? limits.now : Date.now;
       const start = now();
-      const maxWallMs = limits.maxWallMs !== undefined && typeof limits.maxWallMs === 'number' && limits.maxWallMs >= 0
-        ? limits.maxWallMs
-        : Infinity;
-      const numLimit = (val, fallback) => (typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : fallback);
+      const maxWallMs = limits.maxWallMs === undefined
+        ? Infinity
+        : (typeof limits.maxWallMs === 'number' && !Number.isNaN(limits.maxWallMs) && limits.maxWallMs >= 0 ? limits.maxWallMs : 0);
+      const numLimit = (val, fallback) => {
+        if (val === undefined) return fallback;
+        if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return 0;
+        return Math.min(Math.floor(val), Number.MAX_SAFE_INTEGER);
+      };
       const maxRead = numLimit(limits.read, 32 * MiB);
       const maxResident = numLimit(limits.resident, 8 * MiB);
       const maxRegions = numLimit(limits.regions, 128);
@@ -43,18 +47,24 @@
         if (!truncationReason) truncationReason = reason;
       };
       const checkWall = () => {
-        if (Number.isFinite(maxWallMs) && now() - start > maxWallMs) {
+        const current = now();
+        if (typeof start !== 'number' || !Number.isFinite(start) || typeof current !== 'number' || !Number.isFinite(current)) {
+          markTruncated('budget:wall-clock');
+          return false;
+        }
+        if (Number.isFinite(maxWallMs) && current - start > maxWallMs) {
           markTruncated('budget:wall-clock');
           return false;
         }
         return true;
       };
       const take = (key, amount, limit) => {
+        if (truncated) return false;
         if (typeof amount !== 'number') return false;
         const n = amount;
         if (!Number.isFinite(n) || n < 0) return false;
         if (!checkWall()) return false;
-        if (used[key] + n > limit) {
+        if (n > limit - used[key]) {
           markTruncated(`budget:${key}`);
           return false;
         }

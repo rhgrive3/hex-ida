@@ -798,9 +798,10 @@ HexStatus build_arm64_ssa(
     uint32_t join_edges = 0u;
     for (uint32_t b = 0u; b < nb; ++b) {
       const uint32_t np = out->pred_off[b + 1u] - out->pred_off[b];
-      if (np >= 2u) {
+      const uint32_t eff_np = np + (b == 0u ? 1u : 0u);
+      if (eff_np >= 2u) {
         ++join_blocks;
-        join_edges += np;
+        join_edges += eff_np;
       }
     }
     clobber_insts = static_cast<uint64_t>(call_sites) * kMaxCallClobberSlots +
@@ -885,8 +886,9 @@ HexStatus build_arm64_ssa(
           ++reach_preds;
         }
       }
-      if (reach_preds < 2u) continue;
-      const int32_t ib = out->cfg.idom[b];
+      const uint32_t eff_preds = reach_preds + (b == 0u ? 1u : 0u);
+      if (eff_preds < 2u) continue;
+      const int32_t ib = (b == 0u) ? -1 : out->cfg.idom[b];
       for (uint32_t e = pb; e < pe; ++e) {
         int32_t runner = out->pred_src[e];
         while (runner >= 0 && runner != ib) {
@@ -922,8 +924,9 @@ HexStatus build_arm64_ssa(
           ++reach_preds;
         }
       }
-      if (reach_preds < 2u) continue;
-      const int32_t ib = out->cfg.idom[b];
+      const uint32_t eff_preds = reach_preds + (b == 0u ? 1u : 0u);
+      if (eff_preds < 2u) continue;
+      const int32_t ib = (b == 0u) ? -1 : out->cfg.idom[b];
       for (uint32_t e = pb; e < pe; ++e) {
         int32_t runner = out->pred_src[e];
         while (runner >= 0 && runner != ib) {
@@ -987,7 +990,9 @@ HexStatus build_arm64_ssa(
             }
           }
           if (pcnt == 0u) continue;
-          if (out->num_phi_args + pcnt > out->phi_arg_cap) return HEX_ERR_OOM;
+          const uint32_t synthetic_entry = (y == 0u) ? 1u : 0u;
+          const uint32_t total_pcnt = pcnt + synthetic_entry;
+          if (out->num_phi_args + total_pcnt > out->phi_arg_cap) return HEX_ERR_OOM;
 
           IrInst phi = make_base_inst(OP_PHI, 64u, y, out->blk_addr[y]);
           phi.slot = s;
@@ -1009,7 +1014,10 @@ HexStatus build_arm64_ssa(
             phi.reg_class = REG_CLASS_GP;
           }
           phi.phi_off = out->num_phi_args;
-          phi.phi_cnt = static_cast<uint16_t>(pcnt);
+          phi.phi_cnt = static_cast<uint16_t>(total_pcnt);
+          if (synthetic_entry) {
+            out->phi_args[out->num_phi_args++] = PhiArg{kNoVal, kNoVal};
+          }
           for (uint32_t k = pb; k < pe; ++k) {
             const int32_t pr = out->pred_src[k];
             if (pr >= 0 && static_cast<uint32_t>(pr) < nb &&
@@ -1282,6 +1290,20 @@ HexStatus build_arm64_ssa(
         fr.entered = true;
         fr.undo_mark = undo_top;
 
+        // If block 0 is a loop header, wire synthetic entry edges to initial OP_PARAM/OP_CALLEE_SAVED values
+        // before activating block 0 PHIs.
+        if (b == 0u) {
+          for (uint32_t k = blk_phi_off[0]; k < blk_phi_off[1]; ++k) {
+            const uint32_t pid = blk_phi_ids[k];
+            const IrInst& phi = out->insts[pid];
+            for (uint32_t a = 0u; a < phi.phi_cnt; ++a) {
+              PhiArg& pa = out->phi_args[phi.phi_off + a];
+              if (pa.pred_blk == kNoVal) {
+                pa.val = cur_val[phi.slot];
+              }
+            }
+          }
+        }
         // Activate PHIs at top of block b
         for (uint32_t k = blk_phi_off[b]; k < blk_phi_off[b + 1u]; ++k) {
           const uint32_t pid = blk_phi_ids[k];
