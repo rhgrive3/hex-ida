@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "owner": "WO4",
-  "total": 94,
-  "fileCount": 29,
+  "total": 90,
+  "fileCount": 28,
   "files": {
     "js/ai/capabilities/executor-base.js": 4,
     "js/ai/control/runtime-support.js": 1,
@@ -30,7 +30,6 @@
     "js/analysis/investigation-service.js": 6,
     "js/analysis/query/app-adapter.js": 8,
     "js/analysis/query/product-adapter.js": 3,
-    "js/analysis/wasm-xref-linker.js": 4,
     "js/script.js": 5,
     "js/tools-base.js": 9
   }

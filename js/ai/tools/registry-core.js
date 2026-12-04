@@ -105,6 +105,7 @@ export class ToolRegistry {
     if (options.signal?.aborted) throw abortError(options.signal);
     const assertFresh = typeof options.assertFresh === 'function' ? options.assertFresh : null;
     assertFresh?.();
+    // clock-ok: telemetry-only tool elapsed timing / event timestamp
     const started = Date.now();
     const scope = options.scope || "auto";
     const scopeBoundary = scopeBoundaryFor(scope, args, options, this.context);
@@ -240,6 +241,7 @@ export class ToolRegistry {
   }
 
   activity(event) {
+    // clock-ok: telemetry-only tool elapsed timing / event timestamp
     if (typeof this.onActivity === "function") this.onActivity({ ...event, timestamp: event.timestamp || new Date().toISOString() });
   }
 }

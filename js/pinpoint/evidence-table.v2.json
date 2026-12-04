@@ -1,8 +1,8 @@
 {
   "schemaVersion": "hex.pinpoint.evidence-table.v2",
   "corpusSha256": "8e57ad13520082a3d0f4bb2a184816a9497a5eb36d9098023ef39942ac76bb62",
-  "contentSha256": "e0003a6d3a735fe6f84ae161f98671286d0d9a728c83a0cbeea14eafbc8b68eb",
-  "tableSha256": "34fdadf4ffe5feb750e8c64191f0318fca59507e69cc113bd44fb2e90e8f4b4b",
+  "contentSha256": "e300af7e65d90d5bba0d3cae43a858fd5e6db34e869ff4cc579928b579c8b8ba",
+  "tableSha256": "53b161859ece3f7f61c063dca9fc22cecbf07ef2c9edbdc110f957cdb910158f",
   "lrTable": {
     "access-proven": {
       "lr": 40,
@@ -231,8 +231,8 @@
     "fn-callee-match": {
       "lr": 2.8,
       "family": "context",
-      "kind": "fact",
-      "id": true,
+      "kind": "inference",
+      "id": false,
       "fit": {
         "method": "retained-prior",
         "posCount": 0,
@@ -245,8 +245,8 @@
     "fn-caller-match": {
       "lr": 2.6,
       "family": "context",
-      "kind": "fact",
-      "id": true,
+      "kind": "inference",
+      "id": false,
       "fit": {
         "method": "retained-prior",
         "posCount": 0,

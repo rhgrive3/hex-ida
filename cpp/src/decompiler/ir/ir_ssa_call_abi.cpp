@@ -37,8 +37,10 @@ void clear_site(SsaCallSite& s) {
 
 uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::abi::RegRef reg) {
   if (call_id == kNoVal || call_id >= fn.num_insts || !reg.valid()) return kNoVal;
+  if (fn.insts[call_id].dead != 0u) return kNoVal;
   const IrOp op = fn.insts[call_id].op;
   if (op != OP_CALL && op != OP_ICALL) return kNoVal;
+  if (reg.bank != hex::abi::RegBank::GP && reg.bank != hex::abi::RegBank::FP) return kNoVal;
   // x0 is the call's own SSA value (ir_ssa.cpp DEC_BL / DEC_BLR set slot x0 := call).
   if (reg.bank == hex::abi::RegBank::GP && reg.index == 0u) return call_id;
   // Other return registers are the OP_CALL_CLOBBER values that W1 defines right
@@ -49,7 +51,7 @@ uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::a
                                  : static_cast<uint8_t>(REG_CLASS_VEC);
   for (uint32_t i = call_id + 1u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
-    if (ins.op != OP_CALL_CLOBBER || ins.src0 != call_id) continue;
+    if (ins.dead != 0u || ins.op != OP_CALL_CLOBBER || ins.src0 != call_id) continue;
     if (ins.reg_class != want_class || ins.subop != CLOBBER_FULL) continue;
     if (ins.imm == static_cast<uint64_t>(reg.index)) return i;
   }
@@ -141,6 +143,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         if (v == kNoVal) partial = true;
         ++s.ret_value_count;
       }
+    }
+    if (s.abi.ret.swift_throws && s.abi.ret.swift_error_reg == 21u) {
+      partial = true;
     }
     s.partial = partial;
   }

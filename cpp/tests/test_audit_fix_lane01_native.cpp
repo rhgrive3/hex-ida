@@ -169,7 +169,7 @@ static void test_a01_13_a01_14_c_emitter() {
   printf("  [OK] A01-13/A01-14 c_emitter signed casts & goto label\n");
 }
 
-// A01-03 & A01-18: x86_64_decomp width-aware __hex_cmp_w + SUB pre-op + 128-bit DIV/IDIV
+// A01-03 & A01-18: x86_64_decomp width-aware flags + SUB pre-op + 128-bit DIV/IDIV
 static void test_a01_03_a01_18_x86_64_decomp() {
   const uint8_t code1[] = {
       0x83, 0xFF, 0x00, 0x74, 0x07, 0x7C, 0x05,
@@ -178,14 +178,17 @@ static void test_a01_03_a01_18_x86_64_decomp() {
   assert(hex_engine_decompile_x86_64(code1, sizeof(code1), 0x1000ull, "f1", 2u, 0u, 0u) == HEX_OK);
   const char* c1 = hex_x86_64_decomp_get_text_ptr();
   assert(c1 != nullptr);
-  assert(strstr(c1, "__hex_cmp_w = 32;") != nullptr);
-  assert(strstr(c1, "(64u - __hex_cmp_w)") != nullptr);
+  // Width-aware flags: 32-bit CMP takes SF from bit 31 and OF from the 32-bit operands.
+  assert(strstr(c1, "__hex_sf = (uint8)((__hex_fr >> 31) & 1U);") != nullptr);
+  assert(strstr(c1, "__hex_of = (uint8)((((__hex_fa ^ __hex_fb) & (__hex_fa ^ __hex_fr)) >> 31) & 1U);") != nullptr);
 
   const uint8_t code2[] = {0x48, 0x29, 0xD8, 0x72, 0x01, 0xC3, 0x31, 0xC0, 0xC3};
   assert(hex_engine_decompile_x86_64(code2, sizeof(code2), 0x2000ull, "f2", 2u, 0u, 0u) == HEX_OK);
   const char* c2 = hex_x86_64_decomp_get_text_ptr();
   assert(c2 != nullptr);
-  assert(strstr(c2, "__hex_cmp_r = (uint64)(rbx)") != nullptr);
+  // SUB pre-op capture: CF (jb) is the borrow of the original operands.
+  assert(strstr(c2, "__hex_fb = (uint64)(rbx)") != nullptr);
+  assert(strstr(c2, "__hex_cf = (uint8)(__hex_fa < __hex_fb);") != nullptr);
 
   const uint8_t code3[] = {0x48, 0xF7, 0xF1, 0xC3};
   assert(hex_engine_decompile_x86_64(code3, sizeof(code3), 0x3000ull, "f3", 2u, 0u, 0u) == HEX_OK);

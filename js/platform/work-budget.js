@@ -5,27 +5,30 @@
  * Analysis code stops by counted work units (nodes, edges, refs, functions),
  * never by wall-clock time. The same input and the same budget give the same
  * result on a fast desktop and on a slow iPad. This module never reads a
- * clock; time may only be measured elsewhere to *report* slowness (see the
- * planned `js/platform/slow-report.js`), never to change a result.
+ * clock; time may only be measured elsewhere to *report* slowness (see
+ * `js/platform/slow-report.js`), never to change a result.
  *
  * ES module, no dependencies, works in browsers, workers and Node.
  *
  * Contract:
- *   new WorkBudget({ units = Infinity, signal = null })
+ *   new WorkBudget({ units = Infinity, maxUnits, signal = null, _parent = null })
  *     units   non-negative number (floored) or Infinity. `null`/`undefined`
  *             mean Infinity. `maxUnits` is accepted as an alias of `units`
  *             (compatibility with the WO-3 Pinpoint budget).
  *     signal  optional AbortSignal.
- *   spend(n = 1)    used += n. Throws AbortError if the signal is aborted
- *                   (checked before counting). Returns false when used > units
+ *   spend(n = 1)    This budget records attempted cost. Ancestors record only
+ *                   accepted charges. Throws AbortError if the signal is aborted
+ *                   (checked before counting). Returns false when exhausted
+ *                   (including spend(0) when already exhausted) or when used > units
  *                   (for a child: also when the parent goes over), else true.
+ *                   Rejects non-finite or negative n with RangeError.
  *   trySpend(n = 1) alias of spend (WO-3 compatibility).
  *   exhausted       used >= units, or the parent is exhausted.
  *   used            units counted so far (may exceed `units` after a failed spend).
  *   remaining       max(0, min(units - used, parent.remaining)).
  *   units / limit   the cap (`limit` is a WO-3 compatibility alias).
  *   child(units)    sub-budget capped by min(units, this.remaining). Every
- *                   unit the child spends is also counted in this budget.
+ *                   accepted unit the child spends is also counted here.
  *                   Shares this budget's signal. `child()` takes all of the
  *                   remaining budget.
  *   throwIfAborted()
@@ -83,11 +86,16 @@ export class WorkBudget {
   #parent = null;
 
   /**
-   * @param {{ units?: number | null, maxUnits?: number | null, signal?: AbortSignal | null }} [options]
+   * @param {{ units?: number | null, maxUnits?: number | null, signal?: AbortSignal | null, _parent?: WorkBudget | null }} [options]
    */
-  constructor({ units, maxUnits, signal = null } = {}) {
+  constructor({ units, maxUnits, signal = null, _parent = null } = {}) {
     this.#units = normalizeUnits(units !== undefined ? units : maxUnits);
-    this.#signal = signal || null;
+    if (_parent instanceof WorkBudget) {
+      this.#parent = _parent;
+      this.#signal = _parent.signal || signal || null;
+    } else {
+      this.#signal = signal || null;
+    }
   }
 
   /** @returns {number} */
@@ -116,7 +124,7 @@ export class WorkBudget {
   /**
    * Count `n` units of work.
    * @param {number} [n=1]
-   * @returns {boolean} false when this budget (or an ancestor) is over its cap
+   * @returns {boolean} false when this budget (or an ancestor) is exhausted or over its cap
    */
   spend(n = 1) {
     const cost = normalizeCost(n);
@@ -138,9 +146,20 @@ export class WorkBudget {
    * @returns {boolean}
    */
   #charge(cost) {
+    if (cost === 0) return !this.exhausted;
+    // Preserve the caller's attempted usage for diagnostics, but never burn
+    // a sibling's budget when this spend cannot be admitted by the chain.
     if (!NON_COUNTING.has(this)) this.#used += cost;
-    const parentOk = this.#parent ? this.#parent.#charge(cost) : true;
-    return this.#used <= this.#units && parentOk;
+    if (this.#used > this.#units) return false;
+    // Preflight the same arithmetic that will be committed. Subtracting
+    // remaining first can wrongly reject 0.9 + 0.1 at a limit of 1.
+    for (let ancestor = this.#parent; ancestor; ancestor = ancestor.#parent) {
+      if (!NON_COUNTING.has(ancestor) && ancestor.#used + cost > ancestor.#units) return false;
+    }
+    for (let ancestor = this.#parent; ancestor; ancestor = ancestor.#parent) {
+      if (!NON_COUNTING.has(ancestor)) ancestor.#used += cost;
+    }
+    return true;
   }
 
   /**
@@ -150,9 +169,7 @@ export class WorkBudget {
    */
   child(units) {
     const cap = Math.min(normalizeUnits(units), this.remaining);
-    const sub = new WorkBudget({ units: cap, signal: this.#signal });
-    sub.#parent = this;
-    return sub;
+    return new WorkBudget({ units: cap, signal: this.#signal, _parent: this });
   }
 
   throwIfAborted() {

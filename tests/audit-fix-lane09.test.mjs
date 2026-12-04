@@ -161,6 +161,28 @@ test('A06-11: loader.js isAllowedEmbedFrame enforces HEX_ORIGIN and parent origi
     false,
   );
 
+  // Denied: nested frame where outer ancestor origin is foreign (#9916)
+  assert.equal(
+    runCheck({
+      hexOrigin: 'https://hex.example',
+      frameOrigin: 'https://hex.example',
+      pathname: '/embed/chatgpt',
+      ancestorOrigins: ['https://chatgpt.com', 'https://evil.example'],
+    }),
+    false,
+  );
+
+  // Allowed: nested frame where every ancestor origin is allowed (#9916)
+  assert.equal(
+    runCheck({
+      hexOrigin: 'https://hex.example',
+      frameOrigin: 'https://hex.example',
+      pathname: '/embed/chatgpt',
+      ancestorOrigins: ['https://hex.example', 'https://chatgpt.com'],
+    }),
+    true,
+  );
+
   // Denied: foreign parent origin in document.referrer
   assert.equal(
     runCheck({

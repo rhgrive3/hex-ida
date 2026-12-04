@@ -205,9 +205,9 @@ struct IrValueDef {
 };
 
 struct IrUse {
-  uint32_t user_index;   // inst_id or phi_id
-  uint8_t user_kind;     // HexIrUserKind
-  uint8_t operand_slot;  // 0/1/2 for inst args, or sorted incoming index for phi
+  uint32_t user_index;    // inst_id or phi_id
+  uint8_t user_kind;      // HexIrUserKind
+  uint32_t operand_slot;  // 0/1/2 for inst args, or sorted incoming index for phi
   uint16_t reserved;
 };
 

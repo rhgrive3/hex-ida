@@ -52,7 +52,7 @@ export function createChatGPTIframeHost(options = {}) {
 
   const iframe = documentRef.createElement('iframe');
   iframe.title = 'Hex';
-  iframe.referrerPolicy = 'no-referrer';
+  iframe.referrerPolicy = 'origin';
   Object.assign(iframe.style, { display: 'block', width: '100%', height: '100%', border: '0' });
 
   const closeButton = documentRef.createElement('button');

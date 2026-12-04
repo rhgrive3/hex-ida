@@ -1,8 +1,8 @@
 // Phase 7: WASM bridge for `ida-expr.js` hot kernels (parseType, literalType, tokenize).
 // INV-005 compliant: ZERO imports from `js/targets/architecture/`.
 
-import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
-import { getEngineMode, recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
+import { getWasmExports as sharedGetWasmExports } from './ida-stages-wasm-bridge.js';
+import { recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
 
 export const HEX_EXPR_ERR_PARSE = -3;
 export const HEX_EXPR_PARSE_ERROR_SENTINEL = Symbol('hex_expr_parse_error');
@@ -31,23 +31,7 @@ const FROZEN_LIT = [
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-function getWasmExports(opts = null, exportName = 'hex_expr_tokenize') {
-  const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
-  if (forced === 'js' || (forced !== 'wasm' && getEngineMode() === 'js')) {
-    recordFallback('ida_expr:wasm_disabled');
-    return null;
-  }
-  if (!isWasmBulkMemorySupported()) {
-    recordFallback('ida_expr:wasm_unavailable');
-    return null;
-  }
-  const ex = getHexEngineExports(opts);
-  if (!ex || typeof ex[exportName] !== 'function' || !ex.memory) {
-    recordFallback('ida_expr:wasm_unavailable');
-    return null;
-  }
-  return ex;
-}
+const getWasmExports = (opts = null, exportName = 'hex_expr_tokenize') => sharedGetWasmExports('ida_expr', exportName, opts);
 
 export function parseTypeWasm(text, opts = null) {
   const ex = getWasmExports(opts, 'hex_expr_parse_type');

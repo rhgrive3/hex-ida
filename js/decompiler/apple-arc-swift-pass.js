@@ -11,6 +11,7 @@
  */
 
 import { demangleSymbol, detectMangleKind, DEMANGLE_KIND } from '../analysis/types/core/symbol-demangler.js';
+import { scanLineCodeState as baseScanLineCodeState } from './wasm-user-overlay.js';
 import {
   HEX_CV_FLAG_REFINE_APPLE_SWIFT,
   HEX_CV_FLAG_APPLE_FOLD_ARC,
@@ -75,50 +76,6 @@ const STRIPPED_ITANIUM_SPECIFIC_RE = /^Z(?:N[rVKRO]*(?:[0-9]+|S[tabisod])[A-Za-z
 const STRIPPED_ITANIUM_GENERIC_RE = /^Z[1-9][0-9]*[A-Za-z_][A-Za-z0-9_$]{2,}$/;
 const TRAILING_ITANIUM_QUAL_RE = /(?:\s+(?:const|volatile|restrict|noexcept(?:\([^)]*\))?)|\s*&&?)$/;
 const SPECIAL_ITANIUM_PREFIX_RE = /^(?:vtable|typeinfo|guard variable|construction vtable|virtual thunk|non-virtual thunk)\b/;
-
-function scanLineCodeState(str, initialInBlockComment = false) {
-  const mask = new Uint8Array(str.length);
-  let codeOnly = '';
-  let inBlockComment = initialInBlockComment;
-  let inQuote = null;
-  for (let i = 0; i < str.length; i++) {
-    const ch = str[i];
-    if (inBlockComment) {
-      if (ch === '*' && str[i + 1] === '/') {
-        inBlockComment = false;
-        codeOnly += ' ';
-        i++;
-      }
-      continue;
-    }
-    if (inQuote) {
-      codeOnly += ch;
-      if (ch === '\\' && i + 1 < str.length) {
-        codeOnly += str[++i];
-      } else if (ch === inQuote) {
-        inQuote = null;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      inQuote = ch;
-      codeOnly += ch;
-      continue;
-    }
-    if (ch === '/' && str[i + 1] === '/') {
-      break;
-    }
-    if (ch === '/' && str[i + 1] === '*') {
-      inBlockComment = true;
-      codeOnly += ' ';
-      i++;
-      continue;
-    }
-    mask[i] = 1;
-    codeOnly += ch;
-  }
-  return { mask, codeOnly, nextInBlockComment: inBlockComment };
-}
 
 function hasArcArgSideEffects(argExpr) {
   const s = String(argExpr ?? '').trim();
@@ -241,7 +198,7 @@ function rewriteNestedObjcArg(arg, stats, depth) {
 
 function rewriteObjcMsgSendStubsInLine(line, stats, depth = 0, initialInBlockComment = false) {
   // Match _objc_msgSend$selectorName:(...) or objc_msgSend$selectorName(...)
-  const { mask } = scanLineCodeState(line, initialInBlockComment);
+  const { mask } = baseScanLineCodeState(line, initialInBlockComment, true);
   const re = /\b_?objc_msgSend\$([A-Za-z0-9_:]+)\s*\(/g;
   let out = '';
   let last = 0;
@@ -267,7 +224,7 @@ function rewriteObjcMsgSendStubsInLine(line, stats, depth = 0, initialInBlockCom
 }
 
 function rewriteDirectObjcMsgSendInLine(line, stats, depth = 0, initialInBlockComment = false) {
-  const { mask } = scanLineCodeState(line, initialInBlockComment);
+  const { mask } = baseScanLineCodeState(line, initialInBlockComment, true);
   const re = /\b_?objc_msgSend(?:Super2)?\s*\(/g;
   let out = '';
   let last = 0;
@@ -303,7 +260,7 @@ function foldArcPassthroughInLine(line, stats, initialInBlockComment = false) {
   while (changed && guard < 8) {
     changed = false;
     guard++;
-    const { mask } = scanLineCodeState(cur, initialInBlockComment);
+    const { mask } = baseScanLineCodeState(cur, initialInBlockComment, true);
     const re = /\b(_?(?:objc|swift)_[A-Za-z0-9_]+)\s*\(/g;
     let m;
     while ((m = re.exec(cur)) !== null) {
@@ -317,9 +274,13 @@ function foldArcPassthroughInLine(line, stats, initialInBlockComment = false) {
       const args = splitTopLevelArgs(inner);
       if (args.length === 1) {
         const innerArg = args[0].trim();
+        const prevCh = cur.slice(0, m.index).trimEnd().slice(-1) || '';
         const nextCh = cur.slice(closeIdx + 1).trimStart()[0] || '';
-        const needsWrap = /[+\-*/%&|^<>?:=,]/.test(innerArg) && !/^\(.*\)$/.test(innerArg)
-          && (nextCh === '-' || nextCh === '.' || nextCh === '[' || nextCh === '(' || nextCh === '*' || nextCh === '/');
+        const alreadyWrapped = innerArg.startsWith('(') && findMatchingParen(innerArg, 0) === innerArg.length - 1;
+        const hasOps = /[+\-*/%&|^<>?:=,]/.test(innerArg);
+        const tightPrev = prevCh !== '' && '!~+-*/%&|^<>.)'.includes(prevCh);
+        const tightNext = nextCh !== '' && '-.([*/%+&|^<>?:'.includes(nextCh);
+        const needsWrap = hasOps && !alreadyWrapped && (tightPrev || tightNext);
         cur = cur.slice(0, m.index) + (needsWrap ? `(${innerArg})` : innerArg) + cur.slice(closeIdx + 1);
         stats.arcOpsFolded++;
         changed = true;
@@ -627,7 +588,7 @@ export function refineAppleSwiftDecompile(pseudoC, {
   const nextCodeStartsWithCloseBrace = (fromIdx, startBlockComment) => {
     let bc = startBlockComment;
     for (let j = fromIdx; j < lines.length; j++) {
-      const scan = scanLineCodeState(lines[j], bc);
+      const scan = baseScanLineCodeState(lines[j], bc, true);
       bc = scan.nextInBlockComment;
       const t = scan.codeOnly.trim();
       if (t === '') continue;
@@ -639,7 +600,7 @@ export function refineAppleSwiftDecompile(pseudoC, {
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     let line = lines[lineIdx];
     const startInBlockComment = inBlockComment;
-    const { codeOnly, nextInBlockComment } = scanLineCodeState(line, startInBlockComment);
+    const { codeOnly, nextInBlockComment } = baseScanLineCodeState(line, startInBlockComment, true);
     const trimmedCode = codeOnly.trim();
 
     if (trimmedCode === '') {

@@ -264,6 +264,9 @@ export function classifyEdge(edge, context) {
       if (shared === null) {
         return { construct: 'if-branch', reason: `the arms of block ${from} never meet again; each leaves the function on its own path` };
       }
+      if (shared === undefined) {
+        return { construct: 'residual-goto', reason: `the conditional at block ${from} has no immediate join and post-dominance is unavailable` };
+      }
       return { construct: 'residual-goto', reason: `the conditional at block ${from} has no immediate join even though its arms meet at block ${shared}` };
     }
     if (to === join) return { construct: 'if-join', reason: `block ${to} is the join of the conditional at block ${from}` };
@@ -429,9 +432,24 @@ export function runStructuringPass(context = {}, budget = {}, area = null) {
   // A block that post-dominates both arms, if there is one. Read off the
   // upstream post-dominator sets; nothing is recomputed here.
   const postDominatorSets = dominatorFacts?.postDominators ?? null;
+  const ipdomChainSet = (start) => {
+    if (ipdom == null) return null;
+    const isMap = typeof ipdom.get === 'function';
+    const hasKey = isMap ? ipdom.has(start) : Object.prototype.hasOwnProperty.call(ipdom, start);
+    if (!hasKey) return null;
+    const set = new Set([start]);
+    let cur = start;
+    for (let step = 0; cur != null && cur >= 0 && step <= limits.maxChainWalk; step += 1) {
+      const next = isMap ? ipdom.get(cur) : ipdom[cur];
+      if (next == null || next === cur || set.has(next)) break;
+      set.add(next);
+      cur = next;
+    }
+    return set;
+  };
   const sharedPostDominator = (left, right) => {
-    const leftSet = postDominatorSets?.[left];
-    const rightSet = postDominatorSets?.[right];
+    const leftSet = postDominatorSets?.[left] ?? ipdomChainSet(left);
+    const rightSet = postDominatorSets?.[right] ?? ipdomChainSet(right);
     if (leftSet == null || rightSet == null) return undefined; // Not known.
     const candidates = [...leftSet].filter((block) => block !== left && block !== right
       && (typeof rightSet.has === 'function' ? rightSet.has(block) : [...rightSet].includes(block)));

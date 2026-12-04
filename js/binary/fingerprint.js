@@ -60,13 +60,27 @@ export function fingerprintBytes(bytes) {
   return digestHex(fnv1a64State(bytes));
 }
 
-function functionFingerprintResult(bytes, fn) {
+function parseIntegerSize(raw) {
+  if (raw == null) return null;
+  if (typeof raw === 'bigint') return raw;
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw)) throw new RangeError('binary-fingerprint-size-must-be-integer');
+    return BigInt(raw);
+  }
+  if (typeof raw === 'string' && /^[+-]?\d+$/.test(raw.trim())) {
+    return BigInt(raw.trim());
+  }
+  throw new RangeError('binary-fingerprint-size-must-be-integer');
+}
+
+function functionFingerprintResult(bytes, fn, parsedSize = null) {
   if (!bytes || !bytes.length) return null;
+  const fnSize = parsedSize !== undefined && parsedSize !== null ? parsedSize : parseIntegerSize(fn.size);
   return {
     algorithm: 'fnv1a64',
     hash: fingerprintBytes(bytes),
     bytes: bytes.length,
-    truncated: fn.size != null && BigInt(fn.size) > BigInt(bytes.length),
+    truncated: fnSize != null && fnSize > BigInt(bytes.length),
   };
 }
 
@@ -83,14 +97,15 @@ function byteCountOption(value, fallback, minimum = 1) {
 export function fingerprintFunction(image, fn, opts = {}) {
   const signal = opts.signal ?? null;
   const maxBytes = byteCountOption(opts.maxBytes, 1 << 20, 16);
-  let size = fn.size == null ? BigInt(byteCountOption(opts.fallbackBytes, 64)) : BigInt(fn.size);
+  const parsedSize = fn.size == null ? null : parseIntegerSize(fn.size);
+  let size = parsedSize == null ? BigInt(byteCountOption(opts.fallbackBytes, 64)) : parsedSize;
   if (size <= 0n) return null;
   if (size > BigInt(maxBytes)) size = BigInt(maxBytes);
   const length = Number(size);
 
   if (image.bytes && typeof image.readVirtual === 'function') {
     throwIfFingerprintAborted(signal);
-    return functionFingerprintResult(image.readVirtual(fn.address, length), fn);
+    return functionFingerprintResult(image.readVirtual(fn.address, length), fn, parsedSize);
   }
   if (typeof image.readVirtualAsync === 'function') {
     return Promise.resolve()
@@ -100,18 +115,27 @@ export function fingerprintFunction(image, fn, opts = {}) {
       })
       .then((bytes) => {
         throwIfFingerprintAborted(signal);
-        return functionFingerprintResult(bytes, fn);
+        return functionFingerprintResult(bytes, fn, parsedSize);
       });
   }
   if (typeof image.readVirtual === 'function') {
     throwIfFingerprintAborted(signal);
-    return functionFingerprintResult(image.readVirtual(fn.address, length), fn);
+    return functionFingerprintResult(image.readVirtual(fn.address, length), fn, parsedSize);
   }
   return null;
 }
 
+function normalizeMappingPerms(perms) {
+  if (perms == null) return '';
+  if (typeof perms === 'string') return perms;
+  if (typeof perms === 'object') {
+    return Object.keys(perms).sort().map((k) => `${k}=${perms[k]}`).join(',');
+  }
+  return String(perms);
+}
+
 function unrepresentableMappingSentinel(mapping) {
-  const text = `unrepresentable:${mapping.name ?? ''}:${mapping.address == null ? '' : BigInt(mapping.address).toString(16)}:${BigInt(mapping.fileSize ?? 0n).toString(16)}:${mapping.perms ?? ''}`;
+  const text = `unrepresentable:${mapping.name ?? ''}:${mapping.address == null ? '' : BigInt(mapping.address).toString(16)}:${BigInt(mapping.fileSize ?? 0n).toString(16)}:${normalizeMappingPerms(mapping.perms)}`;
   return new TextEncoder().encode(text);
 }
 

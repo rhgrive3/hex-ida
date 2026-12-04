@@ -140,7 +140,7 @@ export function normalizeRiscvIsaString(input) {
 
 const ELF_ISA_BASE_TOKEN = /^(i|e)(\d+)p(\d+)$/;
 const ELF_ISA_EXTENSION_TOKEN = /^([a-z][a-z0-9]*?)(\d+)p(\d+)$/;
-const ELF_ISA_EXTENSION_ORDER = { m:1, a:2, f:3, d:4, q:5, l:6, c:7, b:8, j:9, k:10, t:11 };
+const ELF_ISA_EXTENSION_ORDER = { m:1, a:2, f:3, d:4, q:5, l:6, c:7, b:8, j:9, k:10, t:11, p:12, v:13, h:14 };
 
 function canonicalElfIsaExtensionOrder(name) {
   if (name.length === 1) {

@@ -184,8 +184,19 @@ function candidateName(group, index, opts = {}) {
 
   if (group.fieldName) return { name: group.fieldName, confidence: group.fieldConfidence || 0.9, reason: 'field metadata' };
   if (group.stackOffset != null) {
-    const off = BigInt(group.stackOffset);
-    return { name: `local_${(off < 0n ? -off : off).toString(16).toUpperCase()}`, confidence: 0.82, reason: 'stable stack slot' };
+    const rawOff = group.stackOffset;
+    let off = null;
+    if (typeof rawOff === 'bigint') {
+      off = rawOff;
+    } else if (typeof rawOff === 'number' && Number.isFinite(rawOff) && Number.isInteger(rawOff)) {
+      off = BigInt(rawOff);
+    } else if (typeof rawOff === 'string' && /^-?(?:0x[0-9a-f]+|\d+)$/i.test(rawOff.trim())) {
+      try { off = BigInt(rawOff.trim()); } catch { off = null; }
+    }
+    if (off !== null) {
+      const prefix = off < 0n ? 'local_neg_' : 'local_';
+      return { name: `${prefix}${(off < 0n ? -off : off).toString(16).toUpperCase()}`, confidence: 0.82, reason: 'stable stack slot' };
+    }
   }
   const reg = String(v?.reg || '');
   return { name: /^x\d+$/.test(reg) ? `local_${reg}` : `local_${index + 1}`, confidence: 0.45, reason: 'conservative local' };
@@ -232,15 +243,23 @@ export function recoverHighVariables(ir, recoveredTypes, opts = {}) {
       if (v.stackSlot?.offset != null) g.stackOffset = v.stackSlot.offset;
       groups.push(g);
       if (!byKey.has(key)) byKey.set(key, g);
-    } else if (g.type == null && t != null) {
+    } else if (typeName(g.type) === 'unknown' && typeName(t) !== 'unknown') {
       g.type = t;
     }
     g.values.push(v); valueToGroup.set(v.id, g.id);
   }
 
+  const usedNames = new Set();
   for (let i = 0; i < groups.length; i++) {
     const naming = candidateName(groups[i], i, argOpts);
-    groups[i].name = naming.name;
+    let finalName = naming.name;
+    if (usedNames.has(finalName)) {
+      let suffix = 2;
+      while (usedNames.has(`${finalName}_${suffix}`)) suffix += 1;
+      finalName = `${finalName}_${suffix}`;
+    }
+    usedNames.add(finalName);
+    groups[i].name = finalName;
     groups[i].nameConfidence = naming.confidence;
     groups[i].nameEvidence = naming.reason;
   }

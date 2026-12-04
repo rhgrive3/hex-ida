@@ -1,7 +1,7 @@
 import { sha256BlobHex } from '../cache/content-identity.js';
 
 const SHA256_HEX_DIGEST = /^[0-9a-f]{64}$/;
-const SUBTLE_SHA256_MAX_BYTES = 64 * 1024 * 1024;
+const SUBTLE_SHA256_MAX_BYTES = 1 * 1024 * 1024;
 
 function abortError(signal) {
   if (signal?.reason !== undefined) return signal.reason;

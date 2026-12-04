@@ -42,6 +42,15 @@ function createWorkerHarness(bytes) {
       return { size: input.size, maxReadLength: 8 * 1024 * 1024, bytes: input.bytes };
     },
     CachedByteSource: FakeCachedByteSource,
+    RangeReader: {
+      fromByteSource(base) {
+        return { toByteSource() { return new FakeCachedByteSource(base); } };
+      },
+    },
+    DEFAULT_PAGE_SIZE: 64 * 1024,
+    MAX_CONTIGUOUS_PAGE_SIZE: 2 * 1024 * 1024,
+    DEFAULT_MAX_CACHED_BYTES: 64 * 1024 * 1024,
+    recordFallback() {},
     detectBinary() { return { format: 'raw', fat: false }; },
     async openBinarySource() { return { ...fixtureImage(), fileSize: BigInt(sourceBytes.length) }; },
     async parseMachOSource() { return fixtureImage(); },

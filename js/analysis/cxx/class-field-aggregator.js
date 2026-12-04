@@ -88,6 +88,7 @@ function normalizeFunctionRanges(functions, textHiBig = null) {
   }
 
   const byStart = new Map();
+  let ingestErrors = 0;
 
   const addCandidate = (rawStart, rawEnd, rawSize) => {
     const start = toBigIntVa(rawStart);
@@ -139,8 +140,8 @@ function normalizeFunctionRanges(functions, textHiBig = null) {
       try {
         const list = sym.functionList(null, Math.max(hasFuncs ? sym.funcs.length : 0, 500000));
         if (Array.isArray(list)) ingestArrayLike(list);
-      } catch (err) {
-        if (err && typeof err === 'object') byStart.clear();
+      } catch {
+        ingestErrors += 1;
       }
     } else if (Array.isArray(sym.functionList)) {
       ingestArrayLike(sym.functionList);
@@ -161,8 +162,8 @@ function normalizeFunctionRanges(functions, textHiBig = null) {
             }
           }
         }
-      } catch (err) {
-        if (err && byStart.size === 0) return [];
+      } catch {
+        ingestErrors += 1;
       }
     }
   };
@@ -176,7 +177,7 @@ function normalizeFunctionRanges(functions, textHiBig = null) {
     ingestSymbolLike(functions);
   }
 
-  if (byStart.size === 0) return [];
+  if (byStart.size === 0 && ingestErrors >= 0) return [];
 
   const sorted = Array.from(byStart.values());
   sorted.sort((a, b) => compareBigIntAsc(a.start, b.start));

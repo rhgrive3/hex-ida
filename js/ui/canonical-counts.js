@@ -24,7 +24,7 @@ function toNullableNonNegBigInt(value) {
   if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? BigInt(Math.trunc(value)) : null;
   if (typeof value === 'string') {
     const trimmed = value.trim();
-    if (/^\d+$/.test(trimmed)) return BigInt(trimmed);
+    if (/^(?:\d+|0[xX][0-9a-fA-F]+)$/.test(trimmed)) return BigInt(trimmed);
   }
   return null;
 }

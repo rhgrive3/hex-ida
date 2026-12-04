@@ -18,7 +18,7 @@
  */
 import { parseGoal, goalLabel } from '../../goals.js';
 
-export const KINDS = Object.freeze(['empty', 'address', 'symbol', 'string', 'command', 'ai', 'search']);
+export const KINDS = Object.freeze(['empty', 'address', 'file-offset', 'invalid-address', 'symbol', 'string', 'command', 'ai', 'search']);
 
 export const SEARCH_CATEGORIES = Object.freeze({
   function: '関数',
@@ -40,6 +40,8 @@ export const COMMANDS = Object.freeze([
   { id: 'patch', ja: 'パッチ一覧を開く', en: 'Patches', match: /^(patch|patches|パッチ|書き換え)$/i },
   { id: 'export', ja: 'プロジェクトを書き出す', en: 'Export', match: /^(export|hexproj|save|書き出し|書き出す|保存)$/i },
   { id: 'import', ja: 'プロジェクトを読み込む', en: 'Import', match: /^(import|load|読み込み|読み込む|復元)$/i },
+  { id: 'interop', ja: '相互運用データの書き出し・読み込み', en: 'Export / Import Interop', match: /^(interop|frida|binexport|ida|ghidra|export\s*\/?\s*import\s*interop|相互運用)$/i },
+  { id: 'type', ja: '型・署名を編集', en: 'Edit Type', match: /^(type|edit\s*type|signature|型|型編集|署名)$/i },
   { id: 'pseudocode', ja: '疑似Cを開く', en: 'Pseudocode', match: /^(pseudo|pseudocode|decompile|疑似c|逆コンパイル)$/i },
   { id: 'diff', ja: 'バイナリを比較', en: 'Diff', match: /^(diff|差分)$/i },
   { id: 'ai', ja: 'AIに聞く', en: 'Ask AI', match: /^(ai|ask|聞く|質問)$/i },
@@ -106,10 +108,25 @@ export function scoreSearchMatch(name, query) {
   let pos = lowerName.indexOf(lowerQuery);
   if (pos < 0) return 0;
 
+  let lowerToOrig = null;
+  if (lowerName.length !== name.length) {
+    lowerToOrig = new Int32Array(lowerName.length + 1);
+    let li = 0;
+    for (let oi = 0; oi < name.length; oi++) {
+      const lowered = name[oi].toLowerCase();
+      for (let k = 0; k < lowered.length && li < lowerName.length; k++) {
+        lowerToOrig[li++] = oi;
+      }
+    }
+    while (li <= lowerName.length) lowerToOrig[li++] = name.length;
+  }
+
   let best = 100;
   while (pos >= 0) {
     const end = pos + lowerQuery.length;
-    if (isWordStartBoundary(name, pos) && isWordEndBoundary(name, end)) {
+    const origPos = lowerToOrig ? lowerToOrig[pos] : pos;
+    const origEnd = lowerToOrig ? lowerToOrig[end] : end;
+    if (isWordStartBoundary(name, origPos) && isWordEndBoundary(name, origEnd)) {
       const boundaryScore = pos === 0 ? 310 : 300;
       if (boundaryScore > best) best = boundaryScore;
     } else if (pos === 0 && best < 200) {
@@ -253,7 +270,7 @@ function stripPrefix(value, re) {
 
 /**
  * @param {string} input raw omnibox text
- * @returns {{kind:string, value:string, raw:string, command?:string, explicit?:boolean}}
+ * @returns {{kind:string, value:string, raw:string, command?:string, explicit?:boolean, reason?:string}}
  */
 export function classifyOmnibox(input) {
   const raw = String(input == null ? '' : input);
@@ -274,8 +291,20 @@ export function classifyOmnibox(input) {
     return { kind: 'string', value: value.slice(1, -1), raw };
   }
 
+  const foMatch = /^(?:fo|file)\s*:\s*(.*)$/i.exec(value);
+  if (foMatch) {
+    const body = foMatch[1].trim();
+    if (/^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(body)) {
+      return { kind: 'file-offset', value: body, raw };
+    }
+    return { kind: 'invalid-address', value, raw, reason: 'invalid-file-offset' };
+  }
+
   if (/^0[xX][0-9a-fA-F]+$/.test(value) || (/^[0-9a-fA-F]{6,16}$/.test(value) && /[0-9]/.test(value)) || ADDR_EXPR.test(value)) {
     return { kind: 'address', value, raw };
+  }
+  if (/^0[xX]/.test(value)) {
+    return { kind: 'invalid-address', value, raw, reason: 'invalid-hex' };
   }
   if (/^sub_[0-9a-fA-F]+$/i.test(value) || OBJC_METHOD.test(value)) {
     return { kind: 'symbol', value, raw };
@@ -297,6 +326,8 @@ export function classifyOmnibox(input) {
 export function intentLabel(kind, ja = true) {
   switch (kind) {
     case 'address': return ja ? 'アドレスへ移動' : 'Go to address';
+    case 'file-offset': return ja ? 'ファイルオフセットへ移動' : 'Go to file offset';
+    case 'invalid-address': return ja ? '不正なアドレス形式' : 'Invalid address format';
     case 'symbol': return ja ? 'シンボルを開く' : 'Open symbol';
     case 'string': return ja ? '文字列を探す' : 'Find string';
     case 'command': return ja ? 'コマンド' : 'Command';

@@ -25,15 +25,19 @@ function buildDefUseMaps(ssa) {
 
   for (let i = 0; i < rawNodes.length; i++) {
     const n = rawNodes[i];
+    if (!n || typeof n !== 'object') continue;
     const id = n.id ?? `n${i}`;
     nodeById.set(id, n);
     if (n.dst !== undefined && n.dst !== null) {
       defByValue.set(String(n.dst), id);
     }
     const srcs = Array.isArray(n.srcs) ? n.srcs : Array.isArray(n.inputs) ? n.inputs : [];
+    const seenSrcKeys = new Set();
     for (const s of srcs) {
       if (s === undefined || s === null) continue;
       const key = String(s);
+      if (seenSrcKeys.has(key)) continue;
+      seenSrcKeys.add(key);
       if (!usesByValue.has(key)) usesByValue.set(key, []);
       usesByValue.get(key).push(id);
     }
@@ -43,6 +47,7 @@ function buildDefUseMaps(ssa) {
   if (Array.isArray(ssa?.phis)) {
     for (let i = 0; i < ssa.phis.length; i++) {
       const phi = ssa.phis[i];
+      if (!phi || typeof phi !== 'object') continue;
       const id = phi.id ?? `phi${i}`;
       const srcs = Array.isArray(phi.incoming)
         ? phi.incoming.map((inc) => (inc && typeof inc === 'object' ? inc.value : inc))
@@ -71,13 +76,17 @@ export function computeIntraSsaSlice(ssa, seedValue, opts = {}) {
   const direction = opts.direction === SLICE_DIRECTION.FORWARD
     ? SLICE_DIRECTION.FORWARD
     : SLICE_DIRECTION.BACKWARD;
-  const maxNodes = Math.max(1, Math.min(MAX_INTRA_SSA_NODES, opts.maxNodes ?? MAX_INTRA_SSA_NODES));
+  const rawMaxNodes = opts?.maxNodes;
+  const maxNodes = Number.isFinite(rawMaxNodes)
+    ? Math.max(1, Math.min(MAX_INTRA_SSA_NODES, Math.trunc(rawMaxNodes)))
+    : MAX_INTRA_SSA_NODES;
 
   const { defByValue, usesByValue, nodeById } = buildDefUseMaps(ssa);
   const visitedValues = new Set();
   const visitedNodeIds = new Set();
   const sliceNodes = [];
   const edges = [];
+  const seenForwardEdges = new Set();
   const boundaryInputs = new Set();
   const boundaryOutputs = new Set();
   let truncated = false;
@@ -171,15 +180,19 @@ export function computeIntraSsaSlice(ssa, seedValue, opts = {}) {
         }
 
         const dstKey = node.dst !== undefined && node.dst !== null ? String(node.dst) : null;
-        edges.push({
-          from: valKey,
-          to: dstKey ?? cid,
-          nodeId: cid,
-          insnVa: node.insnVa ?? null,
-          role: node.role ?? 0,
-          fieldOff: node.fieldOff ?? 0,
-          accessWidth: node.accessWidth ?? 0,
-        });
+        const edgeKey = `${valKey}\0${dstKey ?? cid}\0${cid}`;
+        if (!seenForwardEdges.has(edgeKey)) {
+          seenForwardEdges.add(edgeKey);
+          edges.push({
+            from: valKey,
+            to: dstKey ?? cid,
+            nodeId: cid,
+            insnVa: node.insnVa ?? null,
+            role: node.role ?? 0,
+            fieldOff: node.fieldOff ?? 0,
+            accessWidth: node.accessWidth ?? 0,
+          });
+        }
 
         if (dstKey && !visitedValues.has(dstKey)) {
           visitedValues.add(dstKey);

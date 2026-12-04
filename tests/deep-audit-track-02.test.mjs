@@ -173,7 +173,7 @@ test('N2-8: graphview-base cfgGraph does not attach onTap for addressless blocks
 // N2-9: manual-recovery-popover loadState clears undo/redo stacks
 test('N2-9: manualRecoveryController loadState clears undoStack and redoStack', () => {
   const ctrl = createManualRecoveryPopoverController();
-  ctrl.addOrUpdateManualSegment({ startVa: '0x1000', byteLen: 16, kind: 1 });
+  assert.equal(ctrl.addOrUpdateManualSegment({ startVa: '0x1000', byteLen: 16, kind: 1 }).ok, true);
   assert.equal(ctrl.getState().canUndo, true);
 
   ctrl.loadState({
@@ -183,6 +183,47 @@ test('N2-9: manualRecoveryController loadState clears undoStack and redoStack', 
   assert.equal(ctrl.getState().canRedo, false);
   assert.equal(ctrl.getState().manualSegments.length, 1);
   assert.equal(ctrl.getState().manualSegments[0].startVa, '0x3000');
+});
+
+test('N2-9: manual segment ranges use byteLen and retain half-open bounds on restore and update', () => {
+  const ctrl = createManualRecoveryPopoverController();
+  const start = 0xffff000010000000n;
+  const code = (va, byteLen) => ({ startVa: va, byteLen, kind: 1 });
+  const legacy = { startVa: start, size: 16, kind: 1 };
+  const before = ctrl.loadState({ manualSegments: [legacy] });
+  assert.equal(before.manualSegments.length, 1);
+  assert.equal(before.manualSegments[0].byteLen, 16);
+
+  // A restored segment has the same rejection behavior as a newly added one.
+  for (const entry of [code(start - 4n, 8), code(start + 4n, 4)]) {
+    const res = ctrl.addOrUpdateManualSegment(entry);
+    assert.equal(res.ok, false);
+    assert.match(res.errors[0], /overlaps an existing segment/);
+    assert.equal(ctrl.getState().revision, before.revision);
+    assert.equal(ctrl.getState().canUndo, false);
+    assert.deepEqual(ctrl.getState().manualSegments, before.manualSegments);
+  }
+
+  const canonical = { ...code(start + 16n, 4), size: 12 };
+  const adjacent = ctrl.addOrUpdateManualSegment(canonical);
+  assert.equal(adjacent.ok, true);
+  assert.equal(adjacent.entry.byteLen, 4, 'explicit byteLen wins over legacy size');
+  assert.equal(ctrl.addOrUpdateManualSegment(code(start + 20n, 4)).ok, true);
+  assert.equal(ctrl.addOrUpdateManualSegment(code(start + 24n, 6)).ok, false, 'ARM64 CODE alignment still applies');
+  const beforeUpdate = ctrl.getState();
+  const expanded = ctrl.addOrUpdateManualSegment(code(start, 20));
+  assert.equal(expanded.ok, false);
+  assert.match(expanded.errors[0], /overlaps an existing segment/);
+  assert.equal(ctrl.getState().revision, beforeUpdate.revision);
+  assert.deepEqual(ctrl.getState().manualSegments, beforeUpdate.manualSegments);
+
+  const updated = ctrl.addOrUpdateManualSegment(code(start, 12));
+  assert.equal(updated.ok, true);
+  assert.equal(ctrl.getState().manualSegments[0].byteLen, 12);
+  assert.equal(ctrl.undo().ok, true);
+  assert.equal(ctrl.getState().manualSegments[0].byteLen, 16);
+  assert.equal(ctrl.redo().ok, true);
+  assert.equal(ctrl.getState().manualSegments[0].byteLen, 12);
 });
 
 // N2-10: async panel stale-generation guards and showCallGraph dispose

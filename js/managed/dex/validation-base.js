@@ -15,7 +15,7 @@ function width(op) {
       op === 0x1a || op === 0x1f || op === 0x20 || op === 0x22 || op === 0x23 || op === 0x29 || (op >= 0x32 && op <= 0x3d) ||
       (op >= 0x44 && op <= 0x6d) || (op >= 0x90 && op <= 0x9a) ||
       (op >= 0xd8 && op <= 0xdf)) return 2;
-  if (op === 0x14 || op === 0x24 || op === 0x25 || op === 0x26 || op === 0x2a || (op >= 0x6e && op <= 0x72)) return 3;
+  if (op === 0x03 || op === 0x06 || op === 0x09 || op === 0x14 || op === 0x24 || op === 0x25 || op === 0x26 || op === 0x2a || op === 0x2b || op === 0x2c || (op >= 0x6e && op <= 0x72)) return 3;
   return null;
 }
 
@@ -56,10 +56,11 @@ function instructionFact(view, start, pc, op, w, image) {
 
   if (op === 0x01 || op === 0x04 || op === 0x07) { const n = op === 0x04 ? 2 : 1; reg((fmt >> 4) & 15, n); reg(fmt & 15, n); }
   else if (op === 0x02 || op === 0x05 || op === 0x08) { const n = op === 0x05 ? 2 : 1; reg(word(1), n); reg(fmt, n); }
+  else if (op === 0x03 || op === 0x06 || op === 0x09) { const n = op === 0x06 ? 2 : 1; reg(word(1), n); reg(word(2), n); }
   else if (op >= 0x0a && op <= 0x0d) reg(fmt, op === 0x0b ? 2 : 1);
   else if (op >= 0x0f && op <= 0x11) reg(fmt, op === 0x10 ? 2 : 1);
   else if (op === 0x12) reg(fmt & 15);
-  else if (op === 0x13 || op === 0x14 || op === 0x1a || op === 0x1d || op === 0x1e || op === 0x1f || op === 0x22 || op === 0x26) reg(fmt);
+  else if (op === 0x13 || op === 0x14 || op === 0x1a || op === 0x1d || op === 0x1e || op === 0x1f || op === 0x22 || op === 0x26 || op === 0x2b || op === 0x2c) reg(fmt);
   else if (op === 0x20 || op === 0x21 || op === 0x23) { reg(fmt & 15); reg((fmt >> 4) & 15); }
   else if (op === 0x24) { const count=(fmt>>4)&15, packed=word(2), rs=[packed&15,(packed>>4)&15,(packed>>8)&15,(packed>>12)&15,fmt&15]; filledNewArrayCount = count; for(let i=0;i<Math.min(count,5);i++) reg(rs[i]); }
   else if (op === 0x25) { const count=fmt, first=word(2); for(let i=0;i<count;i++) reg(first+i); }
@@ -80,7 +81,7 @@ function instructionFact(view, start, pc, op, w, image) {
   else if (op >= 0x6e && op <= 0x72) reference = { kind: 'method', index: word(1) };
 
   const zeroBranchOffset = (op === 0x28 && fmt === 0) || ((op === 0x29 || (op >= 0x32 && op <= 0x3d)) && sword(1) === 0);
-  const reservedHighByteNonZero = (op === 0x0e || op === 0x29 || op === 0x2a) && fmt !== 0;
+  const reservedHighByteNonZero = (op === 0x03 || op === 0x06 || op === 0x09 || op === 0x0e || op === 0x29 || op === 0x2a) && fmt !== 0;
 
   if (op === 0x28) branch = (pc + (fmt >= 128 ? fmt - 256 : fmt)) * 2;
   else if (op === 0x29 || (op >= 0x32 && op <= 0x3d)) branch = (pc + sword(1)) * 2;

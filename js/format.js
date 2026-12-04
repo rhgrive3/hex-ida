@@ -8,9 +8,13 @@ export { HEX2 };
 
 /** 64-bit safe address → "10000C3B0" (uppercase, min 8 digits). */
 export function addrText(v, pad = 8) {
-  let s = (v < 0n ? -v : v).toString(16).toUpperCase();
+  if (v == null || (typeof v === 'number' && !Number.isFinite(v))) {
+    return '0'.repeat(Math.max(0, Number(pad) || 0));
+  }
+  const n = typeof v === 'bigint' ? v : BigInt(Math.trunc(Number(v)));
+  let s = (n < 0n ? -n : n).toString(16).toUpperCase();
   if (s.length < pad) s = s.padStart(pad, '0');
-  return (v < 0n ? '-' : '') + s;
+  return (n < 0n ? '-' : '') + s;
 }
 
 /** "0x10000C3B0" */
@@ -27,7 +31,7 @@ export function bytesHex(u8, off, len, spaced = true) {
   let s = '';
   for (let i = start; i < end; i++) {
     if (spaced && i > start) s += ' ';
-    s += HEX2[u8[i]];
+    s += HEX2[(Number(u8[i]) || 0) & 0xff];
   }
   return s;
 }

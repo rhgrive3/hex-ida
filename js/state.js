@@ -44,7 +44,7 @@ export class Store {
     this.state = defaultState();
     this.listeners = new Set();
   }
-  get(key) { return this.state[key]; }
+  get(key) { return Object.hasOwn(this.state, key) ? this.state[key] : undefined; }
   set(patch) {
     if (!patch || typeof patch !== 'object') return;
     const keys = Object.keys(patch);
@@ -63,7 +63,26 @@ export class Store {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }
-  reset() { this.set(defaultState()); }
+  reset() {
+    const fresh = defaultState();
+    const prev = this.state;
+    const patch = { ...fresh };
+    let changed = false;
+    for (const k of Object.keys(prev)) {
+      if (!Object.hasOwn(fresh, k)) {
+        delete prev[k];
+        patch[k] = undefined;
+        changed = true;
+      }
+    }
+    for (const k of Object.keys(fresh)) {
+      if (!Object.is(prev[k], fresh[k])) {
+        prev[k] = fresh[k];
+        changed = true;
+      }
+    }
+    if (changed) for (const fn of this.listeners) invokeListener(fn, this.state, patch);
+  }
 }
 
 /* ── Persisted preferences (theme, hex grouping) ─────────────── */
@@ -75,7 +94,13 @@ export function loadPrefs() {
     const raw = localStorage.getItem(PREF_KEY);
     if (!raw) return {};
     const p = JSON.parse(raw);
-    return (p && typeof p === 'object' && !Array.isArray(p)) ? p : {};
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return {};
+    const out = {};
+    for (const key of Object.keys(p)) {
+      if (FORBIDDEN_STATE_KEYS.has(key)) continue;
+      out[key] = p[key];
+    }
+    return out;
   } catch { return {}; }
 }
 

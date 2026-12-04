@@ -35,29 +35,29 @@ export function parseSafeSEHLoadConfig(
       ? mappedFileRangeForRva(image, Number(tableDelta))
       : null;
     if (!tableRange) {
-      budget.partial('load-config:safeseh-table-span', 'PE SafeSEH handler table is not file-backed');
+      budget?.partial?.('load-config:safeseh-table-span', 'PE SafeSEH handler table is not file-backed');
       valid = false;
     } else {
       const capacity = Math.floor((tableRange.end - tableRange.start) / 4);
       if (count > BigInt(capacity)) {
-        budget.partial('load-config:safeseh-count-span', 'PE SafeSEH handler count exceeds its mapped file-backed table');
+        budget?.partial?.('load-config:safeseh-count-span', 'PE SafeSEH handler count exceeds its mapped file-backed table');
         valid = false;
       } else {
         const entries = [];
         let previousRva = null;
         for (let i = 0; i < Number(count); i++) {
-          if (!budget.take({ inputBytes: 4, records: 1, objects: 1, operations: 1, estimatedHeapBytes: 96 }, 'safeseh-handler')) {
+          if (budget && !budget.take({ inputBytes: 4, records: 1, objects: 1, operations: 1, estimatedHeapBytes: 96 }, 'safeseh-handler')) {
             valid = false;
             break;
           }
           const rva = r.u32(tableRange.start + i * 4);
           if (!rva) {
-            budget.partial('load-config:safeseh-target-zero', 'Ignored PE SafeSEH table containing a zero handler RVA');
+            budget?.partial?.('load-config:safeseh-target-zero', 'Ignored PE SafeSEH table containing a zero handler RVA');
             valid = false;
             break;
           }
           if (previousRva !== null && rva <= previousRva) {
-            budget.partial('load-config:safeseh-order', 'PE SafeSEH handler RVAs are not strictly sorted and unique');
+            budget?.partial?.('load-config:safeseh-order', 'PE SafeSEH handler RVAs are not strictly sorted and unique');
             valid = false;
             break;
           }
@@ -65,12 +65,12 @@ export function parseSafeSEHLoadConfig(
           const address = image.imageBase + BigInt(rva);
           const section = typeof image.sectionAt === 'function' ? image.sectionAt(address) : null;
           if (!section?.perms?.execute) {
-            budget.partial('load-config:safeseh-target-non-executable', `Ignored PE SafeSEH handler RVA 0x${rva.toString(16)} outside an executable section`);
+            budget?.partial?.('load-config:safeseh-target-non-executable', `Ignored PE SafeSEH handler RVA 0x${rva.toString(16)} outside an executable section`);
             valid = false;
             break;
           }
           if (!mappedFileSpanForRva(image, rva, 1)) {
-            budget.partial('load-config:safeseh-target-not-file-backed', `Ignored PE SafeSEH handler RVA 0x${rva.toString(16)} outside a file-backed mapping`);
+            budget?.partial?.('load-config:safeseh-target-not-file-backed', `Ignored PE SafeSEH handler RVA 0x${rva.toString(16)} outside a file-backed mapping`);
             valid = false;
             break;
           }

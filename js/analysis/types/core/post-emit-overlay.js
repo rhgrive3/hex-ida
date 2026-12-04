@@ -31,6 +31,36 @@ function formatDisplayHint(valueNum, hint) {
   return null;
 }
 
+function isInsideStringOrComment(line, targetIdx) {
+  let inStr = null;
+  for (let i = 0; i < targetIdx && i < line.length; i++) {
+    const ch = line[i];
+    if (inStr) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { inStr = ch; continue; }
+    if (ch === '/' && line[i + 1] === '/') return true;
+    if (ch === '/' && line[i + 1] === '*') {
+      const end = line.indexOf('*/', i + 2);
+      if (end === -1 || end + 1 >= targetIdx) return true;
+      i = end + 1;
+    }
+  }
+  return inStr !== null;
+}
+
+function replaceOutsideStringsAndComments(line, re, replacer) {
+  return line.replace(re, (...args) => {
+    const offset = args[args.length - 2];
+    if (isInsideStringOrComment(line, offset)) return args[0];
+    return replacer(...args);
+  });
+}
+
+const C_CONTROL_KEYWORDS = new Set(['return', 'else', 'goto', 'case', 'sizeof', 'if', 'while', 'for', 'switch']);
+
 function applyOverlayToSingleLine(baseLine, lineIdx, state) {
   let line = String(baseLine);
 
@@ -42,20 +72,25 @@ function applyOverlayToSingleLine(baseLine, lineIdx, state) {
       const baseVar = key.slice(0, sep);
       const offNum = Number(key.slice(sep + 1));
       if (!Number.isFinite(offNum)) continue;
-      const hexOff = `0x${Math.abs(offNum).toString(16)}`;
+      const sign = offNum < 0 ? '-' : '+';
+      const absOff = Math.abs(offNum);
+      const hexOff = `0x${absOff.toString(16)}`;
       const escVar = escapeRegExp(baseVar);
-      // Rewrite *(T *)(baseVar + 0x18) -> baseVar->fieldLabel
+      // Rewrite *(T *)(baseVar + 0x18) or *(T *)(baseVar - 0x10) -> baseVar->fieldLabel
       const derefRe = new RegExp(
-        `\\*\\s*\\([^()]+\\*\\s*\\)\\s*\\(\\s*${escVar}\\s*\\+\\s*(?:${escapeRegExp(hexOff)}|${offNum})\\s*\\)`,
+        `\\*\\s*\\([^()]+\\*\\s*\\)\\s*\\(\\s*${escVar}\\s*\\${sign}\\s*(?:${escapeRegExp(hexOff)}|${absOff})\\s*\\)`,
         'g'
       );
-      line = line.replace(derefRe, `${baseVar}->${fieldLabel}`);
-      // Rewrite baseVar->field_18 -> baseVar->fieldLabel
-      const defaultFieldRe = new RegExp(
-        `\\b${escVar}->field_${Math.abs(offNum).toString(16)}\\b`,
-        'g'
-      );
-      line = line.replace(defaultFieldRe, `${baseVar}->${fieldLabel}`);
+      const fieldReplacement = `${baseVar}->${fieldLabel}`;
+      line = replaceOutsideStringsAndComments(line, derefRe, () => fieldReplacement);
+      // Rewrite baseVar->field_18 -> baseVar->fieldLabel (non-negative offsets)
+      if (offNum >= 0) {
+        const defaultFieldRe = new RegExp(
+          `\\b${escVar}->field_${absOff.toString(16)}\\b`,
+          'g'
+        );
+        line = replaceOutsideStringsAndComments(line, defaultFieldRe, () => fieldReplacement);
+      }
     }
   }
 
@@ -64,11 +99,9 @@ function applyOverlayToSingleLine(baseLine, lineIdx, state) {
     for (const [varName, spec] of state.shiftedPtrs.entries()) {
       const escVar = escapeRegExp(varName);
       if (spec.declType && lineIdx === 0) {
-        const paramRe = new RegExp(`\\b(?:void\\s*\\*|uint64_t|int64_t|uintptr_t)\\s+${escVar}\\b`);
-        line = line.replace(
-          paramRe,
-          `${spec.declType} *__shifted(${spec.declType}, 0x${Math.abs(spec.shiftOffset || 0).toString(16)}) ${varName}`
-        );
+        const paramRe = new RegExp(`\\b(?:void\\s*\\*\\s*|(?:uint64_t|int64_t|uintptr_t)\\s+)${escVar}\\b`);
+        const shiftedDecl = `${spec.declType} *__shifted(${spec.declType}, 0x${Math.abs(spec.shiftOffset || 0).toString(16)}) ${varName}`;
+        line = line.replace(paramRe, () => shiftedDecl);
       }
       if (spec.memberName && Number.isFinite(spec.rawAccessOffset)) {
         const off = spec.rawAccessOffset;
@@ -78,7 +111,8 @@ function applyOverlayToSingleLine(baseLine, lineIdx, state) {
           `\\*\\s*\\([^()]+\\*\\s*\\)\\s*\\(\\s*${escVar}\\s*\\${sign}\\s*(?:${escapeRegExp(absHex)}|${Math.abs(off)})\\s*\\)`,
           'g'
         );
-        line = line.replace(shiftedDerefRe, `ADJ(${varName})->${spec.memberName}`);
+        const adjReplacement = `ADJ(${varName})->${spec.memberName}`;
+        line = replaceOutsideStringsAndComments(line, shiftedDerefRe, () => adjReplacement);
       }
     }
   }
@@ -91,43 +125,66 @@ function applyOverlayToSingleLine(baseLine, lineIdx, state) {
         `\\b(?:(?:const|unsigned|signed|struct|union|enum)\\s+)*[A-Za-z_][A-Za-z0-9_]*\\s*(?:\\*\\s*)*(?=${escSym}\\b)`,
         'g'
       );
-      line = line.replace(declRe, (match) => {
-        // Avoid replacing C control keywords like `return `, `if `, `else `
+      line = replaceOutsideStringsAndComments(line, declRe, (match, offset, fullStr) => {
         const trimmed = match.trim();
-        if (
-          trimmed === 'return' ||
-          trimmed === 'else' ||
-          trimmed === 'goto' ||
-          trimmed === 'case' ||
-          trimmed === 'sizeof'
-        ) {
+        if (C_CONTROL_KEYWORDS.has(trimmed)) return match;
+        // Must appear in a declaration position (start of line, or after '(', ',', ';', '{')
+        let p = offset - 1;
+        while (p >= 0 && /\s/.test(fullStr[p])) p--;
+        const prevCh = p >= 0 ? fullStr[p] : '';
+        if (prevCh !== '' && prevCh !== '(' && prevCh !== ',' && prevCh !== ';' && prevCh !== '{') {
           return match;
+        }
+        // Avoid matching binary multiplication like `if (a * x0)` or `foo(a * x0)`
+        if (prevCh === '(') {
+          let q = p - 1;
+          while (q >= 0 && /\s/.test(fullStr[q])) q--;
+          let qStart = q;
+          while (qStart >= 0 && /[A-Za-z0-9_]/.test(fullStr[qStart])) qStart--;
+          const beforeParen = fullStr.slice(qStart + 1, q + 1);
+          if (C_CONTROL_KEYWORDS.has(beforeParen)) return match;
+        }
+        if (/\s\*\s/.test(match)) {
+          const firstWord = trimmed.split(/\s+/)[0];
+          if (!/^(?:const|unsigned|signed|struct|union|enum|void|char|short|int|long|float|double|bool|_Bool|id|SEL|Class|BOOL|size_t|ssize_t|uintptr_t|intptr_t|ptrdiff_t|u?int(?:8|16|32|64)_t)$/.test(firstWord) && !firstWord.endsWith('_t')) {
+            return match;
+          }
         }
         return newType.endsWith('*') ? `${newType}` : `${newType} `;
       });
     }
   }
 
-  // 4. Identifier renames (single-pass token replacement to prevent chained collisions)
+  // 4. Identifier renames (single-pass token replacement, skipping strings, comments, and member accesses)
   if (state.renames.size > 0) {
-    line = line.replace(IDENT_RE, (tok) => (state.renames.has(tok) ? state.renames.get(tok) : tok));
+    line = replaceOutsideStringsAndComments(line, IDENT_RE, (tok, offset, fullStr) => {
+      if (!state.renames.has(tok)) return tok;
+      let p = offset - 1;
+      while (p >= 0 && /\s/.test(fullStr[p])) p--;
+      if (p >= 0 && fullStr[p] === '.') return tok;
+      if (p >= 1 && fullStr[p] === '>' && fullStr[p - 1] === '-') return tok;
+      return state.renames.get(tok);
+    });
   }
 
-  // 5. Display hints (Enum / Bitmask / Hex / Dec / Sign flip)
+  // 5. Display hints (Enum / Bitmask / Hex / Dec / Sign flip) with word boundaries
   if (state.displayHints.size > 0) {
     for (const [key, hint] of state.displayHints.entries()) {
       if (hint.lineIndex !== undefined && hint.lineIndex !== lineIdx) continue;
+      let lit = null;
+      let numVal = null;
       if (hint.literalText) {
-        const replacement = formatDisplayHint(hint.numericValue, hint);
-        if (replacement) {
-          line = line.replace(hint.literalText, replacement);
-        }
+        lit = String(hint.literalText);
+        numVal = hint.numericValue !== undefined ? hint.numericValue : Number(lit);
       } else if (key.startsWith(`L${lineIdx}:`)) {
-        const lit = key.slice(`L${lineIdx}:`.length);
-        const num = Number(lit);
-        const replacement = formatDisplayHint(num, hint);
+        lit = key.slice(`L${lineIdx}:`.length);
+        numVal = hint.numericValue !== undefined ? hint.numericValue : Number(lit);
+      }
+      if (lit) {
+        const replacement = formatDisplayHint(numVal, hint);
         if (replacement) {
-          line = line.replace(lit, replacement);
+          const litRe = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(lit)}(?![A-Za-z0-9_])`);
+          line = replaceOutsideStringsAndComments(line, litRe, () => replacement);
         }
       }
     }
@@ -275,8 +332,19 @@ export class PostEmitOverlayEngine {
     } else {
       this.renames.set(oldName, String(newName));
     }
-    const lines = this.symbolLineIndex.get(oldName) || [];
-    return this._reprojectLines(lines);
+    const lineSet = new Set(this.symbolLineIndex.get(oldName) || []);
+    for (const [k, label] of this.structFields.entries()) {
+      const sep = k.indexOf(':');
+      if (sep <= 0) continue;
+      const baseVar = k.slice(0, sep);
+      if (label === oldName || baseVar === oldName) {
+        const baseLines = this.symbolLineIndex.get(baseVar);
+        if (baseLines) {
+          for (const idx of baseLines) lineSet.add(idx);
+        }
+      }
+    }
+    return this._reprojectLines(Array.from(lineSet));
   }
 
   setTypeOverride(sym, newType) {
@@ -303,9 +371,14 @@ export class PostEmitOverlayEngine {
 
   setDisplayHint(lineIndex, literalText, hint) {
     const idx = Number(lineIndex);
-    const key = `L${idx}:${literalText}`;
-    if (!hint) this.displayHints.delete(key);
-    else this.displayHints.set(key, { ...hint, lineIndex: idx, literalText });
+    const lit = String(literalText);
+    const key = `L${idx}:${lit}`;
+    if (!hint) {
+      this.displayHints.delete(key);
+    } else {
+      const numericValue = hint.numericValue !== undefined ? hint.numericValue : Number(lit);
+      this.displayHints.set(key, { ...hint, lineIndex: idx, literalText: lit, numericValue });
+    }
     return this._reprojectLines([idx]);
   }
 

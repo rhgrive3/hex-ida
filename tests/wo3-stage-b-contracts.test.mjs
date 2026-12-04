@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { ProgramIndex, KIND } from '../js/program.js';
+import { WorkBudget } from '../js/platform/work-budget.js';
 import { EVIDENCE, evidenceKind, isIdentifying } from '../js/evidence.js';
 import { pinpointFunction } from '../js/pinpoint/location-function.js';
 import { goalFromPreset } from '../js/goals.js';
@@ -33,8 +34,8 @@ test('WO-3 L6: EVIDENCE table has zero inference entries with id=true; fn-callee
   assert.equal(EVIDENCE['fn-callee-candidate']?.id, false);
   assert.equal(EVIDENCE['fn-va-locality-core']?.kind, 'inference');
   assert.equal(EVIDENCE['fn-va-locality-core']?.id, false);
-  assert.equal(EVIDENCE['fn-callee-match']?.kind, 'fact');
-  assert.equal(EVIDENCE['fn-callee-match']?.id, true);
+  assert.equal(EVIDENCE['fn-callee-match']?.kind, 'inference');
+  assert.equal(EVIDENCE['fn-callee-match']?.id, false);
 
   for (const [code, meta] of Object.entries(EVIDENCE)) {
     if (meta.kind === 'inference') {
@@ -110,6 +111,7 @@ test('WO-3 L6: Pinpoint BFS emits fn-callee-candidate (inference, id:false) for 
 
   const allEv = res.candidates.flatMap((c) => c.evidence || []);
   const rate = computeFactFromCandidateRate(allEv);
+  assert.ok(rate.candidateDerived >= 1, 'denominator candidateDerived must be non-zero');
   assert.equal(rate.rate, 0, 'fact_from_candidate_rate must be 0');
 });
 
@@ -123,4 +125,72 @@ test('WO-3 L7: poolCorrelatedEvidence max-pools correlated graph-edge codes with
   ]);
   assert.equal(pooled.length, 2);
   assert.deepEqual(pooled.map((x) => x.code).sort(), ['fn-callee-match', 'fn-string-ref']);
+});
+
+test('WO-3 #9933: multi-hop BFS preserves pathProven=false across 2nd hop (no candidate->proven promotion), uses baseLr for inheritedLogOdds, and propagates bfsBudget to callersOf', async () => {
+  const fnSeed = 0x4000n;
+  const fnHop1Cand = 0x5000n;
+  const fnHop2Direct = 0x6000n;
+
+  const symbols = {
+    functionCount: 100,
+    functionAt(addr) {
+      const a = BigInt(addr);
+      if (a >= fnSeed && a < fnSeed + 0x100n) return { start: fnSeed, end: fnSeed + 0x100n };
+      if (a >= fnHop1Cand && a < fnHop1Cand + 0x100n) return { start: fnHop1Cand, end: fnHop1Cand + 0x100n };
+      if (a >= fnHop2Direct && a < fnHop2Direct + 0x100n) return { start: fnHop2Direct, end: fnHop2Direct + 0x100n };
+      return null;
+    },
+    nameAt: () => null,
+  };
+
+  // fnHop2Direct --(direct)--> fnHop1Cand --(address-taken candidate)--> fnSeed
+  const program = new ProgramIndex({
+    vmAddr: 0x4000n,
+    callFrom: BigUint64Array.from([0x6010n]),
+    callTo: BigUint64Array.from([fnHop1Cand]),
+    callKind: Uint8Array.from([0]),
+    refFrom: BigUint64Array.from([0x5010n]),
+    refTo: BigUint64Array.from([fnSeed]),
+    refKind: Uint8Array.from([0]),
+  }, symbols);
+
+  const goal = goalFromPreset('money');
+  const ranked = [{
+    addr: fnSeed,
+    name: null,
+    score: 12,
+    reasons: [{ code: 'string-ref', points: 12, detail: 'coin' }],
+    strings: [{ addr: 0x9000n, text: 'coin_count %d', score: 0.9, users: 1 }],
+  }];
+
+  const res = await pinpointFunction({ goal, ranked, program, symbols, functionCount: 100, maxCallerHops: 3 });
+  const hop1 = res.candidates.find((c) => c.addr === fnHop1Cand);
+  const hop2 = res.candidates.find((c) => c.addr === fnHop2Direct);
+  assert.ok(hop1, '1-hop candidate caller must be discovered');
+  assert.ok(hop2, '2-hop caller via candidate path must be discovered');
+
+  const hop1Ev = hop1.evidence.find((e) => e.code === 'fn-callee-candidate');
+  const hop2Ev = hop2.evidence.find((e) => e.code === 'fn-callee-candidate');
+  assert.ok(hop1Ev, '1-hop address-taken caller must emit fn-callee-candidate');
+  assert.ok(hop2Ev, '2-hop caller reached through candidate edge must remain fn-callee-candidate');
+  assert.equal(hop2.evidence.some((e) => e.code === 'fn-callee-match'), false, 'must NOT implicitly promote 2-hop candidate path to fn-callee-match');
+  assert.equal(hop2Ev.detail?.confidence, 'candidate');
+  assert.equal(hop2Ev.detail?.candidate, true);
+  // inheritedLogOdds must use baseLr (1.85), so hop2 strength <= hop1.strength * 0.72
+  assert.ok(hop2Ev.strength <= hop1Ev.strength * 0.72 + 1e-9, `hop2 strength (${hop2Ev.strength}) must decay using baseLr=1.85 from hop1 (${hop1Ev.strength})`);
+
+  // Verify bfsBudget is forwarded to program.callersOf and exhaustion sets partial=true
+  const tinyBudget = new WorkBudget({ maxUnits: 1 });
+  const budgetedRes = await pinpointFunction({
+    goal,
+    ranked,
+    program,
+    symbols,
+    functionCount: 100,
+    maxCallerHops: 3,
+    callerWorkBudget: tinyBudget,
+  });
+  assert.equal(budgetedRes.partial, true, 'exhausted callerWorkBudget passed to callersOf must set partial=true');
+  assert.equal(tinyBudget.exhausted, true);
 });

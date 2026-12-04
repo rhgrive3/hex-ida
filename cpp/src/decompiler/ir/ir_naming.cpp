@@ -20,6 +20,15 @@ static inline bool is_ident_char(char c) {
   return is_ident_start(c) || is_digit(c);
 }
 
+static inline bool is_valid_c_ident(const char* s, uint32_t len) {
+  if (!s || len == 0u) return false;
+  if (!is_ident_start(s[0])) return false;
+  for (uint32_t i = 1u; i < len; ++i) {
+    if (!is_ident_char(s[i])) return false;
+  }
+  return !is_reserved_c_cpp_keyword(s, len);
+}
+
 static inline uint32_t cstr_len(const char* s) {
   if (!s) return 0u;
   uint32_t n = 0u;
@@ -110,7 +119,9 @@ static const char* kReservedKeywords[] = {
     "double", "else", "enum", "extern", "float", "for", "goto", "if",
     "inline", "int", "long", "register", "restrict", "return", "short",
     "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
-    "unsigned", "void", "volatile", "while", "_Bool", "_Complex", "_Imaginary",
+    "unsigned", "void", "volatile", "while", "_Alignas", "_Alignof", "_Atomic",
+    "_Bool", "_Complex", "_Generic", "_Imaginary", "_Noreturn", "_Static_assert",
+    "_Thread_local",
     // C++ keywords
     "alignas", "alignof", "asm", "bool", "catch", "class", "const_cast",
     "constexpr", "decltype", "delete", "dynamic_cast", "explicit", "export",
@@ -143,6 +154,8 @@ static bool is_name_used_in_scope(
 static bool inst_produces_local_var(const IrInst& ins) {
   if (ins.dead || ins.inlined) return false;
   switch (ins.op) {
+    case OP_ATOMIC_STORE:
+      return ins.reg_class == REG_CLASS_GP;
     case OP_NOP:
     case OP_PARAM:
     case OP_CALLEE_SAVED:
@@ -152,7 +165,7 @@ static bool inst_produces_local_var(const IrInst& ins) {
     case OP_FLAG_TST:
     case OP_FP_CMP:
     case OP_MEM_STORE:
-    case OP_ATOMIC_STORE:
+    case OP_EXCLUSIVE_CLEAR:
     case OP_TAILCALL:
     case OP_SWITCH:
     case OP_TRAP:
@@ -332,22 +345,58 @@ void assign_ir_names(
   out_table->til_name_count = 0u;
   out_table->collision_count = 0u;
 
+  auto is_objc_msgsend_stub = [](const char* raw, uint32_t raw_len) -> bool {
+    if (!raw || raw_len == 0u) return false;
+    uint32_t off = (raw[0] == '_') ? 1u : 0u;
+    const char* pfx = "objc_msgSend$";
+    constexpr uint32_t pfx_len = 13u;
+    if (raw_len <= off + pfx_len) return false;
+    for (uint32_t k = 0u; k < pfx_len; ++k) {
+      if (raw[off + k] != pfx[k]) return false;
+    }
+    for (uint32_t k = off + pfx_len; k < raw_len; ++k) {
+      const char ch = raw[k];
+      const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                      (ch >= '0' && ch <= '9') || ch == '_' || ch == ':';
+      if (!ok) return false;
+    }
+    return true;
+  };
+  auto sanitize_sym = [](const char* raw, uint32_t raw_len, char* dst, uint32_t cap) -> uint16_t {
+    uint32_t len = sanitize_identifier(raw, raw_len, dst, cap);
+    if (len == 0u) {
+      len = copy_str(dst, cap, "sym", 3u);
+    }
+    if (is_reserved_c_cpp_keyword(dst, len) && len + 2u < cap) {
+      dst[len++] = '_';
+      dst[len++] = '1';
+      dst[len] = '\0';
+    }
+    return static_cast<uint16_t>(len);
+  };
+
   // 1. Resolve function name (UserDecompileContext -> TIL -> default_func_name -> sub_<addr>).
+  // A self-call reuses the function name only when the source name was already
+  // a valid C identifier; a sanitized display name is not a callable symbol.
+  bool func_name_is_c_ident = false;
   if (user_ctx && user_ctx->has_func_name()) {
-    out_table->func_name_len = static_cast<uint16_t>(
-        copy_str(out_table->func_name, kIrSymbolCap, user_ctx->func_name, user_ctx->func_name_len));
+    func_name_is_c_ident = is_valid_c_ident(user_ctx->func_name, user_ctx->func_name_len);
+    out_table->func_name_len =
+        sanitize_sym(user_ctx->func_name, user_ctx->func_name_len, out_table->func_name, kIrSymbolCap);
     out_table->func_renamed_by_user = 1u;
   } else {
     uint32_t til_len = 0u;
     const char* til_fn = (cfg.func_addr != 0ULL) ? lookup_til_addr_sym(til_syms, cfg.func_addr, &til_len) : nullptr;
     if (til_fn && til_len > 0u) {
-      out_table->func_name_len = static_cast<uint16_t>(
-          copy_str(out_table->func_name, kIrSymbolCap, til_fn, til_len));
+      func_name_is_c_ident = is_valid_c_ident(til_fn, til_len);
+      out_table->func_name_len =
+          sanitize_sym(til_fn, til_len, out_table->func_name, kIrSymbolCap);
       out_table->func_named_by_til = 1u;
       out_table->til_name_count++;
     } else if (cfg.default_func_name && cfg.default_func_name_len > 0u) {
-      out_table->func_name_len = static_cast<uint16_t>(
-          copy_str(out_table->func_name, kIrSymbolCap, cfg.default_func_name, cfg.default_func_name_len));
+      func_name_is_c_ident = is_valid_c_ident(cfg.default_func_name, cfg.default_func_name_len);
+      out_table->func_name_len =
+          sanitize_sym(cfg.default_func_name, cfg.default_func_name_len, out_table->func_name, kIrSymbolCap);
     } else {
       out_table->func_name_len = static_cast<uint16_t>(
           format_addr_fallback(out_table->func_name, kIrSymbolCap, "sub_", cfg.func_addr));
@@ -537,15 +586,25 @@ void assign_ir_names(
 
       const char* user_sym = (user_ctx && addr != 0ULL) ? user_ctx->lookup_name(addr) : nullptr;
       if (user_sym && user_sym[0] != '\0') {
-        cent.name_len = static_cast<uint16_t>(copy_str(cent.name, kIrSymbolCap, user_sym, cstr_len(user_sym)));
+        const uint32_t ulen = cstr_len(user_sym);
+        cent.name_len = is_objc_msgsend_stub(user_sym, ulen)
+            ? static_cast<uint16_t>(copy_str(cent.name, kIrSymbolCap, user_sym, ulen))
+            : sanitize_sym(user_sym, ulen, cent.name, kIrSymbolCap);
         cent.from_user_ctx = 1u;
       } else {
         uint32_t til_slen = 0u;
         const char* til_sym = (addr != 0ULL) ? lookup_til_addr_sym(til_syms, addr, &til_slen) : nullptr;
         if (til_sym && til_slen > 0u) {
-          cent.name_len = static_cast<uint16_t>(copy_str(cent.name, kIrSymbolCap, til_sym, til_slen));
+          cent.name_len = is_objc_msgsend_stub(til_sym, til_slen)
+              ? static_cast<uint16_t>(copy_str(cent.name, kIrSymbolCap, til_sym, til_slen))
+              : sanitize_sym(til_sym, til_slen, cent.name, kIrSymbolCap);
           cent.from_til = 1u;
           out_table->til_name_count++;
+        } else if (ins.op != OP_ADDR_GLOBAL && cfg.func_addr != 0ULL && addr == cfg.func_addr &&
+                   out_table->func_name_len > 0u && func_name_is_c_ident &&
+                   is_valid_c_ident(out_table->func_name, out_table->func_name_len)) {
+          cent.name_len = static_cast<uint16_t>(
+              copy_str(cent.name, kIrSymbolCap, out_table->func_name, out_table->func_name_len));
         } else {
           const char* pfx = (ins.op == OP_ADDR_GLOBAL) ? "unk_" : "sub_";
           cent.name_len = static_cast<uint16_t>(format_addr_fallback(cent.name, kIrSymbolCap, pfx, addr));

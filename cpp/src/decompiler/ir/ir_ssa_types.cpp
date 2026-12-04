@@ -117,12 +117,43 @@ struct SsaSolverCtx {
 
   uint32_t* inst_call_meta;  // [value_count] call_sites index or kNoVal
 
+  // Entry GP registers have one SSA parameter each; cache the proof so
+  // multiple conversions of one argument do not repeatedly walk its uses.
+  uint8_t w_only_param[kNumGpRegs]{};
   uint32_t work_budget;
   uint32_t max_iterations;
   TypePropStats stats;
 
   inline bool valid_val(uint32_t v) const {
     return v != kNoVal && v < value_count && fn->insts[v].dead == 0u;
+  }
+
+  bool only_explicit_w_fp_reads(uint32_t v) {
+    const IrInst& param = fn->insts[v];
+    if (param.op != OP_PARAM || param.block != 0u || param.reg_class != REG_CLASS_GP ||
+        param.imm >= kNumGpRegs || param.slot != reg_slot_gp(static_cast<uint8_t>(param.imm))) {
+      return false;
+    }
+    uint8_t& cached = w_only_param[param.imm];
+    if (cached != 0u) return cached == 2u;
+    cached = 1u;
+    // Call snapshots and external ABI argument metadata may carry this
+    // value without listing it among the instruction's explicit operands.
+    if (fn->num_call_snaps != 0u || (config && config->call_site_count != 0u)) return false;
+    if (fn->terms) {
+      for (uint32_t b = 0u; b < fn->num_blocks; ++b) {
+        const BlockTerm& term = fn->terms[b];
+        if (term.val == v && !(term.op == TERM_RET && !fn->has_ret_val)) return false;
+      }
+    }
+    for (uint32_t i = use_off[v]; i < use_off[v + 1u]; ++i) {
+      const IrInst& use = fn->insts[use_ids[i]];
+      const bool numeric = use.op == OP_FP_SCVTF || use.op == OP_FP_UCVTF;
+      const bool bit_move = use.op == OP_FP_MOV && use.subop == FP_MOV_FROM_GP && use.width == 32u;
+      if ((!numeric && !bit_move) || use.imm != 32u || use.src0 != v) return false;
+    }
+    cached = 2u;
+    return true;
   }
 
   inline bool is_const(uint32_t v) const {
@@ -672,7 +703,12 @@ struct SsaSolverCtx {
       case OP_FP_SCVTF:
       case OP_FP_UCVTF: {
         constrain(dst, fp_type_for_bits(fp_op_bits(ins)), TypeSource::INFERRED);
-        if (is_int_bits(ins.imm)) {
+        // The conversion's numeric interpretation applies to this read,
+        // not to a different-width SSA carrier. In particular SCVTF ..., Wn
+        // must not narrow the shared Xn value needed by FMOV ..., Xn.
+        if (valid_val(a0) && is_int_bits(ins.imm) &&
+            (fn->insts[a0].width == ins.imm ||
+             (ins.imm == 32u && only_explicit_w_fp_reads(a0)))) {
           const uint16_t gb = static_cast<uint16_t>(ins.imm);
           constrain(a0, ins.op == OP_FP_SCVTF ? IrType::int_n(gb) : IrType::uint_n(gb),
                     TypeSource::INFERRED);

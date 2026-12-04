@@ -2,7 +2,17 @@
   "owner": "COMMON",
   "tests": [
     {
+      "path": "tests/a3-type-var-edit-undo.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/abort-reason-preservation.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/accuracy-reuse.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
     },
@@ -7095,6 +7105,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/patch-decompile-sync.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/patch-emulate-ux.test.mjs",
       "runner": "node-test",
       "lane": "pr-full"
@@ -8839,13 +8854,7 @@
     {
       "path": "tests/phase11/dex/dex-class-data-field-index-3729.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/dex-class-def-offsets-3751.test.mjs",
@@ -9083,13 +9092,7 @@
     {
       "path": "tests/phase11/dex/issue-7896-synchronized-native-monitor.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/issue-7975-div-int-exception-authority.test.mjs",
@@ -18855,6 +18858,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ux-code-viewport-and-boot.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ux-review-52-ios-arm64-signatures.test.mjs",
       "runner": "node-test",
       "lane": "nightly",
@@ -18886,6 +18894,11 @@
         "owner": "COMMON",
         "expires": "2026-12-31"
       }
+    },
+    {
+      "path": "tests/ux-search-xref-explorer-reliability.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/v6-arm64e-pac-ldur.test.mjs",
@@ -19595,6 +19608,46 @@
     },
     {
       "path": "tests/workspace-resilience.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-mobile-responsive-layout.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-lang-class-details.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-mobile-touch-actions.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-a5-cancel-classtree-pinpoint.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-arch-symmetry-and-i18n.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ai/a6-error-history-safety.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-omnibox-offset-and-selection.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-persistence-recovery-interop.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     }

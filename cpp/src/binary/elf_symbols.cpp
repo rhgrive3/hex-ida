@@ -85,6 +85,8 @@ HexStatus hex_elf_extract_symbols(
   uint32_t first_unterminated_off = str_bytes_len;
   uint32_t non_nul_lo = 0u;
   uint32_t non_nul_hi = 0u;
+  uint32_t recent_lo = 0u;
+  uint32_t recent_hi = 0u;
 
   for (uint32_t i = 0u; i < count; ++i) {
     const uint8_t* entry = sym_bytes + static_cast<size_t>(i) * static_cast<size_t>(ent_size);
@@ -134,6 +136,11 @@ HexStatus hex_elf_extract_symbols(
           const uint32_t known = non_nul_hi - name_off;
           len = (known < scan_limit) ? known : scan_limit;
         }
+        if (name_off >= recent_lo && name_off < recent_hi) {
+          const uint32_t known = recent_hi - name_off;
+          const uint32_t capped = (known < scan_limit) ? known : scan_limit;
+          if (capped > len) len = capped;
+        }
         while (len < scan_limit && s[len] != 0u) {
           ++len;
         }
@@ -151,6 +158,13 @@ HexStatus hex_elf_extract_symbols(
           } else if (len > (non_nul_hi - non_nul_lo)) {
             non_nul_lo = name_off;
             non_nul_hi = end_off;
+          }
+          if (name_off <= recent_hi && end_off >= recent_lo) {
+            if (name_off < recent_lo) recent_lo = name_off;
+            if (end_off > recent_hi) recent_hi = end_off;
+          } else {
+            recent_lo = name_off;
+            recent_hi = end_off;
           }
         }
         if (len == scan_limit) {

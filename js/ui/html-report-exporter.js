@@ -54,6 +54,7 @@ function formatAddress(raw) {
 }
 
 function toSafeCount(val, fallback = 0) {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return fallback;
   const n = Number(val);
   return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : fallback;
 }
@@ -225,13 +226,17 @@ const REPORT_SCRIPT = [
  * @returns {{ html: string, bytes: number, truncated: boolean, stats: object }}
  */
 export function exportHtmlReport(model = {}, options = {}) {
+  model = (model && typeof model === 'object') ? model : {};
+  options = (options && typeof options === 'object') ? options : {};
   const maxBytes = Number.isSafeInteger(options.maxBytes) && options.maxBytes > 0
     ? options.maxBytes
     : DEFAULT_MAX_HTML_BYTES;
 
-  const generatedAt = options.generatedAt instanceof Date
-    ? options.generatedAt.toISOString()
-    : (options.generatedAt ? String(options.generatedAt) : new Date().toISOString());
+  const providedTime = options.generatedAt;
+  const explicitTime = providedTime instanceof Date
+    ? (Number.isFinite(providedTime.getTime()) ? providedTime.toISOString() : null)
+    : (providedTime ? String(providedTime) : null);
+  const generatedAt = explicitTime ?? new Date().toISOString();
 
   const fileInfo = {
     name: String(model?.fileInfo?.name || model?.binaryName || 'untitled'),
@@ -306,7 +311,9 @@ export function exportHtmlReport(model = {}, options = {}) {
 
   const baseBytes = utf8ByteLength(prefix) + utf8ByteLength(suffix);
   const bannerBytes = utf8ByteLength(truncBanner);
-  const contentBudget = maxBytes - baseBytes - bannerBytes;
+  const fullBudget = maxBytes - baseBytes;
+  const truncBudget = maxBytes - baseBytes - bannerBytes;
+  let contentBudget = fullBudget;
 
   const stats = {
     totalFunctions: functions.length,
@@ -419,7 +426,16 @@ export function exportHtmlReport(model = {}, options = {}) {
   );
 
   if (baseBytes > maxBytes) truncated = true;
-  const html = prefix + bodyChunks.join('') + (truncated ? truncBanner : '') + suffix;
+  if (truncated && usedContentBytes > truncBudget) {
+    while (bodyChunks.length >= 3 && usedContentBytes > truncBudget) {
+      const closeH = bodyChunks.pop();
+      const rowsH = bodyChunks.pop();
+      const openH = bodyChunks.pop();
+      usedContentBytes -= utf8ByteLength(openH) + utf8ByteLength(rowsH) + utf8ByteLength(closeH);
+    }
+  }
+  const includeBanner = truncated && (baseBytes + usedContentBytes + bannerBytes <= maxBytes);
+  const html = prefix + bodyChunks.join('') + (includeBanner ? truncBanner : '') + suffix;
   const bytes = utf8ByteLength(html);
 
   return { html, bytes, truncated, stats };

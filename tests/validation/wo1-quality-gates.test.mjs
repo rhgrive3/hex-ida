@@ -3,6 +3,7 @@ import test from 'node:test';
 import { validateGoldenRebaseline } from '../../tools/validation/golden-rebaseline-gate.mjs';
 import { checkJsDecompilerFreeze } from '../../tools/validation/js-decompiler-freeze.mjs';
 import { analyzeDecompiledC, measureGoldenManifest } from '../../tools/decompiler/quality/measure.mjs';
+import { extractCallerStackStoreOffsets, verifyDarwinOracle } from '../../tools/abi/gen-darwin-oracle.mjs';
 
 test('G-GOLDEN: rejects golden manifest edits without CHANGE.json or with quality regression', () => {
   assert.equal(validateGoldenRebaseline({ changedFiles: ['cpp/src/foo.cpp'] }).ok, true);
@@ -61,4 +62,101 @@ test('Stage Q measure.mjs C-lexer detects undeclared identifiers, empty blocks, 
 
   const golden = measureGoldenManifest({ runClang: false });
   assert.equal(golden.count, 45);
+});
+
+test('G-GOLDEN: enforces finite numbers, exact 15% boundary, and actual manifest.json bytes (#9930)', () => {
+  const nanMetric = validateGoldenRebaseline({
+    changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
+    changeData: {
+      before: { totalBytes: 10000, clangPass: 'not-a-number', undeclaredNames: 0 },
+      after: { totalBytes: 10000, clangPass: 45, undeclaredNames: 0 },
+    },
+  });
+  assert.equal(nanMetric.ok, false);
+
+  const exact15Drop = validateGoldenRebaseline({
+    changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
+    changeData: {
+      before: { totalBytes: 10000, clangPass: 45, undeclaredNames: 0 },
+      after: { totalBytes: 8500, clangPass: 45, undeclaredNames: 0 },
+    },
+  });
+  assert.equal(exact15Drop.ok, false);
+
+  const manifestMismatch = validateGoldenRebaseline({
+    changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
+    changeData: {
+      before: { totalBytes: 10000, clangPass: 45, undeclaredNames: 0 },
+      after: { totalBytes: 10000, clangPass: 45, undeclaredNames: 0 },
+    },
+    manifestData: { functions: [{ output_bytes: 9999 }] },
+  });
+  assert.equal(manifestMismatch.ok, false);
+
+  const manifestMatch = validateGoldenRebaseline({
+    changedFiles: ['tests/fixtures/decomp-golden/manifest.json', 'tests/fixtures/decomp-golden/CHANGE.json'],
+    changeData: {
+      before: { totalBytes: 10000, clangPass: 45, undeclaredNames: 0 },
+      after: { totalBytes: 9500, clangPass: 45, undeclaredNames: 0 },
+    },
+    manifestData: { functions: [{ output_bytes: 4000 }, { output_bytes: 5500 }] },
+  });
+  assert.equal(manifestMatch.ok, true);
+});
+
+test('G-JSDECOMP: forbids raising baseline maxLines relative to base (#9930)', () => {
+  const cur = checkJsDecompilerFreeze();
+  const raised = checkJsDecompilerFreeze({ maxLinesOverride: cur.maxLines + 5, baseMaxLinesOverride: cur.maxLines });
+  assert.equal(raised.ok, false);
+  const kept = checkJsDecompilerFreeze({ maxLinesOverride: cur.maxLines, baseMaxLinesOverride: cur.maxLines });
+  assert.equal(kept.ok, true);
+});
+
+test('Stage Q measure.mjs: handles multi-declarators, struct types, castCount, and missing .c fail-closed (#9930)', () => {
+  const sample = analyzeDecompiledC(`
+    int f(int a1) {
+      int a = 1, b = a1 + 2, *c = NULL;
+      struct Foo s;
+      while (true) {
+        if (sizeof(int) > 0) {
+          c = (int *)a1;
+          break;
+        }
+      }
+      return a + b + (int)s.x + *c;
+    }
+  `, { runClang: false });
+  assert.equal(sample.undeclaredCount, 0, `unexpected undeclared: ${sample.undeclaredNames.join(', ')}`);
+  assert.equal(sample.castCount, 2);
+
+  const missingGolden = measureGoldenManifest({ runClang: true });
+  assert.equal(missingGolden.ok, false);
+  assert.equal(missingGolden.missingSourceCount, 45);
+  assert.equal(missingGolden.clangPass, 0);
+});
+
+test('Darwin ABI oracle: parses stp/stur within caller bounds and fails closed when clang unavailable (#9937)', () => {
+  const fakeAsm = `
+_other:
+  str x0, [sp, #99]
+_caller:
+  stp x29, x30, [sp, #-16]!
+  stur x0, [sp]
+  stp x1, x2, [sp, #8]
+  bl _callee
+  str x3, [sp, #40]
+  ret
+  .cfi_endproc
+`;
+  assert.deepEqual(extractCallerStackStoreOffsets(fakeAsm), [0, 8, 16]);
+
+  const noClangFail = verifyDarwinOracle({ compileFn: () => ({ available: false, error: 'clang missing' }) });
+  assert.equal(noClangFail.ok, false);
+  assert.equal(noClangFail.clangAvailable, false);
+
+  const noClangAllowed = verifyDarwinOracle({
+    allowNoClang: true,
+    compileFn: () => ({ available: false, error: 'clang missing' }),
+  });
+  assert.equal(noClangAllowed.ok, true);
 });

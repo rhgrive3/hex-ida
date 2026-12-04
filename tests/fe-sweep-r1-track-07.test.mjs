@@ -406,13 +406,17 @@ test('T7-07 & T7-08: manualRecoveryController rejects invalid VAs without touchi
   // Updating an existing segment at MAX_MANUAL_SEGMENTS must succeed
   const fullSegments = [];
   for (let i = 0; i < MAX_MANUAL_SEGMENTS; i++) {
-    fullSegments.push({ startVa: `0x${(i * 4).toString(16)}`, byteLen: 4, kind: 1 });
+    // Leave room for the existing entry to grow right up to its neighbor.
+    fullSegments.push({ startVa: `0x${(i * 8).toString(16)}`, byteLen: 4, kind: 1 });
   }
   ctrl.loadState({ manualSegments: fullSegments });
   const updateRes = ctrl.addOrUpdateManualSegment({ startVa: '0x0', byteLen: 8, kind: 1 });
   assert.equal(updateRes.ok, true);
-  const overflowRes = ctrl.addOrUpdateManualSegment({ startVa: `0x${(MAX_MANUAL_SEGMENTS * 4).toString(16)}`, byteLen: 4, kind: 1 });
+  assert.equal(updateRes.entry.byteLen, 8);
+  assert.equal(ctrl.getState().manualSegments.length, MAX_MANUAL_SEGMENTS);
+  const overflowRes = ctrl.addOrUpdateManualSegment({ startVa: `0x${(MAX_MANUAL_SEGMENTS * 8).toString(16)}`, byteLen: 4, kind: 1 });
   assert.equal(overflowRes.ok, false);
+  assert.match(overflowRes.errors[0], /Manual segment limit reached/);
 });
 
 /* ── T7-09 & T7-10: export-interop BigInt/circular validation & null chunks in DWARF summary ── */

@@ -11,7 +11,7 @@
  * instructions, and terminates in a closed exit.
  */
 
-const RET_MN_RE = /^(?:ret|retaa|retab)$/;
+const RET_MN_RE = /^(?:ret|retaa|retab|retaasppc|retabsppc|retaasppcr|retabsppcr)$/;
 const TRAP_MN_RE = /^(?:brk|udf)$/;
 const CALL_MN_RE = /^(?:bl|blr|blraa|blrab|blraaz|blrabz)$/;
 const INDIRECT_BRANCH_MN_RE = /^(?:br|braa|brab|braaz|brabz)$/;
@@ -25,7 +25,7 @@ const GOT_LDR_TO_X16_17_RE = /^\s*x(?:16|17)\s*,\s*\[\s*x(?:16|17)(?:\s*,\s*#[^\
 const LITERAL_LDR_TO_X16_17_RE = /^\s*x(?:16|17)\s*,\s*(?:#|0x|[a-z_])/i;
 const DISQUALIFYING_COMPUTE_MN_RE = /^(?:sub|subs|madd|msub|mul|lsl|lsr|asr|orr|and|eor|bfm|ubfm|sbfm|addg|subg)$/;
 const COMPUTED_LOAD_MN_RE = /^(?:ldr|ldrb|ldrh|ldrsb|ldrsh|ldrsw|ldur|ldurb|ldurh|ldursb|ldursh|ldursw)$/;
-const CONTROL_FLOW_STOP_MN_RE = /^(?:b|b\.[a-z]{2}|cbz|cbnz|tbz|tbnz|bl|blr|blraa|blrab|blraaz|blrabz|br|braa|brab|braaz|brabz|ret|retaa|retab|brk|udf)$/;
+const CONTROL_FLOW_STOP_MN_RE = /^(?:b|b\.[a-z]{2}|cbz|cbnz|tbz|tbnz|bl|blr|blraa|blrab|blraaz|blrabz|br|braa|brab|braaz|brabz|ret|retaa|retab|retaasppc|retabsppc|retaasppcr|retabsppcr|brk|udf)$/;
 
 const NORETURN_PATTERNS = [
   /^_*stack_chk_fail(?:\b|$)/,
@@ -234,24 +234,27 @@ function isStrippedNoreturnTarget(targetAddr, range, symbols, depth = 0, visitin
   for (let step = 0; step < 24; step++) {
     const w = readRegionU32(region, cur);
     if (w == null) break;
-    // RET / RETAA / RETAB
-    if (w === 0xd65f03c0 || (w & 0xfffffbff) === 0xd65f0bff) {
+    // RET / RETAA / RETAB / RETAASPPC / RETABSPPC / RETAASPPCR / RETABSPPCR
+    if (((w & 0xfffffc1f) >>> 0) === 0xd65f0000 ||
+        ((w & 0xfffffbff) >>> 0) === 0xd65f0bff ||
+        ((w & 0xffdfe01f) >>> 0) === 0x5500001f ||
+        ((w & 0xfffffbe0) >>> 0) === 0xd65f0be0) {
       result = false;
       break;
     }
     // BRK #imm16 or UDF #imm16
-    if ((w & 0xffe0001f) === 0xd4200000 || (w & 0xffff0000) === 0x00000000) {
+    if (((w & 0xffe0001f) >>> 0) === 0xd4200000 || ((w & 0xffff0000) >>> 0) === 0x00000000) {
       result = true;
       break;
     }
     // B #imm26
-    if ((w & 0xfc000000) === 0x14000000) {
+    if (((w & 0xfc000000) >>> 0) === 0x14000000) {
       const bTarget = cur + BigInt(signExtend26(w)) * 4n;
       result = isStrippedNoreturnTarget(bTarget, range, symbols, depth + 1, active);
       break;
     }
     // BL #imm26
-    if ((w & 0xfc000000) === 0x94000000) {
+    if (((w & 0xfc000000) >>> 0) === 0x94000000) {
       const blTarget = cur + BigInt(signExtend26(w)) * 4n;
       if (isStrippedNoreturnTarget(blTarget, range, symbols, depth + 1, active)) {
         result = true;
@@ -260,9 +263,10 @@ function isStrippedNoreturnTarget(targetAddr, range, symbols, depth = 0, visitin
       cur += 4n;
       continue;
     }
-    // Conditional branches or indirect branches: fail-closed in 1-hop probe
-    if ((w & 0xff000010) === 0x54000000 || (w & 0x7e000000) === 0x34000000 ||
-        (w & 0x7e000000) === 0x36000000 || (w & 0xfe1ffc1f) === 0xd61f0000) {
+    // Conditional branches or indirect branches (including PAC braa/brab/braaz/brabz): fail-closed in 1-hop probe
+    if (((w & 0xff000010) >>> 0) === 0x54000000 || ((w & 0x7e000000) >>> 0) === 0x34000000 ||
+        ((w & 0x7e000000) >>> 0) === 0x36000000 || ((w & 0xfffffc1f) >>> 0) === 0xd61f0000 ||
+        ((w & 0xfffff81f) >>> 0) === 0xd61f081f || ((w & 0xfffff800) >>> 0) === 0xd71f0800) {
       result = false;
       break;
     }
@@ -325,9 +329,9 @@ function resolveJumpTableTargets(insn, model) {
  * Prove the end address of a function whose static extent is unproven (`fn.end == null`)
  * using entry-reachable CFG closure within `[range.start, range.end)`.
  *
- * @param {object} model  Semantic model from `buildSemanticModel` / `analyzeFunction`
- * @param {object} range  Range object `{ start, end, function? }`
- * @param {object} [symbols] SymbolIndex (used to resolve noreturn call targets)
+ * @param {any} model  Semantic model from `buildSemanticModel` / `analyzeFunction`
+ * @param {any} range  Range object `{ start, end, function? }`
+ * @param {any} [symbols] SymbolIndex (used to resolve noreturn call targets)
  * @returns {{ proven: true, provenEnd: bigint, reason: null, provenance: string } | { proven: false, reason: 'function-end-unproven' }}
  */
 export function proveFunctionEnd(model, range, symbols = null) {
@@ -491,42 +495,86 @@ export function proveFunctionEnd(model, range, symbols = null) {
  * Create a non-destructive shallow copy of `model` trimmed to `[start, provenEnd)`.
  * Keeps cached `model` and its nested arrays/objects intact.
  *
- * @param {object} model
+ * @param {any} model
  * @param {bigint|number|string} provenEnd
  * @returns {object}
  */
-export function trimModelToProvenEnd(model, provenEnd) {
+export function trimModelToProvenEnd(model, provenEnd, provenStart = null) {
   if (!model || typeof model !== 'object') return model;
   const endAddr = toBigIntOrNull(provenEnd);
   if (endAddr == null) return { ...model };
+  const startAddr = toBigIntOrNull(
+    provenStart ?? model.startAddress ?? model.start ?? model.entryAddress ?? model.function?.start ?? model.range?.start,
+  );
 
   const origInsns = Array.isArray(model.instructions) ? model.instructions : [];
   const instructions = origInsns.filter((insn) => {
     const addr = toBigIntOrNull(insn?.address);
-    return addr != null && addr < endAddr;
+    if (addr == null || addr >= endAddr) return false;
+    if (startAddr != null && addr < startAddr) return false;
+    return true;
   });
 
+  const startRow = instructions.length > 0
+    ? instructions[0].row
+    : model.startRow;
   const endRow = instructions.length > 0
     ? instructions[instructions.length - 1].row
     : model.endRow;
+  const rowInRange = (r) => (startRow == null || r >= startRow) && (endRow == null || r <= endRow);
 
   const trimBlockList = (list, reindex) => {
     if (!Array.isArray(list)) return list;
     const out = [];
-    for (const block of list) {
-      if (!block || block.startRow > endRow) continue;
-      if (block.endRow > endRow) {
-        const rows = Array.isArray(block.rows) ? block.rows.filter((r) => r <= endRow) : block.rows;
+    const oldToNew = new Map();
+    for (let i = 0; i < list.length; i++) {
+      const block = list[i];
+      if (!block) continue;
+      if (endRow != null && block.startRow > endRow) continue;
+      if (startRow != null && block.endRow < startRow) continue;
+      const needsClamp = (endRow != null && block.endRow > endRow) || (startRow != null && block.startRow < startRow);
+      const oldIdx = Number.isInteger(block.index) ? block.index : i;
+      if (needsClamp) {
+        const rows = Array.isArray(block.rows) ? block.rows.filter(rowInRange) : block.rows;
         if (Array.isArray(rows) && rows.length === 0) continue;
+        const clampedStart = Array.isArray(rows) && rows.length > 0
+          ? rows[0]
+          : (startRow != null ? Math.max(block.startRow, startRow) : block.startRow);
         const clampedEnd = Array.isArray(rows) && rows.length > 0
           ? rows[rows.length - 1]
-          : Math.min(block.endRow, endRow);
+          : (endRow != null ? Math.min(block.endRow, endRow) : block.endRow);
+        const newIdx = out.length;
+        oldToNew.set(oldIdx, newIdx);
+        oldToNew.set(i, newIdx);
         out.push(reindex
-          ? { ...block, index: out.length, endRow: clampedEnd, rows }
-          : { ...block, endRow: clampedEnd, rows });
+          ? { ...block, index: newIdx, startRow: clampedStart, endRow: clampedEnd, rows }
+          : { ...block, startRow: clampedStart, endRow: clampedEnd, rows });
       } else {
-        out.push(reindex ? { ...block, index: out.length } : { ...block });
+        const newIdx = out.length;
+        oldToNew.set(oldIdx, newIdx);
+        oldToNew.set(i, newIdx);
+        out.push(reindex ? { ...block, index: newIdx } : { ...block });
       }
+    }
+    const remapRefs = (arr) => {
+      if (!Array.isArray(arr)) return arr;
+      const mapped = [];
+      for (const ref of arr) {
+        if (typeof ref === 'number') {
+          const next = oldToNew.get(ref);
+          if (next != null) mapped.push(next);
+        } else if (ref && typeof ref === 'object' && typeof ref.index === 'number') {
+          const next = oldToNew.get(ref.index);
+          if (next != null) mapped.push({ ...ref, index: next });
+        } else {
+          mapped.push(ref);
+        }
+      }
+      return mapped;
+    };
+    for (const block of out) {
+      if (Array.isArray(block.succs)) block.succs = remapRefs(block.succs);
+      if (Array.isArray(block.preds)) block.preds = remapRefs(block.preds);
     }
     return out;
   };
@@ -535,23 +583,24 @@ export function trimModelToProvenEnd(model, provenEnd) {
   const semantic = trimBlockList(model.semantic, false);
 
   const filterByRow = (list) => (
-    Array.isArray(list) ? list.filter((item) => item == null || item.row == null || item.row <= endRow) : list
+    Array.isArray(list) ? list.filter((item) => item == null || item.row == null || rowInRange(item.row)) : list
   );
 
   const backEdges = Array.isArray(model.backEdges)
-    ? model.backEdges.filter((e) => e && e.from <= endRow && e.to <= endRow)
+    ? model.backEdges.filter((e) => e && rowInRange(e.from) && rowInRange(e.to))
     : model.backEdges;
 
   let flowByRow = model.flowByRow;
   if (model.flowByRow instanceof Map) {
     flowByRow = new Map();
     for (const [row, val] of model.flowByRow.entries()) {
-      if (row <= endRow) flowByRow.set(row, val);
+      if (rowInRange(row)) flowByRow.set(row, val);
     }
   }
 
   const trimmed = {
     ...model,
+    ...(startRow != null ? { startRow } : {}),
     endRow,
     instructions,
     basicBlocks,
@@ -567,7 +616,7 @@ export function trimModelToProvenEnd(model, provenEnd) {
   if (Array.isArray(semantic)) {
     trimmed.blockOfRow = (row) => semantic.find((b) => row >= b.startRow && row <= b.endRow) || null;
   } else if (typeof model.blockOfRow === 'function') {
-    trimmed.blockOfRow = (row) => (row <= endRow ? model.blockOfRow(row) : null);
+    trimmed.blockOfRow = (row) => (rowInRange(row) ? model.blockOfRow(row) : null);
   }
 
   return trimmed;

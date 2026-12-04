@@ -1302,16 +1302,49 @@ function exactLegacyConstantEntry(value, active, observation, depth, memo) {
   let cutOff = false;
   let childA = null;
   let childB = null;
-  if (def.op === LEGACY_OP.CONST || def.op === LEGACY_OP.ADDR) {
+  const applyArgModifier = (raw, arg, dstBits) => {
+    if (raw == null) return null;
+    if (!arg || (arg.shift == null && arg.extend == null)) return raw;
+    if (!Number.isSafeInteger(dstBits) || dstBits < 1 || dstBits > 64) return null;
+    let v = raw;
+    if (arg.extend != null) {
+      const extOp = String(typeof arg.extend === 'string' ? arg.extend : arg.extend.op ?? '').toLowerCase();
+      const extAmt = typeof arg.extend === 'object' && arg.extend.amount != null ? Number(arg.extend.amount) : 0;
+      if (!Number.isSafeInteger(extAmt) || extAmt < 0 || extAmt >= dstBits) return null;
+      const wMap = { uxtb: [8, false], uxth: [16, false], uxtw: [32, false], uxtx: [64, false], sxtb: [8, true], sxth: [16, true], sxtw: [32, true], sxtx: [64, true] };
+      const spec = wMap[extOp];
+      if (!spec) return null;
+      v = spec[1] ? BigInt.asIntN(spec[0], v) : BigInt.asUintN(spec[0], v);
+      v = BigInt.asUintN(dstBits, v << BigInt(extAmt));
+    }
+    if (arg.shift != null) {
+      const shOp = String(arg.shift.op ?? '').toLowerCase();
+      const shAmt = Number(arg.shift.amount ?? 0);
+      if (!Number.isSafeInteger(shAmt) || shAmt < 0 || shAmt >= dstBits) return null;
+      const u = BigInt.asUintN(dstBits, v);
+      const amt = BigInt(shAmt);
+      if (shOp === 'lsl') v = BigInt.asUintN(dstBits, u << amt);
+      else if (shOp === 'lsr') v = u >> amt;
+      else if (shOp === 'asr') v = BigInt.asUintN(dstBits, BigInt.asIntN(dstBits, u) >> amt);
+      else if (shOp === 'ror') v = amt === 0n ? u : BigInt.asUintN(dstBits, (u >> amt) | (u << (BigInt(dstBits) - amt)));
+      else return null;
+    }
+    return v;
+  };
+  const valueBits = Number(value.bits ?? 64);
+  const validValueBits = Number.isSafeInteger(valueBits) && valueBits > 0 && valueBits <= 128;
+  if (!validValueBits) {
+    result = null;
+  } else if (def.op === LEGACY_OP.CONST || def.op === LEGACY_OP.ADDR) {
     try { result = BigInt(def.extra?.value ?? def.extra?.target); } catch { result = null; }
   } else if (def.op === LEGACY_OP.MOV && def.args?.length === 1) {
     childA = exactLegacyConstantEntry(def.args[0]?.value, active, observation, depth + 1, memo);
     cutOff = childA.cutOff;
-    const inner = childA.result;
+    const inner = applyArgModifier(childA.result, def.args[0], valueBits);
     if (inner != null) {
-      if (def.sub === 'trunc') result = BigInt.asUintN(Number(value.bits || 64), inner);
+      if (def.sub === 'trunc') result = BigInt.asUintN(valueBits, inner);
       else if (def.sub === 'zext') {
-        const dstBits = Number(value.bits || 64);
+        const dstBits = valueBits;
         const srcBits = Number(def.args[0]?.bits || def.args[0]?.value?.bits || def.extra?.srcBits || 0);
         if (Number.isInteger(srcBits) && srcBits > 0 && srcBits <= dstBits) {
           result = BigInt.asUintN(dstBits, BigInt.asUintN(srcBits, inner));
@@ -1323,10 +1356,9 @@ function exactLegacyConstantEntry(value, active, observation, depth, memo) {
     childA = exactLegacyConstantEntry(def.args[0]?.value, active, observation, depth + 1, memo);
     childB = exactLegacyConstantEntry(def.args[1]?.value, active, observation, depth + 1, memo);
     cutOff = childA.cutOff || childB.cutOff;
-    const left = childA.result;
-    const right = childB.result;
+    const left = applyArgModifier(childA.result, def.args[0], valueBits);
+    const right = applyArgModifier(childB.result, def.args[1], valueBits);
     if (left != null && right != null) {
-      const bits = Number(value.bits || 64);
       if (def.sub === 'add') result = left + right;
       else if (def.sub === 'sub') result = left - right;
       else if (def.sub === 'mul') result = left * right;
@@ -1334,11 +1366,11 @@ function exactLegacyConstantEntry(value, active, observation, depth, memo) {
       else if (def.sub === 'or') result = left | right;
       else if (def.sub === 'xor') result = left ^ right;
       else if (def.sub === 'shl' || def.sub === 'lshr') {
-        if (Number.isSafeInteger(bits) && bits > 0 && right >= 0n && right < BigInt(bits)) {
-          result = def.sub === 'shl' ? (left << right) : (BigInt.asUintN(bits, left) >> right);
+        if (right >= 0n && right < BigInt(valueBits)) {
+          result = def.sub === 'shl' ? (left << right) : (BigInt.asUintN(valueBits, left) >> right);
         }
       }
-      if (result != null) result = BigInt.asUintN(bits, result);
+      if (result != null) result = BigInt.asUintN(valueBits, result);
     }
   }
   active.delete(value.id);
@@ -1376,10 +1408,12 @@ export function propagateExactLegacyConstants(projected, history = null) {
   for (const value of projected.values ?? []) {
     if (value.const != null) continue;
     const observation = { inputs:[], seen:new WeakSet(), unavailable:observer.records.length >= 1024 };
+    const valueBits = Number(value.bits ?? 64);
+    if (!Number.isSafeInteger(valueBits) || valueBits <= 0 || valueBits > 128) continue;
     const constant = exactLegacyConstant(value, new Set(), observation, 0, memo);
     if (constant != null) {
       const beforeConstant = value.const;
-      value.const = BigInt.asUintN(Number(value.bits || 64), constant);
+      value.const = BigInt.asUintN(valueBits, constant);
       if (history && !history.unavailable) {
         if (history.writes.length >= 4096) history.unavailable = true;
         else history.writes.push(Object.freeze({ object:value, key:'const', before:beforeConstant, after:value.const }));
@@ -2180,14 +2214,39 @@ function buildV2CompatFromLegacyModel(model, opts = {}) {
     rawNodes.push({ node, first, instructions });
   }
   if (!rawNodes.length) return null;
-  const blocks = rawNodes.map(({ node, first, instructions }) => ({
-    key: `legacy-block-${node.index}`,
-    startAddress: first,
-    instructions,
-    successors: node.succ
-      .filter((successor) => successor.to >= 0 && validNodeIndices.has(successor.to))
-      .map((successor) => ({ to: `legacy-block-${successor.to}`, kind: edgeKind(successor) })),
-  }));
+  const machineEffectsContext = opts.machineEffectsContext ?? {
+    pacRequested: opts.pacRequested ?? model.pacRequested ?? false,
+    pacEnabled: opts.pacEnabled ?? model.pacEnabled ?? false,
+  };
+  const lastInstructionHasUnknownControl = (instructions) => {
+    const last = instructions[instructions.length - 1];
+    if (!last?.decoded) return false;
+    try {
+      const origin = { instructionIds: ['probe'], byteRanges: [{ start: `0x${BigInt(last.address ?? 0n).toString(16)}`, end: `0x${(BigInt(last.address ?? 0n) + 4n).toString(16)}` }] };
+      const ctx = { ...machineEffectsContext, instructionId: 'probe', origin, mode: last.mode ?? 'a64' };
+      const lifted = ARM64_ARCHITECTURE.liftDecodedExact
+        ? ARM64_ARCHITECTURE.liftDecodedExact(last.decoded, ctx)
+        : ARM64_ARCHITECTURE.liftExact({ ...last.decoded, instructionId: 'probe', origin, mode: last.mode ?? 'a64' }, ctx);
+      return lifted == null || lifted.controlEffect?.kind === 'unknown';
+    } catch {
+      return false;
+    }
+  };
+  const blocks = rawNodes.map(({ node, first, instructions }) => {
+    const unknownTail = node.succ.some((s) => s.to >= 0 && validNodeIndices.has(s.to) && edgeKind(s) === 'fallthrough')
+      && lastInstructionHasUnknownControl(instructions);
+    return {
+      key: `legacy-block-${node.index}`,
+      startAddress: first,
+      instructions,
+      successors: node.succ
+        .filter((successor) => successor.to >= 0 && validNodeIndices.has(successor.to))
+        .map((successor) => {
+          const kind = edgeKind(successor);
+          return { to: `legacy-block-${successor.to}`, kind: unknownTail && kind === 'fallthrough' ? 'unknown' : kind };
+        }),
+    };
+  });
   const binaryId = String(opts.binaryId ?? model.binaryId ?? ephemeralBinaryId(model));
   const sliceId = String(opts.sliceId ?? model.sliceId ?? (isLightweightIdentityActive() ? nextLightweightId('migration-slice') : `migration-slice-${stableDigest({ binaryId, architecture: 'arm64' })}`));
   const abiAdapter = opts.abiAdapter ?? canonicalCompatibilityAbiAdapter(opts, binaryId, sliceId);
@@ -2204,10 +2263,7 @@ function buildV2CompatFromLegacyModel(model, opts = {}) {
     blocks,
     abiAdapter,
     rootDescriptorProvider: aapcs64RegionRootDescriptorProvider(opts, abiAdapter),
-    machineEffectsContext: opts.machineEffectsContext ?? {
-      pacRequested: opts.pacRequested ?? model.pacRequested ?? false,
-      pacEnabled: opts.pacEnabled ?? model.pacEnabled ?? false,
-    },
+    machineEffectsContext,
   }, {
     signal: opts.signal,
     functionReturn: {

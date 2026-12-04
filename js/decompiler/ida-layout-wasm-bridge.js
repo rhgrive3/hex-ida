@@ -135,7 +135,7 @@ export function polishLayoutWasm(recs, options = null) {
     bodyIndent = options.bodyIndent | 0;
   }
   const maxVarsPerLine = (options && Number.isInteger(options.maxVarsPerLine) && options.maxVarsPerLine >= 1)
-    ? (options.maxVarsPerLine >>> 0)
+    ? (Math.min(0xFFFFFFFF, options.maxVarsPerLine) >>> 0)
     : 4;
   const elideBraces = Boolean(options && options.elideBraces);
   if (elideBraces) optFlags |= HEX_LAYOUT_OPT_ELIDE_BRACES;

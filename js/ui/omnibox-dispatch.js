@@ -22,12 +22,22 @@ function isGoalCompilationUseful(compiled) {
 
 function clipNote(val) {
   const sVal = String(val || '').replace(/\s+/g, ' ').trim();
-  return sVal.length > 44 ? sVal.slice(0, 43) + '…' : sVal;
+  if (sVal.length <= 44) return sVal;
+  let end = 43;
+  const c = sVal.charCodeAt(end - 1);
+  if (c >= 0xd800 && c <= 0xdbff) end--;
+  return sVal.slice(0, end) + '…';
 }
 
 function safeBigInt(val) {
-  if (val == null) return null;
-  try { return BigInt(val); } catch { return null; }
+  if (typeof val === 'bigint') return val;
+  if (typeof val === 'number') return Number.isSafeInteger(val) ? BigInt(val) : null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    try { return BigInt(trimmed); } catch { return null; }
+  }
+  return null;
 }
 
 /**
@@ -125,6 +135,108 @@ export function buildOmniboxCandidatesSync(app, rawInput, deps = {}) {
         title: ja ? `AIに聞く: ${intent.value}` : `Ask AI: ${intent.value}`,
         subtitle: ja ? 'AI' : 'AI',
         query: intent.value,
+      }],
+      autoSelectFirst: true,
+      intent,
+      syncHandled: true,
+    };
+  }
+
+  if (intent.kind === 'invalid-address') {
+    const msg = intent.reason === 'invalid-file-offset'
+      ? (ja ? `不正なファイルオフセット形式です: ${raw}` : `Invalid file offset format: ${raw}`)
+      : (ja ? `不正なアドレス形式です: ${raw}` : `Invalid address format: ${raw}`);
+    return {
+      items: [{
+        kind: 'address-error',
+        badge: '!',
+        title: msg,
+        subtitle: ja ? '入力エラー' : 'Invalid input',
+        reason: intent.reason || 'invalid-hex',
+        value: raw,
+      }],
+      autoSelectFirst: true,
+      intent,
+      syncHandled: true,
+    };
+  }
+
+  if (intent.kind === 'file-offset') {
+    const fileInfo = app?.store?.get?.('fileInfo') || null;
+    if (!fileInfo) {
+      return {
+        items: [{
+          kind: 'address-error',
+          badge: '!',
+          title: ja ? 'ファイルを開いてからオフセット移動してください' : 'Open a file before jumping to a file offset',
+          subtitle: ja ? 'ファイル未読込' : 'No file open',
+          reason: 'no-file',
+          value: raw,
+        }],
+        autoSelectFirst: true,
+        intent,
+        syncHandled: true,
+      };
+    }
+    const offset = safeBigInt(intent.value);
+    const fileSize = safeBigInt(fileInfo.size);
+    if (offset == null || offset < 0n || (fileSize != null && offset >= fileSize)) {
+      return {
+        items: [{
+          kind: 'address-error',
+          badge: '!',
+          title: ja ? `ファイル範囲外のオフセットです: ${intent.value}` : `File offset out of range: ${intent.value}`,
+          subtitle: ja ? '範囲外' : 'Out of range',
+          reason: 'out-of-range',
+          value: raw,
+        }],
+        autoSelectFirst: true,
+        intent,
+        syncHandled: true,
+      };
+    }
+    let va = null;
+    try { va = safeBigInt(app?.image?.offsetToAddress?.(offset)); } catch { va = null; }
+    if (va == null) {
+      const regions = app?.store?.get?.('regions') || [];
+      for (const r of regions) {
+        if (!r || r.id === 'raw' || r.zerofill || r.fileOffset == null || r.vmAddr == null || r.size == null) continue;
+        const rOff = safeBigInt(r.fileOffset);
+        const rVm = safeBigInt(r.vmAddr);
+        const rSz = safeBigInt(r.size);
+        if (rOff != null && rVm != null && rSz != null && rSz > 0n && offset >= rOff && offset < rOff + rSz) {
+          va = rVm + (offset - rOff);
+          break;
+        }
+      }
+    }
+    if (va == null) {
+      return {
+        items: [{
+          kind: 'address-error',
+          badge: '!',
+          title: ja
+            ? `ファイルオフセット 0x${offset.toString(16).toUpperCase()} に対応する仮想アドレスがありません`
+            : `No virtual address maps to file offset 0x${offset.toString(16).toUpperCase()}`,
+          subtitle: ja ? '変換不能' : 'Unmapped offset',
+          reason: 'unmapped',
+          value: raw,
+        }],
+        autoSelectFirst: true,
+        intent,
+        syncHandled: true,
+      };
+    }
+    const offHex = '0x' + offset.toString(16).toUpperCase();
+    const vaHex = '0x' + va.toString(16).toUpperCase();
+    return {
+      items: [{
+        kind: 'file-offset',
+        badge: '→',
+        title: ja ? `ファイル ${offHex} → VA ${vaHex}` : `File ${offHex} → VA ${vaHex}`,
+        subtitle: ja ? 'ファイルオフセット' : 'File offset',
+        offset,
+        addr: va,
       }],
       autoSelectFirst: true,
       intent,
@@ -426,6 +538,7 @@ export function dispatchOmniboxItem(item, ctx) {
         assistant.ask(item.query);
         return true;
       }
+      if (typeof router?.navigate !== 'function') return false;
       router.navigate('/investigate?q=' + encodeURIComponent(item.query));
       return true;
     }
@@ -438,9 +551,11 @@ export function dispatchOmniboxItem(item, ctx) {
       }
       return true;
     case 'search-strings':
+      if (typeof router?.navigate !== 'function') return false;
       router.navigate('/explorer/strings?q=' + encodeURIComponent(item.query));
       return true;
     case 'search-all': {
+      if (typeof router?.navigate !== 'function') return false;
       const scope = item.preferScope || 'functions';
       router.navigate('/explorer/' + scope + '?q=' + encodeURIComponent(item.query));
       return true;
@@ -448,22 +563,31 @@ export function dispatchOmniboxItem(item, ctx) {
     case 'no-results-next':
       if (typeof ctx.showNoResultsNextActions === 'function') {
         ctx.showNoResultsNextActions(item.query);
-      } else {
-        router.navigate('/investigate?q=' + encodeURIComponent(item.query));
-      }
-      return true;
-    case 'address': {
-      const addr = safeBigInt(item.addr);
-      if (addr == null) return false;
-      if (app.goToAddress?.(addr, { announce: true })) {
-        router.navigate('/code/' + addr.toString());
         return true;
       }
+      if (typeof router?.navigate !== 'function') return false;
+      router.navigate('/investigate?q=' + encodeURIComponent(item.query));
+      return true;
+    case 'address-error':
+      ctx.toast?.(item.title || (ja ? '不正なアドレスです。' : 'Invalid address.'));
+      return true;
+    case 'file-offset':
+    case 'address': {
+      const addr = safeBigInt(item.addr);
+      if (addr == null) {
+        ctx?.toast?.(ja ? '不正なアドレスです。' : 'Invalid address.');
+        return false;
+      }
+      if (app?.goToAddress?.(addr, { announce: true })) {
+        router?.navigate?.('/code/' + addr.toString());
+        return true;
+      }
+      ctx.toast?.(ja ? `範囲外のアドレスです: 0x${addr.toString(16).toUpperCase()}` : `Address out of range: 0x${addr.toString(16).toUpperCase()}`);
       return false;
     }
     case 'recent': {
       const addr = safeBigInt(item.addr);
-      if (addr == null) return false;
+      if (addr == null || typeof router?.navigate !== 'function') return false;
       router.navigate('/code/' + addr.toString());
       return true;
     }
@@ -477,12 +601,13 @@ export function dispatchOmniboxItem(item, ctx) {
     case 'external': {
       const addr = safeBigInt(item.addr);
       if (addr == null) {
+        if (typeof router?.navigate !== 'function') return false;
         router.navigate('/explorer/external?q=' + encodeURIComponent(item.title || item.query || ''));
         return true;
       }
       if (ctx.toCode) {
-        if (app.goToAddress?.(addr, { announce: true })) {
-          router.navigate('/code/' + addr.toString());
+        if (app?.goToAddress?.(addr, { announce: true })) {
+          router?.navigate?.('/code/' + addr.toString());
           return true;
         }
         return false;

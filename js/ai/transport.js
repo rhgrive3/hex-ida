@@ -65,12 +65,19 @@ export async function requestJSON(url, body, {
     }
     const text = await readBoundedText(response, responseLimit, controller);
     if (externalAborted) throw externalAbortError(externalAbortReason);
-    let payload;
+    let payload = null;
+    let jsonValid = true;
     try { payload = JSON.parse(text); }
-    catch { throw new AIError('provider_error', 'The AI service returned invalid JSON.', { status: response.status }); }
+    catch { jsonValid = false; }
     if (!response.ok) {
-      const type = normalizeRemoteError(payload?.error?.code, response.status, controller.signal, externalAborted, externalAbortReason);
-      throw new AIError(type, payload?.error?.message || `AI service failed (${response.status}).`, { status: response.status, code: payload?.error?.code });
+      const remoteCode = jsonValid ? payload?.error?.code : undefined;
+      const errorKind = classifyRemoteErrorKind(response.status, remoteCode, !jsonValid);
+      const type = normalizeRemoteError(remoteCode, response.status, controller.signal, externalAborted, externalAbortReason);
+      const message = (jsonValid && payload?.error?.message) || `AI service failed (${response.status}).`;
+      throw new AIError(type, message, { status: response.status, code: remoteCode || (errorKind === 'invalid_json' ? 'invalid_json' : undefined), errorKind });
+    }
+    if (!jsonValid) {
+      throw new AIError('provider_error', 'The AI service returned invalid JSON.', { status: response.status, code: 'invalid_json', errorKind: 'invalid_json' });
     }
     return payload;
   } catch (error) {
@@ -86,7 +93,7 @@ export async function requestJSON(url, body, {
       if (controller.signal.reason === 'response-too-large') throw new AIError('context_too_large', `The AI service response exceeded ${responseLimit} bytes.`);
       throw new AIError('model_timeout', 'The AI model request timed out.');
     }
-    throw new AIError('provider_error', error?.message || String(error));
+    throw new AIError('provider_error', error?.message || String(error), { code: 'network_error', errorKind: 'network_error' });
   } finally {
     if (timeout != null) clearTimeout(timeout);
     if (listenerAttached) {
@@ -210,4 +217,14 @@ function externalAbortError(reason) {
     timedOut ? 'budget_exhausted' : 'cancelled',
     timedOut ? 'The AI investigation timed out.' : 'AI investigation was cancelled.',
   );
+}
+
+function classifyRemoteErrorKind(status, code, invalidJson = false) {
+  if (status === 401 || status === 403 || code === 'invalid_session' || code === 'unauthorized' || code === 'authentication_required') return 'auth_error';
+  if (status === 501 || code === 'not_implemented') return 'not_implemented';
+  if (code === 'service_not_configured' || code === 'not_configured') return 'not_configured';
+  if (status === 429 || code === 'rate_limited' || code === 'upstream_rate_limited' || code === 'upstream_quota_exceeded' || code === 'concurrency_limited') return 'rate_limited';
+  if (status === 504 || code === 'upstream_timeout') return 'timeout';
+  if (invalidJson) return 'invalid_json';
+  return null;
 }

@@ -196,6 +196,10 @@ inline HexStatus ensure_table_capacity(
     return HEX_OK;
   }
 
+  static constexpr uint32_t kMaxArenaTableCap = 4096u;
+  if (count >= kMaxArenaTableCap) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
   if (count < cap && ptr != nullptr) {
     return HEX_OK;
   }
@@ -212,6 +216,9 @@ inline HexStatus ensure_table_capacity(
       return HEX_ERR_OOM;
     }
     new_cap = count + 1u;
+  }
+  if (new_cap > kMaxArenaTableCap) {
+    new_cap = kMaxArenaTableCap;
   }
 
   T* new_ptr = arena->alloc<T>(static_cast<size_t>(new_cap));

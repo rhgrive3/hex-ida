@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { normalizeDyldRuntimeAddress, normalizeDyldRuntimeSlide } from '../binary/dyld-runtime.js';
 import { addrHex } from '../format.js';
 import { pick } from '../i18n.js';
@@ -31,11 +32,13 @@ function workerLookup(file, slide, runtimeAddress, { signal, timeoutMs = 30000 }
       if (settled) return;
       settled = true;
       if (timer !== null) { clearTimeout(timer); timer = null; }
-      signal?.removeEventListener?.('abort', onAbort);
-      worker.onmessage = null;
-      worker.onerror = null;
-      worker.onmessageerror = null;
-      worker.terminate();
+      try { signal?.removeEventListener?.('abort', onAbort); } catch { recordFallback('dyld-runtime-navigation:cleanup_abort'); }
+      try {
+        worker.onmessage = null;
+        worker.onerror = null;
+        worker.onmessageerror = null;
+      } catch { recordFallback('dyld-runtime-navigation:cleanup_handlers'); }
+      try { worker.terminate(); } catch { recordFallback('dyld-runtime-navigation:cleanup_terminate'); }
     };
     signal?.addEventListener?.('abort', onAbort, { once:true });
     if (Number.isFinite(timeoutMs) && timeoutMs > 0) {

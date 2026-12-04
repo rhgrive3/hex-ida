@@ -95,7 +95,8 @@ export function annotateValueRanges(ir) {
   };
   for (const v of ir.values) {
     if (v.const != null) {
-      const bits = v.bits || 64;
+      const bits = v.bits ?? 64;
+      if (!Number.isSafeInteger(bits) || bits < 1 || bits > 64) continue;
       const value = normalizeIntegerValue(v.const, bits, v.signed);
       writeRange(v, rangeWithDomain(value, value, bits, v.signed));
     }
@@ -106,11 +107,12 @@ export function annotateValueRanges(ir) {
     let changed = false;
     for (const inst of ir.instructions || []) {
       if (!inst.dst || inst.dst.const != null) continue;
-      const bits = inst.dst.bits || 64;
+      const bits = inst.dst.bits ?? 64;
+      if (!Number.isSafeInteger(bits) || bits < 1 || bits > 64) continue;
       let next = null;
       if (inst.op === OP.MOV && inst.args[0]) next = argumentRange(inst.args[0], bits, inst.dst.signed);
       else if (inst.op === OP.UN && inst.args[0] && /^(uxt8|uxt16|uxt32)$/.test(inst.sub || '')) {
-        const b = Number((inst.sub.match(/\d+/) || ['64'])[0]);
+        const b = Math.min(bits, Number((inst.sub.match(/\d+/) || ['64'])[0]));
         next = rangeWithDomain(0n, (1n << BigInt(b)) - 1n, bits, false);
       } else if (inst.op === OP.BIN && inst.args.length >= 2) {
         const a = argumentRange(inst.args[0], bits, inst.dst.signed);

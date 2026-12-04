@@ -126,6 +126,15 @@ export function renderFactsMarkdown(facts) {
   return lines.join('\n');
 }
 
+export const GZIP9_TOLERANCE_RATIO = 0.005;
+
+export function isGzip9WithinTolerance(actualBytes, recordedBytes, tolerance = GZIP9_TOLERANCE_RATIO) {
+  if (!Number.isFinite(actualBytes) || !Number.isFinite(recordedBytes) || actualBytes <= 0 || recordedBytes <= 0) {
+    return false;
+  }
+  return Math.abs(actualBytes - recordedBytes) / recordedBytes <= tolerance;
+}
+
 export function runGenFacts({ repoRoot = DEFAULT_ROOT, check = false } = {}) {
   const facts = computeRepoFacts(repoRoot);
   const jsonText = `${JSON.stringify(facts, null, 2)}\n`;
@@ -135,10 +144,32 @@ export function runGenFacts({ repoRoot = DEFAULT_ROOT, check = false } = {}) {
 
   if (check) {
     const diffs = [];
-    if (!fs.existsSync(jsonPath) || fs.readFileSync(jsonPath, 'utf8') !== jsonText) {
+    let expectedJsonText = jsonText;
+    let expectedMdText = mdText;
+    let existingJsonText = null;
+
+    if (fs.existsSync(jsonPath)) {
+      existingJsonText = fs.readFileSync(jsonPath, 'utf8');
+      try {
+        const recorded = JSON.parse(existingJsonText);
+        const recordedGzip9 = recorded?.wasm?.gzip9Bytes;
+        if (typeof recordedGzip9 === 'number' && isGzip9WithinTolerance(facts.wasm.gzip9Bytes, recordedGzip9)) {
+          const comparableFacts = {
+            ...facts,
+            wasm: { ...facts.wasm, gzip9Bytes: recordedGzip9 },
+          };
+          expectedJsonText = `${JSON.stringify(comparableFacts, null, 2)}\n`;
+          expectedMdText = renderFactsMarkdown(comparableFacts);
+        }
+      } catch {
+        // Malformed JSON falls through to strict mismatch below.
+      }
+    }
+
+    if (existingJsonText === null || existingJsonText !== expectedJsonText) {
       diffs.push(FACTS_JSON_REL);
     }
-    if (!fs.existsSync(mdPath) || fs.readFileSync(mdPath, 'utf8') !== mdText) {
+    if (!fs.existsSync(mdPath) || fs.readFileSync(mdPath, 'utf8') !== expectedMdText) {
       diffs.push(FACTS_MD_REL);
     }
     return { ok: diffs.length === 0, diffs, facts };

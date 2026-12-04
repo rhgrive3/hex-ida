@@ -131,6 +131,7 @@
     "silent-catch:owners": "node tools/validation/silent-catch-owners.mjs",
     "registry:check": "node tools/validation/test-registry-check.mjs",
     "registry:run": "node tools/validation/run-registry.mjs",
+    "clock-decisions:test": "node tools/validation/no-clock-decisions.mjs",
     "clock:test": "node tools/validation/no-clock-decisions.mjs"
   },
   "devDependencies": {

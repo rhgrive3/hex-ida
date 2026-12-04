@@ -7,6 +7,7 @@
 import { computeMaxScanWorkers } from './scan-planner.js';
 
 const DEFAULT_IDLE_TIMEOUT_MS = 15_000;
+const DEFAULT_CANCEL_GRACE_MS = 250;
 
 function makeAbortError(message = 'Analysis request cancelled.') {
   const error = new Error(message);
@@ -46,6 +47,9 @@ export class ScanWorkerPool {
     this.idleTimeoutMs = typeof options.idleTimeoutMs === 'number' && Number.isFinite(options.idleTimeoutMs)
       ? Math.max(0, options.idleTimeoutMs)
       : DEFAULT_IDLE_TIMEOUT_MS;
+    this.cancelGraceMs = typeof options.cancelGraceMs === 'number' && Number.isFinite(options.cancelGraceMs)
+      ? Math.max(0, options.cancelGraceMs)
+      : DEFAULT_CANCEL_GRACE_MS;
     this._workerFactory = typeof options.workerFactory === 'function'
       ? options.workerFactory
       : () => new Worker(new URL('./scan-worker.js', import.meta.url));
@@ -81,17 +85,22 @@ export class ScanWorkerPool {
     priority = 0,
   }) {
     if (this.disposed) {
-      const p = Promise.reject(makeDisposedError());
+      const p = /** @type {any} */ (Promise.reject(makeDisposedError()));
+      p.cancel = () => {};
+      return p;
+    }
+    if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0) {
+      const p = /** @type {any} */ (Promise.reject(new TypeError('scan-pool: epoch must be a non-negative safe integer')));
       p.cancel = () => {};
       return p;
     }
     if (epoch < this._minEpoch) {
-      const p = Promise.reject(makeStaleError());
+      const p = /** @type {any} */ (Promise.reject(makeStaleError()));
       p.cancel = () => {};
       return p;
     }
     if (requestId != null && this._cancelledRequests.has(requestKey(epoch, requestId))) {
-      const p = Promise.reject(makeAbortError());
+      const p = /** @type {any} */ (Promise.reject(makeAbortError()));
       p.cancel = () => {};
       return p;
     }
@@ -152,6 +161,7 @@ export class ScanWorkerPool {
         const job = entry.currentJob;
         job.cancelled = true;
         this._settleJobReject(job, makeAbortError());
+        this._scheduleCancelGrace(entry, job);
       }
     }
   }
@@ -161,7 +171,13 @@ export class ScanWorkerPool {
     if (!Number.isSafeInteger(targetEpoch)) throw new TypeError('scan-pool: epoch must be a safe integer');
     if (targetEpoch + 1 > this._minEpoch) {
       this._minEpoch = targetEpoch + 1;
-      this._cancelledRequests.clear();
+      for (const key of [...this._cancelledRequests]) {
+        const sep = key.indexOf(':');
+        const keyEpoch = sep > 0 ? Number(key.slice(0, sep)) : NaN;
+        if (!Number.isFinite(keyEpoch) || keyEpoch < this._minEpoch) {
+          this._cancelledRequests.delete(key);
+        }
+      }
     }
 
     for (let i = this._queue.length - 1; i >= 0; i--) {
@@ -181,6 +197,7 @@ export class ScanWorkerPool {
         const job = entry.currentJob;
         job.cancelled = true;
         this._settleJobReject(job, makeStaleError());
+        this._scheduleCancelGrace(entry, job);
       }
     }
   }
@@ -237,8 +254,24 @@ export class ScanWorkerPool {
       try {
         entry.worker.postMessage({ t: 'cancel', id: job.id, epoch: job.epoch, requestId: job.requestId });
       } catch {}
+      this._scheduleCancelGrace(entry, job);
     }
     this._settleJobReject(job, error);
+  }
+
+  _scheduleCancelGrace(entry, job) {
+    if (entry.terminated || entry.currentJob !== job) return;
+    if (entry.cancelTimer != null) clearTimeout(entry.cancelTimer);
+    entry.cancelTimer = setTimeout(() => { // clock-ok: cancel grace period before terminating a worker; results are discarded, not changed
+      entry.cancelTimer = null;
+      if (entry.terminated || entry.currentJob !== job) return;
+      entry.currentJob = null;
+      entry.busy = false;
+      job.workerEntry = null;
+      this._terminateWorker(entry);
+      this._pump();
+    }, this.cancelGraceMs);
+    if (typeof entry.cancelTimer.unref === 'function') entry.cancelTimer.unref();
   }
 
   _settleJobResolve(job, value) {
@@ -272,6 +305,10 @@ export class ScanWorkerPool {
 
       const job = this._queue.shift();
       if (!job || job.settled) continue;
+      if (!Number.isSafeInteger(job.epoch)) {
+        this._settleJobReject(job, new TypeError('scan-pool: epoch must be a safe integer'));
+        continue;
+      }
       if (job.epoch < this._minEpoch) {
         this._settleJobReject(job, makeStaleError());
         continue;
@@ -365,13 +402,19 @@ export class ScanWorkerPool {
 
     if (msg.t === 'progress') {
       if (job && !job.settled && !job.cancelled && msg.id === job.id && typeof job.onProgress === 'function') {
-        job.onProgress({
-          done: msg.done,
-          all: msg.all,
-          hits: msg.hits,
-          epoch: msg.epoch,
-          requestId: msg.requestId,
-        });
+        try {
+          job.onProgress({
+            done: msg.done,
+            all: msg.all,
+            hits: msg.hits,
+            epoch: msg.epoch,
+            requestId: msg.requestId,
+          });
+        } catch (postErr) {
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn('[scan-pool] cancel postMessage failed:', postErr?.message || String(postErr));
+          }
+        }
       }
       return;
     }
@@ -379,6 +422,10 @@ export class ScanWorkerPool {
     if (msg.t !== 'res') return;
 
     if (job && msg.id === job.id) {
+      if (entry.cancelTimer != null) {
+        clearTimeout(entry.cancelTimer);
+        entry.cancelTimer = null;
+      }
       entry.currentJob = null;
       entry.busy = false;
       job.workerEntry = null;

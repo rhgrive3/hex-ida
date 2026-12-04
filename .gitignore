@@ -75,3 +75,9 @@ __pycache__/
 /claude-handoff.txt
 /claude-session.jsonl
 .tmp-*/
+
+# WO-1 Q corpus (generated locally from fixtures; only extractor & .sha256.json are committed)
+tools/decompiler/corpus/corpus-*.json
+!tools/decompiler/corpus/*.sha256.json
+tools/decompiler/quality/native-decompile-runner
+/reports/wo1-quality/

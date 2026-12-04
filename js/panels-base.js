@@ -59,7 +59,8 @@ import {
 } from './narrate.js';
 import { autoAnalyze, autoNextSteps } from './auto.js';
 import { buildWasmAnalysisInputs } from './analysis/wasm-input-builder.js';
-import { plainFieldName } from './fields.js';
+import { plainFieldName, ivarDisplayName } from './fields.js';
+import { findCxxClasses, shortName, readableName, demangleSwiftObjcBridgeName, cxxAbiFunctionIdentity } from './rtti.js';
 import { pinpointField, pinpointLocation, pinpointFunction } from './pinpoint.js';
 import { columnToOffset } from './schema.js';
 import { VERDICT, verdictRank } from './evidence.js';
@@ -694,7 +695,13 @@ function showFeatureWords(app, feature) {
 
 function trimText(s, n) {
   const text = String(s || '').replace(/\s+/g, ' ');
-  return text.length > n ? text.slice(0, n) + '…' : text;
+  if (text.length <= n) return text;
+  let end = Math.max(0, n);
+  if (end > 0) {
+    const c = text.charCodeAt(end - 1);
+    if (c >= 0xd800 && c <= 0xdbff) end--;
+  }
+  return text.slice(0, end) + '…';
 }
 
 /* ── 文字列の一覧 ────────────────────────────────────────── */
@@ -1066,6 +1073,37 @@ function renderDetail(app, sheet, root, d, row, region) {
         showPatchEditor(app, d.address, { mnemonic: mn, operands: ops, address: d.address });
       },
     }));
+    if (canAsm && (architecture === 'arm64' || architecture === 'arm64e') && !d.patched) {
+      const insnObj = { mnemonic: mn, operands: ops, address: d.address };
+      const mnLow = String(mn || '').toLowerCase();
+      const isCond = /^b\.\w+$/.test(mnLow) || mnLow === 'cbz' || mnLow === 'cbnz' || mnLow === 'tbz' || mnLow === 'tbnz';
+      if (isCond) {
+        l.append(tapRow(pick('分岐条件を反対にする (Shift+I)', 'Branch: invert (Shift+I)'), {
+          onTap: () => { sheet.close(); quickPatchAt(app, d.address, 'invert', insnObj); },
+        }));
+      }
+      l.append(tapRow(pick('この命令を無効化（nop） (Shift+N)', 'Convert to nop (Shift+N)'), {
+        onTap: () => { sheet.close(); quickPatchAt(app, d.address, 'nop', insnObj); },
+      }));
+    }
+    l.append(tapRow(pick('関数に名前を付ける (N)', 'Rename function (N)'), {
+      onTap: () => { sheet.close(); showRename(app, functionStartOf(app, d.address)); },
+    }));
+    if (app.bookmarks) {
+      const hasBm = !!app.bookmarks.has?.(d.address);
+      l.append(tapRow(
+        hasBm ? pick('☆ ブックマークを解除 (B)', '☆ Remove bookmark (B)') : pick('★ このアドレスをブックマーク (B)', '★ Bookmark this address (B)'),
+        {
+          onTap: () => {
+            const bmName = app.symbols?.nameAt?.(d.address) || addrHex(d.address);
+            const added = app.bookmarks.toggle?.(d.address, { name: bmName });
+            app.updateChrome?.();
+            toast(added ? pick('ブックマークに追加しました', 'Bookmark added') : pick('ブックマークを解除しました', 'Bookmark removed'));
+            sheet.close();
+          },
+        },
+      ));
+    }
     root.append(l);
   }
 
@@ -1474,8 +1512,8 @@ function offsetHex(v) {
    router が無いときだけ従来のシートに落とす。
    ──────────────────────────────────────────────────────── */
 
-function productRouter() {
-  return (typeof window !== 'undefined' && window.__hexUi && window.__hexUi.router) || null;
+function productRouter(app = null) {
+  return (typeof window !== 'undefined' && window.__hexUi && window.__hexUi.router) || app?.router || null;
 }
 
 function legacyViewOpeners(app, goal) {
@@ -1493,7 +1531,7 @@ function openFunctionSurface(app, address, view = 'report', goal = app.lastGoal)
   if (address == null) return false;
   const addrBig = BigInt(address);
   const start = functionStartOf(app, addrBig);
-  const router = productRouter();
+  const router = productRouter(app);
   if (view === 'pseudocode' && router && addrBig !== start) {
     router.navigate(`/function/${start.toString()}/pseudocode?addr=${addrBig.toString()}`);
     return true;
@@ -2280,36 +2318,344 @@ export function showSubsystem(app, sub) {
   }
 }
 
+function toBigIntAddr(value) {
+  if (value == null || typeof value === 'boolean') return null;
+  if (typeof value === 'bigint') return value >= 0n ? value : null;
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    try {
+      const b = BigInt(trimmed);
+      return b >= 0n ? b : null;
+    } catch { return null; }
+  }
+  return null;
+}
+
+function navigateToClassMethod(app, sheet, addr) {
+  const fnBig = toBigIntAddr(addr);
+  if (fnBig == null) return;
+  sheet.close();
+  if (!openFunctionSurface(app, fnBig, 'pseudocode')) {
+    showFunctionReport(app, fnBig);
+  }
+}
+
+function resolveObjcClassInfo(app, className) {
+  if (!app?.fields) return null;
+  const direct = app.fields.classInfo(className);
+  if (direct) return direct;
+  if (app.fields.classes instanceof Map) {
+    for (const [rawName, entry] of app.fields.classes.entries()) {
+      const demangled = demangleSwiftObjcBridgeName(rawName);
+      if (demangled && (demangled === className || demangled.split('.').at(-1) === className)) {
+        return entry;
+      }
+    }
+  }
+  return null;
+}
+
+function findSwiftTypeInfo(app, className) {
+  const runtime = app?.swiftRuntime || null;
+  const model = app?.swiftModel || runtime?.model || null;
+  const types = Array.isArray(model?.types) ? model.types : (Array.isArray(runtime?.types) ? runtime.types : []);
+  if (!types.length) return null;
+  const bridged = demangleSwiftObjcBridgeName(className);
+  const candidates = [className, bridged, bridged?.split('.').at(-1)].filter(Boolean);
+  for (const key of candidates) {
+    const byMap = runtime?.typesByName?.get?.(key);
+    if (byMap) return byMap;
+  }
+  for (const t of types) {
+    if (!t) continue;
+    const qn = t.qualifiedName || t.fullName || (t.moduleName && t.name ? `${t.moduleName}.${t.name}` : null);
+    for (const key of candidates) {
+      if (qn === key || t.name === key || t.typeName === key) return t;
+    }
+  }
+  return null;
+}
+
+function findCxxSymbolMethods(app, resolvedName, existingAddrs) {
+  const syms = app?.symbols;
+  if (!syms?.names || !syms?.addrs || !resolvedName) return [];
+  const out = [];
+  const prefix = resolvedName + '::';
+  for (let i = 0; i < syms.names.length && out.length < 160; i++) {
+    const raw = syms.names[i];
+    if (!raw || /^_?_Z(TV|TI|TS|GV|TT)/.test(raw)) continue;
+    const fnBig = toBigIntAddr(syms.addrs[i]);
+    if (fnBig == null || existingAddrs.has(fnBig.toString())) continue;
+    const id = cxxAbiFunctionIdentity(raw);
+    let matched = !!(id && id.owner === resolvedName);
+    let fullReadable = null;
+    if (!matched) {
+      fullReadable = readableName(raw);
+      if (fullReadable && fullReadable !== raw && fullReadable.startsWith(prefix)) matched = true;
+    }
+    if (!matched) continue;
+    existingAddrs.add(fnBig.toString());
+    out.push({
+      addr: fnBig,
+      raw,
+      title: shortName(raw, { keepNamespace: true }),
+      readable: fullReadable || readableName(raw),
+    });
+  }
+  return out;
+}
+
+function renderSwiftTypeSheet(app, swiftType, bridgeInfo) {
+  const swiftName = swiftType.qualifiedName || swiftType.fullName
+    || (swiftType.moduleName && swiftType.name ? `${swiftType.moduleName}.${swiftType.name}` : (swiftType.name || swiftType.typeName || 'Swift Type'));
+  const sheet = new Sheet(swiftName);
+  const body = sheet.body;
+
+  const head = el('div', 'fn-head');
+  head.append(el('div', 'fn-name', swiftName));
+  const kindLabel = swiftType.kind === 'struct'
+    ? pick('Swift 構造体', 'Swift Struct')
+    : swiftType.kind === 'enum'
+      ? pick('Swift 列挙型', 'Swift Enum')
+      : (bridgeInfo ? pick('Swift クラス (ObjCブリッジ)', 'Swift Class (ObjC Bridge)') : pick('Swift クラス', 'Swift Class'));
+  const meta = [kindLabel];
+  if (swiftType.moduleName) meta.push(pick('モジュール: ' + swiftType.moduleName, 'Module: ' + swiftType.moduleName));
+  if (swiftType.generic) meta.push(pick('ジェネリック', 'Generic'));
+
+  const runtime = app?.swiftRuntime || null;
+  const model = app?.swiftModel || runtime?.model || null;
+  let superName = swiftType.superclassName || bridgeInfo?.superName || null;
+  if (!superName && swiftType.superclassType != null && runtime?.typesByAddress) {
+    const sup = runtime.typesByAddress.get(String(swiftType.superclassType));
+    if (sup) superName = sup.qualifiedName || sup.fullName || sup.name || null;
+  }
+  if (!superName && Array.isArray(swiftType.overrides) && swiftType.overrides.length) {
+    superName = swiftType.overrides.find((ov) => ov?.baseClassName)?.baseClassName || null;
+  }
+  if (superName) meta.push(pick(superName + ' を継承', 'extends ' + superName));
+
+  const complete = model?.complete === true && !(swiftType.warnings?.length);
+  meta.push(complete
+    ? pick('確定度: 完全 (メタデータ確認済み)', 'Certainty: Complete (metadata verified)')
+    : pick('確定度: 部分的 (メタデータ不完全)', 'Certainty: Partial (incomplete metadata)'));
+  head.append(el('div', 'fn-range', meta.join('  ·  ')));
+  body.append(head);
+
+  // Addresses
+  const addrRows = [];
+  const descAddr = toBigIntAddr(swiftType.address ?? swiftType.addr);
+  if (descAddr != null) addrRows.push([pick('型記述子', 'Type descriptor'), addrHex(descAddr)]);
+  const metaAcc = toBigIntAddr(swiftType.metadataAccessor);
+  if (metaAcc != null) addrRows.push([pick('メタデータアクセサ', 'Metadata accessor'), addrHex(metaAcc)]);
+  const fieldDesc = toBigIntAddr(swiftType.fieldDescriptor);
+  if (fieldDesc != null) addrRows.push([pick('フィールド記述子', 'Field descriptor'), addrHex(fieldDesc)]);
+  const destroyAddr = toBigIntAddr(swiftType.destroy);
+  if (destroyAddr != null) addrRows.push(['destroy', addrHex(destroyAddr)]);
+  if (bridgeInfo?.addr != null) {
+    const bAddr = toBigIntAddr(bridgeInfo.addr);
+    if (bAddr != null) addrRows.push([pick('ObjC クラス構造体', 'ObjC class struct'), addrHex(bAddr)]);
+  }
+  if (addrRows.length) {
+    body.append(el('div', 'sec-title', pick('アドレス・メタデータ', 'Addresses & Metadata')));
+    const ul = list();
+    for (const [k, v] of addrRows) ul.append(kvRow(k, v));
+    body.append(ul);
+  }
+
+  // Conformances / Protocols
+  const confs = [];
+  const seenProto = new Set();
+  const typeKey = descAddr != null ? `type@${descAddr.toString()}` : null;
+  if (typeKey && runtime?.conformancesByType?.get(typeKey)) {
+    for (const c of runtime.conformancesByType.get(typeKey)) {
+      const pName = c?.protocolName || (c?.protocol != null ? addrHex(c.protocol) : null);
+      if (pName && !seenProto.has(pName)) { seenProto.add(pName); confs.push(pName); }
+    }
+  } else if (Array.isArray(model?.conformances) && descAddr != null) {
+    for (const c of model.conformances) {
+      if (c && toBigIntAddr(c.typeRef) === descAddr) {
+        const pObj = c.protocol != null ? runtime?.protocolsByAddress?.get(String(c.protocol)) : null;
+        const pName = pObj?.qualifiedName || pObj?.name || c.protocolName || (c.protocol != null ? addrHex(c.protocol) : null);
+        if (pName && !seenProto.has(pName)) { seenProto.add(pName); confs.push(pName); }
+      }
+    }
+  }
+  for (const p of bridgeInfo?.protocols || []) {
+    const pName = typeof p === 'string' ? p : (p?.name || null);
+    if (pName && !seenProto.has(pName)) { seenProto.add(pName); confs.push(pName); }
+  }
+  if (confs.length) {
+    body.append(el('div', 'sec-title', pick('適合プロトコル  (' + confs.length + ')', 'Protocol conformances  (' + confs.length + ')')));
+    const ul = list();
+    for (const pName of confs.slice(0, 60)) ul.append(kvRow(pick('プロトコル', 'Protocol'), pName));
+    body.append(ul);
+  }
+
+  // Fields / Enum cases
+  const fields = Array.isArray(swiftType.fields) ? swiftType.fields : [];
+  if (fields.length) {
+    const secTitle = swiftType.kind === 'enum'
+      ? pick('列挙ケース  (' + fields.length + ')', 'Enum cases  (' + fields.length + ')')
+      : pick('メンバー / フィールド  (' + fields.length + ')', 'Members / Fields  (' + fields.length + ')');
+    body.append(el('div', 'sec-title', secTitle));
+    const ul = list();
+    for (const f of fields.slice(0, 100)) {
+      const fName = f?.name || '?';
+      const parts = [];
+      if (swiftType.kind === 'enum') {
+        parts.push(f?.indirect ? 'indirect case' : 'case');
+      } else {
+        parts.push(f?.isVar ? 'var' : 'let');
+      }
+      const typeText = f?.typeName || f?.type?.name || f?.mangledTypeEncoding?.readable || f?.mangledTypeEncoding?.mangled || '';
+      if (typeText) parts.push(String(typeText));
+      ul.append(kvRow(fName, parts.join('  ·  ')));
+    }
+    body.append(ul);
+  } else if (bridgeInfo?.ivars?.length) {
+    body.append(el('div', 'sec-title', pick('メンバー / フィールド  (' + bridgeInfo.ivars.length + ')', 'Members / Fields  (' + bridgeInfo.ivars.length + ')')));
+    const ul = list();
+    for (const iv of bridgeInfo.ivars) {
+      const hasOffset = iv.offset != null;
+      const type = typeWord(iv.type);
+      ul.append(tapRow(ivarDisplayName(bridgeInfo.ivars, iv), {
+        sub: (type ? type + '  ·  ' : '') + (hasOffset ? pick('先頭から ' + offsetHex(BigInt(iv.offset)), 'at ' + offsetHex(BigInt(iv.offset))) : pick('オフセット不明', 'offset unknown')),
+        right: hasOffset ? '›' : '',
+        disabled: !hasOffset,
+        onTap: hasOffset ? () => { sheet.close(); showField(app, bridgeInfo.name, iv); } : undefined,
+      }));
+    }
+    body.append(ul);
+  } else {
+    body.append(para(pick('この型のフィールド情報は取得できませんでした。', 'No field metadata was recovered for this type.')));
+  }
+
+  // Methods / VTable
+  const vtable = Array.isArray(swiftType.vtable) && swiftType.vtable.length
+    ? swiftType.vtable
+    : (Array.isArray(swiftType.methods) ? swiftType.methods : []);
+  const methodRows = [];
+  const seenMethodAddr = new Set();
+  for (const m of vtable) {
+    const fnBig = toBigIntAddr(m?.impl ?? m?.address ?? m?.addr);
+    if (fnBig == null || seenMethodAddr.has(fnBig.toString())) continue;
+    seenMethodAddr.add(fnBig.toString());
+    const symName = m?.name || app.symbols?.nameAt?.(fnBig);
+    const slotText = Number.isSafeInteger(m?.index) ? `vtable[${m.index}]` : 'method';
+    const title = symName ? shortName(symName, { keepNamespace: true }) : `${swiftName}.${slotText}`;
+    const subParts = [slotText, addrHex(fnBig)];
+    if (m?.async) subParts.push('async');
+    if (m?.throws) subParts.push('throws');
+    methodRows.push({ title, sub: subParts.join('  ·  '), addr: fnBig });
+  }
+  for (const m of (bridgeInfo?.methods || []).concat(bridgeInfo?.classMethods || [])) {
+    const fnBig = toBigIntAddr(m?.addr);
+    if (fnBig == null || seenMethodAddr.has(fnBig.toString())) continue;
+    seenMethodAddr.add(fnBig.toString());
+    methodRows.push({ title: `${m.kind || '-'} ${m.sel || '?'}`, sub: addrHex(fnBig), addr: fnBig });
+  }
+  if (methodRows.length) {
+    body.append(el('div', 'sec-title', pick('メソッド / VTable  (' + methodRows.length + ')', 'Methods / VTable  (' + methodRows.length + ')')));
+    const ul = list();
+    for (const mr of methodRows.slice(0, 80)) {
+      ul.append(tapRow(mr.title, {
+        sub: mr.sub,
+        right: '›',
+        onTap: () => navigateToClassMethod(app, sheet, mr.addr),
+      }));
+    }
+    body.append(ul);
+    if (methodRows.length > 80) {
+      body.append(para(pick('※ 先頭 80 個だけ出しています。', 'Showing the first 80 only.'), 'sub'));
+    }
+  }
+}
+
 /** クラス 1 つ。ここが「どれがどの処理か」のいちばん分かりやすい単位。 */
 export function showClass(app, className) {
-  const info = app.fields ? app.fields.classInfo(className) : null;
+  const info = resolveObjcClassInfo(app, className);
+  const swiftType = findSwiftTypeInfo(app, className);
+
+  if (swiftType && (!info || demangleSwiftObjcBridgeName(info.name))) {
+    renderSwiftTypeSheet(app, swiftType, info);
+    return;
+  }
+
   if (!info) {
     const cxxRtti = app.v6Workbench?.getCxxRtti?.() ?? app.autoReport?.report?.wasmAnalysis?.cxxRtti ?? null;
     const cxxClass = Array.isArray(cxxRtti?.classes)
       ? cxxRtti.classes.find((c) => c && (c.className === className || c.shortClassName === className)) || null
       : null;
-    const resolvedName = cxxClass?.className || className;
+    const cxxSymList = app.symbols ? findCxxClasses(app.symbols) : [];
+    const cxxSymClass = cxxSymList.find((c) => c && c.name === className) || null;
+    const resolvedName = cxxClass?.className || cxxSymClass?.name || className;
     const classLayout = app.v6Workbench?.getClassFields?.(resolvedName)
       ?? (resolvedName !== className ? app.v6Workbench?.getClassFields?.(className) : null)
       ?? null;
-    if (!cxxClass && !classLayout) {
-      toast(pick('このクラスの情報がありません。', 'No information for this class.'));
+
+    if (!cxxClass && !cxxSymClass && !classLayout) {
+      const unified = app.v6Workbench?.getUnifiedMetadata?.() ?? null;
+      const unifiedPools = unified ? [unified.classes, unified.types, unified.objcClasses, unified.cxxClasses, unified.swiftTypes] : [];
+      let unifiedEntry = null;
+      for (const pool of unifiedPools) {
+        const arr = Array.isArray(pool) ? pool : (pool instanceof Map ? [...pool.values()] : []);
+        unifiedEntry = arr.find((e) => e && (e.className === className || e.name === className || e.fullName === className)) || null;
+        if (unifiedEntry) break;
+      }
+      if (!unifiedEntry) {
+        toast(pick('このクラスの情報がありません。', 'No information for this class.'));
+        return;
+      }
+      const sheet = new Sheet(resolvedName);
+      const body = sheet.body;
+      const head = el('div', 'fn-head');
+      head.append(el('div', 'fn-name', resolvedName));
+      head.append(el('div', 'fn-range', String(unifiedEntry.language || unifiedEntry.kind || 'Type')));
+      body.append(head);
+      const uAddr = toBigIntAddr(unifiedEntry.addr ?? unifiedEntry.address ?? unifiedEntry.vtableVa ?? unifiedEntry.vtable);
+      if (uAddr != null) body.append(list().append(kvRow(pick('アドレス', 'Address'), addrHex(uAddr))));
       return;
     }
+
     const sheet = new Sheet(resolvedName);
     const body = sheet.body;
 
     const head = el('div', 'fn-head');
     head.append(el('div', 'fn-name', resolvedName));
-    const meta = ['C++ RTTI'];
+    const typeLabel = cxxClass
+      ? pick('C++ クラス (RTTI/vtable)', 'C++ Class (RTTI/vtable)')
+      : cxxSymClass
+        ? pick('C++ クラス (シンボル)', 'C++ Class (Symbols)')
+        : pick('C++ クラス (推定レイアウト)', 'C++ Class (Inferred Layout)');
+    const meta = [typeLabel];
     if (Array.isArray(cxxClass?.baseClassNames) && cxxClass.baseClassNames.length) {
       meta.push(pick(cxxClass.baseClassNames.join(', ') + ' を継承', 'extends ' + cxxClass.baseClassNames.join(', ')));
     }
-    if (Array.isArray(cxxClass?.methods) && cxxClass.methods.length) {
-      meta.push(pick('仮想メソッド ' + cxxClass.methods.length + ' 個', cxxClass.methods.length + ' virtual methods'));
-    }
+    const certainty = (cxxClass && cxxSymClass) || cxxClass
+      ? pick('確定度: 高 (RTTI/vtable 確認済み)', 'Certainty: High (RTTI/vtable verified)')
+      : cxxSymClass
+        ? pick('確定度: 中 (シンボル検出)', 'Certainty: Medium (symbol-detected)')
+        : pick('確定度: 推定 (アクセス解析)', 'Certainty: Inferred (access analysis)');
+    meta.push(certainty);
     head.append(el('div', 'fn-range', meta.join('  ·  ')));
     body.append(head);
+
+    // Addresses (vtable, typeinfo, typeinfo name)
+    const addrRows = [];
+    const vtableAddr = toBigIntAddr(cxxSymClass?.vtable ?? cxxClass?.vtableVas?.[0]?.va ?? cxxClass?.vtableVa ?? cxxClass?.vtable);
+    const typeinfoAddr = toBigIntAddr(cxxSymClass?.typeinfo ?? cxxClass?.rttiVa ?? cxxClass?.typeinfoVa ?? cxxClass?.typeinfo);
+    const typeNameAddr = toBigIntAddr(cxxSymClass?.typeName);
+    if (vtableAddr != null) addrRows.push(['vtable', addrHex(vtableAddr)]);
+    if (typeinfoAddr != null) addrRows.push(['typeinfo', addrHex(typeinfoAddr)]);
+    if (typeNameAddr != null) addrRows.push(['typeinfo name', addrHex(typeNameAddr)]);
+    if (addrRows.length) {
+      body.append(el('div', 'sec-title', pick('RTTI / アドレス', 'RTTI & Addresses')));
+      const ul = list();
+      for (const [k, v] of addrRows) ul.append(kvRow(k, v));
+      body.append(ul);
+    }
 
     const inferredFields = Array.isArray(classLayout?.fields) ? classLayout.fields : [];
     if (inferredFields.length) {
@@ -2348,43 +2694,86 @@ export function showClass(app, className) {
         'No inferred fields have been recovered for this class yet.')));
     }
 
-    const methods = Array.isArray(cxxClass?.methods) ? cxxClass.methods : [];
-    if (methods.length) {
-      body.append(el('div', 'sec-title', pick('仮想メソッド  (' + methods.length + ')', 'Virtual methods  (' + methods.length + ')')));
+    const seenAddrs = new Set();
+    const methodRows = [];
+    const vMethods = Array.isArray(cxxClass?.methods) ? cxxClass.methods : [];
+    for (const m of vMethods.slice(0, 80)) {
+      const fnVa = m?.fnVa ?? m?.va ?? m?.addr ?? null;
+      if (fnVa == null || typeof fnVa === 'boolean') continue;
+      if (typeof fnVa === 'string' && !fnVa.trim()) continue;
+      if (typeof fnVa === 'number' && !Number.isSafeInteger(fnVa)) continue;
+      let fnBig = null;
+      try { fnBig = typeof fnVa === 'bigint' ? fnVa : BigInt(typeof fnVa === 'string' ? fnVa.trim() : fnVa); } catch { continue; }
+      if (fnBig < 0n) continue;
+      seenAddrs.add(fnBig.toString());
+      const slotText = Number.isSafeInteger(m?.slotIndex) ? `vslot[${m.slotIndex}]` : 'vmethod';
+      const symName = app.symbols?.nameAt?.(fnBig);
+      const title = symName ? shortName(symName, { keepNamespace: true }) : `${resolvedName}::${slotText}`;
+      const fullSig = symName ? readableName(symName) : null;
+      const subParts = [slotText, addrHex(fnBig)];
+      if (fullSig && fullSig !== title && fullSig !== symName) subParts.push(fullSig);
+      methodRows.push({ title, sub: subParts.join('  ·  '), addr: fnBig });
+    }
+    const symMethods = findCxxSymbolMethods(app, resolvedName, seenAddrs);
+    for (const sm of symMethods) {
+      const subParts = [addrHex(sm.addr)];
+      if (sm.readable && sm.readable !== sm.title && sm.readable !== sm.raw) subParts.push(sm.readable);
+      methodRows.push({ title: sm.title, sub: subParts.join('  ·  '), addr: sm.addr });
+    }
+    if (methodRows.length) {
+      body.append(el('div', 'sec-title', pick('メソッド  (' + methodRows.length + ')', 'Methods  (' + methodRows.length + ')')));
       const ul = list();
-      for (const m of methods.slice(0, 80)) {
-        const fnVa = m?.fnVa ?? m?.va ?? m?.addr ?? null;
-        if (fnVa == null || typeof fnVa === 'boolean') continue;
-        if (typeof fnVa === 'string' && !fnVa.trim()) continue;
-        if (typeof fnVa === 'number' && !Number.isSafeInteger(fnVa)) continue;
-        let fnBig = null;
-        try { fnBig = typeof fnVa === 'bigint' ? fnVa : BigInt(typeof fnVa === 'string' ? fnVa.trim() : fnVa); } catch { continue; }
-        if (fnBig < 0n) continue;
-        const slotText = Number.isSafeInteger(m?.slotIndex) ? `vslot[${m.slotIndex}]` : 'vmethod';
-        const symName = app.symbols?.nameAt?.(fnBig);
-        ul.append(tapRow(symName || `${resolvedName}::${slotText}`, {
-          sub: `${slotText}  ·  ${addrHex(fnBig)}`,
+      for (const mr of methodRows.slice(0, 80)) {
+        ul.append(tapRow(mr.title, {
+          sub: mr.sub,
           right: '›',
-          onTap: () => { sheet.close(); showFunctionReport(app, fnBig); },
+          onTap: () => navigateToClassMethod(app, sheet, mr.addr),
         }));
       }
       body.append(ul);
-      if (methods.length > 80) {
+      if (methodRows.length > 80) {
         body.append(para(pick('※ 先頭 80 個だけ出しています。', 'Showing the first 80 only.'), 'sub'));
       }
     }
     return;
   }
-  const sheet = new Sheet(className);
+
+  const displayTitle = info.name || className;
+  const swiftBridge = demangleSwiftObjcBridgeName(displayTitle);
+  const sheet = new Sheet(swiftBridge || displayTitle);
   const body = sheet.body;
 
   const head = el('div', 'fn-head');
-  head.append(el('div', 'fn-name', className));
-  const meta = [];
+  head.append(el('div', 'fn-name', swiftBridge ? `${swiftBridge} (${displayTitle})` : displayTitle));
+  const meta = [swiftBridge
+    ? pick('Swift クラス (ObjCブリッジ)', 'Swift Class (ObjC Bridge)')
+    : pick('Objective-C クラス', 'Objective-C Class')];
   if (info.superName) meta.push(pick(info.superName + ' を継承', 'extends ' + info.superName));
   if (info.instanceSize) meta.push(pick('1 個あたり ' + info.instanceSize + ' バイト', info.instanceSize + ' bytes each'));
+  const infoAddr = toBigIntAddr(info.addr);
+  if (infoAddr != null) meta.push(addrHex(infoAddr));
+  const objcComplete = app.objcModel?.runtimeCompleteness?.complete;
+  if (typeof objcComplete === 'boolean') {
+    meta.push(objcComplete
+      ? pick('確定度: 完全 (メタデータ確認済み)', 'Certainty: Complete (metadata verified)')
+      : pick('確定度: 部分的 (メタデータ不完全)', 'Certainty: Partial (incomplete metadata)'));
+  }
   head.append(el('div', 'fn-range', meta.join('  ·  ')));
   body.append(head);
+
+  /* 0. 適合プロトコル（ObjC メタデータ） */
+  const rawProtocols = (Array.isArray(info.protocols) && info.protocols.length)
+    ? info.protocols
+    : (app.objcModel?.classes?.find?.((c) => c && c.name === displayTitle)?.protocols || []);
+  const protocols = rawProtocols.map((p) => (typeof p === 'string' ? p : (p?.name || ''))).filter(Boolean);
+  if (protocols.length) {
+    body.append(el('div', 'sec-title', pick('適合プロトコル  (' + protocols.length + ')', 'Protocols  (' + protocols.length + ')')));
+    const ul = list();
+    for (const pName of protocols.slice(0, 60)) {
+      ul.append(kvRow(pick('プロトコル', 'Protocol'), pName));
+    }
+    body.append(ul);
+  }
 
   /* 1. このクラスが持っている値 — 改造したい人が本当に見たいのはここ */
   if (info.ivars.length) {
@@ -2397,13 +2786,13 @@ export function showClass(app, className) {
     for (const iv of info.ivars) {
       const type = typeWord(iv.type);
       const hasOffset = iv.offset != null;
-      ul.append(tapRow(plainFieldName(iv.name), {
+      ul.append(tapRow(ivarDisplayName(info.ivars, iv), {
         sub: (type ? type + '  ·  ' : '') + (hasOffset
           ? pick('先頭から ' + offsetHex(BigInt(iv.offset)) + ' の位置', 'at ' + offsetHex(BigInt(iv.offset)))
           : pick('オフセット不明', 'offset unknown')),
         right: hasOffset ? '›' : '',
         disabled: !hasOffset,
-        onTap: hasOffset ? () => { sheet.close(); showField(app, className, iv); } : undefined,
+        onTap: hasOffset ? () => { sheet.close(); showField(app, displayTitle, iv); } : undefined,
       }));
     }
     body.append(ul);
@@ -2422,12 +2811,44 @@ export function showClass(app, className) {
     for (const m of methods.slice(0, 80)) {
       ul.append(tapRow((m.kind || '-') + ' ' + (m.sel || '?'), {
         sub: addrHex(m.addr),
-        onTap: () => { sheet.close(); showFunctionReport(app, m.addr); },
+        right: '›',
+        onTap: () => navigateToClassMethod(app, sheet, m.addr),
       }));
     }
     body.append(ul);
     if (methods.length > 80) {
       body.append(para(pick('※ 先頭 80 個だけ出しています。', 'Showing the first 80 only.'), 'sub'));
+    }
+  }
+
+  /* 3. カテゴリ（ObjC 拡張メタデータ） */
+  const allCategories = Array.isArray(app.objcModel?.categories) ? app.objcModel.categories : [];
+  const classCategories = allCategories.filter((cat) => cat && (cat.className === displayTitle || cat.targetClass === displayTitle));
+  if (classCategories.length) {
+    body.append(el('div', 'sec-title', pick('カテゴリ  (' + classCategories.length + ')', 'Categories  (' + classCategories.length + ')')));
+    for (const cat of classCategories.slice(0, 20)) {
+      const catName = cat.name ? `(${cat.name})` : '(unnamed)';
+      const catProtocols = Array.isArray(cat.protocols) ? cat.protocols.map((p) => typeof p === 'string' ? p : p?.name).filter(Boolean) : [];
+      const catHeader = catProtocols.length ? `${displayTitle}${catName}  ·  <${catProtocols.join(', ')}>` : `${displayTitle}${catName}`;
+      body.append(para(catHeader, 'sub'));
+      const catMethods = [
+        ...(cat.instanceMethods || cat.methods || []).map((m) => ({ ...m, kind: m?.kind || '-' })),
+        ...(cat.classMethods || []).map((m) => ({ ...m, kind: m?.kind || '+' })),
+      ];
+      if (catMethods.length) {
+        const ul = list();
+        for (const cm of catMethods.slice(0, 40)) {
+          const mAddr = cm.imp ?? cm.addr;
+          const mBig = toBigIntAddr(mAddr);
+          ul.append(tapRow(`${cm.kind} ${cm.selector || cm.sel || '?'}`, {
+            sub: mBig != null ? addrHex(mBig) : pick('アドレス不明', 'address unknown'),
+            right: mBig != null ? '›' : '',
+            disabled: mBig == null,
+            onTap: mBig != null ? () => navigateToClassMethod(app, sheet, mBig) : undefined,
+          }));
+        }
+        body.append(ul);
+      }
     }
   }
 }
@@ -2437,7 +2858,8 @@ function showFieldLegacy(app, className, field) {
   const sliceIndex = app.store?.get?.('sliceIndex');
   let closed = false;
   let fieldRequest = null;
-  const sheet = new Sheet(className + '.' + plainFieldName(field.name), {
+  const fieldLabel = ivarDisplayName(app.fields?.classInfo?.(className)?.ivars, field) || plainFieldName(field.name);
+  const sheet = new Sheet(className + '.' + fieldLabel, {
     onClose: () => {
       closed = true;
       if (fieldRequest) app.backend.cancelSearch(fieldRequest);
@@ -2450,7 +2872,7 @@ function showFieldLegacy(app, className, field) {
   const body = sheet.body;
 
   const type = typeWord(field.type);
-  body.append(bigValue(plainFieldName(field.name)));
+  body.append(bigValue(fieldLabel));
   const ul = list();
   ul.append(kvRow(pick('持ち主', 'Belongs to'), className));
   if (type) ul.append(kvRow(pick('種類', 'Type'), type));

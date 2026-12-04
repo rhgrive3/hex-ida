@@ -80,6 +80,7 @@ export class ContextBroker {
 
   static expansion(from, to, reason) {
     if (!Object.hasOwn(SCOPE_LEVEL, from) || !Object.hasOwn(SCOPE_LEVEL, to) || SCOPE_LEVEL[to] <= SCOPE_LEVEL[from]) return null;
+    // clock-ok: activity event timestamp metadata
     return { type: 'scope-expand', from, to, label: `解析範囲を ${from} から ${to} へ拡張`, reason: String(reason || '').slice(0, 300), timestamp: new Date().toISOString() };
   }
 }

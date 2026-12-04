@@ -8,6 +8,7 @@
  */
 
 import { validateManifestPayload, validateCommunityMirrorUrl } from './til-pack-manager.js';
+import { compareVersionStr } from './sdk-fingerprint.js';
 import {
   isSafeAssetUrl,
   AUTO_ANALYSIS_STATUS,
@@ -152,7 +153,26 @@ function isPlatformExcluded(pack, normPlatform) {
 
   if (combined.length === 0) return false;
   if (combined.includes('any') || combined.includes(normPlatform)) return false;
+  if (normPlatform === 'ios-simulator' && combined.includes('ios')) return false;
+  if (normPlatform === 'mac-catalyst' && combined.includes('macos')) return false;
   return true;
+}
+
+function isPackExcluded(pack, { normPlatform, normLibc, normArch }) {
+  if (isPlatformExcluded(pack, normPlatform)) return true;
+  const ruleLibc = typeof pack?.matchRules?.libc === 'string' ? pack.matchRules.libc.trim().toLowerCase() : '';
+  if (ruleLibc && normLibc && normLibc !== ruleLibc) {
+    return true;
+  }
+  const ruleArchs = Array.isArray(pack?.matchRules?.archs) ? pack.matchRules.archs : [];
+  const topArchs = Array.isArray(pack?.archs) ? pack.archs : [];
+  const combinedArchs = [...ruleArchs, ...topArchs]
+    .filter((a) => typeof a === 'string' && a.trim() !== '')
+    .map((a) => normalizeArchName(a));
+  if (combinedArchs.length > 0 && normArch && !combinedArchs.includes('any') && !combinedArchs.includes(normArch)) {
+    return true;
+  }
+  return false;
 }
 
 function hasBidirectionalConflict(packA, packB) {
@@ -236,6 +256,11 @@ function scorePack(pack, { normPlatform, libEntries, metaHints, normLibc, normAr
       .map((p) => normalizePlatformName(p));
     if (normPlatform && normRulePlatforms.includes(normPlatform)) {
       score += 10;
+    } else if (
+      (normPlatform === 'ios-simulator' && normRulePlatforms.includes('ios')) ||
+      (normPlatform === 'mac-catalyst' && normRulePlatforms.includes('macos'))
+    ) {
+      score += 8;
     } else if (normRulePlatforms.includes('any') && nonPlatformRuleMatched) {
       score += 2;
     }
@@ -247,6 +272,11 @@ function scorePack(pack, { normPlatform, libEntries, metaHints, normLibc, normAr
       .map((p) => normalizePlatformName(p));
     if (normTopPlatforms.includes(normPlatform)) {
       score += 5;
+    } else if (
+      (normPlatform === 'ios-simulator' && normTopPlatforms.includes('ios')) ||
+      (normPlatform === 'mac-catalyst' && normTopPlatforms.includes('macos'))
+    ) {
+      score += 4;
     }
   }
 
@@ -259,7 +289,7 @@ function scorePack(pack, { normPlatform, libEntries, metaHints, normLibc, normAr
  * bidirectional `conflicts` and platform exclusions.
  *
  * @param {object|string|Uint8Array} manifest
- * @param {object} [binaryMeta={}]
+ * @param {any} [binaryMeta={}]
  * @param {{ maxPacks?: number }} [opts={}]
  * @returns {object[]}
  */
@@ -285,6 +315,7 @@ export function selectTilPacksForBinary(manifest, binaryMeta = {}, { maxPacks = 
   const normPlatform = normalizePlatformName(meta.platform, combinedLibNames);
   const normLibc = typeof meta.libc === 'string' ? meta.libc.trim().toLowerCase() : '';
   const normArch = normalizeArchName(meta.arch);
+  const metaSdkVersion = typeof meta.sdkVersion === 'string' ? meta.sdkVersion.trim() : '';
   const metaHints = new Set();
   if (Array.isArray(meta.hints)) {
     for (const h of meta.hints) {
@@ -297,9 +328,9 @@ export function selectTilPacksForBinary(manifest, binaryMeta = {}, { maxPacks = 
   const candidates = [];
   for (const pack of allPacksById.values()) {
     if (pack.isCore === true) continue;
-    if (isPlatformExcluded(pack, normPlatform)) continue;
+    if (isPackExcluded(pack, { normPlatform, normLibc, normArch })) continue;
 
-    const score = scorePack(pack, {
+    let score = scorePack(pack, {
       normPlatform,
       libEntries,
       metaHints,
@@ -308,15 +339,30 @@ export function selectTilPacksForBinary(manifest, binaryMeta = {}, { maxPacks = 
     });
     if (score <= 0) continue;
 
+    const packSdkVer = typeof pack.sdkVersion === 'string' ? pack.sdkVersion.trim()
+      : (typeof pack.matchRules?.sdkVersion === 'string' ? pack.matchRules.sdkVersion.trim() : '');
+    if (metaSdkVersion && packSdkVer && compareVersionStr(packSdkVer, metaSdkVersion) === 0) {
+      score += 6;
+    }
+
     const priority = typeof pack.priority === 'number' && Number.isFinite(pack.priority)
       ? pack.priority
       : 0;
-    candidates.push({ pack, priority, score });
+    candidates.push({ pack, priority, score, sdkVersion: packSdkVer });
   }
 
   candidates.sort((a, b) => {
     if (b.priority !== a.priority) return b.priority - a.priority;
     if (b.score !== a.score) return b.score - a.score;
+    if (metaSdkVersion && a.sdkVersion && b.sdkVersion) {
+      const aLe = compareVersionStr(a.sdkVersion, metaSdkVersion) <= 0;
+      const bLe = compareVersionStr(b.sdkVersion, metaSdkVersion) <= 0;
+      if (aLe !== bLe) return aLe ? -1 : 1;
+      const vCmp = aLe
+        ? compareVersionStr(b.sdkVersion, a.sdkVersion)
+        : compareVersionStr(a.sdkVersion, b.sdkVersion);
+      if (vCmp !== 0) return vCmp;
+    }
     return a.pack.id < b.pack.id ? -1 : a.pack.id > b.pack.id ? 1 : 0;
   });
 
@@ -331,7 +377,7 @@ export function selectTilPacksForBinary(manifest, binaryMeta = {}, { maxPacks = 
     function visit(pack) {
       if (selectedIds.has(pack.id) || toAddIds.has(pack.id)) return true;
       if (pack.isCore === true) return true;
-      if (isPlatformExcluded(pack, normPlatform)) return false;
+      if (isPackExcluded(pack, { normPlatform, normLibc, normArch })) return false;
       if (visiting.has(pack.id)) return false;
 
       visiting.add(pack.id);
@@ -413,7 +459,7 @@ function deriveManifestBaseUrl(manifestUrl) {
  * Safely resolve a TIL pack download URL and its compressed/raw SHA-256 expectations.
  *
  * @param {string} baseUrl
- * @param {object} pack
+ * @param {any} pack
  * @param {{ isCommunityMirror?: boolean, manifestUrl?: string|null }} [opts={}]
  * @returns {{ url: string, expectedSha256: string|null, expectedRawSha256: string|null }|null}
  */
@@ -433,7 +479,7 @@ export function resolveSafePackUrl(baseUrl, pack, { isCommunityMirror = false, m
     const urlIsGz = /\.gz$/i.test(urlPath);
     return {
       url: pack.url,
-      expectedSha256: urlIsGz ? (pack.gzSha256 || pack.sha256 || null) : (pack.sha256 || null),
+      expectedSha256: urlIsGz ? (pack.gzSha256 || null) : (pack.sha256 || null),
       expectedRawSha256: pack.sha256 || null,
     };
   }
@@ -469,7 +515,7 @@ export function resolveSafePackUrl(baseUrl, pack, { isCommunityMirror = false, m
 /**
  * Create an automatic TIL loader bound to a TilPackManager and manifest source.
  *
- * @param {object} [opts={}]
+ * @param {any} [opts={}]
  * @returns {{ run: (params?: { binaryMeta?: object, signal?: AbortSignal|null, onProgress?: Function|null }) => Promise<object> }}
  */
 export function createTilAutoLoader({
@@ -494,7 +540,7 @@ export function createTilAutoLoader({
       try {
         const slots = tilPackManager.getMountedSlots();
         const slotInfo = slots ? slots[entry.slot] : null;
-        shouldUnmount = Boolean(slotInfo && slotInfo.packId === entry.packId && slotInfo.lastAccess === entry.lastAccess);
+        shouldUnmount = Boolean(slotInfo && slotInfo.packId === entry.packId && (slotInfo.lastAccess ?? null) === (entry.lastAccess ?? null));
       } catch {
         continue;
       }
@@ -701,9 +747,25 @@ export function createTilAutoLoader({
     const loadedPacks = [];
     const mountedSlots = [];
     const errors = [];
+    const failedPackIds = new Set();
 
     for (let i = 0; i < selected.length; i++) {
-      const pack = selected[i];
+      const pack = /** @type {any} */ (selected[i]);
+
+      // Skip pack if any required dependency failed to load (HEX-760)
+      const failedDep = (Array.isArray(pack.requires) ? pack.requires : []).find((reqId) => failedPackIds.has(reqId));
+      if (failedDep) {
+        failedPackIds.add(pack.id);
+        errors.push({ packId: pack.id, reason: `dependency-failed:${failedDep}` });
+        safeInvokeCallback(onProgress, {
+          phase: 'til',
+          status: AUTO_ANALYSIS_STATUS.RUNNING,
+          completed: i + 1,
+          total: selected.length,
+          detail: pack.id,
+        });
+        continue;
+      }
 
       if (signal?.aborted) {
         rollbackMounted(mountedSlots);
@@ -725,6 +787,7 @@ export function createTilAutoLoader({
 
       const resolved = resolveSafePackUrl(baseUrl, pack, { isCommunityMirror, manifestUrl });
       if (!resolved) {
+        failedPackIds.add(pack.id);
         errors.push({ packId: pack.id, reason: 'unsafe-pack-url' });
         safeInvokeCallback(onProgress, {
           phase: 'til',
@@ -770,6 +833,7 @@ export function createTilAutoLoader({
             errors,
           };
         }
+        failedPackIds.add(pack.id);
         errors.push({ packId: pack.id, reason: err?.message || 'load-pack-failed' });
         safeInvokeCallback(onProgress, {
           phase: 'til',
@@ -828,6 +892,7 @@ export function createTilAutoLoader({
         loadedPacks.push(pack.id);
         mountedSlots.push(currentMountEntry);
       } else {
+        failedPackIds.add(pack.id);
         errors.push({ packId: pack.id, reason: res?.reason || 'mount-failed' });
       }
 

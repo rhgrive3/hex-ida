@@ -25,6 +25,7 @@ export const CLASSIC_ENTRIES = ['js/worker.js', 'js/scan-worker.js', 'js/platfor
 export const OPTIONAL_BUNDLED_CLASSIC_ENTRIES = ['js/targets/architecture/x86_64/semantic-revalidation-worker.js'];
 export const MODULE_WORKER_ENTRIES = [
   'js/platform/worker.js',
+  'js/platform/engine-worker.js',
   'js/symbolic/solver/worker-entry.js',
   'js/symbolic/solver/tiered-worker-entry.js',
   'js/cache/hexdb/hexdb-worker.js',
@@ -214,7 +215,11 @@ async function buildWorkerAssets() {
     [MODULE_WORKER_ENTRIES[0]]: (await bundle(MODULE_WORKER_ENTRIES[0], { format: 'iife', graph: 'standard', stripInlineHexEngineWasm: true, inventory: 'embedded-worker-platform' })).toString('utf8'),
   };
   for (const entry of MODULE_WORKER_ENTRIES.slice(1)) {
-    modules[entry] = (await bundle(entry, { format: 'esm', graph: 'standard', stripInlineHexEngineWasm: true, inventory: `embedded-worker-${entry.replace(/[^a-zA-Z0-9]+/g, '-')}` })).toString('utf8');
+    // The Engine Worker's protected asset is an IIFE because an opaque
+    // srcdoc iframe cannot reliably start a module Blob Worker. Keep it in the
+    // module asset map for the existing Hex WASM byte bootstrap.
+    const format = entry === 'js/platform/engine-worker.js' ? 'iife' : 'esm';
+    modules[entry] = (await bundle(entry, { format, graph: 'standard', stripInlineHexEngineWasm: true, inventory: `embedded-worker-${entry.replace(/[^a-zA-Z0-9]+/g, '-')}` })).toString('utf8');
   }
   const wasm = await readStableRepositoryFile('capstone.wasm', { rootDir: root, normalizePath, sourceLabel: 'Capstone WASM source' });
   const hexEngineWasm = await readStableRepositoryFile('wasm/hex_engine.wasm', { rootDir: root, normalizePath, sourceLabel: 'Hex Engine WASM source' });

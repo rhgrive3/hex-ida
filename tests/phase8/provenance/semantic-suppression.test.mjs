@@ -166,9 +166,14 @@ test('a mutation during map construction cannot publish a complete current suppr
 
 test('later symbol resolution cannot reassign an earlier omission to a changed source position', () => {
   const f = fixture({ calls:2 }), first = f.seed.ir.instructions.find(inst => inst.op === 'call');
+  // Mutate on the final symbol resolution (the second call's emission-time
+  // lookup), after the first omission was already recorded. Count it from an
+  // unmutated run so known-signature short-cuts do not move the trigger.
+  let total = 0;
+  decompileSemantic(f.model, { ...f.opts, ir:f.seed.ir, symbolFor:() => { total += 1; return 'objc_release'; } });
   let resolutions = 0;
   const result = decompileSemantic(f.model, { ...f.opts, ir:f.seed.ir, symbolFor:() => {
-    if (++resolutions === 7) first.row = 99;
+    if (++resolutions === total) first.row = 99;
     return 'objc_release';
   } });
   assert.ok(resolutions >= 2, `expected at least 2 symbol resolutions, got ${resolutions}`);

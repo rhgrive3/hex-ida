@@ -100,8 +100,15 @@ export const MANAGED_FRONTENDS = Object.freeze({
 });
 
 export async function probeManagedFrontend(bytes, options = {}) {
+  let failureReason = null;
   for (const [id, frontend] of Object.entries(MANAGED_FRONTENDS)) {
-    const probe = await frontend.probe(bytes, options);
+    let probe = null;
+    try {
+      probe = await frontend.probe(bytes, options);
+    } catch (error) {
+      failureReason = error?.message || `managed-probe-failed:${id}`;
+      continue;
+    }
     if (probe && probe.supported) {
       return {
         frontendId: id,
@@ -113,7 +120,7 @@ export async function probeManagedFrontend(bytes, options = {}) {
     frontendId: null,
     supported: false,
     confidence: 0,
-    reason: 'no-managed-frontend-matched',
+    reason: failureReason || 'no-managed-frontend-matched',
   };
 }
 

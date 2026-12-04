@@ -153,6 +153,11 @@ export class MemoryTilStorage {
 
   async put(key, bytes, meta = {}) {
     const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (this.maxEntries <= 0) {
+      this.entries.clear();
+      this.totalBytes = 0;
+      return false;
+    }
     if (u8.byteLength > this.maxBytes) {
       throw new Error(`MemoryTilStorage: item '${key}' (${u8.byteLength}B) exceeds maxBytes (${this.maxBytes}B)`);
     }

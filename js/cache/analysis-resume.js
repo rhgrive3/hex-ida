@@ -278,7 +278,8 @@ export class AnalysisResumeStore {
     if (!binaryId) return false;
     const db = await this.db();
     if (!db) return false;
-    const prefix = `${SESSION_PREFIX}${String(binaryId)}:`;
+    const targetBinaryId = String(binaryId);
+    const prefix = `${SESSION_PREFIX}${targetBinaryId}:`;
     const tx = db.transaction(STORE, 'readwrite');
     const store = tx.objectStore(STORE);
     const txPromise = txDone(tx);
@@ -292,7 +293,12 @@ export class AnalysisResumeStore {
             return;
           }
           const key = cursor.primaryKey !== undefined ? cursor.primaryKey : cursor.key;
-          if (key != null && String(key).startsWith(prefix)) {
+          // Key-only cursor (no value reads): the slice suffix must be all digits,
+          // so a binary id that itself contains ':' cannot claim another's sessions.
+          const matches = key != null
+            && String(key).startsWith(prefix)
+            && /^\d+$/.test(String(key).slice(prefix.length));
+          if (matches) {
             store.delete(key);
           }
           cursor.continue();
@@ -444,11 +450,11 @@ export class AnalysisResumeStore {
         const latest = await this.get(key);
         if (latest == null || isValid(latest)) return false;
         if (
-          latest.savedAt !== value.savedAt
-          || latest.schemaVersion !== value.schemaVersion
-          || latest.analysisIdentity !== value.analysisIdentity
-          || latest.binaryId !== value.binaryId
-          || latest.sliceIndex !== value.sliceIndex
+          !Object.is(latest.savedAt, value.savedAt)
+          || !Object.is(latest.schemaVersion, value.schemaVersion)
+          || !Object.is(latest.analysisIdentity, value.analysisIdentity)
+          || !Object.is(latest.binaryId, value.binaryId)
+          || !Object.is(latest.sliceIndex, value.sliceIndex)
         ) {
           return false;
         }

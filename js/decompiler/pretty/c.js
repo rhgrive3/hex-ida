@@ -434,10 +434,11 @@ function printIntegerBinaryOperand(n, bits, signed, p, opts, forceCast, ptrSet, 
 }
 
 function printShiftCountOperand(right, bits, prec, opts, ptrSet, ptrMemo) {
-  if (right?.kind === 'const' && typeof right.value === 'bigint') {
+  if (right?.kind === 'const' && (typeof right.value === 'bigint' || (typeof right.value === 'number' && Number.isSafeInteger(right.value)))) {
+    const v = typeof right.value === 'bigint' ? right.value : BigInt(right.value);
     const w = BigInt(normalizedIntegerWidth(bits || 64));
-    if (right.value < 0n || right.value >= w) {
-      const norm = ((right.value % w) + w) % w;
+    if (v < 0n || v >= w) {
+      const norm = ((v % w) + w) % w;
       return norm.toString();
     }
   }
@@ -552,7 +553,7 @@ function printExprBody(n, parentPrec, opts, ptrSet, ptrMemo) {
         ? n.elemType
         : (n.isFloat
           ? (elemBits === 32 ? 'float' : 'double')
-          : (elemBits === 128 ? 'uint128' : `${n.signed === true ? 'int' : 'uint'}${elemBits}_t`));
+          : (elemBits === 128 ? (n.signed === true ? '__int128' : 'unsigned __int128') : `${n.signed === true ? 'int' : 'uint'}${elemBits}_t`));
       return `((${elemType} *)(uintptr_t)(${printExpr(n.base, 0, opts, ptrSet, ptrMemo)}))[${idxText}]`;
     }
     case 'load': return n.location?.text || n.location?.name || `memory_${String(n.location?.key || 'unknown').replace(/[^A-Za-z0-9_]/g, '_')}`;
@@ -783,6 +784,7 @@ function safeSeparatorIndexes(text, separator) {
 }
 
 function splitLong(text, width, indent) {
+  if (text.trimStart().startsWith('#')) return [text];
   if (text.length + indent.length <= width) return [text];
   const candidates = [' && ', ' || ', ', ', ' + ', ' - '];
   for (const sep of candidates) {
@@ -806,10 +808,12 @@ export function printProgram(cAst, opts = {}) {
   const mapping = [];
   for (const n of cAst?.body || []) {
     const indent = '    '.repeat(Math.max(0, n.indent || 0));
-    const text = n.text ?? '';
-    const chunks = splitLong(text, width, indent);
+    const rawLines = String(n.text ?? '').split('\n');
     const start = lines.length;
-    for (const chunk of chunks) lines.push(indent + chunk);
+    for (const rawLine of rawLines) {
+      const chunks = splitLong(rawLine, width, indent);
+      for (const chunk of chunks) lines.push(indent + chunk);
+    }
     mapping.push({ outputStartLine: start + 1, outputEndLine: lines.length, source: n.source, kind: n.kind });
   }
   return { text: lines.join('\n'), lines, mapping };

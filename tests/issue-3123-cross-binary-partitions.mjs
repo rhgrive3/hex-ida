@@ -17,6 +17,7 @@ import {
   resultKeys,
 } from '../scripts/accuracy-plan.mjs';
 import { accuracyTriggerPatterns, matchesTrigger } from '../scripts/accuracy-trigger-paths.mjs';
+await import('./accuracy-reuse.test.mjs');
 
 const workflow=fs.readFileSync('.github/workflows/cross-binary-accuracy.yml','utf8');
 const fastGate=fs.readFileSync('.github/workflows/pr-fast-gate.yml','utf8');
@@ -84,7 +85,11 @@ for(const partition of rawPartitions) assert.match(measure,new RegExp(`ok_${part
 }
 
 // --- Aggregate: fail closed, all 24 validated whatever came from cache -------
-assert.match(aggregate,/needs:\s*\[plan, prepare, measure\]/);
+assert.match(aggregate,/needs:\s*\[plan, prepare, measure, reuse\]/);
+assert.match(plan,/needs: reuse[\s\S]*needs\.reuse\.outputs\.run-id == ''/);
+assert.match(prepare,/needs: reuse[\s\S]*needs\.reuse\.outputs\.run-id == ''/);
+assert.match(aggregate,/Download already-validated combined results[\s\S]*run-id: \$\{\{ needs\.reuse\.outputs\.run-id \}\}/);
+assert.match(aggregate,/Confirm inherited proof and required result files/);
 assert.match(aggregate,/MEASURE_RESULT" == "skipped" && "\$MISSES" == "0"/,'measure may only be skipped when plan restored all 24 results');
 assert.match(aggregate,/Validate all 24 raw partition results/);
 assert.equal(targets.length * rawPartitions.length, 24);

@@ -389,11 +389,19 @@ function partialMissing(decoded, context, instructionId, reason, { control = fal
 
 function transformPointer(decoded, context, instructionId, descriptor, transform) {
   const operands = operandList(decoded);
-  const destination = descriptor.destination && descriptor.destination !== 'operand'
+  const hasImplicitDest = Boolean(descriptor.destination && descriptor.destination !== 'operand');
+  const expectedOperandCount = hasImplicitDest ? 0 : (descriptor.modifier === 'operand' ? 2 : 1);
+  const destination = hasImplicitDest
     ? descriptor.destination
     : pointerRegisterId(operands[0]);
-  const modifierIndex = descriptor.destination && descriptor.destination !== 'operand' ? 0 : 1;
+  const modifierIndex = hasImplicitDest ? 0 : 1;
   if (!destination) return partialMissing(decoded, context, instructionId, `${transform}: destination register is unavailable`);
+  if (operands.length !== expectedOperandCount) {
+    return partialMissing(decoded, context, instructionId, `${transform}: operand count is invalid`);
+  }
+  if (!hasImplicitDest && destination === 'sp') {
+    return partialMissing(decoded, context, instructionId, `${transform}: destination register cannot be sp`);
+  }
 
   const operations = [];
   const pointer = readRegister(operations, destination, `${instructionId}.pointer`, POINTER_BITS, {
@@ -401,6 +409,9 @@ function transformPointer(decoded, context, instructionId, descriptor, transform
   });
   const modifier = modifierInput(operations, descriptor, operands, modifierIndex, instructionId);
   if (!modifier) return partialMissing(decoded, context, instructionId, `${transform}: modifier register is unavailable`);
+  if (descriptor.modifier === 'operand' && modifier.metadata?.registerId === 'xzr') {
+    return partialMissing(decoded, context, instructionId, `${transform}: modifier register cannot be xzr`);
+  }
   const secondModifier = pauthLrSecondModifierInput(operations, descriptor, instructionId);
 
   const { keyId, keyValue, architectureState } = readPAuthState(operations, descriptor.key, instructionId);
@@ -443,8 +454,16 @@ function transformPointer(decoded, context, instructionId, descriptor, transform
 
 function stripPointer(decoded, context, instructionId, descriptor) {
   const operands = operandList(decoded);
-  const destination = descriptor.destination === 'operand' ? pointerRegisterId(operands[0]) : descriptor.destination;
+  const hasImplicitDest = descriptor.destination !== 'operand';
+  const expectedOperandCount = hasImplicitDest ? 0 : 1;
+  const destination = hasImplicitDest ? descriptor.destination : pointerRegisterId(operands[0]);
   if (!destination) return partialMissing(decoded, context, instructionId, 'strip: destination register is unavailable');
+  if (operands.length !== expectedOperandCount) {
+    return partialMissing(decoded, context, instructionId, 'strip: operand count is invalid');
+  }
+  if (!hasImplicitDest && destination === 'sp') {
+    return partialMissing(decoded, context, instructionId, 'strip: destination register cannot be sp');
+  }
 
   const operations = [];
   const pointer = readRegister(operations, destination, `${instructionId}.pointer`, POINTER_BITS);
@@ -485,6 +504,12 @@ function genericCode(decoded, context, instructionId) {
   const modifierRegister = pointerRegisterId(operands[2]);
   if (!destination || !valueRegister || !modifierRegister) {
     return partialMissing(decoded, context, instructionId, 'pacga: destination, value, or modifier register is unavailable');
+  }
+  if (operands.length !== 3) {
+    return partialMissing(decoded, context, instructionId, 'pacga: operand count is invalid');
+  }
+  if (destination === 'sp' || valueRegister === 'sp' || modifierRegister === 'xzr') {
+    return partialMissing(decoded, context, instructionId, 'pacga: operand register class is invalid');
   }
 
   const operations = [];

@@ -769,17 +769,31 @@ export class BinaryImage {
     return null;
   }
 
+  _isMappedSection(s) {
+    if (!s || !(s.size > 0n)) return false;
+    if (s.alloc === false) return false;
+    if (this.format === 'elf' && s.flags != null && (BigInt(s.flags) & 2n) === 0n) {
+      if (!(s.perms?.read || s.perms?.write || s.perms?.execute)) return false;
+    }
+    return true;
+  }
+
   sectionAt(address) {
     const a = strictBigIntOrNull(address);
     if (a === null || a < 0n) return null;
     this._ensureMappingLookupsFresh();
-    if (this._mappingSorted.sections === null) this._mappingSorted.sections = isAddressSorted(this.sections);
-    if (!this._mappingSorted.sections) return this.sections.find((s) => inRange(a, s.address, s.size)) || null;
     if (!this._mappingLookups.sections) {
-      this._mappingLookups.sections = buildMappingLookup(this.sections);
+      const mapped = Array.isArray(this.sections) ? this.sections.filter((s) => this._isMappedSection(s)) : [];
+      this._mappingSorted.sections = isAddressSorted(mapped);
+      this._mappingLookups.sections = this._mappingSorted.sections ? buildMappingLookup(mapped) : mapped;
       this._mappingLookups.sectionsLen = Array.isArray(this.sections) ? this.sections.length : 0;
     }
-    return lookupMapping(this._mappingLookups.sections, a);
+    const mappedHit = this._mappingSorted.sections
+      ? lookupMapping(this._mappingLookups.sections, a)
+      : (this._mappingLookups.sections.find((s) => inRange(a, s.address, s.size)) || null);
+    if (mappedHit) return mappedHit;
+    if (!Array.isArray(this.sections)) return null;
+    return this.sections.find((s) => !this._isMappedSection(s) && inRange(a, s.address, s.size)) || null;
   }
 
   segmentAt(address) {
@@ -1002,6 +1016,12 @@ export class BinaryImage {
     if (!entry || typeof entry !== 'object') throw new TypeError('DataInCode entry must be an object');
     const offset = Number(entry.offset);
     const length = Number(entry.length);
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      throw new RangeError('DataInCode entry offset must be a non-negative safe integer');
+    }
+    if (!Number.isSafeInteger(length) || length < 0) {
+      throw new RangeError('DataInCode entry length must be a non-negative safe integer');
+    }
     const kind = Number(entry.kind);
     const address = entry.address != null ? strictBigIntOrNull(entry.address) : null;
     const normalized = {
@@ -1055,7 +1075,8 @@ export class BinaryImage {
     const a = strictBigIntOrNull(address);
     if (a === null || a < 0n) return false;
 
-    const sec = this.sectionAt(a);
+    const rawSec = this.sectionAt(a);
+    const sec = rawSec && this._isMappedSection(rawSec) ? rawSec : null;
     const seg = this.segmentAt(a);
     const isExecutable = Boolean(sec ? sec.perms?.execute : seg?.perms?.execute);
     if (!isExecutable) return false;

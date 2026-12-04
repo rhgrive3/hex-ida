@@ -181,17 +181,45 @@ class CfgStructurer {
       return res;
     }
 
-    // Attempt region-based structuring with work-step & recursion-depth budgets.
+    // Compute a linear upper bound on emitted statements during region structuring
+    // to stop exponential tail-duplication on diamond/early-exit CFGs before arena exhaustion.
+    uint64_t total_input_stmts = 0u;
+    for (uint32_t b = 0u; b < n_; ++b) {
+      total_input_stmts += cfg_.blocks[b].stmt_count;
+    }
+    const uint64_t stmt_cap_raw = total_input_stmts * 8u + 4096u;
+    max_emitted_stmts_ = (stmt_cap_raw > 65536u) ? 65536u : static_cast<uint32_t>(stmt_cap_raw);
+    emitted_stmts_ = 0u;
+
+    // Direct arena byte budget covering ALL newly created AST nodes (if/while/for/switch/
+    // block/negate_cond) and Vec reallocations during region structuring.
+    const uint64_t byte_cap_raw = static_cast<uint64_t>(n_) * 4096ULL;
+    const size_t byte_cap_min = 512u * 1024u;
+    const size_t byte_cap_max = 4u * 1024u * 1024u;
+    max_region_bytes_ = (byte_cap_raw < byte_cap_min)
+                            ? byte_cap_min
+                            : ((byte_cap_raw > byte_cap_max) ? byte_cap_max
+                                                             : static_cast<size_t>(byte_cap_raw));
+
+    // Attempt region-based structuring with work-step, recursion-depth, and arena-byte budgets.
+    // Reclaim any aborted AST allocations before falling back to linear goto emission.
+    const size_t region_mark = arena_->used();
+    region_mark_ = region_mark;
     hex::Vec<CStmt*> root_stmts(arena_);
     if (!structure_region(static_cast<int32_t>(cfg_.entry_block), -1, -1, -1, -1, 0u, root_stmts)) {
       if (abort_reason_ != STRUCT_DEGRADE_NONE) {
+        arena_->restore(region_mark);
+        builder_.clear_oom();
         return emit_goto_fallback(abort_reason_);
       }
       if (builder_.oom()) {
+        arena_->restore(region_mark);
         res.ok = false;
         res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
         return res;
       }
+      arena_->restore(region_mark);
+      builder_.clear_oom();
       return emit_goto_fallback(STRUCT_DEGRADE_WORK_BUDGET);
     }
 
@@ -216,9 +244,21 @@ class CfgStructurer {
   }
 
  private:
+  bool check_region_memory_budget() {
+    if (max_region_bytes_ > 0u && arena_->used() >= region_mark_ &&
+        (arena_->used() - region_mark_) > max_region_bytes_) {
+      abort_reason_ = STRUCT_DEGRADE_WORK_BUDGET;
+      return false;
+    }
+    return true;
+  }
+
   bool charge_work() {
     if (work_steps_ >= opts_.max_work_steps) {
       abort_reason_ = STRUCT_DEGRADE_WORK_BUDGET;
+      return false;
+    }
+    if (!check_region_memory_budget()) {
       return false;
     }
     ++work_steps_;
@@ -258,6 +298,7 @@ class CfgStructurer {
         if (!add_unique(blk.succ_true)) return false;
         if (!add_unique(blk.succ_false)) return false;
       } else if (blk.term_op == TERM_SWITCH) {
+        if (blk.switch_target_count > 0u && !blk.switch_targets) return false;
         for (uint32_t i = 0u; i < blk.switch_target_count; ++i) {
           if (!add_unique(blk.switch_targets[i].target_block)) return false;
         }
@@ -384,19 +425,63 @@ class CfgStructurer {
         }
       }
     }
+    // Build dominator tree Euler tour (tin/tout) for O(1) dominance queries.
+    dom_tin_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    dom_tout_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    uint32_t* d_off = hex::arena_alloc_zeroed<uint32_t>(*arena_, static_cast<size_t>(n_) + 1u);
+    uint32_t* d_cur = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    uint32_t* d_dst = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    uint32_t* st_n = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    uint32_t* st_e = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    if (!dom_tin_ || !dom_tout_ || !d_off || !d_cur || !d_dst || !st_n || !st_e) return false;
+    for (uint32_t ri = 1u; ri < rpo_len_; ++ri) {
+      const uint32_t b = rpo_order_[ri];
+      const int32_t p = idom_[b];
+      if (p >= 0 && static_cast<uint32_t>(p) < n_ && static_cast<uint32_t>(p) != b) {
+        d_off[static_cast<uint32_t>(p) + 1u]++;
+      }
+    }
+    for (uint32_t i = 0u; i < n_; ++i) {
+      d_off[i + 1u] += d_off[i];
+      d_cur[i] = d_off[i];
+    }
+    for (uint32_t ri = 1u; ri < rpo_len_; ++ri) {
+      const uint32_t b = rpo_order_[ri];
+      const int32_t p = idom_[b];
+      if (p >= 0 && static_cast<uint32_t>(p) < n_ && static_cast<uint32_t>(p) != b) {
+        d_dst[d_cur[static_cast<uint32_t>(p)]++] = b;
+      }
+    }
+    uint32_t timer = 1u;
+    uint32_t sp = 0u;
+    const uint32_t root = cfg_.entry_block;
+    dom_tin_[root] = timer++;
+    st_n[sp] = root;
+    st_e[sp] = d_off[root];
+    ++sp;
+    while (sp > 0u) {
+      const uint32_t u = st_n[sp - 1u];
+      uint32_t& ei = st_e[sp - 1u];
+      if (ei < d_off[u + 1u]) {
+        const uint32_t v = d_dst[ei++];
+        if (dom_tin_[v] == 0u) {
+          dom_tin_[v] = timer++;
+          st_n[sp] = v;
+          st_e[sp] = d_off[v];
+          ++sp;
+        }
+      } else {
+        dom_tout_[u] = timer;
+        --sp;
+      }
+    }
     return true;
   }
 
   bool dominates(uint32_t a, uint32_t b) const {
     if (a == b) return true;
     if (rpo_index_[a] < 0 || rpo_index_[b] < 0) return false;
-    int32_t cur = static_cast<int32_t>(b);
-    for (uint32_t step = 0u; step <= rpo_len_; ++step) {
-      if (cur == static_cast<int32_t>(a)) return true;
-      if (cur < 0 || cur == idom_[cur]) return false;
-      cur = idom_[cur];
-    }
-    return false;
+    return dom_tin_[a] > 0u && dom_tin_[a] <= dom_tin_[b] && dom_tin_[b] < dom_tout_[a];
   }
 
   bool check_reducibility(bool& out_irreducible) {
@@ -634,7 +719,17 @@ class CfgStructurer {
       }
 
       // 2. Check bottom-tested do-while loop: primary latch is conditional, one edge back to header, one exits.
-      if (lp.primary_latch >= 0) {
+      // Only valid when no other block in the loop body branches directly back to header (otherwise
+      // `continue;` in do-while would evaluate the latch condition instead of jumping to header).
+      bool has_other_backedge = false;
+      for (uint32_t pi = pred_off_[lp.header]; pi < pred_off_[lp.header + 1u]; ++pi) {
+        const uint32_t p = pred_src_[pi];
+        if (lp.body.has(p) && static_cast<int32_t>(p) != lp.primary_latch) {
+          has_other_backedge = true;
+          break;
+        }
+      }
+      if (lp.primary_latch >= 0 && !has_other_backedge) {
         const StructurerBlock& lat = cfg_.blocks[static_cast<uint32_t>(lp.primary_latch)];
         if (is_cond_term(lat.term_op) && is_valid_block(lat.succ_true) && is_valid_block(lat.succ_false)) {
           const bool t_hdr = static_cast<uint32_t>(lat.succ_true) == lp.header;
@@ -683,6 +778,11 @@ class CfgStructurer {
   bool emit_block_stmts(const StructurerBlock& blk, hex::Vec<CStmt*>& out) {
     for (uint32_t i = 0u; i < blk.stmt_count; ++i) {
       if (blk.stmts && blk.stmts[i]) {
+        if (emitted_stmts_ >= max_emitted_stmts_ || !check_region_memory_budget()) {
+          abort_reason_ = STRUCT_DEGRADE_WORK_BUDGET;
+          return false;
+        }
+        ++emitted_stmts_;
         if (!out.push_back(blk.stmts[i])) return false;
       }
     }
@@ -857,8 +957,9 @@ class CfgStructurer {
     // LOOP_WHILE_INF: while (1) { ... }
     CExpr* one = builder_.make_const_int(1ULL, CType::i(32u), true, false, hdr.addr, lp.header);
     hex::Vec<CStmt*> body_stmts(arena_);
+    const int32_t body_stop = (lp.exit_block >= 0) ? lp.exit_block : stop_block;
     if (!structure_region(static_cast<int32_t>(lp.header),
-                          stop_block,
+                          body_stop,
                           static_cast<int32_t>(lp.header),
                           lp.exit_block,
                           static_cast<int32_t>(lp.header),
@@ -889,6 +990,7 @@ class CfgStructurer {
     }
     if (depth > max_depth_) max_depth_ = depth;
 
+    if (blk.switch_target_count > 0u && !blk.switch_targets) return false;
     // Group case values targeting the same block in deterministic first-seen order.
     hex::Vec<int32_t> unique_targets(arena_);
     for (uint32_t i = 0u; i < blk.switch_target_count; ++i) {
@@ -1165,6 +1267,9 @@ class CfgStructurer {
   }
 
   StructurerResult emit_goto_fallback(StructurerDegradeReason reason) {
+    emitted_stmts_ = 0u;
+    max_emitted_stmts_ = UINT32_MAX;
+    max_region_bytes_ = 0u;
     StructurerResult res{};
     res.degraded_to_goto = true;
     res.degrade_reason = reason;
@@ -1195,9 +1300,11 @@ class CfgStructurer {
           needs_label[blk.succ_false] = 1u;
         }
       } else if (blk.term_op == TERM_SWITCH) {
-        for (uint32_t i = 0u; i < blk.switch_target_count; ++i) {
-          if (is_valid_block(blk.switch_targets[i].target_block)) {
-            needs_label[blk.switch_targets[i].target_block] = 1u;
+        if (blk.switch_targets) {
+          for (uint32_t i = 0u; i < blk.switch_target_count; ++i) {
+              if (is_valid_block(blk.switch_targets[i].target_block)) {
+              needs_label[blk.switch_targets[i].target_block] = 1u;
+            }
           }
         }
         if (is_valid_block(blk.switch_default)) {
@@ -1287,7 +1394,8 @@ class CfgStructurer {
         }
       } else if (blk.term_op == TERM_SWITCH) {
         hex::Vec<CSwitchCase> cases(arena_);
-        for (uint32_t i = 0u; i < blk.switch_target_count; ++i) {
+        const uint32_t stc = blk.switch_targets ? blk.switch_target_count : 0u;
+        for (uint32_t i = 0u; i < stc; ++i) {
           const int32_t tgt = blk.switch_targets[i].target_block;
           if (!is_valid_block(tgt)) continue;
           CSwitchCase sc{};
@@ -1358,12 +1466,18 @@ class CfgStructurer {
   uint32_t rpo_len_ = 0u;
 
   int32_t* idom_ = nullptr;
+  uint32_t* dom_tin_ = nullptr;
+  uint32_t* dom_tout_ = nullptr;
   int32_t* ipdom_ = nullptr;
 
   int32_t* header_to_loop_ = nullptr;
   hex::Vec<LoopInfo> loops_{};
 
   uint32_t work_steps_ = 0u;
+  uint32_t emitted_stmts_ = 0u;
+  uint32_t max_emitted_stmts_ = 65536u;
+  size_t region_mark_ = 0u;
+  size_t max_region_bytes_ = 0u;
   uint32_t max_depth_ = 0u;
   StructurerDegradeReason abort_reason_ = STRUCT_DEGRADE_NONE;
   StructurerResult stats_{};

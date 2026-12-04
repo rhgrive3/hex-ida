@@ -298,3 +298,14 @@ test('Track 3: calibrateProbability, calibrationReport, and accuracyReport defen
   assert.equal(acc.top1, 1 / 7, 'only integer rank 1 counts toward top1');
   assert.equal(acc.top3, 2 / 7, 'only integer ranks 1 and 3 count toward top3');
 });
+
+test('#9915/#9919: namesBehaviour keeps Japanese strings with printf %d specifiers and filters __NN-prefixed ObjC block names', () => {
+  // Japanese polite/exclamation UI strings WITH %d format specifier must NOT be filtered out
+  assert.ok(exclusiveLR(1000, 1, 1, '攻撃力が%dアップします！') > 1, 'Japanese string with %d should pass namesBehaviour');
+  assert.ok(exclusiveLR(1000, 1, 1, '残り%d回です') > 1, 'Japanese string with %d ending in です should pass namesBehaviour');
+  // Without format specifier, conversational Japanese stays filtered
+  assert.equal(exclusiveLR(1000, 1, 1, 'コインが足りません！'), 0);
+  // Compiler-generated ObjC block prefixes (__29-[Class method]_block_invoke) must be filtered
+  assert.equal(exclusiveLR(1000, 1, 1, '__29-[GamePlayer updateHp:]_block_invoke'), 0);
+  assert.equal(exclusiveLR(1000, 1, 1, '___42+[BattleCalc applyBonus]_block_invoke_2'), 0);
+});

@@ -266,7 +266,20 @@ static void test_oom_1k_out_arena() {
 
   hex::Arena out_arena;
   hex::Arena scratch_arena;
-  out_arena.init_fixed(g_tiny_out_buf, sizeof(g_tiny_out_buf));  // 1 KiB
+  // Verify 1 KiB out_arena now succeeds for a 2-word function after WO-5 arena separation,
+  // then verify 64 B still triggers HEX_ERR_OOM / IRV2_OOM cleanly.
+  {
+    out_arena.init_fixed(g_tiny_out_buf, sizeof(g_tiny_out_buf));
+    scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs ok_in{};
+    ok_in.words = prog;
+    ok_in.word_count = 2u;
+    ok_in.base_addr = kBase;
+    ok_in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    IrV2Result ok_res{};
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, ok_in, &ok_res) == HEX_OK);
+  }
+  out_arena.init_fixed(g_tiny_out_buf, 64u);
   scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
 
   IrV2Inputs in{};

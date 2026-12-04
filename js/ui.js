@@ -583,10 +583,14 @@ export function closeMenu() {
 const openDialogs = [];
 
 export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancelLabel = t('btn.cancel'), onConfirm, onCancel } = {}) {
+  const dialogKey = `${title ?? ''}\0${message ?? ''}`;
+  const existing = openDialogs.find((node) => node.isConnected !== false && node._dialogKey === dialogKey);
+  if (existing) return existing;
   closeMenu();
   const returnFocus = document.activeElement;
   const backdrop = el('div', 'backdrop');
   const d = el('div', 'dialog');
+  d._dialogKey = dialogKey;
   d.setAttribute('role', 'alertdialog');
   d.setAttribute('aria-modal', 'true');
   d.tabIndex = -1;

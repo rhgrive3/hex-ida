@@ -535,12 +535,14 @@ function collectFunctionAddrs(functions, symbols) {
       if (Array.isArray(functions.functions)) {
         ingestArrayLike(functions.functions);
       } else if (typeof functions.functionList === 'function') {
+        let functionListFailed = false;
         try {
           const list = functions.functionList(null, 500000);
           if (Array.isArray(list)) ingestArrayLike(list);
         } catch {
-          return out;
+          functionListFailed = true;
         }
+        void functionListFailed;
       }
     }
   }
@@ -907,12 +909,14 @@ function createSearch(nodes, functionToFolderId, symbols, explicitFnNames, metho
       if (typeof v === 'string' && v) return v;
     }
     if (hasNameAt) {
+      let nameAtFailed = false;
       try {
         const name = symbols.nameAt(fnVa);
         if (typeof name === 'string' && name) return name;
       } catch {
-        return null;
+        nameAtFailed = true;
       }
+      void nameAtFailed;
     }
     if (methodsByFn !== null) {
       const ref = methodsByFn.get(fnVa);

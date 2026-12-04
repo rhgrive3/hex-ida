@@ -5,7 +5,9 @@ import { fingerprintFunctionFast } from '../../../js/fingerprint/index.js';
 import { matchFunctionsFast } from '../../../js/recognition/matcher.js';
 
 const MATCH_COUNT = 1_000;
-const POSTPROCESSING_START_CLOCK_CALL = 6_200;
+// Each public candidate lookup also pays one preprocess wall/abort check, so
+// candidate generation reads the clock once more per query (MATCH_COUNT).
+const POSTPROCESSING_START_CLOCK_CALL = 6_200 + MATCH_COUNT;
 
 function fingerprints(count, addressBase) {
   return Array.from({ length: count }, (_, index) => fingerprintFunctionFast({
@@ -87,6 +89,9 @@ assert.match(aborted.matching.budget.reason, /match (?:post-processing|construct
 // deadline check. The original solver reason remains the first truncation
 // authority while post-processing fails closed rather than publishing a
 // seemingly completed partial result.
+// 9 clock reads reach post-processing, plus the one candidate-lookup check
+// for the single query.
+const SOLVER_TRUNCATED_POSTPROCESSING_CALL = 9 + 1;
 let solverTruncatedWallCalls = 0;
 const solverTruncatedThenTimedOut = matchFunctionsFast(before.slice(0, 1), after.slice(0, 1), {
   matchBudget: {
@@ -94,7 +99,7 @@ const solverTruncatedThenTimedOut = matchFunctionsFast(before.slice(0, 1), after
     maxWallMs: 1,
     now: () => {
       solverTruncatedWallCalls++;
-      return solverTruncatedWallCalls >= 9 ? 2 : 0;
+      return solverTruncatedWallCalls >= SOLVER_TRUNCATED_POSTPROCESSING_CALL ? 2 : 0;
     },
   },
 });
@@ -105,15 +110,18 @@ assert.equal(solverTruncatedThenTimedOut.unresolvedBefore.length, 1);
 assert.equal(solverTruncatedThenTimedOut.unresolvedAfter.length, 1);
 assert.match(solverTruncatedThenTimedOut.matching.budget.reason, /solver relaxations exceeded 1/);
 assert.match(solverTruncatedThenTimedOut.matching.budget.postprocessingReason, /wall-clock budget/);
-assert.ok(solverTruncatedWallCalls >= 9, 'post-processing must sample the wall clock after solver truncation');
+assert.ok(solverTruncatedWallCalls >= SOLVER_TRUNCATED_POSTPROCESSING_CALL, 'post-processing must sample the wall clock after solver truncation');
 
 // The same independence is required for cancellation. Before this regression,
 // solverBudgetTruncated short-circuited the signal read at every later stage.
+// 8 signal reads reach post-processing, plus two for the single query's
+// candidate-lookup abort check (call options signal and budget signal).
+const SOLVER_TRUNCATED_POSTPROCESSING_ABORT_READ = 8 + 2;
 let solverTruncatedAbortReads = 0;
 const lateAbortSignal = {
   get aborted() {
     solverTruncatedAbortReads++;
-    return solverTruncatedAbortReads >= 8;
+    return solverTruncatedAbortReads >= SOLVER_TRUNCATED_POSTPROCESSING_ABORT_READ;
   },
 };
 const solverTruncatedThenAborted = matchFunctionsFast(before.slice(0, 1), after.slice(0, 1), {
@@ -131,7 +139,7 @@ assert.equal(solverTruncatedThenAborted.unresolvedBefore.length, 1);
 assert.equal(solverTruncatedThenAborted.unresolvedAfter.length, 1);
 assert.match(solverTruncatedThenAborted.matching.budget.reason, /solver relaxations exceeded 1/);
 assert.match(solverTruncatedThenAborted.matching.budget.postprocessingReason, /aborted/);
-assert.ok(solverTruncatedAbortReads >= 8, 'post-processing must sample AbortSignal after solver truncation');
+assert.ok(solverTruncatedAbortReads >= SOLVER_TRUNCATED_POSTPROCESSING_ABORT_READ, 'post-processing must sample AbortSignal after solver truncation');
 
 // The dedicated work denominator is independent from wall-clock sampling. Hold
 // time constant, truncate the solver first, then exhaust the post-processing

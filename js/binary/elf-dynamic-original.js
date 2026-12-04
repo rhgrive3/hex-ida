@@ -391,7 +391,7 @@ export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}) {
 
   applyVersionMetadata(image, versions, symbolBudget);
   image.metadata.programDynamicSymbolBudget = symbolBudget.snapshot();
-  if (opts.relocations !== false) attachDynamicRelocations(image, relocs, symbols);
+  if (opts.relocations !== false) attachDynamicRelocations(image, relocs, symbols, { hasSymtab: symtab != null, symbolCount });
   checkRiscvVariantCcTag(image, tags, relocs, symbols);
   attachAarch64StructuralPltResolver(r, tags, image, bits, relocs, jmprelDecodeComplete, symbols, symbolBudget);
 
@@ -914,12 +914,18 @@ function checkRiscvVariantCcTag(image, tags, relocs, symbols) {
   if (missing) markDynamicPartial(image, 'RISC-V variant-cc JUMP_SLOT requires DT_RISCV_VARIANT_CC');
 }
 
-function attachDynamicRelocations(image, relocs, symbols) {  const byIndex = new Map((symbols || []).map((s) => [s.index, s]));
+function attachDynamicRelocations(image, relocs, symbols, symtabInfo = null) {  const byIndex = new Map((symbols || []).map((s) => [s.index, s]));
+  const hasSymtab = symtabInfo ? symtabInfo.hasSymtab : true;
+  const symbolCount = symtabInfo ? symtabInfo.symbolCount : null;
   const importKey = (name, version, library) => [name || '', version || '', library || ''].join('\0');
   const importByName = new Map(image.imports.filter((x) => x.name).map((x) => [importKey(x.name, x.version, x.versionLibrary), x]));
   for (const rel of relocs) {
     const owner = image.segmentAt(rel.address);
     if (!owner) { markDynamicPartial(image, `${rel.source} relocation target is outside every loaded PT_LOAD memory span`); continue; }
+    if (rel.symIndex != null && rel.symIndex !== 0) {
+      if (!hasSymtab) { markDynamicPartial(image, `${rel.source} relocation references symbol index ${rel.symIndex} without DT_SYMTAB`); continue; }
+      if (rel.symIndex < 0 || (symbolCount != null && rel.symIndex >= symbolCount)) { markDynamicPartial(image, `${rel.source} relocation symbol index ${rel.symIndex} is out of range (symbol count ${symbolCount})`); continue; }
+    }
     // RELR carries no machine relocation type; its implicit relative relocation
     // remains governed by the RELR decoder/mapping checks rather than this
     // type-width table. Explicit REL/RELA-style records must have known width

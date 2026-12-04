@@ -49,6 +49,8 @@ function parseDescriptorType(text, start, { allowVoid = false } = {}) {
   if (ch === 'L') {
     const end = text.indexOf(';', start + 1);
     if (end <= start + 1) return null;
+    const className = text.slice(start + 1, end);
+    if (className[0] === '/' || className[className.length - 1] === '/' || /[.;[]/.test(className) || className.includes('//')) return null;
     return { kind: 'ref', slots: 1, next: end + 1 };
   }
   if (ch === '[') {
@@ -87,6 +89,7 @@ function parseMethodDescriptor(text, isStatic) {
     locals[slot++] = parameter.kind;
     if (parameter.slots === 2) locals[slot++] = 'cat2-tail';
   }
+  if (slot > 255) return null;
   return { returns, initialLocals: locals, parameterSlots: slot };
 }
 
@@ -530,6 +533,8 @@ export function verifyJvmMethod(decoded, options = {}) {
         errors.push({ code: 'jvm-invalid-branch-target', offset: bundle.bytecodeOffset, target: null });
       } else if (typeof unknown?.reason === 'string' && unknown.reason.startsWith('jvm-invokeinterface-count-mismatch:')) {
         errors.push({ code: 'jvm-invalid-invokeinterface-count', offset: bundle.bytecodeOffset });
+      } else if (typeof unknown?.reason === 'string' && unknown.reason.endsWith('-malformed-boundary')) {
+        errors.push({ code: 'jvm-malformed-instruction-boundary', offset: bundle.bytecodeOffset, reason: unknown.reason });
       }
     }
     // Same authority split for local-variable accesses (#5394): the lifter
@@ -552,6 +557,9 @@ export function verifyJvmMethod(decoded, options = {}) {
       if (!Number.isSafeInteger(index) || index < 0 || maxLocals == null || index + slots > maxLocals) {
         errors.push({ code: 'jvm-local-index-out-of-range', offset: bundle.bytecodeOffset, index, slots });
       }
+    }
+    if (classMajor != null && classMajor >= 51 && (bundle.opcode === 0xa8 || bundle.opcode === 0xa9 || bundle.opcode === 0xc9)) {
+      errors.push({ code: 'jvm-jsr-ret-forbidden', offset: bundle.bytecodeOffset, opcode: bundle.opcode });
     }
     validateConstantPoolOperand(bundle, options.image ?? null, classMajor, errors, unsupported);
     const length = knownInstructionLength(bundle.opcode);
@@ -594,10 +602,18 @@ export function verifyJvmMethod(decoded, options = {}) {
     // An index-cured queue keeps worklist extraction O(1); Array.shift()
     // would add a second quadratic cost on high-fanout methods (#8716).
     const queue = [0];
+    for (const region of decoded.exceptionRegions ?? []) {
+      const hOff = region?.handlerOffset;
+      if (Number.isSafeInteger(hOff) && starts.has(hOff) && !states.has(hOff)) {
+        states.set(hOff, { stack: ['ref'], locals: initialLocals, localsOwned: false, frameCells: maxLocals });
+        queue.push(hOff);
+      }
+    }
     let queueHead = 0;
     const bundleByOffset = new Map(bundles.map((bundle, index) => [bundle.bytecodeOffset, { bundle, index }]));
     let retainedLocalCells = 0;
     let budgetExceeded = false;
+    let dataflowIncomplete = false;
     if (!stateCells.reserve(maxLocals)) {
       unsupported.add('jvm-verifier-state-budget-exceeded');
     } else {
@@ -626,7 +642,8 @@ export function verifyJvmMethod(decoded, options = {}) {
             errors.push({ code: 'jvm-code-falls-through-end', offset: entry.bundle.bytecodeOffset });
           }
         }
-        if (!canPropagate || errors.length || stateCells.exceeded) continue;
+        if (!canPropagate) { dataflowIncomplete = true; continue; }
+        if (errors.length || stateCells.exceeded) continue;
         for (const successor of normalSuccessors(entry.bundle, bundles, entry.index)) {
           if (!starts.has(successor)) continue;
           const previous = states.get(successor);
@@ -660,16 +677,19 @@ export function verifyJvmMethod(decoded, options = {}) {
       unsupported.add('jvm-verifier-dataflow-resource-budget-exceeded');
     }
     if (stateCells.exceeded) unsupported.add('jvm-verifier-state-budget-exceeded');
-    dataflowChecked = errors.length === 0 && !budgetExceeded && !stateCells.exceeded;
+    dataflowChecked = errors.length === 0 && !budgetExceeded && !stateCells.exceeded && !dataflowIncomplete;
   }
 
+  const boundariesChecked = !errors.some((e) =>
+    e?.code === 'jvm-malformed-instruction-boundary' || e?.code === 'jvm-instruction-boundary-mismatch'
+  );
   const status = errors.length > 0 ? 'invalid' : unsupported.size > 0 ? 'partial' : 'valid';
   return {
     status,
     errors,
     warnings: [...unsupported].map((code) => ({ code })),
     verifierFacts: [
-      { kind: 'jvm-instruction-boundaries-checked', checked: true },
+      { kind: 'jvm-instruction-boundaries-checked', checked: boundariesChecked },
       { kind: 'jvm-stack-local-dataflow', checked: dataflowChecked },
     ],
   };

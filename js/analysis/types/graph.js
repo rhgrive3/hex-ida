@@ -96,7 +96,54 @@ function exactStructuralInteger(value, fallback = null) {
 }
 
 const ARRAY_NUMERIC_FIELDS = new Set(['sizeBytes', 'totalSizeBytes', 'alignBytes', 'strideBytes', 'length']);
-const POINTER_NUMERIC_FIELDS = new Set(['sizeBytes', 'alignBytes']);
+const POINTER_NUMERIC_FIELDS = new Set(['sizeBytes', 'totalSizeBytes', 'alignBytes', 'widthBits']);
+const GENERIC_NUMERIC_FIELDS = new Set(['widthBits', 'sizeBytes', 'totalSizeBytes', 'alignBytes', 'laneCount', 'offset']);
+const MERGE_INCOMPATIBLE = Symbol('merge-incompatible');
+
+function isPlainRecord(v) {
+  if (v == null || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function mergeCompatibleValues(left, right, key = null, depth = 0) {
+  if (depth > 8) return MERGE_INCOMPATIBLE;
+  if (left == null) return right;
+  if (right == null) return left;
+  if (key && (POINTER_NUMERIC_FIELDS.has(key) || GENERIC_NUMERIC_FIELDS.has(key))) {
+    const lNum = exactStructuralInteger(left);
+    const rNum = exactStructuralInteger(right);
+    if (lNum != null && rNum != null && lNum === rNum) return left;
+  }
+  if (isPlainRecord(left) && isPlainRecord(right)) {
+    const out = {};
+    for (const [k, v] of Object.entries(left)) {
+      Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+    }
+    for (const [k, v] of Object.entries(right)) {
+      if (!Object.hasOwn(out, k) || out[k] == null) {
+        Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+        continue;
+      }
+      const combined = mergeCompatibleValues(out[k], v, k, depth + 1);
+      if (combined === MERGE_INCOMPATIBLE) return MERGE_INCOMPATIBLE;
+      out[k] = combined;
+    }
+    return out;
+  }
+  if (Array.isArray(left) && Array.isArray(right)) {
+    if (left.length !== right.length) return MERGE_INCOMPATIBLE;
+    const out = [];
+    for (let i = 0; i < left.length; i += 1) {
+      const combined = mergeCompatibleValues(left[i], right[i], null, depth + 1);
+      if (combined === MERGE_INCOMPATIBLE) return MERGE_INCOMPATIBLE;
+      out.push(combined);
+    }
+    return out;
+  }
+  if (stableStringify(left) === stableStringify(right)) return left;
+  return MERGE_INCOMPATIBLE;
+}
 
 function needsStructuralReconstruction(descriptor) {
   if (descriptor.kind === 'struct' || descriptor.kind === 'union' || descriptor.kind === 'field') return true;
@@ -114,16 +161,13 @@ function mergeCompatiblePointerDescriptors(entityId, descriptors, sccContext = n
   const merged = {};
   for (const descriptor of descriptors) {
     for (const [key, value] of Object.entries(descriptor)) {
-      if (!Object.hasOwn(merged, key)) {
+      if (!Object.hasOwn(merged, key) || merged[key] == null) {
         Object.defineProperty(merged, key, { value, enumerable: true, writable: true, configurable: true });
         continue;
       }
-      if (POINTER_NUMERIC_FIELDS.has(key)) {
-        const left = exactStructuralInteger(merged[key]);
-        const right = exactStructuralInteger(value);
-        if (left != null && right != null && left === right) continue;
-      }
-      if (stableStringify(merged[key]) !== stableStringify(value)) return null;
+      const combined = mergeCompatibleValues(merged[key], value, key, 0);
+      if (combined === MERGE_INCOMPATIBLE) return null;
+      merged[key] = combined;
     }
   }
   if (sccContext?.isRecursive) {
@@ -547,9 +591,13 @@ function mergeCompatibleHardClaims(entityId, layer, claims, sccContext = null) {
   for (const descriptor of descriptors) {
     for (const [key, value] of Object.entries(descriptor).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
       if (layer === 'nominal' && (key === 'name' || key === 'aliases')) continue;
-      if (!Object.hasOwn(merged, key)) {
+      if (!Object.hasOwn(merged, key) || merged[key] == null) {
         Object.defineProperty(merged, key, { value, enumerable: true, writable: true, configurable: true });
-      } else if (stableStringify(merged[key]) !== stableStringify(value)) return null;
+      } else {
+        const combined = mergeCompatibleValues(merged[key], value, key, 0);
+        if (combined === MERGE_INCOMPATIBLE) return null;
+        merged[key] = combined;
+      }
     }
   }
   return createTypeClaim({ layer, entityId, descriptor: merged });

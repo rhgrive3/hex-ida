@@ -49,7 +49,7 @@ async function testHttpsAndPersistentLifecycle() {
   const host = makeHost(env, { loadTimeoutMs: 0 });
   const iframe = host.iframe;
   assert.equal(host.state().childOrigin, 'https://worker.example');
-  assert.equal(iframe.referrerPolicy, 'no-referrer');
+  assert.equal(iframe.referrerPolicy, 'origin');
   assert.equal(countTags(env.documentRef.documentElement, 'IFRAME'), 1);
   for (let i = 0; i < 10; i++) host.show();
   host.hide();

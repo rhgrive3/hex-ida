@@ -79,8 +79,15 @@ function note(ja, en) { return { ja, en }; }
 
 function matchParen(s, open) {
   let depth = 0;
+  let quote = 0;
   for (let i = open; i < s.length; i++) {
     const ch = s.charCodeAt(i);
+    if (quote) {
+      if (ch === 92 /* '\\' */) { i++; continue; }
+      if (ch === quote) quote = 0;
+      continue;
+    }
+    if (ch === 34 /* '"' */ || ch === 39 /* "'" */) { quote = ch; continue; }
     if (ch === 40 /* '(' */) depth++;
     else if (ch === 41 /* ')' */ && --depth === 0) return i;
   }

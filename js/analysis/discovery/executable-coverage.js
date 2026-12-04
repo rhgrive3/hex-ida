@@ -148,14 +148,25 @@ async function classifyGap(gap, options) {
   }
   if (gap.start < alignedStart) appendClassified(out, gap.start, alignedStart < gap.end ? alignedStart : gap.end, 'unknown');
   if (alignedStart < alignedEnd) {
+    const MAX_GAP_CLASSIFY_CHUNKS = 256;
     let cursor = alignedStart;
+    let chunks = 0;
     while (cursor < alignedEnd) {
       if (signal?.aborted) throw Object.assign(new Error('Function discovery coverage cancelled'), { name:'AbortError' });
+      if (chunks >= MAX_GAP_CLASSIFY_CHUNKS) {
+        appendClassified(out, cursor, alignedEnd, 'unknown');
+        break;
+      }
+      chunks += 1;
       const remaining = alignedEnd - cursor;
       const take = remaining < BigInt(COVERAGE_READ_CHUNK_BYTES) ? remaining : BigInt(COVERAGE_READ_CHUNK_BYTES);
       let bytes = null;
       try { bytes = await readBytes(cursor, take); } catch (error) {
         if (signal?.aborted || error?.name === 'AbortError') throw error;
+      }
+      if (bytes === null) {
+        appendClassified(out, cursor, alignedEnd, 'unknown');
+        break;
       }
       const expected = Number(take);
       if (!(bytes instanceof Uint8Array) || bytes.length !== expected) {

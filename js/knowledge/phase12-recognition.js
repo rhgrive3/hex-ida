@@ -35,9 +35,12 @@ export function createMatchResult(input = {}) {
     // entity (#5332): a candidate may not carry a different source identity,
     // otherwise its package/evidence provenance would attach to a foreign
     // target through the top-candidate adoption below.
-    const candidateSourceEntityId = candidate.sourceEntityId === undefined || candidate.sourceEntityId === null || candidate.sourceEntityId === ''
+    const rawCandidateSource = (typeof candidate.sourceEntityId === 'number' || typeof candidate.sourceEntityId === 'bigint')
+      ? String(candidate.sourceEntityId)
+      : candidate.sourceEntityId;
+    const candidateSourceEntityId = rawCandidateSource === undefined || rawCandidateSource === null || rawCandidateSource === ''
       ? sourceEntityId
-      : authorityText([candidate.sourceEntityId], 'recognition candidate source entity identity must be a non-empty string');
+      : authorityText([rawCandidateSource], 'recognition candidate source entity identity must be a non-empty string');
     if (candidateSourceEntityId !== sourceEntityId) {
       throw new TypeError('recognition candidate source identity does not match the match result source entity');
     }
@@ -93,8 +96,12 @@ export async function recognizeWithKnowledgeDB({ db, input, packageEnvelope = nu
   if (!db || typeof db.findMatches !== 'function') throw new TypeError('knowledge database is required');
   const packageHash = packageEnvelope?.contentHash || null;
   const matches = await db.findMatches(input, options);
+  const rawInputSource = input?.sourceEntityId ?? input?.entityId ?? input?.address;
+  const normalizedInputSource = (rawInputSource !== undefined && rawInputSource !== null && rawInputSource !== '')
+    ? String(rawInputSource)
+    : 'unknown-entity';
   const candidates = matches.map((match) => ({
-    sourceEntityId: input.sourceEntityId || input.entityId || input.address || 'unknown-entity',
+    sourceEntityId: normalizedInputSource,
     packageEntryId: match.record.identityKey || match.record.id,
     tier: match.identity === 'exact' ? 'exact-content' : match.identity === 'normalized-identical' ? 'relocation-normalized' : match.identity === 'structural' ? 'structural' : 'semantic',
     score: match.confidence,
@@ -104,7 +111,7 @@ export async function recognizeWithKnowledgeDB({ db, input, packageEnvelope = nu
     packageContentHash: packageHash,
   }));
   if (!candidates.length) return Object.freeze({ status: 'no-match', completeness: matches.truncated ? 'partial' : 'complete', candidateSearchTruncated: matches.truncated === true, candidates: [] });
-  const topSourceEntityId = String(input?.sourceEntityId || input?.entityId || input?.address || candidates[0].sourceEntityId || 'unknown-entity');
+  const topSourceEntityId = normalizedInputSource !== 'unknown-entity' ? normalizedInputSource : String(candidates[0].sourceEntityId || 'unknown-entity');
   const topPackageEntryId = String(input?.packageEntryId || input?.entryId || candidates[0].packageEntryId);
   return createMatchResult({ ...input, sourceEntityId: topSourceEntityId, packageEntryId: topPackageEntryId, packageContentHash: packageHash, candidates, candidateSearchTruncated: matches.truncated === true, ambiguityWindow: options.ambiguityWindow });
 }

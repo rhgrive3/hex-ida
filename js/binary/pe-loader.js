@@ -373,6 +373,8 @@ function validPEForwarderTarget(value) {
   // The library identifier may itself contain dots, so the final dot owns the target suffix.
   const separator = value.lastIndexOf('.');
   if (separator <= 0 || separator === value.length - 1) return false;
+  const dllPart = value.slice(0, separator);
+  if (dllPart.startsWith('.') || dllPart.endsWith('.') || dllPart.includes('..')) return false;
   const target = value.slice(separator + 1);
   if (target[0] !== '#') return true;
   if (target.length === 1) return false;
@@ -380,12 +382,15 @@ function validPEForwarderTarget(value) {
     const code = target.charCodeAt(i);
     if (code < 0x30 || code > 0x39) return false;
   }
+  const ordinalNum = Number(target.slice(1));
+  if (!Number.isSafeInteger(ordinalNum) || ordinalNum < 1 || ordinalNum > 0xffff) return false;
   return true;
 }
 
 export function parseExports(r, dir, image, sharedBudget = null) {
-  if (!dir || !dir.rva || dir.size < 40) return;
+  if (!dir || !dir.rva || !dir.size) return;
   const budget=ensureBudget(image,sharedBudget);
+  if (dir.size < 40) { budget.partial('exports:truncated-header', `PE export directory size ${dir.size} is smaller than the 40-byte header`); return; }
   const header=mappedFileSpanForRva(image,dir.rva,40);
   if(!header){budget.partial('exports:unmapped-header','PE export directory header is not fully file-backed');return;}
   const off=header.start;
@@ -413,12 +418,15 @@ export function parseExports(r, dir, image, sharedBudget = null) {
     const aliases=names.get(ordIndex);
     if(aliases)aliases.add(name);else names.set(ordIndex,new Set([name]));
   }
+  const selfDllBase=dllName?dllName.toLowerCase().replace(/\.dll$/i,''):'';
   const dirStart=dir.rva,dirEnd=dir.rva+dir.size;
   for(let i=0;i<numberOfFunctions;i++){
     if(!budget.take({inputBytes:4,records:1,objects:2,operations:2,estimatedHeapBytes:256},'export-function-record'))break;
     const frva=r.u32(fr.start+i*4); if(!frva)continue;
+    const ordinal=baseOrdinal+i;
+    if(!Number.isSafeInteger(ordinal)||ordinal>0xffff){budget.partial('exports:ordinal-overflow',`Ignored PE export at index ${i} with overflowing ordinal ${ordinal}`);continue;}
     const aliases=names.get(i);
-    const publicNames=aliases?[...aliases]:[`#${baseOrdinal+i}`];
+    const publicNames=aliases?[...aliases]:[`#${ordinal}`];
     const extraAliases=publicNames.length-1;
     if(extraAliases&&!budget.take({objects:extraAliases,operations:extraAliases,estimatedHeapBytes:extraAliases*128},'export-alias-record'))break;
     if(frva>=dirStart&&frva<dirEnd){
@@ -428,7 +436,16 @@ export function parseExports(r, dir, image, sharedBudget = null) {
       const forwarder=mappedCStringAtOffset(r,forwarderRange.start,forwarderEnd,budget,'PE export forwarder');
       if(!forwarder)continue;
       if(!validPEForwarderTarget(forwarder)){budget.partial('exports:forwarder-target-format','Ignored malformed PE export forwarder target');continue;}
-      for(const name of publicNames)image.exports.push({name,address:0n,ordinal:baseOrdinal+i,kind:'forwarder',forwarder,source:'PE-export'});
+      if(selfDllBase){
+        const fsep=forwarder.lastIndexOf('.');
+        const fwdDll=forwarder.slice(0,fsep).toLowerCase().replace(/\.dll$/i,'');
+        const fwdTarget=forwarder.slice(fsep+1);
+        if(fwdDll===selfDllBase&&(publicNames.includes(fwdTarget)||fwdTarget===`#${ordinal}`)){
+          budget.partial('exports:self-referencing-forwarder',`Ignored self-referencing PE export forwarder ${forwarder}`);
+          continue;
+        }
+      }
+      for(const name of publicNames)image.exports.push({name,address:0n,ordinal,kind:'forwarder',forwarder,source:'PE-export'});
       continue;
     }
     const sizeOfImage=image.metadata?.sizeOfImage;

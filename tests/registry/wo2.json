@@ -1089,12 +1089,7 @@
     {
       "path": "tests/validation/wo2-gates.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - G-REGISTERED: passes on current repo and catches expired known-failing deadlines",
-        "owner": "WO-2",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wasm-phase14-ida-layout-full-parity.test.mjs",

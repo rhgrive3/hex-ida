@@ -37,7 +37,8 @@ export function createSemanticMachineType(input, seenTypes = new WeakSet()) {
     // distinct vector objects can exhaust the call stack before the existing
     // post-recursion shape check runs (#5855).
     const elementType = input.elementType;
-    if (elementType?.kind === 'vector' || elementType?.kind === 'address') {
+    const elementKind = typeof elementType?.kind === 'string' ? elementType.kind.trim() : elementType?.kind;
+    if (elementKind === 'vector' || elementKind === 'address') {
       fail('semantic-ir-invalid-vector-element-type');
     }
     out = { kind, laneCount: positiveInteger(input.laneCount, 'semantic-ir-invalid-vector-lane-count'), elementType: createSemanticMachineType(elementType, seenTypes) };
@@ -96,8 +97,11 @@ export function createSemanticMemoryAccess(input) {
     faults: normalizeFaults(input.faults),
   };
   // A concrete memory ordering is only a canonical fact for a proven-atomic
-  // access; an access whose atomicity is merely unknown must not carry one (#5974).
-  if (out.ordering !== 'unknown' && out.atomic !== true) fail('semantic-ir-memory-ordering-requires-atomic');
+  // access, except that a proven non-atomic access may carry `relaxed` to
+  // witness that it imposes no ordering (#5974, HEX-586).
+  if (out.ordering !== 'unknown' && out.atomic !== true && !(out.atomic === false && out.ordering === 'relaxed')) {
+    fail('semantic-ir-memory-ordering-requires-atomic');
+  }
   return deepFreeze(out);
 }
 
@@ -122,7 +126,7 @@ export function createSemanticIntrinsicSummary(input) {
   input = object(input, 'semantic-ir-intrinsic-summary-required');
   assertAllowedKeys(input, new Set(['inputs', 'outputs', 'stateReads', 'stateWrites', 'memoryRead', 'memoryWrite', 'controlEffects', 'determinism', 'symbolicDetail']), 'semantic-ir-unexpected-intrinsic-summary-field');
   return deepFreeze({
-    inputs: uniqueStrings(input.inputs ?? [], 'semantic-ir-invalid-intrinsic-inputs', false),
+    inputs: array(input.inputs ?? [], 'semantic-ir-invalid-intrinsic-inputs').map((v) => nonEmpty(v, 'semantic-ir-invalid-intrinsic-inputs')),
     outputs: uniqueStrings(input.outputs ?? [], 'semantic-ir-invalid-intrinsic-outputs', false),
     stateReads: array(input.stateReads ?? [], 'semantic-ir-invalid-intrinsic-state-reads').map(createSemanticVariableRef).sort((a, b) => compareCodeUnit(a.key, b.key)),
     stateWrites: array(input.stateWrites ?? [], 'semantic-ir-invalid-intrinsic-state-writes').map(createSemanticVariableRef).sort((a, b) => compareCodeUnit(a.key, b.key)),

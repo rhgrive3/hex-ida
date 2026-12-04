@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { App } from '../js/app.js';
 import { SymbolIndex } from '../js/symbols.js';
 import { ProgramIndex } from '../js/program.js';
 import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState } from '../js/cache/analysis-resume.js';
@@ -211,8 +212,80 @@ test('last binary and session survive a fresh store instance and metadata update
   assert.equal(persistCalls, 1);
 });
 
-test('app waits for resume completion before starting Swift metadata warmup', () => {
+function deferredSwiftResume() {
+  let resolve, reject;
+  const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+function swiftWarmupFixture(analysisResumeReady, swiftModel = null) {
+  let regionReads = 0;
+  const app = Object.assign(Object.create(App.prototype), {
+    analysisResumeReady,
+    backend: { gen: 1 },
+    store: {
+      get(key) {
+        if (key !== 'regions') return null;
+        regionReads++;
+        return [];
+      },
+    },
+    swiftModel,
+    swiftRuntime: swiftModel ? {} : null,
+  });
+  return { app, regionReads: () => regionReads };
+}
+
+test('Swift warmup cannot read metadata or settle while analysis resume is pending', async () => {
+  const ready = deferredSwiftResume();
+  const { app, regionReads } = swiftWarmupFixture(ready.promise);
+  let settled = false;
+  const warmup = app.ensureSwift().then((result) => { settled = true; return result; });
+  try {
+    await Promise.resolve();
+    assert.equal(regionReads(), 0, 'metadata discovery waits for resume');
+    assert.equal(settled, false);
+  } finally {
+    ready.resolve(true);
+  }
+  assert.equal(await warmup, null, 'binary with no Swift regions needs no model');
+  assert.equal(regionReads(), 1, 'warmup proceeds after resume completes');
+});
+
+test('Swift warmup returns the model restored during the checkpoint, not the previous model', async () => {
+  const ready = deferredSwiftResume();
+  const priorModel = { name: 'previous' };
+  const restoredModel = { name: 'restored' };
+  const { app, regionReads } = swiftWarmupFixture(ready.promise, priorModel);
+  const warmup = app.ensureSwift();
+  app.swiftModel = restoredModel;
+  ready.resolve(true);
+  assert.equal(await warmup, restoredModel);
+  assert.equal(regionReads(), 0, 'a restored model does not start redundant discovery');
+});
+
+test('Swift warmup still checks metadata after a rejected resume or without a checkpoint', async () => {
+  const ready = deferredSwiftResume();
+  // Keep a deliberately rejected fixture promise handled even if the product
+  // ever stops waiting on it; the warmup assertion still requires recovery.
+  void ready.promise.catch(() => {});
+  const failed = swiftWarmupFixture(ready.promise);
+  const warmup = failed.app.ensureSwift();
+  try {
+    await Promise.resolve();
+    assert.equal(failed.regionReads(), 0);
+  } finally {
+    ready.reject(new Error('resume unavailable'));
+  }
+  assert.equal(await warmup, null);
+  assert.equal(failed.regionReads(), 1);
+
+  const absent = swiftWarmupFixture(undefined);
+  assert.equal(await absent.app.ensureSwift(), null);
+  assert.equal(absent.regionReads(), 1);
+});
+
+test('app preserves last-file metadata update wiring for the active binary and slice', () => {
   const appSource = fs.readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
-  assert.match(appSource, /async ensureSwift\(options = \{\}\) \{\s*if \(this\.analysisResumeReady\)/);
   assert.match(appSource, /updateLastFileMeta\(\{ binaryId, sliceIndex \}\)/);
 });

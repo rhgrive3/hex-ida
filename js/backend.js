@@ -149,7 +149,7 @@ function disposedBackendError() {
 }
 
 function rejectedDisposedRequest() {
-  const promise = Promise.reject(disposedBackendError());
+  const promise = /** @type {any} */ (Promise.reject(disposedBackendError()));
   promise.requestId = null;
   promise.cancel = () => {};
   return promise;
@@ -330,15 +330,21 @@ export class Backend {
   }
 
   set legacyWorker(worker) {
+    const prev = this._legacyWorker;
+    if (prev && prev !== worker) {
+      prev.onmessage = null;
+      prev.onerror = null;
+      prev.onmessageerror = null;
+    }
     this._legacyWorker = worker;
     if (worker) {
-      worker.onmessage = (event) => this._onMessage(event.data, 'legacy');
+      worker.onmessage = (event) => this._onMessage(event.data, 'legacy', worker);
       const failed = (event) => {
         if (this._legacyWorker !== worker) return;
         worker.onmessage = null;
         worker.onerror = null;
         worker.onmessageerror = null;
-        try { worker.terminate(); } catch {}
+        if (typeof worker.terminate === 'function') worker.terminate();
         this._legacyWorker = null;
         const error = workerFailureError('legacy', event, 'The analysis worker failed.');
         this._rejectWorkerPending('legacy', error);
@@ -354,9 +360,15 @@ export class Backend {
   }
 
   set platformWorker(worker) {
+    const prev = this._platformWorker;
+    if (prev && prev !== worker) {
+      prev.onmessage = null;
+      prev.onerror = null;
+      prev.onmessageerror = null;
+    }
     this._platformWorker = worker;
     if (worker) {
-      worker.onmessage = (event) => this._onMessage(event.data, 'platform');
+      worker.onmessage = (event) => this._onMessage(event.data, 'platform', worker);
       const failed = (event) => {
         if (this._platformWorker !== worker) return;
         worker.onmessage = null;
@@ -409,6 +421,17 @@ export class Backend {
     return this._artifactOrchestrator;
   }
 
+  _disposeWorker(workerName) {
+    const worker = workerName === 'legacy' ? this._legacyWorker : workerName === 'platform' ? this._platformWorker : null;
+    if (!worker) return;
+    worker.onmessage = null;
+    worker.onerror = null;
+    worker.onmessageerror = null;
+    try { worker.terminate(); } catch {}
+    if (workerName === 'legacy') this._legacyWorker = null;
+    else if (workerName === 'platform') this._platformWorker = null;
+  }
+
   _rejectWorkerPending(workerName, error) {
     const matched = [];
     for (const [id, pending] of this.pending) {
@@ -417,23 +440,28 @@ export class Backend {
     }
     for (const [id] of matched) this.pending.delete(id);
     for (const [, pending] of matched) {
-      try { pending.onCancel?.(); } catch { /* best effort */ }
+      try { pending.onCancel?.(); } catch (err) { console.warn('[backend] pending onCancel failed:', err?.message || String(err)); }
       pending.reject(error);
     }
   }
 
-  _onMessage(message, workerName) {
+  _onMessage(message, workerName, sourceWorker = null) {
     if (!message) return;
+    const currentWorker = workerName === 'platform' ? this._platformWorker : this._legacyWorker;
+    if (sourceWorker != null && sourceWorker !== currentWorker) return;
     if (message.t === 'searchProgress' || message.t === 'scanProgress' || message.t === 'analysisProgress') {
       const pending = this.pending.get(message.requestId);
       if (!pending || pending.uiEpoch !== this.gen || pending.transportEpoch !== this.transportEpoch || message.epoch !== pending.transportEpoch) return;
-      if (pending.onProgress) pending.onProgress(message);
-      else if (message.t === 'searchProgress' && this.onSearchProgress) this.onSearchProgress(message);
-      else if (message.t === 'scanProgress' && this.onScanProgress) this.onScanProgress(message);
-      else if (message.t === 'analysisProgress' && this.onAnalysisProgress) this.onAnalysisProgress(message);
+      try {
+        if (pending.onProgress) pending.onProgress(message);
+        else if (message.t === 'searchProgress' && this.onSearchProgress) this.onSearchProgress(message);
+        else if (message.t === 'scanProgress' && this.onScanProgress) this.onScanProgress(message);
+        else if (message.t === 'analysisProgress' && this.onAnalysisProgress) this.onAnalysisProgress(message);
+      } catch (err) { console.warn('[backend] progress listener failed:', err?.message || String(err)); }
       return;
     }
     if (message.t === 'fatal') {
+      this._disposeWorker(workerName);
       const error = workerFailureError(workerName, { message: message.error }, 'The analysis worker failed.');
       this._rejectWorkerPending(workerName, error);
       if (this.onFatal) this.onFatal(error.message);
@@ -484,7 +512,7 @@ export class Backend {
     const promise = new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, uiEpoch, transportEpoch, workerName, onProgress });
       try {
-        this._worker(workerName).postMessage({ t, id, requestId: id, epoch: transportEpoch, ...payload }, transfer || []);
+        this._worker(workerName).postMessage({ ...payload, t, id, requestId: id, epoch: transportEpoch }, transfer || []);
       } catch (error) {
         this.pending.delete(id);
         reject(error);
@@ -519,7 +547,9 @@ export class Backend {
     this.resetCache();
     this._releaseDisassembly(new StaleRequestError());
     for (const worker of [this._legacyWorker, this._platformWorker]) {
-      if (worker) worker.postMessage({ t: 'cancel', epoch: this.transportEpoch });
+      if (worker) {
+        try { worker.postMessage({ t: 'cancel', epoch: this.transportEpoch }); } catch (err) { console.warn('[backend] cancel postMessage failed:', err?.message || String(err)); }
+      }
     }
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
@@ -531,7 +561,7 @@ export class Backend {
     }
     for (const [id] of stale) this.pending.delete(id);
     for (const [, pending] of stale) {
-      try { pending.onCancel?.(); } catch { /* best effort */ }
+      try { pending.onCancel?.(); } catch (err) { console.warn('[backend] pending onCancel failed:', err?.message || String(err)); }
       pending.reject(new StaleRequestError());
     }
     return this.analysisEpoch;
@@ -546,8 +576,17 @@ export class Backend {
     const openTransportEpoch = ++this.transportEpoch;
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
+    for (const [id, pending] of [...this.pending.entries()]) {
+      if (pending.transportEpoch !== openTransportEpoch) {
+        this.pending.delete(id);
+        try { pending.onCancel?.(); } catch (err) { console.warn('[backend] pending onCancel failed:', err?.message || String(err)); }
+        pending.reject(new StaleRequestError());
+      }
+    }
     for (const worker of [this._legacyWorker, this._platformWorker]) {
-      if (worker) worker.postMessage({ t: 'cancel', epoch: previousTransportEpoch });
+      if (worker) {
+        try { worker.postMessage({ t: 'cancel', epoch: previousTransportEpoch }); } catch (err) { console.warn('[backend] cancel postMessage failed:', err?.message || String(err)); }
+      }
     }
     this._scanPool?.cancelEpoch(previousScanEpoch);
     const assertCurrent = () => {
@@ -767,7 +806,13 @@ export class Backend {
     // re-probe tax; only failure results are retried (#5957).
     if (this._archProbeResult) return Promise.resolve(this._archProbeResult);
     this._archProbe = new Promise((resolve) => {
-      const worker = new Worker(new URL('./platform/capstone-probe-worker.js', import.meta.url));
+      let worker;
+      try {
+        worker = new Worker(new URL('./platform/capstone-probe-worker.js', import.meta.url));
+      } catch (error) {
+        resolve({ ok: false, error: error?.message || String(error), support: { arm64: false, x86_64: false } });
+        return;
+      }
       this._archProbeWorker = worker;
       let finished = false;
       const finish = (value) => {
@@ -1283,7 +1328,7 @@ export class Backend {
 
   classifyExecutableCoverage({ gaps, regionIds, architecture, endian } = {}) {
     if (this._engineWorker('readAt') !== 'legacy' || !isAarch64Architecture(architecture)) {
-      const promise = Promise.resolve(null);
+      const promise = /** @type {any} */ (Promise.resolve(null));
       promise.requestId = null;
       promise.cancel = () => {};
       return promise;
@@ -1842,48 +1887,66 @@ export class Backend {
         if (cached) {
           cache.entries.delete(pageKey);
           cache.entries.set(pageKey, cached);
-          const p = Promise.resolve(cached);
+          const p = /** @type {any} */ (Promise.resolve(cached));
           p.cancel = () => {};
           return p;
         }
         const blockSize = 262144;
         const blockBase = (at / BigInt(blockSize)) * BigInt(blockSize);
         const blockKey = blockBase.toString();
-        let blockReq = cache.inflight.get(blockKey);
-        if (!blockReq) {
-          blockReq = this.call('readAt', { addr: blockBase, len: blockSize, text: false, priority });
-          cache.inflight.set(blockKey, blockReq);
-          blockReq.finally(() => {
-            if (cache.inflight.get(blockKey) === blockReq) cache.inflight.delete(blockKey);
+        let shared = cache.inflight.get(blockKey);
+        if (!shared) {
+          const req = this.call('readAt', { addr: blockBase, len: blockSize, text: false, priority });
+          shared = { req, refCount: 0 };
+          cache.inflight.set(blockKey, shared);
+          req.finally(() => {
+            if (cache.inflight.get(blockKey) === shared) cache.inflight.delete(blockKey);
           });
         }
+        shared.refCount++;
         const offset = Number(at - blockBase);
-        const mapped = blockReq.then((res) => {
-          if (!res || !res.found || !res.bytes || offset >= res.bytes.length) {
-            if (offset === 0) return res || { found: false };
-            return this.call('readAt', { addr: at, len, text: false, priority });
-          }
-          const sliceEnd = Math.min(offset + len, res.bytes.length);
-          const out = {
-            found: true,
-            region: res.region,
-            fileOffset: res.fileOffset != null ? res.fileOffset + offset : undefined,
-            bytes: res.bytes.subarray(offset, sliceEnd),
-          };
-          for (let off = 0; off < res.bytes.length; off += len) {
-            const k = (blockBase + BigInt(off)).toString();
-            const end = Math.min(off + len, res.bytes.length);
-            cache.entries.set(k, {
+        let callerCancelled = false;
+        let rejectCaller = null;
+        const callerPromise = new Promise((resolve, reject) => {
+          rejectCaller = reject;
+          shared.req.then((res) => {
+            if (callerCancelled) return;
+            if (!res || !res.found || !res.bytes || offset >= res.bytes.length) {
+              if (offset === 0) { resolve(res || { found: false }); return; }
+              this.call('readAt', { addr: at, len, text: false, priority }).then(resolve, reject);
+              return;
+            }
+            const sliceEnd = Math.min(offset + len, res.bytes.length);
+            const out = {
               found: true,
               region: res.region,
-              fileOffset: res.fileOffset != null ? res.fileOffset + off : undefined,
-              bytes: res.bytes.subarray(off, end),
-            });
-          }
-          while (cache.entries.size > 64) cache.entries.delete(cache.entries.keys().next().value);
-          return out;
+              fileOffset: res.fileOffset != null ? res.fileOffset + offset : undefined,
+              bytes: res.bytes.subarray(offset, sliceEnd),
+            };
+            for (let off = 0; off < res.bytes.length; off += len) {
+              const k = (blockBase + BigInt(off)).toString();
+              const end = Math.min(off + len, res.bytes.length);
+              cache.entries.set(k, {
+                found: true,
+                region: res.region,
+                fileOffset: res.fileOffset != null ? res.fileOffset + off : undefined,
+                bytes: res.bytes.subarray(off, end),
+              });
+            }
+            while (cache.entries.size > 64) cache.entries.delete(cache.entries.keys().next().value);
+            resolve(out);
+          }, (err) => {
+            if (!callerCancelled) reject(err);
+          });
         });
-        return carryCancellation(mapped, blockReq);
+        callerPromise.cancel = () => {
+          if (callerCancelled) return;
+          callerCancelled = true;
+          shared.refCount = Math.max(0, shared.refCount - 1);
+          if (shared.refCount === 0) shared.req.cancel?.();
+          rejectCaller?.(cancelledRequestError('Read request cancelled.'));
+        };
+        return callerPromise;
       }
     }
     return this.call('readAt', { addr, len, text, priority });
@@ -1906,7 +1969,13 @@ export class Backend {
 
   async ensureContentHash(onProgress, signal = null) {
     if (this.contentHash) return this.contentHash;
+    const file = this.file;
+    const gen = this.gen;
+    const transportEpoch = this.transportEpoch;
     const result = await awaitCancellableProducer(this._callTo('platform', 'hash', {}, null, onProgress), signal);
+    if (this.file !== file || this.gen !== gen || this.transportEpoch !== transportEpoch) {
+      throw new StaleRequestError();
+    }
     this.contentHash = result.hash;
     return this.contentHash;
   }
@@ -1941,7 +2010,12 @@ export class Backend {
     if (this.disposed) return Promise.reject(new Error('backend disposed'));
     if (decodeContext.signal?.aborted) return Promise.reject(cancelledRequestError('disassembly cancelled'));
     if (!this._disasmWorker) {
-      this._disasmWorker = new Worker(new URL('./platform/capstone-disasm-worker.js', import.meta.url));
+      try {
+        this._disasmWorker = new Worker(new URL('./platform/capstone-disasm-worker.js', import.meta.url));
+      } catch (error) {
+        this._disasmWorker = null;
+        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+      }
       const worker = this._disasmWorker;
       worker.onmessage = (event) => {
         const pending = this._disasmPending.get(event.data?.id);
@@ -1976,8 +2050,8 @@ export class Backend {
         resolve, reject, uiEpoch, priority,
         cleanup: () => cleanupSignal?.(),
       });
-      const normalizedAddress = typeof address === 'bigint' ? address : BigInt(address);
       try {
+        const normalizedAddress = typeof address === 'bigint' ? address : BigInt(address);
         this._disasmWorker.postMessage({ id, architecture, address: normalizedAddress, bytes: copy, riscvIsa:decodeContext.riscvIsa ?? null, priority }, [copy.buffer]);
       } catch (error) {
         this._disasmPending.delete(id);
@@ -2024,7 +2098,7 @@ export class Backend {
     this._releaseDisassembly(new Error('disassembly worker released for memory pressure'));
     this._scanPool?.onMemoryPressure();
     if (!this._platformWorker) {
-      const promise = Promise.resolve(null);
+      const promise = /** @type {any} */ (Promise.resolve(null));
       promise.requestId = null;
       promise.cancel = () => false;
       return promise;
@@ -2046,7 +2120,7 @@ export class Backend {
     const allPending = Array.from(this.pending.values());
     this.pending.clear();
     for (const pending of allPending) {
-      try { pending.onCancel?.(); } catch { /* best effort */ }
+      try { pending.onCancel?.(); } catch (err) { console.warn('[backend] pending onCancel failed:', err?.message || String(err)); }
       pending.reject(failure);
     }
     if (this._scanPool) {
@@ -2069,6 +2143,11 @@ export class Backend {
     this.cache.clear();
     this.inflight.clear();
     this.queue.length = 0;
+    if (this._readAtAhead) {
+      this._readAtAhead.entries?.clear?.();
+      this._readAtAhead.inflight?.clear?.();
+      this._readAtAhead = null;
+    }
   }
 
   key(regionId, chunk) { return this.gen + ':' + regionId + '#' + chunk; }
@@ -2080,16 +2159,35 @@ export class Backend {
     return entry;
   }
 
-  fetchChunk(regionId, chunk, wantAsm) {
+  fetchChunk(regionId, chunk, wantAsm, options = {}) {
+    const signal = options?.signal ?? null;
+    if (signal?.aborted) {
+      const p = /** @type {any} */ (Promise.reject(cancelledRequestError('Chunk fetch cancelled.')));
+      p.cancel = () => {};
+      return p;
+    }
     const key = this.key(regionId, chunk);
     const cached = this.cache.get(key);
-    if (cached && !cached.error && (!wantAsm || cached.mn)) return Promise.resolve(cached);
+    if (cached && !cached.error && (!wantAsm || cached.mn)) {
+      const p = /** @type {any} */ (Promise.resolve(cached));
+      p.cancel = () => {};
+      return p;
+    }
     const gen = this.gen;
     const request = this.call('chunk', { regionId, chunk, wantAsm });
+    let onAbort = null;
+    if (signal && typeof signal.addEventListener === 'function') {
+      onAbort = () => { try { request.cancel?.(); } catch (err) { console.warn('[backend] abort cancel failed:', err?.message || String(err)); } };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     const mapped = request.then((res) => {
       const entry = normalizeChunk(res);
       if (gen === this.gen) this.cache.set(key, entry);
       return entry;
+    }).finally(() => {
+      if (onAbort && signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
     });
     return carryCancellation(mapped, request);
   }
@@ -2217,15 +2315,19 @@ function legacyFallbackFormatId(legacy) {
 
 function legacySliceCapability(slice) {
   const info = slice?.info || {};
-  const architecture = info.architecture || (info.ilp32 ? 'arm64_32' : info.cpuSub === 'arm64e' ? 'arm64e' : info.isArm64 ? 'arm64' : String(info.cpu || 'unknown').toLowerCase());
+  const rawArch = info.architecture || (info.ilp32 ? 'arm64_32' : info.cpuSub === 'arm64e' ? 'arm64e' : info.isArm64 ? 'arm64' : String(info.cpu || 'unknown').toLowerCase());
+  const architecture = rawArch === 'x86_64h' ? 'x86_64' : rawArch;
   const aarch64 = architecture === 'arm64' || architecture === 'arm64e' || architecture === 'arm64_32';
+  const x64 = architecture === 'x86_64' || architecture === 'amd64' || architecture === 'x64';
+  const rv64 = architecture === 'riscv64';
+  const canDisassemble = aarch64 || x64 || rv64;
   const partial = architecture === 'arm64e' || architecture === 'arm64_32';
   const limitations = architecture === 'arm64e' ? ['pointer-authentication'] : architecture === 'arm64_32' ? ['ilp32-pointer-abi'] : [];
   return Object.freeze({
-    format:'macho', architecture, endianness:'little', bits:info.is64===false?32:64,
+    format:'macho', architecture:rawArch, endianness:'little', bits:info.is64===false?32:64,
     pointerBits:info.pointerBits || (info.ilp32?32:(info.is64===false?32:64)), ilp32:!!info.ilp32,
-    canDisassemble:aarch64, canAnalyzeDataflow:aarch64, canEmulate:false, viewerCanDisassemble:aarch64,
-    instructionAlignment:aarch64?4:(architecture==='arm'?2:1), fixedInstructionSize:aarch64?4:null,
-    analysisLevel:partial?'partial':aarch64?'full':'data-only', limitations, engineVerified:false,
+    canDisassemble, canAnalyzeDataflow:aarch64, canEmulate:false, viewerCanDisassemble:canDisassemble,
+    instructionAlignment:aarch64?4:(architecture==='arm'||rv64?2:1), fixedInstructionSize:aarch64?4:null,
+    analysisLevel:partial?'partial':aarch64?'full':canDisassemble?'partial':'data-only', limitations, engineVerified:false,
   });
 }

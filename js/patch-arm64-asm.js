@@ -96,7 +96,11 @@ function field(v, bits) { return Number(BigInt.asUintN(bits, BigInt(v))); }
 /* ── bitmask immediates (AND / ORR / EOR / ANDS / TST / MOV) ─── */
 
 export function encodeBitmaskImmediate(value, regBits) {
-  let imm = BigInt.asUintN(regBits, BigInt(value));
+  const v = BigInt(value);
+  const min = -(1n << BigInt(regBits - 1));
+  const max = (1n << BigInt(regBits)) - 1n;
+  if (v < min || v > max) return null;
+  let imm = BigInt.asUintN(regBits, v);
   if (regBits === 32) imm = imm | (imm << 32n);
   const all = (1n << 64n) - 1n;
   if (imm === 0n || imm === all) return null;
@@ -262,6 +266,11 @@ function logical(mn, rdOp, rnOp, rmOp) {
     const rd = spec.opc === 3 ? regZ(rdOp) : regS(rdOp);
     const rn = regZ(rnOp);
     if (!rd || !rn || !sameWidth(rd, rn)) return widthMismatch(mn);
+    const min = -(1n << BigInt(rd.bits - 1));
+    const max = (1n << BigInt(rd.bits)) - 1n;
+    if (imm < min || imm > max) {
+      return fail(`${mn}: ${rd.bits}bit レジスタの範囲外の即値です（${hex(imm)}）。`, `${mn}: immediate ${hex(imm)} is out of range for ${rd.bits}-bit register.`);
+    }
     const bm = encodeBitmaskImmediate(imm, rd.bits);
     if (!bm) return fail(`${hex(imm)} は ${mn} の即値（ビットマスク）として表せません。mov で別レジスタに入れてから使ってください。`, `${hex(imm)} is not encodable as a ${mn} bitmask immediate. Load it with mov first.`);
     return { word: (sf(rd) << 31) | (spec.opc << 29) | 0x12000000 | (bm.n << 22) | (bm.immr << 16) | (bm.imms << 10) | (rn.num << 5) | rd.num };

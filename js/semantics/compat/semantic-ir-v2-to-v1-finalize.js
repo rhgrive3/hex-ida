@@ -342,6 +342,9 @@ function ror(value, amount, bits) {
 function foldInstruction(inst) {
   const dst = inst.dst;
   if (!dst) return null;
+  if (inst.op === V1_OP.UNKNOWN || inst.op === V1_OP.CLOBBER
+      || inst.extra?.undefinedResult != null
+      || inst.extra?.attributes?.undefinedResult != null) return null;
   const args = (inst.args || []).map((arg) => arg?.value?.const ?? null);
   const bits = Math.max(1, Number(dst.bits || 64));
   if (inst.op === V1_OP.LOAD && Object.hasOwn(inst, 'memoryForwarding')) {

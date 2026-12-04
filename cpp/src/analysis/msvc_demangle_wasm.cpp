@@ -466,6 +466,35 @@ std::optional<size_t> getArm64ECInsertionPointInMangledName(std::string_view Man
 #include "../../third_party/llvm-demangle/MicrosoftDemangleNodes.cpp"
 #include "../../third_party/llvm-demangle/MicrosoftDemangle.cpp"
 
+extern "C" __attribute__((weak)) void hex_demangle_reset_swift_arena(void);
+extern "C" __attribute__((weak)) bool hex_demangle_swift_arena_oom(void);
+
+static bool is_msvc_nesting_safe(const uint8_t* p, uint32_t len) {
+  uint32_t tmpl_depth = 0u;
+  uint32_t tmpl_total = 0u;
+  uint32_t ptr_chain = 0u;
+  for (uint32_t i = 0u; i < len; ++i) {
+    const uint8_t c = p[i];
+    if (c == '?' && i + 1u < len && p[i + 1u] == '$') {
+      ++tmpl_depth;
+      ++tmpl_total;
+      if (tmpl_depth > 40u || tmpl_total > 64u) return false;
+      ++i;
+      continue;
+    }
+    if (c == '@' && i + 1u < len && p[i + 1u] == '@') {
+      if (tmpl_depth > 0u) --tmpl_depth;
+      ++i;
+      continue;
+    }
+    if (c == 'P' || c == 'Q' || c == 'R' || c == 'S' || c == 'A' || c == 'B') {
+      ++ptr_chain;
+      if (ptr_chain > 128u) return false;
+    }
+  }
+  return true;
+}
+
 extern "C" int32_t hex_demangle_msvc_impl(
     const uint8_t* in_ptr,
     uint32_t in_len,
@@ -477,13 +506,30 @@ extern "C" int32_t hex_demangle_msvc_impl(
     if (out_ptr && out_cap > 0u) out_ptr[0] = '\0';
     return HEX_ERR_INVALID_ARG;
   }
+  const uintptr_t in_lo = reinterpret_cast<uintptr_t>(in_ptr);
+  const uintptr_t in_hi = in_lo + static_cast<uintptr_t>(in_len);
+  const uintptr_t out_lo = reinterpret_cast<uintptr_t>(out_ptr);
+  const uintptr_t out_hi = out_lo + static_cast<uintptr_t>(out_cap);
+  if (in_hi < in_lo || out_hi < out_lo || (in_lo < out_hi && out_lo < in_hi)) {
+    *out_len = 0u;
+    return HEX_ERR_INVALID_ARG;
+  }
   *out_len = 0u;
   out_ptr[0] = '\0';
   if (in_len > hex_msvc_demangle_detail::kMaxMsvcInputLen) {
     return HEX_ERR_RESOURCE_LIMIT;
   }
+  for (uint32_t i = 0u; i < in_len; ++i) {
+    if (in_ptr[i] == 0u) return HEX_ERR_INVALID_ARG;
+  }
+  if (!is_msvc_nesting_safe(in_ptr, in_len)) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
 
   hex_msvc_demangle_detail::reset_arena();
+  if (hex_demangle_reset_swift_arena) {
+    hex_demangle_reset_swift_arena();
+  }
 
   int status = 0;
   char* res = llvm::microsoftDemangle(
@@ -491,7 +537,8 @@ extern "C" int32_t hex_demangle_msvc_impl(
       nullptr,
       &status,
       llvm::MSDF_None);
-  if (hex_msvc_demangle_detail::g_arena_oom) {
+  if (hex_msvc_demangle_detail::g_arena_oom ||
+      (hex_demangle_swift_arena_oom && hex_demangle_swift_arena_oom())) {
     return HEX_ERR_OOM;
   }
   if (status != llvm::demangle_success || !res) {

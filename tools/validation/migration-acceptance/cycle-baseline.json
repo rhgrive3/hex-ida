@@ -1,0 +1,55 @@
+{
+  "decompiler": [
+    "js/analysis/semantic-function-base.js",
+    "js/decompiler/goto-closure.js",
+    "js/decompiler/legacy-exact-return-repair.js",
+    "js/decompiler/passes/legacy-stack-recovery.js",
+    "js/decompiler/passes/manager.js",
+    "js/decompiler/passes/stack-return-recovery.js",
+    "js/decompiler/phase8/conditional-region-condition.js",
+    "js/decompiler/phase8/conditional-region-erasure.js",
+    "js/decompiler/phase8/conditional-region-reachability.js",
+    "js/decompiler/phase8/conditional-region-structure.js",
+    "js/decompiler/phase8/index.js",
+    "js/decompiler/phase8/loop-control-projection.js",
+    "js/decompiler/phase8/pass-validation.js",
+    "js/decompiler/phase8/projection.js",
+    "js/decompiler/phase8/region-erasure-pass.js",
+    "js/decompiler/phase8/render-provenance.js",
+    "js/decompiler/phase8/structured-control-projection.js",
+    "js/decompiler/pipeline-core.js",
+    "js/decompiler/pipeline.js",
+    "js/decompiler/semantic-core.js",
+    "js/decompiler/semantic-views.js",
+    "js/decompiler/semantic.js",
+    "js/decompiler/switch.js",
+    "js/decompiler/type-recovery.js",
+    "js/ir-base.js",
+    "js/ir-core.js",
+    "js/ir-public-base.js",
+    "js/ir.js"
+  ],
+  "panels": [
+    "js/panels-base.js",
+    "js/panels.js",
+    "js/ui/panels/schema-recovery.js",
+    "js/ui/panels/settings.js"
+  ],
+  "macho": [
+    "js/apple/knowledge.js",
+    "js/binary/macho-core.js",
+    "js/binary/macho-dyld.js"
+  ],
+  "scheduler": [
+    "js/core/scheduler/analysis-scheduler.js",
+    "js/core/scheduler/index.js"
+  ],
+  "arm64e": [
+    "js/targets/architecture/arm64e/effects-memory.js",
+    "js/targets/architecture/arm64e/effects.js"
+  ],
+  "taint": [
+    "js/symbolic/projection/taint.js",
+    "js/symbolic/query/taint.js"
+  ]
+}

@@ -349,10 +349,13 @@ export function appendCompleteness(body, result, { onContinue = null, app = null
   if (result?.completeness?.complete) return null;
   const initialReasons = (result?.completeness?.reasons || []).map((r) => String(r || '').trim()).filter(Boolean);
   const discoveryDone = isAutoDiscoveryComplete(app);
-  const rawReasons = discoveryDone
-    ? initialReasons.filter((r) => !r.includes('function-discovery-incomplete') && r !== 'functions-partial')
-    : initialReasons;
-  if (discoveryDone && initialReasons.length > 0 && rawReasons.length === 0) return null;
+  const candidateCount = Array.isArray(result?.ranked?.candidates) ? result.ranked.candidates.length : null;
+  const rawReasons = initialReasons.filter((r) => {
+    if (discoveryDone && (r.includes('function-discovery-incomplete') || r === 'functions-partial')) return false;
+    if (candidateCount === 0 && (r === 'result-limit' || r.endsWith(':result-limit'))) return false;
+    return true;
+  });
+  if (initialReasons.length > 0 && rawReasons.length === 0) return null;
   const hasIncompleteDiscovery = rawReasons.some((r) => r.includes('function-discovery-incomplete') || r === 'functions-partial');
   const lead = rawReasons.length
     ? ''
@@ -471,20 +474,25 @@ export function showCandidates(app, goal) {
         }));
         answer.append(fieldRow);
       }
-      if (address != null) {
+      const jumpAddress = address
+        ?? pin?.top?.representativeAddr
+        ?? pin?.top?.examples?.[0]?.fnVa
+        ?? candidates.find((c) => c?.addr != null)?.addr
+        ?? null;
+      if (jumpAddress != null) {
         const quick = el('div', 'inv-actions-row');
         const pseudoBtn = el('button', 'btn sm', pick('疑似C', 'Pseudo-C'));
         pseudoBtn.type = 'button';
-        pseudoBtn.addEventListener('click', () => openCandidateFunction(address, null, 'pseudocode'));
+        pseudoBtn.addEventListener('click', () => openCandidateFunction(jumpAddress, null, 'pseudocode'));
         const asmBtn = el('button', 'btn sm', pick('アセンブリ', 'Assembly'));
         asmBtn.type = 'button';
-        asmBtn.addEventListener('click', () => openAddress(app, sheet, address));
+        asmBtn.addEventListener('click', () => openAddress(app, sheet, jumpAddress));
         const patchBtn = el('button', 'btn sm', pick('パッチ', 'Patch'));
         patchBtn.type = 'button';
         patchBtn.addEventListener('click', () => {
           sheet.close();
-          app.goToAddress?.(BigInt(address), { announce:true });
-          showPatchEditor(app, BigInt(address));
+          app.goToAddress?.(BigInt(jumpAddress), { announce:true });
+          showPatchEditor(app, BigInt(jumpAddress));
         });
         quick.append(pseudoBtn, asmBtn, patchBtn);
         answer.append(quick);
@@ -634,9 +642,12 @@ export function showOverview(app) {
   }).catch((error) => {
     progress.done();
     if (isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
+    const retryBtn = el('button', 'btn sm', pick('再試行', 'Retry'));
+    retryBtn.type = 'button';
+    retryBtn.addEventListener('click', () => { sheet.destroy(); showOverview(app); });
     const rawMsg = String(error?.message || error);
     const friendly = reasonText(rawMsg);
-    host.replaceChildren(friendly ? statusNotice(rawMsg) : para(pick('解析に失敗しました: ', 'Analysis failed: ') + rawMsg));
+    host.replaceChildren(friendly ? statusNotice(rawMsg) : para(pick('解析に失敗しました: ', 'Analysis failed: ') + rawMsg), retryBtn);
   });
   return sheet;
 }

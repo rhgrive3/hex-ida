@@ -296,8 +296,10 @@ export function presentAnswer(answer, style, evidence, plan, claimAddresses = nu
 }
 export function defaultMonotonicNow() {
   try {
+    // clock-ok: telemetry-only monotonic elapsed clock
     if (typeof performance !== 'undefined' && typeof performance.now === 'function') return performance.now();
   } catch { /* fall through to the wall clock */ }
+  // clock-ok: telemetry-only monotonic elapsed clock
   return Date.now();
 }
 export function resolveMonotonicClock(...candidates) {
@@ -366,9 +368,38 @@ export function visibleProviderDiagnostics(error) {
   if (message) lines.push(`message: ${message}`);
   return lines.join('\n');
 }
+export function classifyErrorKind(error) {
+  if (!error) return null;
+  if (error?.type === 'cancelled') return 'cancelled';
+  const details = error instanceof AIError ? error.details : error?.details;
+  const kind = details?.errorKind;
+  if (typeof kind === 'string' && kind) return kind;
+  const status = Number(details?.status);
+  const code = String(details?.code ?? error?.code ?? '');
+  if (status === 401 || status === 403 || code === 'invalid_session' || code === 'unauthorized' || code === 'authentication_required') return 'auth_error';
+  if (status === 501 || code === 'not_implemented') return 'not_implemented';
+  if (code === 'service_not_configured' || code === 'not_configured') return 'not_configured';
+  if (status === 429 || code === 'rate_limited' || code === 'upstream_rate_limited' || code === 'upstream_quota_exceeded' || code === 'concurrency_limited') return 'rate_limited';
+  const msg = String(error?.message || '');
+  if (code === 'invalid_json' || /invalid json/i.test(msg)) return 'invalid_json';
+  if (code === 'network_error' || /failed to fetch|networkerror|econnrefused|fetch failed|\bnetwork\b/i.test(msg)) return 'network_error';
+  return null;
+}
+
+const PROVIDER_ERROR_KIND_LABELS = Object.freeze({
+  auth_error: '認証エラー（401）: ログイン状態または API キーを確認してください。',
+  not_implemented: 'バックエンド未実装（501）: この AI 機能は現在のサーバー構成では利用できません。',
+  not_configured: 'AI サービスが未設定です。プロバイダ設定を確認してください。',
+  rate_limited: 'レート制限（429）に達しました。しばらく待ってから再試行してください。',
+  invalid_json: 'AI サービスから不正な JSON 応答を受信しました。しばらくしてから再試行してください。',
+  network_error: 'ネットワーク障害により AI サービスに接続できませんでした。接続を確認して再試行してください。',
+});
+
 export function humanError(error) {
   const labels = { cancelled: '解析を停止しました。保存済みの証拠とセッションは保持されています。', budget_exhausted: '解析予算または時間上限に達しました。得られた根拠までを返します。', context_too_large: 'provider へ送る入力全体が安全な上限を超えたため、送信前に停止しました。', model_timeout: 'モデル応答が時間内に完了しませんでした。ローカル解析結果は保持されています。', provider_error: 'AI provider を利用できませんでした。ローカル解析結果は保持されています。', invalid_model_output: 'モデル出力を安全に検証できませんでした。', invalid_tool_call: 'モデルが要求したツール呼び出しを検証できませんでした。', scope_violation: '指定された解析範囲を越える要求を拒否しました。', tool_failed: 'Hex ツールの実行に失敗しました。' };
-  const label = (typeof error?.type === 'string' && Object.hasOwn(labels, error.type) ? labels[error.type] : null) || error?.message || 'AI 解析を完了できませんでした。';
+  const kind = error?.type === 'provider_error' ? classifyErrorKind(error) : null;
+  const kindLabel = kind && Object.hasOwn(PROVIDER_ERROR_KIND_LABELS, kind) ? PROVIDER_ERROR_KIND_LABELS[kind] : null;
+  const label = kindLabel || (typeof error?.type === 'string' && Object.hasOwn(labels, error.type) ? labels[error.type] : null) || error?.message || 'AI 解析を完了できませんでした。';
   const diagnostics = visibleProviderDiagnostics(error);
   return diagnostics ? `${label}\n\n${diagnostics}` : label;
 }

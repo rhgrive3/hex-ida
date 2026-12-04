@@ -22,6 +22,19 @@ export function validateAccuracyRows(rows, expectedIds = null) {
         (typeof row.score !== 'number' || !Number.isFinite(row.score) || row.score < 0 || row.score > 1)) {
       throw new TypeError(`accuracy-result-score-invalid:${row.id}`);
     }
+    if (row.metrics != null) {
+      const m = row.metrics;
+      if (typeof m !== 'object' || Array.isArray(m) || !Number.isSafeInteger(m.total) || m.total < 0) {
+        throw new TypeError(`accuracy-result-metrics-invalid:${row.id}`);
+      }
+      const vSum = (m.verdicts?.confirmed || 0) + (m.verdicts?.likely || 0) + (m.verdicts?.ambiguous || 0) + (m.verdicts?.none || 0) + (m.unparsed || 0);
+      if (vSum !== m.total) {
+        throw new TypeError(`accuracy-result-metrics-total-mismatch:${row.id}`);
+      }
+      if (m.falseConfidentCount !== m.confirmedWrong) {
+        throw new TypeError(`accuracy-result-metrics-false-confident-mismatch:${row.id}`);
+      }
+    }
     ids.push(row.id);
   }
   if (new Set(ids).size !== ids.length) throw new TypeError('accuracy-result-duplicate-id');

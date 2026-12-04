@@ -1074,6 +1074,7 @@ function decodePersistedValue(root, budget = null) {
     const id = node[1];
     if (!Number.isSafeInteger(id) || id < 0 || refs.has(id)) throw new AIError('tool_failed', 'Persisted proposal execution reference is invalid.');
     if (tag === 'date' && node.length === 3 && (node[2] === null || typeof node[2] === 'string')) {
+      // clock-ok: proposal Date value deserialization
       const value = node[2] === null ? new Date(NaN) : new Date(node[2]);
       refs.set(id, value);
       return value;

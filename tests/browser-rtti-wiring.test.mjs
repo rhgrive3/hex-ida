@@ -361,15 +361,18 @@ test('2. large slice (> 32 MiB) packs selected sections into virtual image with 
     slice(start, end) {
       sliceCalls++;
       const len = Math.max(0, end - start);
-      let src = null;
-      if (start === cstrVirtOff) {
-        src = fixture.bytes.subarray(fixture.cstrOff, fixture.cstrOff + len);
-      } else if (start === dataVirtOff) {
-        src = fixture.bytes.subarray(fixture.dataOff, fixture.dataOff + len);
-      } else if (start === textVirtOff) {
-        src = fixture.bytes.subarray(0x1000, 0x1000 + len);
-      } else {
-        src = new Uint8Array(len);
+      // Blob.slice must return the entire requested span, including padding
+      // and arbitrary page-aligned ranges, rather than just exact section
+      // starts. RangeReader intentionally coalesces those reads into pages.
+      const src = new Uint8Array(len);
+      for (const [virtOff, sourceOff, size] of [
+        [cstrVirtOff, fixture.cstrOff, fixture.cstrSize],
+        [dataVirtOff, fixture.dataOff, fixture.dataSize],
+        [textVirtOff, 0x1000, fixture.textSize],
+      ]) {
+        const lo = Math.max(start, virtOff);
+        const hi = Math.min(start + len, virtOff + size);
+        if (lo < hi) src.set(fixture.bytes.subarray(sourceOff + lo - virtOff, sourceOff + hi - virtOff), lo - start);
       }
       return {
         async arrayBuffer() {

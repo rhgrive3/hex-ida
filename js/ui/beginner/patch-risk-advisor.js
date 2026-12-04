@@ -72,6 +72,7 @@ export const ARM64E_PAC_MNEMONICS = Object.freeze({
   },
 });
 
+const EXTRA_PAC_MNEMONICS = new Set(['eretaa', 'eretab', 'pacga']);
 const SYSCALL_MNEMONICS = new Set(['svc', 'syscall']);
 const INDIRECT_BRANCH_MNEMONICS = new Set(['br', 'blr']);
 const ATOMIC_RMW_RE = /^(?:ldxr|stxr|ldaxr|stlxr|ldxp|stxp|ldaxp|stlxp|cas(?:a|al|l)?[bh]?|ldadd(?:a|al|l)?[bh]?|ldclr(?:a|al|l)?[bh]?|ldeor(?:a|al|l)?[bh]?|ldset(?:a|al|l)?[bh]?|swp(?:a|al|l)?[bh]?|cmpxchg|xchg|lock)$/;
@@ -109,7 +110,9 @@ function parseFirstMnemonicToken(raw) {
     if (token.endsWith(':')) continue;
     // Ignore inline comment markers
     if (token.startsWith(';') || token.startsWith('//')) break;
-    return token.toLowerCase();
+    const cleaned = token.replace(/;+$/, '');
+    if (!cleaned) continue;
+    return cleaned.toLowerCase();
   }
   return null;
 }
@@ -268,7 +271,7 @@ export function assessPatchRisk(evidence) {
   let hasAtomicInsn = false;
 
   for (const mn of extractedMnemonics) {
-    if (ARM64E_PAC_MNEMONICS.has(mn)) {
+    if (ARM64E_PAC_MNEMONICS.has(mn) || EXTRA_PAC_MNEMONICS.has(mn)) {
       if (!detectedPacSet.has(mn)) {
         detectedPacSet.add(mn);
         detectedPac.push(mn);

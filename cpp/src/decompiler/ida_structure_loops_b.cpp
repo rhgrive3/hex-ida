@@ -1106,16 +1106,16 @@ bool pass_backward_goto_to_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<Wo
     for (uint32_t t = body_start; t < umatch; ++t) {
       const WorkRec& r = rs[t];
       if (r.blank || is_label_code(r.code)) out.push(ctx.arena, r);
-      else out.push(ctx.arena, clone_rec_indent(r, static_cast<uint8_t>(r.indent + 1u)));
+      else out.push(ctx.arena, clone_rec_indent(r, r.indent < 255u ? static_cast<uint8_t>(r.indent + 1u) : 255u));
     }
     if (is_do_while) {
       StrBuf cb;
-      cb.push_c(ctx.arena, "} while ( ");
+      cb.push_c(ctx.arena, "} while (");
       cb.push_str(ctx.arena, do_cond.trim());
-      cb.push_c(ctx.arena, " );");
+      cb.push_c(ctx.arena, ");");
       out.push(ctx.arena, make_synth_rec(rs[umatch].orig_idx, ind, cb.view(), -1, HEX_STRUCT_KIND_CTRL, false));
     } else {
-      out.push(ctx.arena, make_synth_rec(rs[umatch].orig_idx, ind, str_c("}"), -1, HEX_STRUCT_KIND_CTRL, false));
+      out.push(ctx.arena, make_synth_rec(rs[umatch].orig_idx, ind, str_c("}"), -1, HEX_STRUCT_KIND_CTRL, true));
     }
     for (uint32_t t = match_end + 1u; t < rs.len; ++t) out.push(ctx.arena, rs[t]);
     return true;

@@ -10,6 +10,22 @@
       ]
     },
     {
+      "path": "cpp/tests/test_arm64_atomic_monitor_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_atomic_semantics_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_arm64_branch_emit_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -35,6 +51,38 @@
     },
     {
       "path": "cpp/tests/test_arm64_fp_atomic_emit_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_fp_conversion_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_fp_environment_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_fp_gp_width_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_fp_nzcv_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
       "needs": [
@@ -98,6 +146,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_arm64_integer_widths_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_arm64_ir_decode_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -123,6 +179,14 @@
     },
     {
       "path": "cpp/tests/test_arm64_objc_emit_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_pac_partial_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
       "needs": [
@@ -1530,6 +1594,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/validation/wo1-q-corpus-and-measure.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/validation/wo1-quality-gates.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -1559,6 +1628,11 @@
     },
     {
       "path": "tests/wave4-decompile-cleanview-pretty.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/arm64-ir-phi-signed-cmp-and-decls.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     }

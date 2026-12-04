@@ -494,6 +494,8 @@ export function validateVMEffectBundle(bundle) {
 }
 
 function validateFunctionBundleOwnership(fn, bundle) {
+  if (!fn || typeof fn !== 'object' || Array.isArray(fn)) fail('vm-effect-function-invalid');
+  if (!bundle || typeof bundle !== 'object' || Array.isArray(bundle)) fail('vm-effect-bundle-invalid');
   if (bundle.methodId !== fn.methodId) fail('vm-effect-function-bundle-method-mismatch');
   if (bundle.frontendId !== fn.frontendId) fail('vm-effect-function-bundle-frontend-mismatch');
   if (fn.profileId != null && bundle.profileId != null && bundle.profileId !== fn.profileId) {
@@ -502,6 +504,7 @@ function validateFunctionBundleOwnership(fn, bundle) {
 }
 
 export function assertVMEffectFunctionBundleOwnership(fn, bundles = fn?.bundles) {
+  if (!fn || typeof fn !== 'object' || Array.isArray(fn)) fail('vm-effect-function-invalid');
   if (!Array.isArray(bundles)) return;
   for (const bundle of bundles) validateFunctionBundleOwnership(fn, bundle);
 }

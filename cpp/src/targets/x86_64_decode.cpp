@@ -247,21 +247,31 @@ static void fail_decode(Reader& r, HexX86Decoded& d) {
 }
 
 static bool is_lockable_decoded(const HexX86Decoded& d) {
-  if (d.opcode == 0x0fu) return false;
   if ((d.flags & HEX_X86_FLAG_HAS_MODRM) == 0u) return false;
-  if (((d.modrm >> 6) & 3u) == 3u) return false;
+  if (((d.modrm >> 6) & 3u) == 3u) return false;  // LOCK requires memory destination
   const uint8_t op = d.opcode;
   const uint8_t grp = static_cast<uint8_t>((d.modrm >> 3) & 7u);
+  if (op == 0x0fu) {
+    if (d.opcode2 == 0xabu || d.opcode2 == 0xb0u || d.opcode2 == 0xb1u ||
+        d.opcode2 == 0xb3u || d.opcode2 == 0xbbu || d.opcode2 == 0xc0u ||
+        d.opcode2 == 0xc1u) {
+      return true;
+    }
+    if (d.opcode2 == 0xbau && grp >= 5u) return true;
+    if (d.opcode2 == 0xc7u && grp == 1u) return true;
+    return false;
+  }
   if (op < 0x40u && ((op & 7u) == 0u || (op & 7u) == 1u) && ((op >> 3) & 7u) < 7u) {
     return true;
   }
+  if (op == 0x86u || op == 0x87u) return true;
   if ((op == 0x80u || op == 0x81u || op == 0x83u) && grp < 7u) {
     return true;
   }
   if ((op == 0xf6u || op == 0xf7u) && (grp == 2u || grp == 3u)) {
     return true;
   }
-  if (op == 0xffu && (grp == 0u || grp == 1u)) {
+  if ((op == 0xfeu || op == 0xffu) && (grp == 0u || grp == 1u)) {
     return true;
   }
   return false;
@@ -481,7 +491,7 @@ HexStatus hex_x86_64_decode_one(
       out->flags |= HEX_X86_FLAG_HAS_IMM | HEX_X86_FLAG_HAS_TARGET;
       out->target = add_signed_u64(pc + static_cast<uint64_t>(r.pos), rel32);
       copy_mn(out->mn, kJccMn[op2 & 0x0fu]);
-      finish_valid(r, *out, unsupported_prefix, has_67, has_lock);
+      finish_valid(r, *out, unsupported_prefix || has_66, has_67, has_lock);
       return HEX_OK;
     }
 
@@ -800,7 +810,7 @@ HexStatus hex_x86_64_decode_one(
     out->flags |= HEX_X86_FLAG_HAS_IMM | HEX_X86_FLAG_HAS_TARGET;
     out->target = add_signed_u64(pc + static_cast<uint64_t>(r.pos), rel8);
     copy_mn(out->mn, kJccMn[b & 0x0fu]);
-    finish_valid(r, *out, unsupported_prefix, has_67, has_lock);
+    finish_valid(r, *out, unsupported_prefix || has_66, has_67, has_lock);
     return HEX_OK;
   }
 
@@ -1047,7 +1057,7 @@ HexStatus hex_x86_64_decode_one(
     out->flags |= HEX_X86_FLAG_HAS_IMM | HEX_X86_FLAG_HAS_TARGET;
     out->target = add_signed_u64(pc + static_cast<uint64_t>(r.pos), rel32);
     copy_mn(out->mn, "call");
-    finish_valid(r, *out, unsupported_prefix, has_67, has_lock);
+    finish_valid(r, *out, unsupported_prefix || has_66, has_67, has_lock);
     return HEX_OK;
   }
 
@@ -1065,7 +1075,7 @@ HexStatus hex_x86_64_decode_one(
     out->flags |= HEX_X86_FLAG_HAS_IMM | HEX_X86_FLAG_HAS_TARGET;
     out->target = add_signed_u64(pc + static_cast<uint64_t>(r.pos), rel32);
     copy_mn(out->mn, "jmp");
-    finish_valid(r, *out, unsupported_prefix, has_67, has_lock);
+    finish_valid(r, *out, unsupported_prefix || has_66, has_67, has_lock);
     return HEX_OK;
   }
 
@@ -1083,7 +1093,7 @@ HexStatus hex_x86_64_decode_one(
     out->flags |= HEX_X86_FLAG_HAS_IMM | HEX_X86_FLAG_HAS_TARGET;
     out->target = add_signed_u64(pc + static_cast<uint64_t>(r.pos), rel8);
     copy_mn(out->mn, "jmp");
-    finish_valid(r, *out, unsupported_prefix, has_67, has_lock);
+    finish_valid(r, *out, unsupported_prefix || has_66, has_67, has_lock);
     return HEX_OK;
   }
 
@@ -1149,14 +1159,14 @@ HexStatus hex_x86_64_decode_one(
       out->kind = HEX_X86_KIND_CALL;
       out->op_size = 64u;
       copy_mn(out->mn, "call");
-      finish_valid(r, *out, unsupported_prefix, has_67, has_lock);
+      finish_valid(r, *out, unsupported_prefix || has_66, has_67, has_lock);
       return HEX_OK;
     }
     if (grp == 4u) {
       out->kind = HEX_X86_KIND_JMP;
       out->op_size = 64u;
       copy_mn(out->mn, "jmp");
-      finish_valid(r, *out, unsupported_prefix, has_67, has_lock);
+      finish_valid(r, *out, unsupported_prefix || has_66, has_67, has_lock);
       return HEX_OK;
     }
     if (grp == 6u) {

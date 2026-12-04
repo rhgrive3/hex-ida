@@ -1482,6 +1482,29 @@ export function buildMemorySsa(irFunction, cfg, options = {}) {
     domain: memoryRegionDomain(region),
     byteRange: memoryRegionByteRange(region),
   }]));
+  for (const descriptor of descriptors) {
+    if (!descriptor?.memory || descriptor.broad) continue;
+    const widthBits = Number(descriptor.memory.widthBits);
+    const widthValid = Number.isSafeInteger(widthBits) && widthBits > 0 && widthBits % 8 === 0;
+    for (const region of descriptor.regions ?? []) {
+      const meta = regionMetaById.get(region.id);
+      if (!meta || meta.base == null || meta.byteRange == null) continue;
+      const disp = memoryAccessDisplacement(region, descriptor.node);
+      if (disp == null || !widthValid) {
+        meta.byteRange = null;
+        continue;
+      }
+      const start = meta.base + disp;
+      const end = start + BigInt(widthBits / 8);
+      if (start < meta.byteRange.start || end > meta.byteRange.end) {
+        meta.byteRange = {
+          domain: meta.byteRange.domain,
+          start: start < meta.byteRange.start ? start : meta.byteRange.start,
+          end: end > meta.byteRange.end ? end : meta.byteRange.end,
+        };
+      }
+    }
+  }
   const aliasCache = new Map();
   const aliasNoProofCache = new Map();
   const queryAlias = (left, right, purpose, skipProofIfNo = false) => {

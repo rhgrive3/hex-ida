@@ -27,6 +27,14 @@ inline void reset_arena() {
   g_swift_arena_oom   = false;
 }
 
+extern "C" void hex_demangle_reset_swift_arena(void) {
+  reset_arena();
+}
+
+extern "C" bool hex_demangle_swift_arena_oom(void) {
+  return g_swift_arena_oom;
+}
+
 inline void* arena_alloc(size_t sz, size_t align = 8u) {
   if (g_swift_arena_oom) return nullptr;
   if (sz == 0u) sz = 1u;
@@ -1053,11 +1061,22 @@ extern "C" int32_t hex_demangle_swift_impl(
     if (out_ptr && out_cap > 0u) out_ptr[0] = '\0';
     return HEX_ERR_INVALID_ARG;
   }
+  const uintptr_t in_lo = reinterpret_cast<uintptr_t>(in_ptr);
+  const uintptr_t in_hi = in_lo + static_cast<uintptr_t>(in_len);
+  const uintptr_t out_lo = reinterpret_cast<uintptr_t>(out_ptr);
+  const uintptr_t out_hi = out_lo + static_cast<uintptr_t>(out_cap);
+  if (in_hi < in_lo || out_hi < out_lo || (in_lo < out_hi && out_lo < in_hi)) {
+    *out_len = 0u;
+    return HEX_ERR_INVALID_ARG;
+  }
   *out_len = 0u;
   out_ptr[0] = '\0';
 
   if (in_len > hex_swift_demangle_detail::kMaxSwiftInputLen) {
     return HEX_ERR_RESOURCE_LIMIT;
+  }
+  for (uint32_t i = 0u; i < in_len; ++i) {
+    if (in_ptr[i] == 0u) return HEX_ERR_INVALID_ARG;
   }
 
   hex_swift_demangle_detail::reset_arena();

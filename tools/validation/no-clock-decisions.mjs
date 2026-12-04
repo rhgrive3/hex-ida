@@ -357,10 +357,12 @@ function findClockReads(tokens, match, depth) {
       }
       continue;
     }
-    if ((t.value === 'setTimeout' || t.value === 'setInterval') && isPunct(tokens[i + 1], '(')) {
+    if (t.value === 'setTimeout' || t.value === 'setInterval') {
       const prev = tokens[i - 1];
       if (isName(prev, 'function') || isPunct(prev, '#')) continue;
-      const open = i + 1;
+      let open = i + 1;
+      if (isPunct(tokens[open], '?.')) open += 1;
+      if (!isPunct(tokens[open], '(')) continue;
       const close = match[open];
       if (close < 0) continue;
       const d = depth[open] + 1;
@@ -372,8 +374,12 @@ function findClockReads(tokens, match, depth) {
       }
       if (cur.length) args.push(cur);
       const delay = args[1];
-      if (delay && delay.length === 1 && tokens[delay[0]].type === 'num') {
-        reads.push({ start: i, end: close, kind: t.value, delay: Number(tokens[delay[0]].value.replace(/_/g, '')) });
+      if (delay && delay.length > 0) {
+        if (delay.length === 1 && tokens[delay[0]].type === 'num') {
+          reads.push({ start: i, end: close, kind: t.value, delay: Number(tokens[delay[0]].value.replace(/_/g, '')) });
+        } else {
+          reads.push({ start: i, end: close, kind: t.value, delay: null });
+        }
       }
     }
   }
@@ -633,7 +639,9 @@ function makeClassifier(tokens, struct) {
    */
   function classifyRead(read) {
     if (read.kind === 'setTimeout' || read.kind === 'setInterval') {
-      return read.delay === 0 ? { decision: false, why: 'timer-yield' } : { decision: true, why: 'timer' };
+      return (read.kind === 'setTimeout' && read.delay === 0)
+        ? { decision: false, why: 'timer-yield' }
+        : { decision: true, why: 'timer' };
     }
     const fn = innermostFunction(functions, read.start, n);
     const first = classifyAt(read.start, read.end);

@@ -53,8 +53,18 @@ export function deepClone(val, seen = new WeakMap()) {
     return out;
   }
 
+  if (typeof val.clone === 'function') {
+    const cloned = val.clone();
+    seen.set(val, cloned);
+    return cloned;
+  }
   const proto = Object.getPrototypeOf(val);
-  const out = proto === null ? Object.create(null) : {};
+  const out =
+    proto === null
+      ? Object.create(null)
+      : proto === Object.prototype
+        ? {}
+        : Object.create(proto);
   seen.set(val, out);
   for (const key of Object.keys(val)) {
     if (FORBIDDEN_KEYS.has(key)) continue;
@@ -310,18 +320,18 @@ export class TypeTransactionManager {
     if (this.undoStack.length === 0) {
       return { ok: false, reason: 'empty_undo_stack', revision: this.revision, invalidated: [] };
     }
-    // Peek first; only mutate stacks/totalBytes/revision after all hooks & snapshot restore succeed
+    // Peek first; compute invalidation & restore snapshot before mutating stacks/revision, then notify hook
     const tx = this.undoStack[this.undoStack.length - 1];
-    if (this.onAbortInflight) {
-      this.onAbortInflight('undo-redo');
-    }
-    this._loadSnapshot(tx.beforeSnapshot);
     const dirtyCone = this._computeInvalidation(tx.dirtySeeds, options);
+    this._loadSnapshot(tx.beforeSnapshot);
 
     this.undoStack.pop();
     this.totalBytes = Math.max(0, this.totalBytes - (tx.approxBytes || 0));
     this.redoStack.push(tx);
     this.revision += 1;
+    if (this.onAbortInflight) {
+      this.onAbortInflight('undo-redo');
+    }
 
     return {
       ok: true,
@@ -340,19 +350,19 @@ export class TypeTransactionManager {
     if (this.redoStack.length === 0) {
       return { ok: false, reason: 'empty_redo_stack', revision: this.revision, invalidated: [] };
     }
-    // Peek first; only mutate stacks/totalBytes/revision after all hooks & snapshot restore succeed
+    // Peek first; compute invalidation & restore snapshot before mutating stacks/revision, then notify hook
     const tx = this.redoStack[this.redoStack.length - 1];
-    if (this.onAbortInflight) {
-      this.onAbortInflight('undo-redo');
-    }
-    this._loadSnapshot(tx.afterSnapshot);
     const dirtyCone = this._computeInvalidation(tx.dirtySeeds, options);
+    this._loadSnapshot(tx.afterSnapshot);
 
     this.redoStack.pop();
     this.undoStack.push(tx);
     this.totalBytes += tx.approxBytes || 0;
     this._evictIfNeeded();
     this.revision += 1;
+    if (this.onAbortInflight) {
+      this.onAbortInflight('undo-redo');
+    }
 
     return {
       ok: true,

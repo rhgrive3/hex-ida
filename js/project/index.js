@@ -742,6 +742,13 @@ export function normalizeHexProjectV1(project) {
   const createdAt = project.createdAt || new Date(0).toISOString();
   const updatedAt = project.updatedAt || createdAt;
 
+  for (const section of ['user', 'findings', 'analysis']) {
+    const val = project[section];
+    if (val != null && (typeof val !== 'object' || Array.isArray(val))) {
+      throw new ProjectFormatError(`project.${section} must be an object`, 'HEX_PROJECT_INVALID_SECTION');
+    }
+  }
+
   const normalized = {
     ...(id ? { id } : {}),
     format: 'hexproj',

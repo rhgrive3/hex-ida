@@ -12,7 +12,9 @@ on:
       - UI regression
       - ChatGPT userscript host
       - Generated userscript main sync
-      - C++ Native Tests
+      # `+` is a filter-pattern operator; unescaped "C++" fails trigger parsing
+      # (startup_failure on every workflow_run since 2026-09-17).
+      - C\+\+ Native Tests
     types: [completed]
     branches: [main]
   workflow_dispatch:

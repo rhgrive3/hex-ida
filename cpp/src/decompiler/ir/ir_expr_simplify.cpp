@@ -828,7 +828,10 @@ bool fold_nzcv_comparison(
   }
 
   const IrInst& fl = insts[flag_inst];
-  if (fl.op != OP_FLAG_SUB && fl.op != OP_FLAG_ADD && fl.op != OP_FLAG_TST && fl.op != OP_FP_CMP) {
+  // Floating comparisons are a four-way predicate (unordered is not less,
+  // equal or greater). Keep their actual NZCV value for the backend; none of
+  // the integer subtraction comparisons below preserve all NZCV conditions.
+  if (fl.op != OP_FLAG_SUB && fl.op != OP_FLAG_ADD && fl.op != OP_FLAG_TST) {
     return false;
   }
 
@@ -844,10 +847,9 @@ bool fold_nzcv_comparison(
   // Constant evaluation when both operands are known constants (integer flags).
   uint64_t ca = 0ULL;
   uint64_t cb = 0ULL;
-  const bool both_const =
-      (fl.op != OP_FP_CMP) && get_const(insts, inst_count, lhs, &ca) && get_const(insts, inst_count, rhs, &cb);
+  const bool both_const = get_const(insts, inst_count, lhs, &ca) && get_const(insts, inst_count, rhs, &cb);
 
-  if (fl.op == OP_FLAG_SUB || fl.op == OP_FP_CMP) {
+  if (fl.op == OP_FLAG_SUB) {
     if (both_const) {
       const uint64_t ua = mask_width(ca, w);
       const uint64_t ub = mask_width(cb, w);
@@ -979,6 +981,7 @@ bool fold_nzcv_comparison(
     const uint64_t sign_mask = (w == 32u) ? 0x80000000ULL : (1ULL << 63u);
     if (mask_width(mask_imm, w) == sign_mask) {
       out->op = (c == 0x0u) ? CMP_SGE : CMP_SLT;
+      out->rhs = kNoVal;
       out->is_signed = 1u;
       out->rhs_is_zero = 1u;
       return true;

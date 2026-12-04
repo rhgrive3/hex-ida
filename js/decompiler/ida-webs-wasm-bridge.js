@@ -1,8 +1,8 @@
 // Phase 11: 1-shot WASM bridge for full `ida-webs.js` (`splitWebs`).
 // INV-005 compliant: ZERO imports from `js/targets/architecture/`.
 
-import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
-import { getEngineMode, recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
+import { getWasmExports as sharedGetWasmExports } from './ida-stages-wasm-bridge.js';
+import { recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
 
 const HEX_WEBS_IN_BLANK   = 1 << 0;
 const HEX_WEBS_IN_REMOVED = 1 << 1;
@@ -23,32 +23,16 @@ const SCRATCH_BUDGET = 1_300_000;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-function getWasmExports(opts = null) {
-  const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
-  if (forced === 'js' || (forced !== 'wasm' && getEngineMode() === 'js')) {
-    recordFallback('ida_webs_full:wasm_disabled');
-    return null;
-  }
-  if (!isWasmBulkMemorySupported()) {
-    recordFallback('ida_webs_full:wasm_unavailable');
-    return null;
-  }
-  const ex = getHexEngineExports(opts);
-  if (!ex || typeof ex.hex_webs_split !== 'function' || !ex.memory ||
-      typeof ex.hex_engine_scratch_alloc !== 'function' ||
-      typeof ex.hex_engine_scratch_reset !== 'function') {
-    recordFallback('ida_webs_full:wasm_unavailable');
-    return null;
-  }
-  return ex;
-}
+const getWasmExports = (opts = null) => sharedGetWasmExports('ida_webs_full', 'hex_webs_split', opts, true);
 
 function encodeNulList(items) {
   if (!items || items.length === 0) return new Uint8Array(0);
   const chunks = [];
   let total = 0;
   for (let i = 0; i < items.length; i++) {
-    const b = textEncoder.encode(items[i]);
+    const str = String(items[i]);
+    if (str.includes('\0')) return null;
+    const b = textEncoder.encode(str);
     chunks.push(b);
     total += b.length + 1;
   }
@@ -99,6 +83,10 @@ export function splitWebsWasm(recs, opts = null) {
   // Encode candidates & pre-checked taken names (k = 2..32 for each candidate)
   const candList = candidates ? [...candidates] : [];
   const candBytes = encodeNulList(candList);
+  if (!candBytes) {
+    recordFallback('ida_webs_full:embedded_nul');
+    return undefined;
+  }
 
   const takenList = [];
   if (typeof nameTaken === 'function') {
@@ -111,6 +99,10 @@ export function splitWebsWasm(recs, opts = null) {
     }
   }
   const takenBytes = encodeNulList(takenList);
+  if (!takenBytes) {
+    recordFallback('ida_webs_full:embedded_nul');
+    return undefined;
+  }
 
   const outEditsCap = Math.max(n + 32, 64);
   const outAddedCap = Math.max(n + 16, 64);
@@ -123,8 +115,15 @@ export function splitWebsWasm(recs, opts = null) {
   }
   const outStrCap = Math.min(SCRATCH_BUDGET - fixedNeed, Math.max(textLen * 3 + 16384, 65536));
 
-  ex.hex_engine_scratch_reset();
+  const isDeclFlags = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const r = recs[i];
+    if (r && !r.blank && !r.removed && (isDecl ? isDecl(r) : r.kind === 'decl')) {
+      isDeclFlags[i] = 1;
+    }
+  }
   try {
+    ex.hex_engine_scratch_reset();
     const argsPtr       = ex.hex_engine_scratch_alloc(ARGS_SIZE) >>> 0;
     const countsPtr     = ex.hex_engine_scratch_alloc(16) >>> 0;
     const textPtr       = textLen > 0 ? (ex.hex_engine_scratch_alloc(textLen) >>> 0) : 0;
@@ -156,7 +155,7 @@ export function splitWebsWasm(recs, opts = null) {
       if (!r || r.blank) fl |= HEX_WEBS_IN_BLANK;
       if (!r || r.removed) fl |= HEX_WEBS_IN_REMOVED;
       if (r && !r.blank && !r.removed) {
-        if (isDecl ? isDecl(r) : r.kind === 'decl') fl |= HEX_WEBS_IN_IS_DECL;
+        if (isDeclFlags[i]) fl |= HEX_WEBS_IN_IS_DECL;
         if (r.cmt) fl |= HEX_WEBS_IN_HAS_CMT;
       }
       const b = codeBytes[i];
@@ -230,16 +229,13 @@ export function splitWebsWasm(recs, opts = null) {
       return textDecoder.decode(outU8.subarray(outStrPtr + off, outStrPtr + off + len));
     };
 
-    // Decode `added` first and verify no external nameTaken collision occurred before mutating `recs`
+    // Decode all WASM output buffers before invoking user callback `nameTaken`
+    // so re-entrant WASM calls cannot clobber scratch memory.
     const added = new Array(addedCount);
     for (let i = 0; i < addedCount; i++) {
       const p = outAddedPtr + i * ADDED_SIZE;
       const base = readOutStr(outDv.getUint32(p + 0, true), outDv.getUint32(p + 4, true));
       const name = readOutStr(outDv.getUint32(p + 8, true), outDv.getUint32(p + 12, true));
-      if (typeof nameTaken === 'function' && nameTaken(name)) {
-        recordFallback('ida_webs_full:name_collision');
-        return undefined;
-      }
       added[i] = { base, name };
     }
 
@@ -249,20 +245,36 @@ export function splitWebsWasm(recs, opts = null) {
       noEntry.add(readOutStr(outDv.getUint32(p + 0, true), outDv.getUint32(p + 4, true)));
     }
 
-    recordWasmCall('ida_webs');
-    recordWasmCall('ida_webs_full');
-
-    // Apply in-place edits to `recs`
+    const decodedEdits = new Array(editCount);
     for (let i = 0; i < editCount; i++) {
       const p = outEditsPtr + i * EDIT_SIZE;
       const idx = outDv.getUint32(p + 0, true);
       const off = outDv.getUint32(p + 4, true);
       const len = outDv.getUint32(p + 8, true);
       const ef  = outDv.getUint8(p + 12);
+      const text = (ef & (HEX_WEBS_EF_CODE | HEX_WEBS_EF_SET_CMT)) ? readOutStr(off, len) : '';
+      decodedEdits[i] = { idx, ef, text };
+    }
+
+    if (typeof nameTaken === 'function') {
+      for (let i = 0; i < addedCount; i++) {
+        if (nameTaken(added[i].name)) {
+          recordFallback('ida_webs_full:name_collision');
+          return undefined;
+        }
+      }
+    }
+
+    recordWasmCall('ida_webs');
+    recordWasmCall('ida_webs_full');
+
+    // Apply in-place edits to `recs`
+    for (let i = 0; i < editCount; i++) {
+      const { idx, ef, text } = decodedEdits[i];
       const r = recs[idx];
       if (!r) continue;
-      if (ef & HEX_WEBS_EF_CODE) r.code = readOutStr(off, len);
-      if (ef & HEX_WEBS_EF_SET_CMT) r.cmt = readOutStr(off, len);
+      if (ef & HEX_WEBS_EF_CODE) r.code = text;
+      if (ef & HEX_WEBS_EF_SET_CMT) r.cmt = text;
       if (ef & HEX_WEBS_EF_REMOVED) r.removed = true;
     }
 

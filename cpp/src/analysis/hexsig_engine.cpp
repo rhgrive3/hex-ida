@@ -230,8 +230,14 @@ inline uint32_t normalize_arm64_slice_legacy(
       const uint8_t rd = static_cast<uint8_t>(w & 31u);
       if (rd < 31u) adrp_reg_mask |= (1u << rd);
     } else if ((w & 0x7C000000u) == 0x14000000u) {
-      // B / BL: mask imm26[25:0]
+      // B / BL: mask imm26[25:0]; BL clobbers caller-saved x0..x18 and x30
       mask = 0xFC000000u;
+      if ((w & 0x80000000u) != 0u) {
+        adrp_reg_mask &= ~0x4007FFFFu;
+      }
+    } else if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) {
+      // BLR Xn: indirect call clobbers caller-saved x0..x18 and x30
+      adrp_reg_mask &= ~0x4007FFFFu;
     } else if ((w & 0xFF000010u) == 0x54000000u) {
       // B.cond: mask imm19[23:5]
       mask = 0xFF00001Fu;
@@ -244,22 +250,57 @@ inline uint32_t normalize_arm64_slice_legacy(
     } else if ((w & 0x3B000000u) == 0x18000000u) {
       // LDR (literal) / LDRSW (literal) / PRFM (literal): mask imm19[23:5]
       mask = 0xFF00001Fu;
+      const bool is_fp = (w & 0x04000000u) != 0u;
+      const bool is_prfm = (!is_fp && ((w >> 30) == 3u));
+      if (!is_fp && !is_prfm) {
+        const uint8_t rt = static_cast<uint8_t>(w & 31u);
+        if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
+      }
     } else if ((w & 0x7F800000u) == 0x11000000u) {
-      // ADD (immediate): if Rn came from ADRP, mask page-offset imm12[21:10]
+      // ADD (immediate): if Rn came from ADRP, mask page-offset sh + imm12[22:10]
       const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
       const uint8_t rd = static_cast<uint8_t>(w & 31u);
       if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
-        mask = 0xFFC003FFu;
+        mask = 0xFF8003FFu;
       }
       if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
     } else if ((w & 0x3B000000u) == 0x39000000u) {
-      // LDR/STR (unsigned imm): if Rn came from ADRP, mask page-offset imm12[21:10]
+      // LDR/LDRSW/STR (unsigned imm): if Rn came from ADRP, mask page-offset imm12[21:10]
       const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
       const uint8_t rt = static_cast<uint8_t>(w & 31u);
       if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
         mask = 0xFFC003FFu;
       }
-      if (rt < 31u && ((w & 0x00400000u) != 0u)) adrp_reg_mask &= ~(1u << rt);
+      const uint32_t opc = (w >> 22) & 3u;
+      const bool is_fp = (w & 0x04000000u) != 0u;
+      const bool is_prfm = (!is_fp && ((w >> 30) == 3u) && (opc == 2u));
+      if (!is_fp && !is_prfm && opc != 0u && rt < 31u) {
+        adrp_reg_mask &= ~(1u << rt);
+      }
+    } else if ((w & 0x3A000000u) == 0x28000000u) {
+      // LDP / STP / LDNP / STNP: only GPR loads overwrite Rt/Rt2; writeback updates Rn
+      const bool is_fp = (w & 0x04000000u) != 0u;
+      const bool is_load = (w & 0x00400000u) != 0u;
+      if (!is_fp && is_load) {
+        const uint8_t rt = static_cast<uint8_t>(w & 31u);
+        const uint8_t rt2 = static_cast<uint8_t>((w >> 10) & 31u);
+        if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
+        if (rt2 < 31u) adrp_reg_mask &= ~(1u << rt2);
+      }
+      const uint32_t wb_mode = (w >> 23) & 3u;
+      if (wb_mode == 1u || wb_mode == 3u) {
+        const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+        if (rn < 31u) adrp_reg_mask &= ~(1u << rn);
+      }
+    } else if ((w & 0x3B000000u) == 0x38000000u) {
+      // Unscaled / pre- / post-index / reg-offset LDR/STR: only GPR loads overwrite Rt
+      const uint32_t opc = (w >> 22) & 3u;
+      const bool is_fp = (w & 0x04000000u) != 0u;
+      const bool is_prfm = (!is_fp && ((w >> 30) == 3u) && (opc == 2u));
+      if (!is_fp && !is_prfm && opc != 0u) {
+        const uint8_t rt = static_cast<uint8_t>(w & 31u);
+        if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
+      }
     } else {
       const uint8_t rd = static_cast<uint8_t>(w & 31u);
       if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
@@ -302,8 +343,14 @@ inline uint32_t normalize_arm64_slice_cross_toolchain(
       const uint8_t rd = static_cast<uint8_t>(w & 31u);
       if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
     } else if ((w & 0x7C000000u) == 0x14000000u) {
-      // B / BL: mask imm26[25:0]
+      // B / BL: mask imm26[25:0]; BL clobbers caller-saved x0..x18 and x30
       mask = 0xFC000000u;
+      if ((w & 0x80000000u) != 0u) {
+        adrp_reg_mask &= ~0x4007FFFFu;
+      }
+    } else if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) {
+      // BLR Xn: indirect call clobbers caller-saved x0..x18 and x30
+      adrp_reg_mask &= ~0x4007FFFFu;
     } else if ((w & 0xFF000010u) == 0x54000000u) {
       // B.cond: mask imm19[23:5]
       mask = 0xFF00001Fu;
@@ -316,8 +363,12 @@ inline uint32_t normalize_arm64_slice_cross_toolchain(
     } else if ((w & 0x3B000000u) == 0x18000000u) {
       // LDR (literal) / LDRSW (literal) / PRFM (literal): mask imm19[23:5], clear rd
       mask = 0xFF00001Fu;
-      const uint8_t rd = static_cast<uint8_t>(w & 31u);
-      if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
+      const bool is_fp = (w & 0x04000000u) != 0u;
+      const bool is_prfm = (!is_fp && ((w >> 30) == 3u));
+      if (!is_fp && !is_prfm) {
+        const uint8_t rd = static_cast<uint8_t>(w & 31u);
+        if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
+      }
     } else if ((w & 0x1F800000u) == 0x11000000u) {
       // ADD / SUB (immediate): if Rn came from ADRP, mask sh + imm12[22:10]
       const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
@@ -327,14 +378,41 @@ inline uint32_t normalize_arm64_slice_cross_toolchain(
       }
       if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
     } else if ((w & 0x3B000000u) == 0x39000000u) {
-      // LDR/STR (unsigned imm): if Rn came from ADRP, mask imm12[21:10]; loads clear rt
+      // LDR/LDRSW/STR (unsigned imm): if Rn came from ADRP, mask imm12[21:10]; GPR loads clear rt
       const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
       const uint8_t rt = static_cast<uint8_t>(w & 31u);
       if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
         mask = 0xFFC003FFu;
       }
-      if (rt < 31u && (((w >> 22) & 3u) != 0u)) {
+      const uint32_t opc = (w >> 22) & 3u;
+      const bool is_fp = (w & 0x04000000u) != 0u;
+      const bool is_prfm = (!is_fp && ((w >> 30) == 3u) && (opc == 2u));
+      if (!is_fp && !is_prfm && opc != 0u && rt < 31u) {
         adrp_reg_mask &= ~(1u << rt);
+      }
+    } else if ((w & 0x3A000000u) == 0x28000000u) {
+      // LDP / STP: GPR loads overwrite Rt/Rt2; writeback updates Rn; STP preserves Rt
+      const bool is_fp = (w & 0x04000000u) != 0u;
+      const bool is_load = (w & 0x00400000u) != 0u;
+      if (!is_fp && is_load) {
+        const uint8_t rt = static_cast<uint8_t>(w & 31u);
+        const uint8_t rt2 = static_cast<uint8_t>((w >> 10) & 31u);
+        if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
+        if (rt2 < 31u) adrp_reg_mask &= ~(1u << rt2);
+      }
+      const uint32_t wb_mode = (w >> 23) & 3u;
+      if (wb_mode == 1u || wb_mode == 3u) {
+        const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+        if (rn < 31u) adrp_reg_mask &= ~(1u << rn);
+      }
+    } else if ((w & 0x3B000000u) == 0x38000000u) {
+      // Unscaled / pre- / post-index / reg-offset LDR/LDRSW: GPR loads clear rt
+      const uint32_t opc = (w >> 22) & 3u;
+      const bool is_fp = (w & 0x04000000u) != 0u;
+      const bool is_prfm = (!is_fp && ((w >> 30) == 3u) && (opc == 2u));
+      if (!is_fp && !is_prfm && opc != 0u) {
+        const uint8_t rt = static_cast<uint8_t>(w & 31u);
+        if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
       }
     } else if ((w & 0x1F800000u) == 0x12800000u ||
                (w & 0x1F000000u) == 0x0A000000u ||
@@ -518,16 +596,50 @@ inline uint32_t normalize_x64_slice(
       continue;
     }
 
+    // Immediate-only non-ModRM instructions (PUSH imm, MOV r8 imm8, ALU AL/rAX imm, RET imm16)
+    if (op == 0x6Au || (op >= 0xB0u && op <= 0xB7u) ||
+        op == 0x04u || op == 0x0Cu || op == 0x14u || op == 0x1Cu ||
+        op == 0x24u || op == 0x2Cu || op == 0x34u || op == 0x3Cu || op == 0xA8u) {
+      pos = (p + 1u <= norm_len) ? (p + 1u) : norm_len;
+      continue;
+    }
+    if (op == 0x68u ||
+        op == 0x05u || op == 0x0Du || op == 0x15u || op == 0x1Du ||
+        op == 0x25u || op == 0x2Du || op == 0x35u || op == 0x3Du || op == 0xA9u) {
+      const uint32_t ilen = has_66 ? 2u : 4u;
+      pos = (p + ilen <= norm_len) ? (p + ilen) : norm_len;
+      continue;
+    }
+    if (op == 0xC2u) {
+      pos = (p + 2u <= norm_len) ? (p + 2u) : norm_len;
+      continue;
+    }
+
     const bool has_modrm =
-        (op == 0x88u || op == 0x89u || op == 0x8Au || op == 0x8Bu || op == 0x8Du ||
-         op == 0x81u || op == 0x83u || op == 0x85u || op == 0x01u || op == 0x03u ||
-         op == 0x29u || op == 0x2Bu || op == 0x31u || op == 0x33u || op == 0x39u ||
-         op == 0x3Bu || op == 0xC1u || op == 0xC7u || op == 0xFFu);
+        (op == 0x00u || op == 0x01u || op == 0x02u || op == 0x03u ||
+         op == 0x08u || op == 0x09u || op == 0x0Au || op == 0x0Bu ||
+         op == 0x20u || op == 0x21u || op == 0x22u || op == 0x23u ||
+         op == 0x28u || op == 0x29u || op == 0x2Au || op == 0x2Bu ||
+         op == 0x30u || op == 0x31u || op == 0x32u || op == 0x33u ||
+         op == 0x38u || op == 0x39u || op == 0x3Au || op == 0x3Bu ||
+         op == 0x63u || op == 0x69u || op == 0x6Bu ||
+         op == 0x80u || op == 0x81u || op == 0x83u || op == 0x84u ||
+         op == 0x85u || op == 0x86u || op == 0x87u ||
+         op == 0x88u || op == 0x89u || op == 0x8Au || op == 0x8Bu || op == 0x8Du ||
+         op == 0xC0u || op == 0xC1u || op == 0xC6u || op == 0xC7u ||
+         op == 0xD0u || op == 0xD1u || op == 0xD2u || op == 0xD3u ||
+         op == 0xF6u || op == 0xF7u || op == 0xFEu || op == 0xFFu);
     if (has_modrm && p < norm_len) {
+      const uint8_t modrm = code_ptr[p];
       consume_x64_modrm(code_ptr, norm_len, p, out_norm, out_mask);
-      if (op == 0x83u || op == 0xC1u) {
+      if (op == 0x80u || op == 0x83u || op == 0xC0u || op == 0xC1u || op == 0xC6u || op == 0x6Bu) {
         p = (p + 1u <= norm_len) ? (p + 1u) : norm_len;
-      } else if (op == 0x81u || op == 0xC7u) {
+      } else if (op == 0x81u || op == 0xC7u || op == 0x69u) {
+        const uint32_t ilen = has_66 ? 2u : 4u;
+        p = (p + ilen <= norm_len) ? (p + ilen) : norm_len;
+      } else if (op == 0xF6u && (((modrm >> 3) & 7u) <= 1u)) {
+        p = (p + 1u <= norm_len) ? (p + 1u) : norm_len;
+      } else if (op == 0xF7u && (((modrm >> 3) & 7u) <= 1u)) {
         const uint32_t ilen = has_66 ? 2u : 4u;
         p = (p + ilen <= norm_len) ? (p + ilen) : norm_len;
       }
@@ -600,29 +712,41 @@ inline HexSigEntry read_entry_le(const uint8_t* base, uint32_t off) {
 
 inline void build_bss_index() {
   const uint32_t n = g_pack.entry_count < kMaxIndexEntries ? g_pack.entry_count : kMaxIndexEntries;
-  g_index_count = n;
+  g_index_count = 0u;
   g_masked_count = 0u;
   for (uint32_t i = 0u; i < n; ++i) {
     const uint32_t eoff = g_pack.entries_off + i * static_cast<uint32_t>(sizeof(HexSigEntry));
     const uint16_t eflags = read_u16_le(g_pack.pack_ptr, eoff + 0x14u);
-    if ((eflags & HEX_SIG_ENTRY_VERSION_MASKED) != 0u) {
-      g_masked_indices[g_masked_count++] = i;
+    const uint8_t plen = g_pack.pack_ptr[eoff + 0x17u];
+    bool is_masked = (eflags & (HEX_SIG_ENTRY_VERSION_MASKED | HEX_SIG_ENTRY_HAS_WILDCARDS)) != 0u;
+    if (!is_masked) {
+      for (uint32_t b = 0u; b < plen; ++b) {
+        if (g_pack.pack_ptr[eoff + 0x40u + b] != 0xFFu) {
+          is_masked = true;
+          break;
+        }
+      }
     }
-    g_index[i].hash64 = read_u64_le(g_pack.pack_ptr, eoff + 0x00u);
-    g_index[i].entry_idx = i;
-    g_index[i].prologue_len = g_pack.pack_ptr[eoff + 0x17u];
-    g_index[i].pad[0] = 0u;
-    g_index[i].pad[1] = 0u;
-    g_index[i].pad[2] = 0u;
+    if (is_masked) {
+      g_masked_indices[g_masked_count++] = i;
+    } else {
+      g_index[g_index_count].hash64 = read_u64_le(g_pack.pack_ptr, eoff + 0x00u);
+      g_index[g_index_count].entry_idx = i;
+      g_index[g_index_count].prologue_len = plen;
+      g_index[g_index_count].pad[0] = 0u;
+      g_index[g_index_count].pad[1] = 0u;
+      g_index[g_index_count].pad[2] = 0u;
+      ++g_index_count;
+    }
   }
-  heapsort_index(g_index, n);
+  heapsort_index(g_index, g_index_count);
 
   g_len_span_count = 0u;
   uint32_t pos = 0u;
-  while (pos < n && g_len_span_count < 32u) {
+  while (pos < g_index_count && g_len_span_count < 32u) {
     const uint8_t plen = g_index[pos].prologue_len;
     uint32_t end = pos + 1u;
-    while (end < n && g_index[end].prologue_len == plen) {
+    while (end < g_index_count && g_index[end].prologue_len == plen) {
       ++end;
     }
     g_len_spans[g_len_span_count].begin = pos;
@@ -800,6 +924,16 @@ HexStatus hex_hexsig_mount(const uint8_t* pack_ptr, uint32_t pack_len) {
     if (str_pool[e.name_off + e.name_len] != 0u) {
       return HEX_ERR_INVALID_ARG;
     }
+    if (e.base_confidence > 1000u) {
+      return HEX_ERR_INVALID_ARG;
+    }
+    uint16_t fixed_bits = 0u;
+    for (uint32_t b = 0u; b < e.prologue_len; ++b) {
+      fixed_bits = static_cast<uint16_t>(fixed_bits + popcnt8(e.wildcard_mask[b]));
+    }
+    if (fixed_bits == 0u) {
+      return HEX_ERR_INVALID_ARG;
+    }
   }
 
   uint8_t* dst = hex_type_arena_alloc_slot(HEX_ARENA_SLOT_HSIG1, pack_len);
@@ -882,7 +1016,7 @@ HexStatus hex_hexsig_normalize_arm64_ex(
   }
   uint32_t skipped = 0u;
   if ((flags & HEX_SIG_FLAG_STRIP_LANDING_PADS) != 0u) {
-    skipped = hex_hexsig_strip_arm64_landing_pads(code_ptr, code_len, 2u);
+    skipped = hex_hexsig_strip_arm64_landing_pads(code_ptr, code_len, 3u);
   }
   const uint8_t* eff_ptr = code_ptr + skipped;
   const uint32_t eff_len = code_len - skipped;
@@ -922,124 +1056,7 @@ HexStatus hex_hexsig_match_fn(
     uint32_t code_len,
     uint32_t arch,
     HexSigMatchResult* out_result) {
-  if (code_ptr == nullptr || out_result == nullptr || code_len < 4u) {
-    return HEX_ERR_INVALID_ARG;
-  }
-  if (arch != HEX_SIG_ARCH_ARM64 && arch != HEX_SIG_ARCH_X64) {
-    return HEX_ERR_INVALID_ARG;
-  }
-
-  reset_match_result(out_result);
-
-  if (!is_pack_live()) {
-    return HEX_ERR_INVALID_ARG;
-  }
-
-  uint8_t q_norm[32];
-  uint8_t q_mask[32];
-  uint32_t q_len = 0u;
-  if (arch == HEX_SIG_ARCH_ARM64) {
-    q_len = normalize_arm64_slice_legacy(code_ptr, code_len, q_norm, q_mask, 32u);
-  } else {
-    q_len = normalize_x64_slice(code_ptr, code_len, q_norm, q_mask, 32u);
-  }
-  const uint64_t q_hash64 = fnv1a_64(q_norm, q_len);
-  out_result->query_hash64 = q_hash64;
-
-  uint32_t best_idx = 0xFFFFFFFFu;
-  uint32_t best_name_off = 0xFFFFFFFFu;
-  uint16_t best_name_len = 0u;
-  uint16_t best_lib_id = 0xFFFFu;
-  uint16_t best_conf = 0u;
-  uint16_t second_conf = 0u;
-  uint16_t best_bits = 0u;
-  uint16_t best_crc = 0u;
-  uint8_t best_tail_ok = 0u;
-  uint16_t cand_count = 0u;
-
-  for (uint32_t i = 0u; i < g_pack.entry_count; ++i) {
-    const uint32_t eoff = g_pack.entries_off + i * static_cast<uint32_t>(sizeof(HexSigEntry));
-    const HexSigEntry e = read_entry_le(g_pack.pack_ptr, eoff);
-
-    if (e.arch != arch) continue;
-    if (code_len < e.min_func_len || q_len < e.prologue_len) continue;
-
-    if ((e.flags & HEX_SIG_ENTRY_HAS_WILDCARDS) == 0u) {
-      const uint64_t qh = (e.prologue_len == q_len) ? q_hash64 : fnv1a_64(q_norm, e.prologue_len);
-      if (qh != e.prologue_hash64) continue;
-    }
-
-    bool bytes_ok = true;
-    uint16_t fixed_bits = 0u;
-    for (uint32_t b = 0u; b < e.prologue_len; ++b) {
-      const uint8_t m = e.wildcard_mask[b];
-      if ((q_norm[b] & m) != (e.pattern[b] & m)) {
-        bytes_ok = false;
-        break;
-      }
-      fixed_bits = static_cast<uint16_t>(fixed_bits + popcnt8(m));
-    }
-    if (!bytes_ok) continue;
-
-    uint8_t tail_matched = 0u;
-    uint16_t actual_crc = 0u;
-    if ((e.flags & HEX_SIG_ENTRY_HAS_TAIL_CRC) != 0u && e.tail_len > 0u) {
-      if (static_cast<uint32_t>(e.tail_offset) > code_len ||
-          static_cast<uint32_t>(e.tail_len) > code_len - static_cast<uint32_t>(e.tail_offset)) {
-        continue;
-      }
-      actual_crc = compute_normalized_tail_crc16(code_ptr, code_len, e.tail_offset, e.tail_len, arch, 0u);
-      if (actual_crc != e.tail_crc16) continue;
-      tail_matched = 1u;
-    }
-
-    if (cand_count < 0xFFFFu) ++cand_count;
-
-    const uint32_t base_c = e.base_confidence > 0u ? e.base_confidence : 850u;
-    const uint32_t total_bits = static_cast<uint32_t>(e.prologue_len) * 8u;
-    uint32_t score = (total_bits > 0u) ? ((base_c / 2u) + ((base_c - base_c / 2u) * fixed_bits) / total_bits) : 0u;
-    if (tail_matched) score += 100u;
-    if (e.prologue_len == 32u) score += 20u;
-    if (score > 1000u) score = 1000u;
-    const uint16_t conf = static_cast<uint16_t>(score);
-
-    if (conf > best_conf) {
-      second_conf = best_conf;
-      best_conf = conf;
-      best_idx = i;
-      best_name_off = e.name_off;
-      best_name_len = e.name_len;
-      best_lib_id = e.lib_id;
-      best_bits = fixed_bits;
-      best_crc = actual_crc;
-      best_tail_ok = tail_matched;
-    } else if (conf > second_conf) {
-      second_conf = conf;
-    }
-  }
-
-  out_result->candidate_count = cand_count;
-  if (best_idx != 0xFFFFFFFFu) {
-    out_result->entry_index = best_idx;
-    out_result->name_off = best_name_off;
-    out_result->name_len = best_name_len;
-    out_result->lib_id = best_lib_id;
-    out_result->confidence = best_conf;
-    out_result->runner_up_conf = second_conf;
-    out_result->matched_bits = best_bits;
-    out_result->tail_crc16_actual = best_crc;
-    out_result->tail_crc_matched = best_tail_ok;
-    const uint16_t margin = (best_conf >= second_conf) ? static_cast<uint16_t>(best_conf - second_conf) : 0u;
-    if (cand_count > 1u && margin < kMinAmbiguityMargin) {
-      out_result->status = HEX_SIG_MATCH_AMBIGUOUS;
-    } else if (best_tail_ok) {
-      out_result->status = HEX_SIG_MATCH_FULL;
-    } else {
-      out_result->status = HEX_SIG_MATCH_PROLOGUE;
-    }
-  }
-
-  return HEX_OK;
+  return hex_hexsig_match_fn_ex(code_ptr, code_len, code_len, arch, 0u, 0u, out_result);
 }
 
 HEX_WASM_EXPORT("hex_hexsig_match_fn_ex")
@@ -1133,7 +1150,7 @@ HexStatus hex_hexsig_match_fn_ex(
       }
       fixed_bits = static_cast<uint16_t>(fixed_bits + popcnt8(m));
     }
-    if (!bytes_ok) return;
+    if (!bytes_ok || fixed_bits == 0u || e.base_confidence > 1000u) return;
 
     uint8_t tail_matched = 0u;
     uint16_t actual_crc = 0u;
@@ -1148,13 +1165,13 @@ HexStatus hex_hexsig_match_fn_ex(
     }
 
     const uint32_t base_c = e.base_confidence > 0u ? e.base_confidence : 850u;
-    if (base_c < min_confidence) return;
     const uint32_t total_bits = static_cast<uint32_t>(e.prologue_len) * 8u;
     uint32_t score = (total_bits > 0u) ? ((base_c / 2u) + ((base_c - base_c / 2u) * fixed_bits) / total_bits) : 0u;
     if (tail_matched) score += 100u;
     if (e.prologue_len == 32u) score += 20u;
     if (score > 1000u) score = 1000u;
     const uint16_t conf = static_cast<uint16_t>(score);
+    if (conf < min_confidence) return;
 
     if (e.prologue_len > best_plen) {
       best_plen = e.prologue_len;
@@ -1204,7 +1221,8 @@ HexStatus hex_hexsig_match_fn_ex(
   };
 
   const bool use_hash_prefilter =
-      ((flags & HEX_SIG_FLAG_HASH_PREFILTER) != 0u) && (g_index_count == g_pack.entry_count);
+      ((flags & HEX_SIG_FLAG_HASH_PREFILTER) != 0u) &&
+      ((g_index_count + g_masked_count) == g_pack.entry_count);
 
   if (use_hash_prefilter) {
     // Binary search each prologue_len span in descending order; stop once longest prologue_len matches.
@@ -1231,7 +1249,7 @@ HexStatus hex_hexsig_match_fn_ex(
         ++lo;
       }
     }
-    if (best_idx == 0xFFFFFFFFu && g_masked_count > 0u) {
+    if (g_masked_count > 0u) {
       for (uint32_t mi = 0u; mi < g_masked_count; ++mi) {
         evaluate_entry(g_masked_indices[mi]);
       }
@@ -1254,7 +1272,8 @@ HexStatus hex_hexsig_match_fn_ex(
     out_result->tail_crc16_actual = best_crc;
     out_result->tail_crc_matched = best_tail_ok;
 
-    if (distinct_names_at_best_plen > 1u) {
+    const uint16_t margin = (best_conf >= second_conf) ? static_cast<uint16_t>(best_conf - second_conf) : 0u;
+    if (distinct_names_at_best_plen > 1u && margin < kMinAmbiguityMargin) {
       out_result->status = HEX_SIG_MATCH_AMBIGUOUS;
     } else if (best_tail_ok) {
       out_result->status = HEX_SIG_MATCH_FULL;
@@ -1744,7 +1763,7 @@ uint32_t hex_hexsig_match_fn_candidates(
       }
       fixed_bits = static_cast<uint16_t>(fixed_bits + popcnt8(m));
     }
-    if (!bytes_ok) return;
+    if (!bytes_ok || fixed_bits == 0u || e.base_confidence > 1000u) return;
 
     uint8_t tail_matched = 0u;
     if ((e.flags & HEX_SIG_ENTRY_HAS_TAIL_CRC) != 0u && e.tail_len > 0u) {
@@ -1758,13 +1777,13 @@ uint32_t hex_hexsig_match_fn_candidates(
     }
 
     const uint32_t base_c = e.base_confidence > 0u ? e.base_confidence : 850u;
-    if (base_c < min_confidence) return;
     const uint32_t total_bits = static_cast<uint32_t>(e.prologue_len) * 8u;
     uint32_t score = (total_bits > 0u) ? ((base_c / 2u) + ((base_c - base_c / 2u) * fixed_bits) / total_bits) : 0u;
     if (tail_matched) score += 100u;
     if (e.prologue_len == 32u) score += 20u;
     if (score > 1000u) score = 1000u;
     const uint16_t conf = static_cast<uint16_t>(score);
+    if (conf < min_confidence) return;
 
     uint8_t mkind = HEX_SIG_CAND_MATCH_PROLOGUE;
     if ((e.flags & HEX_SIG_ENTRY_VERSION_MASKED) != 0u) {
@@ -1792,19 +1811,41 @@ uint32_t hex_hexsig_match_fn_candidates(
       }
     }
 
+    auto cand_ranks_higher = [](const HexSigCandidate& a, const HexSigCandidate& b) -> bool {
+      if (a.prologue_len != b.prologue_len) return a.prologue_len > b.prologue_len;
+      const bool a_full = (a.match_kind == HEX_SIG_CAND_MATCH_FULL);
+      const bool b_full = (b.match_kind == HEX_SIG_CAND_MATCH_FULL);
+      if (a_full != b_full) return a_full;
+      if (a.confidence != b.confidence) return a.confidence > b.confidence;
+      return a.entry_index < b.entry_index;
+    };
+
+    HexSigCandidate new_cand{};
+    new_cand.name_off = e.name_off;
+    new_cand.name_len = static_cast<uint32_t>(e.name_len);
+    new_cand.confidence = conf;
+    new_cand.match_kind = mkind;
+    new_cand.prologue_len = e.prologue_len;
+    new_cand.entry_index = entry_idx;
+
     if (collected_count < kMaxCollected) {
-      collected[collected_count].name_off = e.name_off;
-      collected[collected_count].name_len = static_cast<uint32_t>(e.name_len);
-      collected[collected_count].confidence = conf;
-      collected[collected_count].match_kind = mkind;
-      collected[collected_count].prologue_len = e.prologue_len;
-      collected[collected_count].entry_index = entry_idx;
-      ++collected_count;
+      collected[collected_count++] = new_cand;
+    } else {
+      uint32_t worst_idx = 0u;
+      for (uint32_t k = 1u; k < kMaxCollected; ++k) {
+        if (cand_ranks_higher(collected[worst_idx], collected[k])) {
+          worst_idx = k;
+        }
+      }
+      if (cand_ranks_higher(new_cand, collected[worst_idx])) {
+        collected[worst_idx] = new_cand;
+      }
     }
   };
 
   const bool use_hash_prefilter =
-      ((flags & HEX_SIG_FLAG_HASH_PREFILTER) != 0u) && (g_index_count == g_pack.entry_count);
+      ((flags & HEX_SIG_FLAG_HASH_PREFILTER) != 0u) &&
+      ((g_index_count + g_masked_count) == g_pack.entry_count);
 
   if (use_hash_prefilter) {
     uint8_t best_exact_plen = 0u;
@@ -1835,7 +1876,7 @@ uint32_t hex_hexsig_match_fn_candidates(
         best_exact_plen = span.prologue_len;
       }
     }
-    if (collected_count == 0u && g_masked_count > 0u) {
+    if (g_masked_count > 0u) {
       for (uint32_t mi = 0u; mi < g_masked_count; ++mi) {
         collect_entry(g_masked_indices[mi]);
       }

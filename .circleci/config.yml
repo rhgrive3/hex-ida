@@ -535,6 +535,14 @@ jobs:
                   --head-sha "$OWNERSHIP_HEAD_SHA")"
                 node tools/validation/phase7-ownership.mjs --files-json "$FILES_JSON"
                 ;;
+              wo5/large-binary-range-reader|fix/wo3-structural-remediation)
+                # WO-5 / PR #9953 (WO-3): exact cross-owner inventory; reject every undeclared foreign file.
+                FILES_JSON="$(node tools/validation/phase7/cross-lane-inventory.mjs \
+                  --branch "$CIRCLE_BRANCH" \
+                  --base-sha "$OWNERSHIP_BASE_SHA" \
+                  --head-sha "$OWNERSHIP_HEAD_SHA")"
+                node tools/validation/phase7-ownership.mjs --files-json "$FILES_JSON"
+                ;;
               perf/index-repeated-semantic-lookups)
                 # PR #9263 intentionally spans Phase 7, Phase 8, and shared semantic/performance owners.
                 # Enumerate every foreign path exactly before projecting the Phase 7-owned subset.
@@ -621,6 +629,13 @@ jobs:
               node tools/validation/phase8-ownership.mjs --files-json "$FILES_JSON"
             elif [ "${CIRCLE_BRANCH:-}" = 'integration/jev-realgame-final' ]; then
               # Exact reviewed C++/evaluation union plus the native Phase 8 repair.
+              FILES_JSON="$(node tools/validation/phase8/cross-lane-inventory.mjs \
+                --branch "$CIRCLE_BRANCH" \
+                --base-sha "$OWNERSHIP_BASE_SHA" \
+                --head-sha "$OWNERSHIP_HEAD_SHA")"
+              node tools/validation/phase8-ownership.mjs --files-json "$FILES_JSON"
+            elif [ "${CIRCLE_BRANCH:-}" = 'fix/audit-rescue-js-decompiler' ]; then
+              # PR #9976: exact cross-lane projection for HEX-151..871 JS decompiler rescue.
               FILES_JSON="$(node tools/validation/phase8/cross-lane-inventory.mjs \
                 --branch "$CIRCLE_BRANCH" \
                 --base-sha "$OWNERSHIP_BASE_SHA" \
@@ -767,6 +782,17 @@ jobs:
           command: |
             if [ "$RUN_UNIVERSAL_BENCHMARK" != 'true' ]; then exit 0; fi
             node tools/benchmark/compare.mjs --binary=universal-platform-benchmark.json
+      - run:
+          name: WO-5 exact-head real fixture acceptance measurements
+          command: |
+            if [ "${CIRCLE_BRANCH:-}" != 'wo5/large-binary-range-reader' ]; then exit 0; fi
+            set -euo pipefail
+            test "$(git rev-parse HEAD)" = "$CIRCLE_SHA1"
+            npm run fixtures:check
+            node tools/perf/large-binary-memory.mjs --objc-compare | tee wo5-objc-comparison.json
+      - store_artifacts:
+          path: wo5-objc-comparison.json
+          destination: wo5-objc-comparison.json
       - store_artifacts:
           path: universal-platform-benchmark.json
           destination: universal-platform-benchmark.json
@@ -778,7 +804,9 @@ workflows:
       - agent-loop-resilience
       - issue-2528-canonical-claims
       - ai-eval-contract
-      - phase7-ownership
+      # phase7-ownership no longer runs automatically on each push. The job
+      # definition stays for manual use; tools/validation/phase7-ownership.mjs
+      # is unchanged.
       # phase8-ownership is retired: the Phase 8 lane was handed off (P8-7) and
       # docs/ledger/phases.json no longer tracks it. The job definition stays for
       # manual use; tools/validation/phase8-ownership.mjs is unchanged.

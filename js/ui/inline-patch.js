@@ -43,7 +43,7 @@ export function inlinePatchOpen() { return !!active; }
 /**
  * @param {any} app
  * @param {number|bigint} row
- * @param {{ fallback?: (addr: bigint) => any, stage?: (app:any, addr:bigint, text:string) => Promise<any>, openStudio?: (app:any, addr:bigint, seed:string) => any }} hooks
+ * @param {{ fallback?: (addr: bigint) => any, stage?: (app:any, addr:bigint, text:string) => Promise<any>, openStudio?: (app:any, addr:bigint, seed:string) => any, resolveSymbol?: (name:string) => any }} hooks
  * @returns {Promise<boolean>} true when the inline editor opened
  */
 export async function openInlinePatch(app, row, hooks = {}) {
@@ -114,11 +114,24 @@ export async function openInlinePatch(app, row, hooks = {}) {
   const onScroll = () => close(false);
   active = { close, row };
 
+  let symbolMap = null;
+  const resolveSymbol = typeof hooks?.resolveSymbol === 'function'
+    ? hooks.resolveSymbol
+    : (name) => {
+      if (!symbolMap) {
+        symbolMap = new Map();
+        const names = app?.symbols?.names || [];
+        const addrs = app?.symbols?.addrs || [];
+        for (let i = 0; i < names.length; i++) if (!symbolMap.has(names[i])) symbolMap.set(names[i], addrs[i]);
+      }
+      return symbolMap.has(name) ? symbolMap.get(name) : null;
+    };
+
   /** いまの入力を組み立てて、✓/✗ とヒントを出す。 */
   const render = () => {
     const text = input.value;
     const hex = looksLikeHexInput(text);
-    const built = buildPatchInput(hex ? 'hex' : 'asm', text, addr, {});
+    const built = buildPatchInput(hex ? 'hex' : 'asm', text, addr, { resolveSymbol });
     hint.replaceChildren();
     completions = [];
     if (!hex) {
@@ -184,7 +197,8 @@ export async function openInlinePatch(app, row, hooks = {}) {
   };
 
   const moveTo = (delta) => {
-    const target = typeof row === 'bigint' ? row + BigInt(delta) : row + delta;
+    const step = Math.max(1, Math.ceil(Number(delta) || 1));
+    const target = typeof row === 'bigint' ? row + BigInt(step) : row + step;
     close(false);
     openInlinePatch(app, target, hooks);
   };
@@ -195,7 +209,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
     if (!text) { close(true); return; }
     // 何も変えずに Enter → 書き換えずに次の行へ（続けて直すときに便利）
     if (text === seed && !data.patched) { moveTo(1); return; }
-    if (text === seed && data.patched) { moveTo(Math.max(1, (patchHere?.after?.length || 4) / 4)); return; }
+    if (text === seed && data.patched) { moveTo(Math.max(1, Math.ceil((patchHere?.after?.length || 4) / 4))); return; }
     const built = render();
     if (!built.ok) { input.focus(); return; }
     busy = true;
@@ -210,7 +224,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
         input.focus();
         return;
       }
-      moveTo(Math.max(1, res.bytes.length / 4));
+      moveTo(Math.max(1, Math.ceil((res.bytes?.length || 4) / 4)));
     } finally {
       busy = false;
     }

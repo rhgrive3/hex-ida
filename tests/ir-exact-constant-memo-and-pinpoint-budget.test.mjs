@@ -858,3 +858,45 @@ test('pinpoint worker queued abort, abortable collectWorkerRows, and parentSigna
     assert.equal(removed[0][1], added[0][1], 'dispose() must remove the exact registered onParentAbort listener');
   }
 });
+
+test('pinpoint rejects the cold queue immediately and the hot queue after three consecutive worker faults', async () => {
+  const workers = [];
+  class FakeWorker extends EventTarget {
+    constructor() { super(); this.sent = []; this.killed = 0; workers.push(this); }
+    postMessage(message) { this.sent.push(message); }
+    terminate() { this.killed++; }
+    ready() { this.dispatchEvent(new MessageEvent('message', { data: { type: 'pinpoint-ready' } })); }
+  }
+  const client = createPinpointWorkerClient({ WorkerCtor: FakeWorker, idleTimeoutMs: 0 });
+  const run = addr => client.run({ addr, rows: {} });
+  const cold = [run(1n), run(2n)];
+  workers[0].dispatchEvent(new Event('messageerror'));
+  assert.equal(workers.length, 1, 'a startup failure cannot respawn work in the queue');
+  assert.deepEqual(workers[0].sent, []);
+  await Promise.all(cold.map(pending => assert.rejects(pending, err => err?.pinpointWorkerFallback === true)));
+
+  const retry = run(3n);
+  workers[1].ready();
+  const [posted] = workers[1].sent;
+  assert.equal(posted.addr, 3n);
+  workers[1].dispatchEvent(new MessageEvent('message', {
+    data: { id: posted.id, ok: true, result: 'recovered' },
+  }));
+  assert.equal(await retry, 'recovered', 'success resets the failure budget');
+
+  const queued = [run(4n), run(5n), run(6n), run(7n)];
+  const settled = Promise.allSettled(queued);
+  for (const [index, event] of ['error', 'messageerror', 'error'].entries()) {
+    const worker = workers[index + 1];
+    if (index !== 0) worker.ready();
+    assert.equal(worker.sent.at(-1).addr, BigInt(index + 4));
+    worker.dispatchEvent(new Event(event));
+    assert.equal(worker.killed, 1);
+  }
+  assert.equal(workers.length, 4, 'the third consecutive hot-worker failure rejects the last queued item without starting a fifth worker');
+  for (const item of await settled) {
+    assert.equal(item.status, 'rejected');
+    assert.equal(item.reason.pinpointWorkerFallback, true);
+  }
+  client.dispose();
+});

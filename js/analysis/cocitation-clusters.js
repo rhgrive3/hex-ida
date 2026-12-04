@@ -81,77 +81,45 @@ function computeFanInThreshold(program, maxFanInRatio, maxFanInAbsolute) {
   return absCap;
 }
 
-/** @param {any} [opts] */
-function runCocitationSyncOrStep({
+function processHubRefEntry(program, rttiByFn, minHubBytes, isHighFanIn, hubMap, rawFrom, rawTarget) {
+  const target = (rawTarget & 1n) === 1n && program.functionStartOf(rawTarget) !== rawTarget
+    ? (rawTarget & ~1n)
+    : rawTarget;
+  if (program.functionStartOf(target) !== target) return;
+  const fromFn = program.functionStartOf(rawFrom);
+  if (fromFn == null || fromFn === target) return;
+  const owner = rttiByFn.get(fromFn)?.primaryOwner;
+  if (!owner) return;
+  if (isHighFanIn(target)) return;
+
+  let rec = hubMap.get(target);
+  if (!rec) {
+    const range = program.functionRange(target);
+    const size = range && range.end != null && range.end > range.start ? Number(range.end - range.start) : 0;
+    if (size < minHubBytes) return;
+    const cals = program.calleesOf(range.start, range.end, 100) || [];
+    if (cals.length < DEFAULT_MIN_HUB_CALLEES) return;
+    rec = { hubVa: target, size, directCalleeCount: cals.length, anchors: new Set(), anchorFns: new Set() };
+    hubMap.set(target, rec);
+  }
+  rec.anchors.add(owner);
+  rec.anchorFns.add(fromFn);
+}
+
+/** @param {any} opts */
+function expandHubsToClusters({
   program,
-  cxxRtti,
+  rttiByFn,
+  hubMap,
+  excludedHighFanInMap,
+  isHighFanIn,
+  fanInThreshold,
   maxClusters = DEFAULT_MAX_CLUSTERS,
-  minHubBytes = DEFAULT_MIN_HUB_BYTES,
   maxMembersPerHub = DEFAULT_MAX_MEMBERS_PER_HUB,
   maxSubClusters = DEFAULT_MAX_SUBCLUSTERS,
-  maxFanInRatio = DEFAULT_MAX_FANIN_RATIO,
-  maxFanInAbsolute = DEFAULT_MAX_FANIN_ABSOLUTE,
   budget = null,
-} = {}) {
-  const empty = { clusters: [], stats: { hubsFound: 0, clustersFound: 0 } };
-  if (!program || !cxxRtti) return empty;
-  const rttiByFn = cxxRtti.byFunction instanceof Map ? cxxRtti.byFunction : null;
-  if (!rttiByFn || rttiByFn.size === 0) return empty;
-  const refFrom = program.refFrom;
-  const refTo = program.refTo;
-  if (!refFrom || !refTo || refTo.length === 0) return empty;
-  if (
-    typeof program.functionStartOf !== 'function'
-    || typeof program.functionRange !== 'function'
-    || typeof program.calleesOf !== 'function'
-    || typeof program.callCountOf !== 'function'
-  ) {
-    return empty;
-  }
-
-  const fanInThreshold = computeFanInThreshold(program, maxFanInRatio, maxFanInAbsolute);
-  const excludedHighFanInMap = new Map();
-  let budgetExhausted = false;
-
-  const isHighFanIn = (va) => {
-    const cnt = program.callCountOf(va);
-    if (cnt >= fanInThreshold) {
-      if (!excludedHighFanInMap.has(va)) excludedHighFanInMap.set(va, cnt);
-      return true;
-    }
-    return false;
-  };
-
-  // Step 1: Identify callback-registered hub functions referenced by RTTI-named functions
-  const hubMap = new Map();
-  const refLen = Math.min(refFrom.length, refTo.length);
-  for (let i = 0; i < refLen; i++) {
-    if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
-    const rawTarget = refTo[i];
-    const target = (rawTarget & 1n) === 1n && program.functionStartOf(rawTarget) !== rawTarget
-      ? (rawTarget & ~1n)
-      : rawTarget;
-    if (program.functionStartOf(target) !== target) continue;
-    const fromFn = program.functionStartOf(refFrom[i]);
-    if (fromFn == null || fromFn === target) continue;
-    const owner = rttiByFn.get(fromFn)?.primaryOwner;
-    if (!owner) continue;
-    if (isHighFanIn(target)) continue;
-
-    let rec = hubMap.get(target);
-    if (!rec) {
-      const range = program.functionRange(target);
-      const size = range && range.end != null && range.end > range.start ? Number(range.end - range.start) : 0;
-      if (size < minHubBytes) continue;
-      const cals = program.calleesOf(range.start, range.end, 100) || [];
-      if (cals.length < DEFAULT_MIN_HUB_CALLEES) continue;
-      rec = { hubVa: target, size, directCalleeCount: cals.length, anchors: new Set(), anchorFns: new Set() };
-      hubMap.set(target, rec);
-    }
-    rec.anchors.add(owner);
-    rec.anchorFns.add(fromFn);
-  }
-
+  budgetExhausted = false,
+}) {
   // Step 2: Expand 2-hop stripped non-virtual subtree deterministically (sorted by hubVa)
   const sortedHubs = Array.from(hubMap.values()).sort((a, b) => cmpBigInt(a.hubVa, b.hubVa));
   const clusters = [];
@@ -244,22 +212,88 @@ function runCocitationSyncOrStep({
   }
 
   clusters.sort((a, b) => (b.score - a.score) || (b.memberCount - a.memberCount) || cmpBigInt(a.hubVa, b.hubVa));
+  const limit = Number.isSafeInteger(maxClusters) && maxClusters > 0 ? maxClusters : DEFAULT_MAX_CLUSTERS;
   const excludedHighFanIn = Array.from(excludedHighFanInMap.entries())
     .sort((a, b) => cmpBigInt(a[0], b[0]))
     .map(([addr, callCount]) => ({ addr, callCount }));
 
   return {
-    clusters: clusters.slice(0, maxClusters),
+    clusters: clusters.slice(0, limit),
     excludedHighFanIn,
     partial: budgetExhausted,
     reason: budgetExhausted ? 'budget' : null,
     stats: {
       hubsFound: hubMap.size,
       clustersFound: clusters.length,
+      truncatedClusters: Math.max(0, clusters.length - limit),
       excludedHighFanInCount: excludedHighFanIn.length,
       fanInThreshold,
     },
   };
+}
+
+/** @param {any} [opts] */
+function runCocitationSyncOrStep({
+  program,
+  cxxRtti,
+  maxClusters = DEFAULT_MAX_CLUSTERS,
+  minHubBytes = DEFAULT_MIN_HUB_BYTES,
+  maxMembersPerHub = DEFAULT_MAX_MEMBERS_PER_HUB,
+  maxSubClusters = DEFAULT_MAX_SUBCLUSTERS,
+  maxFanInRatio = DEFAULT_MAX_FANIN_RATIO,
+  maxFanInAbsolute = DEFAULT_MAX_FANIN_ABSOLUTE,
+  budget = null,
+} = {}) {
+  const empty = { clusters: [], stats: { hubsFound: 0, clustersFound: 0 } };
+  if (!program || !cxxRtti) return empty;
+  const rttiByFn = cxxRtti.byFunction instanceof Map ? cxxRtti.byFunction : null;
+  if (!rttiByFn || rttiByFn.size === 0) return empty;
+  const refFrom = program.refFrom;
+  const refTo = program.refTo;
+  if (!refFrom || !refTo || refTo.length === 0) return empty;
+  if (
+    typeof program.functionStartOf !== 'function'
+    || typeof program.functionRange !== 'function'
+    || typeof program.calleesOf !== 'function'
+    || typeof program.callCountOf !== 'function'
+  ) {
+    return empty;
+  }
+
+  const fanInThreshold = computeFanInThreshold(program, maxFanInRatio, maxFanInAbsolute);
+  const excludedHighFanInMap = new Map();
+  let budgetExhausted = false;
+
+  const isHighFanIn = (va) => {
+    const cnt = program.callCountOf(va);
+    if (cnt >= fanInThreshold) {
+      if (!excludedHighFanInMap.has(va)) excludedHighFanInMap.set(va, cnt);
+      return true;
+    }
+    return false;
+  };
+
+  // Step 1: Identify callback-registered hub functions referenced by RTTI-named functions
+  const hubMap = new Map();
+  const refLen = Math.min(refFrom.length, refTo.length);
+  for (let i = 0; i < refLen; i++) {
+    if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
+    processHubRefEntry(program, rttiByFn, minHubBytes, isHighFanIn, hubMap, refFrom[i], refTo[i]);
+  }
+
+  return expandHubsToClusters({
+    program,
+    rttiByFn,
+    hubMap,
+    excludedHighFanInMap,
+    isHighFanIn,
+    fanInThreshold,
+    maxClusters,
+    maxMembersPerHub,
+    maxSubClusters,
+    budget,
+    budgetExhausted,
+  });
 }
 
 /**
@@ -291,7 +325,7 @@ export async function discoverCocitationHubClustersAsync({
     ? yieldFn
     : () => new Promise((resolve) => {
         if (typeof /** @type {any} */ (globalThis).setImmediate === 'function') /** @type {any} */ (globalThis).setImmediate(resolve);
-        else Promise.resolve().then(resolve);
+        else setTimeout(resolve, 0); // clock-ok: cooperative event-loop yield
       });
   const chunk = Math.max(1, Math.floor(Number(chunkUnits) || DEFAULT_CHUNK_UNITS));
   const refFrom = program?.refFrom;
@@ -308,20 +342,28 @@ export async function discoverCocitationHubClustersAsync({
     return { clusters: [], stats: { hubsFound: 0, clustersFound: 0 } };
   }
 
+  const fanInThreshold = computeFanInThreshold(program, maxFanInRatio, maxFanInAbsolute);
+  const excludedHighFanInMap = new Map();
+  const isHighFanIn = (va) => {
+    const cnt = program.callCountOf(va);
+    if (cnt >= fanInThreshold) {
+      if (!excludedHighFanInMap.has(va)) excludedHighFanInMap.set(va, cnt);
+      return true;
+    }
+    return false;
+  };
+
   // Scan refFrom/refTo in bounded chunks, yielding between slices so main thread never blocks.
+  // Each ref is charged to WorkBudget exactly once and partial hub/fan-in discoveries are preserved.
   let chunksYielded = 0;
-  const filteredFrom = [];
-  const filteredTo = [];
   let budgetExhausted = false;
   const rttiByFn = cxxRtti.byFunction;
+  const hubMap = new Map();
   for (let start = 0; start < refLen; start += chunk) {
     const end = Math.min(refLen, start + chunk);
     for (let i = start; i < end; i++) {
       if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
-      const fromFn = program.functionStartOf(refFrom[i]);
-      if (fromFn == null || !rttiByFn.has(fromFn)) continue;
-      filteredFrom.push(refFrom[i]);
-      filteredTo.push(refTo[i]);
+      processHubRefEntry(program, rttiByFn, minHubBytes, isHighFanIn, hubMap, refFrom[i], refTo[i]);
     }
     if (budgetExhausted) break;
     if (end < refLen) {
@@ -330,29 +372,19 @@ export async function discoverCocitationHubClustersAsync({
     }
   }
 
-  const chunkedProgram = Object.assign(Object.create(Object.getPrototypeOf(program)), program, {
-    refFrom: BigUint64Array.from(filteredFrom),
-    refTo: BigUint64Array.from(filteredTo),
-  });
-  // Preserve bound methods if program is a plain object or class instance
-  for (const m of ['functionStartOf', 'functionRange', 'calleesOf', 'callCountOf']) {
-    if (typeof program[m] === 'function') chunkedProgram[m] = program[m].bind(program);
-  }
-  const res = runCocitationSyncOrStep({
-    program: chunkedProgram,
-    cxxRtti,
+  const res = expandHubsToClusters({
+    program,
+    rttiByFn,
+    hubMap,
+    excludedHighFanInMap,
+    isHighFanIn,
+    fanInThreshold,
     maxClusters,
-    minHubBytes,
     maxMembersPerHub,
     maxSubClusters,
-    maxFanInRatio,
-    maxFanInAbsolute,
     budget,
+    budgetExhausted,
   });
-  if (budgetExhausted) {
-    res.partial = true;
-    res.reason = 'budget';
-  }
   res.stats.chunksYielded = chunksYielded;
   return res;
 }

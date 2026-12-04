@@ -318,6 +318,7 @@ export class ObservationStore {
       }
     }
     this.sequence += 1;
+    // clock-ok: observation ID suffix / cache TTL expiry
     const id = `obs_${binding.key}_${this.sequence.toString(36)}_${shortHash(`${Date.now()}:${Math.random()}`)}`;
     const record = {
       id, tool: String(tool || 'unknown'), arguments: admittedArgs, fullResult: admittedResult, snapshotOwned, binding,
@@ -334,6 +335,7 @@ export class ObservationStore {
   }
 
   evict() {
+    // clock-ok: observation ID suffix / cache TTL expiry
     const now = Date.now();
     for (const [id, record] of this.records) {
       if (record.pinned || now - record.createdAt <= this.maxAgeMs) continue;
@@ -361,6 +363,7 @@ export class ObservationStore {
     assertScopeAccess(record, requestedScope, requestedBoundary);
     const current = this.binding();
     if (record.binding.key !== current.key || record.binaryIdentity !== current.binaryIdentity) throw new Error('stale-detail-ref');
+    // clock-ok: observation ID suffix / cache TTL expiry
     if (!record.pinned && Date.now() - record.createdAt > this.maxAgeMs) throw new Error('stale-detail-ref');
     return record;
   }

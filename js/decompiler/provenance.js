@@ -1,7 +1,8 @@
 /* Source-provenance helpers shared by the decompiler UI and regression tests. */
 
 function asBigInt(value) {
-  if (value == null) return null;
+  if (value == null || typeof value === 'boolean') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
   try { return BigInt(value); } catch { return null; }
 }
 
@@ -23,7 +24,12 @@ export function decompilerSourceAddresses(line) {
 export function decompilerSourceRows(line) {
   const source = line?.source?.rows;
   const values = Array.isArray(source) && source.length ? source : (line?.row != null ? [line.row] : []);
-  return [...new Set(values.map(Number).filter(Number.isInteger))].sort((a, b) => a - b);
+  return [...new Set(
+    values
+      .filter((v) => v != null && typeof v !== 'boolean' && (typeof v !== 'string' || v.trim() !== ''))
+      .map(Number)
+      .filter(Number.isInteger)
+  )].sort((a, b) => a - b);
 }
 
 export function primaryDecompilerAddress(line) {

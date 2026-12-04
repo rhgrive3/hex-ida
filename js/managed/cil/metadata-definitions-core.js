@@ -175,6 +175,45 @@ export function readCilDefinitions(bytes, view, layout, stringsStream, blobStrea
       rawSignature, signature,
     };
   }) : [];
+  if (typeSpecs.length > 0) {
+    const collectTypeSpecRefs = (node, out) => {
+      if (!node || typeof node !== 'object') return;
+      if (Number.isSafeInteger(node.typeToken) && (node.typeToken & 0x03) === 2) {
+        out.push(node.typeToken >>> 2);
+      }
+      if (node.pointee) collectTypeSpecRefs(node.pointee, out);
+      if (node.elementType) collectTypeSpecRefs(node.elementType, out);
+      if (Array.isArray(node.genericArgs)) {
+        for (const arg of node.genericArgs) collectTypeSpecRefs(arg, out);
+      }
+      if (Array.isArray(node.customModifiers)) {
+        for (const mod of node.customModifiers) collectTypeSpecRefs(mod, out);
+      }
+      if (Array.isArray(node.productionCustomModifiers)) {
+        for (const mod of node.productionCustomModifiers) collectTypeSpecRefs(mod, out);
+      }
+      if (node.fnPtr) {
+        if (node.fnPtr.returnValue) collectTypeSpecRefs(node.fnPtr.returnValue, out);
+        if (Array.isArray(node.fnPtr.parameters)) {
+          for (const param of node.fnPtr.parameters) collectTypeSpecRefs(param, out);
+        }
+      }
+    };
+    const state = new Uint8Array(typeSpecs.length + 1);
+    const visit = (rid) => {
+      if (rid < 1 || rid > typeSpecs.length) return;
+      if (state[rid] === 1) fail('cil-type-spec-cycle');
+      if (state[rid] === 2) return;
+      state[rid] = 1;
+      const refs = [];
+      collectTypeSpecRefs(typeSpecs[rid - 1].signature, refs);
+      for (const nextRid of refs) visit(nextRid);
+      state[rid] = 2;
+    };
+    for (let rid = 1; rid <= typeSpecs.length; rid++) {
+      if (state[rid] === 0) visit(rid);
+    }
+  }
   const resolutionScopeSize = codedIndexSize(counts, [0x00, 0x1a, 0x23, 0x01], 2);
   const resolutionScopeTables = [0x00, 0x1a, 0x23, 0x01];
   const typeRefs = readRows(0x01, pos => {
@@ -191,6 +230,23 @@ export function readCilDefinitions(bytes, view, layout, stringsStream, blobStrea
       namespace: text(index(pos + resolutionScopeSize + s, s)) ?? '',
     };
   });
+  if (typeRefs.length > 0) {
+    const trState = new Uint8Array(typeRefs.length + 1);
+    for (let start = 1; start <= typeRefs.length; start++) {
+      if (trState[start] !== 0) continue;
+      let cur = start;
+      const path = [];
+      while (cur != null && cur >= 1 && cur <= typeRefs.length) {
+        if (trState[cur] === 1) fail('cil-typeref-resolution-scope-cycle');
+        if (trState[cur] === 2) break;
+        trState[cur] = 1;
+        path.push(cur);
+        const scope = typeRefs[cur - 1]?.resolutionScope;
+        cur = scope?.table === 0x01 ? scope.rid : null;
+      }
+      for (const rid of path) trState[rid] = 2;
+    }
+  }
   const assemblyRefs = readRows(0x23, pos => {
     const publicKeyOrTokenBlobIndex = index(pos + 12, b);
     const hashValueBlobIndex = index(pos + 12 + b + s * 2, b);
@@ -227,8 +283,8 @@ export function readCilDefinitions(bytes, view, layout, stringsStream, blobStrea
       extendsToken: base === 0 ? null : cilMetadataToken(table, rid),
       extendsTypeSpecRid: base !== 0 && table === 0x1b ? rid : null,
       extendsTypeRefRid: base !== 0 && table === 0x01 ? rid : null,
-      fieldList: index(pos + 4 + s * 2 + extendsSize, tableIndexSize(counts, 4)),
-      methodList: index(pos + 4 + s * 2 + extendsSize + tableIndexSize(counts, 4), tableIndexSize(counts, 6)),
+      fieldList: index(pos + 4 + s * 2 + extendsSize, tableIndexSize(counts, counts[3] ? 3 : 4)),
+      methodList: index(pos + 4 + s * 2 + extendsSize + tableIndexSize(counts, counts[3] ? 3 : 4), tableIndexSize(counts, counts[5] ? 5 : 6)),
     };
   });
   // TypeDefOrRef consumers resolve a TypeSpec extends token to the canonical
@@ -856,7 +912,7 @@ export function readCilDefinitions(bytes, view, layout, stringsStream, blobStrea
       'cil-customattribute-constructor-signature-invalid');
     const customAttributeContext = {
       assembly, assemblyRefs, types, typeRefs, fields, blobHeap, nestedClasses,
-      typeDefOrRefRowCounts:typeSpecRowCounts(),
+      typeDefOrRefRowCounts:typeSpecRowCounts(), admission,
     };
     if (valueBlobIndex !== 0) {
       if (!blobHeap) fail('cil-customattribute-value-blob-missing');

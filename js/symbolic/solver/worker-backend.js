@@ -38,6 +38,15 @@ class WorkerSolverSession extends SolverSession {
       this._attachWorker(this.worker);
       this.terminated = false;
     } catch (error) {
+      if (this.worker) {
+        try {
+          this.worker.terminate?.();
+        } catch (terminateError) {
+          this.terminationError = terminateError;
+        }
+        this.worker = null;
+      }
+      this.terminated = true;
       this.initializationError = error;
     }
   }
@@ -108,19 +117,24 @@ class WorkerSolverSession extends SolverSession {
         }));
       }
     };
+    const onMessageError = (event) => onError({ message: event?.message || 'solver-worker-messageerror' });
     if (typeof worker.addEventListener === 'function') {
       worker.addEventListener('message', onMessage);
       worker.addEventListener('error', onError);
+      worker.addEventListener('messageerror', onMessageError);
       this.removeWorkerListeners = () => {
         worker.removeEventListener?.('message', onMessage);
         worker.removeEventListener?.('error', onError);
+        worker.removeEventListener?.('messageerror', onMessageError);
       };
     } else {
       worker.onmessage = onMessage;
       worker.onerror = onError;
+      worker.onmessageerror = onMessageError;
       this.removeWorkerListeners = () => {
         worker.onmessage = null;
         worker.onerror = null;
+        worker.onmessageerror = null;
       };
     }
   }

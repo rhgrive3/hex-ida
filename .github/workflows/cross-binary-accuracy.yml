@@ -22,6 +22,8 @@ on:
       - 'capstone.wasm'
       - 'package-lock.json'
       - 'scripts/accuracy-plan.mjs'
+      - 'scripts/accuracy-reuse.mjs'
+      - 'tests/accuracy-reuse.test.mjs'
       - 'tests/accuracy*.mjs'
       - 'tests/harness.mjs'
       - 'tests/fixtures/real-binaries.json'
@@ -41,6 +43,8 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
 
 concurrency:
   group: cross-binary-accuracy-${{ github.ref }}
@@ -53,11 +57,34 @@ env:
   ORACLE_PYTHON_VERSION: '3.12.13'
 
 jobs:
+  # Main pushes can inherit the merged PR's identical successful proof.
+  reuse:
+    name: reuse exact-tree PR accuracy
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    outputs:
+      run-id: ${{ steps.proof.outputs.run-id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Find successful exact-tree PR proof
+        id: proof
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/accuracy-reuse.mjs
+
   # One runner computes the 24 exact result keys, restores every cached
   # result (exact keys only), validates them, and plans only the misses.
   # Previously every partition took its own runner just to discover a hit.
   plan:
     name: plan
+    needs: reuse
+    if: ${{ !cancelled() && (needs.reuse.result == 'skipped' || (needs.reuse.result == 'success' && needs.reuse.outputs.run-id == '')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -231,6 +258,8 @@ jobs:
 
   prepare:
     name: prepare-${{ matrix.target.name }}
+    needs: reuse
+    if: ${{ !cancelled() && (needs.reuse.result == 'skipped' || (needs.reuse.result == 'success' && needs.reuse.outputs.run-id == '')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -451,17 +480,20 @@ jobs:
   accuracy:
     name: accuracy
     if: always()
-    needs: [plan, prepare, measure]
+    needs: [plan, prepare, measure, reuse]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        if: needs.reuse.outputs.run-id == ''
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7
+        if: needs.reuse.outputs.run-id == ''
         with:
           node-version: '22'
       - name: Require complete plan, prepare and measurement of every cache miss
+        if: needs.reuse.outputs.run-id == ''
         env:
           PLAN_RESULT: ${{ needs.plan.result }}
           PREPARE_RESULT: ${{ needs.prepare.result }}
@@ -485,26 +517,32 @@ jobs:
             exit 1
           fi
       - name: Workflow contract regression
+        if: needs.reuse.outputs.run-id == ''
         run: node tests/issue-497-cross-binary-workflow.mjs
       - name: Accuracy merge regressions
+        if: needs.reuse.outputs.run-id == ''
         run: |
           node tests/accuracy-merge.mjs --self-test
           node tests/accuracy-pseudoc-shard-merge.mjs --self-test
           node tests/accuracy-pseudoc-shard.test.mjs
           node tests/accuracy-result-validate.mjs --self-test
       - name: Syntax lint
+        if: needs.reuse.outputs.run-id == ''
         run: npm run lint
       - name: Matcher scaling regression
+        if: needs.reuse.outputs.run-id == ''
         run: node tests/issue-500-matcher-budget.mjs
       - name: Core tests for standalone manual validation
-        if: github.event_name == 'workflow_dispatch' && inputs.pr_exact_head != true
+        if: needs.reuse.outputs.run-id == '' && (github.event_name == 'workflow_dispatch' && inputs.pr_exact_head != true)
         run: npm test
       - name: Download cached and measured raw partition results
+        if: needs.reuse.outputs.run-id == ''
         uses: actions/download-artifact@v8
         with:
           pattern: accuracy-*
           merge-multiple: true
       - name: Validate all 24 raw partition results
+        if: needs.reuse.outputs.run-id == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -520,6 +558,7 @@ jobs:
             done
           done
       - name: Recombine canonical pseudoc samples and merge targets
+        if: needs.reuse.outputs.run-id == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -533,11 +572,34 @@ jobs:
               "accuracy-part-${target}-pseudoc.json"
           done
       - name: Accuracy regression gate
+        if: needs.reuse.outputs.run-id == ''
         run: node tests/accuracy-gate.mjs
       - name: Structured baseline report
+        if: needs.reuse.outputs.run-id == ''
         run: node tools/benchmark/accuracy-report.mjs --output=accuracy-baseline-report.json
       - name: Current-main baseline regression gate
+        if: needs.reuse.outputs.run-id == ''
         run: node tools/benchmark/compare.mjs --accuracy=accuracy-baseline-report.json
+      - name: Download already-validated combined results from the exact PR run
+        if: needs.reuse.outputs.run-id != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: accuracy-results
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.reuse.outputs.run-id }}
+      - name: Confirm inherited proof and required result files
+        if: needs.reuse.outputs.run-id != ''
+        shell: bash
+        env:
+          SOURCE_RUN: ${{ needs.reuse.outputs.run-id }}
+          REUSE_RESULT: ${{ needs.reuse.result }}
+        run: |
+          set -euo pipefail
+          [[ "$REUSE_RESULT" == "success" && "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          for file in accuracy-BattleCats.json accuracy-YWP.json accuracy-TsumTsum.json accuracy-baseline-report.json; do
+            test -s "$file"
+          done
+          echo "Reused exact-tree PR accuracy proof from run $SOURCE_RUN" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload combined results
         if: success()
         uses: actions/upload-artifact@v7
@@ -548,4 +610,47 @@ jobs:
             accuracy-YWP.json
             accuracy-TsumTsum.json
             accuracy-baseline-report.json
+          if-no-files-found: error
+
+  wo3-lobo:
+    name: wo3-lobo
+    if: always() && needs.prepare.result == 'success'
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Download prepared real-binary fixtures and oracles
+        uses: actions/download-artifact@v8
+        with:
+          pattern: cross-binary-input-*
+          path: tests
+          merge-multiple: true
+      - name: Build labeled corpus from real binaries (BattleCats, TsumTsum, YWP)
+        run: |
+          for tgt in battlecats TsumTsum YWP; do
+            if [ -f "tests/oracle.${tgt}.ci.json.gz" ] && [ ! -e "tests/oracle.${tgt}.json.gz" ]; then
+              ln -s "oracle.${tgt}.ci.json.gz" "tests/oracle.${tgt}.json.gz"
+            fi
+          done
+          mkdir -p .cache/pinpoint-corpus
+          node tools/pinpoint/build-labeled-corpus.mjs --targets=battlecats,TsumTsum,YWP --out-dir=.cache/pinpoint-corpus
+      - name: Audit candidate-derived evidence edges on real binaries (natural + synthetic)
+        run: |
+          node tools/pinpoint/audit-candidate-edges.mjs --mode=both --targets=battlecats,TsumTsum,YWP --out=.cache/pinpoint-corpus/candidate-edge-audit.json --strict
+      - name: Run production-path LOBO evaluation and write report
+        run: |
+          SHA_SHORT="${GITHUB_SHA::12}"
+          node tools/pinpoint/evaluate-wo3.mjs --input .cache/pinpoint-corpus/pinpoint-corpus.jsonl --evidence-outputs .cache/pinpoint-corpus/candidate-edge-audit.json --require-measured-candidate-rate --out-dir .cache/pinpoint-corpus --sha "$SHA_SHORT"
+      - name: Upload WO-3 LOBO evaluation report
+        uses: actions/upload-artifact@v7
+        with:
+          name: wo3-lobo-report
+          path: |
+            .cache/pinpoint-corpus/report-*.json
+            .cache/pinpoint-corpus/pinpoint-corpus.summary.json
+            .cache/pinpoint-corpus/candidate-edge-audit.json
           if-no-files-found: error

@@ -67,7 +67,7 @@ const char* cmp_op_token(CmpOp op);
 // Logical negation of a CmpOp (returns CMP_NONE if not invertible).
 CmpOp invert_cmp_op(CmpOp op);
 
-// Fold an NZCV flag producer (`flag_inst` = OP_FLAG_SUB / OP_FLAG_ADD / OP_FLAG_TST / OP_FP_CMP)
+// Fold an NZCV flag producer (`flag_inst` = OP_FLAG_SUB / OP_FLAG_ADD / OP_FLAG_TST)
 // paired with an ARM64 condition code `cond` (0x0..0xF) into a structured comparison.
 bool fold_nzcv_comparison(
     const IrInst* insts,

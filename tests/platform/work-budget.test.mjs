@@ -5,6 +5,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { AbortError, UNLIMITED, WorkBudget } from '../../js/platform/work-budget.js';
+import { createSlowReporter } from '../../js/platform/slow-report.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const SOURCE_PATH = path.join(REPO_ROOT, 'js/platform/work-budget.js');
@@ -18,22 +19,24 @@ test('exact boundary: spending up to units succeeds, one more fails', () => {
   assert.equal(b.used, 3);
   assert.equal(b.remaining, 0);
   assert.equal(b.exhausted, true, 'used === units is exhausted');
+  assert.equal(b.spend(0), false, 'spend(0) returns false when already exhausted');
   assert.equal(b.spend(), false, 'used > units returns false');
   assert.equal(b.used, 4, 'a failed spend is still counted');
   assert.equal(b.remaining, 0);
   assert.equal(b.spend(0), false, 'still over the cap');
 });
 
-test('zero units is exhausted from the start, spend(0) is allowed', () => {
+test('zero units is exhausted from the start, spend(0) and spend(1) both return false', () => {
   const b = new WorkBudget({ units: 0 });
   assert.equal(b.exhausted, true);
-  assert.equal(b.spend(0), true);
+  assert.equal(b.spend(0), false);
   assert.equal(b.spend(1), false);
 });
 
 test('default budget is unlimited and units are floored', () => {
   const b = new WorkBudget();
   assert.equal(b.units, Infinity);
+  assert.equal(b.spend(0), true);
   assert.equal(b.spend(1e9), true);
   assert.equal(b.exhausted, false);
   assert.equal(b.remaining, Infinity);
@@ -49,6 +52,7 @@ test('invalid units and costs are rejected (fail closed)', () => {
   assert.throws(() => b.spend(-1), RangeError);
   assert.throws(() => b.spend(Number.NaN), RangeError);
   assert.throws(() => b.spend(Infinity), RangeError);
+  assert.throws(() => b.spend(-Infinity), RangeError);
   assert.equal(b.used, 0, 'rejected costs are not counted');
 });
 
@@ -65,21 +69,26 @@ test('child is capped by its own units and by the parent remaining', () => {
   assert.equal(small.spend(2), true);
   assert.equal(parent.used, 8, 'child spend counts into parent');
   assert.equal(small.exhausted, true);
+  assert.equal(small.spend(0), false, 'exhausted child spend(0) returns false');
   assert.equal(small.spend(), false, 'child over its own cap');
-  assert.equal(parent.used, 9, 'failed child spend still counts into parent');
-  assert.equal(parent.exhausted, false);
+  assert.equal(small.used, 3, 'caller retains the failed attempt for diagnostics');
+  assert.equal(parent.used, 8, 'rejected child cost is not paid by its parent');
+  assert.equal(all.spend(2), true, 'sibling can still use the remaining units');
+  assert.equal(parent.exhausted, true);
 });
 
-test('parent exhaustion propagates to children', () => {
+test('parent exhaustion propagates to children and _parent constructor option works', () => {
   const parent = new WorkBudget({ units: 5 });
   const a = parent.child(5);
-  const b = parent.child(5);
+  const b = new WorkBudget({ units: 5, _parent: parent });
   assert.equal(a.spend(5), true);
   assert.equal(parent.exhausted, true);
   assert.equal(b.used, 0);
   assert.equal(b.exhausted, true, 'sibling sees the exhausted parent');
   assert.equal(b.remaining, 0);
-  assert.equal(b.spend(), false, 'spend fails because the parent is over');
+  assert.equal(b.spend(0), false, 'spend(0) fails when parent is exhausted');
+  assert.equal(b.spend(), false, 'spend fails because the parent is exhausted');
+  assert.equal(parent.used, 5, 'the failed charge does not overrun the ancestor');
   const grandchild = b.child(3);
   assert.equal(grandchild.units, 0);
   assert.equal(grandchild.exhausted, true);
@@ -93,6 +102,26 @@ test('grandchild spend counts through every ancestor', () => {
   assert.deepEqual([leaf.used, mid.used, root.used], [7, 7, 7]);
   assert.equal(root.spend(3), true);
   assert.deepEqual([leaf.used, mid.used, root.used], [7, 7, 10], 'parent spend does not count into children');
+});
+
+test('a spend rejected by an ancestor never charges an intermediate budget', () => {
+  const root = new WorkBudget({ units: 4 });
+  const parent = root.child();
+  const leaf = parent.child();
+  root.spend(3);
+  assert.equal(leaf.spend(2), false);
+  assert.deepEqual([root.used, parent.used, leaf.used], [3, 0, 2]);
+  assert.equal(parent.child().spend(), true);
+  assert.deepEqual([root.used, parent.used], [4, 1]);
+});
+
+test('a fractional child charge uses the same arithmetic as a direct parent charge', () => {
+  const root = new WorkBudget({ units: 1 });
+  const child = root.child();
+  assert.equal(root.spend(0.9), true);
+  assert.equal(child.spend(0.1), true);
+  assert.equal(root.used, 1);
+  assert.equal(child.used, 0.1);
 });
 
 test('abort: spend and throwIfAborted throw AbortError with the reason; child shares the signal', () => {
@@ -169,7 +198,7 @@ test('determinism: same spends give the same JSON', () => {
     return JSON.stringify([root, kid]);
   };
   assert.equal(run(), run());
-  assert.equal(run(), '[{"units":17,"used":13,"exhausted":false},{"units":5,"used":9,"exhausted":true}]');
+  assert.equal(run(), '[{"units":17,"used":9,"exhausted":false},{"units":5,"used":9,"exhausted":true}]');
 });
 
 test('source never reads a clock or schedules timers', () => {
@@ -177,4 +206,18 @@ test('source never reads a clock or schedules timers', () => {
   for (const re of [/\bDate\.now\b/, /\bperformance\.now\b/, /\bnew\s+Date\b/, /\bsetTimeout\b/, /\bsetInterval\b/, /\bimport\s*\(/, /^\s*import\s/m]) {
     assert.equal(re.test(src), false, `work-budget.js must not contain ${re}`);
   }
+});
+
+test('createSlowReporter records slow operations without altering return values', async () => {
+  const seen = [];
+  const reporter = createSlowReporter({ thresholdMs: 0, onSlow: (e) => seen.push(e) });
+  const syncVal = reporter.measure('sync-op', () => 42);
+  assert.equal(syncVal, 42);
+  const asyncVal = await reporter.measureAsync('async-op', async () => 'ok');
+  assert.equal(asyncVal, 'ok');
+  assert.equal(reporter.getReports().length, 2);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].label, 'sync-op');
+  reporter.clear();
+  assert.equal(reporter.getReports().length, 0);
 });

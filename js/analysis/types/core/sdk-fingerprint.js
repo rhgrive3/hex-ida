@@ -39,12 +39,21 @@ function normalizePlatform(raw) {
   }
   const s = String(raw || '').toLowerCase().trim();
   if (!s) return 'unknown';
-  if (s.includes('iphone') || s.includes('ios')) return s.includes('sim') ? 'ios-simulator' : 'ios';
+  if (s.includes('catalyst')) return 'mac-catalyst';
+  if (/(?:^|[^a-z0-9])(?:iphone|ios)(?:[^a-z0-9]|$)|iphoneos|iphonesimulator/.test(s)) {
+    return s.includes('sim') ? 'ios-simulator' : 'ios';
+  }
+  if (s.includes('tvos')) return s.includes('sim') ? 'tvos-simulator' : 'tvos';
+  if (s.includes('watchos')) return s.includes('sim') ? 'watchos-simulator' : 'watchos';
+  if (s.includes('visionos')) return s.includes('sim') ? 'visionos-simulator' : 'visionos';
+  if (s.includes('bridgeos')) return 'bridgeos';
+  if (s.includes('driverkit')) return 'driverkit';
   if (s.includes('macos') || s.includes('macosx') || s.includes('darwin')) return 'macos';
   if (s.includes('android') || s.includes('bionic')) return 'android';
   if (s.includes('linux')) return 'linux';
-  if (s.includes('win')) return 'windows';
-  return s;
+  if (/(?:^|[^a-z0-9])(?:win|win32|win64|windows|mingw|msvc)(?:[^a-z0-9]|$)/.test(s)) return 'windows';
+  if (s === 'freebsd' || s === 'netbsd' || s === 'openbsd' || s === 'wasm') return s;
+  return 'unknown';
 }
 
 function extractDylibBasename(pathStr) {
@@ -54,7 +63,7 @@ function extractDylibBasename(pathStr) {
   return parts[parts.length - 1] || s;
 }
 
-function detectHintsFromCorpus(dylibs, symbols, strings, notes) {
+function detectHintsFromCorpus(dylibs, symbols, strings, notes, libc = '') {
   const hints = new Set();
   const joinedLibs = dylibs.join('\n').toLowerCase();
   const joinedSyms = symbols.join('\n');
@@ -77,14 +86,26 @@ function detectHintsFromCorpus(dylibs, symbols, strings, notes) {
   if (joinedLibs.includes('webkit') || joinedSyms.includes('WKWebView')) hints.add('webkit');
   if (joinedLibs.includes('localauthentication') || joinedSyms.includes('LAContext')) hints.add('localauthentication');
 
-  // C/C++ Runtimes
-  if (joinedLibs.includes('libc.so') || joinedLibs.includes('glibc') || joinedNotes.includes('gnu')) {
-    if (!joinedLibs.includes('musl') && !joinedNotes.includes('android')) hints.add('glibc');
-  }
-  if (joinedLibs.includes('ld-musl') || joinedLibs.includes('musl')) hints.add('musl');
-  if (joinedLibs.includes('liblog.so') || joinedLibs.includes('libandroid.so') || joinedNotes.includes('android')) {
+  // C/C++ Runtimes (HEX-759: do not add 'glibc' to musl or Bionic binaries)
+  const isMusl = libc === 'musl' || joinedLibs.includes('ld-musl') || joinedLibs.includes('musl') || joinedNotes.includes('musl');
+  const isBionic = libc === 'bionic' || joinedLibs.includes('liblog.so') || joinedLibs.includes('libandroid.so')
+    || joinedNotes.includes('android') || joinedNotes.includes('/system/bin/linker');
+  if (isMusl) hints.add('musl');
+  if (isBionic) {
     hints.add('android-ndk');
     hints.add('bionic');
+  }
+  if (!isMusl && !isBionic) {
+    if (
+      libc === 'glibc'
+      || joinedLibs.includes('libc.so.6')
+      || joinedLibs.includes('glibc')
+      || joinedNotes.includes('glibc')
+      || joinedNotes.includes('ld-linux')
+      || (joinedNotes.includes('gnu') && joinedLibs.includes('libc.so'))
+    ) {
+      hints.add('glibc');
+    }
   }
   if (joinedLibs.includes('libc++.1.dylib') || joinedLibs.includes('libc++_shared.so') || joinedSyms.includes('_ZNSt3__1')) {
     hints.add('libcxx');
@@ -145,11 +166,18 @@ function detectHintsFromCorpus(dylibs, symbols, strings, notes) {
  * Fingerprints a binary image's metadata (Mach-O, ELF, or PE) into a deterministic
  * BinarySdkFingerprint object for sdk-matcher.js.
  */
-export function fingerprintBinarySdk(input = {}) {
+function hasSignal(v) {
+  if (Array.isArray(v)) return v.length > 0;
+  return Boolean(v);
+}
+
+/** @param {any} [rawInput] */
+export function fingerprintBinarySdk(rawInput = {}) {
+  const input = (rawInput && typeof rawInput === 'object') ? rawInput : {};
   const format = String(input.format || '').toLowerCase() ||
-    (input.loadCommands || input.buildVersion || input.dylibs || input.libraries || input.metadata?.loadCommands ? 'macho'
-      : input.dtNeeded || input.ptInterp || input.elfNotes ? 'elf'
-        : input.dlls ? 'pe' : 'unknown');
+    (hasSignal(input.loadCommands) || hasSignal(input.buildVersion) || hasSignal(input.dylibs) || hasSignal(input.libraries) || hasSignal(input.metadata?.loadCommands) ? 'macho'
+      : hasSignal(input.dtNeeded) || hasSignal(input.ptInterp) || hasSignal(input.elfNotes) ? 'elf'
+        : hasSignal(input.dlls) ? 'pe' : 'unknown');
 
   const arch = String(input.arch || 'arm64').toLowerCase();
   const dylibs = [];
@@ -171,7 +199,7 @@ export function fingerprintBinarySdk(input = {}) {
       if (typeof d === 'string') {
         dylibs.push(d);
       } else if (d && typeof d === 'object') {
-        const libName = d.name || d.path || '';
+        const libName = typeof d.name === 'string' ? d.name : (typeof d.path === 'string' ? d.path : '');
         if (!libName) continue;
         dylibs.push(libName);
         if (d.currentVersion || d.compatibilityVersion) {
@@ -185,6 +213,7 @@ export function fingerprintBinarySdk(input = {}) {
   }
   if (input.dylibVersions && typeof input.dylibVersions === 'object') {
     for (const [k, v] of Object.entries(input.dylibVersions)) {
+      if (!v || typeof v !== 'object') continue;
       dylibVersions[k] = {
         currentVersion: decodePackedMachoVersion(v.currentVersion),
         compatibilityVersion: decodePackedMachoVersion(v.compatibilityVersion),
@@ -212,7 +241,7 @@ export function fingerprintBinarySdk(input = {}) {
       if (!minOsVersion && lc.version) minOsVersion = decodePackedMachoVersion(lc.version);
       if (!sdkVersion && lc.sdk) sdkVersion = decodePackedMachoVersion(lc.sdk);
     } else if (cmd === 'LC_LOAD_DYLIB' || cmd === 'LC_LOAD_WEAK_DYLIB' || cmd === 'LC_REEXPORT_DYLIB') {
-      if (lc.name) {
+      if (typeof lc.name === 'string' && lc.name) {
         dylibs.push(lc.name);
         if (lc.currentVersion || lc.compatibilityVersion) {
           dylibVersions[lc.name] = {
@@ -272,18 +301,22 @@ export function fingerprintBinarySdk(input = {}) {
       } else if (n && typeof n === 'object') {
         const name = String(n.name || '').toLowerCase();
         notes.push(`${name}:${n.desc || n.apiLevel || ''}`);
-        if (name === 'android' || n.apiLevel) {
+        const noteApi = n.apiLevel != null ? Number(n.apiLevel) : NaN;
+        if (name === 'android' || (Number.isInteger(noteApi) && noteApi > 0)) {
           platform = 'android';
           libc = 'bionic';
-          if (n.apiLevel) androidApiLevel = Number(n.apiLevel);
+          if (Number.isInteger(noteApi) && noteApi > 0) androidApiLevel = noteApi;
         }
       }
     }
   }
-  if (input.androidApiLevel) {
-    platform = 'android';
-    libc = 'bionic';
-    androidApiLevel = Number(input.androidApiLevel);
+  if (input.androidApiLevel != null) {
+    const inputApi = Number(input.androidApiLevel);
+    if (Number.isInteger(inputApi) && inputApi > 0) {
+      platform = 'android';
+      libc = 'bionic';
+      androidApiLevel = inputApi;
+    }
   }
 
   // --- PE extraction ---
@@ -297,9 +330,9 @@ export function fingerprintBinarySdk(input = {}) {
   const dylibBasenames = Array.from(new Set(uniqueDylibs.map(extractDylibBasename))).sort();
 
   if (platform === 'unknown') {
-    if (uniqueDylibs.some((d) => d.includes('UIKit') || d.includes('/System/Library/Frameworks/UIKit'))) {
+    if (uniqueDylibs.some((d) => d.includes('UIKit') || d.includes('/System/Library/Frameworks/UIKit') || d.includes('MobileCoreServices') || d.includes('CoreTelephony'))) {
       platform = 'ios';
-    } else if (uniqueDylibs.some((d) => d.includes('AppKit') || d.includes('/usr/lib/libSystem'))) {
+    } else if (uniqueDylibs.some((d) => d.includes('AppKit') || d.includes('/System/Library/Frameworks/Cocoa'))) {
       platform = 'macos';
     } else if (uniqueDylibs.some((d) => d.includes('libandroid.so') || d.includes('liblog.so'))) {
       platform = 'android';
@@ -323,7 +356,7 @@ export function fingerprintBinarySdk(input = {}) {
 
   const symbols = Array.isArray(input.symbols) ? input.symbols.map(String) : [];
   const strings = Array.isArray(input.strings) ? input.strings.map(String) : [];
-  const hints = detectHintsFromCorpus(uniqueDylibs, symbols, strings, notes);
+  const hints = detectHintsFromCorpus(uniqueDylibs, symbols, strings, notes, libc);
 
   const canonical = JSON.stringify({
     format,
@@ -356,8 +389,10 @@ export function fingerprintBinarySdk(input = {}) {
 }
 
 export function compareVersionStr(a, b) {
-  const pa = String(a || '0').split('.').map((n) => parseInt(n, 10) || 0);
-  const pb = String(b || '0').split('.').map((n) => parseInt(n, 10) || 0);
+  const cleanA = String(a || '0').trim().replace(/^[^0-9]+/, '');
+  const cleanB = String(b || '0').trim().replace(/^[^0-9]+/, '');
+  const pa = cleanA.split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = cleanB.split('.').map((n) => parseInt(n, 10) || 0);
   const len = Math.max(pa.length, pb.length);
   for (let i = 0; i < len; i++) {
     const va = pa[i] || 0;

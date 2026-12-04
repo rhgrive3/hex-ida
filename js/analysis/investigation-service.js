@@ -1030,6 +1030,31 @@ export class InvestigationService {
     report.completeness = context.completeness;
     return Object.freeze({ snapshotId:context.snapshotId, snapshot:context.snapshot, completeness:context.completeness, report, context });
   }
+
+  /**
+   * WO-4 Stage B (L7): Exports serializable investigation checkpoint state.
+   */
+  exportCheckpoint() {
+    return {
+      schemaVersion: 1,
+      structuralCheckpoint: this._structuralCheckpoint ? structuredClone(this._structuralCheckpoint) : null,
+      lastCost: this._lastInvestigationCost ?? null,
+    };
+  }
+
+  /**
+   * WO-4 Stage B (L7): Restores serializable investigation checkpoint state.
+   */
+  importCheckpoint(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return false;
+    this._structuralCheckpoint = snapshot.structuralCheckpoint
+      ? structuredClone(snapshot.structuralCheckpoint)
+      : null;
+    if (snapshot.lastCost != null) {
+      this._lastInvestigationCost = snapshot.lastCost;
+    }
+    return true;
+  }
 }
 
 export function investigationServiceFor(app) {

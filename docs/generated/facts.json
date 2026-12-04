@@ -8,30 +8,31 @@
     "imports": 0
   },
   "testRegistry": {
-    "totalRegistered": 4904,
+    "totalRegistered": 4943,
     "unregisteredBaseline": 0,
-    "knownFailing": 270,
+    "knownFailing": 267,
     "byOwner": {
-      "COMMON": 3698,
-      "WO-1": 222,
+      "COMMON": 3711,
+      "WO-1": 232,
       "WO-2": 201,
-      "WO-3": 58,
-      "WO-4": 199,
-      "WO-5": 526
+      "WO-3": 61,
+      "WO-4": 203,
+      "WO-5": 533,
+      "x86-64-isa-oracle": 2
     }
   },
   "assertStrength": {
-    "trackedFiles": 5086,
-    "totalAssertions": 117439,
-    "totalWeakenings": 4
+    "trackedFiles": 5092,
+    "totalAssertions": 117585,
+    "totalWeakenings": 24
   },
   "silentCatches": {
-    "total": 693,
+    "total": 689,
     "byOwner": {
       "WO1": 125,
       "WO2": 296,
       "WO3": 0,
-      "WO4": 94,
+      "WO4": 90,
       "WO5": 178
     }
   },
