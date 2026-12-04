@@ -58,6 +58,9 @@
   .product-ui-ready .class-tree-search-input {
     font-size: max(16px, var(--ui-font-md));
   }
+  .product-ui-ready .sheet textarea {
+    max-height: min(220px, 34dvh);
+  }
 }
 
 @media (max-width: 599px) {

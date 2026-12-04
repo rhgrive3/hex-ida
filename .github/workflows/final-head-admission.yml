@@ -20,7 +20,9 @@ on:
   workflow_run:
     workflows:
       - PR fast gate
-      - C++ Native Tests
+      # `+` is a filter-pattern operator; unescaped "C++" fails trigger parsing
+      # (startup_failure on every workflow_run via deleted BuildFailed workflow).
+      - C\+\+ Native Tests
       - Test registry
       - Sandbox security
       - Invariant Gates
