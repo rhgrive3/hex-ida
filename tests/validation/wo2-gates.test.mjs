@@ -20,7 +20,15 @@ import {
   validateGeneratedOutputPr,
 } from '../../tools/validation/generated-output-policy.mjs';
 import { runGenFacts } from '../../tools/docs/gen-facts.mjs';
-import { evaluateRedMainFreeze } from '../../tools/validation/red-main-freeze.mjs';
+import {
+  REQUIRED_MAIN_CHECKS,
+  REQUIRED_MAIN_WORKFLOWS,
+  evaluateRedMainFreeze,
+  evaluateRedMainFreezeHistory,
+  fetchMainCheckHistory,
+  fetchMainCheckRuns,
+  resolveMainCheckHistory,
+} from '../../tools/validation/red-main-freeze.mjs';
 import { checkOwnerBaselines, ownerForJsPath } from '../../tools/validation/silent-catch-owners.mjs';
 import { classifyResult, isKnownFailingExpired, runRegistry, selectEntries } from '../../tools/validation/run-registry.mjs';
 import fs from 'node:fs';
@@ -261,16 +269,218 @@ test('G-GENERATED: --check-pr fails closed on missing base ref or git diff failu
   assert.match(cliDispatchSkip.stdout, /\[G-GENERATED\] SKIP:/);
 });
 
+const MAIN_SHA = 'a'.repeat(40);
+const STALE_MAIN_SHA = 'b'.repeat(40);
+const mainCheck = (name, id, extras = {}) => ({
+  name, id, head_sha: MAIN_SHA, status: 'completed', conclusion: 'success',
+  app: { id: 15368, slug: 'github-actions' }, ...extras,
+});
+const evaluateFreeze = (request) => evaluateRedMainFreeze({ mainSha: MAIN_SHA, ...request });
+
 test('G-RED-FREEZE: blocks non-fix-main PR when main required checks are red', () => {
-  const redRuns = [{ id: 1, name: 'invariant-gates', conclusion: 'failure', html_url: 'https://example.invalid/1' }];
-  const blocked = evaluateRedMainFreeze({ checkRuns: redRuns, prLabels: [] });
+  const redRuns = [mainCheck('invariant-gates', 1, { conclusion: 'failure' })];
+  const blocked = evaluateFreeze({ checkRuns: redRuns, prLabels: [] });
   assert.equal(blocked.ok, false);
+  assert.equal(blocked.failing[0].conclusion, 'failure');
 
-  const allowed = evaluateRedMainFreeze({ checkRuns: redRuns, prLabels: ['fix-main'] });
+  const allowed = evaluateFreeze({ checkRuns: redRuns, prLabels: ['fix-main'] });
   assert.equal(allowed.ok, true);
+  assert.equal(allowed.frozen, true);
 
-  const green = evaluateRedMainFreeze({ checkRuns: [{ id: 2, name: 'invariant-gates', conclusion: 'success' }], prLabels: [] });
+  const green = evaluateFreeze({
+    checkRuns: REQUIRED_MAIN_CHECKS.map((name, i) => mainCheck(name, i + 1)),
+    prLabels: [],
+  });
   assert.equal(green.ok, true);
+  assert.equal(green.frozen, false);
+});
+
+test('G-RED-FREEZE: requires a successful completed newest run at the exact main SHA', () => {
+  const requiredChecks = ['browser-matrix'];
+  const older = mainCheck('browser-matrix', 10);
+  const stale = mainCheck('browser-matrix', 99, { head_sha: STALE_MAIN_SHA });
+  const read = (checkRuns, prLabels = []) => evaluateFreeze({ requiredChecks, checkRuns, prLabels });
+  assert.equal(read([stale]).failing[0].conclusion, 'missing');
+  assert.equal(read([stale, older]).ok, true);
+  assert.equal(read([]).failing[0].conclusion, 'missing');
+  for (const evidence of [
+    { status: 'queued', conclusion: null },
+    { status: 'in_progress', conclusion: null },
+    { status: 'completed', conclusion: 'skipped' },
+    { status: 'completed', conclusion: 'neutral' },
+    { status: 'completed', conclusion: 'stale' },
+    { status: 'completed', conclusion: null },
+  ]) {
+    const newer = mainCheck('browser-matrix', 11, evidence);
+    assert.equal(read([newer, older, stale]).ok, false);
+    assert.equal(read([older, stale, newer]).ok, false);
+    assert.equal(read([older, newer, mainCheck('browser-matrix', 12)]).ok, true);
+  }
+  const conflicting = mainCheck('browser-matrix', 10, { conclusion: 'failure' });
+  assert.equal(read([older, conflicting]).failing[0].conclusion, 'ambiguous');
+  assert.equal(read([conflicting, older]).ok, false);
+  assert.equal(read([older, mainCheck('browser-matrix', 0)]).ok, false);
+  assert.equal(read([], ['enhancement,fix-main']).ok, false);
+  assert.equal(evaluateRedMainFreeze({ checkRuns: [older], prLabels: ['fix-main'] }).ok, false);
+});
+
+test('G-RED-FREEZE: identifies GitHub Actions by app ID before choosing the latest check', () => {
+  const name = 'embed-browser';
+  const failed = mainCheck(name, 10, { conclusion: 'failure' });
+  const passed = mainCheck(name, 11);
+  const read = (checkRuns) => evaluateFreeze({ requiredChecks: [name], checkRuns });
+  for (const app of [
+    { id: 347564, slug: 'external-ci' },
+    { id: 347564, slug: 'github-actions' },
+    { slug: 'github-actions' },
+    { id: '15368', slug: 'github-actions' },
+    null,
+  ]) {
+    const unrelatedSuccess = mainCheck(name, 99, { app });
+    const unrelatedFailure = { ...unrelatedSuccess, conclusion: 'failure' };
+    assert.equal(read([failed, unrelatedSuccess]).failing[0].conclusion, 'failure');
+    assert.equal(read([unrelatedSuccess, failed]).ok, false);
+    assert.equal(read([unrelatedSuccess]).failing[0].conclusion, 'missing');
+    assert.equal(read([passed, unrelatedFailure]).ok, true);
+  }
+  const retrying = mainCheck(name, 12, { status: 'in_progress', conclusion: null });
+  assert.equal(read([passed, retrying]).failing[0].conclusion, 'in_progress');
+});
+
+test('G-RED-FREEZE: validates every pinned check-run page and rechecks the moving main ref', () => {
+  const branch = 'repos/rhgrive3/hex-ida/commits/main';
+  const endpoint = `repos/rhgrive3/hex-ida/commits/${MAIN_SHA}/check-runs?per_page=100&filter=all`;
+  const late = mainCheck('browser-matrix', 101, { conclusion: 'failure' });
+  const firstPage = {
+    total_count: 101,
+    check_runs: Array.from({ length: 100 }, (_, i) => mainCheck(i === 0 ? 'browser-matrix' : 'other', i + 1)),
+  };
+  const page2 = { total_count: 101, check_runs: [late] };
+  function mock(pages, after = MAIN_SHA) {
+    let refReads = 0;
+    return (route, options) => {
+      if (route === branch) return { sha: ++refReads === 1 ? MAIN_SHA : after };
+      assert.equal(route, endpoint);
+      assert.deepEqual(options, { paginate: true });
+      return pages;
+    };
+  }
+  const evidence = fetchMainCheckRuns('rhgrive3/hex-ida', 'main', mock([firstPage, page2]));
+  assert.equal(evidence.checkRuns.length, 101);
+  assert.equal(evaluateRedMainFreeze({ ...evidence, requiredChecks: ['browser-matrix'] }).ok, false);
+  assert.throws(() => fetchMainCheckRuns('rhgrive3/hex-ida', 'main', mock([firstPage])), /incomplete/);
+  assert.throws(() => fetchMainCheckRuns('rhgrive3/hex-ida', 'main', mock([firstPage, page2], STALE_MAIN_SHA)), /main moved/);
+  assert.throws(() => fetchMainCheckRuns('rhgrive3/hex-ida', 'main', mock([firstPage, { ...page2, total_count: 100 }])), /changing/);
+});
+
+
+test('G-RED-FREEZE: tracks actual C++ native check names and treats cancelled/startup_failure as red (#9918/#9928)', () => {
+  assert.ok(REQUIRED_MAIN_CHECKS.includes('Run C++20 native unit tests'));
+  assert.ok(REQUIRED_MAIN_CHECKS.includes('Run C++20 native unit tests (ASan + UBSan)'));
+
+  const cancelled = evaluateFreeze({
+    checkRuns: [mainCheck('Run C++20 native unit tests', 10, { conclusion: 'cancelled' })],
+    requiredChecks: ['Run C++20 native unit tests'],
+    prLabels: [],
+  });
+  assert.equal(cancelled.ok, false);
+
+  const startupFail = evaluateFreeze({
+    checkRuns: [mainCheck('Run C++20 native unit tests (ASan + UBSan)', 11, { conclusion: 'startup_failure' })],
+    requiredChecks: ['Run C++20 native unit tests (ASan + UBSan)'],
+    prLabels: [],
+  });
+  assert.equal(startupFail.ok, false);
+});
+
+// --- History mode (CLI default): no deadlock after merges or on path filters ---
+const H_RUN = (id, extras = {}) => ({ id, status: 'completed', conclusion: 'success', head_sha: String(id).padStart(40, '0'), head_branch: 'main', event: 'push', html_url: `https://example.invalid/runs/${id}`, ...extras });
+const H_JOB = (name, conclusion = 'success', extras = {}) => ({ name, status: 'completed', conclusion, html_url: 'https://example.invalid/job', ...extras });
+const resolveOne = (runs, jobs, name = 'browser-matrix') => resolveMainCheckHistory({
+  workflow: 'ui-regression.yml', checks: [name], runs, jobsByRunId: new Map(Object.entries(jobs).map(([id, list]) => [Number(id), list])),
+})[0];
+const greenHistory = () => Object.entries(REQUIRED_MAIN_WORKFLOWS).flatMap(([workflow, checks]) => checks.map((name) => ({ name, workflow, conclusion: 'success', headSha: 'a'.repeat(40), url: '' })));
+
+test('G-RED-FREEZE history: in-flight main runs do not freeze PRs; the newest completed verdict decides', () => {
+  // Newest run (just merged) still running, previous completed green -> green.
+  assert.equal(resolveOne([H_RUN(3, { status: 'in_progress', conclusion: null }), H_RUN(2)], { 2: [H_JOB('browser-matrix')] }).conclusion, 'success');
+  // ...previous completed red -> still red until the fix lands and completes.
+  assert.equal(resolveOne([H_RUN(3, { status: 'queued', conclusion: null }), H_RUN(2, { conclusion: 'failure' })], { 2: [H_JOB('browser-matrix', 'failure')] }).conclusion, 'failure');
+  // A completed newer green run supersedes an older red one, whatever the input order.
+  assert.equal(resolveOne([H_RUN(1, { conclusion: 'failure' }), H_RUN(2)], { 1: [H_JOB('browser-matrix', 'failure')], 2: [H_JOB('browser-matrix')] }).conclusion, 'success');
+  assert.equal(resolveOne([H_RUN(2, { conclusion: 'failure' }), H_RUN(1)], { 1: [H_JOB('browser-matrix')], 2: [H_JOB('browser-matrix', 'failure')] }).conclusion, 'failure');
+});
+
+test('G-RED-FREEZE history: superseded cancellations and skipped jobs carry no verdict; unsuperseded cancel/startup_failure are red', () => {
+  assert.equal(resolveOne([H_RUN(3), H_RUN(2, { conclusion: 'cancelled' })], { 3: [H_JOB('browser-matrix')], 2: [H_JOB('browser-matrix', 'failure')] }).conclusion, 'success');
+  // Run cancelled by concurrency while a newer run is in flight: aggregator `failure` is not a verdict.
+  assert.equal(resolveOne([H_RUN(3, { status: 'in_progress', conclusion: null }), H_RUN(2, { conclusion: 'cancelled' }), H_RUN(1)], { 2: [H_JOB('browser-matrix', 'failure')], 1: [H_JOB('browser-matrix')] }).conclusion, 'success');
+  assert.equal(resolveOne([H_RUN(2), H_RUN(1, { conclusion: 'failure' })], { 2: [H_JOB('browser-matrix', 'skipped')], 1: [H_JOB('browser-matrix', 'failure')] }).conclusion, 'failure');
+  assert.equal(resolveOne([H_RUN(2, { conclusion: 'cancelled' })], { 2: [H_JOB('browser-matrix', 'cancelled')] }).conclusion, 'cancelled');
+  assert.equal(resolveOne([H_RUN(2, { conclusion: 'startup_failure' })], { 2: [] }).conclusion, 'startup_failure');
+  assert.equal(resolveOne([H_RUN(2, { conclusion: 'timed_out' })], { 2: [H_JOB('browser-matrix', 'timed_out')] }).conclusion, 'timed_out');
+  // Mixed matrix conclusions: the worst one wins.
+  assert.equal(resolveOne([H_RUN(2)], { 2: [H_JOB('browser-matrix'), H_JOB('browser-matrix', 'failure')] }).conclusion, 'failure');
+});
+
+test('G-RED-FREEZE history: missing, unread, ambiguous, or invalid evidence blocks (fail closed); fix-main still releases', () => {
+  assert.equal(resolveOne([], {}).conclusion, 'unknown');
+  assert.equal(resolveOne([H_RUN(2)], {}).conclusion, 'unknown');
+  assert.equal(evaluateRedMainFreezeHistory({ evidence: greenHistory(), prLabels: [] }).ok, true);
+  for (const mutate of [
+    (rows) => rows.slice(1),
+    (rows) => [...rows, rows[0]],
+    (rows) => rows.map((row, i) => (i === 2 ? { ...row, conclusion: 'unknown' } : row)),
+    (rows) => rows.map((row, i) => (i === 0 ? { ...row, workflow: 'other.yml' } : row)),
+  ]) {
+    const verdict = evaluateRedMainFreezeHistory({ evidence: mutate(greenHistory()), prLabels: [] });
+    assert.equal(verdict.ok, false);
+    assert.equal(evaluateRedMainFreezeHistory({ evidence: mutate(greenHistory()), prLabels: ['fix-main'] }).ok, true);
+  }
+  assert.equal(evaluateRedMainFreezeHistory({ evidence: 'nope', prLabels: ['fix-main'] }).ok, false);
+  const names = Object.values(REQUIRED_MAIN_WORKFLOWS).flat().sort();
+  assert.deepEqual(names, [...REQUIRED_MAIN_CHECKS].sort(), 'history and exact-sha modes must cover the same checks');
+});
+
+test('G-RED-FREEZE history: fetch reads job evidence completely and fails closed on API errors', () => {
+  const runsFor = { 'ui-regression.yml': [H_RUN(5, { status: 'in_progress', conclusion: null }), H_RUN(4)] };
+  const api = (route, options) => {
+    const wf = route.match(/workflows\/([^/]+)\/runs/);
+    if (wf) return { workflow_runs: runsFor[decodeURIComponent(wf[1])] ?? [H_RUN(9)] };
+    const run = Number(route.match(/runs\/(\d+)\/jobs/)[1]);
+    assert.deepEqual(options, { paginate: true });
+    const all = Object.values(REQUIRED_MAIN_WORKFLOWS).flat().map((name) => H_JOB(name));
+    return [{ total_count: all.length, jobs: all }].map((page) => ({ ...page, run }));
+  };
+  const evidence = fetchMainCheckHistory('rhgrive3/hex-ida', { api });
+  assert.equal(evaluateRedMainFreezeHistory({ evidence, prLabels: [] }).ok, true);
+  assert.equal(evidence.find((row) => row.name === 'browser-matrix').runId, 4);
+  assert.throws(() => fetchMainCheckHistory('rhgrive3/hex-ida', { api: () => ({}) }), /invalid workflow run history/);
+  assert.throws(() => fetchMainCheckHistory('rhgrive3/hex-ida', { api: (route) => (route.includes('/jobs') ? [{ total_count: 99, jobs: [H_JOB('x')] }] : { workflow_runs: [H_RUN(1)] }) }), /incomplete job evidence/);
+  assert.throws(() => fetchMainCheckHistory('rhgrive3/hex-ida', { api: () => { throw new Error('boom'); } }), /boom/);
+});
+
+test('G-RED-FREEZE CLI: history mode is the pr-fast default, exact-sha JSON mode stays fail-closed', () => {
+  const fast = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  assert.match(fast, /- name: G-RED-FREEZE main health\n        if: \$\{\{ !cancelled\(\) && github\.event_name == 'pull_request' \}\}[\s\S]*?run: node tools\/validation\/red-main-freeze\.mjs --mode history/);
+  assert.match(fast, /types: \[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\bedited\b/);
+  // Metadata events must not cancel code runs and must not re-run registry shards.
+  assert.match(fast, /group: pr-fast-gate-[^\n]*'metadata' \|\| 'code'/);
+  assert.match(fast, /registry-pr-fast:\n    name: [^\n]*\n[^\n]*\n    if: \$\{\{ !contains\(fromJSON\('\["labeled","unlabeled","edited"\]'\), github\.event\.action\) \}\}/);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'red-freeze-cli-'));
+  try {
+    const historyFile = path.join(tmp, 'history.json');
+    fs.writeFileSync(historyFile, JSON.stringify(greenHistory()));
+    const ok = spawnSync(process.execPath, ['tools/validation/red-main-freeze.mjs', '--history-json', historyFile, '--labels', ''], { encoding: 'utf8' });
+    assert.equal(ok.status, 0, ok.stderr);
+    fs.writeFileSync(historyFile, JSON.stringify(greenHistory().map((row, i) => (i === 0 ? { ...row, conclusion: 'failure' } : row))));
+    const red = spawnSync(process.execPath, ['tools/validation/red-main-freeze.mjs', '--history-json', historyFile, '--labels', 'enhancement'], { encoding: 'utf8' });
+    assert.notEqual(red.status, 0);
+    const bad = spawnSync(process.execPath, ['tools/validation/red-main-freeze.mjs', '--mode', 'bogus'], { encoding: 'utf8' });
+    assert.notEqual(bad.status, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('G-SILENT: maps JS owners per Roadmap §5 and passes current per-owner baselines', () => {

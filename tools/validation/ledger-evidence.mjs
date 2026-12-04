@@ -5,8 +5,12 @@
  * Verifies:
  *  1. docs/ledger/phases.json schema & every `done` phase has real evidence rows.
  *  2. Online mode (default unless --offline): verifies each run_id via
- *     `gh api repos/{owner}/{repo}/actions/runs/{run_id}` (head_sha, conclusion, workflow path)
- *     using a local cache (.cache/ledger-evidence-cache.json) to respect GitHub API rate limits.
+ *     `gh api repos/{owner}/{repo}/actions/runs/{run_id}` (head_sha, conclusion, workflow path).
+ *     Nothing is cached across invocations: a run's conclusion changes when it is
+ *     re-run, and a cache restored from another ref (actions/cache restore-keys)
+ *     crossed the trust boundary — a workflow_dispatch of an arbitrary SHA on main
+ *     could seed "verified" results that every PR then reused. Lookups are only
+ *     de-duplicated within one invocation.
  *  3. Phase status consistency: a `done` phase must not have a non-`done` prerequisite.
  *  4. docs/ARCH_CONSOLIDATION_LEDGER.md contains no unverified fabricated claims
  *     (e.g. "13 pass, 2 skipped").
@@ -20,26 +24,7 @@ import { checkPhaseStatusConsistency } from './phase-order.mjs';
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const PHASES_REL = 'docs/ledger/phases.json';
 const LEDGER_REL = 'docs/ARCH_CONSOLIDATION_LEDGER.md';
-const CACHE_REL = '.cache/ledger-evidence-cache.json';
 const SHA40_RE = /^[0-9a-f]{40}$/;
-
-function loadCache(cachePath) {
-  try {
-    if (fs.existsSync(cachePath)) return JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-  } catch {
-    return {};
-  }
-  return {};
-}
-
-function saveCache(cachePath, cache) {
-  try {
-    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-    fs.writeFileSync(cachePath, `${JSON.stringify(cache, null, 2)}\n`);
-  } catch {
-    // Cache persistence is best-effort.
-  }
-}
 
 export function defaultRunFetcher(repo, runId) {
   const res = spawnSync('gh', ['api', `repos/${repo}/actions/runs/${runId}`], {
@@ -71,9 +56,8 @@ export function checkLedgerEvidence({
   // A phase may be `done` only when every phase it requires is `done`.
   errors.push(...checkPhaseStatusConsistency(data));
 
-  const cachePath = path.join(repoRoot, CACHE_REL);
-  const cache = offline ? {} : loadCache(cachePath);
-  let cacheDirty = false;
+  // In-memory only: the same run cited by several phases is fetched once.
+  const seen = new Map();
   let checkedEvidence = 0;
 
   for (const phase of data.phases || []) {
@@ -105,7 +89,7 @@ export function checkLedgerEvidence({
 
       if (!offline) {
         const key = `${repo}:${row.run_id}`;
-        let apiRun = cache[key];
+        let apiRun = seen.get(key);
         if (!apiRun) {
           try {
             const raw = fetcher(repo, row.run_id);
@@ -115,14 +99,14 @@ export function checkLedgerEvidence({
               status: raw.status,
               path: raw.path,
             };
-            if (apiRun.status === 'completed') {
-              cache[key] = apiRun;
-              cacheDirty = true;
-            }
+            seen.set(key, apiRun);
           } catch (err) {
             errors.push(`Phase ${phase.id}: could not verify run ${row.run_id}: ${err.message}`);
             continue;
           }
+        }
+        if (apiRun.status !== 'completed') {
+          errors.push(`Phase ${phase.id}: run ${row.run_id} is not completed (status=${apiRun.status})`);
         }
         if (apiRun.head_sha !== row.sha) {
           errors.push(`Phase ${phase.id}: run ${row.run_id} head_sha mismatch (ledger=${row.sha}, github=${apiRun.head_sha})`);
@@ -138,7 +122,6 @@ export function checkLedgerEvidence({
     }
   }
 
-  if (cacheDirty) saveCache(cachePath, cache);
   return { ok: errors.length === 0, checkedEvidence, errors };
 }
 
