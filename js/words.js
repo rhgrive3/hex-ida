@@ -1034,13 +1034,11 @@ acquire, release,
            w === 0xd503233f || w === 0xd503237f;        // paciasp / pacibsp
   }
 
-  /** 関数の終わりになりうる語（ret / 無条件 b / br / eret / brk）。 */
+  /** 関数の終わりになりうる語（ret / 無条件 b / br / brk）。 */
   function looksLikeEnd(w) {
     return isRet(w) ||
            isBranchImm(w) ||
            isBr(w) ||
-           w === 0xd69f03e0 ||
-           masked(w, 0xfffffbff) === 0xd69f0bff ||
            masked(w, 0xffe0001f) === 0xd4200000;
   }
 
