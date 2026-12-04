@@ -287,7 +287,6 @@ export function parseELF(input, options = {}) {
       relocations: !hasRelocations,
       relrRelocations: true,
       sectionDynamicPresent: hasDynamic,
-      metadataLimits: options.metadataLimits,
       relocationLimits: options.relocationLimits,
       dynamicSymbolLimits: options.dynamicSymbolLimits,
     }),
