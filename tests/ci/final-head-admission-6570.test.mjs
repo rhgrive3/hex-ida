@@ -70,16 +70,38 @@ const workflowSource = fs.readFileSync(
   new URL('../../.github/workflows/final-head-admission.yml', import.meta.url),
   'utf8',
 );
+const controllerSource = fs.readFileSync(
+  new URL('../../tools/validation/final-head-admission.mjs', import.meta.url),
+  'utf8',
+);
+// The privileged workflow delegates to the default-branch controller module.
+assert.match(workflowSource, /evaluator\.runFinalHeadAdmissionController\(/);
+// Every check-run page is read explicitly and proven complete. The old
+// `github.paginate(checks.listForRef, ..., (r) => r.data.check_runs ?? [])`
+// form silently returned [] (paginate normalises the namespaced response
+// before the map function) and must not come back.
 assert.match(
-  workflowSource,
-  /github\.paginate\(\s*github\.rest\.checks\.listForRef[\s\S]*filter: 'latest'/,
-  'the privileged controller must paginate every check-run page',
+  controllerSource,
+  /github\.rest\.checks\.listForRef\(\{[\s\S]*page, filter: 'all'[\s\S]*final-head-admission-check-runs-incomplete/,
+  'the privileged controller must read every check-run page and prove completeness',
 );
 assert.doesNotMatch(
-  workflowSource,
+  `${workflowSource}\n${controllerSource}`,
+  /response\.data\.check_runs \?\? \[\]/,
+  'the paginate map-function form that always yielded [] must not return',
+);
+assert.doesNotMatch(
+  `${workflowSource}\n${controllerSource}`,
   /const \{ data: checkData \} = await github\.rest\.checks\.listForRef/,
   'the privileged controller must not inspect only the first check-run page',
 );
+// Skipped feedback/advisory events never enter job concurrency, and status
+// publication rechecks the exact open PR head after evaluation (#9952).
+assert.match(
+  workflowSource,
+  /admission:\n    name: exact-head-admission-controller\n[\s\S]*?    if: [\s\S]*?hex\/final-head-admission[\s\S]*?\n    concurrency:\n      group: final-head-admission-\$\{\{ github\.event\.pull_request\.head\.sha/,
+);
+assert.match(controllerSource, /currentPr\.head\?\.sha !== headSha[\s\S]*shouldPublishFinalHeadAdmission\(/);
 
 // Reproduces the #6570 landing class: the final head carried a red ownership
 // status. That alone must fail admission regardless of any AUTO review
