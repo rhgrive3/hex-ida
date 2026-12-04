@@ -1810,7 +1810,7 @@ export function parseExportTrie(r,dc,image,sharedBudget=null){
                if (resolverRequested) ex.resolver = resolver;
                if(!budget.take({objects:1,operations:1,estimatedHeapBytes:160},'export-trie-output')){markPartial('shared metadata output budget exceeded','budgetExceeded');return;} image.exports.push(ex);
                if (exportKind === 0) {
-                 const unit = image.arch == null ? 1n : machoInstructionUnit(image.arch);
+                 const unit = (image.arch == null || (image.arch === 'unknown' && image.metadata?.cpu == null)) ? 1n : machoInstructionUnit(image.arch);
                  const sec = image.sectionAt(address);
                  if (unit != null && (unit === 1n || address % unit === 0n) && sec && sec.perms.execute && image.addressToOffset(address) != null) {
                    if(!budget.take({objects:1,operations:1,estimatedHeapBytes:128},'export-function')){markPartial('shared metadata function budget exceeded','budgetExceeded');return;}
