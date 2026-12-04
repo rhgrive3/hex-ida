@@ -35,7 +35,11 @@ export function proveAllGatesFailClosed() {
 
     // 2. G-RED-FREEZE: red main check-runs + PR without fix-main label
     const redJson = path.join(tmp, 'red-checks.json');
-    fs.writeFileSync(redJson, JSON.stringify({ check_runs: [{ id: 1, name: 'invariant-gates', conclusion: 'failure', html_url: 'https://example.invalid/1' }] }));
+    const mainSha = 'a'.repeat(40);
+    fs.writeFileSync(redJson, JSON.stringify({ main_sha: mainSha, check_runs: [{
+      id: 1, head_sha: mainSha, name: 'invariant-gates', status: 'completed',
+      conclusion: 'failure', html_url: 'https://example.invalid/1',
+    }] }));
     const rFreeze = runCli('tools/validation/red-main-freeze.mjs', ['--check-runs-json', redJson, '--labels', 'enhancement']);
     results.push({ gate: 'G-RED-FREEZE', failedAsExpected: rFreeze.status !== 0, status: rFreeze.status, detail: (rFreeze.stderr || rFreeze.stdout).trim().split('\n')[0] });
 

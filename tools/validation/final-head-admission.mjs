@@ -67,6 +67,18 @@ function isAdmissionStatus(status) {
   return string(status?.context) === FINAL_HEAD_ADMISSION_CONTEXT;
 }
 
+// Only an identical current result already published by this controller is a
+// no-op. Conflicting records, untrusted publishers, or a changed decision
+// must not suppress publication of authoritative admission evidence.
+export function shouldPublishFinalHeadAdmission({ result, statuses = [] }) {
+  const candidates = latestStatuses(statuses.filter(isAdmissionStatus));
+  const description = result.description.slice(0, 140);
+  return candidates.length === 0 || candidates.some((status) => (
+    status.state !== result.state || status.description !== description
+    || status.creator?.login !== 'github-actions[bot]'
+  ));
+}
+
 function isCodeRabbitStatus(status) {
   return string(status?.context).trim().toLowerCase() === CODERABBIT_STATUS_CONTEXT;
 }

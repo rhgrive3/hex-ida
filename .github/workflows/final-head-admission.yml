@@ -47,14 +47,15 @@ permissions:
   pull-requests: read
   statuses: write
 
-concurrency:
-  group: final-head-admission-${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || github.event.sha || inputs.pr_number || github.run_id }}
-  cancel-in-progress: true
-
 jobs:
   admission:
     name: exact-head-admission-controller
+    # Self-generated status events must not enter job concurrency: a skipped
+    # feedback event must never cancel an actually running admission job.
     if: ${{ github.event_name != 'status' || github.event.context != 'hex/final-head-admission' }}
+    concurrency:
+      group: final-head-admission-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.event.sha || inputs.pr_number || github.run_id }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -138,9 +139,6 @@ jobs:
             const reviews = await github.paginate(github.rest.pulls.listReviews, {
               owner, repo, pull_number: pr.number, per_page: 100,
             });
-            const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
-              owner, repo, ref: headSha, per_page: 100,
-            });
             const checkRuns = await github.paginate(
               github.rest.checks.listForRef,
               { owner, repo, ref: headSha, per_page: 100, filter: 'latest' },
@@ -169,6 +167,17 @@ jobs:
               cursor = threads.pageInfo.endCursor;
             }
 
+            // Refresh the PR and read statuses last. Guard against an
+            // obsolete head and use the same current status snapshot for
+            // evaluation and idempotent publication.
+            const { data: currentPr } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
+            if (currentPr.state !== 'open' || currentPr.head?.sha !== headSha || currentPr.base?.ref !== defaultBranch) {
+              core.info(`PR #${pr.number} moved during evaluation; not publishing stale admission.`);
+              return;
+            }
+            const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+              owner, repo, ref: headSha, per_page: 100,
+            });
             const result = evaluator.evaluateFinalHeadAdmission({
               headSha,
               reviews,
@@ -191,16 +200,20 @@ jobs:
               ],
             });
 
-            const targetUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
-            await github.rest.repos.createCommitStatus({
-              owner,
-              repo,
-              sha: headSha,
-              state: result.state,
-              context: evaluator.FINAL_HEAD_ADMISSION_CONTEXT,
-              description: result.description.slice(0, 140),
-              target_url: targetUrl,
-            });
+            if (evaluator.shouldPublishFinalHeadAdmission({ result, statuses })) {
+              const targetUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+              await github.rest.repos.createCommitStatus({
+                owner,
+                repo,
+                sha: headSha,
+                state: result.state,
+                context: evaluator.FINAL_HEAD_ADMISSION_CONTEXT,
+                description: result.description.slice(0, 140),
+                target_url: targetUrl,
+              });
+            } else {
+              core.info('Identical authoritative admission status already exists for this exact head.');
+            }
 
             core.summary
               .addHeading(`Final-head admission: ${result.state}`)

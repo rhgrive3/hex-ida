@@ -14,7 +14,7 @@ import {
 import { checkLedgerEvidence } from '../../tools/validation/ledger-evidence.mjs';
 import { validateGeneratedOutputPr } from '../../tools/validation/generated-output-policy.mjs';
 import { spawnSync } from 'node:child_process';
-import { REQUIRED_MAIN_CHECKS, evaluateRedMainFreeze } from '../../tools/validation/red-main-freeze.mjs';
+import { REQUIRED_MAIN_CHECKS, evaluateRedMainFreeze, fetchMainCheckRuns } from '../../tools/validation/red-main-freeze.mjs';
 import { checkOwnerBaselines, ownerForJsPath } from '../../tools/validation/silent-catch-owners.mjs';
 import { classifyResult, isKnownFailingExpired, runRegistry, selectEntries } from '../../tools/validation/run-registry.mjs';
 import fs from 'node:fs';
@@ -142,16 +142,84 @@ test('G-GENERATED: enforces generated-train label, no mixed source edits, and co
   assert.equal(validTrain.ok, true);
 });
 
+const MAIN_SHA = 'a'.repeat(40);
+const STALE_MAIN_SHA = 'b'.repeat(40);
+const mainCheck = (name, id, extras = {}) => ({
+  name, id, head_sha: MAIN_SHA, status: 'completed', conclusion: 'success', ...extras,
+});
+const evaluateFreeze = (request) => evaluateRedMainFreeze({ mainSha: MAIN_SHA, ...request });
+
 test('G-RED-FREEZE: blocks non-fix-main PR when main required checks are red', () => {
-  const redRuns = [{ id: 1, name: 'invariant-gates', conclusion: 'failure', html_url: 'https://example.invalid/1' }];
-  const blocked = evaluateRedMainFreeze({ checkRuns: redRuns, prLabels: [] });
+  const redRuns = [mainCheck('invariant-gates', 1, { conclusion: 'failure' })];
+  const blocked = evaluateFreeze({ checkRuns: redRuns, prLabels: [] });
   assert.equal(blocked.ok, false);
+  assert.equal(blocked.failing[0].conclusion, 'failure');
 
-  const allowed = evaluateRedMainFreeze({ checkRuns: redRuns, prLabels: ['fix-main'] });
+  const allowed = evaluateFreeze({ checkRuns: redRuns, prLabels: ['fix-main'] });
   assert.equal(allowed.ok, true);
+  assert.equal(allowed.frozen, true);
 
-  const green = evaluateRedMainFreeze({ checkRuns: [{ id: 2, name: 'invariant-gates', conclusion: 'success' }], prLabels: [] });
+  const green = evaluateFreeze({
+    checkRuns: REQUIRED_MAIN_CHECKS.map((name, i) => mainCheck(name, i + 1)),
+    prLabels: [],
+  });
   assert.equal(green.ok, true);
+  assert.equal(green.frozen, false);
+});
+
+test('G-RED-FREEZE: requires a successful completed newest run at the exact main SHA', () => {
+  const requiredChecks = ['browser-matrix'];
+  const older = mainCheck('browser-matrix', 10);
+  const stale = mainCheck('browser-matrix', 99, { head_sha: STALE_MAIN_SHA });
+  const read = (checkRuns, prLabels = []) => evaluateFreeze({ requiredChecks, checkRuns, prLabels });
+  assert.equal(read([stale]).failing[0].conclusion, 'missing');
+  assert.equal(read([stale, older]).ok, true);
+  assert.equal(read([]).failing[0].conclusion, 'missing');
+  for (const evidence of [
+    { status: 'queued', conclusion: null },
+    { status: 'in_progress', conclusion: null },
+    { status: 'completed', conclusion: 'skipped' },
+    { status: 'completed', conclusion: 'neutral' },
+    { status: 'completed', conclusion: 'stale' },
+    { status: 'completed', conclusion: null },
+  ]) {
+    const newer = mainCheck('browser-matrix', 11, evidence);
+    assert.equal(read([newer, older, stale]).ok, false);
+    assert.equal(read([older, stale, newer]).ok, false);
+    assert.equal(read([older, newer, mainCheck('browser-matrix', 12)]).ok, true);
+  }
+  const conflicting = mainCheck('browser-matrix', 10, { conclusion: 'failure' });
+  assert.equal(read([older, conflicting]).failing[0].conclusion, 'ambiguous');
+  assert.equal(read([conflicting, older]).ok, false);
+  assert.equal(read([older, mainCheck('browser-matrix', 0)]).ok, false);
+  assert.equal(read([], ['enhancement,fix-main']).ok, false);
+  assert.equal(evaluateRedMainFreeze({ checkRuns: [older], prLabels: ['fix-main'] }).ok, false);
+});
+
+test('G-RED-FREEZE: validates every pinned check-run page and rechecks the moving main ref', () => {
+  const branch = 'repos/rhgrive3/hex-ida/commits/main';
+  const endpoint = `repos/rhgrive3/hex-ida/commits/${MAIN_SHA}/check-runs?per_page=100&filter=all`;
+  const late = mainCheck('browser-matrix', 101, { conclusion: 'failure' });
+  const firstPage = {
+    total_count: 101,
+    check_runs: Array.from({ length: 100 }, (_, i) => mainCheck(i === 0 ? 'browser-matrix' : 'other', i + 1)),
+  };
+  const page2 = { total_count: 101, check_runs: [late] };
+  function mock(pages, after = MAIN_SHA) {
+    let refReads = 0;
+    return (route, options) => {
+      if (route === branch) return { sha: ++refReads === 1 ? MAIN_SHA : after };
+      assert.equal(route, endpoint);
+      assert.deepEqual(options, { paginate: true });
+      return pages;
+    };
+  }
+  const evidence = fetchMainCheckRuns('rhgrive3/hex-ida', 'main', mock([firstPage, page2]));
+  assert.equal(evidence.checkRuns.length, 101);
+  assert.equal(evaluateRedMainFreeze({ ...evidence, requiredChecks: ['browser-matrix'] }).ok, false);
+  assert.throws(() => fetchMainCheckRuns('rhgrive3/hex-ida', 'main', mock([firstPage])), /incomplete/);
+  assert.throws(() => fetchMainCheckRuns('rhgrive3/hex-ida', 'main', mock([firstPage, page2], STALE_MAIN_SHA)), /main moved/);
+  assert.throws(() => fetchMainCheckRuns('rhgrive3/hex-ida', 'main', mock([firstPage, { ...page2, total_count: 100 }])), /changing/);
 });
 
 test('G-SILENT: maps JS owners per Roadmap §5 and passes current per-owner baselines', () => {
@@ -384,14 +452,16 @@ test('G-RED-FREEZE: tracks actual C++ native check names and treats cancelled/st
   assert.ok(REQUIRED_MAIN_CHECKS.includes('Run C++20 native unit tests'));
   assert.ok(REQUIRED_MAIN_CHECKS.includes('Run C++20 native unit tests (ASan + UBSan)'));
 
-  const cancelled = evaluateRedMainFreeze({
-    checkRuns: [{ id: 10, name: 'Run C++20 native unit tests', conclusion: 'cancelled' }],
+  const cancelled = evaluateFreeze({
+    checkRuns: [mainCheck('Run C++20 native unit tests', 10, { conclusion: 'cancelled' })],
+    requiredChecks: ['Run C++20 native unit tests'],
     prLabels: [],
   });
   assert.equal(cancelled.ok, false);
 
-  const startupFail = evaluateRedMainFreeze({
-    checkRuns: [{ id: 11, name: 'Run C++20 native unit tests (ASan + UBSan)', conclusion: 'startup_failure' }],
+  const startupFail = evaluateFreeze({
+    checkRuns: [mainCheck('Run C++20 native unit tests (ASan + UBSan)', 11, { conclusion: 'startup_failure' })],
+    requiredChecks: ['Run C++20 native unit tests (ASan + UBSan)'],
     prLabels: [],
   });
   assert.equal(startupFail.ok, false);

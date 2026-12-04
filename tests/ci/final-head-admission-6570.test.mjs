@@ -6,6 +6,7 @@ import {
   evaluateFinalHeadAdmission,
   latestReviewsByAuthor,
   latestStatuses,
+  shouldPublishFinalHeadAdmission,
 } from '../../tools/validation/final-head-admission.mjs';
 
 // Post-#9036 contract: campaign-only draft and exact-head AUTO-approval gates
@@ -80,6 +81,31 @@ assert.doesNotMatch(
   /const \{ data: checkData \} = await github\.rest\.checks\.listForRef/,
   'the privileged controller must not inspect only the first check-run page',
 );
+
+// The ignored feedback event never occupies job concurrency, and status
+// publication rechecks the exact open PR head after evaluation.
+assert.match(
+  workflowSource,
+  /jobs:[\s\S]*admission:[\s\S]*if:[^\n]*hex\/final-head-admission[^\n]*\n    concurrency:/,
+);
+assert.match(workflowSource, /currentPr\.head\?\.sha !== headSha[\s\S]*evaluator\.shouldPublishFinalHeadAdmission/);
+{
+  const result = evaluate({ headSha: HEAD, ...greenEvidence() });
+  assert.equal(result.state, 'success');
+  const previous = {
+    context: FINAL_HEAD_ADMISSION_CONTEXT, description: result.description, state: result.state,
+    updated_at: '2026-09-08T00:00:00Z', creator: { login: 'github-actions[bot]' },
+  };
+  const should = (statuses) => shouldPublishFinalHeadAdmission({ result, statuses });
+  assert.equal(should([]), true);
+  assert.equal(should([previous]), false);
+  assert.equal(should([{ ...previous, state: 'pending' }]), true);
+  assert.equal(should([{ ...previous, description: 'Previous blocker' }]), true);
+  assert.equal(should([{ ...previous, creator: { login: 'external-app[bot]' } }]), true);
+  assert.equal(should([previous, { ...previous, state: 'failure' }]), true);
+  assert.equal(should([previous, { ...previous, updated_at: '2026-09-07T00:00:00Z', state: 'failure' }]), false);
+  assert.equal(should([previous, { ...previous, updated_at: '2026-09-09T00:00:00Z', state: 'failure' }]), true);
+}
 
 // Reproduces the #6570 landing class: the final head carried a red ownership
 // status. That alone must fail admission regardless of any AUTO review
