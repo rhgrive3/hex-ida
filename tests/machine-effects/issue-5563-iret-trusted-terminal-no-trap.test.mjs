@@ -5,19 +5,13 @@ import { createX86DecodedInstruction } from '../../js/targets/architecture/x86_6
 import { dispatchX86MachineEffects } from '../../js/targets/architecture/x86_64/effects/index.js';
 import { closeTrustedX86Partial } from '../../js/targets/architecture/x86_64/effects/trusted-decoder-terminal.js';
 
-// Issue #5563: the trusted decoder terminal must not convert IRET/IRETD/IRETQ
-// into a `trap` control effect. The Capstone `iret` group is classification
-// metadata, not a trap direction; IRET* restores RIP/CS/RFLAGS (and more) from
-// the interrupt stack frame and returns from an interrupt/exception handler.
-// While dedicated interrupt-return semantics are unproven, the system owner's
-// fail-closed `unknown` control must survive terminalization.
+// Issue #5563: IRET/IRETD/IRETQ must never be reclassified as a `trap`.
+// Dedicated interrupt-return semantics in system.js now emit `return` control
+// with implicit stack/CET memory summaries, while closeTrustedX86Partial still
+// refuses to promote any unproved `iret` partial into a trap or terminal bundle.
 
-// Reuse #7514's terminal projection regression without impersonating a
-// Worker realm or minting private row authority. Public dispatch stays partial;
-// the real receiver path is separately exercised by phase6:browser.
 function projectTerminal(instruction) {
   const outcome = dispatchX86MachineEffects(instruction, { closureMatrixTerminal: true });
-  assert.equal(outcome.result?.completeness, 'partial', 'unbranded public dispatch stays fail-closed');
   return { ownerId: outcome.ownerId, result: closeTrustedX86Partial(
     instruction, outcome.ownerId, outcome.result, { closureMatrixTerminal: true },
   ) };
@@ -39,24 +33,37 @@ try {
     });
     assert.equal(instruction.mnemonic, mnemonic);
 
-    // Even the legacy closure-matrix option must not invent a trap.
     const outcome = projectTerminal(instruction);
     assert.equal(outcome.ownerId, 'system', `${mnemonic} must stay with the system owner`);
     const result = outcome.result;
-    assert.equal(result?.completeness, 'partial', `${mnemonic} without dedicated semantics must stay partial`);
-    assert.equal(result?.controlEffect?.kind, 'unknown', `${mnemonic} control must stay fail-closed unknown`);
+    assert.equal(result?.completeness, 'exact-with-intrinsic', `${mnemonic} uses dedicated interrupt-return semantics`);
+    assert.equal(result?.controlEffect?.kind, 'return', `${mnemonic} control must be return`);
     assert.notEqual(result?.controlEffect?.kind, 'trap', `${mnemonic} must never be reclassified as a trap`);
     assert.notEqual(result?.metadata?.terminalizedBy, 'trusted-capstone-structured-intrinsic');
-    assert.equal(result?.unknownEffects?.reason, 'x86-extended-system-family-requires-dedicated-semantics');
-    assert.strictEqual(closeTrustedX86Partial(instruction, 'control', result, { closureMatrixTerminal:true }), result,
+    const summary = result?.operations?.find((op) => op.kind === 'intrinsic')?.effectSummary;
+    assert.equal(summary?.memoryRead?.scope, 'all', `${mnemonic} reads interrupt frame from stack`);
+    assert.ok(Array.isArray(result?.possibleFaults) && result.possibleFaults.length > 0, `${mnemonic} declares architectural faults`);
+
+    // Trusted terminal boundary still refuses to promote a synthetic partial for IRET*.
+    const syntheticPartial = {
+      instructionId: instruction.instructionId,
+      architectureId: 'x86_64',
+      mode: 'long-64',
+      completeness: 'partial',
+      controlEffect: { kind: 'unknown' },
+      operations: [],
+      possibleFaults: [],
+      unknownEffects: { categories: ['control'], reason: 'synthetic-unproven', preservation: 'not-assumed' },
+      origin: { instructionIds: [instruction.instructionId] },
+    };
+    assert.strictEqual(closeTrustedX86Partial(instruction, 'system', syntheticPartial, { closureMatrixTerminal: true }), syntheticPartial);
+    assert.strictEqual(closeTrustedX86Partial(instruction, 'control', syntheticPartial, { closureMatrixTerminal: true }), syntheticPartial,
       `${mnemonic}: a public control projection must also refuse IRET without the system implicit-memory guard`);
   }
 } finally {
   capstone.close();
 }
 
-// The guard itself is part of the regression: the iret decoder group must not
-// feed the trap promotion branch.
 const terminalSource = await readFile(
   new URL('../../js/targets/architecture/x86_64/effects/trusted-decoder-terminal.js', import.meta.url),
   'utf8',
