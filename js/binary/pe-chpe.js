@@ -46,11 +46,14 @@ export function parseCHPELoadConfig(
     chpeMetadataRva = Number(chpePointerVa);
   }
 
+  let chpeHeaderValidated = false;
   const failClosed = (reason, msg) => {
     budget.partial(reason, msg);
-    image.metadata.hybrid = false;
-    image.metadata.isHybrid = false;
-    image.metadata.chpe = false;
+    if (!chpeHeaderValidated) {
+      image.metadata.hybrid = false;
+      image.metadata.isHybrid = false;
+      image.metadata.chpe = false;
+    }
     image.chpeCodeMap = [];
     targetImage.chpeCodeMap = [];
     image.metadata.loadConfig = {
@@ -91,6 +94,10 @@ export function parseCHPELoadConfig(
   if (!codeMapSpan) {
     return failClosed('load-config:chpe-codemap-invalid', 'PE CHPE code map table is not file-backed');
   }
+  chpeHeaderValidated = true;
+  image.metadata.hybrid = true;
+  image.metadata.isHybrid = true;
+  image.metadata.chpe = true;
 
   let previousEndRva = 0;
   const codeMapEntries = [];
