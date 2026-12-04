@@ -374,6 +374,15 @@ function dropRedundantParens(code) {
           break;
         }
       }
+      // 1b. Whole RHS of assignment `x = (expr);` or `return (expr);` (parity with ida_passes_wasm.cpp)
+      if (afterText[0] === ';' && (!inner.includes(',') || splitTop(inner, ',').length === 1) && !/^\{/.test(inner)) {
+        const rhsEq = prev === '=' && !/[=!<>]=$/.test(before);
+        if (rhsEq || /(?:^|[^A-Za-z0-9_])return$/.test(before)) {
+          s = s.slice(0, i) + inner + s.slice(close + 1);
+          changed = true;
+          break;
+        }
+      }
       // `(cmp) ? a : b`: the conditional operator binds looser than any binary operator
       if (afterText[0] === '?' && (!/[?=,]/.test(inner) || !/[?=,]/.test(inner.replace(/[<>!=]=|==/g, '  '))) && (!prev || /[(,:?]/.test(prev) || (prev === '=' && !/[=!<>]=$/.test(before)) || /(?:^|[^A-Za-z0-9_])return$/.test(before))) {
         s = s.slice(0, i) + inner + s.slice(close + 1);
@@ -650,11 +659,27 @@ function makeRec(src, indent, code, lits, cmt, extra = {}) {
   return { src, indent, code, lits, cmt, kind: extra.kind ?? src?.kind ?? 'stmt', blank: false, ...extra };
 }
 
-function recFromLine(item) {
+function detectIndentUnit(lines) {
+  if (!Array.isArray(lines)) return 4;
+  let minPos = Infinity;
+  for (let i = 0; i < lines.length; i++) {
+    const item = lines[i];
+    if (typeof item === 'object' && item && Number.isInteger(item.indent)) return 4;
+    const text = lineText(item);
+    if (!text || text.trim() === '') continue;
+    const ws = /^\s*/.exec(text)[0];
+    if (!ws || ws.includes('\t')) continue;
+    if (ws.length > 0 && ws.length < minPos) minPos = ws.length;
+  }
+  return minPos === 2 ? 2 : 4;
+}
+
+function recFromLine(item, indentUnit = 4) {
   const text = lineText(item);
+  const unit = indentUnit === 2 ? 2 : 4;
   const indent = typeof item === 'object' && item && Number.isInteger(item.indent)
     ? item.indent
-    : Math.floor((/^\s*/.exec(text)[0].replace(/\t/g, '    ').length) / 4);
+    : Math.floor((/^\s*/.exec(text)[0].replace(/\t/g, '    ').length) / unit);
   const blank = (typeof item === 'object' && item?.kind === 'blank') || text.trim() === '';
   const { code, lits, cmt } = mask(text.trim());
   return { src: item, indent, code, lits, cmt, kind: typeof item === 'object' ? item?.kind ?? null : null, blank };
@@ -3983,7 +4008,8 @@ function idaStyleCore(lines, options) {
     return work > workLimit;
   };
   const usesObjects = lines.some((x) => x !== null && typeof x === 'object');
-  let recs = lines.map(recFromLine);
+  const indentUnit = usesObjects ? 4 : detectIndentUnit(lines);
+  let recs = lines.map((l) => recFromLine(l, indentUnit));
   const sigIdx = findSignature(recs);
   if (sigIdx < 0) return null;
   // Normalize K&R-style `type fn(args) {` into separate signature + `{` records
@@ -16556,7 +16582,8 @@ export function idaStyleLines(lines, options = {}) {
     // each function is rewritten on its own, never as one body.
     // standard POSIX calls get their real argument count first (`fork(x0, x1)` -> `fork()`)
     const usesObj = lines.some((x) => x !== null && typeof x === 'object');
-    const recsAll = lines.map(recFromLine);
+    const indentUnitAll = usesObj ? 4 : detectIndentUnit(lines);
+    const recsAll = lines.map((l) => recFromLine(l, indentUnitAll));
     if (options.reexecutable !== true && fixPosixArity(recsAll)) {
       lines = recsAll.map((r, i) => (r.blank ? lines[i] : recToLine(r, usesObj)));
     }

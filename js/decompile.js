@@ -188,6 +188,12 @@ function extractX86_64Bytes(insns) {
     const ins = insns[i];
     const raw = ins?.rawBytes ?? ins?.bytes;
     if (!(raw instanceof Uint8Array || Array.isArray(raw)) || raw.length === 0) return null;
+    if (Array.isArray(raw)) {
+      for (let j = 0; j < raw.length; j += 1) {
+        const b = raw[j];
+        if (typeof b !== 'number' || !Number.isInteger(b) || b < 0 || b > 255) return null;
+      }
+    }
     if (hasFirstAddr) {
       if (ins?.address == null) return null;
       const addr = toBigIntSafe(ins.address);
@@ -353,13 +359,13 @@ function tryWasmDecompile(model, opts) {
   let baseAddr = 0n;
   if (opts?.addr != null) {
     baseAddr = toBigIntSafe(opts.addr);
-    if (baseAddr === null) {
+    if (baseAddr === null || baseAddr < 0n) {
       recordFallback('decompile:invalid_base_addr');
       return { result: null, fallbackReason: 'invalid_base_addr' };
     }
   } else if (insns?.[0]?.address != null) {
     baseAddr = toBigIntSafe(insns[0].address);
-    if (baseAddr === null) {
+    if (baseAddr === null || baseAddr < 0n) {
       recordFallback('decompile:invalid_base_addr');
       return { result: null, fallbackReason: 'invalid_base_addr' };
     }

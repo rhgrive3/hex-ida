@@ -77,8 +77,10 @@ function provenConstant(value, memo, active = new Set(), depth = 0, state = null
     const vals = def.args.map((a) => provenConstant(a && a.value, memo, active, depth + 1, localState));
     if (vals.length && vals.every((v) => v != null && v === vals[0])) result = vals[0];
   } else if (def && def.op === OP.BFI && def.args && def.args.length >= 2) {
-    const old = provenConstant(def.args[0].value, memo, active, depth + 1, localState);
-    const inserted = provenConstant(def.args[1].value, memo, active, depth + 1, localState);
+    const rawOld = provenConstant(def.args[0].value, memo, active, depth + 1, localState);
+    const rawInserted = provenConstant(def.args[1].value, memo, active, depth + 1, localState);
+    const old = typeof rawOld === 'bigint' ? rawOld : (typeof rawOld === 'number' && Number.isSafeInteger(rawOld) ? BigInt(rawOld) : null);
+    const inserted = typeof rawInserted === 'bigint' ? rawInserted : (typeof rawInserted === 'number' && Number.isSafeInteger(rawInserted) ? BigInt(rawInserted) : null);
     const lsb = def.extra && Number.isInteger(def.extra.lsb) ? def.extra.lsb : null;
     const width = def.extra && Number.isInteger(def.extra.width) ? def.extra.width : null;
     if (old != null && inserted != null && lsb != null && width != null && width > 0 && width <= 64 && lsb >= 0 && lsb + width <= 64) {
@@ -87,7 +89,8 @@ function provenConstant(value, memo, active = new Set(), depth = 0, state = null
       result = mask((old & ~fieldMask) | piece, value.bits || 64);
     }
   } else if (def && def.op === OP.BFX && def.args && def.args[0]) {
-    const src = provenConstant(def.args[0].value, memo, active, depth + 1, localState);
+    const rawSrc = provenConstant(def.args[0].value, memo, active, depth + 1, localState);
+    const src = typeof rawSrc === 'bigint' ? rawSrc : (typeof rawSrc === 'number' && Number.isSafeInteger(rawSrc) ? BigInt(rawSrc) : null);
     const lsb = def.extra && Number.isInteger(def.extra.lsb) ? def.extra.lsb : null;
     const width = def.extra && Number.isInteger(def.extra.width) ? def.extra.width : null;
     const bits = value.bits || 64;

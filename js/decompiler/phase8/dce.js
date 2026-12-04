@@ -97,6 +97,8 @@ export function observableEffectReason(instruction) {
     if (access.ordering != null && access.ordering !== 'relaxed') {
       return access.ordering === 'unknown' ? 'access ordering is unproved' : `access imposes ordering: ${access.ordering}`;
     }
+    if (access.volatility !== false) return 'access volatility is unproved';
+    if (!Array.isArray(access.faults)) return 'access fault behavior is unproved';
   }
 
   if (!PURE_CANDIDATES.has(op)) return `${op} is not a modelled pure operation`;

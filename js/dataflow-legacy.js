@@ -157,6 +157,10 @@ export function selfRegisters(model) {
       }
     }
 
+    // 非 identity コールは caller-saved レジスタ (x0..x18) を壊す
+    if (insn.isCall) {
+      for (let r = 0; r <= 18; r++) close('x' + r, insn.row);
+    }
     // 上書きされたら self ではなくなる
     for (const w of insn.writes) close(w, insn.row);
   }
@@ -263,38 +267,36 @@ export function findValueUpdates(model, opts) {
     let want = srcReg;
     let loadInsn = null;
     let crossedJoin = false;
-    for (let k = idx - 1; k >= 0 && idx - k <= window; k--) {
+    const isCallerSaved = (r) => { const m = /^x(\d+)$/.exec(r || ''); return m != null && Number(m[1]) <= 18; };
+    if (joins.has(store.row)) { crossedJoin = true; }
+    for (let k = idx - 1; !crossedJoin && k >= 0 && idx - k <= window; k--) {
       const insn = insns[k];
-      if (joins.has(insn.row)) { crossedJoin = true; break; }
-      if (!insn.writes.includes(want)) continue;
-
-      if (insn.memory && insn.memory.kind === 'load') {
-        const from = locationKey(insn.memory);
-        loadInsn = { insn, location: from };
-        break;                                   // 読み出しまで届いた。ここで打ち止め。
+      if (insn.isCall && isCallerSaved(want)) break;
+      if (insn.writes.includes(want)) {
+        if (insn.memory && insn.memory.kind === 'load') {
+          const from = locationKey(insn.memory);
+          const loadBase = insn.memory.base;
+          let baseClobbered = false;
+          if (loadBase && loadBase !== 'sp') {
+            for (let j = k + 1; j < idx; j++) {
+              if (insns[j].writes.includes(loadBase) || (insns[j].isCall && isCallerSaved(loadBase))) {
+                baseClobbered = true;
+                break;
+              }
+            }
+          }
+          if (!baseClobbered) loadInsn = { insn, location: from };
+          break;
+        }
+        const op = operationOf(insn);
+        if (!op) break;
+        steps.unshift(op);
+        const next = insn.reads.includes(want) ? want : (insn.reads[0] || null);
+        op.other = insn.reads.find((r) => r !== next) || null;
+        if (!next) break;
+        want = next;
       }
-      const op = operationOf(insn);
-      if (!op) break;                            // 何をしたか分からない命令 → 追跡終了
-      steps.unshift(op);
-      /*
-       * 次にたどる先。
-       * add w8, w8, #10 や mul w8, w8, w9 のように、書き込み先と同じレジスタを
-       * 読んでいるなら、そちらが「持ち回っている値」。そこを優先して遡る。
-       */
-      const next = insn.reads.includes(want) ? want : (insn.reads[0] || null);
-      /*
-       * もう片方の入力。「いくら引いたのか」はここにしか書いていない。
-       *
-       *     sub w8, w8, w9      ← w8 が持ち回っている値、w9 が「引いた量」
-       *
-       * 持ち回っている側だけを遡っていたころは、「+0x30 を減らしている」までは
-       * 言えても「何ぶん減らしたのか」がまるごと落ちていた。ところが
-       * 「別のオブジェクトの +0x9f4 ぶん減らした」まで言えて初めて、
-       * その処理がダメージ適用だと**名前なしで**分かる。だから覚えておく。
-       */
-      op.other = insn.reads.find((r) => r !== next) || null;
-      if (!next) break;
-      want = next;
+      if (joins.has(insn.row)) { crossedJoin = true; break; }
     }
 
     const sameLocation = loadInsn && loc && loadInsn.location === loc;
@@ -410,7 +412,8 @@ export function traceOrigin(model, row, reg, opts) {
     }
     let found = null;
     let viaCall = null;
-    for (let k = idx; k >= 0 && at - insns[k].row <= window; k--) {
+    if (joins.has(at)) { crossedJoin = true; }
+    for (let k = idx; !crossedJoin && k >= 0 && at - insns[k].row <= window; k--) {
       const insn = insns[k];
       if (joins.has(insn.row)) { crossedJoin = true; break; }
       /*
@@ -599,8 +602,14 @@ function selfOffsetIn(model, insns, at, self, reg) {
     if (base === 'add' && insn.ops.length >= 3 && insn.ops[1] && insn.ops[1].k === 'reg') {
       const src = regKeyOf(insn.ops[1]);
       if (!src || !self.isSelf(src, insn.row)) return null;
-      // add x0, self, #0x90 — ずらし幅が命令に書いてある
-      if (insn.ops[2].k === 'imm' && insn.ops[2].value != null) return { disp: insn.ops[2].value };
+      // add x0, self, #0x90 — ずらし幅が命令に書いてある（lsl #12 等のシフトも反映）
+      if (insn.ops[2].k === 'imm' && insn.ops[2].value != null) {
+        const sh = insn.ops[2].shift;
+        const disp = sh && String(sh.op || '').toLowerCase() === 'lsl' && Number.isSafeInteger(Number(sh.amount)) && Number(sh.amount) >= 0 && Number(sh.amount) < 64
+          ? (insn.ops[2].value << BigInt(sh.amount))
+          : insn.ops[2].value;
+        return { disp };
+      }
       /*
        * add x0, self, x8 — ずらし幅は位置変数（_OBJC_IVAR_$_…）から読んだ値。
        * いまの Objective-C ではこちらが普通で、これを読めないと
@@ -804,12 +813,15 @@ function plainAccessors(model, insns, already, self) {
   }
   const returns = insns.filter((i) => i.isReturn ||
     (i.isBranch && !i.isConditional && i.mnemonic.toLowerCase() === 'b'));
+  const retJoins = new Set((model.basicBlocks || []).filter((b) => b.isJoin).map((b) => b.startRow));
   for (const r of returns) {
     const at = insns.indexOf(r);
+    if (retJoins.has(r.row)) continue;
     let want = 'x0';
     for (let k = at - 1; k >= 0 && at - k <= 12; k--) {
       const insn = insns[k];
       if (insn.isCall || (insn.isBranch && !insn.isConditional) || insn.isReturn) break;
+      if (retJoins.has(insn.row) && !insn.writes.includes(want)) break;
       if (!insn.writes.includes(want)) continue;
       if (insn.memory && insn.memory.kind === 'load') {
         const loc = locationKey(insn.memory);
@@ -937,6 +949,10 @@ export function traceBackward(model, row, reg, limit = 12) {
   const joins = new Set((model.basicBlocks || []).filter((b) => b.isJoin).map((b) => b.startRow));
   const chain = [];
   let want = reg;
+  if (joins.has(insns[at].row)) {
+    chain.push({ row: insns[at].row, address: insns[at].address, kind: 'join' });
+    return chain;
+  }
   for (let i = at - 1; i >= 0 && chain.length < limit; i--) {
     const insn = insns[i];
     if (joins.has(insn.row)) { chain.push({ row: insn.row, address: insn.address, kind: 'join' }); break; }
@@ -974,11 +990,16 @@ export function constantComparisons(model) {
       ? (immediate(insn.ops[1]) ? insn.ops[1] : null)
       : insn.ops.find(immediate);
     if (!imm) continue;
+    let immVal = imm.value != null ? imm.value : null;
+    if (immVal != null && imm.shift && String(imm.shift.op || '').toLowerCase() === 'lsl') {
+      const amt = Number(imm.shift.amount);
+      if (Number.isSafeInteger(amt) && amt >= 0 && amt < 64) immVal = immVal << BigInt(amt);
+    }
     out.push({
       row: insn.row,
       address: insn.address,
       register: regKeyOf(insn.ops[0]),
-      value: imm.value != null ? imm.value : null,
+      value: immVal,
       float: imm.float != null ? imm.float : null,
       mnemonic: base,
     });

@@ -73,10 +73,18 @@ export function constOf(n) { return n && n.k === 'const' ? n.v : null; }
 export function sizeOf(n, seen) {
   if (!n) return 0;
   const s = seen || new Set();
-  if (s.has(n)) return 0;
-  s.add(n);
-  let total = 1;
-  for (const c of childrenOf(n)) total += sizeOf(c, s);
+  const stack = [n];
+  let total = 0;
+  while (stack.length) {
+    const cur = stack.pop();
+    if (!cur || s.has(cur)) continue;
+    s.add(cur);
+    total += 1;
+    const ch = childrenOf(cur);
+    for (let i = ch.length - 1; i >= 0; i--) {
+      if (ch[i] && !s.has(ch[i])) stack.push(ch[i]);
+    }
+  }
   return total;
 }
 
@@ -135,25 +143,48 @@ function wrap(v, bits) {
 export function same(a, b) {
   if (a === b) return true;
   if (!a || !b || a.k !== b.k) return false;
-  switch (a.k) {
-    case 'const': return a.v === b.v;
-    case 'float': return Object.is(a.v, b.v) && a.bits === b.bits;
-    case 'arg': return a.n === b.n;
-    case 'reg': return a.reg === b.reg && a.row === b.row;
-    case 'addr': return a.addr === b.addr;
-    case 'str': return a.addr === b.addr;
-    case 'un': return a.op === b.op && same(a.a, b.a);
-    case 'bin': return a.op === b.op && same(a.a, b.a) && same(a.b, b.b);
-    case 'call': return a.row === b.row;
-    case 'mem':
-      return a.baseReg === b.baseReg && a.disp === b.disp && a.size === b.size &&
-        a.signed === b.signed && a.resultBits === b.resultBits && a.extension === b.extension &&
-        a.memoryVersion === b.memoryVersion &&
-        a.scale === b.scale && JSON.stringify(a.indexShift || null) === JSON.stringify(b.indexShift || null) &&
-        (!!a.base === !!b.base) && (!a.base || same(a.base, b.base)) &&
-        (!!a.index === !!b.index) && (!a.index || same(a.index, b.index));
-    default: return false;
+  const memo = new Map();
+  const stack = [[a, b]];
+  let steps = 0;
+  const MAX_SAME_STEPS = 4096;
+  while (stack.length) {
+    if (++steps > MAX_SAME_STEPS) return false;
+    const [x, y] = stack.pop();
+    if (x === y) continue;
+    if (!x || !y || x.k !== y.k) return false;
+    let seenB = memo.get(x);
+    if (seenB && seenB.has(y)) continue;
+    if (!seenB) { seenB = new Set(); memo.set(x, seenB); }
+    seenB.add(y);
+    switch (x.k) {
+      case 'const': if (x.v !== y.v) return false; break;
+      case 'float': if (!Object.is(x.v, y.v) || x.bits !== y.bits) return false; break;
+      case 'arg': if (x.n !== y.n) return false; break;
+      case 'reg': if (x.reg !== y.reg || x.row !== y.row) return false; break;
+      case 'addr': if (x.addr !== y.addr) return false; break;
+      case 'str': if (x.addr !== y.addr) return false; break;
+      case 'un':
+        if (x.op !== y.op) return false;
+        stack.push([x.a, y.a]);
+        break;
+      case 'bin':
+        if (x.op !== y.op) return false;
+        stack.push([x.b, y.b], [x.a, y.a]);
+        break;
+      case 'call': if (x.row !== y.row) return false; break;
+      case 'mem':
+        if (x.baseReg !== y.baseReg || x.disp !== y.disp || x.size !== y.size ||
+            x.signed !== y.signed || x.resultBits !== y.resultBits || x.extension !== y.extension ||
+            x.memoryVersion !== y.memoryVersion || x.scale !== y.scale ||
+            JSON.stringify(x.indexShift || null) !== JSON.stringify(y.indexShift || null) ||
+            (!!x.base !== !!y.base) || (!!x.index !== !!y.index)) return false;
+        if (x.index) stack.push([x.index, y.index]);
+        if (x.base) stack.push([x.base, y.base]);
+        break;
+      default: return false;
+    }
   }
+  return true;
 }
 
 const COMMUTATIVE = new Set(['add', 'mul', 'and', 'or', 'xor']);
@@ -1370,65 +1401,37 @@ function minMaxOf(cc, cmp, a, b) {
  * 式の中の「魔法数による割り算」を、ふつうの割り算に戻す。
  * 当てはまらなければ元の木をそのまま返す（無理に当てない）。
  */
-export function foldMagic(n, depth) {
+export function foldMagic(n, depth, memo = new Map()) {
   if (!n || (depth || 0) > MAX_DEPTH) return n;
+  if (memo.has(n)) return memo.get(n);
   const d = (depth || 0) + 1;
+  let res = n;
 
   if (n.k === 'bin') {
-    /*
-     * 符号を直す足し算。割った値がマイナスのときだけ 1 を足す形。
-     *
-     *   asr x9, x8, #6 ; add x25, x9, x8, lsr #63     ← 2 つの項が同じ x8
-     *
-     * これが付いていることが「符号つきの割り算だった」ことの証になる。
-     * 中をたたむ前に見る（たたむと、照合に使う 2 つの項の形が変わるため）。
-     */
     if (n.op === 'add') {
       const fixed = signFix(n.a, n.b) || signFix(n.b, n.a);
-      if (fixed) return fixed;
+      if (fixed) { memo.set(n, fixed); return fixed; }
     }
-    const a = foldMagic(n.a, d), b = foldMagic(n.b, d);
-    /*
-     * 符号直しが取り残される形。
-     *
-     * 値を置くたびに foldMagic を通しているので、`asr` の側が先に割り算へ
-     * 戻ってしまうことがある。そのあとで足し算を見ると、片方はもう `/ 100` で、
-     * signFix の当てにしている `sar` の形をしていない。
-     *
-     *   x8  = x25 * f(...) *hi M          ← 別の行として残っている
-     *   x25 = x25 * f(...) / 100 + (x8 >> 63)
-     *                                ^^^^^^^^^ これだけが取り残される
-     *
-     * 割り算はもう出ているので、この項は「マイナスなら 1 足す」の名残でしかない。
-     * 同じ値を割っている割り算が隣にあることを確かめてから落とす。
-     */
+    const a = foldMagic(n.a, d, memo), b = foldMagic(n.b, d, memo);
     if (n.op === 'add') {
       const kept = dropSignFix(a, b) || dropSignFix(b, a);
-      if (kept) return kept;
+      if (kept) { memo.set(n, kept); return kept; }
     }
     const cur = (a === n.a && b === n.b) ? n : node('bin', { op: n.op, a, b });
-    /*
-     * 符号直しの付かない割り算。値がマイナスにならないと分かっているとき
-     * （符号なし、あるいは直前でマスクしているとき）はこの形になる。
-     *   ubfx w8, w8, ... ; mul w8, w8, w9 ; lsr w8, w8, #10
-     */
     const solo = soloMagic(cur);
-    if (solo) return solo;
-    return cur;
+    res = solo || cur;
+  } else if (n.k === 'un') {
+    const a = foldMagic(n.a, d, memo);
+    res = a === n.a ? n : un(n.op, a);
+  } else if (n.k === 'sel') {
+    const a = foldMagic(n.a, d, memo), b = foldMagic(n.b, d, memo);
+    res = (a === n.a && b === n.b) ? n : node('sel', { cc: n.cc, a, b, cmp: n.cmp, predicate: n.predicate });
+  } else if (n.k === 'mem' && n.index) {
+    const idx = foldMagic(n.index, d, memo);
+    res = idx === n.index ? n : Object.assign({}, n, { index: idx });
   }
-  if (n.k === 'un') {
-    const a = foldMagic(n.a, d);
-    return a === n.a ? n : un(n.op, a);
-  }
-  if (n.k === 'sel') {
-    const a = foldMagic(n.a, d), b = foldMagic(n.b, d);
-    return (a === n.a && b === n.b) ? n : node('sel', { cc: n.cc, a, b, cmp: n.cmp, predicate: n.predicate });
-  }
-  if (n.k === 'mem' && n.index) {
-    const idx = foldMagic(n.index, d);
-    return idx === n.index ? n : Object.assign({}, n, { index: idx });
-  }
-  return n;
+  memo.set(n, res);
+  return res;
 }
 
 /** 右へずらす連なりを 1 つにまとめる。`(X >> 32) >> 5` は `X >> 37`。 */
@@ -1666,12 +1669,15 @@ function hexOf(v) {
  *   symbolFor(addr)
  *   maxLen        これを超えたら「…」で止める
  */
+const DEFAULT_MAX_RENDER_CHARS = 65536;
+
 export function render(n, opts) {
   const o = opts || {};
   const maxLen = Number.isFinite(o.maxLen) && o.maxLen > 0 ? Math.floor(o.maxLen) : 0;
-  const budget = maxLen ? { remaining: maxLen, truncated: false } : null;
-  const out = emit(n, 0, budget ? { ...o, _budget: budget } : o, 0);
-  if (maxLen && out.length > maxLen) return out.slice(0, Math.max(0, maxLen - 3)) + '...';
+  const hardLimit = maxLen || DEFAULT_MAX_RENDER_CHARS;
+  const budget = { remaining: Math.max(hardLimit, 256), chars: 0, maxChars: hardLimit, truncated: false };
+  const out = emit(n, 0, { ...o, _budget: budget }, 0);
+  if (out.length > hardLimit) return out.slice(0, Math.max(0, hardLimit - 3)) + '...';
   return out;
 }
 
@@ -1679,7 +1685,10 @@ function emit(n, prec, o, depth) {
   if (!n) return '0 /* unknown */';
   if (depth > MAX_DEPTH) return '0 /* truncated */';
   if (o._budget) {
-    if (o._budget.remaining <= 0) { o._budget.truncated = true; return '...'; }
+    if (o._budget.remaining <= 0 || o._budget.chars >= o._budget.maxChars) {
+      o._budget.truncated = true;
+      return '...';
+    }
     o._budget.remaining -= 1;
   }
   if (o.nameOf) {
@@ -1716,8 +1725,11 @@ function emit(n, prec, o, depth) {
         return n.op + '(' + emit(n.a, 0, o, depth + 1) + ', ' + emit(n.b, 0, o, depth + 1) + ')';
       }
       const p = PREC[n.op] || 9;
-      const t = emit(n.a, p, o, depth + 1) + ' ' + (SYM[n.op] || n.op) + ' ' +
-        emit(n.b, p + 1, o, depth + 1);
+      const la = emit(n.a, p, o, depth + 1);
+      if (o._budget) o._budget.chars += la.length;
+      const rb = emit(n.b, p + 1, o, depth + 1);
+      if (o._budget) o._budget.chars += rb.length;
+      const t = la + ' ' + (SYM[n.op] || n.op) + ' ' + rb;
       return p < prec ? '(' + t + ')' : t;
     }
     default: return '0 /* unknown */';
@@ -1890,10 +1902,17 @@ function escapeText(s) {
 export function walk(n, fn, seen) {
   if (!n) return;
   const s = seen || new Set();
-  if (s.has(n)) return;
-  s.add(n);
-  fn(n);
-  for (const c of childrenOf(n)) walk(c, fn, s);
+  const stack = [n];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (!cur || s.has(cur)) continue;
+    s.add(cur);
+    fn(cur);
+    const ch = childrenOf(cur);
+    for (let i = ch.length - 1; i >= 0; i--) {
+      if (ch[i] && !s.has(ch[i])) stack.push(ch[i]);
+    }
+  }
 }
 
 /** 式に含まれる定数を集める（照合に使う）。 */

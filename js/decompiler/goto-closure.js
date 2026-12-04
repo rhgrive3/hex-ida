@@ -117,7 +117,34 @@ const GOTO_WORD_RE = /\bgoto\b/g;
 const CASE_PREFIX_RE = /^\s*(?:case\b|default\b)/;
 const COMMENT_RE = /^\s*\/\*.*\*\/\s*$/;
 const LOOP_OPENER_RE = /^\s*(?:while|for)\s*\(|^\s*do\b/;
-const KEYWORD_STATEMENT_RE = /^(?:break|continue)\s*;\s*$/;
+const KEYWORD_STATEMENT_RE = /\b(?:break|continue)\s*;/;
+function lineHasControlKeyword(trimmed) {
+  if (!trimmed || (!trimmed.includes('break') && !trimmed.includes('continue'))) return false;
+  // Strip string/char literals and inline comments before checking for break;/continue;
+  let cleaned = '';
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '/' && trimmed[i + 1] === '/') break;
+    if (ch === '/' && trimmed[i + 1] === '*') {
+      const end = trimmed.indexOf('*/', i + 2);
+      if (end < 0) break;
+      i = end + 1;
+      cleaned += ' ';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; cleaned += ' '; continue; }
+    cleaned += ch;
+  }
+  return KEYWORD_STATEMENT_RE.test(cleaned);
+}
 const EDGE_WARNING_RE = /^(\d+) control-flow edge\(s\) remain explicit because a safe source structure was not proven\.$/;
 const LEADING_WS_LEN_RE = /^\s*/;
 const SIDE_EFFECT_OPS = new Set([OP.CALL, OP.STORE, OP.CLOBBER, OP.UNKNOWN, OP.RET, OP.BR, OP.CBR]);
@@ -324,7 +351,7 @@ function analyzeLines(lines) {
       }
       if ((c0 === 99 /* 'c' */ || c0 === 100 /* 'd' */) && CASE_PREFIX_RE.test(trimmed)) {
         info.caseLine[index] = 1;
-      } else if ((c0 === 98 /* 'b' */ || c0 === 99 /* 'c' */) && KEYWORD_STATEMENT_RE.test(trimmed)) {
+      } else if (lineHasControlKeyword(trimmed)) {
         info.keywordLine[index] = 1;
       }
     }
@@ -912,6 +939,7 @@ function loopWrapCandidate(info, labelIndex) {
   shift = body === base ? 1 : 0;
   if (jumpIndex - labelIndex - 1 > MAX_REGION_WALK) return null;
   let depth = 0;
+  let declared = null;
   for (let index = labelIndex + 1; index < jumpIndex; index += 1) {
     info.steps += 1;
     if (info.blank[index]) continue;
@@ -920,6 +948,13 @@ function loopWrapCandidate(info, labelIndex) {
     if (info.caseLine[index]) return null;
     if (!info.labelKind[index] && info.indent[index] < body) return null;
     if (info.keywordLine[index]) return null;
+    if (depth === 0) {
+      const declName = declaredIdentifierOnLine(info.lines[index], info.trim[index]);
+      if (declName) {
+        if (!declared) declared = new Set();
+        declared.add(declName);
+      }
+    }
     const seq = info.braceCache[index];
     if (seq) {
       for (let s = 0; s < seq.length; s += 1) {
@@ -929,6 +964,14 @@ function loopWrapCandidate(info, labelIndex) {
     }
   }
   if (depth !== 0) return null;
+  if (declared && declared.size > 0) {
+    const escapedRe = new RegExp(`\\b(?:${[...declared].join('|')})\\b`);
+    for (let after = jumpIndex + 1; after < info.count; after += 1) {
+      if (info.blank[after] || info.comment[after]) continue;
+      if (escapedRe.test(info.trim[after])) return null;
+    }
+  }
+  if (regionHasEscapingDecl(info, labelIndex + 1, jumpIndex)) return null;
   const last = info.prevSig[jumpIndex - 1];
   if (last >= labelIndex + 1 && info.labelLower[last] != null) return null;
   // A label another jump still addresses has to stay: the loop is entered from

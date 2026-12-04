@@ -98,16 +98,40 @@ export function buildCfg(model, opts) {
 
   const backEdges = [];
 
-  for (const node of nodes) {
-    // ブロックの最後にある「意味のある」命令を終端とする
+  const rawBlocks = model.basicBlocks || [];
+  const allInsns = model.instructions || [];
+  for (let ni = 0; ni < nodes.length; ni++) {
+    const node = nodes[ni];
+    const rawBlock = rawBlocks[ni];
+    // ブロックの最後にある「意味のある」命令を終端とする（スパース範囲でも O(|rows|) / O(log N)）
     let term = null;
-    for (let r = node.endRow; r >= node.startRow; r--) {
-      const insn = insnByRow.get(r);
-      if (insn && !insn.data) { term = insn; break; }
+    if (Array.isArray(rawBlock?.rows) && rawBlock.rows.length > 0) {
+      for (let ri = rawBlock.rows.length - 1; ri >= 0; ri--) {
+        const insn = insnByRow.get(rawBlock.rows[ri]);
+        if (insn && !insn.data) { term = insn; break; }
+      }
+    } else if (node.endRow - node.startRow > allInsns.length) {
+      let lo = 0, hi = allInsns.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (allInsns[mid].row <= node.endRow) lo = mid + 1;
+        else hi = mid;
+      }
+      for (let k = lo - 1; k >= 0; k--) {
+        const insn = allInsns[k];
+        if (insn.row < node.startRow) break;
+        if (!insn.data) { term = insn; break; }
+      }
+    } else {
+      for (let r = node.endRow; r >= node.startRow; r--) {
+        const insn = insnByRow.get(r);
+        if (insn && !insn.data) { term = insn; break; }
+      }
     }
-    // br xN のように、行き先がレジスタで決まる分岐。ここは「分からない」を守る。
-    const indirect = !!term && term.isBranch && !term.isCall &&
-      term.branchTarget == null && !term.isReturn && !term.isConditional;
+    // br xN のように、行き先がレジスタで決まる分岐（間接テールコール・条件付き間接分岐を含む）。
+    const isIndirectTailCall = !!term && term.isCall && term.isTailCall === true && term.branchTarget == null;
+    const indirect = !!term && term.isBranch && (!term.isCall || term.isTailCall === true) &&
+      term.branchTarget == null && !term.isReturn;
     node.terminator = term ? {
       row: term.row, address: term.address, mnemonic: term.mnemonic,
       conditional: !!term.isConditional, isReturn: !!term.isReturn,
@@ -122,6 +146,11 @@ export function buildCfg(model, opts) {
     }
     if (term.isReturn) { node.isExit = true; continue; }
 
+    if (isIndirectTailCall) {
+      node.succ.push({ to: -1, kind: EDGE.UNKNOWN });
+      node.isExit = true;
+      continue;
+    }
     if (term.isCall && term.branchTarget != null) {
       // `markTailCalls` (js/blocks-base.js) classifies a `b` that leaves the
       // function as a tail call. A tail call never returns here, so it has no
@@ -137,6 +166,7 @@ export function buildCfg(model, opts) {
         continue;
       }
       if (next >= 0) node.succ.push({ to: next, kind: EDGE.FALL });
+      else node.isExit = true;
       continue;
     }
 
@@ -159,6 +189,7 @@ export function buildCfg(model, opts) {
     if (indirect) {
       // An unresolved indirect transfer is an unknown boundary, not a proven exit (#5364).
       node.succ.push({ to: -1, kind: EDGE.UNKNOWN });
+      if (term.isConditional && next >= 0) node.succ.push({ to: next, kind: EDGE.FALL });
       continue;
     }
     if (next >= 0) node.succ.push({ to: next, kind: EDGE.FALL });

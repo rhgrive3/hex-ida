@@ -274,9 +274,9 @@ function controller(ir, merge, predecessors, opts, passIndex = null) {
   const hasIdom = (ir.idom?.[merge] != null) || (getBlock(merge)?.idom != null);
   const domView = ir.dominators?.[merge];
   if (hasIdom) {
-    let cur = merge;
+    let cur = ir.idom?.[merge] ?? getBlock(merge)?.idom ?? -1;
     let guard = (ir.blocks?.length || 0) + 2;
-    const seen = new Set();
+    const seen = new Set([merge]);
     while (cur != null && cur >= 0 && guard-- > 0 && !seen.has(cur)) {
       seen.add(cur);
       const block = getBlock(cur);
@@ -298,9 +298,9 @@ function controller(ir, merge, predecessors, opts, passIndex = null) {
     return null;
   }
   const candidates = [];
-  const iterBlocks = domView && typeof domView[Symbol.iterator] === 'function' && blockByIndex
+  const iterBlocks = (domView && typeof domView[Symbol.iterator] === 'function' && blockByIndex
     ? [...domView].map((idx) => blockByIndex.get(idx)).filter(Boolean)
-    : (ir.blocks || []);
+    : (ir.blocks || [])).filter((block) => block && block.index !== merge);
   for (const block of iterBlocks) {
     if (!dominates(ir, block.index, merge)) continue;
     const term = terminal(block);
@@ -695,12 +695,12 @@ function before(ir, block, row, passIndex = null) {
     if (row == null) return list;
     const out = [];
     for (let i = 0; i < list.length; i++) {
-      if (list[i].row < row) out.push(list[i]);
+      if (list[i]?.row == null || list[i].row < row) out.push(list[i]);
     }
     return out;
   }
   return (ir.instructions || [])
-    .filter((i) => i.block === block && (row == null || i.row < row))
+    .filter((i) => i.block === block && (row == null || i?.row == null || i.row < row))
     .sort((a,b) => (b.row ?? -1) - (a.row ?? -1) || (b.id ?? -1) - (a.id ?? -1));
 }
 
@@ -731,6 +731,9 @@ function resolveInner(ir, blockIndex, beforeRow, key, values, opts, engine, acti
   let resultValue = null;
   try {
     for (const inst of before(ir, blockIndex, beforeRow, passIndex)) {
+      if (inst?.row == null && (inst?.op === 'store' || unsafeBarrier(inst, key, expectedBytes, targetLoc))) {
+        return { value:null, cycleTainted:false };
+      }
       if (inst?.op === 'store' && inst.loc?.kind === 'stack' && inst.loc?.key === key) {
         const stored = storeValue(inst, key, values, expectedBytes);
         resultValue = stored || null;
