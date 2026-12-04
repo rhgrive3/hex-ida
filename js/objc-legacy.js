@@ -369,7 +369,7 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
     return bestPartial ? { partial: bestPartial } : null;
   };
 
-  const readShared = (readAddr, readLen, cacheKey) => {
+  const readShared = (readAddr, readLen, cacheKey, allowNeg = true) => {
     if (signal?.aborted) return Promise.resolve(null);
     if (isNegCached(readAddr)) return Promise.resolve(null);
     const existing = inflight.get(cacheKey);
@@ -383,7 +383,7 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
           putSegment(readAddr, buf);
           return buf;
         }
-        markNeg(readAddr, readAddr + 1n);
+        if (allowNeg) markNeg(readAddr, readAddr + 1n);
         return null;
       } finally {
         inflight.delete(cacheKey);
@@ -408,8 +408,12 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
     } else {
       const offInPage = Number(addr % pageSizeBig);
       const want = soft ? Math.max(len, pageBytes - offInPage) : Math.max(len, Math.min(pageBytes, pageBytes - offInPage || pageBytes));
-      const got = await readShared(addr, want, `d:${addr.toString()}:${want}`);
+      let got = await readShared(addr, want, `d:${addr.toString()}:${want}`, want === len);
       if (signal?.aborted) return null;
+      if ((!got || !got.length) && want > len) {
+        got = await readShared(addr, len, `d:${addr.toString()}:${len}`, true);
+        if (signal?.aborted) return null;
+      }
       if (!got || !got.length) return null;
       if (got.length >= len) return got.subarray(0, len);
       if (soft) return got;

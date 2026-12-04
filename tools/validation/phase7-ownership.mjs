@@ -21,6 +21,25 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const MANIFEST_PATH = path.join(ROOT, 'tools/validation/phase-ownership/phase7.json');
 const EXPECTED_LANES = Object.freeze(['p7']);
 const EXACT_CROSS_LANE_BRANCHES = Object.freeze({
+  // PR #9961: exact A5 UI cancellation and class-tree inventory.
+  'fix/ux-analysis-cancel-and-classtree': Object.freeze({
+    inventory: Object.freeze([
+      '.github/workflows/phase7-ownership.yml',
+      'js/app.js',
+      'js/ui/panels/investigation.js',
+      'js/ui/primitives.js',
+      'js/ui/product-base.js',
+      'js/ui/v6-workbench-bridge.js',
+      'tests/registry/common.json',
+      'tests/ux-a5-cancel-classtree-pinpoint.test.mjs',
+      'tools/validation/phase7-ownership.mjs',
+    ]),
+    owned: Object.freeze([
+      '.github/workflows/phase7-ownership.yml',
+      'js/app.js',
+      'tools/validation/phase7-ownership.mjs',
+    ]),
+  }),
   'feat/wo3-evidence-graph-pinpoint': Object.freeze({
     inventory: Object.freeze([
       '.github/workflows/cpp-native-tests.yml',

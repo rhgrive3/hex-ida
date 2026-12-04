@@ -15670,7 +15670,8 @@
     {
       "path": "tests/phase8/performance/budget.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "serial": true
     },
     {
       "path": "tests/phase8/performance/deterministic-transforms.test.mjs",

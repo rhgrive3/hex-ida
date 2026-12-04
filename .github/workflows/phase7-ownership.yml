@@ -280,6 +280,9 @@ jobs:
               --base-sha "$BASE_SHA" \
               --head-sha "$HEAD_SHA")"
             node tools/validation/phase7-ownership.mjs --files-json "$FILES_JSON"
+          elif [[ "$HEAD_REF" == "fix/ux-analysis-cancel-and-classtree" ]]; then
+            # PR #9961: use the same strict whole-inventory route as CircleCI.
+            CIRCLE_BRANCH="$HEAD_REF" node tools/validation/phase7-ownership.mjs --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA"
           elif [[ "$HEAD_REF" == "codex/agy-issue-followup-20260918" ]]; then
             # The agy follow-up combines Phase 7 analysis with multiple
             # independently-owned issue fixes. Enumerate every foreign path
