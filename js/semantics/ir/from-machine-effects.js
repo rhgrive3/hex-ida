@@ -367,7 +367,7 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
       return { valueId: createUnknownValue(effect, machineType, role, reason, machineValue, ordinal), exact: false, reason };
     }
     if (['memory', 'code', 'tls', 'io'].includes(machineValue.kind)) {
-      const lowered = lowerExpression(effect, machineValue.addressExpr, machineValue.kind, `${role}-location`, 0);
+      const lowered = lowerExpression(effect, machineValue.addressExpr, machineValue.kind, `${role}-location-${ordinal}`, 0);
       if (lowered.valueId) {
         return {
           valueId: lowered.valueId,
@@ -387,7 +387,7 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
 
   function rawConstant(effect, value, widthBits, role, ordinal = 0, asAddressSpace = null) {
     const width = positiveInteger(widthBits);
-    if (width == null) return null;
+    if (width == null || width > 4096) return null;
     const integer = primitiveInteger(value);
     if (integer == null) return null;
     if (integer < 0n || integer >= (1n << BigInt(width))) return null;
@@ -691,6 +691,42 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
         origin,
       });
       addIssue('extension-machine-value-width-unproven', ['value'], issueDetail);
+      return;
+    }
+    const expectedIn = (classification.kind === 'unary' || classification.kind === 'trunc' || isExtensionKind) ? 1
+      : (classification.kind === 'binary' || classification.kind === 'compare') ? 2
+      : classification.kind === 'select' ? 3 : null;
+    if (expectedIn != null && (inputs.length !== expectedIn || outputs.length !== 1)) {
+      const arityDetail = { ...issueDetail, expectedInputs: expectedIn, actualInputs: inputs.length, expectedOutputs: 1, actualOutputs: outputs.length };
+      addNode({
+        id: nodeId,
+        kind: 'intrinsic',
+        blockId,
+        inputs,
+        outputs,
+        operator: classification.operator,
+        intrinsic: {
+          inputs,
+          outputs,
+          stateReads: [],
+          stateWrites: [],
+          memoryRead: { scope: 'none' },
+          memoryWrite: { scope: 'none' },
+          controlEffects: [],
+          determinism: 'deterministic',
+          symbolicDetail: 'summary-only',
+        },
+        completeness: 'partial',
+        unknown: {
+          reason: 'value-operation-arity-mismatch',
+          categories: ['value'],
+          knownParts: arityDetail,
+        },
+        attributes: machineAttributes(effect, { machineValueOpcode: operation.opcode }),
+        sourceEffectIds: [effect.sourceEffectId],
+        origin,
+      });
+      addIssue('value-operation-arity-mismatch', ['value'], arityDetail);
       return;
     }
     addNode({
@@ -1065,6 +1101,10 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
         emitUnknownEffects(effect, 'branch-target-missing', ['control'], { control });
         return;
       }
+      if (rawTargets.length !== 1) {
+        emitUnknownEffects(effect, 'branch-target-not-single', ['control'], { control });
+        return;
+      }
       const targets = rawTargets.map((target, index) => ensureControlTargetBlock(target, `branch-${index}`));
       const nodeId = nodeIdFor(effect, 'branch-control');
       addNode({
@@ -1081,8 +1121,10 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
     if (control.kind === 'conditional-branch') {
       const conditionId = resolveControlCondition(effect, control.condition);
       const rawTargets = control.targets?.length ? [...control.targets] : control.target == null ? [] : [control.target];
-      if (control.fallthrough != null) rawTargets.push(control.fallthrough);
-      else rawTargets.push({ kind: 'fallthrough-continuation', instructionId: bundle.instructionId });
+      if (rawTargets.length < 2) {
+        if (control.fallthrough != null) rawTargets.push(control.fallthrough);
+        else rawTargets.push({ kind: 'fallthrough-continuation', instructionId: bundle.instructionId });
+      }
       if (!conditionId || rawTargets.length !== 2) {
         emitUnknownEffects(effect, 'conditional-branch-not-fully-representable', ['control'], { control });
         return;

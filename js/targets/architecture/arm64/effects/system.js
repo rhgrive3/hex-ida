@@ -624,7 +624,7 @@ function sysOperandShapeValid(ops) {
 
 function operandShapeFailure(instruction, mnemonic, ops) {
   if (BARRIERS.has(mnemonic)) {
-    if (ops.length === 0) return null;
+    if (ops.length === 0) return mnemonic === 'isb' ? null : { reason:`${mnemonic}-operand-shape-invalid`, categories:['other'] };
     if (ops.length !== 1) return { reason:`${mnemonic}-operand-shape-invalid`, categories:['other'] };
     const op = ops[0];
     if (op?.k === 'imm') {

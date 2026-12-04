@@ -254,8 +254,9 @@ function normalizeOperand(input, index, mode, instructionAddressSizeBits = null)
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('x86-decoded-instruction-invalid-operand');
   const type = token(input.type ?? input.kind ?? 'invalid', 'x86-decoded-instruction-invalid-operand-type').toLowerCase();
   if (!OPERAND_TYPES.has(type)) throw new TypeError('x86-decoded-instruction-invalid-operand-type');
-  const widthBits = input.widthBits == null ? null : integer(input.widthBits, 'x86-decoded-instruction-invalid-operand-width', { min:1, max:4096 });
-  const common = { index, type, access:accessOf(input.access), ...(widthBits == null ? {} : { widthBits }) };
+  const rawWidthBits = input.widthBits === 0 ? null : input.widthBits;
+  const widthBits = rawWidthBits == null ? null : integer(rawWidthBits, 'x86-decoded-instruction-invalid-operand-width', { min:1, max:4096 });
+  const common = { index, type, access:accessOf(input.access), widthBits };
   if (type === 'register') {
     let register = registerOf(input.register ?? input.registerId ?? input.name, 'x86-decoded-instruction-unknown-register', { decoderRegisterCode:input.registerCode ?? input.register?.decoderRegisterCode, widthBits });
     if (widthBits != null && widthBits !== register.viewBits) {
@@ -326,17 +327,34 @@ function prefixBytesOf(input, code, maxLength = 15) {
   return bytes;
 }
 
-function normalizePrefixState(input = {}) {
+const LEGACY_PREFIX_BYTES = new Set([0xf0, 0xf2, 0xf3, 0x2e, 0x36, 0x3e, 0x26, 0x64, 0x65, 0x66, 0x67]);
+
+function rawRexByte(rawBytes) {
+  if (!rawBytes || rawBytes.length === 0) return null;
+  let cursor = 0;
+  while (cursor < rawBytes.length && LEGACY_PREFIX_BYTES.has(rawBytes[cursor])) cursor += 1;
+  if (cursor < rawBytes.length && rawBytes[cursor] >= 0x40 && rawBytes[cursor] <= 0x4f) {
+    return rawBytes[cursor];
+  }
+  return null;
+}
+
+function normalizePrefixState(input = {}, rawBytes = null) {
   const legacy = prefixBytesOf(input.legacy, 'x86-decoded-instruction-invalid-legacy-prefix-byte');
   if (legacy.length > 4) throw new TypeError('x86-decoded-instruction-too-many-legacy-prefixes');
   // REX prefixes occupy exactly 0x40-0x4F (Intel SDM Vol. 2A, opcode map
   // 40H-4FH): any other byte is not a REX prefix and must never be retained
   // as canonical prefix authority (#6037).
-  const rex = input.rex == null ? null : integer(input.rex, 'x86-decoded-instruction-invalid-rex', { min:0x40, max:0x4f });
+  let rex = input.rex == null ? null : integer(input.rex, 'x86-decoded-instruction-invalid-rex', { min:0x40, max:0x4f });
   const vector = input.vector == null ? null : Object.freeze({
     kind:text(input.vector.kind, 'x86-decoded-instruction-vector-prefix-kind'),
     bytes:prefixBytesOf(input.vector.bytes, 'x86-decoded-instruction-invalid-vector-prefix-byte'),
   });
+  // Capstone synthesizes rex=0x40 on VEX/EVEX instructions even when no REX
+  // byte exists in rawBytes. Preserve rex only if an actual REX byte is present.
+  if (vector != null && rex != null && rawBytes != null && rawRexByte(rawBytes) == null) {
+    rex = null;
+  }
   return Object.freeze({ legacy, rex, vector });
 }
 
@@ -407,7 +425,7 @@ export function createX86DecodedInstruction(input = {}) {
       ...(rawAddressSizeBits == null || rawAddressSizeBits === 0
         ? {}
         : { addressSizeBits:addressSizeBitsOf(rawAddressSizeBits, mode) }),
-      prefixes:normalizePrefixState(rawDetail.prefixes ?? input.prefixes),
+      prefixes:normalizePrefixState(rawDetail.prefixes ?? input.prefixes, rawBytes),
       operandCount,
       operands:Object.freeze(operands),
       implicitReads:Object.freeze((rawDetail.implicitReads ?? input.implicitReads ?? []).map((value, index) => registerOf(value, 'x86-decoded-instruction-unknown-implicit-read', { decoderRegisterCode:rawDetail.implicitReadCodes?.[index] }))),

@@ -475,7 +475,7 @@ function laneEffects(instruction, context, mnemonic, ops) {
     // 64-bit) element forms exist; a lane-to-lane source is INS and any other
     // element width is unencodable, so both stay explicitly unsupported.
     if (mnemonic === 'fmov') {
-      if (dstInfo.elementBits !== 32 && dstInfo.elementBits !== 64) return partial(instruction, context, 'fmov-element-width-unavailable');
+      if ((dstInfo.elementBits !== 32 && dstInfo.elementBits !== 64) || dstInfo.index === 0) return partial(instruction, context, 'fmov-element-width-unavailable');
       if (gpWidth(src) !== dstInfo.elementBits) return partial(instruction, context, 'fmov-general-source-unavailable');
     }
     let sourceInfo = null;
@@ -513,6 +513,9 @@ function laneEffects(instruction, context, mnemonic, ops) {
       const valid = (dstBits === 32 && (srcInfo.elementBits === 8 || srcInfo.elementBits === 16))
         || (dstBits === 64 && [8,16,32].includes(srcInfo.elementBits));
       if (!valid) return partial(instruction, context, `${mnemonic}-extension-width-invalid`);
+    } else if (mnemonic === 'mov') {
+      const valid = (dstBits === 32 && srcInfo.elementBits === 32) || (dstBits === 64 && srcInfo.elementBits === 64);
+      if (!valid) return partial(instruction, context, `${mnemonic}-move-width-invalid`);
     } else {
       const valid = (dstBits === 32 && [8,16,32].includes(srcInfo.elementBits)) || (dstBits === 64 && srcInfo.elementBits === 64);
       if (!valid) return partial(instruction, context, `${mnemonic}-move-width-invalid`);

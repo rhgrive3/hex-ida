@@ -117,7 +117,9 @@ export class PatchSet {
     const probe = new PatchSet();
     probe.add(fileOffset, before, after, meta);
     const [item] = probe.list();
-    this.disabled.set(item.offset.toString(), item);
+    const key = item.offset.toString();
+    this.items.delete(key);
+    this.disabled.set(key, item);
     this.version++;
   }
   at(fileOffset) { return this.items.get(integerBigInt(fileOffset, 'fileOffset').toString()) || null; }

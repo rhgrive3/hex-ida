@@ -43,7 +43,7 @@ const SIMD_VECTOR_PP=new Map([
   ...[...PACKED_ARITHMETIC.keys(),...PACKED_COMPARE.keys(),...PACKED_SHIFT.keys(),'pshufd','punpckldq','pandn'].map((name)=>[name,1]),
 ]);
 
-const SIMD_LEGACY_PREFIX_BYTES=new Set([0x26,0x2e,0x36,0x3e,0x64,0x65,0x66,0x67,0xf0,0xf2,0xf3]);
+const SIMD_LEGACY_PREFIX_BYTES=new Set([0x26,0x2e,0x36,0x3e,0x64,0x65,0x67]);
 
 function rawVectorPrefixMatches(instruction,encoding){
   if(encoding.kind!=='vex')return true;
@@ -158,7 +158,7 @@ export function liftX86SimdEffects(instruction, context = {}) {
   if (family === 'vzeroupper') {
     const check = validateEncoding(ctx, family);
     if (check.error) return check.error;
-    if (check.encoding.kind !== 'vex' || check.encoding.vectorWidthBits !== 128) return ctx.partial('x86-vzeroupper-encoding-unmodelled', ['registers', 'other']);
+    if (check.encoding.kind !== 'vex' || check.encoding.vectorWidthBits !== 128 || check.encoding.encodedVvvv !== 15) return ctx.partial('x86-vzeroupper-encoding-unmodelled', ['registers', 'other']);
     for (let index = 0; index < 16; index += 1) {
       const physical = x86RegisterOperand(`ymm${index}`), old = ctx.readRegister(physical);
       if (!old) return ctx.partial('x86-vzeroupper-register-state-unmodelled', ['registers']);
