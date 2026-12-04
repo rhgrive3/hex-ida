@@ -920,7 +920,8 @@ test('WORDS: adrp + add / adrp + ldr でアドレスを組み立てられる', (
 });
 
 test('WORDS: 分からない語は分類しない（でっちあげない）', () => {
-  eq(W.classifyWord(0), W.KIND.OTHER, '0 埋めは命令として数えない');
+  eq(W.classifyWord(0), W.KIND.TRAP, 'udf #0 (0x0) は TRAP として分類する');
+  eq(W.classifyWord(0xffffffff), W.KIND.OTHER, '未定義の語は命令として分類しない');
   eq(W.decodeWord(0, PC).target, null);
   eq(W.classifyWord(0x0000abcd), W.KIND.TRAP, 'udf を見落としている');
   // どんな 32 ビットでも、落ちずに何かしらの分類を返す

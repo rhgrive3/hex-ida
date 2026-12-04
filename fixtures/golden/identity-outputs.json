@@ -3,8 +3,8 @@
     "binary": "macho-sample-arm64",
     "kind": "fnv64ByteView",
     "inputLen": 252,
-    "low": 3585297279,
-    "high": 2224909344,
+    "low": 2886895881,
+    "high": 2533850750,
     "stableDigestHex": "257e81e5a520269ac73df1902ece3a65",
     "stableStringify": "{\"a\":[1,0,null,true,\"hex\"],\"b\":2,\"c\":{\"y\":8,\"z\":9}}"
   },

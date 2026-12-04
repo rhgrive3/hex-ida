@@ -976,7 +976,10 @@ test('1.4 standalone worker-legacy.js keeps 0B canonical-kind inlining gated whe
   assert.equal(fullScan.kinds[2], K.SHIFT, 'full worker.js must canonicalize EXTR -> SHIFT');
   assert.equal(fullScan.kinds[3], K.FCONV, 'full worker.js must canonicalize fixed-point SCVTF -> FCONV');
   assert.equal(fullScan.kinds[4], K.ARITH, 'full worker.js must canonicalize SVE ADD -> ARITH');
-  assert.notEqual(standaloneScan.kinds[0], K.TRAP, 'standalone worker-legacy.js must NOT apply __crossBinaryExactKind');
+  assert.equal(standaloneScan.kinds[0], K.TRAP, 'standalone worker-legacy.js classifies UDF #0 natively as KIND.TRAP');
+  assert.notEqual(standaloneScan.kinds[1], K.LOGIC, 'standalone worker-legacy.js must NOT apply __crossBinaryExactKind to BICS WZR');
+  assert.notEqual(standaloneScan.kinds[2], K.SHIFT, 'standalone worker-legacy.js must NOT apply __crossBinaryExactKind to EXTR');
+  assert.notEqual(standaloneScan.kinds[4], K.ARITH, 'standalone worker-legacy.js must NOT apply __crossBinaryExactKind to SVE ADD');
 });
 
 test('1.5 dataInCode ranges skipped in scanProgram (with unaligned span reason) and preserved in valueShapes', async () => {

@@ -43,7 +43,7 @@ concurrency:
 
 jobs:
   exact-candidate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -55,6 +55,30 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --no-audit --no-fund
+      - name: Install the frozen native proof toolchain
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18)
+          frozen_present() {
+            local tool out
+            for tool in "${frozen_tools[@]}"; do
+              [[ -x "$tool" ]] || return 1
+            done
+            out="$(/usr/bin/clang-18 --version 2>&1)" || return 1
+            grep -Eq 'clang version 18[.]' <<<"$out"
+          }
+          if frozen_present; then
+            echo "Frozen LLVM 18 toolchain already present; skipping apt."
+          else
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 llvm-18
+          fi
+          {
+            echo "CLANG=/usr/bin/clang-18"
+            echo "CLANGXX=/usr/bin/clang++-18"
+            echo "LD_LLD=/usr/bin/ld.lld-18"
+          } >> "$GITHUB_ENV" 
       - name: Verify exact Stage 1 candidate
         env:
           VERIFY_SHA: ${{ inputs.expect_sha || github.sha }}

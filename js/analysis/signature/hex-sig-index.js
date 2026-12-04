@@ -372,15 +372,11 @@ export class HexSigIndex {
       );
       const entryTailLen = entry.tailLen ?? 0;
       const entryCrc16 = entry.crc16 ?? entry.tailCrc16;
-      if (patternMatched && entryTailLen > 0) {
-        if (query.crc16 === undefined || entryCrc16 === undefined || query.crc16 !== entryCrc16) {
-          continue;
-        }
-      }
       const crcMatched = patternMatched && (
         !(entryTailLen > 0)
         || (query.crc16 !== undefined && entryCrc16 !== undefined && query.crc16 === entryCrc16)
       );
+      const verifiedPatternMatched = patternMatched && crcMatched;
 
       const scored = scoreHexSigPair(qFp, entry.fingerprint || {});
       let score = scored.total;
@@ -391,7 +387,7 @@ export class HexSigIndex {
         layerMask |= 1;
       }
 
-      const patLen = patternMatched ? Math.min(HEXSIG_PATTERN_LEN, entryPrologueLen) : 0;
+      const patLen = verifiedPatternMatched ? Math.min(HEXSIG_PATTERN_LEN, entryPrologueLen) : 0;
       const bestSym = bestIdx >= 0 ? this.entries[bestIdx]?.symbolName : null;
       const sameAsBest = bestSym != null && entry.symbolName === bestSym;
 
@@ -407,7 +403,7 @@ export class HexSigIndex {
         bestIdx = idx;
         bestScore = score;
         bestLayerMask = layerMask;
-        bestSL1 = Math.max(scored.sL1, patternMatched ? 300 : 0);
+        bestSL1 = Math.max(scored.sL1, verifiedPatternMatched ? 300 : 0);
         bestExactPattern = patternMatched && crcMatched;
       } else if (patLen === bestPatternLen && !sameAsBest && score > secondScore) {
         secondIdx = idx;
