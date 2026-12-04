@@ -8,24 +8,36 @@ const FILE_OFFSET = 0x100;
 const PDATA_RVA = 0x1040;
 const XDATA_RVA = 0x1080;
 const BEGIN_RVA = 0x1100;
+const CODE_FILE_OFFSET = 0x200;
+const FUNCTION_SIZE = 16;
 
 function writeU32(bytes, offset, value) {
   new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setUint32(offset, value >>> 0, true);
 }
 
 function makeImage(fileSize) {
-  const section = {
+  const unwindSection = {
     index: 1,
     address: IMAGE_BASE + BigInt(SECTION_RVA),
-    size: 0x1000n,
+    size: BigInt(fileSize),
     fileOffset: BigInt(FILE_OFFSET),
     fileSize: BigInt(fileSize),
+    perms: { read: true, write: false, execute: false },
+  };
+  // Back the function independently so the .xdata mapping can still end
+  // exactly where each header-layout case intends.
+  const codeSection = {
+    index: 2,
+    address: IMAGE_BASE + BigInt(BEGIN_RVA),
+    size: BigInt(FUNCTION_SIZE),
+    fileOffset: BigInt(CODE_FILE_OFFSET),
+    fileSize: BigInt(FUNCTION_SIZE),
     perms: { read: true, write: false, execute: true },
   };
   return {
     imageBase: IMAGE_BASE,
     bits: 64,
-    sections: [section],
+    sections: [unwindSection, codeSection],
     segments: [],
     metadata: {},
     warnings: [],
@@ -36,14 +48,16 @@ function makeImage(fileSize) {
     libraries: [],
     sectionAt(address) {
       const a = BigInt(address);
-      return a >= section.address && a < section.address + section.size ? section : null;
+      return this.sections.find(section => a >= section.address && a < section.address + section.size) ?? null;
     },
   };
 }
 
 function runArm64Xdata({ header, xdataAvailable, codeBytes = [], codeOffset = 4 }) {
   const fileSize = (XDATA_RVA - SECTION_RVA) + xdataAvailable;
-  const bytes = new Uint8Array(FILE_OFFSET + fileSize);
+  const bytes = new Uint8Array(CODE_FILE_OFFSET + FUNCTION_SIZE);
+  for (let i = 0; i < FUNCTION_SIZE - 4; i += 4) writeU32(bytes, CODE_FILE_OFFSET + i, 0xd503201f); // nop
+  writeU32(bytes, CODE_FILE_OFFSET + FUNCTION_SIZE - 4, 0xd65f03c0); // ret
   const at = (rva) => FILE_OFFSET + (rva - SECTION_RVA);
   writeU32(bytes, at(PDATA_RVA), BEGIN_RVA);
   writeU32(bytes, at(PDATA_RVA) + 4, XDATA_RVA);
