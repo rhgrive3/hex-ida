@@ -48,6 +48,9 @@ jobs:
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           languages: javascript-typescript
+          # The TRAP cache (about 8 GiB per run) was never read on this repository:
+          # the run log says "Skipping downloading of TRAP caches". Turn it off.
+          trap-caching: false
 
       - name: Analyze
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4

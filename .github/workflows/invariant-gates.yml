@@ -137,7 +137,7 @@ jobs:
   check-shards:
     name: check-${{ matrix.name }}
     needs: plan
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -149,6 +149,7 @@ jobs:
         with:
           ref: ${{ inputs.sha || github.sha }}
           fetch-depth: 0
+          filter: blob:none
 
       - name: Assert exact target SHA
         env:
@@ -172,18 +173,71 @@ jobs:
       # Chromium/WebKit sessions, Phase 8 UI). Without the pinned Playwright
       # browsers those files exit 1 before testing anything, which kept every
       # main push red since 2026-09.
+      # Browser binaries depend only on the lockfile, so they are cached per lockfile.
+      # System packages are never cached: install-deps still runs on a cache hit.
+      - name: Read runner image identity
+        id: runner-image
+        run: echo "os=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
+
+      # Restore everywhere, save only from trusted main pushes: a
+      # workflow_dispatch may check out an arbitrary SHA, and its code must not
+      # be able to seed browser binaries that later main runs execute.
+      - name: Restore pinned Playwright browsers
+        id: playwright-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.runner-image.outputs.os }}-${{ hashFiles('package-lock.json') }}
+
       - name: Install pinned Playwright browsers
         id: browsers
-        run: npx --no-install playwright install --with-deps chromium webkit
+        env:
+          PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [[ "$PLAYWRIGHT_CACHE_HIT" == "true" ]]; then
+            npx --no-install playwright install-deps chromium webkit
+          else
+            npx --no-install playwright install --with-deps chromium webkit
+          fi
+      - name: Save pinned Playwright browsers (main push only)
+        if: ${{ github.event_name == 'push' && steps.playwright-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
 
       # Phase 5 and MachineEffects native-oracle proofs are intentionally pinned to
       # LLVM/Clang 18. Any lane that can execute either contract must provision it.
       - name: Install the frozen native proof toolchain
         if: matrix.frozenToolchain == 'true'
+        timeout-minutes: 8
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y clang-18 lld-18 llvm-18
+          # Reuse the frozen LLVM 18 binaries when the runner already has them.
+          # Otherwise install only the exact packages, without recommends (no gate
+          # uses llvm-18-dev or the clang runtime). Every binary is then run and
+          # its version is checked before the job continues.
+          frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18)
+          frozen_present() {
+            local tool out
+            for tool in "${frozen_tools[@]}"; do
+              [[ -x "$tool" ]] || return 1
+            done
+            out="$(/usr/bin/clang-18 --version 2>&1)" || return 1
+            grep -Eq 'clang version 18[.]' <<<"$out"
+          }
+          if frozen_present; then
+            echo "Frozen LLVM 18 toolchain already present; skipping apt."
+          else
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 llvm-18
+          fi
+          for tool in "${frozen_tools[@]}"; do
+            out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
+            grep -Eq '(version|LLD) 18[.]' <<<"$out" || { echo "::error::$tool is not LLVM 18"; exit 1; }
+            echo "$tool: $(grep -m1 -E 'version|LLD' <<<"$out")"
+          done
           # Pin the unversioned names too. On ubuntu-26.04 runners `clang++` /
           # `ld.lld` are a newer LLVM, so Phase 7 C++ fixtures (CLANGXX/LD_LLD)
           # and compiler-truth tests (CLANG) were built by a different compiler

@@ -55,6 +55,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          filter: blob:none
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -147,6 +148,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          filter: blob:none
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -154,8 +156,12 @@ jobs:
       - run: npm ci
       - name: Build secure userscript runtime
         run: npm run userscript:build
-      - name: Install matching Playwright package
-        run: npm install --no-save --save-exact playwright@1.65.1
+      # package.json and package-lock.json pin playwright 1.65.1 exactly, so the
+      # `npm ci` above already installed it. Verify the version; do not reinstall.
+      - name: Verify matching Playwright package
+        run: |
+          set -euo pipefail
+          node -e "const v = JSON.parse(require('fs').readFileSync('node_modules/playwright/package.json', 'utf8')).version; if (v !== '1.65.1') { throw new Error('playwright ' + v + ' is not 1.65.1'); } console.log('playwright ' + v);"
       - name: Verify pinned Chromium and WebKit image
         shell: bash
         run: |

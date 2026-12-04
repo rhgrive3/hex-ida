@@ -50,12 +50,16 @@ for (const lane of ['analysis-proof', 'repo-regression']) {
   assert.match(block, /machineEffectsPrereqs: 'true'/, `${lane} must run MachineEffects preflight`);
 }
 assert.match(invariant, /fetch-depth: 0/);
+assert.match(invariant, /filter: blob:none/, 'invariant checkout must keep full history with blob:none');
+assert.match(invariant, /runs-on: ubuntu-24\.04/, 'invariant check-shards must pin the runner that ships Clang 18');
 assert.match(invariant, /node tools\/validation\/machine-effects\/prerequisites\.mjs/);
 
 for (const workflow of ['stage2-nonphysical-closure.yml', 'stage2-release-validation.yml']) {
   const source = fs.readFileSync(path.join(ROOT, '.github/workflows', workflow), 'utf8');
   assert.match(source, /fetch-depth: 0/, `${workflow} must keep full Git history`);
-  assert.match(source, /apt-get install -y clang-18 lld-18 llvm-18/, `${workflow} must provision LLVM 18`);
+  assert.match(source, /filter: blob:none/, `${workflow} must keep full history with blob:none`);
+  assert.match(source, /runs-on: ubuntu-24\.04/, `${workflow} must pin the runner that ships Clang 18`);
+  assert.match(source, /apt-get install -y -qq --no-install-recommends clang-18 lld-18 llvm-18/, `${workflow} must provision LLVM 18`);
   assert.match(source, /node tools\/validation\/machine-effects\/prerequisites\.mjs/, `${workflow} must validate MachineEffects prerequisites`);
 }
 

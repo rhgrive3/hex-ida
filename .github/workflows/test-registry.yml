@@ -38,7 +38,7 @@ jobs:
   pr-full:
     if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     name: registry pr-full (${{ matrix.shard }}/4)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -49,6 +49,7 @@ jobs:
         with:
           ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Assert exact target SHA
         env:
@@ -63,10 +64,33 @@ jobs:
       # pinned to LLVM/Clang 18 (same as invariant-gates.yml) and historical
       # Git-object prerequisites, so these jobs need a full checkout too.
       - name: Install the frozen native proof toolchain
+        timeout-minutes: 8
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-18 lld-18 llvm-18
+          # Reuse the frozen LLVM 18 binaries when the runner already has them.
+          # Otherwise install only the exact packages, without recommends (no gate
+          # uses llvm-18-dev or the clang runtime). Every binary is then run and
+          # its version is checked before the job continues.
+          frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18)
+          frozen_present() {
+            local tool out
+            for tool in "${frozen_tools[@]}"; do
+              [[ -x "$tool" ]] || return 1
+            done
+            out="$(/usr/bin/clang-18 --version 2>&1)" || return 1
+            grep -Eq 'clang version 18[.]' <<<"$out"
+          }
+          if frozen_present; then
+            echo "Frozen LLVM 18 toolchain already present; skipping apt."
+          else
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 llvm-18
+          fi
+          for tool in "${frozen_tools[@]}"; do
+            out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
+            grep -Eq '(version|LLD) 18[.]' <<<"$out" || { echo "::error::$tool is not LLVM 18"; exit 1; }
+            echo "$tool: $(grep -m1 -E 'version|LLD' <<<"$out")"
+          done
           {
             echo "CLANG=/usr/bin/clang-18"
             echo "CLANGXX=/usr/bin/clang++-18"
@@ -87,13 +111,14 @@ jobs:
   nightly:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     name: registry nightly
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.sha || github.sha }}
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
@@ -104,10 +129,33 @@ jobs:
       # pinned to LLVM/Clang 18 (same as invariant-gates.yml) and historical
       # Git-object prerequisites, so these jobs need a full checkout too.
       - name: Install the frozen native proof toolchain
+        timeout-minutes: 8
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-18 lld-18 llvm-18
+          # Reuse the frozen LLVM 18 binaries when the runner already has them.
+          # Otherwise install only the exact packages, without recommends (no gate
+          # uses llvm-18-dev or the clang runtime). Every binary is then run and
+          # its version is checked before the job continues.
+          frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18)
+          frozen_present() {
+            local tool out
+            for tool in "${frozen_tools[@]}"; do
+              [[ -x "$tool" ]] || return 1
+            done
+            out="$(/usr/bin/clang-18 --version 2>&1)" || return 1
+            grep -Eq 'clang version 18[.]' <<<"$out"
+          }
+          if frozen_present; then
+            echo "Frozen LLVM 18 toolchain already present; skipping apt."
+          else
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 llvm-18
+          fi
+          for tool in "${frozen_tools[@]}"; do
+            out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
+            grep -Eq '(version|LLD) 18[.]' <<<"$out" || { echo "::error::$tool is not LLVM 18"; exit 1; }
+            echo "$tool: $(grep -m1 -E 'version|LLD' <<<"$out")"
+          done
           {
             echo "CLANG=/usr/bin/clang-18"
             echo "CLANGXX=/usr/bin/clang++-18"

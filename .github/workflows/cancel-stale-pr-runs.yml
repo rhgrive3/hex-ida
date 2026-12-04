@@ -1,6 +1,16 @@
 name: Cancel stale PR workflow runs
 
+# Cancels queued/in-progress runs whose PR head is no longer open.
+#   pull_request closed : sweep of pull_request runs, plus queued workflow_dispatch
+#                         runs on the exact head of the PR that just closed.
+#   push main (this file): keeps the trigger itself deployed.
+#   workflow_dispatch   : manual sweep of pull_request runs.
+# Never cancelled: runs on main, runs of any open PR head (same repository or
+# fork, by branch or by SHA), and manual runs that already started.
+
 on:
+  pull_request:
+    types: [closed]
   push:
     branches: [main]
     paths:
@@ -9,7 +19,6 @@ on:
 
 permissions:
   actions: write
-  contents: read
   pull-requests: read
 
 concurrency:
@@ -18,6 +27,8 @@ concurrency:
 
 jobs:
   cancel-stale:
+    # Pull requests from forks get a read-only token, which cannot cancel runs.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -29,6 +40,12 @@ jobs:
             const repo = context.repo.repo;
             const sameRepo = `${owner}/${repo}`;
 
+            // Present only for pull_request events: the PR that just closed.
+            const closedPr = context.payload.pull_request || null;
+            const closedHeadSha = closedPr?.head?.sha || '';
+            const closedHeadRef = closedPr?.head?.ref || '';
+            const closedHeadRepo = closedPr?.head?.repo?.full_name || '';
+
             const openPrs = await github.paginate(github.rest.pulls.list, {
               owner,
               repo,
@@ -36,17 +53,20 @@ jobs:
               per_page: 100,
             });
 
+            // Fork heads are keyed by their own repository, so a fork branch never
+            // matches a same-repository head with the same name. Open PR head SHAs
+            // are protected too, which covers runs whose PR list is empty (forks).
             const keepHeads = new Set([`${sameRepo}\0main`]);
+            const keepShas = new Set();
             const keepPrNumbers = new Set();
             for (const pr of openPrs) {
               keepPrNumbers.add(pr.number);
-              if (pr.head.repo?.full_name === sameRepo && pr.head.ref) {
-                keepHeads.add(`${sameRepo}\0${pr.head.ref}`);
-              }
+              if (pr.head?.sha) keepShas.add(pr.head.sha);
+              if (pr.head?.ref) keepHeads.add(`${pr.head.repo?.full_name || ''}\0${pr.head.ref}`);
             }
 
             core.info(`Open PRs: ${[...keepPrNumbers].join(', ') || '(none)'}`);
-            core.info(`Protected same-repository heads: ${[...keepHeads].map((key) => key.replace('\0', ':')).join(', ')}`);
+            core.info(`Protected heads: ${[...keepHeads].map((key) => key.replace('\0', ':')).join(', ')}`);
 
             const candidates = [];
             for (const status of ['queued', 'in_progress', 'waiting', 'pending']) {
@@ -64,6 +84,29 @@ jobs:
               }
             }
 
+            // workflow_dispatch runs are candidates only on the exact head of the PR that
+            // just closed, and only while still queued. Manual release proofs on main or
+            // on other branches, and dispatch runs already in progress, are never touched.
+            if (closedHeadSha) {
+              for (const status of ['queued', 'waiting', 'pending']) {
+                try {
+                  const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
+                    owner,
+                    repo,
+                    event: 'workflow_dispatch',
+                    head_sha: closedHeadSha,
+                    status,
+                    per_page: 100,
+                  });
+                  candidates.push(...runs.filter((run) =>
+                    run.head_branch === closedHeadRef &&
+                    (run.head_repository?.full_name || '') === closedHeadRepo));
+                } catch (error) {
+                  core.info(`Dispatch status ${status} is not available on this API path: ${error.message}`);
+                }
+              }
+            }
+
             const byId = new Map(candidates.map((run) => [run.id, run]));
             let cancelled = 0;
             let preserved = 0;
@@ -78,10 +121,10 @@ jobs:
               const branch = run.head_branch || '';
               const headRepository = run.head_repository?.full_name || '';
               const linkedOpenPr = (run.pull_requests || []).some((pr) => keepPrNumbers.has(pr.number));
-              const protectedSameRepoHead = headRepository
-                ? keepHeads.has(`${headRepository}\0${branch}`)
-                : false;
-              if (protectedSameRepoHead || linkedOpenPr) {
+              const openPrHead = keepShas.has(run.head_sha);
+              // Unknown repository and main are always kept.
+              const protectedHead = !headRepository || branch === 'main' || keepHeads.has(`${headRepository}\0${branch}`);
+              if (protectedHead || linkedOpenPr || openPrHead) {
                 core.info(`KEEP ${run.id} ${headRepository || '(unknown-repo)'}:${branch} ${run.name}`);
                 preserved++;
                 continue;
@@ -89,7 +132,7 @@ jobs:
 
               try {
                 await github.rest.actions.cancelWorkflowRun({ owner, repo, run_id: run.id });
-                core.info(`CANCEL ${run.id} ${headRepository || '(unknown-repo)'}:${branch} ${run.name}`);
+                core.info(`CANCEL ${run.id} ${headRepository}:${branch} ${run.name}`);
                 cancelled++;
               } catch (error) {
                 if (error.status === 409) {
