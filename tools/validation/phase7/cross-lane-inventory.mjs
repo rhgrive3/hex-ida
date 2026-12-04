@@ -27,6 +27,7 @@ export const CROSS_LANE_ROUTES = Object.freeze({
   // Keep the foreign surface exact; the Phase 7 manifest remains unchanged.
   "fix/main-green": Object.freeze([
     "tests/decompiler/tier-telemetry.test.mjs",
+    "tests/phase8/substrate/rewrite-registry.test.mjs",
     "tests/phase8/substrate/vertical.test.mjs",
     "tests/registry/common.json",
     ".circleci/config.yml",
