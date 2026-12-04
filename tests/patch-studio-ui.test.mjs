@@ -498,3 +498,22 @@ test('undoToast button routes through shared chronological app.undoEdit() path',
     assert.equal(app.patches.size, 0, 'second click undid Patch A');
   } finally { setLang('ja'); env.restore(); }
 });
+
+
+test('patch toast from a prior binary cannot undo edits in the new binary', async () => {
+  const env = installDom();
+  setLang('en');
+  try {
+    const { stagePatchText } = await import('../js/tools-base.js');
+    const { app } = makeApp();
+    let undone = 0;
+    app.undoEdit = () => { undone++; };
+    assert.equal((await stagePatchText(app, 0x1000n, 'nop')).ok, true);
+    const action = env.overlays.querySelector('.toast-action') || document.body.querySelector('.toast-action');
+    assert.ok(action);
+    app.backend.gen++;
+    app.patches = new PatchSet();
+    action.click();
+    assert.equal(undone, 0);
+  } finally { setLang('ja'); env.restore(); }
+});

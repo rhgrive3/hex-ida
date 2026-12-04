@@ -2125,7 +2125,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
  * Shared by the editor, one-tap menu actions and keyboard shortcuts.
  * Returns { ok:true, offset } | { ok:false, error } | { stale:true }.
  */
-async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = false, lines = null, source = null, replacing = null, snap = null, sheet = null }) {
+async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = false, lines = null, source = null, snap = null, sheet = null }) {
   const file = app.store.get('file');
   const valid = rawHex
     ? validatePatchRange(region, addr, bytes.length, file && file.size, false)
@@ -2133,10 +2133,6 @@ async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = 
       ? validatePatchRange(region, addr, bytes.length, file && file.size, true)
       : validateMultiInstructionPatchRange(region, addr, bytes.length, file && file.size));
   if (valid.error) return { ok: false, error: pick(valid.error, valid.errorEn || valid.error) };
-  const prevPatch = app.patches?.listAll?.().find((item) => item.offset === valid.fileOffset) || app.patches?.at?.(valid.fileOffset) || null;
-  // Replacing our own patch at the same start: drop it first so "before"
-  // stays the original file bytes and the new patch may change length.
-  const replaced = prevPatch || (replacing && replacing.offset === valid.fileOffset ? replacing : null);
   const before = await app.backend.readAt(addr, bytes.length)
     .then((r) => (r && r.found ? r.bytes : null)).catch(() => null);
   if (snap && !isAppEpochCurrent(app, snap, sheet)) return { stale: true };
@@ -2145,16 +2141,10 @@ async function stageInstructionPatch(app, { addr, region, bytes, text, rawHex = 
   if (Array.isArray(lines) && lines.every((x) => typeof x === 'string')) meta.lines = lines.slice();
   if (source) meta.source = source;
   try {
-    if (replaced) app.patches.remove(replaced.offset);
-    try {
-      app.patches.add(valid.fileOffset, before, bytes, meta);
-    } catch (err) {
-      if (replaced) {
-        if (replaced.enabled === false) app.patches.addDisabled(replaced.offset, replaced.before, replaced.after, replaced);
-        else app.patches.add(replaced.offset, replaced.before, replaced.after, replaced);
-      }
-      throw err;
-    }
+    // Snapshot the actual predecessor after the asynchronous read. PatchSet.add
+    // validates before mutating and atomically replaces the same offset.
+    const replaced = app.patches?.listAll?.().find((item) => item.offset === valid.fileOffset) || app.patches?.at?.(valid.fileOffset) || null;
+    app.patches.add(valid.fileOffset, before, bytes, meta);
     app.recordUndo?.({ type: 'patch', action: 'add', offset: valid.fileOffset, before, after: bytes, prevPatch: replaced, meta });
     app.store?.set?.({ patches: app.patches.size });
   } catch (err) {
@@ -2202,8 +2192,13 @@ export async function quickPatchAt(app, addr, actionId, insnArg = null) {
 function undoToast(app, message) {
   const canUndoUnified = typeof app?.undoUnifiedEdit === 'function';
   const canUndo = canUndoUnified || typeof app?.undoEdit === 'function';
+  const snap = captureAppEpoch(app);
+  const patchSet = app.patches;
   toast(message, canUndo
-    ? { action: { label: pick('元に戻す', 'Undo'), onClick: () => (canUndoUnified ? app.undoUnifiedEdit() : app.undoEdit()) } }
+    ? { action: { label: pick('元に戻す', 'Undo'), onClick: () => {
+      if (app.patches !== patchSet || !isAppEpochCurrent(app, snap)) return false;
+      return canUndoUnified ? app.undoUnifiedEdit() : app.undoEdit();
+    } } }
     : {});
 }
 
