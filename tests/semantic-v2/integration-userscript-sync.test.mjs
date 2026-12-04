@@ -19,16 +19,29 @@ const generatedFiles = [
 const before = new Map(generatedFiles
   .filter((file) => fs.existsSync(file))
   .map((file) => [file, fs.readFileSync(file)]));
-const child = spawnSync('npm', ['run', 'userscript:test'], {
-  cwd: root,
-  env: process.env,
-  encoding: 'utf8',
-  maxBuffer: 64 * 1024 * 1024,
-  timeout: 180_000,
-});
-if (child.stdout) process.stdout.write(child.stdout);
-if (child.stderr) process.stderr.write(child.stderr);
-assert.equal(child.status, 0, `npm run userscript:test failed${child.signal ? ` (${child.signal})` : ''}`);
+// Only steps that are not already blocking elsewhere on PRs. The other commands of
+// `userscript:test` (dev-agent:test and the userscript tests) are registered in
+// tests/registry/*.json on the pr-fast lane, which runs them as blocking entries.
+// userscript-host.mjs stays here on purpose: its registry entry is knownFailing
+// (non-blocking), and this chain is the only path that keeps it blocking today.
+const steps = [
+  ['npm', ['run', 'userscript:build']],
+  [process.execPath, ['--check', 'userscript/hex.user.template.js']],
+  [process.execPath, ['--check', 'worker-entry.js']],
+  [process.execPath, ['tests/userscript-host.mjs']],
+];
+for (const [command, args] of steps) {
+  const child = spawnSync(command, args, {
+    cwd: root,
+    env: process.env,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+    timeout: 180_000,
+  });
+  if (child.stdout) process.stdout.write(child.stdout);
+  if (child.stderr) process.stderr.write(child.stderr);
+  assert.equal(child.status, 0, `${command} ${args.join(' ')} failed${child.signal ? ` (${child.signal})` : ''}`);
+}
 
 const generated = fs.readFileSync(template, 'utf8');
 const previousTemplate = before.get(template).toString('utf8');
@@ -66,4 +79,4 @@ if (generated !== previousTemplate) {
   }
 }
 for (const [file, bytes] of before) fs.writeFileSync(file, bytes);
-console.log('Phase 3 userscript:test and generated template sync policy: PASS');
+console.log('Phase 3 userscript build and generated template sync policy: PASS');

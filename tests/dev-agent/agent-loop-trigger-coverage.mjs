@@ -53,8 +53,10 @@ function checkTriggerCoverage() {
     return result.status === 0;
   }
 
+  // Automatic providers. GitHub runs this workflow only for main pushes; pull
+  // requests are routed by the CircleCI job (the GitHub PR run was a skipped no-op).
   const policies = [
-    ...['pull_request', 'push'].map((event) => {
+    ...['push'].map((event) => {
       const paths = githubPaths(event);
       return [event, (file) => paths.some((pattern) => globMatches(pattern, file))];
     }),
@@ -91,7 +93,7 @@ function checkTriggerCoverage() {
   }
   assertCoverage(graph);
 
-  // Existing source, test and workflow changes still route to both providers.
+  // Existing source, test and workflow changes still route to both automatic providers.
   assertCoverage([entry, self, workflowPath, 'js/userscript/dev/single-tab/single-conversation-worker-coordinator.js']);
   for (const [provider, matches] of policies) {
     for (const file of ['docs/unrelated.md', 'js/decompiler/unrelated.js', 'js/userscript-extra/unrelated.js']) {
@@ -127,11 +129,12 @@ function checkTriggerCoverage() {
   assert.ok(fastPullRequest, 'PR fast gate must retain automatic regression discovery');
   assert.doesNotMatch(fastPullRequest, /^    paths(?:-ignore)?:/m, 'coverage cannot share an impact filter');
   assert.match(fastWorkflow, /run: node tests\/ci-development-mode\.mjs/, 'unfiltered PR fast gate must execute coverage');
+  assert.doesNotMatch(workflow, /^  pull_request:/m, 'GitHub must not duplicate the CircleCI PR route with a skipped pull_request run');
   assert.match(workflow, /^  workflow_dispatch:/m, 'manual GitHub fallback is retained');
   assert.match(workflow, /^    branches: \[main\]$/m, 'automatic GitHub pushes stay main-only');
   assert.match(workflow, /^    if: \$\{\{ github\.event_name == 'workflow_dispatch' \}\}$/m,
     'automatic execution stays offloaded to CircleCI without allocating a GitHub runner');
   assert.match(job, /^    resource_class: small$/m, 'resilience retains the existing runner allocation');
   assert.match(job, /node tests\/dev-agent\/agent-loop-resilience\.mjs/, 'actual runtime regressions remain wired');
-  console.log(`agent-loop trigger coverage: PASS (${graph.size} repository modules; both GitHub events and CircleCI; direct/transitive drift rejected)`);
+  console.log(`agent-loop trigger coverage: PASS (${graph.size} repository modules; GitHub main push and CircleCI; direct/transitive drift rejected)`);
 }

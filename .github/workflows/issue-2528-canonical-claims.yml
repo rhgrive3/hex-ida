@@ -1,13 +1,6 @@
 name: Issue 2528 canonical claims authority
 
 on:
-  pull_request:
-    paths:
-      - 'js/ui/product-hardened.js'
-      - 'js/analysis/query/product-surface.js'
-      - 'js/ux.js'
-      - 'tests/issue-2528-canonical-claims.mjs'
-      - '.github/workflows/issue-2528-canonical-claims.yml'
   workflow_dispatch:
 
 permissions:

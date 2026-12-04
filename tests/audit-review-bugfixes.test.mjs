@@ -257,6 +257,19 @@ test('Previously unpinned CI workflows declare explicit least-privilege permissi
   }
 });
 
+test('CircleCI-owned guardrail workflows do not duplicate PR runs on GitHub', () => {
+  // The GitHub jobs are gated on workflow_dispatch, so a pull_request run did no work.
+  // CircleCI owns the PR route; GitHub keeps only manual exact-SHA dispatch.
+  for (const rel of [
+    '.github/workflows/migration-guardrails.yml',
+    '.github/workflows/issue-2528-canonical-claims.yml',
+  ]) {
+    const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.doesNotMatch(text, /^  pull_request:/m, `${rel} must not auto-run on pull_request`);
+    assert.match(text, /^  workflow_dispatch:/m, `${rel} must keep manual dispatch`);
+  }
+});
+
 test('App.prototype methods handle partial stubs without _isEphemeralMode (no TypeError)', async () => {
   const fakeApp = {
     disposed: false,

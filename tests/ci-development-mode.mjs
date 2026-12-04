@@ -26,6 +26,11 @@ for (const name of [
   'stage1-release-validation.yml',
   'stage2-release-validation.yml',
   'stage2-nonphysical-closure.yml',
+  // Duplicates of pr-fast registry entries; they keep push/dispatch triggers only.
+  'migration-guardrails.yml',
+  'issue-2528-canonical-claims.yml',
+  'ai-eval-contract.yml',
+  'agent-loop-resilience.yml',
 ]) noPr(name);
 
 const fast = read('pr-fast-gate.yml');

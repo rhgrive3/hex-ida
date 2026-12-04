@@ -1,33 +1,6 @@
 name: Migration guardrails
 
 on:
-  pull_request:
-    paths:
-      - 'js/architecture/**'
-      - 'js/ir.js'
-      - 'js/ir-core.js'
-      - 'js/dataflow*.js'
-      - 'js/decompiler/**'
-      - 'js/binary/**'
-      - 'js/bytesource/**'
-      - 'js/platform/**'
-      - 'js/project/**'
-      - 'js/runtime/**'
-      - 'js/runtime-evidence/**'
-      - 'js/symbolic/**'
-      - 'js/ai/**'
-      - 'js/ui/**'
-      - 'js/ui.js'
-      - 'js/ui-root.js'
-      - 'js/panels.js'
-      - 'js/app.js'
-      - 'js/backend.js'
-      - 'js/worker*.js'
-      - 'worker-entry.js'
-      - 'package.json'
-      - 'tests/migration-guardrails.mjs'
-      - 'docs/MIGRATION_GUARDRAILS.md'
-      - '.github/workflows/migration-guardrails.yml'
   workflow_dispatch:
 
 permissions:
