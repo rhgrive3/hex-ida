@@ -21,7 +21,105 @@ const PSEUDOC_FILES = [
   'tests/accuracy-pseudoc-eval.mjs', 'tests/accuracy-pseudoc-shard-oracle.mjs',
   'tests/accuracy-pseudoc-shard-merge.mjs',
 ];
+// Files loaded at run time that a js/** walk cannot see: the classic-script
+// engine bundle pulled in by js/worker-legacy.js importScripts('../capstone.js')
+// together with its wasm, and the dependency lockfile.
+const RUNTIME_FILES = ['capstone.js', 'capstone.wasm', 'package-lock.json'];
+// Entry modules every partition executes (scorer, harness, worker boot).
+const COMMON_ENTRIES = ['tests/accuracy.mjs', 'tests/accuracy-base.mjs', 'tests/harness.mjs', 'tests/accuracy-short-selector.mjs', 'js/worker.js'];
+const SCORER = 'tests/accuracy-base.mjs';
+const PINPOINT_ENTRIES = ['tests/accuracy-pinpoint-shard-worker.mjs'];
+const PSEUDOC_ENTRIES = ['tests/accuracy-pseudoc-parallel.mjs', 'tests/accuracy-pseudoc-worker.mjs', 'tests/accuracy-pseudoc-eval.mjs', 'tests/accuracy-pseudoc-shard-oracle.mjs'];
+const IMPORT_PATTERNS = [
+  /\bimport\s+(?:[^'"]*?\sfrom\s+)?['"]([^'"]+)['"]/g,
+  /\bexport\s+[^'"]*?\sfrom\s+['"]([^'"]+)['"]/g,
+  /\bimport\(\s*['"]([^'"]+)['"]\s*\)/g,
+  /new\s+URL\(\s*['"]([^'"]+)['"]\s*,\s*import\.meta\.url\s*\)/g,
+  /\brequire\(\s*['"]([^'"]+)['"]\s*\)/g,
+];
 const slash = (value) => value.split(path.sep).join('/');
+
+function readText(root, relative) {
+  try {
+    return fs.readFileSync(path.join(root, relative), 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR' || error?.code === 'EISDIR') return null;
+    throw new Error(`accuracy cache key: cannot read dependency ${relative}`, { cause: error });
+  }
+}
+
+// Conservative static dependency closure: relative ES imports/re-exports,
+// literal dynamic imports, `new URL(lit, import.meta.url)`, literal require(),
+// and classic importScripts(lit, ...) (resolved against the importing file,
+// as the worker and tests/harness.mjs do). Bare specifiers (node:*, npm)
+// are covered by package-lock.json and the Node version in the contract.
+export function staticDependencyClosure(root, entries) {
+  const seen = new Set();
+  const queue = [...entries];
+  while (queue.length) {
+    const relative = slash(path.normalize(queue.pop()));
+    if (seen.has(relative) || relative.startsWith('..')) continue;
+    let source = readText(root, relative);
+    if (source === null) continue;
+    seen.add(relative);
+    // The scorer's feature blocks are attributed per partition by
+    // featureEntryModules(); only its preamble is common to every partition.
+    if (relative === SCORER) {
+      const firstFeature = source.search(/^feature\('/m);
+      if (firstFeature >= 0) source = source.slice(0, firstFeature);
+    }
+    if (!/\.(?:m?js|cjs)$/.test(relative)) continue;
+    const dir = path.posix.dirname(relative);
+    const specifiers = [];
+    for (const pattern of IMPORT_PATTERNS) {
+      pattern.lastIndex = 0;
+      for (let match; (match = pattern.exec(source));) specifiers.push(match[1]);
+    }
+    for (const call of source.matchAll(/\bimportScripts\(([^)]*)\)/g)) {
+      for (const literal of call[1].matchAll(/['"]([^'"]+)['"]/g)) specifiers.push(literal[1]);
+    }
+    for (const specifier of specifiers) {
+      if (!specifier.startsWith('.') && !specifier.startsWith('/')) continue;
+      queue.push(path.posix.join(dir, specifier));
+    }
+  }
+  return seen;
+}
+
+// Per-feature dynamic imports declared inside `feature('<name>', ...)` blocks
+// of the scorer, so a partition depends on exactly the modules its features
+// load (plus everything common).
+export function featureEntryModules(root = ROOT) {
+  const source = readText(root, SCORER);
+  // A tree without the scorer cannot run any partition; it keeps the plain
+  // js/** selection. The real repository is pinned by
+  // tests/issue-3123-cross-binary-partitions.mjs (every feature declared).
+  if (source === null) return new Map();
+  const starts = [...source.matchAll(/^feature\('([^']+)'/gm)].map((match) => ({ name: match[1], index: match.index }));
+  const modules = new Map();
+  starts.forEach(({ name, index }, i) => {
+    const block = source.slice(index, i + 1 < starts.length ? starts[i + 1].index : source.length);
+    const entries = [...block.matchAll(/\bimport\(\s*['"](\.[^'"]+)['"]\s*\)/g)]
+      .map((match) => path.posix.join('tests', match[1]));
+    modules.set(name, [...(modules.get(name) ?? []), ...entries]);
+  });
+  return modules;
+}
+
+function partitionClosure(root, partition) {
+  const features = PARTITIONS[partition];
+  const byFeature = featureEntryModules(root);
+  const entries = [...COMMON_ENTRIES];
+  for (const feature of features) {
+    if (byFeature.size > 0 && !byFeature.has(feature)) {
+      throw new Error(`accuracy cache key: feature ${feature} is not declared in ${SCORER}`);
+    }
+    entries.push(...(byFeature.get(feature) ?? []));
+  }
+  if (partition.startsWith('pinpoint')) entries.push(...PINPOINT_ENTRIES);
+  if (partition.startsWith('pseudoc-')) entries.push(...PSEUDOC_ENTRIES);
+  return staticDependencyClosure(root, entries);
+}
 const pathIsWithin = (root, target) => {
   const relative = path.relative(root, target);
   return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`));
@@ -90,13 +188,19 @@ export function partitionFiles(root = ROOT, partition) {
   }
   walk(jsRoot, root, files, new Set(), allowedRealRoot);
   const semanticFamily = partition.startsWith('pseudoc-') ? 'pseudoc' : (partition.startsWith('pinpoint') ? 'pinpoint' : partition);
+  // Exclusions are a precision optimisation only: a file the partition can
+  // load (static closure) is never excluded, otherwise a cached result could
+  // survive a change to code it actually executed.
+  const closure = partitionClosure(root, partition);
   const selected=files.filter((relative)=>{
+    if (closure.has(relative)) return true;
     if (GLOBAL_EXCLUDED_PREFIXES.some((prefix)=>relative.startsWith(prefix))) return false;
     if ((semanticFamily === 'core' || semanticFamily === 'pseudoc') && PINPOINT_ONLY_FILES.has(relative)) return false;
     if (semanticFamily === 'pinpoint' && PSEUDOC_ONLY_PREFIXES.some((prefix)=>relative.startsWith(prefix))) return false;
     return true;
   });
-  for (const relative of [...COMMON_FILES, ...(partition.startsWith('pseudoc-') ? PSEUDOC_FILES : [])]) {
+  const closureOutsideJs = [...closure].filter((relative) => !relative.startsWith('js/'));
+  for (const relative of [...COMMON_FILES, ...RUNTIME_FILES, ...closureOutsideJs, ...(partition.startsWith('pseudoc-') ? PSEUDOC_FILES : [])]) {
     const fullPath = path.join(root, relative);
     let entry;
     try {
@@ -184,7 +288,8 @@ export function partitionDigest(root = ROOT, partition, {
   const contract=pseudoc
     ? `kind=pseudoc;features=pseudoc;heap=2600;workers=2;shard=${partition.slice('pseudoc-'.length)}/4`
     : `kind=nonpseudoc;features=${PARTITIONS[partition].join(',')};heap=4096`;
-  hash.update(`accuracy-result-v8\0${partition}\0${contract}\0`);
+  // The executing Node runtime is part of the result identity.
+  hash.update(`accuracy-result-v9\0${partition}\0${contract}\0node=${process.version}\0`);
   for (const relative of selectedFiles) {
     const fullPath = path.join(root, relative);
     hash.update(relative);

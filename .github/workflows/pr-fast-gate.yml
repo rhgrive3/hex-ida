@@ -2,7 +2,10 @@ name: PR fast gate
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # labeled/unlabeled/edited re-evaluate only the `fast` job (fix-main label
+    # for G-RED-FREEZE, PR body Phase declarations for G-ORDER); the registry
+    # shards skip those events (see `if:` below).
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited]
   workflow_dispatch:
     inputs:
       sha:
@@ -16,7 +19,9 @@ permissions:
   actions: read
 
 concurrency:
-  group: pr-fast-gate-${{ github.event.pull_request.number || github.ref }}
+  # Metadata events (label/body edits) get their own group so they never
+  # cancel an in-flight code run (whose registry shards they do not repeat).
+  group: pr-fast-gate-${{ github.event.pull_request.number || github.ref }}-${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) && 'metadata' || 'code' }}
   cancel-in-progress: true
 
 jobs:
@@ -28,6 +33,7 @@ jobs:
         with:
           ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Assert exact target SHA
         env:
@@ -58,19 +64,15 @@ jobs:
           node tests/ci/final-head-admission-6570.test.mjs
           node tests/ci/final-head-admission-auto-reviewer-identity-6570.test.mjs
           node tests/ci/final-head-admission-default-base-selection.test.mjs
-
-      - name: Restore G-EVIDENCE run cache
-        uses: actions/cache@v6
-        with:
-          path: .cache/ledger-evidence-cache.json
-          key: ledger-evidence-${{ hashFiles('docs/ledger/phases.json') }}
-          restore-keys: ledger-evidence-
+          node --test tests/ci/final-head-admission-controller.test.mjs
+          node --test tests/validation/red-main-freeze-release.test.mjs
 
       - name: WO-2 quality gates (G-REGISTERED, G-STRENGTH, G-ORDER, G-EVIDENCE, G-SILENT)
         env:
           PR_TITLE: ${{ github.event.pull_request.title || '' }}
           PR_BODY: ${{ github.event.pull_request.body || '' }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name || fromJSON('[]')) }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           node tools/validation/test-registry-check.mjs
@@ -79,7 +81,6 @@ jobs:
           node --test tests/validation/runtime-size-gate.test.mjs
           node tools/validation/assert-strength.mjs
           node tools/validation/phase-order.mjs --base "${{ github.event.pull_request.base.sha || '' }}"
-          if [ "${{ github.event_name }}" = "pull_request" ]; then node tools/validation/red-main-freeze.mjs; fi
           node tools/validation/prove-wo2-gates-fail-closed.mjs
           if [ -n "${GH_TOKEN:-}" ]; then
             node tools/validation/ledger-evidence.mjs
@@ -97,6 +98,17 @@ jobs:
           if [ -f docs/generated/facts.json ] && { [ "${{ github.event_name }}" != "pull_request" ] || echo ",$PR_LABELS," | grep -q ",generated-train,"; }; then node tools/docs/gen-facts.mjs --check; fi
           node --test tests/validation/wo2-gates.test.mjs tests/validation/gen-facts.test.mjs tests/validation/wo1-quality-gates.test.mjs
 
+      # Kept as the last step of the ruleset-required `fast` job so a red main
+      # still blocks merges, but isolated so (a) it reports even when an
+      # earlier gate failed and (b) red-main-freeze-release.yml can re-run a
+      # `fast` job whose ONLY failure was this step once main is green again.
+      - name: G-RED-FREEZE main health
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name || fromJSON('[]')) }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node tools/validation/red-main-freeze.mjs --mode history
+
   # Test registry: G-REGISTERED makes every test appear in tests/registry/*.json;
   # this job makes the pr-fast lane actually run (4,555 entries, ~11 min on one
   # 4-vCPU runner, so it is split into shards to stay inside 15 minutes).
@@ -104,7 +116,9 @@ jobs:
   # `expires` date has passed; then they fail it.
   registry-pr-fast:
     name: registry pr-fast (${{ matrix.shard }}/4)
-    runs-on: ubuntu-latest
+    # Metadata-only events cannot change test results of the same head.
+    if: ${{ !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -115,6 +129,7 @@ jobs:
         with:
           ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Assert exact target SHA
         env:
@@ -129,10 +144,33 @@ jobs:
       # pinned to LLVM/Clang 18 (same as invariant-gates.yml) and historical
       # Git-object prerequisites, so these jobs need a full checkout too.
       - name: Install the frozen native proof toolchain
+        timeout-minutes: 8
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-18 lld-18 llvm-18
+          # Reuse the frozen LLVM 18 binaries when the runner already has them.
+          # Otherwise install only the exact packages, without recommends (no gate
+          # uses llvm-18-dev or the clang runtime). Every binary is then run and
+          # its version is checked before the job continues.
+          frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18)
+          frozen_present() {
+            local tool out
+            for tool in "${frozen_tools[@]}"; do
+              [[ -x "$tool" ]] || return 1
+            done
+            out="$(/usr/bin/clang-18 --version 2>&1)" || return 1
+            grep -Eq 'clang version 18[.]' <<<"$out"
+          }
+          if frozen_present; then
+            echo "Frozen LLVM 18 toolchain already present; skipping apt."
+          else
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 llvm-18
+          fi
+          for tool in "${frozen_tools[@]}"; do
+            out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
+            grep -Eq '(version|LLD) 18[.]' <<<"$out" || { echo "::error::$tool is not LLVM 18"; exit 1; }
+            echo "$tool: $(grep -m1 -E 'version|LLD' <<<"$out")"
+          done
           {
             echo "CLANG=/usr/bin/clang-18"
             echo "CLANGXX=/usr/bin/clang++-18"
@@ -149,3 +187,53 @@ jobs:
           path: .cache/registry/pr-fast-${{ matrix.shard }}.json
           if-no-files-found: warn
           retention-days: 14
+
+  # Replaces cross-binary-accuracy-pr-dispatch.yml. Cross-binary accuracy
+  # (12+ runners on a full cache miss) starts only after the required `fast`
+  # gate passed for this exact head, and not for draft PRs; marking a PR
+  # ready_for_review re-runs this workflow and dispatches then. Ready PRs keep
+  # 100% accuracy coverage. Whether the diff matters is decided against
+  # cross-binary-accuracy.yml on.push.paths (scripts/accuracy-trigger-paths.mjs).
+  cross-binary-dispatch:
+    name: cross-binary accuracy dispatch
+    needs: fast
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    concurrency:
+      group: cross-binary-accuracy-pr-dispatch-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Decide from the PR diff and the canonical accuracy trigger paths
+        id: relevant
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/accuracy-trigger-paths.mjs --base "$BASE_SHA" --head "$HEAD_SHA"
+      - name: Dispatch Cross-binary accuracy at exact PR head
+        if: steps.relevant.outputs.relevant == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          actual=$(timeout 30s gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${HEAD_REF}" --jq '.object.sha')
+          if [[ "$actual" != "$HEAD_SHA" ]]; then
+            echo "::error::PR head moved before accuracy dispatch (expected=$HEAD_SHA actual=$actual)"
+            exit 1
+          fi
+          timeout 30s gh api --method POST \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/cross-binary-accuracy.yml/dispatches" \
+            -f ref="$HEAD_REF" \
+            -F 'inputs[pr_exact_head]=true'

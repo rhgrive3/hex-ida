@@ -14,8 +14,14 @@ on:
       - 'js/**'
       - '!js/ai/**'
       - '!js/ui/**'
-      - '!js/managed/**'
       - '!js/userscript/**'
+      # Re-included: loaded by the measured code (static dependency closure,
+      # scripts/accuracy-partition-cache-key.mjs) although under js/ui.
+      - 'js/ui/explain/arm64-operands.js'
+      - 'capstone.js'
+      - 'capstone.wasm'
+      - 'package-lock.json'
+      - 'scripts/accuracy-plan.mjs'
       - 'tests/accuracy*.mjs'
       - 'tests/harness.mjs'
       - 'tests/fixtures/real-binaries.json'
@@ -47,9 +53,183 @@ env:
   ORACLE_PYTHON_VERSION: '3.12.13'
 
 jobs:
+  # One runner computes the 24 exact result keys, restores every cached
+  # result (exact keys only), validates them, and plans only the misses.
+  # Previously every partition took its own runner just to discover a hit.
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      keys: ${{ steps.keys.outputs.keys }}
+      node: ${{ steps.keys.outputs.node }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      misses: ${{ steps.plan.outputs.misses }}
+      hits: ${{ steps.plan.outputs.hits }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Compute exact partition result keys
+        id: keys
+        run: node scripts/accuracy-plan.mjs keys
+      - name: Restore BattleCats pinpoint
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-BattleCats-pinpoint.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-pinpoint'] }}
+      - name: Restore BattleCats pinpoint-partial-full
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-BattleCats-pinpoint-partial-full.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-pinpoint-partial-full'] }}
+      - name: Restore BattleCats pinpoint-full
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-BattleCats-pinpoint-full.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-pinpoint-full'] }}
+      - name: Restore BattleCats core
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-BattleCats-core.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-core'] }}
+      - name: Restore BattleCats pseudoc-0
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-BattleCats-pseudoc-0.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-pseudoc-0'] }}
+      - name: Restore BattleCats pseudoc-1
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-BattleCats-pseudoc-1.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-pseudoc-1'] }}
+      - name: Restore BattleCats pseudoc-2
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-BattleCats-pseudoc-2.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-pseudoc-2'] }}
+      - name: Restore BattleCats pseudoc-3
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-BattleCats-pseudoc-3.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-pseudoc-3'] }}
+      - name: Restore YWP pinpoint
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-YWP-pinpoint.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-pinpoint'] }}
+      - name: Restore YWP pinpoint-partial-full
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-YWP-pinpoint-partial-full.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-pinpoint-partial-full'] }}
+      - name: Restore YWP pinpoint-full
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-YWP-pinpoint-full.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-pinpoint-full'] }}
+      - name: Restore YWP core
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-YWP-core.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-core'] }}
+      - name: Restore YWP pseudoc-0
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-YWP-pseudoc-0.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-pseudoc-0'] }}
+      - name: Restore YWP pseudoc-1
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-YWP-pseudoc-1.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-pseudoc-1'] }}
+      - name: Restore YWP pseudoc-2
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-YWP-pseudoc-2.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-pseudoc-2'] }}
+      - name: Restore YWP pseudoc-3
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-YWP-pseudoc-3.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-pseudoc-3'] }}
+      - name: Restore TsumTsum pinpoint
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-TsumTsum-pinpoint.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-pinpoint'] }}
+      - name: Restore TsumTsum pinpoint-partial-full
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-TsumTsum-pinpoint-partial-full.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-pinpoint-partial-full'] }}
+      - name: Restore TsumTsum pinpoint-full
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-TsumTsum-pinpoint-full.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-pinpoint-full'] }}
+      - name: Restore TsumTsum core
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-TsumTsum-core.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-core'] }}
+      - name: Restore TsumTsum pseudoc-0
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-TsumTsum-pseudoc-0.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-pseudoc-0'] }}
+      - name: Restore TsumTsum pseudoc-1
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-TsumTsum-pseudoc-1.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-pseudoc-1'] }}
+      - name: Restore TsumTsum pseudoc-2
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-TsumTsum-pseudoc-2.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-pseudoc-2'] }}
+      - name: Restore TsumTsum pseudoc-3
+        uses: actions/cache/restore@v6
+        with:
+          path: accuracy-part-TsumTsum-pseudoc-3.json
+          key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-pseudoc-3'] }}
+      - name: Validate restored results (invalid ones are re-measured)
+        shell: bash
+        run: |
+          set -euo pipefail
+          core='sections,funcs,funcs-guess,disasm,kinds,calls,refs,imports,objc,selstub,strings,xrefs,funcname,selffield,role,apimeaning,summary,expr,formula'
+          pinpoint='pinpoint,pinpoint-partial,pinpoint-exact-identity,pinpoint-typeclass,pinpoint-verdict,pinpoint-cxx,pinpoint-swift'
+          for target in BattleCats YWP TsumTsum; do
+            for partition in core pinpoint pinpoint-full pinpoint-partial-full pseudoc-0 pseudoc-1 pseudoc-2 pseudoc-3; do
+              file="accuracy-part-${target}-${partition}.json"
+              [[ -f "$file" ]] || continue
+              case "$partition" in
+                core) expect="$core" ;; pinpoint) expect="$pinpoint" ;; pseudoc-*) expect=pseudoc ;; *) expect="$partition" ;;
+              esac
+              if ! node tests/accuracy-result-validate.mjs "$file" --expect="$expect"; then
+                echo "::warning::discarding invalid cached result $file"
+                rm -f "$file"
+              fi
+            done
+          done
+      - name: Plan missing partitions
+        id: plan
+        run: node scripts/accuracy-plan.mjs matrix --dir .
+      - name: Publish cached partition results
+        if: steps.plan.outputs.hits != '0'
+        uses: actions/upload-artifact@v7
+        with:
+          name: accuracy-cached-results
+          path: accuracy-part-*.json
+          if-no-files-found: error
+          retention-days: 1
+
   prepare:
     name: prepare-${{ matrix.target.name }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -70,6 +250,8 @@ jobs:
             oracle: tests/oracle.TsumTsum.ci.json.gz
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
@@ -132,34 +314,33 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Only cache misses run. Heavy Pinpoint partitions are listed first (LPT
+  # order); a target's light partitions (core + 4 pseudoc shards) share one
+  # runner. max-parallel 6 keeps two concurrent PRs from holding all 20
+  # public-runner slots (EP-014).
   measure:
-    name: accuracy-${{ matrix.target.name }}-${{ matrix.partition }}
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    name: accuracy-${{ matrix.target.name }}-${{ matrix.label }}
+    needs: [plan, prepare]
+    if: ${{ needs.plan.result == 'success' && needs.prepare.result == 'success' && needs.plan.outputs.misses != '0' }}
+    runs-on: ubuntu-24.04
+    # Unchanged 45 min budget per heavy partition; the light job runs up to
+    # five former single-partition jobs back to back.
+    timeout-minutes: ${{ matrix.kind == 'heavy' && 45 || 60 }}
     strategy:
       fail-fast: false
-      max-parallel: 12
-      matrix:
-        target:
-          - name: BattleCats
-            fixture: battlecats
-            file: battlecats
-            oracle: tests/oracle.battlecats.ci.json.gz
-          - name: YWP
-            fixture: YWP
-            file: YWP
-            oracle: tests/oracle.YWP.ci.json.gz
-          - name: TsumTsum
-            fixture: TsumTsum
-            file: bainary-test
-            oracle: tests/oracle.TsumTsum.ci.json.gz
-        partition: [core, pinpoint, pinpoint-full, pinpoint-partial-full, pseudoc-0, pseudoc-1, pseudoc-2, pseudoc-3]
+      max-parallel: 6
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
+      - name: Require the Node runtime the result keys were computed for
+        env:
+          PLANNED_NODE: ${{ needs.plan.outputs.node }}
+        run: test "$(node -p process.version)" = "$PLANNED_NODE"
       - name: Download prepared target inputs
         uses: actions/download-artifact@v8
         with:
@@ -170,92 +351,135 @@ jobs:
           test -s "${{ matrix.target.oracle }}"
           gzip -t "${{ matrix.target.oracle }}"
           test -s "tests/.real-fixtures/${{ matrix.target.file }}"
-      - name: Resolve partition contract
-        id: partition
+      - name: Measure missing partitions
+        id: measure
         shell: bash
+        env:
+          TARGET: ${{ matrix.target.name }}
+          TARGET_FILE: tests/.real-fixtures/${{ matrix.target.file }}
+          ORACLE: ${{ matrix.target.oracle }}
+          PARTITIONS: ${{ matrix.partitions }}
         run: |
-          features=$(node -e 'const p=require("./tests/accuracy-partitions.json");const x=p[process.argv[1]];if(!Array.isArray(x)||!x.length)process.exit(2);process.stdout.write(x.join(","));' "${{ matrix.partition }}")
-          echo "features=$features" >> "$GITHUB_OUTPUT"
-          case "${{ matrix.partition }}" in
-            pseudoc-*) echo "kind=pseudoc" >> "$GITHUB_OUTPUT"; echo "shard=${{ matrix.partition }}" | sed 's/.*pseudoc-/shard-index=/' >> "$GITHUB_OUTPUT" ;;
-            *) echo "kind=nonpseudoc" >> "$GITHUB_OUTPUT" ;;
-          esac
-      - name: Build partition-specific exact result key
-        id: result-key
-        shell: bash
-        run: |
-          digest=$(node scripts/accuracy-partition-cache-key.mjs "${{ matrix.partition }}")
-          echo "key=accuracy-result-v8-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target.name }}-${{ matrix.partition }}-${digest}" >> "$GITHUB_OUTPUT"
-      - name: Restore exact partition result cache
-        id: result-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: accuracy-part-${{ matrix.target.name }}-${{ matrix.partition }}.json
-          key: ${{ steps.result-key.outputs.key }}
-      - name: Validate restored partition result
-        if: steps.result-cache.outputs.cache-hit == 'true'
-        run: node tests/accuracy-result-validate.mjs "accuracy-part-${{ matrix.target.name }}-${{ matrix.partition }}.json" --expect="${{ steps.partition.outputs.features }}"
-      - name: Measure missing partition
-        if: steps.result-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          output="accuracy-part-${{ matrix.target.name }}-${{ matrix.partition }}.json"
-          tmp="${output}.tmp"
-          log="${output}.log"
-          rm -f "$tmp" "$log"
-          if [[ "${{ steps.partition.outputs.kind }}" == "pseudoc" ]]; then
-            shard="${{ matrix.partition }}"; shard="${shard#pseudoc-}"
-            if ! node tests/accuracy-pseudoc-parallel.mjs \
-              --target="tests/.real-fixtures/${{ matrix.target.file }}" \
-              --oracle="${{ matrix.target.oracle }}" --workers=2 --shard-index="$shard" --shard-count=4 --json > "$tmp" 2> "$log"; then
-              cat "$log"; exit 1
+          set -uo pipefail
+          failed=0
+          for partition in $PARTITIONS; do
+            features=$(node -e 'const p=require("./tests/accuracy-partitions.json");const x=p[process.argv[1]];if(!Array.isArray(x)||!x.length)process.exit(2);process.stdout.write(x.join(","));' "$partition") || { echo "::error::unknown partition $partition"; failed=1; continue; }
+            output="accuracy-part-${TARGET}-${partition}.json"
+            tmp="${output}.tmp"
+            log="${output}.log"
+            rm -f "$tmp" "$log" "$output"
+            started=$(date +%s)
+            case "$partition" in
+              pseudoc-*)
+                node tests/accuracy-pseudoc-parallel.mjs --target="$TARGET_FILE" --oracle="$ORACLE" \
+                  --workers=2 --shard-index="${partition#pseudoc-}" --shard-count=4 --json > "$tmp" 2> "$log" ;;
+              *)
+                node --max-old-space-size=4096 tests/accuracy.mjs --target="$TARGET_FILE" --oracle="$ORACLE" \
+                  --only="$features" --json > "$tmp" 2> "$log" ;;
+            esac
+            status=$?
+            cat "$log"
+            echo "[accuracy] $TARGET $partition exit=$status seconds=$(( $(date +%s) - started ))"
+            if [[ $status -ne 0 ]] || ! node tests/accuracy-result-validate.mjs "$tmp" --expect="$features"; then
+              echo "::error::$TARGET $partition failed"
+              failed=1
+              continue
             fi
-          else
-            if ! node --max-old-space-size=4096 tests/accuracy.mjs \
-              --target="tests/.real-fixtures/${{ matrix.target.file }}" \
-              --oracle="${{ matrix.target.oracle }}" \
-              --only="${{ steps.partition.outputs.features }}" --json > "$tmp" 2> "$log"; then
-              cat "$log"; exit 1
-            fi
-          fi
-          cat "$log"
-          node tests/accuracy-result-validate.mjs "$tmp" --expect="${{ steps.partition.outputs.features }}"
-          mv "$tmp" "$output"
-      - name: Save exact partition result cache
-        if: success() && steps.result-cache.outputs.cache-hit != 'true'
+            mv "$tmp" "$output"
+            echo "ok_${partition//-/_}=true" >> "$GITHUB_OUTPUT"
+          done
+          exit $failed
+      - name: Save pinpoint result cache
+        if: always() && steps.measure.outputs.ok_pinpoint == 'true'
         uses: actions/cache/save@v6
         with:
-          path: accuracy-part-${{ matrix.target.name }}-${{ matrix.partition }}.json
-          key: ${{ steps.result-key.outputs.key }}
-      - name: Publish raw partition result
+          path: accuracy-part-${{ matrix.target.name }}-pinpoint.json
+          key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-pinpoint', matrix.target.name)] }}
+      - name: Save pinpoint-partial-full result cache
+        if: always() && steps.measure.outputs.ok_pinpoint_partial_full == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: accuracy-part-${{ matrix.target.name }}-pinpoint-partial-full.json
+          key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-pinpoint-partial-full', matrix.target.name)] }}
+      - name: Save pinpoint-full result cache
+        if: always() && steps.measure.outputs.ok_pinpoint_full == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: accuracy-part-${{ matrix.target.name }}-pinpoint-full.json
+          key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-pinpoint-full', matrix.target.name)] }}
+      - name: Save core result cache
+        if: always() && steps.measure.outputs.ok_core == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: accuracy-part-${{ matrix.target.name }}-core.json
+          key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-core', matrix.target.name)] }}
+      - name: Save pseudoc-0 result cache
+        if: always() && steps.measure.outputs.ok_pseudoc_0 == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: accuracy-part-${{ matrix.target.name }}-pseudoc-0.json
+          key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-pseudoc-0', matrix.target.name)] }}
+      - name: Save pseudoc-1 result cache
+        if: always() && steps.measure.outputs.ok_pseudoc_1 == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: accuracy-part-${{ matrix.target.name }}-pseudoc-1.json
+          key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-pseudoc-1', matrix.target.name)] }}
+      - name: Save pseudoc-2 result cache
+        if: always() && steps.measure.outputs.ok_pseudoc_2 == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: accuracy-part-${{ matrix.target.name }}-pseudoc-2.json
+          key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-pseudoc-2', matrix.target.name)] }}
+      - name: Save pseudoc-3 result cache
+        if: always() && steps.measure.outputs.ok_pseudoc_3 == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: accuracy-part-${{ matrix.target.name }}-pseudoc-3.json
+          key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-pseudoc-3', matrix.target.name)] }}
+      - name: Publish measured partition results
         if: success()
         uses: actions/upload-artifact@v7
         with:
-          name: accuracy-part-${{ matrix.target.name }}-${{ matrix.partition }}
-          path: accuracy-part-${{ matrix.target.name }}-${{ matrix.partition }}.json
+          name: accuracy-part-${{ matrix.target.name }}-${{ matrix.label }}
+          path: accuracy-part-${{ matrix.target.name }}-*.json
           if-no-files-found: error
           retention-days: 1
 
   accuracy:
     name: accuracy
     if: always()
-    needs: [prepare, measure]
-    runs-on: ubuntu-latest
+    needs: [plan, prepare, measure]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - name: Require complete prepare and 24-job measurement matrices
+      - name: Require complete plan, prepare and measurement of every cache miss
         env:
+          PLAN_RESULT: ${{ needs.plan.result }}
           PREPARE_RESULT: ${{ needs.prepare.result }}
           MEASURE_RESULT: ${{ needs.measure.result }}
+          MISSES: ${{ needs.plan.outputs.misses }}
         shell: bash
         run: |
-          if [[ "$PREPARE_RESULT" != "success" || "$MEASURE_RESULT" != "success" ]]; then
-            echo "::error::Cross-binary matrix incomplete (prepare=$PREPARE_RESULT measure=$MEASURE_RESULT)."
+          if [[ "$PLAN_RESULT" != "success" || "$PREPARE_RESULT" != "success" ]]; then
+            echo "::error::Cross-binary planning incomplete (plan=$PLAN_RESULT prepare=$PREPARE_RESULT)."
+            exit 1
+          fi
+          if [[ ! "$MISSES" =~ ^[0-9]+$ ]]; then
+            echo "::error::Cross-binary plan did not report its cache misses."
+            exit 1
+          fi
+          # Measurement may be skipped only when every one of the 24 results
+          # was restored and validated by plan; the 24-file validation below
+          # re-checks them all either way.
+          if [[ "$MEASURE_RESULT" != "success" ]] && ! [[ "$MEASURE_RESULT" == "skipped" && "$MISSES" == "0" ]]; then
+            echo "::error::Cross-binary measurement incomplete (measure=$MEASURE_RESULT misses=$MISSES)."
             exit 1
           fi
       - name: Workflow contract regression
@@ -273,10 +497,10 @@ jobs:
       - name: Core tests for standalone manual validation
         if: github.event_name == 'workflow_dispatch' && inputs.pr_exact_head != true
         run: npm test
-      - name: Download all 18 raw partition artifacts
+      - name: Download cached and measured raw partition results
         uses: actions/download-artifact@v8
         with:
-          pattern: accuracy-part-*
+          pattern: accuracy-*
           merge-multiple: true
       - name: Validate all 24 raw partition results
         shell: bash
