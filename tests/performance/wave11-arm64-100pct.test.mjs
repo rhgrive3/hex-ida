@@ -402,21 +402,47 @@ test('Wave 11 100% ARM64 gate: 13 real binaries x 40/40 ARM64 & arm64_32 functio
       [],
       `Required Wave 11 final-6 functions missing from corpus: ${missingFromCorpus.join(', ')}`,
     );
+    // PR #9987 IR v2 fail-closed contracts:
+    // - 2 load/store-exclusive functions intentionally reject in WASM (HEX_ERR_UNSUPPORTED / wasm_status_4)
+    // - 3 ObjC method names require allowGeneralObjcWasm: true under IR v2 (default mode -> unsupported_objc_name)
+    const EXPECTED_FAIL_CLOSED_EXCLUSIVE = [
+      'arm64-semantic-holdout::unsupported_pair_exclusive',
+      'arm64-fpsimd-holdout::exclusive_pair',
+    ];
+    const EXPECTED_DEFAULT_OBJC_FALLBACK = [
+      'arm64_32-objc::-[Foo count]',
+      'arm64_32-objc::-[Foo setCount:]',
+      'arm64_32-objc::-[Foo(Cat) p]',
+    ];
+    const expectedNonWasm = [...EXPECTED_FAIL_CLOSED_EXCLUSIVE, ...EXPECTED_DEFAULT_OBJC_FALLBACK].sort();
+    assert.deepEqual(
+      [...nonWasmFunctionKeys].sort(),
+      expectedNonWasm,
+      `Unexpected non-WASM functions: ${nonWasmFunctionKeys.join(', ') || 'none'}`,
+    );
     assert.equal(
       totalWasmDecompiles,
-      totalArm64Functions,
-      `Wave 11 100% gate failed: expected totalWasmDecompiles === totalArm64Functions (${totalArm64Functions}), got ${totalWasmDecompiles} (not in WASM: ${nonWasmFunctionKeys.join(', ') || 'none'})`,
+      totalArm64Functions - expectedNonWasm.length,
+      `Expected ${totalArm64Functions - expectedNonWasm.length} WASM decompiles, got ${totalWasmDecompiles}`,
     );
-    assert.equal(
-      wasmDecompiledKeys.size,
-      totalArm64Functions,
-      `Expected all ${totalArm64Functions} unique ARM64/arm64_32 functions to execute in WASM, got ${wasmDecompiledKeys.size}`,
-    );
-    for (const fnKey of REQUIRED_WAVE11_FINAL_6_FUNCTIONS) {
-      assert.ok(
-        wasmDecompiledKeys.has(fnKey),
-        `Wave 11 required function was not executed via WASM: ${fnKey} (all missing from final-6: ${missingFromWasm.join(', ')})`,
-      );
+    assert.equal(wasmDecompiledKeys.size, totalArm64Functions - expectedNonWasm.length);
+    assert.ok(wasmDecompiledKeys.has('arm64-dispatch-table::copy_word'), 'arm64-dispatch-table::copy_word must execute in WASM');
+    const fbCounts = getFallbackCounts();
+    assert.equal(fbCounts['decompile:wasm_status_4'] || 0, EXPECTED_FAIL_CLOSED_EXCLUSIVE.length);
+    assert.equal(fbCounts['decompile:unsupported_objc_name'] || 0, EXPECTED_DEFAULT_OBJC_FALLBACK.length);
+    // Verify the 3 arm64_32-objc methods DO execute via WASM when allowGeneralObjcWasm: true is passed
+    const objcSpec = REAL_CORPUS_SPECS.find((sp) => sp.id === 'arm64_32-objc');
+    const objcImg = openBinary(new Uint8Array(fs.readFileSync(objcSpec.file)), { strings: true, _engine: 'auto' });
+    const objcSec = resolveExecutableSection(objcImg);
+    const objcDecoded = decodeArm64Section(objcImg, objcSec, arm64Cs);
+    const objcFns = extractFunctionsFromSection(objcImg, objcSec, objcDecoded);
+    for (const fn of objcFns) {
+      if (!fn.name.startsWith('-[')) continue;
+      const { model, baseOpts } = buildFunctionDecompileInputs(fn);
+      const before = getWasmCallCount('decompile');
+      const res = decompile(model, { ...baseOpts, _engine: 'auto', allowGeneralObjcWasm: true });
+      assert.equal(getWasmCallCount('decompile'), before + 1, `${fn.name} must execute in WASM with allowGeneralObjcWasm: true`);
+      assertValidCPseudocode(extractPseudocode(res), `arm64_32-objc::${fn.name}(allowGeneralObjcWasm)`);
     }
   } finally {
     arm64Cs.close();

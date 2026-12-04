@@ -47,10 +47,11 @@ function makeObjcMemory() {
   const selAddr = 0x1900;
   const typeAddr = 0x1a00;
   str(selAddr, 'takeDamage:');
-  str(typeAddr, 'v16@0:8');
+  str(typeAddr, 'v20@0:8i16');
   p64(entry + 0, selAddr);
   p64(entry + 8, typeAddr);
   p64(entry + 16, methodImp);
+  p32(methodImp, 0xd65f03c0); // ret
   return { mem, methodImp: BigInt(methodImp) };
 }
 

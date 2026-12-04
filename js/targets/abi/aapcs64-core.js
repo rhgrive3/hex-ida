@@ -604,7 +604,8 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
     };
   }
   if (!isPointer && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(float|double|long\s+double|__fp16|_float128|__float128)/.test(type))) {
-    return { reg:'v0', bits:returnBits };
+    const fpBits = (explicitReturnBits == null && /^(long\s+double|_float128|__float128)\b/.test(type)) ? 128 : returnBits;
+    return { reg:'v0', bits:fpBits };
   }
   const wideInteger=!aggregate&&(/(?:unsigned\s+)?__int128|int128_t|uint128_t/.test(type+' '+cls)||returnBits===128);
   if (aggregate && returnBits>128) return indirectReturnResult(pointerBits);
@@ -681,7 +682,8 @@ export function classifyAAPCS64FunctionReturn(opts = {}) {
     };
   }
   if (!isPointer && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(float|double|long\s+double|__fp16|_float128|__float128)/.test(type))) {
-    return { reg:'v0', bits:returnBits };
+    const fpBits = (explicitReturnBits == null && /^(long\s+double|_float128|__float128)\b/.test(type)) ? 128 : returnBits;
+    return { reg:'v0', bits:fpBits };
   }
   if (type || cls || opts?.returnsValue === true || proto?.returnsValue === true) {
     const wideInteger=!aggregate&&(/(?:unsigned\s+)?__int128|int128_t|uint128_t/.test(type+' '+cls)||returnBits===128);

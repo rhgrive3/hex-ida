@@ -73,7 +73,7 @@ const VENDOR_PATTERNS = [
   { vendor: 'Amplitude', kind: 'analytics', re: /amplitude(?:sdk|analytics|client|ios|android|::)|^_?AMP[A-Z]/i, textRe: /amplitude(?:\.com|[\s._-]?(?:sdk|analytics|client|api|event|ios|android))|com\.amplitude\./i },
   { vendor: 'Mixpanel', kind: 'analytics', re: /mixpanel/i },
   { vendor: 'GameAnalytics', kind: 'analytics', re: /gameanalytics/i },
-  { vendor: 'Flurry', kind: 'analytics', re: /flurry(?:sdk|analytics|session|agent|ad|::)|^_?Flurry[A-Z]/i, textRe: /flurry(?:\.com|[\s._-]?(?:sdk|analytics|session|agent|ad))|com\.flurry\./i },
+  { vendor: 'Flurry', kind: 'analytics', re: /flurry(?:sdk|analytics|session|agent|ad|::)|^_?Flurry(?:[A-Z]|$)/i, textRe: /flurry(?:\.com|[\s._-]?(?:sdk|analytics|session|agent|ad))|com\.flurry\./i },
   { vendor: 'Adobe', kind: 'analytics', re: /adobemobile|adbmobile/i },
   { vendor: 'Firebase', kind: 'analytics', re: /firebase|\bfirapp\b|firanalytics|googleutilities|googledatatransport/i },
   { vendor: 'Crashlytics', kind: 'analytics', re: /crashlytics/i },

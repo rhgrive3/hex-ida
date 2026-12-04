@@ -185,6 +185,8 @@ self.onmessage = async (event) => {
     currentEpoch = msg.epoch;
     for (const entry of active.values()) if (entry.epoch !== currentEpoch) entry.controller.abort();
     notifyForegroundWaiters();
+  } else if (isDetect && !image && active.size === 0 && msg.epoch >= 0 && msg.epoch > currentEpoch) {
+    currentEpoch = msg.epoch;
   }
   const scheduledEntry = { id:msg.id, epoch:msg.epoch, cancelled:false };
   scheduled.add(scheduledEntry);

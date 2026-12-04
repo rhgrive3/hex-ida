@@ -50,12 +50,12 @@ async function scan(regions) {
   assert.equal(result.status.totalRegions, 1, 'a partial region is counted once');
   assert.deepEqual(result.status.partiallyScannedRegions, ['big']);
   assert.deepEqual(result.status.unscannedRegions, [], 'partial coverage is not mislabeled as fully unscanned');
-  assert.equal(calls[0].maxBytes, 64 * 1024 * 1024);
+  assert.equal(calls[0].maxBytes, 32 * 1024 * 1024);
 }
 
 {
   const { result } = await scan([
-    { id: 'full', section: '__cstring', cstrings: true, size: 32n * 1024n * 1024n },
+    { id: 'full', section: '__cstring', cstrings: true, size: 16n * 1024n * 1024n },
     { id: 'partial', section: '__cstring', cstrings: true, size: 64n * 1024n * 1024n },
   ]);
   assert.equal(result.status.totalRegions, 2);

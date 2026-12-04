@@ -652,10 +652,10 @@ acquire, release,
     return false;
   }
 
-  /** brk / udf — 「ここには来ないはず」の印。0 埋めは命令ではないので除く。 */
+  /** brk / udf — 「ここには来ないはず」の印（udf #0 = 0x00000000 を含む）。 */
   function isTrap(w) {
     if (masked(w, 0xffe0001f) === 0xd4200000) return true;          // brk #imm
-    if (masked(w, 0xffff0000) === 0x00000000 && w !== 0) return true; // udf #imm
+    if (masked(w, 0xffff0000) === 0x00000000) return true;          // udf #imm
     return false;
   }
 
@@ -670,7 +670,6 @@ acquire, release,
    * 完全に保存して判定する。
    */
   function classifyWordJs(w) {
-    if (w === 0) return KIND.OTHER;                    // 埋め草。命令として数えない
     switch ((w >>> 25) & 0xf) {
       case 0:
         return masked(w, 0xffff0000) === 0x00000000 ? KIND.TRAP : KIND.OTHER;

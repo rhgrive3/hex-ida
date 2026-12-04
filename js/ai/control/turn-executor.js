@@ -451,7 +451,18 @@ export async function executeTurn(input = {}, options = {}) {
         const hadDecisionBeforeFallback = decision != null;
         if (!decision) decision = deterministicDecision(plan, request, normalized);
         if (!hadDecisionBeforeFallback) deterministicDecisionProvenance = true;
-        if (!plan?.best) turnFailure = normalized;
+        // When no AI endpoint is reachable (e.g., offline / static host 404) and the
+        // runtime has its deterministic fallback enabled, complete gracefully through
+        // the deterministic decision instead of failing the turn. Explicit provider
+        // failures (401/403/429/501/malformed JSON) or planner-disabled runtimes still
+        // surface turnFailure so failed replies are never stored as assistant history.
+        const offlineFallback = Boolean(
+          this.planner
+          && /** @type {any} */ (request).planner !== false
+          && normalized.type === 'provider_error'
+          && (/** @type {any} */ (normalized.details)?.status === 404 || /** @type {any} */ (normalized.details)?.errorKind === 'not_configured'),
+        );
+        if (!plan?.best && !offlineFallback) turnFailure = normalized;
       }
 
       assertLiveBindingsUnchanged(this.localContext, snapshot);

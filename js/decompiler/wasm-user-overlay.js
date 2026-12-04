@@ -214,6 +214,10 @@ export function hasOverlayWork(opts = {}) {
   if (hasActiveCxxEvidence(opts.cxxEvidence)) return true;
   if (opts.objcSyntax === 'c') return true;
   if (opts.beginner === true) return true;
+  const fnProto = /** @type {any} */ (opts).functionPrototype;
+  if (fnProto && typeof fnProto === 'object'
+      && typeof fnProto.returnType === 'string'
+      && fnProto.returnType.trim()) return true;
   return false;
 }
 
@@ -1490,7 +1494,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   const combinedRenameMap = new Map([...calleeRenameMap, ...varRenameMap]);
 
   const funcNameOverride = lookupName(notesIndex, funcAddrBig, rawFuncAddr);
-  const retTypeOverride = lookupType(notesIndex, funcAddrBig, rawFuncAddr, 'ret');
+  const retTypeOverride = lookupType(notesIndex, funcAddrBig, rawFuncAddr, 'ret') || sanitizeTypeString(/** @type {any} */ (opts)?.functionPrototype?.returnType);
 
   const varTypeMap = new Map();
   if (cxxReceiverVar && cxxInfo.className) {

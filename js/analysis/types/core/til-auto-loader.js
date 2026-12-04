@@ -747,19 +747,6 @@ export function createTilAutoLoader({
     const loadedPacks = [];
     const mountedSlots = [];
     const newlyMountedSlots = [];
-    const preExistingPackIds = new Set();
-    if (typeof tilPackManager.getMountedSlots === 'function') {
-      try {
-        const preSlots = tilPackManager.getMountedSlots();
-        if (preSlots && typeof preSlots === 'object') {
-          for (const slotInfo of Object.values(preSlots)) {
-            if (slotInfo?.packId) preExistingPackIds.add(slotInfo.packId);
-          }
-        }
-      } catch {
-        // Ignore snapshot errors; rollback will remain conservative.
-      }
-    }
     const errors = [];
     const failedPackIds = new Set();
 
@@ -882,7 +869,7 @@ export function createTilAutoLoader({
           lastAccess,
           source: res.source || 'remote',
         };
-        isNewlyMounted = !res.reloaded && !preExistingPackIds.has(pack.id);
+        isNewlyMounted = !res.reloaded;
       }
 
       if (signal?.aborted) {

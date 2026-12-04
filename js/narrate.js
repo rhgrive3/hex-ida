@@ -1832,6 +1832,12 @@ export function missingText(code) {
     case 'unverified-rival':
       return pick('同じ名前の一致度を持つ未検証の対抗候補が残っているため、確定を保留しています',
         'an unverified rival with equal or stronger name match remains');
+    case 'unverified-contender':
+      return pick('未検証の有力候補が残っているため、確定を保留しています',
+        'an unverified contender remains, so confirmation is withheld');
+    case 'no-physical-offset':
+      return pick('物理オフセットを確定できる根拠がまだありません',
+        'no confirmed physical offset is available yet');
     case 'verification-budget':
       return pick('検証予算の上限に達したため、一部候補の深掘り検証を打ち切りました',
         'verification budget was exhausted before all contenders could be checked');
@@ -2120,6 +2126,24 @@ export function proofText(item) {
         ' が、この処理の命令の中に即値として ' + d.count + ' 個ある',
       'the constant ' + d.value + ' from that text appears ' + d.count +
         ' times as an immediate in this function');
+    case 'fn-formula-imm-match':
+      return pick('計算式の即値 ' + (d.value ?? '') + ' がこの処理の命令に現れる',
+        'an immediate value ' + (d.value ?? '') + ' from the formula appears in this function');
+    case 'fn-callee-candidate':
+      return pick('この処理が呼んでいる関数が目的の候補に含まれている',
+        'a callee of this function is among the candidate targets');
+    case 'semantic-ir-proof':
+      return pick('意味解析 IR によりこの処理の振る舞いが裏付けられている',
+        'semantic IR analysis confirms this function behaviour');
+    case 'semantic-ir-observation':
+      return pick('意味解析 IR で関連する観測結果が得られている',
+        'semantic IR analysis recorded a supporting observation');
+    case 'runtime-field-verified':
+      return pick('実行時の観測により対象フィールドへのアクセスが確認された',
+        'runtime observation confirmed access to the target field');
+    case 'runtime-branch-verified':
+      return pick('実行時の観測により対象分岐の到達が確認された',
+        'runtime observation confirmed the target branch');
     case 'fn-touches-field':
       return pick('特定した値（' + d.className + '.' + d.name + '）を、この処理が実際に読んでいる',
         'this function really reads the field that was identified');
