@@ -91,10 +91,10 @@ export function buildMinimalDex() {
   buf.set([6, 0x4c, 0x54, 0x65, 0x73, 0x74, 0x3b, 0], 0x100);
   buf.set([1, 0x56, 0], 0x108);
   buf.set([3, 0x66, 0x6f, 0x6f, 0], 0x10b);
-  // class_data: 0 static, 0 instance, 1 direct, 0 virtual; idx 0, flags 1, code 0x140.
-  buf.set([0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0xc0, 0x02], 0x120);
-  // code_item for foo()V (instance method: ins=1); const/4 v0,1; return-void.
-  view.setUint16(0x140, 2, true); view.setUint16(0x142, 1, true); view.setUint16(0x144, 0, true); view.setUint16(0x146, 0, true);
+  // class_data: 0 static, 0 instance, 1 direct, 0 virtual; idx 0, flags 9 (ACC_PUBLIC|ACC_STATIC), code 0x140.
+  buf.set([0x00, 0x00, 0x01, 0x00, 0x00, 0x09, 0xc0, 0x02], 0x120);
+  // code_item for foo()V (static method: ins=0); const/4 v0,1; return-void.
+  view.setUint16(0x140, 2, true); view.setUint16(0x142, 0, true); view.setUint16(0x144, 0, true); view.setUint16(0x146, 0, true);
   view.setUint32(0x148, 0, true); view.setUint32(0x14c, 2, true);
   buf.set([0x12, 0x10, 0x0e, 0x00], 0x150);
   writeMap(buf);

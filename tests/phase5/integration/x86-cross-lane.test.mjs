@@ -58,10 +58,14 @@ test('memory shift with an effective count of zero preserves destination and fla
 });
 
 test('memory rotate count rules mask/modulo correctly and define only CF/OF for count one', () => {
-  const zero = lift({ family:'rol', operands:[mem({ base:'rax', widthBits:8, access:'read-write' }), imm(8n, 8, 8)] }).bundle;
+  const zero = lift({ family:'rol', operands:[mem({ base:'rax', widthBits:8, access:'read-write' }), imm(32n, 8, 8)] }).bundle;
   assert.equal(zero.metadata.effectiveCount, 0);
   assert.equal(writes(zero).length, 0);
   assert.equal(flagWrites(zero).length, 0);
+
+  const modZeroNonZeroMask = lift({ family:'rol', operands:[mem({ base:'rax', widthBits:8, access:'read-write' }), imm(8n, 8, 8)] }).bundle;
+  assert.equal(modZeroNonZeroMask.metadata.effectiveCount, 0);
+  assert.ok(flagWrites(modZeroNonZeroMask).some((operation) => operation.flag.flagId === 'RFLAGS.CF'));
 
   const one = lift({ family:'ror', operands:[mem({ base:'rax', widthBits:64, access:'read-write' }), imm(1n, 8, 8)] }).bundle;
   assert.equal(one.completeness, 'exact-with-intrinsic');

@@ -22,8 +22,8 @@ test('#5719 App.ensureStrings normalizes a positional callback like ensureProgra
   // argument must never be registered as the backend progress callback.
   assert.match(body, /typeof onProgress === 'function'/, 'must special-case the positional callback');
   assert.match(body, /onProgress\?\.onProgress/, 'must unwrap an options-object onProgress');
-  assert.match(body, /progressFn && \(\(p\) => progressFn\(/, 'the backend call must use the normalized function');
-  assert.doesNotMatch(body, /onProgress && \(\(p\) => onProgress\(/, 'the raw argument must not reach the backend call');
+  assert.match(body, /onProgress:\s*progressFn/, 'the backend batch scan must receive the normalized progressFn');
+  assert.doesNotMatch(body, /onProgress:\s*onProgress\b/, 'the raw argument must not reach the backend scan');
 });
 
 function backendFixture() {
@@ -46,6 +46,7 @@ function backendFixture() {
     stringsBusy:null,
     stringsBusyEpoch:-1,
     persistAnalysisSession() {},
+    _stringTargets: App.prototype._stringTargets,
     store:{
       get(key) {
         return key === 'regions'

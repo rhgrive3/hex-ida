@@ -4,6 +4,7 @@ import { CHUNK_ROWS } from '../backend.js';
 
 const DEFAULT_PER_FUNCTION_BUDGET_MS = 1500;
 const DEFAULT_WORKER_IDLE_TIMEOUT_MS = 30_000;
+const WORKER_STARTUP_TIMEOUT_MS = 30_000;
 const DEFAULT_PINPOINT_WORKER_URL = new URL('../analysis/pinpoint-worker.js', import.meta.url);
 
 function abortError(signal) {
@@ -164,6 +165,8 @@ export function createPinpointWorkerClient({
   idleTimeoutMs = DEFAULT_WORKER_IDLE_TIMEOUT_MS,
 } = {}) {
   let worker = null;
+  let workerReady = false;
+  let startupTimer = null;
   let nextId = 1;
   let idleTimer = null;
   let activeEntry = null;
@@ -179,13 +182,14 @@ export function createPinpointWorkerClient({
 
   const scheduleIdleCleanup = () => {
     clearIdleTimer();
-    if (!worker || activeEntry || queue.length > 0) return;
+    if (!worker || !workerReady || activeEntry || queue.length > 0) return;
     if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return;
     idleTimer = setTimeout(() => {
       idleTimer = null;
       if (!activeEntry && queue.length === 0 && worker) {
         const w = worker;
         worker = null;
+        workerReady = false;
         try { w.terminate(); } catch { recordFallback('pinpoint-runtime:catch_L188'); }
       }
     }, idleTimeoutMs);
@@ -196,10 +200,25 @@ export function createPinpointWorkerClient({
   let consecutiveFailures = 0;
   let drainQueue = () => {};
 
+  const clearStartupTimer = () => {
+    if (startupTimer == null) return;
+    clearTimeout(startupTimer);
+    startupTimer = null;
+  };
+
+  const rejectQueue = (reasonError) => {
+    for (const entry of queue.splice(0)) {
+      entry.cleanup();
+      entry.reject(reasonError);
+    }
+  };
+
   const terminateWorker = (reasonError, { rejectQueued = false } = {}) => {
     clearIdleTimer();
+    clearStartupTimer();
     const activeWorker = worker;
     worker = null;
+    workerReady = false;
     const current = activeEntry;
     activeEntry = null;
     if (activeWorker) {
@@ -210,11 +229,7 @@ export function createPinpointWorkerClient({
       current.reject(reasonError);
     }
     if (rejectQueued) {
-      const queued = queue.splice(0);
-      for (const entry of queued) {
-        entry.cleanup();
-        entry.reject(reasonError);
-      }
+      rejectQueue(reasonError);
       return;
     }
     drainQueue();
@@ -235,7 +250,15 @@ export function createPinpointWorkerClient({
       if (worker !== created) return;
       const data = event?.data;
       if (!data || typeof data !== 'object') return;
-      if (!activeEntry || activeEntry.id !== data.id) return;
+      if (data.type === 'pinpoint-ready') {
+        if (workerReady) return;
+        workerReady = true;
+        clearStartupTimer();
+        if (disposed) terminateWorker(null);
+        else drainQueue();
+        return;
+      }
+      if (!workerReady || !activeEntry || activeEntry.id !== data.id) return;
       const entry = activeEntry;
       activeEntry = null;
       consecutiveFailures = 0;
@@ -252,13 +275,13 @@ export function createPinpointWorkerClient({
       if (worker !== created) return;
       consecutiveFailures += 1;
       const msg = event?.message || event?.error?.message || 'Pinpoint worker runtime error.';
-      const rejectQueued = consecutiveFailures >= MAX_CONSECUTIVE_WORKER_FAILURES;
+      const rejectQueued = !workerReady || consecutiveFailures >= MAX_CONSECUTIVE_WORKER_FAILURES;
       terminateWorker(markWorkerFallbackError(new Error(msg)), { rejectQueued });
     };
     const handleMessageError = () => {
       if (worker !== created) return;
       consecutiveFailures += 1;
-      const rejectQueued = consecutiveFailures >= MAX_CONSECUTIVE_WORKER_FAILURES;
+      const rejectQueued = !workerReady || consecutiveFailures >= MAX_CONSECUTIVE_WORKER_FAILURES;
       terminateWorker(markWorkerFallbackError(new Error('Pinpoint worker message deserialization error.')), { rejectQueued });
     };
     if (typeof created.addEventListener === 'function') {
@@ -271,13 +294,20 @@ export function createPinpointWorkerClient({
       created.onmessageerror = handleMessageError;
     }
     worker = created;
+    startupTimer = setTimeout(() => {
+      if (worker === created && !workerReady) {
+        terminateWorker(markWorkerFallbackError(new Error('Pinpoint worker did not become ready.')), { rejectQueued: true });
+      }
+    }, WORKER_STARTUP_TIMEOUT_MS);
+    if (typeof startupTimer?.unref === 'function') startupTimer.unref();
     return worker;
   };
 
   drainQueue = () => {
-    while (!activeEntry && queue.length > 0) {
-      const entry = queue.shift();
+    while (!disposed && !activeEntry && queue.length > 0) {
+      const entry = queue[0];
       if (entry.signal?.aborted) {
+        queue.shift();
         entry.cleanup();
         entry.reject(abortError(entry.signal));
         continue;
@@ -287,15 +317,19 @@ export function createPinpointWorkerClient({
       try {
         activeWorker = ensureWorker();
       } catch (err) {
-        entry.cleanup();
-        entry.reject(err);
+        if (queue[0] === entry) {
+          queue.shift();
+          entry.cleanup();
+          entry.reject(err);
+        }
         continue;
       }
-      if (entry.signal?.aborted) {
-        entry.cleanup();
-        entry.reject(abortError(entry.signal));
-        continue;
-      }
+      // Thread creation does not mean its static module graph has loaded.
+      // Keep the job cancellable in the queue until the worker can execute it.
+      if (!workerReady) return;
+      // Worker creation can synchronously abort/remove the queue head.
+      if (entry.signal?.aborted || queue[0] !== entry) continue;
+      queue.shift();
       activeEntry = entry;
       try {
         activeWorker.postMessage({
@@ -370,6 +404,12 @@ export function createPinpointWorkerClient({
       error.name = 'AbortError';
       error.code = 'ABORT_ERR';
       error.reason = reason;
+      if (worker && !workerReady) {
+        // Closing a sheet used to abort in-flight module loads in WebKit.
+        // Reject queued work now; terminate once boot completes (or times out).
+        rejectQueue(error);
+        return;
+      }
       terminateWorker(error, { rejectQueued: true });
     },
   };

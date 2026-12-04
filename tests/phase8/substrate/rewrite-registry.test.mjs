@@ -119,7 +119,9 @@ test('C4-04 cancellation at every real transaction check withholds all earlier s
   const ctx = {ir:f.ir, proofIdentity:identity, abiId:f.options.abiId, proofRewritePlan:plan,
     enabledStages:['canonical-facts','rendering']};
   let checks = 0;
-  const normal = runPhase8Vertical(ctx, {shouldAbort:() => { checks++; return false; }});
+  // Count checkpoints on the same pre-seeded path replayed below.
+  // Implicit seeding has an additional, separate pre-seed cancellation check.
+  const normal = runPhase8Vertical({...ctx,analysis:seedAnalysisState(f.ir)}, {shouldAbort:() => { checks++; return false; }});
   assert.equal(normal.ledger.published, true);
   assert.ok(checks > 3);
   for (let at = 1; at <= checks; at++) {
