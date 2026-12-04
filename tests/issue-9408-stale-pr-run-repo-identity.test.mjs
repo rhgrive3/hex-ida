@@ -10,6 +10,18 @@ test('stale PR run fallback is repository-qualified', () => {
   assert.doesNotMatch(workflow, /keepBranches\.has\(branch\)/);
 });
 
+test('closed PR trigger is wired and the sweep protects main, open PR heads and forks', () => {
+  assert.match(workflow, /^  pull_request:\n    types: \[closed\]$/m, 'the sweep must fire when a PR closes');
+  assert.match(workflow, /run\.head_sha/, 'runs on an open PR head SHA must be kept');
+  assert.match(workflow, /keepShas\.has\(run\.head_sha\)/);
+  assert.match(workflow, /branch === 'main'/, 'runs on main must always be kept');
+  assert.match(workflow, /pr\.head\.repo\?\.full_name \|\| ''\}\\0\$\{pr\.head\.ref\}/, 'open PR heads must be keyed by their own repository');
+  assert.match(workflow, /event: 'workflow_dispatch'/);
+  assert.match(workflow, /head_sha: closedHeadSha/, 'dispatch runs may only be cancelled on the exact closed head');
+  assert.match(workflow, /if: github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name == github\.repository/, 'fork closures have a read-only token and must be skipped');
+  assert.doesNotMatch(workflow, /^  contents:/m, 'the sweep needs no contents permission');
+});
+
 test('same branch name in a fork does not match a protected same-repository head', () => {
   const sameRepo = 'rhgrive3/hex-ida';
   const key = (repo, branch) => String(repo || '') + '\\0' + String(branch || '');

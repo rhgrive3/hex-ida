@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
+// PR selection lives in the default-branch controller module that the
+// privileged workflow loads.
 const workflowSource = fs.readFileSync(
-  new URL('../../.github/workflows/final-head-admission.yml', import.meta.url),
+  new URL('../../tools/validation/final-head-admission.mjs', import.meta.url),
   'utf8',
 );
 

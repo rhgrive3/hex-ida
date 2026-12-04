@@ -1,0 +1,54 @@
+name: G-RED-FREEZE release
+
+# When main turns green again, re-run the `fast` job of every open PR whose
+# latest pr-fast-gate run for its CURRENT head failed ONLY in the
+# "G-RED-FREEZE main health" step. Without this, a freeze verdict stays on a
+# PR until someone pushes or re-runs by hand (the old deadlock). Re-running a
+# job repeats every gate on the same exact head; nothing is marked green here.
+on:
+  workflow_run:
+    workflows:
+      - Invariant Gates
+      - UI regression
+      - ChatGPT userscript host
+      - Generated userscript main sync
+      - C++ Native Tests
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: red-main-freeze-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: red-main-freeze-release
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # Default-branch code only; no PR code runs with this write token.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            tools/validation/red-main-freeze.mjs
+            tools/validation/red-main-freeze-release.mjs
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Re-run freeze-only failures once main is green
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/validation/red-main-freeze-release.mjs --repo "${GITHUB_REPOSITORY}"

@@ -3,7 +3,6 @@ import { Worker } from 'node:worker_threads';
 
 import { passRegistryDigest, phase8Passes } from '../../../js/decompiler/phase8/index.js';
 import { loadCorpus } from './build-corpus.mjs';
-import { observeCorpus } from './decompile-corpus.mjs';
 import {
   MEASUREMENT_TIME_BUDGET_MS,
   aggregateCertainty,
@@ -13,6 +12,7 @@ import {
   determinismFailures,
   loadFrozenBaseline,
   loadFrozenProvenance,
+  observeCorpusRetaining,
   performanceMetrics,
   providerEvidence,
   qualityVector,
@@ -30,12 +30,21 @@ export function resolvePhase8MetricWorkers(env = process.env, availableParalleli
   return Math.max(1, Math.min(MAX_DEFAULT_WORKERS, available - 1));
 }
 
-function serialIndependentPasses({ corpus, observations, decompilerTimeBudgetMs }) {
+function serialIndependentPasses({ corpus, observations, outcomes = null, decompilerTimeBudgetMs }) {
   return {
     determinism: determinismFailures({ corpus, first: observations, decompilerTimeBudgetMs }),
-    accounting: structuringAccounting({ corpus, decompilerTimeBudgetMs }),
-    certainty: aggregateCertainty({ corpus, decompilerTimeBudgetMs }),
-    providers: providerEvidence({ corpus, decompilerTimeBudgetMs }),
+    ...structuralPasses({ corpus, outcomes, decompilerTimeBudgetMs }),
+  };
+}
+
+// Accounting, certainty and providers read only `ir`/`types` of a decompile that
+// is identical to the observation run, so they reuse its retained outcomes when
+// the caller has them (each decompiles the corpus itself otherwise).
+function structuralPasses({ corpus, outcomes, decompilerTimeBudgetMs }) {
+  return {
+    accounting: structuringAccounting({ corpus, decompilerTimeBudgetMs, outcomes }),
+    certainty: aggregateCertainty({ corpus, decompilerTimeBudgetMs, outcomes }),
+    providers: providerEvidence({ corpus, decompilerTimeBudgetMs, outcomes }),
   };
 }
 
@@ -79,6 +88,7 @@ function runMetricWorker(task, { corpus, observations, decompilerTimeBudgetMs })
 export async function runIndependentPhase8MetricPasses({
   corpus = loadCorpus(),
   observations,
+  outcomes = null,
   decompilerTimeBudgetMs = MEASUREMENT_TIME_BUDGET_MS,
   env = process.env,
 } = {}) {
@@ -89,7 +99,22 @@ export async function runIndependentPhase8MetricPasses({
   // the next proof as soon as any worker becomes free; there is no batch barrier.
   const tasks = ['providers', 'certainty', 'accounting', 'determinism'];
   const workers = Math.min(tasks.length, resolvePhase8MetricWorkers(env));
-  if (workers <= 1) return serialIndependentPasses({ corpus, observations, decompilerTimeBudgetMs });
+  if (workers <= 1) return serialIndependentPasses({ corpus, observations, outcomes, decompilerTimeBudgetMs });
+  if (Array.isArray(outcomes) && outcomes.length === corpus.functions.length) {
+    // The structural passes need no decompile of their own: they run on this
+    // thread from the retained outcomes while the only pass that still has to
+    // decompile the corpus (the independent determinism re-run) runs in a worker.
+    const determinism = runMetricWorker('determinism', { corpus, observations, decompilerTimeBudgetMs });
+    determinism.catch(() => {}); // surfaced by the await below; never unhandled while this thread works
+    let structural;
+    try {
+      structural = structuralPasses({ corpus, outcomes, decompilerTimeBudgetMs });
+    } catch (error) {
+      await determinism.catch(() => {});
+      throw error;
+    }
+    return { determinism: await determinism, ...structural };
+  }
 
   const results = {};
   let nextTask = 0;
@@ -119,7 +144,10 @@ export async function collectPhase8MetricsParallel({ repetitions = 3, includePer
   const corpus = loadCorpus();
   const baseline = loadFrozenBaseline();
   const frozenProvenance = loadFrozenProvenance(undefined, baseline);
-  const observations = observeCorpus({ corpus, decompilerTimeBudgetMs: MEASUREMENT_TIME_BUDGET_MS });
+  const observed = observeCorpusRetaining({ corpus, decompilerTimeBudgetMs: MEASUREMENT_TIME_BUDGET_MS });
+  const observations = observed.observations;
+  let outcomes = observed.outcomes;
+  observed.outcomes = null; // single owner, so `outcomes = null` below really releases the IR
   const quality = qualityVector(observations);
   const baselineQuality = qualityVector(baseline.observations);
   const boundary = architectureBoundaryViolations();
@@ -127,9 +155,13 @@ export async function collectPhase8MetricsParallel({ repetitions = 3, includePer
   const independent = await runIndependentPhase8MetricPasses({
     corpus,
     observations,
+    outcomes,
     decompilerTimeBudgetMs: MEASUREMENT_TIME_BUDGET_MS,
     env,
   });
+  // The retained IR is only needed by the structural passes: drop it before the
+  // exclusive performance measurement.
+  outcomes = null;
   const performance = includePerformance ? performanceMetrics({ repetitions, corpus }) : null;
   const productionDivergences = performance ? completeResultDivergences(performance.runs) : null;
 

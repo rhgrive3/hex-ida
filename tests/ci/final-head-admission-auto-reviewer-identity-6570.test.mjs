@@ -42,8 +42,12 @@ assert.ok(
   workflowSource.includes('pull_request_review_comment:\n    types: [created, edited, deleted]'),
   'inline review-comment mutations must re-evaluate final-head admission',
 );
+const controllerSource = fs.readFileSync(
+  new URL('../../tools/validation/final-head-admission.mjs', import.meta.url),
+  'utf8',
+);
 assert.ok(
-  workflowSource.includes("context.eventName === 'pull_request_review_comment'"),
+  controllerSource.includes("eventName === 'pull_request_review_comment'"),
   'review-comment payloads must resolve their pull request/current head',
 );
 assert.ok(

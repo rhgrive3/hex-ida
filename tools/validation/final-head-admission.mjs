@@ -1,5 +1,23 @@
 export const FINAL_HEAD_ADMISSION_CONTEXT = 'hex/final-head-admission';
 export const FINAL_HEAD_ADMISSION_CHECK_NAME = 'exact-head-admission-controller';
+export const FINAL_HEAD_ADMISSION_SWEEP_CHECK_NAME = 'exact-head-admission-sweep';
+// GitHub.com integration ID of GitHub Actions. App slugs and check names are
+// not an authoritative provider identity (same rule as G-RED-FREEZE).
+export const GITHUB_ACTIONS_APP_ID = 15368;
+// Ruleset-required check runs on main (rules/branches/main). These must be an
+// exact `success` on the head; skipped/neutral/missing never admit.
+export const REQUIRED_CHECK_RUN_NAMES = Object.freeze([
+  'fast',
+  'Run C++20 native unit tests',
+]);
+// Emitted for every PR by the CircleCI admission surface.
+export const REQUIRED_STATUS_CONTEXTS = Object.freeze([
+  'ci/circleci: migration-guardrails',
+  'ci/circleci: agent-loop-resilience',
+  'ci/circleci: issue-2528-canonical-claims',
+  'ci/circleci: ai-eval-contract',
+  'ci/circleci: phase7-ownership',
+]);
 
 const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 const FAILING_CHECK_CONCLUSIONS = new Set([
@@ -67,12 +85,25 @@ function isAdmissionStatus(status) {
   return string(status?.context) === FINAL_HEAD_ADMISSION_CONTEXT;
 }
 
+// Only an identical current result already published by this controller is a
+// no-op. Conflicting records, untrusted publishers, or a changed decision
+// must not suppress publication of authoritative admission evidence.
+export function shouldPublishFinalHeadAdmission({ result, statuses = [] }) {
+  const candidates = latestStatuses(statuses.filter(isAdmissionStatus));
+  const description = result.description.slice(0, 140);
+  return candidates.length === 0 || candidates.some((status) => (
+    status.state !== result.state || status.description !== description
+    || status.creator?.login !== 'github-actions[bot]'
+  ));
+}
+
 function isCodeRabbitStatus(status) {
   return string(status?.context).trim().toLowerCase() === CODERABBIT_STATUS_CONTEXT;
 }
 
 function isAdmissionCheck(check) {
   return string(check?.name) === FINAL_HEAD_ADMISSION_CHECK_NAME
+    || string(check?.name) === FINAL_HEAD_ADMISSION_SWEEP_CHECK_NAME
     || /final[- ]head admission/i.test(string(check?.name));
 }
 
@@ -134,6 +165,40 @@ function activeFormalChangesRequested(reviews = []) {
   return false;
 }
 
+function checkRunId(check) {
+  const id = Number(check?.id);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+// Re-runs create newer check-run IDs inside the same check suite. Only the
+// newest run per (app, suite, name) is current: an older success must never
+// mask a newer queued/in-progress/failed attempt, and an older failure that a
+// re-run superseded must not block forever. Different suites (different
+// workflows that happen to share a job name) are kept apart so one workflow's
+// success can never hide another workflow's failure. Records without a usable
+// identity cannot be ordered and are all kept (fail closed).
+export function latestCheckRuns(checkRuns = []) {
+  const latest = new Map();
+  const unordered = [];
+  for (const check of checkRuns) {
+    const id = checkRunId(check);
+    if (id === null) {
+      unordered.push(check);
+      continue;
+    }
+    const key = `${check?.app?.id ?? check?.app?.slug ?? ''}\u0000${check?.check_suite?.id ?? ''}\u0000${string(check?.name)}`;
+    const current = latest.get(key);
+    if (!current || id > current.id) latest.set(key, { id, items: [check] });
+    else if (id === current.id) current.items.push(check);
+  }
+  return [...[...latest.values()].flatMap((entry) => entry.items), ...unordered];
+}
+
+function requiredCheckState(check) {
+  if (string(check?.status) !== 'completed') return 'pending';
+  return string(check?.conclusion).toLowerCase() === 'success' ? 'success' : 'failure';
+}
+
 function reasonList(values) {
   return [...new Set(values.filter(Boolean))];
 }
@@ -146,6 +211,7 @@ export function evaluateFinalHeadAdmission({
   unresolvedReviewThreads = 0,
   trustedAutoReviewers = [],
   requiredStatusContexts = [],
+  requiredCheckRuns = [],
 } = {}) {
   if (!/^[0-9a-f]{40}$/i.test(string(headSha))) {
     throw new TypeError('final-head-admission-invalid-head-sha');
@@ -197,8 +263,31 @@ export function evaluateFinalHeadAdmission({
     else if (state === 'pending') pending.push(`CI status pending: ${context}`);
   }
 
+  const currentChecks = latestCheckRuns(Array.isArray(checkRuns) ? checkRuns : []);
+  const requiredCheckNames = normalizedContextList(requiredCheckRuns);
+  let missingRequiredCheckCount = 0;
+  for (const name of requiredCheckNames) {
+    // Only GitHub Actions may satisfy a ruleset-required check: a third-party
+    // app (or a status) publishing the same name is not evidence.
+    const matches = currentChecks.filter((check) => (
+      string(check?.name) === name && Number(check?.app?.id) === GITHUB_ACTIONS_APP_ID
+    ));
+    if (matches.length === 0) {
+      missingRequiredCheckCount += 1;
+      pending.push(`required check missing: ${name}`);
+      continue;
+    }
+    for (const check of matches) {
+      const state = requiredCheckState(check);
+      if (state === 'pending') pending.push(`required check pending: ${name}`);
+      else if (state === 'failure') {
+        blockers.push(`required check did not succeed: ${name}=${string(check?.conclusion) || 'unknown'}`);
+      }
+    }
+  }
+
   const ciStatuses = latest.filter((status) => !isAdmissionStatus(status) && !isCodeRabbitStatus(status));
-  const ciChecks = checkRuns.filter((check) => !isAdmissionCheck(check) && !isCodeRabbitCheck(check));
+  const ciChecks = currentChecks.filter((check) => !isAdmissionCheck(check) && !isCodeRabbitCheck(check));
   if (ciStatuses.length + ciChecks.length === 0) {
     pending.push('missing exact-head CI evidence');
   }
@@ -241,10 +330,332 @@ export function evaluateFinalHeadAdmission({
       trustedAutoReviewerCount: normalizedContextList(trustedAutoReviewers).length,
       requiredStatusContextCount: requiredContexts.length,
       missingRequiredStatusCount,
+      requiredCheckRunCount: requiredCheckNames.length,
+      missingRequiredCheckCount,
       unresolvedReviewThreads: Number(unresolvedReviewThreads) || 0,
       codeRabbitEvidenceCount: advisoryReviewEvidence.length,
       ciStatusCount: ciStatuses.length,
       ciCheckCount: ciChecks.length,
     }),
   });
+}
+
+// ---------------------------------------------------------------------------
+// Controller (runs inside actions/github-script, loaded from the default
+// branch only). Kept in this module so the GitHub API handling is unit-tested
+// with a fake client instead of being pinned only by workflow-source regexes.
+// ---------------------------------------------------------------------------
+
+const MAX_CHECK_RUN_PAGES = 50;
+const SWEEP_MAX_PULLS = 100;
+// A sweep re-evaluates a PR only when CI evidence changed after the last
+// published admission (plus this margin for clock skew between GitHub
+// subsystems). Event-driven runs always evaluate.
+const SWEEP_FRESHNESS_MARGIN_MS = 120_000;
+
+function positiveInteger(value) {
+  const parsed = Number(String(value ?? '').trim());
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+// Reads every check run of one ref without github.paginate: paginate
+// normalises namespaced list responses to a bare array before a map function
+// runs, so reading `.check_runs` inside that map function silently gave [] and every
+// GitHub Actions failure was invisible to admission. Here each page is read
+// explicitly and the union is proven complete against total_count.
+export async function listAllCheckRuns(github, { owner, repo, ref }) {
+  const byId = new Map();
+  let total = null;
+  for (let page = 1; page <= MAX_CHECK_RUN_PAGES; page += 1) {
+    const response = await github.rest.checks.listForRef({
+      owner, repo, ref, per_page: 100, page, filter: 'all',
+    });
+    const data = response?.data;
+    const runs = Array.isArray(data?.check_runs) ? data.check_runs : null;
+    const pageTotal = Number(data?.total_count);
+    if (!runs || !Number.isSafeInteger(pageTotal) || pageTotal < 0) {
+      throw new Error('final-head-admission-check-runs-page-malformed');
+    }
+    if (total === null) total = pageTotal;
+    else if (pageTotal !== total) throw new Error('final-head-admission-check-runs-changed-while-reading');
+    for (const run of runs) {
+      const id = checkRunId(run);
+      if (id === null) throw new Error('final-head-admission-check-run-without-id');
+      byId.set(id, run);
+    }
+    if (runs.length < 100 || byId.size >= total) break;
+  }
+  if (total === null || byId.size !== total) {
+    throw new Error(`final-head-admission-check-runs-incomplete:${byId.size}/${total}`);
+  }
+  return [...byId.values()];
+}
+
+export function evidenceWatermark({ statuses = [], checkRuns = [] } = {}) {
+  let newest = 0;
+  for (const status of statuses) {
+    if (isAdmissionStatus(status)) continue;
+    newest = Math.max(newest, evidenceTime(status));
+  }
+  for (const check of checkRuns) {
+    if (isAdmissionCheck(check)) continue;
+    for (const key of ['completed_at', 'started_at', 'created_at']) {
+      const parsed = Date.parse(string(check?.[key]));
+      if (Number.isFinite(parsed)) newest = Math.max(newest, parsed);
+    }
+  }
+  return newest;
+}
+
+// True when no admission status exists, or CI evidence moved after it.
+export function sweepNeedsEvaluation({ statuses = [], checkRuns = [], marginMs = SWEEP_FRESHNESS_MARGIN_MS } = {}) {
+  const published = latestStatuses(statuses.filter(isAdmissionStatus));
+  if (published.length !== 1) return true;
+  const [current] = published;
+  if (string(current?.creator?.login) !== 'github-actions[bot]') return true;
+  if (statusState(current) === 'pending') return true;
+  return evidenceTime(current) <= evidenceWatermark({ statuses, checkRuns }) + marginMs;
+}
+
+async function readCiEvidence(github, { owner, repo, headSha }) {
+  const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+    owner, repo, ref: headSha, per_page: 100,
+  });
+  if (!Array.isArray(statuses)) throw new Error('final-head-admission-statuses-malformed');
+  const checkRuns = await listAllCheckRuns(github, { owner, repo, ref: headSha });
+  return { statuses, checkRuns };
+}
+
+async function countUnresolvedReviewThreads(github, { owner, repo, number }) {
+  let unresolved = 0;
+  let cursor = null;
+  for (;;) {
+    const page = await github.graphql(`
+      query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+        repository(owner: $owner, name: $repo) {
+          pullRequest(number: $number) {
+            reviewThreads(first: 100, after: $cursor) {
+              nodes { isResolved }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }
+      }
+    `, { owner, repo, number, cursor });
+    const threads = page?.repository?.pullRequest?.reviewThreads;
+    if (!threads || !Array.isArray(threads.nodes)) throw new Error('final-head-admission-review-threads-unavailable');
+    unresolved += threads.nodes.filter((thread) => !thread.isResolved).length;
+    if (!threads.pageInfo?.hasNextPage) break;
+    cursor = threads.pageInfo.endCursor;
+  }
+  return unresolved;
+}
+
+function admissionConfig(owner, overrides = {}) {
+  return {
+    // AUTO markers are review evidence, not authentication. Only the
+    // repository owner is trusted to mint them in this repository.
+    trustedAutoReviewers: [owner],
+    requiredStatusContexts: [...REQUIRED_STATUS_CONTEXTS],
+    requiredCheckRuns: [...REQUIRED_CHECK_RUN_NAMES],
+    ...overrides,
+  };
+}
+
+function writeSummary(core, pr, headSha, result) {
+  if (!core?.summary) return;
+  core.summary
+    .addHeading(`Final-head admission: ${result.state}`, 3)
+    .addRaw(`PR: #${pr.number}\n`)
+    .addRaw(`Head: ${headSha}\n`)
+    .addRaw(`Trusted AUTO reviewers: ${result.evidence.trustedAutoReviewerCount}\n`)
+    .addRaw(`AUTO approvals on head: ${result.evidence.exactAutoApprovalCount}\n`)
+    .addRaw(`Required CI contexts: ${result.evidence.requiredStatusContextCount}\n`)
+    .addRaw(`Missing required CI contexts: ${result.evidence.missingRequiredStatusCount}\n`)
+    .addRaw(`Required check runs: ${result.evidence.requiredCheckRunCount}\n`)
+    .addRaw(`Missing required check runs: ${result.evidence.missingRequiredCheckCount}\n`)
+    .addRaw(`Unresolved review threads: ${result.evidence.unresolvedReviewThreads}\n`)
+    .addRaw(`CodeRabbit evidence: ${result.evidence.codeRabbitEvidenceCount}\n`)
+    .addRaw(`CI statuses/checks: ${result.evidence.ciStatusCount}/${result.evidence.ciCheckCount}\n`)
+    .addRaw(`Blockers: ${result.blockers.join(' | ') || '(none)'}\n`)
+    .addRaw(`Pending: ${result.pending.join(' | ') || '(none)'}\n`);
+}
+
+async function publish(github, { owner, repo, headSha, state, description, targetUrl }) {
+  await github.rest.repos.createCommitStatus({
+    owner,
+    repo,
+    sha: headSha,
+    state,
+    context: FINAL_HEAD_ADMISSION_CONTEXT,
+    description: description.slice(0, 140),
+    target_url: targetUrl,
+  });
+}
+
+// Evaluates one open PR and publishes hex/final-head-admission on its exact
+// head. Any failure to read evidence publishes `pending` (never leaves an
+// older success standing) and rethrows so the run is visibly red.
+export async function admitPullRequest({
+  github, core, owner, repo, defaultBranch, pr, triggeringHead = null, targetUrl,
+  config = admissionConfig(owner), sweep = false,
+}) {
+  if (!pr || pr.state !== 'open') {
+    core?.info?.('No open pull request is bound to this event; nothing to admit.');
+    return { outcome: 'ignored' };
+  }
+  if (!defaultBranch || pr.base?.ref !== defaultBranch) {
+    core?.info?.(`PR #${pr.number} targets ${pr.base?.ref ?? '(unknown)'}, not the default branch ${defaultBranch ?? '(unknown)'}; nothing to admit.`);
+    return { outcome: 'ignored' };
+  }
+  const headSha = pr.head?.sha;
+  if (!/^[0-9a-f]{40}$/i.test(string(headSha))) throw new Error('final-head-admission-invalid-head-sha');
+  if (triggeringHead && triggeringHead !== headSha) {
+    core?.info?.(`Ignoring stale event head ${triggeringHead}; PR #${pr.number} is now ${headSha}.`);
+    return { outcome: 'stale-event' };
+  }
+
+  try {
+    // A CI watermark cannot prove that review threads or formal reviews stayed
+    // unchanged. Sweeps must read review evidence even when CI is fresh.
+    const readReviewEvidence = async () => {
+      const reviews = await github.paginate(github.rest.pulls.listReviews, {
+        owner, repo, pull_number: pr.number, per_page: 100,
+      });
+      if (!Array.isArray(reviews)) throw new Error('final-head-admission-reviews-malformed');
+      const unresolvedReviewThreads = await countUnresolvedReviewThreads(github, { owner, repo, number: pr.number });
+      return { reviews, unresolvedReviewThreads };
+    };
+    let reviewEvidence = await readReviewEvidence();
+
+    // Refresh the PR and read CI evidence last. Guard against an obsolete
+    // head and use the same current status snapshot for evaluation and
+    // idempotent publication.
+    const { data: currentPr } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
+    if (currentPr.state !== 'open' || currentPr.head?.sha !== headSha || currentPr.base?.ref !== defaultBranch) {
+      core?.info?.(`PR #${pr.number} moved during evaluation; not publishing stale admission.`);
+      return { outcome: 'moved' };
+    }
+    let evidence = await readCiEvidence(github, { owner, repo, headSha });
+    const evaluate = (snapshot) => evaluateFinalHeadAdmission({
+      headSha, ...reviewEvidence, ...config, ...snapshot,
+    });
+    let result = evaluate(evidence);
+    // Success is published only when two consecutive independent reads agree
+    // (same verdict, same evidence watermark). A run that started, re-ran or
+    // failed while a snapshot was taken therefore cannot be outrun by a
+    // stale success. Non-success verdicts are already fail-closed.
+    for (let attempt = 0; result.state === 'success'; attempt += 1) {
+      reviewEvidence = await readReviewEvidence();
+      const confirmation = await readCiEvidence(github, { owner, repo, headSha });
+      const confirmed = evaluate(confirmation);
+      const stable = confirmed.state === 'success'
+        && evidenceWatermark(confirmation) === evidenceWatermark(evidence);
+      evidence = confirmation;
+      result = confirmed;
+      if (stable) break;
+      if (confirmed.state === 'success' && attempt >= 2) {
+        result = Object.freeze({
+          ...confirmed,
+          state: 'pending',
+          description: 'CI evidence kept changing during admission; awaiting re-evaluation',
+        });
+      }
+    }
+    const { data: finalPr } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
+    if (finalPr.state !== 'open' || finalPr.head?.sha !== headSha || finalPr.base?.ref !== defaultBranch) return { outcome: 'moved' };
+    if (shouldPublishFinalHeadAdmission({ result, statuses: evidence.statuses })) {
+      await publish(github, { owner, repo, headSha, state: result.state, description: result.description, targetUrl });
+    } else {
+      core?.info?.('Identical authoritative admission status already exists for this exact head.');
+    }
+    writeSummary(core, pr, headSha, result);
+    return { outcome: 'published', result };
+  } catch (error) {
+    try {
+      await publish(github, {
+        owner, repo, headSha, state: 'pending',
+        description: 'Admission evidence unavailable; fail-closed until re-evaluated',
+        targetUrl,
+      });
+    } catch {
+      // The original error is the actionable one; the run still fails below.
+    }
+    throw error;
+  }
+}
+
+export async function runFinalHeadAdmissionController({ github, context, core, dispatchPrNumber = '' }) {
+  const owner = context.repo.owner;
+  const repo = context.repo.repo;
+  const defaultBranch = context.payload.repository?.default_branch ?? null;
+  const targetUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+  const config = admissionConfig(owner);
+  const eventName = context.eventName;
+  const dispatchNumber = positiveInteger(dispatchPrNumber);
+
+  if (eventName === 'schedule' || (eventName === 'workflow_dispatch' && dispatchNumber === null)) {
+    // Backstop only: events remain the primary re-evaluation path because
+    // scheduled runs can be delayed or dropped by GitHub.
+    if (!defaultBranch) throw new Error('final-head-admission-default-branch-unknown');
+    const pulls = await github.paginate(github.rest.pulls.list, {
+      owner, repo, state: 'open', base: defaultBranch, per_page: 100,
+    });
+    const errors = [];
+    const outcomes = {};
+    for (const pr of pulls.slice(0, SWEEP_MAX_PULLS)) {
+      try {
+        const { outcome } = await admitPullRequest({
+          github, core, owner, repo, defaultBranch, pr, targetUrl, config, sweep: true,
+        });
+        outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
+      } catch (error) {
+        errors.push(`#${pr.number}: ${error?.message ?? error}`);
+      }
+    }
+    if (pulls.length > SWEEP_MAX_PULLS) errors.push(`sweep capped at ${SWEEP_MAX_PULLS} of ${pulls.length} open PRs`);
+    core?.info?.(`Admission sweep: ${JSON.stringify(outcomes)}`);
+    await core?.summary?.write?.();
+    if (errors.length) throw new Error(`final-head-admission-sweep-errors: ${errors.join('; ')}`);
+    return { outcomes };
+  }
+
+  let prNumber = null;
+  let triggeringHead = null;
+  if (eventName === 'pull_request_review' || eventName === 'pull_request_review_comment') {
+    prNumber = context.payload.pull_request?.number ?? null;
+    triggeringHead = context.payload.pull_request?.head?.sha ?? null;
+  } else if (eventName === 'workflow_run') {
+    triggeringHead = context.payload.workflow_run?.head_sha ?? null;
+    prNumber = context.payload.workflow_run?.pull_requests?.[0]?.number ?? null;
+  } else if (eventName === 'status') {
+    triggeringHead = context.payload.sha ?? null;
+  } else if (eventName === 'workflow_dispatch') {
+    prNumber = dispatchNumber;
+  }
+
+  async function findOpenPrByHeadSha(sha) {
+    if (!sha || !defaultBranch) return null;
+    const pulls = await github.paginate(github.rest.pulls.list, {
+      owner, repo, state: 'open', per_page: 100,
+    });
+    return pulls.find((candidate) => (
+      candidate.head?.sha === sha
+      && candidate.base?.ref === defaultBranch
+    )) ?? null;
+  }
+
+  let pr;
+  if (prNumber != null) {
+    ({ data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber }));
+  } else {
+    pr = await findOpenPrByHeadSha(triggeringHead);
+  }
+  const outcome = await admitPullRequest({
+    github, core, owner, repo, defaultBranch, pr, triggeringHead, targetUrl, config,
+  });
+  await core?.summary?.write?.();
+  if (outcome.result?.state === 'failure') core?.setFailed?.(outcome.result.description);
+  else if (outcome.result?.state === 'pending') core?.notice?.(outcome.result.description);
+  return outcome;
 }

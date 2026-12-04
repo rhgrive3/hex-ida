@@ -80,10 +80,12 @@ const missing = minimumVerdictCounts({
 });
 for (const field of requiredFields) assert.ok(missing[field] > 0, `${field} must fail closed when its proof is absent`);
 
-const untrackedProbe = 'stage2-untracked-verifier-probe.tmp';
+// Use a non-ignored extension: `*.tmp` is in .gitignore, so git would hide the probe
+// from `git status --untracked-files=all` and verifyStage2 would run the full suite.
+const untrackedProbe = 'stage2-untracked-verifier-probe.probe';
 try {
   fs.writeFileSync(untrackedProbe, 'must block exact-tree verification\n');
-  assert.throws(() => verifyStage2(), /stage2-worktree-not-clean:[\s\S]*stage2-untracked-verifier-probe\.tmp/);
+  assert.throws(() => verifyStage2(), /stage2-worktree-not-clean:[\s\S]*stage2-untracked-verifier-probe\.probe/);
 } finally {
   fs.rmSync(untrackedProbe, { force: true });
 }

@@ -1,8 +1,17 @@
 name: Final head admission
 
+# Re-evaluation paths (any one is sufficient; none is the only one):
+#   * workflow_run  - a PR-relevant workflow completed, or a re-run started
+#   * status        - any external status (CircleCI, ...) changed, incl. pending
+#   * review events - review state / threads changed
+#   * schedule      - backstop sweep; GitHub may delay or drop scheduled runs,
+#                     so it only catches what events missed
+#   * workflow_dispatch - pr_number = one PR, empty = sweep all open PRs
+# pull_request_target was removed: since 2026-12-02 GitHub rejects it for this
+# public repository (every run ended in startup_failure). A new head has no
+# admission status until its first CI event, which consumers read as not
+# admitted (fail closed).
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   pull_request_review:
     types: [submitted, edited, dismissed]
   pull_request_review_comment:
@@ -11,10 +20,14 @@ on:
   workflow_run:
     workflows:
       - PR fast gate
+      - C++ Native Tests
+      - Test registry
+      - Sandbox security
       - Invariant Gates
       - Agent loop resilience
       - AI evaluation contract
       - Issue 2528 canonical claims authority
+      - Migration guardrails
       - Phase 7 ownership
       - Phase 8 ownership
       - Phase 4 exact-SHA release validation
@@ -33,13 +46,16 @@ on:
       - UI regression
       - Universal binary platform
       - ChatGPT userscript host
-    types: [completed]
+    types: [in_progress, completed]
+  schedule:
+    - cron: '13,43 * * * *'
   workflow_dispatch:
     inputs:
       pr_number:
-        description: Pull request number to re-evaluate
-        required: true
-        type: number
+        description: Pull request number to re-evaluate (empty = sweep every open PR)
+        required: false
+        type: string
+        default: ''
 
 permissions:
   checks: read
@@ -47,15 +63,30 @@ permissions:
   pull-requests: read
   statuses: write
 
-concurrency:
-  group: final-head-admission-${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || github.event.sha || inputs.pr_number || github.run_id }}
-  cancel-in-progress: true
-
 jobs:
   admission:
     name: exact-head-admission-controller
-    if: ${{ github.event_name != 'status' || github.event.context != 'hex/final-head-admission' }}
-    runs-on: ubuntu-latest
+    # Skipped events never enter job concurrency, so they cannot cancel a
+    # running evaluation:
+    #   * our own status context and the advisory CodeRabbit status;
+    #   * workflow_run `in_progress` for first attempts (only re-runs can turn an
+    #     already-published success stale);
+    #   * workflow_run on default-branch pushes (no PR head can be bound).
+    if: >-
+      ${{
+        (github.event_name != 'status'
+          || (github.event.context != 'hex/final-head-admission' && github.event.context != 'CodeRabbit'))
+        && (github.event_name != 'workflow_run'
+          || ((github.event.action != 'in_progress' || github.event.workflow_run.run_attempt > 1)
+            && !(github.event.workflow_run.event == 'push'
+              && github.event.workflow_run.head_branch == github.event.repository.default_branch)))
+        && github.event_name != 'schedule'
+        && (github.event_name != 'workflow_dispatch' || inputs.pr_number != '')
+      }}
+    concurrency:
+      group: final-head-admission-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.event.sha || inputs.pr_number || github.run_id }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       # Never execute PR-head code in this privileged workflow. The evaluator is
@@ -79,146 +110,34 @@ jobs:
             const evaluator = await import(pathToFileURL(
               path.join(process.env.GITHUB_WORKSPACE, 'tools/validation/final-head-admission.mjs'),
             ).href);
-
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
-            const defaultBranch = context.payload.repository?.default_branch ?? null;
-            let prNumber = null;
-            let triggeringHead = null;
-
-            if (
-              context.eventName === 'pull_request_target'
-              || context.eventName === 'pull_request_review'
-              || context.eventName === 'pull_request_review_comment'
-            ) {
-              prNumber = context.payload.pull_request?.number ?? null;
-              triggeringHead = context.payload.pull_request?.head?.sha ?? null;
-            } else if (context.eventName === 'workflow_run') {
-              triggeringHead = context.payload.workflow_run?.head_sha ?? null;
-              prNumber = context.payload.workflow_run?.pull_requests?.[0]?.number ?? null;
-            } else if (context.eventName === 'status') {
-              triggeringHead = context.payload.sha ?? null;
-            } else if (context.eventName === 'workflow_dispatch') {
-              const parsed = Number(process.env.DISPATCH_PR_NUMBER);
-              if (Number.isSafeInteger(parsed) && parsed > 0) prNumber = parsed;
-            }
-
-            async function findOpenPrByHeadSha(sha) {
-              if (!sha || !defaultBranch) return null;
-              const pulls = await github.paginate(github.rest.pulls.list, {
-                owner, repo, state: 'open', per_page: 100,
-              });
-              return pulls.find((candidate) => (
-                candidate.head?.sha === sha
-                && candidate.base?.ref === defaultBranch
-              )) ?? null;
-            }
-
-            let pr;
-            if (prNumber != null) {
-              ({ data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber }));
-            } else {
-              pr = await findOpenPrByHeadSha(triggeringHead);
-            }
-            if (!pr || pr.state !== 'open') {
-              core.info('No open pull request is bound to this event; nothing to admit.');
-              return;
-            }
-            if (!defaultBranch || pr.base?.ref !== defaultBranch) {
-              core.info(`PR #${pr.number} targets ${pr.base?.ref ?? '(unknown)'}, not the default branch ${defaultBranch ?? '(unknown)'}; nothing to admit.`);
-              return;
-            }
-
-            const headSha = pr.head?.sha;
-            if (triggeringHead && triggeringHead !== headSha) {
-              core.info(`Ignoring stale event head ${triggeringHead}; PR #${pr.number} is now ${headSha}.`);
-              return;
-            }
-
-            const reviews = await github.paginate(github.rest.pulls.listReviews, {
-              owner, repo, pull_number: pr.number, per_page: 100,
-            });
-            const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
-              owner, repo, ref: headSha, per_page: 100,
-            });
-            const checkRuns = await github.paginate(
-              github.rest.checks.listForRef,
-              { owner, repo, ref: headSha, per_page: 100, filter: 'latest' },
-              (response) => response.data.check_runs ?? [],
-            );
-
-            let unresolvedReviewThreads = 0;
-            let cursor = null;
-            for (;;) {
-              const page = await github.graphql(`
-                query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
-                  repository(owner: $owner, name: $repo) {
-                    pullRequest(number: $number) {
-                      reviewThreads(first: 100, after: $cursor) {
-                        nodes { isResolved }
-                        pageInfo { hasNextPage endCursor }
-                      }
-                    }
-                  }
-                }
-              `, { owner, repo, number: pr.number, cursor });
-              const threads = page.repository?.pullRequest?.reviewThreads;
-              if (!threads) throw new Error('final-head-admission-review-threads-unavailable');
-              unresolvedReviewThreads += threads.nodes.filter((thread) => !thread.isResolved).length;
-              if (!threads.pageInfo.hasNextPage) break;
-              cursor = threads.pageInfo.endCursor;
-            }
-
-            const result = evaluator.evaluateFinalHeadAdmission({
-              headSha,
-              reviews,
-              statuses,
-              checkRuns,
-              unresolvedReviewThreads,
-              // AUTO markers are review evidence, not authentication. Only the
-              // repository owner is trusted to mint them in this repository.
-              trustedAutoReviewers: [owner],
-              // These contexts are emitted for every PR in the current CircleCI
-              // admission surface. Requiring the full set prevents transient
-              // success before a slower status context has even been created.
-              requiredStatusContexts: [
-                'ci/circleci: migration-guardrails',
-                'ci/circleci: agent-loop-resilience',
-                'ci/circleci: issue-2528-canonical-claims',
-                'ci/circleci: ai-eval-contract',
-                'ci/circleci: phase7-ownership',
-                'ci/circleci: phase8-ownership',
-              ],
+            await evaluator.runFinalHeadAdmissionController({
+              github, context, core, dispatchPrNumber: process.env.DISPATCH_PR_NUMBER,
             });
 
-            const targetUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
-            await github.rest.repos.createCommitStatus({
-              owner,
-              repo,
-              sha: headSha,
-              state: result.state,
-              context: evaluator.FINAL_HEAD_ADMISSION_CONTEXT,
-              description: result.description.slice(0, 140),
-              target_url: targetUrl,
-            });
+  sweep:
+    name: exact-head-admission-sweep
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '') }}
+    concurrency:
+      group: final-head-admission-sweep
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: tools/validation/final-head-admission.mjs
+          sparse-checkout-cone-mode: false
 
-            core.summary
-              .addHeading(`Final-head admission: ${result.state}`)
-              .addRaw(`PR: #${pr.number}\n`)
-              .addRaw(`Head: ${headSha}\n`)
-              .addRaw(`Trusted AUTO reviewers: ${result.evidence.trustedAutoReviewerCount}\n`)
-              .addRaw(`AUTO approvals on head: ${result.evidence.exactAutoApprovalCount}\n`)
-              .addRaw(`Required CI contexts: ${result.evidence.requiredStatusContextCount}\n`)
-              .addRaw(`Missing required CI contexts: ${result.evidence.missingRequiredStatusCount}\n`)
-              .addRaw(`Unresolved review threads: ${result.evidence.unresolvedReviewThreads}\n`)
-              .addRaw(`CodeRabbit evidence: ${result.evidence.codeRabbitEvidenceCount}\n`)
-              .addRaw(`CI statuses/checks: ${result.evidence.ciStatusCount}/${result.evidence.ciCheckCount}\n`)
-              .addRaw(`Blockers: ${result.blockers.join(' | ') || '(none)'}\n`)
-              .addRaw(`Pending: ${result.pending.join(' | ') || '(none)'}\n`)
-              .write();
-
-            if (result.state === 'failure') {
-              core.setFailed(result.description);
-            } else if (result.state === 'pending') {
-              core.notice(result.description);
-            }
+      - name: Sweep open pull requests for missed admission events
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { pathToFileURL } = require('node:url');
+            const path = require('node:path');
+            const evaluator = await import(pathToFileURL(
+              path.join(process.env.GITHUB_WORKSPACE, 'tools/validation/final-head-admission.mjs'),
+            ).href);
+            await evaluator.runFinalHeadAdmissionController({ github, context, core, dispatchPrNumber: '' });

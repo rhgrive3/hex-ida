@@ -47,7 +47,7 @@ jobs:
   pr-proof:
     name: head-and-candidate-merge-tree
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       # Preserve independent proof completeness even when the head phase is
@@ -59,6 +59,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
+          filter: blob:none
       - name: Set up Node
         id: node_setup
         if: ${{ !cancelled() }}
@@ -71,9 +72,38 @@ jobs:
         id: providers
         if: ${{ !cancelled() }}
         continue-on-error: true
+        timeout-minutes: 8
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-18 lld-18 llvm-18 lldb-18 qemu-user
+          set -euo pipefail
+          # Reuse the native proof providers when the runner already has them.
+          # Otherwise install the exact packages without recommends (qemu is always
+          # started by explicit path, so qemu-user-binfmt is not needed). Every
+          # provider is then run and its version checked before the job continues.
+          frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18 /usr/bin/lldb-18)
+          qemu_tools=(/usr/bin/qemu-aarch64 /usr/bin/qemu-riscv64)
+          providers_present() {
+            local tool out
+            for tool in "${frozen_tools[@]}" "${qemu_tools[@]}"; do
+              [[ -x "$tool" ]] || return 1
+            done
+            out="$(/usr/bin/clang-18 --version 2>&1)" || return 1
+            grep -Eq 'clang version 18[.]' <<<"$out"
+          }
+          if providers_present; then
+            echo "Native proof providers already present; skipping apt."
+          else
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 llvm-18 lldb-18 qemu-user
+          fi
+          for tool in "${frozen_tools[@]}"; do
+            out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
+            grep -Eq '(version|LLD) 18[.]' <<<"$out" || { echo "::error::$tool is not LLVM 18"; exit 1; }
+            echo "$tool: $(grep -m1 -E 'version|LLD' <<<"$out")"
+          done
+          for tool in "${qemu_tools[@]}"; do
+            out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
+            echo "$tool: ${out%%$'\n'*}"
+          done
       - name: Verify MachineEffects native and historical prerequisites
         id: machine_effects_prereqs
         if: ${{ !cancelled() }}
@@ -112,6 +142,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+          filter: blob:none
           clean: true
       - name: Assert exact merge-tree checkout
         id: merge_identity
@@ -162,21 +193,51 @@ jobs:
 
   final-exact-product:
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.expect_sha }}
           fetch-depth: 0
+          filter: blob:none
       - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
       - name: Install active native proof providers
+        timeout-minutes: 8
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-18 lld-18 llvm-18 lldb-18 qemu-user
+          set -euo pipefail
+          # Reuse the native proof providers when the runner already has them.
+          # Otherwise install the exact packages without recommends (qemu is always
+          # started by explicit path, so qemu-user-binfmt is not needed). Every
+          # provider is then run and its version checked before the job continues.
+          frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18 /usr/bin/lldb-18)
+          qemu_tools=(/usr/bin/qemu-aarch64 /usr/bin/qemu-riscv64)
+          providers_present() {
+            local tool out
+            for tool in "${frozen_tools[@]}" "${qemu_tools[@]}"; do
+              [[ -x "$tool" ]] || return 1
+            done
+            out="$(/usr/bin/clang-18 --version 2>&1)" || return 1
+            grep -Eq 'clang version 18[.]' <<<"$out"
+          }
+          if providers_present; then
+            echo "Native proof providers already present; skipping apt."
+          else
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 llvm-18 lldb-18 qemu-user
+          fi
+          for tool in "${frozen_tools[@]}"; do
+            out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
+            grep -Eq '(version|LLD) 18[.]' <<<"$out" || { echo "::error::$tool is not LLVM 18"; exit 1; }
+            echo "$tool: $(grep -m1 -E 'version|LLD' <<<"$out")"
+          done
+          for tool in "${qemu_tools[@]}"; do
+            out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
+            echo "$tool: ${out%%$'\n'*}"
+          done
       - name: Verify MachineEffects native and historical prerequisites
         run: node tools/validation/machine-effects/prerequisites.mjs
       - run: npm ci --no-audit --no-fund

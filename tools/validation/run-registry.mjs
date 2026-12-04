@@ -6,12 +6,28 @@
  * Usage:
  *   node tools/validation/run-registry.mjs --lane pr-fast [--shard 1/4] [--owner WO-2]
  *        [--jobs N] [--timeout-ms MS] [--json-out file] [--list] [--dry-run]
+ *        [--shard-strategy lpt|rr] [--no-batch]
  *
  * Output is quiet: one summary line, plus the bounded output tail of every failure.
  *
  * Optional entry fields: `timeoutMs` (per-entry budget, default 300000) and
  * `serial: true` (run alone after the parallel pool; for tests that rebuild
  * shared outputs such as .runtime-build/ or userscript/*).
+ *
+ * Sharding: `--shard-strategy lpt` (default) balances shards with a deterministic
+ * longest-processing-time-first split driven by the committed timing table
+ * tools/validation/registry-timings.json (rebuild it with
+ * tools/validation/build-registry-timings.mjs). A missing or malformed table
+ * falls back to the round-robin split (`rr`) with a warning; the split only ever
+ * decides which shard runs a test, never whether it runs.
+ *
+ * Batching: eligible `node-test` entries (no knownFailing, not serial, needs met)
+ * with a small expected duration run as chunks of one
+ * `node --test --test-concurrency=1 <files...>` (every file still gets its own
+ * child process). A batched pass is only accepted when the machine-readable
+ * reporter shows that file passing within its own budget and the chunk exited
+ * cleanly; everything else is re-run alone through the unbatched path, which is
+ * the authoritative result. `--no-batch` / HEX_REGISTRY_BATCH=0 disables it.
  *
  * known-failing entries (`knownFailing: { reason, owner, expires: YYYY-MM-DD }`):
  *   - still executed; a failure is reported as KNOWN-FAILING and does not fail the run;
@@ -83,12 +99,80 @@ export function parseShard(shard) {
   return { index, total };
 }
 
+export const TIMINGS_SCHEMA = 'hex.registry-timings.v1';
+export const DEFAULT_TIMINGS_FILE = 'tools/validation/registry-timings.json';
+// Serial entries run alone after the pool, so their cost is not divided by the
+// pool width. CI shards run with 4 workers; a fixed factor keeps the split
+// independent of the host it is computed on.
+const SERIAL_WEIGHT_FACTOR = 4;
+
+function medianOf(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
 /**
- * Deterministic entry selection. Shards are a round-robin split of the
- * path-sorted lane, so the union of shards 1..n is exactly the lane and the
- * shards are pairwise disjoint.
+ * Loads the static timing table. Never throws: returns `{ ok: false, reason }`
+ * for a missing or malformed table so the caller can fall back to round robin.
+ * Individual bad rows are ignored; a table with no usable row is malformed.
  */
-export function selectEntries({ repoRoot = DEFAULT_ROOT, lane = null, owner = null, shard = null, registries = null } = {}) {
+export function loadTimings(repoRoot = DEFAULT_ROOT, file = null) {
+  const abs = file ? path.resolve(file) : path.join(repoRoot, DEFAULT_TIMINGS_FILE);
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(abs, 'utf8'));
+  } catch (err) {
+    return { ok: false, reason: `cannot read timing table ${abs}: ${err?.code || err?.message || err}` };
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return { ok: false, reason: `timing table ${abs} is not an object` };
+  if (data.schema !== TIMINGS_SCHEMA) return { ok: false, reason: `timing table ${abs} has unexpected schema ${JSON.stringify(data.schema)}` };
+  const raw = data.durationsMs;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: `timing table ${abs} has no durationsMs object` };
+  const durations = new Map();
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) durations.set(key, value);
+  }
+  if (durations.size === 0) return { ok: false, reason: `timing table ${abs} has no usable durations` };
+  return { ok: true, durations, fallbackMs: medianOf([...durations.values()]) };
+}
+
+/** Weight of one entry: table value, else the table median (deterministic). */
+export function entryWeight(entry, timings) {
+  const known = timings?.durations?.get(entry.path);
+  const base = known !== undefined ? known : timings.fallbackMs;
+  return entry.serial ? base * SERIAL_WEIGHT_FACTOR : base;
+}
+
+/**
+ * Greedy LPT: heaviest first (ties by path), each onto the least-loaded shard
+ * (ties by lowest shard index). Returns the 0-based shard of every entry.
+ */
+export function lptAssign(entries, total, timings) {
+  const order = entries.map((entry, i) => ({ i, path: entry.path, weight: entryWeight(entry, timings) }));
+  order.sort((a, b) => (b.weight - a.weight) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0) || (a.i - b.i));
+  const loads = new Array(total).fill(0);
+  const assigned = new Array(entries.length);
+  for (const item of order) {
+    let best = 0;
+    for (let s = 1; s < total; s += 1) if (loads[s] < loads[best]) best = s;
+    loads[best] += item.weight;
+    assigned[item.i] = best;
+  }
+  return assigned;
+}
+
+/**
+ * Deterministic entry selection. Entries are path-sorted. A shard is either a
+ * timing-weighted LPT split (default) or the old round robin over the sorted
+ * lane; in both cases the union of shards 1..n is exactly the lane and the
+ * shards are pairwise disjoint. If the timing table is unusable the split falls
+ * back to round robin and `onWarning` is told why.
+ */
+export function selectEntries({
+  repoRoot = DEFAULT_ROOT, lane = null, owner = null, shard = null, registries = null,
+  shardStrategy = 'lpt', timings = null, timingsFile = null, onWarning = null,
+} = {}) {
   const regs = registries || loadRegistries(repoRoot);
   let entries = [];
   for (const reg of regs) {
@@ -100,7 +184,23 @@ export function selectEntries({ repoRoot = DEFAULT_ROOT, lane = null, owner = nu
   }
   entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const sh = parseShard(shard);
-  if (sh) entries = entries.filter((_, i) => (i % sh.total) === (sh.index - 1));
+  if (sh) {
+    if (shardStrategy !== 'lpt' && shardStrategy !== 'rr') throw new Error(`Invalid --shard-strategy: ${shardStrategy} (expected lpt or rr)`);
+    let table = null;
+    if (shardStrategy === 'lpt' && sh.total > 1) {
+      table = timings || loadTimings(repoRoot, timingsFile);
+      if (!table.ok) {
+        if (onWarning) onWarning(`${table.reason}; falling back to round-robin sharding`);
+        table = null;
+      }
+    }
+    if (table) {
+      const assigned = lptAssign(entries, sh.total, table);
+      entries = entries.filter((_, i) => assigned[i] === sh.index - 1);
+    } else {
+      entries = entries.filter((_, i) => (i % sh.total) === (sh.index - 1));
+    }
+  }
   return entries;
 }
 
@@ -118,14 +218,19 @@ function appendTail(buf, chunk) {
   return next.length <= TAIL_BYTES ? next : next.subarray(next.length - TAIL_BYTES);
 }
 
-function runProcess(cmd, args, { cwd, timeoutMs }) {
+/**
+ * Spawns one process in its own process group, enforces a kill timer and reaps
+ * leftovers. `onStdout(chunk)` may return a number to re-arm the kill timer
+ * (batched chunks use it to give every file its own budget).
+ */
+function runProcess(cmd, args, { cwd, timeoutMs, env = null, onStdout = null }) {
   return new Promise((resolve) => {
     const started = Date.now();
     let out = Buffer.alloc(0);
     let timedOut = false;
     let child;
     try {
-      child = spawn(cmd, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+      child = spawn(cmd, args, { cwd, env: env || process.env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     } catch (err) {
       resolve({ code: 1, signal: null, timedOut: false, durationMs: 0, tail: String(err?.message || err) });
       return;
@@ -138,8 +243,15 @@ function runProcess(cmd, args, { cwd, timeoutMs }) {
         try { child.kill('SIGKILL'); } catch { /* already gone */ }
       }
     };
-    const timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
-    child.stdout.on('data', (c) => { out = appendTail(out, c); });
+    const arm = (ms) => setTimeout(() => { timedOut = true; kill(); }, ms);
+    let timer = arm(timeoutMs);
+    child.stdout.on('data', (c) => {
+      out = appendTail(out, c);
+      if (onStdout && !timedOut) {
+        const rearm = onStdout(c);
+        if (typeof rearm === 'number' && rearm > 0) { clearTimeout(timer); timer = arm(rearm); }
+      }
+    });
     child.stderr.on('data', (c) => { out = appendTail(out, c); });
     child.on('error', (err) => { out = appendTail(out, Buffer.from(`\n${err.message}\n`)); });
     child.on('close', (code, signal) => {
@@ -163,6 +275,72 @@ async function mapPool(items, jobs, fn) {
   });
   await Promise.all(workers);
   return results;
+}
+
+// ---- batching of node-test entries -----------------------------------------
+// Verified on Node 22: with the default process isolation `node --test a b`
+// runs every file in its own child process (in sorted order at concurrency 1),
+// but the built-in tap/spec reporters flatten the children's tests, losing the
+// file attribution. This tiny reporter keeps it: one line per file-level result
+// (test:complete at nesting 0 whose name is the file), one per failing test and
+// the final fail/cancelled/tests counters. It is passed as a data: URL so no
+// file has to be written.
+const BATCH_MARK = '\u0001HEXBATCH ';
+const BATCH_REPORTER_SOURCE = `
+import path from 'node:path';
+export default async function* (source) {
+  const cwd = process.cwd();
+  const mark = ${JSON.stringify(BATCH_MARK)};
+  for await (const ev of source) {
+    const d = ev.data || {};
+    const t = ev.type;
+    if (t === 'test:summary' && typeof d.file === 'string') {
+      yield mark + JSON.stringify({ k: 'summary', file: d.file, ok: d.success === true && d.counts?.failed === 0 && d.counts?.cancelled === 0 }) + '\\n';
+    } else if (t === 'test:complete' && d.nesting === 0 && typeof d.file === 'string' && typeof d.name === 'string'
+        && (d.name === d.file || path.resolve(cwd, d.name) === d.file)) {
+      yield mark + JSON.stringify({ k: 'file', file: d.file, err: Boolean(d.details && d.details.error), dur: d.details ? d.details.duration_ms : null }) + '\\n';
+    } else if (t === 'test:fail' && typeof d.file === 'string') {
+      yield mark + JSON.stringify({ k: 'fail', file: d.file }) + '\\n';
+    } else if (t === 'test:diagnostic' && d.nesting === 0 && typeof d.message === 'string' && /^(fail|cancelled|tests) [0-9]+$/.test(d.message)) {
+      yield mark + JSON.stringify({ k: 'diag', msg: d.message }) + '\\n';
+    }
+  }
+}`;
+const BATCH_REPORTER_URL = `data:text/javascript;base64,${Buffer.from(BATCH_REPORTER_SOURCE).toString('base64')}`;
+const BATCH_MAX_FILES = 12;
+const BATCH_MAX_ENTRY_MS = 2000; // longer tests gain nothing from sharing a parent
+const BATCH_MAX_CHUNK_MS = 4000;
+const BATCH_FALLBACK_WEIGHT_MS = 250;
+
+function createBatchParser() {
+  const state = { files: new Map(), summaries: new Map(), failedFiles: new Set(), diag: {}, events: 0 };
+  let pending = '';
+  state.feed = (chunk) => {
+    pending += chunk.toString('utf8');
+    let sawFile = false;
+    let nl;
+    while ((nl = pending.indexOf('\n')) >= 0) {
+      const line = pending.slice(0, nl);
+      pending = pending.slice(nl + 1);
+      if (!line.startsWith(BATCH_MARK)) continue;
+      let ev;
+      try { ev = JSON.parse(line.slice(BATCH_MARK.length)); } catch { continue; }
+      state.events += 1;
+      if (ev.k === 'file' && typeof ev.file === 'string') {
+        state.files.set(ev.file, { err: ev.err !== false, dur: typeof ev.dur === 'number' ? ev.dur : null });
+        sawFile = state.summaries.has(ev.file);
+      } else if (ev.k === 'summary' && typeof ev.file === 'string') {
+        state.summaries.set(ev.file, ev.ok === true);
+      } else if (ev.k === 'fail' && typeof ev.file === 'string') {
+        state.failedFiles.add(ev.file);
+      } else if (ev.k === 'diag' && typeof ev.msg === 'string') {
+        const m = ev.msg.match(/^(\w+) (\d+)$/);
+        if (m) state.diag[m[1]] = Number(m[2]);
+      }
+    }
+    return sawFile;
+  };
+  return state;
 }
 
 export function classifyResult(entry, proc, now = new Date()) {
@@ -190,15 +368,36 @@ export async function runRegistry({
   now = new Date(),
   registries = null,
   onResult = null,
+  shardStrategy = 'lpt',
+  timingsFile = null,
+  onWarning = null,
+  batch = process.env.HEX_REGISTRY_BATCH !== '0',
+  batchChunkFiles = null,
 } = {}) {
   const started = Date.now();
-  const entries = selectEntries({ repoRoot, lane, owner, shard, registries });
+  const timings = loadTimings(repoRoot, timingsFile);
+  const entries = selectEntries({ repoRoot, lane, owner, shard, registries, shardStrategy, timings, timingsFile, onWarning });
   const results = {
     lane, shard, selected: entries.length,
     passed: 0, failed: 0, skipped: 0, knownFailing: 0, xpass: 0, expiredKnownFailing: 0,
     durationMs: 0, details: [],
   };
+  const batching = { chunks: 0, batchedPass: 0, rerun: 0 };
+  // Nested parallelism: phase8 metric collection fans out worker threads by
+  // default, which only adds contention while the pool already saturates the CPU.
+  const childEnv = jobs > 1 && process.env.HEX_PHASE8_METRIC_WORKERS === undefined
+    ? { ...process.env, HEX_PHASE8_METRIC_WORKERS: '1' }
+    : process.env;
+  const budgetOf = (entry) => (Number(entry.timeoutMs) > 0 ? Number(entry.timeoutMs) : timeoutMs);
+  const weightOf = (entry) => (timings.ok ? entryWeight(entry, timings) : 0);
 
+  const finish = (entry, detail) => {
+    const full = { path: entry.path, runner: entry.runner, registry: entry.registry, ...detail };
+    if (onResult) onResult(full);
+    return full;
+  };
+
+  // The unbatched path: exactly what every entry went through before batching.
   const runOne = async (entry) => {
     const needCheck = checkNeeds(entry.needs || [], repoRoot);
     let detail;
@@ -218,21 +417,128 @@ export async function runRegistry({
       } else {
         const proc = await runProcess(command.cmd, command.args, {
           cwd: repoRoot,
-          timeoutMs: Number(entry.timeoutMs) > 0 ? Number(entry.timeoutMs) : timeoutMs,
+          timeoutMs: budgetOf(entry),
+          env: childEnv,
         });
         detail = { ...classifyResult(entry, proc, now), durationMs: proc.durationMs };
       }
     }
-    detail = { path: entry.path, runner: entry.runner, registry: entry.registry, ...detail };
-    if (onResult) onResult(detail);
-    return detail;
+    return finish(entry, detail);
   };
+
+  // Runs one chunk as a single `node --test` and returns, per member, either a
+  // batched pass or null (= unclear: the caller re-runs it alone).
+  let uselessChunks = 0;
+  const runChunkBatched = async (chunk) => {
+    const budget = budgetOf(chunk[0]); // chunks only group equal budgets
+    const byFile = new Map();
+    for (const entry of chunk) {
+      byFile.set(path.resolve(repoRoot, entry.path), entry);
+      try { byFile.set(fs.realpathSync(path.resolve(repoRoot, entry.path)), entry); } catch { /* missing file: runs unbatched */ }
+    }
+    const parser = createBatchParser();
+    const proc = await runProcess(process.execPath, [
+      '--test', '--test-concurrency=1', `--test-reporter=${BATCH_REPORTER_URL}`, ...chunk.map((e) => e.path),
+    ], {
+      cwd: repoRoot,
+      // The first file's budget starts now; each reported file re-arms it for the
+      // next one. Files run one at a time, so a hang is killed after its own
+      // budget, exactly like the unbatched timer.
+      timeoutMs: budget,
+      env: childEnv,
+      onStdout: (c) => (parser.feed(c) ? budget : undefined),
+    });
+    const verdicts = chunk.map(() => null);
+    const clean = chunk.map((entry) => {
+      for (const [file, e] of byFile) {
+        if (e !== entry) continue;
+        const v = parser.files.get(file);
+        if (v && parser.summaries.get(file) === true && !v.err && !parser.failedFiles.has(file) && typeof v.dur === 'number' && v.dur <= budget) return v;
+      }
+      return null;
+    });
+    // A clean chunk exits 0 with zero failed/cancelled tests and was not killed.
+    const chunkClean = !proc.timedOut && proc.code === 0 && parser.diag.fail === 0 && parser.diag.cancelled === 0;
+    const allFilesClean = clean.every(Boolean);
+    // Every member looks fine but the chunk as a whole does not: any doubt goes
+    // to the unbatched path.
+    const trust = !proc.timedOut && !proc.signal && (allFilesClean ? chunkClean : true);
+    if (parser.events === 0) uselessChunks += 1; else uselessChunks = 0;
+    chunk.forEach((entry, i) => {
+      if (trust && clean[i]) {
+        const durationMs = Math.max(1, Math.round(clean[i].dur));
+        verdicts[i] = { ...classifyResult(entry, { code: 0, signal: null, timedOut: false, durationMs, tail: '' }, now), durationMs };
+      }
+    });
+    return verdicts;
+  };
+
+  const runChunk = async (chunk) => {
+    batching.chunks += 1;
+    const verdicts = uselessChunks >= 2 ? chunk.map(() => null) : await runChunkBatched(chunk);
+    const out = [];
+    for (let i = 0; i < chunk.length; i += 1) {
+      if (verdicts[i]) {
+        batching.batchedPass += 1;
+        out.push(finish(chunk[i], verdicts[i]));
+      } else {
+        batching.rerun += 1;
+        out.push(await runOne(chunk[i]));
+      }
+    }
+    return out;
+  };
+
   // `serial: true` entries share mutable build outputs (e.g. .runtime-build/,
   // userscript/*) and run alone, after the parallel pool has drained.
   const parallelEntries = entries.filter((e) => !e.serial);
   const serialEntries = entries.filter((e) => e.serial);
+
+  // Units of pool work: one entry, or a chunk of batch-eligible entries.
+  const pathCounts = new Map();
+  for (const e of parallelEntries) pathCounts.set(e.path, (pathCounts.get(e.path) || 0) + 1);
+  const eligible = (e) => batch && !dryRun && e.runner === 'node-test' && !e.knownFailing && !e.serial
+    && pathCounts.get(e.path) === 1 && checkNeeds(e.needs || [], repoRoot).ok
+    && (timings.ok ? entryWeight(e, timings) : BATCH_FALLBACK_WEIGHT_MS) <= BATCH_MAX_ENTRY_MS;
+  const units = []; // { indices, weight }
+  const candidates = [];
+  parallelEntries.forEach((e, i) => { if (eligible(e)) candidates.push(i); else units.push({ indices: [i], weight: weightOf(e) }); });
+  const maxFiles = Number.isInteger(batchChunkFiles) && batchChunkFiles >= 1
+    ? batchChunkFiles
+    : Math.min(BATCH_MAX_FILES, Math.ceil(candidates.length / (Math.max(1, jobs) * 3)));
+  if (maxFiles < 2) {
+    for (const i of candidates) units.push({ indices: [i], weight: weightOf(parallelEntries[i]) });
+  } else {
+    const groups = new Map(); // equal budgets share a chunk so one timer fits all members
+    for (const i of candidates) {
+      const key = budgetOf(parallelEntries[i]);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(i);
+    }
+    for (const list of groups.values()) {
+      let cur = [];
+      let curWeight = 0;
+      const flush = () => { if (cur.length) { units.push({ indices: cur, weight: curWeight, chunk: cur.length > 1 }); } cur = []; curWeight = 0; };
+      for (const i of list) {
+        const w = timings.ok ? entryWeight(parallelEntries[i], timings) : BATCH_FALLBACK_WEIGHT_MS;
+        if (cur.length && (cur.length >= maxFiles || curWeight + w > BATCH_MAX_CHUNK_MS)) flush();
+        cur.push(i);
+        curWeight += w;
+      }
+      flush();
+    }
+  }
+  // Units start in path order, as before. Starting the heaviest units first made
+  // the CPU-heavy corpus tests overlap at the start of a shard and pushed one past
+  // its own wall-clock budget; LPT is only used to balance shards.
+  const unitResults = await mapPool(units, jobs, async (unit) => {
+    if (unit.chunk) return runChunk(unit.indices.map((i) => parallelEntries[i]));
+    return [await runOne(parallelEntries[unit.indices[0]])];
+  });
+  const parallelDetails = new Array(parallelEntries.length);
+  units.forEach((unit, u) => unit.indices.forEach((entryIndex, k) => { parallelDetails[entryIndex] = unitResults[u][k]; }));
   const details = [
-    ...(await mapPool(parallelEntries, jobs, runOne)),
+    ...parallelDetails,
     ...(await mapPool(serialEntries, 1, runOne)),
   ];
 
@@ -246,6 +552,8 @@ export async function runRegistry({
   }
   results.details = details;
   results.durationMs = Date.now() - started;
+  // Telemetry only: not enumerable, so it never reaches the JSON summary.
+  Object.defineProperty(results, 'batching', { value: batching, enumerable: false });
   return results;
 }
 
@@ -266,16 +574,19 @@ if (isMain) {
   const timeoutArg = Number.parseInt(getArg('--timeout-ms') || '', 10);
   const timeoutMs = Number.isFinite(timeoutArg) && timeoutArg >= 1000 ? timeoutArg : DEFAULT_TIMEOUT_MS;
   const dryRun = args.includes('--dry-run');
+  const shardStrategy = getArg('--shard-strategy') || 'lpt';
+  const batch = !args.includes('--no-batch') && process.env.HEX_REGISTRY_BATCH !== '0';
+  const onWarning = (msg) => console.warn(`[run-registry] WARNING: ${msg}`);
 
   if (args.includes('--list')) {
-    for (const e of selectEntries({ lane, owner, shard })) console.log(`${e.lane}\t${e.runner}\t${e.path}${e.knownFailing ? '\t(known-failing)' : ''}`);
+    for (const e of selectEntries({ lane, owner, shard, shardStrategy, onWarning })) console.log(`${e.lane}\t${e.runner}\t${e.path}${e.knownFailing ? '\t(known-failing)' : ''}`);
     process.exit(0);
   }
 
   let done = 0;
   let lastProgress = Date.now();
   const res = await runRegistry({
-    lane, owner, shard, dryRun, jobs, timeoutMs,
+    lane, owner, shard, dryRun, jobs, timeoutMs, shardStrategy, onWarning, batch,
     onResult: () => {
       done += 1;
       // Heartbeat every 60s so CI logs show liveness without streaming per-test lines.
@@ -301,6 +612,7 @@ if (isMain) {
   }
   const slowest = res.details.filter((d) => d.durationMs).sort((a, b) => b.durationMs - a.durationMs).slice(0, 5);
   if (slowest.length) console.log(`[run-registry] slowest: ${slowest.map((d) => `${d.path}=${formatSeconds(d.durationMs)}`).join(', ')}`);
+  if (res.batching?.chunks) console.log(`[run-registry] batching: chunks=${res.batching.chunks} batchedPass=${res.batching.batchedPass} rerunUnbatched=${res.batching.rerun}`);
   console.log(`[run-registry] lane=${lane || 'all'} shard=${shard || 'all'} selected=${res.selected} passed=${res.passed} failed=${res.failed} skipped=${res.skipped} knownFailing=${res.knownFailing} xpass=${res.xpass} expiredKnownFailing=${res.expiredKnownFailing} jobs=${jobs} duration=${formatSeconds(res.durationMs)}`);
   if (jsonOut) {
     fs.mkdirSync(path.dirname(path.resolve(jsonOut)), { recursive: true });

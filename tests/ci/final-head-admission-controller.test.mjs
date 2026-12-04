@@ -1,0 +1,303 @@
+// Fail-closed regressions for the final-head admission controller.
+//
+// Every case here models a way admission could publish a false success:
+// check runs silently dropped by pagination, missing/skipped/neutral required
+// checks, re-runs in progress, stale successes superseding newer failures,
+// spoofed check providers, evidence that changes during evaluation, and API
+// read failures. Each must end in `pending` or `failure`, never `success`.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import test from 'node:test';
+import {
+  FINAL_HEAD_ADMISSION_CONTEXT,
+  GITHUB_ACTIONS_APP_ID,
+  REQUIRED_CHECK_RUN_NAMES,
+  REQUIRED_STATUS_CONTEXTS,
+  evaluateFinalHeadAdmission,
+  latestCheckRuns,
+  listAllCheckRuns,
+  runFinalHeadAdmissionController,
+  sweepNeedsEvaluation,
+} from '../../tools/validation/final-head-admission.mjs';
+
+const HEAD = 'a'.repeat(40);
+const OTHER = 'b'.repeat(40);
+const T0 = '2026-12-04T00:00:00Z';
+const T1 = '2026-12-04T00:05:00Z';
+const T2 = '2026-12-04T00:10:00Z';
+
+let nextId = 1000;
+const check = (name, { conclusion = 'success', status = 'completed', id = nextId++, suite = 1, appId = GITHUB_ACTIONS_APP_ID, at = T0 } = {}) => ({
+  id, name, status, conclusion: status === 'completed' ? conclusion : null,
+  app: { id: appId, slug: appId === GITHUB_ACTIONS_APP_ID ? 'github-actions' : 'other-app' },
+  check_suite: { id: suite }, started_at: at, completed_at: status === 'completed' ? at : null,
+});
+const status = (context, state = 'success', at = T0, creator = 'circleci-app[bot]') => ({
+  context, state, updated_at: at, created_at: at, creator: { login: creator }, description: '',
+});
+const greenStatuses = () => REQUIRED_STATUS_CONTEXTS.map((context) => status(context));
+const greenChecks = () => REQUIRED_CHECK_RUN_NAMES.map((name, index) => check(name, { suite: 10 + index }));
+const evaluate = (input) => evaluateFinalHeadAdmission({
+  headSha: HEAD,
+  requiredStatusContexts: [...REQUIRED_STATUS_CONTEXTS],
+  requiredCheckRuns: [...REQUIRED_CHECK_RUN_NAMES],
+  statuses: greenStatuses(),
+  checkRuns: greenChecks(),
+  ...input,
+});
+
+test('baseline: complete green exact-head evidence admits', () => {
+  assert.equal(evaluate({}).state, 'success');
+});
+
+test('required check run missing stays pending (never success)', () => {
+  const result = evaluate({ checkRuns: [check('fast', { suite: 10 })] });
+  assert.equal(result.state, 'pending');
+  assert.ok(result.pending.includes('required check missing: Run C++20 native unit tests'));
+});
+
+for (const conclusion of ['skipped', 'neutral', 'cancelled', 'timed_out', 'action_required', 'stale', 'failure']) {
+  test(`required check concluded ${conclusion} blocks admission`, () => {
+    const result = evaluate({ checkRuns: [check('fast', { conclusion, suite: 10 }), check('Run C++20 native unit tests', { suite: 11 })] });
+    assert.equal(result.state, 'failure');
+    assert.ok(result.blockers.some((reason) => reason.includes(`fast=${conclusion}`)));
+  });
+}
+
+test('re-run in progress supersedes an older success of the same check', () => {
+  const runs = [
+    check('fast', { id: 1, suite: 10 }),
+    check('fast', { id: 2, suite: 10, status: 'in_progress' }),
+    check('Run C++20 native unit tests', { suite: 11 }),
+  ];
+  const result = evaluate({ checkRuns: runs });
+  assert.equal(result.state, 'pending');
+  assert.ok(result.pending.includes('required check pending: fast'));
+});
+
+test('a successful re-run supersedes an older failed attempt', () => {
+  const runs = [
+    check('fast', { id: 1, suite: 10, conclusion: 'failure' }),
+    check('fast', { id: 2, suite: 10 }),
+    check('Run C++20 native unit tests', { suite: 11 }),
+  ];
+  assert.equal(evaluate({ checkRuns: runs }).state, 'success');
+});
+
+test('an older success cannot mask a newer failed attempt (ids, not input order)', () => {
+  const runs = [
+    check('fast', { id: 7, suite: 10, conclusion: 'failure' }),
+    check('fast', { id: 3, suite: 10 }),
+    check('Run C++20 native unit tests', { suite: 11 }),
+  ];
+  assert.equal(evaluate({ checkRuns: runs }).state, 'failure');
+});
+
+test('same job name in another workflow (suite) cannot hide that workflow failure', () => {
+  const runs = [...greenChecks(), check('build', { id: 50, suite: 20, conclusion: 'failure' }), check('build', { id: 60, suite: 21 })];
+  const result = evaluate({ checkRuns: runs });
+  assert.equal(result.state, 'failure');
+  assert.equal(latestCheckRuns(runs).filter((run) => run.name === 'build').length, 2);
+});
+
+test('a non-GitHub-Actions app publishing a required check name is not evidence', () => {
+  const runs = [check('fast', { suite: 30, appId: 999 }), check('Run C++20 native unit tests', { suite: 11 })];
+  const result = evaluate({ checkRuns: runs });
+  assert.equal(result.state, 'pending');
+  assert.ok(result.pending.includes('required check missing: fast'));
+});
+
+test('any failing GitHub Actions check (the class hidden by the paginate bug) blocks', () => {
+  const result = evaluate({ checkRuns: [...greenChecks(), check('registry pr-fast (2/4)', { suite: 40, conclusion: 'failure' })] });
+  assert.equal(result.state, 'failure');
+});
+
+test('required CircleCI status pending on re-run blocks success', () => {
+  const statuses = [...greenStatuses(), status(REQUIRED_STATUS_CONTEXTS[0], 'pending', T1)];
+  assert.equal(evaluate({ statuses }).state, 'pending');
+});
+
+// --- Fake GitHub client ----------------------------------------------------
+
+function fakeGithub({ pr, reviews = [], statusesSeq, checksSeq, threads = 0, reviewsSeq = null, failChecks = false, pageSize = 100 }) {
+  const published = [];
+  const calls = { listReviews: 0, checks: 0, statuses: 0 };
+  let checkRead = -1;
+  let statusRead = -1;
+  const pick = (seq, index) => seq[Math.min(index, seq.length - 1)];
+  const github = {
+    rest: {
+      pulls: {
+        get: async () => ({ data: pr }),
+        list: Symbol('pulls.list'),
+        listReviews: Symbol('pulls.listReviews'),
+      },
+      repos: {
+        listCommitStatusesForRef: Symbol('repos.listCommitStatusesForRef'),
+        createCommitStatus: async (args) => { published.push(args); return { data: {} }; },
+      },
+      checks: {
+        listForRef: async ({ page, filter }) => {
+          assert.equal(filter, 'all');
+          if (failChecks) throw new Error('HttpError: Server Error');
+          if (page === 1) { calls.checks += 1; checkRead += 1; }
+          const runs = pick(checksSeq, checkRead);
+          const slice = runs.slice((page - 1) * pageSize, page * pageSize);
+          return { data: { total_count: runs.length, check_runs: slice } };
+        },
+      },
+    },
+    paginate: async (method) => {
+      if (method === github.rest.pulls.listReviews) { calls.listReviews += 1; return reviewsSeq ? pick(reviewsSeq, calls.listReviews - 1) : reviews; }
+      if (method === github.rest.pulls.list) return [pr];
+      if (method === github.rest.repos.listCommitStatusesForRef) {
+        calls.statuses += 1; statusRead += 1;
+        return [...pick(statusesSeq, statusRead), ...published.map((item) => ({ ...status(item.context, item.state, T2, 'github-actions[bot]'), description: item.description }))];
+      }
+      throw new Error('unexpected paginate method');
+    },
+    graphql: async () => ({ repository: { pullRequest: { reviewThreads: { nodes: Array.from({ length: threads }, () => ({ isResolved: false })), pageInfo: { hasNextPage: false } } } } }),
+  };
+  return { github, published, calls };
+}
+
+const openPr = (sha = HEAD) => ({ number: 42, state: 'open', head: { sha }, base: { ref: 'main' } });
+const ctx = (eventName, payload = {}) => ({
+  eventName, repo: { owner: 'o', repo: 'r' }, serverUrl: 'https://github.com', runId: 1,
+  payload: { repository: { default_branch: 'main' }, ...payload },
+});
+const quietCore = { info() {}, notice() {}, setFailed() {} };
+
+test('octokit paginate normalisation: the retired map-function form yields [] (bug reproduction)', async () => {
+  // @octokit/plugin-paginate-rest replaces response.data with the namespaced
+  // array before calling the map function, so `.data.check_runs` is undefined.
+  const normalisedResponse = { data: Object.assign([check('fast', { conclusion: 'failure' })], { total_count: 1 }) };
+  const retiredMap = (response) => response.data.check_runs ?? [];
+  assert.deepEqual(retiredMap(normalisedResponse), []);
+  const { github } = fakeGithub({ pr: openPr(), statusesSeq: [[]], checksSeq: [[check('fast', { conclusion: 'failure' })]] });
+  const runs = await listAllCheckRuns(github, { owner: 'o', repo: 'r', ref: HEAD });
+  assert.equal(runs.length, 1);
+});
+
+test('listAllCheckRuns reads every page and proves completeness', async () => {
+  const many = Array.from({ length: 230 }, (_, index) => check(`job-${index}`, { suite: 5 }));
+  const { github } = fakeGithub({ pr: openPr(), statusesSeq: [[]], checksSeq: [many] });
+  assert.equal((await listAllCheckRuns(github, { owner: 'o', repo: 'r', ref: HEAD })).length, 230);
+});
+
+test('listAllCheckRuns fails closed on short, changing, or id-less pages', async () => {
+  const shortGithub = { rest: { checks: { listForRef: async ({ page }) => ({ data: { total_count: 150, check_runs: page === 1 ? Array.from({ length: 100 }, () => check('x')) : [] } }) } } };
+  await assert.rejects(listAllCheckRuns(shortGithub, { owner: 'o', repo: 'r', ref: HEAD }), /incomplete/);
+  let calls = 0;
+  const changing = { rest: { checks: { listForRef: async () => ({ data: { total_count: ++calls === 1 ? 150 : 151, check_runs: Array.from({ length: 100 }, () => check('x')) } }) } } };
+  await assert.rejects(listAllCheckRuns(changing, { owner: 'o', repo: 'r', ref: HEAD }), /changed-while-reading/);
+  const idless = { rest: { checks: { listForRef: async () => ({ data: { total_count: 1, check_runs: [{ name: 'x', status: 'completed', conclusion: 'success' }] } }) } } };
+  await assert.rejects(listAllCheckRuns(idless, { owner: 'o', repo: 'r', ref: HEAD }), /without-id/);
+  const malformed = { rest: { checks: { listForRef: async () => ({ data: [check('x')] }) } } };
+  await assert.rejects(listAllCheckRuns(malformed, { owner: 'o', repo: 'r', ref: HEAD }), /malformed/);
+});
+
+test('controller publishes success only after a stable confirming read', async () => {
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: [greenChecks()] });
+  await runFinalHeadAdmissionController({ github: fake.github, context: ctx('workflow_dispatch'), core: quietCore, dispatchPrNumber: '42' });
+  assert.equal(fake.published.length, 1);
+  assert.equal(fake.published[0].state, 'success');
+  assert.equal(fake.published[0].context, FINAL_HEAD_ADMISSION_CONTEXT);
+  assert.ok(fake.calls.checks >= 2, 'success requires a second independent read');
+});
+
+test('a failure that lands between snapshot and publication is published, not the stale success', async () => {
+  const green = greenChecks();
+  const fake = fakeGithub({
+    pr: openPr(),
+    statusesSeq: [greenStatuses()],
+    checksSeq: [green, [...green, check('registry pr-fast (1/4)', { suite: 41, conclusion: 'failure', at: T1 })]],
+  });
+  await runFinalHeadAdmissionController({ github: fake.github, context: ctx('workflow_dispatch'), core: quietCore, dispatchPrNumber: '42' });
+  assert.deepEqual(fake.published.map((item) => item.state), ['failure']);
+});
+
+test('evidence that keeps changing never yields success', async () => {
+  const seq = [0, 1, 2, 3, 4].map((index) => [...greenChecks(), check('other', { suite: 50, at: `2026-12-04T00:0${index}:00Z` })]);
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: seq });
+  await runFinalHeadAdmissionController({ github: fake.github, context: ctx('workflow_dispatch'), core: quietCore, dispatchPrNumber: '42' });
+  assert.deepEqual(fake.published.map((item) => item.state), ['pending']);
+});
+
+test('API read failure publishes pending (no stale success left standing) and fails the run', async () => {
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: [greenChecks()], failChecks: true });
+  await assert.rejects(
+    runFinalHeadAdmissionController({ github: fake.github, context: ctx('workflow_dispatch'), core: quietCore, dispatchPrNumber: '42' }),
+    /Server Error/,
+  );
+  assert.deepEqual(fake.published.map((item) => item.state), ['pending']);
+});
+
+test('stale event head and moved PR never publish', async () => {
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: [greenChecks()] });
+  await runFinalHeadAdmissionController({
+    github: fake.github,
+    context: ctx('workflow_run', { workflow_run: { head_sha: OTHER, pull_requests: [{ number: 42 }] } }),
+    core: quietCore,
+  });
+  assert.equal(fake.published.length, 0);
+});
+
+test('non-default-base PR is ignored', async () => {
+  const pr = { ...openPr(), base: { ref: 'release' } };
+  const fake = fakeGithub({ pr, statusesSeq: [greenStatuses()], checksSeq: [greenChecks()] });
+  await runFinalHeadAdmissionController({ github: fake.github, context: ctx('workflow_dispatch'), core: quietCore, dispatchPrNumber: '42' });
+  assert.equal(fake.published.length, 0);
+});
+
+test('sweep rechecks reviews even when admission is newer than all CI evidence', async () => {
+  const fresh = fakeGithub({
+    pr: openPr(),
+    statusesSeq: [[...greenStatuses(), status(FINAL_HEAD_ADMISSION_CONTEXT, 'success', T2, 'github-actions[bot]')]],
+    checksSeq: [greenChecks()],
+  });
+  await runFinalHeadAdmissionController({ github: fresh.github, context: ctx('schedule'), core: quietCore });
+  assert.ok(fresh.calls.listReviews >= 2);
+  assert.ok(fresh.published.every((item) => item.state === 'success'));
+
+  const missing = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: [greenChecks()] });
+  await runFinalHeadAdmissionController({ github: missing.github, context: ctx('schedule'), core: quietCore });
+  assert.ok(missing.calls.listReviews >= 2);
+  assert.deepEqual(missing.published.map((item) => item.state), ['success']);
+});
+
+test('sweep re-evaluates when evidence moved after the published admission, and when it is pending or foreign', () => {
+  const admitted = status(FINAL_HEAD_ADMISSION_CONTEXT, 'success', T0, 'github-actions[bot]');
+  assert.equal(sweepNeedsEvaluation({ statuses: [admitted], checkRuns: [check('fast', { at: T2 })] }), true);
+  assert.equal(sweepNeedsEvaluation({ statuses: [{ ...admitted, state: 'pending', updated_at: T2 }], checkRuns: [] }), true);
+  assert.equal(sweepNeedsEvaluation({ statuses: [{ ...admitted, updated_at: T2, creator: { login: 'someone' } }], checkRuns: [] }), true);
+  assert.equal(sweepNeedsEvaluation({ statuses: [{ ...admitted, updated_at: T2 }], checkRuns: [check('fast', { at: T0 })] }), false);
+});
+
+test('workflow keeps event-driven re-evaluation; schedule is only a backstop', () => {
+  const workflow = fs.readFileSync(new URL('../../.github/workflows/final-head-admission.yml', import.meta.url), 'utf8');
+  assert.doesNotMatch(workflow, /^\s*pull_request_target:/m, 'pull_request_target is rejected by GitHub here (startup_failure)');
+  for (const trigger of ['status:', 'workflow_run:', 'pull_request_review:', 'pull_request_review_comment:', 'schedule:', 'workflow_dispatch:']) {
+    assert.match(workflow, new RegExp(`^  ${trigger}`, 'm'), `missing trigger ${trigger}`);
+  }
+  // Re-run start (pending status / requested workflow_run) must re-evaluate,
+  // otherwise a published success stays visible while the re-run is running.
+  assert.match(workflow, /types: \[in_progress, completed\]/);
+  assert.doesNotMatch(workflow, /github\.event\.state/);
+  for (const name of ['PR fast gate', 'C++ Native Tests', 'Test registry']) {
+    assert.match(workflow, new RegExp(`^      - ${name.replace(/[+]/g, '\\+')}$`, 'm'));
+  }
+  assert.match(workflow, /sweep:\n    name: exact-head-admission-sweep/);
+});
+
+test('review blocker arriving during confirmation prevents stale admission success', async () => {
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: [greenChecks()],
+    reviewsSeq: [[], [{ id: 1, state: 'CHANGES_REQUESTED', user: {login: 'reviewer'}, submitted_at: T1, commit_id: HEAD }]] });
+  await runFinalHeadAdmissionController({ github: fake.github, context: ctx('workflow_dispatch'), core: quietCore, dispatchPrNumber: '42' });
+  assert.deepEqual(fake.published.map((item) => item.state), ['failure']);
+});
+test('fresh CI does not hide reopened review threads during a sweep', async () => {
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [[...greenStatuses(), status(FINAL_HEAD_ADMISSION_CONTEXT, 'success', T2, 'github-actions[bot]')]], checksSeq: [greenChecks()], threads: 1 });
+  await runFinalHeadAdmissionController({ github: fake.github, context: ctx('schedule'), core: quietCore });
+  assert.deepEqual(fake.published.map((item) => item.state), ['failure']);
+});

@@ -22,6 +22,11 @@
       }
     },
     {
+      "path": "tests/accuracy-pinpoint-parallel.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/accuracy-pseudoc-shard.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"

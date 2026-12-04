@@ -26,6 +26,11 @@ for (const name of [
   'stage1-release-validation.yml',
   'stage2-release-validation.yml',
   'stage2-nonphysical-closure.yml',
+  // Duplicates of pr-fast registry entries; they keep push/dispatch triggers only.
+  'migration-guardrails.yml',
+  'issue-2528-canonical-claims.yml',
+  'ai-eval-contract.yml',
+  'agent-loop-resilience.yml',
 ]) noPr(name);
 
 const fast = read('pr-fast-gate.yml');
@@ -68,5 +73,20 @@ assert.match(recovery, /inputs: \{ sha: pr\.head\.sha \}/);
 
 const host = read('userscript-host.yml');
 assert.match(host, /embed-browser:\n    if: github\.event_name != 'pull_request'/);
+
+// Container jobs run `run:` steps with sh (dash) unless a shell is set, and dash
+// rejects bash-only syntax such as `set -o pipefail`.
+for (const name of fs.readdirSync(new URL('../.github/workflows/', import.meta.url)).filter((f) => f.endsWith('.yml'))) {
+  const text = read(name);
+  const jobsAt = text.indexOf('\njobs:\n');
+  if (jobsAt < 0) continue;
+  const jobs = text.slice(jobsAt).split(/\n(?=  [A-Za-z0-9_-]+:\n)/).slice(1);
+  for (const job of jobs) {
+    if (!/\n    container:/.test(job) || /\n    defaults:\n      run:\n        shell: bash/.test(job)) continue;
+    for (const step of job.split(/\n(?=      - )/).slice(1)) {
+      if (/pipefail|<<<|\[\[ /.test(step)) assert.match(step, /\n        shell: bash\n/, `${name}: container step needs shell: bash:\n${step.slice(0, 120)}`);
+    }
+  }
+}
 
 console.log('CI development mode contract: PASS');
