@@ -976,7 +976,7 @@ export function projectNode(node, context) {
   };
 
   const undefinedResult = undefinedResultAttribute(attrs);
-  if (undefinedResult != null) {
+  if (undefinedResult != null && node.kind !== 'intrinsic') {
     const isMemoryRead = node.kind === 'load';
     const unknown = defaultUnknownInstruction(node, blockIndex, row, options, {
       reason:`architecturally-undefined-result:${undefinedResult.reason ?? 'unspecified'}`,
@@ -1462,7 +1462,7 @@ export function projectNode(node, context) {
     }
     case 'intrinsic': {
       const carrier = comparisonCarrierByNodeId.get(node.id) ?? null;
-      const addSub = intrinsicDeclaresSideEffects(node.intrinsic) ? null : addWithCarryOperands(node, context);
+      const addSub = (undefinedResult != null || intrinsicDeclaresSideEffects(node.intrinsic)) ? null : addWithCarryOperands(node, context);
       if (addSub) {
         const resultValueId = node.outputs?.[0] ?? null;
         const resultIsWritten = resultValueId != null && hasRegisterStateWriteForValue(resultValueId, context);
@@ -1498,8 +1498,9 @@ export function projectNode(node, context) {
         }
         appendAddWithCarryResults(node, context, primaryOutput, outputValues,
           extraInstructions, representedExtraValueIds);
-      } else if (!deterministicIntrinsicProjection(node, context, inst, setBasic, primaryOutput, inputValues)
-          && !scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues, outputValues, representedExtraValueIds)) {
+      } else if (undefinedResult != null
+          || (!deterministicIntrinsicProjection(node, context, inst, setBasic, primaryOutput, inputValues)
+              && !scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues, outputValues, representedExtraValueIds))) {
         setBasic(V1_OP.CLOBBER, null);
         inst.extra.intrinsic = node.intrinsic;
         inst.intrinsicId = attrs.intrinsicId ?? node.operator ?? node.id;
