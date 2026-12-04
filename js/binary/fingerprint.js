@@ -89,14 +89,6 @@ function byteCountOption(value, fallback, minimum = 1) {
   return Math.max(minimum, value);
 }
 
-function strictMaxBytesOption(value, defaultValue, minimum = 1) {
-  if (value == null) return defaultValue;
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
-    throw new RangeError('binary-fingerprint-max-bytes-invalid');
-  }
-  return Math.max(minimum, value);
-}
-
 /**
  * Keep the historical synchronous API for resident BinaryImage instances while
  * allowing source-backed images to perform the same bounded read asynchronously.
@@ -104,7 +96,7 @@ function strictMaxBytesOption(value, defaultValue, minimum = 1) {
  */
 export function fingerprintFunction(image, fn, opts = {}) {
   const signal = opts.signal ?? null;
-  const maxBytes = strictMaxBytesOption(opts.maxBytes, 1 << 20, 16);
+  const maxBytes = byteCountOption(opts.maxBytes, 1 << 20, 16);
   const parsedSize = fn.size == null ? null : parseIntegerSize(fn.size);
   let size = parsedSize == null ? BigInt(byteCountOption(opts.fallbackBytes, 64)) : parsedSize;
   if (size <= 0n) return null;
@@ -270,7 +262,7 @@ function fingerprintImageResult(state, total, executableOnly) {
 export function fingerprintImage(image, opts = {}) {
   const executableOnly = opts.executableOnly !== false;
   const signal = opts.signal ?? null;
-  const maxBytes = strictMaxBytesOption(opts.maxBytes, null, 1);
+  const maxBytes = opts.maxBytes == null ? null : byteCountOption(opts.maxBytes, Number.MAX_SAFE_INTEGER, 1);
   const chunkBytes = Math.min(1 << 20, byteCountOption(opts.chunkBytes, 256 * 1024, 4096));
   const ranges = fingerprintRanges(image, executableOnly);
 

@@ -643,11 +643,14 @@ function validateArm64XdataUnwindCodes(r, image, kind, xdataRva, recordSpan, hea
     const scopeStart = recordSpan.start + headerBytes;
     for (let i = 0; i < epilogCount; i++) {
       if (!budget.take({ operations:1 }, 'arm64-xdata-epilog-index')) return null;
-      const scope = r.u32(scopeStart + i * 4), epilogStartOffset = scope & 0x3ffff, index = scope >>> 22;
+      const scope = r.u32(scopeStart + i * 4);
       if (((scope >>> 18) & 0xf) !== 0) {
         const scopeRva = xdataRva + headerBytes + i * 4;
         return invalidExceptionRecord(image, kind, budget, 'arm64-xdata-epilog-reserved', `Ignored ARM64 .xdata epilog scope with nonzero reserved bits at RVA 0x${scopeRva.toString(16)}`);
       }
+    }
+    for (let i = 0; i < epilogCount; i++) {
+      const scope = r.u32(scopeStart + i * 4), epilogStartOffset = scope & 0x3ffff, index = scope >>> 22;
       if (functionLength != null && epilogStartOffset >= functionLength) {
         const scopeRva = xdataRva + headerBytes + i * 4;
         return invalidExceptionRecord(image, kind, budget, 'arm64-xdata-epilog-offset', `Ignored ARM64 .xdata epilog scope offset ${epilogStartOffset} outside function length ${functionLength} at RVA 0x${scopeRva.toString(16)}`);
