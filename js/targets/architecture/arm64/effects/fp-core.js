@@ -292,6 +292,7 @@ function immediateValue(op, widthBits, asFloat) {
     if (Object.is(op.float, 0)) return createFloatValue(widthBits, format, { bitPattern: 0n });
     if (Object.is(op.float, -0)) return createFloatValue(widthBits, format, { bitPattern: 1n << BigInt(widthBits - 1) });
     if (op.float != null) return createFloatValue(widthBits, format, { semanticValue: String(op.float) });
+    if (op.value === 0n || op.value === 0) return createFloatValue(widthBits, format, { bitPattern: 0n });
     return null;
   }
   if (op.value == null) return null;
@@ -467,7 +468,10 @@ function compare(instruction, context, mnemonic, ops) {
   const condition = ops.find((op) => op?.k === 'cond')?.text;
   const nzcv = ops.find((op,index) => index >= 2 && op?.k === 'imm' && op?.value != null)?.value;
   const conditional = mnemonic.startsWith('fccmp');
-  const rhsIsZero = !conditional && rhs?.k === 'imm' && ((typeof rhs.float === 'number' && Object.is(rhs.float, 0)) || rhs.bitPattern === 0n || rhs.bitPattern === '0');
+  const rhsIsZero = !conditional && rhs?.k === 'imm' && rhs.shift == null && rhs.extend == null
+    && ((typeof rhs.float === 'number' && Object.is(rhs.float, 0))
+      || rhs.bitPattern === 0n || rhs.bitPattern === '0'
+      || (rhs.float == null && rhs.bitPattern == null && (rhs.value === 0n || rhs.value === 0)));
   if ((!rhsIsZero && (rhs?.k !== 'reg' || scalarWidth(rhs) !== width))
     || (conditional && (!/^(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|nv)$/.test(String(condition || '').toLowerCase())
       || nzcv == null || nzcv < 0n || nzcv > 15n))) {

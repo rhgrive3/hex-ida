@@ -372,8 +372,12 @@ function runStructFullWasm(exportName, recs, bodyIndent, opts = null) {
       if (r.removed) flags |= IN_REMOVED;
       if (r.lits && r.lits.length > 0) flags |= IN_HAS_LITS;
       if (r.synthetic) flags |= IN_SYNTHETIC;
-      const ind = Math.max(0, Math.min(r.indent ?? 0, 255));
-      meta[i] = [cOff, cLen, mOff, mLen, ind, flags];
+      const rawInd = r.indent ?? 0;
+      if (!Number.isInteger(rawInd) || rawInd < 0 || rawInd > 255) {
+        recordFallback('ida_structure_full:indent_range');
+        return undefined;
+      }
+      meta[i] = [cOff, cLen, mOff, mLen, rawInd, flags];
     }
 
     // 2. Pack float_names_buf (NUL-separated)

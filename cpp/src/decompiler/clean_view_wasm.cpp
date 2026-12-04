@@ -634,9 +634,25 @@ static bool preserve_label_before_closing_brace(
     Str cur = str_trim(raw);
     if (!match_label_line_simple(cur)) continue;
     uint32_t next = i + 1;
+    auto is_comment_only_line = [](Str nt) -> bool {
+      uint32_t p = 0;
+      while (p < nt.n) {
+        while (p < nt.n && is_ws(nt.p[p])) ++p;
+        if (p >= nt.n) return true;
+        if (nt.p[p] == '/' && p + 1 < nt.n && nt.p[p + 1] == '/') return true;
+        if (nt.p[p] == '/' && p + 1 < nt.n && nt.p[p + 1] == '*') {
+          int32_t end = str_find_c(nt, "*/", p + 2);
+          if (end < 0) return false;
+          p = static_cast<uint32_t>(end) + 2;
+          continue;
+        }
+        return false;
+      }
+      return true;
+    };
     while (next < len) {
       Str nt = str_trim(wl_str(lines[next]));
-      if (nt.n == 0 || str_starts(nt, "//") || (nt.n >= 4 && str_starts(nt, "/*") && str_ends(nt, "*/"))) {
+      if (nt.n == 0 || is_comment_only_line(nt)) {
         ++next;
         continue;
       }
@@ -659,9 +675,25 @@ static bool preserve_label_before_closing_brace(
     Str cur = str_trim(raw);
     if (!match_label_line_simple(cur)) continue;
     uint32_t next = i + 1;
+    auto is_comment_only_line = [](Str nt) -> bool {
+      uint32_t p = 0;
+      while (p < nt.n) {
+        while (p < nt.n && is_ws(nt.p[p])) ++p;
+        if (p >= nt.n) return true;
+        if (nt.p[p] == '/' && p + 1 < nt.n && nt.p[p + 1] == '/') return true;
+        if (nt.p[p] == '/' && p + 1 < nt.n && nt.p[p + 1] == '*') {
+          int32_t end = str_find_c(nt, "*/", p + 2);
+          if (end < 0) return false;
+          p = static_cast<uint32_t>(end) + 2;
+          continue;
+        }
+        return false;
+      }
+      return true;
+    };
     while (next < len) {
       Str nt = str_trim(wl_str(lines[next]));
-      if (nt.n == 0 || str_starts(nt, "//") || (nt.n >= 4 && str_starts(nt, "/*") && str_ends(nt, "*/"))) {
+      if (nt.n == 0 || is_comment_only_line(nt)) {
         ++next;
         continue;
       }
@@ -764,24 +796,45 @@ static bool has_indirect_call_in_expr(Str t) {
 static bool is_simple_cast_type_inner(Str inner) {
   Str s = str_trim(inner);
   if (s.n == 0 || !is_ident_start(s.p[0])) return false;
+  auto is_cast_qual = [](Str w) -> bool {
+    return str_eq_c(w, "const") || str_eq_c(w, "volatile") || str_eq_c(w, "struct") ||
+           str_eq_c(w, "union") || str_eq_c(w, "enum") || str_eq_c(w, "unsigned") ||
+           str_eq_c(w, "signed") || str_eq_c(w, "long") || str_eq_c(w, "short");
+  };
   uint32_t i = 0;
+  bool seen_base = false;
   bool seen_star = false;
   while (i < s.n) {
     while (i < s.n && is_ws(s.p[i])) ++i;
     if (i >= s.n) break;
-    if (s.p[i] == '*') { seen_star = true; ++i; continue; }
+    if (s.p[i] == '*') {
+      if (!seen_base) return false;
+      seen_star = true;
+      ++i;
+      continue;
+    }
     if (is_ident_start(s.p[i])) {
       uint32_t start = i++;
       while (i < s.n && is_word(s.p[i])) ++i;
+      Str w{s.p + start, i - start};
       if (seen_star) {
-        Str w{s.p + start, i - start};
         if (!str_eq_c(w, "const") && !str_eq_c(w, "volatile")) return false;
+      } else if (!seen_base) {
+        uint32_t look = i;
+        while (look < s.n && is_ws(s.p[look])) ++look;
+        if (look < s.n && is_ident_start(s.p[look])) {
+          if (!is_cast_qual(w)) return false;
+        } else {
+          seen_base = true;
+        }
+      } else {
+        return false;
       }
       continue;
     }
     return false;
   }
-  return true;
+  return seen_base;
 }
 
 static bool is_pure_spill_rhs(Str rhs) {
@@ -879,22 +932,56 @@ static bool run_elide_dead_stack_spills(
     bool read_or_addr;
     bool has_impure_assign;
   };
-  uint32_t max_vars = len * 2u + 16u;
+  uint32_t max_vars = 32u;
+  while (max_vars < len && max_vars < 65536u) max_vars <<= 1;
+  uint32_t ht_cap = max_vars * 2u;
+  if (ht_cap < 64u) ht_cap = 64u;
   VarEntry* vars = salloc<VarEntry>(max_vars);
+  uint32_t* ht = salloc<uint32_t>(ht_cap);
   uint32_t var_count = 0;
 
   // Per-line classification: 0=none, 1=decl, 2=assign
   uint8_t* line_role = salloc<uint8_t>(len);
   uint32_t* line_var_idx = salloc<uint32_t>(len);
-  if (!vars || !line_role || !line_var_idx) return false;
+  if (!vars || !ht || !line_role || !line_var_idx) return false;
   mem_zero(line_role, len);
+  for (uint32_t i = 0; i < ht_cap; ++i) ht[i] = 0xFFFFFFFFu;
+
+  auto hash_str = [](Str s) -> uint32_t {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < s.n; ++i) {
+      h ^= static_cast<uint8_t>(s.p[i]);
+      h *= 16777619u;
+    }
+    return h;
+  };
+
+  auto rehash = [&](uint32_t new_ht_cap) -> bool {
+    uint32_t* nht = salloc<uint32_t>(new_ht_cap);
+    if (!nht) return false;
+    for (uint32_t i = 0; i < new_ht_cap; ++i) nht[i] = 0xFFFFFFFFu;
+    uint32_t mask = new_ht_cap - 1u;
+    for (uint32_t i = 0; i < var_count; ++i) {
+      uint32_t slot = hash_str(vars[i].name) & mask;
+      while (nht[slot] != 0xFFFFFFFFu) slot = (slot + 1u) & mask;
+      nht[slot] = i;
+    }
+    ht = nht;
+    ht_cap = new_ht_cap;
+    return true;
+  };
 
   auto find_or_add_var = [&](Str name) -> uint32_t {
-    for (uint32_t i = 0; i < var_count; ++i) {
-      if (str_eq_str(vars[i].name, name)) return i;
+    uint32_t h = hash_str(name);
+    uint32_t mask = ht_cap - 1u;
+    uint32_t slot = h & mask;
+    while (ht[slot] != 0xFFFFFFFFu) {
+      uint32_t idx = ht[slot];
+      if (str_eq_str(vars[idx].name, name)) return idx;
+      slot = (slot + 1u) & mask;
     }
     if (var_count >= max_vars) {
-      if (max_vars > 0x7FFFFFFFu) return 0xFFFFFFFFu;
+      if (max_vars > 0x3FFFFFFFu) return 0xFFFFFFFFu;
       uint32_t new_cap = max_vars * 2u;
       VarEntry* grown = salloc<VarEntry>(new_cap);
       if (!grown) return 0xFFFFFFFFu;
@@ -902,8 +989,16 @@ static bool run_elide_dead_stack_spills(
       vars = grown;
       max_vars = new_cap;
     }
-    vars[var_count] = {name, false, false};
-    return var_count++;
+    if ((var_count + 1u) * 2u > ht_cap) {
+      if (ht_cap > 0x3FFFFFFFu || !rehash(ht_cap * 2u)) return 0xFFFFFFFFu;
+      mask = ht_cap - 1u;
+      slot = h & mask;
+      while (ht[slot] != 0xFFFFFFFFu) slot = (slot + 1u) & mask;
+    }
+    uint32_t idx = var_count++;
+    vars[idx] = {name, false, false};
+    ht[slot] = idx;
+    return idx;
   };
 
   auto mark_reads = [&](Str code) -> bool {
@@ -930,10 +1025,22 @@ static bool run_elide_dead_stack_spills(
   };
 
   bool prev_braceless = false;
+  bool in_preproc_cont = false;
   for (uint32_t i = 0; i < len; ++i) {
+    Str raw = wl_str(lines[i]);
+    uint32_t raw_end = raw.n;
+    while (raw_end > 0 && (raw.p[raw_end - 1] == ' ' || raw.p[raw_end - 1] == '\t' || raw.p[raw_end - 1] == '\r')) --raw_end;
+    bool line_continues = (raw_end > 0 && raw.p[raw_end - 1] == '\\');
     Str clean = sanitized[i];
     Str trimmed = str_trim(clean);
+    bool is_preproc = in_preproc_cont || (trimmed.n > 0 && trimmed.p[0] == '#');
+    in_preproc_cont = is_preproc && line_continues;
     if (trimmed.n == 0) continue;
+
+    if (is_preproc) {
+      if (str_find_c(clean, "var_") >= 0 && !mark_reads(clean)) return false;
+      continue;
+    }
 
     bool is_after_braceless = prev_braceless;
     if (!(trimmed.n > 0 && trimmed.p[trimmed.n - 1] == ':' && match_apple_label_line(trimmed))) {
@@ -1597,7 +1704,10 @@ static bool run_fold_callee_saved_stack_spills(
         ++depth;
       } else if (s.p[c] == '}') {
         if (depth > 0) --depth;
-        if (depth == 0) in_type_block = false;
+        if (depth == 0) {
+          in_type_block = false;
+          cur_func_ob = -1;
+        }
       }
     }
 
@@ -1809,9 +1919,16 @@ static bool run_fold_callee_saved_stack_spills(
                 if (line_reads_reg(sanitized[k], reg)) { all_sound = false; break; }
                 if (is_top && str_contains_word(sanitized[k], "goto")) {
                   Str sk = sanitized[k];
-                  int32_t gp = str_find_c(sk, "goto");
-                  if (gp >= 0) {
-                    uint32_t p = static_cast<uint32_t>(gp) + 4;
+                  uint32_t gpos = 0;
+                  while (all_sound && gpos + 4u <= sk.n) {
+                    int32_t gp = str_find_c(sk, "goto", gpos);
+                    if (gp < 0) break;
+                    uint32_t ugp = static_cast<uint32_t>(gp);
+                    bool lb_ok = (ugp == 0u || !is_word(sk.p[ugp - 1u]));
+                    bool rb_ok = (ugp + 4u == sk.n || !is_word(sk.p[ugp + 4u]));
+                    gpos = ugp + 4u;
+                    if (!lb_ok || !rb_ok) continue;
+                    uint32_t p = ugp + 4u;
                     while (p < sk.n && is_ws(sk.p[p])) ++p;
                     uint32_t ls = p;
                     while (p < sk.n && is_word(sk.p[p])) ++p;
@@ -3040,8 +3157,30 @@ static Str demangle_symbols_in_line(Str line, HexCleanViewStats* stats, bool ini
                                 (valid && (str_find_char(dem, '(') >= 0 || str_find_c(dem, "::") >= 0));
               if (valid && generic_ok) {
                 Str repl = dem;
-                if (kind == HEX_DEMANGLE_ITANIUM_CPP && next_non_ws_char(line, end_idx) == '(') {
-                  repl = format_itanium_callable_name(dem);
+                if (next_non_ws_char(line, end_idx) == '(' &&
+                    (kind == HEX_DEMANGLE_ITANIUM_CPP || kind == HEX_DEMANGLE_MSVC_CPP || kind == HEX_DEMANGLE_SWIFT)) {
+                  Str base_dem = dem;
+                  if (kind == HEX_DEMANGLE_SWIFT) {
+                    int32_t pd = 0, ad = 0;
+                    for (uint32_t si = 0; si + 3 < base_dem.n; ++si) {
+                      char sc = base_dem.p[si];
+                      if (sc == '(') ++pd;
+                      else if (sc == ')' && pd > 0) --pd;
+                      else if (sc == '<') ++ad;
+                      else if (sc == '>' && ad > 0) --ad;
+                      else if (pd == 0 && ad == 0 && sc == ' ' && base_dem.p[si + 1] == '-' && base_dem.p[si + 2] == '>') {
+                        base_dem = str_trim_end({base_dem.p, si});
+                        break;
+                      }
+                    }
+                    if (base_dem.n >= 7 && str_ends(base_dem, "throws") && is_ws(base_dem.p[base_dem.n - 7])) {
+                      base_dem = str_trim_end({base_dem.p, base_dem.n - 6});
+                    }
+                    if (base_dem.n >= 6 && str_ends(base_dem, "async") && is_ws(base_dem.p[base_dem.n - 6])) {
+                      base_dem = str_trim_end({base_dem.p, base_dem.n - 5});
+                    }
+                  }
+                  repl = format_itanium_callable_name(base_dem);
                 }
                 out.push_s(repl);
                 stats->symbols_demangled++;

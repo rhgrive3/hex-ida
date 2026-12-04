@@ -26,8 +26,17 @@ function clipNote(val) {
 }
 
 function safeBigInt(val) {
-  if (val == null) return null;
-  try { return BigInt(val); } catch { return null; }
+  if (typeof val === 'bigint') return val >= 0n ? val : null;
+  if (typeof val === 'number') return Number.isSafeInteger(val) && val >= 0 ? BigInt(val) : null;
+  if (typeof val === 'string') {
+    const t = val.trim();
+    if (!/^(?:0x[0-9a-f]+|[0-9]+)$/i.test(t)) return null;
+    try {
+      const b = BigInt(t);
+      return b >= 0n ? b : null;
+    } catch { return null; }
+  }
+  return null;
 }
 
 /**
@@ -262,9 +271,10 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   const ql = raw.toLowerCase();
   const bookmarks = deps.bookmarkListOf ? deps.bookmarkListOf(app) : [];
   for (const bm of bookmarks) {
-    if (bm?.addr == null) continue;
+    const bmBig = safeBigInt(bm?.addr);
+    if (bmBig == null) continue;
     const tags = Array.isArray(bm?.tags) ? bm.tags.join(' ') : String(bm?.tag || '');
-    const addrStr = '0x' + safeBigInt(bm.addr)?.toString(16);
+    const addrStr = '0x' + bmBig.toString(16);
     const hay = [bm?.name, bm?.note, tags, addrStr].filter(Boolean).join(' ').toLowerCase();
     if (hay.includes(ql)) {
       bookmarkHits.push({

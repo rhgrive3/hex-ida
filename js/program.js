@@ -321,6 +321,41 @@ export function mergeProgramScans(scans = [], options = {}) {
       if (rt>0) { refFrom.set(sliceView(scan.refFrom,rt),ri); refTo.set(sliceView(scan.refTo,rt),ri); refKind.set(sliceView(scan.refKind,rt),ri); ri+=rt; }
     }
   }
+  let callSorted = true;
+  for (let i = 1; i < ci; i++) {
+    if (callFrom[i] < callFrom[i - 1]) { callSorted = false; break; }
+  }
+  if (!callSorted) {
+    const order = sortBigUint64Order(callFrom.subarray(0, ci));
+    const nextFrom = new BigUint64Array(ci);
+    const nextTo = new BigUint64Array(ci);
+    for (let i = 0; i < ci; i++) {
+      const k = order[i];
+      nextFrom[i] = callFrom[k];
+      nextTo[i] = callTo[k];
+    }
+    callFrom = nextFrom;
+    callTo = nextTo;
+  }
+  let refSorted = true;
+  for (let i = 1; i < ri; i++) {
+    if (refFrom[i] < refFrom[i - 1]) { refSorted = false; break; }
+  }
+  if (!refSorted) {
+    const order = sortBigUint64Order(refFrom.subarray(0, ri));
+    const nextFrom = new BigUint64Array(ri);
+    const nextTo = new BigUint64Array(ri);
+    const nextKind = new Uint8Array(ri);
+    for (let i = 0; i < ri; i++) {
+      const k = order[i];
+      nextFrom[i] = refFrom[k];
+      nextTo[i] = refTo[k];
+      nextKind[i] = refKind[k];
+    }
+    refFrom = nextFrom;
+    refTo = nextTo;
+    refKind = nextKind;
+  }
   if (callAvailable > callCap) reasons.push('global-call-edge-budget');
   if (refAvailable > refCap) reasons.push('global-reference-budget');
 
@@ -537,11 +572,15 @@ export class ProgramIndex {
   }
   callSitesTo(target, limit = 500) {
     limit = queryLimit(limit, 500);
+    const targetAddr = toBigIntAddr(target);
+    if (targetAddr == null) {
+      return completeness([], this.callsCapped, 'calls', false, this.queryIncompleteReason);
+    }
     const order = this._callToOrder(), out = [];
-    let i = lowerBound(this.callTo, order, target), queryLimited = false;
+    let i = lowerBound(this.callTo, order, targetAddr), queryLimited = false;
     for (; i < order.length; i++) {
       const k = order[i];
-      if (this.callTo[k] !== target) break;
+      if (this.callTo[k] !== targetAddr) break;
       if (out.length >= limit) { queryLimited = true; break; }
       out.push({ site: this.callFrom[k], caller: this.functionStartOf(this.callFrom[k]) });
     }
@@ -969,10 +1008,14 @@ export class ProgramIndex {
     let queryLimited = false;
     let budgetExhausted = false;
 
+    const boundByNextFunction = endAddr == null
+      && this.symbols?.functionCount > 0
+      && this.functionStartOf(startAddr) === startAddr;
     let i = lowerBoundDirect(this.callFrom, startAddr);
     for (; i < this.callFrom.length; i++) {
       const fromSite = this.callFrom[i];
       if (endAddr != null && fromSite >= endAddr) break;
+      if (boundByNextFunction && this.functionStartOf(fromSite) !== startAddr) break;
       if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
       const to = this.callTo[i];
       const kind = this._directEdgeKindAt(i);
@@ -1037,9 +1080,13 @@ export class ProgramIndex {
   }
   refSitesTo(addr, span = 1n, limit = 500) {
     limit = queryLimit(limit, 500);
-    const order = this._refToOrder(), out = []; let i = lowerBound(this.refTo, order, addr), queryLimited = false;
+    const startAddr = toBigIntAddr(addr);
+    if (startAddr == null) {
+      return completeness([], this.refsCapped, 'refs', false, this.queryIncompleteReason);
+    }
+    const order = this._refToOrder(), out = []; let i = lowerBound(this.refTo, order, startAddr), queryLimited = false;
     const spanBig = typeof span === 'bigint' ? span : (Number.isSafeInteger(span) ? BigInt(span) : 1n);
-    const hi = addr + (spanBig > 0n ? spanBig : 1n);
+    const hi = startAddr + (spanBig > 0n ? spanBig : 1n);
     for (; i < order.length; i++) {
       const k = order[i]; if (this.refTo[k] >= hi) break;
       if (out.length >= limit) { queryLimited = true; break; }
@@ -1049,10 +1096,14 @@ export class ProgramIndex {
   }
   functionsReferencing(addr, span = 1n, limit = 200) {
     limit = queryLimit(limit, 200);
+    const startAddr = toBigIntAddr(addr);
+    if (startAddr == null) {
+      return completeness([], this.refsCapped, 'refs', false, this.queryIncompleteReason);
+    }
     const order = this._refToOrder(), seen = new Map();
-    let i = lowerBound(this.refTo, order, addr), queryLimited = false;
+    let i = lowerBound(this.refTo, order, startAddr), queryLimited = false;
     const spanBig = typeof span === 'bigint' ? span : (Number.isSafeInteger(span) ? BigInt(span) : 1n);
-    const hi = addr + (spanBig > 0n ? spanBig : 1n);
+    const hi = startAddr + (spanBig > 0n ? spanBig : 1n);
     for (; i < order.length; i++) {
       const k = order[i];
       if (this.refTo[k] >= hi) break;
@@ -1127,9 +1178,14 @@ export class ProgramIndex {
   }
   refsFrom(start, end, limit = 400) {
     limit = queryLimit(limit, 400);
-    const out = []; let i = lowerBoundDirect(this.refFrom, start), queryLimited = false;
+    const startAddr = toBigIntAddr(start);
+    if (startAddr == null) {
+      return completeness([], this.refsCapped, 'refs', false, this.queryIncompleteReason);
+    }
+    const endAddr = end != null ? toBigIntAddr(end) : null;
+    const out = []; let i = lowerBoundDirect(this.refFrom, startAddr), queryLimited = false;
     for (; i < this.refFrom.length; i++) {
-      const from = this.refFrom[i]; if (end != null && from >= end) break;
+      const from = this.refFrom[i]; if (endAddr != null && from >= endAddr) break;
       if (out.length >= limit) { queryLimited = true; break; }
       out.push({ site: from, target: this.refTo[i], kind: this.refKind[i] });
     }
@@ -1165,7 +1221,8 @@ export class ProgramIndex {
     const first=Number((s-span.vmAddr)/4n);
     let last=Number((BigInt(boundedEnd)-BigInt(span.vmAddr)+3n)/4n);
     if(!(first>=0)){stats.covered=false;return stats;}
-    if(last>span.kindsCovered){last=span.kindsCovered;stats.covered=false;}
+    const coveredLimit = Math.min(span.kindsCovered, span.kinds.length);
+    if(last>coveredLimit){last=coveredLimit;stats.covered=false;}
     for (let i = first; i < last; i++) {
       const k = span.kinds[i]; stats.total++;
       switch (k) {

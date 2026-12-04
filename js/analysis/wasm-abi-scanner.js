@@ -73,7 +73,7 @@ const COMPLETENESS_BY_CODE = Object.freeze([
 
 const MAX_PASS_A_INSNS = 128;
 const MAX_FUNC_INSNS = 4096;
-const MAX_RET_LOOKBACK = 8;
+const MAX_RET_LOOKBACK = 32;
 const OUT_STRUCT_BYTES = 24;
 
 /**
@@ -316,7 +316,9 @@ export function decodeArm64AbiV2Buffer(buffer, byteOffset, { truncated = false, 
 }
 
 function inferArm64AbiJs(u8, truncated) {
-  const totalInsns = Math.min(u8.length >>> 2, MAX_FUNC_INSNS);
+  const rawTotalInsns = u8.length >>> 2;
+  const effectiveTruncated = Boolean(truncated || rawTotalInsns > MAX_FUNC_INSNS);
+  const totalInsns = Math.min(rawTotalInsns, MAX_FUNC_INSNS);
   const passALimit = Math.min(totalInsns, MAX_PASS_A_INSNS);
 
   let gpArgMask = 0;
@@ -396,7 +398,7 @@ function inferArm64AbiJs(u8, truncated) {
     stackFrameBytes,
     insnScanned: totalInsns,
     engine: 'js',
-    truncated,
+    truncated: effectiveTruncated,
     unsupportedArch: false,
   };
 }

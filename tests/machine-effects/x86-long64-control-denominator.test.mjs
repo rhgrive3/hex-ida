@@ -30,6 +30,12 @@ try {
     const instruction = createX86DecodedInstruction({ ...raw, instructionId:`x86-control-denominator:${item.id}` });
     const bundle = liftX86MachineEffects(instruction);
     assert.ok(bundle, `control ownership escaped: ${item.id}`);
+    if (item.id === 'prefix:66-call') {
+      assert.equal(bundle.completeness, 'partial', `${item.id} must fail closed on 0x66 16-bit operand-size override`);
+      assert.equal(bundle.unknownEffects?.reason, 'x86-control-16bit-operand-size-unmodelled', item.id);
+      count++;
+      continue;
+    }
     assert.ok(['exact','exact-with-intrinsic'].includes(bundle.completeness), `${item.id}:${bundle.unknownEffects?.reason}`);
     assert.equal(bundle.metadata.family, 'control', item.id);
     assert.equal(bundle.metadata.featureProfileId, 'x86_64:long-64', item.id);

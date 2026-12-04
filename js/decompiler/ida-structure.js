@@ -175,18 +175,45 @@ function findTopComparison(expr) {
   const len = expr.length;
   for (let k = 0; k < len; k++) {
     const c = expr.charCodeAt(k);
+    if (c === 34 || c === 39) { // '"' or "'"
+      k++;
+      while (k < len) {
+        const q = expr.charCodeAt(k);
+        if (q === 92 && k + 1 < len) { k += 2; continue; }
+        if (q === c) break;
+        k++;
+      }
+      continue;
+    }
     if (c === 40 || c === 91) depth++; // '(' '['
     else if (c === 41 || c === 93) depth--; // ')' ']'
     else if (depth === 0) {
-      if (c === 63 || c === 58) return null; // '?' ':'
+      if (c === 63 || c === 58 || c === 44 || c === 124 || c === 94) return null; // '?' ':' ',' '|' '^'
       const next = k + 1 < len ? expr.charCodeAt(k + 1) : 0;
-      if ((c === 38 && next === 38) || (c === 124 && next === 124)) return null; // '&&' '||'
+      if (c === 38) { // '&'
+        if (next === 38 || next === 61) return null;
+        let p = k - 1;
+        while (p >= 0 && (expr.charCodeAt(p) === 32 || expr.charCodeAt(p) === 9)) p--;
+        if (p >= 0) {
+          const pc = expr.charCodeAt(p);
+          const isWord = (pc >= 48 && pc <= 57) || (pc >= 65 && pc <= 90) || (pc >= 97 && pc <= 122) || pc === 95;
+          if (isWord || pc === 41 || pc === 93 || pc === 34 || pc === 39) return null;
+        }
+        continue;
+      }
       if ((c === 61 && next === 61) || (c === 33 && next === 61) || (c === 60 && next === 61) || (c === 62 && next === 61)) {
         if (found) return null;
         found = { k, op: expr.slice(k, k + 2) };
         k++;
-      } else if ((c === 45 && next === 62) || (c === 60 && next === 60) || (c === 62 && next === 62)) {
-        k++; // '->' '<<' '>>'
+      } else if (c === 61) {
+        return null;
+      } else if ((c === 43 || c === 45 || c === 42 || c === 47 || c === 37) && next === 61) {
+        return null;
+      } else if ((c === 60 && next === 60) || (c === 62 && next === 62)) {
+        if (k + 2 < len && expr.charCodeAt(k + 2) === 61) return null;
+        k++; // '<<' '>>'
+      } else if (c === 45 && next === 62) {
+        k++; // '->'
       } else if (c === 60 || c === 62) {
         if (found) return null;
         found = { k, op: c === 60 ? '<' : '>' };
@@ -2317,12 +2344,14 @@ export function structureStateMachine(body, bodyIndent, helpers = {}) {
       entry = threadJumps(blocks, initId);
       g = analyse(blocks, entry);
     }
-    let tree;
-    try {
-      tree = structure(blocks, entry, g, helpers.isVoid === true);
-    } catch (e) {
-      if (!(e instanceof Bail)) throw e;
-      tree = null;
+    let tree = null;
+    if (g.reducible) {
+      try {
+        tree = structure(blocks, entry, g, helpers.isVoid === true);
+      } catch (e) {
+        if (!(e instanceof Bail)) throw e;
+        tree = null;
+      }
     }
     tree = tree ? tidy(tree).list : gotoForm(blocks, entry, g, helpers.isVoid === true);
 

@@ -43,10 +43,21 @@ export const BASIC_TYPES = [
 const BY_NAME = new Map(BASIC_TYPES.map((t) => [t.name, t]));
 
 /** 型の名前 → 大きさ（バイト）。分からなければ 8（ポインタ相当）。 */
+const EXTRA_TYPE_SIZES = new Map([
+  ['int8_t', 1], ['uint8_t', 1], ['char', 1], ['signed char', 1], ['unsigned char', 1], ['_Bool', 1],
+  ['int16_t', 2], ['uint16_t', 2], ['short', 2], ['signed short', 2], ['unsigned short', 2],
+  ['int32_t', 4], ['uint32_t', 4], ['int', 4], ['signed int', 4], ['unsigned int', 4],
+  ['int64_t', 8], ['uint64_t', 8], ['long', 8], ['unsigned long', 8], ['long long', 8], ['unsigned long long', 8],
+  ['size_t', 8], ['ssize_t', 8], ['uintptr_t', 8], ['intptr_t', 8], ['ptrdiff_t', 8],
+]);
+
 export function sizeOfType(name) {
-  const t = BY_NAME.get(name);
+  if (typeof name !== 'string') return 8;
+  const trimmed = name.trim().replace(/^const\s+/, '').trim();
+  const t = BY_NAME.get(trimmed);
   if (t) return t.size;
-  if (/\*$/.test(name || '')) return 8;
+  if (EXTRA_TYPE_SIZES.has(trimmed)) return EXTRA_TYPE_SIZES.get(trimmed);
+  if (/\*$/.test(trimmed)) return 8;
   return 8;
 }
 
@@ -245,7 +256,7 @@ export function inferTypes(model) {
           e.notes.push({ row: insn.row, why: 'objc_msgSend の第 1 引数 → Objective-C のオブジェクト' });
         }
       }
-      if (name && /str(len|cmp|cpy|cat)|printf|puts|NSLog/.test(name)) {
+      if (name && /(?:^|_)(?:str(?:len|cmp|cpy|cat)|printf|puts|NSLog)(?:\b|$)/.test(name)) {
         const owner = alias.get('x0');
         if (owner) {
           const e = argEvi(owner);
@@ -281,7 +292,13 @@ export function inferTypes(model) {
         else if (w.float) retEvi.float++;
       }
     } else noteSize(retEvi, 8);
-    if (insn.isCall) retEvi.pointer++;
+    if (insn.isCall) {
+      const callName = insn.callTarget != null && model.calls
+        ? (model.calls.find((c) => c.row === insn.row) || {}).name : null;
+      if (callName && /(?:^|_)(?:malloc|calloc|realloc|strdup|strndup|fopen|mmap|objc_msgSend)(?:\b|$)/.test(callName)) {
+        retEvi.pointer++;
+      }
+    }
     retEvi.notes.push({ row: insn.row, why: '帰る直前に x0 を作っている行' });
     break;
   }
@@ -446,7 +463,7 @@ export class TypeStore {
     let m = members.find((x) => x.offset === offset);
     if (!m) { m = { offset, size: 8, type: 'int64', name: offset < 0 ? 'field_neg_' + Math.abs(offset).toString(16) : 'field_' + offset.toString(16) }; members.push(m); }
     Object.assign(m, patch || {});
-    if (patch && patch.type) m.size = sizeOfType(patch.type);
+    if (patch && patch.type && patch.size == null) m.size = sizeOfType(patch.type);
     members.sort((a, b) => a.offset - b.offset);
     this.recomputeSize(s);
     this.persist();

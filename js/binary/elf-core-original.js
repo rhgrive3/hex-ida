@@ -285,13 +285,17 @@ export function parseELF(input, options = {}) {
       signal: options.signal,
       symbols: !dynsymAuthoritative,
       relocations: !hasRelocations,
+      relrRelocations: true,
       sectionDynamicPresent: hasDynamic,
+      metadataLimits: options.metadataLimits,
+      relocationLimits: options.relocationLimits,
+      dynamicSymbolLimits: options.dynamicSymbolLimits,
     }),
   );
   if (!dynsymAuthoritative) reconcileDynamicSymbolFallbackEvidence(image);
   publishELFRelocationTargets(image);
   if (!metadataBudget.stopped) validateSectionRiscvVariantCcTag(image, rawSections);
-  let ehFrameHdr = rawSections.find((s) => s.name === '.eh_frame_hdr') || null;
+  let ehFrameHdr = rawSections.find((s) => s.name === '.eh_frame_hdr' && s.type !== 8) || null;
   if (!ehFrameHdr) {
     const ph = programHeaders.find((item) => item.type === PT_GNU_EH_FRAME && item.filesz > 0n);
     if (ph) ehFrameHdr = { name: 'PT_GNU_EH_FRAME', addr: ph.vaddr, offset: ph.offset, size: ph.filesz };
@@ -305,7 +309,7 @@ export function parseELF(input, options = {}) {
   }
   const validatedEhHdrEntries = image.metadata.ehFrameHeader?.validatedEntries ?? 0;
   if ((!ehFrameHdr || validatedEhHdrEntries === 0) && !metadataBudget.stopped) {
-    const ehFrameSec = rawSections.find((s) => s.name === '.eh_frame' && s.size > 0n) || null;
+    const ehFrameSec = rawSections.find((s) => s.name === '.eh_frame' && s.type !== 8 && s.size > 0n) || null;
     if (ehFrameSec) {
       runOptionalCacheBounded(
         'eh-frame-section:source-cache-budget',
@@ -789,7 +793,10 @@ function nameSections(r, sections, h, image, budget) {
     markELFMetadataPartial(image, 'section-names:shstrndx-not-strtab', `ELF e_shstrndx ${shstrndx} does not name an SHT_STRTAB section`);
     return;
   }
-  if (str.offset + str.size > BigInt(r.length)) return;
+  if (str.offset > BigInt(r.length) || str.size > BigInt(r.length) - str.offset) {
+    markELFMetadataPartial(image, 'section-names:shstrtab-eof', `ELF .shstrtab section ${shstrndx} extends beyond EOF`);
+    return;
+  }
   const strStart = Number(str.offset);
   const strBytes = Number(str.size);
   // `sh_name` is an offset, so a conforming ELF may point any number of section

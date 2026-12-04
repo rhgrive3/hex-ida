@@ -785,15 +785,24 @@ function gpWriteMaskArm64(w) {
     return 0;
   }
 
-  // ImmMem (unsigned offset / unscaled offset)
-  if (((w & 0x3B000000) >>> 0) === 0x39000000 || ((w & 0x3B200C00) >>> 0) === 0x38000000) {
-    if (((w >>> 26) & 1) !== 0) return 0; // FP/SIMD
+  // ImmMem (unsigned offset, unscaled offset, pre-index, post-index)
+  if (((w & 0x3B000000) >>> 0) === 0x39000000 || ((w & 0x3B200000) >>> 0) === 0x38000000) {
+    const isUnsigned = ((w & 0x3B000000) >>> 0) === 0x39000000;
+    const mode2 = (w >>> 10) & 3;
+    const isWriteback = !isUnsigned && (mode2 === 1 || mode2 === 3);
+    let mask = 0;
+    if (isWriteback) {
+      const rn = (w >>> 5) & 31;
+      if (rn < 31) mask |= (1 << rn);
+    }
+    if (((w >>> 26) & 1) !== 0) return mask;
     const opc = (w >>> 22) & 3;
-    if (opc === 0) return 0; // store
+    if (opc === 0) return mask;
     const size = (w >>> 30) & 3;
-    if ((opc === 2 && size === 3) || (opc === 3 && size >= 2)) return 0;
+    if ((opc === 2 && size === 3) || (opc === 3 && size >= 2)) return mask;
     const rt = w & 31;
-    return rt < 31 ? (1 << rt) : 0;
+    if (rt < 31) mask |= (1 << rt);
+    return mask;
   }
 
   // Reg-offset load
@@ -805,14 +814,22 @@ function gpWriteMaskArm64(w) {
     return rt < 31 ? (1 << rt) : 0;
   }
 
-  // LDP / STP
+  // LDP / STP (including pre/post-index Rn writeback)
   if (((w & 0x3A000000) >>> 0) === 0x28000000) {
     const opc = (w >>> 30) & 3;
     const mode = (w >>> 23) & 3;
-    if (((w >>> 22) & 1) === 0 || ((w >>> 26) & 1) !== 0 || opc === 3 || (opc === 1 && mode === 0)) return 0;
+    if (opc === 3 || (opc === 1 && mode === 0)) return 0;
+    let mask = 0;
+    if (mode === 1 || mode === 3) {
+      const rn = (w >>> 5) & 31;
+      if (rn < 31) mask |= (1 << rn);
+    }
+    if (((w >>> 22) & 1) === 0 || ((w >>> 26) & 1) !== 0) return mask;
     const rt = w & 31;
     const rt2 = (w >>> 10) & 31;
-    return (rt < 31 ? (1 << rt) : 0) | (rt2 < 31 ? (1 << rt2) : 0);
+    if (rt < 31) mask |= (1 << rt);
+    if (rt2 < 31) mask |= (1 << rt2);
+    return mask;
   }
 
   // MOVZ / MOVN / MOVK, ADR / ADRP, ADD/SUB imm, ADD/SUB/Logic reg, Logic/Bitfield imm, MADD/DIV/CSEL

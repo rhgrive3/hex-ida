@@ -190,13 +190,28 @@ export class AnalysisCache {
       if (this.memory.get(key) === observed) this.memory.delete(key);
       return;
     }
-    const fingerprint = (record) => JSON.stringify([
-      record?.schemaVersion ?? null,
-      record?.analysisIdentity ?? null,
-      record?.binaryHash ?? null,
-      record?.canonicalArtifactId ?? null,
-      record?.updatedAt ?? null,
-    ]);
+    const fingerprint = (record) => {
+      const fields = [
+        record?.schemaVersion ?? null,
+        record?.analysisIdentity ?? null,
+        record?.binaryHash ?? null,
+        record?.canonicalArtifactId ?? null,
+        record?.updatedAt ?? null,
+      ];
+      const seen = new WeakSet();
+      try {
+        return JSON.stringify(fields, (_k, v) => {
+          if (typeof v === 'bigint') return `bigint:${v.toString()}`;
+          if (typeof v === 'object' && v !== null) {
+            if (seen.has(v)) return '[Circular]';
+            seen.add(v);
+          }
+          return v;
+        });
+      } catch {
+        return fields.map((v) => `${typeof v}:${String(v)}`).join('|');
+      }
+    };
     const expected = fingerprint(observed);
     try {
       const db = await this.#db();

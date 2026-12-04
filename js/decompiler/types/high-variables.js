@@ -8,9 +8,14 @@ function typeName(t) { return t?.name || t?.type || t?.kind || 'unknown'; }
 function compatibleType(a, b) {
   const x = typeName(a), y = typeName(b);
   if (x === 'unknown' || y === 'unknown') return true;
+  if (a?.bits != null && b?.bits != null && a.bits !== b.bits) return false;
+  if (a?.pointee && b?.pointee && a.pointee !== b.pointee) return false;
+  if (a?.className && b?.className && a.className !== b.className) return false;
+  if (a?.nominal && b?.nominal && a.nominal !== b.nominal) return false;
+  if (a?.structName && b?.structName && a.structName !== b.structName) return false;
   if (x === y) return true;
   const ax = a?.bits, by = b?.bits;
-  return ax && by && ax === by && a?.kind === 'integer' && b?.kind === 'integer';
+  return Boolean(ax && by && ax === by && a?.kind === 'integer' && b?.kind === 'integer');
 }
 function canonicalArgumentIndex(v, opts = {}) {
   const adapter = opts.abiAdapter;
@@ -125,8 +130,9 @@ function argIndex(v, opts = {}) {
 }
 function isArg(v) { return argIndex(v) != null; }
 function addressTaken(v, stackAddressBaseIds) {
+  if (v?.id == null) return false;
   return (v?.uses || []).some((u) => u?.op === 'store' && u?.addr?.base?.id === v.id)
-    || stackAddressBaseIds.has(v?.id);
+    || stackAddressBaseIds.has(v.id);
 }
 function phiSensitive(v) { return v?.def?.op === 'phi' || (v?.uses || []).some((u) => u?.op === 'phi'); }
 
@@ -184,8 +190,15 @@ function candidateName(group, index, opts = {}) {
 
   if (group.fieldName) return { name: group.fieldName, confidence: group.fieldConfidence || 0.9, reason: 'field metadata' };
   if (group.stackOffset != null) {
-    const off = BigInt(group.stackOffset);
-    return { name: `local_${(off < 0n ? -off : off).toString(16).toUpperCase()}`, confidence: 0.82, reason: 'stable stack slot' };
+    let off = null;
+    if (typeof group.stackOffset === 'bigint') off = group.stackOffset;
+    else if (typeof group.stackOffset === 'number' && Number.isSafeInteger(group.stackOffset)) off = BigInt(group.stackOffset);
+    else if (typeof group.stackOffset === 'string' && /^-?(?:0x[0-9a-fA-F]+|\d+)$/.test(group.stackOffset.trim())) {
+      try { off = BigInt(group.stackOffset.trim()); } catch { off = null; }
+    }
+    if (off != null) {
+      return { name: `local_${(off < 0n ? -off : off).toString(16).toUpperCase()}`, confidence: 0.82, reason: 'stable stack slot' };
+    }
   }
   const reg = String(v?.reg || '');
   return { name: /^x\d+$/.test(reg) ? `local_${reg}` : `local_${index + 1}`, confidence: 0.45, reason: 'conservative local' };
@@ -199,7 +212,7 @@ export function recoverHighVariables(ir, recoveredTypes, opts = {}) {
   const stackAddressBaseIds = new Set();
   for (const inst of ir?.instructions || []) {
     const address = inst?.addr;
-    if (address?.stack) stackAddressBaseIds.add(address?.base?.id);
+    if (address?.stack && address?.base?.id != null) stackAddressBaseIds.add(address.base.id);
   }
   const types = recoveredTypes?.values || new Map();
   const isAArch64 = legacyAArch64Path(ir, opts);

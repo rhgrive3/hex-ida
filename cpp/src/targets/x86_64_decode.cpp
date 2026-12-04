@@ -467,8 +467,24 @@ HexStatus hex_x86_64_decode_one(
     }
     out->opcode2 = op2;
 
-    // 0F 80..8F: Jcc rel32
+    // 0F 80..8F: Jcc rel32 (or rel16 with 66h operand-size override)
     if ((op2 & 0xf0u) == 0x80u) {
+      if (has_66) {
+        int64_t rel16 = 0;
+        if (!r.read_i16(rel16)) {
+          fail_decode(r, *out);
+          return HEX_OK;
+        }
+        out->kind = HEX_X86_KIND_JCC;
+        out->op_size = 16u;
+        out->imm = rel16;
+        out->imm_size = 2u;
+        out->flags |= HEX_X86_FLAG_HAS_IMM | HEX_X86_FLAG_HAS_TARGET;
+        out->target = add_signed_u64(pc + static_cast<uint64_t>(r.pos), rel16) & 0xffffULL;
+        copy_mn(out->mn, kJccMn[op2 & 0x0fu]);
+        finish_valid(r, *out, true, has_67, has_lock);
+        return HEX_OK;
+      }
       int64_t rel32 = 0;
       if (!r.read_i32(rel32)) {
         fail_decode(r, *out);
@@ -1033,8 +1049,24 @@ HexStatus hex_x86_64_decode_one(
     return HEX_OK;
   }
 
-  // 0xE8: CALL rel32
+  // 0xE8: CALL rel32 (or rel16 with 66h operand-size override)
   if (b == 0xe8u) {
+    if (has_66) {
+      int64_t rel16 = 0;
+      if (!r.read_i16(rel16)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_CALL;
+      out->op_size = 16u;
+      out->imm = rel16;
+      out->imm_size = 2u;
+      out->flags |= HEX_X86_FLAG_HAS_IMM | HEX_X86_FLAG_HAS_TARGET;
+      out->target = add_signed_u64(pc + static_cast<uint64_t>(r.pos), rel16) & 0xffffULL;
+      copy_mn(out->mn, "call");
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
     int64_t rel32 = 0;
     if (!r.read_i32(rel32)) {
       fail_decode(r, *out);
@@ -1051,8 +1083,24 @@ HexStatus hex_x86_64_decode_one(
     return HEX_OK;
   }
 
-  // 0xE9: JMP rel32
+  // 0xE9: JMP rel32 (or rel16 with 66h operand-size override)
   if (b == 0xe9u) {
+    if (has_66) {
+      int64_t rel16 = 0;
+      if (!r.read_i16(rel16)) {
+        fail_decode(r, *out);
+        return HEX_OK;
+      }
+      out->kind = HEX_X86_KIND_JMP;
+      out->op_size = 16u;
+      out->imm = rel16;
+      out->imm_size = 2u;
+      out->flags |= HEX_X86_FLAG_HAS_IMM | HEX_X86_FLAG_HAS_TARGET;
+      out->target = add_signed_u64(pc + static_cast<uint64_t>(r.pos), rel16) & 0xffffULL;
+      copy_mn(out->mn, "jmp");
+      finish_valid(r, *out, true, has_67, has_lock);
+      return HEX_OK;
+    }
     int64_t rel32 = 0;
     if (!r.read_i32(rel32)) {
       fail_decode(r, *out);

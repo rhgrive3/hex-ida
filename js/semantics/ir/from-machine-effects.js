@@ -387,7 +387,7 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
 
   function rawConstant(effect, value, widthBits, role, ordinal = 0, asAddressSpace = null) {
     const width = positiveInteger(widthBits);
-    if (width == null) return null;
+    if (width == null || width > 4096) return null;
     const integer = primitiveInteger(value);
     if (integer == null) return null;
     if (integer < 0n || integer >= (1n << BigInt(width))) return null;
@@ -1061,8 +1061,13 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
     );
     if (control.kind === 'branch' && !isIndirectBranch) {
       const rawTargets = control.targets?.length ? control.targets : control.target == null ? [] : [control.target];
-      if (!rawTargets.length) {
-        emitUnknownEffects(effect, 'branch-target-missing', ['control'], { control });
+      if (rawTargets.length !== 1) {
+        emitUnknownEffects(
+          effect,
+          rawTargets.length === 0 ? 'branch-target-missing' : 'branch-multiple-targets-not-representable',
+          ['control'],
+          { control },
+        );
         return;
       }
       const targets = rawTargets.map((target, index) => ensureControlTargetBlock(target, `branch-${index}`));
@@ -1082,7 +1087,7 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
       const conditionId = resolveControlCondition(effect, control.condition);
       const rawTargets = control.targets?.length ? [...control.targets] : control.target == null ? [] : [control.target];
       if (control.fallthrough != null) rawTargets.push(control.fallthrough);
-      else rawTargets.push({ kind: 'fallthrough-continuation', instructionId: bundle.instructionId });
+      else if (rawTargets.length < 2) rawTargets.push({ kind: 'fallthrough-continuation', instructionId: bundle.instructionId });
       if (!conditionId || rawTargets.length !== 2) {
         emitUnknownEffects(effect, 'conditional-branch-not-fully-representable', ['control'], { control });
         return;

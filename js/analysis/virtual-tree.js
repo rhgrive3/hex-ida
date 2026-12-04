@@ -539,7 +539,7 @@ function collectFunctionAddrs(functions, symbols) {
           const list = functions.functionList(null, 500000);
           if (Array.isArray(list)) ingestArrayLike(list);
         } catch {
-          return out;
+          // Ignore failing functionList() provider and return collected addresses so far.
         }
       }
     }
@@ -1289,32 +1289,40 @@ export function buildVirtualFolderTree(opts = {}) {
   const assignCocitationClusters = () => {
     const ccList = Array.isArray(/** @type {any} */ (o).cocitationClusters?.clusters) ? /** @type {any} */ (o).cocitationClusters.clusters : null;
     if (!ccList || ccList.length === 0) return;
+    const assignNormalized = (rawVa, folderId) => {
+      const va = toBigIntOrNull(rawVa);
+      if (va == null || !addrSet.has(va)) return;
+      if (assignFunction(va, folderId)) tier3Count++;
+    };
     for (let ci = 0; ci < ccList.length; ci++) {
       const cl = ccList[ci];
       if (!cl || cl.hubVa == null) continue;
-      const rawAnchor = Array.isArray(cl.anchors) && cl.anchors[0] ? String(cl.anchors[0]) : `hub_0x${BigInt(cl.hubVa).toString(16)}`;
+      const hubVa = toBigIntOrNull(cl.hubVa);
+      if (hubVa == null) continue;
+      const fallbackLabel = `hub_0x${hubVa.toString(16)}`;
+      const rawAnchor = Array.isArray(cl.anchors) && cl.anchors[0] ? String(cl.anchors[0]) : fallbackLabel;
       const cleaned = rawAnchor
         .replace(/^Function::(?:[^:]+::)*LF::/, '')
         .replace(/::\$_\d+.*$/, '')
         .replace(/::lambda.*$/, '');
       const segs = cleaned.split('::').filter(Boolean);
-      const label = segs.length >= 2 ? `${segs[0]}::${segs[1]}` : (segs[0] || `hub_0x${BigInt(cl.hubVa).toString(16)}`);
+      const label = segs.length >= 2 ? `${segs[0]}::${segs[1]}` : (segs[0] || fallbackLabel);
       const folderId = ensureFolderPath(['Subsystems', label], 'namespace', 'callgraph', 'medium');
       if (!folderId) continue;
-      assignFunction(cl.hubVa, folderId);
+      assignNormalized(hubVa, folderId);
       if (Array.isArray(cl.subClusters)) {
         for (let si = 0; si < cl.subClusters.length; si++) {
           const sc = cl.subClusters[si];
           if (!sc || !Array.isArray(sc.memberVas)) continue;
           for (let mi = 0; mi < sc.memberVas.length; mi++) {
-            assignFunction(sc.memberVas[mi], folderId);
+            assignNormalized(sc.memberVas[mi], folderId);
           }
         }
       }
       if (Array.isArray(cl.members)) {
         for (let mi = 0; mi < cl.members.length; mi++) {
           const mVa = cl.members[mi]?.va ?? cl.members[mi];
-          if (mVa != null) assignFunction(mVa, folderId);
+          if (mVa != null) assignNormalized(mVa, folderId);
         }
       }
     }

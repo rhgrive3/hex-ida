@@ -484,7 +484,7 @@ export class Backend {
     const promise = new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, uiEpoch, transportEpoch, workerName, onProgress });
       try {
-        this._worker(workerName).postMessage({ t, id, requestId: id, epoch: transportEpoch, ...payload }, transfer || []);
+        this._worker(workerName).postMessage({ ...payload, t, id, requestId: id, epoch: transportEpoch }, transfer || []);
       } catch (error) {
         this.pending.delete(id);
         reject(error);
@@ -519,7 +519,9 @@ export class Backend {
     this.resetCache();
     this._releaseDisassembly(new StaleRequestError());
     for (const worker of [this._legacyWorker, this._platformWorker]) {
-      if (worker) worker.postMessage({ t: 'cancel', epoch: this.transportEpoch });
+      if (worker) {
+        try { worker.postMessage({ t: 'cancel', epoch: this.transportEpoch }); } catch { /* best effort */ }
+      }
     }
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
@@ -547,7 +549,9 @@ export class Backend {
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
     for (const worker of [this._legacyWorker, this._platformWorker]) {
-      if (worker) worker.postMessage({ t: 'cancel', epoch: previousTransportEpoch });
+      if (worker) {
+        try { worker.postMessage({ t: 'cancel', epoch: previousTransportEpoch }); } catch { /* best effort */ }
+      }
     }
     this._scanPool?.cancelEpoch(previousScanEpoch);
     const assertCurrent = () => {
@@ -747,6 +751,11 @@ export class Backend {
     this._binaryIdFlight=null;
     this._binaryIdPromise=null;
     return result;
+    } catch (openError) {
+      if (this.transportEpoch === openTransportEpoch && !this.disposed) {
+        this.transportEpoch = previousTransportEpoch;
+      }
+      throw openError;
     } finally {
       cancelSpeculativeLegacy();
     }
@@ -767,7 +776,13 @@ export class Backend {
     // re-probe tax; only failure results are retried (#5957).
     if (this._archProbeResult) return Promise.resolve(this._archProbeResult);
     this._archProbe = new Promise((resolve) => {
-      const worker = new Worker(new URL('./platform/capstone-probe-worker.js', import.meta.url));
+      let worker;
+      try {
+        worker = new Worker(new URL('./platform/capstone-probe-worker.js', import.meta.url));
+      } catch (error) {
+        resolve({ ok: false, error: error?.message || String(error), support: { arm64: false, x86_64: false } });
+        return;
+      }
       this._archProbeWorker = worker;
       let finished = false;
       const finish = (value) => {
@@ -1849,41 +1864,82 @@ export class Backend {
         const blockSize = 262144;
         const blockBase = (at / BigInt(blockSize)) * BigInt(blockSize);
         const blockKey = blockBase.toString();
-        let blockReq = cache.inflight.get(blockKey);
-        if (!blockReq) {
-          blockReq = this.call('readAt', { addr: blockBase, len: blockSize, text: false, priority });
-          cache.inflight.set(blockKey, blockReq);
-          blockReq.finally(() => {
-            if (cache.inflight.get(blockKey) === blockReq) cache.inflight.delete(blockKey);
-          });
-        }
-        const offset = Number(at - blockBase);
-        const mapped = blockReq.then((res) => {
-          if (!res || !res.found || !res.bytes || offset >= res.bytes.length) {
-            if (offset === 0) return res || { found: false };
-            return this.call('readAt', { addr: at, len, text: false, priority });
-          }
-          const sliceEnd = Math.min(offset + len, res.bytes.length);
-          const out = {
-            found: true,
-            region: res.region,
-            fileOffset: res.fileOffset != null ? res.fileOffset + offset : undefined,
-            bytes: res.bytes.subarray(offset, sliceEnd),
+        let inflight = cache.inflight.get(blockKey);
+        if (!inflight) {
+          const blockReq = this.call('readAt', { addr: blockBase, len: blockSize, text: false, priority });
+          inflight = { req: blockReq, consumers: 0, settled: false };
+          cache.inflight.set(blockKey, inflight);
+          const clearInflight = () => {
+            inflight.settled = true;
+            if (cache.inflight.get(blockKey) === inflight) cache.inflight.delete(blockKey);
           };
-          for (let off = 0; off < res.bytes.length; off += len) {
-            const k = (blockBase + BigInt(off)).toString();
-            const end = Math.min(off + len, res.bytes.length);
-            cache.entries.set(k, {
+          blockReq.then(clearInflight, clearInflight);
+        }
+        inflight.consumers += 1;
+        const offset = Number(at - blockBase);
+        let consumerDone = false;
+        let rejectConsumer = null;
+        let fallbackReq = null;
+        const releaseConsumer = (shouldCancelShared) => {
+          if (consumerDone) return;
+          consumerDone = true;
+          inflight.consumers = Math.max(0, inflight.consumers - 1);
+          if (shouldCancelShared && inflight.consumers === 0 && !inflight.settled) {
+            try { inflight.req.cancel?.(); } catch { /* best effort */ }
+          }
+        };
+        const mapped = new Promise((resolve, reject) => {
+          rejectConsumer = reject;
+          inflight.req.then((res) => {
+            if (consumerDone) return;
+            if (!res || !res.found || !res.bytes || offset >= res.bytes.length) {
+              if (offset === 0) {
+                releaseConsumer(false);
+                resolve(res || { found: false });
+                return;
+              }
+              fallbackReq = this.call('readAt', { addr: at, len, text: false, priority });
+              fallbackReq.then(
+                (fbRes) => { releaseConsumer(false); resolve(fbRes); },
+                (fbErr) => { releaseConsumer(false); reject(fbErr); },
+              );
+              return;
+            }
+            const sliceEnd = Math.min(offset + len, res.bytes.length);
+            const out = {
               found: true,
               region: res.region,
-              fileOffset: res.fileOffset != null ? res.fileOffset + off : undefined,
-              bytes: res.bytes.subarray(off, end),
-            });
-          }
-          while (cache.entries.size > 64) cache.entries.delete(cache.entries.keys().next().value);
-          return out;
+              fileOffset: res.fileOffset != null ? res.fileOffset + offset : undefined,
+              bytes: res.bytes.subarray(offset, sliceEnd),
+            };
+            for (let off = 0; off < res.bytes.length; off += len) {
+              const k = (blockBase + BigInt(off)).toString();
+              const end = Math.min(off + len, res.bytes.length);
+              cache.entries.set(k, {
+                found: true,
+                region: res.region,
+                fileOffset: res.fileOffset != null ? res.fileOffset + off : undefined,
+                bytes: res.bytes.subarray(off, end),
+              });
+            }
+            while (cache.entries.size > 64) cache.entries.delete(cache.entries.keys().next().value);
+            releaseConsumer(false);
+            resolve(out);
+          }, (err) => {
+            if (consumerDone) return;
+            releaseConsumer(false);
+            reject(err);
+          });
         });
-        return carryCancellation(mapped, blockReq);
+        mapped.cancel = () => {
+          if (consumerDone) return;
+          if (fallbackReq) {
+            try { fallbackReq.cancel?.(); } catch { /* best effort */ }
+          }
+          releaseConsumer(true);
+          rejectConsumer?.(cancelledRequestError('readAt cancelled'));
+        };
+        return mapped;
       }
     }
     return this.call('readAt', { addr, len, text, priority });
@@ -1996,7 +2052,7 @@ export class Backend {
       pending.reject(cancelledRequestError('disassembly cancelled'));
     };
     const signal = decodeContext.signal;
-    if (signal) {
+    if (signal && this._disasmPending.has(id)) {
       const onAbort = () => promise.cancel();
       cleanupSignal = () => {
         try { signal.removeEventListener?.('abort', onAbort); } catch {}

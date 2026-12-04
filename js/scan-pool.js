@@ -146,12 +146,15 @@ export class ScanWorkerPool {
     for (const entry of [...this._workers]) {
       if (entry.terminated) continue;
       if (entry.currentJob && entry.currentJob.epoch === epoch && entry.currentJob.requestId === requestId) {
-        try {
-          entry.worker.postMessage({ t: 'cancel', epoch, requestId });
-        } catch {}
         const job = entry.currentJob;
         job.cancelled = true;
+        try {
+          entry.worker.postMessage({ t: 'cancel', epoch, requestId });
+        } catch {
+          this._terminateWorker(entry);
+        }
         this._settleJobReject(job, makeAbortError());
+        if (entry.terminated) this._pump();
       }
     }
   }
@@ -161,7 +164,13 @@ export class ScanWorkerPool {
     if (!Number.isSafeInteger(targetEpoch)) throw new TypeError('scan-pool: epoch must be a safe integer');
     if (targetEpoch + 1 > this._minEpoch) {
       this._minEpoch = targetEpoch + 1;
-      this._cancelledRequests.clear();
+      for (const key of [...this._cancelledRequests]) {
+        const sep = key.indexOf(':');
+        const keyEpoch = sep >= 0 ? Number(key.slice(0, sep)) : NaN;
+        if (!Number.isFinite(keyEpoch) || keyEpoch < this._minEpoch) {
+          this._cancelledRequests.delete(key);
+        }
+      }
     }
 
     for (let i = this._queue.length - 1; i >= 0; i--) {
@@ -174,14 +183,17 @@ export class ScanWorkerPool {
 
     for (const entry of [...this._workers]) {
       if (entry.terminated) continue;
+      const activeJob = entry.currentJob;
       try {
         entry.worker.postMessage({ t: 'cancel', epoch: targetEpoch });
-      } catch {}
-      if (entry.currentJob && entry.currentJob.epoch <= targetEpoch) {
-        const job = entry.currentJob;
-        job.cancelled = true;
-        this._settleJobReject(job, makeStaleError());
+      } catch {
+        this._terminateWorker(entry);
       }
+      if (activeJob && activeJob.epoch <= targetEpoch) {
+        activeJob.cancelled = true;
+        this._settleJobReject(activeJob, makeStaleError());
+      }
+      if (entry.terminated) this._pump();
     }
   }
 
@@ -236,9 +248,12 @@ export class ScanWorkerPool {
     if (entry && !entry.terminated && entry.currentJob === job) {
       try {
         entry.worker.postMessage({ t: 'cancel', id: job.id, epoch: job.epoch, requestId: job.requestId });
-      } catch {}
+      } catch {
+        this._terminateWorker(entry);
+      }
     }
     this._settleJobReject(job, error);
+    if (entry && entry.terminated) this._pump();
   }
 
   _settleJobResolve(job, value) {

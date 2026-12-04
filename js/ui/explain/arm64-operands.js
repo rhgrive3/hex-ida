@@ -97,7 +97,7 @@ function parseMem(text) {
   if (!base) return null;
   // An A64 address base is a 64-bit general-purpose register or SP: SIMD/FP
   // registers can be transferred data but never form an address (#5342).
-  if (!((base.cls === "gp" && base.bits === 64) || base.cls === "sp")) return null;
+  if (!((base.cls === "gp" || base.cls === "sp") && base.bits === 64)) return null;
   const mem = { k: "mem", text, base, index: null, disp: null, addressDisp: null, writebackDisp: null, shift: null, mode: bang ? "pre" : "offset" };
   for (let i = 1; i < parts.length; i++) {
     const p = parts[i];
@@ -156,7 +156,9 @@ export function parseOperands(str) {
       const rawAmt = sh[2] != null ? bigOf(sh[2]) : null;
       if (sh[2] == null || (rawAmt != null && rawAmt >= 0n && rawAmt <= BigInt(Number.MAX_SAFE_INTEGER))) {
         out[out.length - 1].shift = { op: sh[1].toLowerCase(), amount: rawAmt != null ? Number(rawAmt) : null };
+        continue;
       }
+      out.push({ k: "other", text: raw });
       continue;
     }
     const imm = parseImm(raw);

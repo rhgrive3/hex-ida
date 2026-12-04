@@ -34,6 +34,32 @@ function parseMinorVersion(verStr) {
   return m ? parseInt(m[1], 10) : 0;
 }
 
+function normalizeArch(arch) {
+  const s = String(arch || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'aarch64' || s === 'arm64e' || s === 'arm64') return 'arm64';
+  if (s === 'x86_64' || s === 'amd64' || s === 'x64') return 'x64';
+  if (s === 'i386' || s === 'i686' || s === 'x86') return 'x86';
+  return s;
+}
+
+function dylibMatchesPattern(dylibLower, patLower) {
+  if (!patLower) return false;
+  if (dylibLower === patLower) return true;
+  const segs = dylibLower.split(/[\\/]/);
+  const base = segs[segs.length - 1] || dylibLower;
+  if (base === patLower) return true;
+  if (dylibLower.includes(`/${patLower}.framework`) || dylibLower.includes(`\\${patLower}.framework`)) {
+    return true;
+  }
+  if (base.startsWith(patLower)) {
+    const next = base[patLower.length];
+    if (next === '.' || next === '-' || next === '_') return true;
+  }
+  if (patLower.includes('/') && dylibLower.includes(patLower)) return true;
+  return false;
+}
+
 /**
  * Scores a single TIL-Hub pack entry against a BinarySdkFingerprint (0..1000).
  */
@@ -44,18 +70,37 @@ export function scorePackAgainstFingerprint(pack, fp) {
 
   // 1. Platform score [0..250]
   let sPlatform = 0;
-  const platforms = Array.isArray(rules.platforms) ? rules.platforms : [];
+  const platforms = Array.isArray(rules.platforms)
+    ? rules.platforms
+    : (Array.isArray(pack.platforms) ? pack.platforms : []);
   if (platforms.length === 0 || platforms.includes('any')) {
     sPlatform = isOssOrEngine ? 200 : 120;
   } else if (platforms.includes(fp.platform)) {
     sPlatform = 250;
   } else if (
     (fp.platform === 'ios-simulator' && platforms.includes('ios')) ||
+    (fp.platform === 'tvos-simulator' && platforms.includes('tvos')) ||
+    (fp.platform === 'watchos-simulator' && platforms.includes('watchos')) ||
+    (fp.platform === 'visionos-simulator' && platforms.includes('visionos')) ||
     (fp.platform === 'mac-catalyst' && platforms.includes('macos'))
   ) {
     sPlatform = 220;
-  } else if (!isOssOrEngine) {
-    // Hard platform mismatch for OS/runtime packs
+  } else {
+    // Hard platform mismatch when pack explicitly constrains platforms
+    return {
+      score: 0,
+      breakdown: { platform: 0, version: 0, dylib: 0, hint: 0 },
+      qualified: false,
+    };
+  }
+
+  // Optional arch check when pack explicitly constrains archs
+  const packArchs = [
+    ...(Array.isArray(rules.archs) ? rules.archs : []),
+    ...(Array.isArray(pack.archs) ? pack.archs : []),
+  ].map(normalizeArch).filter(Boolean);
+  const fpArch = normalizeArch(fp.arch);
+  if (packArchs.length > 0 && !packArchs.includes('any') && fpArch && !packArchs.includes(fpArch)) {
     return {
       score: 0,
       breakdown: { platform: 0, version: 0, dylib: 0, hint: 0 },
@@ -108,8 +153,8 @@ export function scorePackAgainstFingerprint(pack, fp) {
     const lowerDylibs = fp.dylibs.map((d) => d.toLowerCase());
     let hits = 0;
     for (const pat of requiredDylibs) {
-      const lp = String(pat).toLowerCase();
-      if (lowerDylibs.some((d) => d.includes(lp))) hits++;
+      const lp = String(pat).toLowerCase().trim();
+      if (lowerDylibs.some((d) => dylibMatchesPattern(d, lp))) hits++;
     }
     sDylib = Math.round((hits / requiredDylibs.length) * 300);
   } else if (requiredDylibs.length === 0) {
@@ -141,18 +186,33 @@ export function scorePackAgainstFingerprint(pack, fp) {
   };
 }
 
+function sdkVersionBucket(packSdkVersion, fpSdkVersion) {
+  if (!packSdkVersion) return 2;
+  return compareVersionStr(packSdkVersion, fpSdkVersion) <= 0 ? 0 : 1;
+}
+
 function compareCandidates(a, b, fpSdkVersion) {
   if (a.score !== b.score) return b.score - a.score;
   const srcA = SOURCE_PRIORITY[a.pack.source || 'official'] || 0;
   const srcB = SOURCE_PRIORITY[b.pack.source || 'official'] || 0;
   if (srcA !== srcB) return srcB - srcA;
-  // Prefer highest sdkVersion <= binary sdkVersion
-  if (fpSdkVersion && a.pack.sdkVersion && b.pack.sdkVersion) {
-    const aLe = compareVersionStr(a.pack.sdkVersion, fpSdkVersion) <= 0;
-    const bLe = compareVersionStr(b.pack.sdkVersion, fpSdkVersion) <= 0;
-    if (aLe !== bLe) return aLe ? -1 : 1;
-    const vCmp = compareVersionStr(b.pack.sdkVersion, a.pack.sdkVersion);
-    if (vCmp !== 0) return vCmp;
+  // Strictly transitive SDK version ordering:
+  // Bucket 0: sdkVersion <= fpSdkVersion (prefer highest / closest below)
+  // Bucket 1: sdkVersion >  fpSdkVersion (prefer lowest  / closest future)
+  // Bucket 2: no sdkVersion
+  if (fpSdkVersion) {
+    const verA = a.pack.sdkVersion || a.pack.matchRules?.sdkVersion || '';
+    const verB = b.pack.sdkVersion || b.pack.matchRules?.sdkVersion || '';
+    const bA = sdkVersionBucket(verA, fpSdkVersion);
+    const bB = sdkVersionBucket(verB, fpSdkVersion);
+    if (bA !== bB) return bA - bB;
+    if (bA === 0) {
+      const vCmp = compareVersionStr(verB, verA); // descending
+      if (vCmp !== 0) return vCmp;
+    } else if (bA === 1) {
+      const vCmp = compareVersionStr(verA, verB); // ascending (closer future SDK first)
+      if (vCmp !== 0) return vCmp;
+    }
   }
   const semCmp = compareVersionStr(b.pack.version || '0', a.pack.version || '0');
   if (semCmp !== 0) return semCmp;
@@ -180,51 +240,90 @@ export function matchSdkPacks(fingerprint, catalogPacks = [], { maxPacks = 8 } =
     .filter((s) => s.qualified)
     .sort((a, b) => compareCandidates(a, b, fingerprint.sdkVersion));
 
-  // Conflict resolution & requires DAG expansion
+  // Conflict resolution & atomic requires DAG expansion
+  const scoredById = new Map(scored.map((s) => [s.pack.id, s]));
   const selected = [];
   const selectedIds = new Set();
-  const excludedIds = new Set();
 
-  function addWithDependencies(entry, visiting = new Set()) {
-    const id = entry.pack.id;
-    if (selectedIds.has(id) || excludedIds.has(id) || visiting.has(id)) return;
-    if (selected.length >= maxPacks) return;
+  function packsConflict(packA, packB) {
+    const ca = Array.isArray(packA.conflicts) ? packA.conflicts : [];
+    const cb = Array.isArray(packB.conflicts) ? packB.conflicts : [];
+    return ca.includes(packB.id) || cb.includes(packA.id);
+  }
 
-    // Check conflicts with already selected packs
-    const packConflicts = new Set(entry.pack.conflicts || []);
-    for (const chosen of selected) {
-      if (packConflicts.has(chosen.pack.id) || (chosen.pack.conflicts || []).includes(id)) {
-        excludedIds.add(id);
-        return;
+  function resolveAtomicClosure(rootEntry) {
+    const toAdd = [];
+    const toAddIds = new Set();
+    const visiting = new Set();
+
+    function visit(entry) {
+      const id = entry.pack.id;
+      if (selectedIds.has(id) || toAddIds.has(id)) return true;
+      if (visiting.has(id)) return false; // cycle
+
+      // Check bidirectional conflict against already-selected packs
+      for (const chosen of selected) {
+        if (packsConflict(entry.pack, chosen.pack)) return false;
       }
-    }
 
-    visiting.add(id);
-    // Expand requires DAG first (dependencies must be present)
-    for (const reqId of (entry.pack.requires || [])) {
-      if (!selectedIds.has(reqId) && packById.has(reqId)) {
+      visiting.add(id);
+      for (const reqId of (entry.pack.requires || [])) {
+        if (typeof reqId !== 'string' || !reqId) {
+          visiting.delete(id);
+          return false;
+        }
+        if (selectedIds.has(reqId) || toAddIds.has(reqId)) continue;
         const reqPack = packById.get(reqId);
-        const reqScore = scored.find((s) => s.pack.id === reqId) || {
-          pack: reqPack,
-          score: entry.score,
-          breakdown: { platform: 0, version: 0, dylib: 0, hint: 0 },
-          qualified: true,
-          addedViaRequires: true,
-        };
-        addWithDependencies(reqScore, visiting);
+        if (!reqPack) {
+          visiting.delete(id);
+          return false;
+        }
+        const existingScored = scoredById.get(reqId);
+        const reqEntry = existingScored
+          ? { ...existingScored, addedViaRequires: !existingScored.qualified }
+          : {
+            pack: reqPack,
+            score: entry.score,
+            breakdown: { platform: 0, version: 0, dylib: 0, hint: 0 },
+            qualified: true,
+            addedViaRequires: true,
+          };
+        if (!visit(reqEntry)) {
+          visiting.delete(id);
+          return false;
+        }
+      }
+      visiting.delete(id);
+
+      if (!selectedIds.has(id) && !toAddIds.has(id)) {
+        toAddIds.add(id);
+        toAdd.push(entry);
+      }
+      return true;
+    }
+
+    if (!visit(rootEntry)) return null;
+    // Check internal conflicts among all packs in the closure
+    for (let i = 0; i < toAdd.length; i++) {
+      for (let j = i + 1; j < toAdd.length; j++) {
+        if (packsConflict(toAdd[i].pack, toAdd[j].pack)) return null;
       }
     }
-    visiting.delete(id);
-
-    if (selected.length < maxPacks && !selectedIds.has(id)) {
-      selectedIds.add(id);
-      selected.push(entry);
-    }
+    if (selected.length + toAdd.length > maxPacks) return null;
+    return toAdd;
   }
 
   for (const cand of qualified) {
-    addWithDependencies(cand);
     if (selected.length >= maxPacks) break;
+    if (selectedIds.has(cand.pack.id)) continue;
+    const closure = resolveAtomicClosure(cand);
+    if (!closure) continue;
+    for (const item of closure) {
+      if (!selectedIds.has(item.pack.id)) {
+        selectedIds.add(item.pack.id);
+        selected.push(item);
+      }
+    }
   }
 
   // Re-sort final selected list by score descending for hot slot assignment

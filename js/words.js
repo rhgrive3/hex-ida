@@ -105,7 +105,11 @@
 
   function isCallImm(w) { return masked(w, 0xfc000000) === 0x94000000; }
   function isBranchImm(w) { return masked(w, 0xfc000000) === 0x14000000; }
-  function isRet(w) { return masked(w, 0xfffffc1f) === 0xd65f0000 || masked(w, 0xfffffbff) === 0xd65f0bff; }
+  function isRet(w) {
+    return masked(w, 0xfffffc1f) === 0xd65f0000
+      || masked(w, 0xfffffbe0) === 0xd65f0be0
+      || masked(w, 0xffc0001f) === 0x5500001f;
+  }
   function isBr(w) { return masked(w, 0xfffffc1f) === 0xd61f0000 || masked(w, 0xfffff81f) === 0xd61f081f || masked(w, 0xfffff800) === 0xd71f0800; }
 
   /** blr / blraa / blrab — 行き先が実行時に決まる呼び出し。 */
@@ -137,6 +141,7 @@
   /** ldr (literal) — 手近に置かれた定数を読む形。 */
   function literalTarget(w, pc) {
     if (masked(w, 0x3b000000) !== 0x18000000) return null;
+    if (masked(w, 0xff000000) === 0xdc000000) return null;
     return canonical64(pc + BigInt(signExtend32((w >>> 5) & 0x7ffff, 19) * 4));
   }
 
@@ -253,7 +258,77 @@
    * LSE の opCode>=9 で非メモリ扱い＝KIND.OTHER を返し後続分類へ渡す）と
    * ビット単位で完全に一致する。
    */
+  function isLdapr(w) { return masked(w, 0x3fe0fc00) === 0x38a0c000; }
+  function isLdapurStlur(w) {
+    if (masked(w, 0x3f200c00) !== 0x19000000) return false;
+    const size = (w >>> 30) & 3;
+    const opc = (w >>> 22) & 3;
+    return !(opc === 2 && size === 3) && !(opc === 3 && size >= 2);
+  }
+  function isLdraaLdrab(w) { return masked(w, 0xff200400) === 0xf8200400; }
+  function isNeonStructLdst(w) {
+    return masked(w, 0xbfbf0000) === 0x0c000000
+      || masked(w, 0xbfa00000) === 0x0c800000
+      || masked(w, 0xbf9f0000) === 0x0d000000
+      || masked(w, 0xbf800000) === 0x0d800000;
+  }
+  function decodeNeonStruct(w) {
+    if (!isNeonStructLdst(w)) return null;
+    const isQ = ((w >>> 30) & 1) !== 0;
+    const isSingle = ((w >>> 24) & 1) !== 0;
+    const isPost = ((w >>> 23) & 1) !== 0;
+    const isLoad = ((w >>> 22) & 1) !== 0;
+    if (!isSingle) {
+      const opcode = (w >>> 12) & 0xf;
+      const size = (w >>> 10) & 3;
+      let structN = 0, numRegs = 0;
+      if (opcode === 0) { structN = 4; numRegs = 4; }
+      else if (opcode === 2) { structN = 1; numRegs = 4; }
+      else if (opcode === 4) { structN = 3; numRegs = 3; }
+      else if (opcode === 6) { structN = 1; numRegs = 3; }
+      else if (opcode === 7) { structN = 1; numRegs = 1; }
+      else if (opcode === 8) { structN = 2; numRegs = 2; }
+      else if (opcode === 10) { structN = 1; numRegs = 2; }
+      else return null;
+      if (!isQ && size === 3 && structN !== 1) return null;
+      const elemSize = 1 << size;
+      const totalBytes = numRegs * (isQ ? 16 : 8);
+      return { isLoad, isPost, isQ, structN, numRegs, elemSize, totalBytes };
+    }
+    const rBit = (w >>> 21) & 1;
+    const opcode = (w >>> 13) & 7;
+    const sBit = (w >>> 12) & 1;
+    const size = (w >>> 10) & 3;
+    const selem = (((opcode & 1) << 1) | rBit) + 1;
+    const scale = opcode >>> 1;
+    let elemSize = 0;
+    if (scale === 3) {
+      if (!isLoad || sBit !== 0) return null;
+      elemSize = 1 << size;
+    } else if (scale === 0) {
+      elemSize = 1;
+    } else if (scale === 1) {
+      if ((size & 1) !== 0) return null;
+      elemSize = 2;
+    } else {
+      if ((size & 2) !== 0) return null;
+      if ((size & 1) === 0) elemSize = 4;
+      else {
+        if (sBit !== 0) return null;
+        elemSize = 8;
+      }
+    }
+    return { isLoad, isPost, isQ, structN: selem, numRegs: selem, elemSize, totalBytes: selem * elemSize };
+  }
+
   function classifyMemoryKind(w) {
+    if (isLdapr(w) || isLdapurStlur(w)) return KIND.ATOMIC;
+    if (isLdraaLdrab(w)) return KIND.LOAD;
+    if (isNeonStructLdst(w)) {
+      const ni = decodeNeonStruct(w);
+      if (!ni) return KIND.OTHER;
+      return ni.isLoad ? KIND.LOAD : KIND.STORE;
+    }
     const atomicClass = masked(w, 0x3f000000);
     if (atomicClass === 0x08000000) return KIND.ATOMIC;
     if (atomicClass === 0x38000000 && ((w >>> 21) & 1) === 1 && ((w >>> 10) & 3) === 0) {
@@ -292,6 +367,53 @@
    * disp は分かるときだけ（レジスタ添字つきなら null）。
    */
   function memoryAccess(w) {
+    if (isLdapr(w)) {
+      const size = 1 << ((w >>> 30) & 3);
+      return {
+        load: true, store: false, atomic: true, acquire: true, gpDest: true,
+        ordering: 'acquire', atomicOp: 'acquire-load', size, elementSize: size,
+        base: rn(w), reg: rd(w), disp: 0n, mode: 'offset',
+      };
+    }
+    if (isLdapurStlur(w)) {
+      const sizeCode = (w >>> 30) & 3;
+      const opc = (w >>> 22) & 3;
+      const isLoad = opc !== 0;
+      const size = 1 << sizeCode;
+      const out = {
+        load: isLoad, store: !isLoad, atomic: true, acquire: isLoad, release: !isLoad, gpDest: true,
+        ordering: isLoad ? 'acquire' : 'release', atomicOp: isLoad ? 'acquire-load' : 'release-store',
+        size, elementSize: size, base: rn(w), reg: rd(w),
+        disp: BigInt(signExtend32((w >>> 12) & 0x1ff, 9)), mode: 'offset',
+      };
+      if (isLoad && (opc === 2 || opc === 3)) {
+        out.signed = true;
+        out.signExtendTo = opc === 2 ? 8 : 4;
+      }
+      return out;
+    }
+    if (isLdraaLdrab(w)) {
+      const simm10 = (((w >>> 22) & 1) << 9) | ((w >>> 12) & 0x1ff);
+      return {
+        load: true, store: false, gpDest: true, size: 8, elementSize: 8,
+        base: rn(w), reg: rd(w), disp: BigInt(signExtend32(simm10, 10) * 8),
+        mode: ((w >>> 11) & 1) ? 'pre' : 'offset',
+      };
+    }
+    if (isNeonStructLdst(w)) {
+      const ni = decodeNeonStruct(w);
+      if (!ni) return null;
+      const out = {
+        load: ni.isLoad, store: !ni.isLoad, vector: true, elementSize: ni.elemSize,
+        size: ni.totalBytes, base: rn(w), reg: rd(w),
+        mode: ni.isPost ? 'post' : 'offset', disp: null,
+      };
+      if (ni.isPost) {
+        if (rm(w) === 31) out.disp = BigInt(ni.totalBytes);
+        else { out.indexed = true; out.reg2 = rm(w); }
+      }
+      return out;
+    }
     const atomicClass = masked(w, 0x3f000000);
 
     // Exclusive/acquire-release/CAS share the 0x08 class. Decode the operation
@@ -451,15 +573,28 @@ acquire, release,
   /* ── 計算 ───────────────────────────────────────────────── */
 
   function isAddSubImm(w) { return masked(w, 0x1f800000) === 0x11000000; }
-  function isAddSubShifted(w) { return masked(w, 0x1f200000) === 0x0b000000; }
-  function isAddSubExtended(w) { return masked(w, 0x1f200000) === 0x0b200000; }
+  function isAddSubShifted(w) {
+    if (masked(w, 0x1f200000) !== 0x0b000000) return false;
+    if (((w >>> 22) & 3) === 3) return false;
+    if (((w >>> 31) & 1) === 0 && ((w >>> 15) & 1) !== 0) return false;
+    return true;
+  }
+  function isAddSubExtended(w) {
+    if (masked(w, 0x1fe00000) !== 0x0b200000) return false;
+    if (((w >>> 10) & 7) > 4) return false;
+    return true;
+  }
   function isLogicImm(w) { return masked(w, 0x1f800000) === 0x12000000; }
   // ORR (immediate) with ZR as the source is the architectural MOV #imm alias.
   // Capstone prints the alias, so semantic kind statistics must do the same.
   function isLogicalImmediateMove(w) {
     return isLogicImm(w) && ((w >>> 29) & 3) === 1 && rn(w) === 31;
   }
-  function isLogicShifted(w) { return masked(w, 0x1f000000) === 0x0a000000; }
+  function isLogicShifted(w) {
+    if (masked(w, 0x1f000000) !== 0x0a000000) return false;
+    if (((w >>> 31) & 1) === 0 && ((w >>> 15) & 1) !== 0) return false;
+    return true;
+  }
   function isMoveWide(w) {
     if (masked(w, 0x1f800000) !== 0x12800000) return false;
     const opc = (w >>> 29) & 3;
@@ -469,25 +604,57 @@ acquire, release,
     return is64 || hw < 2;
   }
   function isBitfield(w) { return masked(w, 0x1f800000) === 0x13000000; }
-  function isDp3(w) { return masked(w, 0x1f000000) === 0x1b000000; }      // madd / msub / smull …
-  function isDp2(w) { return masked(w, 0x5fe00000) === 0x1ac00000; }      // udiv / sdiv / lslv …
-  function isCondSelect(w) { return masked(w, 0x1fe00000) === 0x1a800000; }
-  function isFpCondSelect(w) { return masked(w, 0x5f200c00) === 0x1e200c00; }
-  function isCondCompare(w) { return masked(w, 0x1fe00000) === 0x1a400000; }
-  function isFpDp2(w) { return masked(w, 0x5f200c00) === 0x1e200800; }
-  function isFpDp3(w) { return masked(w, 0x5f200000) === 0x1f000000; }
-  function isFpDp1(w) { return masked(w, 0x5f207c00) === 0x1e204000; }
-  function isFpCompare(w) { return masked(w, 0x5f203c00) === 0x1e202000; }
-  function isFpToInt(w) { return masked(w, 0x5f20fc00) === 0x1e200000; }
-  function isFpImm(w) { return masked(w, 0x5f201c00) === 0x1e201000; }
+  function isDp3(w) {
+    if (masked(w, 0x7f000000) !== 0x1b000000) return false;
+    const sf = ((w >>> 31) & 1) !== 0;
+    const op31 = (w >>> 21) & 7;
+    return sf || op31 === 0;
+  }
+  function isDp2(w) { return masked(w, 0x7fe00000) === 0x1ac00000; }      // udiv / sdiv / lslv …
+  function isCondSelect(w) { return masked(w, 0x3fe00000) === 0x1a800000; }
+  function isFpCondSelect(w) { return masked(w, 0xff200c00) === 0x1e200c00; }
+  function isCondCompare(w) { return masked(w, 0x3fe00000) === 0x3a400000; }
+  function isFpDp2(w) { return masked(w, 0xff200c00) === 0x1e200800; }
+  function isFpDp3(w) { return masked(w, 0xff200000) === 0x1f000000; }
+  function isFpDp1(w) { return masked(w, 0xff207c00) === 0x1e204000; }
+  function isFpCompare(w) { return masked(w, 0xff203c00) === 0x1e202000; }
+  function isFpToInt(w) { return masked(w, 0x7f20fc00) === 0x1e200000; }
+  function isFpImm(w) { return masked(w, 0xff201c00) === 0x1e201000; }
   // Fixed-point scalar SCVTF/UCVTF/FCVT* forms use the same conversion family
   // but keep the scale in imm6, so the ordinary scalar mask does not match.
-  function isFpFixedConvert(w) { return masked(w, 0x5f200000) === 0x1e000000; }
+  function isFpFixedConvert(w) { return masked(w, 0x7f200000) === 0x1e000000; }
   // Advanced-SIMD scalar SCVTF/UCVTF (e.g. scvtf s0, s0).  Ignore the U
   // (signed/unsigned) and precision bits while retaining the opcode family.
   function isSimdScalarIntFloatConvert(w) { return masked(w, 0xdf3ffc00) === 0x5e21d800; }
   // RBIT/REV*/CLZ/CLS are integer one-source bit transforms.
-  function isIntegerOneSourceBitOp(w) { return masked(w, 0x5fe00000) === 0x5ac00000; }
+  function isIntegerOneSourceBitOp(w) { return masked(w, 0x7fe00000) === 0x5ac00000; }
+  function isSvc(w) { return masked(w, 0xffe0001f) === 0xd4000001; }
+  function isAdcSbc(w) { return masked(w, 0x1fe0fc00) === 0x1a000000; }
+  function isExtr(w) {
+    if (masked(w, 0x7fa00000) !== 0x13800000) return false;
+    const sf = (w >>> 31) & 1;
+    if (sf !== ((w >>> 22) & 1)) return false;
+    return sf !== 0 || ((w >>> 10) & 0x3f) < 32;
+  }
+  function isPacWord(w) {
+    if (masked(w, 0xffffe000) === 0xdac10000) return true;
+    if (masked(w, 0xffffe3e0) === 0xdac123e0) return true;
+    if (masked(w, 0xfffffbe0) === 0xdac143e0) return true;
+    if (masked(w, 0xfffffbff) === 0xdac1a3fe) return true;
+    if (masked(w, 0xffe0fc00) === 0x9ac03000) return true;
+    if (masked(w, 0xffffff1f) === 0xd503231f) return true;
+    if (masked(w, 0xffffff3f) === 0xd503211f) return true;
+    if (w === 0xd50320ff || w === 0xd50324ff) return true;
+    if (masked(w, 0xfffffbe0) === 0xd65f0be0) return true;
+    if (masked(w, 0xffc0001f) === 0x5500001f) return true;
+    if (masked(w, 0xfffffbff) === 0xd69f0bff) return true;
+    if (masked(w, 0xfffff81f) === 0xd61f081f) return true;
+    if (masked(w, 0xfffff81f) === 0xd63f081f) return true;
+    if (masked(w, 0xfffff800) === 0xd71f0800) return true;
+    if (masked(w, 0xfffff800) === 0xd73f0800) return true;
+    if (masked(w, 0xff200400) === 0xf8200400) return true;
+    return false;
+  }
 
   /** cmp / cmn / tst — 「比較して、そのあと分岐する」形。 */
   function isCompare(w) {
@@ -514,10 +681,10 @@ acquire, release,
   function isMultiply(w) {
     if (!isDp3(w)) return false;
     const op31 = (w >>> 21) & 7;
-    // 000 = madd/msub, 001/010 = smaddl/smsubl, 101/110 = umaddl/umsubl,
-    // 011 = smulh, 111 = umulh
-    return op31 === 0 || op31 === 1 || op31 === 2 || op31 === 3 ||
-           op31 === 5 || op31 === 6 || op31 === 7;
+    const o0 = (w >>> 15) & 1;
+    if (op31 === 0 || op31 === 1 || op31 === 5) return true;
+    if (op31 === 2 || op31 === 6) return o0 === 0;
+    return false;
   }
 
   function isDivide(w) {
@@ -549,14 +716,14 @@ acquire, release,
   function isSimd(w) {
     if (masked(w, 0x9f000000) === 0x0e000000) return true;   // advanced SIMD (3 same など)
     if (masked(w, 0x9f000000) === 0x0f000000) return true;
-    if (masked(w, 0xbf000000) === 0x0c000000) return true;   // SIMD の load/store multiple
-    if (masked(w, 0xbf000000) === 0x0d000000) return true;
+    if (masked(w, 0xde000000) === 0x5e000000) return true;   // AdvSIMD scalar / SHA1 / SHA256
+    if (masked(w, 0xff000000) === 0xce000000) return true;   // Crypto SHA512 / SHA3 / SM3 / SM4
     return false;
   }
 
   function isNop(w) {
     if (w === 0xd503201f) return true;                       // nop
-    if (masked(w, 0xffffff1f) === 0xd503241f) return true;   // bti
+    if (masked(w, 0xffffff3f) === 0xd503241f) return true;   // bti
     if (masked(w, 0xfffff01f) === 0xd503201f) return true;   // hint 全般
     if (w === 0xd503233f || w === 0xd503237f) return true;   // paciasp / pacibsp
     if (w === 0xd50323bf || w === 0xd50323ff) return true;   // autiasp / autibsp
@@ -585,6 +752,8 @@ acquire, release,
     switch ((w >>> 25) & 0xf) {
       case 0:
         return masked(w, 0xffff0000) === 0x00000000 ? KIND.TRAP : KIND.OTHER;
+      case 2:
+        return KIND.SIMD;
       case 4:
         return classifyMemoryKind(w);
       case 5:
@@ -628,15 +797,16 @@ acquire, release,
           return KIND.LOGIC;
         }
         if (isMoveWide(w)) return KIND.MOVIMM;
-        if (isBitfield(w)) return KIND.SHIFT;
+        if (isBitfield(w) || isExtr(w)) return KIND.SHIFT;
         return KIND.OTHER;
       case 10:
         if (isNop(w)) return KIND.NOP;
         if (masked(w, 0xffe0001f) === 0xd4200000) return KIND.TRAP;
+        if (isRet(w)) return KIND.RET;
         if (isCallImm(w)) return KIND.CALL;
         if (isBranchImm(w)) return KIND.BRANCH;
         if (masked(w, 0xff000010) === 0x54000000 || masked(w, 0x7e000000) === 0x34000000) return KIND.CONDBR;
-        if (isSystem(w)) return KIND.SYS;
+        if (isSvc(w) || isSystem(w)) return KIND.SYS;
         return KIND.OTHER;
       case 11:
         if (isCallImm(w)) return KIND.CALL;
@@ -647,9 +817,14 @@ acquire, release,
         return KIND.OTHER;
       case 12:
       case 14:
-        if (masked(w, 0x3b000000) === 0x18000000) return isPrefetchLiteral(w) ? KIND.OTHER : KIND.LITERAL;
+        if (masked(w, 0x3b000000) === 0x18000000) {
+          if (masked(w, 0xff000000) === 0xdc000000) return KIND.OTHER;
+          return isPrefetchLiteral(w) ? KIND.OTHER : KIND.LITERAL;
+        }
         return classifyMemoryKind(w);
       case 13:
+        if (isPacWord(w)) return KIND.SYS;
+        if (isAdcSbc(w)) return KIND.ARITH;
         if (isCondCompare(w)) return KIND.CMP;
         if (isMultiply(w)) return KIND.MUL;
         if (isDivide(w)) return KIND.DIV;
@@ -670,6 +845,7 @@ acquire, release,
         }
         if (isFpImm(w)) return KIND.MOVIMM;
         if (isFpCondSelect(w)) return KIND.CSEL;
+        if (isSimd(w)) return KIND.SIMD;
         return KIND.OTHER;
       default:
         return KIND.OTHER;
@@ -795,11 +971,9 @@ acquire, release,
       compareWith: null,  // cmp の相手が定数ならその値
       rd: rd(w), rn: rn(w), rm: rm(w),
     };
-    if (kind === KIND.CALL || kind === KIND.BRANCH) out.target = branchImm26(w, pc);
-    else if (kind === KIND.CONDBR) out.target = condBranchTarget(w, pc);
-    else if (kind === KIND.LITERAL) out.target = literalTarget(w, pc);
+    out.target = wordTarget(w, pc);
     if (kind === KIND.ADRP) out.pcRel = pcRelTarget(w, pc);
-    if (kind === KIND.LOAD || kind === KIND.STORE || kind === KIND.ATOMIC) out.memory = memoryAccess(w);
+    out.memory = memoryAccess(w);
     if (kind === KIND.CMP) out.compareWith = compareImmediate(w);
     return out;
   }
@@ -929,6 +1103,7 @@ acquire, release,
            ((w >>> 27) & 7) === 5 &&        // 組の読み書き
            ((w >>> 26) & 1) === 0 &&        // 整数（SIMD ではない）
            ((w >>> 25) & 1) === 0 &&        // ここが 1 なら別の命令
+           ((w >>> 23) & 3) !== 0 &&        // stnp を除外
            ((w >>> 22) & 1) === 0 &&        // 書き込み
            rn(w) === 31;                    // 土台が sp
   }
@@ -940,13 +1115,16 @@ acquire, release,
 
   function looksLikePrologue(w) {
     return isStpToSp(w) || isSubSp(w) ||
-           w === 0xd503245f || w === 0xd50324df ||     // bti c / bti jc (exclude bti j and bare bti)
+           masked(w, 0xffffff3f) === 0xd503241f ||     // bti
            w === 0xd503233f || w === 0xd503237f;        // paciasp / pacibsp
   }
 
-  /** 関数の終わりになりうる語（ret / 無条件 b）。 */
+  /** 関数の終わりになりうる語（ret / 無条件 b / br / eret / brk）。 */
   function looksLikeEnd(w) {
-    return isRet(w) || masked(w, 0xfc000000) === 0x14000000;
+    return isRet(w) || isBranchImm(w) || isBr(w) ||
+           w === 0xd69f03e0 ||
+           masked(w, 0xfffffbff) === 0xd69f0bff ||
+           masked(w, 0xffe0001f) === 0xd4200000;
   }
 
   global.Words = {

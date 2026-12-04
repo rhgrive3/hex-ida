@@ -53,14 +53,16 @@ export class GlobalTypeMap {
       };
     }
 
-    const arrayLen = Math.max(0, Number(spec.arrayLen ?? existing?.arrayLen ?? 0) | 0);
-    const elementStride = Math.max(
-      1,
-      Number(spec.elementStride ?? spec.stride ?? spec.byteSize ?? existing?.elementStride ?? 8) | 0
+    const rawArrayLen = Number(spec.arrayLen ?? existing?.arrayLen ?? 0);
+    const arrayLen = Number.isFinite(rawArrayLen) ? Math.max(0, Math.trunc(rawArrayLen)) : 0;
+    const rawStride = Number(
+      spec.elementStride ?? spec.stride ?? spec.byteSize ?? existing?.elementStride ?? 8
     );
+    const elementStride = Number.isFinite(rawStride) ? Math.max(1, Math.trunc(rawStride)) : 8;
+    const rawByteSize = Number(spec.byteSize);
     const byteSize =
-      Number(spec.byteSize) > 0
-        ? Number(spec.byteSize)
+      Number.isFinite(rawByteSize) && rawByteSize > 0
+        ? Math.trunc(rawByteSize)
         : arrayLen > 0
           ? arrayLen * elementStride
           : elementStride;
@@ -80,7 +82,9 @@ export class GlobalTypeMap {
           : spec.authority ?? existing?.authority ?? AUTHORITY_LEVEL.AUTO_TYPE,
       confidence: incConf,
       structSeedId: spec.structSeedId ?? existing?.structSeedId ?? null,
-      shiftDelta: Number(spec.shiftDelta ?? existing?.shiftDelta ?? 0),
+      shiftDelta: Number.isFinite(Number(spec.shiftDelta ?? existing?.shiftDelta ?? 0))
+        ? Math.trunc(Number(spec.shiftDelta ?? existing?.shiftDelta ?? 0))
+        : 0,
       xrefs: existing?.xrefs ? new Map(existing.xrefs) : new Map(),
     };
 
@@ -104,8 +108,13 @@ export class GlobalTypeMap {
     const vaBig = toBigIntVa(va);
     let entry = this.entries.get(vaBig);
     if (!entry) {
-      this.set(vaBig, { confidence: TYPE_CONFIDENCE.UNKNOWN });
-      entry = this.entries.get(vaBig);
+      const containing = this.queryAddress(vaBig);
+      if (containing) {
+        entry = containing.entry;
+      } else {
+        this.set(vaBig, { confidence: TYPE_CONFIDENCE.UNKNOWN });
+        entry = this.entries.get(vaBig);
+      }
     }
     entry.xrefs.set(funcId, accessKind);
     return entry;
@@ -141,10 +150,21 @@ export class GlobalTypeMap {
     }
     if (best < 0) return null;
 
-    const baseVa = vas[best];
-    const entry = this.entries.get(baseVa);
-    const offset = Number(target - baseVa);
-    if (offset < 0 || offset >= entry.byteSize) return null;
+    let baseVa = null;
+    let entry = null;
+    let offset = -1;
+    for (let i = best; i >= 0; i--) {
+      const candVa = vas[i];
+      const candEntry = this.entries.get(candVa);
+      const offsetBig = target - candVa;
+      if (offsetBig >= 0n && offsetBig < BigInt(candEntry.byteSize)) {
+        baseVa = candVa;
+        entry = candEntry;
+        offset = Number(offsetBig);
+        break;
+      }
+    }
+    if (!entry) return null;
 
     const isArray = entry.arrayLen > 0 && entry.elementStride > 0;
     const arrayIndex = isArray ? Math.floor(offset / entry.elementStride) : null;
@@ -218,6 +238,7 @@ export class GlobalTypeMap {
         authority: e.authority,
         confidence: e.confidence,
         structSeedId: e.structSeedId,
+        shiftDelta: e.shiftDelta,
       };
     }
     return out;

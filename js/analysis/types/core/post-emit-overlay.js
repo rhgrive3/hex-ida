@@ -31,107 +31,173 @@ function formatDisplayHint(valueNum, hint) {
   return null;
 }
 
+const CONTROL_KEYWORDS = new Set([
+  'return', 'else', 'goto', 'case', 'sizeof', 'if', 'while', 'for', 'switch', 'do', 'break', 'continue',
+]);
+
+function hexPatternCaseInsensitive(absInt) {
+  const digits = Math.abs(absInt).toString(16).replace(/[a-f]/g, (c) => `[${c}${c.toUpperCase()}]`);
+  return `0[xX]${digits}`;
+}
+
+function replaceCodeSegments(line, transformCode) {
+  let out = '';
+  let codeStart = 0;
+  let i = 0;
+  const len = line.length;
+  while (i < len) {
+    const ch = line[i];
+    if (ch === '"' || ch === "'") {
+      if (i > codeStart) out += transformCode(line.slice(codeStart, i));
+      const quote = ch;
+      let j = i + 1;
+      while (j < len) {
+        if (line[j] === '\\' && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (line[j] === quote) {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += line.slice(i, j);
+      i = j;
+      codeStart = i;
+    } else if (ch === '/' && i + 1 < len && line[i + 1] === '/') {
+      if (i > codeStart) out += transformCode(line.slice(codeStart, i));
+      out += line.slice(i);
+      return out;
+    } else if (ch === '/' && i + 1 < len && line[i + 1] === '*') {
+      if (i > codeStart) out += transformCode(line.slice(codeStart, i));
+      const endIdx = line.indexOf('*/', i + 2);
+      const j = endIdx === -1 ? len : endIdx + 2;
+      out += line.slice(i, j);
+      i = j;
+      codeStart = i;
+    } else {
+      i += 1;
+    }
+  }
+  if (codeStart < len) out += transformCode(line.slice(codeStart));
+  return out;
+}
+
 function applyOverlayToSingleLine(baseLine, lineIdx, state) {
   let line = String(baseLine);
 
-  // 1. Struct field deref labels: e.g. *(uint64_t *)(ptr + 0x18) or ptr->field_18
-  if (state.structFields.size > 0) {
-    for (const [key, fieldLabel] of state.structFields.entries()) {
-      const sep = key.indexOf(':');
-      if (sep <= 0) continue;
-      const baseVar = key.slice(0, sep);
-      const offNum = Number(key.slice(sep + 1));
-      if (!Number.isFinite(offNum)) continue;
-      const hexOff = `0x${Math.abs(offNum).toString(16)}`;
-      const escVar = escapeRegExp(baseVar);
-      // Rewrite *(T *)(baseVar + 0x18) -> baseVar->fieldLabel
-      const derefRe = new RegExp(
-        `\\*\\s*\\([^()]+\\*\\s*\\)\\s*\\(\\s*${escVar}\\s*\\+\\s*(?:${escapeRegExp(hexOff)}|${offNum})\\s*\\)`,
-        'g'
-      );
-      line = line.replace(derefRe, `${baseVar}->${fieldLabel}`);
-      // Rewrite baseVar->field_18 -> baseVar->fieldLabel
-      const defaultFieldRe = new RegExp(
-        `\\b${escVar}->field_${Math.abs(offNum).toString(16)}\\b`,
-        'g'
-      );
-      line = line.replace(defaultFieldRe, `${baseVar}->${fieldLabel}`);
-    }
-  }
+  const transformCode = (code) => {
+    let seg = code;
 
-  // 2. Shifted pointer ADJ(p)->member projection (§15.4 Path A-1)
-  if (state.shiftedPtrs.size > 0) {
-    for (const [varName, spec] of state.shiftedPtrs.entries()) {
-      const escVar = escapeRegExp(varName);
-      if (spec.declType && lineIdx === 0) {
-        const paramRe = new RegExp(`\\b(?:void\\s*\\*|uint64_t|int64_t|uintptr_t)\\s+${escVar}\\b`);
-        line = line.replace(
-          paramRe,
-          `${spec.declType} *__shifted(${spec.declType}, 0x${Math.abs(spec.shiftOffset || 0).toString(16)}) ${varName}`
-        );
-      }
-      if (spec.memberName && Number.isFinite(spec.rawAccessOffset)) {
-        const off = spec.rawAccessOffset;
-        const sign = off < 0 ? '-' : '+';
-        const absHex = `0x${Math.abs(off).toString(16)}`;
-        const shiftedDerefRe = new RegExp(
-          `\\*\\s*\\([^()]+\\*\\s*\\)\\s*\\(\\s*${escVar}\\s*\\${sign}\\s*(?:${escapeRegExp(absHex)}|${Math.abs(off)})\\s*\\)`,
+    // 1. Struct field deref labels: e.g. *(uint64_t *)(ptr + 0x18) or *(int *)(ptr - 0x10) or ptr->field_18
+    if (state.structFields.size > 0) {
+      for (const [key, fieldLabel] of state.structFields.entries()) {
+        const sep = key.indexOf(':');
+        if (sep <= 0) continue;
+        const baseVar = key.slice(0, sep);
+        const offNum = Number(key.slice(sep + 1));
+        if (!Number.isFinite(offNum)) continue;
+        const absOff = Math.abs(offNum);
+        const hexPat = hexPatternCaseInsensitive(absOff);
+        const signPat = offNum < 0 ? '-' : '\\+';
+        const escVar = escapeRegExp(baseVar);
+        const label = `${baseVar}->${fieldLabel}`;
+        // Rewrite *(T *)(baseVar +/- 0x18) -> baseVar->fieldLabel
+        const derefRe = new RegExp(
+          `\\*[ \\t]*\\([^()]+\\*[ \\t]*\\)[ \\t]*\\([ \\t]*${escVar}[ \\t]*${signPat}[ \\t]*(?:${hexPat}|${absOff})[ \\t]*\\)`,
           'g'
         );
-        line = line.replace(shiftedDerefRe, `ADJ(${varName})->${spec.memberName}`);
+        seg = seg.replace(derefRe, () => label);
+        // Rewrite baseVar->field_18 (positive) or baseVar->field_neg_18 (negative, no collision)
+        const hexDigits = absOff.toString(16).replace(/[a-f]/g, (c) => `[${c}${c.toUpperCase()}]`);
+        const fieldToken = offNum < 0 ? `field_(?:neg_|m)${hexDigits}` : `field_${hexDigits}`;
+        const defaultFieldRe = new RegExp(`\\b${escVar}->${fieldToken}\\b`, 'g');
+        seg = seg.replace(defaultFieldRe, () => label);
       }
     }
-  }
 
-  // 3. Type overrides on declarations (e.g. `int64_t x0` -> `Player *x0`)
-  if (state.typeOverrides.size > 0) {
-    for (const [sym, newType] of state.typeOverrides.entries()) {
-      const escSym = escapeRegExp(sym);
-      const declRe = new RegExp(
-        `\\b(?:(?:const|unsigned|signed|struct|union|enum)\\s+)*[A-Za-z_][A-Za-z0-9_]*\\s*(?:\\*\\s*)*(?=${escSym}\\b)`,
-        'g'
-      );
-      line = line.replace(declRe, (match) => {
-        // Avoid replacing C control keywords like `return `, `if `, `else `
-        const trimmed = match.trim();
-        if (
-          trimmed === 'return' ||
-          trimmed === 'else' ||
-          trimmed === 'goto' ||
-          trimmed === 'case' ||
-          trimmed === 'sizeof'
-        ) {
-          return match;
+    // 2. Shifted pointer ADJ(p)->member projection (§15.4 Path A-1)
+    if (state.shiftedPtrs.size > 0) {
+      for (const [varName, spec] of state.shiftedPtrs.entries()) {
+        const escVar = escapeRegExp(varName);
+        if (spec.declType && lineIdx === 0) {
+          const paramRe = new RegExp(`\\b(?:void[ \\t]*\\*|uint64_t|int64_t|uintptr_t)[ \\t]+${escVar}\\b`);
+          const shiftedDecl = `${spec.declType} *__shifted(${spec.declType}, 0x${Math.abs(spec.shiftOffset || 0).toString(16)}) ${varName}`;
+          seg = seg.replace(paramRe, () => shiftedDecl);
         }
-        return newType.endsWith('*') ? `${newType}` : `${newType} `;
+        if (spec.memberName && Number.isFinite(spec.rawAccessOffset)) {
+          const off = spec.rawAccessOffset;
+          const sign = off < 0 ? '-' : '\\+';
+          const absOff = Math.abs(off);
+          const hexPat = hexPatternCaseInsensitive(absOff);
+          const shiftedDerefRe = new RegExp(
+            `\\*[ \\t]*\\([^()]+\\*[ \\t]*\\)[ \\t]*\\([ \\t]*${escVar}[ \\t]*${sign}[ \\t]*(?:${hexPat}|${absOff})[ \\t]*\\)`,
+            'g'
+          );
+          const adjLabel = `ADJ(${varName})->${spec.memberName}`;
+          seg = seg.replace(shiftedDerefRe, () => adjLabel);
+        }
+      }
+    }
+
+    // 3. Type overrides on declarations (e.g. `int64_t x0` -> `Player *x0`, never `b * x0`)
+    if (state.typeOverrides.size > 0) {
+      for (const [sym, newType] of state.typeOverrides.entries()) {
+        const escSym = escapeRegExp(sym);
+        const declRe = new RegExp(
+          `(^|[({,;])([ \\t]*)((?:(?:const|unsigned|signed|struct|union|enum)[ \\t]+){0,4}[A-Za-z_][A-Za-z0-9_]*)(?:[ \\t]*\\*(?:[ \\t]*\\*){0,7}[ \\t]*|[ \\t]+)(?=${escSym}\\b)`,
+          'g'
+        );
+        seg = seg.replace(declRe, (full, prefix, indent, typeToken) => {
+          const trimmed = typeToken.trim();
+          if (CONTROL_KEYWORDS.has(trimmed)) {
+            return full;
+          }
+          const formatted = newType.endsWith('*') ? `${newType}` : `${newType} `;
+          return `${prefix}${indent}${formatted}`;
+        });
+      }
+    }
+
+    // 4. Identifier renames (single-pass token replacement, skipping struct/object member names after -> or .)
+    if (state.renames.size > 0) {
+      seg = seg.replace(IDENT_RE, (tok, offset, str) => {
+        if (!state.renames.has(tok)) return tok;
+        let k = offset - 1;
+        while (k >= 0 && (str[k] === ' ' || str[k] === '\t')) k -= 1;
+        if (k >= 0 && str[k] === '.') return tok;
+        if (k >= 1 && str[k] === '>' && str[k - 1] === '-') return tok;
+        return state.renames.get(tok);
       });
     }
-  }
 
-  // 4. Identifier renames (single-pass token replacement to prevent chained collisions)
-  if (state.renames.size > 0) {
-    line = line.replace(IDENT_RE, (tok) => (state.renames.has(tok) ? state.renames.get(tok) : tok));
-  }
-
-  // 5. Display hints (Enum / Bitmask / Hex / Dec / Sign flip)
-  if (state.displayHints.size > 0) {
-    for (const [key, hint] of state.displayHints.entries()) {
-      if (hint.lineIndex !== undefined && hint.lineIndex !== lineIdx) continue;
-      if (hint.literalText) {
-        const replacement = formatDisplayHint(hint.numericValue, hint);
-        if (replacement) {
-          line = line.replace(hint.literalText, replacement);
+    // 5. Display hints (Enum / Bitmask / Hex / Dec / Sign flip) with word boundaries
+    if (state.displayHints.size > 0) {
+      for (const [key, hint] of state.displayHints.entries()) {
+        if (hint.lineIndex !== undefined && hint.lineIndex !== lineIdx) continue;
+        let lit = null;
+        let num = NaN;
+        if (hint.literalText !== undefined && hint.literalText !== null && hint.literalText !== '') {
+          lit = String(hint.literalText);
+          num = hint.numericValue !== undefined ? Number(hint.numericValue) : Number(lit);
+        } else if (key.startsWith(`L${lineIdx}:`)) {
+          lit = key.slice(`L${lineIdx}:`.length);
+          num = hint.numericValue !== undefined ? Number(hint.numericValue) : Number(lit);
         }
-      } else if (key.startsWith(`L${lineIdx}:`)) {
-        const lit = key.slice(`L${lineIdx}:`.length);
-        const num = Number(lit);
+        if (!lit) continue;
         const replacement = formatDisplayHint(num, hint);
         if (replacement) {
-          line = line.replace(lit, replacement);
+          const litRe = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(lit)}(?![A-Za-z0-9_])`);
+          seg = seg.replace(litRe, () => replacement);
         }
       }
     }
-  }
+
+    return seg;
+  };
+
+  line = replaceCodeSegments(line, transformCode);
 
   // 6. Inline comment (appended on same line — preserves line count & line index 0-diff)
   const comment = state.comments.get(lineIdx) ?? state.comments.get(String(lineIdx));
@@ -303,9 +369,13 @@ export class PostEmitOverlayEngine {
 
   setDisplayHint(lineIndex, literalText, hint) {
     const idx = Number(lineIndex);
-    const key = `L${idx}:${literalText}`;
+    const litStr = String(literalText);
+    const key = `L${idx}:${litStr}`;
     if (!hint) this.displayHints.delete(key);
-    else this.displayHints.set(key, { ...hint, lineIndex: idx, literalText });
+    else {
+      const numericValue = hint.numericValue !== undefined ? hint.numericValue : Number(litStr);
+      this.displayHints.set(key, { ...hint, lineIndex: idx, literalText: litStr, numericValue });
+    }
     return this._reprojectLines([idx]);
   }
 

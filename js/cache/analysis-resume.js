@@ -292,7 +292,8 @@ export class AnalysisResumeStore {
             return;
           }
           const key = cursor.primaryKey !== undefined ? cursor.primaryKey : cursor.key;
-          if (key != null && String(key).startsWith(prefix)) {
+          const keyStr = key != null ? String(key) : '';
+          if (keyStr.startsWith(prefix) && /^\d+$/.test(keyStr.slice(prefix.length))) {
             store.delete(key);
           }
           cursor.continue();

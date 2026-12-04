@@ -15,6 +15,7 @@ constexpr uint32_t kFnv32Prime = 0x01000193u;
 constexpr uint64_t kFnv64Offset = 0xCBF29CE484222325ULL;
 constexpr uint64_t kFnv64Prime = 0x100000001B3ULL;
 constexpr uint16_t kMinAmbiguityMargin = 40u;
+constexpr uint32_t kDefaultArm64MaxLandingPadSkip = 2u;
 
 struct MountedHsigPack {
   bool mounted;
@@ -51,6 +52,7 @@ HsigLenSpan g_len_spans[32];
 uint32_t g_len_span_count = 0u;
 uint32_t g_masked_indices[kMaxIndexEntries];
 uint32_t g_masked_count = 0u;
+bool g_index_complete = false;
 
 inline bool index_entry_less(const HsigIndexEntry& a, const HsigIndexEntry& b) {
   // Primary: prologue_len DESC, Secondary: hash64 ASC, Tertiary: entry_idx ASC
@@ -100,6 +102,7 @@ bool is_pack_live() {
     g_index_count = 0u;
     g_len_span_count = 0u;
     g_masked_count = 0u;
+    g_index_complete = false;
     return false;
   }
   if ((info.flags & HEX_ARENA_FLAG_MOUNTED) == 0u ||
@@ -110,6 +113,7 @@ bool is_pack_live() {
     g_index_count = 0u;
     g_len_span_count = 0u;
     g_masked_count = 0u;
+    g_index_complete = false;
     return false;
   }
   return true;
@@ -541,6 +545,130 @@ inline uint32_t normalize_x64_slice(
   return norm_len;
 }
 
+inline uint16_t compute_normalized_x64_tail_crc16(const uint8_t* ptr, uint32_t len) {
+  uint16_t crc = 0xFFFFu;
+  uint32_t pos = 0u;
+  while (pos < len) {
+    const uint32_t insn_start = pos;
+    uint32_t mask_start = len;
+    uint32_t mask_count = 0u;
+
+    // ENDBR64: F3 0F 1E FA
+    if (pos + 4u <= len && ptr[pos] == 0xF3u && ptr[pos + 1u] == 0x0Fu &&
+        ptr[pos + 2u] == 0x1Eu && ptr[pos + 3u] == 0xFAu) {
+      pos += 4u;
+    } else {
+      uint32_t p = pos;
+      bool has_66 = false;
+      while (p < len) {
+        const uint8_t b = ptr[p];
+        if (b == 0x66u) {
+          has_66 = true;
+          ++p;
+        } else if (b == 0x67u || b == 0xF0u || b == 0xF2u || b == 0xF3u ||
+                   b == 0x2Eu || b == 0x3Eu || b == 0x26u || b == 0x64u || b == 0x65u) {
+          ++p;
+        } else {
+          break;
+        }
+      }
+      uint8_t rex = 0u;
+      if (p < len && (ptr[p] & 0xF0u) == 0x40u) {
+        rex = ptr[p];
+        ++p;
+      }
+      if (p >= len) {
+        pos = len;
+      } else {
+        const uint8_t op = ptr[p++];
+        auto parse_modrm = [&]() {
+          if (p >= len) return;
+          const uint8_t modrm = ptr[p++];
+          const uint8_t mod = (modrm >> 6) & 3u;
+          const uint8_t rm = modrm & 7u;
+          bool sib_disp32 = false;
+          if (mod != 3u && rm == 4u) {
+            if (p >= len) {
+              p = len;
+              return;
+            }
+            const uint8_t sib = ptr[p++];
+            if (mod == 0u && (sib & 7u) == 5u) sib_disp32 = true;
+          }
+          if (mod == 0u && rm == 5u) {
+            mask_start = p;
+            mask_count = 4u;
+            p = (p + 4u <= len) ? (p + 4u) : len;
+          } else if (sib_disp32 || mod == 2u) {
+            p = (p + 4u <= len) ? (p + 4u) : len;
+          } else if (mod == 1u) {
+            p = (p + 1u <= len) ? (p + 1u) : len;
+          }
+        };
+
+        if (op == 0xE8u || op == 0xE9u) {
+          mask_start = p;
+          mask_count = 4u;
+          pos = (p + 4u <= len) ? (p + 4u) : len;
+        } else if (op == 0xEBu || (op >= 0x70u && op <= 0x7Fu)) {
+          mask_start = p;
+          mask_count = 1u;
+          pos = (p + 1u <= len) ? (p + 1u) : len;
+        } else if (op == 0x0Fu && p < len) {
+          const uint8_t op2 = ptr[p++];
+          if (op2 >= 0x80u && op2 <= 0x8Fu) {
+            mask_start = p;
+            mask_count = 4u;
+            pos = (p + 4u <= len) ? (p + 4u) : len;
+          } else if (op2 == 0xBAu) {
+            parse_modrm();
+            p = (p + 1u <= len) ? (p + 1u) : len;
+            pos = p;
+          } else if (x64_two_byte_has_modrm(op2)) {
+            parse_modrm();
+            pos = p;
+          } else {
+            pos = p;
+          }
+        } else if ((op >= 0x50u && op <= 0x5Fu) || op == 0x90u || op == 0xC3u) {
+          pos = p;
+        } else if (op >= 0xB8u && op <= 0xBFu) {
+          const uint32_t imm_len = ((rex & 0x08u) != 0u) ? 8u : (has_66 ? 2u : 4u);
+          if (imm_len >= 4u) {
+            mask_start = p;
+            mask_count = imm_len;
+          }
+          pos = (p + imm_len <= len) ? (p + imm_len) : len;
+        } else {
+          const bool has_modrm =
+              (op == 0x88u || op == 0x89u || op == 0x8Au || op == 0x8Bu || op == 0x8Du ||
+               op == 0x81u || op == 0x83u || op == 0x85u || op == 0x01u || op == 0x03u ||
+               op == 0x29u || op == 0x2Bu || op == 0x31u || op == 0x33u || op == 0x39u ||
+               op == 0x3Bu || op == 0xC1u || op == 0xC7u || op == 0xFFu);
+          if (has_modrm && p < len) {
+            parse_modrm();
+            if (op == 0x83u || op == 0xC1u) {
+              p = (p + 1u <= len) ? (p + 1u) : len;
+            } else if (op == 0x81u || op == 0xC7u) {
+              const uint32_t ilen = has_66 ? 2u : 4u;
+              p = (p + ilen <= len) ? (p + ilen) : len;
+            }
+            pos = p;
+          } else {
+            pos = p;
+          }
+        }
+      }
+    }
+
+    for (uint32_t k = insn_start; k < pos; ++k) {
+      const uint8_t b = (k >= mask_start && (k - mask_start) < mask_count) ? 0u : ptr[k];
+      crc = crc16_ccitt_update(crc, &b, 1u);
+    }
+  }
+  return crc;
+}
+
 inline uint16_t compute_normalized_tail_crc16(
     const uint8_t* code_ptr,
     uint32_t code_len,
@@ -551,27 +679,101 @@ inline uint16_t compute_normalized_tail_crc16(
   if (tail_len == 0u || tail_offset > code_len || tail_len > code_len - tail_offset) {
     return 0u;
   }
+  const uint8_t* tail_ptr = code_ptr + tail_offset;
+  if (arch != HEX_SIG_ARCH_ARM64) {
+    return compute_normalized_x64_tail_crc16(tail_ptr, tail_len);
+  }
+  const bool cross_tc = (flags & HEX_SIG_FLAG_CROSS_TOOLCHAIN) != 0u;
+  const uint32_t aligned = tail_len & ~3u;
   uint16_t crc = 0xFFFFu;
-  uint32_t consumed = 0u;
-  while (consumed < tail_len) {
-    const uint32_t rem = tail_len - consumed;
-    const uint32_t chunk = rem < 32u ? rem : 32u;
-    uint8_t norm[32];
-    uint8_t mask[32];
-    uint32_t nlen = 0u;
-    if (arch == HEX_SIG_ARCH_ARM64) {
-      nlen = normalize_arm64_slice_with_flags(code_ptr + tail_offset + consumed, chunk, flags, norm, mask, chunk);
-      if (nlen < chunk) {
-        for (uint32_t i = nlen; i < chunk; ++i) {
-          norm[i] = code_ptr[tail_offset + consumed + i];
+  uint32_t adrp_reg_mask = 0u;
+  uint8_t norm_word[4];
+
+  for (uint32_t off = 0u; off < aligned; off += 4u) {
+    const uint32_t w = read_u32_le(tail_ptr, off);
+    uint32_t mask = 0xFFFFFFFFu;
+    if (cross_tc) {
+      if ((w & 0x9F000000u) == 0x90000000u) {
+        mask = 0x9F00001Fu;
+        const uint8_t rd = static_cast<uint8_t>(w & 31u);
+        if (rd < 31u) adrp_reg_mask |= (1u << rd);
+      } else if ((w & 0x9F000000u) == 0x10000000u) {
+        mask = 0x9F00001Fu;
+        const uint8_t rd = static_cast<uint8_t>(w & 31u);
+        if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
+      } else if ((w & 0x7C000000u) == 0x14000000u) {
+        mask = 0xFC000000u;
+      } else if ((w & 0xFF000010u) == 0x54000000u) {
+        mask = 0xFF00001Fu;
+      } else if ((w & 0x7E000000u) == 0x34000000u) {
+        mask = 0xFF00001Fu;
+      } else if ((w & 0x7E000000u) == 0x36000000u) {
+        mask = 0xFFF8001Fu;
+      } else if ((w & 0x3B000000u) == 0x18000000u) {
+        mask = 0xFF00001Fu;
+        const uint8_t rd = static_cast<uint8_t>(w & 31u);
+        if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
+      } else if ((w & 0x1F800000u) == 0x11000000u) {
+        const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+        const uint8_t rd = static_cast<uint8_t>(w & 31u);
+        if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
+          mask = 0xFF8003FFu;
         }
-        nlen = chunk;
+        if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
+      } else if ((w & 0x3B000000u) == 0x39000000u) {
+        const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+        const uint8_t rt = static_cast<uint8_t>(w & 31u);
+        if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
+          mask = 0xFFC003FFu;
+        }
+        if (rt < 31u && (((w >> 22) & 3u) != 0u)) {
+          adrp_reg_mask &= ~(1u << rt);
+        }
+      } else if ((w & 0x1F800000u) == 0x12800000u ||
+                 (w & 0x1F000000u) == 0x0A000000u ||
+                 (w & 0x1F000000u) == 0x0B000000u) {
+        const uint8_t rd = static_cast<uint8_t>(w & 31u);
+        if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
       }
     } else {
-      nlen = normalize_x64_slice(code_ptr + tail_offset + consumed, chunk, norm, mask, chunk);
+      if ((w & 0x1F000000u) == 0x10000000u) {
+        mask = 0x9F00001Fu;
+        const uint8_t rd = static_cast<uint8_t>(w & 31u);
+        if (rd < 31u) adrp_reg_mask |= (1u << rd);
+      } else if ((w & 0x7C000000u) == 0x14000000u) {
+        mask = 0xFC000000u;
+      } else if ((w & 0xFF000010u) == 0x54000000u) {
+        mask = 0xFF00001Fu;
+      } else if ((w & 0x7E000000u) == 0x34000000u) {
+        mask = 0xFF00001Fu;
+      } else if ((w & 0x7E000000u) == 0x36000000u) {
+        mask = 0xFFF8001Fu;
+      } else if ((w & 0x3B000000u) == 0x18000000u) {
+        mask = 0xFF00001Fu;
+      } else if ((w & 0x7F800000u) == 0x11000000u) {
+        const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+        const uint8_t rd = static_cast<uint8_t>(w & 31u);
+        if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
+          mask = 0xFFC003FFu;
+        }
+        if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
+      } else if ((w & 0x3B000000u) == 0x39000000u) {
+        const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+        const uint8_t rt = static_cast<uint8_t>(w & 31u);
+        if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
+          mask = 0xFFC003FFu;
+        }
+        if (rt < 31u && ((w & 0x00400000u) != 0u)) adrp_reg_mask &= ~(1u << rt);
+      } else {
+        const uint8_t rd = static_cast<uint8_t>(w & 31u);
+        if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
+      }
     }
-    crc = crc16_ccitt_update(crc, norm, nlen);
-    consumed += chunk;
+    write_u32_le(norm_word, 0u, w & mask);
+    crc = crc16_ccitt_update(crc, norm_word, 4u);
+  }
+  if (aligned < tail_len) {
+    crc = crc16_ccitt_update(crc, tail_ptr + aligned, tail_len - aligned);
   }
   return crc;
 }
@@ -599,30 +801,37 @@ inline HexSigEntry read_entry_le(const uint8_t* base, uint32_t off) {
 }
 
 inline void build_bss_index() {
-  const uint32_t n = g_pack.entry_count < kMaxIndexEntries ? g_pack.entry_count : kMaxIndexEntries;
-  g_index_count = n;
+  g_index_count = 0u;
+  g_len_span_count = 0u;
   g_masked_count = 0u;
+  if (g_pack.entry_count > kMaxIndexEntries) {
+    g_index_complete = false;
+    return;
+  }
+  g_index_complete = true;
+  const uint32_t n = g_pack.entry_count;
   for (uint32_t i = 0u; i < n; ++i) {
     const uint32_t eoff = g_pack.entries_off + i * static_cast<uint32_t>(sizeof(HexSigEntry));
     const uint16_t eflags = read_u16_le(g_pack.pack_ptr, eoff + 0x14u);
-    if ((eflags & HEX_SIG_ENTRY_VERSION_MASKED) != 0u) {
+    if ((eflags & (HEX_SIG_ENTRY_HAS_WILDCARDS | HEX_SIG_ENTRY_VERSION_MASKED)) != 0u) {
       g_masked_indices[g_masked_count++] = i;
+      continue;
     }
-    g_index[i].hash64 = read_u64_le(g_pack.pack_ptr, eoff + 0x00u);
-    g_index[i].entry_idx = i;
-    g_index[i].prologue_len = g_pack.pack_ptr[eoff + 0x17u];
-    g_index[i].pad[0] = 0u;
-    g_index[i].pad[1] = 0u;
-    g_index[i].pad[2] = 0u;
+    g_index[g_index_count].hash64 = read_u64_le(g_pack.pack_ptr, eoff + 0x00u);
+    g_index[g_index_count].entry_idx = i;
+    g_index[g_index_count].prologue_len = g_pack.pack_ptr[eoff + 0x17u];
+    g_index[g_index_count].pad[0] = 0u;
+    g_index[g_index_count].pad[1] = 0u;
+    g_index[g_index_count].pad[2] = 0u;
+    ++g_index_count;
   }
-  heapsort_index(g_index, n);
+  heapsort_index(g_index, g_index_count);
 
-  g_len_span_count = 0u;
   uint32_t pos = 0u;
-  while (pos < n && g_len_span_count < 32u) {
+  while (pos < g_index_count && g_len_span_count < 32u) {
     const uint8_t plen = g_index[pos].prologue_len;
     uint32_t end = pos + 1u;
-    while (end < n && g_index[end].prologue_len == plen) {
+    while (end < g_index_count && g_index[end].prologue_len == plen) {
       ++end;
     }
     g_len_spans[g_len_span_count].begin = pos;
@@ -794,7 +1003,7 @@ HexStatus hex_hexsig_mount(const uint8_t* pack_ptr, uint32_t pack_len) {
     if (e.arch == HEX_SIG_ARCH_ARM64 && (e.prologue_len & 3u) != 0u) {
       return HEX_ERR_INVALID_ARG;
     }
-    if (e.name_off >= str_pool_len || e.name_len >= str_pool_len - e.name_off) {
+    if (e.name_len == 0u || e.name_off >= str_pool_len || e.name_len >= str_pool_len - e.name_off) {
       return HEX_ERR_INVALID_ARG;
     }
     if (str_pool[e.name_off + e.name_len] != 0u) {
@@ -882,7 +1091,7 @@ HexStatus hex_hexsig_normalize_arm64_ex(
   }
   uint32_t skipped = 0u;
   if ((flags & HEX_SIG_FLAG_STRIP_LANDING_PADS) != 0u) {
-    skipped = hex_hexsig_strip_arm64_landing_pads(code_ptr, code_len, 2u);
+    skipped = hex_hexsig_strip_arm64_landing_pads(code_ptr, code_len, kDefaultArm64MaxLandingPadSkip);
   }
   const uint8_t* eff_ptr = code_ptr + skipped;
   const uint32_t eff_len = code_len - skipped;
@@ -925,6 +1134,9 @@ HexStatus hex_hexsig_match_fn(
   if (code_ptr == nullptr || out_result == nullptr || code_len < 4u) {
     return HEX_ERR_INVALID_ARG;
   }
+  if ((reinterpret_cast<uintptr_t>(out_result) & (alignof(HexSigMatchResult) - 1u)) != 0u) {
+    return HEX_ERR_INVALID_ARG;
+  }
   if (arch != HEX_SIG_ARCH_ARM64 && arch != HEX_SIG_ARCH_X64) {
     return HEX_ERR_INVALID_ARG;
   }
@@ -946,6 +1158,9 @@ HexStatus hex_hexsig_match_fn(
   const uint64_t q_hash64 = fnv1a_64(q_norm, q_len);
   out_result->query_hash64 = q_hash64;
 
+  const uint8_t* str_pool = g_pack.pack_ptr + g_pack.str_pool_off;
+  const uint32_t str_pool_len = g_pack.str_pool_len;
+
   uint32_t best_idx = 0xFFFFFFFFu;
   uint32_t best_name_off = 0xFFFFFFFFu;
   uint16_t best_name_len = 0u;
@@ -956,6 +1171,7 @@ HexStatus hex_hexsig_match_fn(
   uint16_t best_crc = 0u;
   uint8_t best_tail_ok = 0u;
   uint16_t cand_count = 0u;
+  uint16_t distinct_names = 0u;
 
   for (uint32_t i = 0u; i < g_pack.entry_count; ++i) {
     const uint32_t eoff = g_pack.entries_off + i * static_cast<uint32_t>(sizeof(HexSigEntry));
@@ -964,7 +1180,7 @@ HexStatus hex_hexsig_match_fn(
     if (e.arch != arch) continue;
     if (code_len < e.min_func_len || q_len < e.prologue_len) continue;
 
-    if ((e.flags & HEX_SIG_ENTRY_HAS_WILDCARDS) == 0u) {
+    if ((e.flags & (HEX_SIG_ENTRY_HAS_WILDCARDS | HEX_SIG_ENTRY_VERSION_MASKED)) == 0u) {
       const uint64_t qh = (e.prologue_len == q_len) ? q_hash64 : fnv1a_64(q_norm, e.prologue_len);
       if (qh != e.prologue_hash64) continue;
     }
@@ -979,7 +1195,7 @@ HexStatus hex_hexsig_match_fn(
       }
       fixed_bits = static_cast<uint16_t>(fixed_bits + popcnt8(m));
     }
-    if (!bytes_ok) continue;
+    if (!bytes_ok || fixed_bits == 0u) continue;
 
     uint8_t tail_matched = 0u;
     uint16_t actual_crc = 0u;
@@ -995,7 +1211,8 @@ HexStatus hex_hexsig_match_fn(
 
     if (cand_count < 0xFFFFu) ++cand_count;
 
-    const uint32_t base_c = e.base_confidence > 0u ? e.base_confidence : 850u;
+    uint32_t base_c = e.base_confidence > 0u ? e.base_confidence : 850u;
+    if (base_c > 1000u) base_c = 1000u;
     const uint32_t total_bits = static_cast<uint32_t>(e.prologue_len) * 8u;
     uint32_t score = (total_bits > 0u) ? ((base_c / 2u) + ((base_c - base_c / 2u) * fixed_bits) / total_bits) : 0u;
     if (tail_matched) score += 100u;
@@ -1003,8 +1220,7 @@ HexStatus hex_hexsig_match_fn(
     if (score > 1000u) score = 1000u;
     const uint16_t conf = static_cast<uint16_t>(score);
 
-    if (conf > best_conf) {
-      second_conf = best_conf;
+    if (best_idx == 0xFFFFFFFFu) {
       best_conf = conf;
       best_idx = i;
       best_name_off = e.name_off;
@@ -1013,8 +1229,35 @@ HexStatus hex_hexsig_match_fn(
       best_bits = fixed_bits;
       best_crc = actual_crc;
       best_tail_ok = tail_matched;
-    } else if (conf > second_conf) {
-      second_conf = conf;
+      distinct_names = 1u;
+    } else {
+      const bool same_name = equal_pool_names(
+          str_pool, str_pool_len, best_name_off, best_name_len, e.name_off, e.name_len);
+      if (!same_name) {
+        if (distinct_names < 0xFFFFu) ++distinct_names;
+        if (conf > best_conf) {
+          second_conf = best_conf;
+          best_conf = conf;
+          best_idx = i;
+          best_name_off = e.name_off;
+          best_name_len = e.name_len;
+          best_lib_id = e.lib_id;
+          best_bits = fixed_bits;
+          best_crc = actual_crc;
+          best_tail_ok = tail_matched;
+        } else if (conf > second_conf) {
+          second_conf = conf;
+        }
+      } else if (conf > best_conf) {
+        best_conf = conf;
+        best_idx = i;
+        best_name_off = e.name_off;
+        best_name_len = e.name_len;
+        best_lib_id = e.lib_id;
+        best_bits = fixed_bits;
+        best_crc = actual_crc;
+        best_tail_ok = tail_matched;
+      }
     }
   }
 
@@ -1030,7 +1273,7 @@ HexStatus hex_hexsig_match_fn(
     out_result->tail_crc16_actual = best_crc;
     out_result->tail_crc_matched = best_tail_ok;
     const uint16_t margin = (best_conf >= second_conf) ? static_cast<uint16_t>(best_conf - second_conf) : 0u;
-    if (cand_count > 1u && margin < kMinAmbiguityMargin) {
+    if (distinct_names > 1u && margin < kMinAmbiguityMargin) {
       out_result->status = HEX_SIG_MATCH_AMBIGUOUS;
     } else if (best_tail_ok) {
       out_result->status = HEX_SIG_MATCH_FULL;
@@ -1054,6 +1297,9 @@ HexStatus hex_hexsig_match_fn_ex(
   if (code_ptr == nullptr || out_result == nullptr || code_len < 4u) {
     return HEX_ERR_INVALID_ARG;
   }
+  if ((reinterpret_cast<uintptr_t>(out_result) & (alignof(HexSigMatchResult) - 1u)) != 0u) {
+    return HEX_ERR_INVALID_ARG;
+  }
   if (arch != HEX_SIG_ARCH_ARM64 && arch != HEX_SIG_ARCH_X64) {
     return HEX_ERR_INVALID_ARG;
   }
@@ -1067,7 +1313,7 @@ HexStatus hex_hexsig_match_fn_ex(
   const uint32_t bounded_len = (func_size > 0u && func_size < code_len) ? func_size : code_len;
   uint32_t skipped = 0u;
   if (arch == HEX_SIG_ARCH_ARM64 && (flags & HEX_SIG_FLAG_STRIP_LANDING_PADS) != 0u) {
-    skipped = hex_hexsig_strip_arm64_landing_pads(code_ptr, bounded_len, 3u);
+    skipped = hex_hexsig_strip_arm64_landing_pads(code_ptr, bounded_len, kDefaultArm64MaxLandingPadSkip);
   }
   const uint8_t* eff_ptr = code_ptr + skipped;
   const uint32_t eff_len = bounded_len - skipped;
@@ -1133,7 +1379,7 @@ HexStatus hex_hexsig_match_fn_ex(
       }
       fixed_bits = static_cast<uint16_t>(fixed_bits + popcnt8(m));
     }
-    if (!bytes_ok) return;
+    if (!bytes_ok || fixed_bits == 0u) return;
 
     uint8_t tail_matched = 0u;
     uint16_t actual_crc = 0u;
@@ -1147,14 +1393,15 @@ HexStatus hex_hexsig_match_fn_ex(
       tail_matched = 1u;
     }
 
-    const uint32_t base_c = e.base_confidence > 0u ? e.base_confidence : 850u;
-    if (base_c < min_confidence) return;
+    uint32_t base_c = e.base_confidence > 0u ? e.base_confidence : 850u;
+    if (base_c > 1000u) base_c = 1000u;
     const uint32_t total_bits = static_cast<uint32_t>(e.prologue_len) * 8u;
     uint32_t score = (total_bits > 0u) ? ((base_c / 2u) + ((base_c - base_c / 2u) * fixed_bits) / total_bits) : 0u;
     if (tail_matched) score += 100u;
     if (e.prologue_len == 32u) score += 20u;
     if (score > 1000u) score = 1000u;
     const uint16_t conf = static_cast<uint16_t>(score);
+    if (conf < min_confidence) return;
 
     if (e.prologue_len > best_plen) {
       best_plen = e.prologue_len;
@@ -1204,7 +1451,7 @@ HexStatus hex_hexsig_match_fn_ex(
   };
 
   const bool use_hash_prefilter =
-      ((flags & HEX_SIG_FLAG_HASH_PREFILTER) != 0u) && (g_index_count == g_pack.entry_count);
+      ((flags & HEX_SIG_FLAG_HASH_PREFILTER) != 0u) && g_index_complete;
 
   if (use_hash_prefilter) {
     // Binary search each prologue_len span in descending order; stop once longest prologue_len matches.
@@ -1231,10 +1478,9 @@ HexStatus hex_hexsig_match_fn_ex(
         ++lo;
       }
     }
-    if (best_idx == 0xFFFFFFFFu && g_masked_count > 0u) {
-      for (uint32_t mi = 0u; mi < g_masked_count; ++mi) {
-        evaluate_entry(g_masked_indices[mi]);
-      }
+    // Always evaluate wildcard / version-masked entries so shorter exact entries cannot shadow longer masked entries.
+    for (uint32_t mi = 0u; mi < g_masked_count; ++mi) {
+      evaluate_entry(g_masked_indices[mi]);
     }
   } else {
     for (uint32_t i = 0u; i < g_pack.entry_count; ++i) {
@@ -1680,6 +1926,9 @@ uint32_t hex_hexsig_match_fn_candidates(
       max_candidates == 0u || out_cap_count == 0u) {
     return 0xFFFFFFFFu;
   }
+  if ((reinterpret_cast<uintptr_t>(out_candidates) & (alignof(HexSigCandidate) - 1u)) != 0u) {
+    return 0xFFFFFFFFu;
+  }
   if (arch != HEX_SIG_ARCH_ARM64 && arch != HEX_SIG_ARCH_X64) {
     return 0xFFFFFFFFu;
   }
@@ -1690,7 +1939,7 @@ uint32_t hex_hexsig_match_fn_candidates(
   const uint32_t bounded_len = (func_size > 0u && func_size < fn_bytes_len) ? func_size : fn_bytes_len;
   uint32_t skipped = 0u;
   if (arch == HEX_SIG_ARCH_ARM64 && (flags & HEX_SIG_FLAG_STRIP_LANDING_PADS) != 0u) {
-    skipped = hex_hexsig_strip_arm64_landing_pads(fn_bytes, bounded_len, 3u);
+    skipped = hex_hexsig_strip_arm64_landing_pads(fn_bytes, bounded_len, kDefaultArm64MaxLandingPadSkip);
   }
   const uint8_t* eff_ptr = fn_bytes + skipped;
   const uint32_t eff_len = bounded_len - skipped;
@@ -1721,6 +1970,15 @@ uint32_t hex_hexsig_match_fn_candidates(
   HexSigCandidate collected[kMaxCollected];
   uint32_t collected_count = 0u;
 
+  auto candidate_is_better = [](const HexSigCandidate& a, const HexSigCandidate& b) -> bool {
+    const bool a_full = (a.match_kind == HEX_SIG_CAND_MATCH_FULL);
+    const bool b_full = (b.match_kind == HEX_SIG_CAND_MATCH_FULL);
+    if (a.prologue_len != b.prologue_len) return a.prologue_len > b.prologue_len;
+    if (a_full != b_full) return a_full;
+    if (a.confidence != b.confidence) return a.confidence > b.confidence;
+    return a.entry_index < b.entry_index;
+  };
+
   auto collect_entry = [&](uint32_t entry_idx) {
     const uint32_t eoff = g_pack.entries_off + entry_idx * static_cast<uint32_t>(sizeof(HexSigEntry));
     const HexSigEntry e = read_entry_le(g_pack.pack_ptr, eoff);
@@ -1744,7 +2002,7 @@ uint32_t hex_hexsig_match_fn_candidates(
       }
       fixed_bits = static_cast<uint16_t>(fixed_bits + popcnt8(m));
     }
-    if (!bytes_ok) return;
+    if (!bytes_ok || fixed_bits == 0u) return;
 
     uint8_t tail_matched = 0u;
     if ((e.flags & HEX_SIG_ENTRY_HAS_TAIL_CRC) != 0u && e.tail_len > 0u) {
@@ -1757,14 +2015,15 @@ uint32_t hex_hexsig_match_fn_candidates(
       tail_matched = 1u;
     }
 
-    const uint32_t base_c = e.base_confidence > 0u ? e.base_confidence : 850u;
-    if (base_c < min_confidence) return;
+    uint32_t base_c = e.base_confidence > 0u ? e.base_confidence : 850u;
+    if (base_c > 1000u) base_c = 1000u;
     const uint32_t total_bits = static_cast<uint32_t>(e.prologue_len) * 8u;
     uint32_t score = (total_bits > 0u) ? ((base_c / 2u) + ((base_c - base_c / 2u) * fixed_bits) / total_bits) : 0u;
     if (tail_matched) score += 100u;
     if (e.prologue_len == 32u) score += 20u;
     if (score > 1000u) score = 1000u;
     const uint16_t conf = static_cast<uint16_t>(score);
+    if (conf < min_confidence) return;
 
     uint8_t mkind = HEX_SIG_CAND_MATCH_PROLOGUE;
     if ((e.flags & HEX_SIG_ENTRY_VERSION_MASKED) != 0u) {
@@ -1773,38 +2032,44 @@ uint32_t hex_hexsig_match_fn_candidates(
       mkind = HEX_SIG_CAND_MATCH_FULL;
     }
 
+    HexSigCandidate cand{};
+    cand.name_off = e.name_off;
+    cand.name_len = static_cast<uint32_t>(e.name_len);
+    cand.confidence = conf;
+    cand.match_kind = mkind;
+    cand.prologue_len = e.prologue_len;
+    cand.entry_index = entry_idx;
+
     // Deduplicate by symbol name, keeping highest-ranked candidate
     for (uint32_t k = 0u; k < collected_count; ++k) {
       if (equal_pool_names(str_pool, str_pool_len,
                            collected[k].name_off, static_cast<uint16_t>(collected[k].name_len),
                            e.name_off, e.name_len)) {
-        const bool better = (e.prologue_len > collected[k].prologue_len) ||
-                            (e.prologue_len == collected[k].prologue_len &&
-                             ((mkind == HEX_SIG_CAND_MATCH_FULL && collected[k].match_kind != HEX_SIG_CAND_MATCH_FULL) ||
-                              (mkind == collected[k].match_kind && conf > collected[k].confidence)));
-        if (better) {
-          collected[k].confidence = conf;
-          collected[k].match_kind = mkind;
-          collected[k].prologue_len = e.prologue_len;
-          collected[k].entry_index = entry_idx;
+        if (candidate_is_better(cand, collected[k])) {
+          collected[k] = cand;
         }
         return;
       }
     }
 
     if (collected_count < kMaxCollected) {
-      collected[collected_count].name_off = e.name_off;
-      collected[collected_count].name_len = static_cast<uint32_t>(e.name_len);
-      collected[collected_count].confidence = conf;
-      collected[collected_count].match_kind = mkind;
-      collected[collected_count].prologue_len = e.prologue_len;
-      collected[collected_count].entry_index = entry_idx;
-      ++collected_count;
+      collected[collected_count++] = cand;
+    } else {
+      // Retain top-32 by score rather than truncating unsorted
+      uint32_t worst_idx = 0u;
+      for (uint32_t k = 1u; k < kMaxCollected; ++k) {
+        if (candidate_is_better(collected[worst_idx], collected[k])) {
+          worst_idx = k;
+        }
+      }
+      if (candidate_is_better(cand, collected[worst_idx])) {
+        collected[worst_idx] = cand;
+      }
     }
   };
 
   const bool use_hash_prefilter =
-      ((flags & HEX_SIG_FLAG_HASH_PREFILTER) != 0u) && (g_index_count == g_pack.entry_count);
+      ((flags & HEX_SIG_FLAG_HASH_PREFILTER) != 0u) && g_index_complete;
 
   if (use_hash_prefilter) {
     uint8_t best_exact_plen = 0u;
@@ -1835,10 +2100,9 @@ uint32_t hex_hexsig_match_fn_candidates(
         best_exact_plen = span.prologue_len;
       }
     }
-    if (collected_count == 0u && g_masked_count > 0u) {
-      for (uint32_t mi = 0u; mi < g_masked_count; ++mi) {
-        collect_entry(g_masked_indices[mi]);
-      }
+    // Always evaluate wildcard / version-masked entries so shorter exact entries cannot shadow longer masked entries.
+    for (uint32_t mi = 0u; mi < g_masked_count; ++mi) {
+      collect_entry(g_masked_indices[mi]);
     }
   } else {
     for (uint32_t i = 0u; i < g_pack.entry_count; ++i) {
@@ -1850,22 +2114,8 @@ uint32_t hex_hexsig_match_fn_candidates(
   for (uint32_t i = 1u; i < collected_count; ++i) {
     const HexSigCandidate key = collected[i];
     uint32_t j = i;
-    while (j > 0u) {
-      const HexSigCandidate& prev = collected[j - 1u];
-      const bool key_full = (key.match_kind == HEX_SIG_CAND_MATCH_FULL);
-      const bool prev_full = (prev.match_kind == HEX_SIG_CAND_MATCH_FULL);
-      bool key_better = false;
-      if (key.prologue_len != prev.prologue_len) {
-        key_better = key.prologue_len > prev.prologue_len;
-      } else if (key_full != prev_full) {
-        key_better = key_full;
-      } else if (key.confidence != prev.confidence) {
-        key_better = key.confidence > prev.confidence;
-      } else {
-        key_better = key.entry_index < prev.entry_index;
-      }
-      if (!key_better) break;
-      collected[j] = prev;
+    while (j > 0u && candidate_is_better(key, collected[j - 1u])) {
+      collected[j] = collected[j - 1u];
       --j;
     }
     collected[j] = key;

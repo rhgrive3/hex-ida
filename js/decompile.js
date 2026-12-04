@@ -16,6 +16,7 @@ import { recordWasmCall } from './core/wasm-telemetry.js';
 import { liftReexecutableLines } from './decompiler/ida-style.js';
 import { extractInferredParamStructs, mergeInferredStructLayouts } from './decompiler/ida-pointers.js';
 import { applyWasmUserOverlay, hasOverlayWork } from './decompiler/wasm-user-overlay.js';
+import { buildRenderProvenance } from './decompiler/phase8/render-provenance.js';
 export { optimizeSemanticDecompilation } from './decompiler/pipeline.js';
 
 export * from './decompile-base.js';
@@ -222,39 +223,96 @@ export function normalizeStackSlotAliases(inputLines) {
   const localIdentRe = /\b(local_(p?)([0-9A-Fa-f]+))\b/g;
   const simpleDeclRe = /^\s*(?:(?:const|volatile|register|static)\s+)*(?:(?:unsigned|signed|long|short|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*)*\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*(?:\/\/.*)?$/;
 
+  const transformCodeOutsideLiteralsAndComments = (text, fn, stateRef) => {
+    let outStr = '';
+    let codeStart = -1;
+    let i = 0;
+    const flushCode = (endIdx) => {
+      if (codeStart >= 0 && endIdx > codeStart) {
+        outStr += fn(text.slice(codeStart, endIdx));
+      }
+      codeStart = -1;
+    };
+    while (i < text.length) {
+      const ch = text[i];
+      const next = text[i + 1];
+      if (stateRef.inBlockComment) {
+        if (ch === '*' && next === '/') {
+          outStr += '*/';
+          stateRef.inBlockComment = false;
+          i += 2;
+          continue;
+        }
+        outStr += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '/' && next === '/') {
+        flushCode(i);
+        outStr += text.slice(i);
+        i = text.length;
+        break;
+      }
+      if (ch === '/' && next === '*') {
+        flushCode(i);
+        outStr += '/*';
+        stateRef.inBlockComment = true;
+        i += 2;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        flushCode(i);
+        const quote = ch;
+        let j = i + 1;
+        while (j < text.length) {
+          if (text[j] === '\\' && j + 1 < text.length) { j += 2; continue; }
+          if (text[j] === quote) { j += 1; break; }
+          j += 1;
+        }
+        outStr += text.slice(i, j);
+        i = j;
+        continue;
+      }
+      if (codeStart < 0) codeStart = i;
+      i += 1;
+    }
+    flushCode(text.length);
+    return outStr;
+  };
+
+  const scanState = { inBlockComment: false };
   for (const line of inputLines) {
     const text = getText(line);
-    let m;
-    varIdentRe.lastIndex = 0;
-    while ((m = varIdentRe.exec(text)) !== null) {
-      const hex = normHex(m[2]);
-      if (!varByHex.has(hex)) varByHex.set(hex, m[1]);
-    }
-    localIdentRe.lastIndex = 0;
-    while ((m = localIdentRe.exec(text)) !== null) {
-      const full = m[1];
-      const isPositivePrefix = m[2] === 'p';
-      const rawHex = m[3];
-      if (!isPositivePrefix) {
-        // `local_<HEX>` (without `p`) is a negative stack slot matching `var_<HEX>`.
-        const hex = normHex(rawHex);
-        if (!negLocalByHex.has(hex)) negLocalByHex.set(hex, new Set());
-        negLocalByHex.get(hex).add(full);
-      } else if (rawHex.length === 16) {
-        // `local_p<16-hex>` with bit 63 set is a 64-bit two's-complement negative offset
-        // (e.g. `local_pFFFFFFFFFFFFFFF0` == `-0x10` -> `var_10`). Keep genuine positive
-        // `local_p<HEX>` slots strictly distinct from negative `var_<HEX>` slots.
-        try {
-          const val = BigInt(`0x${rawHex}`);
-          if (val >= 0x8000000000000000n && val <= 0xFFFFFFFFFFFFFFFFn) {
-            const magHex = normHex((0x10000000000000000n - val).toString(16));
-            twosCompNegLocals.set(full, magHex);
+    transformCodeOutsideLiteralsAndComments(text, (codeSeg) => {
+      let m;
+      varIdentRe.lastIndex = 0;
+      while ((m = varIdentRe.exec(codeSeg)) !== null) {
+        const hex = normHex(m[2]);
+        if (!varByHex.has(hex)) varByHex.set(hex, m[1]);
+      }
+      localIdentRe.lastIndex = 0;
+      while ((m = localIdentRe.exec(codeSeg)) !== null) {
+        const full = m[1];
+        const isPositivePrefix = m[2] === 'p';
+        const rawHex = m[3];
+        if (!isPositivePrefix) {
+          const hex = normHex(rawHex);
+          if (!negLocalByHex.has(hex)) negLocalByHex.set(hex, new Set());
+          negLocalByHex.get(hex).add(full);
+        } else if (rawHex.length === 16) {
+          try {
+            const val = BigInt(`0x${rawHex}`);
+            if (val >= 0x8000000000000000n && val <= 0xFFFFFFFFFFFFFFFFn) {
+              const magHex = normHex((0x10000000000000000n - val).toString(16));
+              twosCompNegLocals.set(full, magHex);
+            }
+          } catch {
+            // Ignore unparseable hex tokens.
           }
-        } catch {
-          // Ignore unparseable hex tokens.
         }
       }
-    }
+      return codeSeg;
+    }, scanState);
     const dm = simpleDeclRe.exec(text);
     if (dm && /^var_[0-9A-Fa-f]+$/.test(dm[1])) {
       varDeclared.add(dm[1]);
@@ -277,6 +335,7 @@ export function normalizeStackSlotAliases(inputLines) {
 
   const emittedVarDecls = new Set(varDeclared);
   const out = [];
+  const replaceState = { inBlockComment: false };
   for (const line of inputLines) {
     const text = getText(line);
     const dm = simpleDeclRe.exec(text);
@@ -287,7 +346,11 @@ export function normalizeStackSlotAliases(inputLines) {
       }
       emittedVarDecls.add(targetVar);
     }
-    const replaced = text.replace(/\blocal_p?[0-9A-Fa-f]+\b/g, (tok) => aliasMap.get(tok) ?? tok);
+    const replaced = transformCodeOutsideLiteralsAndComments(
+      text,
+      (codeSeg) => codeSeg.replace(/\blocal_p?[0-9A-Fa-f]+\b/g, (tok) => aliasMap.get(tok) ?? tok),
+      replaceState,
+    );
     if (typeof line === 'string') {
       out.push(replaced);
     } else if (line && typeof line === 'object') {
@@ -593,11 +656,11 @@ function rebuildLiftedSourceMap(liftedLines, origSourceMap) {
   let seenSig = false;
   let lineNo = 0;
   for (const line of liftedLines) {
+    lineNo += 1;
     if (!line || typeof line !== 'object') continue;
     const kind = line.kind || 'stmt';
     if (kind === 'sig') seenSig = true;
     if (!seenSig) continue;
-    lineNo += 1;
     const addresses = Array.isArray(line.source?.addresses)
       ? line.source.addresses.slice()
       : (line.addr != null ? [line.addr] : []);
@@ -678,12 +741,25 @@ function applyFallbackStackFrameLift(res, model, opts) {
     const rendered = renderLiftedLines(lifted.lines);
     if (!rendered.trim()) return res;
     const rebuiltSourceMap = rebuildLiftedSourceMap(lifted.lines, res.sourceMap);
-    return {
+    const updated = {
       ...res,
       pseudocode: rendered,
       lines: lifted.lines,
       sourceMap: rebuiltSourceMap,
     };
+    if (res.renderProvenance != null) {
+      try {
+        updated.renderProvenance = buildRenderProvenance({
+          result: updated,
+          snapshotId: res.renderProvenance?.snapshotId ?? null,
+          budget: opts?.renderProvenanceBudget,
+          shouldAbort: opts?.shouldAbort,
+        });
+      } catch {
+        delete updated.renderProvenance;
+      }
+    }
+    return updated;
   } catch {
     return res;
   }

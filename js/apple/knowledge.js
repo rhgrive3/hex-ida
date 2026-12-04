@@ -524,12 +524,28 @@ export function parseAppleCodeSignature(input, options = {}) {
   if (length < 12 || length > dataSize) return malformedSignature('superblob-length-invalid', { magic, provenance });
   if (count > MAX_SIGNATURE_BLOBS || count > Math.floor((length - 12) / 8)) return malformedSignature('superblob-count-invalid', { magic, provenance });
   const indexEnd = 12 + count * 8;
+  const KNOWN_BLOB_MAGICS = new Set([
+    0xfade0c00, // CSMAGIC_REQUIREMENT
+    0xfade0c01, // CSMAGIC_REQUIREMENTS
+    0xfade0c02, // CSMAGIC_CODEDIRECTORY
+    0xfade0c05, // CSMAGIC_EMBEDDED_LAUNCH_CONSTRAINT
+    0xfade0cc0, // CSMAGIC_EMBEDDED_SIGNATURE
+    0xfade0cc1, // CSMAGIC_DETACHED_SIGNATURE
+    0xfade0b01, // CSMAGIC_BLOBWRAPPER
+    0xfade0b02, // CSMAGIC_EMBEDDED_SIGNATURE_OLD
+    0xfade7171, // CSMAGIC_EMBEDDED_ENTITLEMENTS
+    0xfade7172, // CSMAGIC_EMBEDDED_DER_ENTITLEMENTS
+  ]);
   const blobs = [];
   const codeDirectories = [];
   const ranges = [];
+  const seenTypes = new Set();
+  let hasUnsupportedBlobMagic = false;
   for (let index = 0; index < count; index++) {
     const entry = 12 + index * 8;
     const type = view.getUint32(entry, false);
+    if (seenTypes.has(type)) return malformedSignature('blob-type-duplicate', { magic, provenance, blobIndex: index, type });
+    seenTypes.add(type);
     const relativeOffset = view.getUint32(entry + 4, false);
     if (relativeOffset < indexEnd || relativeOffset > length - 8) return malformedSignature('blob-offset-invalid', { magic, provenance, blobIndex: index });
     const blobOffset = relativeOffset;
@@ -541,6 +557,10 @@ export function parseAppleCodeSignature(input, options = {}) {
     ranges.push(range);
     const blob = { index, type, offset: relativeOffset, magic: blobMagic, length: blobLength, provenance: { indexOffset: containerOffset + BigInt(dataOffset + entry), blobOffset: containerOffset + BigInt(dataOffset + blobOffset) } };
     blobs.push(blob);
+    if (!KNOWN_BLOB_MAGICS.has(blobMagic)) {
+      hasUnsupportedBlobMagic = true;
+      continue;
+    }
     if (blobMagic !== CSMAGIC_CODEDIRECTORY) continue;
     if (blobLength < 44) return malformedSignature('code-directory-truncated', { magic, provenance, blobIndex: index });
     const version = view.getUint32(blobOffset + 8, false);
@@ -643,6 +663,7 @@ export function parseAppleCodeSignature(input, options = {}) {
       provenance: { blobOffset: containerOffset + BigInt(dataOffset + blobOffset), directoryOffset: containerOffset + BigInt(dataOffset + blobOffset) },
     });
   }
+  if (hasUnsupportedBlobMagic) return signatureResult('unsupported', { complete: false, reasons: ['unsupported-blob-magic'], magic, length, count, blobs, codeDirectories, provenance });
   if (!codeDirectories.length) return signatureResult('unsupported', { complete: false, reasons: ['code-directory-missing'], magic, length, count, blobs, codeDirectories, provenance });
   return signatureResult('structurally-valid', { magic, length, count, blobs, codeDirectories, provenance });
 }

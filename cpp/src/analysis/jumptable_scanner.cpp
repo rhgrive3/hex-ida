@@ -173,7 +173,56 @@ uint32_t hex_scan_arm64_jumptables(
         }
       }
 
-      // 2b. Relative base VA resolution for add_rn / add_rm (computed jump table or PIC base)
+      // 2b. Table base VA resolution first (handles shared-base PIC jump tables where
+      //     table_reg == add_rn/add_rm without letting base_va steal the adrp/adr).
+      if (has_load && !has_table_va && table_adrp_reg != kUnknownReg) {
+        if (!has_pending_add) {
+          uint8_t rd = 0u;
+          uint8_t rn = 0u;
+          uint32_t imm = 0u;
+          if (hex::arm64::is_add_imm(iw, rd, rn, imm) && rd == table_reg) {
+            has_pending_add = true;
+            pending_add_imm = imm;
+            table_adrp_reg = rn;
+            continue;
+          }
+        }
+
+        uint8_t rd2 = 0u;
+        int64_t page_delta = 0;
+        if (hex::arm64::is_adrp(iw, rd2, page_delta) && rd2 == table_adrp_reg) {
+          const uint64_t pc = text_va + static_cast<uint64_t>(insn_off);
+          const uint64_t add_off = has_pending_add ? static_cast<uint64_t>(pending_add_imm) : 0ULL;
+          table_va = (pc & ~0xFFFULL) + static_cast<uint64_t>(page_delta) + add_off;
+          has_table_va = true;
+          flags |= kFlagHasTableVa;
+          if (has_rel_add && !has_base_va && (table_reg == add_rn || table_reg == add_rm)) {
+            base_va = table_va;
+            has_base_va = true;
+            if (table_reg == add_rn) add_rn = kUnknownReg;
+            if (table_reg == add_rm) add_rm = kUnknownReg;
+          }
+          continue;
+        }
+
+        int64_t adr_delta = 0;
+        if (hex::arm64::is_adr(iw, rd2, adr_delta) && rd2 == table_adrp_reg) {
+          const uint64_t pc = text_va + static_cast<uint64_t>(insn_off);
+          const uint64_t add_off = has_pending_add ? static_cast<uint64_t>(pending_add_imm) : 0ULL;
+          table_va = pc + static_cast<uint64_t>(adr_delta) + add_off;
+          has_table_va = true;
+          flags |= kFlagHasTableVa;
+          if (has_rel_add && !has_base_va && (table_reg == add_rn || table_reg == add_rm)) {
+            base_va = table_va;
+            has_base_va = true;
+            if (table_reg == add_rn) add_rn = kUnknownReg;
+            if (table_reg == add_rm) add_rm = kUnknownReg;
+          }
+          continue;
+        }
+      }
+
+      // 3. Relative base VA resolution for add_rn / add_rm (computed jump table or distinct PIC base)
       if (has_rel_add && !has_base_va) {
         const uint8_t cand_base_reg = (base_adrp_reg != kUnknownReg) ? base_adrp_reg : kUnknownReg;
         uint8_t rd_b = 0u;
@@ -225,42 +274,6 @@ uint32_t hex_scan_arm64_jumptables(
             base_adrp_reg = kUnknownReg;
             continue;
           }
-        }
-      }
-
-      // 3. Table base VA resolution: (adrp + add_imm) or standalone adrp / adr
-      if (has_load && !has_table_va && table_adrp_reg != kUnknownReg) {
-        if (!has_pending_add) {
-          uint8_t rd = 0u;
-          uint8_t rn = 0u;
-          uint32_t imm = 0u;
-          if (hex::arm64::is_add_imm(iw, rd, rn, imm) && rd == table_reg) {
-            has_pending_add = true;
-            pending_add_imm = imm;
-            table_adrp_reg = rn;
-            continue;
-          }
-        }
-
-        uint8_t rd2 = 0u;
-        int64_t page_delta = 0;
-        if (hex::arm64::is_adrp(iw, rd2, page_delta) && rd2 == table_adrp_reg) {
-          const uint64_t pc = text_va + static_cast<uint64_t>(insn_off);
-          const uint64_t add_off = has_pending_add ? static_cast<uint64_t>(pending_add_imm) : 0ULL;
-          table_va = (pc & ~0xFFFULL) + static_cast<uint64_t>(page_delta) + add_off;
-          has_table_va = true;
-          flags |= kFlagHasTableVa;
-          continue;
-        }
-
-        int64_t adr_delta = 0;
-        if (hex::arm64::is_adr(iw, rd2, adr_delta) && rd2 == table_adrp_reg) {
-          const uint64_t pc = text_va + static_cast<uint64_t>(insn_off);
-          const uint64_t add_off = has_pending_add ? static_cast<uint64_t>(pending_add_imm) : 0ULL;
-          table_va = pc + static_cast<uint64_t>(adr_delta) + add_off;
-          has_table_va = true;
-          flags |= kFlagHasTableVa;
-          continue;
         }
       }
 

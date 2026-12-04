@@ -33,6 +33,12 @@ function pruneCancelledRequestsBefore(minEpoch) {
   }
 }
 
+function pruneInactiveCancelledJobs() {
+  for (const jid of [...cancelledJobIds]) {
+    if (!activeJobIds.has(jid)) cancelledJobIds.delete(jid);
+  }
+}
+
 function isCancelled(requestId, epoch, id) {
   if (epoch != null && epoch < currentEpoch) return true;
   if (id != null && cancelledJobIds.has(id)) return true;
@@ -45,7 +51,7 @@ async function handleTask(msg) {
   if (epoch != null && epoch > currentEpoch) {
     currentEpoch = epoch;
     pruneCancelledRequestsBefore(currentEpoch);
-    cancelledJobIds.clear();
+    pruneInactiveCancelledJobs();
   }
   if (id != null) activeJobIds.add(id);
   try {
@@ -134,12 +140,12 @@ self.onmessage = function onScanWorkerMessage(event) {
       if (msg.epoch + 1 > currentEpoch) {
         currentEpoch = msg.epoch + 1;
         pruneCancelledRequestsBefore(currentEpoch);
-        cancelledJobIds.clear();
+        pruneInactiveCancelledJobs();
       }
     } else {
       currentEpoch++;
       pruneCancelledRequestsBefore(currentEpoch);
-      cancelledJobIds.clear();
+      for (const jid of activeJobIds) cancelledJobIds.add(jid);
     }
     return;
   }

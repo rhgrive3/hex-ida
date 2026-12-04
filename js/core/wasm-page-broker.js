@@ -38,8 +38,8 @@ function makeBrokerError(code, message, extra = {}) {
  * @returns {number}
  */
 function alignUp(value, align) {
-  const mask = align - 1;
-  return ((value + mask) & ~mask) >>> 0;
+  const step = Math.max(1, align);
+  return Math.ceil(value / step) * step;
 }
 
 export class WasmPageBroker {
@@ -181,10 +181,11 @@ export class WasmPageBroker {
    * @param {number} [align]
    */
   acquire(bytes, tag = 'lease', align = 8) {
-    const size = Math.max(0, Math.ceil(Number(bytes)));
-    if (!Number.isFinite(size)) {
+    const rawSize = Number(bytes);
+    if (!Number.isFinite(rawSize) || rawSize < 0) {
       throw makeBrokerError('WASM_MEMORY_INVALID_SIZE', `Invalid lease size: ${bytes}`, { tag });
     }
+    const size = Math.ceil(rawSize);
     const powerAlign = align >= 1 && (align & (align - 1)) === 0 ? align : 8;
     const ptr = alignUp(this._cursor, powerAlign);
     const end = ptr + size;
@@ -218,7 +219,10 @@ export class WasmPageBroker {
       /** @returns {Uint32Array} */
       u32() {
         assertActive();
-        return new Uint32Array(broker._memory.buffer, ptr, size >>> 2);
+        if ((ptr % 4) !== 0) {
+          throw makeBrokerError('WASM_LEASE_UNALIGNED', `Lease "${tag}" pointer 0x${ptr.toString(16)} is not 4-byte aligned for u32()`, { tag, ptr });
+        }
+        return new Uint32Array(broker._memory.buffer, ptr, Math.floor(size / 4));
       },
       /** @returns {DataView} */
       dataView() {

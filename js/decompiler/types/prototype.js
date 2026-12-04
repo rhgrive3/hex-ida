@@ -351,8 +351,8 @@ function abiContext(opts = {}) {
     : identity;
   const supported = validation.supported === true;
   const registryGeneration = supported ? abiPluginRegistryGeneration(plugin) : null;
-  const cacheKey = supported && registryGeneration != null ? plugin : null;
-  let meta = supported ? ARCH_META_CACHE.get(cacheKey) || null : null;
+  const cacheKey = supported && registryGeneration != null && plugin && typeof plugin === 'object' ? plugin : null;
+  let meta = cacheKey ? ARCH_META_CACHE.get(cacheKey) || null : null;
   if (!meta) {
     let architecture = null;
     try { if (supported) architecture = architecturePluginV2(plugin.architectureId); } catch { architecture = null; }
@@ -377,7 +377,7 @@ function abiContext(opts = {}) {
       }
     }
     meta = { aliases, stackPointers };
-    if (supported) ARCH_META_CACHE.set(cacheKey, meta);
+    if (cacheKey) ARCH_META_CACHE.set(cacheKey, meta);
   }
   const canonical = (reg) => meta.aliases.get(String(reg || '').toLowerCase()) || String(reg || '');
   return {
@@ -633,7 +633,7 @@ function registerArguments(ir, types, opts, ctx) {
     seen.add(reg);
     const recovered = types?.values?.get?.(value.id) || null;
     const abiClass = String(candidate.abiClass || '').toLowerCase();
-    const bank = /fp|float|sse|vector/.test(abiClass) ? 'fp' : 'integer';
+    const bank = isFpAbiClass(abiClass) ? 'fp' : 'integer';
     const fallbackIndex = candidate.bankIndex == null ? out.length : candidate.bankIndex;
     out.push({
       index:null, bankIndex:candidate.bankIndex, reg, abiClass:candidate.abiClass || bank,
@@ -761,7 +761,13 @@ function entryStackArguments(ir, types, ctx, opts = {}) {
     if (!ctx.stackPointers.has(baseReg)) continue;
     const entrySp = entrySpByBase.get(baseReg) ?? null;
     if (!entrySp || inst.loc.frameEpoch !== entrySp.id || inst.loc.disp == null) continue;
-    const disp = BigInt(inst.loc.disp);
+    let disp = null;
+    if (typeof inst.loc.disp === 'bigint') disp = inst.loc.disp;
+    else if (typeof inst.loc.disp === 'number' && Number.isSafeInteger(inst.loc.disp)) disp = BigInt(inst.loc.disp);
+    else if (typeof inst.loc.disp === 'string' && /^-?(?:0x[0-9a-fA-F]+|\d+)$/.test(inst.loc.disp.trim())) {
+      try { disp = BigInt(inst.loc.disp.trim()); } catch { disp = null; }
+    }
+    if (disp == null) continue;
     if (disp < layout.firstStackArgumentOffset || inst.memUse?.kind !== 'entry') continue;
     const key = inst.loc.key || `${baseReg}:${disp}`;
     if (byKey.has(key)) continue;

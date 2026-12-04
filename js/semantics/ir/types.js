@@ -15,10 +15,12 @@ import {
   uniqueStrings,
 } from './common.js';
 
-export function createSemanticMachineType(input, seenTypes = new WeakSet()) {
+export function createSemanticMachineType(input, seenTypes = new WeakSet(), depth = 0) {
+  if (depth > 1) fail('semantic-ir-invalid-vector-element-type');
   input = object(input, 'semantic-ir-invalid-machine-type');
   assertAllowedKeys(input, new Set(['kind', 'widthBits', 'format', 'laneCount', 'elementType', 'addressSpace']), 'semantic-ir-unexpected-machine-type-field');
   const kind = enumValue(input.kind, SEMANTIC_SETS.machineTypes, 'semantic-ir-invalid-machine-type-kind');
+  if (depth > 0 && (kind === 'vector' || kind === 'address')) fail('semantic-ir-invalid-vector-element-type');
   /*
    * Vector element types must be flat: nesting is validated AFTER recursion,
    * so a self-referential (or deeply nested) `elementType` exhausts the call
@@ -33,14 +35,13 @@ export function createSemanticMachineType(input, seenTypes = new WeakSet()) {
   } else if (kind === 'float') {
     out = { kind, widthBits: positiveInteger(input.widthBits, 'semantic-ir-invalid-width'), format: nonEmpty(input.format, 'semantic-ir-float-format-required') };
   } else if (kind === 'vector') {
-    // Reject disallowed nesting before descending. Otherwise a long chain of
-    // distinct vector objects can exhaust the call stack before the existing
-    // post-recursion shape check runs (#5855).
+    // Reject disallowed nesting before descending (including untrimmed kinds).
     const elementType = input.elementType;
-    if (elementType?.kind === 'vector' || elementType?.kind === 'address') {
+    const elementKind = typeof elementType?.kind === 'string' ? elementType.kind.trim() : null;
+    if (elementKind === 'vector' || elementKind === 'address') {
       fail('semantic-ir-invalid-vector-element-type');
     }
-    out = { kind, laneCount: positiveInteger(input.laneCount, 'semantic-ir-invalid-vector-lane-count'), elementType: createSemanticMachineType(elementType, seenTypes) };
+    out = { kind, laneCount: positiveInteger(input.laneCount, 'semantic-ir-invalid-vector-lane-count'), elementType: createSemanticMachineType(elementType, seenTypes, depth + 1) };
   } else if (kind === 'predicate') {
     out = { kind, widthBits: positiveInteger(input.widthBits, 'semantic-ir-invalid-width') };
     if (input.laneCount != null) out.laneCount = positiveInteger(input.laneCount, 'semantic-ir-invalid-predicate-lane-count');

@@ -179,11 +179,13 @@ export function publishELFRelocationTargets(image) {
     const addend = relocationBigInt(relocation?.addend);
 
     if (type === R_AARCH64_RELATIVE && symbolIndex === 0 && addend != null) {
-      target = addend;
+      target = BigInt.asUintN(64, addend);
     } else if (AARCH64_ABSOLUTE_POINTER_RELOCATIONS.has(type) && symbolIndex > 0) {
       symbol = symbolForRelocation(relocation, indexes);
       const symbolAddress = relocationBigInt(symbol?.address);
       if (symbol?.defined !== true || symbolAddress == null) continue;
+      if (symbol.kind === 'indirect-function' || symbol.type === 10 || symbol.kind === 'tls' || symbol.type === 6) continue;
+      if (symbol.sectionIndex === 0xfff2) continue;
       target = BigInt.asUintN(64, symbolAddress + (addend ?? 0n));
     } else {
       continue;

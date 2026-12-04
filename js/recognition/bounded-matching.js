@@ -4,6 +4,16 @@ function isValidConfidence(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
 }
 
+function compareIds(a, b) {
+  if (a === b) return 0;
+  if (typeof a === typeof b) return a < b ? -1 : 1;
+  if ((typeof a === 'bigint' || typeof a === 'number') && (typeof b === 'bigint' || typeof b === 'number')) {
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  const sa = String(a), sb = String(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
 function candidateComponents(candidates, budget) {
   const left = new Map(), right = new Map();
   // #8914: the public matcher accepts arbitrary iterable / generator
@@ -48,7 +58,7 @@ function candidateComponents(candidates, budget) {
     }
   }
   const seenLeft = new Set(), seenRight = new Set(), components = [];
-  for (const start of [...left.keys()].sort((a,b)=>a-b)) {
+  for (const start of [...left.keys()].sort(compareIds)) {
     if (seenLeft.has(start)) continue;
     const queue = [{ side:'left', id:start }], edges = new Set();
     seenLeft.add(start);
@@ -61,7 +71,7 @@ function candidateComponents(candidates, budget) {
         if (!seenRight.has(c.j)) { seenRight.add(c.j); queue.push({ side:'right', id:c.j }); }
       }
     }
-     components.push([...edges].sort((a,b)=>a.i-b.i || a.j-b.j));
+     components.push([...edges].sort((a,b)=>compareIds(a.i, b.i) || compareIds(a.j, b.j)));
    }
    return { components, admissionTruncated };
  }
@@ -73,8 +83,8 @@ function componentShape(candidates) {
 }
 
 function maximumWeightComponent(candidates, budget) {
-  const leftIds = [...new Set(candidates.map((c)=>c.i))].sort((a,b)=>a-b);
-  const rightIds = [...new Set(candidates.map((c)=>c.j))].sort((a,b)=>a-b);
+  const leftIds = [...new Set(candidates.map((c)=>c.i))].sort(compareIds);
+  const rightIds = [...new Set(candidates.map((c)=>c.j))].sort(compareIds);
   const leftIndex = new Map(leftIds.map((id,k)=>[id,k]));
   const rightIndex = new Map(rightIds.map((id,k)=>[id,k]));
   const source = 0, leftBase = 1, rightBase = leftBase + leftIds.length, sink = rightBase + rightIds.length;
@@ -137,7 +147,7 @@ export function solveCandidateMatching(candidates = [], budget = createMatchBudg
     if (solved.truncated) { markAmbiguous(budget.reason || 'solver-budget'); continue; }
     selected.push(...solved.selected);
   }
-  selected.sort((a,b)=>a.i-b.i || a.j-b.j);
+  selected.sort((a,b)=>compareIds(a.i, b.i) || compareIds(a.j, b.j));
   return { selected, ambiguousLeft, ambiguousRight, truncatedComponents, budget:budget.snapshot() };
 }
 

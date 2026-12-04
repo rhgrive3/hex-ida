@@ -43,7 +43,7 @@ export function mapDyldRuntimeAddress(image, value, slideValue = null) {
   const unslidAddress = runtimeAddress >= slide ? runtimeAddress - slide : null;
   const lookupAddress = slide === imageSlide
     ? runtimeAddress
-    : (unslidAddress != null ? unslidAddress + imageSlide : null);
+    : (unslidAddress != null && unslidAddress <= MAX_U64 - imageSlide ? unslidAddress + imageSlide : null);
   const segment = lookupAddress == null ? null : ((image.segments || []).find((entry) => {
     const start = BigInt(entry.address ?? 0n);
     const size = BigInt(entry.fileSize ?? entry.size ?? 0n);
@@ -54,19 +54,34 @@ export function mapDyldRuntimeAddress(image, value, slideValue = null) {
   const segmentAddress = BigInt(segment.address);
   const fileOffset = BigInt(segment.fileOffset ?? 0n) + (lookupAddress - segmentAddress);
   const slideDelta = slide - imageSlide;
+  const shiftU64 = (addr, isNull = false) => {
+    if (addr == null) return null;
+    if (isNull && addr === 0n) return 0n;
+    const shifted = addr + slideDelta;
+    return shifted >= 0n && shifted <= MAX_U64 ? shifted : null;
+  };
   let rebase = null;
   for (const mapping of metadata.mappingWithSlide || []) {
     for (const record of mapping?.slideInfo?.rebases || []) {
+      const isNullTarget = record.targetAddress === 0n;
       if (record.runtimeStorageAddress === lookupAddress) {
-        rebase = { role:'storage', storageAddress:record.storageAddress, targetAddress:record.targetAddress,
-          runtimeStorageAddress:record.runtimeStorageAddress + slideDelta, runtimeTargetAddress:record.runtimeTargetAddress + slideDelta,
-          authenticated:record.authenticated === true };
+        const nextStorage = shiftU64(record.runtimeStorageAddress, false);
+        const nextTarget = shiftU64(record.runtimeTargetAddress, isNullTarget);
+        if (nextStorage != null && (nextTarget != null || record.runtimeTargetAddress == null)) {
+          rebase = { role:'storage', storageAddress:record.storageAddress, targetAddress:record.targetAddress,
+            runtimeStorageAddress:nextStorage, runtimeTargetAddress:nextTarget,
+            authenticated:record.authenticated === true };
+        }
         break;
       }
-      if (record.runtimeTargetAddress === lookupAddress) {
-        rebase = { role:'target', storageAddress:record.storageAddress, targetAddress:record.targetAddress,
-          runtimeStorageAddress:record.runtimeStorageAddress + slideDelta, runtimeTargetAddress:record.runtimeTargetAddress + slideDelta,
-          authenticated:record.authenticated === true };
+      if (!isNullTarget && record.runtimeTargetAddress === lookupAddress) {
+        const nextStorage = shiftU64(record.runtimeStorageAddress, false);
+        const nextTarget = shiftU64(record.runtimeTargetAddress, false);
+        if (nextStorage != null && nextTarget != null) {
+          rebase = { role:'target', storageAddress:record.storageAddress, targetAddress:record.targetAddress,
+            runtimeStorageAddress:nextStorage, runtimeTargetAddress:nextTarget,
+            authenticated:record.authenticated === true };
+        }
         break;
       }
     }

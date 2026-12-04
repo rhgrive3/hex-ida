@@ -312,11 +312,11 @@ export class TypeTransactionManager {
     }
     // Peek first; only mutate stacks/totalBytes/revision after all hooks & snapshot restore succeed
     const tx = this.undoStack[this.undoStack.length - 1];
+    const dirtyCone = this._computeInvalidation(tx.dirtySeeds, options);
     if (this.onAbortInflight) {
       this.onAbortInflight('undo-redo');
     }
     this._loadSnapshot(tx.beforeSnapshot);
-    const dirtyCone = this._computeInvalidation(tx.dirtySeeds, options);
 
     this.undoStack.pop();
     this.totalBytes = Math.max(0, this.totalBytes - (tx.approxBytes || 0));
@@ -342,11 +342,11 @@ export class TypeTransactionManager {
     }
     // Peek first; only mutate stacks/totalBytes/revision after all hooks & snapshot restore succeed
     const tx = this.redoStack[this.redoStack.length - 1];
+    const dirtyCone = this._computeInvalidation(tx.dirtySeeds, options);
     if (this.onAbortInflight) {
       this.onAbortInflight('undo-redo');
     }
     this._loadSnapshot(tx.afterSnapshot);
-    const dirtyCone = this._computeInvalidation(tx.dirtySeeds, options);
 
     this.redoStack.pop();
     this.undoStack.push(tx);

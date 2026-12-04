@@ -140,7 +140,7 @@ export function normalizeRiscvIsaString(input) {
 
 const ELF_ISA_BASE_TOKEN = /^(i|e)(\d+)p(\d+)$/;
 const ELF_ISA_EXTENSION_TOKEN = /^([a-z][a-z0-9]*?)(\d+)p(\d+)$/;
-const ELF_ISA_EXTENSION_ORDER = { m:1, a:2, f:3, d:4, q:5, l:6, c:7, b:8, j:9, k:10, t:11 };
+const ELF_ISA_EXTENSION_ORDER = { m:1, a:2, f:3, d:4, q:5, l:6, c:7, b:8, j:9, k:10, t:11, v:12, h:13 };
 
 function canonicalElfIsaExtensionOrder(name) {
   if (name.length === 1) {
@@ -275,18 +275,21 @@ export function resolveRiscvIsaProfile(metadata, address, options = {}) {
     return start !== null && end !== null && target >= start && target < end;
   }) || null;
   const mappings = Array.isArray(metadata.mappings) ? metadata.mappings : [];
+  let selectedAddress = null;
   for (const mapping of mappings) {
     if (!mapping || typeof mapping !== 'object') continue;
     const mappingAddress = mapping.address == null ? null : strictAddress(mapping.address);
-    if (mappingAddress === null) continue;
-    if (mappingAddress > target) break;
+    if (mappingAddress === null || mappingAddress > target) continue;
     const mappingSectionIndex = mapping.sectionIndex == null ? null : strictIndex(mapping.sectionIndex);
     if (mapping.sectionIndex != null && mappingSectionIndex === null) continue;
     const containingSectionIndex = containingSection?.sectionIndex == null ? null : strictIndex(containingSection.sectionIndex);
     if (containingSection && mappingSectionIndex != null && mappingSectionIndex !== containingSectionIndex) continue;
     if (containingSection && mapping.sectionIndex == null) continue;
     if (!containingSection && Array.isArray(metadata.sections) && metadata.sections.length && mapping.sectionIndex != null) continue;
-    selected = mapping;
+    if (selectedAddress === null || mappingAddress >= selectedAddress) {
+      selectedAddress = mappingAddress;
+      selected = mapping;
+    }
   }
   if (selected?.kind === 'data') return Object.freeze({ code:false, exact:true, evidence:'mapping-symbol-data' });
   if (selected && selected.kind !== 'instruction') return options.allowAssumed === false ? null : fallback;

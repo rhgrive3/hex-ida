@@ -524,9 +524,10 @@ function createMockIndexedDB() {
   });
   assert.equal(ok2, false);
   assert.equal(store1.lastError?.code, 'TOTAL_QUOTA_EXCEEDED');
-  assert.equal(await store1.load('evict_fail_old'), null, 'victim entry should be evicted');
+  // HEX-1334: an entry larger than maxTotalBytes must fail BEFORE evicting existing entries
+  assert.ok(await store1.load('evict_fail_old'), 'existing entry must be preserved when incoming entry exceeds maxTotalBytes');
   const recentsAfterTotalFail = await store1.listRecent({ onlyWithDelta: false, limit: 10 });
-  assert.deepEqual(recentsAfterTotalFail, [], 'evicted entry must be pruned from listRecent() after TOTAL_QUOTA_EXCEEDED');
+  assert.equal(recentsAfterTotalFail.length, 1, 'existing entry must remain in listRecent() after TOTAL_QUOTA_EXCEEDED');
 
   // (a2) Evict existing entries then fail with QuotaExceededError (evictable.length === 0)
   const ls2 = createMemoryLocalStorage({ quotaBytes: 2200 });

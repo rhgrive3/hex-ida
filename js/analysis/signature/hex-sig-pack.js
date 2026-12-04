@@ -133,6 +133,9 @@ export function encodeHsig1Pack({ entries = [], archMask = 0 } = {}) {
     const off = entriesOff + i * HSIG1_ENTRY_SIZE;
 
     const prologueLen = Math.max(4, Math.min(HEXSIG_PATTERN_LEN, e.prologueLen ?? e.length ?? 4));
+    if (arch === HEXSIG_ARCH_ARM64 && (prologueLen & 3) !== 0) {
+      throw new RangeError(`HSIG1: ARM64 prologue_len must be 4-byte aligned (got ${prologueLen})`);
+    }
     const pat = new Uint8Array(HEXSIG_PATTERN_LEN);
     const msk = new Uint8Array(HEXSIG_PATTERN_LEN);
     let hasWildcard = false;
@@ -262,6 +265,9 @@ export function decodeHsig1Pack(blob) {
     }
     if (prologueLen < 4 || prologueLen > HEXSIG_PATTERN_LEN) {
       throw new Error(`HSIG1: invalid prologue_len ${prologueLen}`);
+    }
+    if (arch === HEXSIG_ARCH_ARM64 && (prologueLen & 3) !== 0) {
+      throw new Error(`HSIG1: ARM64 prologue_len must be 4-byte aligned (got ${prologueLen})`);
     }
     if (nameOff >= strPoolLen || nameLen >= strPoolLen - nameOff) {
       throw new Error('HSIG1: entry name out of string pool bounds');

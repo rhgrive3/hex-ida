@@ -41,7 +41,7 @@ import { gunzipWithLimit, computeSha256Hex } from './hexsig-hub-loader.js';
 const HEX_SIG_CAND_MATCH_FULL = 1;
 const HEX_SIG_CAND_MATCH_PROLOGUE = 2;
 const HEX_SIG_CAND_MATCH_VERSION_MASKED = 4;
-const GENERIC_NAME_RE = /^(sub|fn|func|loc|nullsub|j|unk)_[0-9a-f]+$/i;
+const GENERIC_NAME_RE = /^(?:(?:sub|fun|fn|func|loc|nullsub|unk)_[0-9a-f]+|unnamed_.*)$/i;
 const SAFE_PACK_FILE_RE = /^[A-Za-z0-9._-]+\.hsig1\.gz$/;
 const SAFE_STRUCT_FILE_RE = /^[A-Za-z0-9._-]+\.json\.gz$/;
 const SAFE_MANIFEST_FILE_RE = /^[A-Za-z0-9._-]+\.json$/;
@@ -99,24 +99,80 @@ export function normalizeArm64Slice(bytes, maxBytes = 32) {
 }
 
 export function computeArm64TailCrc16(bytes, tailOffset, tailLen) {
-  if (!(bytes instanceof Uint8Array) || tailLen <= 0 || tailOffset < 0 || tailOffset + tailLen > bytes.length) {
+  if (
+    !(bytes instanceof Uint8Array)
+    || !Number.isSafeInteger(tailOffset) || tailOffset < 0
+    || !Number.isSafeInteger(tailLen) || tailLen <= 0
+    || tailOffset + tailLen > bytes.length
+  ) {
     return null;
   }
+  // Normalize continuously across the entire tail window (carrying ADRP register state across 32B boundaries)
+  // with exact parity to C++ compute_normalized_tail_crc16(HEX_SIG_FLAG_CROSS_TOOLCHAIN).
   const normBuf = new Uint8Array(tailLen);
-  let pos = 0;
-  while (pos < tailLen) {
-    const chunk = Math.min(32, tailLen - pos);
-    const sub = bytes.subarray(tailOffset + pos, tailOffset + pos + chunk);
-    const aligned = chunk & ~3;
-    if (aligned >= 4) {
-      const r = hexsigNormalizeArm64Ex(sub.subarray(0, aligned), HEX_SIG_FLAG_CROSS_TOOLCHAIN);
-      if (!r) return null; // fail-closed: never compute CRC over unnormalized raw bytes
-      normBuf.set(r.norm.subarray(0, aligned), pos);
+  const aligned = tailLen & ~3;
+  let adrpRegMask = 0;
+  for (let off = 0; off < aligned; off += 4) {
+    const srcOff = tailOffset + off;
+    const w = (
+      bytes[srcOff]
+      | (bytes[srcOff + 1] << 8)
+      | (bytes[srcOff + 2] << 16)
+      | (bytes[srcOff + 3] << 24)
+    ) >>> 0;
+    let mask = 0xffffffff;
+    if (((w & 0x9f000000) >>> 0) === 0x90000000) {
+      mask = 0x9f00001f;
+      const rd = w & 31;
+      if (rd < 31) adrpRegMask |= (1 << rd);
+    } else if (((w & 0x9f000000) >>> 0) === 0x10000000) {
+      mask = 0x9f00001f;
+      const rd = w & 31;
+      if (rd < 31) adrpRegMask &= ~(1 << rd);
+    } else if (((w & 0x7c000000) >>> 0) === 0x14000000) {
+      mask = 0xfc000000;
+    } else if (((w & 0xff000010) >>> 0) === 0x54000000) {
+      mask = 0xff00001f;
+    } else if (((w & 0x7e000000) >>> 0) === 0x34000000) {
+      mask = 0xff00001f;
+    } else if (((w & 0x7e000000) >>> 0) === 0x36000000) {
+      mask = 0xfff8001f;
+    } else if (((w & 0x3b000000) >>> 0) === 0x18000000) {
+      mask = 0xff00001f;
+      const rd = w & 31;
+      if (rd < 31) adrpRegMask &= ~(1 << rd);
+    } else if (((w & 0x1f800000) >>> 0) === 0x11000000) {
+      const rn = (w >>> 5) & 31;
+      const rd = w & 31;
+      if (rn < 31 && (adrpRegMask & (1 << rn)) !== 0) {
+        mask = 0xff8003ff;
+      }
+      if (rd < 31) adrpRegMask &= ~(1 << rd);
+    } else if (((w & 0x3b000000) >>> 0) === 0x39000000) {
+      const rn = (w >>> 5) & 31;
+      const rt = w & 31;
+      if (rn < 31 && (adrpRegMask & (1 << rn)) !== 0) {
+        mask = 0xffc003ff;
+      }
+      if (rt < 31 && ((w >>> 22) & 3) !== 0) {
+        adrpRegMask &= ~(1 << rt);
+      }
+    } else if (
+      ((w & 0x1f800000) >>> 0) === 0x12800000
+      || ((w & 0x1f000000) >>> 0) === 0x0a000000
+      || ((w & 0x1f000000) >>> 0) === 0x0b000000
+    ) {
+      const rd = w & 31;
+      if (rd < 31) adrpRegMask &= ~(1 << rd);
     }
-    for (let k = aligned; k < chunk; k++) {
-      normBuf[pos + k] = sub[k];
-    }
-    pos += chunk;
+    const nw = (w & mask) >>> 0;
+    normBuf[off] = nw & 0xff;
+    normBuf[off + 1] = (nw >>> 8) & 0xff;
+    normBuf[off + 2] = (nw >>> 16) & 0xff;
+    normBuf[off + 3] = (nw >>> 24) & 0xff;
+  }
+  for (let k = aligned; k < tailLen; k++) {
+    normBuf[k] = bytes[tailOffset + k];
   }
   return crc16Ccitt(normBuf);
 }
@@ -666,7 +722,7 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
   const roData = await loadRodataRegions(backend, regions);
   if (isStale()) return 0;
 
-  const rawFuncs = Array.from(symbols.funcs).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const rawFuncs = Array.from(new Set(symbols.funcs)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const limit = Math.min(rawFuncs.length, opts.maxFunctions || MAX_FUNCTIONS_SCAN);
   const funcList = [];
   for (let i = 0; i < limit; i++) {
@@ -1218,7 +1274,7 @@ export async function runLocalHexSigScan(app, opts = {}) {
     app._hexsigPacksAppliedEpoch = currentEpoch;
   }
 
-  const rawFuncs = Array.from(symbols.funcs).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const rawFuncs = Array.from(new Set(symbols.funcs)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const regions = app.store?.get?.('regions') || [];
   const textRegions = regions.filter((r) => r && r.exec && r.size > 0n);
 
@@ -1322,6 +1378,7 @@ export async function runLocalHexSigScan(app, opts = {}) {
         const cands = mergedCands[i];
         if (!cands || cands.length === 0) continue;
         const va = targets[i].va;
+        if (hsMatchedAddrs.has(va)) continue;
         const top = cands[0];
         const sameLenCount = cands.filter((c) => c.prologueLen === top.prologueLen).length;
         const canDeferVerify = Boolean(dbFuncs && textRegions.length > 0);
@@ -1350,6 +1407,7 @@ export async function runLocalHexSigScan(app, opts = {}) {
         const m = merged[i];
         if (!m || m.ambiguous || !m.name) continue;
         const va = targets[i].va;
+        if (hsMatchedAddrs.has(va)) continue;
         const conf = Math.min(1, m.confidence / 1000);
         if (!m.tailMatched && dbFuncs && ownProp(dbFuncs, m.name) && textRegions.length > 0) {
           pendingPrologueVerify.set(va, { name: m.name, confidence: conf });

@@ -86,6 +86,17 @@ function toHexVa(big) {
 
 /* ── Validators (Fail-Closed per §15) ────────────────────────── */
 
+function strictSafeInt(val) {
+  if (typeof val === 'number') return Number.isSafeInteger(val) ? val : null;
+  if (typeof val === 'string') {
+    const t = val.trim();
+    if (!/^-?(?:0x[0-9a-f]+|\d+)$/i.test(t)) return null;
+    const n = Number(t);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  return null;
+}
+
 export function validateManualSegment(entry, options = {}) {
   const arch = String(options.arch ?? 'arm64').toLowerCase();
   const errors = [];
@@ -94,10 +105,10 @@ export function validateManualSegment(entry, options = {}) {
   }
   const startNum = parseVa(entry.startVa);
   if (startNum == null) errors.push('startVa must be a non-negative integer or hex VA');
-  const byteLen = Number(entry.byteLen);
-  if (!Number.isSafeInteger(byteLen) || byteLen < 1) errors.push('byteLen must be an integer >= 1');
-  const kind = Number(entry.kind);
-  if (!Number.isSafeInteger(kind) || kind < 0 || kind > 7) errors.push('kind must be between 0 (UNDEF) and 7 (ALIGN)');
+  const byteLen = strictSafeInt(entry.byteLen);
+  if (byteLen == null || byteLen < 1) errors.push('byteLen must be an integer >= 1');
+  const kind = strictSafeInt(entry.kind);
+  if (kind == null || kind < 0 || kind > 7) errors.push('kind must be between 0 (UNDEF) and 7 (ALIGN)');
 
   // §15.1 Fail-Closed ARM64 4-byte alignment requirement for CODE segments
   if (kind === MANUAL_SEG_KINDS.CODE && arch.startsWith('arm64')) {
@@ -241,8 +252,8 @@ export function validateCustomAbi(spec) {
   const funcVaNum = parseVa(working.funcVa);
   if (funcVaNum == null) errors.push('funcVa must be a valid VA');
 
-  const spPurgeBytes = Number(working.spPurgeBytes ?? 0);
-  if (!Number.isSafeInteger(spPurgeBytes) || spPurgeBytes < 0 || spPurgeBytes % 16 !== 0) {
+  const spPurgeBytes = working.spPurgeBytes === undefined ? 0 : strictSafeInt(working.spPurgeBytes);
+  if (spPurgeBytes == null || spPurgeBytes < 0 || spPurgeBytes % 16 !== 0) {
     errors.push('spPurgeBytes must be a non-negative 16-byte aligned integer');
   }
 
@@ -304,12 +315,12 @@ export function validateStackSlotOverride(entry) {
   }
   const funcVaNum = parseVa(entry.funcVa ?? '0x0');
   if (funcVaNum == null) errors.push('funcVa must be a valid VA');
-  const spOffset = Number(entry.spOffset);
-  if (!Number.isSafeInteger(spOffset)) errors.push('spOffset must be a safe integer');
-  const byteSize = Number(entry.byteSize);
-  if (!Number.isSafeInteger(byteSize) || byteSize < 1) errors.push('byteSize must be an integer >= 1');
-  const arrayLen = Number(entry.arrayLen ?? 0);
-  if (!Number.isSafeInteger(arrayLen) || arrayLen < 0) errors.push('arrayLen must be >= 0');
+  const spOffset = strictSafeInt(entry.spOffset);
+  if (spOffset == null) errors.push('spOffset must be a safe integer');
+  const byteSize = strictSafeInt(entry.byteSize);
+  if (byteSize == null || byteSize < 1) errors.push('byteSize must be an integer >= 1');
+  const arrayLen = entry.arrayLen === undefined ? 0 : strictSafeInt(entry.arrayLen);
+  if (arrayLen == null || arrayLen < 0) errors.push('arrayLen must be >= 0');
   if (entry.forceSplit && entry.forceMerge) {
     errors.push('forceSplit and forceMerge cannot both be enabled');
   }
@@ -492,10 +503,11 @@ export function createManualRecoveryPopoverController(options = {}) {
     const parsed = parseVa(startVa);
     if (parsed == null) return fail(['startVa must be a valid VA']);
     const normVa = toHexVa(parsed);
+    if (!state.manualSegments.some((s) => s.startVa === normVa)) return { ok: true, changed: false };
     applyMutation((c) => {
       c.manualSegments = c.manualSegments.filter((s) => s.startVa !== normVa);
     });
-    return { ok: true };
+    return { ok: true, changed: true };
   }
 
   function addOrUpdateFuncChunk(entry) {
@@ -515,11 +527,13 @@ export function createManualRecoveryPopoverController(options = {}) {
     if (parsedFunc == null || parsedStart == null) return fail(['funcVa and startVa must be valid VAs']);
     const fVa = toHexVa(parsedFunc);
     const sVa = toHexVa(parsedStart);
+    const existing = state.funcChunks.find((x) => x.funcVa === fVa && x.startVa === sVa);
+    if (!existing || existing.detached === true) return { ok: true, changed: false };
     applyMutation((c) => {
       const idx = c.funcChunks.findIndex((x) => x.funcVa === fVa && x.startVa === sVa);
       if (idx >= 0) c.funcChunks[idx] = { ...c.funcChunks[idx], detached: true };
     });
-    return { ok: true };
+    return { ok: true, changed: true };
   }
 
   function setCustomAbi(spec) {
@@ -537,10 +551,11 @@ export function createManualRecoveryPopoverController(options = {}) {
     const parsed = parseVa(funcVa);
     if (parsed == null) return fail(['funcVa must be a valid VA']);
     const fVa = toHexVa(parsed);
+    if (!state.customAbis.some((a) => a.funcVa === fVa)) return { ok: true, changed: false };
     applyMutation((c) => {
       c.customAbis = c.customAbis.filter((a) => a.funcVa !== fVa);
     });
-    return { ok: true };
+    return { ok: true, changed: true };
   }
 
   function setStackSlotOverride(entry) {
@@ -597,15 +612,16 @@ export function createManualRecoveryPopoverController(options = {}) {
     const src = snapshot && typeof snapshot === 'object' ? snapshot : {};
     undoStack.length = 0;
     redoStack.length = 0;
+    const isObj = (x) => Boolean(x && typeof x === 'object' && !Array.isArray(x));
     state = {
       ...state,
-      manualSegments: Array.isArray(src.manualSegments) ? src.manualSegments.map((x) => ({ ...x })) : [],
-      funcChunks: Array.isArray(src.funcChunks) ? src.funcChunks.map((x) => ({ ...x })) : [],
+      manualSegments: Array.isArray(src.manualSegments) ? src.manualSegments.filter(isObj).map((x) => ({ ...x })) : [],
+      funcChunks: Array.isArray(src.funcChunks) ? src.funcChunks.filter(isObj).map((x) => ({ ...x })) : [],
       customAbis: Array.isArray(src.customAbis)
-        ? src.customAbis.map((x) => ({ ...x, args: Array.isArray(x?.args) ? x.args.map((a) => ({ ...a })) : [] }))
+        ? src.customAbis.filter(isObj).map((x) => ({ ...x, args: Array.isArray(x.args) ? x.args.filter(isObj).map((a) => ({ ...a })) : [] }))
         : [],
-      stackSlotOverrides: Array.isArray(src.stackSlotOverrides) ? src.stackSlotOverrides.map((x) => ({ ...x })) : [],
-      shiftedPtrs: Array.isArray(src.shiftedPtrs) ? src.shiftedPtrs.map((x) => ({ ...x })) : [],
+      stackSlotOverrides: Array.isArray(src.stackSlotOverrides) ? src.stackSlotOverrides.filter(isObj).map((x) => ({ ...x })) : [],
+      shiftedPtrs: Array.isArray(src.shiftedPtrs) ? src.shiftedPtrs.filter(isObj).map((x) => ({ ...x })) : [],
       lastError: null,
       revision: state.revision + 1,
     };

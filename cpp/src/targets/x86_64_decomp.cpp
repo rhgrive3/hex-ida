@@ -502,7 +502,10 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
     uint32_t sv = CEMIT_IR_NO_VAL;
     if (mod == 3u) {
       if (is_high8_reg(d, d.rm, static_cast<uint8_t>(src_w))) return false;
-      sv = b.read_reg(d.rm);
+      const uint32_t raw_sv = b.read_reg(d.rm);
+      if (raw_sv == CEMIT_IR_NO_VAL) return false;
+      sv = b.emit_inst(CEMIT_IR_UNOP, CEMIT_UN_ZEXT, src_w, raw_sv, CEMIT_IR_NO_VAL, 0u, d.pc, true);
+      if (b.oom) return false;
     } else {
       sv = b.read_mem_operand(d, src_w);
     }
@@ -1789,6 +1792,42 @@ static bool can_fuse_cc_for_cmp(uint8_t cmp_opcode, uint8_t cc) {
   return (c >= 0x2u && c <= 0x7u) || (c >= 0xcu && c <= 0xfu);
 }
 
+static bool flags_next_consumer_uses_cf(const GeneralInsn* insns,
+                                      const int32_t* target_idx,
+                                      uint32_t insn_count,
+                                      uint32_t start_idx) {
+  uint32_t k = start_idx;
+  for (uint32_t steps = 0u; steps < 16u; ++steps) {
+    if (k >= insn_count) return false;
+    const GeneralInsn& gi = insns[k];
+    if (gi.is_raw) return false;
+    if (gi.is_leave || gi.is_xchg) {
+      ++k;
+      continue;
+    }
+    const HexX86Decoded& d = gi.d;
+    if (d.kind == HEX_X86_KIND_JCC) {
+      const uint8_t cc = (d.opcode == 0x0fu) ? static_cast<uint8_t>(d.opcode2 & 0x0fu)
+                                             : static_cast<uint8_t>(d.opcode & 0x0fu);
+      return cc == 0x2u || cc == 0x3u;  // jb/jc (CF==1) or jae/jnc (CF==0)
+    }
+    if (is_cmovcc_insn(d) || is_setcc_insn(d)) {
+      const uint8_t cc = static_cast<uint8_t>(d.opcode2 & 0x0fu);
+      return cc == 0x2u || cc == 0x3u;
+    }
+    if (is_adc_sbb_rcl_rcr(gi)) return true;
+    if (kills_all_flags(gi)) return false;
+    if (d.kind == HEX_X86_KIND_RET || d.kind == HEX_X86_KIND_CALL) return false;
+    if (d.kind == HEX_X86_KIND_JMP) {
+      if (target_idx[k] < 0) return false;
+      k = static_cast<uint32_t>(target_idx[k]);
+      continue;
+    }
+    ++k;
+  }
+  return false;
+}
+
 static bool flags_possibly_read_from(const GeneralInsn* insns,
                                      const int32_t* target_idx,
                                      uint32_t insn_count,
@@ -2441,6 +2480,7 @@ HexStatus try_emit_x86_64_general(
     if (is_cmovcc_insn(d)) {
       uses_flags = true;
       if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
+      mark_reg_read(d.reg, abi_id, gpr_used, gpr_written, param_used);
       mark_reg_write(d.reg, gpr_used, gpr_written);
       continue;
     }
@@ -3597,7 +3637,17 @@ HexStatus try_emit_x86_64_general(
       tb.put_str(") ");
       emit_gpr_write_prefix(tb, d.reg, w, true);
       emit_rm_read(tb, d, w, globals, global_count);
-      emit_gpr_write_suffix(tb, w, true);
+      if (w == 32u) {
+        // In x86-64, 32-bit CMOVcc unconditionally zero-extends the destination
+        // register to 64 bits even when the condition is false.
+        tb.put_str("; else ");
+        tb.put_gpr(d.reg);
+        tb.put_str(" = (uint32)");
+        tb.put_gpr(d.reg);
+        tb.put_str(";\n");
+      } else {
+        emit_gpr_write_suffix(tb, w, true);
+      }
       last_was_return = false;
       continue;
     }
@@ -3868,7 +3918,31 @@ HexStatus try_emit_x86_64_general(
       uint8_t flag_reg = kRegNone;
       bool flag_from_mem = false;
       bool flags_already_emitted = false;
+      bool add_cf_pre_saved = false;
       if (sets_live_flags[i] && needs_hex_cmp) {
+        // Capture pre-op LHS for ADD when a following consumer tests CF (jb/jae/cmovb/cmovae/setb/setae):
+        // unsigned wrap (CF == 1) holds iff (uintW)(lhs + rhs) < (uintW)lhs.
+        const bool is_add_alu = (d.opcode < 0x40u && (((d.opcode >> 3u) & 7u) == 0u)) ||
+                                ((d.opcode == 0x80u || d.opcode == 0x81u || d.opcode == 0x83u) &&
+                                 (((d.modrm >> 3u) & 7u) == 0u));
+        if (is_add_alu && flags_next_consumer_uses_cf(insns, target_idx, insn_count, i + 1u)) {
+          tb.put_indent(indent);
+          tb.put_str("__hex_cmp_r = (uint64)(");
+          if (d.opcode < 0x40u) {
+            const uint8_t sub = static_cast<uint8_t>(d.opcode & 7u);
+            if (sub == 0u || sub == 1u) {
+              emit_rm_read(tb, d, w, globals, global_count);
+            } else if (sub == 2u || sub == 3u) {
+              emit_gpr_read(tb, d.reg, w, is_high8_reg(d, d.reg, w));
+            } else {
+              emit_gpr_read(tb, 0u, w);
+            }
+          } else {
+            emit_rm_read(tb, d, w, globals, global_count);
+          }
+          tb.put_str(");\n");
+          add_cf_pre_saved = true;
+        }
         // Capture pre-op operands for SUB so borrow/carry (jb/jae/jbe/ja) and signed (jl/jge/jle/jg) match hardware flags.
         if (d.opcode < 0x40u && (((d.opcode >> 3u) & 7u) == 5u)) {
           const uint8_t sub = static_cast<uint8_t>(d.opcode & 7u);
@@ -4185,13 +4259,13 @@ HexStatus try_emit_x86_64_general(
         if (flag_reg < 16u) {
           tb.put_str("__hex_cmp_l = (uint64)(");
           emit_gpr_read(tb, flag_reg, w, is_high8_reg(d, flag_reg, w));
-          tb.put_str("); __hex_cmp_r = 0; __hex_cmp_w = ");
+          tb.put_str(add_cf_pre_saved ? "); __hex_cmp_w = " : "); __hex_cmp_r = 0; __hex_cmp_w = ");
           tb.put_u64_dec(w);
           tb.put_str(";\n");
         } else if (flag_from_mem) {
           tb.put_str("__hex_cmp_l = (uint64)(");
           emit_mem_deref(tb, d, w, globals, global_count);
-          tb.put_str("); __hex_cmp_r = 0; __hex_cmp_w = ");
+          tb.put_str(add_cf_pre_saved ? "); __hex_cmp_w = " : "); __hex_cmp_r = 0; __hex_cmp_w = ");
           tb.put_u64_dec(w);
           tb.put_str(";\n");
         }

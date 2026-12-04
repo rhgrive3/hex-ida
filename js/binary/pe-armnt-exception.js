@@ -89,6 +89,9 @@ function parseXdataDescriptor(r, image, xdataRva, budget) {
     codeWords = (word >>> 16) & 0xff;
     headerBytes = 8;
   }
+  if (codeWords === 0) {
+    return invalidExceptionRecord(image, budget, 'armnt-xdata-code-words', `Ignored ARMNT .xdata record with zero unwind code words at RVA 0x${xdataRva.toString(16)}`);
+  }
   const scopeWords = packedEpilog ? 0 : epilogCount;
   const recordBytes = headerBytes + scopeWords * 4 + codeWords * 4 + (hasHandler ? 4 : 0);
   if (!Number.isSafeInteger(recordBytes) || recordBytes < headerBytes) {
@@ -138,11 +141,13 @@ function parseXdataDescriptor(r, image, xdataRva, budget) {
 
 export function parseArmntExceptionFunctions(r, dir, image, budget) {
   if (!dir || !dir.rva || !dir.size) return;
-  if (Number.isSafeInteger(dir.size) && dir.size % 8 !== 0) return;
   const span = mappedFileSpanForRva(image, dir.rva, dir.size);
   if (!span) {
     budget.partial('exception:directory-span', 'PE exception directory crosses a mapped boundary');
     return;
+  }
+  if (Number.isSafeInteger(dir.size) && dir.size % 8 !== 0) {
+    budget.partial('exception:directory-record-remainder', `PE exception directory size ${dir.size} is not a multiple of 8`);
   }
   const meta = exceptionDirectoryMetadata(image);
   let previousBegin = null;

@@ -1823,8 +1823,9 @@ function getDataEntities(app) {
 
   for (const r of dataRegions) {
     const name = r.section || r.name || r.id;
-    if (!name || seen.has('region:' + name)) continue;
-    seen.add('region:' + name);
+    const regionKey = 'region:' + (r.segment ? `${r.segment},` : '') + name + '@' + (r.vmAddr ?? r.id ?? '');
+    if (!name || seen.has(regionKey)) continue;
+    seen.add(regionKey);
     const metaParts = [text('データ領域', 'Data Region')];
     if (r.size) metaParts.push(sizeText(r.size));
     items.push({
@@ -1894,6 +1895,7 @@ function getExternalEntities(app) {
   if (symbols) {
     if (Array.isArray(symbols.imports)) {
       for (const imp of symbols.imports) {
+        if (!imp) continue;
         const name = String(imp.readable || imp.name || imp);
         const rawName = String(imp.name || imp);
         if (!name || seen.has('import:' + rawName)) continue;

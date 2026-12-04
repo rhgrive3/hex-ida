@@ -305,7 +305,6 @@ extern "C" HexStatus hex_loop_analyze_arena(
       builders[lid].latches.init(&arena);
       builders[lid].nodes.init(&arena);
       builders[lid].exits.init(&arena);
-      if (!builders[lid].nodes.push_back(header)) return HEX_ERR_OOM;
     }
     LoopBuilder& loop = builders[lid];
 

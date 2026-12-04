@@ -1,4 +1,5 @@
 import { ByteView } from './reader.js';
+import { markELFMetadataPartial } from './elf-budget.js';
 
 export const PT_GNU_PROPERTY = 0x6474e553;
 export const NT_GNU_PROPERTY_TYPE_0 = 5;
@@ -393,7 +394,23 @@ export function parseAarch64GnuProperty(input, options = {}) {
 
 export function attachAarch64GnuPropertyEvidence(image, input, options = {}) {
   if (!image || image.format !== 'elf' || image.arch !== 'arm64') return image;
-  const property = parseAarch64GnuProperty(input, options);
+  let property;
+  try {
+    property = parseAarch64GnuProperty(input, options);
+  } catch (error) {
+    if (options?.cacheBudgetExhausted === true && error?.code === 'BINARY_SOURCE_RANGE_MISSING') {
+      markELFMetadataPartial(image, 'gnu-property:source-cache-budget', 'ELF PT_GNU_PROPERTY metadata truncated by source cache limit');
+      property = defaultResult({
+        loaderPolicy: 'unknown',
+        btiRequested: null,
+        pacRequested: null,
+        gcsRequested: null,
+        warnings: Object.freeze(['PT_GNU_PROPERTY metadata truncated by source cache limit']),
+      });
+    } else {
+      throw error;
+    }
+  }
   image.metadata = image.metadata || {};
   image.metadata.arm64Bti = property;
   image.metadata.arm64GnuProperty = property;

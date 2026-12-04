@@ -94,6 +94,13 @@ inline bool range_fits_u64_closed(uint64_t start, uint64_t size) {
   return (size - 1u) <= (UINT64_MAX - start);
 }
 
+inline bool range_fits_bits_closed(uint64_t start, uint64_t size, bool is64) {
+  if (is64) return range_fits_u64_closed(start, size);
+  if (start > 0xFFFFFFFFULL) return false;
+  if (size == 0u) return true;
+  return (size - 1u) <= (0xFFFFFFFFULL - start);
+}
+
 inline bool closed_intervals_overlap(
     uint64_t a_start, uint64_t a_size,
     uint64_t b_start, uint64_t b_size) {
@@ -301,6 +308,7 @@ HexStatus parse_macho_single(
     if (cmd == 0x19u || cmd == 0x01u) {
       // LC_SEGMENT_64 (0x19) or LC_SEGMENT (0x01)
       const bool seg64 = (cmd == 0x19u);
+      if (seg64 != is64) return HEX_ERR_INVALID_ARG;
       const uint32_t seg_hdr = seg64 ? 72u : 56u;
       const uint32_t sec_stride = seg64 ? 80u : 68u;
       if (cmdsize < seg_hdr) return HEX_ERR_INVALID_ARG;
@@ -343,9 +351,9 @@ HexStatus parse_macho_single(
         }
       }
 
-      // Overflow-safe VM range & ambiguous overlap check (closed interval; handles addr + size == 2^64)
+      // Overflow-safe VM range & ambiguous overlap check (closed interval; handles addr + size == 2^bits)
       if (vmsize > 0u) {
-        if (!range_fits_u64_closed(vmaddr, vmsize)) return HEX_ERR_INVALID_ARG;
+        if (!range_fits_bits_closed(vmaddr, vmsize, is64)) return HEX_ERR_INVALID_ARG;
         for (size_t si = 0u; si < segs.size(); ++si) {
           if (closed_intervals_overlap(segs[si].vmaddr, segs[si].vmsize, vmaddr, vmsize)) {
             return HEX_ERR_INVALID_ARG;
@@ -404,7 +412,7 @@ HexStatus parse_macho_single(
             return HEX_ERR_INVALID_ARG;
           }
         }
-        if (!range_fits_u64_closed(saddr, ssize)) {
+        if (!range_fits_bits_closed(saddr, ssize, is64)) {
           return HEX_ERR_INVALID_ARG;
         }
 
@@ -594,6 +602,7 @@ struct ElfPtLoad {
   uint64_t vaddr;
   uint64_t filesz;
   uint64_t memsz;
+  uint32_t flags;
 };
 
 HexStatus parse_elf(
@@ -715,7 +724,8 @@ HexStatus parse_elf(
 
       ElfPtLoad seg{};
       if (is64) {
-        if (!read_u64(data, len, poff + 8u, le, &seg.offset) ||
+        if (!read_u32(data, len, poff + 4u, le, &seg.flags) ||
+            !read_u64(data, len, poff + 8u, le, &seg.offset) ||
             !read_u64(data, len, poff + 16u, le, &seg.vaddr) ||
             !read_u64(data, len, poff + 32u, le, &seg.filesz) ||
             !read_u64(data, len, poff + 40u, le, &seg.memsz)) {
@@ -726,7 +736,8 @@ HexStatus parse_elf(
         if (!read_u32(data, len, poff + 4u, le, &o32) ||
             !read_u32(data, len, poff + 8u, le, &v32) ||
             !read_u32(data, len, poff + 16u, le, &f32) ||
-            !read_u32(data, len, poff + 20u, le, &m32)) {
+            !read_u32(data, len, poff + 20u, le, &m32) ||
+            !read_u32(data, len, poff + 24u, le, &seg.flags)) {
           return HEX_ERR_INVALID_ARG;
         }
         seg.offset = o32;
@@ -742,7 +753,7 @@ HexStatus parse_elf(
           return HEX_ERR_INVALID_ARG;
         }
       }
-      if (!range_fits_u64_closed(seg.vaddr, seg.memsz)) return HEX_ERR_INVALID_ARG;
+      if (!range_fits_bits_closed(seg.vaddr, seg.memsz, is64)) return HEX_ERR_INVALID_ARG;
       if (!has_base || seg.vaddr < out_info->image_base) {
         out_info->image_base = seg.vaddr;
         has_base = true;
@@ -751,8 +762,29 @@ HexStatus parse_elf(
     }
   }
 
-  // Parse Section Headers
-  if (shnum == 0u || e_shoff == 0u) return HEX_OK;
+  // Parse Section Headers (for stripped ELF without section headers, expose PT_LOAD segments)
+  if (shnum == 0u || e_shoff == 0u) {
+    if (!loads.empty()) {
+      if (loads.size() > kMaxSections) return HEX_ERR_RESOURCE_LIMIT;
+      if (!out_secs.reserve(static_cast<uint32_t>(loads.size()))) return HEX_ERR_OOM;
+      for (size_t li = 0u; li < loads.size(); ++li) {
+        const ElfPtLoad& seg = loads[li];
+        HexSectionInfo sec{};
+        write_u32_name(sec.name, sizeof(sec.name), "PT_LOAD_", static_cast<uint32_t>(li));
+        sec.va = seg.vaddr;
+        sec.size = seg.memsz;
+        sec.file_offset = seg.filesz > 0u ? seg.offset : 0u;
+        sec.file_size = seg.filesz;
+        sec.flags = seg.flags;
+        sec.is_read = (seg.flags & 4u) ? 1u : 0u;
+        sec.is_write = (seg.flags & 2u) ? 1u : 0u;
+        sec.is_exec = (seg.flags & 1u) ? 1u : 0u;
+        sec.is_nobits = (seg.filesz == 0u && seg.memsz > 0u) ? 1u : 0u;
+        if (!out_secs.push_back(sec)) return HEX_ERR_OOM;
+      }
+    }
+    return HEX_OK;
+  }
   if (shnum > kMaxSections) return HEX_ERR_RESOURCE_LIMIT;
   const uint32_t section_count = static_cast<uint32_t>(shnum);
   if (e_shentsize < min_shent) return HEX_ERR_INVALID_ARG;
@@ -845,7 +877,7 @@ HexStatus parse_elf(
 
     // PT_LOAD consistency check for SHF_ALLOC non-NOBITS sections when PT_LOADs are present
     if (!is_nobits && is_alloc && sh_size > 0u && !loads.empty()) {
-      if (!range_fits_u64_closed(sh_addr, sh_size)) return HEX_ERR_INVALID_ARG;
+      if (!range_fits_bits_closed(sh_addr, sh_size, is64)) return HEX_ERR_INVALID_ARG;
       for (size_t li = 0u; li < loads.size(); ++li) {
         const ElfPtLoad& seg = loads[li];
         if (seg.memsz == 0u) continue;
@@ -882,7 +914,7 @@ HexStatus parse_elf(
       if (sh_size > rel_limit - aligned) return HEX_ERR_RESOURCE_LIMIT;
       effective_va = aligned;
       rel_cursor = aligned + sh_size;
-    } else if (sh_size > 0u && !range_fits_u64_closed(effective_va, sh_size)) {
+    } else if (sh_type != 0u && sh_size > 0u && !range_fits_bits_closed(effective_va, sh_size, is64)) {
       return HEX_ERR_INVALID_ARG;
     }
 
@@ -897,15 +929,17 @@ HexStatus parse_elf(
     if (sec.name[0] == '\0') {
       write_u32_name(sec.name, sizeof(sec.name), "section_", si);
     }
-    sec.va = effective_va;
-    sec.size = sh_size;
-    sec.file_offset = is_nobits ? 0u : sh_offset;
-    sec.file_size = is_nobits ? 0u : sh_size;
+    const bool is_null_sec = (sh_type == 0u);
+    const bool no_file_data = is_nobits || is_null_sec;
+    sec.va = is_null_sec ? 0u : effective_va;
+    sec.size = is_null_sec ? 0u : sh_size;
+    sec.file_offset = no_file_data ? 0u : sh_offset;
+    sec.file_size = no_file_data ? 0u : sh_size;
     sec.flags = static_cast<uint32_t>(sh_flags & 0xFFFFFFFFu);
-    sec.is_read = is_alloc ? 1u : 0u;
-    sec.is_write = (sh_flags & 1u) ? 1u : 0u;
-    sec.is_exec = (sh_flags & 4u) ? 1u : 0u;
-    sec.is_nobits = is_nobits ? 1u : 0u;
+    sec.is_read = (!is_null_sec && is_alloc) ? 1u : 0u;
+    sec.is_write = (!is_null_sec && (sh_flags & 1u)) ? 1u : 0u;
+    sec.is_exec = (!is_null_sec && (sh_flags & 4u)) ? 1u : 0u;
+    sec.is_nobits = no_file_data ? 1u : 0u;
 
     if (!out_secs.push_back(sec)) return HEX_ERR_OOM;
   }
@@ -921,7 +955,11 @@ uint32_t pe_machine_to_arch(uint16_t machine) {
   switch (machine) {
     case 0x8664u: return HEX_ARCH_X86_64;
     case 0x014Cu: return HEX_ARCH_X86;
-    case 0xAA64u: return HEX_ARCH_ARM64;
+    case 0xAA64u:
+    case 0xA641u:
+    case 0xA64Eu: return HEX_ARCH_ARM64;
+    case 0x5064u: return HEX_ARCH_RISCV64;
+    case 0x5032u: return HEX_ARCH_RISCV32;
     case 0x01C0u:
     case 0x01C4u: return HEX_ARCH_ARM;
     default: return HEX_ARCH_UNKNOWN;
@@ -963,22 +1001,18 @@ HexStatus parse_pe(
   if (!read_u16_le(data, len, opt_off, &opt_magic)) return HEX_ERR_INVALID_ARG;
   const bool is64 = (opt_magic == 0x20Bu);
   if (!is64 && opt_magic != 0x10Bu) return HEX_ERR_INVALID_ARG;
+  const uint32_t min_opt_size = is64 ? 112u : 96u;
+  if (opt_size < min_opt_size) return HEX_ERR_INVALID_ARG;
 
   uint32_t ep_rva = 0u;
   uint64_t img_base = 0u;
-  if (opt_size >= 20u) {
-    if (!read_u32_le(data, len, opt_off + 16u, &ep_rva)) return HEX_ERR_INVALID_ARG;
-  }
+  if (!read_u32_le(data, len, opt_off + 16u, &ep_rva)) return HEX_ERR_INVALID_ARG;
   if (is64) {
-    if (opt_size >= 32u) {
-      if (!read_u64_le(data, len, opt_off + 24u, &img_base)) return HEX_ERR_INVALID_ARG;
-    }
+    if (!read_u64_le(data, len, opt_off + 24u, &img_base)) return HEX_ERR_INVALID_ARG;
   } else {
-    if (opt_size >= 32u) {
-      uint32_t ib32 = 0u;
-      if (!read_u32_le(data, len, opt_off + 28u, &ib32)) return HEX_ERR_INVALID_ARG;
-      img_base = ib32;
-    }
+    uint32_t ib32 = 0u;
+    if (!read_u32_le(data, len, opt_off + 28u, &ib32)) return HEX_ERR_INVALID_ARG;
+    img_base = ib32;
   }
 
   out_info->format = HEX_FORMAT_PE;
@@ -988,7 +1022,7 @@ HexStatus parse_pe(
   out_info->image_base = img_base;
   if (ep_rva != 0u) {
     uint64_t ep = 0u;
-    if (!add_u64_checked(img_base, ep_rva, &ep)) return HEX_ERR_INVALID_ARG;
+    if (!add_u64_checked(img_base, ep_rva, &ep) || (!is64 && ep > 0xFFFFFFFFULL)) return HEX_ERR_INVALID_ARG;
     out_info->entry_point = ep;
   } else {
     out_info->entry_point = 0u;
@@ -1022,8 +1056,9 @@ HexStatus parse_pe(
     }
     uint64_t va = 0u;
     if (!add_u64_checked(img_base, vaddr, &va)) return HEX_ERR_INVALID_ARG;
+    if (!is64 && va > 0xFFFFFFFFULL) return HEX_ERR_INVALID_ARG;
     const uint64_t eff_size = vsize > 0u ? static_cast<uint64_t>(vsize) : static_cast<uint64_t>(raw_sz);
-    if (!range_fits_u64_closed(va, eff_size)) return HEX_ERR_INVALID_ARG;
+    if (!range_fits_bits_closed(va, eff_size, is64)) return HEX_ERR_INVALID_ARG;
 
     HexSectionInfo sec{};
     copy_fixed_str(sec.name, sizeof(sec.name), data + soff, 8u);

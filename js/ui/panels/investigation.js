@@ -297,6 +297,8 @@ export function progressView(body, onCancel = null, { note = '' } = {}) {
 
   return {
     update(value = {}) {
+      const safeVal = value && typeof value === 'object' ? value : {};
+      value = safeVal;
       const phase = String(value.phase || 'analysis');
       const names = {
         strings:pick('アプリ内の言葉を集めています…', 'Collecting text…'),

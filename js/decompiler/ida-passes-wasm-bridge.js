@@ -657,6 +657,10 @@ export function simplifyStatementWasm(code, ctx, opts = null) {
     if (ctx && ctx.types && typeof ctx.types.entries === 'function') {
       for (const [k, v] of ctx.types.entries()) {
         const kb = textEncoder.encode(String(k));
+        if (kb.length > 0xFFFF) {
+          recordFallback('ida_passes:name_len_overflow');
+          return null;
+        }
         const ii = packIntInfoFast(v);
         const isFloat = v === 'float' || v === 'double';
         entries.push({ kb, ii, isFloat });

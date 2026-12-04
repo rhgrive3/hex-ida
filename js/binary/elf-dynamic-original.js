@@ -195,9 +195,11 @@ export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}) {
   // a shared aggregate budget (both the bytes scanned and the bytes retained),
   // cache identical offsets so repeated references cost once, and fail closed
   // to `dynamic strings:resource-budget` partiality instead of silently growing.
-  const DYNAMIC_STRING_SCAN_BUDGET = 8 * 1024 * 1024;
-  const DYNAMIC_STRING_RETAINED_BUDGET = 4 * 1024 * 1024;
-  const DYNAMIC_STRING_MAX_REFS = 100_000;
+  const metaLimits = opts.metadataLimits && typeof opts.metadataLimits === 'object' ? opts.metadataLimits : null;
+  const validMetaLimit = (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+  const DYNAMIC_STRING_SCAN_BUDGET = validMetaLimit(metaLimits?.inputBytes) ? Math.min(8 * 1024 * 1024, metaLimits.inputBytes) : 8 * 1024 * 1024;
+  const DYNAMIC_STRING_RETAINED_BUDGET = validMetaLimit(metaLimits?.stringBytes) ? Math.min(4 * 1024 * 1024, metaLimits.stringBytes) : 4 * 1024 * 1024;
+  const DYNAMIC_STRING_MAX_REFS = validMetaLimit(metaLimits?.records) ? Math.min(100_000, metaLimits.records) : 100_000;
   let dynamicStringScanBytes = 0;
   let dynamicStringRetainedBytes = 0;
   let dynamicStringBudgetHit = false;
@@ -287,17 +289,33 @@ export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}) {
   recordLoaderEntry(DT_INIT, 'DT_INIT', 'dt-init');
   recordLoaderEntry(DT_FINI, 'DT_FINI', 'dt-fini');
 
+  const derivedRelocationLimits = metaLimits ? {
+    ...(metaLimits.records !== undefined ? { maxOutput: metaLimits.records } : {}),
+    ...(metaLimits.inputBytes !== undefined ? { maxInputBytes: metaLimits.inputBytes } : {}),
+    ...(metaLimits.operations !== undefined ? { maxOperations: metaLimits.operations } : {}),
+    ...(metaLimits.wallClockMs !== undefined ? { maxWallMs: metaLimits.wallClockMs } : {}),
+  } : {};
   const relocationBudget = createRelocationBudget({
     signal,
+    limits: { ...derivedRelocationLimits, ...(opts.relocationLimits || {}) },
     onLimit(message) { markDynamicPartial(image, `relocation decode budget exceeded: ${message}`); },
   });
   const { relocs, jmprelDecodeComplete } = collectDynamicRelocations(r, tags, image, bits, relocationBudget);
   if (!relocationBudget.stopped) collectRelrRelocations(r, tags, image, bits, { budget: relocationBudget, out: relocs });
   if (!relocationBudget.stopped) collectAndroidPackedRelocations(r, tags, image, bits, { budget: relocationBudget, out: relocs });
   image.metadata.programDynamicRelocationBudget = relocationBudget.snapshot(relocs.length);
+  const derivedDynamicSymbolLimits = metaLimits ? {
+    ...(metaLimits.records !== undefined ? { maxSymbolRecords: metaLimits.records } : {}),
+    ...(metaLimits.objects !== undefined ? { maxOutputObjects: metaLimits.objects } : {}),
+    ...(metaLimits.inputBytes !== undefined ? { maxInputBytes: metaLimits.inputBytes } : {}),
+    ...(metaLimits.operations !== undefined ? { maxOperations: metaLimits.operations } : {}),
+    ...(metaLimits.wallClockMs !== undefined ? { maxWallMs: metaLimits.wallClockMs } : {}),
+    ...(metaLimits.estimatedHeapBytes !== undefined ? { maxEstimatedBytes: metaLimits.estimatedHeapBytes } : {}),
+    ...(metaLimits.stringBytes !== undefined ? { maxStringBytes: metaLimits.stringBytes } : {}),
+  } : {};
   const symbolBudget = createDynamicSymbolBudget({
     signal,
-    limits: opts.dynamicSymbolLimits || {},
+    limits: { ...derivedDynamicSymbolLimits, ...(opts.dynamicSymbolLimits || {}) },
     onLimit(message) { markDynamicPartial(image, `dynamic symbol decode budget exceeded: ${message}`); },
   });
   let declaredSymbolCount = 0;
@@ -391,7 +409,15 @@ export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}) {
 
   applyVersionMetadata(image, versions, symbolBudget);
   image.metadata.programDynamicSymbolBudget = symbolBudget.snapshot();
-  if (opts.relocations !== false) attachDynamicRelocations(image, relocs, symbols);
+  if (opts.relocations !== false) {
+    attachDynamicRelocations(image, relocs, symbols);
+  } else if (opts.relrRelocations === true) {
+    const extendedRelocs = relocs.filter((rel) =>
+      rel.source === 'PT_DYNAMIC-RELR'
+      || rel.source === 'PT_DYNAMIC-ANDROID-REL'
+      || rel.source === 'PT_DYNAMIC-ANDROID-RELA');
+    if (extendedRelocs.length > 0) attachDynamicRelocations(image, extendedRelocs, symbols);
+  }
   checkRiscvVariantCcTag(image, tags, relocs, symbols);
   attachAarch64StructuralPltResolver(r, tags, image, bits, relocs, jmprelDecodeComplete, symbols, symbolBudget);
 
@@ -925,7 +951,9 @@ function attachDynamicRelocations(image, relocs, symbols) {  const byIndex = new
     // type-width table. Explicit REL/RELA-style records must have known width
     // on recognized machines.
     const sym = byIndex.get(rel.symIndex) || null;
-    let width = rel.type == null ? undefined : relocationFieldWidth(Number(image.metadata.machine), rel.type, image.bits);
+    let width = rel.type == null
+      ? (rel.relative === true || rel.source === 'PT_DYNAMIC-RELR' ? BigInt(image.bits === 64 ? 8 : 4) : undefined)
+      : relocationFieldWidth(Number(image.metadata.machine), rel.type, image.bits);
     if (width === null && Number(image.metadata.machine) === 183 && image.bits === 64 && rel.type === 1024 && rel.symIndex !== 0 && typeof sym?.size === 'bigint' && sym.size > 0n) {
       width = sym.size;
     }
@@ -1001,15 +1029,15 @@ function symbolCountFromGnuHash(r, hashVa, image, bits, { signal = null, onMalfo
   const cancelled=()=>signal?.aborted===true;
   const range=mappedELFFileRangeForVa(image,hashVa);
   const end=range ? Math.min(range.end,r.length) : 0;
-  if(!range||range.start+16>end){markDynamicPartial(image,'DT_GNU_HASH header is not fully file-backed');return 0;}
+  if(!range||range.start+16>end){markDynamicPartial(image,'DT_GNU_HASH header is not fully file-backed');onMalformed?.();return 0;}
   const off=range.start;
   const nbuckets=r.u32(off),symOffset=r.u32(off+4),bloomSize=r.u32(off+8);
   const bloomSizeBig=BigInt(bloomSize);
   if(!bloomSize||(bloomSizeBig&(bloomSizeBig-1n))!==0n){markDynamicPartial(image,`DT_GNU_HASH bloom_size ${bloomSize} is not a non-zero power of two`);onMalformed?.();return 0;}
   if(!nbuckets||nbuckets>10_000_000||bloomSize>10_000_000){markDynamicPartial(image,`DT_GNU_HASH header has invalid nbuckets=${nbuckets} or bloom_size=${bloomSize}`);onMalformed?.();return 0;}const word=bits===64?8:4;
-  const bucketsOff=off+16+bloomSize*word,chainsOff=bucketsOff+nbuckets*4;if(!Number.isSafeInteger(bucketsOff)||!Number.isSafeInteger(chainsOff)||chainsOff>end){markDynamicPartial(image,'DT_GNU_HASH header/buckets cross a file-backed PT_LOAD boundary');return 0;}
+  const bucketsOff=off+16+bloomSize*word,chainsOff=bucketsOff+nbuckets*4;if(!Number.isSafeInteger(bucketsOff)||!Number.isSafeInteger(chainsOff)||chainsOff>end){markDynamicPartial(image,'DT_GNU_HASH header/buckets cross a file-backed PT_LOAD boundary');onMalformed?.();return 0;}
   let max=null,malformedBucket=false,chainCapacity=Math.max(0,Math.floor((end-chainsOff)/4)),remainingSteps=Math.min(10_000_000,chainCapacity);
-  for(let i=0;i<nbuckets;i++){if(cancelled()){markDynamicPartial(image,'DT_GNU_HASH traversal was cancelled');return 0;}const bucket=r.u32(bucketsOff+i*4);if(!bucket)continue;if(bucket<symOffset){malformedBucket=true;continue;}let idx=bucket,p=chainsOff+(idx-symOffset)*4;for(;p+4<=end;idx++,p+=4){if(cancelled()){markDynamicPartial(image,'DT_GNU_HASH traversal was cancelled');return 0;}if(--remainingSteps<0){markDynamicPartial(image,'GNU hash chain traversal exceeded the global budget');return 0;}const chain=r.u32(p);if(max==null||idx>max)max=idx;if(chain&1)break;}if(p+4>end){markDynamicPartial(image,'DT_GNU_HASH chain crosses a file-backed PT_LOAD boundary');return 0;}}
+  for(let i=0;i<nbuckets;i++){if(cancelled()){markDynamicPartial(image,'DT_GNU_HASH traversal was cancelled');onMalformed?.();return 0;}const bucket=r.u32(bucketsOff+i*4);if(!bucket)continue;if(bucket<symOffset){malformedBucket=true;continue;}let idx=bucket,p=chainsOff+(idx-symOffset)*4;for(;p+4<=end;idx++,p+=4){if(cancelled()){markDynamicPartial(image,'DT_GNU_HASH traversal was cancelled');onMalformed?.();return 0;}if(--remainingSteps<0){markDynamicPartial(image,'GNU hash chain traversal exceeded the global budget');onMalformed?.();return 0;}const chain=r.u32(p);if(max==null||idx>max)max=idx;if(chain&1)break;}if(p+4>end){markDynamicPartial(image,'DT_GNU_HASH chain crosses a file-backed PT_LOAD boundary');onMalformed?.();return 0;}}
   if(malformedBucket){markDynamicPartial(image,'DT_GNU_HASH bucket points below symoffset; malformed table cannot ground exact symbol-count evidence');onMalformed?.();return 0;}
   if(max==null)onEmptyBuckets?.();
   return max==null?symOffset:max+1;

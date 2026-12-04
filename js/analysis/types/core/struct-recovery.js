@@ -130,7 +130,7 @@ function resolveBitfields(obsList, containerWidth) {
   for (const o of bfObs) {
     const lsb = o.bfLsb;
     const width = o.bfWidth;
-    if (lsb < 0 || width <= 0 || lsb + width > containerWidth * 8) {
+    if (!Number.isInteger(lsb) || !Number.isInteger(width) || lsb < 0 || width <= 0 || lsb + width > containerWidth * 8) {
       // Fail-Closed to scalar container on invalid bitfield bounds
       return null;
     }
@@ -144,8 +144,10 @@ function resolveBitfields(obsList, containerWidth) {
       name: null,
     };
     existing.evidenceCount += 1;
-    if (o.obsFlags & OBS_FLAGS.SIGNED_EV || o.typeHint === OBS_TYPE_HINT.INT) existing.signedVotes += 1;
-    if (o.obsFlags & OBS_FLAGS.UNSIGNED_EV || o.typeHint === OBS_TYPE_HINT.UINT) existing.unsignedVotes += 1;
+    if ((o.obsFlags & OBS_FLAGS.IS_NEUTRAL_COPY) === 0) {
+      if (o.obsFlags & OBS_FLAGS.SIGNED_EV || o.typeHint === OBS_TYPE_HINT.INT) existing.signedVotes += 1;
+      if (o.obsFlags & OBS_FLAGS.UNSIGNED_EV || o.typeHint === OBS_TYPE_HINT.UINT) existing.unsignedVotes += 1;
+    }
     if (!existing.name && o.nameHint) existing.name = o.nameHint;
     byRange.set(key, existing);
   }
@@ -191,9 +193,9 @@ function summarizeBucket(offset, width, obsList, archPtrBytes) {
       totalWeight += w;
       const cls = hintClass(o.typeHint);
       classWeights.set(cls, (classWeights.get(cls) || 0) + w);
+      if ((o.obsFlags & OBS_FLAGS.SIGNED_EV) || o.typeHint === OBS_TYPE_HINT.INT) signedVotes += 1;
+      if ((o.obsFlags & OBS_FLAGS.UNSIGNED_EV) || o.typeHint === OBS_TYPE_HINT.UINT) unsignedVotes += 1;
     }
-    if ((o.obsFlags & OBS_FLAGS.SIGNED_EV) || o.typeHint === OBS_TYPE_HINT.INT) signedVotes += 1;
-    if ((o.obsFlags & OBS_FLAGS.UNSIGNED_EV) || o.typeHint === OBS_TYPE_HINT.UINT) unsignedVotes += 1;
   }
 
   // Deterministic conflict resolution (§4.2):
@@ -300,7 +302,7 @@ export function recoverStructLayout(observations, options = {}) {
 
   for (const raw of observations || []) {
     const obs = normalizeObservation(raw, offsetToTop);
-    if (obs.accessWidth <= 0) continue;
+    if (!Number.isFinite(obs.accessWidth) || obs.accessWidth <= 0) continue;
     if (isolateStackSlots && obs.baseKind === OBS_BASE_KIND.STACK_SLOT) {
       isolatedStack += 1;
       continue;
@@ -309,7 +311,7 @@ export function recoverStructLayout(observations, options = {}) {
       polymorphicBlocked += 1;
       continue;
     }
-    if (obs.offset < 0) {
+    if (!Number.isFinite(obs.offset) || obs.offset < 0) {
       rejectedNegative += 1;
       continue;
     }
@@ -497,7 +499,7 @@ export function buildStructMemberXrefIndex(observations, options = {}) {
   for (const raw of observations || []) {
     const structSeedId = Number(raw.structSeedId ?? raw.struct_seed_id ?? 0);
     const offset = Number(raw.offset ?? 0);
-    if (offset < 0) continue;
+    if (!Number.isFinite(offset) || offset < 0) continue;
     const funcIdx = Number(raw.funcIdx ?? raw.func_idx ?? 0) >>> 0;
     const insnRel = Number(raw.insnRel ?? raw.insn_rel ?? 0) >>> 0;
     const accessKind = Number(raw.obsFlags ?? raw.obs_flags ?? 0) & OBS_FLAGS.ACCESS_MASK;

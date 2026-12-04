@@ -885,8 +885,9 @@ HexStatus build_arm64_ssa(
           ++reach_preds;
         }
       }
-      if (reach_preds < 2u) continue;
-      const int32_t ib = out->cfg.idom[b];
+      const uint32_t min_preds = (b == 0u) ? 1u : 2u;
+      if (reach_preds < min_preds) continue;
+      const int32_t ib = (b == 0u) ? -1 : out->cfg.idom[b];
       for (uint32_t e = pb; e < pe; ++e) {
         int32_t runner = out->pred_src[e];
         while (runner >= 0 && runner != ib) {
@@ -922,8 +923,9 @@ HexStatus build_arm64_ssa(
           ++reach_preds;
         }
       }
-      if (reach_preds < 2u) continue;
-      const int32_t ib = out->cfg.idom[b];
+      const uint32_t min_preds = (b == 0u) ? 1u : 2u;
+      if (reach_preds < min_preds) continue;
+      const int32_t ib = (b == 0u) ? -1 : out->cfg.idom[b];
       for (uint32_t e = pb; e < pe; ++e) {
         int32_t runner = out->pred_src[e];
         while (runner >= 0 && runner != ib) {
@@ -987,7 +989,8 @@ HexStatus build_arm64_ssa(
             }
           }
           if (pcnt == 0u) continue;
-          if (out->num_phi_args + pcnt > out->phi_arg_cap) return HEX_ERR_OOM;
+          const uint32_t total_pcnt = (y == 0u) ? (pcnt + 1u) : pcnt;
+          if (out->num_phi_args + total_pcnt > out->phi_arg_cap) return HEX_ERR_OOM;
 
           IrInst phi = make_base_inst(OP_PHI, 64u, y, out->blk_addr[y]);
           phi.slot = s;
@@ -1009,7 +1012,10 @@ HexStatus build_arm64_ssa(
             phi.reg_class = REG_CLASS_GP;
           }
           phi.phi_off = out->num_phi_args;
-          phi.phi_cnt = static_cast<uint16_t>(pcnt);
+          phi.phi_cnt = static_cast<uint16_t>(total_pcnt);
+          if (y == 0u) {
+            out->phi_args[out->num_phi_args++] = PhiArg{kNoVal, kNoVal};
+          }
           for (uint32_t k = pb; k < pe; ++k) {
             const int32_t pr = out->pred_src[k];
             if (pr >= 0 && static_cast<uint32_t>(pr) < nb &&
@@ -1094,6 +1100,18 @@ HexStatus build_arm64_ssa(
       if (id == kNoVal) return HEX_ERR_OOM;
       cur_val[kSlotMemToken] = id;
       out->entry_mem_token = id;
+    }
+
+    // Populate virtual function-entry operand (pred_blk == kNoVal) for entry-block PHIs
+    for (uint32_t k = blk_phi_off[0]; k < blk_phi_off[1]; ++k) {
+      const uint32_t pid = blk_phi_ids[k];
+      const IrInst& phi = out->insts[pid];
+      for (uint32_t a = 0u; a < phi.phi_cnt; ++a) {
+        PhiArg& pa = out->phi_args[phi.phi_off + a];
+        if (pa.pred_blk == kNoVal) {
+          pa.val = cur_val[phi.slot];
+        }
+      }
     }
 
     // Iterative Dominator Tree walk with undo log (O(defs) memory instead of O(nb * nslots))
@@ -2230,6 +2248,7 @@ HexStatus build_arm64_ssa(
               IrInst ins = make_base_inst(fop, d.width, b, d.pc);
               ins.vec_subview = d.vec_subview;
               ins.imm = d.aux;
+              if (!to_fp) ins.subop = d.aux2;
               if (to_fp) {
                 ins.reg_class = REG_CLASS_VEC;
                 ins.src0 = read_gp(b, d.rn, d.aux, d.pc, false);
@@ -2957,6 +2976,9 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         }
         for (uint32_t j = 0u; j < 8u; ++j) {
           if (mask & (1u << (16u + j))) mark_live(sn.vec[j]);
+        }
+        for (uint32_t k = 0u; k < 3u; ++k) {
+          if (mask & (1u << (24u + k))) mark_live(sn.gp[20u + k]);
         }
       }
     }

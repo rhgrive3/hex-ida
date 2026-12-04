@@ -979,6 +979,7 @@ bool fold_nzcv_comparison(
     const uint64_t sign_mask = (w == 32u) ? 0x80000000ULL : (1ULL << 63u);
     if (mask_width(mask_imm, w) == sign_mask) {
       out->op = (c == 0x0u) ? CMP_SGE : CMP_SLT;
+      out->rhs = kNoVal;
       out->is_signed = 1u;
       out->rhs_is_zero = 1u;
       return true;
@@ -1628,20 +1629,28 @@ void simplify_ir_expressions(
           }
         }
 
-        // Standard algebraic identities
+        // Standard algebraic identities (preserve 32-bit zero-extension if source is >32-bit)
         const uint32_t s0 = ins.src0;
         const uint32_t s1 = ins.src1;
+        auto fold_to_operand = [&](uint32_t keep) {
+          const bool needs_zext32 =
+              (w == 32u && keep != kNoVal && keep < n && (insts[keep].width == 0u || insts[keep].width > 32u));
+          if (needs_zext32) {
+            ins.op = OP_ZEXT;
+            ins.imm = 32ULL;
+          } else {
+            ins.op = OP_COPY;
+          }
+          ins.src0 = keep;
+          ins.src1 = kNoVal;
+          stats.algebraic_folds++;
+          changed = true;
+        };
         if (ins.op == OP_ADD) {
-          if (k1 && mask_width(c1, w) == 0ULL) {
-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
-          }
-          if (k0 && mask_width(c0, w) == 0ULL) {
-            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
-          }
+          if (k1 && mask_width(c1, w) == 0ULL) { fold_to_operand(s0); continue; }
+          if (k0 && mask_width(c0, w) == 0ULL) { fold_to_operand(s1); continue; }
         } else if (ins.op == OP_SUB) {
-          if (k1 && mask_width(c1, w) == 0ULL) {
-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
-          }
+          if (k1 && mask_width(c1, w) == 0ULL) { fold_to_operand(s0); continue; }
           if (s0 == s1 && s0 != kNoVal) {
             ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
             stats.algebraic_folds++; changed = true; continue;
@@ -1651,19 +1660,11 @@ void simplify_ir_expressions(
             ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
             stats.algebraic_folds++; changed = true; continue;
           }
-          if (k1 && mask_width(c1, w) == 1ULL) {
-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
-          }
-          if (k0 && mask_width(c0, w) == 1ULL) {
-            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
-          }
+          if (k1 && mask_width(c1, w) == 1ULL) { fold_to_operand(s0); continue; }
+          if (k0 && mask_width(c0, w) == 1ULL) { fold_to_operand(s1); continue; }
         } else if (ins.op == OP_XOR) {
-          if (k1 && mask_width(c1, w) == 0ULL) {
-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
-          }
-          if (k0 && mask_width(c0, w) == 0ULL) {
-            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
-          }
+          if (k1 && mask_width(c1, w) == 0ULL) { fold_to_operand(s0); continue; }
+          if (k0 && mask_width(c0, w) == 0ULL) { fold_to_operand(s1); continue; }
           if (s0 == s1 && s0 != kNoVal) {
             ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
             stats.algebraic_folds++; changed = true; continue;
@@ -1673,19 +1674,11 @@ void simplify_ir_expressions(
             ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
             stats.algebraic_folds++; changed = true; continue;
           }
-          if (s0 == s1 && s0 != kNoVal) {
-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
-          }
+          if (s0 == s1 && s0 != kNoVal) { fold_to_operand(s0); continue; }
         } else if (ins.op == OP_OR) {
-          if (k1 && mask_width(c1, w) == 0ULL) {
-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
-          }
-          if (k0 && mask_width(c0, w) == 0ULL) {
-            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
-          }
-          if (s0 == s1 && s0 != kNoVal) {
-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
-          }
+          if (k1 && mask_width(c1, w) == 0ULL) { fold_to_operand(s0); continue; }
+          if (k0 && mask_width(c0, w) == 0ULL) { fold_to_operand(s1); continue; }
+          if (s0 == s1 && s0 != kNoVal) { fold_to_operand(s0); continue; }
         }
       }
 

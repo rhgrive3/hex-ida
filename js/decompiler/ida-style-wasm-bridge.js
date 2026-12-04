@@ -448,7 +448,10 @@ function invokeStyleCoreOnce(ex, params) {
       dv.setUint32(base + 0x04, cb.length, true);
       dv.setUint32(base + 0x08, cmtOff, true);
       dv.setUint32(base + 0x0C, cmtLen, true);
-      dv.setInt32(base + 0x10, r.indent | 0, true);
+      if (!Number.isInteger(r.indent) || r.indent < -0x80000000 || r.indent > 0x7FFFFFFF) {
+        return { status: 'fallback', reason: 'ida_style_full:indent_range' };
+      }
+      dv.setInt32(base + 0x10, r.indent, true);
       dv.setUint32(base + 0x14, litStarts[i], true);
       dv.setUint16(base + 0x18, litCounts[i], true);
       dv.setUint8(base + 0x1A, r.kindCode & 0xFF);

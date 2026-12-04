@@ -320,8 +320,10 @@ export function simhashHamming64(a, b, opts = {}) {
 }
 
 export function matchFingerprints(querySimhash, dbSimhashes, opts = {}) {
-  const maxHamming = Math.max(0, Math.min(64, Math.floor(opts?.maxHamming ?? 12)));
-  const limit = Math.max(0, Math.floor(opts?.limit ?? 32));
+  const rawMaxHamming = opts?.maxHamming != null ? Math.floor(Number(opts.maxHamming)) : 12;
+  const maxHamming = Number.isFinite(rawMaxHamming) ? Math.max(0, Math.min(64, rawMaxHamming)) : 12;
+  const rawLimit = opts?.limit != null ? Math.floor(Number(opts.limit)) : 32;
+  const limit = Number.isFinite(rawLimit) ? Math.max(0, rawLimit) : 32;
 
   const isBigUint = dbSimhashes instanceof BigUint64Array;
   const dbCount = isBigUint

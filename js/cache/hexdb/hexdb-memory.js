@@ -155,13 +155,28 @@ export class HexDbMemoryBackend {
   }
 
   async open(options = {}) {
-    if (options.binaryKey != null) this._binaryKey = String(options.binaryKey);
+    const nextBinaryKey = options.binaryKey != null ? String(options.binaryKey) : this._binaryKey;
+    const binaryChanged = nextBinaryKey !== this._binaryKey;
+    this._binaryKey = nextBinaryKey;
     if (options.maxBytes != null) this._maxBytes = options.maxBytes;
     if (options.shardMaxBytes != null) this._shardMaxBytes = options.shardMaxBytes;
     if (options.walMaxBytes != null) this._walMaxBytes = options.walMaxBytes;
 
-    if (!this._wal) {
+    if (binaryChanged) {
+      this._shards.clear();
+      this._lru.clear();
+      this._totalBytes = 0;
+      this._evictedCount = 0;
+      this._degraded = false;
+      this._checkpointCount = 0;
       this._wal = new HexDbWal({ maxBytes: this._walMaxBytes });
+    } else if (!this._wal) {
+      this._wal = new HexDbWal({ maxBytes: this._walMaxBytes });
+    } else if (options.walMaxBytes != null) {
+      this._wal._maxBytes = this._walMaxBytes;
+    }
+    if (this._totalBytes > this._maxBytes) {
+      this._evictIfOverBudget();
     }
     this._open = true;
     return {
@@ -246,9 +261,10 @@ export class HexDbMemoryBackend {
    */
   evictToBytes(targetBytes) {
     this._assertOpen();
+    const safeTarget = Number.isFinite(targetBytes) ? Math.max(0, targetBytes) : 0;
     let freed = 0;
     for (const [ck, entry] of this._lru) {
-      if (this._totalBytes <= targetBytes) break;
+      if (this._totalBytes <= safeTarget) break;
       const shardMap = this._shards.get(entry.shard);
       if (shardMap && shardMap.has(entry.key)) {
         const val = shardMap.get(entry.key);

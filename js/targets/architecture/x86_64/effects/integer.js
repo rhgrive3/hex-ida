@@ -415,9 +415,21 @@ export function liftX86IntegerEffects(instruction, context = {}) {
   return null;
 }
 
+function hasLockPrefix(instruction) {
+  if ([...(instruction?.detail?.prefixes?.legacy || [])].includes(0xf0)) return true;
+  const raw = instruction?.rawBytes || [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const b = raw[i];
+    if (b === 0xf0) return true;
+    if (![0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf2, 0xf3].includes(b)) break;
+  }
+  return false;
+}
+
 export function liftX86LeaEffects(instruction, context = {}) {
   if (String(instruction?.instructionFamily || '').toLowerCase() !== 'lea') return null;
   const ctx = createX86EffectContext(instruction, context);
+  if (hasLockPrefix(ctx.instruction)) return ctx.partial('x86-lea-lock-prefix-invalid', ['registers', 'other']);
   const [destination, source] = ctx.operands;
   if (!validLeaDestination(destination) || source?.type !== 'memory') return ctx.partial('x86-lea-operand-shape-unmodelled', ['registers','other']);
   const address = materializeX86Address(ctx, source);

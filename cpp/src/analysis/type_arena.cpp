@@ -18,8 +18,8 @@ struct TypeArenaState {
 TypeArenaState g_type_arena = {};
 
 #if !defined(__wasm__)
-// Host-build fallback backing store (only used when compiled natively, not wasm32).
-alignas(16) uint8_t g_host_arena_backing[HEX_MOBILE_TYPE_ARENA_BYTES];
+// Host-build fallback backing store (sized for Desktop profile in .bss; lazy-committed by OS).
+alignas(64) uint8_t g_host_arena_backing[HEX_DESKTOP_TYPE_ARENA_BYTES];
 #endif
 
 constexpr uint32_t kFixedSlotOffsets[5] = {
@@ -109,7 +109,7 @@ void ensure_initialized() {
   g_type_arena.committed_bytes = 0u;
 #else
   g_type_arena.base_addr = reinterpret_cast<uintptr_t>(g_host_arena_backing);
-  g_type_arena.committed_bytes = sizeof(g_host_arena_backing);
+  g_type_arena.committed_bytes = g_type_arena.limits.type_arena_max_bytes;
 #endif
   configure_fixed_slots(true);
   configure_dynamic_slots(g_type_arena.limits, true);
@@ -178,9 +178,13 @@ HexStatus hex_set_runtime_profile(uint32_t tier) {
   }
   g_type_arena.limits = hex::runtime_limits_for_tier(tier);
   configure_dynamic_slots(g_type_arena.limits, false);
+#if !defined(__wasm__)
+  g_type_arena.committed_bytes = g_type_arena.limits.type_arena_max_bytes;
+#else
   if (g_type_arena.committed_bytes > g_type_arena.limits.type_arena_max_bytes) {
     g_type_arena.committed_bytes = g_type_arena.limits.type_arena_max_bytes;
   }
+#endif
   return HEX_OK;
 }
 
@@ -269,9 +273,12 @@ uint8_t* hex_type_arena_bump_alloc(uint32_t slot_id, uint32_t bytes, uint32_t al
   if ((align & (align - 1u)) != 0u) return nullptr;
 
   HexTypeArenaSlotInfo& slot = g_type_arena.slots[slot_id];
-  const uint32_t mask = align - 1u;
-  if (slot.used > 0xFFFFFFFFu - mask) return nullptr;
-  const uint32_t aligned = (slot.used + mask) & ~mask;
+  const uintptr_t cur_addr = g_type_arena.base_addr + slot.base_offset + slot.used;
+  const uintptr_t align_u = static_cast<uintptr_t>(align);
+  const uintptr_t rem = cur_addr & (align_u - 1u);
+  const uintptr_t pad = (rem == 0u) ? 0u : (align_u - rem);
+  if (pad > 0xFFFFFFFFu || slot.used > 0xFFFFFFFFu - static_cast<uint32_t>(pad)) return nullptr;
+  const uint32_t aligned = slot.used + static_cast<uint32_t>(pad);
   if (bytes > slot.capacity || aligned > slot.capacity - bytes) return nullptr;
 
   const uint32_t next_used = aligned + bytes;

@@ -234,9 +234,11 @@ function addWithCarryOperands(operation, options) {
   if (carry !== (subtract ? 1n : 0n)) return null;
 
   let rhsValue = inputs[1];
-  if (subtract && rhsValue?.kind === 'temporary') {
+  if (subtract) {
+    if (rhsValue?.kind !== 'temporary') return null;
     const producer = options.producerByTemporary?.get(String(rhsValue.temporaryId));
-    if (producer && opcodeHead(normalizeOpcode(producer.opcode)) === 'not' && producer.inputs?.[0]) rhsValue = producer.inputs[0];
+    if (!producer || opcodeHead(normalizeOpcode(producer.opcode)) !== 'not' || producer.inputs?.length !== 1 || !producer.inputs[0]) return null;
+    rhsValue = producer.inputs[0];
   }
   const lhs = sourceOf(inputs[0]);
   const rhs = sourceOf(rhsValue);
@@ -407,7 +409,7 @@ function lowerAddressExpr(addressExpr, access) {
     const absolute = safeBigInt(addressExpr.value);
     if (absolute != null) return { ...base, absolute, disp: absolute };
   }
-  if (addressExpr.kind === 'add') {
+  if (addressExpr.kind === 'add' || addressExpr.kind === 'sub') {
     const signedBv = (node) => {
       if (node?.kind !== 'bitvector') return null;
       const raw = safeBigInt(node.value);
@@ -418,25 +420,40 @@ function lowerAddressExpr(addressExpr, access) {
     const left = lowerAddressExpr(addressExpr.left, access);
     const rightImmediate = signedBv(addressExpr.right);
     if (rightImmediate != null && (left.base || left.index || left.absolute != null)) {
-      return { ...left, rawAddressExpr:addressExpr, disp:(left.disp ?? 0n) + rightImmediate };
-    }
-    const leftImmediate = signedBv(addressExpr.left);
-    if (leftImmediate != null) {
-      const right = lowerAddressExpr(addressExpr.right, access);
-      if (right.base || right.index || right.absolute != null) {
-        return { ...right, rawAddressExpr:addressExpr, disp:(right.disp ?? 0n) + leftImmediate };
-      }
-    }
-    const rightIndex = addressIndexTerm(addressExpr.right);
-    if (rightIndex && left.base && !left.index) {
+      const delta = addressExpr.kind === 'sub' ? -rightImmediate : rightImmediate;
+      const nextDisp = (left.disp ?? 0n) + delta;
       return {
         ...left,
-        rawAddressExpr:addressExpr,
-        index:rightIndex.reg,
-        scale:rightIndex.scale,
-        extend:rightIndex.extend,
-        disp:left.disp ?? 0n,
+        rawAddressExpr: addressExpr,
+        disp: nextDisp,
+        ...(left.absolute != null && !left.base && !left.index ? { absolute: nextDisp } : {}),
       };
+    }
+    if (addressExpr.kind === 'add') {
+      const leftImmediate = signedBv(addressExpr.left);
+      if (leftImmediate != null) {
+        const right = lowerAddressExpr(addressExpr.right, access);
+        if (right.base || right.index || right.absolute != null) {
+          const nextDisp = (right.disp ?? 0n) + leftImmediate;
+          return {
+            ...right,
+            rawAddressExpr: addressExpr,
+            disp: nextDisp,
+            ...(right.absolute != null && !right.base && !right.index ? { absolute: nextDisp } : {}),
+          };
+        }
+      }
+      const rightIndex = addressIndexTerm(addressExpr.right);
+      if (rightIndex && left.base && !left.index) {
+        return {
+          ...left,
+          rawAddressExpr:addressExpr,
+          index:rightIndex.reg,
+          scale:rightIndex.scale,
+          extend:rightIndex.extend,
+          disp:left.disp ?? 0n,
+        };
+      }
     }
   }
 

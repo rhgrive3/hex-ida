@@ -919,9 +919,9 @@ function renderTypeIndex(index, types, depth, context) {
     if (index < 0x1000) {
       const primitive = PRIMITIVE_TYPES[index];
       if (primitive) return finish({ ...primitive, complete: true });
-      // The high nibble of a primitive index encodes an indirection mode:
+      // The high nibble (bits 8..11) of a primitive index encodes an indirection mode:
       // 0x0400: NearPointer32, 0x0500: FarPointer32, 0x0600: NearPointer64, 0x0700: NearPointer128
-      const mode = index & 0x0700;
+      const mode = index & 0x0f00;
       if (mode === 0x0400 || mode === 0x0500 || mode === 0x0600 || mode === 0x0700) {
         const widthBits = (mode === 0x0400 || mode === 0x0500) ? 32 : (mode === 0x0600) ? 64 : 128;
         const target = renderTypeIndex(index & 0x00ff, types, depth + 1, context);
@@ -943,7 +943,13 @@ function renderTypeIndex(index, types, depth, context) {
       if (typeof sourceName !== 'string') return finish(unknownTypeDescriptor());
       const name = context.admitName([keyword, ' ', sourceName]);
       const fields = record.fieldList ? types?.get(record.fieldList) : null;
-      const fieldListOk = !record.fieldList || (fields?.kind === 'field-list' && fields.complete === true);
+      const noMembers = record.memberCount === 0 && !record.fieldList;
+      const fieldListOk = noMembers || (
+        fields?.kind === 'field-list'
+        && fields.complete === true
+        && fields.enumerators.length === 0
+        && fields.members.length === record.memberCount
+      );
       return finish(name == null
         ? unknownTypeDescriptor()
         : {

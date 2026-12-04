@@ -43,13 +43,19 @@ export function gunzipWithLimit(
     throw new RangeError(`hexsig-hub: invalid maxCompressedBytes (${maxCompressedBytes})`);
   }
   const limit = Math.floor(maxBytes);
+  if (gzBytes.length < 2) {
+    throw new Error('hexsig-hub: truncated or invalid gzip input');
+  }
   // Transparent HTTP decompression guard: if payload lacks gzip magic 0x1f 0x8b,
   // validate against decompressed limit and return as-is.
-  if (gzBytes.length >= 2 && !(gzBytes[0] === 0x1f && gzBytes[1] === 0x8b)) {
+  if (!(gzBytes[0] === 0x1f && gzBytes[1] === 0x8b)) {
     if (gzBytes.length > limit) {
       throw new RangeError(`hexsig-hub: decompressed pack exceeds limit (${gzBytes.length} > ${limit})`);
     }
     return gzBytes;
+  }
+  if (gzBytes.length < 18) {
+    throw new Error('hexsig-hub: truncated gzip stream');
   }
   if (gzBytes.length > maxCompressedBytes) {
     throw new RangeError(`hexsig-hub: compressed pack exceeds limit (${gzBytes.length} > ${maxCompressedBytes})`);
@@ -57,19 +63,30 @@ export function gunzipWithLimit(
 
   const chunks = [];
   let total = 0;
+  let finished = false;
 
-  const gunzip = new Gunzip((chunk) => {
-    total += chunk.length;
-    if (total > limit) {
-      throw new RangeError(`hexsig-hub: decompressed pack exceeds limit (${total} > ${limit})`);
+  const gunzip = new Gunzip((chunk, final) => {
+    if (chunk && chunk.length > 0) {
+      total += chunk.length;
+      if (total > limit) {
+        throw new RangeError(`hexsig-hub: decompressed pack exceeds limit (${total} > ${limit})`);
+      }
+      chunks.push(chunk.slice());
     }
-    chunks.push(chunk.slice());
+    if (final) finished = true;
   });
 
-  const SLICE = 16384;
+  // Stream in bounded 4 KiB slices with final=false, then flush final=true so
+  // multi-member gzip streams and 16 KiB boundary-straddling blocks decompress cleanly
+  // while aborting zip bombs early.
+  const SLICE = 4096;
   for (let off = 0; off < gzBytes.length; off += SLICE) {
     const end = Math.min(gzBytes.length, off + SLICE);
-    gunzip.push(gzBytes.subarray(off, end), end === gzBytes.length);
+    gunzip.push(gzBytes.subarray(off, end), false);
+  }
+  gunzip.push(new Uint8Array(0), true);
+  if (!finished) {
+    throw new Error('hexsig-hub: incomplete or truncated gzip stream');
   }
 
   const out = new Uint8Array(total);

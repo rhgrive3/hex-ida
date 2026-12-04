@@ -24,6 +24,7 @@ import { hexOf, patchedInstructionDisplay } from '../patch.js';
 
 /** @type {null | { close: (refocus?: boolean) => void, row: any }} */
 let active = null;
+let openSeq = 0;
 
 function sameRow(a, b) { return a != null && b != null && String(a) === String(b); }
 function nextFrame() { return new Promise((r) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(() => r(undefined)) : setTimeout(r, 16))); }
@@ -35,6 +36,7 @@ function supported(app) {
 
 /** 開いているなら閉じる。 */
 export function closeInlinePatch(refocus = false) {
+  openSeq += 1;
   if (active) active.close(refocus);
 }
 
@@ -57,11 +59,19 @@ export async function openInlinePatch(app, row, hooks = {}) {
     hooks.fallback?.(addr);
     return false;
   }
+  const mySeq = ++openSeq;
   viewer.select?.(row, false);
   viewer.revealRow?.(row);
   viewer.invalidate?.();
   await nextFrame();
+  if (mySeq !== openSeq) return false;
   await nextFrame();
+  if (mySeq !== openSeq) return false;
+  if (viewer.disposed) return false;
+  if (viewer.mode !== 'asm' || !supported(app)) {
+    hooks.fallback?.(addr);
+    return false;
+  }
   const rowEl = (viewer.pool || []).find((e) => sameRow(e._row, row) && e.style.display !== 'none');
   if (!rowEl || !viewer.rowsEl) { hooks.fallback?.(addr); return false; }
 
@@ -142,7 +152,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
     if (built.ok) {
       status.className = 'inline-patch-status mono ok';
       status.textContent = '✓ ' + hexOf(built.bytes);
-      const n = built.bytes.length / 4;
+      const n = Math.max(1, Math.ceil(built.bytes.length / 4));
       (built.lines || []).forEach((line, k) => {
         const why = line ? explainPatchLine(line, addr + BigInt(k * 4)) : '';
         if (why || n > 1) {
@@ -184,7 +194,8 @@ export async function openInlinePatch(app, row, hooks = {}) {
   };
 
   const moveTo = (delta) => {
-    const target = typeof row === 'bigint' ? row + BigInt(delta) : row + delta;
+    const step = Number.isFinite(delta) ? Math.trunc(delta) : 0;
+    const target = typeof row === 'bigint' ? row + BigInt(step) : row + step;
     close(false);
     openInlinePatch(app, target, hooks);
   };
@@ -195,7 +206,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
     if (!text) { close(true); return; }
     // 何も変えずに Enter → 書き換えずに次の行へ（続けて直すときに便利）
     if (text === seed && !data.patched) { moveTo(1); return; }
-    if (text === seed && data.patched) { moveTo(Math.max(1, (patchHere?.after?.length || 4) / 4)); return; }
+    if (text === seed && data.patched) { moveTo(Math.max(1, Math.ceil((patchHere?.after?.length || 4) / 4))); return; }
     const built = render();
     if (!built.ok) { input.focus(); return; }
     busy = true;
@@ -210,7 +221,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
         input.focus();
         return;
       }
-      moveTo(Math.max(1, res.bytes.length / 4));
+      moveTo(Math.max(1, Math.ceil(res.bytes.length / 4)));
     } finally {
       busy = false;
     }

@@ -225,8 +225,26 @@ class ProtoWriter {
     this.pos += 8;
   }
 
+  writeNonNegativeInt32(fieldNumber, val, label = `field ${fieldNumber}`) {
+    const n = parseInt32(val, label);
+    if (n < 0) throw new RangeError(`${label} must be a non-negative int32 (got ${n})`);
+    this.writeTag(fieldNumber, WIRE_TYPE.VARINT);
+    this.writeVarintBigInt(BigInt(n));
+  }
+
   writeBytes(fieldNumber, bytes) {
-    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    let u8;
+    if (bytes instanceof Uint8Array) {
+      u8 = bytes;
+    } else if (ArrayBuffer.isView(bytes)) {
+      u8 = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    } else if (bytes instanceof ArrayBuffer) {
+      u8 = new Uint8Array(bytes);
+    } else if (Array.isArray(bytes)) {
+      u8 = Uint8Array.from(bytes);
+    } else {
+      throw new TypeError(`field ${fieldNumber} bytes must be Uint8Array, ArrayBuffer, or byte array`);
+    }
     this.writeTag(fieldNumber, WIRE_TYPE.LEN);
     this.writeVarintBigInt(BigInt(u8.byteLength));
     this._ensure(u8.byteLength);
@@ -428,12 +446,14 @@ function encodeInstruction(insn) {
     w.writeUint64(2, t);
   }
   const mnemIdx = insn.mnemonicIndex ?? insn.mnemonic_index;
-  if (mnemIdx != null && mnemIdx !== 0) {
-    w.writeInt32(3, mnemIdx);
+  if (mnemIdx != null) {
+    const n = parseInt32(mnemIdx, 'Instruction.mnemonic_index');
+    if (n < 0) throw new RangeError(`Instruction.mnemonic_index must be >= 0 (got ${n})`);
+    if (n !== 0) w.writeNonNegativeInt32(3, n, 'Instruction.mnemonic_index');
   }
   const opIndices = insn.operandIndex ?? insn.operand_index ?? [];
   for (const idx of opIndices) {
-    w.writeInt32(4, idx);
+    w.writeNonNegativeInt32(4, idx, 'Instruction.operand_index');
   }
   const rawBytes = insn.rawBytes ?? insn.raw_bytes;
   if (rawBytes != null) {
@@ -441,7 +461,7 @@ function encodeInstruction(insn) {
   }
   const commentIndices = insn.commentIndex ?? insn.comment_index ?? [];
   for (const idx of commentIndices) {
-    w.writeInt32(6, idx);
+    w.writeNonNegativeInt32(6, idx, 'Instruction.comment_index');
   }
   return w;
 }
@@ -464,7 +484,7 @@ function encodeFlowGraph(fg) {
   const w = new ProtoWriter(64);
   const bbIndices = fg.basicBlockIndex ?? fg.basic_block_index ?? [];
   for (const idx of bbIndices) {
-    w.writeInt32(1, idx);
+    w.writeNonNegativeInt32(1, idx, 'FlowGraph.basic_block_index');
   }
   const edges = fg.edge ?? fg.edges ?? [];
   for (const e of edges) {

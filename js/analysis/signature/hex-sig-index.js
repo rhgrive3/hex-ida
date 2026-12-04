@@ -5,6 +5,7 @@
 import {
   HEXSIG_PATTERN_LEN,
   HEXSIG_ARCH_ARM64,
+  HEXSIG_ENTRY_FLAGS,
   scoreHexSigPair,
 } from './hex-sig-extractor.js';
 import {
@@ -36,7 +37,9 @@ function countLayers(layerMask) {
 
 function maskedPatternMatches(queryPattern, entryPattern, entryMask, length) {
   if (!queryPattern || !entryPattern || !entryMask || length <= 0) return false;
-  const n = Math.min(HEXSIG_PATTERN_LEN, length, queryPattern.length, entryPattern.length, entryMask.length);
+  const reqLen = Math.min(HEXSIG_PATTERN_LEN, length);
+  if (queryPattern.length < reqLen || entryPattern.length < reqLen || entryMask.length < reqLen) return false;
+  const n = reqLen;
   if (n <= 0) return false;
   let activeBytes = 0;
   for (let i = 0; i < n; i++) {
@@ -277,9 +280,14 @@ export class HexSigIndex {
     let secondIdx = -1;
     let secondScore = 0;
 
+    const queryFuncLen = query.funcSize ?? query.codeBytes?.length ?? query.length ?? query.pattern?.length ?? null;
     for (const idx of candidateIndices) {
       const entry = this.entries[idx];
       if (!entry) continue;
+
+      if (Number.isFinite(entry.minFuncLen) && entry.minFuncLen > 0 && queryFuncLen !== null && queryFuncLen < entry.minFuncLen) {
+        continue;
+      }
 
       const patternMatched = Boolean(
         query.pattern
@@ -287,11 +295,16 @@ export class HexSigIndex {
         && entry.mask
         && maskedPatternMatches(query.pattern, entry.pattern, entry.mask, entry.prologueLen ?? entry.length ?? HEXSIG_PATTERN_LEN)
       );
+      const requiresTailCrc = Boolean(
+        (entry.tailLen > 0)
+        || (((entry.flags ?? 0) & HEXSIG_ENTRY_FLAGS.HAS_TAIL_CRC) !== 0)
+      );
+      const expectedTailCrc = entry.tailCrc16 !== undefined ? entry.tailCrc16 : entry.crc16;
+      const hasQueryCrc = typeof query.crc16 === 'number' && Number.isInteger(query.crc16);
       const crcMatched = patternMatched && (
-        !(entry.tailLen > 0)
-        || query.crc16 === undefined
-        || entry.crc16 === undefined
-        || query.crc16 === entry.crc16
+        !requiresTailCrc
+        || (hasQueryCrc && typeof expectedTailCrc === 'number' && Number.isInteger(expectedTailCrc)
+            && (query.crc16 & 0xffff) === (expectedTailCrc & 0xffff))
       );
 
       const scored = scoreHexSigPair(qFp, entry.fingerprint || {});
@@ -301,7 +314,7 @@ export class HexSigIndex {
       if (patternMatched && crcMatched) {
         score = Math.min(1000, Math.max(score, 650) + 250);
         layerMask |= 1;
-      } else if (patternMatched) {
+      } else if (patternMatched && !requiresTailCrc) {
         score = Math.min(1000, Math.max(score, 500) + 180);
         layerMask |= 1;
       }

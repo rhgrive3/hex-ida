@@ -48,7 +48,7 @@ export const SIMD_EVEX_PP = new Map([['movaps',0],['movups',0],['movapd',1],['mo
 export const FP_MXCSR_BASES = new Set([...FP_EVEX_BASES].filter((name)=>!['movss','movsd'].includes(name)));
 export const FP_COMPARE_BASES = new Set(['ucomiss','ucomisd','comiss','comisd']);
 export const EVEX_MOVE_BASES = new Set(['movss','movsd','movaps','movups','movapd','movupd','movdqa','movdqu','movd','movq']);
-const LEGACY_PREFIX_BYTES = new Set([0xf0,0xf2,0xf3,0x2e,0x36,0x3e,0x26,0x64,0x65,0x66,0x67]);
+const LEGACY_PREFIX_BYTES = new Set([0x2e,0x36,0x3e,0x26,0x64,0x65,0x67]);
 const VECTOR_REGISTER_NAME = /^(?:xmm|ymm|zmm)(\d+)$/;
 const MASK_REGISTER_NAME = /^k[0-7]$/;
 export function baseFamily(family){return family.startsWith('v')?family.slice(1):family;}

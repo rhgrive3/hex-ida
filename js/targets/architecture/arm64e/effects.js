@@ -389,18 +389,27 @@ function partialMissing(decoded, context, instructionId, reason, { control = fal
 
 function transformPointer(decoded, context, instructionId, descriptor, transform) {
   const operands = operandList(decoded);
-  const destination = descriptor.destination && descriptor.destination !== 'operand'
+  const hasImplicitDest = Boolean(descriptor.destination && descriptor.destination !== 'operand');
+  const expectedCount = (hasImplicitDest ? 0 : 1) + (descriptor.modifier === 'operand' ? 1 : 0);
+  if (operands.length !== expectedCount) {
+    return partialMissing(decoded, context, instructionId, `${transform}: operand shape is invalid`);
+  }
+  const destination = hasImplicitDest
     ? descriptor.destination
     : pointerRegisterId(operands[0]);
-  const modifierIndex = descriptor.destination && descriptor.destination !== 'operand' ? 0 : 1;
-  if (!destination) return partialMissing(decoded, context, instructionId, `${transform}: destination register is unavailable`);
+  const modifierIndex = hasImplicitDest ? 0 : 1;
+  if (!destination || (!hasImplicitDest && destination === 'sp')) {
+    return partialMissing(decoded, context, instructionId, `${transform}: destination register is unavailable`);
+  }
 
   const operations = [];
   const pointer = readRegister(operations, destination, `${instructionId}.pointer`, POINTER_BITS, {
     stateKind: 'pointer-authentication-pointer',
   });
   const modifier = modifierInput(operations, descriptor, operands, modifierIndex, instructionId);
-  if (!modifier) return partialMissing(decoded, context, instructionId, `${transform}: modifier register is unavailable`);
+  if (!modifier || (descriptor.modifier === 'operand' && modifier.metadata?.registerId === 'xzr')) {
+    return partialMissing(decoded, context, instructionId, `${transform}: modifier register is unavailable`);
+  }
   const secondModifier = pauthLrSecondModifierInput(operations, descriptor, instructionId);
 
   const { keyId, keyValue, architectureState } = readPAuthState(operations, descriptor.key, instructionId);

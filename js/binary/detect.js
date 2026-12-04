@@ -66,7 +66,7 @@ export function detectBinary(input, options = {}) {
       const entrySize = be === 0xcafebabf || be === 0xbfbafeca ? 32 : 20;
       const tableEnd = 8 + nfatArch * entrySize;
       const asSize = (value) => {
-        if (typeof value === 'bigint') return value;
+        if (typeof value === 'bigint') return value >= 0n ? value : null;
         if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
         return null;
       };
@@ -74,7 +74,7 @@ export function detectBinary(input, options = {}) {
       const totalSize = asSize(options.totalSize);
       const inputLength = BigInt(r.length);
       const trustedPrefix = probeLength != null && totalSize != null
-        && probeLength === inputLength && totalSize > probeLength;
+        && probeLength === inputLength && totalSize > probeLength && totalSize >= BigInt(tableEnd);
       if (trustedPrefix) return { format: 'macho', fat: true, truncated: true };
       if (r.length < tableEnd) return { format: 'unknown' };
       return { format: 'macho', fat: true };

@@ -172,6 +172,15 @@ export function createSemanticCfg(input, options = {}) {
 
   const rawBlocks = array(input.blocks, 'semantic-cfg-blocks-required');
   if (rawBlocks.length > limit(options, 'maxBlocks')) fail('semantic-cfg-budget-exceeded-maxBlocks');
+  const maxEdges = limit(options, 'maxEdges');
+  let rawEdgeCount = 0;
+  for (const rawBlock of rawBlocks) {
+    assertNotAborted(options);
+    if (rawBlock && typeof rawBlock === 'object' && Array.isArray(rawBlock.successors)) {
+      rawEdgeCount += rawBlock.successors.length;
+      if (rawEdgeCount > maxEdges) fail('semantic-cfg-budget-exceeded-maxEdges');
+    }
+  }
   const blocks = rawBlocks.map(normalizeBlock).sort((a, b) => compareCanonicalText(a.id, b.id));
   const blockById = new Map();
   for (const block of blocks) {
@@ -398,14 +407,17 @@ export function analyzeSemanticDominance(cfg, options = {}) {
     const parentIdx = idomIdx[i];
     const parentChain = parentIdx >= 0 ? domChains[parentIdx] : null;
     if (!parentChain) fail('semantic-cfg-invalid-dominator-chain');
+    const len = parentChain.length;
+    assertNotAborted(options);
+    workUsed += len + 1;
+    if (workUsed > maxWork) fail('semantic-cfg-budget-exceeded-maxWorkItems');
     let low = 0;
-    let high = parentChain.length;
+    let high = len;
     while (low < high) {
       const mid = (low + high) >> 1;
       if (parentChain[mid] < id) low = mid + 1;
       else high = mid;
     }
-    const len = parentChain.length;
     const chain = new Array(len + 1);
     for (let k = 0; k < low; k += 1) chain[k] = parentChain[k];
     chain[low] = id;

@@ -11,6 +11,7 @@ export const MACHINE_EFFECT_DEFAULT_BUDGET = Object.freeze({
   maxIntrinsicRegisters: 4096,
   maxIntrinsicControlEffects: 256,
   maxIntrinsicMemoryAccesses: 4096,
+  maxControlTargets: 4096,
 });
 
 export const MACHINE_EFFECT_COMPLETENESS = Object.freeze([
@@ -140,7 +141,10 @@ function ownDataProperty(input, key, code) {
   return { present:true, value:descriptor.value };
 }
 
-function snapshotSerializableData(value, code, seen = new WeakSet()) {
+const MAX_SERIALIZABLE_DEPTH = 64;
+
+function snapshotSerializableData(value, code, seen = new WeakSet(), depth = 0) {
+  if (depth > MAX_SERIALIZABLE_DEPTH) fail(code);
   if (value === null || typeof value === 'string' || typeof value === 'boolean' || typeof value === 'bigint') return jsonSafe(value);
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) fail(code);
@@ -179,7 +183,7 @@ function snapshotSerializableData(value, code, seen = new WeakSet()) {
     catch { fail(code); }
     if (descriptor == null || descriptor.enumerable !== true || !Object.hasOwn(descriptor, 'value')) fail(code);
     Object.defineProperty(out, key, {
-      value:snapshotSerializableData(descriptor.value, code, seen),
+      value:snapshotSerializableData(descriptor.value, code, seen, depth + 1),
       enumerable:true,
       configurable:true,
       writable:true,
@@ -300,7 +304,8 @@ function assertNotAborted(options) {
   }
 }
 
-function strictSerializable(value, code, seen = new WeakSet()) {
+function strictSerializable(value, code, seen = new WeakSet(), depth = 0) {
+  if (depth > MAX_SERIALIZABLE_DEPTH) fail(code);
   if (value === null || typeof value === 'string' || typeof value === 'boolean' || typeof value === 'bigint') return;
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) fail(code);
@@ -319,9 +324,9 @@ function strictSerializable(value, code, seen = new WeakSet()) {
   if (seen.has(value)) fail(code);
   seen.add(value);
   if (Array.isArray(value)) {
-    for (const item of value) strictSerializable(item, code, seen);
+    for (const item of value) strictSerializable(item, code, seen, depth + 1);
   } else {
-    for (const item of Object.values(value)) strictSerializable(item, code, seen);
+    for (const item of Object.values(value)) strictSerializable(item, code, seen, depth + 1);
   }
   seen.delete(value);
 }
@@ -535,7 +540,7 @@ function normalizeControlEffect(input, options = {}) {
   assertAllowedKeys(input, CONTROL_FIELDS_BY_KIND[kind], 'machine-effects-control-field-not-allowed');
   const out = { kind };
   if (input.target != null) out.target = serializable(input.target, 'machine-effects-invalid-control-target');
-  if (input.targets != null) out.targets = array(input.targets, 'machine-effects-invalid-control-targets').map((value) => serializable(value, 'machine-effects-invalid-control-target'));
+  if (input.targets != null) out.targets = boundedArray(input.targets, 'machine-effects-invalid-control-targets', options, 'maxControlTargets').map((value) => serializable(value, 'machine-effects-invalid-control-target'));
   if (input.condition != null) out.condition = serializable(input.condition, 'machine-effects-invalid-control-condition');
   if (input.fallthrough != null) out.fallthrough = serializable(input.fallthrough, 'machine-effects-invalid-control-fallthrough');
   if (input.reason != null) out.reason = nonEmpty(input.reason, 'machine-effects-invalid-control-reason');

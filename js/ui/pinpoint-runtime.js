@@ -447,6 +447,7 @@ async function collectWorkerRows(app, owner, startRow, endRow, signal) {
     if (!signal) return bound;
     if (signal.aborted) {
       try { bound?.cancel?.(); } catch { recordFallback('pinpoint-runtime:catch_L407'); }
+      Promise.resolve(bound).catch(() => {});
       return Promise.reject(abortError(signal));
     }
     return new Promise((resolve, reject) => {
@@ -527,6 +528,7 @@ export function makePinpointAnalyzer(
   if (!app?.store?.get?.('canDisassemble')) return null;
   if (!region && typeof app?.executableRegionFor !== 'function') return null;
   const legacyArm64 = isLegacyArm64Candidate(app);
+  const disposeController = new AbortController();
   let callCount = 0;
 
   const hasWorkerCtor = typeof runtimeOptions?.WorkerCtor === 'function' || typeof globalThis.Worker === 'function';
@@ -562,8 +564,11 @@ export function makePinpointAnalyzer(
     const budgetMs = options?.perFunctionBudgetMs === null
       ? null
       : (Number.isFinite(rawBudget) && rawBudget > 0 ? Math.floor(rawBudget) : null);
+    if (disposeController.signal.aborted) {
+      throw abortError(disposeController.signal);
+    }
     const budgetController = budgetMs != null ? new AbortController() : null;
-    const linked = combineSignals(parentSignal, options?.signal || null, budgetController?.signal || null);
+    const linked = combineSignals(disposeController.signal, parentSignal, options?.signal || null, budgetController?.signal || null);
     let budgetTimer = null;
     try {
       if (linked.signal?.aborted) throw abortError(linked.signal);
@@ -666,6 +671,9 @@ export function makePinpointAnalyzer(
   };
 
   analyzer.dispose = () => {
+    if (!disposeController.signal.aborted) {
+      disposeController.abort('pinpoint-analyzer-disposed');
+    }
     if (parentSignal && onParentAbort) {
       parentSignal.removeEventListener('abort', onParentAbort);
       onParentAbort = null;

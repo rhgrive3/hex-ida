@@ -230,7 +230,7 @@ export function exportHtmlReport(model = {}, options = {}) {
     : DEFAULT_MAX_HTML_BYTES;
 
   const generatedAt = options.generatedAt instanceof Date
-    ? options.generatedAt.toISOString()
+    ? (Number.isFinite(options.generatedAt.getTime()) ? options.generatedAt.toISOString() : new Date().toISOString())
     : (options.generatedAt ? String(options.generatedAt) : new Date().toISOString());
 
   const fileInfo = {

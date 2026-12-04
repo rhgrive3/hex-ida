@@ -680,9 +680,12 @@ function rewriteSignatureLine(line, { funcNameOverride, retTypeOverride, paramTy
 }
 
 function rewriteLocalDeclarationLine(line, typeResolver, varTypeMap, initialInBlockComment = false) {
+  if (initialInBlockComment) return line;
   const { codeOnly, lineCommentStart } = scanLineCodeState(line, initialInBlockComment);
   const trimmedCode = codeOnly.trim();
   if (!trimmedCode || !trimmedCode.endsWith(';')) return line;
+  const preLineCmt = lineCommentStart >= 0 ? line.slice(0, lineCommentStart) : line;
+  if (preLineCmt.includes('/*') || preLineCmt.includes('*/')) return line;
   if (/^(?:return|goto|if|while|for|switch|else|case|default|break|continue|typedef)\b/.test(trimmedCode)) {
     return line;
   }
@@ -1458,7 +1461,15 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
       const sigMatch = SIG_LINE_RE.exec(line);
       if (sigMatch) {
         const [, leadWs, retPrefix, origFnName, paramsRaw, trail] = sigMatch;
-        const renamedParams = replaceIdentifiersSafe(paramsRaw, varRenameMap, false);
+        let renamedParams = paramsRaw;
+        if (varRenameMap.size > 0 && paramsRaw.trim() && paramsRaw.trim() !== 'void') {
+          renamedParams = splitTopLevelCommas(paramsRaw).map((rawParam) => {
+            const p = parseParamEntry(rawParam);
+            if (!p.name || !varRenameMap.has(p.name)) return p.raw;
+            const newName = varRenameMap.get(p.name);
+            return p.type ? formatTypedDecl(p.type, newName, p.arrSuffix || '') : `${newName}${p.arrSuffix || ''}`;
+          }).join(', ');
+        }
         const sep = retPrefix.trimEnd().endsWith('*') ? '' : ' ';
         line = `${leadWs}${retPrefix.trimEnd()}${sep}${origFnName}(${renamedParams})${trail}`;
       }

@@ -93,17 +93,34 @@ export class DirtyConeIndex {
       const fStart = BigInt(fn.startVa ?? fn.start_va ?? 0);
       const fEnd = BigInt(fn.endVa ?? fn.end_va ?? fStart);
       if (fStart < end && fEnd > start) {
-        affected.push(fn.funcId ?? fn.id ?? fStart);
+        const funcId = fn.funcId ?? fn.id ?? fStart;
+        affected.push(funcId);
+        const callees = this.calleesOf.get(funcId);
+        if (callees) {
+          for (const callee of [...callees]) {
+            this.removeCallEdge(funcId, callee);
+          }
+        }
+        const callers = this.callersOf.get(funcId);
+        if (callers) {
+          for (const caller of [...callers]) {
+            this.removeCallEdge(caller, funcId);
+          }
+        }
       }
     }
     return affected;
   }
 
-  _resolveSeedFuncs(seed) {
+  _resolveSeedFuncs(seed, seen = new WeakSet()) {
     const out = [];
-    if (!seed) return out;
+    if (seed === null || seed === undefined) return out;
     if (typeof seed === 'string' || typeof seed === 'number' || typeof seed === 'bigint') {
       return [seed];
+    }
+    if (typeof seed === 'object') {
+      if (seen.has(seed)) return out;
+      seen.add(seed);
     }
     if (seed.kind === 'func' && seed.funcId !== undefined) {
       return [seed.funcId];
@@ -116,12 +133,12 @@ export class DirtyConeIndex {
     }
     if (seed.kind === 'multi' && Array.isArray(seed.seeds)) {
       for (const s of seed.seeds) {
-        out.push(...this._resolveSeedFuncs(s));
+        out.push(...this._resolveSeedFuncs(s, seen));
       }
       return out;
     }
     if (Array.isArray(seed)) {
-      for (const s of seed) out.push(...this._resolveSeedFuncs(s));
+      for (const s of seed) out.push(...this._resolveSeedFuncs(s, seen));
       return out;
     }
     return out;
@@ -132,20 +149,36 @@ export class DirtyConeIndex {
    * Respects depth bounds, total node budget, sync/async wave split, and POLYMORPHIC barriers.
    */
   computeDirtyCone(seed, options = {}) {
-    const maxUpstreamDepth =
-      options.maxUpstreamDepth ?? DEFAULT_DIRTY_CONE_OPTIONS.maxUpstreamDepth;
-    const maxDownstreamDepth =
-      options.maxDownstreamDepth ?? DEFAULT_DIRTY_CONE_OPTIONS.maxDownstreamDepth;
-    const maxNodes = options.maxNodes ?? options.budget ?? DEFAULT_DIRTY_CONE_OPTIONS.maxNodes;
-    const syncBudget = options.syncBudget ?? DEFAULT_DIRTY_CONE_OPTIONS.syncBudget;
+    const normLimit = (val, fallback) => {
+      if (val === undefined || val === null) return fallback;
+      const n = Number(val);
+      if (!Number.isFinite(n) || n < 0) return fallback;
+      return Math.floor(n);
+    };
+    const maxUpstreamDepth = normLimit(
+      options.maxUpstreamDepth,
+      DEFAULT_DIRTY_CONE_OPTIONS.maxUpstreamDepth
+    );
+    const maxDownstreamDepth = normLimit(
+      options.maxDownstreamDepth,
+      DEFAULT_DIRTY_CONE_OPTIONS.maxDownstreamDepth
+    );
+    const maxNodes = normLimit(
+      options.maxNodes ?? options.budget,
+      DEFAULT_DIRTY_CONE_OPTIONS.maxNodes
+    );
+    const syncBudget = normLimit(options.syncBudget, DEFAULT_DIRTY_CONE_OPTIONS.syncBudget);
     const stopAtPolymorphic =
       options.stopAtPolymorphic ?? DEFAULT_DIRTY_CONE_OPTIONS.stopAtPolymorphic;
     const direction = options.direction || 'both'; // 'both' | 'upstream' | 'downstream'
 
     const seedFuncs = this._resolveSeedFuncs(seed);
     const visited = new Map(); // funcId -> { depth, dir: 'seed'|'upstream'|'downstream' }
+    const upVisited = new Set();
+    const downVisited = new Set();
     const ordered = [];
     const blockedByPolymorphic = [];
+    const blockedSet = new Set();
     let truncated = false;
 
     const upQueue = [];
@@ -159,38 +192,61 @@ export class DirtyConeIndex {
       }
       visited.set(f, { depth: 0, dir: 'seed' });
       ordered.push(f);
-      if (direction === 'both' || direction === 'upstream') upQueue.push({ id: f, depth: 0 });
-      if (direction === 'both' || direction === 'downstream') downQueue.push({ id: f, depth: 0 });
+      if (direction === 'both' || direction === 'upstream') {
+        upVisited.add(f);
+        upQueue.push({ id: f, depth: 0 });
+      }
+      if (direction === 'both' || direction === 'downstream') {
+        downVisited.add(f);
+        downQueue.push({ id: f, depth: 0 });
+      }
     }
 
     // Interleaved BFS by hop distance so 1-hop callers & callees land in syncWave first
     let upHead = 0;
     let downHead = 0;
 
-    const expandNeighbors = (nodeId, depth, maxDepth, adjMap, dir, queue) => {
+    const expandNeighbors = (nodeId, depth, maxDepth, adjMap, dir, queue, dirVisited) => {
       if (depth >= maxDepth) return;
       const neighbors = adjMap.get(nodeId);
       if (!neighbors) return;
       for (const nxt of neighbors) {
-        if (visited.has(nxt)) continue;
+        if (dirVisited.has(nxt)) continue;
         if (stopAtPolymorphic && this.polymorphicFuncs.has(nxt)) {
-          blockedByPolymorphic.push(nxt);
+          if (!blockedSet.has(nxt)) {
+            blockedSet.add(nxt);
+            blockedByPolymorphic.push(nxt);
+          }
           continue;
         }
-        if (ordered.length >= maxNodes) {
-          truncated = true;
-          return;
+        const nextDepth = depth + 1;
+        if (!visited.has(nxt)) {
+          if (ordered.length >= maxNodes) {
+            truncated = true;
+            return;
+          }
+          visited.set(nxt, { depth: nextDepth, dir });
+          ordered.push(nxt);
+        } else if (nextDepth < visited.get(nxt).depth) {
+          visited.get(nxt).depth = nextDepth;
         }
-        visited.set(nxt, { depth: depth + 1, dir });
-        ordered.push(nxt);
-        queue.push({ id: nxt, depth: depth + 1 });
+        dirVisited.add(nxt);
+        queue.push({ id: nxt, depth: nextDepth });
       }
     };
 
     while ((upHead < upQueue.length || downHead < downQueue.length) && !truncated) {
       if (upHead < upQueue.length) {
         const cur = upQueue[upHead++];
-        expandNeighbors(cur.id, cur.depth, maxUpstreamDepth, this.callersOf, 'upstream', upQueue);
+        expandNeighbors(
+          cur.id,
+          cur.depth,
+          maxUpstreamDepth,
+          this.callersOf,
+          'upstream',
+          upQueue,
+          upVisited
+        );
       }
       if (!truncated && downHead < downQueue.length) {
         const cur = downQueue[downHead++];
@@ -200,7 +256,8 @@ export class DirtyConeIndex {
           maxDownstreamDepth,
           this.calleesOf,
           'downstream',
-          downQueue
+          downQueue,
+          downVisited
         );
       }
     }

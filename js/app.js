@@ -1323,7 +1323,33 @@ export class App {
    * exact seedの正確さと一覧の網羅性は分離し、全region走査済みの時だけcompleteにする。
    */
   async ensureFunctions(region, onProgress) {
-    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
+    const signal = onProgress && typeof onProgress === 'object' ? (onProgress.signal ?? null) : null;
+    const makeAbortErr = () => {
+      const err = signal?.reason instanceof Error ? signal.reason : new Error('Function discovery aborted.');
+      if (!err.name || err.name === 'Error') err.name = 'AbortError';
+      if (!err.code) err.code = 'ABORT_ERR';
+      return err;
+    };
+    const awaitWithSignal = (promise) => {
+      if (!signal) return promise;
+      if (signal.aborted) return Promise.reject(makeAbortErr());
+      return new Promise((resolve, reject) => {
+        let done = false;
+        const onAbort = () => {
+          if (done) return;
+          done = true;
+          reject(makeAbortErr());
+        };
+        signal.addEventListener?.('abort', onAbort, { once: true });
+        Promise.resolve(promise).then(
+          (v) => { if (done) return; done = true; signal.removeEventListener?.('abort', onAbort); resolve(v); },
+          (e) => { if (done) return; done = true; signal.removeEventListener?.('abort', onAbort); reject(e); },
+        );
+      });
+    };
+    if (signal?.aborted) throw makeAbortErr();
+    if (this.analysisResumeReady) { try { await awaitWithSignal(this.analysisResumeReady); } catch (err) { if (signal?.aborted) throw makeAbortErr(); } }
+    if (signal?.aborted) throw makeAbortErr();
     // A non-function progress observer must never reach the backend callback:
     // truthy junk (true, {}, []) would be invoked by the backend at the first
     // progress tick and abort discovery with a raw TypeError. Normalize the
@@ -1332,12 +1358,13 @@ export class App {
       ? onProgress
       : (typeof onProgress === 'object' && typeof onProgress?.onProgress === 'function' ? onProgress.onProgress : null);
     const epoch=this.backend.gen;
-    if(this.symbolsReady){try{await this.symbolsReady;}catch{/* names are optional */}}
+    if(this.symbolsReady){try{await awaitWithSignal(this.symbolsReady);}catch(err){if(signal?.aborted)throw makeAbortErr();}}
+    if(signal?.aborted)throw makeAbortErr();
     if(epoch!==this.backend.gen)return null;
     if(this.symbols===EMPTY_INDEX){this.symbols = new SymbolIndex({ regions: this.store.get('regions') || [] });this.viewer.setSymbols(this.symbols);this.syncSymbolsStore();}
     const sym=this.symbols;
     if(!sym || sym.functionStartsComplete===true || sym.functionDiscovery?.complete===true)return sym;
-    if(this.functionsBusy && this.functionsBusyEpoch===epoch)return this.functionsBusy;
+    if(this.functionsBusy && this.functionsBusyEpoch===epoch)return awaitWithSignal(this.functionsBusy);
     const targets=this.programRegions();
     const totalExecBytes = targets.reduce((n, r) => n + BigInt(r.size || 0n), 0n);
     if ((sym.functionCount || 0) >= 500 && totalExecBytes >= 256n * 1024n) {
@@ -1378,7 +1405,7 @@ export class App {
       void this.persistAnalysisSession(['symbols']);
       return sym;
     })().finally(()=>{if(this.functionsBusyEpoch===epoch){this.functionsBusy=null;this.functionsBusyEpoch=-1;}});
-    return this.functionsBusy;
+    return awaitWithSignal(this.functionsBusy);
   }
 
   /** Build one global ProgramIndex from every executable region. */
@@ -1426,6 +1453,7 @@ export class App {
           if (file && Number(file.size) > 0 && Number(file.size) <= 64 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
             const { resolveStrippedObjcMethods } = await import('./analysis/apple/objc-method-resolver.js');
             fileBytes = new Uint8Array(await file.arrayBuffer());
+            if (epoch !== this.backend.gen) return null;
             const bytes = fileBytes;
             const sl = this.currentSlice?.() || null;
             const textRegion = allRegions.find((r) => r.section === '__text' && r.size > 0n) || allRegions.find((r) => r.exec && r.size > 0n) || null;
@@ -1464,6 +1492,7 @@ export class App {
       if (hasSwift && this.symbols?.funcs?.length > 0 && !this.swiftModel) {
         try {
           await this.ensureSwift({ bytes: fileBytes });
+          if (epoch !== this.backend.gen) return null;
           this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
         } catch { /* best effort */ }
       }
@@ -1484,11 +1513,13 @@ export class App {
             try{
               const { runLocalHexSigScan } = await import('./analysis/signature/hexsig-wasm-runner.js');
               await runLocalHexSigScan(this);
+              if (epoch !== this.backend.gen) return null;
               this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
             }catch{/* optional signature pack */}
           }
         }
       }
+      if (epoch !== this.backend.gen) return null;
       void this.persistAnalysisSession(['symbols', 'programScan', 'programKey']);
       return this.program;
     })().finally(()=>{if(this.programBusyEpoch===epoch){this.programBusy=null;this.programBusyEpoch=-1;}});

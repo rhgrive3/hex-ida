@@ -155,6 +155,19 @@ function isPlatformExcluded(pack, normPlatform) {
   return true;
 }
 
+function isArchExcluded(pack, normArch) {
+  if (!normArch) return false;
+  const ruleArchs = Array.isArray(pack?.matchRules?.archs) ? pack.matchRules.archs : [];
+  const topArchs = Array.isArray(pack?.archs) ? pack.archs : [];
+  const combined = [...ruleArchs, ...topArchs]
+    .filter((a) => typeof a === 'string' && a.trim() !== '')
+    .map((a) => normalizeArchName(a));
+
+  if (combined.length === 0) return false;
+  if (combined.includes('any') || combined.includes(normArch)) return false;
+  return true;
+}
+
 function hasBidirectionalConflict(packA, packB) {
   const conflictsA = Array.isArray(packA?.conflicts) ? packA.conflicts : [];
   const conflictsB = Array.isArray(packB?.conflicts) ? packB.conflicts : [];
@@ -298,6 +311,7 @@ export function selectTilPacksForBinary(manifest, binaryMeta = {}, { maxPacks = 
   for (const pack of allPacksById.values()) {
     if (pack.isCore === true) continue;
     if (isPlatformExcluded(pack, normPlatform)) continue;
+    if (isArchExcluded(pack, normArch)) continue;
 
     const score = scorePack(pack, {
       normPlatform,
@@ -332,6 +346,7 @@ export function selectTilPacksForBinary(manifest, binaryMeta = {}, { maxPacks = 
       if (selectedIds.has(pack.id) || toAddIds.has(pack.id)) return true;
       if (pack.isCore === true) return true;
       if (isPlatformExcluded(pack, normPlatform)) return false;
+      if (isArchExcluded(pack, normArch)) return false;
       if (visiting.has(pack.id)) return false;
 
       visiting.add(pack.id);
@@ -433,7 +448,7 @@ export function resolveSafePackUrl(baseUrl, pack, { isCommunityMirror = false, m
     const urlIsGz = /\.gz$/i.test(urlPath);
     return {
       url: pack.url,
-      expectedSha256: urlIsGz ? (pack.gzSha256 || pack.sha256 || null) : (pack.sha256 || null),
+      expectedSha256: urlIsGz ? (pack.gzSha256 || null) : (pack.sha256 || null),
       expectedRawSha256: pack.sha256 || null,
     };
   }
@@ -489,7 +504,7 @@ export function createTilAutoLoader({
       return;
     }
     for (const entry of entries) {
-      if (!entry || !entry.slot) continue;
+      if (!entry || !entry.slot || entry.reloaded) continue;
       let shouldUnmount = false;
       try {
         const slots = tilPackManager.getMountedSlots();
@@ -802,6 +817,7 @@ export function createTilAutoLoader({
           packId: pack.id,
           lastAccess,
           source: res.source || 'remote',
+          reloaded: Boolean(res.reloaded),
         };
       }
 

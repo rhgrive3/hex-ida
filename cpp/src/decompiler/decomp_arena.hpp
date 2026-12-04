@@ -38,8 +38,8 @@ static inline void bytes_zero(void* dst, uint32_t n) {
 }
 
 struct Str {
-  const char* p;
-  uint32_t n;
+  const char* p = nullptr;
+  uint32_t n = 0u;
 
   bool empty() const { return n == 0u; }
   bool eq(Str o) const { return n == o.n && (n == 0u || bytes_eq(p, o.p, n)); }

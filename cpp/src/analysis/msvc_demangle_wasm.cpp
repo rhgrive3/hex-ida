@@ -249,6 +249,7 @@ class string_view {
   friend constexpr bool operator!=(string_view a, string_view b) noexcept { return !(a == b); }
 };
 
+inline namespace hex_msvc_abi {
 class string {
   char* data_ = nullptr;
   size_t size_ = 0u;
@@ -283,6 +284,7 @@ class string {
   }
   operator string_view() const noexcept { return string_view(data(), size()); }
 };
+}  // inline namespace hex_msvc_abi
 
 }  // namespace std
 
@@ -466,6 +468,61 @@ std::optional<size_t> getArm64ECInsertionPointInMangledName(std::string_view Man
 #include "../../third_party/llvm-demangle/MicrosoftDemangleNodes.cpp"
 #include "../../third_party/llvm-demangle/MicrosoftDemangle.cpp"
 
+namespace {
+bool is_msvc_nesting_safe(const char* s, uint32_t len) {
+  constexpr uint32_t kMaxMsvcDepth = 32u;
+  constexpr uint32_t kMaxMsvcPrefixTotal = 64u;
+  uint32_t template_depth = 0u;
+  uint32_t prefix_chain = 0u;
+  uint32_t prefix_total = 0u;
+  bool after_sep = false;
+
+  for (uint32_t i = 0u; i < len; ++i) {
+    const char c = s[i];
+    if (c == '?' && i + 1u < len && s[i + 1u] == '$') {
+      template_depth += 1u;
+      if (template_depth > kMaxMsvcDepth) return false;
+      ++i;
+      continue;
+    }
+    if (!after_sep) {
+      if (c == '@' && i + 1u < len && s[i + 1u] == '@') {
+        after_sep = true;
+        ++i;
+      }
+      continue;
+    }
+    // Type-level recursive prefixes: pointer/ref/rvalue-ref/array/func-ptr
+    if (c == '$' && i + 2u < len && s[i + 1u] == '$' &&
+        (s[i + 2u] == 'Q' || s[i + 2u] == 'R' || s[i + 2u] == 'A' || s[i + 2u] == 'B' || s[i + 2u] == 'C')) {
+      prefix_chain += 1u;
+      prefix_total += 1u;
+      if (prefix_chain > kMaxMsvcDepth || prefix_total > kMaxMsvcPrefixTotal) return false;
+      i += 2u;
+      continue;
+    }
+    if ((c == 'P' || c == 'Q' || c == 'R' || c == 'S' || c == 'A' || c == 'B') && i + 1u < len) {
+      const char n = s[i + 1u];
+      if ((n >= 'A' && n <= 'I') || n == '6' || n == '8') {
+        prefix_chain += 1u;
+        prefix_total += 1u;
+        if (prefix_chain > kMaxMsvcDepth || prefix_total > kMaxMsvcPrefixTotal) return false;
+        ++i;
+        continue;
+      }
+    }
+    if (c == 'Y') {
+      prefix_chain += 1u;
+      prefix_total += 1u;
+      if (prefix_chain > kMaxMsvcDepth || prefix_total > kMaxMsvcPrefixTotal) return false;
+      continue;
+    }
+    prefix_chain = 0u;
+  }
+  return true;
+}
+}  // namespace
+
 extern "C" int32_t hex_demangle_msvc_impl(
     const uint8_t* in_ptr,
     uint32_t in_len,
@@ -480,6 +537,9 @@ extern "C" int32_t hex_demangle_msvc_impl(
   *out_len = 0u;
   out_ptr[0] = '\0';
   if (in_len > hex_msvc_demangle_detail::kMaxMsvcInputLen) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+  if (!is_msvc_nesting_safe(reinterpret_cast<const char*>(in_ptr), in_len)) {
     return HEX_ERR_RESOURCE_LIMIT;
   }
 

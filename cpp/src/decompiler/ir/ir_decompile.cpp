@@ -26,14 +26,15 @@ static uint32_t resolve_call_arg_roots(void* user, uint32_t call_inst_id, uint64
   hex::decomp::ir::IrCallSiteMaterialization mat{};
   hex::decomp::ir::materialize_call_abi(ctx->abi_variant, target, proto, mat);
 
-  // Bits 0..8 = x0..x8 (including x8 sret), bits 16..23 = v0..v7.
-  // E13: include Swift context/error/async registers (x20..x22 -> bits 20..22) on Swift ABI.
-  uint32_t gp_bits = mat.gp_arg_mask & 0x1FFu;
+  // Bits 0..8 = x0..x8 (including x8 sret), bits 16..23 = v0..v7,
+  // bits 24..26 = Swift x20..x22 (avoids colliding with v4..v6 at bits 20..22).
+  const uint32_t gp_bits = mat.gp_arg_mask & 0x1FFu;
+  uint32_t swift_bits = 0u;
   if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
-    gp_bits |= (mat.gp_arg_mask & 0x00700000u) | 0x00700000u;
+    swift_bits = (((mat.gp_arg_mask >> 20u) & 0x7u) | 0x7u) << 24u;
   }
   const uint32_t fp_bits = (mat.fp_arg_mask & 0xFFu) << 16u;
-  return gp_bits | fp_bits;
+  return gp_bits | fp_bits | swift_bits;
 }
 
 static uint32_t cstr_len_bounded(const char* s, uint32_t cap) {

@@ -68,13 +68,12 @@ export function collectRelrRelocations(r, tags, image, bits, context = null) {
     const entry=word===8?r.u64(off+i*word):BigInt(r.u32(off+i*word));
     if((entry&1n)===0n){
       if (!budget.push(out,{address:entry,symIndex:0,type:null,addend:null,source:'PT_DYNAMIC-RELR',relative:true},'DT_RELR')) break;
-      const nextBase=checkedAddressAdd(entry,wordSize,'base advance');
-      if(nextBase==null)break;
-      base=nextBase;
+      base=entry>maxAddress-wordSize?null:entry+wordSize;
       hasBase=true;
       continue;
     }
     if(!hasBase){partial(image,'DT_RELR bitmap entry appears before any address entry');break;}
+    if(base==null){partial(image,`DT_RELR base advance exceeds ${addressBits}-bit address range`);break;}
     for(let bit=1n;bit<wordBits;bit++) {
       if (!budget.step()) break outer;
       if(entry&(1n<<bit)) {
@@ -118,6 +117,8 @@ function decodeAndroidTable(r, va, size64, image, bits, rela, source, budget, ou
     if(relocationCount<0n) throw new Error('negative relocation count');
     let relocationOffset=readSleb(r,st,end), relocationAddend=0n, decoded=0n;
     const maxAddress=bits===32?0xffffffffn:0xffffffffffffffffn;
+    const minAddend=bits===32?-(1n<<31n):-(1n<<63n);
+    const maxAddend=bits===32?(1n<<31n)-1n:(1n<<63n)-1n;
     const validateOffset=()=>{
       if(relocationOffset<0n) throw new Error('negative relocation field');
       if(relocationOffset>maxAddress) throw new Error('relocation offset exceeds ELF address width');
@@ -135,7 +136,10 @@ function decodeAndroidTable(r, va, size64, image, bits, rela, source, budget, ou
         relocationOffset+=groupedDelta?groupDelta:readSleb(r,st,end);
         validateOffset();
         const info=groupedInfo?groupInfo:readSleb(r,st,end);
-        if(hasAddend) relocationAddend+=groupedAddend?groupAddend:readSleb(r,st,end); else if(rela) relocationAddend=0n;
+        if(hasAddend){
+          relocationAddend+=groupedAddend?groupAddend:readSleb(r,st,end);
+          if(relocationAddend<minAddend||relocationAddend>maxAddend) throw new Error('relocation addend exceeds signed ELF width');
+        } else if(rela) relocationAddend=0n;
         if(info<0n) throw new Error('negative relocation field');
         const symIndex=bits===64?Number(info>>32n):Number(info>>8n), type=bits===64?Number(info&0xffffffffn):Number(info&0xffn);
         if(!Number.isSafeInteger(symIndex)||!Number.isSafeInteger(type)) throw new Error('relocation info exceeds safe integer range');
@@ -202,7 +206,7 @@ export function parseDynamicSymbolVersions(r,tags,image,symbolCount,stringAt,con
   const verneedPair=symbolVersionPair(tags,DT_VERNEED,DT_VERNEEDNUM,'DT_VERNEED/DT_VERNEEDNUM',image),verneed=verneedPair.address,verneednum=verneedPair.count;
   if(verneedPair.valid&&verneed!=null&&verneednum&&!budget.stopped){const range=mappedELFFileRangeForVa(image,verneed);let p=range?.start??null,decoded=0;for(let i=0;p!=null&&i<Math.min(verneednum,65536)&&!budget.stopped;i++){
     if(!budget.step(1,'DT_VERNEED decode'))break;if(p+16>range.end){partial(image,'DT_VERNEED crosses a file-backed PT_LOAD boundary');break;}if(!budget.claimInput(16,'DT_VERNEED'))break;if(!validateSymbolVersionRevision(r,p,VER_NEED_CURRENT,'DT_VERNEED',image)){unsupportedRevision=true;break;}decoded++;const cnt=r.u16(p+2),file=stringAt(BigInt(r.u32(p+4))),aux=r.u32(p+8),next=r.u32(p+12);let ap=p+aux;
-    if(ap<p||ap>range.end){partial(image,'DT_VERNEED auxiliary pointer leaves its mapped table');break;}
+    if((cnt>0&&aux<16)||(aux>0&&aux<16)||ap<p||ap>range.end){partial(image,'DT_VERNEED auxiliary pointer overlaps header or leaves its mapped table');break;}
     let auxDecoded=0,lastAnext=0;
     for(let j=0;j<cnt&&j<65536&&!budget.stopped;j++){
       if(!budget.step(1,'DT_VERNEED auxiliary decode'))break;if(ap+16>range.end){partial(image,'DT_VERNEED auxiliary entry crosses a file-backed PT_LOAD boundary');break;}if(!budget.claimInput(16,'DT_VERNEED auxiliary'))break;auxDecoded++;const other=r.u16(ap+6)&0x7fff,name=stringAt(BigInt(r.u32(ap+8))),anext=r.u32(ap+12);lastAnext=anext;if(name){if(!budget.claimOutput(1,112,'DT_VERNEED names'))break;names.set(other,{name,definition:false,library:file||null});}if(!anext)break;if(auxDecoded===cnt){partial(image,`DT_VERNEED auxiliary chain continues past declared count ${cnt}`);break;}if(anext<16||ap+anext<=ap||ap+anext>range.end){partial(image,'DT_VERNEED auxiliary next pointer leaves its mapped table');break;}ap+=anext;

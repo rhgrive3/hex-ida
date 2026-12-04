@@ -41,23 +41,117 @@ const SWIFT_TYPE_MAP = new Map([
   ['Selector', makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_SEL })],
 ]);
 
-function mapSwiftTypeToHex(typeStr, typeNameToTid) {
-  const clean = String(typeStr || '').trim()
-    .replace(/^(?:inout|__owned|__shared|borrowing|consuming|@escaping|@Sendable|@MainActor)\s+/g, '')
+export const SWIFT_PARSER_MAX_DEPTH = 64;
+
+function stripSwiftComments(text) {
+  let out = '';
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    // Preserve triple-quoted multi-line string literals
+    if (ch === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
+      out += '"""';
+      i += 3;
+      while (i < n) {
+        if (text[i] === '\\' && i + 1 < n) {
+          out += text[i] + text[i + 1];
+          i += 2;
+          continue;
+        }
+        if (text[i] === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
+          out += '"""';
+          i += 3;
+          break;
+        }
+        out += text[i++];
+      }
+      continue;
+    }
+    // Preserve single-line string literals (protects "https://..." from // stripping)
+    if (ch === '"') {
+      out += ch;
+      i++;
+      while (i < n) {
+        const c = text[i];
+        out += c;
+        i++;
+        if (c === '\\' && i < n) {
+          out += text[i++];
+        } else if (c === '"' || c === '\n') {
+          break;
+        }
+      }
+      continue;
+    }
+    // Line comment
+    if (ch === '/' && text[i + 1] === '/') {
+      i += 2;
+      while (i < n && text[i] !== '\n') i++;
+      continue;
+    }
+    // Block comment (linear O(N), supports Swift nested /* /* ... */ */ and unclosed /*)
+    if (ch === '/' && text[i + 1] === '*') {
+      let depth = 1;
+      i += 2;
+      while (i < n && depth > 0) {
+        if (text[i] === '/' && text[i + 1] === '*') {
+          depth++;
+          i += 2;
+        } else if (text[i] === '*' && text[i + 1] === '/') {
+          depth--;
+          i += 2;
+        } else {
+          if (text[i] === '\n') out += '\n';
+          i++;
+        }
+      }
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function mapSwiftTypeToHex(typeStr, typeNameToMeta) {
+  let clean = String(typeStr || '').trim()
+    .replace(/^(?:(?:inout|__owned|__shared|borrowing|consuming|@escaping|@Sendable|@MainActor|@autoclosure|any|some)\s+)+/g, '')
     .replace(/\?$/, '')
     .replace(/!$/, '')
     .trim();
   if (!clean) return makeHexTypeId({ baseTilId: TIL_PRIM.VOID });
-  if (SWIFT_TYPE_MAP.has(clean)) return SWIFT_TYPE_MAP.get(clean);
-  if (clean.startsWith('UnsafePointer<')) {
+  const optM = /^(?:Swift\.)?Optional<(.+)>$/.exec(clean);
+  if (optM) {
+    clean = optM[1].trim();
+  }
+  const unqualified = clean.startsWith('Swift.') ? clean.slice(6) : clean;
+  if (SWIFT_TYPE_MAP.has(unqualified)) return SWIFT_TYPE_MAP.get(unqualified);
+  if (unqualified.startsWith('UnsafePointer<')) {
     return hexPtr(TIL_PRIM.VOID, { isConst: true });
   }
-  if (clean.startsWith('UnsafeMutablePointer<')) {
+  if (unqualified.startsWith('UnsafeMutablePointer<')) {
     return hexPtr(TIL_PRIM.VOID);
   }
-  const baseName = clean.split('<')[0].split('.').pop();
-  if (typeNameToTid && typeNameToTid.has(baseName)) {
-    return makeHexTypeId({ baseTilId: typeNameToTid.get(baseName), kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
+  if (unqualified.startsWith('UnsafeBufferPointer<') || unqualified.startsWith('UnsafeRawBufferPointer')) {
+    return makeHexTypeId({ baseTilId: TIL_PRIM.VOID, kindTag: HEX_KIND.STRUCT });
+  }
+  if (unqualified === 'String' || unqualified.startsWith('Array<') || unqualified.startsWith('Dictionary<') || unqualified.startsWith('Set<') || unqualified.startsWith('[')) {
+    return makeHexTypeId({ baseTilId: TIL_PRIM.VOID, kindTag: HEX_KIND.STRUCT });
+  }
+  const baseName = unqualified.split('<')[0].split('.').pop();
+  if (SWIFT_TYPE_MAP.has(baseName)) return SWIFT_TYPE_MAP.get(baseName);
+  if (typeNameToMeta && typeNameToMeta.has(baseName)) {
+    const entry = typeNameToMeta.get(baseName);
+    const tid = typeof entry === 'number' ? entry : entry.tid;
+    const kindTag = (typeof entry === 'object' && entry.kind !== undefined)
+      ? entry.kind
+      : HEX_KIND.OBJC_OR_SWIFT_OBJ;
+    return makeHexTypeId({ baseTilId: tid, kindTag });
+  }
+  if (clean.startsWith('Swift.')) {
+    return makeHexTypeId({ baseTilId: TIL_PRIM.VOID, kindTag: HEX_KIND.STRUCT });
   }
   return makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_ID, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
 }
@@ -66,8 +160,21 @@ function splitTopLevelParams(paramListStr) {
   const parts = [];
   let cur = '';
   let depth = 0;
+  let inStr = false;
   for (let i = 0; i < paramListStr.length; i++) {
     const ch = paramListStr[i];
+    if (inStr) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < paramListStr.length) { cur += paramListStr[++i]; continue; }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') { inStr = true; cur += ch; continue; }
+    if (ch === '-' && paramListStr[i + 1] === '>') {
+      cur += '->';
+      i++;
+      continue;
+    }
     if (ch === '(' || ch === '<' || ch === '[') depth++;
     else if (ch === ')' || ch === '>' || ch === ']') depth = Math.max(0, depth - 1);
     else if (ch === ',' && depth === 0) {
@@ -81,6 +188,27 @@ function splitTopLevelParams(paramListStr) {
   return parts;
 }
 
+function stripDefaultValue(typeAndDefault) {
+  let depth = 0;
+  let inStr = false;
+  for (let i = 0; i < typeAndDefault.length; i++) {
+    const ch = typeAndDefault[i];
+    if (inStr) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === '-' && typeAndDefault[i + 1] === '>') { i++; continue; }
+    if (ch === '(' || ch === '<' || ch === '[') depth++;
+    else if (ch === ')' || ch === '>' || ch === ']') depth = Math.max(0, depth - 1);
+    else if (ch === '=' && depth === 0) {
+      return typeAndDefault.slice(0, i).trim();
+    }
+  }
+  return typeAndDefault.trim();
+}
+
 function parseSwiftParams(paramListStr) {
   const rawParams = splitTopLevelParams(paramListStr);
   const params = [];
@@ -90,10 +218,55 @@ function parseSwiftParams(paramListStr) {
     const lhs = p.slice(0, colonIdx).trim().split(/\s+/);
     const label = lhs[0] || '_';
     const localName = lhs.length > 1 ? lhs[1] : label;
-    const typeStr = p.slice(colonIdx + 1).split('=')[0].trim();
+    const typeStr = stripDefaultValue(p.slice(colonIdx + 1));
     params.push({ label, name: localName, type: typeStr });
   }
   return params;
+}
+
+function parseSwiftFuncHeader(header) {
+  const leadM = /^(?:(?:public|open|static|class|final|override|mutating|nonmutating|convenience|required|nonisolated|prefix|postfix|infix)\s+)*(?:(func)\s+(`[^`]+`|[A-Za-z0-9_]+|[+\-*/%&|^~<>!=?.]+)|(init\??))/.exec(header);
+  if (!leadM) return null;
+  const isInit = Boolean(leadM[3]);
+  const rawFnName = isInit ? 'init' : leadM[2].replace(/`/g, '');
+  let idx = leadM[0].length;
+  const n = header.length;
+  while (idx < n && /\s/.test(header[idx])) idx++;
+  if (header[idx] === '<') {
+    let ad = 1;
+    idx++;
+    while (idx < n && ad > 0) {
+      if (header[idx] === '-' && header[idx + 1] === '>') { idx += 2; continue; }
+      if (header[idx] === '<') ad++;
+      else if (header[idx] === '>') ad--;
+      idx++;
+    }
+    while (idx < n && /\s/.test(header[idx])) idx++;
+  }
+  if (header[idx] !== '(') return null;
+  const paramStart = idx + 1;
+  let pd = 1;
+  let inStr = false;
+  idx++;
+  while (idx < n && pd > 0) {
+    const ch = header[idx];
+    if (inStr) {
+      if (ch === '\\') { idx += 2; continue; }
+      if (ch === '"') inStr = false;
+      idx++;
+      continue;
+    }
+    if (ch === '"') { inStr = true; idx++; continue; }
+    if (ch === '(') pd++;
+    else if (ch === ')') pd--;
+    idx++;
+  }
+  if (pd !== 0) return null;
+  const paramStr = header.slice(paramStart, idx - 1);
+  const tail = header.slice(idx).trim();
+  const retM = /^(?:async\s+)?(?:(?:throws|rethrows)(?:\([^)]*\))?\s+)?(?:->\s*(.+))?$/.exec(tail);
+  const retStr = retM && retM[1] ? retM[1].replace(/\s+where\s+.*$/, '').trim() : null;
+  return { isInit, rawFnName, paramStr, retStr };
 }
 
 function findMatchingBrace(text, openIdx) {
@@ -119,7 +292,7 @@ function findMatchingBrace(text, openIdx) {
 /**
  * Parses a Swift .swiftinterface source file.
  */
-export function parseSwiftInterface(source, { moduleName: overrideModule = '' } = {}) {
+export function parseSwiftInterface(source, { moduleName: overrideModule = '', maxDepth = SWIFT_PARSER_MAX_DEPTH } = {}) {
   const text = String(source || '').replace(/\r\n?/g, '\n');
 
   // Extract header metadata comments
@@ -137,10 +310,11 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
     if (verM) compilerVersion = verM[1].trim();
   }
 
-  // Strip comments while keeping newlines
-  const noComments = text
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/\/\/[^\n]*/g, '');
+  const isX64Target = /^(?:x86_64|amd64|x64)(?:-|$)/i.test(targetTriple);
+  const cCallConv = isX64Target ? CALL_CONV.SYSV_X64_WIN64 : CALL_CONV.AAPCS64;
+
+  // Strip comments with linear O(N) scanner (no ReDoS, preserves "https://..." strings)
+  const noComments = stripSwiftComments(text);
 
   const types = []; // { kind, name, moduleName, conformances, fields, methods }
   const functions = []; // top-level + member funcs
@@ -152,7 +326,8 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
   }
 
   // Recursive block scanner: scans top-level or inside a type body
-  function scanBlock(blockText, enclosingType = null) {
+  function scanBlock(blockText, enclosingType = null, depth = 0) {
+    if (depth >= maxDepth) return;
     let i = 0;
     const len = blockText.length;
 
@@ -184,13 +359,30 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
       const lineStart = i;
       let parenDepth = 0;
       let angleDepth = 0;
+      let inStr = false;
       while (i < len) {
         const ch = blockText[i];
+        if (inStr) {
+          if (ch === '\\') { i += 2; continue; }
+          if (ch === '"') inStr = false;
+          i++;
+          continue;
+        }
+        if (ch === '"') { inStr = true; i++; continue; }
+        if (ch === '-' && blockText[i + 1] === '>') { i += 2; continue; }
         if (ch === '(') parenDepth++;
         else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
-        else if (ch === '<') angleDepth++;
-        else if (ch === '>') angleDepth = Math.max(0, angleDepth - 1);
-        else if (parenDepth === 0 && angleDepth === 0 && (ch === '{' || ch === '\n')) {
+        else if (ch === '<') {
+          const prevCh = i > lineStart ? blockText[i - 1] : '';
+          const nextCh = blockText[i + 1] || '';
+          if (nextCh !== '<' && nextCh !== '=' && /[A-Za-z0-9_`]/.test(prevCh)) {
+            angleDepth++;
+          } else if (nextCh === '<') {
+            i++;
+          }
+        } else if (ch === '>') {
+          if (angleDepth > 0) angleDepth--;
+        } else if (parenDepth === 0 && angleDepth === 0 && (ch === '{' || ch === '\n')) {
           break;
         }
         i++;
@@ -244,7 +436,7 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
           types.push(typeObj);
         }
         if (hasBody) {
-          scanBlock(bodyText, typeObj);
+          scanBlock(bodyText, typeObj, depth + 1);
         }
         continue;
       }
@@ -271,15 +463,14 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
       }
 
       // Function or init declaration (skip body)
-      const funcM = /^(?:(?:public|open|static|class|final|override|mutating|nonmutating|convenience|required|nonisolated)\s+)*(func\s+([A-Za-z0-9_`]+)|init\??)(?:<[^>]*>)?\s*\(([\s\S]*?)\)\s*(?:async\s+)?(?:throws\s+)?(?:->\s*(.+))?$/.exec(header);
-      if (funcM) {
-        const isInit = funcM[1].startsWith('init');
-        const rawFnName = isInit ? 'init' : funcM[2].replace(/`/g, '');
+      const funcParsed = parseSwiftFuncHeader(header);
+      if (funcParsed) {
+        const { isInit, rawFnName, paramStr, retStr } = funcParsed;
         const isStatic = /\b(?:static|class)\b/.test(header);
-        const params = parseSwiftParams(funcM[3] || '');
+        const params = parseSwiftParams(paramStr || '');
         const returnType = isInit
           ? (enclosingType ? enclosingType.name : 'Void')
-          : (funcM[4] ? funcM[4].replace(/\s+where\s+.*$/, '').trim() : 'Void');
+          : (retStr || 'Void');
         const labels = params.map((p) => `${p.label}:`).join('');
         const qualifiedKey = enclosingType
           ? `${moduleName || 'Swift'}.${enclosingType.name}.${rawFnName}(${labels})`
@@ -296,7 +487,7 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
           cdeclName,
           hasObjc,
           objcSelector: objcSelector || (hasObjc ? `${rawFnName}${labels ? ':' : ''}` : null),
-          callConv: cdeclName ? CALL_CONV.AAPCS64 : CALL_CONV.SWIFTCALL,
+          callConv: cdeclName ? cCallConv : CALL_CONV.SWIFTCALL,
         };
         functions.push(fnRecord);
         if (enclosingType) enclosingType.methods.push(fnRecord);
@@ -327,13 +518,17 @@ export function swiftInterfaceToSdkIrUnit(parsed, { baseTid = 0x1000 } = {}) {
   const functions = [];
   const selectors = [];
 
+  const isX64Target = /^(?:x86_64|amd64|x64)(?:-|$)/i.test(parsed.targetTriple || '');
+  const cCallConv = isX64Target ? CALL_CONV.SYSV_X64_WIN64 : CALL_CONV.AAPCS64;
+
   for (const t of parsed.types) {
     const tid = nextTid++;
-    typeNameToTid.set(t.name, tid);
+    const kind = (t.kind === 'struct' || t.kind === 'enum') ? HEX_KIND.STRUCT : HEX_KIND.OBJC_OR_SWIFT_OBJ;
+    typeNameToTid.set(t.name, { tid, kind });
     types.push({
       tid,
       name: `${parsed.moduleName}.${t.name}`,
-      kind: t.kind === 'struct' ? HEX_KIND.STRUCT : HEX_KIND.OBJC_OR_SWIFT_OBJ,
+      kind,
       bits: 64,
       qualifiers: 0,
       pointeeTid: 0,
@@ -362,7 +557,7 @@ export function swiftInterfaceToSdkIrUnit(parsed, { baseTid = 0x1000 } = {}) {
         paramHexTypes,
         flags: 0,
         fmtArgIdx: 0xFF,
-        callConv: CALL_CONV.AAPCS64,
+        callConv: f.callConv ?? cCallConv,
       });
     }
 
@@ -378,7 +573,7 @@ export function swiftInterfaceToSdkIrUnit(parsed, { baseTid = 0x1000 } = {}) {
         paramHexTypes: [selfHex, selHex, ...paramHexTypes],
         flags: f.isStatic ? SIG_FLAG.OBJC_CLASS_METHOD : 0,
         fmtArgIdx: 0xFF,
-        callConv: CALL_CONV.AAPCS64,
+        callConv: cCallConv,
       });
     }
   }

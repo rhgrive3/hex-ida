@@ -160,31 +160,36 @@ export function editorSeedText(insn, activePatch) {
  * Before → after rows and warnings for a candidate.
  * originals: [{ address, mnemonic, operands }] for addr, addr+4, … (may be shorter).
  */
-export function planPatchPreview({ addr, bytes, lines, originals = [], availableBytes = Infinity, functionEnd = null }) {
+export function planPatchPreview({ addr, bytes, lines, originals = [], availableBytes = Infinity, functionEnd = null } = {}) {
   const rows = [];
   const warnings = [];
-  const n = Math.ceil((bytes?.length || 0) / 4);
+  const rawBytes = bytes instanceof Uint8Array ? bytes : (bytes ? Uint8Array.from(bytes) : new Uint8Array(0));
+  if (addr == null || rawBytes.length === 0) return { rows, warnings };
+  const n = Math.ceil(rawBytes.length / 4);
   const base = BigInt(addr);
   for (let k = 0; k < n; k++) {
     const at = base + BigInt(k * 4);
     const orig = originals[k] || null;
-    const slice = bytes.subarray(k * 4, k * 4 + 4);
+    const slice = rawBytes.subarray(k * 4, Math.min(rawBytes.length, k * 4 + 4));
     const afterText = lines?.[k] || null;
+    const fallbackAfter = slice.length === 4
+      ? `.inst 0x${(((slice[0] | (slice[1] << 8) | (slice[2] << 16) | (slice[3] << 24)) >>> 0)).toString(16).padStart(8, '0')}`
+      : `.byte ${hexOf(slice)}`;
     rows.push({
       explain: afterText ? explainPatchLine(afterText, at) : '',
       address: at,
       before: orig ? `${orig.mnemonic || '?'}${orig.operands ? ' ' + orig.operands : ''}` : '…',
-      after: lines?.[k] || `.inst 0x${(((slice[0] | (slice[1] << 8) | (slice[2] << 16) | (slice[3] << 24)) >>> 0)).toString(16).padStart(8, '0')}`,
+      after: afterText || fallbackAfter,
       hex: hexOf(slice),
       unchanged: !!(orig && orig.bytes && hexOf(orig.bytes) === hexOf(slice)),
     });
   }
   if (n > 1) {
-    warnings.push({ level: 'info', text: pick(`この場所から ${n} 命令（${n * 4} バイト）を上書きします。下の「前」の列が消える命令です。`, `Overwrites ${n} instructions (${n * 4} bytes) starting here. The "Before" column shows what is replaced.`) });
+    warnings.push({ level: 'info', text: pick(`この場所から ${n} 命令（${rawBytes.length} バイト）を上書きします。下の「前」の列が消える命令です。`, `Overwrites ${n} instructions (${rawBytes.length} bytes) starting here. The "Before" column shows what is replaced.`) });
   }
-  if (bytes.length > availableBytes) {
-    warnings.push({ level: 'danger', text: pick(`関数（またはセクション）の終わりを ${bytes.length - availableBytes} バイト越えます。隣の関数まで壊れます。`, `Runs ${bytes.length - availableBytes} bytes past the end of the function (or section) and corrupts the next one.`) });
-  } else if (functionEnd != null && base + BigInt(bytes.length) === BigInt(functionEnd) && n > 1) {
+  if (rawBytes.length > availableBytes) {
+    warnings.push({ level: 'danger', text: pick(`関数（またはセクション）の終わりを ${rawBytes.length - availableBytes} バイト越えます。隣の関数まで壊れます。`, `Runs ${rawBytes.length - availableBytes} bytes past the end of the function (or section) and corrupts the next one.`) });
+  } else if (functionEnd != null && base + BigInt(rawBytes.length) === BigInt(functionEnd) && n > 1) {
     warnings.push({ level: 'info', text: pick('関数の最後の命令まで書き換えます。', 'Patches up to the last instruction of the function.') });
   }
   const removedPac = originals.slice(0, n).filter((o) => o && PAC_MNEMONICS.has(String(o.mnemonic || '').toLowerCase())).map((o) => o.mnemonic);

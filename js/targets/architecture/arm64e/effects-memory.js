@@ -78,8 +78,8 @@ function pointerDestinationRegister(operand) {
 // (base / signed scaled displacement / pre-index marker) from it. Only the
 // two LDRAA/LDRAB encodable shapes are recognized; anything else stays
 // unstructured and fails closed downstream.
-const MEMORY_TEXT = /^\[\s*(x(?:[0-9]|[12][0-9]|30)|sp)\s*(?:,\s*#(-?(?:0x[0-9a-f]+|\d+)))?\s*\]\s*(!?)$/i;
-const DESTINATION_TEXT = /^(?:xzr|(x(?:[0-9]|[12][0-9]|30)))$/i;
+const MEMORY_TEXT = /^\[\s*(x(?:[0-9]|[12][0-9]|30)|sp|fp|lr)\s*(?:,\s*#(-?(?:0x[0-9a-f]+|\d+)))?\s*\]\s*(!?)$/i;
+const DESTINATION_TEXT = /^(?:xzr|(x(?:[0-9]|[12][0-9]|30)|fp|lr))$/i;
 
 function structuredOperandList(decoded) {
   if (Array.isArray(decoded?.ops) || Array.isArray(decoded?.operands)) return operandList(decoded);
@@ -121,16 +121,18 @@ function structuredOperandList(decoded) {
   const destinationMatch = DESTINATION_TEXT.exec(destinationText.trim());
   const memoryMatch = MEMORY_TEXT.exec(memoryText.trim());
   if (!destinationMatch || !memoryMatch) return parts;
+  const destToken = destinationMatch[1] ? destinationMatch[1].toLowerCase() : null;
+  const destNum = destToken === 'fp' ? 29 : destToken === 'lr' ? 30 : destToken ? Number(destToken.slice(1)) : 31;
   const destination = {
     k: 'reg',
     text: destinationText.trim(),
-    cls: destinationMatch[1] ? 'gp' : 'zr',
+    cls: destToken ? 'gp' : 'zr',
     bits: POINTER_BITS,
-    num: destinationMatch[1] ? Number(destinationMatch[1].slice(1)) : 31,
+    num: destNum,
   };
   const baseText = memoryMatch[1].toLowerCase();
   const baseIsSp = baseText === 'sp';
-  const baseNumber = baseIsSp ? 31 : Number(baseText.slice(1));
+  const baseNumber = baseIsSp ? 31 : baseText === 'fp' ? 29 : baseText === 'lr' ? 30 : Number(baseText.slice(1));
   const preIndex = memoryMatch[3] === '!';
   const displacement = memoryMatch[2] == null ? (preIndex ? 0n : null) : signedIntegerText(memoryMatch[2]);
   const memory = {

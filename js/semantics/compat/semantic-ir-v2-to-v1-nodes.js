@@ -1032,7 +1032,12 @@ export function projectNode(node, context) {
       if (isAddressConst) {
         inst.extra = { ...(inst.extra || {}), addressDerived: true };
       }
-      if (primaryOutput && c.value != null) primaryOutput.const = BigInt.asUintN(primaryOutput.bits || 64, c.value);
+      if (primaryOutput && c.value != null) {
+        const constBits = primaryOutput.bits || 64;
+        if (Number.isSafeInteger(constBits) && constBits > 0 && constBits <= 4096) {
+          primaryOutput.const = BigInt.asUintN(constBits, c.value);
+        }
+      }
       if (primaryOutput && c.float != null) { primaryOutput.float = c.float; primaryOutput.floatConst = c.float; primaryOutput.constKind = c.constKind || 'float'; }
       break;
     }
@@ -1184,7 +1189,12 @@ export function projectNode(node, context) {
         setBasic(V1_OP.ADDR, node.operator || 'address', []);
         inst.extra.value = c.value;
         inst.extra = { ...(inst.extra || {}), addressDerived: true };
-        if (primaryOutput) primaryOutput.const = BigInt.asUintN(primaryOutput.bits || 64, c.value);
+        if (primaryOutput) {
+          const addrBits = primaryOutput.bits || 64;
+          if (Number.isSafeInteger(addrBits) && addrBits > 0 && addrBits <= 4096) {
+            primaryOutput.const = BigInt.asUintN(addrBits, c.value);
+          }
+        }
       } else if (['add', 'sub'].includes(node.operator) && inputValues.length === 2
         && inputValues.every(value => value.bits === primaryOutput?.bits)) {
         // The canonical address already contains the shift/extension nodes.
@@ -1236,7 +1246,18 @@ export function projectNode(node, context) {
       inst.op = V1_OP.STORE; inst.sub = null; inst.dst = null;
       const addressValueId = node.memory.addressExpr.valueId;
       const addressValue = valuesById.get(addressValueId) ?? null;
-      const stored = inputValues.filter((value) => value !== addressValue);
+      let skippedAddress = false;
+      const stored = [];
+      const storedValueIds = [];
+      for (const id of node.inputs || []) {
+        if (!skippedAddress && id === addressValueId) {
+          skippedAddress = true;
+          continue;
+        }
+        storedValueIds.push(id);
+        const value = valuesById.get(id);
+        if (value) stored.push(value);
+      }
       attachArgs(inst, stored);
       if (addressValue) addUse(addressValue, inst);
       inst.addr = projectLegacyAddressWithTruncView(addressValueId, node.memory, context);
@@ -1251,7 +1272,6 @@ export function projectNode(node, context) {
       if (inst.addr.base && inst.addr.base !== addressValue) addUse(inst.addr.base, inst);
       if (inst.addr.index) addUse(inst.addr.index, inst);
       const storeWidthBits = Number(node.memory.widthBits || 0);
-      const storedValueIds = (node.inputs || []).filter((id) => id !== addressValueId);
       const isScalarFpStore = (storeWidthBits === 32 || storeWidthBits === 64) && (
         attrs.float === true
         || opMeta.float === true

@@ -63,7 +63,9 @@ constexpr bool is_call_imm(uint32_t w) { return masked(w, 0xfc000000U) == 0x9400
 constexpr bool is_branch_imm(uint32_t w) { return masked(w, 0xfc000000U) == 0x14000000U; }
 
 constexpr bool is_ret(uint32_t w) {
-  return masked(w, 0xfffffc1fU) == 0xd65f0000U || masked(w, 0xfffffbffU) == 0xd65f0bffU;
+  return masked(w, 0xfffffc1fU) == 0xd65f0000U ||
+         masked(w, 0xfffffbe0U) == 0xd65f0be0U ||  // RETAA/RETAB/RETAASPPCR/RETABSPPCR
+         masked(w, 0xffc0001fU) == 0x5500001fU;    // RETAASPPC/RETABSPPC
 }
 
 constexpr bool is_br(uint32_t w) {
@@ -143,22 +145,22 @@ constexpr bool is_dp3(uint32_t w) {
   if (!sf && op31 != 0U) return false;  // 32-bit only allocates op31==0 (MADD/MSUB)
   return true;
 }
-constexpr bool is_dp2(uint32_t w) { return masked(w, 0x5fe00000U) == 0x1ac00000U; }
-constexpr bool is_cond_select(uint32_t w) { return masked(w, 0x1fe00000U) == 0x1a800000U; }
-constexpr bool is_fp_cond_select(uint32_t w) { return masked(w, 0x5f200c00U) == 0x1e200c00U; }
-constexpr bool is_cond_compare(uint32_t w) { return masked(w, 0x1fe00000U) == 0x1a400000U; }
-constexpr bool is_fp_dp2(uint32_t w) { return masked(w, 0x5f200c00U) == 0x1e200800U; }
-constexpr bool is_fp_dp3(uint32_t w) { return masked(w, 0x5f200000U) == 0x1f000000U; }
-constexpr bool is_fp_dp1(uint32_t w) { return masked(w, 0x5f207c00U) == 0x1e204000U; }
-constexpr bool is_fp_compare(uint32_t w) { return masked(w, 0x5f203c00U) == 0x1e202000U; }
-constexpr bool is_fp_to_int(uint32_t w) { return masked(w, 0x5f20fc00U) == 0x1e200000U; }
-constexpr bool is_fp_imm(uint32_t w) { return masked(w, 0x5f201c00U) == 0x1e201000U; }
-constexpr bool is_fp_fixed_convert(uint32_t w) { return masked(w, 0x5f200000U) == 0x1e000000U; }
+constexpr bool is_dp2(uint32_t w) { return masked(w, 0x7fe00000U) == 0x1ac00000U; }
+constexpr bool is_cond_select(uint32_t w) { return masked(w, 0x3fe00000U) == 0x1a800000U; }
+constexpr bool is_fp_cond_select(uint32_t w) { return masked(w, 0xff200c00U) == 0x1e200c00U; }
+constexpr bool is_cond_compare(uint32_t w) { return masked(w, 0x3fe00000U) == 0x3a400000U; }
+constexpr bool is_fp_dp2(uint32_t w) { return masked(w, 0xff200c00U) == 0x1e200800U; }
+constexpr bool is_fp_dp3(uint32_t w) { return masked(w, 0xff200000U) == 0x1f000000U; }
+constexpr bool is_fp_dp1(uint32_t w) { return masked(w, 0xff207c00U) == 0x1e204000U; }
+constexpr bool is_fp_compare(uint32_t w) { return masked(w, 0xff203c00U) == 0x1e202000U; }
+constexpr bool is_fp_to_int(uint32_t w) { return masked(w, 0x7f20fc00U) == 0x1e200000U; }
+constexpr bool is_fp_imm(uint32_t w) { return masked(w, 0xff201c00U) == 0x1e201000U; }
+constexpr bool is_fp_fixed_convert(uint32_t w) { return masked(w, 0x7f200000U) == 0x1e000000U; }
 constexpr bool is_simd_scalar_int_float_convert(uint32_t w) {
   return masked(w, 0xdf3ffc00U) == 0x5e21d800U;
 }
 constexpr bool is_integer_one_source_bit_op(uint32_t w) {
-  return masked(w, 0x5fe00000U) == 0x5ac00000U;
+  return masked(w, 0x7fe00000U) == 0x5ac00000U;
 }
 
 constexpr bool is_multiply(uint32_t w) {
@@ -196,10 +198,10 @@ constexpr bool is_fp_add_sub(uint32_t w) {
 }
 
 constexpr bool is_simd(uint32_t w) {
-  if (masked(w, 0x9f000000U) == 0x0e000000U) return true;
-  if (masked(w, 0x9f000000U) == 0x0f000000U) return true;
-  if (masked(w, 0xbf000000U) == 0x0c000000U) return true;
-  if (masked(w, 0xbf000000U) == 0x0d000000U) return true;
+  if (masked(w, 0x9f000000U) == 0x0e000000U) return true;  // AdvSIMD vector / AES
+  if (masked(w, 0x9f000000U) == 0x0f000000U) return true;  // AdvSIMD vector imm
+  if (masked(w, 0xde000000U) == 0x5e000000U) return true;  // AdvSIMD scalar / SHA1 / SHA256
+  if (masked(w, 0xff000000U) == 0xce000000U) return true;  // Crypto SHA512 / SHA3 / SM3 / SM4
   return false;
 }
 
@@ -327,7 +329,9 @@ constexpr uint8_t classify_memory_kind(uint32_t w) {
   if (is_ldapr(w) || is_ldapur_stlur(w)) return HEX_ARM64_KIND_ATOMIC;
   if (is_ldraa_ldrab(w)) return HEX_ARM64_KIND_LOAD;
   if (is_neon_struct_ldst(w)) {
-    return ((w >> 22) & 1U) == 1U ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
+    const NeonStructInfo ni = decode_neon_struct(w);
+    if (!ni.valid) return HEX_ARM64_KIND_OTHER;
+    return ni.is_load ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
   }
   const uint32_t atomic_class = masked(w, 0x3f000000U);
   if (atomic_class == 0x08000000U) return HEX_ARM64_KIND_ATOMIC;
@@ -536,6 +540,7 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
   if (w == 0xd503237fU) { mn.append("pacibsp"); return; }
   if (w == 0xd50323bfU) { mn.append("autiasp"); return; }
   if (w == 0xd50323ffU) { mn.append("autibsp"); return; }
+  if (w == 0xd50324ffU) { mn.append("pacm"); return; }
   if (masked(w, 0xffffff3fU) == 0xd503241fU) {
     mn.append("bti");
     const uint32_t targets = (w >> 6) & 3U;
@@ -607,6 +612,17 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
   }
   if (masked(w, 0xfffffbffU) == 0xd65f0bffU) {
     mn.append(((w >> 10) & 1U) ? "retab" : "retaa");
+    return;
+  }
+  if (masked(w, 0xfffffbe0U) == 0xd65f0be0U) {
+    mn.append(((w >> 10) & 1U) ? "retabsppcr" : "retaasppcr");
+    ops.append_gp_reg(reg_rd(w), true, false);
+    return;
+  }
+  if (masked(w, 0xffc0001fU) == 0x5500001fU) {
+    mn.append(((w >> 21) & 1U) ? "retabsppc" : "retaasppc");
+    const uint64_t off = static_cast<uint64_t>((w >> 5) & 0xffffU) * 4ULL;
+    ops.append_imm_hex(d.pc - off);
     return;
   }
   if (masked(w, 0xfffffc1fU) == 0xd61f0000U) {
@@ -994,11 +1010,12 @@ int32_t hex_arm64_is_pac_word(uint32_t w) {
   if (masked(w, 0xffffff1fU) == 0xd503231fU) return 1;
   //    PACIA1716/PACIB1716/AUTIA1716/AUTIB1716 (CRm=1, op2=0,2,4,6)
   if (masked(w, 0xffffff3fU) == 0xd503211fU) return 1;
-  //    XPACLRI (CRm=0, op2=7)
-  if (w == 0xd50320ffU) return 1;
+  //    XPACLRI (CRm=0, op2=7) & PACM (CRm=4, op2=7)
+  if (w == 0xd50320ffU || w == 0xd50324ffU) return 1;
   // 4. Authenticated branches & returns:
-  //    RETAA / RETAB
-  if (masked(w, 0xfffffbffU) == 0xd65f0bffU) return 1;
+  //    RETAA / RETAB / RETAASPPCR / RETABSPPCR / RETAASPPC / RETABSPPC
+  if (masked(w, 0xfffffbe0U) == 0xd65f0be0U) return 1;
+  if (masked(w, 0xffc0001fU) == 0x5500001fU) return 1;
   //    ERETAA / ERETAB
   if (masked(w, 0xfffffbffU) == 0xd69f0bffU) return 1;
   //    BRAAZ Xn / BRABZ Xn
@@ -1214,6 +1231,7 @@ int32_t hex_arm64_cond_branch_target(uint32_t w, uint64_t pc, uint64_t* out_targ
 int32_t hex_arm64_literal_target(uint32_t w, uint64_t pc, uint64_t* out_target) {
   if (!out_target) return 0;
   if (masked(w, 0x3b000000U) != 0x18000000U) return 0;
+  if (masked(w, 0xff000000U) == 0xdc000000U) return 0;  // UNALLOCATED opc=3, V=1
   const int64_t delta = sign_extend((w >> 5) & 0x7ffffU, 19) * 4LL;
   *out_target = add_signed_u64(pc, delta);
   return 1;
@@ -1655,6 +1673,8 @@ uint8_t hex_arm64_classify_word(uint32_t w) {
   switch ((w >> 25) & 0xfU) {
     case 0:
       return masked(w, 0xffff0000U) == 0x00000000U ? HEX_ARM64_KIND_TRAP : HEX_ARM64_KIND_OTHER;
+    case 2:
+      return HEX_ARM64_KIND_SIMD;
     case 4:
       return classify_memory_kind(w);
     case 5:
@@ -1707,6 +1727,7 @@ uint8_t hex_arm64_classify_word(uint32_t w) {
     case 10:
       if (is_nop(w)) return HEX_ARM64_KIND_NOP;
       if (masked(w, 0xffe0001fU) == 0xd4200000U) return HEX_ARM64_KIND_TRAP;
+      if (is_ret(w)) return HEX_ARM64_KIND_RET;
       if (is_call_imm(w)) return HEX_ARM64_KIND_CALL;
       if (is_branch_imm(w)) return HEX_ARM64_KIND_BRANCH;
       if (masked(w, 0xff000010U) == 0x54000000U || masked(w, 0x7e000000U) == 0x34000000U) {
@@ -1724,6 +1745,7 @@ uint8_t hex_arm64_classify_word(uint32_t w) {
     case 12:
     case 14:
       if (masked(w, 0x3b000000U) == 0x18000000U) {
+        if (masked(w, 0xff000000U) == 0xdc000000U) return HEX_ARM64_KIND_OTHER;
         return is_prefetch_literal(w) ? HEX_ARM64_KIND_OTHER : HEX_ARM64_KIND_LITERAL;
       }
       return classify_memory_kind(w);
@@ -1750,6 +1772,7 @@ uint8_t hex_arm64_classify_word(uint32_t w) {
       }
       if (is_fp_imm(w)) return HEX_ARM64_KIND_MOVIMM;
       if (is_fp_cond_select(w)) return HEX_ARM64_KIND_CSEL;
+      if (is_simd(w)) return HEX_ARM64_KIND_SIMD;
       return HEX_ARM64_KIND_OTHER;
     default:
       return HEX_ARM64_KIND_OTHER;
@@ -1809,21 +1832,13 @@ HexStatus hex_arm64_decode_word(uint32_t w, uint64_t pc, HexArm64Decoded* out) {
   out->is_prologue = hex_arm64_looks_like_prologue(w);
   out->is_end = hex_arm64_looks_like_end(w);
 
-  if (kind == HEX_ARM64_KIND_CALL || kind == HEX_ARM64_KIND_BRANCH) {
-    if (hex_arm64_branch_imm26(w, pc, &out->target)) out->has_target = 1U;
-  } else if (kind == HEX_ARM64_KIND_CONDBR) {
-    if (hex_arm64_cond_branch_target(w, pc, &out->target)) out->has_target = 1U;
-  } else if (kind == HEX_ARM64_KIND_LITERAL) {
-    if (hex_arm64_literal_target(w, pc, &out->target)) out->has_target = 1U;
-  }
+  if (hex_arm64_word_target(w, pc, &out->target)) out->has_target = 1U;
 
   if (kind == HEX_ARM64_KIND_ADRP) {
     if (hex_arm64_pc_rel_target(w, pc, &out->pc_rel)) out->has_pc_rel = 1U;
   }
 
-  if (kind == HEX_ARM64_KIND_LOAD || kind == HEX_ARM64_KIND_STORE || kind == HEX_ARM64_KIND_ATOMIC) {
-    if (hex_arm64_memory_access(w, &out->memory)) out->has_memory = 1U;
-  }
+  if (hex_arm64_memory_access(w, &out->memory)) out->has_memory = 1U;
 
   if (kind == HEX_ARM64_KIND_CMP) {
     if (hex_arm64_compare_immediate(w, &out->compare_with)) out->has_compare_with = 1U;

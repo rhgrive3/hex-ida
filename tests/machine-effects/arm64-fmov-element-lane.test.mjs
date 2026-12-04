@@ -46,23 +46,9 @@ test('FMOV D element from X is an exact merge-lane insert', () => {
   assert.equal(write.metadata.destinationSemantics, 'merge-selected-lane');
 });
 
-test('FMOV S element from W is an exact merge-lane insert', () => {
-  const effect = lift('fmov', 'v0.s[1], w1');
-  assert.equal(effect.completeness, 'exact-with-intrinsic');
-  const intrinsic = intrinsicOf(effect);
-  assert.equal(intrinsic.metadata.laneWidthBits, 32);
-  // A `w` operand names the low 32 bits of the physical x register: the exact
-  // machine effect reads x1 once and publishes the 32-bit architectural view as
-  // an explicit low-bits truncation, never as a separate invented register.
-  const read = reads(effect, 'x1')[0];
-  assert.ok(read, 'the physical general-purpose source x1 must be read');
-  assert.equal(read.metadata.architecturalViewRead, 'w1');
-  const truncation = effect.operations.find((operation) => operation.kind === 'value'
-    && operation.opcode === 'truncate' && operation.metadata?.readPolicy === 'low-bits');
-  assert.ok(truncation, 'the 32-bit W view must be an explicit low-bits truncation of the 64-bit read');
-  assert.equal(truncation.metadata.fromBits, 64);
-  assert.equal(truncation.metadata.toBits, 32);
-  assert.ok(writes(effect, 'v0').length === 1);
+test('FMOV S element and D[0] element forms are unencodable and stay explicitly partial', () => {
+  assertPartial(lift('fmov', 'v0.s[1], w1'), /fmov-element-width-unavailable/);
+  assertPartial(lift('fmov', 'v0.d[0], x1'), /fmov-element-width-unavailable/);
 });
 
 test('FMOV element forms that do not exist stay explicitly partial', () => {

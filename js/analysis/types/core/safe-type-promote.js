@@ -113,6 +113,13 @@ export function canPromoteType(currentConfidence, incomingConfidence, options = 
   return false;
 }
 
+function defaultTypeForSize(size) {
+  if (size === 1 || size === 2 || size === 4 || size === 8) {
+    return `uint${size * 8}_t`;
+  }
+  return `uint8_t[${size}]`;
+}
+
 export function resolveCanonicalTypeSize(typeStr, options = {}) {
   const archPtrBytes = options.archPtrBytes ?? 8;
   const knownStructs = options.knownStructs || null;
@@ -121,31 +128,39 @@ export function resolveCanonicalTypeSize(typeStr, options = {}) {
   const trimmed = typeStr.trim().replace(/^const\s+/, '').trim();
   if (!trimmed || FORBIDDEN_TYPE_NAMES.has(trimmed)) return null;
 
-  // Pointer type: e.g. `void *`, `const char *`, `Player *`
-  if (trimmed.includes('*')) {
-    const basePart = trimmed.replace(/\*/g, '').trim();
-    if (!basePart || FORBIDDEN_TYPE_NAMES.has(basePart)) return null;
+  // Function pointer or pointer-to-array: e.g. `void (*)(int)`, `int (*)[4]`
+  if (/\(\s*\*\s*\)/.test(trimmed)) {
     return archPtrBytes;
   }
 
-  // Fixed-size array: e.g. `uint32_t[4]`
-  const arrMatch = /^(.+?)\s*\[\s*(\d+)\s*\]$/.exec(trimmed);
-  if (arrMatch) {
-    const elemSize = resolveCanonicalTypeSize(arrMatch[1], options);
-    const count = Number(arrMatch[2]);
-    if (elemSize && Number.isInteger(count) && count > 0) {
-      return elemSize * count;
-    }
-    return null;
+  // Strip trailing fixed-size array dimensions iteratively before checking pointers
+  // (fixes `void *[4]` -> 32 and avoids recursion stack overflow on deeply nested arrays).
+  let base = trimmed;
+  let totalMultiplier = 1;
+  while (base.endsWith(']')) {
+    const openIdx = base.lastIndexOf('[');
+    if (openIdx <= 0) return null;
+    const countStr = base.slice(openIdx + 1, -1).trim();
+    if (!/^\d+$/.test(countStr)) return null;
+    const count = Number(countStr);
+    if (!Number.isSafeInteger(count) || count <= 0) return null;
+    totalMultiplier *= count;
+    if (!Number.isSafeInteger(totalMultiplier)) return null;
+    base = base.slice(0, openIdx).trim().replace(/^const\s+/, '').trim();
+    if (!base || FORBIDDEN_TYPE_NAMES.has(base)) return null;
   }
 
-  if (Object.hasOwn(CANONICAL_TYPE_SIZES, trimmed)) {
-    return CANONICAL_TYPE_SIZES[trimmed];
-  }
+  let elemSize = null;
 
-  // Known struct lookup (Map or plain object with Object.hasOwn)
-  if (knownStructs) {
-    const cleanName = trimmed.replace(/^struct\s+/, '').trim();
+  // Pointer type: e.g. `void *`, `const char *`, `Player *`
+  if (base.includes('*')) {
+    const basePart = base.replace(/\*/g, '').trim();
+    if (!basePart || FORBIDDEN_TYPE_NAMES.has(basePart)) return null;
+    elemSize = archPtrBytes;
+  } else if (Object.hasOwn(CANONICAL_TYPE_SIZES, base)) {
+    elemSize = CANONICAL_TYPE_SIZES[base];
+  } else if (knownStructs) {
+    const cleanName = base.replace(/^struct\s+/, '').trim();
     if (!cleanName || FORBIDDEN_TYPE_NAMES.has(cleanName)) return null;
     let rec = null;
     if (knownStructs instanceof Map) {
@@ -154,11 +169,13 @@ export function resolveCanonicalTypeSize(typeStr, options = {}) {
       rec = knownStructs[cleanName];
     }
     if (rec && Number.isFinite(rec.byteSize) && rec.byteSize > 0) {
-      return rec.byteSize;
+      elemSize = rec.byteSize;
     }
   }
 
-  return null;
+  if (elemSize === null) return null;
+  const totalSize = elemSize * totalMultiplier;
+  return Number.isSafeInteger(totalSize) ? totalSize : null;
 }
 
 /**
@@ -309,7 +326,7 @@ export function promoteStructMemberSafe(notesStructs, structKey, memberSpec, opt
 
   const newMember = {
     name: memberSpec.name || existingAtExact?.name || `field_${offset.toString(16)}`,
-    type: memberSpec.type || existingAtExact?.type || `uint${Math.min(64, size * 8)}_t`,
+    type: memberSpec.type || (existingAtExact?.size === size ? existingAtExact.type : null) || defaultTypeForSize(size),
     offset,
     size,
     confidence: incomingConf,

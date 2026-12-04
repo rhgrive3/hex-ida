@@ -148,6 +148,9 @@ export function compileTil1(ir) {
     fnMap.set(f.name, f);
   }
   const uniqueFunctions = Array.from(fnMap.values());
+  if (uniqueFunctions.length > 65535) {
+    throw new Error(`compileTil1: function count (${uniqueFunctions.length}) exceeds 65535`);
+  }
 
   const selMap = new Map();
   for (const s of selectors) {
@@ -155,6 +158,9 @@ export function compileTil1(ir) {
     selMap.set(s.name, s);
   }
   const uniqueSelectors = Array.from(selMap.values());
+  if (uniqueSelectors.length > 65535) {
+    throw new Error(`compileTil1: selector count (${uniqueSelectors.length}) exceeds 65535`);
+  }
 
   const typeList = [];
   const seenTids = new Set();
@@ -166,7 +172,7 @@ export function compileTil1(ir) {
     typeList.push({
       tid,
       kind: (t.kind ?? 0) & 0xFFFF,
-      bits: (t.bits ?? 0) & 0xFF,
+      bits: Math.min(255, Math.max(0, t.bits ?? 0)),
       qualifiers: (t.qualifiers ?? 0) & 0xFF,
       pointeeTid: (t.pointeeTid ?? 0) & 0xFFFF,
       nameOff: strPool.intern(t.name),
@@ -434,6 +440,9 @@ export function validateTil1Buffer(input) {
 
   if (entryCount > 65535) {
     return { ok: false, error: `entry_count (${entryCount}) exceeds 65535` };
+  }
+  if (selCount > 65535) {
+    return { ok: false, error: `sel_count (${selCount}) exceeds 65535` };
   }
 
   const computedChecksum = fnv1a32(bytes, 0x20, 0x24);
@@ -708,8 +717,20 @@ export class Til1View {
       const rawTid = this.view.getUint16(p + 6, true);
       const nameOff = this.view.getUint32(p + 8, true);
       const name = this.readString(nameOff);
-      const localTid = rawTid !== 0 ? rawTid : (this.header.isCore ? TIL_NS.CORE_MIN + i : TIL_NS.PACK_MIN + i);
-      const tid = this.remapTid(localTid);
+      let localTid;
+      let tid;
+      if (rawTid === 0) {
+        localTid = 0;
+        if (this.tidCap > 0 && i >= this.tidCap) {
+          tid = TIL_TYPE_INVALID;
+        } else {
+          const cand = this.tidBase + i;
+          tid = cand >= TIL_TYPE_INVALID ? TIL_TYPE_INVALID : (cand & 0xFFFF);
+        }
+      } else {
+        localTid = rawTid;
+        tid = this.remapTid(rawTid);
+      }
       const pointeeTid = this.remapTid(rawPointee);
       const desc = { tid, localTid, name, kind, bits, qualifiers, pointeeTid };
       if (tid !== TIL_TYPE_INVALID) {
@@ -863,7 +884,10 @@ export class Til1View {
         const hi = BigInt(this.view.getUint32(ip + 4, true));
         const signedVal = BigInt.asIntN(64, (hi << 32n) | lo);
         const nameOff = this.view.getUint32(ip + 8, true);
-        items.push({ name: this.readString(nameOff), value: Number(signedVal) });
+        const value = (signedVal >= -9007199254740991n && signedVal <= 9007199254740991n)
+          ? Number(signedVal)
+          : signedVal;
+        items.push({ name: this.readString(nameOff), value });
       }
       const desc = this.typesByTid.get(tid);
       enums.push({ tid, name: desc ? desc.name : '', items });

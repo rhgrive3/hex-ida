@@ -5,10 +5,17 @@
 const state = new WeakMap();
 
 function toBig(value) {
-  if (typeof value === 'bigint') return value;
-  if (value == null || typeof value === 'boolean') return null;
-  if (typeof value === 'string' && value.trim() === '') return null;
-  try { return BigInt(value); } catch { return null; }
+  if (typeof value === 'bigint') return value >= 0n ? value : null;
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  if (typeof value === 'string') {
+    const t = value.trim();
+    if (!/^(?:0x[0-9a-f]+|[0-9]+)$/i.test(t)) return null;
+    try {
+      const b = BigInt(t);
+      return b >= 0n ? b : null;
+    } catch { return null; }
+  }
+  return null;
 }
 
 export function setSyncAddress(app, functionAddr, addr) {

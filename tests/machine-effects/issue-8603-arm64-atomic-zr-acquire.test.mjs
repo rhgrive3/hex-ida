@@ -41,13 +41,13 @@ assertOrdering(lift('ldadda', [x(0), zr(), mem(x(1))]), { read:'relaxed', write:
 assertOrdering(lift('ldaddal', [x(0), zr(), mem(x(1))]), { read:'relaxed', write:'release', summary:'release', label:'LDADDAL Rt=XZR' });
 assertOrdering(lift('swpa', [x(0), zr(), mem(x(1))]), { read:'relaxed', write:'relaxed', summary:'relaxed', label:'SWPA Rt=XZR' });
 assertOrdering(lift('swpal', [x(0), zr(), mem(x(1))]), { read:'relaxed', write:'release', summary:'release', label:'SWPAL Rt=XZR' });
-assertOrdering(lift('casa', [zr(), x(0), mem(x(1))]), { read:'relaxed', write:'relaxed', summary:'relaxed', label:'CASA Rs=XZR' });
-assertOrdering(lift('casal', [zr(), x(0), mem(x(1))]), { read:'relaxed', write:'release', summary:'release', label:'CASAL Rs=XZR' });
+assertOrdering(lift('casa', [zr(), x(0), mem(x(1))]), { read:'acquire', write:'relaxed', summary:'acquire', label:'CASA Rs=XZR' });
+assertOrdering(lift('casal', [zr(), x(0), mem(x(1))]), { read:'acquire', write:'release', summary:'acq-rel', label:'CASAL Rs=XZR' });
 assertOrdering(lift('ldaddab', [w(0), zr(32), mem(x(1))]), { read:'relaxed', write:'relaxed', summary:'relaxed', label:'LDADDAB Rt=WZR' });
 
 for (const [mnemonic, bits] of [['ldaxr',64], ['ldaxrb',32], ['ldaxrh',32]]) {
   const bundle = lift(mnemonic, [zr(bits), mem(x(1))]);
-  assertOrdering(bundle, { read:'relaxed', label:`${mnemonic.toUpperCase()} Rt=ZR` });
+  assertOrdering(bundle, { read:'acquire', label:`${mnemonic.toUpperCase()} Rt=ZR` });
   assert.ok(bundle.operations.some((operation) => operation.kind === 'intrinsic' && operation.intrinsicId === 'arm64.exclusive-monitor-set'),
     `${mnemonic}: destination discard must not suppress exclusive-monitor state`);
 }
@@ -74,7 +74,7 @@ for (const [mnemonic, expected, replacement, widthBits] of [
   ['casa', zr(64), x(0), 64],
 ]) {
   const bundle = lift(mnemonic, [expected, replacement, mem(x(1))]);
-  assertOrdering(bundle, { read:'relaxed', write:'relaxed', summary:'relaxed', label:`${mnemonic} ${widthBits}-bit Rs=ZR` });
+  assertOrdering(bundle, { read:'acquire', write:'relaxed', summary:'acquire', label:`${mnemonic} ${widthBits}-bit Rs=ZR` });
   assert.equal(atomicIntrinsic(bundle).metadata.widthBits, widthBits, `${mnemonic}: width matrix`);
 }
 for (const [mnemonic, dest, widthBits] of [
@@ -84,7 +84,7 @@ for (const [mnemonic, dest, widthBits] of [
   ['ldaxr', zr(64), 64],
 ]) {
   const bundle = lift(mnemonic, [dest, mem(x(1))]);
-  assertOrdering(bundle, { read:'relaxed', label:`${mnemonic} ${widthBits}-bit Rt=ZR` });
+  assertOrdering(bundle, { read:'acquire', label:`${mnemonic} ${widthBits}-bit Rt=ZR` });
   assert.equal(bundle.metadata.widthBits, widthBits, `${mnemonic}: exclusive width matrix`);
 }
 
@@ -108,11 +108,11 @@ const encodedCases = [
   [0xf8e0003f, 'ldaddal', 'relaxed', 'release'],
   [0xf8a0803f, 'swpa', 'relaxed', 'relaxed'],
   [0xf8e0803f, 'swpal', 'relaxed', 'release'],
-  [0xc8ff7c20, 'casa', 'relaxed', 'relaxed'],
-  [0xc8fffc20, 'casal', 'relaxed', 'release'],
+  [0xc8ff7c20, 'casa', 'acquire', 'relaxed'],
+  [0xc8fffc20, 'casal', 'acquire', 'release'],
   [0x38a0003f, 'ldaddab', 'relaxed', 'relaxed'],
-  [0xc85ffc3f, 'ldaxr', 'relaxed', null],
-  [0x085ffc3f, 'ldaxrb', 'relaxed', null],
+  [0xc85ffc3f, 'ldaxr', 'acquire', null],
+  [0x085ffc3f, 'ldaxrb', 'acquire', null],
 ];
 
 const session = await createCapstoneArm64Session();

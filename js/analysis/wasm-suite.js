@@ -1716,6 +1716,8 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     };
   }
 
+  let hadFailure = false;
+  let failDetail = null;
   let cursor = 0;
   while (cursor < normTasks.length) {
     let chunkEnd = cursor;
@@ -1728,7 +1730,8 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         + align8(nextCount * HEX_FIELD_RES_BYTES);
       if (needed > chunkBudget) {
         if (chunkEnd === cursor) {
-          // Single task exceeds scratch budget: fail-closed for this task.
+          hadFailure = true;
+          failDetail = failDetail || 'scratch-oom';
           results[chunkEnd] = makeUnavailableFieldVerifyResult('wasm-unavailable');
           chunkEnd++;
         }
@@ -1766,6 +1769,8 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         || (ivarBytes > 0 && ivarPtr === 0)
       ) {
         recordFallback('field_access_verifier:scratch_oom');
+        hadFailure = true;
+        failDetail = failDetail || 'scratch-oom';
         for (let i = cursor; i < chunkEnd; i++) {
           results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
         }
@@ -1838,6 +1843,8 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       const outDv = new DataView(ex.memory.buffer, outPtr, resBytes);
       for (let j = 0; j < chunkCount; j++) {
         if (j >= processed) {
+          hadFailure = true;
+          failDetail = failDetail || 'partial-batch';
           results[cursor + j] = makeUnavailableFieldVerifyResult('wasm-unavailable');
           continue;
         }
@@ -1883,6 +1890,8 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       recordWasmCall('field_access_verifier');
     } catch {
       recordFallback('field_access_verifier:wasm_exception');
+      hadFailure = true;
+      failDetail = failDetail || 'wasm-exception';
       for (let i = cursor; i < chunkEnd; i++) {
         results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
       }
@@ -1891,6 +1900,16 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     }
 
     cursor = chunkEnd;
+  }
+
+  if (hadFailure) {
+    return {
+      ok: false,
+      engine: 'none',
+      reason: 'wasm-unavailable',
+      detail: failDetail,
+      results,
+    };
   }
 
   return {

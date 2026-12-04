@@ -105,7 +105,7 @@ function collectFunctions(app) {
       if (r) r.bookmark = { note: bm.note ? String(bm.note) : '', tags: Array.isArray(bm.tags) ? bm.tags.map(String) : [] };
     }
   } catch { recordFallback('investigation-report:catch_L106'); }
-  try { for (const p of app?.patches?.list?.() || []) { const r = row(p.addr); if (r) r.patched = true; } } catch { recordFallback('investigation-report:catch_L107'); }
+  try { for (const p of app?.patches?.list?.() || []) { if (!p || typeof p !== 'object') continue; const r = row(p.addr); if (r) r.patched = true; } } catch { recordFallback('investigation-report:catch_L107'); }
   return [...rows.values()]
     .map((r) => {
       const lib = libraryInfoAt(app, r.addr);
@@ -116,9 +116,11 @@ function collectFunctions(app) {
 
 function collectPatches(app) {
   try {
-    return (app?.patches?.list?.() || []).map((p) => ({
-      offset: toBig(p.offset), addr: toBig(p.addr), before: bytesHex(p.before), after: bytesHex(p.after), label: p.label ? String(p.label) : (p.text ? String(p.text) : ''),
-    }));
+    return (app?.patches?.list?.() || [])
+      .filter((p) => p && typeof p === 'object')
+      .map((p) => ({
+        offset: toBig(p.offset), addr: toBig(p.addr), before: bytesHex(p.before), after: bytesHex(p.after), label: p.label ? String(p.label) : (p.text ? String(p.text) : ''),
+      }));
   } catch { return []; }
 }
 
@@ -126,6 +128,7 @@ export function collectReport(app, { now = new Date() } = {}) {
   const info = app?.store?.get?.('fileInfo') || {};
   const sliceIndex = app?.store?.get?.('sliceIndex');
   const slice = Array.isArray(info.slices) ? info.slices[sliceIndex] : null;
+  const safeNow = now instanceof Date && Number.isFinite(now.getTime()) ? now : new Date();
   return {
     file: {
       name: String(info.name || info.fileName || ''),
@@ -133,7 +136,7 @@ export function collectReport(app, { now = new Date() } = {}) {
       architecture: String(app?.store?.get?.('architecture') || slice?.capability?.architecture || ''),
       size: info.size != null && Number.isFinite(Number(info.size)) ? Number(info.size) : null,
     },
-    generatedAt: now.toISOString(),
+    generatedAt: safeNow.toISOString(),
     findings: collectFindings(app),
     functions: collectFunctions(app),
     patches: collectPatches(app),

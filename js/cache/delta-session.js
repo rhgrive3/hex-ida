@@ -110,7 +110,7 @@ function hasForbiddenJsonKeys(value, depth = 0, seen = new Set()) {
   return false;
 }
 
-function sanitizeJsonValue(value, depth = 0) {
+function sanitizeJsonValue(value, depth = 0, seen = new WeakSet()) {
   if (depth > 16 || value === undefined || typeof value === 'function' || typeof value === 'symbol') {
     return null;
   }
@@ -118,22 +118,28 @@ function sanitizeJsonValue(value, depth = 0) {
   if (typeof value === 'bigint') return value.toString();
   if (typeof value === 'string' || typeof value === 'boolean') return value;
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeJsonValue(item, depth + 1));
-  }
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
     // Zero-Bloat invariant: never serialize raw binary buffers/typed arrays.
     return null;
   }
   if (typeof value === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
-      if (ArrayBuffer.isView(v) || v instanceof ArrayBuffer) continue;
-      out[k] = sanitizeJsonValue(v, depth + 1);
+    if (seen.has(value)) return null;
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value.map((item) => sanitizeJsonValue(item, depth + 1, seen));
+      }
+      const out = {};
+      for (const [k, v] of Object.entries(value)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+        if (ArrayBuffer.isView(v) || v instanceof ArrayBuffer) continue;
+        out[k] = sanitizeJsonValue(v, depth + 1, seen);
+      }
+      return out;
+    } finally {
+      seen.delete(value);
     }
-    return out;
   }
   return null;
 }
@@ -1006,6 +1012,15 @@ export class DeltaSessionStore {
       const surviving = rawRecents.filter((r) => !evictedKeys.has(r.deltaKey));
       this._writeLsRecents(surviving);
     };
+
+    if (bytes > this.maxTotalBytes) {
+      this.lastError = {
+        code: 'TOTAL_QUOTA_EXCEEDED',
+        bytes,
+        maxTotalBytes: this.maxTotalBytes,
+      };
+      return false;
+    }
 
     while (currentTotal + bytes > this.maxTotalBytes && evictable.length > 0) {
       const victim = evictable.shift();

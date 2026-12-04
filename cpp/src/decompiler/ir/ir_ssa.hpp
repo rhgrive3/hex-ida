@@ -52,7 +52,8 @@ struct SsaBuildOptions {
   const SsaSwitchHint* switch_hints = nullptr;
   uint32_t switch_hint_count = 0u;
   // W3a: which pre-call registers are real call arguments and must stay live through DCE.
-  // Bits 0..8 = x0..x8 (x8 = indirect result / sret), bits 16..23 = v0..v7.
+  // Bits 0..8 = x0..x8 (x8 = indirect result / sret), bits 16..23 = v0..v7,
+  // bits 24..26 = Swift x20..x22 (swift_self / swift_error / swift_async).
   // Called once per OP_CALL / OP_ICALL with a snapshot; target = 0 for OP_ICALL.
   // null (default) = old behavior (snapshots are not roots).
   using SsaCallArgRootFn = uint32_t (*)(void* user, uint32_t call_inst_id, uint64_t target);

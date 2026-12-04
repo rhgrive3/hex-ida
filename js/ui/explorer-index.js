@@ -26,8 +26,9 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
   if (!app?.analysisQueries) return [];
   const q = String(query || '').trim().toLowerCase();
   if (signal?.aborted) throw abortError();
-  const addressMatch = /^sub_?([0-9a-f]+)$/i.exec(q);
-  const filter = addressMatch ? { address:BigInt('0x' + addressMatch[1]) } : (q ? { text:q } : {});
+  const addressMatch = /^(?:0x([0-9a-f]+)|sub_(?=[0-9a-f]*[0-9])([0-9a-f]+))$/i.exec(q);
+  const matchedHex = addressMatch ? (addressMatch[1] || addressMatch[2]) : null;
+  const filter = matchedHex ? { address:BigInt('0x' + matchedHex) } : (q ? { text:q } : {});
   let result;
   // Lazy function discovery can advance the canonical identity during the
   // first query. Re-snapshot once; never display or accept the stale result.
@@ -80,8 +81,12 @@ function getFunctionSearchIndex(symbols) {
     const addr = typeof funcs[i] === 'bigint' ? funcs[i] : BigInt(funcs[i]);
     const hexLower = addr.toString(16);
     let name = hasRenames ? (renames.get(addr.toString()) || null) : null;
-    while (symIdx < m && addrs[symIdx] < addr) symIdx++;
-    if (!name && symIdx < m && addrs[symIdx] === addr) {
+    const symAddrAt = (idx) => {
+      const v = addrs[idx];
+      return typeof v === 'bigint' ? v : BigInt(v);
+    };
+    while (symIdx < m && symAddrAt(symIdx) < addr) symIdx++;
+    if (!name && symIdx < m && symAddrAt(symIdx) === addr) {
       name = symNames[symIdx] || null;
     }
     if (!name) name = `sub_${hexLower.toUpperCase()}`;
@@ -171,7 +176,10 @@ export async function queryFunctionsFast(
 ) {
   if (signal?.aborted) throw abortError();
   const q = String(query || '').trim().toLowerCase();
-  const hexQuery = q.startsWith('0x') ? (q.slice(2) || null) : (q.startsWith('sub_') ? (q.slice(4) || null) : null);
+  const rawHexQuery = q.startsWith('0x') ? q.slice(2) : (q.startsWith('sub_') ? q.slice(4) : null);
+  const hexQuery = rawHexQuery && /^[0-9a-f]+$/i.test(rawHexQuery)
+    ? (rawHexQuery.replace(/^0+/, '') || '0')
+    : (rawHexQuery || null);
   const start = Math.max(0, Number.isSafeInteger(offset) ? offset : 0);
   const count = Math.max(0, Number.isSafeInteger(limit) ? limit : 120);
 

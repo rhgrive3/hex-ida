@@ -91,8 +91,9 @@ export function sanitizeCTypeStrict(rawType, fallback = 'uintptr_t') {
 /**
  * Strict Fail-Closed C function prototype validator for `.h` emission.
  */
-export function sanitizeCFunctionSigStrict(rawSig, fnName, vaHex) {
-  const safeFallback = `void ${sanitizeCIdent(fnName, `sub_${vaHex.slice(2)}`)}(void)`;
+export function sanitizeCFunctionSigStrict(rawSig, fnName, vaHex = '0x0') {
+  const vaSuffix = typeof vaHex === 'string' && vaHex.startsWith('0x') && vaHex.length > 2 ? vaHex.slice(2) : '0';
+  const safeFallback = `void ${sanitizeCIdent(fnName, `sub_${vaSuffix}`)}(void)`;
   const s = String(rawSig ?? '').trim().replace(/;$/, '').trim();
   if (!s) return safeFallback;
   if (CTRL_AND_LINE_SEP_RE.test(s)) return safeFallback;
@@ -203,12 +204,16 @@ function topoSortTypes(structs) {
 
 function toSafeOffsetNumber(val, fallback = 0) {
   if (typeof val === 'bigint') {
-    const n = Number(val);
-    return Number.isFinite(n) ? n : fallback;
+    if (val < -BigInt(Number.MAX_SAFE_INTEGER) || val > BigInt(Number.MAX_SAFE_INTEGER)) return fallback;
+    return Number(val);
   }
   if (val === null || val === undefined || val === '') return fallback;
   const n = Number(val);
   return Number.isFinite(n) ? n : fallback;
+}
+
+function safeJsonStringify(data) {
+  return JSON.stringify(data, (_k, v) => (typeof v === 'bigint' ? `0x${v.toString(16)}` : v));
 }
 
 export function exportCHeader(model = {}, options = {}) {
@@ -424,7 +429,7 @@ export function validateInteropJson(input, options = {}) {
   } else if (data && typeof data === 'object') {
     let serialized;
     try {
-      serialized = JSON.stringify(data);
+      serialized = safeJsonStringify(data);
     } catch (err) {
       return { valid: false, errors: [`Unserializable payload: ${err.message}`], data: null };
     }
@@ -472,7 +477,9 @@ export function validateInteropJson(input, options = {}) {
             errors.push(`structs[${i}].members[${j}] must be an object`);
             return;
           }
-          if (!Number.isSafeInteger(m.offset)) errors.push(`structs[${i}].members[${j}].offset must be an integer`);
+          const validOffset = Number.isSafeInteger(m.offset)
+            || (typeof m.offset === 'bigint' && m.offset >= -BigInt(Number.MAX_SAFE_INTEGER) && m.offset <= BigInt(Number.MAX_SAFE_INTEGER));
+          if (!validOffset) errors.push(`structs[${i}].members[${j}].offset must be an integer`);
           if (typeof m.name !== 'string' || !m.name.trim()) errors.push(`structs[${i}].members[${j}].name must be non-empty string`);
           if (typeof m.type !== 'string' || !m.type.trim()) errors.push(`structs[${i}].members[${j}].type must be non-empty string`);
           if (m.size != null && (!Number.isSafeInteger(m.size) || m.size < 1)) {
@@ -779,7 +786,7 @@ export function validateHexDbDeltaBundle(input) {
   } else if (data && typeof data === 'object') {
     let serialized;
     try {
-      serialized = JSON.stringify(data);
+      serialized = safeJsonStringify(data);
     } catch (err) {
       return { valid: false, errors: [`Unserializable payload: ${err.message}`], data: null };
     }
@@ -935,7 +942,13 @@ export function importHexDbDeltaBundle(input) {
       version: HEXDB_DELTA_VERSION,
       binarySha256: sha256,
       binaryName,
-      fingerprint: { sha256: sha256 || null, name: binaryName || null },
+      fingerprint: {
+        sha256: sha256 || null,
+        name: binaryName || null,
+        architecture: d.fingerprint?.architecture ?? d.arch ?? null,
+      },
+      updatedAt: Number.isFinite(Number(d.updatedAt)) ? Number(d.updatedAt) : null,
+      resume: d.resume && typeof d.resume === 'object' ? deepCloneSafe(d.resume) : {},
       renames: namesObj,
       names: namesObj,
       comments: deepCloneSafe(body.comments ?? {}),
@@ -944,6 +957,7 @@ export function importHexDbDeltaBundle(input) {
       structs: Array.isArray(body.structs) ? deepCloneSafe(body.structs) : [],
       bookmarks: Array.isArray(body.bookmarks) ? deepCloneSafe(body.bookmarks) : [],
       patches: Array.isArray(body.patches) ? deepCloneSafe(body.patches) : [],
+      projectAnnotations: Array.isArray(body.projectAnnotations) ? deepCloneSafe(body.projectAnnotations) : [],
       displayHints: deepCloneSafe(body.displayHints ?? {}),
       manualSegments,
       funcChunks: Array.isArray(body.funcChunks) ? deepCloneSafe(body.funcChunks) : [],
@@ -995,7 +1009,7 @@ export function exportFridaSnippet(fn = {}, model = {}) {
     `// Frida hook for ${fnComment} (arch: ${archComment})`,
     `const base = Module.findBaseAddress(${moduleName});`,
     'if (!base) throw new Error("Module not loaded");',
-    `Interceptor.attach(base.add(0x${rva.toString(16)}), {`,
+    `Interceptor.attach(base.add(${rva > BigInt(Number.MAX_SAFE_INTEGER) ? `ptr("0x${rva.toString(16)}")` : `0x${rva.toString(16)}`}), {`,
     '  onEnter(args) {',
     `    console.log("[enter]", ${fnJsonLit});`,
     ...argLines,
@@ -1140,13 +1154,17 @@ export function importBinExport2(input) {
         demangledName: v.demangledName ?? '',
         type: v.type,
       })),
-      sections: data.section.map((s) => ({
+      sections: data.section.map((s) => {
+        const rawSize = typeof s.size === 'bigint' ? s.size : BigInt(s.size ?? 0);
+        return {
         address: `0x${(s.address ?? 0n).toString(16)}`,
-        size: Number(s.size ?? 0n),
+        size: rawSize <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(rawSize) : `0x${rawSize.toString(16)}`,
+        sizeBigInt: rawSize,
         flagR: s.flagR,
         flagW: s.flagW,
         flagX: s.flagX,
-      })),
+        };
+      }),
       libraries: data.library,
     };
     return { ok: true, errors: [], data, model };

@@ -35,9 +35,13 @@ bool is_detached(const HexFuncChunk& c) {
   return (c.flags & HEX_CHUNK_FLAG_DETACHED) != 0u;
 }
 
+bool contains_owner_entry(const HexFuncChunk& c, uint64_t owner_fn_va) {
+  return c.start_va <= owner_fn_va && owner_fn_va < c.end_va;
+}
+
 bool is_primary_chunk(const HexFuncChunk& c, uint64_t owner_fn_va) {
   return c.chunk_kind == static_cast<uint32_t>(HEX_CHUNK_PRIMARY) ||
-         (c.start_va <= owner_fn_va && owner_fn_va < c.end_va);
+         contains_owner_entry(c, owner_fn_va);
 }
 
 }  // namespace
@@ -153,6 +157,7 @@ HexStatus hex_func_chunk_merge_cfg_ranges(
     uint32_t max_ranges,
     uint32_t* out_range_count) {
   if (out_range_count == nullptr || owner_fn_va == 0u) return HEX_ERR_INVALID_ARG;
+  *out_range_count = 0u;
 
   // Gather indices of active chunks for owner_fn_va: primary first, then secondary in start_va order.
   // Bounded stack buffer: Desktop cap is 64 (§15.2); allow up to 128 before capping.
@@ -163,11 +168,24 @@ HexStatus hex_func_chunk_merge_cfg_ranges(
       (max_chunks_cap == 0u || max_chunks_cap > kScratchCap) ? kScratchCap : max_chunks_cap;
   bool truncated = false;
 
-  // Pass 1: primary chunk(s) first so chunk_ord == 0 is always the function entry chunk.
+  // Pass 1a: chunk containing owner_fn_va strictly first so chunk_ord == 0 is the entry chunk.
   for (uint32_t i = 0u; i < g_func_chunk_count; ++i) {
     const HexFuncChunk& c = g_func_chunks[i];
     if (c.owner_fn_va != owner_fn_va || is_detached(c)) continue;
-    if (is_primary_chunk(c, owner_fn_va)) {
+    if (contains_owner_entry(c, owner_fn_va)) {
+      if (ordered_count < effective_cap) {
+        ordered_idx[ordered_count++] = i;
+      } else {
+        truncated = true;
+      }
+    }
+  }
+
+  // Pass 1b: any other primary-tagged chunks in start_va order.
+  for (uint32_t i = 0u; i < g_func_chunk_count; ++i) {
+    const HexFuncChunk& c = g_func_chunks[i];
+    if (c.owner_fn_va != owner_fn_va || is_detached(c)) continue;
+    if (is_primary_chunk(c, owner_fn_va) && !contains_owner_entry(c, owner_fn_va)) {
       if (ordered_count < effective_cap) {
         ordered_idx[ordered_count++] = i;
       } else {
@@ -203,6 +221,7 @@ HexStatus hex_func_chunk_merge_cfg_ranges(
     const HexFuncChunk& cur = g_func_chunks[ordered_idx[k]];
     const uint64_t span64 = cur.end_va - cur.start_va;
     if (span64 > static_cast<uint64_t>(UINT32_MAX - running_raw_off)) {
+      *out_range_count = range_count;
       return HEX_ERR_RESOURCE_LIMIT;
     }
     const uint32_t span32 = static_cast<uint32_t>(span64);

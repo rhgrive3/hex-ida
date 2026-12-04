@@ -46,6 +46,10 @@ bool validate_abi_loc(
     uint32_t* used_gp_mask,
     uint32_t* used_fp_mask) {
   if (loc.loc_kind > static_cast<uint8_t>(HEX_ABILOC_STACK)) return false;
+  if ((loc.loc_flags & ~(HEX_ABILOC_FLAG_HIDDEN_THIS | HEX_ABILOC_FLAG_SRET |
+                         HEX_ABILOC_FLAG_SIGN_EXT | HEX_ABILOC_FLAG_ALLOW_FP_LR)) != 0u) {
+    return false;
+  }
   if (loc.loc_kind == static_cast<uint8_t>(HEX_ABILOC_NONE)) return allow_none;
   if (!is_valid_abi_width(loc.byte_width)) return false;
 
@@ -54,7 +58,7 @@ bool validate_abi_loc(
   switch (loc.loc_kind) {
     case HEX_ABILOC_GPR: {
       // §15.3: SP (reg 31) is forbidden; FP (29) / LR (30) require ALLOW_FP_LR.
-      if (loc.reg_id > 30u) return false;
+      if (loc.reg_id > 30u || loc.byte_width > 8u) return false;
       if (is_fp_or_lr(loc.reg_id) && !allow_fp_lr) return false;
       if (used_gp_mask != nullptr) {
         const uint32_t bit = 1u << loc.reg_id;
@@ -64,7 +68,8 @@ bool validate_abi_loc(
       return true;
     }
     case HEX_ABILOC_GPR_PAIR: {
-      if (loc.reg_id > 30u || loc.reg_id_hi > 30u || loc.reg_id == loc.reg_id_hi) return false;
+      if (loc.reg_id > 30u || loc.reg_id_hi > 30u || loc.reg_id == loc.reg_id_hi ||
+          loc.byte_width < 8u) return false;
       if ((is_fp_or_lr(loc.reg_id) || is_fp_or_lr(loc.reg_id_hi)) && !allow_fp_lr) return false;
       if (used_gp_mask != nullptr) {
         const uint32_t bits = (1u << loc.reg_id) | (1u << loc.reg_id_hi);
@@ -83,7 +88,8 @@ bool validate_abi_loc(
       return true;
     }
     case HEX_ABILOC_FPR_PAIR: {
-      if (loc.reg_id > 31u || loc.reg_id_hi > 31u || loc.reg_id == loc.reg_id_hi) return false;
+      if (loc.reg_id > 31u || loc.reg_id_hi > 31u || loc.reg_id == loc.reg_id_hi ||
+          loc.byte_width < 8u) return false;
       if (used_fp_mask != nullptr) {
         const uint32_t bits = (1u << loc.reg_id) | (1u << loc.reg_id_hi);
         if ((*used_fp_mask & bits) != 0u) return false;
@@ -92,7 +98,10 @@ bool validate_abi_loc(
       return true;
     }
     case HEX_ABILOC_STACK: {
-      if (loc.sp_offset < 0 || loc.sp_offset > 4096) return false;
+      if (loc.sp_offset < 0 || loc.sp_offset > 4096 ||
+          static_cast<int32_t>(loc.sp_offset) + static_cast<int32_t>(loc.byte_width) > 4096) {
+        return false;
+      }
       return true;
     }
     default:
@@ -120,7 +129,16 @@ bool validate_custom_abi_spec(const HexCustomAbiSpec* spec) {
   if (spec == nullptr) return false;
   if (spec->func_va == 0u) return false;
   if (spec->arg_count > HEX_CUSTOM_ABI_MAX_ARGS) return false;
+  if ((spec->abi_flags & ~(HEX_ABI_FLAG_USERPURGE | HEX_ABI_FLAG_VARIADIC |
+                           HEX_ABI_FLAG_CUSTOM_CLOBBER | HEX_ABI_FLAG_PRESERVE_ALL)) != 0u) {
+    return false;
+  }
+  if ((spec->abi_flags & (HEX_ABI_FLAG_CUSTOM_CLOBBER | HEX_ABI_FLAG_PRESERVE_ALL)) ==
+      (HEX_ABI_FLAG_CUSTOM_CLOBBER | HEX_ABI_FLAG_PRESERVE_ALL)) {
+    return false;
+  }
   if ((spec->sp_purge_bytes & 15u) != 0u) return false;
+  if (spec->sp_purge_bytes > 0u && (spec->abi_flags & HEX_ABI_FLAG_USERPURGE) == 0u) return false;
 
   // Validate return location and enforce ret_count consistency (NONE->0, single->1, PAIR->2).
   if (!validate_abi_loc(spec->ret_loc, /*allow_none=*/true, nullptr, nullptr)) {

@@ -12,6 +12,10 @@ import { X86_LONG64_EVEX_DENOMINATOR_FAMILY_SET } from './evex-denominator-famil
 // Membership in the frozen decoder denominator itself is the single authority for owner
 // retention (X86_LONG64_EVEX_DENOMINATOR_FAMILIES below); this narrower set is only the
 // list of families whose generic operand-role semantics have been proven for exact lifts.
+const FOUR_REG_GROUP_EVEX_FAMILIES = new Set([
+  'v4fmaddps', 'v4fnmaddps', 'v4fmaddss', 'v4fnmaddss', 'vp4dpwssd', 'vp4dpwssds',
+]);
+
 const PROVEN_GENERIC_EVEX_FAMILIES = new Set([
   'v4fmaddps',
   'v4fmaddss',
@@ -72,7 +76,7 @@ export function classifyEvexCategory(name) {
   // None). Classifying them as fp minted architecturally nonexistent MXCSR
   // dependencies and #XM candidates.
   if (/^vblendmp[ds]$/.test(lower)) return 'simd';
-  if (/^vp(?!er[\w]*p[sd])/.test(lower) || /^valign|^vbroadcasti|^vextracti|^vinserti|^vshufi|^vcompress[bwdq]|^vexpand[bwdq]/.test(lower) || /^k[a-z]/.test(lower)) {
+  if (/^vp(?!er[\w]*p[sd])/.test(lower) || /^valign|^vbroadcast[fi]|^vextracti|^vinserti|^vshufi|^vcompress[bwdq]|^vexpand[bwdq]/.test(lower) || /^k[a-z]/.test(lower)) {
     return 'simd';
   }
   return 'fp';
@@ -193,6 +197,20 @@ export function liftEvex(instruction, context, family, provenanceSource = instru
         if (!value) return ctx.partial('x86-evex-register-read-unmodelled', ['registers'], { metadata: { family: category, operation: family, operandIndex: index } });
         inputs.push(value);
         registersRead.push(...physicalIds(operand.register));
+        if (index === 1 && FOUR_REG_GROUP_EVEX_FAMILIES.has(family) && isVectorOperand(operand)) {
+          const baseIdx = vectorIndex(operand);
+          const groupBase = baseIdx & ~3;
+          const prefix = registerName(operand).replace(/\d+$/, '');
+          for (let offset = 0; offset < 4; offset += 1) {
+            const regIdx = groupBase + offset;
+            if (regIdx === baseIdx) continue;
+            const extraOp = x86RegisterOperand(`${prefix}${regIdx}`);
+            const extraVal = extraOp ? ctx.readRegister(extraOp) : null;
+            if (!extraVal) return ctx.partial('x86-evex-register-read-unmodelled', ['registers'], { metadata: { family: category, operation: family, operandIndex: index } });
+            inputs.push(extraVal);
+            registersRead.push(...physicalIds(extraOp.register));
+          }
+        }
       }
       if (role.write) registerTargets.push({ operand, index });
     } else if (operand?.type === 'immediate') {

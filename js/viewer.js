@@ -26,7 +26,11 @@ const HEX_TARGET_RE = /^#?0x[0-9a-f]+$/i;
 const MAX_SAFE_ROW = BigInt(Number.MAX_SAFE_INTEGER);
 
 function rowIdentity(rowBig) { return rowBig <= MAX_SAFE_ROW ? Number(rowBig) : rowBig; }
-function toRowBig(row) { return typeof row === 'bigint' ? row : BigInt(row); }
+function toRowBig(row) {
+  if (typeof row === 'bigint') return row;
+  if (typeof row === 'number' && Number.isFinite(row)) return BigInt(Math.trunc(row));
+  return 0n;
+}
 function sameRow(a, b) { if (a == null || b == null) return false; if (typeof a === 'bigint' || typeof b === 'bigint') return toRowBig(a) === toRowBig(b); return a === b; }
 function bigMin(a, b) { return a < b ? a : b; }
 function bigMax(a, b) { return a > b ? a : b; }
@@ -353,10 +357,12 @@ export class CodeViewer {
           this.selAnchor = remapped;
           this.selFocus = remapped;
           if (this.rangeMode) this.onRangeChange?.();
+          this.onSelect?.(remapped);
         } else {
           this.selAnchor = -1;
           this.selFocus = -1;
           if (this.rangeMode) { this.rangeMode = false; this.onRangeChange?.(); }
+          this.onSelect?.(-1);
           if (this.isVariableAsm()) {
             const sameMark = markedAddr != null && BigInt(markedAddr) === BigInt(selectedAddr);
             this.selectAddressWhenReady(selectedAddr, { select: true, mark: sameMark });
@@ -533,7 +539,11 @@ export class CodeViewer {
   clampRow(row) {
     if (!this.totalRows) return 0;
     if (this._bigRows()) return rowIdentity(bigMax(0n, bigMin(this.totalRowsBig - 1n, toRowBig(row))));
-    return Math.max(0, Math.min(this.totalRows - 1, row));
+    if (typeof row === 'bigint') {
+      return Number(bigMax(0n, bigMin(BigInt(this.totalRows - 1), row)));
+    }
+    const n = typeof row === 'number' && Number.isFinite(row) ? Math.trunc(row) : 0;
+    return Math.max(0, Math.min(this.totalRows - 1, n));
   }
 
   goToRow(row, where = 'third') {
@@ -856,15 +866,16 @@ export class CodeViewer {
   invalidate() { if (!this.frame) this.frame=requestAnimationFrame(this._render); }
   _onScroll() { this.invalidate(); clearTimeout(this.idleTimer); this.idleTimer=setTimeout(() => this._rebase(), IDLE_MS); }
   _rebase() {
-    if (!this.maxBase || !this.totalRows || this.isVariableAsm()) return;
+    const big = this._bigRows();
+    if ((!big && !this.maxBase) || !this.totalRows || this.isVariableAsm()) return;
     const windowPx=this.windowRows*this.rowH, vpH=this.vp.clientHeight, st=this.vp.scrollTop, lo=windowPx*0.25, hi=windowPx*0.75-vpH;
     if(st>lo&&st<hi)return;
     const target=Math.max(0,(windowPx-vpH)/2); let delta=Math.round((st-target)/this.rowH);
-    if (this._bigRows()) {
+    if (big) {
       let page = this.pageRow + BigInt(delta);
-      const maxPage = this.totalRowsBig - 1n - BigInt(this.maxBase);
+      const maxPage = this.totalRowsBig > BigInt(this.windowRows) ? this.totalRowsBig - BigInt(this.windowRows) : 0n;
       if (page < 0n) page = 0n;
-      if (maxPage > 0n && page > maxPage) page = maxPage;
+      if (page > maxPage) page = maxPage;
       const shift = Number(page - this.pageRow);
       if (!shift) return;
       this.pageRow = page; this.vp.scrollTop = st - shift * this.rowH; this.invalidate(); return;
@@ -1160,6 +1171,19 @@ export class CodeViewer {
         clearTimer();
       }
     }, passiveOpts);
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const cancelOutside = (e) => {
+        if (!gesture || e.pointerId !== gesture.pointerId) return;
+        if (this.vp && typeof this.vp.contains === 'function') {
+          try { if (this.vp.contains(e.target)) return; } catch {}
+        }
+        clearTimer();
+        gesture = null;
+      };
+      window.addEventListener('pointerup', cancelOutside, sigOpts);
+      window.addEventListener('pointercancel', cancelOutside, sigOpts);
+    }
 
     this.vp.addEventListener('pointerup', (e) => {
       this.lastPointerType = e.pointerType || null;

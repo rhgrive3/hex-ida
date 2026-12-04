@@ -139,6 +139,7 @@ export class HexDbIdbBackend {
       evictedCount: this._evictedCount,
       degraded: this._degraded,
       wal: this._wal.snapshotState(),
+      evictedEntries: [],
     };
   }
 
@@ -151,6 +152,11 @@ export class HexDbIdbBackend {
     this._evictedCount = snap.evictedCount;
     this._degraded = snap.degraded;
     this._wal.restoreState(snap.wal);
+    if (Array.isArray(snap.evictedEntries) && snap.evictedEntries.length > 0) {
+      for (const item of snap.evictedEntries) {
+        this._wal.appendDel(item.shard, item.key);
+      }
+    }
   }
 
   _assertShardFitsPut(shard, key, valueBytes) {
@@ -275,6 +281,7 @@ export class HexDbIdbBackend {
         map.delete(entry.key);
         if (map.size === 0) this._shards.delete(entry.shard);
       }
+      const wasDirty = this._dirtyKeys.has(ck);
       this._lru.delete(ck);
       this._dirtyKeys.delete(ck);
       const canonicalId = this._recordKey(entry.shard, entry.key);
@@ -283,7 +290,7 @@ export class HexDbIdbBackend {
       if (legacyId != null && legacyId !== canonicalId) {
         toDelete.push(legacyId);
       }
-      evictedEntries.push({ ck, shard: entry.shard, key: entry.key });
+      evictedEntries.push({ ck, shard: entry.shard, key: entry.key, wasDirty });
       this._evictedCount += 1;
       this._degraded = true;
       evicted += 1;
@@ -297,6 +304,9 @@ export class HexDbIdbBackend {
       await txDone(tx);
     }
     for (const item of evictedEntries) {
+      if (item.wasDirty) {
+        this._wal.appendDel(item.shard, item.key);
+      }
       this._legacyRecordIds.delete(item.ck);
       if (rollbackSnap) {
         const snapMap = rollbackSnap.shards.get(item.shard);
@@ -309,6 +319,9 @@ export class HexDbIdbBackend {
         rollbackSnap.lru.delete(item.ck);
         rollbackSnap.dirtyKeys.delete(item.ck);
         rollbackSnap.legacyRecordIds.delete(item.ck);
+        if (item.wasDirty && Array.isArray(rollbackSnap.evictedEntries)) {
+          rollbackSnap.evictedEntries.push({ shard: item.shard, key: item.key });
+        }
       }
     }
     if (rollbackSnap && evicted > 0) {
@@ -358,6 +371,8 @@ export class HexDbIdbBackend {
       this._dirtyKeys.clear();
       this._legacyRecordIds.clear();
       this._totalBytes = 0;
+      this._evictedCount = 0;
+      this._degraded = false;
 
       const readTx = this._db.transaction([IDB_STORE_SHARDS, IDB_STORE_WAL, IDB_STORE_META], 'readonly');
       const shardStore = readTx.objectStore(IDB_STORE_SHARDS);
@@ -464,13 +479,15 @@ export class HexDbIdbBackend {
   }
 
   async _checkpointUnlocked() {
-    const durableLsn = this._wal.lastLsn;
-    // Build compacted WAL buffer BEFORE touching this._wal state
-    const builtWal = this._wal.buildCompactedBuffer({ writeCheckpointMarker: true });
+    let durableLsn = this._wal.lastLsn;
+    let builtWal = null;
     const nextCheckpointCount = this._checkpointCount + 1;
 
     let clearedLegacyKeys = [];
     await this._withQuotaRetry(async () => {
+      // Rebuild compacted WAL and durableLsn on each attempt so eviction DELs are accounted for.
+      durableLsn = this._wal.lastLsn;
+      builtWal = this._wal.buildCompactedBuffer({ writeCheckpointMarker: true });
       const txClearedLegacy = [];
       // Re-snapshot dirty keys on each attempt so entries evicted during quota retry are not re-written.
       const dirtySnapshot = [...this._dirtyKeys.values()];
@@ -562,6 +579,9 @@ export class HexDbIdbBackend {
         await this._withQuotaRetry(() => this._persistWalBytes(), protectedKeys, snap);
       } catch (err) {
         this._restoreMemoryState(snap);
+        if (snap.evictedEntries.length > 0) {
+          try { await this._persistWalBytes(); } catch { /* ignore */ }
+        }
         throw err;
       }
 
@@ -597,6 +617,9 @@ export class HexDbIdbBackend {
         await this._withQuotaRetry(() => this._persistWalBytes(), null, snap);
       } catch (err) {
         this._restoreMemoryState(snap);
+        if (snap.evictedEntries.length > 0) {
+          try { await this._persistWalBytes(); } catch { /* ignore */ }
+        }
         throw err;
       }
 
@@ -617,6 +640,9 @@ export class HexDbIdbBackend {
       const protectedKeys = new Set();
       for (let i = 0; i < ops.length; i++) {
         const item = ops[i];
+        if (!item || typeof item !== 'object') {
+          throw new TypeError(`HEXDB_BATCH_UNKNOWN_OP: ${item}`);
+        }
         const s = String(item.shard);
         const k = String(item.key);
         if (item.op === 'put' || item.op === WAL_OP_PUT) {
@@ -678,6 +704,9 @@ export class HexDbIdbBackend {
         await this._withQuotaRetry(() => this._persistWalBytes(), protectedKeys, snap);
       } catch (err) {
         this._restoreMemoryState(snap);
+        if (snap.evictedEntries.length > 0) {
+          try { await this._persistWalBytes(); } catch { /* ignore */ }
+        }
         throw err;
       }
 

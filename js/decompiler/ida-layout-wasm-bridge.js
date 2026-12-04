@@ -131,11 +131,19 @@ export function polishLayoutWasm(recs, options = null) {
   let optFlags = 0;
   let bodyIndent = 0;
   if (options && Number.isInteger(options.bodyIndent)) {
+    if (options.bodyIndent < -0x80000000 || options.bodyIndent > 0x7FFFFFFF) {
+      recordFallback('ida_layout_full:indent_range');
+      return undefined;
+    }
     optFlags |= HEX_LAYOUT_OPT_HAS_BODY_INDENT;
-    bodyIndent = options.bodyIndent | 0;
+    bodyIndent = options.bodyIndent;
+  }
+  if (options && Number.isInteger(options.maxVarsPerLine) && options.maxVarsPerLine > 0xFFFFFFFF) {
+    recordFallback('ida_layout_full:max_vars_range');
+    return undefined;
   }
   const maxVarsPerLine = (options && Number.isInteger(options.maxVarsPerLine) && options.maxVarsPerLine >= 1)
-    ? (options.maxVarsPerLine >>> 0)
+    ? options.maxVarsPerLine
     : 4;
   const elideBraces = Boolean(options && options.elideBraces);
   if (elideBraces) optFlags |= HEX_LAYOUT_OPT_ELIDE_BRACES;
@@ -189,7 +197,12 @@ export function polishLayoutWasm(recs, options = null) {
       dv.setUint32(base + 0x04, cb.length, true);
       dv.setUint32(base + 0x08, cmtOff, true);
       dv.setUint32(base + 0x0C, mb.length, true);
-      dv.setInt32(base + 0x10, Number.isInteger(r.indent) ? (r.indent | 0) : 0, true);
+      const rInd = Number.isInteger(r.indent) ? r.indent : 0;
+      if (rInd < -0x80000000 || rInd > 0x7FFFFFFF) {
+        recordFallback('ida_layout_full:indent_range');
+        return undefined;
+      }
+      dv.setInt32(base + 0x10, rInd, true);
       dv.setUint32(base + 0x14, litStarts[i], true);
       dv.setUint16(base + 0x18, litCounts[i], true);
       dv.setUint8(base + 0x1A, encodeKind(r.kind));

@@ -421,11 +421,19 @@ export function createMemorySsaContract(input, options = {}) {
     // (which it does not dominate) is not canonical MemorySSA. Definitions
     // without a block stay unpinned.
     const dominance = dominanceFor(cfg, dominanceCache);
-    if (dominance) for (const incoming of definition.incoming) {
-      const prior = definitionById.get(incoming.definitionId);
-      if (prior?.blockId == null || prior.blockId === incoming.predecessorBlockId) continue;
-      if (!dominatesBlock(dominance, prior.blockId, incoming.predecessorBlockId)) {
-        fail('memory-ssa-phi-incoming-edge-mismatch');
+    if (dominance) {
+      let reachableSet = dominanceCache.get('__reachable');
+      if (!reachableSet) {
+        reachableSet = new Set(dominance.reachable ?? []);
+        dominanceCache.set('__reachable', reachableSet);
+      }
+      for (const incoming of definition.incoming) {
+        if (!reachableSet.has(incoming.predecessorBlockId)) continue;
+        const prior = definitionById.get(incoming.definitionId);
+        if (prior?.blockId == null || prior.blockId === incoming.predecessorBlockId) continue;
+        if (!dominatesBlock(dominance, prior.blockId, incoming.predecessorBlockId)) {
+          fail('memory-ssa-phi-incoming-edge-mismatch');
+        }
       }
     }
   }

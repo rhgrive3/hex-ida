@@ -493,6 +493,7 @@ class OutputBuffer {
   }
 
   OutputBuffer& operator+=(std::string_view R) {
+    if (Overflowed) return *this;
     const size_t Size = R.size();
     if (Size == 0u) return *this;
     const size_t avail = (CurrentPosition < BufferCapacity) ? (BufferCapacity - CurrentPosition) : 0u;
@@ -510,6 +511,7 @@ class OutputBuffer {
   }
 
   OutputBuffer& operator+=(char C) {
+    if (Overflowed) return *this;
     if (CurrentPosition < BufferCapacity) {
       Buffer[CurrentPosition++] = C;
     } else if (C != '\0') {
@@ -519,6 +521,7 @@ class OutputBuffer {
   }
 
   OutputBuffer& prepend(std::string_view R) {
+    if (Overflowed) return *this;
     const size_t Size = R.size();
     if (Size == 0u) return *this;
     if (Size > BufferCapacity) {
@@ -550,7 +553,7 @@ class OutputBuffer {
   OutputBuffer& operator<<(unsigned int N) { return this->operator<<(static_cast<unsigned long long>(N)); }
 
   void insert(size_t Pos, const char* S, size_t N) {
-    if (N == 0u || Pos > CurrentPosition) return;
+    if (Overflowed || N == 0u || Pos > CurrentPosition) return;
     if (Pos >= BufferCapacity) {
       markOverflow();
       return;
@@ -693,6 +696,8 @@ bool is_itanium_nesting_safe(const char* s, uint32_t len) {
   uint32_t depth = 0u;
   uint32_t chain = 0u;
   uint32_t subst_refs = 0u;
+  uint32_t expr_ops = 0u;
+  bool in_expr = false;
   uint32_t i = 0u;
   if (len >= 2u && s[0] == '_' && s[1] == 'Z') i = 2u;
 
@@ -756,17 +761,30 @@ bool is_itanium_nesting_safe(const char* s, uint32_t len) {
       }
       continue;
     }
+    if (c == 'D' && i + 1u < len && (s[i + 1u] == 'T' || s[i + 1u] == 't')) {
+      depth += 1u;
+      in_expr = true;
+      chain = 0u;
+      if (depth > hex_demangle_detail::kMaxItaniumDepth) return false;
+      i += 2u;
+      continue;
+    }
     if (c == 'N' || c == 'I' || c == 'F' || c == 'X' || c == 'Z') {
       depth += 1u;
+      if (c == 'X') in_expr = true;
       chain = 0u;
       if (depth > hex_demangle_detail::kMaxItaniumDepth) return false;
     } else if (c == 'E') {
       if (depth > 0u) depth -= 1u;
+      if (depth == 0u) in_expr = false;
       chain = 0u;
     } else if (c == 'P' || c == 'R' || c == 'O' || c == 'K' || c == 'V' || c == 'r' ||
                c == 'U' || c == 'D' || c == 'M' || c == 'C' || c == 'G' || c == 'J') {
       chain += 1u;
       if (depth + chain > hex_demangle_detail::kMaxItaniumDepth) return false;
+    } else if (in_expr && c >= 'a' && c <= 'z') {
+      expr_ops += 1u;
+      if (expr_ops > hex_demangle_detail::kMaxItaniumDepth * 2u) return false;
     } else if (c == 'S' || c == 'T') {
       subst_refs += 1u;
       if (subst_refs > hex_demangle_detail::kMaxItaniumSubstRefs) return false;
@@ -957,6 +975,63 @@ int32_t copy_result_to_user(const char* src, size_t src_len, bool truncated,
   return (truncated || user_trunc) ? HEX_ERR_OOM : HEX_OK;
 }
 
+// Bounded DAG-expansion check before ast->print(ob) to prevent exponential
+// substitution bombs from hanging inside Node::print() (HEX-1288).
+struct ItaniumAstBudgetChecker {
+  static constexpr uint32_t kMaxPrintDepth = 64u;
+  static constexpr uint32_t kMaxPrintVisits = 8192u;
+  uint32_t visits = 0u;
+  bool exceeded = false;
+
+  template <typename...> struct Void { using type = void; };
+  template <typename T> static T&& decl_val();
+  struct AnyFn {
+    template <typename... Ts>
+    void operator()(const Ts&...) const {}
+  };
+
+  template <typename T, typename = void>
+  struct HasMatch { static constexpr bool value = false; };
+
+  template <typename T>
+  struct HasMatch<T, typename Void<decltype(decl_val<const T&>().match(decl_val<AnyFn>()))>::type> {
+    static constexpr bool value = true;
+  };
+
+  template <typename Derived>
+  void visit_derived(const Derived* derived, uint32_t d) {
+    if constexpr (HasMatch<Derived>::value) {
+      derived->match([&](const auto&... args) {
+        (check_arg(args, d + 1u), ...);
+      });
+    }
+  }
+
+  void check_arg(llvm::itanium_demangle::Node* n, uint32_t d) {
+    check_arg(static_cast<const llvm::itanium_demangle::Node*>(n), d);
+  }
+
+  void check_arg(const llvm::itanium_demangle::Node* n, uint32_t d) {
+    if (!n || exceeded) return;
+    if (d > kMaxPrintDepth || ++visits > kMaxPrintVisits) {
+      exceeded = true;
+      return;
+    }
+    n->visit([&](const auto* derived) { visit_derived(derived, d); });
+  }
+
+  void check_arg(const llvm::itanium_demangle::NodeArray& arr, uint32_t d) {
+    if (exceeded) return;
+    for (const llvm::itanium_demangle::Node* elem : arr) {
+      check_arg(elem, d);
+      if (exceeded) return;
+    }
+  }
+
+  template <typename T>
+  void check_arg(const T&, uint32_t) {}
+};
+
 }  // namespace
 
 #ifdef HEX_HAS_SWIFT_DEMANGLE
@@ -1111,6 +1186,12 @@ int32_t hex_demangle_symbol(
   }
   if (ast == nullptr) {
     return HEX_ERR_INVALID_ARG;
+  }
+
+  ItaniumAstBudgetChecker ast_checker;
+  ast_checker.check_arg(ast, 0u);
+  if (ast_checker.exceeded) {
+    return HEX_ERR_RESOURCE_LIMIT;
   }
 
   llvm::itanium_demangle::OutputBuffer ob;

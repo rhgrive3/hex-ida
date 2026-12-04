@@ -117,6 +117,7 @@ enum LoopKind : uint8_t {
 struct LoopInfo {
   uint32_t header = kNoVal;
   int32_t primary_latch = -1;
+  uint32_t latch_count = 0u;
   int32_t exit_block = -1;
   int32_t body_entry = -1;
   bool invert_header_cond = false;
@@ -575,12 +576,14 @@ class CfgStructurer {
           LoopInfo info{};
           info.header = h;
           info.primary_latch = static_cast<int32_t>(u);
+          info.latch_count = 1u;
           if (!info.body.init(arena_, n_)) return false;
           info.body.set(h);
           lid = static_cast<int32_t>(loops_.size());
           if (!loops_.push_back(info)) return false;
           header_to_loop_[h] = lid;
         } else {
+          ++loops_[static_cast<size_t>(lid)].latch_count;
           // Prefer latch with conditional exit if present.
           const StructurerBlock& cand = cfg_.blocks[u];
           const StructurerBlock& prev = cfg_.blocks[loops_[static_cast<size_t>(lid)].primary_latch];
@@ -633,8 +636,9 @@ class CfgStructurer {
         }
       }
 
-      // 2. Check bottom-tested do-while loop: primary latch is conditional, one edge back to header, one exits.
-      if (lp.primary_latch >= 0) {
+      // 2. Check bottom-tested do-while loop: single latch is conditional, one edge back to header, one exits.
+      // Multiple direct-to-header backedges cannot use do-while because `continue;` evaluates the latch cond.
+      if (lp.primary_latch >= 0 && lp.latch_count == 1u) {
         const StructurerBlock& lat = cfg_.blocks[static_cast<uint32_t>(lp.primary_latch)];
         if (is_cond_term(lat.term_op) && is_valid_block(lat.succ_true) && is_valid_block(lat.succ_false)) {
           const bool t_hdr = static_cast<uint32_t>(lat.succ_true) == lp.header;
@@ -990,6 +994,11 @@ class CfgStructurer {
         return false;
       }
 
+      // Reaching the enclosing loop header from inside its body naturally ends the iteration.
+      if (loop_header >= 0 && cur == loop_header && cur != skip_loop_header) {
+        return true;
+      }
+
       // Check if cur is a loop header (and not the header we are currently expanding).
       const int32_t lid = header_to_loop_[cur];
       if (lid >= 0 && cur != skip_loop_header) {
@@ -1248,7 +1257,11 @@ class CfgStructurer {
       } else if (is_cond_term(blk.term_op)) {
         const bool t_valid = is_valid_block(blk.succ_true);
         const bool f_valid = is_valid_block(blk.succ_false);
-        if (t_valid && (!f_valid || blk.succ_false == next_b)) {
+        const bool t_fall = t_valid && blk.succ_true == next_b;
+        const bool f_fall = f_valid && blk.succ_false == next_b;
+        if ((t_fall || !t_valid) && (f_fall || !f_valid)) {
+          // Both targets fall through to next_b (or invalid); no goto needed.
+        } else if (t_valid && !t_fall && (!f_valid || f_fall)) {
           CStmt* gt = builder_.make_goto(make_label_name(builder_, cfg_.blocks[blk.succ_true].id), taddr, blk.id);
           CStmt* tb = builder_.make_block(&gt, 1u, taddr, blk.id);
           CStmt* ifs = builder_.make_if(blk.cond, tb, nullptr, taddr, blk.id);
@@ -1259,7 +1272,7 @@ class CfgStructurer {
           }
           ++res.num_if;
           ++res.num_goto;
-        } else if (f_valid && (!t_valid || blk.succ_true == next_b)) {
+        } else if (f_valid && !f_fall && (!t_valid || t_fall)) {
           CExpr* nc = builder_.negate_cond(blk.cond, taddr, blk.id);
           CStmt* gf = builder_.make_goto(make_label_name(builder_, cfg_.blocks[blk.succ_false].id), taddr, blk.id);
           CStmt* tb = builder_.make_block(&gf, 1u, taddr, blk.id);

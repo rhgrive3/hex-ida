@@ -809,14 +809,16 @@ function buildRenderProvenanceCore({ result, snapshotId, resolvedBudget, shouldA
     const entityReasons = [];
     let complete = originsTotalSize(origins) > 0;
     let role = 'semantic';
+    let originsTruncated = false;
     if (originsTotalSize(origins) > resolvedBudget.maxOriginsPerEntity) {
       origins = truncateOrigins(origins, resolvedBudget.maxOriginsPerEntity);
       entityReasons.push('truncated');
       truncatedScopes.push('origins');
       reasons.add('truncated');
       complete = false;
+      originsTruncated = true;
     }
-    if (!complete && structuralRole(line.kind, line.text)) {
+    if (!complete && !originsTruncated && structuralRole(line.kind, line.text)) {
       role = 'structural';
       complete = true;
     }

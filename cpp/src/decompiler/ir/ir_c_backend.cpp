@@ -304,29 +304,42 @@ struct LoweringCtx {
       return builder->make_const_int(truth ? 1ULL : 0ULL, CType::bool_t(), false, false, addr, blk);
     }
 
+    const uint8_t cmp_w = fc.width ? fc.width : 64u;
     CExpr* lhs = build_val_expr(fc.lhs, depth + 1u);
-    CExpr* rhs = (fc.rhs != kNoVal)
+    CExpr* rhs = (!fc.rhs_is_zero && fc.rhs != kNoVal)
                      ? build_val_expr(fc.rhs, depth + 1u)
-                     : builder->make_const_int(0ULL, CType::i(fc.width ? fc.width : 64u),
+                     : builder->make_const_int(0ULL,
+                                               fc.is_signed ? CType::i(cmp_w) : CType::u(cmp_w),
                                                fc.is_signed != 0u, false, addr, blk);
     CExpr* zero = builder->make_const_int(0ULL,
-                                          fc.is_signed ? CType::i(fc.width ? fc.width : 64u)
-                                                       : CType::u(fc.width ? fc.width : 64u),
+                                          fc.is_signed ? CType::i(cmp_w) : CType::u(cmp_w),
                                           fc.is_signed != 0u, false, addr, blk);
-    const CType arith_ty = fc.is_signed ? CType::i(fc.width ? fc.width : 64u)
-                                        : CType::u(fc.width ? fc.width : 64u);
+    const CType arith_ty = fc.is_signed ? CType::i(cmp_w) : CType::u(cmp_w);
+    auto ensure_signed = [&](CExpr* e) -> CExpr* {
+      if (!e) return e;
+      if (e->kind == CEXPR_CONST_INT && e->int_val <= 0x7FFFFFFFULL) return e;
+      if (e->type.ptr_depth == 0u && e->type.kind == CTYPE_INT && e->type.width_bits == cmp_w) return e;
+      return builder->make_cast(CType::i(cmp_w), e, addr, blk);
+    };
+    auto ensure_unsigned = [&](CExpr* e) -> CExpr* {
+      if (!e) return e;
+      if (e->kind == CEXPR_CONST_INT) return e;
+      if (e->type.ptr_depth == 0u && e->type.kind == CTYPE_UINT && e->type.width_bits == cmp_w) return e;
+      if (e->type.ptr_depth > 0u) return e;
+      return builder->make_cast(CType::u(cmp_w), e, addr, blk);
+    };
 
     switch (fc.op) {
       case CMP_EQ: return builder->make_compare(CCMP_EQ, lhs, rhs, addr, blk);
       case CMP_NE: return builder->make_compare(CCMP_NE, lhs, rhs, addr, blk);
-      case CMP_ULT:
-      case CMP_SLT: return builder->make_compare(CCMP_LT, lhs, rhs, addr, blk);
-      case CMP_ULE:
-      case CMP_SLE: return builder->make_compare(CCMP_LE, lhs, rhs, addr, blk);
-      case CMP_UGT:
-      case CMP_SGT: return builder->make_compare(CCMP_GT, lhs, rhs, addr, blk);
-      case CMP_UGE:
-      case CMP_SGE: return builder->make_compare(CCMP_GE, lhs, rhs, addr, blk);
+      case CMP_ULT: return builder->make_compare(CCMP_LT, ensure_unsigned(lhs), ensure_unsigned(rhs), addr, blk);
+      case CMP_SLT: return builder->make_compare(CCMP_LT, ensure_signed(lhs), ensure_signed(rhs), addr, blk);
+      case CMP_ULE: return builder->make_compare(CCMP_LE, ensure_unsigned(lhs), ensure_unsigned(rhs), addr, blk);
+      case CMP_SLE: return builder->make_compare(CCMP_LE, ensure_signed(lhs), ensure_signed(rhs), addr, blk);
+      case CMP_UGT: return builder->make_compare(CCMP_GT, ensure_unsigned(lhs), ensure_unsigned(rhs), addr, blk);
+      case CMP_SGT: return builder->make_compare(CCMP_GT, ensure_signed(lhs), ensure_signed(rhs), addr, blk);
+      case CMP_UGE: return builder->make_compare(CCMP_GE, ensure_unsigned(lhs), ensure_unsigned(rhs), addr, blk);
+      case CMP_SGE: return builder->make_compare(CCMP_GE, ensure_signed(lhs), ensure_signed(rhs), addr, blk);
 
       case CMP_TST_EQ_ZERO:
         return builder->make_compare(CCMP_EQ, builder->make_binary(CBIN_BIT_AND, lhs, rhs, arith_ty, addr, blk), zero, addr, blk);
@@ -376,7 +389,19 @@ struct LoweringCtx {
       if (pa.kind == PTR_EXPR_ARRAY_INDEX && pa.base_val != kNoVal && pa.index_val != kNoVal) {
         CExpr* base = build_val_expr(pa.base_val, depth + 1u);
         CExpr* idx = build_val_expr(pa.index_val, depth + 1u);
-        return builder->make_index(base, idx, elem_ty, pc, blk);
+        if (pa.scale == static_cast<uint64_t>(mem_bytes) && mem_bytes > 0u) {
+          return builder->make_index(base, idx, elem_ty, pc, blk);
+        }
+        // Stride != element width: use explicit byte-pointer arithmetic to preserve exact offset.
+        CExpr* p = builder->make_cast(CType::ptr_to(CType::u(8u)), base, pc, blk);
+        CExpr* scaled = idx;
+        if (pa.scale > 1ULL) {
+          CExpr* sc = builder->make_const_int(pa.scale, CType::u(64u), false, false, pc, blk);
+          scaled = builder->make_binary(CBIN_MUL, idx, sc, CType::u(64u), pc, blk);
+        }
+        p = builder->make_binary(CBIN_ADD, p, scaled, CType::ptr_to(CType::u(8u)), pc, blk);
+        p = builder->make_cast(CType::ptr_to(elem_ty), p, pc, blk);
+        return builder->make_deref(p, elem_ty, pc, blk);
       }
       if (pa.kind == PTR_EXPR_STRUCT_FIELD && pa.base_val != kNoVal && pa.field_offset >= 0LL) {
         CExpr* base = build_val_expr(pa.base_val, depth + 1u);
@@ -401,19 +426,33 @@ struct LoweringCtx {
       if (pa.kind == PTR_EXPR_ARRAY_STRUCT_FIELD && pa.base_val != kNoVal && pa.index_val != kNoVal) {
         CExpr* base = build_val_expr(pa.base_val, depth + 1u);
         CExpr* idx = build_val_expr(pa.index_val, depth + 1u);
-        CExpr* elem = builder->make_index(base, idx, CType::unknown(), pc, blk);
         const char* fname = (pa.field_offset >= 0LL)
                                 ? resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val,
                                                                static_cast<uint32_t>(pa.field_offset))
                                 : nullptr;
         if (fname && fname[0] != '\0') {
+          CExpr* elem = builder->make_index(base, idx, CType::unknown(), pc, blk);
           return builder->make_field(elem, hex::StringView(fname, cstr_len_bounded(fname, kIrNameCap)),
                                      false, elem_ty, pc, blk);
         }
-        char fbuf[32];
-        const uint64_t uoff = (pa.field_offset >= 0LL) ? static_cast<uint64_t>(pa.field_offset) : 0ULL;
-        const uint32_t fn = format_prefixed_hex("field_0x", uoff, fbuf, sizeof(fbuf));
-        return builder->make_field(elem, hex::StringView(fbuf, fn), false, elem_ty, pc, blk);
+        // No recovered struct type: emit valid byte-offset dereference instead of a1[a2].field_0xN.
+        CExpr* p = builder->make_cast(CType::ptr_to(CType::u(8u)), base, pc, blk);
+        CExpr* scaled = idx;
+        if (pa.scale > 1ULL) {
+          CExpr* sc = builder->make_const_int(pa.scale, CType::u(64u), false, false, pc, blk);
+          scaled = builder->make_binary(CBIN_MUL, idx, sc, CType::u(64u), pc, blk);
+        }
+        p = builder->make_binary(CBIN_ADD, p, scaled, CType::ptr_to(CType::u(8u)), pc, blk);
+        if (pa.field_offset != 0LL) {
+          const bool is_neg = pa.field_offset < 0LL;
+          const uint64_t mag = is_neg ? (0ULL - static_cast<uint64_t>(pa.field_offset))
+                                      : static_cast<uint64_t>(pa.field_offset);
+          CExpr* off = builder->make_const_int(mag, CType::u(64u), false, mag >= 0x10ULL, pc, blk);
+          p = builder->make_binary(is_neg ? CBIN_SUB : CBIN_ADD, p, off,
+                                   CType::ptr_to(CType::u(8u)), pc, blk);
+        }
+        p = builder->make_cast(CType::ptr_to(elem_ty), p, pc, blk);
+        return builder->make_deref(p, elem_ty, pc, blk);
       }
     }
     CExpr* ptr = build_val_expr(addr_val, depth + 1u);
@@ -683,9 +722,27 @@ struct LoweringCtx {
         }
         return builder->make_cast(ty, src, pc, blk);
       }
+      case OP_FP_SCVTF: {
+        CExpr* src = build_val_expr(ins.src0, depth + 1u);
+        const uint8_t sw = (ins.imm == 32ULL || ins.imm == 64ULL)
+                               ? static_cast<uint8_t>(ins.imm)
+                               : ((ins.src0 < inst_count && insts[ins.src0].width == 32u) ? 32u : 64u);
+        if (src && (src->type.ptr_depth != 0u || src->type.kind != CTYPE_INT || src->type.width_bits != sw)) {
+          src = builder->make_cast(CType::i(sw), src, pc, blk);
+        }
+        return builder->make_cast(ty, src, pc, blk);
+      }
+      case OP_FP_UCVTF: {
+        CExpr* src = build_val_expr(ins.src0, depth + 1u);
+        const uint8_t sw = (ins.imm == 32ULL || ins.imm == 64ULL)
+                               ? static_cast<uint8_t>(ins.imm)
+                               : ((ins.src0 < inst_count && insts[ins.src0].width == 32u) ? 32u : 64u);
+        if (src && (src->type.ptr_depth != 0u || src->type.kind != CTYPE_UINT || src->type.width_bits != sw)) {
+          src = builder->make_cast(CType::u(sw), src, pc, blk);
+        }
+        return builder->make_cast(ty, src, pc, blk);
+      }
       case OP_FP_CVT:
-      case OP_FP_SCVTF:
-      case OP_FP_UCVTF:
       case OP_FP_FCVTZS:
       case OP_FP_FCVTZU:
         return builder->make_cast(ty, build_val_expr(ins.src0, depth + 1u), pc, blk);
@@ -1300,7 +1357,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
             sl.offset = off;
             sl.mem_bytes = bytes;
             sl.type = ctype_for_mem_bytes(bytes, is_s, is_fp);
-            const uint64_t abs_off = static_cast<uint64_t>(-off);
+            const uint64_t abs_off = (off < 0) ? (0ULL - static_cast<uint64_t>(off)) : static_cast<uint64_t>(off);
             char num[20];
             uint32_t nd = 0u;
             uint64_t v = abs_off;
@@ -1493,129 +1550,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
     }
   }
 
-  // Stage 4b (E1): Out-of-SSA PHI parallel copy materialization at predecessor ends.
-  bool used_phi_tmp = false;
-  if (input.phi_args && input.phi_arg_count > 0u) {
-    struct PendingPhiCopy {
-      uint32_t dst;
-      uint32_t src;
-      uint64_t pc;
-      bool done;
-      bool use_tmp;
-    };
-    uint32_t* phi_emitted = hex::arena_alloc_zeroed<uint32_t>(arena, inst_count);
-    for (uint32_t pblk = 0u; pblk < input.block_count; ++pblk) {
-      if (!blk_stmts[pblk]) continue;
-      // Gather all non-trivial PHI copies outgoing from pblk.
-      uint32_t copy_cnt = 0u;
-      for (uint32_t i = 0u; i < inst_count; ++i) {
-        const IrInst& ins = input.insts[i];
-        if (ins.dead != 0u || ins.op != OP_PHI || materialized[i] == 0u || use_counts[i] == 0u) continue;
-        const uint32_t end = ins.phi_off + ins.phi_cnt;
-        if (end > input.phi_arg_count) continue;
-        for (uint32_t k = ins.phi_off; k < end; ++k) {
-          if (input.phi_args[k].pred_blk == pblk) {
-            const uint32_t sv = follow_copies(input.insts, inst_count, input.phi_args[k].val);
-            if (sv != kNoVal && sv < inst_count && sv != i) ++copy_cnt;
-          }
-        }
-      }
-      if (copy_cnt == 0u) continue;
-      PendingPhiCopy* copies = hex::arena_alloc_zeroed<PendingPhiCopy>(arena, copy_cnt);
-      if (!copies) {
-        res.arena_oom = true;
-        res.arena_bytes_used = arena.used() - arena_start;
-        return res;
-      }
-      uint32_t ci = 0u;
-      for (uint32_t i = 0u; i < inst_count; ++i) {
-        const IrInst& ins = input.insts[i];
-        if (ins.dead != 0u || ins.op != OP_PHI || materialized[i] == 0u || use_counts[i] == 0u) continue;
-        const uint32_t end = ins.phi_off + ins.phi_cnt;
-        if (end > input.phi_arg_count) continue;
-        for (uint32_t k = ins.phi_off; k < end; ++k) {
-          if (input.phi_args[k].pred_blk == pblk) {
-            const uint32_t sv = follow_copies(input.insts, inst_count, input.phi_args[k].val);
-            if (sv != kNoVal && sv < inst_count && sv != i) {
-              copies[ci++] = PendingPhiCopy{i, sv, ins.pc, false, false};
-            }
-          }
-        }
-      }
-      // Sequentialize parallel copies; break cycles (e.g. a, b = b, a) with __phi_tmp.
-      uint32_t remaining = copy_cnt;
-      while (remaining > 0u) {
-        bool progressed = false;
-        for (uint32_t j = 0u; j < copy_cnt; ++j) {
-          if (copies[j].done) continue;
-          bool dst_used_as_src = false;
-          for (uint32_t m = 0u; m < copy_cnt; ++m) {
-            if (!copies[m].done && !copies[m].use_tmp && m != j && copies[m].src == copies[j].dst) {
-              dst_used_as_src = true;
-              break;
-            }
-          }
-          if (!dst_used_as_src) {
-            CExpr* lhs = lctx.make_var_for_inst(copies[j].dst, copies[j].pc, pblk);
-            CExpr* rhs = copies[j].use_tmp
-                ? builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), copies[j].pc, pblk)
-                : lctx.build_val_expr(copies[j].src, 0u);
-            CStmt* st = builder.make_assign(lhs, rhs, CASSIGN_EQ, copies[j].pc, pblk);
-            if (st) {
-              blk_stmts[pblk][blk_stmt_written[pblk]++] = st;
-              ++res.phi_copy_count;
-              if (phi_emitted) ++phi_emitted[copies[j].dst];
-            }
-            copies[j].done = true;
-            --remaining;
-            progressed = true;
-          }
-        }
-        if (!progressed) {
-          // Cycle detected: pick first pending copy, save its dst to __phi_tmp, rewrite uses.
-          uint32_t cyc = 0u;
-          while (cyc < copy_cnt && copies[cyc].done) ++cyc;
-          if (cyc >= copy_cnt) break;
-          used_phi_tmp = true;
-          const uint32_t saved_id = copies[cyc].dst;
-          CExpr* tmp_lhs = builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), copies[cyc].pc, pblk);
-          CExpr* saved_var = lctx.make_var_for_inst(saved_id, copies[cyc].pc, pblk);
-          CStmt* save_st = builder.make_assign(tmp_lhs, saved_var, CASSIGN_EQ, copies[cyc].pc, pblk);
-          if (save_st) blk_stmts[pblk][blk_stmt_written[pblk]++] = save_st;
-          // Emit saved_id = copies[cyc].src
-          CExpr* cyc_lhs = lctx.make_var_for_inst(saved_id, copies[cyc].pc, pblk);
-          CExpr* cyc_rhs = copies[cyc].use_tmp
-              ? builder.make_var(hex::StringView("__phi_tmp", 9u), CType::u(64u), copies[cyc].pc, pblk)
-              : lctx.build_val_expr(copies[cyc].src, 0u);
-          CStmt* cyc_st = builder.make_assign(cyc_lhs, cyc_rhs, CASSIGN_EQ, copies[cyc].pc, pblk);
-          if (cyc_st) {
-            blk_stmts[pblk][blk_stmt_written[pblk]++] = cyc_st;
-            ++res.phi_copy_count;
-            if (phi_emitted) ++phi_emitted[saved_id];
-          }
-          copies[cyc].done = true;
-          --remaining;
-          // Rewrite remaining copies that read saved_id to read __phi_tmp instead,
-          // then let the topological loop emit them only after their dst is no longer read.
-          for (uint32_t m = 0u; m < copy_cnt; ++m) {
-            if (!copies[m].done && !copies[m].use_tmp && copies[m].src == saved_id) {
-              copies[m].use_tmp = true;
-            }
-          }
-        }
-      }
-    }
-    if (phi_emitted) {
-      for (uint32_t i = 0u; i < inst_count; ++i) {
-        const IrInst& ins = input.insts[i];
-        if (ins.dead == 0u && ins.op == OP_PHI && materialized[i] != 0u && use_counts[i] > 0u &&
-            ins.phi_cnt > 0u && phi_emitted[i] == 0u) {
-          ++res.unassigned_phi_count;
-        }
-      }
-    }
-  }
-
   const bool ret_is_void = !(input.user_ctx && input.user_ctx->has_ret_type()) &&
                            config.ret_type.kind == CTYPE_VOID && config.ret_type.ptr_depth == 0u;
   for (uint32_t b = 0u; b < input.block_count; ++b) {
@@ -1735,7 +1669,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
 
     if (phi_total > 0u) {
       StructurerBlock* nb = hex::arena_alloc_zeroed<StructurerBlock>(arena, bc + split_needed);
-      phi_temp_cap = phi_total * 2u;
+      phi_temp_cap = (split_needed + bc + 2u) * phi_total;
       phi_temps = hex::arena_alloc_zeroed<PhiTemp>(arena, phi_temp_cap);
       uint32_t* batch_dst = hex::arena_alloc_zeroed<uint32_t>(arena, phi_total);
       uint32_t* batch_val = hex::arena_alloc_zeroed<uint32_t>(arena, phi_total);
@@ -1815,10 +1749,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& arena,
             uint32_t len = 0u;
             while (pre[len] != '\0') { t.name[len] = pre[len]; ++len; }
             uint32_t num = res.phi_temp_count;
-            char digits[12];
-            uint32_t nd = 0u;
-            do { digits[nd++] = static_cast<char>('0' + (num % 10u)); num /= 10u; } while (num != 0u && nd < 10u);
-            while (nd > 0u && len + 1u < sizeof(t.name)) t.name[len++] = digits[--nd];
+            if (num > 1u) {
+              char digits[12];
+              uint32_t nd = 0u;
+              do { digits[nd++] = static_cast<char>('0' + (num % 10u)); num /= 10u; } while (num != 0u && nd < 10u);
+              while (nd > 0u && len + 1u < sizeof(t.name)) t.name[len++] = digits[--nd];
+            }
             t.name[len] = '\0';
             t.name_len = static_cast<uint16_t>(len);
             t.type = resolve_inst_ctype(builder, input.insts, inst_count, batch_dst[k], input.types, input.call_abi, false);

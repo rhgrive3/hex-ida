@@ -414,12 +414,16 @@ struct SolverCtx {
             if (valid_val(a1) && is_const_val[a1] != 0u) {
               base_v = a0;
               have_const_off = true;
-              delta = (subop == HEX_IR_BIN_ADD) ? const_val[a1] : -const_val[a1];
+              delta = (subop == HEX_IR_BIN_ADD)
+                          ? const_val[a1]
+                          : static_cast<int64_t>(0ULL - static_cast<uint64_t>(const_val[a1]));
             } else if (!valid_val(a1) && ins.imm64_or_sym != 0ULL) {
               base_v = a0;
               have_const_off = true;
               const int64_t imm_s = static_cast<int64_t>(ins.imm64_or_sym);
-              delta = (subop == HEX_IR_BIN_ADD) ? imm_s : -imm_s;
+              delta = (subop == HEX_IR_BIN_ADD)
+                          ? imm_s
+                          : static_cast<int64_t>(0ULL - static_cast<uint64_t>(imm_s));
             }
           } else if (a1_ptr && valid_val(a0) && is_const_val[a0] != 0u) {
             base_v = a1;

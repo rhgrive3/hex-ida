@@ -108,7 +108,16 @@ function directTargetEvidenceCoherence(instruction, target, mnemonic) {
       : mnemonic === 'bl'
         ? (op26 === 0b100101 ? 26 : null)
         : /^bc?\./.test(mnemonic)
-          ? (topByte === 0x54 ? 19 : null)
+          ? (() => {
+              if (topByte !== 0x54) return null;
+              const isConsistent = mnemonic.startsWith('bc.');
+              if ((((word >>> 4) & 1) === 1) !== isConsistent) return null;
+              const condCode = {
+                eq:0, ne:1, cs:2, hs:2, cc:3, lo:3, mi:4, pl:5, vs:6, vc:7,
+                hi:8, ls:9, ge:10, lt:11, gt:12, le:13, al:14, nv:15,
+              }[mnemonic.slice(mnemonic.indexOf('.') + 1)];
+              return condCode != null && (word & 0xf) === condCode ? 19 : null;
+            })()
           : mnemonic === 'cbz'
             ? ((topByte === 0x34 || topByte === 0xb4) ? 19 : null)
             : mnemonic === 'cbnz'

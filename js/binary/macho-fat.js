@@ -94,6 +94,10 @@ export function validateFatSlice(slice, inner, totalBytes, opts = {}) {
   if (slice.size <= 0n || slice.offset < 0n || slice.offset + slice.size > total) {
     throw new Error('Mach-O universal binary slice is outside file bounds');
   }
+  const minHeaderEnd = opts.tableEnd != null ? BigInt(opts.tableEnd) : 28n;
+  if (slice.offset < minHeaderEnd) {
+    throw new Error('Mach-O universal binary slice overlaps FAT header or architecture table');
+  }
   if (slice.align != null) {
     const alignVal = BigInt(slice.align);
     if (alignVal >= 64n) {
@@ -122,9 +126,13 @@ export function validateFatSlice(slice, inner, totalBytes, opts = {}) {
   }
 }
 
-export function validateFatContainer(all) {
+export function validateFatContainer(all, tableEnd = null) {
+  const minOffset = tableEnd != null ? BigInt(tableEnd) : (8n + BigInt(all.length) * 20n);
   const seen = new Set();
   for (const s of all) {
+    if (s.offset < minOffset) {
+      throw new Error('Mach-O universal binary slice overlaps FAT header or architecture table');
+    }
     const key = `${s.cpu >>> 0}:${canonicalArchitectureSubtype(s.cpu, s.subtype)}`;
     if (seen.has(key)) {
       throw new Error(`Mach-O universal binary contains duplicate ${sliceArchName(s)} architecture`);

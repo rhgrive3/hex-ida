@@ -120,11 +120,65 @@ function scanLineCodeState(str, initialInBlockComment = false) {
   return { mask, codeOnly, nextInBlockComment: inBlockComment };
 }
 
+const ARC_SIMPLE_C_CAST_WORDS = new Set([
+  'const', 'volatile', 'unsigned', 'signed', 'void', 'char', 'short', 'int', 'long',
+  'float', 'double', 'bool', '_Bool', 'struct', 'enum', 'union', 'size_t', 'ssize_t',
+  'intptr_t', 'uintptr_t', 'ptrdiff_t', 'id', 'SEL', 'Class', 'BOOL',
+  '__int8', '__int16', '__int32', '__int64', '__int128',
+]);
+
+function isSimpleCTypeCastInner(inner) {
+  const s = inner.trim();
+  if (!s || s[0] === '*') return false;
+  if (/[()\[\]\-+.,]/.test(s)) return false;
+  if (s[s.length - 1] === '*') return true;
+  const words = s.split(/\s+/);
+  if (words.length === 0) return false;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(w)) return false;
+    if (
+      !ARC_SIMPLE_C_CAST_WORDS.has(w) &&
+      !(w.length > 2 && w.endsWith('_t')) &&
+      !w.startsWith('uint') &&
+      !w.startsWith('int')
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasIndirectCallInArcArg(t) {
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] !== '(') continue;
+    let p = i;
+    while (p > 0 && (t[p - 1] === ' ' || t[p - 1] === '\t')) p--;
+    if (p === 0) continue;
+    const prev = t[p - 1];
+    if (prev === ']') return true;
+    if (prev === ')') {
+      let depth = 0;
+      let open = -1;
+      for (let k = p; k > 0; k--) {
+        const ch = t[k - 1];
+        if (ch === ')') depth++;
+        else if (ch === '(' && --depth === 0) { open = k - 1; break; }
+      }
+      if (open >= 0) {
+        const inner = t.slice(open + 1, p - 1).trim();
+        if (!isSimpleCTypeCastInner(inner)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 function hasArcArgSideEffects(argExpr) {
   const s = String(argExpr ?? '').trim();
   if (!s) return false;
   if (ARC_SIDE_EFFECT_CALL_RE.test(s)) return true;
-  if (/\)\s*\(/.test(s)) return true;
+  if (hasIndirectCallInArcArg(s)) return true;
   if (ARC_SIDE_EFFECT_INCDEC_RE.test(s)) return true;
   if (ARC_SIDE_EFFECT_ASSIGN_RE.test(s)) return true;
   return false;

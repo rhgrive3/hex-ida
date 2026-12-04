@@ -254,6 +254,9 @@ export function hexsigMatchBatch(
         minConfidence >>> 0,
         outPtr,
       ) >>> 0;
+      if (done !== n) {
+        return noteFallback('batch_incomplete');
+      }
 
       const outDv = new DataView(ex.memory.buffer, outPtr, n * SIZEOF_MATCH_RESULT);
       for (let i = 0; i < done; i++) {
@@ -378,6 +381,9 @@ export function hexsigExtractArm64StructFeaturesBatch(
         maxVas,
         totalPtr,
       ) >>> 0;
+      if (done !== n) {
+        return noteFallback('extract_incomplete');
+      }
 
       const buf = ex.memory.buffer;
       const fDv = new DataView(buf, featsPtr, n * SIZEOF_STRUCT_FEAT);
@@ -498,6 +504,9 @@ export function hexsigScoreStructBatch(fnHist16, fnN, cands, minMarginX1000 = 12
         scoresPtr,
         groupPtr,
       ) >>> 0;
+      if (done !== n) {
+        return noteFallback('score_incomplete');
+      }
 
       const outBuf = ex.memory.buffer;
       const sDv = new DataView(outBuf, scoresPtr, n * SIZEOF_SCORE_OUT);

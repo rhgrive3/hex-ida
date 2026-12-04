@@ -212,10 +212,20 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
         outLines[i] = text;
       } else {
         let outObj = orig.text === text ? orig : { ...orig, text };
-        const mulM = / \/\* ×(\d+) \*\/$/.exec(text);
+        const mulM = (flags & HEX_CV_FLAG_COLLAPSE_DUP_ASM) ? / \/\* ×(\d+) \*\/$/.exec(text) : null;
         if (mulM && orig.text !== text) {
+          const baseText = text.slice(0, mulM.index);
+          const baseTrimmed = baseText.trim();
           const count = Number(mulM[1]);
-          if (count > 1 && origIdx + count <= len) {
+          if (count > 1 && orig.text === baseText && /^__asm\("semantic-v2[^"]*"\);$/.test(baseTrimmed)) {
+            let nextOrigIdx = len;
+            for (let ni = i + 1; ni < outCount; ni++) {
+              const nBase = outLinesPtr + ni * 16;
+              const nFlags = outDv.getUint8(nBase + 15);
+              if (nFlags & HEX_CV_OUT_SYNTHETIC) continue;
+              const nOrig = outDv.getInt32(nBase + 0, true);
+              if (nOrig >= origIdx && nOrig < len) { nextOrigIdx = nOrig; break; }
+            }
             const addrList = [];
             const addrSeen = new Set();
             const rowList = [];
@@ -230,15 +240,18 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
               const k = String(r);
               if (!rowSeen.has(k)) { rowSeen.add(k); rowList.push(r); }
             };
-            for (let k = origIdx; k < origIdx + count; k++) {
+            let matched = 0;
+            for (let k = origIdx; k < nextOrigIdx && matched < count; k++) {
               const it = lines[k];
               if (!it || typeof it !== 'object') continue;
+              if (getLineText(it).trim() !== baseTrimmed) continue;
+              matched++;
               if (Array.isArray(it.source?.addresses)) { for (const a of it.source.addresses) addAddr(a); }
               addAddr(it.addr);
               if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
               addRow(it.row);
             }
-            if (addrList.length > 0 || rowList.length > 0) {
+            if (matched > 1 && (addrList.length > 0 || rowList.length > 0)) {
               const prevSrc = (outObj.source && typeof outObj.source === 'object') ? outObj.source : {};
               outObj = { ...outObj, source: { ...prevSrc, addresses: addrList, rows: rowList } };
             }

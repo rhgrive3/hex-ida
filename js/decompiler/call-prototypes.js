@@ -748,7 +748,8 @@ function validArity(value) {
 }
 
 function range(n) {
-  const count = Math.max(0, Math.min(8, Number(n) || 0));
+  const num = Number(n);
+  const count = Number.isFinite(num) ? Math.floor(Math.max(0, Math.min(8, num))) : 0;
   return Array.from({ length: count }, (_, i) => i);
 }
 
@@ -770,6 +771,7 @@ export function callArgumentIndices({ name, modelCall = null, override = null, d
 
   // Compatibility escape hatch for embedders that deliberately opt into a
   // guessed count. There is intentionally no built-in default.
-  if (defaultCallArgs != null) return range(defaultCallArgs);
+  const fallbackArity = validArity(defaultCallArgs);
+  if (fallbackArity != null) return range(fallbackArity);
   return null;
 }

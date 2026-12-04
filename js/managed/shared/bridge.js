@@ -33,7 +33,7 @@ function managedUnaryOperator(mnemonic) {
   if (MANAGED_UNARY_OPERATORS.has(text)) return text;
   const wasm = /^(?:i32|i64)\.(clz|ctz|popcnt)$/.exec(text);
   if (wasm) return wasm[1];
-  if (text === 'i32.wrap_i64' || /^conv\.i[124]$/.test(text) || /^int-to-(?:byte|char|short)$/.test(text) || /^l2i|i2[bcs]$/.test(text)) return 'trunc';
+  if (text === 'i32.wrap_i64' || /^conv\.i[124]$/.test(text) || /^int-to-(?:byte|char|short)$/.test(text) || /^(?:l2i|i2[bcs])$/.test(text)) return 'trunc';
   if (text === 'i64.extend_i32_s' || text === 'conv.i8' || text === 'i2l' || text === 'int-to-long') return 'sext';
   if (text === 'i64.extend_i32_u' || /^conv\.u[1248]$/.test(text)) return 'zext';
   return null;

@@ -110,8 +110,26 @@ export function fingerprintFunction(image, fn, opts = {}) {
   return null;
 }
 
+function canonicalPerms(perms) {
+  if (perms == null) return '';
+  if (typeof perms === 'string') return perms;
+  if (typeof perms === 'number' || typeof perms === 'bigint') return String(perms);
+  if (typeof perms === 'object') {
+    const r = perms.read ? 'r' : '-';
+    const w = perms.write ? 'w' : '-';
+    const x = perms.execute ? 'x' : '-';
+    const extra = Object.keys(perms)
+      .filter((k) => k !== 'read' && k !== 'write' && k !== 'execute')
+      .sort()
+      .map((k) => `${k}=${String(perms[k])}`)
+      .join(',');
+    return extra ? `${r}${w}${x}:${extra}` : `${r}${w}${x}`;
+  }
+  return String(perms);
+}
+
 function unrepresentableMappingSentinel(mapping) {
-  const text = `unrepresentable:${mapping.name ?? ''}:${mapping.address == null ? '' : BigInt(mapping.address).toString(16)}:${BigInt(mapping.fileSize ?? 0n).toString(16)}:${mapping.perms ?? ''}`;
+  const text = `unrepresentable:${mapping.name ?? ''}:${mapping.address == null ? '' : BigInt(mapping.address).toString(16)}:${BigInt(mapping.fileSize ?? 0n).toString(16)}:${canonicalPerms(mapping.perms)}`;
   return new TextEncoder().encode(text);
 }
 
@@ -238,7 +256,13 @@ function fingerprintImageResult(state, total, executableOnly) {
 export function fingerprintImage(image, opts = {}) {
   const executableOnly = opts.executableOnly !== false;
   const signal = opts.signal ?? null;
-  const maxBytes = opts.maxBytes == null ? null : byteCountOption(opts.maxBytes, Number.MAX_SAFE_INTEGER, 1);
+  let maxBytes = null;
+  if (opts.maxBytes != null) {
+    if (typeof opts.maxBytes !== 'number' || !Number.isSafeInteger(opts.maxBytes) || opts.maxBytes <= 0) {
+      throw new RangeError('binary-fingerprint-invalid-max-bytes');
+    }
+    maxBytes = opts.maxBytes;
+  }
   const chunkBytes = Math.min(1 << 20, byteCountOption(opts.chunkBytes, 256 * 1024, 4096));
   const ranges = fingerprintRanges(image, executableOnly);
 

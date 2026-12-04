@@ -213,9 +213,16 @@ function compactProjectedState(projected, observer = null) {
 
 function rebuildDefUse(projected) {
   const visible = new Set(projected.instructions);
+  const valueBySemanticId = new Map();
   for (const value of projected.values) {
     value.uses = [];
     if (value.def && !visible.has(value.def)) value.def = null;
+    if (value.semanticValueId != null && !valueBySemanticId.has(value.semanticValueId)) {
+      valueBySemanticId.set(value.semanticValueId, value);
+    }
+    if (value.semanticSsaValueId != null && !valueBySemanticId.has(value.semanticSsaValueId)) {
+      valueBySemanticId.set(value.semanticSsaValueId, value);
+    }
   }
   for (const inst of projected.instructions) {
     if (inst.dst) inst.dst.def = inst;
@@ -224,6 +231,16 @@ function rebuildDefUse(projected) {
     if (inst.returnTargetValue) addUse(inst.returnTargetValue, inst);
     if (inst.addr?.base) addUse(inst.addr.base, inst);
     if (inst.addr?.index) addUse(inst.addr.index, inst);
+    if (inst.addr?.rawAddressValueId != null) {
+      const rawAddr = valueBySemanticId.get(inst.addr.rawAddressValueId);
+      if (rawAddr) addUse(rawAddr, inst);
+    }
+    if (Array.isArray(inst.extra?.targetValueIds)) {
+      for (const targetId of inst.extra.targetValueIds) {
+        const targetVal = valueBySemanticId.get(targetId);
+        if (targetVal) addUse(targetVal, inst);
+      }
+    }
     for (const incoming of inst.incoming || []) if (incoming?.value) addUse(incoming.value, inst);
   }
 

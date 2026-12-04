@@ -113,6 +113,9 @@ export class ProductRouter {
     this.routeController = null;
     this._stack = new Map();
     this._pendingPath = null;
+    this._pendingRestore = false;
+    this._navDepth = 0;
+    this._uncommittedBaseDepth = null;
     const syncExternalHash = (path) => {
       if (!this.current || this.current.fullPath === path) return;
       this.depth += 1;
@@ -139,7 +142,13 @@ export class ProductRouter {
     this.onHash = () => {
       const path = this.locationPath();
       if (this.current?.fullPath === path) return;
-      if (!ownedState(history.state)) syncExternalHash(path);
+      const raw = history.state;
+      if (ownedState(raw)) {
+        this.depth = raw.depth;
+        if (this.depth > this.maxDepth) this.maxDepth = this.depth;
+      } else {
+        syncExternalHash(path);
+      }
       this._render(path, { historyNavigation: true, hashNavigation: true });
     };
   }
@@ -223,7 +232,10 @@ export class ProductRouter {
 
   capture() {
     if (!this.view || typeof this.view.getState !== 'function') return;
-    const current = history.state && history.state.hexUi ? history.state : { hexUi: true, key: ++this.serial, depth: this.depth };
+    if (this._pendingRestore) return;
+    const raw = history.state;
+    if (ownedState(raw) && raw.depth !== this.depth) return;
+    const current = raw && raw.hexUi ? raw : { hexUi: true, key: ++this.serial, depth: this.depth };
     let viewState;
     try { viewState = this.view.getState(); } catch (error) { this._handleError(error, { phase: 'capture', current: this.current }); return; }
     try { history.replaceState({ ...current, depth: this.depth, viewState }, '', window.location.href); } catch { recordFallback('router:catch_L228'); }
@@ -233,12 +245,16 @@ export class ProductRouter {
     const requestedPath = normalize(rawPath);
     const path = matchRoute(this.routes, requestedPath) ? requestedPath : this.defaultPath;
     if (!forcePush && this.current && this.current.fullPath === path) return false;
-    this.capture();
+    if (this._navDepth === 0) this.capture();
+    const isOuter = this._navDepth === 0;
+    const baseDepth = isOuter ? this.depth : this._uncommittedBaseDepth;
     const previousDepth = this.depth;
     const previousMaxDepth = this.maxDepth;
-    const nextDepth = replace ? previousDepth : previousDepth + 1;
+    const nextDepth = replace ? baseDepth : baseDepth + 1;
     const nextMaxDepth = replace ? Math.max(previousMaxDepth, nextDepth) : nextDepth;
     const prevStack = new Map(this._stack);
+    if (isOuter) this._uncommittedBaseDepth = previousDepth;
+    this._navDepth += 1;
 
     // Build the destination before committing browser history. If the route
     // renderer throws, the current view, URL and history stack must remain one
@@ -246,7 +262,13 @@ export class ProductRouter {
     const generationBefore = this.renderGeneration;
     this.depth = nextDepth;
     this.maxDepth = nextMaxDepth;
-    const rendered = this._render(path, { replace, forcePush, restoredState: null });
+    let rendered = false;
+    try {
+      rendered = this._render(path, { replace, forcePush, restoredState: null });
+    } finally {
+      this._navDepth -= 1;
+      if (this._navDepth === 0) this._uncommittedBaseDepth = null;
+    }
     if (!rendered) {
       if (this.renderGeneration === generationBefore || this.renderGeneration === generationBefore + 1) {
         this.depth = previousDepth;
@@ -333,9 +355,12 @@ export class ProductRouter {
       this._setStackEntry(this.depth, fullPath, null);
     }
     if (previousView && previousView !== nextView) this.disposeView(previousView);
+    this._pendingRestore = false;
     if (state && nextView && typeof nextView.restoreState === 'function') {
+      this._pendingRestore = true;
       requestAnimationFrame(() => {
         if (routeGeneration !== this.renderGeneration || this.view !== nextView) return;
+        this._pendingRestore = false;
         try { nextView.restoreState(state); } catch (error) { this._handleError(error, { phase: 'restore', current: nextCurrent }); }
       });
     }

@@ -231,7 +231,8 @@ function demangleItaniumBasicJs(sym) {
       if (!id) return null;
       parts.push(id);
     }
-    if (pos < s.length && s[pos] === 'E') pos++;
+    if (parts.length === 0 || pos >= s.length || s[pos] !== 'E') return null;
+    pos++;
   } else {
     const id = readLenIdent();
     if (!id) return null;
@@ -416,11 +417,20 @@ function parseSwiftTypeAt(s, pos, ctx, state, depth = 0) {
 
 function expandSwiftShortRepeats(sig) {
   // Expand compact Swift stdlib repeats like S2i -> SiSi, S3S -> SSSSSS (bounded)
+  // while skipping length-prefixed identifiers/labels (e.g. 3S2i) verbatim.
   let out = '';
   let i = 0;
   let steps = 0;
   while (i < sig.length) {
     if (++steps > MAX_SWIFT_STEPS || out.length > MAX_INPUT_BYTES) return null;
+    if (isAsciiDigit(sig.charCodeAt(i))) {
+      const idRes = readSwiftLenIdent(sig, i);
+      if (idRes) {
+        out += sig.slice(i, idRes.nextPos);
+        i = idRes.nextPos;
+        continue;
+      }
+    }
     if (
       sig[i] === 'S' &&
       i + 2 < sig.length &&

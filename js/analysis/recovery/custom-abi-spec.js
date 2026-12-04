@@ -30,8 +30,12 @@ export const CUSTOM_ABI_PIN_MASK = 0x0007ffff;
 
 function toBigIntVa(v) {
   if (typeof v === 'bigint') return v;
-  if (typeof v === 'number') return BigInt(Math.trunc(v));
-  if (typeof v === 'string') return BigInt(v.trim());
+  if (typeof v === 'number') return Number.isFinite(v) ? BigInt(Math.trunc(v)) : 0n;
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (!s) return 0n;
+    try { return BigInt(s); } catch { return 0n; }
+  }
   return 0n;
 }
 
@@ -319,8 +323,11 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
     return { ok: false, reason: 'arg_count_out_of_range' };
   }
   const spPurgeBytes = Number(spec.spPurgeBytes ?? 0);
-  if (!Number.isInteger(spPurgeBytes) || spPurgeBytes < 0 || spPurgeBytes % 16 !== 0) {
+  if (!Number.isInteger(spPurgeBytes) || spPurgeBytes < 0 || spPurgeBytes > 0xffff || spPurgeBytes % 16 !== 0) {
     return { ok: false, reason: 'sp_purge_not_16b_aligned' };
+  }
+  if (spPurgeBytes > 0 && ((spec.abiFlags ?? 0) & ABI_FLAGS.USERPURGE) === 0) {
+    return { ok: false, reason: 'sp_purge_requires_userpurge' };
   }
 
   const validateLoc = (loc, isArg) => {

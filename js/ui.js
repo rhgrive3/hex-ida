@@ -560,6 +560,7 @@ export function menu(items, x, y) {
   backdrop.addEventListener('click', () => closeMenu());
   armMenuDismiss(entry);
   requestAnimationFrame(() => {
+    if (openMenu !== entry || !m.isConnected) return;
     const first = m.querySelector('button:not([disabled])');
     if (first) first.focus({ preventScroll: true });
   });
@@ -616,7 +617,7 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
   const key = (e) => {
     if (openDialogs[openDialogs.length - 1] !== d) return;
     if (e.key === 'Escape') {
-      if (e.defaultPrevented) return;
+      if (e.defaultPrevented || openMenu) return;
       e.preventDefault();
       e.stopPropagation();
       cancel();

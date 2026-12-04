@@ -1,6 +1,7 @@
 import {
   createPEMetadataBudget,
   mappedFileSpanForRva,
+  peExactMappingOwner,
   parseCoffSymbols as parseCoffSymbolsCore,
   parseDelayImports as parseDelayImportsCore,
   parseImports as parseImportsCore,
@@ -169,6 +170,7 @@ function coffSectionNumberGuard(reader, image, budget, pointer, count) {
 
   const sectionIndexes = new Set(
     (Array.isArray(image.sections) ? image.sections : [])
+      .filter(peExactMappingOwner)
       .map((section) => section?.index)
       .filter((index) => Number.isInteger(index) && index > 0),
   );

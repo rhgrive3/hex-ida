@@ -172,6 +172,8 @@ export class HexDbConverger {
         this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
       } else if (this._pressurePaused) {
         this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
+      } else if (this._manualPaused) {
+        this._setState(CONVERGER_STATE.PAUSED_MANUAL);
       } else {
         this._setState(KIND_TO_PHASE[kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
       }
@@ -211,7 +213,9 @@ export class HexDbConverger {
     if (this._foregroundDepth === 0) {
       if (this._pressurePaused) {
         this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
-      } else if (this._queue.length > 0 && !this._manualPaused) {
+      } else if (this._manualPaused) {
+        this._setState(CONVERGER_STATE.PAUSED_MANUAL);
+      } else if (this._queue.length > 0) {
         this._setState(KIND_TO_PHASE[this._queue[0].kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
         if (this._running) this._scheduleNextSlice();
       } else if (this._queue.length === 0 && this._completedCount > 0) {
@@ -238,22 +242,49 @@ export class HexDbConverger {
       this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
       return;
     }
-    if (this._queue.length > 0 && !this._manualPaused) {
+    if (this._manualPaused) {
+      this._setState(CONVERGER_STATE.PAUSED_MANUAL);
+      return;
+    }
+    if (this._queue.length > 0) {
       this._setState(KIND_TO_PHASE[this._queue[0].kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
       if (this._running) this._scheduleNextSlice();
+    } else if (this._completedCount > 0) {
+      this._setState(CONVERGER_STATE.CONVERGED);
+    } else {
+      this._setState(CONVERGER_STATE.IDLE);
     }
   }
 
   pause() {
+    if (this._disposed) return;
     this._manualPaused = true;
     this._clearTimer();
+    if (this._state !== CONVERGER_STATE.IDLE && this._state !== CONVERGER_STATE.CONVERGED) {
+      this._setState(CONVERGER_STATE.PAUSED_MANUAL);
+    }
   }
 
   resume() {
     if (this._disposed) return;
     this._manualPaused = false;
-    if (this._running && this._queue.length > 0) {
-      this._scheduleNextSlice();
+    if (this._foregroundDepth > 0) {
+      this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
+      return;
+    }
+    if (this._pressurePaused) {
+      this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
+      return;
+    }
+    if (this._queue.length > 0) {
+      this._setState(KIND_TO_PHASE[this._queue[0].kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
+      if (this._running) {
+        this._scheduleNextSlice();
+      }
+    } else if (this._completedCount > 0) {
+      this._setState(CONVERGER_STATE.CONVERGED);
+    } else {
+      this._setState(CONVERGER_STATE.IDLE);
     }
   }
 
@@ -278,6 +309,7 @@ export class HexDbConverger {
       return { processed: 0, remaining: this._queue.length, yielded: true, reason: 'pressure', state: this._state };
     }
     if (this._manualPaused) {
+      this._setState(CONVERGER_STATE.PAUSED_MANUAL);
       return { processed: 0, remaining: this._queue.length, yielded: true, reason: 'paused', state: this._state };
     }
     if (this._queue.length === 0) {
@@ -440,6 +472,24 @@ export class HexDbConverger {
   stop() {
     this._running = false;
     this._clearTimer();
+  }
+
+  reset() {
+    this.stop();
+    this._queue.length = 0;
+    this._manualPaused = false;
+    this._batchesSinceCheckpoint = 0;
+    this._completedCount = 0;
+    this._failedCount = 0;
+    if (!this._disposed) {
+      if (this._foregroundDepth > 0) {
+        this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
+      } else if (this._pressurePaused) {
+        this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
+      } else {
+        this._setState(CONVERGER_STATE.IDLE);
+      }
+    }
   }
 
   getProgress() {

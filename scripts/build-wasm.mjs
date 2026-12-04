@@ -795,7 +795,6 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
   }
 
   const gen = initGeneration;
-  let streamFailed = false;
   initPromise = (async () => {
     try {
       const resp = await fetch(url);
@@ -811,8 +810,32 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
       lastInitError = null;
       return cachedExports;
     } catch {
-      streamFailed = true;
-      return null;
+      if (gen !== initGeneration) return null;
+      if (cachedExports !== null) return cachedExports;
+      try {
+        let mod = cachedModule;
+        if (!mod) {
+          const bytes = getEmbeddedBytes();
+          if (!bytes) return null;
+          mod = await WebAssembly.compile(bytes);
+          if (gen !== initGeneration) return null;
+          cachedModule = mod;
+        }
+        const inst = await WebAssembly.instantiate(mod, {});
+        if (gen !== initGeneration) return null;
+        if (cachedExports !== null) return cachedExports;
+        cachedExports = finalizeExports(inst);
+        cachedBytes = null;
+        cachedInitFailed = false;
+        lastInitError = null;
+        return cachedExports;
+      } catch (err) {
+        if (gen === initGeneration) {
+          cachedInitFailed = true;
+          lastInitError = formatInitError(err);
+        }
+        return null;
+      }
     } finally {
       if (gen === initGeneration) {
         initPromise = null;
@@ -820,13 +843,7 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
     }
   })();
 
-  const streamed = await initPromise;
-  if (streamed) return streamed;
-  if (gen !== initGeneration) return null;
-  if (streamFailed) {
-    return initHexEngineWasmAsync(opts);
-  }
-  return cachedExports;
+  return initPromise;
 }
 
 export function invalidateHexEngineInstanceOnTrap() {

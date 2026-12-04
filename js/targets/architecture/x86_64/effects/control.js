@@ -33,6 +33,10 @@ function validateControlPrefixState(instruction, family) {
     if (legacy.filter((prefix) => group.has(prefix)).length > 1) return 'x86-control-conflicting-legacy-prefixes';
   }
   if (legacy.includes(0xf0)) return 'x86-control-lock-prefix-invalid';
+  const rexW = rex != null && (Number(rex) & 0x08) !== 0;
+  if ((family === 'call' || family === 'ret' || family === 'retq') && legacy.includes(0x66) && !rexW) {
+    return 'x86-control-16bit-operand-size-unmodelled';
+  }
   const expectedAddressSize = legacy.includes(0x67) ? 32 : 64;
   const observedAddressSize = Number(instruction?.detail?.addressSizeBits);
   if (Number.isFinite(observedAddressSize) && observedAddressSize !== 0 && observedAddressSize !== expectedAddressSize) return 'x86-control-address-size-prefix-mismatch';

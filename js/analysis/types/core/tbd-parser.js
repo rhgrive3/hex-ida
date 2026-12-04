@@ -16,8 +16,51 @@ function unquote(s) {
   return t;
 }
 
+function stripYamlComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\') { i++; continue; }
+      if (quote === "'" && ch === "'" && line[i + 1] === "'") { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#') {
+      return line.slice(0, i).trimEnd();
+    }
+  }
+  return line.trimEnd();
+}
+
+function findUnquotedClosingBracket(str) {
+  let quote = null;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\') { i++; continue; }
+      if (quote === "'" && ch === "'" && str[i + 1] === "'") { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ']') return i;
+  }
+  return -1;
+}
+
 function parseInlineArray(str) {
-  const inner = str.trim().replace(/^\[/, '').replace(/\]$/, '').trim();
+  const trimmed = str.trim();
+  const startIdx = trimmed.startsWith('[') ? 1 : 0;
+  const closeIdx = findUnquotedClosingBracket(trimmed.slice(startIdx));
+  const inner = (closeIdx >= 0 ? trimmed.slice(startIdx, startIdx + closeIdx) : trimmed.slice(startIdx)).trim();
   if (!inner) return [];
   const items = [];
   let cur = '';
@@ -25,6 +68,15 @@ function parseInlineArray(str) {
   for (let i = 0; i < inner.length; i++) {
     const ch = inner[i];
     if (quote) {
+      if (quote === '"' && ch === '\\' && i + 1 < inner.length) {
+        cur += inner[++i];
+        continue;
+      }
+      if (quote === "'" && ch === "'" && inner[i + 1] === "'") {
+        cur += "'";
+        i++;
+        continue;
+      }
       if (ch === quote) quote = null;
       else cur += ch;
       continue;
@@ -46,35 +98,72 @@ function parseInlineArray(str) {
   return items;
 }
 
+function asStrArray(val) {
+  return Array.isArray(val) ? val.filter((x) => typeof x === 'string' && x.length > 0) : [];
+}
+
 function parseTbdV5Json(text) {
-  const doc = JSON.parse(text);
-  const main = doc.main_library || doc;
-  const targets = (main.target_info || []).map((t) => t.target).filter(Boolean);
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch (err) {
+    return finalizeTbdResult({
+      tbdVersion: 5,
+      installName: '',
+      exportSlices: [],
+      error: `Invalid TBD v5 JSON: ${err.message}`,
+    });
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    return finalizeTbdResult({
+      tbdVersion: 5,
+      installName: '',
+      exportSlices: [],
+      error: 'Invalid TBD v5 JSON: root must be an object',
+    });
+  }
+  const main = (doc.main_library && typeof doc.main_library === 'object' && !Array.isArray(doc.main_library))
+    ? doc.main_library
+    : doc;
+  const targetInfo = Array.isArray(main.target_info) ? main.target_info : [];
+  const targets = targetInfo
+    .map((t) => (t && typeof t === 'object' && typeof t.target === 'string' ? t.target : ''))
+    .filter(Boolean);
   const archs = Array.from(new Set(targets.map((t) => t.split('-')[0]).filter(Boolean)));
-  const installName = main.install_names?.[0]?.name || main.install_name || '';
-  const currentVersion = main.current_versions?.[0]?.version || main.current_version || '1.0.0';
-  const compatibilityVersion = main.compatibility_versions?.[0]?.version || main.compatibility_version || '1.0.0';
+  const installName = (Array.isArray(main.install_names) && typeof main.install_names[0]?.name === 'string')
+    ? main.install_names[0].name
+    : (typeof main.install_name === 'string' ? main.install_name : '');
+  const currentVersion = (Array.isArray(main.current_versions) && typeof main.current_versions[0]?.version === 'string')
+    ? main.current_versions[0].version
+    : (typeof main.current_version === 'string' ? main.current_version : '1.0.0');
+  const compatibilityVersion = (Array.isArray(main.compatibility_versions) && typeof main.compatibility_versions[0]?.version === 'string')
+    ? main.compatibility_versions[0].version
+    : (typeof main.compatibility_version === 'string' ? main.compatibility_version : '1.0.0');
 
   const exportSlices = [];
-  const rawExports = main.exported_symbols || [];
+  const rawExports = Array.isArray(main.exported_symbols) ? main.exported_symbols : [];
   for (const exp of rawExports) {
-    const data = exp.data || exp;
-    const textSec = exp.text || {};
+    if (!exp || typeof exp !== 'object') continue;
+    const data = (exp.data && typeof exp.data === 'object') ? exp.data : exp;
+    const textSec = (exp.text && typeof exp.text === 'object') ? exp.text : {};
+    const expTargets = asStrArray(exp.targets).length > 0 ? asStrArray(exp.targets) : targets;
     exportSlices.push({
-      targets: exp.targets || targets,
-      archs: (exp.targets || targets).map((t) => t.split('-')[0]),
-      symbols: [...(textSec.global || []), ...(data.global || [])],
-      objcClasses: data.objc_class || [],
-      objcIvars: data.objc_ivar || [],
-      objcEhTypes: data.objc_eh_type || [],
-      weakDefSymbols: [...(textSec.weak || []), ...(data.weak || [])],
-      threadLocalSymbols: textSec.thread_local || [],
+      targets: expTargets,
+      archs: expTargets.map((t) => t.split('-')[0]).filter(Boolean),
+      symbols: [...asStrArray(textSec.global), ...asStrArray(data.global)],
+      objcClasses: asStrArray(data.objc_class),
+      objcIvars: asStrArray(data.objc_ivar),
+      objcEhTypes: asStrArray(data.objc_eh_type),
+      weakDefSymbols: [...asStrArray(textSec.weak), ...asStrArray(data.weak)],
+      threadLocalSymbols: asStrArray(textSec.thread_local),
     });
   }
 
   const reExports = [];
-  for (const re of (main.reexported_libraries || [])) {
-    for (const lib of (re.names || [])) reExports.push(lib);
+  const rawReExports = Array.isArray(main.reexported_libraries) ? main.reexported_libraries : [];
+  for (const re of rawReExports) {
+    if (!re || typeof re !== 'object') continue;
+    for (const lib of asStrArray(re.names)) reExports.push(lib);
   }
 
   return finalizeTbdResult({
@@ -83,7 +172,9 @@ function parseTbdV5Json(text) {
     currentVersion,
     compatibilityVersion,
     parentUmbrella: '',
-    swiftAbiVersion: main.swift_abi?.[0]?.abi ?? null,
+    swiftAbiVersion: (Array.isArray(main.swift_abi) && main.swift_abi[0] && typeof main.swift_abi[0] === 'object')
+      ? (main.swift_abi[0].abi ?? null)
+      : null,
     flags: [],
     targets,
     archs,
@@ -138,6 +229,9 @@ function parseSingleYamlTbd(docText) {
   let currentSlice = null;
   let activeArrayKey = null;
   let activeArrayBuf = '';
+  let activeBlockKey = null;
+  let activeBlockIndent = -1;
+  let exportSliceIndent = -1;
 
   function flushArrayBuf() {
     if (!activeArrayKey) return;
@@ -186,14 +280,14 @@ function parseSingleYamlTbd(docText) {
 
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i];
-    const stripped = rawLine.replace(/#.*$/, '').trimEnd();
+    const stripped = stripYamlComment(rawLine);
     const trim = stripped.trim();
     if (!trim || trim === '...') continue;
 
     // Continuation of a multi-line `[ ... ]` YAML array
     if (activeArrayKey) {
       activeArrayBuf += ' ' + trim;
-      if (trim.includes(']')) {
+      if (findUnquotedClosingBracket(activeArrayBuf) >= 0) {
         flushArrayBuf();
       }
       continue;
@@ -203,16 +297,20 @@ function parseSingleYamlTbd(docText) {
 
     // Top-level key
     if (indent === 0) {
+      activeBlockKey = null;
+      activeBlockIndent = -1;
       const m = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(trim);
       if (!m) continue;
       const [, key, val] = m;
       if (key === 'exports' || key === 'reexported-libraries' || key === 'undefineds') {
         section = key === 'reexported-libraries' ? 'reexports' : key;
         currentSlice = null;
+        exportSliceIndent = -1;
         continue;
       }
       section = null;
       currentSlice = null;
+      exportSliceIndent = -1;
       if (key === 'tbd-version') tbdVersion = parseInt(unquote(val), 10) || 4;
       else if (key === 'install-name') installName = unquote(val);
       else if (key === 'current-version') currentVersion = unquote(val);
@@ -220,22 +318,43 @@ function parseSingleYamlTbd(docText) {
       else if (key === 'parent-umbrella') parentUmbrella = unquote(val);
       else if (key === 'swift-abi-version' || key === 'swift-version') swiftAbiVersion = parseInt(unquote(val), 10) || null;
       else if (val.startsWith('[')) {
-        if (val.includes(']')) {
+        if (findUnquotedClosingBracket(val) >= 0) {
           assignKeyValue(key, parseInlineArray(val));
         } else {
           activeArrayKey = key;
           activeArrayBuf = val;
         }
+      } else if (!val) {
+        activeBlockKey = key;
+        activeBlockIndent = indent;
       }
+      continue;
+    }
+
+    // YAML block sequence item under a top-level key (e.g. `targets:\n  - arm64-ios`)
+    if (!section && activeBlockKey && trim.startsWith('- ') && indent >= activeBlockIndent) {
+      const val = unquote(trim.slice(2).trim());
+      if (val) assignKeyValue(activeBlockKey, [val]);
       continue;
     }
 
     // Inside exports / reexports list
     if (section === 'exports' || section === 'reexports') {
-      const isNewItem = trim.startsWith('- ');
-      const itemBody = isNewItem ? trim.slice(2).trim() : trim;
+      const isDash = trim.startsWith('- ');
+      const itemBody = isDash ? trim.slice(2).trim() : trim;
+      const isKv = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(itemBody);
 
-      if (isNewItem && section === 'exports') {
+      // Block sequence item for an active list key inside an export/reexport slice
+      if (isDash && activeBlockKey && !isKv && (exportSliceIndent < 0 || indent > exportSliceIndent)) {
+        const val = unquote(itemBody);
+        if (val) assignKeyValue(activeBlockKey, [val]);
+        continue;
+      }
+
+      if (isDash && section === 'exports' && (exportSliceIndent < 0 || indent <= exportSliceIndent || isKv)) {
+        if (exportSliceIndent < 0) exportSliceIndent = indent;
+        activeBlockKey = null;
+        activeBlockIndent = -1;
         currentSlice = {
           targets: [],
           archs: [],
@@ -247,13 +366,17 @@ function parseSingleYamlTbd(docText) {
           threadLocalSymbols: [],
         };
         exportSlices.push(currentSlice);
+      } else if (isDash && section === 'reexports' && isKv) {
+        activeBlockKey = null;
+        activeBlockIndent = -1;
       }
 
-      const m = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(itemBody);
-      if (m) {
-        const [, key, val] = m;
+      if (isKv) {
+        const [, key, val] = isKv;
+        activeBlockKey = null;
+        activeBlockIndent = -1;
         if (val.startsWith('[')) {
-          if (val.includes(']')) {
+          if (findUnquotedClosingBracket(val) >= 0) {
             assignKeyValue(key, parseInlineArray(val));
           } else {
             activeArrayKey = key;
@@ -261,6 +384,9 @@ function parseSingleYamlTbd(docText) {
           }
         } else if (val) {
           assignKeyValue(key, [unquote(val)]);
+        } else {
+          activeBlockKey = key;
+          activeBlockIndent = indent;
         }
       }
     }
@@ -318,6 +444,7 @@ function finalizeTbdResult(raw) {
     objcIvars: Array.from(objcIvarSet),
     objcEhTypes: Array.from(objcEhTypeSet),
     weakDefSymbols: Array.from(weakDefSet),
+    ...(raw.error ? { error: raw.error } : {}),
   };
 }
 
@@ -342,8 +469,10 @@ export function tbdToSdkIrUnit(parsedTbd, { baseTid = 0x1000 } = {}) {
 
   const voidHex = makeHexTypeId({ baseTilId: TIL_PRIM.VOID });
   for (const sym of parsedTbd.symbols) {
-    // Strip leading underscore for C ABI lookup consistency
-    const clean = sym.startsWith('_') && !sym.startsWith('__Z') && !sym.startsWith('_$s')
+    // Strip leading underscore for C ABI lookup consistency (preserve Itanium C++ & Swift mangled prefixes)
+    const isMangled = sym.startsWith('_Z') || sym.startsWith('__Z') || sym.startsWith('___Z') ||
+      sym.startsWith('_$s') || sym.startsWith('_$S') || sym.startsWith('_T0');
+    const clean = sym.startsWith('_') && !isMangled
       ? sym.slice(1)
       : sym;
     functions.push({

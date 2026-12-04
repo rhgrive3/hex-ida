@@ -39,11 +39,15 @@ function normalizePlatform(raw) {
   }
   const s = String(raw || '').toLowerCase().trim();
   if (!s) return 'unknown';
+  if (s.includes('tvos') || s.includes('appletv')) return s.includes('sim') ? 'tvos-simulator' : 'tvos';
+  if (s.includes('watchos') || s.includes('watchsim')) return s.includes('sim') ? 'watchos-simulator' : 'watchos';
+  if (s.includes('visionos') || s.includes('xros')) return s.includes('sim') ? 'visionos-simulator' : 'visionos';
+  if (s.includes('catalyst')) return 'mac-catalyst';
   if (s.includes('iphone') || s.includes('ios')) return s.includes('sim') ? 'ios-simulator' : 'ios';
   if (s.includes('macos') || s.includes('macosx') || s.includes('darwin')) return 'macos';
   if (s.includes('android') || s.includes('bionic')) return 'android';
   if (s.includes('linux')) return 'linux';
-  if (s.includes('win')) return 'windows';
+  if (s.includes('win') || s === 'pe') return 'windows';
   return s;
 }
 
@@ -78,14 +82,20 @@ function detectHintsFromCorpus(dylibs, symbols, strings, notes) {
   if (joinedLibs.includes('localauthentication') || joinedSyms.includes('LAContext')) hints.add('localauthentication');
 
   // C/C++ Runtimes
-  if (joinedLibs.includes('libc.so') || joinedLibs.includes('glibc') || joinedNotes.includes('gnu')) {
-    if (!joinedLibs.includes('musl') && !joinedNotes.includes('android')) hints.add('glibc');
-  }
-  if (joinedLibs.includes('ld-musl') || joinedLibs.includes('musl')) hints.add('musl');
-  if (joinedLibs.includes('liblog.so') || joinedLibs.includes('libandroid.so') || joinedNotes.includes('android')) {
+  const isAndroidEvidence =
+    joinedLibs.includes('liblog.so') ||
+    joinedLibs.includes('libandroid.so') ||
+    joinedNotes.includes('android') ||
+    joinedNotes.includes('/system/bin/linker') ||
+    joinedNotes.includes('/apex/com.android.runtime');
+  if (isAndroidEvidence) {
     hints.add('android-ndk');
     hints.add('bionic');
   }
+  if (joinedLibs.includes('libc.so.6') || joinedLibs.includes('glibc') || joinedNotes.includes('gnu')) {
+    if (!joinedLibs.includes('musl') && !isAndroidEvidence) hints.add('glibc');
+  }
+  if (joinedLibs.includes('ld-musl') || joinedLibs.includes('musl')) hints.add('musl');
   if (joinedLibs.includes('libc++.1.dylib') || joinedLibs.includes('libc++_shared.so') || joinedSyms.includes('_ZNSt3__1')) {
     hints.add('libcxx');
   }
@@ -106,8 +116,7 @@ function detectHintsFromCorpus(dylibs, symbols, strings, notes) {
     joinedSyms.includes('FName::') ||
     joinedSyms.includes('UObject::') ||
     joinedStrs.includes('UnrealEngine') ||
-    joinedStrs.includes('UE4') ||
-    joinedStrs.includes('UE5')
+    /\bUE[45]\b/.test(joinedStrs)
   ) {
     hints.add('unreal');
   }
@@ -185,6 +194,7 @@ export function fingerprintBinarySdk(input = {}) {
   }
   if (input.dylibVersions && typeof input.dylibVersions === 'object') {
     for (const [k, v] of Object.entries(input.dylibVersions)) {
+      if (!v || typeof v !== 'object') continue;
       dylibVersions[k] = {
         currentVersion: decodePackedMachoVersion(v.currentVersion),
         compatibilityVersion: decodePackedMachoVersion(v.compatibilityVersion),
@@ -209,6 +219,14 @@ export function fingerprintBinarySdk(input = {}) {
       if (!sdkVersion && lc.sdk) sdkVersion = decodePackedMachoVersion(lc.sdk);
     } else if (cmd === 'LC_VERSION_MIN_MACOSX') {
       if (platform === 'unknown') platform = 'macos';
+      if (!minOsVersion && lc.version) minOsVersion = decodePackedMachoVersion(lc.version);
+      if (!sdkVersion && lc.sdk) sdkVersion = decodePackedMachoVersion(lc.sdk);
+    } else if (cmd === 'LC_VERSION_MIN_TVOS') {
+      if (platform === 'unknown') platform = 'tvos';
+      if (!minOsVersion && lc.version) minOsVersion = decodePackedMachoVersion(lc.version);
+      if (!sdkVersion && lc.sdk) sdkVersion = decodePackedMachoVersion(lc.sdk);
+    } else if (cmd === 'LC_VERSION_MIN_WATCHOS') {
+      if (platform === 'unknown') platform = 'watchos';
       if (!minOsVersion && lc.version) minOsVersion = decodePackedMachoVersion(lc.version);
       if (!sdkVersion && lc.sdk) sdkVersion = decodePackedMachoVersion(lc.sdk);
     } else if (cmd === 'LC_LOAD_DYLIB' || cmd === 'LC_LOAD_WEAK_DYLIB' || cmd === 'LC_REEXPORT_DYLIB') {
@@ -244,7 +262,7 @@ export function fingerprintBinarySdk(input = {}) {
     if (interp.includes('musl')) {
       libc = 'musl';
       if (platform === 'unknown') platform = 'linux';
-    } else if (interp.includes('/system/bin/linker')) {
+    } else if (interp.includes('/system/bin/linker') || interp.includes('/apex/com.android.runtime/bin/linker')) {
       libc = 'bionic';
       platform = 'android';
     } else if (interp.includes('ld-linux')) {
@@ -288,7 +306,10 @@ export function fingerprintBinarySdk(input = {}) {
 
   // --- PE extraction ---
   if (Array.isArray(input.dlls)) {
-    for (const dll of input.dlls) dylibs.push(String(dll));
+    for (const dll of input.dlls) {
+      const dllName = typeof dll === 'string' ? dll.trim() : (dll && typeof dll === 'object' ? String(dll.name || dll.path || '').trim() : '');
+      if (dllName) dylibs.push(dllName);
+    }
     if (platform === 'unknown') platform = 'windows';
   }
 
@@ -297,7 +318,11 @@ export function fingerprintBinarySdk(input = {}) {
   const dylibBasenames = Array.from(new Set(uniqueDylibs.map(extractDylibBasename))).sort();
 
   if (platform === 'unknown') {
-    if (uniqueDylibs.some((d) => d.includes('UIKit') || d.includes('/System/Library/Frameworks/UIKit'))) {
+    if (uniqueDylibs.some((d) => d.includes('TVServices') || d.includes('TVUIKit'))) {
+      platform = 'tvos';
+    } else if (uniqueDylibs.some((d) => d.includes('WatchKit'))) {
+      platform = 'watchos';
+    } else if (uniqueDylibs.some((d) => d.includes('UIKit') || d.includes('/System/Library/Frameworks/UIKit'))) {
       platform = 'ios';
     } else if (uniqueDylibs.some((d) => d.includes('AppKit') || d.includes('/usr/lib/libSystem'))) {
       platform = 'macos';
@@ -305,14 +330,31 @@ export function fingerprintBinarySdk(input = {}) {
       platform = 'android';
     } else if (format === 'elf') {
       platform = 'linux';
+    } else if (format === 'pe') {
+      platform = 'windows';
     }
   }
 
   if (!libc) {
-    if (platform === 'ios' || platform === 'macos' || platform === 'ios-simulator') libc = 'libSystem';
-    else if (platform === 'android') libc = 'bionic';
-    else if (uniqueDylibs.some((d) => d.includes('musl'))) libc = 'musl';
-    else if (uniqueDylibs.some((d) => d.includes('libc.so.6'))) libc = 'glibc';
+    if (
+      platform === 'ios' || platform === 'macos' || platform === 'ios-simulator' ||
+      platform === 'tvos' || platform === 'tvos-simulator' ||
+      platform === 'watchos' || platform === 'watchos-simulator' ||
+      platform === 'visionos' || platform === 'visionos-simulator' ||
+      platform === 'mac-catalyst'
+    ) {
+      libc = 'libSystem';
+    } else if (platform === 'android') {
+      libc = 'bionic';
+    } else if (uniqueDylibs.some((d) => d.includes('musl'))) {
+      libc = 'musl';
+    } else if (uniqueDylibs.some((d) => d.includes('libc.so.6'))) {
+      libc = 'glibc';
+    } else if (platform === 'windows' || format === 'pe') {
+      const lowerDylibs = uniqueDylibs.map((d) => d.toLowerCase());
+      if (lowerDylibs.some((d) => d.includes('ucrtbase') || d.includes('api-ms-win-crt-'))) libc = 'ucrt';
+      else if (lowerDylibs.some((d) => d.includes('msvcrt') || d.includes('vcruntime'))) libc = 'msvcrt';
+    }
   }
 
   if (!sdkVersion && androidApiLevel) {

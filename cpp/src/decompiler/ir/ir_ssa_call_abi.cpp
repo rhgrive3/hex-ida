@@ -26,6 +26,7 @@ void clear_site(SsaCallSite& s) {
   __builtin_memset(&s, 0, sizeof(s));
   s.call_inst_id = kNoVal;
   s.sret_value_id = kNoVal;
+  s.swift_error_value_id = kNoVal;
   for (uint32_t i = 0u; i < hex::abi::kMaxClassifierArgs; ++i) {
     s.arg_value_ids[i] = kNoVal;
     for (uint32_t p = 0u; p < hex::abi::kMaxClassifierPieces; ++p) s.arg_piece_value_ids[i][p] = kNoVal;
@@ -37,6 +38,7 @@ void clear_site(SsaCallSite& s) {
 
 uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::abi::RegRef reg) {
   if (call_id == kNoVal || call_id >= fn.num_insts || !reg.valid()) return kNoVal;
+  if (fn.insts[call_id].dead) return kNoVal;
   const IrOp op = fn.insts[call_id].op;
   if (op != OP_CALL && op != OP_ICALL) return kNoVal;
   // x0 is the call's own SSA value (ir_ssa.cpp DEC_BL / DEC_BLR set slot x0 := call).
@@ -49,7 +51,7 @@ uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::a
                                  : static_cast<uint8_t>(REG_CLASS_VEC);
   for (uint32_t i = call_id + 1u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
-    if (ins.op != OP_CALL_CLOBBER || ins.src0 != call_id) continue;
+    if (ins.dead || ins.op != OP_CALL_CLOBBER || ins.src0 != call_id) continue;
     if (ins.reg_class != want_class || ins.subop != CLOBBER_FULL) continue;
     if (ins.imm == static_cast<uint64_t>(reg.index)) return i;
   }
@@ -84,7 +86,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
 
     hex::abi::CallPrototype proto{};
     const bool have = lookup && lookup->resolve &&
-                      lookup->resolve(lookup->user, s.target, i, &proto) && proto.has_args;
+                      lookup->resolve(lookup->user, s.target, i, &proto) &&
+                      (proto.has_args || proto.has_return);
     if (!have) {
       // G9: do not invent an argument count or return shape.
       s.has_proto = false;
@@ -100,9 +103,14 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     const SsaCallRegSnapshot* snap = find_snapshot(fn, i);
     if (!snap) partial = true;
 
-    // Arguments.
-    s.arg_count = s.abi.arg_count;
-    for (uint32_t a = 0u; a < s.abi.arg_count; ++a) {
+    // Arguments (only bind when prototype actually specifies arguments).
+    if (!proto.has_args) {
+      s.arg_count = 0u;
+      partial = true;
+    } else {
+      s.arg_count = s.abi.arg_count;
+    }
+    for (uint32_t a = 0u; a < s.arg_count; ++a) {
       const hex::decomp::ir::IrCallArgBinding& b = s.abi.args[a];
       using Kind = hex::decomp::ir::CallArgBindingKind;
       const bool reg_kind = (b.kind == Kind::REG || b.kind == Kind::REG_PAIR || b.kind == Kind::REG_MULTI ||
@@ -141,6 +149,13 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         if (v == kNoVal) partial = true;
         ++s.ret_value_count;
       }
+    }
+    // Swift throwing calls (including void / sret returns) define the error register (x21).
+    if (s.abi.ret.swift_throws && s.abi.ret.swift_error_reg < 31u) {
+      const uint32_t ev = find_call_defined_value(
+          fn, i, hex::abi::RegRef{hex::abi::RegBank::GP, s.abi.ret.swift_error_reg});
+      s.swift_error_value_id = ev;
+      if (ev == kNoVal) partial = true;
     }
     s.partial = partial;
   }

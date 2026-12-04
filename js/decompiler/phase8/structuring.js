@@ -210,11 +210,15 @@ export function classifyEdge(edge, context) {
       return { construct: 'loop-guard-exit', reason: `the loop guard at block ${from} leaves the loop at header ${exitedLoop.header}` };
     }
     // The guard's own exit is the loop's normal way out; `break` is what every
-    // other exit means, and it only says where to go if they all agree.
+    // other exit means, and it only says where to go if all exits agree on the
+    // loop's single exit target (including the guard exit when present).
+    const guardExitTargets = new Set(exitedLoop.exitEdges
+      .filter((exit) => exit.from === exitedLoop.guardBlock)
+      .map((exit) => exit.to));
     const breakTargets = new Set(exitedLoop.exitEdges
       .filter((exit) => exit.from !== exitedLoop.guardBlock)
       .map((exit) => exit.to));
-    if (breakTargets.size === 1) {
+    if (breakTargets.size === 1 && (guardExitTargets.size === 0 || (guardExitTargets.size === 1 && guardExitTargets.has(to)))) {
       return { construct: 'loop-break', reason: `block ${from} breaks out of the loop at header ${exitedLoop.header} to its single break target` };
     }
     return {
@@ -429,14 +433,29 @@ export function runStructuringPass(context = {}, budget = {}, area = null) {
   // A block that post-dominates both arms, if there is one. Read off the
   // upstream post-dominator sets; nothing is recomputed here.
   const postDominatorSets = dominatorFacts?.postDominators ?? null;
+  const postDominatorSetCache = new Map();
+  const getPostDomSet = (idx) => {
+    if (postDominatorSetCache.has(idx)) return postDominatorSetCache.get(idx);
+    const raw = postDominatorSets?.[idx];
+    if (raw == null) {
+      postDominatorSetCache.set(idx, null);
+      return null;
+    }
+    const asSet = typeof raw.has === 'function' ? raw : new Set(raw);
+    postDominatorSetCache.set(idx, asSet);
+    return asSet;
+  };
   const sharedPostDominator = (left, right) => {
-    const leftSet = postDominatorSets?.[left];
-    const rightSet = postDominatorSets?.[right];
+    const leftSet = getPostDomSet(left);
+    const rightSet = getPostDomSet(right);
     if (leftSet == null || rightSet == null) return undefined; // Not known.
-    const candidates = [...leftSet].filter((block) => block !== left && block !== right
-      && (typeof rightSet.has === 'function' ? rightSet.has(block) : [...rightSet].includes(block)));
-    if (candidates.length === 0) return null;
-    return candidates.sort((a, b) => a - b)[0];
+    const [smaller, larger] = leftSet.size <= rightSet.size ? [leftSet, rightSet] : [rightSet, leftSet];
+    let best = null;
+    for (const block of smaller) {
+      if (block === left || block === right || !larger.has(block)) continue;
+      if (best === null || block < best) best = block;
+    }
+    return best;
   };
 
   const accountingContext = { byIndex, blockOrder, loopsByHeader, innermostLoopOf, dispatcherLoopOf, loopExitedBy, postDominates, ipdom, sharedPostDominator };

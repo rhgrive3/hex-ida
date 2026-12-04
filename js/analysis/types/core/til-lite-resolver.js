@@ -121,7 +121,7 @@ export function normalizeSymbolForTil(rawName, lookupFlags = LOOKUP_FLAG.DEFAULT
   const candidates = [];
   candidates.push(clean);
 
-  const rawOnly = (lookupFlags & LOOKUP_FLAG.RAW_ONLY) !== 0 && (lookupFlags & (LOOKUP_FLAG.ALLOW_STRIP1 | LOOKUP_FLAG.ALLOW_STRIP_ALL)) === 0;
+  const rawOnly = (lookupFlags & LOOKUP_FLAG.RAW_ONLY) !== 0;
   if (!rawOnly) {
     if ((lookupFlags & LOOKUP_FLAG.ALLOW_STRIP1) !== 0 && clean.startsWith('_')) {
       candidates.push(clean.slice(1));
@@ -246,8 +246,16 @@ export class TilLiteResolver {
   _pinViewTypes(view) {
     if (!view || !view.typesByTid) return;
     for (const [tid, desc] of view.typesByTid.entries()) {
-      if (!this.pinnedTypes.has(tid)) {
-        this.pinnedTypes.set(tid, desc);
+      this.pinnedTypes.set(tid, desc);
+    }
+  }
+
+  releaseTidRange(tidBase, tidCap) {
+    const start = tidBase & 0xFFFF;
+    const end = start + Math.max(0, tidCap || 0);
+    for (const tid of Array.from(this.pinnedTypes.keys())) {
+      if (tid >= start && tid < end) {
+        this.pinnedTypes.delete(tid);
       }
     }
   }
@@ -360,12 +368,12 @@ export class TilLiteResolver {
         }
       }
     }
-    // Bare selector fallback (e.g. "alloc", "init" from __objc_methname without class prefix)
-    const rawBare = sel || (typeof clsOrKey === 'string'
-      ? (clsOrKey.includes(':') && !clsOrKey.endsWith(':')
-        ? clsOrKey.slice(clsOrKey.indexOf(':') + 1)
-        : (clsOrKey.startsWith('*:') ? clsOrKey.slice(2) : clsOrKey))
-      : null);
+    // Bare selector fallback (e.g. "alloc", "objectAtIndex:" from __objc_methname without class prefix)
+    let rawBare = sel;
+    if (!rawBare && typeof clsOrKey === 'string') {
+      const prefixM = /^[+\-*][^:]*:(.+)$/.exec(clsOrKey);
+      rawBare = prefixM ? prefixM[1] : clsOrKey;
+    }
     if (rawBare) {
       for (const src of sources) {
         if (!src.view || typeof src.view.lookupBareSelector !== 'function') continue;

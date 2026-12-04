@@ -32,7 +32,8 @@ export function x86VectorEncodingInfo(instruction){
     const hasMemoryOperand=Array.isArray(operands)&&operands.some((op)=>op?.type==='memory');
     const llValid=ll!==3||(broadcastOrRounding&&!hasMemoryOperand);
     const valid=bytes.length===4&&bytes[0]===0x62&&fixedBitsValid&&map!==0&&llValid&&!(zeroing&&aaa===0);
-    return Object.freeze({kind:valid?'evex':'invalid',prefixKind:'evex',vectorWidthBits:ll===0?128:ll===1?256:(ll===2||(ll===3&&llValid))?512:null,valid,opcodeMap:map,mandatoryPrefixCode:p1&3,encodedVvvv:(p1>>>3)&15,maskRegister:aaa===0?null:`k${aaa}`,zeroing,broadcastOrRounding,evexLengthCode:ll});
+    const vectorWidthBits=!valid?null:(broadcastOrRounding&&!hasMemoryOperand)?512:(ll===0?128:ll===1?256:ll===2?512:null);
+    return Object.freeze({kind:valid?'evex':'invalid',prefixKind:'evex',vectorWidthBits,valid,opcodeMap:map,mandatoryPrefixCode:p1&3,encodedVvvv:(p1>>>3)&15,maskRegister:aaa===0?null:`k${aaa}`,zeroing,broadcastOrRounding,evexLengthCode:ll});
   }
   return Object.freeze({kind:'invalid',prefixKind:kind||null,vectorWidthBits:null,valid:false,maskRegister:null,zeroing:false});
 }
@@ -43,7 +44,7 @@ const SIMD_VECTOR_PP=new Map([
   ...[...PACKED_ARITHMETIC.keys(),...PACKED_COMPARE.keys(),...PACKED_SHIFT.keys(),'pshufd','punpckldq','pandn'].map((name)=>[name,1]),
 ]);
 
-const SIMD_LEGACY_PREFIX_BYTES=new Set([0x26,0x2e,0x36,0x3e,0x64,0x65,0x66,0x67,0xf0,0xf2,0xf3]);
+const SIMD_LEGACY_PREFIX_BYTES=new Set([0x26,0x2e,0x36,0x3e,0x64,0x65,0x67]);
 
 function rawVectorPrefixMatches(instruction,encoding){
   if(encoding.kind!=='vex')return true;
@@ -129,7 +130,7 @@ function packedIntrinsic(ctx,family,encoding,spec,comparison=false){
 }
 
 function liftShift(ctx,family,encoding,spec){
-  const width=vectorWidth(ctx,encoding,true);if(!width)return ctx.partial('x86-vector-width-unmodelled',['registers','memory','other'],{metadata:{operation:family}});if(width===256&&encoding.kind==='vex'&&(encoding.opcodeMap!==1||encoding.mandatoryPrefixCode!==1))return ctx.partial('x86-vector-width-unmodelled',['registers','memory','other'],{metadata:{operation:family,cause:'mandatory-prefix-or-map-mismatch',expectedOpcodeMap:1,expectedMandatoryPrefixCode:1,actualOpcodeMap:encoding.opcodeMap,actualMandatoryPrefixCode:encoding.mandatoryPrefixCode}});const[direction,arithmetic,elementWidth]=spec,destination=ctx.operands[0],source=encoding.kind==='legacy'?destination:ctx.operands[1],count=encoding.kind==='legacy'?ctx.operands[1]:ctx.operands[2];if(!isVector(destination)||!isVector(source)||count?.type!=='immediate')return ctx.partial(`x86-${family}-operand-shape-unmodelled`,['registers','other']);const sourceValue=ctx.readRegister(source);if(!sourceValue)return ctx.partial(`x86-${family}-source-unmodelled`,['registers']);const countValue=ctx.constant(8,count.value);
+  const width=vectorWidth(ctx,encoding,true);if(!width)return ctx.partial('x86-vector-width-unmodelled',['registers','memory','other'],{metadata:{operation:family}});if(width===256&&encoding.kind==='vex'&&(encoding.opcodeMap!==1||encoding.mandatoryPrefixCode!==1))return ctx.partial('x86-vector-width-unmodelled',['registers','memory','other'],{metadata:{operation:family,cause:'mandatory-prefix-or-map-mismatch',expectedOpcodeMap:1,expectedMandatoryPrefixCode:1,actualOpcodeMap:encoding.opcodeMap,actualMandatoryPrefixCode:encoding.mandatoryPrefixCode}});const[direction,arithmetic,elementWidth]=spec,destination=ctx.operands[0],source=encoding.kind==='legacy'?destination:ctx.operands[1],count=encoding.kind==='legacy'?ctx.operands[1]:ctx.operands[2];if(!isVector(destination)||!isVector(source)||destination.widthBits!==width||source.widthBits!==width||count?.type!=='immediate')return ctx.partial(`x86-${family}-operand-shape-unmodelled`,['registers','other']);const sourceValue=ctx.readRegister(source);if(!sourceValue)return ctx.partial(`x86-${family}-source-unmodelled`,['registers']);const countValue=ctx.constant(8,count.value);
   const out=ctx.intrinsic('x86.simd.packed-shift',[sourceValue,countValue],[width],{registersRead:[source.register.physicalId],registersWritten:[destination.register.physicalId],determinism:'input-dependent',symbolicDetail:'summary-only',metadata:{operation:family,vectorWidthBits:width,elementWidthBits:elementWidth,laneCount:width/elementWidth,direction,arithmetic,countSource:'imm8',outOfRange:arithmetic?'sign-fill-after-saturating-count':'zero-lane-when-count-greater-or-equal-elementWidth',encodingKind:encoding.kind,upperLaneBehavior:upperBehavior(encoding,width),exactArchitecturalSummary:true}})[0];if(!writeX86VectorRegister(ctx,destination,out,encoding,width))return ctx.partial(`x86-${family}-destination-unmodelled`,['registers']);return ctx.finish({family:'simd',metadata:{operation:family,vectorWidthBits:width,elementWidthBits:elementWidth,countSource:'imm8'}});
 }
 
@@ -158,7 +159,7 @@ export function liftX86SimdEffects(instruction, context = {}) {
   if (family === 'vzeroupper') {
     const check = validateEncoding(ctx, family);
     if (check.error) return check.error;
-    if (check.encoding.kind !== 'vex' || check.encoding.vectorWidthBits !== 128) return ctx.partial('x86-vzeroupper-encoding-unmodelled', ['registers', 'other']);
+    if (check.encoding.kind !== 'vex' || check.encoding.vectorWidthBits !== 128 || check.encoding.encodedVvvv !== 15) return ctx.partial('x86-vzeroupper-encoding-unmodelled', ['registers', 'other']);
     for (let index = 0; index < 16; index += 1) {
       const physical = x86RegisterOperand(`ymm${index}`), old = ctx.readRegister(physical);
       if (!old) return ctx.partial('x86-vzeroupper-register-state-unmodelled', ['registers']);

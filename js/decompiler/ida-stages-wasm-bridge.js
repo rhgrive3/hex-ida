@@ -253,6 +253,7 @@ export function frameSlotRefMatchesWasm(code, base, off, opts = null) {
   const ex = getWasmExports('ida_frame', 'hex_frame_slot_ref_matches', opts);
   if (!ex) return null;
   if (base !== 'sp' && base !== 'x29') return null;
+  if (!Number.isFinite(off)) return null;
   const s = String(code ?? '');
   try {
     const bytes = textEncoder.encode(s);
@@ -415,6 +416,10 @@ export function namesIsSafePtrHexWasm(code, start, end, opts = null) {
       return null;
     }
     if (bytes.length > 0) new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < 0 || start > bytes.length || end > bytes.length) {
+      recordFallback('ida_names:bounds_range');
+      return null;
+    }
     const ok = ex.hex_names_is_safe_ptr_hex(ptr, bytes.length >>> 0, start >>> 0, end >>> 0) >>> 0;
     recordWasmCall('ida_names');
     return ok !== 0;

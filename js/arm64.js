@@ -95,11 +95,9 @@ const BRANCH_EXACT = new Set([
 const CALL_MNEMONICS = new Set(['bl', 'blr', 'blraa', 'blrab', 'blraaz', 'blrabz']);
 const RETURN_MNEMONICS = new Set(['ret', 'retaa', 'retab', 'retaasppc', 'retabsppc', 'retaasppcr', 'retabsppcr']);
 
+const COND_BRANCH_BASE_RE = /^bc?\.(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|nv)$/;
 function isCondBranchBase(base) {
-  if (base.length !== 4 || base.charCodeAt(0) !== 98 || base.charCodeAt(1) !== 46) return false;
-  const c2 = base.charCodeAt(2);
-  const c3 = base.charCodeAt(3);
-  return c2 >= 97 && c2 <= 122 && c3 >= 97 && c3 <= 122;
+  return COND_BRANCH_BASE_RE.test(base);
 }
 
 /**

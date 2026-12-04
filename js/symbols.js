@@ -201,18 +201,28 @@ export class SymbolIndex {
         }
       }
     }
+    const canonicalDwarfGlobalKey = (k) => {
+      if (typeof k === 'bigint') return k >= 0n ? k.toString(16) : null;
+      if (typeof k === 'number') return Number.isSafeInteger(k) && k >= 0 ? BigInt(k).toString(16) : null;
+      if (typeof k === 'string') {
+        const stripped = k.trim().replace(/^0x/i, '');
+        if (!stripped || !/^[0-9a-f]+$/i.test(stripped)) return null;
+        try { return BigInt('0x' + stripped).toString(16); } catch { return null; }
+      }
+      return null;
+    };
     this.dwarfGlobals = new Map();
     if (r.dwarfGlobals instanceof Map) {
       for (const [k, info] of r.dwarfGlobals.entries()) {
-        const key = typeof k === 'string' ? k.replace(/^0x/i, '').toLowerCase() : null;
-        if (key && info && typeof info === 'object') {
+        const key = canonicalDwarfGlobalKey(k);
+        if (key != null && info && typeof info === 'object') {
           this.dwarfGlobals.set(key, info);
         }
       }
     } else if (r.dwarfGlobals && typeof r.dwarfGlobals === 'object') {
       for (const [k, info] of Object.entries(r.dwarfGlobals)) {
-        const key = typeof k === 'string' ? k.replace(/^0x/i, '').toLowerCase() : null;
-        if (key && info && typeof info === 'object') {
+        const key = canonicalDwarfGlobalKey(k);
+        if (key != null && info && typeof info === 'object') {
           this.dwarfGlobals.set(key, info);
         }
       }
@@ -541,13 +551,23 @@ export class SymbolIndex {
 
     if (base == null || !name) return null;
 
-    /* Do not leak a label from a previous function into an unnamed function.
+    /* Do not leak a label across executable-region boundaries or gaps. */
+    if (this.functionRegions.length > 0 && addr !== base) {
+      const baseRegion = this._functionRegion(base);
+      const addrRegion = this._functionRegion(addr);
+      if (baseRegion !== addrRegion) return null;
+    }
+
+    /* Do not leak a label from a previous function into an unnamed function,
+       or past the declared/topology end of the containing function.
        Local labels/symbols inside the current function remain valid because their
-       address is >= the current function start. */
+       address is >= the current function start and < function end. */
     const fi = this._floorFuncs(addr);
     if (fi >= 0) {
       const functionStart = this.funcs[fi];
       if (base < functionStart) return null;
+      const fnEnd = this._functionEnd(fi);
+      if (fnEnd != null && addr >= fnEnd && base < fnEnd) return null;
     }
 
     const delta = addr - base;
@@ -589,7 +609,15 @@ export class SymbolIndex {
         out.push({ start, end: start + size, id: region.id ?? null });
       } catch { /* malformed/untrusted region metadata: ignore */ }
     }
-    out.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
+    out.sort((a, b) => (
+      a.start < b.start ? -1 : a.start > b.start ? 1
+        : a.end > b.end ? -1 : a.end < b.end ? 1 : 0
+    ));
+    let maxEnd = 0n;
+    for (let i = 0; i < out.length; i++) {
+      if (out[i].end > maxEnd) maxEnd = out[i].end;
+      out[i].maxEnd = maxEnd;
+    }
     this.functionRegions = out;
     if (bump) this.gen = ++SymbolIndex.gen;
     return out.length;
@@ -603,9 +631,11 @@ export class SymbolIndex {
       if (rs[mid].start <= addr) { best = mid; lo = mid + 1; }
       else hi = mid - 1;
     }
-    if (best < 0) return null;
-    const r = rs[best];
-    return addr < r.end ? r : null;
+    if (best < 0 || rs[best].maxEnd <= addr) return null;
+    for (let i = best; i >= 0 && rs[i].maxEnd > addr; i--) {
+      if (addr < rs[i].end) return rs[i];
+    }
+    return null;
   }
 
   _functionEnd(index) {
@@ -807,7 +837,10 @@ export class SymbolIndex {
       let name = hasRenames ? (this.renames.get(a.toString()) || null) : null;
       if (!name) {
         while (symIdx < addrsLen && addrs[symIdx] < a) symIdx++;
-        if (symIdx < addrsLen && addrs[symIdx] === a) name = this.names[symIdx];
+        if (symIdx < addrsLen && addrs[symIdx] === a) {
+          while (symIdx + 1 < addrsLen && addrs[symIdx + 1] === a) symIdx++;
+          name = this.names[symIdx];
+        }
       }
       out.push({
         addr: a,

@@ -723,6 +723,15 @@ export function renderTypeEditPopover(controller, options = {}) {
   const { signal } = ac;
   let debounceTimer = null;
   let pendingDraft = null;
+  let lastTargetKey = null;
+  let lastHistoryKey = null;
+  const cancelDebouncedDraft = () => {
+    if (debounceTimer !== null) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    pendingDraft = null;
+  };
 
   function flushDebouncedDraft() {
     if (debounceTimer !== null) {
@@ -863,6 +872,13 @@ export function renderTypeEditPopover(controller, options = {}) {
   root.appendChild(form);
 
   function sync(snap) {
+    const targetKey = snap.target ? `${snap.target.kind}|${snap.target.va}|${snap.target.name}` : '';
+    const historyKey = `${snap.undoDepth ?? 0}|${snap.redoDepth ?? 0}`;
+    if (!snap.open || (lastTargetKey !== null && targetKey !== lastTargetKey) || (lastHistoryKey !== null && historyKey !== lastHistoryKey)) {
+      cancelDebouncedDraft();
+    }
+    lastTargetKey = targetKey;
+    lastHistoryKey = historyKey;
     root.setAttribute('data-open', snap.open ? 'true' : 'false');
     if (snap.target) {
       targetBadge.textContent = `${snap.target.kind}: ${snap.target.name} @ ${snap.target.va}`;

@@ -167,6 +167,8 @@ export function decodeSessionSnapshot(raw) {
   } else if (ArrayBuffer.isView(raw)) {
     bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
   } else if (typeof raw === 'string') {
+    if (raw.length === 0 || raw.length > MAX_SESSION_BYTES * 2) return null;
+    if (TEXT_ENCODER.encode(raw).byteLength > MAX_SESSION_BYTES * 2) return null;
     try {
       const parsed = JSON.parse(raw);
       return isPlainObject(parsed) && parsed.version === SESSION_SCHEMA_VERSION ? parsed : null;
@@ -198,7 +200,7 @@ function makeEmptyTombstones() {
 }
 
 function makeZeroCounts() {
-  return { renames: 0, types: 0, comments: 0, bookmarks: 0, v2Delta: 0 };
+  return { renames: 0, types: 0, comments: 0, vars: 0, bookmarks: 0, v2Delta: 0 };
 }
 
 function mergeV2DeltaNonDestructive(current, incoming) {
@@ -807,6 +809,7 @@ export class HexDbSessionPersistence {
               if (typeof v !== 'string' || !v) continue;
               if (!canApplyEntry('vars', k) || notes.vars.has(k)) continue;
               notes.vars.set(k, v);
+              counts.vars++;
             }
           }
           if (notes.types instanceof Map && isPlainObject(snapNotes.types)) {
@@ -888,7 +891,7 @@ export class HexDbSessionPersistence {
       this._isRestoring = false;
     }
 
-    const total = counts.renames + counts.types + counts.comments + counts.bookmarks + counts.v2Delta;
+    const total = counts.renames + counts.types + counts.comments + counts.vars + counts.bookmarks + counts.v2Delta;
     if (total > 0) {
       this._emitRestoredEvent(key, counts);
       return { restored: true, counts };

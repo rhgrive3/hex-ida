@@ -110,10 +110,15 @@ function encodeDwarfStackVars(rawVars) {
     const typeLen = typeBytes ? typeBytes.length : 0;
     strLen += typeLen;
 
+    if (!Number.isInteger(offset) || offset < -0x80000000 || offset > 0x7FFFFFFF ||
+        !Number.isInteger(byteSize) || byteSize < 0 || byteSize > 0xFFFFFFFF ||
+        !Number.isInteger(elemSize) || elemSize < 0 || elemSize > 0xFFFFFFFF) {
+      return null;
+    }
     entries.push({
-      offset: offset | 0,
-      byteSize: byteSize >>> 0,
-      elemSize: elemSize >>> 0,
+      offset,
+      byteSize,
+      elemSize,
       nameOff,
       nameLen,
       nameBytes,

@@ -287,7 +287,7 @@ function exclusiveLoad(decoded, context, match) {
   }
   if (!isBaseOnly(addr)) return partial(decoded, context, 'exclusive loads require base-only addressing');
 
-  const acquire = mnemonicOf(decoded).startsWith('ldaxr') && !dest.zero;
+  const acquire = mnemonicOf(decoded).startsWith('ldaxr');
   const ordering = acquire ? 'acquire' : 'relaxed';
   const memAccess = access(ctx, addr.addressExpr, widthBits, ordering);
   const raw = arm64Temporary('exclusive.load.raw', widthBits);
@@ -473,7 +473,7 @@ function compareSwap(decoded, context, match) {
   }
   if (!isBaseOnly(addr)) return partial(decoded, context, 'CAS requires base-only addressing');
 
-  const order = orderingFromSuffix(suffix, { acquire:!expected.zero });
+  const order = orderingFromSuffix(suffix);
   const readAccess = access(ctx, addr.addressExpr, widthBits, order.read);
   const writeAccess = access(ctx, addr.addressExpr, widthBits, order.write);
   let expectedRead;

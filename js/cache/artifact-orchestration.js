@@ -272,7 +272,14 @@ function tryEncodeInternedProvenance(input, i, active, references, encode) {
     rawIndices[k] = idx;
   }
   if (uniqueValues.length === 0) return null;
-  const encodedTable = uniqueValues.map((entry) => encode(entry));
+  // Clone template objects before encoding so interning never mutates/pollutes the shared `references` map.
+  const encodedTable = uniqueValues.map((entry) => {
+    if (entry === null) return encode(null);
+    const clone = Object.getPrototypeOf(entry) === null
+      ? Object.assign(Object.create(null), entry)
+      : { ...entry };
+    return encode(clone);
+  });
   const width = uniqueValues.length <= 256 ? 1 : 2;
   const indexBuf = new ArrayBuffer(n * width);
   if (width === 1) {
@@ -1098,6 +1105,11 @@ async function hydrateChunkedAnalysisManifest(store, parentDescriptor, manifest)
     }
 
     for (const chunk of field.chunks) {
+      const start = canonicalNonNegativeSafeInteger(chunk?.start);
+      const end = canonicalNonNegativeSafeInteger(chunk?.end);
+      if (end < start || end > length) {
+        throw new TypeError('analysis-artifact-chunk-range-invalid');
+      }
       const childDescriptor = createChunkArtifactDescriptor(parentDescriptor, {
         chunkKind:chunk.chunkKind,
         chunkIndex:chunk.chunkIndex,
@@ -1112,15 +1124,15 @@ async function hydrateChunkedAnalysisManifest(store, parentDescriptor, manifest)
       }
       const decodedChunk = decodeWorkerAnalysisPayload(hit.payload, { rejectSparseArrays:true });
       const slice = decodedChunk?.chunk;
-      const expectedLen = chunk.end - chunk.start;
+      const expectedLen = end - start;
       if (!slice || slice.length !== expectedLen) {
         throw new TypeError('analysis-artifact-chunk-length-mismatch');
       }
       if (field.kind === 'typed-array') {
-        target.set(slice, chunk.start);
+        target.set(slice, start);
       } else {
         for (let i = 0; i < expectedLen; i += 1) {
-          target[chunk.start + i] = slice[i];
+          target[start + i] = slice[i];
         }
       }
     }
@@ -1369,7 +1381,7 @@ export class ArtifactAnalysisOrchestrator {
         } catch (chunkErr) {
           if (result.reused && !_chunkRegenerateRetry && chunkErr instanceof TypeError && String(chunkErr.message).includes('analysis-artifact-chunk-missing')) {
             try { await this.store.delete(descriptor.artifactId); } catch {}
-            this.store.evictHot(descriptor.artifactId);
+            if (typeof this.store?.evictHot === 'function') this.store.evictHot(descriptor.artifactId);
             return this.request(/** @type {any} */ ({
               descriptor, produce, signal, budget, priority, completeness, validate, creation, _chunkRegenerateRetry: true,
             }));
