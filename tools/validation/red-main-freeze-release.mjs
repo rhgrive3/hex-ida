@@ -60,34 +60,36 @@ export function releaseFrozenPullRequests(repo, { api = ghApi, log = console.log
     log(`[G-RED-FREEZE release] main is not green yet: ${verdict.reason}`);
     return { released: [], mainGreen: false };
   }
-  // Count every open PR (including other bases) before binding a run by SHA.
   const pulls = api(`repos/${repo}/pulls?state=open&per_page=100`, { paginate: true }).flat();
   const released = [];
   const errors = [];
-  const shaCounts = new Map();
-  for (const pr of pulls) shaCounts.set(pr?.head?.sha, (shaCounts.get(pr?.head?.sha) || 0) + 1);
   // Do not abandon eligible PRs after the first 30 successes.
   for (const pr of pulls) {
     const headSha = pr?.head?.sha;
-    if (pr?.base?.ref !== 'main' || !/^[0-9a-f]{40}$/.test(String(headSha)) || shaCounts.get(headSha) !== 1) continue;
+    if (pr?.base?.ref !== 'main' || !/^[0-9a-f]{40}$/.test(String(headSha))) continue;
     try {
-      const page = api(`repos/${repo}/actions/workflows/pr-fast-gate.yml/runs?head_sha=${headSha}&event=pull_request&per_page=20`);
-      if (!Array.isArray(page?.workflow_runs)) throw new Error('missing workflow run evidence');
-      const runs = page.workflow_runs.filter((run) => run?.head_sha === headSha);
+      const pages = api(`repos/${repo}/actions/workflows/pr-fast-gate.yml/runs?head_sha=${headSha}&event=pull_request&per_page=100`, { paginate: true });
+      const total = pages?.[0]?.total_count;
+      if (!Array.isArray(pages) || !pages.length || !Number.isSafeInteger(total) || total < 0 ||
+          pages.some((page) => page?.total_count !== total || !Array.isArray(page.workflow_runs))) throw new Error('missing workflow run evidence');
+      const allRuns = pages.flatMap((page) => page.workflow_runs);
+      if (allRuns.length !== total || new Set(allRuns.map((run) => run?.id)).size !== total ||
+          allRuns.some((run) => !Number.isSafeInteger(run?.id) || run.head_sha !== headSha || run.event !== 'pull_request')) throw new Error('incomplete workflow run evidence');
+      // An unknown association could hide this PR's newer run. Do not guess.
+      if (allRuns.some((run) => !Array.isArray(run.pull_requests) || run.pull_requests.length !== 1 ||
+          !Number.isSafeInteger(run.pull_requests[0]?.number))) continue;
+      const runs = allRuns.filter((run) => run.pull_requests[0].number === pr.number);
       if (runs.some((run) => run.status !== 'completed')) continue;
-      const ordered = [...runs].sort((a, b) => b.id - a.id);
-      const run = ordered[0];
-      // A SHA is not a PR identity. A missing/ambiguous association cannot
-      // authorize an Actions write, even if there was one matching open PR.
-      if (!run || run.event !== 'pull_request' || !Array.isArray(run.pull_requests) ||
-          run.pull_requests.length !== 1 || run.pull_requests[0]?.number !== pr.number) continue;
+      const run = [...runs].sort((a, b) => b.id - a.id)[0];
+      if (!run) continue;
       const jobs = readAttemptJobs(repo, run, api);
       const job = freezeOnlyFastJob({ headSha, runs: [run], jobsByRunId: new Map([[run.id, jobs]]) });
       if (!job) continue;
       const current = api(`repos/${repo}/pulls/${pr.number}`);
       if (current?.state !== 'open' || current?.head?.sha !== headSha || current?.base?.ref !== 'main') continue;
       const latest = api(`repos/${repo}/actions/runs/${run.id}`);
-      if (latest?.status !== 'completed' || latest?.run_attempt !== run.run_attempt || latest?.head_sha !== headSha) continue;
+      if (latest?.status !== 'completed' || latest?.run_attempt !== run.run_attempt || latest?.head_sha !== headSha ||
+          latest.event !== 'pull_request' || latest.pull_requests?.length !== 1 || latest.pull_requests[0]?.number !== pr.number) continue;
       api(`repos/${repo}/actions/jobs/${job.id}/rerun`, { method: 'POST' });
       released.push({ pr: pr.number, jobId: job.id, headSha });
       log(`[G-RED-FREEZE release] re-ran fast job ${job.id} for PR #${pr.number} @ ${headSha.slice(0, 12)}`);

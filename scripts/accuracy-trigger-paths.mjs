@@ -28,9 +28,9 @@ export function accuracyTriggerPatterns(root = ROOT) {
   const patterns = [];
   for (const line of lines.slice(pathsAt + 1)) {
     if (/^\s*#/.test(line) || line.trim() === '') continue;
-    if (/^\S|^ {1,4}\S/.test(line)) break; // next YAML key
-    const single = line.match(/^      - '((?:[^']|'')*)'\s*(?:#.*)?$/);
-    const double = line.match(/^      - ("(?:[^"\\]|\\.)*")\s*(?:#.*)?$/);
+    if (/^\S|^ {1,4}\S/.test(line) && !/^ {4}-\s/.test(line)) break; // next YAML key
+    const single = line.match(/^ {4}(?:  )?- '((?:[^']|'')*)'\s*(?:#.*)?$/);
+    const double = line.match(/^ {4}(?:  )?- ("(?:[^"\\]|\\.)*")\s*(?:#.*)?$/);
     if (single) patterns.push(single[1].replace(/''/g, "'"));
     else if (double) patterns.push(JSON.parse(double[1]));
     else throw new Error('unsupported cross-binary accuracy push path: ' + line);

@@ -39,9 +39,10 @@ function fakeApi({ mainGreen, prHead = HEAD, headAfter = HEAD, fastJobs = [freez
       return [{ total_count: all.length, jobs: all }];
     }
     if (/pulls\?state=open/.test(route)) return [[{ number: 9, head: { sha: prHead }, base: {ref:'main'} }, ...(duplicate ? [{ number: 10, head: { sha: prHead }, base: {ref:'main'} }] : [])]];
-    if (/pr-fast-gate\.yml\/runs\?head_sha=/.test(route)) return { workflow_runs: [{ id: 5, run_attempt: 1, event: 'pull_request', pull_requests: [{number:9}], head_sha: prHead, status: runStatus }] };
+    if (/pr-fast-gate\.yml\/runs\?head_sha=/.test(route)) return [{ total_count: duplicate ? 2 : 1, workflow_runs: [{ id: 5, run_attempt: 1, event: 'pull_request', pull_requests: [{number:9}], head_sha: prHead, status: runStatus }, ...(duplicate ? [{id: 6, run_attempt: 1, event: 'pull_request', pull_requests: [{number:10}], head_sha: prHead, status: 'completed'}] : [])] }];
     if (/actions\/runs\/5\/attempts\/1\/jobs/.test(route)) return [{ total_count: fastJobs.length, jobs: fastJobs }];
-    if (/actions\/runs\/5$/.test(route)) return {status:runStatus, run_attempt:1, head_sha:prHead};
+    if (/actions\/runs\/5$/.test(route)) return {status:runStatus, run_attempt:1, head_sha:prHead, event:'pull_request', pull_requests:[{number:9}]};
+    if (/actions\/runs\/6\/attempts\/1\/jobs/.test(route)) return [{ total_count: 1, jobs: [fastJob([step(FREEZE_STEP_NAME)], { id: 78, conclusion: 'success' })] }];
     if (/pulls\/9$/.test(route)) return { state: 'open', head: { sha: headAfter }, base: {ref:'main'} };
     throw new Error(`unexpected route ${route}`);
   };
@@ -56,7 +57,7 @@ test('release re-runs freeze-only failures when main is green', () => {
 });
 
 test('release does nothing while main is red, while runs are in flight, or after the head moved', () => {
-  for (const options of [{ mainGreen: false }, { mainGreen: true, duplicate: true }, { mainGreen: true, runStatus: 'in_progress' }, { mainGreen: true, headAfter: 'e'.repeat(40) }, { mainGreen: true, fastJobs: [fastJob([step('Lint', 'failure'), step(FREEZE_STEP_NAME, 'failure')])] }]) {
+  for (const options of [{ mainGreen: false }, { mainGreen: true, runStatus: 'in_progress' }, { mainGreen: true, headAfter: 'e'.repeat(40) }, { mainGreen: true, fastJobs: [fastJob([step('Lint', 'failure'), step(FREEZE_STEP_NAME, 'failure')])] }]) {
     const fake = fakeApi(options);
     releaseFrozenPullRequests('rhgrive3/hex-ida', { api: fake.api, log() {} });
     assert.deepEqual(fake.posts, [], JSON.stringify(options));
@@ -65,4 +66,22 @@ test('release does nothing while main is red, while runs are in flight, or after
 
 test('release fails closed on unreadable main evidence', () => {
   assert.throws(() => releaseFrozenPullRequests('rhgrive3/hex-ida', { api: () => { throw new Error('api down'); }, log() {} }), /api down/);
+});
+
+test('same-SHA PRs use their own latest run rather than another PR verdict', () => {
+  const fake = fakeApi({ mainGreen: true, duplicate: true });
+  const result = releaseFrozenPullRequests('rhgrive3/hex-ida', { api: fake.api, log() {} });
+  assert.deepEqual(fake.posts, ['repos/rhgrive3/hex-ida/actions/jobs/77/rerun']);
+  assert.deepEqual(result.released.map((r) => r.pr), [9]);
+  assert.deepEqual(result.errors, []);
+});
+test('ambiguous or truncated workflow run evidence never reruns a job', () => {
+  for (const page of [
+    { total_count: 2, workflow_runs: [{ id: 5, head_sha: HEAD, event: 'pull_request', pull_requests: [{number:9}], status:'completed'}] },
+    { total_count: 1, workflow_runs: [{ id: 5, head_sha: HEAD, event: 'pull_request', pull_requests: [], status:'completed'}] },
+  ]) {
+    const fake = fakeApi({ mainGreen: true });
+    releaseFrozenPullRequests('rhgrive3/hex-ida', { api: (route, options) => route.includes('pr-fast-gate.yml/runs?head_sha=') ? [page] : fake.api(route, options), log() {} });
+    assert.deepEqual(fake.posts, []);
+  }
 });
