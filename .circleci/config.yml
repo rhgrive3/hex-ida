@@ -779,7 +779,9 @@ workflows:
       - issue-2528-canonical-claims
       - ai-eval-contract
       - phase7-ownership
-      - phase8-ownership
+      # phase8-ownership is retired: the Phase 8 lane was handed off (P8-7) and
+      # docs/ledger/phases.json no longer tracks it. The job definition stays for
+      # manual use; tools/validation/phase8-ownership.mjs is unchanged.
       - universal-platform-verify
       - universal-platform-benchmark:
           requires:

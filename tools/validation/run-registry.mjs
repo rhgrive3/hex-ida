@@ -264,15 +264,12 @@ function runProcess(cmd, args, { cwd, timeoutMs, env = null, onStdout = null }) 
   });
 }
 
-// Runs fn over items with `jobs` workers, starting items in `order` (indices);
-// results stay indexed like `items`.
-async function mapPool(items, jobs, fn, order = null) {
+async function mapPool(items, jobs, fn) {
   const results = new Array(items.length);
-  const sequence = order || items.map((_, i) => i);
   let next = 0;
   const workers = Array.from({ length: Math.max(1, Math.min(jobs, items.length)) }, async () => {
-    while (next < sequence.length) {
-      const i = sequence[next++];
+    while (next < items.length) {
+      const i = next++;
       results[i] = await fn(items[i], i);
     }
   });
@@ -527,14 +524,13 @@ export async function runRegistry({
       flush();
     }
   }
-  // Longest units first (LPT) so the pool's tail is made of short work. Without
-  // a timing table every weight is 0 and the original path order is kept.
-  const order = units.map((_, i) => i);
-  if (timings.ok) order.sort((a, b) => (units[b].weight - units[a].weight) || (units[a].indices[0] - units[b].indices[0]));
+  // Units start in path order, as before. Starting the heaviest units first made
+  // the CPU-heavy corpus tests overlap at the start of a shard and pushed one past
+  // its own wall-clock budget; LPT is only used to balance shards.
   const unitResults = await mapPool(units, jobs, async (unit) => {
     if (unit.chunk) return runChunk(unit.indices.map((i) => parallelEntries[i]));
     return [await runOne(parallelEntries[unit.indices[0]])];
-  }, order);
+  });
   const parallelDetails = new Array(parallelEntries.length);
   units.forEach((unit, u) => unit.indices.forEach((entryIndex, k) => { parallelDetails[entryIndex] = unitResults[u][k]; }));
   const details = [

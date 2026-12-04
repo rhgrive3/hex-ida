@@ -17,7 +17,6 @@ export const REQUIRED_STATUS_CONTEXTS = Object.freeze([
   'ci/circleci: issue-2528-canonical-claims',
   'ci/circleci: ai-eval-contract',
   'ci/circleci: phase7-ownership',
-  'ci/circleci: phase8-ownership',
 ]);
 
 const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
