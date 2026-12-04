@@ -418,8 +418,8 @@ test('app-adapter cachedDecompiler bypass respects canonical-semantic-function, 
 
   // Real semantic model for decompile()
   const minimalModel = buildSemanticModel([
-    { row: 0, address: addr, mn: 'mov', ops: 'x0, #42', word: 0 },
-    { row: 1, address: addr + 4n, mn: 'ret', ops: '', word: 0 },
+    { row: 0, address: addr, mn: 'mov', ops: 'x0, #42', word: 0xd2800540 },
+    { row: 1, address: addr + 4n, mn: 'ret', ops: '', word: 0xd65f03c0 },
   ], { startRow: 0, endRow: 1, name: 'sub_1000' });
 
   let producerKind = 'legacy-arm64-compatibility';
