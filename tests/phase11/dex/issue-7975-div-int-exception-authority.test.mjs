@@ -52,34 +52,34 @@ const ZERO_DIVIDE = { kind: 'integer-divide-by-zero', condition: 'rhs==0' };
 // /2addr encodings (div-int/2addr 0xb3, rem-int/2addr 0xb4) carry it too.
 {
   const decoded = await lift([0x1012, 0x01b0, 0x020f]); // add-int/2addr control
-  const add2 = decoded.bundles.find((b) => b.mnemonic === 'binop-2addr');
+  const add2 = decoded.bundles.find((b) => b.mnemonic === 'add-int/2addr');
   assert.equal(add2.possibleExceptions.length, 0, 'add-int/2addr control stays exception-free');
 }
 {
   const decoded = await lift([0x1012, 0x01b3, 0x020f]); // div-int/2addr v1, v0
-  const div = decoded.bundles.find((b) => b.mnemonic === 'binop-2addr');
+  const div = decoded.bundles.find((b) => b.mnemonic === 'div-int/2addr');
   assert.deepEqual(div.possibleExceptions, [ZERO_DIVIDE]);
 }
 {
   const decoded = await lift([0x1012, 0x01b4, 0x020f]); // rem-int/2addr v1, v0
-  const rem = decoded.bundles.find((b) => b.mnemonic === 'binop-2addr');
+  const rem = decoded.bundles.find((b) => b.mnemonic === 'rem-int/2addr');
   assert.deepEqual(rem.possibleExceptions, [ZERO_DIVIDE]);
 }
 
 // /lit8 encodings (div-int/lit8 0xdb, rem-int/lit8 0xdc) carry it too.
 {
   const decoded = await lift([0x1012, 0x01d8, 0x0201, 0x020f]); // add-int/lit8 v1, v0, #2 control
-  const add = decoded.bundles.find((b) => b.mnemonic === 'binop-lit8');
+  const add = decoded.bundles.find((b) => b.mnemonic === 'add-int/lit8');
   assert.equal(add.possibleExceptions.length, 0, 'add-int/lit8 control stays exception-free');
 }
 {
   const decoded = await lift([0x1012, 0x01db, 0x0201, 0x020f]); // div-int/lit8 v1, v0, #2
-  const div = decoded.bundles.find((b) => b.mnemonic === 'binop-lit8');
+  const div = decoded.bundles.find((b) => b.mnemonic === 'div-int/lit8');
   assert.deepEqual(div.possibleExceptions, [ZERO_DIVIDE]);
 }
 {
   const decoded = await lift([0x1012, 0x01dc, 0x0201, 0x020f]); // rem-int/lit8 v1, v0, #2
-  const rem = decoded.bundles.find((b) => b.mnemonic === 'binop-lit8');
+  const rem = decoded.bundles.find((b) => b.mnemonic === 'rem-int/lit8');
   assert.deepEqual(rem.possibleExceptions, [ZERO_DIVIDE]);
 }
 

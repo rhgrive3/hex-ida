@@ -47,6 +47,7 @@ test('render-only projection binds comparison-view condition history without alt
   assert.ok(index >= 0);
   const { result, failure } = decompileEntry(corpus.functions[index], {
     index,
+    phase8Optimize: false,
     decompilerTimeBudgetMs: 20000,
     toolchain: corpus.toolchain ?? null,
   });

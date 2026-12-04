@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Generic VA-Locality Core Function Expander for Thin Wrapper Symbols.
  *
