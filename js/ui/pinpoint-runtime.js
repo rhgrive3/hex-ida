@@ -664,7 +664,9 @@ export function makePinpointAnalyzer(
     } catch (err) {
       if (budgetController?.signal.aborted) {
         if (err && typeof err === 'object') {
-          if (err.reason === undefined) err.reason = budgetController.signal.reason;
+          if (err.reason === undefined) {
+            try { err.reason = budgetController.signal.reason; } catch { /* preserve frozen error */ }
+          }
           throw err;
         }
         throw abortError(budgetController.signal);

@@ -597,6 +597,12 @@ function canonicalStackEvidence(entries, disp) {
   return null;
 }
 
+function validIndexOrNull(value) {
+  if (value == null || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  return Number.isInteger(n) ? n : null;
+}
+
 function registerArguments(ir, types, opts, ctx) {
   if (!ctx.supported) return [];
   const candidates = registerCandidates(ctx);
@@ -611,7 +617,7 @@ function registerArguments(ir, types, opts, ctx) {
     const explicit = explicitArgumentForRegister(canonicalEntries, reg);
     const candidate = explicit
       ? {
-        reg, bankIndex:Number.isInteger(Number(explicit.index)) ? Number(explicit.index) : null,
+        reg, bankIndex:validIndexOrNull(explicit.index),
         abiClass:explicit.abiClass ?? null,
         pointer:explicit.pointer === true,
         bits:explicit.bits ?? null,
@@ -627,7 +633,7 @@ function registerArguments(ir, types, opts, ctx) {
         : ctx.classifierState
         ? null
         : classified?.kind === 'argument'
-        ? { reg, bankIndex:Number.isInteger(Number(classified.index)) ? Number(classified.index) : null, abiClass:classified.abiClass ?? null, ...(classified.swiftRole ? { swiftRole:classified.swiftRole, pointer:classified.pointer === true } : {}) }
+        ? { reg, bankIndex:validIndexOrNull(classified.index), abiClass:classified.abiClass ?? null, ...(classified.swiftRole ? { swiftRole:classified.swiftRole, pointer:classified.pointer === true } : {}) }
         : candidates.get(reg) || null;
     if (!candidate || seen.has(reg)) continue;
     seen.add(reg);
@@ -702,8 +708,8 @@ function registerArguments(ir, types, opts, ctx) {
     }
     for (const argument of out) if (!claimed.has(argument.reg)) merged.push(argument);
     return merged.sort((left, right) => {
-      const li = Number.isInteger(Number(left.bankIndex)) ? Number(left.bankIndex) : Number.MAX_SAFE_INTEGER;
-      const ri = Number.isInteger(Number(right.bankIndex)) ? Number(right.bankIndex) : Number.MAX_SAFE_INTEGER;
+      const li = validIndexOrNull(left.bankIndex) ?? Number.MAX_SAFE_INTEGER;
+      const ri = validIndexOrNull(right.bankIndex) ?? Number.MAX_SAFE_INTEGER;
       return li - ri;
     });
   }

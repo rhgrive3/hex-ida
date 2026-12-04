@@ -12,7 +12,7 @@ function x86MemoryAccessQualifiers(descriptor) {
   if (typeof descriptor?.node?.id !== 'string' || descriptor.node.id.length === 0) return null;
   if (typeof memory.widthBits !== 'number' || !Number.isSafeInteger(memory.widthBits)
       || memory.widthBits <= 0 || memory.widthBits % 8 !== 0) return null;
-  if (typeof memory.endian !== 'string' || memory.endian.length === 0) return null;
+  if (memory.endian !== 'little' && memory.endian !== 'big') return null;
   if (memory.ordering != null && memory.ordering !== 'unknown') return null;
   if (memory.atomic === true || memory.volatility === true) return null;
   return Object.freeze({

@@ -1033,11 +1033,41 @@ ManglingErrorOr<std::string> mangleNode(NodePointer, Mangle::ManglingFlavor) {
   return ManglingError(ManglingError::UnsupportedNodeKind, nullptr, 0);
 }
 
+static bool is_swift_node_tree_safe(NodePointer root) {
+  if (!root) return false;
+  constexpr uint32_t kMaxSwiftTreeDepth = 96u;
+  constexpr uint32_t kMaxSwiftTreeNodes = 4096u;
+  struct DfsFrame {
+    NodePointer node;
+    size_t next_child;
+  };
+  DfsFrame stack[kMaxSwiftTreeDepth + 1u];
+  uint32_t sp = 0u;
+  uint32_t visited = 0u;
+  stack[sp++] = DfsFrame{root, 0u};
+  while (sp > 0u) {
+    DfsFrame& top = stack[sp - 1u];
+    if (top.next_child == 0u) {
+      if (++visited > kMaxSwiftTreeNodes) return false;
+    }
+    const size_t num_children = top.node->getNumChildren();
+    if (top.next_child < num_children) {
+      NodePointer child = top.node->getChild(top.next_child++);
+      if (!child) continue;
+      if (sp >= kMaxSwiftTreeDepth) return false;
+      stack[sp++] = DfsFrame{child, 0u};
+    } else {
+      --sp;
+    }
+  }
+  return true;
+}
+
 std::string demangleSymbolAsString(const char* mangledName, size_t mangledNameLength, const DemangleOptions& options) {
   if (!mangledName || mangledNameLength == 0u) return std::string();
   Demangler dem;
   NodePointer root = dem.demangleSymbol(llvm::StringRef(mangledName, mangledNameLength));
-  if (!root) return std::string(mangledName, mangledNameLength);
+  if (!root || !is_swift_node_tree_safe(root)) return std::string(mangledName, mangledNameLength);
   return nodeToString(root, options);
 }
 
@@ -1089,6 +1119,9 @@ extern "C" int32_t hex_demangle_swift_impl(
   }
   if (!root) {
     return HEX_ERR_INVALID_ARG;
+  }
+  if (!swift::Demangle::is_swift_node_tree_safe(root)) {
+    return HEX_ERR_RESOURCE_LIMIT;
   }
 
   swift::Demangle::DemangleOptions opts;

@@ -482,7 +482,7 @@ export function showStrings(app) {
               ` · showing ${shown.toLocaleString()}/${filtered.length.toLocaleString()}`,
             )
             : '') +
-          (filtered.length >= 600 ? pick(' · 検索結果は先頭600件', ' · first 600 matches') : '');
+          (input.value.trim() && filtered.length >= 600 ? pick(' · 検索結果は先頭600件', ' · first 600 matches') : '');
       };
       const page = () => {
         more.remove();

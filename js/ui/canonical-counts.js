@@ -13,9 +13,18 @@ function toNonNegInt(value) {
 }
 
 function toNullableNonNegInt(value) {
-  if (value == null) return null;
+  if (value == null || typeof value === 'boolean') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : null;
+}
+
+function typedOrArrayLength(value) {
+  if (Array.isArray(value)) return value.length;
+  if (ArrayBuffer.isView(value) && typeof (/** @type {any} */ (value)).length === 'number') {
+    return (/** @type {any} */ (value)).length;
+  }
+  return 0;
 }
 
 function toNullableNonNegBigInt(value) {
@@ -63,11 +72,11 @@ export function getCanonicalCounts(app) {
 
   const discovered = symbols?.functionCount != null
     ? toNonNegInt(symbols.functionCount)
-    : (Array.isArray(symbols?.funcs) ? symbols.funcs.length : 0);
+    : typedOrArrayLength(symbols?.funcs);
 
   const symbolTable = symbols?.symbolCount != null
     ? toNonNegInt(symbols.symbolCount)
-    : (Array.isArray(symbols?.addrs) ? symbols.addrs.length : 0);
+    : typedOrArrayLength(symbols?.addrs);
 
   const callGraph = toNullableNonNegInt(cgStage?.functionCount);
 

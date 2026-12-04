@@ -1,6 +1,7 @@
 /* Shared numeric search pattern helper (single owner for both search panels). */
 
 export function numberPattern(text) {
+  if (typeof text !== 'string') return null;
   const t2 = text.trim().replace(/[_,]/g, '');
   let value;
   try {
@@ -14,6 +15,7 @@ export function numberPattern(text) {
     else if (/^-?\d+$/.test(t2)) value = BigInt(t2);
     else return null;
   } catch { return null; }
+  if (value < -0x8000000000000000n || value > 0xFFFFFFFFFFFFFFFFn) return null;
   const wide = value < -0x80000000n || value > 0xFFFFFFFFn;
   const bytes = wide ? 8 : 4;
   const unsigned = BigInt.asUintN(bytes * 8, value);

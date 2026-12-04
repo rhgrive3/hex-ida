@@ -243,7 +243,7 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
   const ex = getWasmExports(opts, 'hex_frame_promote', 'ida_frame_promote_full');
   if (!ex) return undefined;
   if (!Array.isArray(body) || body.length === 0) return null;
-  if (bodyIndent < 0 || bodyIndent > 0xFFFF) {
+  if (!Number.isInteger(bodyIndent) || bodyIndent < 0 || bodyIndent > 0xFFFF) {
     recordFallback('ida_frame_promote_full:indent_range');
     return undefined;
   }
@@ -255,7 +255,7 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
     const r = body[i];
     if (r && !r.blank && !r.removed) {
       const ind = r.indent ?? 0;
-      if (ind < 0 || ind > 0xFFFF) {
+      if (!Number.isInteger(ind) || ind < 0 || ind > 0xFFFF) {
         recordFallback('ida_frame_promote_full:indent_range');
         return undefined;
       }

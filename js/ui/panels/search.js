@@ -160,7 +160,26 @@ function collectClassesAndFields(app, inferredClasses) {
     if (seenFieldKeys.has(key)) return;
     seenFieldKeys.add(key);
     const subParts = [];
-    if (offset != null && Number.isFinite(Number(offset))) subParts.push(`+0x${Number(offset).toString(16)}`);
+    if (typeof offset === 'bigint') {
+      subParts.push(offset < 0n ? `-0x${(-offset).toString(16)}` : `+0x${offset.toString(16)}`);
+    } else if (typeof offset === 'number' && Number.isFinite(offset)) {
+      const iv = Math.trunc(offset);
+      subParts.push(iv < 0 ? `-0x${(-iv).toString(16)}` : `+0x${iv.toString(16)}`);
+    } else if (typeof offset === 'string') {
+      const trimmed = offset.trim();
+      if (trimmed) {
+        if (/^[+-]?(?:\d+|0[xX][0-9a-fA-F]+)$/.test(trimmed)) {
+          const bv = BigInt(trimmed);
+          subParts.push(bv < 0n ? `-0x${(-bv).toString(16)}` : `+0x${bv.toString(16)}`);
+        } else {
+          const nv = Number(trimmed);
+          if (Number.isFinite(nv)) {
+            const iv = Math.trunc(nv);
+            subParts.push(iv < 0 ? `-0x${(-iv).toString(16)}` : `+0x${iv.toString(16)}`);
+          }
+        }
+      }
+    }
     if (addr != null) subParts.push(addrText(addr));
     fields.push({
       kind: 'field',

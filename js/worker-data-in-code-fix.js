@@ -259,6 +259,8 @@ findXrefs = async function findXrefsDataInCode(args) {
   const region = regions.get(args.regionId);
   const spans = region ? __dicCodeSpans(region) : [];
   if (!region || !__dicRanges(region).length) return __dicFindXrefs(args);
+  if (typeof canonicalAddress === 'function') canonicalAddress(args.target);
+  else BigInt(args.target);
   const original = region, results = [], cap = Math.min(Number(args.limit) || 2000, 2000);
   for (const span of spans) {
     const delta = span.start - BigInt(original.vmAddr);

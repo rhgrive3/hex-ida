@@ -301,6 +301,7 @@ export class CodeViewer {
 
   setMode(mode) {
     if (this.mode === mode) return;
+    this._pendingAddressTarget = null;
     const previousMode = this.mode;
     const top = this.topRow();
     const visible = this.visibleRows();
@@ -1152,7 +1153,7 @@ export class CodeViewer {
     this._scrubberController = typeof AbortController === 'function' ? new AbortController() : null;
     const sigOpts = this._scrubberController ? { signal: this._scrubberController.signal } : undefined;
     this.track=track;this.thumb=thumb;let dragging=false;let activePointerId=null;
-    const navigate=(clientY)=>{const rect=track.getBoundingClientRect(),thumbH=this._thumbHeight(rect.height),usable=Math.max(1,rect.height-thumbH),y=Math.max(0,Math.min(usable,clientY-rect.top-thumbH/2)),frac=y/usable;
+    const navigate=(clientY)=>{if(!Number.isFinite(clientY))return;const rect=track.getBoundingClientRect(),thumbH=this._thumbHeight(rect.height),usable=Math.max(1,rect.height-thumbH),y=Math.max(0,Math.min(usable,clientY-rect.top-thumbH/2)),frac=y/usable;if(!Number.isFinite(frac))return;
       if(this.isVariableAsm()&&this.region){const span=this.region.size>0n?this.region.size-1n:0n;const scaled=BigInt(Math.floor(frac*1_000_000));const target=this.region.vmAddr+(span*scaled)/1_000_000n;this.goToAddress(target);}
       else if(this._bigRows()){const visibleBig=BigInt(this.visibleRows());const span=this.totalRowsBig>visibleBig?this.totalRowsBig-visibleBig:0n;const scaled=BigInt(Math.floor(frac*1_000_000));this.goToRow((span*scaled)/1_000_000n,'top');}
       else {const span=Math.max(0,this.totalRows-this.visibleRows());this.goToRow(Math.round(frac*span),'top');}}

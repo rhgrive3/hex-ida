@@ -20,7 +20,7 @@ import { pick, lang } from '../i18n.js';
 
 const PAC_MNEMONICS = new Set(['paciasp', 'pacibsp', 'autiasp', 'autibsp', 'paciaz', 'pacibz', 'autiaz', 'autibz', 'retaa', 'retab', 'braa', 'brab', 'blraa', 'blrab', 'braaz', 'brabz', 'blraaz', 'blrabz', 'eretaa', 'eretab', 'pacia', 'pacib', 'autia', 'autib', 'xpaclri']);
 
-function hexAddr(v) { return '0x' + BigInt(v).toString(16); }
+function hexAddr(v) { const b = BigInt(v); return b < 0n ? '-0x' + (-b).toString(16) : '0x' + b.toString(16); }
 function targetOfOperand(op) {
   if (!op) return null;
   if (op.k === 'imm') return op.value;
@@ -168,7 +168,7 @@ export function editorSeedText(insn, activePatch) {
  */
 export function planPatchPreview(opts = {}) {
   const { addr = 0n, bytes = null, lines = [], originals = [], availableBytes = Infinity, functionEnd = null, arch = 'arm64' } = /** @type {any} */ ((opts && typeof opts === 'object') ? opts : {});
-  const safeBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(0);
+  const safeBytes = bytes instanceof Uint8Array ? bytes : (Array.isArray(bytes) || ArrayBuffer.isView(bytes) ? Uint8Array.from(/** @type {any} */ (bytes)) : new Uint8Array(0));
   const safeOriginals = Array.isArray(originals) ? originals : [];
   const rows = [];
   const warnings = [];

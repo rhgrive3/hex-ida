@@ -292,6 +292,59 @@ bool IrType::compatible_with(const IrType& other) const {
 // Converters: C Type String / HexTypeId / HexArgClass -> IrType
 // ============================================================================
 
+namespace {
+
+bool is_ident_char(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_';
+}
+
+// Match both unnamed `ret (*)(args)` and named `ret (*cb)(args)` function pointers.
+bool is_func_ptr_syntax(const char* p, uint32_t n) {
+  for (uint32_t i = 0u; i + 2u < n; ++i) {
+    if (p[i] != '(') continue;
+    uint32_t j = i + 1u;
+    while (j < n && ascii_is_space(p[j])) ++j;
+    if (j >= n || p[j] != '*') continue;
+    ++j;
+    while (j < n && (ascii_is_space(p[j]) || p[j] == '*' || is_ident_char(p[j]))) ++j;
+    if (j >= n || p[j] != ')') continue;
+    ++j;
+    while (j < n && ascii_is_space(p[j])) ++j;
+    if (j < n && p[j] == '(') return true;
+  }
+  return false;
+}
+
+uint16_t bytes_to_bits_clamped(uint32_t size_bytes) {
+  return (size_bytes >= 8192u) ? static_cast<uint16_t>(0xFFFFu) : static_cast<uint16_t>(size_bytes * 8u);
+}
+
+const char* builtin_til_c_name(TilTypeId tid, uint32_t* out_len) {
+  switch (tid) {
+    case TIL_TYPE_BOOL:     *out_len = 4u;  return "bool";
+    case TIL_TYPE_I8:       *out_len = 6u;  return "int8_t";
+    case TIL_TYPE_U8:       *out_len = 7u;  return "uint8_t";
+    case TIL_TYPE_I16:      *out_len = 7u;  return "int16_t";
+    case TIL_TYPE_U16:      *out_len = 8u;  return "uint16_t";
+    case TIL_TYPE_I32:      *out_len = 7u;  return "int32_t";
+    case TIL_TYPE_U32:      *out_len = 8u;  return "uint32_t";
+    case TIL_TYPE_I64:      *out_len = 7u;  return "int64_t";
+    case TIL_TYPE_U64:      *out_len = 8u;  return "uint64_t";
+    case TIL_TYPE_I128:     *out_len = 10u; return "__int128_t";
+    case TIL_TYPE_U128:     *out_len = 11u; return "__uint128_t";
+    case TIL_TYPE_F16:      *out_len = 8u;  return "_Float16";
+    case TIL_TYPE_F32:      *out_len = 5u;  return "float";
+    case TIL_TYPE_F64:      *out_len = 6u;  return "double";
+    case TIL_TYPE_V128:     *out_len = 6u;  return "v128_t";
+    case TIL_TYPE_OBJC_ID:  *out_len = 2u;  return "id";
+    case TIL_TYPE_OBJC_SEL: *out_len = 3u;  return "SEL";
+    default:                *out_len = 0u;  return nullptr;
+  }
+}
+
+}  // namespace
+
 IrType parse_c_type(const char* type_str, uint32_t len) {
   if (type_str == nullptr || len == 0u) return IrType::unknown();
   const char* p = type_str;
@@ -299,8 +352,8 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
   trim_span(p, n);
   if (n == 0u) return IrType::unknown();
 
-  // Function pointer syntax: `...(*)...`
-  if (contains_lit(p, n, "(*)")) {
+  // Function pointer syntax: `...(*)...` or `...(*name)(...)`
+  if (is_func_ptr_syntax(p, n)) {
     return IrType::func(p, n);
   }
 
@@ -326,12 +379,14 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
   uint8_t ptr_depth = 0u;
   const char* base_p = p;
   uint32_t base_n = n;
+  uint8_t trailing_const_before_star = 0u;
   for (;;) {
     trim_span(base_p, base_n);
     for (;;) {
       if (base_n >= 5u &&
           hex::mem_cmp(base_p + base_n - 5u, "const", 5u) == 0 &&
           (base_n == 5u || ascii_is_space(base_p[base_n - 6u]) || base_p[base_n - 6u] == '*')) {
+        if (ptr_depth == 0u) trailing_const_before_star = 1u;
         base_n -= 5u;
         trim_span(base_p, base_n);
         continue;
@@ -361,85 +416,92 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
   }
 
   if (ptr_depth > 0u) {
-    return IrType::ptr(ptr_depth, p, n, TIL_TYPE_UNKNOWN, is_const_flag);
+    return IrType::ptr(ptr_depth, base_p, base_n, TIL_TYPE_UNKNOWN, is_const_flag);
   }
+  if (trailing_const_before_star != 0u) is_const_flag = 1u;
+  p = base_p;
+  n = base_n;
+  auto with_const = [&](IrType t) -> IrType {
+    if (is_const_flag != 0u && !t.is_unknown()) t.is_const = 1u;
+    return t;
+  };
 
   // Floating-point types.
   if (str_eq_lit(p, n, "float") || str_eq_lit(p, n, "float32_t")) {
-    return IrType::float32(32u);
+    return with_const(IrType::float32(32u));
   }
   if (str_eq_lit(p, n, "_Float16") || str_eq_lit(p, n, "__fp16") || str_eq_lit(p, n, "float16_t")) {
-    return IrType::float32(16u);
+    return with_const(IrType::float32(16u));
   }
   if (str_eq_lit(p, n, "double") || str_eq_lit(p, n, "float64_t")) {
-    return IrType::float64();
+    return with_const(IrType::float64());
   }
 
   // SIMD vector types.
   if (str_eq_lit(p, n, "__m128") || str_eq_lit(p, n, "__m128i") || str_eq_lit(p, n, "__m128d") ||
       str_eq_lit(p, n, "uint8x16_t") || str_eq_lit(p, n, "int32x4_t") ||
       str_eq_lit(p, n, "float32x4_t") || str_eq_lit(p, n, "v128_t")) {
-    return IrType::vec(128u);
+    return with_const(IrType::vec(128u));
   }
   if (str_eq_lit(p, n, "__m256") || str_eq_lit(p, n, "__m256i") || str_eq_lit(p, n, "__m256d")) {
-    return IrType::vec(256u);
+    return with_const(IrType::vec(256u));
   }
   if (str_eq_lit(p, n, "uint8x8_t") || str_eq_lit(p, n, "int32x2_t") ||
       str_eq_lit(p, n, "float32x2_t")) {
-    return IrType::vec(64u);
+    return with_const(IrType::vec(64u));
   }
 
   // Unsigned integers.
-  if (str_eq_lit(p, n, "bool") || str_eq_lit(p, n, "_Bool")) return IrType::uint_n(8u);
+  if (str_eq_lit(p, n, "bool") || str_eq_lit(p, n, "_Bool")) return with_const(IrType::uint_n(8u));
   if (str_eq_lit(p, n, "uint8_t") || str_eq_lit(p, n, "uint8") ||
       str_eq_lit(p, n, "unsigned char") || str_eq_lit(p, n, "unsigned __int8")) {
-    return IrType::uint_n(8u);
+    return with_const(IrType::uint_n(8u));
   }
   if (str_eq_lit(p, n, "uint16_t") || str_eq_lit(p, n, "uint16") ||
       str_eq_lit(p, n, "unsigned short") || str_eq_lit(p, n, "unsigned __int16")) {
-    return IrType::uint_n(16u);
+    return with_const(IrType::uint_n(16u));
   }
   if (str_eq_lit(p, n, "uint32_t") || str_eq_lit(p, n, "uint32") ||
       str_eq_lit(p, n, "unsigned int") || str_eq_lit(p, n, "unsigned") ||
       str_eq_lit(p, n, "unsigned __int32")) {
-    return IrType::uint_n(32u);
+    return with_const(IrType::uint_n(32u));
   }
   if (str_eq_lit(p, n, "uint64_t") || str_eq_lit(p, n, "uint64") ||
       str_eq_lit(p, n, "size_t") || str_eq_lit(p, n, "uintptr_t") ||
       str_eq_lit(p, n, "unsigned long") || str_eq_lit(p, n, "unsigned long long") ||
       str_eq_lit(p, n, "unsigned __int64")) {
-    return IrType::uint_n(64u);
+    return with_const(IrType::uint_n(64u));
   }
   if (str_eq_lit(p, n, "__uint128_t") || str_eq_lit(p, n, "uint128_t") ||
       str_eq_lit(p, n, "unsigned __int128")) {
-    return IrType::uint_n(128u);
+    return with_const(IrType::uint_n(128u));
   }
 
   // Signed integers.
   if (str_eq_lit(p, n, "int8_t") || str_eq_lit(p, n, "int8") ||
       str_eq_lit(p, n, "char") || str_eq_lit(p, n, "signed char") ||
       str_eq_lit(p, n, "__int8")) {
-    return IrType::int_n(8u);
+    return with_const(IrType::int_n(8u));
   }
   if (str_eq_lit(p, n, "int16_t") || str_eq_lit(p, n, "int16") ||
       str_eq_lit(p, n, "short") || str_eq_lit(p, n, "signed short") ||
       str_eq_lit(p, n, "__int16")) {
-    return IrType::int_n(16u);
+    return with_const(IrType::int_n(16u));
   }
   if (str_eq_lit(p, n, "int32_t") || str_eq_lit(p, n, "int32") ||
       str_eq_lit(p, n, "int") || str_eq_lit(p, n, "signed int") ||
       str_eq_lit(p, n, "signed") || str_eq_lit(p, n, "__int32")) {
-    return IrType::int_n(32u);
+    return with_const(IrType::int_n(32u));
   }
   if (str_eq_lit(p, n, "int64_t") || str_eq_lit(p, n, "int64") ||
       str_eq_lit(p, n, "ssize_t") || str_eq_lit(p, n, "intptr_t") ||
       str_eq_lit(p, n, "ptrdiff_t") || str_eq_lit(p, n, "long") ||
       str_eq_lit(p, n, "long long") || str_eq_lit(p, n, "__int64")) {
-    return IrType::int_n(64u);
+    return with_const(IrType::int_n(64u));
   }
   if (str_eq_lit(p, n, "__int128_t") || str_eq_lit(p, n, "int128_t") ||
       str_eq_lit(p, n, "__int128")) {
-    return IrType::int_n(128u);
+    return with_const(IrType::int_n(128u));
   }
 
   // Explicit struct value / nominal type (e.g. `struct Foo`).
@@ -448,7 +510,7 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
     uint32_t sn_len = n - 7u;
     trim_span(sn, sn_len);
     if (sn_len > 0u) {
-      return IrType::struct_offset_type(sn, sn_len, 0, 0u, TIL_TYPE_UNKNOWN);
+      return with_const(IrType::struct_offset_type(sn, sn_len, 0, 0u, TIL_TYPE_UNKNOWN));
     }
   }
 
@@ -483,6 +545,11 @@ IrType from_hex_type_id(HexTypeId id, const hex::til::TilView& til) {
     uint32_t name_len = 0u;
     if (!til.is_empty() && til.get_type_name(base_tid, name_buf, HEX_USER_CTX_TYPE_CAP - 1u, &name_len)) {
       return IrType::ptr(ptr_depth, name_buf, name_len, base_tid, is_const);
+    }
+    uint32_t builtin_len = 0u;
+    const char* builtin_name = builtin_til_c_name(base_tid, &builtin_len);
+    if (builtin_name != nullptr && builtin_len > 0u) {
+      return IrType::ptr(ptr_depth, builtin_name, builtin_len, base_tid, is_const);
     }
     return IrType::ptr(ptr_depth, nullptr, 0u, base_tid, is_const);
   }
@@ -542,7 +609,7 @@ IrType from_hex_type_id(HexTypeId id, const hex::til::TilView& til) {
             has_name ? name_buf : nullptr,
             has_name ? name_len : 0u,
             0,
-            static_cast<uint16_t>(rec.byte_size * 8u),
+            bytes_to_bits_clamped(rec.byte_size),
             base_tid);
       }
       if (rec.kind == HEX_TYPE_KIND_FUNC_PTR) {
@@ -552,7 +619,7 @@ IrType from_hex_type_id(HexTypeId id, const hex::til::TilView& til) {
         return IrType::ptr(1u, has_name ? name_buf : nullptr, has_name ? name_len : 0u, base_tid, is_const);
       }
       if (rec.kind == HEX_TYPE_KIND_SCALAR && rec.byte_size > 0u) {
-        const uint16_t bits = static_cast<uint16_t>(rec.byte_size * 8u);
+        const uint16_t bits = bytes_to_bits_clamped(rec.byte_size);
         const bool is_signed = (rec.qualifiers & (1u << 1u)) != 0u;
         return is_signed ? IrType::int_n(bits) : IrType::uint_n(bits);
       }
@@ -939,7 +1006,7 @@ IrType TypeEnv::resolve_struct_field(
           sf->struct_name,
           sf->struct_len,
           byte_offset,
-          static_cast<uint16_t>(sf->size_bytes * 8u),
+          bytes_to_bits_clamped(sf->size_bytes),
           TIL_TYPE_UNKNOWN);
     }
   }

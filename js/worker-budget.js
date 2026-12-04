@@ -27,8 +27,11 @@
         ? limits.now
         : (typeof options?.now === 'function' ? options.now : Date.now);
       const start = now();
-      const maxWallMs = limits.maxWallMs !== undefined && typeof limits.maxWallMs === 'number' && Number.isFinite(limits.maxWallMs)
-        ? (limits.maxWallMs < 0 ? 0 : limits.maxWallMs)
+      const rawWallMs = limits.maxWallMs !== undefined
+        ? limits.maxWallMs
+        : (limits.wallClockMs !== undefined ? limits.wallClockMs : options?.wallClockMs);
+      const maxWallMs = typeof rawWallMs === 'number' && Number.isFinite(rawWallMs)
+        ? (rawWallMs < 0 ? 0 : rawWallMs)
         : Infinity;
       const numLimit = (val, fallback) => (typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : fallback);
       const maxRead = numLimit(limits.read, 32 * MiB);

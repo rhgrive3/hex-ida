@@ -416,7 +416,7 @@ function filterUnresolvedConditionalFallthrough(fragment, bundle, controlTargets
   const rawTargets = control.targets?.length
     ? [...control.targets]
     : control.target == null ? [] : [control.target];
-  rawTargets.push(conditionalFallthroughTarget(control, bundle.instructionId));
+  if (rawTargets.length < 2) rawTargets.push(conditionalFallthroughTarget(control, bundle.instructionId));
   const fallthrough = rawTargets[rawTargets.length - 1];
   const fallthroughAddress = targetAddress(fallthrough);
   const resolved = fallthroughAddress != null

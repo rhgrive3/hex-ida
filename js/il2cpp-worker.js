@@ -18,7 +18,9 @@ self.onmessage = async (event) => {
     // provably oversize declared sizes without invoking arrayBuffer() at all;
     // the error keeps the parser's IL2CPP_METADATA_BUDGET class so callers see
     // the same bounded resource-limit code they would have from assertMetadataPreflight.
-    const maxBytes = Number.isSafeInteger(message.maxInputBytes) && message.maxInputBytes > 0 ? message.maxInputBytes : MAX_IL2CPP_METADATA_BYTES;
+    const maxBytes = Number.isSafeInteger(message.maxInputBytes) && message.maxInputBytes > 0
+      ? Math.min(message.maxInputBytes, MAX_IL2CPP_METADATA_BYTES)
+      : MAX_IL2CPP_METADATA_BYTES;
     const size = declaredSize(file);
     if (size != null && size > maxBytes) {
       const error = new Error(`global-metadata.dat is too large (${size} bytes).`);

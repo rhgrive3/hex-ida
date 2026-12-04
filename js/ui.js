@@ -232,11 +232,14 @@ export class Sheet {
     this.root.remove();
     if (openSheet === this) openSheet = null;
     if (parkedSheet === this) parkedSheet = null;
-    if (this.onClose) this.onClose();
-    if (!openSheet && !parkedSheet && !overlays().querySelector('.sheet')) {
-      uiRoot()?.classList.remove('sheet-open');
-      if (this.returnFocus && this.returnFocus.isConnected && typeof this.returnFocus.focus === 'function') {
-        try { this.returnFocus.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L238'); }
+    try {
+      if (this.onClose) this.onClose();
+    } finally {
+      if (!openSheet && !parkedSheet && !overlays().querySelector('.sheet')) {
+        uiRoot()?.classList.remove('sheet-open');
+        if (this.returnFocus && this.returnFocus.isConnected && typeof this.returnFocus.focus === 'function') {
+          try { this.returnFocus.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L238'); }
+        }
       }
     }
   }
@@ -244,27 +247,43 @@ export class Sheet {
   destroyForward() {
     let child = this.forward;
     this.forward = null;
+    let firstError = null;
     while (child) {
       const next = child.forward;
       child.forward = null;
       child.parent = null;
-      child.destroy();
+      try {
+        child.destroy();
+      } catch (err) {
+        if (!firstError) firstError = err;
+      }
       child = next;
     }
     this.updateHistoryChrome();
+    if (firstError) throw firstError;
   }
 
   /** このシートと、その親をすべて捨てる。 */
   destroyChain() {
     let p = this;
+    let firstError = null;
     while (p) {
       const parent = p.parent;
       if (parent && parent.forward === p) parent.forward = null;
       p.parent = null;
-      p.destroyForward();
-      p.destroy();
+      try {
+        p.destroyForward();
+      } catch (err) {
+        if (!firstError) firstError = err;
+      }
+      try {
+        p.destroy();
+      } catch (err) {
+        if (!firstError) firstError = err;
+      }
       p = parent;
     }
+    if (firstError) throw firstError;
   }
 
   /** 1 枚戻る。親がいなければ、そのまま閉じる。 */
@@ -546,9 +565,12 @@ export function menu(items, x, y) {
   const pad = 8;
   const maxLeft = vv.left + vv.width - r.width - pad;
   const maxTop = vv.top + vv.height - r.height - pad;
-  let left = Math.min(Math.max(vv.left + pad, x - r.width / 2), Math.max(vv.left + pad, maxLeft));
-  let top = y + 8;
-  if (top > maxTop) top = Math.max(vv.top + pad, y - r.height - 8);
+  const safeX = Number.isFinite(x) ? x : (vv.left + vv.width / 2);
+  const safeY = Number.isFinite(y) ? y : (vv.top + vv.height / 2);
+  let left = Math.min(Math.max(vv.left + pad, safeX - r.width / 2), Math.max(vv.left + pad, maxLeft));
+  let top = safeY + 8;
+  if (top > maxTop) top = Math.max(vv.top + pad, safeY - r.height - 8);
+  top = Math.min(Math.max(vv.top + pad, top), Math.max(vv.top + pad, maxTop));
   m.style.left = Math.round(left) + 'px';
   m.style.top = Math.round(top) + 'px';
 

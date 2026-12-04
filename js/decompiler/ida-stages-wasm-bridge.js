@@ -74,7 +74,7 @@ export function websRunRdWasm({
     const varMaskPtr = ex.hex_engine_scratch_alloc(Math.max(V * W * 4, 4)) >>> 0;
     const inPtr = ex.hex_engine_scratch_alloc(N * W * 4) >>> 0;
     const outPtr = ex.hex_engine_scratch_alloc(N * W * 4) >>> 0;
-    const argsPtr = ex.hex_engine_scratch_alloc(64) >>> 0;
+    const argsPtr = ex.hex_engine_scratch_alloc(68) >>> 0;
     if (!rpoPtr || !predOffPtr || !predIdsPtr || !succOffPtr || !succIdsPtr ||
         !nodeDefPtr || !defVarPtr || !varMaskPtr || !inPtr || !outPtr || !argsPtr) {
       recordFallback('ida_webs:oom');
@@ -94,7 +94,7 @@ export function websRunRdWasm({
     }
     if (V * W > 0) new Uint32Array(buf, varMaskPtr, V * W).set(varMask);
 
-    const adv = new DataView(buf, argsPtr, 64);
+    const adv = new DataView(buf, argsPtr, 68);
     adv.setUint32(0, N >>> 0, true);
     adv.setUint32(4, V >>> 0, true);
     adv.setUint32(8, W >>> 0, true);
@@ -111,6 +111,7 @@ export function websRunRdWasm({
     adv.setUint32(52, varMaskPtr, true);
     adv.setUint32(56, inPtr, true);
     adv.setUint32(60, outPtr, true);
+    adv.setUint32(64, D >>> 0, true);
 
     const rc = ex.hex_webs_run_rd(argsPtr);
     if (rc < 0) {
@@ -255,11 +256,16 @@ export function frameSlotRefMatchesWasm(code, base, off, opts = null) {
   const ex = getWasmExports('ida_frame', 'hex_frame_slot_ref_matches', opts);
   if (!ex) return null;
   if (base !== 'sp' && base !== 'x29') return null;
+  const INT64_MIN = -(1n << 63n);
+  const INT64_MAX = (1n << 63n) - 1n;
   let offBig;
   if (typeof off === 'bigint') {
-    offBig = BigInt.asIntN(64, off);
+    if (off < INT64_MIN || off > INT64_MAX) return null;
+    offBig = off;
   } else if (typeof off === 'number' && Number.isFinite(off)) {
-    offBig = BigInt.asIntN(64, BigInt(Math.trunc(off)));
+    const truncated = BigInt(Math.trunc(off));
+    if (truncated < INT64_MIN || truncated > INT64_MAX) return null;
+    offBig = truncated;
   } else {
     return null;
   }

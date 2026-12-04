@@ -27,7 +27,7 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
   if (!app?.analysisQueries) return [];
   const q = String(query || '').trim().toLowerCase();
   if (signal?.aborted) throw abortError();
-  const addressMatch = /^sub_?([0-9a-f]+)$/i.exec(q);
+  const addressMatch = /^sub_(?=[0-9a-f]*\d)([0-9a-f]+)$/i.exec(q);
   const filter = addressMatch ? { address:BigInt('0x' + addressMatch[1]) } : (q ? { text:q } : {});
   let result;
   // Lazy function discovery can advance the canonical identity during the
@@ -95,8 +95,9 @@ async function getFunctionSearchIndex(symbols, signal) {
     const addr = typeof funcs[i] === 'bigint' ? funcs[i] : BigInt(funcs[i]);
     const hexLower = addr.toString(16);
     let name = renameByBig ? (renameByBig.get(addr) || null) : null;
-    while (symIdx < m && addrs[symIdx] < addr) symIdx++;
-    if (!name && symIdx < m && addrs[symIdx] === addr) {
+    if (symIdx > 0 && (symIdx >= m || (typeof addrs[symIdx] === 'bigint' ? addrs[symIdx] : BigInt(addrs[symIdx])) > addr)) symIdx = 0;
+    while (symIdx < m && (typeof addrs[symIdx] === 'bigint' ? addrs[symIdx] : BigInt(addrs[symIdx])) < addr) symIdx++;
+    if (!name && symIdx < m && (typeof addrs[symIdx] === 'bigint' ? addrs[symIdx] : BigInt(addrs[symIdx])) === addr) {
       name = symNames[symIdx] || null;
     }
     if (!name) name = `sub_${hexLower.toUpperCase()}`;
@@ -204,6 +205,12 @@ function sortMatchedEntries(matched, { sort, hasQuery, prioritySet, savedSet, ed
     for (let i = 0; i < len; i++) matched[i] = sorted[i];
   } else if (hasQuery) {
     matched.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : compareAddrBig(a, b)));
+  } else {
+    let sorted = true;
+    for (let i = 1; i < matched.length; i++) {
+      if (matched[i - 1].addr > matched[i].addr) { sorted = false; break; }
+    }
+    if (!sorted) matched.sort(compareAddrBig);
   }
 }
 
@@ -269,7 +276,7 @@ export async function queryFunctionsFast(
   let matched;
   let excludedCount = 0;
   if (!q && !normFilter && !normExclude) {
-    matched = sort === 'address' ? entries : entries.slice();
+    matched = entries.slice();
   } else {
     matched = [];
     for (let i = 0; i < entries.length; i++) {
@@ -302,7 +309,19 @@ function stringIndexState(rows) {
   return state;
 }
 async function normalizedStringRecord(rows, state, index, signal) {
-  if (index < state.normalized) return state.records[index];
+  if (index < state.normalized) {
+    const cached = state.records[index];
+    const currentRow = rows[index];
+    const rawRef = currentRow?.text;
+    if (cached && cached.row === currentRow && cached.rawTextRef === rawRef) return cached;
+    const currentText = String(rawRef || '');
+    const lower = currentText.toLowerCase();
+    const prevBytes = cached ? (cached.lower.length * 2) + 64 : 0;
+    const nextBytes = (lower.length * 2) + 64;
+    state.records[index] = { row: currentRow, rawTextRef: rawRef, lower };
+    state.heapBytes += nextBytes - prevBytes;
+    return state.records[index];
+  }
   for (let i = state.normalized; i <= index; i++) {
     if (i < state.normalized) { i = state.normalized - 1; continue; }
     if (signal?.aborted) throw abortError();
@@ -311,9 +330,10 @@ async function normalizedStringRecord(rows, state, index, signal) {
       if (i < state.normalized) { i = state.normalized - 1; continue; }
     }
     if (signal?.aborted) throw abortError();
-    const text = String(rows[i]?.text || '');
+    const rawRef = rows[i]?.text;
+    const text = String(rawRef || '');
     const lower = text.toLowerCase();
-    state.records[i] = { row:rows[i], lower };
+    state.records[i] = { row:rows[i], rawTextRef:rawRef, lower };
     state.heapBytes += (lower.length * 2) + 64;
     state.normalized = i + 1;
   }

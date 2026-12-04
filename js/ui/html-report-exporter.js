@@ -435,8 +435,31 @@ export function exportHtmlReport(model = {}, options = {}) {
     }
   }
   const includeBanner = truncated && (baseBytes + usedContentBytes + bannerBytes <= maxBytes);
-  const html = prefix + bodyChunks.join('') + (includeBanner ? truncBanner : '') + suffix;
-  const bytes = utf8ByteLength(html);
+  let html = prefix + bodyChunks.join('') + (includeBanner ? truncBanner : '') + suffix;
+  let bytes = utf8ByteLength(html);
+  if (bytes > maxBytes) {
+    truncated = true;
+    const minimalTitle = String(options.title || fileInfo.name || 'Hex Report');
+    const minimal = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(minimalTitle)}</title></head><body><h1>${escapeHtml(minimalTitle)}</h1><p>Report truncated (${maxBytes}B budget).</p></body></html>`;
+    if (utf8ByteLength(minimal) <= maxBytes) {
+      html = minimal;
+    } else {
+      const tiny = '<!DOCTYPE html><html><body>Truncated</body></html>';
+      if (utf8ByteLength(tiny) <= maxBytes) {
+        html = tiny;
+      } else {
+        let lo = 0;
+        let hi = tiny.length;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          if (utf8ByteLength(tiny.slice(0, mid)) <= maxBytes) lo = mid;
+          else hi = mid - 1;
+        }
+        html = tiny.slice(0, lo);
+      }
+    }
+    bytes = utf8ByteLength(html);
+  }
 
   return { html, bytes, truncated, stats };
 }

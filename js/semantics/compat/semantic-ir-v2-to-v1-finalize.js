@@ -211,11 +211,15 @@ function compactProjectedState(projected, observer = null) {
   return aliases;
 }
 
-function rebuildDefUse(projected) {
+function rebuildDefUse(projected, aliases = new Map()) {
   const visible = new Set(projected.instructions);
+  const valueBySemanticId = new Map();
   for (const value of projected.values) {
     value.uses = [];
     if (value.def && !visible.has(value.def)) value.def = null;
+    if (value.semanticValueId != null && !valueBySemanticId.has(value.semanticValueId)) {
+      valueBySemanticId.set(value.semanticValueId, value);
+    }
   }
   for (const inst of projected.instructions) {
     if (inst.dst) inst.dst.def = inst;
@@ -224,6 +228,15 @@ function rebuildDefUse(projected) {
     if (inst.returnTargetValue) addUse(inst.returnTargetValue, inst);
     if (inst.addr?.base) addUse(inst.addr.base, inst);
     if (inst.addr?.index) addUse(inst.addr.index, inst);
+    for (const targetValueId of inst.extra?.targetValueIds || []) {
+      const targetValue = resolveAlias(valueBySemanticId.get(targetValueId), aliases);
+      if (targetValue) addUse(targetValue, inst);
+    }
+    const addressValueId = inst.extra?.memoryAccess?.addressExpr?.valueId;
+    if (addressValueId != null) {
+      const addressValue = resolveAlias(valueBySemanticId.get(addressValueId), aliases);
+      if (addressValue) addUse(addressValue, inst);
+    }
     for (const incoming of inst.incoming || []) if (incoming?.value) addUse(incoming.value, inst);
   }
 
@@ -428,9 +441,10 @@ function foldInstruction(inst) {
       return uint(a, wA) === uint(b, wB) ? 1n : 0n;
     }
   }
-  if (inst.op === V1_OP.BFX && args.length >= 1 && args[0] != null) {
-    const lsb = Number(inst.extra?.lsb);
-    const width = Number(inst.extra?.width);
+  if (inst.op === V1_OP.BFX && args.length >= 1 && args[0] != null
+      && inst.extra?.lsb != null && inst.extra?.width != null) {
+    const lsb = Number(inst.extra.lsb);
+    const width = Number(inst.extra.width);
     const srcBits = Number(inst.args?.[0]?.value?.bits ?? bits);
     const maxWidth = Math.min(256, Math.max(bits, Number.isSafeInteger(srcBits) && srcBits > 0 ? srcBits : bits));
     if (Number.isSafeInteger(lsb) && lsb >= 0 && lsb < maxWidth && Number.isSafeInteger(width) && width > 0 && width <= maxWidth) {
@@ -659,8 +673,8 @@ function recoverStackSlots(projected) {
 }
 
 export function finalizeLegacyProjection(projected, observer = null, stateObserver = null) {
-  compactProjectedState(projected, stateObserver);
-  rebuildDefUse(projected);
+  const aliases = compactProjectedState(projected, stateObserver);
+  rebuildDefUse(projected, aliases);
   suppressUnusedIncomingState(projected, stateObserver);
   normalizePublicStateDefinitionOrder(projected, stateObserver);
   renumberPublicStateVersions(projected, stateObserver);

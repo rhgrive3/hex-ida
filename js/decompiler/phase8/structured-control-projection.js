@@ -762,8 +762,14 @@ export function applyStructuredControlProjection(result, analysis, opts = {}) {
         if (!isArmNode(node, blocks)) continue;
         const blockIndex = blockOfNode(node, result.ir, opts, projIndex);
         if (node.kind === 'label' && blockIndex === root) continue;
-        if (isRemovableTailJumpToJoin(node)) continue;
         stmts.push(node);
+      }
+      let tailIdx = stmts.length - 1;
+      while (tailIdx >= 0 && (stmts[tailIdx]?.kind === 'blank' || stmts[tailIdx]?.kind === 'comment' || !String(stmts[tailIdx]?.text || '').trim())) {
+        tailIdx -= 1;
+      }
+      if (tailIdx >= 0 && isRemovableTailJumpToJoin(stmts[tailIdx])) {
+        stmts.splice(tailIdx, 1);
       }
       return stmts;
     };
@@ -786,6 +792,8 @@ export function applyStructuredControlProjection(result, analysis, opts = {}) {
 
     const indentedIfStmts = ifArmStmts.map(n => {
       const copy = { ...n, indent: (n.indent ?? entryIndent) + 1 };
+      const history = readSemanticControlLineHistory(n, result.ir);
+      if (history) registerSemanticControlLineHistory(copy, history);
       carryNodeExpressionHistory(n, copy, result.ir);
       return copy;
     });
@@ -803,6 +811,8 @@ export function applyStructuredControlProjection(result, analysis, opts = {}) {
       };
       const indentedElseStmts = elseArmStmts.map(n => {
         const copy = { ...n, indent: (n.indent ?? entryIndent) + 1 };
+        const history = readSemanticControlLineHistory(n, result.ir);
+        if (history) registerSemanticControlLineHistory(copy, history);
         carryNodeExpressionHistory(n, copy, result.ir);
         return copy;
       });

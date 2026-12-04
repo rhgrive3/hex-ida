@@ -738,6 +738,8 @@ export class App {
     if (this.dom?.stAuto?.classList?.contains?.('auto-hud')) this.dom.stAuto.remove?.();
     clearTimeout(this._sampleGuideTimer);
     this._sampleGuideTimer = null;
+    clearTimeout(this._v6AutoDeferTimer);
+    this._v6AutoDeferTimer = null;
     this._unsubAutoAnalysisStatus?.();
     this._unsubAutoAnalysisStatus = null;
     this._resetDeltaReadiness();

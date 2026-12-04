@@ -1618,6 +1618,28 @@ async function stringItems(app, query, options = {}) {
   }
   return result;
 }
+function snapshotCollection(col) {
+  if (col instanceof Map) return { kind: 'map', entries: [...col.entries()] };
+  if (Array.isArray(col)) return { kind: 'array', length: col.length };
+  return null;
+}
+
+function matchesCollectionSnapshot(col, snap) {
+  if (!snap) return true;
+  if (snap.kind === 'map') {
+    if (!(col instanceof Map) || col.size !== snap.entries.length) return false;
+    for (let i = 0; i < snap.entries.length; i++) {
+      const [k, v] = snap.entries[i];
+      if (!col.has(k) || col.get(k) !== v) return false;
+    }
+    return true;
+  }
+  if (snap.kind === 'array') {
+    return Array.isArray(col) && col.length === snap.length;
+  }
+  return true;
+}
+
 let cachedClassesRef = null;
 let cachedClassEntities = null;
 let classEntitiesWasmRev = 0;
@@ -1649,13 +1671,17 @@ function getClassEntities(app) {
   if (
     cachedClassesRef
     && cachedClassesRef.classes === classes
+    && matchesCollectionSnapshot(classes, cachedClassesRef.classesSnap)
     && cachedClassesRef.swift === swiftTypes
+    && matchesCollectionSnapshot(swiftTypes, cachedClassesRef.swiftSnap)
     && cachedClassesRef.il2cpp === il2cppTypes
+    && matchesCollectionSnapshot(il2cppTypes, cachedClassesRef.il2cppSnap)
     && cachedClassesRef.symbols === symbols
     && cachedClassesRef.symbolsGen === symbolsGen
     && cachedClassesRef.cxxRtti === cxxRtti
     && cachedClassesRef.unifiedMeta === unifiedMeta
     && cachedClassesRef.objcMethods === objcMethods
+    && matchesCollectionSnapshot(objcMethods, cachedClassesRef.objcMethodsSnap)
     && cachedClassesRef.wasmRev === classEntitiesWasmRev
     && cachedClassesRef.isJapanese === isJapanese
     && cachedClassEntities
@@ -1683,7 +1709,7 @@ function getClassEntities(app) {
     const entries = (classes instanceof Map)
       ? classes.entries()
       : Array.isArray(classes)
-        ? classes.map((c) => [c.name, c])
+        ? classes.filter((c) => c != null).map((c) => [c?.name, c])
         : Object.entries(classes);
     for (const [name, info] of entries) {
       if (!name) continue;
@@ -1919,8 +1945,13 @@ function getClassEntities(app) {
   }
 
   cachedClassesRef = {
-    classes, swift: swiftTypes, il2cpp: il2cppTypes, symbols, symbolsGen,
-    cxxRtti, unifiedMeta, objcMethods, wasmRev: classEntitiesWasmRev, isJapanese,
+    classes, classesSnap: snapshotCollection(classes),
+    swift: swiftTypes, swiftSnap: snapshotCollection(swiftTypes),
+    il2cpp: il2cppTypes, il2cppSnap: snapshotCollection(il2cppTypes),
+    symbols, symbolsGen,
+    cxxRtti, unifiedMeta,
+    objcMethods, objcMethodsSnap: snapshotCollection(objcMethods),
+    wasmRev: classEntitiesWasmRev, isJapanese,
   };
   cachedClassEntities = items;
   return items;
@@ -1954,11 +1985,14 @@ function getDataEntities(app) {
   if (
     cachedDataRef
     && cachedDataRef.regions === regions
+    && matchesCollectionSnapshot(regions, cachedDataRef.regionsSnap)
     && cachedDataRef.symbols === symbols
     && cachedDataRef.symbolsGen === symbolsGen
     && cachedDataRef.program === program
     && cachedDataRef.structs === structs
+    && matchesCollectionSnapshot(structs, cachedDataRef.structsSnap)
     && cachedDataRef.schemas === schemas
+    && matchesCollectionSnapshot(schemas, cachedDataRef.schemasSnap)
     && cachedDataRef.isJapanese === isJapanese
     && cachedDataEntities
   ) {
@@ -1973,6 +2007,7 @@ function getDataEntities(app) {
     try {
       const globals = findGlobals(app.symbols, app.program || null, regions, { limit: 400 });
       for (const g of globals) {
+        if (!g) continue;
         const name = g.readable || (g.addr != null ? addressText(g.addr) : 'global');
         if (seen.has('global:' + g.addr)) continue;
         seen.add('global:' + g.addr);
@@ -2016,6 +2051,7 @@ function getDataEntities(app) {
 
   if (Array.isArray(schemas)) {
     for (const sch of schemas) {
+      if (!sch) continue;
       const files = sch.files?.join(', ') || '';
       const name = files || (sch.loader != null ? addressText(sch.loader) : 'table');
       if (seen.has('table:' + name)) continue;
@@ -2048,7 +2084,7 @@ function getDataEntities(app) {
     });
   }
 
-  cachedDataRef = { regions, symbols, symbolsGen, program, structs, schemas, isJapanese };
+  cachedDataRef = { regions, regionsSnap: snapshotCollection(regions), symbols, symbolsGen, program, structs, structsSnap: snapshotCollection(structs), schemas, schemasSnap: snapshotCollection(schemas), isJapanese };
   cachedDataEntities = items;
   return items;
 }
@@ -2082,6 +2118,7 @@ function getExternalEntities(app) {
     && cachedExternalDescriptor.slice === slice
     && cachedExternalDescriptor.symbols === symbols
     && cachedExternalDescriptor.symbolsGen === symbolsGen
+    && matchesCollectionSnapshot(symbols?.imports, cachedExternalDescriptor.importsSnap)
     && cachedExternalDescriptor.program === program
     && cachedExternalDescriptor.isJapanese === isJapanese
     && cachedExternalItems
@@ -2092,6 +2129,7 @@ function getExternalEntities(app) {
   const items = [];
   const seen = new Set();
   for (const name of descriptor.dependencies || []) {
+    if (!name || typeof name !== 'string') continue;
     if (!seen.has('dylib:' + name)) {
       seen.add('dylib:' + name);
       items.push({
@@ -2106,6 +2144,7 @@ function getExternalEntities(app) {
   if (symbols) {
     if (Array.isArray(symbols.imports)) {
       for (const imp of symbols.imports) {
+        if (!imp) continue;
         const name = String(imp.readable || imp.name || imp);
         const rawName = String(imp.name || imp);
         if (!name || seen.has('import:' + rawName)) continue;
@@ -2122,6 +2161,7 @@ function getExternalEntities(app) {
     } else if (symbols.symbolCount) {
       const imports = importList(symbols, app.program || null);
       for (const imp of imports) {
+        if (!imp) continue;
         const name = String(imp.readable || imp.name || '');
         const rawName = String(imp.name || '');
         if (!name || seen.has('import:' + rawName)) continue;
@@ -2138,7 +2178,7 @@ function getExternalEntities(app) {
       }
     }
   }
-  cachedExternalDescriptor = { fileInfo, slice, symbols, symbolsGen, program, isJapanese };
+  cachedExternalDescriptor = { fileInfo, slice, symbols, symbolsGen, importsSnap: snapshotCollection(symbols?.imports), program, isJapanese };
   cachedExternalItems = items;
   return items;
 }

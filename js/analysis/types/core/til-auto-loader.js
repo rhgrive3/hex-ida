@@ -746,6 +746,20 @@ export function createTilAutoLoader({
 
     const loadedPacks = [];
     const mountedSlots = [];
+    const newlyMountedSlots = [];
+    const preExistingPackIds = new Set();
+    if (typeof tilPackManager.getMountedSlots === 'function') {
+      try {
+        const preSlots = tilPackManager.getMountedSlots();
+        if (preSlots && typeof preSlots === 'object') {
+          for (const slotInfo of Object.values(preSlots)) {
+            if (slotInfo?.packId) preExistingPackIds.add(slotInfo.packId);
+          }
+        }
+      } catch {
+        // Ignore snapshot errors; rollback will remain conservative.
+      }
+    }
     const errors = [];
     const failedPackIds = new Set();
 
@@ -768,7 +782,7 @@ export function createTilAutoLoader({
       }
 
       if (signal?.aborted) {
-        rollbackMounted(mountedSlots);
+        rollbackMounted(newlyMountedSlots);
         safeInvokeCallback(onProgress, {
           phase: 'til',
           status: AUTO_ANALYSIS_STATUS.ABORTED,
@@ -817,7 +831,7 @@ export function createTilAutoLoader({
         });
       } catch (err) {
         if (signal?.aborted || err?.name === 'AbortError') {
-          rollbackMounted(mountedSlots);
+          rollbackMounted(newlyMountedSlots);
           safeInvokeCallback(onProgress, {
             phase: 'til',
             status: AUTO_ANALYSIS_STATUS.ABORTED,
@@ -855,6 +869,7 @@ export function createTilAutoLoader({
       }
 
       let currentMountEntry = null;
+      let isNewlyMounted = false;
       if (res?.mounted && res?.slot) {
         let lastAccess = res.entry?.lastAccess ?? null;
         if (lastAccess == null && typeof tilPackManager.getMountedSlots === 'function') {
@@ -867,10 +882,13 @@ export function createTilAutoLoader({
           lastAccess,
           source: res.source || 'remote',
         };
+        isNewlyMounted = !res.reloaded && !preExistingPackIds.has(pack.id);
       }
 
       if (signal?.aborted) {
-        const toRollback = currentMountEntry ? [...mountedSlots, currentMountEntry] : mountedSlots;
+        const toRollback = currentMountEntry && isNewlyMounted
+          ? [...newlyMountedSlots, currentMountEntry]
+          : newlyMountedSlots;
         rollbackMounted(toRollback);
         safeInvokeCallback(onProgress, {
           phase: 'til',
@@ -891,6 +909,7 @@ export function createTilAutoLoader({
       if (currentMountEntry) {
         loadedPacks.push(pack.id);
         mountedSlots.push(currentMountEntry);
+        if (isNewlyMounted) newlyMountedSlots.push(currentMountEntry);
       } else {
         failedPackIds.add(pack.id);
         errors.push({ packId: pack.id, reason: res?.reason || 'mount-failed' });

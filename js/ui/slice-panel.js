@@ -157,6 +157,8 @@ export function createSlicePanelController(options = {}) {
       : null;
 
     const finiteOr = (val, fallback) => {
+      if (val == null || typeof val === 'boolean') return fallback;
+      if (typeof val === 'string' && val.trim() === '') return fallback;
       const n = Number(val);
       return Number.isFinite(n) && n >= 0 ? n : fallback;
     };

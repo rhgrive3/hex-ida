@@ -281,7 +281,14 @@ uint32_t hex_scan_arm64_jumptables(
             uint8_t cmp_rn = 0u;
             uint32_t imm = 0u;
             if (hex::arm64::is_cmp_imm(cw, cmp_rn, imm)) {
-              if (expected_idx == kUnknownReg || cmp_rn == expected_idx) {
+              const bool cmp_reg_ok =
+                  (expected_idx != kUnknownReg)
+                      ? (cmp_rn == expected_idx)
+                      : (has_rel_add && !has_load)
+                            ? ((add_rn != kUnknownReg && cmp_rn == add_rn) ||
+                               (add_rm != kUnknownReg && cmp_rn == add_rm))
+                            : true;
+              if (cmp_reg_ok) {
                 const uint32_t ec = is_hi ? (imm + 1u) : imm;
                 if (ec >= 2u && ec <= 4097u) {
                   has_bounds = true;

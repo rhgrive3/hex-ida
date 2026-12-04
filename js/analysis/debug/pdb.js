@@ -519,7 +519,7 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context) {
   const firstIndex = view.getUint32(8, true);
   const lastIndex = view.getUint32(12, true);
   const typeRecordBytes = view.getUint32(16, true);
-  if (headerSize < 56 || headerSize > bytes.length) {
+  if (headerSize < 56 || headerSize > bytes.length || firstIndex < 0x1000) {
     return { types, unmodelled, complete: false, firstIndex };
   }
   // The header owns the record range: record data starts at HeaderSize and
@@ -943,7 +943,14 @@ function renderTypeIndex(index, types, depth, context) {
       if (typeof sourceName !== 'string') return finish(unknownTypeDescriptor());
       const name = context.admitName([keyword, ' ', sourceName]);
       const fields = record.fieldList ? types?.get(record.fieldList) : null;
-      const fieldListOk = !record.fieldList || (fields?.kind === 'field-list' && fields.complete === true);
+      const fieldListOk = !record.fieldList
+        ? (record.memberCount == null || record.memberCount === 0)
+        : (
+          fields?.kind === 'field-list'
+          && fields.complete === true
+          && (fields.enumerators?.length ?? 0) === 0
+          && (record.memberCount == null || (fields.members?.length ?? 0) === record.memberCount)
+        );
       return finish(name == null
         ? unknownTypeDescriptor()
         : {

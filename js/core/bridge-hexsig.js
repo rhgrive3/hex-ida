@@ -146,13 +146,69 @@ export function hexsigNormalizeArm64Ex(codeBytes, flags = HEX_SIG_FLAG_CROSS_TOO
   }
 }
 
+function validateHexSigPackHeader(packBytes) {
+  const MAX_PACK_BYTES = 224 * 1024;
+  if (!(packBytes instanceof Uint8Array) || packBytes.length < 32 || packBytes.length > MAX_PACK_BYTES) {
+    return false;
+  }
+  if (packBytes[0] !== 0x48 || packBytes[1] !== 0x53 || packBytes[2] !== 0x49 || packBytes[3] !== 0x47) {
+    return false;
+  }
+  const dv = new DataView(packBytes.buffer, packBytes.byteOffset, packBytes.byteLength);
+  const version = dv.getUint16(0x04, true);
+  const archMask = dv.getUint16(0x06, true);
+  const entryCount = dv.getUint32(0x08, true);
+  const entriesOff = dv.getUint32(0x0c, true);
+  const strPoolOff = dv.getUint32(0x10, true);
+  const strPoolLen = dv.getUint32(0x14, true);
+  const totalSize = dv.getUint32(0x18, true);
+  const expectedCrc = dv.getUint32(0x1c, true);
+  if (version !== 1) return false;
+  if (archMask === 0 || (archMask & ~(HEX_SIG_ARCH_ARM64 | HEX_SIG_ARCH_X64)) !== 0) return false;
+  if (totalSize !== packBytes.length) return false;
+  if (entriesOff < 32 || (entriesOff & 7) !== 0 || entriesOff > packBytes.length) return false;
+  const entriesEnd = entriesOff + entryCount * 96;
+  if (entriesEnd > packBytes.length) return false;
+  if (strPoolOff < entriesEnd || strPoolOff > packBytes.length) return false;
+  if (strPoolLen > packBytes.length - strPoolOff) return false;
+  // FNV-1a 32-bit checksum with bytes +0x1C..+0x1F zeroed
+  let h = 0x811c9dc5;
+  for (let i = 0; i < packBytes.length; i++) {
+    const b = (i >= 0x1c && i < 0x20) ? 0 : packBytes[i];
+    h = Math.imul(h ^ b, 0x01000193) >>> 0;
+  }
+  return h === expectedCrc;
+}
+
 export function hexsigMountPack(packBytes) {
-  if (!(packBytes instanceof Uint8Array) || packBytes.length < 32) {
+  if (!validateHexSigPackHeader(packBytes)) {
     return noteFallback('invalid_pack');
   }
   const ex = getExportsSafe();
   if (!ex || typeof ex.hex_hexsig_mount !== 'function' || typeof ex.hex_type_arena_alloc_slot !== 'function') {
     return noteFallback('wasm_unavailable');
+  }
+  const canStageInScratch =
+    typeof ex.hex_engine_scratch_reset === 'function' &&
+    typeof ex.hex_engine_scratch_alloc === 'function';
+  if (canStageInScratch) {
+    try {
+      ex.hex_engine_scratch_reset();
+      const stagePtr = ex.hex_engine_scratch_alloc(packBytes.length) >>> 0;
+      if (stagePtr) {
+        new Uint8Array(ex.memory.buffer, stagePtr, packBytes.length).set(packBytes);
+        const st = ex.hex_hexsig_mount(stagePtr, packBytes.length);
+        if (st !== HEX_OK) {
+          return noteFallback(`mount_status_${st}`);
+        }
+        recordWasmCall(DOMAIN);
+        return true;
+      }
+    } catch {
+      return noteFallback('wasm_exception');
+    } finally {
+      try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_mount_reset'); }
+    }
   }
   try {
     if (typeof ex.hex_type_arena_reset_slot === 'function') {

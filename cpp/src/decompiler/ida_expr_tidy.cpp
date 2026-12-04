@@ -423,6 +423,8 @@ static uint32_t strip_sink_ptr_u64(TidyCtx& c, uint32_t nid) {
 }
 
 // `tidyBin(op, l, r)` (ida-expr.js L1853-2144)
+static bool g_under_bitnot = false;
+
 static uint32_t tidy_bin(TidyCtx& c, Str op, uint32_t l, uint32_t r) {
   if (op.eq_c(">>") || op.eq_c("<<")) {
     if (is_zero_var(c, l) && c.pool.nodes[r].kind == NK_NUM) {
@@ -491,7 +493,7 @@ static uint32_t tidy_bin(TidyCtx& c, Str op, uint32_t l, uint32_t r) {
       if (c.pool.nodes[le].kind == NK_BIN && c.pool.nodes[le].text.eq_c("&")) {
         Type ct = parse_type_arena(c.arena, c.pool.nodes[l].text);
         Type et = c.type_of(le, nullptr);
-        if (is_int(ct) && ct.w == 32u && is_int(et) && et.w == 32u) {
+        if (is_int(ct) && ct.w == 32u && is_int(et) && et.w == 32u && (ct.s || !et.s)) {
           NumVal mv = (c.pool.nodes[c.pool.nodes[le].b].kind == NK_NUM)
               ? parse_num_val(c.pool.nodes[c.pool.nodes[le].b].text)
               : ((c.pool.nodes[c.pool.nodes[le].a].kind == NK_NUM)
@@ -760,6 +762,7 @@ static uint32_t tidy_bin(TidyCtx& c, Str op, uint32_t l, uint32_t r) {
   // C1, C2, C3: `&` rules
   if (op.eq_c("&")) {
     auto strip_u64_rsh = [&](uint32_t sh, uint32_t mask) -> uint32_t {
+      if (g_under_bitnot) return sh;
       if (c.pool.nodes[mask].kind != NK_NUM) return sh;
       NumVal mv = parse_num_val(c.pool.nodes[mask].text);
       if (!mv.valid || mv.overflow_u64 || mv.val >= (1ULL << 32)) return sh;
@@ -1122,7 +1125,11 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
       uint32_t tr = tidy_node(c, n.b, n.text.eq_c("<<") ? 0u : w, depth + 1u);
       out = c.pool.make_bin(n.text, tl, tr);
     } else {
-      out = c.pool.make_un(n.text, tidy_node(c, n.a, w, depth + 1u));
+      bool prev_bn = g_under_bitnot;
+      if (n.text.eq_c("~")) g_under_bitnot = true;
+      uint32_t inner_u = tidy_node(c, n.a, w, depth + 1u);
+      g_under_bitnot = prev_bn;
+      out = c.pool.make_un(n.text, inner_u);
     }
     Type tb = c.type_of(nid, nullptr);
     Type ta = c.type_of(out, nullptr);
@@ -1326,7 +1333,10 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
 
   switch (n.kind) {
     case NK_UN: {
+      bool prev_bn = g_under_bitnot;
+      if (n.text.eq_c("~")) g_under_bitnot = true;
       uint32_t inner = tidy_node(c, n.a, 0u, depth + 1u);
+      g_under_bitnot = prev_bn;
       if (n.text.eq_c("!")) inner = strip_bool_cond_cast(c, inner);
       return c.pool.make_un(n.text, inner);
     }
@@ -1553,7 +1563,7 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
                         (et.k == TK_UNKNOWN && c.pool.nodes[ae].kind == NK_CALL) ||
                         (!ct.s && is_cur_u32(c, ae)) ||
                         (ct.s && is_cur_i32(c, ae));
-            if (!drop && is_int(et) &&
+            if (!drop && is_int(et) && et.w <= 32u &&
                 fmt_idx >= 0 && static_cast<int32_t>(k) > fmt_idx) {
               uint32_t si = k - static_cast<uint32_t>(fmt_idx) - 1u;
               if (si < fmt_spec_cnt && fmt_is_32[si]) drop = true;
@@ -1641,7 +1651,8 @@ static uint32_t strip_same_width_eq_casts(TidyCtx& c, uint32_t nid, uint32_t dep
           Type ct = parse_type_arena(c.arena, c.pool.nodes[side].text);
           Type it = c.type_of(c.pool.nodes[side].a, nullptr);
           Type rt = c.type_of(other, nullptr);
-          if (is_int(ct) && is_int(it) && ct.w == it.w && (!is_int(rt) || rt.w <= ct.w)) {
+          if (is_int(ct) && is_int(it) && ct.w == it.w &&
+              (ct.s == it.s || (ct.w >= 32u && is_int(rt) && rt.w <= ct.w))) {
             return c.pool.nodes[side].a;
           }
           return side;

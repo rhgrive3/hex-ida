@@ -949,6 +949,7 @@ export function buildManagedTypeConstraintGraph(methodInfo, options = {}) {
     const params = methodInfo.paramTypes || methodInfo.params;
     for (let i = 0; i < params.length; i++) {
       const pType = params[i];
+      if (pType == null) continue;
       graph.addHardConstraint({
         kind: 'runtime-metadata-type',
         origin: 'binary-evidence',
@@ -965,7 +966,7 @@ export function buildManagedTypeConstraintGraph(methodInfo, options = {}) {
   // 2. Debug metadata / heuristics -> Soft evidence (never elevated to hard constraints)
   if (Array.isArray(methodInfo.debugLocalVariables)) {
     for (const d of methodInfo.debugLocalVariables) {
-      if (d.name || d.signature || d.type) {
+      if (d && typeof d === 'object' && (d.name || d.signature || d.type)) {
         graph.addSoftEvidence({
           kind: 'signature-candidate',
           origin: 'heuristic',

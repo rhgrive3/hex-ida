@@ -1236,7 +1236,10 @@ export function projectNode(node, context) {
       inst.op = V1_OP.STORE; inst.sub = null; inst.dst = null;
       const addressValueId = node.memory.addressExpr.valueId;
       const addressValue = valuesById.get(addressValueId) ?? null;
-      const stored = inputValues.filter((value) => value !== addressValue);
+      const addressInputIndex = addressValue == null ? -1 : inputValues.indexOf(addressValue);
+      const stored = addressInputIndex === -1
+        ? inputValues.slice()
+        : inputValues.filter((_, index) => index !== addressInputIndex);
       attachArgs(inst, stored);
       if (addressValue) addUse(addressValue, inst);
       inst.addr = projectLegacyAddressWithTruncView(addressValueId, node.memory, context);
@@ -1251,7 +1254,11 @@ export function projectNode(node, context) {
       if (inst.addr.base && inst.addr.base !== addressValue) addUse(inst.addr.base, inst);
       if (inst.addr.index) addUse(inst.addr.index, inst);
       const storeWidthBits = Number(node.memory.widthBits || 0);
-      const storedValueIds = (node.inputs || []).filter((id) => id !== addressValueId);
+      const rawStoreInputs = node.inputs || [];
+      const addressIdIndex = rawStoreInputs.indexOf(addressValueId);
+      const storedValueIds = addressIdIndex === -1
+        ? rawStoreInputs.slice()
+        : rawStoreInputs.filter((_, index) => index !== addressIdIndex);
       const isScalarFpStore = (storeWidthBits === 32 || storeWidthBits === 64) && (
         attrs.float === true
         || opMeta.float === true

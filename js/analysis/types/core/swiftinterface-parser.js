@@ -51,11 +51,12 @@ function mapSwiftTypeToHex(typeStr, typeNameToTid) {
     .replace(/!$/, '')
     .trim();
   if (!clean) return makeHexTypeId({ baseTilId: TIL_PRIM.VOID });
-  if (SWIFT_TYPE_MAP.has(clean)) return SWIFT_TYPE_MAP.get(clean);
-  if (clean.startsWith('UnsafePointer<')) {
+  const unqualified = clean.startsWith('Swift.') ? clean.slice(6) : clean;
+  if (SWIFT_TYPE_MAP.has(unqualified)) return SWIFT_TYPE_MAP.get(unqualified);
+  if (unqualified.startsWith('UnsafePointer<')) {
     return hexPtr(TIL_PRIM.VOID, { isConst: true });
   }
-  if (clean.startsWith('UnsafeMutablePointer<')) {
+  if (unqualified.startsWith('UnsafeMutablePointer<')) {
     return hexPtr(TIL_PRIM.VOID);
   }
   const baseName = clean.split('<')[0].split('.').pop();

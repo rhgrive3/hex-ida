@@ -20,7 +20,7 @@ const COMPLETENESS_EN = Object.freeze({
 });
 function completenessLabel(value) {
   const table = isJa() ? COMPLETENESS_JA : COMPLETENESS_EN;
-  return table[value] ?? value;
+  return Object.hasOwn(table, value) ? table[value] : value;
 }
 
 function functionName(value, address) {

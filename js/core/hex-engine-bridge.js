@@ -3650,9 +3650,16 @@ export function replaceVoidTailReturn(text, oldCall, newCall, tailRetStmt) {
         const newBytes = textEncoder.encode(String(newCall ?? ''));
         const retBytes = textEncoder.encode(String(tailRetStmt ?? ''));
         let matchCount = 0;
-        for (let pos = 0; (pos = text.indexOf(cleanOld, pos)) !== -1; pos += cleanOld.length) matchCount += 1;
+        let extraIndentBytes = 0;
+        for (let pos = 0; (pos = text.indexOf(cleanOld, pos)) !== -1; pos += cleanOld.length) {
+          matchCount += 1;
+          const lineStart = text.lastIndexOf('\n', pos) + 1;
+          let wsEnd = lineStart;
+          while (wsEnd < pos && (text.charCodeAt(wsEnd) === 32 || text.charCodeAt(wsEnd) === 9)) wsEnd += 1;
+          extraIndentBytes += (wsEnd - lineStart) * 2 + 16;
+        }
         const perMatchGrowth = Math.max(0, newBytes.length + retBytes.length + 32 - oldBytes.length);
-        const outCap = srcBytes.length + Math.max(4096, matchCount * perMatchGrowth + 128);
+        const outCap = srcBytes.length + Math.max(4096, matchCount * perMatchGrowth + extraIndentBytes + 128);
         if (srcBytes.length + oldBytes.length + newBytes.length + retBytes.length + outCap + 64 <= 1024 * 1024) {
           resetEngineScratch(ex);
           const srcPtr = allocEngineScratch(ex, Math.max(1, srcBytes.length));
@@ -3682,10 +3689,15 @@ export function replaceVoidTailReturn(text, oldCall, newCall, tailRetStmt) {
               recordWasmCall('analysis');
               return decoded;
             }
+            noteFallback('analysis', `void_tail_status_${rc}`);
+          } else {
+            noteFallback('analysis', 'void_tail_oom');
           }
+        } else {
+          noteFallback('analysis', 'void_tail_budget');
         }
-      } catch {
-        // Fall through to JS fallback
+      } catch (err) {
+        noteFallback('analysis', 'wasm_exception', err);
       }
     }
   }

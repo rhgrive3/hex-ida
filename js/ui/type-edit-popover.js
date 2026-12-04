@@ -1023,7 +1023,19 @@ export function renderTypeEditPopover(controller, options = {}) {
   root.appendChild(header);
   root.appendChild(form);
 
+  let lastTargetKey = null;
   function sync(snap) {
+    const nextTargetKey = snap.target
+      ? `${snap.target.kind}|${snap.target.va}|${snap.target.notesKey ?? ''}|${snap.target.name ?? ''}`
+      : '';
+    if (lastTargetKey !== null && (nextTargetKey !== lastTargetKey || !snap.open)) {
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      pendingDraft = null;
+    }
+    lastTargetKey = nextTargetKey;
     root.setAttribute('data-open', snap.open ? 'true' : 'false');
     if (snap.target) {
       targetBadge.textContent = `${snap.target.kind}: ${snap.target.name} @ ${snap.target.va}`;

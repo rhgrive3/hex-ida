@@ -574,7 +574,7 @@ function memberFactsConflict(left, right, key = null) {
   return false;
 }
 
-function aggregateMembersConflict(aMembers, bMembers) {
+function aggregateMembersConflict(aMembers, bMembers, { isUnion = false } = {}) {
   // Preserve exact/canonically-equivalent member sets, including legacy
   // descriptors whose nested layout is incomplete. Once the sets differ,
   // however, compatibility needs interval evidence; an unknown interval must
@@ -614,11 +614,13 @@ function aggregateMembersConflict(aMembers, bMembers) {
       return left.canonical < right.canonical ? -1 : left.canonical > right.canonical ? 1 : 0;
     });
 
-    // A differing aggregate claim cannot safely add facts to an already
-    // internally-overlapping set without a union/overlay model. Exact-equal
-    // sets returned above; otherwise keep the previous fail-closed behavior.
-    for (let index = 1; index < prepared.length; index += 1) {
-      if (prepared[index - 1].end > prepared[index].start) return null;
+    if (!isUnion) {
+      // A differing aggregate claim cannot safely add facts to an already
+      // internally-overlapping set without a union/overlay model. Exact-equal
+      // sets returned above; otherwise keep the previous fail-closed behavior.
+      for (let index = 1; index < prepared.length; index += 1) {
+        if (prepared[index - 1].end > prepared[index].start) return null;
+      }
     }
     return prepared;
   };
@@ -626,6 +628,31 @@ function aggregateMembersConflict(aMembers, bMembers) {
   const aPrepared = prepare(aMembers);
   const bPrepared = prepare(bMembers);
   if (aPrepared == null || bPrepared == null) return true;
+
+  if (isUnion) {
+    // Union alternatives legitimately overlap at offset 0. Only members that
+    // claim the same member identity (fieldName/name) can conflict with each
+    // other on offset, size, alignment, memberType, or member facts.
+    const byName = new Map();
+    for (const entry of [...aPrepared, ...bPrepared]) {
+      const name = entry.member.fieldName ?? entry.member.name ?? null;
+      if (name == null) continue;
+      const existing = byName.get(name);
+      if (!existing) {
+        byName.set(name, entry);
+        continue;
+      }
+      if (existing.canonical === entry.canonical) continue;
+      if (existing.start !== entry.start) return true;
+      if (existing.size !== entry.size) return true;
+      if (existing.member.alignBytes != null && entry.member.alignBytes != null
+        && numericValuesDiffer(existing.member.alignBytes, entry.member.alignBytes)) return true;
+      if (memberFactsConflict(existing.member, entry.member)) return true;
+      if (existing.member.memberType != null && entry.member.memberType != null
+        && memberTypesConflict(existing.member.memberType, entry.member.memberType)) return true;
+    }
+    return false;
+  }
 
   // Both lists are now canonical, deduplicated, and non-overlapping within
   // themselves, so a two-pointer sweep checks every cross-list overlap in
@@ -859,6 +886,13 @@ export function claimsConflict(left, right) {
     // is compatible. Its extent and alignment are still hard layout facts;
     // compare those before the member-type early return so a width mismatch
     // cannot be laundered as a compatible type claim (#4423).
+    const isUnion = aKind === 'union' || bKind === 'union';
+    if (isUnion && a.offset != null && b.offset != null) {
+      const aName = a.fieldName ?? a.name ?? null;
+      const bName = b.fieldName ?? b.name ?? null;
+      if (aName != null && bName != null && aName !== bName) return false;
+      if (aName == null && bName == null) return false;
+    }
     const sameOffset = a.offset != null && b.offset != null
       && !numericValuesDiffer(a.offset, b.offset);
     if (sameOffset) {
@@ -878,15 +912,15 @@ export function claimsConflict(left, right) {
       return false;
     }
     if (a.members != null && b.members != null) {
-      return aggregateMembersConflict(a.members, b.members);
+      return aggregateMembersConflict(a.members, b.members, { isUnion });
     }
     if (a.members != null && b.offset != null) {
       if (Array.isArray(a.members) && a.members.length === 0) return false;
-      return aggregateMembersConflict(a.members, [b]);
+      return aggregateMembersConflict(a.members, [b], { isUnion });
     }
     if (b.members != null && a.offset != null) {
       if (Array.isArray(b.members) && b.members.length === 0) return false;
-      return aggregateMembersConflict([a], b.members);
+      return aggregateMembersConflict([a], b.members, { isUnion });
     }
     if (a.offset != null && b.offset != null && !numericValuesDiffer(a.offset, b.offset)) {
       return canonicalDescriptorString('structural', a) !== canonicalDescriptorString('structural', b);

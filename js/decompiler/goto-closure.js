@@ -205,18 +205,19 @@ function indentOf(line) {
  * Scans code-only braces in `text` without allocating an intermediate stripped
  * string, updating `braceStack` and returning `{ seq, opener, hasOpenBrace }`.
  */
-function scanLineBraces(text, braceStack) {
+function scanLineBraces(text, braceStack, prevSigText = null) {
   let seq = null;
   let opener = null;
   let hasOpenBrace = false;
   const len = text.length;
+  const openerForOpenBrace = (pos) => (prevSigText && text.slice(0, pos).trim() === '' ? prevSigText : text);
 
   // Fast path: no quotes and no comments on this line.
   if (!text.includes('"') && !text.includes("'") && !text.includes('/')) {
     for (let i = 0; i < len; i += 1) {
       const ch = text.charCodeAt(i);
       if (ch === 123 /* '{' */) {
-        braceStack.push(text);
+        braceStack.push(openerForOpenBrace(i));
         hasOpenBrace = true;
         (seq ??= []).push(1);
       } else if (ch === 125 /* '}' */) {
@@ -258,7 +259,7 @@ function scanLineBraces(text, braceStack) {
       inQuote = ch;
       continue;
     } else if (ch === 123 /* '{' */) {
-      braceStack.push(text);
+      braceStack.push(openerForOpenBrace(i));
       hasOpenBrace = true;
       (seq ??= []).push(1);
     } else if (ch === 125 /* '}' */) {
@@ -324,6 +325,7 @@ function analyzeLines(lines) {
     occurrences: new Map(), labelAt: new Map(), jumpsTo: new Map(),
   };
   const braceStack = [];
+  let lastSigText = null;
   for (let index = 0; index < count; index += 1) {
     info.steps += 1;
     const line = lines[index];
@@ -335,7 +337,7 @@ function analyzeLines(lines) {
     let opener = null;
     let hasOpenBrace = false;
     if (mayCarryBraces(text)) {
-      const scanned = scanLineBraces(text, braceStack);
+      const scanned = scanLineBraces(text, braceStack, lastSigText);
       opener = scanned.opener;
       hasOpenBrace = scanned.hasOpenBrace;
       info.braceCache[index] = scanned.seq;
@@ -389,6 +391,7 @@ function analyzeLines(lines) {
     else if (transparent) info.walk[index] = hasOpenBrace ? WALK_STOP : WALK_SKIP;
     else info.walk[index] = WALK_STOP;
     if (info.walk[index] === WALK_STOP) info.walkStops.push(index);
+    if (!info.blank[index] && !info.comment[index]) lastSigText = text;
   }
   let previous = -1;
   for (let index = 0; index < count; index += 1) {

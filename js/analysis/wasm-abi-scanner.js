@@ -336,7 +336,7 @@ function decodeLdpStpStackDispJs(w) {
   let imm7 = (w >>> 15) & 0x7F;
   if (imm7 & 0x40) imm7 |= ~0x7F;
   const disp = imm7 * elemBytes;
-  return { isLoad, isFp, rn, rt, rt2, disp, pairBytes };
+  return { isLoad, isFp, rn, rt, rt2, disp, pairBytes, mode };
 }
 
 function inferArm64AbiJs(u8, outerTruncated) {
@@ -391,13 +391,20 @@ function inferArm64AbiJs(u8, outerTruncated) {
       }
     }
 
+    let calleeSaveSpillMask = 0;
     const mem = decodeImmMem(w);
     if (mem) {
+      if (mem.isStore && mem.rn === 31 && mem.idxMode === 3 && mem.disp < 0) {
+        stackFrameBytes = (stackFrameBytes + (-mem.disp)) >>> 0;
+      }
       if (!mem.isStore) {
-        recordStackArgLoad(mem.rn, mem.disp, mem.width);
+        const effDisp = mem.isPostIndex ? 0 : mem.disp;
+        recordStackArgLoad(mem.rn, effDisp, mem.width);
       } else if (mem.rn === 31 || (mem.rn === 29 && hasFrame)) {
         if (!mem.isFloat && mem.rt < 8 && (writtenGp & (1 << mem.rt)) === 0) {
           gpSavedToStack = (gpSavedToStack | (1 << mem.rt)) >>> 0;
+        } else if (!mem.isFloat && mem.rt >= 19 && mem.rt <= 28) {
+          calleeSaveSpillMask = (calleeSaveSpillMask | (1 << mem.rt)) >>> 0;
         } else if (mem.isFloat && mem.rt < 8 && (writtenFp & (1 << mem.rt)) === 0) {
           fpSavedToStack = (fpSavedToStack | (1 << mem.rt)) >>> 0;
         }
@@ -405,12 +412,18 @@ function inferArm64AbiJs(u8, outerTruncated) {
     } else {
       const ldp = decodeLdpStpStackDispJs(w);
       if (ldp) {
+        if (!ldp.isLoad && ldp.rn === 31 && ldp.mode === 3 && ldp.disp < 0) {
+          stackFrameBytes = (stackFrameBytes + (-ldp.disp)) >>> 0;
+        }
         if (ldp.isLoad) {
-          recordStackArgLoad(ldp.rn, ldp.disp, ldp.pairBytes);
+          const effDisp = ldp.mode === 1 ? 0 : ldp.disp;
+          recordStackArgLoad(ldp.rn, effDisp, ldp.pairBytes);
         } else if (ldp.rn === 31 || (ldp.rn === 29 && hasFrame)) {
           if (!ldp.isFp) {
             if (ldp.rt < 8 && (writtenGp & (1 << ldp.rt)) === 0) gpSavedToStack = (gpSavedToStack | (1 << ldp.rt)) >>> 0;
             if (ldp.rt2 < 8 && (writtenGp & (1 << ldp.rt2)) === 0) gpSavedToStack = (gpSavedToStack | (1 << ldp.rt2)) >>> 0;
+            if (ldp.rt >= 19 && ldp.rt <= 28) calleeSaveSpillMask = (calleeSaveSpillMask | (1 << ldp.rt)) >>> 0;
+            if (ldp.rt2 >= 19 && ldp.rt2 <= 28) calleeSaveSpillMask = (calleeSaveSpillMask | (1 << ldp.rt2)) >>> 0;
           } else {
             if (ldp.rt < 8 && (writtenFp & (1 << ldp.rt)) === 0) fpSavedToStack = (fpSavedToStack | (1 << ldp.rt)) >>> 0;
             if (ldp.rt2 < 8 && (writtenFp & (1 << ldp.rt2)) === 0) fpSavedToStack = (fpSavedToStack | (1 << ldp.rt2)) >>> 0;
@@ -423,14 +436,15 @@ function inferArm64AbiJs(u8, outerTruncated) {
     const liveGpRead = (ru.gpRead & (~writtenGp >>> 0)) >>> 0;
     const liveFpRead = (ru.fpRead & (~writtenFp >>> 0)) >>> 0;
     const liveGpBase = (ru.gpBaseRead & (~writtenGp >>> 0)) >>> 0;
+    const swiftLiveRead = (liveGpRead & (~calleeSaveSpillMask >>> 0)) >>> 0;
 
     gpArgMask = (gpArgMask | (liveGpRead & 0xFF)) >>> 0;
     fpArgMask = (fpArgMask | (liveFpRead & 0xFF)) >>> 0;
     gpPtrMask = (gpPtrMask | (liveGpBase & 0xFF)) >>> 0;
     if ((liveGpBase & (1 << 8)) !== 0) hasX8Sret = true;
-    if ((liveGpRead & (1 << 20)) !== 0) hasSwiftSelf = true;
-    if ((liveGpRead & (1 << 21)) !== 0) hasSwiftError = true;
-    if ((liveGpRead & (1 << 22)) !== 0) hasSwiftAsync = true;
+    if ((swiftLiveRead & (1 << 20)) !== 0) hasSwiftSelf = true;
+    if ((swiftLiveRead & (1 << 21)) !== 0) hasSwiftError = true;
+    if ((swiftLiveRead & (1 << 22)) !== 0) hasSwiftAsync = true;
 
     writtenGp = (writtenGp | ru.gpWrite) >>> 0;
     writtenFp = (writtenFp | ru.fpWrite) >>> 0;

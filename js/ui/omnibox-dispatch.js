@@ -30,12 +30,15 @@ function clipNote(val) {
 }
 
 function safeBigInt(val) {
-  if (typeof val === 'bigint') return val;
-  if (typeof val === 'number') return Number.isSafeInteger(val) ? BigInt(val) : null;
+  if (typeof val === 'bigint') return val >= 0n ? val : null;
+  if (typeof val === 'number') return Number.isSafeInteger(val) && val >= 0 ? BigInt(val) : null;
   if (typeof val === 'string') {
     const trimmed = val.trim();
     if (!trimmed) return null;
-    try { return BigInt(trimmed); } catch { return null; }
+    try {
+      const parsed = BigInt(trimmed);
+      return parsed >= 0n ? parsed : null;
+    } catch { return null; }
   }
   return null;
 }

@@ -48,9 +48,11 @@ function workerLookup(file, slide, runtimeAddress, { signal, timeoutMs = 30000 }
         reject(new Error('dyld runtime lookup timed out'));
       }, timeoutMs);
     }
+    const requestId = 1;
     worker.onmessage = (event) => {
       if (settled) return;
       const message = event.data || {};
+      if (message.id !== requestId) return;
       cleanup();
       if (message.ok) resolve(message);
       else reject(new Error(message.error || 'dyld runtime lookup failed'));
@@ -66,7 +68,7 @@ function workerLookup(file, slide, runtimeAddress, { signal, timeoutMs = 30000 }
       reject(new Error('dyld runtime worker message error'));
     };
     try {
-      worker.postMessage({ id:1, file, slide:String(slide), address:String(runtimeAddress) });
+      worker.postMessage({ id:requestId, file, slide:String(slide), address:String(runtimeAddress) });
     } catch (error) {
       cleanup();
       reject(error);

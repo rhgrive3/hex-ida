@@ -310,7 +310,7 @@ export function progressView(body, onCancel = null, { note = '' } = {}) {
         deep:pick('有力な関数を詳しく読んでいます…', 'Reading strong candidates…'),
         done:pick('結果をまとめています…', 'Summarising results…'),
       };
-      const nextLabel = names[phase] || pick('解析しています…', 'Analysing…');
+      const nextLabel = Object.hasOwn(names, phase) ? names[phase] : pick('解析しています…', 'Analysing…');
       const index = analysisStepIndex(phase);
       if (index >= 0 && index >= bestIndex) {
         bestIndex = index;
@@ -426,7 +426,12 @@ export function showCandidates(app, goal) {
     appendCompleteness(host, result, {
       app,
       onContinue: async () => {
-        await investigationServiceFor(app).continueStrings?.({ signal:controller.signal }).catch(() => {});
+        try {
+          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal });
+        } catch (err) {
+          if (controller.signal.aborted || err?.name === 'AbortError') return;
+        }
+        if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
         sheet.destroy();
         showCandidates(app, goal);
       },
@@ -565,7 +570,12 @@ export function showOverview(app) {
     appendCompleteness(host, result, {
       app,
       onContinue: async () => {
-        await investigationServiceFor(app).continueStrings?.({ signal:controller.signal }).catch(() => {});
+        try {
+          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal });
+        } catch (err) {
+          if (controller.signal.aborted || err?.name === 'AbortError') return;
+        }
+        if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
         sheet.destroy();
         showOverview(app);
       },

@@ -659,8 +659,12 @@ export class V6Workbench {
 
     this.typeEditController = createTypeEditPopoverController({
       history: {
-        canUndo: () => (typeof this.app?.canUndoEdit === 'function' ? this.app.canUndoEdit() : this.typeTx.canUndo()),
-        canRedo: () => (typeof this.app?.canRedoEdit === 'function' ? this.app.canRedoEdit() : this.typeTx.canRedo()),
+        canUndo: () => (typeof this.app?.canUndoEdit === 'function'
+          ? this.app.canUndoEdit()
+          : Boolean(this.typeTx.undoStack?.some((tx) => tx?.label === 'type-edit'))),
+        canRedo: () => (typeof this.app?.canRedoEdit === 'function'
+          ? this.app.canRedoEdit()
+          : Boolean(this.typeTx.redoStack?.some((tx) => tx?.label === 'type-edit'))),
         undoDepth: () => (this.app?._undoStack?.length ?? 0) + (this.typeTx.undoStack?.length ?? 0),
         redoDepth: () => (this.app?._redoStack?.length ?? 0) + (this.typeTx.redoStack?.length ?? 0),
         undo: () => {
@@ -672,7 +676,23 @@ export class V6Workbench {
           for (let i = (this.typeTx.undoStack?.length ?? 0) - 1; i >= 0; i--) {
             const tx = this.typeTx.undoStack[i];
             if (tx?.label === 'type-edit') {
+              this.typeTx.undoStack.splice(i, 1);
+              this.typeTx.redoStack.push(tx);
               this._applyNotesDelta(tx, 'undo');
+              const noteEntry = tx.deltas?.notesDelta?.[0];
+              const pinEntry = tx.deltas?.pinMaskDelta?.[0];
+              if (noteEntry?.key) {
+                const addrPart = String(noteEntry.key).includes(':') ? String(noteEntry.key).split(':')[0] : String(noteEntry.key);
+                const vaHex = normalizeVaHex(addrPart) || String(noteEntry.key);
+                this.app?._pseudocodeCache?.delete?.(vaHex);
+                this.typeEditController?.syncFromExternal?.({
+                  va: vaHex,
+                  notesKey: String(noteEntry.key),
+                  currentType: noteEntry.before ?? '',
+                  persistedType: noteEntry.before ?? null,
+                  pinned: Boolean(pinEntry?.before),
+                });
+              }
               this._emitNotesDeltaTypeChange(tx, 'undo');
               this._notifyUndoStateChanged();
               return { ok: true };
@@ -686,6 +706,31 @@ export class V6Workbench {
           }
           const topRedo = this.typeTx.redoStack?.[this.typeTx.redoStack.length - 1];
           if (topRedo?.label === 'type-edit') return this.redoTypeEdit();
+          for (let i = (this.typeTx.redoStack?.length ?? 0) - 1; i >= 0; i--) {
+            const tx = this.typeTx.redoStack[i];
+            if (tx?.label === 'type-edit') {
+              this.typeTx.redoStack.splice(i, 1);
+              this.typeTx.undoStack.push(tx);
+              this._applyNotesDelta(tx, 'redo');
+              const noteEntry = tx.deltas?.notesDelta?.[0];
+              const pinEntry = tx.deltas?.pinMaskDelta?.[0];
+              if (noteEntry?.key) {
+                const addrPart = String(noteEntry.key).includes(':') ? String(noteEntry.key).split(':')[0] : String(noteEntry.key);
+                const vaHex = normalizeVaHex(addrPart) || String(noteEntry.key);
+                this.app?._pseudocodeCache?.delete?.(vaHex);
+                this.typeEditController?.syncFromExternal?.({
+                  va: vaHex,
+                  notesKey: String(noteEntry.key),
+                  currentType: noteEntry.after ?? '',
+                  persistedType: noteEntry.after ?? null,
+                  pinned: Boolean(pinEntry?.after),
+                });
+              }
+              this._emitNotesDeltaTypeChange(tx, 'redo');
+              this._notifyUndoStateChanged();
+              return { ok: true };
+            }
+          }
           return { ok: false, reason: 'nothing-to-redo' };
         },
       },
@@ -1725,17 +1770,36 @@ export class V6Workbench {
       overlayAc.abort();
     };
     let mounted = null;
+    let focusRestored = false;
+    const restoreFocus = (activeBeforeClose) => {
+      if (focusRestored) return;
+      focusRestored = true;
+      const wasInsideOrLost = !activeBeforeClose || activeBeforeClose === doc.body || activeBeforeClose === doc.documentElement
+        || (mounted?.element && typeof mounted.element.contains === 'function' && mounted.element.contains(activeBeforeClose));
+      const activeAfterClose = doc.activeElement;
+      const focusMovedExplicitly = activeAfterClose && activeAfterClose !== doc.body && activeAfterClose !== doc.documentElement
+        && activeAfterClose !== activeBeforeClose
+        && (!mounted?.element || typeof mounted.element.contains !== 'function' || !mounted.element.contains(activeAfterClose));
+      const targetFocus = previousFocus && (!mounted?.element || typeof mounted.element.contains !== 'function' || !mounted.element.contains(previousFocus))
+        ? previousFocus
+        : null;
+      if (wasInsideOrLost && !focusMovedExplicitly && targetFocus && targetFocus.isConnected !== false && typeof targetFocus.focus === 'function') {
+        try { targetFocus.focus({ preventScroll: true }); } catch { recordFallback('v6-workbench-bridge:catch_L1758'); }
+      }
+    };
     mounted = renderFn(controller, {
       document: doc,
       container,
       ...options,
       onClose: () => {
+        const activeBeforeClose = doc.activeElement;
         teardownOverlay();
         if (this._activePopoverKind === kind) {
           this._activePopoverCleanup = null;
           this._activePopoverKind = null;
         }
         invokeUserOnClose();
+        restoreFocus(activeBeforeClose);
       },
     });
     if (
@@ -1760,9 +1824,6 @@ export class V6Workbench {
         this.closeActivePopover();
       }, { signal: overlayAc.signal, capture: true });
     }
-    const prevFocus = doc.activeElement && (!mounted?.element || typeof mounted.element.contains !== 'function' || !mounted.element.contains(doc.activeElement))
-      ? doc.activeElement
-      : null;
     const focusTarget = mounted?.element?.querySelector?.('input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])')
       || mounted?.element;
     if (focusTarget && typeof focusTarget.focus === 'function') {
@@ -1770,19 +1831,11 @@ export class V6Workbench {
     }
     this._activePopoverCleanup = () => {
       const activeBeforeClose = doc.activeElement;
-      const wasInsideOrLost = !activeBeforeClose || activeBeforeClose === doc.body || activeBeforeClose === doc.documentElement
-        || (mounted?.element && typeof mounted.element.contains === 'function' && mounted.element.contains(activeBeforeClose));
       teardownOverlay();
       mounted?.destroy?.();
       controller?.close?.();
       invokeUserOnClose();
-      const activeAfterClose = doc.activeElement;
-      const focusMovedExplicitly = activeAfterClose && activeAfterClose !== doc.body && activeAfterClose !== doc.documentElement
-        && activeAfterClose !== activeBeforeClose
-        && (!mounted?.element || typeof mounted.element.contains !== 'function' || !mounted.element.contains(activeAfterClose));
-      if (wasInsideOrLost && !focusMovedExplicitly && prevFocus && prevFocus.isConnected !== false && typeof prevFocus.focus === 'function') {
-        try { prevFocus.focus({ preventScroll: true }); } catch { recordFallback('v6-workbench-bridge:catch_L1758'); }
-      }
+      restoreFocus(activeBeforeClose);
     };
     return { kind, controller, mounted: true, view: mounted };
   }

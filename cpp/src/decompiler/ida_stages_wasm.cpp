@@ -138,7 +138,7 @@ __attribute__((noinline)) static int32_t webs_run_rd_impl(const HexWebsRdArgs* a
       if (d >= 0) {
         if (!a->def_var) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
         uint32_t ud = static_cast<uint32_t>(d);
-        if ((ud >> 5) >= W) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
+        if (ud >= a->def_count || (ud >> 5) >= W) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
         uint32_t vi = a->def_var[ud];
         if (vi >= V) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
         uint32_t m_off = vi * W;
@@ -626,6 +626,15 @@ __attribute__((noinline)) static int32_t ptr_scan_spans_impl(
   uint32_t count = 0u;
   uint32_t i = 0u;
   while (i < len) {
+    if (s[i] == '"' || s[i] == '\'') {
+      char q = s[i++];
+      while (i < len && s[i] != q) {
+        if (s[i] == '\\' && i + 1u < len) ++i;
+        ++i;
+      }
+      if (i < len) ++i;
+      continue;
+    }
     // Match optional '*' followed by '('
     bool is_deref = false;
     uint32_t start = i;

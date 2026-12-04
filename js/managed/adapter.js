@@ -199,21 +199,20 @@ function populateDexImage(image, managedImage) {
       if (def.codeOff != null && def.codeOff !== 0) {
         const address = toNonNegativeBigInt(def.codeOff, 'managed-adapter-invalid-dex-code-offset');
         if (address === 0n) continue;
-        if (!seenMethodIndices.has(def.methodIdx)) {
-          seenMethodIndices.add(def.methodIdx);
-          image.functions.push({
-            address,
-            end: null,
-            size: null,
-            name,
-            methodIdx: def.methodIdx,
-            source: 'dex-class-data',
-            exactFunctionStart: true,
-            confidence: 1,
-            extentConfidence: null,
-            extentInferred: false,
-          });
-        }
+        if (seenMethodIndices.has(def.methodIdx)) continue;
+        seenMethodIndices.add(def.methodIdx);
+        image.functions.push({
+          address,
+          end: null,
+          size: null,
+          name,
+          methodIdx: def.methodIdx,
+          source: 'dex-class-data',
+          exactFunctionStart: true,
+          confidence: 1,
+          extentConfidence: null,
+          extentInferred: false,
+        });
         image.symbols.push({
           name,
           address,
@@ -264,7 +263,7 @@ function populateCilImage(image, managedImage) {
     if (!body) continue;
     const offset = BigInt(body.codeOffset ?? body.headerOffset ?? 0);
     const size = BigInt(body.bytecode?.byteLength ?? body.codeSize ?? 0);
-    const fallbackMethod = methods.length === bodies.length && methods[i]?.bodyIndex !== null
+    const fallbackMethod = methods.length === bodies.length && methods[i]?.bodyIndex === undefined
       ? methods[i]
       : null;
     const method = methodByBodyIndex.get(i)
@@ -401,13 +400,14 @@ export function adaptManagedImage(managedImage, options = {}) {
     populateJvmImage(image, managedImage);
   }
 
-  const dexFunctions = id === 'dex' ? image.functions.slice() : null;
+  const originalFunctions = image.functions.slice();
   image.finalize();
-  if (dexFunctions && dexFunctions.length > image.functions.length) {
-    const byMethodIdx = new Map(image.functions.map((f) => [f.methodIdx, f]));
-    image.functions = dexFunctions
-      .map((f) => byMethodIdx.get(f.methodIdx) ?? f)
-      .sort((a, b) => (a.address < b.address ? -1 : a.address > b.address ? 1 : (a.methodIdx ?? 0) - (b.methodIdx ?? 0)));
+  if (originalFunctions.length > image.functions.length) {
+    const fnKey = (f) => f.methodIdx ?? f.funcIndex ?? f.name;
+    const byKey = new Map(image.functions.map((f) => [fnKey(f), f]));
+    image.functions = originalFunctions
+      .map((f) => byKey.get(fnKey(f)) ?? f)
+      .sort((a, b) => (a.address < b.address ? -1 : a.address > b.address ? 1 : ((a.methodIdx ?? a.funcIndex ?? 0) - (b.methodIdx ?? b.funcIndex ?? 0))));
   }
   return image;
 }

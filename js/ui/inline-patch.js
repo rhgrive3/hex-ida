@@ -24,6 +24,7 @@ import { hexOf, patchedInstructionDisplay } from '../patch.js';
 
 /** @type {null | { close: (refocus?: boolean) => void, row: any }} */
 let active = null;
+let openSeq = 0;
 
 function sameRow(a, b) { return a != null && b != null && String(a) === String(b); }
 function nextFrame() { return new Promise((r) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(() => r(undefined)) : setTimeout(r, 16))); }
@@ -35,6 +36,7 @@ function supported(app) {
 
 /** 開いているなら閉じる。 */
 export function closeInlinePatch(refocus = false) {
+  openSeq++;
   if (active) active.close(refocus);
 }
 
@@ -50,6 +52,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
   const viewer = app?.viewer;
   if (!viewer || row == null || row < 0) return false;
   closeInlinePatch(false);
+  const mySeq = ++openSeq;
   const data = viewer.rowData?.(row);
   const addr = data?.address != null ? BigInt(data.address) : null;
   if (addr == null) return false;
@@ -61,7 +64,10 @@ export async function openInlinePatch(app, row, hooks = {}) {
   viewer.revealRow?.(row);
   viewer.invalidate?.();
   await nextFrame();
+  if (mySeq !== openSeq) return false;
   await nextFrame();
+  if (mySeq !== openSeq) return false;
+  if (active) active.close(false);
   const rowEl = (viewer.pool || []).find((e) => sameRow(e._row, row) && e.style.display !== 'none');
   if (!rowEl || !viewer.rowsEl) { hooks.fallback?.(addr); return false; }
 

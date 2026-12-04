@@ -326,7 +326,7 @@ export function candidatesFor(region) {
   // Array of struct: one index stride wide enough to hold the sub-offsets seen
   // inside it. Struct of array: several independent indexed runs.
   const strides = [...new Set(indexed.map((access) => access.strideBytes).filter((stride) => stride != null))];
-  if (strides.length === 1 && fixed.length >= 2 && fixed.every((field) => field.offset != null && field.offset < strides[0])) {
+  if (strides.length === 1 && fixed.length >= 2 && fixed.every((field) => field.offset != null && field.offset >= 0n && field.offset < strides[0])) {
     candidates.push(candidate('array-of-struct', [
       { tier: 'soft', fact: 'stride-holds-fields', detail: `the index stride is ${strides[0]} bytes and every fixed offset seen falls inside it` },
     ], conflicts.map((entry) => entry.kind), {

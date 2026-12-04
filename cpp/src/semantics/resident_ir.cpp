@@ -787,6 +787,7 @@ HexStatus IrStore::add_inst(
     return HEX_ERR_OOM;
   }
   fn->header.inst_count = static_cast<uint32_t>(fn->insts.size());
+  fn->header.cfg_ready = 0u;
   fn->header.ssa_ready = 0u;
   if (out_inst_id) *out_inst_id = inst_id;
   return HEX_OK;

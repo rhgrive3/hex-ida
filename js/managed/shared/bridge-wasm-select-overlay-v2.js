@@ -5,7 +5,7 @@ import { buildSemanticSsa } from '../../semantics/ssa/build.js';
 const WASM_SELECT_OPCODE = 0x1b;
 
 function isWasmSelectBundle(bundle) {
-  return bundle?.opcode === WASM_SELECT_OPCODE && bundle?.mnemonic === 'select';
+  return bundle?.completeness !== 'unknown' && bundle?.opcode === WASM_SELECT_OPCODE && bundle?.mnemonic === 'select';
 }
 
 export function overlayWasmSelect(fn, lowered, options = {}) {

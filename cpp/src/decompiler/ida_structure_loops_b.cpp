@@ -2518,9 +2518,9 @@ bool pass_move_single_ref_return_block(StructCtx& ctx, const AVec<WorkRec>& rs, 
     }
     if (!gi || gi->count != 1u) continue;
     uint32_t g_idx = gi->pos;
-    Str gl;
-    Str case_prefix;
-    Str case_lbl;
+    Str gl{};
+    Str case_prefix{};
+    Str case_lbl{};
     bool is_plain_goto = match_goto_stmt(rs[g_idx].code, &gl);
     bool is_case_goto = (!is_plain_goto && parse_case_goto(rs[g_idx].code, &case_prefix, &case_lbl) && case_lbl.eq(lb));
     if (!is_plain_goto && !is_case_goto) continue;
@@ -2631,7 +2631,7 @@ bool pass_move_single_ref_return_block(StructCtx& ctx, const AVec<WorkRec>& rs, 
     if (g_idx >= i && g_idx < end) continue;
 
     uint8_t g_ind = rs[g_idx].indent;
-    Str case_hdr = case_prefix.trim();
+    Str case_hdr = is_case_goto ? case_prefix.trim() : Str{};
     out.reserve(ctx.arena, rs.len + 1u);
     for (uint32_t k = 0u; k < rs.len; ++k) {
       if (k >= i && k < end) continue;

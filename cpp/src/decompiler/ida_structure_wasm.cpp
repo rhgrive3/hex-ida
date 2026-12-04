@@ -197,15 +197,30 @@ __attribute__((noinline)) static bool find_top_cmp_impl(Str expr, HexStructTopCm
   int32_t depth = 0;
   for (uint32_t k = 0; k < expr.n; ++k) {
     char c = expr.p[k];
+    if (c == '"' || c == '\'') {
+      char q = c;
+      ++k;
+      while (k < expr.n && expr.p[k] != q) {
+        if (expr.p[k] == '\\' && k + 1u < expr.n) ++k;
+        ++k;
+      }
+      continue;
+    }
     if (c == '(' || c == '[') {
       ++depth;
     } else if (c == ')' || c == ']') {
       --depth;
     } else if (depth == 0) {
-      if (c == '?' || c == ':') return false;
+      if (c == '?' || c == ':' || c == ',' || c == '|' || c == '^') return false;
       char nxt = (k + 1u < expr.n) ? expr.p[k + 1u] : '\0';
-      if ((c == '&' && nxt == '&') || (c == '|' && nxt == '|')) return false;
-      if ((c == '=' && nxt == '=') || (c == '!' && nxt == '=') ||
+      if (c == '&') {
+        if (nxt == '&') return false;
+        char prev = '\0';
+        for (uint32_t p = k; p > 0u; --p) {
+          if (!is_ws(expr.p[p - 1u])) { prev = expr.p[p - 1u]; break; }
+        }
+        if (is_word(prev) || prev == ')' || prev == ']') return false;
+      } else if ((c == '=' && nxt == '=') || (c == '!' && nxt == '=') ||
           (c == '<' && nxt == '=') || (c == '>' && nxt == '=')) {
         if (found) return false;
         uint8_t code = (c == '=') ? HEX_STRUCT_CMP_EQ
@@ -215,6 +230,8 @@ __attribute__((noinline)) static bool find_top_cmp_impl(Str expr, HexStructTopCm
         res = {k, 2u, code, 0u};
         found = true;
         ++k;
+      } else if (c == '=') {
+        return false;
       } else if ((c == '-' && nxt == '>') || (c == '<' && nxt == '<') || (c == '>' && nxt == '>')) {
         ++k;
       } else if (c == '<' || c == '>') {

@@ -547,7 +547,7 @@ export class TilPackManager {
     // Fallback 1: Local persistent cache (OPFS / IDB / Memory)
     try {
       const fromCache = await this.mountFromCache(packId, {
-        expectedRawSha256,
+        expectedRawSha256: expectedRawSha256 || expectedSha256,
         preferredSlot,
       });
       if (fromCache) {

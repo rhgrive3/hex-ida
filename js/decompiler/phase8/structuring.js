@@ -451,8 +451,8 @@ export function runStructuringPass(context = {}, budget = {}, area = null) {
     const leftSet = postDominatorSets?.[left] ?? ipdomChainSet(left);
     const rightSet = postDominatorSets?.[right] ?? ipdomChainSet(right);
     if (leftSet == null || rightSet == null) return undefined; // Not known.
-    const candidates = [...leftSet].filter((block) => block !== left && block !== right
-      && (typeof rightSet.has === 'function' ? rightSet.has(block) : [...rightSet].includes(block)));
+    const candidates = [...leftSet].filter((block) =>
+      (typeof rightSet.has === 'function' ? rightSet.has(block) : [...rightSet].includes(block)));
     if (candidates.length === 0) return null;
     return candidates.sort((a, b) => a - b)[0];
   };

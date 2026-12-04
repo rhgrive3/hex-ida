@@ -1044,12 +1044,45 @@ function findMatchingBracket(str, openIdx) {
   return -1;
 }
 
+const CAST_TYPE_INNER_RE = /^(?:(?:const|volatile|restrict|struct|union|enum|unsigned|signed|long|short|__strong|__weak|__autoreleasing|__unsafe_unretained)\s+)*[A-Za-z_$][A-Za-z0-9_$:]*(?:\s+(?:const|volatile|restrict|unsigned|signed|long|short|int|char|double))*(?:\s*\*+\s*(?:const|volatile|restrict)?)*$/;
+
 function isSubscriptPrefix(str, bracketIdx) {
   let j = bracketIdx - 1;
   while (j >= 0 && (str[j] === ' ' || str[j] === '\t')) j -= 1;
   if (j < 0) return false;
   const prev = str[j];
-  if (prev === ')' || prev === ']') return true;
+  if (prev === ']') return true;
+  if (prev === ')') {
+    // Distinguish C type casts like `(NSString *)[a1 description]` or control heads
+    // like `if (cond) [a1 foo]` from array subscripts like `foo()[0]` or `(p + 1)[0]`.
+    let depth = 0;
+    let openIdx = -1;
+    for (let k = j; k >= 0; k -= 1) {
+      if (str[k] === ')') depth += 1;
+      else if (str[k] === '(') {
+        depth -= 1;
+        if (depth === 0) { openIdx = k; break; }
+      }
+    }
+    if (openIdx >= 0) {
+      let before = openIdx - 1;
+      while (before >= 0 && (str[before] === ' ' || str[before] === '\t')) before -= 1;
+      if (before >= 0 && IDENT_CHAR_RE.test(str[before])) {
+        let ws = before;
+        while (ws >= 0 && IDENT_CHAR_RE.test(str[ws])) ws -= 1;
+        const word = str.slice(ws + 1, before + 1);
+        if (word === 'if' || word === 'while' || word === 'for' || word === 'switch' || word === 'return' || word === 'else' || word === 'case') {
+          return false;
+        }
+        return true;
+      }
+      if (before < 0 || (str[before] !== ')' && str[before] !== ']')) {
+        const inner = str.slice(openIdx + 1, j).trim();
+        if (CAST_TYPE_INNER_RE.test(inner)) return false;
+      }
+    }
+    return true;
+  }
   if (IDENT_CHAR_RE.test(prev)) {
     let k = j;
     while (k >= 0 && IDENT_CHAR_RE.test(str[k])) k -= 1;
@@ -1305,7 +1338,10 @@ function extractLineAddresses(lineIdx, metaLines, sourceMap, sigIdx) {
   }
 
   if (Array.isArray(sourceMap)) {
-    const bodyLineNo = sigIdx > 0 ? (lineIdx - sigIdx + 1) : (lineIdx + 1);
+    const sigEntry = sigIdx > 0 ? sourceMap.find((e) => e && e.kind === 'sig' && typeof e.outputStartLine === 'number') : null;
+    const bodyLineNo = sigEntry != null
+      ? (lineIdx - sigIdx + sigEntry.outputStartLine)
+      : (lineIdx + 1);
     for (const entry of sourceMap) {
       if (!entry || typeof entry !== 'object') continue;
       const start = entry.outputStartLine;

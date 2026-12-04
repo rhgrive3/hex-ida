@@ -57,6 +57,8 @@ const DW_TAG = Object.freeze({
   typedef: 0x16,
   volatile_type: 0x35,
   subroutine_type: 0x15,
+  type_unit: 0x41,
+  skeleton_unit: 0x4a,
 });
 
 const SUPPORTED_DW_TAGS = new Set(Object.values(DW_TAG));
@@ -166,6 +168,7 @@ const DW_UT = Object.freeze({
   split_compile: 0x05,
   split_type: 0x06,
 });
+const KNOWN_DW_UT = new Set(Object.values(DW_UT));
 
 /** DW_ATE base-type encodings, mapped to the machine layer's classes. */
 const ENCODING_CLASS = Object.freeze({
@@ -942,6 +945,13 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
     // are metadata, not DIE abbreviation codes (#3810). Reads stay unit-local so
     // truncated type signatures/type_offsets/dwo_ids fail closed.
     if (version === 5) {
+      if (!KNOWN_DW_UT.has(unitType)) {
+        diagnostics.push(`unknown DWARF5 unit_type 0x${unitType.toString(16)} at 0x${unitStart.toString(16)}`);
+        complete = false;
+        cursor.offset = unitEnd;
+        cursor.limit = info.length;
+        continue;
+      }
       try {
         if (unitType === DW_UT.type || unitType === DW_UT.split_type) {
           cursor.u64();
@@ -1100,10 +1110,21 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       // The unit fails closed; the remaining DIEs keep parsing so their facts
       // stay available without the result ever claiming completeness. DWARF5
       // roots are a per-unit-type contract and are validated separately.
-      if (stack.length === 0 && version < 5) {
+      if (stack.length === 0) {
         if (rootDie == null) {
           rootDie = dieOffset;
-          if (declaration.tag !== DW_TAG.compile_unit && declaration.tag !== DW_TAG.partial_unit) {
+          const validRoot = version < 5
+            ? (declaration.tag === DW_TAG.compile_unit || declaration.tag === DW_TAG.partial_unit)
+            : (unitType === DW_UT.compile || unitType === DW_UT.split_compile)
+              ? declaration.tag === DW_TAG.compile_unit
+              : unitType === DW_UT.partial
+                ? declaration.tag === DW_TAG.partial_unit
+                : unitType === DW_UT.skeleton
+                  ? declaration.tag === DW_TAG.skeleton_unit
+                  : (unitType === DW_UT.type || unitType === DW_UT.split_type)
+                    ? declaration.tag === DW_TAG.type_unit
+                    : false;
+          if (!validRoot) {
             diagnostics.push(`unit at 0x${unitStart.toString(16)} does not start with a compilation or partial unit DIE (tag 0x${declaration.tag.toString(16)})`);
             complete = false;
             unitStructurallyMalformed = true;
@@ -1118,7 +1139,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       // Keep the first declaration for deterministic decoding, but never
       // publish a DIE from an ambiguous abbreviation table as complete
       // evidence (#5728).
-      let dieComplete = !duplicateCode && tagSupported;
+      let dieComplete = !duplicateCode && !invalidChildByte && tagSupported;
       try {
         for (const spec of declaration.attributes) {
           // The declaration parse was bounded once per abbreviation table; this
@@ -1245,7 +1266,8 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       // DW_AT_low_pc is an address. A form that yields a block or a string has
       // no address meaning at all, and the provider must not publish a DIE whose
       // address symbols() cannot render (#8814).
-      if (lowPcEntry?.value != null && bigNumeric(lowPcEntry.value) == null) {
+      const lowPcNum = lowPcEntry?.value != null ? bigNumeric(lowPcEntry.value) : null;
+      if (lowPcEntry?.value != null && (lowPcNum == null || lowPcNum < 0n)) {
         dieComplete = false;
         complete = false;
         diagnostics.push(`DW_AT_low_pc is not an address at 0x${dieOffset.toString(16)}`);
@@ -1255,7 +1277,10 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       // DIE for pagination/diagnostics, but withhold completeness so it cannot
       // become an exact function extent (#4232).
       if (lowPcEntry?.value != null && highPcEntry?.value != null && ADDRESS_CLASS_FORM_SET.has(highPcEntry.form)) {
-        const extent = debugExtentBetween(lowPcEntry.value, highPcEntry.value);
+        const highPcNum = bigNumeric(highPcEntry.value);
+        const extent = (lowPcNum != null && lowPcNum >= 0n && highPcNum != null && highPcNum >= 0n)
+          ? debugExtentBetween(lowPcEntry.value, highPcEntry.value)
+          : null;
         if (extent == null || extent < 0n || extent > MAX_EXACT_DEBUG_EXTENT) {
           dieComplete = false;
           complete = false;
@@ -1575,7 +1600,7 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
 
 function toAddress(value) {
   const magnitude = bigNumeric(value);
-  return magnitude == null ? null : `0x${magnitude.toString(16)}`;
+  return magnitude == null || magnitude < 0n ? null : `0x${magnitude.toString(16)}`;
 }
 
 /**
@@ -1872,7 +1897,9 @@ export class DwarfDebugInfoProvider extends DebugInfoProvider {
       // canonical sizeBytes domain is a safe non-negative integer, so the
       // conversion is validated here and an out-of-domain extent stays unknown
       // instead of throwing during pagination (#8814).
-      const absoluteRange = highIsAddress ? debugExtentBetween(lowPc, highPc) : null;
+      const lowPcNum = bigNumeric(lowPc);
+      const highPcNum = bigNumeric(highPc);
+      const absoluteRange = highIsAddress && lowPcNum != null && lowPcNum >= 0n && highPcNum != null && highPcNum >= 0n ? debugExtentBetween(lowPc, highPc) : null;
       const sizeBytes = highPc == null
         ? null
         : highIsAddress
@@ -2126,7 +2153,8 @@ function readExprSleb(bytes, pos) {
     result |= BigInt(b & 0x7f) << shift;
     shift += 7n;
     if ((b & 0x80) === 0) {
-      if (shift < 64n && (b & 0x40)) result -= 1n << shift;
+      if ((b & 0x40) !== 0) result -= 1n << shift;
+      if (result < -(1n << 63n) || result > (1n << 63n) - 1n) return null;
       return { value: result, next: i };
     }
     if (shift > 64n) return null;
@@ -2203,6 +2231,8 @@ export function decodeDwarfLocation(exprBytes, frameBaseInfo = null, endian = 'l
       pos = add.next;
     }
     if (pos !== exprBytes.length) return null;
+    const maxAddr = (1n << BigInt(addressSize * 8)) - 1n;
+    if (addr < 0n || addr > maxAddr) return null;
     return { kind: 'addr', address: addr, addrHex: addr.toString(16) };
   } else if (op >= DW_OP.reg0 && op <= DW_OP.reg31) {
     if (pos !== exprBytes.length) return null;

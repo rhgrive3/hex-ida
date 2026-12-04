@@ -743,7 +743,6 @@ function validArity(value) {
   return typeof value === 'number'
     && Number.isInteger(value)
     && value >= 0
-    && value <= 8
       ? value
       : null;
 }

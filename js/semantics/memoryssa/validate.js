@@ -27,7 +27,7 @@ export function validateMemorySsa(memorySsa, options = {}) {
   if (!memorySsa || typeof memorySsa !== 'object') fail('memory-ssa-validate-analysis-required');
   const isTrustedFrozen = Object.isFrozen(memorySsa)
     && (isCanonicalMemorySsaProducerArtifact(memorySsa) || validatedMemorySsa.has(memorySsa));
-  if (isTrustedFrozen && options.budget == null) {
+  if (isTrustedFrozen && options.budget == null && options.deadline == null && options.deadlineAt == null) {
     if (options.cfg == null) return memorySsa;
     if (isCanonicalSemanticCfg(options.cfg)
         && validatedMemorySsaByCfg.get(memorySsa)?.has(options.cfg)) {
@@ -40,7 +40,13 @@ export function validateMemorySsa(memorySsa, options = {}) {
     regions: memorySsa.regions,
     definitions: memorySsa.definitions,
     uses: memorySsa.uses,
-  }, { signal: options.signal, budget: options.budget, cfg: options.cfg });
+  }, {
+    signal: options.signal,
+    budget: options.budget,
+    cfg: options.cfg,
+    ...(options.deadline !== undefined ? { deadline: options.deadline } : {}),
+    ...(options.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
+  });
 
   if (memorySsa.buildVersion != null && memorySsa.buildVersion !== MEMORY_SSA_BUILD_VERSION) {
     fail('memory-ssa-validate-build-version-mismatch');

@@ -816,9 +816,14 @@ function buildRenderProvenanceCore({ result, snapshotId, resolvedBudget, shouldA
       reasons.add('truncated');
       complete = false;
     }
-    if (!complete && structuralRole(line.kind, line.text)) {
-      role = 'structural';
-      complete = true;
+    const isTruncated = entityReasons.includes('truncated');
+    if (structuralRole(line.kind, line.text)) {
+      if (!complete && !isTruncated) {
+        role = 'structural';
+        complete = true;
+      } else if (isTruncated) {
+        role = 'structural';
+      }
     }
     if (!complete) {
       entityReasons.push('provenance-loss');

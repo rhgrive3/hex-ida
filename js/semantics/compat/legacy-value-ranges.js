@@ -113,7 +113,16 @@ export function annotateValueRanges(ir) {
       if (inst.op === OP.MOV && inst.args[0]) next = argumentRange(inst.args[0], bits, inst.dst.signed);
       else if (inst.op === OP.UN && inst.args[0] && /^(uxt8|uxt16|uxt32)$/.test(inst.sub || '')) {
         const b = Math.min(bits, Number((inst.sub.match(/\d+/) || ['64'])[0]));
-        next = rangeWithDomain(0n, (1n << BigInt(b)) - 1n, bits, false);
+        if (inst.dst.signed === true) {
+          if (b >= bits) {
+            const bounds = typeBounds(bits, true);
+            next = rangeWithDomain(bounds.min, bounds.max, bits, true);
+          } else {
+            next = rangeWithDomain(0n, (1n << BigInt(b)) - 1n, bits, true);
+          }
+        } else {
+          next = rangeWithDomain(0n, (1n << BigInt(b)) - 1n, bits, false);
+        }
       } else if (inst.op === OP.BIN && inst.args.length >= 2) {
         const a = argumentRange(inst.args[0], bits, inst.dst.signed);
         const b = argumentRange(inst.args[1], bits, inst.dst.signed);

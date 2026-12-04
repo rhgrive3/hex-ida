@@ -931,8 +931,10 @@ HexStatus build_arm64_ssa(
           ++reach_preds;
         }
       }
-      if (reach_preds < 2u) continue;
-      const int32_t ib = out->cfg.idom[b];
+      // Block 0 has an implicit virtual entry predecessor (function entry).
+      const uint32_t eff_preds = reach_preds + (b == 0u ? 1u : 0u);
+      if (eff_preds < 2u) continue;
+      const int32_t ib = (b == 0u) ? -1 : out->cfg.idom[b];
       for (uint32_t e = pb; e < pe; ++e) {
         int32_t runner = out->pred_src[e];
         while (runner >= 0 && runner != ib) {
@@ -968,8 +970,10 @@ HexStatus build_arm64_ssa(
           ++reach_preds;
         }
       }
-      if (reach_preds < 2u) continue;
-      const int32_t ib = out->cfg.idom[b];
+      // Block 0 has an implicit virtual entry predecessor (function entry).
+      const uint32_t eff_preds = reach_preds + (b == 0u ? 1u : 0u);
+      if (eff_preds < 2u) continue;
+      const int32_t ib = (b == 0u) ? -1 : out->cfg.idom[b];
       for (uint32_t e = pb; e < pe; ++e) {
         int32_t runner = out->pred_src[e];
         while (runner >= 0 && runner != ib) {
@@ -1033,7 +1037,9 @@ HexStatus build_arm64_ssa(
             }
           }
           if (pcnt == 0u) continue;
-          if (out->num_phi_args + pcnt > out->phi_arg_cap) return HEX_ERR_OOM;
+          const bool has_virtual_entry = (y == 0u);
+          const uint32_t total_pcnt = pcnt + (has_virtual_entry ? 1u : 0u);
+          if (out->num_phi_args + total_pcnt > out->phi_arg_cap) return HEX_ERR_OOM;
 
           IrInst phi = make_base_inst(OP_PHI, 64u, y, out->blk_addr[y]);
           phi.slot = s;
@@ -1055,7 +1061,10 @@ HexStatus build_arm64_ssa(
             phi.reg_class = REG_CLASS_GP;
           }
           phi.phi_off = out->num_phi_args;
-          phi.phi_cnt = static_cast<uint16_t>(pcnt);
+          phi.phi_cnt = static_cast<uint16_t>(total_pcnt);
+          if (has_virtual_entry) {
+            out->phi_args[out->num_phi_args++] = PhiArg{kNoVal, kNoVal};
+          }
           for (uint32_t k = pb; k < pe; ++k) {
             const int32_t pr = out->pred_src[k];
             if (pr >= 0 && static_cast<uint32_t>(pr) < nb &&
@@ -1341,10 +1350,19 @@ HexStatus build_arm64_ssa(
         fr.entered = true;
         fr.undo_mark = undo_top;
 
-        // Activate PHIs at top of block b
+        // Activate PHIs at top of block b (for block 0, seed virtual entry edge from OP_PARAM/OP_CALLEE_SAVED).
         for (uint32_t k = blk_phi_off[b]; k < blk_phi_off[b + 1u]; ++k) {
           const uint32_t pid = blk_phi_ids[k];
-          if (!set_slot(out->insts[pid].slot, pid)) return HEX_ERR_OOM;
+          const IrInst& phi = out->insts[pid];
+          if (b == 0u) {
+            for (uint32_t a = 0u; a < phi.phi_cnt; ++a) {
+              PhiArg& pa = out->phi_args[phi.phi_off + a];
+              if (pa.pred_blk == kNoVal) {
+                pa.val = cur_val[phi.slot];
+              }
+            }
+          }
+          if (!set_slot(phi.slot, pid)) return HEX_ERR_OOM;
         }
 
         uint32_t last_term_inst = kNoVal;
@@ -2437,8 +2455,9 @@ HexStatus build_arm64_ssa(
               ins.vec_subview = d.vec_subview;
               ins.vec_arrangement = d.vec_arrangement;
               ins.subop = d.subop;  // IR_NEON_ADD..IR_NEON_FMUL
-              ins.src0 = read_vec(d.rn);
-              ins.src1 = read_vec(d.rm);
+              const uint8_t read_bits = (d.width != 0u) ? d.width : 128u;
+              ins.src0 = read_vec(d.rn, read_bits);
+              ins.src1 = read_vec(d.rm, read_bits);
               const uint32_t res = add_inst(*out, ins);
               if (res == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;

@@ -128,7 +128,10 @@ function memoryInteger(value) {
     if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
     const text = String(value).trim();
     if (!/^[+-]?(?:0x[0-9a-f]+|[0-9]+)$/i.test(text)) return null;
-    return BigInt(text);
+    const negative = text.startsWith('-');
+    const body = negative || text.startsWith('+') ? text.slice(1) : text;
+    const magnitude = BigInt(body);
+    return negative ? -magnitude : magnitude;
   } catch {
     return null;
   }
@@ -565,6 +568,9 @@ const X86_64_ARGUMENT_REGISTER_SLOTS = new Map([
   ['r8', 'arg4'], ['r8d', 'arg4'], ['r8w', 'arg4'], ['r8b', 'arg4'],
   ['r9', 'arg5'], ['r9d', 'arg5'], ['r9w', 'arg5'], ['r9b', 'arg5'],
 ]);
+const X86_64_PARTIAL_ARGUMENT_REGISTERS = new Set([
+  'di', 'dil', 'si', 'sil', 'dx', 'dl', 'cx', 'cl', 'r8w', 'r8b', 'r9w', 'r9b',
+]);
 const RISCV_INT_ARGUMENT_REGISTER_SLOTS = new Map([
   ['x10', 'arg0'], ['x11', 'arg1'], ['x12', 'arg2'], ['x13', 'arg3'],
   ['x14', 'arg4'], ['x15', 'arg5'], ['x16', 'arg6'], ['x17', 'arg7'],
@@ -787,6 +793,12 @@ function argumentRegisterSlot(candidate) {
   return null;
 }
 
+function isPartialArgumentRegisterWrite(candidate) {
+  if (candidate?.kind !== 'state-write') return false;
+  const rawRegisterId = String(candidate.variable?.physicalIdentity?.registerId ?? '').toLowerCase();
+  return X86_64_PARTIAL_ARGUMENT_REGISTERS.has(rawRegisterId);
+}
+
 function stateWriteMayExposeStack(candidate, stackValues) {
   const valueId = candidate.inputs?.[0];
   const value = stackValues.valuesById.get(String(valueId));
@@ -821,7 +833,16 @@ function buildStackEscapeCfgIndex(irFunction, cfg, stackValues) {
       const register = argumentRegisterSlot(candidate);
       if (register == null) continue;
       writtenArgRegisters.add(register);
-      writes.set(register, stateWriteMayExposeStack(candidate, stackValues));
+      const exposes = stateWriteMayExposeStack(candidate, stackValues);
+      if (isPartialArgumentRegisterWrite(candidate)) {
+        const prev = writes.get(register);
+        writes.set(register, {
+          exposed: Boolean(prev?.exposed || exposes),
+          killsPrior: Boolean(prev?.killsPrior),
+        });
+      } else {
+        writes.set(register, { exposed: exposes, killsPrior: true });
+      }
     }
     nodePosByBlock.set(blockId, posMap);
     if (writes.size > 0) lastArgWriteByBlock.set(blockId, writes);
@@ -865,11 +886,11 @@ function buildStackEscapeCfgIndex(irFunction, cfg, stackValues) {
     exposed = new Set();
     const queue = [];
     for (const [blockId, writes] of lastArgWriteByBlock) {
-      if (writes.get(register) === true) {
+      if (writes.get(register)?.exposed === true) {
         for (const succId of forwardSuccessors.get(blockId) ?? []) {
           if (!exposed.has(succId)) {
             exposed.add(succId);
-            if (!lastArgWriteByBlock.get(succId)?.has(register)) queue.push(succId);
+            if (lastArgWriteByBlock.get(succId)?.get(register)?.killsPrior !== true) queue.push(succId);
           }
         }
       }
@@ -879,7 +900,7 @@ function buildStackEscapeCfgIndex(irFunction, cfg, stackValues) {
       for (const succId of forwardSuccessors.get(current) ?? []) {
         if (!exposed.has(succId)) {
           exposed.add(succId);
-          if (!lastArgWriteByBlock.get(succId)?.has(register)) queue.push(succId);
+          if (lastArgWriteByBlock.get(succId)?.get(register)?.killsPrior !== true) queue.push(succId);
         }
       }
     }
@@ -930,8 +951,8 @@ function callMayExposeStackAddress(node, stackValues, escapeCfgIndex) {
     const candidate = stackValues.nodesById.get(String(callIrBlock.nodeIds[index]));
     const register = argumentRegisterSlot(candidate);
     if (register == null || killedInCallBlock.has(register)) continue;
-    killedInCallBlock.add(register);
     if (stateWriteMayExposeStack(candidate, stackValues)) return finish(true);
+    if (!isPartialArgumentRegisterWrite(candidate)) killedInCallBlock.add(register);
   }
   for (const register of escapeCfgIndex.writtenArgRegisters) {
     if (killedInCallBlock.has(register)) continue;
@@ -1013,6 +1034,7 @@ function isProvenLocalFrameSlot(addressValueId, stackValues) {
 
 function nodePublishesStackAddress(upstream, stackValues) {
   if (!upstream) return false;
+  if (upstream.kind === 'unknown-state-write') return true;
   const stores = [
     ...(upstream.kind === 'store' ? [{ addressValueId: memoryAddressExpr(upstream.memory)?.valueId ?? upstream.inputs?.[0], storedValueId: upstream.inputs?.[1] }] : []),
     ...(upstream.intrinsic?.memoryWrite?.accesses ?? []).map((access) => ({

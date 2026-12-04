@@ -69,7 +69,9 @@ export function mergeGlobals(named, stats, limit = 400) {
   // selected with a bounded heap.
   for (const row of (named || [])) {
     if (namedRows.length >= cap) break;
-    const addr = BigInt(row.addr);
+    if (!row || row.addr == null) continue;
+    let addr;
+    try { addr = typeof row.addr === 'bigint' ? row.addr : BigInt(row.addr); } catch { continue; }
     const key = addr.toString();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -79,12 +81,15 @@ export function mergeGlobals(named, stats, limit = 400) {
   const hot = boundedTopGlobals(Math.max(0, cap - namedRows.length));
   if (stats?.counts && namedRows.length < cap) {
     for (const hit of stats.counts.values()) {
-      const key = hit.addr.toString();
+      if (!hit || hit.addr == null) continue;
+      let hitAddr;
+      try { hitAddr = typeof hit.addr === 'bigint' ? hit.addr : BigInt(hit.addr); } catch { continue; }
+      const key = hitAddr.toString();
       if (seen.has(key) || hit.refs < 2) continue;
       hot.offer({
-        addr:hit.addr,
+        addr:hitAddr,
         name:null,
-        readable:'off_' + hit.addr.toString(16).toUpperCase(),
+        readable:'off_' + hitAddr.toString(16).toUpperCase(),
         region:hit.region,
         refs:hit.refs,
         named:false,

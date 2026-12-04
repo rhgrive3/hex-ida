@@ -199,7 +199,8 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
         const mulM = / \/\* ×(\d+) \*\/$/.exec(text);
         if (mulM && orig.text !== text) {
           const count = Number(mulM[1]);
-          if (count > 1 && origIdx + count <= len) {
+          const baseTrim = text.slice(0, mulM.index).trim();
+          if (count > 1 && String(orig.text ?? '').trim() === baseTrim) {
             const addrList = [];
             const addrSeen = new Set();
             const rowList = [];
@@ -214,9 +215,13 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
               const k = String(r);
               if (!rowSeen.has(k)) { rowSeen.add(k); rowList.push(r); }
             };
-            for (let k = origIdx; k < origIdx + count; k++) {
+            let matched = 0;
+            const origIndent = orig.indent ?? 0;
+            for (let k = origIdx; k < len && matched < count; k++) {
               const it = lines[k];
               if (!it || typeof it !== 'object') continue;
+              if (String(it.text ?? '').trim() !== baseTrim || (it.indent ?? 0) !== origIndent) continue;
+              matched += 1;
               if (Array.isArray(it.source?.addresses)) { for (const a of it.source.addresses) addAddr(a); }
               addAddr(it.addr);
               if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
