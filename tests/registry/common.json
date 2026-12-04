@@ -7,6 +7,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/accuracy-reuse.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/analysis-query-api.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
