@@ -505,14 +505,25 @@ export class App {
     this.updateChrome();
 
     const startupRestore = this.restoreLastAnalysisFile().catch(() => false);
-    if (!this.prefs.guideSeen) this._welcomeTimer = setTimeout(() => {
-      this._welcomeTimer = null;
-      if (this._lifecycleController?.signal?.aborted) return;
-      startupRestore.then((restored) => {
+    if (!this.prefs.guideSeen) {
+      const scheduleWelcome = () => {
         if (this._lifecycleController?.signal?.aborted) return;
-        if (!restored && !this.store.get('fileInfo') && !this.store.get('fileLoading')) showWelcome(this);
-      }).catch(() => {});
-    }, 300);
+        this._welcomeTimer = setTimeout(() => {
+          this._welcomeTimer = null;
+          if (this._lifecycleController?.signal?.aborted) return;
+          startupRestore.then((restored) => {
+            if (this._lifecycleController?.signal?.aborted) return;
+            if (!restored && !this.store.get('fileInfo') && !this.store.get('fileLoading')) showWelcome(this);
+          }).catch(() => {});
+        }, 300);
+      };
+      if (typeof window !== 'undefined' && typeof document !== 'undefined' && document.readyState !== 'complete') {
+        const lifecycleSignal = this._lifecycleController?.signal;
+        window.addEventListener('load', scheduleWelcome, { once: true, ...(lifecycleSignal ? { signal: lifecycleSignal } : {}) });
+      } else {
+        scheduleWelcome();
+      }
+    }
     if (typeof window !== 'undefined') {
       const lifecycleSignal = this._lifecycleController?.signal;
       this._analysisResumePageHide = () => {
