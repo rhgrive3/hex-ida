@@ -23,6 +23,14 @@ const AGY_ISSUE_FOLLOWUP_LANE = 'codex/agy-issue-followup-20260918';
 // Each route fails closed on any undeclared foreign path before projecting the
 // Phase 7-owned subset into the canonical ownership validator.
 export const CROSS_LANE_ROUTES = Object.freeze({
+  // PR #9981 pairs the Phase 7 worker with its UI client and focused tests.
+  // The shared CI file is only the exact branch-to-validator wiring.
+  "fix/main-webkit-pinpoint-worker-ready": Object.freeze([
+    ".circleci/config.yml",
+    "js/ui/pinpoint-runtime.js",
+    "tests/claude-review-agent-d.test.mjs",
+    "tests/ir-exact-constant-memo-and-pinpoint-budget.test.mjs",
+  ]),
   // PR #9944 restores main green across Phase 7, Phase 8, Phase 6, Phase 11, and runtime owners.
   // Keep the foreign surface exact; the Phase 7 manifest remains unchanged.
   "fix/main-green": Object.freeze([
