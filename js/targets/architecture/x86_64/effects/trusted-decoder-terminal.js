@@ -289,13 +289,9 @@ function promotedControlEffect(partial, instruction, ownerId, receiverAuthorized
   if (groups.has('ret')) return { kind:'return', target:{ kind:'decoder-defined', family:instruction.instructionFamily } };
   if (groups.has('jump')) return { kind:'indirect', target:{ kind:'decoder-defined', family:instruction.instructionFamily } };
   if (groups.has('int')) return { kind:'trap', reason:`x86-${instruction.instructionFamily}-architectural-control-transfer` };
-  // IRET/IRETD/IRETQ are interrupt returns, never traps. Only the dedicated
-  // receiver's private byte-revalidation authority may close their opaque
-  // stack/state restoration as a summary-only return. Unit/public projections
-  // remain fail-closed, preserving #5563.
-  if (groups.has('iret')) return receiverAuthorized
-    ? { kind:'return', target:{ kind:'decoder-defined', family:instruction.instructionFamily } }
-    : null;
+  // IRET/IRETD/IRETQ are interrupt returns, never traps. Until dedicated
+  // interrupt-return semantics exist, they remain fail-closed (#5563).
+  if (groups.has('iret')) return null;
   if (ownerId === 'control') {
     const family = String(instruction.instructionFamily || '').toLowerCase();
     if (receiverAuthorized && (family === 'ud0' || family === 'ud1')) {
@@ -354,8 +350,8 @@ export function closeTrustedX86Partial(instruction, ownerId, partial, context = 
   // with a conservative all-memory summary.
   const implicitMemoryUnproven = ownerId === 'system'
     && memory.reads.length === 0 && memory.writes.length === 0;
-  if (implicitMemoryUnproven && !receiverAuthorized) return partial;
-  const conservativeImplicitMemory = implicitMemoryUnproven && receiverAuthorized;
+  if (implicitMemoryUnproven) return partial;
+  const conservativeImplicitMemory = false;
 
   const domain = flagDomain(instruction, family);
   if (!domain.valid) return partial;

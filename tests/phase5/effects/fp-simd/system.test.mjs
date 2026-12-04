@@ -38,16 +38,23 @@ test('synthetic x87 input fails closed unless trusted decoder provenance is pres
   const bundle=effects('fldz',[],{prefixes:legacy(),rawBytes:[0xd9,0xee],instructionId:'p5-3:fldz'}); assert.equal(bundle.completeness,'partial'); assert.match(bundle.unknownEffects.reason,/trusted-decoder-provenance/); assert.equal(bundle.metadata.x87PhysicalStateModeled,true);
 });
 
-test('extended system ownership never invents exact memory, control, or flag roles', () => {
-  const bundles = [
-    effects('movdiri',[mem(32,{access:'write'}),reg('ecx','read')],{instructionId:'p5-3:movdiri-owner'}),
-    effects('xbegin',[],{instructionId:'p5-3:xbegin-owner'}),
-    effects('pconfig',[],{instructionId:'p5-3:pconfig-owner'}),
-  ];
-  for (const bundle of bundles) {
-    assert.equal(bundle.completeness,'partial');
-    assert.match(bundle.unknownEffects.reason,/requires-dedicated-semantics/);
-    assert.equal(bundle.metadata.exactArchitecturalSummary,false);
-    assert.equal(bundle.controlEffect.kind,'unknown');
+test('extended system ownership keeps unmodeled families fail-closed while modeled lifters emit explicit contracts', () => {
+  const movdiri = effects('movdiri',[mem(32,{access:'write'}),reg('ecx','read')],{instructionId:'p5-3:movdiri-owner'});
+  assert.equal(movdiri.completeness,'partial');
+  assert.match(movdiri.unknownEffects.reason,/requires-dedicated-semantics/);
+  assert.equal(movdiri.metadata.exactArchitecturalSummary,false);
+  assert.equal(movdiri.controlEffect.kind,'unknown');
+
+  const xbegin = effects('xbegin',[],{instructionId:'p5-3:xbegin-owner'});
+  const pconfig = effects('pconfig',[],{instructionId:'p5-3:pconfig-owner'});
+  for (const [bundle, opName] of [[xbegin,'xbegin'],[pconfig,'pconfig']]) {
+    assert.equal(bundle.completeness,'exact-with-intrinsic',opName);
+    assert.equal(bundle.metadata.operation,opName);
+    assert.equal(bundle.metadata.environmentExact,true,opName);
+    assert.equal(intrinsics(bundle,`x86.system.${opName}`).length,1,opName);
   }
+  assert.equal(xbegin.metadata.systemCategory,'control-transfer');
+  assert.equal(xbegin.controlEffect.kind,'conditional-branch');
+  assert.equal(pconfig.metadata.systemCategory,'implicit-memory');
+  assert.ok(pconfig.possibleFaults.some((fault)=>fault.kind==='general-protection'));
 });

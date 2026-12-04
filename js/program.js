@@ -906,10 +906,11 @@ export class ProgramIndex {
    * @deprecated Use `program.callersOf(fnAddr, { include: [...] })` or `program.edgesOf(fnAddr, { direction: 'in', include: [...] })`.
    * Returns only proven `indirect-resolved` edges by default (unless `options.include` is explicitly passed).
    */
+  /** @param {any} target @param {number} [limit] @param {any} [options] */
   indirectCallersOf(target, limit = 200, options = {}) {
     this.deprecatedApiUsage.indirectCallersOf++;
     ProgramIndex.deprecatedApiUsage.indirectCallersOf++;
-    const opts = options && typeof options === 'object' ? options : {};
+    /** @type {any} */ const opts = options && typeof options === 'object' ? options : {};
     const include = opts.include != null ? opts.include : [EDGE_KINDS.INDIRECT_RESOLVED];
     return this.callersOf(target, { ...opts, limit, include });
   }
@@ -918,10 +919,11 @@ export class ProgramIndex {
    * @deprecated Use `program.callersOf(fnAddr, { include })` instead.
    * Thin compatibility wrapper that returns only proven edges by default.
    */
+  /** @param {any} target @param {number} [limit] @param {any} [options] */
   allCallersOf(target, limit = 200, options = {}) {
     this.deprecatedApiUsage.allCallersOf++;
     ProgramIndex.deprecatedApiUsage.allCallersOf++;
-    const opts = options && typeof options === 'object' ? options : {};
+    /** @type {any} */ const opts = options && typeof options === 'object' ? options : {};
     const include = opts.include != null ? opts.include : PROVEN_EDGE_KINDS;
     return this.callersOf(target, { ...opts, limit, include });
   }
@@ -1017,7 +1019,8 @@ export class ProgramIndex {
   /**
    * Unified call-graph edge query API (`direction: 'in' | 'out'`).
    */
-  edgesOf(fnAddr, { direction = 'in', include = PROVEN_EDGE_KINDS, limit = 200, budget, ...rest } = {}) {
+  /** @param {any} fnAddr @param {any} [opts] */
+  edgesOf(fnAddr, { direction = 'in', include = PROVEN_EDGE_KINDS, limit = 200, budget = undefined, ...rest } = {}) {
     if (direction === 'out') {
       return this.calleesOf(fnAddr, { include, limit, budget, ...rest });
     }
@@ -1160,7 +1163,7 @@ export class ProgramIndex {
     const boundedEnd=lastAddr>spanEnd?spanEnd:lastAddr;
     if(lastAddr>spanEnd)stats.covered=false;
     const first=Number((s-span.vmAddr)/4n);
-    let last=Number((boundedEnd-span.vmAddr+3n)/4n);
+    let last=Number((BigInt(boundedEnd)-BigInt(span.vmAddr)+3n)/4n);
     if(!(first>=0)){stats.covered=false;return stats;}
     if(last>span.kindsCovered){last=span.kindsCovered;stats.covered=false;}
     for (let i = first; i < last; i++) {
