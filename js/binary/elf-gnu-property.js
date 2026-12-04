@@ -1,4 +1,5 @@
 import { ByteView } from './reader.js';
+import { ELF_MAX_PARTIAL_WARNINGS } from './elf-budget.js';
 
 export const PT_GNU_PROPERTY = 0x6474e553;
 export const NT_GNU_PROPERTY_TYPE_0 = 5;
@@ -169,6 +170,7 @@ function defaultResult(overrides = {}) {
  * never upgrades it into actual mapped-page guarded state.
  */
 export function parseAarch64GnuProperty(input, options = {}) {
+  const safeOptions = options && typeof options === 'object' ? options : {};
   // ByteView accepts SparseByteBuffer-style `__binaryByteBacking` inputs
   // (#5006), so source-backed parses must reach this parser through the same
   // path instead of falling to `unavailable` on input type alone. Reads over
@@ -200,10 +202,19 @@ export function parseAarch64GnuProperty(input, options = {}) {
   let phnum = bits === 64 ? r.u16(56) : r.u16(44);
   const phoffNumber = safeNumber(phoff);
   const minPh = bits === 64 ? 56 : 32;
-  const maxProgramHeaders = optionBudget(options.maxProgramHeaders, 4096);
-  const maxPropertyBytes = optionBudget(options.maxPropertyBytes, 1024 * 1024);
-  const budget = createPropertyBudget(options, maxProgramHeaders, maxPropertyBytes);
+  const maxProgramHeaders = optionBudget(safeOptions.maxProgramHeaders, 4096);
+  const maxPropertyBytes = optionBudget(safeOptions.maxPropertyBytes, 1024 * 1024);
+  const budget = createPropertyBudget(safeOptions, maxProgramHeaders, maxPropertyBytes);
   const warnings = [];
+  let warningsSuppressed = false;
+  const pushWarning = (message) => {
+    if (warnings.length < ELF_MAX_PARTIAL_WARNINGS - 1) {
+      warnings.push(message);
+    } else if (!warningsSuppressed) {
+      warningsSuppressed = true;
+      warnings.push(`AArch64 GNU property warnings exceeded limit (${ELF_MAX_PARTIAL_WARNINGS}); further warnings suppressed`);
+    }
+  };
   if (phnum === PN_XNUM) {
     warnings.push('extended ELF program-header count is not re-read by the bounded GNU property parser');
     return budgetResult(budget, { loaderPolicy:'unknown', btiRequested:null, pacRequested:null, gcsRequested:null }, warnings);
@@ -301,13 +312,13 @@ export function parseAarch64GnuProperty(input, options = {}) {
           const dataStart = propertyCursor + 8;
           if (!boundedSpan(dataStart, dataSize, descEnd)) {
             propertyIncomplete = true;
-            warnings.push(`malformed GNU property payload at file offset ${propertyCursor}`);
+            pushWarning(`malformed GNU property payload at file offset ${propertyCursor}`);
             break;
           }
           if (propertyType === GNU_PROPERTY_AARCH64_FEATURE_1_AND) {
             if (dataSize !== 4) {
               propertyIncomplete = true;
-              warnings.push(`malformed GNU_PROPERTY_AARCH64_FEATURE_1_AND size ${dataSize} at file offset ${propertyCursor}`);
+              pushWarning(`malformed GNU_PROPERTY_AARCH64_FEATURE_1_AND size ${dataSize} at file offset ${propertyCursor}`);
             } else {
               if (!admitEvidenceRecord(budget)) {
                 propertyIncomplete = true;
@@ -344,7 +355,7 @@ export function parseAarch64GnuProperty(input, options = {}) {
       }
       if (!zeroPadding) {
         propertyIncomplete = true;
-        warnings.push(`truncated GNU property note header at file offset ${cursor}`);
+        pushWarning(`truncated GNU property note header at file offset ${cursor}`);
       }
     }
   }
@@ -405,6 +416,8 @@ export function attachAarch64GnuPropertyEvidence(image, input, options = {}) {
     loaderPolicy: property.loaderPolicy,
     evidence: property.evidence,
   });
-  for (const warning of property.warnings || []) image.warnings?.push?.(`AArch64 GNU property: ${warning}`);
+  const list = property.warnings || [];
+  const cap = Math.min(list.length, ELF_MAX_PARTIAL_WARNINGS);
+  for (let i = 0; i < cap; i++) image.warnings?.push?.(`AArch64 GNU property: ${list[i]}`);
   return image;
 }

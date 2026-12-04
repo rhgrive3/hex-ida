@@ -91,12 +91,20 @@ export function parseInnerMachOHeader(bytes) {
 
 export function validateFatSlice(slice, inner, totalBytes, opts = {}) {
   const total = BigInt(totalBytes);
+  const minOffset = opts.tableEnd != null
+    ? BigInt(opts.tableEnd)
+    : (opts.headerBytes != null
+      ? BigInt(opts.headerBytes)
+      : (opts.sliceCount != null ? 8n + BigInt(opts.sliceCount) * (opts.fat64 ? 32n : 20n) : 28n));
   if (slice.size <= 0n || slice.offset < 0n || slice.offset + slice.size > total) {
     throw new Error('Mach-O universal binary slice is outside file bounds');
   }
+  if (slice.offset < minOffset) {
+    throw new Error('Mach-O universal binary slice overlaps fat header or architecture table');
+  }
   if (slice.align != null) {
     const alignVal = BigInt(slice.align);
-    if (alignVal >= 64n) {
+    if (alignVal < 0n || alignVal >= 64n) {
       throw new Error('Mach-O universal binary slice declared align is unreasonable');
     }
     const declaredAlignment = 1n << alignVal;
@@ -122,9 +130,13 @@ export function validateFatSlice(slice, inner, totalBytes, opts = {}) {
   }
 }
 
-export function validateFatContainer(all) {
+export function validateFatContainer(all, opts = {}) {
+  const minHeaderEnd = 8n + BigInt(all.length) * (opts.fat64 ? 32n : 20n);
   const seen = new Set();
   for (const s of all) {
+    if (s.offset < minHeaderEnd) {
+      throw new Error('Mach-O universal binary slice overlaps FAT container header');
+    }
     const key = `${s.cpu >>> 0}:${canonicalArchitectureSubtype(s.cpu, s.subtype)}`;
     if (seen.has(key)) {
       throw new Error(`Mach-O universal binary contains duplicate ${sliceArchName(s)} architecture`);
@@ -176,7 +188,7 @@ export function probePastEndArm64SliceSync(r, count, totalBytes, readHeaderBytes
     return null;
   }
   const inner = parseInnerMachOHeader(headerBytes);
-  if (!inner || inner.cpu !== cpu || !isCompatArm64Subtype(inner.subtype)) return null;
+  if (!inner || !sameArchitecture(inner.cpu, inner.subtype, cpu, subtype)) return null;
   const isObject = inner.filetype === 1 || inner.filetype === 10;
   if (!isObject && (offset & 0x3fffn) !== 0n) return null;
   return { cpu, subtype, offset, size, align };
@@ -199,7 +211,7 @@ export async function probePastEndArm64SliceAsync(r, count, totalBytes, readHead
     return null;
   }
   const inner = parseInnerMachOHeader(headerBytes);
-  if (!inner || inner.cpu !== cpu || !isCompatArm64Subtype(inner.subtype)) return null;
+  if (!inner || !sameArchitecture(inner.cpu, inner.subtype, cpu, subtype)) return null;
   const isObject = inner.filetype === 1 || inner.filetype === 10;
   if (!isObject && (offset & 0x3fffn) !== 0n) return null;
   return { cpu, subtype, offset, size, align };

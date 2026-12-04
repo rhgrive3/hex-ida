@@ -262,6 +262,9 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
   sparse.readAheadSize = Math.min(maxPageSize, Math.max(pageSize, 128 * 1024));
   let reads = 0;
   let parserPasses = 0;
+  const maxParserPasses = Number.isSafeInteger(options.maxParserPasses) && options.maxParserPasses > 0
+    ? options.maxParserPasses
+    : 4096;
   let cachedBytes = 0;
   let evictedBytes = 0;
   let evictionCount = 0;
@@ -287,6 +290,9 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
       // maxPageSize so large metadata avoids O(n^2) restart storms without
       // removing the overall metadata memory budget.
       parserPasses++;
+      if (parserPasses > maxParserPasses) {
+        throw new ByteSourceLimitError(`binary parser exceeded ${maxParserPasses} reload passes`);
+      }
       const passOptions = cacheBudgetExhausted
         ? { ...parserOptions, cacheBudgetExhausted: true }
         : parserOptions;
@@ -322,7 +328,9 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
         continue;
       }
       const spans = sparse.missingSpans(error.offset, missingEnd);
-      if (!spans.length) continue;
+      if (!spans.length) {
+        throw new ByteSourceLimitError('binary source range missing with no remaining uncached spans');
+      }
       let exhaustedInFetch = false;
       for (const span of spans) {
         let cursor = span.start;

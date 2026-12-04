@@ -148,7 +148,11 @@ function symbolForRelocation(relocation, indexes) {
 
 function mappedRelocationTarget(image, address) {
   if (address == null || address < 0n) return false;
-  return image?.segmentAt?.(address) != null || image?.sectionAt?.(address) != null;
+  if (image?.segmentAt?.(address) != null) return true;
+  const sec = image?.sectionAt?.(address) ?? null;
+  if (!sec || sec.alloc === false) return false;
+  if (image?.format === 'elf' && sec.flags != null && (BigInt(sec.flags) & 2n) === 0n && !(sec.perms?.read || sec.perms?.write || sec.perms?.execute)) return false;
+  return true;
 }
 
 /**
@@ -179,7 +183,7 @@ export function publishELFRelocationTargets(image) {
     const addend = relocationBigInt(relocation?.addend);
 
     if (type === R_AARCH64_RELATIVE && symbolIndex === 0 && addend != null) {
-      target = addend;
+      target = BigInt.asUintN(64, addend);
     } else if (AARCH64_ABSOLUTE_POINTER_RELOCATIONS.has(type) && symbolIndex > 0) {
       symbol = symbolForRelocation(relocation, indexes);
       const symbolAddress = relocationBigInt(symbol?.address);

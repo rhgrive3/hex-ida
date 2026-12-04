@@ -169,6 +169,7 @@ function coffSectionNumberGuard(reader, image, budget, pointer, count) {
 
   const sectionIndexes = new Set(
     (Array.isArray(image.sections) ? image.sections : [])
+      .filter((section) => section?.source !== 'PE-section-low-alignment-raw-mismatch')
       .map((section) => section?.index)
       .filter((index) => Number.isInteger(index) && index > 0),
   );

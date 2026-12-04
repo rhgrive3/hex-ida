@@ -184,7 +184,7 @@ export function buildObjcRuntimeIndex(objcModel = {}) {
       ...c,
       name: className,
       superName: cleanClassName(c.superName),
-      protocols: (c.protocols || []).map((p) => cleanClassName(p.name || p)).filter(Boolean),
+      protocols: (c.protocols || []).filter(Boolean).map((p) => cleanClassName(p.name || p)).filter(Boolean),
     };
     info.methods = shallowCloneArray(info.methods);
     info.classMethods = shallowCloneArray(info.classMethods);
@@ -452,7 +452,11 @@ export function resolveObjcDispatch(index, { receiverType = null, selector, clas
     // that provides this selector. Implementations on deeper superclasses are
     // shadowed, not competing dispatch candidates. Keep every method at the
     // winning level so category collisions remain conservative.
-    const nearestRank = Math.min(...narrowed.map((m) => ranks.get(m.className)));
+    let nearestRank = Infinity;
+    for (let i = 0; i < narrowed.length; i++) {
+      const rank = ranks.get(narrowed[i].className);
+      if (rank < nearestRank) nearestRank = rank;
+    }
     candidates = narrowed.filter((m) => ranks.get(m.className) === nearestRank);
   }
   candidates.sort((a, b) => b.score - a.score || (String(a.className) < String(b.className) ? -1 : String(a.className) > String(b.className) ? 1 : 0));

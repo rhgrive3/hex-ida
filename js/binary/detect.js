@@ -27,10 +27,18 @@ export function decodeDyldSharedCacheMagic(input) {
   return { format: 'dyld-shared-cache', arch, version, bits };
 }
 
+function isArMagicAt(r, offset) {
+  return offset >= 0 && offset + 8 <= r.length
+    && r.u8(offset) === 0x21 && r.u8(offset + 1) === 0x3c && r.u8(offset + 2) === 0x61 && r.u8(offset + 3) === 0x72
+    && r.u8(offset + 4) === 0x63 && r.u8(offset + 5) === 0x68 && r.u8(offset + 6) === 0x3e && r.u8(offset + 7) === 0x0a;
+}
+
 export function detectBinary(input, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
   const r = new ByteView(input, { littleEndian: true });
   const sharedCache = decodeDyldSharedCacheMagic(input);
   if (sharedCache) return { format: sharedCache.format, arch: sharedCache.arch, version: sharedCache.version };
+  if (isArMagicAt(r, 0)) return { format: 'ar', archive: true };
   if (r.length >= 4) {
     const b0 = r.u8(0), b1 = r.u8(1), b2 = r.u8(2), b3 = r.u8(3);
     if (b0 === 0x7f && b1 === 0x45 && b2 === 0x4c && b3 === 0x46) return { format: 'elf' };
@@ -40,7 +48,25 @@ export function detectBinary(input, options = {}) {
       if (r.length < 0x40) return { format: 'unknown' };
       const pe = r.u32(0x3c, true);
       if (pe + 4 > r.length || r.u32(pe, true) !== 0x00004550) return { format: 'unknown' };
-      return { format: 'pe' };
+      let hasClrHeader = false;
+      if (pe + 24 <= r.length) {
+        const optSize = r.u16(pe + 20, true);
+        const optOff = pe + 24;
+        if (optSize >= 2 && optOff + 2 <= r.length) {
+          const magic = r.u16(optOff, true);
+          const ddCountOff = magic === 0x10b ? optOff + 92 : magic === 0x20b ? optOff + 108 : -1;
+          const ddOff = magic === 0x10b ? optOff + 96 : magic === 0x20b ? optOff + 112 : -1;
+          if (ddCountOff >= 0 && ddCountOff + 4 <= r.length && ddOff + 15 * 8 <= optOff + optSize && ddOff + 15 * 8 <= r.length) {
+            const numDirs = r.u32(ddCountOff, true);
+            if (numDirs > 14) {
+              const clrRva = r.u32(ddOff + 14 * 8, true);
+              const clrSize = r.u32(ddOff + 14 * 8 + 4, true);
+              if (clrRva !== 0 && clrSize !== 0) hasClrHeader = true;
+            }
+          }
+        }
+      }
+      return hasClrHeader ? { format: 'pe', clr: true, managed: true } : { format: 'pe' };
     }
     const le = r.u32(0, true);
     const be = r.u32(0, false);
@@ -70,13 +96,20 @@ export function detectBinary(input, options = {}) {
         if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
         return null;
       };
-      const probeLength = asSize(options.probeLength);
-      const totalSize = asSize(options.totalSize);
+      const probeLength = asSize(opts.probeLength);
+      const totalSize = asSize(opts.totalSize);
       const inputLength = BigInt(r.length);
       const trustedPrefix = probeLength != null && totalSize != null
         && probeLength === inputLength && totalSize > probeLength;
-      if (trustedPrefix) return { format: 'macho', fat: true, truncated: true };
+      if (trustedPrefix) {
+        if (totalSize < BigInt(tableEnd)) return { format: 'unknown' };
+        return { format: 'macho', fat: true, truncated: true };
+      }
       if (r.length < tableEnd) return { format: 'unknown' };
+      const firstSliceOffset = entrySize === 32 ? Number(r.u64(16, fatLittleEndian)) : r.u32(16, fatLittleEndian);
+      if (Number.isSafeInteger(firstSliceOffset) && firstSliceOffset >= tableEnd && isArMagicAt(r, firstSliceOffset)) {
+        return { format: 'ar', archive: true, fat: true };
+      }
       return { format: 'macho', fat: true };
     }
   }

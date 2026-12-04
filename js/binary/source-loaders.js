@@ -22,6 +22,11 @@ function detectManagedMagic(prefix) {
   if (prefix[0] === 0x64 && prefix[1] === 0x65 && prefix[2] === 0x78 && prefix[3] === 0x0a) {
     return 'dex';
   }
+  if (prefix.byteLength >= 8
+    && prefix[0] === 0xca && prefix[1] === 0xfe && prefix[2] === 0xba && prefix[3] === 0xbe) {
+    const major = (prefix[6] << 8) | prefix[7];
+    if (major >= 45 && major <= 100) return 'jvm';
+  }
   return null;
 }
 
@@ -65,6 +70,11 @@ export async function openBinarySource(input, opts = {}) {
   const detected = detectBinary(prefix, { probeLength: BigInt(prefixLength), totalSize: source.size });
   const rangeOptions = withSignal(opts.ranges || {}, opts.signal);
 
+  if (detected.format === 'ar') {
+    throw new Error(detected.fat
+      ? '静的ライブラリアーカイブ（macOS Universal FAT .a）は現在サポートされていません。'
+      : '静的ライブラリアーカイブ（.a / ar）は現在サポートされていません。');
+  }
   if (detected.format === 'dyld-shared-cache') {
     const image = await parseDyldSharedCacheSource(source, opts);
     return withStrings(image, source, opts);
@@ -169,13 +179,20 @@ async function parseMachOSourceWithPrefix(source, opts, prefix, rangeOptions) {
   }
 
   // #6316: validate each slice
+  const tableEnd = 8n + BigInt(tableSize);
+  const sliceOpts = { ...opts, tableEnd };
   for (const slice of all) {
     if (slice.offset < 0n || slice.size <= 0n || slice.offset + slice.size > source.size) {
       throw new Error('Mach-O universal binary slice is outside file bounds');
     }
     const headerBytes = await readBoundedRange(source, slice.offset, Math.min(32, Number(slice.size)), opts.signal);
+    if (headerBytes.byteLength >= 8
+      && headerBytes[0] === 0x21 && headerBytes[1] === 0x3c && headerBytes[2] === 0x61 && headerBytes[3] === 0x72
+      && headerBytes[4] === 0x63 && headerBytes[5] === 0x68 && headerBytes[6] === 0x3e && headerBytes[7] === 0x0a) {
+      throw new Error('静的ライブラリアーカイブ（macOS Universal FAT .a）は現在サポートされていません。');
+    }
     const inner = parseInnerMachOHeader(headerBytes);
-    validateFatSlice(slice, inner, source.size, opts);
+    validateFatSlice(slice, inner, source.size, sliceOpts);
   }
 
   // #6314: validate container (duplicate architectures and slice range overlap)

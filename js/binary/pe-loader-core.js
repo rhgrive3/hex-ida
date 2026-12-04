@@ -498,6 +498,7 @@ export function parseImports(r, dir, image, sharedBudget = null) {
       const ordinalMask=image.bits===64?PE64_IMPORT_ORDINAL_FLAG:0x80000000n;
       let name=null,ordinal=null,hint=null;
       if(image.bits===64&&pe64ImportThunkHasReservedBits(raw)){markImportPartial(image,`Ignored PE32+ import thunk with nonzero reserved bits for ${library||'<unknown>'}`);continue;}
+      if(image.bits===32&&(raw&ordinalMask)&&((raw&0x7fff0000n)!==0n)){markImportPartial(image,`Ignored PE32 ordinal import thunk with nonzero reserved bits 30..16 for ${library||'<unknown>'}`);continue;}
       if(raw&ordinalMask) ordinal=Number(raw&0xffffn);
       else {
         const ibnRaw=raw&(image.bits===64?0x7fffffffn:0x7fffffffn);
@@ -615,7 +616,7 @@ function arm64UnwindOpcode(r, start, size, index) {
   return { length, end:first === 0xe4 };
 }
 
-function validateArm64XdataUnwindCodes(r, image, kind, xdataRva, recordSpan, headerBytes, packedEpilog, epilogCount, codeWords, budget) {
+function validateArm64XdataUnwindCodes(r, image, kind, xdataRva, recordSpan, headerBytes, packedEpilog, epilogCount, codeWords, budget, functionLength = null) {
   const codeBytes = codeWords * 4;
   if (!codeBytes) {
     return invalidExceptionRecord(image, kind, budget, 'arm64-xdata-unwind-index', `Ignored ARM64 .xdata record without an unwind-code byte pool at RVA 0x${xdataRva.toString(16)}`);
@@ -642,10 +643,14 @@ function validateArm64XdataUnwindCodes(r, image, kind, xdataRva, recordSpan, hea
     const scopeStart = recordSpan.start + headerBytes;
     for (let i = 0; i < epilogCount; i++) {
       if (!budget.take({ operations:1 }, 'arm64-xdata-epilog-index')) return null;
-      const scope = r.u32(scopeStart + i * 4), index = scope >>> 22;
+      const scope = r.u32(scopeStart + i * 4), epilogStartOffset = scope & 0x3ffff, index = scope >>> 22;
       if (((scope >>> 18) & 0xf) !== 0) {
         const scopeRva = xdataRva + headerBytes + i * 4;
         return invalidExceptionRecord(image, kind, budget, 'arm64-xdata-epilog-reserved', `Ignored ARM64 .xdata epilog scope with nonzero reserved bits at RVA 0x${scopeRva.toString(16)}`);
+      }
+      if (functionLength != null && epilogStartOffset >= functionLength) {
+        const scopeRva = xdataRva + headerBytes + i * 4;
+        return invalidExceptionRecord(image, kind, budget, 'arm64-xdata-epilog-offset', `Ignored ARM64 .xdata epilog scope offset ${epilogStartOffset} outside function length ${functionLength} at RVA 0x${scopeRva.toString(16)}`);
       }
       if (!requireStart(index)) {
         return invalidExceptionRecord(image, kind, budget, 'arm64-xdata-unwind-index', `Ignored ARM64 .xdata epilog index ${index} outside its unwind-code pool at RVA 0x${xdataRva.toString(16)}`);
@@ -715,7 +720,7 @@ function parseArm64XdataDescriptor(r, image, begin, xdataRva, budget) {
   const bytes = functionLength * 4;
   if (!executableRvaRange(image, begin, bytes)) return invalidExceptionRecord(image, kind, budget, 'arm64-xdata-range', `Ignored ARM64 .xdata range outside executable mapping at RVA 0x${begin.toString(16)}`);
   if (!mappedFileSpanForRva(image, begin, bytes)) return invalidExceptionRecord(image, kind, budget, 'arm64-xdata-backing', `Ignored ARM64 .xdata range at RVA 0x${begin.toString(16)} whose ${bytes}-byte extent is not fully file-backed`);
-  if (!validateArm64XdataUnwindCodes(r, image, kind, xdataRva, recordSpan, headerBytes, packedEpilog, epilogCount, codeWords, budget)) return null;
+  if (!validateArm64XdataUnwindCodes(r, image, kind, xdataRva, recordSpan, headerBytes, packedEpilog, epilogCount, codeWords, budget, functionLength)) return null;
   return { size:bytes, xdataRva, version, hasHandler, handlerRva, packedEpilog, epilogCount, codeWords };
 }
 
@@ -737,7 +742,7 @@ export function parseExceptionFunctions(r, dir, image, machine, sharedBudget = n
   const span=mappedFileSpanForRva(image,dir.rva,dir.size); if(!span){budget.partial('exception:directory-span','PE exception directory crosses a mapped boundary');return;}
   const off=span.start,end=span.spanEnd;
   if(machine===0x8664){
-    const meta=exceptionDirectoryMetadata(image,'x64-pdata'); let previousBegin=null,previousEnd=null,pendingZeroRecords=0;
+    const meta=exceptionDirectoryMetadata(image,'x64-pdata'); let previousBegin=null,previousEnd=null,pendingZeroRecords=0; const emittedPrimaries=[];
     for(let p=off;p+12<=end;p+=12){
       if(!budget.take({inputBytes:12,records:1,objects:1,operations:2,estimatedHeapBytes:128},'exception-record'))break;
       const begin=r.u32(p),finish=r.u32(p+4),unwind=r.u32(p+8);
@@ -757,11 +762,26 @@ export function parseExceptionFunctions(r, dir, image, machine, sharedBudget = n
       const decoded=parseX64UnwindDescriptor(r,image,{begin,finish,unwind},budget);
       if(!decoded)continue;
       previousBegin=begin;previousEnd=finish;
+      const primary=decoded.primary;
+      let primaryDuplicate=false;
+      if(primary&&executableRvaRange(image,primary.begin,primary.finish-primary.begin)&&mappedFileSpanForRva(image,primary.begin,primary.finish-primary.begin)){
+        let primaryConflict=false;
+        for(const prev of emittedPrimaries){
+          if(prev.begin===primary.begin&&prev.finish===primary.finish){primaryDuplicate=true;break;}
+          if(primary.begin<prev.finish&&prev.begin<primary.finish){primaryConflict=true;break;}
+        }
+        if(primaryConflict){
+          invalidExceptionRecord(image,'x64-pdata',budget,'x64-primary-overlap',`Ignored overlapping resolved x64 primary range RVA 0x${primary.begin.toString(16)}..0x${primary.finish.toString(16)}`);
+          continue;
+        }
+      }
       if(decoded.fragments.length){
         for(const fragment of decoded.fragments)recordExceptionFragment(image,'x64-pdata',fragment.begin,fragment.finish-fragment.begin,{encoding:'chaininfo',unwindRva:fragment.unwind,primaryAddress:image.imageBase+BigInt(decoded.primary.begin)});
       }
-      const primary=decoded.primary;
-      if(primary&&executableRvaRange(image,primary.begin,primary.finish-primary.begin)&&mappedFileSpanForRva(image,primary.begin,primary.finish-primary.begin))image.functions.push(functionSeed(image.imageBase+BigInt(primary.begin),{size:BigInt(primary.finish-primary.begin),source:'exception',confidence:0.999}));
+      if(primary&&executableRvaRange(image,primary.begin,primary.finish-primary.begin)&&mappedFileSpanForRva(image,primary.begin,primary.finish-primary.begin)&&!primaryDuplicate){
+        emittedPrimaries.push({begin:primary.begin,finish:primary.finish});
+        image.functions.push(functionSeed(image.imageBase+BigInt(primary.begin),{size:BigInt(primary.finish-primary.begin),source:'exception',confidence:0.999}));
+      }
       meta.count++;
     }
   }else if(machine===0xaa64||machine===0xa641||machine===0xa64e){
@@ -808,12 +828,12 @@ export function parseExceptionFunctions(r, dir, image, machine, sharedBudget = n
   }
 }
 
-function allowedBaseRelocationTypes(machine) {
+function allowedBaseRelocationTypes(machine, bits = 64) {
   if (machine === 0x014c) return new Set([1, 2, 3, 4]);
   if (machine === 0x8664) return new Set([1, 2, 3, 4, 10]);
   if (machine === 0x01c0 || machine === 0x01c4) return new Set([3, 5, 7]);
   if (machine === 0xaa64 || machine === 0xa641 || machine === 0xa64e) return new Set([3, 4, 10]);
-  return new Set([1, 2, 3, 4, 5, 6, 7, 8, 10]);
+  return bits === 32 ? new Set([1, 2, 3, 4, 5, 6, 7, 8]) : new Set([1, 2, 3, 4, 5, 6, 7, 8, 10]);
 }
 function buildMergedOwnerIntervals(mappingOwners) {
   const raw = [];
@@ -895,7 +915,7 @@ export function parseBaseRelocations(r, dir, image, machine = null, sharedBudget
   if((dir.size&3)!==0){budget.partial('relocations:malformed-block','Malformed PE base-relocation block: directory size is not 4-byte aligned');return;}
   if((dir.rva&3)!==0){budget.partial('relocations:malformed-block',`Malformed PE base-relocation block at unaligned RVA 0x${dir.rva.toString(16)}`);return;}
   const span=mappedFileSpanForRva(image,dir.rva,dir.size);if(!span){budget.partial('relocations:directory-span','PE base-relocation directory crosses a mapped boundary');return;}
-  let off=span.start;const end=span.spanEnd,allowed=allowedBaseRelocationTypes(machine);
+  let off=span.start;const end=span.spanEnd,allowed=allowedBaseRelocationTypes(machine,image.bits);
   if((off&3)!==0){budget.partial('relocations:malformed-block',`Malformed PE base-relocation block at file offset 0x${off.toString(16)}`);return;}
   const mappingOwners = [...(image.sections || []), ...(image.segments || [])].filter(peExactMappingOwner);
   const mergedOwners = buildMergedOwnerIntervals(mappingOwners);
@@ -909,7 +929,7 @@ export function parseBaseRelocations(r, dir, image, machine = null, sharedBudget
     const count=(blockSize-8)/2;
     for(let i=0;i<count;i++){
       if(!budget.take({inputBytes:2,records:1,objects:1,operations:1,estimatedHeapBytes:112},'relocation-entry'))break;
-      const raw=r.u16(off+8+i*2),type=raw>>>12,within=raw&0xfff;if(!type)continue;if(!allowed.has(type)){image.warnings.push(`Ignored reserved/unsupported PE base relocation type ${type} at RVA 0x${(pageRva+within).toString(16)}`);continue;}
+      const raw=r.u16(off+8+i*2),type=raw>>>12,within=raw&0xfff;if(!type)continue;if(!allowed.has(type)){budget.partial('relocations:unsupported-type',`Ignored reserved/unsupported PE base relocation type ${type} at RVA 0x${(pageRva+within).toString(16)}`);continue;}
       let addend=null;
       if(type===4){
         if(i+1>=count){budget.partial('relocations:highadj-payload',`Malformed PE HIGHADJ base relocation without its second adjustment slot at RVA 0x${(pageRva+within).toString(16)}`);break;}
@@ -950,7 +970,11 @@ export function parseCoffSymbols(r, ptr, count, image, sharedBudget = null) {
     const p=ptr+i*18;let name;
     if(r.u32(p)===0){const noff=r.u32(p+4);if(noff>=4&&noff<strSize&&strBase+noff<strEnd){name=mappedCStringAtOffset(r,strBase+noff,strEnd,budget,'COFF symbol');}else{budget.partial('coff:string-offset-out-of-range',`Ignored PE COFF symbol with out-of-range string table offset 0x${noff.toString(16)} (string table size 0x${strSize.toString(16)})`);name='';}}else{name=r.ascii(p,8);if(name&&!budget.take({stringBytes:name.length*2,estimatedHeapBytes:name.length*2+32},'coff-inline-name'))name='';}
     const value=r.u32(p+8),secNo=r.i16(p+12),type=r.u16(p+14),storage=r.u8(p+16),aux=r.u8(p+17);const sec=sectionByIndex.get(secNo);const address=sec?sec.address+BigInt(value):0n;
-    if(name){const derivedFunction=((type>>>4)&0x3)===2,valueInSection=!!(sec&&sec.size!=null&&BigInt(value)<BigInt(sec.size)),executable=!!(valueInSection&&sec.perms?.execute),fileBacked=!!(address&&mappedFileRangeForAddress(image,address)),executableExternal=!!(executable&&storage===2);image.symbols.push({name,address,size:null,kind:derivedFunction?'function':'symbol',binding:storage===2?'global':'local',defined:secNo>0,sectionIndex:secNo,source:'COFF'});if(derivedFunction&&executable&&fileBacked&&address)image.functions.push(functionSeed(address,{name,source:'symbol',confidence:0.98,exactFunctionStart:true,functionStartEvidence:'COFF derived function type'}));else if(executableExternal&&fileBacked&&address)image.functions.push(functionSeed(address,{name,source:'symbol-heuristic',confidence:0.55}));}
+    const maxAddr=image.bits===32?0xffffffffn:0xffffffffffffffffn;
+    const valueInSection=!!(sec&&sec.size!=null&&BigInt(value)<BigInt(sec.size));
+    const addrOverflow=!!(sec&&address>maxAddr);
+    if(addrOverflow){budget.partial('coff:symbol-value-out-of-range',`Ignored PE COFF symbol ${name||`#${i}`} with Value 0x${value.toString(16)} exceeding ${image.bits}-bit address space`);}
+    else if(name){if(sec&&!valueInSection){budget.partial('coff:symbol-value-out-of-range',`PE COFF symbol ${name} has Value 0x${value.toString(16)} outside section bounds`);}const derivedFunction=((type>>>4)&0x3)===2,executable=!!(valueInSection&&sec.perms?.execute),fileBacked=!!(address&&mappedFileRangeForAddress(image,address)),executableExternal=!!(executable&&storage===2);image.symbols.push({name,address,size:null,kind:derivedFunction?'function':'symbol',binding:storage===2?'global':'local',defined:secNo>0&&!!sec&&valueInSection,sectionIndex:secNo,source:'COFF'});if(derivedFunction&&executable&&fileBacked&&address)image.functions.push(functionSeed(address,{name,source:'symbol',confidence:0.98,exactFunctionStart:true,functionStartEvidence:'COFF derived function type'}));else if(executableExternal&&fileBacked&&address)image.functions.push(functionSeed(address,{name,source:'symbol-heuristic',confidence:0.55}));}
     if(aux>count-i-1){budget.partial('coff:aux-overrun','PE COFF auxiliary symbol records exceed declared symbol count');break;}i+=1+aux;
   }
 }
@@ -996,7 +1020,7 @@ function rvaFromDelayField(value, attrs, image) {
 }
 
 export function parseDelayImports(r, dir, image, sharedBudget = null) {
-  if(!dir||!dir.rva||dir.size<32)return;const budget=ensureBudget(image,sharedBudget);const dirRange=mappedFileSpanForRva(image,dir.rva,dir.size);if(!dirRange){budget.partial('delay-imports:directory-span','PE delay-import directory crosses a mapped boundary');return;}
+  if(!dir||!dir.rva||!dir.size)return;const budget=ensureBudget(image,sharedBudget);if(dir.size<32){budget.partial('delay-imports:truncated-header',`PE delay-import directory size ${dir.size} is smaller than the 32-byte descriptor`);return;}const dirRange=mappedFileSpanForRva(image,dir.rva,dir.size);if(!dirRange){budget.partial('delay-imports:directory-span','PE delay-import directory crosses a mapped boundary');return;}
   let off=dirRange.start;const end=dirRange.spanEnd,ptrSize=image.bits===64?8:4;
   for(let guard=0;guard<65536&&off+32<=end;guard++,off+=32){
     if(!budget.take({inputBytes:32,records:1,operations:1,estimatedHeapBytes:32},'delay-import-descriptor'))break;
@@ -1013,7 +1037,8 @@ export function parseDelayImports(r, dir, image, sharedBudget = null) {
       if(!budget.take({inputBytes:ptrSize*2,records:1,objects:1,operations:2,estimatedHeapBytes:192},'delay-import-thunk'))break;
       const raw=image.bits===64?r.u64(thunkOff):BigInt(r.u32(thunkOff));if(raw===0n){terminated=true;break;}const ordinalMask=image.bits===64?PE64_IMPORT_ORDINAL_FLAG:0x80000000n;let name=null,ordinal=null,hint=null;
       if(image.bits===64&&pe64ImportThunkHasReservedBits(raw,{nameIsRva:!!(attrs&1)})){budget.partial('delay-imports:malformed-thunk',`Ignored malformed PE32+ delay-import thunk with nonzero reserved bits for ${library||'<unknown>'}`);continue;}
-      if(raw&ordinalMask)ordinal=Number(raw&0xffffn);else{let ibnRva;if(attrs&1){const masked=raw&(image.bits===64?0x7fffffffn:0x7fffffffn);ibnRva=Number(masked);}else{const va=raw&(image.bits===64?0x7fffffffffffffffn:0x7fffffffn);ibnRva=va>=image.imageBase&&va-image.imageBase<=0xffffffffn?Number(va-image.imageBase):0;}const ibnRange=mappedFileRangeForRva(image,ibnRva);if(ibnRange&&ibnRange.start+2<ibnRange.end){hint=r.u16(ibnRange.start);name=mappedCStringAtOffset(r,ibnRange.start+2,ibnRange.end,budget,'PE delay import name');}if(!name){image.warnings.push(`Ignored malformed PE delay-import thunk for ${library||'<unknown>'}`);continue;}}
+      if(image.bits===32&&(raw&ordinalMask)&&((raw&0x7fff0000n)!==0n)){budget.partial('delay-imports:malformed-thunk',`Ignored malformed PE32 ordinal delay-import thunk with nonzero reserved bits 30..16 for ${library||'<unknown>'}`);continue;}
+      if(raw&ordinalMask)ordinal=Number(raw&0xffffn);else{let ibnRva;if(attrs&1){const masked=raw&(image.bits===64?0x7fffffffn:0x7fffffffn);ibnRva=Number(masked);}else{const va=raw&(image.bits===64?0x7fffffffffffffffn:0x7fffffffn);ibnRva=va>=image.imageBase&&va-image.imageBase<=0xffffffffn?Number(va-image.imageBase):0;}const ibnRange=mappedFileRangeForRva(image,ibnRva);if(ibnRange&&ibnRange.start+2<ibnRange.end){hint=r.u16(ibnRange.start);name=mappedCStringAtOffset(r,ibnRange.start+2,ibnRange.end,budget,'PE delay import name');}if(!name){budget.partial('delay-imports:malformed-thunk',`Ignored malformed PE delay-import thunk for ${library||'<unknown>'}`);continue;}}
       const iatAddress=image.imageBase+BigInt(iatRva+index*ptrSize);image.imports.push({name:name||`#${ordinal}`,library,ordinal,hint,source:'PE-delay-import',sites:[{address:iatAddress,offset:BigInt(iatOff),kind:'delay-iat'}]});
     }
     if(!terminated)budget.partial('delay-imports:unterminated-thunk',`PE delay-import thunk table for ${library} reached its mapped boundary`);
@@ -1025,13 +1050,19 @@ function readPointer(r, off, bits) { return bits===64?r.u64(off):BigInt(r.u32(of
 const IMAGE_GUARD_FLAG_FID_SUPPRESSED = 0x01;
 const IMAGE_GUARD_FLAG_EXPORT_SUPPRESSED = 0x02;
 
+function peInstructionAlignment(machine) {
+  if (machine === 0xaa64 || machine === 0x01c0) return 4n;
+  if (machine === 0x5032 || machine === 0x5064 || machine === 0x01c4) return 2n;
+  return 1n;
+}
+
 export function parseTlsDirectory(r, dir, image, sharedBudget = null) {
-  const need=image.bits===64?40:24;if(!dir||!dir.rva||dir.size<need)return;const budget=ensureBudget(image,sharedBudget);const hdr=mappedFileSpanForRva(image,dir.rva,need);if(!hdr){budget.partial('tls:directory-span','PE TLS directory header is not fully file-backed');return;}const off=hdr.start,callbacksVa=readPointer(r,off+(image.bits===64?24:12),image.bits),callbacks=[];
+  const need=image.bits===64?40:24;if(!dir||!dir.rva||!dir.size)return;const budget=ensureBudget(image,sharedBudget);if(dir.size<need){budget.partial('tls:truncated-header',`PE TLS directory size ${dir.size} is smaller than the ${need}-byte header`);return;}const hdr=mappedFileSpanForRva(image,dir.rva,need);if(!hdr){budget.partial('tls:directory-span','PE TLS directory header is not fully file-backed');return;}const off=hdr.start,callbacksVa=readPointer(r,off+(image.bits===64?24:12),image.bits),callbacks=[];
   if(callbacksVa){const ptrSize=image.bits===64?8:4,range=mappedFileRangeForAddress(image,callbacksVa);if(!range){budget.partial('tls:callback-table-span','PE TLS callback table is not file-backed');}else{let terminated=false;for(let i=0,p=range.start;i<65536&&p+ptrSize<=range.end;i++,p+=ptrSize){if(!budget.take({inputBytes:ptrSize,records:1,objects:1,operations:1,estimatedHeapBytes:128},'tls-callback'))break;const target=readPointer(r,p,image.bits);if(!target){terminated=true;break;}const sec=image.sectionAt(target);if(!sec?.perms?.execute)continue;if(!mappedFileRangeForAddress(image,target))continue;
     // A callback address that is not on the architecture's instruction
     // boundary cannot be a function entry: mirror seedValidatedEntrypoint()'s
     // alignment contract so crafted tables cannot mint misplaced seeds (#5667).
-    const alignment=(image.metadata?.machine===0xaa64||image.metadata?.machine===0xa641)?4n:(image.metadata?.machine===0x01c4||image.metadata?.machine===0x01c0)?2n:1n;
+    const alignment=peInstructionAlignment(image.metadata?.machine);
     if(target%alignment!==0n){budget.partial('tls:callback-target-alignment',`Ignored PE TLS callback target 0x${target.toString(16)} not ${alignment}-byte aligned`);continue;}
     // #8787: an aligned ARM64 callback whose first byte is file-backed but whose
     // remaining instruction bytes fall in zero-fill must not mint a seed; require
@@ -1042,8 +1073,9 @@ export function parseTlsDirectory(r, dir, image, sharedBudget = null) {
 }
 
 export function parseLoadConfig(r, dir, image, sharedBudget = null) {
-  if (!dir || !dir.rva || dir.size < 4) return;
+  if (!dir || !dir.rva || !dir.size) return;
   const budget = ensureBudget(image, sharedBudget);
+  if (dir.size < 4) { budget.partial('load-config:truncated-header', `PE load-config directory size ${dir.size} is smaller than the 4-byte Size field`); return; }
   const head = mappedFileSpanForRva(image, dir.rva, 4);
   if (!head) {
     budget.partial('load-config:header-span', 'PE load-config header is not file-backed');
@@ -1109,9 +1141,7 @@ export function parseLoadConfig(r, dir, image, sharedBudget = null) {
       // GuardCF targets are function entries: reject addresses that are not on
       // the architecture's instruction boundary (seedValidatedEntrypoint's
       // alignment contract), so crafted tables cannot mint misplaced seeds (#5667).
-      const alignment = (image.metadata?.machine === 0xaa64 || image.metadata?.machine === 0xa641)
-        ? 4n
-        : (image.metadata?.machine === 0x01c4 || image.metadata?.machine === 0x01c0) ? 2n : 1n;
+      const alignment = peInstructionAlignment(image.metadata?.machine);
       if (address % alignment !== 0n) {
         budget.partial('load-config:guardcf-target-alignment', `Ignored PE GuardCF target 0x${address.toString(16)} not ${alignment}-byte aligned`);
         continue;

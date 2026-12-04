@@ -248,6 +248,9 @@ function parseImportNames(raw) {
      chain walks (#5388) — the pointer format alone proves nothing. */
   const formats = new Map();
   const starts = new Map();
+  const MAX_STARTS_POOL_ENTRIES = 1_000_000;
+  let totalPoolEntries = 0;
+  const parsedByOffset = new Map();
   if (startsOffset + 4 <= raw.length) {
     const segCount = dv.getUint32(startsOffset, true);
     if (segCount <= 4096 && startsOffset + 4 + segCount * 4 <= raw.length) {
@@ -255,25 +258,38 @@ function parseImportNames(raw) {
         const rel = dv.getUint32(startsOffset + 4 + i * 4, true);
         if (!rel) continue;
         const s = startsOffset + rel;
-        if (s + 22 > raw.length) continue;
+        if (parsedByOffset.has(s)) {
+          const cached = parsedByOffset.get(s);
+          if (cached) {
+            formats.set(i, cached.pointerFormat);
+            starts.set(i, cached);
+          }
+          continue;
+        }
+        if (s + 22 > raw.length) { parsedByOffset.set(s, null); continue; }
         const structSize = dv.getUint32(s, true);
         const pageSize = dv.getUint16(s + 4, true);
         const pointerFormat = dv.getUint16(s + 6, true);
         const pageCount = dv.getUint16(s + 20, true);
-        if (structSize < 22 || s + structSize > raw.length) continue;
-        if (22 + pageCount * 2 > structSize) continue;
-        if (pageSize !== 0x1000 && pageSize !== 0x4000) continue;
+        if (structSize < 22 || s + structSize > raw.length) { parsedByOffset.set(s, null); continue; }
+        if (22 + pageCount * 2 > structSize) { parsedByOffset.set(s, null); continue; }
+        if (pageSize !== 0x1000 && pageSize !== 0x4000) { parsedByOffset.set(s, null); continue; }
         const trailing = structSize - 22 - pageCount * 2;
-        if (trailing % 2 !== 0) continue; // multi-start pool must be uint16-aligned
+        if (trailing % 2 !== 0) { parsedByOffset.set(s, null); continue; } // multi-start pool must be uint16-aligned
+        const poolLen = pageCount + trailing / 2;
+        if (totalPoolEntries + poolLen > MAX_STARTS_POOL_ENTRIES) break;
+        totalPoolEntries += poolLen;
         /* dyld resolves a DYLD_CHAINED_PTR_START_MULTI entry against the
            combined page_start[] array (MachOLayout.cpp indexes
            segInfo->page_start[overflowIndex]), so keep the trailing entries
            and the page_start[] entries in one array (#5388 review). */
-        const pool = new Array(pageCount + trailing / 2);
+        const pool = new Array(poolLen);
         for (let pg = 0; pg < pageCount; pg++) pool[pg] = dv.getUint16(s + 22 + pg * 2, true);
         for (let oi = 0; oi < trailing / 2; oi++) pool[pageCount + oi] = dv.getUint16(s + 22 + pageCount * 2 + oi * 2, true);
+        const entry = { pointerFormat, pageSize, pageCount, pool };
+        parsedByOffset.set(s, entry);
         formats.set(i, pointerFormat);
-        starts.set(i, { pointerFormat, pageSize, pageCount, pool });
+        starts.set(i, entry);
       }
     }
   }
@@ -451,7 +467,7 @@ function makeBlockReader(file, takeRead = () => true) {
  * next, non-positive step, unreadable or non-file-backed fixup, iteration
  * guard) — a malformed chain proves membership for nothing (#5388).
  */
-async function chainMembers(st, page, chainStart, seg, read64, base) {
+async function chainMembers(st, page, chainStart, seg, read64, base, pageMemo = null, workBudget = null) {
   const pageSize = BigInt(st.pageSize);
   const pageStart = seg.vmaddr + BigInt(page) * pageSize;
   const pageVmEnd = pageStart + pageSize < seg.vmaddr + BigInt(seg.vmsize)
@@ -459,24 +475,46 @@ async function chainMembers(st, page, chainStart, seg, read64, base) {
     : seg.vmaddr + BigInt(seg.vmsize);
   if (chainStart < 0 || BigInt(chainStart) + 8n > pageVmEnd - pageStart) return null;
   let address = pageStart + BigInt(chainStart);
+  const validNodes = pageMemo?.valid ?? null;
+  const invalidNodes = pageMemo?.invalid ?? null;
+  if (invalidNodes?.has(address)) return null;
+  if (validNodes?.has(address)) return validNodes;
   const members = new Set();
+  const markInvalid = () => {
+    if (invalidNodes) for (const m of members) invalidNodes.add(m);
+    return null;
+  };
+  const markValid = () => {
+    if (validNodes) {
+      for (const m of members) validNodes.add(m);
+      return validNodes;
+    }
+    return members;
+  };
   for (let guard = 0; guard < 100000; guard++) {
+    if (workBudget) {
+      if (workBudget.steps >= workBudget.limit) { workBudget.exhausted = true; return null; }
+      workBudget.steps += 1;
+    }
+    if (invalidNodes?.has(address)) return markInvalid();
+    if (validNodes?.has(address)) return markValid();
+    if (members.has(address)) return markInvalid();
     const fileOff = base + seg.fileoff + (address - seg.vmaddr);
-    if (fileOff + 8n > base + seg.fileoff + seg.filesize) return null;
+    if (fileOff + 8n > base + seg.fileoff + seg.filesize) return markInvalid();
     const ptr = await read64(fileOff);
-    if (ptr == null) return null;
-    if (chainedPointerReservedBitsReason(ptr, st.pointerFormat)) return null;
+    if (ptr == null) return markInvalid();
+    if (chainedPointerReservedBitsReason(ptr, st.pointerFormat)) return markInvalid();
     members.add(address);
     const d = chainNext(ptr, st.pointerFormat);
-    if (d == null) return null;
-    if (d.next === 0) return members;
+    if (d == null) return markInvalid();
+    if (d.next === 0) return markValid();
     const step = BigInt(d.next) * BigInt(d.stride);
-    if (step <= 0n) return null;
+    if (step <= 0n) return markInvalid();
     const next = address + step;
-    if (next + 8n > pageVmEnd) return null; // chain leaves its page
+    if (next + 8n > pageVmEnd) return markInvalid(); // chain leaves its page
     address = next;
   }
-  return null;
+  return markInvalid();
 }
 
 /**
@@ -515,6 +553,8 @@ export async function chainedImportSymbols(file, sliceIndex = 0) {
      own chainStart, never collapsed into a page-wide invalid flag (#5388
      review). */
   const chainMembersCache = new Map();
+  const pageChainMemo = new Map();
+  const chainWorkBudget = { steps: 0, limit: 250_000, exhausted: false };
   const out = [];
   let decodedStubs = 0;
   for (const sec of image.stubs) {
@@ -541,18 +581,26 @@ export async function chainedImportSymbols(file, sliceIndex = 0) {
          malformed chains must never launder raw bytes into an import name. */
       const segStarts = segmentStarts(imports.starts, hit.i, slot, hit.s);
       if (segStarts == null) continue;
-      let member = false;
-      for (const chainStart of segStarts.chainStarts) {
-        const cacheKey = `${hit.i}:${segStarts.page}:${chainStart}`;
-        let members = chainMembersCache.get(cacheKey);
-        if (members === undefined) {
-          members = await chainMembers(segStarts.st, segStarts.page, chainStart, hit.s, read64, image.base);
-          if (supplementalReadBudgetExhausted) return [];
-          chainMembersCache.set(cacheKey, members);
+      const pageKey = `${hit.i}:${segStarts.page}`;
+      let pageMemo = pageChainMemo.get(pageKey);
+      if (!pageMemo) {
+        pageMemo = { valid: new Set(), invalid: new Set() };
+        pageChainMemo.set(pageKey, pageMemo);
+      }
+      let member = pageMemo.valid.has(slot);
+      if (!member) {
+        for (const chainStart of segStarts.chainStarts) {
+          const cacheKey = `${pageKey}:${chainStart}`;
+          let members = chainMembersCache.get(cacheKey);
+          if (members === undefined) {
+            members = await chainMembers(segStarts.st, segStarts.page, chainStart, hit.s, read64, image.base, pageMemo, chainWorkBudget);
+            if (supplementalReadBudgetExhausted || chainWorkBudget.exhausted) return [];
+            chainMembersCache.set(cacheKey, members);
+          }
+          /* A malformed chain proves no membership for its own start only; a
+             later independent multi-start chain may still cover the slot. */
+          if (members !== null && members.has(slot)) { member = true; break; }
         }
-        /* A malformed chain proves no membership for its own start only; a
-           later independent multi-start chain may still cover the slot. */
-        if (members !== null && members.has(slot)) { member = true; break; }
       }
       if (!member) continue;
       const fileOff = image.base + hit.s.fileoff + (slot - hit.s.vmaddr);

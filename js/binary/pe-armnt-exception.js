@@ -89,6 +89,9 @@ function parseXdataDescriptor(r, image, xdataRva, budget) {
     codeWords = (word >>> 16) & 0xff;
     headerBytes = 8;
   }
+  if (codeWords === 0) {
+    return invalidExceptionRecord(image, budget, 'armnt-xdata-code-words', `Ignored ARMNT .xdata record with zero code words at RVA 0x${xdataRva.toString(16)}`);
+  }
   const scopeWords = packedEpilog ? 0 : epilogCount;
   const recordBytes = headerBytes + scopeWords * 4 + codeWords * 4 + (hasHandler ? 4 : 0);
   if (!Number.isSafeInteger(recordBytes) || recordBytes < headerBytes) {
