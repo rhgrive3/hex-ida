@@ -3422,8 +3422,7 @@ export class App {
     this._applyingDelta = true;
     try {
       if (this.notes && this.notes !== EMPTY_NOTES) this.notes.clear();
-      this._undoStack.length = 0;
-      this._redoStack.length = 0;
+      this.clearUndoHistory();
       this.bookmarks?.clear?.({ silent: false });
       if (this.patches?.clear) {
         this.patches.clear();
@@ -3503,8 +3502,7 @@ export class App {
       }
       this._resetDeltaReadiness();
       this.noteAttachController?.abort();
-      this._undoStack.length = 0;
-      this._redoStack.length = 0;
+      this.clearUndoHistory();
       this.notes?.dispose?.();
       this.notes=EMPTY_NOTES;
       this.projectAnnotations = [];
@@ -4064,8 +4062,7 @@ export class App {
     this.symbols=EMPTY_INDEX;
     this.viewer.setSymbols(EMPTY_INDEX);
     this.store.set({ symbolsGen: 0, symbolsReady: false });
-    this._undoStack.length = 0;
-    this._redoStack.length = 0;
+    this.clearUndoHistory();
     this.notes?.dispose?.();
     this.notes=EMPTY_NOTES;
     this.projectAnnotations = [];
