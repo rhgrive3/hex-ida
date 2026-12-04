@@ -4,7 +4,7 @@
 
 ## WASM Engine (`wasm/hex_engine.wasm`)
 
-- Raw bytes: **3,007,270 B**
+- Raw bytes: **3,007,271 B**
 - Gzip-9 bytes (Node): **1,091,428 B** (±0.5% across zlib versions)
 - Exports: **304** / Imports: **0**
 
