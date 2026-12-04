@@ -2,36 +2,60 @@
 //
 // Each case is a short x86-64 byte sequence that ends in `ret` (0xc3).
 //   ORACLE    The bytes run natively on this CPU as a SysV call with inputs in rdi, rsi, rdx, rcx.
-//             The result is the full rax value.
-//   CANDIDATE hex_engine_decompile_x86_64() turns the bytes into C. The C is compiled with
-//             ${CC:-cc} -std=c11 -O0 -fwrapv and called with the same inputs.
+//             Every input runs in its own forked child. The result is the full rax value, or a trap
+//             when the child dies of SIGFPE, SIGILL or SIGTRAP (architectural traps such as #DE).
+//   CANDIDATE hex_engine_decompile_x86_64() turns the bytes into C. The C is compiled in every mode
+//             of kModes and each mode runs every input. Every input runs in its own forked child in
+//             the driver, so a trap or a crash ends only that input.
+//               O0     ${CC:-cc} -std=c11 -O0 -fwrapv
+//               O2     ${CC:-cc} -std=c11 -O2                 (no -fwrapv: signed overflow is UB)
+//               UBSAN  ${CC:-cc} -std=c11 -O1 -fsanitize=undefined -fno-sanitize-recover=all
+//                      (skipped with a printed note when the compiler cannot build and run UBSan)
 //   COMPARE   The candidate value is compared with the oracle rax at the bit width of the
 //             candidate's emitted return type (uint64/int64: 64 bits, int32/uint32: low 32 bits,
 //             int16/uint16: 16 bits, int8/uint8: 8 bits). A narrow return type cannot show
 //             rax[63:32], so upper-half defects are only visible on 64-bit returns. The table
 //             prints the width for each case.
+//             Traps: an input passes when the oracle and the candidate both trap. The signal number
+//             is not compared. A trap on one side only is a mismatch.
+//             Memory (flag `mem`): rdi is a pointer to a 256-byte buffer, 16-byte aligned, with a
+//             fixed pattern. The oracle and the candidate each get their own fresh copy, in their own
+//             process. After the call the full buffer is compared as well as rax. The rdi input is
+//             not used for mem cases; rsi, rdx and rcx are.
 //
 // Verdicts:
-//   PASS          every input matches the oracle.
-//   MISMATCH      an input gives a different value (input, oracle, candidate are printed).
+//   PASS          every input in every mode matches the oracle.
+//   MISMATCH      an input or a mode gives a different value or buffer, or a trap on one side only.
+//   SEGV          the candidate died of SIGSEGV. This is its own failure class, never a trap.
+//   UBSAN         a mode printed a UBSan runtime error.
 //   UNSUPPORTED   decompile status != HEX_OK. Accepted only when may_be_unsupported is set.
-//   COMPILE_FAIL  the emitted C does not compile.
-//   RUN_FAIL      the emitted C does not run to completion or prints malformed output.
+//   COMPILE_FAIL  the emitted C does not compile in a mode.
+//   RUN_FAIL      the emitted C does not run to completion or prints malformed output (a timeout too).
 //   NO_FUNCTION   the emitted C has no definition for the case function.
 //   BAD_RET_TYPE  the return type is not one of the fixed-width integer types.
 //   HYGIENE       "nofake" group only: HEX_OK output has a memory access, or a literal equal
 //                 to a byte of the unsupported instruction (a mis-decoded constant).
-//   ORACLE_FAULT  the bytes faulted natively (a bad encoding in this test).
+//   ORACLE_FAULT  the bytes died natively with a signal other than a trap (a bad encoding in this test).
 //   SKIP_CPU      the case needs a CPU feature this host lacks. Not a failure.
+//
+// A row is PASS only when every mode passes. A failing row's detail lists each failing mode.
+// A mode skipped for lack of UBSan (tag SKIP) is not a failure.
 //
 // "nofake" rule: an unsupported instruction must never produce a HEX_OK result that is wrong.
 // UNSUPPORTED is the correct answer for those cases. HEX_OK must still compute the oracle value.
 //
 // Prelude: the decompiler output is self-contained. It emits its own uint8..uint64 and int8..int64
-// typedefs and needs no extra headers. The driver adds only <stdio.h>.
+// typedefs and needs no extra headers. The driver adds only the POSIX and stdio headers it uses.
+//
+// Driver protocol (candidate), one line per input:
+//   "<k> ok <hex64>"            or  "<k> ok <hex64> <512 hex chars of buffer>"   (mem cases)
+//   "<k> signal <n>"            the child died of signal n
+//   "<k> exit <n>"              the child exited with status n (UBSan exits non-zero)
+//
+// Groups: flags | partial | stack | control | nofake | div | imul16 | popcnt | rep | loop | shift.
 //
 // Environment:
-//   HEX_X86_ORACLE_REPORT=1  print the full per-case table and exit 0 (before/after comparison).
+//   HEX_X86_ORACLE_REPORT=1  print the full per-case table (per-mode verdicts) and exit 0.
 //   HEX_X86_ORACLE_DUMP=PATH write the oracle values as JSON for the WASM product test
 //                            (tools/validation/x86-64-isa/wasm-exec-oracle.test.mjs).
 //   CC                       C compiler for candidate output (default: cc).
@@ -46,14 +70,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(__linux__) && defined(__x86_64__)
 #define HEX_X86_ORACLE_NATIVE 1
-#include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <filesystem>
@@ -67,13 +93,14 @@ constexpr uint64_t kBaseAddr = 0x401000ULL;
 
 struct Case {
   const char* name;                      // also the C function name (identifier)
-  const char* group;                     // flags | partial | stack | control | nofake
+  const char* group;                     // flags | partial | stack | control | nofake | div | imul16 | popcnt | rep | loop | shift
   std::vector<uint8_t> code;             // ends in 0xc3 (ret)
   bool may_be_unsupported;               // UNSUPPORTED is an accepted answer
   bool native_only;                      // oracle depends on the host CPU; not dumped to JSON
   const char* cpu_feature;               // __builtin_cpu_supports() name, or nullptr
   std::vector<uint8_t> mid_insn_bytes;   // nofake: literals that must not appear in HEX_OK output
   const char* asm_text;                  // source listing for reviewers
+  bool mem = false;                      // rdi is a 256-byte buffer (see the header comment)
 };
 
 // Rows generated by assembling each listing with GNU as and checking the disassembly with objdump.
@@ -180,6 +207,65 @@ const std::vector<Case>& cases() {
     {"partial_xchg_r64_87", "partial", {0x48, 0x87, 0xf7, 0x48, 0x89, 0xf0, 0x48, 0x29, 0xf8, 0xc3}, false, false, nullptr, {}, R"(xchg rsi, rdi ; mov rax, rsi ; sub rax, rdi ; ret)"},
     {"control_undecodable_tail_after_ret", "control", {0x48, 0x8d, 0x04, 0x37, 0xc3, 0xf3, 0x48, 0x0f, 0xb8, 0xc7, 0xc3}, false, false, nullptr, {}, R"(lea rax, [rdi+rsi] ; ret ; popcnt rax, rdi ; ret)"},
     {"nofake_branch_into_undecodable_tail", "nofake", {0x48, 0x85, 0xff, 0x74, 0x04, 0x48, 0x89, 0xf8, 0xc3, 0xf3, 0x48, 0x0f, 0xb8, 0xc6, 0xc3}, true, false, nullptr, {}, R"(test rdi, rdi ; je 1f ; mov rax, rdi ; ret ; 1: popcnt rax, rsi ; ret)"},
+    // Rows added with llvm-mc -triple=x86_64 -filetype=obj and objcopy -O binary -j .text
+    // (intel syntax). Each listing is the source of its bytes.
+    {"div_u32_rem_edx", "div", {0x89, 0xf8, 0x31, 0xd2, 0xf7, 0xf6, 0x89, 0xd0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; xor edx, edx ; div esi ; mov eax, edx ; ret)", false},
+    {"div_u32_zero_de", "div", {0x89, 0xf8, 0x31, 0xd2, 0xf7, 0xf1, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; xor edx, edx ; div ecx ; ret)", false},
+    {"div_u32_quot_overflow_de", "div", {0x89, 0xf8, 0x89, 0xf2, 0xf7, 0xf1, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; mov edx, esi ; div ecx ; ret)", false},
+    {"div_u64_quot", "div", {0x48, 0x89, 0xf8, 0x31, 0xd2, 0x48, 0xf7, 0xf6, 0xc3}, false, false, nullptr, {}, R"(mov rax, rdi ; xor edx, edx ; div rsi ; ret)", false},
+    {"div_u64_hi_overflow_de", "div", {0x48, 0x89, 0xf8, 0x48, 0x89, 0xf2, 0x48, 0xf7, 0xf1, 0xc3}, false, false, nullptr, {}, R"(mov rax, rdi ; mov rdx, rsi ; div rcx ; ret)", false},
+    {"idiv_i32_quot_int_min_de", "div", {0x89, 0xf8, 0x99, 0xf7, 0xfe, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; cdq ; idiv esi ; ret)", false},
+    {"idiv_i32_rem_signed", "div", {0x89, 0xf8, 0x99, 0xf7, 0xfe, 0x89, 0xd0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; cdq ; idiv esi ; mov eax, edx ; ret)", false},
+    {"idiv_i64_quot_int_min_de", "div", {0x48, 0x89, 0xf8, 0x48, 0x99, 0x48, 0xf7, 0xfe, 0xc3}, false, false, nullptr, {}, R"(mov rax, rdi ; cqo ; idiv rsi ; ret)", false},
+    {"idiv_i64_rem_signed", "div", {0x48, 0x89, 0xf8, 0x48, 0x99, 0x48, 0xf7, 0xfe, 0x48, 0x89, 0xd0, 0xc3}, false, false, nullptr, {}, R"(mov rax, rdi ; cqo ; idiv rsi ; mov rax, rdx ; ret)", false},
+    {"div_u8_quot_overflow_de", "div", {0x89, 0xf8, 0xf6, 0xf1, 0x0f, 0xb7, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; div cl ; movzx eax, ax ; ret)", false},
+    {"div_u8_ah_remainder", "div", {0x89, 0xf8, 0x40, 0xf6, 0xf6, 0x0f, 0xb6, 0xc4, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; div sil ; movzx eax, ah ; ret)", false},
+    {"div_u16_dx_ax_overflow_de", "div", {0x89, 0xf8, 0x89, 0xf2, 0x66, 0xf7, 0xf1, 0x0f, 0xb7, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; mov edx, esi ; div cx ; movzx eax, ax ; ret)", false},
+    {"idiv_i8_int_min_de", "div", {0x66, 0x40, 0x0f, 0xbe, 0xc7, 0x40, 0xf6, 0xfe, 0x0f, 0xb7, 0xc0, 0xc3}, false, false, nullptr, {}, R"(movsx ax, dil ; idiv sil ; movzx eax, ax ; ret)", false},
+    {"idiv_i8_rem_ah", "div", {0x66, 0x40, 0x0f, 0xbe, 0xc7, 0xf6, 0xf9, 0x0f, 0xb6, 0xc4, 0xc3}, false, false, nullptr, {}, R"(movsx ax, dil ; idiv cl ; movzx eax, ah ; ret)", false},
+    {"imul16_ax_si_low", "imul16", {0x89, 0xf8, 0x66, 0x0f, 0xaf, 0xc6, 0x0f, 0xb7, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; imul ax, si ; movzx eax, ax ; ret)", false},
+    {"imul16_ax_si_imm_7fff", "imul16", {0x89, 0xf8, 0x66, 0x69, 0xc6, 0xff, 0x7f, 0x0f, 0xb7, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; imul ax, si, 0x7fff ; movzx eax, ax ; ret)", false},
+    {"imul16_one_op_signed_dxax", "imul16", {0x89, 0xf8, 0x66, 0xf7, 0xee, 0x0f, 0xb7, 0xc0, 0x0f, 0xb7, 0xd2, 0xc1, 0xe2, 0x10, 0x09, 0xd0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; imul si ; movzx eax, ax ; movzx edx, dx ; shl edx, 16 ; or eax, edx ; ret)", false},
+    {"mul16_one_op_unsigned_dxax", "imul16", {0x89, 0xf8, 0x66, 0xf7, 0xe6, 0x0f, 0xb7, 0xc0, 0x0f, 0xb7, 0xd2, 0xc1, 0xe2, 0x10, 0x09, 0xd0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; mul si ; movzx eax, ax ; movzx edx, dx ; shl edx, 16 ; or eax, edx ; ret)", false},
+    {"mul8_al_sil_ax", "imul16", {0x89, 0xf8, 0x40, 0xf6, 0xe6, 0x0f, 0xb7, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; mul sil ; movzx eax, ax ; ret)", false},
+    {"imul8_al_sil_ax", "imul16", {0x89, 0xf8, 0x40, 0xf6, 0xee, 0x0f, 0xb7, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; imul sil ; movzx eax, ax ; ret)", false},
+    {"popcnt_rax_rdi", "popcnt", {0xf3, 0x48, 0x0f, 0xb8, 0xc7, 0xc3}, false, false, "popcnt", {}, R"(popcnt rax, rdi ; ret)", false},
+    {"popcnt_eax_edi", "popcnt", {0xf3, 0x0f, 0xb8, 0xc7, 0xc3}, false, false, "popcnt", {}, R"(popcnt eax, edi ; ret)", false},
+    {"popcnt_ax_di_keeps_upper", "popcnt", {0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, 0x66, 0xf3, 0x0f, 0xb8, 0xc7, 0xc3}, false, false, "popcnt", {}, R"(mov rax, -1 ; popcnt ax, di ; ret)", false},
+    {"popcnt_rax_jz_zf", "popcnt", {0xf3, 0x48, 0x0f, 0xb8, 0xc7, 0x74, 0x06, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3}, false, false, "popcnt", {}, R"(popcnt rax, rdi ; jz 1f ; mov eax, 1 ; ret ; 1: mov eax, 2 ; ret)", false},
+    {"popcnt_rax_setz", "popcnt", {0xf3, 0x48, 0x0f, 0xb8, 0xc7, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3}, false, false, "popcnt", {}, R"(popcnt rax, rdi ; setz al ; movzx eax, al ; ret)", false},
+    {"popcnt_eax_sete_zf", "popcnt", {0xf3, 0x0f, 0xb8, 0xc7, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3}, false, false, "popcnt", {}, R"(popcnt eax, edi ; sete al ; movzx eax, al ; ret)", false},
+    {"rep_stosb_count_end", "rep", {0x49, 0x89, 0xf8, 0x48, 0x89, 0xf0, 0x48, 0x89, 0xd1, 0x83, 0xe1, 0x1f, 0xf3, 0xaa, 0x48, 0x89, 0xf8, 0x4c, 0x29, 0xc0, 0x48, 0x01, 0xc8, 0xc3}, false, false, nullptr, {}, R"(mov r8, rdi ; mov rax, rsi ; mov rcx, rdx ; and ecx, 31 ; rep stosb ; mov rax, rdi ; sub rax, r8 ; add rax, rcx ; ret)", true},
+    {"rep_stosd_count_end", "rep", {0x49, 0x89, 0xf8, 0x89, 0xf0, 0x48, 0x89, 0xd1, 0x83, 0xe1, 0x1f, 0xf3, 0xab, 0x48, 0x89, 0xf8, 0x4c, 0x29, 0xc0, 0x48, 0x01, 0xc8, 0xc3}, false, false, nullptr, {}, R"(mov r8, rdi ; mov eax, esi ; mov rcx, rdx ; and ecx, 31 ; rep stosd ; mov rax, rdi ; sub rax, r8 ; add rax, rcx ; ret)", true},
+    {"rep_stosq_count_end", "rep", {0x49, 0x89, 0xf8, 0x48, 0x89, 0xf0, 0x48, 0x89, 0xd1, 0x83, 0xe1, 0x1f, 0xf3, 0x48, 0xab, 0x48, 0x89, 0xf8, 0x4c, 0x29, 0xc0, 0x48, 0x01, 0xc8, 0xc3}, false, false, nullptr, {}, R"(mov r8, rdi ; mov rax, rsi ; mov rcx, rdx ; and ecx, 31 ; rep stosq ; mov rax, rdi ; sub rax, r8 ; add rax, rcx ; ret)", true},
+    {"rep_movsb_src_buf128", "rep", {0x49, 0x89, 0xf8, 0x48, 0x8d, 0xb7, 0x80, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd1, 0x83, 0xe1, 0x1f, 0xf3, 0xa4, 0x48, 0x89, 0xf8, 0x4c, 0x29, 0xc0, 0x49, 0x89, 0xf1, 0x4d, 0x29, 0xc1, 0x4c, 0x01, 0xc8, 0x48, 0x01, 0xc8, 0xc3}, false, false, nullptr, {}, R"(mov r8, rdi ; lea rsi, [rdi+128] ; mov rcx, rdx ; and ecx, 31 ; rep movsb ; mov rax, rdi ; sub rax, r8 ; mov r9, rsi ; sub r9, r8 ; add rax, r9 ; add rax, rcx ; ret)", true},
+    {"rep_movsq_src_buf128", "rep", {0x49, 0x89, 0xf8, 0x48, 0x8d, 0xb7, 0x80, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd1, 0x83, 0xe1, 0x0f, 0xf3, 0x48, 0xa5, 0x48, 0x89, 0xf8, 0x4c, 0x29, 0xc0, 0x49, 0x89, 0xf1, 0x4d, 0x29, 0xc1, 0x4c, 0x01, 0xc8, 0x48, 0x01, 0xc8, 0xc3}, false, false, nullptr, {}, R"(mov r8, rdi ; lea rsi, [rdi+128] ; mov rcx, rdx ; and ecx, 15 ; rep movsq ; mov rax, rdi ; sub rax, r8 ; mov r9, rsi ; sub r9, r8 ; add rax, r9 ; add rax, rcx ; ret)", true},
+    {"stosb_single_nonrep", "rep", {0x49, 0x89, 0xf8, 0x89, 0xf0, 0xaa, 0x48, 0x89, 0xf8, 0x4c, 0x29, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov r8, rdi ; mov eax, esi ; stosb ; mov rax, rdi ; sub rax, r8 ; ret)", true},
+    {"stosq_single_nonrep", "rep", {0x49, 0x89, 0xf8, 0x48, 0x89, 0xf0, 0x48, 0xab, 0x48, 0x89, 0xf8, 0x4c, 0x29, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov r8, rdi ; mov rax, rsi ; stosq ; mov rax, rdi ; sub rax, r8 ; ret)", true},
+    {"movsq_single_nonrep", "rep", {0x49, 0x89, 0xf8, 0x48, 0x8d, 0xb7, 0x80, 0x00, 0x00, 0x00, 0x48, 0xa5, 0x48, 0x89, 0xf0, 0x4c, 0x29, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov r8, rdi ; lea rsi, [rdi+128] ; movsq ; mov rax, rsi ; sub rax, r8 ; ret)", true},
+    {"mem_sum_bytes_loop", "loop", {0x31, 0xc0, 0x31, 0xc9, 0x83, 0xe2, 0x0f, 0x48, 0x39, 0xd1, 0x73, 0x0d, 0x44, 0x0f, 0xb6, 0x04, 0x0f, 0x4c, 0x01, 0xc0, 0x48, 0xff, 0xc1, 0xeb, 0xee, 0xc3}, false, false, nullptr, {}, R"(xor eax, eax ; xor ecx, ecx ; and edx, 15 ; 1: cmp rcx, rdx ; jae 2f ; movzx r8d, byte ptr [rdi+rcx] ; add rax, r8 ; inc rcx ; jmp 1b ; 2: ret)", true},
+    {"mem_memset_al_loop", "loop", {0x89, 0xf0, 0x31, 0xc9, 0x83, 0xe2, 0x1f, 0x48, 0x39, 0xd1, 0x73, 0x08, 0x88, 0x04, 0x0f, 0x48, 0xff, 0xc1, 0xeb, 0xf3, 0x48, 0x89, 0xc8, 0xc3}, false, false, nullptr, {}, R"(mov eax, esi ; xor ecx, ecx ; and edx, 31 ; 1: cmp rcx, rdx ; jae 2f ; mov byte ptr [rdi+rcx], al ; inc rcx ; jmp 1b ; 2: mov rax, rcx ; ret)", true},
+    {"mem_find_byte_early_exit", "loop", {0x31, 0xc9, 0x83, 0xe2, 0x1f, 0x48, 0x39, 0xd1, 0x73, 0x0b, 0x40, 0x38, 0x34, 0x0f, 0x74, 0x0d, 0x48, 0xff, 0xc1, 0xeb, 0xf0, 0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xc3, 0x48, 0x89, 0xc8, 0xc3}, false, false, nullptr, {}, R"(xor ecx, ecx ; and edx, 31 ; 1: cmp rcx, rdx ; jae 2f ; cmp byte ptr [rdi+rcx], sil ; je 3f ; inc rcx ; jmp 1b ; 2: mov rax, -1 ; ret ; 3: mov rax, rcx ; ret)", true},
+    {"mem_store_al_indexed_rcx", "loop", {0x89, 0xf0, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00, 0x88, 0x04, 0x0f, 0x48, 0x89, 0xc8, 0xc3}, false, false, nullptr, {}, R"(mov eax, esi ; and ecx, 255 ; mov byte ptr [rdi+rcx], al ; mov rax, rcx ; ret)", true},
+    {"mem_sub_byte_rmw_indexed", "loop", {0x89, 0xf0, 0x81, 0xe2, 0xff, 0x00, 0x00, 0x00, 0x28, 0x04, 0x17, 0x0f, 0xb6, 0x04, 0x17, 0xc3}, false, false, nullptr, {}, R"(mov eax, esi ; and edx, 255 ; sub byte ptr [rdi+rdx], al ; movzx eax, byte ptr [rdi+rdx] ; ret)", true},
+    {"mem_rmw_add_dword_plus8", "loop", {0x01, 0x77, 0x08, 0x8b, 0x47, 0x08, 0xc3}, false, false, nullptr, {}, R"(add dword ptr [rdi+8], esi ; mov eax, dword ptr [rdi+8] ; ret)", true},
+    {"mem_rmw_inc_qword", "loop", {0x48, 0xff, 0x07, 0x48, 0x8b, 0x07, 0xc3}, false, false, nullptr, {}, R"(inc qword ptr [rdi] ; mov rax, qword ptr [rdi] ; ret)", true},
+    {"mem_rmw_shl_dword_cl", "loop", {0xd3, 0x27, 0x8b, 0x07, 0xc3}, false, false, nullptr, {}, R"(shl dword ptr [rdi], cl ; mov eax, dword ptr [rdi] ; ret)", true},
+    {"mem_adc_qword_stc", "loop", {0xf9, 0x48, 0x11, 0x37, 0x48, 0x8b, 0x07, 0xc3}, false, false, nullptr, {}, R"(stc ; adc qword ptr [rdi], rsi ; mov rax, qword ptr [rdi] ; ret)", true},
+    {"mem_adc_qword_clc_carry", "loop", {0xf8, 0x48, 0x11, 0x57, 0x08, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3}, false, false, nullptr, {}, R"(clc ; adc qword ptr [rdi+8], rdx ; setc al ; movzx eax, al ; ret)", true},
+    {"branch_nested_diamonds", "control", {0x48, 0x39, 0xf7, 0x7c, 0x11, 0x48, 0x39, 0xca, 0x73, 0x06, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3, 0x48, 0x39, 0xca, 0x73, 0x06, 0xb8, 0x03, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x04, 0x00, 0x00, 0x00, 0xc3}, false, false, nullptr, {}, R"(cmp rdi, rsi ; jl 1f ; cmp rdx, rcx ; jae 2f ; mov eax, 1 ; ret ; 2: mov eax, 2 ; ret ; 1: cmp rdx, rcx ; jae 3f ; mov eax, 3 ; ret ; 3: mov eax, 4 ; ret)", false},
+    {"branch_switch_jcc_chain", "control", {0x83, 0xff, 0x00, 0x74, 0x15, 0x83, 0xff, 0x01, 0x74, 0x16, 0x83, 0xff, 0x02, 0x74, 0x17, 0x83, 0xff, 0x07, 0x74, 0x18, 0xb8, 0xad, 0xde, 0x00, 0x00, 0xc3, 0xb8, 0x0a, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x14, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x1e, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x28, 0x00, 0x00, 0x00, 0xc3}, false, false, nullptr, {}, R"(cmp edi, 0 ; je 1f ; cmp edi, 1 ; je 2f ; cmp edi, 2 ; je 3f ; cmp edi, 7 ; je 4f ; mov eax, 0xdead ; ret ; 1: mov eax, 10 ; ret ; 2: mov eax, 20 ; ret ; 3: mov eax, 30 ; ret ; 4: mov eax, 40 ; ret)", false},
+    {"max_signed_cmov", "control", {0x48, 0x89, 0xf8, 0x48, 0x39, 0xf0, 0x48, 0x0f, 0x4c, 0xc6, 0xc3}, false, false, nullptr, {}, R"(mov rax, rdi ; cmp rax, rsi ; cmovl rax, rsi ; ret)", false},
+    {"max_unsigned_cmov", "control", {0x48, 0x89, 0xf8, 0x48, 0x39, 0xf0, 0x48, 0x0f, 0x42, 0xc6, 0xc3}, false, false, nullptr, {}, R"(mov rax, rdi ; cmp rax, rsi ; cmovb rax, rsi ; ret)", false},
+    {"loop_early_exit_sum", "control", {0x31, 0xc0, 0x31, 0xc9, 0x48, 0x83, 0xf9, 0x08, 0x73, 0x12, 0x48, 0x39, 0xd1, 0x73, 0x0d, 0x48, 0x01, 0xf0, 0x48, 0x39, 0xf8, 0x77, 0x06, 0x48, 0xff, 0xc1, 0xeb, 0xe8, 0xc3, 0x48, 0x89, 0xc8, 0xc3}, false, false, nullptr, {}, R"(xor eax, eax ; xor ecx, ecx ; 1: cmp rcx, 8 ; jae 2f ; cmp rcx, rdx ; jae 2f ; add rax, rsi ; cmp rax, rdi ; ja 3f ; inc rcx ; jmp 1b ; 2: ret ; 3: mov rax, rcx ; ret)", false},
+    {"control_ud2_traps", "control", {0x0f, 0x0b, 0xc3}, false, false, nullptr, {}, R"(ud2 ; ret)", false},
+    {"control_int3_traps", "control", {0xcc, 0xc3}, false, false, nullptr, {}, R"(int3 ; ret)", false},
+    {"control_ud2_on_zero_rdi", "control", {0x48, 0x85, 0xff, 0x75, 0x02, 0x0f, 0x0b, 0x48, 0x89, 0xf0, 0xc3}, false, false, nullptr, {}, R"(test rdi, rdi ; jnz 1f ; ud2 ; 1: mov rax, rsi ; ret)", false},
+    {"shl16_cl_large", "shift", {0x89, 0xf8, 0x89, 0xf1, 0x66, 0xd3, 0xe0, 0x0f, 0xb7, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; mov ecx, esi ; shl ax, cl ; movzx eax, ax ; ret)", false},
+    {"shr16_cl_large", "shift", {0x89, 0xf8, 0x89, 0xf1, 0x66, 0xd3, 0xe8, 0x0f, 0xb7, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; mov ecx, esi ; shr ax, cl ; movzx eax, ax ; ret)", false},
+    {"sar16_cl_large", "shift", {0x89, 0xf8, 0x89, 0xf1, 0x66, 0xd3, 0xf8, 0x0f, 0xb7, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; mov ecx, esi ; sar ax, cl ; movzx eax, ax ; ret)", false},
+    {"shl8_cl_large", "shift", {0x89, 0xf8, 0x89, 0xf1, 0xd2, 0xe0, 0x0f, 0xb6, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; mov ecx, esi ; shl al, cl ; movzx eax, al ; ret)", false},
+    {"shr8_cl_large", "shift", {0x89, 0xf8, 0x89, 0xf1, 0xd2, 0xe8, 0x0f, 0xb6, 0xc0, 0xc3}, false, false, nullptr, {}, R"(mov eax, edi ; mov ecx, esi ; shr al, cl ; movzx eax, al ; ret)", false},
   };
   return kCases;
 }
@@ -248,79 +334,145 @@ std::vector<Input> make_inputs() {
   return out;
 }
 
+struct OracleVal {
+  bool trap = false;         // the oracle child died of SIGFPE, SIGILL or SIGTRAP
+  int trap_sig = 0;
+  uint64_t value = 0;        // rax
+  std::vector<uint8_t> mem;  // mem cases: the buffer after the call
+};
+
+// Compile modes. Row::modes is parallel to kModes.
+struct CompileMode {
+  const char* id;     // column name in reports and in the JSON dump
+  const char* flags;  // appended after -std=c11
+};
+const CompileMode kModes[] = {
+    {"O0", "-O0 -fwrapv"},
+    {"O2", "-O2"},
+    {"UBSAN", "-O1 -fsanitize=undefined -fno-sanitize-recover=all"},
+};
+constexpr size_t kNumModes = sizeof(kModes) / sizeof(kModes[0]);
+constexpr size_t kUbsanMode = 2;  // index of the UBSAN entry in kModes
+
+// Result of one compile mode for one case. tag is "-" (not reached), "SKIP", "PASS" or a failure tag.
+struct ModeVerdict {
+  bool ran = false;
+  bool failure = false;
+  std::string tag = "-";
+  std::string detail;
+};
+
 struct Row {
   const Case* c = nullptr;
-  std::string tag;          // PASS, MISMATCH, UNSUPPORTED, ...
+  std::string tag;  // PASS, UNSUPPORTED, ... ; for a mode failure, the first failing mode's tag
   std::string detail;
   bool failure = false;
   int width = 0;            // compare width in bits (0 if not compared)
   bool have_oracle = false;
-  std::vector<uint64_t> oracle;
+  std::vector<OracleVal> oracle;   // one per input
+  std::vector<ModeVerdict> modes;  // one per kModes entry
 };
 
 #if HEX_X86_ORACLE_NATIVE
 
 using OracleFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
 
-volatile sig_atomic_t g_fault_armed = 0;
-volatile sig_atomic_t g_fault_sig = 0;
-sigjmp_buf g_fault_jmp;
+constexpr size_t kMemSize = 256;
 
-void oracle_fault_handler(int sig) {
-  if (g_fault_armed != 0) {
-    g_fault_sig = sig;
-    siglongjmp(g_fault_jmp, 1);
+// Fixed starting contents of the buffer for mem cases. make_driver() emits the same formula in C.
+void fill_mem_pattern(uint8_t* buf) {
+  for (size_t j = 0; j < kMemSize; ++j) {
+    buf[j] = static_cast<uint8_t>(((j * 131u) + 17u) ^ (j >> 2));
   }
-  _exit(128 + sig);  // a fault outside the oracle is not recoverable
 }
 
-// Runs code once per input natively. Returns false and sets fault on a native fault.
-bool run_oracle(const std::vector<uint8_t>& code, const std::vector<Input>& inputs,
-                std::vector<uint64_t>& out, int& fault) {
+// Shared slot. The oracle child writes it, the parent reads it after waitpid().
+struct OracleSlot {
+  uint64_t rax;
+  uint8_t mem[kMemSize];
+};
+
+// Child side of one oracle run. Never returns.
+[[noreturn]] void oracle_child(OracleFn fn, const Input& in, bool mem, OracleSlot* slot) {
+  struct rlimit no_core = {0, 0};
+  setrlimit(RLIMIT_CORE, &no_core);
+  alarm(5);
+  if (mem) {
+    alignas(16) uint8_t buf[kMemSize];
+    fill_mem_pattern(buf);
+    slot->rax = fn(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf)), in.v[1], in.v[2], in.v[3]);
+    std::memcpy(slot->mem, buf, kMemSize);
+  } else {
+    slot->rax = fn(in.v[0], in.v[1], in.v[2], in.v[3]);
+  }
+  _exit(0);
+}
+
+// Runs the case once per input. Each run is a forked child, so an architectural trap (SIGFPE,
+// SIGILL, SIGTRAP) ends only that run and is recorded as a trap. Returns false when a run dies of
+// any other signal, or when fork fails. `fault` then holds the signal number or a negative code.
+bool run_oracle(const Case& c, const std::vector<Input>& inputs, std::vector<OracleVal>& out, int& fault) {
   out.clear();
   fault = 0;
   const size_t page = 4096;
-  void* mem = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (mem == MAP_FAILED) {
+  void* code_mem = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (code_mem == MAP_FAILED) {
     fault = -1;
     return false;
   }
-  std::memcpy(mem, code.data(), code.size());
-  if (mprotect(mem, page, PROT_READ | PROT_EXEC) != 0) {
-    munmap(mem, page);
+  std::memcpy(code_mem, c.code.data(), c.code.size());
+  if (mprotect(code_mem, page, PROT_READ | PROT_EXEC) != 0) {
+    munmap(code_mem, page);
     fault = -2;
     return false;
   }
-  const OracleFn fn = reinterpret_cast<OracleFn>(mem);
-
-  struct sigaction sa;
-  std::memset(&sa, 0, sizeof(sa));
-  sa.sa_handler = oracle_fault_handler;
-  sigemptyset(&sa.sa_mask);
-  struct sigaction old_ill, old_segv, old_bus, old_fpe;
-  sigaction(SIGILL, &sa, &old_ill);
-  sigaction(SIGSEGV, &sa, &old_segv);
-  sigaction(SIGBUS, &sa, &old_bus);
-  sigaction(SIGFPE, &sa, &old_fpe);
+  void* shared = mmap(nullptr, sizeof(OracleSlot), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (shared == MAP_FAILED) {
+    munmap(code_mem, page);
+    fault = -3;
+    return false;
+  }
+  auto* slot = static_cast<OracleSlot*>(shared);
+  const OracleFn fn = reinterpret_cast<OracleFn>(code_mem);
 
   bool ok = true;
-  g_fault_sig = 0;
-  if (sigsetjmp(g_fault_jmp, 1) == 0) {
-    g_fault_armed = 1;
-    for (const Input& in : inputs) {
-      out.push_back(fn(in.v[0], in.v[1], in.v[2], in.v[3]));
+  for (const Input& in : inputs) {
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid < 0) {
+      ok = false;
+      fault = -4;
+      break;
     }
-  } else {
-    ok = false;
-    fault = static_cast<int>(g_fault_sig);
+    if (pid == 0) oracle_child(fn, in, c.mem, slot);
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+      ok = false;
+      fault = -5;
+      break;
+    }
+    OracleVal v;
+    if (WIFSIGNALED(status)) {
+      const int sig = WTERMSIG(status);
+      if (sig != SIGFPE && sig != SIGILL && sig != SIGTRAP) {
+        ok = false;
+        fault = sig;
+        break;
+      }
+      v.trap = true;
+      v.trap_sig = sig;
+    } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+      v.value = slot->rax;
+      if (c.mem) v.mem.assign(slot->mem, slot->mem + kMemSize);
+    } else {
+      ok = false;
+      fault = -6;
+      break;
+    }
+    out.push_back(std::move(v));
   }
-  g_fault_armed = 0;
-
-  sigaction(SIGILL, &old_ill, nullptr);
-  sigaction(SIGSEGV, &old_segv, nullptr);
-  sigaction(SIGBUS, &old_bus, nullptr);
-  sigaction(SIGFPE, &old_fpe, nullptr);
-  munmap(mem, page);
+  munmap(shared, sizeof(OracleSlot));
+  munmap(code_mem, page);
   return ok;
 }
 
@@ -524,13 +676,19 @@ std::string hex64(uint64_t v) {
   return buf;
 }
 
-// Builds the C driver: emitted candidate text, then a main() that calls it with every input.
+// Builds the C driver: the emitted candidate text, then a main() that runs it once per input.
+// Every input runs in a forked child: the child calls the candidate and prints one line, the
+// parent prints a signal or exit line when the child did not finish normally.
 std::string make_driver(const std::string& text, const std::string& fname, const std::string& ret,
-                        int bits, const std::vector<Input>& inputs) {
+                        int bits, const std::vector<Input>& inputs, bool mem) {
   // Generic prelude. The emitter sometimes omits its typedef block; when it repeats these typedefs
-  // the identical redefinitions are legal C11.
+  // the identical redefinitions are legal C11. _POSIX_C_SOURCE is needed for fork() under -std=c11.
   std::string s =
+      "#define _POSIX_C_SOURCE 200809L\n"
       "#include <stdio.h>\n"
+      "#include <sys/types.h>\n"
+      "#include <sys/wait.h>\n"
+      "#include <unistd.h>\n"
       "typedef __UINT8_TYPE__ uint8;\n"
       "typedef __INT8_TYPE__ int8;\n"
       "typedef __UINT16_TYPE__ uint16;\n"
@@ -543,8 +701,9 @@ std::string make_driver(const std::string& text, const std::string& fname, const
       "typedef __UINTPTR_TYPE__ uintptr_t;\n";
   s += text;
   if (s.empty() || s.back() != '\n') s += '\n';
+  const std::string count = std::to_string(inputs.size());
   s += "\nint main(void)\n{\n";
-  s += "    static const unsigned long long hex_inputs[" + std::to_string(inputs.size()) + "][4] = {\n";
+  s += "    static const unsigned long long hex_inputs[" + count + "][4] = {\n";
   for (const Input& in : inputs) {
     s += "        {";
     for (int a = 0; a < 4; ++a) {
@@ -557,19 +716,260 @@ std::string make_driver(const std::string& text, const std::string& fname, const
   s += "    };\n";
   s += "    " + ret + " (*hex_fn)() = (" + ret + " (*)())" + fname + ";\n";
   s += "    unsigned long long hex_i;\n";
-  s += "    for (hex_i = 0; hex_i < " + std::to_string(inputs.size()) + "ULL; ++hex_i) {\n";
-  s += "        " + ret + " hex_r = hex_fn(hex_inputs[hex_i][0], hex_inputs[hex_i][1], "
-       "hex_inputs[hex_i][2], hex_inputs[hex_i][3]);\n";
-  s += "        printf(\"%llu %016llx\\n\", hex_i, (unsigned long long)hex_r & " +
+  s += "    for (hex_i = 0; hex_i < " + count + "ULL; ++hex_i) {\n";
+  s += "        int hex_st = 0;\n";
+  s += "        pid_t hex_pid;\n";
+  s += "        fflush(stdout);\n";
+  s += "        hex_pid = fork();\n";
+  s += "        if (hex_pid == 0) {\n";
+  if (mem) {
+    s += "            unsigned char hex_buf[256] __attribute__((aligned(16)));\n";
+    s += "            unsigned int hex_j;\n";
+  }
+  s += "            " + ret + " hex_r;\n";
+  if (mem) {
+    s += "            for (hex_j = 0; hex_j < 256u; ++hex_j) "
+         "hex_buf[hex_j] = (unsigned char)(((hex_j * 131u) + 17u) ^ (hex_j >> 2));\n";
+  }
+  s += "            alarm(2);\n";
+  const std::string arg0 = mem ? "(unsigned long long)(uintptr_t)hex_buf" : "hex_inputs[hex_i][0]";
+  s += "            hex_r = hex_fn(" + arg0 + ", hex_inputs[hex_i][1], hex_inputs[hex_i][2], hex_inputs[hex_i][3]);\n";
+  s += "            printf(\"%llu ok %016llx\", hex_i, (unsigned long long)hex_r & " +
        hex64(mask_for_bits(bits)) + ");\n";
+  if (mem) {
+    s += "            printf(\" \");\n";
+    s += "            for (hex_j = 0; hex_j < 256u; ++hex_j) printf(\"%02x\", (unsigned int)hex_buf[hex_j]);\n";
+  }
+  s += "            printf(\"\\n\");\n";
+  s += "            fflush(stdout);\n";
+  s += "            _exit(0);\n";
+  s += "        }\n";
+  s += "        if (hex_pid < 0) {\n";
+  s += "            printf(\"%llu fork\\n\", hex_i);\n";
+  s += "            continue;\n";
+  s += "        }\n";
+  s += "        waitpid(hex_pid, &hex_st, 0);\n";
+  s += "        if (WIFSIGNALED(hex_st)) {\n";
+  s += "            printf(\"%llu signal %d\\n\", hex_i, WTERMSIG(hex_st));\n";
+  s += "        } else if (!WIFEXITED(hex_st) || WEXITSTATUS(hex_st) != 0) {\n";
+  s += "            printf(\"%llu exit %d\\n\", hex_i, WIFEXITED(hex_st) ? WEXITSTATUS(hex_st) : -1);\n";
+  s += "        }\n";
+  s += "        fflush(stdout);\n";
   s += "    }\n    return 0;\n}\n";
   return s;
 }
 
-Row evaluate(const Case& c, const std::vector<Input>& inputs, const std::string& tmp) {
+// One line of driver output, parsed. kind is kNone when the input printed nothing usable.
+struct DriverLine {
+  enum Kind { kNone, kValue, kSignal, kExit };
+  Kind kind = kNone;
+  uint64_t value = 0;
+  int num = 0;               // signal number or exit status
+  std::vector<uint8_t> mem;  // mem cases: the buffer after the call
+};
+
+bool hex_to_bytes(const std::string& hex, std::vector<uint8_t>& out) {
+  out.clear();
+  if (hex.size() % 2 != 0) return false;
+  for (size_t i = 0; i < hex.size(); i += 2) {
+    if (!std::isxdigit(static_cast<unsigned char>(hex[i])) || !std::isxdigit(static_cast<unsigned char>(hex[i + 1]))) {
+      return false;
+    }
+    out.push_back(static_cast<uint8_t>(std::stoul(hex.substr(i, 2), nullptr, 16)));
+  }
+  return true;
+}
+
+std::vector<DriverLine> parse_driver_output(const std::string& text, size_t n) {
+  std::vector<DriverLine> out(n);
+  std::istringstream lines(text);
+  std::string line;
+  while (std::getline(lines, line)) {
+    std::istringstream ls(line);
+    unsigned long long k = 0;
+    std::string word;
+    if (!(ls >> k >> word) || k >= n) continue;
+    DriverLine& d = out[static_cast<size_t>(k)];
+    if (word == "ok") {
+      std::string hex_value;
+      std::string hex_mem;
+      if (!(ls >> hex_value)) continue;
+      d.kind = DriverLine::kValue;
+      d.value = std::strtoull(hex_value.c_str(), nullptr, 16);
+      if (ls >> hex_mem) hex_to_bytes(hex_mem, d.mem);
+    } else if (word == "signal") {
+      if (ls >> d.num) d.kind = DriverLine::kSignal;
+    } else if (word == "exit") {
+      if (ls >> d.num) d.kind = DriverLine::kExit;
+    }
+  }
+  return out;
+}
+
+bool write_text(const std::string& path, const std::string& text) {
+  std::FILE* fp = std::fopen(path.c_str(), "wb");
+  if (fp == nullptr) return false;
+  const bool ok = std::fwrite(text.data(), 1, text.size(), fp) == text.size();
+  return std::fclose(fp) == 0 && ok;
+}
+
+std::string compiler_name() {
+  const char* cc_env = std::getenv("CC");
+  return (cc_env != nullptr && *cc_env != '\0') ? cc_env : "cc";
+}
+
+// The first UBSan runtime error line in the text, or "".
+std::string first_ubsan_line(const std::string& text) {
+  size_t pos = 0;
+  while (pos < text.size()) {
+    size_t eol = text.find('\n', pos);
+    if (eol == std::string::npos) eol = text.size();
+    const std::string line = text.substr(pos, eol - pos);
+    if (line.find("runtime error:") != std::string::npos) return line;
+    pos = eol + 1;
+  }
+  return "";
+}
+
+// True when this compiler can build and run a program with the UBSAN mode flags.
+bool ubsan_usable(const std::string& tmp, std::string& why) {
+  const std::string src = tmp + "/ubsan_probe.c";
+  const std::string bin = tmp + "/ubsan_probe.bin";
+  const std::string log = tmp + "/ubsan_probe.log";
+  if (!write_text(src, "int main(void) { volatile int x = 1; return x - 1; }\n")) {
+    why = "cannot write the probe source";
+    return false;
+  }
+  const std::string build = compiler_name() + " -std=c11 " + kModes[kUbsanMode].flags + " -o '" + bin +
+                            "' '" + src + "' 2> '" + log + "'";
+  if (std::system(build.c_str()) != 0) {
+    why = "cannot build with UBSan: " + first_error_line(read_file(log));
+    return false;
+  }
+  const std::string run = "'" + bin + "' > /dev/null 2>&1";
+  if (std::system(run.c_str()) != 0) {
+    why = "the UBSan probe program failed to run";
+    return false;
+  }
+  return true;
+}
+
+std::string sig_name(int sig) {
+  switch (sig) {
+    case SIGFPE: return "SIGFPE";
+    case SIGILL: return "SIGILL";
+    case SIGTRAP: return "SIGTRAP";
+    case SIGSEGV: return "SIGSEGV";
+    case SIGBUS: return "SIGBUS";
+    case SIGABRT: return "SIGABRT";
+    case SIGALRM: return "SIGALRM";
+    default: return "signal " + std::to_string(sig);
+  }
+}
+
+std::string describe_input(const Input& in, bool mem) {
+  std::string s = mem ? std::string("buf") : "rdi=" + hex64(in.v[0]);
+  return s + " rsi=" + hex64(in.v[1]) + " rdx=" + hex64(in.v[2]) + " rcx=" + hex64(in.v[3]);
+}
+
+// Compiles the candidate in one mode, runs every input and compares with the oracle values.
+ModeVerdict run_mode(size_t mode_index, const Case& c, const std::string& text, const std::string& ret, int width,
+                     const std::vector<Input>& inputs, const std::vector<OracleVal>& oracle, const std::string& tmp) {
+  const CompileMode& mode = kModes[mode_index];
+  ModeVerdict mv;
+  mv.ran = true;
+  mv.tag = "PASS";
+  const auto mode_fail = [&mv](const char* tag, const std::string& detail) {
+    mv.failure = true;
+    mv.tag = tag;
+    mv.detail = detail;
+    return mv;
+  };
+
+  const std::string base = tmp + "/" + c.name + "." + mode.id;
+  const std::string src_path = base + ".c";
+  const std::string bin_path = base + ".bin";
+  const std::string cc_log = base + ".cc.log";
+  const std::string out_path = base + ".out";
+  if (!write_text(src_path, make_driver(text, c.name, ret, width, inputs, c.mem))) {
+    return mode_fail("RUN_FAIL", "cannot write driver source");
+  }
+  const std::string compile = compiler_name() + " -std=c11 " + mode.flags + " -o '" + bin_path + "' '" +
+                              src_path + "' 2> '" + cc_log + "'";
+  if (std::system(compile.c_str()) != 0) {
+    return mode_fail("COMPILE_FAIL", first_error_line(read_file(cc_log)));
+  }
+
+  const std::string run = "'" + bin_path + "' > '" + out_path + "' 2>&1";
+  const int rc = std::system(run.c_str());
+  const std::string output = read_file(out_path);
+  const std::string ub = first_ubsan_line(output);
+  if (!ub.empty()) return mode_fail("UBSAN", ub);
+  if (rc == -1 || !WIFEXITED(rc) || WEXITSTATUS(rc) != 0) {
+    std::string detail;
+    if (rc != -1 && WIFSIGNALED(rc)) {
+      detail = "driver killed by signal " + std::to_string(WTERMSIG(rc));
+    } else if (rc != -1 && WEXITSTATUS(rc) > 128) {
+      // The shell reports a child killed by signal N as 128 + N.
+      detail = "driver killed by signal " + std::to_string(WEXITSTATUS(rc) - 128);
+    } else {
+      detail = "driver exit status " + std::to_string(rc == -1 ? -1 : WEXITSTATUS(rc));
+    }
+    return mode_fail("RUN_FAIL", detail);
+  }
+
+  const std::vector<DriverLine> got = parse_driver_output(output, inputs.size());
+  const uint64_t mask = mask_for_bits(width);
+  for (size_t k = 0; k < inputs.size(); ++k) {
+    const DriverLine& d = got[k];
+    const Input& in = inputs[k];
+    const OracleVal& o = oracle[k];
+    const std::string where = "input#" + std::to_string(k) + " " + describe_input(in, c.mem);
+    const std::string oracle_text = o.trap ? "trap(" + sig_name(o.trap_sig) + ")" : hex64(o.value & mask);
+    const std::string tail = " oracle=" + oracle_text + " (ret " + ret + ")";
+
+    if (d.kind == DriverLine::kNone) return mode_fail("RUN_FAIL", "no output for input #" + std::to_string(k));
+    if (d.kind == DriverLine::kExit) {
+      return mode_fail("RUN_FAIL", "input #" + std::to_string(k) + " child exit status " + std::to_string(d.num));
+    }
+    if (d.kind == DriverLine::kSignal) {
+      if (d.num == SIGSEGV) return mode_fail("SEGV", where + " candidate died of SIGSEGV" + tail);
+      const bool architectural = d.num == SIGFPE || d.num == SIGILL || d.num == SIGTRAP;
+      if (!architectural) return mode_fail("RUN_FAIL", "input #" + std::to_string(k) + " candidate killed by " + sig_name(d.num));
+      if (o.trap) continue;
+      return mode_fail("MISMATCH", where + " candidate=trap(" + sig_name(d.num) + ")" + tail);
+    }
+
+    // The candidate returned a value.
+    const std::string cand_text = hex64(d.value & mask);
+    if (o.trap) return mode_fail("MISMATCH", where + " candidate=" + cand_text + tail);
+    if ((d.value & mask) != (o.value & mask)) {
+      return mode_fail("MISMATCH", where + " candidate=" + cand_text + tail);
+    }
+    if (c.mem) {
+      if (d.mem.size() != kMemSize || o.mem.size() != kMemSize) {
+        return mode_fail("RUN_FAIL", "input #" + std::to_string(k) + " malformed buffer output");
+      }
+      for (size_t b = 0; b < kMemSize; ++b) {
+        if (d.mem[b] != o.mem[b]) {
+          char buf[200];
+          std::snprintf(buf, sizeof buf, "%s buf[%zu] oracle=0x%02x candidate=0x%02x (ret %s)",
+                        where.c_str(), b, static_cast<unsigned>(o.mem[b]), static_cast<unsigned>(d.mem[b]),
+                        ret.c_str());
+          return mode_fail("MISMATCH", buf);
+        }
+      }
+    }
+  }
+  return mv;
+}
+
+Row evaluate(const Case& c, const std::vector<Input>& inputs, const std::string& tmp,
+             const std::vector<bool>& mode_enabled) {
   Row row;
   row.c = &c;
   row.tag = "PASS";
+  row.modes.assign(kNumModes, ModeVerdict{});
 
   if (!has_feature(c.cpu_feature)) {
     row.tag = "SKIP_CPU";
@@ -578,7 +978,7 @@ Row evaluate(const Case& c, const std::vector<Input>& inputs, const std::string&
   }
 
   int fault = 0;
-  row.have_oracle = run_oracle(c.code, inputs, row.oracle, fault);
+  row.have_oracle = run_oracle(c, inputs, row.oracle, fault);
   if (!row.have_oracle) {
     row.tag = "ORACLE_FAULT";
     row.detail = "native signal/fault " + std::to_string(fault);
@@ -639,102 +1039,43 @@ Row evaluate(const Case& c, const std::vector<Input>& inputs, const std::string&
     return row;
   }
 
-  const std::string src_path = tmp + "/" + c.name + ".c";
-  const std::string bin_path = tmp + "/" + c.name + ".bin";
-  const std::string cc_log = tmp + "/" + c.name + ".cc.log";
-  const std::string out_path = tmp + "/" + c.name + ".out";
-  {
-    const std::string driver = make_driver(text, c.name, ret, row.width, inputs);
-    std::FILE* fp = std::fopen(src_path.c_str(), "wb");
-    if (fp == nullptr || std::fwrite(driver.data(), 1, driver.size(), fp) != driver.size()) {
-      if (fp != nullptr) std::fclose(fp);
-      row.tag = "RUN_FAIL";
-      row.detail = "cannot write driver source";
-      row.failure = true;
-      return row;
+  for (size_t mi = 0; mi < kNumModes; ++mi) {
+    if (!mode_enabled[mi]) {
+      row.modes[mi].tag = "SKIP";
+      continue;
     }
-    std::fclose(fp);
-  }
-
-  const char* cc_env = std::getenv("CC");
-  const std::string cc = (cc_env != nullptr && *cc_env != '\0') ? cc_env : "cc";
-  const std::string compile = cc + " -std=c11 -O0 -fwrapv -o '" + bin_path + "' '" + src_path +
-                              "' 2> '" + cc_log + "'";
-  if (std::system(compile.c_str()) != 0) {
-    row.tag = "COMPILE_FAIL";
-    row.detail = first_error_line(read_file(cc_log));
-    row.failure = true;
-    return row;
-  }
-
-  const std::string run = "'" + bin_path + "' > '" + out_path + "' 2>&1";
-  const int rc = std::system(run.c_str());
-  if (rc == -1 || !WIFEXITED(rc) || WEXITSTATUS(rc) != 0) {
-    row.tag = "RUN_FAIL";
-    if (rc != -1 && WIFSIGNALED(rc)) {
-      row.detail = "driver killed by signal " + std::to_string(WTERMSIG(rc));
-    } else if (rc != -1 && WEXITSTATUS(rc) > 128) {
-      // The shell reports a child killed by signal N as 128 + N.
-      row.detail = "driver killed by signal " + std::to_string(WEXITSTATUS(rc) - 128);
-    } else {
-      row.detail = "driver exit status " + std::to_string(rc == -1 ? -1 : WEXITSTATUS(rc));
-    }
-    row.failure = true;
-    return row;
-  }
-
-  // Parse "index hexvalue" lines.
-  std::vector<uint64_t> got(inputs.size(), 0);
-  std::vector<bool> seen(inputs.size(), false);
-  {
-    const std::string text_out = read_file(out_path);
-    size_t pos = 0;
-    while (pos < text_out.size()) {
-      size_t eol = text_out.find('\n', pos);
-      if (eol == std::string::npos) eol = text_out.size();
-      unsigned long long k = 0;
-      unsigned long long v = 0;
-      if (std::sscanf(text_out.substr(pos, eol - pos).c_str(), "%llu %llx", &k, &v) == 2 &&
-          k < inputs.size()) {
-        got[static_cast<size_t>(k)] = static_cast<uint64_t>(v);
-        seen[static_cast<size_t>(k)] = true;
+    row.modes[mi] = run_mode(mi, c, text, ret, row.width, inputs, row.oracle, tmp);
+    if (row.modes[mi].failure) {
+      if (!row.failure) {
+        row.failure = true;
+        row.tag = row.modes[mi].tag;
       }
-      pos = eol + 1;
+      if (!row.detail.empty()) row.detail += " | ";
+      row.detail += std::string(kModes[mi].id) + " " + row.modes[mi].tag + " " + row.modes[mi].detail;
     }
   }
-  for (size_t k = 0; k < inputs.size(); ++k) {
-    if (!seen[k]) {
-      row.tag = "RUN_FAIL";
-      row.detail = "no output for input #" + std::to_string(k);
-      row.failure = true;
-      return row;
-    }
-  }
-
-  const uint64_t mask = mask_for_bits(row.width);
-  for (size_t k = 0; k < inputs.size(); ++k) {
-    const uint64_t expect = row.oracle[k] & mask;
-    if (got[k] != expect) {
-      const Input& in = inputs[k];
-      row.tag = "MISMATCH";
-      row.detail = "input#" + std::to_string(k) + " rdi=" + hex64(in.v[0]) + " rsi=" + hex64(in.v[1]) +
-                   " rdx=" + hex64(in.v[2]) + " rcx=" + hex64(in.v[3]) + " oracle=" + hex64(expect) +
-                   " candidate=" + hex64(got[k]) + " (ret " + ret + ")";
-      row.failure = true;
-      return row;
-    }
-  }
-
   return row;
 }
 
+// JSON dump for the WASM product test. Schema 2. "expected" holds one entry per input: "0x<hex64>"
+// or "trap". Mem cases also carry "expected_mem_delta": per input, the list of [offset, value]
+// pairs where the final buffer differs from the fixed pattern, or null for a trap.
 bool write_dump(const std::string& path, const std::vector<Input>& inputs, const std::vector<Row>& rows) {
   std::FILE* fp = std::fopen(path.c_str(), "wb");
   if (fp == nullptr) return false;
+  uint8_t pattern[kMemSize];
+  fill_mem_pattern(pattern);
+
   std::string s;
-  s += "{\n  \"schema\": 1,\n";
+  s += "{\n  \"schema\": 2,\n";
   s += "  \"generator\": \"cpp/tests/test_x86_64_isa_exec_oracle_native.cpp\",\n";
   s += "  \"abi\": \"sysv\",\n  \"emit_flags\": 0,\n";
+  s += "  \"compile_modes\": [";
+  for (size_t mi = 0; mi < kNumModes; ++mi) {
+    if (mi != 0) s += ", ";
+    s += "\"" + std::string(kModes[mi].id) + "\"";
+  }
+  s += "],\n";
   s += "  \"base_addr\": \"" + hex64(kBaseAddr) + "\",\n";
   s += "  \"inputs\": [\n";
   for (size_t k = 0; k < inputs.size(); ++k) {
@@ -751,6 +1092,7 @@ bool write_dump(const std::string& path, const std::vector<Input>& inputs, const
     s += "    {\"name\": \"" + std::string(r.c->name) + "\", ";
     s += "\"group\": \"" + std::string(r.c->group) + "\", ";
     s += "\"may_be_unsupported\": " + std::string(r.c->may_be_unsupported ? "true" : "false") + ", ";
+    s += "\"mem\": " + std::string(r.c->mem ? "true" : "false") + ", ";
     s += "\"bytes\": \"";
     for (size_t b = 0; b < r.c->code.size(); ++b) {
       char buf[4];
@@ -766,9 +1108,32 @@ bool write_dump(const std::string& path, const std::vector<Input>& inputs, const
     s += "], \"asm\": \"" + std::string(r.c->asm_text) + "\", \"expected\": [";
     for (size_t k = 0; k < r.oracle.size(); ++k) {
       if (k != 0) s += ", ";
-      s += "\"" + hex64(r.oracle[k]) + "\"";
+      s += r.oracle[k].trap ? std::string("\"trap\"") : "\"" + hex64(r.oracle[k].value) + "\"";
     }
-    s += "]}";
+    s += "]";
+    if (r.c->mem) {
+      s += ", \"expected_mem_delta\": [";
+      for (size_t k = 0; k < r.oracle.size(); ++k) {
+        if (k != 0) s += ", ";
+        const OracleVal& o = r.oracle[k];
+        if (o.trap || o.mem.size() != kMemSize) {
+          s += "null";
+          continue;
+        }
+        s += "[";
+        bool first_delta = true;
+        for (size_t b = 0; b < kMemSize; ++b) {
+          if (o.mem[b] == pattern[b]) continue;
+          char buf[32];
+          std::snprintf(buf, sizeof buf, "%s[%zu, %u]", first_delta ? "" : ", ", b, static_cast<unsigned>(o.mem[b]));
+          s += buf;
+          first_delta = false;
+        }
+        s += "]";
+      }
+      s += "]";
+    }
+    s += "}";
   }
   s += "\n  ]\n}\n";
   const bool ok = std::fwrite(s.data(), 1, s.size(), fp) == s.size();
@@ -792,29 +1157,45 @@ int main() {
     return 1;
   }
 
+  std::vector<bool> mode_enabled(kNumModes, true);
+  std::string ubsan_why;
+  if (!ubsan_usable(tmp, ubsan_why)) {
+    mode_enabled[kUbsanMode] = false;
+    std::printf("[x86_64_isa] note: UBSAN mode skipped: %s\n", ubsan_why.c_str());
+  }
+
   std::vector<Row> rows;
-  for (const Case& c : cases()) rows.push_back(evaluate(c, inputs, tmp));
+  for (const Case& c : cases()) rows.push_back(evaluate(c, inputs, tmp, mode_enabled));
   std::filesystem::remove_all(tmp);
 
   size_t failures = 0;
   size_t passed = 0;
   size_t skipped = 0;
   size_t unsupported_ok = 0;
+  std::vector<size_t> mode_failures(kNumModes, 0);
   for (const Row& r : rows) {
     if (r.failure) ++failures;
     else if (r.tag == "PASS") ++passed;
     else if (r.tag == "SKIP_CPU") ++skipped;
     else if (r.tag == "UNSUPPORTED") ++unsupported_ok;
+    for (size_t mi = 0; mi < kNumModes; ++mi) {
+      if (r.modes[mi].failure) ++mode_failures[mi];
+    }
   }
 
   if (report) {
-    std::printf("%-44s %-8s %-13s %-5s %s\n", "case", "group", "result", "width", "detail");
+    std::printf("%-44s %-8s %-13s %-5s %-36s %s\n", "case", "group", "result", "width", "modes", "detail");
     for (const Row& r : rows) {
       char width[8];
       if (r.width > 0) std::snprintf(width, sizeof width, "%d", r.width);
       else std::snprintf(width, sizeof width, "-");
-      std::printf("%-44s %-8s %-13s %-5s %s\n", r.c->name, r.c->group,
-                  r.tag.c_str(), width, r.detail.c_str());
+      std::string modes;
+      for (size_t mi = 0; mi < kNumModes; ++mi) {
+        if (mi != 0) modes += ' ';
+        modes += std::string(kModes[mi].id) + "=" + r.modes[mi].tag;
+      }
+      std::printf("%-44s %-8s %-13s %-5s %-36s %s\n", r.c->name, r.c->group, r.tag.c_str(), width,
+                  modes.c_str(), r.detail.c_str());
     }
   } else if (failures > 0) {
     std::printf("[x86_64_isa] FAIL: %zu of %zu cases failed (HEX_X86_ORACLE_REPORT=1 prints the full table)\n",
@@ -825,6 +1206,26 @@ int main() {
   } else {
     std::printf("[x86_64_isa] PASS: %zu cases match the native oracle, %zu unsupported (accepted), %zu skipped (cpu)\n",
                 passed, unsupported_ok, skipped);
+  }
+
+  // Failing cases per compile mode, then the failing cases that never reached a compile.
+  std::printf("[x86_64_isa] failing by compile mode:\n");
+  for (size_t mi = 0; mi < kNumModes; ++mi) {
+    std::string names;
+    for (const Row& r : rows) {
+      if (!r.modes[mi].failure) continue;
+      if (!names.empty()) names += ", ";
+      names += std::string(r.c->name) + " (" + r.modes[mi].tag + ")";
+    }
+    std::printf("  %s (%s): %zu%s%s%s\n", kModes[mi].id, kModes[mi].flags, mode_failures[mi],
+                mode_enabled[mi] ? "" : " (not run: UBSan unavailable)", names.empty() ? "" : ": ",
+                names.c_str());
+  }
+  std::printf("[x86_64_isa] failing before compile (UNSUPPORTED, ORACLE_FAULT, HYGIENE, ...):\n");
+  for (const Row& r : rows) {
+    bool in_mode = false;
+    for (size_t mi = 0; mi < kNumModes; ++mi) in_mode = in_mode || r.modes[mi].failure;
+    if (r.failure && !in_mode) std::printf("  %s (%s)\n", r.c->name, r.tag.c_str());
   }
 
   if (dump_path != nullptr && *dump_path != '\0') {
