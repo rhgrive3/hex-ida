@@ -9,7 +9,7 @@ function fail(code){throw new TypeError(code);}
 function checkedRange(limit,offset,size,code){if(!Number.isSafeInteger(offset)||!Number.isSafeInteger(size)||offset<0||size<0||offset>limit||size>limit-offset)fail(code);}
 function claimMemberSignature(seen,name,descriptor,code){let descriptors=seen.get(name);if(!descriptors){descriptors=new Set();seen.set(name,descriptors);}if(descriptors.has(descriptor))fail(code);descriptors.add(descriptor);}
 const JVM_CLASS_VERSIONS = new Map([
-  [45, { vmSpecEdition: 'java-se-1', maxMinor: 65535 }],
+  [45, { vmSpecEdition: 'java-se-1', maxMinor: 3 }],
   [46, { vmSpecEdition: 'java-se-2', maxMinor: 0 }],
   [47, { vmSpecEdition: 'java-se-3', maxMinor: 0 }],
   [48, { vmSpecEdition: 'java-se-4', maxMinor: 0 }],
@@ -20,12 +20,12 @@ const JVM_CLASS_VERSIONS = new Map([
   [53, { vmSpecEdition: 'java-se-9', maxMinor: 0 }],
   [54, { vmSpecEdition: 'java-se-10', maxMinor: 0 }],
   [55, { vmSpecEdition: 'java-se-11', maxMinor: 0 }],
-  [56, { vmSpecEdition: 'java-se-12', maxMinor: 0, allowPreview: true }],
-  [57, { vmSpecEdition: 'java-se-13', maxMinor: 0, allowPreview: true }],
-  [58, { vmSpecEdition: 'java-se-14', maxMinor: 0, allowPreview: true }],
-  [59, { vmSpecEdition: 'java-se-15', maxMinor: 0, allowPreview: true }],
-  [60, { vmSpecEdition: 'java-se-16', maxMinor: 0, allowPreview: true }],
-  [61, { vmSpecEdition: 'java-se-17', maxMinor: 0, allowPreview: true }],
+  [56, { vmSpecEdition: 'java-se-12', maxMinor: 0 }],
+  [57, { vmSpecEdition: 'java-se-13', maxMinor: 0 }],
+  [58, { vmSpecEdition: 'java-se-14', maxMinor: 0 }],
+  [59, { vmSpecEdition: 'java-se-15', maxMinor: 0 }],
+  [60, { vmSpecEdition: 'java-se-16', maxMinor: 0 }],
+  [61, { vmSpecEdition: 'java-se-17', maxMinor: 0 }],
 ]);
 const CP_TAG_MIN_MAJOR = new Map([[15,51],[16,51],[17,55],[18,51],[19,53],[20,53]]);
 const CONSTANT_VALUE_TAGS = Object.freeze({
@@ -39,7 +39,7 @@ const CONSTANT_VALUE_TAGS = Object.freeze({
   D: Object.freeze([6]),
   'Ljava/lang/String;': Object.freeze([8]),
 });
-function classVersionInfo(major,minor){const version=JVM_CLASS_VERSIONS.get(major);if(!version||!Number.isInteger(minor)||minor<0)return null;if(minor<=version.maxMinor)return version;if(version.allowPreview&&minor===65535)return version;return null;}
+function classVersionInfo(major,minor){const version=JVM_CLASS_VERSIONS.get(major);if(!version||!Number.isInteger(minor)||minor<0)return null;if(minor<=version.maxMinor)return version;return null;}
 const MACHO_FAT_CPU_TYPES=new Set([6,7,10,11,12,14,15,18,0x01000007,0x0100000c,0x0200000c,0x01000012]);
 function toUint8Array(bytes){if(bytes instanceof Uint8Array)return bytes;if(ArrayBuffer.isView(bytes))return new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength);if(bytes instanceof ArrayBuffer)return new Uint8Array(bytes);return new Uint8Array(bytes);}
 function isMachoFatHeader(u8){if(u8.length<28)return false;const v=new DataView(u8.buffer,u8.byteOffset,u8.byteLength);const nfat=v.getUint32(4,false);if(nfat<1||nfat>64)return false;const headerEnd=8+nfat*20;if(headerEnd>u8.length)return false;for(let i=0;i<nfat;i++){const off=8+i*20,cputype=v.getUint32(off,false),sliceOff=v.getUint32(off+8,false),sliceSize=v.getUint32(off+12,false),align=v.getUint32(off+16,false);if(!MACHO_FAT_CPU_TYPES.has(cputype))return false;if(align>30||sliceOff<headerEnd||sliceSize===0||sliceOff>u8.length||sliceSize>u8.length-sliceOff)return false;}return true;}
@@ -128,7 +128,6 @@ export function parseJvm(bytes,options={}){
     const nameAndType=parseNameAndTypeDescriptor(entry.nameAndTypeIndex,method?'method':'field','jvm-invalid-cp-memberref-name-and-type-index');
     const name=requireMemberName(nameAndType.nameIndex,'jvm-invalid-cp-memberref-name',{method});
     if(entry.tag===10&&name==='<clinit>')fail('jvm-invalid-cp-memberref-name');
-    if(entry.tag===11&&(name==='<init>'||name==='<clinit>'))fail('jvm-invalid-cp-memberref-name');
     // JVMS §4.4.2: a CONSTANT_Methodref_info named <init> must have a
     // return-void descriptor; OpenJDK rejects violators with
     // ClassFormatError even when the reference is never resolved (#7405).
@@ -145,7 +144,7 @@ export function parseJvm(bytes,options={}){
     case 18:{const nat=parseNameAndTypeDescriptor(entry.nameAndTypeIndex,'method','jvm-invalid-cp-dynamic-name-and-type-index');const name=requireMemberName(nat.nameIndex,'jvm-invalid-cp-dynamic-name',{method:true});if(name==='<init>'||name==='<clinit>')fail('jvm-invalid-cp-dynamic-name');break;}
     case 19:{const modName=requireUtf8(entry.nameIndex,'jvm-invalid-cp-module-name-index');if(modName.length===0)fail('jvm-invalid-cp-module-name');for(let m=0;m<modName.length;m++){const c=modName.charCodeAt(m);if(c<=0x1f||c===0x3a||c===0x40)fail('jvm-invalid-cp-module-name');if(c===0x5c){if(m+1>=modName.length)fail('jvm-invalid-cp-module-name');const n=modName.charCodeAt(++m);if(n!==0x5c&&n!==0x3a&&n!==0x40)fail('jvm-invalid-cp-module-name');}}break;}
     case 20:{const pkgName=requireUtf8(entry.nameIndex,'jvm-invalid-cp-package-name-index');if(!isValidBinaryName(pkgName))fail('jvm-invalid-cp-package-name');break;}
-  }}for(let i=1;i<constantPool.length;i++){const entry=constantPool[i];if(!entry||entry.tag!==12)continue;const isField=!fieldDescriptorMemo.get(entry.descriptorIndex)?.error;if(isField){const name=requireMemberName(entry.nameIndex,'jvm-invalid-cp-nameandtype-name',{method:false});if(name==='<init>'||name==='<clinit>')fail('jvm-invalid-cp-nameandtype-name');}else{const name=requireMemberName(entry.nameIndex,'jvm-invalid-cp-nameandtype-name',{method:true});if(name==='<clinit>')fail('jvm-invalid-cp-nameandtype-name');}}}
+  }}for(let i=1;i<constantPool.length;i++){const entry=constantPool[i];if(!entry||entry.tag!==12)continue;const isField=!fieldDescriptorMemo.get(entry.descriptorIndex)?.error;if(isField){const name=requireMemberName(entry.nameIndex,'jvm-invalid-cp-nameandtype-name',{method:false});if(name==='<init>'||name==='<clinit>')fail('jvm-invalid-cp-nameandtype-name');}else{requireMemberName(entry.nameIndex,'jvm-invalid-cp-nameandtype-name',{method:true});}}}
   function validateModuleConstants(accessFlags){if((accessFlags&0x8000)!==0)return;for(const entry of constantPool){if(entry&&(entry.tag===19||entry.tag===20))fail('jvm-invalid-cp-module-context');}}
   function validateBootstrapMethodReferences(bootstrapMethodsCount){for(const entry of constantPool){if(entry&&(entry.tag===17||entry.tag===18)&&(bootstrapMethodsCount===null||entry.bootstrapMethodAttrIndex>=bootstrapMethodsCount))fail('jvm-invalid-cp-bootstrap-method-index');}}
   validateConstantPool();

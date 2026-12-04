@@ -545,7 +545,7 @@ export function liftDexMethod(methodIdx, dexImage, options = {}) {
           consumedValues.push({ bits: 32, constant: lit8 });
           locationWrites.push({ kind: 'register', index: vAA, bits: 32 });
           producedValues.push({ bits: 32 });
-          if ((opcode === 0xdb || opcode === 0xdc) && lit8 === 0) {
+          if (opcode === 0xdb || opcode === 0xdc) {
             possibleExceptions.push({ kind: 'integer-divide-by-zero', condition: 'rhs==0' });
           }
         }

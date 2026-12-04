@@ -790,7 +790,7 @@ function normalizeFunctionsToIntervals(functions) {
         const list = functions.functionList(null, DEFAULT_MAX_FUNCTIONS);
         if (Array.isArray(list)) ingestList(list);
       } catch {
-        return out;
+        return [];
       }
     }
   }
@@ -1359,7 +1359,7 @@ function createLazyTier1CardBuilder(isUnified, ownerMediumNamingCache, fnToFolde
 /**
  * Build per-function evidence cards and human-readable semantic names.
  *
- * @param {object} [opts]
+ * @param {any} [opts]
  * @returns {{
  *   byFunction: Map<bigint, {
  *     addr: bigint,
@@ -2163,7 +2163,7 @@ export function buildSemanticNames(opts = {}) {
           const list = o.functions.functionList(null, maxFunctions);
           if (Array.isArray(list)) scoreFnList(list);
         } catch {
-          return scores;
+          return { byFunction, stats: { totalScored: byFunction.size } };
         }
       }
     }

@@ -205,7 +205,6 @@ function liftCilMethodWithManagedFamily(bodyIndex, cilImage, options, methodAuth
           : liftedBundle.callEffects;
         liftedBundle = {
           ...liftedBundle,
-          bytecodeOffset: globalUnsupportedOffset,
           metadata: { ...liftedBundle.metadata, ...prefixMetadata },
           origin: createOriginSet({ operationIds: [operationId], byteRanges: mergedRanges }),
           memoryEffects,

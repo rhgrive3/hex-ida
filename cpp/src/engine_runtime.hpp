@@ -22,7 +22,7 @@ extern "C" {
 static const uint32_t HEX_ENGINE_ABI_VERSION = 0x00010000u;
 static const uint32_t HEX_ENGINE_IMAGE_ARENA_BYTES = 1024u * 1024u;
 static const uint32_t HEX_ENGINE_IR_ARENA_BYTES = 768u * 1024u;
-static const uint32_t HEX_ENGINE_SCRATCH_ARENA_BYTES = 1536u * 1024u;
+static const uint32_t HEX_ENGINE_SCRATCH_ARENA_BYTES = 8192u * 1024u;
 static const uint32_t HEX_ENGINE_CFG_ARENA_BYTES = 512u * 1024u;
 static const uint32_t HEX_ENGINE_LOOP_ARENA_BYTES = 512u * 1024u;
 static const uint32_t HEX_ENGINE_MAX_DECOMP_WORDS = 8192u;
@@ -108,6 +108,12 @@ HexStatus hex_engine_rewrite_typed_pointers_c(
 
 namespace hex {
 namespace runtime {
+
+#if defined(__wasm__) && defined(HEX_UNIFIED_WASM)
+// First page outside the engine scratch reservation. WASM heap consumers must
+// start at or above this floor even when the scratch pages are not committed.
+uintptr_t wasm_heap_after_shared_scratch();
+#endif
 
 // Native/test helper: bind fixed external buffers to all 3 arenas for boundary & OOM testing.
 HexStatus bind_external_arenas(

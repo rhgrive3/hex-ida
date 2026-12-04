@@ -4999,6 +4999,7 @@ export function closeFunctionOutput(result, options = {}) {
         if (!existingIncludes.has(extraH)) neededStdlibHeaders.add(extraH);
       }
     }
+    const wrapGlibc = chkTarget !== '__stack_chk_fail';
     if (aliasInfo) {
       if (aliasInfo.header && !existingIncludes.has(aliasInfo.header)) neededStdlibHeaders.add(aliasInfo.header);
       for (const extraH of aliasInfo.extraHeaders || []) {
@@ -5007,9 +5008,7 @@ export function closeFunctionOutput(result, options = {}) {
       const needAlias = !existingMacroNames.has(entry.name);
       const needProto = Boolean(chkInfo && !existingLineTexts.has(chkInfo.proto) && !emittedChkProtos.has(chkTarget));
       if (needAlias || needProto) {
-        glibcAliasPrelude.push(
-          { kind: 'decl', indent: 0, text: '#if defined(__GLIBC__)', row: null, addr: null, note: null, source: entrySource },
-        );
+        if (wrapGlibc) glibcAliasPrelude.push({ kind: 'decl', indent: 0, text: '#if defined(__GLIBC__)', row: null, addr: null, note: null, source: entrySource });
         if (needProto) {
           if (chkInfo.guardFortify) {
             glibcAliasPrelude.push(
@@ -5018,9 +5017,7 @@ export function closeFunctionOutput(result, options = {}) {
               { kind: 'decl', indent: 0, text: '#endif', row: null, addr: null, note: null, source: entrySource },
             );
           } else {
-            glibcAliasPrelude.push(
-              { kind: 'decl', indent: 0, text: chkInfo.proto, row: null, addr: null, note: null, source: entrySource },
-            );
+            glibcAliasPrelude.push({ kind: 'decl', indent: 0, text: chkInfo.proto, row: null, addr: null, note: null, source: entrySource });
           }
           emittedChkProtos.add(chkTarget);
           existingLineTexts.add(chkInfo.proto);
@@ -5033,14 +5030,10 @@ export function closeFunctionOutput(result, options = {}) {
           );
           existingMacroNames.add(entry.name);
         }
-        glibcAliasPrelude.push(
-          { kind: 'decl', indent: 0, text: '#endif', row: null, addr: null, note: null, source: entrySource },
-        );
+        if (wrapGlibc) glibcAliasPrelude.push({ kind: 'decl', indent: 0, text: '#endif', row: null, addr: null, note: null, source: entrySource });
       }
     } else if (chkInfo && !existingLineTexts.has(chkInfo.proto) && !emittedChkProtos.has(chkTarget)) {
-      glibcAliasPrelude.push(
-        { kind: 'decl', indent: 0, text: '#if defined(__GLIBC__)', row: null, addr: null, note: null, source: entrySource },
-      );
+      if (wrapGlibc) glibcAliasPrelude.push({ kind: 'decl', indent: 0, text: '#if defined(__GLIBC__)', row: null, addr: null, note: null, source: entrySource });
       if (chkInfo.guardFortify) {
         glibcAliasPrelude.push(
           { kind: 'decl', indent: 0, text: '#if !defined(__USE_FORTIFY_LEVEL) || __USE_FORTIFY_LEVEL == 0', row: null, addr: null, note: null, source: entrySource },
@@ -5048,13 +5041,9 @@ export function closeFunctionOutput(result, options = {}) {
           { kind: 'decl', indent: 0, text: '#endif', row: null, addr: null, note: null, source: entrySource },
         );
       } else {
-        glibcAliasPrelude.push(
-          { kind: 'decl', indent: 0, text: chkInfo.proto, row: null, addr: null, note: null, source: entrySource },
-        );
+        glibcAliasPrelude.push({ kind: 'decl', indent: 0, text: chkInfo.proto, row: null, addr: null, note: null, source: entrySource });
       }
-      glibcAliasPrelude.push(
-        { kind: 'decl', indent: 0, text: '#endif', row: null, addr: null, note: null, source: entrySource },
-      );
+      if (wrapGlibc) glibcAliasPrelude.push({ kind: 'decl', indent: 0, text: '#endif', row: null, addr: null, note: null, source: entrySource });
       emittedChkProtos.add(chkTarget);
       existingLineTexts.add(chkInfo.proto);
     }
