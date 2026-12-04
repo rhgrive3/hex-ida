@@ -1526,6 +1526,12 @@ void test_round2_semantics_and_output_hygiene() {
         0x48, 0x8d, 0x34, 0x24, 0x48, 0x8d, 0x7c, 0x24, 0x01, 0xb9, 0x07, 0x00, 0x00, 0x00, 0xf3, 0xa4, 0x48,
         0x8b, 0x04, 0x24, 0x48, 0x83, 0xc4, 0x40, 0xc3},
        {a0, 0, 0, 0, 0, 0}, (a0 & 0xffULL) * 0x0101010101010101ULL},
+      // bswap rdi; mov rax, rdi / bswap edi; mov eax, edi (32-bit form zero-extends).
+      {"r2_bswap64", {0x48, 0x0f, 0xcf, 0x48, 0x89, 0xf8, 0xc3}, {a0, 0, 0, 0, 0, 0}, __builtin_bswap64(a0)},
+      {"r2_bswap32", {0x0f, 0xcf, 0x89, 0xf8, 0xc3}, {a0, 0, 0, 0, 0, 0},
+       static_cast<uint64_t>(__builtin_bswap32(static_cast<uint32_t>(a0)))},
+      // cmp rdi, rsi; cld; setb al; movzx eax, al: CLD keeps the CMP flags.
+      {"r2_cld_keeps_flags", {0x48, 0x39, 0xf7, 0xfc, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3}, {1, 2, 0, 0, 0, 0}, 1ULL},
   };
   for (const RunCase& c : cases) {
     uint64_t got = 0;
@@ -1563,6 +1569,7 @@ void test_round2_semantics_and_output_hygiene() {
     const uint8_t repne_movs[] = {0xf2, 0xa4, 0xc3};           // F2 on MOVS
     const uint8_t fs_movs[] = {0x64, 0xa4, 0xc3};              // fs: source segment override
     const uint8_t std_movs[] = {0xfd, 0xf3, 0xa4, 0xc3};       // std (DF = 1) is not decoded
+    const uint8_t bswap16[] = {0x66, 0x0f, 0xc8, 0xc3};        // bswap ax: undefined result
     CHECK(hex_engine_decompile_x86_64(rep_movs_a32, sizeof(rep_movs_a32), 0x401000ULL, "p", 1u,
                                       HEX_X86_ABI_SYSV_AMD64, 0u) != HEX_OK);
     CHECK(hex_engine_decompile_x86_64(repne_movs, sizeof(repne_movs), 0x401000ULL, "p", 1u,
@@ -1570,6 +1577,8 @@ void test_round2_semantics_and_output_hygiene() {
     CHECK(hex_engine_decompile_x86_64(fs_movs, sizeof(fs_movs), 0x401000ULL, "p", 1u,
                                       HEX_X86_ABI_SYSV_AMD64, 0u) != HEX_OK);
     CHECK(hex_engine_decompile_x86_64(std_movs, sizeof(std_movs), 0x401000ULL, "p", 1u,
+                                      HEX_X86_ABI_SYSV_AMD64, 0u) != HEX_OK);
+    CHECK(hex_engine_decompile_x86_64(bswap16, sizeof(bswap16), 0x401000ULL, "p", 1u,
                                       HEX_X86_ABI_SYSV_AMD64, 0u) != HEX_OK);
   }
 
@@ -1625,7 +1634,7 @@ void test_round2_semantics_and_output_hygiene() {
       CHECK(lm[cnt - 1u].addr >= 0x401000ULL + 4ULL * 3999ULL);
     }
   }
-  std::printf("  [PASS] round 2: #DE traps, POPCNT, REP MOVS/STOS, IMUL16, prefixes, stale output, truncation\n");
+  std::printf("  [PASS] round 2: #DE traps, POPCNT, REP MOVS/STOS, BSWAP, CLD, IMUL16, prefixes, stale output, truncation\n");
 }
 
 }  // namespace

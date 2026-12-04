@@ -1532,6 +1532,7 @@ struct GeneralInsn {
   uint8_t is_popcnt;  // popcnt r, r/m ([66] F3 [REX] 0F B8 /r); d holds the modrm operands
   uint8_t is_strop;   // movs / stos (A4 A5 AA AB); d.opcode is the string opcode
   uint8_t strop_rep;  // F3 (rep) prefix on a string instruction
+  uint8_t is_bswap;   // bswap r32/r64 ([REX] 0F C8+r); d.rm is the register, d.op_size 32/64
 };
 
 // Decomp-local segment-override markers stored in HexX86Decoded::flags (the decoder only
@@ -2978,6 +2979,49 @@ HexStatus try_emit_x86_64_general(
       }
     }
 
+    // CLD (FC): DF = 0. The SysV and Win64 ABIs require DF = 0 at entry and STD is not
+    // decoded, so DF is always 0 here and CLD has no observable effect.
+    if (b0 == 0xfcu) {
+      hex::mem_set(&gi.d, 0, sizeof(HexX86Decoded));
+      gi.d.pc = cur_pc;
+      gi.d.length = 1u;
+      gi.d.opcode = 0xfcu;
+      gi.d.kind = HEX_X86_KIND_NOP;
+      gi.d.valid = 1u;
+      gi.d.reg = kRegNone;
+      gi.d.rm = kRegNone;
+      gi.d.index_reg = kRegNone;
+      off += 1u;
+      ++insn_count;
+      ++valid_insn_count;
+      continue;
+    }
+
+    // BSWAP r32/r64 ([REX] 0F C8+r). The 16-bit form (66) is undefined and stays unsupported.
+    {
+      const bool bs_rex = ((b0 & 0xf0u) == 0x40u);
+      const uint32_t bs_op = bs_rex ? off + 1u : off;
+      if (bs_op + 1u < byte_len && bytes[bs_op] == 0x0fu && (bytes[bs_op + 1u] & 0xf8u) == 0xc8u) {
+        const uint8_t rex = bs_rex ? b0 : 0u;
+        hex::mem_set(&gi.d, 0, sizeof(HexX86Decoded));
+        gi.d.pc = cur_pc;
+        gi.d.length = static_cast<uint8_t>(bs_rex ? 3u : 2u);
+        gi.d.opcode = 0x0fu;
+        gi.d.opcode2 = bytes[bs_op + 1u];
+        gi.d.op_size = (rex & 0x08u) ? 64u : 32u;
+        gi.d.kind = HEX_X86_KIND_UNKNOWN;
+        gi.d.valid = 1u;
+        gi.d.reg = kRegNone;
+        gi.d.rm = static_cast<uint8_t>((bytes[bs_op + 1u] & 7u) | ((rex & 1u) << 3u));
+        gi.d.index_reg = kRegNone;
+        gi.is_bswap = 1u;
+        off += gi.d.length;
+        ++insn_count;
+        ++valid_insn_count;
+        continue;
+      }
+    }
+
     // XCHG r32/r64, r32/r64 (87 /r, register form only; [REX] 87 modrm with mod == 3).
     // The memory form (an implicitly locked swap) and the 8/16-bit forms stay unsupported.
     {
@@ -3203,6 +3247,11 @@ HexStatus try_emit_x86_64_general(
     if (gi.is_popcnt) {
       if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
       mark_reg_write_w(d.reg, d.op_size, abi_id, gpr_used, gpr_written, param_used);
+      continue;
+    }
+    if (gi.is_bswap) {
+      mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
+      mark_reg_write(d.rm, gpr_used, gpr_written);
       continue;
     }
     if (gi.is_strop) {
@@ -4301,6 +4350,25 @@ HexStatus try_emit_x86_64_general(
       if ((live & kFlSF) != 0u) tb.put_str(" __hex_sf = 0;");
       if ((live & kFlPF) != 0u) tb.put_str(" __hex_pf = 0;");
       tb.put_str(" }\n");
+      last_was_return = false;
+      prev_terminated = false;
+      continue;
+    }
+
+    if (gi.is_bswap) {
+      // SDM BSWAP: reverse the byte order; the 32-bit form zero-extends. No flags change.
+      tb.record_line(d.pc);
+      tb.put_indent(indent);
+      tb.put_gpr(d.rm);
+      if (d.op_size == 64u) {
+        tb.put_str(" = (uint64)__builtin_bswap64(");
+        tb.put_gpr(d.rm);
+        tb.put_str(");\n");
+      } else {
+        tb.put_str(" = (uint64)__builtin_bswap32((uint32)");
+        tb.put_gpr(d.rm);
+        tb.put_str(");\n");
+      }
       last_was_return = false;
       prev_terminated = false;
       continue;
