@@ -2,6 +2,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -35,7 +36,7 @@ const IMPORT_PATTERNS = [
   /\bexport\s+[^'"]*?\sfrom\s+['"]([^'"]+)['"]/g,
   /\bimport\(\s*['"]([^'"]+)['"]\s*\)/g,
   /new\s+URL\(\s*['"]([^'"]+)['"]\s*,\s*import\.meta\.url\s*\)/g,
-  /\brequire\(\s*['"]([^'"]+)['"]\s*\)/g,
+
 ];
 const slash = (value) => value.split(path.sep).join('/');
 
@@ -74,6 +75,21 @@ export function staticDependencyClosure(root, entries) {
     for (const pattern of IMPORT_PATTERNS) {
       pattern.lastIndex = 0;
       for (let match; (match = pattern.exec(source));) specifiers.push(match[1]);
+    }
+    // CommonJS resolves extensionless files and directory/package entries.
+    const requireFrom = createRequire(path.resolve(root, relative));
+    for (const match of source.matchAll(/\brequire\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+      const specifier = match[1];
+      if (!specifier.startsWith('.') && !specifier.startsWith('/')) continue;
+      try {
+        const resolved = requireFrom.resolve(specifier);
+        if (!pathIsWithin(path.resolve(root), resolved)) {
+          throw new Error('accuracy cache key: require dependency escapes repository: ' + specifier);
+        }
+        queue.push(slash(path.relative(root, resolved)));
+      } catch (error) {
+        if (error?.code !== 'MODULE_NOT_FOUND') throw error;
+      }
     }
     for (const call of source.matchAll(/\bimportScripts\(([^)]*)\)/g)) {
       for (const literal of call[1].matchAll(/['"]([^'"]+)['"]/g)) specifiers.push(literal[1]);
@@ -199,8 +215,9 @@ export function partitionFiles(root = ROOT, partition) {
     if (semanticFamily === 'pinpoint' && PSEUDOC_ONLY_PREFIXES.some((prefix)=>relative.startsWith(prefix))) return false;
     return true;
   });
-  const closureOutsideJs = [...closure].filter((relative) => !relative.startsWith('js/'));
-  for (const relative of [...COMMON_FILES, ...RUNTIME_FILES, ...closureOutsideJs, ...(partition.startsWith('pseudoc-') ? PSEUDOC_FILES : [])]) {
+  // The walk deduplicates symlinked directories; a loaded alias can be absent
+  // from its output. Union every closure member, not only paths outside js/.
+  for (const relative of [...COMMON_FILES, ...RUNTIME_FILES, ...closure, ...(partition.startsWith('pseudoc-') ? PSEUDOC_FILES : [])]) {
     const fullPath = path.join(root, relative);
     let entry;
     try {
@@ -209,8 +226,11 @@ export function partitionFiles(root = ROOT, partition) {
       if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') continue;
       throw error;
     }
+    const realTarget = fs.realpathSync(fullPath);
+    if (!pathIsWithin(allowedRealRoot, realTarget)) {
+      throw new Error(`accuracy cache key: selected input escapes repository: ${relative}`);
+    }
     if (entry.isSymbolicLink()) {
-      const realTarget = fs.realpathSync(fullPath);
       if (!pathIsWithin(allowedRealRoot, realTarget)) {
         throw new Error(`accuracy cache key: selected input escapes repository: ${relative}`);
       }

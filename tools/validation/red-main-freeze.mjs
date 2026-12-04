@@ -176,7 +176,11 @@ export function resolveMainCheckHistory({ workflow, checks, runs = [], jobsByRun
       // A run cancelled as a whole while a newer run exists was superseded by
       // workflow concurrency; aggregator jobs inside it may report `failure`
       // only because their needs were cancelled. It carries no verdict.
-      if (run.conclusion === 'cancelled' && supersededByNewer) continue;
+      if (run.conclusion === 'cancelled') {
+        if (supersededByNewer) continue;
+        verdict = { conclusion: 'cancelled', run };
+        break;
+      }
       const jobs = jobsByRunId.get(run.id);
       if (!Array.isArray(jobs)) break; // history not read this far: no verdict
       const matching = jobs.filter((job) => job?.name === name);
@@ -235,6 +239,25 @@ export function evaluateRedMainFreezeHistory({ evidence = [], prLabels = [], req
   return { ok: false, frozen: true, failing, reason: `${unhealthy}; add "fix-main" only if this PR fixes main` };
 }
 
+// Bind job evidence to the observed attempt and prove pagination completeness.
+export function readAttemptJobs(repo, run, api) {
+  if (runId(run) === null || !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) {
+    throw new Error('invalid run attempt identity');
+  }
+  const pages = api(`repos/${repo}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, { paginate: true });
+  const total = pages?.[0]?.total_count;
+  if (!Array.isArray(pages) || pages.length === 0 || !Number.isSafeInteger(total) || total < 0 ||
+      pages.some((page) => page?.total_count !== total || !Array.isArray(page.jobs))) {
+    throw new Error(`invalid job evidence for run ${run.id}`);
+  }
+  const jobs = pages.flatMap((page) => page.jobs);
+  if (jobs.length !== total || jobs.some((job) => !Number.isSafeInteger(job?.id) || job.id < 1) ||
+      new Set(jobs.map((job) => job.id)).size !== total) {
+    throw new Error(`incomplete job evidence for run ${run.id}`);
+  }
+  return jobs;
+}
+
 export function fetchMainCheckHistory(repo, { api = ghApiJson, requiredWorkflows = REQUIRED_MAIN_WORKFLOWS, branch = 'main' } = {}) {
   if (typeof repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('invalid repository');
   const evidence = [];
@@ -252,14 +275,8 @@ export function fetchMainCheckHistory(repo, { api = ghApiJson, requiredWorkflows
       if (run.status !== 'completed') continue;
       if (run.conclusion === 'cancelled' && superseded) continue;
       if (reads >= HISTORY_JOB_READS_PER_WORKFLOW) break;
-      const jobPages = api(`repos/${repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`, { paginate: true });
       reads += 1;
-      if (!Array.isArray(jobPages) || jobPages.some((jobPage) => !Array.isArray(jobPage?.jobs))) {
-        throw new Error(`invalid job evidence for run ${run.id}`);
-      }
-      const jobs = jobPages.flatMap((jobPage) => jobPage.jobs);
-      const total = jobPages[0]?.total_count;
-      if (Number.isSafeInteger(total) && jobs.length !== total) throw new Error(`incomplete job evidence for run ${run.id}`);
+      const jobs = readAttemptJobs(repo, run, api);
       jobsByRunId.set(run.id, jobs);
       const resolved = resolveMainCheckHistory({ workflow, checks, runs, jobsByRunId });
       if (resolved.every((row) => row.conclusion !== 'unknown')) break;

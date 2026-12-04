@@ -119,7 +119,7 @@ test('required CircleCI status pending on re-run blocks success', () => {
 
 // --- Fake GitHub client ----------------------------------------------------
 
-function fakeGithub({ pr, reviews = [], statusesSeq, checksSeq, threads = 0, failChecks = false, pageSize = 100 }) {
+function fakeGithub({ pr, reviews = [], statusesSeq, checksSeq, threads = 0, reviewsSeq = null, failChecks = false, pageSize = 100 }) {
   const published = [];
   const calls = { listReviews: 0, checks: 0, statuses: 0 };
   let checkRead = -1;
@@ -148,7 +148,7 @@ function fakeGithub({ pr, reviews = [], statusesSeq, checksSeq, threads = 0, fai
       },
     },
     paginate: async (method) => {
-      if (method === github.rest.pulls.listReviews) { calls.listReviews += 1; return reviews; }
+      if (method === github.rest.pulls.listReviews) { calls.listReviews += 1; return reviewsSeq ? pick(reviewsSeq, calls.listReviews - 1) : reviews; }
       if (method === github.rest.pulls.list) return [pr];
       if (method === github.rest.repos.listCommitStatusesForRef) {
         calls.statuses += 1; statusRead += 1;
@@ -250,19 +250,19 @@ test('non-default-base PR is ignored', async () => {
   assert.equal(fake.published.length, 0);
 });
 
-test('sweep evaluates PRs without admission, skips PRs whose admission is newer than all evidence', async () => {
+test('sweep rechecks reviews even when admission is newer than all CI evidence', async () => {
   const fresh = fakeGithub({
     pr: openPr(),
     statusesSeq: [[...greenStatuses(), status(FINAL_HEAD_ADMISSION_CONTEXT, 'success', T2, 'github-actions[bot]')]],
     checksSeq: [greenChecks()],
   });
   await runFinalHeadAdmissionController({ github: fresh.github, context: ctx('schedule'), core: quietCore });
-  assert.equal(fresh.calls.listReviews, 0);
-  assert.equal(fresh.published.length, 0);
+  assert.ok(fresh.calls.listReviews >= 2);
+  assert.ok(fresh.published.every((item) => item.state === 'success'));
 
   const missing = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: [greenChecks()] });
   await runFinalHeadAdmissionController({ github: missing.github, context: ctx('schedule'), core: quietCore });
-  assert.equal(missing.calls.listReviews, 1);
+  assert.ok(missing.calls.listReviews >= 2);
   assert.deepEqual(missing.published.map((item) => item.state), ['success']);
 });
 
@@ -282,10 +282,22 @@ test('workflow keeps event-driven re-evaluation; schedule is only a backstop', (
   }
   // Re-run start (pending status / requested workflow_run) must re-evaluate,
   // otherwise a published success stays visible while the re-run is running.
-  assert.match(workflow, /types: \[requested, completed\]/);
+  assert.match(workflow, /types: \[in_progress, completed\]/);
   assert.doesNotMatch(workflow, /github\.event\.state/);
   for (const name of ['PR fast gate', 'C++ Native Tests', 'Test registry']) {
     assert.match(workflow, new RegExp(`^      - ${name.replace(/[+]/g, '\\+')}$`, 'm'));
   }
   assert.match(workflow, /sweep:\n    name: exact-head-admission-sweep/);
+});
+
+test('review blocker arriving during confirmation prevents stale admission success', async () => {
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: [greenChecks()],
+    reviewsSeq: [[], [{ id: 1, state: 'CHANGES_REQUESTED', user: {login: 'reviewer'}, submitted_at: T1, commit_id: HEAD }]] });
+  await runFinalHeadAdmissionController({ github: fake.github, context: ctx('workflow_dispatch'), core: quietCore, dispatchPrNumber: '42' });
+  assert.deepEqual(fake.published.map((item) => item.state), ['failure']);
+});
+test('fresh CI does not hide reopened review threads during a sweep', async () => {
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [[...greenStatuses(), status(FINAL_HEAD_ADMISSION_CONTEXT, 'success', T2, 'github-actions[bot]')]], checksSeq: [greenChecks()], threads: 1 });
+  await runFinalHeadAdmissionController({ github: fake.github, context: ctx('schedule'), core: quietCore });
+  assert.deepEqual(fake.published.map((item) => item.state), ['failure']);
 });

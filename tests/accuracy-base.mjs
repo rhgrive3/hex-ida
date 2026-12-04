@@ -131,7 +131,9 @@ function sendRecordsJob(child, job) {
     child.on('message', onMessage);
     child.on('error', onError);
     child.on('exit', onExit);
-    child.send(job);
+    try {
+      child.send(job, (error) => { if (error) onError(error); });
+    } catch (error) { onError(error); }
   });
 }
 
@@ -150,7 +152,9 @@ async function runPinpointRecords(targetPath, queries, opts = {}) {
     indexes[i % n].push(i);
     shards[i % n].push(queries[i]);
   }
-  const settled = await Promise.allSettled(shards.map((list, k) => sendRecordsJob(workers[k], {
+  let recordsByShard;
+  try {
+    recordsByShard = await Promise.all(shards.map((list, k) => sendRecordsJob(workers[k], {
     mode: 'records',
     targetPath,
     queries: list,
@@ -158,15 +162,14 @@ async function runPinpointRecords(targetPath, queries, opts = {}) {
     includeStrings: true,
     skipNullGoal: opts.skipNullGoal !== false,
     extraOpts: opts.extraOpts || null,
-  })));
-  const failed = settled.find((s) => s.status === 'rejected');
-  if (failed) {
+    })));
+  } catch (error) {
     closePinpointRecordPool();
-    throw failed.reason;
+    throw error;
   }
   const out = new Array(queries.length);
   for (let k = 0; k < n; k++) {
-    const records = settled[k].value;
+    const records = recordsByShard[k];
     if (!Array.isArray(records) || records.length !== indexes[k].length) {
       closePinpointRecordPool();
       throw new Error('pinpoint-record-shape-mismatch');

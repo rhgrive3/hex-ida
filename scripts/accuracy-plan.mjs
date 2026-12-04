@@ -34,12 +34,12 @@ export const ALL_PARTITIONS = Object.freeze([...HEAVY_PARTITIONS, ...LIGHT_PARTI
 
 export const resultFile = (target, partition) => `accuracy-part-${target}-${partition}.json`;
 
-export function resultKeys({ root = ROOT, runnerOs = process.env.RUNNER_OS || 'Linux', runnerArch = process.env.RUNNER_ARCH || 'X64', digest = partitionDigest } = {}) {
+export function resultKeys({ root = ROOT, runnerOs = process.env.RUNNER_OS || 'Linux', runnerArch = process.env.RUNNER_ARCH || 'X64', digest = partitionDigest, oraclePythonVersion = process.env.ORACLE_PYTHON_VERSION || 'local-unspecified', oracleInputHash = process.env.ORACLE_INPUT_HASH || 'local-unspecified' } = {}) {
   const digests = new Map(ALL_PARTITIONS.map((partition) => [partition, digest(root, partition)]));
   const keys = {};
   for (const target of TARGETS) {
     for (const partition of ALL_PARTITIONS) {
-      keys[`${target.name}-${partition}`] = `accuracy-result-v9-${runnerOs}-${runnerArch}-${target.name}-${partition}-${digests.get(partition)}`;
+      keys[`${target.name}-${partition}`] = `accuracy-result-v9-${runnerOs}-${runnerArch}-${target.name}-${partition}-oracle-v3-py${oraclePythonVersion}-${oracleInputHash}-${digests.get(partition)}`;
     }
   }
   return keys;
@@ -74,6 +74,9 @@ if (isMain) {
   const dirIndex = rest.indexOf('--dir');
   const dir = dirIndex >= 0 ? rest[dirIndex + 1] : '.';
   if (command === 'keys') {
+    if (!process.env.ORACLE_PYTHON_VERSION || !/^[a-f0-9]{64}$/.test(process.env.ORACLE_INPUT_HASH || '')) {
+      throw new Error('accuracy result keys require the exact oracle Python version and input hash');
+    }
     const keys = resultKeys();
     writeOutputs([`keys=${JSON.stringify(keys)}`, `node=${process.version}`]);
   } else if (command === 'matrix') {

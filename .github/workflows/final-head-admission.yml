@@ -1,7 +1,7 @@
 name: Final head admission
 
 # Re-evaluation paths (any one is sufficient; none is the only one):
-#   * workflow_run  - a PR-relevant workflow completed, or a re-run was requested
+#   * workflow_run  - a PR-relevant workflow completed, or a re-run started
 #   * status        - any external status (CircleCI, ...) changed, incl. pending
 #   * review events - review state / threads changed
 #   * schedule      - backstop sweep; GitHub may delay or drop scheduled runs,
@@ -46,7 +46,7 @@ on:
       - UI regression
       - Universal binary platform
       - ChatGPT userscript host
-    types: [requested, completed]
+    types: [in_progress, completed]
   schedule:
     - cron: '13,43 * * * *'
   workflow_dispatch:
@@ -69,7 +69,7 @@ jobs:
     # Skipped events never enter job concurrency, so they cannot cancel a
     # running evaluation:
     #   * our own status context and the advisory CodeRabbit status;
-    #   * workflow_run `requested` for first attempts (only re-runs can turn an
+    #   * workflow_run `in_progress` for first attempts (only re-runs can turn an
     #     already-published success stale);
     #   * workflow_run on default-branch pushes (no PR head can be bound).
     if: >-
@@ -77,7 +77,7 @@ jobs:
         (github.event_name != 'status'
           || (github.event.context != 'hex/final-head-admission' && github.event.context != 'CodeRabbit'))
         && (github.event_name != 'workflow_run'
-          || ((github.event.action != 'requested' || github.event.workflow_run.run_attempt > 1)
+          || ((github.event.action != 'in_progress' || github.event.workflow_run.run_attempt > 1)
             && !(github.event.workflow_run.event == 'push'
               && github.event.workflow_run.head_branch == github.event.repository.default_branch)))
         && github.event_name != 'schedule'

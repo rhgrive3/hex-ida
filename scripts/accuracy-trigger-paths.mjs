@@ -28,9 +28,12 @@ export function accuracyTriggerPatterns(root = ROOT) {
   const patterns = [];
   for (const line of lines.slice(pathsAt + 1)) {
     if (/^\s*#/.test(line) || line.trim() === '') continue;
-    const match = line.match(/^      - '([^']+)'\s*$/);
-    if (!match) break;
-    patterns.push(match[1]);
+    if (/^\S|^ {1,4}\S/.test(line)) break; // next YAML key
+    const single = line.match(/^      - '((?:[^']|'')*)'\s*(?:#.*)?$/);
+    const double = line.match(/^      - ("(?:[^"\\]|\\.)*")\s*(?:#.*)?$/);
+    if (single) patterns.push(single[1].replace(/''/g, "'"));
+    else if (double) patterns.push(JSON.parse(double[1]));
+    else throw new Error('unsupported cross-binary accuracy push path: ' + line);
   }
   if (patterns.length === 0) throw new Error('cross-binary accuracy push paths are empty');
   return patterns;
@@ -48,7 +51,7 @@ export function globToRegExp(glob) {
     else if (ch === '?') out += '[^/]';
     else out += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
   }
-  return new RegExp(`^${out}$`);
+  return new RegExp(`^${out}$`, 's');
 }
 
 export function matchesTrigger(file, patterns) {
@@ -75,12 +78,12 @@ if (isMain) {
     process.exit(2);
   }
   // Same file set GitHub uses for a pull_request paths filter (three-dot diff).
-  const diff = spawnSync('git', ['diff', '--name-only', `${base}...${head}`], { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const diff = spawnSync('git', ['diff', '--no-renames', '--name-only', '-z', `${base}...${head}`], { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   if (diff.status !== 0) {
     console.error(`git diff failed: ${diff.stderr}`);
     process.exit(1); // fail closed: never silently skip accuracy on an unreadable diff
   }
-  const files = diff.stdout.split('\n').filter(Boolean);
+  const files = diff.stdout.split('\0').filter(Boolean);
   const relevant = changeNeedsAccuracy(files, accuracyTriggerPatterns());
   const line = `relevant=${relevant}\n`;
   if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, line);

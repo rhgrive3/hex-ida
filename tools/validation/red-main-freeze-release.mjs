@@ -13,11 +13,10 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { evaluateRedMainFreezeHistory, fetchMainCheckHistory } from './red-main-freeze.mjs';
+import { evaluateRedMainFreezeHistory, fetchMainCheckHistory, readAttemptJobs } from './red-main-freeze.mjs';
 
 export const FREEZE_STEP_NAME = 'G-RED-FREEZE main health';
 export const FAST_JOB_NAME = 'fast';
-const MAX_RERUNS = 30;
 
 function ghApi(endpoint, { paginate = false, method = 'GET' } = {}) {
   const args = ['api', ...(method !== 'GET' ? ['--method', method] : []), endpoint, ...(paginate ? ['--paginate', '--jq', '@json'] : [])];
@@ -61,34 +60,44 @@ export function releaseFrozenPullRequests(repo, { api = ghApi, log = console.log
     log(`[G-RED-FREEZE release] main is not green yet: ${verdict.reason}`);
     return { released: [], mainGreen: false };
   }
-  const pulls = api(`repos/${repo}/pulls?state=open&base=main&per_page=100`, { paginate: true }).flat();
+  // Count every open PR (including other bases) before binding a run by SHA.
+  const pulls = api(`repos/${repo}/pulls?state=open&per_page=100`, { paginate: true }).flat();
   const released = [];
+  const errors = [];
+  const shaCounts = new Map();
+  for (const pr of pulls) shaCounts.set(pr?.head?.sha, (shaCounts.get(pr?.head?.sha) || 0) + 1);
+  // Do not abandon eligible PRs after the first 30 successes.
   for (const pr of pulls) {
-    if (released.length >= MAX_RERUNS) break;
     const headSha = pr?.head?.sha;
-    if (!/^[0-9a-f]{40}$/.test(String(headSha))) continue;
-    const page = api(`repos/${repo}/actions/workflows/pr-fast-gate.yml/runs?head_sha=${headSha}&per_page=20`);
-    const runs = Array.isArray(page?.workflow_runs) ? page.workflow_runs : [];
-    if (runs.some((run) => run?.head_sha === headSha && run?.status !== 'completed')) continue;
-    const jobsByRunId = new Map();
-    for (const run of [...runs].sort((a, b) => b.id - a.id)) {
-      if (run?.head_sha !== headSha) continue;
-      const jobs = api(`repos/${repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`, { paginate: true })
-        .flatMap((jobPage) => jobPage?.jobs ?? []);
-      jobsByRunId.set(run.id, jobs);
-      if (jobs.some((job) => job?.name === FAST_JOB_NAME)) break;
+    if (pr?.base?.ref !== 'main' || !/^[0-9a-f]{40}$/.test(String(headSha)) || shaCounts.get(headSha) !== 1) continue;
+    try {
+      const page = api(`repos/${repo}/actions/workflows/pr-fast-gate.yml/runs?head_sha=${headSha}&event=pull_request&per_page=20`);
+      if (!Array.isArray(page?.workflow_runs)) throw new Error('missing workflow run evidence');
+      const runs = page.workflow_runs.filter((run) => run?.head_sha === headSha);
+      if (runs.some((run) => run.status !== 'completed')) continue;
+      const ordered = [...runs].sort((a, b) => b.id - a.id);
+      const run = ordered[0];
+      // A SHA is not a PR identity. A missing/ambiguous association cannot
+      // authorize an Actions write, even if there was one matching open PR.
+      if (!run || run.event !== 'pull_request' || !Array.isArray(run.pull_requests) ||
+          run.pull_requests.length !== 1 || run.pull_requests[0]?.number !== pr.number) continue;
+      const jobs = readAttemptJobs(repo, run, api);
+      const job = freezeOnlyFastJob({ headSha, runs: [run], jobsByRunId: new Map([[run.id, jobs]]) });
+      if (!job) continue;
+      const current = api(`repos/${repo}/pulls/${pr.number}`);
+      if (current?.state !== 'open' || current?.head?.sha !== headSha || current?.base?.ref !== 'main') continue;
+      const latest = api(`repos/${repo}/actions/runs/${run.id}`);
+      if (latest?.status !== 'completed' || latest?.run_attempt !== run.run_attempt || latest?.head_sha !== headSha) continue;
+      api(`repos/${repo}/actions/jobs/${job.id}/rerun`, { method: 'POST' });
+      released.push({ pr: pr.number, jobId: job.id, headSha });
+      log(`[G-RED-FREEZE release] re-ran fast job ${job.id} for PR #${pr.number} @ ${headSha.slice(0, 12)}`);
+    } catch (error) {
+      errors.push({ pr: pr.number, message: String(error?.message || error) });
+      log(`[G-RED-FREEZE release] PR #${pr.number}: ${error?.message || error}`);
     }
-    const job = freezeOnlyFastJob({ headSha, runs, jobsByRunId });
-    if (!job) continue;
-    // Re-check the head right before re-running: never re-run for a moved PR.
-    const current = api(`repos/${repo}/pulls/${pr.number}`);
-    if (current?.state !== 'open' || current?.head?.sha !== headSha) continue;
-    api(`repos/${repo}/actions/jobs/${job.id}/rerun`, { method: 'POST' });
-    released.push({ pr: pr.number, jobId: job.id, headSha });
-    log(`[G-RED-FREEZE release] re-ran fast job ${job.id} for PR #${pr.number} @ ${headSha.slice(0, 12)}`);
   }
-  log(`[G-RED-FREEZE release] main green; re-ran ${released.length} freeze-only fast job(s)`);
-  return { released, mainGreen: true };
+  log(`[G-RED-FREEZE release] main green; re-ran ${released.length} freeze-only fast job(s), ${errors.length} error(s)`);
+  return { released, mainGreen: true, errors };
 }
 
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
@@ -97,7 +106,8 @@ if (isMain) {
   const repoIndex = args.indexOf('--repo');
   const repo = repoIndex >= 0 ? args[repoIndex + 1] : (process.env.GITHUB_REPOSITORY || 'rhgrive3/hex-ida');
   try {
-    releaseFrozenPullRequests(repo);
+    const result = releaseFrozenPullRequests(repo);
+    if (result.errors?.length) process.exitCode = 1;
   } catch (error) {
     console.error(`[G-RED-FREEZE release] FAIL: ${error.message}`);
     process.exitCode = 1;

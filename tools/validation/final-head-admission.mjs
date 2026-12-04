@@ -516,15 +516,17 @@ export async function admitPullRequest({
   }
 
   try {
-    let evidence = null;
-    if (sweep) {
-      evidence = await readCiEvidence(github, { owner, repo, headSha });
-      if (!sweepNeedsEvaluation(evidence)) return { outcome: 'fresh' };
-    }
-    const reviews = await github.paginate(github.rest.pulls.listReviews, {
-      owner, repo, pull_number: pr.number, per_page: 100,
-    });
-    const unresolvedReviewThreads = await countUnresolvedReviewThreads(github, { owner, repo, number: pr.number });
+    // A CI watermark cannot prove that review threads or formal reviews stayed
+    // unchanged. Sweeps must read review evidence even when CI is fresh.
+    const readReviewEvidence = async () => {
+      const reviews = await github.paginate(github.rest.pulls.listReviews, {
+        owner, repo, pull_number: pr.number, per_page: 100,
+      });
+      if (!Array.isArray(reviews)) throw new Error('final-head-admission-reviews-malformed');
+      const unresolvedReviewThreads = await countUnresolvedReviewThreads(github, { owner, repo, number: pr.number });
+      return { reviews, unresolvedReviewThreads };
+    };
+    let reviewEvidence = await readReviewEvidence();
 
     // Refresh the PR and read CI evidence last. Guard against an obsolete
     // head and use the same current status snapshot for evaluation and
@@ -534,9 +536,9 @@ export async function admitPullRequest({
       core?.info?.(`PR #${pr.number} moved during evaluation; not publishing stale admission.`);
       return { outcome: 'moved' };
     }
-    evidence = await readCiEvidence(github, { owner, repo, headSha });
+    let evidence = await readCiEvidence(github, { owner, repo, headSha });
     const evaluate = (snapshot) => evaluateFinalHeadAdmission({
-      headSha, reviews, unresolvedReviewThreads, ...config, ...snapshot,
+      headSha, ...reviewEvidence, ...config, ...snapshot,
     });
     let result = evaluate(evidence);
     // Success is published only when two consecutive independent reads agree
@@ -544,6 +546,7 @@ export async function admitPullRequest({
     // failed while a snapshot was taken therefore cannot be outrun by a
     // stale success. Non-success verdicts are already fail-closed.
     for (let attempt = 0; result.state === 'success'; attempt += 1) {
+      reviewEvidence = await readReviewEvidence();
       const confirmation = await readCiEvidence(github, { owner, repo, headSha });
       const confirmed = evaluate(confirmation);
       const stable = confirmed.state === 'success'
@@ -559,6 +562,8 @@ export async function admitPullRequest({
         });
       }
     }
+    const { data: finalPr } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
+    if (finalPr.state !== 'open' || finalPr.head?.sha !== headSha || finalPr.base?.ref !== defaultBranch) return { outcome: 'moved' };
     if (shouldPublishFinalHeadAdmission({ result, statuses: evidence.statuses })) {
       await publish(github, { owner, repo, headSha, state: result.state, description: result.description, targetUrl });
     } else {

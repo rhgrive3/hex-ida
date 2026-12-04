@@ -75,6 +75,8 @@ jobs:
           node-version: '22'
       - name: Compute exact partition result keys
         id: keys
+        env:
+          ORACLE_INPUT_HASH: ${{ hashFiles('tests/fixtures/real-binaries.json', 'tests/oracle.py', 'tests/oracle-cfg-normalize.py', 'tests/oracle-requirements.txt') }}
         run: node scripts/accuracy-plan.mjs keys
       - name: Restore BattleCats pinpoint
         uses: actions/cache/restore@v6

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   partitionFiles,
   partitionDigest,
@@ -47,6 +49,12 @@ const keys=resultKeys();
 assert.equal(Object.keys(keys).length,24);
 assert.equal(new Set(Object.values(keys)).size,24);
 for(const key of Object.values(keys)) assert.match(key,/^accuracy-result-v9-/);
+const oracleKeys = (version, hash) => resultKeys({digest: () => 'same', oraclePythonVersion: version, oracleInputHash: hash});
+assert.deepEqual(oracleKeys('3.12.13','a'), oracleKeys('3.12.13','a'));
+for (const id of Object.keys(keys)) {
+  assert.notEqual(oracleKeys('3.12.13','a')[id], oracleKeys('3.12.14','a')[id]);
+  assert.notEqual(oracleKeys('3.12.13','a')[id], oracleKeys('3.12.13','b')[id]);
+}
 
 // --- Prepare: unchanged (PR #9953 wo3-lobo depends on it and its artifacts) --
 assert.match(prepare,/max-parallel:\s*3/);
@@ -140,4 +148,29 @@ assert.match(dispatch,/actions: write/);
 assert.match(dispatch,/inputs\[pr_exact_head\]=true/);
 assert.match(fastGate,/types: \[[^\]]*ready_for_review/,'leaving draft re-runs the gate and dispatches accuracy');
 
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'accuracy-review-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'js/ai'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'support'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, '.github/workflows'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'support/scoring.js'), 'module.exports = 1;');
+    fs.writeFileSync(path.join(tmp, 'js/ai/runtime.js'), 'export const v = 1;');
+    fs.symlinkSync('ai', path.join(tmp, 'js/zAlias'), 'dir');
+    fs.writeFileSync(path.join(tmp, 'js/worker.js'), "require('../support/scoring'); import './zAlias/runtime.js';");
+    const closure = staticDependencyClosure(tmp, ['js/worker.js']);
+    assert.ok(closure.has('support/scoring.js'));
+    assert.ok(partitionFiles(tmp, 'core').includes('js/zAlias/runtime.js'));
+    const first = partitionDigest(tmp, 'core');
+    fs.writeFileSync(path.join(tmp, 'js/ai/runtime.js'), 'export const v = 2;');
+    assert.notEqual(partitionDigest(tmp, 'core'), first);
+    const workflowPath = path.join(tmp, '.github/workflows/cross-binary-accuracy.yml');
+    fs.writeFileSync(workflowPath, "on:\n  push:\n    paths:\n      - 'js/**'\n      - \"package-lock.json\"\n      - 'tests/**'\npermissions:\n");
+    assert.deepEqual(accuracyTriggerPatterns(tmp), ['js/**', 'package-lock.json', 'tests/**']);
+    fs.writeFileSync(workflowPath, "on:\n  push:\n    paths:\n      - 'js/**'\n      - [bad]\n");
+    assert.throws(() => accuracyTriggerPatterns(tmp), /unsupported/);
+    assert.ok(matchesTrigger('js/core/café.js', ['js/**']));
+    assert.ok(matchesTrigger('js/core/a\nb.js', ['js/**']));
+  } finally { fs.rmSync(tmp, {recursive: true, force: true}); }
+}
 console.log('issue #3123 cross-binary plan/measure/aggregate topology and cache-key soundness regression: PASS');

@@ -294,7 +294,9 @@ export default async function* (source) {
   for await (const ev of source) {
     const d = ev.data || {};
     const t = ev.type;
-    if (t === 'test:complete' && d.nesting === 0 && typeof d.file === 'string' && typeof d.name === 'string'
+    if (t === 'test:summary' && typeof d.file === 'string') {
+      yield mark + JSON.stringify({ k: 'summary', file: d.file, ok: d.success === true && d.counts?.failed === 0 && d.counts?.cancelled === 0 }) + '\\n';
+    } else if (t === 'test:complete' && d.nesting === 0 && typeof d.file === 'string' && typeof d.name === 'string'
         && (d.name === d.file || path.resolve(cwd, d.name) === d.file)) {
       yield mark + JSON.stringify({ k: 'file', file: d.file, err: Boolean(d.details && d.details.error), dur: d.details ? d.details.duration_ms : null }) + '\\n';
     } else if (t === 'test:fail' && typeof d.file === 'string') {
@@ -311,7 +313,7 @@ const BATCH_MAX_CHUNK_MS = 4000;
 const BATCH_FALLBACK_WEIGHT_MS = 250;
 
 function createBatchParser() {
-  const state = { files: new Map(), failedFiles: new Set(), diag: {}, events: 0 };
+  const state = { files: new Map(), summaries: new Map(), failedFiles: new Set(), diag: {}, events: 0 };
   let pending = '';
   state.feed = (chunk) => {
     pending += chunk.toString('utf8');
@@ -326,7 +328,9 @@ function createBatchParser() {
       state.events += 1;
       if (ev.k === 'file' && typeof ev.file === 'string') {
         state.files.set(ev.file, { err: ev.err !== false, dur: typeof ev.dur === 'number' ? ev.dur : null });
-        sawFile = true;
+        sawFile = state.summaries.has(ev.file);
+      } else if (ev.k === 'summary' && typeof ev.file === 'string') {
+        state.summaries.set(ev.file, ev.ok === true);
       } else if (ev.k === 'fail' && typeof ev.file === 'string') {
         state.failedFiles.add(ev.file);
       } else if (ev.k === 'diag' && typeof ev.msg === 'string') {
@@ -449,7 +453,7 @@ export async function runRegistry({
       for (const [file, e] of byFile) {
         if (e !== entry) continue;
         const v = parser.files.get(file);
-        if (v && !v.err && !parser.failedFiles.has(file) && typeof v.dur === 'number' && v.dur <= budget) return v;
+        if (v && parser.summaries.get(file) === true && !v.err && !parser.failedFiles.has(file) && typeof v.dur === 'number' && v.dur <= budget) return v;
       }
       return null;
     });
@@ -458,7 +462,7 @@ export async function runRegistry({
     const allFilesClean = clean.every(Boolean);
     // Every member looks fine but the chunk as a whole does not: any doubt goes
     // to the unbatched path.
-    const trust = allFilesClean ? chunkClean : true;
+    const trust = !proc.timedOut && !proc.signal && (allFilesClean ? chunkClean : true);
     if (parser.events === 0) uselessChunks += 1; else uselessChunks = 0;
     chunk.forEach((entry, i) => {
       if (trust && clean[i]) {

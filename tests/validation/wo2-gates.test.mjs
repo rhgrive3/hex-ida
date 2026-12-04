@@ -394,7 +394,7 @@ test('G-RED-FREEZE: tracks actual C++ native check names and treats cancelled/st
 });
 
 // --- History mode (CLI default): no deadlock after merges or on path filters ---
-const H_RUN = (id, extras = {}) => ({ id, status: 'completed', conclusion: 'success', head_sha: String(id).padStart(40, '0'), head_branch: 'main', event: 'push', html_url: `https://example.invalid/runs/${id}`, ...extras });
+const H_RUN = (id, extras = {}) => ({ id, run_attempt: 2, status: 'completed', conclusion: 'success', head_sha: String(id).padStart(40, '0'), head_branch: 'main', event: 'push', html_url: `https://example.invalid/runs/${id}`, ...extras });
 const H_JOB = (name, conclusion = 'success', extras = {}) => ({ name, status: 'completed', conclusion, html_url: 'https://example.invalid/job', ...extras });
 const resolveOne = (runs, jobs, name = 'browser-matrix') => resolveMainCheckHistory({
   workflow: 'ui-regression.yml', checks: [name], runs, jobsByRunId: new Map(Object.entries(jobs).map(([id, list]) => [Number(id), list])),
@@ -417,6 +417,7 @@ test('G-RED-FREEZE history: superseded cancellations and skipped jobs carry no v
   assert.equal(resolveOne([H_RUN(3, { status: 'in_progress', conclusion: null }), H_RUN(2, { conclusion: 'cancelled' }), H_RUN(1)], { 2: [H_JOB('browser-matrix', 'failure')], 1: [H_JOB('browser-matrix')] }).conclusion, 'success');
   assert.equal(resolveOne([H_RUN(2), H_RUN(1, { conclusion: 'failure' })], { 2: [H_JOB('browser-matrix', 'skipped')], 1: [H_JOB('browser-matrix', 'failure')] }).conclusion, 'failure');
   assert.equal(resolveOne([H_RUN(2, { conclusion: 'cancelled' })], { 2: [H_JOB('browser-matrix', 'cancelled')] }).conclusion, 'cancelled');
+  assert.equal(resolveOne([H_RUN(2, { conclusion: 'cancelled' })], { 2: [H_JOB('browser-matrix')] }).conclusion, 'cancelled');
   assert.equal(resolveOne([H_RUN(2, { conclusion: 'startup_failure' })], { 2: [] }).conclusion, 'startup_failure');
   assert.equal(resolveOne([H_RUN(2, { conclusion: 'timed_out' })], { 2: [H_JOB('browser-matrix', 'timed_out')] }).conclusion, 'timed_out');
   // Mixed matrix conclusions: the worst one wins.
@@ -447,9 +448,9 @@ test('G-RED-FREEZE history: fetch reads job evidence completely and fails closed
   const api = (route, options) => {
     const wf = route.match(/workflows\/([^/]+)\/runs/);
     if (wf) return { workflow_runs: runsFor[decodeURIComponent(wf[1])] ?? [H_RUN(9)] };
-    const run = Number(route.match(/runs\/(\d+)\/jobs/)[1]);
+    const run = Number(route.match(/runs\/(\d+)\/attempts\/2\/jobs/)[1]);
     assert.deepEqual(options, { paginate: true });
-    const all = Object.values(REQUIRED_MAIN_WORKFLOWS).flat().map((name) => H_JOB(name));
+    const all = Object.values(REQUIRED_MAIN_WORKFLOWS).flat().map((name, i) => H_JOB(name, 'success', { id: i + 1 }));
     return [{ total_count: all.length, jobs: all }].map((page) => ({ ...page, run }));
   };
   const evidence = fetchMainCheckHistory('rhgrive3/hex-ida', { api });
