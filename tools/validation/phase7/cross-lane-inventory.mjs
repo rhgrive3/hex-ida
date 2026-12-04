@@ -23,6 +23,35 @@ const AGY_ISSUE_FOLLOWUP_LANE = 'codex/agy-issue-followup-20260918';
 // Each route fails closed on any undeclared foreign path before projecting the
 // Phase 7-owned subset into the canonical ownership validator.
 export const CROSS_LANE_ROUTES = Object.freeze({
+  // WO-3 (#9953): evidence-graph WASM indirect-edge fix crosses Phase 7 (js/analysis/wasm-suite.js)
+  // and Pinpoint/ProgramIndex/evaluation owners. Exact foreign inventory; no gate relaxation.
+  "fix/wo3-structural-remediation": Object.freeze([
+    ".circleci/config.yml",
+    ".github/workflows/cross-binary-accuracy.yml",
+    "js/evidence.js",
+    "js/fields.js",
+    "js/goals.js",
+    "js/pinpoint.js",
+    "js/pinpoint/candidates.js",
+    "js/pinpoint/evidence-build.js",
+    "js/pinpoint/evidence-table.v2.json",
+    "js/pinpoint/location-function.js",
+    "js/pinpoint/rank-core.js",
+    "js/program.js",
+    "js/vendors.js",
+    "tests/accuracy-base.mjs",
+    "tests/accuracy-result-validate.mjs",
+    "tests/audit-track-5.test.mjs",
+    "tests/registry/wo3.json",
+    "tests/wo3-evidence-graph-5defects.test.mjs",
+    "tests/wo3-evidence-graph.test.mjs",
+    "tests/wo3-stage-b-contracts.test.mjs",
+    "tests/wo3-structural-remediation.test.mjs",
+    "tools/pinpoint/audit-candidate-edges.mjs",
+    "tools/pinpoint/build-labeled-corpus.mjs",
+    "tools/pinpoint/evaluate-wo3.mjs",
+    "tools/pinpoint/fit-evidence.mjs",
+  ]),
   // Canonical C++ publication crosses the analysis, Pinpoint, and UI owners.
   // Keep the foreign surface exact; the Phase 7 manifest remains unchanged.
   // The final game study integrates A/B without widening canonical ownership.

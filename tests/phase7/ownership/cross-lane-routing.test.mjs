@@ -1239,3 +1239,48 @@ assert.throws(
   'the #9263 Phase 7 route must reject an undeclared foreign path',
 );
 assert.ok(circleciWorkflow.includes(`              ${perfIndexBranch})`), 'CircleCI must route the #9263 Phase 7 subset');
+
+const wo3Branch = 'fix/wo3-structural-remediation';
+const wo3Owned = [
+  '.github/workflows/phase7-ownership.yml',
+  'js/analysis/wasm-suite.js',
+  'tests/phase7/ownership/cross-lane-routing.test.mjs',
+  'tools/validation/phase7/cross-lane-inventory.mjs',
+];
+const wo3Foreign = [
+  ".circleci/config.yml",
+  ".github/workflows/cross-binary-accuracy.yml",
+  "js/evidence.js",
+  "js/fields.js",
+  "js/goals.js",
+  "js/pinpoint.js",
+  "js/pinpoint/candidates.js",
+  "js/pinpoint/evidence-build.js",
+  "js/pinpoint/evidence-table.v2.json",
+  "js/pinpoint/location-function.js",
+  "js/pinpoint/rank-core.js",
+  "js/program.js",
+  "js/vendors.js",
+  "tests/accuracy-base.mjs",
+  "tests/accuracy-result-validate.mjs",
+  "tests/audit-track-5.test.mjs",
+  "tests/registry/wo3.json",
+  "tests/wo3-evidence-graph-5defects.test.mjs",
+  "tests/wo3-evidence-graph.test.mjs",
+  "tests/wo3-stage-b-contracts.test.mjs",
+  "tests/wo3-structural-remediation.test.mjs",
+  "tools/pinpoint/audit-candidate-edges.mjs",
+  "tools/pinpoint/build-labeled-corpus.mjs",
+  "tools/pinpoint/evaluate-wo3.mjs",
+  "tools/pinpoint/fit-evidence.mjs"
+];
+assert.deepEqual(CROSS_LANE_ROUTES[wo3Branch], wo3Foreign);
+assert.deepEqual(validateCrossLaneInventory(wo3Branch, [...wo3Owned, ...wo3Foreign]), wo3Owned);
+assert.throws(() => validateCrossLaneInventory(wo3Branch, [...wo3Owned, ...wo3Foreign, 'js/semantics/ir/nodes.js']), /unexpected foreign paths/);
+assert.throws(() => validateCrossLaneInventory(wo3Branch + '-unapproved', [...wo3Owned, ...wo3Foreign]), /no exact Phase 7 cross-lane route/);
+assert.throws(() => validateCrossLaneInventory(wo3Branch, wo3Foreign), /no Phase 7-owned paths/);
+for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
+  const workflow = readFileSync(file, 'utf8');
+  assert.ok(workflow.includes(wo3Branch), `${file} must route ${wo3Branch}`);
+  assert.ok(workflow.includes('tools/validation/phase7/cross-lane-inventory.mjs'));
+}
