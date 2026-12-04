@@ -1,3 +1,4 @@
+import { recordFallback } from '../core/wasm-telemetry.js';
 /*
  * Track 10 (§9.3 / §10.2 / §15.1): Export / Import Interoperability Module.
  *
@@ -143,17 +144,35 @@ function hasForbiddenKeys(obj, seen = new Set()) {
   return false;
 }
 
-function deepCloneSafe(val, depth = 0) {
-  if (depth > 16 || val === null || val === undefined) return val ?? null;
+function deepCloneSafe(val, depth = 0, seen = new WeakSet()) {
+  if (val === null || val === undefined) return null;
   if (typeof val === 'bigint') return `0x${val.toString(16)}`;
   if (typeof val !== 'object') return val;
-  if (Array.isArray(val)) return val.map((x) => deepCloneSafe(x, depth + 1));
-  const out = {};
-  for (const [k, v] of Object.entries(val)) {
-    if (FORBIDDEN_KEYS.has(k)) continue;
-    out[k] = deepCloneSafe(v, depth + 1);
+  if (depth > 16 || seen.has(val)) return null;
+  seen.add(val);
+  try {
+    if (Array.isArray(val)) return val.map((x) => deepCloneSafe(x, depth + 1, seen));
+    if (val instanceof Map) {
+      const out = {};
+      for (const [k, v] of val.entries()) {
+        const key = String(k);
+        if (FORBIDDEN_KEYS.has(key)) continue;
+        out[key] = deepCloneSafe(v, depth + 1, seen);
+      }
+      return out;
+    }
+    if (val instanceof Set) {
+      return Array.from(val, (x) => deepCloneSafe(x, depth + 1, seen));
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (FORBIDDEN_KEYS.has(k)) continue;
+      out[k] = deepCloneSafe(v, depth + 1, seen);
+    }
+    return out;
+  } finally {
+    seen.delete(val);
   }
-  return out;
 }
 
 function utf8ByteLength(str) {
@@ -167,7 +186,14 @@ function topoSortTypes(structs) {
   const list = Array.isArray(structs) ? structs : [];
   const byName = new Map();
   for (const s of list) {
-    const n = sanitizeCIdent(s?.name, 'AnonStruct');
+    if (!s || typeof s !== 'object') continue;
+    const base = sanitizeCIdent(s.name, 'AnonStruct');
+    let n = base;
+    let suffix = 2;
+    while (byName.has(n)) {
+      n = `${base}_${suffix}`;
+      suffix += 1;
+    }
     byName.set(n, { ...s, _cleanName: n });
   }
   const visited = new Set();
@@ -300,7 +326,9 @@ export function exportCHeader(model = {}, options = {}) {
       if (Number.isSafeInteger(m.bfWidth) && m.bfWidth > 0 && m.bfWidth <= 64) {
         lines.push(`  ${mType} ${mName} : ${m.bfWidth}; /* +0x${off.toString(16)} bit ${Number.isSafeInteger(m.bfLsb) ? m.bfLsb : 0} */`);
       } else {
-        lines.push(`  ${mType} ${mName}; /* +0x${off.toString(16)} */`);
+        const arrMatch = /^(.+?)\s*((?:\[[^\]]*\])+)$/.exec(mType);
+        const decl = arrMatch ? `${arrMatch[1].trim()} ${mName}${arrMatch[2]}` : `${mType} ${mName}`;
+        lines.push(`  ${decl}; /* +0x${off.toString(16)} */`);
       }
       if (kw === 'struct') {
         cursor = Math.max(cursor, off + mSize);
@@ -353,25 +381,33 @@ export function buildIdaPythonOneLiner() {
   return 'import json, idc; d = json.load(open("hex_ida_interop.json")); [idc.set_name(int(f["va"], 16), f["name"], idc.SN_NOWARN) for f in d.get("functions", [])]';
 }
 
+function nonEmptyStr(val, fallback) {
+  const text = String(val ?? '').trim();
+  return text || fallback;
+}
+
 export function exportInteropJson(model = {}) {
   model = (model && typeof model === 'object') ? model : {};
-  const functions = (Array.isArray(model.functions) ? model.functions : []).map((f) => ({
-    va: formatHexVa(f?.va),
-    name: String(f?.name ?? `sub_${formatHexVa(f?.va).slice(2)}`),
-    sig: String(f?.sig ?? ''),
-    comment: String(f?.comment ?? ''),
-    pinned: Boolean(f?.pinned),
-  }));
+  const functions = (Array.isArray(model.functions) ? model.functions : []).map((f) => {
+    const va = formatHexVa(f?.va);
+    return {
+      va,
+      name: nonEmptyStr(f?.name, `sub_${va.slice(2)}`),
+      sig: String(f?.sig ?? ''),
+      comment: String(f?.comment ?? ''),
+      pinned: Boolean(f?.pinned),
+    };
+  });
 
   const structs = (Array.isArray(model.structs) ? model.structs : []).map((s) => ({
-    name: String(s?.name ?? 'AnonStruct'),
+    name: nonEmptyStr(s?.name, 'AnonStruct'),
     kind: s?.kind === 'union' ? 'union' : 'struct',
     size: Number.isSafeInteger(s?.size) && s.size >= 0 ? s.size : 0,
     align: Number.isSafeInteger(s?.align) && s.align > 0 ? s.align : 8,
-    members: (Array.isArray(s?.members) ? s.members : []).map((m) => ({
+    members: (Array.isArray(s?.members) ? s.members : []).filter((m) => m && typeof m === 'object').map((m) => ({
       offset: Number.isSafeInteger(m?.offset) ? m.offset : 0,
-      name: String(m?.name ?? 'field'),
-      type: String(m?.type ?? 'uint32_t'),
+      name: nonEmptyStr(m?.name, 'field'),
+      type: nonEmptyStr(m?.type, 'uint32_t'),
       size: Number.isSafeInteger(m?.size) && m.size > 0 ? m.size : 4,
       bfLsb: Number.isSafeInteger(m?.bfLsb) ? m.bfLsb : 0,
       bfWidth: Number.isSafeInteger(m?.bfWidth) ? m.bfWidth : 0,
@@ -379,18 +415,21 @@ export function exportInteropJson(model = {}) {
   }));
 
   const enums = (Array.isArray(model.enums) ? model.enums : []).map((e) => ({
-    name: String(e?.name ?? 'AnonEnum'),
-    values: (Array.isArray(e?.values) ? e.values : []).map((v, idx) => ({
-      name: String(v?.name ?? `VAL_${idx}`),
+    name: nonEmptyStr(e?.name, 'AnonEnum'),
+    values: (Array.isArray(e?.values) ? e.values : []).filter((v) => v && typeof v === 'object').map((v, idx) => ({
+      name: nonEmptyStr(v?.name, `VAL_${idx}`),
       value: Number.isSafeInteger(v?.value) ? v.value : idx,
     })),
   }));
 
-  const globals = (Array.isArray(model.globals) ? model.globals : []).map((g) => ({
-    va: formatHexVa(g?.va),
-    name: String(g?.name ?? `g_${formatHexVa(g?.va).slice(2)}`),
-    type: String(g?.type ?? 'uintptr_t'),
-  }));
+  const globals = (Array.isArray(model.globals) ? model.globals : []).map((g) => {
+    const va = formatHexVa(g?.va);
+    return {
+      va,
+      name: nonEmptyStr(g?.name, `g_${va.slice(2)}`),
+      type: nonEmptyStr(g?.type, 'uintptr_t'),
+    };
+  });
 
   return {
     schema: INTEROP_SCHEMA_ID,
@@ -616,7 +655,7 @@ export function exportDwarfSummaryJson(model = {}) {
         dataMemberLocation: Number.isSafeInteger(m?.offset) ? m.offset : 0,
         byteSize: Number.isSafeInteger(m?.size) ? m.size : 4,
         bitSize: Number.isSafeInteger(m?.bfWidth) && m.bfWidth > 0 ? m.bfWidth : undefined,
-        bitOffset: Number.isSafeInteger(m?.bfWidth) && m.bfWidth > 0 ? (m.bfLsb ?? 0) : undefined,
+        bitOffset: Number.isSafeInteger(m?.bfWidth) && m.bfWidth > 0 ? toSafeOffsetNumber(m.bfLsb, 0) : undefined,
       })),
     })),
     ...enums.map((e) => ({
@@ -670,6 +709,17 @@ export function validateDwarfSummaryJson(input) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
     return { valid: false, errors: ['DWARF summary must be a JSON object'], data: null };
   }
+  if (typeof input !== 'string') {
+    let serialized = '';
+    try {
+      serialized = JSON.stringify(data);
+    } catch (err) {
+      return { valid: false, errors: [`Invalid JSON object: ${err.message}`], data: null };
+    }
+    if (utf8ByteLength(serialized) > MAX_INTEROP_JSON_BYTES) {
+      return { valid: false, errors: ['DWARF summary exceeds size cap'], data: null };
+    }
+  }
   if (hasForbiddenKeys(data)) {
     return { valid: false, errors: ['Forbidden prototype-pollution key detected'], data: null };
   }
@@ -714,8 +764,9 @@ export function exportHexDbDeltaBundle(state = {}, options = {}) {
   const srcDelta = extractDeltaBody(state);
   const sha256 = String(state.fingerprint?.sha256 ?? state.binarySha256 ?? '');
   const binaryName = String(state.fingerprint?.name ?? state.binaryName ?? '');
-  const updatedAt = Number.isFinite(Number(options.updatedAt ?? state.updatedAt))
-    ? Number(options.updatedAt ?? state.updatedAt)
+  const rawUpdated = options.updatedAt ?? state.updatedAt;
+  const updatedAt = (rawUpdated !== null && rawUpdated !== undefined && rawUpdated !== '' && Number.isFinite(Number(rawUpdated)))
+    ? Number(rawUpdated)
     : Date.now();
 
   const delta = {
@@ -748,7 +799,7 @@ export function exportHexDbDeltaBundle(state = {}, options = {}) {
     fingerprint: {
       sha256: sha256 || null,
       name: binaryName || null,
-      architecture: state.fingerprint?.architecture ?? state.arch ?? null,
+      architecture: (() => { const a = state.fingerprint?.architecture ?? state.arch ?? null; return typeof a === 'bigint' ? a.toString() : a; })(),
     },
     updatedAt,
     delta,
@@ -924,6 +975,7 @@ export function importHexDbDeltaBundle(input) {
 
   const sha256 = String(d.fingerprint?.sha256 ?? d.binarySha256 ?? '');
   const binaryName = String(d.fingerprint?.name ?? d.binaryName ?? '');
+  const architecture = d.fingerprint?.architecture ?? d.arch ?? null;
   const namesObj = deepCloneSafe(body.names ?? body.renames ?? {});
 
   return {
@@ -935,7 +987,8 @@ export function importHexDbDeltaBundle(input) {
       version: HEXDB_DELTA_VERSION,
       binarySha256: sha256,
       binaryName,
-      fingerprint: { sha256: sha256 || null, name: binaryName || null },
+      fingerprint: { sha256: sha256 || null, name: binaryName || null, architecture },
+      resume: d.resume && typeof d.resume === 'object' ? deepCloneSafe(d.resume) : {},
       renames: namesObj,
       names: namesObj,
       comments: deepCloneSafe(body.comments ?? {}),
@@ -944,6 +997,7 @@ export function importHexDbDeltaBundle(input) {
       structs: Array.isArray(body.structs) ? deepCloneSafe(body.structs) : [],
       bookmarks: Array.isArray(body.bookmarks) ? deepCloneSafe(body.bookmarks) : [],
       patches: Array.isArray(body.patches) ? deepCloneSafe(body.patches) : [],
+      projectAnnotations: Array.isArray(body.projectAnnotations) ? deepCloneSafe(body.projectAnnotations) : [],
       displayHints: deepCloneSafe(body.displayHints ?? {}),
       manualSegments,
       funcChunks: Array.isArray(body.funcChunks) ? deepCloneSafe(body.funcChunks) : [],
@@ -1140,13 +1194,17 @@ export function importBinExport2(input) {
         demangledName: v.demangledName ?? '',
         type: v.type,
       })),
-      sections: data.section.map((s) => ({
-        address: `0x${(s.address ?? 0n).toString(16)}`,
-        size: Number(s.size ?? 0n),
-        flagR: s.flagR,
-        flagW: s.flagW,
-        flagX: s.flagX,
-      })),
+      sections: data.section.map((s) => {
+        const sz = s.size ?? 0n;
+        return {
+          address: `0x${(s.address ?? 0n).toString(16)}`,
+          size: sz <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(sz) : sz,
+          sizeHex: `0x${sz.toString(16)}`,
+          flagR: s.flagR,
+          flagW: s.flagW,
+          flagX: s.flagX,
+        };
+      }),
       libraries: data.library,
     };
     return { ok: true, errors: [], data, model };
@@ -1450,24 +1508,34 @@ export function renderExportInteropModal(controller, options = {}) {
     }
     const blob = new Blob([content], { type: meta.mime });
     const objectUrl = urlApi.createObjectURL(blob);
-    const link = doc.createElement('a');
-    link.href = objectUrl;
-    link.download = filename;
-    if (link.style) link.style.display = 'none';
-    if (doc.body && typeof doc.body.appendChild === 'function') {
-      doc.body.appendChild(link);
-    }
-    link.click?.();
-    link.remove?.();
-    if (typeof urlApi.revokeObjectURL === 'function') {
-      const timer = setTimeout(() => {
-        try {
-          urlApi.revokeObjectURL(objectUrl);
-        } catch {
-          // ignore revoke errors in teardown
+    let link = null;
+    let succeeded = false;
+    try {
+      link = doc.createElement('a');
+      link.href = objectUrl;
+      link.download = filename;
+      if (link.style) link.style.display = 'none';
+      if (doc.body && typeof doc.body.appendChild === 'function') {
+        doc.body.appendChild(link);
+      }
+      link.click?.();
+      succeeded = true;
+    } finally {
+      try { link?.remove?.(); } catch { recordFallback('export-interop:link_remove'); }
+      if (typeof urlApi.revokeObjectURL === 'function') {
+        if (!succeeded) {
+          try { urlApi.revokeObjectURL(objectUrl); } catch { recordFallback('export-interop:revoke_failed_download'); }
+        } else {
+          const timer = setTimeout(() => {
+            try {
+              urlApi.revokeObjectURL(objectUrl);
+            } catch {
+              // ignore revoke errors in teardown
+            }
+          }, 1000);
+          if (timer && typeof timer.unref === 'function') timer.unref();
         }
-      }, 1000);
-      if (timer && typeof timer.unref === 'function') timer.unref();
+      }
     }
   }, { signal });
   actions.appendChild(downloadBtn);

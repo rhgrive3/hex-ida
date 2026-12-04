@@ -65,6 +65,23 @@ function checkBalancedDelimiters(str) {
   return stack.length === 0;
 }
 
+function canonicalPhysicalReg(reg) {
+  const r = String(reg ?? '').trim().toLowerCase();
+  let m;
+  if ((m = /^[xw](\d{1,2})$/.exec(r))) return `arm64:gp:${m[1]}`;
+  if ((m = /^[bhsdqv](\d{1,2})$/.exec(r))) return `arm64:fp:${m[1]}`;
+  if ((m = /^(?:xmm|ymm|zmm)(\d{1,2})$/.exec(r))) return `x64:fp:${m[1]}`;
+  if ((m = /^r(\d{1,2})[dwb]?$/.exec(r))) return `x64:gp:r${m[1]}`;
+  if (/^(?:rax|eax|ax|al|ah)$/.test(r)) return 'x64:gp:ax';
+  if (/^(?:rbx|ebx|bx|bl|bh)$/.test(r)) return 'x64:gp:bx';
+  if (/^(?:rcx|ecx|cx|cl|ch)$/.test(r)) return 'x64:gp:cx';
+  if (/^(?:rdx|edx|dx|dl|dh)$/.test(r)) return 'x64:gp:dx';
+  if (/^(?:rsi|esi|si|sil)$/.test(r)) return 'x64:gp:si';
+  if (/^(?:rdi|edi|di|dil)$/.test(r)) return 'x64:gp:di';
+  if (/^(?:rbp|ebp|bp|bpl)$/.test(r)) return 'x64:gp:bp';
+  return r;
+}
+
 function validateUsercallLocation(locRaw) {
   const loc = String(locRaw ?? '').trim();
   if (!loc) return { ok: false, error: 'Empty @<...> register/stack location' };
@@ -77,12 +94,16 @@ function validateUsercallLocation(locRaw) {
     const parts = loc.split(':').map((p) => p.trim());
     if (parts.length !== 2) return { ok: false, error: `Invalid register pair: ${loc}` };
     const [hi, lo] = parts;
-    if (hi.toLowerCase() === lo.toLowerCase()) {
-      return { ok: false, error: `Duplicate register in pair: ${loc}` };
+    const armHi = VALID_ARM64_REG_RE.test(hi);
+    const armLo = VALID_ARM64_REG_RE.test(lo);
+    const x64Hi = VALID_X64_REG_RE.test(hi);
+    const x64Lo = VALID_X64_REG_RE.test(lo);
+    if (!((armHi && armLo) || (x64Hi && x64Lo))) {
+      return { ok: false, error: `Invalid or cross-architecture register pair: ${loc}` };
     }
-    const okHi = VALID_ARM64_REG_RE.test(hi) || VALID_X64_REG_RE.test(hi);
-    const okLo = VALID_ARM64_REG_RE.test(lo) || VALID_X64_REG_RE.test(lo);
-    if (!okHi || !okLo) return { ok: false, error: `Unknown register in pair: ${loc}` };
+    if (canonicalPhysicalReg(hi) === canonicalPhysicalReg(lo)) {
+      return { ok: false, error: `Duplicate physical register in pair: ${loc}` };
+    }
     return { ok: true, kind: 'pair', loc, regs: [hi.toLowerCase(), lo.toLowerCase()] };
   }
   if (VALID_ARM64_REG_RE.test(loc) || VALID_X64_REG_RE.test(loc)) {
@@ -126,7 +147,8 @@ function stripShiftedAnnotation(typeStr) {
 function validateSimpleTypeExpr(rawType) {
   const errors = [];
   const { cleaned, shifted } = stripShiftedAnnotation(rawType);
-  if (rawType.includes('__shifted') && shifted.length === 0) {
+  const shiftedMentionCount = (rawType.match(/__shifted\b/g) || []).length;
+  if (shiftedMentionCount > shifted.length) {
     errors.push('Malformed __shifted(Type, delta) annotation');
   }
   if (!cleaned) {
@@ -136,7 +158,7 @@ function validateSimpleTypeExpr(rawType) {
   if (UNSAFE_HTML_RE.test(cleaned)) {
     errors.push('Invalid characters (< or >) in C type');
   }
-  if (/[;{}?`$\\]/.test(cleaned)) {
+  if (/[^A-Za-z0-9_\s*[\](),.]/.test(cleaned)) {
     errors.push('Disallowed punctuation in C type expression');
   }
   if (!checkBalancedDelimiters(cleaned)) {
@@ -150,9 +172,19 @@ function validateSimpleTypeExpr(rawType) {
       errors.push(`Invalid array bound: [${dim}]`);
     }
   }
-  // Must contain at least one identifier token
-  const stripped = cleaned.replace(/[*[\]()\s,]/g, '');
-  if (!stripped || !/[A-Za-z_]/.test(stripped)) {
+  // Validate every non-bracket identifier token (allowing `...` for varargs)
+  const withoutArrays = cleaned.replace(/\[[^\]]*\]/g, ' ');
+  const tokens = withoutArrays.split(/[\s*(),]+/).filter(Boolean);
+  let hasIdent = false;
+  for (const tok of tokens) {
+    if (tok === '...') continue;
+    if (!C_IDENT_RE.test(tok)) {
+      errors.push(`Invalid C identifier token: ${tok}`);
+    } else {
+      hasIdent = true;
+    }
+  }
+  if (!hasIdent) {
     errors.push('Type expression must contain a valid C type name');
   }
   return {
@@ -229,8 +261,8 @@ export function validateCTypeSyntax(input, targetKind = 'local') {
       errors.push('Function signature must have form: ret_type name(arg_types...)');
       return { valid: false, normalized, errors };
     }
-    const header = sigBody.slice(0, openParenIdx).trim();
-    const argsBody = sigBody.slice(openParenIdx + 1, -1).trim();
+    let header = sigBody.slice(0, openParenIdx).trim();
+    let argsBody = sigBody.slice(openParenIdx + 1, -1).trim();
 
     if (purgeRaw != null) {
       const purgeBytes = Number.parseInt(purgeRaw, 0);
@@ -239,30 +271,81 @@ export function validateCTypeSyntax(input, targetKind = 'local') {
       }
     }
 
-    // Extract calling convention, function name, return type
-    const headerTokens = header.split(/\s+/).filter(Boolean);
     let cc = 'default';
-    const filteredTokens = [];
-    for (const tok of headerTokens) {
-      if (KNOWN_CALLING_CONVENTIONS.has(tok)) {
-        cc = tok;
-      } else if (!tok.startsWith('@LOC_')) {
-        filteredTokens.push(tok);
+    let fnNameRaw = '';
+    let retPart = '';
+
+    // Handle function-pointer-returning prototypes: e.g. `void (*signal(int, void (*)(int)))(int)`
+    let parsedFnPtrReturn = false;
+    if (header.endsWith(')')) {
+      let d = 0;
+      let innerOpen = -1;
+      for (let i = header.length - 1; i >= 0; i -= 1) {
+        if (header[i] === ')') d += 1;
+        else if (header[i] === '(') {
+          d -= 1;
+          if (d === 0) { innerOpen = i; break; }
+        }
+      }
+      if (innerOpen > 0) {
+        const retPrefix = header.slice(0, innerOpen).trim();
+        const innerDecl = header.slice(innerOpen + 1, -1).trim();
+        const outerRetArgs = argsBody;
+        if (innerDecl.startsWith('*') && innerDecl.endsWith(')')) {
+          let d2 = 0;
+          let fnArgsOpen = -1;
+          for (let i = innerDecl.length - 1; i >= 0; i -= 1) {
+            if (innerDecl[i] === ')') d2 += 1;
+            else if (innerDecl[i] === '(') {
+              d2 -= 1;
+              if (d2 === 0) { fnArgsOpen = i; break; }
+            }
+          }
+          if (fnArgsOpen > 0) {
+            const declHead = innerDecl.slice(1, fnArgsOpen).trim();
+            const declTokens = declHead.split(/\s+/).filter(Boolean);
+            const nameTokens = [];
+            for (const tok of declTokens) {
+              if (KNOWN_CALLING_CONVENTIONS.has(tok)) cc = tok;
+              else if (!tok.startsWith('@LOC_')) nameTokens.push(tok);
+            }
+            if (nameTokens.length === 1) {
+              fnNameRaw = nameTokens[0];
+              argsBody = innerDecl.slice(fnArgsOpen + 1, -1).trim();
+              retPart = `${retPrefix} (*)(${outerRetArgs})`;
+              parsedFnPtrReturn = true;
+            }
+          }
+        }
       }
     }
-    if (filteredTokens.length < 2) {
-      errors.push('Function signature requires both return type and function name');
-      return { valid: false, normalized, errors };
+
+    if (!parsedFnPtrReturn) {
+      // Extract calling convention, function name, return type
+      const headerTokens = header.split(/\s+/).filter(Boolean);
+      const filteredTokens = [];
+      for (const tok of headerTokens) {
+        if (KNOWN_CALLING_CONVENTIONS.has(tok)) {
+          cc = tok;
+        } else if (!tok.startsWith('@LOC_')) {
+          filteredTokens.push(tok);
+        }
+      }
+      if (filteredTokens.length < 2) {
+        errors.push('Function signature requires both return type and function name');
+        return { valid: false, normalized, errors };
+      }
+      const lastTok = filteredTokens[filteredTokens.length - 1];
+      const starMatch = /^(\*+)(.*)$/.exec(lastTok);
+      const leadingStars = starMatch ? starMatch[1] : '';
+      fnNameRaw = starMatch ? starMatch[2] : lastTok;
+      const retBase = filteredTokens.slice(0, -1).join(' ');
+      retPart = leadingStars ? `${retBase} ${leadingStars}` : retBase;
     }
-    const lastTok = filteredTokens[filteredTokens.length - 1];
-    const starMatch = /^(\*+)(.*)$/.exec(lastTok);
-    const leadingStars = starMatch ? starMatch[1] : '';
-    const fnNameRaw = starMatch ? starMatch[2] : lastTok;
+
     if (!C_IDENT_RE.test(fnNameRaw)) {
       errors.push(`Invalid function name: ${fnNameRaw}`);
     }
-    const retBase = filteredTokens.slice(0, -1).join(' ');
-    const retPart = leadingStars ? `${retBase} ${leadingStars}` : retBase;
     const retCheck = validateSimpleTypeExpr(retPart);
     if (!retCheck.valid) errors.push(...retCheck.errors);
 
@@ -289,8 +372,9 @@ export function validateCTypeSyntax(input, targetKind = 'local') {
               ? info.regs
               : [info.loc.toLowerCase()];
             for (const key of regs) {
-              if (seenRegs.has(key)) errors.push(`Duplicate ABI register: ${key}`);
-              seenRegs.add(key);
+              const phys = canonicalPhysicalReg(key);
+              if (seenRegs.has(phys)) errors.push(`Duplicate ABI register: ${key}`);
+              seenRegs.add(phys);
             }
           }
           return '';
@@ -369,13 +453,13 @@ export function buildNotesTypeSlots(va, validationResult) {
   if (!validationResult?.valid || !validationResult.parsed) return slots;
   const p = validationResult.parsed;
   if (p.kind === 'function') {
-    slots[`fn:${vaKey}:ret`] = String(p.ret ?? 'void').slice(0, MAX_SLOT_VALUE_LEN);
-    slots[`fn:${vaKey}:cc`] = String(p.cc ?? 'default').slice(0, MAX_SLOT_VALUE_LEN);
+    slots[`fn:${vaKey}:ret`] = String(p.ret ?? 'void');
+    slots[`fn:${vaKey}:cc`] = String(p.cc ?? 'default');
     for (let i = 0; i < (p.args?.length ?? 0); i += 1) {
-      slots[`fn:${vaKey}:arg${i}`] = String(p.args[i]).slice(0, MAX_SLOT_VALUE_LEN);
+      slots[`fn:${vaKey}:arg${i}`] = String(p.args[i]);
     }
   } else {
-    slots[`type:${vaKey}`] = String(validationResult.normalized).slice(0, MAX_SLOT_VALUE_LEN);
+    slots[`type:${vaKey}`] = String(validationResult.normalized);
   }
   return slots;
 }

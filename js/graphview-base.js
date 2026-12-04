@@ -112,7 +112,14 @@ export function renderGraph(nodes, edges, opts) {
     const start = p.y + PAD_Y + (n.title ? LINE_H + 12 : 12);
     (n.lines || []).slice(0, MAX_LINES).forEach((text, i) => {
       const t = svgEl('text', { x: p.x + PAD_X, y: start + i * LINE_H, class: 'g-line' });
-      t.textContent = text.length > MAX_CHARS ? text.slice(0, MAX_CHARS - 1) + '…' : text;
+      const s = String(text ?? '');
+      if (s.length > MAX_CHARS) {
+        let end = MAX_CHARS - 1;
+        if (end > 0) { const c = s.charCodeAt(end - 1); if (c >= 0xd800 && c <= 0xdbff) end--; }
+        t.textContent = s.slice(0, end) + '…';
+      } else {
+        t.textContent = s;
+      }
       g.append(t);
     });
     if ((n.lines || []).length > MAX_LINES) {
@@ -187,15 +194,21 @@ function attachPanZoom(wrap, svg, layout) {
 
   const zoomTo = (next, cx, cy) => {
     pendingZoom = null;
+    if (!Number.isFinite(next)) return;
     const box = wrap.getBoundingClientRect();
-    const px = (cx == null ? box.width / 2 : cx - box.left);
-    const py = (cy == null ? box.height / 2 : cy - box.top);
+    const safeCx = Number.isFinite(cx) ? cx : null;
+    const safeCy = Number.isFinite(cy) ? cy : null;
+    const px = (safeCx == null ? box.width / 2 : safeCx - box.left);
+    const py = (safeCy == null ? box.height / 2 : safeCy - box.top);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) return;
     const gx = (wrap.scrollLeft + px) / scale;
     const gy = (wrap.scrollTop + py) / scale;
     scale = Math.max(MIN, Math.min(MAX, next));
     apply();
-    wrap.scrollLeft = gx * scale - px;
-    wrap.scrollTop = gy * scale - py;
+    const nextLeft = gx * scale - px;
+    const nextTop = gy * scale - py;
+    if (Number.isFinite(nextLeft)) wrap.scrollLeft = nextLeft;
+    if (Number.isFinite(nextTop)) wrap.scrollTop = nextTop;
   };
 
   const flushFrame = () => {
@@ -206,8 +219,8 @@ function attachPanZoom(wrap, svg, layout) {
       zoomTo(z.nextScale, z.cx, z.cy);
     }
     if (pendingPanX || pendingPanY) {
-      wrap.scrollLeft += pendingPanX;
-      wrap.scrollTop += pendingPanY;
+      if (Number.isFinite(pendingPanX)) wrap.scrollLeft += pendingPanX;
+      if (Number.isFinite(pendingPanY)) wrap.scrollTop += pendingPanY;
       pendingPanX = 0;
       pendingPanY = 0;
     }
@@ -477,9 +490,10 @@ export function cfgGraph(model, opts) {
 
   const edges = [];
   const backEdges = new Set((model.backEdges || []).map((e) => `${e.from}:${e.to}`));
+  const blockByIndex = new Map(blocks.map((b) => [b.index, b]));
   const isBackEdge = (fromBlock, toBlock, terminalRow) => {
     if (toBlock == null || toBlock < 0) return false;
-    const target = blocks[toBlock];
+    const target = blockByIndex.get(toBlock);
     return !!target && backEdges.has(`${terminalRow}:${target.startRow}`);
   };
   for (const b of blocks) {
@@ -518,8 +532,8 @@ export function cfgGraph(model, opts) {
  */
 export function callGraph(program, symbols, addr, opts) {
   const o = opts || {};
-  const depth = o.depth || 1;
-  const limit = o.limit || 8;
+  const depth = o.depth ?? 1;
+  const limit = o.limit ?? 8;
   const label = o.label || ((a) => (symbols && symbols.nameAt(a)) || 'sub_' + a.toString(16).toUpperCase());
 
   const nodes = [];

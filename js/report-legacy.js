@@ -70,8 +70,8 @@ export function buildFunctionReport(opts) {
   const completeness = completenessOf(program);
 
   const startAddr = model.startAddress != null ? model.startAddress
-    : (region ? region.vmAddr + BigInt(model.startRow) * 4n : null);
-  const endAddr = region ? region.vmAddr + BigInt(model.endRow) * 4n : null;
+    : (region && model.startRow != null ? region.vmAddr + BigInt(model.startRow) * 4n : null);
+  const endAddr = region && model.endRow != null ? region.vmAddr + BigInt(model.endRow) * 4n : null;
   const rowOfAddress = region
     ? (a) => {
       if (a == null) return null;

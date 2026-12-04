@@ -28,7 +28,8 @@ const C_TOKEN = /(\/\*[\s\S]*?(?:\*\/|$)|\/\/.*$)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'
 const C_TOKEN_CLASS = ['tok-cmt', 'tok-str', 'tok-pp', 'tok-num', 'tok-kw', 'tok-type', 'tok-internal', 'tok-fn', 'tok-id'];
 const CMT_ADDR_RE = /^(\/\*\s*(?:block|entry|case)\s+)(0x[0-9a-fA-F]+)(\s*\*\/)$/;
 
-export function appendHighlighted(row, content, { isSig = false, resolveCallee = null, onOpenCallee = null, onOpenAddress = null, onBookmarkAddress = null, text = null, commentState = null } = {}) {
+export function appendHighlighted(row, content, opts = {}) {
+  const { isSig = false, resolveCallee = null, onOpenCallee = null, onOpenAddress = null, onBookmarkAddress = null, text = null, commentState = null } = (opts && typeof opts === 'object') ? opts : {};
   const txt = typeof text === 'function' ? text : ((_ja, en) => en);
   let last = 0;
   if (commentState?.inBlockComment) {
@@ -128,7 +129,8 @@ export function appendHighlighted(row, content, { isSig = false, resolveCallee =
   if (last < content.length) row.append(h('span', null, content.slice(last)));
 }
 
-export function attachTokenHighlight(codeEl, { onHighlightChange } = {}) {
+export function attachTokenHighlight(codeEl, opts = {}) {
+  const { onHighlightChange } = (opts && typeof opts === 'object') ? opts : {};
   const notifyChange = typeof onHighlightChange === 'function' ? onHighlightChange : null;
   if (!codeEl || typeof codeEl.addEventListener !== 'function') {
     return {
@@ -455,7 +457,8 @@ function navigationWitness(record) {
  * The outer AnalysisQueryAPI snapshot and the inner IR snapshot are distinct:
  * the former guards the lifetime of the latter's immutable query projection.
  */
-export function createDecompilerNavigation(query, { currentSnapshot, isCurrent = () => true, signal } = {}) {
+export function createDecompilerNavigation(query, opts = {}) {
+  const { currentSnapshot, isCurrent = () => true, signal } = (opts && typeof opts === 'object') ? opts : {};
   const result = query?.value;
   const map = result?.renderProvenance;
   let reason = null;
@@ -577,6 +580,7 @@ export function createDecompilerNavigation(query, { currentSnapshot, isCurrent =
 let provenanceViewSeq = 0;
 
 export function createDecompilerProvenanceView(query, options = {}) {
+  options = (options && typeof options === 'object') ? options : {};
   const text = options.text ?? ((_ja, en) => en);
   const navigation = createDecompilerNavigation(query, options);
   const root = h('div', 'ui-decompiler-provenance');

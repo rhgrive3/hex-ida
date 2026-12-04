@@ -697,6 +697,11 @@ export class App {
   dispose() {
     this._lifecycleController?.abort('app-disposed');
     this._openSequence = (this._openSequence || 0) + 1;
+    this.store?.set?.({ fileLoading: false });
+    this.dom?.app?.classList?.remove?.('is-file-loading');
+    this.dom?.app?.removeAttribute?.('aria-busy');
+    if (typeof document !== 'undefined') document.body?.classList?.remove?.('is-file-loading');
+    this.setBusy?.(false);
     clearTimeout(this._welcomeTimer);
     this._welcomeTimer = null;
     clearTimeout(this._resizeTimer);
@@ -1980,16 +1985,20 @@ export class App {
       const st = String(stages[id]?.status || 'idle');
       let part = 0;
       if (st === 'running') {
-        const done = Number(stages[id]?.completed || 0);
-        const total = Number(stages[id]?.total || 0);
-        part = total > 0 ? Math.max(0.05, Math.min(0.95, done / total)) : 0.05;
-      } else if (st !== 'idle') {
+        const rawDone = Number(stages[id]?.completed ?? 0);
+        const done = Number.isFinite(rawDone) ? Math.max(0, rawDone) : 0;
+        const rawTotal = Number(stages[id]?.total ?? 0);
+        const total = Number.isFinite(rawTotal) ? rawTotal : 0;
+        const ratio = total > 0 ? done / total : NaN;
+        part = Number.isFinite(ratio) ? Math.max(0.05, Math.min(0.95, ratio)) : 0.05;
+      } else if (st === 'done' || st === 'complete' || st === 'completed' || st === 'skipped') {
         part = 1;
       }
       sum += part;
       return { id, label, status: st };
     });
-    return { items, fraction: Math.max(0, Math.min(1, sum / order.length)) };
+    const rawFraction = sum / order.length;
+    return { items, fraction: Number.isFinite(rawFraction) ? Math.max(0, Math.min(1, rawFraction)) : 0 };
   }
 
   _renderAutoHudSteps(items) {
@@ -2079,7 +2088,9 @@ export class App {
       this.dom.stAutoCancel.setAttribute('aria-label', pick('バックグラウンド解析を停止', 'Stop background analysis'));
     }
     const view = this._autoAnalysisStageView(state);
-    const fraction = Math.max(this._autoHudMaxFraction || 0, model.done ? 1 : view.fraction);
+    const prevMax = Number.isFinite(this._autoHudMaxFraction) ? Math.max(0, Math.min(1, this._autoHudMaxFraction)) : 0;
+    const nextFraction = Number.isFinite(view.fraction) ? Math.max(0, Math.min(1, view.fraction)) : 0;
+    const fraction = Math.max(prevMax, model.done ? 1 : nextFraction);
     this._autoHudMaxFraction = fraction;
     if (this.dom.stAutoFill?.style) {
       this.dom.stAutoFill.style.width = `${Math.round(fraction * 100)}%`;
@@ -3367,7 +3378,8 @@ export class App {
     if (!file || this._lifecycleController?.signal?.aborted) return;
     void this.flushDeltaSave();
     void this.persistAnalysisSession();
-    if (file.size === 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText')); return; }
+    const fileSize = Number(file.size);
+    if (!Number.isFinite(fileSize) || fileSize <= 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText')); return; }
     const sampleOpen = !!(opts && opts.sample);
     const restoredOpen = !!(opts && opts.restored);
     this.workspace?.autosave({ immediate: true });

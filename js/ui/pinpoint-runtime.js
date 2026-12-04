@@ -192,6 +192,8 @@ export function createPinpointWorkerClient({
     if (typeof idleTimer?.unref === 'function') idleTimer.unref();
   };
 
+  const MAX_CONSECUTIVE_WORKER_FAILURES = 3;
+  let consecutiveFailures = 0;
   let drainQueue = () => {};
 
   const terminateWorker = (reasonError, { rejectQueued = false } = {}) => {
@@ -236,6 +238,7 @@ export function createPinpointWorkerClient({
       if (!activeEntry || activeEntry.id !== data.id) return;
       const entry = activeEntry;
       activeEntry = null;
+      consecutiveFailures = 0;
       entry.cleanup();
       if (data.ok) {
         if (data.result?.model) hydrateModelBlockOfRow(data.result.model);
@@ -247,12 +250,16 @@ export function createPinpointWorkerClient({
     };
     const handleError = (event) => {
       if (worker !== created) return;
+      consecutiveFailures += 1;
       const msg = event?.message || event?.error?.message || 'Pinpoint worker runtime error.';
-      terminateWorker(markWorkerFallbackError(new Error(msg)));
+      const rejectQueued = consecutiveFailures >= MAX_CONSECUTIVE_WORKER_FAILURES;
+      terminateWorker(markWorkerFallbackError(new Error(msg)), { rejectQueued });
     };
     const handleMessageError = () => {
       if (worker !== created) return;
-      terminateWorker(markWorkerFallbackError(new Error('Pinpoint worker message deserialization error.')));
+      consecutiveFailures += 1;
+      const rejectQueued = consecutiveFailures >= MAX_CONSECUTIVE_WORKER_FAILURES;
+      terminateWorker(markWorkerFallbackError(new Error('Pinpoint worker message deserialization error.')), { rejectQueued });
     };
     if (typeof created.addEventListener === 'function') {
       created.addEventListener('message', handleMessage);
@@ -282,6 +289,11 @@ export function createPinpointWorkerClient({
       } catch (err) {
         entry.cleanup();
         entry.reject(err);
+        continue;
+      }
+      if (entry.signal?.aborted) {
+        entry.cleanup();
+        entry.reject(abortError(entry.signal));
         continue;
       }
       activeEntry = entry;
