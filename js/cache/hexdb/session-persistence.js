@@ -201,7 +201,7 @@ function makeEmptyTombstones() {
 }
 
 function makeZeroCounts() {
-  return { renames: 0, types: 0, comments: 0, vars: 0, bookmarks: 0, v2Delta: 0 };
+  return { renames: 0, types: 0, comments: 0, bookmarks: 0, v2Delta: 0 };
 }
 
 function mergeV2DeltaNonDestructive(current, incoming) {
@@ -732,6 +732,7 @@ export class HexDbSessionPersistence {
 
   applySessionSnapshot(snapshot, { binaryKey = this._binaryKey } = {}) {
     const counts = makeZeroCounts();
+    let restoredVars = 0;
     if (this._disposed || !isPlainObject(snapshot) || snapshot.version !== SESSION_SCHEMA_VERSION) {
       return { restored: false, counts };
     }
@@ -810,7 +811,7 @@ export class HexDbSessionPersistence {
               if (typeof v !== 'string' || !v) continue;
               if (!canApplyEntry('vars', k) || notes.vars.has(k)) continue;
               notes.vars.set(k, v);
-              counts.vars++;
+              restoredVars++;
             }
           }
           if (notes.types instanceof Map && isPlainObject(snapNotes.types)) {
@@ -892,7 +893,7 @@ export class HexDbSessionPersistence {
       this._isRestoring = false;
     }
 
-    const total = counts.renames + counts.types + counts.comments + counts.vars + counts.bookmarks + counts.v2Delta;
+    const total = counts.renames + counts.types + counts.comments + restoredVars + counts.bookmarks + counts.v2Delta;
     if (total > 0) {
       this._emitRestoredEvent(key, counts);
       return { restored: true, counts };

@@ -100,8 +100,9 @@ self.onmessage = async (e) => {
   }
   const reqEpoch = hasEpoch ? msg.epoch : currentEpoch;
   const isOpen = msg.t === 'open';
-  if (isOpen && hasEpoch) {
-    currentEpoch = reqEpoch;
+  if (isOpen) {
+    currentEpoch = msg.epoch;
+    if (!hasEpoch) currentEpoch = reqEpoch;
   }
   const reqKey = msg.id != null ? requestKey(reqEpoch, msg.id) : null;
   const scheduledEntry = { id: msg.id, epoch: reqEpoch, key: reqKey, cancelled: false };
