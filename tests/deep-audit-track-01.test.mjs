@@ -92,6 +92,7 @@ test('N1-1: every js/ worker referenced via new URL(..., import.meta.url) is reg
   );
 
   for (const required of [
+    'js/platform/engine-worker.js',
     'js/diff/worker.js',
     'js/il2cpp-worker.js',
     'js/ui/dyld-runtime-worker.js',
@@ -110,6 +111,17 @@ test('N1-1: newly registered module workers bundle cleanly under standard graph 
   ]) {
     const output = await bundle(entry, { format: 'esm', graph: 'standard' });
     assert.ok(Buffer.isBuffer(output) && output.byteLength > 0, `Expected non-empty ESM bundle for ${entry}`);
+  }
+});
+
+test('Engine Worker IIFE and RPC client bundle without a Node module dependency', async () => {
+  for (const entry of ['js/platform/engine-worker.js', 'js/platform/engine-worker-client.js']) {
+    const output = await bundle(entry, {
+      format: 'iife',
+      graph: 'standard',
+      stripInlineHexEngineWasm: true,
+    });
+    assert.ok(Buffer.isBuffer(output) && output.byteLength > 0, `Expected non-empty IIFE for ${entry}`);
   }
 });
 

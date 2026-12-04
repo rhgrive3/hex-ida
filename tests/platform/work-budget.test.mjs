@@ -71,8 +71,10 @@ test('child is capped by its own units and by the parent remaining', () => {
   assert.equal(small.exhausted, true);
   assert.equal(small.spend(0), false, 'exhausted child spend(0) returns false');
   assert.equal(small.spend(), false, 'child over its own cap');
-  assert.equal(parent.used, 9, 'failed child spend still counts into parent');
-  assert.equal(parent.exhausted, false);
+  assert.equal(small.used, 3, 'caller retains the failed attempt for diagnostics');
+  assert.equal(parent.used, 8, 'rejected child cost is not paid by its parent');
+  assert.equal(all.spend(2), true, 'sibling can still use the remaining units');
+  assert.equal(parent.exhausted, true);
 });
 
 test('parent exhaustion propagates to children and _parent constructor option works', () => {
@@ -85,7 +87,8 @@ test('parent exhaustion propagates to children and _parent constructor option wo
   assert.equal(b.exhausted, true, 'sibling sees the exhausted parent');
   assert.equal(b.remaining, 0);
   assert.equal(b.spend(0), false, 'spend(0) fails when parent is exhausted');
-  assert.equal(b.spend(), false, 'spend fails because the parent is over');
+  assert.equal(b.spend(), false, 'spend fails because the parent is exhausted');
+  assert.equal(parent.used, 5, 'the failed charge does not overrun the ancestor');
   const grandchild = b.child(3);
   assert.equal(grandchild.units, 0);
   assert.equal(grandchild.exhausted, true);
@@ -99,6 +102,26 @@ test('grandchild spend counts through every ancestor', () => {
   assert.deepEqual([leaf.used, mid.used, root.used], [7, 7, 7]);
   assert.equal(root.spend(3), true);
   assert.deepEqual([leaf.used, mid.used, root.used], [7, 7, 10], 'parent spend does not count into children');
+});
+
+test('a spend rejected by an ancestor never charges an intermediate budget', () => {
+  const root = new WorkBudget({ units: 4 });
+  const parent = root.child();
+  const leaf = parent.child();
+  root.spend(3);
+  assert.equal(leaf.spend(2), false);
+  assert.deepEqual([root.used, parent.used, leaf.used], [3, 0, 2]);
+  assert.equal(parent.child().spend(), true);
+  assert.deepEqual([root.used, parent.used], [4, 1]);
+});
+
+test('a fractional child charge uses the same arithmetic as a direct parent charge', () => {
+  const root = new WorkBudget({ units: 1 });
+  const child = root.child();
+  assert.equal(root.spend(0.9), true);
+  assert.equal(child.spend(0.1), true);
+  assert.equal(root.used, 1);
+  assert.equal(child.used, 0.1);
 });
 
 test('abort: spend and throwIfAborted throw AbortError with the reason; child shares the signal', () => {
@@ -175,7 +198,7 @@ test('determinism: same spends give the same JSON', () => {
     return JSON.stringify([root, kid]);
   };
   assert.equal(run(), run());
-  assert.equal(run(), '[{"units":17,"used":13,"exhausted":false},{"units":5,"used":9,"exhausted":true}]');
+  assert.equal(run(), '[{"units":17,"used":9,"exhausted":false},{"units":5,"used":9,"exhausted":true}]');
 });
 
 test('source never reads a clock or schedules timers', () => {

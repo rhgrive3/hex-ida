@@ -305,7 +305,8 @@ async function autoBindWorkerHost() {
 
   if (typeof process !== 'undefined' && process.versions?.node) {
     try {
-      const wt = await import('node:worker_threads');
+      // This branch is Node-only; the protected IIFE has no Node imports.
+      const wt = process.getBuiltinModule('node:worker_threads');
       if (!wt.isMainThread && wt.parentPort) {
         engineWorkerHostActive = true;
         syncEngineWorkerFlag();

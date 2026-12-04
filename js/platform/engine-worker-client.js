@@ -63,7 +63,9 @@ async function createDefaultWorkerAdapter() {
   }
 
   if (typeof process !== 'undefined' && process.versions?.node) {
-    const { Worker: NodeWorker } = await import('node:worker_threads');
+    // Node 22+ provides this lookup without making worker_threads a
+    // module import that the protected browser bundle must resolve.
+    const { Worker: NodeWorker } = process.getBuiltinModule('node:worker_threads');
     const w = new NodeWorker(workerUrl);
     return {
       postMessage: (msg, transfer) => w.postMessage(msg, transfer || []),
