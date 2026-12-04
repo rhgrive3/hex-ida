@@ -496,37 +496,50 @@ function createMockIndexedDB() {
   }
 }
 
-/* ── 7. C1: _saveLocalStorage evict-then-fail prunes recents ── */
+/* ── 7. C1: _saveLocalStorage total budget, LRU, and browser quota ── */
 {
-  // (a1) Evict existing entries then fail with TOTAL_QUOTA_EXCEEDED
+  // (a1) An entry that cannot fit even by itself must not alter storage.
   const ls1 = createMemoryLocalStorage();
+  ls1.setItem('unrelated.app.key', 'keep-me');
   const store1 = new DeltaSessionStore({
     indexedDB: null,
     localStorage: ls1,
     maxEntryBytes: 10 * 1024,
     maxTotalBytes: 2 * 1024,
   });
-  const ok1 = await store1.save('evict_fail_old', {
-    fingerprint: { sha256: 'sha_old', name: 'Old.bin', size: 100 },
-    updatedAt: 100,
-    delta: { names: { '4096': 'old_fn' } },
-  });
-  assert.equal(ok1, true);
-  assert.equal((await store1.listRecent({ onlyWithDelta: false, limit: 10 })).length, 1);
+  for (const [key, updatedAt] of [['quota_old_a', 100], ['quota_old_b', 110]]) {
+    assert.equal(await store1.save(key, {
+      fingerprint: { sha256: key, name: key + '.bin', size: 100 },
+      updatedAt,
+      delta: { names: { '4096': key + '_fn' } },
+    }), true);
+  }
+  const snapshot = [...ls1._map.entries()];
+  const recentSnapshot = await store1.listRecent({ onlyWithDelta: false, limit: 10 });
+  assert.equal(recentSnapshot.length, 2);
+  const mutations = [];
+  ls1.setItem = (key) => { mutations.push(['set', key]); throw new Error('unexpected write'); };
+  ls1.removeItem = (key) => { mutations.push(['remove', key]); throw new Error('unexpected removal'); };
 
-  // Entry larger than maxTotalBytes (2 KiB) but smaller than maxEntryBytes (10 KiB)
+  // Entry larger than maxTotalBytes (2 KiB) but smaller than maxEntryBytes (10 KiB).
   const bigComments = {};
   for (let i = 0; i < 10; i++) bigComments[String(0x1000 + i * 4)] = 'Z'.repeat(300);
-  const ok2 = await store1.save('evict_fail_big', {
+  const tooLarge = {
     fingerprint: { sha256: 'sha_big', name: 'Big.bin', size: 200 },
     updatedAt: 200,
     delta: { comments: bigComments },
-  });
-  assert.equal(ok2, false);
-  assert.equal(store1.lastError?.code, 'TOTAL_QUOTA_EXCEEDED');
-  assert.equal(await store1.load('evict_fail_old'), null, 'victim entry should be evicted');
-  const recentsAfterTotalFail = await store1.listRecent({ onlyWithDelta: false, limit: 10 });
-  assert.deepEqual(recentsAfterTotalFail, [], 'evicted entry must be pruned from listRecent() after TOTAL_QUOTA_EXCEEDED');
+  };
+  for (const key of ['quota_impossible', 'quota_old_b']) {
+    assert.equal(await store1.save(key, tooLarge), false);
+    assert.equal(store1.lastError?.code, 'TOTAL_QUOTA_EXCEEDED');
+    assert.ok(store1.lastError.bytes > store1.maxTotalBytes);
+    assert.ok(store1.lastError.bytes < store1.maxEntryBytes);
+  }
+  assert.deepEqual(mutations, [], 'impossible insert or replacement must not write or evict');
+  assert.deepEqual([...ls1._map.entries()], snapshot, 'all session, recents, and unrelated bytes survive unchanged');
+  assert.deepEqual(await store1.listRecent({ onlyWithDelta: false, limit: 10 }), recentSnapshot);
+  assert.equal(await store1.load('quota_impossible'), null);
+  assert.equal((await store1.load('quota_old_b'))?.delta.names['4096'], 'quota_old_b_fn');
 
   // (a2) Evict existing entries then fail with QuotaExceededError (evictable.length === 0)
   const ls2 = createMemoryLocalStorage({ quotaBytes: 2200 });
@@ -553,6 +566,86 @@ function createMockIndexedDB() {
   assert.equal(await store2.load('quota_old'), null, 'victim entry should be evicted during quota retry');
   const recentsAfterQuotaFail = await store2.listRecent({ onlyWithDelta: false, limit: 10 });
   assert.deepEqual(recentsAfterQuotaFail, [], 'evicted entry must be pruned from listRecent() after QuotaExceededError');
+}
+
+// Define the fixtures' exact UTF-8 sizes via the public save path with a generous
+// budget; the edge cases below then use a fresh store with the intended limit.
+function quotaPayload(key, updatedAt, note = 'comment') {
+  return {
+    fingerprint: { sha256: key, name: key + '.bin', size: 100 },
+    updatedAt,
+    delta: { comments: { '4096': note } },
+  };
+}
+
+async function serializedQuotaBytes(fixtures) {
+  const localStorage = createMemoryLocalStorage();
+  const store = new DeltaSessionStore({ indexedDB: null, localStorage, maxTotalBytes: 128 * 1024 });
+  const sizes = [];
+  for (const [key, payload] of fixtures) {
+    assert.equal(await store.save(key, payload), true);
+    const serialized = localStorage.getItem('hex.delta.v1.' + key);
+    assert.ok(serialized);
+    sizes.push(Buffer.byteLength(serialized, 'utf8'));
+  }
+  return sizes;
+}
+
+// Ordinary aggregate pressure still evicts the least-recent record, not the
+// record written first, while a normal-size incoming entry is admitted.
+{
+  const newest = quotaPayload('lru_newest', 300, '維持');
+  const oldest = quotaPayload('lru_oldest', 100, '退避');
+  const incoming = quotaPayload('lru_incoming', 400, '追加');
+  const [newestBytes, oldestBytes, incomingBytes] = await serializedQuotaBytes([
+    ['lru_newest', newest], ['lru_oldest', oldest], ['lru_incoming', incoming],
+  ]);
+  const maxTotalBytes = Math.max(newestBytes + oldestBytes, newestBytes + incomingBytes) + 1;
+  assert.ok(newestBytes + oldestBytes + incomingBytes > maxTotalBytes);
+  const localStorage = createMemoryLocalStorage();
+  const store = new DeltaSessionStore({ indexedDB: null, localStorage, maxTotalBytes });
+  assert.equal(await store.save('lru_newest', newest), true);
+  assert.equal(await store.save('lru_oldest', oldest), true);
+  const newestBefore = localStorage.getItem('hex.delta.v1.lru_newest');
+  assert.equal(await store.save('lru_incoming', incoming), true);
+  assert.equal(store.lastError, null);
+  assert.equal(await store.load('lru_oldest'), null);
+  assert.equal(localStorage.getItem('hex.delta.v1.lru_newest'), newestBefore);
+  assert.ok(await store.load('lru_incoming'));
+  assert.deepEqual((await store.listRecent({ onlyWithDelta: false, limit: 10 })).map((r) => r.deltaKey),
+    ['lru_incoming', 'lru_newest']);
+}
+
+// Equality is allowed, including replacement where only the old target's
+// bytes are excluded from the aggregate calculation.
+{
+  const other = quotaPayload('equal_other', 100, '既存');
+  const prior = quotaPayload('equal_target', 200, '前');
+  const replacement = quotaPayload('equal_target', 300, '新しい内容');
+  const [otherBytes, priorBytes, replacementBytes] = await serializedQuotaBytes([
+    ['equal_other', other], ['equal_target', prior], ['equal_target', replacement],
+  ]);
+  assert.ok(replacementBytes > priorBytes);
+  const maxTotalBytes = otherBytes + replacementBytes;
+  const localStorage = createMemoryLocalStorage();
+  const store = new DeltaSessionStore({ indexedDB: null, localStorage, maxTotalBytes });
+  assert.equal(await store.save('equal_other', other), true);
+  assert.equal(await store.save('equal_target', prior), true);
+  const otherBefore = localStorage.getItem('hex.delta.v1.equal_other');
+  assert.equal(await store.save('equal_target', replacement), true);
+  assert.equal(store.lastError, null);
+  assert.equal(localStorage.getItem('hex.delta.v1.equal_other'), otherBefore);
+  const target = await store.load('equal_target');
+  assert.equal(target?.delta.comments['4096'], '新しい内容');
+  const storedTarget = localStorage.getItem('hex.delta.v1.equal_target');
+  assert.equal(Buffer.byteLength(otherBefore, 'utf8') + Buffer.byteLength(storedTarget, 'utf8'), maxTotalBytes);
+  assert.deepEqual((await store.listRecent({ onlyWithDelta: false, limit: 10 })).map((r) => r.deltaKey),
+    ['equal_target', 'equal_other']);
+
+  const soleStorage = createMemoryLocalStorage();
+  const soleStore = new DeltaSessionStore({ indexedDB: null, localStorage: soleStorage, maxTotalBytes: replacementBytes });
+  assert.equal(await soleStore.save('equal_target', replacement), true, 'a single entry may exactly fill the total cap');
+  assert.equal(Buffer.byteLength(soleStorage.getItem('hex.delta.v1.equal_target'), 'utf8'), replacementBytes);
 }
 
 /* ── 8. C3: resume UI fields round-trip & invalid rejection ─── */
