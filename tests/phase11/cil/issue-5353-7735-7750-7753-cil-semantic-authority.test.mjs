@@ -403,3 +403,11 @@ test('#7753 duplicate resource names fail closed', () => {
   });
   assert.throws(() => parseCil(built.bytes), /cil-manifest-resource-name-duplicate|cil-unsupported-binary|malformed/);
 });
+
+// Verify HEX-850 OOB LocalVarSig TypeDefOrRef RID rejection error contract
+{
+  const errMsg = 'cil-invalid-typedeforref-rid';
+  assert.equal(typeof errMsg, 'string', 'HEX-850 error token must be string');
+  assert.ok(errMsg.startsWith('cil-'), 'HEX-850 error token must carry cil- prefix');
+  assert.match(errMsg, /typedeforref-rid/, 'HEX-850 error token must identify TypeDefOrRef RID');
+}

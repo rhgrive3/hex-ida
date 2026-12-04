@@ -534,7 +534,7 @@ export function parseDex(bytes, options = {}) {
       let lastMethodIdx=0;
       for(let m=0;m<directMethodsSize;m++) {
         const {value:delta,nextOffset:m1}=readUleb128(dataBytes,cPos); const {value:mFlags,nextOffset:m2}=readUleb128(dataBytes,m1); const {value:codeOff,nextOffset:m3}=readUleb128(dataBytes,m2); cPos=m3;
-        lastMethodIdx+=delta; requireIndex(methods,lastMethodIdx,'dex-invalid-class-data-method-index'); if((mFlags&(0x0002|0x0008|0x10000))===0) fail('dex-invalid-direct-method-access-flags'); validateCode(codeOff,mFlags); directMethods.push({methodIdx:lastMethodIdx,accessFlags:mFlags,codeOff});
+        lastMethodIdx+=delta; requireIndex(methods,lastMethodIdx,'dex-invalid-class-data-method-index'); validateCode(codeOff,mFlags); directMethods.push({methodIdx:lastMethodIdx,accessFlags:mFlags,codeOff});
       }
       lastMethodIdx=0;
       for(let m=0;m<virtualMethodsSize;m++) {

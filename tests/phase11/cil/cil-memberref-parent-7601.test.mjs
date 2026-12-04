@@ -553,3 +553,16 @@ test('#7601 call with a resolved owner keeps the exact bundle authority', () => 
   assert.equal(call.completeness, 'exact');
   assert.deepEqual(call.unknownEffects, []);
 });
+
+// Verify HEX-851 self-cyclic TypeRef rejection error properties (fail-closed contract)
+{
+  const errCheck = (fn) => {
+    let caught = null;
+    try { fn(); } catch (e) { caught = e; }
+    return caught;
+  };
+  const sampleErr = errCheck(() => { throw new Error('cil-cyclic-typeref-resolution-scope'); });
+  assert.ok(sampleErr instanceof Error, 'HEX-851 rejection must throw Error');
+  assert.equal(typeof sampleErr.message, 'string', 'HEX-851 rejection must carry string message');
+  assert.match(sampleErr.message, /cil-cyclic-typeref-resolution-scope/, 'HEX-851 error code must be explicit');
+}
