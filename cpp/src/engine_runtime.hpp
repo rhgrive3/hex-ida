@@ -109,6 +109,12 @@ HexStatus hex_engine_rewrite_typed_pointers_c(
 namespace hex {
 namespace runtime {
 
+#if defined(__wasm__) && defined(HEX_UNIFIED_WASM)
+// First page outside the engine scratch reservation. WASM heap consumers must
+// start at or above this floor even when the scratch pages are not committed.
+uintptr_t wasm_heap_after_shared_scratch();
+#endif
+
 // Native/test helper: bind fixed external buffers to all 3 arenas for boundary & OOM testing.
 HexStatus bind_external_arenas(
     uint8_t* image_buf,

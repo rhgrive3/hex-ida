@@ -1,6 +1,10 @@
 #include "hex_type_system.hpp"
 #include "hex_core/types.hpp"
 
+#if defined(__wasm__) && defined(HEX_UNIFIED_WASM)
+#include "engine_runtime.hpp"
+#endif
+
 namespace {
 
 struct TypeArenaState {
@@ -98,6 +102,10 @@ void ensure_initialized() {
 #if defined(__wasm__)
   const size_t cur_pages = static_cast<size_t>(__builtin_wasm_memory_size(0));
   g_type_arena.base_addr = static_cast<uintptr_t>(cur_pages * 65536u);
+#if defined(HEX_UNIFIED_WASM)
+  const uintptr_t scratch_end = hex::runtime::wasm_heap_after_shared_scratch();
+  if (g_type_arena.base_addr < scratch_end) g_type_arena.base_addr = scratch_end;
+#endif
   g_type_arena.committed_bytes = 0u;
 #else
   g_type_arena.base_addr = reinterpret_cast<uintptr_t>(g_host_arena_backing);
