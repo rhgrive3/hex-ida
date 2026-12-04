@@ -110,7 +110,7 @@ const callNodeOf = (fn) => lowerVMEffectsToSemanticIr(fn).semanticIr.nodes.find(
       classType: 'LTest;',
       staticFields: [],
       instanceFields: [],
-      directMethods: [{ methodIdx: 0, codeOff: 4, accessFlags: 9 }, { methodIdx: 1, codeOff: 4, accessFlags: 9 }],
+      directMethods: [{ methodIdx: 0, codeOff: 4, accessFlags: 0x0002 }, { methodIdx: 1, codeOff: 4, accessFlags: 0x0002 }],
       virtualMethods: [],
     }],
   });

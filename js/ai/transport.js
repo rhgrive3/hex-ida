@@ -223,6 +223,7 @@ function classifyRemoteErrorKind(status, code, invalidJson = false) {
   if (status === 401 || status === 403 || code === 'invalid_session' || code === 'unauthorized' || code === 'authentication_required') return 'auth_error';
   if (status === 501 || code === 'not_implemented') return 'not_implemented';
   if (code === 'service_not_configured' || code === 'not_configured') return 'not_configured';
+  if (status === 404) return 'not_configured';
   if (status === 429 || code === 'rate_limited' || code === 'upstream_rate_limited' || code === 'upstream_quota_exceeded' || code === 'concurrency_limited') return 'rate_limited';
   if (status === 504 || code === 'upstream_timeout') return 'timeout';
   if (invalidJson) return 'invalid_json';

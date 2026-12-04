@@ -284,9 +284,10 @@ test('workflow keeps event-driven re-evaluation; schedule is only a backstop', (
   // otherwise a published success stays visible while the re-run is running.
   assert.match(workflow, /types: \[in_progress, completed\]/);
   assert.doesNotMatch(workflow, /github\.event\.state/);
-  for (const name of ['PR fast gate', 'C++ Native Tests', 'Test registry']) {
-    assert.match(workflow, new RegExp(`^      - ${name.replace(/[+]/g, '\\+')}$`, 'm'));
+  for (const name of ['PR fast gate', 'C\\+\\+ Native Tests', 'Test registry']) {
+    assert.match(workflow, new RegExp(`^      - ${name.replace(/[\\+]/g, '\\$&')}$`, 'm'));
   }
+  assert.doesNotMatch(workflow, /^      - C\+\+ Native Tests$/m, 'unescaped + in workflow_run filter triggers startup_failure');
   assert.match(workflow, /sweep:\n    name: exact-head-admission-sweep/);
 });
 

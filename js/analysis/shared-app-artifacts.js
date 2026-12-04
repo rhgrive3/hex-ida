@@ -406,23 +406,29 @@ function createStringEntry(app, key, initialOptions = {}) {
     const sliceIndex = Number(storeValue(app, 'sliceIndex') ?? -1);
     const table = new CompactStringTable();
     const cursor = createStringCursor({ regionIndex: 0, byteOffset: 0, acceptedInRegion: 0, epoch, sliceIndex });
-    const res = await scanStringBatch({
-      backend: app.backend,
-      targets,
-      table,
-      cursor,
-      batchConfig,
-      signal: controller.signal,
-      epoch,
-      validateRow: canonicalStringResultRow,
-      analysisPriority: String(entry.producerOptions.priority || 'user-visible'),
-      awaitRequest: requestWithSignal,
-      isStale: () => !isCurrent(),
-      onProgress: (progress) => publishProgress(entry, {
-        phase:'strings', region:progress.region,
-        done:progress.regionIndex + (progress?.all ? Math.min(1, progress.done / progress.all) : 0), all:targets.length,
-      }),
-    });
+    let res;
+    try {
+      res = await scanStringBatch({
+        backend: app.backend,
+        targets,
+        table,
+        cursor,
+        batchConfig,
+        signal: controller.signal,
+        epoch,
+        validateRow: canonicalStringResultRow,
+        analysisPriority: String(entry.producerOptions.priority || 'user-visible'),
+        awaitRequest: requestWithSignal,
+        isStale: () => !isCurrent(),
+        onProgress: (progress) => publishProgress(entry, {
+          phase:'strings', region:progress.region,
+          done:progress.regionIndex + (progress?.all ? Math.min(1, progress.done / progress.all) : 0), all:targets.length,
+        }),
+      });
+    } catch (error) {
+      if (error?.stale === true) throw Object.assign(new Error('stale shared strings'), { stale:true });
+      throw error;
+    }
     throwIfAborted(controller.signal);
     if (!isCurrent()) throw Object.assign(new Error('stale shared strings'), { stale:true });
     const rows = table.toArray();

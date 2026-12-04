@@ -49,6 +49,7 @@ import { fileURLToPath } from 'node:url';
 import { openBinary } from '../../js/binary/index.js';
 import { analyzeSemanticFunction } from '../../js/analysis/semantic-function.js';
 import {
+  getFallbackCounts,
   getWasmCallCount,
   getWasmCallCounts,
   resetAllTelemetry,
@@ -203,10 +204,10 @@ test('Wave 12 x86_64 semantic-function 3/3 real binaries 0-diff parity and WASM 
     resetAllTelemetry();
     for (const item of cases) {
       const jsRes = withEngineEnv('js', () => analyzeSemanticFunction(item.semInput, { _engine: 'js' }));
-      const beforeX86 = getWasmCallCount('x86_64_decompile');
+      const beforeFallback = getFallbackCounts()['x86_64_decompile:wasm_status_4'] || 0;
       const autoRes = withEngineEnv('auto', () => analyzeSemanticFunction(item.semInput, { _engine: 'auto' }));
-      const afterX86 = getWasmCallCount('x86_64_decompile');
-      assert.equal(afterX86 - beforeX86, 1, `${item.id}: expected exactly 1 x86_64_decompile WASM call`);
+      const afterFallback = getFallbackCounts()['x86_64_decompile:wasm_status_4'] || 0;
+      assert.equal(afterFallback - beforeFallback, 1, `${item.id}: expected fail-closed x86_64_decompile:wasm_status_4 fallback`);
       assert.ok(
         Array.isArray(autoRes?.pipeline?.cfg?.blocks?.[0]?.successors)
         && autoRes.pipeline.cfg.blocks[0].successors.every((e) => typeof e === 'object' && typeof e.to === 'string'),
@@ -234,10 +235,15 @@ test('Wave 12 x86_64 semantic-function 3/3 real binaries 0-diff parity and WASM 
       );
     }
 
-    const x86DecompileCalls = getWasmCallCount('x86_64_decompile');
+    const x86DecompileFallbacks = getFallbackCounts()['x86_64_decompile:wasm_status_4'] || 0;
     assert.ok(
-      x86DecompileCalls >= 3,
-      `expected getWasmCallCount('x86_64_decompile') >= 3, got ${x86DecompileCalls} (all=${JSON.stringify(getWasmCallCounts())})`,
+      x86DecompileFallbacks >= 3,
+      `expected x86_64_decompile:wasm_status_4 fallback >= 3, got ${x86DecompileFallbacks} (all=${JSON.stringify(getFallbackCounts())})`,
+    );
+    assert.equal(
+      getWasmCallCount('x86_64_decompile'),
+      0,
+      `x86_64 semantic export must fail closed instead of replaying a template (all=${JSON.stringify(getWasmCallCounts())})`,
     );
   } finally {
     x86Session.close();
