@@ -748,9 +748,9 @@ function scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues,
   if (intrinsic.memoryWrite?.scope != null && intrinsic.memoryWrite.scope !== 'none') return false;
   if ((intrinsic.controlEffects?.length ?? 0) > 0) return false;
 
-  const suppressSecondaryFpsr = () => {
-    if (!representedExtraValueIds || outputValues.length < 2) return;
-    const secondary = outputValues[1];
+  const suppressSecondaryFpsr = (index = 1) => {
+    if (!representedExtraValueIds || outputValues.length <= index) return;
+    const secondary = outputValues[index];
     if (secondary?.semanticValueId != null && secondary.bits === 32) {
       secondary.kind = 'undef';
       secondary.compatOmitted = 'projected-arm64-scalar-fp-fpsr';
@@ -833,20 +833,39 @@ function scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues,
     inst.extra.comparison = 'semantic-flag-result';
     inst.extra.intrinsic = intrinsic;
     inst.extra.compatSource = 'exact-arm64-scalar-fp-intrinsic';
-    suppressSecondaryFpsr();
+    const hasSplitNzcvFlags = outputValues.length === 5
+      && outputValues.slice(0, 4).every((value) => value?.bits === 1)
+      && outputValues[4]?.bits === 32;
+    if (hasSplitNzcvFlags && representedExtraValueIds) {
+      for (const extraFlag of outputValues.slice(1, 4)) {
+        if (extraFlag?.semanticValueId != null) {
+          extraFlag.kind = 'undef';
+          extraFlag.compatOmitted = 'projected-arm64-scalar-fp-nzcv-flag';
+          representedExtraValueIds.add(extraFlag.semanticValueId);
+        }
+      }
+      suppressSecondaryFpsr(4);
+    } else {
+      suppressSecondaryFpsr();
+    }
     const fcmpCarrier = context.comparisonCarrierByNodeId?.get(node.id) ?? outputValues[0] ?? null;
+    const fcmpFlagIdentities = new Set(['nzcv', 'NZCV.N', 'NZCV.Z', 'NZCV.C', 'NZCV.V']);
+    let carrierRecorded = false;
     for (const state of intrinsic.stateWrites || []) {
       const identity = legacyPublicStateIdentity(state);
-      if (identity === 'nzcv' && fcmpCarrier && context.physicalStateCurrent) {
-        const entry = {
-          value: fcmpCarrier,
-          sourceSemanticValueId: node.outputs?.[0] ?? null,
-          compareNode: node,
-          origin: node.origin,
-          isComparisonCarrier: true,
-        };
-        for (const flagId of ['nzcv', 'NZCV.N', 'NZCV.Z', 'NZCV.C', 'NZCV.V']) {
-          context.physicalStateCurrent.set(flagId, entry);
+      if (fcmpFlagIdentities.has(identity) && fcmpCarrier && context.physicalStateCurrent) {
+        if (!carrierRecorded) {
+          const entry = {
+            value: fcmpCarrier,
+            sourceSemanticValueId: node.outputs?.[0] ?? null,
+            compareNode: node,
+            origin: node.origin,
+            isComparisonCarrier: true,
+          };
+          for (const flagId of fcmpFlagIdentities) {
+            context.physicalStateCurrent.set(flagId, entry);
+          }
+          carrierRecorded = true;
         }
       } else {
         clearPhysicalState(state, context);
