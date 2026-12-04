@@ -41,7 +41,7 @@ export function liftEmms(instruction, context) {
     const fptw = x86RegisterOperand('fptw');
     if (!fptw || !ctx.writeRegister(fptw, ctx.constant(16, 0xffffn))) return ctx.partial('x86-femms-tag-write-failed', ['registers']);
     ctx.intrinsic('x86.femms.clear_x87_mmx_undefined', [], [], {
-      determinism: 'unknown',
+      determinism: 'input-dependent',
       metadata: { x87TagWord: 'all-empty', mmxDataPreserved: false, requires3DNowFeature: true },
     });
     return ctx.finish({
