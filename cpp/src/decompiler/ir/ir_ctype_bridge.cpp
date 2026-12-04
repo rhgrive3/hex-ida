@@ -10,7 +10,7 @@ CType ctype_from_ir_type(CAstBuilder& builder, const IrType& t) {
 
     case TypeKind::INT_N:
       if (t.bit_width == 8u || t.bit_width == 16u ||
-          t.bit_width == 32u || t.bit_width == 64u) {
+          t.bit_width == 32u || t.bit_width == 64u || t.bit_width == 128u) {
         out = CType::i(static_cast<uint8_t>(t.bit_width));
       } else {
         return CType::unknown();
@@ -19,7 +19,7 @@ CType ctype_from_ir_type(CAstBuilder& builder, const IrType& t) {
 
     case TypeKind::UINT_N:
       if (t.bit_width == 8u || t.bit_width == 16u ||
-          t.bit_width == 32u || t.bit_width == 64u) {
+          t.bit_width == 32u || t.bit_width == 64u || t.bit_width == 128u) {
         out = CType::u(static_cast<uint8_t>(t.bit_width));
       } else {
         return CType::unknown();

@@ -265,7 +265,7 @@ struct RawUse {
   uint32_t ssa_val;
   uint32_t user_index;
   uint8_t user_kind;
-  uint8_t operand_slot;
+  uint32_t operand_slot;
   uint16_t pad;
 };
 
@@ -330,7 +330,7 @@ HexStatus rebuild_def_use(IrFunction& fn, Arena& scratch) {
   const uint32_t phi_count = static_cast<uint32_t>(fn.phis.size());
 
   Vec<RawUse> raw_uses(&scratch);
-  auto add_use = [&](uint32_t val, uint32_t user_idx, HexIrUserKind kind, uint8_t slot) -> HexStatus {
+  auto add_use = [&](uint32_t val, uint32_t user_idx, HexIrUserKind kind, uint32_t slot) -> HexStatus {
     if (val == kNone || val >= val_count) return HEX_OK;
     if (raw_uses.size() >= hex::ir::kMaxUses) return HEX_ERR_RESOURCE_LIMIT;
     return raw_uses.push_back(RawUse{val, user_idx, static_cast<uint8_t>(kind), slot, 0u})
@@ -353,7 +353,7 @@ HexStatus rebuild_def_use(IrFunction& fn, Arena& scratch) {
     if (phi.ssa_value_id == kNone || phi.incoming_count == 0u) continue;
     for (uint32_t k = 0; k < phi.incoming_count; ++k) {
       const uint32_t v = fn.phi_incoming[phi.incoming_offset + k].ssa_value_id;
-      const HexStatus st = add_use(v, p, HEX_IR_USER_PHI, static_cast<uint8_t>(k & 0xffu));
+      const HexStatus st = add_use(v, p, HEX_IR_USER_PHI, k);
       if (st != HEX_OK) return st;
     }
   }
@@ -426,14 +426,14 @@ HexStatus optimize_ir(
   for (uint32_t b = 0; b < n; ++b) {
     if (!fn.reachable_mask[b]) continue;
     const uint32_t idom = fn.blocks[b].idom;
-    if (idom != kNone && idom < n) dom_child_off[idom + 1u]++;
+    if (idom != kNone && idom < n && idom != b) dom_child_off[idom + 1u]++;
   }
   for (uint32_t b = 0; b < n; ++b) dom_child_off[b + 1u] += dom_child_off[b];
   for (uint32_t b = 0; b < n; ++b) dom_child_cur[b] = dom_child_off[b];
   for (uint32_t b = 0; b < n; ++b) {
     if (!fn.reachable_mask[b]) continue;
     const uint32_t idom = fn.blocks[b].idom;
-    if (idom != kNone && idom < n) dom_child_list[dom_child_cur[idom]++] = b;
+    if (idom != kNone && idom < n && idom != b) dom_child_list[dom_child_cur[idom]++] = b;
   }
 
   // Reusable per-iteration work arrays on scratch.
@@ -508,15 +508,43 @@ HexStatus optimize_ir(
         }
       }
 
-      // Iterative path compression with cycle guard.
+      // O(V) iterative path compression with cycle guard.
+      uint8_t* rep_state = arena_alloc_zeroed<uint8_t>(scratch, val_count);
+      uint32_t* rep_path = scratch.alloc<uint32_t>(val_count);
+      if (!rep_state || !rep_path) return HEX_ERR_OOM;
       for (uint32_t v = 0; v < val_count; ++v) {
-        uint32_t cur = rep[v];
-        uint32_t steps = 0u;
-        while (cur < val_count && rep[cur] != cur && steps < val_count) {
-          cur = rep[cur];
-          ++steps;
+        if (rep_state[v] == 2u) continue;
+        uint32_t path_len = 0u;
+        uint32_t cur = v;
+        while (cur < val_count && rep_state[cur] == 0u) {
+          rep_state[cur] = 1u;
+          rep_path[path_len++] = cur;
+          const uint32_t nxt = rep[cur];
+          if (nxt == cur || nxt >= val_count) break;
+          cur = nxt;
         }
-        rep[v] = (steps < val_count) ? cur : v;
+        if (cur < val_count && rep_state[cur] == 1u) {
+          // Cycle detected (or reached self-loop at end of path):
+          // if cur is the root (rep[cur] == cur), compress all to cur;
+          // otherwise break cycle by pinning cycle members to themselves.
+          if (rep[cur] == cur) {
+            for (uint32_t k = 0; k < path_len; ++k) {
+              rep[rep_path[k]] = cur;
+              rep_state[rep_path[k]] = 2u;
+            }
+          } else {
+            for (uint32_t k = 0; k < path_len; ++k) {
+              rep[rep_path[k]] = rep_path[k];
+              rep_state[rep_path[k]] = 2u;
+            }
+          }
+        } else {
+          const uint32_t root = (cur < val_count) ? rep[cur] : cur;
+          for (uint32_t k = 0; k < path_len; ++k) {
+            rep[rep_path[k]] = root;
+            rep_state[rep_path[k]] = 2u;
+          }
+        }
       }
 
       // Rewrite instruction operands.
@@ -791,6 +819,9 @@ HexStatus optimize_ir(
       OrderedMap<CseKey, uint32_t, CseKeyTraits> cse_table(&scratch);
       Vec<CseKey> undo_keys(&scratch);
       Vec<CseFrame> frames(&scratch);
+      uint8_t* cse_visited = arena_alloc_zeroed<uint8_t>(scratch, n);
+      if (!cse_visited) return HEX_ERR_OOM;
+      cse_visited[fn.header.entry_block] = 1u;
       if (!frames.push_back(CseFrame{fn.header.entry_block, dom_child_off[fn.header.entry_block], 0u, 0u, 0u, 0u})) {
         return HEX_ERR_OOM;
       }
@@ -840,6 +871,8 @@ HexStatus optimize_ir(
         const uint32_t child_end = dom_child_off[b + 1u];
         if (frame.child_idx < child_end) {
           const uint32_t child = dom_child_list[frame.child_idx++];
+          if (child >= n || cse_visited[child]) continue;
+          cse_visited[child] = 1u;
           if (!frames.push_back(CseFrame{child, dom_child_off[child], 0u, 0u, 0u, 0u})) {
             return HEX_ERR_OOM;
           }

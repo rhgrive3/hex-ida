@@ -52,19 +52,26 @@ void hex_func_chunk_reset(void) {
 HEX_WASM_EXPORT("hex_func_chunk_add")
 HexStatus hex_func_chunk_add(const HexFuncChunk* chunk) {
   if (!validate_chunk(chunk)) return HEX_ERR_INVALID_ARG;
+  // Check overlap against existing chunks: active overlaps are rejected,
+  // while detached chunks overlapping the new range do not block re-registration.
+  for (uint32_t i = 0u; i < g_func_chunk_count; ++i) {
+    const HexFuncChunk& ex = g_func_chunks[i];
+    if (ex.end_va > chunk->start_va && chunk->end_va > ex.start_va) {
+      if (!is_detached(ex)) return HEX_ERR_INVALID_ARG;
+    }
+  }
+  uint32_t write_idx = 0u;
+  for (uint32_t i = 0u; i < g_func_chunk_count; ++i) {
+    const HexFuncChunk& ex = g_func_chunks[i];
+    if (ex.end_va > chunk->start_va && chunk->end_va > ex.start_va && is_detached(ex)) {
+      continue;
+    }
+    g_func_chunks[write_idx++] = ex;
+  }
+  g_func_chunk_count = write_idx;
   if (g_func_chunk_count >= HEX_FUNC_CHUNK_MAX_CAP) return HEX_ERR_RESOURCE_LIMIT;
 
   const uint32_t idx = lower_bound_chunk_start(chunk->start_va);
-
-  // Reject overlap with predecessor [prev.start_va, prev.end_va).
-  if (idx > 0u) {
-    if (g_func_chunks[idx - 1u].end_va > chunk->start_va) return HEX_ERR_INVALID_ARG;
-  }
-  // Reject overlap with successor [next.start_va, next.end_va).
-  if (idx < g_func_chunk_count) {
-    if (chunk->end_va > g_func_chunks[idx].start_va) return HEX_ERR_INVALID_ARG;
-  }
-
   for (uint32_t i = g_func_chunk_count; i > idx; --i) {
     g_func_chunks[i] = g_func_chunks[i - 1u];
   }
@@ -153,9 +160,10 @@ HexStatus hex_func_chunk_merge_cfg_ranges(
     uint32_t max_ranges,
     uint32_t* out_range_count) {
   if (out_range_count == nullptr || owner_fn_va == 0u) return HEX_ERR_INVALID_ARG;
+  *out_range_count = 0u;
 
-  // Gather indices of active chunks for owner_fn_va: primary first, then secondary in start_va order.
-  // Bounded stack buffer: Desktop cap is 64 (§15.2); allow up to 128 before capping.
+  // Gather indices of active chunks for owner_fn_va: entry chunk (containing owner_fn_va) first,
+  // then other primary chunks, then secondary in start_va order.
   constexpr uint32_t kScratchCap = 128u;
   uint32_t ordered_idx[kScratchCap];
   uint32_t ordered_count = 0u;
@@ -163,11 +171,24 @@ HexStatus hex_func_chunk_merge_cfg_ranges(
       (max_chunks_cap == 0u || max_chunks_cap > kScratchCap) ? kScratchCap : max_chunks_cap;
   bool truncated = false;
 
-  // Pass 1: primary chunk(s) first so chunk_ord == 0 is always the function entry chunk.
+  // Pass 1a: chunk containing owner_fn_va strictly first at range[0].
   for (uint32_t i = 0u; i < g_func_chunk_count; ++i) {
     const HexFuncChunk& c = g_func_chunks[i];
     if (c.owner_fn_va != owner_fn_va || is_detached(c)) continue;
-    if (is_primary_chunk(c, owner_fn_va)) {
+    if (c.start_va <= owner_fn_va && owner_fn_va < c.end_va) {
+      if (ordered_count < effective_cap) {
+        ordered_idx[ordered_count++] = i;
+      } else {
+        truncated = true;
+      }
+    }
+  }
+
+  // Pass 1b: remaining primary chunk(s).
+  for (uint32_t i = 0u; i < g_func_chunk_count; ++i) {
+    const HexFuncChunk& c = g_func_chunks[i];
+    if (c.owner_fn_va != owner_fn_va || is_detached(c)) continue;
+    if (is_primary_chunk(c, owner_fn_va) && !(c.start_va <= owner_fn_va && owner_fn_va < c.end_va)) {
       if (ordered_count < effective_cap) {
         ordered_idx[ordered_count++] = i;
       } else {
@@ -203,6 +224,7 @@ HexStatus hex_func_chunk_merge_cfg_ranges(
     const HexFuncChunk& cur = g_func_chunks[ordered_idx[k]];
     const uint64_t span64 = cur.end_va - cur.start_va;
     if (span64 > static_cast<uint64_t>(UINT32_MAX - running_raw_off)) {
+      *out_range_count = 0u;
       return HEX_ERR_RESOURCE_LIMIT;
     }
     const uint32_t span32 = static_cast<uint32_t>(span64);

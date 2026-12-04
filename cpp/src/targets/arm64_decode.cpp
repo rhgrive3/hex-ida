@@ -63,7 +63,11 @@ constexpr bool is_call_imm(uint32_t w) { return masked(w, 0xfc000000U) == 0x9400
 constexpr bool is_branch_imm(uint32_t w) { return masked(w, 0xfc000000U) == 0x14000000U; }
 
 constexpr bool is_ret(uint32_t w) {
-  return masked(w, 0xfffffc1fU) == 0xd65f0000U || masked(w, 0xfffffbffU) == 0xd65f0bffU;
+  return masked(w, 0xfffffc1fU) == 0xd65f0000U ||  // ret [Xn]
+         masked(w, 0xfffffbffU) == 0xd65f0bffU ||  // retaa / retab
+         masked(w, 0xffdfe01fU) == 0x5500001fU ||  // retaasppc / retabsppc
+         masked(w, 0xfffffbe0U) == 0xd65f0be0U ||  // retaasppcr / retabsppcr
+         masked(w, 0xfffffbffU) == 0xd69f0bffU;    // eretaa / eretab
 }
 
 constexpr bool is_br(uint32_t w) {
@@ -532,10 +536,23 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
   ops.init(ops_out, 64);
 
   if (w == 0xd503201fU) { mn.append("nop"); return; }
-  if (w == 0xd503233fU) { mn.append("paciasp"); return; }
-  if (w == 0xd503237fU) { mn.append("pacibsp"); return; }
-  if (w == 0xd50323bfU) { mn.append("autiasp"); return; }
-  if (w == 0xd50323ffU) { mn.append("autibsp"); return; }
+  if (w == 0xd50320ffU) { mn.append("xpaclri"); return; }
+  if (w == 0xd50324ffU) { mn.append("pacm"); return; }
+  if (masked(w, 0xffffff1fU) == 0xd503231fU) {
+    static constexpr const char* kPacHint3[8] = {
+        "paciaz", "paciasp", "pacibz", "pacibsp",
+        "autiaz", "autiasp", "autibz", "autibsp",
+    };
+    mn.append(kPacHint3[(w >> 5) & 7U]);
+    return;
+  }
+  if (masked(w, 0xffffff3fU) == 0xd503211fU) {
+    static constexpr const char* kPacHint1[4] = {
+        "pacia1716", "pacib1716", "autia1716", "autib1716",
+    };
+    mn.append(kPacHint1[(w >> 6) & 3U]);
+    return;
+  }
   if (masked(w, 0xffffff3fU) == 0xd503241fU) {
     mn.append("bti");
     const uint32_t targets = (w >> 6) & 3U;
@@ -559,7 +576,7 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
     ops.append_imm_hex((w >> 5) & 0xffffU);
     return;
   }
-  if (masked(w, 0xffff0000U) == 0x00000000U && w != 0U) {
+  if (masked(w, 0xffff0000U) == 0x00000000U) {
     mn.append("udf");
     ops.append_imm_hex(w & 0xffffU);
     return;
@@ -609,14 +626,108 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
     mn.append(((w >> 10) & 1U) ? "retab" : "retaa");
     return;
   }
+  if (masked(w, 0xfffffbffU) == 0xd69f0bffU) {
+    mn.append(((w >> 10) & 1U) ? "eretab" : "eretaa");
+    return;
+  }
+  if (masked(w, 0xfffffbe0U) == 0xd65f0be0U) {
+    mn.append(((w >> 10) & 1U) ? "retabsppcr" : "retaasppcr");
+    ops.append_gp_reg(reg_rd(w), true, false);
+    return;
+  }
+  if (masked(w, 0xffdfe01fU) == 0x5500001fU) {
+    mn.append(((w >> 21) & 1U) ? "retabsppc" : "retaasppc");
+    const uint64_t imm16 = static_cast<uint64_t>((w >> 5) & 0xffffU);
+    ops.append_imm_hex(d.pc - (imm16 << 2U));
+    return;
+  }
   if (masked(w, 0xfffffc1fU) == 0xd61f0000U) {
     mn.append("br");
     ops.append_gp_reg(reg_rn(w), true, false);
     return;
   }
+  if (masked(w, 0xfffff81fU) == 0xd61f081fU) {
+    mn.append(((w >> 10) & 1U) ? "brabz" : "braaz");
+    ops.append_gp_reg(reg_rn(w), true, false);
+    return;
+  }
+  if (masked(w, 0xfffff800U) == 0xd71f0800U) {
+    mn.append(((w >> 10) & 1U) ? "brab" : "braa");
+    ops.append_gp_reg(reg_rn(w), true, false);
+    ops.append(", ");
+    ops.append_gp_reg(reg_rd(w), true, true);
+    return;
+  }
   if (masked(w, 0xfffffc1fU) == 0xd63f0000U) {
     mn.append("blr");
     ops.append_gp_reg(reg_rn(w), true, false);
+    return;
+  }
+  if (masked(w, 0xfffff81fU) == 0xd63f081fU) {
+    mn.append(((w >> 10) & 1U) ? "blrabz" : "blraaz");
+    ops.append_gp_reg(reg_rn(w), true, false);
+    return;
+  }
+  if (masked(w, 0xfffff800U) == 0xd73f0800U) {
+    mn.append(((w >> 10) & 1U) ? "blrab" : "blraa");
+    ops.append_gp_reg(reg_rn(w), true, false);
+    ops.append(", ");
+    ops.append_gp_reg(reg_rd(w), true, true);
+    return;
+  }
+  if (masked(w, 0xffffe000U) == 0xdac10000U) {
+    static constexpr const char* kPac1Src[8] = {
+        "pacia", "pacib", "pacda", "pacdb",
+        "autia", "autib", "autda", "autdb",
+    };
+    mn.append(kPac1Src[(w >> 10) & 7U]);
+    ops.append_gp_reg(reg_rd(w), true, false);
+    ops.append(", ");
+    ops.append_gp_reg(reg_rn(w), true, true);
+    return;
+  }
+  if (masked(w, 0xffffe3e0U) == 0xdac123e0U) {
+    static constexpr const char* kPac1SrcZ[8] = {
+        "paciza", "pacizb", "pacdza", "pacdzb",
+        "autiza", "autizb", "autdza", "autdzb",
+    };
+    mn.append(kPac1SrcZ[(w >> 10) & 7U]);
+    ops.append_gp_reg(reg_rd(w), true, false);
+    return;
+  }
+  if (masked(w, 0xfffffbe0U) == 0xdac143e0U) {
+    mn.append(((w >> 10) & 1U) ? "xpacd" : "xpaci");
+    ops.append_gp_reg(reg_rd(w), true, false);
+    return;
+  }
+  if (masked(w, 0xfffffbffU) == 0xdac1a3feU) {
+    mn.append(((w >> 10) & 1U) ? "pacibsppc" : "paciasppc");
+    return;
+  }
+  if (masked(w, 0xffe0fc00U) == 0x9ac03000U) {
+    mn.append("pacga");
+    ops.append_gp_reg(reg_rd(w), true, false);
+    ops.append(", ");
+    ops.append_gp_reg(reg_rn(w), true, false);
+    ops.append(", ");
+    ops.append_gp_reg(reg_rm(w), true, true);
+    return;
+  }
+  if (masked(w, 0xff200400U) == 0xf8200400U) {
+    mn.append(((w >> 23) & 1U) ? "ldrab" : "ldraa");
+    ops.append_gp_reg(reg_rd(w), true, false);
+    ops.append(", [");
+    ops.append_gp_reg(reg_rn(w), true, true);
+    const uint32_t s = (w >> 22) & 1U;
+    const uint32_t imm9 = (w >> 12) & 0x1ffU;
+    const int64_t disp = sign_extend((s << 9U) | imm9, 10U) * 8;
+    const bool wb = ((w >> 11) & 1U) != 0U;
+    if (disp != 0) {
+      ops.append(", ");
+      ops.append_signed_imm_hex(disp);
+    }
+    ops.push(']');
+    if (wb) ops.push('!');
     return;
   }
 
@@ -994,11 +1105,13 @@ int32_t hex_arm64_is_pac_word(uint32_t w) {
   if (masked(w, 0xffffff1fU) == 0xd503231fU) return 1;
   //    PACIA1716/PACIB1716/AUTIA1716/AUTIB1716 (CRm=1, op2=0,2,4,6)
   if (masked(w, 0xffffff3fU) == 0xd503211fU) return 1;
-  //    XPACLRI (CRm=0, op2=7)
-  if (w == 0xd50320ffU) return 1;
+  //    XPACLRI (CRm=0, op2=7) & PACM (FEAT_PAuth_LR)
+  if (w == 0xd50320ffU || w == 0xd50324ffU) return 1;
   // 4. Authenticated branches & returns:
-  //    RETAA / RETAB
-  if (masked(w, 0xfffffbffU) == 0xd65f0bffU) return 1;
+  //    RETAA / RETAB / RETAASPPCR / RETABSPPCR
+  if (masked(w, 0xfffffbe0U) == 0xd65f0be0U) return 1;
+  //    RETAASPPC / RETABSPPC (FEAT_PAuth_LR)
+  if (masked(w, 0xffdfe01fU) == 0x5500001fU) return 1;
   //    ERETAA / ERETAB
   if (masked(w, 0xfffffbffU) == 0xd69f0bffU) return 1;
   //    BRAAZ Xn / BRABZ Xn
@@ -1651,7 +1764,6 @@ int32_t hex_arm64_compare_immediate(uint32_t w, int64_t* out_imm) {
 }
 
 uint8_t hex_arm64_classify_word(uint32_t w) {
-  if (w == 0U) return HEX_ARM64_KIND_OTHER;
   switch ((w >> 25) & 0xfU) {
     case 0:
       return masked(w, 0xffff0000U) == 0x00000000U ? HEX_ARM64_KIND_TRAP : HEX_ARM64_KIND_OTHER;
@@ -1708,6 +1820,7 @@ uint8_t hex_arm64_classify_word(uint32_t w) {
       if (is_nop(w)) return HEX_ARM64_KIND_NOP;
       if (masked(w, 0xffe0001fU) == 0xd4200000U) return HEX_ARM64_KIND_TRAP;
       if (is_call_imm(w)) return HEX_ARM64_KIND_CALL;
+      if (is_ret(w)) return HEX_ARM64_KIND_RET;
       if (is_branch_imm(w)) return HEX_ARM64_KIND_BRANCH;
       if (masked(w, 0xff000010U) == 0x54000000U || masked(w, 0x7e000000U) == 0x34000000U) {
         return HEX_ARM64_KIND_CONDBR;
@@ -1804,6 +1917,10 @@ HexStatus hex_arm64_decode_word(uint32_t w, uint64_t pc, HexArm64Decoded* out) {
   out->rd = reg_rd(w);
   out->rn = reg_rn(w);
   out->rm = reg_rm(w);
+  if (masked(w, 0xffdff800U) == 0xd71f0800U) {
+    out->rm = reg_rd(w);
+    out->rd = 0U;
+  }
   out->is_stp_to_sp = hex_arm64_is_stp_to_sp(w);
   out->is_sub_sp = hex_arm64_is_sub_sp(w);
   out->is_prologue = hex_arm64_looks_like_prologue(w);

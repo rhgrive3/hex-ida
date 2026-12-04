@@ -606,8 +606,12 @@ struct EmitterCtx {
       const CEmitInst& inst = view.insts[def_inst[vid]];
       if (inst.op == CEMIT_IR_PARAM) {
         if (tok.invert) out.put_char('!');
-        out.put_char('a');
-        out.put_u64_dec(inst.imm + 1u);
+        if (inst.imm == UINT64_MAX) {
+          out.put_str("a_invalid");
+        } else {
+          out.put_char('a');
+          out.put_u64_dec(inst.imm + 1u);
+        }
         continue;
       }
       if (inst.op == CEMIT_IR_CONST) {
@@ -1062,9 +1066,29 @@ struct EmitterCtx {
             emit_expr(inst.src0, arg_prec);
           }
         } else if (inst.op == CEMIT_IR_CMP) {
-          emit_expr(inst.src0, 8u);
-          out.put_str(cmp_symbol(inst.flags));
-          emit_expr(inst.src1, 9u);
+          const uint8_t subop = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+          const bool is_signed_cmp =
+              (subop == CEMIT_CMP_SLT || subop == CEMIT_CMP_SLE ||
+               subop == CEMIT_CMP_SGT || subop == CEMIT_CMP_SGE);
+          if (is_signed_cmp) {
+            uint8_t op_w = 64u;
+            if (inst.src0 != CEMIT_IR_NO_VAL && inst.src0 < max_val_id && def_inst[inst.src0] >= 0) {
+              op_w = normalize_width(view.insts[def_inst[inst.src0]].width);
+            } else if (inst.src1 != CEMIT_IR_NO_VAL && inst.src1 < max_val_id && def_inst[inst.src1] >= 0) {
+              op_w = normalize_width(view.insts[def_inst[inst.src1]].width);
+            }
+            note_type(op_w, true);
+            const char* cast_str = (op_w == 8u) ? "(int8)" : (op_w == 16u) ? "(int16)" : (op_w == 32u) ? "(int32)" : "(int64)";
+            out.put_str(cast_str);
+            emit_expr(inst.src0, 14u);
+            out.put_str(cmp_symbol(inst.flags));
+            out.put_str(cast_str);
+            emit_expr(inst.src1, 14u);
+          } else {
+            emit_expr(inst.src0, 8u);
+            out.put_str(cmp_symbol(inst.flags));
+            emit_expr(inst.src1, 9u);
+          }
         } else if (inst.op == CEMIT_IR_SELECT) {
           emit_expr(inst.src0, 3u);
           out.put_str(" ? ");
@@ -1268,6 +1292,12 @@ static void emit_body_iterative(EmitterCtx& ctx) {
           }
 
           ctx.block_emitted[bb] = 1u;
+          if (ctx.block_needs_label[bb] != 0u) {
+            ctx.label_emitted[bb] = 1u;
+            ctx.out.put_str("L_bb");
+            ctx.out.put_u64_dec(bb);
+            ctx.out.put_str(":\n");
+          }
 
           if (has_hdr_stmts) {
             // Review fix: header has executable statements ->

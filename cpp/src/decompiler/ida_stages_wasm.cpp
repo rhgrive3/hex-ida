@@ -62,7 +62,17 @@ __attribute__((noinline)) static int32_t webs_run_rd_impl(const HexWebsRdArgs* a
   const uint32_t V = a->var_count;
   const uint32_t W = a->word_count;
   if (N > 0x100000u || W > 0x10000u || N > (0x3FFFFFFFu / W) ||
-      (V > 0u && V > (0x3FFFFFFFu / W))) {
+      (V > 0u && V > (0x3FFFFFFFu / W)) || a->rpo_count > N) {
+    return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
+  }
+  for (uint32_t i = 0u; i < N; ++i) {
+    if (a->pred_off[i] > a->pred_off[i + 1u] || a->succ_off[i] > a->succ_off[i + 1u]) {
+      return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
+    }
+  }
+  const uint32_t pred_total = a->pred_off[N];
+  const uint32_t succ_total = a->succ_off[N];
+  if ((pred_total > 0u && !a->pred_ids) || (succ_total > 0u && !a->succ_ids)) {
     return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
   }
 
@@ -128,6 +138,7 @@ __attribute__((noinline)) static int32_t webs_run_rd_impl(const HexWebsRdArgs* a
       if (d >= 0) {
         if (!a->def_var) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
         uint32_t ud = static_cast<uint32_t>(d);
+        if ((ud >> 5) >= W) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
         uint32_t vi = a->def_var[ud];
         if (vi >= V) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
         uint32_t m_off = vi * W;
@@ -193,6 +204,21 @@ __attribute__((noinline)) static int32_t webs_run_liveness_adj_impl(const HexWeb
   }
   for (uint32_t i = 0u; i < N; ++i) dirty[i] = 1u;
 
+  if (a->po_count > N || a->rpo_count > N) {
+    return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
+  }
+  for (uint32_t i = 0u; i < N; ++i) {
+    if (a->pred_off[i] > a->pred_off[i + 1u] ||
+        a->succ_off[i] > a->succ_off[i + 1u] ||
+        a->use_w_off[i] > a->use_w_off[i + 1u]) {
+      return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
+    }
+  }
+  if ((a->pred_off[N] > 0u && !a->pred_ids) ||
+      (a->succ_off[N] > 0u && !a->succ_ids) ||
+      (a->use_w_off[N] > 0u && !a->use_ws)) {
+    return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
+  }
   const uint32_t max_iters = a->max_iters ? a->max_iters : 250u;
   bool l_changed = true;
   for (uint32_t guard = 0u; l_changed && guard < max_iters; ++guard) {
@@ -683,6 +709,7 @@ __attribute__((noinline)) static int32_t ptr_scan_spans_impl(
       continue;
     }
 
+    if (t_end < t_start || (t_end - t_start) > 0xFFFFu) continue;
     if (count >= out_cap) return -static_cast<int32_t>(HEX_ERR_OOM);
     uint8_t flags = (is_deref ? HEX_PTR_SPAN_DEREF : 0u) |
                     (is_const ? HEX_PTR_SPAN_CONST : 0u) |
@@ -748,9 +775,9 @@ __attribute__((noinline)) static uint32_t names_scan_hex_flags_impl(const char* 
 
 __attribute__((noinline)) static uint32_t names_is_safe_ptr_hex_impl(
     const char* s, uint32_t len, uint32_t start, uint32_t end) {
-  if (start > len || end > len) return 0u;
-  int32_t li = static_cast<int32_t>(start) - 1;
-  while (li >= 0 && is_ws(s[li])) --li;
+  if (!s || start > len || end > len || end < start) return 0u;
+  uint32_t li = start;
+  while (li > 0u && is_ws(s[li - 1u])) --li;
   uint32_t ri = end;
   while (ri < len && is_ws(s[ri])) ++ri;
 
@@ -763,12 +790,13 @@ __attribute__((noinline)) static uint32_t names_is_safe_ptr_hex_impl(
     }
   }
 
-  if (li < 0) return 1u;
-  char lc = s[li];
+  if (li == 0u) return 1u;
+  const uint32_t lidx = li - 1u;
+  char lc = s[lidx];
   if (lc == '(' || lc == ')' || lc == ',' || lc == '?' || lc == ':') return 1u;
   if (lc == '=') {
-    if (li == 0) return 1u;
-    char prev = s[li - 1];
+    if (lidx == 0u) return 1u;
+    char prev = s[lidx - 1u];
     if (prev == '=' || prev == '!') return 1u;
     if (prev == '+' || prev == '-' || prev == '*' || prev == '/' || prev == '%' ||
         prev == '&' || prev == '|' || prev == '^' || prev == '<' || prev == '>') {
@@ -776,10 +804,10 @@ __attribute__((noinline)) static uint32_t names_is_safe_ptr_hex_impl(
     }
     return 1u;
   }
-  if (lc == 'n' && li >= 5 &&
-      s[li - 1] == 'r' && s[li - 2] == 'u' && s[li - 3] == 't' &&
-      s[li - 4] == 'e' && s[li - 5] == 'r' &&
-      (li == 5 || !is_word(s[li - 6]))) {
+  if (lc == 'n' && lidx >= 5u &&
+      s[lidx - 1u] == 'r' && s[lidx - 2u] == 'u' && s[lidx - 3u] == 't' &&
+      s[lidx - 4u] == 'e' && s[lidx - 5u] == 'r' &&
+      (lidx == 5u || !is_word(s[lidx - 6u]))) {
     return 1u;
   }
   return 0u;

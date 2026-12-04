@@ -376,7 +376,30 @@ struct LoweringCtx {
       if (pa.kind == PTR_EXPR_ARRAY_INDEX && pa.base_val != kNoVal && pa.index_val != kNoVal) {
         CExpr* base = build_val_expr(pa.base_val, depth + 1u);
         CExpr* idx = build_val_expr(pa.index_val, depth + 1u);
-        return builder->make_index(base, idx, elem_ty, pc, blk);
+        const bool base_is_ptr = base && (base->type.kind == CTYPE_PTR || base->type.ptr_depth > 0u);
+        const bool exact_scale = (pa.scale == 0u || pa.scale == static_cast<uint32_t>(mem_bytes));
+        const IrVarNameEntry* base_ve = name_table ? name_table->find_var_by_inst(pa.base_val) : nullptr;
+        const bool user_named_exact =
+            (!base_is_ptr && exact_scale && base_ve != nullptr && base_ve->renamed_by_user != 0u);
+        const bool scale_matches =
+            user_named_exact ||
+            (base_is_ptr && base->type.ptr_depth == 1u && base->type.kind != CTYPE_VOID &&
+             base->type.width_bits == elem_ty.width_bits && exact_scale);
+        if (scale_matches) {
+          return builder->make_index(base, idx, elem_ty, pc, blk);
+        }
+        const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
+        CExpr* base_uptr = builder->make_cast(uptr_ty, base, pc, blk);
+        CExpr* off = idx;
+        if (pa.scale > 1u) {
+          off = builder->make_binary(
+              CBIN_MUL, idx,
+              builder->make_const_int(pa.scale, CType::u(64u), false, false, pc, blk),
+              CType::u(64u), pc, blk);
+        }
+        CExpr* addr_expr = builder->make_binary(CBIN_ADD, base_uptr, off, uptr_ty, pc, blk);
+        CExpr* typed_ptr = builder->make_cast(CType::ptr_to(elem_ty), addr_expr, pc, blk);
+        return builder->make_deref(typed_ptr, elem_ty, pc, blk);
       }
       if (pa.kind == PTR_EXPR_STRUCT_FIELD && pa.base_val != kNoVal && pa.field_offset >= 0LL) {
         CExpr* base = build_val_expr(pa.base_val, depth + 1u);
@@ -487,7 +510,7 @@ struct LoweringCtx {
         ++(*partial_call_count);
       }
     } else {
-      if (site && !site->has_proto && guessed_call_count) {
+      if ((!site || !site->has_proto) && guessed_call_count) {
         ++(*guessed_call_count);
       }
       const uint32_t inline_srcs[3] = {ins.src0, ins.src1, ins.src2};
@@ -584,7 +607,7 @@ struct LoweringCtx {
 
       case OP_CONST: {
         const bool is_s = (ins.is_signed_hint != 0u);
-        const bool prefer_hex = (ins.imm >= 0x1000ULL);
+        const bool prefer_hex = !is_s && (ins.imm >= 0x1000ULL);
         return builder->make_const_int(ins.imm, ty, is_s, prefer_hex, pc, blk);
       }
 

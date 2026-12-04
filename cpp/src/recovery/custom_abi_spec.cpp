@@ -130,12 +130,27 @@ bool validate_custom_abi_spec(const HexCustomAbiSpec* spec) {
     return false;
   }
 
-  // Validate argument locations and reject duplicate physical registers across arguments.
+  // Validate argument locations and reject duplicate physical registers or overlapping stack slots.
   uint32_t used_gp = 0u;
   uint32_t used_fp = 0u;
+  int32_t stack_lo[HEX_CUSTOM_ABI_MAX_ARGS];
+  int32_t stack_hi[HEX_CUSTOM_ABI_MAX_ARGS];
+  uint32_t stack_count = 0u;
   for (uint32_t i = 0u; i < spec->arg_count; ++i) {
-    if (!validate_abi_loc(spec->arg_locs[i], /*allow_none=*/false, &used_gp, &used_fp)) {
+    const HexAbiLoc& loc = spec->arg_locs[i];
+    if (!validate_abi_loc(loc, /*allow_none=*/false, &used_gp, &used_fp)) {
       return false;
+    }
+    if (loc.loc_kind == HEX_ABILOC_STACK) {
+      const int32_t width = loc.byte_width > 0u ? static_cast<int32_t>(loc.byte_width) : 8;
+      const int32_t lo = static_cast<int32_t>(loc.sp_offset);
+      const int32_t hi = lo + width;
+      for (uint32_t j = 0u; j < stack_count; ++j) {
+        if (lo < stack_hi[j] && stack_lo[j] < hi) return false;
+      }
+      stack_lo[stack_count] = lo;
+      stack_hi[stack_count] = hi;
+      ++stack_count;
     }
   }
   return true;

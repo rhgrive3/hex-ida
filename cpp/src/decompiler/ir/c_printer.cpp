@@ -488,9 +488,22 @@ class CPrinter {
         emit_sv(t.custom_name.empty() ? hex::StringView("int64_t") : t.custom_name);
         break;
       case CTYPE_PTR:
-        emit_c("void*");
+        emit_c("void");
+        if (t.ptr_depth == 0u) emit_ch('*');
         break;
       case CTYPE_ARRAY:
+        if (!t.custom_name.empty()) {
+          emit_sv(t.custom_name);
+        } else {
+          switch (t.width_bits) {
+            case 8u: emit_c("uint8_t"); break;
+            case 16u: emit_c("uint16_t"); break;
+            case 32u: emit_c("uint32_t"); break;
+            case 64u: emit_c("uint64_t"); break;
+            default: emit_c("int64_t"); break;
+          }
+        }
+        break;
       case CTYPE_UNKNOWN:
       default:
         emit_c("int64_t");
@@ -520,7 +533,7 @@ class CPrinter {
     emit_ch(';');
     if (!d.comment.empty()) {
       emit_c(" // ");
-      emit_sv(d.comment);
+      emit_comment_inline(d.comment);
     }
     emit_ch('\n');
   }
@@ -690,7 +703,9 @@ class CPrinter {
 
       case CEXPR_BINARY: {
         const uint8_t pprec = expr_precedence(e);
-        const CExpr* l = unwrap_cast(e->lhs, depth + 1u);
+        const bool keep_shr_cast =
+            (static_cast<CBinaryOp>(e->op) == CBIN_SHR && e->lhs && e->lhs->kind == CEXPR_CAST);
+        const CExpr* l = keep_shr_cast ? e->lhs : unwrap_cast(e->lhs, depth + 1u);
         const CExpr* r = unwrap_cast(e->rhs, depth + 1u);
         const uint8_t lprec = expr_precedence(l);
         const uint8_t rprec = expr_precedence(r);
@@ -699,7 +714,19 @@ class CPrinter {
         bool rp = opts_.minimal_parens
                       ? (rprec < pprec || (rprec == pprec && !is_associative_same_binary_op(e, r)))
                       : (rprec < 15u);
-        emit_child_expr(l, lp, depth);
+        if (keep_shr_cast) {
+          const CExpr* inner = unwrap_cast(l->lhs, depth + 2u);
+          const uint8_t iprec = expr_precedence(inner);
+          const bool need_p = opts_.minimal_parens ? (iprec < 14u) : (iprec < 15u);
+          if (lp) emit_ch('(');
+          emit_ch('(');
+          emit_type(l->type);
+          emit_ch(')');
+          emit_child_expr(inner, need_p, depth + 1u);
+          if (lp) emit_ch(')');
+        } else {
+          emit_child_expr(l, lp, depth);
+        }
         emit_c(binary_op_str(static_cast<CBinaryOp>(e->op)));
         emit_child_expr(r, rp, depth);
         break;
@@ -782,10 +809,18 @@ class CPrinter {
     }
   }
 
+  void emit_comment_inline(hex::StringView sv) {
+    for (size_t i = 0u; i < sv.size(); ++i) {
+      const char ch = sv[i];
+      if (ch == '\n' || ch == '\r') emit_ch(' ');
+      else emit_ch(ch);
+    }
+  }
+
   void emit_trailing_comment(const CStmt* s) {
     if (s && !s->comment.empty()) {
       emit_c(" // ");
-      emit_sv(s->comment);
+      emit_comment_inline(s->comment);
     }
   }
 
@@ -905,22 +940,24 @@ class CPrinter {
         emit_c("switch (");
         emit_expr(s->cond, depth + 1u);
         emit_c(") {\n");
-        for (uint32_t i = 0u; i < s->case_count; ++i) {
-          const CSwitchCase& sc = s->cases[i];
-          if (sc.is_default) {
-            record_line(sc.source_addr, sc.source_block);
-            emit_indent(indent + 1u);
-            emit_c("default:\n");
-          } else {
-            for (uint32_t v = 0u; v < sc.value_count; ++v) {
+        if (s->cases) {
+          for (uint32_t i = 0u; i < s->case_count; ++i) {
+            const CSwitchCase& sc = s->cases[i];
+            if (sc.is_default) {
               record_line(sc.source_addr, sc.source_block);
               emit_indent(indent + 1u);
-              emit_c("case ");
-              emit_i64_dec(sc.values[v]);
-              emit_c(":\n");
+              emit_c("default:\n");
+            } else if (sc.values) {
+              for (uint32_t v = 0u; v < sc.value_count; ++v) {
+                record_line(sc.source_addr, sc.source_block);
+                emit_indent(indent + 1u);
+                emit_c("case ");
+                emit_i64_dec(sc.values[v]);
+                emit_c(":\n");
+              }
             }
+            emit_block_body(sc.body, indent + 2u, depth);
           }
-          emit_block_body(sc.body, indent + 2u, depth);
         }
         emit_indent(indent);
         emit_c("}\n");
@@ -1002,7 +1039,17 @@ class CPrinter {
         record_line(s->source_addr, s->source_block);
         emit_indent(indent);
         emit_c("// ");
-        emit_sv(s->text);
+        for (size_t i = 0u; i < s->text.size(); ++i) {
+          const char ch = s->text[i];
+          if (ch == '\r') continue;
+          if (ch == '\n') {
+            emit_ch('\n');
+            emit_indent(indent);
+            emit_c("// ");
+          } else {
+            emit_ch(ch);
+          }
+        }
         emit_ch('\n');
         break;
     }

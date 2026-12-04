@@ -17,6 +17,10 @@ struct StackWebScratch {
   uint8_t slot_has_w0_addr_of[kMaxSlots];
 
   uint32_t group_access_idx[kMaxAccesses];
+  uint32_t access_slot[kMaxAccesses];
+  uint32_t comp_acc_off[kMaxSlots + 1u];
+  uint32_t comp_acc_cur[kMaxSlots];
+  uint32_t comp_acc_list[kMaxAccesses];
 
   // Candidate live-range segments for a single non-escaped single-block slot
   uint32_t seg_def_idx[kMaxDefsPerSlot + 1u];
@@ -184,21 +188,26 @@ int32_t hex_stack_web_split(
         accesses[i].kind == HEX_STACK_ACCESS_LOAD || accesses[i].kind == HEX_STACK_ACCESS_STORE;
     const bool is_w0_addr_of =
         accesses[i].kind == HEX_STACK_ACCESS_ADDR_OF && accesses[i].width_bytes == 0u;
-    for (uint32_t u = 0u; u < unique_count; ++u) {
-      if (s.unique_offsets[u] == off) {
-        if (end > s.slot_max_end[u]) {
-          s.slot_max_end[u] = end;
-        }
-        if (is_unbounded_buf) {
-          s.slot_unbounded_buf[u] = 1u;
-        }
-        if (is_rw) {
-          s.slot_has_rw[u] = 1u;
-        }
-        if (is_w0_addr_of) {
-          s.slot_has_w0_addr_of[u] = 1u;
-        }
-        break;
+    uint32_t lo = 0u, hi = unique_count;
+    while (lo < hi) {
+      const uint32_t mid = lo + ((hi - lo) >> 1u);
+      if (s.unique_offsets[mid] < off) lo = mid + 1u;
+      else hi = mid;
+    }
+    const uint32_t u = lo;
+    s.access_slot[i] = u;
+    if (u < unique_count && s.unique_offsets[u] == off) {
+      if (end > s.slot_max_end[u]) {
+        s.slot_max_end[u] = end;
+      }
+      if (is_unbounded_buf) {
+        s.slot_unbounded_buf[u] = 1u;
+      }
+      if (is_rw) {
+        s.slot_has_rw[u] = 1u;
+      }
+      if (is_w0_addr_of) {
+        s.slot_has_w0_addr_of[u] = 1u;
       }
     }
   }
@@ -220,6 +229,21 @@ int32_t hex_stack_web_split(
         uf_union(s.slot_uf, u, v);
       }
     }
+  }
+
+  // Pre-group accesses by connected component root in O(A + S) CSR.
+  for (uint32_t u = 0u; u <= unique_count; ++u) s.comp_acc_off[u] = 0u;
+  for (uint32_t i = 0u; i < access_count; ++i) {
+    const uint32_t root = uf_find(s.slot_uf, s.access_slot[i]);
+    s.comp_acc_off[root + 1u]++;
+  }
+  for (uint32_t u = 0u; u < unique_count; ++u) {
+    s.comp_acc_off[u + 1u] += s.comp_acc_off[u];
+    s.comp_acc_cur[u] = s.comp_acc_off[u];
+  }
+  for (uint32_t i = 0u; i < access_count; ++i) {
+    const uint32_t root = uf_find(s.slot_uf, s.access_slot[i]);
+    s.comp_acc_list[s.comp_acc_cur[root]++] = i;
   }
 
   uint32_t total_webs = 0u;
@@ -259,19 +283,10 @@ int32_t hex_stack_web_split(
     uint16_t max_width = 0u;
     uint32_t store_count = 0u;
 
-    for (uint32_t i = 0u; i < access_count; ++i) {
-      // Find offset slot index for accesses[i]
-      uint32_t slot_idx = unique_count;
-      for (uint32_t v = u; v < unique_count; ++v) {
-        if (s.unique_offsets[v] == accesses[i].stack_offset) {
-          slot_idx = v;
-          break;
-        }
-      }
-      if (slot_idx >= unique_count || uf_find(s.slot_uf, slot_idx) != comp_root) {
-        continue;
-      }
-
+    const uint32_t acc_beg = s.comp_acc_off[comp_root];
+    const uint32_t acc_end = s.comp_acc_off[comp_root + 1u];
+    for (uint32_t ai = acc_beg; ai < acc_end; ++ai) {
+      const uint32_t i = s.comp_acc_list[ai];
       s.group_access_idx[n++] = i;
       const HexStackAccessIn& acc = accesses[i];
       if (acc.kind == HEX_STACK_ACCESS_ADDR_OF) {

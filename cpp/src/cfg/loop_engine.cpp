@@ -305,7 +305,6 @@ extern "C" HexStatus hex_loop_analyze_arena(
       builders[lid].latches.init(&arena);
       builders[lid].nodes.init(&arena);
       builders[lid].exits.init(&arena);
-      if (!builders[lid].nodes.push_back(header)) return HEX_ERR_OOM;
     }
     LoopBuilder& loop = builders[lid];
 
@@ -654,7 +653,30 @@ uint32_t hex_loop_analyze(
   if ((succ_off_ptr & 3u) != 0u || (succ_dst_ptr & 3u) != 0u) {
     return static_cast<uint32_t>(HEX_ERR_INVALID_ARG);
   }
+#if !defined(__wasm__)
+  if (n > 0u) {
+    const uint64_t off_bytes = (static_cast<uint64_t>(n) + 1u) * sizeof(uint32_t);
+    if (succ_off_ptr == 0u || static_cast<uint64_t>(succ_off_ptr) + off_bytes > kNativeAbiArenaBytes) {
+      return static_cast<uint32_t>(HEX_ERR_INVALID_ARG);
+    }
+    if (terminating_mask_ptr != 0u &&
+        static_cast<uint64_t>(terminating_mask_ptr) + static_cast<uint64_t>(n) > kNativeAbiArenaBytes) {
+      return static_cast<uint32_t>(HEX_ERR_INVALID_ARG);
+    }
+  }
+#endif
   const uint32_t* succ_off = loop_handle_to_ptr<uint32_t>(succ_off_ptr);
+#if !defined(__wasm__)
+  if (n > 0u && succ_off != nullptr) {
+    const uint32_t edge_count = succ_off[n];
+    if (edge_count > 0u) {
+      const uint64_t dst_bytes = static_cast<uint64_t>(edge_count) * sizeof(int32_t);
+      if (succ_dst_ptr == 0u || static_cast<uint64_t>(succ_dst_ptr) + dst_bytes > kNativeAbiArenaBytes) {
+        return static_cast<uint32_t>(HEX_ERR_INVALID_ARG);
+      }
+    }
+  }
+#endif
   const int32_t* succ_dst = loop_handle_to_ptr<int32_t>(succ_dst_ptr);
   const uint8_t* term_mask = loop_handle_to_ptr<uint8_t>(terminating_mask_ptr);
   HexLoopBudget budget{max_loop_memberships, max_loop_walk_steps};

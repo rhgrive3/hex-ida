@@ -130,11 +130,16 @@ HexStatus hex_cff_unflatten(
     out_deg[i] = 0u;
   }
 
+  static BitSet256 seen_edge[kMaxCffBlocks];
+  for (uint32_t i = 0u; i < block_count; ++i) seen_edge[i].clear();
+
   uint32_t valid_edge_count = 0u;
   for (uint32_t e = 0u; e < in_edge_count; ++e) {
     const uint32_t s = find_block_index(blocks, block_count, in_edges[e].src_block);
     const uint32_t d = find_block_index(blocks, block_count, in_edges[e].dst_block);
     if (s == kNone || d == kNone) continue;
+    if (seen_edge[s].test(d)) continue;
+    seen_edge[s].set(d);
     edge_src[valid_edge_count] = s;
     edge_dst[valid_edge_count] = d;
     ++valid_edge_count;
@@ -268,14 +273,14 @@ HexStatus hex_cff_unflatten(
     if (i == disp_idx || reachable[i] == 0u) continue;
 
     if ((blocks[i].flags & HEX_CFF_BLK_STATE_EXTERN) != 0u &&
-        (state_var == 0u || blocks[i].state_var_id == state_var)) {
+        (state_var == 0u || blocks[i].state_var_id == 0u || blocks[i].state_var_id == state_var)) {
       out_result->status = HEX_CFF_STATUS_ABORT_GUARD;
       out_result->guard_fail_reason = HEX_CFF_GUARD_NATURAL_FSM;
       return HEX_OK;
     }
 
     if ((blocks[i].flags & HEX_CFF_BLK_STATE_ESCAPES) != 0u &&
-        (state_var == 0u || blocks[i].state_var_id == state_var)) {
+        (state_var == 0u || blocks[i].state_var_id == 0u || blocks[i].state_var_id == state_var)) {
       out_result->status = HEX_CFF_STATUS_ABORT_GUARD;
       out_result->guard_fail_reason = HEX_CFF_GUARD_STATE_ESCAPE;
       return HEX_OK;
