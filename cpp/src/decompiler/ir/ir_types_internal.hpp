@@ -131,8 +131,15 @@ inline bool is_float_like(const IrType& t) {
   return t.kind == TypeKind::FLOAT || t.kind == TypeKind::DOUBLE;
 }
 
+inline bool add_i64_checked(int64_t a, int64_t b, int64_t* out) {
+  if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;
+  *out = a + b;
+  return true;
+}
+
 inline bool add_i32_checked(int32_t base, int64_t delta, int32_t* out) {
-  const int64_t sum = static_cast<int64_t>(base) + delta;
+  int64_t sum = 0;
+  if (!add_i64_checked(static_cast<int64_t>(base), delta, &sum)) return false;
   if (sum < -2147483648LL || sum > 2147483647LL) return false;
   *out = static_cast<int32_t>(sum);
   return true;
@@ -142,10 +149,34 @@ inline bool add_i32_checked(int32_t base, int64_t delta, int32_t* out) {
 inline IrType deref_pointer_type(const IrType& ptr_ty) {
   if (ptr_ty.kind != TypeKind::PTR) return IrType::unknown();
   if (ptr_ty.ptr_depth > 1u) {
+    uint32_t new_len = ptr_ty.name_len;
+    if (new_len > 0u) {
+      auto is_sp = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+      auto trim_r = [&](uint32_t& len) {
+        while (len > 0u && is_sp(ptr_ty.name[len - 1u])) --len;
+      };
+      auto strip_qual = [&](uint32_t& len, const char* q, uint32_t qlen) -> bool {
+        if (len >= qlen && hex::mem_cmp(ptr_ty.name + len - qlen, q, qlen) == 0 &&
+            (len == qlen || is_sp(ptr_ty.name[len - qlen - 1u]) || ptr_ty.name[len - qlen - 1u] == '*')) {
+          len -= qlen;
+          trim_r(len);
+          return true;
+        }
+        return false;
+      };
+      trim_r(new_len);
+      while (strip_qual(new_len, "const", 5u) ||
+             strip_qual(new_len, "volatile", 8u) ||
+             strip_qual(new_len, "restrict", 8u)) {}
+      if (new_len > 0u && ptr_ty.name[new_len - 1u] == '*') {
+        --new_len;
+        trim_r(new_len);
+      }
+    }
     return IrType::ptr(
         static_cast<uint8_t>(ptr_ty.ptr_depth - 1u),
-        ptr_ty.name_len > 0u ? ptr_ty.name : nullptr,
-        ptr_ty.name_len,
+        new_len > 0u ? ptr_ty.name : nullptr,
+        new_len,
         ptr_ty.til_tid,
         ptr_ty.is_const);
   }

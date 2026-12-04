@@ -16,6 +16,7 @@ using hex::ir::IrPhiIncoming;
 using hex::ir::kNone;
 
 using detail::add_i32_checked;
+using detail::add_i64_checked;
 using detail::copy_bounded;
 using detail::cstr_len_bounded;
 using detail::deref_pointer_type;
@@ -60,12 +61,6 @@ inline IrType infer_mem_value_type(const IrInst& ins) {
     return IrType::int_n(bits);
   }
   return IrType::uint_n(bits);
-}
-
-inline bool add_i64_checked(int64_t a, int64_t b, int64_t* out) {
-  if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;
-  *out = a + b;
-  return true;
 }
 
 // Per-SSA-value solver state (all temporary arrays live on scratch_arena).
