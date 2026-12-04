@@ -33,15 +33,38 @@ export function proveAllGatesFailClosed() {
     // WO1-Q is not done: the real ledger may already have WO1-Q done, and then a
     // production decompiler change is correctly allowed.
 
-    // 2. G-RED-FREEZE: red main check-runs + PR without fix-main label
-    const redJson = path.join(tmp, 'red-checks.json');
+    // 2. G-RED-FREEZE: exactly one authoritative check is red. A positive
+    // control prevents malformed/missing evidence from passing this proof.
     const mainSha = 'a'.repeat(40);
-    fs.writeFileSync(redJson, JSON.stringify({ main_sha: mainSha, check_runs: [{
-      id: 1, head_sha: mainSha, name: 'invariant-gates', status: 'completed',
-      conclusion: 'failure', html_url: 'https://example.invalid/1', app: { id: 15368, slug: 'github-actions' },
-    }] }));
-    const rFreeze = runCli('tools/validation/red-main-freeze.mjs', ['--check-runs-json', redJson, '--labels', 'enhancement']);
-    results.push({ gate: 'G-RED-FREEZE', failedAsExpected: rFreeze.status !== 0, status: rFreeze.status, detail: (rFreeze.stderr || rFreeze.stdout).trim().split('\n')[0] });
+    const required = [
+      'invariant-gates', 'browser-matrix', 'userscript', 'embed-browser', 'sync',
+      'Run C++20 native unit tests', 'Run C++20 native unit tests (ASan + UBSan)',
+    ];
+    const redJson = path.join(tmp, 'red-checks.json');
+    const greenJson = path.join(tmp, 'green-checks.json');
+    const checks = required.map((name, i) => ({
+      id: i + 1, head_sha: mainSha, name, status: 'completed',
+      conclusion: 'success', app: { id: 15368, slug: 'github-actions' },
+    }));
+    fs.writeFileSync(greenJson, JSON.stringify({ main_sha: mainSha, check_runs: checks }));
+    fs.writeFileSync(redJson, JSON.stringify({
+      main_sha: mainSha,
+      check_runs: checks.map((check) => check.name === 'invariant-gates'
+        ? { ...check, conclusion: 'failure' }
+        : check),
+    }));
+    const freeze = (file) => runCli('tools/validation/red-main-freeze.mjs', ['--check-runs-json', file, '--labels', 'enhancement']);
+    const rGreen = freeze(greenJson);
+    const rFreeze = freeze(redJson);
+    const output = [rFreeze.stderr, rFreeze.stdout].filter(Boolean).join('\n').trim().split('\n');
+    const detail = output.find((line) => line.startsWith('[G-RED-FREEZE] FAIL:')) ?? output[0];
+    results.push({
+      gate: 'G-RED-FREEZE',
+      failedAsExpected: rGreen.status === 0 && rFreeze.status === 1 &&
+        detail.includes('(invariant-gates=failure)'),
+      status: rFreeze.status,
+      detail: rGreen.status === 0 ? detail : `all-green control exited ${rGreen.status}: ${(rGreen.stderr || rGreen.stdout || '').trim().split('\n')[0]}`,
+    });
 
     // 3. runtime-size-gate: pass runtime bytes exceeding 95% ceiling (63 MiB of 64 MiB)
     const rSize = runCli('tools/validation/runtime-size-gate.mjs', ['--runtime-bytes', String(63 * 1024 * 1024)]);
