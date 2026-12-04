@@ -18,6 +18,10 @@ export const REQUIRED_MAIN_CHECKS = Object.freeze([
   'Run C++20 native unit tests (ASan + UBSan)',
 ]);
 
+// GitHub.com integration ID used by protected main for GitHub Actions.
+// App slugs and check names are not the authoritative provider identity.
+const GITHUB_ACTIONS_APP_ID = 15368;
+
 const isSha = (sha) => typeof sha === 'string' && /^[a-f0-9]{40}$/.test(sha);
 const checkId = (run) => Number.isSafeInteger(run?.id) && run.id > 0 ? run.id : null;
 
@@ -41,7 +45,7 @@ export function evaluateRedMainFreeze({
   const candidates = new Map();
   const invalid = new Set();
   for (const check of checkRuns) {
-    if (check?.head_sha !== mainSha || !names.has(check.name)) continue;
+    if (check?.head_sha !== mainSha || !names.has(check.name) || check.app?.id !== GITHUB_ACTIONS_APP_ID) continue;
     const id = checkId(check);
     if (id === null) {
       invalid.add(check.name);

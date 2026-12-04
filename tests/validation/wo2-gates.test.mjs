@@ -264,7 +264,8 @@ test('G-GENERATED: --check-pr fails closed on missing base ref or git diff failu
 const MAIN_SHA = 'a'.repeat(40);
 const STALE_MAIN_SHA = 'b'.repeat(40);
 const mainCheck = (name, id, extras = {}) => ({
-  name, id, head_sha: MAIN_SHA, status: 'completed', conclusion: 'success', ...extras,
+  name, id, head_sha: MAIN_SHA, status: 'completed', conclusion: 'success',
+  app: { id: 15368, slug: 'github-actions' }, ...extras,
 });
 const evaluateFreeze = (request) => evaluateRedMainFreeze({ mainSha: MAIN_SHA, ...request });
 
@@ -313,6 +314,29 @@ test('G-RED-FREEZE: requires a successful completed newest run at the exact main
   assert.equal(read([older, mainCheck('browser-matrix', 0)]).ok, false);
   assert.equal(read([], ['enhancement,fix-main']).ok, false);
   assert.equal(evaluateRedMainFreeze({ checkRuns: [older], prLabels: ['fix-main'] }).ok, false);
+});
+
+test('G-RED-FREEZE: identifies GitHub Actions by app ID before choosing the latest check', () => {
+  const name = 'embed-browser';
+  const failed = mainCheck(name, 10, { conclusion: 'failure' });
+  const passed = mainCheck(name, 11);
+  const read = (checkRuns) => evaluateFreeze({ requiredChecks: [name], checkRuns });
+  for (const app of [
+    { id: 347564, slug: 'external-ci' },
+    { id: 347564, slug: 'github-actions' },
+    { slug: 'github-actions' },
+    { id: '15368', slug: 'github-actions' },
+    null,
+  ]) {
+    const unrelatedSuccess = mainCheck(name, 99, { app });
+    const unrelatedFailure = { ...unrelatedSuccess, conclusion: 'failure' };
+    assert.equal(read([failed, unrelatedSuccess]).failing[0].conclusion, 'failure');
+    assert.equal(read([unrelatedSuccess, failed]).ok, false);
+    assert.equal(read([unrelatedSuccess]).failing[0].conclusion, 'missing');
+    assert.equal(read([passed, unrelatedFailure]).ok, true);
+  }
+  const retrying = mainCheck(name, 12, { status: 'in_progress', conclusion: null });
+  assert.equal(read([passed, retrying]).failing[0].conclusion, 'in_progress');
 });
 
 test('G-RED-FREEZE: validates every pinned check-run page and rechecks the moving main ref', () => {

@@ -38,7 +38,7 @@ export function proveAllGatesFailClosed() {
     const mainSha = 'a'.repeat(40);
     fs.writeFileSync(redJson, JSON.stringify({ main_sha: mainSha, check_runs: [{
       id: 1, head_sha: mainSha, name: 'invariant-gates', status: 'completed',
-      conclusion: 'failure', html_url: 'https://example.invalid/1',
+      conclusion: 'failure', html_url: 'https://example.invalid/1', app: { id: 15368, slug: 'github-actions' },
     }] }));
     const rFreeze = runCli('tools/validation/red-main-freeze.mjs', ['--check-runs-json', redJson, '--labels', 'enhancement']);
     results.push({ gate: 'G-RED-FREEZE', failedAsExpected: rFreeze.status !== 0, status: rFreeze.status, detail: (rFreeze.stderr || rFreeze.stdout).trim().split('\n')[0] });
