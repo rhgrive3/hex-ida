@@ -531,15 +531,25 @@ export function parseDex(bytes, options = {}) {
         dataRange(view.getUint32(codeOff+8,true),1,'dex-invalid-debug-info-offset',1,true);
         codeOffsets.add(codeOff);
       };
-      let lastMethodIdx=0;
-      for(let m=0;m<directMethodsSize;m++) {
-        const {value:delta,nextOffset:m1}=readUleb128(dataBytes,cPos); const {value:mFlags,nextOffset:m2}=readUleb128(dataBytes,m1); const {value:codeOff,nextOffset:m3}=readUleb128(dataBytes,m2); cPos=m3;
-        lastMethodIdx+=delta; requireIndex(methods,lastMethodIdx,'dex-invalid-class-data-method-index'); validateCode(codeOff,mFlags); directMethods.push({methodIdx:lastMethodIdx,accessFlags:mFlags,codeOff});
-      }
-      lastMethodIdx=0;
-      for(let m=0;m<virtualMethodsSize;m++) {
-        const {value:delta,nextOffset:m1}=readUleb128(dataBytes,cPos); const {value:mFlags,nextOffset:m2}=readUleb128(dataBytes,m1); const {value:codeOff,nextOffset:m3}=readUleb128(dataBytes,m2); cPos=m3;
-        lastMethodIdx+=delta; requireIndex(methods,lastMethodIdx,'dex-invalid-class-data-method-index'); if((mFlags&(0x0002|0x0008|0x10000))!==0) fail('dex-invalid-virtual-method-access-flags'); validateCode(codeOff,mFlags); virtualMethods.push({methodIdx:lastMethodIdx,accessFlags:mFlags,codeOff});
+      // DEX class_data places static/private methods and initializers in
+      // direct_methods. Native only governs whether code may be present.
+      for (const [count, output, expectDirect] of [[directMethodsSize, directMethods, true], [virtualMethodsSize, virtualMethods, false]]) {
+        let methodIdx = 0;
+        for (let m = 0; m < count; m++) {
+          const delta = readUleb128(dataBytes, cPos);
+          const flags = readUleb128(dataBytes, delta.nextOffset);
+          const code = readUleb128(dataBytes, flags.nextOffset);
+          cPos = code.nextOffset;
+          methodIdx += delta.value;
+          const method = requireIndex(methods, methodIdx, 'dex-invalid-class-data-method-index');
+          const constructor = method.name === '<init>' || method.name === '<clinit>';
+          const isDirect = constructor || (flags.value & (0x0002 | 0x0008)) !== 0;
+          if (isDirect !== expectDirect || (!constructor && (flags.value & 0x10000) !== 0)) {
+            fail(expectDirect ? 'dex-invalid-direct-method-access-flags' : 'dex-invalid-virtual-method-access-flags');
+          }
+          validateCode(code.value, flags.value);
+          output.push({ methodIdx, accessFlags:flags.value, codeOff:code.value });
+        }
       }
     }
     // class_def_item.interfaces_off is the authority for implemented
