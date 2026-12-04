@@ -20,7 +20,10 @@ function u16(v, o, c) { if (o < 0 || o + 2 > v.byteLength) fail(c); return v.get
 function u32(v, o, c) { if (o < 0 || o + 4 > v.byteLength) fail(c); return v.getUint32(o, true); }
 
 export function asUint8Array(bytes) {
-  return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (bytes instanceof Uint8Array) return bytes;
+  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+  return new Uint8Array(bytes);
 }
 
 export function readCilPeLayout(bytes, view) {

@@ -247,19 +247,19 @@ test('#8716 out-of-frame local access still fails closed', () => {
 });
 
 test('#8716 budget exhaustion surfaces as resource-limited partial, never valid', () => {
-  // 4000 long parameters fill 8000 initial local cells; a few hundred nops
-  // re-publish them once per offset and cross the documented cell budget.
-  const descriptor = `(${'J'.repeat(4000)})V`;
+  // HEX-862 enforces JVMS's 255-slot parameter cap, so use 120 long parameters
+  // (240 valid slots) across enough offsets to cross the documented cell budget.
+  const descriptor = `(${'J'.repeat(120)})V`;
   const bundles = [];
-  for (let offset = 0; offset < 399; offset++) bundles.push(exactBundle(offset, 0x00));
-  bundles.push(exactBundle(399, 0xb1, { controlEffects: [{ kind: 'return' }] }));
+  for (let offset = 0; offset < 12000; offset++) bundles.push(exactBundle(offset, 0x00));
+  bundles.push(exactBundle(12000, 0xb1, { controlEffects: [{ kind: 'return' }] }));
   const started = process.hrtime.bigint();
   const report = verifyJvmMethod(decodedMethod({
     descriptor,
     bundles,
-    codeLength: 400,
+    codeLength: 12001,
     maxStack: 0,
-    maxLocals: 8000,
+    maxLocals: 240,
   }));
   const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
   assert.notEqual(report.status, 'valid');

@@ -56,7 +56,7 @@ function bundleOf(fn, opcode) { return fn.bundles.find((b) => b.opcode === opcod
   assert.ok(b, 'new bundle must be published');
   assert.equal(b.completeness, 'partial',
     'a valid `new` must fail closed on the still-unrepresented allocation authority (DEX-aligned)');
-  assert.equal(b.producedValues[0].bits, 64);
+  assert.equal(b.producedValues[0].bits, 32);
   assert.equal(b.producedValues[0].cpClassIndex, 4);
   assert.equal(b.producedValues[0].valueType, 'java/lang/String',
     'resolved allocated class name must survive to the bridge metadata');

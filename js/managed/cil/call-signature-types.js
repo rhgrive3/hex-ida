@@ -175,8 +175,10 @@ function parseType(bytes, offset, code, depth = 0, methodGenericArity = null, ty
     const kind = bytes[pos++];
     if (kind !== 0x11 && kind !== 0x12) fail(code);
     const ref = parseTypeDefOrRef(bytes, pos, code, typeDefOrRefRowCounts);
+    if ((ref.encoded & 0x03) === 2) fail('cil-genericinst-typespec-target');
     pos = ref.next;
     const count = readCompressed(bytes, pos, code);
+    if (count.value < 1) fail('cil-genericinst-zero-args');
     pos = count.next;
     const genericArgs = [];
     for (let i = 0; i < count.value; i++) {
@@ -256,6 +258,7 @@ function parseMethodSignature(bytes, offset, code, depth = 0, requireEnd = true,
   const declaresMethodGenerics = (callConvention & 0x10) !== 0;
   if (declaresMethodGenerics) {
     const generic = readCompressed(bytes, offset, code);
+    if (generic.value < 1) fail('cil-generic-method-zero-params');
     genericParameterCount = generic.value;
     offset = generic.next;
   }
@@ -456,17 +459,20 @@ export function parseCilTypeSpecSignature(blob, typeDefOrRefRowCounts = null) {
 // signature — not only at the top level. Substituting only top-level values
 // would let a MethodSpec instantiation publish an unresolved generic as an
 // exact pointee/element identity.
-export function substituteCilMethodGeneric(value, args) {
+export function substituteCilMethodGeneric(value, args, seen = new WeakSet()) {
+  if (!value || typeof value !== 'object') return value;
+  if (seen.has(value)) fail('cil-call-signature-cyclic-reference');
+  seen.add(value);
+  try {
   if (Array.isArray(value)) {
     let changed = false;
     const mapped = value.map((entry) => {
-      const substituted = substituteCilMethodGeneric(entry, args);
+      const substituted = substituteCilMethodGeneric(entry, args, seen);
       if (substituted !== entry) changed = true;
       return substituted;
     });
     return changed ? Object.freeze(mapped) : value;
   }
-  if (!value || typeof value !== 'object') return value;
   if (value.stackType === 'method-generic') {
     const index = value.genericIndex;
     if (!Number.isSafeInteger(index) || index < 0 || index >= args.length) {
@@ -495,9 +501,12 @@ export function substituteCilMethodGeneric(value, args) {
   const out = {};
   for (const key of Object.keys(value)) {
     const entry = value[key];
-    const substituted = substituteCilMethodGeneric(entry, args);
+    const substituted = substituteCilMethodGeneric(entry, args, seen);
     if (substituted !== entry) changed = true;
     out[key] = substituted;
   }
   return changed ? Object.freeze(out) : value;
+  } finally {
+    seen.delete(value);
+  }
 }

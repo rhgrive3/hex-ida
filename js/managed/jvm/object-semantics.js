@@ -3,7 +3,7 @@ import { parseJvmMethodDescriptor } from './descriptors.js';
 
 const MANAGED_HEAP_REFERENCE = Object.freeze({
   kind: 'address',
-  widthBits: 64,
+  widthBits: 32,
   addressSpace: 'managed-heap',
 });
 
@@ -167,7 +167,7 @@ export function applyJvmObjectIdentitySemantics(lifted, jvmClass, options = {}) 
       if (resolved?.name === '<init>' && stackFactsTrusted) {
         const receiverIndex = stackFacts.length - resolved.parameterCount - 1;
         const receiver = receiverIndex >= 0 ? stackFacts[receiverIndex] : null;
-        if (receiver?.allocationId) {
+        if (receiver?.allocationId && receiver.allocationState === 'uninitialized' && receiver.allocatedClass === resolved.owner) {
           callEffects = original.callEffects.map((effect, index) => index === 0 ? {
             ...effect,
             owner: resolved.owner,

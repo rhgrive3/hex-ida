@@ -150,10 +150,19 @@ function skipTypeList(view, offset, limit, hasNext = true) {
   return end;
 }
 
-function skipUint32List(view, offset, limit) {
+function skipUint32List(view, offset, limit, dataOff = 0, dataEnd = limit, allowZero = false, align = 1, minSize = 1) {
   checkedRange(limit, offset, 4, RANGE_ERROR);
   const count = view.getUint32(offset, true);
   if (count > Math.floor((limit - offset - 4) / 4)) fail(RANGE_ERROR);
+  for (let i = 0; i < count; i++) {
+    const ptr = view.getUint32(offset + 4 + i * 4, true);
+    if (ptr === 0) {
+      if (!allowZero) fail(RANGE_ERROR);
+      continue;
+    }
+    if (ptr < dataOff || ptr % align !== 0) fail(RANGE_ERROR);
+    checkedRange(dataEnd, ptr, minSize, RANGE_ERROR);
+  }
   return offset + 4 + count * 4;
 }
 
@@ -261,17 +270,27 @@ function skipAnnotationItem(bytes, offset, limit) {
   return skipEncodedAnnotation(bytes, offset + 1, limit);
 }
 
-function skipAnnotationsDirectory(view, offset, limit) {
+function skipAnnotationsDirectory(view, offset, limit, dataOff = 0, dataEnd = limit) {
   checkedRange(limit, offset, 16, RANGE_ERROR);
+  const classAnnOff = view.getUint32(offset, true);
+  if (classAnnOff !== 0) {
+    if (classAnnOff < dataOff || classAnnOff % 4 !== 0) fail(RANGE_ERROR);
+    checkedRange(dataEnd, classAnnOff, 4, RANGE_ERROR);
+  }
   const fields = view.getUint32(offset + 4, true);
   const methods = view.getUint32(offset + 8, true);
   const parameters = view.getUint32(offset + 12, true);
   const count = fields + methods + parameters;
   if (!Number.isSafeInteger(count) || count > Math.floor((limit - offset - 16) / 8)) fail(RANGE_ERROR);
+  for (let i = 0; i < count; i++) {
+    const annOff = view.getUint32(offset + 16 + i * 8 + 4, true);
+    if (annOff === 0 || annOff < dataOff || annOff % 4 !== 0) fail(RANGE_ERROR);
+    checkedRange(dataEnd, annOff, 4, RANGE_ERROR);
+  }
   return offset + 16 + count * 8;
 }
 
-function variableSectionEnd(bytes, view, type, size, offset, limit) {
+function variableSectionEnd(bytes, view, type, size, offset, limit, dataOff, dataEnd, codeItemOffsets = null) {
   const minBytes = (type === TYPE_TYPE_LIST || type === TYPE_ANNOTATION_SET_REF_LIST
     || type === TYPE_ANNOTATION_SET_ITEM) ? 4
     : type === TYPE_CODE_ITEM || type === TYPE_ANNOTATIONS_DIRECTORY_ITEM ? 16 : 1;
@@ -279,44 +298,62 @@ function variableSectionEnd(bytes, view, type, size, offset, limit) {
   let pos = offset;
   for (let i = 0; i < size; i++) {
     if (type === TYPE_TYPE_LIST) pos = skipTypeList(view, pos, limit, i + 1 < size);
-    else if (type === TYPE_ANNOTATION_SET_REF_LIST || type === TYPE_ANNOTATION_SET_ITEM) pos = skipUint32List(view, pos, limit);
+    else if (type === TYPE_ANNOTATION_SET_REF_LIST) pos = skipUint32List(view, pos, limit, dataOff, dataEnd, true, 4, 4);
+    else if (type === TYPE_ANNOTATION_SET_ITEM) pos = skipUint32List(view, pos, limit, dataOff, dataEnd, false, 1, 1);
     else if (type === TYPE_CLASS_DATA_ITEM) pos = skipClassData(bytes, pos, limit);
     else if (type === TYPE_CODE_ITEM) {
       if (pos % 4 !== 0) fail('dex-invalid-map-item-alignment');
+      if (codeItemOffsets) codeItemOffsets.add(pos);
       pos = skipCodeItem(bytes, view, pos, limit);
       if (i + 1 < size) pos = align4(pos);
     } else if (type === TYPE_STRING_DATA_ITEM) pos = skipStringData(bytes, pos, limit);
     else if (type === TYPE_DEBUG_INFO_ITEM) pos = skipDebugInfo(bytes, pos, limit);
     else if (type === TYPE_ANNOTATION_ITEM) pos = skipAnnotationItem(bytes, pos, limit);
     else if (type === TYPE_ENCODED_ARRAY_ITEM) pos = skipEncodedArray(bytes, pos, limit);
-    else if (type === TYPE_ANNOTATIONS_DIRECTORY_ITEM) pos = skipAnnotationsDirectory(view, pos, limit);
+    else if (type === TYPE_ANNOTATIONS_DIRECTORY_ITEM) pos = skipAnnotationsDirectory(view, pos, limit, dataOff, dataEnd);
     else fail('dex-unsupported-map-item-type');
   }
   if (pos > limit) fail(RANGE_ERROR);
   return pos;
 }
 
-function hiddenapiSectionEnd(view, offset, limit) {
+function hiddenapiSectionEnd(view, offset, limit, classDefsSize = 0) {
   checkedRange(limit, offset, 4, RANGE_ERROR);
   const sectionSize = view.getUint32(offset, true);
-  if (sectionSize < 4) fail(RANGE_ERROR);
+  const headerBytes = 4 + classDefsSize * 4;
+  if (!Number.isSafeInteger(headerBytes) || sectionSize < headerBytes) fail(RANGE_ERROR);
   checkedRange(limit, offset, sectionSize, RANGE_ERROR);
+  for (let i = 0; i < classDefsSize; i++) {
+    const entryOff = view.getUint32(offset + 4 + i * 4, true);
+    if (entryOff !== 0 && (entryOff < headerBytes || entryOff >= sectionSize)) fail(RANGE_ERROR);
+  }
   return offset + sectionSize;
 }
 
-export function validateDexMap(bytes, { validateVariableItems = true } = {}) {
-  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+export function validateDexMap(bytes, { validateVariableItems = true, codeOffsets = null } = {}) {
+  const u8 = bytes instanceof Uint8Array
+    ? bytes
+    : (ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes));
   if (u8.length < 0x70) fail('dex-truncated-header');
   const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   const fileSize = view.getUint32(32, true);
   if (fileSize !== u8.length) fail('dex-file-size-mismatch');
   const dexVersion = String.fromCharCode(u8[4], u8[5], u8[6]);
 
+  const linkSize = view.getUint32(44, true);
+  const linkOff = view.getUint32(48, true);
+  if (linkSize === 0) {
+    if (linkOff !== 0) fail('dex-invalid-link-section');
+  } else {
+    if (linkOff === 0) fail('dex-invalid-link-section');
+    checkedRange(fileSize, linkOff, linkSize, 'dex-invalid-link-section');
+  }
+  const classDefsSize = view.getUint32(96, true);
   const mapOff = view.getUint32(52, true);
   const dataSize = view.getUint32(104, true);
   const dataOff = view.getUint32(108, true);
   if (mapOff === 0 || mapOff % 4 !== 0) fail('dex-invalid-map-offset');
-  if (dataSize === 0 || dataOff === 0 || dataOff % 4 !== 0) fail('dex-invalid-data-section');
+  if (dataSize === 0 || dataOff < 0x70 || dataOff % 4 !== 0) fail('dex-invalid-data-section');
   checkedRange(fileSize, dataOff, dataSize, 'dex-invalid-data-section');
   const dataEnd = dataOff + dataSize;
   if (mapOff < dataOff || mapOff >= dataEnd) fail('dex-invalid-map-offset');
@@ -364,7 +401,7 @@ export function validateDexMap(bytes, { validateVariableItems = true } = {}) {
       end = mapEnd;
     } else if (type === TYPE_HIDDENAPI_CLASS_DATA_ITEM) {
       if (size !== 1) fail('dex-invalid-map-item-size');
-      end = hiddenapiSectionEnd(view, offset, fileSize);
+      end = hiddenapiSectionEnd(view, offset, fileSize, classDefsSize);
     }
 
     if (type >= 0x1000 && (offset < dataOff || offset >= dataEnd || (end != null && end > dataEnd))) {
@@ -376,15 +413,21 @@ export function validateDexMap(bytes, { validateVariableItems = true } = {}) {
     byType.set(type, entry);
   }
 
+  const codeItemOffsets = new Set();
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
     const nextOffset = i + 1 < entries.length ? entries[i + 1].offset : (entry.type >= 0x1000 ? dataEnd : fileSize);
     if (entry.end == null) {
       if (!validateVariableItems) continue;
-      entry.end = variableSectionEnd(u8, view, entry.type, entry.size, entry.offset, nextOffset);
+      entry.end = variableSectionEnd(u8, view, entry.type, entry.size, entry.offset, nextOffset, dataOff, dataEnd, entry.type === TYPE_CODE_ITEM ? codeItemOffsets : null);
     }
     if (entry.end > nextOffset) fail('dex-overlapping-map-items');
     if (entry.type >= 0x1000 && entry.end > dataEnd) fail('dex-map-item-outside-data');
+  }
+  if (validateVariableItems && codeOffsets && codeOffsets.size > 0) {
+    for (const co of codeOffsets) {
+      if (!codeItemOffsets.has(co)) fail('dex-invalid-code-offset');
+    }
   }
 
   const mapEntry = byType.get(TYPE_MAP_LIST);

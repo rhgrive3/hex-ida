@@ -99,13 +99,18 @@ function normalizeCompleteness(status, inputCompleteness, { requireExplicit = fa
   return completeness;
 }
 
+function strictEnumValue(value, allowed, code) {
+  if (typeof value !== 'string' || !allowed.has(value)) fail(code);
+  return value;
+}
+
 function validateCompleteness(status, completeness) {
   const source = object(completeness, 'managed-validation-completeness-required');
   const normalized = {
-    structural: enumValue(source.structural, STRUCTURAL_SET, 'managed-validation-structural-completeness-invalid'),
-    specValidation: enumValue(source.specValidation, SPEC_VALIDATION_SET, 'managed-validation-spec-completeness-invalid'),
-    semanticEffect: enumValue(source.semanticEffect, SEMANTIC_EFFECT_SET, 'managed-validation-semantic-completeness-invalid'),
-    resolution: enumValue(source.resolution, RESOLUTION_SET, 'managed-validation-resolution-completeness-invalid'),
+    structural: strictEnumValue(source.structural, STRUCTURAL_SET, 'managed-validation-structural-completeness-invalid'),
+    specValidation: strictEnumValue(source.specValidation, SPEC_VALIDATION_SET, 'managed-validation-spec-completeness-invalid'),
+    semanticEffect: strictEnumValue(source.semanticEffect, SEMANTIC_EFFECT_SET, 'managed-validation-semantic-completeness-invalid'),
+    resolution: strictEnumValue(source.resolution, RESOLUTION_SET, 'managed-validation-resolution-completeness-invalid'),
   };
   assertCompletenessConsistency(status, normalized);
 }

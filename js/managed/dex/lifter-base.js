@@ -135,6 +135,26 @@ export function liftDexMethod(methodIdx, dexImage, options = {}) {
   const insnsStart = codeOff + 16;
   const insnsEnd = insnsStart + insnsSize * 2;
   if (insnsEnd > u8.length) fail('dex-truncated-instructions');
+  if (insnsSize === 0) {
+    const emptyBundle = createVMEffectBundle({
+      frontendId: 'dex',
+      methodId,
+      operationId: createVMOperationId(methodId, 0, 1),
+      bytecodeOffset: 0,
+      mnemonic: 'empty_method_body',
+      completeness: 'partial',
+      unknownEffects: [{ category: 'control', reason: 'dex-empty-instruction-stream' }],
+    }, options);
+    return applySynchronizedMethodSemantics(createVMEffectFunction({
+      methodId,
+      profileId: dexImage.vmSpecEdition,
+      frontendId: 'dex',
+      bundles: [emptyBundle],
+      entryState: { registersSize, insSize, outsSize },
+      exceptionRegions: [],
+      aggregateCompleteness: 'partial',
+    }, options), accessFlags, options);
+  }
 
   // Decode try/catch items
   const exceptionRegions = [];

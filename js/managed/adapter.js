@@ -23,17 +23,35 @@ const WASM_ENTITY_KINDS = Object.freeze({
   3: 'global',
 });
 
+function toNonNegativeBigInt(value, code) {
+  if (typeof value === 'bigint') {
+    if (value < 0n) throw new TypeError(code);
+    return value;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0) throw new TypeError(code);
+    return BigInt(value);
+  }
+  if (typeof value === 'string' && /^(?:0|[1-9][0-9]*|0x[0-9a-fA-F]+)$/.test(value.trim())) {
+    return BigInt(value.trim());
+  }
+  throw new TypeError(code);
+}
+
 function populateWasmImage(image, managedImage) {
   const sections = Array.isArray(managedImage.sections) ? managedImage.sections : [];
   let customIdx = 0;
   const customSections = Array.isArray(managedImage.customSections) ? managedImage.customSections : [];
   for (let i = 0; i < sections.length; i++) {
     const sec = sections[i];
+    if (!sec || typeof sec !== 'object' || Array.isArray(sec)) {
+      throw new TypeError('managed-adapter-invalid-wasm-section');
+    }
     const baseName = WASM_SECTION_NAMES[sec.id] || `section_${sec.id}`;
     const customName = sec.id === 0 ? customSections[customIdx++]?.name : null;
     const name = customName ? `custom.${customName}` : baseName;
-    const offset = BigInt(sec.offset ?? 0);
-    const size = BigInt(sec.size ?? 0);
+    const offset = toNonNegativeBigInt(sec.offset ?? 0, 'managed-adapter-invalid-wasm-section-offset');
+    const size = toNonNegativeBigInt(sec.size ?? 0, 'managed-adapter-invalid-wasm-section-size');
     image.addSection({
       name,
       address: offset,
@@ -143,9 +161,12 @@ function populateWasmImage(image, managedImage) {
 
 function populateDexImage(image, managedImage) {
   const dataSec = managedImage.dataSection;
-  if (dataSec && Number(dataSec.size) > 0) {
-    const offset = BigInt(dataSec.offset ?? 0);
-    const size = BigInt(dataSec.size ?? 0);
+  if (dataSec != null && (typeof dataSec !== 'object' || Array.isArray(dataSec))) {
+    throw new TypeError('managed-adapter-invalid-dex-data-section');
+  }
+  if (dataSec && dataSec.size != null && toNonNegativeBigInt(dataSec.size, 'managed-adapter-invalid-dex-data-section') > 0n) {
+    const offset = toNonNegativeBigInt(dataSec.offset ?? 0, 'managed-adapter-invalid-dex-data-section');
+    const size = toNonNegativeBigInt(dataSec.size, 'managed-adapter-invalid-dex-data-section');
     image.addSection({
       name: 'dex.data',
       address: offset,
@@ -169,11 +190,15 @@ function populateDexImage(image, managedImage) {
       ...(Array.isArray(cls?.virtualMethods) ? cls.virtualMethods : []),
     ];
     for (const def of allDefs) {
+      if (!def || typeof def !== 'object' || Array.isArray(def)) {
+        throw new TypeError('managed-adapter-invalid-dex-method-definition');
+      }
       const meth = methods[def.methodIdx];
       const name = meth ? `${meth.classType}->${meth.name}` : `method_${def.methodIdx}`;
       const isPublic = ((def.accessFlags || 0) & 0x1) !== 0;
-      if (def.codeOff && def.codeOff > 0) {
-        const address = BigInt(def.codeOff);
+      if (def.codeOff != null && def.codeOff !== 0) {
+        const address = toNonNegativeBigInt(def.codeOff, 'managed-adapter-invalid-dex-code-offset');
+        if (address === 0n) continue;
         if (!seenMethodIndices.has(def.methodIdx)) {
           seenMethodIndices.add(def.methodIdx);
           image.functions.push({
@@ -313,27 +338,27 @@ function populateJvmImage(image, managedImage) {
   }
 }
 
-export function adaptManagedImage(managedImage, {
-  frontendId,
-  bytes = null,
-  source = null,
-  fileSize = null,
-} = {}) {
+export function adaptManagedImage(managedImage, options = {}) {
+  const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+  const { frontendId, bytes = null, source = null, fileSize = null } = opts;
   const id = String(frontendId || '').toLowerCase();
   if (!id) throw new TypeError('managed-adapter-frontend-id-required');
-  const rawBytes = bytes instanceof Uint8Array
-    ? bytes
-    : (managedImage?.rawBytes instanceof Uint8Array ? managedImage.rawBytes : new Uint8Array(0));
-  const resolvedFileSize = fileSize != null
-    ? BigInt(fileSize)
-    : BigInt(rawBytes.byteLength || Number(source?.size ?? 0n));
-
   if (id !== 'wasm' && id !== 'dex' && id !== 'cil' && id !== 'jvm') {
     throw new TypeError(`managed-adapter-unsupported-frontend:${id}`);
   }
+  if (!managedImage || typeof managedImage !== 'object' || Array.isArray(managedImage)) {
+    throw new TypeError('managed-adapter-image-invalid');
+  }
+  const rawBytes = bytes instanceof Uint8Array
+    ? bytes
+    : (managedImage.rawBytes instanceof Uint8Array ? managedImage.rawBytes : new Uint8Array(0));
+  const resolvedFileSize = fileSize != null
+    ? toNonNegativeBigInt(fileSize, 'managed-adapter-invalid-file-size')
+    : toNonNegativeBigInt(rawBytes.byteLength || (source?.size ?? 0n), 'managed-adapter-invalid-file-size');
+
   const isWasm64 = id === 'wasm' && (
-    (managedImage?.memories || []).some((m) => m?.addressType === 'i64')
-    || (managedImage?.imports || []).some((imp) => imp?.desc?.kind === 2 && imp?.desc?.addressType === 'i64')
+    (Array.isArray(managedImage.memories) && managedImage.memories.some((m) => m?.addressType === 'i64'))
+    || (Array.isArray(managedImage.imports) && managedImage.imports.some((imp) => imp?.desc?.kind === 2 && (imp?.desc?.limits?.addressType === 'i64' || imp?.desc?.addressType === 'i64')))
   );
   const arch = id === 'wasm' ? (isWasm64 ? 'wasm64' : 'wasm32') : (id === 'dex' ? 'dalvik' : id);
   const bits = isWasm64

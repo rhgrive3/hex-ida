@@ -59,6 +59,9 @@ function sha1(bytes, offset) {
 }
 
 export function validateDexIntegrity(bytes) {
+  if (!bytes || !(bytes instanceof Uint8Array) || bytes.byteLength < PAYLOAD_OFFSET) {
+    fail('dex-truncated-header');
+  }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (view.getUint32(CHECKSUM_OFFSET, true) !== adler32(bytes, SIGNATURE_OFFSET)) fail('dex-checksum-mismatch');
   const signature = sha1(bytes, PAYLOAD_OFFSET);

@@ -47,7 +47,13 @@ function parseStringsHeap(bytes, offset, size, admission = null) {
   while (position < end) {
     admission?.chargeOperations(1);
     const start = position;
-    while (position < end && bytes[position] !== 0) position++;
+    const maxStringBytes = admission?.limits?.maxStringBytes;
+    while (position < end && bytes[position] !== 0) {
+      position++;
+      if (maxStringBytes != null && (position - start) > maxStringBytes) {
+        admission.chargeStringBytes(position - start);
+      }
+    }
     const byteLength = position - start;
     if (byteLength > 0) admission?.chargeStringBytes(byteLength);
     let value;
@@ -321,18 +327,22 @@ function readSignatureCompressed(bytes, offset, code = 'cil-invalid-local-var-si
   return parsed;
 }
 
-function parseTypeDefOrRefEncoded(bytes, offset, code) {
+function parseTypeDefOrRefEncoded(bytes, offset, code, typeDefOrRefCounts = null, allowTypeSpec = true) {
   const parsed = readSignatureCompressed(bytes, offset, code);
   const tag = parsed.value & 0x03;
   const rid = parsed.value >>> 2;
-  if (tag > 2 || rid < 1) fail(code);
+  if (tag > 2 || rid < 1 || (!allowTypeSpec && tag === 2)) fail(code);
+  if (typeDefOrRefCounts) {
+    const rowCount = tag === 0 ? typeDefOrRefCounts.typeDef : tag === 1 ? typeDefOrRefCounts.typeRef : typeDefOrRefCounts.typeSpec;
+    if (rowCount != null && rid > rowCount) fail(code);
+  }
   return parsed.nextOffset;
 }
 
-function consumeCustomMods(bytes, offset, code) {
+function consumeCustomMods(bytes, offset, code, typeDefOrRefCounts = null) {
   let pos = offset;
   while (bytes[pos] === 0x1f || bytes[pos] === 0x20) {
-    pos = parseTypeDefOrRefEncoded(bytes, pos + 1, code);
+    pos = parseTypeDefOrRefEncoded(bytes, pos + 1, code, typeDefOrRefCounts);
   }
   return pos;
 }
@@ -380,9 +390,9 @@ function parseArrayShape(bytes, offset, code) {
   return pos;
 }
 
-function parseSignatureType(bytes, offset, code = 'cil-invalid-local-var-signature', depth = 0) {
+function parseSignatureType(bytes, offset, code = 'cil-invalid-local-var-signature', depth = 0, typeDefOrRefCounts = null) {
   if (depth > 32 || offset >= bytes.length) fail(code);
-  let pos = consumeCustomMods(bytes, offset, code);
+  let pos = consumeCustomMods(bytes, offset, code, typeDefOrRefCounts);
   if (pos >= bytes.length) fail(code);
   const elementType = bytes[pos++];
 
@@ -408,64 +418,67 @@ function parseSignatureType(bytes, offset, code = 'cil-invalid-local-var-signatu
   }
 
   if (elementType === 0x11 || elementType === 0x12) { // VALUETYPE / CLASS
-    return parseTypeDefOrRefEncoded(bytes, pos, code);
+    return parseTypeDefOrRefEncoded(bytes, pos, code, typeDefOrRefCounts);
   }
   if (elementType === 0x13 || elementType === 0x1e) { // VAR / MVAR
     return readSignatureCompressed(bytes, pos, code).nextOffset;
   }
   if (elementType === 0x0f) { // PTR
-    pos = consumeCustomMods(bytes, pos, code);
+    pos = consumeCustomMods(bytes, pos, code, typeDefOrRefCounts);
     if (bytes[pos] === 0x01) return pos + 1; // PTR VOID
-    return parseSignatureType(bytes, pos, code, depth + 1);
+    return parseSignatureType(bytes, pos, code, depth + 1, typeDefOrRefCounts);
   }
   if (elementType === 0x1d) { // SZARRAY
-    pos = consumeCustomMods(bytes, pos, code);
-    return parseSignatureType(bytes, pos, code, depth + 1);
+    pos = consumeCustomMods(bytes, pos, code, typeDefOrRefCounts);
+    return parseSignatureType(bytes, pos, code, depth + 1, typeDefOrRefCounts);
   }
   if (elementType === 0x14) { // ARRAY
-    pos = parseSignatureType(bytes, pos, code, depth + 1);
+    pos = parseSignatureType(bytes, pos, code, depth + 1, typeDefOrRefCounts);
     return parseArrayShape(bytes, pos, code);
   }
   if (elementType === 0x15) { // GENERICINST
     if (bytes[pos] !== 0x11 && bytes[pos] !== 0x12) fail(code);
-    pos = parseTypeDefOrRefEncoded(bytes, pos + 1, code);
+    pos = parseTypeDefOrRefEncoded(bytes, pos + 1, code, typeDefOrRefCounts, false);
     const count = readSignatureCompressed(bytes, pos, code);
+    if (count.value < 1) fail(code);
     pos = count.nextOffset;
     for (let index = 0; index < count.value; index++) {
-      pos = parseSignatureType(bytes, pos, code, depth + 1);
+      pos = parseSignatureType(bytes, pos, code, depth + 1, typeDefOrRefCounts);
     }
     return pos;
   }
   if (elementType === 0x1b) { // FNPTR
-    return parseMethodSignature(bytes, pos, code, depth + 1);
+    return parseMethodSignature(bytes, pos, code, depth + 1, typeDefOrRefCounts);
   }
   fail(code);
 }
 
-function parseReturnType(bytes, offset, code, depth) {
-  let pos = consumeCustomMods(bytes, offset, code);
+function parseReturnType(bytes, offset, code, depth, typeDefOrRefCounts = null) {
+  let pos = consumeCustomMods(bytes, offset, code, typeDefOrRefCounts);
   if (bytes[pos] === 0x01 || bytes[pos] === 0x16) return pos + 1; // VOID / TYPEDBYREF
-  if (bytes[pos] === 0x10) pos = consumeCustomMods(bytes, pos + 1, code); // BYREF
-  return parseSignatureType(bytes, pos, code, depth);
+  if (bytes[pos] === 0x10) pos = consumeCustomMods(bytes, pos + 1, code, typeDefOrRefCounts); // BYREF
+  return parseSignatureType(bytes, pos, code, depth, typeDefOrRefCounts);
 }
 
-function parseParamType(bytes, offset, code, depth) {
-  let pos = consumeCustomMods(bytes, offset, code);
+function parseParamType(bytes, offset, code, depth, typeDefOrRefCounts = null) {
+  let pos = consumeCustomMods(bytes, offset, code, typeDefOrRefCounts);
   if (bytes[pos] === 0x16) return pos + 1; // TYPEDBYREF
-  if (bytes[pos] === 0x10) pos = consumeCustomMods(bytes, pos + 1, code); // BYREF
-  return parseSignatureType(bytes, pos, code, depth);
+  if (bytes[pos] === 0x10) pos = consumeCustomMods(bytes, pos + 1, code, typeDefOrRefCounts); // BYREF
+  return parseSignatureType(bytes, pos, code, depth, typeDefOrRefCounts);
 }
 
-function parseMethodSignature(bytes, offset, code, depth) {
+function parseMethodSignature(bytes, offset, code, depth, typeDefOrRefCounts = null) {
   if (depth > 32 || offset >= bytes.length) fail(code);
   const callConv = bytes[offset++];
   const kind = callConv & 0x0f;
   if (![0x00, 0x01, 0x02, 0x03, 0x04, 0x05].includes(kind) || (callConv & 0x80) !== 0) fail(code);
   if ((callConv & 0x10) !== 0) {
-    offset = readSignatureCompressed(bytes, offset, code).nextOffset;
+    const gen = readSignatureCompressed(bytes, offset, code);
+    if (gen.value < 1) fail(code);
+    offset = gen.nextOffset;
   }
   const count = readSignatureCompressed(bytes, offset, code);
-  offset = parseReturnType(bytes, count.nextOffset, code, depth + 1);
+  offset = parseReturnType(bytes, count.nextOffset, code, depth + 1, typeDefOrRefCounts);
   let sentinelSeen = false;
   for (let index = 0; index < count.value; index++) {
     if (bytes[offset] === 0x41) { // SENTINEL
@@ -473,12 +486,12 @@ function parseMethodSignature(bytes, offset, code, depth) {
       sentinelSeen = true;
       offset += 1;
     }
-    offset = parseParamType(bytes, offset, code, depth + 1);
+    offset = parseParamType(bytes, offset, code, depth + 1, typeDefOrRefCounts);
   }
   return offset;
 }
 
-function validateLocalVarSignature(blob) {
+function validateLocalVarSignature(blob, typeDefOrRefCounts = null) {
   const code = 'cil-invalid-local-var-signature';
   if (!(blob instanceof Uint8Array) || blob.length < 2 || blob[0] !== 0x07) fail(code);
   const count = readSignatureCompressed(blob, 1, code);
@@ -486,7 +499,7 @@ function validateLocalVarSignature(blob) {
   let pos = count.nextOffset;
 
   for (let index = 0; index < count.value; index++) {
-    pos = consumeCustomMods(blob, pos, code);
+    pos = consumeCustomMods(blob, pos, code, typeDefOrRefCounts);
     let constrained = false;
     while (blob[pos] === 0x45) { // PINNED
       constrained = true;
@@ -496,8 +509,8 @@ function validateLocalVarSignature(blob) {
       pos += 1;
       continue;
     }
-    if (blob[pos] === 0x10) pos = consumeCustomMods(blob, pos + 1, code); // BYREF
-    pos = parseSignatureType(blob, pos, code);
+    if (blob[pos] === 0x10) pos = consumeCustomMods(blob, pos + 1, code, typeDefOrRefCounts); // BYREF
+    pos = parseSignatureType(blob, pos, code, 0, typeDefOrRefCounts);
   }
   if (pos !== blob.length) fail(code);
 }
@@ -516,12 +529,7 @@ function localVarSignatureBlob(bytes, token, metadataInfo) {
   }
   checkedRange(bytes, blobStream.offset, blobStream.size, 'cil-metadata-blob-out-of-bounds');
   const heap = bytes.subarray(blobStream.offset, blobStream.offset + blobStream.size);
-  let lengthInfo;
-  try {
-    lengthInfo = readCompressedInt(heap, blobIndex);
-  } catch {
-    fail('cil-local-var-sig-blob-invalid');
-  }
+  const lengthInfo = readSignatureCompressed(heap, blobIndex, 'cil-local-var-sig-blob-invalid');
   const { value:length, nextOffset } = lengthInfo;
   if (!Number.isSafeInteger(length) || nextOffset > heap.length - length) {
     fail('cil-local-var-sig-blob-invalid');
@@ -660,6 +668,11 @@ function validateExceptionClauseRange(clause, codeSize, metadataInfo = null) {
       || !rangeInCode(clause.handlerOffset, clause.handlerLength)) {
     fail('cil-invalid-exception-clause-range');
   }
+  const tryEnd = clause.tryOffset + clause.tryLength;
+  const handlerEnd = clause.handlerOffset + clause.handlerLength;
+  if (clause.tryOffset < handlerEnd && clause.handlerOffset < tryEnd) {
+    fail('cil-invalid-exception-clause-overlap');
+  }
 
   if (clause.kind === 'filter') {
     const filterOffset = clause.classTokenOrFilter;
@@ -693,6 +706,7 @@ function parseMethodBody(bytes, view, offset, metadataInfo = null) {
   const headerByte = bytes[offset];
   if ((headerByte & 0x03) === 0x02) {
     const codeSize = headerByte >> 2;
+    if (codeSize < 1) fail('cil-empty-method-body');
     checkedRange(bytes, offset + 1, codeSize, 'cil-tiny-method-body-truncated');
     return {
       headerOffset: offset,
@@ -713,11 +727,12 @@ function parseMethodBody(bytes, view, offset, metadataInfo = null) {
   checkedRange(bytes, offset, headerSize, 'cil-fat-method-header-truncated');
   const maxStack = readU16(view, offset + 2, 'cil-fat-method-header-truncated');
   const codeSize = readU32(view, offset + 4, 'cil-fat-method-header-truncated');
+  if (codeSize < 1) fail('cil-empty-method-body');
   const localVarSigTok = readU32(view, offset + 8, 'cil-fat-method-header-truncated');
   if (localVarSigTok !== 0) {
     if ((localVarSigTok >>> 24) !== STANDALONE_SIG_TABLE) fail('cil-invalid-local-var-sig-token');
     if (!metadataInfo) fail('cil-local-var-sig-metadata-unavailable');
-    validateLocalVarSignature(localVarSignatureBlob(bytes, localVarSigTok, metadataInfo));
+    validateLocalVarSignature(localVarSignatureBlob(bytes, localVarSigTok, metadataInfo), metadataInfo.typeDefOrRefCounts);
   }
   const codeOffset = offset + headerSize;
   checkedRange(bytes, codeOffset, codeSize, 'cil-fat-method-body-truncated');
@@ -810,9 +825,18 @@ function parseMethodBody(bytes, view, offset, metadataInfo = null) {
   };
 }
 
+function normalizeCilBytes(bytes) {
+  if (!bytes) return null;
+  if (bytes instanceof Uint8Array) return bytes;
+  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+  if (Array.isArray(bytes)) return Uint8Array.from(bytes);
+  return null;
+}
+
 export function probeCil(bytes, options = {}) {
-  if (!bytes || bytes.length < 64) return { supported: false, confidence: 0, reason: 'too-small' };
-  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const u8 = normalizeCilBytes(bytes);
+  if (!u8 || u8.length < 64) return { supported: false, confidence: 0, reason: 'too-small' };
 
   // A PE image is CLI only when its optional-header CLI directory resolves
   // through a section to a structurally valid CLI header and metadata root.
@@ -822,12 +846,17 @@ export function probeCil(bytes, options = {}) {
       const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
       const layout = readPeCliLayout(u8, view);
       if (layout?.cliPresent) {
-        parseMetadataRoot(u8, view, layout.metadataOffset, layout.metadataSize, { headerOnly: options?.headerOnly === true });
+        const admission = options?.metadataAdmission
+          ?? (options?.metadataBudget ? createCilMetadataAdmission(options.metadataBudget) : null);
+        parseMetadataRoot(u8, view, layout.metadataOffset, layout.metadataSize, {
+          headerOnly: options?.headerOnly === true,
+          admission,
+        });
         return { supported: true, confidence: 1.0, formatVersion: 'pe-cli', vmSpecEdition: 'clr-v4' };
       }
       return { supported: false, confidence: 0, reason: layout?.cliPresent === false ? 'cli-directory-missing' : 'invalid-pe-cli' };
     } catch (error) {
-      if (error?.message === 'cil-invalid-strings-utf8') throw error;
+      if (error?.resourceLimited === true || error?.cancelled === true || error?.message === 'cil-invalid-strings-utf8') throw error;
       return { supported: false, confidence: 0, reason: 'malformed-pe-cli' };
     }
   }
@@ -846,7 +875,7 @@ export function probeCil(bytes, options = {}) {
 }
 
 export function readCompressedInt(bytes, offset) {
-  if (offset >= bytes.length) fail('cil-truncated-compressed-int');
+  if (!bytes || !Number.isSafeInteger(offset) || offset < 0 || offset >= bytes.length) fail('cil-truncated-compressed-int');
   const b0 = bytes[offset];
   if ((b0 & 0x80) === 0) {
     return { value: b0, nextOffset: offset + 1 };
@@ -864,9 +893,11 @@ export function readCompressedInt(bytes, offset) {
 }
 
 export function parseCil(bytes, options = {}) {
-  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const u8 = normalizeCilBytes(bytes);
+  if (!u8) fail('cil-unsupported-binary');
   const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-  const probe = probeCil(u8);
+  const admission = options.metadataAdmission ?? createCilMetadataAdmission(options.metadataBudget ?? {});
+  const probe = probeCil(u8, { headerOnly: true, metadataAdmission: admission });
   if (!probe.supported) {
     // The public frontend gates on probeCil. Keep the low-level parser's
     // precise truncation/descriptor errors for plausible raw roots while a
@@ -887,7 +918,6 @@ export function parseCil(bytes, options = {}) {
   // structurally valid assemblies.
   const peCli = readPeCliLayout(u8, view);
   if (peCli?.cliPresent === false) fail('cil-cli-directory-missing');
-  const admission = options.metadataAdmission ?? createCilMetadataAdmission(options.metadataBudget ?? {});
   let bsjbOffset = peCli?.metadataOffset ?? -1;
   let metadataInfo = null;
   if (peCli?.cliPresent) {
