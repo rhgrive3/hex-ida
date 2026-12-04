@@ -777,7 +777,7 @@ export function runInductionPass(context = {}, budget = {}, area = null) {
       if (bound?.constant == null && predicate != null) blockers.push('the bound is not a proved constant');
       if (target.bits == null) blockers.push('the loop variable has no declared width');
 
-      const isPostTest = guardBlock != null && latches.includes(guardBlock);
+      const isPostTest = guardBlock != null && latches.includes(guardBlock) && (guardBlock !== header || comparesUpdated);
       let trip = { exact: null, minimum: null, maximum: null, completeness: 'unknown', reason: blockers[0] ?? null };
       if (blockers.length === 0) {
         const counted = guardedTripCount({

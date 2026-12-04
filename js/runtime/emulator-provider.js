@@ -560,11 +560,8 @@ export class EmulatorProvider {
       provider: this,
       request,
       close: async () => {
-        try {
-          if (connectedBySession && typeof this.engine.disconnect === 'function') await this.engine.disconnect();
-        } finally {
-          if (this.activeSession === session) this.activeSession = null;
-        }
+        if (connectedBySession && typeof this.engine.disconnect === 'function') await this.engine.disconnect();
+        if (this.activeSession === session) this.activeSession = null;
       },
     });
     // Claim provider ownership before the first await. A second open must not
