@@ -8,6 +8,11 @@
       "needs": [
         "clang"
       ]
+    },
+    {
+      "path": "tests/x86-64-rip-global-extern.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }

@@ -3920,6 +3920,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
   const inferredIsGeneral = preText.includes('/* arguments unknown */')
     || preText.includes('__hex_global_')
     || preText.includes('static uint64 global_')
+    || preText.includes('extern uint64 global_')
     || preText.includes('static inline __HEX_UNUSED ')
     || (typeof symbolFor === 'function' && preText.includes('uint64 x0 = '));
   const isGeneral = explicitIsGeneral !== null ? explicitIsGeneral : inferredIsGeneral;
@@ -5016,7 +5017,9 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       if (bytes.length >= 8) byteBufGlobals.push(hex);
       return `static _Alignas(16) uint8_t __hex_global_${hex}_buf[${bytes.length}] = { ${arr} };`;
     });
-    out = out.replace(/^static uint64 global_([0-9A-Fa-f]+) = 0;$/gm, (full, hex) => {
+    // x86-64 C++ emits `extern uint64 global_X;` (value unknown); older emitters wrote `= 0;`.
+    out = out.replace(/^(?:static uint64 global_([0-9A-Fa-f]+) = 0|extern uint64 global_([0-9A-Fa-f]+));$/gm, (full, hexStatic, hexExtern) => {
+      const hex = hexStatic ?? hexExtern;
       const gAddr = BigInt(`0x${hex}`);
       const symRel = elfInfoShared?.symbolRelocs?.get(gAddr);
       if (symRel && symRel.name) {

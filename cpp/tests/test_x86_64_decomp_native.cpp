@@ -411,6 +411,12 @@ void test_general_cmovcc_setcc_and_alu_ext() {
   CHECK(text.find("? 1U : 0U") != std::string::npos);
   CHECK(text.find("(int64)(int32)rax") != std::string::npos);
   CHECK(text.find("global_") != std::string::npos);
+  // Only code bytes are input: RIP-relative data has no known value, so it is extern and
+  // never given an invented zero initializer.
+  CHECK(text.find("extern uint64 global_403135;") != std::string::npos);
+  CHECK(text.find("extern uint64 global_40323C;") != std::string::npos);
+  CHECK(text.find("static uint64 global_") == std::string::npos);
+  CHECK(text.find("global_403135 = 0") == std::string::npos);
   CHECK(verify_c11_syntax(text, "cmov_setcc_alu"));
   std::printf("  [PASS] cmovcc, setcc, cdqe/cqo, shifts/rotates, idiv, xchg, RIP-rel\n");
 }
@@ -1468,6 +1474,141 @@ void test_regression_width_semantics_run() {
   std::printf("  [PASS] width/zero-extension/partial-register semantics (run emitted C, %zu cases)\n", cases.size());
 }
 
+// --- Round 2: #DE, POPCNT, MOVS/STOS, 16-bit IMUL, and output hygiene (Intel SDM Vol. 2) ---
+void test_round2_semantics_and_output_hygiene() {
+  struct RunCase {
+    const char* name;
+    std::vector<uint8_t> code;
+    uint64_t args[6];
+    uint64_t expected;
+  };
+  const uint64_t a0 = 0xf1e2d3c4b5a69788ULL;
+  const uint64_t a1 = 0x0123456789abcdefULL;
+  const std::vector<uint8_t> popcnt_zf = {0xb9, 0x00, 0x00, 0x00, 0x00, 0xf3, 0x48, 0x0f, 0xb8, 0xcf,
+                                          0x0f, 0x94, 0xc1, 0x0f, 0xb6, 0xc1, 0xc3};
+  const std::vector<uint8_t> div64 = {0x48, 0x89, 0xf8, 0x31, 0xd2, 0x48, 0xf7, 0xf6, 0xc3};
+  const std::vector<uint8_t> idiv64 = {0x48, 0x89, 0xf8, 0x48, 0x99, 0x48, 0xf7, 0xfe, 0xc3};
+  const std::vector<uint8_t> idiv32 = {0x48, 0x89, 0xf8, 0x99, 0xf7, 0xfe, 0xc3};
+  const std::vector<RunCase> cases = {
+      // popcnt rax, rdi / popcnt eax, edi (32-bit dest zero-extends).
+      {"r2_popcnt64", {0xf3, 0x48, 0x0f, 0xb8, 0xc7, 0xc3}, {a0, a1, 0, 0, 0, 0},
+       static_cast<uint64_t>(__builtin_popcountll(a0))},
+      {"r2_popcnt32", {0xf3, 0x0f, 0xb8, 0xc7, 0xc3}, {a0, a1, 0, 0, 0, 0},
+       static_cast<uint64_t>(__builtin_popcount(static_cast<uint32_t>(a0)))},
+      // mov rax, rsi; popcnt ax, di: the 16-bit dest keeps bits 63:16.
+      {"r2_popcnt16", {0x48, 0x89, 0xf0, 0x66, 0xf3, 0x0f, 0xb8, 0xc7, 0xc3}, {a0, a1, 0, 0, 0, 0},
+       (a1 & ~0xffffULL) | static_cast<uint64_t>(__builtin_popcount(static_cast<uint16_t>(a0)))},
+      // POPCNT sets ZF from the source.
+      {"r2_popcnt_zf_set", popcnt_zf, {0, 0, 0, 0, 0, 0}, 1ULL},
+      {"r2_popcnt_zf_clear", popcnt_zf, {a0, 0, 0, 0, 0, 0}, 0ULL},
+      // mov rax, rdi; imul ax, si: 16-bit product without C int promotion overflow.
+      {"r2_imul16", {0x48, 0x89, 0xf8, 0x66, 0x0f, 0xaf, 0xc6, 0xc3}, {0x8000, 0x8000, 0, 0, 0, 0}, 0ULL},
+      {"r2_imul16_hi", {0x48, 0x89, 0xf8, 0x66, 0x0f, 0xaf, 0xc6, 0xc3}, {a0, a1, 0, 0, 0, 0},
+       (a0 & ~0xffffULL) | ((a0 * a1) & 0xffffULL)},
+      {"r2_div64", div64, {a0, 7, 0, 0, 0, 0}, a0 / 7ULL},
+      {"r2_idiv64", idiv64, {static_cast<uint64_t>(-100LL), 7, 0, 0, 0, 0}, static_cast<uint64_t>(-14LL)},
+      {"r2_idiv32", idiv32, {0xffffff9cULL, 7, 0, 0, 0, 0}, 0xfffffff2ULL},
+      // rep movsq copies two qwords on the stack; rcx ends at 0.
+      {"r2_rep_movsq",
+       {0x48, 0x83, 0xec, 0x40, 0x48, 0x89, 0x3c, 0x24, 0x48, 0x89, 0x74, 0x24, 0x08, 0x48, 0xc7, 0x44, 0x24,
+        0x10, 0x00, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x44, 0x24, 0x18, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x34,
+        0x24, 0x48, 0x8d, 0x7c, 0x24, 0x10, 0xb9, 0x02, 0x00, 0x00, 0x00, 0xf3, 0x48, 0xa5, 0x48, 0x8b, 0x44,
+        0x24, 0x10, 0x48, 0x33, 0x44, 0x24, 0x18, 0x48, 0x01, 0xc8, 0x48, 0x83, 0xc4, 0x40, 0xc3},
+       {a0, a1, 0, 0, 0, 0}, a0 ^ a1},
+      // rep stosb writes al five times.
+      {"r2_rep_stosb",
+       {0x48, 0x83, 0xec, 0x40, 0x48, 0xc7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xf8, 0x48, 0x8d,
+        0x3c, 0x24, 0xb9, 0x05, 0x00, 0x00, 0x00, 0xf3, 0xaa, 0x48, 0x8b, 0x04, 0x24, 0x48, 0x83, 0xc4, 0x40, 0xc3},
+       {a0, 0, 0, 0, 0, 0}, (a0 & 0xffULL) * 0x0101010101ULL},
+      // Overlapping rep movsb (rdi = rsi + 1) repeats the first byte, element by element.
+      {"r2_rep_movsb_overlap",
+       {0x48, 0x83, 0xec, 0x40, 0x48, 0x89, 0x3c, 0x24, 0x48, 0xc7, 0x44, 0x24, 0x08, 0x00, 0x00, 0x00, 0x00,
+        0x48, 0x8d, 0x34, 0x24, 0x48, 0x8d, 0x7c, 0x24, 0x01, 0xb9, 0x07, 0x00, 0x00, 0x00, 0xf3, 0xa4, 0x48,
+        0x8b, 0x04, 0x24, 0x48, 0x83, 0xc4, 0x40, 0xc3},
+       {a0, 0, 0, 0, 0, 0}, (a0 & 0xffULL) * 0x0101010101010101ULL},
+  };
+  for (const RunCase& c : cases) {
+    uint64_t got = 0;
+    const bool ok = decompile_and_run_u64(c.name, c.code.data(), static_cast<uint32_t>(c.code.size()), c.args, &got);
+    if (!ok) {
+      std::fprintf(stderr, "FAIL: %s could not be decompiled, compiled, and run\n", c.name);
+      ++g_failures;
+      continue;
+    }
+    if (got != c.expected) {
+      std::fprintf(stderr, "FAIL: %s expected 0x%llx got 0x%llx\n", c.name,
+                   static_cast<unsigned long long>(c.expected), static_cast<unsigned long long>(got));
+      ++g_failures;
+    }
+  }
+
+  // #DE: the same emitted C that ran above must stop (trap) for a zero divisor and for a
+  // quotient that does not fit (INT64_MIN / -1, INT32_MIN / -1). It must not return a value.
+  {
+    uint64_t got = 0;
+    const uint64_t div0[6] = {a0, 0, 0, 0, 0, 0};
+    const uint64_t ov64[6] = {0x8000000000000000ULL, ~0ULL, 0, 0, 0, 0};
+    const uint64_t ov32[6] = {0x80000000ULL, 0xffffffffULL, 0, 0, 0, 0};
+    CHECK(!decompile_and_run_u64("r2_div64_by_zero", div64.data(), static_cast<uint32_t>(div64.size()), div0, &got));
+    CHECK(!decompile_and_run_u64("r2_idiv64_overflow", idiv64.data(), static_cast<uint32_t>(idiv64.size()), ov64, &got));
+    CHECK(!decompile_and_run_u64("r2_idiv32_overflow", idiv32.data(), static_cast<uint32_t>(idiv32.size()), ov32, &got));
+    CHECK(hex_engine_decompile_x86_64(div64.data(), static_cast<uint32_t>(div64.size()), 0x401000ULL, "d", 1u,
+                                      HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
+    CHECK(get_emitted_text().find("__builtin_trap()") != std::string::npos);
+  }
+
+  // Prefixes that change MOVS/STOS/POPCNT meaning are not modeled: fail closed.
+  {
+    const uint8_t rep_movs_a32[] = {0x67, 0xf3, 0xa4, 0xc3};   // addr32 rep movsb (ecx/esi/edi)
+    const uint8_t repne_movs[] = {0xf2, 0xa4, 0xc3};           // F2 on MOVS
+    const uint8_t fs_movs[] = {0x64, 0xa4, 0xc3};              // fs: source segment override
+    const uint8_t std_movs[] = {0xfd, 0xf3, 0xa4, 0xc3};       // std (DF = 1) is not decoded
+    CHECK(hex_engine_decompile_x86_64(rep_movs_a32, sizeof(rep_movs_a32), 0x401000ULL, "p", 1u,
+                                      HEX_X86_ABI_SYSV_AMD64, 0u) != HEX_OK);
+    CHECK(hex_engine_decompile_x86_64(repne_movs, sizeof(repne_movs), 0x401000ULL, "p", 1u,
+                                      HEX_X86_ABI_SYSV_AMD64, 0u) != HEX_OK);
+    CHECK(hex_engine_decompile_x86_64(fs_movs, sizeof(fs_movs), 0x401000ULL, "p", 1u,
+                                      HEX_X86_ABI_SYSV_AMD64, 0u) != HEX_OK);
+    CHECK(hex_engine_decompile_x86_64(std_movs, sizeof(std_movs), 0x401000ULL, "p", 1u,
+                                      HEX_X86_ABI_SYSV_AMD64, 0u) != HEX_OK);
+  }
+
+  // A failure after a success leaves no stale text or linemap behind.
+  {
+    const uint8_t good[] = {0x48, 0x89, 0xf8, 0xc3};  // mov rax, rdi; ret
+    const uint8_t bad[] = {0xfd, 0xc3};              // std; ret (undecodable here)
+    CHECK(hex_engine_decompile_x86_64(good, sizeof(good), 0x401000ULL, "g", 1u, HEX_X86_ABI_SYSV_AMD64, 0u) ==
+          HEX_OK);
+    CHECK(hex_x86_64_decomp_get_text_ptr() != nullptr);
+    CHECK(hex_x86_64_decomp_get_linemap_count() > 0u);
+    CHECK(hex_engine_decompile_x86_64(bad, sizeof(bad), 0x401000ULL, "b", 1u, HEX_X86_ABI_SYSV_AMD64, 0u) != HEX_OK);
+    CHECK(hex_x86_64_decomp_get_text_ptr() == nullptr);
+    CHECK(hex_x86_64_decomp_get_text_len() == 0u);
+    CHECK(hex_x86_64_decomp_get_linemap_ptr() == nullptr);
+    CHECK(hex_x86_64_decomp_get_linemap_count() == 0u);
+  }
+
+  // When the text budget runs out, the emitter must not return a shortened body as success.
+  {
+    std::vector<uint8_t> big;
+    for (int k = 0; k < 4000; ++k) {
+      big.push_back(0x48);
+      big.push_back(0xf7);
+      big.push_back(0xf1);  // div rcx (long #DE-checked C per instruction)
+    }
+    big.push_back(0xc3);
+    const uint8_t good[] = {0x48, 0x89, 0xf8, 0xc3};
+    CHECK(hex_engine_decompile_x86_64(good, sizeof(good), 0x401000ULL, "g", 1u, HEX_X86_ABI_SYSV_AMD64, 0u) ==
+          HEX_OK);
+    const HexStatus st = hex_engine_decompile_x86_64(big.data(), static_cast<uint32_t>(big.size()), 0x401000ULL,
+                                                     "big", 3u, HEX_X86_ABI_SYSV_AMD64, 0u);
+    CHECK(st == HEX_ERR_RESOURCE_LIMIT);
+    CHECK(hex_x86_64_decomp_get_text_ptr() == nullptr);
+    CHECK(hex_x86_64_decomp_get_linemap_count() == 0u);
+  }
+  std::printf("  [PASS] round 2: #DE traps, POPCNT, REP MOVS/STOS, IMUL16, prefixes, stale output, truncation\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1488,6 +1629,7 @@ int main() {
   test_wave32_readability_and_compare_fusion();
   test_wave33_track_b_readability();
   test_regression_width_semantics_run();
+  test_round2_semantics_and_output_hygiene();
 
   if (g_failures == 0) {
     std::printf("test_x86_64_decomp_native (ASan+UBSan): ALL PASS\n");

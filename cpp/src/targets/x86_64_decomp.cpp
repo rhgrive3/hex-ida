@@ -1524,6 +1524,9 @@ struct GeneralInsn {
   uint8_t is_f3_movq;
   uint8_t is_trap;  // int3 / hlt / ud2: execution never continues past this instruction
   uint8_t is_flagop;  // clc (F8) / stc (F9) / cmc (F5): only CF changes
+  uint8_t is_popcnt;  // popcnt r, r/m ([66] F3 [REX] 0F B8 /r); d holds the modrm operands
+  uint8_t is_strop;   // movs / stos (A4 A5 AA AB); d.opcode is the string opcode
+  uint8_t strop_rep;  // F3 (rep) prefix on a string instruction
 };
 
 // Decomp-local segment-override markers stored in HexX86Decoded::flags (the decoder only
@@ -1890,12 +1893,14 @@ static bool is_adc_sbb_rcl_rcr(const GeneralInsn& gi) {
 }
 
 static bool reads_flags_conservatively(const GeneralInsn& gi) {
+  if (gi.is_popcnt || gi.is_strop) return false;
   if (gi.is_flagop) return true;  // treat CF-only writers as observers (never fuse across them)
   return is_flag_reading_insn(gi) || is_adc_sbb_rcl_rcr(gi);
 }
 
 static bool kills_all_flags(const GeneralInsn& gi) {
-  if (gi.is_raw || gi.is_xchg || gi.is_leave) return false;
+  if (gi.is_popcnt) return true;  // POPCNT writes ZF and clears CF/OF/SF/PF (AF too)
+  if (gi.is_raw || gi.is_xchg || gi.is_leave || gi.is_strop) return false;
   const HexX86Decoded& d = gi.d;
   if (is_sse2_insn(d)) return false;
   if (d.kind == HEX_X86_KIND_CMP) return true;
@@ -2315,6 +2320,11 @@ static FlagFx flag_effects(const GeneralInsn& gi, bool fused_reader) {
     if (gi.d.opcode == 0xf5u) fx.use = kFlCF;  // cmc
     return fx;
   }
+  if (gi.is_popcnt) {
+    fx.def = kFlAll;  // ZF = (src == 0); CF = OF = SF = PF = 0 (SDM: POPCNT)
+    return fx;
+  }
+  if (gi.is_strop) return fx;  // MOVS / STOS leave EFLAGS unchanged
   if (gi.is_raw || gi.is_xchg || gi.is_leave) return fx;
   const HexX86Decoded& d = gi.d;
   if (is_sse2_insn(d)) return fx;
@@ -2881,6 +2891,88 @@ HexStatus try_emit_x86_64_general(
       continue;
     }
 
+    // POPCNT r, r/m ([66] F3 [REX] 0F B8 /r) and MOVS / STOS ([66] [F3] [REX] A4/A5/AA/AB).
+    // Only the 66 and F3 legacy prefixes are accepted here; any other prefix (segment
+    // override, 67 address size, F2, LOCK) leaves the bytes to the decoder, which rejects them.
+    {
+      uint32_t p = off;
+      uint32_t f3_pos = 0xFFFFFFFFu;
+      bool p66 = false;
+      while (p < byte_len && p - off < 2u) {
+        if (bytes[p] == 0x66u && !p66) {
+          p66 = true;
+        } else if (bytes[p] == 0xf3u && f3_pos == 0xFFFFFFFFu) {
+          f3_pos = p;
+        } else {
+          break;
+        }
+        ++p;
+      }
+      uint8_t s_rex = 0u;
+      uint32_t q = p;
+      if (q < byte_len && (bytes[q] & 0xf0u) == 0x40u) {
+        s_rex = bytes[q];
+        ++q;
+      }
+      if (f3_pos != 0xFFFFFFFFu && q + 1u < byte_len && bytes[q] == 0x0fu && bytes[q + 1u] == 0xb8u) {
+        // Decode the modrm operands through the decoder's IMUL r, r/m (0F AF) path on a copy
+        // without the F3 byte. The copy starts one byte later, so its end address (and so any
+        // RIP-relative target) equals the real one.
+        uint8_t tmp[16];
+        uint32_t tn = 0u;
+        const uint32_t avail = byte_len - off;
+        const uint32_t lim = (avail < 16u) ? avail : 16u;
+        for (uint32_t t = 0u; t < lim; ++t) {
+          const uint32_t src = off + t;
+          if (src == f3_pos) continue;
+          tmp[tn++] = (src == q + 1u) ? static_cast<uint8_t>(0xafu) : bytes[src];
+        }
+        HexX86Decoded pd;
+        hex::mem_set(&pd, 0, sizeof(HexX86Decoded));
+        const HexStatus pst = hex_x86_64_decode_one(tmp, tn, cur_pc + 1u, &pd);
+        if (pst != HEX_OK || pd.valid == 0u || pd.length == 0u ||
+            (pd.flags & (HEX_X86_FLAG_TRUNCATED | HEX_X86_FLAG_INVALID)) != 0u ||
+            (pd.flags & HEX_X86_FLAG_HAS_MODRM) == 0u || pd.opcode != 0x0fu || pd.opcode2 != 0xafu ||
+            static_cast<uint32_t>(pd.length) + 1u > avail ||
+            (pd.op_size != 16u && pd.op_size != 32u && pd.op_size != 64u)) {
+          return HEX_ERR_UNSUPPORTED;
+        }
+        gi.d = pd;
+        gi.d.pc = cur_pc;
+        gi.d.length = static_cast<uint8_t>(pd.length + 1u);
+        gi.d.opcode = 0x0fu;
+        gi.d.opcode2 = 0xb8u;
+        gi.d.kind = HEX_X86_KIND_UNKNOWN;
+        gi.is_popcnt = 1u;
+        off += gi.d.length;
+        ++insn_count;
+        ++valid_insn_count;
+        continue;
+      }
+      if (q < byte_len &&
+          (bytes[q] == 0xa4u || bytes[q] == 0xa5u || bytes[q] == 0xaau || bytes[q] == 0xabu)) {
+        const uint8_t sop = bytes[q];
+        hex::mem_set(&gi.d, 0, sizeof(HexX86Decoded));
+        gi.d.pc = cur_pc;
+        gi.d.length = static_cast<uint8_t>(q + 1u - off);
+        gi.d.opcode = sop;
+        gi.d.op_size = (sop == 0xa4u || sop == 0xaau) ? 8u
+                       : (s_rex & 0x08u) != 0u ? 64u
+                       : p66 ? 16u : 32u;
+        gi.d.kind = HEX_X86_KIND_UNKNOWN;
+        gi.d.valid = 1u;
+        gi.d.reg = kRegNone;
+        gi.d.rm = kRegNone;
+        gi.d.index_reg = kRegNone;
+        gi.is_strop = 1u;
+        gi.strop_rep = (f3_pos != 0xFFFFFFFFu) ? 1u : 0u;
+        off += gi.d.length;
+        ++insn_count;
+        ++valid_insn_count;
+        continue;
+      }
+    }
+
     // XCHG r32/r64, r32/r64 (87 /r, register form only; [REX] 87 modrm with mod == 3).
     // The memory form (an implicitly locked swap) and the 8/16-bit forms stay unsupported.
     {
@@ -3102,6 +3194,24 @@ HexStatus try_emit_x86_64_general(
     }
 
     if (d.kind == HEX_X86_KIND_NOP || gi.is_flagop) continue;
+
+    if (gi.is_popcnt) {
+      if (mod == 3u) mark_reg_read(d.rm, abi_id, gpr_used, gpr_written, param_used);
+      mark_reg_write_w(d.reg, d.op_size, abi_id, gpr_used, gpr_written, param_used);
+      continue;
+    }
+    if (gi.is_strop) {
+      const bool is_movs = (d.opcode == 0xa4u || d.opcode == 0xa5u);
+      mark_reg_read(7u, abi_id, gpr_used, gpr_written, param_used);                 // rdi
+      mark_reg_read(is_movs ? 6u : 0u, abi_id, gpr_used, gpr_written, param_used);  // rsi / rax
+      if (gi.strop_rep) {
+        mark_reg_read(1u, abi_id, gpr_used, gpr_written, param_used);  // rcx
+        mark_reg_write(1u, gpr_used, gpr_written);
+      }
+      mark_reg_write(7u, gpr_used, gpr_written);
+      if (is_movs) mark_reg_write(6u, gpr_used, gpr_written);
+      continue;
+    }
 
     if (d.kind == HEX_X86_KIND_PUSH) {
       uses_stack = true;
@@ -3808,11 +3918,17 @@ HexStatus try_emit_x86_64_general(
     if (uses_gs) tb.put_str("uint64 __hex_gs_base(void);\n");
   }
 
-  // External RIP-relative globals.
+  // External RIP-relative globals. Only the code bytes are input here, so the data at these
+  // addresses is unknown: declare them extern (storage lives in the image) instead of
+  // inventing a zero initializer. The WASM bridge may replace a declaration with the value it
+  // reads from the binary.
+  if (global_count > 0u) {
+    tb.put_str("/* RIP-relative data: defined by the binary image; value not assumed. */\n");
+  }
   for (uint32_t g = 0u; g < global_count; ++g) {
-    tb.put_str("static uint64 global_");
+    tb.put_str("extern uint64 global_");
     tb.put_u64_hex(globals[g], true);
-    tb.put_str(" = 0;\n");
+    tb.put_str(";\n");
   }
 
   char self_sub[32];
@@ -4154,6 +4270,68 @@ HexStatus try_emit_x86_64_general(
         tb.put_str("(void)0;\n");
       }
       last_was_return = false;
+      continue;
+    }
+
+    if (gi.is_popcnt) {
+      // SDM POPCNT: dest = number of set bits in src (16-bit dest merges, 32-bit zero-extends);
+      // ZF = (src == 0); CF, OF, SF, PF (and AF) are cleared.
+      const uint8_t pw = d.op_size;
+      const uint8_t live = sets_live_flags[i];
+      tb.record_line(d.pc);
+      tb.put_indent(indent);
+      tb.put_str("{ uint64 __s = (uint64)(");
+      emit_rm_read(tb, d, pw, globals, global_count);
+      tb.put_str("); ");
+      emit_gpr_write_prefix(tb, d.reg, pw);
+      tb.put_str("(uint64)__builtin_popcountll(__s)");
+      if (pw == 8u || pw == 16u || pw == 32u) {
+        tb.put_str(");");
+      } else {
+        tb.put_str(";");
+      }
+      if ((live & kFlZF) != 0u) tb.put_str(" __hex_zf = (uint8)(__s == 0);");
+      if ((live & kFlCF) != 0u) tb.put_str(" __hex_cf = 0;");
+      if ((live & kFlOF) != 0u) tb.put_str(" __hex_of = 0;");
+      if ((live & kFlSF) != 0u) tb.put_str(" __hex_sf = 0;");
+      if ((live & kFlPF) != 0u) tb.put_str(" __hex_pf = 0;");
+      tb.put_str(" }\n");
+      last_was_return = false;
+      prev_terminated = false;
+      continue;
+    }
+
+    if (gi.is_strop) {
+      // MOVS / STOS with DF = 0 (the SysV and Win64 ABIs require DF clear at entry, and CLD/STD
+      // are not decoded, so DF cannot change inside the function). Each element is copied with
+      // memmove/memcpy, so overlapping REP MOVS keeps the element-by-element hardware result.
+      const bool is_movs = (d.opcode == 0xa4u || d.opcode == 0xa5u);
+      const uint32_t n = static_cast<uint32_t>(d.op_size) / 8u;
+      tb.record_line(d.pc);
+      tb.put_indent(indent);
+      if (gi.strop_rep) tb.put_str("while (rcx != 0) { ");
+      if (is_movs) {
+        tb.put_str("__builtin_memmove((void*)(uintptr_t)rdi, (const void*)(uintptr_t)rsi, ");
+        tb.put_u64_dec(n);
+        tb.put_str("); rsi += ");
+        tb.put_u64_dec(n);
+        tb.put_str("; ");
+      } else {
+        tb.put_str("{ uint");
+        tb.put_u64_dec(d.op_size);
+        tb.put_str(" __v = (uint");
+        tb.put_u64_dec(d.op_size);
+        tb.put_str(")rax; __builtin_memcpy((void*)(uintptr_t)rdi, &__v, ");
+        tb.put_u64_dec(n);
+        tb.put_str("); } ");
+      }
+      tb.put_str("rdi += ");
+      tb.put_u64_dec(n);
+      tb.put_str(";");
+      if (gi.strop_rep) tb.put_str(" rcx -= 1; }");
+      tb.put_str("\n");
+      last_was_return = false;
+      prev_terminated = false;
       continue;
     }
 
@@ -4731,16 +4909,24 @@ HexStatus try_emit_x86_64_general(
           tb.put_str("; }\n");
         }
       } else if (d.opcode == 0x0fu && d.opcode2 == 0xafu) {
+        // 16-bit factors are widened to uint32 first: (uint16)a * (uint16)b would be an int
+        // multiplication after C integer promotion and can overflow (undefined behavior).
+        const char* widen = (w < 32u) ? "(uint32)" : "";
         emit_gpr_write_prefix(tb, d.reg, w, true);
+        tb.put_str(widen);
         emit_gpr_read(tb, d.reg, w);
         tb.put_str(" * ");
+        tb.put_str(widen);
         emit_rm_read(tb, d, w, globals, global_count);
         emit_gpr_write_suffix(tb, w, true);
       } else {
+        const char* widen = (w < 32u) ? "(uint32)" : "";
         emit_gpr_write_prefix(tb, d.reg, w, true);
+        tb.put_str(widen);
         emit_rm_read(tb, d, w, globals, global_count);
         tb.put_str(" * ");
         tb.put_imm_u64(mask_imm_by_size(d.imm, w));
+        if (w < 32u) tb.put_char('U');
         emit_gpr_write_suffix(tb, w, true);
       }
       if (mul_fl != 0u) {
@@ -4937,8 +5123,10 @@ HexStatus try_emit_x86_64_general(
             tb.put_u64_dec(rot_mask);
             tb.put_str(")))");
           } else {
-            // shl (4) / shr (5)
+            // shl (4) / shr (5). 8/16-bit operands are widened to uint32 so that the C shift
+            // is never a signed int shift after integer promotion (count is at most 31).
             tb.put_char('(');
+            if (w < 32u) tb.put_str("(uint32)");
             emit_rm_read(tb, d, w, globals, global_count);
             tb.put_str((grp == 4u) ? " << " : " >> ");
             if (by_cl) {
@@ -5017,42 +5205,64 @@ HexStatus try_emit_x86_64_general(
             if (grp == 3u) flag_from_mem = true;
           }
         } else if (grp == 6u) {
-          // div r/m
+          // div r/m. #DE (divide error) when the divisor is 0 or the quotient does not fit
+          // the destination (Intel SDM DIV); modeled as a trap, never as "skip".
           if (w == 8u) {
-            tb.put_str("{ uint16 __d = (uint16)(");
+            tb.put_str("{ uint32 __d = (uint32)(");
             emit_rm_read(tb, d, 8u, globals, global_count);
-            tb.put_str("); if (__d != 0) { uint16 __n = (uint16)rax; uint8 __q = (uint8)(__n / __d); uint8 __r = (uint8)(__n % __d); rax = (rax & ~0xFFFFULL) | (uint64)__q | ((uint64)__r << 8); } }\n");
+            tb.put_str("); uint32 __n = (uint32)(uint16)rax; if (__d == 0 || __n / __d > 0xFFU) __builtin_trap(); "
+                       "rax = (rax & ~0xFFFFULL) | (uint64)(uint8)(__n / __d) | ((uint64)(uint8)(__n % __d) << 8); }\n");
           } else if (w == 16u) {
             tb.put_str("{ uint32 __d = (uint32)(");
             emit_rm_read(tb, d, 16u, globals, global_count);
-            tb.put_str("); if (__d != 0) { uint32 __n = (((uint32)(uint16)rdx) << 16) | (uint32)(uint16)rax; uint16 __q = (uint16)(__n / __d); uint16 __r = (uint16)(__n % __d); rax = (rax & ~0xFFFFULL) | (uint64)__q; rdx = (rdx & ~0xFFFFULL) | (uint64)__r; } }\n");
+            tb.put_str("); uint32 __n = (((uint32)(uint16)rdx) << 16) | (uint32)(uint16)rax; "
+                       "if (__d == 0 || __n / __d > 0xFFFFU) __builtin_trap(); "
+                       "rax = (rax & ~0xFFFFULL) | (uint64)(uint16)(__n / __d); rdx = (rdx & ~0xFFFFULL) | (uint64)(uint16)(__n % __d); }\n");
           } else if (w == 32u) {
             tb.put_str("{ uint64 __d = (uint64)(");
             emit_rm_read(tb, d, 32u, globals, global_count);
-            tb.put_str("); if (__d != 0) { uint64 __n = (((uint64)(uint32)rdx) << 32) | (uint64)(uint32)rax; rax = (uint32)(__n / __d); rdx = (uint32)(__n % __d); } }\n");
+            tb.put_str("); uint64 __n = (((uint64)(uint32)rdx) << 32) | (uint64)(uint32)rax; "
+                       "if (__d == 0 || __n / __d > 0xFFFFFFFFULL) __builtin_trap(); "
+                       "rax = (uint32)(__n / __d); rdx = (uint32)(__n % __d); }\n");
           } else {
             tb.put_str("{ uint64 __d = (uint64)(");
             emit_rm_read(tb, d, 64u, globals, global_count);
-            tb.put_str("); if (__d != 0) { unsigned __int128 __n = (((unsigned __int128)rdx) << 64) | (unsigned __int128)rax; rax = (uint64)(__n / __d); rdx = (uint64)(__n % __d); } }\n");
+            tb.put_str("); if (__d == 0 || rdx >= __d) __builtin_trap(); "
+                       "unsigned __int128 __n = (((unsigned __int128)rdx) << 64) | (unsigned __int128)rax; "
+                       "rax = (uint64)(__n / __d); rdx = (uint64)(__n % __d); }\n");
           }
         } else if (grp == 7u) {
-          // idiv r/m
+          // idiv r/m. #DE when the divisor is 0 or the signed quotient is out of range
+          // (including MIN / -1). The division is done in a wider type so C never overflows.
           if (w == 8u) {
-            tb.put_str("{ int16 __d = (int16)(int8)(");
+            tb.put_str("{ int64 __d = (int64)(int8)(");
             emit_rm_read(tb, d, 8u, globals, global_count);
-            tb.put_str("); if (__d != 0) { int16 __n = (int16)(uint16)rax; if (!(__n == -32768 && __d == -1)) { int8 __q = (int8)(__n / __d); int8 __r = (int8)(__n % __d); rax = (rax & ~0xFFFFULL) | (uint64)(uint8)__q | ((uint64)(uint8)__r << 8); } } }\n");
+            tb.put_str("); int64 __n = (int64)(int16)(uint16)rax; if (__d == 0) __builtin_trap(); "
+                       "int64 __q = __n / __d, __r = __n % __d; if (__q < -128 || __q > 127) __builtin_trap(); "
+                       "rax = (rax & ~0xFFFFULL) | (uint64)(uint8)__q | ((uint64)(uint8)__r << 8); }\n");
           } else if (w == 16u) {
             tb.put_str("{ int64 __d = (int64)(int16)(");
             emit_rm_read(tb, d, 16u, globals, global_count);
-            tb.put_str("); if (__d != 0) { int64 __n = (int64)(int32)((((uint32)(uint16)rdx) << 16) | (uint32)(uint16)rax); int16 __q = (int16)(__n / __d); int16 __r = (int16)(__n % __d); rax = (rax & ~0xFFFFULL) | (uint64)(uint16)__q; rdx = (rdx & ~0xFFFFULL) | (uint64)(uint16)__r; } }\n");
+            tb.put_str("); int64 __n = (int64)(int32)((((uint32)(uint16)rdx) << 16) | (uint32)(uint16)rax); "
+                       "if (__d == 0) __builtin_trap(); "
+                       "int64 __q = __n / __d, __r = __n % __d; if (__q < -32768 || __q > 32767) __builtin_trap(); "
+                       "rax = (rax & ~0xFFFFULL) | (uint64)(uint16)__q; rdx = (rdx & ~0xFFFFULL) | (uint64)(uint16)__r; }\n");
           } else if (w == 32u) {
-            tb.put_str("{ int64 __d = (int64)(int32)(");
+            tb.put_str("{ __int128 __d = (__int128)(int32)(");
             emit_rm_read(tb, d, 32u, globals, global_count);
-            tb.put_str("); if (__d != 0) { int64 __n = (int64)((((uint64)(uint32)rdx) << 32) | (uint64)(uint32)rax); if (!(__n == (int64)0x8000000000000000ULL && __d == -1)) { rax = (uint32)(int32)(__n / __d); rdx = (uint32)(int32)(__n % __d); } } }\n");
+            tb.put_str("); __int128 __n = (__int128)(int64)((((uint64)(uint32)rdx) << 32) | (uint64)(uint32)rax); "
+                       "if (__d == 0) __builtin_trap(); "
+                       "__int128 __q = __n / __d, __r = __n % __d; "
+                       "if (__q < -(__int128)0x80000000LL || __q > (__int128)0x7FFFFFFFLL) __builtin_trap(); "
+                       "rax = (uint32)(int32)__q; rdx = (uint32)(int32)__r; }\n");
           } else {
             tb.put_str("{ int64 __d = (int64)(");
             emit_rm_read(tb, d, 64u, globals, global_count);
-            tb.put_str("); if (__d != 0) { __int128 __n = (((__int128)(int64)rdx) << 64) | (__int128)rax; if (!(__n == (__int128)((unsigned __int128)1 << 127) && __d == -1)) { rax = (uint64)(int64)(__n / __d); rdx = (uint64)(int64)(__n % __d); } } }\n");
+            tb.put_str("); __int128 __n = (__int128)((((unsigned __int128)rdx) << 64) | (unsigned __int128)rax); "
+                       "if (__d == 0 || (__d == -1 && __n == (__int128)((unsigned __int128)1 << 127))) __builtin_trap(); "
+                       "__int128 __q = __n / __d, __r = __n % __d; "
+                       "if (__q < (__int128)(-0x7FFFFFFFFFFFFFFFLL - 1) || __q > (__int128)0x7FFFFFFFFFFFFFFFLL) __builtin_trap(); "
+                       "rax = (uint64)(int64)__q; rdx = (uint64)(int64)__r; }\n");
           }
         } else {
           clear_x86_last_output();
@@ -5074,6 +5284,13 @@ HexStatus try_emit_x86_64_general(
     // emitting a comment that silently drops its register, memory and flag effects.
     clear_x86_last_output();
     return HEX_ERR_UNSUPPORTED;
+  }
+
+  if (truncated_body) {
+    // The text budget ran out before every instruction was emitted. A shortened body would
+    // silently drop the effects of the remaining instructions: fail closed.
+    clear_x86_last_output();
+    return HEX_ERR_RESOURCE_LIMIT;
   }
 
   if (use_state_machine) {
