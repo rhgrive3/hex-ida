@@ -18,12 +18,13 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../.
  * + the profile's required strict readability improvements.
  */
 
+const corpus = loadCorpus();
 const baseline = loadFrozenBaseline();
-const observations = observeCorpus();
+const observations = observeCorpus({ corpus });
 const byId = new Map(baseline.observations.map((observation) => [observation.id, observation]));
+const counters = safetyCounters(observations, baseline);
 
 test('the frozen baseline was captured against the frozen corpus', () => {
-  const corpus = loadCorpus();
   assert.equal(baseline.corpusDigest, corpus.corpusDigest,
     'the baseline and the corpus have drifted apart; a comparison across two question sets proves nothing');
   assert.equal(baseline.observationsDigest, stableDigest(baseline.observations),
@@ -34,7 +35,6 @@ test('the frozen baseline was captured against the frozen corpus', () => {
 });
 
 test('the corpus carries all mandatory architecture and toolchain identities', () => {
-  const corpus = loadCorpus();
   assert.match(corpus.toolchain.compiler, /clang/i);
   assert.deepEqual(corpus.toolchain.targets.map((target) => target.architectureId).sort(), ['arm64', 'riscv64', 'x86_64']);
   assert.deepEqual([...new Set(corpus.functions.map((entry) => entry.architectureId))].sort(), ['arm64', 'riscv64', 'x86_64']);
@@ -63,7 +63,6 @@ test('every function on the semantic path reports complete, and no legacy value 
 });
 
 test('provenance coverage is preserved independently of rendering-node telemetry', () => {
-  const counters = safetyCounters(observations, baseline);
   assert.equal(counters.provenanceLossCount, 0, JSON.stringify(counters.details));
   for (const observation of observations.filter((item) => item.semantic)) {
     // sourceMappedNodes remains useful telemetry, but it is not an authority
@@ -77,14 +76,12 @@ test('the direct baseline comparator keeps its three hard safety counters at zer
   // safetyCounters() intentionally owns only these direct candidate-vs-baseline
   // checks. The remaining hard-zero counters are independent recomputations in
   // collectPhase8Metrics()/verify.mjs and are covered by exact-head verifier tests.
-  const counters = safetyCounters(observations, baseline);
   for (const key of ['semanticMismatchCount', 'provenanceLossCount', 'unknownSafetyRegressionCount']) {
     assert.equal(counters[key], 0, `${key}: ${JSON.stringify(counters.details)}`);
   }
 });
 
 test('HEX-C4-03 render provenance never publishes loss or unbound identities', () => {
-  const counters = safetyCounters(observations, baseline);
   assert.equal(counters.renderProvenanceLossCount, 0, `${counters.renderProvenanceLossCount} render provenance losses: ${JSON.stringify(counters.details)}`);
   assert.equal(counters.renderProvenanceUnboundCount, 0, `${counters.renderProvenanceUnboundCount} unbound render provenance maps: ${JSON.stringify(counters.details)}`);
   for (const observation of observations.filter((item) => item.semantic)) {
@@ -132,7 +129,7 @@ test('the final projection is proof-carrying and actually cuts over on this corp
 });
 
 test('the interactive path runs only the canonical-facts stage', () => {
-  const entry = loadCorpus().functions.find((item) => item.id === 'quality.loop_nested.O2');
+  const entry = corpus.functions.find((item) => item.id === 'quality.loop_nested.O2');
   const interactive = decompileEntry(entry, { profile:'fast', phase8Optimize:false });
   assert.ok(interactive.result, interactive.failure);
   assert.deepEqual([...interactive.result.phase8.enabledStages], ['canonical-facts']);
@@ -141,10 +138,11 @@ test('the interactive path runs only the canonical-facts stage', () => {
 });
 
 test('the ledger publication digest is stable across runs', () => {
-  const again = observeCorpus();
-  for (let index = 0; index < observations.length; index += 1) {
-    assert.equal(again[index].phase8?.publicationDigest, observations[index].phase8?.publicationDigest,
-      `Phase 8 publication is not deterministic for ${observations[index].id}`);
+  for (const [index, entry] of corpus.functions.entries()) {
+    const { result, failure } = decompileEntry(entry, { index, toolchain: corpus.toolchain });
+    assert.equal(failure, undefined, `${entry.id} failed on the second decompilation`);
+    assert.equal(result.phase8?.publicationDigest, observations[index].phase8?.publicationDigest,
+      `Phase 8 publication is not deterministic for ${entry.id}`);
   }
 });
 
