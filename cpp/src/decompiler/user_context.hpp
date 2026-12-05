@@ -22,6 +22,8 @@ static const uint32_t HEX_USER_CTX_MAX_VAR_TYPES = 64u;
 static const uint32_t HEX_USER_CTX_MAX_STRUCT_FIELDS = 128u;
 static const uint32_t HEX_USER_CTX_MAX_VAR_STRUCTS = 32u;
 static const uint32_t HEX_USER_CTX_MAX_COMMENTS = 64u;
+static const uint32_t HEX_USER_CTX_MAX_CALL_PROTOS = 64u;
+static const uint32_t HEX_USER_CTX_MAX_CALL_PROTO_ARGS = 8u;
 
 // Maximum NUL-terminated fixed buffer capacities (max string length = cap - 1).
 static const uint32_t HEX_USER_CTX_IDENT_CAP = 64u;
@@ -89,6 +91,15 @@ HexStatus hex_engine_user_ctx_add_comment(
     const char* comment,
     uint32_t comment_len);
 
+HEX_WASM_EXPORT("hex_engine_user_ctx_add_call_proto")
+HexStatus hex_engine_user_ctx_add_call_proto(
+    uint64_t addr,
+    uint32_t arg_count,
+    uint32_t ret_kind,
+    uint32_t proto_flags,
+    const uint8_t* arg_kinds,
+    uint32_t arg_kinds_len);
+
 #ifdef __cplusplus
 }  // extern "C"
 
@@ -139,6 +150,14 @@ struct CommentEntry {
   char comment[HEX_USER_CTX_COMMENT_CAP];
 };
 
+struct CallProtoEntry {
+  uint64_t addr;
+  uint8_t arg_count;
+  uint8_t ret_kind;
+  uint8_t proto_flags;
+  uint8_t arg_kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS];
+};
+
 // Freestanding, zero-heap, trivially zero-initializable per-decompile user context.
 // Defaults to bounded static storage when `arena_ == nullptr`; when initialized with
 // `init_with_arena(&arena)`, override tables grow dynamically inside that `hex::Arena`.
@@ -184,6 +203,10 @@ struct UserDecompileContext {
   uint32_t comment_cap;
   CommentEntry* comments;
 
+  uint32_t call_proto_count;
+  uint32_t call_proto_cap;
+  CallProtoEntry* call_protos;
+
   // Bounded static fallback buffers used when `arena_ == nullptr`.
   CallNameEntry static_names_[HEX_USER_CTX_MAX_NAMES];
   VarRenameEntry static_var_renames_[HEX_USER_CTX_MAX_VAR_RENAMES];
@@ -191,6 +214,7 @@ struct UserDecompileContext {
   StructFieldEntry static_struct_fields_[HEX_USER_CTX_MAX_STRUCT_FIELDS];
   VarStructBinding static_var_structs_[HEX_USER_CTX_MAX_VAR_STRUCTS];
   CommentEntry static_comments_[HEX_USER_CTX_MAX_COMMENTS];
+  CallProtoEntry static_call_protos_[HEX_USER_CTX_MAX_CALL_PROTOS];
 
   void reset();
   void init_with_arena(hex::Arena* arena);
@@ -239,6 +263,13 @@ struct UserDecompileContext {
       uint32_t struct_len);
 
   HexStatus add_comment(uint64_t addr, const char* comment, uint32_t comment_len);
+  HexStatus add_call_proto(
+      uint64_t addr,
+      uint32_t arg_count,
+      uint32_t ret_kind,
+      uint32_t proto_flags,
+      const uint8_t* arg_kinds,
+      uint32_t arg_kinds_len);
 
   // Accessors for function-level overrides and option flags.
   bool has_func_name() const { return func_name_len > 0u; }
@@ -261,6 +292,7 @@ struct UserDecompileContext {
   const StructFieldEntry* lookup_struct_field_by_struct(
       const char* struct_name, uint32_t struct_len, uint32_t offset) const;
   const char* lookup_comment(uint64_t addr) const;
+  const CallProtoEntry* lookup_call_proto(uint64_t addr) const;
 };
 
 // Global active per-decompile context singleton.
@@ -283,6 +315,7 @@ const StructFieldEntry* lookup_struct_field_by_struct(
 const StructFieldEntry* lookup_struct_field_by_struct(
     const char* struct_name, uint32_t struct_len, uint32_t offset);
 const char* lookup_comment(uint64_t addr);
+const CallProtoEntry* lookup_call_proto(uint64_t addr);
 
 }  // namespace decompiler
 }  // namespace hex
