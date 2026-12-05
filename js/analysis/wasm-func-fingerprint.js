@@ -126,11 +126,18 @@ function splitmix64(x) {
   return (x ^ (x >> 31n)) & MASK64;
 }
 
-function fnv1aU16LE(f) {
+function fnv1aU16LE(f, useSplitMix = true) {
   let h = FNV64_OFFSET_BASIS;
   h = ((h ^ BigInt(f & 0xff)) * FNV64_PRIME) & MASK64;
   h = ((h ^ BigInt((f >>> 8) & 0xff)) * FNV64_PRIME) & MASK64;
-  return splitmix64(h);
+  return useSplitMix ? splitmix64(h) : h;
+}
+
+function shouldUseSplitMixSimhash(wasmExports) {
+  const ex = wasmExports || getHexEngineExports();
+  if (!ex || typeof ex.hex_fingerprint_arm64_func !== 'function') return true;
+  return typeof ex.hex_fingerprint_simhash_version === 'function'
+    && (ex.hex_fingerprint_simhash_version() >>> 0) >= 2;
 }
 
 function popcount32(x) {
@@ -175,7 +182,7 @@ function splitSimhash64(val) {
   };
 }
 
-function fingerprintArm64FuncJs(u8, truncated) {
+function fingerprintArm64FuncJs(u8, truncated, useSplitMix = true) {
   const insnCount = u8.length >>> 2;
   const classCounts = new Uint32Array(12);
   const bigramBits = new Uint32Array(5);
@@ -188,14 +195,14 @@ function fingerprintArm64FuncJs(u8, truncated) {
     const c = classifyInsn(w);
     if (c < 12) classCounts[c]++;
 
-    const h1 = fnv1aU16LE(0x0100 | (c & 0xf));
+    const h1 = fnv1aU16LE(0x0100 | (c & 0xf), useSplitMix);
     const h1Lo = Number(h1 & 0xffffffffn) >>> 0;
     const h1Hi = Number((h1 >> 32n) & 0xffffffffn) >>> 0;
     for (let b = 0; b < 32; b++) v[b] += ((h1Lo >>> b) & 1) ? 1 : -1;
     for (let b = 0; b < 32; b++) v[32 + b] += ((h1Hi >>> b) & 1) ? 1 : -1;
 
     if (i > 0) {
-      const h2 = fnv1aU16LE(0x0200 | ((prevC & 0xf) << 4) | (c & 0xf));
+      const h2 = fnv1aU16LE(0x0200 | ((prevC & 0xf) << 4) | (c & 0xf), useSplitMix);
       const h2Lo = Number(h2 & 0xffffffffn) >>> 0;
       const h2Hi = Number((h2 >> 32n) & 0xffffffffn) >>> 0;
       for (let b = 0; b < 32; b++) v[b] += ((h2Lo >>> b) & 1) ? 1 : -1;
@@ -319,7 +326,7 @@ export function fingerprintArm64Func(bytes, opts = {}) {
     }
   }
 
-  return fingerprintArm64FuncJs(slice, truncated);
+  return fingerprintArm64FuncJs(slice, truncated, shouldUseSplitMixSimhash(opts?.wasmExports));
 }
 
 export function simhashHamming64(a, b, opts = {}) {

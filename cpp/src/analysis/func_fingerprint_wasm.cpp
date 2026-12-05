@@ -166,3 +166,8 @@ uint32_t hex_match_fingerprints(uint32_t q_lo,
 }
 
 }  // extern "C"
+
+HEX_WASM_EXPORT("hex_fingerprint_simhash_version")
+uint32_t hex_fingerprint_simhash_version(void) {
+  return 2u;
+}
