@@ -1726,7 +1726,7 @@ export function localDeclarationTypeFor(name, result, prebuiltEvidence = null) {
 function isDeclarableLocal(entry, declared, declaredMemberBases = null, existingTypes = null) {
   const name = entry?.name;
   if (!name || !entry.value || declared.has(name)) return false;
-  if (KEYWORDS.has(name) || FIXED_WIDTH_TYPES.has(name) || POSIX_MACRO_HEADERS.has(name) || (name === 'id' && existingTypes?.has('id')) || name === '__HEX_ANY_ARGS') return false;
+  if (name === 'stack_chk_guard' || name === '__stack_chk_guard' || KEYWORDS.has(name) || FIXED_WIDTH_TYPES.has(name) || POSIX_MACRO_HEADERS.has(name) || (name === 'id' && existingTypes?.has('id')) || name === '__HEX_ANY_ARGS') return false;
   const handledAsMemberBase = declaredMemberBases ? declaredMemberBases.has(name) : entry.memberBase;
   if (entry.callTarget || handledAsMemberBase || entry.castType) return false;
   // External symbols and pseudo-intrinsics are never fabricated as function-local variables.

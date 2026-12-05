@@ -1315,7 +1315,7 @@ function parseElf64SectionsAndSyms(fileBytes) {
               const cleanName = rawSymName.split('@')[0];
               if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanName)) {
                 const rAddend = dv.getBigInt64(ep + 16, true);
-                symbolRelocs.set(rOffset, { name: cleanName, type: Number(rType), addend: rAddend });
+                symbolRelocs.set(rOffset, { name: cleanName, type: Number(rType), addend: rAddend, symType: fileBytes[symEp + 4] & 0xf });
               }
             }
           }
@@ -4356,7 +4356,36 @@ function escapeCStringLiteral(bytes) {
 // `extern unsigned char unk_<hex>[];` on its own line above the signature.
 const IR_V2_UNK_EXTERN_LINE_RE = /^extern unsigned char (unk_[0-9a-fA-F]+)\[\];$/;
 
-export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, readBytes } = {}) {
+// A GOT slot load `*(void**)((uint8_t*)unk_<page> + off)` whose slot carries an
+// R_AARCH64_GLOB_DAT relocation (addend 0) against a data object reads the
+// object's runtime address, not file bytes: rewrite it to that address through
+// an asm-labelled extern so no C-level declaration of the name can conflict.
+const IR_V2_GOT_LOAD_RE = /\*\s*\(\s*void\s*\*\s*\*\s*\)\s*\(\s*\(\s*(?:uint8_t|unsigned char)\s*\*\s*\)\s*unk_([0-9a-fA-F]+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)\s*\)/g;
+
+function rewriteIrV2GotObjectLoads(inputText, fileBytes) {
+  const symbolRelocs = parseElf64SectionsAndSyms(fileBytes)?.symbolRelocs;
+  if (!symbolRelocs || symbolRelocs.size === 0) return { text: inputText, addedLines: 0 };
+  const names = new Set();
+  const text = inputText.replace(IR_V2_GOT_LOAD_RE, (all, page, off) => {
+    const rel = symbolRelocs.get(BigInt('0x' + page) + BigInt(off));
+    if (!rel || rel.type !== 1025 || rel.addend !== 0n || rel.symType !== 1) return all;
+    names.add(rel.name);
+    return `((void *)__hex_got_${rel.name})`;
+  });
+  if (names.size === 0) return { text: inputText, addedLines: 0 };
+  const lines = text.split('\n');
+  const at = Math.max(0, lines.findIndex((line) => IR_V2_UNK_EXTERN_LINE_RE.test(line)));
+  lines.splice(at, 0, ...[...names].map((name) => `extern unsigned char __hex_got_${name}[] __asm__("${name}");`));
+  return { text: lines.join('\n'), addedLines: names.size };
+}
+
+export function materializeIrV2UnkGlobals(inputText, opts = {}) {
+  const got = typeof inputText === 'string' && opts.fileBytes ? rewriteIrV2GotObjectLoads(inputText, opts.fileBytes) : { text: inputText, addedLines: 0 };
+  const res = materializeIrV2UnkGlobalBytes(got.text, opts);
+  return got.addedLines > 0 ? { ...res, addedLines: res.addedLines + got.addedLines } : res;
+}
+
+function materializeIrV2UnkGlobalBytes(inputText, { fileBytes, sections, readBytes } = {}) {
   if (typeof inputText !== 'string' || !/\bunk_[0-9a-fA-F]+\b/.test(inputText)) {
     return { text: inputText, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
   }
@@ -4650,7 +4679,7 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
     let maxConstNeeded = 64;
     let hasDynamicAccess = false;
     const referencedOffs = new Set();
-    const idxRe = new RegExp(`\\(\\s*\\(\\s*([^)*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[\\s*(0x[0-9a-fA-F]+|\\d+)\\s*\\]`, 'g');
+    const idxRe = new RegExp(`\\(\\s*\\(\\s*([^()*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[\\s*(0x[0-9a-fA-F]+|\\d+)\\s*\\]`, 'g');
     let im;
     while ((im = idxRe.exec(text)) !== null) {
       const esz = cElemByteSizeForUnkCast(im[1]);
@@ -4662,7 +4691,7 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
         if (need > maxConstNeeded) maxConstNeeded = need;
       }
     }
-    const dynIdxRe = new RegExp(`\\(\\s*\\(\\s*[^)*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[([^\\]]+)\\]`, 'g');
+    const dynIdxRe = new RegExp(`\\(\\s*\\(\\s*[^()*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[([^\\]]+)\\]`, 'g');
     let dim;
     while ((dim = dynIdxRe.exec(text)) !== null) {
       if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(dim[1].trim())) {
@@ -4670,7 +4699,7 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
         break;
       }
     }
-    const castAddRe = new RegExp(`\\(\\s*([^)*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
+    const castAddRe = new RegExp(`\\(\\s*([^()*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
     let cm;
     while ((cm = castAddRe.exec(text)) !== null) {
       const esz = cElemByteSizeForUnkCast(cm[1]);
@@ -4683,7 +4712,7 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
         if (need > maxConstNeeded) maxConstNeeded = need;
       }
     }
-    const dynCastAddRe = new RegExp(`\\(\\s*[^)*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*([^\\s;),\\]]+)`, 'g');
+    const dynCastAddRe = new RegExp(`\\(\\s*[^()*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*([^\\s;),\\]]+)`, 'g');
     let dcm;
     while ((dcm = dynCastAddRe.exec(text)) !== null) {
       if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(dcm[1].trim())) {

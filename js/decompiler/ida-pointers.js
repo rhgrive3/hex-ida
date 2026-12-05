@@ -7059,8 +7059,8 @@ export function inferParamStructsOnLines(lines, options = {}) {
       if (anyModRe.test(t)) modLines.push(i);
     }
     if (addrTaken || modLines.length === 0) continue;
-
-    // Partition into independent live segments [modLines[k], modLines[k+1] || closeIdx)
+    // Partition into independent live segments [modLines[k], modLines[k+1] || closeIdx); text order is control flow only without loops/goto (a back edge would leave an earlier alias stale)
+    if (modLines.length > 1 && lines.slice(openIdx + 1, closeIdx).some((l) => /\b(?:while|for|do|goto)\b|^\s*[A-Za-z_]\w*\s*:(?!:)/.test(getText(l).replace(/\s*\/\/.*$/, '')))) continue;
     for (let k = 0; k < modLines.length; k++) {
       const defIdx = modLines[k];
       const endIdx = k + 1 < modLines.length ? modLines[k + 1] : closeIdx;
