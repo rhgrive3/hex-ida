@@ -58,16 +58,11 @@ export function evaluateExpression(n, env = {}, memory = {}, depth = 0, memo = n
       break;
     }
     case 'compare': {
-      const lBits = validBits(n.left?.bits, 64);
-      const rBits = validBits(n.right?.bits, 64);
-      if (lBits == null || rBits == null) { result = null; break; }
+      const cmpBits = validBits(n.left?.bits ?? n.right?.bits, 64);
+      if (cmpBits == null) { result = null; break; }
       const a = evaluateExpression(n.left, env, memory, depth + 1, memo);
       const b = evaluateExpression(n.right, env, memory, depth + 1, memo);
-      if (a == null || b == null) { result = null; break; }
-      const cmpBits = Math.max(lBits, rBits);
-      const la = (lBits < cmpBits && n.compareSigned) ? u(BigInt.asIntN(lBits, a), cmpBits) : u(a, cmpBits);
-      const rb = (rBits < cmpBits && n.compareSigned) ? u(BigInt.asIntN(rBits, b), cmpBits) : u(b, cmpBits);
-      result = evalBinary(n.op, la, rb, cmpBits, n.compareSigned);
+      result = (a == null || b == null) ? null : evalBinary(n.op, a, b, cmpBits, n.compareSigned);
       break;
     }
     case 'select': {
