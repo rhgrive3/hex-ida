@@ -221,7 +221,8 @@ static void test_end_to_end_single_arena_pipeline() {
   CHECK(std::strstr(res.printed.text, "[self_obj updateWith:arr]") != nullptr);
   CHECK(std::strstr(res.printed.text, "self_obj->score") != nullptr);
   CHECK(std::strstr(res.printed.text, "self_obj->total") != nullptr);
-  CHECK(std::strstr(res.printed.text, "arr[idx]") != nullptr);
+  // `arr` is an integer parameter; C needs a pointer to subscript it.
+  CHECK(std::strstr(res.printed.text, "((uint32_t*)arr)[idx]") != nullptr);
   CHECK(std::strstr(res.printed.text, "/ 3") != nullptr);
   CHECK(std::strstr(res.printed.text, "return ") != nullptr);
 

@@ -93,6 +93,23 @@ enum DecKind : uint8_t {
   DEC_TRAP,         // BRK / UDF
   DEC_CLREX,        // CLREX {#imm}, clears the local exclusive monitor
 
+  // Appended kinds (do not renumber the entries above).
+  DEC_COND_CMP,     // CCMP / CCMN (reg or imm5). subop: bit0 = CCMN, bit1 = imm5 form.
+                    // aux = cond, aux2 = nzcv immediate, rm / imm_u = second operand.
+  DEC_FP_COND_CMP,  // FCCMP / FCCMPE. subop bit1 = signaling (FCCMPE).
+                    // aux = cond, aux2 = nzcv immediate, width = FP bits.
+  DEC_MADD_LONG,    // SMADDL / SMSUBL / UMADDL / UMSUBL (and SMULL / UMULL / SMNEGL / UMNEGL
+                    // when ra == 31). subop: bit0 = subtract, bit1 = unsigned.
+  DEC_MULH,         // SMULH / UMULH. subop: 0 = signed, 1 = unsigned.
+  DEC_ADD_CARRY,    // ADC / SBC / NGC (non flag-setting). subop: 0 = ADC, 1 = SBC.
+  DEC_SIMD_LANE,    // UMOV / SMOV / INS (general) / INS (element), incl. FMOV Vd.D[1] <-> Xn.
+                    // subop: DecSimdLaneOp. vec_subview = element size (B/H/S/D),
+                    // width = GP width (UMOV / SMOV / INS general), aux = lane (destination
+                    // lane for INS), aux2 = source lane (INS element).
+  DEC_SIMD_CVT_SCALAR,  // Scalar SIMD SCVTF / UCVTF / FCVTZS / FCVTZU (integer lane in a
+                        // vector register). subop: DecFpCvtIntOp, width = 32 / 64.
+  DEC_BARRIER,      // DSB / DMB / ISB. subop: DecBarrierOp, aux = CRm option field.
+
   // Compatibility aliases matching arm64_ir_pipeline.cpp naming
   DK_INVALID = DEC_INVALID,
   DK_NOP = DEC_NOP,
@@ -204,6 +221,21 @@ enum DecFpBinOp : uint8_t {
   FP_DIV = 1,
   FP_ADD = 2,
   FP_SUB = 3,
+  FP_NMUL = 8,   // FNMUL: -(a * b)
+  FP_ABD = 9,    // FABD (scalar): |a - b|
+};
+
+enum DecSimdLaneOp : uint8_t {
+  SIMD_LANE_UMOV = 0,
+  SIMD_LANE_SMOV = 1,
+  SIMD_LANE_INS_GEN = 2,
+  SIMD_LANE_INS_ELEM = 3,
+};
+
+enum DecBarrierOp : uint8_t {
+  BARRIER_DSB = 0,
+  BARRIER_DMB = 1,
+  BARRIER_ISB = 2,
 };
 
 enum DecFpMaddOp : uint8_t {

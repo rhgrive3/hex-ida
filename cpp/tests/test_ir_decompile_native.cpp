@@ -118,14 +118,16 @@ static void test_no_proto_clobber_g14() {
 
   IrV2Result res{};
   const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
-  // `add x0, x0, x1` after the call reads x1, which the call clobbered. There
-  // is no C value for it, so the fail-closed validator rejects the output
-  // (IRV2_VALIDATE) instead of printing a guessed value.
-  CHECK(st == HEX_ERR_UNSUPPORTED);
-  CHECK(res.status == HEX_ERR_UNSUPPORTED);
-  CHECK(res.failed_stage == IRV2_VALIDATE);
-  CHECK(res.validate.unhandled_op_count >= 1u);
-  CHECK(res.text != nullptr);  // rejected text kept for diagnostics only
+  // `add x0, x0, x1` after the call reads x1. x1 is caller-saved, so code
+  // reads it after a call only when the callee returns a value there: AAPCS64
+  // returns a 128-bit integer (or a two-register composite) in x0:x1. The
+  // call is lowered as one unsigned __int128 result whose high half is x1.
+  CHECK(st == HEX_OK);
+  CHECK(res.status == HEX_OK);
+  CHECK(res.validate.unhandled_op_count == 0u);
+  CHECK(res.text != nullptr);
+  CHECK(str_contains(res.text, res.text_len, "unsigned __int128 ret128_"));
+  CHECK(str_contains(res.text, res.text_len, ">> 64)"));
   // G14: bl f clobbers x1; x1 must not be propagated as literal 5 into add.
   CHECK(!str_contains(res.text, res.text_len, "+ 5"));
   CHECK(!str_contains(res.text, res.text_len, "5 +"));

@@ -170,8 +170,145 @@ class CPrinter {
     return res;
   }
 
+  // Value helpers the lowering names for A64 operations without a C
+  // operator. Their definitions follow the A64 pseudocode, so a function
+  // that calls them compiles and computes the same values.
+  struct ValueHelper {
+    const char* name;
+    const char* def;
+  };
+
+  static const ValueHelper* value_helpers(uint32_t* count) {
+    static const ValueHelper k[] = {
+      {"__hex_ror32",
+       "static inline uint32_t __hex_ror32(uint32_t x, uint64_t n)\n"
+       "{\n    n &= 31;\n    return n ? (x >> n) | (x << (32 - n)) : x;\n}\n"},
+      {"__hex_ror64",
+       "static inline uint64_t __hex_ror64(uint64_t x, uint64_t n)\n"
+       "{\n    n &= 63;\n    return n ? (x >> n) | (x << (64 - n)) : x;\n}\n"},
+      {"__hex_clz32",
+       "static inline uint32_t __hex_clz32(uint32_t x)\n"
+       "{\n    return x ? (uint32_t)__builtin_clz(x) : 32;\n}\n"},
+      {"__hex_clz64",
+       "static inline uint64_t __hex_clz64(uint64_t x)\n"
+       "{\n    return x ? (uint64_t)__builtin_clzll(x) : 64;\n}\n"},
+      {"__hex_cls32",
+       "static inline uint32_t __hex_cls32(uint32_t x)\n"
+       "{\n    uint32_t y = ((x >> 1) ^ x) & 0x7fffffffu;\n"
+       "    return y ? (uint32_t)__builtin_clz(y) - 1 : 31;\n}\n"},
+      {"__hex_cls64",
+       "static inline uint64_t __hex_cls64(uint64_t x)\n"
+       "{\n    uint64_t y = ((x >> 1) ^ x) & 0x7fffffffffffffffull;\n"
+       "    return y ? (uint64_t)__builtin_clzll(y) - 1 : 63;\n}\n"},
+      {"__hex_rbit32",
+       "static inline uint32_t __hex_rbit32(uint32_t x)\n"
+       "{\n    uint32_t r = 0;\n    for (int i = 0; i < 32; ++i) r |= ((x >> i) & 1u) << (31 - i);\n"
+       "    return r;\n}\n"},
+      {"__hex_rbit64",
+       "static inline uint64_t __hex_rbit64(uint64_t x)\n"
+       "{\n    uint64_t r = 0;\n    for (int i = 0; i < 64; ++i) r |= ((x >> i) & 1u) << (63 - i);\n"
+       "    return r;\n}\n"},
+      {"__hex_rev16_32",
+       "static inline uint32_t __hex_rev16_32(uint32_t x)\n"
+       "{\n    return ((x & 0x00ff00ffu) << 8) | ((x >> 8) & 0x00ff00ffu);\n}\n"},
+      {"__hex_rev16_64",
+       "static inline uint64_t __hex_rev16_64(uint64_t x)\n"
+       "{\n    return ((x & 0x00ff00ff00ff00ffull) << 8) | ((x >> 8) & 0x00ff00ff00ff00ffull);\n}\n"},
+      {"__hex_rev32_64",
+       "static inline uint64_t __hex_rev32_64(uint64_t x)\n"
+       "{\n    return (uint64_t)__builtin_bswap32((uint32_t)x) |\n"
+       "           ((uint64_t)__builtin_bswap32((uint32_t)(x >> 32)) << 32);\n}\n"},
+      {"__hex_rev32",
+       "static inline uint32_t __hex_rev32(uint32_t x)\n"
+       "{\n    return __builtin_bswap32(x);\n}\n"},
+      {"__hex_rev64",
+       "static inline uint64_t __hex_rev64(uint64_t x)\n"
+       "{\n    return __builtin_bswap64(x);\n}\n"},
+      // BFM Rd, Rn, #immr, #imms (BFI / BFXIL): A64 DecodeBitMasks with
+      // immediate = FALSE, then dst = (dst & ~tmask) | (bot & tmask).
+      {"__hex_bfm32",
+       "static inline uint32_t __hex_bfm32(uint32_t dst, uint32_t src, uint32_t r, uint32_t s)\n"
+       "{\n    r &= 31;\n    s &= 31;\n"
+       "    uint32_t welem = s == 31 ? 0xffffffffu : ((1u << (s + 1)) - 1);\n"
+       "    uint32_t d = (s - r) & 31;\n"
+       "    uint32_t tmask = d == 31 ? 0xffffffffu : ((1u << (d + 1)) - 1);\n"
+       "    uint32_t wmask = r ? (welem >> r) | (welem << (32 - r)) : welem;\n"
+       "    uint32_t rsrc = r ? (src >> r) | (src << (32 - r)) : src;\n"
+       "    uint32_t bot = (dst & ~wmask) | (rsrc & wmask);\n"
+       "    return (dst & ~tmask) | (bot & tmask);\n}\n"},
+      {"__hex_bfm64",
+       "static inline uint64_t __hex_bfm64(uint64_t dst, uint64_t src, uint32_t r, uint32_t s)\n"
+       "{\n    r &= 63;\n    s &= 63;\n"
+       "    uint64_t welem = s == 63 ? ~0ull : ((1ull << (s + 1)) - 1);\n"
+       "    uint32_t d = (s - r) & 63;\n"
+       "    uint64_t tmask = d == 63 ? ~0ull : ((1ull << (d + 1)) - 1);\n"
+       "    uint64_t wmask = r ? (welem >> r) | (welem << (64 - r)) : welem;\n"
+       "    uint64_t rsrc = r ? (src >> r) | (src << (64 - r)) : src;\n"
+       "    uint64_t bot = (dst & ~wmask) | (rsrc & wmask);\n"
+       "    return (dst & ~tmask) | (bot & tmask);\n}\n"},
+      {"__hex_f32_to_bits",
+       "static inline uint32_t __hex_f32_to_bits(float x)\n"
+       "{\n    union { float f; uint32_t u; } v = { x };\n    return v.u;\n}\n"},
+      {"__hex_f64_to_bits",
+       "static inline uint64_t __hex_f64_to_bits(double x)\n"
+       "{\n    union { double f; uint64_t u; } v = { x };\n    return v.u;\n}\n"},
+    };
+    *count = static_cast<uint32_t>(sizeof(k) / sizeof(k[0]));
+    return k;
+  }
+
+  static void collect_helpers_expr(const CExpr* e, uint32_t depth, uint32_t* mask) {
+    if (!e || depth >= kMaxPrintDepth) return;
+    if (e->kind == CEXPR_CALL && !e->lhs && e->text.size() > 6u && e->text[0] == '_' && e->text[1] == '_') {
+      uint32_t n = 0u;
+      const ValueHelper* hs = value_helpers(&n);
+      for (uint32_t i = 0u; i < n; ++i) {
+        size_t len = 0u;
+        while (hs[i].name[len] != '\0') ++len;
+        const hex::StringView hn(hs[i].name, len);
+        if (e->text == hn) *mask |= 1u << i;
+      }
+    }
+    collect_helpers_expr(e->lhs, depth + 1u, mask);
+    collect_helpers_expr(e->rhs, depth + 1u, mask);
+    collect_helpers_expr(e->third, depth + 1u, mask);
+    for (uint32_t i = 0u; e->args && i < e->arg_count; ++i) collect_helpers_expr(e->args[i], depth + 1u, mask);
+  }
+
+  static void collect_helpers_stmt(const CStmt* s, uint32_t depth, uint32_t* mask) {
+    if (!s || depth >= kMaxPrintDepth) return;
+    collect_helpers_expr(s->cond, 0u, mask);
+    collect_helpers_expr(s->expr, 0u, mask);
+    collect_helpers_expr(s->rhs, 0u, mask);
+    for (uint32_t i = 0u; s->stmts && i < s->stmt_count; ++i) collect_helpers_stmt(s->stmts[i], depth + 1u, mask);
+    collect_helpers_stmt(s->body, depth + 1u, mask);
+    collect_helpers_stmt(s->else_body, depth + 1u, mask);
+    for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) collect_helpers_stmt(s->cases[i].body, depth + 1u, mask);
+  }
+
+  void emit_value_helpers(const CFuncAst& func) {
+    uint32_t mask = 0u;
+    for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) collect_helpers_expr(func.locals[i].init, 0u, &mask);
+    collect_helpers_stmt(func.body, 0u, &mask);
+    if (mask == 0u) return;
+    uint32_t n = 0u;
+    const ValueHelper* hs = value_helpers(&n);
+    for (uint32_t i = 0u; i < n; ++i) {
+      if ((mask & (1u << i)) == 0u) continue;
+      // One definition per translation unit even if several functions use it.
+      emit_c("#ifndef HEX_HELPER");
+      emit_c(hs[i].name);
+      emit_c("\n#define HEX_HELPER");
+      emit_c(hs[i].name);
+      emit_c("\n");
+      emit_c(hs[i].def);
+      emit_c("#endif\n");
+    }
+  }
+
   void print_function(const CFuncAst& func) {
     if (opts_.emit_function_header) {
+      emit_value_helpers(func);
       if (func.arm64_fp_to_int_helper) {
         // Value semantics only: FPSR/FPCR exception side effects are not
         // represented by this C backend. Never execute an out-of-range cast.
@@ -226,6 +363,12 @@ class CPrinter {
 
     const uint32_t body_indent = opts_.emit_function_header ? 1u : 0u;
     bool emitted_decls = false;
+    if (opts_.emit_decls_at_top && func.extern_decl_count > 0u && func.extern_decls) {
+      for (uint32_t i = 0u; i < func.extern_decl_count; ++i) {
+        emit_decl(func.extern_decls[i], body_indent);
+        emitted_decls = true;
+      }
+    }
     if (opts_.emit_decls_at_top && func.local_count > 0u && func.locals) {
       for (uint32_t i = 0u; i < func.local_count; ++i) {
         emit_decl(func.locals[i], body_indent);
@@ -387,13 +530,17 @@ class CPrinter {
       mant = bits & 0x000FFFFFFFFFFFFFULL;
     }
 
+    if (exp == static_cast<int32_t>(exp_mask) && mant != 0ULL) {
+      // A NaN keeps its exact bits (sign, quiet bit, payload): no header
+      // macro is needed and no payload is lost.
+      emit_c(is_f32 ? "((union { uint32_t u; float f; }){ .u = " : "((union { uint64_t u; double f; }){ .u = ");
+      emit_u64_hex(is_f32 ? (bits & 0xFFFFFFFFULL) : bits);
+      emit_c(is_f32 ? "u }).f" : "ULL }).f");
+      return;
+    }
     if (sign) emit_ch('-');
     if (exp == static_cast<int32_t>(exp_mask)) {
-      if (mant == 0ULL) {
-        emit_c("INFINITY");
-      } else {
-        emit_c("NAN");
-      }
+      emit_c(is_f32 ? "__builtin_inff()" : "__builtin_inf()");
       return;
     }
     if (exp == 0 && mant == 0ULL) {
@@ -402,7 +549,10 @@ class CPrinter {
     }
 
     const int32_t unbiased = exp - bias;
-    // Exact integer/simple binary fraction formatting for moderate exponents [-10, 40].
+    // Exact decimal for moderate exponents [-10, 40] when the binary fraction
+    // ends within 12 decimal digits (e.g. 0.5, 0.00390625). Every other value takes
+    // the lossless hex-float form below: a rounded decimal would change the
+    // constant (0.00390625 must not print as 0.003906).
     if (exp != 0 && unbiased >= -10 && unbiased <= 40) {
       const uint64_t sig = (1ULL << mant_bits) | mant;
       uint64_t int_part = 0ULL;
@@ -422,36 +572,41 @@ class CPrinter {
         frac_shift = mant_bits + static_cast<uint32_t>(-unbiased);
       }
 
-      emit_u64_dec(int_part);
-      emit_ch('.');
-      if (frac_bits == 0ULL) {
-        emit_ch('0');
-      } else {
-        // Emit up to 6 decimal fractional digits via pure integer multiplication.
-        char digs[8];
-        uint32_t len = 0u;
+      char digs[16];
+      uint32_t len = 0u;
+      bool exact = true;
+      if (frac_bits != 0ULL) {
         uint64_t rem = frac_bits;
-        // Normalize shift to <= 56 so rem * 10 never overflows uint64_t.
+        // rem * 10 must not overflow: drop only zero low bits, else give up.
+        while (frac_shift > 56u && (rem & 1ULL) == 0ULL) {
+          rem >>= 1u;
+          --frac_shift;
+        }
         if (frac_shift > 56u) {
-          rem >>= (frac_shift - 56u);
-          frac_shift = 56u;
+          exact = false;
+        } else {
+          const uint64_t denom = 1ULL << frac_shift;
+          for (uint32_t d = 0u; d < 12u && rem != 0ULL; ++d) {
+            rem *= 10ULL;
+            const uint64_t digit = rem / denom;
+            rem %= denom;
+            digs[len++] = static_cast<char>('0' + digit);
+          }
+          if (rem != 0ULL) exact = false;
         }
-        const uint64_t denom = 1ULL << frac_shift;
-        for (uint32_t d = 0u; d < 6u && rem != 0ULL; ++d) {
-          rem *= 10ULL;
-          const uint64_t digit = rem / denom;
-          rem %= denom;
-          digs[len++] = static_cast<char>('0' + digit);
-        }
+      }
+      if (exact) {
+        emit_u64_dec(int_part);
+        emit_ch('.');
         if (len == 0u) {
           emit_ch('0');
         } else {
           while (len > 1u && digs[len - 1u] == '0') --len;
           for (uint32_t i = 0u; i < len; ++i) emit_ch(digs[i]);
         }
+        if (is_f32) emit_ch('f');
+        return;
       }
-      if (is_f32) emit_ch('f');
-      return;
     }
 
     // Fallback: exact C99 hex-float literal 0x1.<hex>p<+/-exp> (lossless, zero libm).
@@ -546,6 +701,19 @@ class CPrinter {
   void emit_decl(const CDecl& d, uint32_t indent) {
     record_line(d.source_addr, d.source_block);
     emit_indent(indent);
+    if (d.storage == kCDeclStorageExternData) {
+      emit_c("extern uint8_t ");
+      emit_sv(d.name);
+      emit_c("[];\n");
+      return;
+    }
+    if (d.storage == kCDeclStorageFuncDecl) {
+      emit_type(d.type);
+      emit_ch(' ');
+      emit_sv(d.name);
+      emit_c("();\n");
+      return;
+    }
     emit_type(d.type);
     emit_ch(' ');
     emit_sv(d.name);

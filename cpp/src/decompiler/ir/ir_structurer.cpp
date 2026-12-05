@@ -892,15 +892,17 @@ class CfgStructurer {
       }
 
       hex::Vec<CStmt*> body_stmts(arena_);
-      if (!structure_region(lp.body_entry,
-                            static_cast<int32_t>(lp.header),
-                            static_cast<int32_t>(lp.header),
-                            lp.exit_block,
-                            static_cast<int32_t>(lp.header),
-                            depth + 1u,
-                            body_stmts)) {
-        return false;
-      }
+      const int32_t saved_inf_exit = inf_loop_exit_;
+      inf_loop_exit_ = -1;
+      const bool body_ok = structure_region(lp.body_entry,
+                                            static_cast<int32_t>(lp.header),
+                                            static_cast<int32_t>(lp.header),
+                                            lp.exit_block,
+                                            static_cast<int32_t>(lp.header),
+                                            depth + 1u,
+                                            body_stmts);
+      inf_loop_exit_ = saved_inf_exit;
+      if (!body_ok) return false;
 
       CStmt* for_stmt = nullptr;
       if (!try_lift_for_loop(lp, cond, body_stmts, out, for_stmt)) return false;
@@ -932,15 +934,17 @@ class CfgStructurer {
       if (static_cast<int32_t>(lp.header) == lp.primary_latch) {
         if (!emit_block_stmts(hdr, body_stmts)) return false;
       } else {
-        if (!structure_region(static_cast<int32_t>(lp.header),
-                              lp.primary_latch,
-                              static_cast<int32_t>(lp.header),
-                              lp.exit_block,
-                              static_cast<int32_t>(lp.header),
-                              depth + 1u,
-                              body_stmts)) {
-          return false;
-        }
+        const int32_t saved_inf_exit = inf_loop_exit_;
+        inf_loop_exit_ = -1;
+        const bool body_ok = structure_region(static_cast<int32_t>(lp.header),
+                                              lp.primary_latch,
+                                              static_cast<int32_t>(lp.header),
+                                              lp.exit_block,
+                                              static_cast<int32_t>(lp.header),
+                                              depth + 1u,
+                                              body_stmts);
+        inf_loop_exit_ = saved_inf_exit;
+        if (!body_ok) return false;
         if (!emit_block_stmts(lat, body_stmts)) return false;
       }
 
@@ -958,15 +962,17 @@ class CfgStructurer {
     CExpr* one = builder_.make_const_int(1ULL, CType::i(32u), true, false, hdr.addr, lp.header);
     hex::Vec<CStmt*> body_stmts(arena_);
     const int32_t body_stop = (lp.exit_block >= 0) ? lp.exit_block : stop_block;
-    if (!structure_region(static_cast<int32_t>(lp.header),
-                          body_stop,
-                          static_cast<int32_t>(lp.header),
-                          lp.exit_block,
-                          static_cast<int32_t>(lp.header),
-                          depth + 1u,
-                          body_stmts)) {
-      return false;
-    }
+    const int32_t saved_inf_exit = inf_loop_exit_;
+    inf_loop_exit_ = lp.exit_block;
+    const bool body_ok = structure_region(static_cast<int32_t>(lp.header),
+                                          body_stop,
+                                          static_cast<int32_t>(lp.header),
+                                          lp.exit_block,
+                                          static_cast<int32_t>(lp.header),
+                                          depth + 1u,
+                                          body_stmts);
+    inf_loop_exit_ = saved_inf_exit;
+    if (!body_ok) return false;
     CStmt* body_blk = builder_.make_block(body_stmts.data(),
                                           static_cast<uint32_t>(body_stmts.size()),
                                           hdr.addr,
@@ -1113,7 +1119,10 @@ class CfgStructurer {
 
       if (blk.term_op == TERM_BR) {
         const int32_t nxt = blk.succ_true;
-        if (nxt == stop_block) return true;
+        if (nxt == stop_block) {
+          cur = nxt;
+          break;
+        }
         if (loop_exit >= 0 && nxt == loop_exit) {
           CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
           if (!brk || !out.push_back(brk)) return false;
@@ -1263,6 +1272,15 @@ class CfgStructurer {
       return false;
     }
 
+    // Reaching the exit of the enclosing `while (1)` leaves that loop. Without
+    // the break, control would fall to the end of the body and loop again.
+    if (cur >= 0 && cur == stop_block && stop_block == loop_exit && loop_exit == inf_loop_exit_ &&
+        (out.empty() || !block_ends_with_terminator_stmt(out.back()))) {
+      const uint64_t addr = is_valid_block(cur) ? cfg_.blocks[cur].addr : 0ULL;
+      CStmt* brk = builder_.make_break(addr, static_cast<uint32_t>(cur));
+      if (!brk || !out.push_back(brk)) return false;
+      ++stats_.num_break;
+    }
     return true;
   }
 
@@ -1479,6 +1497,10 @@ class CfgStructurer {
   size_t region_mark_ = 0u;
   size_t max_region_bytes_ = 0u;
   uint32_t max_depth_ = 0u;
+  // Exit block of the innermost `while (1)` loop whose body is being
+  // structured, or -1. That body stops at the exit block, so a path that
+  // reaches the stop there leaves the loop and needs an explicit `break`.
+  int32_t inf_loop_exit_ = -1;
   StructurerDegradeReason abort_reason_ = STRUCT_DEGRADE_NONE;
   StructurerResult stats_{};
 };

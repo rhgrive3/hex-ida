@@ -26,6 +26,7 @@ void clear_site(SsaCallSite& s) {
   __builtin_memset(&s, 0, sizeof(s));
   s.call_inst_id = kNoVal;
   s.sret_value_id = kNoVal;
+  for (uint32_t i = 0u; i < 8u; ++i) s.guess_arg_ids[i] = kNoVal;
   for (uint32_t i = 0u; i < hex::abi::kMaxClassifierArgs; ++i) {
     s.arg_value_ids[i] = kNoVal;
     for (uint32_t p = 0u; p < hex::abi::kMaxClassifierPieces; ++p) s.arg_piece_value_ids[i][p] = kNoVal;
@@ -68,24 +69,33 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   uint32_t n = 0u;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
-    if (!ins.dead && (ins.op == OP_CALL || ins.op == OP_ICALL)) ++n;
+    if (!ins.dead && (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL)) ++n;
   }
   if (n == 0u) return HEX_OK;
 
   SsaCallSite* sites = out_arena.alloc<SsaCallSite>(n);
   if (!sites) return HEX_ERR_OOM;
+  uint8_t* guess = out_arena.alloc<uint8_t>(fn.num_call_snaps + 1u);
+  if (!guess) return HEX_ERR_OOM;
+  ssa_guess_call_gp_arg_counts(fn, guess);
 
   uint32_t k = 0u;
   for (uint32_t i = 0u; i < fn.num_insts && k < n; ++i) {
     const IrInst& ins = fn.insts[i];
-    if (ins.dead || (ins.op != OP_CALL && ins.op != OP_ICALL)) continue;
+    if (ins.dead || (ins.op != OP_CALL && ins.op != OP_ICALL && ins.op != OP_TAILCALL)) continue;
     SsaCallSite& s = sites[k++];
     clear_site(s);
     s.call_inst_id = i;
-    s.target = (ins.op == OP_CALL) ? ins.imm : 0ULL;
+    s.target = (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) ? ins.imm : 0ULL;
+    for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
+      if (fn.call_snaps[c].call_inst != i) continue;
+      s.guess_arg_count = guess[c];
+      for (uint32_t a = 0u; a < guess[c] && a < 8u; ++a) s.guess_arg_ids[a] = fn.call_snaps[c].gp[a];
+      break;
+    }
 
     hex::abi::CallPrototype proto{};
-    const bool have = lookup && lookup->resolve &&
+    const bool have = ins.op != OP_TAILCALL && lookup && lookup->resolve &&
                       lookup->resolve(lookup->user, s.target, i, &proto) && proto.has_args;
     if (!have) {
       // G9: do not invent an argument count or return shape.

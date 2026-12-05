@@ -116,6 +116,7 @@ struct SsaSolverCtx {
   uint32_t* use_ids;  // [total_uses]
 
   uint32_t* inst_call_meta;  // [value_count] call_sites index or kNoVal
+  uint8_t* snap_guess;       // [fn->num_call_snaps] guessed GP argument counts
 
   // Entry GP registers have one SSA parameter each; cache the proof so
   // multiple conversions of one argument do not repeatedly walk its uses.
@@ -154,6 +155,60 @@ struct SsaSolverCtx {
     }
     cached = 2u;
     return true;
+  }
+
+  // True when some read of v uses more than `bits` of it: a wider
+  // operation, a call argument (a full X register), an address, a wider
+  // store, a merge, or the return value. A W-view extension of v must not
+  // then narrow the type of v itself.
+  bool value_read_wider(uint32_t v, uint32_t bits) const {
+    if (!valid_val(v)) return false;
+    if (fn->terms) {
+      for (uint32_t b = 0u; b < fn->num_blocks; ++b) {
+        const BlockTerm& term = fn->terms[b];
+        if (term.val == v && term.op == TERM_RET && fn->has_ret_val) return true;
+      }
+    }
+    for (uint32_t i = use_off[v]; i < use_off[v + 1u]; ++i) {
+      const IrInst& u = fn->insts[use_ids[i]];
+      switch (u.op) {
+        case OP_ZEXT:
+        case OP_SEXT:
+          if (u.imm <= bits) continue;
+          return true;
+        case OP_COPY:
+          if (u.width <= bits) continue;
+          return true;
+        case OP_CALL:
+        case OP_ICALL:
+        case OP_TAILCALL:
+        case OP_PHI:
+          return true;
+        case OP_MEM_LOAD:
+        case OP_LOAD:
+        case OP_ATOMIC_LOAD:
+          if (u.src0 == v) return true;
+          continue;
+        case OP_MEM_STORE: {
+          if (u.src0 == v) return true;
+          const uint32_t mb = u.mem_bytes ? u.mem_bytes : (u.width ? u.width : 64u) / 8u;
+          if (u.src1 == v && mb * 8u > bits) return true;
+          continue;
+        }
+        default:
+          if (u.width > bits) return true;
+          continue;
+      }
+    }
+    if (snap_guess != nullptr) {
+      for (uint32_t c = 0u; c < fn->num_call_snaps; ++c) {
+        const SsaCallRegSnapshot& sn = fn->call_snaps[c];
+        for (uint32_t k = 0u; k < snap_guess[c] && k < kCallSnapGpRegs; ++k) {
+          if (sn.gp[k] == v) return true;
+        }
+      }
+    }
+    return false;
   }
 
   inline bool is_const(uint32_t v) const {
@@ -610,6 +665,15 @@ struct SsaSolverCtx {
         break;
       }
 
+      case OP_MULH: {
+        // UMULH / SMULH read and produce full 64-bit values.
+        const IrType ty = (ins.subop == 2u) ? IrType::int_n(64u) : IrType::uint_n(64u);
+        constrain(dst, ty, TypeSource::INFERRED);
+        constrain(a0, ty, TypeSource::INFERRED);
+        constrain(a1, ty, TypeSource::INFERRED);
+        break;
+      }
+
       case OP_NEG: {
         const IrType sty = IrType::int_n(ins.width);
         constrain(dst, sty, TypeSource::INFERRED);
@@ -628,7 +692,7 @@ struct SsaSolverCtx {
           constrain(dst, sgn ? IrType::int_n(ins.width) : IrType::uint_n(ins.width),
                     TypeSource::INFERRED);
         }
-        if (is_int_bits(ins.imm)) {
+        if (is_int_bits(ins.imm) && !value_read_wider(a0, ins.imm)) {
           const uint16_t sb = static_cast<uint16_t>(ins.imm);
           constrain(a0, sgn ? IrType::int_n(sb) : IrType::uint_n(sb), TypeSource::INFERRED);
         }
@@ -864,6 +928,12 @@ HexStatus propagate_ssa_types(
   ctx.use_off = scratch_arena.alloc<uint32_t>(value_count + 1u);
   ctx.inst_call_meta = scratch_arena.alloc<uint32_t>(value_count);
   uint32_t* use_deg = scratch_arena.alloc<uint32_t>(value_count);
+  ctx.snap_guess = nullptr;
+  if (fn.num_call_snaps != 0u) {
+    ctx.snap_guess = scratch_arena.alloc<uint8_t>(fn.num_call_snaps);
+    if (ctx.snap_guess == nullptr) return HEX_ERR_OOM;
+    ssa_guess_call_gp_arg_counts(fn, ctx.snap_guess);
+  }
   if (ctx.val_names == nullptr || ctx.val_name_lens == nullptr || ctx.is_const_val == nullptr ||
       ctx.const_val == nullptr || ctx.worklist == nullptr || ctx.in_worklist == nullptr ||
       ctx.use_off == nullptr || ctx.inst_call_meta == nullptr || use_deg == nullptr) {

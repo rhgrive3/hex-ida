@@ -214,7 +214,18 @@ struct CDecl {
   uint32_t source_block = kNoVal;
   uint8_t is_param = 0u;
   uint8_t reserved[3] = {0u, 0u, 0u};
+  // kCDeclStorage*: how the printer declares the name. Locals and
+  // parameters use kCDeclStorageAuto.
+  uint8_t storage = 0u;
 };
+
+// A block-scope declaration of a symbol the function body uses but does not
+// define, so the printed function compiles on its own:
+//   kCDeclStorageExternData: `extern uint8_t NAME[];` (NAME is the address)
+//   kCDeclStorageFuncDecl:   `TYPE NAME();` (unprototyped function)
+static constexpr uint8_t kCDeclStorageAuto = 0u;
+static constexpr uint8_t kCDeclStorageExternData = 1u;
+static constexpr uint8_t kCDeclStorageFuncDecl = 2u;
 
 enum CStmtKind : uint8_t {
   CSTMT_BLOCK = 0,
@@ -277,6 +288,10 @@ struct CFuncAst {
   uint32_t param_count = 0u;
   CDecl* locals = nullptr;
   uint32_t local_count = 0u;
+  // Block-scope declarations of external symbols (storage != auto), printed
+  // before the locals.
+  CDecl* extern_decls = nullptr;
+  uint32_t extern_decl_count = 0u;
   CStmt* body = nullptr;
   uint64_t entry_addr = 0ULL;
   uint32_t entry_block = 0u;

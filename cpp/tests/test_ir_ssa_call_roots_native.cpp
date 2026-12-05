@@ -74,7 +74,9 @@ static uint64_t cb_record(void* user, uint32_t call_inst_id, uint64_t target) {
   return rec->fixed_mask;
 }
 
-// 1. mov x3, #7; bl f; ret -> without callback #7 is dead; with mask (1<<3) dead == 0.
+// 1. mov x3, #7; bl f; ret -> without a prototype x3 is a guessed argument
+// (written before the call) and stays live; x9 is never an argument and is
+// dead; with mask (1<<3) x3 is live.
 static void test_gp_arg_x3_kept_alive() {
   const uint32_t prog[] = {
       enc_movz(3u, 7u),  // 0: mov x3, #7
@@ -89,7 +91,29 @@ static void test_gp_arg_x3_kept_alive() {
   CHECK(build_and_optimize_arm64_ssa(a_no_cb, prog, 3u, kBase, &opts_no_cb, &fn_no_cb) == HEX_OK);
   const uint32_t x3_no_cb = def_at(fn_no_cb, 0u);
   CHECK(x3_no_cb != kNoVal);
-  CHECK(fn_no_cb.insts[x3_no_cb].dead == 1u);
+  CHECK(fn_no_cb.insts[x3_no_cb].dead == 0u);
+  CHECK(fn_no_cb.num_call_snaps == 1u);
+  {
+    uint8_t guess[1] = {0u};
+    ssa_guess_call_gp_arg_counts(fn_no_cb, guess);
+    CHECK(guess[0] == 4u);  // x0..x3
+  }
+
+  {
+    const uint32_t prog9[] = {
+        enc_movz(9u, 7u),  // 0: mov x9, #7
+        enc_bl(16),        // 1: bl f
+        enc_ret(),         // 2: ret
+    };
+    hex::Arena a9;
+    a9.init_fixed(g_buf2, sizeof(g_buf2));
+    SsaFunction fn9{};
+    SsaBuildOptions opts9{};
+    CHECK(build_and_optimize_arm64_ssa(a9, prog9, 3u, kBase, &opts9, &fn9) == HEX_OK);
+    const uint32_t x9 = def_at(fn9, 0u);
+    CHECK(x9 != kNoVal);
+    CHECK(fn9.insts[x9].dead == 1u);
+  }
 
   hex::Arena a_cb;
   a_cb.init_fixed(g_buf2, sizeof(g_buf2));
@@ -144,7 +168,8 @@ static void test_vec_arg_v0_kept_alive() {
   CHECK(fn_cb.insts[d0_cb].dead == 0u);
 }
 
-// 3. Source of a kept value (e.g. x1 param in add x3, x1, #1) is also kept live via worklist.
+// 3. Source of a kept value (e.g. x4 param in add x3, x4, #1) is also kept live via worklist.
+// Without a prototype x3 is a guessed argument, so it is live in both builds.
 static void test_transitive_source_kept_alive() {
   const uint32_t prog[] = {
       enc_add_imm(3u, 4u, 1u),  // 0: add x3, x4, #1
@@ -159,10 +184,10 @@ static void test_transitive_source_kept_alive() {
   CHECK(build_and_optimize_arm64_ssa(a_no_cb, prog, 3u, kBase, &opts_no_cb, &fn_no_cb) == HEX_OK);
   const uint32_t add_no_cb = def_at(fn_no_cb, 0u);
   CHECK(add_no_cb != kNoVal);
-  CHECK(fn_no_cb.insts[add_no_cb].dead == 1u);
+  CHECK(fn_no_cb.insts[add_no_cb].dead == 0u);
   const uint32_t x4_param_no_cb = fn_no_cb.insts[add_no_cb].src0;
   CHECK(x4_param_no_cb != kNoVal && fn_no_cb.insts[x4_param_no_cb].op == OP_PARAM);
-  CHECK(fn_no_cb.insts[x4_param_no_cb].dead == 1u);
+  CHECK(fn_no_cb.insts[x4_param_no_cb].dead == 0u);
 
   hex::Arena a_cb;
   a_cb.init_fixed(g_buf2, sizeof(g_buf2));

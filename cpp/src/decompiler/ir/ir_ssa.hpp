@@ -26,12 +26,24 @@ enum IrNeonSubop : uint8_t {
   IR_NEON_DUP_GEN = 16,
   IR_NEON_DUP_ELEM = 17,
   IR_NEON_MOVI = 32,
+  // Lane moves. The element size (0 = B, 1 = H, 2 = S, 3 = D) is added to the base.
+  //   UMOV / SMOV: src0 = vector, src1 = const lane; result is a GP value.
+  //   INS (general): src0 = old vector, src1 = GP value, src2 = const lane.
+  //   INS (element): src0 = old vector, src1 = source vector,
+  //                  src2 = const (destination lane | source lane << 8).
+  // imm carries the same lane operand; width is the destination width.
+  IR_NEON_UMOV = 48,      // 48..51
+  IR_NEON_SMOV = 52,      // 52..54
+  IR_NEON_INS_GEN = 56,   // 56..59
+  IR_NEON_INS_ELEM = 60,  // 60..63
 };
 
 // Subop encodings for OP_SYS_INTRINSIC
 enum IrSysSubop : uint8_t {
   IR_SYS_MRS = 0,
   IR_SYS_MSR = 1,
+  // DSB / DMB / ISB. imm = (DecBarrierOp << 4) | CRm. Produces a new memory token.
+  IR_SYS_BARRIER = 2,
 };
 
 // Optional external switch-table target hint for indirect branch (DEC_BR -> OP_SWITCH / TERM_SWITCH).
@@ -71,7 +83,7 @@ struct SsaBuildOptions {
 static constexpr uint32_t kCallSnapGpRegs = 31u;   // x0..x30
 static constexpr uint32_t kCallSnapVecRegs = 8u;   // v0..v7
 struct SsaCallRegSnapshot {
-  uint32_t call_inst;                 // OP_CALL / OP_ICALL instruction id
+  uint32_t call_inst;                 // OP_CALL / OP_ICALL / OP_TAILCALL instruction id
   uint32_t gp[kCallSnapGpRegs];       // value in x0..x30 before the call (kNoVal if none)
   uint32_t vec[kCallSnapVecRegs];     // value in v0..v7 before the call
   uint32_t sp;                        // value in sp before the call
@@ -165,6 +177,14 @@ HexStatus build_arm64_ssa(
 // Optimize SSA IR in-place: copy propagation, trivial PHI elimination, integer constant
 // folding & algebraic simplification, deterministic bit-level FP transforms (no host float),
 // and side-effect-aware dead-code elimination.
+// Guessed general-register argument count for each call snapshot whose call
+// has no prototype (OP_CALL / OP_ICALL / OP_TAILCALL). Evidence: x0..x7 that
+// the function wrote before the call (not its own unchanged x_k on entry).
+// Direct calls to one target share the largest count. The count ends before
+// the first register that holds an earlier call's clobbered value. Writes
+// fn.num_call_snaps counts (0..8) to out_counts.
+void ssa_guess_call_gp_arg_counts(const SsaFunction& fn, uint8_t* out_counts);
+
 HexStatus optimize_arm64_ssa(
     hex::Arena& arena,
     SsaFunction& fn);

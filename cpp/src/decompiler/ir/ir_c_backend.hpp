@@ -38,6 +38,12 @@ struct IrCBackendInput {
   // the first live instruction in each block or from block_terms[b].pc.
   const uint64_t* block_addrs = nullptr;
 
+  // Optional address range of the function's own code [code_begin, code_end).
+  // An indirect branch to an address built from this range is an unrecovered
+  // jump table. When code_end is 0, the block address range is used.
+  uint64_t code_begin = 0ULL;
+  uint64_t code_end = 0ULL;
+
   // Optional per-block switch metadata for TERM_SWITCH blocks.
   const StructurerSwitchTarget* const* switch_targets = nullptr;
   const uint32_t* switch_target_counts = nullptr;

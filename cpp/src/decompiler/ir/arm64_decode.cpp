@@ -299,6 +299,17 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return true;
   }
 
+  // DSB / DMB / ISB (CRm = option). Memory and instruction barriers are kept as
+  // explicit ordered effects, not dropped.
+  if ((w & 0xFFFFF0FFu) == 0xD503309Fu || (w & 0xFFFFF0FFu) == 0xD50330BFu ||
+      (w & 0xFFFFF0FFu) == 0xD50330DFu) {
+    const uint32_t op2 = (w >> 5u) & 7u;
+    d->kind = DEC_BARRIER;
+    d->subop = static_cast<uint8_t>(op2 == 4u ? BARRIER_DSB : (op2 == 5u ? BARRIER_DMB : BARRIER_ISB));
+    d->aux = static_cast<uint8_t>((w >> 8u) & 0xFu);
+    return true;
+  }
+
   // BRK #imm16
   if ((w & 0xFFE0001Fu) == 0xD4200000u) {
     d->kind = DEC_TRAP;
@@ -750,6 +761,70 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return true;
   }
 
+  // Conditional compare: CCMP / CCMN (register and 5-bit immediate).
+  //   sf op 1 11010010 Rm|imm5 cond i 0 Rn 0 nzcv
+  if ((w & 0x3FE00410u) == 0x3A400000u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t op = (w >> 30u) & 1u;  // 1 = CCMP (subtract), 0 = CCMN (add)
+    const uint32_t is_imm = (w >> 11u) & 1u;
+    d->kind = DEC_COND_CMP;
+    d->width = sf ? 64u : 32u;
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->subop = static_cast<uint8_t>((op ? 0u : 1u) | (is_imm ? 2u : 0u));
+    d->aux = static_cast<uint8_t>((w >> 12u) & 0xFu);
+    d->aux2 = static_cast<uint8_t>(w & 0xFu);
+    d->flags = DEC_FLAG_SETS_FLAGS;
+    if (is_imm) {
+      d->imm_u = static_cast<uint64_t>((w >> 16u) & 31u);
+    } else {
+      d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    }
+    return true;
+  }
+
+  // Add/subtract with carry: ADC / SBC (and NGC = SBC with Rn == XZR).
+  // The flag-setting ADCS / SBCS / NGCS are not modeled: the SSA flag
+  // producers (OP_FLAG_ADD / OP_FLAG_SUB) have no carry-in operand, so their
+  // NZCV result cannot be represented. They stay undecodable (fail closed).
+  if ((w & 0x1FE0FC00u) == 0x1A000000u) {
+    const uint32_t S = (w >> 29u) & 1u;
+    if (S != 0u) return false;
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t op = (w >> 30u) & 1u;
+    d->kind = DEC_ADD_CARRY;
+    d->width = sf ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = static_cast<uint8_t>(op);
+    return true;
+  }
+
+  // Widening multiply-add: SMADDL / SMSUBL / UMADDL / UMSUBL (SMULL, UMULL, ...).
+  if ((w & 0xFF600000u) == 0x9B200000u) {
+    const uint32_t U = (w >> 23u) & 1u;
+    const uint32_t o0 = (w >> 15u) & 1u;
+    d->kind = DEC_MADD_LONG;
+    d->width = 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->ra = static_cast<uint8_t>((w >> 10u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = static_cast<uint8_t>(o0 | (U << 1u));
+    return true;
+  }
+
+  // High-half multiply: SMULH / UMULH (Ra must be XZR).
+  if ((w & 0xFF60FC00u) == 0x9B407C00u) {
+    d->kind = DEC_MULH;
+    d->width = 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = static_cast<uint8_t>((w >> 23u) & 1u);
+    return true;
+  }
+
   // ---------------------------------------------------------------------------
   // Atomics (Exclusive, Load-Acquire/Store-Release, LSE CAS / LDADD* / SWP*)
   // ---------------------------------------------------------------------------
@@ -1057,13 +1132,14 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     uint8_t bits = 0u;
     if (!ftype_to_subview((w >> 22u) & 3u, &sub, &bits)) return false;
     const uint32_t opcode = (w >> 12u) & 0xFu;
-    if (opcode > 3u) return false;
+    // FMAX / FMIN / FMAXNM / FMINNM (4..7) have no SSA operation: unsupported.
+    if (opcode > 3u && opcode != 8u) return false;
     d->kind = DEC_FP_BINOP;
     d->width = bits;
     d->rd = static_cast<uint8_t>(w & 31u);
     d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
     d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
-    d->subop = static_cast<uint8_t>(opcode);  // 0=FMUL, 1=FDIV, 2=FADD, 3=FSUB
+    d->subop = static_cast<uint8_t>(opcode);  // 0=FMUL, 1=FDIV, 2=FADD, 3=FSUB, 8=FNMUL
     d->vec_subview = sub;
     d->flags |= DEC_FLAG_FP_SIMD;
     return true;
@@ -1082,6 +1158,23 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     d->subop = static_cast<uint8_t>((w >> 12u) & 0xFu);  // cond
     d->vec_subview = sub;
     d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
+  }
+
+  // FP Conditional Compare: FCCMP / FCCMPE
+  if ((w & 0xFF200C00u) == 0x1E200400u) {
+    VecSubview sub = VEC_SUB_NONE;
+    uint8_t bits = 0u;
+    if (!ftype_to_subview((w >> 22u) & 3u, &sub, &bits)) return false;
+    d->kind = DEC_FP_COND_CMP;
+    d->width = bits;
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = static_cast<uint8_t>(((w >> 4u) & 1u) << 1u);  // bit1 = signaling (FCCMPE)
+    d->aux = static_cast<uint8_t>((w >> 12u) & 0xFu);
+    d->aux2 = static_cast<uint8_t>(w & 0xFu);
+    d->vec_subview = sub;
+    d->flags |= static_cast<uint8_t>(DEC_FLAG_SETS_FLAGS | DEC_FLAG_FP_SIMD);
     return true;
   }
 
@@ -1157,6 +1250,90 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     d->subop = static_cast<uint8_t>(opc);
     d->vec_subview = sub;
     d->flags |= static_cast<uint8_t>(DEC_FLAG_SETS_FLAGS | DEC_FLAG_FP_SIMD);
+    return true;
+  }
+
+  // FABD (scalar): |a - b|
+  if ((w & 0xFFA0FC00u) == 0x7EA0D400u) {
+    const bool is_d = ((w >> 22u) & 1u) != 0u;
+    d->kind = DEC_FP_BINOP;
+    d->width = is_d ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = FP_ABD;
+    d->vec_subview = is_d ? VEC_SUB_D : VEC_SUB_S;
+    d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
+  }
+
+  // Scalar SIMD SCVTF / UCVTF (integer lane -> FP) and FCVTZS / FCVTZU (FP -> integer lane)
+  {
+    const uint32_t m = w & 0xFFBFFC00u;
+    if (m == 0x5E21D800u || m == 0x7E21D800u || m == 0x5EA1B800u || m == 0x7EA1B800u) {
+      const bool is_d = ((w >> 22u) & 1u) != 0u;
+      const bool unsig = ((w >> 29u) & 1u) != 0u;
+      const bool to_fp = ((w >> 23u) & 1u) == 0u;
+      d->kind = DEC_SIMD_CVT_SCALAR;
+      d->width = is_d ? 64u : 32u;
+      d->rd = static_cast<uint8_t>(w & 31u);
+      d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+      d->subop = to_fp ? (unsig ? FP_UCVTF : FP_SCVTF) : (unsig ? FP_FCVTZU : FP_FCVTZS);
+      d->vec_subview = is_d ? VEC_SUB_D : VEC_SUB_S;
+      d->flags |= DEC_FLAG_FP_SIMD;
+      return true;
+    }
+  }
+
+  // SCVTF / UCVTF / FCVTZS / FCVTZU (scalar, fixed-point): value * 2^-fbits.
+  if ((w & 0x7F200000u) == 0x1E000000u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t ftype = (w >> 22u) & 3u;
+    const uint32_t rmode = (w >> 19u) & 3u;
+    const uint32_t opcode = (w >> 16u) & 7u;
+    const uint32_t scale = (w >> 10u) & 0x3Fu;
+    // Half precision would need subnormal scale factors: not modeled.
+    if (ftype > 1u) return false;
+    if (sf == 0u && scale < 32u) return false;  // unallocated: fbits = 64 - scale must be <= 32
+    const bool to_fp = (rmode == 0u && (opcode == 2u || opcode == 3u));
+    const bool to_int = (rmode == 3u && (opcode == 0u || opcode == 1u));
+    if (!to_fp && !to_int) return false;
+    const uint8_t fp_bits = (ftype == 0u) ? 32u : 64u;
+    const uint8_t gp_bits = sf ? 64u : 32u;
+    d->kind = DEC_FP_CVT_INT;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->vec_subview = (ftype == 0u) ? VEC_SUB_S : VEC_SUB_D;
+    d->imm_u = static_cast<uint64_t>(64u - scale);  // fbits (non-zero marks the fixed-point form)
+    d->flags |= DEC_FLAG_FP_SIMD;
+    if (to_fp) {
+      const bool is_signed = (opcode == 2u);
+      d->subop = is_signed ? FP_SCVTF : FP_UCVTF;
+      d->width = fp_bits;
+      d->aux = gp_bits;
+      if (is_signed) d->flags |= DEC_FLAG_SIGNED;
+    } else {
+      const bool is_signed = (opcode == 0u);
+      d->subop = is_signed ? FP_FCVTZS : FP_FCVTZU;
+      d->width = gp_bits;
+      d->aux = fp_bits;
+      d->aux2 = static_cast<uint8_t>((rmode << 3u) | opcode);
+      if (is_signed) d->flags |= DEC_FLAG_SIGNED;
+    }
+    return true;
+  }
+
+  // FMOV Vd.D[1], Xn  /  FMOV Xd, Vn.D[1]: the upper 64-bit lane of a vector register.
+  if ((w & 0xFFFFFC00u) == 0x9EAF0000u || (w & 0xFFFFFC00u) == 0x9EAE0000u) {
+    const bool to_gp = ((w >> 16u) & 1u) == 0u;
+    d->kind = DEC_SIMD_LANE;
+    d->subop = to_gp ? SIMD_LANE_UMOV : SIMD_LANE_INS_GEN;
+    d->width = 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->aux = 1u;
+    d->vec_subview = VEC_SUB_D;
+    d->flags |= DEC_FLAG_FP_SIMD;
     return true;
   }
 
@@ -1276,6 +1453,62 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     d->vec_arrangement = sz ? ARR_2D : (Q ? ARR_4S : ARR_2S);
     d->flags |= DEC_FLAG_FP_SIMD;
     return true;
+  }
+
+  // SIMD copy group: UMOV / SMOV / INS (general) / INS (element).
+  {
+    const bool umov = (w & 0xBFE0FC00u) == 0x0E003C00u;
+    const bool smov = (w & 0xBFE0FC00u) == 0x0E002C00u;
+    const bool ins_gen = (w & 0xFFE0FC00u) == 0x4E001C00u;
+    const bool ins_elem = (w & 0xFFE08400u) == 0x6E000400u;
+    if (umov || smov || ins_gen || ins_elem) {
+      const uint32_t Q = (w >> 30u) & 1u;
+      const uint32_t imm5 = (w >> 16u) & 0x1Fu;
+      uint32_t size = 0u;
+      uint32_t lane = 0u;
+      if ((imm5 & 1u) != 0u) {
+        size = 0u;
+        lane = imm5 >> 1u;
+      } else if ((imm5 & 2u) != 0u) {
+        size = 1u;
+        lane = imm5 >> 2u;
+      } else if ((imm5 & 4u) != 0u) {
+        size = 2u;
+        lane = imm5 >> 3u;
+      } else if ((imm5 & 8u) != 0u) {
+        size = 3u;
+        lane = imm5 >> 4u;
+      } else {
+        return false;
+      }
+      const VecSubview esub = (size == 0u) ? VEC_SUB_B : (size == 1u) ? VEC_SUB_H
+                            : (size == 2u) ? VEC_SUB_S : VEC_SUB_D;
+      d->kind = DEC_SIMD_LANE;
+      d->rd = static_cast<uint8_t>(w & 31u);
+      d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+      d->aux = static_cast<uint8_t>(lane);
+      d->vec_subview = esub;
+      d->flags |= DEC_FLAG_FP_SIMD;
+      if (umov) {
+        if (Q == 0u ? size > 2u : size != 3u) return false;
+        d->subop = SIMD_LANE_UMOV;
+        d->width = Q ? 64u : 32u;
+      } else if (smov) {
+        if (Q == 0u ? size > 1u : size > 2u) return false;
+        d->subop = SIMD_LANE_SMOV;
+        d->width = Q ? 64u : 32u;
+      } else if (ins_gen) {
+        d->subop = SIMD_LANE_INS_GEN;
+        d->width = (size == 3u) ? 64u : 32u;
+      } else {
+        const uint32_t imm4 = (w >> 11u) & 0xFu;
+        if ((imm4 & ((1u << size) - 1u)) != 0u) return false;  // unallocated
+        d->subop = SIMD_LANE_INS_ELEM;
+        d->aux2 = static_cast<uint8_t>(imm4 >> size);
+        d->width = 128u;
+      }
+      return true;
+    }
   }
 
   // SIMD DUP (general register or vector element)
