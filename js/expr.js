@@ -1604,8 +1604,9 @@ function signFix(shifted, signBit) {
   if (chain) { inner = chain.inner; shift += chain.shift; }
   if (!same(dropSignExt(inner), dropSignExt(signBit.a))) return null;
 
-  const product = w === 63n && shift >= 32n ? magicProduct(inner) : null;
-  if (product && product.m < 0n && product.n?.op === 'sxt64' && product.n.a?.op === 'sxt32') {
+  const product = w === 63n && shift >= 32n && shift <= 63n ? magicProduct(inner) : null;
+  if (product && product.m >= -0x80000000n && product.m < 0n
+      && product.n?.op === 'sxt64' && product.n.a?.op === 'sxt32') {
     const magnitude = -product.m;
     const divisor = divisorFromMagic(magnitude, shift - 32n, 32);
     const scale = 1n << shift;

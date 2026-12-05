@@ -224,6 +224,10 @@ test('sign-corrected 32-bit product with a negative magic constant recovers divi
     const m = -0x66666667n * n;
     assert.equal((m >> 34n) + (BigInt.asUintN(64, m) >> 63n), -(n / 10n));
   }
+  const wide = bin('mul', input, constNode(-5726623062n), 64);
+  const unproved = foldMagic(bin('add', bin('sar', wide, constNode(34n), 64),
+    bin('shr', wide, constNode(63n), 64), 32));
+  assert.equal(unproved.op, 'add');
 });
 
 test('T5-M4: foldMagic does not merge mixed shr/sar shift chains into a single magic division', () => {
