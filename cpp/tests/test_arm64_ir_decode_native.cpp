@@ -2,6 +2,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <initializer_list>
 
 #include "../src/decompiler/ir/arm64_decode.hpp"
 #include "../src/decompiler/ir/ir_core.hpp"
@@ -710,7 +712,24 @@ static void test_scalar_advsimd_fabd_and_cvt() {
   }
 }
 
+static void test_advsimd_copy_reserved_sizes() {
+  const auto check = [](uint32_t word, bool expected) {
+    DecInsn d{};
+    const bool got = decode_arm64_word(word, kBase, kBase, kWords, &d);
+    if (got != expected || (got && (d.kind != DEC_NEON_OPAQUE || d.subop != 0u))) {
+      std::fprintf(stderr, "unexpected AdvSIMD copy classification: %08x\n", word);
+      std::abort();
+    }
+    ++g_test_count;
+  };
+  for (uint32_t word : {0x6E006441u, 0x6E106441u, 0x4E001D20u, 0x0E083C08u, 0x4E0C3C08u})
+    check(word, false);
+  for (uint32_t word : {0x6E0C6441u, 0x6E0C6C41u, 0x4E0A1D20u, 0x4E083C08u, 0x0E0C3C08u})
+    check(word, true);
+}
+
 int main() {
+  test_advsimd_copy_reserved_sizes();
   test_ir_core_definitions();
   test_calls_branches_and_tailcalls();
   test_scalar_multiply_high_requires_canonical_ra();

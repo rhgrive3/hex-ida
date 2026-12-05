@@ -1486,6 +1486,19 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return false;
   }
 
+  // Reject reserved lane sizes before the opaque AdvSIMD copy fallback.
+  // Valid lane operations remain unsupported by SSA; INS element's low
+  // imm4 bits are ignored by the architecture, not reserved.
+  const bool ins_element = (w & 0xFFE08400u) == 0x6E000400u;
+  const bool ins_gp = (w & 0xFFE0FC00u) == 0x4E001C00u;
+  const bool umov = (w & 0xBFE0FC00u) == 0x0E003C00u;
+  if (ins_element || ins_gp || umov) {
+    const uint32_t size_bits = (w >> 16u) & 0xFu;
+    if (!size_bits) return false;
+    // UMOV's Q bit selects X for a D element, W for B/H/S.
+    if (umov && (((w >> 30u) & 1u) != (size_bits == 8u))) return false;
+  }
+
   // Additional real-binary AdvSIMD / NEON instructions (UMOV/SMOV/INS, EXT, USHLL/SLI,
   // CMHI, LD1/LD2/ST1/ST2) preserved as DEC_NEON_OPAQUE (fail-closed in SSA).
   if ((w & 0x9FE08400u) == 0x0E000400u ||  // AdvSIMD copy (UMOV/SMOV/INS)

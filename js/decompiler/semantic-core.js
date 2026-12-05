@@ -2761,7 +2761,6 @@ function callRecord(inst, ctx) {
             logicalArgs = values[0] ? [argText[0] || 'this'] : [];
             sourceArgIndices = values[0] ? [0] : [];
             arityKnown = false;
-            ctx.unknownCallArities++;
           }
         } else if (!override && target != null && ctx.opts?.addr != null && target === ctx.opts.addr && Array.isArray(ctx.types?.args)) {
           if (ctx.types.args.length === 0) {
@@ -2801,7 +2800,6 @@ function callRecord(inst, ctx) {
           }
         } else {
           arityKnown = false;
-          ctx.unknownCallArities++;
         }
       } else {
         logicalArgs = indexes.map((i) => argText[i] ?? 'unknown');
@@ -2855,6 +2853,7 @@ function callRecord(inst, ctx) {
     }
   }
 
+  if (!objc && !arityKnown) ctx.unknownCallArities++;
   const objcCMode = ctx.opts?.objcSyntax === 'c';
   const objcCallee = /objc_msgSendSuper2/.test(name || '') ? 'objc_msgSendSuper2' : 'objc_msgSend';
   const info = {
@@ -4469,6 +4468,7 @@ function emitBlockStatements(block, out, ctx, indent) {
         }
         recordSuppression(ctx, inst, `folded runtime noise: ${c.name}`, 'omit-runtime-noise-call'); continue;
       }
+      if (c.arityKnown === false && !['objc', 'swift'].includes(c.resolved.runtime) && isAArch64Context(ctx.ir, ctx.opts)) ctx.unknownOrdinaryCallArity = true;
       const call = renderCall(inst, ctx);
       const extra = { source: callSource(inst, c, ctx) };
       const callDst = callResultValue(inst, ctx);
@@ -5350,7 +5350,7 @@ export function decompileSemantic(model, rawOpts = {}) {
       }
       return map;
     })(),
-    evidence: [], suppressed: [], unknown: 0, unknownCallArities: 0, unknownTailArity: false,
+    evidence: [], suppressed: [], unknown: 0, unknownCallArities: 0, unknownTailArity: false, unknownOrdinaryCallArity: false,
     suppressionHistory: { events:[], reasons:new Set(), limit:Number.isSafeInteger(opts.renderProvenanceBudget?.maxTransformRecords)
       && opts.renderProvenanceBudget.maxTransformRecords >= 0 ? Math.min(opts.renderProvenanceBudget.maxTransformRecords, 1024) : 1024 },
     storeRenderHistory: { events:[], reasons:new Set(), limit:historyCap(opts.renderProvenanceBudget?.maxTransformRecords, 1024),
@@ -5556,8 +5556,7 @@ export function decompileSemantic(model, rawOpts = {}) {
     ctx.exprCache.clear();
     ctx.callCache.clear();
     ctx.evidence.length = 0;
-    ctx.unknown = 0;
-    ctx.unknownCallArities = 0;
+    Object.assign(ctx, { unknown:0, unknownCallArities:0, unknownOrdinaryCallArity:false });
     ctx.hoistedInductionDecls?.clear?.();
     ctx.emittedInductionNames?.clear?.();
     if (ctx.phiLowering) {
@@ -5620,7 +5619,8 @@ export function decompileSemantic(model, rawOpts = {}) {
   }
 
   const opaqueExit = ir.instructions.some((inst) => inst.extra?.opaqueExternalTarget != null && reachable.has(inst.block));
-  const lossReasons = [opaqueExit && 'opaque-external-branch', ctx.unknownTailArity && 'unknown-tail-call-arguments'].filter(Boolean);
+  const lossReasons = [opaqueExit && 'opaque-external-branch', ctx.unknownTailArity && 'unknown-tail-call-arguments',
+    ctx.unknownOrdinaryCallArity && 'unknown-call-arguments'].filter(Boolean);
   const result = bindConditionalRegionHistory(bindStatementRenderHistory(bindStatementRenderHistory(bindStoreRenderHistory(bindSuppressionHistory({
     lines, signature, types, summary: summarize(body, ctx), pseudocode: pseudocode(lines),
     evidence: ctx.evidence, warnings, labels: new Set(body.filter((l) => l.kind === 'label').map((l) => l.text.replace(/:$/, ''))),

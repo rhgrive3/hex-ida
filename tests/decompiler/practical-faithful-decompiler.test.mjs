@@ -10,6 +10,7 @@ import { buildSemanticModel } from '../../js/blocks.js';
 import { decompile as legacyDecompile } from '../../js/decompile-legacy.js';
 import { lowerArm64RawAssembly } from '../../js/decompiler/arm64-extra-semantics.js';
 import { decompileSemantic } from '../../js/decompiler/semantic.js';
+import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapter.js';
 
 function modelOf(rows, { name = 'fixture', base = 0x10000n } = {}) {
   const raw = rows.map((entry, row) => ({
@@ -181,7 +182,7 @@ int main(void) {
   }
 });
 
-test('2a. semantic-core falls back to inst.callPrototype and recovers self-recursive arguments', () => {
+test('2a. semantic-core falls back to inst.callPrototype and recovers self-recursive arguments', async () => {
   // inst.callPrototype fallback on an unknown callee when callPrototypeFor is absent.
   {
     const { model, opts } = modelOf([
@@ -197,6 +198,12 @@ test('2a. semantic-core falls back to inst.callPrototype and recovers self-recur
       symbolFor: (addr) => (BigInt(addr) === 0x9000n ? 'custom_helper' : null),
     });
     assert.match(baseline.pseudocode, /custom_helper\(\/\* arguments unknown \*\/\)/);
+    assert.equal(baseline.completeness, 'partial');
+    assert.ok(baseline.lossReasons.includes('unknown-call-arguments'));
+    const adapter = createAppAnalysisQueryAdapter({ getDecompile:async () => baseline });
+    const published = await adapter.decompile(null, 0x2000n);
+    assert.equal(published.status.completeness, 'partial');
+    assert.ok(published.status.lossReasons.includes('unknown-call-arguments'));
 
     const callInst = baseline.ir.instructions.find((i) => i.op === 'call');
     assert.ok(callInst);
@@ -209,6 +216,7 @@ test('2a. semantic-core falls back to inst.callPrototype and recovers self-recur
     assert.match(withProto.pseudocode, /custom_helper\(/);
     assert.doesNotMatch(withProto.pseudocode, /arguments unknown/);
     assert.match(withProto.pseudocode, /custom_helper\(11,\s*22\)/);
+    assert.ok(!withProto.lossReasons?.includes('unknown-call-arguments'));
   }
 
   // Self-recursive 0-arg function: recovers empty argument list.
@@ -224,6 +232,7 @@ test('2a. semantic-core falls back to inst.callPrototype and recovers self-recur
     });
     assert.match(sem.pseudocode, /recurse_zero\(\)/);
     assert.doesNotMatch(sem.pseudocode, /arguments unknown/);
+    assert.ok(!sem.lossReasons?.includes('unknown-call-arguments'));
   }
 
   // Self-recursive function with GP + FP arguments.
@@ -243,6 +252,7 @@ test('2a. semantic-core falls back to inst.callPrototype and recovers self-recur
     });
     assert.match(sem.pseudocode, /recurse_gp_fp\(/);
     assert.doesNotMatch(sem.pseudocode, /arguments unknown/);
+    assert.ok(!sem.lossReasons?.includes('unknown-call-arguments'));
   }
 });
 
