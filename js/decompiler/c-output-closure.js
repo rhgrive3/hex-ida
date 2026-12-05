@@ -51,7 +51,7 @@
  */
 
 import { sourceOf, mergeSource } from './ast/nodes.js';
-import { STANDARD_C_LIBRARY_HEADERS } from '../core/standard-c-headers.js';
+import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS } from '../core/standard-c-headers.js';
 export { STANDARD_C_LIBRARY_HEADERS };
 
 const KEYWORDS = new Set([
@@ -102,6 +102,7 @@ export const BIT_INSERT_HELPER_DEF = 'static inline uint64 bit_insert(uint64 dst
 
 const STANDARD_C_HEADER_SET = new Set([
   ...STANDARD_C_LIBRARY_HEADERS.values(),
+  ...STANDARD_POSIX_LIBRARY_HEADERS.values(),
   '<stdarg.h>',
   '<stddef.h>',
   '<stdint.h>',
@@ -4258,7 +4259,12 @@ export function closeFunctionOutput(result, options = {}) {
   if (!result || !Array.isArray(result.lines) || !result.lines.length) return result;
   const safeOptions = options && typeof options === 'object' ? options : {};
   const render = typeof safeOptions.render === 'function' ? safeOptions.render : renderedText;
-  const lines = result.lines;
+  const lines = result.lines.filter((item, idx) => {
+    if (item?.kind !== 'decl' || !/\bstack_chk_guard\b/.test(String(item.text ?? '')) || /^\s*extern\b/.test(String(item.text ?? ''))) return true;
+    const stripped = String(item.text).replace(/\bstack_chk_guard\b\s*,\s*|\s*,\s*\bstack_chk_guard\b/, '');
+    if (stripped !== item.text) { item.text = stripped; return true; }
+    return !/^\s*(?:uint32_t|uint64_t|uint32|uint64|int32_t|int64_t|uintptr_t)\s+stack_chk_guard\s*;\s*$/.test(String(item.text));
+  });
   const sigIndex = lines.findIndex((item) => item?.kind === 'sig');
   if (sigIndex < 0) return result;
 
@@ -4990,7 +4996,7 @@ export function closeFunctionOutput(result, options = {}) {
   for (const entry of [...uses.values()].sort((a, b) => compareAscii(a.name, b.name))) {
     if (!entry?.callTarget) continue;
     if (declared.has(entry.name) || macroDefinedCalls.has(entry.name) || entry.name === sigFuncName) continue;
-    const header = STANDARD_C_LIBRARY_HEADERS.get(entry.name);
+    const header = STANDARD_C_LIBRARY_HEADERS.get(entry.name) ?? STANDARD_POSIX_LIBRARY_HEADERS.get(entry.name);
     if (header && !existingIncludes.has(header)) neededStdlibHeaders.add(header);
     const aliasInfo = GLIBC_STRIPPED_ALIAS_MAP.get(entry.name);
     const chkTarget = aliasInfo ? aliasInfo.target : entry.name;
@@ -5082,6 +5088,7 @@ export function closeFunctionOutput(result, options = {}) {
       && !FIXED_WIDTH_TYPES.has(entry.name)
       && !STANDARD_KNOWN_TYPES.has(entry.name)
       && !STANDARD_C_LIBRARY_HEADERS.has(entry.name)
+      && !STANDARD_POSIX_LIBRARY_HEADERS.has(entry.name)
       && !GLIBC_STRIPPED_ALIAS_MAP.has(entry.name)
       && !GLIBC_CHK_PROTOTYPES.has(entry.name)
       && !isEligibleIntrinsicHelper(entry.name, renderedBody, cleanBody)
@@ -5114,6 +5121,12 @@ export function closeFunctionOutput(result, options = {}) {
         row: null, addr: null, note: null, source: entrySource,
       });
     }
+  }
+  if (uses.has('stack_chk_guard') || uses.has('__stack_chk_guard')) {
+    const guardLines = [];
+    if (!declared.has('__stack_chk_guard')) guardLines.push('static uint64 __hex_stack_chk_guard_backing = 0;', 'static uint64 __stack_chk_guard = (uintptr_t)&__hex_stack_chk_guard_backing;');
+    if (uses.has('stack_chk_guard') && !existingMacroNames.has('stack_chk_guard')) guardLines.push('#ifndef stack_chk_guard', '#define stack_chk_guard __stack_chk_guard', '#endif');
+    for (const text of guardLines) glibcAliasPrelude.push({ kind: 'decl', indent: 0, text, row: null, addr: null, note: null, source: entrySource });
   }
   const postFixedPrelude = [...idTypedefPrelude, ...structPrelude, ...globalPrelude, ...prototypePrelude, ...atomicPrelude, ...bitfieldHelperPrelude, ...glibcAliasPrelude, ...intrinsicPrelude];
   if (postFixedPrelude.length) withPostFixedPrelude.splice(sigIndex, 0, ...postFixedPrelude);

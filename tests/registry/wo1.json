@@ -170,6 +170,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_arm64_lse_atomics_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_arm64_memory_emit_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -195,6 +203,14 @@
     },
     {
       "path": "cpp/tests/test_arm64_ptr_array_pass_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_semantic_diff_exec_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
       "needs": [
@@ -290,6 +306,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_demangler_dos_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_elf_symbols_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -347,6 +371,14 @@
     },
     {
       "path": "cpp/tests/test_ir_c_validate_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_ir_call_args_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
       "needs": [
@@ -458,6 +490,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_ir_types_abi_pollution_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_ir_types_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -522,6 +562,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_simhash_collision_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_string_scanner_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -546,6 +594,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_wasm_memory_ownership_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_x86_64_decode_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -563,6 +619,14 @@
     },
     {
       "path": "cpp/tests/test_x86_64_semantic_emit_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_x86_64_stack_analysis_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
       "needs": [
@@ -679,6 +743,11 @@
     },
     {
       "path": "tests/decompiler/arm64-extra-semantics-c-lowering.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/arm64-ir-phi-signed-cmp-and-decls.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -1628,11 +1697,6 @@
     },
     {
       "path": "tests/wave4-decompile-cleanview-pretty.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/decompiler/arm64-ir-phi-signed-cmp-and-decls.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     }
