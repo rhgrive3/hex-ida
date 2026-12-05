@@ -174,9 +174,6 @@ HexStatus build_arm64_ssa(
     const SsaBuildOptions* opts,
     SsaFunction* out);
 
-// Optimize SSA IR in-place: copy propagation, trivial PHI elimination, integer constant
-// folding & algebraic simplification, deterministic bit-level FP transforms (no host float),
-// and side-effect-aware dead-code elimination.
 // Guessed general-register argument count for each call snapshot whose call
 // has no prototype (OP_CALL / OP_ICALL / OP_TAILCALL). Evidence: x0..x7 that
 // the function wrote before the call (not its own unchanged x_k on entry).
@@ -185,6 +182,9 @@ HexStatus build_arm64_ssa(
 // fn.num_call_snaps counts (0..8) to out_counts.
 void ssa_guess_call_gp_arg_counts(const SsaFunction& fn, uint8_t* out_counts);
 
+// Optimize SSA IR in-place: copy propagation, trivial PHI elimination, integer constant
+// folding & algebraic simplification, deterministic bit-level FP transforms (no host float),
+// and side-effect-aware dead-code elimination.
 HexStatus optimize_arm64_ssa(
     hex::Arena& arena,
     SsaFunction& fn);

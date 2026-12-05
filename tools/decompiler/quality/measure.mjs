@@ -120,7 +120,7 @@ export function lexC(source) {
   return tokens;
 }
 
-function consumeTypeSpecifiers(tokens, startIdx) {
+function consumeTypeSpecifiers(tokens, startIdx, typeKeywords, keywords) {
   let j = startIdx;
   let sawType = false;
   while (j < tokens.length) {
@@ -128,12 +128,12 @@ function consumeTypeSpecifiers(tokens, startIdx) {
     if (tok.kind === 'ident' && C_TAG_KEYWORDS.has(tok.text)) {
       sawType = true;
       j++;
-      if (tokens[j]?.kind === 'ident' && !C_KEYWORDS.has(tokens[j].text)) {
+      if (tokens[j]?.kind === 'ident' && !keywords.has(tokens[j].text)) {
         j++;
       }
       continue;
     }
-    if (tok.kind === 'ident' && C_TYPE_KEYWORDS.has(tok.text)) {
+    if (tok.kind === 'ident' && typeKeywords.has(tok.text)) {
       sawType = true;
       j++;
       continue;
@@ -152,13 +152,41 @@ function consumeTypeSpecifiers(tokens, startIdx) {
 // definitions, not part of the function body: drop them before the
 // lexical body analysis, which looks at the first top-level `{`.
 // clang still checks the full text.
-export function stripHelperPreamble(text) {
-  return String(text || '').replace(/^#ifndef HEX_[A-Za-z0-9_]+\n[\s\S]*?^#endif\n/gm, '');
+export function stripHelperPreamble(text, typedefNames = null) {
+  return String(text || '').replace(/^#ifndef HEX_[A-Za-z0-9_]+\n[\s\S]*?^#endif\n/gm, (block) => {
+    if (typedefNames) {
+      // Preserve the names of emitted aggregate typedefs, without treating
+      // their field declarations as locals of the decompiled function.
+      const tokens = lexC(block);
+      for (let i = 0; i + 3 < tokens.length; i++) {
+        if (tokens[i].text !== 'typedef' || !['struct', 'union'].includes(tokens[i + 1].text)) continue;
+        let j = i + 2;
+        if (tokens[j]?.kind === 'ident') j++;
+        if (tokens[j]?.text !== '{') continue;
+        let depth = 1;
+        while (++j < tokens.length && depth > 0) {
+          if (tokens[j].kind !== 'punct') continue;
+          if (tokens[j].text === '{') depth++;
+          else if (tokens[j].text === '}') depth--;
+          if (depth === 0) break;
+        }
+        const alias = tokens[j + 1];
+        if (depth === 0 && alias?.kind === 'ident' && /^hex_s_[A-Za-z0-9_]+$/.test(alias.text)
+            && tokens[j + 2]?.text === ';') {
+          typedefNames.add(alias.text);
+        }
+      }
+    }
+    return '';
+  });
 }
 
 export function analyzeDecompiledC(text, { runClang = false } = {}) {
   const src = String(text || '');
-  const tokens = lexC(stripHelperPreamble(src));
+  const typedefNames = new Set();
+  const tokens = lexC(stripHelperPreamble(src, typedefNames));
+  const typeKeywords = new Set([...C_TYPE_KEYWORDS, ...typedefNames]);
+  const keywords = new Set([...C_KEYWORDS, ...typedefNames]);
   const declared = new Set();
   let gotoCount = 0;
   let emptyBlocks = 0;
@@ -175,7 +203,7 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
       bodyStart = i;
       break;
     }
-    if (parenDepth === 1 && t.kind === 'ident' && !C_KEYWORDS.has(t.text)) {
+    if (parenDepth === 1 && t.kind === 'ident' && !keywords.has(t.text)) {
       const next = tokens[i + 1];
       if (next && next.kind === 'punct' && (next.text === ',' || next.text === ')' || next.text === '[')) {
         declared.add(t.text);
@@ -196,8 +224,8 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
       if (t.kind === 'punct' && t.text === '(') {
         const prev = tokens[i - 1];
         const isNonCastPrefix = prev?.kind === 'ident' && C_NON_CAST_PREFIXES.has(prev.text);
-        if (!isNonCastPrefix && tokens[i + 1]?.kind === 'ident' && C_TYPE_KEYWORDS.has(tokens[i + 1].text)) {
-          const { endIdx, sawType } = consumeTypeSpecifiers(tokens, i + 1);
+        if (!isNonCastPrefix && tokens[i + 1]?.kind === 'ident' && typeKeywords.has(tokens[i + 1].text)) {
+          const { endIdx, sawType } = consumeTypeSpecifiers(tokens, i + 1, typeKeywords, keywords);
           const close = tokens[endIdx];
           const afterClose = tokens[endIdx + 1];
           const followedByExpr = Boolean(afterClose)
@@ -214,12 +242,12 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
       }
 
       // Local declaration(s): `<type-specifier>+ [*]* <ident> [;|=|[|,] ... ;`
-      if (t.kind === 'ident' && C_TYPE_KEYWORDS.has(t.text)) {
+      if (t.kind === 'ident' && typeKeywords.has(t.text)) {
         const prev = tokens[i - 1];
-        const prevIsType = prev?.kind === 'ident' && C_TYPE_KEYWORDS.has(prev.text);
+        const prevIsType = prev?.kind === 'ident' && typeKeywords.has(prev.text);
         if (!prevIsType) {
-          const { endIdx } = consumeTypeSpecifiers(tokens, i);
-          if (tokens[endIdx]?.kind === 'ident' && !C_KEYWORDS.has(tokens[endIdx].text)) {
+          const { endIdx } = consumeTypeSpecifiers(tokens, i, typeKeywords, keywords);
+          if (tokens[endIdx]?.kind === 'ident' && !keywords.has(tokens[endIdx].text)) {
             const after = tokens[endIdx + 1];
             if (after && after.kind === 'punct' && (after.text === ';' || after.text === '=' || after.text === '[' || after.text === ',')) {
               declared.add(tokens[endIdx].text);
@@ -242,7 +270,7 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
                       (tokens[m].kind === 'punct' && tokens[m].text === '*')
                       || (tokens[m].kind === 'ident' && C_QUALIFIERS.has(tokens[m].text))
                     )) m++;
-                    if (tokens[m]?.kind === 'ident' && !C_KEYWORDS.has(tokens[m].text)) {
+                    if (tokens[m]?.kind === 'ident' && !keywords.has(tokens[m].text)) {
                       const nextAfter = tokens[m + 1];
                       if (nextAfter && nextAfter.kind === 'punct' && (nextAfter.text === ';' || nextAfter.text === '=' || nextAfter.text === '[' || nextAfter.text === ',')) {
                         declared.add(tokens[m].text);
@@ -266,7 +294,7 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
     for (let i = bodyStart + 1; i < tokens.length; i++) {
       const t = tokens[i];
       if (t.kind !== 'ident') continue;
-      if (C_KEYWORDS.has(t.text) || declared.has(t.text)) continue;
+      if (keywords.has(t.text) || declared.has(t.text)) continue;
       if (t.text.startsWith('__') || t.text.startsWith('sub_') || t.text.startsWith('loc_')) continue;
       const prev = tokens[i - 1];
       const next = tokens[i + 1];

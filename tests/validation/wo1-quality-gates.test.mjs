@@ -176,3 +176,17 @@ test('WO1-Q: helper definitions before the function are not read as its body', (
   const broken = analyzeDecompiledC(helper + fn.replace('return v1;', 'return ghost_var;'));
   assert.deepEqual(broken.undeclaredNames, ['ghost_var']);
 });
+
+
+test('Stage Q preserves emitted aggregate typedef names without hiding undeclared values', () => {
+  const preamble = "#ifndef HEX_STRUCT_FOO\n#define HEX_STRUCT_FOO\ntypedef struct hex_s_Foo { uint32_t value; } hex_s_Foo;\n#endif\n";
+  const clean = analyzeDecompiledC(preamble + 'uint32_t f(hex_s_Foo *a1) { hex_s_Foo *v1 = (hex_s_Foo*)a1; return v1->value; }', { runClang: true });
+  assert.deepEqual(clean.undeclaredNames, []);
+  assert.equal(clean.castCount, 1);
+  assert.equal(clean.clangSyntaxOk, true);
+  const broken = analyzeDecompiledC(preamble + 'uint32_t f(hex_s_Foo *a1) { hex_s_Foo *v1 = a1; return v1->value + ghost; }');
+  assert.deepEqual(broken.undeclaredNames, ['ghost']);
+  assert.deepEqual(analyzeDecompiledC('int f(void) { return hex_s_Foo; }').undeclaredNames, ['hex_s_Foo']);
+  const comment = '#ifndef HEX_HELPER_X\n#define HEX_HELPER_X\n/* typedef struct hex_s_Foo { int x; } hex_s_Foo; */\n#endif\n';
+  assert.deepEqual(analyzeDecompiledC(comment + 'int f(void) { return hex_s_Foo; }').undeclaredNames, ['hex_s_Foo']);
+});

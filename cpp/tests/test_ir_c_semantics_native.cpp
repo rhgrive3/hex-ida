@@ -2,7 +2,7 @@
 // re-execution (decompiled C compiled and run against the original under
 // emulation). Each case pins either exact C that keeps the machine
 // semantics, or a fail-closed rejection where C has no faithful form.
-#include <cassert>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -13,18 +13,22 @@
 namespace {
 
 struct Out {
+  HexStatus status;
   bool ir_ok;
+  bool published;
   std::string text;
 };
 
 Out run(const uint32_t* words, uint32_t count, const char* name) {
-  assert(hex_engine_init() == HEX_OK);
+  if (hex_engine_init() != HEX_OK) std::abort();
   hex_engine_scratch_reset();
   const HexStatus st = hex_engine_decompile_arm64(words, count, 0x1000ULL, name,
                                                   static_cast<uint32_t>(std::strlen(name)), 1u);
   Out o{};
+  o.status = st;
   o.ir_ok = st == HEX_OK && hex_engine_decompile_last_tier() == HEX_DECOMP_TIER_PASS_IR_PIPELINE;
-  if (st == HEX_OK && hex_engine_decompile_get_text_ptr() != nullptr) {
+  o.published = hex_engine_decompile_get_text_ptr() != nullptr || hex_engine_decompile_get_text_len() != 0u;
+  if (hex_engine_decompile_get_text_ptr() != nullptr && hex_engine_decompile_get_text_len() != 0u) {
     o.text.assign(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
   }
   return o;
@@ -33,21 +37,21 @@ Out run(const uint32_t* words, uint32_t count, const char* name) {
 void expect_has(const Out& o, const char* what, const char* name) {
   if (!o.ir_ok || o.text.find(what) == std::string::npos) {
     std::fprintf(stderr, "%s: missing '%s' (ir_ok=%d)\n%s\n", name, what, o.ir_ok ? 1 : 0, o.text.c_str());
-    assert(false);
+    std::abort();
   }
 }
 
 void expect_not(const Out& o, const char* what, const char* name) {
   if (o.text.find(what) != std::string::npos) {
     std::fprintf(stderr, "%s: unexpected '%s'\n%s\n", name, what, o.text.c_str());
-    assert(false);
+    std::abort();
   }
 }
 
 void expect_rejected(const Out& o, const char* name) {
-  if (o.ir_ok) {
-    std::fprintf(stderr, "%s: IR output accepted, expected rejection\n%s\n", name, o.text.c_str());
-    assert(false);
+  if (o.status != HEX_ERR_UNSUPPORTED || o.published) {
+    std::fprintf(stderr, "%s: expected unsupported with no published text, got status=%d published=%d\n%s\n", name, static_cast<int>(o.status), o.published ? 1 : 0, o.text.c_str());
+    std::abort();
   }
 }
 
