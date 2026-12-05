@@ -3135,9 +3135,7 @@ function structureGuardedCountdownLoops(out) {
     if (B == null || B > G + C) continue;
     const { map: tyMap, sIdx, eIdx } = fnTypesAt(w), tx = tyMap.get(X), tv = tyMap.get(V), gCast = /\(\s*(?:int32_t|int)\s*\)/.test(guardIf.code);
     if (!tx || !tv || tx.signed !== tv.signed || tx.bits !== tv.bits || (C > 0 && !tx.signed) || (gCast || tx.signed) !== (Boolean(castPrefix) || tv.signed) || (gCast ? 32 : tx.bits) !== (castPrefix ? 32 : tv.bits)) continue;
-    // Restrict the comparison rewrite to literal bounds whose C conversion is known.
-    // In unsigned comparisons, -1 is converted to the unsigned maximum, not to
-    // a mathematical -1. Normalizing > -1 to >= 0 would change termination.
+    // C's unsigned conversion makes > -1 inequivalent to >= 0.
     const guardLiteral = Number(guardM[3]);
     if (![guardLiteral, boundLiteral, G, B, C, step].every(Number.isSafeInteger)) continue;
     const effectiveUnsigned = !castPrefix && !tv.signed && tv.bits >= 32;
