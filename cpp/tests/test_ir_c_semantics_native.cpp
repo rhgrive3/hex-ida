@@ -12,6 +12,8 @@
 
 #include "decompiler/ir/ir_c_backend.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/decomp_session.hpp"
+#include "decompiler/passes/arm64_ir_pipeline.hpp"
 
 namespace {
 using namespace hex::decompiler::ir;
@@ -43,7 +45,27 @@ std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_
   IrV2Result res{};
   const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
   if (!expect_success) {
-    assert(status == HEX_ERR_UNSUPPORTED);
+    if (status != HEX_ERR_UNSUPPORTED || res.status != status) {
+      std::fprintf(stderr, "%s: expected unsupported, got status %d (result %d) stage %d loss %u\n",
+                   name, status, res.status, res.failed_stage, res.loss_flags);
+      std::abort();
+    }
+
+    // The raw IR result can retain rejected text for diagnostics. Ensure the
+    // IR publication boundary never exposes it as the decompiled function.
+    oa.reset();
+    sa.reset();
+    hex::decompiler::DecompSession session{};
+    session.emit = &oa;
+    session.scratch = &sa;
+    session.uctx = in.user_ctx;
+    const auto published = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, words, N, in.base_addr, name, in.name_len);
+    if (published != HEX_ERR_UNSUPPORTED || session.result.text != nullptr || session.result.text_len != 0u) {
+      std::fprintf(stderr, "%s: expected unsupported without published C, got status %d and %u bytes\n",
+                   name, published, session.result.text_len);
+      std::abort();
+    }
     return {};
   }
   if (status != HEX_OK || res.loss_flags != 0 || !res.text || !res.text_len) {
@@ -356,13 +378,20 @@ int main(void) {
 )c";
   // Run from the repository, which is executable even on hosts with noexec /tmp.
   char dir[] = "./.hex-ir-semantics-XXXXXX";
-  assert(mkdtemp(dir));
+  if (!mkdtemp(dir)) {
+    std::perror("cannot create native semantics test workspace");
+    return 1;
+  }
   const std::string source = std::string(dir) + "/run.c";
   const std::string binary = std::string(dir) + "/run";
   {
     std::ofstream file(source);
     file << text;
-    assert(file);
+    file.close();
+    if (!file) {
+      std::fprintf(stderr, "Cannot write generated C fixture: %s\n", source.c_str());
+      return 1;
+    }
   }
   char cc[] = "cc", std[] = "-std=gnu11", opt[] = "-O2", san[] = "-fsanitize=undefined",
        fatal[] = "-fno-sanitize-recover=undefined", strict[] = "-Werror=int-conversion",

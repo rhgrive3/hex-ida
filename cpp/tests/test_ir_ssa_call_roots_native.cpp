@@ -195,6 +195,34 @@ static void test_transitive_source_kept_alive() {
   CHECK(fn_cb.insts[x4_param_cb].use_count == 1u);
 }
 
+// Opt-in guesses retain the dependency of x3, but never treat x9 as an argument.
+static void test_unprototyped_x3_keeps_x4_source_but_not_x9() {
+  const uint32_t prog[] = {
+      enc_add_imm(3u, 4u, 1u), enc_movz(9u, 7u), enc_bl(16), enc_ret(),
+  };
+  hex::Arena arena;
+  arena.init_fixed(g_buf1, sizeof(g_buf1));
+  SsaFunction fn{};
+  SsaBuildOptions opts{};
+  opts.preserve_unprototyped_call_args = true;
+  CHECK(build_and_optimize_arm64_ssa(arena, prog, 4u, kBase, &opts, &fn) == HEX_OK);
+
+  const uint32_t x3 = def_at(fn, 0u);
+  const uint32_t x9 = def_at(fn, 1u);
+  const uint32_t call = call_at(fn, 2u);
+  CHECK(x3 != kNoVal && x9 != kNoVal && call != kNoVal);
+  const uint32_t x4 = fn.insts[x3].src0;
+  CHECK(x4 < fn.num_insts && fn.insts[x4].op == OP_PARAM);
+  CHECK(fn.insts[x4].reg_class == REG_CLASS_GP && fn.insts[x4].imm == 4u);
+  CHECK(fn.insts[x3].dead == 0u && fn.insts[x4].dead == 0u);
+  CHECK(fn.insts[x9].dead == 1u);
+  const IrInst& ins = fn.insts[call];
+  CHECK(ins.call_arg_cnt == 4u && fn.call_args != nullptr);
+  CHECK(ins.call_arg_off <= fn.num_call_args &&
+        ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off);
+  CHECK(fn.call_args[ins.call_arg_off + 3u] == x3);
+}
+
 // 4. blr x9 (OP_ICALL) invokes callback with target == 0.
 static void test_icall_target_is_zero() {
   const uint32_t prog[] = {
@@ -487,6 +515,7 @@ int main() {
   test_gp_arg_x3_kept_alive();
   test_vec_arg_v0_kept_alive();
   test_transitive_source_kept_alive();
+  test_unprototyped_x3_keeps_x4_source_but_not_x9();
   test_icall_target_is_zero();
   test_null_callback_matches_zero_mask();
   test_determinism();

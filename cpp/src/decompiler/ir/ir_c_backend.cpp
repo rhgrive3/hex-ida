@@ -1711,6 +1711,22 @@ struct LoweringCtx {
                 ? static_cast<uint8_t>(ins.imm)
                 : 0u;
         if (src_bits > 0u && src_bits < dst_bits) {
+          if (ins.reg_class == REG_CLASS_GP && src &&
+              (src->type.ptr_depth > 0u || src->type.kind == CTYPE_PTR)) {
+            // Take the low address bits without narrowing a C pointer directly.
+            const CType uptr = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
+            const CType narrow = CType::u(src_bits);
+            const CType wide = CType::i(64u);
+            CExpr* low = required_cast(narrow, required_cast(uptr, src, pc, blk), pc, blk);
+            const uint64_t sign = uint64_t{1u} << (src_bits - 1u);
+            CExpr* biased = builder->make_binary(CBIN_BIT_XOR, low,
+                builder->make_const_int(sign, narrow, false, false, pc, blk), narrow, pc, blk);
+            // Bias then subtract in signed 64-bit range (including SXTB/H W).
+            // This avoids an out-of-range unsigned-to-signed narrow C cast.
+            CExpr* extended = builder->make_binary(CBIN_SUB, required_cast(wide, biased, pc, blk),
+                builder->make_const_int(sign, wide, true, false, pc, blk), wide, pc, blk);
+            return dst_bits == 64u ? extended : required_cast(CType::i(dst_bits), extended, pc, blk);
+          }
           src = builder->make_cast(CType::i(src_bits), src, pc, blk);
         }
         return builder->make_cast(CType::i(dst_bits), src, pc, blk);
@@ -1988,10 +2004,34 @@ struct LoweringCtx {
           CExpr* hi = builder->make_binary(CBIN_SHL, x2, builder->make_const_int(w - n, uty, false, false, pc, blk), uty, pc, blk);
           return builder->make_binary(CBIN_BIT_OR, lo, hi, uty, pc, blk);
         }
+        if (w == 64u) {
+          const uint32_t value_id = follow_copies(insts, inst_count, ins.src0);
+          const auto stable = [&](uint32_t id) {
+            return id < inst_count && insts[id].dead == 0u &&
+                   ((materialized && materialized[id] != 0u) ||
+                    insts[id].op == OP_CONST || insts[id].op == OP_ADDR_GLOBAL);
+          };
+          if (!stable(value_id) || !stable(sid)) {
+            if (unhandled_op_count) ++*unhandled_op_count;
+            return make_var_for_inst(idx, pc, blk);
+          }
+          const auto k = [&](uint64_t n) {
+            return builder->make_const_int(n, uty, false, false, pc, blk);
+          };
+          const auto bin = [&](CBinaryOp op, CExpr* a, CExpr* b) {
+            return builder->make_binary(op, a, b, uty, pc, blk);
+          };
+          // Each input has a single SSA definition; only stable reads repeat.
+          CExpr* v = required_cast(uty, gp_word_operand(ins.src0, w, pc, blk, depth + 1u), pc, blk);
+          CExpr* n = required_cast(uty, gp_word_operand(ins.src1, w, pc, blk, depth + 1u), pc, blk);
+          CExpr* right = bin(CBIN_BIT_AND, n, k(63u));
+          CExpr* left = bin(CBIN_BIT_AND, bin(CBIN_SUB, k(0u), n), k(63u));
+          return bin(CBIN_BIT_OR, bin(CBIN_SHR, v, right), bin(CBIN_SHL, v, left));
+        }
         // Repeat x in both halves of a double-width unsigned word and then
         // shift a single window into its low half. The largest product fits
         // exactly, the count is 0..w-1, and neither input is evaluated twice.
-        const CType wide_ty = CType::u(w == 32u ? 64u : 128u);
+        const CType wide_ty = CType::u(64u);
         const auto literal = [&](uint64_t value) {
           return builder->make_const_int(value, uty, false, false, pc, blk);
         };
@@ -2396,6 +2436,22 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
          (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL))
             ? find_call_site(input.call_abi, i)
             : nullptr;
+    if (ins.op == OP_ROR && ins.width == 64u && ins.reg_class == REG_CLASS_GP) {
+      const uint32_t count = follow_copies(input.insts, inst_count, ins.src1);
+      if (count < inst_count && input.insts[count].op != OP_CONST) {
+        const uint32_t operands[] = {ins.src0, ins.src1};
+        for (uint32_t raw : operands) {
+          const uint32_t id = follow_copies(input.insts, inst_count, raw);
+          if (id >= inst_count) continue;
+          const IrInst& v = input.insts[id];
+          if (v.dead == 0u && ir_op_produces_value(v) &&
+              v.op != OP_CONST && v.op != OP_ADDR_GLOBAL && v.op != OP_COPY &&
+              v.reg_class != REG_CLASS_MEM && v.reg_class != REG_CLASS_FLAGS) {
+            materialized[id] = 1u;
+          }
+        }
+      }
+    }
     if (call_site && call_site->has_proto) {
       if (ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u)) bump_use(ins.src0);
       uint32_t bound_pieces = 0u;
