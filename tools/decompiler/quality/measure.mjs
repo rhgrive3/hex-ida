@@ -42,6 +42,8 @@ export const DEFAULT_NATIVE_CHUNK_TIMEOUT_MS = 120_000;
 export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
 export const MAX_TOTAL_BYTES_DROP_RATIO = 0.15;
 export const MAX_STRATUM_RATE_DROP = 0.05;
+// Increment when metric extraction or comparison semantics change.
+export const CORPUS_MEASUREMENT_VERSION = 2;
 
 const C_TYPE_KEYWORDS = new Set([
   'char', 'const', 'double', 'enum', 'float', 'int', 'long', 'restrict', 'short',
@@ -820,6 +822,7 @@ export async function measureCorpus({
 
   return {
     schemaVersion: 1,
+    measurementVersion: CORPUS_MEASUREMENT_VERSION,
     commitSha,
     corpusVersion: loadedCorpus.version || 'v1',
     corpusSha256: computedCorpusSha256,
@@ -870,6 +873,15 @@ export function compareCorpusReports(current, baseline) {
   }
   const eps = 1e-9;
   const regressions = [];
+
+  if (current?.measurementVersion !== baseline?.measurementVersion) {
+    regressions.push({
+      metric: 'measurementVersion',
+      baseline: baseline?.measurementVersion ?? null,
+      current: current?.measurementVersion ?? null,
+      reason: 'different metric extraction contracts; remeasure the baseline',
+    });
+  }
 
   // 1. Corpus SHA-256 identity check
   const curSha = current?.corpusSha256 ?? null;

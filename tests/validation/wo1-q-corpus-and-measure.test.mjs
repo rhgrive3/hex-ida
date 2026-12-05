@@ -663,3 +663,17 @@ test('WO1-Q: build-corpus enforces Fat Mach-O and ELF64 bounds and deduplicates 
   assert.equal(fns.length, 2, 'duplicate symbols sharing stValue must be deduplicated');
   assert.deepEqual(fns.map((f) => f.base), ['0x1000', '0x1008']);
 });
+
+test('WO1-Q: new metric extraction cannot compare against an older baseline', async () => {
+  const corpus = { version: 'v1-test', corpusSha256: 'a'.repeat(64),
+    functions: [{ idx: 0, stratum: 'tiny' }] };
+  const nativeResults = new Map([[0, { idx: 0, status: 0, text: 'int f(void) { return 1; }' }]]);
+  const current = await measureCorpus({ corpus, nativeResults, runClang: false });
+  assert.equal(current.measurementVersion, 2);
+  assert.equal(compareCorpusReports(current, { ...current }).ok, true);
+  for (const old of [undefined, 1]) {
+    const cmp = compareCorpusReports(current, { ...current, measurementVersion: old });
+    assert.equal(cmp.ok, false);
+    assert.ok(cmp.regressions.some(r => r.metric === 'measurementVersion'));
+  }
+});
