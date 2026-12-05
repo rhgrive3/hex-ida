@@ -175,12 +175,6 @@ class CPrinter {
       if (opts_.emit_stdint_header) {
         emit_c("#include <stdint.h>\n");
       }
-      if (func.arm64_vec64_type) {
-        emit_c("#ifndef HEX_A64_VEC64_TYPE\n"
-               "#define HEX_A64_VEC64_TYPE\n"
-               "typedef unsigned char hex_vec64_t __attribute__((vector_size(8)));\n"
-               "#endif\n");
-      }
       if (func.arm64_q_helpers) {
         emit_c(
             "#ifndef HEX_A64_Q_COPY\n"
@@ -191,6 +185,20 @@ class CPrinter {
             "static inline void __hex_a64_store_q(void* p, unsigned __int128 v) {\n"
             "    __builtin_memcpy(p, &v, 16);\n"
             "}\n"
+            "#endif\n");
+      }
+      if (func.arm64_vec64_typedef) {
+        emit_c(
+            "#ifndef HEX_A64_VEC64_TYPEDEF\n"
+            "#define HEX_A64_VEC64_TYPEDEF\n"
+            "typedef unsigned char hex_vec64_t __attribute__((vector_size(8)));\n"
+            "#endif\n");
+      }
+      if (func.arm64_vec128_typedef) {
+        emit_c(
+            "#ifndef HEX_A64_VEC128_TYPEDEF\n"
+            "#define HEX_A64_VEC128_TYPEDEF\n"
+            "typedef unsigned char hex_vec128_t __attribute__((vector_size(16)));\n"
             "#endif\n");
       }
       if (func.arm64_fp_to_int_helper) {

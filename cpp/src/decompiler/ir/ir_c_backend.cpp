@@ -175,9 +175,30 @@ static inline CType ctype_from_call_abi_ret(const IrInst& ins, const SsaCallSite
     case Kind::SRET_X8:
       return CType::void_t();
     case Kind::FP_SCALAR:
+      if (site.abi.ret.bits == 128u) {
+        return CType::custom(hex::StringView("long double", 11u), 128u);
+      }
+      if (site.abi.ret.bits == 16u) {
+        return CType::custom(hex::StringView("__fp16", 6u), 16u);
+      }
       return CType::f(site.abi.ret.bits == 32u ? 32u : 64u);
     case Kind::HFA_HVA: {
       if (site.abi.ret.elem_count <= 1u) {
+        if (site.abi.ret.is_hva) {
+          if (site.abi.ret.bits == 64u) {
+            return CType::custom(hex::StringView("hex_vec64_t", 11u), 64u);
+          }
+          if (site.abi.ret.bits == 128u) {
+            return CType::custom(hex::StringView("hex_vec128_t", 12u), 128u);
+          }
+          return CType::custom(hex::StringView("hex_hva_t", 9u), 128u);
+        }
+        if (site.abi.ret.bits == 128u) {
+          return CType::custom(hex::StringView("long double", 11u), 128u);
+        }
+        if (site.abi.ret.bits == 16u) {
+          return CType::custom(hex::StringView("__fp16", 6u), 16u);
+        }
         return CType::f(site.abi.ret.bits == 32u ? 32u : 64u);
       }
       const uint8_t w = (site.abi.ret.bits <= 128u) ? static_cast<uint8_t>(site.abi.ret.bits) : 128u;
@@ -2935,10 +2956,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               continue;
             }
             if (ui.op == OP_PHI) {
-              // A PHI may merge a spill with a real incoming register value.
-              // It is not a proof of a disposable prologue spill.
-              only_spills = false;
-              break;
+              if (spill_vis[u] == 0u) {
+                spill_vis[u] = 1u;
+                spill_q[qt++] = u;
+              }
+              continue;
             }
             only_spills = false;
           }
@@ -4015,10 +4037,60 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       if (input.insts[i].dead) continue;
       const IrType t = input.types->type_of(i);
       if (t.kind == TypeKind::VEC && t.bit_width == 64u)
-        func_ast.arm64_vec64_type = true;
+        func_ast.arm64_vec64_typedef = true;
       if (t.kind == TypeKind::VEC && t.bit_width == 128u &&
           input.insts[i].op == OP_PARAM) ++res.unhandled_op_count;
     }
+  }
+  {
+    auto scan_ct = [&](const CType& ct, bool& v64, bool& v128) {
+      if (ct.kind != CTYPE_CUSTOM) return;
+      if (ct.custom_name == hex::StringView("hex_vec64_t", 11u)) v64 = true;
+      else if (ct.custom_name == hex::StringView("hex_vec128_t", 12u)) v128 = true;
+    };
+    auto scan_expr = [&](auto&& self, const CExpr* e, uint32_t d, bool& v64, bool& v128) -> void {
+      if (!e || d > 64u || (v64 && v128)) return;
+      scan_ct(e->type, v64, v128);
+      self(self, e->lhs, d + 1u, v64, v128);
+      self(self, e->rhs, d + 1u, v64, v128);
+      self(self, e->third, d + 1u, v64, v128);
+      for (uint32_t i = 0u; i < e->arg_count && e->args; ++i) {
+        self(self, e->args[i], d + 1u, v64, v128);
+      }
+    };
+    auto scan_stmt = [&](auto&& self, const CStmt* st, uint32_t d, bool& v64, bool& v128) -> void {
+      if (!st || d > 64u || (v64 && v128)) return;
+      scan_expr(scan_expr, st->expr, 0u, v64, v128);
+      scan_expr(scan_expr, st->rhs, 0u, v64, v128);
+      scan_expr(scan_expr, st->cond, 0u, v64, v128);
+      self(self, st->body, d + 1u, v64, v128);
+      self(self, st->else_body, d + 1u, v64, v128);
+      if (st->stmts) {
+        for (uint32_t i = 0u; i < st->stmt_count; ++i) {
+          self(self, st->stmts[i], d + 1u, v64, v128);
+        }
+      }
+      if (st->cases) {
+        for (uint32_t i = 0u; i < st->case_count; ++i) {
+          self(self, st->cases[i].body, d + 1u, v64, v128);
+        }
+      }
+    };
+    bool need_vec64 = false;
+    bool need_vec128 = false;
+    scan_ct(config.ret_type, need_vec64, need_vec128);
+    for (uint32_t k = 0u; k < pi && !(need_vec64 && need_vec128); ++k) {
+      scan_ct(params[k].type, need_vec64, need_vec128);
+    }
+    for (uint32_t k = 0u; k < li && !(need_vec64 && need_vec128); ++k) {
+      scan_ct(locals[k].type, need_vec64, need_vec128);
+      scan_expr(scan_expr, locals[k].init, 0u, need_vec64, need_vec128);
+    }
+    if (!(need_vec64 && need_vec128) && res.structurer.root_block) {
+      scan_stmt(scan_stmt, res.structurer.root_block, 0u, need_vec64, need_vec128);
+    }
+    func_ast.arm64_vec64_typedef = need_vec64;
+    func_ast.arm64_vec128_typedef = need_vec128;
   }
   func_ast.name = builder.clone_str(hex::StringView(name_table.func_name, name_table.func_name_len));
   if (input.user_ctx && input.user_ctx->has_ret_type()) {

@@ -799,6 +799,65 @@ int main() {
   test_simd_pac_atomic_sys_trap_switch();
   test_large_function_over_512_words();
   test_scalar_advsimd_fabd_and_cvt_ssa();
+  // P1-2 regression 1: exact counterexample add x0, x1, #1; cbz x0, L; fmov d0, d1; ret; L: fmov d0, d2; ret
+  {
+    const uint32_t prog[] = {
+        0x91000420u,  // add x0, x1, #1
+        0xB4000060u,  // cbz x0, +3 (L)
+        0x1E604020u,  // fmov d0, d1
+        enc_ret(),    // ret
+        0x1E604040u,  // L: fmov d0, d2
+        enc_ret(),    // ret
+    };
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 6u);
+    assert(!fn.ret_is_fp);
+    ++g_checks;
+  }
+
+  // P1-2 regression 2: multi-exit PHI/COPY carrying x0 with later fmov d0 must not set ret_is_fp
+  {
+    const uint32_t prog[] = {
+        0x91000420u,  // add x0, x1, #1
+        0xB4000080u,  // cbz x0, +4 (L1)
+        0xD28000A0u,  // mov x0, #5
+        0x14000002u,  // b +2 (L2)
+        0xD28000E0u,  // L1: mov x0, #7
+        0x1E604020u,  // L2: fmov d0, d1
+        enc_ret(),    // ret
+    };
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 7u);
+    assert(!fn.ret_is_fp);
+    ++g_checks;
+  }
+
+  // P1-2 regression 3: he-004-O0 loop-compare reload pattern (ldr w0, [sp, #4]; cmp w1, w0; b.lt loop;
+  //   ldr s0, [sp, #4]; scvtf s0, s0; fdiv s0, s1, s0; ret) -> ret_is_fp = true, ret_width = 32u
+  {
+    const uint32_t prog[] = {
+        0xB94007E0u,  // loop: ldr w0, [sp, #4]
+        0x6B00003Fu,  // cmp w1, w0
+        0x54FFFFCBu,  // b.lt -2 (loop)
+        0xBD4007E0u,  // ldr s0, [sp, #4]
+        0x5E21D800u,  // scvtf s0, s0
+        0x1E201820u,  // fdiv s0, s1, s0
+        enc_ret(),    // ret
+    };
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 7u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 32u);
+    ++g_checks;
+  }
+
+  // P1-2 regression 4: movi v0.2d, #0 (ARR_2D) is not shrunk to 64-bit scalar
+  {
+    const uint32_t prog[] = {
+        0x6F00E400u,  // movi v0.2d, #0
+        enc_ret(),    // ret
+    };
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 2u);
+    assert(!fn.has_ret_val && !fn.ret_is_fp);
+    ++g_checks;
+  }
+
   std::printf("[PASS] test_arm64_ir_ssa_native (%u check groups, >512 words & irreducible CFG verified)\n", g_checks);
   return 0;
 }

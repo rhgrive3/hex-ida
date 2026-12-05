@@ -4348,10 +4348,10 @@ function escapeCStringLiteral(bytes) {
 
 export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes } = {}) {
   if (typeof text !== 'string' || !/\bunk_[0-9a-fA-F]+\b/.test(text)) {
-    return { text, addedLines: 0 };
+    return { text, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
   }
   if (!fileBytes && !Array.isArray(sections) && typeof readBytes !== 'function') {
-    return { text, addedLines: 0 };
+    return { text, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
   }
 
   const unkMap = new Map();
@@ -4363,7 +4363,9 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
       unkMap.set(ident, BigInt('0x' + m[1]));
     }
   }
-  if (unkMap.size === 0) return { text, addedLines: 0 };
+  if (unkMap.size === 0) {
+    return { text, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
+  }
 
   const loadSegs = fileBytes ? parseElf64LoadSegments(fileBytes) : null;
   const elfInfo = fileBytes ? parseElf64SectionsAndSyms(fileBytes) : null;
@@ -4376,9 +4378,12 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
           const delta = va - seg.vaddr;
           if (delta < seg.filesz) {
             const foff = Number(seg.offset + delta);
-            if (foff >= 0 && foff < fileBytes.length) return { mapped: true, byte: fileBytes[foff], writable: (seg.flags & 2) !== 0 };
+            if (foff >= 0 && foff < fileBytes.length) {
+              return { mapped: true, unreadable: false, byte: fileBytes[foff], writable: (seg.flags & 2) !== 0 };
+            }
+            return { mapped: false, unreadable: true, byte: 0, writable: false };
           }
-          return { mapped: true, byte: 0, writable: (seg.flags & 2) !== 0 };
+          return { mapped: true, unreadable: false, byte: 0, writable: (seg.flags & 2) !== 0 };
         }
       }
     }
@@ -4387,13 +4392,16 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
         const sec = elfInfo.secs[i];
         if (sec.size > 0n && va >= sec.addr && va < sec.addr + sec.size) {
           const wr = (sec.flags & 1n) !== 0n || sec.type === 8;
-          if (sec.type === 8) return { mapped: true, byte: 0, writable: wr };
+          if (sec.type === 8) return { mapped: true, unreadable: false, byte: 0, writable: wr };
           const foff = Number(sec.offset + (va - sec.addr));
-          if (foff >= 0 && foff < fileBytes.length) return { mapped: true, byte: fileBytes[foff], writable: wr };
+          if (foff >= 0 && foff < fileBytes.length) {
+            return { mapped: true, unreadable: false, byte: fileBytes[foff], writable: wr };
+          }
+          return { mapped: false, unreadable: true, byte: 0, writable: false };
         }
       }
     }
-    return { mapped: false, byte: 0, writable: false };
+    return { mapped: false, unreadable: false, byte: 0, writable: false };
   };
 
   const rangeIsWritable = (pageVa, len) => {
@@ -4465,6 +4473,47 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
     return maxEnd;
   };
 
+  const fullBackingSpanFrom = (pageVa) => {
+    let maxSpan = 0;
+    if (loadSegs) {
+      for (let i = 0; i < loadSegs.length; i += 1) {
+        const seg = loadSegs[i];
+        if (pageVa >= seg.vaddr && pageVa < seg.vaddr + seg.memsz) {
+          const span = seg.vaddr + seg.memsz - pageVa;
+          const n = span > 0x7FFFFFFFn ? 0x7FFFFFFF : Number(span);
+          if (n > maxSpan) maxSpan = n;
+        }
+      }
+    }
+    if (elfInfo) {
+      for (let i = 0; i < elfInfo.secs.length; i += 1) {
+        const sec = elfInfo.secs[i];
+        if (sec.size > 0n && pageVa >= sec.addr && pageVa < sec.addr + sec.size) {
+          const span = sec.addr + sec.size - pageVa;
+          const n = span > 0x7FFFFFFFn ? 0x7FFFFFFF : Number(span);
+          if (n > maxSpan) maxSpan = n;
+        }
+      }
+    }
+    if (Array.isArray(sections)) {
+      for (let i = 0; i < sections.length; i += 1) {
+        const sec = sections[i];
+        if (!sec) continue;
+        const sAddrRaw = sec.address ?? sec.vmAddr ?? sec.addr;
+        const sSizeRaw = sec.size;
+        if (sAddrRaw == null || sSizeRaw == null) continue;
+        const sStart = BigInt(sAddrRaw);
+        const sSize = BigInt(sSizeRaw);
+        if (sSize > 0n && pageVa >= sStart && pageVa < sStart + sSize) {
+          const span = sStart + sSize - pageVa;
+          const n = span > 0x7FFFFFFFn ? 0x7FFFFFFF : Number(span);
+          if (n > maxSpan) maxSpan = n;
+        }
+      }
+    }
+    return maxSpan;
+  };
+
   const isExecutableCodeVa = (va) => {
     if (elfInfo) {
       for (let i = 0; i < elfInfo.secs.length; i += 1) {
@@ -4498,15 +4547,19 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
   const readRangeBytes = (startVa, len) => {
     const buf = new Uint8Array(len);
     let anyMapped = false;
+    let hasUnmapped = false;
     if (loadSegs || elfInfo) {
       for (let k = 0; k < len; k += 1) {
         const r = readByteAtVa(startVa + BigInt(k));
-        if (r.mapped) {
+        if (r.mapped && !r.unreadable) {
           buf[k] = r.byte;
           anyMapped = true;
+        } else {
+          hasUnmapped = true;
         }
       }
     } else if (typeof readBytes === 'function' && Array.isArray(sections)) {
+      const covered = new Uint8Array(len);
       const endVa = startVa + BigInt(len);
       for (let i = 0; i < sections.length; i += 1) {
         const sec = sections[i];
@@ -4524,39 +4577,56 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
         const readLen = Number(hi - lo);
         if (readLen <= 0) continue;
         const slice = readBytes(lo, readLen);
-        if (slice && slice.length > 0) {
+        if (slice && slice.length >= readLen) {
           const dstOff = Number(lo - startVa);
-          const copyLen = Math.min(slice.length, len - dstOff);
-          for (let j = 0; j < copyLen; j += 1) buf[dstOff + j] = slice[j];
+          for (let j = 0; j < readLen; j += 1) {
+            buf[dstOff + j] = slice[j];
+            covered[dstOff + j] = 1;
+          }
           anyMapped = true;
+        } else {
+          hasUnmapped = true;
         }
       }
+      for (let k = 0; k < len; k += 1) {
+        if (covered[k] === 0) {
+          hasUnmapped = true;
+          break;
+        }
+      }
+    } else {
+      hasUnmapped = true;
     }
-    return { buf, anyMapped };
+    return { buf, anyMapped, hasUnmapped };
   };
 
   const readCStringAtVa = (va) => {
-    // A NUL in ordinary read-only data is not evidence of a C string.
-    // ELF SHF_STRINGS with one-byte elements is positive format evidence.
     const sec = elfInfo?.secs.find((entry) =>
-      (entry.flags & 0x20n) !== 0n && (entry.flags & 5n) === 0n &&
-      entry.entsize === 1 && va >= entry.addr && va < entry.addr + entry.size);
+      entry.type === 1 && (entry.flags & 2n) !== 0n && (entry.flags & 5n) === 0n &&
+      va >= entry.addr && va < entry.addr + entry.size);
     if (!sec) return null;
+    const isShfStrings = (sec.flags & 0x20n) !== 0n && sec.entsize === 1;
     const out = [];
     for (let k = 0; k < 4096 && va + BigInt(k) < sec.addr + sec.size; k += 1) {
       const r = readByteAtVa(va + BigInt(k));
-      if (!r.mapped || r.writable) return null;
-      if (r.byte === 0) return out;
+      if (!r.mapped || r.unreadable || r.writable) return null;
+      if (r.byte === 0) return (isShfStrings || out.length > 0) ? out : null;
+      if (!isShfStrings && r.byte !== 0x09 && r.byte !== 0x0a && r.byte !== 0x0d && (r.byte < 0x20 || r.byte > 0x7e)) {
+        return null;
+      }
       out.push(r.byte);
     }
     return null;
   };
 
+  let unresolvedUnkCount = 0;
   const candidates = [];
   for (const [ident, pageVa] of unkMap.entries()) {
     if (new RegExp(`\\b${ident}\\s*(?:\\[|=)`).test(text)) continue;
 
+    let maxExactNeeded = 1;
     let maxConstNeeded = 64;
+    let hasDynamicAccess = false;
     const referencedOffs = new Set();
     const idxRe = new RegExp(`\\(\\s*\\(\\s*([^)*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[\\s*(0x[0-9a-fA-F]+|\\d+)\\s*\\]`, 'g');
     let im;
@@ -4566,7 +4636,16 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
       if (Number.isFinite(idx) && idx >= 0) {
         referencedOffs.add(idx * esz);
         const need = (idx + 1) * esz;
+        if (need > maxExactNeeded) maxExactNeeded = need;
         if (need > maxConstNeeded) maxConstNeeded = need;
+      }
+    }
+    const dynIdxRe = new RegExp(`\\(\\s*\\(\\s*[^)*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[([^\\]]+)\\]`, 'g');
+    let dim;
+    while ((dim = dynIdxRe.exec(text)) !== null) {
+      if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(dim[1].trim())) {
+        hasDynamicAccess = true;
+        break;
       }
     }
     const castAddRe = new RegExp(`\\(\\s*([^)*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
@@ -4576,8 +4655,18 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
       const off = cm[2].startsWith('0x') || cm[2].startsWith('0X') ? parseInt(cm[2], 16) : parseInt(cm[2], 10);
       if (Number.isFinite(off) && off >= 0) {
         referencedOffs.add(off * esz);
-        const need = (off + 1) * esz + 64;
+        const exactNeed = (off + 1) * esz;
+        const need = exactNeed + 64;
+        if (exactNeed > maxExactNeeded) maxExactNeeded = exactNeed;
         if (need > maxConstNeeded) maxConstNeeded = need;
+      }
+    }
+    const dynCastAddRe = new RegExp(`\\(\\s*[^)*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*([^\\s;),\\]]+)`, 'g');
+    let dcm;
+    while ((dcm = dynCastAddRe.exec(text)) !== null) {
+      if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(dcm[1].trim())) {
+        hasDynamicAccess = true;
+        break;
       }
     }
     const rawAddRe = new RegExp(`\\b${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
@@ -4586,24 +4675,50 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
       const off = rm[1].startsWith('0x') || rm[1].startsWith('0X') ? parseInt(rm[1], 16) : parseInt(rm[1], 10);
       if (Number.isFinite(off) && off >= 0) {
         referencedOffs.add(off);
-        let strTail = 64;
+        let strTail = 1;
+        let foundNul = false;
         for (let k = 0; k < 4096; k += 1) {
           const probe = readByteAtVa(pageVa + BigInt(off + k));
-          if (!probe.mapped) break;
+          if (!probe.mapped || probe.unreadable) break;
           if (probe.byte === 0) {
             strTail = k + 1;
+            foundNul = true;
             break;
           }
-          strTail = k + 2;
+          strTail = k + 1;
         }
-        const need = off + strTail;
+        const exactNeed = off + strTail;
+        const need = foundNul ? exactNeed : Math.max(exactNeed, off + 64);
+        if (exactNeed > maxExactNeeded) maxExactNeeded = exactNeed;
         if (need > maxConstNeeded) maxConstNeeded = need;
+      }
+    }
+    const dynRawAddRe = new RegExp(`\\b${ident}\\s*\\+\\s*([^\\s;),\\]]+)`, 'g');
+    let drm;
+    while ((drm = dynRawAddRe.exec(text)) !== null) {
+      if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(drm[1].trim())) {
+        hasDynamicAccess = true;
+        break;
       }
     }
     if (referencedOffs.size === 0) referencedOffs.add(0);
 
     // #49: fail closed if any constant referenced offset exceeds 64 KiB rather than truncating.
-    if (maxConstNeeded > 65536) continue;
+    if (maxExactNeeded > 65536 || maxConstNeeded > 65536) {
+      unresolvedUnkCount += 1;
+      continue;
+    }
+
+    // Fail closed if dynamic indexing/arithmetic could access beyond 64 KiB (or unmapped span).
+    const backingSpan = fullBackingSpanFrom(pageVa);
+    let dynSpan = 0;
+    if (hasDynamicAccess) {
+      dynSpan = backingSpan;
+      if (dynSpan === 0 || dynSpan > 65536) {
+        unresolvedUnkCount += 1;
+        continue;
+      }
+    }
 
     // #35: never materialize unk_<hex> when referenced addresses fall in executable code.
     let hitsExec = false;
@@ -4613,14 +4728,30 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
         break;
       }
     }
-    if (hitsExec) continue;
+    if (hitsExec) {
+      unresolvedUnkCount += 1;
+      continue;
+    }
 
     const wrSpan = writableSpanEnd(pageVa);
-    const maxNeeded = Math.max(maxConstNeeded, wrSpan);
+    if (wrSpan > 65536) {
+      unresolvedUnkCount += 1;
+      continue;
+    }
+    const exactRequired = Math.max(maxExactNeeded, wrSpan, dynSpan);
+    const maxNeeded = Math.max(maxConstNeeded, wrSpan, dynSpan);
     const boundedNeeded = Math.min(65536, Math.max(16, maxNeeded));
-    const cappedLen = Math.min(65536, (boundedNeeded + 15) & ~15);
-    const { anyMapped } = readRangeBytes(pageVa, cappedLen);
-    if (!anyMapped) continue;
+    let cappedLen = Math.min(65536, (boundedNeeded + 15) & ~15);
+    // Clamp speculative +64 / 16-byte alignment padding to the mapped backing span
+    // (never clamping genuine out-of-bounds references, which still fail closed below).
+    if (backingSpan > 0 && exactRequired <= backingSpan && cappedLen > backingSpan) {
+      cappedLen = Math.max(exactRequired, backingSpan);
+    }
+    const { anyMapped, hasUnmapped } = readRangeBytes(pageVa, cappedLen);
+    if (!anyMapped || hasUnmapped) {
+      unresolvedUnkCount += 1;
+      continue;
+    }
 
     candidates.push({
       ident,
@@ -4631,46 +4762,48 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
     });
   }
 
-  // #51: merge overlapping writable unk_<hex> ranges into one shared backing array.
-  const writableCands = candidates.filter((c) => c.isWritable).sort((a, b) => (a.pageVa < b.pageVa ? -1 : a.pageVa > b.pageVa ? 1 : 0));
-  const constCands = candidates.filter((c) => !c.isWritable);
-  const groups = [];
-  for (let i = 0; i < writableCands.length; i += 1) {
-    const c = writableCands[i];
-    const last = groups.length > 0 ? groups[groups.length - 1] : null;
-    if (last && c.pageVa < last.endVa) {
-      const nextEnd = c.endVa > last.endVa ? c.endVa : last.endVa;
-      if (nextEnd - last.startVa <= 65536n) {
+  // Merge overlapping writable AND overlapping read-only unk_<hex> ranges into shared backing arrays.
+  const mergeSortedCandidates = (list, isWritableGroup) => {
+    const sorted = [...list].sort((a, b) => (a.pageVa < b.pageVa ? -1 : a.pageVa > b.pageVa ? 1 : 0));
+    const out = [];
+    for (let i = 0; i < sorted.length; i += 1) {
+      const c = sorted[i];
+      const last = out.length > 0 ? out[out.length - 1] : null;
+      if (last && c.pageVa < last.endVa) {
+        const nextEnd = c.endVa > last.endVa ? c.endVa : last.endVa;
+        if (nextEnd - last.startVa > 65536n) {
+          unresolvedUnkCount += 1;
+          continue;
+        }
         last.endVa = nextEnd;
         last.members.push(c);
         continue;
       }
+      out.push({ startVa: c.pageVa, endVa: c.endVa, members: [c], isWritable: isWritableGroup });
     }
-    groups.push({ startVa: c.pageVa, endVa: c.endVa, members: [c], isWritable: true });
-  }
-  for (let i = 0; i < constCands.length; i += 1) {
-    const c = constCands[i];
-    groups.push({ startVa: c.pageVa, endVa: c.endVa, members: [c], isWritable: false });
-  }
+    return out;
+  };
+  const groups = [
+    ...mergeSortedCandidates(candidates.filter((c) => c.isWritable), true),
+    ...mergeSortedCandidates(candidates.filter((c) => !c.isWritable), false),
+  ];
   for (let i = 0; i < groups.length; i += 1) {
     const g = groups[i];
-    g.backingIdent = g.members.length > 1 ? `__hex_unk_seg_${g.startVa.toString(16)}` : g.members[0].ident;
+    const pfx = g.isWritable ? '__hex_unk_seg_' : '__hex_unk_ro_';
+    g.backingIdent = g.members.length > 1 ? `${pfx}${g.startVa.toString(16)}` : g.members[0].ident;
     g.alive = true;
     g.relocPatches = [];
   }
 
-  // Only a proven single fixed scalar load can ignore unrelated relocations.
-  // Do not infer a limited range for pointer values, dynamic indexing, stores,
-  // calls, or addresses escaping the function.
   const directScalar = unkMap.size === 1
     ? text.match(/\{\s*return\s+\*\s*\(\s*(u?int(8|16|32)_t)\s*\*\s*\)\s*(unk_[0-9a-fA-F]+)\s*;\s*\}\s*$/)
     : null;
   const scalarAccess = directScalar && unkMap.has(directScalar[3])
     ? { start: unkMap.get(directScalar[3]), bytes: Number(directScalar[2]) / 8 }
     : null;
-  // #36: prefer original mapped backing storage; only use a literal with explicit string-section evidence.
-  // An unresolved relocation must not be certified as executable C.
+
   let unresolvedRelocations = false;
+  const dedupStrs = new Map();
   if (elfInfo && Array.isArray(elfInfo.relativeRelocs) && elfInfo.relativeRelocs.length > 0) {
     let changed = true;
     while (changed) {
@@ -4703,9 +4836,6 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
               if (strBytes !== null) {
                 const stringEnd = targetVa + BigInt(strBytes.length + 1);
                 if (stringEnd > targetGroup.endVa) {
-                  // Preserve pointer identity by extending the existing backing.
-                  // If this would overlap another backing or exceed our budget,
-                  // reject rather than emit a truncated object or a new literal.
                   if (stringEnd - targetGroup.startVa > 65536n ||
                       groups.some(other => other !== targetGroup && other.alive &&
                         other.startVa < stringEnd && other.endVa > targetGroup.startVa)) {
@@ -4725,7 +4855,18 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
               continue;
             }
             if (strBytes !== null) {
-              patches.push({ kind: 'str', off: Number(rel.offset - g.startVa), lit: escapeCStringLiteral(strBytes) });
+              const strKey = targetVa.toString(16);
+              if (!dedupStrs.has(strKey)) {
+                dedupStrs.set(strKey, {
+                  ident: `__hex_reloc_str_${strKey}`,
+                  lit: escapeCStringLiteral(strBytes),
+                });
+              }
+              patches.push({
+                kind: 'dedup_str',
+                off: Number(rel.offset - g.startVa),
+                strIdent: dedupStrs.get(strKey).ident,
+              });
               continue;
             }
             unpatchable = true;
@@ -4744,16 +4885,36 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
     }
   }
 
-  if (unresolvedRelocations) return { text, addedLines: 0, unresolvedRelocations: true };
+  if (unresolvedRelocations || unresolvedUnkCount > 0) {
+    return { text, addedLines: 0, unresolvedRelocations, unresolvedUnkCount };
+  }
 
   const declLines = [];
+  const usedStrIdents = new Set();
+  for (let gi = 0; gi < groups.length; gi += 1) {
+    const g = groups[gi];
+    if (!g.alive) continue;
+    for (let pi = 0; pi < g.relocPatches.length; pi += 1) {
+      if (g.relocPatches[pi].kind === 'dedup_str') {
+        usedStrIdents.add(g.relocPatches[pi].strIdent);
+      }
+    }
+  }
+  for (const entry of dedupStrs.values()) {
+    if (usedStrIdents.has(entry.ident)) {
+      declLines.push(`static const char ${entry.ident}[] = ${entry.lit};`);
+    }
+  }
+
   const ctorLines = [];
   for (let gi = 0; gi < groups.length; gi += 1) {
     const g = groups[gi];
     if (!g.alive) continue;
     const segLen = Number(g.endVa - g.startVa);
-    const { buf, anyMapped } = readRangeBytes(g.startVa, segLen);
-    if (!anyMapped) continue;
+    const { buf, anyMapped, hasUnmapped } = readRangeBytes(g.startVa, segLen);
+    if (!anyMapped || hasUnmapped) {
+      return { text, addedLines: 0, unresolvedRelocations: false, unresolvedUnkCount: unresolvedUnkCount + 1 };
+    }
 
     const isWritable = g.isWritable || g.relocPatches.length > 0;
     const qual = isWritable ? 'static uint8_t' : 'static const uint8_t';
@@ -4782,8 +4943,8 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
       ctorLines.push(`static __attribute__((constructor)) void __hex_reloc_${g.backingIdent}(void) {`);
       for (let i = 0; i < g.relocPatches.length; i += 1) {
         const rp = g.relocPatches[i];
-        if (rp.kind === 'str') {
-          ctorLines.push(`    const char *p${i} = ${rp.lit};`);
+        if (rp.kind === 'dedup_str') {
+          ctorLines.push(`    const char *p${i} = &${rp.strIdent}[0];`);
         } else {
           ctorLines.push(`    uintptr_t p${i} = (uintptr_t)(${rp.targetExpr} + ${rp.delta});`);
         }
@@ -4794,7 +4955,7 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
   }
 
   const allLines = [...declLines, ...ctorLines];
-  if (allLines.length === 0) return { text, addedLines: 0 };
+  if (allLines.length === 0) return { text, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
   const textLines = text.split('\n');
   let insertAt = 0;
   while (insertAt < textLines.length) {
@@ -4813,6 +4974,8 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
   return {
     text: outLines.join('\n'),
     addedLines: allLines.length,
+    unresolvedUnkCount: 0,
+    unresolvedRelocations: false,
   };
 }
 
@@ -7226,7 +7389,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind, emitterId: wasmEmitterId });
     if (post.bypassedForIrV2 && /\bunk_[0-9a-fA-F]+\b/.test(post.text)) {
       const mat = materializeIrV2UnkGlobals(post.text, { fileBytes, sections, readBytes });
-      if (mat.unresolvedRelocations) return noteFallback('decompile', 'ir_v2_unresolved_global_relocation');
+      if (mat.unresolvedRelocations || mat.unresolvedUnkCount > 0) return noteFallback('decompile', mat.unresolvedRelocations ? 'ir_v2_unresolved_global_relocation' : 'ir_v2_unresolved_unk_global');
       if (mat.addedLines > 0) {
         post.text = mat.text;
         post.lines = mat.text.split('\n');

@@ -102,7 +102,7 @@ CType ctype_from_ir_type(CAstBuilder& builder, const IrType& t) {
 
     case TypeKind::VEC:
       if (t.bit_width == 128u) {
-        out = CType::u(128u);
+        out = CType::custom(builder.clone_str(hex::StringView("hex_vec128_t", 12u)), 128u);
       } else if (t.bit_width == 64u) {
         out = CType::custom(builder.clone_str(hex::StringView("hex_vec64_t", 11u)), 64u);
       } else {

@@ -48,7 +48,8 @@ test('RELATIVE relocation to unbacked ordinary read-only data fails closed', () 
 test('RELATIVE relocation with explicit one-byte SHF_STRINGS evidence can use a literal', () => {
   const out = materializeIrV2UnkGlobals(pointerOnly, { fileBytes: makeElf(true) });
   assert.ok(out.addedLines > 0);
-  assert.match(out.text, /const char \*p0 = "AB"/);
+  assert.match(out.text, /static const char __hex_reloc_str_2000\[\] = "AB";/);
+  assert.match(out.text, /const char \*p0 = &__hex_reloc_str_2000\[0\];/);
 });
 
 test('RELATIVE relocation to a string crossing the backing end extends that same object', () => {

@@ -148,6 +148,10 @@ enum FrameStepKind : uint8_t {
 uint8_t instruction_dst_gpr_if_mod3_or_imm(const HexX86Decoded& d) {
   const uint8_t mod = static_cast<uint8_t>((d.modrm >> 6) & 3u);
   if (d.kind == HEX_X86_KIND_MOV) {
+    if (d.opcode >= 0xb0u && d.opcode <= 0xb7u) {
+      if (d.rex == 0u && d.rm >= 4u && d.rm <= 7u) return kRegNone;
+      return d.rm;
+    }
     if (d.opcode >= 0xb8u && d.opcode <= 0xbfu) return d.rm;
     if ((d.opcode == 0xc6u || d.opcode == 0xc7u) && mod == 3u) return d.rm;
     if ((d.opcode == 0x88u || d.opcode == 0x89u) && mod == 3u) return d.rm;

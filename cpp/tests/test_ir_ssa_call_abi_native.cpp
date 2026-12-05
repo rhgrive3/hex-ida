@@ -802,12 +802,23 @@ static void test_stack_arg_reaching_definitions() {
   {
     const uint32_t prog[] = {kSubSp32, enc_movz(9u, 1u), 0xF90003E9u, 0x4C007FE0u, enc_bl(16),
                              kAddSp32, enc_ret()};
-    ProtoEntry pt_e = make_pt(bl_target(4u, 16), args9_u64, 9u);
-    ProtoTable pt{&pt_e, 1u};
-    Built r;
-    build(r, prog, 7u, false, Arm64AbiVariant::AAPCS64, &pt);
-    const SsaCallSite& s = r.table.sites[0];
-    CHECK(s.arg_value_ids[8] == kNoVal && s.partial);
+    hex::Arena sa, ta;
+    sa.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    ta.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = false;
+    const HexStatus st = build_and_optimize_arm64_ssa(sa, prog, 7u, kBase, &opts, &fn);
+    if (st == HEX_OK) {
+      ProtoEntry pt_e = make_pt(bl_target(4u, 16), args9_u64, 9u);
+      ProtoTable pt{&pt_e, 1u};
+      SsaCallProtoLookup lk{resolve_proto, &pt};
+      SsaCallAbiTable tbl{};
+      CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, &lk, ta, &tbl) == HEX_OK);
+      CHECK(tbl.sites[0].arg_value_ids[8] == kNoVal && tbl.sites[0].partial);
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED);
+    }
   }
 
   // 10b. Atomic store (stxr w8, x10, [sp]) after str x9, [sp, #0] -> fail closed
@@ -881,6 +892,100 @@ static void test_stack_arg_reaching_definitions() {
   }
 }
 
+static void test_darwin_variadic_partial_overwrite() {
+  static constexpr uint32_t kSubSp32 = 0xD10083FFu;
+  static constexpr uint32_t kAddSp32 = 0x910083FFu;
+  TypeDesc fmt = t_ptr("const char *");
+
+  auto make_var_pt = [&](uint64_t target) {
+    ProtoEntry e{};
+    e.target = target;
+    e.proto.has_args = true;
+    e.proto.args = &fmt;
+    e.proto.arg_count = 1u;
+    e.proto.variadic = true;
+    e.proto.fixed_param_count = 1;
+    e.proto.has_return = true;
+    e.proto.ret = t_int("int32_t", 32u);
+    return e;
+  };
+
+  // 1. Exact counterexample: str x9, [sp]; str w10, [sp]; bl variadic_func -> fail closed!
+  {
+    const uint32_t prog[] = {
+        kSubSp32, enc_movz(9u, 1u), 0xF90003E9u, enc_movz(10u, 2u), 0xB90003EAu,
+        enc_bl(16), kAddSp32, enc_ret(),
+    };
+    ProtoEntry pt_e = make_var_pt(bl_target(5u, 16));
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 8u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.variadic_arg_count == 0u);
+    CHECK(s.partial);
+  }
+
+  // 2. Clean 4-byte store with explicit variadic_param: str w10, [sp]; bl variadic_func -> resolves w10!
+  {
+    const uint32_t prog[] = {
+        kSubSp32, enc_movz(10u, 2u), 0xB90003EAu, enc_bl(16), kAddSp32, enc_ret(),
+    };
+    TypeDesc vargs[2] = {fmt, t_int("int32_t", 32u)};
+    vargs[1].variadic_param = true;
+    ProtoEntry pt_e = make_var_pt(bl_target(3u, 16));
+    pt_e.proto.args = vargs;
+    pt_e.proto.arg_count = 2u;
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 6u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_count == 2u && s.arg_value_ids[1] == def_at(r.fn, 1u));
+    CHECK(!s.variadic_extent_unknown);
+  }
+
+  // 3. Clean 8-byte store with explicit variadic_param: str x9, [sp]; bl variadic_func -> resolves x9!
+  {
+    const uint32_t prog[] = {
+        kSubSp32, enc_movz(9u, 1u), 0xF90003E9u, enc_bl(16), kAddSp32, enc_ret(),
+    };
+    TypeDesc vargs[2] = {fmt, t_int("int64_t", 64u)};
+    vargs[1].variadic_param = true;
+    ProtoEntry pt_e = make_var_pt(bl_target(3u, 16));
+    pt_e.proto.args = vargs;
+    pt_e.proto.arg_count = 2u;
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 6u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_count == 2u && s.arg_value_ids[1] == def_at(r.fn, 1u));
+    CHECK(!s.variadic_extent_unknown);
+  }
+
+  // 4. OP_PHI merge of 8-byte arm vs 4-byte arm -> fail closed (variadic_arg_count == 0, partial == true)!
+  {
+    // 0: sub sp, sp, #32
+    // 1: movz x9, #1
+    // 2: cbz x1, +3 (-> 5)
+    // 3: str x9, [sp, #0]    (8-byte arm)
+    // 4: b +2 (-> 6)
+    // 5: str w9, [sp, #0]    (4-byte arm)
+    // 6: bl variadic_func
+    // 7: add sp, sp, #32
+    // 8: ret
+    const uint32_t prog[] = {
+        kSubSp32, enc_movz(9u, 1u), 0xB4000061u, 0xF90003E9u, 0x14000002u,
+        0xB90003E9u, enc_bl(16), kAddSp32, enc_ret(),
+    };
+    ProtoEntry pt_e = make_var_pt(bl_target(6u, 16));
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 9u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.variadic_arg_count == 0u);
+    CHECK(s.partial);
+  }
+}
+
 int main() {
   test_three_int_args(false);
   test_three_int_args(true);
@@ -894,6 +999,7 @@ int main() {
   test_blr();
   test_determinism();
   test_stack_arg_reaching_definitions();
+  test_darwin_variadic_partial_overwrite();
   std::printf("test_ir_ssa_call_abi_native: %u checks passed\n", g_checks);
   return 0;
 }

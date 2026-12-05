@@ -73,7 +73,32 @@ function createScratchAllocator(ex) {
   };
 }
 
-let lastLoadedWasmExports = null;
+// Default JS SimHash version matches the currently bundled WASM binary (0 = legacy FNV-1a;
+// 1 = SplitMix64-mixed, corresponding to C++ hex_fingerprint_simhash_version() >= 2).
+// Never depends on prior WASM loads in the process.
+export const DEFAULT_JS_SIMHASH_VERSION = 0;
+
+function getWasmSimhashVersion(ex) {
+  if (ex && typeof ex.hex_fingerprint_simhash_version === 'function') {
+    return (ex.hex_fingerprint_simhash_version() >>> 0) >= 2 ? 1 : 0;
+  }
+  return 0;
+}
+
+function normalizeSimhashVersion(v) {
+  if (v === 0 || v === 1) return v;
+  throw new RangeError(`Unsupported simhashVersion: ${v} (expected 0 or 1)`);
+}
+
+function resolveJsSimhashVersion(opts = {}) {
+  if (opts?.simhashVersion != null) {
+    return normalizeSimhashVersion(opts.simhashVersion);
+  }
+  if (opts?.wasmExports && typeof opts.wasmExports.hex_fingerprint_arm64_func === 'function') {
+    return getWasmSimhashVersion(opts.wasmExports);
+  }
+  return DEFAULT_JS_SIMHASH_VERSION;
+}
 
 function getWasmExports(opts, requiredFn, needScratch = true) {
   if (resolveEngineMode(opts) === 'js') {
@@ -82,7 +107,6 @@ function getWasmExports(opts, requiredFn, needScratch = true) {
   }
   if (opts?.wasmExports) {
     const ex = opts.wasmExports;
-    lastLoadedWasmExports = ex;
     if (typeof ex[requiredFn] !== 'function') {
       recordFallback('func_fingerprint:exports_missing');
       return null;
@@ -103,7 +127,6 @@ function getWasmExports(opts, requiredFn, needScratch = true) {
   }
   try {
     const ex = getHexEngineExports(opts);
-    if (ex) lastLoadedWasmExports = ex;
     if (!ex || typeof ex[requiredFn] !== 'function') {
       recordFallback('func_fingerprint:exports_missing');
       return null;
@@ -137,12 +160,7 @@ function fnv1aU16LE(f, useSplitMix = true) {
   return useSplitMix ? splitmix64(h) : h;
 }
 
-function shouldUseSplitMixSimhash(wasmExports, opts = {}) {
-  const ex = wasmExports || opts?.wasmExports || (resolveEngineMode(opts) === 'js' ? lastLoadedWasmExports : (lastLoadedWasmExports || getHexEngineExports()));
-  if (!ex || typeof ex.hex_fingerprint_arm64_func !== 'function') return true;
-  return typeof ex.hex_fingerprint_simhash_version === 'function'
-    && (ex.hex_fingerprint_simhash_version() >>> 0) >= 2;
-}
+
 
 function popcount32(x) {
   x = x >>> 0;
@@ -186,7 +204,9 @@ function splitSimhash64(val) {
   };
 }
 
-function fingerprintArm64FuncJs(u8, truncated, useSplitMix = true) {
+function fingerprintArm64FuncJs(u8, truncated, simhashVersion = DEFAULT_JS_SIMHASH_VERSION) {
+  const ver = normalizeSimhashVersion(simhashVersion);
+  const useSplitMix = ver === 1;
   const insnCount = u8.length >>> 2;
   const classCounts = new Uint32Array(12);
   const bigramBits = new Uint32Array(5);
@@ -241,6 +261,7 @@ function fingerprintArm64FuncJs(u8, truncated, useSplitMix = true) {
     simhash,
     simhashLo,
     simhashHi,
+    simhashVersion: ver,
     insnCount,
     uniqueBigrams,
     classCounts,
@@ -260,6 +281,7 @@ export function fingerprintArm64Func(bytes, opts = {}) {
       insnCount: 0,
       uniqueBigrams: 0,
       classCounts: new Uint32Array(12),
+      simhashVersion: resolveJsSimhashVersion(opts),
       valid: false,
       engine: 'js',
       truncated: false,
@@ -276,6 +298,7 @@ export function fingerprintArm64Func(bytes, opts = {}) {
       insnCount: 0,
       uniqueBigrams: 0,
       classCounts: new Uint32Array(12),
+      simhashVersion: resolveJsSimhashVersion(opts),
       valid: false,
       engine: 'js',
       truncated: false,
@@ -286,8 +309,9 @@ export function fingerprintArm64Func(bytes, opts = {}) {
   const truncated = u8.length > SCRATCH_CHUNK_MAX;
   const slice = truncated ? u8.subarray(0, SCRATCH_CHUNK_MAX) : u8;
 
+  const explicitVer = opts?.simhashVersion != null ? normalizeSimhashVersion(opts.simhashVersion) : null;
   const wasm = getWasmExports(opts, 'hex_fingerprint_arm64_func', true);
-  if (wasm) {
+  if (wasm && (explicitVer === null || getWasmSimhashVersion(wasm.ex) === explicitVer)) {
     try {
       const { ex, scratch } = wasm;
       scratch.reset();
@@ -312,6 +336,7 @@ export function fingerprintArm64Func(bytes, opts = {}) {
             simhash,
             simhashLo,
             simhashHi,
+            simhashVersion: getWasmSimhashVersion(ex),
             insnCount,
             uniqueBigrams,
             classCounts,
@@ -330,10 +355,28 @@ export function fingerprintArm64Func(bytes, opts = {}) {
     }
   }
 
-  return fingerprintArm64FuncJs(slice, truncated, shouldUseSplitMixSimhash(opts?.wasmExports, opts));
+  return fingerprintArm64FuncJs(slice, truncated, resolveJsSimhashVersion(opts));
+}
+
+function assertSimhashVersionsMatch(verA, verB, optVer) {
+  if (verA != null && verB != null && verA !== verB) {
+    throw new Error(`SimHash version mismatch: ${verA} vs ${verB}`);
+  }
+  if (optVer != null) {
+    const expected = normalizeSimhashVersion(optVer);
+    if (verA != null && verA !== expected) {
+      throw new Error(`SimHash version mismatch: expected ${expected}, got ${verA}`);
+    }
+    if (verB != null && verB !== expected) {
+      throw new Error(`SimHash version mismatch: expected ${expected}, got ${verB}`);
+    }
+  }
 }
 
 export function simhashHamming64(a, b, opts = {}) {
+  const verA = (a && typeof a === 'object' && a.simhashVersion != null) ? normalizeSimhashVersion(a.simhashVersion) : null;
+  const verB = (b && typeof b === 'object' && b.simhashVersion != null) ? normalizeSimhashVersion(b.simhashVersion) : null;
+  assertSimhashVersionsMatch(verA, verB, opts?.simhashVersion ?? null);
   const pa = splitSimhash64(a);
   const pb = splitSimhash64(b);
   const wasm = getWasmExports(opts, 'hex_simhash_hamming64', false);
@@ -364,11 +407,34 @@ export function matchFingerprints(querySimhash, dbSimhashes, opts = {}) {
     ? dbSimhashes.length
     : (Array.isArray(dbSimhashes) ? dbSimhashes.length : 0);
 
+  let expectedVersion = opts?.simhashVersion != null ? normalizeSimhashVersion(opts.simhashVersion) : null;
+  const qVer = (querySimhash && typeof querySimhash === 'object' && querySimhash.simhashVersion != null)
+    ? normalizeSimhashVersion(querySimhash.simhashVersion)
+    : null;
+  if (qVer !== null) {
+    assertSimhashVersionsMatch(qVer, null, expectedVersion);
+    expectedVersion = qVer;
+  }
+  if (!isBigUint && Array.isArray(dbSimhashes)) {
+    for (let i = 0; i < dbCount; i++) {
+      const entry = dbSimhashes[i];
+      if (entry && typeof entry === 'object' && entry.simhashVersion != null) {
+        const eVer = normalizeSimhashVersion(entry.simhashVersion);
+        if (expectedVersion !== null && eVer !== expectedVersion) {
+          throw new Error(`SimHash version mismatch at dbSimhashes[${i}]: expected ${expectedVersion}, got ${eVer}`);
+        }
+        expectedVersion = eVer;
+      }
+    }
+  }
+  const simhashVersion = expectedVersion ?? DEFAULT_JS_SIMHASH_VERSION;
+
   const wasm = getWasmExports(opts, 'hex_match_fingerprints', true);
 
   if (dbCount === 0 || limit === 0) {
     return {
       matches: [],
+      simhashVersion,
       engine: wasm ? 'wasm' : 'js',
       truncated: false,
     };
@@ -441,7 +507,7 @@ export function matchFingerprints(querySimhash, dbSimhashes, opts = {}) {
       allMatches.sort((a, b) => (a.hamming - b.hamming) || (a.idx - b.idx));
       const matches = allMatches.length > limit ? allMatches.slice(0, limit) : allMatches;
       recordWasmCall('func_fingerprint');
-      return { matches, engine: 'wasm', truncated };
+      return { matches, simhashVersion, engine: 'wasm', truncated };
     } catch {
       recordFallback('func_fingerprint:wasm_exception');
     } finally {
@@ -460,5 +526,5 @@ export function matchFingerprints(querySimhash, dbSimhashes, opts = {}) {
   const truncated = allMatches.length > limit;
   allMatches.sort((a, b) => (a.hamming - b.hamming) || (a.idx - b.idx));
   const matches = truncated ? allMatches.slice(0, limit) : allMatches;
-  return { matches, engine: 'js', truncated };
+  return { matches, simhashVersion, engine: 'js', truncated };
 }

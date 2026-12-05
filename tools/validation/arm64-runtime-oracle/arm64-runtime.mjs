@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -289,7 +290,10 @@ const compileWasmEntry = (engine, words, name) => {
   const code = status===0 && ptr && len ? new TextDecoder().decode(new Uint8Array(engine.memory.buffer, ptr, len)):'';
   return { status, tier, emitter, loss, code };
 };
-const engine = (await WebAssembly.instantiate(fs.readFileSync(join(root, 'wasm/hex_engine.wasm')))).instance.exports;
+const wasmPath = join(root, 'wasm/hex_engine.wasm');
+const wasmBytes = fs.readFileSync(wasmPath);
+const wasmSha256 = createHash('sha256').update(wasmBytes).digest('hex');
+const engine = (await WebAssembly.instantiate(wasmBytes)).instance.exports;
 const rows=[];
 for (const {id, instructions, nativeProto, exprs, exclusive, expectVoid, requireNonComplete} of cases.filter(c=>casePattern.test(c.id))) {
   const tag = 'dut_' + id;
@@ -363,15 +367,53 @@ const explicitLoss = rows.filter(r => r.result === 'explicit-loss').length;
 const unverifiable = rows.filter(r => r.result === 'unverifiable').length;
 const nonExecutable = new Set(['fail-closed', 'explicit-loss', 'unexpected-failure', 'unqualified-exclusive', 'unqualified-architectural-state', 'unverifiable']);
 const executableTotal = rows.filter(r => !nonExecutable.has(r.result)).length;
+const executionMatchRate = executableTotal > 0 ? executedMatch / executableTotal : 0;
+const policyNonCompleteSet = new Set(['fail-closed', 'explicit-loss', 'unexpected-failure', 'unqualified-exclusive', 'unqualified-architectural-state']);
+const policyNonCompleteTotal = rows.filter(r => policyNonCompleteSet.has(r.result)).length;
+const safeRefusalRate = policyNonCompleteTotal > 0 ? (failClosed + explicitLoss) / policyNonCompleteTotal : 1;
 const failureResults = new Set(['mismatch', 'compile-or-execute-failed', 'not-emitted', 'inferred-spurious-return', 'unexpected-failure', 'unqualified-exclusive', 'unqualified-architectural-state']);
 const failures = rows.filter(r => failureResults.has(r.result)).length;
-const filterMeta = { filtered: Boolean(filterPattern), filterPattern: filterPattern || null, totalSuiteCases: cases.length };
-const strictBreakdown = { executedMatch, executableTotal, failClosed, explicitLoss, failures, unverifiable, ...filterMeta };
+const filtered = Boolean(filterPattern);
+const totalSuiteCases = cases.length;
+const unexecutedCount = totalSuiteCases - rows.length;
+const fullSuitePass = Boolean(
+  !filtered &&
+  failures === 0 &&
+  unverifiable === 0 &&
+  executedMatch === executableTotal &&
+  (executedMatch + failClosed + explicitLoss) === totalSuiteCases
+);
+const strictBreakdown = {
+  executedMatch,
+  executableTotal,
+  executionMatchRate,
+  failClosed,
+  explicitLoss,
+  policyNonCompleteTotal,
+  safeRefusalRate,
+  failures,
+  unverifiable,
+  unexecutedCount,
+  filtered,
+  filterPattern: filterPattern || null,
+  totalSuiteCases,
+  wasmPath,
+  wasmSha256,
+  fullSuitePass,
+};
+if (filtered) {
+  console.error(`[FILTERED_RUN] WARNING: filtered by HEX_ORACLE_PATTERN=${JSON.stringify(filterPattern)} (${rows.length}/${totalSuiteCases} cases) — fullSuitePass=false`);
+}
 const output = {root,work,summary:{...summary,...strictBreakdown},...strictBreakdown,rows};
 fs.writeFileSync(join(result,'report.json'), JSON.stringify(output,null,2)+'\n');
 console.log(JSON.stringify({root,work,summary:{...summary,...strictBreakdown},...strictBreakdown}));
 
 if (process.env.HEX_ORACLE_REQUIRE_PASS === '1') {
   const accepted = new Set(['match','fail-closed','explicit-loss']);
-  if (!rows.length || rows.some(row => !accepted.has(row.result))) process.exitCode=1;
+  if (!rows.length || failures > 0 || unverifiable > 0 || rows.some(row => !accepted.has(row.result))) {
+    process.exitCode = 1;
+  }
+  if (filtered && process.env.HEX_ORACLE_ALLOW_FILTERED !== '1' && process.env.HEX_ORACLE_REQUIRE_FULL_SUITE === '1') {
+    process.exitCode = 1;
+  }
 }

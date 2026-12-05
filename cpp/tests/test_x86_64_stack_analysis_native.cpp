@@ -209,7 +209,26 @@ static void test_leave_and_dynamic_rsp_and_cfg_join() {
   });
   assert(is_general_fallback(out_shr_rsp));
 
-  std::printf("  [PASS] leave, multiblock leave, inc/shr rsp, dynamic rsp, and CFG join mismatch\n");
+  // 8-bit REX MOV r8, imm8 targeting spl (40 b4 01) or bpl (40 b5 01) must bail cleanly:
+  const std::string out_mov_spl = decompile_case("fn_mov_spl", {
+      0x40, 0xb4, 0x01,  // mov spl, 1
+      0x89, 0x3c, 0x24,  // mov [rsp], edi
+      0x8b, 0x04, 0x24,  // mov eax, [rsp]
+      0xc3,
+  });
+  assert(is_general_fallback(out_mov_spl));
+
+  const std::string out_mov_bpl = decompile_case("fn_mov_bpl", {
+      0x55,              // push rbp
+      0x48, 0x89, 0xe5,  // mov rbp, rsp
+      0x40, 0xb5, 0x01,  // mov bpl, 1
+      0x89, 0x7d, 0xf8,  // mov [rbp-8], edi
+      0xc9,              // leave
+      0xc3,
+  });
+  assert(is_general_fallback(out_mov_bpl));
+
+  std::printf("  [PASS] leave, multiblock leave, inc/shr rsp, mov spl/bpl, dynamic rsp, and CFG join mismatch\n");
 }
 
 }  // namespace

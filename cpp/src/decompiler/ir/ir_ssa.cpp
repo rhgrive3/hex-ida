@@ -2941,6 +2941,49 @@ HexStatus build_arm64_ssa(
       }
     }
 
+    // Project IR_NEON_MOVI(0) incoming arms of scalar FP OP_PHI nodes to scalar FP zero
+    // without shrinking the original MOVI definition (preserving 128-bit ARR_2D uses).
+    for (uint32_t pid = 0u; pid < out->num_insts; ++pid) {
+      IrInst& phi = out->insts[pid];
+      if (phi.op != OP_PHI || phi.reg_class != REG_CLASS_VEC || phi.phi_cnt == 0u) continue;
+      bool has_movi_zero = false;
+      uint8_t scalar_bits = 0u;
+      bool all_compat = true;
+      for (uint32_t a = 0u; a < phi.phi_cnt; ++a) {
+        const uint32_t aval = out->phi_args[phi.phi_off + a].val;
+        if (aval == pid) continue;
+        if (aval == kNoVal || aval >= out->num_insts) { all_compat = false; break; }
+        const IrInst& src = out->insts[aval];
+        if (src.op == OP_NEON_INTRINSIC && src.subop == IR_NEON_MOVI && src.imm == 0ULL) {
+          has_movi_zero = true;
+          continue;
+        }
+        const uint8_t sbits = (src.vec_subview == VEC_SUB_S) ? 32u
+                            : (src.vec_subview == VEC_SUB_D) ? 64u
+                            : 0u;
+        if (sbits == 0u) { all_compat = false; break; }
+        if (scalar_bits == 0u) scalar_bits = sbits;
+        else if (scalar_bits != sbits) { all_compat = false; break; }
+      }
+      if (!has_movi_zero || !all_compat || scalar_bits == 0u) continue;
+      for (uint32_t a = 0u; a < phi.phi_cnt; ++a) {
+        PhiArg& pa = out->phi_args[phi.phi_off + a];
+        if (pa.val == kNoVal || pa.val >= out->num_insts) continue;
+        const IrInst& src = out->insts[pa.val];
+        if (src.op == OP_NEON_INTRINSIC && src.subop == IR_NEON_MOVI && src.imm == 0ULL) {
+          IrInst zero = make_base_inst(OP_FP_MOV, scalar_bits, src.block, src.pc);
+          zero.reg_class = REG_CLASS_VEC;
+          zero.vec_subview = (scalar_bits == 32u) ? VEC_SUB_S : VEC_SUB_D;
+          zero.subop = FP_MOV_IMM;
+          const uint32_t zid = add_inst(*out, zero);
+          if (zid == kNoVal) return HEX_ERR_OOM;
+          pa.val = zid;
+        }
+      }
+      out->insts[pid].width = scalar_bits;
+      out->insts[pid].vec_subview = (scalar_bits == 32u) ? VEC_SUB_S : VEC_SUB_D;
+    }
+
     out->has_ret_val = any_x0_written;
     // Without signature metadata, recover a scalar FP return only when
     // there is no competing x0 result and every return reaches a consistent
@@ -2995,10 +3038,31 @@ HexStatus build_arm64_ssa(
         if (!out->cfg.reachable_mask[b]) continue;
         if ((out->terms[b].op == TERM_COND_ZERO || out->terms[b].op == TERM_COND_BIT) &&
             out->terms[b].val != kNoVal) {
+          // Branch-on-zero/bit-test consumes x0 as a real tested value, never as a flag-only compare.
           mark_bitset(non_ret_used, out->terms[b].val);
-          mark_bitset(flag_used, out->terms[b].val);
+          mark_bitset(non_flag_used, out->terms[b].val);
         }
       }
+      auto is_scalar_fp_compute = [](IrOp op) -> bool {
+        switch (op) {
+          case OP_FP_ADD:
+          case OP_FP_SUB:
+          case OP_FP_MUL:
+          case OP_FP_DIV:
+          case OP_FP_MADD:
+          case OP_FP_MSUB:
+          case OP_FP_NEG:
+          case OP_FP_ABS:
+          case OP_FP_SQRT:
+          case OP_FP_CVT:
+          case OP_FP_SCVTF:
+          case OP_FP_UCVTF:
+          case OP_FP_SELECT:
+            return true;
+          default:
+            return false;
+        }
+      };
       bool all_x0_scratch = true;
       bool has_ret = false;
       for (uint32_t b = 0u; b < nb && all_x0_scratch; ++b) {
@@ -3009,17 +3073,23 @@ HexStatus build_arm64_ssa(
           if (out->insts[x0_id].op != OP_COPY) break;
           x0_id = out->insts[x0_id].src0;
         }
-        const bool x0_flag_only =
-            (x0_id < out->num_insts) &&
-            (((flag_used[x0_id >> 5u] >> (x0_id & 31u)) & 1u) != 0u) &&
-            (((non_flag_used[x0_id >> 5u] >> (x0_id & 31u)) & 1u) == 0u);
-        const bool v0_after_x0 =
-            (x0_id < out->num_insts) && (ret_vec[b] < out->num_insts) &&
-            (out->insts[x0_id].block != b || ret_vec[b] > x0_id);
-        const bool is_scratch = (x0_id >= out->num_insts) ||
+        const bool is_unwritten = (x0_id >= out->num_insts) ||
             (out->insts[x0_id].op == OP_PARAM) ||
-            (out->insts[x0_id].op == OP_CALL_CLOBBER) ||
-            (x0_flag_only && v0_after_x0);
+            (out->insts[x0_id].op == OP_CALL_CLOBBER);
+        bool is_scratch = is_unwritten;
+        if (!is_scratch) {
+          const IrInst& x0_ins = out->insts[x0_id];
+          const bool is_reload_or_const = (x0_ins.op == OP_MEM_LOAD || x0_ins.op == OP_CONST);
+          const bool x0_flag_only =
+              (((flag_used[x0_id >> 5u] >> (x0_id & 31u)) & 1u) != 0u) &&
+              (((non_flag_used[x0_id >> 5u] >> (x0_id & 31u)) & 1u) == 0u);
+          const bool v0_after_x0 = (x0_ins.block != b) || (ret_vec[b] > x0_id);
+          const bool rv_ok = (ret_vec[b] < out->num_insts) &&
+              (out->insts[ret_vec[b]].block == b) &&
+              is_scalar_fp_compute(out->insts[ret_vec[b]].op) &&
+              (((non_ret_used[ret_vec[b] >> 5u] >> (ret_vec[b] & 31u)) & 1u) == 0u);
+          is_scratch = is_reload_or_const && x0_flag_only && v0_after_x0 && rv_ok;
+        }
         if (!is_scratch) all_x0_scratch = false;
       }
       try_fp_ret = has_ret && all_x0_scratch;

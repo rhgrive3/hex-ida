@@ -3059,6 +3059,16 @@ function structureGuardedCountdownLoops(out) {
     if (m2) return Number(m2[1]);
     return null;
   };
+  const parseTy = (t) => (!t || /\bvolatile\b/.test(t)) ? null : { signed: !/\b(?:unsigned|uint\d+_t|uint64|size_t|uintptr_t)\b/.test(t), bits: /\b(?:int64_t|uint64_t|uint64|int64|size_t|ssize_t|uintptr_t|intptr_t|long)\b/.test(t) ? 64 : /\b(?:int16_t|uint16_t|short)\b/.test(t) ? 16 : /\b(?:int8_t|uint8_t|char)\b/.test(t) ? 8 : 32 };
+  const fnTypesAt = (idx) => {
+    const map = new Map();
+    let sIdx = idx, eIdx = out.length;
+    while (sIdx > 0 && !(out[sIdx].indent === 0 && out[sIdx].code === '{')) sIdx--;
+    for (let k = idx + 1; k < out.length; k++) if (out[k].indent === 0 && out[k].code === '}') { eIdx = k; break; }
+    for (let k = Math.max(0, sIdx - 3); k < sIdx; k++) { const pm = /\(([^)]*)\)/.exec(out[k].code); if (pm) for (const a of pm[1].split(',')) { const am = /^\s*(.+?)\b([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(a.trim()); const ti = am && !am[1].includes('*') ? parseTy(am[1]) : null; if (ti) map.set(am[2], ti); } }
+    for (let k = sIdx + 1; k < idx; k++) { const dm = out[k].indent === 1 && !out[k].blank && !out[k].removed ? /^([A-Za-z_][A-Za-z0-9_\s]+?)\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*=\s*[^,;]+)?(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*(?:\s*=\s*[^,;]+)?)*)\s*;/.exec(out[k].code) : null; const ti = dm && !dm[1].includes('*') ? parseTy(dm[1]) : null; if (ti) for (const part of dm[2].split(',')) { const nm = /^\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(part); if (nm) map.set(nm[1], ti); } }
+    return { map, sIdx, eIdx };
+  };
 
   for (let w = 3; w < out.length; w++) {
     const head = out[w];
@@ -3085,9 +3095,9 @@ function structureGuardedCountdownLoops(out) {
     if (!initM) continue;
     const V = initM[1], initRaw = initM[2].trim();
     let initClean = initRaw; while (initClean.startsWith('(') && initClean.endsWith(')') && matchParen(initClean, 0) === initClean.length - 1) initClean = initClean.slice(1, -1).trim();
-    const addM = /^([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(\d+)$/.exec(initClean);
-    if (!addM || !(Number(addM[2]) > 0)) continue;
-    const X = addM[1], C = Number(addM[2]), guardRet = out[w - 2], guardIf = out[w - 3];
+    const addM = /^([A-Za-z_][A-Za-z0-9_]*)(?:\s*\+\s*(\d+))?$/.exec(initClean);
+    if (!addM || (addM[2] !== undefined && !(Number(addM[2]) > 0))) continue;
+    const X = addM[1], C = addM[2] ? Number(addM[2]) : 0, guardRet = out[w - 2], guardIf = out[w - 3];
     if (!guardIf || !guardRet || guardIf.blank || guardRet.blank || guardIf.indent !== ind || guardRet.indent !== ind + 1 || !/^return\b/.test(guardRet.code)) continue;
     const guardM = /^if\s*\(\s*(?:\(\s*(?:int32_t|int)\s*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(<|<=)\s*(-?\d+)\s*\)$/.exec(guardIf.code);
     if (!guardM || guardM[1] !== X) continue;
@@ -3121,17 +3131,12 @@ function structureGuardedCountdownLoops(out) {
     }
 
     if (B == null || B > G + C) continue;
-
-    // Ensure inner body has no continue/break/goto and never writes V
+    const { map: tyMap, sIdx, eIdx } = fnTypesAt(w), tx = tyMap.get(X), tv = tyMap.get(V), gCast = /\(\s*(?:int32_t|int)\s*\)/.test(guardIf.code);
+    if (!tx || !tv || tx.signed !== tv.signed || tx.bits !== tv.bits || (C > 0 && !tx.signed) || (gCast || tx.signed) !== (Boolean(castPrefix) || tv.signed) || (gCast ? 32 : tx.bits) !== (castPrefix ? 32 : tv.bits)) continue;
+    const addrRe = new RegExp(`&\\s*${V}\\b`);
     let safe = true;
-    for (let k = loopBodyStart; k < innerEnd; k++) {
-      const r = out[k];
-      if (r.blank || r.removed) continue;
-      if (/\b(?:continue|break|goto)\b/.test(r.code) || writesAnywhere(r.code, V)) {
-        safe = false;
-        break;
-      }
-    }
+    for (let k = sIdx; k < eIdx && safe; k++) if (!out[k].removed && addrRe.test(out[k].code)) safe = false;
+    for (let k = loopBodyStart; k < innerEnd && safe; k++) { const r = out[k]; if (!r.blank && !r.removed && (/\b(?:continue|break|goto)\b/.test(r.code) || writesAnywhere(r.code, V))) safe = false; }
     if (!safe) continue;
 
     initRec.removed = true;

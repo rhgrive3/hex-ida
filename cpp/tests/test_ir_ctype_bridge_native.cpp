@@ -63,7 +63,8 @@ static void test_unknown_and_unsupported_widths() {
 
   // VEC 128/64 -> u(128)/custom("hex_vec64_t", 64), unsupported width -> unknown
   const CType v128 = ctype_from_ir_type(builder, IrType::vec(128u));
-  CHECK(v128.is_known() && v128.kind == CTYPE_UINT && v128.width_bits == 128u);
+  CHECK(v128.is_known() && v128.kind == CTYPE_CUSTOM && v128.width_bits == 128u);
+  CHECK(v128.custom_name == hex::StringView("hex_vec128_t", 12u));
   const CType v64 = ctype_from_ir_type(builder, IrType::vec(64u));
   CHECK(v64.is_known() && v64.kind == CTYPE_CUSTOM && v64.width_bits == 64u);
   CHECK(v64.custom_name == hex::StringView("hex_vec64_t", 11u));

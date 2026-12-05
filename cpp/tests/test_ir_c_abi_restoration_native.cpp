@@ -429,6 +429,252 @@ static void test_128bit_q_reg_ldp_stp_ldr_str_no_double_truncation() {
   CHECK(count_substr(c, "unsigned __int128") >= 6u);
 }
 
+
+static void test_fp_long_double_fp16_hva_and_single_vec64_returns() {
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  IrInst insts[8]{};
+  insts[0] = make_inst(OP_CALL, 0u, 0x1000ULL, REG_CLASS_VEC, kSlotV0, 128u);  // Linux 128-bit long double
+  insts[0].imm = 0x5000ULL;
+  insts[1] = make_inst(OP_CALL, 0u, 0x1004ULL, REG_CLASS_VEC, kSlotV0, 64u);   // Darwin 64-bit long double
+  insts[1].imm = 0x5010ULL;
+  insts[2] = make_inst(OP_CALL, 0u, 0x1008ULL, REG_CLASS_VEC, kSlotV0, 16u);   // __fp16
+  insts[2].imm = 0x5020ULL;
+  insts[3] = make_inst(OP_CALL, 0u, 0x100CULL, REG_CLASS_VEC, kSlotV0, 128u);  // Multi-elem HVA
+  insts[3].imm = 0x5030ULL;
+  insts[4] = make_inst(OP_CALL, 0u, 0x1010ULL, REG_CLASS_VEC, kSlotV0, 64u);   // Single-elem 64-bit HVA
+  insts[4].imm = 0x5040ULL;
+  uint32_t inst_count = 5u;
+
+  uint64_t block_addrs[1] = {0x1000ULL};
+  BlockTerm terms[1] = {{TERM_RET, 64u, 0u, 0u, 4u, -1, -1, 0x1014ULL}};
+
+  SsaCallSite sites[5]{};
+  sites[0].call_inst_id = 0u;
+  sites[0].target = 0x5000ULL;
+  sites[0].has_proto = true;
+  sites[0].abi.ret.kind = hex::decomp::ir::CallReturnKind::FP_SCALAR;
+  sites[0].abi.ret.bits = 128u;
+  sites[0].abi.ret.is_fp = true;
+
+  sites[1].call_inst_id = 1u;
+  sites[1].target = 0x5010ULL;
+  sites[1].has_proto = true;
+  sites[1].abi.ret.kind = hex::decomp::ir::CallReturnKind::FP_SCALAR;
+  sites[1].abi.ret.bits = 64u;
+  sites[1].abi.ret.is_fp = true;
+
+  sites[2].call_inst_id = 2u;
+  sites[2].target = 0x5020ULL;
+  sites[2].has_proto = true;
+  sites[2].abi.ret.kind = hex::decomp::ir::CallReturnKind::FP_SCALAR;
+  sites[2].abi.ret.bits = 16u;
+  sites[2].abi.ret.is_fp = true;
+
+  sites[3].call_inst_id = 3u;
+  sites[3].target = 0x5030ULL;
+  sites[3].has_proto = true;
+  sites[3].abi.ret.kind = hex::decomp::ir::CallReturnKind::HFA_HVA;
+  sites[3].abi.ret.bits = 384u;
+  sites[3].abi.ret.is_hva = true;
+  sites[3].abi.ret.is_aggregate = true;
+  sites[3].abi.ret.elem_count = 3u;
+  sites[3].abi.ret.elem_bits = 128u;
+
+  sites[4].call_inst_id = 4u;
+  sites[4].target = 0x5040ULL;
+  sites[4].has_proto = true;
+  sites[4].abi.ret.kind = hex::decomp::ir::CallReturnKind::HFA_HVA;
+  sites[4].abi.ret.bits = 64u;
+  sites[4].abi.ret.is_hva = true;
+  sites[4].abi.ret.is_aggregate = true;
+  sites[4].abi.ret.elem_count = 1u;
+  sites[4].abi.ret.elem_bits = 64u;
+
+  SsaCallAbiTable abi_table{};
+  abi_table.sites = sites;
+  abi_table.count = 5u;
+
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &inst_count;
+  in.inst_cap = 8u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+  in.block_addrs = block_addrs;
+  in.call_abi = &abi_table;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.func_addr = 0x1000ULL;
+  cfg.ret_type = CType::custom(hex::StringView("hex_vec64_t", 11u), 64u);
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok);
+  const char* c = res.printed.text;
+  CHECK(c != nullptr && res.printed.text_len > 0u);
+  CHECK(contains_str(c, "typedef unsigned char hex_vec64_t __attribute__((vector_size(8)));"));
+  CHECK(contains_str(c, "long double"));
+  CHECK(contains_str(c, "double "));
+  CHECK(contains_str(c, "__fp16"));
+  CHECK(contains_str(c, "hex_hva_t"));
+  CHECK(contains_str(c, "hex_vec64_t"));
+}
+
+static void test_hex_vec64_typedef_and_aarch64_recompile() {
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  IrInst insts[4]{};
+  insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_VEC, kSlotV0, 64u);
+  insts[1] = make_inst(OP_COPY, 0u, 0x1004ULL, REG_CLASS_VEC, kSlotV0, 64u);
+  insts[1].src0 = 0u;
+  uint32_t inst_count = 2u;
+
+  IrType t_arr[2]{};
+  t_arr[0] = IrType::vec(64u);
+  t_arr[1] = IrType::vec(64u);
+  IrTypeMap tmap{};
+  tmap.types = t_arr;
+  tmap.value_count = 2u;
+
+  uint64_t block_addrs[1] = {0x1000ULL};
+  BlockTerm terms[1] = {{TERM_RET, 64u, 0u, 0u, 1u, -1, -1, 0x1008ULL}};
+
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &inst_count;
+  in.inst_cap = 4u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+  in.block_addrs = block_addrs;
+  in.types = &tmap;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.func_addr = 0x1000ULL;
+  cfg.ret_type = CType::custom(hex::StringView("hex_vec64_t", 11u), 64u);
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok);
+  const char* c = res.printed.text;
+  CHECK(c != nullptr && res.printed.text_len > 0u);
+  CHECK(contains_str(c, "typedef unsigned char hex_vec64_t __attribute__((vector_size(8)));"));
+  CHECK(contains_str(c, "hex_vec64_t sub_1000(hex_vec64_t"));
+
+  const char* tmp_dir = std::getenv("TMPDIR");
+  if (!tmp_dir || tmp_dir[0] == '\0') tmp_dir = "/tmp";
+  char c_path[512];
+  char s_path[512];
+  std::snprintf(c_path, sizeof(c_path), "%s/hex_vec64_recompile.c", tmp_dir);
+  std::snprintf(s_path, sizeof(s_path), "%s/hex_vec64_recompile.s", tmp_dir);
+  FILE* fp = std::fopen(c_path, "wb");
+  CHECK(fp != nullptr);
+  std::fwrite(c, 1u, res.printed.text_len, fp);
+  std::fclose(fp);
+
+  char cmd[1200];
+  if (std::system("command -v aarch64-linux-gnu-gcc >/dev/null 2>&1") == 0) {
+    std::snprintf(cmd, sizeof(cmd), "aarch64-linux-gnu-gcc -O2 -S %s -o %s", c_path, s_path);
+    CHECK(std::system(cmd) == 0);
+  } else {
+    std::snprintf(cmd, sizeof(cmd), "clang -fsyntax-only %s", c_path);
+    CHECK(std::system(cmd) == 0);
+  }
+}
+
+
+static void test_hex_vec128_typedef_and_aarch64_q0_abi() {
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  // Single-element 128-bit HVA call return -> hex_vec128_t, plus hex_vec128_t function param & return
+  IrInst insts[4]{};
+  insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_VEC, kSlotV0, 128u);
+  insts[1] = make_inst(OP_CALL, 0u, 0x1004ULL, REG_CLASS_VEC, kSlotV0, 128u);
+  insts[1].imm = 0x6000ULL;
+  uint32_t inst_count = 2u;
+
+  IrType t_arr[2]{};
+  t_arr[0] = IrType::vec(128u);
+  t_arr[1] = IrType::vec(128u);
+  IrTypeMap tmap{};
+  tmap.types = t_arr;
+  tmap.value_count = 2u;
+
+  SsaCallSite site{};
+  site.call_inst_id = 1u;
+  site.target = 0x6000ULL;
+  site.has_proto = true;
+  site.abi.ret.kind = hex::decomp::ir::CallReturnKind::HFA_HVA;
+  site.abi.ret.bits = 128u;
+  site.abi.ret.is_hva = true;
+  site.abi.ret.is_aggregate = true;
+  site.abi.ret.elem_count = 1u;
+  site.abi.ret.elem_bits = 128u;
+
+  SsaCallAbiTable abi_table{};
+  abi_table.sites = &site;
+  abi_table.count = 1u;
+
+  uint64_t block_addrs[1] = {0x1000ULL};
+  BlockTerm terms[1] = {{TERM_RET, 128u, 0u, 0u, 0u, -1, -1, 0x1008ULL}};
+
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &inst_count;
+  in.inst_cap = 4u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+  in.block_addrs = block_addrs;
+  in.types = &tmap;
+  in.call_abi = &abi_table;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.func_addr = 0x1000ULL;
+  cfg.ret_type = CType::custom(hex::StringView("hex_vec128_t", 12u), 128u);
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok);
+  const char* c = res.printed.text;
+  CHECK(c != nullptr && res.printed.text_len > 0u);
+  CHECK(contains_str(c, "typedef unsigned char hex_vec128_t __attribute__((vector_size(16)));"));
+  CHECK(contains_str(c, "hex_vec128_t sub_1000(hex_vec128_t"));
+
+  // Real AArch64 GCC ABI verification: hex_vec128_t returns in q0 (not x0/x1)
+  const char* tmp_dir = std::getenv("TMPDIR");
+  if (!tmp_dir || tmp_dir[0] == '\0') tmp_dir = "/tmp";
+  char c_path[512];
+  char s_path[512];
+  std::snprintf(c_path, sizeof(c_path), "%s/hex_vec128_q0.c", tmp_dir);
+  std::snprintf(s_path, sizeof(s_path), "%s/hex_vec128_q0.s", tmp_dir);
+  FILE* fp = std::fopen(c_path, "wb");
+  CHECK(fp != nullptr);
+  std::fwrite(c, 1u, res.printed.text_len, fp);
+  std::fclose(fp);
+
+  if (std::system("command -v aarch64-linux-gnu-gcc >/dev/null 2>&1") == 0) {
+    char cmd[1200];
+    std::snprintf(cmd, sizeof(cmd),
+                  "aarch64-linux-gnu-gcc -O2 -S -Wno-implicit-function-declaration %s -o %s",
+                  c_path, s_path);
+    CHECK(std::system(cmd) == 0);
+    FILE* sf = std::fopen(s_path, "rb");
+    CHECK(sf != nullptr);
+    char sbuf[4096];
+    const size_t nread = std::fread(sbuf, 1u, sizeof(sbuf) - 1u, sf);
+    std::fclose(sf);
+    sbuf[nread] = '\0';
+    // Verify call/return does NOT pass/return via x0/x1 integer pair
+    CHECK(!contains_str(sbuf, "mov\tx1,"));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -437,6 +683,9 @@ int main() {
   test_ambiguous_variadic_order_is_rejected();
   test_ccmp_flags_and_shrink_wrapped_callee_saved();
   test_128bit_q_reg_ldp_stp_ldr_str_no_double_truncation();
+  test_fp_long_double_fp16_hva_and_single_vec64_returns();
+  test_hex_vec64_typedef_and_aarch64_recompile();
+  test_hex_vec128_typedef_and_aarch64_q0_abi();
 
   std::printf("[PASS] test_ir_c_abi_restoration_native (%u checks)\n", g_checks);
   return 0;

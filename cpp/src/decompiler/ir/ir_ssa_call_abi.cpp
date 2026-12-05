@@ -205,6 +205,241 @@ uint32_t resolve_stack_arg_from_token(const SsaFunction& fn, uint32_t start_tok,
   return kNoVal;
 }
 
+bool is_range_clean_unwritten_from_token(const SsaFunction& fn, uint32_t start_tok,
+                                         uint32_t snap_sp, int64_t range_lo, int64_t range_hi,
+                                         uint32_t depth, StackArgWalkState& ws) {
+  if (depth > StackArgWalkState::kMaxPhiDepth) return false;
+  uint32_t tok = start_tok;
+  while (tok != kNoVal && tok < fn.num_insts) {
+    if (ws.steps >= StackArgWalkState::kMaxNodes) return false;
+    ++ws.steps;
+
+    const IrInst& ins = fn.insts[tok];
+    if (ins.dead != 0u) return false;
+    if (ins.op == OP_PARAM) return true;
+
+    if (ins.op == OP_PHI) {
+      const int32_t existing = ws.find(tok);
+      if (existing >= 0) {
+        if (ws.state[existing] == 1u) return false;  // Cycle / loop back-edge: fail closed.
+        return ws.cached_val[existing] != 0u;
+      }
+      if (ws.count >= StackArgWalkState::kMaxNodes) return false;
+      const uint32_t slot = ws.count++;
+      ws.tok_ids[slot] = tok;
+      ws.state[slot] = 1u;  // VISITING
+      ws.cached_val[slot] = 0u;
+
+      if (ins.phi_cnt == 0u || fn.phi_args == nullptr ||
+          ins.phi_off + ins.phi_cnt < ins.phi_off ||
+          ins.phi_off + ins.phi_cnt > fn.num_phi_args) {
+        ws.state[slot] = 2u;
+        return false;
+      }
+      for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+        if (!is_range_clean_unwritten_from_token(fn, fn.phi_args[ins.phi_off + k].val, snap_sp,
+                                                 range_lo, range_hi, depth + 1u, ws)) {
+          ws.state[slot] = 2u;
+          return false;
+        }
+      }
+      ws.state[slot] = 2u;
+      ws.cached_val[slot] = 1u;
+      return true;
+    }
+
+    if (ins.op == OP_ATOMIC_LOAD || ins.op == OP_EXCLUSIVE_CLEAR ||
+        (ins.op == OP_SYS_INTRINSIC && ins.subop == IR_SYS_MRS)) {
+      tok = ins.mem_token;
+      continue;
+    }
+
+    if (ins.op == OP_ATOMIC_STORE || ins.op == OP_ATOMIC_RMW || ins.op == OP_ATOMIC_CAS) {
+      const uint32_t abytes = ins.mem_bytes;
+      int64_t alo = 0, ahi = 0;
+      if (abytes == 0u || !resolve_sp_relative_offset(fn, ins.src0, snap_sp, &alo) ||
+          __builtin_add_overflow(alo, static_cast<int64_t>(abytes), &ahi)) {
+        return false;
+      }
+      if (ahi <= range_lo || alo >= range_hi) {
+        tok = ins.mem_token;
+        continue;
+      }
+      return false;
+    }
+
+    if (ins.op == OP_MEM_STORE) {
+      const uint32_t store_bytes = ins.mem_bytes;
+      if (store_bytes == 0u) return false;
+      int64_t store_lo = 0, store_hi = 0;
+      if (!resolve_sp_relative_offset(fn, ins.src0, snap_sp, &store_lo) ||
+          __builtin_add_overflow(store_lo, static_cast<int64_t>(store_bytes), &store_hi)) {
+        return false;
+      }
+      if (store_hi <= range_lo || store_lo >= range_hi) {
+        tok = ins.mem_token;
+        continue;
+      }
+      return false;
+    }
+
+    return false;
+  }
+  return false;
+}
+
+enum class DarwinSlotStatus : uint8_t {
+  CLEAN_NONE = 0,
+  VALUE = 1,
+  AMBIGUOUS = 2,
+};
+
+struct DarwinSlotResult {
+  DarwinSlotStatus status;
+  uint32_t val;
+  uint8_t width_bytes;
+};
+
+DarwinSlotResult resolve_darwin_variadic_slot_from_token(const SsaFunction& fn, uint32_t start_tok,
+                                                         uint32_t snap_sp, int64_t slot_lo,
+                                                         int64_t slot_hi, uint32_t depth,
+                                                         StackArgWalkState& ws) {
+  if (depth > StackArgWalkState::kMaxPhiDepth) return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+  uint32_t tok = start_tok;
+  while (tok != kNoVal && tok < fn.num_insts) {
+    if (ws.steps >= StackArgWalkState::kMaxNodes) return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+    ++ws.steps;
+
+    const IrInst& ins = fn.insts[tok];
+    if (ins.dead != 0u) return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+
+    if (ins.op == OP_PARAM) {
+      return {DarwinSlotStatus::CLEAN_NONE, kNoVal, 0u};
+    }
+
+    if (ins.op == OP_PHI) {
+      const int32_t existing = ws.find(tok);
+      if (existing >= 0) {
+        if (ws.state[existing] == 1u) return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+        const uint8_t st = static_cast<uint8_t>((ws.cached_val[existing] >> 28u) & 0x3u);
+        const uint8_t wb = static_cast<uint8_t>((ws.cached_val[existing] >> 24u) & 0xFu);
+        const uint32_t val = (st == static_cast<uint8_t>(DarwinSlotStatus::VALUE))
+                                 ? (ws.cached_val[existing] & 0x00FFFFFFu)
+                                 : kNoVal;
+        return {static_cast<DarwinSlotStatus>(st), val, wb};
+      }
+      if (ws.count >= StackArgWalkState::kMaxNodes) return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+      const uint32_t slot = ws.count++;
+      ws.tok_ids[slot] = tok;
+      ws.state[slot] = 1u;  // VISITING
+      ws.cached_val[slot] = static_cast<uint32_t>(DarwinSlotStatus::AMBIGUOUS) << 28u;
+
+      if (ins.phi_cnt == 0u || fn.phi_args == nullptr ||
+          ins.phi_off + ins.phi_cnt < ins.phi_off ||
+          ins.phi_off + ins.phi_cnt > fn.num_phi_args) {
+        ws.state[slot] = 2u;
+        return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+      }
+
+      DarwinSlotResult merged{DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+      for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+        const DarwinSlotResult br = resolve_darwin_variadic_slot_from_token(
+            fn, fn.phi_args[ins.phi_off + k].val, snap_sp, slot_lo, slot_hi, depth + 1u, ws);
+        if (br.status == DarwinSlotStatus::AMBIGUOUS) {
+          ws.state[slot] = 2u;
+          return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+        }
+        if (k == 0u) {
+          merged = br;
+        } else if (br.status != merged.status || br.val != merged.val ||
+                   br.width_bytes != merged.width_bytes) {
+          ws.state[slot] = 2u;
+          return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+        }
+      }
+      ws.state[slot] = 2u;
+      if (merged.status == DarwinSlotStatus::VALUE && merged.val < 0x01000000u) {
+        ws.cached_val[slot] = (static_cast<uint32_t>(merged.status) << 28u) |
+                              (static_cast<uint32_t>(merged.width_bytes & 0xFu) << 24u) |
+                              merged.val;
+      } else if (merged.status == DarwinSlotStatus::CLEAN_NONE) {
+        ws.cached_val[slot] = static_cast<uint32_t>(DarwinSlotStatus::CLEAN_NONE) << 28u;
+      } else {
+        return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+      }
+      return merged;
+    }
+
+    if (ins.op == OP_ATOMIC_LOAD || ins.op == OP_EXCLUSIVE_CLEAR ||
+        (ins.op == OP_SYS_INTRINSIC && ins.subop == IR_SYS_MRS)) {
+      tok = ins.mem_token;
+      continue;
+    }
+
+    if (ins.op == OP_ATOMIC_STORE || ins.op == OP_ATOMIC_RMW || ins.op == OP_ATOMIC_CAS) {
+      const uint32_t abytes = ins.mem_bytes;
+      int64_t alo = 0, ahi = 0;
+      if (abytes == 0u || !resolve_sp_relative_offset(fn, ins.src0, snap_sp, &alo) ||
+          __builtin_add_overflow(alo, static_cast<int64_t>(abytes), &ahi)) {
+        return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+      }
+      if (ahi <= slot_lo || alo >= slot_hi) {
+        tok = ins.mem_token;
+        continue;
+      }
+      return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+    }
+
+    if (ins.op == OP_MEM_STORE) {
+      const uint32_t store_bytes = ins.mem_bytes;
+      if (store_bytes == 0u) return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+      int64_t store_lo = 0, store_hi = 0;
+      if (!resolve_sp_relative_offset(fn, ins.src0, snap_sp, &store_lo) ||
+          __builtin_add_overflow(store_lo, static_cast<int64_t>(store_bytes), &store_hi)) {
+        return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+      }
+      if (store_hi <= slot_lo || store_lo >= slot_hi) {
+        tok = ins.mem_token;
+        continue;
+      }
+      if (store_lo == slot_lo && store_bytes == 8u) {
+        return {DarwinSlotStatus::VALUE, ins.src1, 8u};
+      }
+      if (store_lo == slot_lo && store_bytes == 4u) {
+        StackArgWalkState clean_ws{};
+        if (is_range_clean_unwritten_from_token(fn, ins.mem_token, snap_sp, slot_lo + 4, slot_hi,
+                                                0u, clean_ws)) {
+          return {DarwinSlotStatus::VALUE, ins.src1, 4u};
+        }
+        return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+      }
+      return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+    }
+
+    if (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) {
+      return {DarwinSlotStatus::CLEAN_NONE, kNoVal, 0u};
+    }
+
+    return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+  }
+  return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+}
+
+DarwinSlotResult resolve_darwin_variadic_slot(const SsaFunction& fn, uint32_t call_id,
+                                              uint32_t snap_sp, uint32_t slot_offset) {
+  if (call_id >= fn.num_insts || snap_sp == kNoVal) {
+    return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+  }
+  const int64_t slot_lo = static_cast<int64_t>(slot_offset);
+  int64_t slot_hi = 0;
+  if (__builtin_add_overflow(slot_lo, 8, &slot_hi)) {
+    return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+  }
+  StackArgWalkState ws{};
+  return resolve_darwin_variadic_slot_from_token(fn, fn.insts[call_id].mem_token, snap_sp,
+                                                 slot_lo, slot_hi, 0u, ws);
+}
+
 uint32_t resolve_stack_arg_value(const SsaFunction& fn, uint32_t call_id, uint32_t snap_sp,
                                  uint32_t stack_offset, uint32_t expected_bytes) {
   if (call_id >= fn.num_insts || snap_sp == kNoVal) return kNoVal;
@@ -390,9 +625,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         // Bind explicitly classified anonymous arguments above. Adjacent
         // stores may be locals; a reaching store never proves another arg.
         const uint32_t slot_off = (s.abi.stack_arg_bytes + 7u) & ~7u;
-        const bool adjacent_store =
-            resolve_stack_arg_value(fn, i, snap->sp, slot_off, 8u) != kNoVal ||
-            resolve_stack_arg_value(fn, i, snap->sp, slot_off, 4u) != kNoVal;
+        const DarwinSlotResult dr = resolve_darwin_variadic_slot(fn, i, snap->sp, slot_off);
+        const bool adjacent_store = (dr.status != DarwinSlotStatus::CLEAN_NONE);
         bool explicit_tail = false;
         for (uint32_t a = 0u; a < s.abi.arg_count; ++a)
           if (s.abi.args[a].is_variadic_anonymous) explicit_tail = true;

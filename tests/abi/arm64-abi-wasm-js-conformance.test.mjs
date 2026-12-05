@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -91,18 +92,25 @@ function loadFixture(url, expectedTarget, expectedAbiId) {
   return doc;
 }
 
+function sha256Hex(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
 function loadWasmExports() {
   const wasmPath = process.env.HEX_TEST_STANDALONE_WASM;
   if (wasmPath) {
     const bytes = fs.readFileSync(wasmPath);
     const mod = new WebAssembly.Module(bytes);
     const inst = new WebAssembly.Instance(mod, {});
-    return inst.exports;
+    return { exports: inst.exports, wasmSha256: sha256Hex(bytes) };
   }
   try {
-    return getHexEngineExports();
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    const bundledPath = path.join(repoRoot, 'wasm/hex_engine.wasm');
+    const wasmSha256 = fs.existsSync(bundledPath) ? sha256Hex(fs.readFileSync(bundledPath)) : null;
+    return { exports: getHexEngineExports(), wasmSha256 };
   } catch {
-    return null;
+    return { exports: null, wasmSha256: null };
   }
 }
 
@@ -178,7 +186,7 @@ function compileStandaloneAbiWasmExports() {
     const bytes = fs.readFileSync(outWasm);
     const mod = new WebAssembly.Module(bytes);
     assert.equal(WebAssembly.Module.imports(mod).length, 0, 'Standalone ABI WASM must have 0 external imports');
-    return new WebAssembly.Instance(mod, {}).exports;
+    return { exports: new WebAssembly.Instance(mod, {}).exports, wasmSha256: sha256Hex(bytes) };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -395,7 +403,9 @@ test('Independent AAPCS64 & Darwin ARM64 specification oracle checks (long doubl
 });
 
 test('WASM === JS 166/166 conformance (fail-closed, requires WASM ABI classifier export)', (t) => {
-  let wasmExports = loadWasmExports();
+  const loaded = loadWasmExports();
+  let wasmExports = loaded.exports;
+  let wasmSha256 = loaded.wasmSha256;
   let classifierExport = findWasmClassifierExport(wasmExports);
   let sourceKind = process.env.HEX_TEST_STANDALONE_WASM ? 'standalone-env-wasm' : 'bundled-hex-engine-wasm';
   if (!classifierExport && !process.env.HEX_TEST_STANDALONE_WASM) {
@@ -405,10 +415,23 @@ test('WASM === JS 166/166 conformance (fail-closed, requires WASM ABI classifier
       );
     }
     sourceKind = 'standalone-compiled-abi-wasm';
-    wasmExports = compileStandaloneAbiWasmExports();
+    const compiled = compileStandaloneAbiWasmExports();
+    wasmExports = compiled.exports;
+    wasmSha256 = compiled.wasmSha256;
     classifierExport = findWasmClassifierExport(wasmExports);
   }
-  t.diagnostic(`WASM ABI conformance source=${sourceKind} export=${classifierExport?.name ?? 'none'}`);
+  const integratedWasmVerified = sourceKind === 'bundled-hex-engine-wasm';
+  if (process.env.HEX_REQUIRE_BUNDLED_ABI_WASM === '1' && (!integratedWasmVerified || !classifierExport)) {
+    assert.fail(`HEX_REQUIRE_BUNDLED_ABI_WASM=1 requires bundled hex_engine.wasm (got source=${sourceKind})`);
+  }
+  if (!integratedWasmVerified) {
+    const warn = 'WARNING: standalone fallback used — NOT integrated wasm/hex_engine.wasm verification';
+    t.diagnostic(warn);
+    console.warn(warn);
+  }
+  t.diagnostic(
+    `WASM ABI conformance source=${sourceKind} integratedWasmVerified=${integratedWasmVerified} wasmSha256=${wasmSha256 ?? 'unknown'} export=${classifierExport?.name ?? 'none'}`,
+  );
 
   assert.ok(wasmExports, 'Bundled hex_engine.wasm exports must be loaded for WASM === JS conformance');
   assert.ok(

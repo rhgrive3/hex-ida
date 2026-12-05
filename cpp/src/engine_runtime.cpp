@@ -73,10 +73,8 @@ hex::core::PageBroker& decomp_broker() {
 
 uint32_t query_external_reserved_end_page() {
 #if defined(__wasm__)
-  const uint32_t cur_pages = static_cast<uint32_t>(__builtin_wasm_memory_size(0));
-  const uint32_t ta_end =
+  uint32_t end =
       (hex_type_arena_reserved_end_page != nullptr) ? hex_type_arena_reserved_end_page() : 0u;
-  uint32_t end = (ta_end > cur_pages) ? ta_end : cur_pages;
 #if defined(HEX_UNIFIED_WASM)
   const uintptr_t scratch_end_bytes =
       wasm_shared_scratch_begin() + static_cast<uintptr_t>(HEX_ENGINE_SCRATCH_ARENA_BYTES);
@@ -96,7 +94,9 @@ void ensure_decomp_broker_initialized() {
   hex::core::PageBroker& broker = decomp_broker();
   if (broker.initialized()) return;
 #if defined(__wasm__)
-  const uint32_t start_page = query_external_reserved_end_page();
+  const uint32_t cur_pages = static_cast<uint32_t>(__builtin_wasm_memory_size(0));
+  const uint32_t ext_end = query_external_reserved_end_page();
+  const uint32_t start_page = (ext_end > cur_pages) ? ext_end : cur_pages;
   (void)broker.init_wasm_at(
       start_page, HEX_PROFILE_MOBILE, hex::core::kDefaultMobileSoftLimitBytes);
 #else
@@ -172,7 +172,7 @@ bool ensure_dynamic_decomp_leases(uint32_t word_count) {
   const uint32_t cur_mem_pages = static_cast<uint32_t>(__builtin_wasm_memory_size(0));
   const uint32_t ext_end = query_external_reserved_end_page();
   if (cur_mem_pages > decomp_broker().committed_pages() ||
-      ext_end > decomp_broker().committed_pages()) {
+      ext_end > decomp_broker().base_page()) {
     const uint32_t next_start = (ext_end > cur_mem_pages) ? ext_end : cur_mem_pages;
     if (decomp_broker().init_wasm_at(
             next_start, HEX_PROFILE_MOBILE, hex::core::kDefaultMobileSoftLimitBytes) != HEX_OK) {
