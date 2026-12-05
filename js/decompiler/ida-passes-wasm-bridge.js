@@ -21,6 +21,8 @@ export const HEX_IDA_SUBST_SKIP_MEMBER = 1 << 0;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+// Statement simplification marshals every typed local per call; reuse the bytes.
+const nameBytes = new Map(), encodeName = (s) => nameBytes.get(s) ?? (nameBytes.size > 65536 && nameBytes.clear(), nameBytes.set(s, textEncoder.encode(s)).get(s));
 
 const getWasmExports = (opts = null, exportName = 'hex_ida_classify_expr') => sharedGetWasmExports('ida_passes', exportName, opts);
 
@@ -178,6 +180,9 @@ export function replaceIdentsWasm(code, map, opts = null) {
   const ex = getWasmExports(opts, 'hex_ida_subst_ident');
   if (!ex) return null;
   if (!code || !map || map.size === 0) return code;
+  // The kernel only rewrites whole [A-Za-z0-9_] tokens, so marshal just the pairs
+  // this code can hit instead of re-encoding a whole-function rename map per line.
+  if (map.size > 16) map = new Map([...new Set(String(code).match(/\w+/g))].filter((w) => map.has(w)).map((w) => [w, map.get(w)]));
   try {
     const cb = textEncoder.encode(code);
     const pairCount = map.size;
@@ -644,7 +649,7 @@ export function simplifyStatementWasm(code, ctx, opts = null) {
     let namesTotal = 0;
     if (ctx && ctx.types && typeof ctx.types.entries === 'function') {
       for (const [k, v] of ctx.types.entries()) {
-        const kb = textEncoder.encode(String(k));
+        const kb = encodeName(String(k));
         const ii = packIntInfoFast(v);
         const isFloat = v === 'float' || v === 'double';
         entries.push({ kb, ii, isFloat });
