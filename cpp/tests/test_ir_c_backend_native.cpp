@@ -72,7 +72,7 @@ struct FullPipelineFixture {
   ObjcSelectorEntry sels[1];
   ObjcSelectorTable sel_tbl{};
 
-  void init() {
+  void init(bool extend_array_index = true) {
     std::memset(terms, 0, sizeof(terms));
     std::memset(block_addrs, 0, sizeof(block_addrs));
     for (uint32_t i = 0u; i < 4u; ++i) {
@@ -103,7 +103,10 @@ struct FullPipelineFixture {
     const uint32_t q3 = b.add(OP_LSR, 64u, mul3, sh33, kNoVal, 0ULL, 0x1020ULL);
 
     // Array load: arr[idx] (4-byte elements)
-    const uint32_t idx64 = b.add(OP_SEXT, 64u, p1, kNoVal, kNoVal, 0ULL, 0x1024ULL);
+    // Model real SXTW metadata: the source width is explicitly 32.
+    const uint32_t idx64 = extend_array_index
+        ? b.add(OP_SEXT, 64u, p1, kNoVal, kNoVal, 32ULL, 0x1024ULL)
+        : p1;
     const uint32_t c2 = b.konst(2ULL, 64u, 0x1028ULL);
     const uint32_t off = b.add(OP_SHL, 64u, idx64, c2, kNoVal, 0ULL, 0x1028ULL);
     const uint32_t elem_addr = b.add(OP_ADD, 64u, p2, off, kNoVal, 0ULL, 0x102CULL);
@@ -169,9 +172,9 @@ struct FullPipelineFixture {
   }
 };
 
-static void test_end_to_end_single_arena_pipeline() {
+static void test_end_to_end_single_arena_pipeline(bool extend_array_index) {
   FullPipelineFixture fx;
-  fx.init();
+  fx.init(extend_array_index);
 
   static uint8_t arena_buf[512 * 1024];
   hex::Arena arena;
@@ -223,7 +226,13 @@ static void test_end_to_end_single_arena_pipeline() {
   CHECK(std::strstr(res.printed.text, "self_obj->total") != nullptr);
   // Renaming the integer register to arr does not make it a C pointer.
   CHECK(std::strstr(res.printed.text, "uint64_t arr)") != nullptr);
-  CHECK(std::strstr(res.printed.text, "((uint32_t*)arr)[idx]") != nullptr);
+  if (extend_array_index) {
+    // Indexing by the unsigned displayed parameter would drop SXTW.
+    CHECK(std::strstr(res.printed.text, "*(uint32_t*)(arr + ((uint64_t)(int64_t)(int32_t)idx << 2))") != nullptr);
+    CHECK(std::strstr(res.printed.text, "((uint32_t*)arr)[idx]") == nullptr);
+  } else {
+    CHECK(std::strstr(res.printed.text, "((uint32_t*)arr)[idx]") != nullptr);
+  }
   CHECK(std::strstr(res.printed.text, "arr[idx]") == nullptr);
   CHECK(std::strstr(res.printed.text, "/ 3") != nullptr);
   CHECK(std::strstr(res.printed.text, "return ") != nullptr);
@@ -1461,7 +1470,8 @@ static void test_vector64_typedef_is_emitted() {
 }  // namespace
 
 int main() {
-  test_end_to_end_single_arena_pipeline();
+  test_end_to_end_single_arena_pipeline(false);
+  test_end_to_end_single_arena_pipeline(true);
   test_two_run_byte_determinism();
   test_loop_structuring_with_linemap();
   test_swift_abi_and_objc_c_syntax();
