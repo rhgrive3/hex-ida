@@ -400,6 +400,38 @@ TriBool get_tribool(int32_t obj_id, const char* key) {
   return TriBool::INVALID;
 }
 
+template <size_t N>
+bool read_layout_u32(int32_t obj, const char* const (&keys)[N], uint32_t& out,
+                     bool required, bool positive) {
+  bool found = false;
+  const int32_t nested = obj_get(obj, "layout");
+  if (nested >= 0 && g_ws.nodes[nested].kind != JsonNode::OBJ) return false;
+  const int32_t owners[] = {obj, nested};
+  for (int32_t owner : owners) {
+    if (owner < 0) continue;
+    for (const char* key : keys) {
+      if (obj_get(owner, key) < 0) continue;
+      uint32_t value = 0;
+      if (!get_u32(owner, key, value) || (positive && value == 0u) ||
+          (found && value != out)) return false;
+      out = value;
+      found = true;
+    }
+  }
+  return found || !required;
+}
+
+constexpr const char* kLayoutBits[] = {"bits", "sizeBits", "widthBits"};
+constexpr const char* kLayoutBytes[] = {"bytes", "sizeBytes", "length"};
+constexpr const char* kLayoutOffset[] = {"byteOffset", "offsetBytes", "offset"};
+constexpr const char* kLayoutAlign[] = {"alignment", "align", "alignmentBytes"};
+
+bool read_padding_span(int32_t obj, PaddingSpan& span) {
+  return g_ws.nodes[obj].kind == JsonNode::OBJ &&
+      read_layout_u32(obj, kLayoutOffset, span.byte_offset, true, false) &&
+      read_layout_u32(obj, kLayoutBytes, span.bytes, true, true);
+}
+
 bool parse_members_array(int32_t arr_id, const MemberDesc*& out_ptr, uint32_t& out_count) {
   if (arr_id < 0 || g_ws.nodes[arr_id].kind != JsonNode::ARR) return false;
   const uint32_t start = g_ws.member_count;
@@ -413,11 +445,12 @@ bool parse_members_array(int32_t arr_id, const MemberDesc*& out_ptr, uint32_t& o
     mem_zero(&md, sizeof(md));
     get_str(c, "type", md.type_name);
     if (!md.type_name) get_str(c, "name", md.type_name);
-    if (!get_u32(c, "bits", md.bits)) get_u32(c, "sizeBits", md.bits);
-    if (!get_u32(c, "bytes", md.bytes)) get_u32(c, "sizeBytes", md.bytes);
-    get_u32(c, "byteOffset", md.byte_offset);
-    if (!get_u32(c, "alignment", md.alignment)) {
-      if (!get_u32(c, "align", md.alignment)) get_u32(c, "alignmentBytes", md.alignment);
+    if (!read_layout_u32(c, kLayoutBits, md.bits, true, true) ||
+        !read_layout_u32(c, kLayoutBytes, md.bytes, false, true) ||
+        !read_layout_u32(c, kLayoutOffset, md.byte_offset, true, false) ||
+        !read_layout_u32(c, kLayoutAlign, md.alignment, false, true)) {
+      g_ws.member_count = start;
+      return false;
     }
     ++count;
   }
@@ -592,7 +625,8 @@ void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d
     }
     PaddingSpan& span = g_ws.paddings[g_ws.padding_count++];
     span = {};
-    if (!get_u32(c, "byteOffset", span.byte_offset) || !get_u32(c, "bytes", span.bytes)) {
+    if (!read_padding_span(c, span)) {
+      g_ws.padding_count = start;
       d.members = nullptr;
       d.member_count = 0u;
       return;
@@ -692,11 +726,20 @@ TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
       const uint32_t pstart = g_ws.padding_count;
       uint32_t pcount = 0u;
       for (int32_t c = g_ws.nodes[pad_arr].first_child; c >= 0; c = g_ws.nodes[c].next_sibling) {
-        if (g_ws.nodes[c].kind != JsonNode::OBJ || g_ws.padding_count >= kMaxPaddings) break;
+        if (g_ws.nodes[c].kind != JsonNode::OBJ || g_ws.padding_count >= kMaxPaddings) {
+          g_ws.padding_count = pstart;
+          d.members = nullptr;
+          d.member_count = 0u;
+          return d;
+        }
         PaddingSpan& ps = g_ws.paddings[g_ws.padding_count++];
         mem_zero(&ps, sizeof(ps));
-        get_u32(c, "byteOffset", ps.byte_offset);
-        get_u32(c, "bytes", ps.bytes);
+        if (!read_padding_span(c, ps)) {
+          g_ws.padding_count = pstart;
+          d.members = nullptr;
+          d.member_count = 0u;
+          return d;
+        }
         ++pcount;
       }
       d.padding = g_ws.paddings + pstart;

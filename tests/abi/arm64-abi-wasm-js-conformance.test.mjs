@@ -556,6 +556,12 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
     for (const aggregate of [
       { ...pairLayout(u64), fields:pairLayout(f64).members },
       { ...pairLayout(u64), layout:{ members:3 } },
+      { ...pairLayout(u64), members:[{ ...u64, byteOffset:1.5 }, { ...u64, byteOffset:8 }] },
+      { ...pairLayout(u64), members:[{ ...u64 }, { ...u64, byteOffset:8 }] },
+      { ...pairLayout(u64), members:[{ ...u64, byteOffset:0, offset:1 }, { ...u64, byteOffset:8 }] },
+      { ...pairLayout(u64), members:[{ ...u64, byteOffset:0, alignment:1.5 }, { ...u64, byteOffset:8 }] },
+      { ...pairLayout(u64), members:[{ ...u64, byteOffset:0 }], paddingBytes:[{ byteOffset:8, offsetBytes:4, bytes:8 }] },
+      { ...pairLayout(u64), members:[{ ...u64, byteOffset:0 }], padding:[{ byteOffset:8, bytes:8, length:4 }] },
       { ...pairLayout(u64), layout:{ members:2.5 } },
       { ...pairLayout(u64), layout:{ members:4294967298 } },
       { ...pairLayout(u64), padding:[], paddings:[{ byteOffset:8, bytes:8 }] },
@@ -568,6 +574,16 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       assert.equal(expected.partial, true);
       assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected);
     }
+    const padded = {
+      id:'structured-aggregate-valid-padding-alias', operation:'classifyCallReturn',
+      input:{ callPrototype:{ returnType:'struct Padded', returnBits:128, returnAggregate:{
+        ...pairLayout(u64), members:[{ ...u64, byteOffset:0 }],
+        paddingBytes:[{ offsetBytes:8, sizeBytes:8 }],
+      } } },
+    };
+    const paddedExpected = executeJsClassifier(suite.plugin, padded);
+    assert.equal(paddedExpected.partial, undefined);
+    assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, padded), paddedExpected);
     const conflict = {
       id:'structured-aggregate-conflicting-width', operation:'classifyCallReturn',
       input:{ callPrototype:{ returnType:'struct Pair', returnBits:64, returnAggregate:pairLayout(u64) } },
