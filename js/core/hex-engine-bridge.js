@@ -6521,7 +6521,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
         const fnEndBig = baseBig + BigInt(count) * 4n;
         const registeredTargets = new Set(userCtxState.namedAddrs || []);
         for (let i = 0; i < count; i += 1) {
-          const w = freshWordsView[i];
+          const w = words[i] >>> 0;
           const top6 = (w & 0xFC000000) >>> 0;
           if (top6 !== 0x94000000 && top6 !== 0x14000000) continue;
           let imm26 = w & 0x03FFFFFF;
@@ -6557,7 +6557,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
             let fpMask = 0;
             const scanLo = Math.max(0, i - 16);
             for (let j = i - 1; j >= scanLo; j -= 1) {
-              const pw = freshWordsView[j];
+              const pw = words[j] >>> 0;
               const pTop6 = (pw & 0xFC000000) >>> 0;
               if (
                 pTop6 === 0x14000000 || pTop6 === 0x94000000
