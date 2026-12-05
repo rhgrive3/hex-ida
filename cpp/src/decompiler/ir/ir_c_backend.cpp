@@ -2646,8 +2646,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               }
               for (uint32_t r = 0u; r < inst_count && only_spills; ++r) {
                 const IrInst& rd = input.insts[r];
-                if (rd.dead || (rd.op != OP_MEM_LOAD && rd.op != OP_LOAD && rd.op != OP_ATOMIC_LOAD)) continue;
-                if (!use_counts[r] && rd.op != OP_ATOMIC_LOAD && !(rd.mem_flags & IR_MEM_VOLATILE)) continue;
+                const bool atomic_read =
+                    rd.op == OP_ATOMIC_LOAD || rd.op == OP_ATOMIC_RMW || rd.op == OP_ATOMIC_CAS;
+                if (rd.dead || (rd.op != OP_MEM_LOAD && rd.op != OP_LOAD && !atomic_read)) continue;
+                if (!use_counts[r] && !atomic_read && !(rd.mem_flags & IR_MEM_VOLATILE)) continue;
                 const uint32_t ra = follow_copies(input.insts, inst_count, rd.src0);
                 if (ra >= inst_count || !has_sp_off[ra]) {
                   if (is_proven_stack_addr(rd.src0)) only_spills = false;
@@ -2758,8 +2760,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         return (id != kNoVal && id < inst_count && has_sp_off[id] != 0u);
       };
 
-      bool sp_escaped = false;
-      for (uint32_t i = 0u; i < inst_count && !sp_escaped; ++i) {
+      // Layout can prohibit scalar promotion even when no stack address
+      // reaches a caller, callee, or unknown memory.
+      bool requires_frame = false;
+      bool sp_exposed = false;
+      for (uint32_t i = 0u; i < inst_count && !sp_exposed; ++i) {
         const IrInst& ins = input.insts[i];
         if (ins.dead != 0u || ins.op == OP_NOP || ins.op == OP_PARAM) continue;
         if (ins.op == OP_COPY) continue;
@@ -2767,8 +2772,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         // An atomic address must stay a real byte address, never a
         // promoted C local detached from the underlying memory.
         if ((ir_op_is_atomic(ins.op) || ((ins.op == OP_MEM_LOAD || ins.op == OP_MEM_STORE || ins.op == OP_LOAD) && mem_bytes_of(ins) == 16u)) && is_sp_val(ins.src0)) {
-          sp_escaped = true;
-          break;
+          requires_frame = true;
         }
         if (ins.op == OP_LOAD || ins.op == OP_MEM_LOAD || ins.op == OP_ATOMIC_LOAD) {
           if (is_sp_val(ins.src0)) {
@@ -2777,10 +2781,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                                       ? ins.mem_bytes
                                       : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
             if (bytes == 0u || bytes > 8u || sp_off[s0] > -static_cast<int64_t>(bytes)) {
-              sp_escaped = true;
+              requires_frame = true;
             }
           }
-          if (is_sp_val(ins.src1) || is_sp_val(ins.src2)) sp_escaped = true;
+          if (is_sp_val(ins.src1) || is_sp_val(ins.src2)) sp_exposed = true;
           continue;
         }
         if (ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE) {
@@ -2790,14 +2794,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                                       ? ins.mem_bytes
                                       : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
             if (bytes == 0u || bytes > 8u || sp_off[s0] > -static_cast<int64_t>(bytes)) {
-              sp_escaped = true;
+              requires_frame = true;
             }
           }
-          if (is_sp_val(ins.src1) || is_sp_val(ins.src2)) sp_escaped = true;
+          if (is_sp_val(ins.src1) || is_sp_val(ins.src2)) sp_exposed = true;
           continue;
         }
         if (is_sp_val(ins.src0) || is_sp_val(ins.src1) || is_sp_val(ins.src2)) {
-          sp_escaped = true;
+          sp_exposed = true;
         }
         if (input.call_abi && (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL)) {
           if (const SsaCallSite* cs = find_call_site(input.call_abi, i)) {
@@ -2805,12 +2809,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                                     ? cs->arg_count
                                     : hex::abi::kMaxClassifierArgs;
             for (uint32_t a = 0u; a < ma; ++a) {
-              if (is_sp_val(cs->arg_value_ids[a])) sp_escaped = true;
+              if (is_sp_val(cs->arg_value_ids[a])) sp_exposed = true;
               const uint32_t rc = (cs->abi.args[a].reg_count <= hex::abi::kMaxClassifierPieces)
                                       ? cs->abi.args[a].reg_count
                                       : hex::abi::kMaxClassifierPieces;
               for (uint32_t p = 0u; p < rc; ++p) {
-                if (is_sp_val(cs->arg_piece_value_ids[a][p])) sp_escaped = true;
+                if (is_sp_val(cs->arg_piece_value_ids[a][p])) sp_exposed = true;
               }
             }
           }
@@ -2819,26 +2823,26 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             ins.call_arg_off <= input.call_arg_count &&
             ins.call_arg_cnt <= input.call_arg_count - ins.call_arg_off) {
           for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
-            if (is_sp_val(input.call_args[ins.call_arg_off + k])) sp_escaped = true;
+            if (is_sp_val(input.call_args[ins.call_arg_off + k])) sp_exposed = true;
           }
         }
         if (input.phi_args && ins.phi_cnt > 0u) {
           for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
             const uint32_t p = ins.phi_off + k;
-            if (p < input.phi_arg_count && is_sp_val(input.phi_args[p].val)) sp_escaped = true;
+            if (p < input.phi_arg_count && is_sp_val(input.phi_args[p].val)) sp_exposed = true;
           }
         }
       }
-      for (uint32_t b = 0u; b < input.block_count && !sp_escaped; ++b) {
+      for (uint32_t b = 0u; b < input.block_count && !sp_exposed; ++b) {
         const BlockTerm& t = input.block_terms[b];
-        if (is_sp_val(t.val)) sp_escaped = true;
+        if (is_sp_val(t.val)) sp_exposed = true;
         if (t.op == TERM_COND_FLAG && block_cmps[b].op != CMP_NONE && block_cmps[b].is_const == 0u) {
-          if (is_sp_val(block_cmps[b].lhs) || is_sp_val(block_cmps[b].rhs)) sp_escaped = true;
+          if (is_sp_val(block_cmps[b].lhs) || is_sp_val(block_cmps[b].rhs)) sp_exposed = true;
         }
       }
 
-      if (!sp_escaped) {
-        classify_callee_spills();
+      if (!sp_exposed) classify_callee_spills();
+      if (!requires_frame && !sp_exposed) {
         stack_slots = hex::arena_alloc_zeroed<LoweringCtx::PromotedStackSlot>(scratch_arena, kMaxPromotedStackSlots);
         bool ok_slots = (stack_slots != nullptr);
         for (uint32_t i = 0u; i < inst_count && ok_slots; ++i) {
