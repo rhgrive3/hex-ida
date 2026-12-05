@@ -1825,7 +1825,13 @@ function emit(n, prec, o, depth) {
         : unsignedOp ? emitIntegerOperand(n.a, bits, false, o, depth + 1)
         : emit(n.a, p, o, depth + 1);
       if (o._budget) o._budget.chars += la?.length ?? 0;
-      const rb = signedOp || unsignedOp || modular
+      // In a modular operation whose left operand is already cast to uintN_t,
+      // a small non-negative literal converts to that type by the usual
+      // arithmetic conversions, so `(uint64_t)(x) * 5` keeps the same value.
+      const rv = modular && !signedOp && !unsignedOp && constOf(n.a) == null ? constOf(n.b) : null;
+      const plainLiteral = rv != null && rv >= 0n && rv <= 2147483647n;
+      const rb = plainLiteral ? emit(n.b, p + 1, o, depth + 1)
+        : signedOp || unsignedOp || modular
         ? emitIntegerOperand(n.b, bits, signedOp, o, depth + 1)
         : emit(n.b, p + 1, o, depth + 1);
       if (o._budget) o._budget.chars += rb?.length ?? 0;
