@@ -246,6 +246,30 @@ test("--base: hand-raised baseline numbers fail unless an exception covers them"
   assert.equal(checkBaselineNotRaised({ totalLines: 9, files: { "js/decompiler/a.js": 9 } }, base).ok, true);
 });
 
+test("rejects malformed line counts in both the working and committed baselines", () => {
+  const root = makeFixture("decomp-freeze-counts-", { "js/decompiler/a.js": lines(2) });
+  try {
+    const execGit = (...args) => {
+      const result = spawnSync("git", args, { cwd: root, encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    execGit("init", "-q");
+    execGit("config", "user.name", "Fixture");
+    execGit("config", "user.email", "fixture@example.test");
+    writeBaseline(root, { files: { "js/decompiler/a.js": "1,000" }, totalLines: "1,000" });
+    assert.match(validateDecompilerFreeze({ repoRoot: root }).error, /files\[.*a\.js.*\].*safe integer/);
+    execGit("add", ".");
+    execGit("commit", "-qm", "malformed baseline");
+    const sha = execGit("rev-parse", "HEAD");
+    assert.match(readBaselineFromGitRef(root, sha).error, /totalLines.*safe integer/);
+    assert.equal(readBaselineFromGitRef(root, sha, "does-not-exist.json").baseline, null);
+    assert.match(readBaselineFromGitRef(root, sha, "tools/validation").error, /Cannot read/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("--base: unresolvable base revision fails closed", () => {
   const res = readBaselineFromGitRef(REPO_ROOT, "0".repeat(40));
   assert.equal(res.ok, false);

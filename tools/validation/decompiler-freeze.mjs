@@ -152,7 +152,7 @@ export function validateExceptionEntries(exceptions) {
     } else {
       seen.add(entry.target);
     }
-    if (!Number.isInteger(entry.maxLines) || entry.maxLines < 0) {
+    if (!Number.isSafeInteger(entry.maxLines) || entry.maxLines < 0) {
       problems.push(`${where}.maxLines must be a non-negative integer`);
     }
     if (typeof entry.reason !== "string" || entry.reason.trim() === "") {
@@ -162,6 +162,21 @@ export function validateExceptionEntries(exceptions) {
       problems.push(`${where}.owner must be a non-empty string`);
     }
   });
+  return problems;
+}
+
+function validateBaseline(baseline) {
+  if (!baseline || typeof baseline !== "object" || Array.isArray(baseline)) return ["expected a baseline object"];
+  const problems = validateExceptionEntries(baseline.exceptions ?? []);
+  const validCount = (count) => Number.isSafeInteger(count) && count >= 0;
+  if (!validCount(baseline.totalLines)) problems.push("totalLines must be a non-negative safe integer");
+  if (!baseline.files || typeof baseline.files !== "object" || Array.isArray(baseline.files)) {
+    problems.push("files must be an object");
+  } else {
+    for (const [file, count] of Object.entries(baseline.files)) {
+      if (!validCount(count)) problems.push(`files[${JSON.stringify(file)}] must be a non-negative safe integer`);
+    }
+  }
   return problems;
 }
 
@@ -246,9 +261,9 @@ export function validateDecompilerFreeze(options = {}) {
   }
 
   const baseline = readBaseline(baselinePath);
-  const problems = validateExceptionEntries(baseline.exceptions ?? []);
+  const problems = validateBaseline(baseline);
   if (problems.length > 0) {
-    return { ok: false, error: `Invalid baseline exceptions: ${problems.join("; ")}`, scan, baseline, ...empty };
+    return { ok: false, error: `Invalid baseline: ${problems.join("; ")}`, scan, baseline, ...empty };
   }
 
   const cmp = compareScanToBaseline(scan, baseline);
@@ -303,16 +318,25 @@ export function readBaselineFromGitRef(repoRoot, baseRef, baselineRel = DEFAULT_
   if (verify.error || verify.status !== 0) {
     return { ok: false, error: `Cannot resolve base revision "${ref}"` };
   }
-  const show = spawnSync("git", ["show", `${ref}:${baselineRel}`], {
-    cwd: repoRoot,
-    encoding: "utf8",
-    maxBuffer: 8 * 1024 * 1024,
+  const revision = verify.stdout.trim();
+  const read = spawnSync("git", ["ls-tree", "--full-tree", revision, "--", baselineRel], {
+    cwd: repoRoot, encoding: "utf8",
+  });
+  if (read.error || read.status !== 0) {
+    return { ok: false, error: `Cannot inspect ${ref}:${baselineRel}` };
+  }
+  if (!read.stdout.trim()) return { ok: true, ref, baseline: null };
+  const show = spawnSync("git", ["cat-file", "blob", `${revision}:${baselineRel}`], {
+    cwd: repoRoot, encoding: "utf8", maxBuffer: 8 * 1024 * 1024,
   });
   if (show.error || show.status !== 0) {
-    return { ok: true, ref, baseline: null };
+    return { ok: false, error: `Cannot read ${ref}:${baselineRel}` };
   }
   try {
-    return { ok: true, ref, baseline: JSON.parse(show.stdout) };
+    const baseline = JSON.parse(show.stdout);
+    const problems = validateBaseline(baseline);
+    if (problems.length) return { ok: false, error: `Invalid baseline in ${ref}:${baselineRel}: ${problems.join("; ")}` };
+    return { ok: true, ref, baseline };
   } catch (err) {
     return { ok: false, error: `Malformed JSON in ${ref}:${baselineRel}: ${err.message}` };
   }
@@ -412,9 +436,9 @@ function runUpdate(args) {
   const absBaseline = path.resolve(args.repoRoot, args.baselinePath);
   const previous = fs.existsSync(absBaseline) ? readBaseline(absBaseline) : null;
   if (previous) {
-    const problems = validateExceptionEntries(previous.exceptions ?? []);
+    const problems = validateBaseline(previous);
     if (problems.length > 0) {
-      console.error(`${TAG} FAIL: Invalid baseline exceptions: ${problems.join("; ")}`);
+      console.error(`${TAG} FAIL: Invalid baseline: ${problems.join("; ")}`);
       process.exit(1);
     }
   }

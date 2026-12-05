@@ -177,23 +177,23 @@ export function writesAnywhereWasm(code, name, opts = null) {
 export function replaceIdentsWasm(code, map, opts = null) {
   const ex = getWasmExports(opts, 'hex_ida_subst_ident');
   if (!ex) return null;
-  if (!code || !map || map.size === 0) return code; else if (map.size > 16) map = new Map([...new Set(String(code).match(/\w+/g))].filter((w) => map.has(w)).map((w) => [w, map.get(w)])); // kernel rewrites only whole \w tokens: marshal hit pairs only
+  if (!code || !map || map.size === 0) return code;
+  if (map.size > 16) {
+    map = new Map([...new Set(String(code).match(/\w+/g))].filter((word) => map.has(word)).map((word) => [word, map.get(word)]));
+    if (map.size === 0) return code;
+  }
   try {
     const cb = textEncoder.encode(code);
     const pairCount = map.size;
-    const encPairs = new Array(pairCount);
+    const encPairs = [];
     let pairsBytes = 0;
     let maxGrowth = 1;
-    let idx = 0;
     for (const [from, to] of map.entries()) {
       const fb = textEncoder.encode(String(from));
       const tb = textEncoder.encode(String(to));
-      encPairs[idx++] = [fb, tb];
+      encPairs.push([fb, tb]);
       pairsBytes += fb.length + tb.length;
-      if (fb.length > 0) {
-        const g = Math.ceil(tb.length / fb.length);
-        if (g > maxGrowth) maxGrowth = g;
-      }
+      if (fb.length > 0) maxGrowth = Math.max(maxGrowth, Math.ceil(tb.length / fb.length));
     }
     const outCap = Math.min(512 * 1024, Math.max(cb.length * maxGrowth + 256, 512));
     ex.hex_engine_scratch_reset();
