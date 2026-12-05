@@ -1432,10 +1432,12 @@ static void test_vector64_typedef_is_emitted() {
   const uint64_t addr = 0x9100ULL;
   const uint32_t v = b.param(reg_slot_vec(0u), 64u, addr);
   b.insts[v].reg_class = REG_CLASS_VEC;
-  term.val = v; term.pc = addr + 4u;
-  IrType types[1] = {IrType::vec(64u)};
-  TypeSource sources[1] = {TypeSource::ABI};
-  IrTypeMap map{1u, types, sources};
+  // A scalar return is unrelated to the unused vector parameter: the
+  // fixture checks the declaration without introducing an invalid cast.
+  term.val = b.konst(42u, 64u, addr + 4u); term.pc = addr + 8u;
+  IrType types[2] = {IrType::vec(64u), IrType::unknown()};
+  TypeSource sources[2] = {TypeSource::ABI, TypeSource::NONE};
+  IrTypeMap map{2u, types, sources};
   uint32_t count = b.count;
   static uint8_t buf[512 * 1024];
   hex::Arena arena; arena.init_fixed(buf, sizeof(buf));

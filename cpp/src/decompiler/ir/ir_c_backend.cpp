@@ -3965,6 +3965,16 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       params = np;
       pi = w;
     }
+    // C implicit conversion of a mismatched FP argument can change register
+    // bits. Check occupied positions as well as the inferred placeholders.
+    if (self_arity != kNoVal) {
+      for (uint32_t r = 0u; r < fp_count; ++r) {
+        if (gp_count + r >= pi) { ++res.unknown_arg_count; continue; }
+        const CType& ty = params[gp_count + r].type;
+        if (ty.kind != CTYPE_FLOAT || ty.ptr_depth != 0u ||
+            self_fp_widths[r] != ty.width_bits) ++res.unknown_arg_count;
+      }
+    }
   }
 
   // Entry values of callee-saved registers that the body reads as data.
