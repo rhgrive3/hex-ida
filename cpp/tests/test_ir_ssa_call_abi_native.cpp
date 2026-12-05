@@ -1271,7 +1271,10 @@ static void test_callee_saved_spill_marking() {
     build_unproto(b, prog, 7u, true);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 4u, IR_MEM_CALLEE_SPILL) == 0u);
-    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    // Not a proven spill, but the full reload of [sp, #0] after the call
+    // proves the slot is not an outgoing argument: AAPCS64 callees may
+    // overwrite their stack arguments, so the caller could not reload x19.
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // 2d. Counterexample: data-read of spill slot -> NOT callee spill.
@@ -1306,7 +1309,9 @@ static void test_callee_saved_spill_marking() {
     build_unproto(b, prog, 7u, true);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 4u, IR_MEM_CALLEE_SPILL) == 0u);
-    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    // The slot escapes as a pointer argument (x0), so it is not a spill; the
+    // full reload after the call still proves it is not a stack argument.
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // 2f. Counterexample: loop memory cycle with store overwriting spill slot -> NOT callee spill.
@@ -1573,7 +1578,46 @@ static void test_unknown_stack_store_from_distinct_sp_join() {
   }
 }
 
+// A saved register whose entry value is also read (Swift x20 context) is not a
+// proven spill, but a full reload of its slot after the call still proves the
+// slot is not an outgoing stack argument (AAPCS64: callees may overwrite them).
+static void test_saved_value_reloaded_after_call_is_not_stack_arg() {
+  const uint32_t ldr_x20_x20 = 0xF9400000u | (20u << 5u) | 20u;  // ldr x20, [x20]
+  {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(20u, 19u, 31u, -32),  // 0
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1
+        enc_add_x_sp(29u, 16u),             // 2
+        ldr_x20_x20,                        // 3
+        enc_bl(16),                         // 4
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 5
+        enc_ldp_x_post(20u, 19u, 31u, 32),  // 6
+        enc_ret(),                          // 7
+    };
+    Built b;
+    build_unproto(b, prog, 8u, true);
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // Counterexample: the saved x20 slot at [sp, #0] is never reloaded.
+  {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(20u, 19u, 31u, -32),  // 0
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1
+        enc_add_x_sp(29u, 16u),             // 2
+        ldr_x20_x20,                        // 3
+        enc_bl(16),                         // 4
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 5
+        enc_add_sp(32u),                    // 6
+        enc_ret(),                          // 7
+    };
+    Built b;
+    build_unproto(b, prog, 8u, true);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+}
+
 int main() {
+  test_saved_value_reloaded_after_call_is_not_stack_arg();
   test_callee_saved_spill_marking();
   test_full_gp_prefix_local_vs_outgoing_stack_args();
   test_deep_unbounded_sp_and_memory_ssa();
