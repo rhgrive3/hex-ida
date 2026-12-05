@@ -1601,7 +1601,12 @@ function signFix(shifted, signBit) {
    * いちばん普通の「100 で割る」が 1 つも戻せない。
    */
   const chain = unwrapShift(inner);
-  if (chain) { inner = chain.inner; shift += chain.shift; }
+  if (chain) {
+    // A logical shift of a negative 64-bit product has already removed its sign.
+    // Without a proven narrower signed view, it cannot be merged with ASR.
+    if (inner.op !== shifted.op && magicProduct(chain.inner)?.m < 0n) return null;
+    inner = chain.inner; shift += chain.shift;
+  }
   if (!same(dropSignExt(inner), dropSignExt(signBit.a))) return null;
 
   const product = w === 63n && shift >= 32n && shift <= 63n ? magicProduct(inner) : null;
@@ -1611,7 +1616,8 @@ function signFix(shifted, signBit) {
     const divisor = divisorFromMagic(magnitude, shift - 32n, 32);
     const scale = 1n << shift;
     // The approximation must not cross the next integer anywhere in the signed input range.
-    if (divisor && (magnitude * divisor - scale) * (1n << 31n) < scale) {
+    if (divisor && magnitude * divisor > scale &&
+        (magnitude * divisor - scale) * (1n << 31n) < scale) {
       return un('neg', bin('sdiv', product.n, constNode(divisor), 64));
     }
   }
@@ -1636,7 +1642,9 @@ function dropSignFix(kept, signTerm) {
   if (w !== 63n && w !== 31n) return null;
   /* 符号を見ている相手は、魔法数を掛けた積でなければならない。 */
   const src = magicSource(signTerm.a);
-  if (!src) return null;
+  // Negative-multiplier folds already incorporate the sign correction.
+  // A later addition of the same sign bit is a real operation, not a correction.
+  if (!src || src.m < 0n) return null;
   /* その同じ値を割っている割り算が、残す側に本当にあることを確かめる。 */
   let hit = false;
   const want = dropSignExt(src.n);

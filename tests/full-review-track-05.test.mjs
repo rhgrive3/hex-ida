@@ -230,6 +230,22 @@ test('sign-corrected 32-bit product with a negative magic constant recovers divi
   assert.equal(unproved.op, 'add');
 });
 
+test('negative magic: exact factors, mixed shifts and repeated sign additions retain their semantics', () => {
+  const input = { k: 'un', op: 'sxt64', a: { k: 'un', op: 'sxt32', a: regNode('x0') } };
+  const exact = bin('mul', input, constNode(-0x40000000n), 64);
+  const sign = p => bin('shr', p, constNode(63n), 64);
+  const exactAdd = foldMagic(bin('add', bin('sar', exact, constNode(32n), 64), sign(exact), 64));
+  assert.equal(exactAdd.op, 'add');
+  const p = bin('mul', input, constNode(-0x66666667n), 64);
+  const mixed = bin('sar', bin('shr', p, constNode(32n), 64), constNode(2n), 64);
+  assert.equal(foldMagic(bin('add', mixed, sign(p), 64)).op, 'add');
+  const first = foldMagic(bin('add', bin('sar', p, constNode(34n), 64), sign(p), 64));
+  assert.equal(first.op, 'neg');
+  const twice = foldMagic(bin('add', first, sign(p), 64));
+  assert.equal(twice.op, 'add');
+  assert.equal(twice.a.op === 'neg' || twice.b.op === 'neg', true);
+});
+
 test('T5-M4: foldMagic does not merge mixed shr/sar shift chains into a single magic division', () => {
   // Construct `( (x * 0x51eb851f) >> 32 ) >>> 5` (mixed sar + shr)
   const x = regNode('w0', 0);
