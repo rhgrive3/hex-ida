@@ -97,6 +97,11 @@ jobs:
               --repo "${{ github.repository }}" \
               --name decompiler-quality-report \
               --dir reports/wo1-quality/baseline; then
+              if [ ! -f reports/wo1-quality/baseline/decompiler-quality-report.json ] && \
+                 [ -f reports/wo1-quality/baseline/reports/wo1-quality/decompiler-quality-report.json ]; then
+                cp reports/wo1-quality/baseline/reports/wo1-quality/decompiler-quality-report.json \
+                   reports/wo1-quality/baseline/decompiler-quality-report.json
+              fi
               if [ -f reports/wo1-quality/baseline/decompiler-quality-report.json ]; then
                 echo "has_baseline=true" >> "$GITHUB_OUTPUT"
                 echo "baseline_run_id=$PREV_RUN_ID" >> "$GITHUB_OUTPUT"
