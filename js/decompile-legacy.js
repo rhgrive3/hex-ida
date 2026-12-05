@@ -3700,7 +3700,8 @@ function memoryStatement(insn, ctx, mk, base) {
       if (r1 !== 'zr') parts.push(d1 + ' = ' + pairValue(place2 || nextSlot(place, m)) + ';');
       if (!parts.length) return hasWb ? wbStmt : null;
       return wrapWb(mk(parts.join('   '),
-        { dst: r0 !== 'zr' ? insn.writes[0] : insn.writes[1], pure: false }));
+        // writes excludes ZR; the first surviving destination is at index zero.
+        { dst: insn.writes[0], pure: false }));
     }
     const dstOp0 = insn.ops[0];
     const isFpOrVecDst = fpRegWidth(dstOp0) != null || dstOp0?.cls === 'fp' || dstOp0?.cls === 'vec';
