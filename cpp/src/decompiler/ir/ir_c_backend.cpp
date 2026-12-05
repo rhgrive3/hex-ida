@@ -1326,6 +1326,7 @@ struct LoweringCtx {
       if (saw_partial && partial_call_count) {
         ++(*partial_call_count);
       }
+      if (site->proto_inferred && guessed_call_count) ++(*guessed_call_count);
     } else {
       if ((!site || !site->has_proto) && guessed_call_count) {
         ++(*guessed_call_count);
@@ -2008,6 +2009,18 @@ struct LoweringCtx {
                                  : ty;
         const CType* ptr_override =
             (bytes == 8u && !is_fp && eff_ty.ptr_depth > 0u) ? &eff_ty : nullptr;
+        if (ptr_override) {
+          const PromotedStackSlot* slot = find_stack_slot(ins.src0);
+          if (slot && slot->mem_bytes == bytes && slot->type.ptr_depth == 0u &&
+              slot->type.width_bits == 64u &&
+              (slot->type.kind == CTYPE_UINT || slot->type.kind == CTYPE_INT)) {
+            // Keep the stack slot as raw bits; only convert this typed load.
+            CExpr* bits = builder->make_var(hex::StringView(slot->name, slot->name_len),
+                                            slot->type, pc, blk);
+            if (slot->type.kind == CTYPE_INT) bits = required_cast(CType::u(64u), bits, pc, blk);
+            return required_cast(*ptr_override, bits, pc, blk);
+          }
+        }
         return build_mem_lvalue(idx, ins.src0, bytes, is_s, is_fp, pc, blk, depth + 1u, ptr_override);
       }
 
@@ -2452,18 +2465,31 @@ static bool indirect_branch_targets_own_code(const IrCBackendInput& input, uint3
     }
     if (end <= begin) return true;
   }
-  uint32_t work[128], seen[128];
+  struct TraceValue {
+    uint32_t id;
+    bool whole_target;
+  };
+  TraceValue work[128], seen[128];
   uint32_t pending = 0u, visited = 0u;
   if (root == kNoVal || root >= count) return true;
-  work[pending++] = root;
+  work[pending++] = {root, true};
   while (pending != 0u) {
-    const uint32_t id = work[--pending];
-    bool done = false;
-    for (uint32_t k = 0u; k < visited; ++k) if (seen[k] == id) { done = true; break; }
-    if (done) continue;
-    if (visited == 128u) return true;
-    seen[visited++] = id;
+    const TraceValue value = work[--pending];
+    const uint32_t id = value.id;
+    uint32_t previous = 0u;
+    while (previous < visited && seen[previous].id != id) ++previous;
+    if (previous == visited) {
+      if (visited == 128u) return true;
+      seen[visited++] = value;
+    } else {
+      if (seen[previous].whole_target || !value.whole_target) continue;
+      seen[previous].whole_target = true;
+    }
     const IrInst& ins = input.insts[id];
+    // A literal destination may come from MOVZ/MOVK or constant folding.
+    // A literal used as an arithmetic operand or condition isn't a target.
+    if (value.whole_target && ins.op == OP_CONST &&
+        ins.imm >= begin && ins.imm < end) return true;
     if (ins.op == OP_ADDR_GLOBAL && ins.imm >= begin && ins.imm < end) return true;
     if (ins.op == OP_ADD && ins.width == 64u && ins.reg_class == REG_CLASS_GP) {
       // AArch64 ADRP names the containing page, which can start before this
@@ -2487,18 +2513,21 @@ static bool indirect_branch_targets_own_code(const IrCBackendInput& input, uint3
     }
     if (ins.op == OP_PARAM || ins.op == OP_CALLEE_SAVED || ins.op == OP_CALL ||
         ins.op == OP_ICALL || ins.op == OP_CALL_CLOBBER) continue;
-    auto push = [&](uint32_t v) {
+    const bool forwards_target = value.whole_target && ins.width == 64u;
+    auto push = [&](uint32_t v, bool whole_target) {
       if (v == kNoVal) return true;
       if (v >= count || pending >= 128u) return false;
-      work[pending++] = v;
+      work[pending++] = {v, whole_target};
       return true;
     };
     if (ins.op == OP_PHI) {
       if (!input.phi_args || ins.phi_off > input.phi_arg_count ||
           ins.phi_cnt > input.phi_arg_count - ins.phi_off) return true;
       for (uint32_t k = 0u; k < ins.phi_cnt; ++k)
-        if (!push(input.phi_args[ins.phi_off + k].val)) return true;
-    } else if (!push(ins.src0) || !push(ins.src1) || !push(ins.src2)) {
+        if (!push(input.phi_args[ins.phi_off + k].val, forwards_target)) return true;
+    } else if (!push(ins.src0, forwards_target && ins.op == OP_COPY) ||
+               !push(ins.src1, forwards_target && ins.op == OP_SELECT) ||
+               !push(ins.src2, forwards_target && ins.op == OP_SELECT)) {
       return true;
     }
   }

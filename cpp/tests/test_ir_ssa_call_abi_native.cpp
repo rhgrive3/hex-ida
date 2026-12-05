@@ -1653,19 +1653,19 @@ static void test_saved_value_reloaded_after_call_is_not_stack_arg() {
 
 
 static void test_dynamic_sp_relative_offsets() {
-  IrInst inst[15]{};
+  IrInst inst[20]{};
   for (auto& i : inst) {
     i.op = OP_PARAM;
     i.width = 64u;
     i.reg_class = REG_CLASS_GP;
     i.src0 = i.src1 = kNoVal;
   }
-  uint8_t state[15]{};
-  int64_t offsets[15]{};
-  uint8_t is_const[15]{};
-  uint64_t values[15]{};
+  uint8_t state[20]{};
+  int64_t offsets[20]{};
+  uint8_t is_const[20]{};
+  uint64_t values[20]{};
   SpOffsetTable table{};
-  table.inst_count = 15u;
+  table.inst_count = 20u;
   table.state = state;
   table.offset = offsets;
   table.is_const = is_const;
@@ -1694,6 +1694,14 @@ static void test_dynamic_sp_relative_offsets() {
   set(12u, OP_ADD, 11u, 5u);     // offset overflow
   set(13u, OP_COPY, 0u, kNoVal, 32u); // narrowing is not transparent
   set(14u, OP_ADD, 6u, 3u);      // direct ancestor
+  set(15u, OP_ADD, 0u, 2u);      // dynamic full-width store address
+  set(16u, OP_ADD, 0u, 2u);      // full-width sibling call SP
+  inst[16u].reg_class = REG_CLASS_SP;
+  set(17u, OP_ADD, 0u, 2u, 32u); // WSP loses the high half of the base
+  inst[17u].reg_class = REG_CLASS_SP;
+  set(18u, OP_ADD, 17u, 3u);     // same already-truncated base
+  set(19u, OP_ADD, 17u, 3u);
+  inst[19u].reg_class = REG_CLASS_SP;
   struct Case { uint32_t a, b; bool ok; int64_t delta; };
   const Case cases[] = {
       {8u, 6u, true, 24}, {6u, 8u, true, -24},
@@ -1701,6 +1709,8 @@ static void test_dynamic_sp_relative_offsets() {
       {12u, 0u, false, 0}, {13u, 0u, false, 0},
       {14u, 6u, true, 8}, {0u, 0u, true, 0},
       {11u, 6u, false, 0}, {6u, 0u, true, -16}, {0u, 6u, true, 16},
+      {15u, 16u, true, 0}, {15u, 17u, false, 0}, {17u, 15u, false, 0},
+      {18u, 19u, true, 0}, {18u, 17u, true, 8},
   };
   for (const auto& c : cases) {
     int64_t delta = 123;

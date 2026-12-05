@@ -728,6 +728,17 @@ static void test_call_abi_four_arg_prototype_and_partial() {
   CHECK(res.guessed_call_count == 0u);
   CHECK(std::strstr(res.printed.text, "f(a1, a2, a3, a4);") != nullptr);
 
+  // An arity inferred from the caller's register setup prints the same call
+  // but is a guess, so it is counted as one.
+  site.proto_inferred = true;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+  const IrCBackendResult res_inferred = run_ir_c_backend(arena, in, cfg);
+  CHECK(res_inferred.ok);
+  CHECK(res_inferred.partial_call_count == 0u);
+  CHECK(res_inferred.guessed_call_count == 1u);
+  CHECK(std::strstr(res_inferred.printed.text, "f(a1, a2, a3, a4);") != nullptr);
+  site.proto_inferred = false;
+
   // Also test partial call argument (kNoVal -> "?" and partial_call_count == 1).
   site.arg_value_ids[3] = kNoVal;
   site.partial = true;
