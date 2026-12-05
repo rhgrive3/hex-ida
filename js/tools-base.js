@@ -48,6 +48,7 @@ import { parseMetadataFileInWorker } from './il2cpp-runtime.js';
 import { brief } from './arm64.js';
 import { pick, lang, t } from './i18n.js';
 import { EMPTY_INDEX } from './symbols.js';
+import { recordFallback } from './core/wasm-telemetry.js';
 
 function captureAppEpoch(app) {
   return { epoch: app?.backend?.gen, sliceIndex: app?.store?.get?.('sliceIndex') };
@@ -410,10 +411,10 @@ export async function showDecompiler(app, addr) {
   let notesTouched = false;
   let showPrelude = false;
   if (app?.store?.get?.('symbolsReady') === false && app?.analysisBaseSymbolsReady) {
-    try { await app.analysisBaseSymbolsReady; } catch { /* non-fatal */ }
+    try { await app.analysisBaseSymbolsReady; } catch { recordFallback('tools-base:catch_L413'); /* non-fatal */ }
     if (!isAppEpochCurrent(app, snap, sheet)) return;
   }
-  try { await app.ensureObjc?.(); } catch { /* ObjC metadata is optional */ }
+  try { await app.ensureObjc?.(); } catch { recordFallback('tools-base:catch_L416'); /* ObjC metadata is optional */ }
   if (!isAppEpochCurrent(app, snap, sheet)) return;
 
   /* 呼び先の引数の数や文字列を読むため、検索の経路と同じバイナリ情報を渡す。 */
@@ -1362,7 +1363,7 @@ export function showRename(app, addr) {
       const saved = app.notes.setName(addr, '');
       app.symbols.rename(addr, '');
       if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
-        try { document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { addr } })); } catch { /* ignore */ }
+        try { document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { addr } })); } catch { recordFallback('tools-base:catch_L1365'); /* ignore */ }
       }
       app.viewer.setSymbols(app.symbols);
       app.updateChrome?.();
@@ -1381,7 +1382,7 @@ export function showRename(app, addr) {
     const savedName = app.notes.setName(addr, v);
     app.symbols.rename(addr, v);
     if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
-      try { document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { addr } })); } catch { /* ignore */ }
+      try { document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { addr } })); } catch { recordFallback('tools-base:catch_L1384'); /* ignore */ }
     }
     app.viewer.setSymbols(app.symbols);
     const nextComment = memo.value.trim();
@@ -1462,7 +1463,7 @@ export function showNotes(app) {
     if (app.notes?.comments instanceof Map) {
       for (const [k, v] of app.notes.comments) {
         if (!v) continue;
-        try { comments.push({ addr: BigInt(k), text: v }); } catch { /* skip */ }
+        try { comments.push({ addr: BigInt(k), text: v }); } catch { recordFallback('tools-base:catch_L1465'); /* skip */ }
       }
     }
     body.append(el('div', 'hint', pick(
@@ -1523,7 +1524,7 @@ export function showNotes(app) {
             else for (const e of app.notes.nameEntries()) app.symbols.rename(e.addr, e.name);
           }
           app.viewer.setSymbols(app.symbols);
-          try { if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { bulk: true } })); } catch { /* ignore */ }
+          try { if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { bulk: true } })); } catch { recordFallback('tools-base:catch_L1526'); /* ignore */ }
           app.updateChrome?.();
           closeChildSheet(sh);
           render();
@@ -1548,7 +1549,7 @@ export function showNotes(app) {
             const saved = app.notes.clear();
             app.clearUndoHistory?.();
             app.viewer.setSymbols(app.symbols);
-            try { if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { bulk: true } })); } catch { /* ignore */ }
+            try { if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { bulk: true } })); } catch { recordFallback('tools-base:catch_L1551'); /* ignore */ }
             app.updateChrome?.();
             render();
             if (!saved) { notePersistenceFailure(app, pick('全消去', 'Clear all')); return; }
@@ -1906,7 +1907,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
     b.append(el('div', 'bigval mono', (insn.mnemonic + ' ' + insn.operands).trim()));
     try {
       b.append(el('div', 'hint', brief(insn.mnemonic, insn.operands, lang(), { address: addr })));
-    } catch { /* 説明が作れなくても続ける */ }
+    } catch { recordFallback('tools-base:catch_L1909'); /* 説明が作れなくても続ける */ }
     sheet.body.append(b);
   }
 
@@ -2078,7 +2079,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
         const v = src.value;
         const before = v.slice(0, line.start) + line.text.replace(/[^\s;]*$/, word + ' ');
         src.value = before + v.slice(line.end);
-        try { src.setSelectionRange(before.length, before.length); } catch { /* old engines */ }
+        try { src.setSelectionRange(before.length, before.length); } catch { recordFallback('tools-base:catch_L2081'); /* old engines */ }
         src.focus?.();
         refresh();
       }));
