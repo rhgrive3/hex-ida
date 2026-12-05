@@ -9,6 +9,8 @@
  * duplicate redraws.
  */
 
+import { recordFallback } from '../core/wasm-telemetry.js';
+
 export function normalizePropagationAddr(raw) {
   if (typeof raw === 'bigint') return raw >= 0n ? raw : null;
   if (typeof raw === 'number') {
@@ -83,11 +85,11 @@ export function createLivePropagationController({
     pendingAddrs.clear();
 
     epoch += 1;
-    try { onFlushed?.(epoch); } catch { /* listener failure must not abort propagation */ }
+    try { onFlushed?.(epoch); } catch { recordFallback('live-propagation:catch_L86'); /* listener failure must not abort propagation */ }
 
     if (isBulk) {
-      try { clearAllCaches?.(); } catch { /* best effort */ }
-      try { invalidateScoped?.(); } catch { /* best effort */ }
+      try { clearAllCaches?.(); } catch { recordFallback('live-propagation:catch_L89'); /* best effort */ }
+      try { invalidateScoped?.(); } catch { recordFallback('live-propagation:catch_L90'); /* best effort */ }
       const detail = {
         kind,
         targetAddr: null,
@@ -117,7 +119,7 @@ export function createLivePropagationController({
               }
             }
           }
-        } catch {
+        } catch { recordFallback('live-propagation:catch_L120');
           /* continue propagating targetAddr even when caller lookup fails */
         }
       }
@@ -125,9 +127,9 @@ export function createLivePropagationController({
 
     const affectedAddrs = Array.from(affected);
     for (const va of affectedAddrs) {
-      try { invalidateDecompileCache?.(va); } catch { /* best effort */ }
+      try { invalidateDecompileCache?.(va); } catch { recordFallback('live-propagation:catch_L128'); /* best effort */ }
     }
-    try { invalidateScoped?.(); } catch { /* best effort */ }
+    try { invalidateScoped?.(); } catch { recordFallback('live-propagation:catch_L130'); /* best effort */ }
 
     const detail = {
       kind,

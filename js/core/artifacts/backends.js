@@ -4,6 +4,7 @@ import {
   createStorageEnvelopeFields,
   sameObservedArtifact,
 } from './storage/integrity.js';
+import { recordFallback } from '../wasm-telemetry.js';
 
 function exactArrayBuffer(bytes) {
   const view = normalizeArtifactPayloadBytes(bytes);
@@ -72,7 +73,7 @@ function transactionPromise(transaction, onSettled = null) {
 
 async function absorbTransactionFailure(done) {
   if (!done) return;
-  try { await done; } catch { /* request error is mapped by the caller */ }
+  try { await done; } catch { recordFallback('backends:catch_L75'); /* request error is mapped by the caller */ }
 }
 
 function storedRow(record, payload, { ownPayloadBuffer = false } = {}) {
@@ -242,12 +243,12 @@ export class IndexedDbArtifactBackend {
       request.onsuccess = () => {
         const db = request.result;
         if (settled) {
-          try { db.close(); } catch {}
+          try { db.close(); } catch { recordFallback('backends:catch_L245'); }
           return;
         }
         settled = true;
         db.onversionchange = () => {
-          try { db.close(); } catch {}
+          try { db.close(); } catch { recordFallback('backends:catch_L250'); }
           if (this.dbPromise === cachedPromise) this.dbPromise = null;
         };
         resolve(db);
@@ -311,19 +312,19 @@ export class IndexedDbArtifactBackend {
             tx.abort();
             abortedBySignal = true;
             this.metrics.transactionAborts++;
-          } catch { /* transaction already completed */ }
+          } catch { recordFallback('backends:catch_L314'); /* transaction already completed */ }
         };
         try {
           signalOrNull.addEventListener('abort', abortListener, { once:true });
         } catch (error) {
-          try { tx.abort(); this.metrics.transactionAborts++; } catch { /* transaction already completed */ }
+          try { tx.abort(); this.metrics.transactionAborts++; } catch { recordFallback('backends:catch_L319'); /* transaction already completed */ }
           await absorbTransactionFailure(done);
           throw error;
         }
         onAbort = abortListener;
         if (signalOrNull.aborted) {
           abortedBySignal = true;
-          try { tx.abort(); this.metrics.transactionAborts++; } catch {}
+          try { tx.abort(); this.metrics.transactionAborts++; } catch { recordFallback('backends:catch_L326'); }
           await absorbTransactionFailure(done);
           throw abortError(signalOrNull);
         }
@@ -336,14 +337,14 @@ export class IndexedDbArtifactBackend {
           try {
             if (signalOrNull?.aborted) {
               abortedBySignal = true;
-              try { tx.abort(); this.metrics.transactionAborts++; } catch {}
+              try { tx.abort(); this.metrics.transactionAborts++; } catch { recordFallback('backends:catch_L339'); }
               reject(abortError(signalOrNull));
               return;
             }
             const previous = getReq.result;
             if (previous) {
               if (!compatiblePublishedArtifact(previous.record, record, previous.payload, buffer)) {
-                try { tx.abort(); this.metrics.transactionAborts++; } catch {}
+                try { tx.abort(); this.metrics.transactionAborts++; } catch { recordFallback('backends:catch_L346'); }
                 reject(new ArtifactStorageError('artifact-immutable-conflict', `Artifact ${id} is already published with different content`));
                 return;
               }
@@ -355,7 +356,7 @@ export class IndexedDbArtifactBackend {
             addReq.onerror = () => reject(addReq.error || new Error('IndexedDB artifact add failed'));
             addReq.onsuccess = () => resolve({ duplicate: false, row });
           } catch (err) {
-            try { tx.abort(); this.metrics.transactionAborts++; } catch {}
+            try { tx.abort(); this.metrics.transactionAborts++; } catch { recordFallback('backends:catch_L358'); }
             reject(err);
           }
         };
@@ -373,7 +374,7 @@ export class IndexedDbArtifactBackend {
       const callerAbort = abortedBySignal;
       if (signalOrNull && onAbort) {
         try { signalOrNull.removeEventListener('abort', onAbort); }
-        catch { /* cleanup must not replace the primary put outcome */ }
+        catch { recordFallback('backends:catch_L376'); /* cleanup must not replace the primary put outcome */ }
         onAbort = null;
       }
       await absorbTransactionFailure(done);
@@ -386,7 +387,7 @@ export class IndexedDbArtifactBackend {
     } finally {
       if (signalOrNull && onAbort) {
         try { signalOrNull.removeEventListener('abort', onAbort); }
-        catch { /* cleanup must not replace the primary put outcome */ }
+        catch { recordFallback('backends:catch_L389'); /* cleanup must not replace the primary put outcome */ }
       }
     }
   }
@@ -409,7 +410,7 @@ export class IndexedDbArtifactBackend {
             delReq.onerror = () => reject(delReq.error || new Error('IndexedDB artifact delete failed'));
             delReq.onsuccess = () => resolve(true);
           } catch (err) {
-            try { tx.abort(); } catch {}
+            try { tx.abort(); } catch { recordFallback('backends:catch_L412'); }
             reject(err);
           }
         };
@@ -451,7 +452,7 @@ export class IndexedDbArtifactBackend {
             delReq.onerror = () => reject(delReq.error || new Error('IndexedDB artifact delete failed'));
             delReq.onsuccess = () => resolve(true);
           } catch (err) {
-            try { tx.abort(); } catch {}
+            try { tx.abort(); } catch { recordFallback('backends:catch_L454'); }
             reject(err);
           }
         };

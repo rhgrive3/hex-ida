@@ -5,6 +5,7 @@ import { canonicalContentDigest, canonicalSha256DigestOrNull } from './binary-id
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
 import { foldShapes } from '../shapes.js';
 import { executableByteCoverage } from './discovery/executable-coverage.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 
 const RUNTIME_VERSION = 'demand-driven-analysis/v1';
 const MAX_PAGE = 5000;
@@ -32,7 +33,7 @@ function architectureOf(app) {
 }
 function endiannessOf(app) {
   const candidates = [storeValue(app, 'capability')?.endianness];
-  try { candidates.push(app?.currentSlice?.()?.info?.endian); } catch { /* optional UI slice metadata */ }
+  try { candidates.push(app?.currentSlice?.()?.info?.endian); } catch { recordFallback('demand-driven-runtime:catch_L35'); /* optional UI slice metadata */ }
   candidates.push(app?.backend?.platformInfo?.productDescriptor?.formatMetadata?.endian);
   for (const value of candidates) {
     if (value === 'little' || value === 'big') return value;
@@ -65,7 +66,7 @@ async function settleMetadataWithinCancellation(promises, signal) {
 function waitForSearchRequest(request, signal) {
   const task = Promise.resolve(request);
   if (signal?.aborted) {
-    try { request?.cancel?.(); } catch { /* cancellation is best-effort */ }
+    try { request?.cancel?.(); } catch { recordFallback('demand-driven-runtime:catch_L68'); /* cancellation is best-effort */ }
     void task.catch(() => {});
     return Promise.reject(abortError(signal, 'Search aborted'));
   }
@@ -80,7 +81,7 @@ function waitForSearchRequest(request, signal) {
     };
     const onAbort = () => {
       if (settled) return;
-      try { request?.cancel?.(); } catch { /* cancellation is best-effort */ }
+      try { request?.cancel?.(); } catch { recordFallback('demand-driven-runtime:catch_L83'); /* cancellation is best-effort */ }
       finish(reject, abortError(signal, 'Search aborted'));
     };
     signal.addEventListener('abort', onAbort, { once:true });
@@ -169,7 +170,7 @@ function executableRegions(app) {
 function regionForAddress(app, address) {
   if (address == null) return null;
   if (typeof app?.executableRegionFor === 'function') {
-    try { return app.executableRegionFor(address); } catch { /* derive below */ }
+    try { return app.executableRegionFor(address); } catch { recordFallback('demand-driven-runtime:catch_L172'); /* derive below */ }
   }
   const value = BigInt(address);
   return executableRegions(app).find((r) => value >= BigInt(r.vmAddr) && value < BigInt(r.vmAddr) + BigInt(r.size)) ?? null;
@@ -230,8 +231,8 @@ function waitForShared(entry, signal, onDetach = null) {
       // producer. Observe its eventual cancellation rejection before invoking
       // cancel so a zero-waiter producer cannot escape as an unhandled promise.
       void Promise.resolve(entry.promise).catch(() => {});
-      try { entry.cancel?.(); } catch { /* cancellation is best-effort */ }
-      try { entry.request?.cancel?.(); } catch { /* cancellation is best-effort */ }
+      try { entry.cancel?.(); } catch { recordFallback('demand-driven-runtime:catch_L233'); /* cancellation is best-effort */ }
+      try { entry.request?.cancel?.(); } catch { recordFallback('demand-driven-runtime:catch_L234'); /* cancellation is best-effort */ }
     }
     return Promise.reject(abortError(signal));
   }
@@ -251,8 +252,8 @@ function waitForShared(entry, signal, onDetach = null) {
       if (!entry.settled && entry.waiters === 0) {
         entry.cancelled = true;
         void Promise.resolve(entry.promise).catch(() => {});
-        try { entry.cancel?.(); } catch { /* cancellation is best-effort */ }
-        try { entry.request?.cancel?.(); } catch { /* cancellation is best-effort */ }
+        try { entry.cancel?.(); } catch { recordFallback('demand-driven-runtime:catch_L254'); /* cancellation is best-effort */ }
+        try { entry.request?.cancel?.(); } catch { recordFallback('demand-driven-runtime:catch_L255'); /* cancellation is best-effort */ }
       }
       reject(abortError(signal));
     };
@@ -514,7 +515,7 @@ function installCancellableFunctionDiscovery(app) {
     if (options.signal?.aborted) return Promise.reject(abortError(options.signal));
     const run = async () => {
       if (app.symbolsReady) {
-        try { await app.symbolsReady; } catch { /* symbol seeds are optional */ }
+        try { await app.symbolsReady; } catch { recordFallback('demand-driven-runtime:catch_L517'); /* symbol seeds are optional */ }
       }
       abortIfNeeded(options.signal);
       const epoch = demandAnalysisEpoch(app);
@@ -565,7 +566,7 @@ function installCancellableFunctionDiscovery(app) {
               done:index + (progress?.all ? Math.min(1, progress.done / progress.all) : 0), all:unique.length,
             };
             for (const observer of entry.observers) {
-              try { observer.callback(payload); } catch { /* a broken observer never breaks discovery */ }
+              try { observer.callback(payload); } catch { recordFallback('demand-driven-runtime:catch_L568'); /* a broken observer never breaks discovery */ }
             }
           };
           for (let index = 0; index < unique.length; index++) {
