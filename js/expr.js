@@ -1612,7 +1612,10 @@ function signFix(shifted, signBit) {
     } else if (shifted.bits === 32) return null;
     inner = chain.inner; shift += chain.shift;
   } else if (shifted.bits === 32) return null;
-  if (!same(inner, signBit.a)) return null;
+  const sameShiftSign = shifted.op === 'sar' &&
+    (shifted.bits || 64) === (signBit.bits || 64) &&
+    same(shifted, signBit.a);
+  if (!same(inner, signBit.a) && !sameShiftSign) return null;
 
   const product = w === 63n && shift >= 32n && shift <= 63n ? magicProduct(inner) : null;
   if (product && product.m >= -0x80000000n && product.m < 0n
@@ -1803,7 +1806,9 @@ function emit(n, prec, o, depth) {
         return n.op + '(' + emit(n.a, 0, o, depth + 1) + ', ' + emit(n.b, 0, o, depth + 1) + ')';
       }
       const p = PREC[n.op] || 9;
-      const la = emit(n.a, p, o, depth + 1);
+      const la = n.op === 'shr'
+        ? '(uint' + (n.bits || 64) + '_t)(' + emit(n.a, 0, o, depth + 1) + ')'
+        : emit(n.a, p, o, depth + 1);
       if (o._budget) o._budget.chars += la?.length ?? 0;
       const rb = emit(n.b, p + 1, o, depth + 1);
       if (o._budget) o._budget.chars += rb?.length ?? 0;

@@ -12,7 +12,7 @@ import { constantComparisons } from '../js/dataflow.js';
 import { findIrConstantComparisons } from '../js/dataflow-ir-compare.js';
 import { OP } from '../js/ir.js';
 import { rangeOf, zeroExtendRange, signExtendRange, truncateRange } from '../js/decompiler/phase8/range.js';
-import { buildValues, foldMagic, constNode, regNode, bin } from '../js/expr.js';
+import { buildValues, foldMagic, constNode, regNode, bin , render} from '../js/expr.js';
 import { eliminateAvoidableGotos } from '../js/decompiler/goto-closure.js';
 import { refineAppleSwiftDecompile } from '../js/decompiler/apple-arc-swift-pass.js';
 import { buildCfg } from '../js/cfg.js';
@@ -228,6 +228,21 @@ test('sign-corrected 32-bit product with a negative magic constant recovers divi
   const unproved = foldMagic(bin('add', bin('sar', wide, constNode(34n), 64),
     bin('shr', wide, constNode(63n), 64), 32));
   assert.equal(unproved.op, 'add');
+});
+
+test('post-shift sign correction retains signed division and logical shifts are unsigned', () => {
+  const input = { k:'un', op:'sxt64', a:{ k:'un', op:'sxt32', a:regNode('x0') } };
+  const p = bin('mul', input, constNode(0x66666667n), 64);
+  const q = bin('sar', p, constNode(34n), 64);
+  const folded = foldMagic(bin('add', q, bin('shr', q, constNode(63n), 64), 64));
+  assert.equal(folded.op, 'sdiv');
+  assert.equal(folded.b.v, 10n);
+  const raw = bin('shr', regNode('x0'), constNode(63n), 64);
+  assert.match(render(raw), /uint64_t/);
+  for (const n of [-2147483648n, -11n, -10n, -1n, 0n, 1n, 2147483647n]) {
+    const q = (n * 0x66666667n) >> 34n;
+    assert.equal(q + (BigInt.asUintN(64, q) >> 63n), n / 10n);
+  }
 });
 
 test('negative magic: exact factors, mixed shifts and repeated sign additions retain their semantics', () => {
