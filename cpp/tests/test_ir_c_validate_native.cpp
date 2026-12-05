@@ -413,9 +413,10 @@ static void test_e3_explicit_ops_zero_unhandled() {
       OP_ATOMIC_RMW, OP_ATOMIC_CAS, OP_NEON_INTRINSIC, OP_SYS_INTRINSIC, OP_PAC_INTRINSIC,
   };
   const size_t valid_count = sizeof(ops) / sizeof(ops[0]);
-  for (size_t op_idx = 0; op_idx <= valid_count; ++op_idx) {
+  for (size_t op_idx = 0; op_idx <= valid_count + 1; ++op_idx) {
     const bool malformed_rev = op_idx == valid_count;
-    const IrOp op = malformed_rev ? OP_REV : ops[op_idx];
+    const bool malformed_clz = op_idx == valid_count + 1;
+    const IrOp op = malformed_rev ? OP_REV : malformed_clz ? OP_CLZ : ops[op_idx];
     hex::Arena arena;
     arena.init_fixed(g_val_arena, sizeof(g_val_arena));
 
@@ -431,6 +432,11 @@ static void test_e3_explicit_ops_zero_unhandled() {
     insts[3].src1 = 1;
     insts[3].src2 = 2;
     insts[3].imm = 4;
+    if (op == OP_CLZ) {
+      insts[3].reg_class = REG_CLASS_GP;
+      insts[3].subop = malformed_clz ? BITOP_RBIT : BITOP_CLZ;
+      insts[3].src1 = insts[3].src2 = kNoVal;
+    }
     if (op == OP_REV) {
       insts[3].reg_class = REG_CLASS_GP;
       insts[3].subop = malformed_rev ? BITOP_CLZ : BITOP_REV;
@@ -462,7 +468,7 @@ static void test_e3_explicit_ops_zero_unhandled() {
       assert(res.unhandled_op_count == 1u);
       assert(contains(res.printed, "__hex_pac_op"));
       assert(!validate_ir_v2_c_output(res).ok);
-    } else if (op == OP_NEON_INTRINSIC || malformed_rev) {
+    } else if (op == OP_NEON_INTRINSIC || malformed_rev || malformed_clz) {
       assert(res.unhandled_op_count != 0u);
       assert(!validate_ir_v2_c_output(res).ok);
     } else {

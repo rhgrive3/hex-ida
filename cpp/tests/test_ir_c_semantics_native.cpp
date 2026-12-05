@@ -184,6 +184,15 @@ int main() {
   const uint32_t word_mul[] = {0x1b027c29u, 0x8b090000u, 0xd65f03c0u};
   const uint32_t word_neg[] = {0x4b0103e9u, 0x8b090000u, 0xd65f03c0u};
   const uint32_t neon_add[] = {0x3dc00020u, 0x4ea08400u, 0x3d800000u, 0xd65f03c0u};
+  const uint32_t cls_w[] = {0x5ac01400u, 0xd65f03c0u};
+  const uint32_t cls_x[] = {0xdac01400u, 0xd65f03c0u};
+  const uint32_t cls_mem[] = {0xf9400000u, 0xdac01400u, 0xd65f03c0u};
+  const uint32_t cls_add[] = {0x8b010000u, 0xdac01400u, 0xd65f03c0u};
+  const uint32_t rbit_w[] = {0x5ac00000u, 0xd65f03c0u};
+  const uint32_t rbit_x[] = {0xdac00000u, 0xd65f03c0u};
+  const uint32_t rbit_w_or[] = {0x5ac00000u, 0xaa010000u, 0xd65f03c0u};
+  const uint32_t rbit_load_w[] = {0xb9400001u, 0x5ac00020u, 0xd65f03c0u};
+  const uint32_t rbit_load_x[] = {0xf9400001u, 0xdac00020u, 0xd65f03c0u};
   const uint32_t fp_const[] = {0xd2933348u, 0xf2b33328u, 0xf2d33328u, 0xf2e7f728u,
                                0x9e670101u, 0x1e610800u, 0xd65f03c0u};  // fmul d0,d0,0.1
   // Integer→S/D fixed point, including the smallest and largest legal scales.
@@ -307,6 +316,33 @@ static uint64_t rev_lane_ref(uint64_t x, unsigned width, unsigned index_mask) {
   text += decompile(word_mul, "word_mul");
   text += decompile(word_neg, "word_neg");
   decompile(neon_add, "neon_add", false);
+  text += R"c(
+static unsigned external_unary_bit_calls;
+uint32_t __hex_cls32(uint64_t x) { (void)x; ++external_unary_bit_calls; return 81; }
+uint64_t __hex_cls64(uint64_t x) { (void)x; ++external_unary_bit_calls; return 82; }
+uint32_t __hex_rbit32(uint64_t x) { (void)x; ++external_unary_bit_calls; return 83; }
+uint64_t __hex_rbit64(uint64_t x) { (void)x; ++external_unary_bit_calls; return 84; }
+static unsigned cls_ref(uint64_t x, unsigned width) {
+    const uint64_t sign = (x >> (width - 1)) & 1;
+    unsigned n = 0;
+    while (n + 1 < width && ((x >> (width - 2 - n)) & 1) == sign) ++n;
+    return n;
+}
+static uint64_t rbit_ref(uint64_t x, unsigned width) {
+    uint64_t y = 0;
+    for (unsigned i = 0; i < width; ++i) y = (y << 1) | ((x >> i) & 1);
+    return y;
+}
+)c";
+  text += decompile(cls_w, "cls_w");
+  text += decompile(cls_x, "cls_x");
+  text += decompile(cls_mem, "cls_mem");
+  text += decompile(cls_add, "cls_add");
+  text += decompile(rbit_w, "rbit_w");
+  text += decompile(rbit_x, "rbit_x");
+  text += decompile(rbit_w_or, "rbit_w_or");
+  text += decompile(rbit_load_w, "rbit_load_w");
+  text += decompile(rbit_load_x, "rbit_load_x");
   text += decompile(fp_const, "fp_const");
   text += decompile(fixed_s32_s, "fixed_s32_s");
   text += decompile(fixed_u32_d, "fixed_u32_d");
@@ -446,6 +482,29 @@ int main(void) {
     assert(__hex_clz32(0) == 71 && __hex_clz64(0) == 72);
     assert(__hex_rev16_32(0) == 73 && __hex_rev16_64(0) == 74 && __hex_rev32_64(0) == 75);
     assert(external_bit_calls == 5);
+    for (unsigned i = 0; i < 64u; ++i) {
+        const uint64_t bit = UINT64_C(1) << i;
+        uint64_t probes[] = {0, UINT64_MAX, bit, ~bit, bit - 1, ~(bit - 1), UINT64_C(0x0123456789abcdef)};
+        for (unsigned j = 0; j < sizeof(probes) / sizeof(probes[0]); ++j) {
+            const uint64_t x = probes[j];
+            uint32_t w = (uint32_t)x;
+            uint64_t high = UINT64_C(0x1234567800000000);
+            assert(cls_w(x) == cls_ref(w, 32));
+            assert((uint64_t)cls_x(x) == cls_ref(x, 64));
+            assert((uint64_t)cls_mem(&probes[j]) == cls_ref(x, 64));
+            assert((uint64_t)cls_add(x, 1) == cls_ref(x + 1, 64));
+            assert((uint32_t)rbit_w(x) == rbit_ref(w, 32));
+            assert((uint64_t)rbit_x(x) == rbit_ref(x, 64));
+            assert((uint64_t)rbit_w_or(x, high) == (high | rbit_ref(w, 32)));
+            assert((uint32_t)rbit_load_w(&w) == rbit_ref((uint32_t)x, 32));
+            assert((uint64_t)rbit_load_x(&probes[j]) == rbit_ref(x, 64));
+            assert(probes[j] == x && w == (uint32_t)x);
+        }
+    }
+    assert(external_unary_bit_calls == 0);
+    assert(__hex_cls32(0) == 81 && __hex_cls64(0) == 82);
+    assert(__hex_rbit32(0) == 83 && __hex_rbit64(0) == 84);
+    assert(external_unary_bit_calls == 4);
     const double f = fp_const(1.0);
     uint64_t bits;
     memcpy(&bits, &f, sizeof(bits));
