@@ -2469,7 +2469,10 @@ function condText(cond, ctx) {
     }
     if (cond.cmp.op === 'subs' && cond.cmp.inPlaceDst &&
         /^(eq|ne|mi|pl)$/.test(cond.cc)) {
-      const lhs = '(' + (cond.cmp.bits === 32 ? 'int32' : 'int64') + ')(' + cond.cmp.inPlaceDst + ')';
+      // Equality does not depend on signedness; keep the main-line form.
+      const lhs = cond.cmp.bits === 32 || /^(mi|pl)$/.test(cond.cc)
+        ? '(' + (cond.cmp.bits === 32 ? 'int32' : 'int64') + ')(' + cond.cmp.inPlaceDst + ')'
+        : cond.cmp.inPlaceDst;
       const cmpOp = cond.cc === 'mi' ? '<' : cond.cc === 'pl' ? '>=' : op;
       return lhs + ' ' + cmpOp + ' 0';
     }
@@ -2490,13 +2493,29 @@ function condText(cond, ctx) {
     if (/^(lt|le|gt|ge)$/.test(cond.cc) && cond.cmp.op !== 'fcmp' && cond.cmp.op !== 'fcmpe') {
       const ty = cond.cmp.bits === 32 ? 'int32' : 'int64';
       const operand = value => /^-?[0-9]+$/.test(value) && Number(value) >= -2147483647 &&
-        Number(value) <= 2147483647 ? value : '(' + ty + ')(' + value + ')';
+        Number(value) <= 2147483647 || hasOuterCast(value, ty) ? value : '(' + ty + ')(' + value + ')';
       return operand(cond.cmp.left) + ' ' + op + ' ' + operand(cond.cmp.right);
     }
     return cond.cmp.left + ' ' + op + ' ' + cond.cmp.right;
   }
   void ctx;
   return '/* ' + (cond.text || '?') + ' */ 1';
+}
+
+// True when `text` is already `(ty)` applied to one identifier or one
+// parenthesized group, so another `(ty)` cast would only repeat it.
+function hasOuterCast(text, ty) {
+  const prefix = '(' + ty + ')';
+  if (typeof text !== 'string' || !text.startsWith(prefix)) return false;
+  const rest = text.slice(prefix.length);
+  if (/^[A-Za-z_]\w*$/.test(rest)) return true;
+  if (!rest.startsWith('(')) return false;
+  let depth = 0;
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === '(') depth++;
+    else if (rest[i] === ')' && --depth === 0) return i === rest.length - 1;
+  }
+  return false;
 }
 
 // Capture pre-write values at the SUBS instruction, rather than comparing

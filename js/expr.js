@@ -1815,7 +1815,9 @@ function emit(n, prec, o, depth) {
       // Also keep a signed arithmetic result from leaking its C type into
       // a subsequent integer add/subtract. Leave unrelated address display
       // alone; an address expression is not necessarily an integer value.
-      const modular = n.op === 'mul' || ((n.op === 'add' || n.op === 'sub') &&
+      const safeWideningMul = n.op === 'mul' && bits === 64
+        && isWidenedNarrowOperand(n.a) && isWidenedNarrowOperand(n.b);
+      const modular = (n.op === 'mul' && !safeWideningMul) || ((n.op === 'add' || n.op === 'sub') &&
         (hasSignedArithmeticResult(n.a) || hasSignedArithmeticResult(n.b)));
       const la = n.op === 'shr' || n.op === 'shl' || modular
         ? emitIntegerOperand(n.a, bits, false, o, depth + 1)
@@ -1848,8 +1850,22 @@ function emitIntegerOperand(n, bits, signed, o, depth) {
   if (signed && v != null && v >= -2147483647n && v <= 2147483647n) {
     return emit(n, 11, o, depth);
   }
+  // An explicit extension to the same width and signedness already has
+  // the required C type (uint32 = uint32_t, ...); do not cast it twice.
+  if (n?.op === SAME_TYPE_EXTENSION[(signed ? 's' : 'u') + bits]) {
+    return emit(n, 11, o, depth);
+  }
   const ty = (signed ? 'int' : 'uint') + bits + '_t';
   return '(' + ty + ')(' + emit(n, 0, o, depth) + ')';
+}
+
+const SAME_TYPE_EXTENSION = { s32: 'sxt32', u32: 'uxt32', s64: 'sxt64', u64: 'uxt64' };
+const NARROW_EXTENSIONS = new Set(['sxt8', 'sxt16', 'sxt32', 'uxt8', 'uxt16', 'uxt32']);
+
+// A 64-bit product of two operands widened from at most 32 bits cannot
+// overflow int64 (|x*y| <= 2^62) or uint64, so it needs no modular cast.
+function isWidenedNarrowOperand(n) {
+  return (n?.op === 'sxt64' || n?.op === 'uxt64') && NARROW_EXTENSIONS.has(n.a?.op);
 }
 
 function emitUn(n, prec, o, depth) {

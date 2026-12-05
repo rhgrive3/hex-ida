@@ -338,6 +338,8 @@ test('SUBS load materialization preserves writeback base and loaded register ide
     if (instructions[0] === 'ldr x8, [x0]') {
       assert.doesNotMatch(code, /__hex_subs_load0_x8\b/, code);
     }
-    checkGccSyntax(code, 'subs-load-writeback');
+    // Legacy output names machine registers without declaring them (the
+    // same as main); declare them here so GCC checks everything else.
+    checkGccSyntax(code, 'subs-load-writeback', ['-Wno-int-conversion'], 'uint64 x0, x8, x8_1, x9;');
   }
 });
