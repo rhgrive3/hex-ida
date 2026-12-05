@@ -73,7 +73,7 @@ struct SpOffsetTable {
         if (cur >= inst_count) return false;
         if (cur == stop) { root = cur; return true; }
         const IrInst& ins = insts[cur];
-        const bool full_width = ins.width == 64u || ins.reg_class == REG_CLASS_SP;
+        const bool full_width = ins.width == 64u;
         if (full_width && ins.op == OP_COPY) {
           cur = ins.src0;
           continue;

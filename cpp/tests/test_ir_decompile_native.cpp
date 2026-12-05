@@ -379,6 +379,15 @@ static void test_indirect_branch_to_local_page_address() {
                                    enc_movz_w(0, 42), enc_ret()};
   // Same page, but target == end of the five-word range (0x1024).
   const uint32_t external[] = {0x90000009u, 0x91009129u, 0xd61f0120u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t absolute[] = {0xd2820310u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t absolute_end[] = {0xd2820410u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  // PHI and SELECT each choose local 0x1024 or exact-end 0x102c.
+  const uint32_t absolute_phi[] = {0x34000060u, 0xd2820490u, 0x14000002u, 0xd2820590u,
+                                   0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t absolute_select[] = {0xf100001fu, 0xd2820490u, 0xd2820591u, 0x9a910210u,
+                                      0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  // 0x1018 is a local-looking constant operand, not the computed destination.
+  const uint32_t incidental[] = {0xd2820309u, 0xca090010u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
   const uint32_t direct[] = {0x14000002u, 0xd503201fu, enc_movz_w(0, 42), enc_ret()};
   const struct Case {
     const char* label;
@@ -391,6 +400,11 @@ static void test_indirect_branch_to_local_page_address() {
       {"local ADRP+ADD", adrp, 5u, true, false},
       {"local ADRP+ADD reversed", adrp_reversed, 6u, true, false},
       {"external exact end", external, 5u, false, false},
+      {"local absolute constant", absolute, 4u, true, false},
+      {"local absolute constant via PHI", absolute_phi, 7u, true, false},
+      {"local absolute constant via SELECT", absolute_select, 7u, true, false},
+      {"external absolute exact end", absolute_end, 4u, false, false},
+      {"incidental local-looking integer", incidental, 5u, false, false},
       {"direct local B", direct, 4u, false, true},
   };
   for (const auto& c : cases) {
