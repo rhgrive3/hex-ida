@@ -356,3 +356,18 @@ test('LDPSW into XZR discards that slot instead of emitting `0 = ...`', () => {
     checkGccSyntax(code, 'ldpsw-xzr');
   }
 });
+
+
+test('LDP with XZR first must invalidate the previous value of its surviving destination', () => {
+  const { model, opts } = makeLegacyModel([
+    'ldr x9, [x1]',
+    'str x9, [x2]',
+    'mov x8, x9',
+    'ldp xzr, x8, [x0]',
+    'str x8, [x8]',
+    'ret',
+  ]);
+  const code = decompiledText(decompileLegacy(model, opts));
+  assert.doesNotMatch(code, /\*\(uint64 \*\)\(x9\)\s*=\s*x9;/, code);
+  assert.match(code, /\*\(uint64 \*\)\((x8(?:_\d+)?)\)\s*=\s*\1;/, code);
+});
