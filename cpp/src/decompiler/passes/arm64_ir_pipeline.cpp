@@ -243,47 +243,62 @@ struct UserCtxProtoLookupState {
   hex::abi::TypeDesc arg_buf[HEX_USER_CTX_MAX_CALL_PROTO_ARGS];
 };
 
+static bool fill_proto_from_entry(
+    UserCtxProtoLookupState* st, const hex::decompiler::CallProtoEntry* pe, hex::abi::CallPrototype* out) {
+  const uint32_t clamped_arg_count =
+      (pe->arg_count < HEX_USER_CTX_MAX_CALL_PROTO_ARGS)
+          ? pe->arg_count
+          : static_cast<uint32_t>(HEX_USER_CTX_MAX_CALL_PROTO_ARGS);
+  *out = hex::abi::CallPrototype{};
+  out->has_args = true;
+  out->arg_count = clamped_arg_count;
+  out->variadic = (pe->proto_flags & 1u) != 0u;
+  out->fixed_param_count = out->variadic ? static_cast<int32_t>(clamped_arg_count) : -1;
+  for (uint32_t i = 0u; i < clamped_arg_count; ++i) {
+    st->arg_buf[i] = make_param_type_desc(pe->arg_kinds[i]);
+  }
+  out->args = (clamped_arg_count > 0u) ? st->arg_buf : nullptr;
+  out->has_return = true;
+  out->ret = make_ret_type_desc(pe->ret_kind);
+  return true;
+}
+
 static bool resolve_user_ctx_call_proto(
     void* user, uint64_t target, uint32_t /*call_inst_id*/, hex::abi::CallPrototype* out) {
   UserCtxProtoLookupState* st = static_cast<UserCtxProtoLookupState*>(user);
   if (!st || !st->uctx || !out || target == 0ULL) return false;
 
-  if (const hex::decompiler::CallProtoEntry* pe = st->uctx->lookup_call_proto(target)) {
-    const uint32_t clamped_arg_count =
-        (pe->arg_count < HEX_USER_CTX_MAX_CALL_PROTO_ARGS)
-            ? pe->arg_count
-            : static_cast<uint32_t>(HEX_USER_CTX_MAX_CALL_PROTO_ARGS);
-    *out = hex::abi::CallPrototype{};
-    out->has_args = true;
-    out->arg_count = clamped_arg_count;
-    out->variadic = (pe->proto_flags & 1u) != 0u;
-    out->fixed_param_count = out->variadic ? static_cast<int32_t>(clamped_arg_count) : -1;
-    for (uint32_t i = 0u; i < clamped_arg_count; ++i) {
-      st->arg_buf[i] = make_param_type_desc(pe->arg_kinds[i]);
-    }
-    out->args = (clamped_arg_count > 0u) ? st->arg_buf : nullptr;
-    out->has_return = true;
-    out->ret = make_ret_type_desc(pe->ret_kind);
-    return true;
+  const hex::decompiler::CallProtoEntry* pe = st->uctx->lookup_call_proto(target);
+  // Explicit user call prototypes (proto_flags bit 1 clear) take highest priority.
+  if (pe && (pe->proto_flags & 2u) == 0u) {
+    return fill_proto_from_entry(st, pe, out);
   }
 
+  // Known C/POSIX/ObjC/Swift library signatures override caller-inferred prototypes.
   const char* sym = st->uctx->lookup_name(target);
-  if (!sym || sym[0] == '\0') return false;
-  const hex_known_sigs::KnownSig* ks = lookup_known_sig_by_name(sym);
-  if (!ks || ks->param_count > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) return false;
-
-  *out = hex::abi::CallPrototype{};
-  out->has_args = true;
-  out->arg_count = ks->param_count;
-  out->variadic = (ks->flags & 1u) != 0u;
-  out->fixed_param_count = out->variadic ? static_cast<int32_t>(ks->param_count) : -1;
-  for (uint32_t i = 0u; i < ks->param_count; ++i) {
-    st->arg_buf[i] = make_param_type_desc(ks->params[i]);
+  if (sym && sym[0] != '\0') {
+    const hex_known_sigs::KnownSig* ks = lookup_known_sig_by_name(sym);
+    if (ks && ks->param_count <= HEX_USER_CTX_MAX_CALL_PROTO_ARGS) {
+      *out = hex::abi::CallPrototype{};
+      out->has_args = true;
+      out->arg_count = ks->param_count;
+      out->variadic = (ks->flags & 1u) != 0u;
+      out->fixed_param_count = out->variadic ? static_cast<int32_t>(ks->param_count) : -1;
+      for (uint32_t i = 0u; i < ks->param_count; ++i) {
+        st->arg_buf[i] = make_param_type_desc(ks->params[i]);
+      }
+      out->args = (ks->param_count > 0u) ? st->arg_buf : nullptr;
+      out->has_return = true;
+      out->ret = make_ret_type_desc(ks->ret);
+      return true;
+    }
   }
-  out->args = (ks->param_count > 0u) ? st->arg_buf : nullptr;
-  out->has_return = true;
-  out->ret = make_ret_type_desc(ks->ret);
-  return true;
+
+  // Fallback to caller-inferred prototype (proto_flags bit 1 set).
+  if (pe) {
+    return fill_proto_from_entry(st, pe, out);
+  }
+  return false;
 }
 
 static HexStatus try_emit_arm64_ir_pipeline_impl(

@@ -17,7 +17,6 @@ import {
   resetAllTelemetry,
 } from './wasm-telemetry.js';
 import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS } from './standard-c-headers.js';
-import { knownCallSignature } from '../decompiler/call-prototypes.js';
 
 export {
   recordWasmCall,
@@ -6553,7 +6552,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
             ex.hex_engine_user_ctx_add_name(target, symBuf.ptr, symBuf.len);
             userCtxState.dirty = true;
           }
-          if (typeof ex.hex_engine_user_ctx_add_call_proto === 'function' && !knownCallSignature(trimmed)) {
+          if (typeof ex.hex_engine_user_ctx_add_call_proto === 'function') {
             let gpMask = 0;
             let fpMask = 0;
             const scanLo = Math.max(0, i - 16);
@@ -6611,7 +6610,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
                 }
               }
               if (totalArgs === 0 || kindsPtr) {
-                ex.hex_engine_user_ctx_add_call_proto(target, totalArgs, 9, 0, kindsPtr, totalArgs);
+                ex.hex_engine_user_ctx_add_call_proto(target, totalArgs, 9, 2, kindsPtr, totalArgs);
                 userCtxState.dirty = true;
               }
             }
