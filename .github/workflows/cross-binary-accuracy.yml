@@ -534,6 +534,9 @@ jobs:
       - name: Matcher scaling regression
         if: needs.reuse.outputs.run-id == ''
         run: node tests/issue-500-matcher-budget.mjs
+      - name: Install dependencies for standalone manual validation
+        if: needs.reuse.outputs.run-id == '' && (github.event_name == 'workflow_dispatch' && inputs.pr_exact_head != true)
+        run: npm ci --no-audit --no-fund
       - name: Core tests for standalone manual validation
         if: needs.reuse.outputs.run-id == '' && (github.event_name == 'workflow_dispatch' && inputs.pr_exact_head != true)
         run: npm test
