@@ -1,8 +1,8 @@
 {
   "version": 1,
   "targetDir": "js",
-  "totalSilentCatches": 693,
-  "totalFilesWithSilentCatches": 227,
+  "totalSilentCatches": 611,
+  "totalFilesWithSilentCatches": 224,
   "files": {
     "js/agent/runtime.js": 2,
     "js/agent/tools-core.js": 2,
@@ -60,9 +60,7 @@
     "js/analysis/summary/interprocedural.js": 1,
     "js/analysis/types/core/til-auto-loader.js": 2,
     "js/analysis/types/core/til-storage.js": 1,
-    "js/analysis/wasm-xref-linker.js": 4,
     "js/analyze.js": 2,
-    "js/app.js": 57,
     "js/apple/objc-metadata.js": 2,
     "js/auth/admin-app.js": 1,
     "js/auth/extension-loader.js": 2,
@@ -70,7 +68,6 @@
     "js/auth/runtime.js": 1,
     "js/auth/server/primitives.js": 1,
     "js/auth/transport.js": 2,
-    "js/backend.js": 21,
     "js/binary/elf-aarch64-mapping.js": 5,
     "js/binary/elf-mapping.js": 1,
     "js/binary/elf-prefetch.js": 4,
