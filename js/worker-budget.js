@@ -64,7 +64,6 @@
         return true;
       };
       const take = (key, amount, limit) => {
-        if (truncated) return false;
         if (typeof amount !== 'number') return false;
         const n = amount;
         if (!Number.isFinite(n) || n < 0) return false;

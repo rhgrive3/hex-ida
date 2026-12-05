@@ -764,7 +764,7 @@ acquire, release,
           return KIND.LOGIC;
         }
         if (isMoveWide(w)) return KIND.MOVIMM;
-        if (isBitfield(w) || isExtr(w)) return KIND.SHIFT;
+        if (isBitfield(w)) return KIND.SHIFT;
         return KIND.OTHER;
       case 10:
         if (isNop(w)) return KIND.NOP;
@@ -1111,7 +1111,7 @@ acquire, release,
 
   function looksLikePrologue(w) {
     return isStpToSp(w) || isSubSp(w) ||
-           masked(w, 0xffffff3f) === 0xd503241f ||     // bti
+           w === 0xd503245f || w === 0xd50324df ||     // bti c / bti jc (exclude bti j and bare bti)
            w === 0xd503233f || w === 0xd503237f;        // paciasp / pacibsp
   }
 
